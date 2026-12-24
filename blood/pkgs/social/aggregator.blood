@@ -348,6 +348,7 @@ pub fn SocialAggregator.ingest(
         expires_at: incoming.expires_at,
         moderation,
         flags: policy_result.flags.clone(),
+        pictures: incoming.pictures.clone(),
     }
     if is_pending {
         agg.pending.push(key.clone())

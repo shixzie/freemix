@@ -1,0 +1,269 @@
+namespace freemix.io
+
+// Asking the desktop for a screen through xdg-desktop-portal, without any I/O.
+// The desktop shows its own dialog and the operator chooses there, so FreeMix
+// never sees a list of windows on Wayland.
+//
+//   AUTH EXTERNAL, NEGOTIATE_UNIX_FD, BEGIN, Hello, AddMatch
+//   CreateSession -> SelectSources -> Start -> OpenPipeWireRemote
+//
+// The first three answer twice: at once with a request, and later with that
+// request's Response signal. `Start` waits for the operator.
+
+priv const PORTAL_NAME: str = "org.freedesktop.portal.Desktop"
+priv const PORTAL_PATH: str = "/org/freedesktop/portal/desktop"
+priv const PORTAL_CAST: str = "org.freedesktop.portal.ScreenCast"
+priv const PORTAL_REQUEST: str = "org.freedesktop.portal.Request"
+priv const PORTAL_SESSION: str = "org.freedesktop.portal.Session"
+pub const PORTAL_MAX_STREAMS: u64 = 16
+pub const PORTAL_MAX_TOKEN: u64 = 4096
+
+@derive(Copy, Eq, Show)
+pub enum PortalStage { Greeting, Descriptors, Hello, Matching, Creating, Selecting, Starting, Opening, Ready, Ended }
+
+@derive(Copy, Eq, Show)
+pub enum PortalFault {
+    /// The bus did not accept this user.
+    Rejected
+    /// Nothing on this bus offers screen sharing.
+    Missing
+    /// The operator said no.
+    Cancelled
+    /// The desktop ended the request or the session.
+    Ended
+    Wire(DbusFault)
+    /// An answer without what it must contain.
+    Answer { stage: PortalStage }
+    Refused { stage: PortalStage }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PortalStream {
+    /// The PipeWire node to read, on the connection the portal hands over.
+    pub node: u64
+    /// 1 is a screen, 2 a window, 4 a virtual screen.
+    pub kind: u64
+    pub width: u64
+    pub height: u64
+}
+
+@derive(Eq, Show)
+pub struct PortalWish {
+    /// Bits: 1 screens, 2 windows.
+    pub kinds: u32 = 3
+    pub cursor: bool = true
+    /// From an earlier session, so the desktop need not ask again. Empty for none.
+    pub restore: str = ""
+    /// Names this request among others of the same process.
+    pub name: str = "freemix"
+}
+
+pub struct PortalClient {
+    pub stage: PortalStage = .Greeting
+    pub inbox: DbusInbox = DbusInbox {}
+    pub outbox: Vec<u8> = []
+    pub streams: Vec<PortalStream> = []
+    /// Keep it for the next time. The desktop gives a new one with every session, and each works once.
+    pub restore: str = ""
+    /// The socket of a PipeWire server that shows only what was chosen. Its new owner takes it with `take_remote`.
+    remote: i32 = -1
+    wish: PortalWish
+    serial: u32 = 0
+    waiting: u32 = 0
+    unique: str = ""
+    /// The bus name behind the portal: nobody else may answer.
+    owner: str = ""
+    request: str = ""
+    session: str = ""
+    step: u64 = 0
+    chosen: bool = false
+}
+
+/// Queues the greeting. `user` is the effective user of this process.
+pub fn portal_client(user: u64, wish: PortalWish) -> PortalClient {
+    let c = PortalClient { wish: wish.clone() }
+    c.outbox.push(0)
+    c.outbox.push_bytes(std.bytes.of_str("AUTH EXTERNAL "))
+    let digits = "${user}"
+    for i in 0..digits.len() { c.outbox.push_bytes([('3'), digits.byte(i)]) }
+    c.outbox.push_bytes(std.bytes.of_str("\r\n"))
+    move c
+}
+
+/// Whether the desktop has seen the restore token, which then never works again.
+pub fn PortalClient.asked(c: PortalClient) -> bool { c.chosen }
+
+pub fn PortalClient.take_remote(mut c: PortalClient) -> i32 {
+    let fd = c.remote
+    c.remote = -1
+    fd
+}
+
+priv fn PortalClient.call(mut c: PortalClient, destination: str, path: str, interface: str, member: str, signature: str,
+    body: Vec<DbusValue>) {
+    c.serial += 1
+    c.waiting = c.serial
+    c.outbox.push_bytes(dbus_encode(DbusMessage { kind: .Call, serial: c.serial, path: path.clone(), interface: interface.clone(),
+        member: member.clone(), destination: destination.clone(), signature: signature.clone(), body: body.clone() }))
+}
+
+priv fn PortalClient.bus(mut c: PortalClient, member: str, signature: str, body: Vec<DbusValue>) {
+    c.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", member, signature, body)
+}
+
+// Names the request beforehand, so that its answer cannot come before anyone listens for it.
+priv fn PortalClient.token(mut c: PortalClient) -> str {
+    c.step += 1
+    let token = "${c.wish.name}_${c.step}"
+    let me = c.unique[1..].clone().replace(".", "_")
+    c.request = "${PORTAL_PATH}/request/${me}/${token}"
+    token
+}
+
+priv fn PortalClient.ask(mut c: PortalClient, stage: PortalStage) {
+    c.stage = stage
+    let token = c.token()
+    let options = [("handle_token", "s", DbusValue.Text(token.clone()))].to_vec()
+    match stage {
+        .Creating => {
+            options.push(("session_handle_token", "s", .Text("${c.wish.name}_s")))
+            c.call(PORTAL_NAME, PORTAL_PATH, PORTAL_CAST, "CreateSession", "a{sv}", [dbus_options(options)])
+        },
+        .Selecting => {
+            c.chosen = true
+            options.push(("types", "u", .Uint(c.wish.kinds)))
+            options.push(("multiple", "b", .Bool(false)))
+            // 1 leaves the pointer out, 2 draws it into the picture.
+            options.push(("cursor_mode", "u", .Uint(if c.wish.cursor { 2 } else { 1 })))
+            // 2 keeps the permission until the operator takes it back.
+            options.push(("persist_mode", "u", .Uint(2)))
+            if !c.wish.restore.is_empty() { options.push(("restore_token", "s", .Text(c.wish.restore.clone()))) }
+            c.call(PORTAL_NAME, PORTAL_PATH, PORTAL_CAST, "SelectSources", "oa{sv}", [.Path(c.session.clone()), dbus_options(options)])
+        },
+        _ => c.call(PORTAL_NAME, PORTAL_PATH, PORTAL_CAST, "Start", "osa{sv}",
+            [.Path(c.session.clone()), .Text(""), dbus_options(options)]),
+    }
+}
+
+/// Reads what has arrived. Any fault is final. `spare` gets descriptors nobody asked for.
+pub fn PortalClient.advance(mut c: PortalClient, mut spare: Vec<i32>) fails { PortalFault } {
+    while c.stage is .Greeting | .Descriptors {
+        let end = std.bytes.find_byte(c.inbox.bytes, 0, c.inbox.bytes.len(), '\n')
+        if end >= c.inbox.bytes.len() {
+            if end > 4096 { fail PortalFault.Rejected }
+            return
+        }
+        let line = std.text.from_utf8_lossy(c.inbox.bytes[0..end]).trim()
+        c.inbox.bytes.consume(end + 1)
+        if c.stage == .Greeting {
+            if !line.starts_with("OK ") { fail PortalFault.Rejected }
+            c.outbox.push_bytes(std.bytes.of_str("NEGOTIATE_UNIX_FD\r\n"))
+            c.stage = .Descriptors
+        } else {
+            // Without descriptors there is no way to hand the picture over.
+            if line != "AGREE_UNIX_FD" { fail PortalFault.Rejected }
+            c.outbox.push_bytes(std.bytes.of_str("BEGIN\r\n"))
+            c.stage = .Hello
+            c.bus("Hello", "", [])
+        }
+    }
+    loop {
+        let .Some(m) = (c.inbox.next() catch { f => fail PortalFault.Wire(f) }) else { return }
+        let fds = m.fds.clone()
+        let result = try c.handle(move m)
+        for fd in fds { if fd != c.remote { spare.push(fd) } }
+        if result is .Err(fault) { fail fault }
+        continue
+    }
+}
+
+priv fn PortalClient.handle(mut c: PortalClient, move m: DbusMessage) fails { PortalFault } {
+    if m.kind == .Signal { return c.signal(m)? }
+    if m.kind == .Call || c.waiting == 0 || m.reply_to != c.waiting { return }
+    c.waiting = 0
+    if m.kind == .Error {
+        if m.error == "org.freedesktop.DBus.Error.ServiceUnknown" || m.error == "org.freedesktop.DBus.Error.UnknownMethod" ||
+            m.error == "org.freedesktop.DBus.Error.UnknownInterface" || m.error == "org.freedesktop.DBus.Error.NameHasNoOwner" ||
+            m.error.starts_with("org.freedesktop.DBus.Error.Spawn.") { fail PortalFault.Missing }
+        fail PortalFault.Refused { stage: c.stage }
+    }
+    match c.stage {
+        .Hello => {
+            c.unique = if m.body.len() > 0 { m.body[0].text() ?? "" } else { "" }
+            if !c.unique.starts_with(":") { fail PortalFault.Answer { stage: .Hello } }
+            c.stage = .Matching
+            c.bus("AddMatch", "s", [.Text("type='signal',sender='${PORTAL_NAME}'")])
+        },
+        .Matching => c.ask(.Creating),
+        .Creating | .Selecting | .Starting => {
+            c.owner = m.sender.clone()
+            // Portals before version 0.9 choose the request's name themselves.
+            if m.body.len() > 0 && m.body[0] is .Path(path) { c.request = path.clone() }
+            else { fail PortalFault.Answer { stage: c.stage } }
+        },
+        .Opening => {
+            if m.body.len() == 0 || !(m.body[0] is .Fd(_)) { fail PortalFault.Answer { stage: .Opening } }
+            let .Fd(index) = m.body[0] else { return }
+            if index.to_u64() >= m.fds.len() { fail PortalFault.Wire(.Descriptors) }
+            c.remote = m.fds[index.to_u64()]
+            c.stage = .Ready
+        },
+        _ => (),
+    }
+}
+
+priv fn PortalClient.signal(mut c: PortalClient, m: DbusMessage) fails { PortalFault } {
+    // Any program on the bus can send a signal here, and with any name but its own sender. The portal's
+    // own name is known from its first reply, which comes before its first signal.
+    if c.owner.is_empty() || m.sender != c.owner { return }
+    if m.interface == PORTAL_SESSION && m.member == "Closed" && m.path == c.session && !c.session.is_empty() {
+        c.stage = .Ended
+        fail PortalFault.Ended
+    }
+    if m.interface != PORTAL_REQUEST || m.member != "Response" || m.path != c.request { return }
+    if !(c.stage is .Creating | .Selecting | .Starting) || m.body.len() != 2 { return }
+    let code = m.body[0].uint() ?? 2
+    if code == 1 { fail PortalFault.Cancelled }
+    if code != 0 { fail PortalFault.Ended }
+    c.request = ""
+    // The answer may overtake the reply to the call, which then says nothing new.
+    c.waiting = 0
+    let results = m.body[1]
+    match c.stage {
+        .Creating => {
+            let found = results.entry("session_handle")
+            c.session = if found is .Some(v) { v.text() ?? "" } else { "" }
+            if !c.session.starts_with("/") { fail PortalFault.Answer { stage: .Creating } }
+            c.ask(.Selecting)
+        },
+        .Selecting => c.ask(.Starting),
+        _ => {
+            c.streams = portal_streams(results)
+            if c.streams.is_empty() { fail PortalFault.Answer { stage: .Starting } }
+            if results.entry("restore_token") is .Some(v) {
+                let token = v.text() ?? ""
+                if token.len() <= PORTAL_MAX_TOKEN { c.restore = token }
+            }
+            c.stage = .Opening
+            c.call(PORTAL_NAME, PORTAL_PATH, PORTAL_CAST, "OpenPipeWireRemote", "oa{sv}", [.Path(c.session.clone()), dbus_options([])])
+        },
+    }
+}
+
+priv fn portal_streams(results: DbusValue) -> Vec<PortalStream> {
+    let out: Vec<PortalStream> = []
+    let .Some(.List { rows, .. }) = results.entry("streams") else { return out }
+    for r in rows {
+        let .Struct(pair) = r else { continue }
+        if pair.len() != 2 || out.len() >= PORTAL_MAX_STREAMS { continue }
+        let .Uint(node) = pair[0] else { continue }
+        let s = PortalStream { node: node.to_u64(), kind: 0, width: 0, height: 0 }
+        if pair[1].entry("source_type") is .Some(v) { s.kind = (v.uint() ?? 0).to_u64() }
+        if pair[1].entry("size") is .Some(.Struct(size)) && size.len() == 2 && size[0] is .Int(w) && size[1] is .Int(h) && w > 0 && h > 0 {
+            s.width = w.to_u64()
+            s.height = h.to_u64()
+        }
+        out.push(s)
+    }
+    out
+}

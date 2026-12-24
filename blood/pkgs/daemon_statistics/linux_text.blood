@@ -1,0 +1,205 @@
+namespace freemix.daemon_statistics
+
+// Readers of the kernel's text files. A container can put anything behind these
+// names, so every reader answers `None` for what it does not recognize. None of
+// them traps, and none keeps more than a fixed number of rows.
+
+pub const MAX_THREADS: u64 = 512
+pub const MAX_INTERFACES: u64 = 64
+
+priv fn words_of(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in line.split_whitespace() {
+        if out.len() >= 64 { break }
+        out.push(word.clone())
+    }
+    out
+}
+
+priv fn number_at(words: Vec<str>, at: u64) -> Option<u64> {
+    if words.get_cloned(at) is .Some(word) { parse_u64_opt(word) } else { .None }
+}
+
+/// The number behind `key:` in `/proc/self/status` and files like it.
+pub fn labelled_number(text: str, key: str) -> Option<u64> {
+    let start = "${key}:"
+    for line in text.lines() {
+        if !line.starts_with(start) { continue }
+        return number_at(words_of(line[start.len()..line.len()].clone()), 0)
+    }
+    .None
+}
+
+pub fn labelled_kib(text: str, key: str) -> Option<u64> {
+    let .Some(n) = labelled_number(text, key) else { return .None }
+    if n > std.u64.MAX / 1_024 { .None } else { .Some(n * 1_024) }
+}
+
+/// `key value` rows, as cgroup files have.
+pub fn keyed_number(text: str, key: str) -> Option<u64> {
+    for line in text.lines() {
+        let words = words_of(line)
+        if words.len() == 2 && words[0] == key { return number_at(words, 1) }
+    }
+    .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TaskTicks {
+    pub id: u64
+    pub name: str
+    pub ticks: u64
+}
+
+/// One `stat` line of a process or thread. The name is in parentheses and may
+/// contain any character, a parenthesis or line break included.
+pub fn parse_task(text: str) -> Option<TaskTicks> {
+    let open: Option<u64> = .None
+    let close: Option<u64> = .None
+    for i in 0..text.len() {
+        if text.byte(i) == '(' && open.is_none() { open = .Some(i) }
+        if text.byte(i) == ')' { close = .Some(i) }
+    }
+    let .Some(from) = open else { return .None }
+    let .Some(to) = close else { return .None }
+    if to <= from { return .None }
+    let .Some(id) = parse_u64_opt(text[0..from].trim()) else { return .None }
+    let .Some(ticks) = proc_stat_cpu_ticks(text) else { return .None }
+    // Thread names are chosen by programs. Only plain ones are repeated.
+    let name = ""
+    for i in from + 1..to {
+        let b = text.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        name.push(if plain { text[i..i + 1].clone() } else { "_" })
+        if name.len() >= 16 { break }
+    }
+    .Some(TaskTicks { id, name, ticks })
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Pressure {
+    /// Hundredths of a percent of the last ten seconds in which some task waited.
+    pub some_centi: u64
+    /// The same, for all tasks at once. The CPU file may not have it.
+    pub full_centi: u64
+}
+
+priv fn centi_percent(text: str) -> Option<u64> {
+    let n = std.num.parse_f64(text) catch { _ => return .None }
+    if !std.f64.is_finite(n) || n < 0.0 || n > 100.0 { return .None }
+    .Some(std.f64.round(n * 100.0).to_u64())
+}
+
+pub fn parse_pressure(text: str) -> Option<Pressure> {
+    let some: Option<u64> = .None
+    let full: u64 = 0
+    for line in text.lines() {
+        let words = words_of(line)
+        if words.len() < 2 || !words[1].starts_with("avg10=") { continue }
+        let value = centi_percent(words[1][6..words[1].len()].clone())
+        if words[0] == "some" { some = value }
+        if words[0] == "full" { full = value ?? 0 }
+    }
+    match some { .Some(n) => .Some(Pressure { some_centi: n, full_centi: full }), .None => .None }
+}
+
+/// The place of this process in the unified hierarchy, always absolute and
+/// without a step upwards. An older hierarchy has no such row.
+pub fn parse_cgroup_path(text: str) -> Option<str> {
+    for line in text.lines() {
+        if !line.starts_with("0::/") { continue }
+        let path = line[3..line.len()].clone()
+        if path.len() > 512 { return .None }
+        for part in path.split("/") { if part == ".." { return .None } }
+        return .Some(path)
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MemoryLimit { Unlimited, Bytes(u64) }
+
+pub fn parse_memory_limit(text: str) -> Option<MemoryLimit> {
+    let word = text.trim()
+    if word == "max" { return .Some(.Unlimited) }
+    match parse_u64_opt(word) { .Some(0) | .None => .None, .Some(n) => .Some(.Bytes(n)) }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DeviceId { pub major: u64, pub minor: u64 }
+
+priv fn parse_device(text: str) -> Option<DeviceId> {
+    let parts = text.split(":")
+    if parts.len() != 2 { return .None }
+    let .Some(major) = parse_u64_opt(parts[0]) else { return .None }
+    let .Some(minor) = parse_u64_opt(parts[1]) else { return .None }
+    .Some(DeviceId { major, minor })
+}
+
+/// Octal escapes stand for blanks in mount points.
+priv fn mount_point(text: str) -> str {
+    text.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+}
+
+/// The device behind an absolute path: that of the longest mount point above
+/// it, and of the last mounted one if several share that point.
+pub fn parse_mount_device(text: str, path: str) -> Option<DeviceId> {
+    if !path.starts_with("/") { return .None }
+    let best: Option<DeviceId> = .None
+    let length: u64 = 0
+    for line in text.lines() {
+        let words = words_of(line)
+        if words.len() < 5 { continue }
+        let point = mount_point(words[4])
+        if !(point == "/" || path == point || path.starts_with("${point}/")) || point.len() < length { continue }
+        if parse_device(words[2]) is .Some(id) {
+            best = .Some(id)
+            length = point.len()
+        }
+    }
+    best
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DiskCounters { pub read_bytes: u64, pub written_bytes: u64, pub busy_ms: u64 }
+
+/// Sectors in this file are 512 bytes on every device.
+pub fn parse_disk_counters(text: str, device: DeviceId) -> Option<DiskCounters> {
+    for line in text.lines() {
+        let words = words_of(line)
+        if words.len() < 13 || number_at(words, 0) != .Some(device.major) || number_at(words, 1) != .Some(device.minor) { continue }
+        let .Some(read) = number_at(words, 5) else { return .None }
+        let .Some(written) = number_at(words, 9) else { return .None }
+        let .Some(busy) = number_at(words, 12) else { return .None }
+        if read > std.u64.MAX / 512 || written > std.u64.MAX / 512 { return .None }
+        return .Some(DiskCounters { read_bytes: read * 512, written_bytes: written * 512, busy_ms: busy })
+    }
+    .None
+}
+
+/// A named column of a pair of rows, as `/proc/net/snmp` has them.
+pub fn parse_snmp(text: str, table: str, column: str) -> Option<u64> {
+    let names: Option<Vec<str>> = .None
+    let start = "${table}:"
+    for line in text.lines() {
+        if !line.starts_with(start) { continue }
+        let words = words_of(line)
+        let .Some(head) = names else {
+            names = .Some(words)
+            continue
+        }
+        if head.len() != words.len() { return .None }
+        for i in 1..head.len() { if head[i] == column { return number_at(words, i) } }
+        return .None
+    }
+    .None
+}
+
+/// The soft limit of open files. `unlimited` is no number, so it answers None.
+pub fn parse_open_file_limit(text: str) -> Option<u64> {
+    let start = "Max open files"
+    for line in text.lines() {
+        if line.starts_with(start) { return number_at(words_of(line[start.len()..line.len()].clone()), 0) }
+    }
+    .None
+}

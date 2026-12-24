@@ -102,7 +102,37 @@ fn normalize_cluster(base: u32, marks: [u32]) -> (u32, Vec<u32>) {
             }
         }
     }
-    (root, rest)
+    (root, drawing_order(move rest))
+}
+
+/// The class a Hebrew or Arabic mark is drawn by. Canonical order puts vowels
+/// before the points and doublings that faces expect right on the letter.
+fn drawing_class(ch: u32) -> u32 {
+    let class = order_class(ch)
+    if class >= 10 && class <= 26 {
+        let hebrew: [u32; 17] = [22, 15, 16, 17, 23, 18, 19, 20, 21, 14, 24, 12, 25, 13, 10, 11, 26]
+        return hebrew[(class - 10).to_u64()]
+    }
+    if class == 33 { return 27 }
+    if class >= 27 && class <= 32 { class + 1 } else { class }
+}
+
+/// Marks in canonical order as a face expects them.
+fn drawing_order(move marks: Vec<u32>) -> Vec<u32> {
+    let turned = false
+    for mark in marks { turned = turned || drawing_class(mark) != order_class(mark) }
+    if !turned { return marks }
+    let ranked: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(marks.len())
+    let section: u64 = 0
+    for i in 0..marks.len() {
+        let class = drawing_class(marks[i])
+        if class == 0 { section += 1 }
+        ranked.push(((section * 256 + class.to_u64()) * 65_536 + i, marks[i]))
+    }
+    ranked.sort_by_key { r => r.0 }
+    let out: Vec<u32> = Vec.with_capacity<u32>(marks.len())
+    for r in ranked { out.push(r.1) }
+    out
 }
 
 /// Row of an Arabic letter in `ARABIC_FORMS`.

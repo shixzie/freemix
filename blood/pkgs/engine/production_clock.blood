@@ -37,20 +37,49 @@ priv fn ShowClock.rewind(mut c: ShowClock) {
     c.carry = 0
     c.running = false
     c.expired = false
+    c.anchor = .None
+    c.resume = .None
+}
+
+/// Notes where a timer stands, for a show that restarts.
+priv fn ShowClock.hold_fast(mut c: ShowClock, utc_ms: Option<i64>) {
+    c.resume = .None
+    c.anchor = if c.running { .Some(ClockAnchor { value_ms: c.value_ms, utc_ms }) } else { .None }
+}
+
+/// Where a running timer has to be at `utc`, by its anchor.
+priv fn ShowClock.anchored(c: ShowClock, utc: i64) -> Option<i64> {
+    let anchor = c.anchor?
+    let from = anchor.utc_ms?
+    // A clock set back gives no time back.
+    let gone = std.num.min(std.num.max<i64>(utc - from, 0), 4 * freemix.model.MAX_PRODUCTION_CLOCK_MS)
+    .Some(if c.rule().direction is .Down { anchor.value_ms - gone } else { anchor.value_ms + gone })
 }
 
 /// Counts every running timer. An expiry is reported once.
 pub fn tick_production_clocks(mut show: ShowState, frames: u64, mut events: Vec<EngineEvent>) {
     let rate = show.frame_rate
+    let utc_ms = show.utc_ms
     for clock in mut show.clocks {
         if !clock.running || !clock.is_timer() { continue }
+        let news = false
         let rule = clock.rule()
         let (elapsed, carry) = clock_span(frames, clock.carry, rate)
         clock.carry = carry
         let value = if rule.direction is .Down { clock.value_ms - elapsed } else { clock.value_ms + elapsed }
+        if utc_ms is .Some(utc) {
+            let there = clock.anchored(utc)
+            if clock.resume == .Some(true) {
+                value = there ?? value
+                clock.resume = .None
+                news = true
+            } else if there.is_none() || (there is .Some(at) && std.i64.unsigned_abs(at - value) > 1_000) {
+                // The clock of the machine was set, or was not known before.
+                clock.anchor = .Some(ClockAnchor { value_ms: value, utc_ms })
+            }
+        }
         let end = freemix.model.MAX_PRODUCTION_CLOCK_MS
         clock.value_ms = std.num.max(-end, std.num.min(value, end))
-        let news = false
         if value <= -end || value >= end {
             clock.running = false
             clock.carry = 0
@@ -65,6 +94,7 @@ pub fn tick_production_clocks(mut show: ShowState, frames: u64, mut events: Vec<
                 clock.carry = 0
             }
         }
+        if !clock.running { clock.anchor = .None }
         if news { events.push(.ClockChanged { name: clock.name.clone() }) }
     }
 }
@@ -116,6 +146,7 @@ pub fn apply_production_clock(mut show: ShowState, name: str, operation: ClockOp
             clock.carry = 0
         }
     }
+    clock.hold_fast(show.utc_ms)
     show.clocks[at] = move clock
     events.push(.ClockChanged { name: name.clone() })
     .Ok(())
@@ -127,7 +158,8 @@ pub fn apply_production_clock(mut show: ShowState, name: str, operation: ClockOp
 @derive(Eq, Show, std.Json)
 pub enum ProductionClockEdit {
     /// Adds a clock, or replaces the one with the same ID where it stands.
-    Put { clock: freemix.model.ProductionClock, setup: freemix.model.ProductionClockSetup, index: Option<u64> = .None }
+    Put { clock: freemix.model.ProductionClock, setup: freemix.model.ProductionClockSetup, index: Option<u64> = .None,
+        zone: Option<freemix.clock.ZoneRules> = .None }
     Remove { clock: u64 }
 }
 
@@ -138,8 +170,10 @@ pub fn ShowState.saved_clock_index(show: ShowState, id: u64) -> Option<u64> {
     .None
 }
 
-/// Every timer starts stopped at its preset, also after a restart.
-pub fn restore_production_clocks(clocks: [freemix.model.ProductionClock], setups: [freemix.model.ProductionClockSetup])
+/// A timer without a saved run starts stopped at its preset. One that ran
+/// when it was saved goes on from its anchor with the next frame.
+pub fn restore_production_clocks(clocks: [freemix.model.ProductionClock], setups: [freemix.model.ProductionClockSetup],
+    zones: Vec<freemix.model.ProductionClockZone> = [], runs: Vec<freemix.model.ProductionClockRun> = [])
     -> Vec<ShowClock> {
     let out: Vec<ShowClock> = []
     for saved in clocks {
@@ -147,7 +181,18 @@ pub fn restore_production_clocks(clocks: [freemix.model.ProductionClock], setups
             name: saved.name.clone(), saved: .Some(saved.clone()),
             setup: .Some(freemix.model.production_clock_setup(setups, saved.id)),
         }
+        for z in zones { if z.clock == saved.id { row.zone = .Some(z.rules.clone()) } }
         row.rewind()
+        for run in runs {
+            if run.clock != saved.id { continue }
+            row.value_ms = run.value_ms
+            row.running = run.running
+            row.expired = run.expired
+            if run.running {
+                row.anchor = .Some(ClockAnchor { value_ms: run.value_ms, utc_ms: run.utc_ms })
+                if run.utc_ms.is_some() { row.resume = .Some(true) }
+            }
+        }
         out.push(move row)
     }
     out
@@ -171,6 +216,33 @@ pub fn saved_production_clock_setups(show: ShowState) -> Vec<freemix.model.Produ
     out
 }
 
+pub fn saved_production_clock_zones(show: ShowState) -> Vec<freemix.model.ProductionClockZone> {
+    let out: Vec<freemix.model.ProductionClockZone> = []
+    for row in show.clocks {
+        if row.saved is .Some(d) && row.zone is .Some(rules) {
+            out.push(freemix.model.ProductionClockZone { clock: d.id, rules: rules.clone() })
+        }
+    }
+    out
+}
+
+/// Timers that run or are not at their preset. A running one is saved by its
+/// anchor, which stays the same while it counts.
+pub fn saved_production_clock_runs(show: ShowState) -> Vec<freemix.model.ProductionClockRun> {
+    let out: Vec<freemix.model.ProductionClockRun> = []
+    for row in show.clocks {
+        let .Some(d) = row.saved.clone() else { continue }
+        if !row.is_timer() || (!row.running && !row.expired && row.value_ms == row.rule().preset_ms) { continue }
+        let run = freemix.model.ProductionClockRun { clock: d.id, value_ms: row.value_ms, running: row.running, expired: row.expired }
+        if row.running && row.anchor is .Some(anchor) {
+            run.value_ms = anchor.value_ms
+            run.utc_ms = anchor.utc_ms
+        }
+        out.push(run)
+    }
+    out
+}
+
 /// Whether removing `input` would leave a saved clock without its source.
 pub fn production_clock_uses_input(show: ShowState, input: freemix.types.InputId) -> bool {
     show.clocks.any { row => row.saved is .Some(d) && d.kind is .MediaRemaining { input: source } && source == .Some(input) }
@@ -181,7 +253,7 @@ pub fn production_clock_inverse(show: ShowState, edit: ProductionClockEdit) -> O
     let id = match edit { .Put { clock, .. } => clock.id, .Remove { clock } => clock }
     let .Some(at) = show.saved_clock_index(id) else { return .Some(.Remove { clock: id }) }
     let old = show.clocks[at].saved.clone()?
-    .Some(.Put { clock: old, setup: show.clocks[at].rule(), index: .Some(at) })
+    .Some(.Put { clock: old, setup: show.clocks[at].rule(), index: .Some(at), zone: show.clocks[at].zone.clone() })
 }
 
 priv fn reject_clock_edit(why: freemix.model.ModelError) -> freemix.command.Rejection {
@@ -193,6 +265,8 @@ priv fn reject_clock_edit(why: freemix.model.ModelError) -> freemix.command.Reje
         .Invalid { field, .. } if field == "production_clocks.name" =>
             reject_invalid("name", "invalid_clock_name", "production clock name is invalid"),
         .OutOfRange { field } => reject_invalid(field, "out_of_range", "the clock's setup does not fit"),
+        .Invalid { field, .. } if field.starts_with("production_clock_zones") =>
+            reject_invalid("zone", "invalid_zone", "the production clock's time zone rules are missing or invalid"),
         _ => reject_invalid("clock", "invalid_clock", "the production clock is invalid"),
     }
 }
@@ -211,11 +285,11 @@ pub fn edit_production_clock(mut show: ShowState, edit: ProductionClockEdit, mut
             show.clocks = show.clocks.filter { row => !(row.saved is .Some(d) && d.id == clock) }
             events.push(.ClockChanged { name })
         },
-        .Put { clock, setup, index } => {
+        .Put { clock, setup, index, zone } => {
             if setup.clock != clock.id { return .Err(reject_invalid("clock", "clock_mismatch", "the setup is another clock's")) }
             // A clock an operation made up gives way to a saved one.
             let rows: Vec<ShowClock> = show.clocks.filter { row => row.saved.is_some() || row.name != clock.name }
-            let next = ShowClock { name: clock.name.clone(), saved: .Some(clock.clone()), setup: .Some(setup) }
+            let next = ShowClock { name: clock.name.clone(), saved: .Some(clock.clone()), setup: .Some(setup), zone: zone.clone() }
             next.rewind()
             let found: Option<u64> = .None
             for i in 0..rows.len() { if rows[i].saved is .Some(d) && d.id == clock.id { found = .Some(i) } }
@@ -223,7 +297,7 @@ pub fn edit_production_clock(mut show: ShowState, edit: ProductionClockEdit, mut
                 let old = rows[at].clone()
                 let same_kind = old.saved is .Some(d) && d.kind == clock.kind
                 if same_kind && old.rule().counts_like(setup) {
-                    next = ShowClock { name: next.name.clone(), saved: next.saved.clone(), setup: next.setup, ..old }
+                    next = ShowClock { name: next.name.clone(), saved: next.saved.clone(), setup: next.setup, zone: next.zone.clone(), ..old }
                 }
                 rows[at] = move next
             } else {
@@ -251,6 +325,11 @@ pub fn edit_production_clock(mut show: ShowState, edit: ProductionClockEdit, mut
             if (try freemix.model.validate_production_clock_setups(clocks, setups, inputs)) is .Err(why) {
                 return .Err(reject_clock_edit(why))
             }
+            let zones: Vec<freemix.model.ProductionClockZone> = []
+            for row in rows {
+                if row.saved is .Some(d) && row.zone is .Some(rules) { zones.push(freemix.model.ProductionClockZone { clock: d.id, rules: rules.clone() }) }
+            }
+            if (try freemix.model.validate_production_clock_zones(clocks, zones)) is .Err(why) { return .Err(reject_clock_edit(why)) }
             show.clocks = move rows
             events.push(.ClockChanged { name: clock.name.clone() })
         },
@@ -260,8 +339,9 @@ pub fn edit_production_clock(mut show: ShowState, edit: ProductionClockEdit, mut
 
 // ------------------------------- readings -------------------------------
 
+/// `Stopped` holds the length of a recording that has ended.
 @derive(Copy, Eq, Show)
-pub enum ProductionClockPhase { Idle, Running, Paused, Expired, Unavailable }
+pub enum ProductionClockPhase { Idle, Running, Paused, Expired, Stopped, Unavailable }
 
 @derive(Eq, Show)
 pub struct ProductionClockReading {
@@ -272,6 +352,8 @@ pub struct ProductionClockReading {
     pub text: str
     /// Stays set while a timer runs past its target.
     pub expired: bool
+    /// The value falls, so its text rounds up.
+    pub down: bool = false
 }
 
 priv fn two_digits(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
@@ -304,7 +386,44 @@ priv fn clock_reading(show: ShowState, clock: ShowClock, utc_ms: Option<i64>) ->
     let phase = ProductionClockPhase.Unavailable
     let value: Option<i64> = .None
     let down = rule.direction is .Down
+    let past = false
     match kind {
+        .ZoneTime => if utc_ms is .Some(utc) && clock.zone is .Some(rules) {
+            let offset = rules.at(std.i64.div_floor(utc, 1000)).utc_offset_seconds.to_i64() * 1000
+            value = .Some(std.i64.rem_floor(std.i64.rem_floor(utc, DAY_MS) + offset, DAY_MS))
+            phase = .Running
+        },
+        .ZoneTarget { at, up, overrun } => {
+            down = !up
+            if utc_ms is .Some(utc) && clock.zone is .Some(rules) {
+                let distance = at.distance_ms(rules, utc, up)
+                past = at.date.is_some() && !up && distance <= 0
+                if up && distance < 0 {
+                    phase = .Idle
+                    distance = 0
+                } else if past && !overrun {
+                    phase = .Expired
+                    distance = 0
+                } else { phase = .Running }
+                value = .Some(distance)
+            }
+        },
+        .ReplayDeck { deck, remaining } => {
+            down = remaining
+            let (now, at) = deck_reading(show, deck, remaining)
+            phase = now
+            value = at
+        },
+        .Recorder { slot } => {
+            let (now, at) = recording_reading(show, .Recorder(slot))
+            phase = now
+            value = at
+        },
+        .IsoTake => {
+            let (now, at) = recording_reading(show, .Iso)
+            phase = now
+            value = at
+        },
         .ShowElapsed => {
             value = .Some(clock.value_ms)
             phase = if clock.running { .Running } else if clock.expired && !rule.overrun { .Expired }
@@ -330,7 +449,7 @@ priv fn clock_reading(show: ShowState, clock: ShowClock, utc_ms: Option<i64>) ->
         },
     }
     ProductionClockReading {
-        name: clock.name.clone(), phase, value_ms: value, expired: clock.expired || phase is .Expired,
+        name: clock.name.clone(), phase, value_ms: value, expired: clock.expired || past || phase is .Expired, down,
         text: match value { .Some(ms) => production_clock_text(ms, rule.format, down), .None => UNREAD_CLOCK_TEXT },
     }
 }
@@ -392,9 +511,8 @@ pub fn bind_production_clocks(show: ShowState, mut scene: freemix.titles.TitleSc
         let row = show.clocks[at].clone()
         let read = clock_reading(show, row, utc_ms)
         let text = read.text.clone()
-        if read.value_ms is .Some(ms) && !(row.saved is .Some(d) && d.kind is .TimeOfDay) {
-            let down = row.rule().direction is .Down || !row.is_timer()
-            text = title_clock_text(ms, spec.format, down)
+        if read.value_ms is .Some(ms) && !(row.saved is .Some(d) && d.kind is .TimeOfDay | .ZoneTime) {
+            text = title_clock_text(ms, spec.format, read.down)
         }
         key.push("${i}:${text.len()}:${text};")
         let id = freemix.titles.FieldId.new(next)

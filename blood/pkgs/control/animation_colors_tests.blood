@@ -1,0 +1,64 @@
+namespace freemix.control
+
+priv fn cck_show() -> freemix.engine.ShowState {
+    let show = kfd_show(2)
+    for i in 0..show.scenes.len() {
+        if show.scenes[i].id.value == 5 { show.scenes[i].layers[0].key = .Some(.Chroma(freemix.model.ChromaLayerKey { red: 1, green: 200, blue: 3 })) }
+    }
+    show
+}
+
+test "color keys: targets name the colors they have and changes to others are refused" {
+    let show = cck_show()
+    for owner in [kfd_scene_owner(), kfd_title_owner()] {
+        let query = freemix.protocol.AnimationQuery { owner, part: .Targets, offset: 0, at: .Some(7) }
+        let .Ok(page) = kfd_ask(show, 7, query) else { assert false; return }
+        page.validate()?
+        let .Targets { targets, .. } = page.reply else { assert false; return }
+        if owner.is_title() {
+            assert targets[0].colors == .Some(freemix.protocol.AnimationColors { fill: .Some("#FFFFFFFF"), background: .Some("#00000000") })
+        } else {
+            assert targets[0].colors == .Some(freemix.protocol.AnimationColors { key: .Some("#01C803FF") }) && targets[1].colors.is_none()
+        }
+    }
+    let keys = "0,#00FF00FF,0;30,#0000FFFF,20"
+    let cases: [(freemix.protocol.AnimationOwner, u64, str, str, str); 7] = [
+        (kfd_scene_owner(), 1, "key_color", keys.clone(), ""),
+        (kfd_scene_owner(), 2, "key_color", keys.clone(), "no_such_color"),
+        (kfd_scene_owner(), 1, "key_color", "0,#00FF0080,0", "out_of_range"),
+        (kfd_scene_owner(), 1, "key_color", "0,5,0", "invalid_animation_change"),
+        (kfd_title_owner(), 1, "FillColor", keys.clone(), ""),
+        (kfd_title_owner(), 1, "BackgroundColor", "0,#00FF0080,19", ""),
+        (kfd_title_owner(), 1, "ShadowColor", keys, "no_such_color"),
+    ]
+    for c in cases { assert kfd_refusal(show, kfd_change(c.0, [kfd_track(c.1, c.2, c.3)])) == c.4 }
+}
+
+test "color keys: a save is journaled once, reads back exactly, and undo and redo restore it" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = aia_core()?
+        let peer = pc_caller(.Graphics)
+        let sent = kfd_track(1, "FillColor", "0,#FF0000FF,20;30,#0A1B2C3D,6")
+        let start = aia_state(core)
+        let cmd = aia_cmd("tint", 0, kfd_change(kfd_title_owner(), [sent.clone()]))?
+        assert pc_accepted_revision(recovery_submit(mut core, peer, cmd)?) == 1 && core.journal_sequence == 1
+        let saved = aia_state(core)
+        let .Ok(page) = kfd_ask(core.show(), 1, freemix.protocol.AnimationQuery { owner: kfd_title_owner(), part: .Tracks, offset: 0 }) else { assert false; return }
+        page.validate()?
+        assert page.reply is .Tracks { tracks, .. } && tracks.contains(sent)
+        // Recovered from the journal, the colors are the same.
+        let back = recover_control_core(aia_config(), AIA_ROOT)?
+        assert back.show().title_animation(tk_input(2)) == saved.1 && saved.1.is_some()
+        let (_, history) = aia_event(core)?
+        let .Some(edit) = history.next_undo else { assert false; return }
+        let undo = pc_cmd("undo", "undo", .Undo { expected_edit: edit })
+        assert pc_accepted_revision(recovery_submit(mut core, pc_caller(.Admin), undo)?) == 2 && aia_state(core) == start
+        let (_, undone) = aia_event(core)?
+        let .Some(again) = undone.next_redo else { assert false; return }
+        let redo = pc_cmd("redo", "redo", .Redo { expected_edit: again })
+        assert pc_accepted_revision(recovery_submit(mut core, pc_caller(.Admin), redo)?) == 3 && aia_state(core) == saved
+        // The exact revision is still needed.
+        let late = aia_cmd("late", 0, kfd_change(kfd_title_owner(), [kfd_track(1, "FillColor", "")]))?
+        assert aia_reason(recovery_submit(mut core, peer, late)?).0 == .Some(.RevisionConflict) && aia_state(core) == saved
+    }
+}

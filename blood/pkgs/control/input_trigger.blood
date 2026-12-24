@@ -85,6 +85,7 @@ pub struct InputTriggers {
     priv next_seq: u64
     priv journal_failures: u64
     priv journal_next: u64
+    priv echo: TriggerEcho = TriggerEcho {}
 }
 
 /// What the authority said, and what its commit made the watch match.
@@ -157,9 +158,10 @@ pub fn InputTriggers.cancel(mut triggers: InputTriggers, rule: Option<u64>, fram
 }
 
 priv fn InputTriggers.accept(mut triggers: InputTriggers, at: u64, input: freemix.types.InputId, generation: u64, hit: u64,
-    now: u64, depth: u64) -> Option<InputTriggerOutcome> {
+    now: u64, from: u64) -> Option<InputTriggerOutcome> {
     if triggers.rows[at].stopped { return .None }
     let rule = triggers.rows[at].rule.clone()
+    let depth = if rule.event.is_speech() { std.num.max(from, trigger_echo_depth(triggers.echo, hit)) } else { from }
     if hit.saturating_sub(triggers.rows[at].window) >= INPUT_TRIGGER_WINDOW_FRAMES {
         triggers.rows[at].window = hit
         triggers.rows[at].hits = 0
@@ -268,11 +270,13 @@ pub fn run_input_triggers(mut core: ControlCore, mut triggers: InputTriggers, mu
         let item = triggers.pending[at]
         let revision = core.revision()
         let armed = !core.trigger_grants.rows.is_empty()
+        let controls = trigger_speaker_controls(core)
         let reply = submit(mut core, input_trigger_command(item, frame, revision))
         let signals = reply.signals.clone()
         match reply.result {
             .Ok(.Accepted { revision: saved, .. }) => {
                 triggers.journal_failures = 0
+                if trigger_speaker_controls(core) != controls { note_trigger_echo(mut triggers.echo, core, item.depth + 1, frame) }
                 let _ = triggers.pending.try_remove(at)
                 triggers.note(item.rule, frame, .Fired { revision: saved })
             },

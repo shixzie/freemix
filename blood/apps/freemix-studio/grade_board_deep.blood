@@ -1,0 +1,170 @@
+namespace freemix_studio_main
+
+// Wheels, curves and the LUT on the Grade page (SW-019), without AppKit. They
+// are part of the same draft and its undo. Wheels are typed in the terms of an
+// ASC CDL, a curve as the list of its points.
+
+priv const GB_WHEEL_NAMES: [str; 4] = ["Lift / Negros", "Power / Potencia", "Gain / Ganancia", "Offset / Desplazamiento"]
+priv const GB_CHANNEL_NAMES: [str; 4] = ["master / general", "red / rojo", "green / verde", "blue / azul"]
+
+priv fn gb_wheel_get(w: freemix.color.GradeWheels, n: u8) -> i32 {
+    let wheel = match n / 4 { 0 => w.lift, 1 => w.power, 2 => w.gain, _ => w.offset }
+    match n % 4 { 0 => wheel.master, 1 => wheel.red, 2 => wheel.green, _ => wheel.blue }
+}
+
+priv fn gb_wheel_set(w: freemix.color.GradeWheels, n: u8, value: i32) -> freemix.color.GradeWheels {
+    let out = w
+    let wheel = match n / 4 { 0 => w.lift, 1 => w.power, 2 => w.gain, _ => w.offset }
+    match n % 4 { 0 => { wheel.master = value }, 1 => { wheel.red = value }, 2 => { wheel.green = value }, _ => { wheel.blue = value } }
+    match n / 4 { 0 => { out.lift = wheel }, 1 => { out.power = wheel }, 2 => { out.gain = wheel }, _ => { out.offset = wheel } }
+    out
+}
+
+priv fn gb_curve_get(c: freemix.color.GradeCurveSet, n: u8) -> Option<freemix.color.GradeCurve> {
+    match n { 0 => c.master, 1 => c.red, 2 => c.green, _ => c.blue }
+}
+
+priv fn gb_deep_text(field: GbField, v: freemix.protocol.GradeDeskValues) -> str {
+    let depth = v.depth ?? freemix.color.GradeDepth {}
+    let wheels = depth.wheels ?? freemix.color.GradeWheels.neutral()
+    match field {
+        .Wheel(n) => designer_decimal(gb_wheel_get(wheels, n).to_i64(), 6),
+        .WheelSaturation => designer_decimal(wheels.saturation.to_i64(), 4),
+        .Curve(n) => (gb_curve_get(depth.curves ?? freemix.color.GradeCurveSet {}, n) ?? freemix.color.GradeCurve.identity()).text(),
+        .LutMix => if depth.lut is .Some(chosen) { designer_decimal(chosen.mix.to_i64(), 1) } else { "" },
+        _ => "",
+    }
+}
+
+/// `now` with the typed part, or `None` if a grade cannot have it.
+priv fn gb_deep_typed(field: GbField, text: str, now: freemix.protocol.GradeDeskValues) -> Option<freemix.protocol.GradeDeskValues> {
+    let depth = now.depth ?? freemix.color.GradeDepth {}
+    let wheels = depth.wheels ?? freemix.color.GradeWheels.neutral()
+    match field {
+        .Wheel(_) | .WheelSaturation => {
+            let value = designer_parse(text, if field is .WheelSaturation { 4 } else { 6 })?
+            if value < -100_000_000 || value > 100_000_000 { return .None }
+            if field is .Wheel(n) { wheels = gb_wheel_set(wheels, n, value.to_i32()) } else { wheels.saturation = value.to_i32() }
+            depth.wheels = .Some(wheels)
+        }
+        .Curve(n) => {
+            // Nothing is no curve.
+            let made: Option<freemix.color.GradeCurve> = .None
+            if !text.trim().is_empty() { made = .Some(freemix.color.grade_curve(text.trim().clone())?) }
+            let set = depth.curves ?? freemix.color.GradeCurveSet {}
+            match n { 0 => { set.master = made }, 1 => { set.red = made }, 2 => { set.green = made }, _ => { set.blue = made } }
+            depth.curves = .Some(set)
+        }
+        .LutMix => {
+            let value = designer_parse(text, 1)?
+            if value < 0 || value > freemix.color.MAX_DEPTH_LUT_MIX.to_i64() { return .None }
+            let chosen = depth.lut?
+            chosen.mix = value.to_u32()
+            depth.lut = .Some(chosen)
+        }
+        _ => return .None,
+    }
+    if (try depth.validate()).is_err() { return .None }
+    let out = now
+    out.depth = .Some(depth)
+    .Some(out)
+}
+
+priv fn gb_deep_need(field: GbField) -> str {
+    match field {
+        .Wheel(n) => match n / 4 {
+            0 => "Lift is -1 to 1, and never above gain. / Los negros van de -1 a 1 y nunca por encima de la ganancia.",
+            1 => "Power is 0.1 to 10. / La potencia va de 0.1 a 10.",
+            2 => "Gain is 0 to 16, and never below lift. / La ganancia va de 0 a 16 y nunca por debajo de los negros.",
+            _ => "Offset is -4 to 4. / El desplazamiento va de -4 a 4.",
+        },
+        .WheelSaturation => "This saturation is 0 to 400 percent. / Esta saturación va de 0 a 400 por ciento.",
+        .Curve(_) => "A curve is 2 to 16 points such as 0,0 5000,6000 10000,10000, from input 0 to input 10000. / Una curva son de 2 a 16 puntos como 0,0 5000,6000 10000,10000, de la entrada 0 a la 10000.",
+        .LutMix => "The LUT's part is 0 to 100 percent. / La parte de la LUT va de 0 a 100 por ciento.",
+        _ => "The text is too long. / El texto es demasiado largo.",
+    }
+}
+
+priv fn gb_deep_name(field: GbField) -> str {
+    match field {
+        .Wheel(n) => gb_both(GB_WHEEL_NAMES[(n / 4).to_u64()], GB_CHANNEL_NAMES[(n % 4).to_u64()]),
+        .WheelSaturation => "Saturation of the wheels, percent / Saturación de las ruedas, por ciento",
+        .Curve(n) => gb_both("Curve, / Curva,", GB_CHANNEL_NAMES[n.to_u64()]),
+        .LutMix => "Part of the LUT, percent / Parte de la LUT, por ciento",
+        .LutAsset => "LUT file in the project / Archivo LUT del proyecto",
+        _ => "Name for the LUT / Nombre para la LUT",
+    }
+}
+
+priv fn gb_deep_help(field: GbField) -> str {
+    match field {
+        .Wheel(n) => match n / 4 {
+            0 => "-1 to 1, where 0 is neutral. Moves black and leaves white. / De -1 a 1; 0 es neutro. Mueve el negro y deja el blanco.",
+            1 => "0.1 to 10, where 1 is neutral. Less brightens the middle. It is 1 divided by gamma. / De 0.1 a 10; 1 es neutro. Menos aclara los medios. Es 1 dividido entre gamma.",
+            2 => "0 to 16, where 1 is neutral. Moves white and leaves black. / De 0 a 16; 1 es neutro. Mueve el blanco y deja el negro.",
+            _ => "-4 to 4, where 0 is neutral. Moves everything alike. / De -4 a 4; 0 es neutro. Mueve todo por igual.",
+        },
+        .WheelSaturation => "0 to 400, where 100 is neutral. It follows the wheels. / De 0 a 400; 100 es neutro. Va después de las ruedas.",
+        .Curve(_) => "Points as input,output in hundredths of a percent, with spaces between them. Empty for no curve. / Puntos como entrada,salida en centésimas de por ciento, separados por espacios. Vacío, sin curva.",
+        .LutMix => "0 to 100. The LUT is the last step. / De 0 a 100. La LUT es el último paso.",
+        .LutAsset => "A .cube file among the assets of the project, as asset://looks/film.cube. / Un archivo .cube entre los recursos del proyecto, como asset://looks/film.cube.",
+        _ => "Shown in the list of LUTs. / Se muestra en la lista de LUT.",
+    }
+}
+
+// ---- Presses ----------------------------------------------------------------
+
+priv fn gb_lut_import(s: GbState) -> freemix.protocol.GradeDeskCommand {
+    freemix.protocol.GradeDeskCommand { operation: .LutImport { name: s.lut_name.clone(), asset: s.lut_asset.clone() } }
+}
+
+priv fn gb_deep_refusal(s: GbState, tag: i64) -> str {
+    let depth = s.values.depth ?? freemix.color.GradeDepth {}
+    let choose = "Choose a LUT in the list. / Elige una LUT en la lista."
+    match tag {
+        GB_LUT_IMPORT => {
+            let why = gb_library_refusal(s)
+            if !why.is_empty() { return why }
+            if (try gb_lut_import(s).validate()).is_err() { return "Type a .cube file of the project and a name. / Escribe un archivo .cube del proyecto y un nombre." }
+            if s.source is .Some(source) && (source.luts.any { row => row.name == s.lut_name }) { return "Another LUT has that name. / Otra LUT tiene ese nombre." }
+            ""
+        }
+        GB_LUT_REMOVE => {
+            let why = gb_library_refusal(s)
+            if !why.is_empty() { return why }
+            if s.lut == 0 { return choose }
+            if depth.lut is .Some(chosen) && chosen.lut == s.lut { "The draft uses this LUT. / El borrador usa esta LUT." } else { "" }
+        }
+        GB_LUT_USE => {
+            let why = gb_edit_refusal(s)
+            if !why.is_empty() { return why }
+            if s.lut == 0 { return choose }
+            if depth.lut is .Some(chosen) && chosen.lut == s.lut { "The draft uses this LUT already. / El borrador ya usa esta LUT." } else { "" }
+        }
+        _ => {
+            let why = gb_edit_refusal(s)
+            if !why.is_empty() { return why }
+            if tag == GB_LUT_NONE { return if depth.lut.is_none() { "The draft has no LUT. / El borrador no tiene LUT." } else { "" } }
+            if s.values.depth.is_none() { "The draft has no wheels, curves or LUT. / El borrador no tiene ruedas, curvas ni LUT." } else { "" }
+        }
+    }
+}
+
+/// The draft's depth after one of its buttons.
+priv fn gb_deep_pressed(s: GbState, tag: i64) -> Option<freemix.color.GradeDepth> {
+    if tag == GB_DEEP_CLEAR { return .None }
+    let depth = s.values.depth ?? freemix.color.GradeDepth {}
+    let mix = if depth.lut is .Some(old) { old.mix } else { freemix.color.MAX_DEPTH_LUT_MIX }
+    depth.lut = if tag == GB_LUT_USE { .Some(freemix.color.GradeLutUse { lut: s.lut, mix }) } else { .None }
+    .Some(depth)
+}
+
+/// The parts that the draft has, for the line that says what Apply sends.
+priv fn gb_deep_summary(v: freemix.protocol.GradeDeskValues, lang: freemix.ui.GuideLanguage) -> str {
+    let .Some(depth) = v.depth else { return "" }
+    let out = ""
+    if depth.wheels.is_some() { out.push(" · ${vs_say("wheels / ruedas", lang)}") }
+    if depth.curves.is_some() { out.push(" · ${vs_say("curves / curvas", lang)}") }
+    if depth.lut is .Some(chosen) { out.push(" · LUT ${chosen.lut}, ${designer_decimal(chosen.mix.to_i64(), 1)} %") }
+    out
+}

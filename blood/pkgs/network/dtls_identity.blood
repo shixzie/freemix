@@ -1,0 +1,194 @@
+/// The daemon's DTLS identity: a P-256 key and a self-signed certificate made for one session, and
+/// the reader for the guest's certificate. WebRTC trusts neither certificate as such; each side
+/// compares its SHA-256 with the `a=fingerprint` that came through signalling (RFC 8122, RFC 8827).
+///
+/// Curve arithmetic, ECDSA and the DER reader are the `tls` package's. UNAUDITED.
+namespace freemix.network
+
+/// Random bytes for one association, drawn once so the handshake itself is deterministic.
+pub struct DtlsEntropy {
+    priv server_random: [u8; 32]
+    priv exchange_key: [u8; 32]
+    priv cookie_key: [u8; 32]
+}
+
+/// `.None` when the exchange key is not a P-256 scalar, about once in 2^32 draws.
+pub fn DtlsEntropy.from_bytes(server_random: [u8; 32], exchange_key: [u8; 32], cookie_key: [u8; 32]) -> Option<DtlsEntropy> {
+    if !tls.p256_scalar_valid(exchange_key) { return .None }
+    .Some(DtlsEntropy { server_random, exchange_key, cookie_key })
+}
+
+pub fn DtlsEntropy.draw() -> DtlsEntropy needs { std.sys.Random } fails { std.os.Errno } {
+    let server_random = dtls_random32()?
+    let cookie_key = dtls_random32()?
+    let key = dtls_random_scalar()?
+    DtlsEntropy { server_random, exchange_key: key, cookie_key }
+}
+
+priv fn dtls_random32() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(32)?
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    out
+}
+
+priv fn dtls_random_scalar() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let key = dtls_random32()?
+    while !tls.p256_scalar_valid(key) { key = dtls_random32()? }
+    key
+}
+
+/// No `Show`: it holds the private key.
+pub struct DtlsIdentity {
+    priv key: [u8; 32]
+    priv certificate: Vec<u8>
+}
+
+/// Makes a certificate valid from `from` to `until`, in Unix seconds. `.None` when `key` is not a
+/// P-256 scalar or the times are outside 1970..=2049.
+pub fn DtlsIdentity.from_key(key: [u8; 32], serial: [u8; 8], from: u64, until: u64) -> Option<DtlsIdentity> {
+    if !tls.p256_scalar_valid(key) || from > until || until > 2_524_607_999 { return .None }
+    .Some(DtlsIdentity { key, certificate: dtls_certificate(key, serial, from, until) })
+}
+
+/// A fresh identity good for 30 days from a day ago, which absorbs a guest's slow clock.
+pub fn DtlsIdentity.generate(now_seconds: u64) -> Option<DtlsIdentity> needs { std.sys.Random } fails { std.os.Errno } {
+    let key = dtls_random_scalar()?
+    let raw = std.sys.Random.bytes(8)?
+    let serial: [u8; 8] = [0; 8]
+    for i in 0..8 { serial[i] = raw[i] }
+    let from = if now_seconds > 86_400 { now_seconds - 86_400 } else { 0 }
+    let made = DtlsIdentity.from_key(key, serial, from, now_seconds + 30 * 86_400)
+    std.mem.volatile_zero(mut key)
+    made
+}
+
+pub fn DtlsIdentity.certificate(d: DtlsIdentity) -> Vec<u8> { d.certificate.clone() }
+
+/// The value for `a=fingerprint` in our description.
+pub fn DtlsIdentity.fingerprint(d: DtlsIdentity) -> WebrtcFingerprint fails { WebrtcSdpError } {
+    let digest = std.crypto.sha256(d.certificate.view_of())
+    WebrtcFingerprint.new(digest[..].to_vec())?
+}
+
+pub fn DtlsIdentity.wipe(mut d: DtlsIdentity) -> () { std.mem.volatile_zero(mut d.key) }
+
+priv fn dtls_der(mut out: std.bytes.Bytes, tag: u8, body: [u8]) -> () requires body.len <= 0xffff {
+    out.push_byte(tag)
+    if body.len >= 256 {
+        out.push_byte(0x82)
+        out.push_u16_be(body.len.to_u16())
+    } else {
+        if body.len >= 128 { out.push_byte(0x81) }
+        out.push_byte(body.len.to_u8())
+    }
+    out.push_bytes(body)
+}
+
+/// UTCTime, which RFC 5280 §4.1.2.5 requires through 2049.
+priv fn dtls_utc_time(seconds: u64) -> str {
+    let days = seconds / 86_400
+    let rest = seconds % 86_400
+    // Civil date from days since 1970 (Hinnant), for years from 1970 on.
+    let z = days + 719_468
+    let era = z / 146_097
+    let doe = z % 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    let text = std.bytes.Bytes.with_capacity(13)
+    for part in [year % 100, month, day, rest / 3600, rest / 60 % 60, rest % 60] {
+        text.push_byte('0' + (part / 10).to_u8())
+        text.push_byte('0' + (part % 10).to_u8())
+    }
+    text.push_byte('Z')
+    text.to_str() ?? ""
+}
+
+priv const DTLS_ECDSA_SHA256: [u8; 10] = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+priv const DTLS_EC_P256: [u8; 19] = [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+
+/// X.509 v3 without extensions, issuer and subject `CN=FreeMix`. Without a keyUsage extension the
+/// key may sign a handshake; the `tls` package's own authority certificate forbids that.
+priv fn dtls_certificate(key: [u8; 32], serial: [u8; 8], from: u64, until: u64) -> Vec<u8> {
+    let algorithm = std.bytes.Bytes.new()
+    dtls_der(mut algorithm, 0x30, DTLS_ECDSA_SHA256)
+    let tbs = std.bytes.Bytes.with_capacity(256)
+    tbs.push_bytes([0xa0, 0x03, 0x02, 0x01, 0x02])
+    // Positive and without a redundant leading zero.
+    let number = serial
+    number[0] = (number[0] & 0x7f) | 0x40
+    dtls_der(mut tbs, 0x02, number)
+    tbs.push_bytes(algorithm.view_of())
+    let common = std.bytes.Bytes.new()
+    common.push_bytes([0x06, 0x03, 0x55, 0x04, 0x03])
+    dtls_der(mut common, 0x0c, std.bytes.of_str("FreeMix"))
+    let pair = std.bytes.Bytes.new()
+    dtls_der(mut pair, 0x30, common.view_of())
+    let set = std.bytes.Bytes.new()
+    dtls_der(mut set, 0x31, pair.view_of())
+    dtls_der(mut tbs, 0x30, set.view_of())
+    let validity = std.bytes.Bytes.new()
+    dtls_der(mut validity, 0x17, std.bytes.of_str(dtls_utc_time(from)))
+    dtls_der(mut validity, 0x17, std.bytes.of_str(dtls_utc_time(until)))
+    dtls_der(mut tbs, 0x30, validity.view_of())
+    dtls_der(mut tbs, 0x30, set.view_of())
+    let spki = std.bytes.Bytes.new()
+    dtls_der(mut spki, 0x30, DTLS_EC_P256)
+    let point = std.bytes.Bytes.new()
+    point.push_byte(0)
+    tls.p256_public(key, mut point)
+    dtls_der(mut spki, 0x03, point.view_of())
+    dtls_der(mut tbs, 0x30, spki.view_of())
+    let signed = std.bytes.Bytes.with_capacity(300)
+    dtls_der(mut signed, 0x30, tbs.view_of())
+    let signature = tls.ecdsa_p256_sign(key, std.crypto.sha256(signed.view_of()))
+    let bits = std.bytes.Bytes.new()
+    bits.push_byte(0)
+    bits.push_bytes(signature.view_of())
+    signed.push_bytes(algorithm.view_of())
+    dtls_der(mut signed, 0x03, bits.view_of())
+    let out = std.bytes.Bytes.with_capacity(320)
+    dtls_der(mut out, 0x30, signed.view_of())
+    out.into_vec()
+}
+
+/// The uncompressed P-256 point in a certificate's SubjectPublicKeyInfo, checked to be on the
+/// curve. Only the shape needed to reach it is read: names, dates, extensions and the
+/// certificate's own signature mean nothing here, because the fingerprint pins every byte.
+pub fn dtls_certificate_key(der: [u8]) -> Option<Vec<u8>> {
+    try {
+        let top = tls.DerReader.new(der)
+        let whole = top.expect(der, 0x30)?
+        top.finish()?
+        let outer = dtls_inside(der, whole.body)?
+        let tbs = outer.expect(der, 0x30)?
+        let r = dtls_inside(der, tbs.body)?
+        if r.peek(der) == .Some(0xa0) { let _ = r.next(der)? }
+        let _ = r.expect(der, 0x02)?
+        for _ in 0..4 { let _ = r.expect(der, 0x30)? }
+        let spki = r.expect(der, 0x30)?
+        let s = dtls_inside(der, spki.body)?
+        let algorithm = s.expect(der, 0x30)?
+        let bits = s.expect(der, 0x03)?
+        s.finish()?
+        let a = dtls_span(der, algorithm.body)
+        if a.len != 19 || !std.crypto.ct_eq(a, DTLS_EC_P256) { return .None }
+        let b = dtls_span(der, bits.body)
+        if b.len != 66 || b[0] != 0 { return .None }
+        let point = b[1..66].to_vec()
+        if tls.ec_point_valid(tls.Curve.P256, point.view_of()) { Option.Some(point) } else { Option.None }
+    } catch { _ => Option.None }
+}
+
+priv fn dtls_inside(der: [u8], body: std.bytes.Span) -> tls.DerReader fails { tls.BadDer } {
+    tls.DerReader.new(der).over(body)?
+}
+
+priv fn dtls_span(src: [u8], s: std.bytes.Span) -> [u8] from { src } {
+    src[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()]
+}

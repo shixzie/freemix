@@ -1,0 +1,91 @@
+namespace freemixd_main
+
+// 10-bit recordings and streams of a show with linear video. Their route is
+// drawn once more, straight to the encoder's own codes, because the picture
+// that the other outputs share is already rounded to 8 bits. See
+// `freemix.live_video.render_deep` and `freemix.live_sink.SinkDeep`.
+
+/// The colour of deep outputs: the project's own, when an encoder can say it.
+priv fn deep_sink(color: freemix.types.ColorMetadata) -> Option<freemix.live_sink.SinkDeep> {
+    match color.transfer {
+        .Hlg => if color.primaries == .Rec2020 { .Some(.Hlg) } else { .None }
+        .Pq => if color.primaries == .Rec2020 { .Some(.Pq) } else { .None }
+        .Rec709 | .Srgb => if color.primaries is .Rec709 | .Srgb { .Some(.Sdr) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn deep_color(sink: freemix.live_sink.SinkDeep) -> freemix.types.ColorMetadata {
+    match sink {
+        .Sdr => freemix.live_video.DEEP_SDR
+        .Hlg => freemix.live_video.DEEP_HLG
+        .Pq => freemix.live_video.DEEP_PQ
+    }
+}
+
+/// Kept pictures of the show hold on to HDR light only when something records it.
+priv fn prepare_deep_outputs(mut live: MediaState) {
+    if (live.destinations.any { slot => slot.spec.deep is .Some(.Hlg) | .Some(.Pq) }) { live.video.hdr_captures = true }
+}
+
+/// Whether this destination takes a picture now.
+priv fn destination_due(slot: Destination, now_ms: u64) -> bool {
+    slot.status.desired && !slot.latched && slot.retry_at <= now_ms && (slot.recorder || slot.finishing.is_empty())
+}
+
+priv fn draw_deep(
+    mut live: MediaState, show: freemix.engine.ShowState, p: freemix.model.Project, route: PictureRoute, sink: freemix.live_sink.SinkDeep,
+) -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
+    let dims = p.settings.video.dims
+    let options = freemix.live_video.deep_options(deep_color(sink))
+    match route {
+        .Bus(bus) => freemix.live_video.render_deep(mut live.video, show, p, live.frames, .Bus(bus), dims.width, dims.height, options)?
+        .Wall(_) => fail freemix.live_video.VideoError.MissingBus
+        .Output(id) => {
+            let i = output_cache(mut live.output_caches, id)
+            live.video.swap_rasters(mut live.output_caches[i].rasters)
+            let drawn = try freemix.live_video.render_deep(mut live.video, show, p, live.frames, .Output(id), dims.width, dims.height, options)
+            live.video.swap_rasters(mut live.output_caches[i].rasters)
+            match drawn { .Ok(frame) => move frame, .Err(error) => fail error.clone() }
+        }
+    }
+}
+
+/// Draws each deep route once and feeds its encoders.
+priv fn encode_deep(mut live: MediaState, show: freemix.engine.ShowState, p: freemix.model.Project, now_ms: u64)
+    needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    let routes: Vec<(PictureRoute, freemix.live_sink.SinkDeep)> = []
+    for slot in live.destinations {
+        let .Some(sink) = slot.spec.deep else { continue }
+        if destination_due(slot, now_ms) && !(routes.any { row => row.0 == slot.route && row.1 == sink }) { routes.push((slot.route, sink)) }
+    }
+    for (route, sink) in routes {
+        let drawn = try draw_deep(mut live, show, p, route, sink)
+        for slot in mut live.destinations {
+            if slot.route != route || slot.spec.deep != .Some(sink) || !destination_due(slot, now_ms) { continue }
+            feed_destination(mut slot, drawn, live.audio, now_ms)
+        }
+    }
+}
+
+/// One tick of one destination, whatever the depth of its picture.
+priv fn feed_destination(
+    mut slot: Destination, drawn: Result<freemix.types.RawVideo, freemix.live_video.VideoError>,
+    audio: Option<freemix.live_audio.LiveAudio>, now_ms: u64,
+) needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    match drawn {
+        .Ok(frame) => {
+            if audio is .Some(mixer) {
+                encode_picture(mut slot, frame.data.view_of(), mixer, now_ms)
+            } else {
+                finish_segment(mut slot, now_ms)
+                output_failed(mut slot, "audio mix unavailable", now_ms)
+            }
+        },
+        .Err(.ProviderRequired(_)) if slot.handle is .None => slot.status.state = "waiting_for_source",
+        .Err(error) => {
+            finish_segment(mut slot, now_ms)
+            output_failed(mut slot, std.text.show(error), now_ms)
+        },
+    }
+}

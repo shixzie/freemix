@@ -1,0 +1,72 @@
+namespace freemix.model
+
+// Masks and drawings of a saved title design. The records mirror the titles
+// package, which reads the outlines and drawings themselves; here only what
+// keeps a project readable is checked.
+
+pub const MAX_SAVED_DESIGN_MASKS: u64 = 4
+pub const MAX_SAVED_MASK_PATH_BYTES: u64 = 2_048
+pub const MAX_SAVED_DRAWING_BYTES: u64 = 32_768
+
+/// Boxes are measured from the element, or on the canvas for a group.
+@derive(Eq, Show, std.Json)
+pub enum SavedDesignMaskSource {
+    Rectangle { x: i32, y: i32, width: u32, height: u32, radius_px: u32 }
+    Ellipse { x: i32, y: i32, width: u32, height: u32 }
+    /// SVG path data in a `path_width` by `path_height` box.
+    Path { x: i32, y: i32, width: u32, height: u32, d: str, path_width: u32, path_height: u32, even_odd: bool }
+    /// Another element's opacity.
+    Element { id: SavedTitleElement }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SavedDesignMask {
+    pub source: SavedDesignMaskSource
+    pub invert: bool = false
+    pub feather_px: u32 = 0
+    pub fixed: bool = false
+}
+
+pub fn SavedDesignMask.matte(mask: SavedDesignMask) -> Option<SavedTitleElement> {
+    if mask.source is .Element { id } { .Some(id) } else { .None }
+}
+
+priv fn mask_box(x: i32, y: i32, width: u32, height: u32) -> bool {
+    x >= -65_536 && x <= 65_536 && y >= -65_536 && y <= 65_536 && width >= 1 && width <= 32_768 && height >= 1 && height <= 32_768
+}
+
+priv fn check_design_mask(design: SavedTitleDesign, mask: SavedDesignMask) fails { ModelError } {
+    let good = mask.feather_px <= 256 && match mask.source {
+        .Rectangle { x, y, width, height, radius_px } => mask_box(x, y, width, height) && radius_px <= std.num.min(width, height) / 2,
+        .Ellipse { x, y, width, height } => mask_box(x, y, width, height),
+        .Path { x, y, width, height, d, path_width, path_height, .. } => mask_box(x, y, width, height) && mask_box(0, 0, path_width, path_height) &&
+            !d.is_empty() && d.len() <= MAX_SAVED_MASK_PATH_BYTES,
+        .Element { id } => design.elements.any { e => e.id == id },
+    }
+    if !good { fail ModelError.OutOfRange { field: "design.masks" } }
+}
+
+/// The masks of one element. The element a mask uses may not be masked by a
+/// further one, so masks never form a circle.
+priv fn check_element_masks(design: SavedTitleDesign, element: SavedDesignElement) fails { ModelError } {
+    if element.masks.len() > MAX_SAVED_DESIGN_MASKS {
+        fail ModelError.TooMany { what: "design.elements.masks", count: element.masks.len(), maximum: MAX_SAVED_DESIGN_MASKS }
+    }
+    for mask in element.masks {
+        check_design_mask(design, mask)?
+        let .Some(id) = mask.matte() else { continue }
+        for other in design.elements {
+            if other.id == id && (id == element.id || (other.masks.any { m => m.matte().is_some() })) {
+                fail ModelError.Cycle { what: "design.elements.masks" }
+            }
+        }
+    }
+}
+
+priv fn check_design_drawing(svg: str) fails { ModelError } {
+    let bytes = std.json.encode(svg).len()
+    if svg.is_empty() { fail ModelError.OutOfRange { field: "design.elements.drawing" } }
+    if bytes > MAX_SAVED_DRAWING_BYTES {
+        fail ModelError.TooMany { what: "design.elements.drawing", count: bytes, maximum: MAX_SAVED_DRAWING_BYTES }
+    }
+}

@@ -34,6 +34,8 @@ pub struct DestinationStatus {
     /// Extra audio tracks. `hide_record_tracks` removes them for callers
     /// who may not see the sound desk.
     pub tracks: Vec<RecordTrackReport> = []
+    /// Only for a stream sent over SRT.
+    pub srt: Option<freemix.protocol.StreamSrtStatus> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -61,6 +63,8 @@ priv struct Destination {
     take: u64 = 0
     /// Observed stream start edges, including a Stop and Start between frames.
     starts: u64 = 0
+    /// Observed `output_retries` of the show.
+    retries_seen: u64 = 0
     /// A completed public HLS directory belongs to its original take.
     hls_base: Option<str> = .None
     confirmed: bool = false
@@ -73,6 +77,8 @@ priv struct Destination {
     sampled_ms: u64 = 0
     sampled_bytes: u64 = 0
     next_playlist_ms: u64 = 0
+    /// The session timecode of this tick, for a recording that begins in it.
+    timecode: Option<u64> = .None
     /// Present exactly when `spec.tracks` is. Opened once, at launch.
     tracks: Option<RecordTrackDesk> = .None
 }
@@ -189,7 +195,7 @@ priv fn prepare_recorder(
         })
     }
     spec.tracks = record_sink_tracks(tracks.slot(id))
-    apply_recorder_format(mut spec, id, formats, config.video_toolbox)?
+    apply_recorder_format(mut spec, id, formats, config.video_toolbox, p.settings.video.color)?
     let desk: Option<RecordTrackDesk> = .None
     let reports: Vec<RecordTrackReport> = []
     if spec.tracks.is_some() {
@@ -264,11 +270,15 @@ priv fn prepare_destinations(
         let backup: Option<freemix.live_sink.SinkTarget> = if t.backup_endpoint is .Some(uri) {
             .Some(stream_target(t, uri)?)
         } else { .None }
+        if formats.stream_depth == .Some(10) { deepen_stream(mut spec, t.id, p.settings.video.color)? }
+        let (sound, reports) = open_stream_tracks(tracks, t.id, mut spec)?
         let hls_base: Option<str> = if spec.target is .Hls { dir, .. } { .Some(std.path.trim_dir_in(.Posix, dir)) } else { .None }
         let starts = if show.switcher.stream_state(t.id) is .Some(s) { s.starts } else { 0 }
         live.destinations.push(Destination {
-            status: DestinationStatus { kind: "stream", id: t.id, output, desired: active },
-            spec, route, recorder: false, alternate: backup, hls_base: move hls_base, starts,
+            status: DestinationStatus {
+                kind: "stream", id: t.id, output, desired: active, tracks: move reports, srt: srt_stream_status(spec),
+            },
+            tracks: move sound, spec, route, recorder: false, alternate: backup, hls_base: move hls_base, starts,
             delay: t.reconnect_delay_ms.to_u64(), retries: if t.protocol == .Hls { 0 } else { t.reconnect_attempts.to_u64() },
         })
     }
@@ -313,7 +323,7 @@ priv fn prepare_destinations(
             _ => (),
         }
         preflight_storage(mut slot)?
-        budget += slot.spec.width * slot.spec.height * 4 * slot.spec.queue_frames
+        budget += slot.spec.frame_bytes() * slot.spec.queue_frames
         if budget > freemix.live_sink.SINK_MAX_QUEUE_BYTES {
             fail destination_error(id, "encoder queue budget exceeded")
         }

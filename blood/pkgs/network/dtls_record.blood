@@ -1,0 +1,145 @@
+/// DTLS 1.2 records (RFC 6347 §4.1) with AES-128-GCM protection (RFC 5288), and the TLS 1.2 PRF
+/// (RFC 5246 §5) that keys them. UNAUDITED.
+namespace freemix.network
+
+pub const DTLS_RECORD_HEADER_BYTES: u64 = 13
+/// Records read from one datagram; the rest are ignored.
+pub const DTLS_MAX_RECORDS: u64 = 16
+/// Datagrams this side builds stay under this, clear of common path limits.
+pub const DTLS_MAX_DATAGRAM_BYTES: u64 = 1200
+pub const DTLS_MAX_SEQUENCE: u64 = 0xffff_ffff_ffff
+pub const DTLS_GCM_OVERHEAD: u64 = 24
+
+pub const DTLS_CHANGE_CIPHER_SPEC: u8 = 20
+pub const DTLS_ALERT: u8 = 21
+pub const DTLS_HANDSHAKE: u8 = 22
+pub const DTLS_APPLICATION_DATA: u8 = 23
+
+/// A record found in a datagram. `body` starts at `at`.
+@derive(Copy, Eq, Show)
+pub struct DtlsRecord {
+    pub kind: u8
+    pub epoch: u16
+    pub sequence: u64
+    pub at: u64
+    pub len: u64
+}
+
+/// The well-formed records at the front of a datagram. RFC 6347 §4.1.2.7: anything invalid is
+/// dropped in silence, and with it whatever follows, since its end cannot be known.
+pub fn dtls_records(bytes: [u8]) -> Vec<DtlsRecord> {
+    let out: Vec<DtlsRecord> = []
+    let at: u64 = 0
+    while bytes.len - at >= DTLS_RECORD_HEADER_BYTES && out.len() < DTLS_MAX_RECORDS {
+        let kind = bytes[at]
+        if kind < DTLS_CHANGE_CIPHER_SPEC || kind > DTLS_APPLICATION_DATA { return out }
+        let epoch = std.bytes.load_u16_be(bytes, at + 3)
+        // A first ClientHello may still be marked DTLS 1.0. Later epochs are 1.2 exactly.
+        if bytes[at + 1] != 0xfe || (bytes[at + 2] != 0xfd && (bytes[at + 2] != 0xff || epoch != 0)) { return out }
+        let len = std.bytes.load_u16_be(bytes, at + 11).to_u64()
+        let body = at + DTLS_RECORD_HEADER_BYTES
+        if len == 0 || len > bytes.len - body { return out }
+        out.push(DtlsRecord {
+            kind,
+            epoch,
+            sequence: std.bytes.load_u64_be(bytes, at + 3) & DTLS_MAX_SEQUENCE,
+            at: body,
+            len,
+        })
+        at = body + len
+    }
+    out
+}
+
+priv fn dtls_push_record_header(mut out: std.bytes.Bytes, kind: u8, version: u16, epoch: u16, sequence: u64, len: u64) -> ()
+    requires sequence <= 0xffff_ffff_ffff && len <= 0xffff {
+    out.push_byte(kind)
+    out.push_u16_be(version)
+    out.push_u64_be((epoch.to_u64() << 48) | sequence)
+    out.push_u16_be(len.to_u16())
+}
+
+/// One direction's AES-128-GCM key and implicit nonce. No `Show`.
+pub struct DtlsCipher {
+    priv key: std.crypto.AesGcmKey
+    priv iv: [u8; 4]
+    priv wiped: bool
+}
+
+pub fn DtlsCipher.new(key: [u8], iv: [u8]) -> Option<DtlsCipher> {
+    if key.len != 16 || iv.len != 4 { return .None }
+    let schedule = try { std.crypto.AesGcmKey.new(key)? } catch { _ => return .None }
+    .Some(DtlsCipher { key: schedule, iv: [iv[0], iv[1], iv[2], iv[3]], wiped: false })
+}
+
+pub fn DtlsCipher.wipe(mut c: DtlsCipher) -> () {
+    c.key.wipe()
+    c.wiped = true
+}
+
+/// Nonce: the implicit four bytes, then the eight carried in the record (RFC 5288 §3).
+priv fn dtls_nonce(iv: [u8; 4], explicit: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    for i in 0..4 { n[i] = iv[i] }
+    for i in 0..8 { n[4 + i] = ((explicit >> (56 - 8 * i)) & 0xff).to_u8() }
+    n
+}
+
+/// Additional data (RFC 5246 §6.2.3.3, RFC 6347 §4.1.2.1): epoch and sequence, type, version and
+/// plaintext length.
+priv fn dtls_additional(place: u64, kind: u8, len: u64) -> [u8; 13] requires len <= 0xffff {
+    let a: [u8; 13] = [0; 13]
+    for i in 0..8 { a[i] = ((place >> (56 - 8 * i)) & 0xff).to_u8() }
+    a[8] = kind
+    a[9] = 0xfe
+    a[10] = 0xfd
+    a[11] = (len >> 8).to_u8()
+    a[12] = (len & 0xff).to_u8()
+    a
+}
+
+/// Appends a whole protected record. The epoch and sequence serve as the explicit nonce, so a
+/// caller that never repeats a sequence never repeats a nonce.
+pub fn DtlsCipher.seal(c: DtlsCipher, kind: u8, epoch: u16, sequence: u64, plain: [u8], mut out: std.bytes.Bytes) -> bool {
+    if c.wiped || sequence > DTLS_MAX_SEQUENCE || plain.len > 16_384 { return false }
+    let place = (epoch.to_u64() << 48) | sequence
+    let start = out.len()
+    dtls_push_record_header(mut out, kind, 0xfefd, epoch, sequence, plain.len + DTLS_GCM_OVERHEAD)
+    out.push_u64_be(place)
+    let sealed = try { c.key.seal(dtls_nonce(c.iv, place), dtls_additional(place, kind, plain.len), plain, mut out)?; true } catch { _ => false }
+    if !sealed { out.truncate(start) }
+    sealed
+}
+
+/// `.None` for anything that does not authenticate.
+pub fn DtlsCipher.open(c: DtlsCipher, r: DtlsRecord, bytes: [u8]) -> Option<Vec<u8>> {
+    if c.wiped || r.len < DTLS_GCM_OVERHEAD || r.at > bytes.len || r.len > bytes.len - r.at { return .None }
+    let body = bytes[r.at..r.at + r.len]
+    let place = (r.epoch.to_u64() << 48) | r.sequence
+    let nonce = dtls_nonce(c.iv, std.bytes.load_u64_be(body, 0))
+    let out = std.bytes.Bytes.with_capacity(r.len)
+    try {
+        c.key.open(nonce, dtls_additional(place, r.kind, r.len - DTLS_GCM_OVERHEAD), body[8..body.len], mut out)?
+        Option.Some(out.into_vec())
+    } catch { _ => Option.None }
+}
+
+/// P_SHA256(secret, label || seed) cut to `len` (RFC 5246 §5).
+pub fn dtls_prf(secret: [u8], label: str, seed: [u8], len: u64) -> Vec<u8> requires len <= 256 {
+    let text = std.bytes.Bytes.with_capacity(label.len() + seed.len)
+    text.push_str(label)
+    text.push_bytes(seed)
+    let a = std.crypto.hmac_sha256(secret, text.view_of())
+    let out: Vec<u8> = Vec.with_capacity(len)
+    while out.len() < len {
+        let block = std.bytes.Bytes.with_capacity(32 + text.len())
+        block.push_bytes(a)
+        block.push_bytes(text.view_of())
+        let part = std.crypto.hmac_sha256(secret, block.view_of())
+        for i in 0..32 { if out.len() < len { out.push(part[i]) } }
+        std.mem.volatile_zero(mut part)
+        a = std.crypto.hmac_sha256(secret, a)
+    }
+    std.mem.volatile_zero(mut a)
+    out
+}

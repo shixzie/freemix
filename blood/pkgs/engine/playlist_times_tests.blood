@@ -1,0 +1,211 @@
+namespace freemix.engine
+
+priv const TS_MINUTE: i64 = 60_000
+
+/// Three one-minute items at 25 frames a second.
+priv fn ts_show() -> ShowState {
+    let show = ShowState.demo()
+    show.frame_rate = freemix.types.FPS_25
+    let rows: Vec<freemix.model.PlaylistEntry> = []
+    for i in 0..3 { rows.push(freemix.model.PlaylistEntry { id: 10 + i, input: show.inputs[i].id, duration_frames: 1_500 }) }
+    show.playlist.entries = move rows
+    show.current_frame = 100
+    show.playlist.observed_frame = 100
+    move show
+}
+
+priv fn ts_row(id: u64, hour: u8, minute: u8 = 0) -> freemix.model.TimedStart {
+    freemix.model.TimedStart { id, zone: "America/New_York", at: freemix.clock.WallTarget { hour, minute } }
+}
+
+priv fn ts_set(mut show: ShowState, rows: Vec<freemix.model.TimedStart>, utc: i64) -> str fails { freemix.clock.ZoneError } {
+    let events: Vec<EngineEvent> = []
+    let times = freemix.model.PlaylistTimes { starts: rows.clone(), zones: [zk_york()?] }
+    match set_playlist_times(mut show, .Some(times), utc, mut events) { .Ok(()) => "ok", .Err(why) => why.fields[0].code.clone() }
+}
+
+priv fn ts_tick(mut show: ShowState, utc: i64) {
+    show.utc_ms = .Some(utc)
+    show = tick_frame(show, EngineRuntime.new(), show.current_frame + 1, 0).show
+}
+
+/// The item on air and how much of it is over, in frames.
+priv fn ts_air(show: ShowState) -> (u64, u64) {
+    match show.playlist.state {
+        .Playing { entry, take, started_frame, .. } => (entry, show.current_frame - started_frame + show.playlist.joined_frames(take)),
+        .Paused { entry, elapsed_frames, .. } => (entry, elapsed_frames),
+        _ => (0, 0),
+    }
+}
+
+test "timed starts: a daily time starts once on its own frame, also after the clock is set back over it" {
+    let show = ts_show()
+    // 10:00 in New York in winter is 15:00 UTC.
+    let ten = zk_utc(2027, 1, 12, 15)
+    assert ts_set(mut show, [ts_row(1, 10)], ten - TS_MINUTE)? == "ok"
+    ts_tick(mut show, ten - 80)
+    ts_tick(mut show, ten - 40)
+    assert next_timed_start(show) == .Some(NextTimedStart { start: 1, at_ms: ten, frame: show.current_frame + 1 })
+    assert show.playlist.state is .Stopped
+    ts_tick(mut show, ten)
+    assert ts_air(show) == (10, 0) && show.current_program() == .Some(show.inputs[0].id)
+    assert show.playlist.joined.is_none() && show.playlist.next_take == 2
+    assert next_timed_start(show) is .Some(next) && next.at_ms == ten + 24 * 60 * TS_MINUTE
+    // Stopped by hand, then the clock goes back ten minutes and passes 10:00 again.
+    let events: Vec<EngineEvent> = []
+    assert apply_playlist_control(mut show, .Stop, show.current_frame, mut events) is .Ok(())
+    for i in 0i64..5 { ts_tick(mut show, ten - 10 * TS_MINUTE + i * 40) }
+    for i in 0i64..5 { ts_tick(mut show, ten - 40 + i * 40) }
+    assert show.playlist.state is .Stopped && show.playlist.next_take == 2
+    // The next day it starts again.
+    ts_tick(mut show, ten + 24 * 60 * TS_MINUTE)
+    assert ts_air(show) == (10, 0) && show.playlist.next_take == 3
+}
+
+test "timed starts: a late show joins the item that would be on air, skips, or lets the time go" {
+    let ten = zk_utc(2027, 1, 12, 15)
+    // 95 seconds after 10:00 the second item is 35 seconds old.
+    let base = ts_show()
+    assert ts_set(mut base, [ts_row(1, 10)], ten - 60 * TS_MINUTE)? == "ok"
+    let join = base.clone()
+    ts_tick(mut join, ten + 95_000)
+    assert ts_air(join) == (11, 875) && join.current_program() == .Some(join.inputs[1].id)
+    // It ends on time: 25 seconds later, not a minute.
+    assert join.playlist.due_frame() == .Some(join.current_frame + 625)
+    join.playlist.validate()?
+
+    let skip = ts_show()
+    let row = ts_row(1, 10)
+    row.late = .Skip
+    assert ts_set(mut skip, [row], ten - 60 * TS_MINUTE)? == "ok"
+    ts_tick(mut skip, ten + 95_000)
+    assert skip.playlist.state is .Stopped && missed_timed_starts(skip) == [1u64].to_vec()
+
+    let grace = base.clone()
+    ts_tick(mut grace, ten + 5 * TS_MINUTE + 1)
+    assert grace.playlist.state is .Stopped && missed_timed_starts(grace) == [1u64].to_vec()
+
+    // Within the grace, but the three minutes of the playlist are over.
+    let over = base.clone()
+    ts_tick(mut over, ten + 200_000)
+    assert over.playlist.state is .Stopped
+    over = base.clone()
+    over.playlist.loop_mode = .All
+    ts_tick(mut over, ten + 200_000)
+    assert ts_air(over) == (10, 500)
+}
+
+test "timed starts: a clock set forward over the time still starts it within the grace" {
+    let ten = zk_utc(2027, 1, 12, 15)
+    for policy in [freemix.model.TimedLate.Join, .Skip] {
+        let show = ts_show()
+        let row = ts_row(1, 10)
+        row.late = policy
+        assert ts_set(mut show, [row], ten - 60 * TS_MINUTE)? == "ok"
+        ts_tick(mut show, ten - 30_000)
+        ts_tick(mut show, ten + 30_000)
+        // The show was running, so `Skip` starts from the beginning.
+        assert ts_air(show) == (10, if policy is .Join { 750u64 } else { 0u64 })
+        ts_tick(mut show, ten - 30_000)
+        ts_tick(mut show, ten + 10)
+        assert show.playlist.next_take == 2
+    }
+    // A late frame is not a clock that was set.
+    let show = ts_show()
+    assert ts_set(mut show, [ts_row(1, 10)], ten - 60 * TS_MINUTE)? == "ok"
+    ts_tick(mut show, ten - 1_000)
+    ts_tick(mut show, ten + 3_000)
+    assert ts_air(show) == (10, 0)
+    // Beyond the grace the day is lost.
+    show = ts_show()
+    assert ts_set(mut show, [ts_row(1, 10)], ten - 60 * TS_MINUTE)? == "ok"
+    ts_tick(mut show, ten - 30_000)
+    ts_tick(mut show, ten + 6 * TS_MINUTE)
+    assert show.playlist.state is .Stopped && missed_timed_starts(show) == [1u64].to_vec()
+}
+
+test "timed starts: the item on air is cut, plays out first, or is left with the entry's transition" {
+    let ten = zk_utc(2027, 1, 12, 15)
+    for policy in [freemix.model.TimedBusy.Cut, .Overlap, .Wait] {
+        let show = ts_show()
+        show.playlist.entries[2].transition = freemix.model.PlaylistTransition { kind: .Fade, duration_frames: 10 }
+        let row = ts_row(1, 10)
+        row.entry = .Some(12)
+        row.busy = policy
+        assert ts_set(mut show, [row], ten - 60 * TS_MINUTE)? == "ok"
+        ts_tick(mut show, ten - 80)
+        let events: Vec<EngineEvent> = []
+        assert apply_playlist_control(mut show, .Start, show.current_frame, mut events) is .Ok(())
+        let first = show.current_frame
+        ts_tick(mut show, ten - 40)
+        ts_tick(mut show, ten)
+        match policy {
+            .Cut => assert ts_air(show) == (12, 0) && show.main_settled() && show.current_program() == .Some(show.inputs[2].id),
+            .Overlap => assert ts_air(show) == (12, 0) && !show.main_settled(),
+            .Wait => {
+                assert ts_air(show).0 == 10 && show.playlist.times is .Some(t) && t.starts[0].waiting_ms == .Some(ten)
+                show.playlist.validate()?
+                // Longer than the grace, and still not lost.
+                show.current_frame = first + 1_498
+                ts_tick(mut show, ten + 59_920)
+                assert ts_air(show) == (10, 1_499)
+                ts_tick(mut show, ten + 59_960)
+                assert ts_air(show) == (12, 0) && show.playlist.times is .Some(t) && t.starts[0].waiting_ms.is_none()
+            },
+        }
+        assert show.playlist.next_take == 3
+    }
+}
+
+test "timed starts: Stop also ends a start that waits, and the last of several late starts wins" {
+    let ten = zk_utc(2027, 1, 12, 15)
+    let show = ts_show()
+    let wait = ts_row(1, 10)
+    wait.busy = .Wait
+    assert ts_set(mut show, [wait], ten - 60 * TS_MINUTE)? == "ok"
+    ts_tick(mut show, ten - 40)
+    let events: Vec<EngineEvent> = []
+    assert apply_playlist_control(mut show, .Start, show.current_frame, mut events) is .Ok(())
+    ts_tick(mut show, ten)
+    assert show.playlist.times is .Some(t) && t.starts[0].waiting_ms.is_some()
+    assert apply_playlist_control(mut show, .Stop, show.current_frame, mut events) is .Ok(())
+    for i in 1i64..4 { ts_tick(mut show, ten + i * 40) }
+    assert show.playlist.state is .Stopped
+
+    let many = ts_show()
+    let second = ts_row(2, 10, 1)
+    second.entry = .Some(12)
+    assert ts_set(mut many, [second, ts_row(1, 10)], ten - 60 * TS_MINUTE)? == "ok"
+    ts_tick(mut many, ten + 80_000)
+    assert ts_air(many) == (12, 500)
+    for i in 1i64..4 { ts_tick(mut many, ten + 80_000 + i * 40) }
+    assert many.playlist.next_take == 2
+}
+
+test "timed starts: an edit keeps what has started, and Undo cannot start it again" {
+    let ten = zk_utc(2027, 1, 12, 15)
+    let show = ts_show()
+    assert ts_set(mut show, [ts_row(1, 10)], ten - TS_MINUTE)? == "ok"
+    ts_tick(mut show, ten)
+    assert show.playlist.next_take == 2
+    // Another row beside it, saved a few seconds later.
+    ts_tick(mut show, ten + 5_000)
+    assert ts_set(mut show, [ts_row(1, 10), ts_row(2, 11)], ten + 5_000)? == "ok"
+    let kept = show.playlist.times.clone()
+    ts_tick(mut show, ten + 5_040)
+    assert show.playlist.next_take == 2
+    // Taken away and brought back within the grace.
+    let events: Vec<EngineEvent> = []
+    assert set_playlist_times(mut show, .None, ten + 6_000, mut events) is .Ok(()) && show.playlist.times.is_none()
+    assert set_playlist_times(mut show, kept, ten - TS_MINUTE, mut events) is .Ok(())
+    ts_tick(mut show, ten + 7_000)
+    assert show.playlist.next_take == 2
+    // Its entry cannot leave the playlist while the start names it.
+    let named = ts_row(3, 12)
+    named.entry = .Some(11)
+    assert ts_set(mut show, [named.clone()], ten)? == "ok"
+    assert timed_entries_stay(show, [show.playlist.entries[0]]) is .Err(why) && why.fields[0].code == "timed_entry"
+    named.entry = .Some(99)
+    assert ts_set(mut show, [named], ten)? == "unknown_playlist_entry"
+    assert ts_set(mut show, [ts_row(3, 10), ts_row(3, 11)], ten)? == "duplicate_start"
+}

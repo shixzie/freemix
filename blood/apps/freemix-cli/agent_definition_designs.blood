@@ -63,6 +63,7 @@ priv struct AdContent {
     start_ms: Option<str> = .None
     at_ms: Option<str> = .None
     format: Option<str> = .None
+    svg: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -80,6 +81,7 @@ priv struct AdElement {
     color_field: Option<str> = .None
     style: AdStyle
     content: AdContent
+    masks: Option<Vec<AdMask>> = .None
 }
 
 @derive(std.Json)
@@ -103,6 +105,7 @@ priv struct AdGroup {
     elements: Vec<str>
     visible: bool
     opacity: u8
+    mask: Option<AdMask> = .None
 }
 
 @derive(std.Json)
@@ -137,7 +140,7 @@ priv struct AdDesignPage {
     rows: Vec<std.json.Value>
 }
 
-priv const AD_ELEMENT: str = "Whole element as designs.elements returns it: {element: ID, name, x, y, width, height, z, visible, opacity 0-255, colorField?: ID, style: {family, weight: light|regular|medium|bold|black, size, color, spacing, lineHeight, horizontal and vertical: start|center|end, background?, outline?: {color, width}, shadow?: {color, x, y}, fitMin, widthPermille, maxLines, ellipsis}, content}. content is {kind: text, field}, {kind: image, field, fit: stretch|contain|cover|none, placeholder}, {kind: shape, shape: rectangle|ellipse, fill, stroke, strokeWidth, radius}, {kind: clock, clock?: name, down, startMs, atMs, format: minutes_seconds|minutes_seconds_tenths|minutes_seconds_compact} or {kind: ticker, field, right, speed, gap, atMs}. Colors are {red, green, blue, alpha}; startMs and atMs are decimal strings."
+priv const AD_ELEMENT: str = "Whole element as designs.elements returns it: {element: ID, name, x, y, width, height, z, visible, opacity 0-255, colorField?: ID, style: {family, weight: light|regular|medium|bold|black, size, color, spacing, lineHeight, horizontal and vertical: start|center|end, background?, outline?: {color, width}, shadow?: {color, x, y}, fitMin, widthPermille, maxLines, ellipsis}, content}. content is {kind: text, field}, {kind: image, field, fit: stretch|contain|cover|none, placeholder}, {kind: shape, shape: rectangle|ellipse, fill, stroke, strokeWidth, radius}, {kind: clock, clock?: name, down, startMs, atMs, format: minutes_seconds|minutes_seconds_tenths|minutes_seconds_compact} {kind: ticker, field, right, speed, gap, atMs} or {kind: drawing, svg: a still SVG document of at most 32 KiB}. masks?: up to 4 of ${AD_MASK} Mask boxes are measured from the element. Colors are {red, green, blue, alpha}; startMs and atMs are decimal strings."
 
 priv const AD_SIDE: i64 = 32_768
 
@@ -201,6 +204,7 @@ priv fn ad_design_specs(mut out: Vec<AgentSpec>) {
         agent_param("parent", .Id, "Group it lies in. None without it.", true),
         agent_param("elements", .Array { limit: freemix.protocol.MAX_DESIGN_ELEMENTS }, "Element IDs."),
         agent_param("visible", .Flag, "Whether its elements show."), opacity,
+        agent_param("mask", .Object, "Window the group shows through, measured on the canvas; none without it: ${AD_MASK}", true),
     ]))
     out.push(ad_design_edit_spec("designs.moveGroup", "Moves everything in a group.", [group.clone(),
         agent_param("dx", .Int { low: -2 * AD_SIDE, high: 2 * AD_SIDE }, "Pixels to the right."),
@@ -329,6 +333,10 @@ priv fn ad_content(kind: freemix.protocol.WireDesignKind) -> AdContent {
             out.gap = .Some(gap)
             out.at_ms = .Some("${at_ms}")
         },
+        .Drawing { svg } => {
+            out.kind = "drawing"
+            out.svg = .Some(svg.clone())
+        },
     }
     out
 }
@@ -352,6 +360,7 @@ priv fn ad_content_members(c: AdContent) -> Vec<str> {
     if c.start_ms.is_some() { out.push("startMs") }
     if c.at_ms.is_some() { out.push("atMs") }
     if c.format.is_some() { out.push("format") }
+    if c.svg.is_some() { out.push("svg") }
     out
 }
 
@@ -370,6 +379,7 @@ priv fn ad_wire_content(c: AdContent) -> freemix.protocol.WireDesignKind fails {
         "shape" => ["shape", "fill", "stroke", "strokeWidth", "radius"],
         "clock" => if c.clock.is_some() { ["clock", "down", "startMs", "atMs", "format"] } else { ["down", "startMs", "atMs", "format"] },
         "ticker" => ["field", "right", "speed", "gap", "atMs"],
+        "drawing" => ["svg"],
         _ => fail agent_bad("definition"),
     }
     if ad_content_members(c) != needs { fail agent_bad("definition") }
@@ -387,6 +397,7 @@ priv fn ad_wire_content(c: AdContent) -> freemix.protocol.WireDesignKind fails {
         "ticker" => .Ticker {
             field: ad_content_field(c)?, right: c.right ?? false, speed: c.speed ?? 0, gap: c.gap ?? 0, at_ms: ad_content_ms(c.at_ms)?,
         },
+        "drawing" => .Drawing { svg: c.svg.clone() ?? "" },
         _ => fail agent_bad("definition"),
     }
 }
@@ -395,6 +406,7 @@ priv fn ad_element(e: freemix.protocol.WireDesignElement) -> AdElement {
     AdElement {
         element: "${e.id}", name: e.name.clone(), x: e.x, y: e.y, width: e.width, height: e.height, z: e.z, visible: e.visible,
         opacity: e.opacity, color_field: agent_wide(e.color_field), style: ad_style(e.style), content: ad_content(e.kind),
+        masks: ad_masks(e.masks),
     }
 }
 
@@ -404,6 +416,7 @@ priv fn ad_wire_element(e: AdElement) -> freemix.protocol.WireDesignElement fail
     freemix.protocol.WireDesignElement {
         id: gx_nested_id(e.element, "definition")?, name: e.name.clone(), x: e.x, y: e.y, width: e.width, height: e.height, z: e.z,
         visible: e.visible, opacity: e.opacity, style: ad_wire_style(e.style)?, color_field, kind: ad_wire_content(e.content)?,
+        masks: ad_wire_masks(e.masks)?,
     }
 }
 
@@ -469,10 +482,12 @@ priv fn ad_design_put_field(args: std.json.Value) -> freemix.protocol.WireDesign
 priv fn ad_design_put_group(args: std.json.Value) -> freemix.protocol.WireDesignGroup fails { AgentError } {
     // Left out, they would empty the group.
     if !agent_has(args, "elements") { fail agent_bad("elements") }
+    let mask: Option<freemix.protocol.WireDesignMask> = .None
+    if agent_has(args, "mask") { mask = .Some(ad_wire_mask(gx_record<AdMask>(args, "mask")?, "mask")?) }
     freemix.protocol.WireDesignGroup {
         id: agent_id(args, "group")?, name: agent_text(args, "name")?, parent: agent_optional_id(args, "parent")?,
         elements: ad_ids(args, "elements", freemix.protocol.MAX_DESIGN_ELEMENTS)?, visible: agent_bool(args, "visible")?,
-        opacity: gx_int(args, "opacity", 0, 255)?.to_u8(),
+        opacity: gx_int(args, "opacity", 0, 255)?.to_u8(), mask,
     }
 }
 
@@ -558,6 +573,7 @@ priv fn ad_design_data(asked: freemix.protocol.TitleDesignQuery, m: freemix.prot
                 for id in g.elements { elements.push("${id}") }
                 rows.push(ad_lean(agent_value(AdGroup {
                     group: "${g.id}", name: g.name.clone(), parent: agent_wide(g.parent), elements: move elements, visible: g.visible, opacity: g.opacity,
+                    mask: if g.mask is .Some(own) { .Some(ad_mask(own)) } else { .None },
                 })?))
             }
             ad_design_page(asked, "groups", offset, rows)?

@@ -1,0 +1,319 @@
+namespace freemix.automation
+
+/// One controller for each deck, and a third that follows the selection.
+priv const SW_FILE: str = "{\"version\":1,\"devices\":[{\"id\":\"left\",\"midi\":\"Left\",\"role\":\"replay\",\"deck\":\"a\"},{\"id\":\"right\",\"midi\":\"Right\",\"role\":\"replay\",\"deck\":\"b\"},{\"id\":\"free\",\"midi\":\"Free\",\"role\":\"operator\"}],\"wheels\":[{\"device\":\"left\",\"control\":\"cc.1.10\",\"does\":\"jog\",\"style\":\"twos-complement\",\"gain\":1},{\"device\":\"left\",\"control\":\"cc.1.11\",\"does\":\"shuttle\",\"style\":\"absolute\"},{\"device\":\"right\",\"control\":\"cc.1.10\",\"does\":\"jog\",\"style\":\"offset\",\"gain\":1},{\"device\":\"right\",\"control\":\"cc.1.11\",\"does\":\"shuttle\",\"style\":\"absolute\"},{\"device\":\"free\",\"control\":\"cc.1.10\",\"does\":\"jog\",\"style\":\"sign-bit\"},{\"device\":\"free\",\"control\":\"cc.1.12\",\"does\":\"jog\",\"style\":\"absolute\",\"gain\":1},{\"device\":\"free\",\"control\":\"bend.1\",\"does\":\"shuttle\",\"style\":\"absolute\",\"top_percent\":1000}],\"buttons\":[{\"device\":\"free\",\"control\":\"note.1.1\",\"action\":\"replay.deck.a\"},{\"device\":\"free\",\"control\":\"note.1.2\",\"action\":\"replay.deck.b\"},{\"device\":\"free\",\"control\":\"note.1.3\",\"action\":\"replay.deck.other\"},{\"device\":\"free\",\"control\":\"note.1.4\",\"action\":\"replay.play-pause\"},{\"device\":\"free\",\"control\":\"note.1.5\",\"action\":\"replay.speed.50\"},{\"device\":\"free\",\"control\":\"note.1.6\",\"action\":\"replay.next\"},{\"device\":\"free\",\"control\":\"note.1.7\",\"action\":\"replay.previous\"},{\"device\":\"free\",\"control\":\"note.1.8\",\"action\":\"replay.program\"},{\"device\":\"free\",\"control\":\"note.1.9\",\"action\":\"replay.exit\"},{\"device\":\"right\",\"control\":\"note.1.4\",\"action\":\"replay.play-pause\"},{\"device\":\"right\",\"control\":\"note.1.10\",\"action\":\"replay.mark-in\"},{\"device\":\"right\",\"control\":\"note.1.11\",\"action\":\"replay.mark-out\"},{\"device\":\"right\",\"control\":\"note.1.12\",\"action\":\"replay.create\"},{\"device\":\"right\",\"control\":\"note.1.13\",\"action\":\"replay.last.10\"}],\"lamps\":[{\"device\":\"free\",\"output\":\"note.1.1\",\"shows\":\"replay.selected.a\"},{\"device\":\"free\",\"output\":\"note.1.2\",\"shows\":\"replay.selected.b\"},{\"device\":\"free\",\"output\":\"note.1.4\",\"shows\":\"replay.playing.selected\"},{\"device\":\"free\",\"output\":\"cc.1.20\",\"shows\":\"replay.position.selected\"},{\"device\":\"free\",\"output\":\"note.1.5\",\"shows\":\"replay.preset.selected.50\"},{\"device\":\"right\",\"output\":\"cc.1.21\",\"shows\":\"replay.speed.b\"}]}"
+
+priv fn sw_problem(text: str) -> Option<SurfacePlanError> {
+    match (try parse_surface_plan(text)) { .Ok(_) => .None, .Err(why) => .Some(why) }
+}
+
+priv fn sw_edit(from: str, to: str) -> Option<SurfacePlanError> { sw_problem(std.text.replace(SW_FILE, from, to)) }
+
+priv fn sw_view(frame: u64) -> SurfaceView {
+    SurfaceView {
+        show: "a", revision: 1, frame,
+        replay: .Some(SurfaceReplayView {
+            a: .Some(SurfaceDeckView { input: 11, event: .Some(2) }), b: .Some(SurfaceDeckView { input: 12, event: .Some(5) }),
+            events: [2u32, 4, 5].to_vec(), home: .Some(1),
+        }),
+    }
+}
+
+priv fn sw_wheels(plan: SurfacePlan) -> SurfaceWheels {
+    let w = SurfaceWheels.new(plan)
+    for i in 0..3 { w.connection(i, .Some(1)) }
+    let _ = w.motions(sw_view(0), 0, false)
+    w
+}
+
+priv fn sw_jog(device: u64, deck: SurfaceDeck, frames: i32) -> SurfaceDeckMotion {
+    SurfaceDeckMotion { device, deck, input: if deck == .A { 11 } else { 12 }, operator: device == 2, motion: .Jog { frames } }
+}
+
+priv fn sw_ring(device: u64, deck: SurfaceDeck, permille: i64) -> SurfaceDeckMotion {
+    SurfaceDeckMotion { device, deck, input: if deck == .A { 11 } else { 12 }, operator: device == 2, motion: .Shuttle { permille } }
+}
+
+priv fn sw_still() -> Vec<SurfaceDeckMotion> { [] }
+
+/// One frame in which every motion is made at once.
+priv fn sw_frame(mut w: SurfaceWheels, frame: u64) -> Vec<SurfaceDeckMotion> {
+    let out = w.motions(sw_view(frame), frame * 33, false)
+    for motion in out { w.settled(motion, .Applied) }
+    out
+}
+
+test "replay surface: every relative encoding and the absolute wheel give signed steps" {
+    let w = sw_wheels(parse_surface_plan(SW_FILE)?)
+    // Two's complement: 3 on, 1 back.
+    w.receive(0, 1, b"\xB0\x0A\x03\x0A\x7F", 33)
+    // Around 64: 2 back.
+    w.receive(1, 1, b"\xB0\x0A\x3E", 33)
+    assert sw_frame(mut w, 1) == [sw_jog(0, .A, 2), sw_jog(1, .B, -2)].to_vec()
+    // Sign bit: 4 back.
+    w.receive(2, 1, b"\xB0\x0A\x44", 66)
+    assert sw_frame(mut w, 2) == [sw_jog(2, .A, -4)].to_vec()
+    // The first position only says where the wheel is.
+    w.receive(2, 1, b"\xB0\x0C\x7E", 99)
+    assert sw_frame(mut w, 3) == sw_still()
+    w.receive(2, 1, b"\xB0\x0C\x02", 132)
+    assert sw_frame(mut w, 4) == [sw_jog(2, .A, 4)].to_vec()
+    w.receive(2, 1, b"\xB0\x0C\x7D", 165)
+    assert sw_frame(mut w, 5) == [sw_jog(2, .A, -5)].to_vec()
+    assert surface_wheel_steps(0, 63) == 63 && surface_wheel_steps(0, 65) == -63 && surface_wheel_steps(10, 74) == 0
+}
+
+test "replay surface: a slow turn is exact, a spin goes further, and turning back is exact at once" {
+    assert surface_jog_gain(1, 4) == 1 && surface_jog_gain(5, 4) == 1 && surface_jog_gain(8, 4) == 2
+    assert surface_jog_gain(11, 4) == 3 && surface_jog_gain(400, 4) == 4 && surface_jog_gain(400, 1) == 1
+    let w = sw_wheels(parse_surface_plan(SW_FILE)?)
+    // One tick in each frame of 100 ms.
+    for frame in 1..6 {
+        w.receive(2, 1, b"\xB0\x0A\x01", frame * 100)
+        assert w.motions(sw_view(frame), frame * 100, false) == [sw_jog(2, .A, 1)].to_vec()
+        w.settled(sw_jog(2, .A, 1), .Applied)
+    }
+    // 20 ticks within 20 ms: 7 at 1, 3 at 2, 3 at 3 and 7 at 4.
+    for tick in 0..20 { w.receive(2, 1, b"\xB0\x0A\x01", 1_000 + tick) }
+    assert w.motions(sw_view(10), 1_020, false) == [sw_jog(2, .A, 50)].to_vec()
+    w.settled(sw_jog(2, .A, 50), .Applied)
+    w.receive(2, 1, b"\xB0\x0A\x41", 1_021)
+    assert w.motions(sw_view(11), 1_030, false) == [sw_jog(2, .A, -1)].to_vec()
+}
+
+test "replay surface: a ring rests in its dead zone, steps up to its top speed and pauses when let go" {
+    assert surface_shuttle_speed(0, 100, 4_000) == 0 && surface_shuttle_speed(100, 100, 4_000) == 0 && surface_shuttle_speed(-100, 100, 4_000) == 0
+    assert surface_shuttle_speed(101, 100, 4_000) == 100 && surface_shuttle_speed(-101, 100, 4_000) == -100
+    assert surface_shuttle_speed(1_000, 100, 4_000) == 4_000 && surface_shuttle_speed(-1_000, 100, 4_000) == -4_000
+    assert surface_shuttle_speed(1_000, 100, 250) == 250 && surface_shuttle_speed(1_000, 20, 16_000) == 16_000
+    let before: i64 = 0
+    for at in 0..1_001 {
+        let speed = surface_shuttle_speed(at.to_i32(), 100, 16_000)
+        assert speed >= before && surface_shuttle_speed(0 - at.to_i32(), 100, 16_000) == 0 - speed
+        before = speed
+    }
+    let w = sw_wheels(parse_surface_plan(SW_FILE)?)
+    // Six steps off the centre are still inside 10 percent.
+    w.receive(0, 1, b"\xB0\x0B\x46", 33)
+    assert sw_frame(mut w, 1) == sw_still()
+    w.receive(0, 1, b"\xB0\x0B\x50\x0B\x7F", 66)
+    assert sw_frame(mut w, 2) == [sw_ring(0, .A, 4_000)].to_vec()
+    assert sw_frame(mut w, 3) == sw_still()
+    w.receive(0, 1, b"\xB0\x0B\x00", 132)
+    assert sw_frame(mut w, 4) == [sw_ring(0, .A, -4_000)].to_vec()
+    w.receive(0, 1, b"\xB0\x0B\x40", 165)
+    assert sw_frame(mut w, 5) == [sw_ring(0, .A, 0)].to_vec()
+    assert sw_frame(mut w, 6) == sw_still()
+    // A 14-bit ring at both ends.
+    w.receive(2, 1, b"\xE0\x7F\x7F", 231)
+    assert sw_frame(mut w, 7) == [sw_ring(2, .A, 10_000)].to_vec()
+    w.receive(2, 1, b"\xE0\x00\x40", 264)
+    assert sw_frame(mut w, 8) == [sw_ring(2, .A, 0)].to_vec()
+}
+
+test "replay surface: a wheel leaves one motion a frame, none while the deck is busy, and never more than 600 frames" {
+    let w = sw_wheels(parse_surface_plan(SW_FILE)?)
+    for _ in 0..1_000 { w.receive(0, 1, b"\xB0\x0A\x3F", 40) }
+    let first = w.motions(sw_view(1), 41, false)
+    assert first == [sw_jog(0, .A, 600)].to_vec()
+    // The deck has not answered: everything until then is one motion.
+    for frame in 2..12 {
+        w.receive(0, 1, b"\xB0\x0A\x01", frame * 33)
+        assert w.motions(sw_view(frame), frame * 33, false) == sw_still()
+    }
+    w.settled(first[0], .Applied)
+    assert w.motions(sw_view(12), 396, false) == [sw_jog(0, .A, 10)].to_vec()
+    // A ring keeps only its newest speed.
+    w.receive(0, 1, b"\xB0\x0B\x7F\x0B\x00\x0B\x7F", 400)
+    w.settled(sw_jog(0, .A, 10), .Applied)
+    let run = w.motions(sw_view(13), 429, false)
+    assert run == [sw_ring(0, .A, 4_000)].to_vec()
+    for raw in 0..64 { w.receive(0, 1, [0xB0u8, 0x0B, raw.to_u8()], 430) }
+    w.receive(0, 1, b"\xB0\x0B\x40", 431)
+    assert w.motions(sw_view(14), 462, false) == sw_still()
+    // A release that found no room is tried again, so the deck cannot run on.
+    w.settled(run[0], .Applied)
+    let stop = w.motions(sw_view(15), 495, false)
+    assert stop == [sw_ring(0, .A, 0)].to_vec()
+    w.settled(stop[0], .Busy)
+    assert w.motions(sw_view(16), 528, false) == stop
+    // Turns that waited a second for a deck are too old.
+    w.receive(0, 1, b"\xB0\x0A\x01", 530)
+    assert w.motions(sw_view(17), 540, false) == sw_still()
+    w.settled(stop[0], .Applied)
+    assert w.motions(sw_view(50), 1_600, false) == sw_still() && w.stats().dropped == 1
+}
+
+test "replay surface: two controllers on two decks never touch each other" {
+    let plan = parse_surface_plan(SW_FILE)?
+    let w = sw_wheels(plan)
+    w.receive(0, 1, b"\xB0\x0B\x7F", 33)
+    w.receive(1, 1, b"\xB0\x0A\x41", 33)
+    assert sw_frame(mut w, 1) == [sw_ring(0, .A, 4_000), sw_jog(1, .B, 1)].to_vec()
+    // A busy deck A does not hold up deck B.
+    w.receive(0, 1, b"\xB0\x0B\x00", 66)
+    assert w.motions(sw_view(2), 66, false) == [sw_ring(0, .A, -4_000)].to_vec()
+    w.receive(1, 1, b"\xB0\x0A\x3F", 99)
+    assert w.motions(sw_view(3), 99, false) == [sw_jog(1, .B, -1)].to_vec()
+    w.settled(sw_jog(1, .B, -1), .Applied)
+    // Pulling the plug pauses only the deck of that ring.
+    w.settled(sw_ring(0, .A, -4_000), .Applied)
+    w.connection(0, .None)
+    assert sw_frame(mut w, 4) == [sw_ring(0, .A, 0)].to_vec()
+}
+
+test "replay surface: two controllers on one deck have one result whatever their order" {
+    let plan = parse_surface_plan(SW_FILE)?
+    for swap in [false, true] {
+        let w = sw_wheels(plan)
+        // Jog turns add up.
+        if swap { w.receive(2, 1, b"\xB0\x0A\x03", 33) }
+        w.receive(0, 1, b"\xB0\x0A\x7E", 33)
+        if !swap { w.receive(2, 1, b"\xB0\x0A\x03", 33) }
+        assert sw_frame(mut w, 1) == [sw_jog(0, .A, 1)].to_vec()
+        // Both rings leave in one frame: the first in the file has the deck.
+        if swap { w.receive(2, 1, b"\xE0\x7F\x7F", 66) }
+        w.receive(0, 1, b"\xB0\x0B\x00", 66)
+        if !swap { w.receive(2, 1, b"\xE0\x7F\x7F", 66) }
+        assert sw_frame(mut w, 2) == [sw_ring(0, .A, -4_000)].to_vec()
+        // A jog does nothing under a held ring.
+        w.receive(2, 1, b"\xB0\x0A\x01", 99)
+        assert sw_frame(mut w, 3) == sw_still() && w.stats().dropped == 1
+        // The other ring takes over once the first is back.
+        w.receive(0, 1, b"\xB0\x0B\x40", 132)
+        assert sw_frame(mut w, 4) == [sw_ring(2, .A, 10_000)].to_vec()
+        // And keeps the deck against a ring that comes earlier in the file.
+        w.receive(0, 1, b"\xB0\x0B\x7F", 165)
+        assert sw_frame(mut w, 5) == sw_still()
+    }
+}
+
+test "replay surface: a changed selection stops the old deck and wants the ring back first" {
+    let w = sw_wheels(parse_surface_plan(SW_FILE)?)
+    w.receive(2, 1, b"\xE0\x7F\x7F", 33)
+    assert sw_frame(mut w, 1) == [sw_ring(2, .A, 10_000)].to_vec()
+    w.receive(2, 1, b"\xB0\x0A\x01", 66)
+    w.follow(.B)
+    assert sw_frame(mut w, 2) == [sw_ring(2, .A, 0)].to_vec()
+    // Still held: deck B stays where it is.
+    w.receive(2, 1, b"\xE0\x70\x7F", 99)
+    assert sw_frame(mut w, 3) == sw_still()
+    w.receive(2, 1, b"\xE0\x00\x40\xE0\x7F\x7F", 132)
+    assert sw_frame(mut w, 4) == [sw_ring(2, .B, 10_000)].to_vec()
+    // Another show does not inherit it either.
+    let other = sw_view(5)
+    other.show = "b"
+    assert w.motions(other, 165, false) == [sw_ring(2, .B, 0)].to_vec()
+    // A show without decks gets nothing, and neither does a late turn.
+    let bare = SurfaceView { show: "b", revision: 1, frame: 6 }
+    w.settled(sw_ring(2, .B, 0), .Applied)
+    w.receive(2, 1, b"\xB0\x0A\x01", 170)
+    assert w.motions(bare, 198, false) == sw_still()
+    other.frame = 7
+    w.receive(2, 1, b"\xB0\x0A\x01", 200)
+    assert w.motions(other, 231, true) == sw_still()
+}
+
+test "replay surface: the file gives each device its deck and role and each wheel its limits" {
+    let plan = parse_surface_plan(SW_FILE)?
+    assert plan.wheels.len() == 7 && plan.uses_replay() && plan.layout.devices[1].deck == .B && plan.layout.devices[2].deck == .Selected
+    assert plan.wheels[0].work == .Jog { frames: 1, gain: 1 } && plan.wheels[4].work == .Jog { frames: 1, gain: 4 }
+    assert plan.wheels[1].work == .Shuttle { dead_permille: 100, top_permille: 4_000 }
+    assert sw_edit("\"does\":\"shuttle\",\"style\":\"absolute\",\"top_percent\":1000", "\"does\":\"shuttle\",\"style\":\"absolute\",\"top_percent\":1601") == .Some(.Wheel { row: 7, problem: .Range })
+    assert sw_edit("\"top_percent\":1000", "\"dead_percent\":1") == .Some(.Wheel { row: 7, problem: .Range })
+    assert sw_edit("\"top_percent\":1000", "\"gain\":2") == .Some(.Wheel { row: 7, problem: .Range })
+    assert sw_edit("\"style\":\"sign-bit\"", "\"style\":\"guess\"") == .Some(.WheelStyle { row: 5 })
+    assert sw_edit("\"does\":\"jog\",\"style\":\"sign-bit\"", "\"does\":\"spin\",\"style\":\"sign-bit\"") == .Some(.Wheel { row: 5, problem: .Target })
+    assert sw_edit("cc.1.12", "cc.1.10") == .Some(.Wheel { row: 6, problem: .Taken })
+    assert sw_edit("cc.1.12", "bend.2") == .Some(.Wheel { row: 6, problem: .Control })
+    assert sw_edit("cc.1.20", "cc.1.12") == .Some(.File(.Lamp { row: 4, problem: .Taken }))
+    // Only a replay or operator device reaches the decks, and only an operator Program.
+    assert sw_edit("\"role\":\"replay\",\"deck\":\"a\"", "\"role\":\"audio\"") == .Some(.Wheel { row: 1, problem: .Permission })
+    assert sw_edit("replay.last.10", "replay.program") == .Some(.File(.Button { row: 14, problem: .Permission }))
+    assert sw_edit("replay.last.10", "mute.master") == .Some(.File(.Button { row: 14, problem: .Permission }))
+    assert sw_edit("replay.last.10", "replay.deck.a") == .Some(.File(.Button { row: 14, problem: .Device }))
+    assert sw_edit("replay.last.10", "replay.last.11").is_some() && sw_edit("replay.speed.50", "replay.speed.60").is_some()
+    assert sw_edit("\"shows\":\"replay.speed.b\"", "\"shows\":\"level.master\"") == .Some(.File(.Lamp { row: 6, problem: .Permission }))
+    assert sw_edit("\"deck\":\"b\"", "\"deck\":\"c\"").is_some()
+}
+
+// ----------------------------------------------------------------- buttons
+
+priv fn sw_desk() -> SurfaceDesk fails { SurfacePlanError, CoalesceError, FeedbackError } {
+    let d = SurfaceDesk.new(parse_surface_plan(SW_FILE)?.layout)?
+    for i in 0..3 { d.connection(i, .Some(1), 0) }
+    d
+}
+
+/// Presses and releases one key, and returns what came of it.
+priv fn sw_press(mut d: SurfaceDesk, device: u64, note: u8, view: SurfaceView, now_ms: u64) -> Vec<SurfaceReplayCommand> {
+    d.receive(device, 1, [0x90u8, note, 127, 0x90, note, 0], now_ms)
+    let out: Vec<SurfaceReplayCommand> = []
+    for order in d.orders(view, now_ms, false) { if order.command is .Replay(command) { out.push(command) } }
+    out
+}
+
+priv fn sw_nothing() -> Vec<SurfaceReplayCommand> { [] }
+
+test "replay surface: buttons drive the selected deck or the controller's own" {
+    let d = sw_desk()?
+    let view = sw_view(1)
+    assert sw_press(mut d, 2, 4, view, 100) == [SurfaceReplayCommand.Play { input: 11, percent: 100 }].to_vec()
+    assert sw_press(mut d, 1, 4, view, 200) == [SurfaceReplayCommand.Play { input: 12, percent: 100 }].to_vec()
+    assert sw_press(mut d, 2, 2, view, 300) == sw_nothing() && d.selected() == .B
+    assert sw_press(mut d, 2, 5, view, 400) == [SurfaceReplayCommand.Play { input: 12, percent: 50 }].to_vec()
+    view.replay = .Some(SurfaceReplayView { b: .Some(SurfaceDeckView { input: 12, moving: true, permille: 500, percent: 50, on_air: true }), home: .Some(3) })
+    assert sw_press(mut d, 2, 4, view, 500) == [SurfaceReplayCommand.Pause { input: 12 }].to_vec()
+    assert sw_press(mut d, 2, 8, view, 600) == [SurfaceReplayCommand.Program { input: 12 }].to_vec()
+    assert sw_press(mut d, 2, 9, view, 700) == [SurfaceReplayCommand.Exit { input: 12, to: 3 }].to_vec()
+    // There is no deck A now, so the selection stays.
+    assert sw_press(mut d, 2, 3, view, 800) == sw_nothing() && d.selected() == .B && d.stats().unknown == 1
+    // Not on air: there is nothing to leave.
+    assert sw_press(mut d, 2, 9, sw_view(2), 900) == sw_nothing() && d.stats().unknown == 2
+    assert sw_press(mut d, 1, 10, view, 1_000) == [SurfaceReplayCommand.MarkIn].to_vec()
+    assert sw_press(mut d, 1, 11, view, 1_100) == [SurfaceReplayCommand.MarkOut].to_vec()
+    assert sw_press(mut d, 1, 12, view, 1_200) == [SurfaceReplayCommand.Create].to_vec()
+    assert sw_press(mut d, 1, 13, view, 1_300) == [SurfaceReplayCommand.Last { seconds: 10 }].to_vec()
+}
+
+test "replay surface: quick steps go one event further each, on each deck by itself" {
+    let d = sw_desk()?
+    let view = sw_view(1)
+    d.receive(2, 1, b"\x90\x06\x7F\x90\x06\x00", 90)
+    assert d.wants_events()
+    let _ = d.orders(view, 90, false)
+    assert !d.wants_events()
+    // The deck still reports event 2, and 4 was asked for a moment ago.
+    assert sw_press(mut d, 2, 6, view, 200) == [SurfaceReplayCommand.Cue { input: 11, event: 5 }].to_vec()
+    assert sw_press(mut d, 2, 6, view, 300) == sw_nothing()
+    assert sw_press(mut d, 2, 7, view, 400) == [SurfaceReplayCommand.Cue { input: 11, event: 4 }].to_vec()
+    let _ = sw_press(mut d, 2, 2, view, 500)
+    assert sw_press(mut d, 2, 7, view, 600) == [SurfaceReplayCommand.Cue { input: 12, event: 4 }].to_vec()
+    // After a second the deck's own report counts again.
+    assert sw_press(mut d, 2, 7, view, 2_000) == [SurfaceReplayCommand.Cue { input: 12, event: 4 }].to_vec()
+    // An empty deck starts at the newest.
+    view.replay = .Some(SurfaceReplayView { b: .Some(SurfaceDeckView { input: 12 }), events: [2u32, 4, 5].to_vec() })
+    assert sw_press(mut d, 2, 7, view, 4_000) == [SurfaceReplayCommand.Cue { input: 12, event: 5 }].to_vec()
+}
+
+test "replay surface: lamps follow the deck and the selection through the ordinary feedback" {
+    let d = sw_desk()?
+    let view = sw_view(1)
+    let sent: Vec<Vec<u8>> = []
+    for message in d.feedback(view, 1_000) { if message.device == 2 { sent.push(message.bytes.clone()) } }
+    assert sent.contains([0x90u8, 1, 127].to_vec()) && sent.contains([0xB0u8, 20, 0].to_vec())
+    assert !sent.contains([0x90u8, 2, 127].to_vec()) && !sent.contains([0x90u8, 4, 127].to_vec())
+    view.replay = .Some(SurfaceReplayView {
+        a: .Some(SurfaceDeckView { input: 11, event: .Some(2) }),
+        b: .Some(SurfaceDeckView { input: 12, event: .Some(5), moving: true, permille: -500, percent: 50, position_permille: 1_000 }),
+    })
+    assert sw_press(mut d, 2, 2, view, 2_000) == sw_nothing()
+    let own: Vec<Vec<u8>> = []
+    let other: Vec<Vec<u8>> = []
+    for message in d.feedback(view, 2_000) { if message.device == 2 { own.push(message.bytes.clone()) } else { other.push(message.bytes.clone()) } }
+    for lit in [[0x90u8, 2, 127], [0x90u8, 4, 127], [0x90u8, 5, 127], [0xB0u8, 20, 127]] { assert own.contains(lit.to_vec()) }
+    // Half speed, whichever way it runs.
+    assert other == [[0xB0u8, 21, 64].to_vec()].to_vec()
+    // Nothing is sent twice.
+    assert d.feedback(view, 2_100).is_empty()
+}

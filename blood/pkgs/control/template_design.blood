@@ -110,10 +110,12 @@ priv fn wire_element(e: freemix.titles.Element) -> freemix.protocol.WireDesignEl
             start_ms: spec.start_value_ms, at_ms: spec.starts_at_ms, format: wire_clock_format(spec.format) },
         .Ticker { spec } => .Ticker { field: spec.field.value, right: spec.direction == .Right, speed: spec.pixels_per_second,
             gap: spec.gap_px, at_ms: spec.starts_at_ms },
+        .Drawing { svg } => .Drawing { svg: svg.clone() },
     }
     freemix.protocol.WireDesignElement {
         id: e.id.value, name: e.name.clone(), x: e.bounds.x, y: e.bounds.y, width: e.bounds.width, height: e.bounds.height,
         z: e.z_index, visible: e.visible, opacity: e.opacity, style: wire_style(e.style), color_field: color, kind,
+        masks: e.masks.map { m => wire_mask(m) },
     }
 }
 
@@ -146,11 +148,13 @@ priv fn title_element(e: freemix.protocol.WireDesignElement) -> freemix.titles.E
         .Ticker { field, right, speed, gap, at_ms } => .Ticker { spec: freemix.titles.TickerSpec {
             field: freemix.titles.FieldId.new(field), direction: if right { .Right } else { .Left },
             pixels_per_second: speed, gap_px: gap, starts_at_ms: at_ms } },
+        .Drawing { svg } => .Drawing { svg: svg.clone() },
     }
     freemix.titles.Element {
         id: freemix.titles.ElementId.new(e.id), name: e.name.clone(),
         bounds: freemix.titles.Bounds.new(e.x, e.y, e.width, e.height), z_index: e.z, visible: e.visible,
         opacity: e.opacity, style: title_style(e.style), color_field: color, kind,
+        masks: e.masks.map { m => title_mask(m) },
     }
 }
 
@@ -172,14 +176,15 @@ priv fn wire_group(g: freemix.titles.DesignGroup) -> freemix.protocol.WireDesign
     let parent: Option<u64> = .None
     if g.parent is .Some(id) { parent = .Some(id.value) }
     freemix.protocol.WireDesignGroup { id: g.id.value, name: g.name.clone(), parent, elements: g.elements.map { e => e.value },
-        visible: g.visible, opacity: g.opacity }
+        visible: g.visible, opacity: g.opacity, mask: wire_group_mask(g.mask) }
 }
 
 priv fn title_group(g: freemix.protocol.WireDesignGroup) -> freemix.titles.DesignGroup {
     let parent: Option<freemix.titles.DesignGroupId> = .None
     if g.parent is .Some(id) { parent = .Some(freemix.titles.DesignGroupId.new(id)) }
     freemix.titles.DesignGroup { id: freemix.titles.DesignGroupId.new(g.id), name: g.name.clone(), parent,
-        elements: g.elements.map { e => freemix.titles.ElementId.new(e) }, visible: g.visible, opacity: g.opacity }
+        elements: g.elements.map { e => freemix.titles.ElementId.new(e) }, visible: g.visible, opacity: g.opacity,
+        mask: title_group_mask(g.mask) }
 }
 
 priv fn title_edits(edit: freemix.protocol.WireDesignEdit) -> Vec<freemix.titles.DesignEdit> {
@@ -219,6 +224,9 @@ priv fn design_refusal(error: freemix.titles.DesignError) -> ControlRefusal {
             for issue in issues {
                 if issue is .Template { error: .UnknownField { element, field } } {
                     return title_refusal(.Conflict, "edits", "field_in_use", "element ${element.value} needs field ${field.value}")
+                }
+                if issue is .Template { error: .InvalidDrawing { element, .. } } {
+                    return ControlRefusal.invalid("edits", "invalid_drawing", "the SVG drawing of element ${element.value} cannot be used")
                 }
                 if issue is .TooLarge { .. } | .TooMany { .. } {
                     return title_refusal(.ResourceExhausted, "edits", "design_too_large", "the design would be too large")

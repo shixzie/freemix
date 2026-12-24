@@ -43,6 +43,7 @@ priv fn read_checked(s: ReplayStore, p: Place, from: u64, len: u64, crc: u32, mu
 /// for its channel's angle and presented position.
 pub fn ReplayStore.frame_at(s: ReplayStore, camera: freemix.replay.CameraId, at_ns: i64, mut rgba: std.bytes.Bytes) -> StoredFrame
     needs { std.sys.Fs } fails { ReplayIoError } {
+    if camera.is_recorded() { return decoded_frame(s, camera, at_ns, mut rgba)? }
     let .Some(p) = place_at(s, camera, at_ns) else { fail ReplayIoError.NoMedia { camera, at_ns } }
     let e = s.media[p.media].entries[p.entry]
     let head = s.media[p.media].head
@@ -62,6 +63,7 @@ priv fn read_samples(s: ReplayStore, camera: freemix.replay.CameraId, first: i64
     out.clear()
     for _ in 0..count * 2 { out.push(0.0) }
     let end = first + count.to_i64()
+    if camera.is_recorded() { return decoded_samples(s, camera, first, end, mut out)? }
     let raw = std.bytes.Bytes.new()
     for i in 0..s.media.len() {
         if s.media[i].head.camera != camera.value { continue }

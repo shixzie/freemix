@@ -1,0 +1,333 @@
+namespace freemixd_main
+
+// Layers that a value turns on or off.
+//
+// The compiler makes one copy of a function for every set of layers it runs
+// under. Two `provide` blocks that both lead to the rest of the daemon make two
+// copies of all of it, also when an OS test excludes one of them: those are cut
+// only after the copies exist. Such choices multiply, so on the way from `main`
+// to `serve_web` each stage mounts one set of layers and picks with a value.
+//
+// Each layer wraps the live one. Turned off, it answers as the service's `Off`
+// layer does and never calls the live one, which then stays empty.
+
+priv layer KitFeedsWhen(on: bool): freemix.live_source.KitFeeds needs { freemix.live_source.KitFeeds } {
+    fn available() -> bool { on && freemix.live_source.KitFeeds.available() }
+    fn list() -> freemix.devices.KitInventory fails { freemix.live_source.SourceError } {
+        if !on { fail freemix.live_source.SourceError.Device(.Unsupported) }
+        freemix.live_source.KitFeeds.list()?
+    }
+    fn open(spec: freemix.live_source.KitSpec) -> u64 fails { freemix.live_source.SourceError } {
+        if !on { fail freemix.live_source.SourceError.Device(.Unsupported) }
+        freemix.live_source.KitFeeds.open(spec)?
+    }
+    fn survey() -> u64 fails { freemix.live_source.SourceError } {
+        if !on { fail freemix.live_source.SourceError.Device(.Unsupported) }
+        freemix.live_source.KitFeeds.survey()?
+    }
+    fn targets(survey: u64) -> Option<freemix.devices.KitInventory> {
+        if on { freemix.live_source.KitFeeds.targets(survey) } else { .None }
+    }
+    fn poll() { if on { freemix.live_source.KitFeeds.poll() } }
+    fn read(id: u64, frames: u64) -> freemix.live_source.ScreenBlock fails { freemix.live_source.SourceError } {
+        if !on { fail freemix.live_source.SourceError.UnknownSource { id } }
+        freemix.live_source.KitFeeds.read(id, frames)?
+    }
+    fn pause(id: u64, paused: bool) fails { freemix.live_source.SourceError } {
+        if !on { fail freemix.live_source.SourceError.UnknownSource { id } }
+        freemix.live_source.KitFeeds.pause(id, paused)?
+    }
+    fn grant(id: u64, target: freemix.devices.KitTarget) fails { freemix.live_source.SourceError } {
+        if !on { fail freemix.live_source.SourceError.UnknownSource { id } }
+        freemix.live_source.KitFeeds.grant(id, target)?
+    }
+    fn status(id: u64) -> freemix.live_source.ScreenStatus fails { freemix.live_source.SourceError } {
+        if !on { fail freemix.live_source.SourceError.UnknownSource { id } }
+        freemix.live_source.KitFeeds.status(id)?
+    }
+    fn close(id: u64) fails { freemix.live_source.SourceError } {
+        if !on { fail freemix.live_source.SourceError.UnknownSource { id } }
+        freemix.live_source.KitFeeds.close(id)?
+    }
+}
+
+/// ScreenCaptureKit where it is available, else the capture tools it wraps.
+priv layer HostScreens: freemix.live_source.ScreenFeeds
+    needs { freemix.live_source.ScreenFeeds, freemix.live_source.KitFeeds } {
+    fn open(spec: freemix.live_source.ScreenSpec) -> u64 fails { freemix.live_source.SourceError } {
+        if freemix.live_source.KitFeeds.available() { screenkit_open(spec)? } else { freemix.live_source.ScreenFeeds.open(spec)? }
+    }
+    fn poll() {
+        if freemix.live_source.KitFeeds.available() { freemix.live_source.KitFeeds.poll() } else { freemix.live_source.ScreenFeeds.poll() }
+    }
+    fn read(id: u64, frames: u64) -> freemix.live_source.ScreenBlock fails { freemix.live_source.SourceError } {
+        if freemix.live_source.KitFeeds.available() { freemix.live_source.KitFeeds.read(id, frames)? }
+        else { freemix.live_source.ScreenFeeds.read(id, frames)? }
+    }
+    fn pause(id: u64, paused: bool) fails { freemix.live_source.SourceError } {
+        if freemix.live_source.KitFeeds.available() { freemix.live_source.KitFeeds.pause(id, paused)? }
+        else { freemix.live_source.ScreenFeeds.pause(id, paused)? }
+    }
+    fn grant(id: u64, target: freemix.devices.ScreenTarget) fails { freemix.live_source.SourceError } {
+        if freemix.live_source.KitFeeds.available() { freemix.live_source.KitFeeds.grant(id, screenkit_unpack(target)?)? }
+        else { freemix.live_source.ScreenFeeds.grant(id, target)? }
+    }
+    fn status(id: u64) -> freemix.live_source.ScreenStatus fails { freemix.live_source.SourceError } {
+        if freemix.live_source.KitFeeds.available() { freemix.live_source.KitFeeds.status(id)? }
+        else { freemix.live_source.ScreenFeeds.status(id)? }
+    }
+    fn close(id: u64) fails { freemix.live_source.SourceError } {
+        if freemix.live_source.KitFeeds.available() { freemix.live_source.KitFeeds.close(id)? }
+        else { freemix.live_source.ScreenFeeds.close(id)? }
+    }
+}
+
+priv layer PresenterWhen(on: bool): freemix.presenter.Presenter needs { freemix.presenter.Presenter } {
+    fn start(outputs: Vec<freemix.io.DisplayOutputConfig>) fails { freemix.presenter.PresenterError } {
+        if !on { fail freemix.presenter.PresenterError.Unsupported }
+        freemix.presenter.Presenter.start(outputs)?
+    }
+    fn enable() fails { freemix.presenter.PresenterError } {
+        if !on { fail freemix.presenter.PresenterError.Unsupported }
+        freemix.presenter.Presenter.enable()?
+    }
+    fn replace_slots(slots: freemix.presenter.DisplaySlots) fails { freemix.presenter.PresenterError } {
+        if !on { fail freemix.presenter.PresenterError.NotStarted }
+        freemix.presenter.Presenter.replace_slots(slots)?
+    }
+    fn configure(output: u64, config: freemix.io.DisplayOutputConfig) fails { freemix.presenter.PresenterError } {
+        if !on { fail freemix.presenter.PresenterError.NotStarted }
+        freemix.presenter.Presenter.configure(output, config)?
+    }
+    fn revoke(output: u64) fails { freemix.presenter.PresenterError } {
+        if !on { fail freemix.presenter.PresenterError.NotStarted }
+        freemix.presenter.Presenter.revoke(output)?
+    }
+    fn poll(now_ms: u64) -> freemix.presenter.PollReport {
+        if on { freemix.presenter.Presenter.poll(now_ms) } else { freemix.presenter.PollReport {} }
+    }
+    fn routes() -> Vec<freemix.presenter.Route> { if on { freemix.presenter.Presenter.routes() } else { [] } }
+    fn present(output: u64, source: freemix.io.DisplayOutputSource, frame: freemix.types.RawVideo)
+        fails { freemix.presenter.PresenterError } {
+        if !on { fail freemix.presenter.PresenterError.NotStarted }
+        freemix.presenter.Presenter.present(output, source, frame)?
+    }
+    fn blank(output: u64, source: freemix.io.DisplayOutputSource) { if on { freemix.presenter.Presenter.blank(output, source) } }
+    fn retry() { if on { freemix.presenter.Presenter.retry() } }
+    fn status() -> freemix.presenter.PresenterStatus {
+        if on { freemix.presenter.Presenter.status() } else { freemix.presenter.PresenterStatus {} }
+    }
+    fn inventory() -> Vec<freemix.io.DisplayInfo> fails { freemix.presenter.PresenterError } {
+        if !on { fail freemix.presenter.PresenterError.Unsupported }
+        freemix.presenter.Presenter.inventory()?
+    }
+    fn shutdown() { if on { freemix.presenter.Presenter.shutdown() } }
+}
+
+priv layer WebAccessWhen(on: bool): freemix.web_access.WebAccess needs { freemix.web_access.WebAccess } {
+    fn enabled() -> bool { on && freemix.web_access.WebAccess.enabled() }
+    fn publish(reach: Option<freemix.web_access.WebReach>) fails { freemix.web_access.InvalidReach } {
+        if on { freemix.web_access.WebAccess.publish(reach)? }
+    }
+    fn tls() -> Option<bool> { if on { freemix.web_access.WebAccess.tls() } else { .None } }
+    fn authenticate(token: str) -> Option<freemix.web_access.DeviceIdentity> {
+        if on { freemix.web_access.WebAccess.authenticate(token) } else { .None }
+    }
+    fn redeem(code: str, name: str, client: str) -> freemix.web_access.NewDevice fails { freemix.web_access.PairRefusal } {
+        if !on { fail freemix.web_access.PairRefusal.Unavailable }
+        freemix.web_access.WebAccess.redeem(code, name, client)?
+    }
+    fn manage(action: freemix.protocol.WebAccessAction) -> freemix.server.WebAccessAnswer {
+        if on { freemix.web_access.WebAccess.manage(action) }
+        else { freemix.server.WebAccessAnswer { refusal: .Some(.Unavailable), gateway: .None, revoked_principal: .None } }
+    }
+}
+
+priv layer OmtPeersWhen(on: bool): OmtPeers needs { OmtPeers } {
+    fn start(launch: OmtLaunch) fails { OmtStartError } { if on { OmtPeers.start(launch)? } }
+    fn pump_once(now_ms: u64) { if on { OmtPeers.pump_once(now_ms) } }
+    fn picture(input: u64) -> Option<freemix.types.RawVideo> { if on { OmtPeers.picture(input) } else { .None } }
+    fn sound(input: u64) -> Option<freemix.types.RawAudio> { if on { OmtPeers.sound(input) } else { .None } }
+    fn tally(input: u64, preview: bool, program: bool) { if on { OmtPeers.tally(input, preview, program) } }
+    fn revoke(input: u64) { if on { OmtPeers.revoke(input) } }
+    fn wanted(output: u64) -> (bool, bool) { if on { OmtPeers.wanted(output) } else { (false, false) } }
+    fn retire(output: u64) { if on { OmtPeers.retire(output) } }
+    fn renew(output: u64, cut: bool) { if on { OmtPeers.renew(output, cut) } }
+    fn show(output: u64, picture: freemix.types.RawVideo) -> bool { on && OmtPeers.show(output, picture) }
+    fn play(output: u64, samples: [f32], pts_ns: i64) -> bool { on && OmtPeers.play(output, samples, pts_ns) }
+    fn play_as(output: u64, samples: [f32], channels: u64, pts_ns: i64) -> bool {
+        on && OmtPeers.play_as(output, samples, channels, pts_ns)
+    }
+    fn input_health(input: u64) -> OmtInputHealth { if on { OmtPeers.input_health(input) } else { OmtInputHealth {} } }
+    fn output_health(output: u64) -> OmtOutputHealth { if on { OmtPeers.output_health(output) } else { OmtOutputHealth {} } }
+    fn close() { if on { OmtPeers.close() } }
+}
+
+/// What `DataFeeds.Live` holds in a launch without feeds.
+priv fn no_feeds() -> FeedLaunch {
+    FeedLaunch { grants: freemix.data.ProviderGrants.none(), links: [], keys: [], secrets: [], files: [], project: "" }
+}
+
+priv layer DataFeedsWhen(on: bool): DataFeeds needs { DataFeeds } {
+    fn enabled() -> bool { on && DataFeeds.enabled() }
+    fn wanted() -> Vec<freemix.types.InputId> { if on { DataFeeds.wanted() } else { [] } }
+    fn bind(targets: [FeedTarget]) { if on { DataFeeds.bind(targets) } }
+    fn tick(now_ms: u64) { if on { DataFeeds.tick(now_ms) } }
+    fn ready() -> Option<FeedBatch> { if on { DataFeeds.ready() } else { .None } }
+    fn settle(batch: u64, outcome: FeedOutcome) -> bool { on && DataFeeds.settle(batch, outcome) }
+    fn resume(mapping: str, revision: u64) -> bool { on && DataFeeds.resume(mapping, revision) }
+    fn open_pushes(wall_ms: u64) { if on { DataFeeds.open_pushes(wall_ms) } }
+    fn push(source: str, stamp: u64, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> FeedPushAnswer {
+        if on { DataFeeds.push(source, stamp, signature, body, now_ms, wall_ms) } else { .Unauthorized }
+    }
+    fn report() -> FeedReport { if on { DataFeeds.report() } else { FeedReport { mappings: [], provider: .None } } }
+    fn next() -> Option<FeedWork> { if on { DataFeeds.next() } else { .None } }
+    fn send_job(move job: freemix.data.ProviderJob) -> bool { if on { DataFeeds.send_job(move job) } else { false } }
+    fn next_job() -> Option<freemix.data.ProviderJob> { if on { DataFeeds.next_job() } else { .None } }
+    fn finish_job(move done: freemix.data.ProviderCompletion) { if on { DataFeeds.finish_job(move done) } }
+    fn publish(move batches: Vec<FeedBatch>, summary: freemix.data.ProviderSummary, move shot: FeedShot) {
+        if on { DataFeeds.publish(move batches, summary, move shot) }
+    }
+    fn order(order: freemix.protocol.FeedDeskOrder, target: Option<FeedTarget>) -> Result<u64, freemix.protocol.FeedDeskFault> {
+        if on { DataFeeds.order(order, target) } else { .Err(.NotGranted) }
+    }
+    fn desk() -> Option<FeedDeskView> { if on { DataFeeds.desk() } else { .None } }
+    fn look(mapping: str, row: Option<u64>) -> Result<FeedSight, freemix.protocol.FeedDeskFault> { if on { DataFeeds.look(mapping, row) } else { .Err(.NotGranted) } }
+    fn want_pictures(wanted: Vec<(str, str)>) -> Vec<(str, freemix.data.ProviderPicture)> { if on { DataFeeds.want_pictures(wanted) } else { [] } }
+    fn claim_picture() -> Option<FeedPictureJob> { if on { DataFeeds.claim_picture() } else { .None } }
+    fn finish_picture(job: FeedPictureJob, result: Result<freemix.social.Picture, freemix.social.PictureFault>) {
+        if on { DataFeeds.finish_picture(job, result) }
+    }
+    fn pins(have: [str]) -> Option<FeedPins> { if on { DataFeeds.pins(have) } else { .None } }
+    fn closed() -> bool { !on || DataFeeds.closed() }
+    fn close() { if on { DataFeeds.close() } }
+}
+
+priv layer RelayLinkWhen(on: bool): freemix.capture_node.RelayLink needs { freemix.capture_node.RelayLink } {
+    fn dial(endpoint: freemix.capture_node.BrokerEndpoint) -> u64 fails { freemix.capture_node.RelayLinkError } {
+        if !on { fail freemix.capture_node.RelayLinkError.Failed }
+        freemix.capture_node.RelayLink.dial(endpoint)?
+    }
+    fn ready(id: u64) -> Option<freemix.capture_node.RelayTrust> fails { freemix.capture_node.RelayLinkError } {
+        if on { freemix.capture_node.RelayLink.ready(id)? } else { .None }
+    }
+    fn listen(endpoint: freemix.capture_node.BrokerEndpoint) -> u64 fails { freemix.capture_node.RelayLinkError } {
+        if !on { fail freemix.capture_node.RelayLinkError.Failed }
+        freemix.capture_node.RelayLink.listen(endpoint)?
+    }
+    fn port(listener: u64) -> u16 fails { freemix.capture_node.RelayLinkError } {
+        if !on { fail freemix.capture_node.RelayLinkError.NotOpen }
+        freemix.capture_node.RelayLink.port(listener)?
+    }
+    fn accept(listener: u64) -> Option<freemix.capture_node.RelayArrival> fails { freemix.capture_node.RelayLinkError } {
+        if on { freemix.capture_node.RelayLink.accept(listener)? } else { .None }
+    }
+    fn send(id: u64, bytes: [u8]) -> u64 fails { freemix.capture_node.RelayLinkError } {
+        if !on { fail freemix.capture_node.RelayLinkError.NotOpen }
+        freemix.capture_node.RelayLink.send(id, bytes)?
+    }
+    fn recv(id: u64, max_bytes: u64) -> freemix.capture_node.RelayRead fails { freemix.capture_node.RelayLinkError } {
+        if on { freemix.capture_node.RelayLink.recv(id, max_bytes)? } else { .Closed }
+    }
+    fn close(id: u64) { if on { freemix.capture_node.RelayLink.close(id) } }
+    fn works() -> bool { on && freemix.capture_node.RelayLink.works() }
+    fn work_room() -> bool { on && freemix.capture_node.RelayLink.work_room() }
+    fn work_give(move job: freemix.capture_node.RelayDecode) { if on { freemix.capture_node.RelayLink.work_give(move job) } }
+    fn work_take() -> Option<freemix.capture_node.RelayDecoded> { if on { freemix.capture_node.RelayLink.work_take() } else { .None } }
+}
+
+priv layer RtmpTapeWhen(on: bool): RtmpTape needs { RtmpTape } {
+    fn begin(input: u64) { if on { RtmpTape.begin(input) } }
+    fn push(input: u64, move event: freemix.network.RtmpIngestEvent) { if on { RtmpTape.push(input, move event) } }
+    fn end(input: u64, revoked: bool) { if on { RtmpTape.end(input, revoked) } }
+    fn next() -> Option<(u64, RtmpTapeItem)> { if on { RtmpTape.next() } else { .None } }
+    fn publish(reports: Vec<RtmpRecordReport>) { if on { RtmpTape.publish(reports) } }
+    fn look() -> Vec<RtmpRecordReport> { if on { RtmpTape.look() } else { [] } }
+    fn close() { if on { RtmpTape.close() } }
+    fn closed() -> bool { !on || RtmpTape.closed() }
+}
+
+priv layer RtmpInletsWhen(on: bool): RtmpInlets needs { RtmpInlets } {
+    fn start(launch: RtmpPublishLaunch, plans: Vec<RtmpPublishPlan>) fails { MediaError } {
+        if on { RtmpInlets.start(launch, plans)? }
+        else if !plans.is_empty() { fail MediaError { message: "RTMP publisher listener is unavailable" } }
+    }
+    fn pump_once(now_ms: u64) { if on { RtmpInlets.pump_once(now_ms) } }
+    fn take(input: u64, samples: u64) -> Option<RtmpPublishTick> { if on { RtmpInlets.take(input, samples) } else { .None } }
+    fn revoke(input: u64) { if on { RtmpInlets.revoke(input) } }
+    fn health(input: u64) -> RtmpPublishHealth { if on { RtmpInlets.health(input) } else { RtmpPublishHealth {} } }
+    fn refused() -> (u64, Option<str>) { if on { RtmpInlets.refused() } else { (0, .None) } }
+    fn close() -> bool { !on || RtmpInlets.close() }
+}
+
+/// What the replay layers hold in a launch without replay. No worker reads it.
+priv fn no_replay() -> freemix.live_replay.LiveReplayConfig {
+    freemix.live_replay.LiveReplayConfig {
+        store: freemix.replay_io.ReplayStoreConfig { dir: "", cameras: [], max_bytes: 0 },
+        export: freemix.replay_io.ReplayExportSettings { width: 0, height: 0 }, export_dir: "", fps_num: 0, fps_den: 1,
+    }
+}
+
+priv layer ReplayDeskWhen(on: bool): freemix.live_replay.ReplayDesk needs { freemix.live_replay.ReplayDesk } {
+    fn offer(move frame: freemix.live_replay.ReplayInput) -> freemix.live_replay.ReplayOffer {
+        if on { freemix.live_replay.ReplayDesk.offer(move frame) } else { .NotRunning }
+    }
+    fn submit(action: freemix.live_replay.ReplayAction) -> u64 fails { freemix.live_replay.LiveReplayError } {
+        if !on { fail freemix.live_replay.LiveReplayError.NotRunning }
+        freemix.live_replay.ReplayDesk.submit(action)?
+    }
+    fn answer(ticket: u64) -> freemix.live_replay.ReplayAnswer {
+        if on { freemix.live_replay.ReplayDesk.answer(ticket) } else { .Unknown }
+    }
+    fn take(deck: freemix.replay.ReplayChannelId) -> Option<freemix.live_replay.ReplayOutput> {
+        if on { freemix.live_replay.ReplayDesk.take(deck) } else { .None }
+    }
+    fn playout() -> freemix.live_replay.ReplayPlayout {
+        if on { freemix.live_replay.ReplayDesk.playout() } else { freemix.live_replay.ReplayPlayout {} }
+    }
+    fn health() -> freemix.live_replay.ReplayHealth {
+        if on { return freemix.live_replay.ReplayDesk.health() }
+        freemix.live_replay.ReplayHealth {
+            phase: .Stopped, cameras: [], queued_bytes: 0, queued_actions: 0, faults: 0, last_fault: "",
+            view: freemix.live_replay.ReplayView {},
+        }
+    }
+    fn library() -> freemix.live_replay.ReplayLibrary {
+        if on { freemix.live_replay.ReplayDesk.library() } else { freemix.live_replay.ReplayLibrary {} }
+    }
+    fn shutdown() { if on { freemix.live_replay.ReplayDesk.shutdown() } }
+}
+
+priv layer QuadDeskWhen(on: bool): freemix.live_replay.QuadDesk needs { freemix.live_replay.QuadDesk } {
+    fn choose(deck: freemix.replay.ReplayChannelId, choice: freemix.live_replay.QuadChoice) -> Option<freemix.live_replay.QuadRefusal> {
+        if on { freemix.live_replay.QuadDesk.choose(deck, choice) } else { .Some(.Off) }
+    }
+    fn choice(deck: freemix.replay.ReplayChannelId) -> freemix.live_replay.QuadChoice {
+        if on { freemix.live_replay.QuadDesk.choice(deck) } else { freemix.live_replay.QuadChoice {} }
+    }
+    fn cameras() -> Vec<freemix.replay.CameraId> { if on { freemix.live_replay.QuadDesk.cameras() } else { [] } }
+    fn watch(deck: freemix.replay.ReplayChannelId, width: u64, height: u64, now_ns: u64) -> Option<freemix.live_replay.QuadRefusal> {
+        if on { freemix.live_replay.QuadDesk.watch(deck, width, height, now_ns) } else { .Some(.Off) }
+    }
+    fn generation(deck: freemix.replay.ReplayChannelId, now_ns: u64) -> Option<u64> {
+        if on { freemix.live_replay.QuadDesk.generation(deck, now_ns) } else { .None }
+    }
+    fn next() -> freemix.live_replay.QuadWake { if on { freemix.live_replay.QuadDesk.next() } else { .Closed } }
+    fn nudge() { if on { freemix.live_replay.QuadDesk.nudge() } }
+    fn report(deck: freemix.replay.ReplayChannelId) -> freemix.live_replay.QuadReport {
+        if on { freemix.live_replay.QuadDesk.report(deck) } else { freemix.live_replay.QuadReport {} }
+    }
+    fn close() { if on { freemix.live_replay.QuadDesk.close() } }
+}
+
+priv layer QuadMonitorWhen(on: bool): QuadMonitor needs { QuadMonitor } {
+    fn enabled() -> bool { on && QuadMonitor.enabled() }
+    fn picture(deck: freemix.replay.ReplayChannelId, size: QuadSize, after: Option<(u64, u64)>, now_ns: u64) -> QuadAnswer {
+        if on { QuadMonitor.picture(deck, size, after, now_ns) } else { .Refused(.Off) }
+    }
+    fn missing(deck: freemix.replay.ReplayChannelId, generation: u64, sequence: u64, now_ns: u64) -> Vec<QuadSize> {
+        if on { QuadMonitor.missing(deck, generation, sequence, now_ns) } else { [] }
+    }
+    fn finish(deck: freemix.replay.ReplayChannelId, move shot: QuadShot) { if on { QuadMonitor.finish(deck, move shot) } }
+    fn release(deck: freemix.replay.ReplayChannelId) { if on { QuadMonitor.release(deck) } }
+}

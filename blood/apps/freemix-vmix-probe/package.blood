@@ -1,0 +1,22 @@
+/// `freemix-vmix-probe`: serves the real vMix adapters over loopback for independent vMix clients, for evidence only.
+Package {
+    name: "freemix-vmix-probe"
+    src: "."
+    entry: "freemix_vmix_probe.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.protocol" }
+        Dep { name: "freemix.ingress" }
+        Dep { name: "freemix.engine" }
+        Dep { name: "freemix.model" }
+        Dep { name: "freemix.titles" }
+        Dep { name: "freemix.playback" }
+        Dep { name: "freemix.control" }
+        Dep { name: "freemix.persistence" }
+        Dep { name: "freemix.auth" }
+        Dep { name: "freemix.server" }
+        Dep { name: "freemix.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "freemix.session_io", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

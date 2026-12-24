@@ -38,6 +38,7 @@ test "talkback live: mix-minus is exact through a compressor and talk changes no
     show.inputs[1].strip.aux_sends[2] = freemix.engine.EngineStripSend { enabled: true }
     let p = routed([(.Program, .Master), (.Input { input: iid(3) }, .FollowVideo)])
     p.master_audio_dsp.compressor.enabled = true
+    show.bus_dsp = freemix.engine.loaded_bus_dsp(p)
     let c = call_with(p, show)?
     c.phones.push(worn()?)
     c.r.set([guest(2, 1, .Master), guest(3, 2, .Master)], [TalkRoute { talker: 1, line: 2 }])?

@@ -1,0 +1,75 @@
+namespace freemix.control
+
+// Timed playlist starts between the wire and the engine (OR-015).
+
+priv fn timed_from_wire(row: freemix.protocol.WireTimedStart) -> freemix.model.TimedStart {
+    let date: Option<freemix.clock.WallDate> = .None
+    if row.at.date is .Some(d) { date = .Some(freemix.clock.WallDate { year: d.year, month: d.month, day: d.day }) }
+    freemix.model.TimedStart {
+        id: row.id, entry: row.entry, zone: row.zone.clone(), days: row.days, grace_seconds: row.grace_seconds, enabled: row.enabled,
+        at: freemix.clock.WallTarget { date, hour: row.at.hour, minute: row.at.minute, second: row.at.second },
+        late: match row.late { .Join => .Join, .Skip => .Skip },
+        busy: match row.busy { .Cut => .Cut, .Wait => .Wait, .Overlap => .Overlap },
+    }
+}
+
+priv fn timed_to_wire(row: freemix.model.TimedStart) -> freemix.protocol.WireTimedStart {
+    let date: Option<freemix.protocol.ClockDeskDate> = .None
+    if row.at.date is .Some(d) { date = .Some(freemix.protocol.ClockDeskDate { year: d.year, month: d.month, day: d.day }) }
+    freemix.protocol.WireTimedStart {
+        id: row.id, entry: row.entry, zone: row.zone.clone(), days: row.days, grace_seconds: row.grace_seconds, enabled: row.enabled,
+        at: freemix.protocol.ClockDeskWall { date, hour: row.at.hour, minute: row.at.minute, second: row.at.second },
+        late: match row.late { .Join => .Join, .Skip => .Skip },
+        busy: match row.busy { .Cut => .Cut, .Wait => .Wait, .Overlap => .Overlap },
+    }
+}
+
+/// A zone that the playlist already uses keeps its rules: only a refresh of
+/// the zones changes them.
+priv fn playlist_times_edit(starts: [freemix.protocol.WireTimedStart], show: freemix.engine.ShowState, answers: [ClockZoneAnswer])
+    -> Result<freemix.engine.EngineCommand, ControlRefusal> {
+    if (try freemix.protocol.validate_timed_starts(starts)).is_err() {
+        return .Err(ControlRefusal.invalid("starts", "invalid_start", "check the times, days, zones and grace of the timed starts"))
+    }
+    let .Some(utc_ms) = show.utc_ms else {
+        return .Err(clock_refusal(.Unavailable, "starts", "clock_unavailable", "this server does not know the time of day yet"))
+    }
+    if starts.is_empty() { return .Ok(.SetPlaylistTimes { times: .None, utc_ms }) }
+    let times = freemix.model.PlaylistTimes {}
+    for row in starts {
+        if times.rules(row.zone).is_none() {
+            let held: Option<freemix.clock.ZoneRules> = .None
+            if show.playlist.times is .Some(old) { held = old.rules(row.zone) }
+            times.zones.push(if held is .Some(rules) { rules.clone() } else { clock_zone_rules(row.zone, show, answers)? })
+        }
+        times.starts.push(timed_from_wire(row))
+    }
+    .Ok(.SetPlaylistTimes { times: .Some(move times), utc_ms })
+}
+
+/// The zones of new rows, whose files the host has to read.
+priv fn timed_zones_wanted(starts: [freemix.protocol.WireTimedStart]) -> Vec<str> {
+    let out: Vec<str> = []
+    if (try freemix.protocol.validate_timed_starts(starts)).is_err() { return out }
+    for row in starts {
+        let zone = row.zone.clone()
+        if freemix.clock.zone_needs_file(zone) && !(out.any { z => z == zone }) { out.push(move zone) }
+    }
+    out
+}
+
+/// The playlist with its timed starts as they stand now.
+pub fn show_playlist_status(show: freemix.engine.ShowState) -> freemix.protocol.PlaylistStatus {
+    let out = playlist_status(show.playlist)
+    let .Some(times) = show.playlist.times.clone() else { return out }
+    let next: Option<freemix.protocol.PlaylistNextStart> = .None
+    if freemix.engine.next_timed_start(show) is .Some(n) {
+        next = .Some(freemix.protocol.PlaylistNextStart { start: n.start, utc_ms: n.at_ms, frame: n.frame })
+    }
+    let waiting: Option<u64> = .None
+    for row in times.starts { if row.waiting_ms.is_some() { waiting = .Some(row.id) } }
+    out.times = .Some(freemix.protocol.PlaylistTimes {
+        starts: times.starts.map { row => timed_to_wire(row) }, next, waiting, missed: freemix.engine.missed_timed_starts(show),
+    })
+    out
+}

@@ -254,6 +254,7 @@ test "bus audio: the capture is the finished master, bit for bit, while no feed 
     let p = freemix.model.Project {}
     p.master_audio_dsp.compressor.enabled = true
     p.master_audio_dsp.high_pass.enabled = true
+    show.bus_dsp = freemix.engine.loaded_bus_dsp(p)
     let a = LiveAudio.new(p, show)?
     for i in 0..8 {
         levels(mut a, mut show, 0.9 - i.to_f32() / 7.0, 0.3, i.to_f32() / 9.0)?

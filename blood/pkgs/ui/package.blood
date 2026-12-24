@@ -2,6 +2,7 @@ Package {
     name: "freemix.ui"
     deps: [
         Dep { name: "freemix.types" }
+        Dep { name: "freemix.catalog" }
         Dep { name: "freemix.protocol" }
         Dep { name: "freemix.color" }
         Dep { name: "freemix.titles" }

@@ -35,6 +35,18 @@ priv struct DiagnosticWatch {
     skipped: u64 = 0
     sampled_ms: Option<u64> = .None
     marks: Vec<SyncMark> = []
+    /// Program blocks at full scale since the last measurement.
+    clipped: u64 = 0
+    /// Program was heard in this run, and since when it is silent.
+    heard: bool = false
+    silent_ms: Option<u64> = .None
+    /// Starts of guarded helpers at the last measurement, and later ones.
+    helper_starts: Option<u64> = .None
+    helper_restarts: Vec<u64> = []
+    /// The last announcement handed to the statistics desk and to sessions.
+    announced: u64 = 0
+    pushed: u64 = 0
+    pushed_ms: Option<u64> = .None
 }
 
 priv fn new_diagnostics() -> DiagnosticWatch {
@@ -43,10 +55,11 @@ priv fn new_diagnostics() -> DiagnosticWatch {
 
 /// The desk's time starts at the first wake or the first request, whichever
 /// the server handles first. Nothing has been recorded before either.
-priv fn begin_health(mut watch: DiagnosticWatch, now_ms: u64) {
+priv fn begin_health(mut watch: DiagnosticWatch, now_ms: u64) needs { StatisticsDesk } {
     if watch.begun { return }
     watch.begun = true
     watch.desk = freemix.control.HealthDesk.new(now_ms)
+    for config in StatisticsDesk.rules() { let _ = watch.desk.configure(config, now_ms) }
 }
 
 /// One wake ran the frames `first..=last`; (0, 0) is a wake between frames.
@@ -152,11 +165,12 @@ priv fn output_readings(outputs: [DestinationStatus], mut out: Vec<freemix.contr
 }
 
 /// Rates cover exactly the time since the last measurement; the first one
-/// has none. Processor and graphics load are not measured by this daemon.
+/// has none.
 priv fn measure_health(mut watch: DiagnosticWatch, outputs: [DestinationStatus], free_bytes: Option<u64>,
-    sync: [SyncReading], now_ms: u64) {
-    let sample = freemix.control.HealthSample {}
+    sync: [SyncReading], now_ms: u64, extra: Vec<freemix.control.HealthReading> = [], cpu: Option<u16> = .None) {
+    let sample = freemix.control.HealthSample { cpu_permille: cpu }
     output_readings(outputs, mut sample.readings)
+    for reading in extra { add_reading(mut sample.readings, reading) }
     if free_bytes is .Some(free) { sample.readings.push(freemix.control.HealthReading { rule: .DiskLow, milli: milli_of(free) }) }
     if watch.sampled_ms is .Some(last) && now_ms > last {
         let due = watch.ran + watch.skipped
@@ -181,24 +195,163 @@ priv fn measure_health(mut watch: DiagnosticWatch, outputs: [DestinationStatus],
     }
 }
 
-/// Every wake of the ticker, after its frames. Takes the media lock only when
-/// a measurement is due, and never the core's.
-priv fn watch_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<DiagnosticWatch>, first: u64, last: u64, now_ms: u64) {
+/// The more serious of two readings for one rule counts.
+priv fn add_reading(mut out: Vec<freemix.control.HealthReading>, reading: freemix.control.HealthReading) {
+    for i in 0..out.len() {
+        if out[i].rule != reading.rule { continue }
+        if reading.milli > out[i].milli { out[i] = reading }
+        return
+    }
+    out.push(reading)
+}
+
+/// Below this a Program block counts as silent, -60 dBFS.
+priv const SILENT_PEAK: f32 = 0.001
+
+/// After every wake with frames. A wake that caught up shows its last block.
+priv fn note_program(mut watch: DiagnosticWatch, left: f32, right: f32, now_ms: u64) {
+    if left >= 1.0 || right >= 1.0 { watch.clipped += 1 }
+    if left > SILENT_PEAK || right > SILENT_PEAK {
+        watch.heard = true
+        watch.silent_ms = .None
+    } else if watch.silent_ms.is_none() { watch.silent_ms = .Some(now_ms) }
+}
+
+/// Helper processes that a supervisor starts again after they end.
+priv fn helper_starts(live: MediaState) -> u64 {
+    let total: u64 = 0
+    for camera in live.cameras.tracks { total += camera.status.generation }
+    for status in describe_browser(live.browser) { total += status.generation }
+    if describe_plugins(live.plugins) is .Some(report) { for slot in report.slots { total += slot.starts } }
+    total
+}
+
+/// One minute of restarts. A helper that starts for the first time does not
+/// count, so a rise is only taken as one while the number of them is known.
+priv fn note_helpers(mut watch: DiagnosticWatch, starts: u64, helpers: u64, now_ms: u64) -> u64 {
+    let expected = starts.saturating_sub(helpers)
+    if watch.helper_starts is .Some(last) && expected > last { for _ in 0..std.num.min<u64>(expected - last, 16) { watch.helper_restarts.push(now_ms) } }
+    watch.helper_starts = .Some(expected)
+    while !watch.helper_restarts.is_empty() && (now_ms.saturating_sub(watch.helper_restarts[0]) >= 60_000 || watch.helper_restarts.len() > 64) {
+        let _ = watch.helper_restarts.try_remove(0)
+    }
+    watch.helper_restarts.len()
+}
+
+priv fn helper_count(live: MediaState) -> u64 {
+    let n = describe_browser(live.browser).len()
+    for camera in live.cameras.tracks { if camera.status.generation > 0 { n += 1 } }
+    if describe_plugins(live.plugins) is .Some(report) { for slot in report.slots { if slot.starts > 0 { n += 1 } } }
+    n
+}
+
+/// What the show itself knows beyond its outputs and clocks.
+priv fn show_readings(mut watch: DiagnosticWatch, status: MediaStatus, fenced: bool, restarts: u64, now_ms: u64) -> Vec<freemix.control.HealthReading> {
+    let lost: u64 = 0
+    for input in status.inputs { if input.offline.is_some() && input.kind != "alias" { lost += 1 } }
+    let broken: u64 = 0
+    for d in status.destinations {
+        if d.failure is .Some(why) && d.state == "failed" && why.code is .DiskFull | .FolderNotWritable | .FolderMissing | .WriteError { broken += 1 }
+    }
+    let silent = if watch.heard && watch.silent_ms is .Some(since) { now_ms.saturating_sub(since) } else { 0 }
+    let out = [
+        freemix.control.HealthReading { rule: .InputLost, milli: milli_of(lost) },
+        freemix.control.HealthReading { rule: .DiskWriteFailed, milli: milli_of(broken) },
+        freemix.control.HealthReading { rule: .ProgramClipping, milli: milli_of(watch.clipped) },
+        freemix.control.HealthReading { rule: .ProgramSilent, milli: std.num.min<u64>(silent, 86_400_000).to_i64() },
+        freemix.control.HealthReading { rule: .JournalFenced, milli: if fenced { 1_000 } else { 0 } },
+        freemix.control.HealthReading { rule: .HelperRestarted, milli: milli_of(restarts) },
+    ].to_vec()
+    watch.clipped = 0
+    out
+}
+
+priv fn host_readings(s: HostSignals, wall_ms: u64) -> Vec<freemix.control.HealthReading> {
+    let out: Vec<freemix.control.HealthReading> = []
+    if s.cpu_permille is .Some(n) { out.push(freemix.control.HealthReading { rule: .CpuSaturated, milli: n.to_i64() }) }
+    if s.memory_permille is .Some(n) { out.push(freemix.control.HealthReading { rule: .MemoryHigh, milli: std.num.min<u64>(n, 1_000).to_i64() }) }
+    // A volume that is not filling has all the time there is.
+    if s.filling_known { out.push(freemix.control.HealthReading { rule: .DiskFilling, milli: milli_of(s.full_in_seconds ?? 1_000_000_000) }) }
+    if s.encoder_behind is .Some(behind) { out.push(freemix.control.HealthReading { rule: .EncoderSaturated, milli: if behind { 1_000 } else { 0 } }) }
+    if s.certificate_until_ms is .Some(until) && wall_ms > 0 {
+        out.push(freemix.control.HealthReading { rule: .CertificateExpiring, milli: std.num.min<u64>(until.saturating_sub(wall_ms), std.i64.MAX.to_u64()).to_i64() })
+    }
+    out
+}
+
+priv fn hardware_encoder(name: str) -> bool {
+    for word in ["videotoolbox", "nvenc", "qsv", "vaapi", "amf"] { if name.contains(word) { return true } }
+    false
+}
+
+/// Encoders that run now, and the folders they and the replay write to.
+priv fn show_facts(live: MediaState, status: MediaStatus) -> ShowFacts {
+    let out = ShowFacts {}
+    for d in status.destinations {
+        if d.generation == 0 || !d.desired || !(d.state is "live" | "congested" | "recording" | "running") { continue }
+        let row = freemix.daemon_statistics.EncoderCounters { id: d.id, recorder: d.kind == "recorder", generation: d.generation,
+            accepted: d.accepted, encoded: d.encoded, dropped: d.dropped, queued: d.queued, pixels: 0, hardware: false }
+        if d.format is .Some(f) {
+            row.pixels = f.width * f.height
+            row.hardware = hardware_encoder(f.encoder)
+        }
+        out.encoders.push(row)
+    }
+    for slot in live.destinations {
+        if storage_directory(slot) is .Some(dir) && !out.volumes.contains(dir) && out.volumes.len() < 16 { out.volumes.push(dir) }
+    }
+    out
+}
+
+/// Every wake of the ticker, after its frames. The media lock is taken only
+/// when frames ran or a measurement is due, and never the core's.
+priv fn watch_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<DiagnosticWatch>, first: u64, last: u64, now_ms: u64,
+    fenced: bool = false, wall_ms: u64 = 0) needs { StatisticsDesk } {
+    let peaks: Option<(f32, f32)> = if last >= first && last > 0 {
+        media.with { live => if live.native && live.meters.error.is_none() { .Some((live.meters.program_peak_left, live.meters.program_peak_right)) } else { .None } }
+    } else { .None }
     let due = health.with { mut watch =>
         begin_health(mut watch, now_ms)
         note_frames(mut watch, first, last)
+        if peaks is .Some((left, right)) { note_program(mut watch, left, right, now_ms) }
         health_due(watch, now_ms)
     }
     if !due { return }
-    let (outputs, sync, free) = media.with { live =>
-        (describe_media(live).destinations, sync_readings(live), live.disk.available)
+    let (status, sync, free, starts, helpers, facts) = media.with { live =>
+        let status = describe_media(live)
+        let facts = show_facts(live, status)
+        (status, sync_readings(live), live.disk.available, helper_starts(live), helper_count(live), facts)
     }
-    health.with { mut watch => measure_health(mut watch, outputs, free, sync, now_ms) }
+    let host = StatisticsDesk.signals()
+    let news = health.with { mut watch =>
+        let restarts = note_helpers(mut watch, starts, helpers, now_ms)
+        let extra = show_readings(mut watch, status, fenced, restarts, now_ms)
+        for reading in host_readings(host, wall_ms) { extra.push(reading) }
+        measure_health(mut watch, status.destinations, free, sync, now_ms, extra, host.cpu_permille)
+        let news = watch.desk.news(watch.announced)
+        if !news.is_empty() { watch.announced = news[news.len() - 1].sequence }
+        news
+    }
+    if !news.is_empty() { StatisticsDesk.announce(news, wall_ms) }
+    StatisticsDesk.offer(move facts)
+}
+
+/// For every native session: at once after an announcement, else now and then
+/// so that a value shown stays true.
+priv fn health_push(health: std.sync.Mutex<DiagnosticWatch>, server: freemix.protocol.ServerIdentity, now_ms: u64) -> Option<freemix.protocol.ServerMessage> {
+    health.with { mut watch =>
+        if !watch.begun { return .None }
+        let quiet = watch.pushed == watch.announced && watch.pushed_ms is .Some(last) && now_ms.saturating_sub(last) < 10_000
+        if quiet { return .None }
+        watch.pushed = watch.announced
+        watch.pushed_ms = .Some(now_ms)
+        .Some(.HealthStatus(watch.desk.report(server, .None, now_ms)))
+    }
 }
 
 priv fn read_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<DiagnosticWatch>, core: freemix.control.ControlCore,
     caller: freemix.ingress.CallerContext, request: freemix.protocol.DiagnosticsRequest, now_ms: u64)
-    -> Result<freemix.protocol.DiagnosticsResponse, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    -> Result<freemix.protocol.DiagnosticsResponse, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate, StatisticsDesk } {
     let (outputs, sync) = media.with { live => (describe_media(live).destinations, sync_readings(live)) }
     health.with { mut watch =>
         begin_health(mut watch, now_ms)
@@ -213,9 +366,102 @@ priv fn read_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<Di
 
 priv fn change_health(health: std.sync.Mutex<DiagnosticWatch>, core: freemix.control.ControlCore,
     caller: freemix.ingress.CallerContext, request: freemix.protocol.HealthAlertRequest, now_ms: u64)
-    -> Result<freemix.protocol.HealthStatusMessage, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    -> Result<freemix.protocol.HealthStatusMessage, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate, StatisticsDesk } {
     health.with { mut watch =>
         begin_health(mut watch, now_ms)
         freemix.control.submit_health_alert(core, mut watch.desk, caller, request, now_ms)
     }
+}
+
+/// Statistics, rules and bundles. The gate and the session kind were checked
+/// by the server; the desk checks again, since it is the authority.
+priv fn answer_statistics(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<DiagnosticWatch>, core: freemix.control.ControlCore,
+    caller: freemix.ingress.CallerContext, request: freemix.protocol.StatisticsRequest, now_ms: u64, wall_ms: u64)
+    -> Result<freemix.protocol.StatisticsMessage, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate, StatisticsDesk } {
+    let id = request.request_id
+    if freemix.control.authorize_statistics(core, caller, request) is .Some(refusal) { return .Err(refusal) }
+    let body: freemix.protocol.StatisticsBody = match request.action {
+        .Read => {
+            let .Some(page) = StatisticsDesk.page() else { return .Err(freemix.control.statistics_refused(core, id, "unavailable", "statistics are not measured yet")) }
+            .Page(move page)
+        },
+        .Alerts => .Alerts(alert_page(health, StatisticsDesk.keeps(), now_ms)),
+        .SetRule { config } => .Alerts(change_rule(health, config, now_ms)),
+        .ResetRule { rule } => .Alerts(change_rule(health, freemix.protocol.default_alert_rule(rule), now_ms)),
+        .TestWebhook => {
+            if !StatisticsDesk.test_webhook(wall_ms) { return .Err(freemix.control.statistics_refused(core, id, "unavailable", "no webhook is configured, or its queue is full")) }
+            .Alerts(alert_page(health, StatisticsDesk.keeps(), now_ms))
+        },
+        .SupportStart { keep_addresses } => {
+            if !StatisticsDesk.enabled() { return .Err(freemix.control.statistics_refused(core, id, "unavailable", "this daemon makes no support bundles")) }
+            let facts = support_facts(media, health, core, keep_addresses, now_ms)
+            .Support(freemix.protocol.SupportPart { bundle: StatisticsDesk.start_support(move facts), state: .Gathering })
+        },
+        .SupportRead { bundle, offset } => {
+            let .Some(part) = StatisticsDesk.read_support(bundle, offset) else { return .Err(freemix.control.statistics_refused(core, id, "not_found", "this support bundle is gone")) }
+            .Support(move part)
+        },
+    }
+    .Ok(freemix.protocol.StatisticsMessage { server: core.server.clone(), request_id: id.clone(), body: move body })
+}
+
+priv fn alert_page(health: std.sync.Mutex<DiagnosticWatch>, saved: bool, now_ms: u64) -> freemix.protocol.AlertPage needs { StatisticsDesk } {
+    health.with { mut watch =>
+        begin_health(mut watch, now_ms)
+        freemix.protocol.AlertPage { health: watch.desk.health(now_ms), rules: watch.desk.rules(), history: watch.desk.history(), saved,
+            webhook: StatisticsDesk.webhook() }
+    }
+}
+
+priv fn change_rule(health: std.sync.Mutex<DiagnosticWatch>, config: freemix.protocol.AlertRuleConfig, now_ms: u64) -> freemix.protocol.AlertPage
+    needs { StatisticsDesk } {
+    let rules = health.with { mut watch =>
+        begin_health(mut watch, now_ms)
+        let _ = watch.desk.configure(config, now_ms)
+        watch.desk.rules()
+    }
+    alert_page(health, StatisticsDesk.keep_rules(rules), now_ms)
+}
+
+@derive(std.Json)
+priv struct OutputFact { kind: str, id: u64, state: str, desired: bool, failure: Option<str>, generation: u64, reconnects: u64, accepted: u64, encoded: u64, dropped: u64, queued: u64 }
+@derive(std.Json)
+priv struct InputFact { input: u64, kind: str, state: str, offline: Option<str>, generation: u64, dropped: u64, underruns: u64, reconnects: u64 }
+@derive(std.Json)
+priv struct JournalFact { revision: u64, sequence: u64, commits_since_checkpoint: u64, fenced: bool, checkpoint_failed: bool }
+
+/// Taken on the show thread, so it only copies.
+priv fn support_facts(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<DiagnosticWatch>, core: freemix.control.ControlCore,
+    keep_addresses: bool, now_ms: u64) -> SupportFacts needs { StatisticsDesk } {
+    let status = media.with { live => describe_media(live) }
+    let out = SupportFacts { project: core.project_template.clone(), keep_addresses }
+    let outputs: Vec<OutputFact> = []
+    for d in status.destinations {
+        outputs.push(OutputFact { kind: d.kind.clone(), id: d.id, state: d.state.clone(), desired: d.desired,
+            failure: if d.failure is .Some(f) { .Some(f.code.token()) } else { .None }, generation: d.generation, reconnects: d.reconnects,
+            accepted: d.accepted, encoded: d.encoded, dropped: d.dropped, queued: d.queued })
+    }
+    let inputs: Vec<InputFact> = []
+    for i in status.inputs {
+        inputs.push(InputFact { input: i.input, kind: i.kind.clone(), state: i.state.clone(), offline: if i.offline is .Some(why) { .Some(why.token()) } else { .None },
+            generation: i.generation, dropped: i.dropped, underruns: i.underruns, reconnects: i.reconnects })
+    }
+    let page = alert_page(health, StatisticsDesk.keeps(), now_ms)
+    let events = ""
+    for n in page.history { events.push("${std.json.encode(n)}\n") }
+    let v = freemix.protocol.CURRENT_PROTOCOL_VERSION
+    let versions = "{\"protocol\":${std.json.encode(v)},\"schema\":${freemix.model.CURRENT_SCHEMA_VERSION},\"native_media\":${status.native}}"
+    let journal = JournalFact { revision: core.revision(), sequence: core.journal_sequence, commits_since_checkpoint: core.commits_since_checkpoint,
+        fenced: core.append_uncertain(), checkpoint_failed: core.checkpoint_error.is_some() }
+    out.files = [
+        freemix.observability.SupportFile { name: "versions.json", text: versions },
+        freemix.observability.SupportFile { name: "alerts.json", text: std.json.encode(page.health) },
+        freemix.observability.SupportFile { name: "alert-rules.json", text: std.json.encode(page.rules) },
+        freemix.observability.SupportFile { name: "alert-events.jsonl", text: events },
+        freemix.observability.SupportFile { name: "webhook.json", text: std.json.encode(page.webhook) },
+        freemix.observability.SupportFile { name: "outputs.json", text: std.json.encode(outputs) },
+        freemix.observability.SupportFile { name: "inputs.json", text: std.json.encode(inputs) },
+        freemix.observability.SupportFile { name: "journal.json", text: std.json.encode(journal) },
+    ].to_vec()
+    out
 }

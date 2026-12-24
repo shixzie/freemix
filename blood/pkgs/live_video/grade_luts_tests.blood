@@ -1,0 +1,107 @@
+namespace freemix.live_video
+
+priv const GLT_HASH: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const GLT_FILE: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.cube"
+
+/// Trades red for blue.
+priv fn glt_table() -> freemix.color.LutTable fails { freemix.color.CubeError } {
+    freemix.color.LutTable.new(freemix.color.parse_cube("LUT_3D_SIZE 2\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n")?)
+}
+
+priv fn glt_values(mix: u32 = 1_000, exposure: i64 = 0) -> freemix.model.GradeValues {
+    freemix.model.GradeValues { exposure_millistops: exposure, depth: .Some(freemix.color.GradeDepth { lut: .Some(freemix.color.GradeLutUse { lut: 3, mix }) }) }
+}
+
+/// Input 2 is one colour on the program, and the show has LUT 3.
+priv fn glt_show(values: freemix.model.GradeValues) -> freemix.engine.ShowState {
+    let show = test_show()
+    let id = freemix.switcher.input(2)
+    show.inputs[1].source = .Color { r: 200, g: 100, b: 50, a: 255 }
+    show.switcher.mixes[0].program = .Input(id)
+    show.grading.luts = [freemix.model.ProjectLut { id: 3, name: "Swap", kind: .ThreeD, size: 2, hash: .Some(GLT_HASH) }]
+    show.grading.inputs = [freemix.model.InputGradeAssignment { input: id, source: .Inline { values } }]
+    show
+}
+
+priv fn glt_pixel(mut cache: Cache, show: freemix.engine.ShowState) -> [u8; 3] fails { VideoError } {
+    let f = render(mut cache, show, freemix.model.Project {}, [], .Program, 16, 16)?
+    [f.data[0], f.data[1], f.data[2]]
+}
+
+test "grade depth: a LUT is drawn once its table is here, and its absence costs only the look" {
+    let cache = Cache.new()
+    let show = glt_show(glt_values())
+    assert cache.luts.follow(show.grading) == .Some(GLT_FILE)
+    assert glt_pixel(mut cache, show)? == [200, 100, 50]
+    assert cache.luts.install(GLT_FILE, glt_table()?) && cache.luts.follow(show.grading).is_none()
+    assert glt_pixel(mut cache, show)? == [50, 100, 200]
+    assert glt_pixel(mut cache, glt_show(glt_values(500)))? == [125, 100, 125] && glt_pixel(mut cache, glt_show(glt_values(0)))? == [200, 100, 50]
+    // The file was damaged: it is asked for once, not at every frame.
+    let _ = cache.luts.install(GLT_FILE, freemix.color.LutTable.empty())
+    assert cache.luts.follow(show.grading).is_none() && glt_pixel(mut cache, show)? == [200, 100, 50]
+    // Out of the show, and out of memory.
+    let gone = show.clone()
+    gone.grading.luts = []
+    gone.grading.inputs = []
+    assert cache.luts.follow(gone.grading).is_none() && cache.luts.follow(show.grading) == .Some(GLT_FILE)
+}
+
+test "grade depth: equal grades share their tables, which are made again only for a change" {
+    let cache = Cache.new()
+    let show = glt_show(glt_values(1_000, 200))
+    show.grading.program = .Some(.Inline { values: glt_values(1_000, 200) })
+    let _ = cache.luts.install(GLT_FILE, glt_table()?)
+    for _ in 0..3 { let _ = glt_pixel(mut cache, show)? }
+    assert cache.luts.compiles == 1
+    show.grading.program = .Some(.Inline { values: glt_values(1_000, 201) })
+    for _ in 0..3 { let _ = glt_pixel(mut cache, show)? }
+    assert cache.luts.compiles == 2
+    // The number of grades held has a limit, and a plain grade needs none.
+    for i in 0..40i64 {
+        show.grading.program = .Some(.Inline { values: glt_values(1_000, 300 + i) })
+        let _ = glt_pixel(mut cache, show)?
+    }
+    assert cache.luts.grades.len() == MAX_DEEP_GRADES
+    let made = cache.luts.compiles
+    let _ = glt_pixel(mut cache, glt_show(freemix.model.GradeValues { exposure_millistops: 100 }))?
+    assert cache.luts.compiles == made
+}
+
+test "grade depth: LUT tables have a limit for the whole show" {
+    let luts = GradeLuts {}
+    let whole = freemix.color.LutTable.new(freemix.color.parse_cube(glt_large())?)
+    let fit = MAX_LUT_TABLE_BYTES / whole.bytes()
+    for i in 0..fit { assert luts.install("${i}.cube", whole.clone()) }
+    assert !luts.install("more.cube", whole.clone()) && luts.install("0.cube", whole.clone())
+}
+
+/// 1D with every place taken: a mebibyte of table.
+priv fn glt_large() -> str {
+    let out = "LUT_1D_SIZE 65536\n"
+    for _ in 0..65_536u64 { out.push("0 0 0\n") }
+    move out
+}
+
+test "grade depth: a preview draws the LUT as the show will, or says that it is not ready" {
+    let cache = Cache.new()
+    let show = glt_show(freemix.model.GradeValues {})
+    let id = freemix.switcher.input(2)
+    assert (try gpl_make(mut cache, show, [], .Input(id), glt_values())) is .Err(.NotReady)
+    let _ = cache.luts.install(GLT_FILE, glt_table()?)
+    let project = freemix.model.Project {}
+    let made = gpl_make(mut cache, show, [], .Input(id), glt_values(700, 150))?
+    let next = glt_show(glt_values(700, 150))
+    assert gpl_same(made, 0, render(mut cache, show, project, [], .Input(id), made.width, made.height)?)
+    assert gpl_same(made, 1, render(mut cache, next, project, [], .Input(id), made.width, made.height)?)
+    // And the other way round, where the LUT is what is taken off.
+    let back = gpl_make(mut cache, next, [], .Input(id), freemix.model.GradeValues {})?
+    assert gpl_same(back, 0, render(mut cache, next, project, [], .Input(id), back.width, back.height)?)
+}
+
+test "grade depth: the float pipeline draws wheels, curves and the LUT too" {
+    let show = glt_show(glt_values())
+    let cache = Cache.new()
+    let _ = cache.luts.install(GLT_FILE, glt_table()?)
+    let f = render_float(mut cache, show, freemix.model.Project {}, [], .Program, 16, 16, FloatOptions {})?
+    for k in 0..3 { assert (f.data[k].to_i64() - ([50i64, 100, 200])[k]).abs() <= 1 }
+}

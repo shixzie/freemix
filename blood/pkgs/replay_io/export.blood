@@ -50,12 +50,17 @@ pub struct ReplayExporter {
     audio: Vec<f32>
     /// Voices of the running job.
     pitch: PitchMix
+    /// What the running job needs decoded before it can go on.
+    pub waiting: Option<DecodeWant> = .None
 }
 
 pub fn ReplayExporter.new(settings: ReplayExportSettings) -> ReplayExporter fails { ReplayIoError } {
     if settings.audio.gain_milli_db > 24_000 || settings.audio.gain_milli_db < -120_000 { bad_config("gain is out of range")? }
     ReplayExporter { settings, active: .None, raw: std.bytes.Bytes.new(), under: [], video: [], part: [], audio: [], pitch: new_pitch_mix() }
 }
+
+/// The file beside an export that tells where each of its clips came from.
+pub fn export_record_path(output: str) -> str { "${output}.clips.json" }
 
 priv fn remove_partial(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
 
@@ -126,6 +131,7 @@ priv fn ReplayExporter.drop_active(mut e: ReplayExporter) needs { std.sys.Fs, fr
         remove_partial(a.partial)
     }
     e.active = .None
+    e.waiting = .None
 }
 
 priv fn ReplayExporter.start(mut e: ReplayExporter, mut s: ReplayStore) -> ExportStep
@@ -146,6 +152,7 @@ priv fn ReplayExporter.start(mut e: ReplayExporter, mut s: ReplayStore) -> Expor
     let output = s.state.exports.jobs[at].output_path.clone()
     let partial = "${output}.replay-${job.value}.partial"
     if same_file(partial, output) {
+        let _ = try write_export_record(s, job, output)
         complete(mut s, job, partial)?
         return .Completed { job, path: output }
     }
@@ -172,6 +179,8 @@ priv fn ReplayExporter.render(mut e: ReplayExporter, mut s: ReplayStore, mut a: 
         .Ok(c) => c,
         .Err(x) => fail ReplayIoError.State { detail: "${x}" },
     }
+    e.waiting = decode_needed(s, a.reel, chunk.resolved[0], e.settings.audio)
+    if e.waiting is .Some(_) { return }
     render_video(s, chunk.resolved[0], e.settings.width, e.settings.height, mut e.raw, mut e.under, mut e.video)?
     if e.settings.audio.variable_speed == .PitchCorrect {
         render_pitched(s, a.reel, chunk.resolved[0], e.settings.audio, mut e.pitch, mut e.part, mut e.audio)?
@@ -204,7 +213,9 @@ pub fn ReplayExporter.step(mut e: ReplayExporter, mut s: ReplayStore, budget_us:
         let status = sink_status(a.handle)?
         // A failed encoder that is still being ended takes no more frames; its log tells why it failed.
         let open = !status.ended && !(status.phase is .Failed { .. })
-        if open && a.next < a.reel.total_frames && status.queued_frames < a.queue { e.render(mut s, mut a)? }
+        // An encoder that is slow to start takes small pictures into its pipe long before any sound.
+        let room = status.queued_frames < a.queue && status.audio_room
+        if open && a.next < a.reel.total_frames && room { e.render(mut s, mut a)? }
         if (try freemix.live_sink.Sinks.pump(budget_us)) is .Err(x) { fail ReplayIoError.State { detail: "${x}" } }
         Result<freemix.live_sink.SinkStatus, ReplayIoError>.Ok(sink_status(a.handle)?)
     } catch { x => Result<freemix.live_sink.SinkStatus, ReplayIoError>.Err(x) }
@@ -228,8 +239,14 @@ pub fn ReplayExporter.step(mut e: ReplayExporter, mut s: ReplayStore, budget_us:
         remove_partial(a.partial)
         return give_up(mut s, job, "${status.phase}: ${log}")?
     }
+    // First, so that no finished movie is without it.
+    if (try write_export_record(s, job, a.output)) is .Err(x) {
+        remove_partial(a.partial)
+        return give_up(mut s, job, "cannot write the clip record: ${x.kind}")?
+    }
     if (try publish(a.partial, a.output)) is .Err(x) {
         remove_partial(a.partial)
+        let _ = try std.sys.Fs.remove(export_record_path(a.output))
         return give_up(mut s, job, "cannot publish: ${x}")?
     }
     complete(mut s, job, a.partial)?

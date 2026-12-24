@@ -1,0 +1,122 @@
+namespace freemix.engine
+
+// Several outputs started, stopped or retried by one command (OR-006). A
+// transaction would let one unarmed stream refuse all the others, so each
+// output is attempted and gets its own outcome. The whole group is one
+// revision with one receipt, which is what makes a retry safe.
+
+/// Every stream target and both recorders.
+pub const OUTPUT_GROUP_MAX: u64 = freemix.switcher.MAX_STREAM_COUNT + 2
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OutputRef {
+    Stream { target: u64 }
+    Recorder { slot: u8 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OutputGroupAction { Start, Stop, Retry }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OutputGroupOutcome {
+    Started
+    AlreadyRunning
+    Stopped
+    AlreadyStopped
+    /// The encoder starts again if it has failed or waits to reconnect. One
+    /// that works is left alone.
+    Retrying
+    /// Only a requested output can be retried.
+    NotRunning
+    NotArmed
+    Unknown
+    Refused
+}
+
+pub fn OutputGroupOutcome.accepted(o: OutputGroupOutcome) -> bool {
+    o is .Started | .AlreadyRunning | .Stopped | .AlreadyStopped | .Retrying
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct OutputGroupResult {
+    pub output: OutputRef
+    pub outcome: OutputGroupOutcome
+}
+
+/// How often a requested output was told to try again. Like
+/// `StreamState.starts`, it is never saved.
+@derive(Copy, Eq, Show, std.Json)
+pub struct OutputRetry {
+    pub output: OutputRef
+    pub count: u64
+}
+
+pub fn output_retries(show: ShowState, output: OutputRef) -> u64 {
+    for row in show.output_retries { if row.output == output { return row.count } }
+    0
+}
+
+priv fn count_retry(mut show: ShowState, output: OutputRef) {
+    for row in mut show.output_retries {
+        if row.output == output {
+            row.count += 1
+            return
+        }
+    }
+    show.output_retries.push(OutputRetry { output, count: 1 })
+}
+
+/// Armed and running, or `None` for an output the show does not have.
+priv fn output_flags(show: ShowState, output: OutputRef) -> Option<(bool, bool)> {
+    match output {
+        .Stream { target } => if show.switcher.stream_state(target) is .Some(s) { .Some((s.armed, s.running)) } else { .None },
+        .Recorder { slot } => if show.switcher.recorder_state(slot) is .Some(r) { .Some((r.armed, r.running)) } else { .None },
+    }
+}
+
+priv fn group_member(mut show: ShowState, action: OutputGroupAction, output: OutputRef, mut events: Vec<EngineEvent>)
+    -> OutputGroupOutcome {
+    let .Some(flags) = output_flags(show, output) else { return .Unknown }
+    let (armed, running) = flags
+    if action == .Retry {
+        if !running { return .NotRunning }
+        count_retry(mut show, output)
+        return .Retrying
+    }
+    let on = action == .Start
+    if on && !armed { return .NotArmed }
+    let command: EngineCommand = match output {
+        .Stream { target } => if on { .StreamStart { target } } else { .StreamStop { target } },
+        .Recorder { slot } => if on { .RecordStart { recorder: slot } } else { .RecordStop { recorder: slot } },
+    }
+    // Sent even if the output is already there: a stop also ends a start that
+    // was held back when the project was opened.
+    if apply_command_body(mut show, command, mut events).is_err() { return .Refused }
+    if on { if running { .AlreadyRunning } else { .Started } } else if running { .Stopped } else { .AlreadyStopped }
+}
+
+/// Attempts every output, in an order that keeps the recording longest, and
+/// answers in the order asked.
+priv fn run_output_group(mut show: ShowState, action: OutputGroupAction, outputs: Vec<OutputRef>, mut events: Vec<EngineEvent>)
+    -> Result<Vec<OutputGroupResult>, freemix.command.Rejection> {
+    if outputs.is_empty() || outputs.len() > OUTPUT_GROUP_MAX {
+        return .Err(reject_conflict("outputs", "invalid_output_group", "a group has 1 to ${OUTPUT_GROUP_MAX} outputs"))
+    }
+    let out: Vec<OutputGroupResult> = []
+    for i in 0..outputs.len() {
+        for j in 0..i {
+            if outputs[j] == outputs[i] {
+                return .Err(reject_conflict("outputs", "duplicate_output", "a group names each output once"))
+            }
+        }
+        out.push(OutputGroupResult { output: outputs[i], outcome: .Refused })
+    }
+    let recorders_first = action != .Stop
+    for pass in [recorders_first, !recorders_first] {
+        for row in mut out {
+            if (row.output is .Recorder { .. }) != pass { continue }
+            row.outcome = group_member(mut show, action, row.output, mut events)
+        }
+    }
+    .Ok(out)
+}

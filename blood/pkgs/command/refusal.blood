@@ -254,6 +254,7 @@ pub enum ScriptFailureKind {
     Refused,
     WaitBudget,
     WaitFramesBudget,
+    Denied,
 }
 
 pub fn ScriptFailureKind.all() -> Vec<ScriptFailureKind> {
@@ -267,6 +268,7 @@ pub fn ScriptFailureKind.all() -> Vec<ScriptFailureKind> {
         ScriptFailureKind.Refused,
         ScriptFailureKind.WaitBudget,
         ScriptFailureKind.WaitFramesBudget,
+        ScriptFailureKind.Denied,
     ].to_vec()
 }
 
@@ -282,6 +284,7 @@ pub fn ScriptFailureKind.token(kind: ScriptFailureKind) -> str {
         .Refused => "refused",
         .WaitBudget => "waits",
         .WaitFramesBudget => "wait_frames",
+        .Denied => "denied",
     }
 }
 
@@ -314,6 +317,7 @@ pub fn ScriptFailureKind.message(kind: ScriptFailureKind) -> str {
         .Refused => "action refused",
         .WaitBudget => "wait budget exceeded",
         .WaitFramesBudget => "wait frame budget exceeded",
+        .Denied => "capability denied",
     }
 }
 

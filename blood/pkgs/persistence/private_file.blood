@@ -1,0 +1,56 @@
+namespace freemix.persistence
+
+// Small secret files outside a project: keys and lists of paired machines.
+// They are readable by their owner only, never reached through a link at
+// their own name, and replaced in one durable rename.
+
+/// Makes `path` if it is missing and answers its real name. An existing one
+/// must be a real directory of ours that nobody else can enter.
+pub fn private_dir(path: str) -> str needs { std.sys.Fs } fails { PersistenceError } {
+    let bad = PersistenceError.Io { path: path.clone(), detail: "the directory must be private to its owner and not a link" }
+    if path.trim().is_empty() || path.contains("\0") { fail bad }
+    try {
+        if !std.sys.Fs.exists(path)? {
+            std.sys.Fs.make_dir_all(path_parent(path))?
+            if (try std.sys.Fs.create_dir_mode(path, 0o700)) is .Err(e) { if !(e.kind is .Exists) { fail e.clone() } }
+        }
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind != .Dir || st.mode & 0o077 != 0 { fail bad }
+        // Only the owner may do this, so it proves whose directory it is.
+        if (try std.sys.set_file_mode(fd, 0o700)).is_err() { fail bad }
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => fail bad,
+        e => fail e,
+    }
+}
+
+/// None if there is no such file. A link, a file that others can read and
+/// one longer than `most` are errors. The opened file itself is judged.
+pub fn read_private(path: str, most: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { PersistenceError } {
+    let bad = PersistenceError.Io { path: path.clone(), detail: "the file must be a regular file with mode 600" }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        e => {
+            if e.kind is .NotFound { return .None }
+            fail bad
+        }
+    }
+    let read = try {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind == .File && st.mode & 0o077 == 0 && st.len <= most {
+            Option.Some(std.sys.Fs.read_exact_at(fd, 0, st.len)?)
+        } else { Option<Vec<u8>>.None }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match move read {
+        .Ok(.Some(bytes)) => .Some(bytes),
+        _ => fail bad,
+    }
+}
+
+/// Writes a new file of mode 600 and puts it in place of the old one.
+pub fn replace_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { PersistenceError } {
+    publish_private(path, bytes)?
+}

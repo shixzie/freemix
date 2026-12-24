@@ -1,0 +1,289 @@
+namespace freemix.live_source
+
+priv const PAGE: Canvas = Canvas { width: 128, height: 96, rate: freemix.types.FPS_25 }
+priv const FIELDS_25: Canvas = Canvas { width: 160, height: 128, rate: freemix.types.FPS_25 }
+priv const FIELDS_50: Canvas = Canvas { width: 160, height: 128, rate: freemix.types.FrameRate { num: 50, den: 1 } }
+
+priv fn probe_text(order: str, rate: str, more: str) -> str {
+    "index=0\ncodec_type=video\nfield_order=${order}\navg_frame_rate=${rate}\nDISPOSITION:attached_pic=0\n${more}index=1\ncodec_type=audio\nfield_order=bb\n"
+}
+
+priv fn matrix_text(a: i64, b: i64, c: i64, d: i64) -> str {
+    "displaymatrix=\n00000000:   ${a * 65536}   ${b * 65536}   0\n00000001:   ${c * 65536}  ${d * 65536}  0\n00000002:  0  0  1073741824\n\n"
+}
+
+test "rotation: every quarter turn and flip in the probe maps to one chain, and a matrix beats a tag" {
+    let cases: Vec<(i64, i64, i64, i64, Turn)> = [
+        (1, 0, 0, 1, Turn.None), (0, 1, -1, 0, Turn.Clockwise), (-1, 0, 0, -1, Turn.Half), (0, -1, 1, 0, Turn.CounterClockwise)
+        (-1, 0, 0, 1, Turn.FlipH), (1, 0, 0, -1, Turn.FlipV), (0, 1, 1, 0, Turn.Transpose), (0, -1, -1, 0, Turn.AntiTranspose)
+        (1, 1, -1, 1, Turn.Auto),
+    ]
+    for c in cases {
+        let found = parse_probe(probe_text("progressive", "25/1", "TAG:rotate=180\n${matrix_text(c.0, c.1, c.2, c.3)}"), .None)
+        assert found.turn == c.4 && found.turned == (c.4 != .None) && found.video_index == .Some(0)
+    }
+    assert parse_probe(probe_text("progressive", "25/1", "TAG:ROTATE=-90\n"), .None).turn == .CounterClockwise
+    let plain = parse_probe(probe_text("progressive", "25/1", ""), .None)
+    assert plain.turn == .Auto && !plain.turned
+    // The turn of another stream is not this one's.
+    let second = "index=1\ncodec_type=video\nDISPOSITION:attached_pic=0\n${matrix_text(0, 1, -1, 0)}"
+    assert parse_probe("${probe_text("progressive", "25/1", "")}${second}", .None).turn == .Auto
+
+    let spec = SourceSpec { input: clips(["a.mov"], false), video: .Some(PAGE), audio: true }
+    let turned = decode_args(spec, 0, Span { at_us: 0 }, true, true, 2, Picture { turn: .Clockwise })?
+    let stops: u64 = 0
+    for a in turned { if a == "-noautorotate" { stops += 1 } }
+    assert stops == 1 && (turned.any { a => a.starts_with("transpose=clock,fps=") })
+    assert !decode_args(spec, 0, Span { at_us: 0 }, true, true)?.any({ a => a == "-noautorotate" || a.contains("transpose") })
+}
+
+test "deinterlace: field order, picture rate and the installed filters choose the chain" {
+    let c = FIELDS_25
+    let found = parse_probe(probe_text("tt", "25/1", ""), .None)
+    assert found.fields == .TopFirst && found.frame_rate == .Some(freemix.types.FPS_25)
+    assert deinterlace_filter(picture_of(found, c, .Bwdif)) == "bwdif=mode=send_frame:parity=tff:deint=all,"
+    assert deinterlace_filter(picture_of(found, FIELDS_50, .Bwdif)) == "bwdif=mode=send_field:parity=tff:deint=all,"
+    found.fields = fields_of("bb")
+    assert deinterlace_filter(picture_of(found, c, .Yadif)) == "yadif=mode=send_frame:parity=bff:deint=all,"
+    assert deinterlace_filter(picture_of(found, c, .Missing)) == ""
+    for order in ["tb", "bt"] { assert fields_of(order) == .PerFrame }
+    for order in ["progressive", "unknown", "", "N/A"] {
+        let still = parse_probe(probe_text(order, "25/1", ""), .None)
+        assert still.fields == .Whole && deinterlace_filter(picture_of(still, c, .Bwdif)) == ""
+    }
+    // FFmpeg turns an odd angle before the fields could be told apart.
+    let odd = parse_probe(probe_text("tt", "25/1", matrix_text(1, 1, -1, 1)), .None)
+    assert deinterlace_filter(picture_of(odd, c, .Bwdif)) == ""
+
+    let ntsc = Canvas { width: 64, height: 64, rate: freemix.types.FrameRate { num: 60, den: 1 } }
+    assert doubled(ntsc, .Some(freemix.types.FPS_2997)) && !doubled(ntsc, .Some(freemix.types.FrameRate { num: 60, den: 1 }))
+    ntsc.rate = freemix.types.FrameRate { num: 60_000, den: 1001 }
+    assert doubled(ntsc, .Some(freemix.types.FPS_30)) && !doubled(ntsc, .None) && file_rate("0/0") is .None
+
+    let listed = " ... aap               AA->A      Apply Affine Projection algorithm.\n TS. yadif             V->V       Deinterlace, not bwdif.\n"
+    assert deinterlacer_of(listed) == .Yadif && deinterlacer_of("") == .Missing
+    assert deinterlacer_of("${listed} TS bwdif             V->V       Deinterlace.\n") == .Bwdif
+
+    // Fields are joined before anything drops, turns or resizes lines.
+    let spec = SourceSpec { input: .Clips { clips: [Clip { path: "a.ts", start_ms: 2000 }], repeat: false }, video: .Some(c) }
+    let look = Picture { turn: .Clockwise, fields: .TopFirst, deinterlacer: .Bwdif }
+    let args = decode_args(spec, 0, Span { at_us: 0, lead_us: 1_000_000 }, true, false, 2, look)?
+    assert args.any { a => a.starts_with("bwdif=mode=send_frame:parity=tff:deint=all,trim=start=1.000000,setpts=PTS-1.000000/TB,transpose=clock,fps=") }
+}
+
+/// Plays a whole clip, checking that each picture has exactly the canvas's size.
+priv fn view_clip(clip: Clip, c: Canvas, speed: u32 = 10_000) -> Vec<Vec<u8>> needs { Sources, std.sys.Clock } fails { SourceError } {
+    let id = Sources.open(SourceSpec { input: .Clips { clips: [clip.clone()], repeat: false }, video: .Some(c), speed_basis_points: speed })?
+    let seen = listen(id, 1000, 5000)?
+    if seen.state != .Ended { fail SourceError.Stalled }
+    for p in seen.pictures { assert_len(p.len(), c.width * c.height * 4)? }
+    Sources.close(id)?
+    move seen.pictures
+}
+
+priv fn near(a: u8, b: u8) -> bool { a.to_u64() <= b.to_u64() + 24 && b.to_u64() <= a.to_u64() + 24 }
+
+/// Names the colour at a point: r, g, b, w, `.` for a transparent bar, or `?`.
+priv fn colour_at(p: [u8], c: Canvas, x: u64, y: u64) -> str {
+    let i = (y * c.width + x) * 4
+    if p[i + 3] == 0 { return "." }
+    if p[i + 3] != 255 { return "?" }
+    if near(p[i], 255) && near(p[i + 1], 0) && near(p[i + 2], 0) { return "r" }
+    if near(p[i], 0) && near(p[i + 1], 255) && near(p[i + 2], 0) { return "g" }
+    if near(p[i], 0) && near(p[i + 1], 0) && near(p[i + 2], 255) { return "b" }
+    if near(p[i], 255) && near(p[i + 1], 255) && near(p[i + 2], 255) { return "w" }
+    "?"
+}
+
+/// The four quarters of a picture `w` x `h` centred on the page, in reading order.
+priv fn quarters(p: [u8], c: Canvas, w: u64, h: u64) -> str {
+    let (l, r) = ((c.width - w) / 2 + w / 4, (c.width - w) / 2 + w * 3 / 4)
+    let (t, b) = ((c.height - h) / 2 + h / 4, (c.height - h) / 2 + h * 3 / 4)
+    "${colour_at(p, c, l, t)}${colour_at(p, c, r, t)}${colour_at(p, c, l, b)}${colour_at(p, c, r, b)}"
+}
+
+/// Red, green, blue and white quarters in reading order, lossless.
+priv fn make_quarters(path: str, w: u64, h: u64, sar: str) -> bool needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let (x, y) = (w / 2, h / 2)
+    run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+        "color=c=red:s=${w}x${h}:r=25:d=0.4,format=rgb24,drawbox=x=${x}:y=0:w=${w}:h=${y}:c=0x00ff00:t=fill,drawbox=x=0:y=${y}:w=${x}:h=${h}:c=blue:t=fill,drawbox=x=${x}:y=${y}:w=${w}:h=${h}:c=white:t=fill,setsar=${sar}",
+        "-c:v", "qtrle", "-pix_fmt", "rgb24", path.clone()])?
+}
+
+test "rotation: golden clips play upright for all eight orientations, once" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmturn")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let flat = std.path.join(root, "flat.mov")
+        if !make_quarters(flat, 96, 64, "1")? { skip_without_ffmpeg()?; return }
+        // Counterclockwise turns, then a mirror image of each.
+        let want: Vec<(u64, bool, str)> = [
+            (0, false, "rgbw"), (90, false, "gwrb"), (180, false, "wbgr"), (270, false, "brwg")
+            (0, true, "grwb"), (90, true, "wgbr"), (180, true, "bwrg"), (270, true, "rbgw"),
+        ]
+        for w in want {
+            let path = std.path.join(root, "turn-${w.0}-${w.1}.mov")
+            let args: Vec<str> = ["-nostdin", "-v", "error", "-y", "-display_rotation:v:0", "${w.0}"]
+            if w.1 { args.push("-display_hflip:v:0") }
+            for a in ["-i", flat.clone(), "-c", "copy", path.clone()] { args.push(a.clone()) }
+            assert run("ffmpeg", args)?
+            let seen = view_clip(Clip { path }, PAGE)?
+            assert seen.len() == 10
+            // 96x64 fills the width; turned, 64x96 fills the height between bars.
+            let upright = w.0 % 180 == 0
+            assert quarters(seen[0], PAGE, if upright { 128 } else { 64 }, if upright { 84 } else { 96 }) == w.2
+            assert (colour_at(seen[0], PAGE, 1, 24) == ".") != upright && (colour_at(seen[0], PAGE, 40, 1) == ".") == upright
+            // Trimmed, the turn and the count still hold.
+            let part = view_clip(Clip { path: std.path.join(root, "turn-${w.0}-${w.1}.mov"), start_ms: 200, end_ms: .Some(320) }, PAGE)?
+            assert part.len() == 3 && part[0] == seen[5]
+        }
+    } } }
+}
+
+test "rotation: golden clips with a pixel aspect, an odd size or only a tag" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmturn")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        // 48x64 pixels twice as wide as high are 96x64 on screen, and 64x96 once turned.
+        for shape in [(48u64, 64u64, "2"), (97u64, 63u64, "1")] {
+            let flat = std.path.join(root, "flat-${shape.0}.mov")
+            let path = std.path.join(root, "turned-${shape.0}.mov")
+            if !make_quarters(flat, shape.0, shape.1, shape.2)? { skip_without_ffmpeg()?; return }
+            assert run("ffmpeg", ["-nostdin", "-v", "error", "-display_rotation:v:0", "270", "-i", flat, "-c", "copy", path.clone()])?
+            let seen = view_clip(Clip { path }, PAGE)?
+            assert seen.len() == 10
+            assert quarters(seen[0], PAGE, 62, 96) == "brwg"
+            // The picture reaches from top to bottom, 62 to 64 wide.
+            assert colour_at(seen[0], PAGE, 28, 48) == "." && colour_at(seen[0], PAGE, 36, 10) == "b" && colour_at(seen[0], PAGE, 99, 10) == "."
+        }
+        let tagged = std.path.join(root, "tag.mkv")
+        assert run("ffmpeg", ["-nostdin", "-v", "error", "-i", std.path.join(root, "flat-97.mov"), "-c:v", "ffv1",
+            "-metadata:s:v:0", "rotate=90", tagged.clone()])?
+        assert quarters(view_clip(Clip { path: tagged }, PAGE)?[0], PAGE, 62, 96) == "brwg"
+    } } }
+}
+
+/// A bar moving 4 pixels right in each fiftieth of a second.
+priv const BAR: str = "color=c=black:s=160x128:r=50:d=1,format=yuv420p,geq=lum='if(lt(mod(X+160-N*4\\,80)\\,24)\\,200\\,40)':cb=128:cr=128"
+
+priv fn make_bar(path: str, more: Vec<str>) -> bool needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let args: Vec<str> = ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", BAR.clone()]
+    for a in more { args.push(a.clone()) }
+    args.push(path.clone())
+    run("ffmpeg", args)?
+}
+
+/// Mean difference of the red channel over the picture, in hundredths of a level.
+priv fn distance(a: [u8], b: [u8]) -> u64 {
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < a.len() {
+        sum += if a[i] > b[i] { (a[i] - b[i]).to_u64() } else { (b[i] - a[i]).to_u64() }
+        i += 4
+    }
+    sum * 400 / a.len()
+}
+
+/// The largest distance between `got[i]` and `want[i * step]`.
+priv fn worst(got: Vec<Vec<u8>>, want: Vec<Vec<u8>>, step: u64) -> u64 {
+    let most: u64 = 0
+    for i in 0..got.len() { if i * step < want.len() { most = std.num.max<u64>(most, distance(got[i], want[i * step])) } }
+    most
+}
+
+/// The bar as 25 interlaced frames. `order` is how the fields are woven, `said` how they are labelled.
+priv fn make_woven(path: str, order: str, said: str) -> bool needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let more: Vec<str> = ["-vf", "tinterlace=interleave_${order},setfield=${said}"]
+    if said != "prog" { pair(mut more, "-flags", "+ildct+ilme") }
+    let codec: Vec<str> = if path.ends_with(".mkv") { ["-c:v", "ffv1"] } else { ["-c:v", "mpeg2video", "-q:v", "1", "-g", "10"] }
+    for a in codec { more.push(a.clone()) }
+    make_bar(path, more)?
+}
+
+/// One level on average. MPEG-2 at this quality stays below a fifth of it.
+priv const CLOSE: u64 = 100
+
+test "deinterlace: golden clips of both field orders match a progressive reference at frame and field rate" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmfield")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let whole = std.path.join(root, "whole.mkv")
+        if !make_bar(whole, ["-c:v", "ffv1"])? { skip_without_ffmpeg()?; return }
+        let want = view_clip(Clip { path: whole }, FIELDS_50)?
+        assert want.len() == 50
+        // MPEG-2 states tt and bb, FFV1 in Matroska tb and bt.
+        for name in ["top.ts", "top.mkv", "bottom.ts", "bottom.mkv"] {
+            let path = std.path.join(root, name)
+            let top = name.starts_with("top")
+            assert make_woven(path, if top { "top" } else { "bottom" }, if top { "tff" } else { "bff" })?
+            // One picture for each frame, at the time of its first field.
+            let slow = view_clip(Clip { path: path.clone() }, FIELDS_25)?
+            assert slow.len() == 25 && worst(slow, want, 2) < CLOSE
+            // One for each field, in the order they were taken.
+            let fast = view_clip(Clip { path: path.clone() }, FIELDS_50)?
+            assert fast.len() == 50 && worst(fast, want, 1) < CLOSE
+            // A trim, which starts on a decoded run-up, and slow motion keep count and time.
+            let part = view_clip(Clip { path: path.clone(), start_ms: 400, end_ms: .Some(800) }, FIELDS_25)?
+            assert part.len() == 10 && worst(part, want[20..].to_vec(), 2) < CLOSE
+            let crawl = view_clip(Clip { path }, FIELDS_25, 5000)?
+            assert crawl.len() == 50 && distance(crawl[20], want[20]) < CLOSE
+        }
+        // The same fields called progressive are left alone, and in the wrong order they jump.
+        let plain = std.path.join(root, "plain.mkv")
+        assert make_woven(plain, "top", "prog")?
+        assert worst(view_clip(Clip { path: plain }, FIELDS_25)?, want, 2) > CLOSE * 5
+        let wrong = std.path.join(root, "wrong.ts")
+        assert make_woven(wrong, "top", "bff")?
+        assert worst(view_clip(Clip { path: wrong }, FIELDS_50)?, want, 1) > CLOSE * 5
+        // The other filter takes the same options.
+        let spare = Picture { fields: .TopFirst, deinterlacer: .Yadif, both: true }
+        assert run("ffmpeg", ["-nostdin", "-v", "error", "-i", std.path.join(root, "top.ts"),
+            "-vf", "${deinterlace_filter(spare)}null", "-f", "null", "-"])?
+    } } }
+}
+
+test "deinterlace: golden clip on its side is joined before it is turned" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmfield")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let flat = std.path.join(root, "flat.mov")
+        if !make_woven(flat, "top", "tff")? { skip_without_ffmpeg()?; return }
+        let whole = std.path.join(root, "whole.mkv")
+        assert make_bar(whole, ["-vf", "transpose=clock", "-c:v", "ffv1"])?
+        let path = std.path.join(root, "side.mov")
+        assert run("ffmpeg", ["-nostdin", "-v", "error", "-display_rotation:v:0", "270", "-i", flat, "-c", "copy", path.clone()])?
+        let tall = Canvas { width: 128, height: 160, rate: FIELDS_50.rate }
+        let want = view_clip(Clip { path: whole }, tall)?
+        let seen = view_clip(Clip { path }, tall)?
+        assert want.len() == 50 && seen.len() == 50 && worst(seen, want, 1) < CLOSE
+    } } }
+}
+
+test "deinterlace: a growing interlaced file plays every frame once at its own time" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmfield")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let whole = std.path.join(root, "whole.ts")
+        let path = std.path.join(root, "growing.ts")
+        if !make_woven(whole, "top", "tff")? { skip_without_ffmpeg()?; return }
+        let clean = std.path.join(root, "clean.mkv")
+        assert make_bar(clean, ["-c:v", "ffv1"])?
+        let want = view_clip(Clip { path: clean }, FIELDS_50)?
+        let blocks = (std.sys.Fs.read(whole)?.len() + 1023) / 1024
+        assert append(whole, path, 0, blocks / 2)?
+        let id = Sources.open(SourceSpec { input: clips([path.clone()], false), video: .Some(FIELDS_25),
+            growth: .Some(Growth { idle_refreshes: 20, refresh_ms: 100 }) })?
+        let got = listen_to_edge(id, blocks / 2 * 1024)?.pictures
+        assert got.len() > 4 && got.len() < 20
+        assert append(whole, path, blocks / 2, blocks)?
+        let rest = listen(id, 1000, 10_000)?
+        assert rest.state == .Ended
+        for p in rest.pictures { got.push(p.clone()) }
+        assert got.len() == 25 && worst(got, want, 2) < CLOSE
+    } } }
+}

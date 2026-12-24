@@ -1,6 +1,6 @@
 namespace freemix_cli_main
 
-// The processing rack of one strip. `mixer.dsp_*` plays switches live; these
+// The processing rack of one strip, of Master or of an aux bus. `mixer.dsp_*` plays switches live; these
 // methods edit what the project saves. Each names the generation and the
 // fingerprint that `dsp.get` returned. One list of parameters describes a
 // stage, whether it is set alone or inside a whole rack.
@@ -59,7 +59,9 @@ priv struct AuRack {
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct AuDsp {
-    input: str
+    /// One of the two, as the call named it.
+    @std.Json(omit_empty: true) input: Option<str> = .None
+    @std.Json(omit_empty: true) bus: Option<str> = .None
     name: str
     generation: str
     fingerprint: str
@@ -140,16 +142,20 @@ priv fn au_rack_params() -> Vec<AgentParam> {
         agent_param("expander", .Object, ""), agent_param("compressor", .Object, ""), agent_param("limiter", .Object, "")]
 }
 
+priv fn au_dsp_target() -> Vec<AgentParam> {
+    [agent_param("input", .Id, "Input ID. Give this or bus.", true),
+        agent_param("bus", .Choice(["master", "aux1", "aux2", "aux3", "aux4", "aux5", "aux6", "aux7"]), "Master or an aux bus, instead of an input.", true)]
+}
+
 priv fn au_dsp_write(name: str, about: str, more: Vec<AgentParam>) -> AgentSpec {
-    let guards: Vec<AgentParam> = [agent_param("input", .Id, "Input ID."),
-        agent_param("generation", .Counter, "The input's generation from dsp.get. Refused if the input was replaced or reopened since."),
+    let guards: Vec<AgentParam> = [agent_param("generation", .Counter, "The input's generation from dsp.get. Refused if the input was replaced or reopened since. 0 for a bus."),
         agent_param("fingerprint", .Counter, "The rack's fingerprint from dsp.get. Refused if it changed since, also by a live switch.")]
-    agent_spec("dsp.${name}", "${about} A project edit that is heard at once.", .Audio, GX_EDIT, true, au_with(guards, more))
+    agent_spec("dsp.${name}", "${about} A project edit that is heard at once.", .Audio, GX_EDIT, true, au_with(au_dsp_target(), au_with(guards, more)))
 }
 
 priv fn au_dsp_specs(mut out: Vec<AgentSpec>) {
-    out.push(agent_spec("dsp.get", "Reads the whole processing rack of an input strip, live switches included, with the guards that changes need.",
-        .Audio, "inspect", false, [agent_param("input", .Id, "Input ID.")]))
+    out.push(agent_spec("dsp.get", "Reads the whole processing rack of an input strip, of Master or of an aux bus, live switches included, with the guards that changes need.",
+        .Audio, "inspect", false, au_dsp_target()))
     out.push(au_dsp_write("setBypass", "Bypasses the whole rack or uses it again.", au_bypass_params()))
     out.push(au_dsp_write("setDelay", "Sets the delay.", au_delay_params()))
     out.push(au_dsp_write("setPolarity", "Sets the polarity.", au_polarity_params()))
@@ -239,9 +245,24 @@ priv fn au_rack(args: std.json.Value) -> freemix.protocol.DspDeskRack fails { Ag
     }
 }
 
+/// Exactly one of `input` and `bus`.
+priv fn au_dsp_query(args: std.json.Value) -> freemix.protocol.DspDeskQuery fails { AgentError } {
+    if !agent_has(args, "bus") { return freemix.protocol.DspDeskQuery { input: au_input(args)? } }
+    if agent_has(args, "input") { fail agent_bad("bus") }
+    let name = agent_text(args, "bus")?
+    for number in 0..=freemix.protocol.DSP_DESK_AUX_BUSES {
+        if name == au_bus_word(number) {
+            return freemix.protocol.DspDeskQuery { input: freemix.protocol.WireInputId { value: 0 }, bus: freemix.protocol.dsp_desk_bus(number) }
+        }
+    }
+    fail agent_bad("bus")
+}
+
+priv fn au_bus_word(number: u8) -> str { if number == 0 { "master" } else { "aux${number}" } }
+
 priv fn au_dsp_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
     if path == "dsp.get" {
-        let request = freemix.protocol.DspDeskRequest { request_id: id.clone(), query: freemix.protocol.DspDeskQuery { input: au_input(args)? } }
+        let request = freemix.protocol.DspDeskRequest { request_id: id.clone(), query: au_dsp_query(args)? }
         request.validate() catch { e => fail gx_wire(e) }
         return .Ask(.DspDeskRequest(request))
     }
@@ -260,8 +281,9 @@ priv fn au_dsp_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails
         "dsp.reset" => .Rack { rack: freemix.protocol.DspDeskRack.neutral() },
         _ => fail agent_unsupported(),
     }
+    let target = au_dsp_query(args)?
     let command = freemix.protocol.DspDeskCommand {
-        input: au_input(args)?, generation: agent_counter(args, "generation")?, fingerprint: agent_fingerprint(args)?, operation,
+        input: target.input, bus: target.bus, generation: agent_counter(args, "generation")?, fingerprint: agent_fingerprint(args)?, operation,
     }
     command.validate() catch { e => fail gx_wire(e) }
     .Change(.Dsp { operation: command })
@@ -298,8 +320,12 @@ priv fn au_rack_shown(r: freemix.protocol.DspDeskRack) -> AuRack {
 }
 
 priv fn au_dsp_data(s: freemix.protocol.DspDeskState) -> std.json.Value fails { AgentError } {
+    let bus: Option<str> = .None
+    let input: Option<str> = .None
+    if s.bus is .Some(named) { bus = .Some(au_bus_word(named.number())) } else { input = .Some("${s.input.value}") }
+    let name = au_label(s.name, if s.bus is .Some(named) { au_bus_word(named.number()) } else { "Input ${s.input.value}" })
     agent_value(AuDsp {
-        input: "${s.input.value}", name: au_label(s.name, "Input ${s.input.value}"), generation: "${s.generation}",
+        input, bus, name, generation: "${s.generation}",
         fingerprint: "${s.fingerprint}", locked: s.locked, switched_live: s.switched_live, rack: au_rack_shown(s.rack),
     })?
 }

@@ -15,6 +15,10 @@ priv fn saved_property(property: freemix.titles.AnimationProperty) -> freemix.mo
         .OffsetY => .OffsetY,
         .Scale => .Scale,
         .Rotation => .Rotation,
+        .FillColor => .FillColor,
+        .StrokeColor => .StrokeColor,
+        .ShadowColor => .ShadowColor,
+        .BackgroundColor => .BackgroundColor,
     }
 }
 
@@ -25,6 +29,10 @@ priv fn live_property(property: freemix.model.SavedTitleProperty) -> freemix.tit
         .OffsetY => .OffsetY,
         .Scale => .Scale,
         .Rotation => .Rotation,
+        .FillColor => .FillColor,
+        .StrokeColor => .StrokeColor,
+        .ShadowColor => .ShadowColor,
+        .BackgroundColor => .BackgroundColor,
     }
 }
 
@@ -50,6 +58,7 @@ priv fn saved_easing(easing: freemix.titles.Easing) -> freemix.model.SavedTitleE
         .ElasticIn => .ElasticIn,
         .ElasticOut => .ElasticOut,
         .ElasticInOut => .ElasticInOut,
+        .Hold => .Hold,
     }
 }
 
@@ -75,6 +84,20 @@ priv fn live_easing(easing: freemix.model.SavedTitleEasing) -> freemix.titles.Ea
         .ElasticIn => .ElasticIn,
         .ElasticOut => .ElasticOut,
         .ElasticInOut => .ElasticInOut,
+        .Hold => .Hold,
+    }
+}
+
+priv fn saved_color(color: freemix.titles.Color) -> freemix.model.AnimationColor {
+    freemix.model.AnimationColor {
+        rgba: color.r.to_u32() * 16_777_216 + color.g.to_u32() * 65_536 + color.b.to_u32() * 256 + color.a.to_u32(),
+    }
+}
+
+priv fn live_color(color: freemix.model.AnimationColor) -> freemix.titles.Color {
+    let n = color.rgba
+    freemix.titles.Color {
+        r: (n / 16_777_216).to_u8(), g: (n / 65_536 % 256).to_u8(), b: (n / 256 % 256).to_u8(), a: (n % 256).to_u8(),
     }
 }
 
@@ -88,7 +111,8 @@ pub fn save_title_animation(animation: freemix.titles.TitleAnimation)
         tracks: animation.tracks.map { t => freemix.model.SavedTitleTrack {
             element: freemix.model.SavedTitleElement { value: t.element.value }, property: saved_property(t.property),
             keyframes: t.keyframes.map { k => freemix.model.SavedTitleKeyframe {
-                time_ms: k.time_ms, value: k.value, easing: saved_easing(k.easing) } },
+                time_ms: k.time_ms, value: k.value, easing: saved_easing(k.easing),
+                color: if k.color is .Some(c) { Option.Some(saved_color(c)) } else { Option.None } } },
         } },
     }
     out.validate()?
@@ -101,7 +125,8 @@ priv fn live_title_animation(saved: freemix.model.SavedTitleAnimation) -> freemi
         tracks: saved.tracks.map { t => freemix.titles.AnimationTrack {
             element: freemix.titles.ElementId.new(t.element.value), property: live_property(t.property),
             keyframes: t.keyframes.map { k => freemix.titles.Keyframe {
-                time_ms: k.time_ms, value: k.value, easing: live_easing(k.easing) } },
+                time_ms: k.time_ms, value: k.value, easing: live_easing(k.easing),
+                color: if k.color is .Some(c) { Option.Some(live_color(c)) } else { Option.None } } },
         } },
     }
 }

@@ -13,7 +13,7 @@ namespace freemix.capture_node
 // a stream the studio opened, and only at a length its format can have, so
 // every length is checked before memory is reserved for it.
 
-pub const RELAY_PROTOCOL: u32 = 1
+pub const RELAY_PROTOCOL: u32 = 2
 pub const RELAY_HEADER_BYTES: u64 = 40
 pub const RELAY_CONTROL_BYTES: u64 = 65_536
 /// One 3840x2160 BGRA picture.
@@ -48,6 +48,12 @@ pub enum RelayFault {
     /// The same node connected again.
     Replaced
     Busy
+    /// The other end does not have the key it must have.
+    Stranger
+    /// The studio's operator has not approved this node yet.
+    Waiting
+    /// The operator ended the pairing.
+    Revoked
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -75,8 +81,8 @@ pub struct RelayOffer {
     pub sound: Option<RelaySound>
 }
 
-/// Bytes of one picture, or None for what the relay does not carry: it moves
-/// uncompressed, progressive BGRA and NV12 only.
+/// Bytes of one raw picture, or None for what the relay does not take: only
+/// progressive BGRA and NV12.
 pub fn relay_picture_bytes(f: freemix.io.CaptureFormat) -> Option<u64> {
     if (try f.validate()).is_err() || f.scan != .Progressive { return .None }
     let n: u64 = match f.pixel_format {
@@ -130,7 +136,7 @@ priv enum RelayToStudio {
         offers: Vec<RelayOffer>
     }
     Offers { offers: Vec<RelayOffer> }
-    Opened { stream: u64, sound: bool }
+    Opened { stream: u64, sound: bool, coding: RelayCoding }
     Closed { stream: u64, reason: RelayStop }
     Pong { id: u64, node_ns: u64 }
 }
@@ -200,13 +206,19 @@ priv fn relay_decode_header(b: [u8]) -> RelayHeader fails { RelayFault } {
 
 /// The media one open stream may send. Zero bytes means none of that kind.
 @derive(Copy, Eq, Show)
-priv struct RelayLimit { stream: u64, picture: u64, channels: u64 }
+priv struct RelayLimit {
+    stream: u64
+    picture: u64
+    channels: u64
+    /// `picture` is the most instead of the exact size.
+    coded: bool = false
+}
 
 priv fn relay_admit(limits: Vec<RelayLimit>, h: RelayHeader) -> bool {
     if h.kind == .Control { return h.stream == 0 && h.length > 0 && h.length <= RELAY_CONTROL_BYTES }
     for l in limits {
         if l.stream != h.stream { continue }
-        if h.kind == .Picture { return l.picture > 0 && h.length == l.picture }
+        if h.kind == .Picture { return h.length > 0 && (h.length == l.picture || (l.coded && h.length < l.picture)) }
         return l.channels > 0 && h.length > 0 && h.length % (l.channels * 4) == 0 &&
             h.length <= l.channels * 4 * RELAY_BLOCK_FRAMES
     }
@@ -337,10 +349,10 @@ priv fn relay_next(mut lane: RelayLane, window: u64) -> Option<RelayRecord> {
 /// One write from `at` bytes into the header and body.
 priv fn relay_send_part(conn: u64, head: Vec<u8>, body: Vec<u8>, at: u64, most: u64) -> u64
     needs { RelayLink } fails { RelayFault } {
-    if at < head.len() { return RelayLink.send(conn, head[at..head.len()]) catch { _ => fail RelayFault.Link } }
+    if at < head.len() { return RelayLink.send(conn, head[at..head.len()]) catch { why => fail why.fault() } }
     let from = at - head.len()
     let to = std.num.min<u64>(body.len(), from + most)
-    RelayLink.send(conn, body[from..to]) catch { _ => fail RelayFault.Link }
+    RelayLink.send(conn, body[from..to]) catch { why => fail why.fault() }
 }
 
 /// Sends what the connection will take now.
@@ -410,6 +422,9 @@ priv fn relay_bgra(mut data: Vec<u8>) {
     }
 }
 
+/// The same for a host whose pictures are RGBA: the exchange is its own inverse.
+pub fn relay_swap(mut data: Vec<u8>) { relay_bgra(mut data) }
+
 priv fn relay_level(v: i64) -> u8 {
     if v <= 0 { 0u8 } else if v >= 65_280 { 255u8 } else { (v / 256).to_u8() }
 }
@@ -437,15 +452,18 @@ priv fn relay_nv12(data: [u8], width: u64, height: u64) -> Vec<u8> {
 
 /// Opaque full-range RGBA, ready for the compositor.
 priv fn relay_raw_video(f: freemix.io.CaptureFormat, pts_ns: u64, move data: Vec<u8>) -> freemix.types.RawVideo {
-    let bgra = f.pixel_format == .Bgra
-    if bgra { relay_bgra(mut data) } else { data = relay_nv12(data.view_of(), f.width, f.height) }
+    if f.pixel_format == .Bgra { relay_bgra(mut data) } else { data = relay_nv12(data.view_of(), f.width, f.height) }
+    relay_rgba_video(f, pts_ns, move data)
+}
+
+priv fn relay_rgba_video(f: freemix.io.CaptureFormat, pts_ns: u64, move data: Vec<u8>) -> freemix.types.RawVideo {
     freemix.types.RawVideo {
         data: move data, pts_ns: pts_ns.to_i64(), duration_ns: 1_000_000_000 * f.rate.den / f.rate.num,
         format: freemix.types.VideoFormat {
             dims: freemix.types.VideoDimensions { width: f.width, height: f.height }, rate: f.rate,
             pixel: .Rgba8, scan: .Progressive,
             color: freemix.types.ColorMetadata {
-                primaries: .Rec709, transfer: if bgra { .Srgb } else { .Rec709 }, matrix: .Bt709, range: .Full,
+                primaries: .Rec709, transfer: if f.pixel_format == .Bgra { .Srgb } else { .Rec709 }, matrix: .Bt709, range: .Full,
             },
         },
     }

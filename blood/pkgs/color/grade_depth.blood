@@ -1,0 +1,288 @@
+namespace freemix.color
+
+// The parts of a grade beyond its five basic values: wheels, curves and a LUT
+// (SW-019). They are whole numbers with one spelling, shared by the project
+// and the wire, and small enough to copy.
+//
+// THE ORDER OF OPERATIONS. Each step gets what the step before made:
+//   1. exposure and white balance   in light   \
+//   2. contrast about middle grey               } the five basic values
+//   3. saturation                              /
+//   4. wheels, as one ASC CDL: slope, offset, power, then CDL saturation
+//   5. curves: master, then red, green and blue
+//   6. the LUT, mixed with its own input
+// Steps 1 to 3 bring a camera to neutral. The CDL stays one piece, so a file
+// written from it means the same elsewhere. The LUT is last because a look is
+// made for a corrected picture. All of it works on the signal that the basic
+// values have always used, sRGB coded BT.709.
+
+/// Wheel values are millionths, as fine as CDL files are written.
+pub const DEPTH_UNIT: i32 = 1_000_000
+pub const MAX_DEPTH_LIFT: i32 = 1_000_000
+pub const MAX_DEPTH_OFFSET: i32 = 4_000_000
+pub const MAX_DEPTH_GAIN: i32 = 16_000_000
+pub const MIN_DEPTH_POWER: i32 = 100_000
+pub const MAX_DEPTH_POWER: i32 = 10_000_000
+pub const MAX_DEPTH_SATURATION: i32 = 4_000_000
+pub const MAX_DEPTH_LUT_MIX: u32 = 1_000
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct GradeWheel {
+    pub master: i32
+    pub red: i32
+    pub green: i32
+    pub blue: i32
+}
+
+/// Four wheels that together are one CDL:
+///   slope  = gain - lift       (master times channel; lift master plus channel)
+///   offset = lift + offset
+///   power  = power             (master times channel; gamma is its inverse)
+/// So lift moves black and leaves white, gain moves white and leaves black.
+@derive(Copy, Eq, Show, std.Json)
+pub struct GradeWheels {
+    pub lift: GradeWheel
+    pub power: GradeWheel
+    pub gain: GradeWheel
+    pub offset: GradeWheel
+    pub saturation: i32
+}
+
+/// Two to 16 points in hundredths of a percent, from x 0 to x 10000. Written
+/// "0,0 5000,6000 10000,10000".
+@derive(Copy, Eq)
+pub struct GradeCurve {
+    priv count: u8
+    // Unused places are zero, so that equal curves are equal.
+    priv places: [CurvePoint; 16]
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct GradeCurveSet {
+    @std.Json(omit_empty: true) pub master: Option<GradeCurve> = .None
+    @std.Json(omit_empty: true) pub red: Option<GradeCurve> = .None
+    @std.Json(omit_empty: true) pub green: Option<GradeCurve> = .None
+    @std.Json(omit_empty: true) pub blue: Option<GradeCurve> = .None
+}
+
+/// A LUT of the project by its id. `mix` is in thousandths.
+@derive(Copy, Eq, Show, std.Json)
+pub struct GradeLutUse {
+    pub lut: u64
+    pub mix: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct GradeDepth {
+    @std.Json(omit_empty: true) pub wheels: Option<GradeWheels> = .None
+    @std.Json(omit_empty: true) pub curves: Option<GradeCurveSet> = .None
+    @std.Json(omit_empty: true) pub lut: Option<GradeLutUse> = .None
+}
+
+/// The first part that is out of its range.
+@derive(Copy, Eq, Show)
+pub enum GradeDepthError { Lift, Power, Gain, Offset, Saturation, Lut, LutMix }
+
+pub fn GradeDepthError.field(e: GradeDepthError) -> str {
+    match e {
+        .Lift => "lift", .Power => "power", .Gain => "gain", .Offset => "offset",
+        .Saturation => "wheel_saturation", .Lut => "lut", .LutMix => "lut_mix",
+    }
+}
+
+// ---- Wheels ----------------------------------------------------------------
+
+pub fn GradeWheel.of(value: i32) -> GradeWheel { GradeWheel { master: value, red: value, green: value, blue: value } }
+
+pub fn GradeWheels.neutral() -> GradeWheels {
+    GradeWheels { lift: GradeWheel.of(0), power: GradeWheel.of(DEPTH_UNIT), gain: GradeWheel.of(DEPTH_UNIT),
+        offset: GradeWheel.of(0), saturation: DEPTH_UNIT }
+}
+
+pub fn GradeWheels.is_neutral(w: GradeWheels) -> bool { w == GradeWheels.neutral() }
+
+priv fn wheel_within(w: GradeWheel, low: i32, high: i32) -> bool {
+    for v in [w.master, w.red, w.green, w.blue] { if v < low || v > high { return false } }
+    true
+}
+
+pub fn GradeWheels.validate(w: GradeWheels) fails { GradeDepthError } {
+    if !wheel_within(w.lift, -MAX_DEPTH_LIFT, MAX_DEPTH_LIFT) { fail GradeDepthError.Lift }
+    if !wheel_within(w.power, MIN_DEPTH_POWER, MAX_DEPTH_POWER) { fail GradeDepthError.Power }
+    if !wheel_within(w.gain, 0, MAX_DEPTH_GAIN) { fail GradeDepthError.Gain }
+    if !wheel_within(w.offset, -MAX_DEPTH_OFFSET, MAX_DEPTH_OFFSET) { fail GradeDepthError.Offset }
+    if w.saturation < 0 || w.saturation > MAX_DEPTH_SATURATION { fail GradeDepthError.Saturation }
+    // A CDL has no negative slope: lift may not pass gain.
+    for s in w.cdl().slope { if s < 0.0 { fail GradeDepthError.Lift } }
+}
+
+/// The wheels as the standard defines them.
+pub fn GradeWheels.cdl(w: GradeWheels) -> Cdl {
+    let gain = [w.gain.red, w.gain.green, w.gain.blue]
+    let lift = [w.lift.red, w.lift.green, w.lift.blue]
+    let offset = [w.offset.red, w.offset.green, w.offset.blue]
+    let power = [w.power.red, w.power.green, w.power.blue]
+    let unit = DEPTH_UNIT.to_i64()
+    let square = (unit * unit).to_f64()
+    let out = Cdl.neutral()
+    for i in 0..3 {
+        // Whole numbers until one last division, so a value read from a file
+        // is the very number that was written there.
+        let raised = w.lift.master.to_i64() + lift[i].to_i64()
+        out.slope[i] = (w.gain.master.to_i64() * gain[i].to_i64() - raised * unit).to_f64() / square
+        out.offset[i] = (raised + w.offset.master.to_i64() + offset[i].to_i64()).to_f64() / unit.to_f64()
+        out.power[i] = (w.power.master.to_i64() * power[i].to_i64()).to_f64() / square
+    }
+    out.saturation = w.saturation.to_f64() / unit.to_f64()
+    out
+}
+
+// ---- Curves ----------------------------------------------------------------
+
+/// `None` for anything but 2 to 16 points with x rising from 0 to 10000.
+pub fn GradeCurve.new(points: [CurvePoint]) -> Option<GradeCurve> {
+    let n = points.len()
+    if n < MIN_CURVE_POINTS || n > MAX_CURVE_POINTS { return .None }
+    if points[0].x != 0 || points[n - 1].x != MAX_CURVE_COORDINATE { return .None }
+    let out = GradeCurve { count: n.to_u8(), places: [CurvePoint { x: 0, y: 0 }; 16] }
+    for i in 0..n {
+        if points[i].y > MAX_CURVE_COORDINATE || (i > 0 && points[i].x <= points[i - 1].x) { return .None }
+        out.places[i] = points[i]
+    }
+    .Some(out)
+}
+
+pub fn GradeCurve.identity() -> GradeCurve {
+    let out = GradeCurve { count: 2, places: [CurvePoint { x: 0, y: 0 }; 16] }
+    out.places[1] = CurvePoint { x: MAX_CURVE_COORDINATE, y: MAX_CURVE_COORDINATE }
+    out
+}
+
+pub fn GradeCurve.points(c: GradeCurve) -> Vec<CurvePoint> {
+    let out: Vec<CurvePoint> = []
+    for i in 0..c.count.to_u64() { out.push(c.places[i]) }
+    move out
+}
+
+/// Whether every point lies on the diagonal, so that nothing changes.
+pub fn GradeCurve.is_identity(c: GradeCurve) -> bool {
+    for i in 0..c.count.to_u64() { if c.places[i].x != c.places[i].y { return false } }
+    true
+}
+
+pub fn GradeCurve.text(c: GradeCurve) -> str {
+    let out = ""
+    for p in c.points() {
+        if !out.is_empty() { out.push(" ") }
+        out.push("${p.x},${p.y}")
+    }
+    out
+}
+
+priv fn curve_number(text: str) -> Option<u16> {
+    if text.is_empty() || text.len() > 5 || (text.len() > 1 && text.byte(0) == 48) { return .None }
+    let n: u32 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return .None }
+        n = n * 10 + (b - 48).to_u32()
+    }
+    if n > MAX_CURVE_COORDINATE.to_u32() { .None } else { .Some(n.to_u16()) }
+}
+
+/// Reads exactly what `text` writes.
+pub fn grade_curve(text: str) -> Option<GradeCurve> {
+    // 16 points of at most 11 bytes, and the spaces between them.
+    if text.len() > 191 { return .None }
+    let points: Vec<CurvePoint> = []
+    for part in std.text.split(text, " ") {
+        let pair = std.text.split(part, ",")
+        if pair.len() != 2 || points.len() == MAX_CURVE_POINTS { return .None }
+        points.push(CurvePoint { x: curve_number(pair[0])?, y: curve_number(pair[1])? })
+    }
+    GradeCurve.new(points)
+}
+
+impl std.Show for GradeCurve {
+    fn show(c: Self, mut out: str) { out.push(c.text()) }
+}
+
+impl std.Json for GradeCurve {
+    fn to_json(c: Self, mut out: [u8], mut at: u64) { std.Json.to_json<str>(c.text(), mut out, mut at) }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<GradeCurve>(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let text = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        let .Some(curve) = grade_curve(text) else {
+            fail std.json.Bad { at: start, field: .Some("curve"), expected: "points from 0 to 10000", found: .Str }
+        }
+        curve
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .Some("curve"), expected: "points from 0 to 10000", found: .Missing }
+    }
+}
+
+pub fn GradeCurveSet.is_identity(s: GradeCurveSet) -> bool {
+    for one in [s.master, s.red, s.green, s.blue] { if one is .Some(c) && !c.is_identity() { return false } }
+    true
+}
+
+// ---- The whole -------------------------------------------------------------
+
+pub fn GradeDepth.validate(d: GradeDepth) fails { GradeDepthError } {
+    if d.wheels is .Some(w) { w.validate()? }
+    if d.lut is .Some(l) {
+        if l.lut == 0 { fail GradeDepthError.Lut }
+        if l.mix > MAX_DEPTH_LUT_MIX { fail GradeDepthError.LutMix }
+    }
+}
+
+/// Without the parts that change nothing, and `None` when none is left. What
+/// is saved has been through this, so a plain grade is written as it always was.
+/// A LUT at mix 0 stays: somebody chose it.
+pub fn GradeDepth.tidy(d: GradeDepth) -> Option<GradeDepth> {
+    let out = d
+    if d.wheels is .Some(w) && w.is_neutral() { out.wheels = .None }
+    if d.curves is .Some(s) {
+        let kept = s
+        if s.master is .Some(c) && c.is_identity() { kept.master = .None }
+        if s.red is .Some(c) && c.is_identity() { kept.red = .None }
+        if s.green is .Some(c) && c.is_identity() { kept.green = .None }
+        if s.blue is .Some(c) && c.is_identity() { kept.blue = .None }
+        out.curves = if kept == (GradeCurveSet {}) { .None } else { .Some(kept) }
+    }
+    if out == (GradeDepth {}) { .None } else { .Some(out) }
+}
+
+/// Whether a picture stays as it is, whatever the LUT holds.
+pub fn GradeDepth.is_identity(d: GradeDepth) -> bool {
+    let .Some(rest) = d.tidy() else { return true }
+    rest.wheels.is_none() && rest.curves.is_none() && (rest.lut is .Some(l) && l.mix == 0)
+}
+
+/// For people. It quotes nothing of the file.
+pub fn CubeError.message(e: CubeError) -> str {
+    match e {
+        .InputTooLarge { .. } => "the LUT file is too large",
+        .MissingSize => "the LUT file has no LUT_1D_SIZE or LUT_3D_SIZE",
+        .InvalidSize { line } => "line ${line}: a LUT has 2 to 65536 points in 1D, or 2 to 65 a side in 3D",
+        .DuplicateKeyword { line } => "line ${line}: a keyword is repeated",
+        .ConflictingSize { line } => "line ${line}: 1D and 3D together are not supported",
+        .KeywordAfterData { line } => "line ${line}: a keyword stands after the values",
+        .DataBeforeSize { line } => "line ${line}: values stand before the size",
+        .UnknownKeyword { line } => "line ${line}: unknown keyword",
+        .MalformedRow { line } => "line ${line}: expected three numbers",
+        .InvalidTitle { line } => "line ${line}: the title is not in quotes",
+        .NonFiniteValue { line } => "line ${line}: a number is out of range",
+        .TooManyEntries { line, expected } => "line ${line}: more than the ${expected} values of its size",
+        .SizeMismatch { expected, actual } => "the LUT file has ${actual} values and its size needs ${expected}",
+        .InvalidDomain => "DOMAIN_MIN must be below DOMAIN_MAX",
+        .UnsupportedSize { size } => "a LUT cannot have the size ${size}",
+    }
+}

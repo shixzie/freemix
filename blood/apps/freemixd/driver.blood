@@ -185,7 +185,7 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     publishers: RtmpPublishLaunch = RtmpPublishLaunch {}) -> MediaState
     needs { freemix.live_source.Sources, freemix.live_sink.Sinks, freemix.devices.Displays, freemix.capture_node.RelayLink,
         OmtPeers, SrtFeeds, RtmpInlets, DiscFeeds, std.sys.Clock, freemix.live_source.ScreenFeeds, freemix.live_source.KitFeeds,
-        std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.FsSys, freemix.live_sink.Volume } fails { MediaError } {
+        freemix.live_source.FileBirths, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.FsSys, freemix.live_sink.Volume } fails { MediaError } {
     let live = new_media()
     live.video.linear.enabled = options.linear_video
     live.meters.frame = core.now_frame
@@ -201,6 +201,7 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
         error => fail MediaError { message: "audio graph: ${std.text.show(error)}" }
     })
     let cwd = std.sys.cwd() catch { _ => fail MediaError { message: "could not determine working directory" } }
+    live.roster.secrets = load_network_secrets(options.network_secrets, options.bundle)?
     let omt_ids = omt_input_ids(options.omt)
     let srt_ids = srt_input_ids(options.srt)
     let publisher_ids = rtmp_publish_input_ids(publishers)
@@ -217,6 +218,7 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     live.device_ports = prepare_device_ports(options.device_ports, prepared, project, config, mut live.frames)?
     prepare_headphones(mut live, project, options.headphones, prepared.frame_rate)?
     prepare_destinations(mut live, mut prepared, project, config, cwd, options.srt, options.recorder_formats, options.record_tracks)?
+    prepare_deep_outputs(mut live)
     live.iso = prepare_iso(live.destinations, project, config, options.iso, cwd)?
     live.key_fill = prepare_key_fill(live.destinations, live.iso.plans, project, config, options.key_fill, cwd)?
     live.delays = prepare_live_delays(project, options.delays, delay_run)?
@@ -360,6 +362,10 @@ priv fn deliver_picture(
     if delay == 0 {
         put_picture(mut frames, input.id.value, move picture)
         return
+    }
+    // A long delay that 8 bits fit into goes on in 8 bits.
+    if picture.format.pixel != .Rgba8 && delay.saturating_mul(picture.data.len()) > 134_217_728 {
+        picture = freemix.live_video.frame_codes(move picture) catch { _ => fail freemix.live_source.SourceError.Capacity }
     }
     if input.video_delay_frames > freemix.engine.MAX_VIDEO_DELAY_FRAMES || delay.saturating_mul(picture.data.len()) > 134_217_728 {
         queue.pending.clear()
@@ -608,7 +614,9 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         poll_network(mut live, now_ms)
         follow_direct(live.direct, show, project)
         let (samples, blocks, delivered) = gather_sources(mut live, show, project, now_ms)
+        begin_session(mut live, show)
         feed_iso(mut live.iso, show, project, live.frames, blocks, samples)
+        if !live.omt.sends.is_empty() { omt_note_sound(mut live.omt, blocks) }
         // Copy only granted strips while the input blocks are still dry.
         // Audio topology retries below must never advance the strip clock.
         capture_destination_tracks(mut live, show, project, blocks.view_of(), samples)
@@ -640,6 +648,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         }
         sync_virtual(mut live.virtual_cameras, project.settings.video.dims, show.frame_rate, now_ms)
         encode_shared_outputs(mut live, show, project, now_ms)
+        note_session(mut live, show, now_ms)
         update_publications(mut live, now_ms)
         move delivered
     }
@@ -674,7 +683,9 @@ pub layer MediaDriver.Connected: MediaDriver needs {
             for feed in mut live.feeds {
                 close_feed(mut feed)
             }
-            return service_outputs(mut live, true) && ok
+            if !service_outputs(mut live, true) { ok = false }
+            close_session(mut live)
+            return ok
         }
         service_timed_images(mut live.images)
         service_sting_images(mut live.sting_images, mut live.stingers, mut live.images, mut live.video)

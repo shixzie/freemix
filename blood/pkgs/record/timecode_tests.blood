@@ -1,0 +1,98 @@
+namespace freemix.record
+
+priv fn tc_label(number: u64, num: u64, den: u64) -> str { timecode_text(number, num, den) ?? "none" }
+
+test "iso timecode: drop-frame labels skip two or four numbers at each minute except every tenth" {
+    // 29.97: the last frame of a minute, then the first label that exists.
+    for (number, label) in [(0u64, "00:00:00;00"), (1799, "00:00:59;29"), (1800, "00:01:00;02"), (3597, "00:01:59;29"),
+        (3598, "00:02:00;02"), (17_981, "00:09:59;29"), (17_982, "00:10:00;00"), (19_781, "00:10:59;29"),
+        (19_782, "00:11:00;02"), (107_892, "01:00:00;00"), (2_589_407, "23:59:59;29")] {
+        assert tc_label(number, 30_000, 1001) == label
+        assert timecode_number(label, 30_000, 1001) == .Some(number)
+    }
+    // 59.94 drops four.
+    for (number, label) in [(3599u64, "00:00:59;59"), (3600, "00:01:00;04"), (35_963, "00:09:59;59"), (35_964, "00:10:00;00"),
+        (215_784, "01:00:00;00"), (5_178_815, "23:59:59;59")] {
+        assert tc_label(number, 60_000, 1001) == label
+        assert timecode_number(label, 60_000, 1001) == .Some(number)
+    }
+    for skipped in ["00:01:00;00", "00:01:00;01", "00:59:00;00"] { assert timecode_number(skipped, 30_000, 1001) is .None }
+    for skipped in ["00:01:00;03", "13:09:00;00"] { assert timecode_number(skipped, 60_000, 1001) is .None }
+    assert timecode_number("00:10:00;00", 30_000, 1001) is .Some(_)
+}
+
+test "iso timecode: other rates never drop and every rate wraps at midnight" {
+    for (num, den, nominal) in [(24_000u64, 1001u64, 24u64), (24, 1, 24), (25, 1, 25), (30, 1, 30), (50, 1, 50), (60, 1, 60), (120, 1, 120)] {
+        assert !timecode_drops(num, den) && timecode_day(num, den) == nominal * 86_400
+        assert tc_label(nominal * 60, num, den) == "00:01:00:00"
+        assert tc_label(nominal * 3600 + nominal - 1, num, den) == "01:00:00:${nominal - 1}"
+        assert tc_label(nominal * 86_400 - 1, num, den) == "23:59:59:${nominal - 1}"
+        assert tc_label(nominal * 86_400, num, den) == "00:00:00:00"
+    }
+    assert timecode_day(30_000, 1001) == 2_589_408 && timecode_day(60_000, 1001) == 5_178_816
+    assert tc_label(2_589_408 + 1800, 30_000, 1001) == "00:01:00;02" && tc_label(5_178_816, 60_000, 1001) == "00:00:00;00"
+    for bad in ["00:00:00;00", "0:00:00:00", "24:00:00:00", "00:60:00:00", "00:00:00:25", "00:00:00:0x", "00:00:00:000", ""] {
+        assert timecode_number(bad, 25, 1) is .None
+    }
+    assert timecode_text(0, 0, 1) is .None && timecode_text(0, 300, 1) is .None && timecode_text(0, 1, 0) is .None
+}
+
+test "iso timecode: every label converts back and labels never repeat within a day" (seed: u64, mut t: std.Tape) {
+    for (num, den) in [(24_000u64, 1001u64), (25, 1), (30_000, 1001), (30, 1), (50, 1), (60_000, 1001), (60, 1)] {
+        let day = timecode_day(num, den)
+        for _ in 0..200 {
+            let n = t.uint_span(0, day - 2)
+            let label = tc_label(n, num, den)
+            assert timecode_number(label, num, den) == .Some(n)
+            assert tc_label(n + 1, num, den) != label
+        }
+    }
+}
+
+test "iso timecode: the time of day becomes the label on air at that instant" {
+    let noon = 43_200u64 * 1_000_000_000
+    assert tc_label(timecode_at_time(noon + 520_000_000, 25, 1), 25, 1) == "12:00:00:13"
+    assert tc_label(timecode_at_time(noon + 999_999_999, 24_000, 1001), 24_000, 1001) == "12:00:00:23"
+    // Real frames since midnight: 12 h * 30000/1001 = 1294705.29.
+    assert timecode_at_time(noon, 30_000, 1001) == 1_294_705
+    assert tc_label(1_294_705, 30_000, 1001) == "12:00:00;01"
+    assert timecode_at_time(86_399_999_999_999, 60, 1) == 60 * 86_400 - 1
+    assert timecode_at_time(86_400_000_000_000, 25, 1) == 0
+    assert session_stamp(0) == "19700101T000000Z" && session_stamp(1_709_210_096_789) == "20240229T123456Z"
+    assert session_stamp(1_798_063_080_000) == "20261223T215800Z"
+}
+
+test "iso timecode: a session adds the exact frame offset to its local start" {
+    // 21:58:00 UTC at UTC+2 is 23:58 there; two minutes later the day wraps.
+    let log = SessionLog.begin("a", 500, 1_798_063_080_000, 7200, 30_000, 1001) ?? { assert false; return }
+    let start = log.number_at(500)
+    assert tc_label(start, 30_000, 1001).starts_with("23:5")
+    for n in [1u64, 7, 1800, 3600, 40_000] { assert log.number_at(500 + n) == (start + n) % 2_589_408 }
+    assert SessionLog.begin("a", 0, 0, -3600, 25, 1) is .Some(west) && tc_label(west.number, 25, 1) == "23:00:00:00"
+    assert SessionLog.begin("../a", 0, 0, 0, 25, 1) is .None && SessionLog.begin("a", 0, 0, 0, 0, 1) is .None
+}
+
+test "iso timecode: a later part gets its own sample and keeps every media byte" {
+    let video = Fmp4TrackConfig.video(1, 30_000, 64, 48, b"\x01\x42\0\x1e\xff")
+    let init = build_init_segment([video])?
+    let key = Fmp4Sample { duration: 1001, size: 5, flags: FMP4_SAMPLE_FLAG_KEYFRAME }
+    let sound = Fmp4Sample { duration: 1024, size: 3 }
+    let unit = build_fragment(9, [Fmp4FragmentTrack.new(1, 60_060, [key, key], b"aaaaabbbbb")?,
+        Fmp4FragmentTrack.new(2, 96_000, [sound], b"ccc")?])?
+    let scan = scan_fmp4(unit)
+    let tracks = [Fmp4TrackInfo { track_id: 1, timescale: 30_000, handler: "vide", width: 64, height: 48 },
+        Fmp4TrackInfo { track_id: 2, timescale: 48_000, handler: "soun", width: 0, height: 0 },
+        Fmp4TrackInfo { track_id: 3, timescale: 30_000, handler: "tmcd", width: 0, height: 0 }]
+    let .Some(out) = stamp_fragment(unit, scan.fragments[0], tracks, 107_892) else { assert false; return }
+    let again = scan_fmp4(out)
+    assert again.error is .None && again.fragments.len() == 1 && again.fragments[0].sequence_number == 9
+    let runs = again.fragments[0].tracks
+    assert runs.len() == 3 && runs[2].track_id == 3 && runs[2].base_decode_time == 60_060
+    assert runs[2].sample_durations == [2002u32] && std.bytes.load_u32_be(out, runs[2].data_offset) == 107_892
+    assert out[runs[0].data_offset..runs[0].data_offset + 10] == b"aaaaabbbbb"
+    assert out[runs[1].data_offset..runs[1].data_offset + 3] == b"ccc"
+    // It is not added twice, nor to a movie without a timecode track.
+    assert stamp_fragment(out, again.fragments[0], tracks, 1) is .None
+    assert stamp_fragment(unit, scan.fragments[0], tracks[0..2], 1) is .None
+    assert movie_timecode(init) is .None
+}

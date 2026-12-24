@@ -1,0 +1,47 @@
+namespace freemixd_main
+
+/// What `SocialDesk.Live` holds in a launch without social messages. `None`
+/// cannot happen with the default limits.
+priv fn no_social() -> Option<SocialLaunch> {
+    let aggregator = freemix.social.SocialAggregator.new(SOCIAL_MAX_PENDING, freemix.social.ContentPolicy.default())
+    let desk = freemix.social.ModerationDesk.new(aggregator, freemix.social.DeskConfig.default(),
+        freemix.social.OperatorId.new("daemon")) catch { _ => return .None }
+    .Some(SocialLaunch { sources: [], title: .None, desk })
+}
+
+/// `SocialDesk` for a launch that may have none. See layer_choice.blood.
+priv layer SocialDeskWhen(on: bool): SocialDesk needs { SocialDesk } {
+    fn enabled() -> bool { on && SocialDesk.enabled() }
+    fn closed() -> bool { !on || SocialDesk.closed() }
+    fn open(wall_ms: u64, now_ms: u64) { if on { SocialDesk.open(wall_ms, now_ms) } }
+    fn claim(chat: Option<u64>, now_ms: u64) -> Option<SocialJob> { if on { SocialDesk.claim(chat, now_ms) } else { .None } }
+    fn stamp(now_ms: u64) -> freemix.social.Timestamp { if on { SocialDesk.stamp(now_ms) } else { freemix.social.Timestamp.new(0) } }
+    fn connected(source: u64) { if on { SocialDesk.connected(source) } }
+    fn take(source: u64, read: freemix.social.SocialRead, now_ms: u64) { if on { SocialDesk.take(source, read, now_ms) } }
+    fn finish(source: u64, result: Result<freemix.social.SocialRead, freemix.social.SocialFault>, now_ms: u64) {
+        if on { SocialDesk.finish(source, result, now_ms) }
+    }
+    fn tick(now_ms: u64) { if on { SocialDesk.tick(now_ms) } }
+    fn wanted() -> Option<freemix.types.InputId> { if on { SocialDesk.wanted() } else { .None } }
+    fn bind(target: Option<FeedTarget>) { if on { SocialDesk.bind(target) } }
+    fn ready(now_ms: u64) -> Option<FeedBatch> { if on { SocialDesk.ready(now_ms) } else { .None } }
+    fn settle(batch: u64, outcome: FeedOutcome) -> bool { on && SocialDesk.settle(batch, outcome) }
+    fn act(caller: freemix.ingress.CallerContext, ask: SocialAsk, now_ms: u64) fails { SocialRefusal } {
+        if !on { fail SocialRefusal.Unavailable }
+        SocialDesk.act(caller, ask, now_ms)?
+    }
+    fn view(caller: freemix.ingress.CallerContext, offset: u64, now_ms: u64) -> SocialView fails { SocialRefusal } {
+        if !on { fail SocialRefusal.Unavailable }
+        SocialDesk.view(caller, offset, now_ms)?
+    }
+    fn claim_picture() -> Option<freemix.social.PictureJob> { if on { SocialDesk.claim_picture() } else { .None } }
+    fn finish_picture(id: str, result: Result<freemix.social.Picture, freemix.social.PictureFault>, now_ms: u64) {
+        if on { SocialDesk.finish_picture(id, result, now_ms) }
+    }
+    fn pins(have: [str]) -> Option<SocialPins> { if on { SocialDesk.pins(have) } else { .None } }
+    fn picture(caller: freemix.ingress.CallerContext, key: str) -> freemix.social.Picture fails { SocialRefusal } {
+        if !on { fail SocialRefusal.Unavailable }
+        SocialDesk.picture(caller, key)?
+    }
+    fn close() { if on { SocialDesk.close() } }
+}

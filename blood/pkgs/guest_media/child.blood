@@ -1,0 +1,172 @@
+/// One FFmpeg child that turns a stream into another, kept alive.
+namespace freemix.guest_media
+
+/// Input waiting for the child. More means it cannot keep up.
+priv const MAX_QUEUED: u64 = 8_388_608
+priv const FIRST_RETRY_MS: u64 = 500
+priv const LAST_RETRY_MS: u64 = 8_000
+/// A child that ran this long starts counting its failures anew.
+priv const HEALTHY_MS: u64 = 10_000
+/// Fed for this long without an answer, it is stuck.
+priv const STUCK_MS: u64 = 5_000
+priv const READ_PER_PUMP: u64 = 16_777_216
+
+priv struct Codec {
+    args: Vec<str>
+    id: Option<u64> = .None
+    /// Rises with every start. The owner then begins a new stream.
+    run: u64 = 0
+    queued: Vec<u8> = []
+    sent: u64 = 0
+    out: Vec<u8> = []
+    begun_ms: u64 = 0
+    /// When input first went unanswered.
+    owed_ms: Option<u64> = .None
+    retry_ms: u64 = 0
+    failures: u32 = 0
+    overruns: u64 = 0
+    /// What the last child to fail wrote about it.
+    problem: str = ""
+    closed: bool = false
+    /// Killed children the system had not ended yet.
+    dead: Vec<u64> = []
+}
+
+/// Only what FFmpeg needs. In particular FFREPORT, which writes logs, stays behind.
+priv fn codec_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["AV_LOG_FORCE_NOCOLOR=1"]
+    for name in ["PATH", "HOME", "TMPDIR", "LD_LIBRARY_PATH"] {
+        if std.sys.Env.var(name) is .Some(v) { env.push("${name}=${v}") }
+    }
+    env
+}
+
+priv fn codec_bury(mut c: Codec) needs { freemix.process.Processes } {
+    let left: Vec<u64> = []
+    for id in c.dead {
+        let gone = try {
+            let _ = freemix.process.Processes.poll_once(id)?
+            freemix.process.Processes.release(id)?
+            true
+        } catch {
+            freemix.process.ProcError.UnknownChild { .. } => true,
+            _ => false,
+        }
+        if !gone { left.push(id) }
+    }
+    c.dead = left
+}
+
+priv fn codec_drop(mut c: Codec) needs { freemix.process.Processes } {
+    if c.id is .Some(id) {
+        try { freemix.process.Processes.abort(id)? } catch { _ => c.dead.push(id) }
+    }
+    c.id = .None
+    c.queued = []
+    c.sent = 0
+    c.out = []
+    c.owed_ms = .None
+}
+
+/// Ends this run after a failure. The next one waits, longer each time.
+priv fn codec_fail(mut c: Codec, now_ms: u64) needs { freemix.process.Processes } {
+    if c.id is .Some(id) {
+        c.problem = try { std.text.from_utf8_lossy(freemix.process.Processes.stderr(id)?.bytes.view_of()) } catch { _ => "" }
+    }
+    codec_drop(mut c)
+    if now_ms >= c.begun_ms + HEALTHY_MS { c.failures = 0 }
+    c.retry_ms = now_ms + std.num.min(FIRST_RETRY_MS << c.failures, LAST_RETRY_MS)
+    if c.failures < 8 { c.failures += 1 }
+}
+
+/// Ends this run and starts the next at once, with other arguments.
+priv fn codec_change(mut c: Codec, args: Vec<str>) needs { freemix.process.Processes } {
+    codec_drop(mut c)
+    c.args = args.clone()
+    c.retry_ms = 0
+}
+
+priv fn codec_close(mut c: Codec) needs { freemix.process.Processes } {
+    codec_drop(mut c)
+    c.closed = true
+    codec_bury(mut c)
+}
+
+/// Ends this run and everything on its way through it. The next begins when it is wanted.
+priv fn codec_flush(mut c: Codec) needs { freemix.process.Processes } {
+    codec_drop(mut c)
+    c.retry_ms = 0
+}
+
+/// True when a new run began, whose stream needs its header.
+priv fn codec_start(mut c: Codec, now_ms: u64) -> bool needs { freemix.process.Processes, std.sys.Env } {
+    codec_bury(mut c)
+    if c.closed || c.id is .Some(_) || now_ms < c.retry_ms { return false }
+    let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error"]
+    args.append_cloned(c.args)
+    c.begun_ms = now_ms
+    c.id = try {
+        Option.Some(freemix.process.Processes.start(freemix.process.ProcSpec {
+            program: "ffmpeg", args, env: .Some(codec_env()), stdin: true, stdout: true, stderr_limit: 4096,
+        })?)
+    } catch { _ => Option.None }
+    if c.id is .None {
+        codec_fail(mut c, now_ms)
+        return false
+    }
+    c.run += 1
+    true
+}
+
+/// False when the queue is full: the bytes are not taken, and the stream has a hole.
+priv fn codec_offer(mut c: Codec, now_ms: u64, bytes: [u8]) -> bool {
+    if c.id is .None { return false }
+    if c.queued.len() - c.sent + bytes.len > MAX_QUEUED {
+        c.overruns += 1
+        return false
+    }
+    c.queued.push_bytes(bytes)
+    if c.owed_ms is .None { c.owed_ms = .Some(now_ms) }
+    true
+}
+
+/// Moves what the pipes take now, without waiting. Output gathers in `out`.
+priv fn codec_pump(mut c: Codec, now_ms: u64) needs { freemix.process.Processes } {
+    let .Some(id) = c.id else { return }
+    let alive = try {
+        while c.sent < c.queued.len() {
+            match freemix.process.Processes.write(id, .Stdin, c.queued.view_of()[c.sent..])? {
+                .Moved { bytes } => { c.sent += bytes }
+                .Blocked => break
+                .Closed => break
+            }
+        }
+        if c.sent == c.queued.len() {
+            c.queued.clear()
+            c.sent = 0
+        } else if c.sent > 262_144 {
+            c.queued.drop_front(c.sent)
+            c.sent = 0
+        }
+        let buf: [u8; 65536] = [0; 65536]
+        let taken: u64 = 0
+        let open = true
+        while taken < READ_PER_PUMP {
+            match freemix.process.Processes.read(id, .Stdout, mut buf)? {
+                .Moved { bytes } => {
+                    c.out.push_bytes(buf[0..bytes])
+                    taken += bytes
+                    c.owed_ms = .None
+                }
+                .Blocked => break
+                .Closed => {
+                    open = false
+                    break
+                }
+            }
+        }
+        open && !(freemix.process.Processes.poll_once(id)?.phase is .Exited { .. })
+    } catch { _ => false }
+    let stuck = c.owed_ms is .Some(since) && now_ms > since + STUCK_MS
+    if !alive || stuck { codec_fail(mut c, now_ms) }
+}

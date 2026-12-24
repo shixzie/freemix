@@ -1,0 +1,69 @@
+namespace freemix.live_source
+
+test "file identity: a growing file replaced under its recycled number is refused by its birth time" {
+    provide { Host } {
+        let dir = std.test.TempDir.with_prefix("fmbirth")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.test.TempDir.path(dir), "take.ts")
+        std.sys.Fs.write(path, b"01234")?
+        let first = std.sys.Fs.lstat(path)?
+        let birth = file_birth(path, first)
+        let plain = Clip { path: path.clone(), original: .Some(first) }
+        let dated = Clip { path: path.clone(), original: .Some(first), birth }
+
+        // Growing in place keeps both.
+        std.sys.Clock.sleep(std.time.millis(20))
+        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        let wrote = try std.sys.Fs.write_at(fd, 5, b"56789")
+        std.sys.Fs.close(move fd)?
+        assert wrote.is_ok() && std.sys.Fs.lstat(path)?.len == 10
+        assert file_birth(path, std.sys.Fs.lstat(path)?) == birth
+        assert check_clip_path(dated, true, first.file_id(), 5, birth)? is .Some(_)
+
+        // Linux filesystems hand the number of a removed file to the next one; APFS never does.
+        let recycled = false
+        for _ in 0..40 {
+            std.sys.Fs.remove(path)?
+            std.sys.Clock.sleep(std.time.millis(20))
+            std.sys.Fs.write(path, b"another recording")?
+            if std.sys.Fs.lstat(path)?.file_id() == first.file_id() {
+                recycled = true
+                break
+            }
+        }
+        if !recycled {
+            assert (try check_clip_path(plain, true, .None, 0)) is .Err(.Replaced)
+            return
+        }
+        // Number and volume alone do not notice.
+        assert check_clip_path(plain, true, first.file_id(), 5)? is .Some(_)
+        if birth.is_none() { return }
+        assert (try check_clip_path(dated, true, .None, 0)) is .Err(.Replaced)
+        // Admission has no birth time to compare. The launch does, before a child sees the file.
+        dated.verify_asset(true)?
+        // An unpinned clip is dated by its own first measurement.
+        assert (try check_clip_path(plain, true, first.file_id(), 5, birth)) is .Err(.Replaced)
+    }
+}
+
+test "file identity: a missing birth time leaves the other checks as they were" {
+    provide { Host } {
+        let dir = std.test.TempDir.with_prefix("fmbirth")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.test.TempDir.path(dir), "a")
+        let other = std.path.join(std.test.TempDir.path(dir), "b")
+        std.sys.Fs.write(path, b"a")?
+        std.sys.Fs.write(other, b"b")?
+        let st = std.sys.Fs.lstat(path)?
+        // A birth time belongs to the file it was asked for, never to another at that path.
+        assert file_birth(other, st) is .None && file_birth("${path}.gone", st) is .None
+        assert birth_ns(0, 0) is .None && birth_ns(1, 1_000_000_000) is .None
+        assert birth_ns(2, 5) == .Some(FileBirth { ns: 2_000_000_005 })
+        assert check_clip_path(Clip { path, original: .Some(st) }, true, st.file_id(), 1)? == .Some(st)
+    }
+    provide { std.sys.MemFs, FileBirths.Unknown } {
+        std.sys.Fs.write("/fm-memory-only", b"x")?
+        let st = std.sys.Fs.lstat("/fm-memory-only")?
+        assert FileBirths.of("/fm-memory-only", st) is .None
+    }
+}

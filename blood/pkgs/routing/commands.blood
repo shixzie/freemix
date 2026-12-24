@@ -40,7 +40,7 @@ pub fn Action.role(action: Action) -> freemix.protocol.Role {
     match action {
         .Displays | .Routes | .Mixes | .PlaylistStatus | .Catalogue | .Shortcuts => .Viewer,
         .Shortcut(.Invoke { .. }) => .Operator,
-        .Playlist(.Set { .. }) => .Graphics,
+        .Playlist(.Set { .. } | .Times { .. }) => .Graphics,
         .Playlist(_) => .Operator,
         .Bank(op) if op.action() != .Edit => .Operator,
         .Inputs(op) if op.is_live() => .Operator,

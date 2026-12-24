@@ -1,0 +1,542 @@
+/// One guest's WebRTC transport: the answer to an offer, then ICE-lite, DTLS-SRTP, RTP and RTCP
+/// for every bundled section on one UDP socket.
+///
+/// The session is pure. Give it each datagram with its sender, and `tick` every few tens of
+/// milliseconds; send what comes back. Media passes through encoded: this file knows payload
+/// types and sections, not Opus or H.264.
+///
+/// Nothing but STUN is looked at from an address that has not passed an ICE check, and nothing is
+/// sent to an address without current consent. UNAUDITED, like the layers it joins.
+namespace freemix.network
+
+/// A guest that has not finished ICE and DTLS by then is given up.
+pub const WEBRTC_CONNECT_MS: u64 = 30_000
+pub const WEBRTC_REPORT_MS: u64 = 1_000
+pub const WEBRTC_HISTORY_PACKETS: u64 = 512
+/// Spacing of resends of one packet, and of keyframe requests sent or obeyed.
+pub const WEBRTC_RESEND_MS: u64 = 20
+pub const WEBRTC_KEYFRAME_MS: u64 = 500
+/// With SRTP, UDP and IPv6 headers this stays under the 1280 bytes every IPv6 link carries.
+pub const WEBRTC_MAX_PAYLOAD_BYTES: u64 = 1200
+
+/// An address of ours a guest can reach, as text for the candidate line.
+@derive(Eq, Show)
+pub struct WebrtcHostAddress {
+    pub address: str
+    pub port: u16
+}
+
+pub struct WebrtcSessionConfig {
+    /// Best first.
+    pub addresses: Vec<WebrtcHostAddress>
+    pub audio: Vec<WebrtcCodecPreference>
+    pub video: Vec<WebrtcCodecPreference>
+    pub audio_direction: WebrtcSdpDirection
+    pub video_direction: WebrtcSdpDirection
+    pub max_video_bitrate_bps: u64
+    /// Unix time in milliseconds when the session clock reads 0, for sender reports.
+    pub unix_ms_at_zero: u64
+}
+
+/// Everything random about a session, drawn once. No `Show`.
+pub struct WebrtcSessionSecrets {
+    pub ice: WebrtcIceCredentials
+    pub session_id: u64
+    /// Sections send as this source and the ones after it.
+    pub first_ssrc: u32
+    pub first_sequence: u16
+}
+
+pub fn WebrtcSessionSecrets.draw() -> WebrtcSessionSecrets needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(46)?
+    // 64 symbols, so each byte gives six unbiased bits: 48 for the name, 144 for the password
+    // (RFC 8839 §5.4 asks for 24 and 128).
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let name = std.bytes.Bytes.with_capacity(8)
+    let password = std.bytes.Bytes.with_capacity(24)
+    for i in 0..8 { name.push_byte(std.text.byte(alphabet, (raw[i] & 63).to_u64())) }
+    for i in 8..32 { password.push_byte(std.text.byte(alphabet, (raw[i] & 63).to_u64())) }
+    let out = WebrtcSessionSecrets {
+        ice: WebrtcIceCredentials { ufrag: name.to_str() ?? "", pwd: password.to_str() ?? "" },
+        session_id: std.bytes.load_u64_be(raw.view_of(), 32) >> 2,
+        first_ssrc: std.bytes.load_u32_be(raw.view_of(), 40) & 0x7fff_ffff,
+        // RFC 3711 §3.3.1: start in the lower half, so early loss cannot confuse the rollover.
+        first_sequence: std.bytes.load_u16_be(raw.view_of(), 44) & 0x7fff,
+    }
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum WebrtcEnd {
+    /// ICE and DTLS did not finish in time.
+    NeverConnected
+    HandshakeFailed { fault: DtlsFault }
+    ConsentExpired
+    PeerClosed
+    Closed
+}
+
+@derive(Eq, Show)
+pub enum WebrtcSessionEvent {
+    /// Media may flow both ways.
+    Connected { profile: SrtpProfile }
+    /// Authentic, in a section and payload type that were negotiated. Not reordered.
+    Media { mid: str, packet: RtpPacket }
+    /// The guest cannot decode our picture until it gets a keyframe.
+    KeyframeWanted { mid: str }
+    Ended { reason: WebrtcEnd }
+}
+
+@derive(Eq)
+pub struct WebrtcSend {
+    pub to: RtcAddress
+    pub bytes: Vec<u8>
+}
+
+@derive(Eq)
+pub struct WebrtcSessionOutput {
+    pub sends: Vec<WebrtcSend>
+    pub events: Vec<WebrtcSessionEvent>
+}
+
+@derive(Copy, Eq, Show)
+pub struct WebrtcSessionStats {
+    pub received: u64 = 0
+    pub sent: u64 = 0
+    pub resent: u64 = 0
+    /// Refused datagrams: unknown sender, not authentic, replayed, or not negotiated.
+    pub dropped: u64 = 0
+    /// Of those, SRTP or SRTCP that failed authentication.
+    pub unauthentic: u64 = 0
+    /// Packets the guest asked for again, and packets we did.
+    pub nacks_heard: u64 = 0
+    pub nacks_sent: u64 = 0
+    /// Keyframe requests, PLI and FIR together.
+    pub keyframes_heard: u64 = 0
+    pub keyframes_sent: u64 = 0
+    /// The guest's last estimate of what it can receive.
+    pub bandwidth_bps: Option<u64> = .None
+    /// In RTP clock units, from the guest's last report.
+    pub remote_jitter: u32 = 0
+    /// From the guest's last report about us, in 256ths and milliseconds.
+    pub remote_loss: u8 = 0
+    pub round_trip_ms: Option<u64> = .None
+}
+
+/// What was agreed for one section, for the caller's codecs.
+@derive(Eq, Show)
+pub struct WebrtcSection {
+    pub mid: str
+    pub codec: WebrtcCodecName
+    pub payload_type: u8
+    pub sends: bool
+    pub receives: bool
+}
+
+/// Our side of one media section.
+priv struct WebrtcTrack {
+    mid: str
+    codec: WebrtcCodecName
+    sends: bool
+    receives: bool
+    types: Vec<u8>
+    clock_rate: u32
+    ssrc: u32
+    sequence: u16
+    packets: u64
+    octets: u64
+    last_timestamp: u32
+    last_ms: u64
+    history: RtpSendHistory
+    /// Requests from the guest, and requests to it.
+    wanted: RtpKeyframeGate
+    asked: RtpKeyframeGate
+    /// The guest's source seen last.
+    remote: Option<u32>
+}
+
+/// No `Show`: it holds keys.
+pub struct WebrtcSession {
+    priv answer: str
+    priv ice: IceLiteAgent
+    priv dtls: DtlsServer
+    priv dtls_peer: Option<RtcAddress>
+    /// Empty until connected; then what the guest sends, and what we send.
+    priv contexts: Vec<SrtpContext>
+    priv bundle: RtpBundle
+    priv tracks: Vec<WebrtcTrack>
+    priv receptions: Vec<RtpReception>
+    priv unix_ms_at_zero: u64
+    priv give_up_at: u64
+    priv heard_ms: u64
+    priv report_at: u64
+    priv ended: Option<WebrtcEnd>
+    priv stats: WebrtcSessionStats
+}
+
+/// Answers an offer. Fails when it is malformed, shares no codec, or makes us the DTLS client.
+pub fn WebrtcSession.accept(
+    offer: str, config: WebrtcSessionConfig, secrets: WebrtcSessionSecrets, move identity: DtlsIdentity, move entropy: DtlsEntropy, now_ms: u64,
+) -> WebrtcSession fails { WebrtcSdpError } {
+    let offered = WebrtcSdp.parse(offer)?
+    // The guest must open the handshake: this side has no DTLS client.
+    if offered.media[0].setup == .Passive { fail WebrtcSdpError.InvalidAnswerSetup }
+    if config.addresses.is_empty() || config.addresses.len() > WEBRTC_MAX_CANDIDATES_PER_SECTION { fail WebrtcSdpError.InvalidCandidate }
+    let answer = WebrtcSdp.answer(offered, WebrtcLocalEndpoint {
+        ice: secrets.ice.clone(),
+        fingerprint: identity.fingerprint()?,
+        setup_when_actpass: .Passive,
+        audio: webrtc_own_feedback(config.audio),
+        video: webrtc_own_feedback(config.video),
+        audio_direction: config.audio_direction,
+        video_direction: config.video_direction,
+        max_video_bitrate_bps: config.max_video_bitrate_bps,
+    }, secrets.session_id, 0)?
+    // The bundle has one transport, described by its first section.
+    for i in 0..config.addresses.len() {
+        let host = config.addresses[i]
+        webrtc_validate_address(host.address)?
+        if host.port == 0 { fail WebrtcSdpError.InvalidCandidate }
+        answer.media[0].candidates.push(WebrtcSdpCandidate {
+            foundation: "${i + 1}", priority: ice_host_priority((65_535 - i).to_u16()), address: host.address.clone(), port: host.port,
+            kind: .Host, related_address: .None, related_port: .None, ufrag: .None,
+        })
+    }
+    answer.media[0].end_of_candidates = true
+    let bundle = RtpBundle.new(.None)
+    let tracks: Vec<WebrtcTrack> = []
+    for i in 0..answer.media.len() {
+        let section = answer.media[i]
+        let types: Vec<u8> = []
+        for c in section.codecs { types.push(c.payload_type) }
+        let history = try { bundle.section(section.mid, types)?; RtpSendHistory.new(WEBRTC_HISTORY_PACKETS)? } catch { _ => fail WebrtcSdpError.InvalidMediaLine }
+        tracks.push(WebrtcTrack {
+            mid: section.mid.clone(), codec: section.codecs[0].name, sends: section.direction.sends(), receives: section.direction.receives(), types,
+            clock_rate: section.codecs[0].name.clock_rate(), ssrc: secrets.first_ssrc + i.to_u32(), sequence: secrets.first_sequence,
+            packets: 0, octets: 0, last_timestamp: 0, last_ms: 0, history, wanted: RtpKeyframeGate.new(WEBRTC_KEYFRAME_MS),
+            asked: RtpKeyframeGate.new(WEBRTC_KEYFRAME_MS), remote: .None,
+        })
+    }
+    WebrtcSession {
+        // RFC 8839 §5.3. The description type has no field for it, since no guest may be lite.
+        answer: answer.render().replace("a=ice-options:trickle\r\n", "a=ice-lite\r\na=ice-options:trickle\r\n"),
+        ice: IceLiteAgent.new(secrets.ice, offered.ice().ufrag),
+        dtls: DtlsServer.new(move identity, offered.fingerprint(), move entropy),
+        dtls_peer: .None, contexts: [], bundle, tracks, receptions: [], unix_ms_at_zero: config.unix_ms_at_zero,
+        give_up_at: now_ms + WEBRTC_CONNECT_MS, heard_ms: now_ms, report_at: 0, ended: .None, stats: WebrtcSessionStats {},
+    }
+}
+
+/// Agreeing to feedback this session cannot give would stop a browser from raising its bitrate.
+priv fn webrtc_own_feedback(wanted: Vec<WebrtcCodecPreference>) -> Vec<WebrtcCodecPreference> {
+    let out: Vec<WebrtcCodecPreference> = []
+    for w in wanted {
+        let feedback: Vec<WebrtcRtcpFeedback> = []
+        for f in w.feedback { if f != .TransportCc { feedback.push(f) } }
+        out.push(WebrtcCodecPreference { name: w.name, fmtp: w.fmtp.clone(), feedback })
+    }
+    out
+}
+
+/// In the order of the offer. Send with the payload type given here.
+pub fn WebrtcSession.sections(s: WebrtcSession) -> Vec<WebrtcSection> {
+    let out: Vec<WebrtcSection> = []
+    for t in s.tracks { out.push(WebrtcSection { mid: t.mid.clone(), codec: t.codec, payload_type: t.types[0], sends: t.sends, receives: t.receives }) }
+    out
+}
+
+pub fn WebrtcSession.ice_state(s: WebrtcSession) -> IceLiteState { s.ice.state() }
+pub fn WebrtcSession.dtls_state(s: WebrtcSession) -> DtlsState { s.dtls.state() }
+
+pub fn WebrtcSession.answer(s: WebrtcSession) -> str { s.answer.clone() }
+pub fn WebrtcSession.stats(s: WebrtcSession) -> WebrtcSessionStats { s.stats }
+pub fn WebrtcSession.ended(s: WebrtcSession) -> Option<WebrtcEnd> { s.ended }
+pub fn WebrtcSession.connected(s: WebrtcSession) -> bool { s.contexts.len() == 2 }
+
+priv fn webrtc_output() -> WebrtcSessionOutput { WebrtcSessionOutput { sends: [], events: [] } }
+
+/// When the guest last sent something authentic, or the session began.
+pub fn WebrtcSession.heard_ms(s: WebrtcSession) -> u64 { s.heard_ms }
+
+/// Whether `from` proved that it holds this session's credentials, and lately. For telling the
+/// sessions on one socket apart.
+pub fn WebrtcSession.knows(s: WebrtcSession, from: RtcAddress, now_ms: u64) -> bool { s.ice.accepts_from(from, now_ms) }
+
+/// Handles one datagram from the socket.
+pub fn WebrtcSession.receive(mut s: WebrtcSession, now_ms: u64, from: RtcAddress, bytes: [u8]) -> WebrtcSessionOutput {
+    let out = webrtc_output()
+    if s.ended is .Some(_) { return out }
+    let kind = rtc_classify(bytes)
+    if kind == .Stun {
+        let answered = s.ice.receive(now_ms, from, bytes)
+        if answered.reply is .Some(reply) { out.sends.push(WebrtcSend { to: from, bytes: reply.clone() }) }
+        if answered.event is .Dropped { .. } { s.stats.dropped += 1 }
+        else if !(answered.event is .Refused { .. }) { s.heard_ms = now_ms }
+        return out
+    }
+    if kind == .Unknown || !s.ice.accepts_from(from, now_ms) {
+        s.stats.dropped += 1
+        return out
+    }
+    match kind {
+        .Dtls => {
+            s.dtls_peer = .Some(from)
+            let handled = s.dtls.receive(now_ms, from, bytes)
+            s.handshake(now_ms, handled, mut out)
+        }
+        .Rtp => if s.media(now_ms, bytes, mut out) { s.heard_ms = now_ms } else { s.stats.dropped += 1 }
+        _ => if s.control(now_ms, bytes, mut out) { s.heard_ms = now_ms } else { s.stats.dropped += 1 }
+    }
+    out
+}
+
+/// Timers: consent, handshake repeats, the connection limit and RTCP reports.
+pub fn WebrtcSession.tick(mut s: WebrtcSession, now_ms: u64) -> WebrtcSessionOutput {
+    let out = webrtc_output()
+    if s.ended is .Some(_) { return out }
+    if s.ice.tick(now_ms) == .ConsentExpired {
+        s.finish(.ConsentExpired, mut out)
+        return out
+    }
+    if !s.connected() {
+        if now_ms >= s.give_up_at {
+            s.finish(.NeverConnected, mut out)
+            return out
+        }
+        let handled = s.dtls.tick(now_ms)
+        s.handshake(now_ms, handled, mut out)
+        return out
+    }
+    if now_ms >= s.report_at {
+        s.report_at = now_ms + WEBRTC_REPORT_MS
+        let report = s.report(now_ms)
+        s.send_control(now_ms, report, mut out)
+    }
+    out
+}
+
+/// Says goodbye when connected, then forgets every key.
+pub fn WebrtcSession.close(mut s: WebrtcSession, now_ms: u64) -> WebrtcSessionOutput {
+    let out = webrtc_output()
+    if s.ended is .Some(_) { return out }
+    if s.dtls_peer is .Some(to) {
+        if s.ice.accepts_from(to, now_ms) {
+            for d in s.dtls.close().datagrams { out.sends.push(WebrtcSend { to, bytes: d.clone() }) }
+        }
+    }
+    s.finish(.Closed, mut out)
+    out
+}
+
+priv fn WebrtcSession.finish(mut s: WebrtcSession, reason: WebrtcEnd, mut out: WebrtcSessionOutput) -> () {
+    let _ = s.dtls.close()
+    for i in 0..s.contexts.len() { s.contexts[i].wipe() }
+    s.contexts = []
+    s.ice.close()
+    s.tracks = []
+    s.ended = .Some(reason)
+    out.events.push(.Ended { reason })
+}
+
+priv fn WebrtcSession.handshake(mut s: WebrtcSession, now_ms: u64, handled: DtlsOutput, mut out: WebrtcSessionOutput) -> () {
+    if s.dtls_peer is .Some(to) {
+        if s.ice.accepts_from(to, now_ms) {
+            for d in handled.datagrams { out.sends.push(WebrtcSend { to, bytes: d.clone() }) }
+        }
+    }
+    match handled.event {
+        .Quiet => {}
+        .Connected { profile } => {
+            let .Some((guest, ours)) = s.dtls.srtp() else {
+                s.finish(.HandshakeFailed { fault: .InternalError }, mut out)
+                return
+            }
+            s.contexts = [guest, ours]
+            s.report_at = now_ms + WEBRTC_REPORT_MS
+            out.events.push(.Connected { profile })
+        }
+        .Failed { fault } => s.finish(.HandshakeFailed { fault }, mut out)
+        .TimedOut => s.finish(.NeverConnected, mut out)
+        .PeerClosed { .. } => s.finish(.PeerClosed, mut out)
+    }
+}
+
+priv fn WebrtcSession.media(mut s: WebrtcSession, now_ms: u64, bytes: [u8], mut out: WebrtcSessionOutput) -> bool {
+    if !s.connected() { return false }
+    let opened: Option<RtpPacket> = try { Option.Some(RtpPacket.parse(s.contexts[0].unprotect(bytes)?.view_of())?) } catch {
+        SrtpError.Unauthentic => { s.stats.unauthentic += 1; Option.None }
+        _ => Option.None
+    }
+    let .Some(packet) = opened else { return false }
+    let .Some(mid) = s.bundle.route(packet) else { return false }
+    for i in 0..s.tracks.len() {
+        if s.tracks[i].mid != mid { continue }
+        if !s.tracks[i].receives || !(s.tracks[i].types.any { t => t == packet.payload_type }) { return false }
+        s.tracks[i].remote = .Some(packet.ssrc)
+        let at = s.receptions.len()
+        for k in 0..s.receptions.len() { if s.receptions[k].ssrc == packet.ssrc { at = k } }
+        if at == s.receptions.len() {
+            if at >= RTP_MAX_ROUTES { return false }
+            s.receptions.push(RtpReception.new(packet.ssrc, s.tracks[i].clock_rate))
+        }
+        s.receptions[at].packet(now_ms, packet.sequence, packet.timestamp)
+        s.stats.received += 1
+        out.events.push(.Media { mid, packet })
+        return true
+    }
+    false
+}
+
+priv fn WebrtcSession.control(mut s: WebrtcSession, now_ms: u64, bytes: [u8], mut out: WebrtcSessionOutput) -> bool {
+    if !s.connected() { return false }
+    let opened: Option<Vec<RtcpPacket>> = try { Option.Some(rtcp_parse(s.contexts[0].unprotect_rtcp(bytes)?.view_of(), true)?) } catch {
+        SrtpError.Unauthentic => { s.stats.unauthentic += 1; Option.None }
+        _ => Option.None
+    }
+    let .Some(packets) = opened else { return false }
+    for p in packets {
+        match p {
+            .SenderReport { ssrc, ntp, reports, .. } => {
+                for k in 0..s.receptions.len() { if s.receptions[k].ssrc == ssrc { s.receptions[k].sender_report(now_ms, ntp) } }
+                s.hear_reports(now_ms, reports)
+            }
+            .ReceiverReport { reports, .. } => s.hear_reports(now_ms, reports)
+            .Nack { media, lost, .. } => {
+                let .Some(to) = s.ice.send_target(now_ms) else { continue }
+                for i in 0..s.tracks.len() {
+                    if s.tracks[i].ssrc != media { continue }
+                    s.stats.nacks_heard += lost.len()
+                    for again in s.tracks[i].history.answer(now_ms, WEBRTC_RESEND_MS, lost) {
+                        out.sends.push(WebrtcSend { to, bytes: again.clone() })
+                        s.stats.resent += 1
+                    }
+                }
+            }
+            .PictureLoss { media, .. } => {
+                s.stats.keyframes_heard += 1
+                for i in 0..s.tracks.len() {
+                    if s.tracks[i].ssrc == media && s.tracks[i].wanted.pass(now_ms) { out.events.push(.KeyframeWanted { mid: s.tracks[i].mid.clone() }) }
+                }
+            }
+            .FullIntra { entries, .. } => {
+                s.stats.keyframes_heard += 1
+                for e in entries {
+                    for i in 0..s.tracks.len() {
+                        if s.tracks[i].ssrc == e.ssrc && s.tracks[i].wanted.pass_command(now_ms, e.command) {
+                            out.events.push(.KeyframeWanted { mid: s.tracks[i].mid.clone() })
+                        }
+                    }
+                }
+            }
+            .Bandwidth { bitrate_bps, .. } => { s.stats.bandwidth_bps = .Some(bitrate_bps) }
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn WebrtcSession.hear_reports(mut s: WebrtcSession, now_ms: u64, reports: Vec<RtcpReport>) -> () {
+    for r in reports {
+        if !(s.tracks.any { t => t.ssrc == r.ssrc }) { continue }
+        s.stats.remote_loss = r.fraction
+        s.stats.remote_jitter = r.jitter
+        if rtcp_round_trip(rtcp_middle_ntp(webrtc_ntp(s.unix_ms_at_zero + now_ms)), r) is .Some(units) {
+            s.stats.round_trip_ms = .Some(units.to_u64() * 1000 / 65_536)
+        }
+    }
+}
+
+/// Unix milliseconds as a 64-bit NTP time.
+priv fn webrtc_ntp(unix_ms: u64) -> u64 {
+    let seconds = (unix_ms / 1000 + 2_208_988_800) & 0xffff_ffff
+    (seconds << 32) | (((unix_ms % 1000) << 32) / 1000)
+}
+
+/// Packs and protects one payload for a section. `.None` when the session is not connected, has no
+/// consent, or the section, type or size does not allow it.
+pub fn WebrtcSession.send(mut s: WebrtcSession, now_ms: u64, mid: str, payload_type: u8, timestamp: u32, marker: bool, payload: [u8]) -> Option<WebrtcSend> {
+    if !s.connected() || payload.len == 0 || payload.len > WEBRTC_MAX_PAYLOAD_BYTES { return .None }
+    let .Some(to) = s.ice.send_target(now_ms) else { return .None }
+    for i in 0..s.tracks.len() {
+        if s.tracks[i].mid != mid { continue }
+        if !s.tracks[i].sends || !(s.tracks[i].types.any { t => t == payload_type }) { return .None }
+        let sequence = s.tracks[i].sequence
+        let packet = RtpPacket {
+            marker, payload_type, sequence, timestamp, ssrc: s.tracks[i].ssrc, csrc: [], extension: .None, payload: payload.to_vec(),
+        }
+        let sealed: Option<Vec<u8>> = try { Option.Some(s.contexts[1].protect(packet.build()?.view_of())?) } catch { _ => Option.None }
+        let .Some(bytes) = sealed else { return .None }
+        s.tracks[i].sequence = ((sequence.to_u32() + 1) & 0xffff).to_u16()
+        s.tracks[i].packets += 1
+        s.tracks[i].octets += payload.len
+        s.tracks[i].last_timestamp = timestamp
+        s.tracks[i].last_ms = now_ms
+        s.tracks[i].history.store(sequence, bytes)
+        s.stats.sent += 1
+        return .Some(WebrtcSend { to, bytes })
+    }
+    .None
+}
+
+/// Asks the guest for a keyframe, at most every `WEBRTC_KEYFRAME_MS`.
+pub fn WebrtcSession.request_keyframe(mut s: WebrtcSession, now_ms: u64, mid: str) -> WebrtcSessionOutput {
+    let out = webrtc_output()
+    for i in 0..s.tracks.len() {
+        if s.tracks[i].mid != mid { continue }
+        let .Some(media) = s.tracks[i].remote else { return out }
+        if !s.connected() || !s.tracks[i].asked.pass(now_ms) { return out }
+        let packets = s.report(now_ms)
+        packets.push(.PictureLoss { sender: s.tracks[i].ssrc, media })
+        s.stats.keyframes_sent += 1
+        s.send_control(now_ms, packets, mut out)
+        return out
+    }
+    out
+}
+
+/// Asks again for packets `RtpJitterBuffer.nacks` found missing.
+pub fn WebrtcSession.request_packets(mut s: WebrtcSession, now_ms: u64, mid: str, lost: Vec<u16>) -> WebrtcSessionOutput {
+    let out = webrtc_output()
+    if lost.is_empty() || !s.connected() { return out }
+    for i in 0..s.tracks.len() {
+        if s.tracks[i].mid != mid { continue }
+        let .Some(media) = s.tracks[i].remote else { return out }
+        let packets = s.report(now_ms)
+        packets.push(.Nack { sender: s.tracks[i].ssrc, media, lost: lost.clone() })
+        s.stats.nacks_sent += lost.len()
+        s.send_control(now_ms, packets, mut out)
+        return out
+    }
+    out
+}
+
+/// A compound with a report per sending section, our reception, and the names that tie them.
+priv fn WebrtcSession.report(mut s: WebrtcSession, now_ms: u64) -> Vec<RtcpPacket> {
+    let blocks: Vec<RtcpReport> = []
+    for k in 0..s.receptions.len() { if k < 31 { blocks.push(s.receptions[k].report(now_ms)) } }
+    let packets: Vec<RtcpPacket> = []
+    let names: Vec<RtcpSource> = []
+    for t in s.tracks {
+        if t.packets == 0 { continue }
+        let since = (if now_ms > t.last_ms { now_ms - t.last_ms } else { 0 }) * t.clock_rate.to_u64() / 1000
+        packets.push(.SenderReport {
+            ssrc: t.ssrc, ntp: webrtc_ntp(s.unix_ms_at_zero + now_ms), rtp_time: ((t.last_timestamp.to_u64() + since) & 0xffff_ffff).to_u32(),
+            packets: (t.packets & 0xffff_ffff).to_u32(), octets: (t.octets & 0xffff_ffff).to_u32(),
+            reports: if packets.is_empty() { blocks.clone() } else { [] },
+        })
+        names.push(RtcpSource { ssrc: t.ssrc, cname: "freemix" })
+    }
+    if packets.is_empty() {
+        packets.push(.ReceiverReport { ssrc: s.tracks[0].ssrc, reports: blocks })
+        names.push(RtcpSource { ssrc: s.tracks[0].ssrc, cname: "freemix" })
+    }
+    packets.push(.SourceDescription { sources: names })
+    packets
+}
+
+priv fn WebrtcSession.send_control(mut s: WebrtcSession, now_ms: u64, packets: Vec<RtcpPacket>, mut out: WebrtcSessionOutput) -> () {
+    let .Some(to) = s.ice.send_target(now_ms) else { return }
+    let sealed: Option<Vec<u8>> = try { Option.Some(s.contexts[1].protect_rtcp(rtcp_build(packets)?.view_of())?) } catch { _ => Option.None }
+    if sealed is .Some(bytes) { out.sends.push(WebrtcSend { to, bytes: bytes.clone() }) }
+}

@@ -8,7 +8,9 @@ namespace freemix_cli_main
 priv struct AuOverlayInput { input: str, generation: str, name: str, closed: bool }
 
 @derive(std.Json)
-priv struct AuOverlayWaiting { index: u32, input: str, generation: str, name: str, closed: bool }
+/// `replaced`: it has another source since it was queued, and `next` refuses it
+/// until it is queued again.
+priv struct AuOverlayWaiting { index: u32, input: str, generation: str, name: str, closed: bool, replaced: bool }
 
 @derive(std.Json)
 priv struct AuOverlayChannel {
@@ -220,7 +222,7 @@ priv fn au_overlay_data(reply: freemix.protocol.OverlayDeskReply) -> std.json.Va
             for i in 0..inputs.len() {
                 let row = au_overlay_input(inputs[i])
                 rows.push(AuOverlayWaiting { index: offset + i.to_u32(), input: row.input.clone(), generation: row.generation.clone(),
-                    name: row.name.clone(), closed: row.closed })
+                    name: row.name.clone(), closed: row.closed, replaced: inputs[i].replaced == .Some(true) })
             }
             agent_value(AuOverlayQueue { channel: channel.number, offset, total, next: gx_next(offset, inputs.len(), total), queue: move rows })?
         },

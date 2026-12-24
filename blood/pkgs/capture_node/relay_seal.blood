@@ -1,0 +1,360 @@
+namespace freemix.capture_node
+
+// The seal of one connection, without any I/O: TLS 1.3 from the `tls`
+// package, then one exchange inside it by which the node proves its key.
+//
+// The studio presents a certificate for its own Ed25519 key. The node trusts
+// exactly the key of the code it was given, so nobody else can finish the
+// handshake. `tls` has no client certificates, so the node then signs, inside
+// the channel, a fresh number from the studio together with the studio's key:
+//
+//   studio  "FMRA" 1 <32 random bytes>
+//   node    <32 key bytes> <64 signature bytes>
+//   studio  1 paired, 2 waiting for approval, 3 revoked
+//
+// A signature made for one studio is useless at another, because its key is
+// signed too, and nothing can sit between the two, because the node only
+// talks through a channel that ends at that key. TLS records keep the order:
+// one that is changed, repeated, dropped or moved ends the connection.
+//
+// This and the `tls` package have had no independent audit.
+
+priv const RELAY_TLS_NAME: str = "relay.freemix.internal"
+priv const RELAY_TLS_PROTOCOL: str = "freemix-relay/1"
+priv const RELAY_PROOF_LABEL: str = "freemix capture relay: node proof v1\0"
+priv const RELAY_CHALLENGE_BYTES: u64 = 37
+priv const RELAY_PROOF_BYTES: u64 = 96
+/// Plain bytes sealed at once: sixteen full TLS records.
+priv const RELAY_SEAL_BYTES: u64 = 262_144
+
+// ---------------------------------------------------------------- certificates
+
+priv const RELAY_DER_ED25519: [u8; 7] = [0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70]
+
+priv fn relay_der(mut out: std.bytes.Bytes, tag: u8, body: [u8]) requires body.len <= 0xffff {
+    out.push_byte(tag)
+    if body.len >= 256 {
+        out.push_byte(0x82)
+        out.push_u16_be(body.len.to_u16())
+    } else {
+        if body.len >= 128 { out.push_byte(0x81) }
+        out.push_byte(body.len.to_u8())
+    }
+    out.push_bytes(body)
+}
+
+/// X.509 v3 for the key of `code`, under a fixed name. With the key it is the
+/// studio's own server certificate. Without, it is the authority a node makes
+/// from the code: only its name and key count, and its signature is blank.
+priv fn relay_certificate(code: RelayCode, identity: Option<RelayIdentity>) -> Vec<u8> {
+    let key: [u8; 32] = code.key
+    let name = std.bytes.Bytes.new()
+    {
+        let common = std.bytes.Bytes.new()
+        common.push_bytes([0x06, 0x03, 0x55, 0x04, 0x03])
+        relay_der(mut common, 0x0c, std.bytes.of_str("FreeMix capture relay").view_of())
+        let pair = std.bytes.Bytes.new()
+        relay_der(mut pair, 0x30, common.view_of())
+        relay_der(mut name, 0x31, pair.view_of())
+    }
+    let tbs = std.bytes.Bytes.with_capacity(400)
+    tbs.push_bytes([0xa0, 0x03, 0x02, 0x01, 0x02])
+    let digest: [u8; 32] = std.crypto.sha256(key[0..32])
+    let serial: [u8; 8] = [0; 8]
+    for i in 0..8 { serial[i] = digest[i] }
+    // Positive, without a needless leading zero.
+    serial[0] = (serial[0] & 0x7f) | 0x40
+    relay_der(mut tbs, 0x02, serial)
+    tbs.push_bytes(RELAY_DER_ED25519)
+    relay_der(mut tbs, 0x30, name.view_of())
+    // No end: a pairing ends when it is revoked, not on a date that a
+    // machine with a wrong clock would misjudge.
+    let validity = std.bytes.Bytes.new()
+    relay_der(mut validity, 0x17, std.bytes.of_str("700101000000Z").view_of())
+    relay_der(mut validity, 0x18, std.bytes.of_str("99991231235959Z").view_of())
+    relay_der(mut tbs, 0x30, validity.view_of())
+    relay_der(mut tbs, 0x30, name.view_of())
+    let spki = std.bytes.Bytes.new()
+    spki.push_bytes(RELAY_DER_ED25519)
+    let bits = std.bytes.Bytes.new()
+    bits.push_byte(0)
+    bits.push_bytes(key[0..32])
+    relay_der(mut spki, 0x03, bits.view_of())
+    relay_der(mut tbs, 0x30, spki.view_of())
+    let list = std.bytes.Bytes.new()
+    if identity.is_some() {
+        // Critical keyUsage digitalSignature, then extKeyUsage serverAuth.
+        list.push_bytes([0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80])
+        list.push_bytes([0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01])
+        let dns = std.bytes.Bytes.new()
+        relay_der(mut dns, 0x82, std.bytes.of_str(RELAY_TLS_NAME).view_of())
+        let names = std.bytes.Bytes.new()
+        relay_der(mut names, 0x30, dns.view_of())
+        let san = std.bytes.Bytes.new()
+        san.push_bytes([0x06, 0x03, 0x55, 0x1d, 0x11])
+        relay_der(mut san, 0x04, names.view_of())
+        relay_der(mut list, 0x30, san.view_of())
+    } else {
+        // Critical basicConstraints cA, then critical keyUsage keyCertSign.
+        list.push_bytes([0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff])
+        list.push_bytes([0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x02, 0x04])
+    }
+    let extensions = std.bytes.Bytes.new()
+    relay_der(mut extensions, 0x30, list.view_of())
+    relay_der(mut tbs, 0xa3, extensions.view_of())
+    let signed = std.bytes.Bytes.with_capacity(500)
+    relay_der(mut signed, 0x30, tbs.view_of())
+    let signature: [u8; 64] = if identity is .Some(i) { std.crypto.ed25519_sign_bytes(i.seed, signed.view_of()) } else { [0; 64] }
+    let seal = std.bytes.Bytes.new()
+    seal.push_byte(0)
+    seal.push_bytes(signature)
+    signed.push_bytes(RELAY_DER_ED25519)
+    relay_der(mut signed, 0x03, seal.view_of())
+    let out = std.bytes.Bytes.with_capacity(512)
+    relay_der(mut out, 0x30, signed.view_of())
+    out.into_vec()
+}
+
+priv fn relay_tls_server(identity: RelayIdentity) -> tls.TlsServer fails { RelayLinkError } {
+    let certificate = relay_certificate(identity.code, .Some(RelayIdentity { seed: identity.seed, code: identity.code }))
+    let own = tls.ServerIdentity {
+        chain: [certificate], key: tls.ServerKey.ed25519(identity.seed), names: [RELAY_TLS_NAME.clone()],
+    }
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [move own], fallback: .Some(0), alpn: [RELAY_TLS_PROTOCOL.clone()], groups: [tls.Group.X25519],
+    }) catch { _ => fail RelayLinkError.Failed }
+}
+
+priv fn relay_tls_client(studio: RelayCode, seed: [u8; 32], wall: std.time.Timestamp) -> tls.TlsHandshake fails { RelayLinkError } {
+    let roots = tls.TrustStore.new()
+    roots.insert_der(relay_certificate(studio, .None).view_of()) catch { _ => fail RelayLinkError.Stranger }
+    let server_name = tls.ServerName.parse(RELAY_TLS_NAME) catch { _ => fail RelayLinkError.Failed }
+    tls.TlsHandshake.client(tls.ClientConfig {
+        server_name, roots, alpn: [RELAY_TLS_PROTOCOL.clone()], sig_schemes: [tls.SigScheme.Ed25519],
+    }, seed, wall)
+}
+
+/// What a node signs.
+priv fn relay_proof_text(studio: RelayCode, number: [u8; 32], node: RelayCode) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(160)
+    out.push_str(RELAY_PROOF_LABEL)
+    for part in [studio.key, number, node.key] { for i in 0..32 { out.push(part[i]) } }
+    out
+}
+
+// ---------------------------------------------------------------- one connection
+
+priv enum RelayShake {
+    Client { hs: tls.TlsHandshake }
+    Server { hs: tls.ServerHandshake }
+    Over
+}
+
+@derive(Copy, Eq, Show)
+priv enum RelayWireStep { Shaking, AwaitProof, AwaitChallenge, AwaitVerdict, Sealed, Ended }
+
+/// Bounded: `rx` holds at most one read and one unfinished record, `tx` one
+/// sealed piece that is sent whole before the next, and `plain` only what
+/// came with the end of the handshake.
+priv struct RelayWire {
+    id: u64
+    dialed: bool
+    /// The code this end had when it began.
+    own: RelayCode
+    /// The studio a node trusts, or the node once it has proved itself.
+    peer: RelayCode
+    step: RelayWireStep = .Shaking
+    shake: RelayShake
+    /// At most one. In a list, so that it is used in place.
+    session: Vec<tls.Session>
+    number: [u8; 32] = [0; 32]
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    plain: std.bytes.Bytes
+    since_ns: u64
+    /// The other end said goodbye.
+    done: bool = false
+}
+
+priv fn relay_wire(id: u64, dialed: bool, own: RelayCode, peer: RelayCode, move shake: RelayShake, now_ns: u64) -> RelayWire {
+    RelayWire {
+        id, dialed, own, peer, shake: move shake, session: Vec.new_linear<tls.Session>(), rx: std.bytes.Bytes.new(),
+        tx: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(), since_ns: now_ns,
+    }
+}
+
+priv fn relay_end_shake(move s: RelayShake) {
+    match move s {
+        .Client { hs } => { let _ = hs.abort() }
+        .Server { hs } => { let _ = hs.abort() }
+        .Over => ()
+    }
+}
+
+/// Wipes every key of the connection.
+priv fn relay_wire_end(move w: RelayWire) {
+    w.rx.zeroize()
+    w.tx.zeroize()
+    w.plain.zeroize()
+    let RelayWire { shake, session, .. } = move w
+    relay_end_shake(move shake)
+    for s in move session { s.abort() }
+}
+
+priv fn relay_wire_pending(w: RelayWire) -> bool { w.sent < w.tx.len() }
+
+/// Seals into `tx` without a copy of the plain bytes. Call it with room for
+/// them: `relay_wire_put` keeps the bound.
+priv fn relay_wire_seal(mut w: RelayWire, head: [u8], body: [u8]) fails { RelayLinkError } {
+    if w.session.len_linear() == 0 { fail RelayLinkError.Broken }
+    w.tx.reserve(tls.sealed_len(head.len + body.len))
+    if w.session[0].seal_pair(head, body, mut w.tx).is_err() { fail RelayLinkError.Broken }
+}
+
+/// Seals the start of `bytes` and says how much. Zero while an earlier piece
+/// is still on its way: the caller keeps the rest.
+priv fn relay_wire_put(mut w: RelayWire, bytes: [u8]) -> u64 fails { RelayLinkError } {
+    if w.step != .Sealed { fail RelayLinkError.Broken }
+    if relay_wire_pending(w) { return 0 }
+    w.tx.clear()
+    w.sent = 0
+    let n = std.num.min<u64>(bytes.len, RELAY_SEAL_BYTES)
+    relay_wire_seal(mut w, bytes[0..n], [])?
+    n
+}
+
+/// Opens records from `rx` into `out` while another whole one surely fits.
+priv fn relay_wire_open(mut w: RelayWire, mut out: std.bytes.Bytes, most: u64) fails { RelayLinkError } {
+    if w.session.len_linear() == 0 { fail RelayLinkError.Broken }
+    while !w.done && out.len() + 16_384 <= most {
+        let got = w.session[0].open(mut w.rx, mut out, mut w.tx) catch { _ => fail RelayLinkError.Broken }
+        match got {
+            .NeedMore => return,
+            .Data | .Handled => (),
+            .PeerClosed => w.done = true,
+        }
+    }
+}
+
+/// Both ends take only their own protocol, so no other TLS service can be
+/// passed off as this one. True once the handshake is over.
+priv fn relay_wire_shake(mut w: RelayWire) -> bool fails { RelayLinkError } {
+    let now = std.mem.replace<RelayShake>(mut w.shake, RelayShake.Over)
+    let agreed: Option<str> = .None
+    match move now {
+        .Client { hs } => {
+            let result: Result<tls.Progress, tls.Error> = try { Result.Ok(hs.step(mut w.rx, mut w.tx)?) } catch { e => Result.Err(e) }
+            match move result {
+                .Ok(.NeedMore { hs: next }) => {
+                    relay_end_shake(std.mem.replace<RelayShake>(mut w.shake, RelayShake.Client { hs: next }))
+                    return false
+                }
+                .Ok(.Established { session, peer }) => {
+                    w.session.push(move session)
+                    agreed = peer.alpn.clone()
+                }
+                .Err(.Cert { .. }) => fail RelayLinkError.Stranger,
+                // It showed the certificate but cannot sign for it.
+                .Err(.Protocol { at: .CertificateVerify, .. }) => fail RelayLinkError.Stranger,
+                .Err(_) => fail RelayLinkError.Broken,
+            }
+        }
+        .Server { hs } => {
+            let result: Result<tls.ServerProgress, tls.Error> = try { Result.Ok(hs.step(mut w.rx, mut w.tx)?) } catch { e => Result.Err(e) }
+            match move result {
+                .Ok(.NeedMore { hs: next }) => {
+                    relay_end_shake(std.mem.replace<RelayShake>(mut w.shake, RelayShake.Server { hs: next }))
+                    return false
+                }
+                .Ok(.Established { session, peer }) => {
+                    w.session.push(move session)
+                    agreed = peer.alpn.clone()
+                }
+                .Err(_) => fail RelayLinkError.Broken,
+            }
+        }
+        .Over => fail RelayLinkError.Broken,
+    }
+    if agreed != .Some(RELAY_TLS_PROTOCOL.clone()) { fail RelayLinkError.Broken }
+    true
+}
+
+priv fn relay_seed() -> [u8; 32] needs { std.sys.Random } fails { RelayLinkError } {
+    let raw = std.sys.Random.bytes(32) catch { _ => fail RelayLinkError.Failed }
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    if raw.len() != 32 { fail RelayLinkError.Failed }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    out
+}
+
+/// Goes on with what has arrived in `rx`. After it, also when it fails, send
+/// `tx`. A studio fails with `Waiting` or `Revoked` for a node it turned away.
+priv fn relay_wire_turn(mut w: RelayWire) needs { RelaySeal, std.sys.Random } fails { RelayLinkError } {
+    while w.step != .Sealed {
+        if w.step == .Ended { fail RelayLinkError.Broken }
+        if w.step == .Shaking {
+            if !relay_wire_shake(mut w)? { return }
+            if w.dialed {
+                w.step = .AwaitChallenge
+                continue
+            }
+            w.number = relay_seed()?
+            let hello: Vec<u8> = b"FMRA\x01".to_vec()
+            for i in 0..32 { hello.push(w.number[i]) }
+            relay_wire_seal(mut w, hello.view_of(), [])?
+            w.step = .AwaitProof
+        }
+        let need: u64 = match w.step { .AwaitChallenge => RELAY_CHALLENGE_BYTES, .AwaitProof => RELAY_PROOF_BYTES, _ => 1 }
+        if w.plain.len() < need {
+            let got = std.mem.take(mut w.plain)
+            let opened = try relay_wire_open(mut w, mut got, RELAY_CONTROL_BYTES)
+            w.plain = move got
+            opened?
+            if w.plain.len() < need {
+                if w.done { fail RelayLinkError.Broken }
+                return
+            }
+        }
+        let said = w.plain.view_range(0, need).to_vec()
+        w.plain.consume(need)
+        match w.step {
+            .AwaitChallenge => {
+                if !std.bytes.eq(said[0..5], b"FMRA\x01") { fail RelayLinkError.Broken }
+                let number: [u8; 32] = [0; 32]
+                for i in 0..32 { number[i] = said[5 + i] }
+                let found = RelaySeal.credentials()
+                let .Some(identity) = move found else { fail RelayLinkError.Failed }
+                let text = relay_proof_text(w.peer, number, identity.code)
+                let signature: [u8; 64] = std.crypto.ed25519_sign_bytes(identity.seed, text.view_of())
+                let own: [u8; 32] = identity.code.key
+                identity.wipe()
+                relay_wire_seal(mut w, own, signature)?
+                w.step = .AwaitVerdict
+            }
+            .AwaitProof => {
+                let key: [u8; 32] = [0; 32]
+                for i in 0..32 { key[i] = said[i] }
+                let node = RelayCode { key }
+                let text = relay_proof_text(w.own, w.number, node)
+                if !(std.crypto.ed25519_verify_bytes(key, text.view_of(), said[32..96]) is .Valid) { fail RelayLinkError.Stranger }
+                w.peer = node
+                let verdict = RelaySeal.admit(node)
+                let answer: [u8; 1] = [match verdict { .Paired => 1, .Waiting => 2, .Revoked => 3 }]
+                relay_wire_seal(mut w, answer, [])?
+                match verdict {
+                    .Paired => w.step = .Sealed,
+                    .Waiting => fail RelayLinkError.Waiting,
+                    .Revoked => fail RelayLinkError.Revoked,
+                }
+            }
+            _ => match said[0] {
+                1 => w.step = .Sealed,
+                2 => fail RelayLinkError.Waiting,
+                3 => fail RelayLinkError.Revoked,
+                _ => fail RelayLinkError.Broken,
+            },
+        }
+    }
+}

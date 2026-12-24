@@ -1,0 +1,251 @@
+namespace freemixd_main
+
+// What an OMT output can publish besides Program and the project's outputs:
+// one input, one guest's return feed, Master or an audio bus. Each has its own
+// `--omt-output`, listener and name, so receivers find each by itself.
+//
+//   input-3   the input's picture and its dry sound, before fader and plugins
+//   guest-2   what that guest sees and hears: chosen return, mix-minus, talk
+//   master    the main mix before the switcher's fade, sound only
+//   bus-A     an aux bus, sound only
+//
+// All of them carry the outputs' one clock, so their pictures and sounds can
+// be lined up again. A closed or replaced input ends its source for good, as
+// its approval did not cover the new one. A guest's source outlives the guest's
+// connection, but no receiver, frame or block is carried over to the next.
+
+/// Its key among the outputs: the kind above 32 bits, the number below.
+@derive(Copy, Eq, Show)
+pub enum OmtSource {
+    Program
+    Output { id: u64 }
+    Input { id: u64 }
+    Guest { id: u64 }
+    Master
+    /// 1 is bus A.
+    Bus { number: u64 }
+}
+
+pub fn OmtSource.key(s: OmtSource) -> u64 {
+    match s {
+        .Program => 0,
+        .Output { id } => id,
+        .Input { id } => (1u64 << 32) + id,
+        .Guest { id } => (2u64 << 32) + id,
+        .Master => 3u64 << 32,
+        .Bus { number } => (3u64 << 32) + number,
+    }
+}
+
+pub fn omt_source(key: u64) -> OmtSource {
+    let id = key & 0xffff_ffff
+    match key >> 32 {
+        1 => .Input { id },
+        2 => .Guest { id },
+        3 => if id == 0 { .Master } else { .Bus { number: id } },
+        _ => if id == 0 { .Program } else { .Output { id } },
+    }
+}
+
+/// As on the command line, and in the status.
+pub fn OmtSource.word(s: OmtSource) -> str {
+    match s {
+        .Program => "program",
+        .Output { id } => "${id}",
+        .Input { id } => "input-${id}",
+        .Guest { id } => "guest-${id}",
+        .Master => "master",
+        .Bus { number } => "bus-${omt_bus_letter(number)}",
+    }
+}
+
+/// The name receivers see after the machine's, unless the operator gave one.
+pub fn OmtSource.title(s: OmtSource) -> str {
+    match s {
+        .Program => "Program",
+        .Output { id } => "Output ${id}",
+        .Input { id } => "Input ${id}",
+        .Guest { id } => "Guest ${id} Return",
+        .Master => "Master",
+        .Bus { number } => "Bus ${omt_bus_letter(number)}",
+    }
+}
+
+pub fn OmtSource.sound_only(s: OmtSource) -> bool { s is .Master || s is .Bus { .. } }
+
+priv fn omt_bus_letter(number: u64) -> str {
+    let letters = "ABCDEFG"
+    if number == 0 || number > 7 { return "?" }
+    letters[number - 1..number].clone()
+}
+
+/// None for a word that names no source.
+priv fn omt_source_word(text: str) -> Option<OmtSource> {
+    if text == "program" { return .Some(.Program) }
+    if text == "master" { return .Some(.Master) }
+    if text.starts_with("bus-") {
+        for n in 1..=7 { if text[4..] == omt_bus_letter(n) { return .Some(.Bus { number: n }) } }
+        return .None
+    }
+    let input = text.starts_with("input-")
+    let guest = text.starts_with("guest-")
+    let digits = if input || guest { text[6..].clone() } else { text.clone() }
+    let id = osc_number(digits) ?? 0
+    if id == 0 || id > std.u32.MAX.to_u64() { return .None }
+    .Some(if input { .Input { id } } else if guest { .Guest { id } } else { .Output { id } })
+}
+
+priv fn omt_source_route(source: OmtSource, project: freemix.model.Project) -> PictureRoute fails { MediaError } {
+    match source {
+        .Output { id } => picture_route(project, .Some(id))?,
+        .Input { id } => .Bus(.Input(freemix.types.InputId { value: id })),
+        _ => .Bus(.Program),
+    }
+}
+
+// ---------------------------------------------------------------- lifetime
+
+/// The guest's row in the lobby, while their connection lasts.
+priv fn omt_guest_view(live: MediaState, guest: u64) -> Option<freemix.guest.LobbyMedia> {
+    let .Some(g) = live.guests else { return .None }
+    for view in g.pictures.views {
+        if view.guest.value == guest && talk_path(g.talk, guest, view.generation).is_some() { return .Some(view) }
+    }
+    .None
+}
+
+/// The guest's connection, and the terms of the picture and sound they get.
+@derive(Copy, Eq)
+priv struct OmtTerm { generation: u64 = 0, video: u64 = 0, audio: u64 = 0 }
+
+priv fn omt_follow_guest(mut send: OmtSend, view: Option<freemix.guest.LobbyMedia>) needs { OmtPeers } {
+    let now = OmtTerm {}
+    if view is .Some(v) { now = OmtTerm { generation: v.generation, video: v.return_video_term, audio: v.return_audio_term } }
+    if now != send.term {
+        // Another connection takes the receivers with it. Another choice of
+        // the producer only takes what is still queued.
+        OmtPeers.renew(send.output, now.generation != send.term.generation)
+        send.term = now
+    }
+    send.dark = true
+    let .Some(v) = view else {
+        send.fault = .Some("no_guest")
+        return
+    }
+    if guest_bus(v.return_video) is .Some(bus) {
+        send.route = .Bus(bus)
+        send.dark = false
+    }
+}
+
+/// Ends sources whose input is closed or replaced. Call it for every change
+/// to the inputs, before the new source can deliver, and before sending.
+priv fn omt_retire_sources(mut desk: OmtDesk, show: freemix.engine.ShowState) needs { OmtPeers } {
+    for send in mut desk.sends {
+        if send.retired { continue }
+        let .Input { id } = omt_source(send.output) else { continue }
+        if show.input_index(freemix.types.InputId { value: id }) is .Some(i) && !show.inputs[i].lifecycle.closed &&
+            show.inputs[i].generation == send.owner { continue }
+        OmtPeers.retire(send.output)
+        send.retired = true
+        send.sound = []
+    }
+}
+
+// ---------------------------------------------------------------- sound
+
+/// Keeps the dry blocks of published inputs until the mix is done. Only what
+/// a receiver has asked for is copied.
+priv fn omt_note_sound(mut desk: OmtDesk, blocks: [freemix.live_audio.SourceBlock]) needs { OmtPeers } {
+    for send in mut desk.sends {
+        let .Input { id } = omt_source(send.output) else { continue }
+        send.sound.clear()
+        send.channels = 0
+        if send.retired || !OmtPeers.wanted(send.output).1 { continue }
+        for block in blocks {
+            if block.input.value != id || block.channels == 0 { continue }
+            send.channels = block.channels
+            for v in block.samples { send.sound.push(v) }
+            break
+        }
+    }
+}
+
+priv fn omt_play(mut send: OmtSend, samples: [f32], channels: u64, pts_ns: i64) needs { OmtPeers } {
+    if !samples.is_empty() && !OmtPeers.play_as(send.output, samples, channels, pts_ns) { send.fault = .Some("sound_refused") }
+}
+
+/// Sends `frames` of one source's sound. A source without any now sends
+/// silence, which costs a header and keeps the receivers' clocks running.
+priv fn omt_source_sound(mut send: OmtSend, live: MediaState, frames: u64, pts_ns: i64) needs { OmtPeers } {
+    if !OmtPeers.wanted(send.output).1 { return }
+    match omt_source(send.output) {
+        .Input { .. } => if send.channels > 0 && send.sound.len() == frames * send.channels {
+            let sound = std.mem.take(mut send.sound)
+            omt_play(mut send, sound, send.channels, pts_ns)
+            send.sound = move sound
+            return
+        },
+        .Guest { id } => if live.guests is .Some(g) {
+            if g.talk.lines.block(id, send.term.generation) is .Some(block) && block.len() == frames * 2 {
+                omt_play(mut send, block, 2, pts_ns)
+                return
+            }
+        },
+        .Master => if live.audio is .Some(mixer) {
+            omt_play(mut send, mixer.master(), 2, pts_ns)
+            return
+        },
+        .Bus { number } => if live.audio is .Some(mixer) && mixer.aux(number) is .Some(block) {
+            omt_play(mut send, block, 2, pts_ns)
+            return
+        },
+        _ => return,
+    }
+    omt_play(mut send, Vec.filled(frames * 2, 0.0f32), 2, pts_ns)
+}
+
+// ---------------------------------------------------------------- pictures
+
+pub fn OmtOutputMode.deep(m: OmtOutputMode) -> bool { m is .Deep || m is .DeepAlpha || m is .VmxDeep || m is .VmxDeepAlpha }
+pub fn OmtOutputMode.alpha(m: OmtOutputMode) -> bool { m is .Alpha || m is .DeepAlpha || m is .VmxAlpha || m is .VmxDeepAlpha }
+pub fn OmtOutputMode.vmx(m: OmtOutputMode) -> bool { m is .Vmx || m is .VmxAlpha || m is .VmxDeep || m is .VmxDeepAlpha }
+
+/// Whether this output takes pictures of `route` and somebody wants them.
+priv fn omt_takes(send: OmtSend, route: PictureRoute) -> bool needs { OmtPeers } {
+    send.route == route && send.mode != .Audio && !send.dark && !send.done && !send.retired && OmtPeers.wanted(send.output).0
+}
+
+/// With the linear renderer on, 16-bit outputs get their own drawing, which is
+/// never rounded to 8 bits. Without it they share the 8-bit one. So do routes
+/// that renderer cannot draw.
+priv fn omt_send_deep(mut desk: OmtDesk, mut live: MediaState, show: freemix.engine.ShowState, p: freemix.model.Project, mut turn: OmtTurn)
+    needs { OmtPeers } {
+    if !live.video.linear.enabled { return }
+    let routes: Vec<PictureRoute> = []
+    for send in desk.sends { if send.mode.deep() && omt_takes(send, send.route) && !routes.contains(send.route) { routes.push(send.route) } }
+    let dims = p.settings.video.dims
+    let options = freemix.live_video.FloatOptions { pixel: .Rgba32F, map_hdr_sources: true }
+    for route in routes {
+        let drawn: Option<freemix.types.RawVideo> = match route {
+            .Bus(bus) => try freemix.live_video.render_float(mut live.video, show, p, live.frames, bus, dims.width, dims.height, options),
+            .Output(id) => {
+                let i = output_cache(mut live.output_caches, id)
+                live.video.swap_rasters(mut live.output_caches[i].rasters)
+                let made: Option<freemix.types.RawVideo> =
+                    try freemix.live_video.render_output_float(mut live.video, show, p, live.frames, id, dims.width, dims.height, options)
+                live.video.swap_rasters(mut live.output_caches[i].rasters)
+                move made
+            }
+            .Wall(_) => .None,
+        }
+        let .Some(frame) = drawn else { continue }
+        frame.pts_ns = turn.pts_ns
+        for send in mut desk.sends {
+            if !send.mode.deep() || !omt_takes(send, route) { continue }
+            if !OmtPeers.show(send.output, frame) { send.fault = .Some("picture_refused") }
+            send.done = true
+        }
+    }
+    turn.routes.retain { r => desk.sends.any { s => omt_takes(s, r) } }
+}

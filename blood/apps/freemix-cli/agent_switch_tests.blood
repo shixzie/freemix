@@ -34,7 +34,9 @@ test "agent switch: each method has a plan of the advertised kind and a valid wi
         ("media.transport", r#"{"input":"3","action":"pause"}"#), ("media.seek", r#"{"input":"1","frame":12}"#),
         ("media.configure", r#"{"input":"2","speed":10000,"end":"hold"}"#),
         ("playlist.run", r#"{"action":"start"}"#), ("playlist.jump", r#"{"entry":"9"}"#),
+        ("playlist.setTimes", r#"{"starts":["20:00,Europe/Madrid,wait","2028-02-29T12:00,UTC,entry=9"]}"#),
         ("recorders.set", r#"{"slot":2,"active":false}"#), ("streams.set", r#"{"target":"5","active":true}"#),
+        ("outputs.group", r#"{"action":"stop","outputs":["stream:5","recorder:2"]}"#),
         ("history.undo", r#"{"edit":"1"}"#), ("history.redo", r#"{"edit":"3"}"#),
     ]
     let specs = asw_specs()

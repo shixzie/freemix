@@ -1,0 +1,100 @@
+namespace freemix.network
+
+// What can be known of a received SRT stream (IN-017). FFmpeg's libsrt
+// protocol never asks the library for its statistics, so round trip time, lost
+// and retransmitted packets and the socket's buffers cannot be had from it.
+// Two things can: how much compressed media came out of the socket, and how
+// many media packets were still damaged after SRT had done its repairs.
+
+/// FFmpeg options that write both to the child's standard error.
+pub fn srt_receive_stats_args() -> Vec<str> {
+    ["-loglevel", "repeat+level+warning", "-progress", "pipe:2", "-stats_period", "0.5", "-y"]
+}
+
+/// An unwanted first output, because FFmpeg counts only that one's bytes. It
+/// copies one stream without a container, so no odd timestamp can end it.
+pub fn srt_receive_count_args(video: bool) -> Vec<str> {
+    ["-map", if video { "0:V:0" } else { "0:a:0" }, "-c", "copy", "-f", "data", "/dev/null"]
+}
+
+priv const SRT_STATS_LINE: u64 = 512
+
+/// Totals over all connections of one input.
+@derive(Eq, Show)
+pub struct SrtReceiveStats {
+    /// Compressed bytes of the picture, or of the sound if only that is taken.
+    pub media_bytes: u64 = 0
+    /// Media packets with a hole in them: loss that SRT did not repair in time.
+    pub damaged: u64 = 0
+    pub bitrate_kbps: u32 = 0
+    priv line: Vec<u8> = []
+    /// How much of this connection's log and media was counted.
+    priv log_read: u64 = 0
+    priv run_bytes: u64 = 0
+    priv sampled_ms: Option<u64> = .None
+    priv sampled_bytes: u64 = 0
+}
+
+pub fn SrtReceiveStats.new() -> SrtReceiveStats { SrtReceiveStats {} }
+
+/// A new child starts its own log and its own count.
+pub fn SrtReceiveStats.restart(mut s: SrtReceiveStats) {
+    s.line = []
+    s.log_read = 0
+    s.run_bytes = 0
+    s.sampled_ms = .None
+    s.bitrate_kbps = 0
+}
+
+priv fn SrtReceiveStats.take_line(mut s: SrtReceiveStats) {
+    let text = std.text.from_utf8_lossy(s.line.view_of())
+    s.line.clear()
+    if text.starts_with("total_size=") {
+        // `N/A` until something was written.
+        let total = std.num.parse_u64(std.text.trim(text[11..])) ?? { return }
+        if total > s.run_bytes {
+            s.media_bytes = s.media_bytes.saturating_add(total - s.run_bytes)
+            s.run_bytes = total
+        }
+        return
+    }
+    // The demuxers below say the same in other words; count one of them.
+    if text.contains("[warning] corrupt input packet in stream") { s.damaged = s.damaged.saturating_add(1) }
+}
+
+/// `tail` is the end of the child's standard error and `dropped` how much of
+/// it was already thrown away.
+pub fn SrtReceiveStats.read(mut s: SrtReceiveStats, tail: [u8], dropped: u64) {
+    if s.log_read < dropped { s.line.clear() }
+    let start = std.num.min<u64>(s.log_read.saturating_sub(dropped), tail.len())
+    for b in tail[start..] {
+        if b == '\n' { s.take_line() } else if s.line.len() < SRT_STATS_LINE { s.line.push(b) }
+    }
+    s.log_read = dropped + tail.len()
+}
+
+pub fn SrtReceiveStats.unread(s: SrtReceiveStats, total: u64) -> bool { s.log_read != total }
+
+/// Averages the bit rate over a second or more.
+pub fn SrtReceiveStats.sample(mut s: SrtReceiveStats, now_ms: u64) {
+    let .Some(from) = s.sampled_ms else {
+        s.sampled_ms = .Some(now_ms)
+        s.sampled_bytes = s.media_bytes
+        return
+    }
+    let elapsed = now_ms.saturating_sub(from)
+    if elapsed < 1_000 { return }
+    s.bitrate_kbps = std.num.min<u64>((s.media_bytes - s.sampled_bytes).saturating_mul(8) / elapsed, 0xffff_ffff).to_u32()
+    s.sampled_ms = .Some(now_ms)
+    s.sampled_bytes = s.media_bytes
+}
+
+/// The log without its warnings and progress, which say nothing of why a
+/// connection ended.
+pub fn srt_error_text(log: str) -> str {
+    let out = "".clone()
+    for line in std.text.split(log, "\n") {
+        if !line.contains("[warning]") { out.push("${line}\n") }
+    }
+    out
+}

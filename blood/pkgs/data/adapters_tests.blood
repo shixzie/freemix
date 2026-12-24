@@ -1,0 +1,389 @@
+namespace freemix.data
+
+priv fn cells(t: DataTable, row: u64) -> Vec<DataValue> { if row < t.rows.len() { t.rows[row].clone() } else { [] } }
+
+priv fn texts(list: [str]) -> Vec<DataValue> {
+    let out: Vec<DataValue> = []
+    for s in list { out.push(.String(s.clone())) }
+    out
+}
+
+// ---------------------------------------------------------------- spreadsheets
+
+test "data adapters: an openpyxl workbook reads with dates, times, booleans and entities" {
+    let book = golden(GOLD_OPENPYXL)
+    let t = parse_xlsx(book)?
+    assert t.headers == ["Team", "Points", "Live", "Kickoff", "Clock", "Rate"]
+    assert cells(t, 0) == texts(["Águilas", "12", "TRUE", "2026-03-05T19:30:00", "00:12:34", "0.125"])
+    assert cells(t, 1) == texts(["Reds & Co", "7", "FALSE", "2026-03-06", "", "1.5"])
+    assert t.rows.len() == 2
+    assert cells(parse_xlsx_at(book, 1)?, 0) == texts(["second sheet"])
+    assert cells(parse_xlsx_sheet(book, "Notes")?, 0) == texts(["second sheet"])
+    assert (try parse_xlsx_at(book, 2)).is_err()
+}
+
+test "data adapters: a workbook with the 1904 epoch gives the same dates" {
+    let t = parse_xlsx(golden(GOLD_OPENPYXL1904))?
+    assert t.rows[0][3] == .String("2026-03-05T19:30:00")
+    assert t.rows[1][3] == .String("2026-03-06")
+}
+
+test "data adapters: a LibreOffice sheet with its endless blank cells reads" {
+    let book = golden(GOLD_LIBREOFFICE_ODS)
+    let t = parse_ods(book)?
+    assert t.headers == ["Team", "Points", "Live", "Kickoff", "Clock", "Rate"]
+    assert t.rows.len() == 2
+    assert cells(t, 0)[0] == .String("Águilas") && cells(t, 0)[1] == .String("12") && cells(t, 0)[2] == .String("TRUE")
+    assert cells(t, 0)[3] == .String("2026-03-05T19:30:00")
+    assert cells(parse_ods_at(book, 1)?, 0) == texts(["second sheet"])
+}
+
+test "data adapters: serial numbers and formats follow the rules of Excel" {
+    for (serial, old, want) in [("1", false, "1900-01-01"), ("59", false, "1900-02-28"), ("60", false, "1900-02-29"), ("61", false, "1900-03-01"),
+        ("0.5", false, "12:00:00"), ("45293", false, "2024-01-02"), ("45292.999999", false, "2024-01-02"), ("1.1574074074074073E-5", false, "00:00:01"),
+        ("0", true, "1904-01-01"), ("43831", true, "2024-01-02")] {
+        assert excel_serial_to_iso(serial, old) == .Some(want.clone())
+    }
+    for serial in ["-1", "", "x", "1e300", "NaN"] { assert excel_serial_to_iso(serial, false).is_none() }
+    for code in ["yyyy-mm-dd", "[h]:mm:ss", "[$-409]d mmm", "h:mm AM/PM", "\"on \"dd"] { assert format_is_date(code) }
+    for code in ["General", "0.00", "[Red]0.00", "0 \"days\"", "#,##0_);(#,##0)", "0.00E+00", "\\d0", "0;dd"] { assert !format_is_date(code) }
+}
+
+priv fn one_sheet(sheet: str) -> Vec<u8> {
+    make_zip([
+        zip_text("xl/workbook.xml", "<workbook><sheets><sheet name=\"S\" r:id=\"r\"/></sheets></workbook>")
+        zip_text("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"r\" Target=\"worksheets/s.xml\"/></Relationships>")
+        zip_text("xl/sharedStrings.xml", "<sst><si><r><t>To</t></r><r><t>kyo</t></r><rPh sb=\"0\" eb=\"1\"><t>READING</t></rPh></si></sst>")
+        zip_text("xl/worksheets/s.xml", sheet)
+    ])
+}
+
+test "data adapters: rich text keeps its runs and leaves out the reading aid" {
+    let t = parse_xlsx(one_sheet("<worksheet><sheetData><row><c t=\"inlineStr\"><is><t>City</t></is></c></row><row><c t=\"s\"><v>0</v></c></row></sheetData></worksheet>"))?
+    assert t.rows[0][0] == .String("Tokyo")
+}
+
+test "data adapters: cell references cannot make the reader reserve memory" {
+    for bad in ["<row r=\"0\"><c r=\"A0\"><v>1</v></c></row>", "<row r=\"4000000000\"><c r=\"A1\"><v>1</v></c></row>", "<row r=\"1\"><c r=\"XFD1\"><v>1</v></c></row>",
+        "<row r=\"1\"><c r=\"ZZZZZZZZZZZZZZZZZZZZ1\"><v>1</v></c></row>"] {
+        assert (try parse_xlsx(one_sheet("<worksheet><sheetData>${bad}</sheetData></worksheet>"))).is_err()
+    }
+    // Styled blanks out there are normal.
+    let t = parse_xlsx(one_sheet("<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"XFD1\" s=\"0\"/></row><row r=\"1048576\"><c r=\"A1048576\" s=\"0\"/></row></sheetData></worksheet>"))?
+    assert t.headers == ["1"] && t.rows.is_empty()
+}
+
+test "data adapters: zip bombs are refused before they inflate" {
+    let zeros: Vec<u8> = []
+    for _ in 0..3_000_000 { zeros.push(32) }
+    let bomb = make_zip([ZipTestEntry { name: "xl/workbook.xml", data: zeros.clone(), deflated: true }])
+    assert (try open_zip(bomb)) == .Err(ZipError.InflatesTooMuch { limit: MAX_ZIP_INFLATED_BYTES })
+    // The same package claiming to be small: the directory lies about the size.
+    let liar = bomb.clone()
+    let at: u64 = 0
+    for i in 0..liar.len() - 4 { if std.bytes.load_u32_le(liar.view_of(), i) == ZIP_CENTRAL_SIGNATURE { at = i } }
+    liar[at + 24] = 100
+    liar[at + 25] = 0
+    liar[at + 26] = 0
+    let archive = open_zip(liar)?
+    assert (try archive.read_entry("xl/workbook.xml", 1_000_000)) == .Err(ZipError.InflateFailed { entry: "xl/workbook.xml" })
+    let many: Vec<ZipTestEntry> = []
+    for i in 0..MAX_ZIP_ENTRIES + 1 { many.push(zip_text("f${i}", "")) }
+    assert (try open_zip(make_zip(many))) == .Err(ZipError.TooManyEntries { limit: MAX_ZIP_ENTRIES })
+}
+
+test "data adapters: every cut and many flipped bytes of a real workbook are survived" {
+    let book = golden(GOLD_OPENPYXL)
+    for cut in 0..book.len() { if cut % 41 == 0 { assert (try parse_xlsx(book[0..cut].to_vec())).is_err() } }
+    let at: u64 = 3
+    while at < book.len() {
+        let hurt = book.clone()
+        hurt[at] = hurt[at] ^ 0x55
+        let _ = try parse_xlsx(hurt)
+        at += 37
+    }
+}
+
+// ---------------------------------------------------------------- SQLite
+
+priv fn players(limit: u64) -> SqliteQuery { SqliteQuery { table: "players", limit } }
+
+test "data adapters: a real sqlite file reads in both encodings, over overflow pages and interior pages" {
+    for image in [golden(GOLD_SQLITE_UTF_8), golden(GOLD_SQLITE_UTF_16LE)] {
+        let t = parse_sqlite(image, players(1_000))?
+        assert t.headers == ["id", "name", "goals, total", "rate", "bio", "photo", "team"]
+        assert t.rows.len() == 63
+        assert t.rows[0][0] == .Integer(1) && t.rows[0][1] == .String("Ana Peña") && t.rows[0][2] == .Integer(3)
+        // A whole number in a REAL column, and a column added later.
+        assert t.rows[0][3] == .Float(1.0) && t.rows[0][5] is .Null && t.rows[0][6] == .String("home")
+        let .String(bio) = t.rows[0][4] else { assert false; return }
+        assert bio.len() == 1_516 && bio.contains("end-of-overflow") && bio.ends_with("yZ")
+        assert t.rows[1][2] == .Integer(-129) && t.rows[1][4] is .Null && t.rows[1][6] == .String("away")
+        assert t.rows[2][0] == .Integer(10) && t.rows[61][1] == .String("Player 69") && t.rows[61][2] == .Integer(69_000)
+        assert t.rows[62][0] == .Integer(9_000_000_000) && t.rows[62][1] == .String("Zoë 🏆") && t.rows[62][2] == .Integer(9_007_199_254_740_993)
+    }
+}
+
+test "data adapters: sqlite takes a column list, one filter and a row limit" {
+    let image = golden(GOLD_SQLITE_UTF_8)
+    let q = players(5)
+    q.columns = ["NAME", "id"]
+    let t = parse_sqlite(image, q)?
+    assert t.headers == ["name", "id"] && t.rows.len() == 5
+    q.filter = .Some(SqliteFilter { column: "id", equals: "42" })
+    assert parse_sqlite(image, q)?.rows == [[DataValue.String("Player 42"), DataValue.Integer(42)]]
+    q.filter = .Some(SqliteFilter { column: "team", equals: "away" })
+    assert parse_sqlite(image, q)?.rows == [[DataValue.String("Bruno"), DataValue.Integer(2)]]
+    q.columns = ["nope"]
+    assert (try parse_sqlite(image, q)) == .Err(SqliteError.NoColumn)
+    assert (try parse_sqlite(image, SqliteQuery { table: "nope" })) == .Err(SqliteError.NoTable)
+    assert (try parse_sqlite(image, SqliteQuery { table: "v" })) == .Err(SqliteError.Unsupported)
+    assert (try parse_sqlite(image, SqliteQuery { table: "norow" })) == .Err(SqliteError.Unsupported)
+    assert (try parse_sqlite(b"hello".to_vec(), players(1))) == .Err(SqliteError.NotADatabase)
+}
+
+test "data adapters: a write-ahead log shows committed changes only" {
+    let main = golden(GOLD_WALDB)
+    let log = golden(GOLD_WAL)
+    let q = SqliteQuery { table: "score" }
+    let count = (log.len() - 32) / 536
+    assert count == 2
+    assert parse_sqlite(main, q)?.rows == [[DataValue.Integer(1), DataValue.Integer(0)]]
+    // One frame for each transaction: both, the first alone, a torn second.
+    assert parse_sqlite(sqlite_with_wal(main, log)?, q)?.rows == [[DataValue.Integer(2), DataValue.Integer(1)], [DataValue.Integer(9), DataValue.Integer(9)]]
+    for cut in [568u64, 1_103] {
+        assert parse_sqlite(sqlite_with_wal(main, log[0..cut].to_vec())?, q)?.rows == [[DataValue.Integer(2), DataValue.Integer(0)]]
+    }
+    let torn = log.clone()
+    torn[log.len() - 3] = torn[log.len() - 3] ^ 1
+    assert parse_sqlite(sqlite_with_wal(main, torn)?, q)?.rows == [[DataValue.Integer(2), DataValue.Integer(0)]]
+    assert sqlite_with_wal(main, log[0..20].to_vec())? == main
+    assert (try sqlite_with_wal(main, main)) == .Err(SqliteError.BadLog)
+}
+
+test "data adapters: a damaged sqlite file ends in an answer, never a loop" {
+    let image = golden(GOLD_SQLITE_UTF_8)
+    for cut in 0..image.len() { if cut % 97 == 0 { assert (try parse_sqlite(image[0..cut].to_vec(), players(1_000))).is_err() } }
+    for step in [29u64, 31, 37] {
+        let at: u64 = step
+        while at < image.len() {
+            for value in [0u8, 1, 2, 255] {
+                let hurt = image.clone()
+                hurt[at] = value
+                let _ = try parse_sqlite(hurt, players(1_000))
+            }
+            at += step * 3
+        }
+    }
+}
+
+test "data adapters: create table text gives names, defaults and row ids" {
+    let list = sqlite_columns("CREATE TABLE \"a \"\"b\" ( -- note, here\n [x y] INTEGER PRIMARY KEY, 'q' DOUBLE DEFAULT -1.5, `n` VARCHAR(10, 2) DEFAULT 'it''s', g INT AS (1+2), s INT GENERATED ALWAYS AS (3) STORED, CHECK (x > 1), FOREIGN KEY(q) REFERENCES z(y))")?
+    assert list.len() == 5
+    assert list[0].name == "x y" && list[0].row_id && !list[1].row_id
+    assert list[1].name == "q" && list[1].real && list[1].missing == .Float(-1.5)
+    assert list[2].name == "n" && !list[2].real && list[2].missing == .String("it's")
+    assert list[3].computed && !list[4].computed
+    let keyed = sqlite_columns("CREATE TABLE t(id INTEGER, v TEXT, PRIMARY KEY(id))")?
+    assert keyed.len() == 2 && keyed[0].row_id && !keyed[1].row_id
+    let plain = sqlite_columns("CREATE TABLE t(id INT PRIMARY KEY, v)")?
+    assert !plain[0].row_id
+    assert (try sqlite_columns("CREATE TABLE t(id TEXT PRIMARY KEY) WITHOUT ROWID")).is_err()
+    assert (try sqlite_columns("CREATE TABLE t('id")).is_err()
+}
+
+// ---------------------------------------------------------------- PostgreSQL
+
+priv const PG_NONCE: str = "fyko+d2lbbFgONRv9qkxdawL"
+
+priv fn pg_query() -> PgQuery {
+    PgQuery { user: "feed", database: "show", password: "pencil-Pw 1", statement: "SELECT id FROM game", timeout_ms: 2_000, max_rows: 100, max_bytes: 65_536 }
+}
+
+/// Plays recorded server messages, a few bytes at a time.
+priv fn pg_play(mut s: PgSession, flight: Vec<u8>) fails { PgError } {
+    let at: u64 = 0
+    while at < flight.len() {
+        let end = if at + 7 < flight.len() { at + 7 } else { flight.len() }
+        s.feed(flight[at..end])?
+        at = end
+    }
+}
+
+priv fn has_text(bytes: Vec<u8>, text: str) -> bool {
+    let needle = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i + needle.len() <= bytes.len() {
+        if bytes[i..i + needle.len()] == needle.view_of() { return true }
+        i += 1
+    }
+    false
+}
+
+test "data adapters: a recorded PostgreSQL 17 session logs in with SCRAM and types its rows" {
+    let s = PgSession.new(pg_query(), false, PG_NONCE)
+    let hello = s.take()
+    assert std.bytes.load_u32_be(hello.view_of(), 0).to_u64() == hello.len() && has_text(hello, "feed\0database\0show")
+    pg_play(mut s, golden(GOLD_PG_OK_0))?
+    assert has_text(s.take(), "SCRAM-SHA-256\0\0\0\0\x20n,,n=,r=${PG_NONCE}")
+    pg_play(mut s, golden(GOLD_PG_OK_1))?
+    let proof = s.take()
+    assert has_text(proof, "c=biws,r=${PG_NONCE}") && !has_text(proof, "pencil")
+    // The server's signature in this flight is only right for the right password.
+    pg_play(mut s, golden(GOLD_PG_OK_2))?
+    assert has_text(s.take(), "SET statement_timeout = 2000; SET default_transaction_read_only = on")
+    assert s.table()? is .None
+    pg_play(mut s, golden(GOLD_PG_OK_3))?
+    assert has_text(s.take(), "SELECT id FROM game")
+    pg_play(mut s, golden(GOLD_PG_OK_4))?
+    let t = s.table()?.get()?
+    assert t.headers == ["id", "home", "score", "ratio", "price", "live", "note", "at", "gap"]
+    assert t.rows.len() == 2
+    assert t.rows[0] == [DataValue.Integer(1), DataValue.String("Águilas"), DataValue.Integer(12), DataValue.Float(0.5), DataValue.Decimal(DataDecimal.parse("10.5")?),
+        DataValue.Bool(true), DataValue.Null, DataValue.String("2026-03-05 19:30:00+00"), DataValue.Null]
+    assert t.rows[1][6] == .String("")
+    assert s.take()[0] == 'X'
+}
+
+test "data adapters: a PostgreSQL server that cannot prove the password is refused" {
+    let q = pg_query()
+    q.password = "another"
+    let s = PgSession.new(q, false, PG_NONCE)
+    pg_play(mut s, golden(GOLD_PG_OK_0))?
+    pg_play(mut s, golden(GOLD_PG_OK_1))?
+    assert (try pg_play(mut s, golden(GOLD_PG_OK_2))) is .Err(.LoginRefused)
+    // Skipping the proof altogether does not help it.
+    let t = PgSession.new(pg_query(), false, PG_NONCE)
+    pg_play(mut t, golden(GOLD_PG_OK_0))?
+    pg_play(mut t, golden(GOLD_PG_OK_1))?
+    assert (try t.feed(b"R\0\0\0\x08\0\0\0\0")) is .Err(.Protocol)
+    // Nor does a nonce that is not ours.
+    let u = PgSession.new(pg_query(), false, "somebody-elses-number")
+    pg_play(mut u, golden(GOLD_PG_OK_0))?
+    assert (try pg_play(mut u, golden(GOLD_PG_OK_1))) is .Err(.Protocol)
+}
+
+test "data adapters: PostgreSQL errors keep their state and drop their text" {
+    let s = PgSession.new(pg_query(), false, PG_NONCE)
+    pg_play(mut s, golden(GOLD_PG_OK_0))?
+    pg_play(mut s, golden(GOLD_PG_BAD_1))?
+    assert (try pg_play(mut s, golden(GOLD_PG_BAD_2))) is .Err(.LoginRefused)
+    let slow = PgSession.new(pg_query(), false, PG_NONCE)
+    for flight in [GOLD_PG_OK_0, GOLD_PG_SLOW_1, GOLD_PG_SLOW_2, GOLD_PG_SLOW_3] { pg_play(mut slow, golden(flight))? }
+    let end = try pg_play(mut slow, golden(GOLD_PG_SLOW_4))
+    let .Err(.Server { state }) = end else { assert false; return }
+    assert ProviderFault.Database { state }.code() == "sql_57014"
+}
+
+test "data adapters: a PostgreSQL password leaves only over TLS, and never as MD5" {
+    let ask = b"R\0\0\0\x08\0\0\0\x03"
+    let open = PgSession.new(pg_query(), false, PG_NONCE)
+    let _ = open.take()
+    assert (try open.feed(ask)) is .Err(.LoginUnsafe)
+    assert open.take().is_empty()
+    let sealed = PgSession.new(pg_query(), true, PG_NONCE)
+    let _ = sealed.take()
+    sealed.feed(ask)?
+    assert has_text(sealed.take(), "pencil-Pw 1\0")
+    sealed.feed(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")?
+    assert has_text(sealed.take(), "SET statement_timeout")
+    let md5 = PgSession.new(pg_query(), true, PG_NONCE)
+    assert (try md5.feed(b"R\0\0\0\x0c\0\0\0\x05salt")) is .Err(.LoginUnsafe)
+}
+
+test "data adapters: PostgreSQL answers are bounded in rows, bytes and message size" {
+    let q = pg_query()
+    q.max_rows = 1
+    let one = PgSession.new(q, false, PG_NONCE)
+    for flight in [GOLD_PG_OK_0, GOLD_PG_OK_1, GOLD_PG_OK_2, GOLD_PG_OK_3] { pg_play(mut one, golden(flight))? }
+    assert (try pg_play(mut one, golden(GOLD_PG_OK_4))) is .Err(.TooManyRows)
+    let chatty = PgSession.new(pg_query(), false, PG_NONCE)
+    let sent: u64 = 0
+    while (try chatty.feed(b"N\0\0\0\x08abcd")).is_ok() { sent += 9 }
+    assert sent > 131_000 && sent <= 131_072
+    let huge = PgSession.new(pg_query(), false, PG_NONCE)
+    assert (try huge.feed(b"R\x7f\xff\xff\xff")) is .Err(.TooLarge)
+    let tiny = PgSession.new(pg_query(), false, PG_NONCE)
+    assert (try tiny.feed(b"R\0\0\0\x02")) is .Err(.Protocol)
+    // Flipped bytes anywhere end the session or change a value, never more.
+    let rows = golden(GOLD_PG_OK_4)
+    for at in 0..rows.len() {
+        let s = PgSession.new(pg_query(), false, PG_NONCE)
+        for flight in [GOLD_PG_OK_0, GOLD_PG_OK_1, GOLD_PG_OK_2, GOLD_PG_OK_3] { if at % 23 == 0 { pg_play(mut s, golden(flight))? } }
+        let hurt = rows.clone()
+        hurt[at] = hurt[at] ^ 0x81
+        if at % 23 == 0 { let _ = try pg_play(mut s, hurt) }
+    }
+}
+
+test "data adapters: only one SELECT may be granted" {
+    for good in ["SELECT 1", "  select * from game where id = 1", "SELECT(1)"] { assert pg_statement_problem(good).is_none() }
+    for bad in ["", "DELETE FROM game", "SELECT 1; DROP TABLE game", "WITH x AS (DELETE FROM g) SELECT 1", "SELECTION", "select"] {
+        assert pg_statement_problem(bad).is_some()
+    }
+}
+
+// ---------------------------------------------------------------- streams
+
+test "data adapters: lines split across reads, and long or broken ones are dropped whole" {
+    let l = StreamLines {}
+    assert l.push(b"one\r\ntw").len() == 1
+    assert l.push(b"o\n\n\xff\xfe\nthree\n") == ["two", "three"]
+    assert l.dropped == 1
+    let long: Vec<u8> = []
+    for _ in 0..MAX_STREAM_LINE_BYTES + 100 { long.push('a') }
+    assert l.push(long.view_of()).is_empty()
+    assert l.push(b"tail of it\nnext\n") == ["next"]
+    assert l.dropped == 2
+}
+
+test "data adapters: a rolling table keeps the newest rows first and limits a flood" {
+    let r = StreamRows.new(3)
+    for i in 0..5 { r.add_json("{\"home\":${i},\"away\":0}", 1_000) }
+    let t = r.table()
+    assert t.headers == ["away", "home"] && t.rows.len() == 3
+    assert t.rows[0][1] == .Integer(4) && t.rows[2][1] == .Integer(2)
+    for bad in ["[1]", "7", "{", "{}", "{\"a\":"] { r.add_json(bad, 1_000) }
+    assert r.dropped == 5 && r.version == 5
+    for _ in 0..200 { r.add_line("spam", 1_500) }
+    assert r.version == MAX_STREAM_ROWS_PER_SECOND
+    r.add_line("later", 2_000)
+    assert r.version == MAX_STREAM_ROWS_PER_SECOND + 1
+}
+
+test "data adapters: irc lines parse with IRCv3 tags" {
+    let l = irc_line("@id=7;display-name=An\\sna\\:;flag :ana!a@h PRIVMSG #show :hello : there").get()?
+    assert l.nick == "ana" && l.command == "PRIVMSG" && l.params == ["#show", "hello : there"]
+    assert irc_tag(l, "display-name") == "An na;" && irc_tag(l, "flag") == "" && irc_tag(l, "id") == "7"
+    assert irc_line(":srv 001 me :Welcome").get()?.command == "001"
+    for bad in ["", "   ", "@only=tags", ":nick", "PRIV-MSG x"] { assert irc_line(bad).is_none() }
+}
+
+test "data adapters: an irc login joins, answers pings, rolls its table and obeys moderators" {
+    let c = IrcClient.new("freemix", ["#show"], .Some("oauth:x"), 10)
+    let hello = c.take()
+    assert hello.contains("PASS oauth:x") && hello.contains("NICK freemix")
+    c.line(":s 433 * freemix :taken", 0)?
+    assert c.take() == ["NICK freemix_"]
+    c.line(":s 001 freemix_ :hi", 0)?
+    assert c.take() == ["JOIN #show"]
+    c.line(":freemix_!x@y JOIN #show", 0)?
+    assert c.joined
+    c.line("PING :abc", 0)?
+    assert c.take() == ["PONG :abc"]
+    c.line("@display-name=Ana;id=m1 :ana!a@h PRIVMSG #Show :\x02hi\x02 \x0304,12red\x03 \u{202e}x", 0)?
+    c.line(":bob!b@h PRIVMSG #show :\x01ACTION waves\x01", 0)?
+    c.line(":bob!b@h PRIVMSG freemix_ :a secret", 0)?
+    c.line(":bob!b@h PRIVMSG #other :elsewhere", 0)?
+    let t = c.rows.table()
+    assert t.headers == ["channel", "name", "nick", "text"] && t.rows.len() == 2
+    assert t.rows[0][3] == .String("waves") && t.rows[1][3] == .String("hi red x") && t.rows[1][1] == .String("Ana")
+    c.line("@target-msg-id=m1 :tmi CLEARMSG #show :hi", 0)?
+    assert c.rows.table().rows.len() == 1
+    c.line(":tmi CLEARCHAT #show :bob", 0)?
+    assert c.rows.table().rows.is_empty()
+    assert (try c.line("ERROR :bye", 0)) is .Err(.Unreachable)
+    let flood: Result<(), ProviderFault> = try { for i in 0..20 { c.line("PING :${i}", 5_000)? }; Result.Ok(()) } catch { e => Result.Err(e) }
+    assert flood.is_err()
+    for bad in ["#a b", "#a\r\nQUIT", "", "#a,b"] { assert !irc_name_ok(bad) }
+}

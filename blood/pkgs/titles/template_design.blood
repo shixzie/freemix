@@ -33,6 +33,8 @@ pub struct DesignGroup {
     pub elements: Vec<ElementId> = []
     pub visible: bool = true
     pub opacity: u8 = 255
+    /// A window its elements show through, measured on the canvas.
+    @std.Json(omit_empty: true) pub mask: Option<ElementMask> = .None
 }
 
 pub fn DesignGroup.new(id: DesignGroupId, name: str, elements: Vec<ElementId>) -> DesignGroup {
@@ -74,6 +76,8 @@ pub enum DesignIssue {
     UnknownMember { group: DesignGroupId, element: ElementId }
     /// The element is listed twice, in one group or in two.
     SharedMember { element: ElementId }
+    /// The group's mask is unusable or names an element that is not there.
+    BadMask { group: DesignGroupId }
     /// A track without keys, or with two keys at one time.
     BadTrack { element: ElementId }
 }
@@ -132,6 +136,10 @@ priv fn check_groups(design: TitleDesign, mut issues: Vec<DesignIssue>) {
         if group.id.value == 0 { issues.push(.ZeroId { what: "group" }) }
         if !design_name_ok(group.name) { issues.push(.BadName { what: "group", id: group.id.value }) }
         if seen.contains(group.id) { issues.push(.DuplicateGroup { id: group.id }) }
+        if group.mask is .Some(mask) {
+            let known = if mask.matte() is .Some(id) { design.template.elements.any { e => e.id == id } } else { true }
+            if !known || !mask.drawable() { issues.push(.BadMask { group: group.id }) }
+        }
         seen.push(group.id)
         for element in group.elements {
             if members.contains(element) { issues.push(.SharedMember { element }) }
@@ -200,6 +208,9 @@ pub fn TitleDesign.issues(design: TitleDesign) -> Vec<DesignIssue> {
     for element in template.elements {
         if element.id.value == 0 { issues.push(.ZeroId { what: "element" }) }
         if !design_name_ok(element.name) { issues.push(.BadName { what: "element", id: element.id.value }) }
+        if element.masks.len() > MAX_ELEMENT_MASKS {
+            issues.push(.TooMany { what: "element masks", count: element.masks.len(), maximum: MAX_ELEMENT_MASKS })
+        }
         if element.kind is .ProductionClock { spec } && !design_name_ok(spec.clock) {
             issues.push(.BadName { what: "clock", id: element.id.value })
         }
@@ -215,6 +226,10 @@ pub fn TitleDesign.issues(design: TitleDesign) -> Vec<DesignIssue> {
         if !good { issues.push(.BadTrack { element: track.element }) }
     }
     check_groups(design, mut issues)
+    if issues.is_empty() && (design.groups.any { g => g.mask.is_some() }) {
+        // A group's mask may put one element's picture behind another's twice.
+        for error in validate_masks(folded(design).elements) { issues.push(.Template { error: error.clone() }) }
+    }
     if issues.is_empty() {
         let bytes = std.json.encode(design).len()
         if bytes > MAX_DESIGN_BYTES { issues.push(.TooLarge { bytes }) }
@@ -230,11 +245,15 @@ pub fn TitleDesign.check(design: TitleDesign) fails { DesignError } {
 /// Rounds to nearest, so 255 changes nothing.
 priv fn fade(a: u8, b: u8) -> u8 { ((a.to_u64() * b.to_u64() + 127) / 255).to_u8() }
 
-/// The template that plays: each element with its groups' visibility and
-/// opacity applied. Overlapping elements of a faded group show through each
+/// The template that plays: each element with its groups' visibility,
+/// opacity and masks applied. Overlapping elements of a faded group show through each
 /// other, because every one of them is faded on its own.
 pub fn TitleDesign.compile(design: TitleDesign) -> TitleTemplate fails { DesignError } {
     design.check()?
+    folded(design)
+}
+
+priv fn folded(design: TitleDesign) -> TitleTemplate {
     let out = design.template.clone()
     for element in mut out.elements {
         let at = design.group_of(element.id)
@@ -242,6 +261,7 @@ pub fn TitleDesign.compile(design: TitleDesign) -> TitleTemplate fails { DesignE
             let .Some(i) = design.group_index(id) else { break }
             element.visible = element.visible && design.groups[i].visible
             element.opacity = fade(element.opacity, design.groups[i].opacity)
+            if design.groups[i].mask is .Some(mask) && mask.worn_by(element) is .Some(worn) { element.masks.push(worn) }
             at = design.groups[i].parent
         }
     }
@@ -359,7 +379,12 @@ priv fn drop_members(mut design: TitleDesign, elements: Vec<ElementId>) {
 priv fn apply_title_edit(mut design: TitleDesign, edit: TitleEdit) fails { DesignError } {
     apply_edit(mut design.template, edit) catch { e => fail DesignError.Edit { error: e } }
     match edit {
-        .RemoveElement { id } => drop_members(mut design, [id]),
+        .RemoveElement { id } => {
+            drop_members(mut design, [id])
+            for group in mut design.groups {
+                if group.mask is .Some(mask) && mask.matte() == .Some(id) { group.mask = .None }
+            }
+        },
         .DuplicateElement { source, new_id } => {
             if design.group_of(source) is .Some(group) {
                 let i = group_at(design, group)?
@@ -386,6 +411,40 @@ priv fn remove_group(mut design: TitleDesign, id: DesignGroupId, with_contents: 
     }
 }
 
+/// Moves the shape of a group's mask along with the group.
+priv fn move_mask(mut group: DesignGroup, dx: i32, dy: i32) fails { DesignError } {
+    let .Some(mask) = group.mask.clone() else { return }
+    let .Shape { shape, bounds } = mask.source else { return }
+    let x = bounds.x.to_i64() + dx.to_i64()
+    let y = bounds.y.to_i64() + dy.to_i64()
+    let most = 2 * MAX_GEOMETRY_EXTENT
+    if x < -most || x > most || y < -most || y > most { fail DesignError.BadSize }
+    let at = Bounds.new(x.to_i32(), y.to_i32(), bounds.width, bounds.height)
+    group.mask = .Some(ElementMask { source: .Shape { shape: shape.clone(), bounds: at }, ..mask.clone() })
+}
+
+/// Stretches a mask's shape like the box it lies in. Rounded corners stay
+/// round and never outgrow the box.
+priv fn stretch_mask(mask: ElementMask, from: Bounds, to: Bounds) -> ElementMask fails { DesignError } {
+    let .Shape { shape, bounds } = mask.source else { return mask.clone() }
+    let x = bounds.x.to_i64()
+    let y = bounds.y.to_i64()
+    let left = stretch(x, from.x.to_i64(), from.width.to_i64(), to.x.to_i64(), to.width.to_i64())
+    let top = stretch(y, from.y.to_i64(), from.height.to_i64(), to.y.to_i64(), to.height.to_i64())
+    let right = stretch(x + bounds.width.to_i64(), from.x.to_i64(), from.width.to_i64(), to.x.to_i64(), to.width.to_i64())
+    let bottom = stretch(y + bounds.height.to_i64(), from.y.to_i64(), from.height.to_i64(), to.y.to_i64(), to.height.to_i64())
+    let w = std.num.max(right - left, 1)
+    let h = std.num.max(bottom - top, 1)
+    let most = 2 * MAX_GEOMETRY_EXTENT
+    if left < -most || left > most || top < -most || top > most || w > MAX_GEOMETRY_EXTENT || h > MAX_GEOMETRY_EXTENT {
+        fail DesignError.BadSize
+    }
+    let next: MaskShape = if shape is .Rectangle { radius_px } {
+        .Rectangle { radius_px: std.num.min(radius_px.to_i64(), std.num.min(w, h) / 2).to_u32() }
+    } else { shape.clone() }
+    ElementMask { source: .Shape { shape: next, bounds: Bounds.new(left.to_i32(), top.to_i32(), w.to_u32(), h.to_u32()) }, ..mask.clone() }
+}
+
 priv fn fit_group(mut design: TitleDesign, id: DesignGroupId, to: Bounds) fails { DesignError } {
     let _ = group_at(design, id)?
     let .Some(from) = design.group_bounds(id) else { fail DesignError.EmptyGroup { id } }
@@ -403,6 +462,16 @@ priv fn fit_group(mut design: TitleDesign, id: DesignGroupId, to: Bounds) fails 
         // A hairline stays one pixel wide.
         element.bounds = Bounds.new(left.to_i32(), top.to_i32(), std.num.max(right - left, 1).to_u32(),
             std.num.max(bottom - top, 1).to_u32())
+        let masks: Vec<ElementMask> = []
+        for mask in element.masks.clone() {
+            masks.push(stretch_mask(mask, Bounds.new(0, 0, b.width, b.height), Bounds.new(0, 0, element.bounds.width, element.bounds.height))?)
+        }
+        element.masks = masks
+    }
+    let family = group_family(design, id)
+    for group in mut design.groups {
+        if !family.contains(group.id) { continue }
+        if group.mask.clone() is .Some(mask) { group.mask = .Some(stretch_mask(mask, from, to)?) }
     }
 }
 
@@ -438,6 +507,8 @@ priv fn apply_design_edit(mut design: TitleDesign, edit: DesignEdit) fails { Des
                 element.bounds.x = x.to_i32()
                 element.bounds.y = y.to_i32()
             }
+            let family = group_family(design, id)
+            for group in mut design.groups { if family.contains(group.id) { move_mask(mut group, dx, dy)? } }
         },
         .FitGroup { id, bounds } => fit_group(mut design, id, bounds)?,
     }

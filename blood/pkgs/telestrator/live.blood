@@ -4,6 +4,10 @@ namespace freemix.telestrator
 // a `Board` and a layer of their own, so that an eraser, an undo or a clear
 // touches only that writer's marks. Marks stay when their writer leaves.
 //
+// Points are smoothed and thinned here, once, so that every page and the picture
+// show the same line. The result depends only on the points and not on how they
+// were cut into orders.
+//
 // Memory and time are bounded here, for any order of calls: the picture is at
 // most 1920x1080, there are `LIVE_WRITERS` layers, and what a writer keeps and
 // adds is limited both in points and in painted area. Nothing reads a clock.
@@ -23,8 +27,21 @@ pub const LIVE_POINTER_MS: u64 = 1_500
 /// A mark nobody continues is finished, and a silent seat ends.
 pub const LIVE_MARK_IDLE_MS: u64 = 5_000
 pub const LIVE_SEAT_IDLE_MS: u64 = 120_000
-/// Points of all marks together in one `LiveInk.marks`, about.
-pub const LIVE_VIEW_POINTS: u64 = 4_096
+/// Text and images of one writer.
+pub const LIVE_WRITER_STAMPS: u64 = 16
+/// Images that can be stamped, and their longer side.
+pub const LIVE_LIBRARY: u64 = 32
+pub const LIVE_IMAGE_SIDE: u64 = 512
+pub const LIVE_TEXT_PIXELS: u64 = 262_144
+/// Orders refused for their speed within `LIVE_FLOOD_MS` that end every seat
+/// of a person, and for how long that person cannot join.
+pub const LIVE_FLOOD_STRIKES: u64 = 240
+pub const LIVE_FLOOD_MS: u64 = 10_000
+pub const LIVE_BARRED_MS: u64 = 30_000
+/// Removed marks that are remembered for viewers who are a little behind.
+priv const LIVE_GONE: u64 = 1_024
+/// Points nearer to the one before than this part of the picture are thinned.
+priv const LIVE_NEAR: f32 = 0.0006
 /// What a writer keeps may paint the whole picture this many times.
 priv const LIVE_WRITER_PICTURES: u64 = 3
 priv const LIVE_LAYER_PIXELS: u64 = 2_073_600
@@ -50,6 +67,8 @@ pub enum InkRefusal {
     /// Earlier points of this mark are missing, or it was already finished.
     OutOfOrder
     Invalid
+    /// Cut off for flooding. Joining works again a little later.
+    Barred
 }
 
 /// Colors are drawn opaque.
@@ -73,29 +92,103 @@ pub struct InkOrder {
     pub tool: InkTool
     /// x and y in turn, on the `LIVE_GRID`.
     pub points: Vec<u32>
+    /// One for each point, or none at all.
+    pub pressure: Vec<u8> = []
     pub done: bool = false
 }
 
-/// One mark for a viewer, thinned. `writer` is a number from 0.
+@derive(Eq)
+pub enum InkPicture {
+    Text(TextStamp)
+    /// A key from `LiveInk.stock`.
+    Image(u64)
+}
+
+/// Text or an image, finished at once. `x` and `y` are its upper left corner
+/// on the `LIVE_GRID`, `width` and `height` its size in pixels of the picture.
+@derive(Eq)
+pub struct InkPlace {
+    pub mark: u64
+    pub x: u32
+    pub y: u32
+    pub width: u64
+    pub height: u64
+    pub color: Color
+    pub picture: InkPicture
+}
+
+/// One mark for a viewer. `writer` is a number from 0. Marks are painted by
+/// writer, and each writer's by `id`, which grows over all writers.
 @derive(Eq, Show, std.Json)
 pub struct InkMark {
+    pub id: u64
     pub writer: u64
     pub tool: str
     pub color: u32
     pub width: u64
     pub brief: bool
     pub points: Vec<u32>
+    /// 0 to 255 for each point, or empty.
+    pub pressure: Vec<u32> = []
+    pub text: str = ""
+    /// The library key of an image.
+    pub image: u64 = 0
+    /// Still being drawn.
+    pub open: bool = false
+    /// How many of the points that the viewer has stay; `points` follow those.
+    pub at: u64 = 0
 }
+
+/// What changed since a version. `whole` replaces everything a viewer has.
+@derive(Eq, Show, std.Json)
+pub struct InkChanges {
+    pub version: u64
+    pub whole: bool
+    /// New or longer marks. A viewer's older copy is replaced.
+    pub marks: Vec<InkMark>
+    pub gone: Vec<u64>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct InkSpot { pub writer: u64, pub x: u32, pub y: u32, pub color: u32 }
+
+/// Who holds or held a writer's marks.
+@derive(Copy, Eq, Show, std.Json)
+pub struct InkPerson { pub writer: u64, pub person: u64, pub seated: bool }
+
+priv struct InkStock { key: u64, image: ImageStamp }
 
 /// Tokens in thousandths.
 @derive(Copy)
 priv struct InkBucket { left: u64, at_ms: u64 }
 
-priv struct OpenMark { mark: u64, tool: InkTool, points: Vec<Point>, at_ms: u64 }
+/// A point as it arrived.
+@derive(Copy)
+priv struct InkTip { x: f32, y: f32, press: u8 }
 
-priv struct BriefMark { tool: InkTool, points: Vec<Point>, until_ms: u64 }
+priv struct OpenMark {
+    id: u64
+    mark: u64
+    tool: InkTool
+    /// Smoothed. The newest point is not among them until the next arrives.
+    points: Vec<Point> = []
+    pressure: Vec<u8> = []
+    tip: Option<InkTip> = .None
+    /// The point that arrived before `tip`.
+    anchor: InkTip = InkTip { x: 0.0, y: 0.0, press: 255 }
+    /// Whether the device sends pressure.
+    pressed: bool = false
+    /// Points that arrived.
+    taken: u64 = 0
+    touched: u64 = 0
+    /// After which version how many points were settled.
+    steps: Vec<(u64, u64)> = []
+    at_ms: u64 = 0
+}
 
-priv struct InkPointer { x: f32, y: f32, color: Color, at_ms: u64 }
+priv struct BriefMark { id: u64, touched: u64, tool: InkTool, points: Vec<Point>, pressure: Vec<u8>, until_ms: u64 }
+
+priv struct InkPointer { x: f32, y: f32, color: Color, at_ms: u64, strength: u64 = 255 }
 
 priv struct InkWriter {
     /// 0 when nobody holds it.
@@ -106,7 +199,6 @@ priv struct InkWriter {
     finished: u64 = 0
     board: Board
     operations: u64 = 0
-    strokes: u64 = 0
     open: Option<OpenMark> = .None
     brief: Vec<BriefMark> = []
     pointer: Option<InkPointer> = .None
@@ -121,6 +213,8 @@ priv struct InkWriter {
     orders: InkBucket
     pace: InkBucket
     paint: InkBucket
+    strikes: u64 = 0
+    strikes_ms: u64 = 0
 }
 
 pub struct LiveInk {
@@ -136,6 +230,16 @@ pub struct LiveInk {
     priv changed: bool = false
     /// Counts changes of the marks, not of pointers.
     priv version: u64 = 1
+    priv spots_version: u64 = 1
+    priv next_mark: u64 = 1
+    priv library: Vec<InkStock> = []
+    /// Removed marks with the version that removed them.
+    priv gone: Vec<(u64, u64)> = []
+    /// A viewer with an older version than this has to read everything.
+    priv whole_since: u64 = 0
+    priv laser_ms: u64 = 1_500
+    /// People cut off, and until when.
+    priv barred: Vec<(u64, u64)> = []
 }
 
 priv const INK_ORDERS_PER_S: u64 = 30
@@ -166,6 +270,11 @@ pub fn LiveInk.new(width: u64, height: u64, first_seat: u64) -> LiveInk {
 pub fn LiveInk.width(ink: LiveInk) -> u64 { ink.width }
 pub fn LiveInk.height(ink: LiveInk) -> u64 { ink.height }
 pub fn LiveInk.version(ink: LiveInk) -> u64 { ink.version }
+/// Changes whenever a pointer moves or ends.
+pub fn LiveInk.spots_version(ink: LiveInk) -> u64 { ink.spots_version }
+/// How long a pointer stays after its last move. It fades in the second half.
+pub fn LiveInk.set_laser_ms(mut ink: LiveInk, ms: u64) { ink.laser_ms = std.num.min<u64>(std.num.max<u64>(ms, 200), 30_000) }
+pub fn LiveInk.laser_ms(ink: LiveInk) -> u64 { ink.laser_ms }
 pub fn LiveInk.is_shown(ink: LiveInk) -> bool { ink.toggle.is_visible() }
 pub fn LiveInk.is_held(ink: LiveInk) -> bool { ink.held }
 
@@ -194,7 +303,57 @@ priv fn ink_style(tool: InkTool) -> StrokeStyle {
 }
 
 /// Pens and erasers show while they are drawn, shapes when they are finished.
-priv fn ink_flows(kind: StrokeKind) -> bool { kind is .Freehand | .Eraser }
+priv fn ink_flows(kind: StrokeKind) -> bool { kind is .Freehand | .Eraser | .Highlighter }
+
+/// Those that are painted into the layer piece by piece.
+priv fn ink_direct(kind: StrokeKind) -> bool { kind is .Freehand | .Eraser }
+
+priv fn ink_near(a: InkTip, b: InkTip) -> bool {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    dx * dx + dy * dy < LIVE_NEAR * LIVE_NEAR
+}
+
+priv fn OpenMark.push(mut m: OpenMark, p: InkTip) {
+    m.points.push(Point { id: PointId.new(m.points.len() + 1), x: p.x, y: p.y })
+    if m.pressed { m.pressure.push(p.press) }
+}
+
+/// Takes the next point. Lines are smoothed over three points and lose points
+/// that hardly move; both ends stay where they were put.
+priv fn OpenMark.feed(mut m: OpenMark, p: InkTip) {
+    m.taken += 1
+    if m.points.is_empty() || !(m.tool.kind is .Freehand | .Highlighter) {
+        m.push(p)
+        m.anchor = p
+        return
+    }
+    if m.tip is .Some(tip) && !ink_near(tip, m.anchor) {
+        let press = (m.anchor.press.to_u64() + tip.press.to_u64() * 2 + p.press.to_u64() + 2) / 4
+        m.push(InkTip { x: (m.anchor.x + tip.x * 2.0 + p.x) / 4.0, y: (m.anchor.y + tip.y * 2.0 + p.y) / 4.0, press: press.to_u8() })
+        m.anchor = tip
+    }
+    m.tip = .Some(p)
+}
+
+priv fn OpenMark.end(mut m: OpenMark) { if m.tip.take() is .Some(tip) { m.push(tip) } }
+
+/// The points from `from` on together with the newest.
+priv fn OpenMark.shown(m: OpenMark, from: u64) -> (Vec<Point>, Vec<u8>) {
+    let points = m.points[from..].to_vec()
+    let pressure: Vec<u8> = if m.pressed { m.pressure[from..].to_vec() } else { [] }
+    if m.tip is .Some(tip) {
+        points.push(Point { id: PointId.new(m.points.len() + 1), x: tip.x, y: tip.y })
+        if m.pressed { pressure.push(tip.press) }
+    }
+    (move points, move pressure)
+}
+
+/// Where the piece from the last smoothed point to the newest one shows.
+priv fn ink_tip_area(m: OpenMark, width: u64, height: u64) -> InkArea {
+    if m.tip.is_none() || m.points.is_empty() { return InkArea {} }
+    ink_reach(m.tool.kind, ink_style(m.tool), m.shown(m.points.len() - 1).0.view_of(), 0, width, height)
+}
 
 priv fn ink_is_blank(w: InkWriter) -> bool { w.board.strokes().is_empty() && w.brief.is_empty() && w.open.is_none() }
 
@@ -218,25 +377,44 @@ priv fn ink_measure(mut w: InkWriter, width: u64, height: u64) {
     w.pixels = pixels
 }
 
-/// Paints into the writer's layer, and tells where.
-priv fn ink_apply(mut w: InkWriter, tool: InkTool, points: [Point], from: u64, width: u64, height: u64) -> InkArea {
+/// Paints one stroke into the writer's layer from point `from` on.
+priv fn ink_apply(mut w: InkWriter, stroke: Stroke, from: u64, library: Vec<InkStock>, width: u64, height: u64) -> InkArea {
     // A layer waiting to be painted again will include this.
     if w.stale { return InkArea {} }
     let layer = match w.layer.take() {
         .Some(own) => own,
         .None => RenderLayer.blank(width, height) catch { _ => return InkArea {} },
     }
-    let area = ink_paint(mut layer, tool.kind, ink_style(tool), points, from, InkArea { x1: width, y1: height })
+    let area = ink_lay(mut layer, stroke, from, library, InkArea { x1: width, y1: height })
     w.layer = .Some(move layer)
     w.reach = w.reach.join(area)
     area
 }
 
-priv fn ink_rebuild(mut w: InkWriter, width: u64, height: u64) -> InkArea {
+priv fn ink_lay(mut layer: RenderLayer, stroke: Stroke, from: u64, library: Vec<InkStock>, clip: InkArea) -> InkArea {
+    if stroke.kind is .Image {
+        for item in library {
+            if item.key == stroke.source { return ink_image(mut layer, stroke.points.view_of(), 255, item.image, clip) }
+        }
+        return InkArea {}
+    }
+    if from == 0 { return ink_stroke(mut layer, stroke, clip) }
+    ink_paint(mut layer, stroke.kind, stroke.style, stroke.points.view_of(), stroke.pressure.view_of(), from, clip)
+}
+
+/// A mark as a stroke of its writer.
+priv fn ink_of(id: u64, touched: u64, tool: InkTool, points: Vec<Point>, pressure: Vec<u8>) -> Stroke {
+    Stroke {
+        id: StrokeId.new(id), author: AuthorId.new(1), kind: tool.kind, style: ink_style(tool), points: points.clone(),
+        image: .None, text: .None, finalized: true, pressure: pressure.clone(), touched,
+    }
+}
+
+priv fn ink_rebuild(mut w: InkWriter, library: Vec<InkStock>, width: u64, height: u64) -> InkArea {
     let before = w.reach
     w.stale = false
     w.reach = InkArea {}
-    let pending = if w.open is .Some(mark) { !mark.tool.brief && ink_flows(mark.tool.kind) } else { false }
+    let pending = if w.open is .Some(mark) { !mark.tool.brief && ink_direct(mark.tool.kind) } else { false }
     if w.board.strokes().is_empty() && !pending {
         w.layer = .None
         return before
@@ -248,11 +426,9 @@ priv fn ink_rebuild(mut w: InkWriter, width: u64, height: u64) -> InkArea {
     ink_wipe(mut layer, before)
     let all = InkArea { x1: width, y1: height }
     let reach = InkArea {}
-    for s in w.board.strokes() {
-        reach = reach.join(ink_paint(mut layer, s.kind, s.style, s.points.view_of(), 0, all))
-    }
+    for s in w.board.strokes() { reach = reach.join(ink_lay(mut layer, s, 0, library, all)) }
     if pending && w.open is .Some(mark) {
-        reach = reach.join(ink_paint(mut layer, mark.tool.kind, ink_style(mark.tool), mark.points.view_of(), 0, all))
+        reach = reach.join(ink_paint(mut layer, mark.tool.kind, ink_style(mark.tool), mark.points.view_of(), mark.pressure.view_of(), 0, all))
     }
     w.layer = .Some(move layer)
     w.reach = reach
@@ -271,37 +447,82 @@ priv fn ink_operate(mut w: InkWriter, kind: OperationKind) -> Option<ApplyOutcom
     }
 }
 
-/// Finishes the open mark, and tells what must be composed again.
-priv fn ink_finish(mut w: InkWriter, width: u64, height: u64, now_ms: u64) -> InkArea {
+priv fn ink_mark_end(w: InkWriter) -> u64 { if w.open is .Some(mark) { std.num.max<u64>(w.finished, mark.mark) } else { w.finished } }
+
+/// Finishes the open mark, and tells what must be composed again. `next` is
+/// the version that this will be.
+priv fn ink_finish(mut w: InkWriter, library: Vec<InkStock>, width: u64, height: u64, now_ms: u64, next: u64) -> InkArea {
+    w.finished = ink_mark_end(w)
     let .Some(mark) = w.open.take() else { return InkArea {} }
-    w.finished = std.num.max<u64>(w.finished, mark.mark)
+    let from = mark.points.len()
+    let area = ink_tip_area(mark, width, height)
+    mark.end()
     let style = ink_style(mark.tool)
     if mark.tool.brief {
-        let area = ink_reach(mark.tool.kind, style, mark.points.view_of(), 0, width, height)
+        area = area.join(ink_reach(mark.tool.kind, style, mark.points.view_of(), 0, width, height))
         if w.brief.len() >= LIVE_BRIEF_MARKS {
             if w.brief.try_remove(0) is .Some(old) {
                 area = area.join(ink_reach(old.tool.kind, ink_style(old.tool), old.points.view_of(), 0, width, height))
             }
         }
-        w.brief.push(BriefMark { tool: mark.tool, points: mark.points.clone(), until_ms: now_ms.saturating_add(LIVE_BRIEF_MS) })
+        w.brief.push(BriefMark {
+            id: mark.id, touched: next, tool: mark.tool, points: mark.points.clone(), pressure: mark.pressure.clone(),
+            until_ms: now_ms.saturating_add(LIVE_BRIEF_MS),
+        })
         return area
     }
-    let area = if ink_flows(mark.tool.kind) { InkArea {} }
-        else { ink_apply(mut w, mark.tool, mark.points.view_of(), 0, width, height) }
-    w.strokes += 1
-    let stroke = Stroke {
-        id: StrokeId.new(w.strokes), author: AuthorId.new(1), kind: mark.tool.kind, style,
-        points: mark.points.clone(), image: .None, text: .None, finalized: true,
-    }
+    let stroke = ink_of(mark.id, next, mark.tool, mark.points, mark.pressure)
+    if !ink_direct(mark.tool.kind) { area = area.join(ink_apply(mut w, stroke, 0, library, width, height)) }
+    else if stroke.points.len() > from { area = area.join(ink_apply(mut w, stroke, from, library, width, height)) }
     // The limits were checked before the mark began.
     if ink_operate(mut w, .Add(stroke)).is_none() { w.stale = true }
     area
+}
+
+/// `ink_finish` for the writer at `i`, and what everybody has to know of it.
+priv fn ink_close_mark(mut ink: LiveInk, i: u64, now_ms: u64) {
+    if ink.writers[i].open.is_none() { return }
+    let dropped: Option<u64> = .None
+    if ink.writers[i].brief.len() >= LIVE_BRIEF_MARKS && ink.writers[i].open is .Some(mark) && mark.tool.brief { dropped = .Some(ink.writers[i].brief[0].id) }
+    let next = ink.version + 1
+    let library = std.mem.take(mut ink.library)
+    let area = ink_finish(mut ink.writers[i], library, ink.width, ink.height, now_ms, next)
+    ink.library = move library
+    ink.damage = ink.damage.join(area)
+    ink.version = next
+    if dropped is .Some(id) { ink_forget(mut ink, [id]) }
+}
+
+/// Marks that viewers must remove at the current version.
+priv fn ink_forget(mut ink: LiveInk, ids: [u64]) {
+    for id in ids { ink.gone.push((ink.version, id)) }
+    if ink.gone.len() > LIVE_GONE {
+        let extra = ink.gone.len() - LIVE_GONE
+        ink.whole_since = ink.gone[extra - 1].0
+        ink.gone.drop_front(extra)
+    }
+}
+
+priv fn ink_ids(w: InkWriter) -> Vec<u64> { w.board.strokes().to_vec().map { s => s.id.value } }
+
+/// After an operation: what it brought back is new to viewers, what it removed is gone.
+priv fn ink_settle(mut ink: LiveInk, i: u64, before: Vec<u64>) {
+    ink.version += 1
+    let now = ink_ids(ink.writers[i])
+    for k in 0..now.len() { if !before.contains(now[k]) { ink.writers[i].board.strokes[k].touched = ink.version } }
+    let lost: Vec<u64> = []
+    for id in before { if !now.contains(id) { lost.push(id) } }
+    ink_forget(mut ink, lost.view_of())
+    ink.writers[i].stale = true
+    ink_measure(mut ink.writers[i], ink.width, ink.height)
 }
 
 /// A seat for `person`. `resume` returns to a seat that is still held, for a
 /// page that was loaded again. Otherwise the person gets back marks they left.
 pub fn LiveInk.join(mut ink: LiveInk, person: u64, resume: u64, now_ms: u64) -> u64 fails { InkRefusal } {
     if ink.held { fail InkRefusal.Paused }
+    ink.barred.retain { b => b.1 > now_ms }
+    if (ink.barred.any { b => b.0 == person }) { fail InkRefusal.Barred }
     if !ink_spend(mut ink.joins, 1, 4, 16, now_ms) { fail InkRefusal.Busy }
     if (try ink_writer(ink, person, resume)) is .Ok(i) {
         ink.writers[i].seen_ms = now_ms
@@ -346,20 +567,57 @@ priv fn ink_admit(mut ink: LiveInk, person: u64, seat: u64, cost: u64, now_ms: u
     if ink.held { fail InkRefusal.Paused }
     let i = ink_writer(ink, person, seat)?
     ink.writers[i].seen_ms = now_ms
-    if !ink_spend(mut ink.writers[i].orders, cost, INK_ORDERS_PER_S, 60, now_ms) { fail InkRefusal.Busy }
+    if !ink_spend(mut ink.writers[i].orders, cost, INK_ORDERS_PER_S, 60, now_ms) { fail ink_strike(mut ink, i, now_ms) }
     i
 }
 
-/// Charges for reading the marks, which costs more than most orders.
-pub fn LiveInk.touch(mut ink: LiveInk, person: u64, seat: u64, now_ms: u64) fails { InkRefusal } {
-    let _ = ink_admit(mut ink, person, seat, 4, now_ms)?
+/// Refuses an order that came too fast. Whoever goes on regardless loses every
+/// seat; the marks stay, and nobody else notices.
+priv fn ink_strike(mut ink: LiveInk, i: u64, now_ms: u64) -> InkRefusal {
+    if now_ms.saturating_sub(ink.writers[i].strikes_ms) >= LIVE_FLOOD_MS {
+        ink.writers[i].strikes = 0
+        ink.writers[i].strikes_ms = now_ms
+    }
+    ink.writers[i].strikes += 1
+    if ink.writers[i].strikes < LIVE_FLOOD_STRIKES { return .Busy }
+    let person = ink.writers[i].person
+    ink.writers[i].strikes = 0
+    ink.revoke(person, now_ms)
+    if ink.barred.len() >= 64 { let _ = ink.barred.try_remove(0) }
+    ink.barred.push((person, now_ms.saturating_add(LIVE_BARRED_MS)))
+    .Barred
+}
+
+/// Ends every seat of a person, for example once the device is revoked. What
+/// they drew stays until somebody clears it.
+pub fn LiveInk.revoke(mut ink: LiveInk, person: u64, now_ms: u64) {
+    for i in 0..ink.writers.len() {
+        if ink.writers[i].seat != 0 && ink.writers[i].person == person { ink_end_seat(mut ink, i, now_ms) }
+    }
+}
+
+/// Charges for reading the marks, which costs more than most orders, and much
+/// more for somebody who has to read all of them.
+pub fn LiveInk.touch(mut ink: LiveInk, person: u64, seat: u64, since: u64, now_ms: u64) fails { InkRefusal } {
+    let _ = ink_admit(mut ink, person, seat, if ink_reads_whole(ink, since) { 15 } else { 2 }, now_ms)?
+}
+
+/// Keeps a seat of somebody who only looks on. Free, so call it at a fixed pace.
+pub fn LiveInk.keep(mut ink: LiveInk, person: u64, seat: u64, now_ms: u64) -> bool {
+    match (try ink_writer(ink, person, seat)) {
+        .Ok(i) => {
+            ink.writers[i].seen_ms = now_ms
+            true
+        }
+        .Err(_) => false,
+    }
 }
 
 priv fn ink_check(order: InkOrder) fails { InkRefusal } {
     let tool = order.tool
     let count = order.points.len()
     if order.mark == 0 || tool.width < 1 || tool.width > 200 || count % 2 != 0 || count > LIVE_ORDER_POINTS * 2 ||
-        (tool.kind is .Image | .Text) || (tool.brief && tool.kind is .Eraser) || order.at > LIVE_MARK_POINTS {
+        (order.pressure.len() != 0 && order.pressure.len() * 2 != count) || (tool.kind is .Image | .Text) || (tool.brief && tool.kind is .Eraser) || order.at > LIVE_MARK_POINTS {
         fail InkRefusal.Invalid
     }
     for v in order.points { if v.to_u64() > LIVE_GRID { fail InkRefusal.Invalid } }
@@ -378,11 +636,15 @@ pub fn LiveInk.draw(mut ink: LiveInk, person: u64, seat: u64, order: InkOrder, n
     // The answer to its last order was lost.
     if order.mark == ink.writers[i].finished { return order.at + count }
     let have: u64 = 0
+    // Priced with the point before them, which the first new line starts at.
+    let priced: Vec<Point> = []
     if ink.writers[i].open is .Some(open) {
         if order.mark < open.mark { fail InkRefusal.OutOfOrder }
         if order.mark == open.mark {
-            if order.tool != open.tool { fail InkRefusal.Invalid }
-            have = open.points.len()
+            if order.tool != open.tool || (count > 0 && order.pressure.is_empty() == open.pressed) { fail InkRefusal.Invalid }
+            have = open.taken
+            let last = open.points[open.points.len() - 1]
+            priced.push(if open.tip is .Some(tip) { Point { x: tip.x, y: tip.y, ..last } } else { last })
         }
     }
     if order.at > have || (have == 0 && count == 0) { fail InkRefusal.OutOfOrder }
@@ -392,42 +654,171 @@ pub fn LiveInk.draw(mut ink: LiveInk, person: u64, seat: u64, order: InkOrder, n
     if total > LIVE_MARK_POINTS || ink.writers[i].points + fresh > LIVE_WRITER_POINTS { fail InkRefusal.Full }
     if have == 0 && !order.tool.brief && ink.writers[i].board.strokes().len() + 1 >= LIVE_LIMITS.max_strokes { fail InkRefusal.Full }
 
-    // Priced with the point before them, which the first new line starts at.
-    let priced: Vec<Point> = []
-    if have > 0 && ink.writers[i].open is .Some(open) { priced.push(open.points[have - 1]) }
     let lead = priced.len()
+    let tips: Vec<InkTip> = []
     for k in skip..count {
-        priced.push(Point {
-            id: PointId.new(order.at + k + 1)
-            x: order.points[k * 2].to_f32() / LIVE_GRID.to_f32()
-            y: order.points[k * 2 + 1].to_f32() / LIVE_GRID.to_f32()
-        })
+        let tip = InkTip {
+            x: order.points[k * 2].to_f32() / LIVE_GRID.to_f32(), y: order.points[k * 2 + 1].to_f32() / LIVE_GRID.to_f32()
+            press: if order.pressure.is_empty() { 255 } else { order.pressure[k] }
+        }
+        tips.push(tip)
+        priced.push(Point { id: PointId.new(order.at + k + 1), x: tip.x, y: tip.y })
     }
     let style = ink_style(order.tool)
     let cost = if fresh == 0 { 0 } else { ink_cost(order.tool.kind, style, priced.view_of(), if ink_flows(order.tool.kind) { lead } else { 0 }, width, height) }
     let picture = width * height
     if ink.writers[i].pixels + cost > picture * LIVE_WRITER_PICTURES { fail InkRefusal.Full }
-    if !ink_spend(mut ink.writers[i].pace, fresh, INK_POINTS_PER_S, INK_POINTS_PER_S * 2, now_ms) { fail InkRefusal.Busy }
-    if !ink_spend(mut ink.writers[i].paint, cost, picture * INK_PICTURES_PER_S, picture * INK_PICTURES_PER_S * 2, now_ms) { fail InkRefusal.Busy }
+    if !ink_spend(mut ink.writers[i].pace, fresh, INK_POINTS_PER_S, INK_POINTS_PER_S * 2, now_ms) { fail ink_strike(mut ink, i, now_ms) }
+    if !ink_spend(mut ink.writers[i].paint, cost, picture * INK_PICTURES_PER_S, picture * INK_PICTURES_PER_S * 2, now_ms) { fail ink_strike(mut ink, i, now_ms) }
 
-    if have == 0 {
-        // A next mark finishes one whose end was lost.
-        ink.damage = ink.damage.join(ink_finish(mut ink.writers[i], width, height, now_ms))
+    // A next mark finishes one whose end was lost.
+    if have == 0 { ink_close_mark(mut ink, i, now_ms) }
+    let open = match ink.writers[i].open.take() {
+        .Some(own) => own,
+        .None => {
+            let id = ink.next_mark
+            ink.next_mark += 1
+            OpenMark { id, mark: order.mark, tool: order.tool, pressed: !order.pressure.is_empty() }
+        }
     }
-    let points: Vec<Point> = []
-    if ink.writers[i].open.take() is .Some(open) { points = open.points.clone() }
-    for k in lead..priced.len() { points.push(priced[k]) }
-    if fresh > 0 && ink_flows(order.tool.kind) {
-        let area = if order.tool.brief { ink_reach(order.tool.kind, style, points.view_of(), have, width, height) }
-            else { ink_apply(mut ink.writers[i], order.tool, points.view_of(), have, width, height) }
-        ink.damage = ink.damage.join(area)
+    open.at_ms = now_ms
+    if fresh > 0 {
+        open.touched = ink.version + 1
+        let from = open.points.len()
+        let area = ink_tip_area(open, width, height)
+        for tip in tips { open.feed(tip) }
+        if ink_flows(order.tool.kind) && open.points.len() > from {
+            if order.tool.brief || !ink_direct(order.tool.kind) {
+                area = area.join(ink_reach(order.tool.kind, style, open.points.view_of(), from, width, height))
+            } else {
+                let piece = ink_of(open.id, 0, order.tool, open.points, open.pressure)
+                area = area.join(ink_apply(mut ink.writers[i], piece, from, [], width, height))
+            }
+        }
+        ink.damage = ink.damage.join(area.join(ink_tip_area(open, width, height)))
+        ink.version += 1
+        open.steps.push((ink.version, open.points.len()))
     }
-    ink.writers[i].open = .Some(OpenMark { mark: order.mark, tool: order.tool, points: move points, at_ms: now_ms })
+    ink.writers[i].open = .Some(move open)
     ink.writers[i].points += fresh
     ink.writers[i].pixels += cost
-    if order.done { ink.damage = ink.damage.join(ink_finish(mut ink.writers[i], width, height, now_ms)) }
-    if fresh > 0 || order.done { ink.version += 1 }
+    if order.done { ink_close_mark(mut ink, i, now_ms) }
     total
+}
+
+/// Puts down text or an image as one finished mark.
+pub fn LiveInk.place(mut ink: LiveInk, person: u64, seat: u64, order: InkPlace, now_ms: u64) fails { InkRefusal } {
+    let i = ink_admit(mut ink, person, seat, 2, now_ms)?
+    let across = order.width
+    let down = order.height
+    if order.mark == 0 || order.x.to_u64() > LIVE_GRID || order.y.to_u64() > LIVE_GRID || across < 2 || down < 2 || across > ink.width || down > ink.height {
+        fail InkRefusal.Invalid
+    }
+    if order.mark < ink_mark_end(ink.writers[i]) { fail InkRefusal.OutOfOrder }
+    if order.mark == ink.writers[i].finished { return }
+    let stamps: u64 = 0
+    for s in ink.writers[i].board.strokes() { if s.kind is .Image | .Text { stamps += 1 } }
+    let cost = across * down
+    if stamps >= LIVE_WRITER_STAMPS || ink.writers[i].board.strokes().len() + 1 >= LIVE_LIMITS.max_strokes ||
+        ink.writers[i].pixels + cost > ink.width * ink.height * LIVE_WRITER_PICTURES { fail InkRefusal.Full }
+    let source: u64 = 0
+    let text: Option<TextStamp> = .None
+    match order.picture {
+        .Text(stamp) => {
+            if stamp.width * stamp.height > LIVE_TEXT_PIXELS { fail InkRefusal.Invalid }
+            text = .Some(stamp.clone())
+        }
+        .Image(key) => {
+            if !(ink.library.any { item => item.key == key }) { fail InkRefusal.Invalid }
+            source = key
+        }
+    }
+    let picture = ink.width * ink.height
+    if !ink_spend(mut ink.writers[i].paint, cost, picture * INK_PICTURES_PER_S, picture * INK_PICTURES_PER_S * 2, now_ms) { fail ink_strike(mut ink, i, now_ms) }
+    ink_close_mark(mut ink, i, now_ms)
+    // Kept inside the picture.
+    let x = std.num.min<u64>(norm_to_pixel(order.x.to_f32() / LIVE_GRID.to_f32(), ink.width), ink.width - across)
+    let y = std.num.min<u64>(norm_to_pixel(order.y.to_f32() / LIVE_GRID.to_f32(), ink.height), ink.height - down)
+    let sx = ink.width.to_f32() - 1.0
+    let sy = ink.height.to_f32() - 1.0
+    let corners: Vec<Point> = [
+        Point { id: PointId.new(1), x: x.to_f32() / sx, y: y.to_f32() / sy },
+        Point { id: PointId.new(2), x: (x + across - 1).to_f32() / sx, y: (y + down - 1).to_f32() / sy },
+    ]
+    let kind: StrokeKind = if source == 0 { .Text } else { .Image }
+    let stroke = ink_of(ink.next_mark, ink.version + 1, InkTool { kind, color: order.color, width: 1 }, corners, [])
+    stroke.text = move text
+    stroke.source = source
+    ink.next_mark += 1
+    ink.version += 1
+    let library = std.mem.take(mut ink.library)
+    let area = ink_apply(mut ink.writers[i], stroke, 0, library, ink.width, ink.height)
+    ink.library = move library
+    ink.damage = ink.damage.join(area)
+    ink.writers[i].finished = order.mark
+    ink.writers[i].points += 2
+    ink.writers[i].pixels += cost
+    if ink_operate(mut ink.writers[i], .Add(stroke)).is_none() { ink.writers[i].stale = true }
+}
+
+/// Adds an image that may be stamped, and gives its key. The same key always
+/// means the same pixels. Makes room by dropping the oldest that no mark shows.
+pub fn LiveInk.stock(mut ink: LiveInk, move image: ImageStamp) -> Option<u64> {
+    if image.width > LIVE_IMAGE_SIDE || image.height > LIVE_IMAGE_SIDE { return .None }
+    for item in ink.library { if item.image == image { return .Some(item.key) } }
+    if ink.library.len() >= LIVE_LIBRARY {
+        let used: Vec<u64> = []
+        for w in ink.writers { for s in w.board.strokes() { if s.source != 0 { used.push(s.source) } } }
+        let spare: Option<u64> = .None
+        for i in 0..ink.library.len() { if spare.is_none() && !used.contains(ink.library[i].key) { spare = .Some(i) } }
+        let .Some(at) = spare else { return .None }
+        let _ = ink.library.try_remove(at)
+    }
+    let key = if ink.library.is_empty() { 1 } else { ink.library[ink.library.len() - 1].key + 1 }
+    ink.library.push(InkStock { key, image: move image })
+    .Some(key)
+}
+
+/// The size and straight RGBA8 of a stocked image, or of a text mark.
+pub fn LiveInk.picture_of(ink: LiveInk, image: u64, mark: u64) -> Option<(u64, u64, Vec<u8>)> {
+    if image != 0 {
+        for item in ink.library { if item.key == image { return .Some((item.image.width, item.image.height, item.image.pixels.clone())) } }
+        return .None
+    }
+    for w in ink.writers {
+        for s in w.board.strokes() {
+            if s.id.value != mark { continue }
+            let .Some(text) = s.text else { return .None }
+            let out: Vec<u8> = []
+            for alpha in text.coverage {
+                out.push(s.style.color.red)
+                out.push(s.style.color.green)
+                out.push(s.style.color.blue)
+                out.push(alpha)
+            }
+            return .Some((text.width, text.height, move out))
+        }
+    }
+    .None
+}
+
+/// Removes the caller's own newest mark at a place, as one step that undo
+/// brings back. Tells whether there was one.
+pub fn LiveInk.rub(mut ink: LiveInk, person: u64, seat: u64, x: u32, y: u32, now_ms: u64) -> bool fails { InkRefusal } {
+    let i = ink_admit(mut ink, person, seat, 2, now_ms)?
+    if x.to_u64() > LIVE_GRID || y.to_u64() > LIVE_GRID { fail InkRefusal.Invalid }
+    ink_close_mark(mut ink, i, now_ms)
+    let px = x.to_f64() / LIVE_GRID.to_f64() * (ink.width.to_f64() - 1.0)
+    let py = y.to_f64() / LIVE_GRID.to_f64() * (ink.height.to_f64() - 1.0)
+    // As much as a finger is off.
+    let near = std.num.min<u64>(ink.width, ink.height).to_f64() * 0.012
+    let hit: Option<StrokeId> = .None
+    for s in ink.writers[i].board.strokes() { if ink_hits(s, px, py, near, ink.width, ink.height) { hit = .Some(s.id) } }
+    let .Some(stroke_id) = hit else { return false }
+    let before = ink_ids(ink.writers[i])
+    let done = ink_operate(mut ink.writers[i], .Delete { stroke_id }) == .Some(.Applied)
+    ink_settle(mut ink, i, before)
+    done
 }
 
 /// Shows a pointer for a moment. It is not a mark.
@@ -439,6 +830,7 @@ pub fn LiveInk.point_at(mut ink: LiveInk, person: u64, seat: u64, x: u32, y: u32
         x: x.to_f32() / LIVE_GRID.to_f32(), y: y.to_f32() / LIVE_GRID.to_f32(), color: Color { alpha: 255, ..color }, at_ms: now_ms,
     })
     ink.damage = ink.damage.join(ink_pointer_area(ink.writers[i].pointer, ink.width, ink.height))
+    ink.spots_version += 1
 }
 
 @derive(Copy, Eq, Show)
@@ -449,21 +841,27 @@ pub enum InkEdit { Undo, Redo, Clear }
 pub fn LiveInk.edit(mut ink: LiveInk, person: u64, seat: u64, edit: InkEdit, now_ms: u64) -> bool fails { InkRefusal } {
     // Painting a layer again is the most expensive thing a writer can ask for.
     let i = ink_admit(mut ink, person, seat, 6, now_ms)?
-    ink.damage = ink.damage.join(ink_finish(mut ink.writers[i], ink.width, ink.height, now_ms))
-    let before = ink.writers[i].board.strokes().len()
-    if edit == .Clear { ink.damage = ink.damage.join(ink_drop_brief(mut ink.writers[i], .None, ink.width, ink.height)) }
+    ink_close_mark(mut ink, i, now_ms)
+    let before = ink_ids(ink.writers[i])
+    let had = before.len()
+    if edit == .Clear {
+        for b in ink.writers[i].brief { before.push(b.id) }
+        let area = ink_drop_brief(mut ink.writers[i], .None, ink.width, ink.height)
+        ink.damage = ink.damage.join(area)
+    }
     let kind: OperationKind = match edit { .Undo => .Undo(.Author), .Redo => .Redo(.Author), .Clear => .Clear }
     let outcome = ink_operate(mut ink.writers[i], kind)
-    ink.writers[i].stale = true
-    ink_measure(mut ink.writers[i], ink.width, ink.height)
-    ink.version += 1
-    if edit == .Clear { before > 0 } else { outcome == .Some(.Applied) }
+    ink_settle(mut ink, i, before)
+    if edit == .Clear { had > 0 } else { outcome == .Some(.Applied) }
 }
 
 /// Removes everybody's marks, for good. Seats stay.
 pub fn LiveInk.clear_all(mut ink: LiveInk) {
     ink.damage = ink_whole(ink)
     ink.version += 1
+    ink.spots_version += 1
+    ink.whole_since = ink.version
+    ink.gone.clear()
     // An open mark counts as finished, so late points do not bring it back.
     ink.writers.retain { w => w.seat != 0 }
     for w in mut ink.writers {
@@ -495,8 +893,9 @@ pub fn LiveInk.leave(mut ink: LiveInk, person: u64, seat: u64, now_ms: u64) {
 }
 
 priv fn ink_end_seat(mut ink: LiveInk, i: u64, now_ms: u64) {
-    ink.damage = ink.damage.join(ink_finish(mut ink.writers[i], ink.width, ink.height, now_ms))
+    ink_close_mark(mut ink, i, now_ms)
     ink.damage = ink.damage.join(ink_pointer_area(ink.writers[i].pointer, ink.width, ink.height))
+    ink.spots_version += 1
     ink.writers[i].pointer = .None
     ink.writers[i].seat = 0
 }
@@ -522,6 +921,13 @@ priv fn ink_drop_brief(mut w: InkWriter, now_ms: Option<u64>, width: u64, height
         }
     }
     area
+}
+
+/// Full in the first half of its time, then less and less.
+priv fn ink_fade(age: u64, lasts: u64) -> u64 {
+    if age >= lasts { return 0 }
+    if age * 2 <= lasts { return 255 }
+    std.num.max<u64>((lasts - age) * 2 * 255 / lasts, 1)
 }
 
 priv fn ink_pointer_radius(width: u64, height: u64) -> f64 {
@@ -560,16 +966,27 @@ priv fn ink_compose(mut ink: LiveInk, damage: InkArea) {
     ink_wipe(mut picture, area)
     for w in ink.writers {
         if w.layer is .Some(layer) { ink_stack(mut picture, layer, area.meet(w.reach)) }
+        if w.open is .Some(mark) && !mark.tool.brief && ink_flows(mark.tool.kind) && !mark.points.is_empty() {
+            // What is not in the layer yet: a pen's newest piece, or all of a highlighter.
+            let from = if ink_direct(mark.tool.kind) { mark.points.len() - 1 } else { 0 }
+            if from == 0 || mark.tip.is_some() {
+                let (points, pressure) = mark.shown(from)
+                if mark.tip.is_some() || !ink_direct(mark.tool.kind) {
+                    let _ = ink_paint(mut picture, mark.tool.kind, ink_style(mark.tool), points.view_of(), pressure.view_of(), 0, area)
+                }
+            }
+        }
     }
     for w in ink.writers {
         for b in w.brief {
-            let _ = ink_paint(mut picture, b.tool.kind, ink_style(b.tool), b.points.view_of(), 0, area)
+            let _ = ink_paint(mut picture, b.tool.kind, ink_style(b.tool), b.points.view_of(), b.pressure.view_of(), 0, area)
         }
         if w.open is .Some(mark) && mark.tool.brief && ink_flows(mark.tool.kind) {
-            let _ = ink_paint(mut picture, mark.tool.kind, ink_style(mark.tool), mark.points.view_of(), 0, area)
+            let (points, pressure) = mark.shown(0)
+            let _ = ink_paint(mut picture, mark.tool.kind, ink_style(mark.tool), points.view_of(), pressure.view_of(), 0, area)
         }
         if w.pointer is .Some(p) {
-            ink_line(mut picture, ink_pointer_line(p, ink.width, ink.height), ink_pointer_radius(ink.width, ink.height), p.color, false, area)
+            let _ = ink_glaze(mut picture, [ink_pointer_line(p, ink.width, ink.height)], ink_pointer_radius(ink.width, ink.height), p.color, p.strength, area)
         }
     }
     ink.picture = .Some(move picture)
@@ -588,21 +1005,30 @@ pub fn LiveInk.advance(mut ink: LiveInk, now_ms: u64) -> bool {
             ink_end_seat(mut ink, i, now_ms)
         }
         if ink.writers[i].open is .Some(open) && now_ms.saturating_sub(open.at_ms) >= LIVE_MARK_IDLE_MS {
-            ink.damage = ink.damage.join(ink_finish(mut ink.writers[i], width, height, now_ms))
-            ink.version += 1
+            ink_close_mark(mut ink, i, now_ms)
         }
+        let over: Vec<u64> = []
+        for b in ink.writers[i].brief { if b.until_ms <= now_ms { over.push(b.id) } }
         let gone = ink_drop_brief(mut ink.writers[i], .Some(now_ms), width, height)
         if !gone.is_empty() {
             ink.damage = ink.damage.join(gone)
             ink.version += 1
+            ink_forget(mut ink, over.view_of())
             ink_measure(mut ink.writers[i], width, height)
         }
-        if ink.writers[i].pointer is .Some(p) && now_ms.saturating_sub(p.at_ms) >= LIVE_POINTER_MS {
-            ink.damage = ink.damage.join(ink_pointer_area(ink.writers[i].pointer, width, height))
-            ink.writers[i].pointer = .None
+        if ink.writers[i].pointer is .Some(p) {
+            let strength = ink_fade(now_ms.saturating_sub(p.at_ms), ink.laser_ms)
+            if strength != p.strength {
+                ink.damage = ink.damage.join(ink_pointer_area(ink.writers[i].pointer, width, height))
+                ink.writers[i].pointer = if strength == 0 { .None } else { .Some(InkPointer { strength, ..p }) }
+                if strength == 0 { ink.spots_version += 1 }
+            }
         }
         if ink.writers[i].stale && !rebuilt {
-            ink.damage = ink.damage.join(ink_rebuild(mut ink.writers[i], width, height))
+            let library = std.mem.take(mut ink.library)
+            let area = ink_rebuild(mut ink.writers[i], library, width, height)
+            ink.library = move library
+            ink.damage = ink.damage.join(area)
             rebuilt = true
         }
     }
@@ -633,6 +1059,7 @@ pub fn InkTool.token(kind: StrokeKind) -> str {
         .Rectangle => "rectangle"
         .Ellipse => "ellipse"
         .Eraser => "eraser"
+        .Highlighter => "highlighter"
         .Image => "image"
         .Text => "text"
     }
@@ -646,6 +1073,7 @@ pub fn InkTool.from_token(token: str) -> Option<StrokeKind> {
         "rectangle" => .Some(.Rectangle)
         "ellipse" => .Some(.Ellipse)
         "eraser" => .Some(.Eraser)
+        "highlighter" => .Some(.Highlighter)
         _ => .None
     }
 }
@@ -655,33 +1083,74 @@ pub fn ink_color(rgb: u32) -> Color {
     Color.rgba(((rgb >> 16) & 255).to_u8(), ((rgb >> 8) & 255).to_u8(), (rgb & 255).to_u8(), 255)
 }
 
-priv fn ink_view(writer: u64, kind: StrokeKind, style: StrokeStyle, brief: bool, points: [Point], step: u64) -> InkMark {
+priv fn ink_rgb(c: Color) -> u32 { (c.red.to_u32() << 16) | (c.green.to_u32() << 8) | c.blue.to_u32() }
+
+priv fn ink_grid_of(v: f32) -> u32 { (v * LIVE_GRID.to_f32() + 0.5).to_u32() }
+
+priv fn ink_view(writer: u64, id: u64, kind: StrokeKind, style: StrokeStyle, brief: bool, points: [Point], pressure: [u8]) -> InkMark {
     let out: Vec<u32> = []
-    for i in 0..points.len() {
-        if i % step != 0 && i + 1 != points.len() { continue }
-        out.push((points[i].x * LIVE_GRID.to_f32() + 0.5).to_u32())
-        out.push((points[i].y * LIVE_GRID.to_f32() + 0.5).to_u32())
+    for p in points {
+        out.push(ink_grid_of(p.x))
+        out.push(ink_grid_of(p.y))
     }
-    let c = style.color
     InkMark {
-        writer, tool: InkTool.token(kind), color: (c.red.to_u32() << 16) | (c.green.to_u32() << 8) | c.blue.to_u32()
-        width: (style.width * 1000.0 + 0.5).to_u64(), brief, points: move out,
+        id, writer, tool: InkTool.token(kind), color: ink_rgb(style.color)
+        width: (style.width * 1000.0 + 0.5).to_u64(), brief, points: move out, pressure: pressure.to_vec().map { p => p.to_u32() },
     }
 }
 
-/// Everybody's marks, each writer's from the oldest on, for a page to draw.
-/// Long marks lose points when there are many.
-pub fn LiveInk.marks(ink: LiveInk) -> Vec<InkMark> {
-    let total: u64 = 0
-    for w in ink.writers { total += w.points }
-    let step = total / LIVE_VIEW_POINTS + 1
+/// Everybody's marks that changed after `since`, in the order of painting.
+priv fn ink_marks_since(ink: LiveInk, since: u64) -> Vec<InkMark> {
     let out: Vec<InkMark> = []
     for i in 0..ink.writers.len() {
-        for s in ink.writers[i].board.strokes() { out.push(ink_view(i, s.kind, s.style, false, s.points.view_of(), step)) }
-        if ink.writers[i].open is .Some(open) {
-            out.push(ink_view(i, open.tool.kind, ink_style(open.tool), open.tool.brief, open.points.view_of(), step))
+        for s in ink.writers[i].board.strokes() {
+            if s.touched <= since { continue }
+            let mark = ink_view(i, s.id.value, s.kind, s.style, false, s.points.view_of(), s.pressure.view_of())
+            if s.text is .Some(text) { mark.text = text.text.clone() }
+            mark.image = s.source
+            out.push(move mark)
         }
-        for b in ink.writers[i].brief { out.push(ink_view(i, b.tool.kind, ink_style(b.tool), true, b.points.view_of(), step)) }
+        if ink.writers[i].open is .Some(open) && open.touched > since {
+            let at: u64 = 0
+            for (version, settled) in open.steps { if version <= since { at = settled } }
+            let (points, pressure) = open.shown(at)
+            let mark = ink_view(i, open.id, open.tool.kind, ink_style(open.tool), open.tool.brief, points.view_of(), pressure.view_of())
+            mark.open = true
+            mark.at = at
+            out.push(move mark)
+        }
+        for b in ink.writers[i].brief {
+            if b.touched > since { out.push(ink_view(i, b.id, b.tool.kind, ink_style(b.tool), true, b.points.view_of(), b.pressure.view_of())) }
+        }
     }
+    out
+}
+
+/// Everybody's marks, each writer's from the oldest on, for a page to draw.
+pub fn LiveInk.marks(ink: LiveInk) -> Vec<InkMark> { ink_marks_since(ink, 0) }
+
+priv fn ink_reads_whole(ink: LiveInk, since: u64) -> bool { since == 0 || since < ink.whole_since || since > ink.version }
+
+/// What a viewer who has version `since` is missing.
+pub fn LiveInk.changes(ink: LiveInk, since: u64) -> InkChanges {
+    if ink_reads_whole(ink, since) { return InkChanges { version: ink.version, whole: true, marks: ink.marks(), gone: [] } }
+    let gone: Vec<u64> = []
+    for (version, id) in ink.gone { if version > since { gone.push(id) } }
+    InkChanges { version: ink.version, whole: false, marks: ink_marks_since(ink, since), gone: move gone }
+}
+
+/// The pointers that show now.
+pub fn LiveInk.spots(ink: LiveInk) -> Vec<InkSpot> {
+    let out: Vec<InkSpot> = []
+    for i in 0..ink.writers.len() {
+        if ink.writers[i].pointer is .Some(p) { out.push(InkSpot { writer: i, x: ink_grid_of(p.x), y: ink_grid_of(p.y), color: ink_rgb(p.color) }) }
+    }
+    out
+}
+
+/// Whose marks the writers' numbers are.
+pub fn LiveInk.people(ink: LiveInk) -> Vec<InkPerson> {
+    let out: Vec<InkPerson> = []
+    for i in 0..ink.writers.len() { out.push(InkPerson { writer: i, person: ink.writers[i].person, seated: ink.writers[i].seat != 0 }) }
     out
 }

@@ -1,0 +1,69 @@
+namespace freemix.control
+
+// Maps the grouped output command (OR-006) to the engine and its outcomes back
+// to the wire and to the durable receipt.
+
+priv fn output_group_plan(command: freemix.protocol.OutputGroupCommand) -> Result<ControlCommandPlan, ControlRefusal> {
+    if (try command.validate()).is_err() {
+        return .Err(ControlRefusal.invalid("outputs", "invalid_output_group", "a group names 1 to 7 different outputs"))
+    }
+    let outputs: Vec<freemix.engine.OutputRef> = []
+    for output in command.outputs {
+        outputs.push(match output {
+            .Stream { target } => .Stream { target: target.value },
+            .Recorder { slot } => .Recorder { slot: slot.value },
+        })
+    }
+    let action: freemix.engine.OutputGroupAction = match command.action { .Start => .Start, .Stop => .Stop, .Retry => .Retry }
+    .Ok(ControlCommandPlan { commands: [.OutputGroup { action, outputs }] })
+}
+
+/// The caller needs the right to every kind of output that the group names.
+priv fn output_group_access(caller: freemix.ingress.CallerContext, command: freemix.protocol.OutputGroupCommand)
+    -> Result<(), ControlRefusal> needs { freemix.auth.AuthGate } {
+    if command.has_recorders() { authorize_action(caller, .Record)? }
+    if command.has_streams() { authorize_action(caller, .Stream)? }
+    .Ok(())
+}
+
+pub fn wire_group_results(rows: Vec<freemix.engine.OutputGroupResult>) -> Vec<freemix.protocol.OutputGroupResult> {
+    let out: Vec<freemix.protocol.OutputGroupResult> = []
+    for row in rows {
+        let output: freemix.protocol.WireOutputRef = match row.output {
+            .Stream { target } => .Stream { target: freemix.protocol.WireStreamTargetId { value: target } },
+            .Recorder { slot } => .Recorder { slot: freemix.protocol.WireRecorderSlot { value: slot } },
+        }
+        let outcome: freemix.protocol.OutputGroupOutcome = match row.outcome {
+            .Started => .Started, .AlreadyRunning => .AlreadyRunning, .Stopped => .Stopped,
+            .AlreadyStopped => .AlreadyStopped, .Retrying => .Retrying, .NotRunning => .NotRunning,
+            .NotArmed => .NotArmed, .Unknown => .Unknown, .Refused => .Refused,
+        }
+        out.push(freemix.protocol.OutputGroupResult { output, outcome })
+    }
+    out
+}
+
+/// What the durable receipt keeps, so that a retry after a restart gets the
+/// same answer.
+priv fn group_receipt_words(outcomes: Vec<freemix.engine.EngineOutcome>) -> Vec<str> {
+    if outcomes.is_empty() { return [] }
+    wire_group_results(outcomes[0].outputs).map { row => row.token() }
+}
+
+priv fn group_results_from_words(words: Vec<str>) -> Vec<freemix.engine.OutputGroupResult> {
+    let out: Vec<freemix.engine.OutputGroupResult> = []
+    for word in words {
+        let .Some(row) = freemix.protocol.OutputGroupResult.from_token(word) else { continue }
+        let output: freemix.engine.OutputRef = match row.output {
+            .Stream { target } => .Stream { target: target.value },
+            .Recorder { slot } => .Recorder { slot: slot.value },
+        }
+        let outcome: freemix.engine.OutputGroupOutcome = match row.outcome {
+            .Started => .Started, .AlreadyRunning => .AlreadyRunning, .Stopped => .Stopped,
+            .AlreadyStopped => .AlreadyStopped, .Retrying => .Retrying, .NotRunning => .NotRunning,
+            .NotArmed => .NotArmed, .Unknown => .Unknown, .Refused => .Refused,
+        }
+        out.push(freemix.engine.OutputGroupResult { output, outcome })
+    }
+    out
+}

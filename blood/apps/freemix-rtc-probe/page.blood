@@ -1,0 +1,85 @@
+namespace freemix_rtc_probe
+
+/// The browser's side. The query gives `seconds`, `codec` and `media` (`both` or `none`).
+priv const PAGE: str = """
+    <!doctype html>
+    <meta charset="utf-8">
+    <title>FreeMix RTC probe</title>
+    <video id="v" autoplay playsinline muted></video><audio id="a" autoplay></audio>
+    <script>
+    const q = new URLSearchParams(location.search);
+    const seconds = Number(q.get("seconds") || 10);
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const report = body => fetch("/report", { method: "POST", body: JSON.stringify(body) });
+    const errors = [];
+    addEventListener("error", e => errors.push(String(e.message)));
+
+    // Mean brightness of a 4 by 4 grid of the shown picture.
+    function look() {
+      const v = document.getElementById("v");
+      if (!v.videoWidth) return null;
+      const c = document.createElement("canvas"); c.width = 4; c.height = 4;
+      const x = c.getContext("2d"); x.drawImage(v, 0, 0, 4, 4);
+      const d = x.getImageData(0, 0, 4, 4).data, out = [];
+      for (let i = 0; i < 64; i += 4) out.push(d[i] + d[i + 1] + d[i + 2]);
+      return out;
+    }
+
+    async function run() {
+      const pc = new RTCPeerConnection({ iceServers: [], bundlePolicy: "max-bundle" });
+      const states = [];
+      pc.onconnectionstatechange = () => states.push(pc.connectionState);
+      let analyser = null, level = 0;
+      pc.ontrack = e => {
+        const s = new MediaStream([e.track]);
+        if (e.track.kind === "video") { document.getElementById("v").srcObject = s; return; }
+        document.getElementById("a").srcObject = s;
+        const ctx = new AudioContext();
+        analyser = ctx.createAnalyser();
+        ctx.createMediaStreamSource(s).connect(analyser);
+      };
+      if (q.get("media") === "none") {
+        pc.addTransceiver("audio", { direction: "recvonly" });
+        pc.addTransceiver("video", { direction: "recvonly" });
+      } else {
+        const m = await navigator.mediaDevices.getUserMedia({ audio: true, video: { width: 640, height: 360, frameRate: 25 } });
+        for (const t of m.getTracks()) pc.addTrack(t, m);
+      }
+      await pc.setLocalDescription(await pc.createOffer());
+      const r = await fetch("/offer", { method: "POST", body: pc.localDescription.sdp });
+      const answer = await r.text();
+      if (!r.ok) throw new Error("offer refused: " + answer);
+      await pc.setRemoteDescription({ type: "answer", sdp: answer });
+      const looks = [];
+      for (let i = 0; i < seconds * 4; i++) {
+        await sleep(250);
+        const now = look(); if (now) looks.push(now);
+        if (analyser) {
+          const b = new Float32Array(analyser.fftSize); analyser.getFloatTimeDomainData(b);
+          level = Math.max(level, Math.sqrt(b.reduce((s, x) => s + x * x, 0) / b.length));
+        }
+      }
+      let changes = 0, contrast = 0;
+      for (let i = 1; i < looks.length; i++) if (looks[i].some((x, k) => Math.abs(x - looks[i - 1][k]) > 6)) changes++;
+      for (const l of looks) contrast = Math.max(contrast, Math.max(...l) - Math.min(...l));
+      const all = [...(await pc.getStats()).values()];
+      const of = (type, kind) => all.find(s => s.type === type && (!kind || s.kind === kind)) || null;
+      const pick = (s, names) => { if (!s) return null; const o = {}; for (const n of names) if (n in s) o[n] = s[n]; const c = all.find(x => x.id === s.codecId); if (c) o.codec = c.mimeType; return o; };
+      const ins = ["packetsReceived", "packetsLost", "bytesReceived", "jitter", "framesDecoded", "framesDropped", "keyFramesDecoded", "frameWidth", "frameHeight", "nackCount", "pliCount", "firCount", "totalAudioEnergy", "concealedSamples", "totalSamplesReceived", "freezeCount"];
+      const outs = ["packetsSent", "bytesSent", "framesEncoded", "keyFramesEncoded", "nackCount", "pliCount", "retransmittedPacketsSent", "frameWidth", "frameHeight", "targetBitrate", "qualityLimitationReason"];
+      const t = of("transport"), pair = t && all.find(s => s.id === t.selectedCandidatePairId);
+      const end = id => { const c = all.find(s => s.id === id); return c ? c.candidateType + " " + c.protocol + " " + (c.address || "hidden") + ":" + c.port : null; };
+      await report({
+        agent: navigator.userAgent, connection: pc.connectionState, ice: pc.iceConnectionState, states, errors,
+        transport: pick(t, ["dtlsState", "dtlsCipher", "srtpCipher", "tlsVersion", "iceRole", "dtlsRole", "selectedCandidatePairChanges"]),
+        pair: pair ? { state: pair.state, nominated: pair.nominated, local: end(pair.localCandidateId), remote: end(pair.remoteCandidateId), rtt: pair.currentRoundTripTime, available: pair.availableOutgoingBitrate } : null,
+        audioIn: pick(of("inbound-rtp", "audio"), ins), videoIn: pick(of("inbound-rtp", "video"), ins),
+        audioOut: pick(of("outbound-rtp", "audio"), outs), videoOut: pick(of("outbound-rtp", "video"), outs),
+        remoteVideo: pick(of("remote-inbound-rtp", "video"), ["packetsLost", "fractionLost", "jitter", "roundTripTime"]),
+        picture: { looks: looks.length, changes, contrast }, level,
+      });
+      pc.close();
+    }
+    run().catch(e => report({ error: String(e), errors }));
+    </script>
+    """

@@ -1,0 +1,85 @@
+namespace freemix_desktop
+
+// What an output plays, as interleaved 32-bit floats: two channels at 48 kHz.
+// Reads the output's monitor and changes nothing about what is heard.
+
+/// A quarter of a second.
+priv const SOUND_WAITING: u64 = 48_000 / 4 * 8
+
+priv fn find_sink(s: freemix.devices.PipewireStream, name: str) -> Option<u64> {
+    for g in s.client.globals {
+        if g.is_node() && g.prop("node.name") == name && g.prop("media.class").starts_with("Audio/Sink") { return .Some(g.id) }
+    }
+    .None
+}
+
+priv fn follow_default(mut s: freemix.devices.PipewireStream) {
+    let found: Option<u64> = .None
+    for g in s.client.globals {
+        if g.kind == "PipeWire:Interface:Metadata" && g.prop("metadata.name") == "default" { found = .Some(g.id) }
+    }
+    if found is .Some(id) { s.client.follow_settings(id) }
+}
+
+/// Floats of every link of one port, added up. A broken value is silence.
+priv fn mix_port(blocks: Vec<freemix.devices.PipewireChunk>, mut out: Vec<f32>, channel: u64) {
+    for b in blocks {
+        for i in 0..b.bytes.len() / 4 {
+            while out.len() < (i + 1) * 2 { out.push(0.0) }
+            let bits = std.bytes.load_u32_le(b.bytes, i * 4)
+            if bits & 0x7f80_0000 != 0x7f80_0000 { out[i * 2 + channel] = out[i * 2 + channel] + std.f32.from_bits(bits) }
+        }
+    }
+}
+
+priv fn tap_sound(wanted: str) needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock } fails { Ending } {
+    let s = connect("Production")?
+    defer s.close()
+    let name = ""
+    settle(mut s, 1, mut name)?
+    if wanted == "default" {
+        follow_default(mut s)
+        settle(mut s, 2, mut name)?
+    } else { name = wanted.clone() }
+    let .Some(sink) = find_sink(s, name) else { fail Ending.Gone }
+    let spec = sound_node("freemix-listen", "FreeMix system sound", false, [("stream.capture.sink", "true"), ("node.passive", "true")])
+    s.client.create_node(spec) catch { _ => fail Ending.Broken }
+    let links = Links { peer: sink }
+    let pipe = Pipe {}
+    loop {
+        let rows = [freemix.devices.PipewireWait { fd: 1, read: false, write: pipe.busy() }].to_vec()
+        let at = s.watch(mut rows)
+        freemix.devices.pipewire_wait(mut rows, 1000) catch { _ => fail Ending.Broken }
+        if rows[0].closed { return }
+        if (s.served(rows, at) catch { t => fail trouble(t) }) && s.begin(std.sys.Clock.now()) {
+            let sound: Vec<f32> = []
+            mix_port(s.take(0), mut sound, 0)
+            mix_port(s.take(1), mut sound, 1)
+            let (_, rate) = s.quantum()
+            s.finish(std.sys.Clock.now())
+            // The daemon expects 48 kHz. A server set to another rate gives other samples.
+            if rate != 0 && rate != 48_000 { fail Ending.Unsupported }
+            let bytes: Vec<u8> = []
+            for v in sound { bytes.push_u32_le(v.to_bits()) }
+            pipe.append(bytes, SOUND_WAITING)
+        }
+        loop {
+            let .Some(event) = (s.next() catch { t => fail trouble(t) }) else { break }
+            if links.broken(event) { fail Ending.Gone }
+            // The daemon starts again on the new output.
+            if wanted == "default" && event is .Setting { key, value } && key == "default.audio.sink" && default_name(value) != name {
+                fail Ending.Gone
+            }
+            match event {
+                .Format { port, format } => if !sound_format(mut s, port, format) { fail Ending.Unsupported },
+                .Refused { object, .. } if object == s.client.node_proxy || object == 0 => fail Ending.Broken,
+                .Deleted { object } if object == s.client.node_proxy => fail Ending.Gone,
+                .Bound { .. } | .Appeared(_) => links.make(mut s, true),
+                _ => (),
+            }
+            continue
+        }
+        pipe.push()?
+        continue
+    }
+}

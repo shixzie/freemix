@@ -61,7 +61,9 @@ test "direct ingest: a refused stream keeps the fragments before it, and no spac
 test "direct ingest: only plain caller addresses reach the copier and it gets no output path" {
     let args = direct_args(DirectSource { url: "rtsps://camera.test/one", transport: .Tcp })?
     let text = std.text.show(args)
-    assert text.contains("tls_verify") && text.contains("rtsp_transport") && args[args.len() - 1] == "pipe:1"
+    let script = direct_script(DirectSource { url: "rtsps://camera.test/one", transport: .Tcp })
+    assert script == "ffconcat version 1.0\nfile 'rtsps://camera.test/one'\noption tls_verify 1\noption rtsp_transport tcp\n"
+    assert args[args.len() - 1] == "pipe:1"
     let copies = false
     for i in 1..args.len() { if args[i - 1] == "-c" && args[i] == "copy" { copies = true } }
     assert copies && !text.contains("file")
@@ -98,8 +100,8 @@ priv layer DirectChild(bytes: Vec<u8>, code: u8, hang: bool): freemix.process.Pr
     fn stop(_id: u64, _policy: freemix.process.StopPolicy) fails { freemix.process.ProcError } {
         stopped.with { mut s => s = true }
     }
-    fn write(_id: u64, _port: freemix.process.ProcPort, _bytes: [u8]) -> freemix.process.Transfer
-        fails { freemix.process.ProcError } { fail freemix.process.ProcError.WrongPort }
+    fn write(_id: u64, _port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer
+        fails { freemix.process.ProcError } { .Moved { bytes: bytes.len() } }
     fn close(_id: u64, _port: freemix.process.ProcPort) fails { freemix.process.ProcError } {}
     fn wait(_id: u64, _writes: bool, _timeout_ms: u64) -> freemix.process.ProcReady fails { freemix.process.ProcError } {
         freemix.process.ProcReady {}

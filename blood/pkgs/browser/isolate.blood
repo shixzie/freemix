@@ -105,6 +105,17 @@ priv struct Isolate {
     // Bytes the helper has not taken yet, and the newest pointer position.
     outbox: Vec<u8> = []
     pointer: Option<Vec<u8>> = .None
+    /// Wheel steps that wait for a busy helper.
+    scroll: Option<(i64, i64)> = .None
+    /// Events in the outbox, counted until it is empty.
+    events: u64 = 0
+    /// Addresses operators opened, the approved one first, and the one shown.
+    history: Vec<str> = []
+    place: u64 = 0
+    home_zoom: Zoom = ZOOM_ONE
+    /// The helper has not read the newest navigation yet.
+    loading: bool = false
+    muted: bool = false
     ping_ms: u64 = 0
     ping_sent: Option<u64> = .None
     nonce: u64 = 0
@@ -162,7 +173,8 @@ pub fn BrowserIsolates.admit(mut b: BrowserIsolates, grant: BrowserGrant) fails 
     let total = picture_bytes(grant.config) * (PICTURES_HELD + 2)
     for row in b.rows { total += picture_bytes(row.grant.config) * (PICTURES_HELD + 2) }
     if b.rows.len() >= BROWSER_MAX_ISOLATES || total > BROWSER_MAX_PICTURE_BYTES { fail BrowserIsolateError.Capacity }
-    b.rows.push(Isolate { grant: grant.clone(), policy, supervisor: ChildSupervisor.new(default_restart_policy()) })
+    let first = policy.check(grant.url) catch { _ => fail BrowserIsolateError.Policy { input: grant.input } }
+    b.rows.push(Isolate { grant: grant.clone(), policy, history: [first.as_str()], home_zoom: grant.config.zoom, supervisor: ChildSupervisor.new(default_restart_policy()) })
 }
 
 priv fn isolate_index(b: BrowserIsolates, input: u64) -> u64 fails { BrowserIsolateError } {
@@ -207,6 +219,9 @@ priv fn end_isolate(mut s: Isolate, mut retiring: Vec<u64>) needs { freemix.proc
     s.filled = 0
     s.outbox.clear()
     s.pointer = .None
+    s.scroll = .None
+    s.events = 0
+    s.loading = false
     s.ping_sent = .None
     s.chain = .None
     s.load_failed = false
@@ -238,6 +253,9 @@ priv fn post(mut s: Isolate, kind: u32, body: [u8]) fails { BrowserFault } {
 
 priv fn post_pointer(mut s: Isolate) fails { BrowserFault } {
     if s.pointer.take() is .Some(body) { post(mut s, BROWSER_OUT_INPUT, body)? }
+    if s.scroll.take() is .Some(by) {
+        if input_body(.Scroll { delta_x: by.0, delta_y: by.1 }, default_browser_limits()) is .Some(body) { post(mut s, BROWSER_OUT_INPUT, body)? }
+    }
 }
 
 priv fn send_config(mut s: Isolate) fails { BrowserFault } {
@@ -269,6 +287,7 @@ priv fn renew_budget(mut s: Isolate, now_ms: u64) {
 priv fn load_page(mut s: Isolate, now_ms: u64) fails { BrowserFault } {
     s.generation += 1
     s.pointer = .None
+    s.scroll = .None
     s.chain = .None
     s.reload_ms = .None
     s.load_failed = false
@@ -276,6 +295,7 @@ priv fn load_page(mut s: Isolate, now_ms: u64) fails { BrowserFault } {
     renew_budget(mut s, now_ms)
     let url = s.grant.url.clone()
     post(mut s, BROWSER_OUT_NAVIGATE, url)?
+    s.loading = true
 }
 
 priv fn send_active(mut s: Isolate) fails { BrowserFault } {
@@ -493,7 +513,13 @@ priv fn flush_outbox(mut s: Isolate, child: u64) needs { freemix.process.Process
     if s.outbox.is_empty() { return }
     let sent = freemix.process.Processes.write(child, .Stdin, s.outbox) catch { _ => fail BrowserFault.Transport }
     match sent {
-        .Moved { bytes } => s.outbox.consume(bytes),
+        .Moved { bytes } => {
+            s.outbox.consume(bytes)
+            if s.outbox.is_empty() {
+                s.events = 0
+                s.loading = false
+            }
+        }
         .Blocked => (),
         .Closed => fail BrowserFault.Exited,
     }
@@ -637,6 +663,7 @@ pub fn BrowserIsolates.pull(mut b: BrowserIsolates, input: u64, samples: u64) ->
                 b.rows[i].primed = false
                 for _ in 0..(samples - n) * 2 { heard.push(0.0) }
             }
+            if b.rows[i].muted { heard = Vec.filled(heard.len(), 0.0f32) }
             out.audio = .Some(move heard)
         }
     }
@@ -644,48 +671,13 @@ pub fn BrowserIsolates.pull(mut b: BrowserIsolates, input: u64, samples: u64) ->
     move out
 }
 
-/// Sends one operator event. Consecutive pointer moves merge while the helper is busy.
-pub fn BrowserIsolates.interact(mut b: BrowserIsolates, input: u64, kind: InteractionKind) fails { BrowserIsolateError } {
-    let i = isolate_index(b, input)?
-    let d = b.rows[i].grant.config.dimensions
-    if b.rows[i].grant.config.interaction != .Enabled { fail BrowserIsolateError.InteractionDisabled }
-    let inside = match kind {
-        .PointerMove { x, y } => x < d.width && y < d.height,
-        .PointerButton { x, y, .. } => x < d.width && y < d.height,
-        _ => true,
-    }
-    if !inside { fail BrowserIsolateError.OutOfBounds }
-    let .Some(body) = input_body(kind, b.limits) else { fail BrowserIsolateError.InvalidEvent }
-    if !b.rows[i].ready { fail BrowserIsolateError.NotReady }
-    if kind is .PointerMove { .. } {
-        b.rows[i].pointer = .Some(move body)
-        return
-    }
-    // Leave room for answers and pings, so typing cannot fault the helper.
-    if b.rows[i].outbox.len() + body.len() > OUTBOX_BYTES / 2 { fail BrowserIsolateError.Busy }
-    let sent: Result<(), BrowserFault> = try {
-        post_pointer(mut b.rows[i])?
-        .Ok(post(mut b.rows[i], BROWSER_OUT_INPUT, body)?)
-    } catch { fault => .Err(fault) }
-    if sent.is_err() { fail BrowserIsolateError.Busy }
-}
-
-/// Goes to another page within the same grant. A closed input opens there.
-pub fn BrowserIsolates.navigate(mut b: BrowserIsolates, input: u64, url: str, now_ms: u64) fails { BrowserIsolateError } {
-    let i = isolate_index(b, input)?
-    let next = b.rows[i].policy.check(url) catch { _ => fail BrowserIsolateError.Policy { input } }
-    if !web_document(next) { fail BrowserIsolateError.Policy { input } }
-    if b.rows[i].outbox.len() > OUTBOX_BYTES / 2 { fail BrowserIsolateError.Busy }
-    b.rows[i].grant.url = next.as_str()
-    b.rows[i].load_tries = 0
-    if b.rows[i].ready { load_page(mut b.rows[i], now_ms) catch { _ => fail BrowserIsolateError.Busy } }
-}
-
-/// Loads the page again. A page that is not running loads when it next starts.
+/// Loads the page again. A page that is not running loads when it next starts,
+/// and one whose helper has yet to read the last load needs no second one.
 pub fn BrowserIsolates.reload(mut b: BrowserIsolates, input: u64, now_ms: u64) fails { BrowserIsolateError } {
     let i = isolate_index(b, input)?
     if b.rows[i].outbox.len() > OUTBOX_BYTES / 2 { fail BrowserIsolateError.Busy }
     b.rows[i].load_tries = 0
+    if b.rows[i].loading { return }
     if b.rows[i].ready { load_page(mut b.rows[i], now_ms) catch { _ => fail BrowserIsolateError.Busy } }
 }
 

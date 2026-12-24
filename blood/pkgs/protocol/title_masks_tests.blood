@@ -1,0 +1,38 @@
+namespace freemix.protocol
+
+priv fn tmp_ok(mask: WireDesignMask) -> bool {
+    let element = tdp_element(1)
+    element.masks = [mask.clone()]
+    let group = WireDesignGroup { id: 1, name: "All", elements: [1], visible: true, opacity: 9, mask: .Some(mask.clone()) }
+    let ok = tdp_ok([.PutElement { element }])
+    assert tdp_ok([.PutGroup { group }]) == ok
+    ok
+}
+
+test "title masks: masks and drawings travel, and designs without them encode as before" {
+    assert !std.json.encode(tdp_element(1)).contains("mask")
+    assert !std.json.encode(WireDesignGroup { id: 1, name: "All", elements: [1], visible: true, opacity: 9 }).contains("mask")
+    let sources: Vec<WireDesignMaskSource> = [.Rectangle { x: -1, y: 2, width: 3, height: 4, radius: 1 }, .Ellipse { x: 0, y: 0, width: 9, height: 9 },
+        .Path { x: 0, y: 0, width: 9, height: 9, d: "M0 0H1V1z", path_width: 1, path_height: 1, even_odd: true }, .Element { id: 7 }]
+    let element = tdp_element(1)
+    for source in sources {
+        let mask = WireDesignMask { source: source.clone(), invert: true, feather: 5 }
+        assert tmp_ok(mask)
+        element.masks.push(mask)
+    }
+    element.kind = .Drawing { svg: "<svg/>" }
+    let command = TitleDesignCommand.Edit { input: tdp_input(), edits: [.PutElement { element: element.clone() }] }
+    command.validate()?
+    assert std.json.decode<TitleDesignCommand>(std.json.encode(command))? == command
+    let bad: Vec<WireDesignMaskSource> = [.Rectangle { x: 0, y: 0, width: 0, height: 4, radius: 1 }, .Ellipse { x: 0, y: 0, width: 9, height: 0 },
+        .Path { x: 0, y: 0, width: 9, height: 9, d: "", path_width: 1, path_height: 1, even_odd: true },
+        .Path { x: 0, y: 0, width: 9, height: 9, d: std.text.repeat("z", 2_049), path_width: 1, path_height: 1, even_odd: true }, .Element { id: 0 }]
+    for source in bad { assert !tmp_ok(WireDesignMask { source: source.clone() }) }
+    element.masks.push(WireDesignMask { source: .Element { id: 7 } })
+    assert !tdp_ok([.PutElement { element: element.clone() }])
+    element.masks = []
+    for svg in ["", std.text.repeat("x", 32_767)] {
+        element.kind = .Drawing { svg: svg.clone() }
+        assert !tdp_ok([.PutElement { element: element.clone() }])
+    }
+}

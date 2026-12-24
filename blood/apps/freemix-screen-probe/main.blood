@@ -1,0 +1,283 @@
+namespace freemix_screen_probe
+
+// Evidence, not product. It drives the daemon's own capture layer and prints
+// one JSON line for each target, change of state and picture.
+
+priv const USAGE: str = "usage: freemix-screen-probe targets | x11 (display N | key KEY | window SELECTOR) FRAMES LIMIT_MS OUT_DIR WxH (cursor|bare) [X,Y,W,H] | virtual COMPONENT SLOT SECONDS WxH FPS (sound|mute)"
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${text}\n"))
+}
+
+priv fn number(text: str) -> u64 { std.num.parse_u64(text) ?? 0 }
+
+@derive(std.Json)
+priv struct DisplayLine { kind: str, key: str, label: str, width: u64, height: u64 }
+
+@derive(std.Json)
+priv struct WindowLine {
+    kind: str
+    id: u64
+    app: str
+    title: str
+    pid: u64
+    x: i64
+    y: i64
+    width: u64
+    height: u64
+    visible: bool
+}
+
+@derive(std.Json)
+priv struct StateLine { kind: str, ms: u64, state: str, width: u64, height: u64, generation: u64, reopens: u64 }
+
+@derive(std.Json)
+priv struct FrameLine {
+    kind: str
+    ms: u64
+    index: u64
+    width: u64
+    height: u64
+    /// The captured area, before it is fitted into the canvas.
+    area_width: u64
+    area_height: u64
+    generation: u64
+    bytes: u64
+    fnv: u64
+    file: str
+}
+
+@overflow(wrap)
+priv fn fnv(data: [u8]) -> u64 {
+    let h = 14695981039346656037u64
+    for i in 0..data.len() { h = (h ^ data[i].to_u64()) * 1099511628211 }
+    // JSON readers keep 53 bits.
+    h >> 12
+}
+
+priv fn write_ppm(path: str, width: u64, height: u64, rgba: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str("P6\n${width} ${height}\n255\n"))
+    let i = 0u64
+    while i + 4 <= rgba.len() {
+        out.push_bytes(rgba[i..i + 3])
+        i += 4
+    }
+    std.sys.Fs.write_atomic(path, out.view_of())?
+}
+
+priv fn targets() -> u8 needs { freemix.devices.Displays, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match (try freemix.devices.discover(.Screen)) {
+        .Ok(rows) => for d in rows {
+            say(std.json.encode(DisplayLine { kind: "display", key: d.key.clone(), label: d.label.clone(), width: d.width, height: d.height }))
+        },
+        .Err(e) => { say("{\"kind\":\"error\",\"of\":\"displays\",\"error\":\"${std.text.show(e)}\"}"); return 1 },
+    }
+    match (try freemix.devices.screen_windows()) {
+        .Ok(rows) => for w in rows {
+            say(std.json.encode(WindowLine { kind: "window", id: w.id, app: w.app.clone(), title: w.title.clone(), pid: w.pid,
+                x: w.x, y: w.y, width: w.width, height: w.height, visible: w.visible }))
+        },
+        .Err(e) => { say("{\"kind\":\"error\",\"of\":\"windows\",\"error\":\"${std.text.show(e)}\"}"); return 1 },
+    }
+    0
+}
+
+priv fn choose(kind: str, name: str) -> freemix.devices.ScreenTarget
+    needs { freemix.devices.Displays, std.sys.Process, std.sys.Env, std.sys.Fs } fails { freemix.devices.DeviceError } {
+    if kind == "key" { return .Display(freemix.devices.probe(.Screen, name)?) }
+    if kind == "display" {
+        let rows = freemix.devices.discover(.Screen)?
+        let n = number(name)
+        if n == 0 || n > rows.len() { fail freemix.devices.DeviceError.Lost }
+        return .Display(freemix.devices.probe(.Screen, rows[n - 1].key)?)
+    }
+    let rule = freemix.io.screen_live_rule(name) catch { _ => fail freemix.devices.DeviceError.InvalidSelection }
+    let windows = freemix.devices.screen_windows()?
+    let rows = windows.map { w => freemix.io.WindowInfo {
+        id: w.id, app: w.app.clone(), title: w.title.clone(), pid: .Some(w.pid), x: w.x, y: w.y, width: w.width, height: w.height,
+    } }
+    match freemix.io.screen_live_choose(rows, rule) {
+        .Found { index } => .Window(windows[index].clone()),
+        .Missing => fail freemix.devices.DeviceError.Lost,
+        .Ambiguous => fail freemix.devices.DeviceError.Ambiguous,
+    }
+}
+
+priv fn crop_of(text: str) -> Option<freemix.devices.ScreenRegion> {
+    let p = text.split(",")
+    if p.len() != 4 { return .None }
+    .Some(freemix.devices.ScreenRegion { x: number(p[0]), y: number(p[1]), width: number(p[2]), height: number(p[3]) })
+}
+
+priv fn record(args: Vec<str>) -> u8
+    needs { freemix.devices.Displays, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, freemix.live_source.ScreenFeeds } {
+    let target = choose(args[0], args[1]) catch {
+        e => { say("{\"kind\":\"error\",\"of\":\"target\",\"error\":\"${std.text.show(e)}\"}"); return 1 }
+    }
+    let size = args[5].split("x")
+    if size.len() != 2 { std.sys.Stdio.eprintln(USAGE); return 2 }
+    let canvas = freemix.live_source.Canvas { width: number(size[0]), height: number(size[1]),
+        rate: freemix.types.FrameRate { num: 25, den: 1 } }
+    let crop: Option<freemix.devices.ScreenRegion> = if args.len() > 7 { crop_of(args[7]) } else { .None }
+    let loud = std.sys.Env.var("FM_PROBE_SOUND") is .Some(_)
+    let spec = freemix.live_source.ScreenSpec { target, canvas, crop, cursor: args[6] == "cursor", fps: 25, sound: if loud { .System } else { .Off } }
+    let heard: Vec<u8> = []
+    let id = freemix.live_source.ScreenFeeds.open(spec) catch {
+        e => { say("{\"kind\":\"error\",\"of\":\"open\",\"error\":\"${std.text.show(e)}\"}"); return 1 }
+    }
+    let wanted = number(args[2])
+    let limit = number(args[3])
+    let start = std.sys.Clock.now()
+    let last = ""
+    let index = 0u64
+    let turn = 0u64
+    let code: u8 = 3
+    loop {
+        let ms = std.sys.Clock.now().saturating_sub(start) / 1_000_000
+        if ms > limit { break }
+        freemix.live_source.ScreenFeeds.poll()
+        let block = freemix.live_source.ScreenFeeds.read(id, 1920) catch { _ => break }
+        let now = freemix.live_source.ScreenFeeds.status(id) catch { _ => break }
+        let line = "${std.text.show(now.state)} ${now.width}x${now.height} ${now.generation}"
+        if line != last {
+            last = line
+            say(std.json.encode(StateLine { kind: "state", ms, state: std.text.show(now.state), width: now.width, height: now.height,
+                generation: now.generation, reopens: now.reopens }))
+        }
+        if block.audio is .Some(sound) { for v in sound { heard.push_u32_le(v.to_bits()) } }
+        if block.image.take() is .Some(picture) {
+            index += 1
+            let file = "${args[4]}/frame-${index}.ppm"
+            if (try write_ppm(file, canvas.width, canvas.height, picture.data)).is_err() { return 4 }
+            say(std.json.encode(FrameLine { kind: "frame", ms, index, width: canvas.width, height: canvas.height,
+                area_width: now.width, area_height: now.height, generation: now.generation, bytes: picture.data.len(),
+                fnv: fnv(picture.data), file }))
+            if index >= wanted { code = 0; break }
+        }
+        if now.state is .TargetGone { returns: false } { code = 10; break }
+        if now.state is .Failed { .. } { code = 11; break }
+        // With sound, one turn for each frame as in the daemon.
+        turn += 1
+        let due = start + turn * 40_000_000
+        std.sys.Clock.sleep(if loud { std.time.Duration { ns: due.saturating_sub(std.sys.Clock.now()).to_i64() } } else { std.time.millis(5) })
+        continue
+    }
+    let _ = try freemix.live_source.ScreenFeeds.close(id)
+    if loud { let _ = try std.sys.Fs.write_atomic("${args[4]}/sound.raw", heard.view_of()) }
+    say("{\"kind\":\"end\",\"code\":${code},\"frames\":${index}}")
+    code
+}
+
+@derive(std.Json)
+priv struct VirtualLine { kind: str, phase: str, audio: bool, sent: u64, dropped: u64, presented: u64, device_dropped: u64, repaired: u64, late: u64, fault: str }
+
+/// Quarters of known colours, and a bright column that moves four pixels with every frame.
+priv fn test_card(width: u64, height: u64, frame: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(width * height * 4)
+    let bar = frame * 4 % width
+    let at = 0u64
+    for y in 0..height {
+        for x in 0..width {
+            let (r, g, b) = if y >= height - height / 8 { if x / 4 == bar / 4 { (255u8, 255u8, 255u8) } else { (0u8, 0u8, 0u8) } }
+                else if y < height / 2 { if x < width / 2 { (200u8, 10u8, 20u8) } else { (10u8, 200u8, 20u8) } }
+                else if x < width / 2 { (10u8, 20u8, 200u8) } else { (90u8, 100u8, 110u8) }
+            out[at] = r
+            out[at + 1] = g
+            out[at + 2] = b
+            out[at + 3] = 255
+            at += 4
+        }
+    }
+    out
+}
+
+/// Only the bottom eighth changes, so the test spends its time on the product and not on drawing.
+priv fn move_bar(mut card: Vec<u8>, width: u64, height: u64, frame: u64) {
+    if frame == 0 { return }
+    let old = (frame - 1) * 4 % width
+    let new = frame * 4 % width
+    for y in height - height / 8..height {
+        for (left, light) in [(old, 0u8), (new, 255u8)] {
+            for x in left..left + 4 {
+                for c in 0..3 { card[(y * width + x) * 4 + c] = light }
+            }
+        }
+    }
+}
+
+/// The daemon's end of a virtual camera, with the daemon's own feed: a picture and its sound for
+/// each frame, 1 kHz at a half on the left and 2 kHz at a quarter on the right.
+priv fn virtual_camera(args: Vec<str>) -> u8 needs { freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let size = args[3].split("x")
+    let config = freemix.io.virtual_config(freemix.types.VideoDimensions { width: number(size[0]), height: number(size[1]) },
+        freemix.types.FrameRate { num: number(args[4]), den: 1 }, args[5] == "sound") catch { _ => return 2 }
+    let start = std.sys.Clock.now()
+    let feed = freemix.io.VirtualFeed.open(number(args[1]), 1, config, start / 1_000_000) catch { _ => return 2 }
+    let env: Vec<str> = ["PATH=/usr/bin:/bin", "LC_ALL=C"]
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(v) { env.push("XDG_RUNTIME_DIR=${v}") }
+    let child = freemix.process.Processes.start(freemix.process.ProcSpec { program: args[0].clone(),
+        args: ["freemix-device-bridge", "${freemix.io.BRIDGE_VERSION}"], stdin: true, stdout: true, stderr_limit: 4096, env: .Some(env) }) catch { _ => return 3 }
+    let fault = ""
+    let frame = 0u64
+    let stopping = false
+    let due = 0u64
+    let card = test_card(config.mode.width, config.mode.height, 0)
+    let late = 0u64
+    while fault.is_empty() {
+        let now = std.sys.Clock.now()
+        let ms = now / 1_000_000
+        for _ in 0..64 {
+            let from = feed.host.reader.filled
+            let got = freemix.process.Processes.read(child, .Stdout, mut feed.host.reader.buffer[from..]) catch { _ => { fault = "read"; break } }
+            match got {
+                .Moved { bytes } => feed.received(bytes, ms) catch { e => { fault = std.text.show(e) } },
+                .Blocked => break,
+                .Closed => { if !stopping { fault = "closed" }; break },
+            }
+            if !fault.is_empty() || feed.host.phase == .Ended { break }
+        }
+        if feed.finished(ms) { break }
+        if feed.overdue(ms) is .Some(e) { fault = std.text.show(e) }
+        if feed.host.phase == .Running && now >= due {
+            if due == 0 { due = now }
+            due += 1_000_000_000 / number(args[4])
+            let (first, count) = freemix.io.bridge_samples(config.mode.rate, frame) catch { _ => return 2 }
+            let sound: Vec<f32> = []
+            for i in first..first + count {
+                sound.push(0.5 * std.f32.sin(2.0 * 3.1415927 * ((i * 1000 % 48000).to_f32() / 48000.0)))
+                sound.push(0.25 * std.f32.sin(2.0 * 3.1415927 * ((i * 2000 % 48000).to_f32() / 48000.0)))
+            }
+            if std.sys.Clock.now() > due { late += 1 }
+            move_bar(mut card, config.mode.width, config.mode.height, frame)
+            let _ = feed.offer(frame, card, sound, ms) catch { e => { fault = std.text.show(e); .Closed } }
+            frame += 1
+        }
+        while !feed.host.outbox.is_empty() {
+            let end = std.num.min<u64>(feed.host.outbox.next().len(), 1_048_576)
+            let sent = freemix.process.Processes.write(child, .Stdin, feed.host.outbox.next()[0..end]) catch { _ => { fault = "write"; break } }
+            if sent is .Moved { bytes } { feed.host.outbox.sent(bytes) } else { break }
+        }
+        if !stopping && now > start + number(args[2]) * 1_000_000_000 { feed.stop(ms); stopping = true }
+        std.sys.Clock.sleep(std.time.Duration { ns: 500_000 })
+    }
+    let s = feed.status()
+    say(std.json.encode(VirtualLine { kind: "virtual", phase: std.text.show(s.phase), audio: config.channels > 0, sent: s.sent, dropped: s.dropped,
+        presented: s.presented, device_dropped: s.device_dropped, repaired: s.repaired, late, fault: fault.clone() }))
+    if (try freemix.process.Processes.stderr(child)) is .Ok(tail) { std.sys.Stdio.eprintln(std.text.from_utf8_lossy(tail.bytes.view_of())) }
+    let _ = try freemix.process.Processes.abort(child)
+    if fault.is_empty() { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.FsSys } { provide { freemix.devices.Displays, std.sys.Env.Snapshot, freemix.process.Processes.Posix } {
+        if args.len() == 1 && args[0] == "targets" { return targets() }
+        if args.len() == 7 && args[0] == "virtual" { return virtual_camera(args[1..].to_vec()) }
+        if (args.len() == 8 || args.len() == 9) && args[0] == "x11" {
+            return provide { freemix.live_source.ScreenFeeds.Tools } { record(args[1..].to_vec()) }
+        }
+    } }
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}

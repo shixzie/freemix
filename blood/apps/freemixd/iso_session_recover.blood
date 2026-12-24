@@ -1,0 +1,167 @@
+namespace freemixd_main
+
+@derive(Copy, Eq, Show)
+priv struct SessionRecovery {
+    /// Interrupted manifests completed from the files.
+    repaired: u64 = 0
+    /// Lost manifests made again from the files alone.
+    rebuilt: u64 = 0
+    /// Sessions that another process is still recording.
+    busy: u64 = 0
+    failed: u64 = 0
+}
+
+/// Every real directory that this launch may record into.
+priv fn session_grants(options: DaemonRuntimeOptions, cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    let dirs: Vec<str> = []
+    if options.native is .Some(config) {
+        for file in [config.record_program.clone(), config.record_program_2.clone()] { if file is .Some(path) { paths.push(path.clone()) } }
+        if !paths.is_empty() && recording_fallback(config, cwd) is .Some(dir) { dirs.push(dir.clone()) }
+    }
+    for grant in options.iso.grants { paths.push(grant.path.clone()) }
+    if !options.iso.grants.is_empty() && options.iso.fallback is .Some(dir) { dirs.push(dir.clone()) }
+    let out: Vec<str> = []
+    for path in paths {
+        if (try iso_real_path(path, cwd)) is .Ok(real) {
+            let dir = freemix.persistence.path_parent(real)
+            if !out.contains(dir) { out.push(dir) }
+        }
+    }
+    for dir in dirs { if (try iso_real_dir(dir, cwd)) is .Ok(real) && !out.contains(real) { out.push(real.clone()) } }
+    out
+}
+
+/// Run after the movies themselves have been repaired. It never stops a launch.
+priv fn recover_sessions(options: DaemonRuntimeOptions) needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio } {
+    let cwd = std.sys.cwd() catch { _ => return }
+    let r = recover_session_dirs(session_grants(options, cwd))
+    if r != (SessionRecovery {}) {
+        std.sys.Stdio.eprintln("FREEMIXD_SESSION_RECOVERY\tv=1\trepaired=${r.repaired}\trebuilt=${r.rebuilt}\tbusy=${r.busy}\tfailed=${r.failed}")
+    }
+}
+
+/// Reads and writes only in `dirs`: a manifest can name any path, but it grants none.
+priv fn recover_session_dirs(dirs: Vec<str>) -> SessionRecovery needs { std.sys.Fs } {
+    let r = SessionRecovery {}
+    let ids: Vec<str> = []
+    for dir in dirs { for id in freemix.record.list_sessions(dir) { if !ids.contains(id) { ids.push(id.clone()) } } }
+    // Recordings that some readable manifest already describes.
+    let claimed: Vec<str> = []
+    for id in ids { for dir in dirs { if freemix.record.load_session(dir, id) is .Loaded { manifest } { claim_files(mut claimed, manifest, dir) } } }
+    for id in ids { recover_one_session(id, dirs, mut claimed, mut r) }
+    r
+}
+
+priv fn claim_files(mut claimed: Vec<str>, m: freemix.record.SessionManifest, dir: str) {
+    for f in m.files { if freemix.record.absolute_path(dir, f.file) is .Some(path) && !claimed.contains(path) { claimed.push(path.clone()) } }
+}
+
+/// The copy that saw most: a finished one, or else the last one written.
+priv fn session_rank(m: freemix.record.SessionManifest) -> (u64, u64) {
+    let seen = m.switches_known_to
+    for f in m.files { seen = std.num.max<u64>(seen, f.gaps_known_to) }
+    (match m.state { .Complete => 3, .Recovered => 2, .Rebuilt => 0, .Recording => 1 }, seen)
+}
+
+priv fn recover_one_session(id: str, dirs: Vec<str>, mut claimed: Vec<str>, mut r: SessionRecovery) needs { std.sys.Fs } {
+    let homes: Vec<str> = []
+    let damaged: Vec<str> = []
+    let best: Option<(str, freemix.record.SessionManifest)> = .None
+    let differ = false
+    for dir in dirs {
+        match freemix.record.load_session(dir, id) {
+            .Missing => continue,
+            .Damaged => damaged.push(dir.clone()),
+            .Loaded { manifest: m } => {
+                if m.state == .Recording { differ = true }
+                if best is .Some((_, old)) && session_rank(old) >= session_rank(m) { homes.push(dir.clone()); continue }
+                best = .Some((dir.clone(), m.clone()))
+            },
+        }
+        homes.push(dir.clone())
+    }
+    let (home, m) = match best {
+        .Some((dir, m)) => (dir.clone(), m.clone()),
+        .None => {
+            if damaged.is_empty() { return }
+            let Option.Some(built) = rebuild_from_files(id, damaged[0], dirs, claimed) else {
+                r.failed += 1
+                return
+            }
+            claim_files(mut claimed, built, damaged[0])
+            r.rebuilt += 1
+            (damaged[0].clone(), move built)
+        },
+    }
+    if !differ && damaged.is_empty() { return }
+    if m.state == .Recording {
+        let .Some(found) = find_session_takes(m, home, dirs) else {
+            r.busy += 1
+            return
+        }
+        m = freemix.record.repair_session(m, found, home)
+        r.repaired += 1
+    }
+    for dir in homes {
+        // Keep what could not be read, for someone who can.
+        if damaged.contains(dir) {
+            let path = std.path.join(dir, freemix.record.session_leaf(id))
+            if (try std.sys.Fs.rename(path, "${path}.damaged")).is_err() { r.failed += 1; continue }
+        }
+        let .Some(own) = freemix.record.rebase_session(m, home, dir) else { r.failed += 1; continue }
+        if (try freemix.record.save_session(own, dir)).is_err() { r.failed += 1; continue }
+        let _ = try freemix.record.save_session_edl(own, dir)
+    }
+}
+
+/// What is on disk for each unfinished take, or `.None` while one is still being recorded.
+priv fn find_session_takes(m: freemix.record.SessionManifest, home: str, dirs: Vec<str>)
+    -> Option<Vec<freemix.record.SessionTakeFound>> needs { std.sys.Fs } {
+    let out: Vec<freemix.record.SessionTakeFound> = []
+    for f in m.files {
+        if f.part != 1 || !(m.files.any { g => g.take == f.take && g.state == .Recording }) { continue }
+        let .Some(path) = freemix.record.absolute_path(home, f.file) else { continue }
+        if !dirs.contains(freemix.persistence.path_parent(path)) { continue }
+        if path.ends_with(".mp4") {
+            if freemix.live_sink.recording_busy(path, dirs) { return .None }
+            if freemix.live_sink.recorded_movie(path, dirs) is .Some(movie) {
+                let (pieces, _) = movie_pieces(movie)
+                // Finalized by its own recorder only if every file has its hash.
+                let whole = movie.finished && movie.lost == 0 && (movie.pieces.all { p => p.sha256.is_some() })
+                out.push(freemix.record.SessionTakeFound { take: f.take, pieces: move pieces, complete: whole })
+                continue
+            }
+        }
+        // Other containers have no committed count.
+        if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind == .File {
+            out.push(freemix.record.SessionTakeFound { take: f.take, pieces: [freemix.record.SessionPiece {
+                path: path.clone(), frames: .None, size: .Some(st.len),
+            }] })
+        }
+    }
+    .Some(move out)
+}
+
+/// Every manifest copy is unreadable. The recordings in `home` that carry a
+/// timecode and belong to no other session are its files.
+priv fn rebuild_from_files(id: str, home: str, dirs: Vec<str>, claimed: Vec<str>) -> Option<freemix.record.SessionManifest>
+    needs { std.sys.Fs } {
+    let orphans: Vec<freemix.record.SessionOrphan> = []
+    let rate: Option<(u64, u64)> = .None
+    for name in freemix.live_sink.recorded_names(home) {
+        let path = std.path.join(home, name)
+        if claimed.contains(path) || freemix.live_sink.recording_busy(path, dirs) { continue }
+        let .Some(movie) = freemix.live_sink.recorded_movie(path, dirs) else { continue }
+        if movie.pieces.is_empty() || !movie.finished { continue }
+        let .Some(number) = freemix.live_sink.recorded_timecode(movie.pieces[0].path) else { continue }
+        let own = (movie.fps_num, movie.fps_den)
+        if rate is .Some(first) && first != own { continue }
+        rate = .Some(own)
+        let whole = movie.lost == 0 && (movie.pieces.all { p => p.sha256.is_some() })
+        let (pieces, _) = movie_pieces(movie)
+        orphans.push(freemix.record.SessionOrphan { number, pieces: move pieces, complete: whole })
+    }
+    let .Some((num, den)) = rate else { return .None }
+    freemix.record.rebuild_session(id, orphans, num, den, home)
+}

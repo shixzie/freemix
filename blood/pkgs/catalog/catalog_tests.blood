@@ -1,0 +1,189 @@
+namespace freemix.catalog
+
+priv const HEAD: str = "msgid \"\"\nmsgstr \"\"\n\"Language: de\\n\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n\n"
+
+priv fn message(surface: str, en: str, text: str) -> str { "msgctxt \"${catalog_id(surface, en)}\"\nmsgid \"${en}\"\nmsgstr \"${text}\"\n\n" }
+
+priv fn german(body: str) -> Catalog {
+    let (loaded, bad) = catalog_from_po("de.po", "de", "${HEAD}${body}")
+    assert bad == []
+    loaded ?? Catalog { tag: "none" }
+}
+
+priv fn refused(text: str) -> str {
+    match (try read_po(text)) { .Ok(_) => "accepted", .Err(e) => e.message() }
+}
+
+test "catalogs: patterns match only one way" {
+    let parts = catalog_parts("Input {n} of {all}{{x}}") ?? []
+    assert catalog_match(parts.view_of(), "Input 3 of 8{x}") == .Some([("n", "3"), ("all", "8")].to_vec())
+    assert catalog_match(parts.view_of(), "Input 3 of 8").is_none()
+    // "a of b of c" can be divided twice, so nothing is guessed.
+    let open = catalog_parts("{a} of {b}") ?? []
+    assert catalog_match(open.view_of(), "one of two of three").is_none()
+    assert catalog_parts("{a").is_none() && catalog_parts("a}").is_none() && catalog_parts("{a b}").is_none()
+}
+
+test "catalogs: export then import gives the same file" {
+    let messages = scan_catalog("studio", [("a.blood", r##"
+        fn row(o: str, en: str, es: str, does: str, hace: str) {}
+        fn demo() {
+            // guide_text("a comment", "un comentario")
+            row(o, "List item {n}", "Elemento {n}", "Say \"hi\"\n${s.count()} times", "Di \"hola\"\n${s.count()} veces")
+            freemix.ui.guide_text("Key", "Tecla")
+            freemix.ui.guide_text("Key", "Croma")
+            tip("<h1>${guide_text("Inside", "Dentro").pick(l)}</h1>")
+            tip("Fast. / Rápido.")
+        }
+        fn some_phrases() { [("Wait.", "Espera."), ("No {why}", "Sin {why}")] }
+        fn short(english: str) -> str { match english { "Cut" | "Snip" => "Corte", _ => "" } }
+    "##)])
+    let entries = catalog_entries(messages.view_of())
+    assert entries.len() == 10
+    for tag in ["", "en", "es"] {
+        let file = catalog_file(entries.view_of(), tag)
+        let text = write_po(file)
+        let again = read_po(text) catch { e => { assert e.message() == ""; return } }
+        assert write_po(again) == text
+        assert again.header == file.header
+        for i in 0..file.entries.len() { assert PoEntry { line: 0, ..again.entries[i].clone() } == file.entries[i] }
+        if tag == "es" {
+            let (count, bad) = check_catalog("es.po", "es", text, entries.view_of())
+            assert bad == [] && count == 10
+        }
+    }
+    assert entries.any({ e => e.0.en == "Say \"hi\"\n{count} times" && e.1 == "Di \"hola\"\n{count} veces" })
+    assert entries.any({ e => e.0.en == "Snip" && e.1 == "Corte" })
+    let keys: u64 = 0
+    for e in entries { if e.0.en == "Key" && e.0.id.split(".").len() == 3 { keys += 1 } }
+    assert keys == 2
+}
+
+test "catalogs: a value has one name in both languages" {
+    let messages = scan_catalog("studio", [("a.blood", r##"
+        fn demo() {
+            guide_text("${why.en} Try ${n}.", "Intenta ${n}. ${why.es}")
+            guide_text("Now ${if on { "on" } else { "off" }}", "Ahora ${if on { "sí" } else { "no" }}")
+            guide_text("${if a { "x" } else { "y" }} or ${if b { "x" } else { "y" }}", "${if b { "z" } else { "w" }} o ${if a { "z" } else { "w" }}")
+        }
+    "##)])
+    assert messages.any({ m => m.en == "{why} Try {n}." && m.es == "Intenta {n}. {why}" })
+    assert messages.any({ m => m.en == "Now {value}" && m.es == "Ahora {value}" })
+    // Two of them could stand in any order, so nothing is guessed.
+    assert messages.any({ m => m.en == "{value} or {value2}" && m.es == "" })
+}
+
+test "catalogs: plural forms and long texts survive the file" {
+    let file = PoFile { header: [("Language", "ar"), ("Content-Type", "text/plain; charset=UTF-8")].to_vec(), entries: [
+        PoEntry { id: "cli.x", en: "{n} file", plural: .Some("{n} files"), texts: ["a", "b", "c", "d", "e", "f"].to_vec(), fuzzy: true },
+        PoEntry { id: "cli.y", en: "one\ntwo\tthree \\ \"four\"", texts: [""].to_vec() }].to_vec() }
+    let text = write_po(file)
+    assert text.contains("msgid_plural \"{n} files\"\nmsgstr[0] \"a\"\n") && text.contains("msgstr[5] \"f\"\n")
+    let again = read_po(text) catch { e => { assert e.message() == ""; return } }
+    assert write_po(again) == text
+    assert again.entries[0].plural == .Some("{n} files") && again.entries[0].texts.len() == 6 && again.entries[0].fuzzy
+}
+
+test "catalogs: malformed files are refused with the line" {
+    assert refused("") == "the file has no header"
+    assert refused("msgid \"a\"\nmsgstr \"b\"\n") == "line 1: a message needs a msgctxt with its ID"
+    assert refused("${HEAD}msgctxt \"x\"\nmsgid \"a\"\n") == "line 7: the message has no msgstr"
+    assert refused("${HEAD}msgctxt \"x\"\nmsgid \"a\"\nmsgstr \"b\n") == "line 8: expected a quoted text"
+    assert refused("${HEAD}msgctxt \"x\"\nmsgid \"a\"\nmsgstr \"\\x41\"\n") == "line 8: unknown escape; use \\n, \\t, \\\" or \\\\"
+    assert refused("${HEAD}msgctxt \"x\"\nmsgstr \"b\"\n") == "line 7: msgstr is out of order"
+    assert refused("${HEAD}domain \"x\"\n") == "line 6: unknown keyword"
+    assert refused("${HEAD}${message("cli", "a", "b")}${message("cli", "a", "c")}") == "line 10: duplicate ID ${catalog_id("cli", "a")}, first on line 6"
+    assert refused(HEAD.replace("UTF-8", "latin1")) == "Content-Type must be text/plain; charset=UTF-8"
+    let long = ""
+    for _ in 0..MAX_CATALOG_TEXT_BYTES + 1 { long.push("x") }
+    assert refused("${HEAD}msgctxt \"x\"\nmsgid \"a\"\nmsgstr \"${long}\"\n") == "line 8: a text is longer than 8192 bytes"
+    let huge = HEAD.clone()
+    while huge.len() <= MAX_PO_BYTES { huge.push("# ${long}\n") }
+    assert refused(huge) == "the file is larger than 4194304 bytes"
+}
+
+test "catalogs: wrong values and unknown IDs fall back to English" {
+    let good = message("cli", "missing value for {option}", "Wert für {option} fehlt")
+    let wrong = message("cli", "unknown input {input}", "unbekannter Eingang {name}")
+    let twice = message("cli", "a {x}", "b {x} {x}")
+    let strange = "msgctxt \"cli.000000000000\"\nmsgid \"on\"\nmsgstr \"an\"\n\n"
+    let hidden = message("cli", "Stop", "Halt\u{202E}")
+    let (loaded, bad) = catalog_from_po("de.po", "de", "${HEAD}${good}${wrong}${twice}${strange}${hidden}")
+    let lines: Vec<str> = []
+    for p in bad { lines.push(p.message()) }
+    assert lines == ["de.po:10: ${catalog_id("cli", "unknown input {input}")}: the values differ: expected {input}, found {name}",
+        "de.po:14: ${catalog_id("cli", "a {x}")}: the values differ: expected {x}, found {x} {x}",
+        "de.po:18: cli.000000000000: unknown ID for this English text",
+        "de.po:22: ${catalog_id("cli", "Stop")}: a hidden direction or control character"]
+    let .Some(c) = loaded else { assert false; return }
+    assert c.count == 1
+    provide { Catalogs.Loaded([move c].to_vec()) } {
+        assert Catalogs.text("de", "cli", "missing value for --name", "falta el valor de --name") == "Wert für --name fehlt"
+        assert Catalogs.text("de-AT", "cli", "missing value for --name", "") == "Wert für --name fehlt"
+        assert Catalogs.text("de", "cli", "unknown input 4", "entrada desconocida 4") == "unknown input 4"
+        assert Catalogs.text("de", "web", "missing value for --name", "") == "missing value for --name"
+        assert Catalogs.resolve("de_AT.UTF-8") == .Some("de-AT") && Catalogs.resolve("fr").is_none() && Catalogs.resolve("C").is_none()
+    }
+    // The source changed since: the ID is right, but nobody asks for it.
+    let (count, stale) = check_catalog("de.po", "de", "${HEAD}${message("cli", "gone", "weg")}", [])
+    assert count == 1 && stale.len() == 1 && stale[0].detail == "unknown ID; the source has no such message now"
+    let (none, other) = catalog_from_po("fr.po", "fr", HEAD)
+    assert none.is_none() && other[0].message() == "fr.po: the header names the language `de`, the file name `fr`"
+}
+
+test "catalogs: a file can change one built-in message" {
+    let head = HEAD.replace("de", "es")
+    let (loaded, bad) = catalog_from_po("es.po", "es", "${head}${message("web", "Outputs", "Destinos")}")
+    let .Some(c) = loaded else { assert false; return }
+    assert bad == []
+    provide { Catalogs.Loaded([move c].to_vec()) } {
+        assert Catalogs.text("es", "web", "Outputs", "Salidas") == "Destinos"
+        assert Catalogs.text("es", "web", "Inputs", "Entradas") == "Entradas"
+        assert Catalogs.text("en", "web", "Outputs", "Salidas") == "Outputs"
+    }
+}
+
+test "catalogs: a translation is never evaluated" {
+    let c = german(message("cli", "a {x}", "{{x}} $$(id) %s {x}"))
+    assert c.find("cli", "a {x}$$(id)", "") == .Some("{x} $$(id) %s {x}$$(id)")
+}
+
+priv fn row(tag: str) -> str {
+    let l = display_locale(tag)
+    "${l.decimal(1_234_567, 2)} ${l.whole(1_234)} ${l.whole(-1_234_567)} ${l.percent(1_250)} ${l.date(2026, 3, 9) ?? ""} ${l.duration(3_723)} ${l.twelve} ${l.first_weekday}"
+}
+
+test "catalogs: numbers, dates and durations for each locale" {
+    assert row("en") == "12,345.67 1,234 -1,234,567 12.5% 3/9/2026 1:02:03 true 0"
+    assert row("es") == "12.345,67 1234 -1.234.567 12,5\u{A0}% 9/3/2026 1:02:03 false 1"
+    assert row("de") == "12.345,67 1.234 -1.234.567 12,5\u{A0}% 09.03.2026 1:02:03 false 1"
+    assert row("ar") == "12,345.67 1,234 -1,234,567 12.5% 9/3/2026 1:02:03 true 6"
+    assert row("es-MX").starts_with("12,345.67 1234 ")
+    assert display_locale("de").date(2026, 2, 29).is_none() && display_locale("de").date(2028, 2, 29) == .Some("29.02.2028")
+    assert display_locale("de").restyle("-6.5") == "-6,5" && display_locale("de").restyle("01:02:03:04") == "01:02:03:04"
+    assert display_locale("en").decimal(std.i64.MIN, 0) == "-9,223,372,036,854,775,808"
+}
+
+test "catalogs: names keep their own direction" {
+    for name in ["كاميرا ١", "מצלמה 2"] {
+        let c = german(message("cli", "unknown input {input}", "unbekannter Eingang {input}"))
+        assert c.find("cli", "unknown input ${name}", "") == .Some("unbekannter Eingang \u{2068}${name}\u{2069}")
+    }
+    assert catalog_isolate("a\u{202E}b\u{2069}") == "\u{2068}ab\u{2069}"
+    assert catalog_rtl("ar") && catalog_rtl("he-IL") && catalog_rtl(PSEUDO_TAG) && !catalog_rtl("de")
+}
+
+test "catalogs: a page changes its words and never a name or a tag" {
+    let save = catalog_mark("Save", "Guardar")
+    let count = catalog_mark("Up to <b>${save}</b> &amp; go", "Hasta <b>${save}</b> &amp; ir")
+    let page = "<html lang='${catalog_mark("en", "es")}' dir='${catalog_mark("ltr", "ltr")}'><p title='${save}'>Save ${count}</p>${catalog_mark("-6.5", "-6,5")}"
+    assert catalog_unmark(page, false) == "<html lang='en' dir='ltr'><p title='Save'>Save Up to <b>Save</b> &amp; go</p>-6.5"
+    assert catalog_unmark(page, true) == "<html lang='es' dir='ltr'><p title='Guardar'>Save Hasta <b>Guardar</b> &amp; ir</p>-6,5"
+    let c = german("${message("web", "Save", "<i>'Sichern'")}${message("web", "Up to", "Bis")}")
+    provide { Catalogs.Loaded([move c].to_vec()) } {
+        assert catalog_page(page, "de", "web") == "<html lang='de' dir='ltr'><p title='&lt;i&gt;&#39;Sichern&#39;'>Save Bis <b>&lt;i&gt;&#39;Sichern&#39;</b> &amp; go</p>-6,5"
+        assert catalog_page(page, "es", "web") == catalog_unmark(page, true)
+        let mirror = catalog_page(page, PSEUDO_TAG, "web")
+        assert mirror.starts_with("<html lang='ar-XB' dir='rtl'>") && mirror.contains("\u{200F}\u{202E}Save\u{202C}\u{200F}")
+    }
+}

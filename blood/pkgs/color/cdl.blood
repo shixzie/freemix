@@ -1,0 +1,286 @@
+namespace freemix.color
+
+// The ASC Color Decision List, version 1.2, and its XML files.
+//   SOP  out = clamp(in * slope + offset) ^ power      for each channel
+//   SAT  luma = 0.2126 R + 0.7152 G + 0.0722 B
+//        out = clamp(luma + saturation * (in - luma))
+// Both clamps are to 0..1. A picture in light with values above white uses the
+// form for extended ranges instead: nothing is clamped, and a negative value
+// passes the power as it is. Inside 0..1 the two agree.
+
+@derive(Copy, Eq, Show)
+pub struct Cdl {
+    pub slope: [f64; 3]
+    pub offset: [f64; 3]
+    pub power: [f64; 3]
+    pub saturation: f64
+}
+
+pub fn Cdl.neutral() -> Cdl { Cdl { slope: [1.0; 3], offset: [0.0; 3], power: [1.0; 3], saturation: 1.0 } }
+
+@inline @budget(max_heap_allocs: 0)
+priv fn cdl_clamp(v: f64) -> f64 { if v > 1.0 { 1.0 } else if v > 0.0 { v } else { 0.0 } }
+
+/// Slope, offset and power of channel `i`.
+@inline @budget(max_heap_allocs: 0)
+pub fn Cdl.sop(c: Cdl, i: u64, value: f64, clamped: bool) -> f64 {
+    let v = value * c.slope[i] + c.offset[i]
+    if clamped { v = cdl_clamp(v) }
+    if v <= 0.0 || c.power[i] == 1.0 { v } else { std.f64.pow(v, c.power[i]) }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn Cdl.saturate(c: Cdl, rgb: [f64; 3], clamped: bool) -> [f64; 3] {
+    if c.saturation == 1.0 { return rgb }
+    let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+    let out = rgb
+    for i in 0..3 {
+        let v = luma + c.saturation * (rgb[i] - luma)
+        out[i] = if clamped { cdl_clamp(v) } else { v }
+    }
+    out
+}
+
+pub fn Cdl.apply(c: Cdl, rgb: [f64; 3], clamped: bool) -> [f64; 3] {
+    c.saturate([c.sop(0, rgb[0], clamped), c.sop(1, rgb[1], clamped), c.sop(2, rgb[2], clamped)], clamped)
+}
+
+// ---- Files -----------------------------------------------------------------
+
+/// A `.ccc` with thousands of corrections is still far below this.
+pub const MAX_CDL_FILE_BYTES: u64 = 1_048_576
+pub const MAX_CDL_CORRECTIONS: u64 = 1_024
+priv const MAX_CDL_DEPTH: u64 = 16
+
+/// `at` is a byte of the file.
+@derive(Eq, Show)
+pub enum CdlFileError {
+    TooLarge { bytes: u64 }
+    /// Not XML as these files use it. A DTD, an entity of its own or a
+    /// processing instruction after the first is refused here too.
+    Malformed { at: u64 }
+    TooDeep { at: u64 }
+    /// Not three numbers, or not one for saturation.
+    BadNumbers { at: u64 }
+    OutOfRange { field: str }
+    Repeated { at: u64 }
+    TooMany
+    NoCorrection
+}
+
+/// One `ColorCorrection`, as wheels with neutral lift. Numbers finer than a
+/// millionth are rounded.
+@derive(Eq, Show)
+pub struct CdlCorrection {
+    pub id: str
+    pub wheels: GradeWheels
+}
+
+priv fn xml_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.' || b == ':'
+}
+
+priv fn xml_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+/// After any namespace prefix.
+priv fn xml_local(name: str) -> str {
+    let from: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == ':' { from = i + 1 } }
+    name[from..name.len()].clone()
+}
+
+/// The five entities that XML itself defines; anything else is refused.
+priv fn xml_plain(text: str, at: u64) -> str fails { CdlFileError } {
+    if !text.contains("&") { return text.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != '&' {
+            let from = i
+            while i < text.len() && text.byte(i) != '&' { i += 1 }
+            out.push(text[from..i])
+            continue
+        }
+        let rest = text[i..text.len()]
+        let known = false
+        for (name, plain) in [("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'")] {
+            if rest.starts_with(name) {
+                out.push(plain)
+                i += name.len()
+                known = true
+                break
+            }
+        }
+        if !known { fail CdlFileError.Malformed { at: at + i } }
+    }
+    out
+}
+
+priv fn cdl_numbers(text: str, count: u64, at: u64, field: str, low: i32, high: i32) -> Vec<i32> fails { CdlFileError } {
+    let words = text.split_whitespace()
+    if words.len() != count { fail CdlFileError.BadNumbers { at } }
+    let out: Vec<i32> = []
+    for word in words {
+        let v = std.num.parse_f64(word) catch { _ => fail CdlFileError.BadNumbers { at } }
+        if !std.f64.is_finite(v) { fail CdlFileError.BadNumbers { at } }
+        let scaled = v * DEPTH_UNIT.to_f64()
+        if scaled < low.to_f64() - 0.5 || scaled > high.to_f64() + 0.5 { fail CdlFileError.OutOfRange { field: field.clone() } }
+        let whole = std.f64.floor(scaled + 0.5)
+        out.push(std.num.clamp(whole.to_i64(), low.to_i64(), high.to_i64()).to_i32())
+    }
+    move out
+}
+
+priv struct CdlOpen { id: str, wheels: GradeWheels, seen: [bool; 4], depth: u64 }
+
+priv fn cdl_wheel(v: [i32], master: i32) -> GradeWheel { GradeWheel { master, red: v[0], green: v[1], blue: v[2] } }
+
+/// Takes the text of one element inside a correction.
+priv fn cdl_value(mut open: CdlOpen, name: str, text: str, at: u64) fails { CdlFileError } {
+    let which: u64 = match name { "Slope" => 0, "Offset" => 1, "Power" => 2, "Saturation" => 3, _ => return }
+    if open.seen[which] { fail CdlFileError.Repeated { at } }
+    open.seen[which] = true
+    match which {
+        0 => { open.wheels.gain = cdl_wheel(cdl_numbers(text, 3, at, "gain", 0, MAX_DEPTH_GAIN)?, DEPTH_UNIT) },
+        1 => { open.wheels.offset = cdl_wheel(cdl_numbers(text, 3, at, "offset", -MAX_DEPTH_OFFSET, MAX_DEPTH_OFFSET)?, 0) },
+        2 => { open.wheels.power = cdl_wheel(cdl_numbers(text, 3, at, "power", MIN_DEPTH_POWER, MAX_DEPTH_POWER)?, DEPTH_UNIT) },
+        _ => { open.wheels.saturation = cdl_numbers(text, 1, at, "wheel_saturation", 0, MAX_DEPTH_SATURATION)?[0] },
+    }
+}
+
+/// The value of attribute `id` in a start tag, and nothing for the others.
+priv fn cdl_tag_id(tag: str, at: u64) -> str fails { CdlFileError } {
+    let i: u64 = 0
+    let id = ""
+    loop {
+        while i < tag.len() && xml_space(tag.byte(i)) { i += 1 }
+        if i == tag.len() { return id }
+        let from = i
+        while i < tag.len() && xml_name_byte(tag.byte(i)) { i += 1 }
+        let name = tag[from..i].clone()
+        while i < tag.len() && xml_space(tag.byte(i)) { i += 1 }
+        if name.is_empty() || i >= tag.len() || tag.byte(i) != '=' { fail CdlFileError.Malformed { at: at + i } }
+        i += 1
+        while i < tag.len() && xml_space(tag.byte(i)) { i += 1 }
+        if i >= tag.len() || (tag.byte(i) != '"' && tag.byte(i) != '\'') { fail CdlFileError.Malformed { at: at + i } }
+        let quote = tag.byte(i)
+        i += 1
+        let start = i
+        while i < tag.len() && tag.byte(i) != quote { i += 1 }
+        if i >= tag.len() { fail CdlFileError.Malformed { at: at + i } }
+        if name == "id" { id = xml_plain(tag[start..i].clone(), at + start)? }
+        i += 1
+    }
+}
+
+/// Reads a `.cc`, `.ccc` or `.cdl` file: every correction in it, in order.
+/// The file may come from anybody. Nothing in it is ever looked up elsewhere.
+pub fn read_cdl_file(source: str) -> Vec<CdlCorrection> fails { CdlFileError } {
+    if source.len() > MAX_CDL_FILE_BYTES { fail CdlFileError.TooLarge { bytes: source.len() } }
+    let out: Vec<CdlCorrection> = []
+    let names: Vec<str> = []
+    let open: Option<CdlOpen> = .None
+    let rooted = false
+    // Text since the last tag, for the innermost element.
+    let text = ""
+    let i: u64 = if source.starts_with("\u{FEFF}") { 3 } else { 0 }
+    let begin = i
+    while i < source.len() {
+        if source.byte(i) != '<' {
+            let from = i
+            while i < source.len() && source.byte(i) != '<' { i += 1 }
+            let piece = source[from..i]
+            if names.is_empty() {
+                if !piece.trim().is_empty() { fail CdlFileError.Malformed { at: from } }
+            } else { text.push(xml_plain(piece.clone(), from)?) }
+            continue
+        }
+        let at = i
+        let rest = source[i..source.len()]
+        if rest.starts_with("<!--") {
+            let end = source[i + 4..source.len()].find("-->") catch { _ => fail CdlFileError.Malformed { at } }
+            i += 4 + end + 3
+            continue
+        }
+        if rest.starts_with("<?") {
+            // The declaration, and only as the first thing.
+            let end = rest.find("?>") catch { _ => fail CdlFileError.Malformed { at } }
+            if at != begin || !rest.starts_with("<?xml") { fail CdlFileError.Malformed { at } }
+            i += end + 2
+            continue
+        }
+        if rest.starts_with("<!") { fail CdlFileError.Malformed { at } }
+        // The end of the tag, but not one inside a quoted value.
+        let end = i + 1
+        let quote: u8 = 0
+        while end < source.len() {
+            let b = source.byte(end)
+            if quote != 0 { if b == quote { quote = 0 } }
+            else if b == '"' || b == '\'' { quote = b }
+            else if b == '>' { break }
+            else if b == '<' { fail CdlFileError.Malformed { at: end } }
+            end += 1
+        }
+        if end >= source.len() { fail CdlFileError.Malformed { at } }
+        let closing = source.byte(i + 1) == '/'
+        let from = if closing { i + 2 } else { i + 1 }
+        let stop = from
+        while stop < end && xml_name_byte(source.byte(stop)) { stop += 1 }
+        let name = source[from..stop].clone()
+        if name.is_empty() { fail CdlFileError.Malformed { at } }
+        i = end + 1
+        let ended = closing
+        if !closing {
+            let single = source.byte(end - 1) == '/' && end - 1 >= stop
+            let tail = if single { end - 1 } else { end }
+            if tail > stop && !xml_space(source.byte(stop)) { fail CdlFileError.Malformed { at: stop } }
+            if names.is_empty() && rooted { fail CdlFileError.Malformed { at } }
+            if names.len() == MAX_CDL_DEPTH { fail CdlFileError.TooDeep { at } }
+            let id = cdl_tag_id(source[stop..tail], stop)?
+            rooted = true
+            names.push(name.clone())
+            text = ""
+            if xml_local(name) == "ColorCorrection" {
+                if open.is_some() { fail CdlFileError.Malformed { at } }
+                if out.len() == MAX_CDL_CORRECTIONS { fail CdlFileError.TooMany }
+                open = .Some(CdlOpen { id, wheels: GradeWheels.neutral(), seen: [false; 4], depth: names.len() })
+            }
+            ended = single
+        } else if !source[stop..end].trim().is_empty() || names.is_empty() || names[names.len() - 1] != name {
+            fail CdlFileError.Malformed { at }
+        }
+        if !ended { continue }
+        if open.take() is .Some(one) {
+            if names.len() == one.depth { out.push(CdlCorrection { id: one.id.clone(), wheels: one.wheels }) }
+            else {
+                let next = CdlOpen { id: one.id.clone(), wheels: one.wheels, seen: one.seen, depth: one.depth }
+                cdl_value(mut next, xml_local(name), text, at)?
+                open = .Some(move next)
+            }
+        }
+        names.truncate(names.len() - 1)
+        text = ""
+    }
+    if !names.is_empty() || !rooted { fail CdlFileError.Malformed { at: source.len() } }
+    if out.is_empty() { fail CdlFileError.NoCorrection }
+    move out
+}
+
+priv fn cdl_three(v: [f64; 3]) -> str { "${v[0]} ${v[1]} ${v[2]}" }
+
+/// The wheels as a `.cc` file. Lift and masters are folded into slope, offset
+/// and power, so reading it back gives the same picture, not the same wheels.
+pub fn write_cdl_file(id: str, wheels: GradeWheels) -> str {
+    let c = wheels.cdl()
+    let name = ""
+    for ch in id.chars() {
+        match ch {
+            38 => name.push("&amp;"), 60 => name.push("&lt;"), 62 => name.push("&gt;"), 34 => name.push("&quot;"),
+            _ => if ch >= 32 { name.push_char(ch) },
+        }
+    }
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ColorCorrection xmlns=\"urn:ASC:CDL:v1.2\" id=\"${name}\">\n  <SOPNode>\n"
+    out.push("    <Slope>${cdl_three(c.slope)}</Slope>\n    <Offset>${cdl_three(c.offset)}</Offset>\n    <Power>${cdl_three(c.power)}</Power>\n")
+    out.push("  </SOPNode>\n  <SatNode>\n    <Saturation>${c.saturation}</Saturation>\n  </SatNode>\n</ColorCorrection>\n")
+    out
+}

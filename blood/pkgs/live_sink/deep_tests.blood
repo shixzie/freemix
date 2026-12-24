@@ -1,0 +1,40 @@
+namespace freemix.live_sink
+
+priv fn deep_spec(encoder: SinkEncoder, deep: SinkDeep) -> SinkSpec {
+    let spec = spec_for(.File { path: "/tmp/a.mp4", container: .Mp4, wav: .None })
+    spec.encoder = encoder
+    spec.deep = .Some(deep)
+    move spec
+}
+
+test "deep sink: ten bits go in as P010 and come out labelled in every colour and encoder" {
+    for (encoder, profile, format) in [(SinkEncoder.X264, "high10", "yuv420p10le"), (.X265, "main10", "yuv420p10le"), (.HevcVideoToolbox, "main10", "p010le")] {
+        for (deep, primaries, transfer, space) in [(SinkDeep.Sdr, "bt709", "bt709", "bt709"), (.Hlg, "bt2020", "arib-std-b67", "bt2020nc"), (.Pq, "bt2020", "smpte2084", "bt2020nc")] {
+            let spec = deep_spec(encoder, deep)
+            check_sink_spec(spec)?
+            let args = sink_args(spec, .None)?
+            for (name, value) in [("-pixel_format", "p010le"), ("-pix_fmt", format.clone()), ("-profile:v", profile.clone()), ("-color_primaries", primaries.clone()),
+                ("-color_trc", transfer.clone()), ("-colorspace", space.clone()), ("-color_range", "tv")] { assert has_pair(args, name, value) }
+            // Labelled before anything can convert.
+            assert args.any { a => a.contains("setparams=range=tv:color_primaries=${primaries}:color_trc=${transfer}:colorspace=${space},format=${format}") }
+            assert !(args.any { a => a.contains("in_range") || a.contains("master-display") || a.contains("max-cll") })
+        }
+    }
+    let plain = spec_for(.File { path: "/tmp/a.mp4", container: .Mp4, wav: .None })
+    let args = sink_args(plain, .None)?
+    assert has_pair(args, "-pixel_format", "rgb0") && has_pair(args, "-pix_fmt", "yuv420p")
+    assert plain.frame_bytes() == 64 * 48 * 4 && deep_spec(.X265, .Sdr).frame_bytes() == 64 * 48 * 3
+}
+
+test "deep sink: what cannot carry ten bits is refused, and a probe has to find the encoder's own" {
+    assert refused(deep_spec(.VideoToolbox, .Sdr))
+    let rtmp = deep_spec(.X264, .Sdr)
+    rtmp.target = rtmp_to("rtmp://h/app", "k")
+    assert refused(rtmp)
+    let lan = deep_spec(.X264, .Sdr)
+    lan.target = .Cmaf { dir: "/tmp/lan" }
+    assert refused(lan)
+    assert takes_format("Encoder libx265\n    Supported pixel formats: yuv420p yuvj420p yuv420p10le\n", "yuv420p10le")
+    assert !takes_format("Encoder libx264\n    Supported pixel formats: yuv420p yuv420p10le2\n", "yuv420p10le")
+    assert !takes_format("yuv420p10le", "yuv420p10le")
+}

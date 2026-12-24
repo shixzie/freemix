@@ -18,25 +18,53 @@ pub layer ProviderSecrets.DenyAll: ProviderSecrets {
 pub struct ProviderTarget {
     priv origin: ProviderOrigin
     priv max_bytes: u64
+    priv redirect_host: Option<str> = .None
+    /// An SQLite file: its log is part of it, and a journal means it is in use.
+    priv database: bool = false
 }
 
 pub shareable service ProviderIo {
     fn read(target: ProviderTarget) -> Vec<u8> fails { ProviderFault }
 }
 
+/// Bodies kept to answer `304 Not Modified`, and the largest worth keeping.
+priv const PROVIDER_KEPT_BODIES: u64 = 16
+priv const PROVIDER_KEPT_BYTES: u64 = 1_048_576
+
+priv struct ProviderKept { url: str, etag: Option<str>, modified: Option<str>, body: Vec<u8> }
+
 /// Reads real files and HTTPS endpoints. Provide it over [[provider_https_config]].
 pub layer ProviderIo.Live: ProviderIo needs { std.sys.Fs, http.Client, ProviderSecrets } {
+    let kept: std.sync.Mutex<Vec<ProviderKept>> = std.sync.Mutex.new([])
+
     fn read(target: ProviderTarget) -> Vec<u8> fails { ProviderFault } {
         match target.origin {
-            .File { root, path } => provider_read_file(root, path, target.max_bytes)?
-            .Https { url, secret } => provider_read_https(url, secret, target.max_bytes)?
-            .Push { .. } => fail ProviderFault.Denied
+            .File { root, path } => if target.database { provider_read_database(root, path, target.max_bytes)? }
+                else { provider_read_file(root, path, target.max_bytes)? }
+            .Https { url, secret } => {
+                let known: Option<ProviderKept> = kept.with { list => {
+                    for one in list { if one.url == url { return Option<ProviderKept>.Some(one.clone()) } }
+                    Option<ProviderKept>.None
+                } }
+                let (body, next) = provider_read_https(url, secret, target, known)?
+                if next is .Some(one) {
+                    kept.with { mut list => {
+                        let rest: Vec<ProviderKept> = []
+                        for old in list { if old.url != one.url && rest.len() < PROVIDER_KEPT_BODIES - 1 { rest.push(old.clone()) } }
+                        rest.push(one.clone())
+                        list = rest
+                    } }
+                }
+                body
+            }
+            // [[ProviderIo.WithPeers]] reads databases; the rest arrives by itself.
+            .Postgres { .. } | .Push { .. } | .Stream { .. } => fail ProviderFault.Denied
         }
     }
 }
 
-/// The only client policy production should use: one hop, no redirects, no cleartext
-/// and no private addresses.
+/// The only client policy production should use: one hop, no cleartext and no
+/// private addresses. A granted redirect is a second request under the same policy.
 /// Wire it as `http.ClientFetch(provider_https_config())` with `http.DnsLookup`.
 /// `http.Client.Redirects` or a retrying client must not be stacked on top.
 pub fn provider_https_config() -> http.ClientFetchConfig {
@@ -75,6 +103,37 @@ priv fn provider_read_file(root: str, path: str, max_bytes: u64) -> Vec<u8> need
     }
 }
 
+/// A picture below a granted folder, under the rules of a file source.
+pub fn read_provider_picture(root: str, path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { ProviderFault } {
+    if path.is_empty() || path.len() > 512 || text_has_control(path) || !provider_asset_reference(path) { fail ProviderFault.Denied }
+    provider_read_file(root, path, max_bytes)?
+}
+
+/// An SQLite file with the commits of its write-ahead log. Both must hold
+/// still while they are read, and a rollback journal means a write is under
+/// way or was cut short: the file alone would show half of it.
+priv fn provider_read_database(root: str, path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { ProviderFault } {
+    let journal = provider_read_beside(root, "${path}-journal", max_bytes)?
+    if journal is .Some(bytes) { for b in bytes[0..(if bytes.len() < 28 { bytes.len() } else { 28 })] { if b != 0 { fail ProviderFault.Unstable } } }
+    let before = provider_read_beside(root, "${path}-wal", max_bytes)?
+    let main = provider_read_file(root, path, max_bytes)?
+    let after = provider_read_beside(root, "${path}-wal", max_bytes)?
+    if before != after { fail ProviderFault.Unstable }
+    if provider_read_beside(root, "${path}-journal", max_bytes)? != journal { fail ProviderFault.Unstable }
+    match before {
+        .Some(log) => try { sqlite_with_wal(main, log)? } catch { e => fail sqlite_fault(e) }
+        .None => main
+    }
+}
+
+priv fn provider_read_beside(root: str, path: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { ProviderFault } {
+    match (try provider_read_file(root, path, max_bytes)) {
+        .Ok(bytes) => .Some(bytes.clone())
+        .Err(.NotFound) => .None
+        .Err(fault) => fail fault
+    }
+}
+
 priv fn provider_http_fault(e: http.ClientError) -> ProviderFault {
     match e {
         .Request { kind, .. } => match kind {
@@ -93,30 +152,73 @@ priv fn provider_http_fault(e: http.ClientError) -> ProviderFault {
     }
 }
 
-priv fn provider_read_https(url: str, secret: Option<SecretRefId>, max_bytes: u64) -> Vec<u8>
+/// Where a redirect may lead: HTTPS, under the granted name, and not back into
+/// a private network.
+priv fn provider_redirect(location: str, allowed: str) -> Option<str> {
+    if location.len() > 2_048 || provider_https_problem(location) is .Some(_) { return .None }
+    let parsed: http.Url = try { http.parse_url(location)? } catch { _ => return .None }
+    let host = std.text.ascii_lower_str(parsed.host)
+    let name = std.text.ascii_lower_str(allowed)
+    if host == name || host.ends_with(".${name}") { .Some(location.clone()) } else { .None }
+}
+
+priv fn provider_read_https(url: str, secret: Option<SecretRefId>, target: ProviderTarget, known: Option<ProviderKept>) -> (Vec<u8>, Option<ProviderKept>)
     needs { http.Client, ProviderSecrets } fails { ProviderFault } {
+    let headers: Vec<(str, str)> = [("Accept-Encoding", "identity"), ("Cache-Control", "no-cache")]
+    if known is .Some(one) {
+        if one.etag is .Some(tag) { headers.push(("If-None-Match", tag.clone())) }
+        if one.modified is .Some(at) { headers.push(("If-Modified-Since", at.clone())) }
+    }
     let options = http.RequestOptions {
-        headers: [("Accept-Encoding", "identity"), ("Cache-Control", "no-cache")]
+        headers
         timeout: .Some(http.ClientTimeout {
             connect_ms: PROVIDER_CONNECT_TIMEOUT_MS
             headers_ms: PROVIDER_IDLE_TIMEOUT_MS
             idle_ms: PROVIDER_IDLE_TIMEOUT_MS
             total_ms: PROVIDER_TOTAL_TIMEOUT_MS
         })
-        max_response_bytes: .Some(max_bytes)
+        max_response_bytes: .Some(target.max_bytes)
     }
+    let plain = options.clone()
     if secret is .Some(id) {
         let .Some(token) = ProviderSecrets.bearer(id) else { fail ProviderFault.SecretUnavailable }
         options.bearer = .Some(token)
     }
     let response = try { http.Client.get(url, options)? } catch { e => fail provider_http_fault(e) }
-    if http.is_redirect(response.status) { fail ProviderFault.Redirected }
+    if response.status == 304 && known is .Some(one) { return (one.body.clone(), .None) }
+    if http.is_redirect(response.status) {
+        let .Some(allowed) = target.redirect_host else { fail ProviderFault.Redirected }
+        let .Some(next) = provider_redirect(response.header("Location") ?? "", allowed) else { fail ProviderFault.Redirected }
+        // The second request carries no secret and may not be sent on again.
+        response = try { http.Client.get(next, plain)? } catch { e => fail provider_http_fault(e) }
+        if response.status == 304 && known is .Some(one) { return (one.body.clone(), .None) }
+        if http.is_redirect(response.status) { fail ProviderFault.Redirected }
+    }
     if response.status != 200 { fail ProviderFault.HttpStatus { status: response.status } }
     if response.header("Content-Encoding") is .Some(coding) {
         if std.text.ascii_lower_str(coding) != "identity" { fail ProviderFault.Encoding }
     }
-    response.body.clone()
+    let body = response.body.clone()
+    let etag = provider_validator(response.header("ETag"))
+    let modified = provider_validator(response.header("Last-Modified"))
+    if (etag is .None && modified is .None) || body.len() > PROVIDER_KEPT_BYTES { return (body, .None) }
+    let next = ProviderKept { url: url.clone(), etag, modified, body: body.clone() }
+    (body, .Some(next))
 }
+
+/// A header value we may send back.
+priv fn provider_validator(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) if !text.is_empty() && text.len() <= 256 && !text_has_control(text) => .Some(text.clone())
+        _ => .None
+    }
+}
+
+/// A file's content that has been seen once. It counts only when a second
+/// read finds the same, because a program that writes in place shows its
+/// half-written file to anyone who looks.
+@derive(Copy, Eq)
+priv struct ProviderDraft { digest: [u8; 32], len: u64 }
 
 /// One read, handed to a worker. It carries no authority a holder could edit.
 pub struct ProviderJob {
@@ -125,11 +227,15 @@ pub struct ProviderJob {
     priv format: ProviderFormat
     priv schema: Option<TableSchema>
     priv known: Option<[u8; 32]>
+    priv draft: Option<ProviderDraft> = .None
 }
 
 priv enum ProviderOutcome {
     Unchanged
     Loaded { table: DataTable, digest: [u8; 32] }
+    /// New content of a file. `replaced` means the draft before it was
+    /// overwritten and not added to, so that one had been complete.
+    Unsettled { draft: ProviderDraft, parsed: Result<DataTable, ProviderFault>, replaced: bool }
     Failed(ProviderFault)
 }
 
@@ -147,8 +253,18 @@ pub fn ProviderJob.run(job: ProviderJob) -> ProviderCompletion needs { ProviderI
         let digest = std.crypto.sha256(bytes)
         if job.known == .Some(digest) {
             ProviderOutcome.Unchanged
-        } else {
+        } else if !(job.target.origin is .File { .. }) {
             ProviderOutcome.Loaded { table: provider_parse(job.format, job.schema, bytes)?, digest }
+        } else if job.draft is .Some(old) && old.digest == digest {
+            ProviderOutcome.Loaded { table: provider_parse(job.format, job.schema, bytes)?, digest }
+        } else {
+            let replaced = false
+            if job.draft is .Some(old) {
+                let grew = bytes.len() > old.len && std.crypto.sha256(bytes[0..old.len]) == old.digest
+                replaced = !grew
+            }
+            let parsed: Result<DataTable, ProviderFault> = try { Result.Ok(provider_parse(job.format, job.schema, bytes)?) } catch { fault => Result.Err(fault) }
+            ProviderOutcome.Unsettled { draft: ProviderDraft { digest, len: bytes.len() }, parsed, replaced }
         }
     } catch { fault => ProviderOutcome.Failed(fault) }
     ProviderCompletion { job: job.id, outcome }

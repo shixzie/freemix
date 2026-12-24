@@ -1,0 +1,40 @@
+namespace freemixd_main
+
+/// Says on standard error that it was armed.
+priv layer SaidForce: StopForce needs { std.sys.Stdio } {
+    fn arm() { std.sys.Stdio.eprintln("armed") }
+}
+
+test "stop signals: each of the three reads as one SIGTERM, also when it came before the server" {
+    provide { std.sys.Signals.Test, std.sys.Stdio.Capture } {
+        for sig in [std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup] {
+            let early = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
+            defer { std.sys.Signals.close(move early) ?? () }
+            std.sys.Signals.Test.inject(sig)
+            provide { SaidForce } { provide { StopSignals(early) } {
+                let server = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+                defer { std.sys.Signals.close(move server) ?? () }
+                assert std.sys.Signals.try_recv(server)? is .Some(got) && got == std.sys.Signal.Term
+                assert std.sys.Signals.try_recv(server)?.is_none()
+            } }
+        }
+        assert std.sys.Stdio.Capture.stderr_text()? == "armed\narmed\narmed\n"
+    }
+}
+
+test "stop signals: several that wait together are one request" {
+    provide { std.sys.Signals.Test, std.sys.Stdio.Capture } {
+        let early = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
+        defer { std.sys.Signals.close(move early) ?? () }
+        provide { SaidForce } { provide { StopSignals(early) } {
+            let server = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+            defer { std.sys.Signals.close(move server) ?? () }
+            assert std.sys.Signals.try_recv(server)?.is_none()
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+            for sig in [std.sys.Signal.Hup, std.sys.Signal.Int, std.sys.Signal.Term] { std.sys.Signals.Test.inject(sig) }
+            assert std.sys.Signals.try_recv(server)? is .Some(got) && got == std.sys.Signal.Term
+            assert std.sys.Signals.try_recv(server)?.is_none()
+        } }
+        assert std.sys.Stdio.Capture.stderr_text()? == "armed\n"
+    }
+}

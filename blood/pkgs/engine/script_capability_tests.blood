@@ -1,0 +1,41 @@
+namespace freemix.engine
+
+test "script capabilities: a denied part changes nothing, and what came before its wait stays" {
+    let show = ok(ShowState.demo(), .SetScript { script: 1, name: "S", source: "needs switch, wait, audio\ncut 3\nwait 5\ncut 2\nmute 1\n" }).show
+    show = ok(show, .RunScript { script: 1, frame: 10 }).show
+    let grants = ScriptGrants {}
+    grants.capture(show, false, freemix.script.CapabilitySet.of([.Switch, .Wait]))
+    let first = sp_part(show, grants, 1, 10)
+    assert first.denied.is_none()
+    show = sp_commit(show, first)
+    assert show.current_program() == .Some(input3())
+    let second = sp_part(show, grants, 1, 15)
+    assert second.actions.is_empty() && second.denied == .Some(.Audio)
+    assert second.next == .Fault { detail: "script_failed:denied:5:1" }
+    show = sp_commit(show, second)
+    assert show.current_program() == .Some(input3()) && script_run_phase(show, 1, 16) is .Faulted { .. }
+    // Without a grant nothing is allowed, whatever the script declares.
+    let none = ScriptGrants {}
+    none.capture(ok(show, .RunScript { script: 1, frame: 20 }).show, false, freemix.script.CapabilitySet.none())
+    let blocked = sp_part(ok(show, .RunScript { script: 1, frame: 20 }).show, none, 2, 20)
+    assert blocked.next == .Fault { detail: "script_failed:denied:2:1" }
+}
+
+test "script capabilities: the engine refuses an undeclared call with its place and keeps the old script" {
+    let show = ok(ShowState.demo(), .SetScript { script: 1, name: "S", source: "needs switch\ncut 1\n" }).show
+    let bad = EngineCommand.SetScript { script: 1, name: "S", source: "needs switch\nlet secret = 1\nmute secret\n" }
+    assert sp_issue(show, bad) == "undeclared_capability"
+    let out = refused(show, bad)
+    assert out.rejection is .Some(why) && why.fields[0].message.starts_with("line 3:1: mute needs audio") && !why.fields[0].message.contains("secret")
+}
+
+test "script capabilities: undo and redo carry the declaration with the source" {
+    let old = "cut 1\nmute 1\n"
+    let new = "needs switch\ncut 1\n"
+    let show = ok(ShowState.demo(), .SetScript { script: 1, name: "S", source: old.clone() }).show
+    show = ok(show, .SetScript { script: 1, name: "S", source: new.clone() }).show
+    show = ok(show, .Undo { expected_edit: .None }).show
+    assert show.scripts[0].source == old
+    show = ok(show, .Redo { expected_edit: .None }).show
+    assert show.scripts[0].source == new
+}

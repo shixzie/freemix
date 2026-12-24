@@ -15,6 +15,7 @@ pub const MAX_SCRIPT_DESK_PAGES: u32 = 32
 /// Every script, and as many saved runs whose script is gone.
 pub const MAX_SCRIPT_DESK_ROWS: u64 = 32
 pub const MAX_SCRIPT_DESK_VERBS: u64 = 32
+pub const MAX_SCRIPT_DESK_CAPABILITIES: u64 = 16
 pub const MAX_SCRIPT_DESK_VARIABLES: u64 = 32
 pub const MAX_SCRIPT_TICKET_BYTES: u64 = 128
 pub const MAX_SCRIPT_DESK_TOKEN_BYTES: u64 = 32
@@ -64,10 +65,20 @@ pub struct ScriptDeskRequest {
     pub script: Option<u64> = .None
     /// Page of the detail, counted from 0. One past the end gives the last.
     pub page: u32 = 0
+    /// A piece of a WebAssembly module for the project's assets. The last one
+    /// is answered with the source of a script that runs it.
+    @std.Json(omit_empty: true) pub module: Option<ScriptModulePiece> = .None
+    /// Log lines numbered above this, of one script or of every one.
+    @std.Json(omit_empty: true) pub log: Option<u64> = .None
 }
 
 pub fn ScriptDeskRequest.validate(req: ScriptDeskRequest) fails { WireError } {
     validate_request_id(req.request_id)?
+    if req.module is .Some(piece) {
+        piece.validate()?
+        if req.script.is_some() || req.log.is_some() { fail bad_script_desk("module") }
+    }
+    if req.log.is_some() && req.page != 0 { fail bad_script_desk("page") }
     if req.script == .Some(0) { fail bad_script_desk("script") }
     if req.page >= MAX_SCRIPT_DESK_PAGES || (req.script.is_none() && req.page != 0) { fail bad_script_desk("page") }
 }
@@ -109,6 +120,12 @@ pub struct ScriptDeskRow {
     /// display; the authority checks again.
     pub needs_edit: bool
     pub needs_audio: bool
+    /// What the script may do at most, as words such as `switch`. An older
+    /// daemon sends none.
+    pub capabilities: Vec<str> = []
+    /// Whether the script says so itself in its `needs` line. Without one,
+    /// `capabilities` is what its text calls.
+    pub declared: bool = false
 }
 
 @derive(Eq, Show, std.Json)
@@ -147,6 +164,8 @@ pub enum ScriptDeskReply {
     List { rows: Vec<ScriptDeskRow> }
     Detail { detail: ScriptDeskDetail }
     Unknown { script: u64 }
+    Module { module: ScriptModuleState }
+    Log { log: ScriptLogPage }
 }
 
 @derive(Eq, Show, std.Json)
@@ -165,6 +184,7 @@ pub struct ScriptDeskMessage {
 pub fn ScriptDeskMessage.safe_for(msg: ScriptDeskMessage, role: Role, web: bool) -> bool {
     if !script_desk_allows(role, web) { return false }
     if msg.reply is .Detail { detail } && detail.text.is_some() { return script_desk_reads_text(role, web) }
+    if msg.reply is .Module { .. } { return script_desk_reads_text(role, web) }
     true
 }
 
@@ -206,6 +226,14 @@ pub fn ScriptDeskRow.validate(row: ScriptDeskRow) fails { WireError } {
         fail WireError.TooManyItems { field: "verbs", count: row.verbs.len(), maximum: MAX_SCRIPT_DESK_VERBS }
     }
     for verb in row.verbs { if !script_desk_token(verb) { fail bad_script_desk("verbs") } }
+    if row.capabilities.len() > MAX_SCRIPT_DESK_CAPABILITIES {
+        fail WireError.TooManyItems { field: "capabilities", count: row.capabilities.len(), maximum: MAX_SCRIPT_DESK_CAPABILITIES }
+    }
+    for i in 0..row.capabilities.len() {
+        if !script_desk_token(row.capabilities[i]) { fail bad_script_desk("capabilities") }
+        for j in 0..i { if row.capabilities[j] == row.capabilities[i] { fail bad_script_desk("capabilities") } }
+    }
+    if (row.missing || row.syntax.is_some()) && (row.declared || !row.capabilities.is_empty()) { fail bad_script_desk("capabilities") }
 }
 
 pub fn ScriptDeskDetail.validate(detail: ScriptDeskDetail) fails { WireError } {
@@ -238,6 +266,8 @@ pub fn ScriptDeskMessage.validate(msg: ScriptDeskMessage) fails { WireError } {
         },
         .Detail { detail } => detail.validate()?,
         .Unknown { script } => if script == 0 { fail bad_script_desk("script") },
+        .Module { module } => module.validate()?,
+        .Log { log } => log.validate()?,
     }
     let bytes = std.json.encode(msg).len()
     if bytes > MAX_SCRIPT_DESK_BYTES {

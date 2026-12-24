@@ -1,0 +1,320 @@
+/// STUN message codec (RFC 8489, wire-compatible with RFC 5389) for ICE connectivity checks.
+///
+/// Pure and bounded: `StunMessage.decode` accepts exactly one datagram, never reads past it, and
+/// keeps at most `STUN_MAX_ATTRIBUTES` attributes. Integrity tags are compared in constant time.
+/// Only short-term credentials are used; the long-term key form exists for RFC 5769 §2.4.
+namespace freemix.network
+
+pub const STUN_HEADER_BYTES: u64 = 20
+pub const STUN_MAX_MESSAGE_BYTES: u64 = 1500
+pub const STUN_MAX_ATTRIBUTES: u64 = 32
+/// RFC 8489 §14.3: a username is shorter than 509 bytes.
+pub const STUN_MAX_USERNAME_BYTES: u64 = 508
+pub const STUN_MAGIC_COOKIE: u32 = 0x2112a442
+pub const STUN_FINGERPRINT_XOR: u32 = 0x5354554e
+
+pub const STUN_METHOD_BINDING: u16 = 0x0001
+
+pub const STUN_ATTR_USERNAME: u16 = 0x0006
+pub const STUN_ATTR_MESSAGE_INTEGRITY: u16 = 0x0008
+pub const STUN_ATTR_ERROR_CODE: u16 = 0x0009
+pub const STUN_ATTR_UNKNOWN_ATTRIBUTES: u16 = 0x000a
+pub const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020
+pub const STUN_ATTR_PRIORITY: u16 = 0x0024
+pub const STUN_ATTR_USE_CANDIDATE: u16 = 0x0025
+pub const STUN_ATTR_SOFTWARE: u16 = 0x8022
+pub const STUN_ATTR_FINGERPRINT: u16 = 0x8028
+pub const STUN_ATTR_ICE_CONTROLLED: u16 = 0x8029
+pub const STUN_ATTR_ICE_CONTROLLING: u16 = 0x802a
+
+@derive(Copy, Eq, Show)
+pub enum StunError {
+    /// Shorter than a header, or an attribute runs past the end.
+    Truncated
+    TooLarge
+    /// The leading bits or the magic cookie are not STUN's.
+    NotStun
+    /// The header length is unaligned or differs from the datagram.
+    BadLength
+    TooManyAttributes
+    /// An attribute has a size its type does not allow, or follows FINGERPRINT.
+    BadAttribute
+    BadFingerprint
+    MissingIntegrity
+    BadIntegrity
+}
+
+@derive(Copy, Eq, Show)
+pub enum StunClass { Request, Indication, Success, Error }
+
+/// A transport address, comparable by value. IPv4 lives in the low 32 bits of `lo`.
+@derive(Copy, Eq, Hash, Show)
+pub struct RtcAddress {
+    pub v6: bool
+    pub hi: u64
+    pub lo: u64
+    pub port: u16
+}
+
+pub fn RtcAddress.v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> RtcAddress {
+    let lo = (a.to_u64() << 24) | (b.to_u64() << 16) | (c.to_u64() << 8) | d.to_u64()
+    RtcAddress { v6: false, hi: 0, lo, port }
+}
+
+pub fn RtcAddress.v6(hi: u64, lo: u64, port: u16) -> RtcAddress {
+    RtcAddress { v6: true, hi, lo, port }
+}
+
+@derive(Eq)
+pub struct StunAttribute {
+    pub kind: u16
+    pub value: Vec<u8>
+}
+
+/// A decoded message. Attributes after MESSAGE-INTEGRITY are not covered by it and are dropped
+/// here (RFC 8489 §14.5), so nothing downstream can read an unauthenticated value by mistake.
+@derive(Eq)
+pub struct StunMessage {
+    pub class: StunClass
+    pub method: u16
+    pub transaction: [u8; 12]
+    pub attributes: Vec<StunAttribute>
+    /// Offset of the MESSAGE-INTEGRITY attribute header, when there is one.
+    pub integrity_at: Option<u64>
+    /// A FINGERPRINT was present and matched.
+    pub fingerprinted: bool
+}
+
+/// Cheap test for demultiplexing: leading zero bits, a full header and the magic cookie.
+pub fn stun_looks_like(bytes: [u8]) -> bool {
+    bytes.len >= STUN_HEADER_BYTES && (bytes[0] & 0xc0) == 0
+        && std.bytes.load_u32_be(bytes, 4) == STUN_MAGIC_COOKIE
+}
+
+priv fn stun_class_of(kind: u16) -> StunClass {
+    let bits = ((kind >> 7) & 2) | ((kind >> 4) & 1)
+    if bits == 0 { .Request } else if bits == 1 { .Indication } else if bits == 2 { .Success } else { .Error }
+}
+
+priv fn stun_method_of(kind: u16) -> u16 {
+    (kind & 0x000f) | ((kind >> 1) & 0x0070) | ((kind >> 2) & 0x0f80)
+}
+
+priv fn stun_type_of(class: StunClass, method: u16) -> u16 {
+    let c: u16 = match class {
+        .Request => 0x0000
+        .Indication => 0x0010
+        .Success => 0x0100
+        .Error => 0x0110
+    }
+    c | (method & 0x000f) | ((method & 0x0070) << 1) | ((method & 0x0f80) << 2)
+}
+
+pub fn StunMessage.decode(bytes: [u8]) -> StunMessage fails { StunError } {
+    if bytes.len < STUN_HEADER_BYTES { fail StunError.Truncated }
+    if bytes.len > STUN_MAX_MESSAGE_BYTES { fail StunError.TooLarge }
+    if !stun_looks_like(bytes) { fail StunError.NotStun }
+    let body = std.bytes.load_u16_be(bytes, 2).to_u64()
+    if body % 4 != 0 || body + STUN_HEADER_BYTES != bytes.len { fail StunError.BadLength }
+    let kind = std.bytes.load_u16_be(bytes, 0)
+    let transaction: [u8; 12] = [0; 12]
+    for i in 0..12 { transaction[i] = bytes[8 + i] }
+    let attributes: Vec<StunAttribute> = []
+    let integrity_at: Option<u64> = .None
+    let fingerprinted = false
+    let seen: u64 = 0
+    let at = STUN_HEADER_BYTES
+    while at < bytes.len {
+        if fingerprinted { fail StunError.BadAttribute }
+        if bytes.len - at < 4 { fail StunError.Truncated }
+        seen += 1
+        if seen > STUN_MAX_ATTRIBUTES { fail StunError.TooManyAttributes }
+        let attr = std.bytes.load_u16_be(bytes, at)
+        let len = std.bytes.load_u16_be(bytes, at + 2).to_u64()
+        let padded = (len + 3) / 4 * 4
+        if padded > bytes.len - at - 4 { fail StunError.Truncated }
+        let from = at + 4
+        if attr == STUN_ATTR_FINGERPRINT {
+            if len != 4 { fail StunError.BadAttribute }
+            // The header length already covers FINGERPRINT because it must be last.
+            if at + 8 != bytes.len { fail StunError.BadAttribute }
+            let expected = std.hash.crc32(bytes[0..at]) ^ STUN_FINGERPRINT_XOR
+            if std.bytes.load_u32_be(bytes, from) != expected { fail StunError.BadFingerprint }
+            fingerprinted = true
+        } else if integrity_at is .None {
+            if attr == STUN_ATTR_MESSAGE_INTEGRITY {
+                if len != 20 { fail StunError.BadAttribute }
+                integrity_at = .Some(at)
+            } else {
+                attributes.push(StunAttribute { kind: attr, value: bytes[from..from + len].to_vec() })
+            }
+        }
+        at = from + padded
+    }
+    StunMessage {
+        class: stun_class_of(kind),
+        method: stun_method_of(kind),
+        transaction,
+        attributes,
+        integrity_at,
+        fingerprinted,
+    }
+}
+
+/// First attribute of `kind`; later duplicates are ignored (RFC 8489 §14).
+pub fn StunMessage.attribute(m: StunMessage, kind: u16) -> Option<Vec<u8>> {
+    for a in m.attributes {
+        if a.kind == kind { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+/// The local name a connectivity check asks for: what stands before the colon in USERNAME
+/// (RFC 8445 §7.2.2). Unverified, and only good for finding whose check it is.
+pub fn stun_asked_for(bytes: [u8]) -> Option<str> {
+    if !stun_looks_like(bytes) { return .None }
+    let message = StunMessage.decode(bytes) catch { _ => return .None }
+    let .Some(name) = message.attribute(STUN_ATTR_USERNAME) else { return .None }
+    let text = std.bytes.to_str(name.view_of()) catch { _ => return .None }
+    let at = std.text.find(text, ":") ?? 0
+    if at == 0 { .None } else { .Some(text[..at].clone()) }
+}
+
+/// MESSAGE-INTEGRITY over `head` (everything before the attribute), with the header length
+/// rewritten to end just after it (RFC 8489 §14.5).
+priv fn stun_integrity(head: [u8], key: [u8]) -> [u8; 20] requires head.len >= 20 && head.len <= 65_000 {
+    let covered = head.to_vec()
+    let len = (head.len + 24 - STUN_HEADER_BYTES).to_u16()
+    covered[2] = (len >> 8).to_u8()
+    covered[3] = (len & 0xff).to_u8()
+    std.crypto.hmac_sha1(key, covered.view_of())
+}
+
+/// Checks the tag of `m`, which must have been decoded from exactly these `bytes`.
+pub fn StunMessage.verify(m: StunMessage, bytes: [u8], key: [u8]) -> () fails { StunError } {
+    let .Some(at) = m.integrity_at else { fail StunError.MissingIntegrity }
+    if at < STUN_HEADER_BYTES || bytes.len < 24 || at > bytes.len - 24 { fail StunError.Truncated }
+    let want = stun_integrity(bytes[0..at], key)
+    if !std.crypto.ct_eq_fixed(want, bytes[at + 4..at + 24]) { fail StunError.BadIntegrity }
+}
+
+/// The long-term credential key: MD5(username ":" realm ":" password). Password is already
+/// prepared by the caller; no SASLprep is done here.
+pub fn stun_long_term_key(username: str, realm: str, password: str) -> [u8; 16] {
+    let text = "${username}:${realm}:${password}"
+    std.crypto.md5(std.bytes.of_str(text))
+}
+
+pub fn StunMessage.mapped_address(m: StunMessage) -> Option<RtcAddress> {
+    let .Some(v) = m.attribute(STUN_ATTR_XOR_MAPPED_ADDRESS) else { return .None }
+    stun_xor_address_read(v.view_of(), m.transaction)
+}
+
+/// The numeric code of an ERROR-CODE attribute, in 300..=699.
+pub fn StunMessage.error_code(m: StunMessage) -> Option<u16> {
+    let .Some(v) = m.attribute(STUN_ATTR_ERROR_CODE) else { return .None }
+    if v.len() < 4 { return .None }
+    let hundreds = (v[2] & 7).to_u16()
+    let rest = v[3].to_u16()
+    if hundreds < 3 || hundreds > 6 || rest > 99 { return .None }
+    .Some(hundreds * 100 + rest)
+}
+
+priv fn stun_xor_address_read(v: [u8], transaction: [u8; 12]) -> Option<RtcAddress> {
+    if v.len < 8 { return .None }
+    let port = std.bytes.load_u16_be(v, 2) ^ (STUN_MAGIC_COOKIE >> 16).to_u16()
+    if v[1] == 1 {
+        if v.len != 8 { return .None }
+        let lo = (std.bytes.load_u32_be(v, 4) ^ STUN_MAGIC_COOKIE).to_u64()
+        return .Some(RtcAddress { v6: false, hi: 0, lo, port })
+    }
+    if v[1] != 2 || v.len != 20 { return .None }
+    let (mask_hi, mask_lo) = stun_v6_mask(transaction)
+    .Some(RtcAddress {
+        v6: true,
+        hi: std.bytes.load_u64_be(v, 4) ^ mask_hi,
+        lo: std.bytes.load_u64_be(v, 12) ^ mask_lo,
+        port,
+    })
+}
+
+priv fn stun_v6_mask(transaction: [u8; 12]) -> (u64, u64) {
+    let head = std.bytes.load_u32_be(transaction, 0).to_u64()
+    ((STUN_MAGIC_COOKIE.to_u64() << 32) | head, std.bytes.load_u64_be(transaction, 4))
+}
+
+/// Builds one message. The header length is fixed up after every attribute, so `finish` always
+/// returns a well-formed message.
+pub struct StunBuilder {
+    priv out: std.bytes.Bytes
+    priv transaction: [u8; 12]
+}
+
+pub fn StunBuilder.new(class: StunClass, method: u16, transaction: [u8; 12]) -> StunBuilder {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_u16_be(stun_type_of(class, method))
+    out.push_u16_be(0)
+    out.push_u32_be(STUN_MAGIC_COOKIE)
+    out.push_bytes(transaction)
+    StunBuilder { out, transaction }
+}
+
+/// Appends an attribute padded with zeros. Values that would pass the message bound are refused.
+pub fn StunBuilder.attribute(mut b: StunBuilder, kind: u16, value: [u8]) -> () fails { StunError } {
+    if value.len > STUN_MAX_MESSAGE_BYTES { fail StunError.TooLarge }
+    let padded = (value.len + 3) / 4 * 4
+    if b.out.len() + 4 + padded > STUN_MAX_MESSAGE_BYTES { fail StunError.TooLarge }
+    b.out.push_u16_be(kind)
+    b.out.push_u16_be(value.len.to_u16())
+    b.out.push_bytes(value)
+    for _ in value.len..padded { b.out.push_byte(0) }
+    let body = (b.out.len() - STUN_HEADER_BYTES).to_u16()
+    b.out.put_u16_be(2, body)
+}
+
+pub fn StunBuilder.mapped_address(mut b: StunBuilder, address: RtcAddress) -> () fails { StunError } {
+    let v = std.bytes.Bytes.with_capacity(20)
+    v.push_byte(0)
+    v.push_byte(if address.v6 { 2 } else { 1 })
+    v.push_u16_be(address.port ^ (STUN_MAGIC_COOKIE >> 16).to_u16())
+    if address.v6 {
+        let (mask_hi, mask_lo) = stun_v6_mask(b.transaction)
+        v.push_u64_be(address.hi ^ mask_hi)
+        v.push_u64_be(address.lo ^ mask_lo)
+    } else {
+        v.push_u32_be((address.lo & 0xffff_ffff).to_u32() ^ STUN_MAGIC_COOKIE)
+    }
+    b.attribute(STUN_ATTR_XOR_MAPPED_ADDRESS, v.view_of())?
+}
+
+pub fn StunBuilder.error(mut b: StunBuilder, code: u16, reason: str) -> () fails { StunError } {
+    if code < 300 || code > 699 { fail StunError.BadAttribute }
+    let v = std.bytes.Bytes.with_capacity(32)
+    v.push_u16_be(0)
+    v.push_byte((code / 100).to_u8())
+    v.push_byte((code % 100).to_u8())
+    v.push_str(reason)
+    b.attribute(STUN_ATTR_ERROR_CODE, v.view_of())?
+}
+
+pub fn StunBuilder.integrity(mut b: StunBuilder, key: [u8]) -> () fails { StunError } {
+    let tag = stun_integrity(b.out.view_of(), key)
+    b.attribute(STUN_ATTR_MESSAGE_INTEGRITY, tag)?
+}
+
+/// Appends FINGERPRINT, which must be last.
+pub fn StunBuilder.fingerprint(mut b: StunBuilder) -> () fails { StunError } {
+    let covered = b.out.view_of().to_vec()
+    let len = (covered.len() + 8 - STUN_HEADER_BYTES).to_u16()
+    covered[2] = (len >> 8).to_u8()
+    covered[3] = (len & 0xff).to_u8()
+    let value: [u8; 4] = [0; 4]
+    let crc = std.hash.crc32(covered.view_of()) ^ STUN_FINGERPRINT_XOR
+    for i in 0..4 { value[i] = ((crc >> (24 - 8 * i.to_u32())) & 0xff).to_u8() }
+    b.attribute(STUN_ATTR_FINGERPRINT, value)?
+}
+
+pub fn StunBuilder.finish(move b: StunBuilder) -> Vec<u8> {
+    let StunBuilder { out, .. } = b
+    out.into_vec()
+}

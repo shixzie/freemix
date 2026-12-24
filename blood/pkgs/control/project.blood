@@ -268,6 +268,7 @@ pub fn project_from_show(
     project.locked = show.project_locked
     project.input_categories = show.categories.clone()
     project.input_triggers = show.input_triggers.clone()
+    project.draw_boards = show.draw_boards.clone()
 
     let buses: Vec<freemix.model.AudioBus> = Vec.new()
     for bus in show.buses {
@@ -287,10 +288,13 @@ pub fn project_from_show(
     project.shortcuts = show.shortcuts.clone()
     project.production_clocks = freemix.engine.saved_production_clocks(show)
     project.production_clock_setups = freemix.engine.saved_production_clock_setups(show)
+    project.production_clock_zones = freemix.engine.saved_production_clock_zones(show)
+    project.production_clock_runs = freemix.engine.saved_production_clock_runs(show)
     // An in-memory rehearsal may contain actions with no saved representation.
     // The authority checks those before appending or checkpointing.
     let _ = save_cue_sheets(mut project, show)
     project.aux_buses = freemix.engine.saved_aux_buses(show, template.aux_buses)
+    if show.bus_rack(0) is .Some(dsp) { project.master_audio_dsp = dsp.clone() }
     project.mixer_state = freemix.engine.saved_mixer_state(show)
     project.mic_automix = show.mic_automix.clone()
     project.scenes = show.scenes.clone()

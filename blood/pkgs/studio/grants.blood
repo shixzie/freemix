@@ -27,6 +27,7 @@ priv fn grant_kind(option: str) -> Option<GrantKind> {
         "--record-output" | "--record-output-2" | "--allow-stream" | "--allow-capture" | "--allow-network-input" => .Some(.Id),
         "--live-lan-listen" => .Some(.Listen),
         "--hls-listen" => .Some(.Loopback),
+        "--orphan-stop-after" => .Some(.Number(1, 604_800)),
         "--record-segment-seconds" | "--record-segment-seconds-2" => .Some(.Number(1, 86_400)),
         "--record-bitrate-kbps" | "--record-bitrate-kbps-2" => .Some(.Number(1_000, 100_000)),
         "--record-audio-bitrate-kbps" | "--record-audio-bitrate-kbps-2" => .Some(.Number(8, 1_024)),
@@ -52,8 +53,8 @@ pub fn StudioDaemonGrants.take(mut grants: StudioDaemonGrants, args: Vec<str>, a
     if grants.has(option) && !grant_repeats(option) {
         fail StudioGrantError { message: "option ${option} was provided more than once" }
     }
-    // Pairing storage is the only grant that a simulated daemon can use.
-    if option != "--web-state-dir" { grants.native_media = true }
+    // Pairing storage and the time limit work with a simulated daemon too.
+    if option != "--web-state-dir" && option != "--orphan-stop-after" { grants.native_media = true }
     if kind == .Switch {
         grants.args.push(option)
         return .Some(at + 1)

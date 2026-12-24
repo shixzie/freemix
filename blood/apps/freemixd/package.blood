@@ -4,6 +4,7 @@ Package {
     entry: "freemixd_main.main"
     ffi: Ffi {
         symbols: [
+            "alarm",
             "MIDIClientCreate", "MIDIClientDispose", "MIDIInputPortCreate", "MIDIOutputPortCreate",
             "MIDIPortConnectSource", "MIDIPortDisconnectSource", "MIDIGetNumberOfSources", "MIDIGetSource",
             "MIDIGetNumberOfDestinations", "MIDIGetDestination", "MIDIEndpointGetEntity", "MIDIEntityGetDevice",
@@ -16,6 +17,10 @@ Package {
     }
     deps: [
         Dep { name: "freemix.types" }
+        Dep { name: "freemix.clock" }
+        Dep { name: "freemix.catalog" }
+        Dep { name: "freemix.catalog_files", caps: [.Fs, .Process] }
+        Dep { name: "freemix.color" }
         Dep { name: "freemix.protocol" }
         Dep { name: "freemix.ingress" }
         Dep { name: "freemix.persistence" }
@@ -49,22 +54,26 @@ Package {
         Dep { name: "freemix.control" }
         Dep { name: "freemix.auth" }
         Dep { name: "freemix.automation" }
+        Dep { name: "freemix.raw_midi", allow_ffi: true, caps: [.Fs] }
         Dep { name: "freemix.server" }
         Dep { name: "freemix.session_io", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "freemix.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "freemix.daemon_arguments" }
-        Dep { name: "freemix.daemon_statistics" }
+        Dep { name: "freemix.daemon_statistics", allow_ffi: true }
+        Dep { name: "freemix.observability" }
         Dep { name: "freemix.record" }
         Dep { name: "freemix.ptz" }
         Dep { name: "freemix.guest" }
+        Dep { name: "freemix.guest_media", allow_ffi: true }
         Dep { name: "freemix.network" }
-        Dep { name: "freemix.capture_node" }
+        Dep { name: "freemix.capture_node", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "freemix.browser", allow_ffi: true }
         Dep { name: "freemix.presentations" }
         Dep { name: "freemix.plugin_api" }
         Dep { name: "freemix.plugins", allow_ffi: true }
         Dep { name: "freemix.social", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "freemix.telestrator" }
+        Dep { name: "freemix.telestrator_web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "freemix.data", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "timeline", source: .Blood }
         Dep { name: "image", source: .Blood, allow_ffi: true }

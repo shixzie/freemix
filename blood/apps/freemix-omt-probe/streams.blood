@@ -1,0 +1,48 @@
+namespace freemix_omt_probe
+
+@overflow(wrap)
+priv fn hash(d: [u8]) -> u64 {
+    let h: u64 = 14_695_981_039_346_656_037
+    for b in d { h = (h ^ b.to_u64()) * 1_099_511_628_211 }
+    h
+}
+
+priv fn hex(d: [u8]) -> str {
+    let digits = std.bytes.of_str("0123456789abcdef")
+    let out: Vec<u8> = Vec.with_capacity(d.len() * 2)
+    for b in d {
+        out.push(digits[(b >> 4).to_u64()])
+        out.push(digits[(b & 15).to_u64()])
+    }
+    (try std.text.from_utf8_slice(out)).ok() ?? ""
+}
+
+/// One line for each stream: width, height, whether it is deep and has two
+/// fields, the hash of the picture our decoder makes of it, and the stream.
+priv fn streams() -> u8 needs { std.sys.Stdio } {
+    for (w, h, fields) in [
+        (1_920u64, 1_080u64, false), (1_920, 1_080, true), (1_280, 720, false), (720, 576, true), (720, 486, false), (98, 50, false), (18, 17, false),
+    ] {
+        let flat = scene(w, h)
+        for i in 0..w * h { flat[i * 4 + 3] = (i % 251).to_u8() }
+        for deep in [false, true] {
+            let picture: Vec<u8> = []
+            if deep { for b in flat { for k in 0..4 { picture.push((((b.to_f32() / 255.0).to_bits() >> (k * 8).to_u32()) & 255).to_u8()) } } }
+            for (quality, shift) in [(52u8, 3u8), (80, 0), (98, 0)] {
+                let plan = freemix.network.OmtVmxPlan {
+                    from: if deep { .Float } else { .Rgba }, width: w.to_u32(), height: h.to_u32(), alpha: true, interlaced: fields, quality, dc_shift: shift,
+                }
+                let .Some(stream) = freemix.network.omt_encode_vmx(if deep { picture } else { flat }, plan) else {
+                    // Noise like this does not fit every size at the finest quality.
+                    print_line("none ${w} ${h} q${quality}")
+                    continue
+                }
+                let frame = frame_of(w, h, stream)
+                frame.flags = freemix.network.OmtVideoFlags { bits: (if deep { 18u32 } else { 2 }) | (if fields { 1u32 } else { 0 }) }
+                let .Some(back) = freemix.network.omt_decode_vmx(frame) else { return 1 }
+                print_line("${w} ${h} ${if deep { 1u64 } else { 0 }} ${if fields { 1u64 } else { 0 }} ${hash(back.data)} ${hex(stream)}")
+            }
+        }
+    }
+    0
+}

@@ -1,0 +1,36 @@
+namespace freemix_cli_main
+
+test "title masks: an agent sends back the masks and drawings it read" {
+    let masks: Vec<freemix.protocol.WireDesignMask> = [
+        freemix.protocol.WireDesignMask { source: .Rectangle { x: -1, y: 2, width: 3, height: 4, radius: 1 }, invert: true },
+        freemix.protocol.WireDesignMask { source: .Ellipse { x: 0, y: 0, width: 9, height: 9 }, feather: 12, fixed: true },
+        freemix.protocol.WireDesignMask { source: .Path { x: 0, y: 0, width: 9, height: 9, d: "M0 0H1V1z", path_width: 1, path_height: 1, even_odd: true } },
+        freemix.protocol.WireDesignMask { source: .Element { id: ADT_BIG } },
+    ]
+    let row = adt_element(1, .Drawing { svg: "<svg><g/></svg>" })
+    row.masks = masks.clone()
+    let page = adt_json(adt_read("designs.elements", "{'title':'3','at':'7'}", adt_design(.Elements { offset: 0, rows: [row.clone()] })))
+    let text = page.get("rows")?.at(0)?.encode()
+    assert text.contains("\"kind\":\"drawing\"") && text.contains("\"pathWidth\":1") && !text.contains("null")
+    let .Some(.TitleDesign { operation: .Edit { edits, .. } }) = adt_change("designs.putElement", "{'title':'3','definition':${text}}") else {
+        assert false
+        return
+    }
+    assert edits == [freemix.protocol.WireDesignEdit.PutElement { element: row.clone() }].to_vec()
+    // An element without masks reads as it did before there were any.
+    row.masks = []
+    assert !adt_read("designs.elements", "{'title':'3','at':'7'}", adt_design(.Elements { offset: 0, rows: [row] })).contains("masks")
+    let group = freemix.protocol.WireDesignGroup { id: 5, name: "All", elements: [1], visible: true, opacity: 255, mask: .Some(masks[1].clone()) }
+    let shown = adt_json(adt_read("designs.groups", "{'title':'3','at':'7'}", adt_design(.Groups { offset: 0, rows: [group.clone()] })))
+    let mask = shown.get("rows")?.at(0)?.get("mask")?.encode()
+    let put = "{'title':'3','group':'5','name':'All','elements':['1'],'visible':true,'opacity':255"
+    let .Some(.TitleDesign { operation: .Edit { edits: same, .. } }) = adt_change("designs.putGroup", "${put},'mask':${mask}}") else {
+        assert false
+        return
+    }
+    assert same == [freemix.protocol.WireDesignEdit.PutGroup { group }].to_vec()
+    for bad in ["{'kind':'ellipse'}", "{'kind':'star'}", "{'kind':'element','element':'0'}", "{'kind':'element','element':'1','x':1}",
+        "{'kind':'ellipse','x':0,'y':0,'width':0,'height':1}", "{'kind':'element','element':'1','soft':true}", "'x'"] {
+        assert adt_refusal("designs.putGroup", "${put},'mask':${bad}}") == "invalid_argument"
+    }
+}

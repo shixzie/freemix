@@ -21,6 +21,46 @@ priv fn sheet_draft(page: PlaylistPage) -> Option<freemix.protocol.WirePlaylistE
     if (try freemix.protocol.validate_playlist_entries([row])).is_err() { .None } else { .Some(row) }
 }
 
+/// What the fields hold for a timed start.
+priv fn sheet_timed(page: PlaylistPage) -> TimedForm needs { OutputKit } {
+    let grace = selected(page.start_late) ?? 300
+    TimedForm { id: page.start_loaded, at: field_text(page.start_at), zone: field_text(page.start_zone), days: field_text(page.start_days),
+        entry: selected(page.start_entry) ?? 0, busy: selected(page.start_busy) ?? .Cut, enabled: page.start_base.enabled,
+        late: if grace == TIMED_SKIP { .Skip } else { .Join }, grace_seconds: if grace == TIMED_SKIP { page.start_base.grace_seconds } else { grace } }
+}
+
+priv fn load_sheet_timed(mut page: PlaylistPage, view: freemix.studio_admin.OutputView, chosen: u64) needs { OutputKit } {
+    let p = view.playlist
+    let rows = timed_rows(p)
+    let list: Vec<(u64, str)> = []
+    for row in rows { list.push((row.id, "${row.id}.  ${row.at.text()} ${row.zone}${if row.enabled { "" } else { "  (disabled)" }}")) }
+    if rows.len() < freemix.protocol.MAX_TIMED_STARTS { list.push((0, "+  New start")) }
+    fill_picker(mut page.starts, list)
+    let row = timed_row(p, chosen)
+    let form = if row is .Some(saved) { timed_form(saved) } else {
+        // A new one keeps the zone of the last, which is most often right.
+        TimedForm { zone: if rows.is_empty() { "UTC" } else { rows[rows.len() - 1].zone.clone() } }
+    }
+    pick_value(page.starts, form.id)
+    let entries: Vec<(u64, str)> = [(0u64, "Whole playlist")].to_vec()
+    for e in p.entries { entries.push((e.id, playlist_row_name(view, e))) }
+    fill_picker(mut page.start_entry, entries)
+    pick_value(page.start_entry, form.entry)
+    pick_value(page.start_busy, form.busy)
+    // A grace set elsewhere stays in the menu.
+    let grace: Vec<(u32, str)> = [(60u32, "Late: join 1 min"), (300, "Late: join 5 min"), (3_600, "Late: join 1 h"), (TIMED_SKIP, "Late: skip")].to_vec()
+    let held = form.grace_seconds
+    if !(grace.any { g => g.0 == held }) { grace.push((held, "Late: join ${held} s")) }
+    fill_picker(mut page.start_late, grace)
+    pick_value(page.start_late, if form.late is .Skip { TIMED_SKIP } else { held })
+    OutputKit.set_text(page.start_at, words(form.at))
+    OutputKit.set_text(page.start_zone, words(form.zone))
+    OutputKit.set_text(page.start_days, words(form.days))
+    page.start_loaded = form.id
+    page.start_base = form
+    page.start_base = sheet_timed(page)
+}
+
 priv fn load_sheet_entry(mut page: PlaylistPage, view: freemix.studio_admin.OutputView, chosen: u64) needs { OutputKit } {
     let p = view.playlist
     let entries: Vec<(u64, str)> = []
@@ -58,6 +98,8 @@ priv fn load_sheet_entry(mut page: PlaylistPage, view: freemix.studio_admin.Outp
     page.sent = .None
     page.base_mode = p.loop_mode
     page.base = sheet_draft(page)
+    let start = if timed_row(p, page.start_loaded).is_some() || timed_rows(p).is_empty() { page.start_loaded } else { timed_rows(p)[0].id }
+    load_sheet_timed(mut page, view, start)
 }
 
 priv fn sync_sheet(mut page: PlaylistPage, view: freemix.studio_admin.OutputView) needs { OutputKit } {
@@ -71,6 +113,8 @@ priv fn sync_sheet(mut page: PlaylistPage, view: freemix.studio_admin.OutputView
     }
     let chosen = selected(page.selection) ?? 0
     if chosen != page.loaded { load_sheet_entry(mut page, view, chosen); return }
+    let start = selected(page.starts) ?? 0
+    if start != page.start_loaded { load_sheet_timed(mut page, view, start) }
     if page.revision == .Some(view.revision) { return }
     page.confirm = 0
     if page.sent is .Some(.Set { entries, loop_mode }) && p.entries == entries && p.loop_mode == loop_mode {
@@ -78,9 +122,18 @@ priv fn sync_sheet(mut page: PlaylistPage, view: freemix.studio_admin.OutputView
         load_sheet_entry(mut page, view, id)
         return
     }
+    let sent = page.sent.clone()
+    if sent is .Some(.Times { starts }) && timed_rows(p) == starts {
+        page.sent = .None
+        page.start_base = sheet_timed(page)
+        if page.start_loaded == 0 && !starts.is_empty() { page.start_loaded = starts[starts.len() - 1].id }
+        // An unsaved entry on the same page is not lost.
+        if sheet_draft(page) == page.base && selected(page.mode) == .Some(page.base_mode) { load_sheet_entry(mut page, view, chosen) }
+        return
+    }
     // Keep unsaved fields readable across a concurrent edit. Commands stay
     // disabled until Reload; they must never overwrite newer assignments.
-    if sheet_draft(page) == page.base && selected(page.mode) == .Some(page.base_mode) {
+    if sheet_draft(page) == page.base && selected(page.mode) == .Some(page.base_mode) && sheet_timed(page) == page.start_base {
         load_sheet_entry(mut page, view, chosen)
     }
 }
@@ -132,9 +185,17 @@ priv fn paint_playlist(mut page: PlaylistPage, view: freemix.studio_admin.Output
     OutputKit.enable(page.buttons[9], reorder)
     OutputKit.enable(page.buttons[10], edit && loop_dirty && !dirty)
     OutputKit.enable(page.buttons[11], ready)
+    // Timed starts also change while the playlist runs.
+    let timed = ready && current && view.edit_refusal.is_none()
+    let form = sheet_timed(page)
+    for obj in [page.starts.view, page.start_at, page.start_zone, page.start_days, page.start_entry.view, page.start_busy.view, page.start_late.view] { OutputKit.enable(obj, timed) }
+    OutputKit.enable(page.buttons[12], page.revision is .Some(seen) && timed_change(view, seen, form, false).is_some())
+    OutputKit.enable(page.buttons[13], page.revision is .Some(seen) && timed_change(view, seen, form, true).is_some())
+    tool_line(mut page.next_start, timed_words(p, view.mix_frame, view.show_rate).pick(page.lang))
     let hint = if !view.online { "Waiting for the daemon." }
         else if !current { "The show changed. Reload before editing or using the selection." }
         else if page.confirm > 0 { "Press Confirm to remove entry ${chosen}." }
+        else if form != page.start_base { timed_hint(view, current, form) }
         else if !idle { "Stop the playlist before editing. Jump and navigation keep the paused state." }
         else if run && start.is_none() { "Enter a valid start frame or delay." }
         else if run && start is .Some(.At { frame }) && frame <= view.mix_frame { "Choose a future show frame." }
@@ -152,11 +213,16 @@ priv fn paint_playlist(mut page: PlaylistPage, view: freemix.studio_admin.Output
 
 priv fn playlist_button(mut page: PlaylistPage, view: freemix.studio_admin.OutputView, tag: i64, now: u64)
     -> Option<freemix.studio_admin.OutputAction> needs { OutputKit } {
-    if tag < PL_START || tag > PL_RELOAD || !OutputKit.enabled(page.buttons[(tag-PL_START).to_u64()]) { return .None }
+    if tag < PL_START || tag > PL_TIME_REMOVE || !OutputKit.enabled(page.buttons[(tag-PL_START).to_u64()]) { return .None }
     let chosen = selected(page.selection) ?? 0
     if !view.online || view.busy || chosen != page.loaded { return .None }
     if tag == PL_RELOAD { load_sheet_entry(mut page, view, chosen); return .None }
-    let operation = if tag < PL_SAVE {
+    let operation = if tag == PL_TIME_SAVE || tag == PL_TIME_REMOVE {
+        let .Some(revision) = page.revision else { return .None }
+        let .Some(change) = timed_change(view, revision, sheet_timed(page), tag == PL_TIME_REMOVE) else { return .None }
+        page.sent = .Some(change.clone())
+        move change
+    } else if tag < PL_SAVE {
         let from = OutputKit.state(page.from) == 1
         if (tag == PL_JUMP || (tag == PL_START && from)) && page.revision != .Some(view.revision) { return .None }
         let .Some(command) = playlist_transport(view, tag, chosen, sheet_time(page), from) else { return .None }

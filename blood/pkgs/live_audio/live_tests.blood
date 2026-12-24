@@ -190,6 +190,7 @@ test "mix minus precedes delayed aux return and master plugin" {
     }
     let p = freemix.model.Project {}
     p.aux_buses.buses[0].dsp.delay = freemix.model.StripDelay { enabled: true, delay_us: 83 }
+    show.bus_dsp = freemix.engine.loaded_bus_dsp(p)
     p.master_audio_plugins.slots.push(freemix.model.PluginSlot { plugin: "freemix.reference.polarity" })
     p.outputs.push(freemix.model.Output {})
     p.output_mix_minus.push(freemix.model.OutputMixMinus {})
@@ -289,6 +290,7 @@ test "stereo EQ history continues through silence and dynamics limit loud materi
     p.master_audio_dsp.limiter.enabled = true
     p.master_audio_dsp.limiter.ceiling_millidb = -6000
     let show = tiny()
+    show.bus_dsp = freemix.engine.loaded_bus_dsp(p)
     let a = LiveAudio.new(p, show)?
     let pulse = constant(1, 0.0)
     pulse.samples[0] = 8.0

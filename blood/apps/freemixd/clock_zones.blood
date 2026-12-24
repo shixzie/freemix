@@ -1,0 +1,85 @@
+namespace freemixd_main
+
+// What production clocks need from this host (SW-013): the system's time zone
+// files, and the running replay decks and recordings.
+
+/// Where Linux and macOS keep the zone files.
+priv const ZONE_ROOT: str = "/usr/share/zoneinfo"
+
+/// Reads one zone file, whole. A name can only be a path below the root.
+pub service ZoneFiles default ZoneFiles.Off {
+    fn read(name: str) -> Result<Vec<u8>, freemix.control.ClockZoneFault>
+}
+
+pub layer ZoneFiles.Off: ZoneFiles {
+    fn read(name: str) -> Result<Vec<u8>, freemix.control.ClockZoneFault> { .Err(.Unavailable) }
+}
+
+pub layer ZoneFiles.System(root: str): ZoneFiles needs { std.sys.Fs } {
+    fn read(name: str) -> Result<Vec<u8>, freemix.control.ClockZoneFault> {
+        if !freemix.clock.zone_name_fits(name) { return .Err(.Unknown) }
+        let found = std.sys.Fs.stat(root) catch { _ => return .Err(.Unavailable) }
+        if found.kind != .Dir { return .Err(.Unavailable) }
+        let path = "${root}/${name}"
+        let file = std.sys.Fs.stat(path) catch { _ => return .Err(.Unknown) }
+        // Never opens a pipe or a device, and never reads a file of any size.
+        if file.kind != .File { return .Err(.Unknown) }
+        if file.len > freemix.clock.MAX_TZIF_BYTES { return .Err(.Malformed) }
+        let bytes = std.sys.Fs.read(path) catch { _ => return .Err(.Unknown) }
+        if bytes.len() > freemix.clock.MAX_TZIF_BYTES { return .Err(.Malformed) }
+        .Ok(move bytes)
+    }
+}
+
+/// Before the authority is locked, so a slow disk holds up no frame's state.
+priv fn read_clock_zones(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+    -> Vec<freemix.control.ClockZoneAnswer> needs { ZoneFiles } { read_zones(freemix.control.clock_zones_wanted(caller, cmd)) }
+
+priv fn read_zones(names: Vec<str>) -> Vec<freemix.control.ClockZoneAnswer> needs { ZoneFiles } {
+    let out: Vec<freemix.control.ClockZoneAnswer> = []
+    for name in names { out.push(freemix.control.resolve_clock_zone(name, ZoneFiles.read(name))) }
+    out
+}
+
+/// When the daemon starts: takes note of saved zones whose files changed.
+priv fn checked_authority(core: freemix.control.ControlCore, live: MediaState) -> std.sync.Mutex<freemix.control.ControlCore> needs { ZoneFiles } {
+    let next = core.clone()
+    next.compare_zones(read_zones(freemix.control.saved_zone_names(freemix.engine.authority_show_view(core.engine))))
+    frame_authority(next, live)
+}
+
+priv fn recording_samples(outputs: [DestinationStatus], iso: IsoDesk) -> Vec<freemix.engine.RecordingSample> {
+    let out: Vec<freemix.engine.RecordingSample> = []
+    for d in outputs {
+        if d.kind != "recorder" || d.id < 1 || d.id > 2 { continue }
+        let elapsed_ms: Option<u64> = .None
+        if d.state == "recording" || d.state == "congested" { elapsed_ms = .Some(d.elapsed_ms) }
+        out.push(freemix.engine.RecordingSample { source: .Recorder(d.id.to_u8()), elapsed_ms })
+    }
+    if !iso.plans.is_empty() {
+        let elapsed_ms: Option<u64> = .None
+        if iso.group is .Some(g) && !g.finished() && !iso.stopping && !iso.lanes.is_empty() {
+            // The length of the files: skipped frames are in none of them.
+            let rate = iso.lanes[0].spec
+            if rate.fps_num != 0 { elapsed_ms = .Some(iso.tick.saturating_mul(1000).saturating_mul(rate.fps_den) / rate.fps_num) }
+        }
+        out.push(freemix.engine.RecordingSample { source: .Iso, elapsed_ms })
+    }
+    out
+}
+
+/// Once per frame, before its pictures are drawn.
+priv fn observe_clock_sources(media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore)
+    needs { freemix.live_replay.ReplayDesk } {
+    let (samples, mounted) = media.with { live =>
+        (recording_samples(live.destinations.map { d => d.status.clone() }, live.iso), live.replay.is_some())
+    }
+    let decks: Option<Vec<freemix.engine.ReplayDeckTiming>> = .None
+    if mounted && freemix.engine.production_clocks_need_decks(freemix.engine.authority_show_view(core.engine)) {
+        decks = .Some(freemix.live_replay.replay_deck_timings(freemix.live_replay.ReplayDesk.health().view))
+    }
+    core.engine.runtime_update { mut show =>
+        freemix.engine.observe_recordings(mut show, samples)
+        freemix.engine.observe_replay_decks(mut show, decks)
+    }
+}

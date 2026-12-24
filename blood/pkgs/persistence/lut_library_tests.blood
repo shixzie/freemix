@@ -1,0 +1,49 @@
+namespace freemix.persistence
+
+priv fn lib_cube(top: str) -> Vec<u8> { std.bytes.of_str("LUT_1D_SIZE 2\n0 0 0\n${top} 1 1\n") }
+
+priv fn lib_grading(files: [str]) -> freemix.model.ProjectGrading {
+    let out = freemix.model.ProjectGrading {}
+    for i in 0..files.len() {
+        out.luts.push(freemix.model.ProjectLut { id: i + 1, name: "L${i}", kind: .OneD, size: 2, hash: .Some(files[i].clone()) })
+    }
+    move out
+}
+
+test "grade depth: a LUT file is kept once under its contents and read back whole" {
+    provide { std.sys.MemFs } {
+        let root = "show.freemix"
+        std.sys.Fs.make_dir_all(root)?
+        let hash = keep_lut(root, lib_cube("1"))?
+        assert hash.len() == 64 && keep_lut(root, lib_cube("1"))? == hash && keep_lut(root, lib_cube("0.5"))? != hash
+        assert std.sys.Fs.list(luts_root(root))?.len() == 2 && is_library_lut("${hash}.cube") && !is_library_lut("3.cube")
+        assert read_lut(root, "${hash}.cube")? == lib_cube("1")
+        // Somebody edited the copy. It is refused, and an import mends it.
+        std.sys.Fs.write_atomic(join_path(luts_root(root), "${hash}.cube"), lib_cube("0.9"))?
+        assert (try read_lut(root, "${hash}.cube")) is .Err(.LutMismatch { .. })
+        assert keep_lut(root, lib_cube("1"))? == hash && read_lut(root, "${hash}.cube")? == lib_cube("1")
+        assert (try read_lut(root, "${"a".repeat(64)}.cube")).is_err()
+    }
+}
+
+test "grade depth: files that nothing names go, and those of the show, the manifest and autosaves stay" {
+    provide { std.sys.MemFs } {
+        let root = "show.freemix"
+        std.sys.Fs.make_dir_all(root)?
+        assert collect_luts(root, freemix.model.ProjectGrading {})? == 0
+        let names: Vec<str> = []
+        for top in ["0.1", "0.2", "0.3", "0.4"] { names.push(keep_lut(root, lib_cube(top))?) }
+        std.sys.Fs.write_atomic(join_path(luts_root(root), "7.cube"), lib_cube("1"))?
+        let saved = freemix.model.Project.new(freemix.types.ProjectId { value: 1 }, "Show")?
+        saved.grading = lib_grading([names[1].clone()])
+        std.sys.Fs.write_atomic(manifest_path(root), std.bytes.of_str(std.json.encode(saved)))?
+        saved.grading = lib_grading([names[2].clone()])
+        let _ = write_autosave(root, saved, 3)?
+        assert collect_luts(root, lib_grading([names[0].clone()]))? == 1
+        for i in 0..3u64 { assert read_lut(root, "${names[i]}.cube")?.len() > 0 }
+        assert !std.sys.Fs.exists(join_path(luts_root(root), "${names[3]}.cube"))?
+        // One with a number for a name is not of this library.
+        assert std.sys.Fs.exists(join_path(luts_root(root), "7.cube"))?
+        assert collect_luts(root, lib_grading([names[0].clone()]))? == 0
+    }
+}

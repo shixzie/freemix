@@ -1,0 +1,221 @@
+namespace freemixd_main
+
+// LUT files (SW-019) are read, checked and copied by a worker: a 65-point cube
+// has 275 000 lines, which no frame can wait for. The foreground submits the
+// edit once the file is known, and holds the tables of every LUT in the show.
+
+pub struct LutTables {
+    caller: freemix.ingress.CallerContext
+    command: freemix.protocol.CommandMessage
+    answer: freemix.control.LutFileAnswer
+    table: freemix.color.LutTable
+}
+
+pub enum LutWork {
+    Import { caller: freemix.ingress.CallerContext, command: freemix.protocol.CommandMessage, asset: str }
+    Load { file: str }
+}
+
+pub struct LutLoaded {
+    file: str
+    /// Empty if the file cannot be used.
+    table: freemix.color.LutTable
+}
+
+/// One foreground producer and one worker. At most one import and one load are
+/// under way, so the worker always has room for its answer.
+pub shareable service LutQueue default LutQueue.Off {
+    fn offer_import(caller: freemix.ingress.CallerContext, command: freemix.protocol.CommandMessage, asset: str) -> bool
+    /// Who waits for an import.
+    fn owner() -> Option<freemix.ingress.CallerContext>
+    fn offer_load(file: str) -> bool
+    /// Blocks. None once closed.
+    fn next() -> Option<LutWork>
+    fn finish_import(move done: LutTables)
+    fn finish_load(move done: LutLoaded)
+    fn take_import() -> Option<LutTables>
+    fn take_load() -> Option<LutLoaded>
+    fn close()
+}
+
+pub layer LutQueue.Off: LutQueue {
+    fn offer_import(caller: freemix.ingress.CallerContext, command: freemix.protocol.CommandMessage, asset: str) -> bool { false }
+    fn owner() -> Option<freemix.ingress.CallerContext> { .None }
+    fn offer_load(file: str) -> bool { false }
+    fn next() -> Option<LutWork> { .None }
+    fn finish_import(move done: LutTables) {}
+    fn finish_load(move done: LutLoaded) {}
+    fn take_import() -> Option<LutTables> { .None }
+    fn take_load() -> Option<LutLoaded> { .None }
+    fn close() {}
+}
+
+priv struct LutPlaces {
+    owner: Option<freemix.ingress.CallerContext> = .None
+    loading: bool = false
+}
+
+priv fn lut_places() -> std.sync.Mutex<LutPlaces> { std.sync.Mutex.new(LutPlaces {}) }
+priv fn lut_jobs() -> std.sync.Channel<LutWork> { std.sync.Channel.new<LutWork>(2) }
+priv fn lut_imports() -> std.sync.Channel<LutTables> { std.sync.Channel.new<LutTables>(1) }
+priv fn lut_loads() -> std.sync.Channel<LutLoaded> { std.sync.Channel.new<LutLoaded>(1) }
+priv fn release_lut_jobs(move ch: std.sync.Channel<LutWork>) { std.sync.Channel.release(move ch) }
+priv fn release_lut_imports(move ch: std.sync.Channel<LutTables>) { std.sync.Channel.release(move ch) }
+priv fn release_lut_loads(move ch: std.sync.Channel<LutLoaded>) { std.sync.Channel.release(move ch) }
+
+pub layer LutQueue.Live: LutQueue {
+    let places: std.sync.Mutex<LutPlaces> = lut_places()
+    let jobs: std.sync.Channel<LutWork> = lut_jobs()
+    let imports: std.sync.Channel<LutTables> = lut_imports()
+    let loads: std.sync.Channel<LutLoaded> = lut_loads()
+    defer release_lut_jobs(move jobs)
+    defer release_lut_imports(move imports)
+    defer release_lut_loads(move loads)
+
+    fn offer_import(caller: freemix.ingress.CallerContext, command: freemix.protocol.CommandMessage, asset: str) -> bool {
+        let free = places.with { mut p =>
+            if p.owner.is_some() { false } else {
+                p.owner = .Some(caller)
+                true
+            }
+        }
+        if !free { return false }
+        if jobs.try_send(LutWork.Import { caller, command: command.clone(), asset: asset.clone() }).is_ok() { return true }
+        places.with { mut p => { p.owner = .None } }
+        false
+    }
+    fn owner() -> Option<freemix.ingress.CallerContext> { places.with { p => p.owner } }
+    fn offer_load(file: str) -> bool {
+        let free = places.with { mut p =>
+            if p.loading { false } else {
+                p.loading = true
+                true
+            }
+        }
+        if !free { return false }
+        if jobs.try_send(LutWork.Load { file: file.clone() }).is_ok() { return true }
+        places.with { mut p => { p.loading = false } }
+        false
+    }
+    fn next() -> Option<LutWork> { (try jobs.recv()).ok() }
+    fn finish_import(move done: LutTables) { let _ = imports.try_send(move done) }
+    fn finish_load(move done: LutLoaded) { let _ = loads.try_send(move done) }
+    fn take_import() -> Option<LutTables> {
+        let .Some(done) = imports.try_recv().ok() else { return .None }
+        places.with { mut p => { p.owner = .None } }
+        .Some(move done)
+    }
+    fn take_load() -> Option<LutLoaded> {
+        let .Some(done) = loads.try_recv().ok() else { return .None }
+        places.with { mut p => { p.loading = false } }
+        .Some(move done)
+    }
+    fn close() {
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(imports)
+        std.sync.Channel.close(loads)
+    }
+}
+
+// ---- The worker --------------------------------------------------------------
+
+priv fn parse_lut(bytes: Vec<u8>) -> freemix.color.CubeLut fails { freemix.control.LutFileFault } {
+    let text = std.text.from_utf8(bytes) catch { _ => fail freemix.control.LutFileFault.Malformed { detail: "the LUT file is not text" } }
+    freemix.color.parse_cube(text) catch { why => fail freemix.control.LutFileFault.Malformed { detail: why.message() } }
+}
+
+/// `asset` was checked as `asset://` with a plain relative path.
+priv fn import_lut(root: str, asset: str) -> (str, freemix.control.LutFileFacts, freemix.color.LutTable)
+    needs { std.sys.Fs } fails { freemix.control.LutFileFault } {
+    let path = freemix.persistence.join_path(freemix.persistence.assets_root(root), asset[8..asset.len()].clone())
+    // Not a link, which could lead out of the project.
+    let stat = std.sys.Fs.lstat(path) catch { _ => fail freemix.control.LutFileFault.Missing }
+    if stat.kind != .File { fail freemix.control.LutFileFault.Missing }
+    if stat.len > freemix.persistence.MAX_LUT_FILE_BYTES { fail freemix.control.LutFileFault.TooLarge }
+    let bytes = freemix.persistence.read_bytes_bounded(path, freemix.persistence.MAX_LUT_FILE_BYTES, "LUT file") catch { _ => fail freemix.control.LutFileFault.Missing }
+    let lut = parse_lut(bytes)?
+    let hash = freemix.persistence.keep_lut(root, bytes) catch { _ => fail freemix.control.LutFileFault.NotStored }
+    let facts = freemix.control.LutFileFacts { kind: if lut.is_3d() { .ThreeD } else { .OneD }, size: lut.size.to_u32() }
+    (hash, facts, freemix.color.LutTable.new(lut))
+}
+
+priv fn load_lut_table(root: str, file: str) -> Result<freemix.color.LutTable, str> needs { std.sys.Fs } {
+    let bytes = freemix.persistence.read_lut(root, file) catch { _ => return .Err("its file is missing or damaged") }
+    match (try parse_lut(bytes)) {
+        .Ok(lut) => .Ok(freemix.color.LutTable.new(lut)),
+        .Err(.Malformed { detail }) => .Err(detail.clone()),
+        .Err(_) => .Err("its file cannot be used"),
+    }
+}
+
+/// Does one piece of work. False once the queue is closed.
+priv fn lut_step(root: str) -> bool needs { LutQueue, std.sys.Fs, std.sys.Stdio } {
+    let .Some(work) = LutQueue.next() else { return false }
+    match work {
+        .Import { caller, command, asset } => match (try import_lut(root, asset)) {
+            .Ok(made) => {
+                let (hash, facts, table) = move made
+                let answer = freemix.control.LutFileAnswer { asset: asset.clone(), result: .Ok((hash, facts)) }
+                LutQueue.finish_import(LutTables { caller, command: command.clone(), answer, table: move table })
+            },
+            .Err(why) => LutQueue.finish_import(LutTables { caller, command: command.clone(), table: freemix.color.LutTable.empty(),
+                answer: freemix.control.LutFileAnswer { asset: asset.clone(), result: .Err(why) } }),
+        },
+        .Load { file } => {
+            let table = freemix.color.LutTable.empty()
+            match load_lut_table(root, file) {
+                .Ok(made) => { table = move made },
+                .Err(why) => std.sys.Stdio.eprintln("freemixd: the LUT ${file} is left out of the picture: ${why}"),
+            }
+            LutQueue.finish_load(LutLoaded { file: file.clone(), table: move table })
+        },
+    }
+    true
+}
+
+/// Runs until `LutQueue.close`.
+priv fn lut_worker(root: str) needs { LutQueue, std.sys.Fs, std.sys.Stdio } { while lut_step(root) {} }
+
+// ---- The foreground ----------------------------------------------------------
+
+/// Every tick, under both locks: takes tables that are ready and asks for the
+/// next. The show runs on without a LUT whose file is missing or damaged;
+/// returns 1 when that has just been found.
+priv fn follow_luts(mut live: MediaState, show: freemix.engine.ShowState) -> u64 needs { LutQueue } {
+    let failures: u64 = 0
+    if LutQueue.take_load() is .Some(done) {
+        let lost = done.table.is_empty()
+        if !live.video.luts.install(done.file, move done.table) || lost { failures = 1 }
+    }
+    if live.video.luts.follow(show.grading) is .Some(file) { let _ = LutQueue.offer_load(file) }
+    failures
+}
+
+/// `ImportHost.begin_import` for a LUT.
+priv fn begin_lut_import(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+    -> Option<freemix.protocol.CommandResult> needs { DaemonMaintenance, LutQueue } {
+    if DaemonMaintenance.lut_early(caller, cmd) is .Some(answer) { return .Some(answer) }
+    if DaemonMaintenance.append_uncertain() {
+        return .Some(import_refusal(cmd.id, DaemonMaintenance.revision(), .Unavailable, "reconcile the project journal before importing", true))
+    }
+    let .Grade { operation: freemix.protocol.GradeDeskCommand { operation: .LutImport { asset, .. } } } = cmd.payload else {
+        return .Some(import_refusal(cmd.id, DaemonMaintenance.revision(), .InvalidCommand, "invalid LUT import"))
+    }
+    if LutQueue.offer_import(caller, cmd, asset) { .None } else { .Some(import_busy(cmd.id)) }
+}
+
+/// `ImportHost.finish_import` for a LUT. The edit is checked again as it is
+/// submitted, against the show as it is by then.
+priv fn end_lut_import(active: bool, now_ms: u64) -> Option<freemix.protocol.CommandResult> needs { DaemonMaintenance, LutQueue } {
+    let .Some(done) = LutQueue.take_import() else { return .None }
+    let id = done.command.id.clone()
+    let revision = DaemonMaintenance.revision()
+    if !active { return .Some(import_refusal(id, revision, .PermissionDenied, "the importing session is no longer active")) }
+    if done.command.deadline_exceeded(now_ms) {
+        return .Some(import_refusal(id, revision, .DeadlineExceeded, "import deadline exceeded", true))
+    }
+    .Some(DaemonMaintenance.commit_lut(move done) catch {
+        _ => import_refusal(id, DaemonMaintenance.revision(), .Unavailable,
+            "the import could not be confirmed; retry with the same key", true),
+    })
+}

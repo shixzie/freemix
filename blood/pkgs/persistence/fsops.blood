@@ -61,9 +61,10 @@ pub fn read_text_bounded(path: str, maximum: u64, what: str) -> str needs { std.
     }
 }
 
+/// Replaces the whole file, durably: a journal record may name it next.
 pub fn write_bytes_atomic(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { PersistenceError } {
     try {
-        std.sys.Fs.write_atomic(path, bytes)?
+        std.sys.Fs.write_durable(path, bytes, .Stable)?
     } catch {
         e => fail fs_io_detail(path, e)
     }
@@ -86,7 +87,8 @@ priv fn publish_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Per
 
 /// Hold across bootstrap, recovery, all appends and the final checkpoint.
 /// Locking the journal itself would release protection on the next rename.
-pub fn lock_project_writer(root: str) -> std.os.Fd needs { std.sys.Fs } fails { PersistenceError } {
+/// `sweep` removes what killed writers left half-written.
+pub fn lock_project_writer(root: str, sweep: bool = true) -> std.os.Fd needs { std.sys.Fs } fails { PersistenceError } {
     require_bundle_root(root)?
     ensure_dir(root)?
     let path = join_path(root, ".writer.lock")
@@ -95,7 +97,10 @@ pub fn lock_project_writer(root: str) -> std.os.Fd needs { std.sys.Fs } fails { 
     }
     if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) && st.kind == .File {
         match (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) {
-            .Ok(_) => return move fd,
+            .Ok(_) => {
+                if sweep { sweep_stages(root) }
+                return move fd
+            },
             .Err(e) => {
                 std.sys.Fs.close_quiet(move fd)
                 if e.kind == .WouldBlock {
@@ -109,12 +114,26 @@ pub fn lock_project_writer(root: str) -> std.os.Fd needs { std.sys.Fs } fails { 
     fail PersistenceError.Io { path, detail: "invalid project lock file" }
 }
 
+/// Creates what is missing and makes the new names durable, so that a file
+/// synced inside cannot lose its folder.
 pub fn ensure_dir(path: str) -> () needs { std.sys.Fs } fails { PersistenceError } {
+    let above: Vec<str> = []
+    let at = path.clone()
+    while !at.is_empty() && at != "/" && at != "." && !path_exists(at)? {
+        at = path_parent(at)
+        above.push(at.clone())
+    }
     try {
         std.sys.Fs.make_dir_all(path)?
     } catch {
         e => fail fs_io_error(path, e)
     }
+    for folder in above { sync_folder(folder)? }
+}
+
+priv fn sync_folder(path: str) needs { std.sys.Fs } fails { PersistenceError } {
+    let folder: str = if path.is_empty() { "." } else { path.clone() }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder)) catch { e => fail fs_io_detail(folder, e) }
 }
 
 /// Appends to an existing single-writer log, flushes with `SyncMode.Stable`, and

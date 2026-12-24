@@ -10,8 +10,8 @@ pub const MAX_INPUT_TRIGGER_CLOCK_MS: i64 = 360_000_000
 pub const MAX_INPUT_TRIGGER_CLOCK_NAME_BYTES: u64 = 64
 pub const MAX_INPUT_TRIGGER_JSON_BYTES: u64 = 65_536
 
-/// Everything here is seen on the authority itself. Calls and meeting guests
-/// have no engine event, so there is no variant that would never fire.
+/// Most of these are seen on the authority itself. Calls and the active
+/// speaker are reported by the host, which owns the guests and the mixer.
 @derive(Eq, Show, std.Json)
 pub enum InputTriggerEvent {
     /// The input reached or left the main Program bus: at once for a cut, at
@@ -36,6 +36,15 @@ pub enum InputTriggerEvent {
     /// The replay deck played to the end of its range. Only for an input
     /// that shows the deck.
     ReplayCompleted
+    /// A remote guest whose voice this input carries got a line, or lost it.
+    CallConnected
+    CallDisconnected
+    /// The input became the one person who is speaking, or stopped being it.
+    SpeakerStarted
+    SpeakerStopped
+    /// The input reached or left a mix or output, by its picture bus.
+    Entered { place: InputTriggerPlace }
+    Left { place: InputTriggerPlace }
 }
 
 @derive(Eq, Show)
@@ -50,6 +59,9 @@ pub struct InputTriggerRule {
     pub cooldown_frames: u32 = 0
     /// Drops a delayed action when the input leaves again before it is due.
     pub while_active: bool = false
+    /// The rule only sees events while its input is here, and a delayed
+    /// action is dropped when the input leaves.
+    pub while_in: Option<InputTriggerPlace> = .None
 }
 
 /// Trigger files use the same numeric input IDs as the launch flags. Keep
@@ -65,6 +77,7 @@ priv struct TriggerFileRule {
     delay_frames: u32 = 0
     cooldown_frames: u32 = 0
     while_active: bool = false
+    @std.Json(omit_empty: true) while_in: Option<InputTriggerPlace> = .None
 }
 
 impl std.Json for InputTriggerRule {
@@ -72,7 +85,7 @@ impl std.Json for InputTriggerRule {
         std.Json.to_json<TriggerFileRule>(TriggerFileRule {
             id: rule.id, input: rule.input.value, event: rule.event.clone(), shortcut: rule.shortcut,
             enabled: rule.enabled, delay_frames: rule.delay_frames, cooldown_frames: rule.cooldown_frames,
-            while_active: rule.while_active,
+            while_active: rule.while_active, while_in: rule.while_in,
         }, mut out, mut at)
     }
 
@@ -85,7 +98,7 @@ impl std.Json for InputTriggerRule {
         InputTriggerRule {
             id: rule.id, input: freemix.types.InputId { value: rule.input }, event: rule.event.clone(), shortcut: rule.shortcut,
             enabled: rule.enabled, delay_frames: rule.delay_frames, cooldown_frames: rule.cooldown_frames,
-            while_active: rule.while_active,
+            while_active: rule.while_active, while_in: rule.while_in,
         }
     }
 
@@ -135,6 +148,7 @@ priv fn validate_input_trigger(rule: InputTriggerRule) -> () fails { ModelError 
     if rule.event.clock_name() is .Some(name) && !input_trigger_clock_is_valid(name) {
         fail ModelError.OutOfRange { field: "input_triggers.clock" }
     }
+    check_input_trigger_place(rule)?
     match rule.event {
         .PlaybackTime { frames } | .PlaybackRemaining { frames } =>
             if frames == 0 { fail ModelError.OutOfRange { field: "input_triggers.frames" } },

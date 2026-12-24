@@ -1,0 +1,83 @@
+namespace freemix.replay
+
+// Event and clip IDs. Both counters are part of the saved document, so an ID
+// is given out once in a store's life, also after its event or clip is gone.
+
+/// Clip IDs stay exact in every client, also one that reads numbers as doubles.
+pub const MAX_CLIP_ID: u64 = 9_007_199_254_740_991
+/// A clip of a new reel version without an ID yet has this bit and its position.
+pub const UNNAMED_CLIP: u64 = 4_611_686_018_427_387_904
+
+pub fn unnamed_clip(position: u64) -> HighlightId { HighlightId { value: UNNAMED_CLIP + position + 1 } }
+
+pub fn HighlightId.is_named(id: HighlightId) -> bool { id.value > 0 && id.value < UNNAMED_CLIP }
+
+/// The newest event ID ever given out.
+pub fn ReplayState.newest_event(state: ReplayState) -> u64 {
+    let newest = state.last_event
+    for e in state.events.events { newest = max_u64(newest, e.id.value) }
+    newest
+}
+
+/// The newest clip ID ever given out, also to clips of older documents, which
+/// numbered them by position.
+pub fn ReplayState.newest_clip(state: ReplayState) -> u64 {
+    let newest = state.last_clip
+    for reel in state.reels { for c in reel.timeline.clips { if c.id.is_named() { newest = max_u64(newest, c.id.value) } } }
+    for j in state.exports.jobs { for c in j.reel.clips { if c.id.is_named() { newest = max_u64(newest, c.id.value) } } }
+    newest
+}
+
+/// Remembers IDs that are about to leave the document.
+pub fn ReplayState.settle_ids(mut state: ReplayState) {
+    state.last_event = ReplayState.newest_event(state)
+    state.last_clip = ReplayState.newest_clip(state)
+}
+
+priv fn same_clip(a: ReelClipSpec, b: ReelClipSpec) -> bool {
+    let c = b
+    c.id = a.id
+    a == c
+}
+
+/// Gives every clip of `next` its ID. A named clip has to be one of `old`. One
+/// without a name, from a client that counts positions, is the old clip that
+/// equals it, else the one at its position with the same event and angle, else
+/// the first such clip; no clip is taken twice. What is left is new.
+pub fn ReplayState.name_clips(mut state: ReplayState, old: Option<ReelTimeline>, mut next: ReelTimeline) fails { ReelError } {
+    let before: Vec<ReelClipSpec> = []
+    if old is .Some(t) { before = t.clips.clone() }
+    let taken: Vec<u64> = []
+    for c in next.clips {
+        if !c.id.is_named() { continue }
+        if !(before.any { b => b.id == c.id }) { fail ReelError.UnknownClip(c.id) }
+        if taken.contains(c.id.value) { fail ReelError.DuplicateClip(c.id) }
+        taken.push(c.id.value)
+    }
+    for pass in 0..3 {
+        for i in 0..next.clips.len() {
+            let c = next.clips[i]
+            if c.id.is_named() { continue }
+            for k in 0..before.len() {
+                let b = before[k]
+                let fits = match pass {
+                    0 => same_clip(b, c),
+                    1 => k == i && b.event_id == c.event_id && b.angle == c.angle,
+                    _ => b.event_id == c.event_id && b.angle == c.angle,
+                }
+                if !fits || taken.contains(b.id.value) { continue }
+                next.clips[i].id = b.id
+                taken.push(b.id.value)
+                break
+            }
+        }
+    }
+    let newest = ReplayState.newest_clip(state)
+    for c in mut next.clips {
+        if c.id.is_named() { continue }
+        if newest >= MAX_CLIP_ID { fail ReelError.InvalidClipPlan(c.id) }
+        newest += 1
+        c.id = HighlightId { value: newest }
+    }
+    state.last_clip = newest
+}

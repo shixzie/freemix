@@ -1,0 +1,45 @@
+namespace freemixd_main
+
+priv fn do_ten(slot2: bool = false) -> RecorderFormats {
+    let ten = RecorderFormat { depth: .Some(10), codec: .Some(.Hevc) }
+    if slot2 { RecorderFormats { second: ten } } else { RecorderFormats { first: ten } }
+}
+
+test "deep outputs: a depth is strict, per slot, and ten bits need linear video" {
+    let (rest, formats) = take_recorder_formats(rf_args(["serve", "a", "--record-depth", "10", "--record-depth-2=8", "--stream-depth=10"]))?
+    assert rest == rf_args(["serve", "a"])
+    assert formats.first.depth == .Some(10) && formats.second.depth == .Some(8) && formats.stream_depth == .Some(10)
+    assert rf_refusal(["--record-depth=12"]).contains("8 or 10") && rf_refusal(["--stream-depth", "ten"]).contains("8 or 10")
+    assert rf_refusal(["--record-depth=8", "--record-depth", "10"]).contains("duplicate")
+    assert rf_refusal(["--stream-depth=8", "--stream-depth", "8"]).contains("duplicate")
+    check_depth_options(formats, true, true)?
+    assert (try check_depth_options(formats, false, true)).is_err() && (try check_depth_options(formats, true, false)).is_err()
+    check_depth_options(RecorderFormats { first: RecorderFormat { depth: .Some(8) } }, false, false)?
+}
+
+test "deep outputs: the project's colour is recorded as itself or refused, and the status says so" {
+    let base = freemix.live_sink.SinkSpec {
+        target: .File { path: "/rec/a.mp4", container: .Mp4, wav: .None }, width: 128, height: 72, fps_num: 30, fps_den: 1
+    }
+    for (color, sink, word) in [(freemix.types.BT709_LIMITED, freemix.live_sink.SinkDeep.Sdr, "sdr"),
+        (freemix.live_video.DEEP_HLG, .Hlg, "hlg"), (freemix.live_video.DEEP_PQ, .Pq, "pq")] {
+        let spec = base.clone()
+        apply_recorder_format(mut spec, 1, do_ten(), false, color)?
+        assert spec.deep == .Some(sink) && deep_color(sink).transfer == color.transfer
+        let .Some(s) = recorder_format_status(spec) else { assert false; return }
+        assert s.depth == .Some(10) && s.color == .Some(word.clone())
+        assert recorder_format_line(1, s).ends_with("\tdepth=10\tcolor=${word}")
+    }
+    let odd = freemix.types.BT709_LIMITED
+    odd.transfer = .Pq
+    assert (try apply_recorder_format(mut base.clone(), 1, do_ten(), false, odd)).is_err()
+    // The other slot stays as it was.
+    let plain = base.clone()
+    apply_recorder_format(mut plain, 1, do_ten(true), false)?
+    assert plain.deep is .None
+    let .Some(old) = recorder_format_status(plain) else { assert false; return }
+    assert std.json.encode(old).ends_with("\"wav\":false}") && !recorder_format_line(1, old).contains("depth")
+    let live = base.clone()
+    live.target = .Rtmp { url: "rtmp://h/app", key: freemix.live_sink.SinkSecret.new("k"), ca_file: .None }
+    assert (try deepen_stream(mut live, 5, freemix.types.BT709_LIMITED)).is_err()
+}

@@ -67,6 +67,13 @@ priv fn set_turned(c: Canvas, layer: freemix.model.Layer, f: freemix.types.RawVi
     placed.data = freemix.video.unpremultiply_rgba8(placed.data, c.width.to_u32(), c.height.to_u32()) catch {
         e => fail VideoError.Render(freemix.render.RenderError.Video(e))
     }
+    let .Some((x, y)) = turned_bounds(c, layer, spec) else { return .None }
+    set_cut(move placed, x, y)
+}
+
+/// The canvas pixels that a turned layer can touch.
+priv fn turned_bounds(c: Canvas, layer: freemix.model.Layer, spec: freemix.compositor.LayerSpec)
+    -> Option<((u64, u64, f32, f32), (u64, u64, f32, f32))> {
     let side = layer.geometry.rotation.quarter_turns() % 2 == 1
     let width = (if side { spec.scale_height } else { spec.scale_width }).to_i64()
     let height = (if side { spec.scale_width } else { spec.scale_height }).to_i64()
@@ -80,7 +87,7 @@ priv fn set_turned(c: Canvas, layer: freemix.model.Layer, f: freemix.types.RawVi
     let top = std.i64.div_floor(2 * spec.translation_y + height - high, 2)
     let .Some(x) = set_pixels_span(left, wide, c.width) else { return .None }
     let .Some(y) = set_pixels_span(top, high, c.height) else { return .None }
-    set_cut(move placed, x, y)
+    .Some((x, y))
 }
 
 // A span of whole canvas pixels.
@@ -211,14 +218,98 @@ priv fn set_pixels(plan: freemix.virtualset.FramePlan, pictures: [freemix.virtua
     freemix.virtualset.composite_frame(plan, pictures)?
 }
 
-/// `virtual_set_frame` for the linear renderer. The set blends in code
-/// values, like the other pictures that this package keeps as RGBA8.
+/// `set_cut` for a picture of light.
+priv fn set_light_cut(
+    move p: freemix.compositor.FloatPicture, x: (u64, u64, f32, f32), y: (u64, u64, f32, f32),
+) -> Option<(freemix.virtualset.NormalizedPlane, freemix.compositor.FloatPicture)> {
+    let plane = freemix.virtualset.NormalizedPlane.rectangle(x.2, y.2, x.3, y.3)
+    if !plane.is_valid() { return .None }
+    if x.0 == 0 && y.0 == 0 && x.1 == p.width && y.1 == p.height { return .Some((plane, move p)) }
+    let area = freemix.compositor.CropRect.new(x.0, y.0, x.1 - x.0, y.1 - y.0)
+    .Some((plane, float_resize(p, area, area.width, area.height)))
+}
+
+/// `set_picture` in light.
+priv fn set_light(
+    mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], scene: freemix.types.SceneId, layer: freemix.model.Layer,
+    corners: Option<freemix.model.VirtualSetCorners>, depth: u64,
+) -> Option<(freemix.virtualset.NormalizedPlane, freemix.compositor.FloatPicture)> fails { VideoError } {
+    let source = match layer.source {
+        .Input { id } => float_source(mut cache, mut run, c, show, project, sources, id, depth + 1)?
+        .Scene { id } => float_scene(mut cache, mut run, c, show, project, sources, id, depth + 1)?
+    }
+    let p = float_prepared(mut cache, mut run, c, show, project, sources, layer, move source, depth)?
+    p = float_layer_grade(mut cache, run, show, scene, layer.id, move p)?
+    if corners is .Some(at) { return .Some((freemix.virtualset.saved_plane(at), move p)) }
+    let g = layer.geometry
+    if g.rotation != .Deg0 || g.tilt_millidegrees != 0 {
+        let spec = layer_spec(c, 0, layer)
+        let placed = float_solid(run, c, 0, 0, 0, 0)?
+        float_paint(c, mut placed, spec, p, 1.0)?
+        let .Some((x, y)) = turned_bounds(c, layer, spec) else { return .None }
+        return set_light_cut(move placed, x, y)
+    }
+    let .Some(x) = set_span(g.translation_x.to_i64(), g.width.to_u64(), c.design.width, p.width) else { return .None }
+    let .Some(y) = set_span(g.translation_y.to_i64(), g.height.to_u64(), c.design.height, p.height) else { return .None }
+    set_light_cut(move p, x, y)
+}
+
+/// `virtual_set_frame` for the linear renderer: the same set, camera and
+/// refusals, blended in light and premultiplied.
 priv fn float_virtual_set(
     mut cache: Cache, run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], set: freemix.model.VirtualSet, cameras: [freemix.virtualset.SetCamera], depth: u64,
 ) -> freemix.compositor.FloatPicture fails { VideoError } {
-    let f = provide { Raster.Cpu } { virtual_set_frame(mut cache, c, show, project, sources, set, cameras, depth)? }
-    float_own(run, c, f)?
+    visit(mut cache, depth)?
+    let run = run.clone()
+    let .Some(index) = show.scene_index(set.scene) else { fail VideoError.MissingScene(set.scene.value) }
+    set.validate() catch { _ => fail set_refused() }
+    let now = if c.clip_local { c.tick } else { c.frame }
+    let camera = freemix.virtualset.set_camera_at(set, cameras, now) catch { _ => fail set_refused() }
+    let bg = show.scenes[index].background
+    let one = freemix.types.InputId { value: 1 }
+    let parts: Vec<freemix.virtualset.StackLayer> = [
+        freemix.virtualset.StackLayer.new(freemix.virtualset.LayerId { value: 1 }, .Background, one, 0, freemix.virtualset.SetRect.full()).with_parallax(0),
+    ]
+    let pixel = c
+    pixel.width = 1
+    pixel.height = 1
+    let pictures: Vec<freemix.virtualset.LightSource> = []
+    push_light(mut pictures, one, float_solid(run, pixel, bg.red, bg.green, bg.blue, bg.alpha)?)?
+    let at: Option<freemix.animation.ClipPosition> =
+        if show.scenes[index].animation.tracks.is_empty() { .None } else { .Some(timeline_position(c)) }
+    for n in draw_order(show.scenes[index].layers) {
+        if !show.scenes[index].layers[n].enabled { continue }
+        let area = layer_area(c, show, show.scenes[index].layers[n])?
+        let .Some(layer) = posed_layer(area, show.scenes[index], show.scenes[index].layers[n], at)? else { continue }
+        if parts.len() > SET_LAYERS { fail VideoError.GraphLimit }
+        let row = set.layer(layer.id)
+        let corners: Option<freemix.model.VirtualSetCorners> = if row is .Some(r) { r.corners } else { .None }
+        run.held += 1
+        let drawn = try set_light(mut cache, mut run, c, show, project, sources, set.scene, layer, corners, depth)
+        match move drawn {
+            .Ok(.Some((plane, picture))) => {
+                let number = parts.len() + 1
+                parts.push(set_part(c, number, layer, row, plane))
+                push_light(mut pictures, freemix.types.InputId { value: number }, move picture)?
+            }
+            .Ok(.None) | .Err(.ProviderRequired(_)) => { run.held -= 1 }
+            .Err(error) => fail error
+        }
+    }
+    let plan = try {
+        freemix.virtualset.plan_frame(freemix.virtualset.LayerStack.new(parts)?, camera,
+            freemix.virtualset.OutputSize.new(c.width, c.height)?, now)?
+    } catch { _ => fail set_refused() }
+    let data = freemix.virtualset.composite_light(plan, pictures) catch { _ => fail set_refused() }
+    freemix.compositor.FloatPicture { width: c.width, height: c.height, data: move data }
+}
+
+priv fn push_light(
+    mut pictures: Vec<freemix.virtualset.LightSource>, input: freemix.types.InputId, move p: freemix.compositor.FloatPicture,
+) fails { VideoError } {
+    pictures.push(freemix.virtualset.LightSource.new(input, p.width, p.height, move p.data) catch { _ => fail set_refused() })
 }
 
 /// One set over black at the show's current frame, whether or not it is saved

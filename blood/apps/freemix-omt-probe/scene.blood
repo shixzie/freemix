@@ -1,0 +1,79 @@
+namespace freemix_omt_probe
+
+// What both sides draw and play, so that each can tell whether the other's
+// arrived whole. `tools/e2e/omt_reference/Program.cs` holds the same numbers.
+
+/// Eight upright bars of equal width.
+priv const BARS: [[u8; 4]; 8] = [
+    [235, 235, 235, 255], [180, 180, 16, 225], [16, 180, 180, 195], [16, 180, 16, 165],
+    [180, 16, 180, 135], [180, 16, 16, 105], [16, 16, 180, 75], [16, 16, 16, 45],
+]
+
+/// Hertz and amplitude of each channel. The third is silent.
+priv const TONES: [(f64, f64); 4] = [(1_000.0, 0.25), (500.0, 0.5), (0.0, 0.0), (250.0, 0.125)]
+
+priv fn bars(w: u64, h: u64, frame: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    let line: Vec<u8> = []
+    for x in 0..w { line.push_bytes(BARS[x * 8 / w]) }
+    for _ in 0..h { out.push_bytes(line) }
+    // A small square walks along the top, so no two frames are the same.
+    let from = frame * 8 % (w - 32)
+    for y in 0..std.num.min<u64>(h / 8, 32) { for x in from..from + 32 { for c in 0..3 { out[(y * w + x) * 4 + c] = 128 } } }
+    out
+}
+
+/// Whether the middle of every bar is as it was drawn, near enough. Gives the largest error.
+priv fn bars_off(p: freemix.types.RawVideo, alpha: bool) -> u64 {
+    let w = p.format.dims.width
+    let h = p.format.dims.height
+    let worst: u64 = 0
+    for bar in 0..8 {
+        let at = ((h * 3 / 4) * w + (bar * 2 + 1) * w / 16) * 4
+        for c in 0..4 {
+            let want = if c == 3 && !alpha { 255u8 } else { BARS[bar][c] }
+            let got = p.data[at + c]
+            worst = std.num.max<u64>(worst, (if got > want { got - want } else { want - got }).to_u64())
+        }
+    }
+    worst
+}
+
+/// Interleaved, from sample `from` of a tone that never restarts.
+priv fn tones(from: u64, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(frames * 4)
+    for i in 0..frames {
+        for (hertz, size) in TONES {
+            // Every tone repeats within a second.
+            let t = ((from + i) % 48_000).to_f64() / 48_000.0
+            out.push((std.f64.sin(t * hertz * 6.283185307179586) * size).to_f32())
+        }
+    }
+    out
+}
+
+/// Follows one channel: how loud it is and how often it rises through zero.
+priv struct Ear { count: u64 = 0, energy: f64 = 0.0, rises: u64 = 0, last: f32 = 0.0 }
+
+priv fn listen(mut ears: Vec<Ear>, a: freemix.types.RawAudio) {
+    while ears.len() < a.channels { ears.push(Ear {}) }
+    for i in 0..a.samples.len() {
+        let v = a.samples[i]
+        let c = i % a.channels
+        ears[c].count += 1
+        ears[c].energy += v.to_f64() * v.to_f64()
+        if ears[c].last < 0.0 && v >= 0.0 { ears[c].rises += 1 }
+        ears[c].last = v
+    }
+}
+
+/// Each channel as hertz and amplitude in thousandths, for the script to compare.
+priv fn heard(ears: Vec<Ear>) -> str {
+    let out = ""
+    for e in ears {
+        let hertz = if e.count == 0 { 0u64 } else { (e.rises * 48_000 + e.count / 2) / e.count }
+        let size = if e.count == 0 { 0u64 } else { (std.f64.sqrt(e.energy / e.count.to_f64() * 2.0) * 1_000.0 + 0.5).to_u64() }
+        out = "${out}${if out.is_empty() { "" } else { "," }}${hertz}:${size}"
+    }
+    out
+}

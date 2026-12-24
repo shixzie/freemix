@@ -217,11 +217,12 @@ pub fn store_title_design(root: str, name: str, source: str, overwrite: bool) ne
     require_bundle_root(root)?
     let info = validate_title_design_text(source.clone())?
     let path = title_design_path(root, name)?
-    if path_exists(path)? && !overwrite {
+    ensure_dir(join_path(root, TITLE_DESIGN_DIRECTORY))?
+    if overwrite {
+        write_text_atomic(path, source.clone())?
+    } else if path_exists(path)? || !publish_new(path, std.bytes.of_str(source), 0o644)? {
         fail PersistenceError.TitleAlreadyExists { path: path.clone() }
     }
-    ensure_dir(join_path(root, TITLE_DESIGN_DIRECTORY))?
-    write_text_atomic(path, source.clone())?
     let _ = info
 }
 
@@ -243,11 +244,12 @@ pub fn store_title_template(root: str, name: str, source: str, overwrite: bool) 
     require_bundle_root(root)?
     let info = validate_title_template_text(source.clone())?
     let path = title_template_path(root, name)?
-    if path_exists(path)? && !overwrite {
+    ensure_dir(join_path(root, TITLE_TEMPLATE_DIRECTORY))?
+    if overwrite {
+        write_text_atomic(path, source.clone())?
+    } else if path_exists(path)? || !publish_new(path, std.bytes.of_str(source), 0o644)? {
         fail PersistenceError.TitleAlreadyExists { path: path.clone() }
     }
-    ensure_dir(join_path(root, TITLE_TEMPLATE_DIRECTORY))?
-    write_text_atomic(path, source.clone())?
     let _ = info
 }
 

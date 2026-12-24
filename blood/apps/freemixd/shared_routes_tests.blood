@@ -62,6 +62,9 @@ priv layer SharedPeers: OmtPeers needs { SharedBook } {
         SharedBook.note("sound ${output} ${pts_ns} ${samples.len()}")
         true
     }
+    fn retire(_output: u64) {}
+    fn renew(_output: u64, _cut: bool) {}
+    fn play_as(_output: u64, _samples: [f32], _channels: u64, _pts_ns: i64) -> bool { true }
     fn input_health(_input: u64) -> OmtInputHealth { OmtInputHealth {} }
     fn output_health(_output: u64) -> OmtOutputHealth { OmtOutputHealth {} }
     fn close() {}

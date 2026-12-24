@@ -21,6 +21,9 @@ pub struct ScriptGrant {
     /// Started from a browser, or by something that cannot say. Title fields
     /// hidden from browsers do not exist for such a run.
     pub public_only: bool
+    /// What whoever started the run may do. Every call is checked against it
+    /// and against the script's own capabilities.
+    pub allowed: freemix.script.CapabilitySet
     /// Failed tries to commit the part that is due.
     pub attempts: u64 = 0
     /// The authority refused the part for good. Only the fault is left to save.
@@ -48,8 +51,10 @@ pub fn ScriptGrants.forget(mut grants: ScriptGrants, run: u64) {
 
 /// Call this after every commit and tick that can start or end a run, before
 /// anything can edit a script. Runs that left the show lose their grant, and
-/// a run seen for the first time is bound to its source as it is now.
-pub fn ScriptGrants.capture(mut grants: ScriptGrants, show: ShowState, public_only: bool) {
+/// a run seen for the first time is bound to its source as it is now and to
+/// `allowed`, the rights of whoever started it.
+pub fn ScriptGrants.capture(mut grants: ScriptGrants, show: ShowState, public_only: bool,
+    allowed: freemix.script.CapabilitySet) {
     let kept: Vec<ScriptGrant> = []
     for grant in grants.rows {
         if show.script_run_index(grant.run) is .Some(i) && show.script_runs[i].script == grant.script &&
@@ -61,7 +66,8 @@ pub fn ScriptGrants.capture(mut grants: ScriptGrants, show: ShowState, public_on
         if row.fault.is_some() || row.suspension.is_some() || grants.index(row.run).is_some() { continue }
         if grants.rows.len() >= freemix.script.MAX_SCRIPT_RUNS { continue }
         let .Some(at) = show.script_index(row.script) else { continue }
-        grants.rows.push(ScriptGrant { run: row.run, script: row.script, source: show.scripts[at].source.clone(), public_only })
+        grants.rows.push(ScriptGrant { run: row.run, script: row.script, source: show.scripts[at].source.clone(), public_only,
+            allowed: allowed.clone() })
     }
 }
 
@@ -100,11 +106,21 @@ pub struct ScriptPart {
     pub frame: u64
     pub actions: Vec<freemix.script.ScriptAction>
     pub next: ScriptNext
+    /// The capability a denied run lacked, for the journal.
+    pub denied: Option<freemix.script.Capability> = .None
+    /// Where the run of a module stands after the part.
+    pub module: Option<freemix.script.WasmRun> = .None
+    pub logs: Vec<str> = []
+    /// What went wrong in a module, in fixed words.
+    pub problem: str = ""
 }
 
 @derive(Eq, Show)
 pub enum ScriptPlan {
     Part(ScriptPart)
+    /// A module used its fuel for this frame and did nothing to the show.
+    /// There is nothing to save; it goes on with the next frame.
+    Computing(ScriptPart)
     /// It still waits, or other runs used up this frame's actions.
     Later
     /// The run was stopped or has already ended.
@@ -190,13 +206,16 @@ priv fn script_failure_detail(kind: freemix.script.FailureKind, at: freemix.scri
         .Runtime => "runtime",
         .Budget(budget) => budget.token(),
         .Refused => "refused",
+        .Undeclared(_) => "syntax",
+        .Denied(_) => "denied",
     }
     "script_failed:${token}:${at.line}:${at.column}"
 }
 
 /// Plans the due part of `run` on `frame`. `used` counts the actions other
 /// runs already committed on this frame.
-pub fn plan_script_part(show: ShowState, grants: ScriptGrants, run: u64, frame: u64, used: u64) -> ScriptPlan {
+pub fn plan_script_part(show: ShowState, grants: ScriptGrants, run: u64, frame: u64, used: u64,
+    modules: ScriptModules = ScriptModules {}) -> ScriptPlan {
     match script_run_phase(show, run, frame) {
         .Due => {},
         .Waiting { .. } => return .Later,
@@ -207,11 +226,15 @@ pub fn plan_script_part(show: ShowState, grants: ScriptGrants, run: u64, frame: 
     let part = ScriptPart { run, script: row.script, frame, actions: [], next: .Done }
     let start = freemix.script.Span.new(1, 1)
     let grant = if grants.index(run) is .Some(i) { grants.rows[i].clone() } else {
-        ScriptGrant { run, script: row.script, source: "", public_only: true, refused: true }
+        ScriptGrant { run, script: row.script, source: "", public_only: true,
+            allowed: freemix.script.CapabilitySet.none(), refused: true }
     }
     if grant.refused || grant.script != row.script {
         part.next = .Fault { detail: script_failure_detail(.Refused, start) }
         return .Part(part)
+    }
+    if freemix.script.wasm_reference(grant.source) is .Some(_) {
+        return plan_module_part(show, grant, row, part, used, modules)
     }
     let program = match freemix.script.parse(grant.source) {
         .Ok(program) => program,
@@ -223,13 +246,14 @@ pub fn plan_script_part(show: ShowState, grants: ScriptGrants, run: u64, frame: 
     let limits = freemix.script.script_limits(show.frame_rate)
     let (report, recorded) = provide { ScriptDraftHost(show, frame, used, grant.public_only) } {
         let report = match row.suspension {
-            .Some(waited) => freemix.script.resume(program, waited.state, limits),
-            .None => freemix.script.run(program, limits),
+            .Some(waited) => freemix.script.resume(program, waited.state, limits, grant.allowed),
+            .None => freemix.script.run(program, limits, grant.allowed),
         }
         (report, ScriptDraftDesk.recorded())
     }
     if recorded.1 && used > 0 { return .Later }
     if report.failure is .Some(failure) {
+        if failure.kind is .Denied(needed) { part.denied = .Some(needed) }
         part.next = .Fault { detail: script_failure_detail(failure.kind, failure.at) }
         return .Part(part)
     }

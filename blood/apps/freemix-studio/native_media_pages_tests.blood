@@ -33,8 +33,8 @@ test "native media pages: each page owns its whole range, its menu, a key and a 
         (WindowPage.Clocks, CK_FIRST, CK_LAST), (WindowPage.Mics, MB_FIRST, MB_LAST), (WindowPage.Scoreboard, SB_FIRST, SB_LAST),
         (WindowPage.Settings, SX_FIRST, SX_PAGE_LAST), (WindowPage.Grades, GB_FIRST, GB_LAST), (WindowPage.Dsp, DB_FIRST, DB_LAST),
         (WindowPage.Triggers, TB_FIRST, TB_LAST), (WindowPage.Overlays, OB_FIRST, OB_LAST), (WindowPage.Highlights, HB_FIRST, HB_LAST),
-        (WindowPage.CueAuthor, CA_FIRST, CA_LAST), (WindowPage.MediaLists, LB_FIRST, LB_LAST), (WindowPage.Templates, TPL_FIRST, TPL_LAST)]
-    let keys = ["6", "7", "8", "9", "a", "c", "t", "m", "g", "1", "2", "3", "4", "5", "6", "7", "9", "0"]
+        (WindowPage.CueAuthor, CA_FIRST, CA_LAST), (WindowPage.MediaLists, LB_FIRST, LB_LAST), (WindowPage.Templates, TPL_FIRST, TPL_LAST), (WindowPage.Browser, BW_FIRST, BW_LAST)]
+    let keys = ["6", "7", "8", "9", "a", "c", "t", "m", "g", "1", "2", "3", "4", "5", "6", "7", "9", "0", "b"]
     assert rows.len() == PAGE_TAG_RANGES.len()
     for i in 0..rows.len() {
         assert (rows[i].1, rows[i].2) == PAGE_TAG_RANGES[i] && native_page(rows[i].0)

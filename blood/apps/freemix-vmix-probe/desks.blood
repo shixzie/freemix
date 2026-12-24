@@ -1,0 +1,267 @@
+namespace freemix_vmix_probe
+
+// The desks around the core. Whatever the core itself answers is real. Replay
+// decks, ISO files, cameras, browser pages and data feeds need hardware or
+// other programs, so `Gear` stands in for them and only notes its orders.
+
+/// Reads and clocks of the one core that the other layers need.
+priv service Desk {
+    fn title(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDeskRequest) -> Option<freemix.protocol.TitleDeskMessage>
+    fn mixer(caller: freemix.ingress.CallerContext, request: freemix.protocol.MixerDeskRequest) -> Option<freemix.protocol.MixerDeskMessage>
+    fn scene(caller: freemix.ingress.CallerContext, request: freemix.protocol.SceneLayoutRequest) -> Option<freemix.protocol.SceneLayoutMessage>
+    fn grade(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradeDeskRequest)
+        -> Option<Result<freemix.protocol.GradeDeskMessage, freemix.protocol.CommandResult>>
+    fn list(caller: freemix.ingress.CallerContext, request: freemix.protocol.ListEditRequest)
+        -> Option<Result<freemix.protocol.ListEditMessage, freemix.protocol.CommandResult>>
+    fn script(caller: freemix.ingress.CallerContext, request: freemix.protocol.ScriptDeskRequest) -> Option<freemix.protocol.ScriptDeskMessage>
+    fn clock(request: freemix.protocol.ClockDeskRequest) -> Option<freemix.protocol.ClockDeskResponse>
+    fn playback() -> Vec<freemix.server.InputPlayback>
+    fn kinds() -> Vec<(freemix.protocol.WireInputId, str)>
+    fn playlist() -> bool
+    fn frame(number: u64, now_ms: u64)
+}
+
+priv layer ProbeShow(core: freemix.control.ControlCore): freemix.ingress.Authority, Desk
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let state: std.sync.Mutex<freemix.control.ControlCore> = freemix.control.control_mutex_from(core)
+
+    fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest) -> freemix.ingress.HandshakeReply
+        fails { freemix.ingress.AuthorityError } { freemix.control.control_handshake(state, caller, req) }
+    fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult
+        fails { freemix.ingress.AuthorityError } { freemix.control.control_submit(state, caller, cmd)? }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { freemix.control.control_snapshot(state) }
+    fn events_page(after_revision: u64, max_batches: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        freemix.control.control_events_page(state, after_revision, max_batches)
+    }
+
+    fn title(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDeskRequest) -> Option<freemix.protocol.TitleDeskMessage> {
+        state.with { core => freemix.control.editor_title(core, caller, request) }
+    }
+    fn mixer(caller: freemix.ingress.CallerContext, request: freemix.protocol.MixerDeskRequest) -> Option<freemix.protocol.MixerDeskMessage> {
+        state.with { core => freemix.control.editor_mixer(core, caller, request) }
+    }
+    fn scene(caller: freemix.ingress.CallerContext, request: freemix.protocol.SceneLayoutRequest) -> Option<freemix.protocol.SceneLayoutMessage> {
+        state.with { core => freemix.control.editor_scene(core, caller, request) }
+    }
+    fn grade(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradeDeskRequest)
+        -> Option<Result<freemix.protocol.GradeDeskMessage, freemix.protocol.CommandResult>> {
+        state.with { core => match freemix.control.editor_grade_desk(core, caller, request) {
+            .Ok(page) => .Some(.Ok(move page)),
+            .Err(why) => .Some(.Err(freemix.control.refused_result(request.request_id, why, core.revision()))),
+        } }
+    }
+    fn list(caller: freemix.ingress.CallerContext, request: freemix.protocol.ListEditRequest)
+        -> Option<Result<freemix.protocol.ListEditMessage, freemix.protocol.CommandResult>> {
+        state.with { core => match freemix.control.editor_media_list(core, [], caller, request) {
+            .Ok(page) => .Some(.Ok(move page)),
+            .Err(why) => .Some(.Err(freemix.control.refused_result(request.request_id, why, core.revision()))),
+        } }
+    }
+    fn script(caller: freemix.ingress.CallerContext, request: freemix.protocol.ScriptDeskRequest) -> Option<freemix.protocol.ScriptDeskMessage> {
+        state.with { core => freemix.control.editor_script(core, caller, request) }
+    }
+    fn clock(request: freemix.protocol.ClockDeskRequest) -> Option<freemix.protocol.ClockDeskResponse> {
+        state.with { core =>
+            let show = freemix.engine.authority_show_view(core.engine)
+            match freemix.control.clock_desk_response(request, show, core.revision(), show.utc_ms) {
+                .Ok(page) => .Some(move page),
+                .Err(_) => .None,
+            }
+        }
+    }
+    fn playback() -> Vec<freemix.server.InputPlayback> {
+        state.with { core => freemix.api.vmix_show_playback(freemix.engine.authority_show_view(core.engine)) }
+    }
+    fn kinds() -> Vec<(freemix.protocol.WireInputId, str)> {
+        state.with { core => freemix.api.vmix_show_kinds(freemix.engine.authority_show_view(core.engine)) }
+    }
+    fn playlist() -> bool { state.with { core => freemix.api.vmix_show_playlist(freemix.engine.authority_show_view(core.engine)) } }
+    fn frame(number: u64, now_ms: u64) { state.with { mut core => { let _ = core.tick_in_place(number, now_ms) } } }
+}
+
+priv layer ProbeEditors: freemix.ingress.Editors needs { freemix.ingress.Editors, Desk } {
+    fn title_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDeskRequest) -> Option<freemix.protocol.TitleDeskMessage> {
+        Desk.title(caller, request)
+    }
+    fn mixer_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.MixerDeskRequest) -> Option<freemix.protocol.MixerDeskMessage> {
+        Desk.mixer(caller, request)
+    }
+    fn scene_layout(caller: freemix.ingress.CallerContext, request: freemix.protocol.SceneLayoutRequest) -> Option<freemix.protocol.SceneLayoutMessage> {
+        Desk.scene(caller, request)
+    }
+    ..
+}
+
+priv struct GearState {
+    orders: Vec<str> = []
+    iso_take: u64 = 0
+    iso_on: bool = false
+    playing: bool = false
+    live: bool = true
+    speed: freemix.protocol.ReplaySpeed = freemix.protocol.ReplaySpeed.Full
+    events: Vec<freemix.protocol.ReplayEventStatus> = []
+}
+
+/// Stands in for decks, recorders, cameras, pages and feeds.
+priv shareable service Gear {
+    /// Everything ordered so far, oldest first.
+    fn orders() -> Vec<str>
+    fn note(order: str)
+    fn iso() -> (u64, bool)
+    fn record(on: bool)
+    fn replay(operation: freemix.protocol.ReplayOperation)
+    fn decks() -> freemix.protocol.ReplayStatusMessage
+}
+
+priv fn vp_event(id: u64) -> freemix.protocol.ReplayEventStatus {
+    freemix.protocol.ReplayEventStatus { id: id.to_u32(), name: "Event ${id}", in_frame: id * 100, out_frame: id * 100 + 50, angles: [vp_wire(1)], complete: true }
+}
+
+priv fn vp_replay(mut s: GearState, operation: freemix.protocol.ReplayOperation) {
+    s.orders.push(operation.token())
+    match operation {
+        .Play { speed, .. } => {
+            s.playing = true
+            s.speed = speed
+        }
+        .Pause { .. } => s.playing = false,
+        .Live { live, .. } => s.live = live,
+        .CaptureMarks { .. } | .CaptureLast { .. } => s.events.push(vp_event(s.events.len() + 1)),
+        .DeleteEvent { event } => s.events.retain({ row => row.id != event }),
+        .RenameEvent { event, name } => for row in mut s.events { if row.id == event { row.name = name.clone() } },
+        _ => {},
+    }
+}
+
+priv fn vp_decks(s: GearState) -> freemix.protocol.ReplayStatusMessage {
+    let settings = freemix.protocol.ReplaySettings.default()
+    for n in 1..9 { settings.sources.push(vp_wire(n)) }
+    let player = freemix.protocol.ReplayPlayerStatus {
+        input: vp_wire(DECK), event: .None, angle: .Some(vp_wire(1)), speed: s.speed, rate_milli: 1_000, shuttling: false, playing: s.playing,
+        frame: .Some(100), playlist: [], playlist_index: .None, linked: .None, live: s.live,
+    }
+    let other = player.clone()
+    other.input = vp_wire(SPARE)
+    freemix.protocol.ReplayStatusMessage {
+        server: freemix.control.ControlConfig.default_server(), sequence: 1, request_id: .None, feed: .Recorded, settings, root: "probe",
+        live_frame: .Some(1_000), mark_in: .None, mark_out: .None, recorded: [], events: s.events.clone(), lists: [], players: [player, other], storage: .None,
+    }
+}
+
+priv fn vp_gear() -> GearState { GearState { events: [vp_event(1), vp_event(2)] } }
+
+priv layer NotedGear: Gear {
+    let state: std.sync.Mutex<GearState> = std.sync.Mutex.new(vp_gear())
+    fn orders() -> Vec<str> { state.with { s => s.orders.clone() } }
+    fn note(order: str) { state.with { mut s => s.orders.push(order.clone()) } }
+    fn iso() -> (u64, bool) { state.with { s => (s.iso_take, s.iso_on) } }
+    fn record(on: bool) {
+        state.with { mut s =>
+            s.orders.push(if on { "iso_start" } else { "iso_stop" })
+            if on { s.iso_take += 1 }
+            s.iso_on = on
+        }
+    }
+    fn replay(operation: freemix.protocol.ReplayOperation) { state.with { mut s => vp_replay(mut s, operation) } }
+    fn decks() -> freemix.protocol.ReplayStatusMessage { state.with { s => vp_decks(s) } }
+}
+
+priv fn vp_done(id: str) -> freemix.protocol.CommandResult {
+    freemix.protocol.CommandResult.Accepted { id: id.clone(), revision: 0, scheduled_frame: .None, outputs: [] }
+}
+
+priv layer GearReplay: freemix.server.ReplayHost needs { Gear } {
+    fn execute(_caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, _now_ms: u64) -> freemix.server.ReplaySubmission {
+        let .Replay { operation } = cmd.payload else { return .Unavailable }
+        Gear.replay(operation)
+        .Answer(vp_done(cmd.id))
+    }
+    fn completed(_now_ms: u64) -> Vec<freemix.server.ReplayReply> { [] }
+    fn status(_request_id: str, reels: bool) -> Option<freemix.protocol.ServerMessage> {
+        if reels { .None } else { .Some(.ReplayStatus(Gear.decks())) }
+    }
+}
+
+priv layer GearIso: freemix.server.IsoHost needs { Gear } {
+    fn read_iso(_caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoDeskRequest)
+        -> Option<Result<freemix.protocol.IsoDeskStatus, freemix.protocol.CommandResult>> {
+        let (take, on) = Gear.iso()
+        .Some(.Ok(freemix.protocol.IsoDeskStatus {
+            request_id: request.request_id.clone(), server: freemix.control.ControlConfig.default_server(), revision: 0, run: 1, take, pending: false,
+            closing: false, state: if on { .Recording } else { .Off }, first_frame: .None, skipped: 0, lanes: [],
+        }))
+    }
+    fn control_iso(_caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoControlRequest, _now_ms: u64)
+        -> Option<freemix.protocol.CommandResult> {
+        Gear.record(request.command is .Start { .. })
+        .Some(vp_done(request.request_id))
+    }
+}
+
+priv layer GearPtz: freemix.server.PtzHost needs { Gear } {
+    fn ptz_control(_caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzControlRequest, _now_ms: u64) -> freemix.protocol.CommandResult {
+        Gear.note(request.command.token())
+        vp_done(request.request_id)
+    }
+    fn ptz_read(_caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzDeskRequest, _now_ms: u64)
+        -> Result<freemix.protocol.PtzDeskStatus, freemix.protocol.CommandResult> {
+        .Ok(freemix.protocol.PtzDeskStatus {
+            request_id: request.request_id.clone(), server: freemix.control.ControlConfig.default_server(), revision: 0, run: 1, closing: false,
+            cameras: [freemix.protocol.PtzDeskCamera { input: vp_wire(1), generation: 1, epoch: 1, serial: 0, state: .Ready, resting: true,
+                held: false, yours: false, recalling: .None, presets: 8, position: .None, last: .None }],
+        })
+    }
+}
+
+priv fn vp_feed(ask: freemix.protocol.FeedDeskAsk) -> freemix.protocol.FeedDeskReply needs { Gear } {
+    match ask {
+        .Change { order } => {
+            Gear.note("feed_order")
+            .Taken { mapping: order.mapping.clone(), serial: order.serial + 1 }
+        }
+        _ => .Mappings { start: 0, total: 1, rows: [freemix.protocol.FeedDeskMapping {
+            id: "scores", source: "sheet", input: vp_wire(TITLE), state: .Current,
+            detail: .Some(freemix.protocol.FeedDeskDetail { generation: .Some(1), serial: 0, waiting: false, last: .None, title_revision: .None,
+                mapped_revision: .None, by_key: false, row: .Some(0), problems: [], more_problems: 0 }),
+        }] },
+    }
+}
+
+priv layer ProbeProduction: freemix.server.ProductionHost needs { freemix.server.ProductionHost, Desk, Gear } {
+    fn script_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.ScriptDeskRequest) -> Option<freemix.protocol.ScriptDeskMessage> {
+        Desk.script(caller, request)
+    }
+    fn clock_desk(request: freemix.protocol.ClockDeskRequest) -> Option<freemix.protocol.ClockDeskResponse> { Desk.clock(request) }
+    fn grade_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradeDeskRequest)
+        -> Option<Result<freemix.protocol.GradeDeskMessage, freemix.protocol.CommandResult>> { Desk.grade(caller, request) }
+    fn list_edit(caller: freemix.ingress.CallerContext, request: freemix.protocol.ListEditRequest)
+        -> Option<Result<freemix.protocol.ListEditMessage, freemix.protocol.CommandResult>> { Desk.list(caller, request) }
+    fn input_playback() -> Vec<freemix.server.InputPlayback> { Desk.playback() }
+    fn vmix_kinds() -> Vec<(freemix.protocol.WireInputId, str)> { Desk.kinds() }
+    fn playlist_running() -> bool { Desk.playlist() }
+    fn feed_desk(_caller: freemix.ingress.CallerContext, request: freemix.protocol.FeedDeskRequest) -> Option<freemix.protocol.FeedDeskMessage> {
+        .Some(freemix.protocol.FeedDeskMessage { request_id: request.request_id.clone(), server: freemix.control.ControlConfig.default_server(), revision: 0,
+            run: 1, reply: vp_feed(request.ask) })
+    }
+    fn browser_pages(_caller: freemix.ingress.CallerContext, request: freemix.protocol.BrowserPagesRequest)
+        -> Option<Result<freemix.protocol.BrowserPagesMessage, freemix.protocol.CommandResult>> {
+        .Some(.Ok(freemix.protocol.BrowserPagesMessage {
+            request_id: request.request_id.clone(), server: freemix.control.ControlConfig.default_server(), revision: 0, run: 1,
+            pages: [freemix.protocol.BrowserPageRow { input: vp_wire(PAGE), generation: 1, page: 1, state: .Live, load_failed: false, interactive: true,
+                audio: false, muted: false, zoom: 100, width: 1280, height: 720, back: true, forward: true, away: false }],
+        }))
+    }
+    fn browser_control(_caller: freemix.ingress.CallerContext, request: freemix.protocol.BrowserControlRequest, _now_ms: u64)
+        -> Option<freemix.protocol.CommandResult> {
+        Gear.note("browser_${request.control.order}")
+        .Some(vp_done(request.request_id))
+    }
+    ..
+}
+
+/// The countdown that the title functions of vMix act on.
+pub fn vp_prepare() needs { freemix.ingress.Authority } fails { freemix.api.ApiError } {
+    let editor = freemix.ingress.CallerContext { principal_id: 90, session_id: 90, role: .Admin }
+    let definition = freemix.protocol.ClockDeskDefinition { clock: 1, name: "Timer", kind: .CountDown { preset_ms: 600_000 } }
+    let _ = freemix.api.submit_api_command(editor, .ProductionClock { operation: .Create { definition } }, "probe-clock", .None)?
+}

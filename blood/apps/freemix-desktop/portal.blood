@@ -1,0 +1,139 @@
+namespace freemix_desktop
+
+// A screen or window that the operator picks in the desktop's own dialog. The
+// permission is kept in one file for each slot, so the dialog comes only once.
+
+/// The operator may look for the right window for a while.
+priv const PORTAL_CHOICE_NS: u64 = 180_000_000_000
+priv const PORTAL_STEP_NS: u64 = 10_000_000_000
+
+priv fn bus_address() -> str needs { std.sys.Env } {
+    let given = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? ""
+    for one in given.split(";") {
+        if !one.starts_with("unix:") { continue }
+        for part in one[5..].clone().split(",") { if part.starts_with("path=") { return part[5..].clone() } }
+    }
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if dir.is_empty() { "" } else { "${dir}/bus" }
+}
+
+priv fn token_path(slot: u64) -> str needs { std.sys.Env } {
+    let state = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if !state.starts_with("/") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if !home.starts_with("/") { return "" }
+        state = "${home}/.local/state"
+    }
+    "${state}/freemix/screen-${slot}.token"
+}
+
+priv fn read_token(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    let text = std.sys.Fs.read_text(path) catch { _ => return "" }
+    let token = text.trim()
+    if token.len() > freemix.io.PORTAL_MAX_TOKEN { "" } else { token }
+}
+
+/// Only this user may read it: whoever has it can see the screen without being asked.
+priv fn keep_token(path: str, token: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    if token.is_empty() { let _ = try std.sys.Fs.remove(path); return }
+    let .Ok(end) = (try std.text.rfind(path, "/")) else { return }
+    let _ = try std.sys.Fs.make_dir_all(path[0..end])
+    let .Ok(f) = (try std.sys.AtomicFile.create(path, 0o600)) else { return }
+    if (try f.write_all(std.bytes.of_str(token))).is_err() { f.abort(); return }
+    let _ = try f.commit()
+}
+
+/// None of these is tried again by itself, for each try could show the dialog again.
+priv fn portal_ending(f: freemix.io.PortalFault) -> Ending {
+    match f {
+        .Cancelled | .Rejected => .Denied,
+        .Ended => .Gone,
+        .Missing | .Wire(_) | .Answer { .. } | .Refused { .. } => .Unsupported,
+    }
+}
+
+priv struct PortalScreen { remote: i32, stream: freemix.io.PortalStream, bus: freemix.devices.PipewirePort }
+
+/// The bus connection stays open: the desktop ends the sharing when it closes.
+priv fn ask_portal(slot: u64, cursor: bool, restore: str, mut fresh: str, mut spent: bool) -> PortalScreen
+    needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock } fails { Ending } {
+    let address = bus_address()
+    let Option.Some(user) = std.os.current_euid() else { fail Ending.Denied }
+    if address.is_empty() { fail Ending.NoServer }
+    let fd = std.sys.Unix.connect(address) catch { _ => fail Ending.NoServer }
+    let raw = std.os.into_raw(move fd)
+    let bus = freemix.devices.pipewire_port(raw) catch { _ => fail Ending.Broken }
+    let c = freemix.io.portal_client(user.to_u64(), freemix.io.PortalWish { cursor, restore: restore.clone(), name: "freemix_${slot}" })
+    let result = try converse(mut c, bus)
+    for left in c.inbox.fds { freemix.devices.pipewire_close(left) }
+    let remote = c.take_remote()
+    fresh = c.restore.clone()
+    spent = c.asked()
+    if result is .Err(e) {
+        freemix.devices.pipewire_close(remote)
+        bus.shut()
+        fail e
+    }
+    PortalScreen { remote, stream: c.streams[0], bus }
+}
+
+priv fn converse(mut c: freemix.io.PortalClient, bus: freemix.devices.PipewirePort)
+    needs { freemix.devices.PipewireSys, std.sys.Clock } fails { Ending } {
+    let stage = c.stage
+    let since = std.sys.Clock.now()
+    while c.stage != .Ready {
+        while c.outbox.len() > 0 {
+            let n = bus.send(c.outbox, []) catch {
+                freemix.devices.PipewireSysError.Blocked => break,
+                _ => fail Ending.Gone,
+            }
+            c.outbox.consume(n)
+        }
+        if c.stage != stage { stage = c.stage; since = std.sys.Clock.now() }
+        let limit = if stage == .Starting { PORTAL_CHOICE_NS } else { PORTAL_STEP_NS }
+        if std.sys.Clock.now() > since + limit { fail if stage == .Starting { Ending.Denied } else { Ending.TimedOut } }
+        // Without a reader on the other side nobody wants the answer any more.
+        let rows = [freemix.devices.PipewireWait { fd: bus.number(), write: c.outbox.len() > 0 },
+            freemix.devices.PipewireWait { fd: 1, read: false }].to_vec()
+        freemix.devices.pipewire_wait(mut rows, 500) catch { _ => fail Ending.Broken }
+        if rows[1].closed { fail Ending.Done }
+        if rows[0].readable || rows[0].closed {
+            bus.receive(mut c.inbox.bytes, mut c.inbox.fds) catch {
+                freemix.devices.PipewireSysError.Blocked => continue,
+                _ => fail Ending.Gone,
+            }
+        }
+        let spare: Vec<i32> = []
+        let step = try c.advance(mut spare)
+        for left in spare { freemix.devices.pipewire_close(left) }
+        if step is .Err(fault) { fail portal_ending(fault) }
+        continue
+    }
+}
+
+priv fn show_portal(slot: u64, job: PictureJob)
+    needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Ending } {
+    if slot == 0 || slot > 16 { fail Ending.Unsupported }
+    let path = token_path(slot)
+    let fresh = ""
+    let old = read_token(path)
+    let spent = false
+    let asked = try ask_portal(slot, job.cursor, old, mut fresh, mut spent)
+    // A token works once. One that did not work must not be tried for ever.
+    if spent { keep_token(path, fresh) }
+    let screen = match asked { .Ok(p) => p, .Err(e) => fail e }
+    let bus = screen.bus
+    defer bus.shut()
+    let s = freemix.devices.pipewire_adopt(screen.remote, application("Production")) catch { t => fail trouble(t) }
+    defer s.close()
+    let name = ""
+    settle(mut s, 1, mut name)?
+    let target = "${screen.stream.node}"
+    for g in s.client.globals {
+        if g.id == screen.stream.node && !g.prop("object.serial").is_empty() { target = g.prop("object.serial") }
+    }
+    s.client.create_node(picture_node(job, target, true)) catch { _ => fail Ending.Broken }
+    run_picture(mut s, job, Links { peer: screen.stream.node }, true)?
+}

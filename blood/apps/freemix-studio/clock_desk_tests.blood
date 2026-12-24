@@ -4,7 +4,7 @@ namespace freemix_studio_main
 // tests of its session.
 
 priv fn ckt_def(id: u64, name: str, kind: freemix.protocol.ClockDeskKind) -> freemix.protocol.ClockDeskDefinition {
-    freemix.protocol.ClockDeskDefinition { clock: id, name: name.clone(), kind }
+    freemix.protocol.ClockDeskDefinition { clock: id, name: name.clone(), kind: kind.clone() }
 }
 
 priv fn ckt_row(d: freemix.protocol.ClockDeskDefinition, state: freemix.protocol.ProductionClockState, value: i64) -> freemix.protocol.ClockDeskRow {
@@ -69,6 +69,33 @@ test "clock studio: every kind of clock survives the form, and the form names wh
     // Another kind drops a format that it cannot have.
     let day = clock_form_turned(ClockForm { name: "A", format: .MinutesSeconds }, .Day)
     assert day.format == .HoursMinutesSeconds && clock_form_read(day, 1).is_ok()
+}
+
+test "zone clocks: the Studio form keeps zones, wall times, decks and recordings" {
+    let at = freemix.protocol.ClockDeskWall { hour: 20, minute: 0, second: 30 }
+    let dated = freemix.protocol.ClockDeskWall { date: .Some(freemix.protocol.ClockDeskDate { year: 2028, month: 2, day: 29 }), ..at }
+    let kinds: Vec<freemix.protocol.ClockDeskKind> = [freemix.protocol.ClockDeskKind.ZoneTime { zone: "Europe/Madrid" }, .ZoneTarget { zone: "UTC+05:30", at },
+        .ZoneTarget { zone: "UTC", at: dated, overrun: true }, .ZoneTarget { zone: "UTC", at: dated, up: true }, .ReplayDeck {}, .ReplayDeck { deck: .Some(1) },
+        .ReplayDeck { deck: .Some(2), remaining: true }, .Recorder { slot: 1 }, .Recorder { slot: 2 }, .IsoTake].to_vec()
+    for kind in kinds {
+        let d = ckt_def(3, "A", kind)
+        let form = clock_form_of(d)
+        assert clock_form_read(form, 3) is .Ok(back) && back == d
+        // The menu has what the form holds.
+        if form.kind == .Replay || form.kind == .Record { assert clock_form_sources(form.kind, .En).any { row => row.0 == form.source } }
+    }
+    for form in [ClockForm { name: "A", kind: .Zone, zone: "../x" }, ClockForm { name: "A", kind: .Until, target: "8pm" }, ClockForm { name: "A", kind: .Until, overrun: true }] {
+        let .Err(why) = clock_form_read(form, 3) else { assert false; return }
+        assert !why.en.is_empty() && why.en != why.es
+    }
+    // Spaces as people type them.
+    assert clock_form_read(ClockForm { name: "A", kind: .Zone, zone: " America/New York " }, 3) is .Ok(d) && d.kind == .ZoneTime { zone: "America/New_York" }
+    // Turning through every kind always leaves a form that can be saved.
+    let form = ClockForm { name: "A", preset: "5:00", overrun: true, format: .MinutesSeconds }
+    for kind in [ClockFormKind.Until, .Replay, .Record, .Zone, .Since, .Media, .Record, .Replay, .Up] {
+        form = clock_form_turned(form, kind)
+        assert clock_form_read(form, 3).is_ok()
+    }
 }
 
 test "clock studio: tags are unique, in range, and everything has words in both languages" {
@@ -341,4 +368,22 @@ test "clock studio: the media menu follows Program, keeps a missing input and ne
     assert clock_page_inputs(names, 0, .Es) == [(0u64, "Programa"), (1, "1   Clip"), (2, "2   Clip")].to_vec()
     let rows = clock_page_inputs(names, 9, .En)
     assert rows.len() == 4 && rows[3].0 == 9 && rows[3].1.contains("Missing")
+}
+
+test "zone clocks: the page says that zone rules changed, and one press by an editor saves the new ones" {
+    let data = ckt_data(.Graphics)
+    let s = ckt_state(data)
+    assert !clock_page_enabled(s, data, CK_ZONES) && ckt_press(mut s, data, CK_ZONES).is_none()
+    let changed = ckt_data(.Graphics)
+    if changed.picture is .Some(held) { changed.picture = .Some(ClockPagePicture { zones: ["Europe/Madrid"], ..held.clone() }) }
+    let s = ckt_state(changed)
+    assert clock_page_hint(s, changed).en.contains("ZONE RULES CHANGED") && clock_page_hint(s, changed).es.contains("Europe/Madrid")
+    let viewer = ClockPageData { role: .Some(.Operator), ..changed.clone() }
+    assert !clock_page_enabled(ckt_state(viewer), viewer, CK_ZONES)
+    let .Some(order) = ckt_press(mut s, changed, CK_ZONES) else { assert false; return }
+    assert order.command == .RefreshZones { zones: ["Europe/Madrid"] } && order.revision == 5
+    // Lost: the next reading tells what became of it.
+    assert clock_page_answer(mut s, order.token, .Unknown) && clock_page_verdict(s, changed) == .Untouched
+    clock_page_sync(mut s, ckt_data(.Graphics, 6), 1_200)
+    assert clock_page_verdict(s, ckt_data(.Graphics, 6)) == .Looks
 }

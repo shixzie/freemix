@@ -20,6 +20,11 @@ pub struct ReplayState {
     pub reels: Vec<NamedReel>,
     pub exports: RecordExportQueue,
     pub controllers: Option<ControllerSurface>,
+    /// Files of recording sessions that events or exports refer to.
+    pub recordings: Vec<RecordingRef> = [],
+    /// The newest IDs ever given out, so that none is used again.
+    pub last_event: u64 = 0,
+    pub last_clip: u64 = 0,
 }
 
 @derive(Eq, Show, std.Json)
@@ -31,6 +36,10 @@ priv struct ReplayDocument {
     reels: Vec<NamedReel>,
     exports: RecordExportQueue,
     controllers: Option<ControllerSurface>,
+    // Absent from documents that never had one.
+    @std.Json(omit_empty: true) recordings: Vec<RecordingRef> = [],
+    @std.Json(omit_empty: true) last_event: Option<u64> = .None,
+    @std.Json(omit_empty: true) last_clip: Option<u64> = .None,
 }
 
 /// Read ahead of the document so another version is reported as such.
@@ -119,7 +128,10 @@ pub fn ReplayState.validate(
             if !owners.contains(reference) { fail ReplayError.UnknownProtection(segment.id) }
         }
     }
+    validate_recordings(state)?
 }
+
+priv fn some_id(n: u64) -> Option<u64> { if n == 0 { .None } else { .Some(n) } }
 
 /// Latest cutoff not after `requested_ns` for `SourceTimeline.prune_before`
 /// that keeps the frame index of all protected media.
@@ -145,6 +157,9 @@ pub fn save_replay_state(
         reels: state.reels.clone(),
         exports: state.exports.clone(),
         controllers: state.controllers.clone(),
+        recordings: state.recordings.clone(),
+        last_event: some_id(state.last_event),
+        last_clip: some_id(state.last_clip),
     }
     let _catalog = CatalogDocument.to_catalog(document.catalog)?
     let text = std.json.encode<ReplayDocument>(document)
@@ -173,6 +188,9 @@ pub fn load_replay_state(
         reels: document.reels.clone(),
         exports: document.exports.clone(),
         controllers: document.controllers.clone(),
+        recordings: document.recordings.clone(),
+        last_event: document.last_event ?? 0,
+        last_clip: document.last_clip ?? 0,
     }
     ReplayState.validate(state)?
     state

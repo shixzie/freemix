@@ -1,0 +1,84 @@
+namespace freemix.model
+
+// The color of a keyframe as a project holds it: "#RRGGBBAA" in capitals and
+// nothing else, so that a color has one spelling and comes back as it was.
+
+/// Red in the highest byte, alpha in the lowest. Straight alpha, sRGB.
+@derive(Copy, Eq)
+pub struct AnimationColor { pub rgba: u32 }
+
+priv const COLOR_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+
+pub fn AnimationColor.text(color: AnimationColor) -> str {
+    let out = "#"
+    let unit: u32 = 268_435_456
+    for _ in 0..8u64 {
+        out.push(COLOR_DIGITS[(color.rgba / unit % 16).to_u64()])
+        unit = unit / 16
+    }
+    out
+}
+
+/// None for every other spelling.
+pub fn animation_color(text: str) -> Option<AnimationColor> {
+    if text.len() != 9 || text.byte(0) != 35 { return Option.None }
+    let rgba: u32 = 0
+    for i in 1..9u64 {
+        let b = text.byte(i)
+        let digit = if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else { return Option.None }
+        rgba = rgba * 16 + digit.to_u32()
+    }
+    Option.Some(AnimationColor { rgba })
+}
+
+pub fn AnimationColor.is_opaque(color: AnimationColor) -> bool { color.rgba % 256 == 255 }
+
+impl std.Show for AnimationColor {
+    fn show(color: Self, mut out: str) { out.push(color.text()) }
+}
+
+impl std.Json for AnimationColor {
+    fn to_json(color: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json<str>(color.text(), mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<AnimationColor>(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let text = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        let .Some(color) = animation_color(text) else {
+            fail std.json.Bad { at: start, field: .Some("color"), expected: "#RRGGBBAA", found: .Str }
+        }
+        color
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .Some("color"), expected: "#RRGGBBAA", found: .Missing }
+    }
+}
+
+/// Whether a scene property is a color. Its keys have a color and no value.
+pub fn animation_property_is_color(property: str) -> bool { property == "key_color" }
+
+pub fn SavedTitleProperty.is_color(property: SavedTitleProperty) -> bool {
+    match property {
+        .FillColor | .StrokeColor | .ShadowColor | .BackgroundColor => true,
+        _ => false,
+    }
+}
+
+/// Whether a scene key has what `property` animates. Numbers move in straight
+/// lines and name no curve. A chroma key has no alpha to animate.
+pub fn AnimationKeyframe.fits(key: AnimationKeyframe, property: str) -> bool {
+    if !animation_property_is_color(property) { return key.color.is_none() && key.easing.is_none() }
+    let .Some(color) = key.color else { return false }
+    key.value == 0 && color.is_opaque()
+}
+
+pub fn SavedTitleKeyframe.fits(key: SavedTitleKeyframe, property: SavedTitleProperty) -> bool {
+    if property.is_color() { return key.color.is_some() && key.value == 0 }
+    key.color.is_none() && key.easing != .Hold
+}

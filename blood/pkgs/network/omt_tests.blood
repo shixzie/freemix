@@ -3,22 +3,30 @@ namespace freemix.network
 test "omt metadata frame wire header is byte exact" {
     let frame = OmtFrame.Metadata(OmtMetadataFrame.new("<a/>")?.at(1))
     let bytes = OmtFrame.encode(frame)?
-    let expected: Vec<u8> = [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, '<', 'a', '/', '>', 0]
+    let expected: Vec<u8> = [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, '<', 'a', '/', '>']
     assert bytes == expected
     let header = OmtHeader.decode(bytes)?
     assert header == OmtHeader {
         kind: .Metadata,
         timestamp: 1,
         metadata_length: 0,
-        data_length: 5,
+        data_length: 4,
     }
-    assert OmtFrame.frame_len(bytes)? == 21
+    assert OmtFrame.frame_len(bytes)? == 20
     let decoded = OmtFrame.decode(bytes)?
     let m = match decoded {
         .Metadata(m) => m,
         _ => { assert false; OmtMetadataFrame.new("<x/>")? }
     }
     assert m.timestamp == 1 && m.xml == "<a/>"
+    // libomtnet writes no null, as above. PROTOCOL.md asks for one, so one is read too.
+    let ended = expected.clone()
+    ended[12] = 5
+    ended.push(0)
+    assert OmtFrame.decode(ended)? is .Metadata(other) && other.xml == "<a/>"
+    ended[12] = 6
+    ended.push(0)
+    assert (try OmtFrame.decode(ended)) is .Err(.Metadata { .. })
 }
 
 test "omt video and audio frames roundtrip" {
@@ -243,4 +251,24 @@ test "omt sender receiver source and sink state machines" {
     assert sink.advertised_name() == Option.Some("host (Cam)._omt._tcp.local.")
     sink.disconnect()
     assert sink.advertised_name() == Option.None
+}
+
+test "omt audio leaves silent channels out of the frame as libomtnet does" {
+    // Channel 2 is all zeros; minus zero in channel 4 is not.
+    let sound = OmtAudioFrame.new(48_000, [[1.0, -0.5], [0.0, 0.0], [0.25, 0.0], [-0.0, 0.0]])?
+    assert sound.active_channels() == 13
+    let bytes = OmtFrame.encode(OmtFrame.Audio(sound.clone()))?
+    assert bytes.len() == 16 + 24 + 3 * 2 * 4 && bytes[32] == 13 && bytes[28] == 4
+    assert omt_read_u32_le(bytes, 40) == 0x3f80_0000 && omt_read_u32_le(bytes, 48) == 0x3e80_0000
+    assert OmtFrame.decode(bytes)? is .Audio(back) && back.channels == sound.channels
+    // All four planes behind a mask of three is not what the format says.
+    let long = bytes.clone()
+    long[32] = 9
+    assert (try OmtFrame.decode(long)).is_err()
+    let silent = OmtFrame.encode(OmtFrame.Audio(OmtAudioFrame.new(48_000, [[0.0, 0.0], [0.0, 0.0]])?))?
+    assert silent.len() == 40 && OmtFrame.decode(silent)? is .Audio(s) && s.channels == [[0.0, 0.0], [0.0, 0.0]]
+    // A bare header may not ask for a gigabyte of silence.
+    let greedy = silent.clone()
+    greedy[27] = 64
+    assert (try OmtFrame.decode(greedy)).is_err()
 }

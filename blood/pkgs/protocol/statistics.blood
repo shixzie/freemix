@@ -1,0 +1,261 @@
+namespace freemix.protocol
+
+// Statistics of the daemon and its machine, the alert rules, and the support
+// bundle (RC-015). For native sessions only. Nothing here moves the project
+// revision: thresholds describe the machine, so they belong to the station.
+
+pub const MAX_STATISTICS_ROWS: u64 = 160
+pub const MAX_STATISTICS_ENCODERS: u64 = 64
+/// Alerts that the daemon remembers for this run.
+pub const MAX_ALERT_HISTORY: u64 = 200
+/// Bytes of one part of a bundle, before base64.
+pub const MAX_SUPPORT_PART_BYTES: u64 = 30 * 1_024
+pub const MAX_SUPPORT_TOTAL_BYTES: u64 = 4 * 1_024 * 1_024
+pub const MAX_ALERT_HOLD_MS: u64 = 3_600_000
+
+/// One counter. Without a value, `missing` says why; it is never zero instead.
+@derive(Eq, Show, std.Json)
+pub struct StatisticsRow {
+    /// Such as `memory.container_used`.
+    pub metric: str
+    /// permille, core_permille, bytes, bytes_per_second, bits_per_second,
+    /// seconds, microseconds, millidegrees, per_second, centipercent or count.
+    pub unit: str
+    /// Which thread, interface or volume, where there are several.
+    @std.Json(omit_empty: true) pub subject: str = ""
+    pub value: Option<u64> = .None
+    /// not_exposed, garbled, first_sample, steady or no_reader.
+    pub missing: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EncoderRow {
+    /// `recorder` or `stream`.
+    pub kind: str
+    pub id: u64
+    pub hardware: bool
+    /// measuring, keeping, slipping, behind or idle.
+    pub pace: str
+    /// Encoded against offered frames.
+    pub speed_permille: Option<u64> = .None
+    pub encoded_centi_fps: Option<u64> = .None
+    pub queued: u64 = 0
+    pub queue_growth: i64 = 0
+    pub dropped: u64 = 0
+}
+
+/// Whether one more 1080p60 encode fits, with what the answer rests on.
+@derive(Eq, Show, std.Json)
+pub struct ExtraEncodeRow {
+    /// yes, no or unknown.
+    pub answer: str
+    /// fits, encoder_behind, no_encoder, hardware_encoder, not_measured or uncertain.
+    pub reason: str
+    /// Thousandths of one core, at most.
+    pub cost_permille: Option<u64> = .None
+    pub idle_permille: Option<u64> = .None
+    pub encoded_pixels_per_second: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StatisticsPage {
+    /// Since the daemon began to measure.
+    pub at_ms: u64
+    /// What the last sample cost, on its own thread.
+    pub cost_us: u64
+    pub rows: Vec<StatisticsRow> = []
+    pub encoders: Vec<EncoderRow> = []
+    pub extra: ExtraEncodeRow
+}
+
+/// One rule as it applies. Values are in thousandths of the rule's unit, as
+/// `HealthNotification.value_milli`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct AlertRuleConfig {
+    pub rule: HealthAlertRule
+    pub enabled: bool = true
+    pub severity: HealthSeverity
+    pub trigger_milli: i64
+    /// Where it resolves. On the other side of the trigger, or equal to it.
+    pub clear_milli: i64
+    /// How long the trigger must hold.
+    pub hold_ms: u64
+}
+
+/// Rules for which a small value is the bad one.
+pub fn HealthAlertRule.low_is_bad(rule: HealthAlertRule) -> bool { rule is .DiskLow | .DiskFilling | .CertificateExpiring }
+
+pub fn default_alert_rule(rule: HealthAlertRule) -> AlertRuleConfig {
+    let gib: i64 = 1_073_741_824_000
+    match rule {
+        .CpuSaturated => alert_row(rule, .Warning, 900, 750, 10_000),
+        .DiskLow => alert_row(rule, .Critical, gib, 2 * gib, 0),
+        .FrameLate => alert_row(rule, .Warning, 250, 50, 5_000),
+        .FramesDropped => alert_row(rule, .Warning, 1_000, 0, 3_000),
+        .GpuSaturated => alert_row(rule, .Warning, 900, 700, 5_000),
+        .OutputFailed => alert_row(rule, .Critical, 1_000, 0, 0),
+        .EncoderSaturated => alert_row(rule, .Warning, 900, 600, 5_000),
+        .StreamReconnecting => alert_row(rule, .Warning, 1_000, 0, 10_000),
+        .SyncDegraded => alert_row(rule, .Warning, 1_000, 0, 10_000),
+        // Fifteen minutes left, resolved with thirty.
+        .DiskFilling => alert_row(rule, .Warning, 900_000, 1_800_000, 10_000),
+        .DiskWriteFailed => alert_row(rule, .Critical, 1_000, 0, 0),
+        .InputLost => alert_row(rule, .Warning, 1_000, 0, 3_000),
+        // Peaks at full scale in the last second.
+        .ProgramClipping => alert_row(rule, .Warning, 1_000, 0, 1_000),
+        // Seconds of silence.
+        .ProgramSilent => alert_row(rule, .Warning, 15_000, 0, 0),
+        .MemoryHigh => alert_row(rule, .Critical, 900, 800, 5_000),
+        .JournalFenced => alert_row(rule, .Critical, 1_000, 0, 0),
+        // Restarts within the last minute.
+        .HelperRestarted => alert_row(rule, .Warning, 1_000, 0, 0),
+        // Seven days, in seconds.
+        .CertificateExpiring => alert_row(rule, .Warning, 604_800_000, 604_800_000, 0),
+    }
+}
+
+priv fn alert_row(rule: HealthAlertRule, severity: HealthSeverity, trigger: i64, clear: i64, hold_ms: u64) -> AlertRuleConfig {
+    AlertRuleConfig { rule, severity, trigger_milli: trigger, clear_milli: clear, hold_ms }
+}
+
+pub fn AlertRuleConfig.is_valid(c: AlertRuleConfig) -> bool {
+    if c.trigger_milli < 0 || c.clear_milli < 0 || c.hold_ms > MAX_ALERT_HOLD_MS { return false }
+    // A high rule triggered at zero would never resolve.
+    if c.rule.low_is_bad() { c.clear_milli >= c.trigger_milli } else { c.trigger_milli > 0 && c.clear_milli <= c.trigger_milli }
+}
+
+/// How the alerts leave this machine. Never the address or the secret.
+@derive(Eq, Show, std.Json)
+pub struct AlertWebhookStatus {
+    pub configured: bool = false
+    pub delivered: u64 = 0
+    pub failed: u64 = 0
+    /// Not even tried, since the queue was full.
+    pub dropped: u64 = 0
+    pub queued: u64 = 0
+    /// A fixed word, such as `timeout` or `http_500`.
+    pub last_error: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AlertPage {
+    pub health: DaemonHealth
+    pub rules: Vec<AlertRuleConfig>
+    /// Oldest first. Kept in memory: a restart begins an empty one.
+    pub history: Vec<HealthNotification>
+    /// Edits are written to the station's alert file. Without one they last
+    /// until the daemon ends.
+    pub saved: bool
+    pub webhook: AlertWebhookStatus
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum StatisticsAction {
+    Read
+    Alerts
+    SetRule { config: AlertRuleConfig }
+    ResetRule { rule: HealthAlertRule }
+    /// Sends one test message through the webhook.
+    TestWebhook
+    /// Starts gathering a bundle, unless one is being made.
+    SupportStart { keep_addresses: bool }
+    /// Bytes from `offset` on, or how far the bundle is.
+    SupportRead { bundle: u64, offset: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StatisticsRequest { pub request_id: str, pub action: StatisticsAction }
+
+@derive(Eq, Show, std.Json)
+pub enum SupportState {
+    Gathering
+    Ready { bytes: u64, sha256: str }
+    /// Says what kind of thing was found, never what.
+    Refused { message: str }
+}
+
+/// Base64 of a part of the archive, a JSON document with every file.
+@derive(Eq, Show, std.Json)
+pub struct SupportPart {
+    pub bundle: u64
+    pub state: SupportState
+    pub offset: u64 = 0
+    @std.Json(omit_empty: true) pub data: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub enum StatisticsBody {
+    Page(StatisticsPage)
+    Alerts(AlertPage)
+    Support(SupportPart)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StatisticsMessage {
+    pub server: ServerIdentity
+    pub request_id: str
+    pub body: StatisticsBody
+}
+
+/// Whether an action changes something or takes away what only an operator
+/// may see. The bundle describes the whole machine, so it is one of them.
+pub fn StatisticsAction.needs_operator(a: StatisticsAction) -> bool { !(a is .Read | .Alerts) }
+
+priv fn bad_statistics(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid statistics" } }
+
+pub fn StatisticsRequest.validate(req: StatisticsRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    match req.action {
+        .SetRule { config } => if !config.is_valid() { fail bad_statistics("config") },
+        .SupportRead { bundle, offset } => if bundle == 0 || offset > MAX_SUPPORT_TOTAL_BYTES { fail bad_statistics("offset") },
+        _ => (),
+    }
+}
+
+/// Lower-case words, digits, dots and underscores.
+priv fn statistics_token(text: str, most: u64) -> bool {
+    if text.is_empty() || text.len() > most { return false }
+    for b in std.bytes.of_str(text) { if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_') { return false } }
+    true
+}
+
+priv fn printable(text: str, most: u64) -> bool {
+    if text.len() > most { return false }
+    for b in std.bytes.of_str(text) { if b < 32 || b == 127 { return false } }
+    true
+}
+
+pub fn StatisticsMessage.validate(m: StatisticsMessage) fails { WireError } {
+    validate_request_id(m.request_id)?
+    match m.body {
+        .Page(page) => {
+            if page.rows.len() > MAX_STATISTICS_ROWS { fail bad_statistics("rows") }
+            for row in page.rows {
+                if !statistics_token(row.metric, 40) || !statistics_token(row.unit, 24) || !printable(row.subject, 32) { fail bad_statistics("rows") }
+                // Exactly one of the two.
+                if row.value.is_some() == row.missing.is_some() { fail bad_statistics("missing") }
+                if row.missing is .Some(why) && !statistics_token(why, 24) { fail bad_statistics("missing") }
+            }
+            if page.encoders.len() > MAX_STATISTICS_ENCODERS { fail bad_statistics("encoders") }
+            for row in page.encoders { if !statistics_token(row.kind, 16) || !statistics_token(row.pace, 16) { fail bad_statistics("encoders") } }
+            if !statistics_token(page.extra.answer, 16) || !statistics_token(page.extra.reason, 32) { fail bad_statistics("extra") }
+        },
+        .Alerts(page) => {
+            if !page.health.is_valid() { fail bad_statistics("health") }
+            if page.rules.len() > HEALTH_ALERT_RULE_COUNT || page.history.len() > MAX_ALERT_HISTORY { fail bad_statistics("history") }
+            for i in 0..page.rules.len() {
+                if !page.rules[i].is_valid() || (i > 0 && page.rules[i].rule <= page.rules[i - 1].rule) { fail bad_statistics("rules") }
+            }
+            for i in 0..page.history.len() { if i > 0 && page.history[i].sequence <= page.history[i - 1].sequence { fail bad_statistics("history") } }
+            if page.webhook.last_error is .Some(why) && !statistics_token(why, 32) { fail bad_statistics("webhook") }
+        },
+        .Support(part) => {
+            if part.bundle == 0 || part.data.len() > (MAX_SUPPORT_PART_BYTES + 2) / 3 * 4 { fail bad_statistics("data") }
+            match part.state {
+                .Ready { bytes, sha256 } => if bytes > MAX_SUPPORT_TOTAL_BYTES || part.offset > bytes || sha256.len() != 64 { fail bad_statistics("bytes") },
+                .Refused { message } => if !printable(message, 200) || !part.data.is_empty() { fail bad_statistics("message") },
+                .Gathering => if !part.data.is_empty() { fail bad_statistics("data") },
+            }
+        },
+    }
+}

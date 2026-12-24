@@ -1,7 +1,7 @@
 namespace freemix.protocol
 
 priv fn pw_def(kind: ClockDeskKind, format: ClockDeskFormat = .HoursMinutesSeconds) -> ClockDeskDefinition {
-    ClockDeskDefinition { clock: 1, name: "Show \"A\"", kind, format }
+    ClockDeskDefinition { clock: 1, name: "Show \"A\"", kind: kind.clone(), format }
 }
 
 priv fn pw_ok(d: ClockDeskDefinition) -> bool { (try d.validate()).is_ok() }

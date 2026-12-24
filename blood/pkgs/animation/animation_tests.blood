@@ -137,7 +137,7 @@ test "animation: progress and scalar/color interpolation" {
     let c0 = Rgba.new(0, 100, 255, 0)
     let c1 = Rgba.new(255, 200, 0, 255)
     let mid = ease_rgba(c0, c1, 32_768)
-    assert mid.r == 128 && mid.g == 150 && mid.b == 128 && mid.a == 128
+    assert mid == Rgba.new(255, 200, 0, 128)
     assert ease_rgba(c0, c1, 0) == c0 && ease_rgba(c0, c1, 65_536) == c1
     let clamp_hi = ease_rgba(c0, c1, 131_072)
     assert clamp_hi.r == 255 && clamp_hi.b == 0
@@ -189,7 +189,7 @@ test "animation: keyframe sampling holds ends, eases intervals, and clusters" {
         Keyframe.new(0u32, Value.Color(Rgba.new(0, 0, 0, 255)), Easing.Linear),
         Keyframe.new(10u32, Value.Color(Rgba.new(255, 255, 255, 255)), Easing.Linear),
     ]
-    assert sample_frame(c_keys, 5) == .Some(Value.Color(Rgba.new(128, 128, 128, 255)))
+    assert sample_frame(c_keys, 5) == .Some(Value.Color(Rgba.new(188, 188, 188, 255)))
     let pos = ClipPosition.new(1, 2)
     assert sample(keys, pos) == .Some(4i64)
     let track = Track.new(TrackKey.new(1u64, Phase.In, Property.PositionX), anim_linear_keys([(0u32, 0i64), (4u32, 40i64)]))

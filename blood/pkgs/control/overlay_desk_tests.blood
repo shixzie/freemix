@@ -115,7 +115,8 @@ test "overlay desk: padlocks hold settings, tell so and never stop playing" {
     assert odc_channels(shown)[3].locked && !odc_channels(shown)[2].locked && odc_channels(whole)[2].locked
     for held in [shown, whole] {
         assert odc_issue(held, odc_command(.Off { cut: false }, 4)) == ""
-        assert odc_issue(held, odc_command(.Enqueue { source: odc_source(3), at: .None }, 4)) == ""
+        // The queue is saved, so the project's padlock holds it.
+        assert odc_issue(held, odc_command(.Enqueue { source: odc_source(3), at: .None }, 4)) == (if held.project_locked { "project_locked" } else { "" })
     }
 }
 

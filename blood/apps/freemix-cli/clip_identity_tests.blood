@@ -1,0 +1,48 @@
+namespace freemix_cli_main
+
+test "clip identity: agents name a clip by its ID, or by its position with the fingerprint it was read at" {
+    let plan = agent_replay_plan("reels.moveClip", rt_args("{\"reel\":\"3\",\"clip\":\"7\",\"to\":0}"), "q1")?
+    assert plan is .Change(.Reel { operation: .Clip { edit } }) && edit.reel == 3 && edit.clip == .Id { id: 7 } && edit.change == .Move { to: 0 }
+    let removed = agent_replay_plan("reels.removeClip", rt_args("{\"reel\":\"3\",\"position\":2,\"fingerprint\":\"99\"}"), "q1")?
+    assert removed is .Change(.Reel { operation: .Clip { edit } }) && edit.clip == .Position { position: 2, fingerprint: 99 } && edit.change == .Remove
+    let settings = "\"settings\":[{\"event\":\"4\",\"angle\":\"2\",\"speed\":50}]"
+    let replaced = agent_replay_plan("reels.replaceClip", rt_args("{\"reel\":\"3\",\"clip\":\"7\",${settings}}"), "q1")?
+    assert replaced is .Change(.Reel { operation: .Clip { edit } }) && edit.change is .Replace { clip } && clip.speed_percent == 50 && clip.id is .None
+    assert agent_replay_plan("reels.undo", rt_args("{}"), "q1")? is .Change(.Reel { operation: .Undo })
+    assert agent_replay_plan("reels.redo", rt_args("{}"), "q1")? is .Change(.Reel { operation: .Redo })
+    for bad in ["{\"reel\":\"3\"}", "{\"reel\":\"3\",\"position\":2}", "{\"reel\":\"3\",\"clip\":\"7\",\"position\":2,\"fingerprint\":\"9\"}",
+        "{\"reel\":\"3\",\"clip\":\"9007199254740992\"}"] {
+        assert rt_refusal("reels.removeClip", bad) == "invalid_argument"
+    }
+}
+
+test "clip identity: agents read clip IDs and can write them back" {
+    let status = rt_reels(.Some("q1"))
+    status.reels[0].spec.clips[1].id = .Some(12)
+    let got = rt_args(rt_reply("reels.get", "{\"reel\":\"9007199254740993\"}", .ReelStatus(status)))
+    assert got.get("clips")?.at(1)?.get("clip")? == std.json.Value.Str { value: "12" }
+    let plan = agent_replay_plan("reels.set", rt_args("{\"reel\":\"3\",\"fingerprint\":\"5\",\"name\":\"R\",\"clips\":[{\"event\":\"4\",\"angle\":\"2\",\"clip\":\"12\"}]}"), "q1")?
+    assert plan is .Change(.Reel { operation: .Edit { edit } }) && edit.clips[0].id == .Some(12)
+}
+
+test "direct replay: agents and operators capture a session's timecode range" {
+    let plan = agent_replay_plan("replay.captureRecorded",
+        rt_args("{\"session\":\"20261224-100000-1-1\",\"in\":\"10:00:00;00\",\"out\":\"10:00:05;00\",\"inputs\":[\"3\",\"4\"],\"name\":\"Goal\"}"), "q1")?
+    assert plan is .Change(.Replay { operation: .CaptureRecorded { range, inputs, name } }) && range.session == "20261224-100000-1-1"
+        && inputs == [rt_in(3), rt_in(4)] && name == .Some("Goal")
+    assert rt_refusal("replay.captureRecorded", "{\"session\":\"/x\",\"in\":\"10:00:00;00\",\"out\":\"10:00:05;00\"}") == "invalid_argument"
+    assert rt_refusal("replay.captureRecorded", "{\"session\":\"a\",\"in\":\"10:00:00;00\",\"out\":\"10:00:05;00\",\"inputs\":[\"x\"]}") == "invalid_argument"
+
+    let op = parse_deck("e", ["e", "replay", "capture-recorded", "20261224-100000-1-1", "10:00:00;00", "10:00:05;00", "--inputs", "3,4"])?.action
+    assert op is .Replay { op: .CaptureRecorded { inputs, .. } } && inputs.len() == 2
+    assert parse_deck("e", ["e", "reel", "clip", "5", "id:7", "move", "0"])?.action is .Reel { edit: .Clip { reel, clip, change, .. } }
+        && reel == 5 && clip == .Some(7) && change == .Move { to: 0 }
+    assert parse_deck("e", ["e", "reel", "clip", "5", "at:2", "remove"])?.action is .Reel { edit: .Clip { clip, position, change, .. } }
+        && clip is .None && position == 2 && change == .Remove
+    assert parse_deck("e", ["e", "reel", "undo"])?.action is .Reel { edit: .Undo }
+    for bad in [["e", "reel", "clip", "5", "7", "remove"].to_vec(), ["e", "reel", "clip", "5", "id:7", "move"].to_vec(),
+        ["e", "reel", "undo", "5"].to_vec(), ["e", "replay", "mark-in", "--inputs", "3"].to_vec(),
+        ["e", "replay", "capture-recorded", "s", "10:00:00;00", "10:00:00;00"].to_vec()] {
+        assert (try parse_deck("e", bad)).is_err()
+    }
+}

@@ -121,7 +121,7 @@ test "display: live edits from empty, undo and hot-plug keep physical identifier
         let set = bun_command("screen", "screen", .SetDisplayOutput { slot: .Secondary, config: config.clone() })
         let clear = bun_command("off", "off", .ClearDisplayOutput { slot: .Secondary })
         provide { DiagnosticStage(path), freemix.presenter.Presenter.Live, freemix.process.Processes.Posix,
-            freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
+            freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
             freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}) } {
             let live = prepare_media(mut core, options)?
             let started = start_displays(options, p)?

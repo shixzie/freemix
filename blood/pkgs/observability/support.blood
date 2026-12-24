@@ -1,0 +1,414 @@
+/// The sanitized support bundle. Text goes in through [[SupportDraft.add]],
+/// which replaces what identifies people, places and accounts. Before anything
+/// can be written, [[seal_support]] searches the finished files again for every
+/// secret this run knows and for the shapes secrets have, and refuses them all
+/// if it finds one.
+namespace freemix.observability
+
+pub const SUPPORT_SCHEMA: str = "fm-support-v2"
+pub const MAX_SUPPORT_FILES: u64 = 32
+pub const MAX_SUPPORT_FILE_BYTES: u64 = 256 * 1024
+pub const MAX_SUPPORT_BYTES: u64 = 1024 * 1024
+pub const MAX_SUPPORT_SECRETS: u64 = 4_096
+/// Shorter values are only found as whole words, and one or two characters
+/// never: they are in every text.
+priv const SHORT_SECRET: u64 = 8
+
+/// What must not leave this machine. There is deliberately no `Show` and no
+/// `Json`: the list itself is the most secret thing in the bundle's making.
+pub struct SupportSecrets {
+    priv values: Vec<str>
+    /// Names of people and rooms, masked the same way.
+    priv names: Vec<str>
+    /// More was registered than fits, so nothing can be promised.
+    priv overflow: bool
+}
+
+pub fn SupportSecrets.new() -> SupportSecrets { SupportSecrets { values: [], names: [], overflow: false } }
+
+priv fn remember(mut into: Vec<str>, value: str) -> bool {
+    if value.len() < 3 || into.contains(value) { return true }
+    if into.len() >= MAX_SUPPORT_SECRETS { return false }
+    into.push(value.clone())
+    true
+}
+
+/// The value, and the forms that addresses, JSON and headers give it.
+pub fn SupportSecrets.register(mut s: SupportSecrets, value: str) {
+    let bytes: [u8] = value
+    let forms: Vec<str> = [value.clone()].to_vec()
+    if value.len() >= 3 {
+        let json = std.json.encode<str>(value)
+        forms.push(json[1..json.len() - 1].clone())
+        forms.push(percent_form(bytes, true))
+        forms.push(percent_form(bytes, false))
+    }
+    if value.len() >= SHORT_SECRET {
+        // Without padding, which finds the padded form as well.
+        forms.push(std.enc.base64_str(bytes, .StandardNoPad))
+        forms.push(std.enc.base64_str(bytes, .UrlNoPad))
+        forms.push(hex_form(bytes))
+    }
+    for form in forms { if !remember(mut s.values, form) { s.overflow = true } }
+}
+
+pub fn SupportSecrets.register_name(mut s: SupportSecrets, value: str) {
+    for form in [value.clone(), json_inner(value)] { if !remember(mut s.names, form) { s.overflow = true } }
+}
+
+pub fn SupportSecrets.len(s: SupportSecrets) -> u64 { s.values.len() + s.names.len() }
+
+priv fn json_inner(value: str) -> str {
+    let json = std.json.encode<str>(value)
+    json[1..json.len() - 1].clone()
+}
+
+priv fn hex_digit(n: u8, upper: bool) -> u8 { if n < 10 { '0' + n } else if upper { 'A' + (n - 10) } else { 'a' + (n - 10) } }
+
+priv fn hex_form(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        out.push_byte(hex_digit(b >> 4, false))
+        out.push_byte(hex_digit(b & 15, false))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// SHA-256 as the manifest writes it.
+pub fn support_digest(text: str) -> str { hex_form(std.crypto.sha256(text)) }
+
+priv fn percent_form(bytes: [u8], upper: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        if is_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit(b >> 4, upper))
+            out.push_byte(hex_digit(b & 15, upper))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Every place of `needle`. Short ones only as whole words.
+priv fn places(text: [u8], needle: [u8], mut out: Vec<(u64, u64)>, first_only: bool) {
+    if needle.len < 3 || needle.len > text.len { return }
+    let whole = needle.len < SHORT_SECRET
+    let head = needle[0]
+    let last = text.len - needle.len
+    let i: u64 = 0
+    while i <= last {
+        if text[i] != head {
+            i += 1
+            continue
+        }
+        let n: u64 = 1
+        while n < needle.len && text[i + n] == needle[n] { n += 1 }
+        let end = i + needle.len
+        if n < needle.len || (whole && ((i > 0 && is_alnum(text[i - 1])) || (end < text.len && is_alnum(text[end])))) {
+            i += 1
+            continue
+        }
+        out.push((i, end))
+        if first_only { return }
+        i = end
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SupportFile { pub name: str, pub text: str }
+
+@derive(Eq, Show, std.Json)
+pub struct SupportEntry {
+    pub name: str
+    pub bytes: u64
+    pub sha256: str
+    /// Lines left out at the beginning to stay within the limit.
+    pub omitted_lines: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SupportManifest {
+    pub schema: str
+    pub created: str
+    pub addresses_kept: bool
+    pub files: Vec<SupportEntry>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SupportPattern { PrivateKey, Bearer, StreamAddress, Login, KeyValue }
+
+pub fn SupportPattern.token(p: SupportPattern) -> str {
+    match p { .PrivateKey => "private_key", .Bearer => "bearer", .StreamAddress => "stream_address", .Login => "login", .KeyValue => "key_value" }
+}
+
+/// Never says what was found, only in which file.
+@derive(Eq, Show, std.Json)
+pub enum SupportError {
+    BadName
+    TooMany
+    TooLarge
+    TooManySecrets
+    Secret { file: str }
+    Pattern { file: str, pattern: SupportPattern }
+}
+
+pub fn SupportError.message(e: SupportError) -> str {
+    match e {
+        .BadName => "a support file has an invalid or repeated name",
+        .TooMany => "the support bundle has too many files",
+        .TooLarge => "the support bundle is too large",
+        .TooManySecrets => "this show has more secrets than the check can hold, so no support bundle was made",
+        .Secret { file } => "a secret of this show was found in ${file}, so no support bundle was made",
+        .Pattern { file, pattern } => "${file} holds something like a secret (${pattern.token()}), so no support bundle was made",
+    }
+}
+
+/// Stable stand-ins: the same path or address always gets the same number.
+pub struct SupportDraft {
+    priv secrets: SupportSecrets
+    priv homes: Vec<str>
+    priv keep_addresses: bool
+    priv paths: Vec<str> = []
+    priv addresses: Vec<str> = []
+    priv files: Vec<SupportFile> = []
+    priv omitted: Vec<u64> = []
+}
+
+/// `homes` are folders whose paths name a person.
+pub fn SupportDraft.new(secrets: SupportSecrets, homes: [str], keep_addresses: bool) -> SupportDraft {
+    let kept: Vec<str> = []
+    for home in homes { if home.len() > 1 && home.starts_with("/") { kept.push(home.clone()) } }
+    SupportDraft { secrets: secrets.clone(), homes: kept, keep_addresses }
+}
+
+priv fn stand_in(mut known: Vec<str>, value: str, word: str) -> str {
+    for i in 0..known.len() { if known[i] == value { return "<${word}-${i + 1}>" } }
+    if known.len() >= 1_024 { return "<${word}>" }
+    known.push(value.clone())
+    "<${word}-${known.len()}>"
+}
+
+priv fn path_end(bytes: [u8], from: u64) -> u64 {
+    let end = from
+    let quote: u8 = if from > 0 && (bytes[from - 1] == '"' || bytes[from - 1] == '\'') { bytes[from - 1] } else { 0 }
+    while end < bytes.len {
+        let c = bytes[end]
+        if quote != 0 {
+            if c == quote || c == '\n' { break }
+        } else if is_ws(c) || c == ',' || c == ';' || c == ')' || c == ']' || c == '"' || c == '\'' || c == '<' || c == '>' || c == '}' || c == '|' { break }
+        end += 1
+    }
+    end
+}
+
+/// Absolute paths wherever they begin, `file:` addresses included.
+priv fn hide_paths(mut d: SupportDraft, text: str) -> str {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len {
+        let before: u8 = if i > 0 { bytes[i - 1] } else { ' ' }
+        let named = false
+        for home in d.homes { if starts_at(bytes, i, home) { named = true } }
+        let person = named || starts_at(bytes, i, "/Users/") || starts_at(bytes, i, "/home/") || starts_at(bytes, i, "/root/")
+        // The slashes of an address, of a date and of a ratio do not start a path.
+        let plain = bytes[i] == '/' && !is_alnum(before) && before != ':' && before != '/' && before != '<' && before != '.' && before != '_' &&
+            before != '-' && before != '>' && i + 1 < bytes.len && is_alnum(bytes[i + 1])
+        let windows = i + 2 < bytes.len && bytes[i + 1] == ':' && bytes[i + 2] == '\\' && !is_alnum(before) &&
+            ascii_lower_byte(bytes[i]) >= 'a' && ascii_lower_byte(bytes[i]) <= 'z'
+        if !person && !plain && !windows {
+            i += 1
+            continue
+        }
+        let end = std.num.max<u64>(path_end(bytes, i), i + 1)
+        out.push_str_range(text, copied, i - copied)
+        out.push_str(stand_in(mut d.paths, text[i..end].clone(), "path"))
+        copied = end
+        i = end
+    }
+    out.push_str_range(text, copied, bytes.len - copied)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn starts_at(bytes: [u8], at: u64, word: str) -> bool {
+    let w: [u8] = word
+    if at + w.len > bytes.len { return false }
+    for k in 0..w.len { if bytes[at + k] != w[k] { return false } }
+    true
+}
+
+priv fn hide_addresses(mut d: SupportDraft, text: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    for range in ip_ranges(text) {
+        let found = text[range.0..range.1].clone()
+        let loopback = found.starts_with("127.") || found == "::1" || found == "[::1]" || found == "0.0.0.0" || found == "::" || found == "[::]"
+        out.push(text[at..range.0].clone())
+        out.push(if loopback { found } else { stand_in(mut d.addresses, found, "address") })
+        at = range.1
+    }
+    out.push(text[at..text.len()].clone())
+    out
+}
+
+/// Replaces every known secret and name, then paths, addresses and whatever
+/// looks like a login.
+pub fn SupportDraft.clean(mut d: SupportDraft, text: str) -> str {
+    let bytes: [u8] = text
+    let ranges: Vec<(u64, u64)> = []
+    for value in d.secrets.values { places(bytes, value, mut ranges, false) }
+    let out = replace_ranges(text, mut ranges, SECRET_MARKER)
+    let people: Vec<(u64, u64)> = []
+    for name in d.secrets.names { places(out, name, mut people, false) }
+    out = replace_ranges(out, mut people, "[NAME]")
+    out = redact_secrets(out)
+    out = hide_paths(mut d, out)
+    if d.keep_addresses { out } else { hide_addresses(mut d, out) }
+}
+
+/// Adds one file. A log keeps its newest lines; a document that is too large is
+/// replaced by a note, since half of one cannot be read.
+pub fn SupportDraft.add(mut d: SupportDraft, name: str, text: str) {
+    let cleaned = d.clean(text)
+    let omitted: u64 = 0
+    if cleaned.len() > MAX_SUPPORT_FILE_BYTES {
+        if name.ends_with(".json") { cleaned = "{\"omitted\":\"too large\",\"bytes\":${cleaned.len()}}\n" } else {
+            let from = cleaned.len() - MAX_SUPPORT_FILE_BYTES
+            while from < cleaned.len() && cleaned.byte(from - 1) != '\n' { from += 1 }
+            for i in 0..from { if cleaned.byte(i) == '\n' { omitted += 1 } }
+            cleaned = cleaned[from..cleaned.len()].clone()
+        }
+    }
+    d.files.push(SupportFile { name: name.clone(), text: cleaned })
+    d.omitted.push(omitted)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SupportArchive {
+    pub files: Vec<SupportFile>
+}
+
+priv fn support_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 48 || name.starts_with(".") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.') { return false }
+    }
+    !name.contains("..")
+}
+
+priv fn contains_any(text: [u8], values: Vec<str>) -> bool {
+    for value in values {
+        let found: Vec<(u64, u64)> = []
+        places(text, value, mut found, true)
+        if !found.is_empty() { return true }
+    }
+    false
+}
+
+/// Shapes that no cleaned text has. The cleaner's own rules are not used here,
+/// so a mistake in them does not repeat itself.
+priv fn suspicious(text: str) -> Option<SupportPattern> {
+    let lower = ascii_lower_str(text)
+    let bytes: [u8] = lower
+    let at: u64 = 0
+    while find_bytes(bytes, "-----begin ", at) is .Some(i) {
+        let end = std.num.min<u64>(i + 80, bytes.len)
+        if find_bytes(bytes[i..end], "private key", 0).is_some() { return .Some(.PrivateKey) }
+        at = i + 11
+    }
+    at = 0
+    while find_bytes(bytes, "bearer ", at) is .Some(i) {
+        if run_length(bytes, i + 7) >= 8 { return .Some(.Bearer) }
+        at = i + 7
+    }
+    at = 0
+    while find_bytes(bytes, "://", at) is .Some(i) {
+        let from = i + 3
+        let end = from
+        while end < bytes.len && !is_ws(bytes[end]) && bytes[end] != '"' && bytes[end] != '\'' && bytes[end] != '\\' && bytes[end] != ',' { end += 1 }
+        let slashes: u64 = 0
+        let last = from
+        for k in from..end {
+            if bytes[k] == '@' && slashes == 0 && k > from && bytes[k - 1] != ']' { return .Some(.Login) }
+            if bytes[k] == '/' {
+                slashes += 1
+                last = k + 1
+            }
+        }
+        let rtmp = (i >= 4 && starts_at(bytes, i - 4, "rtmp")) || (i >= 5 && starts_at(bytes, i - 5, "rtmp"))
+        if rtmp && slashes >= 2 && run_length(bytes, last) > 0 { return .Some(.StreamAddress) }
+        at = std.num.max<u64>(end, from)
+    }
+    for word in ["password", "passphrase", "token", "secret", "stream_key", "streamkey", "api_key", "apikey", "private_key", "signature", "cookie"] {
+        at = 0
+        while find_bytes(bytes, word, at) is .Some(i) {
+            at = i + word.len()
+            let k = at
+            while k < bytes.len && (bytes[k] == '"' || bytes[k] == ' ' || bytes[k] == ':' || bytes[k] == '=') { k += 1 }
+            let joined = k > at && (find_bytes(bytes[at..k], ":", 0).is_some() || find_bytes(bytes[at..k], "=", 0).is_some())
+            if joined && run_length(bytes, k) >= 16 { return .Some(.KeyValue) }
+        }
+    }
+    .None
+}
+
+/// Bytes of an unbroken base64, hex or token text.
+priv fn run_length(bytes: [u8], from: u64) -> u64 {
+    let end = from
+    while end < bytes.len && (is_alnum(bytes[end]) || bytes[end] == '-' || bytes[end] == '_' || bytes[end] == '+' || bytes[end] == '/' || bytes[end] == '=' || bytes[end] == '.') { end += 1 }
+    end - from
+}
+
+/// The last look at finished files, also for a receiver that knows secrets of
+/// its own. The files are never changed here: a finding ends the whole bundle.
+pub fn check_support(files: [SupportFile], secrets: SupportSecrets) fails { SupportError } {
+    if secrets.overflow { fail SupportError.TooManySecrets }
+    if files.len() > MAX_SUPPORT_FILES { fail SupportError.TooMany }
+    let total: u64 = 0
+    let names: Vec<str> = []
+    for file in files {
+        if !support_name(file.name) || names.contains(file.name) { fail SupportError.BadName }
+        names.push(file.name.clone())
+        total = total.saturating_add(file.text.len())
+        if file.text.len() > MAX_SUPPORT_FILE_BYTES || total > MAX_SUPPORT_BYTES { fail SupportError.TooLarge }
+        if contains_any(file.text, secrets.values) || contains_any(file.text, secrets.names) ||
+            contains_any(file.name, secrets.values) { fail SupportError.Secret { file: file.name.clone() } }
+        if suspicious(file.text) is .Some(pattern) { fail SupportError.Pattern { file: file.name.clone(), pattern } }
+    }
+}
+
+/// Adds the manifest, then checks everything.
+pub fn SupportDraft.seal(d: SupportDraft, created: str) -> SupportArchive fails { SupportError } {
+    let files: Vec<SupportFile> = []
+    let entries: Vec<SupportEntry> = []
+    let total: u64 = 0
+    for i in 0..d.files.len() {
+        let file = d.files[i]
+        // The first files matter most; what no longer fits is only listed.
+        let text = if total + file.text.len() > MAX_SUPPORT_BYTES - 32 * 1024 { "omitted: the bundle is full\n" } else { file.text.clone() }
+        total += text.len()
+        entries.push(SupportEntry { name: file.name.clone(), bytes: text.len(), sha256: hex_form(std.crypto.sha256(text)), omitted_lines: d.omitted[i] })
+        files.push(SupportFile { name: file.name.clone(), text })
+    }
+    let manifest = SupportManifest { schema: SUPPORT_SCHEMA, created: created.clone(), addresses_kept: d.keep_addresses, files: entries }
+    files.push(SupportFile { name: "manifest.json", text: std.json.encode(manifest) })
+    check_support(files, d.secrets)?
+    SupportArchive { files }
+}
+
+/// Whether every file is the one that the manifest names, with none left over.
+pub fn SupportArchive.verify(a: SupportArchive) -> bool {
+    if a.files.is_empty() { return false }
+    let last = a.files[a.files.len() - 1]
+    if last.name != "manifest.json" { return false }
+    let manifest = std.json.decode<SupportManifest>(last.text) catch { _ => return false }
+    if manifest.schema != SUPPORT_SCHEMA || manifest.files.len() + 1 != a.files.len() { return false }
+    for i in 0..manifest.files.len() {
+        let row = manifest.files[i]
+        let file = a.files[i]
+        if row.name != file.name || row.bytes != file.text.len() || row.sha256 != hex_form(std.crypto.sha256(file.text)) { return false }
+    }
+    true
+}

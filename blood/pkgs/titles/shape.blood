@@ -288,13 +288,9 @@ struct Shaper {
     spans: Map<u64, Option<(i64, i64)>>
     /// Rules already chosen, by face and script.
     plans: Vec<ShapePlan>
-    /// Ligature that marks attach to, with its number of parts, and the part
-    /// that the last mark belongs to.
+    /// Ligature that marks attach to, with its number of parts.
     ligature: u64
     parts: u64
-    last_part: (u64, u64)
-    /// First glyph of the cursive run that ends at `base`.
-    chain: u64
     steps: u64
     room: u64
     next_ligature: u64
@@ -327,8 +323,7 @@ fn shape_steps(text_bytes: u64) -> u64 {
 
 fn Shaper.new(steps: u64) -> Shaper {
     Shaper {
-        out: [], base: .None, spans: Map.new(), plans: [], ligature: 0, parts: 1, last_part: (0u64, 0u64),
-        chain: 0, steps, room: MAX_ADDED_GLYPHS, next_ligature: 1, issues: [],
+        out: [], base: .None, spans: Map.new(), plans: [], ligature: 0, parts: 1, steps, room: MAX_ADDED_GLYPHS, next_ligature: 1, issues: [],
     }
 }
 
@@ -349,13 +344,15 @@ fn Shaper.spend(mut s: Shaper, steps: u64) -> bool {
     true
 }
 
-fn face_has_rules(assets: TitleAssets, face: u64) -> bool { assets.fonts[face].face.layout.gsub != 0 }
+fn face_has_rules(assets: TitleAssets, face: u64) -> bool {
+    assets.fonts[face].face.layout.gsub != 0 || assets.fonts[face].face.layout.gpos != 0
+}
 
 fn Shaper.plan(mut s: Shaper, assets: TitleAssets, face: u64, script: u64) -> u64 {
     for i in 0..s.plans.len() {
         if s.plans[i].face == face && s.plans[i].script == script { return i }
     }
-    let plan = ShapePlan.read(assets.fonts[face].face.data, assets.fonts[face].face.layout, face, script)
+    let plan = ShapePlan.read(assets.fonts[face].face.data, assets.fonts[face].face.layout, face, script, !assets.fonts[face].face.kern_pairs.is_empty())
     if face_has_rules(assets, face) { let _ = s.spend(plan.cost()) }
     if plan.damaged { s.report(TextShapeIssue.DamagedRules) }
     s.plans.push(move plan)
@@ -376,46 +373,18 @@ fn advance_of(assets: TitleAssets, face: u64, glyph: u64) -> u64 {
 
 fn Shaper.push_base(mut s: Shaper, assets: TitleAssets, face: u64, glyph: u64, ch: u32, cluster: TextCluster) {
     let kern: i64 = 0
-    let linked = false
-    let dy: i64 = 0
     if s.base is .Some(at) {
         let before = s.out[at]
         let rtl = cluster.level % 2 == 1
         if face != BUILTIN_FACE && before.face == face && (before.level % 2 == 1) == rtl {
-            if rtl {
-                let (gap, beyond) = assets.fonts[face].face.kerning_rtl(before.glyph, glyph)
-                kern = gap
-                s.out[at].kern += beyond
-            } else {
-                kern = assets.fonts[face].face.kerning(before.glyph, glyph)
-            }
-            if assets.fonts[face].face.layout.cursive.len() > 0 {
-                let advances = (before.advance.to_i64(), advance_of(assets, face, glyph).to_i64())
-                let link = cursive_link(
-                    assets.fonts[face].face.data, assets.fonts[face].face.layout.cursive, before.glyph, glyph, advances, rtl,
-                )
-                let reach = 1 + (s.out.len() - s.chain) / 16
-                if link is .Some(found) {
-                    linked = s.spend(reach)
-                    kern += found.gap
-                    if linked && found.from_last {
-                        // This glyph takes the baseline; those before it move.
-                        let shift = 0 - before.dy - found.rise
-                        for k in s.chain..s.out.len() { s.out[k].dy += shift }
-                    } else if linked {
-                        dy = before.dy + found.rise
-                    }
-                }
-            }
+            kern = if rtl { assets.fonts[face].face.kerning(glyph, before.glyph) } else { assets.fonts[face].face.kerning(before.glyph, glyph) }
         }
     }
-    if !linked { s.chain = s.out.len() }
     s.base = .Some(s.out.len())
     s.ligature = 0
     s.parts = 1
-    s.last_part = (0u64, 0u64)
     s.out.push(ShapedGlyph {
-        ch, face, glyph, kind: cluster.kind, advance: advance_of(assets, face, glyph), kern, dx: 0, dy,
+        ch, face, glyph, kind: cluster.kind, advance: advance_of(assets, face, glyph), kern, dx: 0, dy: 0,
         mark: false, joined: false, dots: false, breaks: false,
         level: cluster.level, paragraph: cluster.paragraph, missing: 0,
     })
@@ -429,26 +398,22 @@ fn Shaper.push_mark(mut s: Shaper, assets: TitleAssets, face: u64, glyph: u64, c
         s.base = .Some(s.out.len())
         s.ligature = 0
         s.parts = 1
-        s.last_part = (0u64, 0u64)
         s.out.push(ShapedGlyph {
             ch, face, glyph, advance: advance_of(assets, face, glyph), kern: 0, dx: 0, dy: 0, mark: false, joined: true,
             dots: false, breaks: false, missing, ..base
         })
         return
     }
-    s.attach_mark(assets, face, glyph, ch, missing, (0u64, 0u64))
+    s.hang_mark(assets, face, glyph, ch, missing, (0u64, 0u64))
 }
 
-/// Places a mark over the last base. `part` is the ligature the mark belongs
+/// Places a mark over the last base without the help of the face. `part` is the ligature the mark belongs
 /// to and its part there; zeros mean the last part.
-fn Shaper.attach_mark(
+fn Shaper.hang_mark(
     mut s: Shaper, assets: TitleAssets, face: u64, glyph: u64, ch: u32, missing: u32, part: (u64, u64),
 ) {
     let .Some(at) = s.base else { return }
     let base = s.out[at]
-    // Marks stack only over the same part of a ligature.
-    let stacks = s.last_part.0 == part.0 && s.last_part.1 == part.1
-    s.last_part = part
     let added = ShapedGlyph {
         ch, face, glyph, advance: 0, kern: 0, dx: 0, dy: base.dy, mark: true, joined: true, dots: false, breaks: false,
         missing, ..base
@@ -456,35 +421,6 @@ fn Shaper.attach_mark(
     if face == BUILTIN_FACE {
         s.out.push(added)
         return
-    }
-    let last = s.out[s.out.len() - 1]
-    let tables = assets.fonts[face].face.layout.tables() + assets.fonts[face].face.mark_base_subtables.len()
-        + assets.fonts[face].face.mark_mark_subtables.len()
-    let anchored = tables > 0 && s.spend(1 + tables / 8)
-    if anchored && last.mark && last.face == face && stacks {
-        let found = anchor_offset(
-            assets.fonts[face].face.data, assets.fonts[face].face.mark_mark_subtables, glyph, last.glyph,
-        )
-        if found is .Some(offset) {
-            s.out.push(ShapedGlyph { dx: last.dx + offset.0, dy: last.dy + offset.1, ..added })
-            return
-        }
-    }
-    if anchored && base.face == face {
-        let row = if part.0 != 0 && part.0 == s.ligature { part.1 } else { 0 }
-        let found = ligature_offset(assets.fonts[face].face.data, assets.fonts[face].face.layout.mark_ligature, glyph, base.glyph, row)
-        if found is .None {
-            found = anchor_offset(
-                assets.fonts[face].face.data, assets.fonts[face].face.mark_base_subtables, glyph, base.glyph,
-            )
-        }
-        if found is .None {
-            found = anchor_offset(assets.fonts[face].face.data, assets.fonts[face].face.layout.script_marks, glyph, base.glyph)
-        }
-        if found is .Some(offset) {
-            s.out.push(ShapedGlyph { dx: offset.0, dy: base.dy + offset.1, ..added })
-            return
-        }
     }
     // Without anchors a mark drawn left of its origin already overlaps the
     // glyph before it. Any other mark is centred over the base.
@@ -602,7 +538,7 @@ fn Shaper.push_run(mut s: Shaper, assets: TitleAssets, faces: [u64], clusters: [
         s.report(TextShapeIssue.TooComplex)
         return 0
     }
-    let script = script_of(start.base)
+    let script = cluster_script(start)
     let look = from
     // A run that opens with punctuation takes the script after it.
     while script == 0 && look + 1 < clusters.len() && (clusters[look].kind == .Ink || clusters[look].kind == .Hidden) {
@@ -617,11 +553,12 @@ fn Shaper.push_run(mut s: Shaper, assets: TitleAssets, faces: [u64], clusters: [
     }
     let run = SubstRun {
         items: [], steps: s.steps, room: s.room, next_ligature: s.next_ligature, damaged: false, exhausted: false,
-        opens: before == 0 || script_of(before) == 0,
+        opens: before == 0 || script_of(before) == 0, rtl: start.level % 2 == 1,
     }
     let model = s.plans[chosen].model
     // Sinhala writes its joiners into the rules for conjuncts.
-    let named = if model == MODEL_INDIC && script == layout_tag("sinh") { face_glyph(assets, face, 0x200D) } else { 0 }
+    // So does Devanagari, for the half form of ra that Marathi and Nepali need.
+    let named = if (model == MODEL_INDIC && script == layout_tag("sinh")) || (model == MODEL_FIRST && script == layout_tag("deva")) { face_glyph(assets, face, 0x200D) } else { 0 }
     let plain_flag = false
     let breaks: Vec<bool> = []
     let previous = before
@@ -651,7 +588,7 @@ fn Shaper.push_run(mut s: Shaper, assets: TitleAssets, faces: [u64], clusters: [
         }
         if clusters[at].kind != .Ink || clusters[at].level != start.level { break }
         let cluster = drawn_cluster(clusters[at])
-        let own = script_of(cluster.base)
+        let own = cluster_script(cluster)
         if own != 0 && own != script { break }
         if at > from {
             let .Some(other) = whole_face(assets, faces, cluster) else { break }
@@ -711,7 +648,8 @@ fn Shaper.push_run(mut s: Shaper, assets: TitleAssets, faces: [u64], clusters: [
     if run.items.is_empty() { return 0 }
     s.shape_run(assets, face, chosen, mut run)
     if run.drop_quiet() || plain_flag { s.report(TextShapeIssue.UnshapedScript { scalar: BLACK_FLAG }) }
-    s.push_items(assets, face, clusters, from, run.items, breaks)
+    s.place_run(assets, face, chosen, mut run)
+    s.push_items(assets, face, chosen, clusters, from, run, breaks)
     at - from
 }
 
@@ -747,43 +685,11 @@ fn Shaper.shape_run(mut s: Shaper, assets: TitleAssets, face: u64, chosen: u64, 
     if run.exhausted { s.report(TextShapeIssue.TooComplex) }
 }
 
-/// Positions a shaped run's glyphs after what is already out.
-fn Shaper.push_items(
-    mut s: Shaper, assets: TitleAssets, face: u64, clusters: [TextCluster], from: u64, items: [ShapeItem], breaks: [bool],
-) {
-    let group: Option<u64> = .None
-    for i in 0..items.len() {
-        let item = items[i]
-        let fresh = group != .Some(item.group)
-        // A mark the face made by itself has no advance of its own.
-        let over = item.mark || (item.class == CLASS_MARK && advance_of(assets, face, item.glyph) == 0)
-        if over && !fresh {
-            s.attach_mark(assets, face, item.glyph, item.ch, 0, (item.ligature, item.part))
-            continue
-        }
-        // Another part of an emoji that no rule merged into the first.
-        if !fresh && clusters[item.source].follows {
-            s.report(TextShapeIssue.UnshapedScript { scalar: clusters[item.group].base })
-        }
-        s.push_base(assets, face, item.glyph, item.ch, clusters[item.group])
-        s.ligature = item.ligature
-        s.parts = item.parts
-        let at = s.out.len() - 1
-        // Joined glyphs keep their order when a line is reversed, so parts of
-        // a right-to-left cluster stay apart.
-        if fresh {
-            s.out[at].breaks = breaks[item.group - from]
-        } else if clusters[item.group].level % 2 == 0 {
-            s.out[at].joined = true
-        }
-        group = .Some(item.group)
-    }
-}
-
 fn Shaper.push_text(mut s: Shaper, assets: TitleAssets, faces: [u64], text: str) -> bool {
     let (clusters, truncated) = read_clusters(text)
     join_arabic(mut clusters, assets, faces)
     link_emoji(mut clusters)
+    carry_stray_signs(mut clusters, assets, faces)
     set_levels(mut clusters)
     let previous: u32 = 0
     s.base = .None

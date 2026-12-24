@@ -1,0 +1,223 @@
+namespace freemixd_main
+
+priv fn ses_probe(path: str, entries: str, video: bool) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let args = ["-v", "error"].to_vec()
+    if video { for a in ["-count_frames", "-select_streams", "v:0"] { args.push(a.clone()) } }
+    for a in ["-show_entries", entries.clone(), "-of", "default=nw=1:nk=1", path.clone()] { args.push(a.clone()) }
+    let out = av_tool("ffprobe", args, 4096)?
+    if out.status != .Code(0) { return "failed" }
+    std.text.trim(std.text.from_utf8_lossy(out.stdout))
+}
+
+/// FFmpeg's own reading of the file agrees with its entry: label and frames.
+priv fn ses_agrees(dir: str, f: freemix.record.SessionFile) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let .Some(path) = freemix.record.absolute_path(dir, f.file) else { return false }
+    let labels = 0u64
+    for line in std.text.split(ses_probe(path, "stream_tags=timecode:format_tags=timecode", false)?, "\n") {
+        let label = std.text.trim(line)
+        if label.is_empty() { continue }
+        if label != f.start_timecode { return false }
+        labels += 1
+    }
+    let .Some(n) = f.frames else { return false }
+    labels > 0 && ses_probe(path, "stream=nb_read_frames", true)? == "${n}"
+}
+
+priv fn ses_project() -> freemix.model.Project fails { BootError } {
+    let p = default_demo_project()?
+    // Program and Preview keep their generators.
+    for i in 2..4 { p.inputs[i].kind = .Device { stable_key: "cam${i}", capture: freemix.model.CaptureConfig {} } }
+    p.settings.video.dims = freemix.types.VideoDimensions { width: 96, height: 64 }
+    p.settings.frame_rate = freemix.types.FrameRate { num: 30_000, den: 1001 }
+    p.settings.video.rate = p.settings.frame_rate
+    move p
+}
+
+priv fn ses_launch(p: freemix.model.Project, dir: str) -> IsoLaunch {
+    IsoLaunch { grants: [
+        IsoGrant { input: p.inputs[2].id.value, path: "${dir}/wide.mp4" },
+        IsoGrant { input: p.inputs[3].id.value, path: "${dir}/close.mp4" },
+    ] }
+}
+
+priv fn ses_plans(p: freemix.model.Project, launch: IsoLaunch) -> Vec<IsoPlan> needs { std.test.Asserts } {
+    let c = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+    c.capture_inputs = [p.inputs[2].id.value, p.inputs[3].id.value]
+    plan_iso(p, c, launch, [], IsoReserved {}) catch {
+        e => {
+            assert e.message == "planned"
+            return []
+        },
+    }
+}
+
+/// The one session in `dir`.
+priv fn ses_only(dir: str) -> Option<freemix.record.SessionManifest> needs { std.sys.Fs } {
+    let ids = freemix.record.list_sessions(dir)
+    if ids.len() != 1 { return .None }
+    if freemix.record.load_session(dir, ids[0]) is .Loaded { manifest } { .Some(manifest.clone()) } else { .None }
+}
+
+/// Fails every write, flush and rename after `limit` media fragments, as a
+/// computer that lost its power would.
+priv layer SesPowerCut(limit: u64): std.sys.Fs needs { std.sys.Fs } {
+    let seen: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let media = bytes.len() > 8 && bytes[4..8] == b"moof"
+        let n = seen.with { mut i =>
+            if media { i += 1 }
+            i
+        }
+        if n > limit {
+            if media && n == limit + 1 { let _ = std.sys.Fs.write_at(fd, at, bytes[0..bytes.len() / 2])? }
+            fail std.sys.io(.Denied, "power")
+        }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if (seen.with { mut i => i }) > limit { fail std.sys.io(.Denied, "power") }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if (seen.with { mut i => i }) > limit { fail std.sys.io(.Denied, "power") }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+test "iso timecode: cameras and Program that start on different frames line up in their files, manifest and EDL" {
+    provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
+        provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            if (try freemix.live_sink.Sinks.probe()).is_err() {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                return
+            }
+            let tmp = std.test.TempDir.with_prefix("freemix-session")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+            std.sys.Fs.make_dir_all("${dir}/iso")?
+            let p = ses_project()?
+            let options = opt_serve(["serve", "${dir}/test.freemix", "--native-media", "--port", "8152",
+                "--record-program", "${dir}/show.mp4", "--record-on-start"])?
+            // The daemon starts with generators, so that it opens no camera. The recorder's project names cameras.
+            let q = p.clone()
+            q.inputs = default_demo_project()?.inputs.clone()
+            let core = freemix.control.ControlCore.from_project(control_config_for(options, q), q)?
+            let live = prepare_media(mut core, options) catch {
+                e => {
+                    assert e.message == "prepared"
+                    return
+                },
+            }
+            live.iso = IsoDesk { plans: ses_plans(p, ses_launch(p, "${dir}/iso")) }
+            let show = freemix.engine.authority_show(core.engine)
+            let before = freemix.engine.step(show, .Cut).show.switcher.mix(1).map { move m => m.program }
+            provide { std.sys.Stdio.Capture, freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected } {
+                for i in 0..60 {
+                    if i == 7 || i == 30 { live.iso.requested = true }
+                    if i == 40 { show = freemix.engine.step(show, .Cut).show }
+                    // The daemon was late once: frames 1050 to 1052 were never made.
+                    show.current_frame = if i < 50 { 1000 + i } else { 1003 + i }
+                    let _ = MediaDriver.service_io(mut live, false)
+                    let _ = MediaDriver.advance(mut live, show, p, i * 33)
+                    if i == 19 {
+                        live.iso.halt = true
+                        for _ in 0..2000 {
+                            let _ = MediaDriver.service_io(mut live, false)
+                            if live.iso.group is .Some(g) && g.finished() { break }
+                            std.sys.Clock.sleep(std.time.millis(5))
+                        }
+                    }
+                }
+                assert ses_only(dir) is .Some(open) && open.state == .Recording
+                assert MediaDriver.service_io(mut live, true)
+            }
+            assert live.session.log is .None && live.session.failures == 0
+            let .Some(m) = ses_only(dir) else { assert false; return }
+            assert m.state == .Complete && m.drop_frame && m.files.len() == 5
+            assert std.sys.Fs.read_text(std.path.join("${dir}/iso", freemix.record.session_leaf(m.session)))?.contains("\"../show.mp4\"")
+            let zero = freemix.record.timecode_number(m.start_timecode, 30_000, 1001) ?? 0
+            let day = freemix.record.timecode_day(30_000, 1001)
+            let skipped = freemix.record.SessionGap { kind: .FramesMissing, start: 50, end: 53 }
+            for f in m.files {
+                // Program from frame 0, the first take 7 to 19, the second 30 to the end.
+                let (start, end, frames) = if f.role is .Program { .. } { (0u64, 63u64, 60u64) }
+                    else if f.file.ends_with("-002.mp4") { (30u64, 63u64, 30u64) } else { (7u64, 20u64, 13u64) }
+                let seen = "${f.file} ${f.state == .Complete} ${f.start ?? 999} ${f.end ?? 999} ${f.frames ?? 999}"
+                assert seen == "${f.file} true ${start} ${end} ${frames}"
+                assert freemix.record.timecode_number(f.start_timecode, 30_000, 1001) == .Some((zero + start) % day)
+                assert ses_agrees(dir, f)?
+                assert (f.gaps.any { g => g == skipped }) == (end == 63)
+                let bytes = std.sys.Fs.read(freemix.record.absolute_path(dir, f.file) ?? "")?
+                assert f.size == .Some(bytes.len()) && f.sha256 == .Some(freemix.record.hex_encode(std.crypto.sha256(bytes)))
+                if f.role is .Iso { .. } { assert (f.gaps.any { g => g.kind == .SourceLost && g.start == start }) }
+            }
+            assert m.switches.len() == 2 && m.switches[1].at == 40 && m.switches[1].effect is .None
+            assert before is .Some(.Input(id)) && m.switches[1].source is .Input { input, .. } && input == id.value
+            let edl = std.sys.Fs.read_text("${dir}/freemix-session-${m.session}.edl")?
+            let cut = freemix.record.timecode_text((zero + 40) % day, 30_000, 1001) ?? ""
+            assert edl == freemix.record.program_edl(m, "FreeMix ${m.session}")? && edl.contains("FCM: DROP FRAME") && edl.contains(cut)
+        }
+    } }
+}
+
+test "iso timecode: after a power cut the manifest is completed from what the files really hold" {
+    provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
+        if (provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } { (try freemix.live_sink.Sinks.probe()).is_err() }) {
+            assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+            return
+        }
+        let tmp = std.test.TempDir.with_prefix("freemix-cut")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        let p = ses_project()?
+        let launch = ses_launch(p, dir)
+        provide { SesPowerCut(3) } {
+            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+                let live = new_media()
+                live.iso = IsoDesk { plans: ses_plans(p, launch), requested: true }
+                let show = freemix.engine.from_project(p)?
+                provide { std.sys.Stdio.Capture } {
+                    for i in 0..200 {
+                        show.current_frame = 500 + i
+                        begin_session(mut live, show)
+                        feed_iso(mut live.iso, show, p, live.frames, [], if i % 5 < 3 { 1602 } else { 1601 })
+                        note_session(mut live, show, i * 33)
+                        for _ in 0..4 { let _ = service_outputs(mut live, false) }
+                        std.sys.Clock.sleep(std.time.millis(2))
+                        // The writer of a live session keeps it from being touched.
+                        if i == 5 { assert recover_session_dirs([dir.clone()]) == SessionRecovery { busy: 1 } }
+                    }
+                    let _ = service_outputs(mut live, true)
+                    close_session(mut live)
+                }
+            }
+        }
+        let .Some(cut) = ses_only(dir) else { assert false; return }
+        assert cut.state == .Recording && cut.files.len() == 2
+        provide { std.sys.Stdio.Capture } { recover_iso(launch, "/")? }
+        assert recover_session_dirs([dir.clone()]) == SessionRecovery { repaired: 1 }
+        let .Some(m) = ses_only(dir) else { assert false; return }
+        assert m.state == .Recovered && m.start_timecode == cut.start_timecode && m.files.len() == 2
+        let stored = 0u64
+        for f in m.files {
+            assert f.state == .Incomplete && f.start == .Some(0) && f.sha256 is .None
+            if (f.frames ?? 0) == 0 { continue }
+            assert ses_agrees(dir, f)?
+            stored += f.frames ?? 0
+            if f.end is .Some(end) { assert end == (f.frames ?? 0) } else { assert f.gaps_known_to < (f.frames ?? 0) }
+        }
+        assert stored > 0 && stored < 400
+        // A second launch finds nothing to do.
+        assert recover_session_dirs([dir.clone()]) == SessionRecovery {}
+
+        // The manifest is lost too: the labels in the files still place them.
+        let path = std.path.join(dir, freemix.record.session_leaf(m.session))
+        std.sys.Fs.write_atomic(path, b"\0\0\0\0")?
+        assert recover_session_dirs([dir.clone()]) == SessionRecovery { rebuilt: 1 }
+        assert std.sys.Fs.read("${path}.damaged")? == b"\0\0\0\0"
+        let .Some(again) = ses_only(dir) else { assert false; return }
+        assert again.state == .Rebuilt && again.start_timecode == m.start_timecode && again.files.len() > 0
+        for f in again.files { assert f.role == .Unknown && f.end is .None && ses_agrees(dir, f)? }
+    } }
+}

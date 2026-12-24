@@ -1,0 +1,405 @@
+namespace freemix.telestrator
+
+// Several devices on one live board: what viewers get, what is painted, and
+// what a flooding or revoked device can do.
+
+priv fn lb_tool(kind: StrokeKind, rgb: u32, width: u64 = 60) -> InkTool { InkTool { kind, color: ink_color(rgb), width } }
+
+priv fn lb_random(mut t: std.Tape, count: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for _ in 0..count * 2 { out.push(t.uint_span(0, LIVE_GRID).to_u32()) }
+    out
+}
+
+priv fn lb_pixel(ink: LiveInk, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let .Some(data) = ink.pixels() else { return (0, 0, 0, 0) }
+    let at = (y * ink.width() + x) * 4
+    (data[at], data[at + 1], data[at + 2], data[at + 3])
+}
+
+/// In the order of painting.
+priv fn lb_order(all: Vec<InkMark>) -> Vec<InkMark> {
+    let out: Vec<InkMark> = []
+    for m in all {
+        let at = out.len()
+        while at > 0 && (out[at - 1].writer > m.writer || (out[at - 1].writer == m.writer && out[at - 1].id > m.id)) { at -= 1 }
+        let _ = try out.insert(at, m.clone())
+    }
+    out
+}
+
+/// A page: it knows only what `changes` told it.
+priv fn lb_follow(mut seen: Vec<InkMark>, changes: InkChanges) {
+    if changes.whole { seen.clear() }
+    let next: Vec<InkMark> = []
+    for m in changes.marks {
+        let whole = m.clone()
+        for old in seen {
+            if old.id != m.id || m.at == 0 { continue }
+            whole = InkMark { points: old.points[0..m.at * 2].to_vec(), pressure: if m.pressure.is_empty() { [] } else { old.pressure[0..m.at].to_vec() }, at: 0, ..m.clone() }
+            for v in m.points { whole.points.push(v) }
+            for v in m.pressure { whole.pressure.push(v) }
+        }
+        next.push(whole)
+    }
+    seen.retain { m => !changes.gone.contains(m.id) && !(changes.marks.any { n => n.id == m.id }) }
+    for m in next { seen.push(m.clone()) }
+    let all = std.mem.take(mut seen)
+    seen = lb_order(all)
+}
+
+priv fn lb_sorted(ink: LiveInk) -> Vec<InkMark> {
+    lb_order(ink.marks())
+}
+
+test "telestrator live: viewers that follow changes agree with the board, whatever happened" (seed: u64, mut t: std.Tape) {
+    let ink = LiveInk.new(24, 18, 1)
+    let seats: Vec<u64> = []
+    for person in 1..=3 { seats.push(ink.join(person, 0, 0)?) }
+    let marks: Vec<u64> = [0, 0, 0]
+    let taken: Vec<u64> = [0, 0, 0]
+    let tools: Vec<InkTool> = Vec.filled(3, lb_tool(.Line, 0))
+    let prompt: Vec<InkMark> = []
+    let slow: Vec<InkMark> = []
+    let prompt_at: u64 = 0
+    let slow_at: u64 = 0
+    let now: u64 = 1_000
+    let kinds: [StrokeKind; 4] = [.Freehand, .Highlighter, .Eraser, .Line]
+    for _ in 0..40 {
+        now += 400
+        let who = t.uint_span(0, 2)
+        let person = who + 1
+        match t.uint_span(0, 9) {
+            0 => { let _ = ink.edit(person, seats[who], .Undo, now)? }
+            1 => { let _ = ink.edit(person, seats[who], .Redo, now)? }
+            2 => if t.uint_span(0, 3) == 0 { let _ = ink.edit(person, seats[who], .Clear, now)? },
+            3 => { let _ = ink.rub(person, seats[who], t.uint_span(0, LIVE_GRID).to_u32(), t.uint_span(0, LIVE_GRID).to_u32(), now)? }
+            4 => if t.uint_span(0, 9) == 0 { ink.clear_all() },
+            _ => {
+                // A new mark, or more of the open one.
+                let more = taken[who] > 0 && t.uint_span(0, 2) > 0
+                if !more {
+                    let kind = kinds[t.uint_span(0, 3)]
+                    marks[who] = marks[who] + 1
+                    taken[who] = 0
+                    tools[who] = InkTool { brief: t.uint_span(0, 4) == 0 && kind != .Eraser, ..lb_tool(kind, 0x40c080, t.uint_span(5, 90)) }
+                }
+                let line = tools[who].kind == .Line
+                let done = line || t.uint_span(0, 1) == 0
+                let count = if line { 2 } else { t.uint_span(1, 9) }
+                match (try ink.draw(person, seats[who], InkOrder { mark: marks[who], at: taken[who], tool: tools[who], points: lb_random(mut t, count), done }, now)) {
+                    .Ok(n) => {
+                        assert n == taken[who] + count
+                        taken[who] = if done { 0 } else { n }
+                    }
+                    .Err(why) => {
+                        // Too much, or an edit in between has finished it.
+                        assert why == .Full || (more && why == .OutOfOrder)
+                        taken[who] = 0
+                    }
+                }
+            }
+        }
+        let _ = ink.advance(now + 1)
+        let news = ink.changes(prompt_at)
+        lb_follow(mut prompt, news)
+        prompt_at = news.version
+        assert prompt == lb_sorted(ink)
+        if t.uint_span(0, 5) == 0 {
+            let late = ink.changes(slow_at)
+            lb_follow(mut slow, late)
+            slow_at = late.version
+            assert slow == prompt
+        }
+    }
+    assert !ink.changes(ink.version()).whole && ink.changes(ink.version()).marks.is_empty() && ink.changes(0).whole
+}
+
+test "telestrator live: a long line reaches a viewer piece by piece" {
+    let ink = LiveInk.new(200, 100, 1)
+    let seat = ink.join(1, 0, 0)?
+    let seen: Vec<InkMark> = []
+    let version: u64 = 0
+    let sent: u64 = 0
+    let now: u64 = 0
+    for part in 0..40 {
+        let points: Vec<u32> = []
+        for i in 0..10 {
+            points.push((part * 1_000 + i * 100).to_u32())
+            points.push((i * i * 300).to_u32())
+        }
+        now += 50
+        let pressure: Vec<u8> = Vec.filled(10, (part * 5).to_u8())
+        assert ink.draw(1, seat, InkOrder { mark: 1, at: part * 10, tool: lb_tool(.Freehand, 0xffffff, 8), points, pressure, done: part == 39 }, now)? == part * 10 + 10
+        let news = ink.changes(version)
+        if part < 39 { for m in news.marks { sent += m.points.len() / 2 } }
+        lb_follow(mut seen, news)
+        version = news.version
+        assert seen == ink.marks()
+    }
+    // The newest two points are sent again, since they were not final.
+    assert sent < 39 * 13 && seen[0].points.len() > 300 && seen[0].pressure.len() * 2 == seen[0].points.len()
+}
+
+test "telestrator live: two copies fed the same orders paint the same pixels at any pace" (seed: u64, mut t: std.Tape) {
+    let one = LiveInk.new(30, 50, 5)
+    let two = LiveInk.new(30, 50, 5)
+    let seats: Vec<u64> = []
+    for person in 1..=2 {
+        seats.push(one.join(person, 0, 0)?)
+        assert two.join(person, 0, 0)? == seats[person - 1]
+    }
+    let now: u64 = 1_000
+    let full: u64 = 0
+    let drawn: u64 = 0
+    for mark in 1..=14 {
+        let who = t.uint_span(0, 1)
+        let kinds: [StrokeKind; 6] = [.Freehand, .Highlighter, .Eraser, .Arrow, .Rectangle, .Ellipse]
+        let kind = kinds[t.uint_span(0, 5)]
+        let tool = lb_tool(kind, t.uint_span(0, 0xffffff).to_u32(), t.uint_span(3, 60))
+        let count = if ink_flows(kind) { 6 } else { 2 }
+        let points = lb_random(mut t, count)
+        let pressure: Vec<u8> = []
+        if t.uint_span(0, 1) == 0 { for _ in 0..count { pressure.push(t.uint_span(0, 255).to_u8()) } }
+        now += 700
+        // One copy gets the mark whole, the other in pieces with frames between them.
+        let whole = InkOrder { mark, tool, points: points.clone(), pressure: pressure.clone(), done: true }
+        match (try one.draw(who + 1, seats[who], whole, now)) {
+            .Ok(taken) => assert taken == count,
+            .Err(why) => {
+                // Its marks painted the picture over too often. Start afresh.
+                assert why == .Full
+                full += 1
+                let _ = one.edit(who + 1, seats[who], .Clear, now)?
+                let _ = two.edit(who + 1, seats[who], .Clear, now)?
+                continue
+            }
+        }
+        drawn += 1
+        let cut = if ink_flows(kind) { t.uint_span(1, count - 1) } else { count }
+        if cut < count {
+            let first = InkOrder { mark, tool, points: points[0..cut * 2].to_vec(), pressure: if pressure.is_empty() { [] } else { pressure[0..cut].to_vec() } }
+            assert two.draw(who + 1, seats[who], first, now)? == cut
+            let _ = two.advance(now)
+        }
+        assert two.draw(who + 1, seats[who], whole, now)? == count
+        if t.uint_span(0, 2) == 0 { let _ = two.advance(now) }
+        if t.uint_span(0, 4) == 0 {
+            assert one.edit(who + 1, seats[who], .Undo, now)? && two.edit(who + 1, seats[who], .Undo, now)?
+        }
+    }
+    for _ in 0..3 {
+        let _ = one.advance(now)
+        let _ = two.advance(now)
+    }
+    assert one.marks() == two.marks() && one.pixels() == two.pixels()
+    assert drawn >= 7 && full + drawn == 14
+    // A canvas on its side keeps its shape.
+    assert one.width() == 30 && one.height() == 50
+}
+
+test "telestrator live: a pen press narrows the line, and a highlighter lets the picture through once" {
+    let ink = LiveInk.new(200, 100, 1)
+    let seat = ink.join(1, 0, 0)?
+    let across: Vec<u32> = [3_000, 20_000, 62_000, 20_000]
+    let _ = ink.draw(1, seat, InkOrder { mark: 1, tool: lb_tool(.Freehand, 0xff0000, 200), points: across.clone(), pressure: [255, 0], done: true }, 0)?
+    assert ink.advance(1)
+    let thick: u64 = 0
+    let thin: u64 = 0
+    for y in 0..100 {
+        if lb_pixel(ink, 14, y).3 > 128 { thick += 1 }
+        if lb_pixel(ink, 184, y).3 > 128 { thin += 1 }
+    }
+    assert thick >= 17 && thick <= 21 && thin >= 5 && thin <= 8
+    // Over itself three times, and still one sheet.
+    let sweep: Vec<u32> = [3_000, 50_000, 62_000, 50_000, 3_000, 50_000, 62_000, 50_000]
+    let _ = ink.draw(1, seat, InkOrder { mark: 2, tool: lb_tool(.Highlighter, 0xffff00, 150), points: sweep.clone() }, 100)?
+    assert ink.advance(101)
+    let during = lb_pixel(ink, 100, 76)
+    let _ = ink.draw(1, seat, InkOrder { mark: 2, at: 4, tool: lb_tool(.Highlighter, 0xffff00, 150), points: [], done: true }, 200)?
+    let _ = ink.advance(201)
+    assert during == (255, 255, 0, INK_GLAZE.to_u8()) && lb_pixel(ink, 100, 76) == during
+    // A second mark over it does add up.
+    let _ = ink.draw(1, seat, InkOrder { mark: 3, tool: lb_tool(.Highlighter, 0xffff00, 150), points: sweep, done: true }, 300)?
+    assert ink.advance(301) && lb_pixel(ink, 100, 76).3 > during.3
+    // Edges are smooth.
+    let soft = false
+    for y in 0..100 {
+        let a = lb_pixel(ink, 60, y).3
+        if a > 0 && a < 100 { soft = true }
+    }
+    assert soft
+}
+
+test "telestrator live: points are smoothed and thinned once, and both ends stay" {
+    let ink = LiveInk.new(1_920, 1_080, 1)
+    let seat = ink.join(1, 0, 0)?
+    let points: Vec<u32> = [1_000, 1_000]
+    // A trembling hand: many points on the spot, then a zigzag.
+    for i in 0..60 { for v in [1_000 + i % 3, 1_000 + i % 2] { points.push(v.to_u32()) } }
+    for i in 0..40 {
+        points.push((2_000 + i * 1_000).to_u32())
+        points.push(if i % 2 == 0 { 30_000 } else { 34_000 })
+    }
+    let count = points.len() / 2
+    assert ink.draw(1, seat, InkOrder { mark: 1, tool: lb_tool(.Freehand, 0xffffff, 8), points, done: true }, 0)? == count
+    let mark = ink.marks()[0].clone()
+    let n = mark.points.len()
+    assert n / 2 < 60 && mark.points[0..2] == [1_000u32, 1_000] && mark.points[n - 2..] == [41_000u32, 34_000]
+    // Its swing got smaller by half.
+    let low: u32 = 65_535
+    let high: u32 = 0
+    for k in 20..36 {
+        let y = mark.points[k * 2 + 1]
+        low = std.num.min<u32>(low, y)
+        high = std.num.max<u32>(high, y)
+    }
+    assert high - low < 1_000 && low > 30_000
+}
+
+test "telestrator live: rubbing takes one own mark, and undo brings it back" {
+    let ink = LiveInk.new(200, 100, 1)
+    let ana = ink.join(1, 0, 0)?
+    let bo = ink.join(2, 0, 0)?
+    let line = InkOrder { mark: 1, tool: lb_tool(.Line, 0xff0000), points: [3_000, 30_000, 62_000, 30_000], done: true }
+    let _ = ink.draw(1, ana, line, 0)?
+    let _ = ink.draw(2, bo, line, 0)?
+    let box = InkOrder { mark: 2, tool: lb_tool(.Rectangle, 0x00ff00), points: [6_000, 6_000, 60_000, 60_000], done: true }
+    let _ = ink.draw(1, ana, box, 0)?
+    let ids = ink.marks().map { m => m.id }
+    // Inside the box, but on none of its lines.
+    assert !ink.rub(1, ana, 30_000, 45_000, 100)? && ink.marks().len() == 3
+    assert ink.rub(1, ana, 30_000, 30_500, 200)?
+    assert ink.changes(1).gone == [ids[0]].to_vec() && ink.marks().len() == 2
+    assert !ink.rub(1, ana, 30_000, 30_500, 300)? && ink.rub(2, bo, 30_000, 30_500, 400)?
+    assert ink.edit(1, ana, .Undo, 500)? && ink.marks()[0].id == ids[0] && ink.marks().len() == 2
+    assert (try ink.rub(2, ana, 30_000, 30_000, 600)) is .Err(.Gone)
+}
+
+test "telestrator live: text and images are stamped inside the picture and are clear around" {
+    let ink = LiveInk.new(100, 200, 1)
+    let seat = ink.join(1, 0, 0)?
+    let mask: Vec<u8> = Vec.filled(20 * 10, 0u8)
+    for x in 0..20 { mask[5 * 20 + x] = 255 }
+    let text = TextStamp.new("Hola", 20, 10, mask)?
+    let place = InkPlace { mark: 1, x: 65_535, y: 0, width: 20, height: 10, color: ink_color(0x102030), picture: .Text(text) }
+    ink.place(1, seat, place, 0)?
+    // The answer was lost and the page asks again.
+    ink.place(1, seat, place, 1)?
+    assert ink.marks().len() == 1 && ink.marks()[0].text == "Hola" && ink.marks()[0].tool == "text"
+    assert ink.advance(2)
+    assert lb_pixel(ink, 85, 5) == (0x10, 0x20, 0x30, 255) && lb_pixel(ink, 85, 4).3 == 0 && lb_pixel(ink, 79, 5).3 == 0
+    let .Some((w, h, data)) = ink.picture_of(0, ink.marks()[0].id) else {
+        assert false
+        return
+    }
+    assert w == 20 && h == 10 && data[(5 * 20) * 4..(5 * 20) * 4 + 4] == [0x10u8, 0x20, 0x30, 255]
+
+    let half: Vec<u8> = []
+    for i in 0..16 { for v in [200u8, 100, 50, if i % 4 < 2 { 255 } else { 0 }] { half.push(v) } }
+    let .Some(key) = ink.stock(ImageStamp.new(4, 4, half)?) else {
+        assert false
+        return
+    }
+    assert ink.stock(ImageStamp.new(4, 4, half)?) == .Some(key) && ink.stock(ImageStamp.new(513, 1, Vec.filled(513 * 4, 9u8))?).is_none()
+    let logo = InkPlace { mark: 2, x: 0, y: 32_768, width: 40, height: 40, color: ink_color(0), picture: .Image(key) }
+    ink.place(1, seat, logo, 100)?
+    assert ink.advance(101) && lb_pixel(ink, 4, 110) == (200, 100, 50, 255) && lb_pixel(ink, 36, 110).3 == 0
+    // Half covered pixels keep the image's color.
+    let edge = lb_pixel(ink, 20, 110)
+    assert edge.3 > 0 && edge.3 < 255 && edge.0 == 200
+    assert (try ink.place(1, seat, InkPlace { mark: 3, picture: .Image(77), ..logo.clone() }, 200)) is .Err(.Invalid)
+    assert (try ink.place(1, seat, InkPlace { mark: 3, width: 101, ..logo.clone() }, 200)) is .Err(.Invalid)
+    assert ink.edit(1, seat, .Undo, 300)? && ink.advance(301) && lb_pixel(ink, 4, 110).3 == 0 && lb_pixel(ink, 85, 5).3 == 255
+    let now: u64 = 1_000
+    for mark in 4..4 + LIVE_WRITER_STAMPS - 1 {
+        ink.place(1, seat, InkPlace { mark, ..logo.clone() }, now)?
+        now += 500
+    }
+    assert (try ink.place(1, seat, InkPlace { mark: 90, ..logo.clone() }, now)) is .Err(.Full)
+}
+
+test "telestrator live: a pointer fades after its own time and is never a mark" {
+    let ink = LiveInk.new(200, 100, 1)
+    let seat = ink.join(1, 0, 0)?
+    ink.set_laser_ms(800)
+    let version = ink.version()
+    ink.point_at(1, seat, 32_768, 32_768, ink_color(0xff0000), 1_000)?
+    assert ink.advance(1_001) && lb_pixel(ink, 100, 50) == (255, 0, 0, 255) && ink.spots() == [InkSpot { writer: 0, x: 32_768, y: 32_768, color: 0xff0000 }].to_vec()
+    assert !ink.advance(1_300) && ink.advance(1_600)
+    let faint = lb_pixel(ink, 100, 50).3
+    assert faint > 60 && faint < 200
+    assert !ink.edit(1, seat, .Undo, 1_650)? && ink.spots().len() == 1
+    assert ink.advance(1_800) && ink.pixels().is_none() && ink.spots().is_empty() && ink.marks().is_empty()
+    assert ink.changes(version).marks.is_empty()
+}
+
+test "telestrator live: a flooding device is slowed, then cut off, and the others draw on" {
+    let ink = LiveInk.new(200, 100, 1)
+    let bad = ink.join(1, 0, 0)?
+    let good = ink.join(2, 0, 0)?
+    let _ = ink.draw(1, bad, InkOrder { mark: 1, tool: lb_tool(.Line, 0xff0000), points: [0, 0, 9_000, 9_000], done: true }, 0)?
+    let slowed: u64 = 0
+    let cut: u64 = 0
+    let taken: u64 = 0
+    let mark: u64 = 0
+    for ms in 0..4_000 {
+        match (try ink.point_at(1, bad, 1, 1, ink_color(0), ms)) {
+            .Ok(_) => taken += 1,
+            .Err(.Busy) => slowed += 1,
+            .Err(.Barred | .Gone) => cut += 1,
+            .Err(_) => assert false,
+        }
+        if ms % 100 == 0 {
+            mark += 1
+            let order = InkOrder { mark, tool: lb_tool(.Freehand, 0xffffff, 8), points: lb_ramp(mark), done: true }
+            assert ink.draw(2, good, order, ms)? == 4
+        }
+    }
+    // A second's worth and what it saved up, then nothing at all.
+    assert slowed == LIVE_FLOOD_STRIKES - 1 && taken < 80 && cut > 3_500
+    assert ink.seats() == 1 && (try ink.join(1, 0, 4_000)) is .Err(.Barred)
+    assert ink.marks().len() == 41 && ink.join(1, 0, 4_000 + LIVE_BARRED_MS)? != bad
+}
+
+priv fn lb_ramp(n: u64) -> Vec<u32> {
+    let y = (n * 1_000).to_u32()
+    [1_000, y, 5_000, y, 9_000, y, 13_000, y]
+}
+
+test "telestrator live: revoking a person ends every seat of theirs and no other" {
+    let ink = LiveInk.new(200, 100, 1)
+    let first = ink.join(1, 0, 0)?
+    let second = ink.join(1, 0, 0)?
+    let other = ink.join(2, 0, 0)?
+    let half = InkOrder { mark: 1, tool: lb_tool(.Freehand, 0xff0000), points: [1_000, 1_000, 9_000, 9_000, 20_000, 30_000] }
+    let _ = ink.draw(1, first, half, 0)?
+    ink.revoke(1, 10)
+    assert ink.seats() == 1 && ink.writer(2, other).is_some()
+    for seat in [first, second] { assert (try ink.edit(1, seat, .Clear, 20)) is .Err(.Gone) }
+    // What was under way became one whole mark, up to its last point.
+    assert ink.marks().len() == 1 && !ink.marks()[0].open && ink.marks()[0].points[4..] == [20_000u32, 30_000]
+    assert ink.people() == [InkPerson { writer: 0, person: 1, seated: false }, InkPerson { writer: 1, person: 1, seated: false },
+        InkPerson { writer: 2, person: 2, seated: true }].to_vec()
+}
+
+test "telestrator live: a replayed drawing is smooth and keeps a pen's pressure" {
+    let board = Board.new(BoardId.new(1))
+    let points: Vec<Point> = [Point.new(PointId.new(1), 0.1, 0.1)?, Point.new(PointId.new(2), 0.9, 0.7)?]
+    let stroke = Stroke.new(StrokeId.new(1), AuthorId.new(1), .Freehand, StrokeStyle.new(ink_color(0xff0000), 0.05, 1.0)?, points)?
+    let _ = board.apply(Operation.new(OperationId.new(1), BoardId.new(1), 1, AuthorId.new(1), .Add(stroke)))?
+    let time = ReplayTimeline.new()
+    time.add_cue(ReplayCue.new(StrokeId.new(1), 0, 10))?
+    let half = render_replay_frame(time.sample(board, 5)?, 160, 90)?
+    let full = render_replay_frame(time.sample(board, 10)?, 160, 90)?
+    let soft: u64 = 0
+    let inked: u64 = 0
+    let partly: u64 = 0
+    for i in 0u64..160 * 90 {
+        let a = full.pixels()[i * 4 + 3]
+        if a > 0 { inked += 1 }
+        if a > 0 && a < 255 { soft += 1 }
+        if half.pixels()[i * 4 + 3] > 0 { partly += 1 }
+    }
+    assert soft > 20 && partly * 10 > inked * 4 && partly * 10 < inked * 6
+}

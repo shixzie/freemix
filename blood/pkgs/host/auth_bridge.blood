@@ -113,7 +113,7 @@ pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> free
     match payload {
         .Inputs { operation } if operation.is_live() => .Transition,
         .Inputs { .. } | .ReorderInputs { .. } => .EditProject,
-        .Scene { .. } | .SceneLifecycle { .. } | .TriggerEdit { .. } | .CueEdit { .. } | .TitleDesign { .. } => .EditProject,
+        .Scene { .. } | .SceneLifecycle { .. } | .DrawDesk { .. } | .TriggerEdit { .. } | .CueEdit { .. } | .TitleDesign { .. } => .EditProject,
         .Grade { .. } => .EditGrade,
         .Dsp { .. } => .AudioMixer,
         .ListEdit { operation } => if operation.operation.is_live() { .MediaTransport } else { .EditProject },
@@ -162,6 +162,8 @@ pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> free
         .RecordStop { .. } => .Record,
         .StreamStart { .. } => .Stream,
         .StreamStop { .. } => .Stream,
+        // The authority also checks the recorders of a mixed group.
+        .OutputGroup { operation } => if operation.has_streams() { .Stream } else { .Record },
         .Disc { .. } | .PageNavigate { .. } | .Media { .. } => .MediaTransport,
         .ConfigureMedia { .. } | .LiveLanSet { .. } | .MultiviewSet { .. } | .SetLogicalOutput { .. }
         | .ClearLogicalOutput { .. } | .SetDisplayOutput { .. } | .ClearDisplayOutput { .. }
@@ -176,7 +178,7 @@ pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> free
             _ => .ReplayLive,
         },
         .Reel { operation } => match operation {
-            .Set { .. } | .Edit { .. } | .Delete { .. } => .EditProject,
+            .Set { .. } | .Edit { .. } | .Clip { .. } | .Undo | .Redo | .Delete { .. } => .EditProject,
             _ => .ReplayLive,
         },
         .SetScript { .. } => .EditProject,

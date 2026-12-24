@@ -1,0 +1,80 @@
+namespace freemix_omt_probe
+
+/// Runs of each case. The middle one is reported.
+priv const RUNS: u64 = 15
+
+/// A picture that costs about what a camera's does: slopes, edges and grain.
+priv fn scene(w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    let dice: u64 = 0x9e37_79b9_7f4a_7c15
+    for y in 0..h {
+        for x in 0..w {
+            dice = dice ^ (dice << 13)
+            dice = dice ^ (dice >> 7)
+            dice = dice ^ (dice << 17)
+            let grain = (dice >> 40) % 29
+            let edge = if (x / 40 + y / 56) % 3 == 0 { 60u64 } else { 0 }
+            out.push((20 + x * 140 / w + edge + grain).to_u8())
+            out.push((30 + y * 150 / h + edge + grain).to_u8())
+            out.push((40 + (x + y) * 120 / (w + h) + grain).to_u8())
+            out.push(255)
+        }
+    }
+    out
+}
+
+priv fn middle(mut times: Vec<u64>) -> str {
+    times.sort()
+    let us = times[times.len() / 2] / 1_000
+    let rest = us % 1_000
+    "${us / 1_000}.${if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }}${rest}"
+}
+
+priv fn frame_of(w: u64, h: u64, stream: Vec<u8>) -> freemix.network.OmtVideoFrame {
+    freemix.network.OmtVideoFrame {
+        timestamp: 0, codec: .Vmx1, width: w.to_u32(), height: h.to_u32(), frame_rate_num: 60, frame_rate_den: 1,
+        aspect_ratio: 1.777, flags: freemix.network.OmtVideoFlags.none(), color_space: .Bt709, data: stream.clone(), metadata: [],
+    }
+}
+
+/// Milliseconds a frame, on one thread and on every worker of the pool.
+priv fn bench() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
+    print_line("workers ${std.tasks.Tasks.width()}, runs ${RUNS}, median ms a frame")
+    for (w, h) in [(1_920u64, 1_080u64), (3_840, 2_160)] {
+        let picture = scene(w, h)
+        for quality in [52u8, 80, 92] {
+            let plan = freemix.network.OmtVmxPlan { from: .Rgba, width: w.to_u32(), height: h.to_u32(), quality }
+            let stream: Vec<u8> = []
+            let one: Vec<u64> = []
+            let wide: Vec<u64> = []
+            for _ in 0..RUNS {
+                let from = std.perf.now_ns()
+                let made = freemix.network.omt_encode_vmx(picture, plan)
+                one.push(std.perf.now_ns() - from)
+                let again = std.perf.now_ns()
+                let also = freemix.network.omt_encode_vmx_wide(picture, plan)
+                wide.push(std.perf.now_ns() - again)
+                if made != also { return 1 }
+                match made { .Some(s) => { stream = s.clone() }, .None => return 1 }
+            }
+            let size = stream.len()
+            print_line("${w}x${h} q${quality} encode one ${middle(mut one)} pool ${middle(mut wide)} bytes ${size}")
+            let frame = frame_of(w, h, stream)
+            one = []
+            wide = []
+            for _ in 0..RUNS {
+                let from = std.perf.now_ns()
+                let made = freemix.network.omt_to_picture(frame)
+                one.push(std.perf.now_ns() - from)
+                let again = std.perf.now_ns()
+                let also = freemix.network.omt_to_picture_wide(frame)
+                wide.push(std.perf.now_ns() - again)
+                let .Some(a) = made else { return 1 }
+                let .Some(b) = also else { return 1 }
+                if a.data != b.data { return 1 }
+            }
+            print_line("${w}x${h} q${quality} decode one ${middle(mut one)} pool ${middle(mut wide)}")
+        }
+    }
+    0
+}

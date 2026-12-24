@@ -1,0 +1,113 @@
+namespace freemix.catalog
+
+// How numbers, dates and times look to a person. Files, the wire, JSON and
+// timecode never go through here. Digits are always 0 to 9, also in Arabic,
+// so that they match timecode and the labels of studio equipment.
+
+@derive(Copy, Eq, Show)
+pub enum DateOrder { MonthDayYear, DayMonthYear }
+
+@derive(Copy, Eq, Show)
+pub struct DisplayLocale {
+    pub comma: bool = false
+    /// Digits before the decimal mark from which groups are written.
+    pub group_from: u64 = 4
+    /// A space before the percent sign.
+    pub percent_space: bool = false
+    pub order: DateOrder = .MonthDayYear
+    pub date_mark: u8 = '/'
+    /// Two digits for day and month.
+    pub padded: bool = false
+    pub twelve: bool = true
+    /// 0 is Sunday, 1 Monday, 6 Saturday.
+    pub first_weekday: u8 = 0
+    pub rtl: bool = false
+}
+
+pub fn display_locale(tag: str) -> DisplayLocale {
+    let parts = tag.split("-")
+    let area = if parts.len() > 1 { parts[parts.len() - 1].clone() } else { "" }
+    let rtl = catalog_rtl(tag)
+    match parts[0].clone() {
+        "es" => {
+            // Mexico, Central America, the Caribbean and the United States
+            // write a decimal point.
+            let point = match area { "MX" | "US" | "PR" | "GT" | "HN" | "NI" | "PA" | "PE" | "SV" | "DO" | "419" => true, _ => false }
+            DisplayLocale { comma: !point, group_from: 5, percent_space: true, order: .DayMonthYear, twelve: false, first_weekday: if area == "MX" || area == "US" { 0 } else { 1 }, rtl }
+        },
+        "de" => DisplayLocale { comma: true, percent_space: true, order: .DayMonthYear, date_mark: '.', padded: true, twelve: false, first_weekday: 1, rtl },
+        "ar" if area != "XB" => DisplayLocale { order: .DayMonthYear, first_weekday: 6, rtl },
+        "en" if area == "GB" || area == "IE" || area == "AU" || area == "NZ" =>
+            DisplayLocale { order: .DayMonthYear, padded: true, twelve: false, first_weekday: 1, rtl },
+        "en" | "ar" => DisplayLocale { rtl },
+        // Most of the world: day first, a 24-hour clock and a week from Monday.
+        _ => DisplayLocale { comma: true, percent_space: true, order: .DayMonthYear, twelve: false, first_weekday: 1, rtl },
+    }
+}
+
+/// `value` in units of 10^-places, with every place written.
+pub fn DisplayLocale.decimal(l: DisplayLocale, value: i64, places: u64) -> str {
+    // Works on digits, so the smallest value needs no positive twin.
+    let digits = "${value}"
+    let below = digits.starts_with("-")
+    if below { digits = digits[1..digits.len()].clone() }
+    while digits.len() <= places { digits = "0${digits}" }
+    let whole = digits[0..digits.len() - places].clone()
+    let out = if below { "-" } else { "" }
+    for i in 0..whole.len() {
+        if whole.len() >= l.group_from && i > 0 && (whole.len() - i) % 3 == 0 { out.push(if l.comma { "." } else { "," }) }
+        out.push(whole[i..i + 1].clone())
+    }
+    if places > 0 {
+        out.push(if l.comma { "," } else { "." })
+        out.push(digits[digits.len() - places..digits.len()].clone())
+    }
+    out
+}
+
+pub fn DisplayLocale.whole(l: DisplayLocale, value: i64) -> str { l.decimal(value, 0) }
+
+/// 1250 basis points are 12.5 percent.
+pub fn DisplayLocale.percent(l: DisplayLocale, basis_points: i64) -> str {
+    "${l.decimal(basis_points / 10, 1)}${if l.percent_space { "\u{A0}" } else { "" }}%"
+}
+
+/// Writes a plain number such as `-6.5` with the local decimal mark. Any
+/// other text comes back as it is.
+pub fn DisplayLocale.restyle(l: DisplayLocale, text: str) -> str {
+    let marks: u64 = 0
+    let digits: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= '0' && b <= '9' { digits += 1 }
+        else if b == '.' { marks += 1 }
+        else if i > 0 || (b != '-' && b != '+') { return text.clone() }
+    }
+    if marks != 1 || digits == 0 || !l.comma { return text.clone() }
+    text.replace(".", ",")
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// Hours only when there are any: `1:02:03`, `2:03`. The same everywhere.
+pub fn DisplayLocale.duration(l: DisplayLocale, seconds: u64) -> str {
+    let _ = l
+    let minutes = seconds / 60
+    if minutes < 60 { "${minutes}:${two(seconds % 60)}" } else { "${minutes / 60}:${two(minutes % 60)}:${two(seconds % 60)}" }
+}
+
+pub fn valid_day(year: u32, month: u8, day: u8) -> bool {
+    if month < 1 || month > 12 { return false }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let last: u8 = match month { 2 => if leap { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
+    day >= 1 && day <= last
+}
+
+/// Figures only. None for a day that no calendar has.
+pub fn DisplayLocale.date(l: DisplayLocale, year: u32, month: u8, day: u8) -> Option<str> {
+    if !valid_day(year, month, day) { return .None }
+    let d = if l.padded { two(day.to_u64()) } else { "${day}" }
+    let m = if l.padded { two(month.to_u64()) } else { "${month}" }
+    let mark = std.text.from_scalar(l.date_mark.to_u32())
+    .Some(match l.order { .MonthDayYear => "${m}${mark}${d}${mark}${year}", .DayMonthYear => "${d}${mark}${m}${mark}${year}" })
+}

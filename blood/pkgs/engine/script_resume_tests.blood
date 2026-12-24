@@ -59,7 +59,7 @@ test "script resume: every state a script can stop in loads again and goes on as
             assert held.rows[0].row.left.to_u64() == due_frame - frame - 1
             stopped.script_runs = []
             fresh = ScriptGrants {}
-            let started = start_held_run(mut stopped, mut fresh, held.rows[0], frame + 1, false)
+            let started = start_held_run(mut stopped, mut fresh, held.rows[0], frame + 1, false, freemix.script.CapabilitySet.full())
             assert started is .Ok(id) && id == stopped.script_runs[0].run && stopped.script_runs[0].due_frame == due_frame
             frame = due_frame
         }
@@ -79,7 +79,7 @@ test "script resume: a held run is in no show, has no grant and never becomes du
     let forged = loaded.clone()
     forged.script_runs = show.script_runs.clone()
     let none = ScriptGrants {}
-    none.capture(forged, false)
+    none.capture(forged, false, freemix.script.CapabilitySet.full())
     assert none.rows.is_empty()
     let part = sp_part(forged, none, 1, 16)
     assert part.actions.is_empty() && part.next is .Fault { .. }
@@ -147,7 +147,7 @@ test "script resume: counted, held and repeated restarts use up exactly the fram
         project.script_resume = saved_script_runs(live, ScriptGrants {}, held)
     }
     let rights = ScriptGrants {}
-    assert start_held_run(mut live, mut rights, held.rows[0], 8_000, false).is_ok()
+    assert start_held_run(mut live, mut rights, held.rows[0], 8_000, false, freemix.script.CapabilitySet.full()).is_ok()
     live.current_frame = 8_000
     assert script_run_phase(live, live.script_runs[0].run, 8_069) == .Waiting { due_frame: 8_070 }
     // The held copy no longer counts, also before anything prunes it.
@@ -184,7 +184,7 @@ test "script resume: the hidden-field restriction is saved, and resuming can onl
         let held = hold_saved_scripts(sr_saved(show, grants, ScriptHeld {}, 11), "t")
         let live = sr_restarted(show)
         let rights = ScriptGrants {}
-        assert start_held_run(mut live, mut rights, held.rows[0], 20, web).is_ok()
+        assert start_held_run(mut live, mut rights, held.rows[0], 20, web, freemix.script.CapabilitySet.full()).is_ok()
         assert rights.rows.len() == 1 && rights.rows[0].public_only == after
     }
 }

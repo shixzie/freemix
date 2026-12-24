@@ -1,0 +1,59 @@
+namespace freemix.telestrator_web
+
+// Typed words as a mask, set by the title renderer, so that they are shaped
+// like any title. The desk paints the mask like an image of one color.
+
+/// `height` is that of a line and `side` the picture's width, both in pixels.
+/// Words that do not fit into one line get smaller.
+pub fn ink_words(text: str, height: u64, side: u64) -> Option<freemix.telestrator.TextStamp> {
+    let clean = text.trim().clone()
+    if clean.is_empty() || height < 4 || side < 8 { return .None }
+    let size = height
+    for _ in 0..4 {
+        let across = std.num.min<u64>(side, freemix.telestrator.LIVE_TEXT_PIXELS / (size * 2))
+        if across < 8 { return .None }
+        let mask = ink_line_mask(clean, size, across) ?? return .None
+        if mask.0 { return .Some(mask.1.clone()) }
+        size = size * 2 / 3
+        if size < 4 { return .None }
+    }
+    .None
+}
+
+/// Whether the whole line fits, and the mask cut to its ink.
+priv fn ink_line_mask(text: str, size: u64, across: u64) -> Option<(bool, freemix.telestrator.TextStamp)> {
+    let down = size * 2
+    let field = freemix.titles.FieldId.new(1)
+    let clear = freemix.titles.COLOR_TRANSPARENT
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Ink", across.to_u32(), down.to_u32(), clear)
+    template.fields = [freemix.titles.FieldDefinition.new(field, "Words", .Text(text.clone()))]
+    let style = freemix.titles.TextStyle.new("Sans", size.to_u32(), freemix.titles.COLOR_WHITE)
+    style.weight = .Bold
+    style.max_lines = 1
+    template.elements = [freemix.titles.Element.new_text(freemix.titles.ElementId.new(1), "Words",
+        freemix.titles.Bounds.new(0, 0, across.to_u32(), down.to_u32()), field, style)]
+    let made: Option<freemix.types.RawVideo> = try {
+        let runtime = freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(1))?
+        Option.Some(freemix.titles.render_scene(runtime.scene(), freemix.titles.RenderOptions.hold(0))?)
+    } catch { _ => Option.None }
+    let picture = made?
+    let x0 = across
+    let y0 = down
+    let x1: u64 = 0
+    let y1: u64 = 0
+    for y in 0..down { for x in 0..across {
+        if picture.data[(y * across + x) * 4 + 3] == 0 { continue }
+        x0 = std.num.min<u64>(x0, x)
+        y0 = std.num.min<u64>(y0, y)
+        x1 = std.num.max<u64>(x1, x + 1)
+        y1 = std.num.max<u64>(y1, y + 1)
+    } }
+    if x1 <= x0 || y1 <= y0 { return .None }
+    let coverage: Vec<u8> = []
+    for y in y0..y1 { for x in x0..x1 { coverage.push(picture.data[(y * across + x) * 4 + 3]) } }
+    match (try freemix.telestrator.TextStamp.new(text, x1 - x0, y1 - y0, coverage)) {
+        // Ink at the right edge means that something was cut off.
+        .Ok(stamp) => .Some((x1 + 1 < across, stamp.clone()))
+        .Err(_) => .None
+    }
+}

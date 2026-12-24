@@ -1,11 +1,14 @@
 namespace freemix.routing
 
-pub const PRODUCTION_CLOCK_USAGE: str = "clock list | start|pause|reset|remove ID | set|adjust ID TIME | add up|down|day|media NAME [OPTION...] | edit ID up|down|day|media NAME [OPTION...]"
-pub const PRODUCTION_CLOCK_OPTION_USAGE: str = "TIME = [-][[H:]M:]S[.mmm]. OPTION = from=TIME (up, down), to=TIME (up), overrun (up, down), utc=+HH:MM (day), input=ID (media, else Program), format=hms|hms.t|ms|hm|12h"
+pub const PRODUCTION_CLOCK_USAGE: str = "clock list | zones | refresh ZONE... | start|pause|reset|remove ID | set|adjust ID TIME | add KIND NAME [OPTION...] | edit ID KIND NAME [OPTION...]"
+pub const PRODUCTION_CLOCK_OPTION_USAGE: str = "KIND = up|down|day|media|until|since|replay|rec. TIME = [-][[H:]M:]S[.mmm]. OPTION = from=TIME (up, down), to=TIME (up), overrun (up, down), utc=+HH:MM or zone=Europe/Madrid (day), zone=ZONE and at=[YYYY-MM-DDT]HH:MM[:SS] (until, since), overrun (until with a date), deck=a|b and left (replay), recorder=1|2|iso (rec), input=ID (media, else Program), format=hms|hms.t|ms|hm|12h"
 
 @derive(Eq, Show)
 pub enum ClockDeskAction {
     List
+    /// Lists the clocks after comparing the show with the server's zone files.
+    Zones
+    RefreshZones { zones: Vec<str> }
     Operate { clock: u64, operation: freemix.protocol.ClockDeskOperation }
     Remove { clock: u64 }
     /// Without a clock ID it is a new one.
@@ -14,7 +17,7 @@ pub enum ClockDeskAction {
 
 /// The least role by the console's rules.
 pub fn ClockDeskAction.role(action: ClockDeskAction) -> freemix.protocol.Role {
-    match action { .List => .Viewer, .Operate { .. } => .Operator, _ => .Graphics }
+    match action { .List | .Zones => .Viewer, .Operate { .. } => .Operator, _ => .Graphics }
 }
 
 /// What to send, from the clocks just read. `None` for a read. The authority
@@ -22,17 +25,18 @@ pub fn ClockDeskAction.role(action: ClockDeskAction) -> freemix.protocol.Role {
 pub fn ClockDeskAction.command(action: ClockDeskAction, rows: [freemix.protocol.ClockDeskRow])
     -> Option<freemix.protocol.ClockDeskCommand> fails { Usage } {
     match action {
-        .List => .None,
+        .List | .Zones => .None,
+        .RefreshZones { zones } => .Some(.RefreshZones { zones: zones.clone() }),
         .Operate { clock, operation } => .Some(.Operate { clock, fingerprint: clock_seen(rows, clock)?, operation }),
         .Remove { clock } => .Some(.Remove { clock, fingerprint: clock_seen(rows, clock)? }),
         .Define { clock: .Some(clock), name, kind, format } => .Some(.Replace {
             fingerprint: clock_seen(rows, clock)?,
-            definition: freemix.protocol.ClockDeskDefinition { clock, name: name.clone(), kind, format },
+            definition: freemix.protocol.ClockDeskDefinition { clock, name: name.clone(), kind: kind.clone(), format },
         }),
         .Define { clock: .None, name, kind, format } => {
             let clock: u64 = 1
             while (rows.any { r => r.definition.clock == clock }) { clock += 1 }
-            .Some(.Create { definition: freemix.protocol.ClockDeskDefinition { clock, name: name.clone(), kind, format } })
+            .Some(.Create { definition: freemix.protocol.ClockDeskDefinition { clock, name: name.clone(), kind: kind.clone(), format } })
         },
     }
 }
@@ -76,22 +80,44 @@ priv fn clock_offset(text: str) -> i32 fails { Usage } {
 priv fn clock_define(clock: Option<u64>, args: [str]) -> ClockDeskAction fails { Usage } {
     if args.len() < 2 { fail problem(PRODUCTION_CLOCK_USAGE) }
     let what = args[0].clone()
-    if !(["up", "down", "day", "media"].any { w => w == what }) { fail problem(PRODUCTION_CLOCK_USAGE) }
+    if !(["up", "down", "day", "media", "until", "since", "replay", "rec"].any { w => w == what }) { fail problem(PRODUCTION_CLOCK_USAGE) }
     let from: Option<i64> = .None
     let to: Option<i64> = .None
     let overrun = false
     let utc: Option<i32> = .None
     let input: Option<freemix.protocol.WireInputId> = .None
     let format: Option<freemix.protocol.ClockDeskFormat> = .None
+    let zone: Option<str> = .None
+    let at: Option<freemix.protocol.ClockDeskWall> = .None
+    let deck: Option<u8> = .None
+    let left = false
+    let recorder = ""
     let timer = what == "up" || what == "down"
+    let target = what == "until" || what == "since"
     for word in args[2..] {
         let cut = word.split("=")
         let value = if cut.len() == 2 { cut[1].clone() } else { "" }
         match cut[0] {
             "from" if timer && from.is_none() => from = .Some(clock_time(value)?),
             "to" if what == "up" && to.is_none() => to = .Some(clock_time(value)?),
-            "overrun" if timer && !overrun && cut.len() == 1 => overrun = true,
-            "utc" if what == "day" && utc.is_none() => utc = .Some(clock_offset(value)?),
+            "overrun" if (timer || what == "until") && !overrun && cut.len() == 1 => overrun = true,
+            "zone" if (what == "day" && utc.is_none() || target) && zone.is_none() => {
+                if !freemix.protocol.clock_zone_fits(value) { fail problem("zone must be such as Europe/Madrid, UTC or UTC+05:30") }
+                zone = .Some(value)
+            },
+            "at" if target && at.is_none() => {
+                at = freemix.protocol.ClockDeskWall.from_text(value)
+                if at.is_none() { fail problem("at must be such as 20:00 or 2027-03-28T20:00") }
+            },
+            "deck" if what == "replay" && deck.is_none() => deck = match value {
+                "a" => .Some(1u8), "b" => .Some(2u8), _ => fail problem("deck must be a or b"),
+            },
+            "left" if what == "replay" && !left && cut.len() == 1 => left = true,
+            "recorder" if what == "rec" && recorder.is_empty() => {
+                if !(["1", "2", "iso"].any { w => w == value }) { fail problem("recorder must be 1, 2 or iso") }
+                recorder = value
+            },
+            "utc" if what == "day" && utc.is_none() && zone.is_none() => utc = .Some(clock_offset(value)?),
             "input" if what == "media" && input.is_none() => input = .Some(input_id(value)?),
             "format" if format.is_none() => {
                 format = freemix.protocol.ClockDeskFormat.from_token(value)
@@ -100,16 +126,23 @@ priv fn clock_define(clock: Option<u64>, args: [str]) -> ClockDeskAction fails {
             _ => fail problem(PRODUCTION_CLOCK_OPTION_USAGE),
         }
     }
+    if target && at.is_none() { fail problem("say when, such as at=20:00") }
     let kind: freemix.protocol.ClockDeskKind = match what {
+        "day" if zone.is_some() => .ZoneTime { zone: zone ?? "UTC" },
+        "until" | "since" => .ZoneTarget {
+            zone: zone ?? "UTC", at: at ?? freemix.protocol.ClockDeskWall { hour: 0, minute: 0 }, up: what == "since", overrun,
+        },
+        "replay" => .ReplayDeck { deck, remaining: left },
+        "rec" => match recorder { "iso" => .IsoTake, "2" => .Recorder { slot: 2 }, _ => .Recorder { slot: 1 } },
         "up" => .CountUp { preset_ms: from ?? 0, limit_ms: to, overrun },
         "down" => .CountDown { preset_ms: from ?? 0, overrun },
         "day" => .TimeOfDay { utc_offset_minutes: utc ?? 0 },
         _ => .MediaRemaining { input },
     }
     let shape = format ?? freemix.protocol.ClockDeskFormat.HoursMinutesSeconds
-    let whole = freemix.protocol.ClockDeskDefinition { clock: clock ?? 1, name: args[1].clone(), kind, format: shape }
+    let whole = freemix.protocol.ClockDeskDefinition { clock: clock ?? 1, name: args[1].clone(), kind: kind.clone(), format: shape }
     if (try whole.validate()).is_err() { fail problem("the clock's name, times or format do not fit; ${PRODUCTION_CLOCK_OPTION_USAGE}") }
-    .Define { clock, name: args[1].clone(), kind, format: shape }
+    .Define { clock, name: args[1].clone(), kind: kind.clone(), format: shape }
 }
 
 /// Parses a console or CLI command including its first word, `clock`.
@@ -118,6 +151,12 @@ pub fn parse_production_clock(words: [str]) -> ClockDeskAction fails { Usage } {
     if n < 2 || words[0] != "clock" { fail problem(PRODUCTION_CLOCK_USAGE) }
     match words[1] {
         "list" if n == 2 => .List,
+        "zones" if n == 2 => .Zones,
+        "refresh" if n > 2 => {
+            let zones = words[2..].to_vec()
+            if (try freemix.protocol.ClockDeskCommand.RefreshZones { zones: zones.clone() }.validate()).is_err() { fail problem(PRODUCTION_CLOCK_USAGE) }
+            .RefreshZones { zones }
+        },
         "start" if n == 3 => .Operate { clock: positive(words[2], "clock ID")?, operation: .Start },
         "pause" if n == 3 => .Operate { clock: positive(words[2], "clock ID")?, operation: .Pause },
         "reset" if n == 3 => .Operate { clock: positive(words[2], "clock ID")?, operation: .Reset },
@@ -137,9 +176,24 @@ pub fn production_clocks_text(rows: [freemix.protocol.ClockDeskRow]) -> str {
         let d = row.definition.clone()
         let kind = match d.kind {
             .CountUp { .. } => "up", .CountDown { .. } => "down", .TimeOfDay { .. } => "day", .MediaRemaining { .. } => "media",
+            .ZoneTime { .. } => "day", .ZoneTarget { up, .. } => if up { "since" } else { "until" }, .ReplayDeck { .. } => "replay",
+            .Recorder { .. } | .IsoTake => "rec",
+        }
+        let place = match d.kind {
+            .ZoneTime { zone } => " ${zone}", .ZoneTarget { zone, at, .. } => " ${at.text()} ${zone}",
+            .Recorder { slot } => " ${slot}", .IsoTake => " iso", _ => "",
         }
         let past = if row.expired && !(row.state is .Expired) { ", past its end" } else { "" }
-        out.push("clock ${d.clock} ${d.name} [${kind}] ${row.text} ${row.state.token()}${past}\n")
+        out.push("clock ${d.clock} ${d.name} [${kind}${place}] ${row.text} ${row.state.token()}${past}\n")
+    }
+    out
+}
+
+/// One line for each zone whose rules changed since the show saved them.
+pub fn clock_zone_changes_text(changes: [freemix.protocol.ClockZoneChange]) -> str {
+    let out = ""
+    for row in changes {
+        out.push("zone ${row.zone} has new rules: ${row.clocks} clocks and ${row.starts} playlist starts use the old ones; `clock refresh ${row.zone}` saves the new ones\n")
     }
     out
 }

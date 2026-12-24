@@ -1,0 +1,212 @@
+namespace freemix.network
+
+// Many published sources in one hub. All but the last test run over the
+// in-memory cables of `omt_peer_tests`. The last one uses real sockets on
+// 127.0.0.1; both ends of it are ours.
+
+priv fn publish_picture(shade: u8, pts_ns: i64) -> freemix.types.RawVideo {
+    freemix.types.RawVideo {
+        data: Vec.filled(4 * 2 * 4, shade)
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: 4, height: 2 }, rate: freemix.types.FrameRate { num: 60_000, den: 1_001 },
+            pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED,
+        }
+        pts_ns, duration_ns: 0,
+    }
+}
+
+priv fn publish_sound(i: u64) -> Vec<f32> { if i == 1 { [0.5] } else { [0.25, i.to_f32()] } }
+
+priv fn publish_step(mut ours: OmtHub, mut theirs: OmtHub, mut now: u64, turns: u64) needs { OmtLink } {
+    for _ in 0..turns {
+        theirs.pump(now)
+        ours.pump(now)
+        now += 1
+    }
+}
+
+test "omt publish: sources are found one by one and carry their own picture and sound" {
+    provide { SimulatedLink } {
+        let server = std.sys.SocketAddr.from_ip(sim_ip(3), OMT_DISCOVERY_PORT)
+        let door = OmtLink.listen(server)?
+        let ours = OmtHub.new()
+        ours.discover(server)?
+        let names = ["studio (Program)", "studio (Input 3)", "studio (Guest 2 Return)", "studio (Bus A)"]
+        for i in 0..4 { let _ = ours.send(i, names[i], sim_outlet(6_430 + i.to_u16()), true)? }
+        for now in 0..4 { ours.pump(now) }
+        let .Some(listing) = OmtLink.accept(door)? else { assert false; return }
+        let .Data { bytes } = OmtLink.recv(listing.id, 99_999)? else { assert false; return }
+        let told: Vec<(str, u16)> = []
+        let inbox = bytes.view_of()
+        while inbox.len() > 16 {
+            let size = 16 + omt_read_u32_le(inbox, 12).to_u64()
+            if omt_frame_text(inbox[0..size]) is .Some(xml) && OmtAddress.from_xml(xml) is .Some(a) { told.push((a.name.clone(), a.port)) }
+            inbox = inbox[size..]
+        }
+        assert told == [(names[0].clone(), 6_430u16), (names[1].clone(), 6_431), (names[2].clone(), 6_432), (names[3].clone(), 6_433)]
+
+        let theirs = OmtHub.new()
+        for i in 0..4 { theirs.receive(i, OmtApproval { ip: sim_ip(2), port: .Some(told[i].1) }, OmtIntakeConfig {})? }
+        let now: u64 = 4
+        publish_step(mut ours, mut theirs, mut now, 6)
+        for i in 0..4 {
+            // One instant on the common clock. The input's sound is mono, the bus has no picture.
+            if i != 3 { ours.show(i, publish_picture(10 + i.to_u8(), 2_000_000_000))? }
+            ours.play(i, publish_sound(i), if i == 1 { 1 } else { 2 }, 2_000_000_000)?
+        }
+        publish_step(mut ours, mut theirs, mut now, 4)
+        for i in 0..4 {
+            let picture = theirs.picture(i)
+            if i == 3 { assert picture is .None } else {
+                let .Some(p) = picture else { assert false; return }
+                assert p.data == Vec.filled(32, 10 + i.to_u8()) && p.pts_ns == 2_000_000_000
+                assert p.format.rate == freemix.types.FrameRate { num: 60_000, den: 1_001 }
+            }
+            let .Some(s) = theirs.sound(i) else { assert false; return }
+            assert s.pts_ns == 2_000_000_000 && s.sample_rate == 48_000 && s.channels == (if i == 1 { 1u64 } else { 2u64 })
+            assert s.samples == publish_sound(i)
+        }
+        // A retired source is taken off the list; the others stay.
+        ours.retire(1)
+        publish_step(mut ours, mut theirs, mut now, 3)
+        let .Data { bytes: gone } = OmtLink.recv(listing.id, 9_999)? else { assert false; return }
+        assert omt_frame_text(gone.view_of()) is .Some(xml) && OmtAddress.from_xml(xml) is .Some(a) && a.removed && a.name == names[1]
+        assert ours.output_status(1) is .None && ours.output_status(2) is .Some(st) && st.peers == 1
+        assert theirs.input_status(1) is .Some(lost) && lost.link.phase != .Connected
+        ours.close()
+        theirs.close()
+    }
+}
+
+test "omt publish: a replaced guest leaves no frame and no receiver behind" {
+    provide { SimulatedLink } {
+        let ours = OmtHub.new()
+        let theirs = OmtHub.new()
+        let _ = ours.send(7, "studio (Guest 7 Return)", sim_outlet(6_440), false)?
+        theirs.receive(7, OmtApproval { ip: sim_ip(2), port: .Some(6_440) }, OmtIntakeConfig {})?
+        let now: u64 = 0
+        publish_step(mut ours, mut theirs, mut now, 6)
+        ours.show(7, publish_picture(1, 0))?
+        ours.play(7, [0.5, 0.5], 2, 0)?
+        assert ours.output_status(7) is .Some(st) && st.held_bytes > 0
+        // Another choice for the same guest: the queue goes, the receiver stays.
+        ours.renew(7, false)
+        assert ours.output_status(7) is .Some(st) && st.held_bytes == 0 && st.peers == 1 && st.dropped == 2
+        publish_step(mut ours, mut theirs, mut now, 4)
+        assert theirs.picture(7) is .None && theirs.sound(7) is .None
+        ours.show(7, publish_picture(2, 0))?
+        publish_step(mut ours, mut theirs, mut now, 4)
+        assert theirs.picture(7) is .Some(p) && p.data[0] == 2
+
+        // Another connection: what waits is lost with the receiver.
+        ours.show(7, publish_picture(3, 0))?
+        let .Some(before) = theirs.input_status(7) else { assert false; return }
+        ours.renew(7, true)
+        assert ours.output_status(7) is .Some(st) && st.peers == 0 && st.held_bytes == 0 && st.open
+        assert ours.wanted(7) == (false, false)
+        for _ in 0..80 {
+            publish_step(mut ours, mut theirs, mut now, 1)
+            now += 100
+        }
+        assert theirs.input_status(7) is .Some(after) && after.link.generation > before.link.generation && after.link.phase == .Connected
+        assert theirs.picture(7) is .None
+        ours.show(7, publish_picture(4, 0))?
+        publish_step(mut ours, mut theirs, mut now, 4)
+        assert theirs.picture(7) is .Some(p) && p.data[0] == 4
+        ours.close()
+        theirs.close()
+        assert SimWire.open_ends() == 0
+    }
+}
+
+test "omt publish: receivers of one source share one encoded frame and slow ones drop the oldest" {
+    provide { SimulatedLink } {
+        let ours = OmtHub.new()
+        let _ = ours.send(3, "studio (Input 3)", sim_outlet(6_441), false)?
+        let peers: Vec<u64> = []
+        for _ in 0..5 {
+            let id = sim_raw(6_441)?
+            sim_say(id, OMT_SUBSCRIBE_VIDEO)?
+            peers.push(id)
+        }
+        // Nobody reads from here on, and nothing more fits.
+        for now in 0..4 { ours.pump(now) }
+        SimWire.tune(1 << 20, 1)
+        ours.show(3, publish_picture(1, 0))?
+        let .Some(one) = ours.output_status(3) else { assert false; return }
+        assert one.peers == 5 && one.held_bytes == 16 + 32 + 32
+        for n in 2..40 {
+            ours.show(3, publish_picture(n.to_u8(), 0))?
+            ours.pump(n)
+        }
+        let .Some(late) = ours.output_status(3) else { assert false; return }
+        // At most a started frame and the newest one, however many receivers wait.
+        assert late.peers == 5 && late.held_bytes <= one.held_bytes * 2 && late.dropped >= 5 * 36
+        ours.close()
+    }
+}
+
+test "omt publish: sources and receivers of the whole hub are capped" {
+    provide { SimulatedLink } {
+        let ours = OmtHub.new()
+        for n in 0..OMT_HUB_MAX_OUTPUTS { let _ = ours.send(n, "studio (S ${n})", sim_outlet(6_500 + n.to_u16()), false)? }
+        assert (try ours.send(99, "studio (Extra)", sim_outlet(6_600), false)) is .Err(.Config)
+        // Nine sources with eight receivers each would be 72.
+        for n in 0..9 { for _ in 0..8 { let _ = sim_raw(6_500 + n.to_u16())? } }
+        for now in 0..6 { ours.pump(now) }
+        let held: u64 = 0
+        let refused: u64 = 0
+        for n in 0..9 { if ours.output_status(n) is .Some(st) { held += st.peers; refused += st.refused } }
+        assert held == OMT_HUB_MAX_RECEIVERS && refused == 8
+        // Room that is given back can be taken again.
+        assert ours.output_status(8) is .Some(full) && full.peers == 4
+        ours.renew(0, true)
+        let _ = sim_raw(6_508)?
+        for now in 6..9 { ours.pump(now) }
+        assert ours.output_status(8) is .Some(st) && st.peers == 5
+        ours.close()
+    }
+}
+
+test "omt publish: real loopback sockets carry an input, a guest and a bus apart" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, OmtPeerName.Unknown } { provide { OmtLink.Tcp } {
+        let home: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]))
+        let info = OmtSenderInfo { product_name: "FreeMix", manufacturer: "FreeMix", version: "1" }
+        let ours = OmtHub.new()
+        let theirs = OmtHub.new()
+        let names = ["studio (Input 1)", "studio (Guest 2 Return)", "studio (Bus A)"]
+        for i in 0..3 {
+            // Port zero lets the system choose, so runs never collide.
+            let port = ours.send(i, names[i], OmtOutletConfig { listen: std.sys.SocketAddr.from_ip(home, 0), info: info.clone() }, true)?
+            assert port != 0
+            theirs.receive(i, OmtApproval { ip: home, port: .Some(port) }, OmtIntakeConfig {})?
+        }
+        ours.deepen(1)
+        let now: u64 = 0
+        for _ in 0..2_000 {
+            publish_step(mut ours, mut theirs, mut now, 1)
+            if ours.wanted(0) == (true, true) && ours.wanted(1) == (true, true) && ours.wanted(2) == (true, true) { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert ours.wanted(0) == (true, true) && ours.wanted(1) == (true, true) && ours.wanted(2) == (true, true)
+        for i in 0..2 { ours.show(i, publish_picture(200 + i.to_u8(), 3_000_000_000))? }
+        ours.play(2, [0.5, -0.5], 2, 3_000_000_000)?
+        let first: Option<freemix.types.RawVideo> = .None
+        let second: Option<freemix.types.RawVideo> = .None
+        let sound: Option<freemix.types.RawAudio> = .None
+        for _ in 0..2_000 {
+            publish_step(mut ours, mut theirs, mut now, 1)
+            if theirs.picture(0) is .Some(p) { first = .Some(p.clone()) }
+            if theirs.picture(1) is .Some(p) { second = .Some(p.clone()) }
+            if theirs.sound(2) is .Some(s) { sound = .Some(s.clone()) }
+            if first.is_some() && second.is_some() && sound.is_some() { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert first is .Some(p) && p.data == Vec.filled(32, 200u8) && p.pts_ns == 3_000_000_000
+        // This one went as PA16.
+        assert second is .Some(q) && q.data == Vec.filled(32, 201u8)
+        assert sound is .Some(s) && s.samples == [0.5f32, -0.5] && s.pts_ns == 3_000_000_000
+        ours.close()
+        theirs.close()
+    } }
+}

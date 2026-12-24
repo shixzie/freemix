@@ -34,7 +34,7 @@ priv fn stream_sample(d: DestinationStatus) -> freemix.protocol.StreamStatusSamp
         dropped_pairs: d.dropped, reconnects: d.reconnects,
         uptime_ms: if connected { d.elapsed_ms } else { 0 },
         bitrate_kbps: if connected { d.bitrate_kbps } else { 0 },
-        failure: d.failure, local: d.local,
+        failure: d.failure, local: d.local, srt: d.srt,
     }
 }
 

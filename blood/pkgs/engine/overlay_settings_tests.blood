@@ -45,9 +45,14 @@ test "overlay settings: edits of all eight channels come back with every channel
         ovl_do(mut show, .QueueOverlay { channel: n, source: input2() })
     }
     ovl_do(mut show, .Tick)
-    // Going on air and queueing are not settings.
+    // Going on air is no setting. What waits is saved beside them.
     let rows = saved_overlay_channels(show)
-    assert rows == idle
+    let settings = rows.clone()
+    for row in mut settings {
+        assert row.queue == [freemix.model.SavedOverlayQueueEntry { input: input2() }]
+        row.queue = []
+    }
+    assert settings == idle
     let text = std.json.encode(rows)
     let read = std.json.decode<Vec<freemix.model.OverlayChannelSettings>>(text)?
     let loaded = ovl_load(show, read)?
@@ -63,7 +68,7 @@ test "overlay settings: edits of all eight channels come back with every channel
     }
     show.switcher.overlays = move loaded
     assert freemix.switcher.invariant_violations(show.switcher).is_empty()
-    assert saved_overlay_channels(show) == rows
+    assert saved_overlay_channels(show) == settings
 }
 
 test "overlay settings: every transition, position and border keeps its meaning" {

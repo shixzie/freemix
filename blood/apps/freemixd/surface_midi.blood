@@ -273,6 +273,23 @@ pub layer SurfaceMidi.Live: SurfaceMidi needs { MidiSystem, std.sys.Clock } {
         }
     }
 
+    fn watch() -> bool {
+        state.with { mut d =>
+            if d.open || !MidiSystem.open() { return false }
+            d = MidiDriver { open: true, last: d.last }
+            true
+        }
+    }
+
+    fn names() -> Vec<str> {
+        state.with { d =>
+            let out: Vec<str> = []
+            if !d.open { return out }
+            for row in MidiSystem.endpoints() { if !row.name.is_empty() && !out.contains(row.name) { out.push(row.name.clone()) } }
+            out
+        }
+    }
+
     fn connection(slot: u64) -> Option<u64> {
         let now = std.sys.Clock.now()
         state.with { mut d =>

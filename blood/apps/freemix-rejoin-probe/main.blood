@@ -1,0 +1,91 @@
+namespace freemix_rejoin_probe
+
+// What `freemix-studio --project` does without a window: it finds or starts the
+// daemon, asks on the terminal, supervises and stops. All of that is Studio's
+// own code; only the session between readiness and closing is this program's,
+// and it just waits for a line. The keys go to a 0600 file, for the script that
+// plays the clients. Studio itself never writes them anywhere.
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("usage: freemix-rejoin-probe PROJECT FREEMIXD KEY-FILE [daemon grants]")
+        return 2u8
+    }
+    let grants = freemix.studio.StudioDaemonGrants {}
+    let options = args[3..].to_vec()
+    let at = 0u64
+    while at < options.len() {
+        let next = grants.take(options, at) catch {
+            fault => {
+                std.sys.Stdio.eprintln(fault.message)
+                return 2u8
+            }
+        }
+        let .Some(after) = next else { return 2u8 }
+        at = after
+    }
+    provide { std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { freemix.process.Processes.Posix, freemix_studio_main.DaemonDoor.Live(std.sys.Env.var("HOME") ?? "") } {
+            let opened = provide { freemix_studio_main.RejoinChoice.Terminal } {
+                try freemix_studio_main.open_launch(args[0], .Some(args[1].clone()), grants)
+            }
+            match move opened {
+                .Ok(.Some(plan)) => probe_run(plan, args[2]),
+                .Ok(.None) => {
+                    std.sys.Stdio.eprintln("QUIT")
+                    3u8
+                }
+                .Err(fault) => {
+                    std.sys.Stdio.eprintln(fault.message)
+                    2u8
+                }
+            }
+        }
+    }
+}
+
+priv fn probe_run(plan: freemix_studio_main.LaunchPlan, file: str) -> u8
+    needs { freemix_studio_main.DaemonDoor, freemix.process.Processes, std.sys.Host, std.tasks.Tasks } {
+    let stop = std.sync.Channel.new<bool>(1)
+    let reports = std.sync.Channel.new<freemix_studio_main.LaunchReport>(4)
+    let code = scope {
+        let child = fork {
+            let outcome = freemix_studio_main.supervise_launch(plan, stop, reports)
+            // The main thread may be waiting for a line, as Studio's prompt does.
+            if !stop.is_closed() {
+                std.sys.Stdio.eprintln("ENDED")
+                std.sys.Process.exit(1)
+            }
+            outcome
+        }
+        let first = reports.recv() catch { _ => freemix_studio_main.LaunchReport.Failed("supervision ended") }
+        let result = 1u8
+        if first is .Ready && probe_keys(plan, file) {
+            std.sys.Stdio.eprintln("READY joined=${plan.is_joined()} http=${plan.http_port} control=${plan.control_port}")
+            let _ = freemix_studio_main.studio_read_stdin_line()
+            result = 0u8
+        }
+        stop.close()
+        match std.tasks.Task.join(move child) {
+            .Ok(outcome) => {
+                std.sys.Stdio.eprintln("CLOSED clean=${outcome.is_clean()}")
+                outcome.exit_code(result)
+            }
+            .Err(_) => 1u8,
+        }
+    }
+    std.sync.Channel.release(move stop)
+    std.sync.Channel.release(move reports)
+    code
+}
+
+priv fn probe_keys(plan: freemix_studio_main.LaunchPlan, file: str) -> bool needs { std.sys.Fs } {
+    let (operator, viewer, admin) = plan.credentials()
+    let .Ok(staged) = (try std.sys.AtomicFile.create(file, 0o600)) else { return false }
+    if (try std.sys.AtomicFile.write_all(staged, std.bytes.of_str("${operator}\n${viewer}\n${admin}\n"))).is_err() {
+        std.sys.AtomicFile.abort(move staged)
+        return false
+    }
+    (try std.sys.AtomicFile.commit_durable(move staged, .Stable)).is_ok()
+}

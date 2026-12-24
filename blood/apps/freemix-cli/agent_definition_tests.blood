@@ -295,6 +295,29 @@ test "agent definition: trigger rules keep their guards and every event" {
     assert adt_read("triggers.list", "{}", adt_rules([])) == "error bad_answer"
 }
 
+test "guest triggers: the agent writes and reads calls, speakers and places" {
+    let head = "'input':'2','generation':'4','fingerprint':'9','rule':'1','shortcut':'3','enabled':true"
+    let cases: Vec<(str, freemix.protocol.TriggerEditEvent, Option<freemix.protocol.TriggerEditPlace>)> = [
+        ("'event':'call_connected'", .CallConnected, .None), ("'event':'call_disconnected','place':'program'", .CallDisconnected, .Some(.Program)),
+        ("'event':'speaker_started','place':'mix','placeNumber':2", .SpeakerStarted, .Some(.Mix { mix: 2 })),
+        ("'event':'speaker_stopped','place':'output','placeNumber':4", .SpeakerStopped, .Some(.Output { output: 4 })),
+        ("'event':'entered','place':'program'", .Entered { place: .Program }, .None),
+        ("'event':'left','place':'output','placeNumber':1", .Left { place: .Output { output: 1 } }, .None),
+    ]
+    for (text, event, place) in cases {
+        let .Some(.TriggerEdit { operation }) = adt_change("triggers.replace", "{${head},${text}}") else { assert false; return }
+        let .Replace { rule } = operation.operation else { assert false; return }
+        assert rule == (freemix.protocol.TriggerEditRule { rule: 1, event: event.clone(), shortcut: 3, while_in: place })
+        let sheet = adt_read("triggers.get", "{'input':'2'}", adt_rules([rule.clone()]))
+        for word in text.replace("'", "\"").split(",") { assert sheet.contains(word) }
+    }
+    for text in ["'event':'entered'", "'event':'left','placeNumber':2", "'event':'entered','place':'mix'", "'event':'entered','place':'mix','placeNumber':1",
+        "'event':'entered','place':'output','placeNumber':5", "'event':'call_connected','place':'program','placeNumber':2",
+        "'event':'transition_out','place':'program'", "'event':'speaker_started','place':'preview'"] {
+        assert adt_refusal("triggers.add", "{${head},${text}}") == "invalid_argument"
+    }
+}
+
 priv fn adt_design(reply: freemix.protocol.TitleDesignReply) -> freemix.protocol.ServerMessage {
     .TitleDesign(freemix.protocol.TitleDesignMessage { request_id: "q", server: adt_server(), input: freemix.protocol.WireInputId { value: 3 },
         revision: 7, reply: reply.clone() })

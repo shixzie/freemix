@@ -9,6 +9,7 @@ priv fn private_launch_files(options: DaemonRuntimeOptions) -> Vec<str> {
         options.plugins.file.clone(), options.surface_file.clone(), options.social_file.clone(), options.publishers.file.clone()] {
         if path is .Some(file) { paths.push(file.clone()) }
     }
+    for secret in options.network_secrets { paths.push(secret.path.clone()) }
     paths
 }
 

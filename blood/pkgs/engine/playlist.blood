@@ -7,6 +7,7 @@ priv struct PlaylistCursor {
     state: freemix.model.PlaylistRunState
     next_take: u64
     cue: Option<u64> = .None
+    joined: Option<freemix.model.PlaylistJoin> = .None
 }
 
 priv fn enabled_index(p: freemix.model.Playlist, id: u64) -> Result<u64, freemix.command.Rejection> {
@@ -93,7 +94,10 @@ priv fn playlist_elapsed(mut at: PlaylistCursor, p: freemix.model.Playlist, fram
         let end = if row.follow_media {
             if ended != .Some(take) { break }
             frame
-        } else { started_frame.saturating_add(duration) }
+        } else {
+            let gone = if at.joined is .Some(j) && j.take == take { j.frames } else { 0u64 }
+            started_frame.saturating_add(duration.saturating_sub(gone))
+        }
         if end > frame { break }
         at.cue = .None
         if p.loop_mode == .One {
@@ -147,7 +151,7 @@ priv fn step_playlist(p: freemix.model.Playlist, operation: PlaylistOperation, f
     if frame < p.observed_frame || frame > freemix.model.MAX_PLAYLIST_FRAME {
         return .Err(reject_invalid("frame", "playlist_frame", "playlist time is outside the show timeline"))
     }
-    let at = PlaylistCursor { state: p.state, next_take: p.next_take }
+    let at = PlaylistCursor { state: p.state, next_take: p.next_take, joined: p.joined }
     match operation {
         .Start | .Schedule { .. } => {
             if !(at.state is .Stopped | .Finished { .. }) {
@@ -165,6 +169,9 @@ priv fn step_playlist(p: freemix.model.Playlist, operation: PlaylistOperation, f
             playlist_elapsed(mut at, p, frame, .None)?
         }
         .Stop => at.state = .Stopped,
+        // Nothing but the row changes: see `mark_timed_start`.
+        .TimedWait { .. } => (),
+        .TimedStart { start, late_frames, .. } => join_playlist(mut at, p, start, frame, late_frames)?,
         .Advance => {
             if !(p.due_frame() is .Some(due) && frame >= due) {
                 return .Err(reject_conflict("frame", "not_due", "no playlist boundary is due"))
@@ -250,12 +257,14 @@ priv fn playlist_movie(show: ShowState, at: PlaylistCursor) -> Result<Option<(u6
     let slot = show.media[index].clone()
     if at.cue.is_some() {
         let start = slot.playback.trim_in
+        let into = if at.joined is .Some(j) && at.state is .Playing { take, .. } && j.take == take { joined_movie_frames(slot.playback, j.frames) } else { 0u64 }
         if show.inputs[row].playback is .Some(settings) {
             if slot.provider_clock && media_reload_required(slot, settings) {
                 return .Err(reject_conflict("input", "movie_reloading", "wait for the movie decoder to apply its settings"))
             }
             start = std.num.max(start, settings.start_frame)
         }
+        if into > 0 { start = joined_movie_place(slot.playback, start.saturating_add(into)) }
         slot.playback.pending_events.clear()
         if (try slot.playback.seek(freemix.playback.FrameIndex.new(start))).is_err() {
             return .Err(reject_conflict("input", "movie_not_ready", "the movie start frame is not yet available"))
@@ -273,6 +282,7 @@ priv fn apply_playlist_control(mut show: ShowState, operation: PlaylistOperation
     let movie = playlist_movie(show, at)?
     if at.cue is .Some(i) {
         let row = show.playlist.entries[i]
+        if operation is .TimedStart { start, .. } && timed_cut(show, start) { row.transition = freemix.model.PlaylistTransition {} }
         let before = show.switcher.clone()
         let staged: Vec<EngineEvent> = []
         if playlist_take(mut show, row, mut staged) is .Err(reason) {
@@ -281,7 +291,7 @@ priv fn apply_playlist_control(mut show: ShowState, operation: PlaylistOperation
             show.switcher = move before
             return .Err(reason.clone())
         }
-        if (operation is .Advance | .MediaEnded { .. }) && show.switcher.stinger_on_next_tick {
+        if (operation is .Advance | .MediaEnded { .. } | .TimedStart { .. }) && show.switcher.stinger_on_next_tick {
             for event in freemix.switcher.present_pending_stingers(mut show.switcher) { staged.push(.Switcher(event)) }
         }
         for event in move staged { events.push(move event) }
@@ -295,7 +305,10 @@ priv fn apply_playlist_control(mut show: ShowState, operation: PlaylistOperation
         show.playlist_end = .None
         show.playlist.movie = .None
     }
+    mark_timed_start(mut show, operation)
     show.playlist.state = at.state
+    let current = match at.state { .Playing { take, .. } | .Paused { take, .. } => take, _ => 0u64 }
+    show.playlist.joined = if at.joined is .Some(j) && j.take == current { at.joined } else { .None }
     show.playlist.next_take = at.next_take
     show.playlist.observed_frame = frame
     show.playlist.movie = show.playlist_movie_position()
@@ -316,7 +329,9 @@ pub fn observe_playlist_media(mut show: ShowState, input: freemix.types.InputId,
     }
 }
 
-pub fn playlist_due(show: ShowState, frame: u64) -> Option<PlaylistOperation> {
+/// With `timed` false a refused timed start does not hold up the item on air.
+pub fn playlist_due(show: ShowState, frame: u64, timed: bool = true) -> Option<PlaylistOperation> {
+    if timed && timed_start_due(show, frame) is .Some(operation) { return .Some(operation) }
     if show.playlist.due_frame() is .Some(due) && frame >= due { return .Some(.Advance) }
     if show.playlist.state is .Playing { take, .. } && show.playlist_end == .Some(take) {
         return .Some(.MediaEnded { take })

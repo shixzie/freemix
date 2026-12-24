@@ -1,0 +1,313 @@
+namespace freemix.social
+
+// Decoded pictures in memory, named by their content. Nothing is fetched
+// because a stranger wrote a message: a picture is asked for when somebody
+// looks at the message or puts it on air, so a flood costs nothing by itself.
+// It is a plain value with no I/O; a host guards it and runs the jobs.
+
+@derive(Copy, Eq, Show)
+pub struct PictureLimits {
+    pub max_bytes: u64 = 134_217_728
+    pub max_pictures: u64 = 512
+    /// Addresses remembered, with how each went.
+    pub max_entries: u64 = 1_024
+    pub max_waiting: u64 = 64
+    /// New reads in one minute, for one author and for everybody.
+    pub per_author: u64 = 10
+    pub per_minute: u64 = 120
+    /// How long a failure is believed; it doubles up to `max_retry_ms`.
+    pub retry_ms: u64 = 30_000
+    pub max_retry_ms: u64 = 900_000
+}
+
+priv const PICTURE_WINDOW_MS: u64 = 60_000
+
+/// Straight-alpha RGBA8, tightly packed.
+@derive(Eq)
+pub struct Picture {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub enum PictureState { Pending, Ready, Failed, Blocked }
+
+pub fn PictureState.token(state: PictureState) -> str {
+    match state { .Pending => "pending", .Ready => "ready", .Failed => "failed", .Blocked => "blocked" }
+}
+
+/// What a message's picture is right now. `key` is set only when it is ready.
+@derive(Eq, Show)
+pub struct PictureStatus {
+    pub state: PictureState
+    pub key: str = ""
+}
+
+/// One read to run. `hosts` also bounds its redirects.
+pub struct PictureJob {
+    pub id: str
+    /// The operator's name for the source.
+    pub account: str
+    pub source: PictureSource
+    pub hosts: Vec<str>
+}
+
+/// Who asks for a picture, and what their source allows.
+pub struct PictureAsk {
+    pub account: str
+    pub author: str
+    pub hosts: Vec<str>
+    /// For a message on air: goes first and is not held back by the limits.
+    pub urgent: bool = false
+}
+
+priv enum PictureStep { Waiting, Reading, Done, Bad }
+
+priv struct PictureEntry {
+    job: PictureJob
+    step: PictureStep
+    key: str = ""
+    blocked: bool = false
+    failures: u32 = 0
+    retry_ms: u64 = 0
+    used: u64
+}
+
+priv struct StoredPicture { picture: Picture, used: u64 }
+
+priv struct PictureWindow { start_ms: u64 = 0, count: u64 = 0 }
+
+pub struct PictureCache {
+    priv limits: PictureLimits
+    priv entries: Map<str, PictureEntry> = Map.new()
+    priv waiting: Vec<str> = []
+    priv pictures: Map<str, StoredPicture> = Map.new()
+    priv bytes: u64 = 0
+    priv pinned: Vec<str> = []
+    priv authors: Map<str, PictureWindow> = Map.new()
+    priv total: PictureWindow = PictureWindow {}
+    /// Counts uses, to find the least recent.
+    priv turn: u64 = 0
+}
+
+pub fn PictureCache.new(limits: PictureLimits) -> PictureCache { PictureCache { limits } }
+
+pub fn PictureCache.bytes(c: PictureCache) -> u64 { c.bytes }
+pub fn PictureCache.picture_count(c: PictureCache) -> u64 { c.pictures.len() }
+pub fn PictureCache.entry_count(c: PictureCache) -> u64 { c.entries.len() }
+pub fn PictureCache.waiting_count(c: PictureCache) -> u64 { c.waiting.len() }
+pub fn PictureCache.picture(c: PictureCache, key: str) -> Option<Picture> {
+    let .Some(found) = c.pictures.get_view(key) else { return .None }
+    .Some(found.picture.clone())
+}
+
+priv fn picture_id(account: str, source: PictureSource) -> str {
+    match source {
+        .Url(url) => "${account}\nurl\n${url}"
+        .TwitchUser(user) => "${account}\nuser\n${user}"
+    }
+}
+
+/// The size is part of the name, so equal bytes of another shape differ.
+pub fn picture_key(picture: Picture) -> str {
+    let head = std.bytes.of_str("freemix-picture\n${picture.width}x${picture.height}\n")
+    let inner = std.crypto.sha256(picture.rgba.view_of())
+    head.push_bytes(inner)
+    std.enc.hex_32(std.crypto.sha256(head.view_of()))
+}
+
+priv fn window_open(w: PictureWindow, now_ms: u64) -> bool { w.count > 0 && now_ms < w.start_ms.saturating_add(PICTURE_WINDOW_MS) }
+
+priv fn window_count(mut w: PictureWindow, now_ms: u64) {
+    if !window_open(w, now_ms) { w = PictureWindow { start_ms: now_ms } }
+    w.count += 1
+}
+
+/// Takes one read off the author's and everybody's allowance.
+priv fn allow_read(mut c: PictureCache, ask: PictureAsk, now_ms: u64) -> bool {
+    if ask.urgent { return true }
+    if window_open(c.total, now_ms) && c.total.count >= c.limits.per_minute { return false }
+    let name = "${ask.account}\n${ask.author}"
+    let own = c.authors.lookup(name) ?? PictureWindow {}
+    if window_open(own, now_ms) && own.count >= c.limits.per_author { return false }
+    window_count(mut own, now_ms)
+    window_count(mut c.total, now_ms)
+    // Every open window took from the total, so few are ever kept.
+    if c.authors.len() >= c.limits.per_minute {
+        let over: Vec<str> = []
+        for key in c.authors.keys_view() {
+            if c.authors.get_view(key) is .Some(w) && !window_open(w, now_ms) { over.push(key.clone()) }
+        }
+        for key in over { let _ = c.authors.remove(key) }
+    }
+    c.authors.insert(name, own)
+    true
+}
+
+/// Makes room for one more address by forgetting the least recently wanted
+/// one that is not being read.
+priv fn entry_room(mut c: PictureCache) -> bool {
+    if c.entries.len() < c.limits.max_entries { return true }
+    let oldest: Option<(u64, str)> = .None
+    for id in c.entries.keys_view() {
+        let .Some(entry) = c.entries.get_view(id) else { continue }
+        if entry.step is .Waiting | .Reading { continue }
+        if oldest is .Some((used, _)) && used <= entry.used { continue }
+        oldest = .Some((entry.used, id.clone()))
+    }
+    let .Some((_, id)) = oldest else { return false }
+    let _ = c.entries.remove(id)
+    true
+}
+
+priv fn queue_first(mut c: PictureCache, id: str) {
+    let line: Vec<str> = [id.clone()]
+    for other in c.waiting { if other != id { line.push(other.clone()) } }
+    c.waiting = line
+}
+
+/// The state of one picture of a message. Asks for it if it is allowed and
+/// neither here nor on its way.
+pub fn PictureCache.want(mut c: PictureCache, source: PictureSource, ask: PictureAsk, now_ms: u64) -> PictureStatus {
+    // Checked every time, so what is remembered can never excuse an address.
+    match source {
+        .Url(url) => if (try picture_target(url, ask.hosts.view_of())).is_err() { return PictureStatus { state: .Blocked } }
+        .TwitchUser(user) => if !social_digits(user) || ask.hosts.is_empty() { return PictureStatus { state: .Blocked } }
+    }
+    c.turn += 1
+    let id = picture_id(ask.account, source)
+    let pending = PictureStatus { state: .Pending }
+    let failures: u32 = 0
+    if c.entries.lookup(id) is .Some(found) {
+        let entry = found.clone()
+        entry.used = c.turn
+        c.entries.insert(id.clone(), entry.clone())
+        match entry.step {
+            .Waiting => {
+                // A message went on air while its picture stood in the queue.
+                if ask.urgent && c.waiting.len() > 0 && c.waiting[0] != id {
+                    queue_first(mut c, id)
+                }
+                return pending
+            }
+            .Reading => return pending
+            .Done => {
+                if c.pictures.lookup(entry.key) is .Some(stored) {
+                    let kept = stored.clone()
+                    kept.used = c.turn
+                    c.pictures.insert(entry.key.clone(), kept)
+                    return PictureStatus { state: .Ready, key: entry.key.clone() }
+                }
+                // Dropped for room. Pages do not get it back at once, or two
+                // of them would keep pushing out each other's pictures.
+                if !ask.urgent && now_ms < entry.retry_ms { return pending }
+            }
+            .Bad => {
+                if now_ms < entry.retry_ms { return PictureStatus { state: if entry.blocked { .Blocked } else { .Failed } } }
+                failures = entry.failures
+            }
+        }
+    }
+    if c.waiting.len() >= c.limits.max_waiting && !ask.urgent { return pending }
+    if !c.entries.contains(id) && !entry_room(mut c) { return pending }
+    if !allow_read(mut c, ask, now_ms) { return pending }
+    c.entries.insert(id.clone(), PictureEntry {
+        job: PictureJob { id: id.clone(), account: ask.account.clone(), source: source.clone(), hosts: ask.hosts.clone() }
+        step: .Waiting, failures, used: c.turn
+    })
+    if ask.urgent { queue_first(mut c, id) } else { c.waiting.push(id) }
+    pending
+}
+
+/// The next read. Each claim ends in `finish`.
+pub fn PictureCache.claim(mut c: PictureCache) -> Option<PictureJob> {
+    while !c.waiting.is_empty() {
+        let .Some(id) = c.waiting.try_remove(0) else { return .None }
+        let .Some(found) = c.entries.lookup(id) else { continue }
+        let entry = found.clone()
+        let job = entry.job.clone()
+        entry.step = .Reading
+        c.entries.insert(id.clone(), entry)
+        return .Some(job)
+    }
+    .None
+}
+
+/// Drops the least recently used pictures that are not pinned until `more`
+/// bytes fit. Drops nothing if they never would.
+priv fn picture_room(mut c: PictureCache, more: u64, now_ms: u64) -> bool {
+    let held: u64 = 0
+    let count: u64 = 0
+    for key in c.pinned {
+        if c.pictures.get_view(key) is .Some(stored) {
+            held += stored.picture.rgba.len()
+            count += 1
+        }
+    }
+    if held.saturating_add(more) > c.limits.max_bytes || count >= c.limits.max_pictures { return false }
+    while c.bytes + more > c.limits.max_bytes || c.pictures.len() >= c.limits.max_pictures {
+        let oldest: Option<(u64, str)> = .None
+        for key in c.pictures.keys_view() {
+            if c.pinned.contains(key) { continue }
+            let .Some(stored) = c.pictures.get_view(key) else { continue }
+            if oldest is .Some((used, _)) && used <= stored.used { continue }
+            oldest = .Some((stored.used, key.clone()))
+        }
+        let .Some((_, key)) = oldest else { return false }
+        if c.pictures.remove(key) is .Some(gone) { c.bytes -= gone.picture.rgba.len() }
+        let owners: Vec<str> = []
+        for id in c.entries.keys_view() {
+            if c.entries.get_view(id) is .Some(entry) && entry.key == key { owners.push(id.clone()) }
+        }
+        for id in owners {
+            if c.entries.lookup(id) is .Some(found) {
+                let entry = found.clone()
+                entry.retry_ms = now_ms.saturating_add(c.limits.retry_ms)
+                c.entries.insert(id.clone(), entry)
+            }
+        }
+    }
+    true
+}
+
+pub fn PictureCache.finish(mut c: PictureCache, id: str, result: Result<Picture, PictureFault>, now_ms: u64) {
+    let .Some(found) = c.entries.lookup(id) else { return }
+    let entry = found.clone()
+    if !(entry.step is .Reading) { return }
+    c.turn += 1
+    let fault: Option<PictureFault> = .None
+    match result {
+        .Ok(picture) => {
+            let size = picture.rgba.len()
+            let shaped = picture.width > 0 && picture.height > 0 && size == picture.width.to_u64() * picture.height.to_u64() * 4
+            let key = if shaped { picture_key(picture) } else { "" }
+            if !shaped { fault = .Some(.Damaged) }
+            else if c.pictures.contains(key) || picture_room(mut c, size, now_ms) {
+                if !c.pictures.contains(key) {
+                    c.bytes += size
+                    c.pictures.insert(key.clone(), StoredPicture { picture: picture.clone(), used: c.turn })
+                }
+                entry.key = key
+                entry.step = .Done
+                entry.failures = 0
+                entry.retry_ms = 0
+            } else { fault = .Some(.TooLarge) }
+        }
+        .Err(why) => fault = .Some(why)
+    }
+    if fault is .Some(why) {
+        let wait = c.limits.retry_ms
+        for _ in 0..std.num.min(entry.failures, 16).to_u64() { wait = std.num.min(wait * 2, c.limits.max_retry_ms) }
+        entry.failures = entry.failures.saturating_add(1)
+        entry.blocked = why.is_block()
+        // What our rules refused will not pass them a moment later.
+        entry.retry_ms = now_ms.saturating_add(if entry.blocked { c.limits.max_retry_ms } else { wait })
+        entry.step = .Bad
+        entry.key = ""
+    }
+    c.entries.insert(id.clone(), entry)
+}
+
+/// Keeps exactly these pictures from being dropped, in place of the last ones.
+pub fn PictureCache.pin(mut c: PictureCache, keys: Vec<str>) { c.pinned = keys.clone() }

@@ -1,0 +1,47 @@
+namespace freemix.model
+
+// Where an input can be for its trigger rules (IN-027).
+
+/// Mixes above the main one, and logical outputs.
+pub const MAX_INPUT_TRIGGER_OUTPUTS: u64 = 4
+
+/// An input is in a place when the picture bus there shows it. Overlays do
+/// not count, they have events of their own. A fade counts from its end.
+@derive(Copy, Eq, Show, std.Json)
+pub enum InputTriggerPlace {
+    Program
+    /// 2 and up. Mix 1 is `Program`.
+    Mix { mix: u64 }
+    /// A logical output, whatever bus, mix or cells it shows.
+    Output { output: u64 }
+}
+
+pub fn InputTriggerPlace.is_valid(place: InputTriggerPlace) -> bool {
+    match place {
+        .Program => true,
+        .Mix { mix } => mix >= 2 && mix <= MAX_MIX_NUMBER,
+        .Output { output } => output >= 1 && output <= MAX_INPUT_TRIGGER_OUTPUTS,
+    }
+}
+
+pub fn InputTriggerEvent.place(event: InputTriggerEvent) -> Option<InputTriggerPlace> {
+    match event { .Entered { place } | .Left { place } => .Some(place), _ => .None }
+}
+
+/// Decided on who is speaking, which other rules can change by changing the
+/// sound.
+pub fn InputTriggerEvent.is_speech(event: InputTriggerEvent) -> bool { event is .SpeakerStarted | .SpeakerStopped }
+
+priv fn check_input_trigger_place(rule: InputTriggerRule) -> () fails { ModelError } {
+    if rule.event.place() is .Some(place) {
+        if !place.is_valid() { fail ModelError.OutOfRange { field: "input_triggers.place" } }
+        if rule.while_in.is_some() {
+            fail ModelError.Invalid { field: "input_triggers.while_in", detail: "the event already names its place" }
+        }
+    }
+    let .Some(place) = rule.while_in else { return }
+    if !place.is_valid() { fail ModelError.OutOfRange { field: "input_triggers.while_in" } }
+    if place is .Program && rule.event is .TransitionOut {
+        fail ModelError.Invalid { field: "input_triggers.while_in", detail: "an input that left Program is not in it" }
+    }
+}

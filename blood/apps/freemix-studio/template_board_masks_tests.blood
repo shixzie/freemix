@@ -1,0 +1,179 @@
+namespace freemix_studio_main
+
+// Masks and imported drawings on the Templates page.
+
+priv fn tplm_mask(s: TplState, at: u64) -> freemix.protocol.WireDesignMask {
+    if s.mine is .Some(record) && tpl_masks(record).get_cloned(at) is .Some(mask) { return mask }
+    freemix.protocol.WireDesignMask { source: .Element { id: 0 }, feather: 999 }
+}
+
+// The place of a setting among those shown now, as the tag of its button.
+priv fn tplm_press(mut s: TplState, slot: TplSlot) {
+    let slots = tpl_slots(s)
+    for i in 0..slots.len() { if slots[i] == slot { tpl_press(mut s, TPL_CYCLE + i.to_i64(), 1) } }
+}
+
+test "template board mask: an element's masks are shaped, typed and sent as one draft" {
+    let s = tplt_page()
+    let _ = tpl_choose(mut s, .Element { id: 1 })
+    tpl_press(mut s, TPL_TAB + 4, 1)
+    assert tpl_open_tab(s) == .Some(.Mask) && tpl_slots(s) == [.MaskPart, .MaskForm]
+    assert tpl_slot_text(s, .MaskForm) == "None / Ninguna" && !tpl_refusal(s, TPL_CYCLE).is_empty()
+    // The first covers the element, so nothing vanishes.
+    tplm_press(mut s, .MaskForm)
+    assert tplm_mask(s, 0) == freemix.protocol.WireDesignMask { source: .Rectangle { x: 0, y: 0, width: 400, height: 200, radius: 0 } }
+    assert tpl_type(mut s, .MaskX, "-20") && tpl_type(mut s, .MaskWidth, "300") && tpl_type(mut s, .MaskRadius, "101") && tpl_type(mut s, .MaskFeather, "12")
+    assert !tpl_type(mut s, .MaskFeather, "257") && s.bad == [.MaskFeather] && tplm_mask(s, 0).feather == 12
+    assert tpl_type(mut s, .MaskFeather, "256")
+    // Corners rounder than the mask are caught before anything is sent.
+    assert tpl_refusal(s, TPL_APPLY).contains("corners of the mask") && tpl_type(mut s, .MaskRadius, "100") && tpl_refusal(s, TPL_APPLY).is_empty()
+    tplm_press(mut s, .MaskInvert)
+    tplm_press(mut s, .MaskFixed)
+    // A second one: the oval, then an outline of its own.
+    tplm_press(mut s, .MaskPart)
+    assert s.mask == 1 && tpl_slots(s) == [.MaskPart, .MaskForm]
+    for _ in 0..3 { tplm_press(mut s, .MaskForm) }
+    assert tpl_slots(s).len() == TPL_CELLS && tpl_slot_text(s, .MaskPath) == TPL_MASK_PATH && tpl_slot_text(s, .MaskSpace) == "100x100"
+    assert !tpl_type(mut s, .MaskPath, "M0 0 nonsense") && tpl_type(mut s, .MaskPath, "M0 0H50V20Z")
+    assert !tpl_type(mut s, .MaskSpace, "50") && tpl_type(mut s, .MaskSpace, "50x20")
+    tplm_press(mut s, .MaskRule)
+    tpl_press(mut s, TPL_APPLY, 1)
+    let sent = tplt_sent(mut s)
+    assert sent.len() == 1
+    let .PutElement { element } = sent[0] else { assert false; return }
+    assert element.masks == [
+        freemix.protocol.WireDesignMask { source: .Rectangle { x: -20, y: 0, width: 300, height: 200, radius: 100 }, invert: true, feather: 256, fixed: true },
+        freemix.protocol.WireDesignMask { source: .Path { x: 0, y: 0, width: 400, height: 200, d: "M0 0H50V20Z", path_width: 50, path_height: 20, even_odd: true } }]
+    // The server shows it, and the page stays at the second mask.
+    let sheet = tplt_sheet(6)
+    sheet.elements[0] = element.clone()
+    tplt_land(mut s, sheet)
+    assert s.note == "Done. / Hecho." && s.mask == 1 && !tpl_drafted(s)
+}
+
+test "template board mask: another element is used only where no circle can form" {
+    let s = tplt_page()
+    let _ = tpl_choose(mut s, .Element { id: 1 })
+    tpl_press(mut s, TPL_TAB + 4, 1)
+    for _ in 0..4 { tplm_press(mut s, .MaskForm) }
+    assert tplm_mask(s, 0).source == (.Element { id: 2 }) && tpl_slot_text(s, .MaskFrom) == "Part 2" && !tpl_own_words(s, .MaskFrom)
+    tplm_press(mut s, .MaskFrom)
+    assert tplm_mask(s, 0).source == (.Element { id: 3 }) && !tpl_slots(s).contains(.MaskFixed)
+    // One step more takes the mask away again.
+    let without = s.clone()
+    tplm_press(mut without, .MaskForm)
+    assert tpl_slots(without) == [.MaskPart, .MaskForm] && !tpl_drafted(without)
+    tpl_press(mut s, TPL_APPLY, 1)
+    let .PutElement { element } = tplt_sent(mut s)[0] else { assert false; return }
+    let sheet = tplt_sheet(6)
+    sheet.elements[0] = element.clone()
+    tplt_land(mut s, sheet)
+    // Element 3 is a mask now, so it may not take one from an element, and
+    // nobody may use element 1.
+    let _ = tpl_choose(mut s, .Element { id: 3 })
+    let .Some(third) = s.mine.clone() else { assert false; return }
+    assert tpl_mask_sources(s, third).is_empty()
+    let _ = tpl_choose(mut s, .Element { id: 2 })
+    let .Some(second) = s.mine.clone() else { assert false; return }
+    assert tpl_mask_sources(s, second) == [3]
+}
+
+test "template board mask: a group has one mask on the canvas and no settings of letters" {
+    let s = tplt_page()
+    let _ = tpl_choose(mut s, .Group { id: 1 })
+    assert !tpl_refusal(s, TPL_TAB + 1).is_empty() && tpl_refusal(s, TPL_TAB + 4).is_empty()
+    tpl_press(mut s, TPL_TAB + 4, 1)
+    assert tpl_slots(s) == [.MaskForm]
+    tplm_press(mut s, .MaskForm)
+    // Elements 1 and 2 together: 100 to 600 across and 100 to 400 down.
+    assert tplm_mask(s, 0).source == (.Rectangle { x: 100, y: 100, width: 500, height: 300, radius: 0 })
+    assert !tpl_slots(s).contains(.MaskFixed) && !tpl_slots(s).contains(.MaskPart)
+    tpl_press(mut s, TPL_APPLY, 1)
+    let sent = tplt_sent(mut s)
+    assert sent.len() == 1 && sent[0] is .PutGroup { group } && group.mask == .Some(tplm_mask(s, 0))
+}
+
+test "template board mask: every setting of a mask is explained in both languages" {
+    for slot in [TplSlot.MaskPart, .MaskForm, .MaskX, .MaskY, .MaskWidth, .MaskHeight, .MaskRadius, .MaskPath, .MaskSpace, .MaskRule, .MaskFrom, .MaskInvert, .MaskFeather, .MaskFixed] {
+        assert tpl_masking(slot) && tplt_both(tpl_slot_name(slot)) && tplt_both(tpl_slot_help(slot))
+    }
+    let s = tplt_page()
+    let _ = tpl_choose(mut s, .Element { id: 1 })
+    tpl_press(mut s, TPL_TAB + 4, 1)
+    for _ in 0..4 {
+        tplm_press(mut s, .MaskForm)
+        for slot in tpl_slots(s) { if tpl_turns(slot) && tpl_own_words(s, slot) && slot != .MaskPart { assert tplt_both(tpl_slot_text(s, slot)) } }
+    }
+}
+
+priv const TPLM_SVG: str = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100'><rect id='bar' width='100' height='100' fill='red'/><circle id='dot' cx='150' cy='50' r='40' fill='blue'/><switch>Hi</switch></svg>"
+
+test "template board svg: a chosen file becomes one group in one change" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/art")?
+        std.sys.Fs.write_atomic("/art/Club logo.svg", std.bytes.of_str(TPLM_SVG))?
+        let s = tplt_page()
+        tpl_press(mut s, TPL_SVG, 1)
+        assert s.svg == .Ask && tpl_next(mut s).is_none() && !tpl_refusal(s, TPL_SVG).is_empty()
+        tpl_svg_file(mut s, .Some("/art/Club logo.svg"))
+        let .Some(.Svg { path, width, height }) = tpl_next(mut s) else { assert false; return }
+        assert (width, height) == (1_900, 1_025) && s.svg == .Reading && tpl_next(mut s).is_none()
+        tpl_svg_take(mut s, tpl_svg_open(path, width, height))
+        let sent = tplt_sent(mut s)
+        assert sent.len() == 3
+        let .PutElement { element: bar } = sent[0] else { assert false; return }
+        let .PutElement { element: dot } = sent[1] else { assert false; return }
+        let .PutGroup { group } = sent[2] else { assert false; return }
+        // At its own size in the middle, above everything else.
+        assert bar.id == 4 && bar.name == "bar" && (bar.x, bar.y) == (850, 462) && (bar.width, bar.height) == (100, 100) && bar.z == 6
+        assert dot.id == 5 && (dot.x, dot.y) == (960, 472) && (dot.width, dot.height) == (80, 80)
+        assert group.id == 2 && group.name == "Club logo" && group.elements == [4, 5]
+        let sheet = tplt_sheet(6)
+        sheet.elements.push(bar.clone())
+        sheet.elements.push(dot.clone())
+        sheet.groups.push(group.clone())
+        tplt_recount(mut sheet)
+        tplt_land(mut s, sheet)
+        assert s.note == "The drawing was added without: switch. / Se añadió el dibujo sin: switch." && s.key == (.Group { id: 2 }) && s.svg == .Idle
+    }
+}
+
+test "template board svg: cancel, bad files and a changed page add nothing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/art")?
+        let rows: Vec<(str, str)> = [("<svg", "not a whole SVG"), ("<svg><script/></svg>", "scripts or links"), ("<html/>", "not a whole SVG")]
+        for row in rows {
+            std.sys.Fs.write_atomic("/art/a.svg", std.bytes.of_str(row.0))?
+            let read = tpl_svg_open("/art/a.svg", 100, 100)
+            assert read.parts.is_empty() && read.why.contains(row.1) && tplt_both(read.why)
+        }
+        assert tpl_svg_open("/art/none.svg", 100, 100).why == TPL_SVG_OPEN && tpl_svg_open("/art", 100, 100).why == TPL_SVG_OPEN
+        let s = tplt_page()
+        tpl_press(mut s, TPL_SVG, 1)
+        tpl_svg_file(mut s, .None)
+        assert s.svg == .Idle && tpl_refusal(s, TPL_SVG).is_empty()
+        // A draft begun while the file was read is not lost, and nothing is sent.
+        let read = tpl_svg_parts(std.bytes.of_str(TPLM_SVG), 1_900, 1_025)
+        s.svg = .Reading
+        let _ = tpl_choose(mut s, .Element { id: 1 })
+        assert tpl_type(mut s, .X, "7")
+        tpl_svg_take(mut s, read)
+        assert s.note == TPL_DRAFT_FIRST && s.svg == .Idle && tpl_drafted(s) && s.flight.is_none()
+        // An answer that nobody waits for is dropped.
+        let quiet = tplt_page()
+        tpl_svg_take(mut quiet, read)
+        assert quiet.flight.is_none()
+    }
+}
+
+test "template board svg: many objects become one element, and too much detail is refused" {
+    let many: str = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>"
+    for i in 0..70u64 { many.push("<rect x='${i}' width='1' height='9' fill='red'/>") }
+    many.push("</svg>")
+    let read = tpl_svg_parts(std.bytes.of_str(many), 50, 50)
+    assert read.why.is_empty() && read.parts.len() == 1 && read.parts[0].width <= 50
+    let long: str = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><path d='M0 0"
+    for i in 0..9_000u64 { long.push("L${i % 97} ${i % 89}") }
+    long.push("'/></svg>")
+    assert tpl_svg_parts(std.bytes.of_str(long), 50, 50).why == TPL_SVG_BIG
+}

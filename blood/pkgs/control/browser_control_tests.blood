@@ -1,0 +1,166 @@
+namespace freemix.control
+
+priv const BCC_TEXT: str = "hunter2-secret"
+
+priv fn bcc_req(id: str, key: str, order: freemix.protocol.BrowserOrder) -> freemix.protocol.BrowserControlRequest {
+    freemix.protocol.BrowserControlRequest { request_id: id.clone(), idempotency_key: key.clone(),
+        control: freemix.protocol.BrowserControl { run: 9, input: freemix.protocol.WireInputId { value: 1 }, generation: 1, order: order.clone() } }
+}
+
+/// Check and finish at once, as the daemon does. True when the page was asked.
+priv fn bcc_go(core: ControlCore, mut kept: BrowserReceipts, caller: freemix.ingress.CallerContext,
+    req: freemix.protocol.BrowserControlRequest, fault: Option<freemix.protocol.BrowserFault> = .None)
+    -> (bool, freemix.protocol.CommandResult) needs { freemix.auth.AuthGate } {
+    match check_browser_order(core, kept, caller, req, 50) {
+        .Ok(ticket) => (true, finish_browser_order(core, mut kept, ticket, fault)),
+        .Err(answer) => (false, answer),
+    }
+}
+
+test "browser control: only operators and admins at a desk may act, also under both padlocks" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        for locked in [false, true] {
+            let p = pc_new_project()?
+            p.locked = locked
+            if locked { for i in 0..p.inputs.len() { p.locked_inputs.push(p.inputs[i].id) } }
+            let core = ControlCore.from_project(pc_config("bcc-roles-${locked}.freemix"), p)?
+            let kept = BrowserReceipts.new(9)
+            let op = pc_caller(.Operator)
+            let req = bcc_req("a", "k", .Click { x: 1, y: 1, button: .Left })
+            for role in [freemix.protocol.Role.Viewer, .Graphics, .Audio, .Replay] {
+                assert bcc_go(core, mut kept, pc_caller(role), req).1 is .Rejected { code: "forbidden", .. }
+                assert authorize_browser_pages(core, pc_caller(role), "s").is_ok() && !may_drive_browser(pc_caller(role))
+            }
+            for caller in [freemix.ingress.CallerContext { web: true, ..op }, freemix.ingress.CallerContext { web: true, ..pc_caller(.Admin) },
+                freemix.ingress.CallerContext { principal_id: 0, ..op }, freemix.ingress.CallerContext { session_id: 0, ..op }] {
+                assert bcc_go(core, mut kept, caller, req).1 is .Rejected { code: "forbidden", .. }
+            }
+            assert authorize_browser_pages(core, freemix.ingress.CallerContext { web: true, ..op }, "s").is_ok()
+            assert kept.len() == 0 && kept.recent().is_empty()
+            for role in [freemix.protocol.Role.Operator, .Admin] {
+                assert bcc_go(core, mut kept, pc_caller(role), bcc_req("a", role.token(), .Reload)).1 is .Accepted { .. }
+            }
+        }
+    }
+}
+
+test "browser control: a click or text writes no journal, moves no revision and repeats its first answer" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "bcc-live.freemix"
+        let core = ControlCore.from_project(pc_config(root), pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        let kept = BrowserReceipts.new(9)
+        let op = pc_caller(.Operator)
+        let history = edit_history_from_show(core.show(), core.revision())
+        let orders: Vec<freemix.protocol.BrowserOrder> = [.Click { x: 1, y: 1, button: .Left }, .Text { text: BCC_TEXT }, .Scroll { dx: 0, dy: 40 }, .Reload,
+            .Navigate { url: "https://${BCC_TEXT}.example/" }, .Zoom { percent: 150 }]
+        for i in 0..orders.len() {
+            let req = bcc_req("first", "key-${i}", orders[i])
+            let (asked, answer) = bcc_go(core, mut kept, op, req)
+            assert asked && answer is .Accepted { id: "first", revision: 0, .. }
+            // The answer was lost. The same key asks no page again, even late.
+            req.request_id = "again"
+            req.deadline_ms = .Some(1)
+            let (twice, repeat) = bcc_go(core, mut kept, op, req)
+            assert !twice && repeat is .Accepted { id: "again", revision: 0, .. }
+            req.control.order = .Back
+            let (_, reused) = bcc_go(core, mut kept, op, req)
+            assert reused is .Rejected { code, message, .. } && is_key_reuse(code, message)
+        }
+        // Another principal has keys of its own.
+        assert bcc_go(core, mut kept, freemix.ingress.CallerContext { principal_id: 8, ..op }, bcc_req("b", "key-0", .Back)).0
+        assert core.revision() == 0 && core.journal_sequence == 0 && edit_history_from_show(core.show(), core.revision()) == history
+        assert freemix.persistence.scan_journal(root)?.records.is_empty() && core.batches.is_empty()
+    }
+}
+
+test "browser control: refusals keep their key usable, and a stale run or passed deadline asks no page" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(pc_config("bcc-refuse.freemix"), pc_new_project()?)?
+        let kept = BrowserReceipts.new(9)
+        let op = pc_caller(.Operator)
+        let req = bcc_req("a", "k", .Click { x: 1, y: 1, button: .Left })
+        assert bcc_go(core, mut kept, op, req, .Some(.Busy)).1 is .Rejected { code: "resource_exhausted", retryable: true, .. }
+        assert bcc_go(core, mut kept, op, req, .Some(.Stale)).1 is .Rejected { code: "conflict", retryable: false, .. }
+        assert bcc_go(core, mut kept, op, req).0 && kept.len() == 1
+        let other = bcc_req("b", "k2", .Reload)
+        other.control.run = 8
+        let (asked, answer) = bcc_go(core, mut kept, op, other)
+        assert !asked && answer is .Rejected { code: "conflict", .. }
+        let late = bcc_req("c", "k3", .Reload)
+        late.deadline_ms = .Some(49)
+        let (ran, missed) = bcc_go(core, mut kept, op, late)
+        assert !ran && missed is .Rejected { code: "deadline_exceeded", .. }
+        assert bcc_go(core, mut kept, op, bcc_req("d", "k4", .Text { text: "" })).1 is .Rejected { code: "invalid_command", .. }
+        let none = BrowserReceipts.new(0)
+        assert bcc_go(core, mut none, op, req).1 is .Rejected { code: "unavailable", .. }
+    }
+}
+
+test "browser control: receipts and the log are bounded, and hold no typed text or address" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(pc_config("bcc-log.freemix"), pc_new_project()?)?
+        let kept = BrowserReceipts.new(9)
+        let op = pc_caller(.Operator)
+        let quiet = freemix.ingress.CallerContext { principal_id: 8, ..op }
+        assert bcc_go(core, mut kept, quiet, bcc_req("q", "kept", .Reload)).0
+        for i in 0..100u64 { assert bcc_go(core, mut kept, op, bcc_req("m", "move-${i}", .Move { x: 1, y: 1 })).0 }
+        assert kept.len() == 1 && kept.recent().len() == 1
+        for i in 0..80u64 {
+            let (_, answer) = bcc_go(core, mut kept, op, bcc_req("t", "t-${i}", .Text { text: "${BCC_TEXT}${i}" }))
+            assert !std.json.encode(answer).contains(BCC_TEXT) && !std.text.show(answer).contains(BCC_TEXT)
+            if answer is .Accepted { outputs, .. } { assert outputs.is_empty() } else { assert false }
+        }
+        assert bcc_go(core, mut kept, op, bcc_req("n", "nav", .Navigate { url: "https://${BCC_TEXT}.example/" }), .Some(.Address)).1 is .Rejected { code: "permission_denied", .. }
+        assert kept.len() == 1 + MAX_BROWSER_PRINCIPAL_RECEIPTS
+        // One busy principal does not push out another's receipt.
+        assert !bcc_go(core, mut kept, quiet, bcc_req("q2", "kept", .Reload)).0
+        let log = kept.recent()
+        assert log.len() == freemix.protocol.MAX_BROWSER_LOG && log[0].action == "text" && log[0].outcome == "accepted" && log[0].principal == op.principal_id
+        assert log[log.len() - 1].action == "navigate" && log[log.len() - 1].outcome == "permission_denied"
+        assert !std.json.encode(log).contains("hunter")
+    }
+}
+
+test "browser control: a saved address is a guarded project edit with undo that both padlocks refuse" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let input = freemix.protocol.WireInputId { value: 4 }
+        let id = freemix.types.InputId { value: 4 }
+        let save = pc_cmd("save", "save", freemix.protocol.browser_address_change(input, "https://new.example/live")?)
+        save.expected_revision = .Some(0)
+        for lock in [1u32, 2] {
+            let p = pc_new_project()?
+            p.inputs[3].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "https://old.example/live" } }
+            if lock == 1 { p.locked = true } else { p.locked_inputs.push(p.inputs[3].id) }
+            let core = ControlCore.from_project(pc_config("bcc-lock-${lock}.freemix"), p)?
+            let .Rejected { message, .. } = recovery_submit(mut core, pc_caller(.Graphics), save)? else { assert false; return }
+            assert message.contains("padlock is engaged")
+            assert core.revision() == 0 && core.journal_sequence == 0
+        }
+        let root = "bcc-save.freemix"
+        let p = pc_new_project()?
+        p.inputs[3].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "https://old.example/live" } }
+        let core = ControlCore.from_project(pc_config(root), p)?
+        let _ = save_control_project(mut core)?
+        let old = core.show().inputs[3]
+        assert old.id == id
+        // Whoever may drive the page may not rewrite the project, and the other way round.
+        assert recovery_submit(mut core, pc_caller(.Operator), save)? is .Rejected { .. }
+        let stale = save.clone()
+        stale.id = "stale"
+        stale.idempotency_key = "stale"
+        stale.expected_revision = .Some(4)
+        assert recovery_submit(mut core, pc_caller(.Graphics), stale)? is .Rejected { .. }
+        assert core.revision() == 0 && core.journal_sequence == 0
+        assert pc_accepted_revision(recovery_submit(mut core, pc_caller(.Graphics), save)?) == 1
+        assert pc_accepted_revision(recovery_submit(mut core, pc_caller(.Graphics), save)?) == 1
+        assert core.revision() == 1 && core.journal_sequence == 1
+        let new = core.show().inputs[3]
+        assert new.source == .Network { url: "https://new.example/live" } && new.generation > old.generation
+        let .Some(edit) = edit_history_from_show(core.show(), core.revision()).next_undo else { assert false; return }
+        let undo = pc_cmd("undo", "undo", .Undo { expected_edit: edit })
+        undo.expected_revision = .Some(1)
+        assert pc_accepted_revision(recovery_submit(mut core, pc_caller(.Graphics), undo)?) == 2
+        assert core.show().inputs[3].source == old.source && core.show().inputs[3].generation != old.generation
+    }
+}

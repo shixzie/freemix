@@ -1,0 +1,88 @@
+namespace freemix.protocol
+
+// Modules and run logs on the scripting desk (RC-011). A module is larger
+// than one message, so it travels in pieces. Storing it gives no right and
+// changes no show: a script uses it only after an ordinary `SetScript` with
+// the source that the last piece is answered with.
+
+pub const MAX_SCRIPT_MODULE_BYTES: u64 = 256 * 1024
+/// Raw bytes of one piece. In base64 it leaves room for the rest of a line.
+pub const MAX_SCRIPT_MODULE_PIECE: u64 = 32 * 1024
+pub const MAX_SCRIPT_LOG_LINES: u64 = 64
+pub const MAX_SCRIPT_LOG_BYTES: u64 = 240
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptModulePiece {
+    /// Of the whole module, in small hexadecimal digits.
+    pub sha256: str
+    /// Size of the whole module.
+    pub bytes: u64
+    /// Where this piece belongs. Pieces come in order, from 0.
+    pub offset: u64
+    /// Standard base64.
+    pub data: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptModuleState {
+    pub sha256: str
+    /// Bytes received so far. Go on from here.
+    pub received: u64
+    /// Set once the module is stored. It lists what the module may do.
+    pub source: Option<str> = .None
+    /// Why the module was refused. Nothing of it is kept.
+    pub problem: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptLogLine {
+    /// Counts up by one for each line since the daemon started.
+    pub line: u64
+    pub run: u64
+    pub script: u64
+    pub frame: u64
+    /// `started`, `said`, `acted`, `waits`, `retry`, `done`, `failed` or `stopped`.
+    pub kind: str
+    pub text: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptLogPage {
+    pub lines: Vec<ScriptLogLine>
+    /// There are more lines after the last one.
+    pub more: bool
+}
+
+pub fn script_module_digest(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..64u64 {
+        let b = text.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+pub fn ScriptModulePiece.validate(piece: ScriptModulePiece) fails { WireError } {
+    if !script_module_digest(piece.sha256) { fail bad_script_desk("sha256") }
+    if piece.bytes == 0 || piece.bytes > MAX_SCRIPT_MODULE_BYTES || piece.offset >= piece.bytes { fail bad_script_desk("bytes") }
+    if piece.data.is_empty() || piece.data.len() > (MAX_SCRIPT_MODULE_PIECE + 2) / 3 * 4 { fail bad_script_desk("data") }
+}
+
+pub fn ScriptModuleState.validate(state: ScriptModuleState) fails { WireError } {
+    if !script_module_digest(state.sha256) || state.received > MAX_SCRIPT_MODULE_BYTES { fail bad_script_desk("module") }
+    if state.source.is_some() && state.problem.is_some() { fail bad_script_desk("module") }
+    if state.source is .Some(text) && !script_source_is_valid(text) { fail bad_script_desk("source") }
+    if state.problem is .Some(why) && !valid_label(why, MAX_SCRIPT_LOG_BYTES) { fail bad_script_desk("problem") }
+}
+
+pub fn ScriptLogPage.validate(page: ScriptLogPage) fails { WireError } {
+    if page.lines.len() > MAX_SCRIPT_LOG_LINES {
+        fail WireError.TooManyItems { field: "lines", count: page.lines.len(), maximum: MAX_SCRIPT_LOG_LINES }
+    }
+    let last: u64 = 0
+    for row in page.lines {
+        if row.line <= last || row.run == 0 || row.script == 0 || !script_desk_token(row.kind) { fail bad_script_desk("lines") }
+        if !row.text.is_empty() && !valid_label(row.text, MAX_SCRIPT_LOG_BYTES) { fail bad_script_desk("text") }
+        last = row.line
+    }
+}

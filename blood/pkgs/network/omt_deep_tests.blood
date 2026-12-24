@@ -1,0 +1,182 @@
+namespace freemix.network
+
+// P216 and PA16. The peers here are byte vectors; nothing opens a socket.
+
+priv fn deep_put(mut d: Vec<u8>, code: u16) {
+    d.push((code & 255).to_u8())
+    d.push((code >> 8).to_u8())
+}
+
+priv fn deep_bytes(codes: Vec<u16>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in codes { deep_put(mut out, c) }
+    out
+}
+
+priv fn deep_frame(width: u32, height: u32, codes: Vec<u16>, bits: u32, space: OmtColorSpace) -> OmtVideoFrame {
+    OmtVideoFrame {
+        timestamp: 5, codec: if bits & 2 != 0 { .Pa16 } else { .P216 }, width, height, frame_rate_num: 50, frame_rate_den: 1,
+        aspect_ratio: 1.0, flags: OmtVideoFlags { bits }, color_space: space, data: deep_bytes(codes), metadata: [],
+    }
+}
+
+/// `height` equal lines of these pixels.
+priv fn deep_picture(row: Vec<f32>, height: u64) -> freemix.types.RawVideo {
+    let data: Vec<u8> = []
+    for _ in 0..height { for v in row { omt_put_float(mut data, v.to_f64()) } }
+    freemix.types.RawVideo {
+        data: move data
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: row.len() / 4, height }, rate: freemix.types.FPS_30, pixel: .Rgba32F
+            scan: .Progressive, color: freemix.types.BT709_LIMITED,
+        }
+        pts_ns: 1_000, duration_ns: 0,
+    }
+}
+
+test "omt deep: P216 and PA16 are sent with the codes worked out by hand" {
+    // Red, green, blue and half grey, each a pair wide. BT.601 below 720 lines.
+    let row: Vec<f32> = []
+    for px in [[1.0f32, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.5], [0.5, 0.5, 0.5, 0.25]] {
+        for _ in 0..2 { for v in px { row.push(v) } }
+    }
+    let sd = omt_from_deep_picture(deep_picture(row, 1), true)?
+    assert sd.codec == .Pa16 && sd.flags.bits == 18 && sd.color_space == .Bt601 && sd.timestamp == 10
+    assert sd.data == deep_bytes([
+        20_859, 20_859, 37_006, 37_006, 10_487, 10_487, 32_128, 32_128,
+        23_092, 61_440, 13_772, 8_759, 61_440, 28_105, 32_768, 32_768,
+        65_535, 65_535, 0, 0, 32_768, 32_768, 16_384, 16_384,
+    ])
+    sd.validate()?
+    let hd = omt_from_deep_picture(deep_picture(row, 720), false)?
+    assert hd.codec == .P216 && hd.flags.bits == 16 && hd.color_space == .Bt709 && hd.data.len() == 8 * 720 * 4
+    assert hd.data[0..16].to_vec() == deep_bytes([16_015, 16_015, 44_193, 44_193, 8_144, 8_144, 32_128, 32_128])
+    let chroma: u64 = 8 * 720 * 2
+    assert hd.data[chroma..chroma + 16].to_vec() == deep_bytes([26_198, 61_440, 10_666, 6_725, 61_440, 30_139, 32_768, 32_768])
+    // Unlike neighbours share the mean of their chroma: here none is left.
+    let mixed = omt_from_deep_picture(deep_picture([1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0], 1), false)?
+    assert mixed.data[4..8].to_vec() == deep_bytes([32_768, 32_768])
+    // An 8-bit picture is spread over the whole range.
+    let eight = deep_picture([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 1)
+    eight.format.pixel = .Rgba8
+    eight.data = [255, 255, 255, 128, 0, 0, 0, 255]
+    assert omt_from_deep_picture(eight, true)?.data == deep_bytes([60_160, 4_096, 32_768, 32_768, 32_896, 65_535])
+}
+
+test "omt deep: received codes become the colours worked out by hand" {
+    let hd = deep_frame(4, 1, [16_015, 16_015, 44_193, 8_144, 26_198, 61_440, 32_768, 32_768], 16, .Bt709)
+    let .Some(p) = omt_to_picture(hd) else { assert false; return }
+    // Red, then two neutral greys at (code - 4096) / 56064.
+    assert p.data == [255, 0, 0, 255, 255, 0, 0, 255, 182, 182, 182, 255, 18, 18, 18, 255] && p.pts_ns == 500
+    let keyed = deep_frame(2, 1, [60_160, 4_096, 32_768, 32_768, 32_768, 65_535], 18, .Bt601)
+    assert omt_to_picture(keyed) is .Some(k) && k.data == [255, 255, 255, 128, 0, 0, 0, 255]
+    // Without the flag the alpha plane is only padding.
+    keyed.flags = OmtVideoFlags { bits: 16 }
+    assert omt_to_picture(keyed) is .Some(solid) && solid.data[3] == 255
+    let .Some(f) = omt_to_deep_picture(deep_frame(2, 1, [60_160, 4_097, 32_768, 32_768], 16, .Bt709)) else { assert false; return }
+    assert f.format.pixel == .Rgba32F && omt_float_at(f.data, 0) == 1.0 && omt_float_at(f.data, 3) == 1.0
+    // One code of 65536 above black is still there. In 8 bits it is not.
+    let step = omt_float_at(f.data, 4) * 56_064.0
+    assert step > 0.999 && step < 1.001
+}
+
+test "omt deep: codes with an empty low byte look as their 8-bit twins do" {
+    let eight: Vec<u8> = []
+    let y: Vec<u16> = []
+    let uv: Vec<u16> = []
+    for i in 0..256 {
+        let luma = (i * 37 % 256).to_u8()
+        let c = (i * 101 % 256).to_u8()
+        eight.push(c)
+        eight.push(luma)
+        uv.push(c.to_u16() << 8)
+        y.push(luma.to_u16() << 8)
+    }
+    y.append_copy(uv)
+    for space in [OmtColorSpace.Bt601, OmtColorSpace.Bt709] {
+        let twin = OmtVideoFrame.new(.Uyvy, 64, 4, 50, 1, eight)?
+        twin.color_space = space
+        assert omt_to_picture(deep_frame(64, 4, y, 16, space)) is .Some(a) && omt_to_picture(twin) is .Some(b) && a.data == b.data
+    }
+}
+
+test "omt deep: false sizes and strides are refused before a sample is read" {
+    let codes = Vec.filled(4 * 2 * 3, 40_000u16)
+    let good = deep_frame(4, 2, codes, 18, .Bt709)
+    good.validate()?
+    let bytes = OmtFrame.encode(.Video(good.clone()))?
+    assert OmtFrame.decode(bytes)? is .Video(v) && v == good
+    // The header's width and height sit at 20 and 24, the codec at 16.
+    for (at, value) in [(20u64, 5u8), (20, 6), (20, 0), (24, 1), (24, 3), (24, 255), (23, 64), (27, 64), (23, 128), (19, 0x38)] {
+        let bad = bytes.clone()
+        bad[at] = value
+        assert (try OmtFrame.decode(bad)).is_err()
+    }
+    for size in [0u64, 1, 15, 47, 49, 64] {
+        let bad = deep_frame(4, 2, codes, 18, .Bt709)
+        bad.data = Vec.filled(size, 9u8)
+        assert (try bad.validate()).is_err()
+        // The converters look for themselves, too.
+        assert omt_to_picture(bad) is .None && omt_to_deep_picture(bad) is .None && omt_preview_picture(bad) is .None
+    }
+    // An odd width would share one chroma pair between two lines.
+    let odd = deep_frame(3, 2, Vec.filled(12, 40_000u16), 16, .Bt709)
+    assert omt_to_picture(odd) is .None && omt_to_deep_picture(odd) is .None
+    let wide = deep_frame(4, 2, codes, 18, .Bt709)
+    wide.width = 4_294_967_294
+    wide.height = 4_294_967_294
+    assert (try wide.validate()).is_err() && omt_to_picture(wide) is .None
+    let p = deep_picture(Vec.filled(16, 0.5f32), 2)
+    p.data.push(0)
+    assert (try omt_from_deep_picture(p, false)) is .Err(.Frame)
+    assert (try omt_from_deep_picture(deep_picture(Vec.filled(12, 0.5f32), 2), false)) is .Err(.Frame)
+}
+
+test "omt deep: every 16-bit code survives sending, receiving and the float path" {
+    provide { SimulatedLink } {
+        // Any code at all, low bits and out-of-range colours included.
+        let codes: Vec<u16> = []
+        for i in 0u64..1_536 { codes.push(((i * 40_503 + i / 7) % 65_536).to_u16()) }
+        let sent = deep_frame(64, 8, codes, 18, .Bt601)
+        let outlet = OmtOutlet.new(sim_outlet(6_470))?
+        let _ = outlet.open()?
+        let intake = sim_intake(6_470, OmtIntakeConfig {})?
+        let now = sim_run(mut outlet, mut intake, 0, 6)
+        assert outlet.publish_video(sent)? == 1
+        let _ = sim_run(mut outlet, mut intake, now, 4)
+        let .Some(got) = intake.take_video() else { assert false; return }
+        assert got == sent
+        let .Some(light) = omt_to_deep_picture(got) else { assert false; return }
+        let again = omt_from_deep_picture(light, true)?
+        assert again.codec == .Pa16 && again.data == sent.data
+        intake.close()
+        outlet.close()
+    }
+}
+
+test "omt deep: a hub output sends 16 bits with small previews" {
+    provide { SimulatedLink } {
+        let ours = OmtHub.new()
+        let theirs = OmtHub.new()
+        let _ = ours.send(1, "studio (Deep)", sim_outlet(6_471), false)?
+        ours.deepen(1)
+        theirs.receive(1, OmtApproval { ip: sim_ip(2), port: .Some(6_471) }, OmtIntakeConfig {})?
+        theirs.receive(2, OmtApproval { ip: sim_ip(2), port: .Some(6_471) }, OmtIntakeConfig { preview: true })?
+        for now in 0..6 {
+            theirs.pump(now)
+            ours.pump(now)
+        }
+        let row: Vec<f32> = []
+        for x in 0..1_000 { for v in [x.to_f64().to_f32() / 1_000.0, 0.5, 0.25, 1.0] { row.push(v) } }
+        ours.show(1, deep_picture(row, 6))?
+        for now in 6..10 {
+            theirs.pump(now)
+            ours.pump(now)
+        }
+        assert theirs.picture(1) is .Some(p) && p.format.dims.width == 1_000 && p.format.dims.height == 6
+        // Every third pixel, cut to whole chroma pairs.
+        assert theirs.picture(2) is .Some(s) && s.format.dims.width == 332 && s.format.dims.height == 2
+        ours.close()
+        theirs.close()
+    }
+}

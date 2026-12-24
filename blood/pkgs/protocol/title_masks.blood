@@ -1,0 +1,51 @@
+namespace freemix.protocol
+
+// Masks of a title design on the wire. A design without any encodes as before.
+
+pub const MAX_DESIGN_MASKS: u64 = 4
+pub const MAX_DESIGN_MASK_PATH_BYTES: u64 = 2_048
+/// Largest SVG drawing of one element, as it is encoded.
+pub const MAX_DESIGN_DRAWING_BYTES: u64 = 32_768
+
+/// Boxes are measured from the element, or on the canvas for a group.
+@derive(Eq, Show, std.Json)
+pub enum WireDesignMaskSource {
+    Rectangle { x: i32, y: i32, width: u32, height: u32, radius: u32 }
+    Ellipse { x: i32, y: i32, width: u32, height: u32 }
+    /// SVG path data in a `path_width` by `path_height` box.
+    Path { x: i32, y: i32, width: u32, height: u32, d: str, path_width: u32, path_height: u32, even_odd: bool }
+    /// Another element's opacity, whether or not that element is visible.
+    Element { id: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WireDesignMask {
+    pub source: WireDesignMaskSource
+    pub invert: bool = false
+    /// Pixels to either side of the edge.
+    pub feather: u32 = 0
+    /// The shape stays while its element moves. A group's always does.
+    pub fixed: bool = false
+}
+
+/// Only what keeps a record readable, as for the rest of a design.
+priv fn check_design_mask(mask: WireDesignMask) fails { WireError } {
+    let good = match mask.source {
+        .Rectangle { width, height, .. } | .Ellipse { width, height, .. } => width != 0 && height != 0,
+        .Path { width, height, d, path_width, path_height, .. } => width != 0 && height != 0 && path_width != 0 && path_height != 0 &&
+            !d.is_empty() && d.len() <= MAX_DESIGN_MASK_PATH_BYTES,
+        .Element { id } => id != 0,
+    }
+    if !good { fail bad_design("masks") }
+}
+
+priv fn check_design_masks(masks: [WireDesignMask]) fails { WireError } {
+    check_design_count("masks", masks.len(), MAX_DESIGN_MASKS)?
+    for mask in masks { check_design_mask(mask)? }
+}
+
+priv fn check_design_drawing(svg: str) fails { WireError } {
+    if svg.is_empty() { fail bad_design("drawing") }
+    let bytes = std.json.encode(svg).len()
+    if bytes > MAX_DESIGN_DRAWING_BYTES { fail WireError.FieldValueTooLong { field: "drawing", bytes, maximum: MAX_DESIGN_DRAWING_BYTES } }
+}

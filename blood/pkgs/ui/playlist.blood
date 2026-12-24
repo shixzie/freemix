@@ -33,7 +33,7 @@ priv fn install_playlist(mut model: StudioModel, status: freemix.protocol.Playli
         .Playing { entry, started_frame, .. } => {
             panel.phase = .Playing
             panel.on_air = .Some(entry)
-            panel.started_frame = started_frame
+            panel.started_frame = started_frame.saturating_sub(status.joined_frames ?? 0)
         }
         .Paused { entry, elapsed_frames, .. } => {
             panel.phase = .Paused
@@ -47,7 +47,7 @@ priv fn install_playlist(mut model: StudioModel, status: freemix.protocol.Playli
 }
 
 priv fn queue_playlist(model: StudioModel, operation: freemix.protocol.PlaylistOperation) -> UiStep {
-    let edit = operation is .Set { .. }
+    let edit = operation is .Set { .. } | .Times { .. }
     let gate = ControlGate.new(model.connection, model.has_view, model.permissions)
     if gate.control_refusal(if edit { .EditProject } else { .Transition }) is .Some(reason) {
         return studio_step_refused(model, [switching_refusal_text(reason)])
@@ -82,6 +82,10 @@ priv fn queue_playlist(model: StudioModel, operation: freemix.protocol.PlaylistO
         .Next | .Previous | .Jump { .. } => {
             if !on_air { return studio_step_refused(model, ["Start the playlist before navigating."]) }
             if operation is .Jump { entry } { take = .Some(entry) }
+        }
+        .Times { starts } => {
+            if model.edit_locks_project { return studio_step_refused(model, [PROJECT_LOCKED_REASON]) }
+            for row in starts { if row.entry is .Some(id) && !(panel.rows.any { entry => entry.id == id }) { return studio_step_refused(model, ["Timed start ${row.id} needs an entry from this playlist."]) } }
         }
         .Pause => if panel.phase != .Playing { return studio_step_refused(model, ["The playlist is not playing."]) },
         .Resume => if panel.phase != .Paused { return studio_step_refused(model, ["The playlist is not paused."]) },

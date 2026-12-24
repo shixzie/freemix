@@ -1,0 +1,96 @@
+namespace freemix.gateway
+
+// Pages in other languages, on the bytes that the gateway sends.
+
+/// Properties that name a side of the screen instead of one of the text.
+priv fn sided(css: str) -> str {
+    for word in ["margin-left", "margin-right", "padding-left", "padding-right", "border-left", "border-right",
+        "text-align:left", "text-align:right", "float:", "{left:", ";left:", "{right:", ";right:"] {
+        if css.contains(word) { return word.clone() }
+    }
+    ""
+}
+
+priv fn styles(html: str) -> str {
+    let out = ""
+    for part in html.split("<style>") {
+        let at = try std.text.find(part, "</style>")
+        if at is .Ok(end) { out.push(part[0..end].clone()) }
+    }
+    out
+}
+
+priv fn german() -> Vec<freemix.catalog.Catalog> {
+    let text = "msgid \"\"\nmsgstr \"\"\n\"Language: de\\n\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n"
+    text.push("\nmsgctxt \"${freemix.catalog.catalog_id("web", "Inputs")}\"\nmsgid \"Inputs\"\nmsgstr \"Eingänge\"\n")
+    text.push("\nmsgctxt \"${freemix.catalog.catalog_id("web", "Status")}\"\nmsgid \"Status\"\nmsgstr \"<b>Lage</b>\"\n")
+    let (loaded, bad) = freemix.catalog.catalog_from_po("de.po", "de", text)
+    assert bad.is_empty()
+    let .Some(file) = loaded else { return [] }
+    [move file].to_vec()
+}
+
+test "catalogs: served pages are right to left in the pseudo-locale and keep their language" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(bindings()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, freemix.ingress.Editors.Unavailable,
+        freemix.catalog.Catalogs.Loaded(german()) } {
+        provide { TallyDesk.Off, WebPreviews.Off, LocalizedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+            for path in ["/operator", "/inputs", "/status", "/whoami", "/tally", "/titles", "/mixer"] {
+                let html = server.call(get("${path}?lang=ar-XB", jar)).body_text()?
+                if !html.starts_with("<!doctype html><html lang='ar-XB' dir='rtl'>") { assert html == path }
+                assert sided(styles(html)) == "" && styles(html).contains("margin-inline-end:auto")
+                assert !freemix.catalog.catalog_marked(html) && !html.contains("\u{3}")
+                // Links stay in this language; the other built-in one is offered.
+                assert html.contains("?lang=ar-XB&amp;") && html.contains(">Español</a>")
+                for tag in ["en", "es", "fr"] {
+                    let other = server.call(get("${path}?lang=${tag}", jar)).body_text()?
+                    assert other.starts_with("<!doctype html><html lang='${if tag == "es" { "es" } else { "en" }}' dir='ltr'>")
+                    assert !freemix.catalog.catalog_marked(other)
+                }
+            }
+            // One file changes its own messages, as words and never as tags.
+            let page = server.call(get("/inputs?lang=de-AT", jar)).body_text()?
+            assert page.starts_with("<!doctype html><html lang='de-AT' dir='ltr'>") || page.starts_with("<!doctype html><html lang='de' dir='ltr'>")
+            assert page.contains("Eingänge") && page.contains("&lt;b&gt;Lage&lt;/b&gt;") && !page.contains("<b>Lage</b>") && page.contains("Operator")
+            // A form comes back in the language that it was sent from.
+            let first = server.get("/operator?lang=ar-XB")
+            assert first.body_text()?.contains(" dir='rtl'>")
+            let sent = server.call(post("/login?lang=ar-XB", extract(first, CHALLENGE), "token=read-only&csrf=${csrf_value(first)}&page=%2Foperator"))
+            assert sent.status == 303 && sent.header("Location") == .Some("/operator?lang=ar-XB&live=0")
+        } }
+        let start = localized_start_page(true, "ar-XB")
+        let .Text(html) = start.body.clone() else { assert false; return }
+        assert html.starts_with("<!doctype html><html lang='ar-XB' dir='rtl'>") && html.contains("href='/?lang=de'") && html.contains("href='/freemix-ca.crt'")
+    }
+}
+
+test "catalogs: a page without files is the one it was" {
+    for spanish in [false, true] {
+        let page = start_page(true, spanish)
+        let .Text(html) = page.body.clone() else { assert false; return }
+        assert !freemix.catalog.catalog_marked(html) && html.contains(if spanish { "<h1>Consola web</h1>" } else { "<h1>Web console</h1>" })
+    }
+}
+
+test "catalogs: names from the show keep their own direction" {
+    for name in ["كاميرا 1", "מצלמה <2>"] {
+        assert named(name) == "<bdi>${esc(name)}</bdi>" && !named(name).contains("<2>")
+    }
+    // A name cannot act as a text of the page.
+    let odd = "a\u{1}Inputs\u{3}Entradas\u{2}b"
+    assert !freemix.catalog.catalog_marked(named(odd)) && !named(odd).contains("\u{2}")
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[0].name = "كاميرا"
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        freemix.ingress.Authority.ControlLive(freemix.control.ControlConfig.demo().with_initial_show(show)),
+        freemix.api.TokenAuthenticator.Memory(bindings()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        provide { Browser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+            assert server.call(get("/inputs", jar)).body_text()?.contains(" · <bdi>كاميرا</bdi></h3>")
+        } }
+    }
+}

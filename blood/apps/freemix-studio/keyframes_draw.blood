@@ -153,15 +153,18 @@ priv fn kf_box(mut p: KfPicture, corners: [(f64, f64)], ink: (u8, u8, u8), thick
 priv fn keyframes_graph_picture(s: KeyframesState) -> KfPicture {
     let p = kf_blank(KF_GRAPH_W, KF_GRAPH_H)
     kf_ruled(mut p, s, KF_GRAPH_W, KF_GRAPH_H)
-    if s.low <= 0 && s.high >= 0 { kf_fill(mut p, 0.0, kf_y(s, 0.0), KF_GRAPH_W, 0.5, KF_LINE_INK) }
+    let colored = s.channel.is_color()
+    if colored { kf_color_strip(mut p, s) }
+    if !colored && s.low <= 0 && s.high >= 0 { kf_fill(mut p, 0.0, kf_y(s, 0.0), KF_GRAPH_W, 0.5, KF_LINE_INK) }
     kf_fill(mut p, kf_x(s, s.head.to_f64(), KF_GRAPH_W) - 0.5, 0.0, 1.5, KF_GRAPH_H, KF_HEAD_INK)
     let .Some(t) = kf_track(s) else {
-        kf_fill(mut p, 0.0, kf_y(s, kf_value(s, 0.0).to_f64()), KF_GRAPH_W, 1.0, KF_LINE_INK)
+        if !colored { kf_fill(mut p, 0.0, kf_y(s, kf_value(s, 0.0).to_f64()), KF_GRAPH_W, 1.0, KF_LINE_INK) }
         return p
     }
     let old: (f64, f64) = (0.0, kf_y(s, t.at(kf_time(s, 0.0, KF_GRAPH_W))))
     let steps = (KF_GRAPH_W / 2.0).to_u64()
     for i in 1..=steps {
+        if colored { break }
         let x = i.to_f64() * 2.0
         let next = (x, kf_y(s, t.at(kf_time(s, x, KF_GRAPH_W))))
         kf_line(mut p, old, next, 1.5, KF_CURVE_INK)
@@ -177,7 +180,7 @@ priv fn keyframes_graph_picture(s: KeyframesState) -> KfPicture {
         let x = kf_x(s, k.time.to_f64(), KF_GRAPH_W)
         if x < -8.0 || x > KF_GRAPH_W + 8.0 { continue }
         let chosen = s.edit.marks.contains(freemix.animation.KeyMark { target: t.target, channel: t.channel, time: k.time })
-        kf_diamond(mut p, x, kf_y(s, k.value.to_f64()), 5.5, if chosen { KF_PICK_INK } else { KF_KEY_INK })
+        kf_diamond(mut p, x, kf_key_y(s, s.channel, k.value), 5.5, if chosen { KF_PICK_INK } else { KF_KEY_INK })
     }
     p
 }

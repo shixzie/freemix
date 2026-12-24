@@ -12,7 +12,7 @@ priv fn sbu_state() -> freemix.protocol.TitleState {
 }
 
 priv fn sbu_row(kind: freemix.protocol.ClockDeskKind, state: freemix.protocol.ProductionClockState) -> freemix.protocol.ClockDeskRow {
-    let definition = freemix.protocol.ClockDeskDefinition { clock: 3, name: "Game", kind }
+    let definition = freemix.protocol.ClockDeskDefinition { clock: 3, name: "Game", kind: kind.clone() }
     freemix.protocol.ClockDeskRow { fingerprint: definition.fingerprint(), definition, state, value_ms: .Some(60_000), text: "00:01:00" }
 }
 

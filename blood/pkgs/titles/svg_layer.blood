@@ -1,0 +1,982 @@
+namespace freemix.titles
+
+// Reads a still SVG drawing into parts that can be painted at any size:
+// outlines with transforms, solid colors, gradients, patterns, strokes, faded
+// groups, clip paths, masks, soft shadows, pictures inside the file, and text
+// in the title's own fonts. Nothing outside the document is opened and nothing
+// in it runs. What is left out is listed in `warnings`.
+//
+// Colors blend in sRGB as SVG says, whatever `color-interpolation` asks for.
+
+/// Largest drawing inside a title, as its text is saved.
+pub const MAX_SVG_LAYER_BYTES: u64 = 32_768
+/// Largest file that can be imported.
+pub const MAX_SVG_FILE_BYTES: u64 = 4_194_304
+const MAX_SVG_WARNINGS: u64 = 64
+/// `use` inside what a `use` shows.
+const MAX_SVG_USE_DEPTH: u64 = 8
+/// Elements visited, counting those a `use` repeats.
+const MAX_SVG_VISITS: u64 = 16_384
+const MAX_SVG_STOPS: u64 = 256
+const MAX_SVG_DASHES: u64 = 64
+
+/// Something in the file that the drawing does without.
+@derive(Eq, Show, std.Json)
+pub enum SvgWarning {
+    /// An element of this name was left out, such as `text` or `image`.
+    Element { name: str }
+    /// A property was ignored, such as `filter`, `mask` or `clip-path`.
+    Property { name: str }
+    /// A reference to an id that the file does not have.
+    MissingReference { id: str }
+    /// Rules of a style sheet were ignored; only `style` attributes count.
+    StyleSheet
+    /// An object that draws nothing was left out.
+    EmptyObject { name: str }
+    /// Text asks for this font, which the title does not have. Another of the
+    /// title's fonts draws it; without any it is left out.
+    Font { family: str }
+}
+
+/// One line for an operator.
+pub fn SvgWarning.message(w: SvgWarning) -> str {
+    match w {
+        .Element { name } => "'${name}' was left out"
+        .Property { name } => "'${name}' was ignored"
+        .MissingReference { id } => "nothing in the file is called '${id}'"
+        .StyleSheet => "style sheet rules were ignored; colors may differ"
+        .EmptyObject { name } => "'${name}' draws nothing and was left out"
+        .Font { family } => "the title has no font '${family}'; text may look different or be missing"
+    }
+}
+
+/// A word for the loss that repeats no text of the file, for readers who may
+/// not see it: the SVG name that was left out, or `reference`, `style`,
+/// `empty` or `other`. At most 32 letters, digits and hyphens.
+pub fn SvgWarning.word(w: SvgWarning) -> str {
+    match w {
+        .Element { name } | .Property { name } => {
+            if name.is_empty() || name.len() > 32 { return "other" }
+            for c in std.bytes.of_str(name) {
+                if !((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45) { return "other" }
+            }
+            name.clone()
+        }
+        .MissingReference { .. } => "reference"
+        .StyleSheet => "style"
+        .EmptyObject { .. } => "empty"
+        .Font { .. } => "font"
+    }
+}
+
+@derive(Copy)
+enum VectorPaint {
+    None
+    Solid { color: Color }
+    /// An index into the drawing's gradients.
+    Gradient { index: u64 }
+    /// An index into the drawing's pictures.
+    Picture { index: u64 }
+    /// An index into the drawing's patterns.
+    Pattern { index: u64 }
+}
+
+@derive(Copy)
+enum GradientSpread { Pad, Reflect, Repeat }
+
+struct VectorGradient {
+    radial: bool
+    /// Linear from `x1, y1` to `x2, y2`. Radial about `x1, y1` with radius
+    /// `radius`, brightest at `x2, y2`.
+    x1: f64
+    y1: f64
+    x2: f64
+    y2: f64
+    radius: f64
+    /// From the part's units to the gradient's.
+    back: Affine
+    spread: GradientSpread
+    stops: Vec<(f64, Color)>
+}
+
+struct VectorPart {
+    segs: Vec<PathSeg>
+    t: Affine
+    fill: VectorPaint
+    fill_opacity: f64
+    even_odd: bool
+    stroke: VectorPaint
+    stroke_opacity: f64
+    line: VectorStroke
+    /// The stroke keeps its width in the drawing's own pixels, whatever `t`.
+    steady: bool = false
+}
+
+enum VectorOp {
+    Part { part: VectorPart }
+    /// Everything up to the matching `Close` is one picture, which then goes
+    /// through an effect, through the last `masks` masks, and is faded.
+    Open
+    Close { opacity: f64, masks: u64, effect: Option<u64> }
+    /// Everything up to the matching `Unclip` shows only inside this outline.
+    Clip { segs: Vec<PathSeg>, t: Affine, even_odd: bool }
+    Unclip
+    /// Everything up to the matching `Masked` is not shown but becomes a mask:
+    /// by its brightness, or else by its opacity alone.
+    Mask
+    Masked { bright: bool }
+}
+
+/// How the drawing's own units fill a rectangle.
+@derive(Copy)
+struct VectorView {
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+    /// 0 for the near edge, 1 for the far one.
+    align_x: f64
+    align_y: f64
+    slice: bool
+    stretch: bool
+    /// The size the file asks for, in pixels.
+    natural_width: f64
+    natural_height: f64
+}
+
+fn VectorView.fit(v: VectorView, x: f64, y: f64, width: f64, height: f64) -> Affine {
+    let sx = width / v.width
+    let sy = height / v.height
+    if !v.stretch {
+        sx = if v.slice { std.f64.max(sx, sy) } else { std.f64.min(sx, sy) }
+        sy = sx
+    }
+    Affine.new(sx, 0.0, 0.0, sy, x + (width - v.width * sx) * v.align_x - v.x * sx, y + (height - v.height * sy) * v.align_y - v.y * sy)
+}
+
+struct VectorArt {
+    view: VectorView
+    ops: Vec<VectorOp>
+    gradients: Vec<VectorGradient>
+    pictures: Vec<VectorPicture>
+    patterns: Vec<VectorPattern>
+    effects: Vec<VectorEffect>
+    warnings: Vec<SvgWarning>
+    /// Whether what it looks like depends on the title's fonts.
+    text: bool
+}
+
+fn VectorArt.new(view: VectorView) -> VectorArt {
+    VectorArt { view, ops: [], gradients: [], pictures: [], patterns: [], effects: [], warnings: [], text: false }
+}
+
+// ------------------------------- values -------------------------------
+
+fn svg_error(e: ArchivedError) -> SvgError {
+    match e {
+        .Malformed { detail } => .Malformed { detail: detail.clone() }
+        .Unsupported { detail } => .Unsupported { detail: detail.clone() }
+        .Limit { detail } => .Limit { detail: detail.clone() }
+    }
+}
+
+/// An attribute without a namespace, trimmed.
+fn svg_attr(node: XamlNode, name: str) -> Option<str> {
+    for a in node.attrs { if a.space == .Plain && a.name == name { return .Some(a.value.trim().clone()) } }
+    .None
+}
+
+/// Absolute CSS units and percentages of `whole`.
+fn svg_length(text: str, whole: f64) -> f64 fails { SvgError } {
+    let r = NumberReader.new(text)
+    let value = r.bare()?
+    let unit = text_from(r)
+    match std.text.ascii_lower_str(unit) {
+        "" | "px" => value
+        "%" => value * whole / 100.0
+        "pt" => value * 4.0 / 3.0
+        "pc" => value * 16.0
+        "in" => value * 96.0
+        "cm" => value * 96.0 / 2.54
+        "mm" => value * 96.0 / 25.4
+        _ => fail SvgError.Unsupported { detail: "a length in '${psd_clean_name(unit)}'" }
+    }
+}
+
+/// What a reader has not read yet, without the spaces around it.
+fn text_from(r: NumberReader) -> str {
+    let rest = std.text.from_utf8_slice(r.data.view_of()[r.at..r.data.len()]) catch { _ => return "?" }
+    rest.trim().clone()
+}
+
+/// A number from 0 to 1, or a percentage.
+fn svg_share(text: str) -> f64 fails { SvgError } {
+    let r = NumberReader.new(text)
+    let value = r.bare()?
+    let unit = text_from(r)
+    if unit == "%" { value = value / 100.0 } else if !unit.is_empty() { fail svg_bad("an opacity is malformed") }
+    unit_clamp(value)
+}
+
+fn svg_numbers(text: str, most: u64) -> Vec<f64> fails { SvgError } {
+    let r = NumberReader.new(text)
+    let out: Vec<f64> = []
+    while !r.done() {
+        if out.len() >= most { fail svg_bad("a list has too many numbers") }
+        out.push(r.next()?)
+    }
+    out
+}
+
+/// `hsl()` and `hsla()`: a hue in degrees, two percentages and an opacity.
+fn svg_hsl(word: str) -> Option<Color> {
+    let open = std.text.find(word, "(") catch { _ => return .None }
+    if !word.ends_with(")") { return .None }
+    let r = NumberReader.new(word[open + 1..word.len() - 1])
+    let v: Vec<f64> = []
+    while !r.done() {
+        if v.len() == 4 { return .None }
+        let value = r.bare() catch { _ => return .None }
+        let percent = r.at < r.data.len() && r.data[r.at] == 37
+        if percent { r.at += 1 }
+        if v.is_empty() {
+            if percent { return .None }
+            // `deg` may follow; no other unit is read.
+            if r.at + 3 <= r.data.len() && r.data[r.at] == 'd' && r.data[r.at + 1] == 'e' && r.data[r.at + 2] == 'g' { r.at += 3 }
+        } else if v.len() < 3 && !percent { return .None }
+        v.push(if v.is_empty() { std.f64.rem_euclid(value, 360.0) / 30.0 } else { unit_clamp(if percent { value / 100.0 } else { value }) })
+        r.gap()
+        if v.len() == 3 && r.at < r.data.len() && r.data[r.at] == 47 { r.at += 1 }
+    }
+    if v.len() < 3 { return .None }
+    let reach = v[1] * std.f64.min(v[2], 1.0 - v[2])
+    let parts: Vec<u8> = []
+    for n in [0.0f64, 8.0, 4.0] {
+        let k = std.f64.rem_euclid(n + v[0], 12.0)
+        parts.push(opacity_byte(v[2] - reach * std.f64.max(-1.0, std.f64.min(std.f64.min(k - 3.0, 9.0 - k), 1.0))))
+    }
+    .Some(Color.new(parts[0], parts[1], parts[2], if v.len() == 4 { opacity_byte(v[3]) } else { 255 }))
+}
+
+/// Hex, `rgb()`, `hsl()` with or without opacity, and the named colors. `None` for anything else.
+fn svg_color(text: str) -> Option<Color> {
+    let word = std.text.ascii_lower_str(text.trim())
+    if word.starts_with("#") {
+        // XAML puts alpha first, SVG last.
+        let n = word.len()
+        if n == 5 { return xaml_color("#${word[4..5]}${word[1..4]}") }
+        if n == 9 { return xaml_color("#${word[7..9]}${word[1..7]}") }
+        return xaml_color(word)
+    }
+    if word == "transparent" { return .Some(COLOR_TRANSPARENT) }
+    if word == "rebeccapurple" { return .Some(Color.rgb(102, 51, 153)) }
+    if word.starts_with("hsl(") || word.starts_with("hsla(") { return svg_hsl(word) }
+    if !word.starts_with("rgb") { return xaml_color(word.replace("grey", "gray")) }
+    let open = if word.starts_with("rgba(") { 5u64 } else if word.starts_with("rgb(") { 4u64 } else { return .None }
+    if !word.ends_with(")") { return .None }
+    let r = NumberReader.new(word[open..word.len() - 1])
+    let parts: Vec<u8> = []
+    while !r.done() {
+        if parts.len() == 4 { return .None }
+        let value = r.bare() catch { _ => return .None }
+        let whole: f64 = if parts.len() == 3 { 1.0 } else { 255.0 }
+        if r.at < r.data.len() && r.data[r.at] == 37 {
+            r.at += 1
+            whole = 100.0
+        }
+        parts.push(opacity_byte(value / whole))
+        r.gap()
+        if parts.len() == 3 && r.at < r.data.len() && r.data[r.at] == 47 { r.at += 1 }
+    }
+    if parts.len() < 3 { return .None }
+    .Some(Color.new(parts[0], parts[1], parts[2], if parts.len() == 4 { parts[3] } else { 255 }))
+}
+
+fn svg_transform(text: str) -> Affine fails { SvgError } {
+    let out = Affine.identity()
+    let rest = text.trim().clone()
+    if rest == "none" { return out }
+    while !rest.is_empty() {
+        let open = std.text.find(rest, "(") catch { _ => fail svg_bad("a transform is malformed") }
+        let close = std.text.find(rest, ")") catch { _ => fail svg_bad("a transform is malformed") }
+        if close < open { fail svg_bad("a transform is malformed") }
+        let name = rest[0..open].trim().clone()
+        let v = svg_numbers(rest[open + 1..close], 6)?
+        let n = v.len()
+        let turn: f64 = if n > 0 { v[0] * std.f64.PI / 180.0 } else { 0.0 }
+        let step = if name == "matrix" && n == 6 { Affine.new(v[0], v[1], v[2], v[3], v[4], v[5]) }
+            else if name == "translate" && (n == 1 || n == 2) { Affine.new(1.0, 0.0, 0.0, 1.0, v[0], if n == 2 { v[1] } else { 0.0 }) }
+            else if name == "scale" && (n == 1 || n == 2) { Affine.new(v[0], 0.0, 0.0, v[n - 1], 0.0, 0.0) }
+            else if name == "rotate" && (n == 1 || n == 3) {
+                let (sin, cos) = turn_of(std.f64.rem_euclid(v[0], 360.0))
+                let x: f64 = if n == 3 { v[1] } else { 0.0 }
+                let y: f64 = if n == 3 { v[2] } else { 0.0 }
+                Affine.new(cos, sin, 0.0 - sin, cos, x - cos * x + sin * y, y - sin * x - cos * y)
+            }
+            else if name == "skewX" && n == 1 { Affine.new(1.0, 0.0, std.f64.tan(turn), 1.0, 0.0, 0.0) }
+            else if name == "skewY" && n == 1 { Affine.new(1.0, std.f64.tan(turn), 0.0, 1.0, 0.0, 0.0) }
+            else { fail svg_bad("a transform is malformed") }
+        out = out.after(step)
+        if !out.sane() { fail svg_big("a transform is too large") }
+        rest = rest[close + 1..rest.len()].trim().clone()
+        if rest.starts_with(",") { rest = rest[1..rest.len()].trim().clone() }
+    }
+    out
+}
+
+/// The viewport an element describes. `width` and `height` are used where it
+/// gives no size of its own.
+fn svg_view(node: XamlNode, width: Option<f64>, height: Option<f64>) -> VectorView fails { SvgError } {
+    let v = VectorView { x: 0.0, y: 0.0, width: width ?? 300.0, height: height ?? 150.0, align_x: 0.5, align_y: 0.5, slice: false,
+        stretch: false, natural_width: width ?? 300.0, natural_height: height ?? 150.0 }
+    let .Some(text) = svg_attr(node, "viewBox") else { return v }
+    let box = svg_numbers(text, 4)?
+    if box.len() != 4 || !(box[2] > 0.0) || !(box[3] > 0.0) { fail svg_bad("the viewBox is malformed") }
+    v.x = box[0]
+    v.y = box[1]
+    v.width = box[2]
+    v.height = box[3]
+    // One given side brings the other along.
+    v.natural_width = width ?? (if height is .Some(h) { h * box[2] / box[3] } else { box[2] })
+    v.natural_height = height ?? (v.natural_width * box[3] / box[2])
+    svg_aspect(v, svg_attr(node, "preserveAspectRatio") ?? "")?
+}
+
+/// The view with `preserveAspectRatio` applied.
+fn svg_aspect(given: VectorView, aspect: str) -> VectorView fails { SvgError } {
+    let v = given
+    if aspect.is_empty() { return v }
+    let words = std.text.split(aspect, " ").filter { w => !w.is_empty() }
+    if words[0] == "none" {
+        v.stretch = true
+        return v
+    }
+    let word = words[0].clone()
+    let across: Option<f64> = if word.starts_with("xMin") { .Some(0.0) } else if word.starts_with("xMid") { .Some(0.5) } else if word.starts_with("xMax") { .Some(1.0) } else { .None }
+    let down: Option<f64> = if word.ends_with("YMin") { .Some(0.0) } else if word.ends_with("YMid") { .Some(0.5) } else if word.ends_with("YMax") { .Some(1.0) } else { .None }
+    let mode = if words.len() > 1 { words[1].clone() } else { "meet" }
+    if word.len() != 8 || across.is_none() || down.is_none() || words.len() > 2 || !(mode is "meet" | "slice") {
+        fail svg_bad("preserveAspectRatio is malformed")
+    }
+    v.align_x = across ?? 0.5
+    v.align_y = down ?? 0.5
+    v.slice = mode == "slice"
+    v
+}
+
+/// A size on the root; percentages and `auto` leave it to the viewBox.
+fn svg_side(node: XamlNode, name: str) -> Option<f64> fails { SvgError } {
+    let .Some(text) = svg_attr(node, name) else { return .None }
+    if text == "auto" || text.ends_with("%") { return .None }
+    let value = svg_length(text, 0.0)?
+    if !(value > 0.0) { fail svg_bad("the drawing's size must be positive") }
+    .Some(value)
+}
+
+// ------------------------------- styles -------------------------------
+
+/// A paint before its gradient is looked up.
+@derive(Eq)
+enum SvgInk {
+    None
+    Current
+    Solid { color: Color }
+    Server { id: str }
+}
+
+struct SvgLook {
+    fill: SvgInk
+    stroke: SvgInk
+    color: Color
+    fill_opacity: f64
+    stroke_opacity: f64
+    even_odd: bool
+    line: VectorStroke
+    visible: bool
+    clip_even_odd: bool
+    font: SvgFont
+    /// What follows belongs to one element and is not passed on.
+    opacity: f64
+    shown: bool
+    steady: bool = false
+    clip: Option<str> = .None
+    mask: Option<str> = .None
+    filter: str = ""
+}
+
+fn SvgLook.start() -> SvgLook {
+    SvgLook {
+        fill: .Solid { color: COLOR_BLACK }, stroke: .None, color: COLOR_BLACK, fill_opacity: 1.0, stroke_opacity: 1.0, even_odd: false,
+        line: VectorStroke { width: 1.0, cap: .Butt, join: .Miter, miter: 4.0, dashes: [], dash_offset: 0.0 },
+        visible: true, clip_even_odd: false, font: SvgFont.start(), opacity: 1.0, shown: true,
+    }
+}
+
+struct SvgBuild {
+    nodes: Vec<XamlNode>
+    ids: Map<str, u64>
+    art: VectorArt
+    segments: u64
+    visits: u64
+    /// Targets of the `use` elements, clip paths, masks and patterns being
+    /// drawn, outermost first.
+    using: Vec<u64>
+    /// Inside a clip path only outlines count, and they are filled.
+    clipping: bool = false
+    /// Pixels of the pictures read so far.
+    pixels: u64 = 0
+}
+
+fn SvgBuild.warn(mut b: SvgBuild, w: SvgWarning) {
+    if b.art.warnings.len() < MAX_SVG_WARNINGS && !b.art.warnings.contains(w) { b.art.warnings.push(w.clone()) }
+}
+
+/// The id a reference names. Anything but `#id` points outside the document.
+fn svg_local(text: str) -> str fails { SvgError } {
+    let word = text.trim()
+    if !word.starts_with("#") || word.len() < 2 { fail SvgError.Unsafe { detail: "a reference to something outside the file" } }
+    word[1..word.len()].clone()
+}
+
+fn svg_href(node: XamlNode) -> Option<str> {
+    for a in node.attrs { if a.name == "href" && a.space is .Plain | .Xlink { return .Some(a.value.trim().clone()) } }
+    .None
+}
+
+/// `None` when the value is not one this reader knows.
+fn svg_ink(text: str) -> Option<SvgInk> fails { SvgError } {
+    let word = text.trim()
+    if word == "none" { return .Some(.None) }
+    if std.text.ascii_lower_str(word) == "currentcolor" { return .Some(.Current) }
+    if word.starts_with("url(") {
+        // A color after the address would only be used if it were missing.
+        let close = std.text.find(word, ")") catch { _ => return .None }
+        let inner = word[4..close].trim().replace("\"", "").replace("'", "")
+        return .Some(.Server { id: svg_local(inner)? })
+    }
+    if svg_color(word) is .Some(color) { .Some(.Solid { color }) } else { .None }
+}
+
+/// Sets one property. As in CSS, a value that makes no sense changes nothing;
+/// here it is also listed.
+fn SvgBuild.property(mut b: SvgBuild, mut s: SvgLook, name: str, text: str, diagonal: f64) fails { SvgError } {
+    if text == "inherit" { return }
+    let known = true
+    match name {
+        "fill" => if svg_ink(text)? is .Some(ink) { s.fill = ink } else { known = false }
+        "stroke" => if svg_ink(text)? is .Some(ink) { s.stroke = ink } else { known = false }
+        "color" => if svg_color(text) is .Some(color) { s.color = color } else { known = false }
+        "fill-opacity" => s.fill_opacity = svg_share(text)?
+        "stroke-opacity" => s.stroke_opacity = svg_share(text)?
+        "opacity" => s.opacity = svg_share(text)?
+        "fill-rule" => if text is "evenodd" | "nonzero" { s.even_odd = text == "evenodd" } else { known = false }
+        "clip-rule" => if text is "evenodd" | "nonzero" { s.clip_even_odd = text == "evenodd" } else { known = false }
+        "stroke-width" => {
+            let width = svg_length(text, diagonal)?
+            if width >= 0.0 { s.line.width = width } else { known = false }
+        }
+        "stroke-miterlimit" => {
+            let limit = svg_length(text, 0.0)?
+            if limit >= 1.0 { s.line.miter = limit } else { known = false }
+        }
+        "stroke-linecap" => match text { "butt" => s.line.cap = .Butt, "round" => s.line.cap = .Round, "square" => s.line.cap = .Square, _ => known = false }
+        "stroke-linejoin" => match text { "miter" => s.line.join = .Miter, "round" => s.line.join = .Round, "bevel" => s.line.join = .Bevel, _ => known = false }
+        "stroke-dasharray" => {
+            let dashes: Vec<f64> = []
+            if text != "none" {
+                for part in std.text.split(text.replace(",", " "), " ") {
+                    if part.trim().is_empty() { continue }
+                    if dashes.len() >= MAX_SVG_DASHES { fail svg_big("a dash pattern is too long") }
+                    let length = svg_length(part, diagonal)?
+                    if length < 0.0 { known = false }
+                    dashes.push(length)
+                }
+            }
+            if known { s.line.dashes = dashes }
+        }
+        "stroke-dashoffset" => s.line.dash_offset = svg_length(text, diagonal)?
+        "display" => s.shown = text != "none"
+        "visibility" => s.visible = text == "visible"
+        "vector-effect" => if text is "none" | "non-scaling-stroke" { s.steady = text != "none" } else { known = false }
+        "clip-path" | "mask" => {
+            let id: Option<str> = .None
+            if text != "none" {
+                if svg_ink(text)? is .Some(.Server { id: found }) { id = .Some(found.clone()) } else { known = false }
+            }
+            if name == "mask" { s.mask = id } else { s.clip = id }
+        }
+        "filter" => s.filter = if text == "none" { "" } else { text.clone() }
+        "marker" | "marker-start" | "marker-mid" | "marker-end" | "transform-origin" => known = text == "none"
+        "mix-blend-mode" | "paint-order" => known = text == "normal"
+        _ => known = s.font.property(name, text)
+    }
+    if !known { b.warn(.Property { name: name.clone() }) }
+}
+
+fn SvgBuild.look(mut b: SvgBuild, node: XamlNode, parent: SvgLook, diagonal: f64) -> SvgLook fails { SvgError } {
+    let s = SvgLook { opacity: 1.0, shown: true, steady: false, clip: .None, mask: .None, filter: "", ..parent.clone() }
+    for a in node.attrs { if a.space == .Xml && a.name == "space" { s.font.preserve = a.value.trim() == "preserve" } }
+    let sheet: Option<str> = .None
+    for a in node.attrs {
+        // Event handlers, in any namespace.
+        if a.name.len() > 2 && a.name.starts_with("on") { fail SvgError.Unsafe { detail: "a script in '${psd_clean_name(a.name)}'" } }
+        if a.space != .Plain { continue }
+        if a.name == "style" { sheet = .Some(a.value.clone()) } else { b.property(mut s, a.name, a.value.trim(), diagonal)? }
+    }
+    if sheet is .Some(css) {
+        for rule in std.text.split(css, ";") {
+            if rule.trim().is_empty() { continue }
+            let colon = std.text.find(rule, ":") catch { _ => fail svg_bad("a style is malformed") }
+            let key: str = rule[0..colon].trim().clone()
+            let name: str = std.text.ascii_lower_str(key).clone()
+            let given: str = rule[colon + 1..rule.len()].clone()
+            // Nothing here competes, so importance changes nothing.
+            if given.trim().ends_with("!important") { given = given[0..given.trim_end().len() - 10].clone() }
+            let value: str = given.trim().clone()
+            if name is "transform" | "d" | "x" | "y" | "cx" | "cy" | "r" | "rx" | "ry" | "width" | "height" {
+                b.warn(.Property { name })
+            } else { b.property(mut s, name, value, diagonal)? }
+        }
+    }
+    if b.clipping {
+        // Color, softness and opacity say nothing about where a clip lies.
+        return SvgLook { fill: .Solid { color: COLOR_WHITE }, stroke: .None, fill_opacity: 1.0, opacity: 1.0, even_odd: s.clip_even_odd,
+            mask: .None, filter: "", ..s }
+    }
+    s
+}
+
+// ------------------------------- gradients -------------------------------
+
+/// The outline's box, close enough for painting: sixteen points on a curve.
+fn path_box(segs: [PathSeg]) -> Option<SvgBox> {
+    let x0 = std.f64.INFINITY
+    let y0 = std.f64.INFINITY
+    let x1 = std.f64.NEG_INFINITY
+    let y1 = std.f64.NEG_INFINITY
+    let at = VectorPoint { x: 0.0, y: 0.0 }
+    let points: Vec<VectorPoint> = []
+    for seg in segs {
+        points.clear()
+        match seg {
+            .Move { x, y } | .Line { x, y } => points.push(VectorPoint { x, y })
+            .Cubic { x1: ax, y1: ay, x2: bx, y2: by, x, y } => for i in 1..=16u64 {
+                let t = i.to_f64() / 16.0
+                let u = 1.0 - t
+                points.push(VectorPoint {
+                    x: u * u * u * at.x + 3.0 * u * u * t * ax + 3.0 * u * t * t * bx + t * t * t * x,
+                    y: u * u * u * at.y + 3.0 * u * u * t * ay + 3.0 * u * t * t * by + t * t * t * y,
+                })
+            }
+            .Close => {}
+        }
+        for p in points {
+            x0 = std.f64.min(x0, p.x)
+            y0 = std.f64.min(y0, p.y)
+            x1 = std.f64.max(x1, p.x)
+            y1 = std.f64.max(y1, p.y)
+            at = p
+        }
+    }
+    if x0 <= x1 { .Some(SvgBox { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }) } else { .None }
+}
+
+@derive(Copy)
+struct SvgBox {
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+}
+
+/// From 0..1 across the box to the box; `None` across nothing.
+fn svg_unit_box(box: Option<SvgBox>) -> Option<Affine> {
+    let .Some(b) = box else { return .None }
+    if b.width > 0.0 && b.height > 0.0 { .Some(Affine.new(b.width, 0.0, 0.0, b.height, b.x, b.y)) } else { .None }
+}
+
+/// The value from the gradient itself or from those it refers to.
+fn SvgBuild.chained(b: SvgBuild, chain: [u64], name: str) -> Option<str> {
+    for i in chain { if svg_attr(b.nodes[i], name) is .Some(text) { return .Some(text) } }
+    .None
+}
+
+/// The element and those it takes missing attributes from.
+fn SvgBuild.chain(b: SvgBuild, first: u64) -> Vec<u64> fails { SvgError } {
+    let chain: Vec<u64> = [first]
+    while svg_href(b.nodes[chain[chain.len() - 1]]) is .Some(link) {
+        let .Some(next) = b.ids.lookup(svg_local(link)?) else { break }
+        if chain.contains(next) || chain.len() >= MAX_SVG_USE_DEPTH { fail svg_bad("gradients refer to each other in a circle") }
+        chain.push(next)
+    }
+    chain
+}
+
+fn SvgBuild.stops(mut b: SvgBuild, index: u64) -> Vec<(f64, Color)> fails { SvgError } {
+    let out: Vec<(f64, Color)> = []
+    for i in index + 1..b.nodes[index].end {
+        let node = b.nodes[i].clone()
+        if node.space != .Svg || node.name != "stop" || node.parent != .Some(index) { continue }
+        if out.len() >= MAX_SVG_STOPS { fail svg_big("a gradient has too many stops") }
+        let color = COLOR_BLACK
+        let opacity: f64 = 1.0
+        let pairs: Vec<(str, str)> = []
+        for a in node.attrs {
+            if a.space != .Plain { continue }
+            if a.name != "style" { pairs.push((a.name.clone(), a.value.trim().clone())) }
+        }
+        for rule in std.text.split(svg_attr(node, "style") ?? "", ";") {
+            let colon = std.text.find(rule, ":") catch { _ => continue }
+            pairs.push((rule[0..colon].trim().clone(), rule[colon + 1..rule.len()].trim().clone()))
+        }
+        for pair in pairs {
+            if pair.0 == "stop-color" {
+                if svg_color(pair.1) is .Some(c) { color = c } else { b.warn(.Property { name: "stop-color" }) }
+            }
+            if pair.0 == "stop-opacity" { opacity = svg_share(pair.1)? }
+        }
+        let at = svg_share(svg_attr(node, "offset") ?? "0")?
+        // Offsets never go back.
+        if out.len() > 0 { at = std.f64.max(at, out[out.len() - 1].0) }
+        color.a = opacity_byte(color.a.to_f64() / 255.0 * opacity)
+        out.push((at, color))
+    }
+    out
+}
+
+fn SvgBuild.gradient(mut b: SvgBuild, fonts: TitleAssets, id: str, box: Option<SvgBox>, view: VectorView) -> VectorPaint fails { SvgError } {
+    let .Some(first) = b.ids.lookup(id) else {
+        b.warn(.MissingReference { id: psd_clean_name(id) })
+        return .None
+    }
+    if b.nodes[first].name == "pattern" { return b.pattern(fonts, first, box, view)? }
+    if !(b.nodes[first].name is "linearGradient" | "radialGradient") {
+        b.warn(.Element { name: psd_clean_name(b.nodes[first].name) })
+        return .None
+    }
+    let chain = b.chain(first)?
+    let stops: Vec<(f64, Color)> = []
+    for i in chain { if stops.is_empty() { stops = b.stops(i)? } }
+    if stops.is_empty() { return .None }
+    let last = stops[stops.len() - 1].1
+    if stops.len() == 1 { return .Solid { color: last } }
+
+    let own_units = b.chained(chain, "gradientUnits") == .Some("userSpaceOnUse")
+    let place = Affine.identity()
+    let wide: f64 = 1.0
+    let high: f64 = 1.0
+    if own_units {
+        wide = view.width
+        high = view.height
+    } else {
+        // A gradient across nothing is not painted.
+        let .Some(unit) = svg_unit_box(box) else { return .None }
+        place = unit
+    }
+    if b.chained(chain, "gradientTransform") is .Some(text) { place = place.after(svg_transform(text)?) }
+    let .Some(back) = place.inverse() else { return .None }
+    let spread: GradientSpread = match (b.chained(chain, "spreadMethod") ?? "pad") { "reflect" => .Reflect, "repeat" => .Repeat, _ => .Pad }
+    let radial = b.nodes[first].name == "radialGradient"
+    let g = VectorGradient { radial, x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0, radius: 0.0, back, spread, stops: move stops }
+    if radial {
+        let diagonal = std.f64.hypot(wide, high) / std.f64.sqrt(2.0)
+        g.x1 = svg_length(b.chained(chain, "cx") ?? "50%", wide)?
+        g.y1 = svg_length(b.chained(chain, "cy") ?? "50%", high)?
+        g.radius = svg_length(b.chained(chain, "r") ?? "50%", diagonal)?
+        g.x2 = if b.chained(chain, "fx") is .Some(text) { svg_length(text, wide)? } else { g.x1 }
+        g.y2 = if b.chained(chain, "fy") is .Some(text) { svg_length(text, high)? } else { g.y1 }
+        if !(g.radius > 0.0) { return .Solid { color: last } }
+        // A focus on or past the rim moves just inside it.
+        let off = std.f64.hypot(g.x2 - g.x1, g.y2 - g.y1)
+        if off > g.radius * 0.999 {
+            g.x2 = g.x1 + (g.x2 - g.x1) * g.radius * 0.999 / off
+            g.y2 = g.y1 + (g.y2 - g.y1) * g.radius * 0.999 / off
+        }
+    } else {
+        g.x1 = svg_length(b.chained(chain, "x1") ?? "0%", wide)?
+        g.y1 = svg_length(b.chained(chain, "y1") ?? "0%", high)?
+        g.x2 = svg_length(b.chained(chain, "x2") ?? "100%", wide)?
+        g.y2 = svg_length(b.chained(chain, "y2") ?? "0%", high)?
+        if g.x1 == g.x2 && g.y1 == g.y2 { return .Solid { color: last } }
+    }
+    b.art.gradients.push(move g)
+    .Gradient { index: b.art.gradients.len() - 1 }
+}
+
+/// The gradient's color at `p`, in the part's units.
+fn VectorGradient.color_at(g: VectorGradient, p: VectorPoint) -> Color {
+    let q = g.back.at(p)
+    let t: f64 = 0.0
+    if g.radial {
+        // The circle through `q` on the way from the focus to the rim.
+        let dx = q.x - g.x2
+        let dy = q.y - g.y2
+        let ex = g.x1 - g.x2
+        let ey = g.y1 - g.y2
+        let a = g.radius * g.radius - ex * ex - ey * ey
+        let half = dx * ex + dy * ey
+        t = (std.f64.sqrt(std.f64.max(half * half + a * (dx * dx + dy * dy), 0.0)) - half) / a
+    } else {
+        let dx = g.x2 - g.x1
+        let dy = g.y2 - g.y1
+        t = ((q.x - g.x1) * dx + (q.y - g.y1) * dy) / (dx * dx + dy * dy)
+    }
+    match g.spread {
+        .Pad => {}
+        .Repeat => t = t - std.f64.floor(t)
+        .Reflect => {
+            t = std.f64.rem_euclid(t, 2.0)
+            if t > 1.0 { t = 2.0 - t }
+        }
+    }
+    let n = g.stops.len()
+    // Also taken by a position that is not a number.
+    if !(t > g.stops[0].0) { return g.stops[0].1 }
+    for i in 1..n {
+        let hi = g.stops[i]
+        if t >= hi.0 { continue }
+        let lo = g.stops[i - 1]
+        let share = (t - lo.0) / (hi.0 - lo.0)
+        return Color {
+            r: mixed(lo.1.r, hi.1.r, share), g: mixed(lo.1.g, hi.1.g, share), b: mixed(lo.1.b, hi.1.b, share), a: mixed(lo.1.a, hi.1.a, share),
+        }
+    }
+    g.stops[n - 1].1
+}
+
+fn mixed(a: u8, b: u8, share: f64) -> u8 { opacity_byte((a.to_f64() + (b.to_f64() - a.to_f64()) * share) / 255.0) }
+
+// ------------------------------- elements -------------------------------
+
+fn SvgBuild.length(b: SvgBuild, node: XamlNode, name: str, whole: f64) -> f64 fails { SvgError } {
+    if svg_attr(node, name) is .Some(text) { svg_length(text, whole)? } else { 0.0 }
+}
+
+/// A radius: `None` when it is left out or `auto`.
+fn svg_radius(node: XamlNode, name: str, whole: f64) -> Option<f64> fails { SvgError } {
+    let .Some(text) = svg_attr(node, name) else { return .None }
+    if text == "auto" { return .None }
+    let value = svg_length(text, whole)?
+    if value < 0.0 { fail svg_bad("'${name}' is negative") }
+    .Some(value)
+}
+
+/// The outline of a basic shape, or `None` for any other element.
+fn SvgBuild.outline(b: SvgBuild, node: XamlNode, view: VectorView, diagonal: f64) -> Option<Vec<PathSeg>> fails { SvgError } {
+    let out: Vec<PathSeg> = []
+    let w = view.width
+    let h = view.height
+    match node.name {
+        "path" => out = parse_path(svg_attr(node, "d") ?? "")?
+        "rect" => {
+            let width = svg_radius(node, "width", w)? ?? 0.0
+            let height = svg_radius(node, "height", h)? ?? 0.0
+            let rx = svg_radius(node, "rx", w)?
+            let ry = svg_radius(node, "ry", h)?
+            if width > 0.0 && height > 0.0 {
+                add_rect(mut out, b.length(node, "x", w)?, b.length(node, "y", h)?, width, height,
+                    std.f64.min(rx ?? (ry ?? 0.0), width / 2.0), std.f64.min(ry ?? (rx ?? 0.0), height / 2.0))?
+            }
+        }
+        "circle" => {
+            let r = svg_radius(node, "r", diagonal)? ?? 0.0
+            if r > 0.0 { add_ellipse(mut out, b.length(node, "cx", w)?, b.length(node, "cy", h)?, r, r)? }
+        }
+        "ellipse" => {
+            let rx = svg_radius(node, "rx", w)?
+            let ry = svg_radius(node, "ry", h)?
+            let x = rx ?? (ry ?? 0.0)
+            let y = ry ?? (rx ?? 0.0)
+            if x > 0.0 && y > 0.0 { add_ellipse(mut out, b.length(node, "cx", w)?, b.length(node, "cy", h)?, x, y)? }
+        }
+        "line" => {
+            add_seg(mut out, .Move { x: b.length(node, "x1", w)?, y: b.length(node, "y1", h)? })?
+            add_seg(mut out, .Line { x: b.length(node, "x2", w)?, y: b.length(node, "y2", h)? })?
+        }
+        "polyline" | "polygon" => {
+            let r = NumberReader.new(svg_attr(node, "points") ?? "")
+            while !r.done() {
+                let x = r.next()?
+                let y = r.next()?
+                add_seg(mut out, if out.is_empty() { PathSeg.Move { x, y } } else { PathSeg.Line { x, y } })?
+            }
+            if node.name == "polygon" && !out.is_empty() { add_seg(mut out, .Close)? }
+        }
+        _ => return .None
+    }
+    .Some(out)
+}
+
+fn SvgBuild.paint(mut b: SvgBuild, fonts: TitleAssets, ink: SvgInk, color: Color, box: Option<SvgBox>, view: VectorView) -> VectorPaint fails { SvgError } {
+    match ink {
+        .None => .None
+        .Current => .Solid { color }
+        .Solid { color: own } => .Solid { color: own }
+        .Server { id } => b.gradient(fonts, id, box, view)?
+    }
+}
+
+/// Draws the children of `index`.
+fn SvgBuild.children(mut b: SvgBuild, fonts: TitleAssets, index: u64, look: SvgLook, t: Affine, view: VectorView) fails { SvgError } {
+    let i = index + 1
+    let end = b.nodes[index].end
+    while i < end {
+        b.element(fonts, i, look, t, view)?
+        i = b.nodes[i].end
+    }
+}
+
+fn SvgBuild.count(mut b: SvgBuild, segments: u64) fails { SvgError } {
+    b.segments += segments
+    if b.segments > MAX_VECTOR_SEGMENTS { fail svg_big("the drawing has more than ${MAX_VECTOR_SEGMENTS} segments") }
+}
+
+fn SvgBuild.element(mut b: SvgBuild, fonts: TitleAssets, index: u64, parent: SvgLook, outer: Affine, view: VectorView) fails { SvgError } {
+    b.visits += 1
+    if b.visits > MAX_SVG_VISITS { fail svg_big("the drawing repeats too many elements") }
+    let node = b.nodes[index].clone()
+    // Text between elements, and what editors note down for themselves.
+    if node.name.is_empty() || node.space != .Svg { return }
+    match node.name {
+        "defs" | "title" | "desc" | "metadata" | "linearGradient" | "radialGradient" | "symbol" => return
+        // Drawn or reported where something uses them. Style sheets are
+        // already part of the elements they apply to.
+        "clipPath" | "mask" | "filter" | "marker" | "pattern" | "style" => return
+        "script" => fail SvgError.Unsafe { detail: "a script" }
+        "foreignObject" | "iframe" => fail SvgError.Unsafe { detail: "a document inside the drawing" }
+        _ => {}
+    }
+    let diagonal = std.f64.hypot(view.width, view.height) / std.f64.sqrt(2.0)
+    let look = b.look(node, parent, diagonal)?
+    let t = outer
+    if svg_attr(node, "transform") is .Some(text) {
+        t = t.after(svg_transform(text)?)
+        if !t.sane() { fail svg_big("a transform is too large") }
+    }
+    let outline = b.outline(node, view, diagonal)?
+    let group = node.name is "g" | "a" | "svg" | "use" | "text"
+    // A clip path takes outlines, one at a time.
+    if b.clipping && outline.is_none() && !(node.name is "use" | "text") { return }
+    if outline.is_none() && !group && node.name != "image" {
+        b.warn(.Element { name: psd_clean_name(node.name) })
+        return
+    }
+    if node.name == "image" && svg_href(node) is .Some(link) && !link.starts_with("data:") {
+        // A picture may only be named; its file is never opened.
+        fail SvgError.Unsafe { detail: "a picture outside the file" }
+    }
+    if !look.shown || look.opacity <= 0.0 { return }
+    let start = b.art.ops.len()
+    let left = look.opacity
+    if outline is .Some(segs) {
+        if !look.visible || segs.is_empty() { return }
+        b.count(segs.len())?
+        let box = path_box(segs)
+        let fill = b.paint(fonts, look.fill, look.color, box, view)?
+        let stroke = if look.line.width > 0.0 { b.paint(fonts, look.stroke, look.color, box, view)? } else { VectorPaint.None }
+        // A fill and the stroke over it fade as one picture.
+        let alone = (fill is .None || stroke is .None) && look.mask.is_none() && look.filter.is_empty()
+        let own: f64 = if alone { look.opacity } else { 1.0 }
+        if alone { left = 1.0 }
+        b.art.ops.push(.Part { part: VectorPart {
+            segs: segs.clone(), t, fill, fill_opacity: look.fill_opacity * own, even_odd: look.even_odd,
+            stroke, stroke_opacity: look.stroke_opacity * own, line: look.line.clone(), steady: look.steady,
+        } })
+    } else {
+        match node.name {
+            "svg" => {
+                let width = svg_radius(node, "width", view.width)? ?? view.width
+                let height = svg_radius(node, "height", view.height)? ?? view.height
+                b.viewport(fonts, index, look, t, b.length(node, "x", view.width)?, b.length(node, "y", view.height)?, width, height)?
+            }
+            "use" => b.reuse(fonts, index, node, look, t, view)?
+            "text" => b.text(fonts, index, look, t, view)?
+            "image" => if look.visible { b.image(node, t, view)? }
+            _ => b.children(fonts, index, look, t, view)?
+        }
+    }
+    b.wrap(fonts, start, look, left, t, view)?
+}
+
+/// Draws the children of an `svg` or `symbol` in a box of the one around it.
+fn SvgBuild.viewport(mut b: SvgBuild, fonts: TitleAssets, index: u64, look: SvgLook, t: Affine, x: f64, y: f64, width: f64, height: f64) fails { SvgError } {
+    if !(width > 0.0) || !(height > 0.0) { return }
+    let inner = svg_view(b.nodes[index], .Some(width), .Some(height))?
+    let place = t.after(inner.fit(x, y, width, height))
+    if !place.sane() { fail svg_big("a transform is too large") }
+    let node = b.nodes[index].clone()
+    let clips = !(svg_overflow(node) is "visible" | "auto")
+    if clips {
+        let edge: Vec<PathSeg> = []
+        add_rect(mut edge, x, y, width, height, 0.0, 0.0)?
+        b.art.ops.push(.Clip { segs: move edge, t, even_odd: false })
+    }
+    b.children(fonts, index, look, place, inner)?
+    if clips { b.art.ops.push(.Unclip) }
+}
+
+/// `overflow` of an inner `svg` or `symbol`, which hides it unless told not to.
+fn svg_overflow(node: XamlNode) -> str {
+    let out = svg_attr(node, "overflow") ?? "hidden"
+    for part in (svg_attr(node, "style") ?? "").split(";") {
+        let pair = part.split(":")
+        if pair.len() == 2 && pair[0].trim() == "overflow" { out = pair[1].trim() }
+    }
+    out.trim()
+}
+
+fn SvgBuild.reuse(mut b: SvgBuild, fonts: TitleAssets, index: u64, node: XamlNode, look: SvgLook, t: Affine, view: VectorView) fails { SvgError } {
+    let .Some(link) = svg_href(node) else { return }
+    let id = svg_local(link)?
+    let .Some(target) = b.ids.lookup(id) else { return b.warn(.MissingReference { id: psd_clean_name(id) }) }
+    // Something inside its own target would never end.
+    if b.using.contains(target) || (target <= index && index < b.nodes[target].end) { fail svg_bad("a 'use' shows itself") }
+    if b.using.len() >= MAX_SVG_USE_DEPTH { fail svg_big("'use' elements are nested too deeply") }
+    let x = b.length(node, "x", view.width)?
+    let y = b.length(node, "y", view.height)?
+    b.using.push(target)
+    if b.nodes[target].name == "symbol" {
+        let width = svg_radius(node, "width", view.width)? ?? view.width
+        let height = svg_radius(node, "height", view.height)? ?? view.height
+        // Without a viewBox a symbol keeps its own units.
+        b.viewport(fonts, target, look, t, x, y, width, height)?
+    } else {
+        b.element(fonts, target, look, t.after(Affine.new(1.0, 0.0, 0.0, 1.0, x, y)), view)?
+    }
+    b.using.truncate(b.using.len() - 1)
+}
+
+/// Reads a drawing of any accepted size.
+fn read_svg(data: [u8], fonts: TitleAssets) -> VectorArt fails { SvgError } {
+    if data.len() == 0 { fail svg_bad("the file is empty") }
+    if data.len() > MAX_SVG_FILE_BYTES { fail svg_big("the file has more than ${MAX_SVG_FILE_BYTES} bytes") }
+    let nodes = svg_nodes(data) catch { e => fail svg_error(e) }
+    build_svg(move nodes, fonts)?
+}
+
+fn build_svg(move nodes: Vec<XamlNode>, fonts: TitleAssets) -> VectorArt fails { SvgError } {
+    if nodes[0].name != "svg" || nodes[0].space != .Svg { fail svg_bad("the file is not an SVG drawing") }
+    let view = svg_view(nodes[0], svg_side(nodes[0], "width")?, svg_side(nodes[0], "height")?)?
+    let art = VectorArt.new(view)
+    for name in svg_apply_sheets(mut nodes)? { art.warnings.push(name.clone()) }
+    let ids: Map<str, u64> = Map.new()
+    for i in 0..nodes.len() {
+        if svg_attr(nodes[i], "id") is .Some(id) && !ids.contains(id) { ids.insert(id, i) }
+    }
+    let b = SvgBuild { nodes: move nodes, ids, art: move art, segments: 0, visits: 0, using: [] }
+    let root = b.nodes[0].clone()
+    let look = b.look(root, SvgLook.start(), std.f64.hypot(view.width, view.height) / std.f64.sqrt(2.0))?
+    if look.shown && look.opacity > 0.0 {
+        b.children(fonts, 0, look, Affine.identity(), view)?
+        b.wrap(fonts, 0, look, look.opacity, Affine.identity(), view)?
+    }
+    move b.art
+}
+
+/// Whether `svg` can be a title's drawing, and what it would leave out. Fonts
+/// its text asks for are listed; the title may have them.
+pub fn check_svg_layer(svg: str) -> Vec<SvgWarning> fails { SvgError } {
+    if std.json.encode(svg).len() > MAX_SVG_LAYER_BYTES { fail svg_big("one drawing layer may have at most ${MAX_SVG_LAYER_BYTES} bytes") }
+    let art = read_svg(std.bytes.of_str(svg), TitleAssets.empty())?
+    art.warnings.clone()
+}

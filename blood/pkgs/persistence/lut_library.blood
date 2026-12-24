@@ -1,0 +1,63 @@
+namespace freemix.persistence
+
+// LUT files of a project by their contents: `assets/luts/<sha-256>.cube`.
+// Equal files are kept once. What a file means is for `freemix.color` to say.
+
+/// Whether `file` is a name that this library gives.
+pub fn is_library_lut(file: str) -> bool {
+    file.len() == 69 && file.ends_with(".cube") && is_sha256_hex(file[0..64].clone())
+}
+
+/// Keeps `bytes` and returns their hash. A damaged file of that name is
+/// written again.
+pub fn keep_lut(root: str, bytes: Vec<u8>) -> str needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    if bytes.len() > MAX_LUT_FILE_BYTES { fail PersistenceError.LutTooLarge { bytes: bytes.len(), maximum: MAX_LUT_FILE_BYTES } }
+    let hash = sha256_hex(bytes)
+    let path = join_path(luts_root(root), "${hash}.cube")
+    if (try read_bytes_bounded(path, MAX_LUT_FILE_BYTES, "LUT file")) is .Ok(old) && old == bytes { return hash }
+    ensure_dir(luts_root(root))?
+    write_bytes_atomic(path, bytes.clone())?
+    hash
+}
+
+/// Reads `file` of `assets/luts/`. One that is named after its contents must
+/// still have them.
+pub fn read_lut(root: str, file: str) -> Vec<u8> needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    let bytes = read_bytes_bounded(join_path(luts_root(root), file), MAX_LUT_FILE_BYTES, "LUT file")?
+    if is_library_lut(file) && sha256_hex(bytes) != file[0..64] {
+        fail PersistenceError.LutMismatch { detail: "the file is not the one that was imported" }
+    }
+    bytes
+}
+
+/// Deletes files of this library that no project names: neither the one open,
+/// nor the saved one, nor an autosave. Call it when a project opens, before
+/// anything can be undone. If one of them cannot be read, nothing is deleted.
+pub fn collect_luts(root: str, open: freemix.model.ProjectGrading) -> u64 needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    let dir = luts_root(root)
+    if !path_exists(dir)? { return 0 }
+    let entries = std.sys.Fs.list(dir) catch { e => fail fs_io_detail(dir, e) }
+    let unused: Vec<str> = []
+    for entry in entries {
+        if !(entry.kind is .File) || !is_library_lut(entry.name) { continue }
+        if !(open.luts.any { row => row.file() == entry.name }) { unused.push(entry.name.clone()) }
+    }
+    if unused.is_empty() { return 0 }
+    let paths: Vec<str> = []
+    if path_exists(manifest_path(root))? { paths.push(manifest_path(root)) }
+    for saved in list_autosaves(root)? { paths.push(saved.path.clone()) }
+    for path in paths {
+        let text = read_text_bounded(path, MAX_MANIFEST_BYTES, "project")?
+        unused.retain { name => !text.contains(name[0..64]) }
+    }
+    let removed: u64 = 0
+    for name in unused {
+        let path = join_path(dir, name)
+        std.sys.Fs.remove(path) catch { e => fail fs_io_detail(path, e) }
+        removed += 1
+    }
+    removed
+}

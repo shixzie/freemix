@@ -19,6 +19,9 @@ pub const MAX_ANIMATION_FRAME: u32 = 1_080_000
 pub const MAX_ANIMATION_TIME_MS: u32 = 3_600_000
 /// Curves a title may name: 0 is linear, the others follow the title easings.
 pub const MAX_ANIMATION_CURVES: u32 = 20
+/// Color keys, of scenes too, may name every title curve and this one: stay
+/// until the next key.
+pub const ANIMATION_HOLD_CURVE: u32 = 20
 pub const MAX_ANIMATION_SIDE: u32 = 65_536
 
 /// A title's animation belongs to its input. Other inputs that use the same
@@ -47,7 +50,8 @@ pub struct AnimationRequest {
 
 /// One property of one layer or element. `keys` is "time,value,curve" joined
 /// by ";", in plain decimals, times increasing. In a change, empty `keys`
-/// remove the track.
+/// remove the track. A color property has "#RRGGBBAA" for its value, straight
+/// alpha and capitals, as in "0,#FF0000FF,0;30,#0000FFFF,20".
 @derive(Eq, Show, std.Json)
 pub struct AnimationTrack {
     pub target: u64
@@ -61,6 +65,8 @@ pub struct AnimationKey {
     pub time: u32
     pub value: i32
     pub curve: u32
+    /// Packed, red highest. Its text is the color and `value` is zero.
+    @std.Json(omit_empty: true) pub color: Option<u32> = .None
 }
 
 /// Zero for scenes.
@@ -79,6 +85,17 @@ pub struct AnimationCrop {
     pub height: u32
 }
 
+/// The colors a target has at rest, as "#RRGGBBAA". Only what is listed can
+/// be animated: `key` is a layer's chroma key, the others are of an element.
+@derive(Eq, Show, std.Json)
+pub struct AnimationColors {
+    @std.Json(omit_empty: true) pub key: Option<str> = .None
+    @std.Json(omit_empty: true) pub fill: Option<str> = .None
+    @std.Json(omit_empty: true) pub stroke: Option<str> = .None
+    @std.Json(omit_empty: true) pub shadow: Option<str> = .None
+    @std.Json(omit_empty: true) pub background: Option<str> = .None
+}
+
 /// A layer or element at rest. Rotations are clockwise millidegrees.
 @derive(Eq, Show, std.Json)
 pub struct AnimationTarget {
@@ -92,6 +109,7 @@ pub struct AnimationTarget {
     pub tilt: i32
     pub opacity: u8
     pub crop: Option<AnimationCrop> = .None
+    @std.Json(omit_empty: true) pub colors: Option<AnimationColors> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -149,15 +167,58 @@ pub fn AnimationOwner.validate(owner: AnimationOwner) fails { WireError } {
 pub fn AnimationOwner.has_property(owner: AnimationOwner, property: str) -> bool {
     if owner.is_title() {
         return match property {
-            "OffsetX" | "OffsetY" | "Scale" | "Rotation" | "Opacity" => true,
+            "OffsetX" | "OffsetY" | "Scale" | "Rotation" | "Opacity"
+            | "FillColor" | "StrokeColor" | "ShadowColor" | "BackgroundColor" => true,
             _ => false,
         }
     }
     match property {
         "x" | "y" | "width" | "height" | "scale" | "rotation" | "tilt" | "opacity"
-        | "crop_x" | "crop_y" | "crop_width" | "crop_height" => true,
+        | "crop_x" | "crop_y" | "crop_width" | "crop_height" | "key_color" => true,
         _ => false,
     }
+}
+
+/// Whether the keys of a property have colors for values.
+pub fn animation_property_is_color(property: str) -> bool {
+    match property {
+        "key_color" | "FillColor" | "StrokeColor" | "ShadowColor" | "BackgroundColor" => true,
+        _ => false,
+    }
+}
+
+priv const ANIMATION_HEX: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+
+/// "#RRGGBBAA" of a packed color.
+pub fn animation_color_text(color: u32) -> str {
+    let out = "#"
+    let unit: u32 = 268_435_456
+    for _ in 0..8u64 {
+        out.push(ANIMATION_HEX[(color / unit % 16).to_u64()])
+        unit = unit / 16
+    }
+    out
+}
+
+/// Reads that spelling and no other.
+pub fn animation_color_value(text: str) -> Option<u32> {
+    if text.len() != 9 || text.byte(0) != 35 { return .None }
+    let color: u32 = 0
+    for i in 1..9u64 {
+        let b = text.byte(i)
+        let digit = if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else { return .None }
+        color = color * 16 + digit.to_u32()
+    }
+    .Some(color)
+}
+
+priv fn animation_color_ok(own: Option<str>) -> bool {
+    if own is .Some(text) { animation_color_value(text).is_some() } else { true }
+}
+
+priv fn AnimationColors.are_valid(colors: AnimationColors) -> bool {
+    animation_color_ok(colors.key) && animation_color_ok(colors.fill) && animation_color_ok(colors.stroke)
+        && animation_color_ok(colors.shadow) && animation_color_ok(colors.background)
 }
 
 /// The text of `keys`, as `AnimationTrack.points` reads it.
@@ -165,7 +226,8 @@ pub fn pack_animation_keys(keys: [AnimationKey]) -> str {
     let out = ""
     for k in keys {
         if !out.is_empty() { out.push(";") }
-        out.push("${k.time},${k.value},${k.curve}")
+        if k.color is .Some(color) { out.push("${k.time},${animation_color_text(color)},${k.curve}") }
+        else { out.push("${k.time},${k.value},${k.curve}") }
     }
     out
 }
@@ -191,17 +253,24 @@ pub fn AnimationTrack.points(track: AnimationTrack, owner: AnimationOwner) -> Ve
         fail WireError.FieldValueTooLong { field: "keys", bytes: track.keys.len(), maximum: MAX_ANIMATION_KEY_BYTES }
     }
     let last: u64 = if owner.is_title() { MAX_ANIMATION_TIME_MS.to_u64() } else { MAX_ANIMATION_FRAME.to_u64() }
-    let curves: u64 = if owner.is_title() { MAX_ANIMATION_CURVES.to_u64() } else { 1 }
+    let colored = animation_property_is_color(track.property)
+    let curves: u64 = if colored { ANIMATION_HOLD_CURVE.to_u64() + 1 } else if owner.is_title() { MAX_ANIMATION_CURVES.to_u64() } else { 1 }
     for part in track.keys.split(";") {
         if out.len() >= MAX_ANIMATION_TRACK_KEYS { fail too_many_animation("keys", out.len() + 1, MAX_ANIMATION_TRACK_KEYS) }
         let three = part.split(",")
         if three.len() != 3 { fail bad_animation("keys") }
         let .Some(time) = parse_canonical_u64(three[0]) else { fail bad_animation("keys") }
-        let .Some(value) = animation_value(three[1]) else { fail bad_animation("keys") }
+        let value: i32 = 0
+        let color: Option<u32> = if colored { animation_color_value(three[1]) } else { Option.None }
+        if colored { if color.is_none() { fail bad_animation("keys") } }
+        else {
+            let .Some(number) = animation_value(three[1]) else { fail bad_animation("keys") }
+            value = number
+        }
         let .Some(curve) = parse_canonical_u64(three[2]) else { fail bad_animation("keys") }
         if time > last || curve >= curves { fail bad_animation("keys") }
         if out.len() > 0 && time <= out[out.len() - 1].time.to_u64() { fail bad_animation("keys") }
-        out.push(AnimationKey { time: time.to_u32(), value, curve: curve.to_u32() })
+        out.push(AnimationKey { time: time.to_u32(), value, curve: curve.to_u32(), color })
     }
     out
 }
@@ -272,6 +341,7 @@ pub fn AnimationMessage.validate(msg: AnimationMessage) fails { WireError } {
             check_animation_page("targets", offset, targets.len(), total, MAX_ANIMATION_TARGETS)?
             for i in 0..targets.len() {
                 if targets[i].id == 0 || !valid_label(targets[i].name, MAX_ANIMATION_NAME_BYTES) { fail bad_animation("targets") }
+                if targets[i].colors is .Some(colors) && !colors.are_valid() { fail bad_animation("targets") }
                 for j in 0..i { if targets[j].id == targets[i].id { fail bad_animation("targets") } }
             }
         },

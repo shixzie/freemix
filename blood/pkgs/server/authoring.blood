@@ -133,7 +133,7 @@ priv fn ask_author(ask: AuthorAsk, caller: freemix.ingress.CallerContext, server
         .Dsp(req) => match ProductionHost.dsp_desk(caller, req) {
             .None => .Missing,
             .Some(.Err(result)) => author_refusal(result, req.request_id),
-            .Some(.Ok(page)) => if page.server == server && page.request_id == req.request_id && page.state.input == req.query.input {
+            .Some(.Ok(page)) => if page.server == server && page.request_id == req.request_id && page.state.input == req.query.input && page.state.bus == req.query.bus {
                 .Page(.DspDesk(page.clone()))
             } else { .Wrong },
         },

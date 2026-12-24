@@ -22,7 +22,7 @@ pub const GRADE_PREVIEW_CHROMA: u64 = 64
 pub enum GradePreviewError {
     InvalidSize
     UnknownTarget
-    /// The target has no picture now.
+    /// The target has no picture now, or the draft's LUT is not loaded.
     NotReady
     /// One of the grades has values that no picture can be drawn with.
     NotDrawable
@@ -43,6 +43,8 @@ pub struct GradePreviewSnapshot {
     priv job: GradePreviewJob
     priv picture: freemix.types.RawVideo
     priv approximate: bool
+    priv before_lut: Option<freemix.color.LutTable>
+    priv after_lut: Option<freemix.color.LutTable>
 }
 
 /// Of all visible pixels. Luma is a code of the picture's own signal.
@@ -107,13 +109,19 @@ pub fn snapshot_grade_preview(
     if width == 0 || height == 0 || width > MAX_GRADE_PREVIEW_WIDTH || height > MAX_GRADE_PREVIEW_HEIGHT { fail GradePreviewError.InvalidSize }
     let d = project.settings.video.dims
     let .Some(size) = freemix.render.fit_within(d.width, d.height, width, height) else { fail GradePreviewError.InvalidSize }
+    // The worker has no lock, so it gets copies of the tables. The saved grade
+    // is drawn as the show draws it, which can be without its LUT.
+    let before_lut: Option<freemix.color.LutTable> = .None
+    if job.before is .Some(grade) { before_lut = cache.luts.lend(show.grading, grade) }
+    let after_lut = cache.luts.lend(show.grading, job.after)
+    if after_lut.is_none() && job.after.depth is .Some(depth) && depth.lut.is_some() { fail GradePreviewError.NotReady }
     let scratch = Cache.new()
     cache.swap_rasters(mut scratch)
     let drawn = try ungraded(mut cache, show, project, sources, job.target, size.0.to_u64(), size.1.to_u64())
     cache.swap_rasters(mut scratch)
     let approximate = cache.linear.enabled
     match move drawn {
-        .Ok(picture) => GradePreviewSnapshot { job: move job, picture: move picture, approximate },
+        .Ok(picture) => GradePreviewSnapshot { job: move job, picture: move picture, approximate, before_lut: move before_lut, after_lut: move after_lut },
         .Err(error) => fail grade_preview_error(error),
     }
 }
@@ -210,9 +218,9 @@ pub fn GradePreviewSnapshot.finish(move s: GradePreviewSnapshot) -> GradePreview
         s.picture.data.len() != d.width * d.height * 4 { fail GradePreviewError.InvalidSize }
     let graded = s.job.before.is_some()
     let first = s.picture.data.clone()
-    if s.job.before is .Some(grade) { apply_preview_grade(grade, mut first)? }
+    if s.job.before is .Some(grade) { apply_preview_grade(grade, s.before_lut, mut first)? }
     let second = s.picture.data.clone()
-    apply_preview_grade(s.job.after, mut second)?
+    apply_preview_grade(s.job.after, s.after_lut, mut second)?
     let scopes: Vec<u8> = []
     let before = measure_grade_preview(first, d.width, d.height, color, mut scopes)
     let after = measure_grade_preview(second, d.width, d.height, color, mut scopes)
@@ -225,7 +233,12 @@ pub fn GradePreviewSnapshot.finish(move s: GradePreviewSnapshot) -> GradePreview
     GradePreview { png: move png, width: d.width, height: d.height, scopes: move scopes, graded, approximate: s.approximate, before, after }
 }
 
-priv fn apply_preview_grade(grade: freemix.color.Grade, mut pixels: Vec<u8>) fails { GradePreviewError } {
+priv fn apply_preview_grade(grade: freemix.color.Grade, lut: Option<freemix.color.LutTable>, mut pixels: Vec<u8>) fails { GradePreviewError } {
+    if grade.depth.is_some() {
+        let made = freemix.color.DeepGrade.new(grade) catch { _ => fail GradePreviewError.NotDrawable }
+        if lut is .Some(table) { made.apply_rgba8(table, mut pixels) } else { made.apply_rgba8(freemix.color.LutTable.empty(), mut pixels) }
+        return
+    }
     let compiled = freemix.color.CompiledGrade.new(grade.clone(), .None) catch { _ => fail GradePreviewError.NotDrawable }
     if !compiled.is_identity() { compiled.apply_rgba8_in_place(mut pixels) }
 }

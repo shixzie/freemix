@@ -94,7 +94,9 @@ pub fn engine_event_to_payload(
         | .MicAutomixChanged
         | .InputPluginsChanged { .. }
         | .InputDspChanged { .. }
+        | .BusDspChanged { .. }
         | .InputTriggersChanged { .. }
+        | .DrawBoardChanged { .. }
         | .OverlayQueueChanged { .. }
         | .SceneLifecycleChanged { .. }
         | .SceneLayerChanged { .. }
@@ -157,7 +159,7 @@ pub fn engine_event_to_payload_in(
             history: edit_history_from_show(show, revision),
         }),
         .PlaylistChanged | .PlaylistEntryChanged { .. } => .Some(.PlaylistChanged {
-            playlist: playlist_status(show.playlist), program: desired_program_wire(show), preview: desired_preview_wire(show),
+            playlist: show_playlist_status(show), program: desired_program_wire(show), preview: desired_preview_wire(show),
         }),
         .CueListSet { .. } => .Some(.CueChanged { status: .None, frame: show.current_frame }),
         .CueStateChanged { list } => .Some(.CueChanged { status: cue_desk_status(show, list), frame: show.current_frame }),
@@ -169,6 +171,12 @@ pub fn engine_event_to_payload_in(
         }),
         .InputDspChanged { input } => .Some(.DspChanged {
             change: dsp_desk_change(input), history: edit_history_from_show(show, revision),
+        }),
+        .BusDspChanged { bus } => .Some(.DspChanged {
+            change: dsp_bus_change(bus), history: edit_history_from_show(show, revision),
+        }),
+        .DrawBoardChanged { input } => .Some(.DrawDeskChanged {
+            change: freemix.protocol.DrawDeskChange { input: snapshot_wire_input(input) }, history: edit_history_from_show(show, revision),
         }),
         .InputTriggersChanged { input } => .Some(.TriggerEditChanged {
             change: trigger_edit_change(input), history: edit_history_from_show(show, revision),
@@ -300,8 +308,9 @@ pub fn engine_event_type_token(event: freemix.engine.EngineEvent) -> str {
         .MasterChanged => "master_changed".clone(),
         .MicAutomixChanged => "mic_automix_changed".clone(),
         .InputPluginsChanged { .. } => "plugin_desk_changed",
-        .InputDspChanged { .. } => "dsp_changed",
+        .InputDspChanged { .. } | .BusDspChanged { .. } => "dsp_changed",
         .InputTriggersChanged { .. } => "trigger_edit_changed",
+        .DrawBoardChanged { .. } => "draw_desk_changed",
         .OverlayQueueChanged { .. } => "overlay_queue_changed",
         .SceneLifecycleChanged { .. } => "scene_lifecycle_changed",
         .SceneLayerChanged { .. } => "scene_layer_changed".clone(),

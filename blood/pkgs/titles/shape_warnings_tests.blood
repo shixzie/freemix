@@ -68,7 +68,7 @@ test "shape warnings: many unshaped letters never hide the other reports" {
     s.report(TextShapeIssue.TooComplex)
     s.report(TextShapeIssue.DamagedRules)
     assert s.issues.len() == MAX_SHAPE_ISSUES + 2
-    let notes = FrameNotes { diagnostics: [], shaping: [] }
+    let notes = FrameNotes { diagnostics: [], shaping: [], drawings: [], art: DrawingCache.new() }
     for i in 0..1_100 {
         for _ in 0..2 { notes.warn(ElementId.new(i + 1), .TooComplex) }
     }

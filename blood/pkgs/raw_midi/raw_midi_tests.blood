@@ -1,0 +1,198 @@
+namespace freemix.raw_midi
+
+// The parser and the outbox alone, then the ports over FIFOs: real
+// descriptors and real non-blocking reads, but not a MIDI device.
+
+priv fn rt_run(program: str, args: [str]) needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    for a in args { command.args.push(a.clone()) }
+    let done: Option<std.sys.Output> = try std.sys.Process.run(command)
+    assert done.is_some()
+}
+
+/// A small generator, so that every run tries the same bytes.
+@overflow(wrap)
+priv fn rt_next(mut seed: u64) -> u64 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    seed
+}
+
+priv fn rt_shorts(events: [RawEvent]) -> Vec<(u8, u8, u8)> {
+    let out: Vec<(u8, u8, u8)> = []
+    for event in events { if event is .Short { first, second, third, .. } { out.push((first, second, third)) } }
+    out
+}
+
+priv fn rt_input() -> RawInput { RawInput { id: 1, fd: -1, tag: 9, parser: freemix.automation.MidiParser.default_parser() } }
+
+priv fn rt_parse(bytes: [u8], step: u64) -> (Vec<(u8, u8, u8)>, u64) {
+    let input = rt_input()
+    let queue: Vec<RawEvent> = []
+    let garbage: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len {
+        let end = std.num.min(at + step, bytes.len)
+        garbage += raw_feed(mut input, bytes[at..end], mut queue)
+        at = end
+    }
+    (rt_shorts(queue.view_of()), garbage)
+}
+
+test "raw midi: any cut of the stream gives the same messages, with clock inside them" {
+    let seed: u64 = 77
+    for _ in 0..200 {
+        // Running status, real-time bytes anywhere, and system exclusive data between messages.
+        let stream: Vec<u8> = []
+        let sent: Vec<(u8, u8, u8)> = []
+        let running: u8 = 0
+        for _ in 0..24 {
+            let pick = rt_next(mut seed)
+            if pick % 11 == 0 {
+                stream.push(0xF0)
+                for _ in 0..pick % 40 { stream.push((rt_next(mut seed) % 128).to_u8()) }
+                stream.push(0xF7)
+                running = 0
+            }
+            let status = 0x80 | (rt_next(mut seed) % 0x70).to_u8()
+            if rt_next(mut seed) % 2 == 0 && running != 0 { status = running }
+            if status != running { stream.push(status) }
+            running = status
+            let a = (rt_next(mut seed) % 128).to_u8()
+            let b = (rt_next(mut seed) % 128).to_u8()
+            let one = status >= 0xC0 && status < 0xE0
+            if rt_next(mut seed) % 3 == 0 { stream.push(0xF8) }
+            stream.push(a)
+            if !one {
+                if rt_next(mut seed) % 3 == 0 { stream.push(0xFE) }
+                stream.push(b)
+            }
+            sent.push((status, a, if one { 0 } else { b }))
+        }
+        for step in [1u64, 2, 3, 7, 512] {
+            let (got, garbage) = rt_parse(stream.view_of(), step)
+            assert got == sent && garbage == 0
+        }
+    }
+}
+
+test "raw midi: after any garbage the next whole message is read" {
+    let seed: u64 = 5
+    for _ in 0..300 {
+        let stream: Vec<u8> = []
+        for _ in 0..rt_next(mut seed) % 200 { stream.push((rt_next(mut seed) & 0xFF).to_u8()) }
+        for b in [0xE3u8, 11, 22, 33, 44] { stream.push(b) }
+        for step in [1u64, 5, 512] {
+            let (got, _) = rt_parse(stream.view_of(), step)
+            let n = got.len()
+            assert n >= 2 && got[n - 2] == (0xE3u8, 11u8, 22u8) && got[n - 1] == (0xE3u8, 33u8, 44u8)
+        }
+    }
+    // Endless system exclusive data keeps nothing.
+    let input = rt_input()
+    let queue: Vec<RawEvent> = []
+    let _ = raw_feed(mut input, [0xF0u8], mut queue)
+    for _ in 0..1_000 { assert raw_feed(mut input, [1u8; 512], mut queue) == 0 }
+    let _ = raw_feed(mut input, [0xF7u8, 0x90, 60, 1], mut queue)
+    assert rt_shorts(queue.view_of()) == [(0x90u8, 60u8, 1u8)].to_vec()
+}
+
+test "raw midi: a slow device gets the newest state of each control, and whole messages" {
+    let box = RawOutbox {}
+    assert box.put([0xE0u8, 0, 0])
+    let first = box.next()
+    box.wrote(1)
+    // The fader moves on while its first message is half written.
+    for i in 0..1_000 {
+        assert box.put([0xE0u8, (i % 128).to_u8(), (i / 128).to_u8()]) && box.put([0x90u8, 8, (i % 128).to_u8()])
+    }
+    assert box.put([0xB0u8, 48, 3]) && box.replaced == 1_998
+    let wire: Vec<u8> = [first[0]].to_vec()
+    while !box.is_empty() {
+        let next = box.next()
+        wire.push(next[0])
+        box.wrote(1)
+    }
+    assert wire == [0xE0u8, 0, 0, 0xE0, 103, 7, 0x90, 8, 103, 0xB0, 48, 3].to_vec()
+    // Two halves of a display are two places, and the same half is one.
+    let left = [0xF0u8, 0, 0, 0x66, 0x14, 0x12, 0, 0x41, 0xF7]
+    let right = [0xF0u8, 0, 0, 0x66, 0x14, 0x12, 56, 0x41, 0xF7]
+    let again = [0xF0u8, 0, 0, 0x66, 0x14, 0x12, 0, 0x42, 0xF7]
+    assert box.put(left) && box.put(right) && box.put(again) && box.next() == again.to_vec()
+    // Full of different controls: refused, not forgotten in silence.
+    let many = RawOutbox {}
+    for i in 0..RAW_MAX_WAITING { assert many.put([0x90u8 + (i / 128).to_u8(), (i % 128).to_u8(), 1]) }
+    assert !many.put([0xB0u8, 1, 1]) && many.put([0x90u8, 1, 0]) && !many.put([]) && !many.put([1u8, 2])
+}
+
+test "raw midi: names come from the kernel's text, and two devices never share one" {
+    let text = "X-Touch\n\nType: Legacy\nOutput 0\n  Tx bytes     : 0\nInput 0\n  Rx bytes     : 0\n  Overruns     : 0\n"
+    assert raw_describe(text) == .Some(("X-Touch", true, true)) && raw_describe("Wheel\n\nInput 0\n") == .Some(("Wheel", true, false))
+    assert raw_describe("\n\nInput 0\n").is_none() && raw_describe("No way\n").is_none() && raw_describe("Bad\u{1}\n\nInput 0\n").is_none()
+    provide { std.sys.MemFs } {
+        for path in ["/p/card0", "/p/card1", "/p/card2", "/p/card02", "/d"] { std.sys.Fs.make_dir_all(path)? }
+        let rows = [("/p/card0/midi0", "Grid\n\nInput 0\n"), ("/p/card1/midi0", text.clone()), ("/p/card2/midi1", text.clone()), ("/p/card02/midi0", text.clone()),
+            ("/p/card1/midi8", text.clone()), ("/p/card1/id", "XT\n"), ("/p/card2/id", "XT_1\n"), ("/d/midiC0D0", ""), ("/d/midiC1D0", ""), ("/d/midiC2D1", "")]
+        for (path, body) in rows { std.sys.Fs.write(path, std.bytes.of_str(body))? }
+        let found = raw_endpoints(RawPlace { devices: "/d", cards: "/p" })
+        let names: Vec<str> = []
+        for row in found { names.push("${row.id} ${row.name} ${row.input}") }
+        assert names == ["1 Grid true", "17 X-Touch (XT:0) true", "18 X-Touch (XT:0) false", "35 X-Touch (XT_1:1) true", "36 X-Touch (XT_1:1) false"].to_vec()
+        assert raw_endpoints(RawPlace { devices: "/none", cards: "/p" }).is_empty() && raw_endpoints(RawPlace { devices: "/d", cards: "/none" }).is_empty()
+    }
+}
+
+test "raw midi: the two kernel requests have the published sizes and fields" {
+    // The size is in bits 16 to 29 of the request, the type and number below it.
+    assert (RAW_PARAMS_REQUEST >> 16) & 0x3FFF == 48 && (RAW_STATUS_REQUEST >> 16) & 0x3FFF == 56
+    assert RAW_PARAMS_REQUEST & 0xFFFF == 0x5710 && RAW_STATUS_REQUEST & 0xFFFF == 0x5720 && RAW_STATUS_REQUEST >> 30 == 3
+    let out = raw_params(false)
+    assert out.load_u32_le(0) == 0 && out.load_u64_le(8) == 256 && out.load_u64_le(16) == 1 && out.load_u64_le(24) == 0
+    assert raw_params(true).load_u32_le(0) == 1 && raw_status().load_u32_le(0) == 1
+    let answer = raw_status()
+    answer.put_u64_le(32, 12)
+    assert raw_overruns(answer) == 12
+}
+
+test "raw midi: ports read a FIFO without waiting, and notice when it ends" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemFs } {
+        let root = "${std.sys.temp_dir()}/fm-raw-midi-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all("${root}/p/card3")?
+        std.sys.Fs.make_dir_all("${root}/d")?
+        std.sys.Fs.write("${root}/p/card3/midi0", std.bytes.of_str("Desk\n\nInput 0\n"))?
+        let path = "${root}/d/midiC3D0"
+        rt_run("mkfifo", [path.clone()])
+        let ports = RawPorts.new(RawPlace { devices: "${root}/d", cards: "${root}/p" })
+        let found = ports.scan()
+        assert found.len() == 1 && found[0].id == 49 && !ports.connect(50, 1) && !ports.send(49, [0x90u8, 1, 1])
+        // Reading and writing, so that opening it waits for nobody.
+        let writer = std.os.Libc.open(path, 2 | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0)?
+        assert ports.connect(49, 7) && ports.take().is_empty()
+        let _ = std.os.Libc.write(writer, [0xE0u8, 1, 2, 3, 0xF8])?
+        assert ports.take() == [RawEvent.Short { tag: 7, count: 3, first: 0xE0, second: 1, third: 2 }].to_vec()
+        let _ = std.os.Libc.write(writer, [4u8])?
+        assert rt_shorts(ports.take().view_of()) == [(0xE0u8, 3u8, 4u8)].to_vec()
+        // A flood is taken in parts, and all of it arrives in order.
+        let flood: Vec<u8> = []
+        for i in 0..3_000 { for b in [0xE1u8, (i % 128).to_u8(), (i / 128).to_u8()] { flood.push(b) } }
+        assert std.os.Libc.write(writer, flood.view_of())? == 9_000
+        let seen: u64 = 0
+        for _ in 0..40 {
+            let part = ports.take()
+            assert part.len() <= RAW_TAKE_EVENTS
+            for (_, low, high) in rt_shorts(part.view_of()) {
+                assert low.to_u64() + high.to_u64() * 128 == seen
+                seen += 1
+            }
+        }
+        assert seen == 3_000 && ports.lost == 0
+        std.os.close_quiet(std.os.from_raw(writer))
+        assert ports.take() == [RawEvent.Changed { id: 49 }].to_vec() && ports.take().is_empty()
+        std.sys.Fs.remove(path)?
+        assert ports.scan().is_empty() && !ports.connect(49, 8)
+        ports.close()
+    }
+}

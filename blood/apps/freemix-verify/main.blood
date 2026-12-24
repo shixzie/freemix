@@ -37,13 +37,18 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
     let mode = args.get_cloned(0) ?? "check"
     if mode == "studio-bundle" { return studio_bundle(args[1..]) }
+    if mode == "catalogs" { return finish(try catalogs(args[1..])) }
     if (mode == "run" && (args.len() < 4 || args.len() > 19)) ||
         (mode != "run" && (args.len() > 2 || (mode != "check" && mode != "matrix" && mode != "deps"))) {
-        std.sys.Stdio.eprintln("usage: freemix-verify [check|matrix|deps] [repository-root]\n       freemix-verify run repository-root absolute-db-path FEATURE-ID... (1 to 16)\n       freemix-verify studio-bundle (without options, shows its usage)")
+        std.sys.Stdio.eprintln("usage: freemix-verify [check|matrix|deps] [repository-root]\n       freemix-verify run repository-root absolute-db-path FEATURE-ID... (1 to 16)\n       freemix-verify studio-bundle (without options, shows its usage)\n       freemix-verify catalogs export|check DIR [repository-root]")
         return 2
     }
     let root = args.get_cloned(1) ?? "."
     let result = if mode == "run" { try run_features(root, args[2], args[3..]) } else { try check(root, mode) }
+    finish(result)
+}
+
+priv fn finish(result: Result<str, Invalid>) -> u8 needs { std.sys.Stdio } {
     match result {
         .Err(e) => {
             std.sys.Stdio.eprintln(e.detail)

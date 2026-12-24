@@ -13,11 +13,11 @@ namespace freemix_studio_main
 /// Every page of the window, in menu order.
 @derive(Copy, Eq, Show)
 priv enum WindowPage { Controls, Routing, Mixes, Stingers, Playlist, Inputs, Shortcuts, Designer, Titles, Mixer, Cues, Keyframes, Guests, Quad, VirtualSet, Plugins, Devices,
-    Clocks, Mics, Scoreboard, Settings, Grades, Dsp, Triggers, Overlays, Highlights, CueAuthor, MediaLists, Templates }
+    Clocks, Mics, Scoreboard, Settings, Grades, Dsp, Triggers, Overlays, Highlights, CueAuthor, MediaLists, Templates, Browser }
 
-priv const WINDOW_PAGES: [WindowPage; 29] = [.Controls, .Routing, .Mixes, .Stingers, .Playlist, .Inputs, .Shortcuts, .Designer, .Titles, .Mixer, .Cues,
+priv const WINDOW_PAGES: [WindowPage; 30] = [.Controls, .Routing, .Mixes, .Stingers, .Playlist, .Inputs, .Shortcuts, .Designer, .Titles, .Mixer, .Cues,
     .Keyframes, .Guests, .Quad, .VirtualSet, .Plugins, .Devices, .Clocks, .Mics, .Scoreboard,
-    .Settings, .Grades, .Dsp, .Triggers, .Overlays, .Highlights, .CueAuthor, .MediaLists, .Templates]
+    .Settings, .Grades, .Dsp, .Triggers, .Overlays, .Highlights, .CueAuthor, .MediaLists, .Templates, .Browser]
 // The first one that `native_window` builds.
 priv const NATIVE_FIRST: u64 = 6
 // From here on the page keys also hold Option.
@@ -33,7 +33,7 @@ priv const NP_HEIGHT: u16 = 270
 priv fn page_titles() -> Vec<str> {
     ["Recorders & Streams", "Routing & Displays", "Secondary Mixes", "Stingers", "Playlist", "Inputs",
         "Shortcuts", "Layer Designer", "Titles", "Audio Mixer", "Cues", "Keyframes", "Guests", "Replay Angles", "Virtual Set", "Audio Plugins", "Devices",
-        "Clocks", "Mic Mix", "Scoreboard", "Settings", "Grades", "Strip DSP", "Triggers", "Overlays", "Highlights", "Cue Editor", "Media Lists", "Templates"].to_vec()
+        "Clocks", "Mic Mix", "Scoreboard", "Settings", "Grades", "Strip DSP", "Triggers", "Overlays", "Highlights", "Cue Editor", "Media Lists", "Templates", "Browser Pages"].to_vec()
 }
 
 priv fn page_at(index: u64) -> WindowPage { if index < WINDOW_PAGES.len() { WINDOW_PAGES[index] } else { .Controls } }
@@ -58,7 +58,7 @@ priv fn window_page(page: OutputPage) -> WindowPage {
         .Keyframes => .Keyframes, .Guests => .Guests, .Quad => .Quad, .VirtualSet => .VirtualSet, .Plugins => .Plugins, .Devices => .Devices,
         .Clocks => .Clocks, .Mics => .Mics, .Scoreboard => .Scoreboard,
         .Settings => .Settings, .Grades => .Grades, .Dsp => .Dsp, .Triggers => .Triggers, .Overlays => .Overlays,
-        .Highlights => .Highlights, .CueAuthor => .CueAuthor, .MediaLists => .MediaLists, .Templates => .Templates,
+        .Highlights => .Highlights, .CueAuthor => .CueAuthor, .MediaLists => .MediaLists, .Templates => .Templates, .Browser => .Browser,
     }
 }
 
@@ -81,6 +81,7 @@ priv fn native_tag_page(tag: i64) -> Option<WindowPage> {
     if tag >= MB_FIRST && tag <= MB_LAST { return .Some(.Mics) }
     if tag >= SB_FIRST && tag <= SB_LAST { return .Some(.Scoreboard) }
     if tag >= SX_FIRST && tag <= SX_PAGE_LAST { return .Some(.Settings) }
+    if tag >= BW_FIRST && tag <= BW_LAST { return .Some(.Browser) }
     author_tag_page(tag)
 }
 
@@ -100,7 +101,7 @@ priv fn native_scope(page: WindowPage) -> Option<str> {
         .Quad => .Some("replay"),
         // A saved shortcut has no name for these.
         .Shortcuts | .Guests | .VirtualSet | .Plugins | .Devices | .Clocks | .Mics | .Scoreboard | .Settings
-            | .Grades | .Dsp | .Triggers | .Overlays | .Highlights | .CueAuthor | .MediaLists | .Templates => .None,
+            | .Grades | .Dsp | .Triggers | .Overlays | .Highlights | .CueAuthor | .MediaLists | .Templates | .Browser => .None,
     }
 }
 
@@ -111,7 +112,7 @@ priv fn page_key(index: u64) -> (str, u64) {
     // macOS keeps Control-Command-D for looking up a word.
     // With Option, 8 inverts the colors of the screen on some Macs.
     let keys = ["o", "d", "k", "g", "p", "i", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "c", "t", "m", "g",
-        "1", "2", "3", "4", "5", "6", "7", "9", "0"]
+        "1", "2", "3", "4", "5", "6", "7", "9", "0", "b"]
     (keys[index].clone(), if index < NATIVE_FIRST { 0x100000 } else if index < NATIVE_LATER { 0x140000 } else { 0x1C0000 })
 }
 
@@ -219,6 +220,7 @@ priv struct NativeState {
     clocks: ClockMount = ClockMount {}
     mics: MicMount = MicMount {}
     scoreboard: ScoreMount = ScoreMount {}
+    browser: BrowserMount = BrowserMount {}
     settings: SettingsMount = SettingsMount {}
     author: AuthorState
     mics_until: u64 = 0
@@ -394,6 +396,12 @@ priv fn native_preview_text(n: NativeState) -> (str, bool) {
     if native_shown(n).is_some() && n.feed.pictured == n.wish {
         if n.picture is .Some(held) && held.picture is .Some(p) {
             let missing = !p.warnings.is_empty() || p.warnings_truncated
+            if !p.drawing_warnings.is_empty() {
+                if missing || !p.text_warnings.is_empty() || p.text_warnings_truncated {
+                    return ("Draft: check drawings, text and assets. / Revisa dibujos, texto y recursos.", true)
+                }
+                return ("Draft: a drawing is incomplete. / Un dibujo está incompleto.", true)
+            }
             if !p.text_warnings.is_empty() || p.text_warnings_truncated {
                 if missing { return ("Draft: check text and assets. / Revisa texto y recursos.", true) }
                 return ("Draft: check text shaping. / Revisa la forma del texto.", true)

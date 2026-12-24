@@ -6,10 +6,19 @@ namespace freemixd_main
 //   {"version":1,"port":9480,"nodes":[
 //     {"id":"edit-suite","token_sha256":"<64 hex digits>","sources":["screen","camera"]}]}
 //
+// That is for nodes on this machine or behind a tunnel, in the clear. To serve
+// a network, name a private folder instead of nodes:
+//
+//   {"version":1,"listen":"0.0.0.0","port":9480,"sealed":"/absolute/private/folder"}
+//
+// Every connection is then sealed, and only nodes approved in that folder with
+// `freemixd relay approve` are served. Without `sealed`, any address other
+// than loopback is refused.
+//
 // An input takes a source with the device key `relay:<node>:<key>` and also
 // needs its own --allow-capture.
 
-pub const RELAY_HELP: str = "  --capture-relay FILE           receive the capture nodes named in this file on loopback, for\n                                inputs whose device is relay:NODE:KEY (an absolute path outside\n                                every project; needs --native-media and --allow-capture)\n"
+pub const RELAY_HELP: str = "  --capture-relay FILE           receive the capture nodes named in this file on loopback, or\n                                approved nodes over an encrypted network connection, for\n                                inputs whose device is relay:NODE:KEY (an absolute path outside\n                                every project; needs --native-media and --allow-capture).\n                                `freemixd relay help` manages approved nodes\n"
 
 priv const RELAY_OPTION: str = "--capture-relay"
 priv const RELAY_PREFIX: str = "relay:"
@@ -27,6 +36,8 @@ pub enum RelayFileError {
     Invalid
     Version
     NotLoopback
+    /// The folder of paired nodes, or naming nodes beside it.
+    Sealed
     Port
     Count
     /// Counted from 1.
@@ -45,7 +56,8 @@ pub fn RelayFileError.message(e: RelayFileError) -> str {
         .TooLarge => "the capture relay file is too large"
         .Invalid => "the capture relay file is not valid"
         .Version => "the capture relay file has an unsupported version"
-        .NotLoopback => "the capture relay listens on loopback only; use a trusted tunnel"
+        .NotLoopback => "without `sealed` the capture relay listens on loopback only, because nothing would be encrypted"
+        .Sealed => "the capture relay's `sealed` must be an absolute path of a private folder (mode 700) outside the project, without `nodes` beside it"
         .Port => "the capture relay needs a port of its own"
         .Count => "the capture relay file must name 1 to 32 nodes"
         .Node { row } => "capture relay node ${row}: the id, token digest or sources are not valid or are repeated"
@@ -59,12 +71,19 @@ priv struct RelayFileNode { id: str, token_sha256: str, sources: Vec<str> }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct RelayFile { version: u64, listen: str = "127.0.0.1", port: u64, nodes: Vec<RelayFileNode> }
+priv struct RelayFile { version: u64, listen: str = "127.0.0.1", port: u64, nodes: Vec<RelayFileNode> = [], sealed: Option<str> = .None }
 
-/// No Show: it names machines. `grants` goes to `RelayGate.Table`.
+/// No Show: it names machines.
 pub struct RelayLaunch {
     pub listen: freemix.capture_node.BrokerEndpoint
     pub grants: Vec<freemix.capture_node.RelayGrant>
+    /// The folder of paired nodes, which then take the place of `grants`.
+    pub sealed: Option<str> = .None
+}
+
+/// For `RelaySeal.Studio`.
+priv fn relay_studio(launch: RelayLaunch) -> freemix.capture_node.RelayStudioConfig {
+    freemix.capture_node.RelayStudioConfig { dir: launch.sealed.clone(), grants: launch.grants.clone() }
 }
 
 /// Takes `--capture-relay` out of `args` and returns the rest with its path.
@@ -134,15 +153,6 @@ priv fn check_relay_ports(ports: freemix.devices.BridgeGrants, project: freemix.
     }
 }
 
-priv fn relay_source_kind(word: str) -> Option<freemix.capture_node.CaptureSource> {
-    match word {
-        "camera" => .Some(.Camera),
-        "screen" => .Some(.Screen),
-        "application_audio" => .Some(.ApplicationAudio),
-        _ => .None,
-    }
-}
-
 priv fn plan_relay(bytes: [u8], keys: StaticDigests, own: [u16]) -> RelayLaunch fails { RelayFileError } {
     let raw = std.json.decode_value_bytes(bytes, 8) catch { _ => fail RelayFileError.Invalid }
     if feed_repeats_name(raw) { fail RelayFileError.Invalid }
@@ -153,6 +163,10 @@ priv fn plan_relay(bytes: [u8], keys: StaticDigests, own: [u16]) -> RelayLaunch 
     for used in own { if used == port { fail RelayFileError.Port } }
     let listen = freemix.capture_node.BrokerEndpoint { host: file.listen.clone(), port }
     let .Some(address) = freemix.capture_node.relay_address(listen) else { fail RelayFileError.NotLoopback }
+    if file.sealed is .Some(dir) {
+        if !feed_absolute(dir) || !file.nodes.is_empty() { fail RelayFileError.Sealed }
+        return RelayLaunch { listen, grants: [], sealed: .Some(dir) }
+    }
     if !freemix.capture_node.relay_loopback(address) { fail RelayFileError.NotLoopback }
     if file.nodes.is_empty() || file.nodes.len() > RELAY_FILE_NODES { fail RelayFileError.Count }
     let used = [keys.operator, keys.viewer].to_vec()
@@ -168,7 +182,7 @@ priv fn plan_relay(bytes: [u8], keys: StaticDigests, own: [u16]) -> RelayLaunch 
         used.push(digest)
         let sources: Vec<freemix.capture_node.CaptureSource> = []
         for word in node.sources {
-            let .Some(kind) = relay_source_kind(word) else { fail bad }
+            let .Some(kind) = freemix.capture_node.relay_source_of(word) else { fail bad }
             if sources.contains(kind) { fail bad }
             sources.push(kind)
         }
@@ -196,6 +210,21 @@ pub fn load_relay(path: str, bundle: str, keys: StaticDigests, own: [u16]) -> Re
         .Err(_) => fail RelayFileError.Unreadable
         .Ok(bytes) => plan_relay(bytes.view_of(), keys, own)?
     }
+}
+
+/// `load_relay`, and for a sealed relay its folder and key, made on first use.
+/// The folder's real name is kept, so that a link put in its place later leads
+/// nowhere.
+pub fn open_relay(path: str, bundle: str, keys: StaticDigests, own: [u16]) -> RelayLaunch
+    needs { std.sys.Fs, std.sys.Random } fails { RelayFileError } {
+    let launch = load_relay(path, bundle, keys, own)?
+    let .Some(dir) = launch.sealed else { return launch }
+    let made = freemix.capture_node.relay_identity(dir) catch { _ => fail RelayFileError.Sealed }
+    made.wipe()
+    let real = std.sys.Fs.resolve(dir) catch { _ => fail RelayFileError.Sealed }
+    let project = feed_project_root(bundle) catch { _ => fail RelayFileError.Project }
+    if real == project || real.starts_with("${project}/") { fail RelayFileError.Sealed }
+    RelayLaunch { sealed: .Some(real), ..launch }
 }
 
 /// Whether a device key belongs to the relay and to no local provider.

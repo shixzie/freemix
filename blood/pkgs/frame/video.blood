@@ -25,7 +25,7 @@ pub enum VideoFrameMetadataError {
 
 pub fn VideoFrameMetadata.validate_for(meta: VideoFrameMetadata, pixel_format: freemix.types.PixelFormat) -> () fails { VideoFrameMetadataError } {
     match pixel_format {
-        .Rgba8 | .Bgra8 | .Argb8 | .Rgba16F | .Rgba32F => {
+        .Rgba8 | .Bgra8 | .Argb8 | .Rgba16F | .Rgba32F | .Rgba64 | .Ayuv64 => {
             match meta.alpha_mode {
                 .Some(_) => {},
                 .None => fail VideoFrameMetadataError.RgbAlphaModeRequired { pixel_format },
@@ -105,7 +105,7 @@ priv fn plane_layouts(format: freemix.types.PixelFormat, dimensions: freemix.typ
             let row_bytes: u64 = checked_row_bytes(width, 1u64)?
             layouts.push(PlaneLayout { row_bytes, rows: height })
         },
-        .Rgba16F => {
+        .Rgba16F | .Rgba64 | .Ayuv64 => {
             let row_bytes: u64 = checked_row_bytes(width, 8u64)?
             layouts.push(PlaneLayout { row_bytes, rows: height })
         },

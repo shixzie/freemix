@@ -1,0 +1,97 @@
+namespace freemix.model
+
+// What an operator sets up for one drawing input (GX-007): ten buttons for the
+// people who draw, and how long a pointer stays. The drawing itself is live
+// and is never saved.
+
+pub const DRAW_BUTTONS: u64 = 10
+pub const MAX_DRAW_BOARDS: u64 = 8
+pub const MAX_DRAW_LABEL_BYTES: u64 = 32
+pub const DRAW_LASER_MS: u64 = 1_500
+pub const MIN_DRAW_LASER_MS: u64 = 200
+pub const MAX_DRAW_LASER_MS: u64 = 30_000
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DrawButtonAction {
+    /// A saved shortcut, by its number. It runs with the rights of whoever
+    /// presses the button.
+    Shortcut { shortcut: u64 }
+    /// Removes everybody's marks.
+    Clear
+    /// Shows the drawing if it is hidden, and hides it if it shows.
+    Toggle
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DrawButton {
+    /// 1 through 10.
+    pub slot: u64
+    /// Empty for the shortcut's own name.
+    pub label: str = ""
+    pub action: DrawButtonAction
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DrawBoard {
+    pub input: freemix.types.InputId
+    pub laser_ms: u64 = DRAW_LASER_MS
+    /// By slot.
+    pub buttons: Vec<DrawButton> = []
+}
+
+/// Whether there is nothing to save.
+pub fn DrawBoard.is_plain(b: DrawBoard) -> bool { b.buttons.is_empty() && b.laser_ms == DRAW_LASER_MS }
+
+pub fn draw_label_valid(label: str) -> bool {
+    if label.len() > MAX_DRAW_LABEL_BYTES || (label.trim().is_empty() && !label.is_empty()) { return false }
+    for c in label.chars() { if c < 32 || c == 127 { return false } }
+    true
+}
+
+pub fn DrawBoard.validate(b: DrawBoard) fails { ModelError } {
+    if b.input.value == 0 { fail ModelError.OutOfRange { field: "draw_boards.input" } }
+    if b.laser_ms < MIN_DRAW_LASER_MS || b.laser_ms > MAX_DRAW_LASER_MS { fail ModelError.OutOfRange { field: "draw_boards.laser_ms" } }
+    if b.buttons.len() > DRAW_BUTTONS { fail ModelError.TooMany { what: "draw_boards.buttons", count: b.buttons.len(), maximum: DRAW_BUTTONS } }
+    for i in 0..b.buttons.len() {
+        let button = b.buttons[i]
+        if button.slot == 0 || button.slot > DRAW_BUTTONS { fail ModelError.OutOfRange { field: "draw_boards.slot" } }
+        if i > 0 && button.slot <= b.buttons[i - 1].slot { fail ModelError.DuplicateId { what: "draw_boards.slot", id: button.slot } }
+        if !draw_label_valid(button.label) { fail ModelError.OutOfRange { field: "draw_boards.label" } }
+        if button.action is .Shortcut { shortcut: 0 } { fail ModelError.OutOfRange { field: "draw_boards.shortcut" } }
+    }
+}
+
+/// A shortcut that was removed since leaves its button without a use, so the
+/// place is kept and says so; that is no fault of the project.
+pub fn validate_draw_boards(boards: Vec<DrawBoard>, inputs: Vec<freemix.types.InputId>) fails { ModelError } {
+    if boards.len() > MAX_DRAW_BOARDS { fail ModelError.TooMany { what: "draw_boards", count: boards.len(), maximum: MAX_DRAW_BOARDS } }
+    for i in 0..boards.len() {
+        boards[i].validate()?
+        if !inputs.contains(boards[i].input) { fail ModelError.Invalid { field: "draw_boards.input", detail: "the input does not exist" } }
+        for j in 0..i { if boards[j].input == boards[i].input { fail ModelError.DuplicateId { what: "draw_boards", id: boards[i].input.value } } }
+    }
+}
+
+/// The saved settings of an input, or those of a new one.
+pub fn draw_board_of(boards: Vec<DrawBoard>, input: freemix.types.InputId) -> DrawBoard {
+    for b in boards { if b.input == input { return b.clone() } }
+    DrawBoard { input }
+}
+
+/// `boards` with `board` in place of the one for its input, in input order.
+pub fn with_draw_board(boards: Vec<DrawBoard>, board: DrawBoard) -> Vec<DrawBoard> {
+    let out: Vec<DrawBoard> = []
+    let placed = board.is_plain()
+    for b in boards {
+        if b.input == board.input { continue }
+        if !placed && b.input.value > board.input.value {
+            out.push(board.clone())
+            placed = true
+        }
+        out.push(b.clone())
+    }
+    if !placed { out.push(board.clone()) }
+    out
+}
+
+pub fn without_draw_board(boards: Vec<DrawBoard>, input: freemix.types.InputId) -> Vec<DrawBoard> { with_draw_board(boards, DrawBoard { input }) }

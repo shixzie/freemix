@@ -1,0 +1,79 @@
+namespace freemixd_main
+
+// WebRTC for guests (RC-001) beside the page's own HTTPS media, off unless `--guest-rtc` names one
+// address. `freemix.guest_media` does the work; this mounts it.
+//
+//   page --offer--> GuestMediaRoutes --> GuestRtc ==> guest_rtc_worker <--UDP--> browser
+//                                                          |
+//                                                      MediaLinks --> as without WebRTC
+//
+// An offer needs the key that a lobby ticket became. Sound and pictures go through `MediaLinks`
+// both ways, so permissions, `MediaLinks.lines`, triggers and the ten second timeout are the same
+// for these guests. The page goes on over HTTPS when no connection comes about.
+
+priv const GUEST_RTC_OPTION: str = "--guest-rtc"
+priv const GUEST_RTC_HELP: str = "  --guest-rtc IP:PORT           also take guests over WebRTC on this one UDP address, which their\n                                browsers must reach themselves (there is no STUN or TURN client).\n                                Needs FFmpeg. Its cryptography has had no outside review.\n                                Requires --guest-voice\n"
+priv const GUEST_RTC_PATH: str = "/v1/guest/media/rtc"
+priv const GUEST_RTC_STATE_PATH: str = "/v1/guest/media/rtc/state"
+
+@derive(std.Json)
+priv struct GuestRtcOffer { offer: str }
+
+@derive(std.Json)
+priv struct GuestRtcAnswer { answer: str }
+
+/// Which kinds the guest stopped sharing since the last request.
+@derive(std.Json)
+priv struct GuestRtcAsk { cut_sound: bool, cut_picture: bool }
+
+/// `flags` and the terms are those of `media_sound_answer`.
+@derive(std.Json)
+priv struct GuestRtcState { flags: u8, sound_term: u64, picture_term: u64, connected: bool, ended: bool }
+
+priv fn guest_rtc_answer(path: str, req: http.Request) -> str needs { freemix.guest_media.GuestRtc } fails { freemix.protocol.GuestRefusal } {
+    let key = guest_media_token(req)?
+    if path == GUEST_RTC_PATH {
+        let asked = guest_read<GuestRtcOffer>(req)?
+        return std.json.encode(GuestRtcAnswer { answer: freemix.guest_media.GuestRtc.offer(key, asked.offer) catch { e => fail wire_guest_refusal(e) } })
+    }
+    let asked = guest_read<GuestRtcAsk>(req)?
+    let now = freemix.guest_media.GuestRtc.view(key, asked.cut_sound, asked.cut_picture) catch { e => fail wire_guest_refusal(e) }
+    std.json.encode(GuestRtcState {
+        flags: freemix.guest.media_flags(now.media), sound_term: now.media.audio_term, picture_term: now.media.video_term,
+        connected: now.connected, ended: now.ended,
+    })
+}
+
+priv fn guest_rtc_route(path: str, req: http.Request) -> http.Response needs { freemix.guest_media.GuestRtc } {
+    if guest_blocked(req) is .Some(answer) { return answer }
+    match (try guest_rtc_answer(path, req)) { .Ok(body) => guest_json(200, body), .Err(refusal) => guest_refusal(refusal) }
+}
+
+/// The socket, before the daemon is up, so that a wrong address stops it. -1 without the option.
+/// It is raw to pass into the worker, which closes it.
+priv fn open_guest_rtc(launch: GuestLaunch) -> i32 needs { std.sys.Net } fails { WebError } {
+    let .Some(text) = launch.rtc else { return -1 }
+    let .Some(at) = freemix.guest_media.rtc_listen_address(text) else { fail WebError { message: "invalid ${GUEST_RTC_OPTION}" } }
+    let fd = std.sys.bind_udp(at) catch { _ => fail WebError { message: "could not bind ${GUEST_RTC_OPTION} ${text}" } }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        fail WebError { message: "could not set up ${GUEST_RTC_OPTION}" }
+    }
+    std.os.into_raw(move fd)
+}
+
+priv fn guest_rtc_place(text: str) -> freemix.network.WebrtcHostAddress {
+    let cut = text.len()
+    while cut > 0 && text[cut - 1..cut] != ":" { cut -= 1 }
+    let host = text[..cut.saturating_sub(1)].clone()
+    if host.starts_with("[") { host = text[1..cut - 2].clone() }
+    freemix.network.WebrtcHostAddress { address: host, port: (std.num.parse_u64(text[cut..]) ?? 0).to_u16() }
+}
+
+priv fn guest_rtc_worker(raw: i32, launch: GuestLaunch, ending: std.sync.Atomic<bool>)
+    needs { freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, std.sys.Env, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.ProcSys } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    provide { freemix.process.Processes.Posix } {
+        freemix.guest_media.guest_rtc_serve(move fd, guest_rtc_place(launch.rtc ?? ""), ending)
+    }
+}

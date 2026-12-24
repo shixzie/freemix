@@ -103,7 +103,7 @@ test "grade preview: rights, places and the time between stills bound the work" 
             assert !grade_preview_step() && GradeStage.begin(preview_caller(4), grade_stage_request(), 2_000) == .Some(.Unavailable)
         }
     }
-    provide { GradePreviewQueue.Off } {
+    provide { GradePreviewQueue.Off, LutQueue.Off } {
         let core = grade_stage_core()?
         provide { GradeStage.Rig(core, new_media()) } {
             assert GradeStage.begin(preview_caller(1), grade_stage_request(), 0) == .Some(.Unavailable)

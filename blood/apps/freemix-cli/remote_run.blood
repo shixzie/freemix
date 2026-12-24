@@ -58,6 +58,8 @@ pub struct RemoteReceipt {
     pub changed: Vec<str>
     pub confirmed: bool
     items: Option<ImportReport> = .None
+    /// One row for each output of a grouped command.
+    @std.Json(omit_empty: true) pub outputs: Vec<RemoteGroupRow> = []
 }
 
 priv struct RemoteReports {
@@ -106,7 +108,7 @@ priv fn run_remote_call(invocation: RemoteInvocation) -> CliOutcome needs {
 
 priv fn remote_role(action: RemoteAction) -> freemix.protocol.Role {
     match action {
-        .Status { .. } | .Watch { .. } | .ReplayStatus | .ReelStatus => .Viewer,
+        .Status { .. } | .Controller | .Watch { .. } | .ReplayStatus | .ReelStatus => .Viewer,
         .Routing(action) => action.role(),
         .Desk { action, admin } => desk_role(action, admin),
         .Production { call } => call.role,
@@ -118,13 +120,15 @@ priv fn remote_role(action: RemoteAction) -> freemix.protocol.Role {
         .Talk { action, .. } => action.role(),
         .Page { .. } => .Operator,
         .VirtualDesk { action, .. } => action.role(),
-        .Record { .. } | .Stream { .. } => .Operator,
+        .Browser { action, .. } => action.role(),
+        .Statistics { action } => action.role(),
+        .Record { .. } | .Stream { .. } | .Group { .. } => .Operator,
         // The least role that may edit the project; admin tokens cover it.
         .LiveLanSet { .. } | .History { .. } | .ReplaySet { .. } => .Graphics,
         .Replay { op: .Return { .. } } => .Operator,
         .Replay { .. } => .Replay,
         .Reel { edit } => match edit {
-            .Create { .. } | .Replace { .. } | .Delete { .. } => .Graphics,
+            .Create { .. } | .Replace { .. } | .Clip { .. } | .Undo | .Redo | .Delete { .. } => .Graphics,
             .Export { .. } | .Cancel { .. } | .Forget { .. } => .Replay,
         },
     }
@@ -212,6 +216,7 @@ priv fn remote_session_as(call: RemoteInvocation, role: freemix.protocol.Role) -
             let status = remote_status(fd, mut w, snapshot, section, until)?
             if call.json { "${std.json.encode(status)}\n" } else { remote_status_text(status) }
         }
+        .Controller => controller_status(fd, mut w, call.json, until)?,
         .Watch { seconds } => {
             remote_watch(fd, mut w, snapshot, seconds, call.json)?
             ""
@@ -233,6 +238,8 @@ priv fn remote_session_as(call: RemoteInvocation, role: freemix.protocol.Role) -
         .Talk { action, guest } => talk_session(fd, mut w, call, action, guest, until)?,
         .Page { action } => page_session(fd, mut w, call, action, snapshot, until)?,
         .VirtualDesk { action, repeat } => virtual_desk_session(fd, mut w, call, action, repeat, until)?,
+        .Browser { action, repeat } => browser_session(fd, mut w, call, action, repeat, until)?,
+        .Statistics { action } => statistics_session(fd, mut w, call, action, until)?,
         .ReplayStatus => deck_status(fd, mut w, snapshot, false, call.json, until)?,
         .ReelStatus => deck_status(fd, mut w, snapshot, true, call.json, until)?,
         .ReplaySet { .. } | .Replay { .. } | .Reel { .. } => deck_change(fd, mut w, call, snapshot, until)?,
@@ -397,6 +404,7 @@ priv fn remote_payload(
             if !known { fail CliFailure.domain("the show has no stream target ${id}") }
             if active { .StreamStart { target } } else { .StreamStop { target } }
         }
+        .Group { line } => .OutputGroup { operation: output_group_command(line, snapshot)? },
         .LiveLanSet { edit } => {
             let old = snapshot.live_lan.clone()
             .LiveLanSet { settings: freemix.protocol.LiveLanSettings {
@@ -470,7 +478,9 @@ priv fn remote_change(
     let expected: Option<u64> = if call.action is .LiveLanSet { .. } | .History { .. } | .Routing(_) {
         .Some(call.expect_revision ?? snapshot.revision)
     } else { call.expect_revision }
-    let revision = remote_submit(fd, mut w, payload, expected, until, call.retry_key)?
+    let (revision, group) = remote_submit_group(fd, mut w, payload, expected, until, call.retry_key)?
+    // Say it even when `--wait` is set: a refused output will never run.
+    check_output_group(group, revision)?
     let importing = payload is .Inputs { operation: .Import { .. } }
     let items: Option<ImportReport> = .None
     let reports = RemoteReports { live_lan: .None, recorders: [], streams: [], seen: false }
@@ -510,13 +520,13 @@ priv fn remote_change(
             if importing { items = import_report(batch) }
             if !call.wait { break }
         }
-        let report = frame is .Server(.RecorderStatus(_)) && call.action is .Record { .. }
-            || frame is .Server(.StreamStatus(_)) && call.action is .Stream { .. }
+        let report = frame is .Server(.RecorderStatus(_)) && call.action is .Record { .. } | .Group { .. }
+            || frame is .Server(.StreamStatus(_)) && call.action is .Stream { .. } | .Group { .. }
             || frame is .Server(.LiveLanStatus(_)) && lan is .Some(_)
         if !call.wait || !report { continue }
         reports.accept(frame)
         silent_at = remote_now() + REMOTE_SAMPLE_MS
-        let reached = match lan { .Some(on) => remote_lan_reached(reports, on), .None => remote_reached(reports, call.action) }
+        let reached = match lan { .Some(on) => remote_lan_reached(reports, on), .None => if group.is_empty() { remote_reached(reports, call.action) } else { output_group_reached(reports, call.action, group) } }
         match reached {
             .Some(.Ok(_)) => {
                 matches -= 1
@@ -535,12 +545,15 @@ priv fn remote_change(
     }
     let command = payload.token()
     if call.json {
-        return "${std.json.encode(RemoteReceipt { command, revision, changed, confirmed, items })}\n"
+        return "${std.json.encode(RemoteReceipt {
+            command, revision, changed, confirmed, items, outputs: remote_group_rows(group),
+        })}\n"
     }
     let out = "${command} accepted revision=${revision}"
     if changed.len() > 0 { out.push(" changed=${std.text.join(changed, ",")}") }
     if confirmed { out.push(" confirmed") }
     out.push("\n")
+    for row in group { out.push("${row.output.token()} ${row.outcome.token()}\n") }
     if importing { out.push(import_text(items)) }
     out
 }

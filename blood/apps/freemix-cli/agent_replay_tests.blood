@@ -101,13 +101,13 @@ test "agent replay: methods ask for the least role and grant" {
         assert s.write == !agent_replay_is_read(s.path)
         if !s.write { assert s.role == .Viewer && s.grant == "inspect" }
         else if s.path == "replay.returnTo" { assert s.role == .Operator && s.grant == "switch" }
-        else if s.path == "reels.set" { assert s.role == .Graphics && s.grant == "replay" }
+        else if s.path.starts_with("reels.") { assert s.role == .Graphics && s.grant == "replay" }
         else { assert s.role == .Replay && s.grant == "replay" }
         // Every listed path is planned: empty arguments fail on a value, not on the path.
         assert rt_refusal(s.path, "{}") != "unknown_method"
         for p in s.params { assert p.name != "show" && p.name != "revision" && p.name != "key" }
     }
-    assert seen.len() == 26
+    assert seen.len() == 32
 }
 
 test "agent replay: reads ask for one correlated status" {

@@ -1,0 +1,169 @@
+namespace freemixd_main
+
+// Live control of the browser pages of this launch (IN-013): from an order the
+// server has admitted to the page's helper. The authority lock is held from
+// the check to the receipt, so the source cannot change in between.
+//
+// What an operator does here is for this run only. Nothing is journaled and
+// the project keeps its address. Saving another address is an ordinary project
+// edit; it changes the source's generation, which ends the live page.
+
+/// Orders one page takes at once, and in every further second. Pointer moves
+/// are free: only the newest is kept.
+priv const PAGE_BURST: u64 = 60
+priv const PAGE_RATE: u64 = 30
+
+/// `credit` is in thousandths of an order.
+priv struct BrowserPace { input: u64, credit: u64, at_ms: u64 }
+
+priv fn page_within_pace(mut desk: BrowserDesk, input: u64, now_ms: u64) -> bool {
+    for row in mut desk.paces {
+        if row.input != input { continue }
+        let gained = now_ms.saturating_sub(row.at_ms).saturating_mul(PAGE_RATE)
+        row.credit = std.num.min<u64>(row.credit.saturating_add(gained), PAGE_BURST * 1_000)
+        row.at_ms = now_ms
+        if row.credit < 1_000 { return false }
+        row.credit -= 1_000
+        return true
+    }
+    desk.paces.push(BrowserPace { input, credit: (PAGE_BURST - 1) * 1_000, at_ms: now_ms })
+    true
+}
+
+/// `random` is absent when the system has no random source; then no order is taken.
+priv fn begin_browser_run(mut desk: BrowserDesk, random: Option<u64>) { if !desk.reserved.is_empty() { desk.run = random ?? 0 } }
+
+priv fn page_key(code: str, state: freemix.browser.KeyState) -> freemix.browser.InteractionKind { .Key { code: code.clone(), state } }
+
+/// A whole key press. The page is focused first, since the window it believes
+/// to be in never is.
+priv fn page_chord(key: str, held: Vec<str>) -> BrowserAction {
+    let out: Vec<freemix.browser.InteractionKind> = [.Focus(true)]
+    for name in held { out.push(page_key(name, .Pressed)) }
+    out.push(page_key(key, .Pressed))
+    out.push(page_key(key, .Released))
+    let i = held.len()
+    while i > 0 {
+        i -= 1
+        out.push(page_key(held[i], .Released))
+    }
+    .Gesture(out)
+}
+
+priv fn page_action(order: freemix.protocol.BrowserOrder) -> BrowserAction {
+    match order {
+        .Navigate { url } => .Open(url.clone()),
+        .Reload => .Reload,
+        .Back => .Step { forward: false },
+        .Forward => .Step { forward: true },
+        .Move { x, y } => .Event(.PointerMove { x: x.to_u64(), y: y.to_u64() }),
+        .Click { x, y, button } => {
+            let (px, py) = (x.to_u64(), y.to_u64())
+            let which: freemix.browser.MouseButton = match button { .Left => .Primary, .Middle => .Auxiliary, .Right => .Secondary }
+            .Gesture([.Focus(true), .PointerMove { x: px, y: py }, .PointerButton { x: px, y: py, button: which, state: .Pressed },
+                .PointerButton { x: px, y: py, button: which, state: .Released }])
+        }
+        .Scroll { dx, dy } => .Event(.Scroll { delta_x: dx, delta_y: dy }),
+        .Key { key, shift, control, alt } => {
+            let held: Vec<str> = []
+            if shift { held.push("ShiftLeft") }
+            if control { held.push("ControlLeft") }
+            if alt { held.push("AltLeft") }
+            page_chord(key, held)
+        }
+        .Text { text } => .Gesture([.Focus(true), .Text(text.clone())]),
+        .Zoom { percent } => .Zoom(percent),
+        .Mute { muted } => .Mute(muted),
+        .Action { action } => match action {
+            .Home => .Home,
+            .Top => page_chord("Home", []),
+            .Bottom => page_chord("End", []),
+            .Dismiss => page_chord("Escape", []),
+            .NextField => page_chord("Tab", []),
+            .PreviousField => page_chord("Tab", ["ShiftLeft"]),
+        },
+    }
+}
+
+/// Carries out one checked order. `Some` says why nothing happened.
+priv fn drive_page(mut desk: BrowserDesk, caller: freemix.ingress.CallerContext, show: freemix.engine.ShowState,
+    control: freemix.protocol.BrowserControl, now_ms: u64) -> Option<freemix.protocol.BrowserFault> {
+    let ticket = InputTicket { input: freemix.types.InputId { value: control.input.value }, generation: control.generation }
+    if desk.run == 0 || !desk.reserved.contains(ticket.input) { return .Some(.NotGranted) }
+    if control.run != desk.run { return .Some(.Stale) }
+    if control.page is .Some(seen) {
+        let page: Option<u64> = .None
+        if desk.host is .Some(host) && (try host.status(control.input.value)) is .Ok(s) { page = .Some(s.generation) }
+        if page != .Some(seen) { return .Some(.Stale) }
+    }
+    if !(control.order is .Move { .. }) && !page_within_pace(mut desk, control.input.value, now_ms) { return .Some(.Busy) }
+    match (try browser_action(mut desk, caller, show, ticket, page_action(control.order), now_ms)) {
+        .Ok(_) => .None,
+        .Err(.Refused(why)) => .Some(why),
+        // `check_browser_order` has already refused everybody who may not.
+        .Err(.Forbidden) => .Some(.Invalid),
+        .Err(.NotOurs) => .Some(.Stale),
+    }
+}
+
+/// Every input approved at launch that the show still has.
+priv fn page_rows(desk: BrowserDesk, show: freemix.engine.ShowState) -> Vec<freemix.protocol.BrowserPageRow> {
+    let out: Vec<freemix.protocol.BrowserPageRow> = []
+    if desk.run == 0 { return out }
+    for id in desk.reserved {
+        let .Some(i) = show.input_index(id) else { continue }
+        let row = freemix.protocol.BrowserPageRow {
+            input: freemix.protocol.WireInputId { value: id.value }, generation: show.inputs[i].generation, page: 0, state: .Ended,
+            load_failed: false, interactive: false, audio: false, muted: false, zoom: 100, width: 0, height: 0,
+            back: false, forward: false, away: false,
+        }
+        if desk.host is .Some(host) && (desk.feeds.any { f => f.id == id && browser_still_ours(f, show) }) &&
+            (try host.status(id.value)) is .Ok(s) && (try host.page(id.value)) is .Ok(v) {
+            row.page = s.generation
+            row.state = match s.state {
+                .Closed => .Paused, .Starting | .Loading => .Loading, .Live => .Live, .Restarting => .Recovering,
+                .Quarantined | .Refused => .Failed,
+            }
+            row.load_failed = s.load_failed
+            row.interactive = v.interactive
+            row.audio = v.audio
+            row.muted = v.muted
+            row.zoom = v.zoom
+            row.width = v.width.to_u32()
+            row.height = v.height.to_u32()
+            row.back = v.back
+            row.forward = v.forward
+            row.away = v.away
+        }
+        out.push(row)
+    }
+    out
+}
+
+priv fn browser_receipts(live: MediaState) -> std.sync.Mutex<freemix.control.BrowserReceipts> {
+    std.sync.Mutex.new(freemix.control.BrowserReceipts.new(live.browser.run))
+}
+
+priv fn read_browser_pages(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore,
+    receipts: std.sync.Mutex<freemix.control.BrowserReceipts>, caller: freemix.ingress.CallerContext,
+    req: freemix.protocol.BrowserPagesRequest)
+    -> Result<freemix.protocol.BrowserPagesMessage, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    if freemix.control.authorize_browser_pages(core, caller, req.request_id) is .Err(answer) { return .Err(answer) }
+    let show = freemix.engine.authority_show_view(core.engine)
+    let recent: Vec<freemix.protocol.BrowserLogEntry> = []
+    if freemix.control.may_drive_browser(caller) { recent = receipts.with { rows => rows.recent() } }
+    let (run, pages) = media.with { live => (live.browser.run, page_rows(live.browser, show)) }
+    .Ok(freemix.protocol.BrowserPagesMessage {
+        request_id: req.request_id.clone(), server: core.server.clone(), revision: core.revision(), run, pages, recent,
+    })
+}
+
+priv fn submit_browser_order(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore,
+    receipts: std.sync.Mutex<freemix.control.BrowserReceipts>, caller: freemix.ingress.CallerContext,
+    req: freemix.protocol.BrowserControlRequest, now_ms: u64) -> freemix.protocol.CommandResult needs { freemix.auth.AuthGate } {
+    let check = receipts.with { rows => freemix.control.check_browser_order(core, rows, caller, req, now_ms) }
+    let ticket = match check { .Ok(value) => value, .Err(answer) => return answer }
+    let show = freemix.engine.authority_show_view(core.engine)
+    let fault = media.with { mut live => drive_page(mut live.browser, caller, show, req.control, now_ms) }
+    receipts.with { mut rows => freemix.control.finish_browser_order(core, mut rows, ticket, fault) }
+}

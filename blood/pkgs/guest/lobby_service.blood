@@ -6,7 +6,7 @@ namespace freemix.guest
 /// Three callers use it. A producer passes its own grants, which are checked
 /// here. A guest's transport claims, connects and then uses its link. A media
 /// host redeems a ticket and asks `media` before it forwards anything.
-pub service GuestLobby default GuestLobby.Off {
+pub shareable service GuestLobby default GuestLobby.Off {
     /// Returns this opening's number, which every producer command repeats.
     fn open(grants: Vec<GuestManagerPermission>) -> u64 fails { LobbyRefusal }
     fn close(grants: Vec<GuestManagerPermission>, lobby: u64) fails { LobbyRefusal }

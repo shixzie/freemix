@@ -117,3 +117,17 @@ test "dsp desk: a saved rack that cannot be played waits for a repair" {
     assert fixed.command() is .Some(c) && c.operation is .Rack { .. } && (try c.validate()).is_ok()
     assert fixed.draft.gate.attack_us == 100 && fixed.draft.delay_us == 5 && dspu_open().repair() is .Ok(same) && same == dspu_open()
 }
+
+test "bus racks: a draft of a bus is sent to that bus and follows only its own readings" {
+    let message = dspu_message(freemix.protocol.DspDeskRack.neutral(), 7)
+    message.state.input.value = 0
+    message.state.generation = 0
+    message.state.bus = .Some(.Aux { number: 2 })
+    let draft = dspu_set(DspDeskEditor.open(message), .LimiterCeiling, -3_000)
+    assert draft.command() is .Some(c) && c.bus == .Some(.Aux { number: 2 }) && (try c.validate()).is_ok()
+    let other = dspu_message(draft.draft, 8)
+    other.state = freemix.protocol.DspDeskState { input: message.state.input, bus: .Some(.Master), generation: 0, ..other.state }
+    assert draft.observe(other) == draft
+    other.state.bus = message.state.bus
+    assert !draft.observe(other).is_dirty()
+}

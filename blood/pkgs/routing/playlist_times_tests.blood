@@ -1,0 +1,27 @@
+namespace freemix.routing
+
+test "timed starts: the console syntax round trips and refuses what does not fit" {
+    for text in ["20:00,Europe/Madrid", "20:00:30,UTC+05:30,mon+wed+sun", "2028-02-29T12:00,America/New_York,entry=9,skip,wait,off",
+        "06:15,UTC,sat+sun,entry=4,grace=60,overlap"] {
+        assert timed_start_text(timed_start(text, 3)?) == text && timed_start(text, 3)?.id == 3
+    }
+    let set = parse(["playlist", "times", "set", "20:00,UTC", "21:00,UTC,id=9"])?
+    assert set.role() == .Graphics && set.payload() is .Some(.Playlist { operation: .Times { starts } }) && starts.len() == 2 && starts[1].id == 9
+    assert parse(["playlist", "times", "clear"])?.payload() == .Some(.Playlist { operation: .Times { starts: [] } })
+    assert parse(["playlist", "times"])?.role() == .Viewer
+    for bad in ["20:00", "24:00,UTC", "20:00,../etc", "2027-02-29T10:00,UTC", "20:00,UTC,mon+mon", "20:00,UTC,wait,cut", "20:00,UTC,someday",
+        "2027-02-28T10:00,UTC,mon", "20:00,UTC,skip,grace=9", "20:00,UTC,grace=43201", "20:00,UTC,entry=0", "20:00,UTC,wait=1"] {
+        assert (try timed_start(bad, 1)).is_err()
+    }
+    assert (try parse(["playlist", "times", "set", "20:00,UTC,id=2", "21:00,UTC"])).is_err()
+}
+
+test "timed starts: the list names the next one with the time that is left" {
+    let p = freemix.protocol.PlaylistStatus { times: .Some(freemix.protocol.PlaylistTimes {
+        starts: [timed_start("20:00,Europe/Madrid", 1)?, timed_start("09:00,UTC,skip", 2)?],
+        next: .Some(freemix.protocol.PlaylistNextStart { start: 1, utc_ms: 0, frame: 18_875 }), missed: [2],
+    }) }
+    p.validate()?
+    assert playlist_times_text(p, 100, freemix.types.FPS_25) ==
+        "next start at 20:00 Europe/Madrid in 00:12:31\nnext  start 1:20:00,Europe/Madrid\nmiss  start 2:09:00,UTC,skip\n"
+}

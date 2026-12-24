@@ -155,6 +155,10 @@ priv fn probe_tools(config: SinkConfig, dir: str) -> SinkCaps
         hevc_videotoolbox: listed(encoders.text, "hevc_videotoolbox")
         scaling: ["crop", "scale", "format", "pad", "setsar", "setparams"].to_vec().all { name => listed(filters, name) }
         audio_tracks: track_tools(filters, encoders.text)
+        ac3: listed(encoders.text, "ac3")
+        x264_ten: listed(encoders.text, "libx264") && encodes_ten(config.ffmpeg, "libx264", "yuv420p10le")
+        x265_ten: listed(encoders.text, "libx265") && encodes_ten(config.ffmpeg, "libx265", "yuv420p10le")
+        hevc_videotoolbox_ten: listed(encoders.text, "hevc_videotoolbox") && encodes_ten(config.ffmpeg, "hevc_videotoolbox", "p010le")
     }
 }
 
@@ -171,8 +175,12 @@ pub fn SinkCaps.require_spec(caps: SinkCaps, spec: SinkSpec) fails { SinkError }
 priv fn check_caps(caps: SinkCaps, spec: SinkSpec, secrets: bool) fails { SinkError } {
     require(caps.aac, "the aac encoder")?
     require(caps.has_encoder(spec.encoder), "the ${spec.encoder.name()} encoder")?
+    if spec.deep.is_some() { require(caps.has_deep(spec.encoder), "10 bits in the ${spec.encoder.name()} encoder")? }
     if resized(spec) { require(caps.scaling, "the filters that resize a picture")? }
-    if spec.tracks is .Some(_) { require(caps.audio_tracks, "the filter and encoder for extra audio tracks")? }
+    if spec.tracks is .Some(tracks) {
+        require(caps.audio_tracks, "the filter and encoder for extra audio tracks")?
+        if tracks.codec == .Ac3 { require(caps.ac3, "the ac3 encoder")? }
+    }
     match spec.target {
         .File { .. } => require(caps.files, "file output")?,
         .Segments { .. } => require(caps.files && caps.segments, "segmented output")?,

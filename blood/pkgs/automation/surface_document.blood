@@ -1,0 +1,251 @@
+namespace freemix.automation
+
+// The control surface file as something to edit: rows are bound, replaced and
+// taken out by program. Every edit is checked by the same parser that reads
+// the file at launch, and one that it refuses changes nothing.
+
+@derive(Copy, Eq, Show)
+pub enum SurfaceRowKind { Fader, Button, Lamp, Encoder, Wheel, Pad, Screen }
+
+pub fn SurfaceRowKind.token(kind: SurfaceRowKind) -> str {
+    match kind {
+        .Fader => "fader", .Button => "button", .Lamp => "lamp", .Encoder => "encoder",
+        .Wheel => "wheel", .Pad => "pad", .Screen => "screen",
+    }
+}
+
+pub fn SurfaceRowKind.from_token(word: str) -> Option<SurfaceRowKind> {
+    match word {
+        "fader" => .Some(.Fader), "button" => .Some(.Button), "lamp" => .Some(.Lamp), "encoder" => .Some(.Encoder),
+        "wheel" => .Some(.Wheel), "pad" => .Some(.Pad), "screen" => .Some(.Screen), _ => .None,
+    }
+}
+
+/// One row of the file. `control` and `target` have the words of the file:
+/// a control, or a lamp's output, and what it moves, does or shows. A wheel's
+/// target is `jog` or `shuttle`, a pad's `input.N`, and a screen has its kind
+/// as control and its strips as target, with `-` for a blank one.
+@derive(Eq, Show)
+pub struct SurfaceBinding {
+    pub device: str
+    pub kind: SurfaceRowKind
+    pub control: str
+    pub target: str
+    /// Of a fader; empty without one.
+    pub touch: str = ""
+    pub motor: bool = false
+    /// Of an encoder or wheel.
+    pub style: str = ""
+    /// Lamp and pad values: lit or on Program, on Preview, and dark.
+    pub on: u8 = 127
+    pub preview: u8 = 0
+    pub off: u8 = 0
+}
+
+@derive(Eq, Show)
+pub struct SurfaceDocumentDevice {
+    pub id: str
+    /// Empty for a network device.
+    pub midi: str
+    pub role: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SurfaceSaved {
+    version: u64 = 1
+    devices: Vec<SurfaceFileDevice> = []
+    @std.Json(omit_empty: true) faders: Vec<SurfaceFileFader> = []
+    @std.Json(omit_empty: true) buttons: Vec<SurfaceFileButton> = []
+    @std.Json(omit_empty: true) lamps: Vec<SurfaceFileLamp> = []
+    @std.Json(omit_empty: true) encoders: Vec<SurfaceFileEncoder> = []
+    @std.Json(omit_empty: true) wheels: Vec<SurfaceFileWheel> = []
+    @std.Json(omit_empty: true) tally: Vec<SurfaceFileTally> = []
+    @std.Json(omit_empty: true) screens: Vec<SurfaceFileScreen> = []
+    @std.Json(omit_empty: true) pads: Vec<SurfaceFilePad> = []
+}
+
+pub struct SurfaceDocument { priv file: SurfaceSaved }
+
+pub fn SurfaceDocument.empty() -> SurfaceDocument { SurfaceDocument { file: SurfaceSaved {} } }
+
+/// Reads a file that `parse_surface_plan` takes, or one with devices only.
+pub fn SurfaceDocument.read(text: str) -> SurfaceDocument fails { SurfacePlanError } {
+    if text.len() > SURFACE_MAX_CONFIG_BYTES { fail SurfacePlanError.File(.TooLarge) }
+    let tree = std.json.decode<std.json.Value>(text) catch { _ => fail SurfacePlanError.File(.Invalid) }
+    if surface_repeats_name(tree) { fail SurfacePlanError.File(.Invalid) }
+    let file = std.json.decode<SurfaceSaved>(text) catch { _ => fail SurfacePlanError.File(.Invalid) }
+    let d = SurfaceDocument { file: move file }
+    let _ = d.plan()?
+    d
+}
+
+pub fn SurfaceDocument.text(d: SurfaceDocument) -> str {
+    let plain = std.json.encode(d.file)
+    let pretty = std.json.format_pretty(plain) catch { _ => plain.clone() }
+    // Long files fall back to the short form.
+    if pretty.len() < SURFACE_MAX_CONFIG_BYTES { "${pretty}\n" } else { plain }
+}
+
+priv fn SurfaceSaved.is_idle(f: SurfaceSaved) -> bool {
+    f.faders.is_empty() && f.buttons.is_empty() && f.lamps.is_empty() && f.encoders.is_empty() && f.wheels.is_empty() &&
+        f.tally.is_empty() && f.screens.is_empty() && f.pads.is_empty()
+}
+
+/// What the daemon runs. Devices without any use are checked, and that is all.
+pub fn SurfaceDocument.plan(d: SurfaceDocument) -> SurfacePlan fails { SurfacePlanError } {
+    if d.file.version != 1 { fail SurfacePlanError.File(.Version) }
+    if d.file.is_idle() {
+        let plain = SurfaceFile { version: 1, devices: d.file.devices.clone() }
+        return SurfacePlan { layout: surface_only_devices(plain, true)? }
+    }
+    parse_surface_plan(d.text())?
+}
+
+pub fn SurfaceDocument.devices(d: SurfaceDocument) -> Vec<SurfaceDocumentDevice> {
+    let out: Vec<SurfaceDocumentDevice> = []
+    for row in d.file.devices { out.push(SurfaceDocumentDevice { id: row.id.clone(), midi: row.midi.clone() ?? "", role: row.role.clone() }) }
+    out
+}
+
+pub fn SurfaceDocument.rows(d: SurfaceDocument) -> Vec<SurfaceBinding> {
+    let out: Vec<SurfaceBinding> = []
+    for r in d.file.faders { out.push(SurfaceBinding { device: r.device.clone(), kind: .Fader, control: r.control.clone(), target: r.target.clone(), touch: r.touch.clone() ?? "", motor: r.motor }) }
+    for r in d.file.buttons { out.push(SurfaceBinding { device: r.device.clone(), kind: .Button, control: r.control.clone(), target: r.action.clone() }) }
+    for r in d.file.lamps { out.push(SurfaceBinding { device: r.device.clone(), kind: .Lamp, control: r.output.clone(), target: r.shows.clone(), on: r.on, off: r.off }) }
+    for r in d.file.encoders { out.push(SurfaceBinding { device: r.device.clone(), kind: .Encoder, control: r.control.clone(), target: r.target.clone(), style: r.style.clone() }) }
+    for r in d.file.wheels { out.push(SurfaceBinding { device: r.device.clone(), kind: .Wheel, control: r.control.clone(), target: r.does.clone(), style: r.style.clone() }) }
+    for r in d.file.pads { out.push(SurfaceBinding { device: r.device.clone(), kind: .Pad, control: r.output.clone(), target: "input.${r.input}", on: r.program, preview: r.preview, off: r.off }) }
+    for r in d.file.screens {
+        let words: Vec<str> = []
+        for strip in r.strips { words.push(if strip.is_empty() { "-" } else { strip.clone() }) }
+        out.push(SurfaceBinding { device: r.device.clone(), kind: .Screen, control: r.kind.clone(), target: std.text.join(words, " ") })
+    }
+    out
+}
+
+/// Keeps the edit only if the whole file is still valid.
+priv fn document_keep(mut d: SurfaceDocument, next: SurfaceSaved) fails { SurfacePlanError } {
+    let made = SurfaceDocument { file: next.clone() }
+    if made.text().len() > SURFACE_MAX_CONFIG_BYTES { fail SurfacePlanError.File(.TooLarge) }
+    let _ = made.plan()?
+    d = move made
+}
+
+/// Binds a control, or gives one that has this use already another target. The
+/// range of a fader and the step of an encoder stay as the file has them.
+pub fn SurfaceDocument.bind(mut d: SurfaceDocument, b: SurfaceBinding) fails { SurfacePlanError } {
+    let next = d.file.clone()
+    let touch: Option<str> = if b.touch.is_empty() { .None } else { .Some(b.touch.clone()) }
+    match b.kind {
+        .Fader => {
+            let made = SurfaceFileFader { device: b.device.clone(), control: b.control.clone(), target: b.target.clone(), touch, motor: b.motor }
+            if next.faders.find_index({ r => r.device == b.device && r.control == b.control }) is .Some(i) {
+                made.low_millidb = next.faders[i].low_millidb
+                made.high_millidb = next.faders[i].high_millidb
+                next.faders[i] = move made
+            } else { next.faders.push(move made) }
+        }
+        .Button => {
+            let made = SurfaceFileButton { device: b.device.clone(), control: b.control.clone(), action: b.target.clone() }
+            if next.buttons.find_index({ r => r.device == b.device && r.control == b.control }) is .Some(i) { next.buttons[i] = move made } else { next.buttons.push(move made) }
+        }
+        .Lamp => {
+            let made = SurfaceFileLamp { device: b.device.clone(), output: b.control.clone(), shows: b.target.clone(), on: b.on, off: b.off }
+            if next.lamps.find_index({ r => r.device == b.device && r.output == b.control }) is .Some(i) {
+                made.low_millidb = next.lamps[i].low_millidb
+                made.high_millidb = next.lamps[i].high_millidb
+                next.lamps[i] = move made
+            } else { next.lamps.push(move made) }
+        }
+        .Encoder => {
+            let made = SurfaceFileEncoder { device: b.device.clone(), control: b.control.clone(), target: b.target.clone(), style: b.style.clone() }
+            if next.encoders.find_index({ r => r.device == b.device && r.control == b.control }) is .Some(i) {
+                made.step_millidb = next.encoders[i].step_millidb
+                made.low_millidb = next.encoders[i].low_millidb
+                made.high_millidb = next.encoders[i].high_millidb
+                next.encoders[i] = move made
+            } else { next.encoders.push(move made) }
+        }
+        .Wheel => {
+            let made = SurfaceFileWheel { device: b.device.clone(), control: b.control.clone(), does: b.target.clone(), style: b.style.clone() }
+            if next.wheels.find_index({ r => r.device == b.device && r.control == b.control }) is .Some(i) {
+                if next.wheels[i].does == made.does {
+                    made.frames = next.wheels[i].frames
+                    made.gain = next.wheels[i].gain
+                    made.dead_percent = next.wheels[i].dead_percent
+                    made.top_percent = next.wheels[i].top_percent
+                }
+                next.wheels[i] = move made
+            } else { next.wheels.push(move made) }
+        }
+        .Pad => {
+            let row = next.pads.len() + 1
+            let words = std.text.split(b.target, ".")
+            if words.len() != 2 || words[0] != "input" { fail SurfacePlanError.Pad { row, problem: .Target } }
+            let .Some(input) = surface_number(words[1], 1, std.u64.MAX) else { fail SurfacePlanError.Pad { row, problem: .Target } }
+            let made = SurfaceFilePad { device: b.device.clone(), output: b.control.clone(), input, program: b.on, preview: b.preview, off: b.off }
+            if next.pads.find_index({ r => r.device == b.device && r.output == b.control }) is .Some(i) { next.pads[i] = move made } else { next.pads.push(move made) }
+        }
+        .Screen => {
+            let strips: Vec<str> = []
+            for word in std.text.split(b.target, " ") { strips.push(if word == "-" { "" } else { word.clone() }) }
+            let made = SurfaceFileScreen { device: b.device.clone(), kind: b.control.clone(), strips }
+            if next.screens.find_index({ r => r.device == b.device }) is .Some(i) {
+                made.rings = next.screens[i].rings.clone()
+                next.screens[i] = move made
+            } else { next.screens.push(move made) }
+        }
+    }
+    document_keep(mut d, next)?
+}
+
+/// False when there was no such row.
+pub fn SurfaceDocument.unbind(mut d: SurfaceDocument, device: str, kind: SurfaceRowKind, control: str) -> bool fails { SurfacePlanError } {
+    let next = d.file.clone()
+    let before = d.rows().len()
+    match kind {
+        .Fader => next.faders.retain { r => r.device != device || r.control != control }
+        .Button => next.buttons.retain { r => r.device != device || r.control != control }
+        .Lamp => next.lamps.retain { r => r.device != device || r.output != control }
+        .Encoder => next.encoders.retain { r => r.device != device || r.control != control }
+        .Wheel => next.wheels.retain { r => r.device != device || r.control != control }
+        .Pad => next.pads.retain { r => r.device != device || r.output != control }
+        .Screen => next.screens.retain { r => r.device != device || r.kind != control }
+    }
+    let after = (SurfaceDocument { file: next.clone() }).rows().len()
+    if after == before { return false }
+    document_keep(mut d, next)?
+    true
+}
+
+/// Adds a MIDI device, or gives the one with this id another name or role.
+pub fn SurfaceDocument.device(mut d: SurfaceDocument, id: str, midi: str, role: str) fails { SurfacePlanError } {
+    let next = d.file.clone()
+    let made = SurfaceFileDevice { id: id.clone(), midi: .Some(midi.clone()), role: role.clone() }
+    if next.devices.find_index({ r => r.id == id }) is .Some(i) {
+        if role != "audio" { made.deck = next.devices[i].deck.clone() }
+        next.devices[i] = move made
+    } else { next.devices.push(move made) }
+    document_keep(mut d, next)?
+}
+
+priv fn saved_without(mut f: SurfaceSaved, id: str) {
+    f.faders.retain { r => r.device != id }
+    f.buttons.retain { r => r.device != id }
+    f.lamps.retain { r => r.device != id }
+    f.encoders.retain { r => r.device != id }
+    f.wheels.retain { r => r.device != id }
+    f.pads.retain { r => r.device != id }
+    f.screens.retain { r => r.device != id }
+}
+
+/// Takes a device out with everything bound on it.
+pub fn SurfaceDocument.remove(mut d: SurfaceDocument, id: str) -> bool fails { SurfacePlanError } {
+    let next = d.file.clone()
+    saved_without(mut next, id)
+    next.devices.retain { r => r.id != id }
+    if next.devices.len() == d.file.devices.len() { return false }
+    document_keep(mut d, next)?
+    true
+}

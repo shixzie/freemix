@@ -1,17 +1,24 @@
 namespace freemixd_main
 
 priv fn submit_peer(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>,
-    caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, original: Option<str>)
-    -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, DiscFeeds, freemix.ptz.PtzDesk }
+    caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, original: Option<str>,
+    lut: Option<freemix.control.LutFileAnswer> = .None)
+    -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, DiscFeeds, freemix.ptz.PtzDesk, ZoneFiles }
     fails { freemix.ingress.AuthorityError } {
     let scoped = freemix.control.peer_command(caller, cmd, original)
+    let zones = read_clock_zones(caller, cmd)
     state.with_try { mut core =>
         let now = core.now_ms
         let before = core.revision()
         if peer_page(media, core, caller, cmd, false) is .Some(answer) { return answer }
         if check_processor_edit(media, core, caller, cmd) is .Some(answer) { return answer }
         let generation = freemix.engine.authority_show_view(core.engine).input_generation
-        let result = freemix.control.control_submit_at(mut core, caller, scoped, now)?
+        core.offer_clock_zones(zones)
+        core.offer_lut_file(lut)
+        let submitted = try freemix.control.control_submit_at(mut core, caller, scoped, now)
+        core.offer_clock_zones([])
+        core.offer_lut_file(.None)
+        let result = submitted?
         let reply = freemix.control.peer_reply(cmd.id, scoped.id, result, core.revision())
         if core.revision() != before {
             if cmd.payload is .Plugins { .. } | .Dsp { .. } | .Undo { .. } | .Redo { .. } {

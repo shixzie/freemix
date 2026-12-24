@@ -224,6 +224,7 @@ priv fn take_list_clip(mut sets: Vec<ListClipSet>, move answer: InputResult) -> 
         if starts && range is .Ok(clip) {
             let ready = clip.clone()
             ready.original = binding.original
+            ready.birth = binding.birth
             ready.asset_parents = asset_depth(item.asset_uri)
             made.clip = .Some(move ready)
         }

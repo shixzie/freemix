@@ -171,6 +171,8 @@ priv fn finish_live_delays(
         row.wanted = show.inputs[i].video_delay_frames.to_u64()
         let _ = try row.ring.set_delay(std.num.min<u64>(row.wanted, row.ring.spec().window - 1))
         let fresh = take_slot(mut frames, row.input, false)
+        // The history is kept, and was budgeted, in 8 bits.
+        if fresh.take() is .Some(picture) { fresh = try freemix.live_video.frame_codes(move picture) }
         let block: Option<freemix.live_audio.SourceBlock> = .None
         for k in 0..blocks.len() {
             if blocks[k].input == row.input {

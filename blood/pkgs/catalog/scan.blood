@@ -1,0 +1,459 @@
+namespace freemix.catalog
+
+// Finds the messages in Blood source, as xgettext does for C, so that the
+// texts stay beside the code that shows them. It takes four forms:
+//   f("English", "Español")   where f names its parameters en/es (or english/
+//                             spanish, does/hace)
+//   ("English", "Español")    in a function that ends in _phrases, _words or _texts
+//   "English" => "Español"    in a function with the parameter english: str
+//   "English / Español"       anywhere in Studio
+// `${value}` becomes a slot with the value's name.
+
+@derive(Eq, Show)
+pub struct CatalogMessage {
+    pub surface: str
+    pub en: str
+    /// "" when the source has no Spanish that fits.
+    pub es: str = ""
+    pub place: str = ""
+}
+
+@derive(Copy, Eq)
+priv enum TokenKind { Word, Text, Mark }
+
+priv struct Token { kind: TokenKind, text: str, line: u64 }
+
+priv fn scan_word(b: u8) -> bool { catalog_slot_byte(b) || b == '.' }
+
+/// Past the string that starts at `at`, with every `${...}` in it.
+priv fn scan_string_end(s: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            i += 2
+            continue
+        }
+        if b == '"' { return i + 1 }
+        if b == '$' && i + 1 < s.len() && s.byte(i + 1) == '{' {
+            i = scan_hole_end(s, i + 1)
+            continue
+        }
+        i += 1
+    }
+    s.len()
+}
+
+/// Past the `}` that closes the `{` at `at`.
+priv fn scan_hole_end(s: str, at: u64) -> u64 {
+    let depth: u64 = 0
+    let i = at
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            i = scan_string_end(s, i)
+            continue
+        }
+        if b == '{' { depth += 1 }
+        if b == '}' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    s.len()
+}
+
+/// The code in the `${...}` of a string, which can hold texts of its own.
+priv fn scan_holes(raw: str, line: u64, mut out: Vec<Token>) {
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        if raw.byte(i) == '\\' || (raw.byte(i) == '$' && raw.byte(i + 1) == '$') {
+            i += 2
+            continue
+        }
+        if raw.byte(i) != '$' || raw.byte(i + 1) != '{' {
+            i += 1
+            continue
+        }
+        let end = scan_hole_end(raw, i + 1)
+        if raw[i..end].contains("\"") {
+            out.push(Token { kind: .Mark, text: ";", line })
+            for t in scan_tokens(raw[i + 2..end - 1].clone(), line) { out.push(t.clone()) }
+            out.push(Token { kind: .Mark, text: ";", line })
+        }
+        i = end
+    }
+}
+
+/// The tokens in order, and after them those from inside the strings.
+priv fn scan_tokens(s: str, first: u64 = 1) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let inner: Vec<Token> = []
+    let line = first
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\n' {
+            line += 1
+            i += 1
+        } else if b == ' ' || b == '\t' || b == '\r' { i += 1 }
+        else if b == '/' && i + 1 < s.len() && s.byte(i + 1) == '/' { i = std.text.find_from(s, "\n", i) ?? s.len() }
+        else if b == 'r' && i + 1 < s.len() && (s.byte(i + 1) == '#' || s.byte(i + 1) == '"') && (i == 0 || !scan_word(s.byte(i - 1))) {
+            // Raw text holds scripts and test data, not messages.
+            let marks: u64 = 0
+            while i + 1 + marks < s.len() && s.byte(i + 1 + marks) == '#' { marks += 1 }
+            let close = "\""
+            for _ in 0..marks { close.push("#") }
+            let end = (std.text.find_from(s, close, i + 2 + marks) ?? s.len()) + close.len()
+            if end > s.len() { end = s.len() }
+            for k in i..end { if s.byte(k) == '\n' { line += 1 } }
+            out.push(Token { kind: .Mark, text: "raw", line })
+            i = end
+        } else if b == '"' {
+            let end = scan_string_end(s, i)
+            let raw = s[i + 1..if end > i + 1 { end - 1 } else { end }].clone()
+            if raw.contains("$${") { scan_holes(raw, line, mut inner) }
+            out.push(Token { kind: .Text, text: raw, line })
+            for k in i..end { if s.byte(k) == '\n' { line += 1 } }
+            i = end
+        } else if b == '\'' {
+            // A character, which may be a quote or a brace.
+            let end = if i + 1 < s.len() && s.byte(i + 1) == '\\' { i + 3 } else { i + 2 }
+            i = if end < s.len() && s.byte(end) == '\'' { end + 1 } else { i + 1 }
+        } else if scan_word(b) {
+            let from = i
+            while i < s.len() && scan_word(s.byte(i)) { i += 1 }
+            out.push(Token { kind: .Word, text: s[from..i].clone(), line })
+        } else {
+            let two = b == '=' && i + 1 < s.len() && s.byte(i + 1) == '>'
+            let size: u64 = if two { 2 } else { 1 }
+            if b < 0x80 { out.push(Token { kind: .Mark, text: s[i..i + size].clone(), line }) }
+            i += size
+        }
+    }
+    for t in inner { out.push(t.clone()) }
+    out
+}
+
+/// The value's own name, such as `count` for `${s.rows.count()}`.
+priv fn scan_slot_name(raw: str) -> str {
+    let name = raw.trim()
+    if name.ends_with("()") { name = name[0..name.len() - 2].clone() }
+    if name.contains("(") || name.contains(" ") { return "value" }
+    let parts = name.split(".")
+    let last = parts[parts.len() - 1].clone()
+    // `${why.en}` is a text of its own, best called `why`.
+    if parts.len() > 1 && (last == "en" || last == "es") { last = parts[parts.len() - 2].clone() }
+    if catalog_slot_name(last) { last } else { "value" }
+}
+
+/// The same value in both languages: `${why.es}` stands where `${why.en}` does.
+priv fn scan_value_key(value: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    while from < value.len() {
+        let at = std.text.find_from(value, ".es", from) ?? value.len()
+        out.push(value[from..at])
+        if at == value.len() { break }
+        let whole = at + 3 == value.len() || !catalog_slot_byte(value.byte(at + 3))
+        out.push(if whole { ".en" } else { ".es" })
+        from = at + 3
+    }
+    out
+}
+
+/// A source text as a pattern. `known` keeps the names of the values, so that
+/// the same value has one name in both languages.
+priv fn scan_pattern(raw: str, mut known: Vec<(str, str)>) -> Option<str> {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' {
+            out.push(raw[from..i])
+            if i + 1 >= raw.len() { return .None }
+            match raw.byte(i + 1) {
+                'n' => out.push("\n"), 't' => out.push("\t"), 'r' => return .None, '"' => out.push("\""), '\\' => out.push("\\"), '$' => out.push("$"), '\'' => out.push("'"),
+                'u' => {
+                    let end = std.text.find_from(raw, "}", i) ?? raw.len()
+                    if end == raw.len() { return .None }
+                    let code: Option<u64> = try std.num.parse_u64_radix(raw[i + 3..end], 16)
+                    let .Some(n) = code else { return .None }
+                    if n < 32 { return .None }
+                    out.push(std.text.from_scalar(n.to_u32()))
+                    i = end - 1
+                },
+                _ => return .None,
+            }
+            i += 2
+            from = i
+            continue
+        }
+        if b == '$' && i + 1 < raw.len() && raw.byte(i + 1) == '$' {
+            out.push(raw[from..i + 1])
+            i += 2
+            from = i
+            continue
+        }
+        if b == '$' && i + 1 < raw.len() && (raw.byte(i + 1) == '{' || catalog_slot_byte(raw.byte(i + 1))) {
+            out.push(raw[from..i])
+            // `$name` is short for `${name}`.
+            let braced = raw.byte(i + 1) == '{'
+            let end = if braced { scan_hole_end(raw, i + 1) } else { i + 1 }
+            if !braced { while end < raw.len() && catalog_slot_byte(raw.byte(end)) { end += 1 } }
+            let value = scan_value_key((if braced { raw[i + 2..end - 1] } else { raw[i + 1..end] }).trim())
+            let name = ""
+            for row in known { if row.0 == value { name = row.1.clone() } }
+            if name.is_empty() {
+                let base = scan_slot_name(value)
+                name = base.clone()
+                let n: u64 = 2
+                while (known.any { row => row.1 == name }) {
+                    name = "${base}${n}"
+                    n += 1
+                }
+                known.push((value, name.clone()))
+            }
+            out.push("{${name}}")
+            i = end
+            from = i
+            continue
+        }
+        i += 1
+    }
+    out.push(raw[from..raw.len()])
+    // `{n}` in a source text is a slot already; other braces are not.
+    if catalog_parts(out).is_none() { return .Some(catalog_escape(out)) }
+    .Some(out)
+}
+
+priv fn scan_letters(text: str) -> bool {
+    let parts = catalog_parts(text) ?? []
+    for part in parts {
+        if part.slot { continue }
+        for i in 0..part.text.len() {
+            let b = part.text.byte(i)
+            if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b >= 0x80 { return true }
+        }
+    }
+    false
+}
+
+priv fn scan_add(mut out: Vec<CatalogMessage>, surface: str, en: str, es: str, place: str) {
+    let known: Vec<(str, str)> = []
+    let .Some(a) = scan_pattern(en, mut known) else { return }
+    let first = known.len()
+    let b = scan_pattern(es, mut known) ?? ""
+    // A value that is chosen inside the string has other code in Spanish. When
+    // one is left over on each side, they are the same one.
+    if known.len() == first + 1 {
+        let left: Vec<str> = []
+        for i in 0..first { if !b.contains("{${known[i].1}}") { left.push(known[i].1.clone()) } }
+        if left.len() == 1 { b = b.replace("{${known[first].1}}", "{${left[0]}}") }
+    }
+    if surface == "studio" || surface == "cli" {
+        scan_push(mut out, surface, a, b, place)
+        return
+    }
+    let words = catalog_html_words(a)
+    let other = catalog_html_words(b)
+    for i in 0..words.len() {
+        let twin = if other.len() == words.len() { catalog_html_plain(b[other[i].0..other[i].1].clone()) } else { "" }
+        scan_push(mut out, surface, catalog_html_plain(a[words[i].0..words[i].1].clone()), twin, place)
+    }
+}
+
+priv fn scan_push(mut out: Vec<CatalogMessage>, surface: str, en: str, es: str, place: str) {
+    if en.trim().is_empty() || !scan_letters(en) || catalog_fixed(en) || en.len() > MAX_CATALOG_TEXT_BYTES { return }
+    out.push(CatalogMessage { surface: surface.clone(), en: en.clone(), es: if catalog_same_slots(en, es) { es.clone() } else { "" }, place: place.clone() })
+}
+
+priv fn scan_is(t: [Token], at: u64, mark: str) -> bool { at < t.len && t[at].kind == .Mark && t[at].text == mark }
+
+/// Past the bracket that closes the one at `at`.
+priv fn scan_close(t: [Token], at: u64) -> u64 {
+    let depth: u64 = 0
+    for i in at..t.len {
+        if t[i].kind != .Mark { continue }
+        if t[i].text == "(" || t[i].text == "[" || t[i].text == "{" { depth += 1 }
+        if t[i].text == ")" || t[i].text == "]" || t[i].text == "}" {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+    }
+    t.len
+}
+
+/// The first token of each argument in the brackets at `open`, and past the last.
+priv fn scan_arguments(t: [Token], open: u64) -> Vec<(u64, u64)> {
+    let end = scan_close(t, open) - 1
+    let out: Vec<(u64, u64)> = []
+    let from = open + 1
+    let i = from
+    while i < end {
+        if scan_is(t, i, "(") || scan_is(t, i, "[") || scan_is(t, i, "{") {
+            i = scan_close(t, i)
+            continue
+        }
+        if scan_is(t, i, ",") {
+            out.push((from, i))
+            from = i + 1
+        }
+        i += 1
+    }
+    if from < end { out.push((from, end)) }
+    out
+}
+
+priv struct ScanFunction { name: str, pairs: Vec<u64> }
+
+/// Functions that take an English text and then its Spanish twin.
+priv fn scan_functions(t: [Token], mut out: Vec<ScanFunction>) {
+    for i in 0..t.len {
+        if t[i].kind != .Word || t[i].text != "fn" || i + 2 >= t.len || !scan_is(t, i + 2, "(") { continue }
+        let pairs: Vec<u64> = []
+        let rows = scan_arguments(t, i + 2)
+        for n in 0..rows.len() {
+            if n + 1 >= rows.len() || rows[n].1 - rows[n].0 < 3 || rows[n + 1].1 - rows[n + 1].0 < 3 { continue }
+            let a = t[rows[n].0].text.clone()
+            let b = t[rows[n + 1].0].text.clone()
+            let twin = ((a == "en" || a == "english") && (b == "es" || b == "spanish" || b == "sp")) || (a == "does" && b == "hace")
+            if twin && t[rows[n].0 + 2].text == "str" { pairs.push(n) }
+        }
+        if !pairs.is_empty() { out.push(ScanFunction { name: t[i + 1].text.clone(), pairs }) }
+    }
+}
+
+priv fn scan_last_name(name: str) -> str {
+    let parts = name.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+/// "English / Español", divided as the window divides it.
+priv fn scan_split(text: str) -> Option<(str, str)> {
+    let .Ok(at) = (try std.text.rfind(text, " / ")) else { return .None }
+    let en = text[0..at].trim()
+    let es = text[at + 3..text.len()].trim()
+    if en.is_empty() || es.is_empty() { return .None }
+    // Not a path, a fraction or a rate.
+    let first = es.byte(0)
+    if first < 'A' && first != '"' || en.starts_with("/") { return .None }
+    .Some((en, es))
+}
+
+/// The messages of one surface. `files` are paths and their contents.
+pub fn scan_catalog(surface: str, files: [(str, str)]) -> Vec<CatalogMessage> {
+    let out: Vec<CatalogMessage> = []
+    let functions: Vec<ScanFunction> = [ScanFunction { name: "guide_text", pairs: [0u64].to_vec() }]
+    let sources: Vec<Vec<Token>> = []
+    for file in files {
+        let tokens = scan_tokens(file.1)
+        scan_functions(tokens.view_of(), mut functions)
+        sources.push(move tokens)
+    }
+    for f in 0..files.len {
+        let t = sources[f].view_of()
+        let table = false
+        let arms = false
+        for i in 0..t.len {
+            let place = "${files[f].0}:${t[i].line}"
+            if t[i].kind == .Word {
+                if t[i].text == "fn" && i + 2 < t.len {
+                    let name = t[i + 1].text.clone()
+                    table = name.ends_with("_phrases") || name.ends_with("_words") || name.ends_with("_texts")
+                    arms = scan_is(t, i + 2, "(") && i + 5 < t.len && t[i + 3].text == "english" && t[i + 5].text == "str" && scan_is(t, i + 6, ")")
+                    continue
+                }
+                if !scan_is(t, i + 1, "(") || (i > 0 && t[i - 1].text == "fn") { continue }
+                let name = scan_last_name(t[i].text)
+                for known in functions {
+                    if scan_last_name(known.name) != name { continue }
+                    let rows = scan_arguments(t, i + 1)
+                    for n in known.pairs {
+                        if n + 1 >= rows.len() || rows[n].1 - rows[n].0 != 1 || rows[n + 1].1 - rows[n + 1].0 != 1 { continue }
+                        let (a, b) = (rows[n].0, rows[n + 1].0)
+                        if t[a].kind == .Text && t[b].kind == .Text { scan_add(mut out, surface, t[a].text, t[b].text, place) }
+                    }
+                    break
+                }
+                continue
+            }
+            if t[i].kind != .Text { continue }
+            if table && i > 0 && scan_is(t, i - 1, "(") && scan_is(t, i + 1, ",") && i + 3 < t.len && t[i + 2].kind == .Text && scan_is(t, i + 3, ")")
+                && (i < 2 || t[i - 2].kind != .Word) {
+                scan_add(mut out, surface, t[i].text, t[i + 2].text, place)
+            } else if arms && scan_is(t, i + 1, "=>") && i + 2 < t.len && t[i + 2].kind == .Text {
+                let from = i
+                scan_add(mut out, surface, t[i].text, t[i + 2].text, place)
+                while from > 1 && scan_is(t, from - 1, "|") && t[from - 2].kind == .Text {
+                    from -= 2
+                    scan_add(mut out, surface, t[from].text, t[i + 2].text, place)
+                }
+            } else if surface == "studio" && scan_split(t[i].text) is .Some(both) { scan_add(mut out, surface, both.0, both.1, place) }
+        }
+    }
+    out
+}
+
+// ---- Files ---------------------------------------------------------------
+
+/// One entry for each ID, sorted by the first place. The same English with
+/// two Spanish texts makes two entries, since other languages may differ too.
+pub fn catalog_entries(messages: [CatalogMessage]) -> Vec<(PoEntry, str)> {
+    let twins: std.Map<str, str> = std.Map.new()
+    let split: std.Map<str, bool> = std.Map.new()
+    for m in messages {
+        if m.es.is_empty() { continue }
+        let id = catalog_id(m.surface, m.en)
+        match twins.get_cloned(id) {
+            .Some(first) => { if first != m.es { let _ = split.insert(id, true) } },
+            .None => { let _ = twins.insert(id, m.es.clone()) },
+        }
+    }
+    let out: Vec<(PoEntry, str)> = []
+    let at: std.Map<str, u64> = std.Map.new()
+    for m in messages {
+        let id = catalog_id(m.surface, m.en)
+        if split.contains(id) && !m.es.is_empty() { id = catalog_id(m.surface, m.en, m.es) }
+        if at.get_cloned(id) is .Some(i) {
+            if out[i].1.is_empty() { out[i].1 = m.es.clone() }
+            if out[i].0.places.len() < 3 && !out[i].0.places.contains(m.place) { out[i].0.places.push(m.place.clone()) }
+            continue
+        }
+        let _ = at.insert(id.clone(), out.len())
+        let notes: Vec<str> = if id.split(".").len() == 3 { ["Spanish: ${m.es.replace("\n", " ")}"].to_vec() } else { [] }
+        out.push((PoEntry { id, en: m.en.clone(), notes, places: [m.place.clone()].to_vec() }, m.es.clone()))
+    }
+    out
+}
+
+/// A template with `tag` empty, or the built-in texts of `en` or `es`.
+pub fn catalog_file(entries: [(PoEntry, str)], tag: str) -> PoFile {
+    let rows: Vec<PoEntry> = []
+    for e in entries {
+        let text = match tag { "en" => e.0.en.clone(), "es" => e.1.clone(), _ => "" }
+        rows.push(PoEntry { texts: [text].to_vec(), ..e.0.clone() })
+    }
+    PoFile {
+        header: [("Project-Id-Version", "FreeMix"), ("Language", tag.clone()), ("MIME-Version", "1.0"), ("Content-Type", "text/plain; charset=UTF-8"),
+            ("Content-Transfer-Encoding", "8bit")].to_vec(),
+        entries: rows,
+    }
+}
+
+/// Everything wrong with a translated file, against the messages of today.
+pub fn check_catalog(name: str, tag: str, text: str, entries: [(PoEntry, str)]) -> (u64, Vec<CatalogProblem>) {
+    let (loaded, bad) = catalog_from_po(name, tag, text)
+    let .Some(c) = loaded else { return (0, bad) }
+    let known: std.Map<str, bool> = std.Map.new()
+    for e in entries { let _ = known.insert(e.0.id.clone(), true) }
+    let file = read_po(text) catch { _ => return (0, bad) }
+    for e in file.entries {
+        if catalog_id_fits(e.id, e.en) && !known.contains(e.id) {
+            bad.push(CatalogProblem { file: name.clone(), line: e.line, id: e.id.clone(), detail: "unknown ID; the source has no such message now" })
+        }
+    }
+    (c.count, bad)
+}

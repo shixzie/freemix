@@ -1,0 +1,314 @@
+namespace freemix.automation
+
+// Tally over the network: which input each display shows, and when its packet
+// is due. Only the newest state is ever sent. Changes go first, and every
+// display is repeated within `refresh_ms`, because datagrams get lost.
+
+pub const SURFACE_MAX_TALLIES: u64 = 8
+pub const SURFACE_MAX_DISPLAYS: u64 = 128
+/// Packets of one output in one frame and in one second, for each address.
+pub const SURFACE_TALLY_PER_FRAME: u64 = 16
+pub const SURFACE_TALLY_PER_SECOND: u64 = 240
+/// Below an Ethernet frame, so that no datagram is split on its way.
+priv const SURFACE_TALLY_BYTES: u64 = 1_400
+
+/// What one of the four lamps of a 3.1 display means.
+@derive(Copy, Eq, Show)
+pub enum SurfaceTallyLamp {
+    /// Seen on Program: also in a transition or as an overlay.
+    OnAir
+    Program
+    Preview
+    Overlay
+    Recording
+    Streaming
+}
+
+@derive(Copy, Eq, Show)
+pub enum SurfaceTallyKind {
+    Tsl31 { lamps: [SurfaceTallyLamp; 4] }
+    /// Left lamp and text are red on air, else green in Preview. The right
+    /// lamp is green in an overlay, red while recording and amber for both.
+    Tsl50 { screen: u16, unicode: bool }
+}
+
+pub struct SurfaceDisplayRow {
+    pub address: u16
+    pub input: freemix.types.InputId
+    /// Shown instead of the input's name.
+    pub label: Option<str> = .None
+}
+
+pub struct SurfaceTallyRow {
+    pub kind: SurfaceTallyKind
+    pub to: Vec<std.sys.SocketAddr>
+    pub group: bool
+    pub brightness: u8
+    pub refresh_ms: u64
+    pub displays: Vec<SurfaceDisplayRow>
+}
+
+@derive(Copy, Eq, Show)
+pub enum SurfaceTallyProblem { Protocol, Address, Settings, Displays }
+
+pub fn SurfaceTallyProblem.message(p: SurfaceTallyProblem) -> str {
+    match p {
+        .Protocol => "the protocol must be tsl-3.1 or tsl-5.0"
+        .Address => "send_to needs 1 to 8 numeric IPv4 addresses with ports, each used once; broadcast and multicast need group"
+        .Settings => "a setting is out of range or does not belong to this protocol"
+        .Displays => "the displays need 1 to 128 different addresses, inputs and printable labels"
+    }
+}
+
+// ---------------------------------------------------------------- the file
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SurfaceFileDisplay { address: u64, input: u64, label: Option<str> = .None }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SurfaceFileTally {
+    protocol: str
+    send_to: Vec<str>
+    group: bool = false
+    brightness: u64 = 3
+    refresh_ms: u64 = 2_000
+    /// Only for 3.1.
+    lamps: Option<Vec<str>> = .None
+    /// Only for 5.0.
+    screen: Option<u64> = .None
+    ascii: Option<bool> = .None
+    displays: Vec<SurfaceFileDisplay>
+}
+
+priv fn surface_tally_lamps(saved: Option<Vec<str>>) -> Option<[SurfaceTallyLamp; 4]> {
+    let out: [SurfaceTallyLamp; 4] = [SurfaceTallyLamp.OnAir, .Preview, .Overlay, .Recording]
+    let .Some(words) = saved else { return .Some(out) }
+    if words.len() != 4 { return .None }
+    for i in 0..4 {
+        out[i] = match words[i] {
+            "on-air" => .OnAir
+            "program" => .Program
+            "preview" => .Preview
+            "overlay" => .Overlay
+            "recording" => .Recording
+            "streaming" => .Streaming
+            _ => return .None
+        }
+    }
+    .Some(out)
+}
+
+/// `plan` holds what the file named before this output.
+priv fn surface_tally_row(saved: SurfaceFileTally, plan: SurfacePlan) -> SurfaceTallyRow fails { SurfaceTallyProblem } {
+    let old = saved.protocol == "tsl-3.1"
+    if !old && saved.protocol != "tsl-5.0" { fail SurfaceTallyProblem.Protocol }
+    let .Some(to) = surface_addresses(saved.send_to, saved.group) else { fail SurfaceTallyProblem.Address }
+    for device in plan.layout.devices { if surface_addresses_meet(to, device.link.addresses()) { fail SurfaceTallyProblem.Address } }
+    for other in plan.tally { if surface_addresses_meet(to, other.to) { fail SurfaceTallyProblem.Address } }
+    if saved.brightness > 3 || !surface_in(saved.refresh_ms, 1_000, 60_000) { fail SurfaceTallyProblem.Settings }
+    if old && (saved.screen.is_some() || saved.ascii.is_some()) || (!old && saved.lamps.is_some()) { fail SurfaceTallyProblem.Settings }
+    let .Some(lamps) = surface_tally_lamps(saved.lamps) else { fail SurfaceTallyProblem.Settings }
+    let screen = saved.screen ?? 0
+    if screen > TSL50_MAX_INDEX.to_u64() { fail SurfaceTallyProblem.Settings }
+    let top = if old { TSL31_MAX_ADDRESS.to_u64() } else { TSL50_MAX_INDEX.to_u64() }
+    if saved.displays.is_empty() || saved.displays.len() > SURFACE_MAX_DISPLAYS { fail SurfaceTallyProblem.Displays }
+    let displays: Vec<SurfaceDisplayRow> = []
+    for row in saved.displays {
+        if row.address > top || row.input == 0 { fail SurfaceTallyProblem.Displays }
+        if row.label is .Some(text) && !surface_name(text, SURFACE_MAX_NAME_BYTES) { fail SurfaceTallyProblem.Displays }
+        let address = row.address.to_u16()
+        if (displays.any { other => other.address == address }) { fail SurfaceTallyProblem.Displays }
+        displays.push(SurfaceDisplayRow { address, input: freemix.types.InputId { value: row.input }, label: row.label.clone() })
+    }
+    SurfaceTallyRow {
+        kind: if old { .Tsl31 { lamps } } else { .Tsl50 { screen: screen.to_u16(), unicode: !(saved.ascii ?? false) } }
+        to, group: saved.group, brightness: saved.brightness.to_u8(), refresh_ms: saved.refresh_ms, displays
+    }
+}
+
+// ------------------------------------------------------------------- state
+
+priv struct SurfaceDisplayState {
+    text: Vec<u8> = []
+    control: u16 = 0
+    /// The control bits last sent. Nothing when the display must be told anew.
+    sent: Option<u16> = .None
+    sent_ms: u64 = 0
+}
+
+priv struct SurfaceTallyState {
+    displays: Vec<SurfaceDisplayState>
+    /// The display whose turn is first, so that a busy one starves nobody.
+    next: u64 = 0
+    second_ms: u64 = 0
+    packets: u64 = 0
+}
+
+/// `output` is an index into `SurfaceTallies.rows`.
+@derive(Eq, Show)
+pub struct SurfaceTallyPacket { pub output: u64, pub bytes: Vec<u8> }
+
+pub struct SurfaceTallies {
+    pub rows: Vec<SurfaceTallyRow>
+    priv states: Vec<SurfaceTallyState>
+    priv inputs: Vec<freemix.types.InputId>
+    /// The show whose names the displays have.
+    priv named: Option<(str, u64)> = .None
+}
+
+/// `plan` must come from `parse_surface_plan`.
+pub fn SurfaceTallies.new(plan: SurfacePlan) -> SurfaceTallies {
+    let states: Vec<SurfaceTallyState> = []
+    let inputs: Vec<freemix.types.InputId> = []
+    for row in plan.tally {
+        let displays: Vec<SurfaceDisplayState> = []
+        for display in row.displays {
+            displays.push(SurfaceDisplayState {})
+            if !inputs.contains(display.input) { inputs.push(display.input) }
+        }
+        states.push(SurfaceTallyState { displays })
+    }
+    SurfaceTallies { rows: plan.tally.clone(), states, inputs }
+}
+
+/// The inputs whose names are needed now: none while the show is the same.
+pub fn SurfaceTallies.wants_names(t: SurfaceTallies, view: SurfaceView) -> Vec<freemix.types.InputId> {
+    if t.named is .Some((show, revision)) && show == view.show && revision == view.revision { return [] }
+    t.inputs.clone()
+}
+
+/// Names for what `wants_names` returned, in its order, read with `view`. An
+/// input that is gone has none, and its display goes blank.
+pub fn SurfaceTallies.name(mut t: SurfaceTallies, view: SurfaceView, names: [Option<str>]) {
+    t.named = .Some((view.show.clone(), view.revision))
+    for o in 0..t.rows.len() {
+        for i in 0..t.rows[o].displays.len() {
+            let row = t.rows[o].displays[i]
+            let name: str = ""
+            if t.inputs.find_index({ id => id == row.input }) is .Some(at) && at < names.len() && names[at] is .Some(found) {
+                name = if row.label is .Some(label) { label.clone() } else { found.clone() }
+            }
+            let text = match t.rows[o].kind {
+                .Tsl31 { .. } => tsl31_text(name)
+                .Tsl50 { unicode, .. } => tsl50_text(name, unicode)
+            }
+            if text == t.states[o].displays[i].text { continue }
+            t.states[o].displays[i].text = text
+            t.states[o].displays[i].sent = .None
+        }
+    }
+}
+
+priv fn surface_tally_control(row: SurfaceTallyRow, input: freemix.types.InputId, view: SurfaceView) -> u16 {
+    let air = view.on_air.contains(input)
+    let preview = view.preview == .Some(input)
+    let overlay = view.overlays.contains(input)
+    match row.kind {
+        .Tsl31 { lamps } => {
+            let on: [bool; 4] = [false; 4]
+            for i in 0..4 {
+                on[i] = match lamps[i] {
+                    .OnAir => air
+                    .Program => view.program == .Some(input)
+                    .Preview => preview
+                    .Overlay => overlay
+                    .Recording => view.recording
+                    .Streaming => view.streaming
+                }
+            }
+            tsl31_control(on, row.brightness).to_u16()
+        }
+        .Tsl50 { .. } => {
+            let main: TslLamp = if air { .Red } else if preview { .Green } else { .Off }
+            tsl50_control(main, main, TslLamp.of(view.recording, overlay), row.brightness)
+        }
+    }
+}
+
+/// One packet of 3.1 for each display, or as many displays as fit into 5.0.
+priv fn surface_tally_packets(row: SurfaceTallyRow, displays: [SurfaceDisplayState], due: [u64], room: u64) -> (Vec<Vec<u8>>, u64) {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < due.len() && out.len() < room {
+        match row.kind {
+            .Tsl31 { .. } => {
+                let i = due[at]
+                out.push(tsl31_packet(row.displays[i].address, displays[i].control.to_u8(), displays[i].text.view_of()))
+                at += 1
+            }
+            .Tsl50 { screen, unicode } => {
+                let packed: Vec<TslDisplay> = []
+                let size = TSL50_HEAD_BYTES
+                while at < due.len() {
+                    let i = due[at]
+                    let one = TslDisplay { index: row.displays[i].address, control: displays[i].control, text: displays[i].text.clone() }
+                    size += tsl50_display_bytes(one)
+                    if size > SURFACE_TALLY_BYTES { break }
+                    packed.push(move one)
+                    at += 1
+                }
+                out.push(tsl50_packet(screen, unicode, packed.view_of()))
+            }
+        }
+    }
+    (out, at)
+}
+
+/// What is due now. Each packet goes to every address of its output.
+pub fn SurfaceTallies.packets(mut t: SurfaceTallies, view: SurfaceView, now_ms: u64) -> Vec<SurfaceTallyPacket> {
+    let out: Vec<SurfaceTallyPacket> = []
+    for o in 0..t.rows.len() {
+        let count = t.rows[o].displays.len()
+        let changed: Vec<u64> = []
+        let old: Vec<u64> = []
+        for step in 0..count {
+            let i = (t.states[o].next + step) % count
+            t.states[o].displays[i].control = surface_tally_control(t.rows[o], t.rows[o].displays[i].input, view)
+            if t.states[o].displays[i].sent != .Some(t.states[o].displays[i].control) { changed.push(i) }
+            else if now_ms.saturating_sub(t.states[o].displays[i].sent_ms) >= t.rows[o].refresh_ms { old.push(i) }
+        }
+        let due = changed
+        for i in old { due.push(i) }
+        if due.is_empty() { continue }
+        if t.states[o].packets == 0 || now_ms.saturating_sub(t.states[o].second_ms) >= 1_000 {
+            t.states[o].second_ms = now_ms
+            t.states[o].packets = 0
+        }
+        let room = std.num.min(SURFACE_TALLY_PER_FRAME, SURFACE_TALLY_PER_SECOND.saturating_sub(t.states[o].packets))
+        let (packets, taken) = surface_tally_packets(t.rows[o], t.states[o].displays.view_of(), due.view_of(), room)
+        for k in 0..taken {
+            let i = due[k]
+            t.states[o].displays[i].sent = .Some(t.states[o].displays[i].control)
+            t.states[o].displays[i].sent_ms = now_ms
+            t.states[o].next = (i + 1) % count
+        }
+        t.states[o].packets += packets.len()
+        for bytes in packets { out.push(SurfaceTallyPacket { output: o, bytes: bytes.clone() }) }
+    }
+    out
+}
+
+/// A packet could not be sent: the output's displays are told again.
+pub fn SurfaceTallies.unsent(mut t: SurfaceTallies, output: u64) { for display in mut t.states[output].displays { display.sent = .None } }
+
+/// Every lamp out and every name kept, for a host that stops. A lamp that
+/// stays lit would say that something is still on air.
+pub fn SurfaceTallies.dark(t: SurfaceTallies) -> Vec<SurfaceTallyPacket> {
+    let out: Vec<SurfaceTallyPacket> = []
+    let nothing = SurfaceView { show: "", revision: 0, frame: 0 }
+    for o in 0..t.rows.len() {
+        let displays = t.states[o].displays.clone()
+        let due: Vec<u64> = []
+        for i in 0..displays.len() {
+            // Never told anything, so nothing is lit.
+            if displays[i].sent.is_none() && displays[i].sent_ms == 0 { continue }
+            displays[i].control = surface_tally_control(t.rows[o], t.rows[o].displays[i].input, nothing)
+            due.push(i)
+        }
+        let (packets, _) = surface_tally_packets(t.rows[o], displays.view_of(), due.view_of(), due.len())
+        for bytes in packets { out.push(SurfaceTallyPacket { output: o, bytes: bytes.clone() }) }
+    }
+    out
+}

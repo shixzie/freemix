@@ -116,6 +116,56 @@ pub layer MetalCompositor.Unavailable: MetalCompositor {
     fn trim() {}
 }
 
+/// `Live` when `wanted` and a device opens, else `Unavailable`. One layer for both, so that a host
+/// needs no second copy of everything that runs under it. `has_device` tells which it is.
+pub layer MetalCompositor.Auto(wanted: bool, config: MetalConfig): MetalCompositor needs { MetalSys } {
+    let state: std.sync.Mutex<Engine> = open_or_none(wanted, config)
+    let ready: bool = has_engine(state)
+    defer close_opened(move state)
+
+    fn device_name() -> str { if ready { state_name(state) } else { NO_DEVICE } }
+    fn compose_into(size: MetalSize, base: MetalFrame, top: MetalFrame, blend: MetalBlend, mut out: [u8]) fails { MetalError } {
+        if !ready { fail MetalError.NoDevice }
+        compose_locked(state, size, base, top, blend, mut out)?
+    }
+    fn compose(size: MetalSize, base: MetalFrame, top: MetalFrame, blend: MetalBlend) -> Vec<u8> fails { MetalError } {
+        if !ready { fail MetalError.NoDevice }
+        let out = Vec.zeroed_u8(frame_bytes(size)?)
+        compose_locked(state, size, base, top, blend, mut out)?
+        out
+    }
+    fn compose_plan(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> Vec<u8> fails { MetalError } {
+        if !ready { fail MetalError.NoDevice }
+        plan_locked(state, plan, frames)?
+    }
+    fn stats() -> MetalStats { if ready { state_stats(state) } else { MetalStats {} } }
+    fn trim() { if ready { state_trim(state) } }
+}
+
+priv const NO_DEVICE: str = "none"
+
+/// False under `Unavailable`, and under `Auto` without a device.
+pub fn has_device() -> bool needs { MetalCompositor } { MetalCompositor.device_name() != NO_DEVICE }
+
+/// `capacity` is zero only here: an opened engine has at least two input buffers.
+priv fn open_or_none(wanted: bool, config: MetalConfig) -> std.sync.Mutex<Engine> needs { MetalSys } {
+    if wanted {
+        if (try open_state(config)) is .Ok(state) { return move state }
+    }
+    let none = Obj { raw: 0 }
+    std.sync.Mutex.new(Engine {
+        device: none, queue: none, pipeline: none, fill: none, layer: none, name: NO_DEVICE, group: 0, limit: 0, capacity: 0,
+        inputs: [], output: .None, tick: 0, stats: MetalStats {},
+    })
+}
+
+priv fn has_engine(state: std.sync.Mutex<Engine>) -> bool { state.with { mut e => e.capacity > 0 } }
+
+priv fn close_opened(move state: std.sync.Mutex<Engine>) needs { MetalSys } {
+    let engine = std.sync.Mutex.into_inner(move state)
+    if engine.capacity > 0 { engine_close(mut engine) }
+}
+
 priv fn open_state(config: MetalConfig) -> std.sync.Mutex<Engine> needs { MetalSys } fails { MetalError } {
     if std.os.target() is .MacOs {
         std.sync.Mutex.new(open_engine(MetalSys.default_device(), config, COMPOSE_MSL)?)

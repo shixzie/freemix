@@ -4,13 +4,42 @@ namespace freemix_cli_main
 // stderr, and return the exit status (0 ok, 1 domain/IO error, 2 usage).
 pub fn main() -> u8 needs { std.sys.Host } {
     // `std.os.args()` already excludes the program name.
-    let args = std.os.args()
+    let options = language_options(std.os.args().view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 2u8
+        }
+    }
+    let args = options.rest.clone()
+    // Answers for agents are the same in every language.
     if is_agent_command(args) {
         return provide { std.tasks.PoolTasks } { agent_cli(args) }
     }
-    let outcome = if remote_command_line(args) is .Some(remote) {
-        provide { std.tasks.PoolTasks } { run_remote_files(remote) }
-    } else { run_cli(args) }
+    let files: Vec<freemix.catalog.Catalog> = []
+    if freemix.catalog_files.locale_dir(options.dir, std.sys.Env.var("FREEMIX_LOCALE_DIR")) is .Some(dir) {
+        let (loaded, problems) = freemix.catalog_files.load_catalogs(dir)
+        for problem in problems { std.sys.Stdio.eprintln("warning: ${problem.message()}") }
+        files = loaded
+    }
+    let environment: Vec<str> = []
+    for name in LANGUAGE_VARIABLES { environment.push(std.sys.Env.var(name) ?? "") }
+    provide { freemix.catalog.Catalogs.Loaded(move files) } {
+        let tag = language_tag(options.wanted, environment.view_of()) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${e.message}")
+                return 2u8
+            }
+        }
+        let outcome = if !args.is_empty() && args[0] == "support-bundle" {
+            provide { std.tasks.PoolTasks } { run_support(args) }
+        } else if remote_command_line(args) is .Some(remote) {
+            provide { std.tasks.PoolTasks } { run_remote_files(remote) }
+        } else { run_cli(args) }
+        print_outcome(cli_localized(args.view_of(), outcome, tag))
+    }
+}
+
+priv fn print_outcome(outcome: CliOutcome) -> u8 needs { std.sys.Stdio } {
     if outcome.stdout.len() > 0u64 {
         let bytes = std.bytes.of_str(outcome.stdout.clone())
         match (try std.sys.Stdio.write_out(bytes.view_of())) {

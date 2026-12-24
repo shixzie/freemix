@@ -1,0 +1,11 @@
+/// `freemix-data-probe`: the daemon's data feeds on a demo show, for evidence only. `data_lib.sh` builds it in a
+/// scratch copy, because no package of the workspace may depend on an application.
+Package {
+    name: "freemix-data-probe"
+    src: "."
+    entry: "freemix_data_probe.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemixd", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+}

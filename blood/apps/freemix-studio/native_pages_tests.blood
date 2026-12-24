@@ -233,6 +233,16 @@ test "native pages: the draft's picture is trusted only for what is typed now" {
     text.warnings_truncated = true
     n.picture = .Some(NativePicture { version: 3, picture: .Some(text) })
     assert native_preview_text(n).0.contains("assets") && native_preview_text(n).1
+    if n.picture is .Some(held) && held.picture is .Some(p) {
+        let drawn = p.clone()
+        drawn.drawing_warnings = [.LeftOut { element: 2, name: "filter" }]
+        n.picture = .Some(NativePicture { version: 3, picture: .Some(drawn.clone()) })
+        assert native_preview_text(n).0.contains("drawings, text") && native_preview_text(n).1
+        drawn.warnings_truncated = false
+        drawn.text_warnings.clear()
+        n.picture = .Some(NativePicture { version: 3, picture: .Some(drawn) })
+        assert native_preview_text(n).0.contains("drawing is incomplete") && native_preview_text(n).0.contains("dibujo")
+    }
     // A frame without a picture keeps the one there is, but not its trust.
     feed.picture = .None
     feed.picture_problem = "The daemon is busy."

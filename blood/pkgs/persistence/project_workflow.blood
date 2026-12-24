@@ -149,7 +149,7 @@ pub fn template_project(project: freemix.model.Project) -> (freemix.model.Projec
                 let scheme = freemix.model.url_scheme(config.url)
                 next.inputs[i].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig {
                     url: "${scheme}://input-${project.inputs[i].id.value}.invalid/live", mode: .Caller,
-                    stream_id: .None, stream_key: .None, passphrase: .None, ..config.clone()
+                    stream_id: .None, stream_key: .None, passphrase: .None, credential: .None, ..config.clone()
                 } }
                 report.network_inputs += 1
             },
@@ -176,6 +176,14 @@ pub fn template_project(project: freemix.model.Project) -> (freemix.model.Projec
     next.playlist.next_take = 1
     next.playlist.observed_frame = 0
     next.playlist.movie = .None
+    next.playlist.joined = .None
+    if next.playlist.times is .Some(times) {
+        // The copy has started nothing yet, and nothing in it is waiting.
+        let fresh = times.clone()
+        for row in mut fresh.starts { row.waiting_ms = .None }
+        next.playlist.times = .Some(move fresh)
+    }
+    next.production_clock_runs = []
     next.cue_cursors = []
     next.script_run = freemix.model.default_script_run_state()
     next.script_resume = []
@@ -219,7 +227,7 @@ pub fn media_references(project: freemix.model.Project) -> Vec<MediaReference> {
                     out.push(MediaReference { uri: title.template_uri.clone(), used: .Template, input })
                 }
                 for field in title.fields {
-                    if field.value is .Image { asset_uri } && asset_uri.starts_with(ASSET_URI_PREFIX) {
+                    if field.value is .Image { asset_uri } && asset_uri.starts_with(ASSET_URI_PREFIX) && !is_live_asset(asset_uri) {
                         out.push(MediaReference { uri: asset_uri.clone(), used: .Picture, input })
                     }
                 }
@@ -232,7 +240,7 @@ pub fn media_references(project: freemix.model.Project) -> Vec<MediaReference> {
             out.push(MediaReference { uri: item.asset_uri.clone(), used: .Media, input: entry.input.value })
         }
     }
-    for lut in project.grading.luts { out.push(MediaReference { uri: asset_uri("${LUTS_DIRECTORY}/${lut.id}.cube"), used: .Lut }) }
+    for lut in project.grading.luts { out.push(MediaReference { uri: asset_uri("${LUTS_DIRECTORY}/${lut.file()}"), used: .Lut }) }
     move out
 }
 

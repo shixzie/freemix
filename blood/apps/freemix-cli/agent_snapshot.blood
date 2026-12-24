@@ -184,6 +184,27 @@ priv struct AgentPlaylistPage {
     items: Vec<AgentPlaylistRow>
     total: u64
     next: Option<u64>
+    @std.Json(omit_empty: true) starts: Vec<AgentTimedStart> = []
+    @std.Json(omit_empty: true) nextStart: Option<AgentNextStart> = .None
+}
+
+/// `text` is what playlist.setTimes takes, without the ID.
+@derive(std.Json)
+priv struct AgentTimedStart { id: str, text: str, waiting: bool, missed: bool }
+
+@derive(std.Json)
+priv struct AgentNextStart { id: str, utcMs: str, frame: str, startsInFrames: str }
+
+priv fn agent_timed_starts(p: freemix.protocol.PlaylistStatus, mut page: AgentPlaylistPage) {
+    let .Some(times) = p.times.clone() else { return }
+    for row in times.starts {
+        let id = row.id
+        page.starts.push(AgentTimedStart { id: "${id}", text: freemix.routing.timed_start_text(row),
+            waiting: times.waiting == .Some(id), missed: times.missed.any { m => m == id } })
+    }
+    if times.next is .Some(n) {
+        page.nextStart = .Some(AgentNextStart { id: "${n.start}", utcMs: "${n.utc_ms}", frame: "${n.frame}", startsInFrames: "${n.frame.saturating_sub(p.frame)}" })
+    }
 }
 
 priv fn agent_playlist_page(p: freemix.protocol.PlaylistStatus, args: std.json.Value) -> AgentPlaylistPage fails { AgentError } {
@@ -207,7 +228,9 @@ priv fn agent_playlist_page(p: freemix.protocol.PlaylistStatus, args: std.json.V
         .Paused { entry: n, .. } => { entry = .Some("${n}"); "paused" },
         .Finished { last } => { entry = agent_wide(last); "finished" },
     }
-    AgentPlaylistPage { frame: "${p.frame}", loopMode, state, entry, items, total: p.entries.len(), next }
+    let page = AgentPlaylistPage { frame: "${p.frame}", loopMode, state, entry, items, total: p.entries.len(), next }
+    agent_timed_starts(p, mut page)
+    page
 }
 
 priv fn agent_snapshot_data(path: str, args: std.json.Value, s: freemix.protocol.SnapshotMessage,

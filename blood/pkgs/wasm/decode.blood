@@ -1,0 +1,464 @@
+namespace freemix.wasm
+
+// The binary format. Every read is checked against the end of its section,
+// and every count against `WasmLimits` before anything is allocated for it.
+
+@derive(Copy)
+priv struct WasmReader { src: [u8], at: u64, end: u64 }
+
+priv fn bad(at: u64, what: str) -> WasmError { .Malformed { at, what: what.clone() } }
+priv fn invalid(at: u64, what: str) -> WasmError { .Invalid { at, what: what.clone() } }
+priv fn unsupported(at: u64, feature: str) -> WasmError { .Unsupported { at, feature: feature.clone() } }
+
+priv fn capped(count: u64, maximum: u64, what: str) fails { WasmError } {
+    if count > maximum { fail WasmError.TooLarge { what: what.clone(), maximum } }
+}
+
+@inline
+priv fn read_byte(mut r: WasmReader) -> u8 fails { WasmError } {
+    if r.at >= r.end { fail bad(r.at, "unexpected end") }
+    let b = r.src[r.at]
+    r.at += 1
+    b
+}
+
+/// An unsigned LEB128 of at most 32 bits: five bytes, no bits beyond the 32nd.
+priv fn read_u32(mut r: WasmReader) -> u32 fails { WasmError } {
+    let start = r.at
+    let out: u64 = 0
+    let shift: u64 = 0
+    while true {
+        let b = read_byte(mut r)?.to_u64()
+        if shift == 28 {
+            if b >= 0x80 { fail bad(start, "integer representation too long") }
+            if b > 0x0f { fail bad(start, "integer too large") }
+        }
+        out = out | ((b & 0x7f) << shift)
+        if b < 0x80 { break }
+        shift += 7
+    }
+    out.to_u32()
+}
+
+/// A signed LEB128 of `bits` bits, sign-extended.
+priv fn read_signed(mut r: WasmReader, bits: u64) -> i64 fails { WasmError } {
+    let start = r.at
+    let out: u64 = 0
+    let shift: u64 = 0
+    while true {
+        let b = read_byte(mut r)?.to_u64()
+        let left = bits - shift
+        if left < 7 {
+            if b >= 0x80 { fail bad(start, "integer representation too long") }
+            // The unused bits must repeat the sign.
+            let above = (b & 0x7f) >> (left - 1)
+            let ones = 0x7fu64 >> (left - 1)
+            if above != 0 && above != ones { fail bad(start, "integer too large") }
+        }
+        out = out | ((b & 0x7f) << shift)
+        shift += 7
+        if b < 0x80 {
+            if shift < 64 && (b & 0x40) != 0 { out = out | (std.u64.MAX << shift) }
+            break
+        }
+    }
+    out.to_i64()
+}
+
+priv fn read_name(mut r: WasmReader) -> str fails { WasmError } {
+    let n = read_u32(mut r)?.to_u64()
+    let at = r.at
+    if n > r.end - r.at { fail bad(at, "length out of bounds") }
+    r.at += n
+    std.bytes.to_str(r.src[at..at + n]) catch { _ => fail bad(at, "malformed UTF-8 encoding") }
+}
+
+/// Counts that cost at least one byte each cannot exceed what is left.
+priv fn read_count(mut r: WasmReader, maximum: u64, what: str) -> u64 fails { WasmError } {
+    let n = read_u32(mut r)?.to_u64()
+    if n > r.end - r.at { fail bad(r.at, "unexpected end of ${what}") }
+    capped(n, maximum, what)?
+    n
+}
+
+priv fn check_value_type(b: u8, at: u64) -> u8 fails { WasmError } {
+    match b {
+        0x7f | 0x7e | 0x7d | 0x7c => b,
+        0x7b => fail unsupported(at, "SIMD"),
+        0x70 | 0x6f => fail unsupported(at, "reference types"),
+        0x63 | 0x64 | 0x69 | 0x6a | 0x6b | 0x6c | 0x6d | 0x6e | 0x71 | 0x72 | 0x73 | 0x74 => fail unsupported(at, "garbage collection"),
+        _ => fail bad(at, "malformed value type"),
+    }
+}
+
+priv fn read_value_type(mut r: WasmReader) -> u8 fails { WasmError } {
+    let at = r.at
+    check_value_type(read_byte(mut r)?, at)?
+}
+
+priv fn read_limit(mut r: WasmReader, memory: bool) -> WasmLimit fails { WasmError } {
+    let at = r.at
+    let flags = read_byte(mut r)?
+    if flags > 1 {
+        if memory && flags <= 3 { fail unsupported(at, "threads") }
+        if flags >= 4 && flags <= 7 { fail unsupported(at, "64-bit memory") }
+        fail bad(at, "malformed limits flags")
+    }
+    let min = read_u32(mut r)?.to_u64()
+    let max: Option<u64> = if flags == 1 { .Some(read_u32(mut r)?.to_u64()) } else { .None }
+    if memory && (min > 65_536 || (max ?? 0) > 65_536) { fail invalid(at, "memory size must be at most 65536 pages") }
+    if max is .Some(top) && top < min { fail invalid(at, "size minimum must not be greater than maximum") }
+    WasmLimit { min, max }
+}
+
+priv fn read_table_type(mut r: WasmReader) -> WasmLimit fails { WasmError } {
+    let at = r.at
+    let ty = read_byte(mut r)?
+    if ty != 0x70 {
+        if ty == 0x6f { fail unsupported(at, "reference types") }
+        fail bad(at, "malformed reference type")
+    }
+    read_limit(mut r, false)?
+}
+
+priv fn read_global_type(mut r: WasmReader) -> WasmGlobalType fails { WasmError } {
+    let ty = read_value_type(mut r)?
+    let at = r.at
+    let m = read_byte(mut r)?
+    if m > 1 { fail bad(at, "malformed mutability") }
+    WasmGlobalType { ty, mutable: m == 1 }
+}
+
+/// What is known of the module while its sections go by.
+priv struct WasmDraft {
+    program: WasmProgram
+    /// Type index of every function, as written.
+    func_types: Vec<u32>
+    global_types: Vec<WasmGlobalType>
+    imported_globals: u64
+    /// For each type the first one equal to it, so that an indirect call
+    /// compares two integers.
+    canonical: Vec<u32>
+    bodies: u64
+}
+
+priv fn section_rank(id: u8) -> u64 {
+    // The data count section stands between elements and code.
+    match id { 12 => 100, 10 => 101, 11 => 102, _ => id.to_u64() * 10 }
+}
+
+/// Decodes and validates `bytes`. Whatever this returns is safe to run.
+pub fn wasm_load(bytes: [u8], limits: WasmLimits) -> WasmProgram fails { WasmError } {
+    capped(bytes.len(), limits.module_bytes, "bytes")?
+    if bytes.len() < 4 || bytes[0] != 0 || bytes[1] != 'a' || bytes[2] != 's' || bytes[3] != 'm' { fail bad(0, "magic header not detected") }
+    if bytes.len() < 8 || std.bytes.load_u32_le(bytes, 4) != 1 { fail bad(4, "unknown binary version") }
+    let d = WasmDraft {
+        program: WasmProgram { types: [], imports: [], exports: [], memory: .None, table: .None, start: .None, funcs: [],
+            imported_funcs: 0, limits, globals: [], elements: [], data: [], code: [] },
+        func_types: [], global_types: [], imported_globals: 0, canonical: [], bodies: 0,
+    }
+    let at: u64 = 8
+    let last: u64 = 0
+    let data_count: Option<u64> = .None
+    let data_seen: u64 = 0
+    let checker = new_checker()
+    while at < bytes.len() {
+        let head = WasmReader { src: bytes, at, end: bytes.len() }
+        let id = read_byte(mut head)?
+        let size = read_u32(mut head)?.to_u64()
+        if size > head.end - head.at { fail bad(head.at, "length out of bounds") }
+        let r = WasmReader { src: bytes, at: head.at, end: head.at + size }
+        at = r.end
+        if id == 0 {
+            let _ = read_name(mut r)?
+            continue
+        }
+        if id == 13 { fail unsupported(r.at, "exception handling") }
+        if id > 13 { fail bad(r.at, "malformed section id") }
+        let rank = section_rank(id)
+        if rank <= last { fail bad(r.at, "unexpected content after last section") }
+        last = rank
+        match id {
+            1 => decode_types(mut d, mut r)?,
+            2 => decode_imports(mut d, mut r)?,
+            3 => decode_functions(mut d, mut r)?,
+            4 => {
+                let n = read_count(mut r, 65_536, "tables")?
+                for _ in 0..n {
+                    let start = r.at
+                    let limit = read_table_type(mut r)?
+                    if d.program.table.is_some() { fail unsupported(start, "more than one table") }
+                    d.program.table = .Some(limit)
+                }
+            },
+            5 => {
+                let n = read_count(mut r, 65_536, "memories")?
+                for _ in 0..n {
+                    let start = r.at
+                    let limit = read_limit(mut r, true)?
+                    if d.program.memory.is_some() { fail invalid(start, "multiple memories") }
+                    d.program.memory = .Some(limit)
+                }
+            },
+            6 => decode_globals(mut d, mut r)?,
+            7 => decode_exports(mut d, mut r)?,
+            8 => {
+                let start = r.at
+                let f = read_u32(mut r)?
+                if f.to_u64() >= d.func_types.len() { fail invalid(start, "unknown function") }
+                let ty = d.program.types[d.func_types[f.to_u64()].to_u64()].clone()
+                if !ty.params.is_empty() || !ty.results.is_empty() { fail invalid(start, "start function") }
+                d.program.start = .Some(f)
+            },
+            9 => decode_elements(mut d, mut r)?,
+            12 => data_count = .Some(read_u32(mut r)?.to_u64()),
+            10 => decode_code(mut d, mut r, mut checker)?,
+            _ => {
+                data_seen = read_count(mut r, limits.segments, "data segments")?
+                if data_count is .Some(n) && n != data_seen { fail bad(r.at, "data count and data section have inconsistent lengths") }
+                for _ in 0..data_seen { decode_data(mut d, mut r)? }
+            },
+        }
+        if r.at != r.end { fail bad(r.at, "section size mismatch") }
+    }
+    if d.bodies != d.func_types.len() - d.program.imported_funcs {
+        fail bad(at, "function and code section have inconsistent lengths")
+    }
+    if data_count is .Some(n) && n != data_seen { fail bad(at, "data count and data section have inconsistent lengths") }
+    if d.program.table is .Some(t) { capped(t.min, limits.table, "table elements")? }
+    if d.program.memory is .Some(m) { capped(m.min, limits.pages, "memory pages")? }
+    d.program.code = std.mem.take(mut checker.code)
+    let out = d.program
+    out
+}
+
+priv fn decode_types(mut d: WasmDraft, mut r: WasmReader) fails { WasmError } {
+    let n = read_count(mut r, d.program.limits.types, "types")?
+    let keys: Vec<(str, u32)> = []
+    for i in 0..n {
+        let at = r.at
+        let form = read_byte(mut r)?
+        if form != 0x60 {
+            if form == 0x5f || form == 0x5e || form == 0x50 || form == 0x4f || form == 0x4e { fail unsupported(at, "garbage collection") }
+            fail bad(at, "malformed function type")
+        }
+        let ty = WasmFuncType { params: [], results: [] }
+        let params = read_count(mut r, d.program.limits.arity, "parameters")?
+        for _ in 0..params { ty.params.push(read_value_type(mut r)?) }
+        let results = read_count(mut r, d.program.limits.arity, "results")?
+        for _ in 0..results { ty.results.push(read_value_type(mut r)?) }
+        // Type codes are ASCII, so a signature is also a text to sort by.
+        let key = std.bytes.Bytes.from_vec(ty.params.clone())
+        key.push_byte(0)
+        key.push_bytes(ty.results)
+        keys.push((std.bytes.to_str(key) ?? "", i.to_u32()))
+        d.canonical.push(i.to_u32())
+        d.program.types.push(ty)
+    }
+    keys.sort()
+    for i in 1..keys.len() {
+        if keys[i].0 == keys[i - 1].0 { d.canonical[keys[i].1.to_u64()] = d.canonical[keys[i - 1].1.to_u64()] }
+    }
+}
+
+priv fn read_type_index(d: WasmDraft, mut r: WasmReader) -> u32 fails { WasmError } {
+    let at = r.at
+    let index = read_u32(mut r)?
+    if index.to_u64() >= d.program.types.len() { fail invalid(at, "unknown type") }
+    index
+}
+
+priv fn add_function(mut d: WasmDraft, ty: u32, entry: u32) {
+    let i = ty.to_u64()
+    let params = d.program.types[i].params.len().to_u16()
+    d.func_types.push(ty)
+    d.program.funcs.push(WasmFuncMeta { entry, params, locals: 0, frame: 0, ty: d.canonical[i] })
+}
+
+priv fn decode_imports(mut d: WasmDraft, mut r: WasmReader) fails { WasmError } {
+    let n = read_count(mut r, d.program.limits.imports, "imports")?
+    for _ in 0..n {
+        let module = read_name(mut r)?
+        let name = read_name(mut r)?
+        let at = r.at
+        let kind: WasmImportKind = match read_byte(mut r)? {
+            0 => {
+                let ty = read_type_index(d, mut r)?
+                add_function(mut d, ty, WASM_HOST_ENTRY)
+                d.program.imported_funcs += 1
+                .Func(ty)
+            },
+            1 => {
+                let limit = read_table_type(mut r)?
+                if d.program.table.is_some() { fail unsupported(at, "more than one table") }
+                d.program.table = .Some(limit)
+                .Table(limit)
+            },
+            2 => {
+                let limit = read_limit(mut r, true)?
+                if d.program.memory.is_some() { fail invalid(at, "multiple memories") }
+                d.program.memory = .Some(limit)
+                .Memory(limit)
+            },
+            3 => {
+                let ty = read_global_type(mut r)?
+                d.global_types.push(ty)
+                d.imported_globals += 1
+                .Global(ty)
+            },
+            4 => fail unsupported(at, "exception handling"),
+            _ => fail bad(at, "malformed import kind"),
+        }
+        d.program.imports.push(WasmImport { module, name, kind })
+    }
+}
+
+priv fn decode_functions(mut d: WasmDraft, mut r: WasmReader) fails { WasmError } {
+    let n = read_count(mut r, d.program.limits.functions, "functions")?
+    for _ in 0..n {
+        let ty = read_type_index(d, mut r)?
+        add_function(mut d, ty, 0)
+    }
+}
+
+priv fn const_opcode_refusal(op: u8, at: u64) -> WasmError {
+    match op {
+        0xd0 | 0xd1 | 0xd2 => unsupported(at, "reference types"),
+        0xfd => unsupported(at, "SIMD"),
+        0xfb => unsupported(at, "garbage collection"),
+        _ => invalid(at, "constant expression required"),
+    }
+}
+
+/// A constant expression that gives one value of type `want`.
+priv fn read_init(d: WasmDraft, mut r: WasmReader, want: u8) -> WasmInit fails { WasmError } {
+    let out: Option<WasmInit> = .None
+    let found: u8 = 0
+    let start = r.at
+    while true {
+        let at = r.at
+        let op = read_byte(mut r)?
+        if op == 0x0b { break }
+        let next: WasmInit = match op {
+            0x41 => { found = WASM_I32
+                .Value(read_signed(mut r, 32)?.to_u32().to_u64()) },
+            0x42 => { found = WASM_I64
+                .Value(read_signed(mut r, 64)?.to_u64()) },
+            0x43 => { found = WASM_F32
+                .Value(read_fixed(mut r, 4)?) },
+            0x44 => { found = WASM_F64
+                .Value(read_fixed(mut r, 8)?) },
+            0x23 => {
+                let g = read_u32(mut r)?
+                if g.to_u64() >= d.imported_globals { fail invalid(at, "unknown global") }
+                if d.global_types[g.to_u64()].mutable { fail invalid(at, "constant expression required") }
+                found = d.global_types[g.to_u64()].ty
+                .Global(g)
+            },
+            _ => fail const_opcode_refusal(op, at),
+        }
+        if out.is_some() { fail invalid(at, "type mismatch") }
+        out = .Some(next)
+    }
+    let .Some(value) = out else { fail invalid(start, "type mismatch") }
+    if found != want { fail invalid(start, "type mismatch") }
+    value
+}
+
+priv fn read_fixed(mut r: WasmReader, n: u64) -> u64 fails { WasmError } {
+    if n > r.end - r.at { fail bad(r.at, "unexpected end") }
+    let at = r.at
+    r.at += n
+    if n == 4 { std.bytes.load_u32_le(r.src, at).to_u64() } else { std.bytes.load_u64_le(r.src, at) }
+}
+
+priv fn decode_globals(mut d: WasmDraft, mut r: WasmReader) fails { WasmError } {
+    let n = read_count(mut r, d.program.limits.globals, "globals")?
+    for _ in 0..n {
+        let ty = read_global_type(mut r)?
+        let init = read_init(d, mut r, ty.ty)?
+        d.global_types.push(ty)
+        d.program.globals.push(WasmGlobal { ty, init })
+    }
+}
+
+priv fn decode_exports(mut d: WasmDraft, mut r: WasmReader) fails { WasmError } {
+    let n = read_count(mut r, d.program.limits.exports, "exports")?
+    let names: Vec<str> = []
+    let first = r.at
+    for _ in 0..n {
+        let name = read_name(mut r)?
+        let tag_at = r.at
+        let tag = read_byte(mut r)?
+        let index = read_u32(mut r)?
+        let i = index.to_u64()
+        let kind: WasmExportKind = match tag {
+            0 => { if i >= d.func_types.len() { fail invalid(tag_at, "unknown function") }
+                .Func },
+            1 => { if i != 0 || d.program.table.is_none() { fail invalid(tag_at, "unknown table") }
+                .Table },
+            2 => { if i != 0 || d.program.memory.is_none() { fail invalid(tag_at, "unknown memory") }
+                .Memory },
+            3 => { if i >= d.global_types.len() { fail invalid(tag_at, "unknown global") }
+                .Global },
+            4 => fail unsupported(tag_at, "exception handling"),
+            _ => fail bad(tag_at, "malformed export kind"),
+        }
+        names.push(name.clone())
+        d.program.exports.push(WasmExport { name, kind, index })
+    }
+    names.sort()
+    for i in 1..names.len() { if names[i] == names[i - 1] { fail invalid(first, "duplicate export name") } }
+}
+
+priv fn decode_elements(mut d: WasmDraft, mut r: WasmReader) fails { WasmError } {
+    let n = read_count(mut r, d.program.limits.segments, "element segments")?
+    for _ in 0..n {
+        let at = r.at
+        let flags = read_u32(mut r)?
+        if flags != 0 {
+            if flags > 7 { fail bad(at, "malformed elements segment kind") }
+            fail unsupported(at, "passive or typed element segments")
+        }
+        if d.program.table.is_none() { fail invalid(at, "unknown table") }
+        let offset = read_init(d, mut r, WASM_I32)?
+        let count = read_count(mut r, d.program.limits.table, "elements")?
+        let funcs: Vec<u32> = []
+        for _ in 0..count {
+            let where_at = r.at
+            let f = read_u32(mut r)?
+            if f.to_u64() >= d.func_types.len() { fail invalid(where_at, "unknown function") }
+            funcs.push(f)
+        }
+        d.program.elements.push(WasmElements { offset, funcs })
+    }
+}
+
+priv fn decode_data(mut d: WasmDraft, mut r: WasmReader) fails { WasmError } {
+    let at = r.at
+    let flags = read_u32(mut r)?
+    if flags == 1 { fail unsupported(at, "passive data segments") }
+    if flags > 2 { fail bad(at, "malformed data segment kind") }
+    let memory: u32 = if flags == 2 { read_u32(mut r)? } else { 0u32 }
+    if memory != 0 || d.program.memory.is_none() { fail invalid(at, "unknown memory") }
+    let offset = read_init(d, mut r, WASM_I32)?
+    let n = read_u32(mut r)?.to_u64()
+    if n > r.end - r.at { fail bad(r.at, "unexpected end of data") }
+    let from = r.at
+    r.at += n
+    d.program.data.push(WasmData { offset, bytes: r.src[from..from + n].to_vec() })
+}
+
+priv fn decode_code(mut d: WasmDraft, mut r: WasmReader, mut checker: WasmChecker) fails { WasmError } {
+    let n = read_count(mut r, d.program.limits.functions, "function bodies")?
+    let first = d.program.imported_funcs
+    if n != d.func_types.len() - first { fail bad(r.at, "function and code section have inconsistent lengths") }
+    d.bodies = n
+    for i in 0..n {
+        let size = read_u32(mut r)?.to_u64()
+        if size > r.end - r.at { fail bad(r.at, "unexpected end of a function body") }
+        let body = WasmReader { src: r.src, at: r.at, end: r.at + size }
+        r.at = body.end
+        compile_function(mut d, mut checker, first + i, body)?
+    }
+}

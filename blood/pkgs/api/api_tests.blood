@@ -553,8 +553,8 @@ test "ControlApi raw vMix HTTP route serves XML and executes translated commands
         assert xml_resp.content_type == "text/xml; charset=utf-8"
         let xml_body = response_body(xml_resp)
         assert std.text.contains(xml_body, "<vmix><version>29.0.0.1</version>")
-        assert std.text.contains(xml_body, "<input key=\"00000000-0000-0000-0000-000000000001\" number=\"1\" type=\"Camera\" title=\"Camera 1\">Camera 1</input>")
-        assert std.text.contains(xml_body, "<preview>2</preview><active>1</active><recording>False</recording><streaming>False</streaming></vmix>")
+        assert std.text.contains(xml_body, "<input key=\"00000000-0000-0000-0000-000000000001\" number=\"1\" type=\"Input\" title=\"Camera 1\"")
+        assert std.text.contains(xml_body, "<preview>2</preview><active>1</active><fadeToBlack>False</fadeToBlack>")
 
         let preview = http.call(http.Method.Get, "/api?Function=PreviewInput&Input=Logo", "Authorization: Bearer test-token")
         assert preview.status == 200u16 && response_body(preview) == "OK"
@@ -593,27 +593,32 @@ test "ControlApi raw vMix HTTP route serves XML and executes translated commands
         let record = http.call(http.Method.Get, "/vmix?Function=StartRecording", "Authorization: Bearer test-token")
         assert response_body(record) == "OK"
         let record_commands = AuthorityProbe.commands()
-        assert record_commands[0].payload == freemix.protocol.CommandPayload.RecordStart { recorder: freemix.protocol.WireRecorderSlot { value: 1 } }
+        assert record_commands[0].payload == .OutputGroup { operation: freemix.protocol.OutputGroupCommand {
+            action: .Start, outputs: [.Recorder { slot: freemix.protocol.WireRecorderSlot { value: 1 } }] } }
         AuthorityProbe.clear()
 
-        let stream = http.call(http.Method.Get, "/api?Function=StartStreaming&Value=1", "Authorization: Bearer test-token")
+        let stream = http.call(http.Method.Get, "/api?Function=StartStreaming&Value=0", "Authorization: Bearer test-token")
         assert response_body(stream) == "OK"
         let stream_commands = AuthorityProbe.commands()
-        assert stream_commands[0].payload == freemix.protocol.CommandPayload.StreamStart { target: freemix.protocol.WireStreamTargetId { value: 2 } }
+        assert stream_commands[0].payload == .OutputGroup { operation: freemix.protocol.OutputGroupCommand {
+            action: .Start, outputs: [.Stream { target: freemix.protocol.WireStreamTargetId { value: 1 } }] } }
         AuthorityProbe.clear()
 
         let all_off = http.call(http.Method.Get, "/api?Function=OverlayInputAllOff", "Authorization: Bearer test-token")
         assert response_body(all_off) == "OK"
-        assert AuthorityProbe.commands().len() == 8u64
+        // No channel shows anything, so there is nothing to change.
+        assert AuthorityProbe.commands().len() == 0u64
         AuthorityProbe.clear()
 
         let unknown = http.call(http.Method.Get, "/api?Function=Nope", "Authorization: Bearer test-token")
-        assert unknown.status == 200u16
+        assert unknown.status == 500u16
         assert response_body(unknown) == "Error: unknown function: Nope"
+        AuthorityProbe.clear()
         let play = http.call(http.Method.Get, "/api?Function=Play&Input=2", "Authorization: Bearer test-token")
-        assert response_body(play) == "Error: media transport is not a current wire command"
-        let preset = http.call(http.Method.Get, "/api?Function=SetTransitionDuration&Value=1000", "Authorization: Bearer test-token")
-        assert std.text.starts_with(response_body(preset), "Error: transition durations are not persisted")
+        assert response_body(play) == "OK"
+        assert AuthorityProbe.commands()[0].payload == .Media { input: api_id(2), operation: .Play }
+        let preset = http.call(http.Method.Get, "/api?Function=SetTransitionDuration1&Value=1000", "Authorization: Bearer test-token")
+        assert preset.status == 500 && response_body(preset).contains("transition buttons are not kept")
         let missing_auth = http.call(http.Method.Get, "/api?Function=Cut", "")
         assert missing_auth.status == 401u16
         let post = http.call(http.Method.Post, "/api", "Authorization: Bearer test-token")

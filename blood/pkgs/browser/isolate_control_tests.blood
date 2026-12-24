@@ -1,0 +1,137 @@
+namespace freemix.browser
+
+priv fn control_tags(id: u64) -> Vec<u32> needs { HelperDesk } {
+    let events = heard_records(id).filter { r => r.kind == BROWSER_OUT_INPUT }
+    events.map { r => std.bytes.load_u32_le(r.body, 0) }
+}
+
+priv fn control_pages(id: u64) -> Vec<str> needs { HelperDesk } {
+    let loads = heard_records(id).filter { r => r.kind == BROWSER_OUT_NAVIGATE }
+    loads.map { r => std.text.from_utf8_lossy(r.body[0..]) }
+}
+
+priv fn control_page() -> BrowserIsolates needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes, HelperDesk }
+    fails { std.sys.IoError, BrowserIsolateError } {
+    let b = test_isolates(test_grant(7))?
+    turns(mut b, 0)
+    say_ready(1, 31)
+    turns(mut b, 10)
+    let _ = HelperDesk.heard(1)
+    move b
+}
+
+test "browser control: a stuck helper gets one position, one wheel sum and a bounded number of whole gestures" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+        let b = control_page()?
+        HelperDesk.jam(true)
+        let click: Vec<InteractionKind> = [.PointerMove { x: 1, y: 1 }, .PointerButton { x: 1, y: 1, button: .Primary, state: .Pressed },
+            .PointerButton { x: 1, y: 1, button: .Primary, state: .Released }]
+        let taken: u64 = 0
+        for _ in 0..100u32 { if (try b.act(7, click)).is_ok() { taken += 1 } }
+        assert taken == PENDING_EVENTS / 3 && refusal((try b.act(7, click))) == .Some(.Busy)
+        // These still find room, since they take none.
+        let held = b.rows[0].outbox.len()
+        for i in 0..1_000u64 {
+            b.interact(7, .PointerMove { x: i % 4, y: 1 })?
+            b.interact(7, .Scroll { delta_x: 0, delta_y: 30 })?
+        }
+        assert b.rows[0].outbox.len() == held
+        HelperDesk.jam(false)
+        for _ in 0..10 { turns(mut b, 20) }
+        let tags = control_tags(1)
+        assert tags.len() == taken * 3 + 2 && tags[tags.len() - 2] == 0 && tags[tags.len() - 1] == 2
+        b.act(7, click)?
+        assert b.shutdown()
+    }
+}
+
+test "browser control: a gesture that cannot be sent whole sends nothing" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+        let b = control_page()?
+        assert refusal((try b.act(7, [.Focus(true), .PointerMove { x: 1, y: 1 }, .PointerButton { x: 4, y: 0, button: .Primary, state: .Pressed }]))) == .Some(.OutOfBounds)
+        assert refusal((try b.act(7, [.Key { code: "ShiftLeft", state: .Pressed }, .Text("a\u{1b}")]))) == .Some(.InvalidEvent)
+        turns(mut b, 20)
+        assert control_tags(1).is_empty()
+        let silent = test_grant(8)
+        silent.config.interaction = .Disabled
+        b.admit(silent)?
+        assert refusal((try b.act(8, [.Text("a")]))) == .Some(.InteractionDisabled)
+        assert b.shutdown()
+    }
+}
+
+test "browser control: steps go through the addresses operators opened, inside the grant" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+        let b = control_page()?
+        let home = "https://overlay.example/live?token=secret"
+        assert !b.step(7, false, 20)? && !b.step(7, true, 20)? && !b.page(7)?.away
+        for url in ["https://evil.example/", "file:///etc/passwd", "javascript:alert(1)", "https://overlay.example.evil.example/"] {
+            assert refusal((try b.navigate(7, url, 20))) == .Some(.Policy { input: 7 })
+        }
+        assert b.status(7)?.generation == 1
+        for page in ["https://overlay.example/a", "https://www.cdn.example/b"] {
+            b.navigate(7, page, 20)?
+            turns(mut b, 20)
+        }
+        assert b.page(7)?.away && b.page(7)?.back && !b.page(7)?.forward
+        assert b.step(7, false, 20)?
+        turns(mut b, 20)
+        assert b.page(7)?.forward && b.step(7, true, 20)?
+        turns(mut b, 20)
+        // Going on from the middle forgets what lay ahead.
+        assert b.step(7, false, 20)?
+        turns(mut b, 20)
+        b.navigate(7, "https://overlay.example/c", 20)?
+        turns(mut b, 20)
+        assert !b.page(7)?.forward
+        b.zoom(7, Zoom.new(200)?)?
+        b.home(7, 20)?
+        turns(mut b, 20)
+        assert !b.page(7)?.away && b.page(7)?.zoom == 100 && b.page(7)?.back
+        assert control_pages(1) == ["https://overlay.example/a", "https://www.cdn.example/b", "https://overlay.example/a", "https://www.cdn.example/b",
+            "https://overlay.example/a", "https://overlay.example/c", home.clone()].to_vec()
+        for i in 0..50u64 {
+            b.navigate(7, "https://overlay.example/${i}", 20)?
+            turns(mut b, 20)
+        }
+        assert b.rows[0].history.len() == HISTORY_MAX && b.rows[0].history[0] == home
+        assert b.shutdown()
+    }
+}
+
+test "browser control: reloads merge until the helper has read one, and drop what was meant for the old page" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+        let b = control_page()?
+        HelperDesk.jam(true)
+        for _ in 0..500u32 { b.reload(7, 20)? }
+        assert b.status(7)?.generation == 2
+        b.interact(7, .PointerMove { x: 1, y: 1 })?
+        b.interact(7, .Scroll { delta_x: 0, delta_y: 30 })?
+        b.navigate(7, "https://overlay.example/a", 20)?
+        HelperDesk.jam(false)
+        for _ in 0..4 { turns(mut b, 20) }
+        assert b.status(7)?.generation == 3 && control_tags(1).is_empty()
+        b.reload(7, 30)?
+        assert b.status(7)?.generation == 4
+        assert b.shutdown()
+    }
+}
+
+test "browser control: mute silences the page's sound and keeps its place" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+        let b = control_page()?
+        HelperDesk.say(1, test_sound(1, 0, 0, 4_000))
+        for _ in 0..200 { turns(mut b, 20) }
+        assert b.mute(7, true)? && b.page(7)?.muted
+        let .Some(quiet) = b.pull(7, 800)?.audio else { assert false; return }
+        assert quiet.len() == 1_600 && !(quiet.any { v => v != 0.0 })
+        assert b.mute(7, false)?
+        let .Some(heard) = b.pull(7, 800)?.audio else { assert false; return }
+        assert heard.len() == 1_600 && heard[0] == 0.25 && b.rows[0].sound.len() / 2 == 4_000 - 1_600
+        let silent = test_grant(8)
+        silent.audio = false
+        b.admit(silent)?
+        assert !b.mute(8, true)?
+        assert b.shutdown()
+    }
+}

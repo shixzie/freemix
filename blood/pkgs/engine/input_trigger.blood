@@ -7,7 +7,10 @@ namespace freemix.engine
 // after every commit, in the order they happened. Only a tick lets time pass:
 // a clock or deck that a commit sets, stops or replaces starts afresh. Bus and overlay changes come from the events, so a
 // take that is reversed within one revision still counts. Clip, clock and
-// replay positions have no events of their own and are compared instead.
+// replay positions have no events of their own and are compared instead. So
+// is where an input is shown: a visit within one revision is no visit.
+//
+// Calls and speech come from the host once a tick. See `input_trigger_people`.
 
 /// Signals kept between two drains. If the watch loses ordering, cancel
 /// queued work: the lost signal might itself have been a cancellation.
@@ -71,6 +74,11 @@ pub struct InputTriggerWatch {
     priv clips: Vec<TriggerClip>
     priv clocks: Vec<TriggerClock>
     priv replay_playing: bool
+    /// Same order as `rules`: whether the input is in the place that the
+    /// rule names. False for a rule without one.
+    priv placed: Vec<bool> = []
+    /// Kept while no rule is armed too, so arming finds what is already so.
+    priv people: TriggerPeople = TriggerPeople {}
     priv signals: Vec<InputTriggerSignal>
     priv dropped: u64
     priv overflow: bool = false
@@ -89,6 +97,8 @@ priv fn trigger_input_fits(show: ShowState, rule: freemix.model.InputTriggerRule
         .Completed => show.inputs[i].source is .Media { .. } || show.media_list_index(rule.input).is_some(),
         .PlaybackTime { .. } | .PlaybackRemaining { .. } => show.inputs[i].source is .Media { .. },
         .ReplayCompleted => show.inputs[i].source is .Replay,
+        // What the host lets a guest into.
+        .CallConnected | .CallDisconnected => trigger_carries_call(show.inputs[i]),
         _ => true,
     }
 }
@@ -173,6 +183,7 @@ priv fn InputTriggerWatch.settle(mut watch: InputTriggerWatch, show: ShowState) 
     watch.clips = trigger_clips(show)
     watch.clocks = show.clocks.map { c => TriggerClock { name: c.name.clone(), value_ms: c.value_ms, running: c.running } }
     watch.replay_playing = show.replay.playing
+    watch.placed = watch.rules.map { rule => trigger_in_place(show, rule) }
 }
 
 priv fn InputTriggerWatch.push(mut watch: InputTriggerWatch, signal: InputTriggerSignal) {
@@ -235,14 +246,30 @@ priv fn InputTriggerWatch.report(mut watch: InputTriggerWatch, show: ShowState, 
             }
             if over { watch.push(.Ended { rule: rule.id }) }
         }
-        if !trigger_matches(show, rule, fact) { continue }
-        let .Some(row) = show.input_index(rule.input) else { continue }
-        if show.inputs[row].lifecycle.closed { continue }
-        watch.push(.Hit { rule: rule.id, input: rule.input, generation: show.inputs[row].generation, frame })
+        if !trigger_matches(show, rule, fact) || !trigger_gate_open(show, rule) { continue }
+        watch.hit(show, frame, rule)
     }
 }
 
-priv fn InputTriggerWatch.report_input(mut watch: InputTriggerWatch, show: ShowState, frame: u64, input: freemix.types.InputId,
+priv fn InputTriggerWatch.hit(mut watch: InputTriggerWatch, show: ShowState, frame: u64, rule: freemix.model.InputTriggerRule) {
+    let .Some(row) = show.input_index(rule.input) else { return }
+    if show.inputs[row].lifecycle.closed { return }
+    watch.push(.Hit { rule: rule.id, input: rule.input, generation: show.inputs[row].generation, frame })
+}
+
+/// Reports every place that an input reached or left since `settle`.
+priv fn InputTriggerWatch.places_changed(mut watch: InputTriggerWatch, show: ShowState, frame: u64) {
+    for i in 0..watch.rules.len() {
+        if !watch.bound[i] || i >= watch.placed.len() { continue }
+        let rule = watch.rules[i].clone()
+        let (was, now) = (watch.placed[i], trigger_in_place(show, rule))
+        if was == now { continue }
+        if was && rule.while_in.is_some() { watch.push(.Ended { rule: rule.id }) }
+        if (now && rule.event is .Entered { .. }) || (was && rule.event is .Left { .. }) { watch.hit(show, frame, rule) }
+    }
+}
+
+priv fn report_trigger_input(mut watch: InputTriggerWatch, show: ShowState, frame: u64, input: freemix.types.InputId,
     event: freemix.model.InputTriggerEvent) {
     watch.report(show, frame, .Input { input, event: event.clone() })
 }
@@ -255,8 +282,8 @@ priv fn InputTriggerWatch.overlay(mut watch: InputTriggerWatch, show: ShowState,
     let before = watch.overlays[slot]
     if before == next { return }
     watch.overlays[slot] = next
-    if before is .Some(input) { watch.report_input(show, frame, input, .OverlayOut) }
-    if next is .Some(input) { watch.report_input(show, frame, input, .OverlayIn) }
+    if before is .Some(input) { report_trigger_input(mut watch, show, frame, input, .OverlayOut) }
+    if next is .Some(input) { report_trigger_input(mut watch, show, frame, input, .OverlayIn) }
 }
 
 priv fn InputTriggerWatch.unbind(mut watch: InputTriggerWatch, input: Option<freemix.types.InputId>) {
@@ -277,15 +304,15 @@ pub fn InputTriggerWatch.replay_ended(mut watch: InputTriggerWatch, show: ShowSt
     if watch.is_off() { return }
     let .Some(i) = show.input_index(input) else { return }
     if show.inputs[i].generation != generation || !(show.inputs[i].source is .Replay) { return }
-    watch.report_input(show, frame, input, .ReplayCompleted)
+    report_trigger_input(mut watch, show, frame, input, .ReplayCompleted)
 }
 
 priv fn InputTriggerWatch.switcher_event(mut watch: InputTriggerWatch, show: ShowState, frame: u64, event: freemix.switcher.SwitcherEvent) {
     match event {
         .ProgramChanged { mix, previous, program } => {
             if mix != 1 || previous == program { return }
-            if previous is .Input(input) { watch.report_input(show, frame, input, .TransitionOut) }
-            if program is .Input(input) { watch.report_input(show, frame, input, .TransitionIn) }
+            if previous is .Input(input) { report_trigger_input(mut watch, show, frame, input, .TransitionOut) }
+            if program is .Input(input) { report_trigger_input(mut watch, show, frame, input, .TransitionIn) }
         },
         .OverlayTaken { channel, source } | .OverlayQueueAdvanced { channel, source, .. } =>
             watch.overlay(show, frame, channel, .Some(source)),
@@ -310,7 +337,7 @@ pub fn InputTriggerWatch.observe_tick(mut watch: InputTriggerWatch, show: ShowSt
     watch.compare(show, events, frame, true)
 }
 
-/// Signals come out in event order, then clips, clocks and replay, and in
+/// Signals come out in event order, then places, clips, clocks and replay, and in
 /// rule order for each of them.
 priv fn InputTriggerWatch.compare(mut watch: InputTriggerWatch, show: ShowState, events: [EngineEvent], frame: u64, ticked: bool) {
     if watch.rules.is_empty() { return }
@@ -329,6 +356,7 @@ priv fn InputTriggerWatch.compare(mut watch: InputTriggerWatch, show: ShowState,
             _ => {},
         }
     }
+    watch.places_changed(show, frame)
     for after in trigger_clips(show) {
         for i in 0..watch.clips.len() {
             let before = watch.clips[i]

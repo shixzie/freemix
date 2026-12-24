@@ -175,7 +175,7 @@ pub fn SocialPlace.request(place: SocialPlace, cursor: Option<str>) -> Option<So
             bearer: false
         })
         .Facebook { object, version } => .Some(SocialRequest {
-            url: "https://graph.facebook.com/${version}/${object}/comments?fields=id,message,created_time,from&filter=stream&order=reverse_chronological&limit=100"
+            url: "https://graph.facebook.com/${version}/${object}/comments?fields=id,message,created_time,from%7Bid,name,picture%7D,attachment%7Bmedia,type%7D&filter=stream&order=reverse_chronological&limit=100"
             bearer: true
         })
         _ => .None
@@ -204,10 +204,10 @@ priv fn social_id(id: str) -> bool {
 
 /// `None` when there is nothing to moderate. `account` is the operator's name
 /// for the source, which keeps two chats on one platform apart.
-priv fn social_message(platform: str, account: str, id: str, author: str, name: str, handle: str, body: str, at_ms: u64)
-    -> Option<IncomingMessage> {
+priv fn social_message(platform: str, account: str, id: str, author: str, name: str, handle: str, body: str, at_ms: u64,
+    pictures: SocialPictures) -> Option<IncomingMessage> {
     let text = social_clean(body, SOCIAL_MAX_BODY_CHARS)
-    if !social_id(id) || !social_id(author) || text.is_empty() { return .None }
+    if !social_id(id) || !social_id(author) || (text.is_empty() && pictures.photos.is_empty()) { return .None }
     let shown = social_clean(name, SOCIAL_MAX_NAME_CHARS)
     let at_name = social_clean(handle, SOCIAL_MAX_NAME_CHARS)
     .Some(IncomingMessage {
@@ -220,6 +220,7 @@ priv fn social_message(platform: str, account: str, id: str, author: str, name: 
         body: text
         created_at: Timestamp.new(at_ms)
         expires_at: .None
+        pictures: pictures.clone()
     })
 }
 
@@ -267,7 +268,7 @@ priv struct YouTubeSnippet {
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct YouTubeAuthor { channel_id: str = "", display_name: str = "" }
+priv struct YouTubeAuthor { channel_id: str = "", display_name: str = "", profile_image_url: Option<str> = .None }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -315,7 +316,7 @@ priv fn read_youtube(account: str, page: YouTubePage, now: Timestamp) -> SocialR
         }
         let .Some(author) = item.author_details else { continue }
         let made = social_message("youtube", account, item.id, author.channel_id, author.display_name, "",
-            body, social_time(snippet.published_at, now))
+            body, social_time(snippet.published_at, now), SocialPictures { avatar: picture_source(author.profile_image_url) })
         if made is .Some(message) && out.messages.len() < SOCIAL_MAX_BATCH { out.messages.push(message.clone()) }
     }
     out
@@ -325,7 +326,17 @@ priv fn read_youtube(account: str, page: YouTubePage, now: Timestamp) -> SocialR
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct BlueskyAuthor { did: str = "", handle: str = "", display_name: Option<str> = .None }
+priv struct BlueskyAuthor { did: str = "", handle: str = "", display_name: Option<str> = .None, avatar: Option<str> = .None }
+
+@derive(std.Json)
+priv struct BlueskyImage { fullsize: Option<str> = .None }
+
+/// `images` for a post with photos. With a quoted post they are in `media`.
+@derive(std.Json)
+priv struct BlueskyMedia { images: Option<Vec<BlueskyImage>> = .None }
+
+@derive(std.Json)
+priv struct BlueskyEmbed { images: Option<Vec<BlueskyImage>> = .None, media: Option<BlueskyMedia> = .None }
 
 @derive(std.Json)
 priv struct BlueskyRecord { text: Option<str> = .None }
@@ -336,6 +347,7 @@ priv struct BlueskyPost {
     uri: str = ""
     author: Option<BlueskyAuthor> = .None
     record: Option<BlueskyRecord> = .None
+    embed: Option<BlueskyEmbed> = .None
     indexed_at: Option<str> = .None
 }
 
@@ -358,9 +370,14 @@ priv fn read_bluesky(account: str, page: BlueskyPage, now: Timestamp) -> SocialR
         let .Some(post) = reply.post else { continue }
         let .Some(author) = post.author else { continue }
         let .Some(record) = post.record else { continue }
+        let pictures = SocialPictures { avatar: picture_source(author.avatar) }
+        if post.embed is .Some(embed) {
+            for image in embed.images ?? [] { pictures.add_photo(image.fullsize) }
+            if embed.media is .Some(media) { for image in media.images ?? [] { pictures.add_photo(image.fullsize) } }
+        }
         // `createdAt` is whatever the author's app wrote; this one is not.
         let made = social_message("bluesky", account, post.uri, author.did, author.display_name ?? "", "@${author.handle}",
-            record.text ?? "", social_time(post.indexed_at, now))
+            record.text ?? "", social_time(post.indexed_at, now), pictures)
         if made is .Some(message) && out.messages.len() < SOCIAL_MAX_BATCH { out.messages.push(message.clone()) }
     }
     out
@@ -369,7 +386,22 @@ priv fn read_bluesky(account: str, page: BlueskyPage, now: Timestamp) -> SocialR
 // ----------------------------------------------------------------- Facebook
 
 @derive(std.Json)
-priv struct FacebookFrom { id: str = "", name: str = "" }
+priv struct FacebookPictureData { url: Option<str> = .None }
+
+@derive(std.Json)
+priv struct FacebookPicture { data: Option<FacebookPictureData> = .None }
+
+@derive(std.Json)
+priv struct FacebookFrom { id: str = "", name: str = "", picture: Option<FacebookPicture> = .None }
+
+@derive(std.Json)
+priv struct FacebookImage { src: Option<str> = .None }
+
+@derive(std.Json)
+priv struct FacebookMedia { image: Option<FacebookImage> = .None }
+
+@derive(std.Json)
+priv struct FacebookAttachment { media: Option<FacebookMedia> = .None }
 
 @derive(std.Json)
 priv struct FacebookComment {
@@ -378,6 +410,7 @@ priv struct FacebookComment {
     created_time: Option<str> = .None
     @std.Json(rename: "from")
     writer: Option<FacebookFrom> = .None
+    attachment: Option<FacebookAttachment> = .None
 }
 
 @derive(std.Json)
@@ -394,7 +427,11 @@ priv fn read_facebook(account: str, page: FacebookPage, now: Timestamp) -> Socia
             author = who.id.clone()
             name = who.name.clone()
         }
-        let made = social_message("facebook", account, item.id, author, name, "", item.message ?? "", social_time(item.created_time, now))
+        let pictures = SocialPictures {}
+        if item.writer is .Some(who) && who.picture is .Some(picture) && picture.data is .Some(data) { pictures.avatar = picture_source(data.url) }
+        if item.attachment is .Some(added) && added.media is .Some(media) && media.image is .Some(image) { pictures.add_photo(image.src) }
+        let made = social_message("facebook", account, item.id, author, name, "", item.message ?? "",
+            social_time(item.created_time, now), pictures)
         if made is .Some(message) && out.messages.len() < SOCIAL_MAX_BATCH { out.messages.push(message.clone()) }
     }
     out

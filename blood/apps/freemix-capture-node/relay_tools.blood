@@ -195,6 +195,10 @@ priv fn host_list_screens(program: HostProgram, request: bool) -> str
     }
     let answer = host_ask_now(program, "list", if request { 120_000 } else { 15_000 })?
     let .Some(rows) = freemix.capture_node.relay_screen_list(answer) else { fail HostFault.Protocol }
+    host_screen_rows(rows)
+}
+
+priv fn host_screen_rows(rows: Vec<freemix.capture_node.RelayScreenRow>) -> str {
     let out = "screens and windows:\n"
     for r in rows {
         let name = freemix.capture_node.cn_encode_report_field(r.name)
@@ -205,8 +209,16 @@ priv fn host_list_screens(program: HostProgram, request: bool) -> str
 }
 
 priv fn relay_sources(camera: Option<str>, screen: Option<str>, request: bool) -> u8
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, freemix.process.Processes, ScreenAccess } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, freemix.process.Processes, ScreenAccess, Desktop } {
     let code: u8 = 0
+    if Desktop.on() {
+        let .Some(rows) = Desktop.list() else {
+            std.sys.Stdio.eprintln("error: this desktop cannot be captured; it needs a local X11 session (DISPLAY)")
+            return 1
+        }
+        let bytes = std.bytes.of_str(host_screen_rows(rows))
+        if (try std.sys.Stdio.write_out(bytes.view_of())).is_err() { return 1 }
+    }
     for screens in [false, true] {
         let chosen: Option<str> = if screens { screen.clone() } else { camera.clone() }
         let .Some(path) = chosen else { continue }

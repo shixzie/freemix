@@ -179,7 +179,7 @@ test "live delay: pausing, freezing, losing and replacing the source on air" {
 
 test "live delay: a six-channel movie is delayed where its reader delivers it" {
     provide { ReelHost, freemix.live_replay.ReplayDesk.Off, TimedImageQueue.Off, OmtPeers.Off, SrtFeeds.Off, DetachedInputFeeds } {
-    provide { freemix.live_source.Sources.Ffmpeg } {
+    provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg } {
         let p = reel_project()?
         let show = freemix.engine.from_project(p)?
         let live = test_roster(p)?

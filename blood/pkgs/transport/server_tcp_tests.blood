@@ -325,7 +325,7 @@ test "tcp server and client transport complete real handshake and command over l
         match session.command_record(command.id) {
             .Some(record) => match record.status {
                 .Completed { result } => match result {
-                    .Accepted { id, revision, scheduled_frame } => {
+                    .Accepted { id, revision, scheduled_frame, .. } => {
                         assert id == command.id
                         assert revision == 101u64
                         assert scheduled_frame is Option.None

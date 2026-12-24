@@ -1,0 +1,6 @@
+Package {
+    name: "freemix.catalog_files"
+    deps: [
+        Dep { name: "freemix.catalog" }
+    ]
+}

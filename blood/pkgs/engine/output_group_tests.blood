@@ -1,0 +1,58 @@
+namespace freemix.engine
+
+/// Streams 1 to 3, of which 3 is not armed, and both recorders.
+priv fn og_show() -> ShowState {
+    let show = ShowState.demo()
+    show.switcher.streams = []
+    for id in 1..=3 {
+        show.switcher.streams.push(freemix.switcher.StreamState { target: id, name: "S${id}", armed: id < 3, running: false })
+    }
+    show.switcher.recorders[0].armed = true
+    show.switcher.recorders[1].armed = false
+    move show
+}
+
+priv fn og_rows(out: StepOutcome) -> Vec<OutputGroupOutcome> {
+    if out.outcome is .Some(done) { return done.outputs.map { row => row.outcome } }
+    []
+}
+
+test "output group: one unarmed or unknown output leaves the others started and every outcome known" {
+    let asked: Vec<OutputRef> = [.Stream { target: 1 }, .Stream { target: 3 }, .Recorder { slot: 1 }, .Stream { target: 9 }, .Stream { target: 2 }]
+    let started = step(og_show(), .OutputGroup { action: .Start, outputs: asked.clone() })
+    let expected: Vec<OutputGroupOutcome> = [.Started, .NotArmed, .Started, .Unknown, .Started]
+    assert og_rows(started) == expected
+    let show = started.show
+    assert show.switcher.streams[0].running && show.switcher.streams[1].running && !show.switcher.streams[2].running
+    assert show.switcher.recorders[0].running && !show.switcher.recorders[1].running
+    // Again, it starts nothing twice.
+    let again = step(show, .OutputGroup { action: .Start, outputs: [.Stream { target: 1 }, .Recorder { slot: 1 }] })
+    let running: Vec<OutputGroupOutcome> = [.AlreadyRunning, .AlreadyRunning]
+    assert og_rows(again) == running && again.show.switcher.streams[0].starts == show.switcher.streams[0].starts
+    // Streams stop and the recording, which was not named, goes on.
+    let stopped = step(again.show, .OutputGroup { action: .Stop, outputs: [.Stream { target: 1 }, .Stream { target: 2 }, .Stream { target: 3 }] })
+    let off: Vec<OutputGroupOutcome> = [.Stopped, .Stopped, .AlreadyStopped]
+    assert og_rows(stopped) == off && stopped.show.switcher.recorders[0].running
+}
+
+test "output group: a retry counts only outputs that should run, and never starts one" {
+    let show = step(og_show(), .OutputGroup { action: .Start, outputs: [.Stream { target: 1 }] }).show
+    let out = step(show, .OutputGroup { action: .Retry, outputs: [.Stream { target: 1 }, .Stream { target: 2 }, .Recorder { slot: 1 }] })
+    let expected: Vec<OutputGroupOutcome> = [.Retrying, .NotRunning, .NotRunning]
+    assert og_rows(out) == expected && !out.show.switcher.streams[1].running && !out.show.switcher.recorders[0].running
+    assert output_retries(out.show, .Stream { target: 1 }) == 1 && output_retries(out.show, .Stream { target: 2 }) == 0
+    // The retry does not look like a new start to the encoder.
+    assert out.show.switcher.streams[0].starts == show.switcher.streams[0].starts
+}
+
+test "output group: an empty, repeated or oversized list changes nothing" {
+    let show = og_show()
+    let many: Vec<OutputRef> = []
+    for id in 1..=OUTPUT_GROUP_MAX + 1 { many.push(.Stream { target: id }) }
+    let twice: Vec<OutputRef> = [.Stream { target: 1 }, .Stream { target: 1 }]
+    let none: Vec<OutputRef> = []
+    for outputs in [none, twice, many] {
+        let out = step(show, .OutputGroup { action: .Start, outputs: outputs.clone() })
+        assert out.rejection.is_some() && out.show == show
+    }
+}

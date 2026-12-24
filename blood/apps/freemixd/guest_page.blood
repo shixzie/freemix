@@ -35,12 +35,16 @@ pub layer GuestMedia.Off: GuestMedia {
 @std.Json(deny_unknown_fields)
 priv struct GuestMediaRequest { ticket: str }
 
-priv const GUEST_STYLE: str = "*{box-sizing:border-box}html{color-scheme:dark;font:100%/1.5 system-ui,sans-serif;background:#0b1019;color:#f2f6ff}body{max-width:64rem;margin:auto;padding:clamp(.75rem,3vw,2rem);overflow-wrap:anywhere}header,.row,form{display:flex;align-items:center;flex-wrap:wrap;gap:.65rem}header{border-bottom:1px solid #39465d;padding-bottom:1rem}header strong{font-size:1.5rem;color:#85dfff;margin-right:auto}h2{font-size:1.2rem;margin:.2rem 0 .6rem}p,small{color:#c7d4e8}a{color:#9fddff}button,input,select{font:inherit;min-height:2.8rem;max-width:100%;border-radius:.55rem;padding:.6rem .8rem;border:1px solid #6c86a4;background:#0a111d;color:inherit}button{background:#273b54;font-weight:650;cursor:pointer}button:disabled{opacity:.5;cursor:default}button[aria-pressed=true]{background:#853349}#join,#connect{background:#8ee4ff;color:#061625}#status{border-left:.35rem solid #85dfff;padding:.4rem .8rem;background:#151f2e}.grid{display:grid;gap:.85rem;margin:1rem 0;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr))}section{background:#151f2e;border:1px solid #354760;border-radius:.9rem;padding:1rem;min-width:0}video{display:block;width:100%;background:#05070b;border-radius:.5rem}meter{width:100%;height:1.2rem}#log{list-style:none;margin:0 0 .6rem;padding:0;max-height:18rem;overflow:auto}#log span{white-space:pre-wrap}#text{flex:1 1 12rem}:focus-visible{outline:3px solid #ffdf7e;outline-offset:3px}[hidden]{display:none!important}"
+priv const GUEST_STYLE: str = "*{box-sizing:border-box}html{color-scheme:dark;font:100%/1.5 system-ui,sans-serif;background:#0b1019;color:#f2f6ff}body{max-width:64rem;margin:auto;padding:clamp(.75rem,3vw,2rem);overflow-wrap:anywhere}header,.row,form{display:flex;align-items:center;flex-wrap:wrap;gap:.65rem}header{border-bottom:1px solid #39465d;padding-bottom:1rem}header strong{font-size:1.5rem;color:#85dfff;margin-inline-end:auto}h2{font-size:1.2rem;margin:.2rem 0 .6rem}p,small{color:#c7d4e8}a{color:#9fddff}button,input,select{font:inherit;min-height:2.8rem;max-width:100%;border-radius:.55rem;padding:.6rem .8rem;border:1px solid #6c86a4;background:#0a111d;color:inherit}button{background:#273b54;font-weight:650;cursor:pointer}button:disabled{opacity:.5;cursor:default}button[aria-pressed=true]{background:#853349}#join,#connect{background:#8ee4ff;color:#061625}#status{border-inline-start:.35rem solid #85dfff;padding:.4rem .8rem;background:#151f2e}.grid{display:grid;gap:.85rem;margin:1rem 0;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr))}section{background:#151f2e;border:1px solid #354760;border-radius:.9rem;padding:1rem;min-width:0}video{display:block;width:100%;background:#05070b;border-radius:.5rem}meter{width:100%;height:1.2rem}#log{list-style:none;margin:0 0 .6rem;padding:0;max-height:18rem;overflow:auto}#log span{white-space:pre-wrap}#text{flex:1 1 12rem}:focus-visible{outline:3px solid #ffdf7e;outline-offset:3px}[hidden]{display:none!important}"
 
-priv fn guest_tr(es: bool, english: str, spanish: str) -> str { if es { spanish.clone() } else { english.clone() } }
+/// In both languages; `page_in_words` and `PageLanguages` choose.
+priv fn guest_tr(es: bool, english: str, spanish: str) -> str {
+    let _ = es
+    freemix.catalog.catalog_mark(english, spanish)
+}
 
 priv fn guest_page(es: bool, media: str) -> str {
-    let s = "<!doctype html><html lang='${guest_tr(es, "en", "es")}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>${guest_tr(es, "Guest", "Invitado")} · FreeMix</title><style>"
+    let s = "<!doctype html><html lang='${guest_tr(es, "en", "es")}' dir='${guest_tr(es, "ltr", "ltr")}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>${guest_tr(es, "Guest", "Invitado")} · FreeMix</title><style>"
     s.push(GUEST_STYLE)
     // No link to the other language: following it would lose the invitation.
     s.push("</style></head><body><header><strong>FreeMix</strong></header><main><h1>${guest_tr(es, "Join as a guest", "Entrar como invitado")}</h1><p id='status' role='status'></p>")
@@ -128,7 +132,8 @@ priv layer GuestPage(tls: bool): http.App needs { http.App, GuestMedia } {
         if path == "/guest" {
             if req.method() != .Get && req.method() != .Head { return http.Response.wrong_method("GET, HEAD") }
             let query = std.bytes.to_str(req.query()) ?? ""
-            return guest_page_response(freemix.api.form_field(query, "lang") == .Some("es"))
+            let lang = freemix.api.form_field(query, "lang") ?? ""
+            return page_in_words(guest_page_response(lang == "es"), lang)
         }
         if guest_blocked(req) is .Some(answer) { return answer }
         match (try open_guest_media(req)) { .Ok(body) => guest_json(200, body), .Err(refusal) => guest_refusal(refusal) }

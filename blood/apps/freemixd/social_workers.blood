@@ -3,9 +3,11 @@ namespace freemixd_main
 // The threads that read chats. They hold no lock while they wait.
 
 /// Fork `social_worker` once for each lane below this.
-pub const SOCIAL_LANES: u64 = 6
+pub const SOCIAL_LANES: u64 = 8
 /// Two pollers, so that one slow platform does not hold up the rest.
 priv const SOCIAL_POLL_LANES: u64 = 2
+/// The lanes from here on read pictures.
+priv const SOCIAL_PICTURE_LANE: u64 = SOCIAL_LANES - SOCIAL_PICTURE_LANES
 priv const SOCIAL_IDLE_MS: i64 = 100
 priv const SOCIAL_JOIN_MS: u64 = 15_000
 priv const SOCIAL_QUIET_MS: u64 = 60_000
@@ -135,7 +137,9 @@ pub fn social_worker(launch: SocialLaunch, lane: u64) needs {
     SocialDesk, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
 } {
     provide { http.DnsLookup, http.ClientFetch(freemix.social.social_https_config()) } {
-        if lane < SOCIAL_POLL_LANES {
+        if lane >= SOCIAL_PICTURE_LANE {
+            if social_has_pictures(launch) { social_picture_lane(launch) }
+        } else if lane < SOCIAL_POLL_LANES {
             if (launch.sources.any { s => !s.place.is_chat() }) {
                 while !SocialDesk.closed() {
                     if !social_poll_once(launch) { std.sys.Clock.sleep(std.time.millis(SOCIAL_IDLE_MS)) }

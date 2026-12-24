@@ -1,14 +1,13 @@
 namespace freemix.api
 
 @derive(Eq, Show)
-priv struct VmixParameter {
-    name: str
-    value: str
+pub struct VmixParameter {
+    pub name: str
+    pub value: str
 }
 
 pub fn parse_http_query(
     query: str,
-    state: VmixCompatState,
 ) -> VmixTranslation fails { VmixParseError } {
     if query.len() > MAX_HTTP_QUERY_BYTES {
         fail VmixParseError.QueryTooLong
@@ -22,38 +21,12 @@ pub fn parse_http_query(
         .Some(value) => value,
         .None => fail VmixParseError.MissingFunction,
     }
-    vmix_translate(function, parameters, state)?
-}
-
-pub fn parse_tcp_line(
-    line: str,
-    state: VmixCompatState,
-) -> VmixTranslation fails { VmixParseError } {
-    let body = line.clone()
-    if std.text.ends_with(line, "\r\n") {
-        body = line[0..line.len() - 2].clone()
-    }
-    if body.len() > MAX_TCP_LINE_BYTES {
-        fail VmixParseError.LineTooLong
-    }
-    for i in 0..body.len() {
-        let byte = std.text.byte(body, i)
-        if byte == '\r' || byte == '\n' {
-            fail VmixParseError.Malformed { reason: "embedded line ending" }
-        }
-    }
-    if !std.text.starts_with(body, "FUNCTION ") {
-        fail VmixParseError.Malformed { reason: "expected FUNCTION command" }
-    }
-    let rest = body[9..body.len()].clone()
-    let (function, query) = vmix_split_space(rest)
-    vmix_translate_function(function, query, state)?
+    vmix_translate(function, parameters)?
 }
 
 pub fn vmix_translate_function(
     function: str,
     query: str,
-    state: VmixCompatState,
 ) -> VmixTranslation fails { VmixParseError } {
     if function.len() == 0 {
         fail VmixParseError.MissingFunction
@@ -62,7 +35,7 @@ pub fn vmix_translate_function(
         fail VmixParseError.ParameterValueTooLong
     }
     let parameters = vmix_parse_parameters(query)?
-    vmix_translate(function, parameters, state)?
+    vmix_translate(function, parameters)?
 }
 
 priv fn vmix_split_space(text: str) -> (str, str) {
@@ -125,6 +98,8 @@ priv fn vmix_push_parameter(
     mut parameters: Vec<VmixParameter>,
     item: str,
 ) -> () fails { VmixParseError } {
+    // Clients leave a separator at the end, or two in a row.
+    if item.is_empty() { return }
     if parameters.len() == MAX_PARAMETERS {
         fail VmixParseError.TooManyParameters
     }
@@ -219,88 +194,6 @@ priv fn vmix_optional(parameters: Vec<VmixParameter>, name: str) -> Option<str> 
     .None
 }
 
-priv fn vmix_required(
-    parameters: Vec<VmixParameter>,
-    name: str,
-) -> str fails { VmixParseError } {
-    match vmix_optional(parameters, name) {
-        .Some(value) => value,
-        .None => fail VmixParseError.MissingParameter { parameter: name.clone() },
-    }
-}
-
-priv fn vmix_allowed(
-    parameters: Vec<VmixParameter>,
-    names: Vec<str>,
-) -> () fails { VmixParseError } {
-    for parameter in parameters {
-        let permitted = false
-        for name in names {
-            if vmix_eq_ignore_ascii_case(parameter.name, name) {
-                permitted = true
-            }
-        }
-        if !permitted {
-            fail VmixParseError.InvalidParameter {
-                parameter: "query",
-                reason: "contains a parameter not accepted by this function",
-            }
-        }
-    }
-}
-
-priv fn vmix_is_main_mix(parameters: Vec<VmixParameter>) -> bool {
-    match vmix_optional(parameters, "Mix") {
-        .None => true,
-        .Some(value) => value == "0",
-    }
-}
-
-priv fn vmix_parse_u32(
-    value: str,
-    parameter: str,
-    minimum: u32,
-    maximum: u32,
-) -> u32 fails { VmixParseError } {
-    let parsed = try {
-        std.num.parse_u32(value)?
-    } catch {
-        _ => fail VmixParseError.InvalidParameter {
-            parameter: parameter.clone(),
-            reason: "integer is outside the accepted range",
-        }
-    }
-    if parsed < minimum || parsed > maximum {
-        fail VmixParseError.InvalidParameter {
-            parameter: parameter.clone(),
-            reason: "integer is outside the accepted range",
-        }
-    }
-    parsed
-}
-
-priv fn vmix_parse_u16(value: str, parameter: str) -> u16 fails { VmixParseError } {
-    try {
-        std.num.parse_u16(value)?
-    } catch {
-        _ => fail VmixParseError.InvalidParameter {
-            parameter: parameter.clone(),
-            reason: "expected a zero-based unsigned integer",
-        }
-    }
-}
-
-priv fn vmix_parse_usize(value: str, parameter: str) -> u64 fails { VmixParseError } {
-    try {
-        std.num.parse_u64(value)?
-    } catch {
-        _ => fail VmixParseError.InvalidParameter {
-            parameter: parameter.clone(),
-            reason: "expected a zero-based unsigned integer",
-        }
-    }
-}
-
 priv fn vmix_parse_rate(value: str) -> Option<u32> {
     let dot: Option<u64> = .None
     for i in 0..value.len() {
@@ -347,51 +240,6 @@ priv fn vmix_parse_rate(value: str) -> Option<u32> {
     if scaled >= 2_500u32 && scaled <= 40_000u32 { .Some(scaled) } else { .None }
 }
 
-priv fn vmix_parse_balance(value: str) -> Option<i32> {
-    let negative = std.text.starts_with(value, "-")
-    let digits = if negative { value[1..value.len()] } else { value }
-    let dot: Option<u64> = .None
-    for i in 0..digits.len() {
-        if std.text.byte(digits, i) == '.' {
-            dot = .Some(i)
-            break
-        }
-    }
-    let whole = digits.clone()
-    let fraction = ""
-    let dotted = false
-    match dot {
-        .Some(at) => {
-            whole = digits[0..at].clone()
-            fraction = digits[at + 1..digits.len()].clone()
-            dotted = true
-        }
-        .None => (),
-    }
-    if (whole != "0" && whole != "1") || (dotted && fraction.len() == 0) || fraction.len() > 4 {
-        return .None
-    }
-    for i in 0..fraction.len() {
-        let byte = std.text.byte(fraction, i)
-        if byte < '0' || byte > '9' {
-            return .None
-        }
-    }
-    let scaled: i32 = if whole == "1" { 10_000i32 } else { 0i32 }
-    for i in 0..fraction.len() {
-        let digit = (std.text.byte(fraction, i) - '0').to_i64()
-        let place = match i {
-            0u64 => 1_000i64,
-            1u64 => 100i64,
-            2u64 => 10i64,
-            _ => 1i64,
-        }
-        scaled += (digit * place).to_i32()
-    }
-    let signed = if negative { -scaled } else { scaled }
-    if signed >= -10_000i32 && signed <= 10_000i32 { .Some(signed) } else { .None }
-}
-
 priv fn vmix_parse_transition_effect(value: str) -> Option<freemix.protocol.TransitionFavoriteEffect> {
     let normalized = std.text.Builder.new()
     for i in 0..value.len() {
@@ -426,479 +274,12 @@ priv fn vmix_parse_transition_effect(value: str) -> Option<freemix.protocol.Tran
     .Some(freemix.protocol.TransitionFavoriteEffect.Mix(kind))
 }
 
-priv fn vmix_overlay_channel_with_suffix(function: str, suffix: str) -> Option<u8> {
-    if !std.text.starts_with(function, "OverlayInput") || !std.text.ends_with(function, suffix) {
-        return .None
-    }
-    if function.len() < 12 + suffix.len() {
-        return .None
-    }
-    let number = function[12..function.len() - suffix.len()]
-    if number.len() != 1 {
-        return .None
-    }
-    let byte = std.text.byte(number, 0)
-    if byte >= '1' && byte <= '8' {
-        .Some(byte - '0')
-    } else {
-        .None
-    }
-}
-
-priv fn vmix_overlay_channel(function: str) -> Option<u8> {
-    if !std.text.starts_with(function, "OverlayInput") || function.len() != 13 {
-        return .None
-    }
-    let suffix = function[12..13]
-    let byte = std.text.byte(suffix, 0)
-    if byte >= '1' && byte <= '8' {
-        .Some(byte - '0')
-    } else {
-        .None
-    }
-}
-
-priv fn vmix_known_unsupported(function: str) -> bool {
-    if function == "StartExternal" || function == "StopExternal" || function == "StartStopExternal" {
-        return true
-    }
-    if std.text.starts_with(function, "SetVolumeChannel") {
-        return true
-    }
-    if std.text.starts_with(function, "OverlayInput") {
-        return std.text.ends_with(function, "In") || std.text.ends_with(function, "Last")
-            || std.text.ends_with(function, "Off") || std.text.ends_with(function, "Out")
-            || std.text.ends_with(function, "Zoom")
-    }
-    false
-}
-
-priv fn vmix_unsupported(function: str, reason: str) -> VmixTranslation {
-    VmixTranslation.Unsupported(VmixUnsupportedReport {
-        function: function.clone(),
-        reason: reason.clone(),
-    })
-}
-
-priv fn vmix_protocol(payload: freemix.protocol.CommandPayload) -> VmixTranslation {
-    VmixTranslation.Protocol(payload.clone())
-}
-
-priv fn vmix_compat(intent: VmixIntent) -> VmixTranslation {
-    VmixTranslation.Compat(intent.clone())
-}
-
-pub fn vmix_translate(
-    function: str,
-    parameters: Vec<VmixParameter>,
-    state: VmixCompatState,
-) -> VmixTranslation fails { VmixParseError } {
-    match function {
-        "PreviewInput" => {
-            vmix_allowed(parameters, ["Function", "Input"].to_vec())?
-            let input = state.resolve_input(vmix_required(parameters, "Input")?)?
-            vmix_protocol(freemix.protocol.CommandPayload.SelectPreview { input })
-        }
-        "Cut" => {
-            vmix_allowed(parameters, ["Function", "Input", "Mix"].to_vec())?
-            if !vmix_is_main_mix(parameters) {
-                return vmix_unsupported(function, "only the main mix (0) has a native switcher command")
-            }
-            match vmix_optional(parameters, "Input") {
-                .None => vmix_protocol(freemix.protocol.CommandPayload.Cut),
-                .Some(reference) => vmix_compat(VmixIntent.CutTo { input: state.resolve_input(reference)? }),
-            }
-        }
-        "Fade" => {
-            vmix_allowed(parameters, ["Function", "Input", "Duration", "Mix"].to_vec())?
-            if !vmix_is_main_mix(parameters) {
-                return vmix_unsupported(function, "only the main mix (0) is represented")
-            }
-            let duration_millis = match vmix_optional(parameters, "Duration") {
-                .Some(duration) => vmix_parse_u32(duration, "Duration", 1u32, MAX_TRANSITION_MILLIS)?,
-                .None => if state.transition_millis < 1u32 { 1u32 } else { state.transition_millis },
-            }
-            let input: Option<freemix.protocol.WireInputId> = match vmix_optional(parameters, "Input") {
-                .Some(reference) => .Some(state.resolve_input(reference)?),
-                .None => .None,
-            }
-            let effect = state.transition_effect
-            if effect is .Cut {
-                return match input {
-                    .None => vmix_protocol(freemix.protocol.CommandPayload.Cut),
-                    .Some(id) => vmix_compat(VmixIntent.CutTo { input: id }),
-                }
-            }
-            vmix_compat(VmixIntent.Fade { input, effect, duration_millis })
-        }
-        "SetTransitionEffect" => {
-            vmix_allowed(parameters, ["Function", "Value"].to_vec())?
-            let value = vmix_required(parameters, "Value")?
-            let effect = match vmix_parse_transition_effect(value) {
-                .Some(effect) => effect,
-                .None => fail VmixParseError.InvalidParameter {
-                    parameter: "Value",
-                    reason: "unknown transition effect",
-                },
-            }
-            vmix_compat(VmixIntent.SetTransitionEffect { effect })
-        }
-        "SetTransitionDuration" => {
-            vmix_allowed(parameters, ["Function", "Value"].to_vec())?
-            let millis = vmix_parse_u32(
-                vmix_required(parameters, "Value")?,
-                "Value",
-                1u32,
-                MAX_TRANSITION_MILLIS,
-            )?
-            vmix_compat(VmixIntent.SetTransitionDuration { millis })
-        }
-        "NextItem" | "PreviousItem" | "NextPicture" | "PreviousPicture" => {
-            vmix_allowed(parameters, ["Function", "Input"].to_vec())?
-            let input = state.resolve_input(vmix_required(parameters, "Input")?)?
-            let navigation = if std.text.starts_with(function, "Next") {
-                freemix.protocol.PagedNavigation.Next
-            } else {
-                freemix.protocol.PagedNavigation.Previous
-            }
-            vmix_protocol(freemix.protocol.CommandPayload.PageNavigate { input, navigation })
-        }
-        "SelectIndex" => {
-            vmix_allowed(parameters, ["Function", "Input", "Value"].to_vec())?
-            let input = state.resolve_input(vmix_required(parameters, "Input")?)?
-            let value = vmix_parse_u32(vmix_required(parameters, "Value")?, "Value", 1u32, 4_294_967_295u32)?
-            vmix_protocol(freemix.protocol.CommandPayload.PageNavigate {
-                input,
-                navigation: freemix.protocol.PagedNavigation.Goto(value - 1u32),
-            })
-        }
-        "Play" | "Pause" | "Stop" | "Restart" => {
-            vmix_allowed(parameters, ["Function", "Input"].to_vec())?
-            let input = state.resolve_input(vmix_required(parameters, "Input")?)?
-            let _ = input
-            if function == "Restart" {
-                vmix_unsupported(function, "media restart is not a current wire command")
-            } else {
-                vmix_unsupported(function, "media transport is not a current wire command")
-            }
-        }
-        "SetFader" => {
-            vmix_allowed(parameters, ["Function", "Value"].to_vec())?
-            let value = vmix_parse_u32(vmix_required(parameters, "Value")?, "Value", 0u32, 255u32)?
-            let basis = ((value.to_u64() * 10_000u64 + 127u64) / 255u64)
-            let _ = basis
-            vmix_unsupported(function, "the T-bar fader is not a current wire command")
-        }
-        "SetRate" => {
-            vmix_allowed(parameters, ["Function", "Input", "Value"].to_vec())?
-            let input = state.resolve_input(vmix_required(parameters, "Input")?)?
-            let _ = input
-            let value = vmix_required(parameters, "Value")?
-            if vmix_parse_rate(value) is .None {
-                fail VmixParseError.InvalidParameter {
-                    parameter: "Value",
-                    reason: "rate is 0.25 through 4 with at most four decimals",
-                }
-            }
-            vmix_unsupported(function, "media playback rate is not a current wire command")
-        }
-        "SetPosition" => {
-            vmix_allowed(parameters, ["Function", "Input", "Value"].to_vec())?
-            let input = state.resolve_input(vmix_required(parameters, "Input")?)?
-            let _ = input
-            let value = vmix_parse_u32(vmix_required(parameters, "Value")?, "Value", 0u32, 4_294_967_295u32)?
-            let _ = value
-            vmix_unsupported(function, "media seeking is not a current wire command")
-        }
-        "PlayPause" => {
-            vmix_allowed(parameters, ["Function", "Input"].to_vec())?
-            let input = state.resolve_input(vmix_required(parameters, "Input")?)?
-            let _ = input
-            vmix_unsupported(function, "media play/pause is not a current wire command")
-        }
-        "SetVolume" => {
-            vmix_allowed(parameters, ["Function", "Input", "Value"].to_vec())?
-            let input = state.resolve_input(vmix_required(parameters, "Input")?)?
-            let _ = input
-            let percent = vmix_parse_u32(vmix_required(parameters, "Value")?, "Value", 0u32, 100u32)?
-            let _ = percent
-            vmix_unsupported(function, "input volume is not a current wire command")
-        }
-        "StartPlayList" | "StopPlayList" | "NextPlayListEntry" | "PreviousPlayListEntry" => {
-            vmix_allowed(parameters, ["Function"].to_vec())?
-            let operation = match function {
-                "StartPlayList" => freemix.protocol.PlaylistOperation.Start {
-                    at: freemix.protocol.PlaylistStart.Now,
-                    from: .None,
-                },
-                "StopPlayList" => freemix.protocol.PlaylistOperation.Stop,
-                "NextPlayListEntry" => freemix.protocol.PlaylistOperation.Next,
-                _ => freemix.protocol.PlaylistOperation.Previous,
-            }
-            vmix_protocol(freemix.protocol.CommandPayload.Playlist { operation })
-        }
-        "OverlayInputAllOff" => {
-            vmix_allowed(parameters, ["Function"].to_vec())?
-            vmix_compat(VmixIntent.AllOverlaysOff)
-        }
-        "FadeToBlack" => {
-            vmix_allowed(parameters, ["Function"].to_vec())?
-            vmix_compat(VmixIntent.ToggleFadeToBlack)
-        }
-        "StartStopRecording" => {
-            vmix_allowed(parameters, ["Function"].to_vec())?
-            vmix_compat(VmixIntent.ToggleRecording)
-        }
-        "StartStopStreaming" => {
-            vmix_allowed(parameters, ["Function", "Value"].to_vec())?
-            let stream: Option<u16> = match vmix_optional(parameters, "Value") {
-                .Some(value) => if value.len() == 0 { .None } else { .Some(vmix_parse_u16(value, "Value")?) },
-                .None => .None,
-            }
-            vmix_compat(VmixIntent.ToggleStreaming { stream })
-        }
-        "SetBalance" => {
-            vmix_allowed(parameters, ["Function", "Input", "Value"].to_vec())?
-            let input = state.resolve_input(vmix_required(parameters, "Input")?)?
-            let _ = input
-            let value = vmix_required(parameters, "Value")?
-            if vmix_parse_balance(value) is .None {
-                fail VmixParseError.InvalidParameter {
-                    parameter: "Value",
-                    reason: "balance is -1 through 1 with at most four decimals",
-                }
-            }
-            vmix_unsupported(function, "input balance is not a current wire command")
-        }
-        "AudioOn" | "AudioOff" => {
-            vmix_allowed(parameters, ["Function", "Input"].to_vec())?
-            let input = state.resolve_input(vmix_required(parameters, "Input")?)?
-            let _ = input
-            vmix_unsupported(function, "input audio mute is not a current wire command")
-        }
-        "SetInputName" => {
-            vmix_allowed(parameters, ["Function", "Input", "Value"].to_vec())?
-            let input = state.resolve_input(vmix_required(parameters, "Input")?)?
-            let name = vmix_required(parameters, "Value")?
-            if name.len() == 0 {
-                fail VmixParseError.InvalidParameter {
-                    parameter: "Value",
-                    reason: "an input name is not empty",
-                }
-            }
-            vmix_protocol(freemix.protocol.CommandPayload.RenameInput { input, name })
-        }
-        "RemoveInput" => {
-            vmix_allowed(parameters, ["Function", "Input"].to_vec())?
-            let input = state.resolve_input(vmix_required(parameters, "Input")?)?
-            vmix_protocol(freemix.protocol.CommandPayload.RemoveInput { input })
-        }
-        "MoveInput" => {
-            vmix_allowed(parameters, ["Function", "Input", "Value"].to_vec())?
-            let input = state.resolve_input(vmix_required(parameters, "Input")?)?
-            let value = vmix_required(parameters, "Value")?
-            let position = vmix_parse_usize(value, "Value")?
-            if position < 1u64 || position > state.inputs.len() {
-                fail VmixParseError.InvalidParameter {
-                    parameter: "Value",
-                    reason: "a position is inside the input list",
-                }
-            }
-            let rest: Vec<freemix.protocol.WireInputId> = []
-            for item in state.inputs {
-                if item.id != input {
-                    rest.push(item.id)
-                }
-            }
-            let reordered: Vec<freemix.protocol.WireInputId> = []
-            let next = 0u64
-            for i in 0..state.inputs.len() {
-                if i + 1 == position {
-                    reordered.push(input)
-                } else {
-                    reordered.push(rest[next])
-                    next += 1
-                }
-            }
-            vmix_protocol(freemix.protocol.CommandPayload.ReorderInputs { inputs: reordered })
-        }
-        "SetText" => {
-            vmix_allowed(parameters, ["Function", "Input", "SelectedName", "SelectedIndex", "Value"].to_vec())?
-            let input = state.resolve_input(vmix_required(parameters, "Input")?)?
-            let name = vmix_optional(parameters, "SelectedName")
-            let index = vmix_optional(parameters, "SelectedIndex")
-            match (name, index) {
-                (.Some(field_name), .None) => {
-                    if field_name.len() == 0 {
-                        fail VmixParseError.InvalidParameter {
-                            parameter: "SelectedName/SelectedIndex",
-                            reason: "supply exactly one field selector",
-                        }
-                    }
-                }
-                (.None, .Some(index_text)) => {
-                    let _ = vmix_parse_usize(index_text, "SelectedIndex")?
-                }
-                (.None, .None) => fail VmixParseError.MissingParameter { parameter: "SelectedName or SelectedIndex" },
-                _ => fail VmixParseError.InvalidParameter {
-                    parameter: "SelectedName/SelectedIndex",
-                    reason: "supply exactly one field selector",
-                },
-            }
-            let value = vmix_required(parameters, "Value")?
-            let _ = (input, value)
-            vmix_unsupported(function, "title text updates are not a current wire command")
-        }
-        "SetOutputFullscreen" | "SetOutputFullscreen2" => {
-            vmix_allowed(parameters, ["Function", "Input", "Value"].to_vec())?
-            let output: u8 = if function == "SetOutputFullscreen2" { 2u8 } else { 1u8 }
-            let _ = output
-            let off = match vmix_optional(parameters, "Value") {
-                .Some(value) => value == "0",
-                .None => false,
-            }
-            let input: Option<freemix.protocol.WireInputId> = if off {
-                .None
-            } else {
-                match vmix_optional(parameters, "Input") {
-                    .Some(value) if value.len() > 0 => .Some(state.resolve_input(value)?),
-                    _ => .None,
-                }
-            }
-            if !off && input is .None {
-                return vmix_unsupported(function, "fullscreen needs an input or Value=0 to turn it off")
-            }
-            vmix_unsupported(function, "display outputs are not a current wire command")
-        }
-        "SetImage" => {
-            vmix_allowed(parameters, ["Function", "Input", "Value"].to_vec())?
-            let input = state.resolve_input(vmix_required(parameters, "Input")?)?
-            let url = vmix_required(parameters, "Value")?
-            if url.len() == 0 {
-                fail VmixParseError.InvalidParameter {
-                    parameter: "Value",
-                    reason: "an image URL is not empty",
-                }
-            }
-            let _ = (input, url)
-            vmix_unsupported(function, "replacing still images is not a current wire command")
-        }
-        "AddInput" => {
-            vmix_allowed(parameters, ["Function", "Input", "Value"].to_vec())?
-            let value = vmix_trim(vmix_required(parameters, "Value")?)
-            let lower = vmix_ascii_lower(value)
-            let network = std.text.starts_with(lower, "rtmp://") || std.text.starts_with(lower, "rtmps://")
-                || std.text.starts_with(lower, "srt://") || std.text.starts_with(lower, "http://")
-                || std.text.starts_with(lower, "https://") || std.text.starts_with(lower, "omt://")
-            if !network {
-                return vmix_unsupported("AddInput", "only network stream URLs are represented")
-            }
-            let name: Option<str> = match vmix_optional(parameters, "Input") {
-                .Some(value) if value.len() > 0 => .Some(value),
-                _ => .None,
-            }
-            vmix_compat(VmixIntent.AddNetworkStream { url: value, name })
-        }
-        "SetStinger1" | "SetStinger2" | "SetStinger3" | "SetStinger4" => {
-            vmix_allowed(parameters, ["Function", "Input"].to_vec())?
-            let slot_text = function[10..11]
-            let slot = std.text.byte(slot_text, 0) - '0'
-            if slot < 1u8 || slot > 4u8 {
-                fail VmixParseError.InvalidParameter {
-                    parameter: "Function",
-                    reason: "a stinger slot is 1 through 4",
-                }
-            }
-            let input = state.resolve_input(vmix_required(parameters, "Input")?)?
-            let _ = (slot, input)
-            vmix_unsupported(function, "stinger slots are not a current wire command")
-        }
-        "AudioBusOn" | "AudioBusON" | "AudioBusOff" | "AudioBusOFF" => {
-            vmix_allowed(parameters, ["Function", "Input", "Value"].to_vec())?
-            let input = state.resolve_input(vmix_required(parameters, "Input")?)?
-            let _ = input
-            let value = vmix_ascii_lower(vmix_required(parameters, "Value")?)
-            let valid_bus = value == "m" || value == "master"
-                || (value.len() == 1 && std.text.byte(value, 0) >= 'a' && std.text.byte(value, 0) <= 'g')
-            if !valid_bus {
-                fail VmixParseError.InvalidParameter {
-                    parameter: "Value",
-                    reason: "an audio bus is M or A through G",
-                }
-            }
-            vmix_unsupported(function, "audio bus routing is not a current wire command")
-        }
-        "SetOutput" | "SetOutput2" | "SetOutput3" | "SetOutput4" => {
-            vmix_allowed(parameters, ["Function", "Input"].to_vec())?
-            let input: Option<freemix.protocol.WireInputId> = match vmix_optional(parameters, "Input") {
-                .Some(value) if value.len() > 0 => .Some(state.resolve_input(value)?),
-                _ => .None,
-            }
-            let _ = input
-            vmix_unsupported(function, "display outputs are not a current wire command")
-        }
-        "StartRecording" | "StopRecording" => {
-            vmix_allowed(parameters, ["Function"].to_vec())?
-            vmix_compat(VmixIntent.SetRecording { enabled: function == "StartRecording" })
-        }
-        "StartStreaming" | "StopStreaming" => {
-            vmix_allowed(parameters, ["Function", "Value"].to_vec())?
-            let stream: Option<u16> = match vmix_optional(parameters, "Value") {
-                .Some(value) => if value.len() == 0 { .None } else { .Some(vmix_parse_u16(value, "Value")?) },
-                .None => .None,
-            }
-            vmix_compat(VmixIntent.SetStreaming { enabled: function == "StartStreaming", stream })
-        }
-        _ => {
-            if vmix_overlay_channel_with_suffix(function, "In") is .Some(channel) {
-                vmix_allowed(parameters, ["Function", "Input", "Mix"].to_vec())?
-                if !vmix_is_main_mix(parameters) {
-                    return vmix_unsupported(function, "only the main mix (0) is represented")
-                }
-                let input = state.resolve_input(vmix_required(parameters, "Input")?)?
-                return vmix_protocol(freemix.protocol.CommandPayload.SetOverlay {
-                    channel: freemix.protocol.WireOverlayChannelId { number: channel },
-                    source: .Some(input),
-                    active: true,
-                    duration_frames: 1,
-                })
-            }
-            let off_channel = match vmix_overlay_channel_with_suffix(function, "Off") {
-                .Some(channel) => Option<u8>.Some(channel),
-                .None => vmix_overlay_channel_with_suffix(function, "Out"),
-            }
-            if off_channel is .Some(channel) {
-                vmix_allowed(parameters, ["Function", "Mix"].to_vec())?
-                if !vmix_is_main_mix(parameters) {
-                    return vmix_unsupported(function, "only the main mix (0) is represented")
-                }
-                return vmix_protocol(freemix.protocol.CommandPayload.SetOverlay {
-                    channel: freemix.protocol.WireOverlayChannelId { number: channel },
-                    source: .None,
-                    active: false,
-                    duration_frames: 1,
-                })
-            }
-            if vmix_overlay_channel_with_suffix(function, "Last") is .Some(channel) {
-                vmix_allowed(parameters, ["Function", "Mix"].to_vec())?
-                if !vmix_is_main_mix(parameters) {
-                    return vmix_unsupported(function, "only the main mix (0) is represented")
-                }
-                return vmix_compat(VmixIntent.RestoreOverlay { channel })
-            }
-            if vmix_overlay_channel(function) is .Some(channel) {
-                vmix_allowed(parameters, ["Function", "Input", "Mix"].to_vec())?
-                if !vmix_is_main_mix(parameters) {
-                    return vmix_unsupported(function, "only the main mix (0) is represented")
-                }
-                let input = state.resolve_input(vmix_required(parameters, "Input")?)?
-                return vmix_compat(VmixIntent.ToggleOverlay { channel, input })
-            }
-            if vmix_known_unsupported(function) {
-                vmix_unsupported(function, "the function has no semantics in the current compatibility core")
-            } else {
-                fail VmixParseError.UnknownFunction { function: function.clone() }
-            }
-        }
+/// Looks a function up. Parameters it does not take are ignored, as in vMix.
+fn vmix_translate(function: str, parameters: Vec<VmixParameter>) -> VmixTranslation fails { VmixParseError } {
+    let .Some(row) = vmix_function(function) else { fail VmixParseError.UnknownFunction { function: function.clone() } }
+    match row.support {
+        .Mapped(op) => .Call(VmixCall { function: function.clone(), op, parameters: parameters.clone() }),
+        .NotMapped(gap) => .Unsupported(VmixUnsupportedReport { function: function.clone(), reason: gap.reason() }),
+        .NoEquivalent(why) => .Unsupported(VmixUnsupportedReport { function: function.clone(), reason: why.reason() }),
     }
 }

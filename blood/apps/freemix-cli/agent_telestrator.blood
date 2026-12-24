@@ -1,0 +1,167 @@
+namespace freemix_cli_main
+
+// The telestrator for agents (GX-007). An agent draws on the board that was
+// approved when the daemon was launched, beside the people who draw there, and
+// undoes only its own marks. Live orders carry the run and are never saved;
+// routing, buttons and the pointer's time are ordinary project commands.
+
+priv fn agent_draw_specs(mut out: Vec<AgentSpec>) {
+    let input = agent_param("input", .Id, "Input ID from telestrator.list.")
+    let run = agent_param("run", .Id, "run from telestrator.list. Changes when the daemon restarts.")
+    let grid = freemix.protocol.DRAW_GRID.to_i64()
+    let x = agent_param("x", .Int { low: 0, high: grid }, "0 at the left of the picture, ${grid} at the right.")
+    let y = agent_param("y", .Int { low: 0, high: grid }, "0 at the top of the picture, ${grid} at the bottom.")
+    let color = agent_param("color", .Int { low: 0, high: 0xffffff }, "0xRRGGBB as a number.")
+    let live = "The drawing is live and may be on air. "
+    out.push(agent_spec("telestrator.list", "Drawing inputs: run, state, whether marks are shown, size, buttons, and to operators whose marks there are. Never what was written.", .Viewer, "inspect", false))
+    let rows: Vec<(str, str, freemix.protocol.Role, Vec<AgentParam>)> = [
+        ("draw", "Draws one whole mark.", freemix.protocol.Role.Graphics, [
+            agent_param("tool", .Choice(["pen", "highlighter", "eraser", "line", "arrow", "rectangle", "ellipse"]), "An eraser removes only parts of your own marks."),
+            color.clone(), agent_param("width", .Int { low: 1, high: freemix.protocol.MAX_DRAW_WIDTH.to_i64() }, "Thousandths of the picture's shorter side. A usual pen is 8."),
+            agent_param("points", .Array { limit: freemix.protocol.MAX_DRAW_POINTS * 2 }, "x and y in turn, each from 0 to ${grid}. A line, arrow, rectangle or ellipse has exactly two places."),
+            agent_param("brief", .Flag, "The mark disappears by itself after five seconds.", true)]),
+        ("text", "Writes one line of words, centered on a place.", .Graphics, [x.clone(), y.clone(), color.clone(),
+            agent_param("size", .Int { low: freemix.protocol.MIN_DRAW_TEXT_SIZE.to_i64(), high: freemix.protocol.MAX_DRAW_TEXT_SIZE.to_i64() }, "Height of the line in thousandths of the shorter side."),
+            agent_param("text", .Text { bytes: freemix.protocol.MAX_DRAW_TEXT_BYTES }, "The words, without control characters.")]),
+        ("point", "Points at a place. The pointer fades by itself and leaves no mark.", .Graphics, [x, y, color]),
+        ("undo", "Takes back your own last change.", .Graphics, []),
+        ("redo", "Brings back what you undid last.", .Graphics, []),
+        ("clear", "Removes all of your own marks.", .Graphics, []),
+        ("clearAll", "Removes everybody's marks. It cannot be undone.", .Operator, []),
+        ("show", "Shows the marks again.", .Operator, []),
+        ("hide", "Hides the marks without removing them.", .Operator, []),
+    ]
+    for row in rows {
+        let params = [input.clone(), run.clone()].to_vec()
+        for p in row.3 { params.push(p.clone()) }
+        out.push(agent_spec("telestrator.${row.0}", "${live}${row.1}", row.2, "media", true, params))
+    }
+    let channel = agent_param("channel", .Int { low: 1, high: 8 }, "Overlay channel.")
+    let slot = agent_param("slot", .Int { low: 1, high: 10 }, "Button on the drawing page, 1 to 10.")
+    out.push(agent_spec("telestrator.onAir", "Puts the drawing over the show on an overlay channel, or takes that channel off. For a layer inside a scene use scenes.",
+        .Operator, "switch", true, [input.clone(), channel.clone(), agent_param("on", .Flag, "True puts it on air.")]))
+    out.push(agent_spec("telestrator.setRoute", "Chooses whether one output shows the overlay channel that carries the drawing, such as the stream but not the venue screen. The output must follow a mask of its own.",
+        .Graphics, "edit", true, [channel, agent_param("output", .Id, "Output ID from overlayDesk.outputs."), agent_param("included", .Flag, "True shows it there.")]))
+    out.push(agent_spec("telestrator.setButton", "Sets one button of the drawing page. A shortcut runs with the rights of whoever presses it.", .Graphics, "edit", true, [input.clone(), slot.clone(),
+        agent_param("action", .Choice(["shortcut", "clear", "toggle"]), "clear removes everybody's marks and toggle shows or hides them."),
+        agent_param("shortcut", .Id, "Shortcut ID, for action shortcut.", true), agent_param("label", .Text { bytes: 32 }, "Without it the shortcut's name is shown.", true)]))
+    out.push(agent_spec("telestrator.removeButton", "Empties one button of the drawing page.", .Graphics, "edit", true, [input.clone(), slot]))
+    out.push(agent_spec("telestrator.setPointer", "Sets how long a pointer stays after its last move.", .Graphics, "edit", true,
+        [input, agent_param("milliseconds", .Int { low: 200, high: 30_000 }, "Time until it is gone.")]))
+}
+
+/// Casts follow range validation against `agent_draw_specs`.
+priv fn agent_draw_order(method: str, args: std.json.Value) -> freemix.protocol.DrawOrder fails { AgentError } {
+    match method {
+        "draw" => {
+            let points: Vec<u32> = []
+            for i in 0..agent_replay_rows(args, "points", freemix.protocol.MAX_DRAW_POINTS * 2)? {
+                let .Some(at) = agent_replay_row(args, "points", i)?.as_i64() else { fail agent_bad("points") }
+                if at < 0 || at > freemix.protocol.DRAW_GRID.to_i64() { fail agent_bad("points") }
+                points.push(at.to_u32())
+            }
+            .Mark { tool: freemix.protocol.DrawTool.from_token(agent_text(args, "tool")?) ?? fail agent_bad("tool"), color: agent_small(args, "color")?,
+                width: agent_int(args, "width")?.to_u16(), brief: agent_optional_flag(args, "brief")?, points, pressure: [] }
+        }
+        "text" => .Text { text: agent_text(args, "text")?, x: agent_small(args, "x")?, y: agent_small(args, "y")?,
+            size: agent_int(args, "size")?.to_u16(), color: agent_small(args, "color")? },
+        "point" => .Point { x: agent_small(args, "x")?, y: agent_small(args, "y")?, color: agent_small(args, "color")? },
+        "undo" => .Undo,
+        "redo" => .Redo,
+        "clear" => .Clear,
+        "clearAll" => .ClearAll,
+        "show" => .Show,
+        "hide" => .Hide,
+        _ => fail agent_unsupported(),
+    }
+}
+
+/// A setting of the board, or `None` for a live order.
+priv fn agent_draw_setting(method: str, args: std.json.Value) -> Option<freemix.protocol.DrawDeskOperation> fails { AgentError } {
+    match method {
+        "setButton" => {
+            let word = agent_text(args, "action")?
+            let named = agent_has(args, "shortcut")
+            if named != (word == "shortcut") { fail agent_bad("shortcut") }
+            let action: freemix.protocol.DrawAction = match word {
+                "shortcut" => .Shortcut { shortcut: agent_id(args, "shortcut")? }, "clear" => .Clear, "toggle" => .Toggle, _ => fail agent_bad("action"),
+            }
+            .Some(.SetButton { slot: agent_int(args, "slot")?.to_u8(), label: if agent_has(args, "label") { agent_text(args, "label")? } else { "" }, action })
+        }
+        "removeButton" => .Some(.RemoveButton { slot: agent_int(args, "slot")?.to_u8() }),
+        "setPointer" => .Some(.SetLaser { laser_ms: agent_small(args, "milliseconds")? }),
+        _ => .None,
+    }
+}
+
+priv fn agent_draw_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    if path == "telestrator.list" { return .Ask(.DrawBoardsRequest(freemix.protocol.DrawBoardsRequest { request_id: id.clone() })) }
+    let method: str = path["telestrator.".len()..].clone()
+    if method == "setRoute" {
+        return .Change(.OverlayDesk { operation: freemix.protocol.OverlayDeskCommand { channel: au_channel(args)?,
+            operation: .Output { output: freemix.protocol.WireOutputId { value: agent_id(args, "output")? }, included: agent_bool(args, "included")? } } })
+    }
+    let input = freemix.protocol.WireInputId { value: agent_id(args, "input")? }
+    if method == "onAir" {
+        let on = agent_bool(args, "on")?
+        return .Change(.SetOverlay { channel: au_channel(args)?, source: if on { .Some(input) } else { .None }, active: on, duration_frames: 1 })
+    }
+    if agent_draw_setting(method, args)? is .Some(operation) {
+        let command = freemix.protocol.DrawDeskCommand { input, operation: operation.clone() }
+        command.validate() catch { _ => fail agent_bad(if operation is .SetButton { .. } { "label" } else { "order" }) }
+        return .Change(.DrawDesk { operation: command })
+    }
+    let order = agent_draw_order(method, args)?
+    order.validate() catch { _ => fail agent_bad(if order is .Text { .. } { "text" } else if order is .Mark { .. } { "points" } else { "order" }) }
+    let key = freemix.persistence.sha256_text(agent_text(args, "retryKey")?)
+    .Page(.Draw(freemix.protocol.DrawOrderRequest {
+        // The ID comes back in the result, so it must not depend on the text.
+        request_id: "agent-${freemix.persistence.sha256_text("${key}:${path}")}", idempotency_key: "agent-key-${key}",
+        run: agent_id(args, "run")?, input, order,
+    }))
+}
+
+@derive(std.Json)
+priv struct AgentDrawButton { slot: u8, label: str, action: str, shortcut: Option<str>, ready: bool }
+
+@derive(std.Json)
+priv struct AgentDrawPerson { principal: str, drawing: bool, marks: u32 }
+
+@derive(std.Json)
+priv struct AgentDrawBoard {
+    input: str
+    state: str
+    shown: bool
+    width: u32
+    height: u32
+    pointer_ms: u32
+    buttons: Vec<AgentDrawButton>
+    people: Vec<AgentDrawPerson>
+}
+
+@derive(std.Json)
+priv struct AgentDrawBoards { run: str, boards: Vec<AgentDrawBoard> }
+
+priv fn agent_draw_button(b: freemix.protocol.DrawButtonRow) -> AgentDrawButton {
+    let shortcut: Option<str> = if b.action is .Shortcut { shortcut } { .Some("${shortcut}") } else { .None }
+    let action = match b.action { .Shortcut { .. } => "shortcut", .Clear => "clear", .Toggle => "toggle" }
+    AgentDrawButton { slot: b.slot, label: b.label.clone(), action, shortcut, ready: b.ready }
+}
+
+priv fn agent_draw_reply(id: str, server: freemix.protocol.ServerIdentity, msg: freemix.protocol.ServerMessage)
+    -> Option<AgentReply> fails { AgentError } {
+    let .DrawBoards(status) = msg else { return .None }
+    if status.request_id != id { return .None }
+    if status.server != server { fail agent_foreign() }
+    let rows: Vec<AgentDrawBoard> = []
+    for b in status.boards {
+        let buttons: Vec<AgentDrawButton> = []
+        for button in b.buttons { buttons.push(agent_draw_button(button)) }
+        let people: Vec<AgentDrawPerson> = []
+        for p in b.people { people.push(AgentDrawPerson { principal: "${p.principal}", drawing: p.drawing, marks: p.marks }) }
+        rows.push(AgentDrawBoard {
+            input: "${b.input.value}", state: b.state.token(), shown: b.shown, width: b.width, height: b.height, pointer_ms: b.laser_ms, buttons, people,
+        })
+    }
+    .Some(AgentReply { revision: status.revision, data: agent_value(AgentDrawBoards { run: "${status.run}", boards: rows })? })
+}

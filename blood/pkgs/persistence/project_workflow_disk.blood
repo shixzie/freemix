@@ -105,7 +105,7 @@ priv fn folder_id(path: str) -> std.sys.FileId needs { std.sys.Fs } fails { Work
 }
 
 priv fn lock_bundle(root: str, id: std.sys.FileId) -> HeldBundle needs { std.sys.Fs } fails { WorkflowFault } {
-    let lock = lock_project_writer(root) catch {
+    let lock = lock_project_writer(root, false) catch {
         PersistenceError.Io { detail, .. } if detail == "another writer holds this project" => fail WorkflowFault.Busy,
         error => fail WorkflowFault.Project { error },
     }
@@ -260,8 +260,7 @@ priv layer BundleCopier.Disk(source: str, source_id: std.sys.FileId, target: str
             std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(join_path(target, folder))) catch { _ => fail WorkflowFault.Storage }
         }
         if (try folder_id(target)) != .Ok(target_id) { fail WorkflowFault.Changed }
-        if (try std.sys.Fs.exists(manifest_path(target))) != .Ok(false) { fail WorkflowFault.Changed }
-        save_project_bundle(target, project) catch { error => fail WorkflowFault.Project { error } }
+        create_manifest(target, project)?
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path_parent(target))) catch { _ => fail WorkflowFault.Storage }
     }
 
@@ -278,6 +277,16 @@ priv layer BundleCopier.Disk(source: str, source_id: std.sys.FileId, target: str
             },
         }
     }
+}
+
+/// Never replaces a manifest that somebody else put there.
+priv fn create_manifest(root: str, project: freemix.model.Project) needs { std.sys.Fs } fails { WorkflowFault } {
+    let created = try {
+        let bytes = std.bytes.of_str(encode_project_at(project, 0, .None)?)
+        if bytes.len() > MAX_MANIFEST_BYTES { fail PersistenceError.ManifestTooLarge { bytes: bytes.len(), maximum: MAX_MANIFEST_BYTES } }
+        publish_new(manifest_path(root), bytes, 0o600)?
+    } catch { error => fail WorkflowFault.Project { error } }
+    if !created { fail WorkflowFault.Changed }
 }
 
 priv fn made_folders(seen: CopySeen) -> Vec<str> {

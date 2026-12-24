@@ -180,7 +180,13 @@ priv fn chat_message(mut chat: SocialChat, line: IrcLine, now: Timestamp) -> Opt
     let at = std.num.parse_u64(line.tag("tmi-sent-ts")) ?? now.ms
     let name = line.tag("display-name")
     if name.is_empty() { name = nick.clone() }
-    social_message(if chat.twitch { "twitch" } else { "irc" }, chat.account, id, author, name, "@${nick}", body, std.num.min(at, now.ms))
+    let pictures = SocialPictures {}
+    if chat.twitch {
+        if social_digits(author) { pictures.avatar = .Some(.TwitchUser(author.clone())) }
+        for url in twitch_emotes(line.tag("emotes")) { pictures.add_photo(.Some(url.clone())) }
+    }
+    social_message(if chat.twitch { "twitch" } else { "irc" }, chat.account, id, author, name, "@${nick}", body, std.num.min(at, now.ms),
+        pictures)
 }
 
 priv fn chat_line(mut chat: SocialChat, line: IrcLine, mut step: ChatStep, now: Timestamp) {

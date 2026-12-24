@@ -1,0 +1,233 @@
+namespace freemix.engine
+
+priv fn gte_call(input: u64, call: u64, generation: u64 = 0) -> InputTriggerCall { InputTriggerCall { input: tee_in(input), generation, call } }
+
+priv fn gte_level(input: u64, millidb: i64) -> InputTriggerLevel { InputTriggerLevel { input: tee_in(input), generation: 0, level_millidb: millidb } }
+
+priv fn gte_watch(show: ShowState, rules: Vec<freemix.model.InputTriggerRule>) -> InputTriggerWatch {
+    match InputTriggerWatch.launch(freemix.model.InputTriggerConfig { rules: rules.clone() }, show) {
+        .Ok(watch) => move watch,
+        .Err(_) => { assert false; InputTriggerWatch.off() },
+    }
+}
+
+priv fn gte_hits(mut watch: InputTriggerWatch) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for signal in watch.drain() { if signal is .Hit { rule, .. } { out.push(rule) } }
+    out
+}
+
+/// Runs a command and returns the rules it matched.
+priv fn gte_do(mut watch: InputTriggerWatch, mut show: ShowState, command: EngineCommand) -> Vec<u64> {
+    let out = ok(show, command)
+    show = out.show.clone()
+    watch.observe(show, out.events, show.current_frame)
+    gte_hits(mut watch)
+}
+
+test "guest triggers: a call reports each edge once, and only for its own guest and opening" {
+    let show = ShowState.demo()
+    show.shortcuts = tee_show().shortcuts.clone()
+    let watch = gte_watch(show, [tee_rule(1, 2, .CallConnected), tee_rule(2, 2, .CallDisconnected), tee_rule(3, 3, .CallConnected)])
+    // What is already so when the host first looks does not fire.
+    watch.observe_calls(show, [gte_call(2, 7)], 1)
+    assert gte_hits(mut watch).is_empty()
+    for frame in 2..5u64 { watch.observe_calls(show, [gte_call(2, 7)], frame) }
+    assert gte_hits(mut watch).is_empty()
+    // Another guest on the same input ends one call and starts the next.
+    watch.observe_calls(show, [gte_call(2, 8)], 5)
+    assert gte_hits(mut watch) == [2, 1]
+    watch.observe_calls(show, [], 6)
+    watch.observe_calls(show, [], 7)
+    assert gte_hits(mut watch) == [2]
+    watch.observe_calls(show, [gte_call(3, 8)], 8)
+    assert gte_hits(mut watch) == [3]
+    // The report is about an input that was replaced meanwhile.
+    watch.observe_calls(show, [gte_call(3, 8), gte_call(2, 9, 4)], 9)
+    assert gte_hits(mut watch).is_empty()
+    let closed = show.clone()
+    closed.inputs[1].lifecycle.closed = true
+    watch.observe_calls(closed, [gte_call(2, 9)], 10)
+    assert gte_hits(mut watch).is_empty()
+    // Only an input that can carry a guest takes such a rule.
+    show.inputs[1].source = .Media { asset_uri: "asset://a.mov" }
+    assert input_trigger_issue(show, tee_rule(1, 2, .CallConnected)) == .Some(.WrongInput { rule: 1 })
+}
+
+test "guest triggers: a rule that is armed during a call or a speech does not fire for it" {
+    let show = tee_show()
+    let watch = InputTriggerWatch.off()
+    for i in 0..30u64 {
+        let calls: Vec<InputTriggerCall> = if i == 0 { [] } else { [gte_call(2, 7)] }
+        watch.observe_calls(show, calls.view_of(), i)
+        watch.observe_levels(show, [gte_level(2, -20_000)], i, i * 40)
+    }
+    assert watch.speaker() == .Some(tee_in(2))
+    watch.replace_rules([tee_rule(1, 2, .CallConnected), tee_rule(2, 2, .SpeakerStarted), tee_rule(3, 2, .SpeakerStopped), tee_rule(4, 2, .CallDisconnected)], show)
+    watch.observe_calls(show, [gte_call(2, 7)], 30)
+    watch.observe_levels(show, [gte_level(2, -20_000)], 30, 1_200)
+    assert gte_hits(mut watch).is_empty()
+    // The guest hangs up: the role ends at once, without the release time.
+    watch.observe_calls(show, [], 31)
+    watch.replace_rules([tee_rule(3, 2, .SpeakerStopped), tee_rule(4, 2, .CallDisconnected)], show)
+    watch.observe_levels(show, [], 31, 1_240)
+    assert gte_hits(mut watch) == [4, 3] && watch.speaker().is_none()
+}
+
+/// Advances in steps of 20 ms with these levels of inputs 1 and 2, and returns
+/// who had the role after each step.
+priv fn gte_talk(mut state: SpeakerState, mut now: u64, one: i64, two: i64, ms: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..ms / 20 {
+        now += 20
+        let _ = state.advance([gte_level(1, one), gte_level(2, two)], now)
+        out.push(if state.current is .Some(seat) { seat.input.value } else { 0 })
+    }
+    out
+}
+
+test "guest triggers: the active speaker needs an attack, a lead, a hold and a release" {
+    let state = SpeakerState {}
+    let now: u64 = 10_000
+    // Too quiet, then too short.
+    assert !gte_talk(mut state, mut now, SPEAKER_OPEN_MILLIDB - 1, -120_000, 2_000).contains(1)
+    assert !gte_talk(mut state, mut now, -20_000, -120_000, 200).contains(1)
+    assert !gte_talk(mut state, mut now, -120_000, -120_000, 40).contains(1)
+    assert !gte_talk(mut state, mut now, -20_000, -120_000, 200).contains(1)
+    assert gte_talk(mut state, mut now, -20_000, -120_000, 20) == [1]
+    // Louder, but not clearly; then clearly, but within the hold.
+    assert !gte_talk(mut state, mut now, -20_000, -14_001, 2_000).contains(2)
+    assert !gte_talk(mut state, mut now, -20_000, -14_000, 200).contains(2)
+    assert gte_talk(mut state, mut now, -20_000, -14_000, 20) == [2]
+    let early = gte_talk(mut state, mut now, 0, -14_000, 1_000)
+    assert !early[0..early.len() - 1].to_vec().contains(1) && early[early.len() - 1] == 1
+    // Between the two thresholds the role stays, below the lower one it ends.
+    assert !gte_talk(mut state, mut now, SPEAKER_KEEP_MILLIDB, -120_000, 5_000).contains(0)
+    assert !gte_talk(mut state, mut now, SPEAKER_KEEP_MILLIDB - 1, -120_000, SPEAKER_RELEASE_MS).contains(0)
+    // A word in between starts the release over.
+    assert !gte_talk(mut state, mut now, -20_000, -120_000, 20).contains(0)
+    assert !gte_talk(mut state, mut now, -90_000, -120_000, SPEAKER_RELEASE_MS).contains(0)
+    assert gte_talk(mut state, mut now, -90_000, -120_000, 20) == [0]
+}
+
+test "guest triggers: no levels make the active speaker chatter" (seed: u64, mut t: std.Tape) {
+    let state = SpeakerState {}
+    let now: u64 = 5_000
+    let last: Option<u64> = .None
+    for _ in 0..300 {
+        now += t.uint_span(1, 60)
+        let rows: Vec<InputTriggerLevel> = []
+        for input in 1..=4u64 { rows.push(gte_level(input, 0 - t.uint_span(0, 60_000).to_i64())) }
+        let before = state.current
+        let change = state.advance(rows.view_of(), now)
+        assert (state.current != before) == (change.stopped.is_some() || change.started.is_some())
+        assert change.stopped.is_none() || change.stopped == before
+        if change.started.is_some() {
+            if last is .Some(at) { assert now - at >= SPEAKER_HOLD_MS }
+            last = .Some(now)
+        } else if change.stopped.is_some() && last is .Some(at) { assert now - at >= SPEAKER_HOLD_MS }
+    }
+}
+
+test "guest triggers: only people compete for the role, and a muted one is silent" {
+    let show = tee_show()
+    let watch = gte_watch(show, [tee_rule(1, 2, .SpeakerStarted), tee_rule(2, 2, .SpeakerStopped)])
+    // Input 3 is loud music. It is neither a guest nor a microphone.
+    for i in 1..=20u64 { watch.observe_levels(show, [gte_level(2, -30_000), gte_level(3, 0)], i, i * 40) }
+    assert gte_hits(mut watch) == [1] && watch.speaker() == .Some(tee_in(2))
+    show.mic_automix = .Some(freemix.model.MicAutomix { groups: [freemix.model.MicAutomixGroup { number: 1,
+        members: [freemix.model.MicAutomixMember { input: tee_in(3) }] }] })
+    for i in 21..=60u64 { watch.observe_levels(show, [gte_level(2, -30_000), gte_level(3, 0)], i, i * 40) }
+    assert gte_hits(mut watch) == [2] && watch.speaker() == .Some(tee_in(3))
+    show.inputs[2].strip.muted = true
+    for i in 61..=100u64 { watch.observe_levels(show, [gte_level(2, -30_000), gte_level(3, 0)], i, i * 40) }
+    assert gte_hits(mut watch) == [1]
+}
+
+test "guest triggers: an input enters and leaves mixes and outputs, however they are nested" {
+    let show = tee_show()
+    show.outputs = [ShowOutput { id: freemix.switcher.output(1) }]
+    show = ok(show, .SetSecondaryMix { number: 2, config: .Some(bank_pair()) }).show
+    show = ok(show, .SetLogicalOutput { slot: 1, config: freemix.switcher.LogicalOutputConfig {
+        output: freemix.switcher.output(1), source: .Program, overlays: .All, audio: .Master } }).show
+    let on: freemix.model.InputTriggerPlace = .Output { output: 1 }
+    let stage: freemix.model.InputTriggerPlace = .Mix { mix: 2 }
+    // Program shows 1, mix 2 shows 2 and has 3 next.
+    let watch = gte_watch(show, [tee_rule(1, 2, .Entered { place: on }), tee_rule(2, 2, .Left { place: on }),
+        tee_rule(3, 3, .Entered { place: stage }), tee_rule(4, 2, .Left { place: stage }), tee_rule(5, 2, .Entered { place: .Program }),
+        tee_rule(6, 2, .Entered { place: stage })])
+    assert gte_do(mut watch, mut show, .Cut) == [1, 5]
+    assert gte_do(mut watch, mut show, .SecondaryMix { number: 2, action: .Cut }) == [3, 4]
+    // The output turns to another bus: 2 leaves it and stays in Program.
+    assert gte_do(mut watch, mut show, .SetLogicalOutputSource { slot: 1, source: .Mix(2) }) == [2]
+    assert gte_do(mut watch, mut show, .SetLogicalOutputSource { slot: 1, source: .MultiView([.Mix(2), .Program]) }) == [1]
+    // Out and in again within one commit is no visit.
+    assert gte_do(mut watch, mut show, .SetLogicalOutputSource { slot: 1, source: .Input(tee_in(2)) }).is_empty()
+    assert !input_in_trigger_place(show, tee_in(2), .Mix { mix: 9 }) && !input_in_trigger_place(show, tee_in(2), .Output { output: 3 })
+}
+
+test "guest triggers: a rule for one place sees nothing elsewhere and ends when its input leaves" {
+    let show = tee_show()
+    let gated = tee_rule(1, 2, .CallConnected)
+    gated.while_in = .Some(.Program)
+    let watch = gte_watch(show, [gated.clone()])
+    watch.observe_calls(show, [], 1)
+    watch.observe_calls(show, [gte_call(2, 7)], 2)
+    assert watch.drain().is_empty()
+    let air = ok(show, .Cut)
+    watch.observe(air.show, air.events, 3)
+    watch.observe_calls(air.show, [gte_call(2, 8)], 3)
+    assert gte_hits(mut watch) == [1]
+    let away = ok(air.show, .Cut)
+    watch.observe(away.show, away.events, 4)
+    assert watch.drain() == [InputTriggerSignal.Ended { rule: 1 }].to_vec()
+    // Armed while the input is there: leaving counts from that picture.
+    let late = InputTriggerWatch.off()
+    late.replace_rules([gated], air.show)
+    late.observe(away.show, away.events, 5)
+    assert late.drain() == [InputTriggerSignal.Ended { rule: 1 }].to_vec()
+}
+
+test "guest triggers: a duplicated input owns its rules, through undo, redo, new order and removal" {
+    let show = tee_show()
+    show.shortcuts[0].action = .Actions { actions: [.Take { input: .Selected }] }
+    let first = tee_rule(1, 2, .CallConnected)
+    let second = tee_rule(2, 2, .SpeakerStarted, 2)
+    second.while_in = .Some(.Output { output: 1 })
+    show = ok(show, at_set(2, [first.clone(), second.clone()])).show
+    show = ok(show, at_set(3, [tee_rule(3, 3)])).show
+    let made = ok(show, .Catalogue { edit: .Duplicate { source: tee_in(2), input: tee_in(5), name: .None } }).show
+    let copies: Vec<freemix.model.InputTriggerRule> = [
+        freemix.model.InputTriggerRule { id: 4, input: tee_in(5), ..first.clone() },
+        freemix.model.InputTriggerRule { id: 5, input: tee_in(5), ..second.clone() },
+    ]
+    assert freemix.model.input_triggers_of(made.input_triggers, tee_in(5)) == copies
+    assert freemix.model.input_triggers_of(made.input_triggers, tee_in(2)) == [first, second].to_vec()
+    let back = ld_undo(made)
+    assert back.input_triggers == show.input_triggers
+    assert ld_redo(back).input_triggers == made.input_triggers
+    // A new place in the list changes neither the owner nor the target.
+    let order = made.inputs.map { row => row.id }
+    order.reverse()
+    let moved = ok(made, .ReorderInputs { inputs: order }).show
+    assert moved.input_triggers == made.input_triggers
+    let watch = gte_watch(moved, moved.input_triggers)
+    watch.observe_calls(moved, [], 1)
+    watch.observe_calls(moved, [gte_call(5, 7, moved.inputs[moved.input_index(tee_in(5)) ?? 0].generation)], 2)
+    let seen = watch.drain()
+    assert seen.len() == 1 && seen[0] is .Hit { rule: 4, input, .. } && input == tee_in(5)
+    // The source may go; the copy keeps its own.
+    let unused = ok(moved, .SelectPreview { input: tee_in(3) }).show
+    let alone = ok(unused, .Catalogue { edit: .Remove { inputs: [tee_in(2)] } }).show
+    assert freemix.model.input_triggers_of(alone.input_triggers, tee_in(5)) == copies && alone.input_triggers.len() == 3
+}
+
+test "guest triggers: a project without room for the copied rules refuses the copy whole" {
+    let show = tee_show()
+    let rules: Vec<freemix.model.InputTriggerRule> = []
+    for id in 1..=33u64 { rules.push(tee_rule(id, 2)) }
+    show = ok(show, at_set(2, rules)).show
+    assert ld_issue(show, .Catalogue { edit: .Duplicate { source: tee_in(2), input: tee_in(5), name: .None } }) == "resource_exhausted rules too_many"
+    let free = ok(show, at_set(2, rules[0..32].to_vec())).show
+    assert ok(free, .Catalogue { edit: .Duplicate { source: tee_in(2), input: tee_in(5), name: .None } }).show.input_triggers.len() == 64
+}

@@ -1,0 +1,605 @@
+namespace freemix.control
+
+// What the authority keeps under a retry key. A command that the engine
+// refuses changed nothing, so the same key must still work for the corrected
+// command. An accepted one keeps its key, and so does an action whose outcome
+// is unknown. Commands go in as from the daemon: scoped, then answered.
+
+priv bundle RkHost = { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory }
+
+/// `Base`: input 1 is a list on air, scenes 5 "Main" and 6 "Side" are shown by
+/// nothing, one cue list and one shortcut. `Outputs`: output 1 exists.
+@derive(Copy, Eq, Show)
+priv enum RkShow { Base, Layers, Title, Plugins, Keys, Outputs, Media }
+
+/// `bad` is refused for `issue`, and `good` corrects it. With `padlock` the
+/// project is locked for `bad` only.
+priv struct RkCase {
+    name: str
+    bad: freemix.protocol.CommandPayload
+    good: freemix.protocol.CommandPayload
+    issue: str
+    padlock: bool = false
+}
+
+priv fn rk_core(kind: RkShow, root: str) -> ControlCore needs { std.test.Asserts, freemix.persistence.ProjectPersistence }
+    fails { freemix.model.ModelError, freemix.engine.EngineLoadError, freemix.ingress.AuthorityError } {
+    let config = ControlConfig.demo().with_server(pc_server())
+    match kind {
+        .Base => {
+            let project = aat_project()?
+            project.scenes.push(freemix.model.Scene { id: freemix.types.SceneId { value: 6 }, name: "Side" })
+            ControlCore.from_project(config, project)?
+        },
+        .Layers => desk_core(sw_show())?,
+        .Title => desk_core(tk_show())?,
+        .Plugins => ControlCore.from_project(config, pluga_project()?)?,
+        .Keys => aia_core(root)?,
+        .Outputs => {
+            let project = pc_new_project()?
+            project.scenes = [freemix.model.Scene {}]
+            project.outputs = [freemix.model.Output {}]
+            ControlCore.from_project(config, project)?
+        },
+        .Media => ControlCore.from_project(config, media_project()?)?,
+    }
+}
+
+priv fn rk_send(mut core: ControlCore, id: str, payload: freemix.protocol.CommandPayload) -> freemix.protocol.CommandResult
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
+    let cmd = pc_cmd(id, "key", payload)
+    cmd.expected_revision = .Some(core.revision())
+    recovery_submit(mut core, pc_caller(.Admin), cmd)?
+}
+
+priv fn rk_kept(core: ControlCore, payload: freemix.protocol.CommandPayload) -> Option<freemix.protocol.CommandResult>
+    needs { freemix.auth.AuthGate } {
+    let cmd = pc_cmd("read", "key", payload)
+    cmd.expected_revision = .Some(core.revision())
+    read_peer_receipt(core, pc_caller(.Admin), cmd)
+}
+
+/// What went wrong with one case, or "".
+priv fn rk_fault(mut core: ControlCore, c: RkCase) -> str
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
+    if c.padlock { core.engine.runtime_update { mut s => s.project_locked = true } }
+    let show = core.show()
+    let at = core.revision()
+    let batches = core.batches.len()
+    let first = rk_send(mut core, "one", c.bad)?
+    if !(first is .Rejected { .. }) { return "was accepted" }
+    if !sc_issue(first).contains(c.issue) || c.issue.is_empty() { return "another refusal: ${sc_issue(first)}" }
+    if core.show() != show || core.revision() != at || core.batches.len() != batches { return "the refusal changed the show" }
+    if rk_kept(core, c.bad).is_some() { return "the refusal was kept" }
+    if c.padlock { core.engine.runtime_update { mut s => s.project_locked = false } }
+    let open = core.show()
+    let second = rk_send(mut core, "two", c.good)?
+    if !(second is .Accepted { id: "two", .. }) || pc_accepted_revision(second) != at + 1 { return "not corrected: ${sc_issue(second)}" }
+    let made = core.show()
+    if made == open || core.batches.len() != batches + 1 { return "the correction did nothing" }
+    // From here the key is used up: the first receipt, or a conflict.
+    let again = rk_send(mut core, "three", c.good)?
+    if !(again is .Accepted { id: "three", .. }) || pc_accepted_revision(again) != at + 1 { return "the repeat got: ${sc_issue(again)}" }
+    let other = rk_send(mut core, "four", .RemoveInput { input: pc_id(98) })?
+    if !(other is .Rejected { code: "conflict", retryable: false, reason: .Some(.Conflict), .. }) { return "the reuse got: ${sc_issue(other)}" }
+    if core.show() != made || core.revision() != at + 1 || core.batches.len() != batches + 1 { return "it ran twice" }
+    ""
+}
+
+/// Every case with a show of its own. The faults are printed with their case.
+priv fn rk_family(family: str, kind: RkShow, cases: Vec<RkCase>) -> bool
+    needs { std.test.Asserts, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate }
+    fails { freemix.model.ModelError, freemix.engine.EngineLoadError, freemix.ingress.AuthorityError } {
+    let clean = !cases.is_empty()
+    for i in 0..cases.len() {
+        let core = rk_core(kind, "retry-${i}.freemix")?
+        let fault = rk_fault(mut core, cases[i])?
+        if !fault.is_empty() {
+            clean = false
+            let _ = dbg("${family} / ${cases[i].name}: ${fault}")
+        }
+    }
+    clean
+}
+
+priv fn rk_case(name: str, bad: freemix.protocol.CommandPayload, good: freemix.protocol.CommandPayload, issue: str) -> RkCase {
+    RkCase { name: name.clone(), bad: bad.clone(), good: good.clone(), issue: issue.clone() }
+}
+
+/// The same command while the project is locked, and after.
+priv fn rk_padlock(payload: freemix.protocol.CommandPayload, issue: str = "project_locked") -> RkCase {
+    RkCase { name: "padlock", bad: payload.clone(), good: payload.clone(), issue: issue.clone(), padlock: true }
+}
+
+priv fn rk_input(operation: freemix.protocol.InputCommand) -> freemix.protocol.CommandPayload { .Inputs { operation: operation.clone() } }
+
+priv fn rk_scene_rename(scene: u64, name: str) -> freemix.protocol.CommandPayload {
+    freemix.protocol.CommandPayload.SceneLifecycle { request: .Rename { scene: slc_id(scene), name: name.clone() } }
+}
+
+test "retry key: scene lifecycle" {
+    provide { RkHost } {
+        assert rk_family("scene lifecycle", .Base, [
+            rk_case("unknown scene", rk_scene_rename(9, "Studio"), rk_scene_rename(5, "Studio"), "unknown_scene"),
+            rk_case("name in use", rk_scene_rename(5, "Side"), rk_scene_rename(5, "Studio"), "name"),
+            rk_case("remove unknown", .SceneLifecycle { request: .Remove { scene: slc_id(9) } }, .SceneLifecycle { request: .Remove { scene: slc_id(6) } }, "unknown_scene"),
+            rk_case("copy unknown", .SceneLifecycle { request: .Duplicate { scene: slc_id(9) } }, .SceneLifecycle { request: .Duplicate { scene: slc_id(5) } }, "unknown_scene"),
+            rk_padlock(rk_scene_rename(5, "Studio")),
+        ])?
+    }
+}
+
+priv fn rk_layer(id: u32, source: u64) -> freemix.protocol.CommandPayload {
+    .Scene { edit: sw_edit(id, .Add { index: 0, layer: freemix.protocol.WireSceneLayer {
+        id: freemix.protocol.WireSceneLayerId { value: id }, name: "New", enabled: true, opacity: 255, z_order: 0,
+        source: .Input { input: pc_id(source) }, crop: .None, mask: .None, key: .None, effects: [],
+        geometry: freemix.protocol.WireLayerGeometry { x: 0, y: 0, width: 100, height: 100, quarter_turns: 0,
+            tilt_millidegrees: 0, anchor_x: 5_000, anchor_y: 5_000 },
+    } }) }
+}
+
+test "retry key: layer designer" {
+    provide { RkHost } {
+        assert rk_family("layer designer", .Layers, [
+            rk_case("unknown layer", .Scene { edit: sw_edit(9, .ZOrder { z_order: 3 }) }, .Scene { edit: sw_edit(1, .ZOrder { z_order: 3 }) }, "unknown_layer"),
+            rk_case("taken layer", rk_layer(1, 4), rk_layer(8, 4), "duplicate_layer"),
+            rk_case("cycle", rk_layer(8, 2), rk_layer(8, 4), "source_cycle"),
+            rk_padlock(rk_layer(8, 4)),
+        ])?
+    }
+}
+
+priv fn rk_grade(operation: freemix.protocol.GradeDeskOperation) -> freemix.protocol.CommandPayload {
+    .Grade { operation: freemix.protocol.GradeDeskCommand { operation: operation.clone() } }
+}
+
+test "retry key: grade desk" {
+    provide { RkHost } {
+        let set = rk_grade(.Set { target: .Program, values: gdc_values() })
+        assert rk_family("grade desk", .Base, [
+            rk_case("unknown input", rk_grade(.Set { target: .Input { input: 99 }, values: gdc_values() }), set, "unknown_input"),
+            rk_case("unknown grade", rk_grade(.Use { target: .Program, grade: 8 }), set, "unknown_grade"),
+            rk_padlock(set),
+        ])?
+    }
+}
+
+test "retry key: processing desk" {
+    provide { RkHost } {
+        let show = rk_core(.Base, "")?.show()
+        let good = dspc_command(show, .Polarity { inverted: true })
+        let gone = good.clone()
+        gone.input = pc_id(99)
+        let old = good.clone()
+        old.fingerprint = good.fingerprint.wrapping_add(1)
+        assert rk_family("processing desk", .Base, [
+            rk_case("unknown input", .Dsp { operation: gone }, .Dsp { operation: good.clone() }, "unknown_input"),
+            rk_case("older rack", .Dsp { operation: old }, .Dsp { operation: good.clone() }, "dsp_changed"),
+            rk_padlock(.Dsp { operation: good.clone() }),
+        ])?
+    }
+}
+
+test "retry key: input triggers" {
+    provide { RkHost } {
+        let show = rk_core(.Base, "")?.show()
+        let good = aat_edit(.Trigger, show)
+        let .TriggerEdit { operation: missing } = good.clone() else { assert false; return }
+        missing.operation = .Add { rule: tec_wire(1, 9), index: .None }
+        let .TriggerEdit { operation: gone } = good.clone() else { assert false; return }
+        gone.input = 99
+        assert rk_family("input triggers", .Base, [
+            rk_case("unknown shortcut", .TriggerEdit { operation: missing }, good, "shortcut"),
+            rk_case("unknown input", .TriggerEdit { operation: gone }, good, "input"),
+            rk_padlock(good),
+        ])?
+    }
+}
+
+priv fn rk_list(operation: freemix.protocol.ListEditOperation) -> freemix.protocol.CommandPayload { .ListEdit { operation: lc_cmd(operation) } }
+
+test "retry key: media lists" {
+    provide { RkHost } {
+        let good = rk_list(.Rename { item: 7, title: .Some("Break") })
+        assert rk_family("media lists", .Base, [
+            rk_case("unknown item", rk_list(.Rename { item: 99, title: .Some("Break") }), good, "item"),
+            rk_case("incomplete order", rk_list(.Reorder { items: [4, 7] }), rk_list(.Reorder { items: [9, 7, 4] }), "items"),
+            rk_case("select unknown", rk_list(.Select { item: 99 }), rk_list(.Select { item: 7 }), "item"),
+            rk_padlock(good),
+        ])?
+    }
+}
+
+priv fn rk_cue_rename(list: u64) -> freemix.protocol.CommandPayload {
+    freemix.protocol.CommandPayload.CueEdit { operation: .Rename { list, name: "Act 1" } }
+}
+
+priv fn rk_cue_create(list: u64) -> freemix.protocol.CommandPayload {
+    freemix.protocol.CommandPayload.CueEdit { operation: .Create { index: .None,
+        definition: freemix.protocol.CueEditList { list, name: "New", cues: [cedit_cue(1, [.Cut])] } } }
+}
+
+priv fn rk_cue_go(list: u64) -> freemix.protocol.CommandPayload {
+    freemix.protocol.CommandPayload.Cue { operation: cw_go(list) }
+}
+
+test "retry key: cue lists" {
+    provide { RkHost } {
+        assert rk_family("cue lists", .Base, [
+            rk_case("unknown list", rk_cue_rename(9), rk_cue_rename(1), "list"),
+            rk_case("taken number", rk_cue_create(1), rk_cue_create(2), "list"),
+            rk_case("go unknown", rk_cue_go(9), rk_cue_go(1), "list"),
+            rk_padlock(rk_cue_rename(1)),
+        ])?
+    }
+}
+
+priv fn rk_overlay(operation: freemix.protocol.OverlayDeskOperation) -> freemix.protocol.CommandPayload {
+    .OverlayDesk { operation: odc_command(operation) }
+}
+
+test "retry key: overlay desk" {
+    provide { RkHost } {
+        let row = rk_core(.Outputs, "")?.show().inputs[2].generation
+        let look = rk_overlay(.Appearance { position: .TopRight, border: .ThinWhite })
+        let take = rk_overlay(.Take { source: odc_source(3, row), cut: true })
+        assert rk_family("overlay desk", .Outputs, [
+            rk_case("unknown input", rk_overlay(.Take { source: odc_source(99, row), cut: true }), take, "input"),
+            rk_case("replaced input", rk_overlay(.Take { source: odc_source(3, row + 1), cut: true }), take, "input"),
+            rk_case("unknown output", rk_overlay(oic_operation(9, true)), rk_overlay(oic_operation(1, true)), "unknown_output"),
+            rk_padlock(look), rk_padlock(rk_overlay(oic_operation(1, true))),
+        ])?
+    }
+}
+
+priv fn rk_title(input: u64, name: str) -> freemix.protocol.CommandPayload {
+    .TitleDesign { operation: .Create { input: pc_id(input), name: name.clone(), preset: .LowerThird, width: 1920, height: 1080, logo: .None } }
+}
+
+test "retry key: title design" {
+    provide { RkHost } {
+        let show = rk_core(.Base, "")?.show()
+        assert rk_family("title design", .Base, [
+            rk_case("taken number", rk_title(3, "Lower"), rk_title(77, "Lower"), "duplicate_input"),
+            rk_case("name in use", rk_title(77, show.inputs[2].name), rk_title(77, "Lower"), "name"),
+            rk_case("edit unknown", .TitleDesign { operation: tdc_edit([.Rename { name: "Final" }]) }, rk_title(77, "Lower"), "input"),
+            rk_padlock(rk_title(77, "Lower")),
+        ])?
+    }
+}
+
+test "retry key: title fields" {
+    provide { RkHost } {
+        let good: freemix.protocol.CommandPayload = .Title { operation: tk_edit(0, .OffAir, 1, "Ana") }
+        assert rk_family("title fields", .Title, [
+            rk_case("unknown field", .Title { operation: tk_edit(0, .OffAir, 9, "Ana") }, good, "field"),
+            rk_case("wrong kind", .Title { operation: tk_edit(0, .OffAir, 2, "Ana") }, good, "field"),
+            rk_case("not a title", .Title { operation: .Take { input: pc_id(3), channel: 1, base_revision: 0, fields: [] } },
+                .Title { operation: .Take { input: pc_id(2), channel: 1, base_revision: 0, fields: [] } }, "input"),
+        ])?
+    }
+}
+
+priv fn rk_input_feed(id: u64, name: str) -> freemix.protocol.CommandPayload {
+    rk_input(.Create { input: pc_id(id), name: name.clone(), source: .ProgramFeed })
+}
+
+priv fn rk_input_scene(id: u64, from: u64) -> freemix.protocol.CommandPayload {
+    rk_input(.Create { input: pc_id(id), name: "Main view", source: sis_source(from) })
+}
+
+priv fn rk_input_swap(id: u64) -> freemix.protocol.CommandPayload {
+    rk_input(.Replace { input: pc_id(id), source: .PreviewFeed })
+}
+
+priv fn rk_input_copy(id: u64) -> freemix.protocol.CommandPayload {
+    rk_input(.Duplicate { source: pc_id(id), input: pc_id(9), name: .None })
+}
+
+priv fn rk_input_rename(id: u64) -> freemix.protocol.CommandPayload {
+    rk_input(.Rename { input: pc_id(id), name: "Night" })
+}
+
+test "retry key: input catalogue" {
+    provide { RkHost } {
+        let show = rk_core(.Base, "")?.show()
+        assert rk_family("input catalogue", .Base, [
+            rk_case("taken number", rk_input_feed(3, "Return"), rk_input_feed(9, "Return"), "duplicate_input"),
+            rk_case("name in use", rk_input_feed(9, show.inputs[2].name), rk_input_feed(9, "Return"), "name"),
+            rk_case("unknown scene", rk_input_scene(9, 8), rk_input_scene(9, 5), "unknown_scene"),
+            rk_case("scene, taken number", rk_input_scene(3, 5), rk_input_scene(9, 5), "duplicate_input"),
+            rk_case("replace unknown", rk_input_swap(99), rk_input_swap(3), "input"),
+            rk_case("copy unknown", rk_input_copy(99), rk_input_copy(2), "input"),
+            rk_case("rename unknown", rk_input_rename(99), rk_input_rename(3), "input"),
+            rk_case("remove on air", rk_input(.Remove { inputs: [pc_id(1)] }), rk_input(.Remove { inputs: [pc_id(4)] }), "input"),
+            rk_case("incomplete order", rk_input(.Reorder { inputs: [pc_id(2), pc_id(1)] }),
+                rk_input(.Reorder { inputs: [pc_id(2), pc_id(1), pc_id(3), pc_id(4)] }), "inputs"),
+            rk_case("older add, taken number", .AddInput { input: pc_id(3), name: "Bars two", source: .Bars },
+                .AddInput { input: pc_id(9), name: "Bars two", source: .Bars }, "duplicate_input"),
+            rk_padlock(rk_input_feed(9, "Return")), rk_padlock(rk_input_scene(9, 5)),
+        ])?
+    }
+}
+
+priv fn rk_input_pause(id: u64) -> freemix.protocol.CommandPayload {
+    rk_input(.Pause { input: pc_id(id), paused: true })
+}
+
+priv fn rk_input_freeze(id: u64) -> freemix.protocol.CommandPayload {
+    rk_input(.Freeze { input: pc_id(id), frozen: true })
+}
+
+test "retry key: input lifecycle and freeze" {
+    provide { RkHost } {
+        let first = rk_family("input lifecycle", .Base, [
+            rk_case("unknown input", rk_input_pause(99), rk_input_pause(3), "input"),
+            rk_case("unknown category", rk_input(.Category { input: pc_id(3), category: .Some(7) }), rk_input(.Color { input: pc_id(3), color: .Some(.Teal) }), "category"),
+            rk_padlock(rk_input_pause(3)),
+        ])?
+        let second = rk_family("freeze", .Base, [rk_case("unknown input", rk_input_freeze(99), rk_input_freeze(3), "input")])?
+        assert first && second
+        let core = rk_core(.Base, "")?
+        core.engine.runtime_update { mut s => s.inputs[2].lifecycle.closed = true }
+        assert rk_fault(mut core, rk_case("closed", rk_input_freeze(3), rk_input_freeze(2), "input_closed"))? == ""
+    }
+}
+
+priv fn rk_shortcuts_create(id: u64, key: str) -> freemix.protocol.CommandPayload {
+    freemix.protocol.CommandPayload.Shortcut { operation: .Create { shortcut: id, spec: sc_spec("New", key, [sc_take(.Preview)]) } }
+}
+
+priv fn rk_shortcuts_fire(id: u64) -> freemix.protocol.CommandPayload {
+    freemix.protocol.CommandPayload.Shortcut { operation: .Invoke { shortcut: id, selected: .None } }
+}
+
+test "retry key: shortcuts" {
+    provide { RkHost } {
+        assert rk_family("shortcuts", .Base, [
+            rk_case("taken number", rk_shortcuts_create(1, "F2"), rk_shortcuts_create(2, "F2"), "shortcut"),
+            rk_case("fire unknown", rk_shortcuts_fire(9), rk_shortcuts_fire(1), "shortcut"),
+            rk_case("remove unknown", .Shortcut { operation: .Remove { shortcut: 9 } }, .Shortcut { operation: .Remove { shortcut: 1 } }, "shortcut"),
+            rk_padlock(rk_shortcuts_create(2, "F2")),
+        ])?
+    }
+}
+
+priv fn rk_production_create(kind: freemix.protocol.ClockDeskKind) -> freemix.protocol.CommandPayload {
+    freemix.protocol.CommandPayload.ProductionClock { operation: .Create { definition: pj_def(8, "Intro", kind) } }
+}
+
+test "retry key: production clocks" {
+    provide { RkHost } {
+        let good = rk_production_create(.CountDown { preset_ms: 6_000 })
+        assert rk_family("production clocks", .Base, [
+            rk_case("unknown input", rk_production_create(.MediaRemaining { input: .Some(pc_id(99)) }), good, "input"),
+            rk_case("unknown clock", .ProductionClock { operation: .Operate { clock: 9, fingerprint: 1, operation: .Start } }, good, "clock"),
+            rk_padlock(good),
+        ])?
+    }
+}
+
+priv fn rk_playlist_sheet(id: u64) -> freemix.protocol.CommandPayload {
+    freemix.protocol.CommandPayload.Playlist { operation: .Set { loop_mode: .All, entries: [
+        freemix.protocol.WirePlaylistEntry { id: 10, input: pc_id(id), duration_frames: 10 }] } }
+}
+
+test "retry key: playlist" {
+    provide { RkHost } {
+        assert rk_family("playlist", .Base, [
+            rk_case("unknown input", rk_playlist_sheet(99), rk_playlist_sheet(3), "input"),
+            rk_case("nothing to start", .Playlist { operation: .Start { at: .Now, from: .None } }, rk_playlist_sheet(3), "playlist"),
+            rk_case("not running", .Playlist { operation: .Next }, rk_playlist_sheet(3), "playlist"),
+            rk_padlock(rk_playlist_sheet(3)),
+        ])?
+    }
+}
+
+priv fn rk_mixer_mute(id: u64) -> freemix.protocol.CommandPayload {
+    freemix.protocol.CommandPayload.Mixer { operation: .Strip { input: pc_id(id), change: .Mute { muted: true } } }
+}
+
+priv fn rk_mixer_share(id: u64) -> freemix.protocol.CommandPayload {
+    freemix.protocol.CommandPayload.MicAutomix { operation: freemix.protocol.MicDeskCommand {
+        fingerprint: mic_desk_change(.None).fingerprint,
+        operation: .SetGroup { group: freemix.protocol.MicDeskGroup { name: "Panel", members: [md_member(id)] } } } }
+}
+
+test "retry key: mixer and gain sharing" {
+    provide { RkHost } {
+        let label: freemix.protocol.CommandPayload = .Mixer { operation: .Aux { aux: 2, change: .Name { name: "Stage" } } }
+        let first = rk_family("mixer", .Base, [
+            rk_case("unknown strip", rk_mixer_mute(99), rk_mixer_mute(2), "input"),
+            rk_case("unknown bus", .Mixer { operation: .Bus { bus: freemix.protocol.WireBusId { value: 99 }, change: .Mute { muted: true } } },
+                .Mixer { operation: .Master { change: .Mute { muted: true } } }, "bus"),
+            rk_padlock(label),
+        ])?
+        let second = rk_family("gain sharing", .Base, [rk_case("unknown input", rk_mixer_share(99), rk_mixer_share(2), "input"), rk_padlock(rk_mixer_share(2))])?
+        assert first && second
+    }
+}
+
+test "retry key: plugin desk" {
+    provide { RkHost } {
+        let core = rk_core(.Plugins, "")?
+        let good = pluga_cmd(core, "p", 0, .Bypass { bypassed: true }).payload
+        assert rk_family("plugin desk", .Plugins, [
+            rk_case("unknown slot", pluga_cmd(core, "p", 2, .Bypass { bypassed: true }).payload, good, "slot"),
+            rk_case("bad place", pluga_cmd(core, "p", 0, .Move { to: 2 }).payload, good, "to"),
+            rk_padlock(good),
+        ])?
+    }
+}
+
+priv fn rk_virtual_keys(owner: freemix.protocol.AnimationOwner, layer: u64) -> freemix.protocol.CommandPayload {
+    freemix.protocol.CommandPayload.Animation { change: kfd_change(owner, [kfd_track(layer, "x", "0,5,0;30,9,0")]) }
+}
+
+test "retry key: virtual sets and keyframes" {
+    provide { RkHost } {
+        let made: freemix.protocol.CommandPayload = .VirtualSet { operation: vdc_command(vdi_create()) }
+        assert rk_family("virtual sets", .Keys, [
+            rk_case("unknown scene", .VirtualSet { operation: vdc_command(vdi_create(), 9) }, made, "unknown_scene"),
+            rk_case("no set", .VirtualSet { operation: vdc_command(.Hold) }, made, "no_virtual_set"),
+            rk_padlock(made),
+        ])?
+    }
+    provide { RkHost } {
+        assert rk_family("keyframes", .Keys, [
+            rk_case("unknown scene", rk_virtual_keys(.Scene { scene: 9 }, 2), rk_virtual_keys(kfd_scene_owner(), 2), "owner"),
+            rk_case("unknown layer", rk_virtual_keys(kfd_scene_owner(), 9), rk_virtual_keys(kfd_scene_owner(), 2), "tracks"),
+            rk_padlock(rk_virtual_keys(kfd_scene_owner(), 2)),
+        ])?
+    }
+}
+
+priv fn rk_switching_pick(id: u64) -> freemix.protocol.CommandPayload {
+    freemix.protocol.CommandPayload.SelectPreview { input: pc_id(id) }
+}
+
+priv fn rk_switching_key(id: u64) -> freemix.protocol.CommandPayload {
+    freemix.protocol.CommandPayload.SetOverlay { channel: freemix.protocol.WireOverlayChannelId { number: 2 },
+        source: .Some(pc_id(id)), active: true, duration_frames: 1 }
+}
+
+test "retry key: switching and history" {
+    provide { RkHost } {
+        assert rk_family("switching", .Base, [
+            rk_case("unknown input", rk_switching_pick(99), rk_switching_pick(3), "input"),
+            rk_case("overlay unknown", rk_switching_key(99), rk_switching_key(3), "input"),
+            rk_case("nothing to undo", .Undo { expected_edit: 5 }, rk_switching_pick(3), "history"),
+            rk_case("nothing to redo", .Redo { expected_edit: 5 }, rk_switching_pick(3), "history"),
+        ])?
+    }
+}
+
+priv fn rk_mixes_mix(id: u64) -> freemix.protocol.CommandPayload {
+    freemix.protocol.CommandPayload.Bank { operation: .SetSecondaryMix { number: west().number,
+        config: freemix.protocol.WireSecondaryMixConfig { program: .Input(pc_id(id)), ..west() } } }
+}
+
+priv fn rk_mixes_route(id: u64) -> freemix.protocol.CommandPayload {
+    freemix.protocol.CommandPayload.SetLogicalOutput { config: freemix.protocol.WireLogicalOutputConfig {
+        slot: freemix.protocol.WireLogicalOutputSlot { number: 2 }, output: freemix.protocol.WireOutputId { value: id },
+        source: .Program, overlays: .Routed, audio: .FollowVideo } }
+}
+
+priv fn rk_mixes_screen(id: u64) -> freemix.protocol.CommandPayload {
+    freemix.protocol.CommandPayload.SetDisplayOutput { slot: .Secondary, config: freemix.protocol.DisplayOutputConfig {
+        display: .Index(1), mode: .Exact(freemix.protocol.DisplayMode { width: 1280, height: 720, refresh_millihertz: 59940 }),
+        hdr: .Auto, scaling: .Fill, source: .Output(freemix.protocol.WireOutputId { value: id }) } }
+}
+
+priv fn rk_mixes_lan(source: freemix.protocol.LiveLanSource) -> freemix.protocol.CommandPayload {
+    freemix.protocol.CommandPayload.LiveLanSet { settings: freemix.protocol.LiveLanSettings {
+        enabled: true, source: source.clone(), max_viewers: 2 } }
+}
+
+test "retry key: mixes, outputs and displays" {
+    provide { RkHost } {
+        assert rk_family("mixes and outputs", .Outputs, [
+            rk_case("unknown source", rk_mixes_mix(99), rk_mixes_mix(3), "invalid_secondary_mix"),
+            rk_case("unknown mix", .Bank { operation: .SecondaryMixCut { number: west().number } }, rk_mixes_mix(3), "mix"),
+            rk_case("unknown output", rk_mixes_route(9), rk_mixes_route(1), "output"),
+            rk_case("display, unknown output", rk_mixes_screen(9), rk_mixes_screen(1), "output"),
+            rk_case("LiveLAN, unknown output", rk_mixes_lan(.Output(freemix.protocol.WireOutputId { value: 9 })), rk_mixes_lan(.Program), "output"),
+            rk_padlock(rk_mixes_mix(3)), rk_padlock(rk_mixes_route(1)), rk_padlock(rk_mixes_screen(1)),
+        ])?
+    }
+}
+
+priv fn rk_scripts_save(source: str) -> freemix.protocol.CommandPayload {
+    freemix.protocol.CommandPayload.SetScript { script: 1, spec: freemix.protocol.ScriptSpec { name: "Auto", source: source.clone() }, position: .None }
+}
+
+priv fn rk_scripts_speed(id: u64) -> freemix.protocol.CommandPayload {
+    freemix.protocol.CommandPayload.ConfigureMedia { input: pc_id(id), patch: freemix.protocol.MediaSettingsPatch { speed_basis_points: .Some(5_000) } }
+}
+
+test "retry key: scripts and media" {
+    provide { RkHost } {
+        let first = rk_family("scripts", .Base, [
+            rk_case("run unknown", .RunScript { script: 9 }, rk_scripts_save("cut"), "script"),
+            rk_case("remove unknown", .RemoveScript { script: 9 }, rk_scripts_save("cut"), "script"),
+            rk_padlock(rk_scripts_save("cut")),
+        ])?
+        let second = rk_family("media", .Media, [
+            rk_case("not a movie", rk_scripts_speed(3), rk_scripts_speed(1), "input"),
+            rk_case("no player", .Media { input: pc_id(3), operation: .Play }, rk_scripts_speed(1), "input"),
+            rk_padlock(rk_scripts_speed(1)),
+        ])?
+        assert first && second
+    }
+}
+
+test "retry key: an uncertain journal write fences the authority and keeps its key for recovery" {
+    provide { RkHost } {
+        let root = "retry-unsure.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(config, aat_project()?)?
+        let _ = save_control_project(mut core)?
+        let bad = rk_input(.Rename { input: pc_id(99), name: "Night" })
+        let good = rk_input(.Rename { input: pc_id(3), name: "Night" })
+        assert rk_send(mut core, "one", bad)? is .Rejected { .. }
+        assert core.journal_sequence == 0 && freemix.persistence.scan_journal(root)?.receipts.is_empty()
+        // The record reaches the disk, but the answer does not come back.
+        provide { LoseAppendAnswer } { assert (try rk_send(mut core, "two", good)).is_err() }
+        assert core.append_uncertain() && core.revision() == 0 && rk_kept(core, good).is_none()
+        // Neither the same command nor another one may be written now.
+        for _ in 0..2 { assert (try rk_send(mut core, "three", good)).is_err() }
+        assert (try control_submit_at(mut core, pc_caller(.Admin), pc_cmd("cut", "cut", .Cut), 5)).is_err()
+        assert rk_send(mut core, "four", bad)? is .Rejected { .. }
+        assert core.append_uncertain() && core.revision() == 0 && freemix.persistence.scan_journal(root)?.receipts.len() == 1
+        let back = recover_control_core(config, root)?
+        assert back.revision() == 1 && back.show().inputs[2].name == "Night"
+        assert rk_send(mut back, "five", good)? is .Accepted { id: "five", revision: 1, .. }
+        assert rk_send(mut back, "six", bad)? is .Rejected { code: "conflict", retryable: false, .. }
+        assert back.revision() == 1 && back.journal_sequence == 1
+    }
+}
+
+test "retry key: replay and ISO actions keep their reservation and their final refusal" {
+    provide { RkHost } {
+        let root = "retry-disk.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(config, aat_project()?)?
+        let _ = save_control_project(mut core)?
+        let op = pc_caller(.Operator)
+        let clip = pc_cmd("clip", "key", .Replay { operation: .CaptureMarks { name: .None } })
+        let iso = iso_req("iso", "key", .Start { run: 9, after: 0 })
+        let .Ok(clip_permit) = reserve_replay_action(mut core, op, clip, 1) else { assert false; return }
+        let .Ok(ticket) = check_iso_action(core, op, iso, 1) else { assert false; return }
+        let .Ok(iso_permit) = reserve_iso_action(mut core, ticket, 1) else { assert false; return }
+        // The engine's refusal of a show command with the same text frees neither.
+        let lost = pc_cmd("lost", "key", .SelectPreview { input: pc_id(99) })
+        assert recovery_submit(mut core, op, lost)? is .Rejected { .. }
+        let crashed = recover_control_core(config, root)?
+        assert reserve_replay_action(mut core, op, clip, 2) is .Err(.Rejected { code: "unavailable", retryable: false, .. })
+        assert reserve_replay_action(mut crashed, op, clip, 2) is .Err(.Rejected { code: "unavailable", retryable: false, .. })
+        assert check_iso_action(core, op, iso, 2) is .Err(.Rejected { code: "unavailable", retryable: false, .. })
+        assert check_iso_action(crashed, op, iso, 2) is .Err(.Rejected { code: "unavailable", retryable: false, .. })
+        // What the worker refused is final too, unlike a refusal by the engine.
+        let refused = finish_replay_action(mut core, clip_permit, .Some("set both marks"), 3)
+        assert refused is .Rejected { code: "conflict", .. }
+        let saved = finish_iso_action(mut core, iso_permit, .None, 3)
+        assert saved is .Accepted { .. } && core.journal_sequence == 4 && core.revision() == 0
+        let back = recover_control_core(config, root)?
+        assert reserve_replay_action(mut back, op, clip, 4) is .Err(answer) && answer == refused
+        assert check_iso_action(back, op, iso, 4) is .Err(answer) && answer == saved
+        assert reserve_replay_action(mut core, op, clip, 4) is .Err(answer) && answer == refused
+        assert check_iso_action(core, op, iso, 4) is .Err(answer) && answer == saved
+    }
+}
+
+test "retry key: refusals never push an accepted receipt out of the bounded record" {
+    provide { RkHost } {
+        let core = rk_core(.Base, "")?
+        let good: freemix.protocol.CommandPayload = .SelectPreview { input: pc_id(3) }
+        assert rk_send(mut core, "one", good)? is .Accepted { .. }
+        for i in 0..freemix.engine.MAX_RECEIPTS + 1 {
+            let lost = pc_cmd("lost", "lost-${i}", .SelectPreview { input: pc_id(99) })
+            assert recovery_submit(mut core, pc_caller(.Admin), lost)? is .Rejected { .. }
+        }
+        assert rk_send(mut core, "two", good)? is .Accepted { id: "two", revision: 1, .. }
+        assert core.revision() == 1 && core.batches.len() == 1
+    }
+}

@@ -2,8 +2,9 @@ namespace freemix.engine
 
 // The eight overlay channels of Main as a desk plays them (SW-005). Unlike the
 // plain overlay commands, these use the channel's own transition, can edit its
-// queue, and keep titles in step with the channel they are on. How a channel
-// looks and moves is a project edit and has its own commands.
+// queue, and keep titles in step with the channel they are on. The queue is a
+// project edit: see `overlay_queue.blood`. How a channel looks and moves is one
+// too and has its own commands.
 
 /// An input as the operator saw it. It may since have been replaced or reopened.
 @derive(Copy, Eq, Show)
@@ -35,8 +36,8 @@ pub enum OverlayDeskChange {
     Dequeue { place: OverlayDeskPlace }
     Move { place: OverlayDeskPlace, to: u64 }
     ClearQueue
-    /// Whether an output that routes its own overlays shows this channel. The
-    /// only project edit here: see `overlay_inclusion_inverse`.
+    /// Whether an output that routes its own overlays shows this channel. A
+    /// project edit: see `overlay_inclusion_inverse`.
     Output { output: freemix.types.OutputId, included: bool }
 }
 
@@ -106,6 +107,9 @@ pub fn check_overlay_desk(show: ShowState, edit: OverlayDeskEdit) -> Result<(), 
     let .Some(ch) = show.switcher.overlay_channel(channel) else {
         return .Err(reject_invalid("channel", "invalid_channel", "overlay channel must be 1 through 8"))
     }
+    // The padlock of the input on air does not hold the queue: what comes next
+    // is lined up while something is on.
+    if edit.edits_queue() && show.project_locked { return .Err(reject_project_locked()) }
     let room = ch.queue.len()
     match edit.change {
         .Take { source, .. } => {
@@ -133,6 +137,7 @@ pub fn check_overlay_desk(show: ShowState, edit: OverlayDeskEdit) -> Result<(), 
         .Next { input } => {
             if ch.queue.is_empty() { return .Err(reject_conflict("queue", "overlay_queue_empty", "the queue is empty")) }
             overlay_desk_place(ch.queue, OverlayDeskPlace { at: 0, input })?
+            check_overlay_queue_front(show, channel)?
             check_input_open(show, input)?
             overlay_desk_title(show, channel, input)?
         },
@@ -206,22 +211,29 @@ pub fn apply_overlay_desk(mut show: ShowState, edit: OverlayDeskEdit, mut events
             overlay_desk_shown(mut show, channel, input, mut events)
         },
         .Enqueue { source, at } => {
-            let end = show.switcher.overlays[index].queue.len()
             apply_switcher(mut show, .QueueOverlay { channel, source: source.input }, mut events)?
             // The event tells the depth, and whoever reads the queue reads it whole.
-            if at is .Some(to) { overlay_desk_move(mut show.switcher.overlays[index].queue, end, to) }
+            if at is .Some(to) {
+                let queue = overlay_queue(show, channel)
+                overlay_desk_move(mut queue, queue.len() - 1, to)
+                set_overlay_queue(mut show, channel, queue)
+            }
         },
         .Dequeue { place } => {
-            let _ = show.switcher.overlays[index].queue.try_remove(place.at)
+            let queue = overlay_queue(show, channel)
+            let _ = queue.try_remove(place.at)
+            set_overlay_queue(mut show, channel, queue)
             return .Ok(true)
         },
         .Move { place, to } => {
-            overlay_desk_move(mut show.switcher.overlays[index].queue, place.at, to)
+            let queue = overlay_queue(show, channel)
+            overlay_desk_move(mut queue, place.at, to)
+            set_overlay_queue(mut show, channel, queue)
             return .Ok(place.at != to)
         },
         .ClearQueue => {
             let had = !show.switcher.overlays[index].queue.is_empty()
-            show.switcher.overlays[index].queue.clear()
+            set_overlay_queue(mut show, channel, [])
             return .Ok(had)
         },
         .Output { output, included } => apply_overlay_inclusion(mut show, channel, output, included, mut events)?,
@@ -230,7 +242,7 @@ pub fn apply_overlay_desk(mut show: ShowState, edit: OverlayDeskEdit, mut events
 }
 
 /// The rest keep their order.
-priv fn overlay_desk_move(mut queue: Vec<freemix.types.InputId>, from: u64, to: u64) {
+priv fn overlay_desk_move(mut queue: Vec<OverlayQueueEntry>, from: u64, to: u64) {
     let i = from
     while i < to { queue.swap(i, i + 1); i += 1 }
     while i > to { queue.swap(i, i - 1); i -= 1 }

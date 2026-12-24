@@ -31,6 +31,7 @@ priv struct TriggerBoardPane {
     arming: TextLine
     editor: TextLine
     events: Picker<u64>
+    places: Picker<u64>
     shortcuts: Picker<u64>
     captions: Vec<TbCaption>
     unit: TextLine
@@ -42,6 +43,7 @@ priv struct TriggerBoardPane {
     // the operator's doing.
     input_shown: u64 = 0
     event_shown: u64 = 0
+    place_shown: u64 = 0
     shortcut_shown: u64 = 0
     seen: TbSeen = TbSeen {}
 }
@@ -100,7 +102,8 @@ priv fn build_trigger_board_pane(root: Ref, picks: Ref) -> TriggerBoardPane need
     tb_caption(mut t, root, "When", "Cuándo", 20.0, 464.0, 66.0)
     let events = picker<u64>(root, "Event", "", 86.0, 460.0, 254.0)
     tb_cell(mut c, root, "trigger.amount", 352.0, 462.0, 90.0)
-    let unit = text_line(root, 448.0, 464.0, 80.0)
+    let unit = text_line(root, 448.0, 464.0, 78.0)
+    let places = picker<u64>(root, "Place", "", 526.0, 460.0, 138.0)
     tb_caption(mut t, root, "Clock", "Reloj", 20.0, 494.0, 66.0)
     tb_cell(mut c, root, "trigger.clock", 90.0, 492.0, 246.0)
     tb_caption(mut t, root, "Run", "Ejecutar", 352.0, 494.0, 58.0)
@@ -117,7 +120,7 @@ priv fn build_trigger_board_pane(root: Ref, picks: Ref) -> TriggerBoardPane need
     tb_button(mut b, root, picks, TB_REPEAT, 345.0, 556.0, 160.0)
     tb_button(mut b, root, picks, TB_DISMISS, 503.0, 556.0, 160.0)
     let hint = text_line(root, 20.0, 594.0, 640.0)
-    TriggerBoardPane { root, summary, inputs, list, lines: move lines, arming, editor, events, shortcuts, captions: move t, unit, cells: move c, buttons: move b, hint }
+    TriggerBoardPane { root, summary, inputs, list, lines: move lines, arming, editor, events, places, shortcuts, captions: move t, unit, cells: move c, buttons: move b, hint }
 }
 
 /// Follows the window's language. The next paint rewrites every text.
@@ -162,6 +165,10 @@ priv fn trigger_board_collect(mut p: TriggerBoardPane, mut s: TbState, data: TbD
             p.event_shown = event
             form.event = event
         }
+        if selected(p.places) is .Some(place) && place != p.place_shown {
+            p.place_shown = place
+            form.place = place
+        }
         tb_type(mut s, data, form)
     }
     if selected(p.inputs) is .Some(input) && input != p.input_shown {
@@ -178,7 +185,7 @@ priv fn paint_tb_names(mut p: TriggerBoardPane) needs { OutputKit } {
         let text = p.captions[i].text.pick(p.lang)
         put(mut p.captions[i].line, text)
     }
-    let views = [("trigger.input", p.inputs.view), ("trigger.event", p.events.view), ("trigger.shortcut", p.shortcuts.view)].to_vec()
+    let views = [("trigger.input", p.inputs.view), ("trigger.event", p.events.view), ("trigger.place", p.places.view), ("trigger.shortcut", p.shortcuts.view)].to_vec()
     for cell in p.cells { views.push((cell.id.clone(), cell.view)) }
     for row in views {
         OutputKit.speak(row.1, words(tb_field_name(row.0).pick(p.lang)))
@@ -239,6 +246,13 @@ priv fn paint_tb_menus(mut p: TriggerBoardPane, s: TbState, data: TbData, form: 
     pick_value(p.events, form.event)
     p.event_shown = selected(p.events) ?? 0
     OutputKit.enable(p.events.view, open)
+
+    let places: Vec<(u64, str)> = []
+    for place in 0..TB_PLACES { places.push((place, tb_place_title(place, tb_placed(form.event)).pick(p.lang))) }
+    fill_picker(mut p.places, places)
+    pick_value(p.places, form.place)
+    p.place_shown = selected(p.places) ?? 0
+    OutputKit.enable(p.places.view, open)
 
     let shortcuts: Vec<(u64, str)> = []
     // The number keeps titles apart: a menu drops one of two that are equal.

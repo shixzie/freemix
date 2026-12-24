@@ -1,0 +1,53 @@
+namespace freemix.record
+
+/// Far above the largest manifest the limits allow in practice.
+priv const MAX_SESSION_BYTES: u64 = 64 * 1024 * 1024
+
+/// Replaces the manifest in `dir` as a whole: a temporary file is written and
+/// flushed, renamed over the old one, and the directory is flushed. After any
+/// failure the file is either the old manifest or this one.
+pub fn save_session(m: SessionManifest, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_durable(std.path.join(dir, session_leaf(m.session)), std.bytes.of_str(encode_session(m)), .Ordered)?
+}
+
+@derive(Eq, Show)
+pub enum SessionLoad {
+    Loaded { manifest: SessionManifest }
+    /// The file is there but is no valid manifest. It is left as it is.
+    Damaged
+    Missing
+}
+
+/// Reads one manifest. A link or another kind of file is never followed.
+pub fn load_session(dir: str, id: str) -> SessionLoad needs { std.sys.Fs } {
+    let path = std.path.join(dir, session_leaf(id))
+    let fd = match (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) {
+        .Ok(value) => move value,
+        .Err(e) => return if e.kind == .NotFound { SessionLoad.Missing } else { SessionLoad.Damaged },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(st) = (try std.sys.Fs.stat_fd(fd)) else { return .Damaged }
+    if st.kind != .File || st.len == 0 || st.len > MAX_SESSION_BYTES { return .Damaged }
+    let bytes = std.bytes.Bytes.with_capacity(st.len)
+    if (try std.sys.Fs.read_at(fd, 0, st.len, mut bytes)).is_err() || bytes.len() != st.len { return .Damaged }
+    let .Ok(text) = (try bytes.to_str()) else { return .Damaged }
+    let .Ok(m) = (try decode_session(text)) else { return .Damaged }
+    if m.session != id { return .Damaged }
+    .Loaded { manifest: m.clone() }
+}
+
+/// IDs of the manifests in `dir`, oldest first.
+pub fn list_sessions(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Ok(entries) = (try std.sys.Fs.list(dir)) else { return move out }
+    for e in entries { if e.kind == .File && session_of_leaf(e.name) is .Some(id) { out.push(id.clone()) } }
+    out.sort()
+    out
+}
+
+/// Writes the Program cut beside the manifest. False if it has none to list.
+pub fn save_session_edl(m: SessionManifest, dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = program_edl(m, "FreeMix ${m.session}") catch { _ => return false }
+    std.sys.Fs.write_durable(std.path.join(dir, "${SESSION_PREFIX}${m.session}.edl"), std.bytes.of_str(text), .Ordered)?
+    true
+}

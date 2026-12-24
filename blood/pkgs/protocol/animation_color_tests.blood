@@ -1,0 +1,39 @@
+namespace freemix.protocol
+
+priv fn pck_points(owner: AnimationOwner, property: str, keys: str) -> Option<Vec<AnimationKey>> {
+    match (try AnimationTrack { target: 1, property: property.clone(), keys: keys.clone() }.points(owner)) { .Ok(found) => .Some(found), .Err(_) => .None }
+}
+
+test "color keys: key text takes #RRGGBBAA and comes back exactly" {
+    let title: AnimationOwner = .Title { input: 2 }
+    let scene: AnimationOwner = .Scene { scene: 5 }
+    let text = "0,#FF0000FF,0;30,#0A1B2C3D,20;31,#00000000,19"
+    let .Some(points) = pck_points(title, "FillColor", text) else { assert false; return }
+    assert points[1] == AnimationKey { time: 30, value: 0, curve: 20, color: .Some(0x0A1B2C3D) } && pack_animation_keys(points) == text
+    assert pck_points(scene, "key_color", text).is_some()
+    for keys in ["0,#FF0000,0", "0,#ff0000FF,0", "0,FF0000FF,0", "0,5,0", "0,#FF0000FF,21", "0,#FF0000FF", "0,#FF0000GG,0",
+        "5,#FF0000FF,0;5,#FF0000FF,0", "3600001,#FF0000FF,0", "0,,0"] {
+        assert pck_points(title, "FillColor", keys).is_none()
+    }
+    // Numbers are as strict as before.
+    for keys in ["0,#FF0000FF,0", "0,0,20"] { assert pck_points(title, "OffsetX", keys).is_none() && pck_points(scene, "x", keys).is_none() }
+    assert pck_points(scene, "x", "0,0,1").is_none() && !scene.has_property("FillColor") && !title.has_property("key_color")
+    let long: Vec<AnimationKey> = []
+    for i in 0..1_024u32 { long.push(AnimationKey { time: i, value: 0, curve: 20, color: .Some(0xFFFFFFFF) }) }
+    assert pck_points(title, "FillColor", pack_animation_keys(long)) == .Some(long.clone())
+    long.push(AnimationKey { time: 1_024, value: 0, curve: 0, color: .Some(0) })
+    assert pck_points(title, "FillColor", pack_animation_keys(long)).is_none()
+}
+
+test "color keys: a target without colors is encoded as before and bad colors are refused" {
+    let plain = AnimationTarget { id: 1, name: "Camera", x: 0, y: 0, width: 1, height: 1, rotation: 0, tilt: 0, opacity: 255 }
+    assert std.json.encode(plain).ends_with("\"opacity\":255,\"crop\":null}")
+    for case in [("#00FF00FF", true), ("green", false)] {
+        let target = plain.clone()
+        target.colors = .Some(AnimationColors { key: .Some("${case.0}") })
+        let msg = AnimationMessage { request_id: "q", server: ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: 1, log_id: "log-1" },
+            owner: .Scene { scene: 5 }, revision: 1, reply: .Targets { offset: 0, total: 1, targets: [target] } }
+        assert (try msg.validate()).is_ok() == case.1
+        assert std.json.decode<AnimationMessage>(std.json.encode(msg))? == msg
+    }
+}

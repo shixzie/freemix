@@ -1,0 +1,211 @@
+namespace freemix_journal_probe
+
+// Evidence, not product. `run` answers a stream of commands and says so only
+// after the authority has. `verify` recovers what a kill left, finds the
+// point of the stream it stands at and sends the same commands again.
+
+priv const USAGE: str = "usage: freemix-journal-probe init BUNDLE | run BUNDLE SEED COUNT CADENCE | verify BUNDLE BASE SEED COUNT CADENCE | race DIR WRITER ROUNDS"
+
+/// One write per line: a kill leaves whole lines and at most one part.
+/// False if nobody can have read it.
+priv fn say(text: str) -> bool needs { std.sys.Stdio } {
+    (try std.sys.Stdio.write_out(std.bytes.of_str("${text}\n"))).is_ok()
+}
+
+priv fn number(text: str) -> u64 { std.text.parse_u64(text) ?? 0 }
+
+priv fn config(root: str, cadence: u64) -> freemix.control.ControlConfig {
+    freemix.control.ControlConfig.demo().with_bundle(root).with_checkpoint_cadence(cadence, 0)
+}
+
+priv fn me() -> freemix.ingress.CallerContext { freemix.ingress.CallerContext { principal_id: 3, session_id: 4, role: .Admin } }
+
+priv fn short(text: str) -> str { freemix.persistence.sha256_text(text)[0..16].clone() }
+
+/// The saved project and the live show, so neither may be torn.
+priv fn state_digest(core: freemix.control.ControlCore) -> str {
+    let live = freemix.control.project_from_show(core.project_template, core.show())
+    let a = freemix.persistence.project_digest(core.project_template) ?? "none"
+    let b = freemix.persistence.project_digest(live) ?? "none"
+    short("${a}${b}")
+}
+
+priv struct Answer { result: freemix.protocol.CommandResult, acted: bool }
+
+/// As the daemon does it: scoped to the principal, then answered.
+priv fn answer(mut core: freemix.control.ControlCore, step: Step, n: u64) -> Answer
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.sys.Stdio } fails { freemix.ingress.AuthorityError } {
+    let now = core.now_ms + 1
+    match step {
+        .Edit(cmd) => {
+            let request = freemix.control.peer_command(me(), cmd)
+            let result = freemix.control.control_submit_at(mut core, me(), request, now)?
+            Answer { result: freemix.control.peer_reply(cmd.id, request.id, result, core.revision()), acted: false }
+        },
+        .Replay(cmd) => match freemix.control.reserve_replay_action(mut core, me(), cmd, now) {
+            .Err(result) => Answer { result, acted: false },
+            .Ok(permit) => {
+                say("ACT ${n}")
+                Answer { result: freemix.control.finish_replay_action(mut core, permit, .None, now), acted: true }
+            },
+        },
+        .Iso(req) => {
+            let ticket = match freemix.control.check_iso_action(core, me(), req, now) {
+                .Err(result) => return Answer { result, acted: false },
+                .Ok(found) => found,
+            }
+            match freemix.control.reserve_iso_action(mut core, ticket, now) {
+                .Err(result) => Answer { result, acted: false },
+                .Ok(permit) => {
+                    say("ACT ${n}")
+                    Answer { result: freemix.control.finish_iso_action(mut core, permit, .None, now), acted: true }
+                },
+            }
+        },
+    }
+}
+
+priv fn result_line(result: freemix.protocol.CommandResult) -> str {
+    let digest = short(std.json.encode(result))
+    match result {
+        .Accepted { revision, .. } => "accepted ${revision} ${digest}",
+        .Rejected { code, current_revision, .. } => "${code} ${current_revision} ${digest}",
+    }
+}
+
+priv fn open_core(root: str, cadence: u64) -> freemix.control.ControlCore
+    needs { freemix.persistence.ProjectPersistence } fails { freemix.ingress.AuthorityError } {
+    freemix.control.recover_control_core(config(root, cadence), root)?
+}
+
+priv fn init(root: str) -> u8 needs { freemix.persistence.ProjectPersistence, std.sys.Stdio } {
+    let project = probe_project() catch { _ => { say("ERR init project"); return 1 } }
+    let made = try {
+        let core = freemix.control.ControlCore.from_project(config(root, 0), project)?
+        freemix.control.save_control_project(mut core)?
+    }
+    match made {
+        .Ok(_) => { say("INIT"); 0 },
+        .Err(e) => { say("ERR init ${std.text.show(e)}"); 1 },
+    }
+}
+
+/// Stops after five errors in a row, each a new try of the same command.
+priv fn run(root: str, seed: u64, count: u64, cadence: u64) -> u8
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.sys.Stdio } {
+    let core = open_core(root, cadence) catch { e => { say("ERR open ${std.text.show(e)}"); return 1 } }
+    say("START ${core.revision()} ${state_digest(core)}")
+    let n: u64 = 0
+    let errors: u64 = 0
+    while n < count && errors < 5 {
+        let step = step_at(core, seed, n)
+        match (try answer(mut core, step, n)) {
+            .Err(e) => {
+                errors += 1
+                say("ERR ${n} uncertain=${core.append_uncertain()} ${std.text.show(e)}")
+            },
+            .Ok(got) => {
+                // A reservation that could not be written answers `unavailable`.
+                if !(step is .Edit(_)) && got.result is .Rejected { code: "unavailable", .. } {
+                    errors += 1
+                    say("ERR ${n} uncertain=${core.append_uncertain()} ${result_line(got.result)}")
+                    // After the act nobody may try again.
+                    if got.acted { break }
+                    continue
+                }
+                errors = 0
+                let word = if got.result is .Accepted { .. } { "ACK" } else { "NAK" }
+                // An answer that was lost is like a kill before it.
+                if !say("${word} ${n} ${step_key(seed, n)} ${result_line(got.result)}") { return 3 }
+                n += 1
+                if n % 10 == 0 { let _ = try freemix.control.autosave_control(core) }
+            },
+        }
+    }
+    say(if errors == 0 { "END" } else { "STOP" })
+    0
+}
+
+/// The answer already kept for a step, without asking for the step again.
+priv fn kept(core: freemix.control.ControlCore, step: Step) -> bool needs { freemix.auth.AuthGate } {
+    match step {
+        .Edit(cmd) | .Replay(cmd) => freemix.control.read_peer_receipt(core, me(), cmd).is_some(),
+        .Iso(req) => freemix.control.check_iso_action(core, me(), req, core.now_ms).is_err(),
+    }
+}
+
+/// The state after step `n` of an authority that was reopened just before it.
+/// Undo history ends with the process, and a new scene avoids the IDs in it.
+priv fn state_after(base: str, steps: Vec<Step>, n: u64) -> str
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.sys.Stdio } {
+    let model = open_core(base, 0) catch { _ => return "no base" }
+    model.bundle_root = .None
+    for i in 0..=n {
+        if i == n { model.engine.runtime_update { mut s => s.history = freemix.engine.ShowHistory.empty() } }
+        if steps[i] is .Edit(_) && (try answer(mut model, steps[i], i)).is_err() { return "no model" }
+    }
+    state_digest(model)
+}
+
+priv fn verify(root: str, base: str, seed: u64, count: u64, cadence: u64) -> u8
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.sys.Stdio } {
+    // The same stream on what the run started from, without a disk.
+    let model = open_core(base, 0) catch { e => { say("ERR base ${std.text.show(e)}"); return 1 } }
+    model.bundle_root = .None
+    let core = open_core(root, cadence) catch { e => { say("ERR open ${std.text.show(e)}"); return 1 } }
+    let found = state_digest(core)
+    say("RECOVERED ${core.revision()} ${found} ${core.journal_sequence}")
+    let steps: Vec<Step> = []
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    for n in 0..=count {
+        if model.revision() == core.revision() && state_digest(model) == found {
+            if first.is_none() { first = .Some(n) }
+            last = n
+        }
+        if n == count { break }
+        let step = step_at(model, seed, n)
+        // Actions leave the show alone, and without a disk none is reserved.
+        if step is .Edit(_) && (try answer(mut model, step, n)).is_err() { say("ERR model ${n}"); return 1 }
+        steps.push(step)
+    }
+    match first { .Some(n) => say("PREFIX ${n} ${last}"), .None => say("TORN") }
+    for n in 0..count {
+        let had = kept(core, steps[n])
+        let revision = core.revision()
+        let sequence = core.journal_sequence
+        let before = state_digest(core)
+        let got = answer(mut core, steps[n], n) catch { e => { say("ERR ${n} ${std.text.show(e)}"); return 1 } }
+        let same = core.revision() == revision && core.journal_sequence == sequence && state_digest(core) == before
+        say("AGAIN ${n} ${if had { "stored" } else { "new" }} ${if same { "same" } else { "changed" }} ${result_line(got.result)}")
+        if !same {
+            // The one in flight. Once more must not run it again.
+            let now = core.journal_sequence
+            let shown = state_digest(core)
+            let twice = answer(mut core, steps[n], n) catch { e => { say("ERR ${n} ${std.text.show(e)}"); return 1 } }
+            let once = core.journal_sequence == now && state_digest(core) == shown && result_line(twice.result) == result_line(got.result)
+            say("ONCE ${n} ${once} ${shown == state_after(base, steps, n)}")
+            break
+        }
+    }
+    let back = open_core(root, cadence) catch { e => { say("ERR reopen ${std.text.show(e)}"); return 1 } }
+    say("REOPENED ${back.revision() == core.revision() && state_digest(back) == state_digest(core)}")
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() < 2 { std.sys.Stdio.eprintln(USAGE); return 2 }
+    if args[0] == "race" && args.len() == 4 { return race(args[1], args[2], number(args[3])) }
+    let writer = freemix.persistence.lock_project_writer(args[1]) catch { e => { say("ERR lock ${e.message()}"); return 1 } }
+    defer std.sys.Fs.close_quiet(move writer)
+    provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        if args[0] == "init" && args.len() == 2 { return init(args[1]) }
+        if args[0] == "run" && args.len() == 5 { return run(args[1], number(args[2]), number(args[3]), number(args[4])) }
+        if args[0] == "verify" && args.len() == 6 {
+            return verify(args[1], args[2], number(args[3]), number(args[4]), number(args[5]))
+        }
+    }
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}

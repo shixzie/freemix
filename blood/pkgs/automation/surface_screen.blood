@@ -1,0 +1,356 @@
+namespace freemix.automation
+
+// Name displays and coloured pads of a control surface. A Mackie Control
+// display has two lines of 56 characters, seven for each strip, and takes
+// `F0 00 00 66 MODEL 12 PLACE TEXT F7`; X-Touch in its MC mode does the same.
+// A pad grid shows colours as note velocities. Written from the published
+// protocol descriptions; no unit of any maker has been tried.
+
+pub const SURFACE_SCREEN_CELLS: u64 = 8
+priv const SURFACE_CELL_WIDTH: u64 = 7
+priv const SURFACE_SCREEN_LINE: u64 = 56
+/// The level line changes at most this often: a ride must not fill the cable.
+priv const SURFACE_SCREEN_LEVEL_MS: u64 = 200
+/// Messages for screens and pads in one frame, beside those of the motors.
+priv const SURFACE_SCREEN_MESSAGES: u64 = 16
+pub const SURFACE_MAX_PADS: u64 = 128
+/// Names are read again this often.
+priv const SURFACE_NAMES_MS: u64 = 500
+
+@derive(Copy, Eq, Show)
+pub enum SurfaceScreenKind { Mackie, MackieExtender }
+
+/// The device byte of Mackie's messages.
+priv fn SurfaceScreenKind.model(kind: SurfaceScreenKind) -> u8 { match kind { .Mackie => 0x14, .MackieExtender => 0x15 } }
+
+pub struct SurfaceScreenRow {
+    pub device: u64
+    pub kind: SurfaceScreenKind
+    /// From the left. An unused strip stays blank.
+    pub cells: Vec<Option<SurfaceFader>>
+    /// What the lights around the eight knobs show.
+    pub rings: Vec<Option<SurfaceFader>>
+}
+
+pub struct SurfacePadRow {
+    pub device: u64
+    pub channel: MidiChannel
+    pub note: u8
+    pub input: freemix.types.InputId
+    /// Velocities that the device shows as colours.
+    pub program: u8
+    pub preview: u8
+    pub off: u8
+}
+
+// ---------------------------------------------------------------- the file
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SurfaceFileScreen {
+    device: str
+    kind: str = "mackie"
+    /// Targets such as `strip.1`; an empty word leaves a strip blank.
+    strips: Vec<str>
+    /// The same for the lights around the knobs.
+    rings: Vec<str> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SurfaceFilePad {
+    device: str
+    output: str
+    input: u64
+    program: u8
+    preview: u8
+    off: u8 = 0
+}
+
+priv fn surface_screen_kind(word: str) -> Option<SurfaceScreenKind> {
+    match word { "mackie" => .Some(.Mackie), "mackie-extender" => .Some(.MackieExtender), _ => .None }
+}
+
+priv fn surface_screen(saved: SurfaceFileScreen, row: u64, devices: [SurfaceFileDevice], plan: SurfacePlan) -> SurfaceScreenRow fails { SurfacePlanError } {
+    let .Some(device) = surface_device_index(devices, saved.device) else { fail SurfacePlanError.Screen { row, problem: .Device } }
+    if !plan.layout.devices[device].link.is_midi() { fail SurfacePlanError.Screen { row, problem: .Device } }
+    if !plan.layout.devices[device].may_mix() { fail SurfacePlanError.Screen { row, problem: .Permission } }
+    let .Some(kind) = surface_screen_kind(saved.kind) else { fail SurfacePlanError.Screen { row, problem: .Output } }
+    for other in plan.screens { if other.device == device { fail SurfacePlanError.Screen { row, problem: .Taken } } }
+    if saved.strips.is_empty() || saved.strips.len() > SURFACE_SCREEN_CELLS { fail SurfacePlanError.Screen { row, problem: .Range } }
+    if saved.rings.len() > SURFACE_SCREEN_CELLS { fail SurfacePlanError.Screen { row, problem: .Range } }
+    SurfaceScreenRow { device, kind, cells: surface_cells(saved.strips, row)?, rings: surface_cells(saved.rings, row)? }
+}
+
+priv fn surface_cells(words: Vec<str>, row: u64) -> Vec<Option<SurfaceFader>> fails { SurfacePlanError } {
+    let out: Vec<Option<SurfaceFader>> = []
+    for word in words {
+        if word.is_empty() { out.push(.None); continue }
+        let .Some(target) = surface_fader(std.text.split(word, ".").view_of()) else { fail SurfacePlanError.Screen { row, problem: .Target } }
+        out.push(.Some(target))
+    }
+    out
+}
+
+priv fn surface_lamp_control(output: FeedbackTarget) -> Option<ControlId> {
+    match output {
+        .MidiNote { channel, note, .. } => .Some(.MidiNote { channel, note })
+        .MidiCc { channel, controller, .. } => .Some(.MidiCc { channel, controller })
+        _ => .None
+    }
+}
+
+priv fn surface_pad(saved: SurfaceFilePad, row: u64, devices: [SurfaceFileDevice], plan: SurfacePlan) -> SurfacePadRow fails { SurfacePlanError } {
+    let .Some(device) = surface_device_index(devices, saved.device) else { fail SurfacePlanError.Pad { row, problem: .Device } }
+    if !plan.layout.devices[device].link.is_midi() { fail SurfacePlanError.Pad { row, problem: .Device } }
+    let .Some(control) = surface_control(saved.output) else { fail SurfacePlanError.Pad { row, problem: .Output } }
+    let .MidiNote { channel, note } = control else { fail SurfacePlanError.Pad { row, problem: .Output } }
+    if saved.input == 0 { fail SurfacePlanError.Pad { row, problem: .Target } }
+    if saved.program > 127 || saved.preview > 127 || saved.off > 127 { fail SurfacePlanError.Pad { row, problem: .Output } }
+    for lamp in plan.layout.lamps { if lamp.device == device && surface_lamp_control(lamp.output) == .Some(control.clone()) { fail SurfacePlanError.Pad { row, problem: .Taken } } }
+    for pad in plan.pads { if pad.device == device && pad.channel == channel && pad.note == note { fail SurfacePlanError.Pad { row, problem: .Taken } } }
+    for fader in plan.layout.faders { if fader.device == device && fader.touch == .Some(control.clone()) { fail SurfacePlanError.Pad { row, problem: .Taken } } }
+    SurfacePadRow { device, channel, note, input: freemix.types.InputId { value: saved.input }, program: saved.program, preview: saved.preview, off: saved.off }
+}
+
+// -------------------------------------------------------------------- text
+
+/// Latin letters without their accents; `None` for any other script.
+priv fn surface_plain(c: std.text.Char) -> Option<str> {
+    if c >= 32 && c <= 126 {
+        let same = ""
+        std.text.push_char(mut same, c)
+        return .Some(same)
+    }
+    if c < 0xA1 { return .None }
+    let table: [(str, str); 44] = [
+        ("ÀÁÂÃÄÅĀĂĄ", "A"), ("àáâãäåāăą", "a"), ("ÇĆĈĊČ", "C"), ("çćĉċč", "c"), ("ÐĎĐ", "D"), ("ðďđ", "d"),
+        ("ÈÉÊËĒĔĖĘĚ", "E"), ("èéêëēĕėęě", "e"), ("ÌÍÎÏĨĪĬĮİ", "I"), ("ìíîïĩīĭįı", "i"), ("ÑŃŅŇ", "N"), ("ñńņň", "n"),
+        ("ÒÓÔÕÖØŌŎŐ", "O"), ("òóôõöøōŏő", "o"), ("ÙÚÛÜŨŪŬŮŰŲ", "U"), ("ùúûüũūŭůűų", "u"), ("ŚŜŞŠȘ", "S"), ("śŝşšș", "s"),
+        ("ŻŹŽ", "Z"), ("żźž", "z"), ("ŁĹĻĽ", "L"), ("łĺļľ", "l"), ("ÝŸ", "Y"), ("ýÿ", "y"), ("’‘´", "'"), ("–—", "-"),
+        ("ß", "ss"), ("Æ", "AE"), ("æ", "ae"), ("Œ", "OE"), ("œ", "oe"), ("Þ", "Th"), ("þ", "th"), ("ŘŔ", "R"), ("řŕ", "r"),
+        ("ŤŢȚ", "T"), ("ťţț", "t"), ("ĞĢ", "G"), ("ğģ", "g"), ("Ķ", "K"), ("ķ", "k"), ("Ŵ", "W"), ("ŵ", "w"), ("¿¡", ""),
+    ]
+    for (from, to) in table { for one in from.chars() { if one == c { return .Some(to.clone()) } } }
+    .None
+}
+
+/// `text` in at most `width` characters that every such display has. What
+/// cannot be written is left out; `instead` is for a name of which nothing is
+/// left. A number at the end stays, because it tells two long names apart.
+pub fn surface_screen_text(text: str, width: u64, instead: str) -> str {
+    let plain = ""
+    let letters = false
+    let whole = true
+    for c in text.chars() {
+        let .Some(word) = surface_plain(c) else { whole = false; continue }
+        if word.is_empty() { continue }
+        if word == " " && (plain.is_empty() || plain.ends_with(" ")) { continue }
+        for i in 0..word.len() { if word.byte(i) >= 'A' && word.byte(i) <= 'z' { letters = true } }
+        plain.push(word)
+        if plain.len() > 256 { break }
+    }
+    plain = plain.trim().clone()
+    // The digits that are left of a name in another script say too little.
+    if plain.is_empty() || (!whole && !letters) { plain = instead.clone() }
+    if plain.len() <= width { return plain }
+    let digits: u64 = 0
+    while digits < plain.len() && plain.byte(plain.len() - 1 - digits) >= '0' && plain.byte(plain.len() - 1 - digits) <= '9' { digits += 1 }
+    if digits == 0 || digits >= width { return plain[0..width].trim().clone() }
+    let head: str = plain[0..width - digits].trim().clone()
+    let tail: str = plain[plain.len() - digits..].clone()
+    "${head}${tail}"
+}
+
+priv fn surface_padded(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..SURFACE_CELL_WIDTH { out.push(if i < text.len() { text.byte(i) } else { 32 }) }
+    out
+}
+
+/// A level such as `-12.3`, in dB.
+priv fn surface_level_text(level: Option<SurfaceLevel>) -> str {
+    let .Some(row) = level else { return "" }
+    if row.muted { return "MUTE" }
+    if row.gain_millidb <= SURFACE_OFF_MILLIDB { return "off" }
+    let tenths = std.f64.round(row.gain_millidb.to_f64() / 100.0).to_i64()
+    let size = if tenths < 0 { 0 - tenths } else { tenths }
+    let sign = if tenths < 0 { "-" } else if tenths > 0 { "+" } else { "" }
+    "${sign}${size / 10}.${size % 10}"
+}
+
+priv fn surface_cell_message(kind: SurfaceScreenKind, line: u64, cell: u64, text: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [0xF0u8, 0x00, 0x00, 0x66, kind.model(), 0x12, (line * SURFACE_SCREEN_LINE + cell * SURFACE_CELL_WIDTH).to_u8()]
+    for b in text { out.push(b) }
+    out.push(0xF7)
+    out
+}
+
+// ------------------------------------------------------------------- state
+
+/// The lights of one knob: a bar up to one of eleven, or a single light while
+/// it is muted. The upper bits choose between the two.
+priv fn surface_ring(level: Option<SurfaceLevel>) -> u8 {
+    let .Some(row) = level else { return 0 }
+    if row.gain_millidb <= -60_000 { return 0 }
+    let at = 1 + (row.gain_millidb.to_i64() + 60_000) * 10 / 72_000
+    let light = std.num.max(1, std.num.min(at, 11)).to_u8()
+    if row.muted { light } else { 0x20 | light }
+}
+
+/// A strip's name as the show has it and as the display can write it.
+priv struct SurfaceNamed { input: freemix.types.InputId, name: Option<str> = .None, fits: str = "" }
+
+priv struct SurfaceRingState { row: u64, cell: u64, sent: Option<u8> = .None }
+
+priv struct SurfaceCellState { row: u64, cell: u64, sent: [Option<Vec<u8>>; 2] = [.None, .None] }
+
+pub struct SurfaceScreens {
+    priv screens: Vec<SurfaceScreenRow>
+    priv pads: Vec<SurfacePadRow>
+    priv generations: Vec<Option<u64>>
+    priv cells: Vec<SurfaceCellState>
+    priv rings: Vec<SurfaceRingState>
+    priv shown: Vec<Option<u8>>
+    priv names: Vec<SurfaceNamed>
+    priv named_ms: Option<u64> = .None
+    priv levels_ms: Option<u64> = .None
+}
+
+pub fn SurfaceScreens.new(plan: SurfacePlan) -> SurfaceScreens {
+    let cells: Vec<SurfaceCellState> = []
+    let names: Vec<SurfaceNamed> = []
+    let rings: Vec<SurfaceRingState> = []
+    for row in 0..plan.screens.len() {
+        for cell in 0..plan.screens[row].rings.len() { if plan.screens[row].rings[cell].is_some() { rings.push(SurfaceRingState { row, cell }) } }
+        for cell in 0..plan.screens[row].cells.len() {
+            cells.push(SurfaceCellState { row, cell })
+            if plan.screens[row].cells[cell] is .Some(.Strip(input)) && !names.any({ n => n.input == input }) { names.push(SurfaceNamed { input }) }
+        }
+    }
+    SurfaceScreens {
+        screens: plan.screens.clone(), pads: plan.pads.clone(), generations: Vec.filled(plan.layout.devices.len(), .None),
+        cells, rings, shown: Vec.filled(plan.pads.len(), .None), names,
+    }
+}
+
+/// The mixer controls the host must put into every view.
+pub fn SurfaceScreens.add_targets(s: SurfaceScreens, mut targets: Vec<SurfaceFader>) {
+    for row in s.screens {
+        for cell in row.cells { if cell is .Some(target) && !targets.contains(target) { targets.push(target) } }
+        for cell in row.rings { if cell is .Some(target) && !targets.contains(target) { targets.push(target) } }
+    }
+}
+
+/// The inputs whose names are due, or nothing.
+pub fn SurfaceScreens.wants_names(s: SurfaceScreens, now_ms: u64) -> Vec<freemix.types.InputId> {
+    if s.named_ms is .Some(last) && now_ms.saturating_sub(last) < SURFACE_NAMES_MS { return [] }
+    let out: Vec<freemix.types.InputId> = []
+    for row in s.names { out.push(row.input) }
+    out
+}
+
+/// In the order of `wants_names`.
+pub fn SurfaceScreens.name(mut s: SurfaceScreens, names: [Option<str>], now_ms: u64) {
+    s.named_ms = .Some(now_ms)
+    for i in 0..s.names.len() {
+        if i >= names.len || s.names[i].name == names[i] { continue }
+        s.names[i].fits = if names[i] is .Some(name) { surface_screen_text(name, SURFACE_CELL_WIDTH - 1, "In ${s.names[i].input.value}") } else { "" }
+        s.names[i].name = names[i].clone()
+    }
+}
+
+priv fn SurfaceScreens.forget(mut s: SurfaceScreens, device: u64) {
+    for i in 0..s.cells.len() { if s.screens[s.cells[i].row].device == device { s.cells[i].sent = [.None, .None] } }
+    for i in 0..s.rings.len() { if s.screens[s.rings[i].row].device == device { s.rings[i].sent = .None } }
+    for i in 0..s.pads.len() { if s.pads[i].device == device { s.shown[i] = .None } }
+}
+
+pub fn SurfaceScreens.connection(mut s: SurfaceScreens, device: u64, generation: Option<u64>) {
+    if device >= s.generations.len() || s.generations[device] == generation { return }
+    s.generations[device] = generation
+    s.forget(device)
+}
+
+/// A message could not be sent: the device gets everything again.
+pub fn SurfaceScreens.unsent(mut s: SurfaceScreens, device: u64) { s.forget(device) }
+
+priv fn SurfaceScreens.cell_text(s: SurfaceScreens, target: Option<SurfaceFader>, line: u64, view: SurfaceView) -> str {
+    let .Some(fader) = target else { return "" }
+    if line == 1 { return surface_level_text(view.level(fader)) }
+    match fader {
+        .Strip(input) => {
+            for row in s.names { if row.input == input { return row.fits.clone() } }
+            ""
+        }
+        .Bus(bus) => surface_screen_text("Bus ${bus.value}", SURFACE_CELL_WIDTH - 1, "")
+        .Master => "Master"
+        .Aux(aux) => {
+            let letter: str = "ABCDEFG"[(aux - 1).to_u64()..aux.to_u64()].clone()
+            "Aux ${letter}"
+        }
+    }
+}
+
+/// Only what changed, and names before levels.
+pub fn SurfaceScreens.feedback(mut s: SurfaceScreens, view: SurfaceView, now_ms: u64) -> Vec<SurfaceMessage> {
+    let out: Vec<SurfaceMessage> = []
+    for i in 0..s.pads.len() {
+        let pad = s.pads[i]
+        let .Some(generation) = s.generations[pad.device] else { continue }
+        let color = if view.on_air.contains(pad.input) { pad.program } else if view.preview == .Some(pad.input) { pad.preview } else { pad.off }
+        if s.shown[i] == .Some(color) { continue }
+        if out.len() >= SURFACE_SCREEN_MESSAGES { return out }
+        s.shown[i] = .Some(color)
+        out.push(SurfaceMessage { device: pad.device, generation, bytes: [0x90 | pad.channel.index, pad.note, color] })
+    }
+    for i in 0..s.rings.len() {
+        let device = s.screens[s.rings[i].row].device
+        let .Some(generation) = s.generations[device] else { continue }
+        let .Some(target) = s.screens[s.rings[i].row].rings[s.rings[i].cell] else { continue }
+        let value = surface_ring(view.level(target))
+        if s.rings[i].sent == .Some(value) { continue }
+        if out.len() >= SURFACE_SCREEN_MESSAGES { return out }
+        s.rings[i].sent = .Some(value)
+        out.push(SurfaceMessage { device, generation, bytes: [0xB0u8, 48 + s.rings[i].cell.to_u8(), value] })
+    }
+    let level = match s.levels_ms { .Some(last) => now_ms.saturating_sub(last) >= SURFACE_SCREEN_LEVEL_MS, .None => true }
+    for line in 0..2 {
+        if line == 1 && !level { break }
+        if line == 1 { s.levels_ms = .Some(now_ms) }
+        for i in 0..s.cells.len() {
+            let row = s.cells[i].row
+            let cell = s.cells[i].cell
+            let device = s.screens[row].device
+            let .Some(generation) = s.generations[device] else { continue }
+            let text = surface_padded(s.cell_text(s.screens[row].cells[cell], line, view))
+            if s.cells[i].sent[line] == .Some(text.clone()) { continue }
+            if out.len() >= SURFACE_SCREEN_MESSAGES {
+                // The rest of the levels in the next frame, not after the pause.
+                if line == 1 { s.levels_ms = .None }
+                return out
+            }
+            out.push(SurfaceMessage { device, generation, bytes: surface_cell_message(s.screens[row].kind, line, cell, text.clone()) })
+            s.cells[i].sent[line] = .Some(text)
+        }
+    }
+    out
+}
+
+/// Blank displays and dark pads, for a host that stops.
+pub fn SurfaceScreens.dark(s: SurfaceScreens) -> Vec<SurfaceMessage> {
+    let out: Vec<SurfaceMessage> = []
+    for pad in s.pads {
+        if s.generations[pad.device] is .Some(generation) { out.push(SurfaceMessage { device: pad.device, generation, bytes: [0x90 | pad.channel.index, pad.note, 0] }) }
+    }
+    for ring in s.rings {
+        let device = s.screens[ring.row].device
+        if s.generations[device] is .Some(generation) { out.push(SurfaceMessage { device, generation, bytes: [0xB0u8, 48 + ring.cell.to_u8(), 0] }) }
+    }
+    for state in s.cells {
+        let device = s.screens[state.row].device
+        let .Some(generation) = s.generations[device] else { continue }
+        for line in 0..2 { out.push(SurfaceMessage { device, generation, bytes: surface_cell_message(s.screens[state.row].kind, line, state.cell, surface_padded("")) }) }
+    }
+    out
+}

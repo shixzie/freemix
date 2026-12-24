@@ -1,0 +1,117 @@
+namespace freemix.routing
+
+// Timed playlist starts as text (OR-015), for the console, the CLI and the
+// Studio field.
+
+pub const PLAYLIST_TIMES_USAGE: str = "playlist times | times set START... | times clear"
+pub const PLAYLIST_START_USAGE: str = "START = [YYYY-MM-DDT]HH:MM[:SS],ZONE[,OPTION...], such as 20:00,Europe/Madrid,mon+wed,wait. OPTION = entry=ID (else the whole playlist), days such as mon+fri, skip (when late) or grace=SECONDS (else join within 300), cut|wait|overlap (item on air; else cut), id=ID, off"
+
+priv const START_DAYS: [str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+priv fn start_days(text: str) -> Option<u8> {
+    let days: u8 = 0
+    for word in text.split("+") {
+        let bit: u8 = 1
+        let found = false
+        for name in START_DAYS {
+            if name == word {
+                if days / bit % 2 == 1 { return .None }
+                days += bit
+                found = true
+            }
+            if bit < 64 { bit *= 2 }
+        }
+        if !found { return .None }
+    }
+    .Some(days)
+}
+
+/// `id` is what a start without its own ID gets.
+pub fn timed_start(text: str, id: u64) -> freemix.protocol.WireTimedStart fails { Usage } {
+    let words = text.split(",")
+    if text.len() > 160 || words.len() < 2 { fail problem(PLAYLIST_START_USAGE) }
+    let .Some(at) = freemix.protocol.ClockDeskWall.from_text(words[0]) else { fail problem("a start needs a time such as 20:00 or 2027-03-28T20:00") }
+    if !freemix.protocol.clock_zone_fits(words[1]) { fail problem("a start needs a zone such as Europe/Madrid, UTC or UTC+05:30") }
+    let row = freemix.protocol.WireTimedStart { id, zone: words[1].clone(), at }
+    let seen: Vec<str> = []
+    for word in words[2..] {
+        let cut = word.split("=")
+        let value = if cut.len() == 2 { cut[1].clone() } else { "" }
+        let what = match cut[0] {
+            "entry" => { row.entry = .Some(positive(value, "entry ID")?); "entry" },
+            "id" => { row.id = positive(value, "start ID")?; "id" },
+            "grace" => { row.grace_seconds = bounded(value, "grace in seconds", 0, freemix.protocol.MAX_TIMED_GRACE_SECONDS.to_u64())?.to_u32(); "late" },
+            "skip" if cut.len() == 1 => { row.late = .Skip; "late" },
+            "cut" if cut.len() == 1 => { row.busy = .Cut; "busy" },
+            "wait" if cut.len() == 1 => { row.busy = .Wait; "busy" },
+            "overlap" if cut.len() == 1 => { row.busy = .Overlap; "busy" },
+            "off" if cut.len() == 1 => { row.enabled = false; "off" },
+            "daily" if cut.len() == 1 && at.date.is_none() => "days",
+            _ => {
+                let .Some(days) = start_days(word) else { fail problem(PLAYLIST_START_USAGE) }
+                if at.date.is_some() { fail problem("a start with a date has no weekdays") }
+                row.days = days
+                "days"
+            },
+        }
+        if (seen.any { s => s == what }) { fail problem(PLAYLIST_START_USAGE) }
+        seen.push(what.clone())
+    }
+    row
+}
+
+pub fn timed_start_text(row: freemix.protocol.WireTimedStart) -> str {
+    let out = "${row.at.text()},${row.zone}"
+    if row.at.date.is_none() && row.days != freemix.protocol.TIMED_EVERY_DAY { out.push(",${row.days_text()}") }
+    if row.entry is .Some(id) { out.push(",entry=${id}") }
+    if row.late is .Skip { out.push(",skip") } else if row.grace_seconds != 300 { out.push(",grace=${row.grace_seconds}") }
+    match row.busy { .Cut => {}, .Wait => out.push(",wait"), .Overlap => out.push(",overlap") }
+    if !row.enabled { out.push(",off") }
+    out
+}
+
+priv fn parse_playlist_times(args: [str]) -> Action fails { Usage } {
+    if args.is_empty() { return .PlaylistStatus }
+    let starts: Vec<freemix.protocol.WireTimedStart> = []
+    match args[0] {
+        "clear" if args.len() == 1 => {},
+        "set" if args.len() > 1 => {
+            for i in 1..args.len() { starts.push(timed_start(args[i], i)?) }
+        },
+        _ => fail problem("${PLAYLIST_TIMES_USAGE}. ${PLAYLIST_START_USAGE}"),
+    }
+    let op = freemix.protocol.PlaylistOperation.Times { starts }
+    if (try op.validate()).is_err() { fail problem("at most ${freemix.protocol.MAX_TIMED_STARTS} starts, each with its own ID") }
+    .Playlist(move op)
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// `00:12:31`, rounded up, so that it is zero only at the start itself.
+pub fn start_countdown(ms: u64) -> str {
+    let s = ms / 1000 + (if ms % 1000 == 0 { 0u64 } else { 1u64 })
+    "${two(s / 3600)}:${two(s / 60 % 60)}:${two(s % 60)}"
+}
+
+/// Such as `next start 20:00 Europe/Madrid in 00:12:31`, or nothing.
+pub fn next_start_text(p: freemix.protocol.PlaylistStatus, frame: u64, rate: freemix.types.FrameRate) -> Option<(str, str)> {
+    let times = p.times.clone()?
+    let next = times.next?
+    for row in times.starts {
+        if row.id == next.start { return .Some(("${row.at.text()} ${row.zone}", start_countdown(next.left_ms(frame, rate)))) }
+    }
+    .None
+}
+
+pub fn playlist_times_text(p: freemix.protocol.PlaylistStatus, frame: u64, rate: freemix.types.FrameRate) -> str {
+    let .Some(times) = p.times.clone() else { return "" }
+    let out = ""
+    if next_start_text(p, frame, rate) is .Some(next) { out.push("next start at ${next.0} in ${next.1}\n") }
+    for row in times.starts {
+        let id = row.id
+        let tag = if times.waiting == .Some(id) { "wait" } else if (times.missed.any { m => m == id }) { "miss" }
+            else if times.next is .Some(n) && n.start == id { "next" } else { "    " }
+        out.push("${tag}  start ${id}:${timed_start_text(row)}\n")
+    }
+    out
+}

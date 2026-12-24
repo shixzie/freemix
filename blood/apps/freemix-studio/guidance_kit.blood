@@ -31,6 +31,8 @@ priv struct GuideDesk {
     due: u64 = 0
     // Fields whose lists and controls do not pair up. Always 0 in a good build.
     unpaired: u64 = 0
+    /// Languages from files, for the explanations.
+    files: GuideFiles = GuideFiles {}
 }
 
 // Reasons read every field of a page, so they follow a little later.
@@ -378,6 +380,7 @@ priv fn guide_label_board(mut b: Board, l: freemix.ui.GuideLanguage) needs { Out
     guide_relist(mut b.stingers.fallback, l)
     guide_relist(mut b.sheet.mode, l)
     guide_relist(mut b.sheet.effect, l)
+    guide_relist(mut b.sheet.start_busy, l)
     guide_relist(mut b.roster.kind, l)
     guide_relist(mut b.roster.images.fit, l)
     guide_relist(mut b.roster.images.gaps, l)
@@ -441,12 +444,13 @@ priv fn guide_relabel(mut g: GuideDesk, mut b: Board, mut p: NativePanes) needs 
 }
 
 /// Call once, after `build_native_panes`.
-priv fn build_guidance(mut b: Board, mut p: NativePanes, locale: freemix.ui.GuideLocale) -> GuideDesk needs { OutputKit } {
+priv fn build_guidance(mut b: Board, mut p: NativePanes, locale: freemix.ui.GuideLocale, move files: GuideFiles = GuideFiles {}) -> GuideDesk needs { OutputKit } {
+    OutputKit.direction(OutputKit.content(b.win), if locale.direction == .RightToLeft { 1 } else { 0 })
     // Two lines of text beside Undo and Redo.
     let line = text_line(OutputKit.content(b.win), locale.place(324.0, 340.0, OUT_W), 616.0, 340.0)
     OutputKit.frame(line.view, spot(locale.place(324.0, 340.0, OUT_W), 616.0, 340.0, 36.0))
     OutputKit.truncate(line.view, 0)
-    let g = GuideDesk { controls: [], locale, line: move line }
+    let g = GuideDesk { controls: [], locale, line: move line, files: move files }
     let lists = GuideLists { actions: guide_actions(), fields: guide_fields(), menus: guide_menus() }
     guide_bind_board(mut g, lists, b)
     guide_bind_natives(mut g, lists, p)
@@ -463,11 +467,11 @@ priv fn guide_visible(g: GuideDesk, page: WindowPage) -> Vec<bool> needs { Outpu
 priv fn guide_show(mut g: GuideDesk) needs { OutputKit } {
     let .Some(at) = g.at else { return }
     let c = g.controls[at]
-    let lines = guide_lines(c.entry, g.locale, c.place, c.reason, c.key)
+    let lines = guide_loaded_lines(g.files, c.entry, g.locale, c.place, c.reason, c.key)
     // The reason comes before the description when there is room for one.
     if !c.reason.is_empty() && lines.len() > 1 { lines = [guide_name(c.entry, g.locale, c.place), lines[1].clone(), lines[0].clone()].to_vec() }
     let text = std.text.join(lines, "  ·  ")
-    if g.line.text != text { OutputKit.tip(g.line.view, words(std.text.join(guide_lines(c.entry, g.locale, c.place, c.reason, c.key), "\n"))) }
+    if g.line.text != text { OutputKit.tip(g.line.view, words(std.text.join(guide_loaded_lines(g.files, c.entry, g.locale, c.place, c.reason, c.key), "\n"))) }
     put(mut g.line, text)
 }
 
@@ -480,7 +484,7 @@ priv fn guide_refresh(mut g: GuideDesk, b: Board, p: NativePanes, n: NativeState
         g.controls[i].known = true
         g.controls[i].reason = reason.clone()
         let c = g.controls[i]
-        if c.tip { OutputKit.tip(c.view, words(std.text.join(guide_lines(c.entry, g.locale, c.place, reason, c.key), "\n"))) }
+        if c.tip { OutputKit.tip(c.view, words(std.text.join(guide_loaded_lines(g.files, c.entry, g.locale, c.place, reason, c.key), "\n"))) }
     }
     if g.at is .Some(at) && !shown[at] {
         g.at = .None
@@ -513,8 +517,10 @@ priv fn guide_find(g: GuideDesk, raw: u64, page: WindowPage) -> Option<u64> {
 
 /// Changes the language of the window. True: build the menus again.
 priv fn guidance_language(mut g: GuideDesk, mut b: Board, mut p: NativePanes, language: freemix.ui.GuideLanguage) -> bool needs { OutputKit } {
-    if language == g.locale.language { return false }
+    if language == g.locale.language && g.locale.display.is_none() { return false }
     g.locale = freemix.ui.guide_locale(language)
+    guide_files_use(mut g.files, if language == .Es { "es" } else { "en" })
+    OutputKit.direction(OutputKit.content(b.win), 0)
     guide_relabel(mut g, mut b, mut p)
     true
 }

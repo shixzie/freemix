@@ -1,6 +1,6 @@
 namespace freemix.routing
 
-pub const PLAYLIST_USAGE: str = "playlist list | set off|all|one ENTRY... | clear | start [now|at:FRAME|after:FRAMES] [from:ID] | pause | resume | next | previous | jump ID | stop"
+pub const PLAYLIST_USAGE: str = "playlist list | set off|all|one ENTRY... | clear | start [now|at:FRAME|after:FRAMES] [from:ID] | pause | resume | next | previous | jump ID | stop | times [set START... | clear]"
 pub const PLAYLIST_ENTRY_USAGE: str = "ENTRY = ID:INPUT:FRAMES[:cut|fade:N|alpha-fade:N|wipe:N|slide:N|zoom:N|stinger:SLOT:N][:media][:disabled]. N is the transition length in frames."
 
 pub fn playlist_effect(text: str, slot: u8 = 0) -> freemix.protocol.PlaylistEffect fails { Usage } {
@@ -99,6 +99,7 @@ priv fn parse_playlist(words: [str]) -> Action fails { Usage } {
             .Set { loop_mode, entries }
         }
         "start" => parse_playlist_start(args)?,
+        "times" => return parse_playlist_times(args)?,
         "stop" if args.is_empty() => .Stop,
         "pause" if args.is_empty() => .Pause,
         "resume" if args.is_empty() => .Resume,
@@ -140,7 +141,7 @@ pub fn playlist_position(p: freemix.protocol.PlaylistStatus, frame: u64) -> Play
         }
         .Playing { entry, started_frame, .. } => { pos.current = .Some(entry); clock.saturating_sub(started_frame) }
         .Paused { entry, elapsed_frames, .. } => { pos.current = .Some(entry); elapsed_frames }
-    }
+    }.saturating_add(p.joined_frames ?? 0)
     let first: Option<u64> = .None
     let seen = false
     for row in p.entries {

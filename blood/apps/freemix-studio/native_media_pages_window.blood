@@ -15,6 +15,7 @@ priv struct MediaPanes {
     clocks: ClockPagePane
     mics: MicBoardPane
     scoreboard: ScorePane
+    browser: BrowserDeskPane
     // Whether the last pass had the Guests page on screen.
     guests_shown: bool = false
     lang: freemix.ui.GuideLanguage = .En
@@ -38,6 +39,7 @@ priv fn build_media_panes(b: Board) -> MediaPanes needs { OutputKit } {
         clocks: build_clock_page_pane(b.natives[page_index(.Clocks) - NATIVE_FIRST], b.picks),
         mics: build_mic_board_pane(b.natives[page_index(.Mics) - NATIVE_FIRST], b.picks),
         scoreboard: build_score_pane(b.natives[page_index(.Scoreboard) - NATIVE_FIRST], b.picks),
+        browser: build_browser_desk_pane(b.natives[page_index(.Browser) - NATIVE_FIRST], b.picks),
     }
 }
 
@@ -48,6 +50,7 @@ priv fn media_collect(mut p: MediaPanes, mut n: NativeState, page: WindowPage) n
     if page == .Clocks { clock_page_collect(mut p.clocks, mut n.clocks.state) }
     if page == .Mics { mic_board_collect(mut p.mics, mut n.mics) }
     if page == .Scoreboard { score_desk_collect(mut p.scoreboard, mut n.scoreboard.state) }
+    if page == .Browser { browser_desk_collect(p.browser, mut n.browser.state) }
 }
 
 /// Whether anyone can see the window. A snapshot counts.
@@ -77,6 +80,7 @@ priv fn media_press(mut p: MediaPanes, mut n: NativeState, view: freemix.studio_
         .Clocks => clock_page_pressed(mut p.clocks, mut n.clocks, tag, now / 1_000_000, w.clock_jobs),
         .Mics => mic_board_pressed(mut p.mics, mut n.mics, tag, now / 1_000_000, w.mic_jobs),
         .Scoreboard => score_desk_pressed(mut p.scoreboard, mut n.scoreboard, view, tag, now / 1_000_000, w.score_jobs),
+        .Browser => browser_desk_pressed(mut p.browser, mut n.browser, tag, now / 1_000_000, w.browser_jobs),
         _ => return false,
     }
     true
@@ -120,6 +124,8 @@ priv fn media_pass(mut p: MediaPanes, mut n: NativeState, page: WindowPage, view
     let stage = if (seen && page == .Mics) || n.mics.told { mic_board_stage(view) } else { MicBoardStage {} }
     mic_board_turn(mut p.mics, mut n.mics, seen && page == .Mics, stage, now_ms, w.mic_jobs, w.mic_frames)
     score_desk_turn(mut p.scoreboard, mut n.scoreboard, view, seen && page == .Scoreboard, now_ms, w.score_jobs, w.score_frames)
+    let page_names: Vec<(u64, str)> = if seen && page == .Browser { media_names(view) } else { [] }
+    browser_desk_turn(mut p.browser, mut n.browser, seen && page == .Browser, page_names, now_ms, w.browser_jobs, w.browser_frames)
 }
 
 /// Puts the titles that the Guests page wrote into the window's language, on

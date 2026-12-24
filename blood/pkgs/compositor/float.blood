@@ -131,6 +131,13 @@ priv fn float_sample(r: FloatReader, data: [f32], x: u64, y: u64) -> simd<f32, 4
         mix_float(float_texel(r, data, x0, y1), float_texel(r, data, x1, y1), tx), ty)
 }
 
+// Whether a footprint shows its crop pixel for pixel, with nothing on top.
+// Bilinear sampling then reads texel centres, so the filter does not matter.
+priv fn float_unscaled(layer: LayerSpec, area: CropRect) -> bool {
+    layer.scale_width == area.width && layer.scale_height == area.height && layer.rotation == .Deg0 &&
+        layer.mask is .None && layer.inset_border_width == 0
+}
+
 @inline
 priv fn float_tap(r: FloatReader, data: [f32], x: i64, y: i64) -> simd<f32, 4> {
     if x < 0 || y < 0 || x >= r.fw.to_i64() || y >= r.fh.to_i64() { return std.simd.f32x4.splat(0.0) }
@@ -172,8 +179,18 @@ pub fn paint_float_layer(
     if layer.matte is .Some(m) { cover = float_matte_coverage(m, area.width, area.height, m.feather())? }
     let reader = FloatReader { layer, area, stride: source.width, fw, fh, cover: move cover }
     let data = source.data.view_of()
-    let line: Vec<f32> = Vec.filled((x1 - x0).to_u64() * 4, 0.0f32)
     let level = std.num.min(gain, 1.0)
+    if tilt is .None && reader.cover.is_empty() && float_unscaled(layer, area) {
+        // Every canvas pixel is one source pixel: blend from the source lines.
+        let count = (x1 - x0).to_u64() * 4
+        for y in y0..y1 {
+            let from = ((area.y + (y - top).to_u64()) * source.width + area.x + (x0 - left).to_u64()) * 4
+            let at = ((y.to_u64() - row_start) * width + x0.to_u64()) * 4
+            blend_float_line(mut band[at..at + count], data[from..from + count], level, layer.blend_mode)
+        }
+        return
+    }
+    let line: Vec<f32> = Vec.filled((x1 - x0).to_u64() * 4, 0.0f32)
     let zero = std.simd.f32x4.splat(0.0)
     for y in y0..y1 {
         for x in x0..x1 {

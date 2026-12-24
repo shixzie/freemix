@@ -61,10 +61,13 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 } else if opts.project is .Some(project) {
                     // Raw memory is handed out only here and below, for the producer's
                     // audio devices of the Outputs window.
-                    provide { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, OutputKit, KeyKit, freemix.desktop.AppKit } {
-                        provide { freemix.process.Processes.Posix } { run_supervised(opts, project) }
+                    provide { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, OutputKit, ProjectPanelKit, RejoinAlertKit, KeyKit, freemix.desktop.AppKit } {
+                        provide { freemix.process.Processes.Posix, DaemonDoor.Live(std.sys.Env.var("HOME") ?? "") } { run_supervised(opts, project) }
                     }
                 } else {
+                    let opts = with_session_token(opts, std.sys.Env.var("FREEMIX_OPERATOR_TOKEN"), std.sys.Env.var("FREEMIX_VIEWER_TOKEN")) catch {
+                        error => return refuse(error.message)
+                    }
                     let control: Option<freemix.studio_admin.AdminTarget> = .None
                     let deck: Option<DeckTarget> = .None
                     let endpoint: Option<str> = match opts.control { .Some(value) => .Some(value.clone()), .None => opts.admin_control.clone() }
@@ -88,7 +91,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         }
                         admin = .Some(freemix.studio_admin.AdminTarget.open(address, secret) catch { error => return refuse(error.message) })
                     }
-                    provide { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.tasks.PoolTasks, OutputKit, KeyKit, freemix.desktop.AppKit } {
+                    provide { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.tasks.PoolTasks, OutputKit, ProjectPanelKit, KeyKit, freemix.desktop.AppKit } {
                         run_modes(opts, control, admin, deck)
                     }
                 }
@@ -122,8 +125,24 @@ priv fn control_key() -> Option<str> needs { std.sys.Env } {
 }
 
 priv fn run_supervised(opts: StudioCliOptions, project: str) -> u8
-    needs { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, OutputKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes } {
-    let plan = plan_launch(project, opts.daemon, opts.grants) catch { error => return refuse(error.message) }
+    needs { DaemonDoor, RejoinAlertKit, std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, OutputKit, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes } {
+    let opened = match rejoin_asker(opts, std.sys.Stdio.is_tty(0)) {
+        .Alert => if std.os.target() is .MacOs {
+            provide { RejoinChoice.Mac(guidance_start(opts.language).language == .Es) } { try open_launch(project, opts.daemon, opts.grants) }
+        } else { Result<Option<LaunchPlan>, StudioUsageError>.Ok(.None) },
+        .Terminal => provide { RejoinChoice.Terminal } { try open_launch(project, opts.daemon, opts.grants) },
+        .Nobody => provide { RejoinChoice.Never } { try open_launch(project, opts.daemon, opts.grants) },
+    }
+    let plan = match move opened {
+        .Ok(.Some(plan)) => plan,
+        .Ok(.None) => return 1u8,
+        .Err(error) => return refuse(error.message),
+    }
+    run_planned(opts, plan)
+}
+
+priv fn run_planned(opts: StudioCliOptions, plan: LaunchPlan) -> u8
+    needs { DaemonDoor, std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, OutputKit, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes } {
     let control = plan.target() catch { error => return refuse(error.message) }
     let deck = plan.deck() catch { error => return refuse(error.message) }
     let stop = std.sync.Channel.new<bool>(1)
@@ -159,7 +178,7 @@ priv fn run_supervised(opts: StudioCliOptions, project: str) -> u8
 
 priv fn run_modes(opts: StudioCliOptions, control: Option<freemix.studio_admin.AdminTarget>,
     admin: Option<freemix.studio_admin.AdminTarget>, deck: Option<DeckTarget>) -> u8
-    needs { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, OutputKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks } {
+    needs { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, OutputKit, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks } {
     if opts.outputs || opts.outputs_snapshot is .Some(_) {
         let .Some(target) = control else { return refuse("--outputs requires --control") }
         return run_outputs(opts, target, deck)
@@ -200,14 +219,26 @@ priv fn run_modes(opts: StudioCliOptions, control: Option<freemix.studio_admin.A
 /// headphones once the operator switches them on. Only those devices use the raw
 /// memory that `main` allows; elsewhere than on a Mac there are none.
 priv fn run_outputs(opts: StudioCliOptions, target: freemix.studio_admin.AdminTarget, deck: Option<DeckTarget>) -> u8
-    needs { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, OutputKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks } {
+    needs { std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, OutputKit, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks } {
     let quad = media_quad_target(opts.url, opts.token)
     let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let files = guidance_files(opts.locale_dir)
+    let locale = guidance_start(opts.language)
+    let tag = if locale.language == .Es { "es" } else { "en" }
+    if opts.language_tag is .Some(wanted) {
+        let .Some(own) = guide_file_locale(files, wanted) else {
+            std.sys.Stdio.eprintln("freemix-studio: no usable language file for `${wanted}`")
+            return 2u8
+        }
+        locale = own
+        tag = freemix.catalog.catalog_tag(wanted)
+    }
+    guide_files_use(mut files, tag)
     provide { http.DnsLookup, http.ClientFetch(cfg) } {
         provide { GuestClipboard.Mac } {
             provide { freemix.devices.ProducerAudio.Mac } {
-                match (try run_outputs_window(target, deck, quad, opts.outputs_snapshot, guidance_start(opts.language), opts.page,
-                    opts.preferences, opts.language.is_some())) {
+                match (try run_outputs_window(target, deck, quad, opts.outputs_snapshot, locale, opts.page,
+                    opts.preferences, opts.language.is_some() || opts.language_tag.is_some(), move files)) {
                     .Ok(()) => 0u8,
                     .Err(error) => {
                         std.sys.Stdio.eprintln("freemix-studio: outputs window failed: ${error}")

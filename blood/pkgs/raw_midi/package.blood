@@ -1,0 +1,8 @@
+/// `freemix.raw_midi`: MIDI devices of Linux as the kernel's raw character devices, without ALSA's library.
+Package {
+    name: "freemix.raw_midi"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.automation" }
+    ]
+}

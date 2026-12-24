@@ -1,0 +1,199 @@
+namespace freemix.telestrator_web
+
+// The stream that carries everybody's marks to a page. Nothing is queued: a
+// frame is made from the drawing as it is when the page may have one, and says
+// what changed since the version that page was last sent. A page on a slow
+// line gets fewer and larger frames, never older ones.
+
+/// Shortest time between two frames of one page.
+pub const INK_FRAME_MS: u64 = 25
+/// Longest silence of a healthy stream.
+pub const INK_BEAT_MS: u64 = 1_500
+/// Rights are checked again this often while a stream is open.
+pub const INK_CHECK_MS: u64 = 1_000
+
+pub enum InkStreamAsk {
+    /// A page whose rights were checked. `Claim` must follow at once, on the
+    /// same thread.
+    Offer(InkJoin)
+    Claim(u64)
+    Holds(u64)
+    /// The token to check again, if it is time.
+    Check(u64)
+    Step(u64)
+    /// The device was signed out: its streams and its seats end.
+    End(u64)
+    Leave(u64)
+}
+
+pub enum InkStreamAnswer {
+    No
+    Yes
+    Token(str, freemix.ingress.CallerContext)
+    Frame(http.PullStep, Vec<u8>)
+}
+
+priv fn ink_stream_at(room: InkRoom, request: u64) -> Option<u64> {
+    if request == 0 { return .None }
+    for i in 0..room.streams.len() { if room.streams[i].request == request { return .Some(i) } }
+    .None
+}
+
+priv fn ink_offer(mut room: InkRoom, join: InkJoin, now_ms: u64) -> bool {
+    room.offered = 0
+    room.streams.retain { s => s.request != 0 }
+    let own: u64 = 0
+    let oldest: u64 = 0
+    for s in room.streams {
+        if s.join.caller.principal_id != join.caller.principal_id { continue }
+        if own == 0 { oldest = s.id }
+        own += 1
+    }
+    // A further page of the same person replaces the oldest one.
+    if own >= MAX_INK_STREAMS_EACH { room.streams.retain { s => s.id != oldest } }
+    if room.streams.len() >= MAX_INK_STREAMS { return false }
+    let id = room.next_stream
+    room.next_stream += 1
+    room.offered = id
+    room.streams.push(InkStream {
+        id, join: InkJoin { caller: join.caller, token: join.token.clone(), seat: join.seat, version: join.version },
+        beat_ms: now_ms.saturating_add(INK_BEAT_MS), check_ms: now_ms.saturating_add(INK_CHECK_MS),
+    })
+    true
+}
+
+/// Changes with everything `InkState` says that is not a mark.
+priv fn ink_desk_word(room: InkRoom) -> str {
+    "${room.setups}.${room.ink.seats()}.${room.ink.is_shown()}.${room.ink.is_held()}.${room.closed}"
+}
+
+priv fn ink_step(mut room: InkRoom, request: u64, now_ms: u64) -> (http.PullStep, Vec<u8>) {
+    let out = std.bytes.Bytes.new()
+    let .Some(i) = ink_stream_at(room, request) else { return (http.PullStep.Done, []) }
+    if room.closed || !room.streams[i].ending.is_empty() {
+        let why = if room.closed { "closed" } else { room.streams[i].ending.clone() }
+        http.sse_event(mut out, "end", "", "{\"why\":\"${why}\"}")
+        let _ = room.streams.try_remove(i)
+        return (http.PullStep.Done, out.view_of().to_vec())
+    }
+    if now_ms < room.streams[i].next_ms { return (http.PullStep.Wait, []) }
+    let sent = false
+    if !room.streams[i].greeted {
+        room.streams[i].greeted = true
+        // Before the first change, so that a page knows the stream is open.
+        http.sse_event(mut out, "open", "", "{}")
+        sent = true
+    }
+    let word = ink_desk_word(room)
+    if room.streams[i].desk != word {
+        http.sse_event(mut out, "desk", "", "{}")
+        room.streams[i].desk = word
+        sent = true
+    }
+    if room.streams[i].join.version != room.ink.version() {
+        let changes = room.ink.changes(room.streams[i].join.version)
+        http.sse_event(mut out, "ink", "", std.json.encode(changes))
+        room.streams[i].join.version = changes.version
+        sent = true
+    }
+    if room.streams[i].spots != room.ink.spots_version() {
+        room.streams[i].spots = room.ink.spots_version()
+        http.sse_event(mut out, "spots", "", std.json.encode(room.ink.spots()))
+        sent = true
+    }
+    if !sent && now_ms >= room.streams[i].beat_ms {
+        http.sse_event(mut out, "beat", "", "{}")
+        sent = true
+    }
+    if sent {
+        room.streams[i].next_ms = now_ms.saturating_add(INK_FRAME_MS)
+        room.streams[i].beat_ms = now_ms.saturating_add(INK_BEAT_MS)
+        // Looking on keeps a seat.
+        let _ = room.ink.keep(room.streams[i].join.caller.principal_id, room.streams[i].join.seat, now_ms)
+    }
+    (http.PullStep.Wait, out.view_of().to_vec())
+}
+
+pub fn InkRoom.stream(mut room: InkRoom, ask: InkStreamAsk, now_ms: u64) -> InkStreamAnswer {
+    match ask {
+        .Offer(join) => if !room.closed && ink_offer(mut room, join, now_ms) { .Yes } else { .No },
+        .Claim(request) => {
+            let id = room.offered
+            room.offered = 0
+            if id == 0 || request == 0 { return .No }
+            for s in mut room.streams {
+                if s.id != id { continue }
+                s.request = request
+                return .Yes
+            }
+            .No
+        }
+        .Holds(request) => if ink_stream_at(room, request).is_some() { .Yes } else { .No },
+        .Check(request) => {
+            let .Some(i) = ink_stream_at(room, request) else { return .No }
+            if now_ms < room.streams[i].check_ms { return .No }
+            room.streams[i].check_ms = now_ms.saturating_add(INK_CHECK_MS)
+            .Token(room.streams[i].join.token.clone(), room.streams[i].join.caller)
+        }
+        .Step(request) => {
+            let (step, bytes) = ink_step(mut room, request, now_ms)
+            .Frame(step, move bytes)
+        }
+        .End(request) => {
+            let .Some(i) = ink_stream_at(room, request) else { return .No }
+            let token = room.streams[i].join.token.clone()
+            let person = room.streams[i].join.caller.principal_id
+            for s in mut room.streams { if s.join.token == token { s.ending = "signed_out" } }
+            room.ink.revoke(person, now_ms)
+            .Yes
+        }
+        .Leave(request) => {
+            room.streams.retain { s => s.request != request }
+            .Yes
+        }
+    }
+}
+
+priv fn ink_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Turns the answer to `/draw/events` into a stream. Mount it around
+/// `http.Exchange.FromApp`, so that every check of the application has run.
+/// Without it that answer is empty, and the page asks for changes instead.
+pub layer InkPush: http.Exchange needs { http.Exchange, InkDesk, freemix.api.TokenAuthenticator, std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let ours = std.bytes.eq(req.path(), std.bytes.of_str(INK_EVENTS).view_of())
+        let outcome = http.Exchange.handle(meta, mut req, body)
+        if !ours { return outcome }
+        match move outcome {
+            .Reply(res) => {
+                if res.status != 200 || !(InkDesk.stream(.Claim(meta.request_id), ink_now()) is .Yes) { return .Reply(move res) }
+                let head = http.ResponseHead.new(200)
+                let _ = try head.headers.append("Content-Type", "text/event-stream")
+                for line in std.text.split(res.headers, "\r\n") {
+                    let .Some(at) = (try std.text.find(line, ": ")).ok() else { continue }
+                    let _ = try head.headers.append(line[0..at].clone(), line[at + 2..line.len()].clone())
+                }
+                .Pull { head: move head, flight: http.FlightId.new(meta.request_id) }
+            }
+            other => other,
+        }
+    }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let now = ink_now()
+        if !(InkDesk.stream(.Holds(meta.request_id), now) is .Yes) { return http.Exchange.pull(meta, flight, mut out) }
+        if InkDesk.stream(.Check(meta.request_id), now) is .Token(token, caller) {
+            // A revoked device or a changed role loses its stream and its seats.
+            if freemix.api.TokenAuthenticator.authenticate(token) != .Some(caller) { let _ = InkDesk.stream(.End(meta.request_id), now) }
+        }
+        let .Frame(step, bytes) = InkDesk.stream(.Step(meta.request_id), now) else { return .Done }
+        out.push_bytes(bytes.view_of())
+        step
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        let _ = InkDesk.stream(.Leave(meta.request_id), ink_now())
+        http.Exchange.on_close(meta, reason)
+    }
+    ..
+}

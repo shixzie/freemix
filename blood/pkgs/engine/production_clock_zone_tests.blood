@@ -1,0 +1,152 @@
+namespace freemix.engine
+
+priv const ZK_HOUR: i64 = 3_600_000
+
+priv fn zk_utc(year: i32, month: u8, day: u8, hour: i64, minute: i64 = 0) -> i64 {
+    (freemix.clock.days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60) * 1000
+}
+
+priv fn zk_york() -> freemix.clock.ZoneRules fails { freemix.clock.ZoneError } {
+    let zone = freemix.clock.TimeZone.parse_posix("EST5EDT,M3.2.0,M11.1.0")?
+    freemix.clock.ZoneRules { name: "America/New_York", base: zone.resolve_seconds(freemix.clock.ZONE_HISTORY_START), tail: .Some(zone) }
+}
+
+priv fn zk_put(kind: freemix.model.ProductionClockKind, zone: Option<freemix.clock.ZoneRules> = .None, name: str = "Z") -> ProductionClockEdit {
+    .Put { clock: freemix.model.ProductionClock { id: 7, name: name.clone(), kind }, setup: freemix.model.ProductionClockSetup { clock: 7 }, zone: zone.clone() }
+}
+
+priv fn zk_edit(mut show: ShowState, edit: ProductionClockEdit) -> str {
+    let events: Vec<EngineEvent> = []
+    match edit_production_clock(mut show, edit, mut events) { .Ok(()) => "ok", .Err(why) => why.fields[0].code.clone() }
+}
+
+priv fn zk_read(show: ShowState, utc: Option<i64> = .None) -> (ProductionClockPhase, Option<i64>, str) {
+    let .Some(read) = read_production_clock(show, "Z", utc) else { return (.Unavailable, .None, "gone") }
+    (read.phase, read.value_ms, read.text.clone())
+}
+
+test "zone clocks: local time follows daylight saving the same in every copy of the show" {
+    let show = ShowState.demo()
+    assert zk_edit(mut show, zk_put(.ZoneTime, .Some(zk_york()?))) == "ok"
+    let copy = ShowState.demo()
+    copy.clocks = restore_production_clocks(saved_production_clocks(show), saved_production_clock_setups(show),
+        std.json.decode<Vec<freemix.model.ProductionClockZone>>(std.json.encode(saved_production_clock_zones(show)))?)
+    assert copy.clocks == show.clocks
+    for (at, text) in [(zk_utc(2026, 3, 8, 7) - 1_000, "01:59:59"), (zk_utc(2026, 3, 8, 7), "03:00:00"), (zk_utc(2026, 11, 1, 6) - 1_000, "01:59:59"),
+        (zk_utc(2026, 11, 1, 6), "01:00:00"), (zk_utc(2027, 1, 1, 4, 59), "23:59:00"), (zk_utc(2028, 2, 29, 17), "12:00:00")] {
+        assert zk_read(show, .Some(at)).2 == text && zk_read(copy, .Some(at)) == zk_read(show, .Some(at))
+    }
+    assert zk_read(show).0 == .Unavailable && zk_read(show).2 == "--:--"
+    assert zk_read(show, .Some(std.i64.MIN)).0 == .Running && zk_read(show, .Some(std.i64.MAX)).0 == .Running
+    let events: Vec<EngineEvent> = []
+    assert apply_production_clock(mut show, "Z", .Start, mut events) is .Err(why) && why.fields[0].code == "clock_not_a_timer"
+}
+
+test "zone clocks: counting to and from a wall time holds, runs and passes the target as asked" {
+    let at = freemix.clock.WallTarget { date: .Some(freemix.clock.WallDate { year: 2026, month: 3, day: 8 }), hour: 2, minute: 30 }
+    // 02:30 is skipped that night and means 03:30 EDT, 07:30 UTC.
+    let target = zk_utc(2026, 3, 8, 7, 30)
+    let show = ShowState.demo()
+    assert zk_edit(mut show, zk_put(.ZoneTarget { at }, .Some(zk_york()?))) == "ok"
+    assert zk_read(show, .Some(target - ZK_HOUR)) == (.Running, .Some(ZK_HOUR), "01:00:00")
+    assert zk_read(show, .Some(target - 1)).2 == "00:00:01" && zk_read(show, .Some(target)) == (.Expired, .Some(0), "00:00:00")
+    assert zk_read(show, .Some(target + ZK_HOUR)) == (.Expired, .Some(0), "00:00:00")
+    assert zk_edit(mut show, zk_put(.ZoneTarget { at, overrun: true }, .Some(zk_york()?))) == "ok"
+    assert zk_read(show, .Some(target + ZK_HOUR)) == (.Running, .Some(-ZK_HOUR), "-01:00:00")
+    assert read_production_clock(show, "Z", .Some(target + 1)) is .Some(over) && over.expired
+    assert zk_edit(mut show, zk_put(.ZoneTarget { at, up: true }, .Some(zk_york()?))) == "ok"
+    assert zk_read(show, .Some(target - 5)) == (.Idle, .Some(0), "00:00:00") && zk_read(show, .Some(target + 1_999)) == (.Running, .Some(1_999), "00:00:01")
+    // Every day at noon, over the short night.
+    let noon = freemix.clock.WallTarget { hour: 12, minute: 0 }
+    assert zk_edit(mut show, zk_put(.ZoneTarget { at: noon }, .Some(zk_york()?))) == "ok"
+    assert zk_read(show, .Some(zk_utc(2026, 3, 7, 18))) == (.Running, .Some(22 * ZK_HOUR), "22:00:00")
+}
+
+test "zone clocks: edits undo exactly, and a missing or stray zone and the padlock are refused" {
+    let show = ShowState.demo()
+    let start = show.clone()
+    assert zk_edit(mut show, zk_put(.ZoneTime)) == "invalid_zone" && zk_edit(mut show, zk_put(.ShowElapsed, .Some(zk_york()?))) == "invalid_zone"
+    let broken = zk_york()?
+    broken.base.utc_offset_seconds = 1_000_000
+    assert zk_edit(mut show, zk_put(.ZoneTime, .Some(broken))) == "invalid_zone" && show == start
+    let first = zk_put(.ZoneTime, .Some(zk_york()?))
+    assert zk_edit(mut show, first) == "ok"
+    let before = show.clone()
+    let next = zk_put(.ZoneTime, freemix.clock.ZoneRules.fixed("UTC+05:30"))
+    let .Some(back) = production_clock_inverse(show, next) else { assert false; return }
+    assert zk_edit(mut show, next) == "ok" && zk_read(show, .Some(0)).2 == "05:30:00"
+    assert zk_edit(mut show, back) == "ok" && show == before
+    show.project_locked = true
+    assert zk_edit(mut show, next) == "project_locked" && show.clocks == before.clocks
+}
+
+test "deck clocks: a replay deck shows its place and time left, and holds at the end" {
+    let show = ShowState.demo()
+    assert zk_edit(mut show, zk_put(.ReplayDeck { deck: .Some(2) })) == "ok" && production_clocks_need_decks(show)
+    // No desk, and the show's own deck is live.
+    assert zk_read(show).0 == .Unavailable
+    let a = ReplayDeckTiming { deck: 1, phase: .Paused, position_ms: 1_000, remaining_ms: 9_000 }
+    let b = ReplayDeckTiming { deck: 2, phase: .Playing, position_ms: 4_000, remaining_ms: 12_000 }
+    observe_replay_decks(mut show, .Some([a, b]))
+    assert zk_read(show) == (.Running, .Some(4_000), "00:00:04")
+    assert zk_edit(mut show, zk_put(.ReplayDeck { remaining: true })) == "ok"
+    // Whichever plays: B now, then A once neither does.
+    assert zk_read(show) == (.Running, .Some(12_000), "00:00:12")
+    observe_replay_decks(mut show, .Some([a, ReplayDeckTiming { phase: .Ended, position_ms: 16_000, remaining_ms: 0, ..b }]))
+    assert zk_read(show) == (.Paused, .Some(9_000), "00:00:09")
+    assert zk_edit(mut show, zk_put(.ReplayDeck { deck: .Some(2) })) == "ok" && zk_read(show) == (.Expired, .Some(16_000), "00:00:16")
+    observe_replay_decks(mut show, .Some([a]))
+    assert zk_read(show).0 == .Unavailable
+    assert zk_edit(mut show, zk_put(.ReplayDeck { deck: .Some(3) })) == "out_of_range"
+}
+
+test "deck clocks: the show's own deck counts by its speed where no replay desk is mounted" {
+    let show = ShowState.demo()
+    assert zk_edit(mut show, zk_put(.ReplayDeck { remaining: true })) == "ok"
+    show.replay = ShowReplay { mode: .ReplayOutput, position_ms: 2_000, duration_ms: 10_000, speed_permille: 500, playing: true }
+    assert zk_read(show) == (.Running, .Some(16_000), "00:00:16")
+    let late = tick_frame(show, EngineRuntime.new(), show.current_frame + 1, 0)
+    assert zk_read(late.show).1 is .Some(left) && left < 16_000
+    show.replay.speed_permille = -1_000
+    assert zk_read(show).1 == .Some(2_000)
+    show.replay.position_ms = 10_000
+    show.replay.speed_permille = 1_000
+    show.replay.playing = false
+    assert zk_read(show) == (.Expired, .Some(0), "00:00:00")
+}
+
+test "deck clocks: recording time runs, holds its length when it stops, and starts again" {
+    let show = ShowState.demo()
+    assert zk_edit(mut show, zk_put(.Recorder { slot: 1 })) == "ok" && zk_read(show).0 == .Unavailable
+    let one = RecordingSample { source: .Recorder(1) }
+    observe_recordings(mut show, [one])
+    assert zk_read(show) == (.Idle, .Some(0), "00:00:00")
+    observe_recordings(mut show, [RecordingSample { elapsed_ms: .Some(61_500), ..one }, RecordingSample { source: .Iso, elapsed_ms: .Some(5_000) }])
+    assert zk_read(show) == (.Running, .Some(61_500), "00:01:01")
+    for _ in 0..3 { observe_recordings(mut show, [one, RecordingSample { source: .Iso }]) }
+    assert zk_read(show) == (.Stopped, .Some(61_500), "00:01:01")
+    observe_recordings(mut show, [RecordingSample { elapsed_ms: .Some(40), ..one }, RecordingSample { source: .Iso }])
+    assert zk_read(show) == (.Running, .Some(40), "00:00:00")
+    assert zk_edit(mut show, zk_put(.IsoTake)) == "ok" && zk_read(show) == (.Stopped, .Some(5_000), "00:00:05")
+    // A recorder that is gone has no time.
+    observe_recordings(mut show, [])
+    assert zk_read(show).0 == .Unavailable
+    assert zk_edit(mut show, zk_put(.Recorder { slot: 3 })) == "out_of_range"
+}
+
+test "zone clocks: titles draw the zone's time and the time to a target" {
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Clock", 100, 40, freemix.titles.COLOR_BLACK)
+    template.elements.push(freemix.titles.Element.new_production_clock(freemix.titles.ElementId.new(1), "A", freemix.titles.Bounds.new(0, 0, 100, 20),
+        freemix.titles.ProductionClockSpec.new("Z", .CountUp, 0), freemix.titles.TextStyle.default()))
+    let input = freemix.switcher.input(4)
+    let show = ShowState.demo()
+    show.titles.push(ShowTitle { input, runtime: freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(1))?, template_id: 1, on_air_channel: .None })
+    let noon = zk_utc(2026, 7, 1, 16)
+    let target = freemix.clock.WallTarget { hour: 12, minute: 1 }
+    for (kind, text) in [(freemix.model.ProductionClockKind.ZoneTime, "12:00:00"), (.ZoneTarget { at: target }, "01:00"), (.ZoneTarget { at: target, up: true }, "1439:00")] {
+        assert zk_edit(mut show, zk_put(kind, .Some(zk_york()?))) == "ok"
+        let .Some(scene) = production_clock_scene(show, input, .Some(noon)) else { assert false; return }
+        let .Text { field: .Some(field), .. } = scene.elements[0].kind else { assert false; return }
+        assert scene.value_text(field) == .Some(text.clone())
+    }
+}

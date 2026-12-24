@@ -1,7 +1,8 @@
 namespace freemix.engine
 
 // Overlay channel settings between a project and the switcher (SW-005). The
-// picture on a channel, its running transition and its queue are not saved.
+// picture on a channel and its running transition are not saved. Queues are,
+// and `overlay_queue.blood` loads them.
 
 priv fn loaded_overlay_transition(kind: freemix.model.SavedOverlayTransition) -> freemix.switcher.OverlayTransitionKind {
     match kind {
@@ -75,8 +76,8 @@ priv fn saved_overlay_border(border: freemix.switcher.OverlayBorderPreset) -> fr
     }
 }
 
-/// All eight channels of a freshly loaded show: off, without a source or a
-/// queue. Checks every row first and touches no show, so a refused project
+/// All eight channels of a freshly loaded show: off, without a source, and
+/// still without their queues. Checks every row first and touches no show, so a refused project
 /// leaves the running one alone.
 pub fn loaded_overlay_channels(rows: [freemix.model.OverlayChannelSettings], outputs: [freemix.types.OutputId])
     -> Vec<freemix.switcher.OverlayChannelState> fails { EngineLoadError } {
@@ -119,6 +120,7 @@ pub fn saved_overlay_channels(show: ShowState) -> Vec<freemix.model.OverlayChann
             position: saved_overlay_position(ch.position),
             border: saved_overlay_border(ch.border),
             included_outputs: move included,
+            queue: saved_overlay_queue(show, (i + 1).to_u8()),
         }
         if !row.is_default() { rows.push(move row) }
     }

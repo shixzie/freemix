@@ -156,3 +156,106 @@ test "dsp desk: answers hold the heard rack, and no path, plugin or state" {
     assert dsp_desk_audit(dspc_command(show, .Rack { rack: first.state.rack })) == "{\"operation\":\"dsp_rack\",\"input\":${id}}"
     assert dsp_desk_change(show.inputs[1].id).input.value == id
 }
+
+/// A command by a client that has just read the bus.
+priv fn dspc_bus(show: freemix.engine.ShowState, number: u8, operation: freemix.protocol.DspDeskOperation) -> freemix.protocol.DspDeskCommand {
+    freemix.protocol.DspDeskCommand {
+        input: freemix.protocol.WireInputId { value: 0 }, bus: freemix.protocol.dsp_desk_bus(number), generation: 0,
+        fingerprint: dsp_desk_fingerprint(show.bus_rack(number) ?? freemix.model.StripDsp {}), operation: operation.clone(),
+    }
+}
+
+priv fn dspc_bus_issue(show: freemix.engine.ShowState, command: freemix.protocol.DspDeskCommand, caller: freemix.ingress.CallerContext,
+    expected: Option<u64> = .Some(5)) -> str {
+    match dsp_desk_command(command, show, caller, 5, expected) { .Ok(_) => "", .Err(why) => why.issue.clone() }
+}
+
+test "bus racks: roles, the exact revision and the rack that was read guard a bus" {
+    let show = dspc_show()
+    let audio = dspc_caller(.Audio)
+    let command = dspc_bus(show, 2, .Polarity { inverted: true })
+    assert dspc_bus_issue(show, command, audio) == ""
+    assert dspc_bus_issue(show, command, audio, .None) == "missing_revision" && dspc_bus_issue(show, command, audio, .Some(4)) == "revision_conflict"
+    let roles: Vec<freemix.protocol.Role> = [.Viewer, .Graphics, .Audio, .Operator, .Admin]
+    for role in roles {
+        assert (dspc_bus_issue(show, command, dspc_caller(role)) == "") == role.allows_audio()
+        assert dspc_bus_issue(show, command, dspc_caller(role, true)) == "dsp_forbidden"
+    }
+    // Two operators read the same rack. Only the first one saves.
+    show.bus_dsp[2].limiter.enabled = true
+    assert dspc_bus_issue(show, command, audio) == "dsp_changed"
+    // Another bus is not in the way.
+    show = dspc_show()
+    show.bus_dsp[0].limiter.enabled = true
+    assert dspc_bus_issue(show, command, audio) == ""
+    assert dsp_desk_audit(command) == "{\"operation\":\"dsp_polarity\",\"bus\":2}"
+}
+
+test "bus racks: answers name the bus and hold its rack" {
+    let show = dspc_show()
+    show.bus_dsp[0].limiter.enabled = true
+    show.bus_dsp[7].invert_polarity = true
+    let server = freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: 1, log_id: "log-1" }
+    for number in 0..=7u8 {
+        let bus = freemix.protocol.dsp_desk_bus(number)
+        let query = freemix.protocol.DspDeskQuery { input: freemix.protocol.WireInputId { value: 0 }, bus }
+        let .Ok(m) = dsp_desk_reply(show, server, 5, dspc_caller(.Audio), freemix.protocol.DspDeskRequest { request_id: "q", query }) else { assert false; return }
+        assert m.state.bus == bus && m.state.input.value == 0 && m.state.generation == 0 && !m.state.name.is_empty() && !m.state.locked
+        assert dsp_desk_model(m.state.rack) == show.bus_dsp[number.to_u64()]
+    }
+}
+
+priv fn dspc_send(mut core: ControlCore, key: str, payload: freemix.protocol.CommandPayload, role: freemix.protocol.Role = .Admin)
+    -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
+    let cmd = pc_cmd(key, key, payload)
+    cmd.expected_revision = .Some(core.revision())
+    recovery_submit(mut core, pc_caller(role), cmd)?
+}
+
+test "bus racks: edits commit with a revision, and a new process has them from the journal" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let path = "racks.freemix"
+        let core = ControlCore.new(freemix.engine.from_project(pc_new_project()?)?, pc_new_project()?, aia_config(path))
+        let _ = save_control_project(mut core)?
+        let flat = core.show().bus_dsp.clone()
+        let master = dspc_bus(core.show(), 0, .Limiter { settings: freemix.protocol.DspDeskLimiter { enabled: true, ..freemix.protocol.DspDeskRack.neutral().limiter } })
+        assert pc_accepted_revision(dspc_send(mut core, "m", .Dsp { operation: master.clone() })?) == 1
+        assert pc_accepted_revision(dspc_send(mut core, "a", .Dsp { operation: dspc_bus(core.show(), 7, .Polarity { inverted: true }) })?) == 2
+        // The rack that `master` was made from is gone.
+        assert dspc_send(mut core, "late", .Dsp { operation: master })? is .Rejected { fields, .. } && fields[0].code == "dsp_changed"
+        let now = core.show().bus_dsp.clone()
+        assert now[0].limiter.enabled && now[7].invert_polarity && core.revision() == 2
+        let back = recover_control_core(aia_config(path), path)?
+        assert back.revision() == 2 && back.show().bus_dsp == now
+        assert dspc_send(mut core, "undo-1", .Undo { expected_edit: edit_history_from_show(core.show(), core.revision()).next_undo ?? 0 })? is .Accepted { .. }
+        assert core.show().bus_dsp[0] == now[0] && core.show().bus_dsp[7] == flat[7]
+        assert dspc_send(mut core, "undo-2", .Undo { expected_edit: edit_history_from_show(core.show(), core.revision()).next_undo ?? 0 })? is .Accepted { .. } && core.show().bus_dsp == flat
+        assert dspc_send(mut core, "redo", .Redo { expected_edit: edit_history_from_show(core.show(), core.revision()).next_redo ?? 0 })? is .Accepted { .. } && core.show().bus_dsp[0] == now[0]
+        // A full save writes both kinds where projects always had them.
+        let project = project_from_show(pc_new_project()?, core.show())
+        assert project.master_audio_dsp == now[0] && freemix.engine.loaded_bus_dsp(project) == core.show().bus_dsp
+    }
+}
+
+test "bus racks: a project that is loaded and saved keeps its bytes" {
+    let project = pc_new_project()?
+    project.master_audio_dsp.compressor.enabled = true
+    project.aux_buses.buses[3].dsp.eq.enabled = true
+    let show = freemix.engine.from_project(project)?
+    let saved = project_from_show(project, show)
+    assert std.json.encode(saved.master_audio_dsp) == std.json.encode(project.master_audio_dsp)
+    assert std.json.encode(saved.aux_buses) == std.json.encode(project.aux_buses)
+}
+
+test "bus racks: retry key" {
+    provide { RkHost } {
+        let show = rk_core(.Outputs, "")?.show()
+        let good = dspc_bus(show, 1, .Eq { enabled: true })
+        let old = good.clone()
+        old.fingerprint ^= 1
+        assert rk_family("bus racks", .Outputs, [
+            rk_case("older rack", .Dsp { operation: old }, .Dsp { operation: good.clone() }, "dsp_changed"),
+            rk_padlock(.Dsp { operation: good.clone() }),
+        ])?
+    }
+}

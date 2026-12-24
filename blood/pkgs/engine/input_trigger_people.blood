@@ -1,0 +1,227 @@
+namespace freemix.engine
+
+// Guests' calls and the active speaker, for trigger rules (IN-027).
+//
+// The host reports both once a tick: which inputs carry a guest with an open
+// line, and the level of every strip after its fader, mute and gain sharing.
+// So a microphone that automix or the operator holds down is no speaker.
+//
+// One input at most is the active speaker. Only people compete: inputs with a
+// guest, enabled microphones of an automix group, and inputs with an armed
+// speech rule. Music on any other input never takes the role.
+//
+//   take it   SPEAKER_OPEN_MILLIDB or more, for SPEAKER_ATTACK_MS without a
+//             gap. While somebody else is still speaking it also takes
+//             SPEAKER_LEAD_MILLIDB more than they have.
+//   keep it   for SPEAKER_HOLD_MS at least, and as long as the level is
+//             SPEAKER_KEEP_MILLIDB or more and nobody else takes it.
+//   lose it   after SPEAKER_RELEASE_MS below SPEAKER_KEEP_MILLIDB, or at once
+//             when the input stops being a person: its guest left, or it was
+//             closed or replaced.
+//
+// The hold bounds the rate: nobody but a person who goes away changes the
+// role more than once in SPEAKER_HOLD_MS, whatever the levels do.
+
+pub const SPEAKER_OPEN_MILLIDB: i64 = -40_000
+pub const SPEAKER_KEEP_MILLIDB: i64 = -46_000
+pub const SPEAKER_LEAD_MILLIDB: i64 = 6_000
+pub const SPEAKER_ATTACK_MS: u64 = 200
+pub const SPEAKER_HOLD_MS: u64 = 1_000
+pub const SPEAKER_RELEASE_MS: u64 = 1_500
+/// What a muted strip counts as.
+pub const SPEAKER_SILENT_MILLIDB: i64 = -120_000
+
+/// An input that carries a guest with an open line. `call` tells guests
+/// apart; a guest who connects again keeps it.
+@derive(Copy, Eq, Show)
+pub struct InputTriggerCall {
+    pub input: freemix.types.InputId
+    pub generation: u64
+    pub call: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct InputTriggerLevel {
+    pub input: freemix.types.InputId
+    pub generation: u64
+    pub level_millidb: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct SpeakerSeat {
+    pub input: freemix.types.InputId
+    pub generation: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct SpeakerChange {
+    pub stopped: Option<SpeakerSeat> = .None
+    pub started: Option<SpeakerSeat> = .None
+}
+
+/// Pure: the same levels at the same times give the same speakers.
+@derive(Copy, Eq, Show)
+pub struct SpeakerState {
+    pub current: Option<SpeakerSeat> = .None
+    priv since_ms: u64 = 0
+    /// Since when the current speaker is below the level that keeps the role.
+    priv quiet_ms: Option<u64> = .None
+    /// Who may take over, and since when.
+    priv rival: Option<SpeakerSeat> = .None
+    priv rival_ms: u64 = 0
+}
+
+priv fn speaker_level(people: [InputTriggerLevel], seat: SpeakerSeat) -> Option<i64> {
+    for row in people { if row.input == seat.input && row.generation == seat.generation { return .Some(row.level_millidb) } }
+    .None
+}
+
+/// One tick. `people` are only those who compete.
+pub fn SpeakerState.advance(mut state: SpeakerState, people: [InputTriggerLevel], now_ms: u64) -> SpeakerChange {
+    let change = SpeakerChange {}
+    let floor = SPEAKER_OPEN_MILLIDB
+    if state.current is .Some(seat) {
+        if speaker_level(people, seat) is .Some(level) {
+            if level >= SPEAKER_KEEP_MILLIDB {
+                state.quiet_ms = .None
+                floor = std.num.max(floor, level + SPEAKER_LEAD_MILLIDB)
+            } else if state.quiet_ms.is_none() { state.quiet_ms = .Some(now_ms) }
+        } else {
+            change.stopped = .Some(seat)
+            state.current = .None
+            state.quiet_ms = .None
+        }
+    }
+    // A rival stays the rival unless another is clearly louder, so two of
+    // them who are about equal do not keep each other out.
+    let best: Option<InputTriggerLevel> = .None
+    let kept: Option<i64> = .None
+    for row in people {
+        let seat = SpeakerSeat { input: row.input, generation: row.generation }
+        if row.level_millidb < floor || state.current == .Some(seat) { continue }
+        if state.rival == .Some(seat) { kept = .Some(row.level_millidb) }
+        if best is .Some(top) && row.level_millidb <= top.level_millidb { continue }
+        best = .Some(row)
+    }
+    if best is .Some(top) {
+        if kept.is_none() || top.level_millidb >= (kept ?? 0) + SPEAKER_LEAD_MILLIDB {
+            state.rival = .Some(SpeakerSeat { input: top.input, generation: top.generation })
+            state.rival_ms = now_ms
+        }
+    } else { state.rival = .None }
+
+    let held = now_ms.saturating_sub(state.since_ms) >= SPEAKER_HOLD_MS
+    if state.current.is_some() && !held { return change }
+    if state.rival is .Some(next) && now_ms.saturating_sub(state.rival_ms) >= SPEAKER_ATTACK_MS {
+        if state.current.is_some() { change.stopped = state.current }
+        change.started = .Some(next)
+        state.current = .Some(next)
+        state.since_ms = now_ms
+        state.quiet_ms = .None
+        state.rival = .None
+        return change
+    }
+    if state.current.is_some() && state.quiet_ms is .Some(since) && now_ms.saturating_sub(since) >= SPEAKER_RELEASE_MS {
+        change.stopped = state.current
+        state.current = .None
+        state.quiet_ms = .None
+    }
+    change
+}
+
+/// What the host said last.
+priv struct TriggerPeople {
+    /// None until the first report, which is only a starting point.
+    calls: Option<Vec<InputTriggerCall>> = .None
+    speaker: SpeakerState = SpeakerState {}
+}
+
+/// The host gives a guest only an input without a picture or sound of its own.
+priv fn trigger_carries_call(row: ShowInput) -> bool {
+    match row.saved_kind {
+        .Some(.Color) | .Some(.Simulated { audio: .Silence, .. }) => true,
+        .Some(_) => false,
+        .None => row.source is .Color { .. } | .Bars,
+    }
+}
+
+priv fn InputTriggerWatch.has_person(watch: InputTriggerWatch, show: ShowState, input: freemix.types.InputId) -> bool {
+    if watch.people.calls is .Some(calls) && (calls.any { call => call.input == input }) { return true }
+    if show.mic_automix is .Some(config) {
+        for group in config.groups {
+            if group.enabled && (group.members.any { member => member.enabled && member.input == input }) { return true }
+        }
+    }
+    for i in 0..watch.rules.len() {
+        if watch.bound[i] && watch.rules[i].input == input && watch.rules[i].event.is_speech() { return true }
+    }
+    false
+}
+
+/// Whether anybody could be the active speaker. A host may leave the levels
+/// out while this is false.
+pub fn InputTriggerWatch.wants_levels(watch: InputTriggerWatch, show: ShowState) -> bool {
+    watch.people.speaker.current.is_some() || show.mic_automix.is_some() || (watch.people.calls is .Some(calls) && !calls.is_empty()) ||
+        (watch.rules.any { rule => rule.event.is_speech() })
+}
+
+pub fn InputTriggerWatch.speaker(watch: InputTriggerWatch) -> Option<freemix.types.InputId> {
+    if watch.people.speaker.current is .Some(seat) { .Some(seat.input) } else { .None }
+}
+
+priv fn InputTriggerWatch.report_person(mut watch: InputTriggerWatch, show: ShowState, frame: u64, input: freemix.types.InputId,
+    generation: u64, event: freemix.model.InputTriggerEvent) {
+    // What happened to an earlier opening of the input is not for its rules.
+    if watch.is_off() || !(show.input_index(input) is .Some(i) && show.inputs[i].generation == generation) { return }
+    report_trigger_input(mut watch, show, frame, input, event)
+}
+
+/// The calls as they are now, once a tick. A guest who takes the place of
+/// another ends one call and starts the next.
+pub fn InputTriggerWatch.observe_calls(mut watch: InputTriggerWatch, show: ShowState, calls: [InputTriggerCall], frame: u64) {
+    if watch.people.calls is .Some(known) && known.is_empty() && calls.is_empty() { return }
+    let before = watch.people.calls.take()
+    watch.people.calls = .Some(calls.to_vec())
+    let .Some(old) = before else { return }
+    for was in old {
+        if !(calls.any { call => call == was }) { watch.report_person(show, frame, was.input, was.generation, .CallDisconnected) }
+    }
+    for call in calls {
+        if !old.contains(call) { watch.report_person(show, frame, call.input, call.generation, .CallConnected) }
+    }
+}
+
+/// The levels of all strips, once a tick and after `observe_calls`. Leave it
+/// out for a tick that was not mixed.
+pub fn InputTriggerWatch.observe_levels(mut watch: InputTriggerWatch, show: ShowState, levels: [InputTriggerLevel], frame: u64, now_ms: u64) {
+    let people: Vec<InputTriggerLevel> = []
+    for row in levels {
+        let .Some(i) = show.input_index(row.input) else { continue }
+        if show.inputs[i].generation != row.generation || show.inputs[i].lifecycle.closed || !watch.has_person(show, row.input) { continue }
+        let level = if show.inputs[i].strip.muted { SPEAKER_SILENT_MILLIDB } else { row.level_millidb }
+        people.push(InputTriggerLevel { level_millidb: level, ..row })
+    }
+    let change = watch.people.speaker.advance(people.view_of(), now_ms)
+    if change.stopped is .Some(seat) { watch.report_person(show, frame, seat.input, seat.generation, .SpeakerStopped) }
+    if change.started is .Some(seat) { watch.report_person(show, frame, seat.input, seat.generation, .SpeakerStarted) }
+}
+
+/// What decides how loud each possible speaker is, apart from the voice. If a
+/// trigger's action changes it, the next change of speaker may be its doing.
+@derive(Eq)
+pub struct SpeakerControls {
+    priv strips: Vec<(freemix.types.InputId, EngineStrip, bool)>
+}
+
+/// `follows_video` says whether the mixer fades strips with Program.
+pub fn InputTriggerWatch.speaker_controls(watch: InputTriggerWatch, show: ShowState, follows_video: bool) -> SpeakerControls {
+    let out: Vec<(freemix.types.InputId, EngineStrip, bool)> = []
+    if (watch.rules.any { rule => rule.event.is_speech() }) {
+        for row in show.inputs {
+            if !watch.has_person(show, row.id) { continue }
+            let on = follows_video && row.strip.follow_video && show.current_program() == .Some(row.id)
+            out.push((row.id, row.strip.clone(), on))
+        }
+    }
+    SpeakerControls { strips: move out }
+}

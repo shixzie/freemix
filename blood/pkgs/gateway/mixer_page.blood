@@ -52,9 +52,9 @@ priv fn mixer_seat(ctx: Context, state: freemix.api.ApiStatusView, seat: MixerSe
     let strip = seat.target is .Strip(_)
     let typed: Option<MixerDraft> = .None
     if draft is .Some(d) && d.target == seat.target { typed = .Some(d.clone()) }
-    let out = "<section id='${key}' aria-labelledby='name-${key}'><h3 id='name-${key}'>${name}</h3><p>"
-    if !seat.label.is_empty() && seat.label != seat.name { out.push("${esc(seat.label)} · ") }
-    out.push("<span class='value'>${mixer_db(es, seat.gain)} dB</span>")
+    let out = "<section id='${key}' aria-labelledby='name-${key}'><h3 id='name-${key}'><bdi>${name}</bdi></h3><p>"
+    if !seat.label.is_empty() && seat.label != seat.name { out.push("${named(seat.label)} · ") }
+    out.push("<span class='value'>${tr(es, mixer_db(false, seat.gain), mixer_db(true, seat.gain))} dB</span>")
     if seat.muted { out.push(" <span class='hot'>${tr(es, "Muted", "Silenciado")}</span>") }
     if seat.soloed { out.push(" <span class='hot'>Solo</span>") }
     if strip && seat.follow { out.push(" <span class='badge'>${tr(es, "Follows video", "Sigue al vídeo")}</span>") }

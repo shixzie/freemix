@@ -1,0 +1,185 @@
+namespace freemix_cli_main
+
+// `support-bundle OUT`: a sanitized archive for whoever helps with a problem
+// (RC-015). The daemon cleans and checks its part before a byte leaves it.
+// Everything is checked here once more, together with what a closed project
+// adds, against every secret this side knows. Only then is anything written.
+
+@derive(Eq, Show)
+pub struct SupportCli {
+    /// A `.zip` file, or else a folder. Neither may exist.
+    pub out: str
+    pub control: Option<str> = .None
+    pub project: Option<str> = .None
+    pub keep_addresses: bool = false
+    pub timeout_ms: u64 = 20_000
+}
+
+pub const SUPPORT_USAGE: str = "support-bundle OUT.zip|OUT_FOLDER [--control 127.0.0.1:PORT] [--project show.freemix] [--keep-addresses] [--timeout-ms N]"
+
+/// `args[0]` is `support-bundle`.
+pub fn parse_support_cli(args: [str]) -> SupportCli fails { CliUsageError } {
+    let out = SupportCli { out: "" }
+    let timeout = false
+    let i: u64 = 1
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if word == "--keep-addresses" && !out.keep_addresses {
+            out.keep_addresses = true
+            continue
+        }
+        if !word.starts_with("--") {
+            if !out.out.is_empty() || word.is_empty() { fail remote_usage(SUPPORT_USAGE) }
+            out.out = word
+            continue
+        }
+        if i >= args.len() { fail remote_usage(SUPPORT_USAGE) }
+        let value = args[i].clone()
+        i += 1
+        if word == "--control" && out.control.is_none() {
+            let _ = remote_address(value)?
+            out.control = .Some(value)
+        } else if word == "--project" && out.project.is_none() { out.project = .Some(value) }
+        else if word == "--timeout-ms" && !timeout {
+            timeout = true
+            out.timeout_ms = remote_number(value, "timeout", 100, 60_000)?
+        } else { fail remote_usage(SUPPORT_USAGE) }
+    }
+    if out.out.is_empty() { fail remote_usage(SUPPORT_USAGE) }
+    if out.control.is_none() && out.project.is_none() { fail remote_usage("support-bundle needs --control, --project or both") }
+    out
+}
+
+pub fn support_help() -> str {
+    let out: str = "\nSupport bundle:\n"
+    out.push("  freemix-cli ${SUPPORT_USAGE}\n")
+    out.push("  Versions, counters, alerts, output and journal states and the project's counts, without keys, tokens, names,\n")
+    out.push("  addresses or paths. With --control the daemon gathers it, which needs operator access and ${REMOTE_TOKEN_ENV}.\n")
+    out.push("  With --project a closed project is described too. If a known secret is found at the end, nothing is written.\n")
+    out
+}
+
+/// Fetches the daemon's archive in parts and checks it against its digest.
+priv fn support_fetch(control: str, keep_addresses: bool, timeout_ms: u64) -> freemix.observability.SupportArchive
+    needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let addr = remote_address(control) catch { e => fail CliFailure.domain(e.message) }
+    let token = remote_token()?
+    let until = remote_now() + timeout_ms
+    let limit = std.os.Timespec { sec: (timeout_ms / 1_000).to_i64(), nsec: (timeout_ms % 1_000 * 1_000_000).to_i64() }
+    let fd = std.sys.Net.connect(addr, .Some(limit)) catch { _ => fail CliFailure.domain("cannot reach the control listener") }
+    defer std.sys.Net.close_quiet(move fd)
+    let w = RemoteWire { rx: freemix.transport.TcpLineSplitter.new(), lines: [], server: .None, sent: false, secrets: [token.clone()].to_vec() }
+    let _ = remote_hello(fd, mut w, token, .Operator, until)?
+    let .Support(started) = statistics_ask(fd, mut w, .SupportStart { keep_addresses }, until)? else { fail CliFailure.domain("unexpected statistics answer") }
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let .Support(part) = statistics_ask(fd, mut w, .SupportRead { bundle: started.bundle, offset: bytes.len() }, until)? else {
+            fail CliFailure.domain("unexpected statistics answer")
+        }
+        match part.state {
+            .Refused { message } => fail CliFailure.domain(remote_text(w, message)),
+            .Gathering => std.tasks.sleep(std.time.millis(50)) catch { _ => fail CliFailure.domain("cancelled") },
+            .Ready { bytes: total, sha256 } => {
+                if part.offset != bytes.len() || total > freemix.protocol.MAX_SUPPORT_TOTAL_BYTES { fail CliFailure.domain("the daemon sent an invalid bundle") }
+                let data = std.enc.base64_decode_vec(std.bytes.of_str(part.data), .Standard) catch { _ => fail CliFailure.domain("the daemon sent an invalid bundle") }
+                // No progress would ask for ever.
+                if bytes.len() < total && data.is_empty() || bytes.len() + data.len() > total { fail CliFailure.domain("the daemon sent an invalid bundle") }
+                bytes.push_bytes(data.view_of())
+                if bytes.len() < total { continue }
+                let text = bytes.to_str() ?? ""
+                if freemix.observability.support_digest(text) != sha256 { fail CliFailure.domain("the bundle was damaged on the way") }
+                let archive = std.json.decode<freemix.observability.SupportArchive>(text) catch { _ => fail CliFailure.domain("the daemon sent an invalid bundle") }
+                if !archive.verify() { fail CliFailure.domain("the bundle does not match its manifest") }
+                return archive
+            }
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct ProjectFacts {
+    schema: u64
+    revision: u64
+    inputs: u64
+    input_kinds: Vec<str>
+    scenes: u64
+    outputs: u64
+    stream_targets: u64
+    cue_lists: u64
+    scripts: u64
+    locked: bool
+}
+
+priv fn kind_word(value: std.json.Value) -> str {
+    match value {
+        .Str { value: word } => word.clone(),
+        .Object { keys, .. } => if keys.len() == 1 { keys[0].clone() } else { "other" },
+        _ => "other",
+    }
+}
+
+/// Reads without healing or locking, as `status` does.
+priv fn project_facts(path: str, mut secrets: freemix.observability.SupportSecrets) -> str needs { std.sys.Fs } fails { CliFailure } {
+    let loaded = load_session(path)?
+    let p = loaded.project
+    secrets.register_document(std.json.Value.parse(std.json.encode(p)) catch { _ => fail CliFailure.domain("cannot read the project") })
+    let kinds: Vec<str> = []
+    for input in p.inputs {
+        kinds.push(if (try std.json.Value.parse(std.json.encode(input.kind))) is .Ok(v) { kind_word(v) } else { "other" })
+        secrets.register_name(input.name)
+    }
+    std.json.encode(ProjectFacts { schema: p.schema_version, revision: loaded.revision, inputs: p.inputs.len(), input_kinds: kinds,
+        scenes: p.scenes.len(), outputs: p.outputs.len(), stream_targets: p.stream_targets.len(), cue_lists: p.cue_lists.len(),
+        scripts: p.scripts.len(), locked: p.locked })
+}
+
+/// Joins both halves, seals them again and writes them, or writes nothing.
+pub fn support_bundle(call: SupportCli, home: str, wall: std.time.Timestamp) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks, std.sys.Fs } fails { CliFailure } {
+    if (try std.sys.Fs.exists(call.out)) != .Ok(false) { fail CliFailure.domain("the destination already exists; nothing was written") }
+    let secrets = freemix.observability.SupportSecrets.new()
+    if std.sys.Env.var(REMOTE_TOKEN_ENV) is .Some(token) { secrets.register(token) }
+    if std.sys.Env.var(REMOTE_PIN_ENV) is .Some(pin) { secrets.register(pin) }
+    let local: Option<str> = if call.project is .Some(path) { .Some(project_facts(path, mut secrets)?) } else { .None }
+    let draft = freemix.observability.SupportDraft.new(secrets, [home.clone()], call.keep_addresses)
+    draft.add("cli.json", "{\"protocol\":${std.json.encode(freemix.protocol.CURRENT_PROTOCOL_VERSION)},\"schema\":${freemix.model.CURRENT_SCHEMA_VERSION}}")
+    if call.control is .Some(control) {
+        for file in support_fetch(control, call.keep_addresses, call.timeout_ms)?.files {
+            draft.add(if file.name == "manifest.json" { "daemon-manifest.json" } else { file.name.clone() }, file.text)
+        }
+    }
+    if local is .Some(text) { draft.add("closed-project.json", text) }
+    let archive = draft.seal(std.time.format_rfc3339(wall)) catch { e => fail CliFailure.domain("${e.message()}; nothing was written") }
+    write_support(call.out, archive)?
+    let bytes: u64 = 0
+    for file in archive.files { bytes += file.text.len() }
+    "support bundle written: ${archive.files.len()} files, ${bytes} bytes\n"
+}
+
+/// The archive appears under its name whole or not at all.
+priv fn write_support(out: str, archive: freemix.observability.SupportArchive) needs { std.sys.Fs } fails { CliFailure } {
+    if out.ends_with(".zip") {
+        let parts: Vec<(str, str)> = []
+        for file in archive.files { parts.push((file.name.clone(), file.text.clone())) }
+        let bytes = freemix.presentations.write_stored_zip(parts)
+        std.sys.Fs.write_atomic(out, bytes.view_of()) catch { _ => fail CliFailure.domain("cannot write the support bundle") }
+        return
+    }
+    let draft = "${out}.partial"
+    std.sys.Fs.create_dir_mode(draft, 0o700) catch { _ => fail CliFailure.domain("cannot create ${out}.partial; remove an earlier attempt first") }
+    for file in archive.files {
+        std.sys.Fs.write_atomic("${draft}/${file.name}", file.text) catch { _ => fail CliFailure.domain("cannot write the support bundle; ${out}.partial is incomplete") }
+    }
+    std.sys.Fs.rename(draft, out) catch { _ => fail CliFailure.domain("cannot finish the support bundle") }
+}
+
+priv fn run_support(args: [str]) -> CliOutcome needs { std.sys.Host, std.tasks.Tasks } {
+    let call = parse_support_cli(args) catch {
+        e => return CliOutcome { exit_code: 2, stdout: "", stderr: "error: ${e.message}\nrun `freemix-cli help` for usage" }
+    }
+    let text = support_bundle(call, std.sys.Env.var("HOME") ?? "", std.sys.Clock.wall()) catch {
+        e => return CliOutcome { exit_code: e.code, stdout: "", stderr: "error: ${e.message}" }
+    }
+    CliOutcome.success(text)
+}

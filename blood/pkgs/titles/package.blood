@@ -2,6 +2,7 @@ Package {
     name: "freemix.titles"
     deps: [
         Dep { name: "freemix.types" }
+        Dep { name: "freemix.animation" }
         Dep { name: "image", source: .Blood, allow_ffi: true }
     ]
     test_deps: [

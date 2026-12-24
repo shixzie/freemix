@@ -6,7 +6,11 @@ namespace freemixd_main
 priv const GUEST_VOICE_HELP: str = "  --guest-voice ID[,ID...]       admit remote guests at /guest and let a producer put them on these\n                                open colour or silent test pattern inputs (up to 8). Requires\n                                --native-media, --web-listen with TLS and an Admin token; an\n                                administrator opens the lobby and invites\n"
 
 @derive(Eq)
-priv struct GuestLaunch { inputs: Vec<u64> = [] }
+priv struct GuestLaunch {
+    inputs: Vec<u64> = []
+    /// `IP:PORT` for WebRTC.
+    rtc: Option<str> = .None
+}
 
 priv fn guest_enabled(launch: GuestLaunch) -> bool { !launch.inputs.is_empty() }
 
@@ -20,19 +24,26 @@ priv fn take_guest_options(args: Vec<str>) -> (Vec<str>, GuestLaunch) fails { fr
         let split = std.text.find(raw, "=") ?? raw.len()
         let name = raw[0..split].clone()
         at += 1
-        if name != TALK_VOICE_OPTION {
+        if name != TALK_VOICE_OPTION && name != GUEST_RTC_OPTION {
             rest.push(raw.clone())
             continue
         }
-        if guest_enabled(launch) { fail talk_option_error("duplicate option `${TALK_VOICE_OPTION}`") }
+        if (name == GUEST_RTC_OPTION && launch.rtc is .Some(_)) || (name == TALK_VOICE_OPTION && guest_enabled(launch)) {
+            fail talk_option_error("duplicate option `${name}`")
+        }
         let value: str = ""
         if split < raw.len() { value = raw[split + 1..].clone() }
         else if at < args.len() && !args[at].starts_with("--") {
             value = args[at].clone()
             at += 1
         }
-        if value.is_empty() { fail talk_option_error("missing value for ${TALK_VOICE_OPTION}") }
-        launch.inputs = parse_talk_grants(value)?
+        if value.is_empty() { fail talk_option_error("missing value for ${name}") }
+        if name == GUEST_RTC_OPTION {
+            if freemix.guest_media.rtc_listen_address(value) is .None {
+                fail talk_option_error("${GUEST_RTC_OPTION} needs one IP address of this computer and a port, such as 192.168.1.20:5004")
+            }
+            launch.rtc = .Some(value)
+        } else { launch.inputs = parse_talk_grants(value)? }
     }
     (rest, launch)
 }
@@ -40,7 +51,10 @@ priv fn take_guest_options(args: Vec<str>) -> (Vec<str>, GuestLaunch) fails { fr
 /// After every option is known. Only an administrator can open the lobby, so
 /// guests without one could never be let in.
 priv fn check_guest_launch(launch: GuestLaunch, native: bool, tls: bool, admin: bool) fails { freemix.daemon_arguments.ArgError } {
-    if !guest_enabled(launch) { return }
+    if !guest_enabled(launch) {
+        if launch.rtc is .Some(_) { fail talk_option_error("${GUEST_RTC_OPTION} requires ${TALK_VOICE_OPTION}") }
+        return
+    }
     if !native { fail talk_option_error("${TALK_VOICE_OPTION} requires --native-media") }
     if !tls { fail talk_option_error("${TALK_VOICE_OPTION} requires --web-listen with TLS") }
     if !admin { fail talk_option_error("${TALK_VOICE_OPTION} requires --control-listen and an Admin token") }

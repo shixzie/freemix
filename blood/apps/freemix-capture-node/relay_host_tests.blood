@@ -75,7 +75,7 @@ priv fn tool_answer(args: Vec<str>, p: freemix.io.MacHelperPermission) -> (Vec<u
     (out, done)
 }
 
-priv layer ToolBench.Memory: freemix.process.Processes, ToolBench {
+priv layer ToolBenchMemory: freemix.process.Processes, ToolBench {
     let rows: std.sync.Mutex<Vec<ToolChild>> = std.sync.Mutex.new([])
     let allowed: std.sync.Mutex<freemix.io.MacHelperPermission> = std.sync.Mutex.new(freemix.io.MacHelperPermission.Granted)
     fn permission(p: freemix.io.MacHelperPermission) { allowed.with { mut a => a = p } }
@@ -196,7 +196,7 @@ priv fn bench_host() -> RelayHost needs { std.sys.Fs }
         fail freemix.capture_node.RelayFault.Config
     }
     std.sys.Fs.write_atomic("token", b"0123456789abcdef0123456789abcdef\n")?
-    let .Some(token) = read_relay_token(options.token_file) else { fail freemix.capture_node.RelayFault.Denied }
+    let .Some(token) = read_relay_token(options.token_file ?? "") else { fail freemix.capture_node.RelayFault.Denied }
     std.sys.Fs.write_atomic("helper", b"fixture")?
     let h = relay_host_new(options, token)?
     h.camera = .Some(HostProgram { path: "helper", stamp: std.sys.Fs.lstat("helper")? })
@@ -224,7 +224,7 @@ priv fn bench_choice(key: str) -> freemix.capture_node.RelayChoice {
 
 /// Ten milliseconds a turn. Returns the time after.
 priv fn bench_run(mut h: RelayHost, mut d: freemix.capture_node.RelayDesk, from: u64, turns: u64) -> u64
-    needs { std.sys.Fs, std.sys.Stdio, freemix.process.Processes, ScreenAccess, freemix.capture_node.RelayLink,
+    needs { std.sys.Fs, std.sys.Stdio, freemix.process.Processes, ScreenAccess, Desktop, std.sys.Clock, std.tasks.Tasks, freemix.capture_node.RelayLink,
         freemix.capture_node.RelayGate } {
     for i in 0..turns {
         let now = (from + i * 10) * 1_000_000
@@ -266,7 +266,7 @@ test "relay app: options name every source and never repeat a value" {
 }
 
 test "relay app: the studio opens a camera and a screen and gets their pictures and sound" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, ToolBench.Memory, FixedAccess(true), BenchLink,
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
         freemix.capture_node.RelayGate.Table(bench_grants()) } {
         let h = bench_host()?
         let d = bench_desk()?
@@ -322,7 +322,7 @@ test "relay app: the studio opens a camera and a screen and gets their pictures 
 }
 
 test "relay app: nothing is listed or captured without the system's permission" {
-    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, std.sys.Stdio.Capture, ToolBench.Memory, FixedAccess(false), BenchLink,
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(false), DesktopNone, std.tasks.Tasks.Deterministic, BenchLink,
         freemix.capture_node.RelayGate.Table(bench_grants()) } {
         ToolBench.permission(.PromptRequired)
         let h = bench_host()?
@@ -340,7 +340,7 @@ test "relay app: nothing is listed or captured without the system's permission" 
 }
 
 test "relay app: a stopped helper is replaced and a changed one is not run" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, ToolBench.Memory, FixedAccess(true), BenchLink,
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
         freemix.capture_node.RelayGate.Table(bench_grants()) } {
         let h = bench_host()?
         let d = bench_desk()?
@@ -363,5 +363,94 @@ test "relay app: a stopped helper is replaced and a changed one is not run" {
         assert d.report(2) is .Some(r) && r.pictures == 2
         host_finish(mut h, now * 1_000_000)
         assert ToolBench.live() == 0
+    }
+}
+
+/// A Linux desktop with one screen and one window, which closes when told.
+priv service FakeDesktop {
+    fn shut_window()
+    fn open_feeds() -> u64
+}
+
+priv layer DesktopFake: Desktop, FakeDesktop {
+    let feeds: std.sync.Mutex<Vec<DesktopWish>> = std.sync.Mutex.new([])
+    let gone: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn shut_window() { gone.with { mut g => g = true } }
+    fn open_feeds() -> u64 { feeds.with { f => f.len() } }
+    fn on() -> bool { true }
+    fn list() -> Option<Vec<freemix.capture_node.RelayScreenRow>> {
+        let rows: Vec<freemix.capture_node.RelayScreenRow> = [freemix.capture_node.RelayScreenRow {
+            window: false, id: 1, pid: 0, width: 32, height: 16, name: "HDMI-1", title: "",
+        }]
+        if !(gone.with { g => g }) {
+            rows.push(freemix.capture_node.RelayScreenRow { window: true, id: 4_194_311, pid: 9, width: 48, height: 32, name: "XTerm", title: "shell" })
+        }
+        .Some(rows)
+    }
+    fn open(wish: DesktopWish) -> Option<u64> {
+        feeds.with { mut f => f.push(wish) }
+        .Some(wish.id)
+    }
+    fn poll() {}
+    fn read(feed: u64, sound: bool) -> DesktopTake {
+        let shut = gone.with { g => g }
+        let wish = feeds.with { f =>
+            let found: Option<DesktopWish> = .None
+            for w in f { if w.id == feed { found = .Some(w) } }
+            found
+        }
+        let .Some(w) = wish else { return DesktopTake { over: true } }
+        if w.window && shut { return DesktopTake { over: true } }
+        DesktopTake {
+            picture: .Some(Vec.filled(w.width * w.height * 4, if w.window { 90u8 } else { 40u8 })),
+            sound: if sound { .Some(Vec.filled(960, 0.5f32)) } else { .None },
+        }
+    }
+    fn close(feed: u64) { feeds.with { mut f => f.retain { w => w.id != feed } } }
+}
+
+test "relay pictures: a Linux desktop shares its screen and a window without a helper until the window closes" {
+    let args = bench_args()
+    let linux: Vec<str> = []
+    let skip = false
+    for a in args {
+        if skip { skip = false; continue }
+        if a == "--camera-helper" || a == "--camera" || a == "--camera-format" || a == "--microphone" || a == "--screen-helper" || a == "--screen" || a == "--window" {
+            skip = true
+            continue
+        }
+        linux.push(a.clone())
+    }
+    for a in ["--screen", "1", "--window", "4194311", "--pictures", "compressed", "--picture-mbits", "20"] { linux.push(a.clone()) }
+    // Elsewhere a screen needs the helper.
+    assert (try freemix.capture_node.parse_relay_host(linux)) is .Err(.MissingOption { .. })
+    let .Some(.Run { options }) = freemix.capture_node.parse_relay_host(linux, true)? else { assert false; return }
+    assert options.pictures == .Compressed && options.picture_mbits == 20 && options.desktop_sound
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(false), DesktopFake, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
+        freemix.capture_node.RelayGate.Table(bench_grants()) } {
+        let h = relay_host_new(options, BENCH_TOKEN)?
+        h.node.start()
+        let d = bench_desk()?
+        let now = bench_run(mut h, mut d, 0, 40)
+        assert d.listings().len() == 2 && FakeDesktop.open_feeds() == 0
+        d.choose(1, freemix.capture_node.RelayChoice { node_id: d.listings()[0].node_id.clone(), key: "screen:1",
+            target: freemix.io.capture_target(32, 16, freemix.types.FPS_30) })?
+        d.choose(2, freemix.capture_node.RelayChoice { node_id: d.listings()[0].node_id.clone(), key: "window:4194311",
+            target: freemix.io.capture_target(48, 32, freemix.types.FPS_30), sound: false })?
+        now = bench_run(mut h, mut d, now, 60)
+        assert FakeDesktop.open_feeds() == 2
+        assert d.report(1) is .Some(r) && r.live && r.coding == .Vmx && r.pictures > 0 && r.sounds > 0
+        assert d.report(2) is .Some(r) && r.live && r.pictures > 0 && r.sounds == 0
+        while d.next_decode() is .Some(job) { d.finish_decode(freemix.capture_node.RelayDecode.run(move job), 0) }
+        let seen: Vec<(u64, u8)> = []
+        for e in d.take_events() { if e is .Picture { input, frame } { seen.push((input, frame.data[0])) } }
+        assert seen.contains((1u64, 40u8)) && seen.contains((2u64, 90u8))
+        FakeDesktop.shut_window()
+        now = bench_run(mut h, mut d, now, 60)
+        // The screen goes on; the window is no longer offered once nothing holds the list.
+        assert FakeDesktop.open_feeds() == 1 && d.report(1) is .Some(r) && r.live
+        assert d.report(2) is .Some(r) && !r.live
+        host_finish(mut h, now * 1_000_000)
+        assert FakeDesktop.open_feeds() == 0
     }
 }

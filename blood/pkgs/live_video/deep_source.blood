@@ -1,0 +1,44 @@
+namespace freemix.live_video
+
+// Provider pictures of more than 8 bits, for the parts of a show that work in
+// 8-bit codes: a show without linear video, key and fill, grade previews and
+// the fallbacks of the linear renderer. They get one rounding, here, with the
+// ordered dither of every other 8-bit picture. PQ and HLG are mapped to SDR as
+// in the live mix (`source_curve`).
+//
+// The linear renderer never comes here: `float_decode` reads the same frame
+// straight into light.
+
+priv fn packed_deep(p: freemix.types.PixelFormat) -> bool { p is .Rgba64 | .Ayuv64 }
+
+/// A provider's picture as straight, full-range RGBA8 of the canvas size.
+priv fn provided_codes(c: Canvas, f: freemix.types.RawVideo) -> freemix.types.RawVideo fails { VideoError } {
+    if f.format.pixel == .Rgba8 { return scaled(c, f)? }
+    let light = float_decode(float_run(live_float()), f, .None, c.width, c.height, false)?
+    float_write(c, live_float(), light)?
+}
+
+/// Any provider picture as RGBA8 of its own size, with its own times. For
+/// users of an input's frames outside the renderer. RGBA8 comes back as it is.
+pub fn frame_codes(move f: freemix.types.RawVideo) -> freemix.types.RawVideo fails { VideoError } {
+    if f.format.pixel == .Rgba8 { return move f }
+    let d = f.format.dims
+    if !valid_size(d.width, d.height) || f.format.rate.num == 0 || f.format.rate.den == 0 { fail VideoError.InvalidCanvas }
+    let c = Canvas { width: d.width, height: d.height, design: d, rate: f.format.rate, frame: 0 }
+    let out = provided_codes(c, f)?
+    out.pts_ns = f.pts_ns
+    out.duration_ns = f.duration_ns
+    move out
+}
+
+/// The provider frame that a hold can keep as it is: its own 16-bit codes are
+/// exact and take half the bytes of light. Another size is kept as light,
+/// because a hold is charged for the size of the show.
+priv fn kept_frame(
+    sources: [freemix.render.SourceFrame], id: freemix.types.InputId, dims: freemix.types.VideoDimensions,
+) -> Option<u64> {
+    for i in 0..sources.len() {
+        if sources[i].input == id.value && packed_deep(sources[i].frame.format.pixel) && sources[i].frame.format.dims == dims { return .Some(i) }
+    }
+    .None
+}

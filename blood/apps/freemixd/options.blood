@@ -59,6 +59,8 @@ pub struct DaemonRuntimeOptions {
     decks: Vec<DeckLaunch> = []
     discs: DiscLaunch = DiscLaunch {}
     guests: GuestLaunch = GuestLaunch {}
+    /// The folder with the language files of the web pages.
+    locales: Option<str> = .None
     key_fill: KeyFillLaunch = KeyFillLaunch {}
     linear_video: bool = false
     replay_audio: Option<freemix.replay.VariableSpeedAudio> = .None
@@ -70,9 +72,11 @@ pub struct DaemonRuntimeOptions {
     relay_file: Option<str> = .None
     omt: OmtLaunch = OmtLaunch {}
     srt: SrtLaunch = SrtLaunch {}
+    network_secrets: Vec<NetworkSecretFile> = []
     publishers: RtmpPublishWords = RtmpPublishWords {}
     browser: freemix.browser.BrowserLaunch = freemix.browser.BrowserLaunch.new()
     headphones: HeadphoneGrant = HeadphoneGrant {}
+    rejoin: freemix.daemon_arguments.RejoinSettings = freemix.daemon_arguments.RejoinSettings {}
     pub headless: bool
     pub once: bool
     /// Bounded graceful stop after this many milliseconds (`0` = run until
@@ -264,11 +268,13 @@ priv fn extract_extra_tokens(
 pub fn daemon_help_text() -> str {
     let out: str = freemix.daemon_arguments.help_text()
     out.push("\nPure-Blood daemon additions:\n")
-    out.push("  --token TOKEN                  operator bearer token (default: ${DEFAULT_OPERATOR_TOKEN})\n")
-    out.push("  --viewer-token TOKEN           read-only viewer bearer token (default: ${DEFAULT_VIEWER_TOKEN})\n")
-    out.push("  FREEMIX_OPERATOR_TOKEN and FREEMIX_VIEWER_TOKEN supply defaults without argv.\n")
-    out.push("  --admin-token TOKEN            enable paired devices and local control TCP Admin\n")
-    out.push("  Prefer FREEMIX_ADMIN_TOKEN (distinct random 32+ bytes); requires --control-listen.\n")
+    out.push("  FREEMIX_OPERATOR_TOKEN         operator bearer token (default: ${DEFAULT_OPERATOR_TOKEN})\n")
+    out.push("  FREEMIX_VIEWER_TOKEN           read-only viewer bearer token (default: ${DEFAULT_VIEWER_TOKEN})\n")
+    out.push("  FREEMIX_ADMIN_TOKEN            enable paired devices and local control TCP Admin (distinct\n")
+    out.push("                                random 32+ bytes); requires --control-listen\n")
+    out.push("  --token TOKEN, --viewer-token TOKEN and --admin-token TOKEN replace these. Avoid them:\n")
+    out.push("  every user of this computer can read a program's arguments.\n")
+    out.push(freemix.daemon_arguments.REJOIN_HELP)
     out.push(OSC_HELP)
     out.push(SURFACE_HELP)
     out.push(freemix.ptz.PTZ_HELP)
@@ -287,6 +293,7 @@ pub fn daemon_help_text() -> str {
     out.push("                                (absolute path to a protected JSON file outside projects)\n")
     out.push(RECORDER_FORMAT_HELP)
     out.push(RECORD_TRACKS_HELP)
+    out.push(STREAM_TRACKS_HELP)
     out.push(RENDITIONS_HELP)
     out.push(RTMP_PUBLISH_HELP)
     out.push(DIRECT_HELP)
@@ -295,6 +302,8 @@ pub fn daemon_help_text() -> str {
     out.push(PRESENTATION_HELP)
     out.push(DISC_HELP)
     out.push(GUEST_VOICE_HELP)
+    out.push(LOCALE_HELP)
+    out.push(GUEST_RTC_HELP)
     out.push(KEY_FILL_HELP)
     out.push(MIC_AUTOMIX_HELP)
     out.push(PLUGIN_HELP)
@@ -303,8 +312,9 @@ pub fn daemon_help_text() -> str {
     out.push(RELAY_HELP)
     out.push(OMT_HELP)
     out.push(SRT_LIVE_HELP)
+    out.push(NETWORK_SECRET_HELP)
     out.push(freemix.browser.BROWSER_OPTION_HELP)
-    out.push("  --linear-video                 blend in linear BT.2020 float; output full-range RGBA8\n")
+    out.push("  --linear-video                 blend in linear BT.2020 float and read clips in all their bits;\n                                 outputs are RGBA8 unless a depth of 10 is asked for\n")
     out.push("                                (CPU; unsupported effects use standard compositing)\n")
     out.push(HEADPHONE_OUTPUT_HELP)
     out.push("  --headphone-source SOURCE      master (default), program, aux:A..G, mix:1..16 or output:ID\n")
@@ -538,7 +548,8 @@ pub fn resolve_options(
 priv fn resolve_options_with_tokens(
     args: Vec<str>, operator: Option<str>, viewer: Option<str>, admin: Option<str> = .None,
 ) -> DaemonCliCommand fails { freemix.daemon_arguments.ArgError } {
-    let (controllers, osc) = take_osc_option(args)?
+    let (launch, rejoin) = freemix.daemon_arguments.take_rejoin_options(args)?
+    let (controllers, osc) = take_osc_option(launch)?
     let (remaining, surface) = take_surface_option(controllers)?
     let (rest, mic) = take_mic_option(remaining)?
     let (extras, ptz) = freemix.ptz.take_ptz_options(rest) catch {
@@ -546,7 +557,8 @@ priv fn resolve_options_with_tokens(
     }
     let (local, relay) = take_relay_option(extras)?
     let (peers, omt) = take_omt_options(local)?
-    let (push, srt) = take_srt_options(peers)?
+    let (logins, srt) = take_srt_options(peers)?
+    let (push, network_secrets) = take_network_secret_options(logins)?
     let (pages, publishers) = take_rtmp_publish_options(push)?
     let (recorders, browser) = take_browser_options(pages)?
     let (tracks, formats) = take_recorder_formats(recorders)?
@@ -554,6 +566,7 @@ priv fn resolve_options_with_tokens(
     let (sound, renditions) = take_rendition_options(streams)?
     let (voices, plugins) = take_plugin_options(sound)?
     let (drawing, guests) = take_guest_options(voices)?
+    let (drawing, locales) = take_locale_option(drawing)?
     let (ordinary, telestrator) = take_telestrator_option(drawing)?
     let (filtered, secrets) = extract_extra_tokens(ordinary)?
     let command = freemix.daemon_arguments.parse_args(filtered)?
@@ -570,6 +583,8 @@ priv fn resolve_options_with_tokens(
                 fail freemix.daemon_arguments.ArgError { message: "--osc-listen requires an operator token of at least 32 bytes" }
             }
             options.osc_listen = osc
+            check_rejoin_option(rejoin, options)?
+            options.rejoin = rejoin
             options.surface_file = move surface
             options.mic_automix = move mic
             if plugins.file.is_some() && options.native.is_none() {
@@ -612,6 +627,7 @@ priv fn resolve_options_with_tokens(
                 options.social_file = move secrets.social_file
             }
             check_recorder_formats(formats, options.native)?
+            check_depth_options(formats, secrets.linear_video, options.native.is_some())?
             options.recorder_formats = formats
             check_record_track_options(record_tracks, options.native)?
             options.record_tracks = move record_tracks
@@ -659,8 +675,11 @@ priv fn resolve_options_with_tokens(
                 }
             }
             options.guests = move guests
+            options.locales = locales.clone()
             check_rtmp_publish_words(publishers, options.native.is_some())?
             options.publishers = move publishers
+            if !network_secrets.is_empty() && options.native.is_none() { fail network_secret_error("--network-secret requires --native-media") }
+            options.network_secrets = move network_secrets
             check_launch_files(options)?
             if !omt.is_empty() || !srt.is_empty() || srt.rendezvous {
                 let .Some(native) = options.native else {

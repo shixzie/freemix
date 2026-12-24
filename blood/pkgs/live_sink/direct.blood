@@ -153,22 +153,36 @@ pub fn DirectSource.check(s: DirectSource) fails { SinkError } {
     between(s.stall_ms, 100, 600_000, "stall_ms")?
 }
 
+/// FFmpeg's `concat` script with the address and the options for its protocol.
+/// A path can hold a stream key, and every local user can read arguments, so
+/// this goes only down the child's standard input. FFmpeg does not hand its
+/// ordinary input options on to a script's entry.
+priv fn direct_script(s: DirectSource) -> str {
+    let out = "ffconcat version 1.0\nfile '${std.text.replace(s.url, "'", "'\\''")}'\n"
+    if s.url.starts_with("rtsps://") || s.url.starts_with("rtmps://") { out.push("option tls_verify 1\n") }
+    match s.transport {
+        .Auto => (),
+        .Tcp => out.push("option rtsp_transport tcp\n"),
+        .Udp => out.push("option rtsp_transport udp\n"),
+    }
+    out
+}
+
 /// Copies packets of one picture and at most one sound stream to stdout. The
-/// child is never given a path, and nothing here is a caller's own option.
+/// child is never given a path, and nothing here is a caller's own option. The
+/// address is in `direct_script`.
 priv fn direct_args(s: DirectSource) -> Vec<str> fails { SinkError } {
     s.check()?
     let args: Vec<str> = [
-        "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", direct_protocols(s.url) ?? "",
-        "-format_whitelist", "rtsp,rtp,sdp,flv,live_flv,mpegts",
+        "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "pipe,${direct_protocols(s.url) ?? ""}",
+        "-format_whitelist", "concat,rtsp,rtp,sdp,flv,live_flv,mpegts",
     ]
-    if s.url.starts_with("rtsps://") || s.url.starts_with("rtmps://") { add(mut args, ["-tls_verify", "1"]) }
-    match s.transport {
-        .Auto => (),
-        .Tcp => add(mut args, ["-rtsp_transport", "tcp"]),
-        .Udp => add(mut args, ["-rtsp_transport", "udp"]),
-    }
     add(mut args, [
-        "-i", s.url.clone(), "-map", "0:V:0", "-map", "0:a:0?", "-c", "copy", "-map_metadata", "-1", "-map_chapters", "-1",
+        "-safe", "0", "-f", "concat", "-i", "pipe:0", "-map", "0:V:0", "-map", "0:a:0?", "-c", "copy", "-map_metadata", "-1", "-map_chapters", "-1",
+    ])
+    // AAC in MPEG-TS has headers that MP4 must not have. No other sound is accepted.
+    if s.url.starts_with("srt://") { add(mut args, ["-bsf:a", "aac_adtstoasc"]) }
+    add(mut args, [
         "-movflags", "${MOVFLAGS}+skip_trailer", "-flush_packets", "1", "-f", "mp4", "pipe:1",
     ])
     args
@@ -182,12 +196,31 @@ pub struct DirectCopy {
     stall_ns: u64
     moved_ns: u64
     stopping: bool = false
+    /// What the child has yet to read of its script.
+    script: Vec<u8> = []
+    script_open: bool = true
+}
+
+/// FFmpeg reads the script to its end before it connects.
+priv fn direct_feed(mut c: DirectCopy, id: u64) needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    if !c.script_open { return }
+    if !c.script.is_empty() {
+        match freemix.process.Processes.write(id, .Stdin, c.script.view_of())? {
+            .Moved { bytes } => c.script.consume(bytes),
+            .Blocked => return,
+            .Closed => c.script = [],
+        }
+    }
+    if c.script.is_empty() {
+        freemix.process.Processes.close(id, .Stdin)?
+        c.script_open = false
+    }
 }
 
 pub fn DirectCopy.start(ffmpeg: str, source: DirectSource, move file: DirectFile) -> DirectCopy
     needs { freemix.process.Processes, std.sys.Env, std.sys.Clock } fails { SinkError } {
     let spec = freemix.process.ProcSpec {
-        program: ffmpeg.clone(), args: direct_args(source)?, env: .Some(child_env()), stdout: true,
+        program: ffmpeg.clone(), args: direct_args(source)?, env: .Some(child_env()), stdin: true, stdout: true,
     }
     let child = freemix.process.Processes.start(spec) catch {
         freemix.process.ProcError.SpawnFailed { code, .. } if code == std.os.ENOENT => fail SinkError.Missing { what: "ffmpeg" },
@@ -195,6 +228,7 @@ pub fn DirectCopy.start(ffmpeg: str, source: DirectSource, move file: DirectFile
     }
     DirectCopy {
         child: .Some(child), file: move file, stall_ns: source.stall_ms * NS_PER_MS, moved_ns: std.sys.Clock.now(),
+        script: std.bytes.of_str(direct_script(source)),
     }
 }
 
@@ -234,6 +268,10 @@ pub fn DirectCopy.pump(mut c: DirectCopy, rounds: u64) -> bool
     let .Some(id) = c.child else { return false }
     if c.file.status.end is .Some(_) {
         direct_kill(mut c)
+        return c.child is .Some(_)
+    }
+    if (try direct_feed(mut c, id)).is_err() {
+        c.abort(.Exited)
         return c.child is .Some(_)
     }
     let now = std.sys.Clock.now()

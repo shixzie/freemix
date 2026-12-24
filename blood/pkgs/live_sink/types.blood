@@ -60,7 +60,7 @@ pub struct RecordPlan {
 pub struct SinkSpec {
     pub target: SinkTarget
     pub recording: Option<RecordPlan> = .None
-    /// More named audio tracks in a file. They widen the block that `push` takes.
+    /// More named audio tracks in a file or an SRT stream. They widen the block that `push` takes.
     pub tracks: Option<SinkTracks> = .None
     /// The size of the frames `push` takes. Even, as 4:2:0 video needs.
     pub width: u64
@@ -70,6 +70,8 @@ pub struct SinkSpec {
     pub encoder: SinkEncoder = .X264
     /// Encodes another size than `width` x `height`.
     pub picture: Option<SinkPicture> = .None
+    /// Encodes 10 bits. `push` then takes P010 in this colour and not RGBA8; see `SinkDeep`.
+    pub deep: Option<SinkDeep> = .None
     pub video_kbps: u64 = 6000
     pub audio_kbps: u64 = 160
     /// Segment and HLS durations are multiples of this.
@@ -80,6 +82,8 @@ pub struct SinkSpec {
     pub stall_ms: u64 = 10_000
     /// How long a stop may take to encode the queue and finish the output.
     pub drain_ms: u64 = 15_000
+    /// Timecode of the first frame of a `File`, as frames since midnight. See `freemix.record.timecode_text`.
+    pub timecode: Option<u64> = .None
 }
 
 @derive(Copy, Eq)
@@ -161,6 +165,8 @@ pub struct SinkStatus {
     pub storage_backup: bool = false
     pub storage_switches: u64 = 0
     pub committed_frames: u64 = 0
+    /// Whether the queued sound leaves room for another tick. Pictures are counted by `queued_frames`.
+    pub audio_room: bool = true
 }
 
 @derive(Copy, Eq, Show)
@@ -203,6 +209,11 @@ pub struct SinkCaps {
     pub scaling: bool = false
     /// The filter and encoder that extra audio tracks use.
     pub audio_tracks: bool = false
+    pub ac3: bool = false
+    /// The encoders that also take 10 bits.
+    pub x264_ten: bool = false
+    pub x265_ten: bool = false
+    pub hevc_videotoolbox_ten: bool = false
 }
 
 /// `ffmpeg` is a `PATH` name or an absolute path. Secrets wait in `secret_dir` (the user's
@@ -221,7 +232,7 @@ pub service Sinks {
     /// Asks FFmpeg what it supports, once; later calls answer from memory.
     fn probe() -> SinkCaps fails { SinkError }
     fn open(spec: SinkSpec) -> SinkHandle fails { SinkError }
-    /// Queues one tightly packed RGBA8 frame (alpha is ignored) with its interleaved stereo block
+    /// Queues one tightly packed RGBA8 frame (alpha is ignored), or P010 for a `deep` spec, with its interleaved stereo block
     /// at 48 kHz. On rational rates block lengths alternate; from any starting phase their sum
     /// must stay within one sample of the video's duration. Dropped ticks count towards it.
     /// With `tracks`, every sample is that stereo pair and then each track's channels in order.
@@ -318,6 +329,7 @@ pub fn check_sink_spec(spec: SinkSpec) fails { SinkError } {
     between(spec.height, 16, 8192, "height")?
     if spec.width % 2 != 0 || spec.height % 2 != 0 { bad("width and height must be even")? }
     check_picture(spec)?
+    check_deep(spec)?
     if spec.tracks is .Some(tracks) { check_sink_tracks(tracks, spec.target, spec.recording)? }
     between(spec.fps_num, 1, 1_000_000, "fps_num")?
     between(spec.fps_den, 1, 1_000_000, "fps_den")?

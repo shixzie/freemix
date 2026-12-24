@@ -103,6 +103,12 @@ const MASK_PREBASE: u64 = 256
 const MASK_POST: u64 = 512
 const MASK_ABOVE: u64 = 1_024
 const MASK_AFTER_RO: u64 = 2_048
+/// Syriac's alaph has forms of its own where it does not join: before another
+/// letter, and at the end of a word after a letter that does not join, one
+/// shape after dalath and rish and another after the rest.
+const MASK_FINAL_2: u64 = 4_096
+const MASK_FINAL_3: u64 = 8_192
+const MASK_MEDIAL_2: u64 = 16_384
 
 /// Notes on every letter which joined form its neighbours ask for. Marks sit
 /// inside clusters, so they never come between two letters.
@@ -126,9 +132,36 @@ fn set_joins(mut clusters: Vec<TextCluster>) {
         if kind != 3 { clusters[i].join = if joined { MASK_FINAL } else { MASK_ISOLATED } }
         before = if kind == 1 { .None } else { .Some(i) }
     }
+    set_alaphs(mut clusters)
 }
 
-/// The GSUB lookups one face runs for one script, stage by stage.
+fn set_alaphs(mut clusters: Vec<TextCluster>) {
+    let last: Option<u64> = .None
+    for i in 0..clusters.len() {
+        let ch = clusters[i].base
+        if ch == 0x200E || ch == 0x200F || ch == 0x61C { continue }
+        let joins = run_value(JOINING_RUNS, ch)
+        if joins == 0 || joins == 3 {
+            last = .None
+            continue
+        }
+        if last is .Some(k) {
+            let before = clusters[k].base
+            if before == 0x710 {
+                // This alaph does not end its word after all.
+                if clusters[k].join == MASK_FINAL { clusters[k].join = MASK_MEDIAL_2 }
+                if clusters[k].join == MASK_FINAL_2 || clusters[k].join == MASK_FINAL_3 { clusters[k].join = MASK_ISOLATED }
+            }
+            if ch == 0x710 && clusters[i].join == MASK_ISOLATED {
+                let rish = before == 0x715 || before == 0x716 || before == 0x72A || before == 0x72F
+                clusters[i].join = if rish { MASK_FINAL_3 } else { MASK_FINAL_2 }
+            }
+        }
+        last = .Some(i)
+    }
+}
+
+/// The lookups one face runs for one script, stage by stage.
 struct ShapePlan {
     face: u64
     script: u64
@@ -149,6 +182,8 @@ struct ShapePlan {
     vatu: Vec<PlanLookup>
     post: Vec<PlanLookup>
     pre: Vec<PlanLookup>
+    /// GPOS rules, all in one stage.
+    places: Vec<PlanLookup>
     damaged: bool
     budget: PlanBudget
     /// Feature records read.
@@ -174,7 +209,7 @@ fn needs_shaping(script: u64) -> bool {
 }
 
 fn ShapePlan.is_empty(plan: ShapePlan) -> bool {
-    plan.first.is_empty() && plan.early.is_empty() && plan.late.is_empty()
+    plan.first.is_empty() && plan.early.is_empty() && plan.late.is_empty() && plan.places.is_empty()
 }
 
 /// Whether the face's rules shape the script and not only its details.
@@ -261,13 +296,12 @@ fn ShapePlan.read_brahmic(mut plan: ShapePlan, data: [u8], face: LayoutFace, lan
 /// Rule lookups that reading the plan was worth.
 fn ShapePlan.cost(plan: ShapePlan) -> u64 { plan.scanned / 8 + MAX_PLAN_REFERENCES - plan.budget.left }
 
-fn ShapePlan.read(data: [u8], face: LayoutFace, number: u64, script: u64) -> ShapePlan {
+fn ShapePlan.read(data: [u8], face: LayoutFace, number: u64, script: u64, old_kern: bool = false) -> ShapePlan {
     let plan = ShapePlan {
         face: number, script, joining: false, stacking: false, model: MODEL_NONE, first: [], early: [], late: [],
-        reph: [], below: [], vatu: [], post: [], pre: [], damaged: false,
+        reph: [], below: [], vatu: [], post: [], pre: [], places: [], damaged: false,
         budget: PlanBudget { left: MAX_PLAN_REFERENCES }, scanned: 0,
     }
-    if face.gsub == 0 { return plan }
     let tags: Vec<u64> = []
     if script == layout_tag("deva") { tags.push(layout_tag("dev2")) }
     if script == layout_tag("gujr") { tags.push(layout_tag("gjr2")) }
@@ -277,6 +311,7 @@ fn ShapePlan.read(data: [u8], face: LayoutFace, number: u64, script: u64) -> Sha
     if script != 0 { tags.push(script) }
     let own = tags.len()
     for name in ["DFLT", "dflt", "latn"] { tags.push(layout_tag(name)) }
+    plan.read_places(data, face, tags, old_kern)
     let (language, which) = face.language(data, tags)
     if language == 0 { return plan }
     let required = be16(data, language + 2)
@@ -331,6 +366,11 @@ fn ShapePlan.read(data: [u8], face: LayoutFace, number: u64, script: u64) -> Sha
     forms += plan.stage(data, face, language, ["fina"], MASK_FINAL, false, false)
     forms += plan.stage(data, face, language, ["medi"], MASK_MEDIAL, false, false)
     forms += plan.stage(data, face, language, ["init"], MASK_INITIAL, false, false)
+    if script == layout_tag("syrc") {
+        let _ = plan.stage(data, face, language, ["fin2"], MASK_FINAL_2, false, false)
+        let _ = plan.stage(data, face, language, ["fin3"], MASK_FINAL_3, false, false)
+        let _ = plan.stage(data, face, language, ["med2"], MASK_MEDIAL_2, false, false)
+    }
     plan.joining = forms > 0
     let _ = plan.stage(data, face, language, ["rlig"], MASK_ALL, false, false)
     let _ = plan.stage(data, face, language, ["rclt", "calt"], MASK_ALL, false, false)

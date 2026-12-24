@@ -1,0 +1,233 @@
+/// RTP payload formats of the codecs a browser guest uses: H.264 (RFC 6184, packetization mode 1),
+/// VP8 (RFC 7741) and Opus (RFC 7587). Pure; packets arrive here authenticated and in order.
+namespace freemix.network
+
+/// Largest video frame put together. A guest's 1080p keyframe is a small part of this.
+pub const RTP_MAX_FRAME_BYTES: u64 = 2_097_152
+
+priv const H264_IDR: u8 = 5
+priv const H264_SPS: u8 = 7
+priv const H264_PPS: u8 = 8
+priv const H264_STAP_A: u8 = 24
+priv const H264_FU_A: u8 = 28
+
+@derive(Eq)
+pub struct RtpVideoFrame {
+    /// H.264 with start codes, or one VP8 frame.
+    pub bytes: Vec<u8>
+    pub keyframe: bool
+    pub timestamp: u32
+}
+
+/// Puts frames together. After a loss it gives nothing until a keyframe, because every frame
+/// between would be decoded against pictures the decoder does not have.
+pub struct RtpFrameAssembler {
+    priv codec: WebrtcCodecName
+    priv bytes: Vec<u8>
+    priv timestamp: u32
+    priv open: bool
+    /// Part of the present frame is missing or malformed.
+    priv broken: bool
+    priv keyframe: bool
+    priv in_fragment: bool
+    priv has_sps: bool
+    priv sps: Vec<u8>
+    priv pps: Vec<u8>
+    priv waiting: bool
+    priv dropped: u64
+}
+
+pub fn RtpFrameAssembler.new(codec: WebrtcCodecName) -> RtpFrameAssembler {
+    RtpFrameAssembler {
+        codec, bytes: [], timestamp: 0, open: false, broken: false, keyframe: false, in_fragment: false, has_sps: false,
+        sps: [], pps: [], waiting: true, dropped: 0,
+    }
+}
+
+/// Whether nothing can be shown until the guest sends a keyframe.
+pub fn RtpFrameAssembler.needs_keyframe(a: RtpFrameAssembler) -> bool { a.waiting }
+pub fn RtpFrameAssembler.dropped(a: RtpFrameAssembler) -> u64 { a.dropped }
+
+/// Packets were given up, or the decoder started afresh.
+pub fn RtpFrameAssembler.interrupt(mut a: RtpFrameAssembler) -> () {
+    a.waiting = true
+    if a.open { a.broken = true }
+}
+
+priv fn RtpFrameAssembler.finish(mut a: RtpFrameAssembler, mut out: Vec<RtpVideoFrame>) -> () {
+    if !a.open { return }
+    let good = !a.broken && !a.in_fragment && a.bytes.len() > 0 && (a.keyframe || !a.waiting)
+    if good {
+        let bytes: Vec<u8> = []
+        // A keyframe without its parameter sets gets the last ones, for a decoder that just started.
+        if a.codec == .H264 && a.keyframe && !a.has_sps {
+            bytes.push_bytes(a.sps.view_of())
+            bytes.push_bytes(a.pps.view_of())
+        }
+        bytes.push_bytes(a.bytes.view_of())
+        if a.keyframe { a.waiting = false }
+        out.push(RtpVideoFrame { bytes, keyframe: a.keyframe, timestamp: a.timestamp })
+    } else {
+        a.dropped += 1
+        a.waiting = true
+    }
+    a.open = false
+}
+
+/// Takes the next packet. A frame ends with the marker bit, or where the timestamp changes.
+pub fn RtpFrameAssembler.push(mut a: RtpFrameAssembler, p: RtpPacket) -> Vec<RtpVideoFrame> {
+    let out: Vec<RtpVideoFrame> = []
+    if a.open && p.timestamp != a.timestamp { a.finish(mut out) }
+    if p.payload.len() == 0 { return out }
+    if !a.open {
+        a.open = true
+        a.timestamp = p.timestamp
+        a.bytes = []
+        a.broken = false
+        a.keyframe = false
+        a.in_fragment = false
+        a.has_sps = false
+    }
+    let good = if a.codec == .H264 { a.h264(p.payload.view_of()) } else { a.vp8(p.payload.view_of()) }
+    if !good || a.bytes.len() > RTP_MAX_FRAME_BYTES {
+        a.broken = true
+        a.bytes = []
+    }
+    if p.marker { a.finish(mut out) }
+    out
+}
+
+priv fn RtpFrameAssembler.nal(mut a: RtpFrameAssembler, nal: [u8]) -> bool {
+    if nal.len == 0 || nal[0] & 0x80 != 0 { return false }
+    let kind = nal[0] & 0x1f
+    if kind == 0 || kind >= H264_STAP_A { return false }
+    let whole: Vec<u8> = [0, 0, 0, 1]
+    whole.push_bytes(nal)
+    if kind == H264_IDR { a.keyframe = true }
+    if kind == H264_SPS || kind == H264_PPS {
+        if nal.len > 1024 { return false }
+        if kind == H264_SPS {
+            a.sps = whole.clone()
+            a.has_sps = true
+        } else { a.pps = whole.clone() }
+    }
+    a.bytes.push_bytes(whole.view_of())
+    true
+}
+
+priv fn RtpFrameAssembler.h264(mut a: RtpFrameAssembler, b: [u8]) -> bool {
+    let kind = b[0] & 0x1f
+    if a.in_fragment && kind != H264_FU_A { return false }
+    if kind == H264_STAP_A {
+        let at: u64 = 1
+        if b.len < 4 { return false }
+        while at < b.len {
+            if b.len - at < 3 { return false }
+            let size = std.bytes.load_u16_be(b, at).to_u64()
+            if size == 0 || size > b.len - at - 2 { return false }
+            if !a.nal(b[at + 2..at + 2 + size]) { return false }
+            at += 2 + size
+        }
+        return true
+    }
+    if kind != H264_FU_A { return a.nal(b) }
+    if b.len < 3 || b[0] & 0x80 != 0 { return false }
+    let start = b[1] & 0x80 != 0
+    let end = b[1] & 0x40 != 0
+    let inner = b[1] & 0x1f
+    // RFC 6184 §5.8: one fragment is never both ends, and fragments hold plain units only.
+    if (start && end) || start == a.in_fragment || inner == 0 || inner >= H264_STAP_A { return false }
+    if start {
+        a.bytes.push_bytes([0, 0, 0, 1, (b[0] & 0xe0) | inner])
+        if inner == H264_IDR { a.keyframe = true }
+    }
+    a.bytes.push_bytes(b[2..b.len])
+    a.in_fragment = !end
+    true
+}
+
+/// Length of a VP8 payload descriptor (RFC 7741 §4.2), or `.None` when it is cut short.
+priv fn rtp_vp8_head(b: [u8]) -> Option<u64> {
+    if b.len < 2 { return .None }
+    if b[0] & 0x80 == 0 { return .Some(1) }
+    let x = b[1]
+    let at: u64 = 2
+    if x & 0x80 != 0 {
+        if at >= b.len { return .None }
+        at += if b[at] & 0x80 != 0 { 2 } else { 1 }
+    }
+    if x & 0x40 != 0 { at += 1 }
+    if x & 0x30 != 0 { at += 1 }
+    if at < b.len { .Some(at) } else { .None }
+}
+
+priv fn RtpFrameAssembler.vp8(mut a: RtpFrameAssembler, b: [u8]) -> bool {
+    let .Some(head) = rtp_vp8_head(b) else { return false }
+    // The first packet of a frame starts partition 0, and only that one.
+    let first = b[0] & 0x10 != 0 && b[0] & 0x07 == 0
+    if first != (a.bytes.len() == 0) { return false }
+    if first && b[head] & 1 == 0 {
+        // RFC 6386 §9.1: a keyframe has a start code after its three-byte tag.
+        if b.len - head < 10 || b[head + 3] != 0x9d || b[head + 4] != 0x01 || b[head + 5] != 0x2a { return false }
+        a.keyframe = true
+    }
+    a.bytes.push_bytes(b[head..b.len])
+    true
+}
+
+/// Payloads of one VP8 frame, each at most `most` bytes. The last one takes the marker bit.
+pub fn rtp_vp8_payloads(frame: [u8], most: u64) -> Vec<Vec<u8>> requires most >= 16 {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < frame.len {
+        let take = std.num.min(most - 1, frame.len - at)
+        let part: Vec<u8> = [if at == 0 { 0x10 } else { 0 }]
+        part.push_bytes(frame[at..at + take])
+        out.push(part)
+        at += take
+    }
+    out
+}
+
+/// Payloads of one H.264 picture given as units without start codes: whole where they fit, else in
+/// FU-A fragments. The last one takes the marker bit.
+pub fn rtp_h264_payloads(units: Vec<Vec<u8>>, most: u64) -> Vec<Vec<u8>> requires most >= 16 {
+    let out: Vec<Vec<u8>> = []
+    for nal in units {
+        if nal.len() == 0 { continue }
+        if nal.len() <= most {
+            out.push(nal.clone())
+            continue
+        }
+        let at: u64 = 1
+        while at < nal.len() {
+            let take = std.num.min(most - 2, nal.len() - at)
+            let edge: u8 = if at == 1 { 0x80 } else if at + take == nal.len() { 0x40 } else { 0 }
+            let part: Vec<u8> = [(nal[0] & 0xe0) | H264_FU_A, edge | (nal[0] & 0x1f)]
+            part.push_bytes(nal.view_of()[at..at + take])
+            out.push(part)
+            at += take
+        }
+    }
+    out
+}
+
+/// Samples at 48 kHz in an Opus packet (RFC 6716 §3.1), or `.None` when it breaks the format's
+/// limit of 120 ms.
+pub fn opus_samples(packet: [u8]) -> Option<u64> {
+    if packet.len == 0 { return .None }
+    let config = (packet[0] >> 3).to_u64()
+    let frame: u64 = if config < 12 { [480u64, 960, 1920, 2880][config % 4] }
+        else if config < 16 { [480u64, 960][config % 2] }
+        else { [120u64, 240, 480, 960][config % 4] }
+    let code = packet[0] & 3
+    let count: u64 = if code == 0 { 1 } else if code < 3 { 2 } else {
+        if packet.len < 2 { return .None }
+        (packet[1] & 0x3f).to_u64()
+    }
+    if count == 0 || count * frame > 5760 { .None } else { .Some(count * frame) }
+}
+
+/// A packet that makes an Opus decoder conceal one lost frame like those of `last`: a header with
+/// no data (RFC 6716 §3.2.1 and §4.4).
+pub fn opus_lost_frame(last: [u8]) -> Vec<u8> requires last.len > 0 { [last[0] & 0xfc] }

@@ -43,3 +43,53 @@ pub layer Responder.Bonjour: Responder needs { BonjourSys, std.os.Libc } {
         } else { fail absent() }
     }
 }
+
+/// The responder of this machine: Bonjour on macOS, Avahi's `tool` on Linux, none elsewhere. One
+/// layer for all, so that a host needs no copy of everything that runs under it for each system.
+pub layer Responder.System(tool: str): Responder
+    needs { BonjourSys, std.os.Libc, freemix.process.Processes, std.sys.Env } {
+    let state: std.sync.Mutex<Registrations> = std.sync.Mutex.new(Registrations { next: 1, items: [] })
+    let names: std.sync.Mutex<Map<u64, str>> = std.sync.Mutex.new(Map.new())
+    defer release_all(state)
+
+    fn local_host() -> str fails { DiscoveryError } {
+        if std.os.target() is .MacOs { bonjour_host()? }
+        else if std.os.target() is .Linux { avahi_host()? }
+        else { fail absent() }
+    }
+
+    fn register(record: ServiceRecord) -> u64 fails { DiscoveryError } {
+        if std.os.target() is .MacOs {
+            state.with_try { mut t => bonjour_register(mut t, record)? }
+        } else if std.os.target() is .Linux {
+            let id = avahi_register(tool, record)?
+            names.with { mut m => m.insert(id, record.instance.clone()) }
+            id
+        } else { fail absent() }
+    }
+
+    fn poll_once(id: u64) -> RecordState fails { DiscoveryError } {
+        if std.os.target() is .MacOs {
+            state.with_try { mut t =>
+                let i = bonjour_index(t, id)?
+                bonjour_poll(t.items[i])
+            }
+        } else if std.os.target() is .Linux {
+            let name = names.with { mut m => m.lookup(id) }
+            avahi_poll(id, name ?? "")?
+        } else { fail absent() }
+    }
+
+    fn withdraw(id: u64) fails { DiscoveryError } {
+        if std.os.target() is .MacOs {
+            state.with_try { mut t =>
+                let i = bonjour_index(t, id)?
+                bonjour_release(t.items[i])
+                let _ = t.items.try_remove(i)
+            }
+        } else if std.os.target() is .Linux {
+            avahi_withdraw(id)?
+            names.with { mut m => let _ = m.remove(id) }
+        } else { fail absent() }
+    }
+}

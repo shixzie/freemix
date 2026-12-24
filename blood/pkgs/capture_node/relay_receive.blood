@@ -32,10 +32,26 @@ pub enum RelayDeskEvent {
     Sound { input: u64, block: freemix.types.RawAudio }
 }
 
+/// Where the node of an input stands.
+@derive(Copy, Eq, Show, std.Json)
+pub enum RelayPresence {
+    /// Not here. It may be off, unreachable or waiting for approval.
+    Connecting
+    /// Connected inside this machine, by a token.
+    Loopback
+    /// Paired, and everything is encrypted.
+    Sealed
+    /// The operator ended the pairing.
+    Revoked
+    /// Its grant was removed or changed.
+    Denied
+}
+
 /// Holds no key, name or address, so it can go into public health.
 @derive(Copy, Eq, Show, std.Json)
 pub struct RelayReport {
     pub input: u64
+    pub node: RelayPresence = .Connecting
     pub live: bool = false
     pub refused: Option<RelayStop> = .None
     pub opens: u64 = 0
@@ -44,7 +60,12 @@ pub struct RelayReport {
     /// Captured but never received, by gaps in the sequence.
     pub lost_pictures: u64 = 0
     pub lost_sounds: u64 = 0
-    /// From capture to arrival, on the studio's clock. None until measured.
+    /// Received, but a newer one came before the studio could decode it.
+    pub late_pictures: u64 = 0
+    pub coding: RelayCoding = .Raw
+    /// Bytes of pictures as they travelled.
+    pub picture_bytes: u64 = 0
+    /// From capture until the picture is ready here. None until measured.
     pub latency_us: Option<u64> = .None
     /// The least round trip seen. Latency may be off by up to half of it.
     pub round_trip_us: Option<u64> = .None
@@ -76,6 +97,10 @@ priv struct RelayWant {
     next_sound: u64 = 0
     picture_pts: Option<u64> = .None
     sound_pts: Option<u64> = .None
+    /// The newest compressed picture, and whether an earlier one is being
+    /// decoded: they stay in order.
+    held: Option<RelayDecode> = .None
+    decoding: bool = false
     report: RelayReport
 }
 
@@ -88,6 +113,8 @@ priv struct RelayMember {
 priv struct RelayPeer {
     lane: RelayLane
     trust: RelayTrust
+    /// The key it proved.
+    code: Option<RelayCode> = .None
     joined_ns: u64
     member: Option<RelayMember> = .None
     /// Told to stop; their late media is dropped until the node confirms.
@@ -99,10 +126,13 @@ priv struct RelayPeer {
     round_trip: Option<u64> = .None
     offset: i64 = 0
     aged: u64 = 0
+    asked_ns: u64 = 0
+    /// It sent something that is not a picture.
+    broken: bool = false
 }
 
 @derive(Eq)
-priv struct RelaySeat { node_id: str, generation: u64 }
+priv struct RelaySeat { node_id: str, generation: u64, turned_away: Option<RelayFault> = .None }
 
 pub struct RelayDesk {
     priv config: RelayDeskConfig
@@ -168,8 +198,25 @@ pub fn RelayDesk.listings(d: RelayDesk) -> Vec<RelayListing> {
 }
 
 pub fn RelayDesk.report(d: RelayDesk, input: u64) -> Option<RelayReport> {
-    for w in d.wants { if w.input == input { return .Some(w.report) } }
+    for w in d.wants {
+        if w.input != input { continue }
+        let report = w.report
+        report.node = d.presence(w.choice.node_id)
+        return .Some(report)
+    }
     .None
+}
+
+priv fn RelayDesk.presence(d: RelayDesk, node_id: str) -> RelayPresence {
+    for p in d.peers {
+        if p.member is .Some(m) { if m.grant.node_id == node_id { return if p.trust == .Tls { .Sealed } else { .Loopback } } }
+    }
+    for s in d.seats {
+        if s.node_id != node_id { continue }
+        if s.turned_away == .Some(.Revoked) { return .Revoked }
+        if s.turned_away == .Some(.Denied) { return .Denied }
+    }
+    .Connecting
 }
 
 // ---------------------------------------------------------------- choices
@@ -230,6 +277,8 @@ priv fn relay_down(mut d: RelayDesk, want: u64, reason: RelayStop) {
     d.wants[want].stream = 0
     d.wants[want].conn = 0
     d.wants[want].report.live = false
+    d.wants[want].held = .None
+    d.wants[want].decoding = false
     d.wants[want].report.latency_us = .None
 }
 
@@ -297,6 +346,7 @@ priv fn relay_drop(mut d: RelayDesk, peer: u64, fault: RelayFault) needs { Relay
     let .Some(p) = d.peers.try_remove(peer) else { return }
     RelayLink.close(p.lane.conn)
     d.fault = .Some(fault)
+    if p.member is .Some(m) { for s in mut d.seats { if s.node_id == m.grant.node_id { s.turned_away = .Some(fault) } } }
     for i in 0..d.wants.len() {
         if d.wants[i].stream != 0 && d.wants[i].conn == p.lane.conn { relay_down(mut d, i, .Link) }
     }
@@ -305,7 +355,14 @@ priv fn relay_drop(mut d: RelayDesk, peer: u64, fault: RelayFault) needs { Relay
 priv fn relay_accept(mut d: RelayDesk, now_ns: u64) needs { RelayLink } {
     let .Some(listener) = d.listener else { return }
     for _ in 0..4 {
-        let got = RelayLink.accept(listener) catch { _ => return }
+        let got = RelayLink.accept(listener) catch {
+            RelayLinkError.Failed | RelayLinkError.NotOpen | RelayLinkError.Capacity => return,
+            why => {
+                d.refused += 1
+                d.fault = .Some(why.fault())
+                continue
+            }
+        }
         let .Some(arrival) = got else { return }
         // Strangers may hold a few places, never the ones of known nodes.
         let strangers: u64 = 0
@@ -315,7 +372,7 @@ priv fn relay_accept(mut d: RelayDesk, now_ns: u64) needs { RelayLink } {
             d.refused += 1
             continue
         }
-        d.peers.push(RelayPeer { lane: relay_lane(arrival.id, now_ns), trust: arrival.trust, joined_ns: now_ns })
+        d.peers.push(RelayPeer { lane: relay_lane(arrival.id, now_ns), trust: arrival.trust, code: arrival.peer, joined_ns: now_ns })
     }
 }
 
@@ -323,6 +380,7 @@ priv fn relay_generation(mut d: RelayDesk, node_id: str) -> u64 {
     for s in mut d.seats {
         if s.node_id == node_id {
             s.generation += 1
+            s.turned_away = .None
             return s.generation
         }
     }
@@ -348,7 +406,10 @@ priv fn relay_hello(
     mut d: RelayDesk, conn: u64, protocol: u32, token: str, node_id: str, name: str, offers: Vec<RelayOffer>, now_ns: u64,
 ) needs { RelayLink, RelayGate } fails { RelayFault } {
     if protocol != RELAY_PROTOCOL { relay_refuse(mut d, conn, .Version, now_ns)? }
-    let grant: Option<RelayGrant> = if RelayToken.of(token) is .Some(t) { RelayGate.grant(node_id, t) } else { .None }
+    // A proved key takes the place of the token.
+    let code: Option<RelayCode> = if relay_peer(d, conn) is .Some(i) { d.peers[i].code } else { .None }
+    let shown: Option<RelayToken> = if code is .Some(c) { .Some(RelayToken.of_node(c)) } else { RelayToken.of(token) }
+    let grant: Option<RelayGrant> = if shown is .Some(t) { RelayGate.grant(node_id, t) } else { .None }
     let .Some(g) = grant else {
         relay_refuse(mut d, conn, .Denied, now_ns)?
         return
@@ -380,7 +441,7 @@ priv fn relay_want_of(d: RelayDesk, conn: u64, stream: u64) -> Option<u64> {
     .None
 }
 
-priv fn relay_opened(mut d: RelayDesk, conn: u64, stream: u64, sound: bool) fails { RelayFault } {
+priv fn relay_opened(mut d: RelayDesk, conn: u64, stream: u64, sound: bool, coding: RelayCoding) fails { RelayFault } {
     let .Some(p) = relay_peer(d, conn) else { return }
     if d.peers[p].closing.contains(stream) { return }
     let .Some(i) = relay_want_of(d, conn, stream) else { fail RelayFault.Protocol }
@@ -389,6 +450,17 @@ priv fn relay_opened(mut d: RelayDesk, conn: u64, stream: u64, sound: bool) fail
         d.wants[i].sound = .None
         for l in mut d.peers[p].lane.inbox.limits { if l.stream == stream { l.channels = 0 } }
     }
+    if coding == .Vmx {
+        let .Some(f) = d.wants[i].format else { fail RelayFault.Protocol }
+        if relay_coded_size(f).is_none() { fail RelayFault.Protocol }
+        for l in mut d.peers[p].lane.inbox.limits {
+            if l.stream == stream {
+                l.coded = true
+                l.picture = relay_coded_limit(f)
+            }
+        }
+    }
+    d.wants[i].report.coding = coding
     d.wants[i].report.live = true
     d.wants[i].report.refused = .None
     d.wants[i].report.opens += 1
@@ -445,7 +517,7 @@ priv fn relay_desk_control(mut d: RelayDesk, conn: u64, body: [u8], now_ns: u64)
                 d.peers[p].member = .Some(move m)
             }
         }
-        .Opened { stream, sound } => relay_opened(mut d, conn, stream, sound)?,
+        .Opened { stream, sound, coding } => relay_opened(mut d, conn, stream, sound, coding)?,
         .Closed { stream, reason } => relay_closed(mut d, conn, stream, reason, now_ns)?,
         .Pong { id, node_ns } => relay_pong(mut d, conn, id, node_ns, now_ns)?,
     }
@@ -459,6 +531,46 @@ priv fn relay_gap(want: u64, got: u64) -> u64 fails { RelayFault } {
     got - want
 }
 
+priv fn relay_measure(mut d: RelayDesk, want: u64, captured_ns: u64, now_ns: u64) {
+    let .Some(p) = relay_peer(d, d.wants[want].conn) else { return }
+    let .Some(trip) = d.peers[p].round_trip else { return }
+    let late = now_ns.to_i64().saturating_sub(d.peers[p].offset).saturating_sub(captured_ns.to_i64())
+    d.wants[want].report.latency_us = .Some(if late > 0 { late.to_u64() / 1_000 } else { 0 })
+    d.wants[want].report.round_trip_us = .Some(trip / 1_000)
+}
+
+/// The next compressed picture to decode, only the newest of each input. Run
+/// it, best away from the show, and give it back with `finish_decode`.
+pub fn RelayDesk.next_decode(mut d: RelayDesk) -> Option<RelayDecode> {
+    for i in 0..d.wants.len() {
+        if d.wants[i].decoding { continue }
+        if d.wants[i].held.take() is .Some(job) {
+            d.wants[i].decoding = true
+            return .Some(move job)
+        }
+    }
+    .None
+}
+
+/// A node that sent anything but a picture of the agreed size is cut off by
+/// the next `pump`.
+pub fn RelayDesk.finish_decode(mut d: RelayDesk, move done: RelayDecoded, now_ns: u64) {
+    let RelayDecoded { input, stream, captured_ns, frame } = move done
+    for i in 0..d.wants.len() {
+        // The stream may have ended meanwhile.
+        if d.wants[i].input != input || d.wants[i].stream != stream { continue }
+        d.wants[i].decoding = false
+        match move frame {
+            .Some(f) => {
+                relay_measure(mut d, i, captured_ns, now_ns)
+                d.events.push(RelayDeskEvent.Picture { input, frame: move f })
+            }
+            .None => if relay_peer(d, d.wants[i].conn) is .Some(p) { d.peers[p].broken = true },
+        }
+        return
+    }
+}
+
 priv fn relay_media(mut d: RelayDesk, conn: u64, move record: RelayRecord, now_ns: u64) fails { RelayFault } {
     let h = record.header
     let .Some(p) = relay_peer(d, conn) else { return }
@@ -468,11 +580,7 @@ priv fn relay_media(mut d: RelayDesk, conn: u64, move record: RelayRecord, now_n
     let last = if h.kind == .Picture { d.wants[i].picture_pts } else { d.wants[i].sound_pts }
     if last is .Some(old) { if h.pts_ns <= old { fail RelayFault.Protocol } }
     let input = d.wants[i].input
-    if d.peers[p].round_trip is .Some(trip) {
-        let late = now_ns.to_i64().saturating_sub(d.peers[p].offset).saturating_sub(h.captured_ns.to_i64())
-        d.wants[i].report.latency_us = .Some(if late > 0 { late.to_u64() / 1_000 } else { 0 })
-        d.wants[i].report.round_trip_us = .Some(trip / 1_000)
-    }
+    if h.kind == .Sound || d.wants[i].report.coding == .Raw { relay_measure(mut d, i, h.captured_ns, now_ns) }
     let RelayRecord { body, .. } = move record
     if h.kind == .Picture {
         let .Some(f) = d.wants[i].format else { fail RelayFault.Protocol }
@@ -480,7 +588,15 @@ priv fn relay_media(mut d: RelayDesk, conn: u64, move record: RelayRecord, now_n
         d.wants[i].next_picture = h.sequence + 1
         d.wants[i].picture_pts = .Some(h.pts_ns)
         d.wants[i].report.pictures += 1
+        d.wants[i].report.picture_bytes += h.length
         relay_say_node(mut d, p, .Seen { stream: h.stream, sequence: h.sequence })
+        if d.wants[i].report.coding == .Vmx {
+            if d.wants[i].held.is_some() { d.wants[i].report.late_pictures += 1 }
+            d.wants[i].held = .Some(RelayDecode {
+                input, stream: h.stream, format: f, pts_ns: h.pts_ns, captured_ns: h.captured_ns, data: move body,
+            })
+            return
+        }
         d.events.push(RelayDeskEvent.Picture { input, frame: relay_raw_video(f, h.pts_ns, move body) })
         return
     }
@@ -498,7 +614,7 @@ priv fn relay_media(mut d: RelayDesk, conn: u64, move record: RelayRecord, now_n
 priv fn relay_desk_read(mut d: RelayDesk, conn: u64, now_ns: u64) needs { RelayLink, RelayGate } fails { RelayFault } {
     let total: u64 = 0
     while total < RELAY_PUMP_BYTES {
-        let got = RelayLink.recv(conn, RELAY_READ_BYTES) catch { _ => fail RelayFault.Link }
+        let got = RelayLink.recv(conn, RELAY_READ_BYTES) catch { why => fail why.fault() }
         match got {
             .Closed => fail RelayFault.Closed,
             .Idle => return,
@@ -522,18 +638,47 @@ priv fn relay_desk_read(mut d: RelayDesk, conn: u64, now_ns: u64) needs { RelayL
     }
 }
 
-priv fn relay_ping(mut d: RelayDesk, p: u64, now_ns: u64) needs { RelayGate } fails { RelayFault } {
+/// Asks the gate again, a few times a second. A node keeps its connection when
+/// only the kinds of source it may send changed: what it may no longer send
+/// ends, and what it may send now is opened by the same turn.
+priv fn relay_regrant(mut d: RelayDesk, p: u64, now_ns: u64) needs { RelayGate } fails { RelayFault } {
+    if d.peers[p].broken { fail RelayFault.Protocol }
+    if now_ns.saturating_sub(d.peers[p].asked_ns) < RELAY_LOOK_NS { return }
+    d.peers[p].asked_ns = now_ns
+    let .Some(m) = d.peers[p].member.take() else { return }
+    let again = RelayGate.grant(m.grant.node_id, m.grant.token)
+    let .Some(g) = again else {
+        // Still the node's seat, which shows why it was turned away.
+        d.peers[p].member = .Some(move m)
+        fail RelayFault.Denied
+    }
+    let known = g.node_id == m.grant.node_id && g.token.matches(m.grant.token)
+    let changed = g.sources != m.grant.sources
+    if known { m.grant = g.clone() }
+    let offers = m.offers.clone()
+    let node = g.node_id.clone()
+    d.peers[p].member = .Some(move m)
+    if !known { fail RelayFault.Denied }
+    if !changed { return }
+    for i in 0..d.wants.len() {
+        if d.wants[i].choice.node_id != node { continue }
+        d.wants[i].retry_ns = 0
+        let allowed = offers.any { o => o.key == d.wants[i].choice.key && g.sources.contains(o.source) }
+        if allowed || d.wants[i].stream == 0 { continue }
+        relay_unwant(mut d, i, .Permission)
+        d.wants[i].report.refused = .Some(.Permission)
+    }
+}
+
+priv fn relay_ping(mut d: RelayDesk, p: u64, now_ns: u64) fails { RelayFault } {
     let stall = d.config.stall_ms * 1_000_000
     if now_ns.saturating_sub(d.peers[p].lane.heard_ns) >= stall { fail RelayFault.Stalled }
-    if d.peers[p].member is .Some(m) {
+    if d.peers[p].member.is_some() {
         if d.peers[p].waiting {
             if now_ns.saturating_sub(d.peers[p].pinged_ns) >= stall { fail RelayFault.Stalled }
             return
         }
         if d.peers[p].ping > 0 && now_ns.saturating_sub(d.peers[p].pinged_ns) < d.config.ping_ms * 1_000_000 { return }
-        let again = RelayGate.grant(m.grant.node_id, m.grant.token)
-        let same = if again is .Some(g) { g == m.grant } else { false }
-        if !same { fail RelayFault.Denied }
     } else {
         // A slow trickle does not extend the time to say hello.
         if now_ns.saturating_sub(d.peers[p].joined_ns) >= stall { fail RelayFault.Stalled }
@@ -549,6 +694,7 @@ priv fn relay_ping(mut d: RelayDesk, p: u64, now_ns: u64) needs { RelayGate } fa
 priv fn relay_desk_step(mut d: RelayDesk, conn: u64, now_ns: u64) needs { RelayLink, RelayGate } fails { RelayFault } {
     relay_desk_read(mut d, conn, now_ns)?
     let .Some(p) = relay_peer(d, conn) else { return }
+    relay_regrant(mut d, p, now_ns)?
     relay_ping(mut d, p, now_ns)?
 }
 

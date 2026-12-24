@@ -133,7 +133,8 @@ pub struct DirectReport {
 /// needs a secret on the child's command line.
 priv fn direct_source(id: freemix.types.InputId, net: freemix.model.NetworkStreamConfig)
     -> freemix.live_sink.DirectSource fails { MediaError } {
-    if net.mode != .Caller || net.stream_key is .Some(_) || net.stream_id is .Some(_) || net.passphrase is .Some(_) {
+    if net.mode != .Caller || net.stream_key is .Some(_) || net.stream_id is .Some(_) || net.passphrase is .Some(_) ||
+        net.credential is .Some(_) {
         fail input_error(id, "direct recording needs a public source in caller mode")
     }
     let rtsp = net.url.starts_with("rtsp")

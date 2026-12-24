@@ -1,0 +1,121 @@
+namespace freemix.virtualset
+
+// `composite_frame` for pictures of working light: the same map, edges, masks,
+// fades and shadows, on premultiplied f32 RGBA that is never rounded. Values
+// above 1.0 pass. Blending is source-over in light, like every other layer of
+// a linear show, and not on encoded values as in `composite_frame`.
+//
+// The key of a talent has to be in the picture's own alpha: an external matte
+// is refused.
+
+/// A tightly packed premultiplied f32 RGBA picture of one input.
+pub struct LightSource {
+    pub input: freemix.types.InputId
+    priv width: u64
+    priv height: u64
+    priv pixels: Vec<f32>
+}
+
+pub fn LightSource.new(input: freemix.types.InputId, width: u64, height: u64, move pixels: Vec<f32>) -> LightSource fails { CompositeError } {
+    let samples = pixels.len()
+    if !surface_size_is_valid(width, height) || samples != width * height * 4 {
+        fail CompositeError.InvalidSurface { width, height, bytes: samples * 4 }
+    }
+    LightSource { input, width, height, pixels }
+}
+
+@inline
+priv fn light_texel(s: LightSource, x: u64, y: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(s.pixels, (y * s.width + x) * 4) }
+
+@inline
+priv fn light_between(a: simd<f32, 4>, b: simd<f32, 4>, t: f32) -> simd<f32, 4> { a + (b - a) * std.simd.f32x4.splat(t) }
+
+/// `shade` for a layer whose key is its alpha.
+priv fn light_shade(layer: PlannedLayer, q: QuadMap, s: LightSource, x: f64, y: f64) -> simd<f32, 4> {
+    let none = std.simd.f32x4.splat(0.0)
+    let cover = quad_cover(q, x, y)
+    if cover <= 0.0 { return none }
+    let w = q.m[6] * x + q.m[7] * y + q.m[8]
+    if w <= 1.0e-12 { return none }
+    let u = std.f64.clamp((q.m[0] * x + q.m[1] * y + q.m[2]) / w, 0.0, 1.0)
+    let mapped = std.f64.clamp((q.m[3] * x + q.m[4] * y + q.m[5]) / w, 0.0, 1.0)
+    let v = if layer.flip_vertical { 1.0 - mapped } else { mapped }
+    if !mask_allows(layer.mask, u, v) { return none }
+    let picked = match layer.sampling {
+        .Nearest => light_texel(s, nearest_axis(u, s.width), nearest_axis(v, s.height))
+        .Bilinear => {
+            let across = bilinear_axis(u, s.width)
+            let down = bilinear_axis(v, s.height)
+            let upper = light_between(light_texel(s, across.0, down.0), light_texel(s, across.1, down.0), across.2)
+            let lower = light_between(light_texel(s, across.0, down.1), light_texel(s, across.1, down.1), across.2)
+            light_between(upper, lower, down.2)
+        }
+    }
+    picked * std.simd.f32x4.splat(cover.to_f32())
+}
+
+/// `soft_matte` of a light picture.
+priv fn light_matte(width: u64, height: u64, layer: PlannedLayer, q: QuadMap, s: LightSource, radius: u64) -> SoftMatte {
+    let reach = radius.to_i64()
+    let win = quad_window(q, reach + 1, width, height, reach)
+    if win.right <= win.left || win.bottom <= win.top { return SoftMatte { win, cells: [] } }
+    let w = (win.right - win.left).to_u64()
+    let h = (win.bottom - win.top).to_u64()
+    let cells: Vec<u32> = Vec.filled<u32>(w * h, 0)
+    for row in 0..h {
+        let y = (win.top + row.to_i64()).to_f64() + 0.5
+        for col in 0..w {
+            let a = light_shade(layer, q, s, (win.left + col.to_i64()).to_f64() + 0.5, y).lane(3)
+            if a > 0.0 { cells[row * w + col] = (std.f64.min(a.to_f64(), 1.0) * 65535.0 + 0.5).to_u32() }
+        }
+    }
+    SoftMatte { win, cells: blur_cells(cells, w, h, radius) }
+}
+
+priv fn light_strength(layer: PlannedLayer, y: f64) -> f64 {
+    let opacity = layer.opacity.to_f64()
+    let .Reflection { fade_start_y, fade_end_y, .. } = layer.element else { return opacity }
+    let start = fade_start_y.to_f64()
+    let end = fade_end_y.to_f64()
+    if y <= start { opacity } else if y >= end { 0.0 } else { opacity * (end - y) / (end - start) }
+}
+
+/// Draws every planned layer in order over transparent black. The result has
+/// the planned output size and is premultiplied f32 RGBA.
+pub fn composite_light(plan: FramePlan, sources: [LightSource]) -> Vec<f32> fails { CompositeError } {
+    let width = plan.output.width()
+    let height = plan.output.height()
+    if !surface_size_is_valid(width, height) { fail CompositeError.InvalidSurface { width, height, bytes: 0 } }
+    let target: Vec<f32> = Vec.filled<f32>(width * height * 4, 0.0)
+    for layer in plan.layers {
+        let found: Option<u64> = .None
+        for i in 0..sources.len() { if found.is_none() && sources[i].input == layer.source { found = .Some(i) } }
+        let .Some(at) = found else { fail CompositeError.MissingSource(layer.source) }
+        if element_key(layer.element) is .Some(.ExternalMatte(input)) { fail CompositeError.MissingSource(input) }
+        let .Some(q) = quad_map(layer.quad) else { fail CompositeError.InvalidQuad(layer.layer_id) }
+        if layer.element is .Shadow { blur_radius_px, .. } {
+            let soft = light_matte(width, height, layer, q, sources[at], blur_radius_px.round_half_up().to_u64())
+            draw_shadow(mut target, width, 0, height.to_i64(), layer, soft)
+            continue
+        }
+        let win = quad_window(q, 1, width, height, 0)
+        let y = win.top
+        while y < win.bottom {
+            let cy = y.to_f64() + 0.5
+            let strength = std.simd.f32x4.splat(light_strength(layer, cy).to_f32())
+            let i = (y.to_u64() * width + win.left.to_u64()) * 4
+            let x = win.left
+            while x < win.right {
+                let s = light_shade(layer, q, sources[at], x.to_f64() + 0.5, cy) * strength
+                if s.lane(3) > 0.0 {
+                    let keep = std.simd.f32x4.splat(1.0 - s.lane(3))
+                    (s + std.simd.f32x4.load_slice(target, i) * keep).store_slice(mut target, i)
+                }
+                i += 4
+                x += 1
+            }
+            y += 1
+        }
+    }
+    move target
+}

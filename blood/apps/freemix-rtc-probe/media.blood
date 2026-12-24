@@ -1,0 +1,108 @@
+namespace freemix_rtc_probe
+
+// The FFmpeg side of the probe: what a studio would give a guest, and a measure of what it gets.
+
+priv const WIDTH: u64 = 640
+priv const HEIGHT: u64 = 360
+
+/// FFmpeg's test pattern and a 440 Hz tone, in real time.
+priv struct Source {
+    picture: u64
+    sound: u64
+    pictures: Vec<u8> = []
+    samples: Vec<u8> = []
+}
+
+priv fn source_child(args: Vec<str>) -> u64 needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let all: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error"]
+    all.append_cloned(args)
+    freemix.process.Processes.start(freemix.process.ProcSpec { program: "ffmpeg", args: all, stdout: true, stderr_limit: 4096 })?
+}
+
+priv fn source_open() -> Source needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    Source {
+        picture: source_child(["-re", "-f", "lavfi", "-i", "testsrc2=s=${WIDTH}x${HEIGHT}:r=25", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])?,
+        sound: source_child(["-re", "-f", "lavfi", "-i", "sine=f=440:r=48000:samples_per_frame=480", "-af", "volume=4", "-ac", "2", "-f", "s16le", "-flush_packets", "1", "pipe:1"])?,
+    }
+}
+
+priv fn drain(id: u64, mut into: Vec<u8>) needs { freemix.process.Processes } {
+    let buf: [u8; 65536] = [0; 65536]
+    let _ = try {
+        for _ in 0..64 {
+            match freemix.process.Processes.read(id, .Stdout, mut buf)? {
+                .Moved { bytes } => into.push_bytes(buf[0..bytes])
+                _ => break
+            }
+        }
+        let _ = freemix.process.Processes.poll_once(id)?
+    }
+}
+
+priv fn source_step(mut s: Source, mut call: freemix.guest_media.GuestCall, now_ms: u64) needs { freemix.process.Processes } {
+    drain(s.picture, mut s.pictures)
+    drain(s.sound, mut s.samples)
+    let size = WIDTH * HEIGHT * 4
+    while s.pictures.len() >= size {
+        call.give_picture(now_ms, s.pictures.view_of()[0..size])
+        s.pictures.drop_front(size)
+    }
+    let n = s.samples.len() / 4 * 2
+    if n == 0 { return }
+    let block: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let raw = std.bytes.load_u16_le(s.samples.view_of(), 2 * i).to_i32()
+        block.push((if raw >= 32_768 { raw - 65_536 } else { raw }).to_f32() / 32_768.0)
+    }
+    s.samples.drop_front(n * 2)
+    call.give_voice(now_ms, block.view_of())
+}
+
+priv fn source_close(s: Source) needs { freemix.process.Processes } {
+    for id in [s.picture, s.sound] { let _ = try freemix.process.Processes.abort(id) }
+}
+
+/// What came out of the guest's decoders.
+priv struct Heard {
+    pictures: u64 = 0
+    /// Pictures that differ from the one before.
+    changed: u64 = 0
+    /// Pictures with both dark and bright places.
+    shown: u64 = 0
+    samples: u64 = 0
+    /// Loudest second's root mean square.
+    level: f64 = 0.0
+    sum: f64 = 0.0
+    part: u64 = 0
+    last: Vec<u8> = []
+}
+
+priv fn hear(mut h: Heard, mut call: freemix.guest_media.GuestCall) {
+    for p in call.pictures() {
+        // Every 97th pixel's green is enough to see a change.
+        let marks: Vec<u8> = []
+        let low: u8 = 255
+        let high: u8 = 0
+        let at: u64 = 1
+        while at < p.len() {
+            marks.push(p[at])
+            low = std.num.min(low, p[at])
+            high = std.num.max(high, p[at])
+            at += 388
+        }
+        h.pictures += 1
+        if marks != h.last && h.last.len() > 0 { h.changed += 1 }
+        if high - low > 60 { h.shown += 1 }
+        h.last = marks
+    }
+    for s in call.voice() {
+        h.sum += (s * s).to_f64()
+        h.part += 1
+        h.samples += 1
+        if h.part == 48_000 {
+            h.level = std.num.max(h.level, std.f64.sqrt(h.sum / 48_000.0))
+            h.sum = 0.0
+            h.part = 0
+        }
+    }
+}

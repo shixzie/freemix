@@ -1,0 +1,14 @@
+/// `freemix-screen-probe`: runs the real screen capture against a real desktop server, for evidence only.
+Package {
+    name: "freemix-screen-probe"
+    src: "."
+    entry: "freemix_screen_probe.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.io" }
+        Dep { name: "freemix.devices", allow_ffi: true }
+        Dep { name: "freemix.process", allow_ffi: true }
+        Dep { name: "freemix.live_source", allow_ffi: true }
+    ]
+}

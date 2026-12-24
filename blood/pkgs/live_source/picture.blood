@@ -1,0 +1,143 @@
+namespace freemix.live_source
+
+// How a clip's stored picture becomes an upright, progressive one. FFmpeg would turn a picture by
+// itself, but in front of every other filter, where the lines of an interlaced picture are already
+// columns. So a turn known from the probe is done here, after deinterlacing, and FFmpeg's is
+// switched off. Only a quarter turn or a flip is known; any other matrix is left to FFmpeg.
+
+/// The turn that makes a stored picture upright.
+@derive(Copy, Eq, Show)
+priv enum Turn {
+    /// The file says nothing, or something other than a quarter turn or a flip.
+    Auto
+    None
+    FlipH
+    FlipV
+    Half
+    Clockwise
+    CounterClockwise
+    /// Mirrored along a diagonal: rows become columns.
+    Transpose
+    AntiTranspose
+}
+
+priv fn turn_filter(t: Turn) -> str {
+    match t {
+        .Auto => "",
+        .None => "",
+        .FlipH => "hflip,",
+        .FlipV => "vflip,",
+        .Half => "hflip,vflip,",
+        // These also invert the sample aspect ratio.
+        .Clockwise => "transpose=clock,",
+        .CounterClockwise => "transpose=cclock,",
+        .Transpose => "transpose=cclock_flip,",
+        .AntiTranspose => "transpose=clock_flip,",
+    }
+}
+
+/// Whether `x` is rounding beside `y`.
+priv fn tiny(x: i64, y: i64) -> bool { std.num.max<i64>(x, 0 - x) * 100 < std.num.max<i64>(y, 0 - y) }
+
+/// From the first two rows of a display matrix: a stored point (x, y) is shown at
+/// (a * x + c * y, b * x + d * y), with y pointing down.
+priv fn turn_of_matrix(a: i64, b: i64, c: i64, d: i64) -> Turn {
+    if tiny(b, a) && tiny(c, d) {
+        return if a > 0 { if d > 0 { .None } else { .FlipV } } else if d > 0 { .FlipH } else { .Half }
+    }
+    if tiny(a, b) && tiny(d, c) {
+        return if b > 0 { if c > 0 { .Transpose } else { .Clockwise } } else if c > 0 { .CounterClockwise } else { .AntiTranspose }
+    }
+    .Auto
+}
+
+/// A `rotate` tag, which older files carry instead of a matrix, counts degrees clockwise.
+priv fn turn_of_tag(text: str) -> Turn {
+    let degrees = std.num.parse_i64(text.trim()) ?? { return .Auto }
+    match (degrees % 360 + 360) % 360 { 0 => .None, 90 => .Clockwise, 180 => .Half, 270 => .CounterClockwise, _ => .Auto }
+}
+
+/// How a stream's two fields are ordered. Both of a stored pair are interlaced.
+@derive(Copy, Eq, Show)
+priv enum Fields {
+    /// Progressive, or not stated.
+    Whole
+    TopFirst
+    BottomFirst
+    /// Stored in one order and shown in the other. FFmpeg's demuxers and encoders disagree on which
+    /// one `tb` and `bt` name, so each decoded frame's own flag decides.
+    PerFrame
+}
+
+priv fn fields_of(order: str) -> Fields {
+    match order { "tt" => .TopFirst, "bb" => .BottomFirst, "tb" => .PerFrame, "bt" => .PerFrame, _ => .Whole }
+}
+
+/// The deinterlacers of the installed FFmpeg.
+@derive(Copy, Eq, Show)
+priv enum Deinterlacer { Bwdif, Yadif, Missing }
+
+/// Reads `ffmpeg -filters`: flags, name, pads and description on each line.
+priv fn deinterlacer_of(text: str) -> Deinterlacer {
+    let found = Deinterlacer.Missing
+    for line in text.split("\n") {
+        let words: Vec<str> = []
+        for w in line.split(" ") { if w.len() > 0 && words.len() < 2 { words.push(w.clone()) } }
+        if words.len() < 2 { continue }
+        if words[1] == "bwdif" { return .Bwdif }
+        if words[1] == "yadif" { found = .Yadif }
+    }
+    found
+}
+
+/// What one run does to the stored picture before anything else.
+@derive(Copy, Eq, Show)
+priv struct Picture {
+    turn: Turn = .Auto
+    fields: Fields = .Whole
+    deinterlacer: Deinterlacer = .Missing
+    /// A picture for each field instead of each frame.
+    both: bool = false
+    /// Hand over all bits of the file. None is RGBA8.
+    deep: Option<freemix.video.DeepSignal> = .None
+}
+
+/// The last filters: the pixel layout of the pipe, and transparent bars around the picture.
+///
+/// FFmpeg 7.1 draws bars wrongly in packed 16-bit pixels, so they come before the packing. It also has
+/// the bars convert full range to limited, with an error of 3 codes in 10 bits. `deep_label` therefore
+/// calls every Y'CbCr source limited, which moves no code, and the reader applies the real range.
+/// Y'CbCr is never made RGB here, because that would cut off everything above white and below black.
+priv fn layout_filter(p: Picture, size: str) -> str {
+    let bars = "pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black@0"
+    let .Some(deep) = p.deep else { return "format=rgba,${bars}" }
+    if deep.rgb { "format=gbrap16le,${bars},format=rgba64le" } else { "format=yuva444p16le,${bars},format=ayuv64le" }
+}
+
+/// The first filter of a deep run.
+priv fn deep_label(p: Picture) -> str {
+    if p.deep is .Some(d) && !d.rgb && d.color.range == .Full { "setparams=range=tv," } else { "" }
+}
+
+/// Whether the canvas shows at least two pictures for each frame of the file, so that both fields
+/// have a place. 60 against 29.97 or 59.94 against 30 count.
+priv fn doubled(c: Canvas, file: Option<freemix.types.FrameRate>) -> bool {
+    let .Some(r) = file else { return false }
+    c.rate.num * r.den * 100 >= r.num * c.rate.den * 199
+}
+
+priv fn picture_of(found: Streams, c: Canvas, tool: Deinterlacer) -> Picture {
+    // FFmpeg's own turn would come first and spoil the fields.
+    let fields: Fields = if found.turn == .Auto && found.turned { .Whole } else { found.fields }
+    Picture { turn: found.turn, fields, deinterlacer: tool, both: doubled(c, found.frame_rate),
+        deep: if c.deep { found.deep } else { .None } }
+}
+
+/// Every picture of an interlaced stream is treated, because not every decoder flags its frames.
+/// Neither filter changes a frame's time, and in field mode the second lies halfway to the next.
+priv fn deinterlace_filter(p: Picture) -> str {
+    let name = match p.deinterlacer { .Bwdif => "bwdif", .Yadif => "yadif", .Missing => return "" }
+    let parity = match p.fields { .Whole => return "", .TopFirst => "tff", .BottomFirst => "bff", .PerFrame => "auto" }
+    let mode = if p.both { "send_field" } else { "send_frame" }
+    "${name}=mode=${mode}:parity=${parity}:deint=all,"
+}

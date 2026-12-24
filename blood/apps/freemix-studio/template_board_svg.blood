@@ -1,0 +1,162 @@
+namespace freemix_studio_main
+
+// "Import SVG…" on the Templates page. The window asks for a file, the worker
+// reads it, and the page adds what it draws to the open title as one group and
+// one change. The worker never sees the title, so what others did in the
+// meantime is not lost.
+
+/// Where an import stands.
+@derive(Eq, Show)
+priv enum TplSvg {
+    Idle
+    /// The host is to open a file panel and call `tpl_svg_file`.
+    Ask
+    Ready { path: str }
+    Reading
+}
+
+/// One element of a drawing, measured on the canvas.
+@derive(Eq, Show)
+priv struct TplSvgPart { name: str, x: i32, y: i32, width: u32, height: u32, svg: str }
+
+/// `why` says why there are no parts. `left` names what was left out, in words
+/// of the SVG standard and never in words of the file.
+@derive(Eq, Show)
+priv struct TplSvgRead { name: str = "", parts: Vec<TplSvgPart> = [], left: Vec<str> = [], why: str = "" }
+
+/// Room for the names, places and styles around the drawings.
+priv const TPL_SVG_ROOM: u64 = 40 * 1024
+priv const TPL_SVG_PARTS: u64 = 60
+priv const TPL_SVG_WORDS: u64 = 6
+
+priv const TPL_SVG_OPEN: str = "This file cannot be opened. / No se puede abrir este archivo."
+priv const TPL_SVG_BIG: str = "The drawing has too much detail to add here. Simplify it, or add it with freemix-cli svg-import. / El dibujo tiene demasiado detalle para añadirlo aquí. Simplifícalo o añádelo con freemix-cli svg-import."
+
+// ---- The page ------------------------------------------------------------
+
+/// The host's answer to `.Ask`: the chosen file, or `None` after Cancel.
+priv fn tpl_svg_file(mut s: TplState, path: Option<str>) {
+    if s.svg != .Ask { return }
+    s.svg = if path is .Some(file) { .Ready { path: file.clone() } } else { .Idle }
+    if path.is_some() { s.note = "Reading the drawing… / Leyendo el dibujo…" }
+}
+
+priv fn tpl_svg_refusal(s: TplState) -> str {
+    if s.svg != .Idle { return "A drawing is being read. / Se está leyendo un dibujo." }
+    let .Some(d) = s.desk else { return TPL_READING.clone() }
+    if d.sheet.elements.len() >= freemix.protocol.MAX_DESIGN_ELEMENTS || d.sheet.groups.len() >= freemix.protocol.MAX_DESIGN_GROUPS { return TPL_FULL.clone() }
+    ""
+}
+
+/// What the worker read. The title may have changed since it was asked for.
+priv fn tpl_svg_take(mut s: TplState, read: TplSvgRead) {
+    if s.svg != .Reading { return }
+    s.svg = .Idle
+    if !read.why.is_empty() {
+        s.note = read.why.clone()
+        return
+    }
+    let why = tpl_act_refusal(s)
+    if why.is_empty() { why = tpl_svg_refusal(s) }
+    if !why.is_empty() {
+        s.note = why
+        return
+    }
+    let .Some(d) = s.desk.clone() else { return }
+    if d.sheet.elements.len() + read.parts.len() > freemix.protocol.MAX_DESIGN_ELEMENTS {
+        s.note = TPL_FULL.clone()
+        return
+    }
+    let used = d.sheet.elements.map { e => e.id }
+    let z: i32 = 0
+    for e in d.sheet.elements { z = std.num.max(z, e.z) }
+    if z < 2_147_483_647 { z += 1 }
+    let edits: Vec<freemix.protocol.WireDesignEdit> = []
+    let made: Vec<u64> = []
+    for part in read.parts {
+        let id = tpl_free(used)
+        used.push(id)
+        made.push(id)
+        edits.push(.PutElement { element: freemix.protocol.WireDesignElement { id, name: part.name.clone(), x: part.x, y: part.y, width: part.width, height: part.height,
+            z, visible: true, opacity: 255, style: tpl_plain_style(20), kind: .Drawing { svg: part.svg.clone() } } })
+    }
+    let choose: TplKey = .Element { id: made[0] }
+    if made.len() > 1 {
+        let id = tpl_free(d.sheet.groups.map { g => g.id })
+        edits.push(.PutGroup { group: freemix.protocol.WireDesignGroup { id, name: read.name.clone(), elements: made, visible: true, opacity: 255 } })
+        choose = .Group { id }
+    }
+    if !tpl_send(mut s, edits, false, choose) { return }
+    if s.flight.clone() is .Some(flight) {
+        let next = flight.clone()
+        next.said = tpl_svg_said(read.left)
+        s.flight = .Some(move next)
+    }
+    if choose is .Group { .. } { tpl_turn_list(mut s, .Groups) } else { tpl_turn_list(mut s, .Elements) }
+}
+
+/// What to say once the drawing is there.
+priv fn tpl_svg_said(left: [str]) -> str {
+    if left.is_empty() { return "The drawing was added. / Se añadió el dibujo." }
+    let names: str = ""
+    for i in 0..std.num.min(left.len(), TPL_SVG_WORDS) {
+        if i > 0 { names.push(", ") }
+        names.push(left[i])
+    }
+    if left.len() > TPL_SVG_WORDS { names.push("…") }
+    "The drawing was added without: ${names}. / Se añadió el dibujo sin: ${names}."
+}
+
+// ---- The worker ----------------------------------------------------------
+
+priv fn tpl_svg_error(why: str) -> TplSvgRead { TplSvgRead { why: why.clone() } }
+
+/// Reads a chosen file. A drawing that has too many objects for one change is
+/// added as a single element, if it fits.
+priv fn tpl_svg_open(path: str, width: u32, height: u32) -> TplSvgRead needs { std.sys.Fs } {
+    let first = std.sys.Fs.lstat(path) catch { _ => return tpl_svg_error(TPL_SVG_OPEN) }
+    if first.kind != .File || first.len == 0 { return tpl_svg_error(TPL_SVG_OPEN) }
+    if first.len > freemix.titles.MAX_SVG_FILE_BYTES { return tpl_svg_error(TPL_SVG_BIG) }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => return tpl_svg_error(TPL_SVG_OPEN) }
+    defer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.Fs.stat_fd(fd)) != .Ok(first) { return tpl_svg_error(TPL_SVG_OPEN) }
+    let bytes = std.bytes.Bytes.with_capacity(first.len)
+    let count = std.sys.Fs.read_at(fd, 0, first.len, mut bytes) catch { _ => return tpl_svg_error(TPL_SVG_OPEN) }
+    if count != first.len { return tpl_svg_error(TPL_SVG_OPEN) }
+    let read = tpl_svg_parts(bytes.view_of(), width, height)
+    if read.why.is_empty() { read.name = tpl_svg_name(path) }
+    read
+}
+
+/// The file's own name without its folder and ending, for the group.
+priv fn tpl_svg_name(path: str) -> str {
+    let parts = path.split("/")
+    let file = parts[parts.len() - 1].clone()
+    if file.len() > 4 && file[file.len() - 4..file.len()] is ".svg" | ".SVG" | ".Svg" { file = file[0..file.len() - 4].clone() }
+    if tpl_label(file) { file } else { "Drawing" }
+}
+
+priv fn tpl_svg_parts(data: [u8], width: u32, height: u32) -> TplSvgRead {
+    for layering in [freemix.titles.SvgLayering.PerObject, .One] {
+        let layers = freemix.titles.svg_centered(data, width, height, layering) catch {
+            freemix.titles.SvgError.Malformed { .. } => return tpl_svg_error("This file is not a whole SVG drawing. / Este archivo no es un dibujo SVG completo."),
+            freemix.titles.SvgError.Unsupported { .. } => return tpl_svg_error("This drawing uses something that titles cannot show. / Este dibujo usa algo que los títulos no pueden mostrar."),
+            freemix.titles.SvgError.Unsafe { .. } => return tpl_svg_error("This file has scripts or links to other files, so it is not used. / Este archivo tiene programas o enlaces a otros archivos, así que no se usa."),
+            freemix.titles.SvgError.Limit { .. } => return tpl_svg_error(TPL_SVG_BIG),
+        }
+        let out = TplSvgRead {}
+        let bytes: u64 = 0
+        for e in layers.elements {
+            let .Drawing { svg } = e.kind else { continue }
+            bytes += std.json.encode(svg).len() + 600
+            out.parts.push(TplSvgPart { name: e.name.clone(), x: e.bounds.x, y: e.bounds.y, width: e.bounds.width, height: e.bounds.height, svg: svg.clone() })
+        }
+        if out.parts.is_empty() || out.parts.len() > TPL_SVG_PARTS || bytes > TPL_SVG_ROOM { continue }
+        for w in layers.warnings {
+            let word = w.word()
+            if !out.left.contains(word) { out.left.push(word) }
+        }
+        return out
+    }
+    tpl_svg_error(TPL_SVG_BIG)
+}

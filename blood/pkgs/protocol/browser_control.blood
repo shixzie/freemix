@@ -1,0 +1,296 @@
+namespace freemix.protocol
+
+// Live control of the browser pages approved when the daemon was launched
+// (IN-013). These orders move this run's page only: none is saved, none moves
+// the project revision, and none reaches past the page's own approval. The
+// saved address of an input changes with `Inputs { Replace }`, like any other
+// project edit; `browser_address_change` builds that command.
+
+pub const MAX_BROWSER_PAGES: u64 = 8
+/// One order types at most this much, in bytes.
+pub const MAX_BROWSER_TYPED_BYTES: u64 = 1_024
+pub const MAX_BROWSER_SCROLL: i64 = 10_000
+/// No approved page is larger. The daemon also checks the page's real size.
+pub const MAX_BROWSER_SIDE: u32 = 4_096
+pub const MIN_BROWSER_ZOOM: u16 = 25
+pub const MAX_BROWSER_ZOOM: u16 = 500
+/// The last actions a status lists.
+pub const MAX_BROWSER_LOG: u64 = 32
+
+/// Every key an order may press, as DOM codes. Command and Windows keys are
+/// left out: a page must not reach the clipboard or menus of the machine.
+priv const BROWSER_KEYS: [str; 87] = [
+    "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI", "KeyJ", "KeyK", "KeyL", "KeyM",
+    "KeyN", "KeyO", "KeyP", "KeyQ", "KeyR", "KeyS", "KeyT", "KeyU", "KeyV", "KeyW", "KeyX", "KeyY", "KeyZ",
+    "Digit0", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9",
+    "Numpad0", "Numpad1", "Numpad2", "Numpad3", "Numpad4", "Numpad5", "Numpad6", "Numpad7", "Numpad8", "Numpad9",
+    "Space", "Enter", "Tab", "Backspace", "Delete", "Escape", "Home", "End", "PageUp", "PageDown",
+    "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Minus", "Equal", "BracketLeft", "BracketRight",
+    "Backslash", "Semicolon", "Quote", "Backquote", "Comma", "Period", "Slash", "NumpadEnter", "NumpadDecimal",
+    "NumpadAdd", "NumpadSubtract", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+]
+
+pub fn browser_keys() -> Vec<str> { BROWSER_KEYS.to_vec() }
+
+pub fn is_browser_key(key: str) -> bool { BROWSER_KEYS.any { k => k == key } }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BrowserButton { Left, Middle, Right }
+
+pub fn BrowserButton.from_token(token: str) -> Option<BrowserButton> {
+    match token { "left" => .Some(.Left), "middle" => .Some(.Middle), "right" => .Some(.Right), _ => .None }
+}
+
+/// Fixed steps that cannot type, submit an address or leave the approval.
+@derive(Copy, Eq, Show, std.Json)
+pub enum BrowserAction {
+    /// The address approved at launch, with the approved zoom.
+    Home
+    /// The start and the end of the page.
+    Top
+    Bottom
+    /// Escape, for menus and notices.
+    Dismiss
+    NextField
+    PreviousField
+}
+
+pub fn BrowserAction.token(a: BrowserAction) -> str {
+    match a {
+        .Home => "home", .Top => "top", .Bottom => "bottom", .Dismiss => "dismiss",
+        .NextField => "next_field", .PreviousField => "previous_field",
+    }
+}
+
+pub fn BrowserAction.from_token(token: str) -> Option<BrowserAction> {
+    for a in [BrowserAction.Home, .Top, .Bottom, .Dismiss, .NextField, .PreviousField] { if a.token() == token { return .Some(a) } }
+    .None
+}
+
+/// Coordinates are pixels of the page's own picture, not divided by its zoom.
+@derive(Eq, std.Json)
+pub enum BrowserOrder {
+    /// Another address inside the approval.
+    Navigate { url: str }
+    /// Loads the last address opened by an operator again.
+    Reload
+    /// Through the addresses operators opened. Links followed inside the page
+    /// are not steps of their own.
+    Back
+    Forward
+    Move { x: u32, y: u32 }
+    Click { x: u32, y: u32, button: BrowserButton }
+    Scroll { dx: i64, dy: i64 }
+    Key { key: str, shift: bool, control: bool, alt: bool }
+    Text { text: str }
+    Zoom { percent: u16 }
+    /// Silences the page's own sound, before the mixer.
+    Mute { muted: bool }
+    Action { action: BrowserAction }
+}
+
+/// Never says what was typed or which address was opened.
+impl std.Show for BrowserOrder {
+    fn show(order: Self, mut out: str) { out.push(order.token()) }
+}
+
+/// For receipts, refusals and the log of recent actions.
+pub fn BrowserOrder.token(order: BrowserOrder) -> str {
+    match order {
+        .Navigate { .. } => "navigate", .Reload => "reload", .Back => "back", .Forward => "forward", .Move { .. } => "move",
+        .Click { .. } => "click", .Scroll { .. } => "scroll", .Key { .. } => "key", .Text { .. } => "text", .Zoom { .. } => "zoom",
+        .Mute { .. } => "mute", .Action { action } => action.token(),
+    }
+}
+
+/// `run` changes with every daemon start and `generation` with every source,
+/// so a late order never reaches the page that replaced another.
+@derive(Eq, Show, std.Json)
+pub struct BrowserControl {
+    pub run: u64
+    pub input: WireInputId
+    pub generation: u64
+    /// The page number the operator saw. An order that names one is refused
+    /// once another page has begun to load.
+    pub page: Option<u64> = .None
+    pub order: BrowserOrder
+}
+
+/// A new key is a new request; resend the same one after a lost answer.
+@derive(Eq, Show, std.Json)
+pub struct BrowserControlRequest {
+    pub request_id: str
+    pub idempotency_key: str
+    pub deadline_ms: Option<u64> = .None
+    pub control: BrowserControl
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BrowserPagesRequest { pub request_id: str }
+
+/// Why an order did nothing. Each has one fixed text.
+@derive(Copy, Eq, Show, std.Json)
+pub enum BrowserFault {
+    Invalid
+    NotGranted
+    /// Another source, another page or another run.
+    Stale
+    NotInteractive
+    OutsidePage
+    NotRunning
+    Busy
+    /// The approval does not cover this address.
+    Address
+    NoHistory
+    NoSound
+}
+
+pub fn BrowserFault.code(f: BrowserFault) -> RefusalCode {
+    match f {
+        .Invalid | .OutsidePage => .InvalidCommand,
+        .NotGranted | .NotRunning | .NotInteractive | .NoSound => .Unavailable,
+        .Address => .PermissionDenied,
+        .Stale | .NoHistory => .Conflict,
+        .Busy => .ResourceExhausted,
+    }
+}
+
+pub fn BrowserFault.message(f: BrowserFault) -> str {
+    match f {
+        .Invalid => "the browser order is invalid",
+        .NotGranted => "this input has no browser page approved at launch",
+        .Stale => "the page has changed; read its status again",
+        .NotInteractive => "this page was approved without interaction",
+        .OutsidePage => "that point is outside the page",
+        .NotRunning => "the page is not running",
+        .Busy => "the page has not taken the earlier orders yet",
+        .Address => "the approval of this page does not cover that address",
+        .NoHistory => "there is no page to step to",
+        .NoSound => "this page was approved without sound",
+    }
+}
+
+/// Whether the same order may succeed a little later.
+pub fn BrowserFault.retryable(f: BrowserFault) -> bool { f is .Busy | .NotRunning }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BrowserPageState {
+    Paused, Loading, Live, Recovering, Failed
+    /// The source was closed, replaced or given another address. Only a new
+    /// launch can approve a page for this input again.
+    Ended
+}
+
+pub fn BrowserPageState.token(s: BrowserPageState) -> str {
+    match s {
+        .Paused => "paused", .Loading => "loading", .Live => "live", .Recovering => "recovering", .Failed => "failed", .Ended => "ended",
+    }
+}
+
+/// One approved input. It holds no address, title or text of the page.
+@derive(Copy, Eq, Show, std.Json)
+pub struct BrowserPageRow {
+    pub input: WireInputId
+    pub generation: u64
+    pub page: u64
+    pub state: BrowserPageState
+    pub load_failed: bool
+    pub interactive: bool
+    pub audio: bool
+    pub muted: bool
+    pub zoom: u16
+    pub width: u32
+    pub height: u32
+    pub back: bool
+    pub forward: bool
+    /// Whether it shows another address than the approved one.
+    pub away: bool
+}
+
+/// Who did what, without text, keys, places or addresses.
+@derive(Eq, Show, std.Json)
+pub struct BrowserLogEntry {
+    pub at_ms: u64
+    pub principal: u64
+    pub input: WireInputId
+    pub action: str
+    /// `accepted` or the code of the refusal.
+    pub outcome: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BrowserPagesMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub revision: u64
+    pub run: u64
+    pub pages: Vec<BrowserPageRow>
+    /// Oldest first. Empty for anybody who may not control a page.
+    pub recent: Vec<BrowserLogEntry> = []
+}
+
+priv fn bad_browser(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid browser control" } }
+
+/// The rule of a network input's saved address, for http and https only. Both
+/// refuse credentials, a query and a fragment, which could hold a secret.
+pub fn browser_address_valid(url: str) -> bool {
+    let rest = if url.starts_with("https://") { url[8..].clone() } else if url.starts_with("http://") { url[7..].clone() } else { return false }
+    if rest.is_empty() || rest.starts_with("/") || rest.starts_with(":") { return false }
+    for b in std.bytes.of_str(url) { if b <= 32 || b == 127 || b == '\\' { return false } }
+    source_valid(WireInputSource.Network { endpoint: url.clone() })
+}
+
+/// The project edit that saves another address. It needs the exact revision
+/// and the project editor's role, respects both padlocks and can be undone.
+/// The daemon ends the live page, whose approval names the old address.
+pub fn browser_address_change(input: WireInputId, url: str) -> CommandPayload fails { WireError } {
+    if input.value == 0 { fail bad_browser("input") }
+    if !browser_address_valid(url) { fail bad_browser("url") }
+    .Inputs { operation: .Replace { input, source: .Network { endpoint: url.clone() } } }
+}
+
+priv fn browser_typed_valid(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_BROWSER_TYPED_BYTES { return false }
+    for b in std.bytes.of_str(text) { if (b < 32 && b != 9 && b != 10) || b == 127 { return false } }
+    true
+}
+
+pub fn BrowserOrder.validate(order: BrowserOrder) fails { WireError } {
+    match order {
+        .Navigate { url } => if !browser_address_valid(url) { fail bad_browser("url") },
+        .Move { x, y } | .Click { x, y, .. } => if x >= MAX_BROWSER_SIDE || y >= MAX_BROWSER_SIDE { fail bad_browser("place") },
+        .Scroll { dx, dy } => {
+            if dx > MAX_BROWSER_SCROLL || dx < -MAX_BROWSER_SCROLL || dy > MAX_BROWSER_SCROLL || dy < -MAX_BROWSER_SCROLL ||
+                (dx == 0 && dy == 0) { fail bad_browser("scroll") }
+        }
+        .Key { key, .. } => if !is_browser_key(key) { fail bad_browser("key") },
+        .Text { text } => if !browser_typed_valid(text) { fail bad_browser("text") },
+        .Zoom { percent } => if percent < MIN_BROWSER_ZOOM || percent > MAX_BROWSER_ZOOM { fail bad_browser("zoom") },
+        .Reload | .Back | .Forward | .Mute { .. } | .Action { .. } => (),
+    }
+}
+
+pub fn BrowserControlRequest.validate(req: BrowserControlRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    validate_request_id(req.idempotency_key)?
+    if req.control.run == 0 { fail bad_browser("run") }
+    if req.control.input.value == 0 { fail bad_browser("input") }
+    req.control.order.validate()?
+}
+
+pub fn BrowserPagesRequest.validate(req: BrowserPagesRequest) fails { WireError } { validate_request_id(req.request_id)? }
+
+pub fn BrowserPagesMessage.validate(m: BrowserPagesMessage) fails { WireError } {
+    validate_request_id(m.request_id)?
+    if m.pages.len() > MAX_BROWSER_PAGES || (m.run == 0 && !m.pages.is_empty()) { fail bad_browser("pages") }
+    if m.recent.len() > MAX_BROWSER_LOG { fail bad_browser("recent") }
+    for i in 0..m.pages.len() {
+        let row = m.pages[i]
+        if row.input.value == 0 { fail bad_browser("input") }
+        if row.width > MAX_BROWSER_SIDE || row.height > MAX_BROWSER_SIDE { fail bad_browser("size") }
+        for j in 0..i { if m.pages[j].input == row.input { fail bad_browser("input") } }
+    }
+    for row in m.recent {
+        if row.input.value == 0 || row.action.is_empty() || row.action.len() > 32 || row.outcome.len() > 64 { fail bad_browser("recent") }
+    }
+}

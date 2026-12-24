@@ -34,7 +34,7 @@ priv fn sd_shows(source: str) -> (freemix.engine.ShowState, freemix.engine.ShowS
     assert started.accepted()
     let live = started.show
     let grants = freemix.engine.ScriptGrants {}
-    grants.capture(live, false)
+    grants.capture(live, false, freemix.script.CapabilitySet.full())
     if freemix.engine.plan_script_part(live, grants, 1, 0, 0) is .Part(part) { freemix.engine.settle_script_run(mut live, part) }
     let project = freemix.model.Project {}
     project.scripts = [freemix.model.Script { id: 1, name: "Opening", source: source.clone() }]

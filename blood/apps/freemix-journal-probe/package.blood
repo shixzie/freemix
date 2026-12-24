@@ -1,0 +1,18 @@
+/// `freemix-journal-probe`: runs the real authority on a real disk so that a script can kill it, for evidence only.
+Package {
+    name: "freemix-journal-probe"
+    src: "."
+    entry: "freemix_journal_probe.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.auth" }
+        Dep { name: "freemix.command" }
+        Dep { name: "freemix.control" }
+        Dep { name: "freemix.engine" }
+        Dep { name: "freemix.ingress" }
+        Dep { name: "freemix.model" }
+        Dep { name: "freemix.persistence" }
+        Dep { name: "freemix.protocol" }
+        Dep { name: "freemix.types" }
+    ]
+}

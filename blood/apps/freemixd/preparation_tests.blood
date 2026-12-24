@@ -7,7 +7,7 @@ priv bundle FixtureInputs = {
     std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Empty,
     freemix.process.Processes.Unavailable, freemix.devices.Displays, InputQueue.Live, TimedImageQueue.Live,
 }
-priv bundle InputTestHost = { FixtureInputs, DetachedInputFeeds }
+priv bundle InputTestHost = { FixtureInputs, DetachedInputFeeds, freemix.live_source.FileBirths.Unknown }
 
 priv fn with_input(show: freemix.engine.ShowState, command: freemix.engine.EngineCommand)
     -> freemix.engine.ShowState needs { std.test.Asserts } {
@@ -48,7 +48,7 @@ test "input preparation: the worker drains one ticket at a time and shuts down b
         assert InputQueue.offer(request.clone())
         assert !InputQueue.offer(request.clone()) && InputQueue.take(false).is_none()
         let (one, sent, two, joined) = scope {
-            let worker = fork { provide { std.sys.Env.Empty } { input_worker() } }
+            let worker = fork { provide { std.sys.Env.Empty, freemix.live_source.FileBirths.Unknown } { input_worker() } }
             let one = InputQueue.take(true)
             request.ticket.generation += 1
             let sent = InputQueue.offer(request.clone())

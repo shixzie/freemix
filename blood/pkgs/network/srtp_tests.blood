@@ -1,0 +1,294 @@
+namespace freemix.network
+
+priv fn srtp_t_block(key: str, plain: str) -> Vec<u8> {
+    let k = SrtpAes128.new(rtc_hex(key).view_of())
+    let p = rtc_hex(plain)
+    let four: [u8; 64] = [0; 64]
+    // The other lanes hold different data, so a lane that leaks into its neighbour shows.
+    for i in 0..64 { four[i] = if i < 16 { p[i] } else { (i * 7 % 256).to_u8() } }
+    k.encrypt4(mut four)
+    four[0..16].to_vec()
+}
+
+test "srtp: AES-128 matches FIPS-197 Appendix B and C.1" {
+    assert srtp_t_block("2b7e151628aed2a6abf7158809cf4f3c", "3243f6a8885a308d313198a2e0370734")
+        == rtc_hex("3925841d02dc09fbdc118597196a0b32")
+    assert srtp_t_block("000102030405060708090a0b0c0d0e0f", "00112233445566778899aabbccddeeff")
+        == rtc_hex("69c4e0d86a7b0430d8cdb78070b4c55a")
+}
+
+test "srtp: AES-128 encrypts all four lanes alike" {
+    let k = SrtpAes128.new(rtc_hex("000102030405060708090a0b0c0d0e0f").view_of())
+    let four: [u8; 64] = [0; 64]
+    for i in 0..64 { four[i] = (i % 16 * 17).to_u8() }
+    k.encrypt4(mut four)
+    for b in 0..4 { assert four[16 * b..16 * b + 16].to_vec() == rtc_hex("69c4e0d86a7b0430d8cdb78070b4c55a") }
+}
+
+test "srtp: RFC 3711 B.2 AES-CM keystream, first and last blocks" {
+    let k = SrtpAes128.new(rtc_hex("2B7E151628AED2A6ABF7158809CF4F3C").view_of())
+    let iv: [u8; 16] = [0; 16]
+    let raw = rtc_hex("F0F1F2F3F4F5F6F7F8F9FAFBFCFD0000")
+    for i in 0..16 { iv[i] = raw[i] }
+    let first: [u8; 48] = [0; 48]
+    k.counter_xor(iv, 0, mut first)
+    assert first[..].to_vec() == rtc_hex("E03EAD0935C95E80E166B16DD92B4EB4 D23513162B02D0F72A43A2FE4A5F97AB 41E95B3BB0A2E8DD477901E4FCA894C0")
+    let last: [u8; 48] = [0; 48]
+    k.counter_xor(iv, 0xfeff, mut last)
+    assert last[..].to_vec() == rtc_hex("EC8CDF7398607CB0F2D21675EA9EA1E4 362B7C3C6773516318A077D7FC5073AE 6A2CC3787889374FBEB4C81B17BA6C44")
+}
+
+test "srtp: RFC 3711 B.3 key derivation" {
+    let master = SrtpAes128.new(rtc_hex("E1F97A0D3E018BE0D64FA32C06DE4139").view_of())
+    let salt = rtc_hex("0EC675AD498AFEEBB6960B3AABE6")
+    assert srtp_derive(master, salt.view_of(), .RtpCipher, 16) == rtc_hex("C61E7A93744F39EE10734AFE3FF7A087")
+    assert srtp_derive(master, salt.view_of(), .RtpSalt, 14) == rtc_hex("30CBBC08863D8C85D49DB34A9AE1")
+    // The RFC prints 94 bytes of the authentication key; the first 64 are checked in one call.
+    let auth = rtc_hex("""
+        CEBE321F6FF7716B6FD4AB49AF256A15 6D38BAA48F0A0ACF3C34E2359E6CDBCE
+        E049646C43D9327AD175578EF7227098 6371C10C9A369AC2F94A8C5FBCDDDC25
+        6D6E919A48B610EF17C2041E47403576 6B68642C59BBFC2F34DB60DBDFB2
+        """)
+    assert srtp_derive(master, salt.view_of(), .RtpAuth, 64) == auth.view_of()[0..64].to_vec()
+    let iv: [u8; 16] = [0; 16]
+    for i in 0..14 { iv[i] = salt[i] }
+    iv[7] = iv[7] ^ 1
+    let whole: [u8; 94] = [0; 94]
+    master.counter_xor(iv, 0, mut whole)
+    assert whole[..].to_vec() == auth
+}
+
+/// A GCM context holding the RFC 7714 session key and salt, which skip key derivation there.
+priv fn srtp_t_rfc7714() -> SrtpKeys fails { SrtpError } {
+    let key = try { std.crypto.AesGcmKey.new(rtc_hex("000102030405060708090a0b0c0d0e0f").view_of())? } catch { _ => fail SrtpError.BadKeyLength }
+    SrtpKeys { profile: .AeadAes128Gcm, counter: SrtpAes128.new([0u8; 16]), gcm: key, auth: [], salt: rtc_hex("51756964 2070726f 2071756f") }
+}
+
+priv fn srtp_t_gcm() -> SrtpContext fails { SrtpError } {
+    SrtpContext { profile: .AeadAes128Gcm, rtp: srtp_t_rfc7714()?, rtcp: srtp_t_rfc7714()?, sources: [], wiped: false }
+}
+
+test "srtp: RFC 7714 16.1.1 and 16.1.2 AES-128-GCM packet" {
+    let plain = rtc_hex("""
+        8040f17b 8041f8d3 5501a0b2 47616c6c 69612065 7374206f 6d6e6973 20646976
+        69736120 696e2070 61727465 73207472 6573
+        """)
+    let sealed = rtc_hex("""
+        8040f17b 8041f8d3 5501a0b2 f24de3a3 fb34de6c acba861c 9d7e4bca be633bd5
+        0d294e6f 42a5f47a 51c7d19b 36de3adf 8833899d 7f27beb1 6a9152cf 765ee439 0cce
+        """)
+    let send = srtp_t_gcm()?
+    assert send.protect(plain.view_of())? == sealed
+    let receive = srtp_t_gcm()?
+    assert receive.unprotect(sealed.view_of())? == plain
+}
+
+test "srtp: RFC 7714 16.1.3 and 16.1.4 authentication only" {
+    // Payload in the additional data: the GCM call behind them, with this file's nonce.
+    let packet = rtc_hex("""
+        8040f17b 8041f8d3 5501a0b2 47616c6c 69612065 7374206f 6d6e6973 20646976
+        69736120 696e2070 61727465 73207472 6573
+        """)
+    let nonce = srtp_gcm_nonce(rtc_hex("51756964 2070726f 2071756f").view_of(), 0x5501a0b2, 0xf17b)
+    assert nonce[..].to_vec() == rtc_hex("51753c65 80c2726f 20718414")
+    let key = std.crypto.AesGcmKey.new(rtc_hex("000102030405060708090a0b0c0d0e0f").view_of())?
+    let out = std.bytes.Bytes.new()
+    key.seal(nonce, packet.view_of(), "", mut out)?
+    assert out.view_of().to_vec() == rtc_hex("22493f82 d2bce397 e9d79e3b 19aa4216")
+}
+
+priv fn srtp_t_rfc7714_rtcp() -> Vec<u8> {
+    rtc_hex("""
+        81c8000d 4d617273 4e545031 4e545032 52545020 0000042a 0000e930 4c756e61
+        deadbeef deadbeef deadbeef deadbeef deadbeef
+        """)
+}
+
+test "srtp: RFC 7714 17.1 SRTCP encryption and tagging" {
+    let sealed = rtc_hex("""
+        81c8000d 4d617273 63e94885 dcdab67c a727d766 2f6b7e99 7ff5c0f7 6c06f32d
+        c676a5f1 730d6fda 4ce09b46 86303ded 0bb9275b c84aa458 96cf4d2f c5abf872 45d9eade 800005d4
+        """)
+    let send = srtp_t_gcm()?
+    send.sources.push(SrtpSource { ssrc: 0x4d617273, rtp: SrtpWindow {}, rtcp: SrtpWindow {}, rtcp_next: 0x5d4 })
+    assert send.protect_rtcp(srtp_t_rfc7714_rtcp().view_of())? == sealed
+    let receive = srtp_t_gcm()?
+    assert receive.unprotect_rtcp(sealed.view_of())? == srtp_t_rfc7714_rtcp()
+}
+
+test "srtp: RFC 7714 17.3 SRTCP tagged but not encrypted" {
+    let tagged = rtc_hex("""
+        81c8000d 4d617273 4e545031 4e545032 52545020 0000042a 0000e930 4c756e61
+        deadbeef deadbeef deadbeef deadbeef deadbeef 841dd968 3dd78ec9 2ae58790 125f62b3 000005d4
+        """)
+    let receive = srtp_t_gcm()?
+    assert receive.unprotect_rtcp(tagged.view_of())? == srtp_t_rfc7714_rtcp()
+    // The E bit is authenticated: setting it cannot turn clear text into cipher text.
+    let lied = tagged.clone()
+    lied[lied.len() - 4] = 0x80
+    let fresh = srtp_t_gcm()?
+    assert srtp_t_refusal(try { let _ = fresh.unprotect_rtcp(lied.view_of())?; Result.Ok(()) } catch { e => Result.Err(e) }) == .Some(SrtpError.Unauthentic)
+}
+
+priv fn srtp_t_refusal(r: Result<(), SrtpError>) -> Option<SrtpError> {
+    match r { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+priv fn srtp_t_master(profile: SrtpProfile) -> SrtpContext fails { SrtpError } {
+    let key = rtc_hex("e1f97a0d3e018be0d64fa32c06de4139")
+    let salt = rtc_hex("0ec675ad498afeebb6960b3aabe6")
+    SrtpContext.new(profile, key.view_of(), salt.view_of()[0..profile.salt_len()])?
+}
+
+test "srtp: libsrtp srtp_validate vectors for AES-CM with HMAC-SHA1-80" {
+    let plain = rtc_hex("800f1234 decafbad cafebabe abababab abababab abababab abababab")
+    let sealed = rtc_hex("800f1234 decafbad cafebabe 4e55dc4c e79978d8 8ca4d215 949d2402 b78d6acc 99ea179b 8dbb")
+    let send = srtp_t_master(.Aes128CmSha1_80)?
+    assert send.protect(plain.view_of())? == sealed
+    let receive = srtp_t_master(.Aes128CmSha1_80)?
+    assert receive.unprotect(sealed.view_of())? == plain
+    let report = rtc_hex("81c8000b cafebabe abababab abababab abababab abababab")
+    let covered = rtc_hex("81c8000b cafebabe 7128035b e487b9bd bef89041 f977a5a8 80000001 993e08cd 54d6c123 0798")
+    assert send.protect_rtcp(report.view_of())? == covered
+    assert receive.unprotect_rtcp(covered.view_of())? == report
+}
+
+test "srtp: libsrtp srtp_validate_gcm vectors derive keys from a 12-byte salt" {
+    let key = rtc_hex("000102030405060708090a0b0c0d0e0f")
+    let salt = rtc_hex("a0a1a2a3a4a5a6a7a8a9aaab")
+    let send = SrtpContext.new(.AeadAes128Gcm, key.view_of(), salt.view_of())?
+    let receive = SrtpContext.new(.AeadAes128Gcm, key.view_of(), salt.view_of())?
+    let plain = rtc_hex("800f1234 decafbad cafebabe abababab abababab abababab abababab")
+    let sealed = rtc_hex("800f1234 decafbad cafebabe c5002ede 04cfdd2e b91159e0 880aa06e d2976826 f796b201 df3131a1 27e8a392")
+    assert send.protect(plain.view_of())? == sealed
+    assert receive.unprotect(sealed.view_of())? == plain
+    let report = rtc_hex("81c8000b cafebabe abababab abababab abababab abababab")
+    let covered = rtc_hex("81c8000b cafebabe c98b8b5d f0392a55 852b6c21 ac8e7025 c52c6fbe a2b3b446 ea31123b a88ce61e 80000001")
+    assert send.protect_rtcp(report.view_of())? == covered
+    assert receive.unprotect_rtcp(covered.view_of())? == report
+}
+
+priv fn srtp_t_packet(sequence: u16, ssrc: u32) -> Vec<u8> fails { RtpError } {
+    let p = RtpPacket {
+        marker: false, payload_type: 111, sequence, timestamp: 960, ssrc, csrc: [7],
+        extension: .Some(RtpExtension { profile: 0xbede, data: [0x10, 0x41, 0, 0] }),
+        payload: std.bytes.of_str("some opus frame"),
+    }
+    p.build()?
+}
+
+priv fn srtp_t_open(mut c: SrtpContext, packet: [u8]) -> Option<SrtpError> {
+    try { let _ = c.unprotect(packet)?; Option.None } catch { e => Option.Some(e) }
+}
+
+test "srtp: both profiles keep the whole header clear and round trip across a rollover" {
+    for profile in [SrtpProfile.Aes128CmSha1_80, SrtpProfile.AeadAes128Gcm] {
+        let send = srtp_t_master(profile)?
+        let receive = srtp_t_master(profile)?
+        for i in 0..200 {
+            let plain = srtp_t_packet(((65_436 + i) % 65_536).to_u16(), 9)?
+            let sealed = send.protect(plain.view_of())?
+            assert sealed.len() == plain.len() + profile.tag_len()
+            // 12 fixed, one CSRC, and an extension of one word.
+            assert sealed.view_of()[0..24].to_vec() == plain.view_of()[0..24].to_vec()
+            assert sealed.view_of()[24..39].to_vec() != plain.view_of()[24..39].to_vec()
+            assert receive.unprotect(sealed.view_of())? == plain
+        }
+        assert receive.sources[0].rtp.highest == 65_536 + 99
+    }
+}
+
+test "srtp: replays, old packets and a reused sending index are refused" {
+    let send = srtp_t_master(.Aes128CmSha1_80)?
+    let receive = srtp_t_master(.Aes128CmSha1_80)?
+    let wires: Vec<Vec<u8>> = []
+    for i in 0..70 { wires.push(send.protect(srtp_t_packet((100 + i).to_u16(), 9)?.view_of())?) }
+    let same = srtp_t_packet(120, 9)?
+    let again = try { let _ = send.protect(same.view_of())?; false } catch { e => e == SrtpError.IndexReused }
+    assert again
+    // Out of order inside the window is fine, once.
+    assert srtp_t_open(mut receive, wires[69].view_of()) is .None
+    assert srtp_t_open(mut receive, wires[6].view_of()) is .None
+    assert srtp_t_open(mut receive, wires[6].view_of()) == .Some(SrtpError.Replayed)
+    assert srtp_t_open(mut receive, wires[69].view_of()) == .Some(SrtpError.Replayed)
+    // 64 behind the newest is outside.
+    assert srtp_t_open(mut receive, wires[5].view_of()) == .Some(SrtpError.TooOld)
+}
+
+test "srtp: RFC 3711 index estimation around a rollover" {
+    let w = SrtpWindow { started: true, highest: (5u64 << 16) | 65_530, seen: 1 }
+    assert srtp_estimate_index(w, 65_535) == .Some((5u64 << 16) | 65_535)
+    assert srtp_estimate_index(w, 3) == .Some((6u64 << 16) | 3)
+    let after = SrtpWindow { started: true, highest: (6u64 << 16) | 3, seen: 1 }
+    assert srtp_estimate_index(after, 65_530) == .Some((5u64 << 16) | 65_530)
+    assert srtp_estimate_index(after, 40) == .Some((6u64 << 16) | 40)
+    let first = SrtpWindow { started: true, highest: 3, seen: 1 }
+    assert srtp_estimate_index(first, 65_530) is .None
+}
+
+test "srtp: a forged packet moves neither the window nor the rollover counter" {
+    let send = srtp_t_master(.AeadAes128Gcm)?
+    let receive = srtp_t_master(.AeadAes128Gcm)?
+    let one = send.protect(srtp_t_packet(65_000, 9)?.view_of())?
+    assert srtp_t_open(mut receive, one.view_of()) is .None
+    let forged = one.clone()
+    // Sequence 5 would mean a rollover.
+    forged[2] = 0
+    forged[3] = 5
+    assert srtp_t_open(mut receive, forged.view_of()) == .Some(SrtpError.Unauthentic)
+    let stranger = one.clone()
+    stranger[11] = 77
+    assert srtp_t_open(mut receive, stranger.view_of()) == .Some(SrtpError.Unauthentic)
+    assert receive.sources.len() == 1
+    let two = send.protect(srtp_t_packet(65_001, 9)?.view_of())?
+    assert srtp_t_open(mut receive, two.view_of()) is .None
+}
+
+test "srtp: every flipped bit and every truncation is refused in both profiles" {
+    for profile in [SrtpProfile.Aes128CmSha1_80, SrtpProfile.AeadAes128Gcm] {
+        let send = srtp_t_master(profile)?
+        let wire = send.protect(srtp_t_packet(100, 9)?.view_of())?
+        let control = send.protect_rtcp(srtp_t_rfc7714_rtcp().view_of())?
+        let receive = srtp_t_master(profile)?
+        for i in 0..wire.len() * 8 {
+            let bad = wire.clone()
+            bad[i / 8] = bad[i / 8] ^ (1u8 << (i % 8).to_u8())
+            assert srtp_t_open(mut receive, bad.view_of()) is .Some(_)
+        }
+        for n in 0..wire.len() { assert srtp_t_open(mut receive, wire.view_of()[0..n]) is .Some(_) }
+        for i in 0..control.len() * 8 {
+            let bad = control.clone()
+            bad[i / 8] = bad[i / 8] ^ (1u8 << (i % 8).to_u8())
+            assert (try { let _ = receive.unprotect_rtcp(bad.view_of())?; false } catch { _ => true })
+        }
+        for n in 0..control.len() {
+            assert (try { let _ = receive.unprotect_rtcp(control.view_of()[0..n])?; false } catch { _ => true })
+        }
+        assert receive.sources.len() == 0
+    }
+}
+
+test "srtp: SRTCP indices count up, refuse replays and stop at the last one" {
+    let send = srtp_t_master(.Aes128CmSha1_80)?
+    let receive = srtp_t_master(.Aes128CmSha1_80)?
+    let report = srtp_t_rfc7714_rtcp()
+    let one = send.protect_rtcp(report.view_of())?
+    let two = send.protect_rtcp(report.view_of())?
+    assert one != two
+    assert receive.unprotect_rtcp(two.view_of())? == report
+    assert receive.unprotect_rtcp(one.view_of())? == report
+    assert (try { let _ = receive.unprotect_rtcp(one.view_of())?; false } catch { e => e == SrtpError.Replayed })
+    send.sources[0].rtcp_next = SRTCP_LAST_INDEX
+    let _ = send.protect_rtcp(report.view_of())?
+    assert (try { let _ = send.protect_rtcp(report.view_of())?; false } catch { e => e == SrtpError.KeyExhausted })
+}
+
+test "srtp: wiped keys and wrong lengths authenticate nothing" {
+    let send = srtp_t_master(.Aes128CmSha1_80)?
+    let wire = send.protect(srtp_t_packet(1, 9)?.view_of())?
+    let receive = srtp_t_master(.Aes128CmSha1_80)?
+    receive.wipe()
+    assert srtp_t_open(mut receive, wire.view_of()) == .Some(SrtpError.Closed)
+    assert (try { let _ = SrtpContext.new(.AeadAes128Gcm, [0u8; 16], [0u8; 14])?; false } catch { e => e == SrtpError.BadKeyLength })
+    assert (try { let _ = SrtpContext.new(.Aes128CmSha1_80, [0u8; 15], [0u8; 14])?; false } catch { e => e == SrtpError.BadKeyLength })
+}

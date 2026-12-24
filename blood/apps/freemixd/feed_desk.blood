@@ -81,9 +81,79 @@ priv fn feed_desk_source(s: freemix.data.ProviderSourceSummary, now_ms: u64, ful
         detail = .Some(freemix.protocol.FeedDeskSourceDetail {
             fault: s.fault.clone(), revision: s.source_revision, rows: s.rows, columns: s.columns, age_ms: s.age_ms, reads: s.refreshes
             failures: s.failures, refused_pushes: s.refused_pushes, reading: s.reading, next_read_ms: next
+            failed_ms: s.failed_age_ms, alarm: if s.alarm { .Some(true) } else { .None }
         })
     }
     freemix.protocol.FeedDeskSource { id: s.id.clone(), kind: s.kind.clone(), status: s.status.clone(), detail }
+}
+
+/// At most `limit` bytes, cut between characters.
+priv fn feed_short(text: str, limit: u64 = freemix.protocol.MAX_FEED_VALUE_BYTES) -> str {
+    if text.len() <= limit { return text.clone() }
+    let out: str = ""
+    for c: u32 in text.chars() {
+        let next = std.text.from_scalar(c)
+        if out.len() + next.len() + 3 > limit { break }
+        out.push(next)
+    }
+    "${out}…"
+}
+
+priv fn feed_shown(value: freemix.titles.FieldValue) -> Option<str> {
+    match value {
+        .Text(text) => .Some(feed_short(text))
+        .Number(n) => .Some("${n}")
+        .Color(c) => .Some(feed_color(c.r, c.g, c.b, c.a))
+        // A picture has no words; its status says what it is.
+        .Image(_) => .None
+    }
+}
+
+priv fn feed_color(r: u8, g: u8, b: u8, a: u8) -> str { "#${std.enc.hex_str([r, g, b, a])}" }
+
+/// The answer about one row, small enough for one message.
+priv fn feed_desk_preview(show: freemix.engine.ShowState, view: FeedDeskView, mapping: str, asked: Option<u64>, sight: FeedSight) -> freemix.protocol.FeedDeskPreview {
+    let out = freemix.protocol.FeedDeskPreview {
+        mapping: mapping.clone(), asked, ready: false, row: .None, rows: 0, stale: false, writes: false, fields: [], more_fields: 0
+    }
+    let .Some(preview) = sight.preview else {
+        // Answered, but the mapping is gone.
+        out.ready = sight.ready
+        return out
+    }
+    out.ready = true
+    out.row = preview.row
+    out.rows = preview.rows
+    out.stale = preview.stale
+    out.writes = preview.publishable
+    let title: Option<u64> = .None
+    for row in view.rows { if row.id == mapping { title = show.title_index(row.binding.input) } }
+    // Quotes and controls grow when they are written as JSON.
+    let bytes: u64 = 0
+    for report in preview.fields {
+        let id = std.num.parse_u64(report.field) ?? 0
+        let name: str = ""
+        let shown: Option<str> = .None
+        if title is .Some(i) {
+            for field in show.titles[i].runtime.scene.fields.definitions { if field.id.value == id { name = feed_short(field.name, 64) } }
+            if show.titles[i].runtime.value(freemix.titles.FieldId.new(id)) is .Some(value) { shown = feed_shown(value) }
+        }
+        let value: Option<str> = .None
+        for update in preview.updates {
+            if update.field_id != report.field { continue }
+            value = match update.value {
+                .Text(text) => .Some(feed_short(text))
+                .Number(n) => .Some("${n}")
+                .Color(c) => .Some(feed_color(c.r, c.g, c.b, c.a))
+                .Image(_) => .None
+            }
+        }
+        let row = freemix.protocol.FeedDeskValue { field: id, name, status: report.status.clone(), value, shown }
+        bytes += std.json.encode(row).len() + 1
+        if out.fields.len() >= freemix.protocol.MAX_FEED_PREVIEW_FIELDS || bytes > freemix.protocol.MAX_FEED_DESK_BYTES - 2_048 { out.more_fields += 1 }
+        else { out.fields.push(row) }
+    }
+    out
 }
 
 /// Where a page ends.
@@ -141,6 +211,12 @@ pub fn feed_desk_reply(core: freemix.control.ControlCore, caller: freemix.ingres
                     for i in start.to_u64()..feed_page_end(start, total) { rows.push(feed_desk_source(p.sources[i], view.now_ms, access == .Full)) }
                 }
                 reply = .Sources { start, total: total.to_u32(), rows }
+            }
+            .Preview { mapping, row } => if access == .Full {
+                match DataFeeds.look(mapping, row) {
+                    .Ok(sight) => { reply = .Preview { preview: feed_desk_preview(show, view, mapping, row, sight) } }
+                    .Err(fault) => { reply = .Refused { fault } }
+                }
             }
             .Change { .. } => {}
         }

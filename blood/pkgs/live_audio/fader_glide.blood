@@ -1,0 +1,87 @@
+namespace freemix.live_audio
+
+// The show changes once a frame, and its faders with it. A gain that changed
+// only between two blocks would be heard as a step, sixty in a second during
+// a ride. So a level glides over the block from where the last one ended.
+
+/// The two sides of a strip's or bus's gain.
+@derive(Copy, Eq)
+priv struct Level { left: f32, right: f32 }
+
+priv struct Ride { from: Level, to: Level }
+
+/// From the last block's level, if the strip was heard in it.
+priv fn ride(last: Option<Level>, to: Level) -> Ride { Ride { from: last ?? to, to } }
+
+/// Even in dB, as a hand moves a fader. A silent end has no level in dB, and
+/// is reached in a straight line.
+@budget(max_heap_allocs: 0)
+priv fn glide_factor(from: f32, to: f32, frames: u64) -> f64 {
+    if from <= 0.0 || to <= 0.0 || frames == 0 { return 0.0 }
+    std.f64.pow(to.to_f64() / from.to_f64(), 1.0 / frames.to_f64())
+}
+
+/// One side of `block` at the gliding level, in `out`. The last frame lands on `to`.
+@budget(max_heap_allocs: 0)
+priv fn glide_side(block: [f32], from: f32, to: f32, side: u64, mut out: [f32]) {
+    let frames = block.len() / 2
+    if from == to {
+        for f in 0..frames { out[2*f + side] = block[2*f + side] * to }
+        return
+    }
+    let factor = glide_factor(from, to, frames)
+    let step = (to.to_f64() - from.to_f64()) / frames.to_f64()
+    let gain = from.to_f64()
+    for f in 0..frames {
+        gain = if factor > 0.0 { gain * factor } else { from.to_f64() + step * (f + 1).to_f64() }
+        out[2*f + side] = block[2*f + side] * if f + 1 == frames { to } else { gain.to_f32() }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn glide_block(block: [f32], g: Ride, mut out: [f32]) {
+    glide_side(block, g.from.left, g.to.left, 0, mut out)
+    glide_side(block, g.from.right, g.to.right, 1, mut out)
+}
+
+/// The same level on both sides, in place.
+@budget(max_heap_allocs: 0)
+priv fn glide_bus(mut block: [f32], g: Ramp) {
+    if g.from == g.to {
+        if g.to != 1.0 { freemix.audio.apply_gain_simd(mut block, g.to) }
+        return
+    }
+    let frames = block.len() / 2
+    let factor = glide_factor(g.from, g.to, frames)
+    let step = (g.to.to_f64() - g.from.to_f64()) / frames.to_f64()
+    let gain = g.from.to_f64()
+    for f in 0..frames {
+        gain = if factor > 0.0 { gain * factor } else { g.from.to_f64() + step * (f + 1).to_f64() }
+        let v = if f + 1 == frames { g.to } else { gain.to_f32() }
+        block[2*f] *= v
+        block[2*f+1] *= v
+    }
+}
+
+/// Master and the aux buses: the level the last block ended on, and this
+/// one's. A mute is a cut in both directions.
+priv fn bus_glides(last: Option<[f32; 8]>, show: freemix.engine.ShowState) -> [Ramp; 8] {
+    let to = bus_gains(show)
+    let out: [Ramp; 8] = [Ramp {}; 8]
+    for k in 0..8 {
+        let muted = if k == 0 { show.master_muted } else { k <= show.aux_buses.len() && show.aux_buses[k - 1].muted }
+        let from = if last is .Some(held) && !muted && held[k] >= 0.0 { held[k] } else { to[k] }
+        out[k] = Ramp { from, to: to[k] }
+    }
+    out
+}
+
+/// What to remember for the next block. A muted bus has no level.
+priv fn bus_levels(gains: [Ramp; 8], show: freemix.engine.ShowState) -> [f32; 8] {
+    let out: [f32; 8] = [0.0f32; 8]
+    for k in 0..8 {
+        let muted = if k == 0 { show.master_muted } else { k <= show.aux_buses.len() && show.aux_buses[k - 1].muted }
+        out[k] = if muted { -1.0 } else { gains[k].to }
+    }
+    out
+}

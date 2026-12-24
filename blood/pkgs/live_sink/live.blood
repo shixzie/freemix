@@ -96,6 +96,7 @@ priv fn status_of(s: Sink, now: u64) -> SinkStatus {
         queued_frames: s.video.len(), queued_bytes: queued_bytes(s), encoded_frames: s.encoded,
         encoded_us: s.encoded_us, output_bytes: s.output_bytes,
         storage_backup: s.storage_backup, storage_switches: s.storage_switches, committed_frames: s.committed_frames,
+        audio_room: s.audio.len() - s.audio_at <= audio_limit(s.channels),
     }
 }
 
@@ -210,7 +211,7 @@ priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, spec: SinkSpec) ->
             let id = t.next
             t.next += 1
             t.sinks.push(Sink {
-                id, directory_id, proc, frame_bytes: spec.width * spec.height * 4, num: spec.fps_num, den: spec.fps_den,
+                id, directory_id, proc, frame_bytes: spec.frame_bytes(), num: spec.fps_num, den: spec.fps_den,
                 queue_frames: spec.queue_frames, channels: sink_audio_channels(spec.tracks), stall_ns: spec.stall_ms * NS_PER_MS,
                 drain_ns: spec.drain_ms * NS_PER_MS, progress_ns: std.sys.Clock.now(), preset,
                 hidden: hidden.values.clone(), outputs: made, writer: move writer, storage_backup: backup,

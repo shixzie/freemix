@@ -1,7 +1,17 @@
 namespace freemix.devices
 
 @derive(Copy, Eq, Show)
-pub enum Backend { AvFoundation, CoreGraphics, V4l2, Pulse, X11 }
+pub enum Backend {
+    AvFoundation
+    CoreGraphics
+    V4l2
+    Pulse
+    X11
+    /// A video node of the PipeWire server.
+    Pipewire
+    /// What the operator picks in the desktop's own sharing dialog.
+    Portal
+}
 
 @derive(Copy, Eq, Show)
 pub enum Kind { Camera, Microphone, Screen, SystemAudio }
@@ -97,7 +107,7 @@ priv fn invoke(program: str, args: Vec<str>, limit: u64, timeout_ms: u64) -> std
     let cmd = std.sys.command(program)
     for arg in args { std.sys.arg(mut cmd, arg) }
     let env: Vec<str> = ["LC_ALL=C", "AV_LOG_FORCE_NOCOLOR=1"]
-    for name in ["HOME", "XDG_RUNTIME_DIR", "XAUTHORITY", "TMPDIR"] {
+    for name in ["HOME", "XDG_RUNTIME_DIR", "XAUTHORITY", "TMPDIR", "PIPEWIRE_REMOTE"] {
         if std.sys.Env.var(name) is .Some(v) { env.push("${name}=${v}") }
     }
     cmd.env = .Some(env)

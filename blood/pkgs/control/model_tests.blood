@@ -244,8 +244,11 @@ priv fn rand_snapshot_valid(snapshot: freemix.protocol.SnapshotMessage) -> bool 
     }
 }
 
-test "random protocol command payloads preserve engine invariants and revision rules" (seed: u64, mut t: std.Tape) {
-    for _trial in 0..4u64 {
+// Not a `(seed, tape)` test: the property runner has no native engine, which
+// this needs, so it was refused in every run. The seeds are fixed instead.
+test "random protocol command payloads preserve engine invariants and revision rules" {
+    for seed in 1..=32u64 {
+        let t = std.tape.fresh(seed)
         let authority = freemix.engine.new_authority(
             freemix.engine.ShowState.demo(),
             freemix.command.StateEpoch.new(2),

@@ -15,9 +15,16 @@ priv struct RemoteWire {
     playlist: freemix.protocol.PlaylistStatus = freemix.protocol.PlaylistStatus {}
     sent: bool
     secrets: Vec<str>
+    /// The session has only read so far, so a failure changed nothing.
+    only_read: bool = false
 }
 
 priv fn remote_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// A write that did not fit into the time of the whole command.
+priv fn remote_late(w: RemoteWire) -> CliFailure {
+    remote_fault(w, if w.only_read { "the control write timed out; nothing was changed" } else { "the control write timed out" })
+}
 
 /// Before the command is sent nothing can have changed; afterwards a failure
 /// leaves its outcome unknown.
@@ -61,7 +68,7 @@ priv fn remote_write(fd: std.os.Fd, w: RemoteWire, text: str, until: u64)
     let offset = 0u64
     while offset < bytes.len() {
         let now = remote_now()
-        if now >= until { fail remote_fault(w, "the control write timed out") }
+        if now >= until { fail remote_late(w) }
         match (try std.sys.Net.send_from(fd, bytes, offset)) {
             .Ok(n) => {
                 if n == 0 || n > bytes.len() - offset { fail remote_fault(w, "the control connection was lost") }
@@ -70,7 +77,7 @@ priv fn remote_write(fd: std.os.Fd, w: RemoteWire, text: str, until: u64)
             .Err(error) => {
                 if error.kind != .WouldBlock { fail remote_fault(w, "the control connection was lost") }
                 let left = until.saturating_sub(remote_now())
-                if left == 0 { fail remote_fault(w, "the control write timed out") }
+                if left == 0 { fail remote_late(w) }
                 let pause = std.num.min<u64>(REMOTE_POLL_MS.to_u64(), left)
                 std.tasks.sleep(std.time.millis(pause.to_i64())) catch { _ => fail remote_fault(w, "cancelled") }
             }
@@ -201,15 +208,20 @@ priv fn remote_outcome_unknown(payload: freemix.protocol.CommandPayload, code: s
     worker && message != "replay is not enabled"
 }
 
-/// How `freemix.control.peer_reply` refuses a key that belongs to another
-/// change. Its code alone also covers edits that do not fit the show.
-priv const REMOTE_KEY_REUSED: str = "this retry key was used for a different command"
-
 /// Submits one command and returns the revision that applied it.
 priv fn remote_submit(
     fd: std.os.Fd, mut w: RemoteWire, payload: freemix.protocol.CommandPayload,
     expected: Option<u64>, until: u64, retry: Option<str> = .None,
 ) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    remote_submit_group(fd, mut w, payload, expected, until, retry)?.0
+}
+
+/// `remote_submit` with the outcome of each output of a grouped command.
+priv fn remote_submit_group(
+    fd: std.os.Fd, mut w: RemoteWire, payload: freemix.protocol.CommandPayload,
+    expected: Option<u64>, until: u64, retry: Option<str>,
+) -> (u64, Vec<freemix.protocol.OutputGroupResult>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
     // A replay carries the original command id. Bind it to the payload
     // so a recycled key cannot appear to have applied a different edit.
     let key = if retry is .Some(k) { "cli-retry-${freemix.persistence.sha256_text(k)}" } else { remote_id()? }
@@ -222,16 +234,16 @@ priv fn remote_submit(
     remote_write(fd, w, line, until)?
     while remote_next(fd, mut w, until)? is .Some(frame) {
         match frame {
-            .CommandResult(.Accepted { id: got, revision, .. }) if got == id => {
+            .CommandResult(.Accepted { id: got, revision, outputs, .. }) if got == id => {
                 w.sent = false
-                return revision
+                return (revision, outputs.clone())
             }
             .CommandResult(.Rejected { id: got, code, message, current_revision, retryable, reason, .. }) if got == id => {
                 if remote_outcome_unknown(payload, code, retryable, message) {
                     fail remote_fault(w, "the daemon lost track of the command (${remote_text(w, message)})")
                 }
                 w.sent = false
-                if retry.is_some() && code == "conflict" && message == REMOTE_KEY_REUSED {
+                if retry.is_some() && freemix.control.is_key_reuse(code, message) {
                     fail CliFailure.domain("this key was used for a different change")
                 }
                 if reason == .Some(freemix.protocol.RefusalCode.RevisionConflict) || code == "revision_conflict" {

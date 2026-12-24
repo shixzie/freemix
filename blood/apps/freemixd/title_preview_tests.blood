@@ -13,7 +13,7 @@ priv fn preview_state(core: freemix.control.ControlCore) -> std.sync.Mutex<freem
     std.sync.Mutex.new(core.clone())
 }
 
-/// The two methods that DaemonControlLayer gets.
+/// The methods that DaemonControlLayer gets.
 priv layer PreviewRig(core: freemix.control.ControlCore, move initial: MediaState): freemix.server.TitlePreviewHost, PreviewShow
     needs { TitlePreviewQueue } {
     let state: std.sync.Mutex<freemix.control.ControlCore> = preview_state(core)
@@ -22,6 +22,7 @@ priv layer PreviewRig(core: freemix.control.ControlCore, move initial: MediaStat
     fn begin_preview(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitlePreviewRequest)
         -> Option<freemix.protocol.TitlePreviewFault> { begin_title_preview(state, media, caller, request) }
     fn finished_previews() -> Vec<freemix.server.TitlePreviewAnswer> { finish_title_previews(state) }
+    fn cancel_preview(session: u64, request_id: str) { TitlePreviewQueue.cancel(session, request_id) }
 
     fn change(edit: PreviewEdit) {
         if edit == .OtherLease {

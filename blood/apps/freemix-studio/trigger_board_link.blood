@@ -678,7 +678,7 @@ priv fn trigger_board_link_job(mut s: TbLink, job: TbJob, now_ms: u64) needs { f
 
 priv fn trigger_board_link_frame(s: TbLink) -> TbFrame {
     let live = s.phase == .Live || s.synced_at != 0
-    let shortcuts: Vec<TbShortcut> = s.entries.map { row => TbShortcut { id: row.id, name: row.name.clone(), enabled: row.enabled } }
+    let shortcuts: Vec<TbShortcut> = s.entries.map { row => TbShortcut { id: row.id, name: row.name.clone(), enabled: row.enabled, own: row.needs_selection } }
     let view = s.view.clone()
     // The next request must name the newest revision, which changed nothing here.
     if !s.stale && view is .Some(read) { view = .Some(freemix.ui.TriggerDeskView { revision: s.revision, ..read.clone() }) }

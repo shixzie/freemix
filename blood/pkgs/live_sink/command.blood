@@ -145,7 +145,7 @@ priv fn sink_args(spec: SinkSpec, preset: Option<str>) -> Vec<str> fails { SinkE
     let progress = if spec.recording is .Some(_) { "pipe:2" } else { "pipe:1" }
     let args: Vec<str> = [
         "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", progress, "-stats_period", "0.5", "-y",
-        "-f", "rawvideo", "-pixel_format", "rgb0", "-video_size", size,
+        "-f", "rawvideo", "-pixel_format", raw_format(spec), "-video_size", size,
         "-framerate", rate.clone(), "-probesize", RAW_PROBE, "-i", "pipe:0",
         "-f", "wav", "-ignore_length", "1", "-max_size", "${AUDIO_PACKET_SAMPLES * 4 * sink_audio_channels(spec.tracks)}",
         "-probesize", RAW_PROBE, "-i", "pipe:3",
@@ -156,9 +156,10 @@ priv fn sink_args(spec: SinkSpec, preset: Option<str>) -> Vec<str> fails { SinkE
     add(mut args, [
         "-vf",
         picture_filter(spec),
-        "-s", "${width}x${height}", "-pix_fmt", "yuv420p", "-r", rate, "-fps_mode", "cfr",
+        "-s", "${width}x${height}", "-pix_fmt", coded_format(spec), "-r", rate, "-fps_mode", "cfr",
     ])
     add_encoder(mut args, spec)
+    add_deep_tags(mut args, spec)
     add(mut args, [
         "-b:v", "${spec.video_kbps}k", "-maxrate:v", "${spec.video_kbps}k",
         "-bufsize:v", "${spec.video_kbps * 2}k", "-g", "${gop}",
@@ -166,6 +167,10 @@ priv fn sink_args(spec: SinkSpec, preset: Option<str>) -> Vec<str> fails { SinkE
     ])
     if spec.tracks is .Some(tracks) { add_track_codecs(mut args, tracks, spec.audio_kbps) } else {
         add(mut args, ["-c:a", "aac", "-b:a", "${spec.audio_kbps}k", "-ar", "48000", "-ac", "2"])
+    }
+    if spec.target is .File { .. } && spec.timecode is .Some(number) &&
+        freemix.record.timecode_text(number, spec.fps_num, spec.fps_den) is .Some(label) {
+        add(mut args, ["-timecode", label])
     }
     add_target(mut args, spec)?
     args

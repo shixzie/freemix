@@ -12,6 +12,8 @@ pub service ProjectPersistence default ProjectPersistence.Disk {
     fn sync_manifest(root: str) fails { PersistenceError }
     fn append_accepted(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64) -> JournalMutation fails { PersistenceError }
     fn append_project(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64, previous: freemix.model.Project, next: freemix.model.Project) -> JournalMutation fails { PersistenceError }
+    /// `append_project` for a grouped output command, whose receipt keeps each outcome.
+    fn append_output_group(root: str, base_revision: u64, key: str, command_id: str, payload: str, outputs: Vec<str>, previous: freemix.model.Project, next: freemix.model.Project) -> JournalMutation fails { PersistenceError }
     fn append_irreversible(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64, progress: Option<JournalProgress>) -> JournalMutation fails { PersistenceError }
     fn append_refusal(root: str, base_revision: u64, key: str, command_id: str, payload: str, code: str, message: str, retryable: bool, progress: Option<JournalProgress>) -> JournalMutation fails { PersistenceError }
     fn checkpoint(root: str, project: freemix.model.Project, applied_through_sequence: u64) -> CompactionReport fails { PersistenceError }
@@ -42,6 +44,9 @@ pub layer ProjectPersistence.Disk: ProjectPersistence needs { std.sys.Fs } {
     }
     fn append_project(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64, previous: freemix.model.Project, next: freemix.model.Project) -> JournalMutation fails { PersistenceError } {
         freemix.persistence.append_project(root, base_revision, key, command_id, payload, target_frame, previous, next)?
+    }
+    fn append_output_group(root: str, base_revision: u64, key: str, command_id: str, payload: str, outputs: Vec<str>, previous: freemix.model.Project, next: freemix.model.Project) -> JournalMutation fails { PersistenceError } {
+        freemix.persistence.append_project(root, base_revision, key, command_id, payload, 0, previous, next, outputs)?
     }
     fn append_irreversible(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64, progress: Option<JournalProgress>) -> JournalMutation fails { PersistenceError } {
         freemix.persistence.append_irreversible(root, base_revision, key, command_id, payload, target_frame, progress)?

@@ -1,0 +1,173 @@
+namespace freemixd_main
+
+// Which sources the daemon publishes, and when they end. `OmtPeers` answers
+// from memory (`SimulatedOmt`); a renewal shows up there as a tally whose last
+// field says whether the receivers were cut, and a retirement as a revocation.
+
+priv fn publish_native() -> freemix.daemon_arguments.DaemonConfig { freemix.daemon_arguments.DaemonConfig.new("show.freemix") }
+
+test "omt publish: launch options name inputs, guests and buses and cap them" {
+    let .Ok(l) = omt_args([
+        "--omt-output", "input-3=127.0.0.1:6400", "--omt-output", "guest-2=127.0.0.1:6401", "--omt-output=master=127.0.0.1:6402",
+        "--omt-output", "bus-B=127.0.0.1:6403", "--omt-output", "3=127.0.0.1:6404", "--omt-output-mode", "input-3=pa16",
+        "--omt-output-mode", "3=p216", "--omt-output-name", "guest-2=Remote Host",
+    ]) else { assert false; return }
+    let rows = l.outputs.map { g => (omt_source(g.output).word(), g.name.clone(), g.mode) }
+    assert rows == [
+        ("input-3", "Input 3", OmtOutputMode.DeepAlpha), ("guest-2", "Remote Host", .Opaque), ("master", "Master", .Audio),
+        ("bus-B", "Bus B", .Audio), ("3", "Output 3", .Deep),
+    ]
+    for source in [OmtSource.Program, .Output { id: 9 }, .Input { id: 4_294_967_295 }, .Guest { id: 2 }, .Master, .Bus { number: 7 }] {
+        assert omt_source(source.key()) == source && omt_source_word(source.word()) == .Some(source)
+    }
+    for bad in ["input-", "input-0", "input-x", "guest-4294967296", "bus-H", "bus-", "bus-AB", "Master", "0", "input-1 "] {
+        assert omt_source_word(bad) is .None && omt_args(["--omt-output", "${bad}=127.0.0.1:6400"]) is .Err(_)
+    }
+    // Every compressed mode says what is in the stream.
+    for (word, mode, alpha, deep) in [
+        ("vmx", OmtOutputMode.Vmx, false, false), ("vmx-alpha", .VmxAlpha, true, false),
+        ("vmx10", .VmxDeep, false, true), ("vmx10-alpha", .VmxDeepAlpha, true, true),
+    ] {
+        let .Ok(packed) = omt_args(["--omt-output", "3=127.0.0.1:6404", "--omt-output-mode", "3=${word}"]) else { assert false; return }
+        assert packed.outputs[0].mode == mode && mode.vmx() && mode.alpha() == alpha && mode.deep() == deep
+    }
+    assert !OmtOutputMode.Opaque.vmx() && !OmtOutputMode.DeepAlpha.vmx()
+    assert omt_args(["--omt-output", "3=127.0.0.1:6404", "--omt-output-mode", "3=vmx8"]) is .Err(_)
+    // A bus has nothing to show, and no source is published twice.
+    assert omt_args(["--omt-output", "bus-A=127.0.0.1:6400", "--omt-output-mode", "bus-A=alpha"]) is .Err(_)
+    assert omt_args(["--omt-output", "master=127.0.0.1:6400", "--omt-output", "master=127.0.0.1:6401"]) is .Err(_)
+    let many: Vec<str> = []
+    for n in 1..=OMT_MAX_SOURCES + 1 {
+        if n == OMT_MAX_SOURCES + 1 { assert (try take_omt_options(many)).is_ok() }
+        many.push("--omt-output")
+        many.push("input-${n}=127.0.0.1:${7_000 + n}")
+    }
+    assert (try take_omt_options(many)).is_err()
+}
+
+test "omt publish: an input sends its own picture and dry sound until it is replaced" {
+    provide { SimulatedOmt, freemix.metal.MetalCompositor.Unavailable } { provide { PictureRenderer.Local } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[2].id
+        let .Ok(launch) = omt_args([
+            "--omt-output", "input-${id.value}=127.0.0.1:6400", "--omt-output", "master=127.0.0.1:6401", "--omt-output", "bus-A=127.0.0.1:6402",
+        ]) else { assert false; return }
+        let .Ok(lost) = omt_args(["--omt-output", "input-99=127.0.0.1:6400"]) else { assert false; return }
+        assert (try prepare_omt(lost, show, p, .Some(publish_native()))).is_err()
+        let desk = prepare_omt(launch, show, p, .Some(publish_native()))?
+        let key = OmtSource.Input { id: id.value }.key()
+        let master = OmtSource.Master.key()
+        let live = new_media()
+        render_audio(mut live, show, p, [])?
+        put_picture(mut live.frames, id.value, iso_picture(16, 90))
+        OmtBook.want([(key, true, true), (master, true, true), (master + 1, false, true)])
+        let block = freemix.live_audio.SourceBlock { input: id, samples: Vec.filled(1_600, 0.5), channels: 1 }
+        omt_note_sound(mut desk, [block.clone()])
+        assert desk.sends[0].sound == block.samples && desk.sends[1].sound.is_empty()
+        omt_send_tick(mut desk, mut live, show, p)
+        // One picture, of the input. Every sound is one frame long at the same instant.
+        assert OmtBook.shown() == [(key, 0, 1_024)]
+        assert OmtBook.played() == [(key, 0, 1_600), (master, 0, 1_600), (master + 1, 0, 1_600)]
+        // Without a block of its own this tick, the input sends silence on the same clock.
+        omt_note_sound(mut desk, [])
+        omt_send_tick(mut desk, mut live, show, p)
+        assert OmtBook.played() == [(key, 33_333_333, 1_600), (master, 33_333_333, 1_600), (master + 1, 33_333_333, 1_600)]
+        assert OmtBook.shown().len() == 1 && desk.samples == 3_200
+        // Nobody listening costs no copy.
+        OmtBook.want([])
+        omt_note_sound(mut desk, [block.clone()])
+        assert desk.sends[0].sound.is_empty()
+
+        OmtBook.want([(key, true, true), (master, false, true)])
+        omt_note_sound(mut desk, [block.clone()])
+        show.inputs[2].generation += 1
+        omt_send_tick(mut desk, mut live, show, p)
+        assert OmtBook.revoked() == [key] && OmtBook.shown().is_empty() && OmtBook.played().len() == 1
+        assert desk.sends[0].retired && desk.sends[0].sound.is_empty()
+        // Told once, and the replacement never gets the old approval.
+        omt_send_tick(mut desk, mut live, show, p)
+        omt_note_sound(mut desk, [block.clone()])
+        assert OmtBook.revoked() == [key] && desk.sends[0].sound.is_empty()
+        let .Some(report) = describe_omt(desk) else { assert false; return }
+        assert report.outputs[0].source == "input-${id.value}" && report.outputs[0].fault == .Some("source_closed")
+        assert report.outputs[1].source == "master" && report.outputs[2].source == "bus-A"
+    } }
+}
+
+test "omt publish: a guest's return follows their connection and the producer's choice" {
+    provide { SimulatedOmt, std.sys.Clock.Test, GuestDice, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off,
+        freemix.metal.MetalCompositor.Unavailable } {
+        provide { freemix.guest.GuestLobby.Live, PictureRenderer.Local } {
+        provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
+            let s = gs_stage()?
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let who = gs_join(lobby, "Ana")?
+            let id = who.guest.guest
+            let .Ok(launch) = omt_args(["--omt-output", "guest-${id}=127.0.0.1:6400"]) else { assert false; return }
+            let desk = prepare_omt(launch, s.show, s.project, .Some(publish_native()))?
+            let key = OmtSource.Guest { id }.key()
+            OmtBook.want([(key, true, true)])
+            // Nobody is there yet: silence, no picture.
+            gs_mix(mut s, [])?
+            omt_send_tick(mut desk, mut s.live, s.show, s.project)
+            assert desk.sends[0].dark && desk.sends[0].fault == .Some("no_guest")
+            assert OmtBook.shown().is_empty() && OmtBook.played() == [(key, 0, 960)]
+
+            for input in s.show.inputs { put_picture(mut s.live.frames, input.id.value, iso_picture(64, 40)) }
+            for _ in 0..3 { gs_tick(mut s)? }
+            // The mixer made this connection a block of its own, and the desk finds it.
+            assert s.live.guests is .Some(m) && m.talk.lines.block(id, who.guest.generation) is .Some(own) && own.len() == 1_920
+            let _ = OmtBook.tallies()
+            omt_send_tick(mut desk, mut s.live, s.show, s.project)
+            assert desk.sends[0].term.generation == who.guest.generation
+            assert (desk.sends[0].fault ?? "") == ""
+            // The guest's connection is new to the source, so it starts afresh.
+            assert OmtBook.tallies() == [(key, false, true)] && OmtBook.played().len() == 1
+            let .Some(g) = s.live.guests else { assert false; return }
+            let chosen = g.pictures.views[0].return_video
+            assert OmtBook.shown().len() == (if chosen is .None { 0u64 } else { 1u64 })
+            s.live.guests = .Some(move g)
+            omt_send_tick(mut desk, mut s.live, s.show, s.project)
+            assert OmtBook.tallies().is_empty()
+
+            // The producer chooses an input: only what waits is dropped.
+            let .Some(m) = s.live.guests.take() else { assert false; return }
+            m.pictures.views[0].return_video = .Input { input: s.show.inputs[2].id }
+            m.pictures.views[0].return_video_term += 1
+            s.live.guests = .Some(move m)
+            omt_send_tick(mut desk, mut s.live, s.show, s.project)
+            assert OmtBook.tallies() == [(key, false, false)] && desk.sends[0].route == .Bus(.Input(s.show.inputs[2].id))
+
+            // The guest leaves: the receivers go, and silence follows.
+            let .Some(m) = s.live.guests.take() else { assert false; return }
+            m.pictures.views.clear()
+            s.live.guests = .Some(move m)
+            let _ = OmtBook.shown()
+            omt_send_tick(mut desk, mut s.live, s.show, s.project)
+            assert OmtBook.tallies() == [(key, false, true)] && desk.sends[0].dark && OmtBook.shown().is_empty()
+            assert OmtBook.revoked().is_empty()
+        } } } } }
+}
+
+test "omt deep: linear outputs are drawn in float and others keep the shared picture" {
+    provide { SimulatedOmt, freemix.metal.MetalCompositor.Unavailable } { provide { PictureRenderer.Local } {
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 16, height: 16 }
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[0].id.value
+        let .Ok(launch) = omt_args([
+            "--omt-output", "program=127.0.0.1:6400", "--omt-output", "input-${id}=127.0.0.1:6401", "--omt-output-mode", "program=p216",
+        ]) else { assert false; return }
+        let desk = prepare_omt(launch, show, p, .Some(publish_native()))?
+        let key = OmtSource.Input { id }.key()
+        OmtBook.want([(0, true, false), (key, true, false)])
+        let live = new_media()
+        omt_send_tick(mut desk, mut live, show, p)
+        assert OmtBook.shown() == [(0, 0, 1_024), (key, 0, 1_024)]
+        live.video.linear.enabled = true
+        omt_send_tick(mut desk, mut live, show, p)
+        // Sixteen bytes a pixel for the 16-bit output, and it is sent once.
+        assert OmtBook.shown() == [(0, 33_333_333, 4_096), (key, 33_333_333, 1_024)]
+    } }
+}

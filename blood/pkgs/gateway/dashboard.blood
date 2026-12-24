@@ -35,7 +35,7 @@ priv fn tally_light(ctx: Context, state: freemix.api.ApiStatusView) -> str {
     for item in state.inputs {
         if item.id == ctx.focus {
             let (class, label) = tally_look(es, state, item.id)
-            return "<section class='light ${class}' role='status'><b>${label}</b><h2>#${item.id} · ${esc(item.name)}</h2></section>${all}"
+            return "<section class='light ${class}' role='status'><b>${label}</b><h2>#${item.id} · ${named(item.name)}</h2></section>${all}"
         }
     }
     "<section role='alert'><h2>${tr(es, "This input is no longer in the show.", "Esta entrada ya no está en la producción.")}</h2></section>${all}"
@@ -55,9 +55,9 @@ priv fn monitors(es: bool, state: freemix.api.ApiStatusView) -> str {
         let id = if pgm { state.realized_program } else { state.realized_preview }
         let requested = if pgm { state.desired_program } else { state.desired_preview }
         let name = if pgm { tr(es, "Program", "Programa") } else { tr(es, "Preview", "Vista previa") }
-        out.push("<section class='${bus}'><h2>${name} · ${source(state, id)}</h2><img src='/monitor/${bus}' alt='${name} · ${source(state, id)}'>")
+        out.push("<section class='${bus}'><h2>${name} · <bdi>${source(state, id)}</bdi></h2><img src='/monitor/${bus}' alt='${name} · ${source(state, id)}'>")
         if requested != id {
-            out.push("<p>${tr(es, "Requested", "Solicitada")}: ${source(state, requested)}</p>")
+            out.push("<p>${tr(es, "Requested", "Solicitada")}: <bdi>${source(state, requested)}</bdi></p>")
         }
         out.push("</section>")
     }
@@ -108,7 +108,7 @@ priv fn overlays(es: bool, state: freemix.api.ApiStatusView, start: str, edit: b
         for ch in 1..=8 { out.push("<option>${ch}</option>") }
         out.push("</select></label><label>${tr(es, "Source", "Fuente")} <select name='input'>")
         for input in state.inputs {
-            out.push("<option value='${input.id}'>#${input.id} · ${esc(input.name)}</option>")
+            out.push("<option dir='auto' value='${input.id}'>#${input.id} · ${esc(input.name)}</option>")
         }
         out.push("</select></label>${button("show", tr(es, "Show", "Mostrar"))}${button("hide", tr(es, "Hide", "Ocultar"))}</form>")
     }
@@ -125,7 +125,7 @@ priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, opera
         let pvw = state.realized_preview == item.id
         let (class, label) = tally_look(es, state, item.id)
         let name = esc(item.name)
-        out.push("<section class='${class}' id='input-${item.id}'><b>${label}</b><h3>#${item.id} · ${name}</h3>")
+        out.push("<section class='${class}' id='input-${item.id}'><b>${label}</b><h3>#${item.id} · ${named(item.name)}</h3>")
         if pvw && class == "program" { out.push("<p>${tr(es, "Also in preview", "También en vista previa")}</p>") }
         for layer in state.overlays {
             if layer.active && layer.source == .Some(item.id) {
@@ -153,7 +153,7 @@ priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, opera
             out.push("<a href='${esc("${url("/tally", es, true)}&input=${item.id}")}'>${tr(es, "Follow", "Seguir")} #${item.id}</a>")
         }
         if ctx.path == "/inputs" {
-            out.push("<p>${esc(item.category)} · ${esc(item.color_label)}</p>")
+            out.push("<p>${named(item.category)} · ${named(item.color_label)}</p>")
             if edit {
                 out.push(begin)
                 if position > 1 { out.push(button("up", tr(es, "Move up", "Subir"))) }
@@ -181,11 +181,14 @@ priv fn dashboard(ctx: Context, state: freemix.api.ApiStatusView, who: freemix.a
     let can_mix = who.role == "operator" || who.role == "admin"
     let can_edit = who.role == "admin" || who.role == "graphics"
     let start = form_start(ctx, state.revision)
-    let out = "<div class='row'><strong>${esc(state.show_name)}</strong><span>Rev. ${state.revision}</span>"
+    let out = "<div class='row'><strong>${named(state.show_name)}</strong><span>Rev. ${state.revision}</span>"
     out.push(flag(es, tr(es, "Recording", "Grabación"), state.recording_active))
     out.push(flag(es, tr(es, "Stream", "Transmisión"), state.streaming_active))
     out.push(flag(es, tr(es, "Black", "Negro"), state.fade_to_black_active))
     out.push("</div>")
+    if state.controller_lost == .Some(true) {
+        out.push("<p role='status'>${tr(es, "FreeMix Studio is not connected. The show keeps running. Reopen the project in Studio to take control.", "FreeMix Studio no está conectado. La producción continúa. Vuelva a abrir el proyecto en Studio para tomar el control.")}</p>")
+    }
     if operator || ctx.path == "/status" { out.push(monitors(es, state)) }
     if operator && can_mix { out.push(switcher(es, start, state.fade_to_black_active)) }
     if levels is .Some(sound) { out.push(sound_levels(es, state, sound)) }

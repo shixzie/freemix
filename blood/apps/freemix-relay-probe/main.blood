@@ -1,0 +1,239 @@
+namespace freemix_relay_probe
+
+// Evidence, not product. It mounts the link, seal, gate and desk that
+// `freemixd` mounts for a sealed relay, and checks every byte of the pictures
+// from tools/e2e/relay_camera.py. `freemixd relay` has the operator's commands.
+
+priv const USAGE: str = "usage: freemix-relay-probe code DIR
+       freemix-relay-probe waiting DIR
+       freemix-relay-probe approve DIR NODE CODE [KIND]
+       freemix-relay-probe revoke DIR NODE
+       freemix-relay-probe bench
+       freemix-relay-probe listen DIR IP PORT NODE KEY WIDTH HEIGHT SECONDS [exact|scene|FILE.ppm]"
+
+priv fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${text}\n").view_of()) }
+
+/// Byte `i` of the camera's endless pattern.
+priv fn pattern(i: u64) -> u8 { ((i * 7 + (i >> 8) * 13) & 255).to_u8() }
+
+/// Picture `n` is the pattern from pixel `n % 256` on. Its number comes from
+/// its time, so a picture with another's contents is wrong too.
+priv fn intact(frame: freemix.types.RawVideo, size: u64) -> bool {
+    if frame.data.len() != size { return false }
+    let n = (frame.pts_ns.to_u64() * 30 + 500_000_000) / 1_000_000_000
+    let from = n % 256 * 4
+    let i: u64 = 0
+    while i < size {
+        // The desk turns BGRA into opaque RGBA.
+        if frame.data[i] != pattern(from + i + 2) || frame.data[i + 1] != pattern(from + i + 1)
+            || frame.data[i + 2] != pattern(from + i) || frame.data[i + 3] != 255 { return false }
+        i += 4
+    }
+    true
+}
+
+/// Three slopes that run back and forth, at different speeds, with a fine
+/// texture. relay_camera.py makes the same.
+priv fn wave(phase: u64) -> i64 {
+    let u = (phase & 255).to_i64()
+    if u < 128 { u * 2 } else { (255 - u) * 2 }
+}
+
+/// Mean error of a received scene, in hundredths of a level, over a fifth of
+/// its pixels. Its time says which picture it must be.
+priv fn scene_error(frame: freemix.types.RawVideo, width: u64, height: u64) -> u64 {
+    if frame.data.len() != width * height * 4 { return 25_600 }
+    let n = (frame.pts_ns.to_u64() * 30 + 500_000_000) / 1_000_000_000
+    let sum: i64 = 0
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < width * height {
+        let x = i % width
+        let row = i / width + n % 256
+        let down = row + (row * 13 & 3)
+        let grain = x * 37 & 7
+        let expect: [i64; 3] = [wave((x >> 3) + 170 + grain + down), wave((x >> 2) + 85 + grain + down), wave((x >> 1) + grain + down)]
+        for c in 0..3 { sum += (frame.data[i * 4 + c].to_i64() - expect[c]).abs() }
+        count += 3
+        i += 5
+    }
+    sum.to_u64() * 100 / count
+}
+
+priv fn save_ppm(path: str, frame: freemix.types.RawVideo) needs { std.sys.Fs } {
+    let out: Vec<u8> = []
+    out.push_str("P6\n${frame.format.dims.width} ${frame.format.dims.height}\n255\n")
+    for i in 0..frame.data.len() { if i % 4 != 3 { out.push(frame.data[i]) } }
+    let _ = try std.sys.Fs.write_atomic(path, out.view_of())
+}
+
+priv struct Watch {
+    state: str = ""
+    good: u64 = 0
+    bad: u64 = 0
+    bytes: u64 = 0
+    /// Of the last half second: the worst delay from the camera's own clock,
+    /// which is this machine's, the worst error, and pictures.
+    delay_ns: u64 = 0
+    error: u64 = 0
+    shown: u64 = 0
+}
+
+/// Where a caller comes from, as the daemon's own layer tells it.
+priv layer ProbePeers: freemix.capture_node.RelayPlaces needs { std.os.Libc } {
+    fn of(socket: i32) -> Option<std.sys.IpAddr> {
+        let addr = std.os.SockAddrIn { len: 0u8, family: 0u8, port: 0u16, addr: 0u32, zero: [0u8; 120] }
+        let len = std.os.SockLen { len: 128 }
+        let got: Result<std.sys.SocketAddr, std.os.Errno> = try {
+            let _ = std.os.Libc.getpeername(socket, mut addr, mut len)?
+            std.os.sockaddr_decode(addr, len.len)?
+        }
+        match got { .Ok(a) => .Some(a.ip()), .Err(_) => .None }
+    }
+}
+
+priv fn watch(host: str, port: u16, node: str, key: str, width: u64, height: u64, seconds: u64, judge: str) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, freemix.capture_node.RelayLink, freemix.capture_node.RelayGate } {
+    let desk = freemix.capture_node.RelayDesk.new(freemix.capture_node.RelayDeskConfig {
+        listen: freemix.capture_node.BrokerEndpoint { host: host.clone(), port },
+        engine: freemix.capture_node.EngineIdentity { engine_id: "relay-probe", state_epoch: 1, log_id: "relay-probe" },
+    }) catch { _ => return 2 }
+    let rate = freemix.types.FrameRate { num: 30, den: 1 }
+    let chosen = try desk.choose(1, freemix.capture_node.RelayChoice {
+        node_id: node.clone(), key: key.clone(), target: freemix.io.capture_target(width, height, rate), sound: false,
+    })
+    if chosen.is_err() { return 2 }
+    let bound = desk.open() catch {
+        why => {
+            say("refused to listen: ${why}")
+            return 1
+        }
+    }
+    say("listening ${bound}")
+    let w = Watch {}
+    let start = std.sys.Clock.now()
+    let told = start
+    loop {
+        let now = std.sys.Clock.now()
+        if now - start >= seconds * 1_000_000_000 { break }
+        while freemix.capture_node.RelayLink.work_take() is .Some(done) { desk.finish_decode(move done, now) }
+        desk.pump(now)
+        while freemix.capture_node.RelayLink.work_room() {
+            let .Some(job) = desk.next_decode() else { break }
+            freemix.capture_node.RelayLink.work_give(move job)
+        }
+        let busy = false
+        for e in desk.take_events() {
+            if e is .Picture { frame, .. } {
+                busy = true
+                w.shown += 1
+                w.delay_ns = std.num.max<u64>(w.delay_ns, now.saturating_sub(frame.pts_ns.to_u64()))
+                let fine = true
+                if judge == "exact" { fine = intact(frame, width * height * 4) }
+                else if judge == "scene" {
+                    let error = scene_error(frame, width, height)
+                    w.error = std.num.max<u64>(w.error, error)
+                    fine = error < 1_000
+                } else if w.shown == 1 { save_ppm(judge, frame) }
+                if fine { w.good += 1 } else { w.bad += 1 }
+            }
+        }
+        let report = desk.report(1) ?? freemix.capture_node.RelayReport { input: 1 }
+        let state = "node=${report.node} live=${report.live} last=${desk.last_fault()}"
+        if state != w.state {
+            say("state ${state}")
+            w.state = state
+        }
+        if now - told >= 500_000_000 {
+            let kbit = (report.picture_bytes - w.bytes) * 8_000_000 / (now - told)
+            say("pictures good=${w.good} bad=${w.bad} bytes=${report.picture_bytes} lost=${report.lost_pictures} latency_us=${report.latency_us ?? 0} coding=${report.coding} fps=${w.shown * 1_000_000_000 / (now - told)} kbit=${kbit} delay_ms=${w.delay_ns / 1_000_000} error=${w.error} refusals=${desk.refusals()}")
+            told = now
+            w.bytes = report.picture_bytes
+            w.shown = 0
+            w.delay_ns = 0
+            w.error = 0
+        }
+        if !busy { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    desk.close()
+    if w.bad == 0 { 0 } else { 1 }
+}
+
+priv fn listen(dir: str, host: str, port: u16, node: str, key: str, width: u64, height: u64, seconds: u64, judge: str) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    provide { freemix.capture_node.RelaySeal.Studio(freemix.capture_node.RelayStudioConfig { dir: .Some(dir.clone()) }) } {
+        provide { freemix.capture_node.RelayWork.Live, ProbePeers } { provide { freemix.capture_node.RelayLink.Tcp } {
+            scope {
+                let worker = fork { freemix.capture_node.relay_worker() }
+                let code = watch(host, port, node, key, width, height, seconds, judge)
+                freemix.capture_node.RelayWork.shut()
+                if std.tasks.Task.join(move worker).is_err() && code == 0 { 1u8 } else { code }
+            }
+        } }
+    }
+}
+
+priv fn number(text: str, most: u64) -> Option<u64> {
+    let n = std.num.parse_u64(text) catch { _ => return .None }
+    if n > most { .None } else { .Some(n) }
+}
+
+priv fn store(args: Vec<str>) -> Option<str>
+    needs { std.sys.Fs, std.sys.Random } fails { freemix.capture_node.RelayStoreError } {
+    let dir = args[1]
+    let own = freemix.capture_node.relay_identity(dir)?
+    let code = own.code().text()
+    own.wipe()
+    if args[0] == "code" && args.len() == 2 { return .Some(code) }
+    if args[0] == "waiting" && args.len() == 2 {
+        let out: Vec<str> = []
+        for k in freemix.capture_node.relay_waiting(dir)? { out.push(k.code.text()) }
+        return .Some(std.text.join(out, "\n"))
+    }
+    if args[0] == "revoke" && args.len() == 3 {
+        freemix.capture_node.relay_revoke(dir, args[2])?
+        return .Some("revoked")
+    }
+    if args[0] == "approve" && (args.len() == 4 || args.len() == 5) {
+        let kind = freemix.capture_node.relay_source_of(if args.len() == 5 { args[4] } else { "camera" })
+        let .Some(source) = kind else { return .None }
+        let .Some(node) = freemix.capture_node.RelayCode.parse(args[3]) else { return .None }
+        freemix.capture_node.relay_approve(dir, freemix.capture_node.RelayPaired {
+            id: args[2].clone(), code: node, sources: [source],
+        }, false)?
+        return .Some("paired")
+    }
+    .None
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = []
+    for a in std.os.args() { args.push(a.clone()) }
+    if args.len() == 1 && args[0] == "bench" { return provide { std.tasks.Tasks = std.tasks.PoolTasks } { bench() } }
+    if (args.len() == 9 || args.len() == 10) && args[0] == "listen" {
+        let port = number(args[3], 65_535)
+        let width = number(args[6], 3_840)
+        let height = number(args[7], 2_160)
+        let seconds = number(args[8], 600)
+        if port is .Some(p) && width is .Some(x) && height is .Some(y) && seconds is .Some(s) {
+            let judge: str = if args.len() == 10 { args[9] } else { "exact" }
+            return provide { std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+                listen(args[1], args[2], p.to_u16(), args[4], args[5], x, y, s, judge)
+            }
+        }
+    }
+    if args.len() >= 2 {
+        let answer = store(args) catch {
+            why => {
+                std.sys.Stdio.eprintln("freemix-relay-probe: ${why.message()}")
+                return 1
+            }
+        }
+        if answer is .Some(text) {
+            say(text)
+            return 0
+        }
+    }
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}

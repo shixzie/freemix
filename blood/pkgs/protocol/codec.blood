@@ -121,6 +121,12 @@ pub fn validate_client_message(message: ClientMessage) -> () fails { WireError }
         .IsoControlRequest(req) => req.validate()?,
         .LiveDelayRequest(req) => req.validate()?,
         .LiveDelayStatusRequest(req) => req.validate()?,
+        .BrowserControlRequest(req) => req.validate()?,
+        .BrowserPagesRequest(req) => req.validate()?,
+        .DrawBoardsRequest(req) => req.validate()?,
+        .DrawOrderRequest(req) => req.validate()?,
+        .StatisticsRequest(req) => req.validate()?,
+        .SurfaceDeskRequest(req) => req.validate()?,
         .GuestLobby(req) => req.validate()?,
         .Talkback(req) => req.validate()?,
         .AnimationRequest(req) => req.validate()?,
@@ -160,7 +166,7 @@ pub fn EventPayload.history(payload: EventPayload) -> Option<EditHistoryStatus> 
         .PluginDeskChanged { history, .. } | .AnimationChanged { history, .. } |
         .VirtualSetChanged { history, .. } | .SceneLifecycleChanged { history, .. } |
         .GradeChanged { history, .. } | .DspChanged { history, .. } |
-        .TriggerEditChanged { history, .. } => .Some(history),
+        .TriggerEditChanged { history, .. } | .DrawDeskChanged { history, .. } => .Some(history),
         _ => .None,
     }
 }
@@ -178,6 +184,7 @@ priv fn validate_editor_event(payload: EventPayload, revision: u64) fails { Wire
         .GradeChanged { change, .. } => change.validate()?,
         .DspChanged { change, .. } => change.validate()?,
         .TriggerEditChanged { change, .. } => change.validate()?,
+        .DrawDeskChanged { change, .. } => change.validate()?,
         .CueChanged { status: .Some(row), .. } => row.validate()?,
         _ => return,
     }
@@ -237,6 +244,10 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
         .ClockDesk(msg) => msg.validate()?,
         .IsoDesk(msg) => msg.validate()?,
         .LiveDelayStatus(msg) => msg.validate()?,
+        .BrowserPages(msg) => msg.validate()?,
+        .DrawBoards(msg) => msg.validate()?,
+        .Statistics(msg) => msg.validate()?,
+        .SurfaceDesk(msg) => msg.validate()?,
         .GuestLobby(msg) => msg.validate()?,
         .Talkback(msg) => msg.validate()?,
         .Animation(msg) => msg.validate()?,

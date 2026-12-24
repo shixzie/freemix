@@ -1,0 +1,78 @@
+namespace freemix_studio_main
+
+// Several outputs started, stopped or retried by one command (OR-006), from
+// the console and from the buttons over the streams.
+
+priv const GROUP_USAGE: str = "usage: group <start|stop|retry> <all|streams|recorders|stream:ID|recorder:1-2>..."
+
+priv fn parse_group_line(words: Vec<str>) -> OutputCommand {
+    if words.len() < 3 { return .Usage(GROUP_USAGE.clone()) }
+    let .Some(action) = freemix.protocol.OutputGroupAction.from_token(words[1]) else { return .Usage(GROUP_USAGE.clone()) }
+    match freemix.protocol.OutputGroupLine.parse(action, words[2..].to_vec()) {
+        .Some(line) => .Group(line),
+        .None => .Usage(GROUP_USAGE.clone()),
+    }
+}
+
+priv fn group_command(line: freemix.protocol.OutputGroupLine, view: freemix.studio_admin.OutputView)
+    -> Result<freemix.protocol.OutputGroupCommand, str> {
+    let chosen = line.resolve(view.streams.map { row => (row.target, row.desired) }, view.recorders.map { row => (row.slot, row.desired) })
+    let .Some(command) = chosen else {
+        return .Err(if line.action == .Retry { "no output is requested, so there is nothing to retry" } else { "this show has no such output" })
+    }
+    if command.outputs.len() > freemix.protocol.MAX_OUTPUT_GROUP {
+        return .Err("a group has up to ${freemix.protocol.MAX_OUTPUT_GROUP} outputs")
+    }
+    .Ok(command)
+}
+
+/// What is known of the SRT link. FFmpeg reports no round trip time or loss.
+priv fn srt_text(link: freemix.protocol.StreamSrtStatus) -> str {
+    let out = ", SRT ${link.role.token()} ${link.latency_ms} ms"
+    if link.encrypted { out.push(" encrypted") }
+    if link.audio_tracks > 1 { out.push(", ${link.audio_tracks} audio tracks") }
+    if link.queued_ms > 0 { out.push(", ${link.queued_ms} ms queued") }
+    out
+}
+
+priv fn output_failed(row: freemix.studio_admin.StreamRow) -> bool {
+    row.desired && row.sample is .Some(s) && s.realized is .Failed | .WaitingToReconnect
+}
+
+/// The streams that the button acts on. Retry takes the failed recorders too.
+priv fn group_choice(tag: i64, view: freemix.studio_admin.OutputView) -> Option<freemix.protocol.OutputGroupCommand> {
+    let outputs: Vec<freemix.protocol.WireOutputRef> = []
+    for row in view.streams {
+        let wanted = if tag == TAG_GROUP_START { !row.desired } else if tag == TAG_GROUP_STOP { row.desired } else { output_failed(row) }
+        if wanted && freemix.protocol.WireStreamTargetId.new(row.target) is .Some(target) { outputs.push(.Stream { target }) }
+    }
+    if tag == TAG_GROUP_RETRY {
+        for row in view.recorders {
+            if row.desired && row.sample is .Some(s) && s.realized is .Failed {
+                outputs.push(.Recorder { slot: freemix.protocol.WireRecorderSlot { value: row.slot } })
+            }
+        }
+    }
+    if outputs.is_empty() || outputs.len() > freemix.protocol.MAX_OUTPUT_GROUP { return .None }
+    let action: freemix.protocol.OutputGroupAction = if tag == TAG_GROUP_START { .Start } else if tag == TAG_GROUP_STOP { .Stop } else { .Retry }
+    .Some(freemix.protocol.OutputGroupCommand { action, outputs: move outputs })
+}
+
+priv fn paint_group(mut b: Board, view: freemix.studio_admin.OutputView, blocked: bool) needs { OutputKit } {
+    let armed = b.armed == TAG_GROUP_STOP
+    if armed != b.group_armed {
+        b.group_armed = armed
+        OutputKit.title(b.group[1], words(guide_label(if armed { "Confirm Stop" } else { "Stop All" }, b.lang)))
+    }
+    for i in 0..b.group.len() {
+        let usable = view.online && !blocked && group_choice(TAG_GROUP_START + i.to_i64(), view).is_some()
+        OutputKit.enable(b.group[i], usable)
+    }
+}
+
+/// The command of a pressed button. Stopping needs a second press.
+priv fn group_pressed(mut b: Board, tag: i64, view: freemix.studio_admin.OutputView, now: u64) -> Option<freemix.protocol.OutputGroupCommand> {
+    let .Some(command) = group_choice(tag, view) else { return .None }
+    if toggled(mut b, tag, tag == TAG_GROUP_STOP, now).is_none() { return .None }
+    .Some(command)
+}

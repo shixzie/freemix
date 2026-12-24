@@ -1,6 +1,6 @@
 namespace freemix.script
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub enum Builtin {
     Program,
     Preview,
@@ -95,6 +95,9 @@ pub struct Statement {
 @derive(Eq, Show)
 pub struct Program {
     pub statements: Vec<Statement>,
+    /// The `needs` line. It is not a statement, so it costs nothing to run
+    /// and does not move a saved resume point.
+    pub declaration: Option<Declaration> = .None,
 }
 
 priv fn syntax(at: Span, message: str) -> ScriptFailure {
@@ -152,9 +155,16 @@ pub fn parse(source: str) -> Result<Program, ScriptFailure> {
         index += 1
     }
     let parser = Parser { lines, next: 0, end_line: clamp_u32(segments) }
+    let declaration: Option<Declaration> = .None
+    if parser.lines.len() > 0 && parser.lines[0].tokens[0].tok is .Ident(word) && word == "needs" {
+        let tokens = parser.lines[0].tokens.clone()
+        declaration = .Some(parse_declaration(tokens[0].at, tokens[1..tokens.len()])?)
+        parser.next = 1
+    }
     let block_result = parser.block(0, [])?
-    let statements = block_result.0
-    Result.Ok(Program { statements })
+    let program = Program { statements: block_result.0, declaration }
+    if uncovered_call(program) is .Some(failure) { return Result.Err(failure) }
+    Result.Ok(program)
 }
 
 /// The keyword that closed a block and where it stood.
@@ -195,6 +205,9 @@ priv fn Parser.block(
                 }
                 .None => return Result.Err(syntax(head.at, "unexpected ${word}")),
             }
+        }
+        if word == "needs" {
+            return Result.Err(syntax(head.at, "needs must be the first line of the script"))
         }
         if word == "if" {
             let statement = p.if_statement(depth, head.at, rest)?

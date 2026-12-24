@@ -1,0 +1,117 @@
+namespace freemix.live_sink
+
+// Reads what a managed recording has durably committed, from the book that its
+// writer keeps beside it. It changes nothing and needs no lock.
+
+/// One file of the recording that is still the one its writer made.
+@derive(Eq, Show)
+pub struct RecordedPiece {
+    pub path: str
+    pub wav: Option<str>
+    pub frames: u64
+    /// Whole file, with an index if it has been finalized.
+    pub size: u64
+    pub sha256: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct RecordedMovie {
+    pub finished: bool
+    pub fps_num: u64
+    pub fps_den: u64
+    /// In recording order, without files that never got a frame.
+    pub pieces: Vec<RecordedPiece>
+    /// Frames in files that are gone or were replaced.
+    pub lost: u64 = 0
+}
+
+/// `path` is the first file's name. Later files may be in any of `others`.
+pub fn recorded_movie(path: str, others: [str]) -> Option<RecordedMovie> needs { std.sys.Fs } {
+    let name = std.path.file_name_in(.Posix, path) ?? return .None
+    if !valid_movie_leaf(name) { return .None }
+    let dirs: Vec<(str, Stamp)> = []
+    let best: Option<RecordBook> = .None
+    let folders = [std.path.parent(path) ?? "/"].to_vec()
+    for other in others { if !folders.contains(other) { folders.push(other.clone()) } }
+    for dir in folders {
+        let .Ok(st) = (try std.sys.Fs.lstat(dir)) else { continue }
+        if st.kind != .Dir { continue }
+        dirs.push((dir.clone(), stamp(st)))
+        let .Some(book) = read_book(dir, manifest_name(name)) else { continue }
+        if best is .Some(old) && (old.origin != book.origin || old.generation >= book.generation) { continue }
+        best = .Some(move book)
+    }
+    let .Some(book) = best else { return .None }
+    let movie = RecordedMovie { finished: book.finished, fps_num: book.fps_num, fps_den: book.fps_den, pieces: [] }
+    for part in book.parts {
+        if part.frames == 0 { continue }
+        let found = false
+        for (dir, id) in dirs {
+            if id != part.directory { continue }
+            let file = std.path.join(dir, part_leaf(book.name, part.number))
+            let .Ok(st) = (try std.sys.Fs.lstat(file)) else { continue }
+            if st.kind != .File || part.video != .Some(stamp(st)) { continue }
+            found = true
+            movie.pieces.push(RecordedPiece {
+                path: file.clone(), wav: if book.wav { .Some(wav_path(file)) } else { .None },
+                frames: part.frames, size: st.len, sha256: part.sha256.clone(),
+            })
+        }
+        if !found { movie.lost += part.frames }
+    }
+    .Some(move movie)
+}
+
+/// Whether a writer or a recovery holds this recording now.
+pub fn recording_busy(path: str, others: [str]) -> bool needs { std.sys.Fs } {
+    let name = std.path.file_name_in(.Posix, path) ?? return false
+    if !valid_movie_leaf(name) { return false }
+    let folders = [std.path.parent(path) ?? "/"].to_vec()
+    for other in others { if !folders.contains(other) { folders.push(other.clone()) } }
+    let roots: Vec<RecordRoot> = []
+    let busy = false
+    for dir in folders {
+        // Never leave a new lock file where no recording is.
+        if absent(std.path.join(dir, manifest_name(name))) { continue }
+        if (try lock_root(mut roots, dir, manifest_name(name), false)).is_err() { busy = true }
+    }
+    unlock_roots(mut roots)
+    busy
+}
+
+/// The timecode number stored in a movie file, read from its first fragment.
+pub fn recorded_timecode(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let .Ok(fd) = (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let framer = freemix.record.Fmp4Framer {}
+    let buffer = std.bytes.Bytes.with_capacity(262144)
+    let head: Vec<u8> = []
+    let at = 0u64
+    loop {
+        buffer.clear()
+        let .Ok(n) = (try std.sys.Fs.read_at(fd, at, 262144, mut buffer)) else { return .None }
+        if n == 0 || (try framer.append(buffer.view_of())).is_err() { return .None }
+        at += n
+        loop {
+            let next = framer.next() catch { _ => return .None }
+            let .Some(unit) = next else { break }
+            head.push_bytes(unit.bytes)
+            if unit.fragment is .Some(_) { return freemix.record.movie_timecode(head) }
+        }
+    }
+}
+
+/// First-file names of the managed recordings in `dir`.
+pub fn recorded_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Ok(files) = (try std.sys.Fs.list(dir)) else { return move out }
+    for file in files {
+        let leaf = file.name
+        if file.kind != .File || !leaf.starts_with(RECORD_PREFIX) || !leaf.ends_with(RECORD_SUFFIX) ||
+            leaf.len() <= RECORD_PREFIX.len() + RECORD_SUFFIX.len() { continue }
+        let name = leaf[RECORD_PREFIX.len()..leaf.len() - RECORD_SUFFIX.len()].clone()
+        if valid_movie_leaf(name) { out.push(name) }
+    }
+    out.sort()
+    out
+}

@@ -1,0 +1,164 @@
+namespace freemix.gateway
+
+// The title editor's picture of its unsaved draft (GX-006). The page sends the
+// form it would save to `/titles/preview`, asks `/titles/preview/state` until
+// the picture is drawn, and shows `/titles/preview/image`. All three need the
+// right to edit titles. None of them submits a command.
+
+priv const PREVIEW_ASK: str = "/titles/preview"
+priv const PREVIEW_STATE: str = "/titles/preview/state"
+priv const PREVIEW_IMAGE: str = "/titles/preview/image"
+
+priv fn preview_json(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json; charset=utf-8")
+}
+
+priv fn preview_no(status: u16, why: str) -> http.Response { preview_json(status, "{\"refused\":\"${why}\"}") }
+
+/// One word for the page. A browser is never told that hidden fields exist.
+priv fn preview_word(fault: freemix.protocol.TitlePreviewFault) -> str {
+    match fault {
+        .Stale | .UnknownField => "stale",
+        .UnknownTitle => "gone",
+        .Invalid => "invalid",
+        .TooLarge => "large",
+        .Busy => "busy",
+        .Denied | .Hidden | .NotReady | .Unavailable | .Internal => "unavailable",
+    }
+}
+
+priv enum PreviewDraft {
+    Fields(Vec<freemix.protocol.WireTitleField>)
+    /// The page is out of date.
+    Stale
+    Invalid
+}
+
+/// The fields a person changed, checked like those of a save.
+priv fn preview_fields(desk: TitleDesk, sent: TitleForm) -> PreviewDraft {
+    if desk.server != sent.server { return .Stale }
+    let fields: Vec<freemix.protocol.WireTitleField> = []
+    for edit in sent.edits {
+        if !title_edited(edit) { continue }
+        if !title_has(desk.state, edit) { return .Stale }
+        let .Some(value) = title_value(title_edit_kind(edit), edit.text, edit.alpha) else { return .Invalid }
+        fields.push(freemix.protocol.WireTitleField { field: freemix.protocol.WireTitleFieldId { value: edit.id }, value })
+    }
+    .Fields(fields)
+}
+
+/// `/titles/preview`, after the checks of every form.
+priv fn preview_ask(session: Session, caller: freemix.ingress.CallerContext, input: u64, form: str) -> http.Response
+    needs { freemix.ingress.Editors, WebPreviews, std.sys.Clock } {
+    if !WebPreviews.enabled() { return preview_no(404, "unavailable") }
+    if !caller.role.allows_edit() { return preview_no(403, "denied") }
+    let .Some(sent) = title_form(form) else { return preview_no(400, "invalid") }
+    if input == 0 { return preview_no(400, "invalid") }
+    let desk = match title_load(caller, input) {
+        .Ready(found) => found,
+        .Missing => return preview_no(404, "gone"),
+        .NotReady | .Down => return preview_no(503, "unavailable"),
+    }
+    let fields = match preview_fields(desk, sent) {
+        .Fields(list) => list,
+        .Stale => return preview_no(409, "stale"),
+        .Invalid => return preview_no(422, "invalid"),
+    }
+    let request = freemix.protocol.TitlePreviewRequest {
+        request_id: "web", input: freemix.protocol.WireInputId { value: input }, base_revision: sent.base, fields,
+        width: freemix.protocol.MAX_TITLE_PREVIEW_WIDTH, height: freemix.protocol.MAX_TITLE_PREVIEW_HEIGHT,
+    }
+    if (try request.validate()).is_err() { return preview_no(422, "invalid") }
+    match WebPreviews.ask(session.key, WebPreviewAsk { caller, request }, std.sys.Clock.now() / 1_000_000) {
+        .Some(id) => preview_json(202, "{\"id\":${id}}"),
+        .None => preview_no(429, "busy").with_header("Retry-After", "2"),
+    }
+}
+
+/// `/titles/preview/state` and `/titles/preview/image`.
+priv fn preview_look(req: http.Request, path: str, session: Session, caller: freemix.ingress.CallerContext, query: str) -> http.Response
+    needs { WebPreviews, std.sys.Clock } {
+    if !caller.role.allows_edit() { return preview_no(403, "denied") }
+    if !tally_same_site(req) { return preview_no(403, "denied") }
+    let id = std.num.parse_u64(field(query, "id")) ?? 0
+    let found = WebPreviews.look(session.key, id, std.sys.Clock.now() / 1_000_000)
+    if path == PREVIEW_IMAGE {
+        let .Ready(picture) = found else { return preview_no(404, "gone") }
+        return http.Response.bytes(200, picture.png.clone()).with_content_type("image/png")
+    }
+    match found {
+        .Gone => preview_no(404, "gone"),
+        .Pending => preview_json(200, "{\"state\":\"pending\"}"),
+        .Refused(why) => preview_json(200, "{\"state\":\"refused\",\"refused\":\"${preview_word(why)}\"}"),
+        .Ready(picture) => {
+            // Which element it is means nothing to this page.
+            let doubt = !picture.warnings.is_empty() || !picture.text_warnings.is_empty()
+            preview_json(200, "{\"state\":\"ready\",\"width\":${picture.width},\"height\":${picture.height},\"doubt\":${doubt}}")
+        }
+    }
+}
+
+priv fn preview_panel(es: bool) -> str {
+    let out = "<section id='preview' hidden><h3>${tr(es, "Preview of your unsaved changes", "Vista previa de tus cambios sin guardar")}</h3>"
+    out.push("<p>${tr(es, "Only this page shows it. It does not go on air.", "Solo se muestra en esta página. No sale al aire.")}</p>")
+    out.push("<img id='preview-image' hidden alt='${tr(es, "The title with your unsaved changes", "El título con tus cambios sin guardar")}'>")
+    out.push("<p id='preview-note' role='status'></p><button type='button' id='preview-now'>${tr(es, "Show preview", "Mostrar vista previa")}</button></section>")
+    out.push("<script>${PREVIEW_SCRIPT}</script>")
+    out
+}
+
+/// Fixed text: the policy names it by its hash.
+priv const PREVIEW_SCRIPT: str = r##"(()=>{'use strict';
+const es=document.documentElement.lang==='es',t=(en,sp)=>es?sp:en,$=id=>document.getElementById(id);
+const box=$('preview'),img=$('preview-image'),note=$('preview-note'),form=document.querySelector("form[action^='/titles/action']");
+if(!box||!form)return;
+const input=new URL(form.action).searchParams.get('input');
+const words={
+  stale:t('The title has changed. Use \u201cRefresh and keep my changes\u201d first.','El t\u00edtulo ha cambiado. Usa primero \u00abActualizar y conservar mis cambios\u00bb.'),
+  gone:t('This title or picture is no longer available.','Este t\u00edtulo o esta imagen ya no est\u00e1 disponible.'),
+  invalid:t('Correct the fields to see a preview.','Corrige los campos para ver la vista previa.'),
+  large:t('This title is too large to preview.','Este t\u00edtulo es demasiado grande para la vista previa.'),
+  busy:t('Too many previews. Try again in a moment.','Demasiadas vistas previas. Int\u00e9ntalo en un momento.'),
+  denied:t('Your role cannot preview titles.','Tu rol no puede ver vistas previas de t\u00edtulos.'),
+  unavailable:t('No preview is available for this title.','No hay vista previa disponible para este t\u00edtulo.'),
+  signin:t('Sign in again to see a preview.','Vuelve a iniciar sesi\u00f3n para ver la vista previa.')
+};
+const say=x=>{note.textContent=x;};
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+let turn=0,timer=0,stop=null;
+// A picture of an older draft must not look like one of this draft.
+const fail=why=>{img.hidden=true;img.removeAttribute('src');say(words[why]||words.unavailable);};
+async function draw(){
+  clearTimeout(timer);
+  const mine=++turn;
+  if(stop)stop.abort();
+  const quit=stop=new AbortController();
+  img.classList.add('old');say(t('Drawing\u2026','Dibujando\u2026'));
+  const get=async(url,init)=>{
+    const r=await fetch(url,{...init,signal:quit.signal,cache:'no-store',credentials:'same-origin',redirect:'error'});
+    if(r.status===401)return {refused:'signin'};
+    return r.json();
+  };
+  try{
+    const asked=await get('/titles/preview?input='+encodeURIComponent(input),{method:'POST',body:new URLSearchParams(new FormData(form))});
+    if(mine!==turn)return;
+    if(asked.refused)return fail(asked.refused);
+    for(let i=0;i<200;i++){
+      await wait(i<10?100:250);
+      if(mine!==turn)return;
+      const got=await get('/titles/preview/state?id='+asked.id);
+      if(mine!==turn)return;
+      if(got.refused)return fail(got.refused);
+      if(got.state!=='ready')continue;
+      img.onload=()=>{if(mine===turn){img.classList.remove('old');say(got.doubt?t('Not saved. Some text or images may look different on air.','Sin guardar. Algunos textos o im\u00e1genes pueden verse distintos al aire.'):t('Not saved.','Sin guardar.'));}};
+      img.onerror=()=>{if(mine===turn)fail('gone');};
+      img.src='/titles/preview/image?id='+asked.id;img.hidden=false;
+      return;
+    }
+    fail('unavailable');
+  }catch(e){if(mine===turn){img.hidden=true;say(t('No connection.','Sin conexi\u00f3n.'));}}
+}
+box.hidden=false;
+$('preview-now').addEventListener('click',draw);
+form.addEventListener('input',()=>{img.classList.add('old');clearTimeout(timer);timer=setTimeout(draw,500);});
+})()"##

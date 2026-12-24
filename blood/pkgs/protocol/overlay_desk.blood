@@ -90,6 +90,9 @@ pub struct OverlayDeskInput {
     pub name: str
     /// It, or something it shows, is closed, so it cannot be taken.
     pub closed: bool
+    /// Only in a queue: its source was replaced since, so it must be queued
+    /// again before it can be taken.
+    @std.Json(omit_empty: true) pub replaced: Option<bool> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -143,7 +146,8 @@ priv fn check_overlay_desk_channel(channel: WireOverlayChannelId) fails { WireEr
     if WireOverlayChannelId.new(channel.number).is_none() { fail bad_overlay_desk("channel") }
 }
 
-/// Whether it plays the channel instead of editing the project.
+/// Whether it belongs to playing the channel instead of its settings. The
+/// queue does, although it is saved with the project and can be undone.
 pub fn OverlayDeskOperation.is_live(operation: OverlayDeskOperation) -> bool {
     !(operation is .Transition { .. } | .Appearance { .. } | .Output { .. })
 }

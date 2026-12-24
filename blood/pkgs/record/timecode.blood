@@ -1,0 +1,94 @@
+namespace freemix.record
+
+// Every recording of a session shares one timecode. A frame's number counts the
+// frames since midnight, so its label is one conversion away, and a file that
+// starts N frames into the session starts exactly N numbers later. Nothing
+// here reads a clock: the session's first instant is always passed in.
+
+priv const NS_PER_SECOND: u64 = 1_000_000_000
+priv const SECONDS_PER_DAY: u64 = 86_400
+
+priv fn tc_rate(num: u64, den: u64) -> Option<freemix.types.FrameRate> {
+    if den == 0 || num == 0 || num > 1_000_000 || den > 1_000_000 { return .None }
+    let rate = freemix.types.FrameRate { num, den }
+    let nominal = rate.fps_nominal()
+    if nominal == 0 || nominal > 240 { return .None }
+    .Some(rate)
+}
+
+/// 29.97 and 59.94 are labelled drop-frame, every other rate non-drop.
+pub fn timecode_drops(num: u64, den: u64) -> bool {
+    if tc_rate(num, den) is .Some(rate) { rate.is_drop_frame() } else { false }
+}
+
+/// Frames between a label and the same label a day later, or 0 for a rate without timecode.
+pub fn timecode_day(num: u64, den: u64) -> u64 {
+    let .Some(rate) = tc_rate(num, den) else { return 0 }
+    let labels = rate.fps_nominal() * SECONDS_PER_DAY
+    if !rate.is_drop_frame() { return labels }
+    // Two labels in each thirty are skipped in 1296 of the day's 1440 minutes.
+    labels - rate.fps_nominal() / 15 * 1296
+}
+
+/// `HH:MM:SS:FF`, or `HH:MM:SS;FF` for drop-frame. Numbers past midnight wrap.
+pub fn timecode_text(number: u64, num: u64, den: u64) -> Option<str> {
+    let .Some(rate) = tc_rate(num, den) else { return .None }
+    let label = freemix.types.Timecode.from_frames(number % timecode_day(num, den), rate, rate.is_drop_frame()) catch {
+        _ => return .None
+    }
+    .Some(label.format())
+}
+
+/// The frame number of a label, `.None` for one that this rate never shows.
+pub fn timecode_number(text: str, num: u64, den: u64) -> Option<u64> {
+    let .Some(rate) = tc_rate(num, den) else { return .None }
+    // Rates above 100 have three-digit frames.
+    let b: [u8] = text
+    if b.len() < 11 || b.len() > 12 || b[2] != ':' || b[5] != ':' { return .None }
+    if b[8] != (if rate.is_drop_frame() { ';' } else { ':' }) { return .None }
+    let hours = parse_two_digits(b[0], b[1]) ?? return .None
+    let minutes = parse_two_digits(b[3], b[4]) ?? return .None
+    let seconds = parse_two_digits(b[6], b[7]) ?? return .None
+    let frames = 0u64
+    for c in b[9..] {
+        if c < '0' || c > '9' { return .None }
+        frames = frames * 10 + (c - '0').to_u64()
+    }
+    if frames > 239 || (b.len() == 12 && frames < 100) { return .None }
+    let label = freemix.types.Timecode { hours, minutes, seconds, frames: frames.to_u8(), drop_frame: rate.is_drop_frame() }
+    .Some(label.to_frames(rate) catch { _ => return .None })
+}
+
+/// The number of the frame on air `ns` after midnight. A non-drop label shows
+/// that time of day itself. A drop-frame one counts real frames, which keeps
+/// it within a tenth of a second of the clock all day.
+pub fn timecode_at_time(ns: u64, num: u64, den: u64) -> u64 {
+    let .Some(rate) = tc_rate(num, den) else { return 0 }
+    let whole = ns / NS_PER_SECOND % SECONDS_PER_DAY
+    let part = ns % NS_PER_SECOND
+    let number = if rate.is_drop_frame() {
+        let ticks = whole * num
+        ticks / den + (ticks % den * NS_PER_SECOND + part * num) / (den * NS_PER_SECOND)
+    } else { whole * rate.fps_nominal() + part * rate.fps_nominal() / NS_PER_SECOND }
+    number % timecode_day(num, den)
+}
+
+/// Year, month and day of a count of days since 1970-01-01.
+priv fn civil_day(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468
+    let era = z / 146_097
+    let doe = z % 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month, doy - (153 * mp + 2) / 5 + 1)
+}
+
+/// `20261223T215800Z`, which sorts by time and is safe in a filename.
+pub fn session_stamp(unix_ms: u64) -> str {
+    let s = unix_ms / 1000
+    let (year, month, day) = civil_day(s / SECONDS_PER_DAY)
+    let t = s % SECONDS_PER_DAY
+    "${zero_padded(year, 4)}${zero_padded(month, 2)}${zero_padded(day, 2)}T${zero_padded(t / 3600, 2)}${zero_padded(t / 60 % 60, 2)}${zero_padded(t % 60, 2)}Z"
+}

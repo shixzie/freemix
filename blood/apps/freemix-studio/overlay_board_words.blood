@@ -33,6 +33,7 @@ priv fn ob_reason(issue: str) -> freemix.ui.GuideText {
         "revision_conflict" | "missing_revision" => ob_text("The show changed first, so nothing was done. Look again.", "El proyecto cambió antes, así que no se hizo nada. Revísalo."),
         "input_changed" => ob_text("The input was replaced or reopened first. Look again.", "La entrada se reemplazó o reabrió antes. Revísala."),
         "queue_changed" => ob_text("The queue changed first, so nothing was done. Look again.", "La cola cambió antes, así que no se hizo nada. Revísala."),
+        "queued_input_replaced" => ob_text("The next input has another source since it was queued. Remove it from the queue and add it again.", "La siguiente entrada cambió de fuente desde que está en la cola. Quítala y añádela otra vez."),
         "unknown_input" => ob_text("The input is no longer there.", "La entrada ya no está."),
         "unknown_output" => ob_text("The output is no longer there.", "La salida ya no está."),
         "input_closed" => ob_text("The input is closed. Reopen it first.", "La entrada está cerrada. Ábrela antes."),
@@ -61,6 +62,7 @@ priv fn ob_desk_reason(text: str) -> freemix.ui.GuideText {
         "this overlay channel is already off" => ob_text("This channel is already off.", "Este canal ya está apagado."),
         "this overlay queue is empty" => ob_reason("overlay_queue_empty"),
         "the next input is closed; reopen it first" => ob_text("The next input is closed. Reopen it or remove it from the queue.", "La siguiente entrada está cerrada. Ábrela o quítala de la cola."),
+        "the next input was replaced; queue it again" => ob_reason("queued_input_replaced"),
         "the outputs are not read yet" => ob_text("Reading the outputs.", "Leyendo las salidas."),
         "the output no longer exists" => ob_reason("unknown_output"),
         "the output already has this setting" => ob_text("The output already has this setting.", "La salida ya tiene este ajuste."),
@@ -197,7 +199,8 @@ priv fn ob_queue_text(s: OverlayBoardState) -> freemix.ui.GuideText {
 
 priv fn ob_entry_text(entry: freemix.protocol.OverlayDeskInput) -> freemix.ui.GuideText {
     let name = "${entry.input.value}  ${entry.name}"
-    if entry.closed { ob_text("${name}, CLOSED", "${name}, CERRADA") } else { ob_text(name, name) }
+    if entry.closed { return ob_text("${name}, CLOSED", "${name}, CERRADA") }
+    if entry.replaced == .Some(true) { ob_text("${name}, REPLACED: queue it again", "${name}, REEMPLAZADA: ponla otra vez") } else { ob_text(name, name) }
 }
 
 /// Above the fields: whose settings these are, and whether they are saved.
@@ -287,7 +290,7 @@ priv fn ob_doubt_text(s: OverlayBoardState, data: OverlayBoardData, doubt: ObFli
 }
 
 priv fn ob_hint(s: OverlayBoardState, data: OverlayBoardData) -> freemix.ui.GuideText {
-    if s.again == OB_CLEAR { return ob_text("Press again to empty this queue. It cannot be undone.", "Pulsa otra vez para vaciar esta cola. No se puede deshacer.") }
+    if s.again == OB_CLEAR { return ob_text("Press again to empty this queue. Undo brings it back.", "Pulsa otra vez para vaciar esta cola. Deshacer la recupera.") }
     if s.doubt is .Some(doubt) && data.online && !(s.warn && !s.note.en.is_empty()) { return ob_doubt_text(s, data, doubt) }
     if !s.note.en.is_empty() && s.warn { return s.note.clone() }
     let why = ob_blocked(s, data)

@@ -1,0 +1,366 @@
+namespace freemix.replay_io
+
+// Pictures and sound of recordings that events refer to. The store never
+// decodes: whoever owns a decoder looks at what is missing, delivers those
+// frames, and everything that reads the store finds them here. Until then a
+// read fails `NotReady`. No file of a recording is ever opened for writing,
+// and none is ever deleted.
+
+/// Decoded bytes kept at most, except that the newest frame always is.
+pub const DECODED_MAX_BYTES: u64 = 402_653_184
+/// A frame that could not be decoded is not tried again for this long.
+pub const DECODE_RETRY_NS: u64 = 5_000_000_000
+
+/// One frame of a recording. `frame` counts the file's own frames.
+pub struct DecodedFrame {
+    pub segment: freemix.replay.SegmentId
+    pub frame: u64
+    /// Tightly packed RGBA8 of the recording's size.
+    pub rgba: Vec<u8>
+    /// The stereo sound of exactly this frame. See `recorded_samples`.
+    pub audio: Vec<f32>
+}
+
+/// A moment that somebody waits for.
+@derive(Copy, Eq, Show)
+pub struct DecodeWant {
+    pub camera: freemix.replay.CameraId
+    pub at_ns: i64
+    /// The frames before it are needed next.
+    pub reverse: bool = false
+}
+
+@derive(Copy)
+priv struct BrokenFrame { segment: u64, frame: u64, until_ns: u64 }
+
+priv struct DecodedFrames {
+    /// Least recently delivered first.
+    frames: Vec<DecodedFrame> = []
+    bytes: u64 = 0
+    broken: Vec<BrokenFrame> = []
+}
+
+priv fn decoded_size(f: DecodedFrame) -> u64 { f.rgba.len() + f.audio.len() * 4 }
+
+/// The recording that shows `camera` at a time, with the file's frame number.
+pub fn ReplayStore.recorded_frame_at(s: ReplayStore, camera: freemix.replay.CameraId, at_ns: i64)
+    -> Option<(freemix.replay.RecordingRef, u64)> {
+    for r in s.state.recordings {
+        if freemix.replay.recorded_camera(r.input) != .Some(camera) || !r.range().contains(at_ns) { continue }
+        if freemix.replay.RollingSegmentCatalog.segment(s.state.catalog, r.segment) is .None { continue }
+        let offset = r.offset_at(at_ns)
+        // Where the show skipped frames, the last one stays on screen.
+        while offset > r.start && r.frame_of(offset).is_none() { offset -= 1 }
+        let .Some(frame) = r.frame_of(offset) else { return .None }
+        return .Some((r.clone(), frame))
+    }
+    .None
+}
+
+/// Stereo samples that belong to a frame, so that frames join without a seam.
+pub fn recorded_samples(r: freemix.replay.RecordingRef, frame: u64) -> u64 {
+    let at = r.offset_of(frame)
+    (sample_at(r.time_at(at + 1)) - sample_at(r.time_at(at))).to_u64()
+}
+
+priv fn decoded_index(s: ReplayStore, segment: freemix.replay.SegmentId, frame: u64) -> Option<u64> {
+    for i in 0..s.decoded.frames.len() {
+        if s.decoded.frames[i].frame == frame && s.decoded.frames[i].segment == segment { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_broken(s: ReplayStore, segment: freemix.replay.SegmentId, frame: u64) -> bool {
+    s.decoded.broken.any { b => b.segment == segment.value && b.frame == frame }
+}
+
+pub fn ReplayStore.has_decoded(s: ReplayStore, segment: freemix.replay.SegmentId, frame: u64) -> bool {
+    decoded_index(s, segment, frame).is_some() || is_broken(s, segment, frame)
+}
+
+/// Delivers a frame. `keep` says which older ones are still needed; others go first when room is short.
+pub fn ReplayStore.deliver(mut s: ReplayStore, move f: DecodedFrame, keep: Vec<(freemix.replay.SegmentId, u64, u64)>) {
+    if s.has_decoded(f.segment, f.frame) { return }
+    s.decoded.bytes += decoded_size(f)
+    let i: u64 = 0
+    for wanted in [false, true] {
+        i = 0
+        while s.decoded.bytes > DECODED_MAX_BYTES && i < s.decoded.frames.len() {
+            let old = s.decoded.frames[i].frame
+            let segment = s.decoded.frames[i].segment
+            if !wanted && (keep.any { k => k.0 == segment && old >= k.1 && old < k.2 }) {
+                i += 1
+                continue
+            }
+            if s.decoded.frames.try_remove(i) is .Some(gone) { s.decoded.bytes -= decoded_size(gone) }
+        }
+    }
+    s.decoded.frames.push(move f)
+}
+
+/// Says that a frame cannot be decoded now. Reading it then fails `Corrupt` until `ReplayStore.forgive`.
+pub fn ReplayStore.undecodable(mut s: ReplayStore, segment: freemix.replay.SegmentId, frame: u64, now_ns: u64) {
+    if s.has_decoded(segment, frame) || s.decoded.broken.len() >= 256 { return }
+    s.decoded.broken.push(BrokenFrame { segment: segment.value, frame, until_ns: now_ns + DECODE_RETRY_NS })
+}
+
+pub fn ReplayStore.forgive(mut s: ReplayStore, now_ns: u64) {
+    if !s.decoded.broken.is_empty() { s.decoded.broken.retain { b => b.until_ns > now_ns } }
+}
+
+/// The first moment in `[from_ns, to_ns)` whose frame still has to be decoded. Times without a recording are not waited for.
+pub fn ReplayStore.undecoded(s: ReplayStore, camera: freemix.replay.CameraId, from_ns: i64, to_ns: i64) -> Option<i64> {
+    if !camera.is_recorded() { return .None }
+    for r in s.state.recordings {
+        if freemix.replay.recorded_camera(r.input) != .Some(camera) { continue }
+        let range = r.range()
+        let first = std.num.max<i64>(from_ns, range.start_ns)
+        let end = std.num.min<i64>(to_ns, range.end_ns)
+        if first >= end { continue }
+        for offset in r.offset_at(first)..=std.num.min<u64>(r.offset_at(end - 1), r.end - 1) {
+            let at = std.num.max<i64>(r.time_at(offset), first)
+            if s.recorded_frame_at(camera, at) is .Some((found, frame)) && !s.has_decoded(found.segment, frame) { return .Some(at) }
+        }
+    }
+    .None
+}
+
+priv fn decoded_frame(s: ReplayStore, camera: freemix.replay.CameraId, at_ns: i64, mut rgba: std.bytes.Bytes)
+    -> StoredFrame fails { ReplayIoError } {
+    let .Some((r, frame)) = s.recorded_frame_at(camera, at_ns) else { fail ReplayIoError.NoMedia { camera, at_ns } }
+    let .Some(i) = decoded_index(s, r.segment, frame) else {
+        if is_broken(s, r.segment, frame) { fail ReplayIoError.Corrupt { segment: r.segment, at_ns } }
+        fail ReplayIoError.NotReady { camera, at_ns }
+    }
+    rgba.clear()
+    rgba.push_bytes(s.decoded.frames[i].rgba.view_of())
+    let offset = r.offset_of(frame)
+    let shown_ns = r.time_at(offset)
+    StoredFrame {
+        camera, segment: r.segment, width: r.width, height: r.height
+        observation: freemix.replay.SourceObservation {
+            synchronized_at_ns: shown_ns, source_sequence: shown_ns.to_u64(), source_frame: offset, discontinuity_epoch: 0
+        }
+    }
+}
+
+/// Adds the sound of `[first, end)` to `out`, which is silent.
+priv fn decoded_samples(s: ReplayStore, camera: freemix.replay.CameraId, first: i64, end: i64, mut out: Vec<f32>)
+    fails { ReplayIoError } {
+    for r in s.state.recordings {
+        if freemix.replay.recorded_camera(r.input) != .Some(camera) { continue }
+        let from_ns = first / REPLAY_AUDIO_RATE.to_i64() * 1_000_000_000 + first % REPLAY_AUDIO_RATE.to_i64() * 1_000_000_000 / REPLAY_AUDIO_RATE.to_i64()
+        if sample_at(r.range().end_ns) <= first || sample_at(r.range().start_ns) >= end { continue }
+        // The one before may reach in, because times are rounded.
+        for offset in std.num.max<u64>(r.offset_at(from_ns).saturating_sub(1), r.start)..r.end {
+            let begin = sample_at(r.time_at(offset))
+            if begin >= end { break }
+            let stop = sample_at(r.time_at(offset + 1))
+            if stop <= first { continue }
+            let .Some(frame) = r.frame_of(offset) else { continue }
+            let .Some(i) = decoded_index(s, r.segment, frame) else {
+                // Broken sound is silence; the picture reports it.
+                if is_broken(s, r.segment, frame) { continue }
+                fail ReplayIoError.NotReady { camera, at_ns: r.time_at(offset) }
+            }
+            for n in std.num.max<i64>(begin, first)..std.num.min<i64>(stop, end) {
+                let source = (n - begin).to_u64() * 2
+                if source + 1 >= s.decoded.frames[i].audio.len() { break }
+                let target = (n - first).to_u64() * 2
+                out[target] = s.decoded.frames[i].audio[source]
+                out[target + 1] = s.decoded.frames[i].audio[source + 1]
+            }
+        }
+    }
+}
+
+/// How far around a moment a pitch-corrected voice may read.
+pub const DECODE_VOICE_NS: i64 = 200_000_000
+
+/// What has to be decoded before one output frame can be rendered.
+priv fn decode_needed(
+    s: ReplayStore, reel: freemix.replay.CompiledReel, frame: freemix.replay.ReelFrame, policy: freemix.replay.AudioPolicy,
+) -> Option<DecodeWant> {
+    for layer in frame.layers {
+        let clip = reel.clips[layer.plan.clip_index]
+        let at_ns = layer.observation.synchronized_at_ns
+        if s.undecoded(layer.plan.camera_id, at_ns, at_ns + 1) is .Some(at) {
+            return .Some(DecodeWant { camera: layer.plan.camera_id, at_ns: at, reverse: clip.reverse })
+        }
+        let real_time = clip.speed.is_real_time() && !clip.reverse
+        if !clip.program_audio || (!real_time && policy.variable_speed == .Mute) { continue }
+        let camera = match policy.source {
+            .FollowAngle => clip.angle,
+            .Camera(id) => id,
+            .Muted => continue,
+        }
+        let margin = if policy.variable_speed == .PitchCorrect { DECODE_VOICE_NS } else { 0 }
+        // One output frame lasts at most a second and a clip plays at most at the speed it was given.
+        let span = 1_000_000_000 * reel.frame_rate.denominator / reel.frame_rate.numerator + 1_000_000
+        let wide = (span * clip.speed.numerator / clip.speed.denominator).to_i64() + 1_000_000
+        let here = layer.plan.target_ns
+        let from = std.num.max<i64>(here - margin - if clip.reverse { wide } else { 1_000_000 }, clip.source.start_ns)
+        let to = std.num.min<i64>(here + margin + if clip.reverse { 1_000_000 } else { wide }, clip.source.end_ns)
+        if s.undecoded(camera, from, to) is .Some(at) { return .Some(DecodeWant { camera, at_ns: at, reverse: clip.reverse }) }
+    }
+    .None
+}
+
+/// The file is what it was when an event was made of it, or has only grown, and this run may read it.
+pub fn recording_is_there(config: ReplayStoreConfig, r: freemix.replay.RecordingRef) -> bool needs { std.sys.Fs } {
+    let dir = std.path.parent(r.path) ?? return false
+    if !config.recordings.contains(dir) { return false }
+    let .Ok(real) = (try std.sys.Fs.resolve(dir)) else { return false }
+    if real != dir { return false }
+    let .Ok(st) = (try std.sys.Fs.lstat(r.path)) else { return false }
+    let .Some(id) = st.file_id() else { return false }
+    st.kind == .File && st.len >= r.bytes && r.is_file(r.path, id.dev, id.low, id.high)
+}
+
+/// Finds the recordings of saved events again. Answers how many are missing.
+priv fn find_recordings(mut s: ReplayStore, mut observed: Vec<freemix.replay.ObservedFile>) -> u64 needs { std.sys.Fs } {
+    let missing: u64 = 0
+    let all = s.state.recordings.clone()
+    for r in all {
+        if recording_is_there(s.config, r) && (try freemix.replay.ReplayState.put_recording(mut s.state, r)).is_ok() {
+            observed.push(freemix.replay.ObservedFile { key: freemix.replay.recording_key(r.segment), size_bytes: r.bytes })
+        } else { missing += 1 }
+    }
+    missing
+}
+
+/// Enters recordings and protects a new event in them, or changes nothing. A segment of 0 means that
+/// the file is new unless it is known by its identity.
+pub fn ReplayStore.capture_recorded(mut s: ReplayStore, files: Vec<freemix.replay.RecordingRef>, event: freemix.replay.ReplayEvent)
+    needs { std.sys.Fs } fails { ReplayIoError } {
+    let state = s.state.clone()
+    let next = s.next_segment
+    let done = try {
+        for r in files {
+            let entry = r.clone()
+            for old in s.state.recordings {
+                if !old.is_file(r.path, r.volume, r.file, r.file_high) || old.session != r.session { continue }
+                entry.segment = old.segment
+                // A newer look at a file never takes anything back.
+                if old.end > entry.end {
+                    entry.end = old.end
+                    entry.gaps = old.gaps.clone()
+                }
+                entry.bytes = std.num.max<u64>(entry.bytes, old.bytes)
+            }
+            if entry.segment.value == 0 {
+                entry.segment = freemix.replay.SegmentId { value: s.next_segment }
+                s.next_segment += 1
+            }
+            freemix.replay.ReplayState.put_recording(mut s.state, entry)?
+        }
+        // The timeline describes what events show, so the event has to be there first.
+        s.state.events.events.push(event.clone())
+        let described = try freemix.replay.ReplayState.observe_recordings(s.state, mut s.timeline)
+        let _ = s.state.events.events.try_pop()
+        if described is .Err(e) { fail e }
+        let _ = freemix.replay.EventDatabase.capture_event(mut s.state.events, event, mut s.state.catalog, s.timeline)?
+    }
+    if done is .Err(error) {
+        s.state = move state
+        s.next_segment = next
+        let _ = try freemix.replay.ReplayState.observe_recordings(s.state, mut s.timeline)
+        fail ReplayIoError.Replay { error }
+    }
+    s.save()?
+}
+
+/// Forgets recordings that no event or export needs any more. Their files stay where they are.
+pub fn ReplayStore.release_recordings(mut s: ReplayStore) {
+    if freemix.replay.ReplayState.release_recordings(mut s.state) == 0 { return }
+    let _ = try freemix.replay.ReplayState.observe_recordings(s.state, mut s.timeline)
+    let kept: Vec<u64> = s.state.recordings.map { r => r.segment.value }
+    s.decoded.frames.retain { f => kept.contains(f.segment.value) }
+    s.decoded.bytes = 0
+    for f in s.decoded.frames { s.decoded.bytes += decoded_size(f) }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExportedSource {
+    pub file: str
+    pub reel: str
+    pub session: str
+    pub codec: str
+    /// The file's own frames, the end exclusive.
+    pub first_frame: u64
+    pub end_frame: u64
+    /// Session timecode, the end exclusive.
+    pub in_timecode: str
+    pub out_timecode: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExportedClip {
+    pub clip: u64
+    pub event: u64
+    pub event_name: str
+    pub input: u64
+    /// Frames of the exported movie.
+    pub start_frame: u64
+    pub end_frame: u64
+    /// Nanoseconds since 1970.
+    pub source_start_ns: i64
+    pub source_end_ns: i64
+    pub speed_numerator: u64
+    pub speed_denominator: u64
+    pub reverse: bool
+    /// Empty for media of the replay store, which is not kept for good.
+    pub sources: Vec<ExportedSource>
+}
+
+/// What an exported movie was made of. It lies beside the movie.
+@derive(Eq, Show, std.Json)
+pub struct ExportRecord {
+    pub version: u64
+    pub job: u64
+    pub file: str
+    pub fps_num: u64
+    pub fps_den: u64
+    pub clips: Vec<ExportedClip>
+}
+
+priv fn exported_sources(s: ReplayStore, clip: freemix.replay.CompiledClip) -> Vec<ExportedSource> {
+    let out: Vec<ExportedSource> = []
+    for r in s.state.recordings {
+        if freemix.replay.recorded_camera(r.input) != .Some(clip.angle) || !r.range().overlaps(clip.source) { continue }
+        let from = std.num.max<u64>(r.offset_at(clip.source.start_ns), r.start)
+        let to = std.num.min<u64>(r.offset_at(clip.source.end_ns - 1) + 1, r.end)
+        let first = from
+        while first > r.start && r.frame_of(first).is_none() { first -= 1 }
+        let last = to - 1
+        while last > first && r.frame_of(last).is_none() { last -= 1 }
+        let day = freemix.record.timecode_day(r.fps_num, r.fps_den)
+        if day == 0 { continue }
+        out.push(ExportedSource {
+            file: std.path.file_name(r.path) ?? "", reel: r.reel.clone(), session: r.session.clone(), codec: r.codec.clone()
+            first_frame: r.frame_of(first) ?? 0, end_frame: (r.frame_of(last) ?? 0) + 1
+            in_timecode: freemix.record.timecode_text((r.zero_timecode + from) % day, r.fps_num, r.fps_den) ?? ""
+            out_timecode: freemix.record.timecode_text((r.zero_timecode + to) % day, r.fps_num, r.fps_den) ?? ""
+        })
+    }
+    move out
+}
+
+priv fn write_export_record(s: ReplayStore, job: freemix.replay.ExportJobId, output: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(j) = freemix.replay.RecordExportQueue.job(s.state.exports, job) else { return }
+    let clips: Vec<ExportedClip> = []
+    for c in j.reel.clips {
+        let name = if freemix.replay.EventDatabase.event(s.state.events, c.event_id) is .Some(e) { e.name.clone() } else { "" }
+        clips.push(ExportedClip {
+            clip: c.id.value, event: c.event_id.value, event_name: name, input: c.angle.input(), start_frame: c.output_start
+            end_frame: c.output_end(), source_start_ns: c.source.start_ns, source_end_ns: c.source.end_ns
+            speed_numerator: c.speed.numerator, speed_denominator: c.speed.denominator, reverse: c.reverse
+            sources: exported_sources(s, c)
+        })
+    }
+    let text = std.json.encode<ExportRecord>(ExportRecord {
+        version: 1, job: job.value, file: std.path.file_name(output) ?? "", fps_num: j.reel.frame_rate.numerator
+        fps_den: j.reel.frame_rate.denominator, clips
+    })
+    std.sys.Fs.write_durable(export_record_path(output), std.bytes.of_str(text), std.os.SyncMode.Stable)?
+}

@@ -1,0 +1,509 @@
+namespace freemix.telestrator_web
+
+// The one drawing of a launch, shared by every device. It stands behind one
+// mutex, which is a leaf: nothing else is ever locked while it is held.
+//
+// Marks are live and are neither journaled nor saved. What an operator sets up
+// for the board comes from the project through `arrange`.
+
+@derive(Copy, Eq, Show)
+pub enum InkFault { Denied, Malformed, SeatOver, OutOfOrder, Busy, Full, Paused, Closed, Barred, NoButton }
+
+pub fn InkFault.token(r: InkFault) -> str {
+    match r {
+        .Denied => "denied"
+        .Malformed => "malformed"
+        .SeatOver => "seat_over"
+        .OutOfOrder => "out_of_order"
+        .Busy => "busy"
+        .Full => "full"
+        .Paused => "paused"
+        .Closed => "closed"
+        .Barred => "barred"
+        .NoButton => "no_button"
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct InkAsk {
+    /// `join`, `leave`, `ink`, `text`, `image`, `rub`, `point`, `undo`, `redo`
+    /// or `clear` for a seat of the caller; `clear_all`, `show`, `hide` or
+    /// `button` for the whole drawing.
+    pub op: str
+    /// From `join`. There it names a seat to return to, or 0.
+    pub seat: u64 = 0
+    /// For `ink`, `text` and `image`: the seat's marks are numbered upwards from 1.
+    pub mark: u64 = 0
+    /// For `ink`: index of the first of `points` within the mark.
+    pub at: u64 = 0
+    /// `pen`, `highlighter`, `line`, `arrow`, `rectangle`, `ellipse` or `eraser`.
+    pub tool: str = "pen"
+    /// 0xRRGGBB
+    pub color: u32 = 0
+    /// Thousandths of the picture's shorter side. For `text` it is the height
+    /// of a line, and for `image` the longer side of the image.
+    pub width: u64 = 8
+    /// The mark disappears by itself.
+    pub brief: bool = false
+    /// x and y in turn, from 0 to 65535 across and down the picture.
+    pub points: Vec<u32> = []
+    /// 0 to 255 for each point, or empty.
+    pub pressure: Vec<u32> = []
+    pub done: bool = false
+    pub text: str = ""
+    /// A key from `InkState.stamps`.
+    pub image: u64 = 0
+    /// 1 through 10, for `button`.
+    pub slot: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct InkReply {
+    pub seat: u64
+    /// How many points of the mark have been taken.
+    pub points: u64
+    /// The version of the drawing that has them.
+    pub version: u64
+}
+
+/// What an accepted ask still leaves to do.
+@derive(Copy, Eq, Show)
+pub struct InkDone {
+    pub reply: InkReply
+    /// The shortcut of a pressed button. The authority decides whether the
+    /// caller may run it.
+    pub shortcut: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InkStampRow { pub key: u64, pub name: str, pub width: u64, pub height: u64 }
+
+@derive(Eq, Show, std.Json)
+pub struct InkState {
+    /// `live`, `paused` or `closed`.
+    pub state: str
+    pub shown: bool
+    /// What the caller may do.
+    pub draw: bool
+    pub control: bool
+    pub width: u64
+    pub height: u64
+    /// Whether the seat asked about is still held, and its number in `marks`.
+    pub seated: bool
+    pub writer: u64
+    pub seats: u64
+    pub version: u64
+    pub laser_ms: u64
+    pub buttons: Vec<freemix.protocol.DrawButtonRow>
+    pub stamps: Vec<InkStampRow>
+    /// Whose marks they are, for those who control the drawing.
+    pub people: Vec<freemix.telestrator.InkPerson>
+    /// Only when the drawing is no longer the version the caller has.
+    pub changes: Option<freemix.telestrator.InkChanges>
+}
+
+pub enum InkPictureFrame {
+    Same
+    /// Nothing to see.
+    Blank
+    /// Straight RGBA8.
+    Drawn { width: u64, height: u64, data: Vec<u8> }
+}
+
+/// What the project says about this board.
+@derive(Eq, Show)
+pub struct InkSetup {
+    pub laser_ms: u64 = 1_500
+    pub buttons: Vec<freemix.protocol.DrawButtonRow> = []
+}
+
+/// A page that asked for the stream. Holds a token: no Show or JSON.
+pub struct InkJoin {
+    pub caller: freemix.ingress.CallerContext
+    pub token: str
+    pub seat: u64
+    /// The version the page has.
+    pub version: u64
+}
+
+/// The drawing of one launch. `run` is fresh randomness, so that a page from an
+/// earlier run cannot hold a seat of this one.
+@derive(Copy, Eq, Show)
+pub struct InkSeed { pub width: u64, pub height: u64, pub run: u64 }
+
+/// Buttons one person may press at once, and in every further second.
+priv const INK_PRESS_BURST: u64 = 10
+priv const INK_PRESS_RATE: u64 = 5
+pub const MAX_INK_STREAMS: u64 = 24
+pub const MAX_INK_STREAMS_EACH: u64 = 4
+
+priv struct InkPress { person: u64, credit: u64, at_ms: u64 }
+
+priv struct InkStream {
+    id: u64
+    join: InkJoin
+    /// The request that carries the stream, or 0 until it is claimed.
+    request: u64 = 0
+    greeted: bool = false
+    spots: u64 = 0
+    desk: str = ""
+    next_ms: u64 = 0
+    beat_ms: u64 = 0
+    check_ms: u64 = 0
+    ending: str = ""
+}
+
+pub struct InkRoom {
+    priv ink: freemix.telestrator.LiveInk
+    priv run: u64
+    priv closed: bool = false
+    priv setup: InkSetup = InkSetup {}
+    priv setups: u64 = 0
+    priv stamps: Vec<InkStampRow> = []
+    priv presses: Vec<InkPress> = []
+    priv streams: Vec<InkStream> = []
+    priv next_stream: u64 = 1
+    priv offered: u64 = 0
+    /// Seats of programs that have no page: person and seat.
+    priv desks: Vec<(u64, u64)> = []
+    priv next_mark: u64 = 1
+}
+
+pub fn InkRoom.new(seed: Option<InkSeed>) -> InkRoom {
+    let s = seed ?? InkSeed { width: 1, height: 1, run: 2 }
+    // Seats stay exact in a page's numbers: `run` has at most 53 bits.
+    InkRoom { ink: freemix.telestrator.LiveInk.new(s.width, s.height, s.run / 2), run: s.run, closed: seed.is_none() }
+}
+
+/// Drawing changes what is on a graphic, like title fields.
+pub fn ink_draws(caller: freemix.ingress.CallerContext) -> bool { caller.role.allows_edit() }
+
+/// Showing, hiding and clearing changes what is on air, like taking a title.
+pub fn ink_controls(caller: freemix.ingress.CallerContext) -> bool { caller.role.allows_transition() }
+
+priv fn ink_fault(why: freemix.telestrator.InkRefusal) -> InkFault {
+    match why {
+        .Paused => .Paused
+        .Full => .Full
+        .Busy => .Busy
+        .Gone => .SeatOver
+        .OutOfOrder => .OutOfOrder
+        .Invalid => .Malformed
+        .Barred => .Barred
+    }
+}
+
+/// The size of a stamp whose longer side is `side`, or `None` if it does not fit.
+priv fn ink_stamp_size(room: InkRoom, row: InkStampRow, side: u64) -> (u64, u64) {
+    let long = std.num.max<u64>(row.width, row.height)
+    let across = std.num.max<u64>(row.width * side / long, 2)
+    let down = std.num.max<u64>(row.height * side / long, 2)
+    (std.num.min<u64>(across, room.ink.width()), std.num.min<u64>(down, room.ink.height()))
+}
+
+priv fn ink_corner(at: u32, size: u64, side: u64) -> u32 {
+    let half = size * freemix.telestrator.LIVE_GRID / (side * 2)
+    at.to_u64().saturating_sub(half).to_u32()
+}
+
+/// Puts a finished stamp with its middle at the first point.
+priv fn ink_put(mut room: InkRoom, person: u64, ask: InkAsk, picture: freemix.telestrator.InkPicture, width: u64, height: u64, now_ms: u64)
+    fails { freemix.telestrator.InkRefusal } {
+    if ask.points.len() != 2 { fail freemix.telestrator.InkRefusal.Invalid }
+    let place = freemix.telestrator.InkPlace {
+        mark: ask.mark, x: ink_corner(ask.points[0], width, room.ink.width()), y: ink_corner(ask.points[1], height, room.ink.height()),
+        width, height, color: freemix.telestrator.ink_color(ask.color), picture: picture.clone(),
+    }
+    room.ink.place(person, ask.seat, place, now_ms)?
+}
+
+priv fn ink_ask(mut room: InkRoom, person: u64, ask: InkAsk, words: Option<freemix.telestrator.TextStamp>, now_ms: u64) -> InkReply
+    fails { freemix.telestrator.InkRefusal } {
+    let seat = ask.seat
+    let taken: u64 = 0
+    let color = freemix.telestrator.ink_color(ask.color)
+    match ask.op {
+        "join" => seat = room.ink.join(person, ask.seat, now_ms)?,
+        "leave" => room.ink.leave(person, seat, now_ms),
+        "ink" => {
+            let .Some(kind) = freemix.telestrator.InkTool.from_token(ask.tool) else { fail freemix.telestrator.InkRefusal.Invalid }
+            let pressure: Vec<u8> = []
+            for p in ask.pressure {
+                if p > 255 { fail freemix.telestrator.InkRefusal.Invalid }
+                pressure.push(p.to_u8())
+            }
+            taken = room.ink.draw(person, seat, freemix.telestrator.InkOrder {
+                mark: ask.mark, at: ask.at, points: ask.points.clone(), pressure, done: ask.done
+                tool: freemix.telestrator.InkTool { kind, color, width: ask.width, brief: ask.brief }
+            }, now_ms)?
+        }
+        "text" => {
+            let .Some(stamp) = words else { fail freemix.telestrator.InkRefusal.Invalid }
+            ink_put(mut room, person, ask, .Text(stamp.clone()), stamp.width, stamp.height, now_ms)?
+        }
+        "image" => {
+            let row: Option<InkStampRow> = .None
+            for s in room.stamps { if s.key == ask.image { row = .Some(s.clone()) } }
+            let .Some(found) = row else { fail freemix.telestrator.InkRefusal.Invalid }
+            if ask.width == 0 || ask.width > 1_000 { fail freemix.telestrator.InkRefusal.Invalid }
+            let (across, down) = ink_stamp_size(room, found, ink_part(room, ask.width))
+            ink_put(mut room, person, ask, .Image(found.key), across, down, now_ms)?
+        }
+        "rub" => {
+            if ask.points.len() != 2 { fail freemix.telestrator.InkRefusal.Invalid }
+            taken = if room.ink.rub(person, seat, ask.points[0], ask.points[1], now_ms)? { 1 } else { 0 }
+        }
+        "point" => {
+            if ask.points.len() != 2 { fail freemix.telestrator.InkRefusal.Invalid }
+            room.ink.point_at(person, seat, ask.points[0], ask.points[1], color, now_ms)?
+        }
+        "undo" => { let _ = room.ink.edit(person, seat, .Undo, now_ms)? }
+        "redo" => { let _ = room.ink.edit(person, seat, .Redo, now_ms)? }
+        "clear" => { let _ = room.ink.edit(person, seat, .Clear, now_ms)? }
+        _ => fail freemix.telestrator.InkRefusal.Invalid,
+    }
+    InkReply { seat, points: taken, version: room.ink.version() }
+}
+
+/// Thousandths of the shorter side in pixels.
+priv fn ink_part(room: InkRoom, part: u64) -> u64 { std.num.max<u64>(std.num.min<u64>(room.ink.width(), room.ink.height()) * part / 1000, 4) }
+
+priv fn ink_pressable(mut room: InkRoom, person: u64, now_ms: u64) -> bool {
+    for row in mut room.presses {
+        if row.person != person { continue }
+        row.credit = std.num.min<u64>(row.credit.saturating_add(now_ms.saturating_sub(row.at_ms).saturating_mul(INK_PRESS_RATE)), INK_PRESS_BURST * 1_000)
+        row.at_ms = now_ms
+        if row.credit < 1_000 { return false }
+        row.credit -= 1_000
+        return true
+    }
+    if room.presses.len() >= 64 { let _ = room.presses.try_remove(0) }
+    room.presses.push(InkPress { person, credit: (INK_PRESS_BURST - 1) * 1_000, at_ms: now_ms })
+    true
+}
+
+priv fn ink_press_button(mut room: InkRoom, caller: freemix.ingress.CallerContext, slot: u64, now_ms: u64) -> InkDone fails { InkFault } {
+    if !ink_pressable(mut room, caller.principal_id, now_ms) { fail InkFault.Busy }
+    let action: Option<freemix.protocol.DrawAction> = .None
+    for b in room.setup.buttons { if b.slot.to_u64() == slot && b.ready { action = .Some(b.action) } }
+    let .Some(found) = action else { fail InkFault.NoButton }
+    if found is .Shortcut { shortcut } { return InkDone { reply: InkReply { seat: 0, points: 0, version: room.ink.version() }, shortcut: .Some(shortcut) } }
+    // The two built in do what the page's own keys do, and need as much.
+    if !ink_controls(caller) { fail InkFault.Denied }
+    if found is .Clear { room.ink.clear_all() } else { room.ink.show(!room.ink.is_shown()) }
+    InkDone { reply: InkReply { seat: 0, points: 0, version: room.ink.version() } }
+}
+
+priv const INK_WHOLE: [str; 3] = ["clear_all", "show", "hide"]
+
+pub fn InkRoom.act(mut room: InkRoom, caller: freemix.ingress.CallerContext, ask: InkAsk, words: Option<freemix.telestrator.TextStamp>, now_ms: u64)
+    -> InkDone fails { InkFault } {
+    let whole = INK_WHOLE.any { op => op == ask.op }
+    let allowed = if ask.op == "button" { ink_draws(caller) || ink_controls(caller) } else if whole { ink_controls(caller) } else { ink_draws(caller) }
+    if !allowed { fail InkFault.Denied }
+    if room.closed { fail InkFault.Closed }
+    if ask.op == "button" { return ink_press_button(mut room, caller, ask.slot, now_ms)? }
+    if whole {
+        if ask.op == "clear_all" { room.ink.clear_all() } else { room.ink.show(ask.op == "show") }
+        return InkDone { reply: InkReply { seat: 0, points: 0, version: room.ink.version() } }
+    }
+    let reply = ink_ask(mut room, caller.principal_id, ask, words, now_ms) catch { why => fail ink_fault(why) }
+    InkDone { reply }
+}
+
+/// Whether words may be set for this seat now, and how large. Setting them
+/// takes a while, so it happens without the lock and only after this.
+pub fn InkRoom.lettering(mut room: InkRoom, caller: freemix.ingress.CallerContext, ask: InkAsk, now_ms: u64) -> (u64, u64) fails { InkFault } {
+    if !ink_draws(caller) { fail InkFault.Denied }
+    if room.closed { fail InkFault.Closed }
+    if ask.width < 20 || ask.width > 300 || ask.text.len() > 200 { fail InkFault.Malformed }
+    room.ink.touch(caller.principal_id, ask.seat, room.ink.version(), now_ms) catch { why => fail ink_fault(why) }
+    (ink_part(room, ask.width), room.ink.width())
+}
+
+/// `since` is the version the caller has, or `None` to leave the marks out.
+pub fn InkRoom.view(mut room: InkRoom, caller: freemix.ingress.CallerContext, seat: u64, since: Option<u64>, now_ms: u64) -> InkState fails { InkFault } {
+    let draw = ink_draws(caller)
+    let control = ink_controls(caller)
+    if !draw && !control { fail InkFault.Denied }
+    let writer = room.ink.writer(caller.principal_id, seat)
+    let now = room.ink.version()
+    // Asking keeps a seat, at a price.
+    if writer.is_some() && !room.ink.is_held() {
+        room.ink.touch(caller.principal_id, seat, since ?? now, now_ms) catch { why => fail ink_fault(why) }
+    }
+    // Without a seat nothing limits how often the marks are read here, so a
+    // caller who only controls gets them from the stream.
+    let changes: Option<freemix.telestrator.InkChanges> = .None
+    if since is .Some(version) && !room.closed && writer.is_some() && version != now { changes = .Some(room.ink.changes(version)) }
+    InkState {
+        state: if room.closed { "closed" } else if room.ink.is_held() { "paused" } else { "live" }
+        shown: room.ink.is_shown(), draw, control, width: room.ink.width(), height: room.ink.height()
+        seated: writer.is_some(), writer: writer ?? 0, seats: room.ink.seats(), version: now, laser_ms: room.ink.laser_ms()
+        buttons: room.setup.buttons.clone(), stamps: room.stamps.clone(), people: if control { room.ink.people() } else { [] }, changes: move changes
+    }
+}
+
+/// The size and straight RGBA8 of a stamp or of typed words.
+pub fn InkRoom.picture(room: InkRoom, caller: freemix.ingress.CallerContext, image: u64, mark: u64) -> Option<(u64, u64, Vec<u8>)> {
+    if room.closed || (!ink_draws(caller) && !ink_controls(caller)) { return .None }
+    room.ink.picture_of(image, mark)
+}
+
+pub fn InkRoom.arrange(mut room: InkRoom, setup: InkSetup) {
+    if room.setup == setup { return }
+    room.setup = setup.clone()
+    room.setups += 1
+    room.ink.set_laser_ms(setup.laser_ms)
+}
+
+/// Offers an image to those who draw. `name` says where it is from; an offer
+/// with the same name replaces the older one. False if there is no room.
+pub fn InkRoom.stock(mut room: InkRoom, name: str, move image: freemix.telestrator.ImageStamp) -> bool {
+    if room.closed { return false }
+    let width = image.width
+    let height = image.height
+    let .Some(key) = room.ink.stock(move image) else { return false }
+    let row = InkStampRow { key, name: name.clone(), width, height }
+    if room.stamps.contains(row) { return true }
+    room.stamps.retain { s => s.name != row.name && s.key != key }
+    room.stamps.push(move row)
+    room.setups += 1
+    true
+}
+
+/// Once per frame of the show. `whole` asks for the picture even when it is
+/// still the same one.
+pub fn InkRoom.frame(mut room: InkRoom, paused: bool, whole: bool, now_ms: u64) -> InkPictureFrame {
+    if room.closed { return .Blank }
+    room.ink.hold(paused, now_ms)
+    if !room.ink.advance(now_ms) && !whole { return .Same }
+    let .Some(data) = room.ink.pixels() else { return .Blank }
+    .Drawn { width: room.ink.width(), height: room.ink.height(), data: move data }
+}
+
+/// The grant ended. Releases every layer; nothing brings the drawing back.
+pub fn InkRoom.close(mut room: InkRoom) {
+    room.closed = true
+    room.ink = freemix.telestrator.LiveInk.new(1, 1, 1)
+    room.stamps.clear()
+}
+
+/// Every mark there is, as pages get them.
+pub fn InkRoom.marks(room: InkRoom) -> Vec<freemix.telestrator.InkMark> { room.ink.marks() }
+
+/// How many images are on offer.
+pub fn InkRoom.stamps(room: InkRoom) -> u64 { room.stamps.len() }
+
+// ------------------------------- without a page -------------------------------
+
+/// What programs see of the drawing. `input` is the one it stands for.
+@derive(Eq, Show)
+pub struct InkLive {
+    pub run: u64
+    pub state: freemix.protocol.DrawBoardState
+    pub shown: bool
+    pub width: u32
+    pub height: u32
+    pub people: Vec<freemix.protocol.DrawPerson>
+}
+
+pub fn InkRoom.live(room: InkRoom) -> InkLive {
+    let people: Vec<freemix.protocol.DrawPerson> = []
+    let marks = room.ink.marks()
+    for p in room.ink.people() {
+        let own: u32 = 0
+        for m in marks { if m.writer == p.writer { own += 1 } }
+        let known = false
+        for row in mut people {
+            if row.principal != p.person { continue }
+            row.marks += own
+            row.drawing = row.drawing || p.seated
+            known = true
+        }
+        if !known { people.push(freemix.protocol.DrawPerson { principal: p.person, drawing: p.seated, marks: own }) }
+    }
+    InkLive {
+        run: room.run, state: if room.closed { .Closed } else if room.ink.is_held() { .Paused } else { .Live }
+        shown: room.ink.is_shown(), width: room.ink.width().to_u32(), height: room.ink.height().to_u32(), people: move people,
+    }
+}
+
+/// One whole order of a program. It holds a seat of its own while it draws.
+pub fn InkRoom.order(mut room: InkRoom, caller: freemix.ingress.CallerContext, order: freemix.protocol.DrawOrder, words: Option<freemix.telestrator.TextStamp>, now_ms: u64)
+    fails { InkFault } {
+    let person = caller.principal_id
+    if order.controls() {
+        let _ = room.act(caller, InkAsk { op: order.token() }, .None, now_ms)?
+        return
+    }
+    if !ink_draws(caller) { fail InkFault.Denied }
+    if room.closed { fail InkFault.Closed }
+    let old: u64 = 0
+    for d in room.desks { if d.0 == person { old = d.1 } }
+    let seat = if old != 0 && room.ink.writer(person, old).is_some() { old } else {
+        let fresh = room.ink.join(person, 0, now_ms) catch { why => fail ink_fault(why) }
+        room.desks.retain { d => d.0 != person }
+        if room.desks.len() >= 16 { let _ = room.desks.try_remove(0) }
+        room.desks.push((person, fresh))
+        fresh
+    }
+    let ask = match order {
+        .Mark { tool, color, width, brief, points, pressure } => {
+            let force: Vec<u32> = []
+            for p in pressure { force.push(p.to_u32()) }
+            InkAsk { op: "ink", tool: tool.token(), color, width: width.to_u64(), brief, points: points.clone(), pressure: force, done: true }
+        }
+        .Text { text, x, y, size, color } => InkAsk { op: "text", text: text.clone(), points: [x, y], width: size.to_u64(), color }
+        .Point { x, y, color } => InkAsk { op: "point", points: [x, y], color }
+        .Undo | .Redo | .Clear | .ClearAll | .Show | .Hide => InkAsk { op: order.token() }
+    }
+    ask.seat = seat
+    ask.mark = room.next_mark
+    room.next_mark += 1
+    let _ = ink_ask(mut room, person, ask, words, now_ms) catch { why => fail ink_fault(why) }
+}
+
+/// How large the words of an order are to be set, if it has any.
+pub fn InkRoom.order_lettering(room: InkRoom, order: freemix.protocol.DrawOrder) -> Option<(str, u64, u64)> {
+    let .Text { text, size, .. } = order else { return .None }
+    .Some((text.clone(), ink_part(room, size.to_u64()), room.ink.width()))
+}
+
+// ---------------------------------- service ----------------------------------
+
+/// What the page's addresses, its stream and the show share.
+pub shareable service InkDesk default InkDesk.Off {
+    /// Whether this launch has a drawing input, also after its grant ended.
+    fn enabled() -> bool
+    fn act(caller: freemix.ingress.CallerContext, ask: InkAsk, now_ms: u64) -> InkDone fails { InkFault }
+    fn view(caller: freemix.ingress.CallerContext, seat: u64, since: Option<u64>, now_ms: u64) -> InkState fails { InkFault }
+    fn picture(caller: freemix.ingress.CallerContext, image: u64, mark: u64) -> Option<(u64, u64, Vec<u8>)>
+    /// Everything about a page's stream.
+    fn stream(ask: InkStreamAsk, now_ms: u64) -> InkStreamAnswer
+}
+
+pub layer InkDesk.Off: InkDesk {
+    fn enabled() -> bool { false }
+    fn act(caller: freemix.ingress.CallerContext, ask: InkAsk, now_ms: u64) -> InkDone fails { InkFault } { fail InkFault.Closed }
+    fn view(caller: freemix.ingress.CallerContext, seat: u64, since: Option<u64>, now_ms: u64) -> InkState fails { InkFault } { fail InkFault.Closed }
+    fn picture(caller: freemix.ingress.CallerContext, image: u64, mark: u64) -> Option<(u64, u64, Vec<u8>)> { .None }
+    fn stream(ask: InkStreamAsk, now_ms: u64) -> InkStreamAnswer { .No }
+}
+
+/// `InkRoom.act` for a room behind its mutex.
+pub fn ink_act(state: std.sync.Mutex<InkRoom>, caller: freemix.ingress.CallerContext, ask: InkAsk, now_ms: u64) -> InkDone fails { InkFault } {
+    let words: Option<freemix.telestrator.TextStamp> = .None
+    if ask.op == "text" {
+        let (height, side) = state.with_try { mut room => room.lettering(caller, ask, now_ms)? }
+        words = ink_words(ask.text, height, side)
+    }
+    state.with_try { mut room => room.act(caller, ask, words, now_ms)? }
+}
+
+/// The words of an order for a room behind its mutex, set without holding it.
+pub fn ink_order_words(state: std.sync.Mutex<InkRoom>, order: freemix.protocol.DrawOrder) -> Option<freemix.telestrator.TextStamp> {
+    let (text, height, side) = (state.with { room => room.order_lettering(order) })?
+    ink_words(text, height, side)
+}

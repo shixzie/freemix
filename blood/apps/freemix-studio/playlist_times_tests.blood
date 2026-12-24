@@ -1,0 +1,33 @@
+namespace freemix_studio_main
+
+test "timed starts: the page's fields make one complete list, also on air, and refuse what does not fit" {
+    let view = playlist_check_view()
+    let form = TimedForm { at: " 2028-02-29 20:00 ", zone: "Europe/Madrid", entry: 9, busy: .Wait }
+    let .Some(.Times { starts }) = timed_change(view, 9, form, false) else { assert false; return }
+    assert starts.len() == 1 && starts[0].id == 1 && starts[0].entry == .Some(9) && starts[0].busy is .Wait
+    assert starts[0].at.date.is_some() && timed_form_row(timed_form(starts[0]), 1) == .Some(starts[0].clone())
+    view.playlist.times = .Some(freemix.protocol.PlaylistTimes { starts: starts.clone() })
+    view.playlist.state = .Playing { entry: 20, take: 1, cycle: 0, started_frame: 43 }
+    let .Some(.Times { starts: two }) = timed_change(view, 9, TimedForm { at: "06:15", days: " mon+fri ", late: .Skip, grace_seconds: 60 }, false) else { assert false; return }
+    assert two.len() == 2 && two[1].id == 2 && two[1].days == 17 && two[1].grace_seconds == 60 && timed_form(two[1]).days == "mon+fri"
+    // Nothing new, another revision, a viewer.
+    assert timed_change(view, 9, timed_form(starts[0]), false).is_none() && timed_change(view, 8, form, false).is_none()
+    assert timed_change(view, 9, TimedForm { id: 1 }, true) == .Some(.Times { starts: [] }) && timed_change(view, 9, TimedForm {}, true).is_none()
+    for bad in [TimedForm { at: "24:00" }, TimedForm { zone: "../x" }, TimedForm { days: "wait" }, TimedForm { days: "mon,wait" }, TimedForm { at: "2027-02-29 10:00" }, TimedForm { entry: 77 }] {
+        assert timed_change(view, 9, bad, false).is_none()
+    }
+    view.edit_refusal = .Some("viewer")
+    assert timed_change(view, 9, TimedForm {}, false).is_none()
+}
+
+test "timed starts: the page counts down to the next start and names missed ones in both languages" {
+    let p = freemix.protocol.PlaylistStatus { times: .Some(freemix.protocol.PlaylistTimes {
+        starts: [freemix.routing.timed_start("20:00,Europe/Madrid", 1)?, freemix.routing.timed_start("09:00,UTC", 2)?],
+        next: .Some(freemix.protocol.PlaylistNextStart { start: 1, utc_ms: 0, frame: 18_875 }), missed: [2],
+    }) }
+    let said = timed_words(p, 100, freemix.types.FPS_25)
+    assert said.en == "Next start at 20:00 Europe/Madrid in 00:12:31   ·   MISSED: 1"
+    assert said.es == "Próximo inicio a las 20:00 Europe/Madrid en 00:12:31   ·   PERDIDOS: 1"
+    if p.times is .Some(times) { p.times = .Some(freemix.protocol.PlaylistTimes { waiting: .Some(1), next: .None, ..times.clone() }) }
+    assert timed_words(p, 100, freemix.types.FPS_25).es.contains("espera") && timed_words(freemix.protocol.PlaylistStatus {}, 1, freemix.types.FPS_25).en == "No timed starts."
+}

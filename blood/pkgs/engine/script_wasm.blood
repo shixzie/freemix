@@ -1,0 +1,126 @@
+namespace freemix.engine
+
+// Runs of WebAssembly modules (RC-011). The authority keeps the compiled
+// modules and the state of each run beside the show, as it keeps the grants.
+// Planning a part leaves the kept state alone, so a part that cannot be saved
+// is planned again from the same place.
+
+@derive(Eq, Show)
+pub struct ScriptModuleRun { pub run: u64, pub state: freemix.script.WasmRun }
+
+@derive(Eq, Show)
+pub struct ScriptModules {
+    /// Checked against their digests when they were read.
+    pub loaded: Vec<freemix.script.WasmScript> = []
+    pub runs: Vec<ScriptModuleRun> = []
+}
+
+pub fn ScriptModules.index(modules: ScriptModules, sha256: str) -> Option<u64> {
+    for i in 0..modules.loaded.len() { if modules.loaded[i].sha256 == sha256 { return .Some(i) } }
+    .None
+}
+
+/// Keeps where `run` stands once its part is accepted.
+pub fn ScriptModules.settle(mut modules: ScriptModules, run: u64, state: Option<freemix.script.WasmRun>) {
+    for i in 0..modules.runs.len() {
+        if modules.runs[i].run != run { continue }
+        if state is .Some(next) { modules.runs[i].state = next.clone() } else { let _ = modules.runs.try_remove(i) }
+        return
+    }
+    if state is .Some(next) { modules.runs.push(ScriptModuleRun { run, state: next.clone() }) }
+}
+
+/// Drops the memory of every run that has ended.
+pub fn ScriptModules.prune(mut modules: ScriptModules, grants: ScriptGrants) {
+    if modules.runs.is_empty() { return }
+    let kept: Vec<ScriptModuleRun> = []
+    for held in modules.runs { if grants.index(held.run).is_some() { kept.push(held.clone()) } }
+    modules.runs = kept
+}
+
+priv fn plan_module_part(show: ShowState, grant: ScriptGrant, row: ShowScriptRun, planned: ScriptPart, used: u64,
+    modules: ScriptModules) -> ScriptPlan {
+    let part = planned.clone()
+    let start = freemix.script.Span.new(1, 1)
+    let found: Option<u64> = if freemix.script.wasm_reference(grant.source) is .Some(wanted) { modules.index(wanted.sha256) } else { .None }
+    let .Some(at) = found else {
+        part.problem = "the project has no file for its module"
+        part.next = .Fault { detail: script_failure_detail(.Refused, start) }
+        return .Part(part)
+    }
+    // The project file may say anything about what the module imports.
+    if modules.loaded[at].manifest != grant.source {
+        part.problem = "its text does not describe its module"
+        part.next = .Fault { detail: script_failure_detail(.Refused, start) }
+        return .Part(part)
+    }
+    let state: Option<freemix.script.WasmRun> = .None
+    for held in modules.runs { if held.run == row.run { state = .Some(held.state.clone()) } }
+    if state.is_none() && row.suspension.is_some() {
+        part.problem = "its memory is gone"
+        part.next = .Fault { detail: script_failure_detail(.Refused, start) }
+        return .Part(part)
+    }
+    let longest = freemix.script.script_limits(show.frame_rate).wait_frames
+    let (out, recorded) = provide { ScriptDraftHost(show, part.frame, used, grant.public_only) } {
+        let out = modules.loaded[at].part(state, grant.allowed, longest)
+        (out, ScriptDraftDesk.recorded())
+    }
+    if recorded.1 && used > 0 { return .Later }
+    part.logs = out.logs.clone()
+    match out.pause {
+        .Failed { kind, message } => {
+            if kind is .Denied(needed) { part.denied = .Some(needed) }
+            part.problem = message.clone()
+            part.next = .Fault { detail: script_failure_detail(kind, start) }
+            return .Part(part)
+        },
+        .Done => part.actions = recorded.0.clone(),
+        .Wait { frames } => {
+            part.actions = recorded.0.clone()
+            part.module = out.run.clone()
+            part.next = script_module_wait(part.frame, frames, out.run)
+        },
+        .Slice => {
+            part.module = out.run.clone()
+            if recorded.0.is_empty() { return .Computing(part) }
+            part.actions = recorded.0.clone()
+            part.next = script_module_wait(part.frame, 1, out.run)
+        },
+    }
+    .Part(part)
+}
+
+/// The show keeps only when the run is due and how often it has waited.
+priv fn script_module_wait(frame: u64, frames: u32, run: Option<freemix.script.WasmRun>) -> ScriptNext {
+    let waits: u32 = if run is .Some(state) { state.waits } else { 0u32 }
+    .Wait {
+        due_frame: frame.saturating_add(frames.to_u64()),
+        suspension: freemix.script.Suspension { frames, state: freemix.script.Suspended {
+            path: [], variables: [], instructions: 0, actions: 0, waits, wait_frames: frames } },
+    }
+}
+
+/// The active runs of modules, which no restart can bring back. The operator
+/// is then told that they were cut off.
+pub fn interrupted_script_runs(show: ShowState) -> Vec<freemix.model.ScriptRun> {
+    let out: Vec<freemix.model.ScriptRun> = []
+    for row in show.script_runs {
+        // A run whose last part is being saved is over.
+        if row.fault.is_some() || (!row.waiting && row.suspension.is_none()) { continue }
+        let .Some(at) = show.script_index(row.script) else { continue }
+        if freemix.script.wasm_reference(show.scripts[at].source).is_none() { continue }
+        // The frame of its last part. It must not change while the run waits.
+        let part = if row.suspension is .Some(waiting) { row.due_frame.saturating_sub(waiting.frames.to_u64()) } else { row.due_frame }
+        out.push(freemix.model.ScriptRun { run: row.run, script: row.script, started_frame: part, due_frame: row.due_frame })
+    }
+    out
+}
+
+/// Writes that list. A project without modules stays as it was, to the byte.
+pub fn save_interrupted_runs(mut project: freemix.model.Project, show: ShowState) {
+    let rows = interrupted_script_runs(show)
+    if rows.is_empty() && project.script_run.runs.is_empty() { return }
+    for row in rows { project.script_run.last_run = std.num.max(project.script_run.last_run, row.run) }
+    project.script_run.runs = rows
+}

@@ -72,7 +72,7 @@ priv fn sr_start(mut core: ControlCore, held: freemix.engine.ScriptHeld, script:
     let frame = core.now_frame
     assert sr_commit(mut core, held, "run-${core.revision()}", .RunScript { script, frame })? is .Accepted { .. }
     let show = core.show()
-    core.script_grants.capture(show, web)
+    core.script_grants.capture(show, web, freemix.script.CapabilitySet.full())
 }
 
 /// Recovery as the host will do it.
@@ -258,7 +258,7 @@ priv fn sr_waiting(source: str) -> (freemix.engine.ShowState, freemix.engine.Scr
     assert started.accepted()
     let next = started.show
     let grants = freemix.engine.ScriptGrants {}
-    grants.capture(next, false)
+    grants.capture(next, false, freemix.script.CapabilitySet.full())
     if freemix.engine.plan_script_part(next, grants, 1, 0, 0) is .Part(part) { freemix.engine.settle_script_run(mut next, part) }
     (next, grants)
 }

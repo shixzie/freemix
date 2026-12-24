@@ -1,0 +1,106 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Browser page. Main thread only. The host builds it in
+// an empty page that fills the window, and calls `browser_desk_turn` once per
+// pass, also while another page is shown. The page is seen in the multiview or
+// on an output; here it is only controlled.
+
+priv struct BrowserDeskPane {
+    lang: freemix.ui.GuideLanguage = .En
+    inputs: Picker<u64>
+    inputs_shown: u64 = 0
+    line: TextLine
+    address: Ref
+    text: Ref
+    x: Ref
+    y: Ref
+    buttons: Vec<PluginDeskButton>
+    note: TextLine
+    hint: TextLine
+}
+
+priv fn build_browser_desk_pane(root: Ref, picks: Ref) -> BrowserDeskPane needs { OutputKit } {
+    let b: Vec<PluginDeskButton> = []
+    let inputs = picker<u64>(root, "Browser page", "Browser page to control. / Página que se controla.", 16.0, 68.0, 420.0)
+    plugin_desk_button(mut b, root, picks, BW_REFRESH, 530.0, 67.0, 134.0)
+    let line = text_line(root, 20.0, 100.0, 640.0, true)
+    let address = input_field(root, "Web address", "Address to open or save. / Dirección para abrir o guardar.", 20.0, 132.0, 640.0)
+    plugin_desk_button(mut b, root, picks, BW_OPEN, 15.0, 160.0, 160.0)
+    plugin_desk_button(mut b, root, picks, BW_SAVE, 173.0, 160.0, 200.0)
+    for row in [(BW_RELOAD, 15.0f64), (BW_BACK, 175.0), (BW_FORWARD, 335.0), (BW_HOME, 495.0)] { plugin_desk_button(mut b, root, picks, row.0, row.1, 194.0, 164.0) }
+    for row in [(BW_ZOOM_OUT, 15.0f64), (BW_ZOOM_IN, 175.0)] { plugin_desk_button(mut b, root, picks, row.0, row.1, 228.0, 164.0) }
+    plugin_desk_button(mut b, root, picks, BW_MUTE, 335.0, 228.0, 240.0)
+    let x = input_field(root, "X", "Pixels from the left. / Píxeles desde la izquierda.", 20.0, 280.0, 70.0)
+    let y = input_field(root, "Y", "Pixels from the top. / Píxeles desde arriba.", 98.0, 280.0, 70.0)
+    plugin_desk_button(mut b, root, picks, BW_CLICK, 175.0, 277.0, 164.0)
+    for row in [(BW_UP, 15.0f64), (BW_DOWN, 175.0), (BW_TOP, 335.0), (BW_BOTTOM, 495.0)] { plugin_desk_button(mut b, root, picks, row.0, row.1, 311.0, 164.0) }
+    let text = input_field(root, "Text for the page", "Cleared once sent. / Se borra al enviarse.", 20.0, 364.0, 460.0)
+    plugin_desk_button(mut b, root, picks, BW_TYPE, 495.0, 361.0, 164.0)
+    for row in [(BW_ENTER, 15.0f64), (BW_TAB, 175.0), (BW_ESCAPE, 335.0)] { plugin_desk_button(mut b, root, picks, row.0, row.1, 395.0, 164.0) }
+    BrowserDeskPane { inputs, line, address, text, x, y, buttons: move b, note: text_line(root, 20.0, 440.0, 640.0), hint: text_line(root, 20.0, 598.0, 640.0) }
+}
+
+/// Follows the window's language. The next paint rewrites every text.
+priv fn browser_desk_language(mut p: BrowserDeskPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+priv fn browser_desk_collect(p: BrowserDeskPane, mut s: freemix.ui.BrowserDeskState) needs { OutputKit } {
+    // A new choice drops text typed for the old page, so it comes last.
+    s.address = exact_text(p.address)
+    s.text = exact_text(p.text)
+    s.x = exact_text(p.x)
+    s.y = exact_text(p.y)
+    if selected(p.inputs) is .Some(input) && input != p.inputs_shown { freemix.ui.browser_desk_choose(mut s, input) }
+}
+
+priv fn paint_browser_desk(mut p: BrowserDeskPane, m: BrowserMount, names: Vec<(u64, str)>) needs { OutputKit } {
+    let rows: Vec<(u64, str)> = []
+    if m.data.status is .Some(status) {
+        for page in status.pages {
+            let title: str = "${page.input.value}"
+            for name in names { if name.0 == page.input.value { title = "${page.input.value}   ${name.1}" } }
+            rows.push((page.input.value, title))
+        }
+    }
+    let some = !rows.is_empty()
+    fill_picker(mut p.inputs, rows)
+    pick_value(p.inputs, m.state.input)
+    p.inputs_shown = selected(p.inputs) ?? 0
+    OutputKit.enable(p.inputs.view, some)
+    tool_line(mut p.line, freemix.ui.browser_desk_line(m.state, m.data).pick(p.lang))
+    put_field(p.text, m.state.text)
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        let on = if browser_desk_act(tag) is .Some(act) { freemix.ui.browser_desk_off(m.state, m.data, act).en.is_empty() } else { true }
+        OutputKit.enable(p.buttons[i].view, on)
+        let (title, help) = browser_desk_words(tag)
+        let said = "${title.pick(p.lang)}. ${help.pick(p.lang)}"
+        if p.buttons[i].said == said { continue }
+        p.buttons[i].said = said.clone()
+        OutputKit.title(p.buttons[i].view, words(title.pick(p.lang)))
+        OutputKit.tip(p.buttons[i].view, words(help.pick(p.lang)))
+        OutputKit.speak(p.buttons[i].view, words(said))
+    }
+    tool_line(mut p.note, m.state.note.pick(p.lang))
+    tool_line(mut p.hint, freemix.ui.guide_text("Everything here is live and changes nothing in the project, except Save.", "Todo aquí es en vivo y no cambia el proyecto, salvo Guardar.").pick(p.lang))
+}
+
+priv fn browser_desk_turn(mut p: BrowserDeskPane, mut m: BrowserMount, shown: bool, names: Vec<(u64, str)>, now_ms: u64,
+    jobs: std.sync.Channel<BrowserLinkJob>, frames: std.sync.Channel<BrowserLinkFrame>) needs { OutputKit } {
+    if shown { browser_desk_collect(p, mut m.state) }
+    browser_mount_pull(mut m, shown, now_ms, jobs, frames)
+    if shown { paint_browser_desk(mut p, m, names) }
+}
+
+priv fn browser_desk_pressed(mut p: BrowserDeskPane, mut m: BrowserMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<BrowserLinkJob>) needs { OutputKit } {
+    browser_desk_collect(p, mut m.state)
+    freemix.ui.browser_desk_sync(mut m.state, m.data, now_ms)
+    browser_mount_press(mut m, tag, now_ms, jobs)
+    // What was sent must not be collected again.
+    put_field(p.text, m.state.text)
+}
+
+priv fn guide_bind_browser(mut g: GuideDesk, l: GuideLists, p: BrowserDeskPane) needs { OutputKit } {
+    let page: Option<WindowPage> = .Some(.Browser)
+    guide_pair(mut g, l, page, GUIDE_BROWSER_FIELDS, [p.inputs.view, p.address, p.text, p.x, p.y])
+    for row in p.buttons { guide_bind(mut g, l, page, [row.view]) }
+}

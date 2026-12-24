@@ -1,0 +1,86 @@
+namespace freemix.capture_node
+
+// Who gets a place at a sealed relay's door while others try to fill it.
+
+priv fn door_place(n: u64) -> RelayPlace { RelayPlace { six: false, net: n } }
+
+/// A first flight that passes: a ClientHello naming our protocol.
+priv fn door_hello() -> Vec<u8> {
+    let out: Vec<u8> = [22u8, 3, 1, 0, 100, 1, 0, 0, 96]
+    for _ in 0..40 { out.push(7u8) }
+    out.push_str(RELAY_TLS_PROTOCOL)
+    while out.len() < 105 { out.push(0u8) }
+    out
+}
+
+priv fn door_speaks(mut d: RelayDoor, id: u64) {
+    if d.find(id) is .Some(i) { d.callers[i].first.push_bytes(door_hello().view_of()) }
+}
+
+test "relay seal: idle connections from one address never cost another its place" {
+    let d = RelayDoor {}
+    let closed: u64 = 0
+    assert d.arrive(1_000, door_place(9), 0).is_none()
+    for i in 0..100u64 { if d.arrive(i, door_place(1), i).is_some() { closed += 1 } }
+    assert closed == 92 && d.callers.len() == 9 && d.find(1_000).is_some()
+    // From many addresses, the one with the most loses first.
+    for i in 200..238u64 { let _ = d.arrive(i, door_place(i), 200) }
+    assert d.silent(.None) == RELAY_MAX_SILENT && d.find(1_000).is_some()
+    assert d.silent(.Some(door_place(1))) == 1
+    // What says nothing useful is gone after a second.
+    assert d.overdue(900_000_000).is_none() && d.overdue(1_100_000_000).is_some()
+}
+
+test "relay seal: handshakes are few for each address, and known addresses have their own" {
+    let d = RelayDoor {}
+    let now: u64 = 10_000_000_000
+    d.known = [door_place(77)]
+    // Four addresses take everything that unknown ones can get.
+    let started: u64 = 0
+    for i in 0..12u64 {
+        let _ = d.arrive(i, door_place(i % 4), now)
+        door_speaks(mut d, i)
+        if d.start(i, now) { started += 1 }
+    }
+    assert started == RELAY_STRANGE_SHAKING
+    let _ = d.arrive(50, door_place(5), now)
+    door_speaks(mut d, 50)
+    assert !d.start(50, now)
+    // A paired node that comes back from its address still gets in.
+    let _ = d.arrive(60, door_place(77), now)
+    door_speaks(mut d, 60)
+    assert d.start(60, now)
+    d.proved(60)
+    assert d.find(60).is_none() && d.known == [door_place(77)]
+    // A stalled handshake ends three seconds after it connected.
+    assert d.overdue(now + 2_900_000_000).is_none()
+    while d.overdue(now + 3_000_000_000) is .Some(id) { d.leave(id) }
+    assert d.callers.is_empty()
+    // Ending at once and coming again does not buy more than twenty a second.
+    let many: u64 = 0
+    for i in 0..1_000u64 {
+        let at = now + 5_000_000_000 + i * 1_000_000
+        let _ = d.arrive(1_000 + i, door_place(i % 50), at)
+        door_speaks(mut d, 1_000 + i)
+        if d.start(1_000 + i, at) { many += 1 }
+        d.leave(1_000 + i)
+    }
+    assert many >= 20 && many <= 26
+}
+
+test "relay seal: what is not a node's first flight is turned away before any cryptography" {
+    let hello = door_hello()
+    for i in 0..=hello.len() { assert !relay_first_wrong(hello[0..i]) && relay_first_whole(hello[0..i]) == (i == hello.len()) }
+    for (at, to) in [(0u64, 23u8), (1, 2), (3, 64), (4, 20), (5, 2), (6, 1), (8, 95), (50, 0)] {
+        let bad = hello.clone()
+        bad[at] = to
+        assert relay_first_wrong(bad.view_of())
+    }
+    assert relay_first_wrong(b"FMRL") && relay_first_wrong(b"GET / HTTP/1.1\r\n\r\n")
+    // One subscriber's network counts once, and a mapped address as itself.
+    let six = std.sys.IpAddr.V6(std.sys.Ipv6Addr { hi: 0x2001_0db8_0001_0002, lo: 5 })
+    let near = std.sys.IpAddr.V6(std.sys.Ipv6Addr { hi: 0x2001_0db8_0001_0002, lo: 900 })
+    assert relay_place_of(.Some(six)) == relay_place_of(.Some(near))
+    let mapped = std.sys.IpAddr.V6(std.sys.Ipv6Addr { hi: 0, lo: 0xffff_c0a8_0001 })
+    assert relay_place_of(.Some(mapped)) == RelayPlace { six: false, net: 0xc0a8_0001 } && relay_place_of(.None) != relay_place_of(.Some(mapped))
+}

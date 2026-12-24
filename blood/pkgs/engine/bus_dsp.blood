@@ -1,0 +1,59 @@
+namespace freemix.engine
+
+// The processing racks of the mixer's own buses: Master and the aux buses A to
+// G (AU-005). The show holds them, the mixer plays them from there, and the
+// project saves them. Unlike a strip, a bus has no live switches of its own.
+
+/// Master, then A to G.
+pub const BUS_DSP_COUNT: u64 = 8
+
+@derive(Eq, Show)
+pub struct BusDspEdit {
+    /// 0 for Master, 1 through 7 for an aux bus.
+    pub bus: u8
+    pub change: StripDspChange
+}
+
+pub fn default_bus_dsp() -> Vec<freemix.model.StripDsp> {
+    let out: Vec<freemix.model.StripDsp> = []
+    for _ in 0..BUS_DSP_COUNT { out.push(freemix.model.StripDsp {}) }
+    move out
+}
+
+pub fn loaded_bus_dsp(project: freemix.model.Project) -> Vec<freemix.model.StripDsp> {
+    let out = default_bus_dsp()
+    out[0] = project.master_audio_dsp.clone()
+    for i in 0..std.num.min(project.aux_buses.buses.len(), BUS_DSP_COUNT - 1) { out[i + 1] = project.aux_buses.buses[i].dsp.clone() }
+    move out
+}
+
+/// The rack a bus plays with. `None` for a bus there is not.
+pub fn ShowState.bus_rack(show: ShowState, bus: u8) -> Option<freemix.model.StripDsp> { show.bus_dsp.get_cloned(bus.to_u64()) }
+
+/// Checks an edit and changes nothing. Only the project's padlock holds it.
+pub fn check_bus_dsp(show: ShowState, edit: BusDspEdit) -> Result<StripDspOutcome, freemix.command.Rejection> {
+    if show.project_locked { return .Err(reject_project_locked()) }
+    let .Some(old) = show.bus_rack(edit.bus) else {
+        return .Err(reject_invalid("bus", "unknown_bus", "choose Master or an aux bus, 1 through 7"))
+    }
+    if !dsp_plays(edit.change) { return .Err(reject_invalid("dsp", "out_of_range", "a processing value is out of range")) }
+    let next = changed_dsp(old, edit.change)
+    if (try next.validate()).is_err() {
+        return .Err(reject_conflict("dsp", "saved_dsp_unsupported", "another stage has a value that cannot be saved; replace the whole rack"))
+    }
+    .Ok(StripDspOutcome { changed: next != old, dsp: move next })
+}
+
+/// Without a change there is no event and nothing to undo.
+priv fn apply_bus_dsp(mut show: ShowState, edit: BusDspEdit, mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
+    let outcome = check_bus_dsp(show, edit)?
+    if !outcome.changed { return .Ok(()) }
+    show.bus_dsp[edit.bus.to_u64()] = outcome.dsp.clone()
+    events.push(.BusDspChanged { bus: edit.bus })
+    .Ok(())
+}
+
+/// The edit that takes `edit` back, from the show before it.
+priv fn bus_dsp_inverse(show: ShowState, edit: BusDspEdit) -> Option<BusDspEdit> {
+    .Some(BusDspEdit { bus: edit.bus, change: dsp_change_back(show.bus_rack(edit.bus)?, edit.change)? })
+}

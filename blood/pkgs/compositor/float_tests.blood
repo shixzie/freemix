@@ -262,3 +262,35 @@ test "float pipeline: light wrap follows the reference and spares solid interior
     let solid = FloatPicture.solid(4, 4, [0.2, 0.3, 0.4, 1.0])
     assert float_light_wrap(solid, FloatPicture.solid(4, 4, [9.0, 9.0, 9.0, 1.0]), 1.0, 2)? == solid
 }
+
+test "deep pipeline: an unscaled light layer blends to the same bits as the sampled one, wherever it is cut" {
+    let t = FcDice { state: 21 }
+    let data: Vec<f32> = []
+    for _ in 0..12u64 * 9 {
+        let a = t.uint_span(0, 4).to_f32() / 4.0
+        for _ in 0..3u64 { data.push(t.uint_span(0, 4000).to_f32() / 1000.0 * a) }
+        data.push(a)
+    }
+    let source = FloatPicture { width: 12, height: 9, data: move data }
+    let back: [f32; 4] = [0.3, 2.0, 0.1, 1.0]
+    for mode in [BlendMode.Normal, BlendMode.Add, BlendMode.Multiply, BlendMode.Screen] {
+        for _ in 0..12 {
+            let crop = CropRect.new(t.uint_span(0, 4), t.uint_span(0, 3), t.uint_span(1, 8), t.uint_span(1, 6))
+            let layer = fc_layer(t.uint_span(0, 14).to_i64() - 7, t.uint_span(0, 12).to_i64() - 6, crop.width, crop.height)
+            layer.crop = .Some(crop)
+            layer.blend_mode = mode
+            // A mask over everything hides nothing, but takes the general path.
+            let sampled = layer
+            sampled.mask = .Some(RectMask.new(0, 0, crop.width, crop.height))
+            assert float_unscaled(layer, crop) && !float_unscaled(sampled, crop)
+            let whole = FloatPicture.solid(10, 8, back)
+            let want = whole.clone()
+            paint_float_layer(mut whole.data, 10, 8, 0, layer, source, 0.7)?
+            paint_float_layer(mut want.data, 10, 8, 0, sampled, source, 0.7)?
+            assert whole.data == want.data
+            let band = FloatPicture.solid(10, 3, back)
+            paint_float_layer(mut band.data, 10, 8, 4, layer, source, 0.7)?
+            assert band.data == whole.data[4 * 40..7 * 40].to_vec()
+        }
+    }
+}

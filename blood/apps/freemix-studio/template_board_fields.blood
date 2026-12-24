@@ -16,6 +16,7 @@ priv enum TplSlot {
     Exposed, Kind, Value, Parent
     Backdrop, Font, FontFamily, FontWeight, FontAsset
     Number, Preset, Logo
+    MaskPart, MaskForm, MaskX, MaskY, MaskWidth, MaskHeight, MaskRadius, MaskPath, MaskSpace, MaskRule, MaskFrom, MaskInvert, MaskFeather, MaskFixed
 }
 
 priv const TPL_WEIGHTS: [freemix.protocol.WireDesignWeight; 5] = [.Light, .Regular, .Medium, .Bold, .Black]
@@ -31,11 +32,12 @@ priv fn tpl_slots(s: TplState) -> Vec<TplSlot> {
         .New(_) => [.Number, .Name, .Preset, .Width, .Height, .Logo],
         .Sheet(_) => [.Name, .Width, .Height, .Backdrop, .Font, .FontFamily, .FontWeight, .FontAsset],
         .Field(_) => [.Name, .Exposed, .Kind, .Value],
-        .Group(_) => [.Name, .X, .Y, .Width, .Height, .Opacity, .Visible, .Parent],
+        .Group(_) => if s.tab == .Mask { tpl_mask_slots(mine, 0) } else { [.Name, .X, .Y, .Width, .Height, .Opacity, .Visible, .Parent] },
         .Element(e) => match tpl_tab(s, e) {
             .Place => [.Name, .X, .Y, .Width, .Height, .Layer, .Opacity, .Visible],
+            .Mask => tpl_mask_slots(mine, s.mask),
             .Letters => [.Family, .Weight, .Size, .Ink, .Spacing, .LineHeight, .Across, .Down, .FitMin, .Stretch, .MaxLines, .Ellipsis],
-            .Look => if e.kind is .Image { .. } { [.Holder, .Fit] } else if e.kind is .Shape { .. } { [.Form, .Fill, .Stroke, .StrokeWidth, .Radius, .ColorField] } else {
+            .Look => if e.kind is .Image { .. } { [.Holder, .Fit] } else if e.kind is .Shape { .. } { [.Form, .Fill, .Stroke, .StrokeWidth, .Radius, .ColorField] } else if e.kind is .Drawing { .. } { [.ColorField] } else {
                 [.Ink, .Backing, .EdgeInk, .EdgeWidth, .ShadeInk, .ShadeX, .ShadeY, .ColorField]
             },
             .Content => match e.kind {
@@ -45,6 +47,7 @@ priv fn tpl_slots(s: TplState) -> Vec<TplSlot> {
                 .Shape { .. } => [.Form, .Fill, .Stroke, .StrokeWidth, .Radius],
                 .Clock { .. } => [.ClockName, .ClockDown, .ClockStart, .ClockAt, .ClockFormat],
                 .Ticker { .. } => [.Source, .Toward, .Speed, .Gap, .TickerAt],
+                .Drawing { .. } => [.ColorField],
             },
         },
     }
@@ -52,13 +55,13 @@ priv fn tpl_slots(s: TplState) -> Vec<TplSlot> {
 
 /// The open tab, or the first for an element that does not have it.
 priv fn tpl_tab(s: TplState, e: freemix.protocol.WireDesignElement) -> TplTab {
-    if s.tab == .Letters && e.kind is .Image { .. } | .Shape { .. } { .Place } else { s.tab }
+    if s.tab == .Letters && e.kind is .Image { .. } | .Shape { .. } | .Drawing { .. } { .Place } else { s.tab }
 }
 
 /// Whether a button turns this setting. The others are typed.
 priv fn tpl_turns(slot: TplSlot) -> bool {
     slot is .Visible | .Weight | .Across | .Down | .ColorField | .Source | .Part | .PartWeight | .Fit | .Form | .ClockDown | .ClockFormat | .Toward |
-        .Exposed | .Kind | .Parent | .Font | .FontWeight | .Preset
+        .Exposed | .Kind | .Parent | .Font | .FontWeight | .Preset | .MaskPart | .MaskForm | .MaskRule | .MaskFrom | .MaskInvert | .MaskFixed
 }
 
 // ---- Text of values -------------------------------------------------------
@@ -132,6 +135,7 @@ priv fn tpl_field_name(s: TplState, id: u64) -> str {
 /// from the show are returned as they are and `tpl_own_words` is false.
 priv fn tpl_slot_text(s: TplState, slot: TplSlot) -> str {
     let .Some(mine) = s.mine else { return "" }
+    if tpl_masking(slot) { return tpl_mask_text(s, mine, slot) }
     match mine {
         .New(n) => match slot {
             .Number => "${n.input}", .Name => n.name.clone(), .Preset => tpl_preset_text(n.preset), .Width => "${n.width}", .Height => "${n.height}",
@@ -172,6 +176,7 @@ priv fn tpl_own_words(s: TplState, slot: TplSlot) -> bool {
         .Source => s.mine is .Some(.Element(e)) && e.kind is .Text { field: .None, .. },
         .ColorField => s.mine is .Some(.Element(e)) && e.color_field.is_none(),
         .Parent => s.mine is .Some(.Group(g)) && g.group.parent.is_none(),
+        .MaskFrom => false,
         _ => true,
     }
 }
@@ -219,6 +224,7 @@ priv fn tpl_kind_slot_text(s: TplState, kind: freemix.protocol.WireDesignKind, s
             .Source => tpl_field_name(s, field), .Toward => if right { "To the right / A la derecha" } else { "To the left / A la izquierda" }, .Speed => "${speed}",
             .Gap => "${gap}", .TickerAt => designer_decimal(at_ms.to_i64(), 3), _ => "",
         },
+        .Drawing { .. } => "",
     }
 }
 
@@ -249,7 +255,7 @@ priv fn tpl_type(mut s: TplState, slot: TplSlot, text: str) -> bool {
         return false
     }
     // A line break stands for a text too long to read.
-    let next: Option<TplRecord> = if text == "\n" { Option.None } else { tpl_typed(mine, slot, text, s.part, s.font) }
+    let next: Option<TplRecord> = if text == "\n" { Option.None } else { tpl_typed(mine, slot, text, if tpl_masking(slot) { tpl_mask_at(s) } else { s.part }, s.font) }
     s.bad.retain { row => row != slot }
     let .Some(record) = next else {
         s.bad.push(slot)
@@ -261,6 +267,7 @@ priv fn tpl_type(mut s: TplState, slot: TplSlot, text: str) -> bool {
 
 /// The record with a typed value, or `None` if that is none or out of range.
 priv fn tpl_typed(record: TplRecord, slot: TplSlot, text: str, part: u64, font: u64) -> Option<TplRecord> {
+    if tpl_masking(slot) { return tpl_typed_mask(record, slot, text, part) }
     match record {
         .Element(e) => if tpl_typed_element(e, slot, text, part) is .Some(next) { .Some(.Element(next.clone())) } else { .None },
         .Field(f) => {
@@ -444,6 +451,7 @@ priv fn tpl_typed_kind(e: freemix.protocol.WireDesignElement, slot: TplSlot, tex
             .TickerAt => .Some(.Ticker { field, right, speed, gap, at_ms: tpl_time(text)? }),
             _ => .None,
         },
+        .Drawing { .. } => .None,
     }
 }
 
@@ -511,6 +519,8 @@ priv fn tpl_some_id(id: u64) -> Option<u64> { if id == 0 { .None } else { .Some(
 priv fn tpl_turned(s: TplState, slot: TplSlot) -> Option<TplRecord> {
     let .Some(mine) = s.mine.clone() else { return .None }
     if !tpl_turns(slot) || !tpl_slot_open(s, slot) { return .None }
+    if slot == .MaskPart { return if tpl_masks(mine).is_empty() { .None } else { .Some(mine) } }
+    if tpl_masking(slot) { return tpl_turned_mask(s, mine, slot) }
     let next: TplRecord = match mine {
         .New(n) => {
             let out = n.clone()
@@ -609,6 +619,7 @@ priv fn tpl_turned_element(s: TplState, e: freemix.protocol.WireDesignElement, s
             } else {
                 out.kind = .Ticker { field, right: !right, speed, gap, at_ms }
             }
+            .Drawing { .. } => {}
         }
     }
     .Some(out)
@@ -616,7 +627,7 @@ priv fn tpl_turned_element(s: TplState, e: freemix.protocol.WireDesignElement, s
 
 priv fn tpl_turn(mut s: TplState, slot: TplSlot) {
     let .Some(next) = tpl_turned(s, slot) else { return }
-    if slot is .Part | .Font {
+    if slot is .Part | .Font | .MaskPart {
         if !s.bad.is_empty() {
             s.note = tpl_slot_help(s.bad[0])
             return
@@ -624,9 +635,12 @@ priv fn tpl_turn(mut s: TplState, slot: TplSlot) {
         // One past the last is a new one.
         if slot == .Font && next is .Sheet(o) { s.font = if s.font < o.fonts.len() { s.font + 1 } else { 0 } }
         if slot == .Part && next is .Element(e) && e.kind is .Text { runs, .. } { s.part = if s.part < runs.len() { s.part + 1 } else { 0 } }
+        if slot == .MaskPart { s.mask = if s.mask < std.num.min(tpl_masks(next).len(), freemix.protocol.MAX_DESIGN_MASKS - 1) { s.mask + 1 } else { 0 } }
         s.fill += 1
         return
     }
+    // A number or an outline that is wrong goes with the shape it was for.
+    if slot == .MaskForm { s.bad.retain { row => !tpl_masking(row) } }
     // The old text of a default means nothing to the new kind.
     if slot == .Kind { s.bad.retain { row => row != .Value } }
     s.mine = .Some(move next)
@@ -638,6 +652,8 @@ priv fn tpl_turn(mut s: TplState, slot: TplSlot) {
 /// What still keeps the draft from being sent, though every setting is right
 /// by itself, or "".
 priv fn tpl_problem(record: TplRecord) -> str {
+    let masked = tpl_mask_problem(record)
+    if !masked.is_empty() { return masked }
     match record {
         .New(n) => {
             if n.name.is_empty() { return "Type a name for the new title. / Escribe un nombre para el título nuevo." }

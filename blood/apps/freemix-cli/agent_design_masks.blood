@@ -1,0 +1,110 @@
+namespace freemix_cli_main
+
+// Masks of title designs as agents read and write them.
+
+/// `kind` says which of the optional members apply.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct AdMask {
+    kind: str
+    x: Option<i32> = .None
+    y: Option<i32> = .None
+    width: Option<u32> = .None
+    height: Option<u32> = .None
+    radius: Option<u32> = .None
+    d: Option<str> = .None
+    path_width: Option<u32> = .None
+    path_height: Option<u32> = .None
+    even_odd: Option<bool> = .None
+    element: Option<str> = .None
+    invert: bool = false
+    feather: u32 = 0
+    fixed: bool = false
+}
+
+priv const AD_MASK: str = "{kind: rectangle, x, y, width, height, radius}, {kind: ellipse, x, y, width, height}, {kind: path, x, y, width, height, d: SVG path data, pathWidth, pathHeight, evenOdd} or {kind: element, element: ID whose opacity masks, even while hidden}, each with invert?, feather? 0-256 pixels and fixed? to keep a shape still while its element moves."
+
+priv fn ad_mask(mask: freemix.protocol.WireDesignMask) -> AdMask {
+    let out = AdMask { kind: "element", invert: mask.invert, feather: mask.feather, fixed: mask.fixed }
+    let box: Option<(i32, i32, u32, u32)> = .None
+    match mask.source {
+        .Element { id } => out.element = .Some("${id}"),
+        .Rectangle { x, y, width, height, radius } => {
+            out.kind = "rectangle"
+            box = .Some((x, y, width, height))
+            out.radius = .Some(radius)
+        },
+        .Ellipse { x, y, width, height } => {
+            out.kind = "ellipse"
+            box = .Some((x, y, width, height))
+        },
+        .Path { x, y, width, height, d, path_width, path_height, even_odd } => {
+            out.kind = "path"
+            box = .Some((x, y, width, height))
+            out.d = .Some(d.clone())
+            out.path_width = .Some(path_width)
+            out.path_height = .Some(path_height)
+            out.even_odd = .Some(even_odd)
+        },
+    }
+    if box is .Some(b) {
+        out.x = .Some(b.0)
+        out.y = .Some(b.1)
+        out.width = .Some(b.2)
+        out.height = .Some(b.3)
+    }
+    out
+}
+
+/// The members a mask has beside `kind`, in the order they are declared.
+priv fn ad_mask_members(m: AdMask) -> Vec<str> {
+    let out: Vec<str> = []
+    if m.x.is_some() { out.push("x") }
+    if m.y.is_some() { out.push("y") }
+    if m.width.is_some() { out.push("width") }
+    if m.height.is_some() { out.push("height") }
+    if m.radius.is_some() { out.push("radius") }
+    if m.d.is_some() { out.push("d") }
+    if m.path_width.is_some() { out.push("pathWidth") }
+    if m.path_height.is_some() { out.push("pathHeight") }
+    if m.even_odd.is_some() { out.push("evenOdd") }
+    if m.element.is_some() { out.push("element") }
+    out
+}
+
+/// The defaults below are never used: the members were just counted.
+priv fn ad_wire_mask(m: AdMask, name: str) -> freemix.protocol.WireDesignMask fails { AgentError } {
+    let needs: Vec<str> = match m.kind {
+        "rectangle" => ["x", "y", "width", "height", "radius"],
+        "ellipse" => ["x", "y", "width", "height"],
+        "path" => ["x", "y", "width", "height", "d", "pathWidth", "pathHeight", "evenOdd"],
+        "element" => ["element"],
+        _ => fail agent_bad(name),
+    }
+    if ad_mask_members(m) != needs { fail agent_bad(name) }
+    let x = m.x ?? 0
+    let y = m.y ?? 0
+    let width = m.width ?? 0
+    let height = m.height ?? 0
+    let source: freemix.protocol.WireDesignMaskSource = match m.kind {
+        "rectangle" => .Rectangle { x, y, width, height, radius: m.radius ?? 0 },
+        "ellipse" => .Ellipse { x, y, width, height },
+        "path" => .Path { x, y, width, height, d: m.d.clone() ?? "", path_width: m.path_width ?? 0, path_height: m.path_height ?? 0,
+            even_odd: m.even_odd ?? false },
+        _ => .Element { id: gx_nested_id(m.element ?? "", name)? },
+    }
+    freemix.protocol.WireDesignMask { source, invert: m.invert, feather: m.feather, fixed: m.fixed }
+}
+
+priv fn ad_masks(masks: [freemix.protocol.WireDesignMask]) -> Option<Vec<AdMask>> {
+    if masks.len() == 0 { return .None }
+    let out: Vec<AdMask> = []
+    for mask in masks { out.push(ad_mask(mask)) }
+    .Some(move out)
+}
+
+priv fn ad_wire_masks(masks: Option<Vec<AdMask>>) -> Vec<freemix.protocol.WireDesignMask> fails { AgentError } {
+    let out: Vec<freemix.protocol.WireDesignMask> = []
+    if masks is .Some(list) { for mask in list { out.push(ad_wire_mask(mask, "definition")?) } }
+    out
+}

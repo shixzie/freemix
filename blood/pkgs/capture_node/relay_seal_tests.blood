@@ -1,0 +1,663 @@
+namespace freemix.capture_node
+
+// The seal over byte buffers, then over real sockets with both ends in one
+// loop. Keys and lists are real files in a private temporary folder.
+
+priv bundle SealDisk = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live }
+
+priv fn seal_key(n: u8) -> RelayIdentity { RelayIdentity.from_seed([n; 32]) }
+
+/// A new private folder's name. It is not made yet.
+priv fn seal_home() -> str needs { std.sys.Env, std.sys.Random } fails { std.os.Errno } {
+    "${std.sys.temp_dir()}/freemix-relay-${relay_hex(std.sys.Random.bytes(8)?.view_of(), 0)}"
+}
+
+priv fn seal_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn seal_studio(dir: str) -> RelayStudioConfig { RelayStudioConfig { dir: .Some(dir.clone()) } }
+
+priv fn seal_pair_node(dir: str, id: str, code: RelayCode) needs { std.sys.Fs } fails { RelayStoreError } {
+    relay_approve(dir, RelayPaired { id: id.clone(), code, sources: [.Screen] }, false)?
+}
+
+// ---------------------------------------------------------------- buffers
+
+/// Hands over everything one end has sealed and returns it.
+priv fn seal_carry(mut from: RelayWire, mut to: RelayWire) -> Vec<u8> {
+    let bytes = from.tx.view_range(from.sent, from.tx.len()).to_vec()
+    from.tx.clear()
+    from.sent = 0
+    to.rx.push_bytes(bytes.view_of())
+    bytes
+}
+
+priv struct SealTalk { node: Option<RelayLinkError>, studio: Option<RelayLinkError>, said: Vec<u8> }
+
+/// Runs both ends until they are sealed or one fails. Provide the studio's
+/// `RelaySeal` around it.
+priv fn seal_talk(mut node: RelayWire, mut studio: RelayWire, key: u8, trusts: RelayCode) -> SealTalk
+    needs { RelaySeal, std.sys.Random } {
+    let out = SealTalk { node: .None, studio: .None, said: [] }
+    for _ in 0..8 {
+        if out.node.is_none() {
+            let turned = provide { RelaySeal.Node(seal_key(key), trusts) } { try relay_wire_turn(mut node) }
+            if turned is .Err(e) { out.node = .Some(e) }
+        }
+        out.said.push_bytes(seal_carry(mut node, mut studio).view_of())
+        if out.studio.is_none() { if (try relay_wire_turn(mut studio)) is .Err(e) { out.studio = .Some(e) } }
+        out.said.push_bytes(seal_carry(mut studio, mut node).view_of())
+    }
+    out
+}
+
+priv fn seal_dialed(key: u8, trusts: RelayCode) -> RelayWire needs { std.sys.Random, std.sys.Clock } fails { RelayLinkError } {
+    provide { RelaySeal.Node(seal_key(key), trusts) } { relay_seal_dialed(1, 0)? }
+}
+
+priv fn seal_holds(all: [u8], part: [u8]) -> bool {
+    if part.len > all.len { return false }
+    for i in 0..all.len - part.len + 1 { if std.bytes.eq(all[i..i + part.len], part) { return true } }
+    false
+}
+
+test "relay seal: a paired node and its studio prove their keys and share one encrypted channel" {
+    provide { SealDisk } {
+        let dir = seal_home()?
+        let own = relay_identity(dir)?
+        let code = own.code()
+        own.wipe()
+        seal_pair_node(dir, "edit", seal_key(7).code())?
+        provide { RelaySeal.Studio(seal_studio(dir)) } {
+            let node = seal_dialed(7, code)?
+            let studio = relay_seal_accepted(2, 0) catch { e => { relay_wire_end(move node); fail e } }
+            let talk = seal_talk(mut node, mut studio, 7, code)
+            assert talk.node.is_none() && talk.studio.is_none()
+            assert node.step == .Sealed && studio.step == .Sealed && studio.peer == seal_key(7).code()
+            // The node's key travels only inside the channel.
+            let key: [u8; 32] = seal_key(7).code().key()
+            assert !seal_holds(talk.said.view_of(), key[0..32])
+
+            let words: Vec<u8> = []
+            for i in 0..40_000 { words.push((i * 31 % 251).to_u8()) }
+            let took = try relay_wire_put(mut node, words.view_of())
+            assert took is .Ok(n) && n == 40_000
+            let sealed = seal_carry(mut node, mut studio)
+            // Three records of at most 16 KiB, each with 22 bytes around it.
+            assert sealed.len() == 40_066 && !seal_holds(sealed.view_of(), words[0..64])
+            let heard = std.bytes.Bytes.new()
+            let opened = try relay_wire_open(mut studio, mut heard, 1_048_576)
+            assert opened.is_ok() && std.bytes.eq(heard.view_of(), words.view_of())
+            relay_wire_end(move node)
+            relay_wire_end(move studio)
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "relay seal: unknown and revoked nodes and a studio with another key are refused before any media" {
+    provide { SealDisk } {
+        let dir = seal_home()?
+        let own = relay_identity(dir)?
+        let code = own.code()
+        own.wipe()
+        seal_pair_node(dir, "old", seal_key(8).code())?
+        relay_revoke(dir, "old")?
+        provide { RelaySeal.Studio(seal_studio(dir)) } {
+            for (key, why) in [(7u8, RelayLinkError.Waiting), (8u8, RelayLinkError.Revoked)] {
+                let node = seal_dialed(key, code)?
+                let studio = relay_seal_accepted(2, 0) catch { e => { relay_wire_end(move node); fail e } }
+                let talk = seal_talk(mut node, mut studio, key, code)
+                // Both learn the same reason, and neither can send.
+                assert talk.node == .Some(why) && talk.studio == .Some(why)
+                assert (try relay_wire_put(mut node, b"media")).is_err() && (try relay_wire_put(mut studio, b"media")).is_err()
+                relay_wire_end(move node)
+                relay_wire_end(move studio)
+            }
+            // This node was given another studio's code. It never shows who it is.
+            let node = seal_dialed(7, seal_key(9).code())?
+            let studio = relay_seal_accepted(2, 0) catch { e => { relay_wire_end(move node); fail e } }
+            let talk = seal_talk(mut node, mut studio, 7, seal_key(9).code())
+            assert talk.node == .Some(.Stranger) && talk.studio == .Some(.Broken) && studio.peer == code
+            relay_wire_end(move node)
+            relay_wire_end(move studio)
+            // The list is written at the next look at the files.
+            std.sys.Clock.sleep(std.time.millis(250))
+            let _ = RelaySeal.holds(seal_key(7).code())
+        }
+        // Only the unknown one is offered for approval.
+        let list = relay_waiting(dir)?
+        assert list.len() == 1 && list[0].code == seal_key(7).code()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "relay seal: a proof made for one studio or by another key is worthless" {
+    provide { SealDisk } {
+        let dir = seal_home()?
+        let own = relay_identity(dir)?
+        let code = own.code()
+        own.wipe()
+        seal_pair_node(dir, "edit", seal_key(7).code())?
+        provide { RelaySeal.Studio(seal_studio(dir)) } {
+            for forged in [0u8, 1u8, 2u8] {
+                let node = seal_dialed(7, code)?
+                let studio = relay_seal_accepted(2, 0) catch { e => { relay_wire_end(move node); fail e } }
+                // Up to the studio's question, then answer by hand.
+                provide { RelaySeal.Node(seal_key(7), code) } { let _ = try relay_wire_turn(mut node) }
+                let _ = seal_carry(mut node, mut studio)
+                let _ = try relay_wire_turn(mut studio)
+                let _ = seal_carry(mut studio, mut node)
+                let _ = try relay_wire_shake(mut node)
+                let _ = seal_carry(mut node, mut studio)
+                let _ = try relay_wire_turn(mut studio)
+                assert studio.step == .AwaitProof
+                let number = studio.number
+                if forged == 2 { number[0] ^= 1 }
+                let text = relay_proof_text(if forged == 0 { seal_key(9).code() } else { code }, number, seal_key(7).code())
+                let signer: [u8; 32] = if forged == 1 { [6; 32] } else { [7; 32] }
+                let signature: [u8; 64] = std.crypto.ed25519_sign_bytes(signer, text.view_of())
+                let key: [u8; 32] = seal_key(7).code().key()
+                let _ = try relay_wire_seal(mut node, key, signature)
+                let _ = seal_carry(mut node, mut studio)
+                assert (try relay_wire_turn(mut studio)) is .Err(.Stranger)
+                relay_wire_end(move node)
+                relay_wire_end(move studio)
+            }
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "relay seal: changed, repeated, swapped and cut records never yield a byte" {
+    provide { SealDisk } {
+        let dir = seal_home()?
+        let own = relay_identity(dir)?
+        let code = own.code()
+        own.wipe()
+        seal_pair_node(dir, "edit", seal_key(7).code())?
+        provide { RelaySeal.Studio(seal_studio(dir)) } {
+            for trick in 0..4 {
+                let node = seal_dialed(7, code)?
+                let studio = relay_seal_accepted(2, 0) catch { e => { relay_wire_end(move node); fail e } }
+                let _ = seal_talk(mut node, mut studio, 7, code)
+                let records: Vec<Vec<u8>> = []
+                for word in ["first", "second"] {
+                    let _ = try relay_wire_put(mut node, word)
+                    records.push(node.tx.view_of().to_vec())
+                    node.tx.clear()
+                    node.sent = 0
+                }
+                let heard = std.bytes.Bytes.new()
+                let good: str = ""
+                match trick {
+                    0 => { records[0][9] = records[0][9] ^ 1; studio.rx.push_bytes(records[0].view_of()) }
+                    1 => {
+                        studio.rx.push_bytes(records[0].view_of())
+                        studio.rx.push_bytes(records[0].view_of())
+                        good = "first"
+                    }
+                    2 => { studio.rx.push_bytes(records[1].view_of()); studio.rx.push_bytes(records[0].view_of()) }
+                    _ => studio.rx.push_bytes(records[0][0..records[0].len() - 1]),
+                }
+                let opened = try relay_wire_open(mut studio, mut heard, 65_536)
+                assert std.bytes.eq(heard.view_of(), good)
+                if trick < 3 {
+                    assert opened is .Err(.Broken)
+                    // The connection stays dead for good records too.
+                    studio.rx.clear()
+                    studio.rx.push_bytes(records[1].view_of())
+                    assert (try relay_wire_open(mut studio, mut heard, 65_536)) is .Err(.Broken)
+                } else { assert opened.is_ok() && !studio.done }
+                relay_wire_end(move node)
+                relay_wire_end(move studio)
+            }
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "relay seal: a peer that takes nothing holds one sealed piece and no more" {
+    provide { SealDisk } {
+        let dir = seal_home()?
+        let own = relay_identity(dir)?
+        let code = own.code()
+        own.wipe()
+        seal_pair_node(dir, "edit", seal_key(7).code())?
+        provide { RelaySeal.Studio(seal_studio(dir)) } {
+            let node = seal_dialed(7, code)?
+            let studio = relay_seal_accepted(2, 0) catch { e => { relay_wire_end(move node); fail e } }
+            let _ = seal_talk(mut node, mut studio, 7, code)
+            let picture = Vec.zeroed_u8(1_000_000)
+            let first = relay_wire_put(mut node, picture.view_of()) ?? 0
+            let held = node.tx.len()
+            assert first == RELAY_SEAL_BYTES && held <= tls.sealed_len(RELAY_SEAL_BYTES)
+            for _ in 0..1_000 { assert (try relay_wire_put(mut node, picture.view_of())) is .Ok(0) }
+            assert node.tx.len() == held && node.tx.cap() <= held * 2
+            relay_wire_end(move node)
+            relay_wire_end(move studio)
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+// ---------------------------------------------------------------- files
+
+test "relay seal: keys are made once, readable by their owner only and never reached through a link" {
+    provide { SealDisk } {
+        let dir = seal_home()?
+        let first = relay_identity(dir)?
+        let key = "${dir}/relay-key"
+        assert std.sys.Fs.lstat(dir)?.mode & 0o777 == 0o700 && std.sys.Fs.lstat(key)?.mode & 0o777 == 0o600
+        assert relay_identity(dir)?.code() == first.code()
+        let fresh = relay_identity(dir, true)?
+        assert fresh.code() != first.code() && relay_identity(dir)?.code() == fresh.code()
+        assert RelayCode.parse(fresh.code().text()) == .Some(fresh.code()) && RelayCode.parse("12") is .None
+
+        // Open to a group, too long, damaged, or a link: refused and kept.
+        let whole = std.sys.Fs.read(key)?
+        seal_mode(key, 0o640)?
+        assert (try relay_identity(dir)) is .Err(.Storage)
+        seal_mode(key, 0o600)?
+        std.sys.Fs.rename(key, "${dir}/elsewhere")?
+        std.sys.Fs.symlink("${dir}/elsewhere", key)?
+        assert (try relay_identity(dir)) is .Err(.Storage)
+        std.sys.Fs.remove(key)?
+        freemix.persistence.replace_private(key, whole[0..whole.len() - 2])?
+        assert (try relay_identity(dir)) is .Err(.Invalid)
+        // The folder itself may be neither a link nor open to others.
+        std.sys.Fs.symlink(dir, "${dir}-link")?
+        assert (try relay_identity("${dir}-link")) is .Err(.Storage)
+        seal_mode(dir, 0o755)?
+        assert (try relay_identity(dir)) is .Err(.Storage)
+        seal_mode(dir, 0o700)?
+        std.sys.Fs.remove("${dir}-link")?
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "relay seal: the list pairs each id and key once and forgets nothing revoked" {
+    provide { SealDisk } {
+        let dir = seal_home()?
+        let _ = relay_identity(dir)?
+        seal_pair_node(dir, "a", seal_key(1).code())?
+        assert (try seal_pair_node(dir, "a", seal_key(2).code())) is .Err(.Taken)
+        assert (try seal_pair_node(dir, "b", seal_key(1).code())) is .Err(.KeyUsed)
+        assert (try relay_revoke(dir, "b")) is .Err(.Unknown)
+        relay_approve(dir, RelayPaired { id: "a", code: seal_key(2).code(), sources: [.Camera] }, true)?
+        let r = relay_roster(dir)?
+        assert r.nodes.len() == 1 && r.nodes[0].code == seal_key(2).code() && r.revoked == [seal_key(1).code()]
+        assert std.sys.Fs.lstat("${dir}/nodes.json")?.mode & 0o777 == 0o600
+        // Approving again by hand is the only way back.
+        seal_pair_node(dir, "b", seal_key(1).code())?
+        assert relay_roster(dir)?.revoked.is_empty()
+        // A damaged list admits nobody.
+        freemix.persistence.replace_private("${dir}/nodes.json", b"{}")?
+        provide { RelaySeal.Studio(seal_studio(dir)) } { assert RelaySeal.admit(seal_key(1).code()) == .Waiting }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+// ---------------------------------------------------------------- sockets
+
+/// The node's link, seen from inside the studio's scope.
+priv shareable service SealFar {
+    fn dial(endpoint: BrokerEndpoint) -> u64 fails { RelayLinkError }
+    fn ready(id: u64) -> Option<RelayTrust> fails { RelayLinkError }
+    fn listen(endpoint: BrokerEndpoint) -> u64 fails { RelayLinkError }
+    fn port(listener: u64) -> u16 fails { RelayLinkError }
+    fn accept(listener: u64) -> Option<RelayArrival> fails { RelayLinkError }
+    fn send(id: u64, bytes: [u8]) -> u64 fails { RelayLinkError }
+    fn recv(id: u64, max_bytes: u64) -> RelayRead fails { RelayLinkError }
+    fn close(id: u64)
+}
+
+priv layer SealFarNear: SealFar needs { RelayLink } {
+    fn dial(endpoint: BrokerEndpoint) -> u64 fails { RelayLinkError } { RelayLink.dial(endpoint)? }
+    fn ready(id: u64) -> Option<RelayTrust> fails { RelayLinkError } { RelayLink.ready(id)? }
+    fn listen(endpoint: BrokerEndpoint) -> u64 fails { RelayLinkError } { RelayLink.listen(endpoint)? }
+    fn port(listener: u64) -> u16 fails { RelayLinkError } { RelayLink.port(listener)? }
+    fn accept(listener: u64) -> Option<RelayArrival> fails { RelayLinkError } { RelayLink.accept(listener)? }
+    fn send(id: u64, bytes: [u8]) -> u64 fails { RelayLinkError } { RelayLink.send(id, bytes)? }
+    fn recv(id: u64, max_bytes: u64) -> RelayRead fails { RelayLinkError } { RelayLink.recv(id, max_bytes)? }
+    fn close(id: u64) { RelayLink.close(id) }
+}
+
+priv layer SealFarLink: RelayLink needs { SealFar } {
+    fn dial(endpoint: BrokerEndpoint) -> u64 fails { RelayLinkError } { SealFar.dial(endpoint)? }
+    fn ready(id: u64) -> Option<RelayTrust> fails { RelayLinkError } { SealFar.ready(id)? }
+    fn listen(endpoint: BrokerEndpoint) -> u64 fails { RelayLinkError } { SealFar.listen(endpoint)? }
+    fn port(listener: u64) -> u16 fails { RelayLinkError } { SealFar.port(listener)? }
+    fn accept(listener: u64) -> Option<RelayArrival> fails { RelayLinkError } { SealFar.accept(listener)? }
+    fn send(id: u64, bytes: [u8]) -> u64 fails { RelayLinkError } { SealFar.send(id, bytes)? }
+    fn recv(id: u64, max_bytes: u64) -> RelayRead fails { RelayLinkError } { SealFar.recv(id, max_bytes)? }
+    fn close(id: u64) { SealFar.close(id) }
+}
+
+priv bundle SealNet = { SealDisk, std.sys.Net.Live, std.sys.Poll.Live }
+
+priv const SEAL_FORMAT: freemix.io.CaptureFormat = freemix.io.CaptureFormat {
+    width: 320, height: 180, rate: freemix.types.FrameRate { num: 30, den: 1 }, pixel_format: .Bgra, scan: .Progressive,
+}
+
+priv fn seal_node(port: u16, token: str) -> RelayNode fails { RelayFault } {
+    let n = RelayNode.new(RelayNodeConfig {
+        studio: BrokerEndpoint { host: "127.0.0.1", port }, node_id: "edit", node_name: "Edit", session_id: "user", token: token.clone(),
+        backoff: BackoffPolicy { initial_ms: 20, maximum_ms: 100 },
+    }, [RelayOffer { id: 1, source: .Screen, key: "screen:0", name: "Desk", formats: [SEAL_FORMAT], sound: .None }])?
+    n.permit(.ScreenRecording, .Granted)
+    n.start()
+    n
+}
+
+priv fn seal_desk(host: str = "127.0.0.1") -> RelayDesk fails { RelayFault } {
+    let d = RelayDesk.new(RelayDeskConfig {
+        listen: BrokerEndpoint { host: host.clone(), port: 0 }, engine: EngineIdentity { engine_id: "studio", state_epoch: 1, log_id: "log" },
+    })?
+    d.choose(5, RelayChoice {
+        node_id: "edit", key: "screen:0", target: freemix.io.capture_target(320, 180, freemix.types.FrameRate { num: 30, den: 1 }),
+    })?
+    d
+}
+
+priv struct SealSeen { stream: u64 = 0, sent: u64 = 0, good: u64 = 0, bad: u64 = 0, downs: u64 = 0 }
+
+/// One turn of both ends, offering a picture whose every byte tells its number.
+priv fn seal_turn(mut n: RelayNode, mut d: RelayDesk, mut seen: SealSeen)
+    needs { SealFar, RelayLink, RelayGate, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    provide { SealFarLink } { n.pump(now) }
+    d.pump(now)
+    for e in n.take_events() {
+        match e {
+            .Start { stream, .. } => seen.stream = stream,
+            .Stop { .. } => seen.stream = 0,
+            _ => (),
+        }
+    }
+    if seen.stream != 0 {
+        seen.sent += 1
+        let _ = n.picture(seen.stream, now.to_i64(), now, Vec.filled(230_400, (seen.sent % 251).to_u8()))
+    }
+    for e in d.take_events() {
+        match e {
+            .Picture { frame, .. } => {
+                let first = frame.data[0]
+                let same = frame.data.len() == 230_400
+                // The desk makes every picture opaque.
+                for i in 0..frame.data.len() { if i % 4 != 3 && frame.data[i] != first { same = false } }
+                if same { seen.good += 1 } else { seen.bad += 1 }
+            }
+            .Down { .. } => seen.downs += 1,
+            _ => (),
+        }
+    }
+    std.sys.Clock.sleep(std.time.millis(1))
+}
+
+test "relay seal: real sockets carry whole pictures, a lost link comes back and revoking ends it at once" {
+    provide { SealNet } {
+        let dir = seal_home()?
+        let own = relay_identity(dir)?
+        let code = own.code()
+        own.wipe()
+        seal_pair_node(dir, "edit", seal_key(7).code())?
+        provide { RelaySeal.Node(seal_key(7), code) } { provide { RelayLink.Tcp } { provide { SealFarNear } {
+            provide { RelaySeal.Studio(seal_studio(dir)) } { provide { RelayLink.Tcp } {
+                // All addresses: sealed, that is allowed.
+                let d = seal_desk("0.0.0.0")?
+                let n = seal_node(d.open()?, "")?
+                let seen = SealSeen {}
+                for _ in 0..5_000 { if seen.good < 30 { seal_turn(mut n, mut d, mut seen) } }
+                assert seen.good >= 30 && seen.bad == 0
+                assert n.status().trust == .Some(.Tls)
+                assert d.report(5) is .Some(r) && r.node == .Sealed && r.live
+                assert d.listings()[0].trust == .Tls
+
+                // The studio drops the connection: a new handshake follows.
+                relay_drop(mut d, 0, .Link)
+                let before = seen.good
+                for _ in 0..5_000 { if seen.good < before + 10 { seal_turn(mut n, mut d, mut seen) } }
+                assert seen.good >= before + 10 && seen.bad == 0 && seen.downs == 1 && n.status().connections == 2
+
+                relay_revoke(dir, "edit")?
+                let since = std.sys.Clock.now()
+                while seen.downs < 2 && std.sys.Clock.now() - since < 5_000_000_000 { seal_turn(mut n, mut d, mut seen) }
+                // Sooner than the next ping, which would ask the gate.
+                assert seen.downs == 2 && std.sys.Clock.now() - since < 900_000_000
+                assert d.last_fault() == .Some(.Revoked) && d.report(5) is .Some(r) && r.node == .Revoked && !r.live
+                for _ in 0..5_000 { if n.status().fault != .Some(.Revoked) { seal_turn(mut n, mut d, mut seen) } }
+                assert n.status().fault == .Some(.Revoked) && n.status().connections == 2
+
+                // Approved again by hand, it returns without a restart.
+                let gone = seen.good
+                seal_pair_node(dir, "edit", seal_key(7).code())?
+                for _ in 0..5_000 { if seen.good < gone + 5 { seal_turn(mut n, mut d, mut seen) } }
+                assert seen.good >= gone + 5 && seen.bad == 0
+
+                // A new studio key ends every link made with the old one.
+                let _ = relay_identity(dir, true)?
+                for _ in 0..5_000 { if n.status().fault != .Some(.Stranger) { seal_turn(mut n, mut d, mut seen) } }
+                assert n.status().fault == .Some(.Stranger) && d.listings().is_empty()
+                provide { SealFarLink } { n.stop(std.sys.Clock.now()) }
+                d.close()
+            } }
+        } } }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "relay seal: an unknown node waits on real sockets and is let in once approved" {
+    provide { SealNet } {
+        let dir = seal_home()?
+        let own = relay_identity(dir)?
+        let code = own.code()
+        own.wipe()
+        provide { RelaySeal.Node(seal_key(7), code) } { provide { RelayLink.Tcp } { provide { SealFarNear } {
+            provide { RelaySeal.Studio(seal_studio(dir)) } { provide { RelayLink.Tcp } {
+                let d = seal_desk()?
+                let n = seal_node(d.open()?, "")?
+                let seen = SealSeen {}
+                for _ in 0..5_000 { if n.status().fault != .Some(.Waiting) { seal_turn(mut n, mut d, mut seen) } }
+                assert n.status().fault == .Some(.Waiting) && d.last_fault() == .Some(.Waiting) && d.refusals() > 0
+                for _ in 0..1_000 { if relay_waiting(dir)?.is_empty() { seal_turn(mut n, mut d, mut seen) } }
+                let list = relay_waiting(dir)?
+                assert list.len() == 1 && list[0].code == seal_key(7).code() && d.listings().is_empty()
+                seal_pair_node(dir, "edit", list[0].code)?
+                for _ in 0..5_000 { if seen.good < 3 { seal_turn(mut n, mut d, mut seen) } }
+                assert seen.good >= 3 && relay_waiting(dir)?.is_empty()
+                provide { SealFarLink } { n.stop(std.sys.Clock.now()) }
+                d.close()
+            } }
+        } } }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "relay seal: neither end falls back to the clear, and without a seal only loopback opens" {
+    provide { SealNet } {
+        let dir = seal_home()?
+        let _ = relay_identity(dir)?
+        let far = BrokerEndpoint { host: "192.0.2.1", port: 9 }
+        let every = BrokerEndpoint { host: "0.0.0.0", port: 0 }
+        provide { RelaySeal.Nothing } { provide { RelayLink.Tcp } {
+            assert (try RelayLink.dial(far)) is .Err(.Untrusted) && (try RelayLink.listen(every)) is .Err(.Untrusted)
+            provide { SealFarNear } {
+                // A plain node with a token at a sealed studio.
+                provide { RelaySeal.Studio(seal_studio(dir)) } { provide { RelayLink.Tcp } {
+                    let d = seal_desk()?
+                    let n = seal_node(d.open()?, RELAY_TEST_TOKEN)?
+                    let seen = SealSeen {}
+                    for _ in 0..5_000 { if d.refusals() < 2 { seal_turn(mut n, mut d, mut seen) } }
+                    assert d.refusals() >= 2 && d.last_fault() == .Some(.Protocol) && d.listings().is_empty()
+                    assert n.status().connections == 0
+                    provide { SealFarLink } { n.stop(std.sys.Clock.now()) }
+                    d.close()
+                } }
+            }
+        } }
+        // A sealed node at a plain studio: it never says a word in the clear.
+        provide { RelaySeal.Node(seal_key(7), seal_key(9).code()) } { provide { RelayLink.Tcp } { provide { SealFarNear } {
+            let .Some(token) = RelayToken.of(RELAY_TEST_TOKEN) else { return }
+            provide { RelaySeal.Nothing, RelayGate.Table([RelayGrant { node_id: "edit", token, sources: [.Screen] }]) } {
+                provide { RelayLink.Tcp } {
+                    let d = seal_desk()?
+                    let n = seal_node(d.open()?, RELAY_TEST_TOKEN)?
+                    let seen = SealSeen {}
+                    for _ in 0..5_000 { if d.last_fault().is_none() { seal_turn(mut n, mut d, mut seen) } }
+                    assert d.last_fault() == .Some(.Protocol) && n.status().connections == 0 && d.listings().is_empty()
+                    provide { SealFarLink } { n.stop(std.sys.Clock.now()) }
+                    d.close()
+                }
+            }
+        } } }
+        // With no key to seal with, nothing opens, not even on loopback.
+        std.sys.Fs.remove("${dir}/relay-key")?
+        provide { RelaySeal.Studio(seal_studio(dir)) } { provide { RelayLink.Tcp } {
+            assert (try RelayLink.listen(BrokerEndpoint { host: "127.0.0.1", port: 0 })) is .Err(.Untrusted)
+        } }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "relay seal: a studio that stops reading holds back the node, and nothing is lost when it goes on" {
+    provide { SealNet } {
+        let dir = seal_home()?
+        let own = relay_identity(dir)?
+        let code = own.code()
+        own.wipe()
+        seal_pair_node(dir, "edit", seal_key(7).code())?
+        provide { RelaySeal.Node(seal_key(7), code) } { provide { RelayLink.Tcp } { provide { SealFarNear } {
+            provide { RelaySeal.Studio(seal_studio(dir)) } { provide { RelayLink.Tcp } {
+                let door = RelayLink.listen(BrokerEndpoint { host: "127.0.0.1", port: 0 })?
+                let far = SealFar.dial(BrokerEndpoint { host: "127.0.0.1", port: RelayLink.port(door)? })?
+                let near: Option<u64> = .None
+                let open = false
+                for _ in 0..5_000 {
+                    if near.is_some() && open { break }
+                    if !open { open = SealFar.ready(far)?.is_some() }
+                    if RelayLink.accept(door)? is .Some(a) { near = .Some(a.id) }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                }
+                let .Some(id) = near else { assert false; return }
+                assert open
+                let block = Vec.filled(262_144, 0u8)
+                let total: u64 = 0
+                let full: u64 = 0
+                // Until the kernel's buffers and one sealed piece are full.
+                while full < 200 && total < 268_435_456 {
+                    for i in 0..1_024 { block[i * 256] = ((total / 256 + i) % 251).to_u8() }
+                    let n = SealFar.send(far, block.view_of())?
+                    total += n
+                    if n == 0 { full += 1; std.sys.Clock.sleep(std.time.millis(1)) }
+                }
+                assert full == 200 && total < 67_108_864
+                let got: u64 = 0
+                let wrong: u64 = 0
+                for _ in 0..200_000 {
+                    if got >= total { break }
+                    // The sender only reads now, which also sends what is left.
+                    let _ = SealFar.recv(far, 65_536)?
+                    if RelayLink.recv(id, 262_144)? is .Data { bytes } {
+                        for i in 0..bytes.len() {
+                            if (got + i) % 256 == 0 && bytes[i] != ((got + i) / 256 % 251).to_u8() { wrong += 1 }
+                        }
+                        got += bytes.len()
+                    }
+                }
+                assert got == total && wrong == 0
+            } }
+        } } }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+/// Opens connections that never say a word, until the scope ends.
+priv fn seal_idle(port: u16, count: u64) -> Vec<i32> needs { std.sys.Net } fails { std.sys.IoError } {
+    let out: Vec<i32> = []
+    for _ in 0..count {
+        match move std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port))? {
+            .Connected { fd } => out.push(std.os.into_raw(move fd)),
+            .InProgress { fd } => out.push(std.os.into_raw(move fd)),
+        }
+    }
+    out
+}
+
+test "relay seal: a paired node gets in while 100 idle connections are held open" {
+    provide { SealNet } {
+        let dir = seal_home()?
+        let own = relay_identity(dir)?
+        let code = own.code()
+        own.wipe()
+        seal_pair_node(dir, "edit", seal_key(7).code())?
+        provide { RelaySeal.Node(seal_key(7), code) } { provide { RelayLink.Tcp } { provide { SealFarNear } {
+            provide { RelaySeal.Studio(seal_studio(dir)) } { provide { RelayLink.Tcp } {
+                let d = seal_desk()?
+                let port = d.open()?
+                // All from the node's own address, which is the hardest case.
+                let idle = seal_idle(port, 100)?
+                d.pump(std.sys.Clock.now())
+                let n = seal_node(port, "")?
+                let seen = SealSeen {}
+                let since = std.sys.Clock.now()
+                while seen.good < 5 && std.sys.Clock.now() - since < 10_000_000_000 {
+                    seal_turn(mut n, mut d, mut seen)
+                    // Whoever was put out comes again.
+                    if seen.sent == 0 { for raw in seal_idle(port, 1)? { idle.push(raw) } }
+                }
+                assert seen.good >= 5 && seen.bad == 0
+                assert std.sys.Clock.now() - since < 1_000_000_000 && n.status().connections == 1
+                for raw in idle { relay_close_raw(raw) }
+                provide { SealFarLink } { n.stop(std.sys.Clock.now()) }
+                d.close()
+            } }
+        } } }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+priv fn seal_allow(dir: str, sources: Vec<CaptureSource>) needs { std.sys.Fs } fails { RelayStoreError } {
+    relay_approve(dir, RelayPaired { id: "edit", code: seal_key(7).code(), sources: sources.clone() }, false)?
+}
+
+test "relay seal: changing what a node may send takes effect on the open connection" {
+    provide { SealNet } {
+        let dir = seal_home()?
+        let own = relay_identity(dir)?
+        let code = own.code()
+        own.wipe()
+        seal_pair_node(dir, "edit", seal_key(7).code())?
+        provide { RelaySeal.Node(seal_key(7), code) } { provide { RelayLink.Tcp } { provide { SealFarNear } {
+            provide { RelaySeal.Studio(seal_studio(dir)) } { provide { RelayLink.Tcp } {
+                let d = seal_desk()?
+                let n = seal_node(d.open()?, "")?
+                let seen = SealSeen {}
+                for _ in 0..5_000 { if seen.good < 5 { seal_turn(mut n, mut d, mut seen) } }
+                assert seen.good >= 5
+                let since = std.sys.Clock.now()
+                seal_allow(dir, [.Camera])?
+                while seen.downs == 0 && std.sys.Clock.now() - since < 5_000_000_000 { seal_turn(mut n, mut d, mut seen) }
+                assert seen.downs == 1 && std.sys.Clock.now() - since < 1_000_000_000
+                assert d.report(5) is .Some(r) && r.node == .Sealed && !r.live && r.refused == .Some(.Permission)
+                assert d.listings().len() == 1 && !d.listings()[0].allowed
+                let held = seen.good
+                for _ in 0..200 { seal_turn(mut n, mut d, mut seen) }
+                assert seen.good == held
+
+                let again = std.sys.Clock.now()
+                seal_allow(dir, [.Camera, .Screen])?
+                while seen.good < held + 5 && std.sys.Clock.now() - again < 5_000_000_000 { seal_turn(mut n, mut d, mut seen) }
+                assert seen.good >= held + 5 && std.sys.Clock.now() - again < 1_500_000_000
+                // All of it on the first connection.
+                assert n.status().connections == 1 && seen.bad == 0
+                provide { SealFarLink } { n.stop(std.sys.Clock.now()) }
+                d.close()
+            } }
+        } } }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

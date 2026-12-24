@@ -64,12 +64,16 @@ priv fn agent_switch_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("playlist.jump", "Jump the live playlist to an entry by stable ID.", .Operator, "automation", true, [
         agent_param("entry", .Id, "Entry ID from playlist.get."),
     ]))
+    out.push(agent_spec("playlist.setTimes", "Replace every start at a wall time. An empty array clears them. Also while the playlist runs. playlist.get lists them with the next one.", .Graphics, "edit", true, [
+        agent_param("starts", .Array { limit: freemix.protocol.MAX_TIMED_STARTS }, "Texts such as 20:00,Europe/Madrid,mon+wed,wait. ${freemix.routing.PLAYLIST_START_USAGE}"),
+    ]))
     out.push(agent_spec("recorders.set", "Request program recording or stop it. Confirm the actual recorder state with outputs.get.", .Operator, "record", true, [
         agent_param("slot", .Int { low: 1, high: 2 }, "Recorder slot."), agent_param("active", .Flag, "True starts recording; false stops it."),
     ]))
     out.push(agent_spec("streams.set", "Request publishing or stop a configured destination. Confirm with outputs.get.", .Operator, "stream", true, [
         agent_param("target", .Id, "Stream target ID from outputs.get."), agent_param("active", .Flag, "True starts publishing; false stops it."),
     ]))
+    out.push(output_group_spec())
     for op in ["undo", "redo"] {
         out.push(agent_spec("history.${op}", "Apply ${op} to the next shared project history entry. Can change other operators' edits.", .Graphics, "history", true, [
             agent_param("edit", .Id, "Exact next edit ID returned by show.get."),
@@ -161,6 +165,15 @@ priv fn agent_switch_plan(path: str, args: std.json.Value) -> AgentPlan fails { 
             }
             .Change(.Playlist { operation })
         },
+        "playlist.setTimes" => {
+            let starts: Vec<freemix.protocol.WireTimedStart> = []
+            for i in 0..agent_replay_rows(args, "starts", freemix.protocol.MAX_TIMED_STARTS)? {
+                let .Some(text) = agent_replay_row(args, "starts", i)?.as_str() else { fail agent_bad("starts") }
+                starts.push(freemix.routing.timed_start(text, i + 1) catch { e => fail agent_error("invalid_argument", "starts[${i}]: ${e.message}") })
+            }
+            if (try freemix.protocol.validate_timed_starts(starts)).is_err() { fail agent_bad("starts") }
+            .Change(.Playlist { operation: .Times { starts } })
+        },
         "playlist.jump" => .Change(.Playlist { operation: .Jump { entry: agent_id(args, "entry")? } }),
         "recorders.set" => {
             let recorder = freemix.protocol.WireRecorderSlot.new(agent_int(args, "slot")?.to_u8()) ?? fail agent_bad("slot")
@@ -170,6 +183,7 @@ priv fn agent_switch_plan(path: str, args: std.json.Value) -> AgentPlan fails { 
             let target = freemix.protocol.WireStreamTargetId { value: agent_id(args, "target")? }
             if agent_bool(args, "active")? { .Change(.StreamStart { target }) } else { .Change(.StreamStop { target }) }
         },
+        "outputs.group" => .Change(.OutputGroup { operation: output_group_args(args)? }),
         "history.undo" => .Change(.Undo { expected_edit: agent_id(args, "edit")? }),
         "history.redo" => .Change(.Redo { expected_edit: agent_id(args, "edit")? }),
         _ => fail agent_unsupported(),

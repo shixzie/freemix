@@ -1,0 +1,165 @@
+namespace freemix_omt_probe
+
+@derive(Eq)
+priv struct PeerOptions {
+    port: u16 = 0
+    seconds: u64 = 5
+    width: u64 = 1_280
+    height: u64 = 720
+    /// alpha, vmx, vmx-alpha, vmx10 ...: the words of the daemon.
+    mode: str = "vmx"
+    name: str = "Probe"
+    quality: str = "default"
+    preview: bool = false
+    /// Announce by DNS-SD, through the same responder as the daemon.
+    announce: bool = false
+    /// An OMT discovery server on this machine.
+    directory: u16 = 0
+}
+
+priv fn PeerOptions.keyed(o: PeerOptions) -> bool { o.mode.ends_with("alpha") || o.mode == "pa16" }
+
+priv fn read_peer(args: Vec<str>) -> Option<PeerOptions> {
+    let o = PeerOptions {}
+    let i: u64 = 1
+    while i < args.len() {
+        match args[i] {
+            "--preview" => { o.preview = true; i += 1; continue }
+            "--announce" => { o.announce = true; i += 1; continue }
+            _ => (),
+        }
+        if i + 1 >= args.len() { return .None }
+        let value = args[i + 1]
+        let number = (try std.num.parse_u64(value)).ok() ?? 0
+        match args[i] {
+            "--port" => { o.port = number.to_u16() }
+            "--seconds" => { o.seconds = number }
+            "--width" => { o.width = number }
+            "--height" => { o.height = number }
+            "--mode" => { o.mode = value.clone() }
+            "--name" => { o.name = value.clone() }
+            "--quality" => { o.quality = value.clone() }
+            "--directory" => { o.directory = number.to_u16() }
+            _ => return .None,
+        }
+        i += 2
+    }
+    if o.port == 0 || o.seconds == 0 || o.seconds > 120 || o.width < 64 || o.height < 64 { return .None }
+    .Some(o)
+}
+
+priv fn home() -> std.sys.IpAddr { .V4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])) }
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// The conversions go through the same jobs the daemon's workers take.
+priv fn work(mut hub: freemix.network.OmtHub) needs { std.tasks.Tasks } {
+    while hub.next_job() is .Some(job) { hub.finish_job(freemix.network.OmtJob.run(move job)) }
+}
+
+priv fn send(o: PeerOptions) -> u8 needs {
+    std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, freemix.network.OmtLink, freemix.discovery.Responder } {
+    let hub = freemix.network.OmtHub.new()
+    hub.set_aside()
+    let info = freemix.network.OmtSenderInfo { product_name: "FreeMix", manufacturer: "FreeMix", version: "1" }
+    let config = freemix.network.OmtOutletConfig { listen: std.sys.SocketAddr.from_ip(home(), o.port), info, greet_ms: 60_000 }
+    if o.directory > 0 && (try hub.discover(std.sys.SocketAddr.from_ip(home(), o.directory))).is_err() { return 1 }
+    let host = (try freemix.discovery.Responder.local_host()).ok() ?? "probe"
+    let name = "${host[0..std.text.find(host, ".") ?? host.len()]} (${o.name})"
+    if (try hub.send(0, name, config, o.keyed())).is_err() {
+        std.sys.Stdio.eprintln("probe: the listener was refused")
+        return 1
+    }
+    if o.mode.starts_with("vmx") { hub.compress(0) }
+    if o.mode.starts_with("vmx10") || o.mode == "p216" || o.mode == "pa16" { hub.deepen(0) }
+    let advert: Option<u64> = .None
+    if o.announce {
+        let record = freemix.discovery.ServiceRecord { instance: name.clone(), kind: "_omt._tcp", port: o.port, txt: [] }
+        match (try freemix.discovery.Responder.register(record)) {
+            .Ok(id) => { advert = .Some(id) },
+            .Err(e) => { print_line("sent announce=refused ${std.text.show(e)}") },
+        }
+    }
+    print_line("ready name=${name}")
+    let start = now_ms()
+    let shown: u64 = 0
+    let samples: u64 = 0
+    let preview = false
+    let program = false
+    let most: u64 = 0
+    let missed: u64 = 0
+    while now_ms() - start < o.seconds * 1_000 {
+        let at = now_ms() - start
+        hub.pump(at)
+        work(mut hub)
+        hub.pump(at)
+        if advert is .Some(id) { let _ = try freemix.discovery.Responder.poll_once(id) }
+        if shown * 1_000 / 30 <= at {
+            let pts = (shown * 1_000_000_000 / 30).to_i64()
+            let picture = freemix.types.RawVideo {
+                data: bars(o.width, o.height, shown)
+                format: freemix.types.VideoFormat {
+                    dims: freemix.types.VideoDimensions { width: o.width, height: o.height }, rate: freemix.types.FrameRate { num: 30, den: 1 },
+                    pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED,
+                }
+                pts_ns: pts, duration_ns: 0,
+            }
+            if (try hub.show(0, picture)).is_err() { missed += 1 }
+            if (try hub.play(0, tones(samples, 1_600), 4, pts)).is_err() { missed += 1 }
+            shown += 1
+            samples += 1_600
+        }
+        if hub.output_status(0) is .Some(s) {
+            preview = preview || s.tally.preview
+            program = program || s.tally.program
+            most = std.num.max<u64>(most, s.peers)
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    let .Some(s) = hub.output_status(0) else { return 1 }
+    print_line("sent frames=${s.sent_frames} bytes=${s.sent_bytes} dropped=${s.dropped} missed=${missed} receivers=${most} preview=${preview} program=${program} quality=${std.text.show(s.quality)}")
+    if advert is .Some(id) { let _ = try freemix.discovery.Responder.withdraw(id) }
+    hub.close()
+    if s.sent_frames > 0 { 0 } else { 1 }
+}
+
+priv fn receive(o: PeerOptions) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, freemix.network.OmtLink } {
+    let hub = freemix.network.OmtHub.new()
+    hub.set_aside()
+    let approval = freemix.network.OmtApproval { ip: home(), port: .Some(o.port) }
+    let config = freemix.network.OmtIntakeConfig {
+        preview: o.preview, quality: match o.quality { "low" => .Low, "medium" => .Medium, "high" => .High, _ => .Default },
+    }
+    if (try hub.receive(0, approval, config)).is_err() { return 1 }
+    hub.tally(0, false, true)
+    let start = now_ms()
+    let pictures: u64 = 0
+    let blocks: u64 = 0
+    let worst: u64 = 0
+    let shape = ""
+    let rate: u64 = 0
+    let ears: Vec<Ear> = []
+    let last_ns: i64 = -1
+    let order = true
+    while now_ms() - start < o.seconds * 1_000 {
+        hub.pump(now_ms() - start)
+        work(mut hub)
+        while hub.picture(0) is .Some(p) {
+            pictures += 1
+            worst = std.num.max<u64>(worst, bars_off(p, o.keyed()))
+            shape = "${p.format.dims.width}x${p.format.dims.height}@${p.format.rate.num}/${p.format.rate.den} scan=${std.text.show(p.format.scan)}"
+            if p.pts_ns <= last_ns { order = false }
+            last_ns = p.pts_ns
+        }
+        while hub.sound(0) is .Some(a) {
+            blocks += 1
+            rate = a.sample_rate
+            listen(mut ears, a)
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    let .Some(s) = hub.input_status(0) else { return 1 }
+    print_line("received pictures=${pictures} shape=${shape} worst=${worst} ordered=${order} blocks=${blocks} rate=${rate} tones=${heard(ears)} dropped=${s.link.dropped} corrupt=${s.link.corrupt} unsupported=${s.unsupported}")
+    hub.close()
+    if pictures > 0 { 0 } else { 1 }
+}

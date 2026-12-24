@@ -97,7 +97,7 @@ priv fn build_keyframes_pane(root: Ref, picks: Ref) -> KeyframesPane needs { Out
     let unit = text_line(root, 20.0, 498.0, 44.0)
     let time = kf_cell(root, "Key time", "When the chosen key is. / Momento de la clave.", 66.0, 496.0, 68.0)
     let _ = kf_caption(root, "Value", 140.0, 498.0, 40.0)
-    let value = kf_cell(root, "Key value", "Value of the chosen key, in the unit of its property. / Valor de la clave.", 182.0, 496.0, 76.0)
+    let value = kf_cell(root, "Key value", "Value of the chosen key, in the unit of its property. Colors are #RRGGBBAA. / Valor de la clave.", 182.0, 496.0, 76.0)
     let curves = picker<u64>(root, "Curve", "How the value gets to the next key. / Curva hasta la clave siguiente.", 260.0, 495.0, 146.0)
     let points = kf_cell(root, "Curve points", "x, y, x, y of the two handles. Choose Custom first. / Puntos de la curva.", 410.0, 496.0, 172.0)
     kf_button(root, picks, mut buttons, "Set", "Give the chosen key these values. / Aplicar a la clave.", KF_SET, 584.0, 493.0, 78.0)
@@ -164,7 +164,7 @@ priv fn keyframes_collect(p: KeyframesPane, mut s: KeyframesState) needs { Outpu
     if !keyframes_ready(s) { return }
     let target = selected(p.targets) ?? s.target
     let channel = s.channel
-    if selected(p.channels) is .Some(i) && i < 12 { channel = freemix.animation.KEY_CHANNELS[i] }
+    if selected(p.channels) is .Some(i) && i < freemix.animation.KEY_CHANNEL_COUNT { channel = freemix.animation.KEY_CHANNELS[i] }
     if s.edit.target(target).is_some() && channel.saved_name(s.kind).is_some() { keyframes_choose(mut s, target, channel) }
     if selected(p.curves) is .Some(curve) { keyframes_curve(mut s, curve) }
 }
@@ -199,16 +199,16 @@ priv fn paint_keyframes_menus(mut p: KeyframesPane, s: KeyframesState, data: Key
     let channels: Vec<(u64, str)> = []
     if ready {
         for t in s.edit.targets { targets.push((t.id, "${t.name}  (${t.id})")) }
-        for i in 0..12u64 {
+        for i in 0..freemix.animation.KEY_CHANNEL_COUNT {
             let channel = freemix.animation.KEY_CHANNELS[i]
-            if channel.saved_name(s.kind).is_none() { continue }
+            if !kf_offered(s, channel) { continue }
             channels.push((i, "${if s.edit.doc.track_index(s.target, channel).is_some() { "• " } else { "" }}${kf_channel_title(channel)}"))
         }
     }
     fill_picker(mut p.targets, targets)
     pick_value(p.targets, s.target)
     fill_picker(mut p.channels, channels)
-    for i in 0..12u64 { if freemix.animation.KEY_CHANNELS[i] == s.channel { pick_value(p.channels, i) } }
+    for i in 0..freemix.animation.KEY_CHANNEL_COUNT { if freemix.animation.KEY_CHANNELS[i] == s.channel { pick_value(p.channels, i) } }
     OutputKit.enable(p.targets.view, !targets.is_empty())
     OutputKit.enable(p.channels.view, !targets.is_empty())
     let curves: Vec<(u64, str)> = []
@@ -228,7 +228,7 @@ priv fn paint_keyframes_fields(mut p: KeyframesPane, s: KeyframesState) needs { 
     let part: Option<(freemix.animation.KeyPoint, Option<freemix.animation.KeyPoint>)> = if ready { kf_segment(s) } else { Option.None }
     if part is .Some(found) {
         kf_follow(mut p.time, "${found.0.time}")
-        kf_follow(mut p.value, designer_decimal(found.0.value, kf_places(s.channel)))
+        kf_follow(mut p.value, kf_text(s.channel, found.0.value))
         kf_follow(mut p.points, kf_points_text(s))
     } else {
         kf_follow(mut p.time, "")

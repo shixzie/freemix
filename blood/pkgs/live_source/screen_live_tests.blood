@@ -203,7 +203,10 @@ test "screen live: a closed window is gone, a broken capture retries and a missi
             assert ScreenFeeds.status(id)?.state == (ScreenState.Reopening { attempt: 1, error: .Disconnected })
             assert ScreenScript.live() == 0
             later(300)
-            assert ScreenScript.running("ffmpeg") != 0
+            // Not one picture came, so the other way to read X11 has its turn.
+            let other = ScreenScript.running("freemix-desktop")
+            assert other != 0 && ScreenScript.running("ffmpeg") == 0
+            assert ScreenScript.args(other) == ["x11", ":0", "100", "4x2", "25", "cursor", "0,0,800,600"].to_vec()
             ScreenScript.answer("xprop", "X Error of failed request:  BadWindow (invalid Window parameter)", 1)
             later(600)
             assert ScreenFeeds.status(id)?.state == (ScreenState.TargetGone { returns: false })

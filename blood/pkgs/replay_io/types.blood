@@ -20,6 +20,9 @@ pub struct ReplayStoreConfig {
     /// A segment is the unit of eviction and ends at whichever limit comes first.
     pub segment_ns: u64 = 2_000_000_000
     pub segment_bytes: u64 = 536_870_912
+    /// Real absolute directories whose recordings events may refer to. Nothing in them is ever written
+    /// or deleted, and they do not count in `max_bytes`.
+    pub recordings: Vec<str> = []
 }
 
 /// One captured frame. Times are nanoseconds on the clock all cameras share.
@@ -55,6 +58,8 @@ pub enum ReplayIoError {
     Busy
     /// Nothing was recorded for the camera at this time.
     NoMedia { camera: freemix.replay.CameraId, at_ns: i64 }
+    /// A recording that replay refers to still has to be decoded there. Ask again.
+    NotReady { camera: freemix.replay.CameraId, at_ns: i64 }
     /// A frame failed its checksum when it was read back.
     Corrupt { segment: freemix.replay.SegmentId, at_ns: i64 }
 }
@@ -77,6 +82,8 @@ pub struct ReplayMountReport {
     /// Files that are not valid replay media, left alone and not counted in the budget.
     pub unreadable: Vec<str>
     pub recovered_frames: u64
+    /// Recordings that events refer to but that are not there now. They are looked for at every mount.
+    pub missing_recordings: u64 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -118,6 +125,10 @@ pub fn check_replay_config(c: ReplayStoreConfig) fails { ReplayIoError } {
         for j in 0..i {
             if c.cameras[i] == c.cameras[j] { bad_config("camera is listed twice")? }
         }
+    }
+    if c.recordings.len() > 64 { bad_config("too many recording directories")? }
+    for dir in c.recordings {
+        if !dir.starts_with("/") || dir.len() > 800 { bad_config("a recording directory must be absolute")? }
     }
     if c.segment_ns < 100_000_000 || c.segment_ns > 60_000_000_000 { bad_config("segment_ns must be 0.1 s to 60 s")? }
     if c.segment_bytes < 4096 || c.segment_bytes > 68_719_476_736 { bad_config("segment_bytes must be 4 KiB to 64 GiB")? }

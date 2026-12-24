@@ -29,6 +29,8 @@ priv struct RecordedPart {
     video_bytes: u64 = 0
     pcm_bytes: u64 = 0
     closed: bool = false
+    /// Of the whole file, once it is closed with everything in it hashed.
+    @std.Json(omit_empty: true) sha256: Option<str> = .None
 }
 
 @derive(Eq, Show, std.Json)

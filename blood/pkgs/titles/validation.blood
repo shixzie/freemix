@@ -37,13 +37,22 @@ pub enum ValidationError {
     ShapeStrokeTooWide { element: ElementId, width_px: u32 }
     CornerRadiusTooLarge { element: ElementId, radius_px: u32 }
     InvalidClock { element: ElementId, reason: str }
+    InvalidDrawing { element: ElementId, error: SvgError }
     InvalidTickerSpeed { element: ElementId, pixels_per_second: u32 }
     TickerGapTooLarge { element: ElementId, gap_px: u32 }
+    TooManyMasks { element: ElementId, count: u64 }
+    /// The mask's box, softness or outline is unusable.
+    InvalidMask { element: ElementId, index: u64 }
+    /// The element used as a mask is missing, is the element itself, or is
+    /// masked by yet another element.
+    InvalidMatte { element: ElementId, matte: ElementId }
     AnimationDurationTooLong { duration_ms: u64 }
     AnimationStaggerTooLong { stagger_ms: u64 }
     AnimationTrackUnknownElement(ElementId)
     AnimationKeyTooLate { element: ElementId, time_ms: u64 }
     AnimationKeysOutOfOrder { element: ElementId }
+    /// A color key on a track of numbers, or the reverse, or a numeric Hold.
+    AnimationKeyMismatch { element: ElementId, property: AnimationProperty }
     DuplicateAnimationTrack { element: ElementId, property: AnimationProperty }
 }
 
@@ -301,6 +310,11 @@ pub fn validate_template_structure(template: TitleTemplate) -> Vec<ValidationErr
                     })
                 }
             }
+            .Drawing { svg } => {
+                if (try check_svg_layer(svg)) is .Err(error) {
+                    errors.push(ValidationError.InvalidDrawing { element: element.id, error: error.clone() })
+                }
+            }
             .Clock { spec } => {
                 if spec.start_value_ms > MAX_CLOCK_MS {
                     errors.push(ValidationError.InvalidClock { element: element.id, reason: "clock start value out of range" })
@@ -337,6 +351,8 @@ pub fn validate_template_structure(template: TitleTemplate) -> Vec<ValidationErr
         }
     }
 
+    for error in validate_masks(template.elements) { errors.push(error.clone()) }
+
     let anim = template.animation.clone()
     if anim.in_duration_ms > MAX_ANIMATION_MS {
         errors.push(ValidationError.AnimationDurationTooLong { duration_ms: anim.in_duration_ms })
@@ -365,6 +381,9 @@ pub fn validate_template_structure(template: TitleTemplate) -> Vec<ValidationErr
         for key in track.keyframes {
             if key.time_ms > MAX_ANIMATION_MS {
                 errors.push(ValidationError.AnimationKeyTooLate { element: track.element, time_ms: key.time_ms })
+            }
+            if !key.fits(track.property) {
+                errors.push(ValidationError.AnimationKeyMismatch { element: track.element, property: track.property })
             }
             if key.time_ms < last_time {
                 errors.push(ValidationError.AnimationKeysOutOfOrder { element: track.element })

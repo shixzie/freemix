@@ -16,7 +16,7 @@ pub struct Config {
     /// instead authenticates each request using Authorization: Bearer.
     /// Never an Admin, which no unauthenticated connection may be.
     pub trusted_vmix: Option<freemix.ingress.CallerContext> = .None
-    pub max_connections: u64 = 32
+    pub max_connections: u64 = 64
     pub max_pending_bytes: u64 = 4_194_304
 }
 
@@ -84,7 +84,7 @@ pub service SessionIo {
 }
 
 pub layer SessionIo.Live(config: Config): SessionIo needs {
-    std.sys.Net, freemix.server.SessionServer, freemix.ingress.Authority,
+    std.sys.Net, freemix.server.SessionServer, freemix.api.VmixHost,
     freemix.api.TokenAuthenticator,
 } {
     let state: std.sync.Mutex<LoopState> = std.sync.Mutex.new(empty_loop())
@@ -101,9 +101,20 @@ pub layer SessionIo.Live(config: Config): SessionIo needs {
         match message {
             .DisplayOutputStatus(_) | .LiveLanStatus(_) | .StreamStatus(_) | .RecorderStatus(_) | .ReplayStatus(_) | .ReelStatus(_)
             | .SecondaryMixStatus(_) | .InputAvailability(_) | .AudioMeters(_) => (),
+            // The web never sees these; its encoder refuses them as well.
+            .HealthStatus(_) => {
+                state.with { s =>
+                    for peer in s.peers {
+                        if peer.closing || !peer.tx.is_empty() { continue }
+                        if peer.link is .Some(link) { offer_status(link, message, now_ms) }
+                    }
+                }
+                return
+            },
             _ => return,
         }
-        state.with { s =>
+        state.with { mut s =>
+            s.vmix.live.note(message)
             for peer in s.peers {
                 if peer.closing || !peer.tx.is_empty() { continue }
                 if peer.link is .Some(link) { offer_status(link, message, now_ms) }
@@ -174,10 +185,11 @@ priv struct LoopState {
     webs: Vec<WebPeer> = []
     next_ticket: u64 = 1
     stopped: bool = false
+    vmix: VmixDesk
 }
 
 priv fn empty_loop() -> LoopState {
-    LoopState { ports: Ports {}, listeners: [], peers: [], sequence: 0 }
+    LoopState { ports: Ports {}, listeners: [], peers: [], sequence: 0, vmix: VmixDesk { presets: freemix.api.VmixPresets.new() } }
 }
 
 priv fn close_listeners(mut s: LoopState) needs { std.sys.Net } {
@@ -246,7 +258,7 @@ priv fn release(peer: Peer, reason: freemix.server.CloseReason)
 }
 
 priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
-    std.sys.Net, freemix.server.SessionServer, freemix.ingress.Authority,
+    std.sys.Net, freemix.server.SessionServer, freemix.api.VmixHost,
     freemix.api.TokenAuthenticator,
 } {
     if s.listeners.len() == 0 && s.webs.len() == 0 { return 0 }
@@ -266,7 +278,7 @@ priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
     // Process all commands before broadcasting so earlier readers see
     // changes from later sockets during the same poll.
     for peer in mut s.peers {
-        if !peer.closing && !receive(mut peer, config, mut s.sequence, now) {
+        if !peer.closing && !receive(mut peer, config, mut s.vmix, mut s.sequence, now) {
             peer.drop_now = true
         }
     }
@@ -275,7 +287,7 @@ priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
     let cache = PageCache { after: 0, page: .None }
     let shared = VmixShared { state: .None }
     while s.peers.try_remove(0) is .Some(peer) {
-        if !peer.drop_now && publish(mut peer, now, mut cache, mut shared) && flush(mut peer, now) {
+        if !peer.drop_now && publish(mut peer, now, config.trusted_vmix, mut cache, mut s.vmix, mut shared) && flush(mut peer, now) {
             kept.push(peer)
         } else {
             release(peer, peer.reason)

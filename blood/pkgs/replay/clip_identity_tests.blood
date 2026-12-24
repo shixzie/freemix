@@ -1,0 +1,68 @@
+namespace freemix.replay
+
+priv fn cid_state() -> ReplayState fails { ReplayError, ReelError } {
+    let state = pr_state()?
+    let reel = ReelTimeline.new(ReelFrameRate.new(30_000, 1_001)?)
+    ReelTimeline.push(mut reel, pr_clip(1, 1, 1, 1, 1, 0)?)?
+    ReelTimeline.push(mut reel, pr_clip(2, 1, 1, 1, 2, 0)?)?
+    ReplayState.put_reel(mut state, NamedReel { id: ReelId { value: 1 }, name: "Half time", timeline: reel })?
+    state
+}
+
+test "clip identity: a state saved before clip IDs loads unchanged and is written with the same bytes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/show")?
+        let state = cid_state()?
+        save_replay_state("/show/old.json", state)?
+        let text = std.sys.Fs.read_text("/show/old.json")?
+        // Nothing new is written until there is something to say.
+        for word in ["last_event", "last_clip", "recordings"] { assert !text.contains(word) }
+        let loaded = load_replay_state("/show/old.json")?
+        assert loaded == state
+        save_replay_state("/show/again.json", loaded)?
+        assert std.sys.Fs.read_text("/show/again.json")? == text
+
+        // IDs go on after the ones that an older version gave by position.
+        ReplayState.settle_ids(mut loaded)
+        assert loaded.last_clip == 2 && loaded.last_event == ReplayState.newest_event(state)
+        let next = loaded.reels[0].timeline.clone()
+        next.clips[0] = ReelClipSpec { id: unnamed_clip(0), speed: ReelSpeed.new(1, 4)?, ..pr_clip(9, 1, 2, 1, 1, 0)? }
+        ReplayState.name_clips(mut loaded, .Some(loaded.reels[0].timeline.clone()), mut next)?
+        assert next.clips[0].id.value == 3 || next.clips[0].id.value == 1
+        assert next.clips[1].id.value == 2
+        save_replay_state("/show/new.json", loaded)?
+        assert load_replay_state("/show/new.json")? == loaded
+    }
+}
+
+test "clip identity: no order of edits gives one ID to two clips or uses one again" (seed: u64, mut t: std.Tape) {
+    let state = ReplayState.new(pr_catalog()?)
+    let now: Option<ReelTimeline> = .None
+    let given: Vec<u64> = []
+    let gone: Vec<u64> = []
+    for _ in 0..12 {
+        let next = ReelTimeline.new(ReelFrameRate.new(25, 1)?)
+        if now is .Some(old) { next.clips = old.clips.clone() }
+        // Drops one clip and adds up to two new ones.
+        if next.clips.len() > 1 { if next.clips.try_remove(t.uint_span(0, next.clips.len() - 1)) is .Some(c) { gone.push(c.id.value) } }
+        for _ in 0..t.uint_span(0, 2) {
+            let clip = pr_clip(1, 1, t.uint_span(1, 2), 1, t.uint_span(1, 3), 0)?
+            clip.id = unnamed_clip(next.clips.len())
+            next.clips.push(clip)
+        }
+        // With every old clip already named, an unnamed one is never mistaken for it.
+        let before = next.clips.len()
+        ReplayState.name_clips(mut state, now, mut next)?
+        assert next.clips.len() == before
+        let seen: Vec<u64> = []
+        for c in next.clips {
+            assert c.id.is_named() && !seen.contains(c.id.value)
+            seen.push(c.id.value)
+            if !given.contains(c.id.value) {
+                assert (given.all { g => g < c.id.value })
+                given.push(c.id.value)
+            }
+        }
+        now = .Some(move next)
+    }
+}

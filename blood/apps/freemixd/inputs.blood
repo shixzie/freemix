@@ -25,6 +25,8 @@ pub struct FeedStatus {
     pub sound_channels: u64 = 0
     /// Why a channel map cannot be heard. The pictures are unaffected.
     pub sound_fault: Option<str> = .None
+    /// `tls_unchecked`: part of this stream comes over TLS connections whose certificates nobody checks.
+    @std.Json(omit_empty: true) pub notice: Option<str> = .None
 }
 
 priv struct Feed {
@@ -197,12 +199,13 @@ priv fn open_feed(
 }
 
 priv fn inspect_movie(root: str, id: freemix.types.InputId, uri: str, canvas: freemix.live_source.Canvas)
-    -> PreparedInput needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { MediaError } {
+    -> PreparedInput needs { std.sys.Fs, std.sys.Process, std.sys.Env, freemix.live_source.FileBirths } fails { MediaError } {
     let path = asset_path(root, uri, id)?
     let original = std.sys.Fs.lstat(path) catch { e => fail unavailable_asset(id, e) }
     if original.kind != .File || original.file_id().is_none() { fail unsafe_asset(id) }
+    let birth = freemix.live_source.FileBirths.of(path, original)
     let info = freemix.live_source.inspect_clip(path) catch { error => fail decoder_error(id, "media", error) }
-    let binding = MovieBinding { path, canvas, uri: uri.clone(), root: root.clone(), original: .Some(original) }
+    let binding = MovieBinding { path, canvas, uri: uri.clone(), root: root.clone(), original: .Some(original), birth }
     .Movie { binding: move binding, info: move info }
 }
 
@@ -240,7 +243,7 @@ priv fn install_movie(
 
 priv fn inspect_list(root: str, id: freemix.types.InputId, list: freemix.model.MediaList,
     canvas: freemix.live_source.Canvas, ticket: Option<InputTicket>)
-    -> Vec<freemix.live_source.Clip> needs { InputQueue, std.sys.Fs, std.sys.Process, std.sys.Env } fails { MediaError } {
+    -> Vec<freemix.live_source.Clip> needs { InputQueue, std.sys.Fs, std.sys.Process, std.sys.Env, freemix.live_source.FileBirths } fails { MediaError } {
     let clips: Vec<freemix.live_source.Clip> = []
     for item in list.items {
         if ticket is .Some(t) && !InputQueue.current(t) { fail input_error(id, "superseded") }
@@ -259,6 +262,7 @@ priv fn inspect_list(root: str, id: freemix.types.InputId, list: freemix.model.M
         }
         let clip = clip_range(path, rate, item.mark_in, item.mark_out)?
         clip.original = .Some(original)
+        clip.birth = freemix.live_source.FileBirths.of(path, original)
         clip.asset_parents = asset_depth(item.asset_uri)
         clips.push(move clip)
     }
@@ -293,10 +297,11 @@ priv fn open_network(
     mut live: MediaState, id: freemix.types.InputId, net: freemix.model.NetworkStreamConfig,
     paused: bool, canvas: freemix.live_source.Canvas, sound: freemix.live_source.AudioChannels = .Stereo,
 ) needs { freemix.live_source.Sources } fails { MediaError } {
-    if net.mode != .Caller || net.jitter_ms != 0 { fail input_error(id, "only caller mode with automatic jitter buffering is enabled") }
+    let listens = net.mode == .Listener && net.url.starts_with("srt://")
+    if (net.mode != .Caller && !listens) || net.jitter_ms != 0 { fail input_error(id, "only caller mode, or an SRT listener, with automatic jitter buffering is enabled") }
     if net.stream_key is .Some(_) || net.stream_id is .Some(_) || net.passphrase is .Some(_) ||
         net.url.contains("@") || net.url.contains("?") || net.url.contains("#") {
-        fail input_error(id, "decoder URLs must be public and contain no credentials, query or fragment")
+        fail input_error(id, "the project must not hold a login: name it in `credential` and grant it with --network-secret")
     }
     let rtsp: freemix.live_source.RtspTransport = match net.transport {
         .Tcp | .RtspTcp => .Tcp, .Udp | .RtspUdp => .Udp, .Auto => .Auto,
@@ -306,7 +311,10 @@ priv fn open_network(
         retries: net.reconnect_attempts.to_u64(), retry_delay_ms: net.reconnect_delay_ms.to_u64(),
         stall_ms: if net.timeout_ms == 0 { 10_000 } else { net.timeout_ms.to_u64() },
     }
+    spec.access = network_access(live.roster.secrets, id, net)?
+    spec.srt_listener = listens
     let _ = open_feed(mut live, id, "network", spec, net.loss_slate)?
+    if freemix.live_source.tls_unchecked(net.url) { live.feeds[live.feeds.len() - 1].status.notice = .Some("tls_unchecked") }
     live.feeds[live.feeds.len() - 1].sound.network = .Some(move spec)
 }
 
@@ -316,9 +324,10 @@ priv fn prepare_inputs(
     mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project,
     config: freemix.daemon_arguments.DaemonConfig,
 ) needs { freemix.live_source.Sources, freemix.live_source.ScreenFeeds, freemix.live_source.KitFeeds,
-    freemix.devices.Displays, std.sys.Process, std.sys.Env, std.sys.Fs }
+    freemix.devices.Displays, freemix.live_source.FileBirths, std.sys.Process, std.sys.Env, std.sys.Fs }
     fails { MediaError } {
     let canvas = native_canvas(p)?
+    canvas.deep = live.video.linear.enabled
     prepare_cameras(mut live, p, config, canvas)?
     live.roster.root = config.project.clone()
     live.images.root = config.project.clone()

@@ -1,0 +1,224 @@
+namespace freemix.network
+
+// The 16-bit OMT formats. P216 is a plane of little-endian luma, then a plane
+// of interleaved Cb and Cr at half width; PA16 adds a plane of alpha. Every
+// plane has a stride of width * 2 bytes and no padding.
+//
+// Codes are limited range, as in the 8-bit formats: black is 16 << 8, white
+// 235 << 8 and neutral chroma 128 << 8. Alpha uses the whole range. Between
+// codes and `Rgba32F` nothing is lost. `omt_deep_rgba8` rounds to 8 bits.
+
+priv const OMT_DEEP_BLACK: f64 = 4_096.0
+priv const OMT_DEEP_LUMA: f64 = 56_064.0
+priv const OMT_DEEP_MIDDLE: f64 = 32_768.0
+priv const OMT_DEEP_CHROMA: f64 = 57_344.0
+
+pub fn omt_is_deep(codec: OmtVideoCodec) -> bool { codec is .P216 || codec is .Pa16 }
+
+priv fn omt_sd(v: OmtVideoFrame) -> bool {
+    match v.color_space { .Bt601 => true, .Bt709 => false, .Undefined => v.height < 720 }
+}
+
+/// Red and blue luma weights.
+priv fn omt_weights(sd: bool) -> (f64, f64) { if sd { (0.299, 0.114) } else { (0.2126, 0.0722) } }
+
+/// Whether every plane is there, whole, and nothing follows.
+priv fn omt_deep_ok(v: OmtVideoFrame) -> bool {
+    omt_is_deep(v.codec) && v.width > 0 && v.height > 0 && v.width <= 16_384 && v.height <= 16_384 && v.width % 2 == 0
+        && v.codec.data_len(v.width, v.height) == .Some(v.data.len())
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn omt_word_at(data: [u8], sample: u64) -> u16 { data[sample * 2].to_u16() | (data[sample * 2 + 1].to_u16() << 8) }
+
+priv fn omt_deep_alpha(v: OmtVideoFrame) -> bool { v.codec is .Pa16 && v.flags.contains(OmtVideoFlags.alpha()) }
+
+/// Straight RGBA8 with the 8-bit formats' coefficients, so that a code with a
+/// zero low byte gives exactly the picture its high byte would.
+priv fn omt_deep_rgba8(v: OmtVideoFrame) -> Option<Vec<u8>> {
+    if !omt_deep_ok(v) { return .None }
+    let (rv, gu, gv, bu): (i64, i64, i64, i64) =
+        if omt_sd(v) { (104_597, 25_675, 53_279, 132_201) } else { (117_489, 13_975, 34_925, 138_438) }
+    let w = v.width.to_u64()
+    let pixels = w * v.height.to_u64()
+    let keyed = omt_deep_alpha(v)
+    let d = v.data.view_of()
+    let out: Vec<u8> = Vec.with_capacity(pixels * 4)
+    for i in 0..pixels {
+        // The width is even, so a pair never crosses a line.
+        let pair = pixels + i / 2 * 2
+        let luma = (omt_word_at(d, i).to_i64() - 4_096) * 76_309 + 8_388_608
+        let cb = omt_word_at(d, pair).to_i64() - 32_768
+        let cr = omt_word_at(d, pair + 1).to_i64() - 32_768
+        out.push(omt_byte((luma + rv * cr) >> 24))
+        out.push(omt_byte((luma - gu * cb - gv * cr) >> 24))
+        out.push(omt_byte((luma + bu * cb) >> 24))
+        out.push(if keyed { ((omt_word_at(d, pixels * 2 + i).to_u64() * 255 + 32_767) / 65_535).to_u8() } else { 255 })
+    }
+    .Some(move out)
+}
+
+/// P216 or PA16 as packed 16-bit alpha, Y, Cb and Cr. A pair shares its chroma.
+priv fn omt_deep_codes(v: OmtVideoFrame) -> Option<Vec<u8>> {
+    if !omt_deep_ok(v) { return .None }
+    let pixels = v.width.to_u64() * v.height.to_u64()
+    let keyed = omt_deep_alpha(v)
+    let d = v.data.view_of()
+    let out = Vec.filled(pixels * 8, 0u8)
+    for i in 0..pixels {
+        let a: u64 = if keyed { omt_word_at(d, pixels * 2 + i).to_u64() } else { 65_535 }
+        let chroma = omt_read_u32_le(d, (pixels + i / 2 * 2) * 2).to_u64()
+        std.bytes.store_u64_le_slice(mut out, i * 8, a | (omt_word_at(d, i).to_u64() << 16) | (chroma << 32))
+    }
+    .Some(move out)
+}
+
+priv fn omt_put_float(mut out: Vec<u8>, value: f64) {
+    let bits = value.to_f32().to_bits()
+    for k in 0..4 { out.push(((bits >> (k * 8).to_u32()) & 255).to_u8()) }
+}
+
+/// The picture as straight `Rgba32F` signal, 0 black and 1 white. Codes beyond
+/// black and white stay beyond them. None for anything but the 16-bit formats.
+pub fn omt_to_deep_picture(v: OmtVideoFrame) -> Option<freemix.types.RawVideo> {
+    if !omt_deep_ok(v) || v.frame_rate_num == 0 || v.frame_rate_den == 0 { return .None }
+    let (kr, kb) = omt_weights(omt_sd(v))
+    let kg = 1.0 - kr - kb
+    let w = v.width.to_u64()
+    let pixels = w * v.height.to_u64()
+    let keyed = omt_deep_alpha(v)
+    let multiplied = v.flags.contains(OmtVideoFlags.pre_multiplied())
+    let d = v.data.view_of()
+    let out: Vec<u8> = Vec.with_capacity(pixels * 16)
+    for i in 0..pixels {
+        let pair = pixels + i / 2 * 2
+        let y = (omt_word_at(d, i).to_f64() - OMT_DEEP_BLACK) / OMT_DEEP_LUMA
+        let cb = (omt_word_at(d, pair).to_f64() - OMT_DEEP_MIDDLE) / OMT_DEEP_CHROMA
+        let cr = (omt_word_at(d, pair + 1).to_f64() - OMT_DEEP_MIDDLE) / OMT_DEEP_CHROMA
+        let a = if keyed { omt_word_at(d, pixels * 2 + i).to_f64() / 65_535.0 } else { 1.0 }
+        let r = y + 2.0 * (1.0 - kr) * cr
+        let b = y + 2.0 * (1.0 - kb) * cb
+        let g = (y - kr * r - kb * b) / kg
+        // The engine wants colour that is not multiplied by alpha.
+        let gain = if multiplied && a > 0.0 { 1.0 / a } else { 1.0 }
+        omt_put_float(mut out, r * gain)
+        omt_put_float(mut out, g * gain)
+        omt_put_float(mut out, b * gain)
+        omt_put_float(mut out, a)
+    }
+    let rate = freemix.types.FrameRate { num: v.frame_rate_num.to_u64(), den: v.frame_rate_den.to_u64() }
+    .Some(freemix.types.RawVideo {
+        data: move out
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: w, height: v.height.to_u64() }
+            rate, pixel: .Rgba32F
+            scan: if v.flags.contains(OmtVideoFlags.interlaced()) { .InterlacedTff } else { .Progressive }
+            color: freemix.types.ColorMetadata { primaries: .Rec709, transfer: .Rec709, matrix: .Bt709, range: .Full }
+        }
+        pts_ns: v.timestamp.saturating_mul(100)
+        duration_ns: 1_000_000_000 * rate.den / rate.num
+    })
+}
+
+// ---------------------------------------------------------------- sending
+
+/// Nearest code, halves up. A sample that is not a number becomes the lowest.
+priv fn omt_deep_code(value: f64) -> u16 {
+    if !(value > 0.0) { return 0 }
+    if value >= 65_535.0 { return 65_535 }
+    std.f64.floor(value + 0.5).to_u16()
+}
+
+priv fn omt_put_word(mut out: Vec<u8>, at: u64, code: u16) {
+    out[at * 2] = (code & 255).to_u8()
+    out[at * 2 + 1] = (code >> 8).to_u8()
+}
+
+priv fn omt_float_at(d: [u8], sample: u64) -> f64 { std.f32.from_bits(omt_read_u32_le(d, sample * 4)).to_f64() }
+
+/// One straight full-range `Rgba32F` or `Rgba8` picture as P216, or as PA16
+/// when `alpha` keeps its transparency. Chroma is the mean of each pair.
+pub fn omt_from_deep_picture(p: freemix.types.RawVideo, alpha: bool) -> OmtVideoFrame fails { OmtPeerFault } {
+    let dims = p.format.dims
+    let rate = p.format.rate
+    let float = p.format.pixel == .Rgba32F
+    if dims.width == 0 || dims.height == 0 || dims.width > 16_384 || dims.height > 16_384 || dims.width % 2 != 0
+        || !(float || p.format.pixel == .Rgba8) || rate.num == 0 || rate.den == 0 || rate.num > 1_000_000 || rate.den > 1_000_000
+    {
+        fail OmtPeerFault.Frame
+    }
+    let pixels = dims.width * dims.height
+    let size = pixels * (if alpha { 6u64 } else { 4u64 })
+    if p.data.len() != pixels * (if float { 16u64 } else { 4u64 }) || size > OMT_MAX_FRAME_BYTES - OMT_VIDEO_EXTENDED_HEADER_BYTES {
+        fail OmtPeerFault.Frame
+    }
+    let height = dims.height.to_u32()
+    let space = OmtColorSpace.for_height(height)
+    let (kr, kb) = omt_weights(space == .Bt601)
+    let kg = 1.0 - kr - kb
+    let d = p.data.view_of()
+    let out = Vec.filled(size, 0u8)
+    let i: u64 = 0
+    while i < pixels {
+        let cb = 0.0
+        let cr = 0.0
+        for at in i..i + 2 {
+            let px: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+            for k in 0..4 { px[k] = if float { omt_float_at(d, at * 4 + k) } else { d[at * 4 + k].to_f64() / 255.0 } }
+            let y = kr * px[0] + kg * px[1] + kb * px[2]
+            cb += (px[2] - y) / (2.0 * (1.0 - kb)) / 2.0
+            cr += (px[0] - y) / (2.0 * (1.0 - kr)) / 2.0
+            omt_put_word(mut out, at, omt_deep_code(y * OMT_DEEP_LUMA + OMT_DEEP_BLACK))
+            if alpha { omt_put_word(mut out, pixels * 2 + at, omt_deep_code(px[3] * 65_535.0)) }
+        }
+        omt_put_word(mut out, pixels + i, omt_deep_code(cb * OMT_DEEP_CHROMA + OMT_DEEP_MIDDLE))
+        omt_put_word(mut out, pixels + i + 1, omt_deep_code(cr * OMT_DEEP_CHROMA + OMT_DEEP_MIDDLE))
+        i += 2
+    }
+    let deep = OmtVideoFlags.high_bit_depth().bits
+    OmtVideoFrame {
+        timestamp: omt_ticks(p.pts_ns), codec: if alpha { .Pa16 } else { .P216 }, width: dims.width.to_u32(), height,
+        frame_rate_num: rate.num.to_u32(), frame_rate_den: rate.den.to_u32(),
+        aspect_ratio: dims.width.to_f32() / dims.height.to_f32(),
+        flags: OmtVideoFlags { bits: if alpha { deep | OmtVideoFlags.alpha().bits } else { deep } },
+        color_space: space, data: move out, metadata: [],
+    }
+}
+
+/// A small P216 or PA16 picture for receivers that asked for previews.
+priv fn omt_deep_preview(v: OmtVideoFrame) -> Option<OmtVideoFrame> {
+    if !omt_deep_ok(v) { return .None }
+    let step = ((v.width + OMT_PREVIEW_WIDTH - 1) / OMT_PREVIEW_WIDTH).to_u64()
+    // Whole chroma pairs only.
+    let width = std.num.max<u64>(v.width.to_u64() / step / 2 * 2, 2)
+    let height = std.num.max<u64>(v.height.to_u64() / step, 1)
+    let line = v.width.to_u64() * 2
+    let plane = line * v.height.to_u64()
+    let data: Vec<u8> = Vec.with_capacity(width * height * 6)
+    for y in 0..height {
+        for x in 0..width {
+            let at = y * step * line + x * step * 2
+            data.push_bytes(v.data[at..at + 2])
+        }
+    }
+    for y in 0..height {
+        for x in 0..width / 2 {
+            let at = plane + y * step * line + x * step * 4
+            data.push_bytes(v.data[at..at + 4])
+        }
+    }
+    if v.codec is .Pa16 {
+        for y in 0..height {
+            for x in 0..width {
+                let at = plane * 2 + y * step * line + x * step * 2
+                data.push_bytes(v.data[at..at + 2])
+            }
+        }
+    }
+    .Some(OmtVideoFrame {
+        timestamp: v.timestamp, codec: v.codec, width: width.to_u32(), height: height.to_u32(),
+        frame_rate_num: v.frame_rate_num, frame_rate_den: v.frame_rate_den, aspect_ratio: v.aspect_ratio,
+        flags: OmtVideoFlags { bits: v.flags.bits | OmtVideoFlags.preview().bits },
+        color_space: v.color_space, data: move data, metadata: v.metadata.clone(),
+    })
+}

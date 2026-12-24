@@ -52,10 +52,13 @@ test "overlay inclusion: the inverse gives back the same show, and live edits ha
         assert oin_quiet(mut show, back) == "ok" && show == before
         assert oin_quiet(mut show, edit) == "ok" && show == edited
     }
-    for change in [OverlayDeskChange.ClearQueue, .Off { cut: true }, .Take { source: odk_source(2), cut: false }] {
+    for change in [OverlayDeskChange.Off { cut: true }, .Take { source: odk_source(2), cut: false }] {
         let edit = OverlayDeskEdit { channel: 1, change }
         assert edit.is_live() && overlay_inclusion_inverse(show, edit).is_none()
     }
+    // The queue has undo steps of its own.
+    let queue = OverlayDeskEdit { channel: 1, change: .ClearQueue }
+    assert !queue.is_live() && overlay_inclusion_inverse(show, queue).is_none()
     assert overlay_inclusion_inverse(show, oin_edit(9, 1, true)).is_none()
 }
 

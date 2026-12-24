@@ -28,7 +28,7 @@ priv fn new_peer(raw: i32, kind: Kind, limit: u64, now: u64) -> Peer {
         .Vmix => freemix.api.MAX_TCP_LINE_BYTES + 2,
         .Http | .Status => freemix.api.MAX_HTTP_REQUEST_BYTES,
     }
-    Peer {
+    let peer = Peer {
         raw, kind, started: now, last_write: now, limit,
         rx: freemix.transport.TcpLineSplitter.with_max(maximum),
         pending: [], next_line: 0,
@@ -36,6 +36,9 @@ priv fn new_peer(raw: i32, kind: Kind, limit: u64, now: u64) -> Peer {
         link: .None, vmix: freemix.api.VmixTcpSession.new(),
         closing: false, drop_now: false, reason: .ClientDisconnect,
     }
+    // vMix speaks first.
+    if kind == .Vmix { peer.tx.push_line(freemix.api.vmix_tcp_banner()) }
+    move peer
 }
 
 priv fn queue(mut peer: Peer, text: str, now: u64) -> bool {
@@ -58,8 +61,8 @@ priv fn authenticate(mut peer: Peer, line: str, now: u64) -> bool
     true
 }
 
-priv fn receive(mut peer: Peer, config: Config, mut sequence: u64, now: u64) -> bool needs {
-    std.sys.Net, freemix.api.TokenAuthenticator, freemix.server.SessionServer, freemix.ingress.Authority,
+priv fn receive(mut peer: Peer, config: Config, mut desk: VmixDesk, mut sequence: u64, now: u64) -> bool needs {
+    std.sys.Net, freemix.api.TokenAuthenticator, freemix.server.SessionServer, freemix.api.VmixHost,
 } {
     let http_peer = peer.kind == .Http || peer.kind == .Status
     if (http_peer || (peer.kind == .Control && peer.link is .None))
@@ -72,7 +75,7 @@ priv fn receive(mut peer: Peer, config: Config, mut sequence: u64, now: u64) -> 
         let limit = if room > 4096 { 4096 } else { room }
         let .Some(n) = read_socket(peer.raw, mut peer.rx.buffer, limit) else { return false }
         if n == 0 { return true }
-        if http_peer { return http_input(mut peer, mut sequence, now) }
+        if http_peer { return http_input(mut peer, mut desk, mut sequence, now) }
         let .Ok(lines) = (try peer.rx.extract_lines()) else {
             peer.reason = .ProtocolErrors
             return false
@@ -86,7 +89,7 @@ priv fn receive(mut peer: Peer, config: Config, mut sequence: u64, now: u64) -> 
         peer.next_line += 1
         if peer.kind == .Vmix {
             let .Some(caller) = config.trusted_vmix else { return false }
-            if !vmix_input(mut peer, line, caller, mut sequence, now) { return false }
+            if !vmix_input(mut peer, line, caller, mut desk, mut sequence, now) { return false }
             if peer.closing { break }
         } else if link_session(peer.link) is .Some(id) {
             let report = freemix.server.SessionServer.submit_client_line(id, line, now)
@@ -99,10 +102,10 @@ priv fn receive(mut peer: Peer, config: Config, mut sequence: u64, now: u64) -> 
     true
 }
 
-priv fn publish(mut peer: Peer, now: u64, mut cache: PageCache, mut shared: VmixShared) -> bool
-    needs { freemix.server.SessionServer, freemix.ingress.Authority } {
+priv fn publish(mut peer: Peer, now: u64, trusted: Option<freemix.ingress.CallerContext>, mut cache: PageCache, mut desk: VmixDesk,
+    mut shared: VmixShared) -> bool needs { freemix.server.SessionServer, freemix.api.VmixHost } {
     if peer.closing { return true }
-    if peer.kind == .Vmix { return vmix_events(mut peer, now, mut shared) }
+    if peer.kind == .Vmix { return vmix_events(mut peer, now, trusted, mut desk, mut shared) }
     let lines: Vec<str> = []
     let .Some(link) = std.mem.replace<Option<ControlLink>>(mut peer.link, .None) else { return true }
     let live = pull(mut link, mut lines, now, mut cache)

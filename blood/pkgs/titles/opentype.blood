@@ -1,7 +1,6 @@
 namespace freemix.titles
 
-// What GSUB, GPOS, and GDEF offer beyond the pair and mark tables `TitleFont`
-// keeps. Nothing here is trusted: reads past the file give zero, lists are
+// What GSUB, GPOS, and GDEF offer. Nothing here is trusted: reads past the file give zero, lists are
 // capped, and rules that point outside their table are skipped and reported.
 
 /// Four letters as an OpenType tag.
@@ -11,35 +10,32 @@ fn layout_tag(name: str) -> u64 {
     out
 }
 
-/// One cursive attachment subtable.
-@derive(Copy)
-struct CursiveSubtable {
-    at: u64
-    /// The last glyph of a joined run stays on the baseline, not the first.
-    from_last: bool
-}
-
 /// Where one face keeps its layout rules. Offsets are 0 when absent.
 struct LayoutFace {
+    /// The table that rules are read from: GSUB, or GPOS while placing.
     gsub: u64
     gsub_end: u64
+    /// The lookup type there that only holds a wider offset to another.
+    wide: u64
+    gpos: u64
+    gpos_end: u64
     glyph_count: u64
     /// GDEF glyph classes, mark attachment classes, and mark sets.
     classes: u64
     attach: u64
     sets: u64
-    mark_ligature: Vec<LayoutSubtable>
-    /// Mark placement from the above-base and below-base features of Indic.
-    script_marks: Vec<LayoutSubtable>
-    cursive: Vec<CursiveSubtable>
+    /// Changes of a variable face's positions, away from its default.
+    vary: Option<DeltaStore>
 }
 
-/// One GSUB lookup chosen by a feature.
+/// One lookup chosen by a feature.
 @derive(Copy)
 struct PlanLookup {
     index: u64
     at: u64
     kind: u64
+    /// `kind`, or what its first subtable is when that is only an extension.
+    actual: u64
     flag: u64
     /// Index of the only marks it sees, when the flag asks for a set.
     filter: u64
@@ -60,11 +56,6 @@ const MAX_PLAN_REFERENCES: u64 = 2_048
 /// Counts down the lookup references one script may still follow.
 struct PlanBudget { left: u64 }
 
-/// Subtables a mark or a pair may have to be looked up in.
-fn LayoutFace.tables(face: LayoutFace) -> u64 {
-    face.mark_ligature.len() + face.script_marks.len() + face.cursive.len()
-}
-
 const CLASS_BASE: u64 = 1
 const CLASS_LIGATURE: u64 = 2
 const CLASS_MARK: u64 = 3
@@ -72,19 +63,12 @@ const CLASS_MARK: u64 = 3
 /// Finds the rules of the face whose table directory is at `start`.
 fn LayoutFace.read(data: [u8], start: u64, glyph_count: u64) -> LayoutFace {
     let out = LayoutFace {
-        gsub: 0, gsub_end: 0, glyph_count, classes: 0, attach: 0, sets: 0,
-        mark_ligature: gpos_subtables(data, start, layout_tag("mark"), 5),
-        script_marks: gpos_subtables(data, start, layout_tag("abvm"), 4),
-        cursive: [],
+        gsub: 0, gsub_end: 0, wide: 7, gpos: 0, gpos_end: 0, glyph_count, classes: 0, attach: 0, sets: 0, vary: .None,
     }
-    for found in gpos_subtables(data, start, layout_tag("blwm"), 4) { out.script_marks.push(found) }
-    for found in gpos_subtables(data, start, layout_tag("abvm"), 5) { out.mark_ligature.push(found) }
-    for found in gpos_subtables(data, start, layout_tag("blwm"), 5) { out.mark_ligature.push(found) }
     if font_table(data, start, layout_tag("GPOS")) is .Some(gpos) {
-        let lookups = gpos.0 + be16(data, gpos.0 + 8)
-        for found in gpos_subtables(data, start, layout_tag("curs"), 3) {
-            let lookup = lookups + be16(data, lookups + 2 + found.lookup * 2)
-            out.cursive.push(CursiveSubtable { at: found.at, from_last: be16(data, lookup + 2) % 2 == 1 })
+        if gpos.1 >= 10 && be16(data, gpos.0) == 1 {
+            out.gpos = gpos.0
+            out.gpos_end = gpos.0 + gpos.1
         }
     }
     if font_table(data, start, layout_tag("GSUB")) is .Some(gsub) {
@@ -146,7 +130,7 @@ fn LayoutFace.language(face: LayoutFace, data: [u8], tags: [u64]) -> (u64, u64) 
     (0u64, 0u64)
 }
 
-/// Lookup `index` of GSUB, or `None` when the list does not hold it.
+/// Lookup `index` of the table, or `None` when the list does not hold it.
 fn LayoutFace.lookup(face: LayoutFace, data: [u8], index: u64) -> Option<PlanLookup> {
     let list = face.gsub + be16(data, face.gsub + 8)
     if face.gsub == 0 || index >= be16(data, list) { return .None }
@@ -156,10 +140,10 @@ fn LayoutFace.lookup(face: LayoutFace, data: [u8], index: u64) -> Option<PlanLoo
     let flag = be16(data, at + 2)
     let kind = be16(data, at)
     let actual = kind
-    if kind == 7 && count > 0 { actual = be16(data, at + be16(data, at + 6) + 2) }
+    if kind == face.wide && count > 0 { actual = be16(data, at + be16(data, at + 6) + 2) }
     .Some(PlanLookup {
-        index, at, kind, flag, filter: if (flag & 16) != 0 { be16(data, at + 6 + count * 2) } else { 0 },
-        count: std.num.min(count, MAX_LAYOUT_SUBTABLES), reverse: actual == 8, mask: 0, local: false,
+        index, at, kind, actual, flag, filter: if (flag & 16) != 0 { be16(data, at + 6 + count * 2) } else { 0 },
+        count: std.num.min(count, MAX_LAYOUT_SUBTABLES), reverse: actual == 8 && face.wide == 7, mask: 0, local: false,
     })
 }
 

@@ -1,0 +1,115 @@
+namespace freemix.automation
+
+// Tally packets of the TSL UMD protocols 3.1 and 5.0, as published by TSL
+// Products in "TSL UMD Protocols" (19/09/09). Only what goes out over UDP.
+//
+//   3.1  HEADER 0x80 + address, CONTROL, 16 characters of ASCII
+//   5.0  PBC, VER, FLAGS, SCREEN, then for each display INDEX, CONTROL,
+//        LENGTH, TEXT. 16-bit values have their low byte first. The DLE/STX
+//        frame is for byte streams, so a datagram has none.
+
+pub const TSL31_BYTES: u64 = 18
+pub const TSL31_MAX_ADDRESS: u16 = 126
+/// 0xFFFF would mean every display, or every screen.
+pub const TSL50_MAX_INDEX: u16 = 65_534
+/// The protocol's own limit.
+pub const TSL50_MAX_BYTES: u64 = 2_048
+/// Characters of 5.0 text: ASCII bytes or UTF-16 units.
+pub const TSL50_MAX_TEXT: u64 = 32
+priv const TSL50_HEAD_BYTES: u64 = 6
+
+/// The lamp values of 5.0. Red and green are its two bits.
+@derive(Copy, Eq, Show)
+pub enum TslLamp { Off, Red, Green, Amber }
+
+pub fn TslLamp.of(red: bool, green: bool) -> TslLamp {
+    if red && green { .Amber } else if red { .Red } else if green { .Green } else { .Off }
+}
+
+priv fn TslLamp.bits(lamp: TslLamp) -> u16 { match lamp { .Off => 0, .Red => 1, .Green => 2, .Amber => 3 } }
+
+pub struct TslDisplay {
+    pub index: u16
+    pub control: u16
+    /// Already encoded for the packet's FLAGS.
+    pub text: Vec<u8>
+}
+
+/// `brightness` is 0 for dark, 1 for a seventh, 2 for a half and 3 for full.
+/// The 3.1 text sets bit 5 alone for a seventh and bit 4 alone for a half.
+pub fn tsl31_control(tallies: [bool; 4], brightness: u8) -> u8 {
+    let out: u8 = match brightness { 0 => 0x00, 1 => 0x20, 2 => 0x10, _ => 0x30 }
+    for i in 0..4 { if tallies[i] { out = out | (1u8 << i.to_u8()) } }
+    out
+}
+
+pub fn tsl50_control(left: TslLamp, text: TslLamp, right: TslLamp, brightness: u8) -> u16 {
+    right.bits() | (text.bits() << 2) | (left.bits() << 4) | (std.num.min(brightness, 3).to_u16() << 6)
+}
+
+/// One `?` for each character that ASCII cannot show.
+priv fn tsl_ascii(text: str, limit: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in std.text.chars(text) {
+        if out.len() >= limit { break }
+        out.push(if c >= 32 && c < 127 { c.to_u8() } else { '?' })
+    }
+    out
+}
+
+/// Exactly 16 characters, filled with spaces.
+pub fn tsl31_text(text: str) -> Vec<u8> {
+    let out = tsl_ascii(text, 16)
+    while out.len() < 16 { out.push(' ') }
+    out
+}
+
+/// At most `TSL50_MAX_TEXT` units. A character of two units is never split.
+pub fn tsl50_text(text: str, unicode: bool) -> Vec<u8> {
+    if !unicode { return tsl_ascii(text, TSL50_MAX_TEXT) }
+    let out: Vec<u8> = []
+    for c in std.text.chars(text) {
+        let code: u32 = if c < 32 || c == 127 { 32 } else { c }
+        let units: Vec<u16> = if code < 0x1_0000 { [code.to_u16()] } else {
+            let rest = code - 0x1_0000
+            [(0xD800 + (rest >> 10)).to_u16(), (0xDC00 + (rest & 0x3FF)).to_u16()]
+        }
+        if out.len() + units.len() * 2 > TSL50_MAX_TEXT * 2 { break }
+        for unit in units { tsl_u16(mut out, unit) }
+    }
+    out
+}
+
+priv fn tsl_u16(mut out: Vec<u8>, value: u16) {
+    out.push((value & 0xFF).to_u8())
+    out.push((value >> 8).to_u8())
+}
+
+/// `text` comes from `tsl31_text`.
+pub fn tsl31_packet(address: u16, control: u8, text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x80u8 + std.num.min(address, TSL31_MAX_ADDRESS).to_u8(), control & 0x3F]
+    for i in 0..16 { out.push(if i < text.len() { text[i] & 0x7F } else { ' ' }) }
+    out
+}
+
+/// What one display adds to a packet.
+priv fn tsl50_display_bytes(display: TslDisplay) -> u64 { 6 + display.text.len() }
+
+/// The caller keeps the displays within `TSL50_MAX_BYTES`.
+pub fn tsl50_packet(screen: u16, unicode: bool, displays: [TslDisplay]) -> Vec<u8> {
+    let size: u64 = TSL50_HEAD_BYTES
+    for display in displays { size += tsl50_display_bytes(display) }
+    let out: Vec<u8> = []
+    // The byte count does not include itself.
+    tsl_u16(mut out, (size - 2).to_u16())
+    out.push(0)
+    out.push(if unicode { 1 } else { 0 })
+    tsl_u16(mut out, screen)
+    for display in displays {
+        tsl_u16(mut out, display.index)
+        tsl_u16(mut out, display.control)
+        tsl_u16(mut out, display.text.len().to_u16())
+        for b in display.text { out.push(b) }
+    }
+    out
+}

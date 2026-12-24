@@ -177,7 +177,7 @@ test "authoring mount: the padlock of a shown input holds its overlay's settings
 
 priv fn am_accepted(show: ShowState, command: EngineCommand) -> bool { step(show, command).accepted() }
 
-test "authoring mount: the overlay desk is live and tells of queue edits once" {
+test "authoring mount: the overlay desk tells of queue edits once, and each is one undo step" {
     let base = ld_undo(ok(ShowState.demo(), .RenameInput { input: input4(), name: "Wide" }).show)
     let seen = base.history.clone()
     let source = OverlayDeskSource { input: input3(), generation: base.inputs[2].generation }
@@ -195,7 +195,7 @@ test "authoring mount: the overlay desk is live and tells of queue edits once" {
     assert left.events == told && left.show.switcher.overlays[0].queue == [input3()]
     let clear = ok(left.show, am_desk(.ClearQueue))
     assert clear.events == told && ok(clear.show, am_desk(.ClearQueue)).events.is_empty()
-    assert am_class(clear) == .Some(.LiveOperation) && clear.show.history == seen
+    assert am_class(clear) == .Some(.ProjectEdit) && clear.show.history.undo.len() == seen.undo.len() + 4
     assert ld_issue(clear.show, am_desk(.Next { input: input3() })) == "conflict queue overlay_queue_empty"
 }
 

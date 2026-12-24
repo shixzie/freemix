@@ -1,0 +1,62 @@
+namespace freemix.daemon_statistics
+
+/// Why a counter has no value. It is never reported as zero instead.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Absence {
+    /// This system does not expose the counter.
+    NotExposed
+    /// It is exposed, but what it says cannot be true or cannot be read.
+    Garbled
+    /// A rate that needs a second sample.
+    FirstSample
+    /// A time until something runs out, while it does not.
+    Steady
+    /// This program has no reader for it on this platform.
+    NoReader
+}
+
+pub fn Absence.token(a: Absence) -> str {
+    match a {
+        .NotExposed => "not_exposed",
+        .Garbled => "garbled",
+        .FirstSample => "first_sample",
+        .Steady => "steady",
+        .NoReader => "no_reader",
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Gauge {
+    Value(u64)
+    Unavailable(Absence)
+}
+
+pub fn Gauge.get(g: Gauge) -> Option<u64> {
+    match g { .Value(n) => .Some(n), .Unavailable(_) => .None }
+}
+
+pub fn Gauge.is_known(g: Gauge) -> bool { g is .Value(_) }
+
+/// Why there is no value; a known one answers `FirstSample`.
+pub fn Gauge.reason(g: Gauge) -> Absence {
+    match g { .Unavailable(why) => why, .Value(_) => .FirstSample }
+}
+
+/// A file that was there but did not parse is garbled.
+pub fn gauge_of(value: Option<u64>) -> Gauge {
+    match value { .Some(n) => .Value(n), .None => .Unavailable(.Garbled) }
+}
+
+/// Growth of a counter. One that went back was reset, so its rate starts over.
+pub fn gauge_rate(before: Gauge, now: Gauge, elapsed_ns: u64) -> Gauge {
+    match (before, now) {
+        (_, .Unavailable(why)) => .Unavailable(why),
+        (.Unavailable(_), .Value(_)) => .Unavailable(.FirstSample),
+        (.Value(a), .Value(b)) => {
+            if elapsed_ns == 0 || b < a { return .Unavailable(.FirstSample) }
+            let rate = (b - a).to_f64() * 1_000_000_000.0 / elapsed_ns.to_f64()
+            if rate >= 9_000_000_000_000_000_000.0 { return .Unavailable(.Garbled) }
+            .Value(std.f64.round(rate).to_u64())
+        }
+    }
+}

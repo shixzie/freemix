@@ -36,6 +36,8 @@ priv fn script_desk_row(show: freemix.engine.ShowState, held: freemix.engine.Scr
                 }
                 out.needs_edit = needs.contains(.EditProject)
                 out.needs_audio = needs.contains(.ControlAudio)
+                out.capabilities = program.capabilities().words()
+                out.declared = program.is_declared()
             },
             .Err(why) => out.syntax = .Some(freemix.protocol.ScriptDeskPlace {
                 line: std.num.max(why.at.line, 1u32), column: std.num.max(why.at.column, 1u32) }),

@@ -1,0 +1,89 @@
+namespace freemix_cli_main
+
+test "output group: the CLI takes names, kinds and a retry key, and refuses the rest" {
+    let call = remote_parsed("127.0.0.1:9 outputs start stream:3 recorder:1 --retry-key night-1 --wait --json")?
+    let .Group { line } = call.action else { assert false; return }
+    assert line.action == .Start && !line.streams && line.outputs.map({ o => o.token() }) == ["stream:3", "recorder:1"].to_vec()
+    assert call.retry_key == .Some("night-1") && call.wait && call.json
+    assert remote_parsed("127.0.0.1:9 outputs stop all")?.action is .Group { line } && line.streams && line.recorders
+    for bad in ["outputs", "outputs start", "outputs run all", "outputs start camera:1", "outputs start recorder:3", "outputs stop --wait",
+        "stream start 3 --retry-key a"] { assert remote_refused("127.0.0.1:9 ${bad}") }
+}
+
+priv fn ogx_row(id: u64) -> freemix.protocol.OutputGroupResult {
+    freemix.protocol.OutputGroupResult { output: .Stream { target: freemix.protocol.WireStreamTargetId { value: id } }, outcome: .Started }
+}
+
+priv fn ogx_sample(id: u64, realized: freemix.protocol.StreamRealizedState, failure: Option<freemix.protocol.OutputFailure> = .None)
+    -> freemix.protocol.StreamStatusSample {
+    freemix.protocol.StreamStatusSample {
+        target: freemix.protocol.WireStreamTargetId { value: id }, realized, connected: realized is .Live, muxed_bytes: 0, enqueued_pairs: 0,
+        dropped_pairs: 0, reconnects: 0, uptime_ms: 0, bitrate_kbps: 0, failure, local: .None,
+    }
+}
+
+test "output group: --wait answers when every output has settled and names all that failed" {
+    let action: RemoteAction = .Group { line: freemix.protocol.OutputGroupLine { action: .Start } }
+    let rows = [ogx_row(1), ogx_row(2), ogx_row(3)].to_vec()
+    let broken: Option<freemix.protocol.OutputFailure> = .Some(freemix.protocol.OutputFailure.new(.DiskFull))
+    let reports = RemoteReports { live_lan: .None, recorders: [], seen: true,
+        streams: [ogx_sample(1, .Live), ogx_sample(2, .Failed, broken), ogx_sample(3, .Starting)] }
+    assert output_group_reached(reports, action, rows) is .None
+    reports.streams[2] = ogx_sample(3, .Failed, broken)
+    assert output_group_reached(reports, action, rows) is .Some(.Err(why)) && why.contains("stream:2") && why.contains("stream:3") && !why.contains("stream:1")
+    reports.streams = [ogx_sample(1, .Live), ogx_sample(2, .Live), ogx_sample(3, .Live)]
+    assert output_group_reached(reports, action, rows) is .Some(.Ok(_))
+}
+
+test "output group: the CLI and the daemon's socket agree on every outcome, and a repeated key acts once" {
+    let bindings: Vec<freemix.api.TokenBinding> = [remote_binding(OPERATOR, 2, .Operator), remote_binding(VIEWER, 3, .Viewer)].to_vec()
+    let config = freemix.session_io.Config { ports: freemix.session_io.Ports { control: .Some(0) } }
+    let project = default_project("Test")?
+    let show = freemix.engine.from_project(project)?
+    // Recorder 2 was not allowed at launch.
+    show.switcher.recorders[0].armed = true
+    let core = freemix.control.ControlCore.new(show, project, freemix.control.ControlConfig.demo())
+    provide {
+        std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.tasks.PoolTasks,
+        std.sys.Stdio.Capture, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        freemix.ingress.Authority.ControlWith(core), freemix.api.TokenAuthenticator.Memory(bindings),
+        freemix.session_io.BearerRoles, freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, freemix.session_io.SessionIo.Live(config),
+    } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let port = freemix.session_io.SessionIo.open()?.control ?? 0
+        defer freemix.session_io.SessionIo.close()
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server = fork {
+                while !stop.load(.Acquire) {
+                    let _ = freemix.session_io.SessionIo.poll_once(std.sys.Clock.now() / 1_000_000)
+                    std.tasks.sleep(std.time.millis(1)) ?? ()
+                }
+            }
+            defer server.join_ok()
+            defer stop.store(true, .Release)
+            let denied = remote_as(VIEWER, port, "outputs start recorder:1")?
+            assert denied.exit_code != 0 && freemix.ingress.Authority.snapshot()?.revision == 0
+            let half = remote_as(OPERATOR, port, "outputs start recorders --retry-key night")?
+            assert half.exit_code == 3 && half.stderr.contains("recorder:1 started") && half.stderr.contains("recorder:2 not_armed")
+            let state = freemix.ingress.Authority.snapshot()?
+            assert state.revision == 1 && state.recordings[0].desired_active && !state.recordings[1].desired_active
+            let again = remote_as(OPERATOR, port, "outputs start recorders --retry-key night")?
+            assert again == half && freemix.ingress.Authority.snapshot()?.revision == 1
+            let off = remote_as(OPERATOR, port, "outputs stop recorder:1 --json")?
+            assert off.exit_code == 0 && off.stdout.contains("\"outcome\":\"stopped\"") && off.stdout.contains("recorder:1")
+            assert !freemix.ingress.Authority.snapshot()?.recordings[0].desired_active
+        }
+    }
+}
+
+test "output group: the agent method validates names and returns an outcome for each output" {
+    let plan = asw_plan("outputs.group", r#"{"action":"retry","outputs":["stream:5","recorder:1"]}"#)?
+    assert plan is .Change(.OutputGroup { operation }) && operation.action == .Retry && operation.outputs.len() == 2
+    for bad in [r#"{"action":"start","outputs":[]}"#, r#"{"action":"start","outputs":["stream:1","stream:1"]}"#,
+        r#"{"action":"start","outputs":["camera:1"]}"#, r#"{"action":"start","outputs":[1]}"#, r#"{"action":"run","outputs":["stream:1"]}"#] {
+        assert (try asw_plan("outputs.group", bad)).is_err()
+    }
+    let text = std.json.encode(agent_group_outcomes([ogx_row(5)]))
+    assert text.contains("stream:5") && text.contains("started") && text.contains("true")
+}

@@ -1,0 +1,94 @@
+namespace freemix_cli_main
+
+// Changes of single reel clips by their ID, and events from ISO files.
+
+priv fn agent_reel_clip_specs(mut out: Vec<AgentSpec>) {
+    let reel = agent_param("reel", .Id, "Reel ID from reels.list.")
+    let clip = agent_param("clip", .Id, "The clip's ID from reels.get. It stays when other clips move.", true)
+    let last = freemix.protocol.MAX_REEL_CLIPS.to_i64() - 1
+    let position = agent_param("position", .Int { low: 0, high: last }, "The clip's position from 0, instead of 'clip'. Needs 'fingerprint'.", true)
+    let base = agent_param("fingerprint", .Text { bytes: 20 }, "With 'position': the reel's fingerprint from the reels.get it was read from.", true)
+    out.push(agent_spec("reels.moveClip", "Move one clip of a reel. The others keep their order.", .Graphics, "replay", true, [
+        reel.clone(), clip.clone(), position.clone(), base.clone()
+        agent_param("to", .Int { low: 0, high: last }, "New position from 0, counted without the clip itself.")
+    ]))
+    out.push(agent_spec("reels.removeClip", "Remove one clip of a reel. reels.undo brings it back.", .Graphics, "replay", true, [
+        reel.clone(), clip.clone(), position.clone(), base.clone()
+    ]))
+    out.push(agent_spec("reels.replaceClip", "Give one clip new settings. It keeps its ID and place.", .Graphics, "replay", true, [
+        reel, clip, position, base
+        agent_param("settings", .Array { limit: 1 }, "One object with the fields that reels.set takes for a clip.")
+    ]))
+    out.push(agent_spec("reels.undo", "Take back the last change of any reel, whoever made it. Clips keep their IDs.", .Graphics, "replay", true))
+    out.push(agent_spec("reels.redo", "Make the reel change again that reels.undo took back.", .Graphics, "replay", true))
+}
+
+priv fn agent_clip_id(args: std.json.Value) -> u64 fails { AgentError } {
+    let id = agent_id(args, "clip")?
+    if id > freemix.protocol.MAX_REEL_CLIP_ID { fail agent_bad("clip") }
+    id
+}
+
+/// An ID needs no fingerprint: it cannot come to mean another clip.
+priv fn agent_clip_ref(args: std.json.Value) -> freemix.protocol.ReelClipRef fails { AgentError } {
+    if agent_has(args, "clip") {
+        if agent_has(args, "position") || agent_has(args, "fingerprint") {
+            fail agent_error("invalid_argument", "Name the clip by 'clip', or by 'position' and 'fingerprint'.")
+        }
+        return .Id { id: agent_clip_id(args)? }
+    }
+    if !agent_has(args, "position") || !agent_has(args, "fingerprint") {
+        fail agent_error("invalid_argument", "Name the clip by 'clip', or by 'position' and 'fingerprint'.")
+    }
+    let last = freemix.protocol.MAX_REEL_CLIPS.to_i64() - 1
+    .Position { position: agent_replay_number(args, "position", 0, last, 0)?.to_u32(), fingerprint: agent_counter(args, "fingerprint")? }
+}
+
+priv fn agent_reel_clip_operation(path: str, args: std.json.Value) -> freemix.protocol.ReelOperation fails { AgentError } {
+    if path == "reels.undo" { return .Undo }
+    if path == "reels.redo" { return .Redo }
+    let change: freemix.protocol.ReelClipChange = match path {
+        "reels.moveClip" => {
+            let last = freemix.protocol.MAX_REEL_CLIPS.to_i64() - 1
+            let to = agent_int(args, "to")?
+            if to < 0 || to > last { fail agent_bad("to") }
+            .Move { to: to.to_u32() }
+        }
+        "reels.removeClip" => .Remove,
+        "reels.replaceClip" => {
+            if agent_replay_rows(args, "settings", 1)? != 1 { fail agent_bad("settings") }
+            let clip = agent_reel_clip(agent_replay_row(args, "settings", 0)?) catch { e => fail agent_replay_row_error("settings", 0, e) }
+            clip.id = .None
+            .Replace { clip }
+        }
+        _ => fail agent_unsupported(),
+    }
+    let operation: freemix.protocol.ReelOperation = .Clip {
+        edit: freemix.protocol.ReelClipEdit { reel: agent_id(args, "reel")?, clip: agent_clip_ref(args)?, change }
+    }
+    if !operation.is_valid() { fail agent_error("invalid_argument", "These clip settings do not fit together.") }
+    operation
+}
+
+priv fn agent_recorded_capture(args: std.json.Value) -> freemix.protocol.ReplayOperation fails { AgentError } {
+    let range = freemix.protocol.RecordedRange {
+        session: agent_text(args, "session")?, in_timecode: agent_text(args, "in")?, out_timecode: agent_text(args, "out")?
+    }
+    if !range.is_valid() { fail agent_error("invalid_argument", "Pass a session ID and two different timecodes, HH:MM:SS:FF.") }
+    let inputs: Vec<freemix.protocol.WireInputId> = []
+    if agent_has(args, "inputs") {
+        for i in 0..agent_replay_rows(args, "inputs", freemix.protocol.MAX_REPLAY_RECORD_SOURCES)? {
+            let row = agent_replay_row(args, "inputs", i)?
+            let n = if row is .Str { value: text } { std.num.parse_u64(text) ?? 0 } else { 0 }
+            if n == 0 { fail agent_bad("inputs") }
+            inputs.push(freemix.protocol.WireInputId { value: n })
+        }
+    }
+    let name: Option<str> = .None
+    if agent_has(args, "name") {
+        let text = agent_text(args, "name")?
+        if !freemix.protocol.replay_event_name_is_valid(text) { fail agent_bad("name") }
+        name = .Some(text)
+    }
+    .CaptureRecorded { range, inputs, name }
+}

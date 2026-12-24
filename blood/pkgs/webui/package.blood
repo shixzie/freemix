@@ -3,6 +3,7 @@ Package {
     ffi: Ffi { symbols: ["fm_web_*"] }
     deps: [
         Dep { name: "freemix.types" }
+        Dep { name: "freemix.catalog" }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }

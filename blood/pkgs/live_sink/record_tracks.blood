@@ -1,6 +1,7 @@
 namespace freemix.live_sink
 
-// Named audio tracks inside one recording (AU-010). The sound pipe carries
+// Named audio tracks inside one recording (AU-010) or one SRT stream (IN-017),
+// where MPEG-TS gives each its own PID but carries no names. The sound pipe carries
 // one interleaved block per frame: the ordinary stereo mix first, then every
 // track's channels. FFmpeg reads that one stream and copies channels out of it
 // for each track, so all tracks share one clock, one file and, in a managed
@@ -13,10 +14,12 @@ pub const SINK_MAX_TRACKS: u64 = freemix.record.MAX_RECORDER_TRACKS - 1
 
 @derive(Copy, Eq, Show)
 pub enum SinkTrackCodec {
-    /// Mono or stereo tracks, in either container.
+    /// Mono or stereo in a file. Over SRT also surround, up to 7.1.
     Aac
     /// Lossless and up to 16 channels, only in Matroska.
     Pcm24
+    /// Up to 5.1, only over SRT.
+    Ac3
 }
 
 @derive(Eq, Show)
@@ -48,24 +51,31 @@ pub fn sink_audio_channels(tracks: Option<SinkTracks>) -> u64 {
 /// Everything the container, a managed recording or the pipe could not honour.
 /// `target` and `recording` are the spec's own.
 pub fn check_sink_tracks(t: SinkTracks, target: SinkTarget, recording: Option<RecordPlan>) fails { SinkError } {
-    let container = match target {
-        .File { container, .. } => container
-        .Segments { container, .. } => container
-        _ => fail SinkError.InvalidSpec { detail: "audio tracks need a file recording" }
+    let container: Option<SinkContainer> = match target {
+        .File { container, .. } => .Some(container)
+        .Segments { container, .. } => .Some(container)
+        .Srt { .. } => .None
+        _ => fail SinkError.InvalidSpec { detail: "audio tracks need a file recording or an SRT stream" }
     }
-    if t.codec == .Pcm24 && (container != .Mkv || recording is .Some(_)) {
+    if t.codec == .Pcm24 && (container != .Some(.Mkv) || recording is .Some(_)) {
         bad("PCM tracks need a Matroska recording")?
     }
-    if t.tracks.is_empty() || t.tracks.len() > SINK_MAX_TRACKS { bad("a recording has 1 to ${SINK_MAX_TRACKS} extra audio tracks")? }
+    if t.codec == .Ac3 && container.is_some() { bad("AC-3 tracks need an SRT stream")? }
+    if t.tracks.is_empty() || t.tracks.len() > SINK_MAX_TRACKS { bad("an output has 1 to ${SINK_MAX_TRACKS} extra audio tracks")? }
     if !freemix.record.valid_track_name(t.main) { bad("an audio track name is empty, too long or has a control character")? }
     let names: Vec<str> = [std.text.ascii_lower_str(t.main)]
-    let widest: u64 = if t.codec == .Aac { 2 } else { freemix.record.MAX_TRACK_CHANNELS }
+    let widest: u64 = match t.codec {
+        .Aac => if container.is_some() { 2 } else { 8 }
+        .Pcm24 => freemix.record.MAX_TRACK_CHANNELS
+        .Ac3 => 6
+    }
     for track in t.tracks {
         if !freemix.record.valid_track_name(track.name) { bad("an audio track name is empty, too long or has a control character")? }
         let name = std.text.ascii_lower_str(track.name)
         if names.contains(name) { bad("two audio tracks share a name")? }
         names.push(name)
         between(track.channels, 1, widest, "channels of an audio track")?
+        if t.codec != .Pcm24 && surround_layout(track.channels).is_none() { bad("an encoded track has 1 to 6 or 8 channels")? }
     }
     if t.channels() > SINK_MAX_AUDIO_CHANNELS { bad("the audio tracks have over ${SINK_MAX_AUDIO_CHANNELS} channels")? }
 }
@@ -73,15 +83,32 @@ pub fn check_sink_tracks(t: SinkTracks, target: SinkTarget, recording: Option<Re
 /// Whether FFmpeg's `-filters` and `-encoders` listings have what tracks need.
 priv fn track_tools(filters: str, encoders: str) -> bool { listed(filters, "pan") && listed(encoders, "pcm_s24le") }
 
+/// FFmpeg's layout for an encoded track, whose channels are in WAV order: left,
+/// right, centre, LFE, the back pair and then the side pair. 3.0 has no LFE, 4.0
+/// has one back channel, and 5.0 is 5.1 without LFE.
+priv fn surround_layout(width: u64) -> Option<str> {
+    match width {
+        1 => .Some("mono"), 2 => .Some("stereo"), 3 => .Some("3.0"), 4 => .Some("4.0"), 5 => .Some("5.0")
+        6 => .Some("5.1"), 8 => .Some("7.1"), _ => .None
+    }
+}
+
 /// Copies `width` channels from `first` on. Ones and single inputs only, which
-/// FFmpeg remaps without touching a sample.
-priv fn track_filter(first: u64, width: u64) -> str {
-    let out = if width == 1 { "pan=mono" } else if width == 2 { "pan=stereo" } else { "pan=${width}c" }
+/// FFmpeg remaps without touching a sample. PCM channels have no positions.
+priv fn track_filter(first: u64, width: u64, codec: SinkTrackCodec = .Pcm24) -> str {
+    let named: Option<str> = if codec == .Pcm24 && width > 2 { .None } else { surround_layout(width) }
+    let out = "pan=${named ?? "${width}c"}"
     for i in 0..width { out.push("|c${i}=c${first + i}") }
     out
 }
 
+/// AC-3 has a fixed list of rates, so each width gets its usual one.
+priv fn ac3_kbps(width: u64) -> u64 {
+    match width { 1 => 96, 2 => 192, 3 => 320, 4 => 384, _ => 448 }
+}
+
 priv fn track_kbps(width: u64, audio_kbps: u64) -> u64 {
+    if width > 2 { return std.num.min<u64>(audio_kbps * width / 2, width * 160) }
     if width == 1 { std.num.max<u64>(32, audio_kbps / 2) } else { audio_kbps }
 }
 
@@ -101,10 +128,11 @@ priv fn add_track_codecs(mut args: Vec<str>, t: SinkTracks, audio_kbps: u64) {
     for i in 0..t.tracks.len() {
         let track = t.tracks[i]
         let n = i + 1
-        add(mut args, ["-filter:a:${n}", track_filter(first, track.channels)])
+        add(mut args, ["-filter:a:${n}", track_filter(first, track.channels, t.codec)])
         match t.codec {
             .Aac => add(mut args, ["-c:a:${n}", "aac", "-b:a:${n}", "${track_kbps(track.channels, audio_kbps)}k"])
             .Pcm24 => add(mut args, ["-c:a:${n}", "pcm_s24le"])
+            .Ac3 => add(mut args, ["-c:a:${n}", "ac3", "-b:a:${n}", "${ac3_kbps(track.channels)}k"])
         }
         add(mut args, [
             "-metadata:s:a:${n}", "title=${track.name}", "-metadata:s:a:${n}", "handler_name=${track.name}",
@@ -121,7 +149,9 @@ priv fn add_main_pair(mut args: Vec<str>) { add(mut args, ["-af", track_filter(0
 pub fn SinkTracks.kbps(t: SinkTracks, audio_kbps: u64) -> u64 {
     let n: u64 = 0
     for track in t.tracks {
-        n += match t.codec { .Aac => track_kbps(track.channels, audio_kbps), .Pcm24 => track.channels * 1152 }
+        n += match t.codec {
+            .Aac => track_kbps(track.channels, audio_kbps), .Pcm24 => track.channels * 1152, .Ac3 => ac3_kbps(track.channels)
+        }
     }
     n
 }

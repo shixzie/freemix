@@ -223,7 +223,7 @@ priv fn mark_now(w: Worker, mark: Option<i64>, mut lost: u64) -> Option<i64> {
 /// Brings the decks back after `mount_replay`. An unusable file is moved to `decks.json.damaged`
 /// and the decks start empty, because recording must not wait for them.
 priv fn resume_decks(mut w: Worker) needs { std.sys.Fs } {
-    for e in w.store.state.events.events { w.last_event = std.num.max<u64>(w.last_event, e.id.value) }
+    w.last_event = std.num.max<u64>(w.last_event, freemix.replay.ReplayState.newest_event(w.store.state))
     w.decks_saved = saved_decks(w)
     let path = decks_path(w)
     let found: Option<SavedDecks> = match (try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_DECKS_BYTES)) {
@@ -242,6 +242,7 @@ priv fn resume_decks(mut w: Worker) needs { std.sys.Fs } {
     }
     let lost: u64 = 0
     w.last_event = std.num.max<u64>(w.last_event, saved.last_event)
+    w.store.state.last_event = w.last_event
     w.decks.linked = saved.linked
     w.marks.mark_in_ns = mark_now(w, saved.mark_in_ns, mut lost)
     w.marks.mark_out_ns = mark_now(w, saved.mark_out_ns, mut lost)
@@ -254,9 +255,13 @@ priv fn resume_decks(mut w: Worker) needs { std.sys.Fs } {
 /// Runs an action and answers only once what it did to the decks is saved as well.
 priv fn act_on(mut w: Worker, action: ReplayAction) -> ReplayDone
     needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
+    // A wheel must not write a file with every tick. `keep_decks_later` follows it.
+    if action is .Turn { .. } | .Shuttle { .. } { return apply_action(mut w, action)? }
     need_space(mut w, action)?
     let before = saved_decks(w)
     let done = apply_action(mut w, action)?
+    // An event, a reel or an export may have been the last to need one.
+    w.store.release_recordings()
     if saved_decks(w) != before {
         if (try keep_decks(mut w, .Stable)) is .Err(e) { fail LiveReplayError.Unsaved { done, detail: "save decks: ${e}" } }
     }

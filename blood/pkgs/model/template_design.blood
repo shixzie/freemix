@@ -81,6 +81,8 @@ pub enum SavedDesignKind {
     /// Runs on title time, or on the named production clock.
     Clock { production: Option<str>, down: bool, start_value_ms: u64, starts_at_ms: u64, format: SavedDesignClockFormat }
     Ticker { field: TitleFieldId, right: bool, speed: u32, gap_px: u32, starts_at_ms: u64 }
+    /// A still SVG drawing, kept as its own text.
+    Drawing { svg: str }
 }
 
 @derive(Eq, Show, std.Json)
@@ -97,6 +99,7 @@ pub struct SavedDesignElement {
     pub style: SavedDesignStyle
     @std.Json(omit_empty: true) pub color_field: Option<TitleFieldId> = .None
     pub kind: SavedDesignKind
+    @std.Json(omit_empty: true) pub masks: Vec<SavedDesignMask> = []
 }
 
 @derive(Eq, Show, std.Json)
@@ -122,6 +125,7 @@ pub struct SavedDesignGroup {
     pub elements: Vec<SavedTitleElement>
     pub visible: bool = true
     pub opacity: u8 = 255
+    @std.Json(omit_empty: true) pub mask: Option<SavedDesignMask> = .None
 }
 
 /// One title input's own design. While it is there the input has no template
@@ -215,13 +219,16 @@ priv fn check_design_element(design: SavedTitleDesign, element: SavedDesignEleme
             design_source(design, field, false, false)?
             design_range(speed >= 1 && speed <= 100_000 && gap_px <= 4_096, "design.elements.ticker")?
         },
+        .Drawing { svg } => check_design_drawing(svg)?,
     }
+    check_element_masks(design, element)?
 }
 
 priv fn check_design_groups(design: SavedTitleDesign) fails { ModelError } {
     let members: Map<u64, bool> = Map.new()
     for group in design.groups {
         design_name("design.groups.name", group.name)?
+        if group.mask is .Some(mask) { check_design_mask(design, mask)? }
         for element in group.elements {
             if members.contains(element.value) { fail ModelError.DuplicateReference { what: "design.groups.elements" } }
             members.insert(element.value, true)

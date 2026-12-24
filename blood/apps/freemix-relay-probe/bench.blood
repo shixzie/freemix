@@ -1,0 +1,103 @@
+namespace freemix_relay_probe
+
+// Which codec the relay should use: size, error and time of the ones this
+// tree has, on the same two pictures.
+
+priv const BENCH_RUNS: u64 = 9
+
+/// Slopes and hard edges, with `grain` levels of noise as a camera adds.
+priv fn bench_scene(w: u64, h: u64, grain: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    let dice: u64 = 0x9e37_79b9_7f4a_7c15
+    for y in 0..h {
+        for x in 0..w {
+            dice = dice ^ (dice << 13)
+            dice = dice ^ (dice >> 7)
+            dice = dice ^ (dice << 17)
+            let noise = (dice >> 40) % grain
+            let edge = if (x / 40 + y / 56) % 3 == 0 { 60u64 } else { 0 }
+            out.push((20 + x * 140 / w + edge + noise).to_u8())
+            out.push((30 + y * 150 / h + edge + noise).to_u8())
+            out.push((40 + (x + y) * 120 / (w + h) + noise).to_u8())
+            out.push(255)
+        }
+    }
+    out
+}
+
+/// PSNR over red, green and blue, in hundredths of a decibel.
+priv fn bench_psnr(a: [u8], b: [u8]) -> u64 {
+    if a.len() != b.len() { return 0 }
+    let sum: u64 = 0
+    for i in 0..a.len() {
+        if i % 4 == 3 { continue }
+        let d = a[i].to_i64() - b[i].to_i64()
+        sum += (d * d).to_u64()
+    }
+    if sum == 0 { return 9_999 }
+    let mean = sum.to_f64() / (a.len() / 4 * 3).to_f64()
+    (1_000.0 * std.f64.log10(65_025.0 / mean)).to_u64()
+}
+
+priv fn bench_middle(mut times: Vec<u64>) -> u64 {
+    times.sort()
+    times[times.len() / 2] / 1_000
+}
+
+priv fn bench_line(what: str, size: u64, psnr: u64, encode: u64, decode: u64) needs { std.sys.Stdio } {
+    say("${what} bytes=${size} mbit_at_30=${size * 240 / 1_000_000} psnr=${psnr / 100}.${psnr % 100 / 10} encode_us=${encode} decode_us=${decode}")
+}
+
+priv fn bench() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
+    let w: u64 = 1_920
+    let h: u64 = 1_080
+    say("1920x1080, median of ${BENCH_RUNS}, ${std.tasks.Tasks.width()} workers; raw is ${w * h * 4} bytes")
+    for grain in [5u64, 29] {
+        let picture = bench_scene(w, h, grain)
+        for quality in [10u8, 30, 52, 64, 72, 80, 88, 92, 96] {
+            let plan = freemix.network.OmtVmxPlan { from: .Rgba, width: w.to_u32(), height: h.to_u32(), quality }
+            for wide in [false, true] {
+                let encode: Vec<u64> = []
+                let decode: Vec<u64> = []
+                let size: u64 = 0
+                let psnr: u64 = 0
+                for _ in 0..BENCH_RUNS {
+                    let t0 = std.perf.now_ns()
+                    let coded = if wide { freemix.network.omt_encode_vmx_wide(picture, plan) } else { freemix.network.omt_encode_vmx(picture, plan) }
+                    encode.push(std.perf.now_ns() - t0)
+                    let .Some(data) = coded else { return 1 }
+                    size = data.len()
+                    let frame = freemix.network.OmtVideoFrame {
+                        timestamp: 0, codec: .Vmx1, width: w.to_u32(), height: h.to_u32(), frame_rate_num: 30, frame_rate_den: 1,
+                        aspect_ratio: 1.777, flags: freemix.network.OmtVideoFlags.none(), color_space: .Bt709, data, metadata: [],
+                    }
+                    let t1 = std.perf.now_ns()
+                    let back = if wide { freemix.network.omt_to_picture_wide(frame) } else { freemix.network.omt_to_picture(frame) }
+                    decode.push(std.perf.now_ns() - t1)
+                    let .Some(shown) = back else { return 1 }
+                    if psnr == 0 { psnr = bench_psnr(picture, shown.data) }
+                }
+                bench_line("grain=${grain} vmx q=${quality} ${if wide { "pool" } else { "one " }}", size, psnr, bench_middle(mut encode), bench_middle(mut decode))
+            }
+        }
+        for quality in [50u32, 75, 85, 92, 95] {
+            let source = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: picture.clone() }
+            let encode: Vec<u64> = []
+            let decode: Vec<u64> = []
+            let size: u64 = 0
+            let psnr: u64 = 0
+            for _ in 0..BENCH_RUNS {
+                let t0 = std.perf.now_ns()
+                let coded = image.jpeg_encode_420(source, quality) catch { _ => return 1 }
+                encode.push(std.perf.now_ns() - t0)
+                size = coded.len()
+                let t1 = std.perf.now_ns()
+                let shown = image.jpeg_decode(coded.view_of(), image.Caps.default(), 8) catch { _ => return 1 }
+                decode.push(std.perf.now_ns() - t1)
+                if psnr == 0 { psnr = bench_psnr(picture, shown.pixels) }
+            }
+            bench_line("grain=${grain} jpeg420 q=${quality} one ", size, psnr, bench_middle(mut encode), bench_middle(mut decode))
+        }
+    }
+    0
+}

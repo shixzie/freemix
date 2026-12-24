@@ -1,0 +1,793 @@
+namespace freemix.wasm
+
+// Validation and translation in one pass over each body. The type checking is
+// the algorithm of the specification's appendix, with a polymorphic stack
+// after a branch. Beside each type it tracks where the value lies: in its own
+// slot, still in a local, or a constant. Reads of locals and constants then
+// cost no instruction, and code that cannot be reached is checked but not
+// translated.
+
+priv const HOME: u8 = 0
+priv const IN_LOCAL: u8 = 1
+priv const CONSTANT: u8 = 2
+/// The type of a value that only unreachable code has.
+priv const ANY: u8 = 0
+
+@derive(Copy)
+priv struct WasmOperand { ty: u8, kind: u8, v: u64 }
+
+@derive(Copy, Eq)
+priv enum WasmBlockKind { Body, Block, Loop, If, Else }
+
+/// Either a function type, or no parameters and at most one result.
+@derive(Copy)
+priv struct WasmBlockType { index: Option<u32>, single: u8 }
+
+@derive(Copy)
+priv struct WasmBlock {
+    kind: WasmBlockKind
+    ty: WasmBlockType
+    /// Operands below the block, without its parameters.
+    height: u64
+    /// Whether anything can reach the block at all.
+    live: bool
+    /// Whether the code at hand comes after a branch.
+    dead: bool = false
+    /// First instruction, for a loop.
+    start: u64 = 0
+    /// The last forward branch to the end, plus one. Each holds the one before.
+    chain: u64 = 0
+    /// The branch over the first arm, plus one.
+    otherwise: u64 = 0
+    /// Where the current `br_table` keeps its moves for this label.
+    stub_of: u64 = 0
+    stub: u64 = 0
+}
+
+priv struct WasmChecker {
+    code: Vec<WasmInstr>
+    limit: u64
+    operands: u64
+    values: Vec<WasmOperand>
+    blocks: Vec<WasmBlock>
+    locals: Vec<u8>
+    /// Every operand below this index lies in its own slot.
+    settled: u64
+    highest: u64
+    /// The last instruction plus one, while nothing can jump past it and it
+    /// only writes slot `a`.
+    last: u64
+    failed: bool
+}
+
+priv fn new_checker() -> WasmChecker {
+    WasmChecker { code: [], limit: 0, operands: 0, values: [], blocks: [], locals: [], settled: 0, highest: 0, last: 0, failed: false }
+}
+
+// -------------------------------- operands --------------------------------
+
+@inline
+priv fn top_block(c: WasmChecker) -> WasmBlock { c.blocks[c.blocks.len() - 1] }
+
+@inline
+priv fn emitting(c: WasmChecker) -> bool {
+    let b = c.blocks[c.blocks.len() - 1]
+    b.live && !b.dead
+}
+
+@inline
+priv fn home(c: WasmChecker, index: u64) -> u16 { (c.locals.len() + index).to_u16() }
+
+priv fn push_operand(mut c: WasmChecker, ty: u8, kind: u8 = HOME, v: u64 = 0) fails { WasmError } {
+    let n = c.values.len()
+    if n >= c.operands { fail WasmError.TooLarge { what: "operands", maximum: c.operands } }
+    c.values.push(WasmOperand { ty, kind, v })
+    if kind == HOME && c.settled == n { c.settled = n + 1 }
+    if n + 1 > c.highest { c.highest = n + 1 }
+}
+
+/// Takes the top operand, which must have type `want` unless that is `ANY`.
+priv fn pop_operand(mut c: WasmChecker, want: u8, at: u64) -> WasmOperand fails { WasmError } {
+    let b = top_block(c)
+    let n = c.values.len()
+    if n == b.height {
+        if b.dead { return WasmOperand { ty: want, kind: HOME, v: 0 } }
+        fail invalid(at, "type mismatch")
+    }
+    let v = c.values[n - 1]
+    c.values.truncate(n - 1)
+    if c.settled > n - 1 { c.settled = n - 1 }
+    if want != ANY && v.ty != ANY && v.ty != want { fail invalid(at, "type mismatch") }
+    v
+}
+
+// ------------------------------- instructions -----------------------------
+
+priv fn emit(mut c: WasmChecker, i: WasmInstr) fails { WasmError } {
+    if !emitting(c) { return }
+    if c.code.len() >= c.limit { fail WasmError.TooLarge { what: "instructions", maximum: c.limit } }
+    c.code.push(i)
+    c.last = 0
+}
+
+/// Emits an instruction whose only effect is to write slot `a`.
+priv fn emit_value(mut c: WasmChecker, i: WasmInstr) fails { WasmError } {
+    emit(mut c, i)?
+    if emitting(c) { c.last = c.code.len() }
+}
+
+/// The slot that holds `v`, the operand at `index`.
+priv fn slot_of(mut c: WasmChecker, v: WasmOperand, index: u64) -> u16 fails { WasmError } {
+    if v.kind == IN_LOCAL { return v.v.to_u16() }
+    let own = home(c, index)
+    if v.kind == CONSTANT { emit_value(mut c, WasmInstr { op: .Const, a: own, imm: v.v })? }
+    own
+}
+
+/// Writes `v` to slot `to`.
+priv fn move_to(mut c: WasmChecker, v: WasmOperand, index: u64, to: u16) fails { WasmError } {
+    if v.kind == CONSTANT { return emit_value(mut c, WasmInstr { op: .Const, a: to, imm: v.v })? }
+    let from = if v.kind == IN_LOCAL { v.v.to_u16() } else { home(c, index) }
+    if from != to { emit_value(mut c, WasmInstr { op: .Copy, a: to, b: from })? }
+}
+
+/// Puts the operands from `from` on into their own slots.
+priv fn settle_from(mut c: WasmChecker, from: u64) fails { WasmError } {
+    for i in from..c.values.len() {
+        let v = c.values[i]
+        if v.kind == HOME { continue }
+        let to = home(c, i)
+        move_to(mut c, v, i, to)?
+        c.values[i] = WasmOperand { ty: v.ty, kind: HOME, v: 0 }
+    }
+    if c.settled >= from { c.settled = c.values.len() }
+}
+
+priv fn settle(mut c: WasmChecker) fails { WasmError } {
+    let from = c.settled
+    settle_from(mut c, from)?
+}
+
+/// Points instruction `at` to `target`, and says where it pointed before.
+priv fn aim(mut c: WasmChecker, at: u64, target: u64) -> u64 {
+    let old = c.code[at].imm
+    c.code[at].imm = (old & 0xffff_ffff_0000_0000) | target
+    old & 0xffff_ffff
+}
+
+/// Emits a branch on `cond`, the operand that was at `index`, and says where
+/// it is so that it can be aimed. It merges with the comparison before it.
+priv fn emit_branch(mut c: WasmChecker, cond: WasmOperand, index: u64, unless: bool) -> u64 fails { WasmError } {
+    if !emitting(c) { return 0 }
+    if cond.kind == HOME && c.last != 0 && c.last == c.code.len() && c.code[c.last - 1].a == home(c, index) {
+        let before = c.code[c.last - 1]
+        if before.op is .I32Eqz {
+            c.code.truncate(c.last - 1)
+            emit(mut c, WasmInstr { op: if unless { .BranchIf } else { .BranchIfNot }, b: before.b })?
+            return c.code.len() - 1
+        }
+        if wasm_branch(before.op, unless) is .Some(found) {
+            c.code.truncate(c.last - 1)
+            emit(mut c, WasmInstr { op: found.0, b: before.b, c: before.c, imm: if found.1 { before.imm << 32 } else { 0 } })?
+            return c.code.len() - 1
+        }
+    }
+    let b = slot_of(mut c, cond, index)?
+    emit(mut c, WasmInstr { op: if unless { .BranchIfNot } else { .BranchIf }, b })?
+    c.code.len() - 1
+}
+
+// --------------------------------- labels ---------------------------------
+
+priv fn params_len(d: WasmDraft, t: WasmBlockType) -> u64 {
+    if t.index is .Some(i) { d.program.types[i.to_u64()].params.len() } else { 0u64 }
+}
+
+priv fn results_len(d: WasmDraft, t: WasmBlockType) -> u64 {
+    if t.index is .Some(i) { return d.program.types[i.to_u64()].results.len() }
+    if t.single == ANY { 0 } else { 1 }
+}
+
+priv fn result_type(d: WasmDraft, t: WasmBlockType, i: u64) -> u8 {
+    if t.index is .Some(at) { d.program.types[at.to_u64()].results[i] } else { t.single }
+}
+
+priv fn param_type(d: WasmDraft, t: WasmBlockType, i: u64) -> u8 {
+    if t.index is .Some(at) { d.program.types[at.to_u64()].params[i] } else { ANY }
+}
+
+/// A branch to a loop goes to its start and brings its parameters.
+priv fn label_len(d: WasmDraft, b: WasmBlock) -> u64 {
+    if b.kind is .Loop { params_len(d, b.ty) } else { results_len(d, b.ty) }
+}
+
+priv fn label_type(d: WasmDraft, b: WasmBlock, i: u64) -> u8 {
+    if b.kind is .Loop { param_type(d, b.ty, i) } else { result_type(d, b.ty, i) }
+}
+
+/// Checks that the operands on top fit the label, and leaves them.
+priv fn check_label(d: WasmDraft, c: WasmChecker, b: WasmBlock, at: u64) fails { WasmError } {
+    let here = top_block(c)
+    let n = label_len(d, b)
+    let have = c.values.len() - here.height
+    if have < n && !here.dead { fail invalid(at, "type mismatch") }
+    for k in 0..std.num.min(n, have) {
+        let v = c.values[c.values.len() - 1 - k]
+        if v.ty != ANY && v.ty != label_type(d, b, n - 1 - k) { fail invalid(at, "type mismatch") }
+    }
+}
+
+/// Whether the top `n` operands already lie where the label wants them.
+priv fn in_place(c: WasmChecker, b: WasmBlock, n: u64) -> bool {
+    if b.kind is .Body { return false }
+    let from = c.values.len() - n
+    if n > 0 && from != b.height { return false }
+    for i in from..c.values.len() { if c.values[i].kind != HOME { return false } }
+    true
+}
+
+/// Jumps to block `at`, bringing the top operands. They stay on the stack.
+priv fn emit_leave(d: WasmDraft, mut c: WasmChecker, at: u64) fails { WasmError } {
+    if !emitting(c) { return }
+    let b = c.blocks[at]
+    let n = label_len(d, b)
+    let from = c.values.len() - n
+    if b.kind is .Body { return emit_return(mut c, n)? }
+    // Upwards: a value never lands on one that is still to be moved.
+    for i in 0..n {
+        let v = c.values[from + i]
+        let to = home(c, b.height + i)
+        move_to(mut c, v, from + i, to)?
+    }
+    emit(mut c, WasmInstr { op: .Jump })?
+    let jump = c.code.len() - 1
+    link(mut c, at, jump)
+}
+
+/// Aims instruction `jump` at the label of block `at`, now or at its end.
+priv fn link(mut c: WasmChecker, at: u64, jump: u64) {
+    if c.blocks[at].kind is .Loop {
+        let start = c.blocks[at].start
+        let _ = aim(mut c, jump, start)
+        return
+    }
+    let before = c.blocks[at].chain
+    let _ = aim(mut c, jump, before)
+    c.blocks[at].chain = jump + 1
+}
+
+/// The results go to the start of the frame, where the caller reads them.
+priv fn emit_return(mut c: WasmChecker, n: u64) fails { WasmError } {
+    if !emitting(c) { return }
+    let from = c.values.len() - n
+    if n == 1 {
+        let v = c.values[from]
+        let b = slot_of(mut c, v, from)?
+        return emit(mut c, WasmInstr { op: .ReturnOne, b })?
+    }
+    // Out of the locals first: the start of the frame is where they are.
+    for i in from..from + n {
+        let v = c.values[i]
+        let to = home(c, i)
+        move_to(mut c, v, i, to)?
+    }
+    for i in 0..n {
+        let b = home(c, from + i)
+        emit(mut c, WasmInstr { op: .Copy, a: i.to_u16(), b })?
+    }
+    emit(mut c, WasmInstr { op: .Return })?
+}
+
+/// Everything that jumped to the end of a block lands here.
+priv fn land(mut c: WasmChecker, chain: u64) {
+    let here = c.code.len()
+    let at = chain
+    while at != 0 { at = aim(mut c, at - 1, here) }
+    c.last = 0
+}
+
+priv fn die(mut c: WasmChecker) {
+    let i = c.blocks.len() - 1
+    let height = c.blocks[i].height
+    c.values.truncate(height)
+    if c.settled > height { c.settled = height }
+    c.blocks[i].dead = true
+    c.last = 0
+}
+
+// --------------------------------- blocks ---------------------------------
+
+priv fn read_block_type(d: WasmDraft, mut r: WasmReader) -> WasmBlockType fails { WasmError } {
+    let at = r.at
+    if r.at >= r.end { fail bad(at, "unexpected end") }
+    let b = r.src[at]
+    if b == 0x40 {
+        r.at += 1
+        return WasmBlockType { index: .None, single: ANY }
+    }
+    if b >= 0x40 && b < 0x80 { return WasmBlockType { index: .None, single: read_value_type(mut r)? } }
+    let index = read_signed(mut r, 33)?
+    if index < 0 { fail bad(at, "malformed block type") }
+    if index.to_u64() >= d.program.types.len() { fail invalid(at, "unknown type") }
+    WasmBlockType { index: .Some(index.to_u32()), single: ANY }
+}
+
+priv fn open_block(d: WasmDraft, mut c: WasmChecker, kind: WasmBlockKind, ty: WasmBlockType, at: u64) fails { WasmError } {
+    if c.blocks.len() > d.program.limits.nesting { fail WasmError.TooLarge { what: "nested blocks", maximum: d.program.limits.nesting } }
+    // Either way out of a block must find each operand in the same place.
+    settle(mut c)?
+    let n = params_len(d, ty)
+    for i in 0..n { let _ = pop_operand(mut c, param_type(d, ty, n - 1 - i), at)? }
+    let live = emitting(c)
+    let height = c.values.len()
+    let start = c.code.len()
+    c.blocks.push(WasmBlock { kind, ty, height, live, start })
+    for i in 0..n { push_operand(mut c, param_type(d, ty, i))? }
+}
+
+/// Checks and settles what the arm that ends here leaves behind.
+priv fn finish_arm(d: WasmDraft, mut c: WasmChecker, at: u64) fails { WasmError } {
+    let b = top_block(c)
+    let n = results_len(d, b.ty)
+    check_results(d, c, b, n, at)?
+    if b.kind is .Body { return emit_return(mut c, n)? }
+    if emitting(c) { settle_from(mut c, b.height)? }
+}
+
+priv fn check_results(d: WasmDraft, c: WasmChecker, b: WasmBlock, n: u64, at: u64) fails { WasmError } {
+    let have = c.values.len() - b.height
+    if have > n || (have < n && !b.dead) { fail invalid(at, "type mismatch") }
+    for k in 0..have {
+        let v = c.values[c.values.len() - 1 - k]
+        if v.ty != ANY && v.ty != result_type(d, b.ty, n - 1 - k) { fail invalid(at, "type mismatch") }
+    }
+}
+
+priv fn close_block(d: WasmDraft, mut c: WasmChecker, at: u64) fails { WasmError } {
+    finish_arm(d, mut c, at)?
+    let b = top_block(c)
+    if b.kind is .If {
+        // Without an `else` the parameters are the results.
+        let n = results_len(d, b.ty)
+        if n != params_len(d, b.ty) { fail invalid(at, "type mismatch") }
+        for i in 0..n { if param_type(d, b.ty, i) != result_type(d, b.ty, i) { fail invalid(at, "type mismatch") } }
+        land(mut c, b.otherwise)
+    }
+    land(mut c, b.chain)
+    c.values.truncate(b.height)
+    if c.settled > b.height { c.settled = b.height }
+    c.blocks.truncate(c.blocks.len() - 1)
+    if c.blocks.is_empty() { return }
+    for i in 0..results_len(d, b.ty) { push_operand(mut c, result_type(d, b.ty, i))? }
+}
+
+priv fn open_else(d: WasmDraft, mut c: WasmChecker, at: u64) fails { WasmError } {
+    if !(top_block(c).kind is .If) { fail bad(at, "else without if") }
+    finish_arm(d, mut c, at)?
+    let i = c.blocks.len() - 1
+    if emitting(c) {
+        emit(mut c, WasmInstr { op: .Jump })?
+        let jump = c.code.len() - 1
+        link(mut c, i, jump)
+    }
+    let b = c.blocks[i]
+    land(mut c, b.otherwise)
+    c.values.truncate(b.height)
+    if c.settled > b.height { c.settled = b.height }
+    c.blocks[i].kind = .Else
+    c.blocks[i].dead = false
+    c.blocks[i].otherwise = 0
+    for k in 0..params_len(d, b.ty) { push_operand(mut c, param_type(d, b.ty, k))? }
+}
+
+priv fn read_label(c: WasmChecker, mut r: WasmReader) -> u64 fails { WasmError } {
+    let at = r.at
+    let depth = read_u32(mut r)?.to_u64()
+    if depth >= c.blocks.len() { fail invalid(at, "unknown label") }
+    c.blocks.len() - 1 - depth
+}
+
+priv fn branch_if(d: WasmDraft, mut c: WasmChecker, mut r: WasmReader, at: u64) fails { WasmError } {
+    let target = read_label(c, mut r)?
+    let cond = pop_operand(mut c, WASM_I32, at)?
+    let index = c.values.len()
+    let b = c.blocks[target]
+    check_label(d, c, b, at)?
+    let n = label_len(d, b)
+    if emitting(c) {
+        if in_place(c, b, n) {
+            let jump = emit_branch(mut c, cond, index, false)?
+            link(mut c, target, jump)
+        } else {
+            let skip = emit_branch(mut c, cond, index, true)?
+            emit_leave(d, mut c, target)?
+            let here = c.code.len()
+            let _ = aim(mut c, skip, here)
+            c.last = 0
+        }
+        return
+    }
+    // The operands now have the types of the label.
+    for i in 0..n { let _ = pop_operand(mut c, label_type(d, b, n - 1 - i), at)? }
+    for i in 0..n { push_operand(mut c, label_type(d, b, i))? }
+}
+
+/// A jump for each entry follows the instruction, so taking one is two steps
+/// for any size. Entries that must move operands share the moves by label.
+priv fn branch_table(d: WasmDraft, mut c: WasmChecker, mut r: WasmReader, at: u64) fails { WasmError } {
+    let n = read_u32(mut r)?.to_u64()
+    if n >= r.end - r.at { fail bad(r.at, "unexpected end") }
+    let targets: Vec<u32> = []
+    for _ in 0..=n { targets.push(read_label(c, mut r)?.to_u32()) }
+    let pick = pop_operand(mut c, WASM_I32, at)?
+    let index = c.values.len()
+    let arity = label_len(d, c.blocks[targets[n].to_u64()])
+    let checked: u64 = std.u64.MAX
+    for t in targets {
+        if t.to_u64() == checked { continue }
+        let b = c.blocks[t.to_u64()]
+        if label_len(d, b) != arity { fail invalid(at, "type mismatch") }
+        check_label(d, c, b, at)?
+        checked = t.to_u64()
+    }
+    if emitting(c) {
+        let b = slot_of(mut c, pick, index)?
+        emit(mut c, WasmInstr { op: .BranchTable, b, imm: n })?
+        let first = c.code.len()
+        for _ in 0..=n { emit(mut c, WasmInstr { op: .Jump })? }
+        for i in 0..=n {
+            let t = targets[i].to_u64()
+            let to = c.blocks[t]
+            if in_place(c, to, arity) {
+                link(mut c, t, first + i)
+                continue
+            }
+            if to.stub_of != first {
+                c.blocks[t].stub_of = first
+                c.blocks[t].stub = c.code.len()
+                emit_leave(d, mut c, t)?
+            }
+            let stub = c.blocks[t].stub
+            let _ = aim(mut c, first + i, stub)
+        }
+    }
+    die(mut c)
+}
+
+// --------------------------------- bodies ---------------------------------
+
+priv fn numeric(mut c: WasmChecker, n: WasmNumeric, at: u64) fails { WasmError } {
+    if n.operands == 1 {
+        let x = pop_operand(mut c, n.takes, at)?
+        let i = c.values.len()
+        // A change of type alone needs no instruction.
+        if n.op is .Copy { return push_operand(mut c, n.gives, x.kind, x.v)? }
+        if emitting(c) {
+            let b = slot_of(mut c, x, i)?
+            let a = home(c, i)
+            emit_value(mut c, WasmInstr { op: n.op, a, b })?
+        }
+        return push_operand(mut c, n.gives)?
+    }
+    let y = pop_operand(mut c, n.takes, at)?
+    let x = pop_operand(mut c, n.takes, at)?
+    if emitting(c) {
+        let i = c.values.len()
+        let b = slot_of(mut c, x, i)?
+        let a = home(c, i)
+        let short: Option<WasmOp> = if y.kind == CONSTANT { wasm_immediate(n.op) } else { .None }
+        if short is .Some(op) {
+            emit_value(mut c, WasmInstr { op, a, b, imm: y.v })?
+        } else {
+            let right = slot_of(mut c, y, i + 1)?
+            emit_value(mut c, WasmInstr { op: n.op, a, b, c: right })?
+        }
+    }
+    push_operand(mut c, n.gives)?
+}
+
+priv fn access(d: WasmDraft, mut c: WasmChecker, mut r: WasmReader, m: WasmAccess, store: bool, at: u64) fails { WasmError } {
+    if d.program.memory.is_none() { fail invalid(at, "unknown memory") }
+    let align = read_u32(mut r)?
+    let offset = read_u32(mut r)?.to_u64()
+    if align >= 96 || (align >= 32 && align < 64) { fail bad(at, "malformed memop flags") }
+    if align >= 64 { fail unsupported(at, "more than one memory") }
+    if align > m.natural.to_u32() { fail invalid(at, "alignment must not be larger than natural") }
+    if store {
+        let v = pop_operand(mut c, m.ty, at)?
+        let base = pop_operand(mut c, WASM_I32, at)?
+        if emitting(c) {
+            let i = c.values.len()
+            let b = slot_of(mut c, base, i)?
+            let from = slot_of(mut c, v, i + 1)?
+            emit(mut c, WasmInstr { op: m.op, b, c: from, imm: offset })?
+        }
+        return
+    }
+    let base = pop_operand(mut c, WASM_I32, at)?
+    if emitting(c) {
+        let i = c.values.len()
+        let b = slot_of(mut c, base, i)?
+        let a = home(c, i)
+        emit_value(mut c, WasmInstr { op: m.op, a, b, imm: offset })?
+    }
+    push_operand(mut c, m.ty)?
+}
+
+priv fn read_local(c: WasmChecker, mut r: WasmReader) -> u64 fails { WasmError } {
+    let at = r.at
+    let i = read_u32(mut r)?.to_u64()
+    if i >= c.locals.len() { fail invalid(at, "unknown local") }
+    i
+}
+
+priv fn set_local(mut c: WasmChecker, x: u64, at: u64) -> u8 fails { WasmError } {
+    let ty = c.locals[x]
+    let v = pop_operand(mut c, ty, at)?
+    let index = c.values.len()
+    if !emitting(c) { return ty }
+    // Operands that still read the local must have its old value.
+    settle(mut c)?
+    let to = x.to_u16()
+    if v.kind == HOME && c.last != 0 && c.last == c.code.len() && c.code[c.last - 1].a == home(c, index) {
+        // Let the instruction that made the value write the local itself.
+        c.code[c.last - 1].a = to
+    } else {
+        move_to(mut c, v, index, to)?
+    }
+    // A later branch must not mistake the local's slot for an operand's.
+    c.last = 0
+    ty
+}
+
+priv fn call(d: WasmDraft, mut c: WasmChecker, type_index: u32, func: Option<u32>, pick: WasmOperand, at: u64) fails { WasmError } {
+    let t = type_index.to_u64()
+    let n = d.program.types[t].params.len()
+    let index = c.values.len()
+    let live = emitting(c)
+    let picked: u16 = if live && func.is_none() { slot_of(mut c, pick, index)? } else { 0 }
+    if live && index - top_block(c).height >= n { settle_from(mut c, index - n)? }
+    for i in 0..n { let _ = pop_operand(mut c, d.program.types[t].params[n - 1 - i], at)? }
+    if live {
+        let a = home(c, c.values.len())
+        match func {
+            .Some(f) => emit(mut c, WasmInstr { op: if f.to_u64() < d.program.imported_funcs { .CallHost } else { .Call }, a, imm: f.to_u64() })?,
+            .None => emit(mut c, WasmInstr { op: .CallIndirect, a, b: picked, imm: d.canonical[t].to_u64() })?,
+        }
+    }
+    for ty in d.program.types[t].results { push_operand(mut c, ty)? }
+}
+
+priv fn read_locals(d: WasmDraft, mut c: WasmChecker, mut r: WasmReader, func: u64) fails { WasmError } {
+    c.locals.clear()
+    for ty in d.program.types[d.func_types[func].to_u64()].params { c.locals.push(ty) }
+    let groups = read_u32(mut r)?.to_u64()
+    if groups > r.end - r.at { fail bad(r.at, "unexpected end") }
+    let total = c.locals.len()
+    let over = false
+    for _ in 0..groups {
+        let at = r.at
+        let n = read_u32(mut r)?.to_u64()
+        total += n
+        if total > std.u32.MAX.to_u64() { fail bad(at, "too many locals") }
+        let ty = read_value_type(mut r)?
+        if total > d.program.limits.locals { over = true }
+        if !over { for _ in 0..n { c.locals.push(ty) } }
+    }
+    if over { fail WasmError.TooLarge { what: "locals", maximum: d.program.limits.locals } }
+}
+
+priv fn compile_function(mut d: WasmDraft, mut c: WasmChecker, func: u64, body: WasmReader) fails { WasmError } {
+    let r = body
+    c.limit = std.num.min(d.program.limits.instructions, 0xffff_0000)
+    // Slot numbers have sixteen bits.
+    c.operands = std.num.min(d.program.limits.operands, 32_000)
+    if d.program.limits.locals > 32_000 { fail WasmError.TooLarge { what: "locals", maximum: 32_000 } }
+    read_locals(d, mut c, mut r, func)?
+    let ty = d.func_types[func]
+    let entry = c.code.len()
+    c.values.clear()
+    c.blocks.clear()
+    c.settled = 0
+    c.highest = 0
+    c.last = 0
+    let params = d.program.types[ty.to_u64()].params.len()
+    let results = d.program.types[ty.to_u64()].results.len()
+    c.blocks.push(WasmBlock { kind: .Body, ty: WasmBlockType { index: .Some(ty), single: ANY }, height: 0, live: true })
+    while !c.blocks.is_empty() { instruction(d, mut c, mut r)? }
+    if r.at != r.end { fail bad(r.at, "END opcode expected") }
+    d.program.funcs[func] = WasmFuncMeta {
+        entry: entry.to_u32(), params: params.to_u16(), locals: (c.locals.len() - params).to_u16(),
+        frame: std.num.max(c.locals.len() + c.highest, results).to_u32(), ty: d.program.funcs[func].ty,
+    }
+}
+
+priv fn feature_of(op: u8) -> Option<str> {
+    match op {
+        0x06 | 0x07 | 0x08 | 0x09 | 0x0a | 0x18 | 0x19 | 0x1f => .Some("exception handling"),
+        0x12 | 0x13 => .Some("tail calls"),
+        0x14 | 0x15 | 0x1c | 0x25 | 0x26 | 0xd0 | 0xd1 | 0xd2 => .Some("reference types"),
+        0xd3 | 0xd4 | 0xd5 | 0xd6 | 0xfb => .Some("garbage collection"),
+        0xfd => .Some("SIMD"),
+        0xfe => .Some("threads"),
+        _ => .None,
+    }
+}
+
+priv fn zero_byte(mut r: WasmReader) fails { WasmError } {
+    let at = r.at
+    if read_byte(mut r)? != 0 { fail bad(at, "zero byte expected") }
+}
+
+priv fn need_memory(d: WasmDraft, at: u64) fails { WasmError } {
+    if d.program.memory.is_none() { fail invalid(at, "unknown memory") }
+}
+
+priv fn instruction(d: WasmDraft, mut c: WasmChecker, mut r: WasmReader) fails { WasmError } {
+    let at = r.at
+    let op = read_byte(mut r)?
+    match op {
+        0x00 => {
+            emit(mut c, WasmInstr { op: .Unreachable })?
+            die(mut c)
+        },
+        0x01 => {},
+        0x02 => {
+            let ty = read_block_type(d, mut r)?
+            open_block(d, mut c, .Block, ty, at)?
+        },
+        0x03 => {
+            let ty = read_block_type(d, mut r)?
+            open_block(d, mut c, .Loop, ty, at)?
+            // Branches come back here, so nothing may merge across.
+            c.last = 0
+        },
+        0x04 => {
+            let ty = read_block_type(d, mut r)?
+            let cond = pop_operand(mut c, WASM_I32, at)?
+            let index = c.values.len()
+            settle(mut c)?
+            let live = emitting(c)
+            let skip = emit_branch(mut c, cond, index, true)?
+            open_block(d, mut c, .If, ty, at)?
+            if live {
+                let i = c.blocks.len() - 1
+                c.blocks[i].otherwise = skip + 1
+                let _ = aim(mut c, skip, 0)
+            }
+        },
+        0x05 => open_else(d, mut c, at)?,
+        0x0b => close_block(d, mut c, at)?,
+        0x0c => {
+            let target = read_label(c, mut r)?
+            check_label(d, c, c.blocks[target], at)?
+            emit_leave(d, mut c, target)?
+            die(mut c)
+        },
+        0x0d => branch_if(d, mut c, mut r, at)?,
+        0x0e => branch_table(d, mut c, mut r, at)?,
+        0x0f => {
+            check_label(d, c, c.blocks[0], at)?
+            emit_leave(d, mut c, 0)?
+            die(mut c)
+        },
+        0x10 => {
+            let where_at = r.at
+            let f = read_u32(mut r)?
+            if f.to_u64() >= d.func_types.len() { fail invalid(where_at, "unknown function") }
+            call(d, mut c, d.func_types[f.to_u64()], .Some(f), WasmOperand { ty: ANY, kind: HOME, v: 0 }, at)?
+        },
+        0x11 => {
+            let ty = read_type_index(d, mut r)?
+            let where_at = r.at
+            let table = read_u32(mut r)?
+            if d.program.table.is_none() { fail invalid(where_at, "unknown table") }
+            if table != 0 { fail invalid(where_at, "unknown table") }
+            let pick = pop_operand(mut c, WASM_I32, at)?
+            call(d, mut c, ty, .None, pick, at)?
+        },
+        0x1a => { let _ = pop_operand(mut c, ANY, at)? },
+        0x1b => {
+            let cond = pop_operand(mut c, WASM_I32, at)?
+            let y = pop_operand(mut c, ANY, at)?
+            let x = pop_operand(mut c, ANY, at)?
+            if x.ty != ANY && y.ty != ANY && x.ty != y.ty { fail invalid(at, "type mismatch") }
+            let ty = if x.ty == ANY { y.ty } else { x.ty }
+            if emitting(c) {
+                let i = c.values.len()
+                let b = slot_of(mut c, x, i)?
+                let other = slot_of(mut c, y, i + 1)?
+                let chosen = slot_of(mut c, cond, i + 2)?
+                let a = home(c, i)
+                emit_value(mut c, WasmInstr { op: .Select, a, b, c: other, imm: chosen.to_u64() })?
+            }
+            push_operand(mut c, ty)?
+        },
+        0x20 => {
+            let x = read_local(c, mut r)?
+            push_operand(mut c, c.locals[x], IN_LOCAL, x)?
+        },
+        0x21 => {
+            let x = read_local(c, mut r)?
+            let _ = set_local(mut c, x, at)?
+        },
+        0x22 => {
+            let x = read_local(c, mut r)?
+            let ty = set_local(mut c, x, at)?
+            push_operand(mut c, ty, IN_LOCAL, x)?
+        },
+        0x23 => {
+            let g = read_u32(mut r)?.to_u64()
+            if g >= d.global_types.len() { fail invalid(at, "unknown global") }
+            let a = home(c, c.values.len())
+            emit_value(mut c, WasmInstr { op: .GlobalGet, a, imm: g })?
+            push_operand(mut c, d.global_types[g].ty)?
+        },
+        0x24 => {
+            let g = read_u32(mut r)?.to_u64()
+            if g >= d.global_types.len() { fail invalid(at, "unknown global") }
+            if !d.global_types[g].mutable { fail invalid(at, "global is immutable") }
+            let v = pop_operand(mut c, d.global_types[g].ty, at)?
+            if emitting(c) {
+                let index = c.values.len()
+                let b = slot_of(mut c, v, index)?
+                emit(mut c, WasmInstr { op: .GlobalSet, b, imm: g })?
+            }
+        },
+        0x3f => {
+            zero_byte(mut r)?
+            need_memory(d, at)?
+            let a = home(c, c.values.len())
+            emit_value(mut c, WasmInstr { op: .MemorySize, a })?
+            push_operand(mut c, WASM_I32)?
+        },
+        0x40 => {
+            zero_byte(mut r)?
+            need_memory(d, at)?
+            let v = pop_operand(mut c, WASM_I32, at)?
+            let index = c.values.len()
+            if emitting(c) {
+                let b = slot_of(mut c, v, index)?
+                let a = home(c, index)
+                emit(mut c, WasmInstr { op: .MemoryGrow, a, b })?
+            }
+            push_operand(mut c, WASM_I32)?
+        },
+        0x41 => push_operand(mut c, WASM_I32, CONSTANT, read_signed(mut r, 32)?.to_u32().to_u64())?,
+        0x42 => push_operand(mut c, WASM_I64, CONSTANT, read_signed(mut r, 64)?.to_u64())?,
+        0x43 => push_operand(mut c, WASM_F32, CONSTANT, read_fixed(mut r, 4)?)?,
+        0x44 => push_operand(mut c, WASM_F64, CONSTANT, read_fixed(mut r, 8)?)?,
+        0xfc => prefixed(d, mut c, mut r, at)?,
+        _ => {
+            if wasm_access(op) is .Some(m) { return access(d, mut c, mut r, m, op >= 0x36, at)? }
+            if wasm_numeric(op) is .Some(n) { return numeric(mut c, n, at)? }
+            if feature_of(op) is .Some(name) { fail unsupported(at, name) }
+            fail bad(at, "illegal opcode")
+        },
+    }
+}
+
+priv fn prefixed(d: WasmDraft, mut c: WasmChecker, mut r: WasmReader, at: u64) fails { WasmError } {
+    let sub = read_u32(mut r)?
+    if wasm_saturating(sub) is .Some(n) { return numeric(mut c, n, at)? }
+    match sub {
+        8 | 9 => fail unsupported(at, "passive data segments"),
+        10 | 11 => {
+            zero_byte(mut r)?
+            if sub == 10 { zero_byte(mut r)? }
+            need_memory(d, at)?
+            let n = pop_operand(mut c, WASM_I32, at)?
+            let y = pop_operand(mut c, WASM_I32, at)?
+            let x = pop_operand(mut c, WASM_I32, at)?
+            if emitting(c) {
+                let i = c.values.len()
+                let a = slot_of(mut c, x, i)?
+                let b = slot_of(mut c, y, i + 1)?
+                let len = slot_of(mut c, n, i + 2)?
+                emit(mut c, WasmInstr { op: if sub == 10 { .MemoryCopy } else { .MemoryFill }, a, b, c: len })?
+            }
+        },
+        12 | 13 | 14 | 15 | 16 | 17 => fail unsupported(at, "table instructions"),
+        _ => fail bad(at, "illegal opcode"),
+    }
+}

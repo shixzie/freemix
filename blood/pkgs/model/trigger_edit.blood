@@ -38,6 +38,21 @@ pub fn with_input_triggers(rows: Vec<InputTriggerRule>, input: freemix.types.Inp
     canonical_input_triggers(all)
 }
 
+/// The rules of `source` for its copy, under numbers that no rule has yet. A
+/// shortcut that acts on "the selected input" acts on the input whose rule
+/// fired, so such a rule belongs to the copy without another change.
+pub fn copied_input_triggers(rows: Vec<InputTriggerRule>, source: freemix.types.InputId, copy: freemix.types.InputId) -> Vec<InputTriggerRule> {
+    let out: Vec<InputTriggerRule> = []
+    let next: u64 = 1
+    for row in rows {
+        if row.input != source { continue }
+        while (rows.any { other => other.id == next }) { next += 1 }
+        out.push(InputTriggerRule { id: next, input: copy, ..row.clone() })
+        next += 1
+    }
+    out
+}
+
 /// A rule that names this shortcut. It has to go before the shortcut does.
 pub fn input_trigger_naming_shortcut(rows: Vec<InputTriggerRule>, shortcut: u64) -> Option<u64> {
     for row in rows { if row.shortcut == shortcut { return .Some(row.id) } }

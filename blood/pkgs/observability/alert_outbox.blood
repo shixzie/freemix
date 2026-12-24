@@ -1,0 +1,148 @@
+/// Messages on their way to one receiver outside. Bounded, in order and
+/// without any I/O: a receiver that is slow or gone costs the show nothing but
+/// the newest messages that no longer fit.
+namespace freemix.observability
+
+pub const MAX_OUTBOX: u64 = 64
+pub const MAX_OUTBOX_ATTEMPTS: u64 = 6
+
+@derive(Eq, Show)
+pub struct OutboxMessage {
+    /// Stays the same for every attempt, so a receiver can drop repeats.
+    pub id: str
+    pub body: str
+    pub attempts: u64 = 0
+}
+
+@derive(Eq, Show)
+pub enum OutboxOutcome {
+    Delivered
+    /// Another attempt may succeed. The word is fixed, never a provider's text.
+    Retry(str)
+    Refused(str)
+}
+
+/// What an HTTP status means for the sender.
+pub fn outbox_status(status: u16) -> OutboxOutcome {
+    if status >= 200 && status < 300 { return .Delivered }
+    let word = "http_${status}"
+    if status == 408 || status == 425 || status == 429 || status >= 500 { .Retry(word) } else { .Refused(word) }
+}
+
+pub struct AlertOutbox {
+    priv queue: Vec<OutboxMessage> = []
+    priv next_ms: u64 = 0
+    priv sending: bool = false
+    pub delivered: u64 = 0
+    pub failed: u64 = 0
+    pub dropped: u64 = 0
+    pub last_error: Option<str> = .None
+}
+
+pub fn AlertOutbox.new() -> AlertOutbox { AlertOutbox {} }
+
+pub fn AlertOutbox.len(box: AlertOutbox) -> u64 { box.queue.len() }
+
+pub fn AlertOutbox.push(mut box: AlertOutbox, id: str, body: str) -> bool {
+    if box.queue.len() >= MAX_OUTBOX {
+        box.dropped += 1
+        return false
+    }
+    box.queue.push(OutboxMessage { id: id.clone(), body: body.clone() })
+    true
+}
+
+/// The oldest message once its time has come. Only one is out at a time.
+pub fn AlertOutbox.take(mut box: AlertOutbox, now_ms: u64) -> Option<OutboxMessage> {
+    if box.sending || box.queue.is_empty() || now_ms < box.next_ms { return .None }
+    box.sending = true
+    box.queue[0].attempts += 1
+    .Some(box.queue[0].clone())
+}
+
+/// 1, 2, 4, 8 and 16 seconds between the attempts.
+pub fn AlertOutbox.settle(mut box: AlertOutbox, outcome: OutboxOutcome, now_ms: u64) {
+    if !box.sending { return }
+    box.sending = false
+    match outcome {
+        .Delivered => {
+            box.delivered += 1
+            box.last_error = .None
+        },
+        .Retry(why) => {
+            box.last_error = .Some(why.clone())
+            let tried = box.queue[0].attempts
+            if tried < MAX_OUTBOX_ATTEMPTS {
+                box.next_ms = now_ms.saturating_add(1_000 << (tried - 1))
+                return
+            }
+            box.failed += 1
+        },
+        .Refused(why) => {
+            box.last_error = .Some(why.clone())
+            box.failed += 1
+        },
+    }
+    box.next_ms = 0
+    let _ = box.queue.try_remove(0)
+}
+
+/// `sha256=` and the HMAC of "<seconds>.<body>". A receiver computes the same
+/// from the raw body and refuses old times, so nothing can be replayed later.
+pub fn sign_alert(secret: str, seconds: u64, body: str) -> str {
+    let tag = std.crypto.hmac_sha256(secret, "${seconds}.${body}")
+    "sha256=${hex_form(tag)}"
+}
+
+/// Everything secret in a JSON project: fields named like a secret, keys of
+/// stream targets, and logins, queries and stream names inside addresses.
+pub fn SupportSecrets.register_document(mut s: SupportSecrets, value: std.json.Value) { register_value(mut s, value, "", false) }
+
+priv fn secret_field(name: str, under: str) -> bool {
+    let n = normalize_field_name(name)
+    for word in ["passphrase", "password", "secret", "token", "streamkey", "stream_key", "stream_id", "credential", "private"] { if n.contains(word) { return true } }
+    n == "pin" || n == "digits" || (n == "key" && under == "stream_targets")
+}
+
+priv fn register_value(mut s: SupportSecrets, value: std.json.Value, under: str, secret: bool) {
+    match value {
+        .Str { value: text } => {
+            if secret { s.register(text) }
+            if text.contains("://") { register_address(mut s, text) }
+        },
+        .List { items } => for i in 0..items.len() { register_value(mut s, items[i], under, secret) },
+        .Object { keys, values } => for i in 0..keys.len() {
+            let within = if values[i] is .List { .. } { keys[i].clone() } else { under.clone() }
+            register_value(mut s, values[i], within, secret || secret_field(keys[i], under))
+        },
+        _ => (),
+    }
+}
+
+priv fn register_address(mut s: SupportSecrets, text: str) {
+    let start = (std.text.find(text, "://") ?? 0) + 3
+    let rest = text[start..text.len()].clone()
+    let host_end = rest.len()
+    for i in 0..rest.len() { if rest.byte(i) == '/' || rest.byte(i) == '?' || rest.byte(i) == '#' { host_end = i; break } }
+    let host = rest[0..host_end].clone()
+    let at = std.text.rfind(host, "@") catch { _ => 0 }
+    if at > 0 {
+        let login = host[0..at].clone()
+        s.register(login)
+        let colon = std.text.find(login, ":") ?? login.len()
+        if colon < login.len() { s.register(login[colon + 1..login.len()].clone()) }
+    }
+    let query = std.text.find(rest, "?") ?? rest.len()
+    if query < rest.len() {
+        for pair in rest[query + 1..rest.len()].clone().split("&") {
+            let cut = std.text.find(pair, "=") ?? pair.len()
+            // Short settings such as mode=caller are no secrets.
+            if cut < pair.len() && pair.len() - cut > SHORT_SECRET { s.register(pair[cut + 1..pair.len()].clone()) }
+        }
+    }
+    if ascii_lower_str(text).starts_with("rtmp") && host_end < query {
+        let path = rest[host_end..query].clone()
+        let parts = path.split("/")
+        if parts.len() > 2 { s.register(parts[parts.len() - 1].clone()) }
+    }
+}

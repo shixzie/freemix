@@ -79,6 +79,7 @@ priv fn guide_live_phrases() -> Vec<(str, str)> {
         ("The show changed. Reload before editing or using the selection.", "El proyecto cambió. Recarga antes de editar o usar la selección."),
         ("Stop the playlist before editing.", "Detén la lista antes de editar."), ("Save or reload the changed entry first.", "Guarda o recarga antes la entrada cambiada."),
         ("Enter a valid start frame or delay.", "Escribe un fotograma de inicio o una demora válidos."), ("Choose a future show frame.", "Elige un fotograma futuro."),
+        ("Change the timed start first, or select a saved one to remove.", "Cambia antes el inicio programado o elige uno guardado para quitarlo."),
         ("That entry ID is in use. Enter a different positive number.", "Ese ID ya está en uso. Escribe otro número positivo."),
         ("Select a movie or uncheck Follow movie end.", "Elige un vídeo o desmarca Seguir el final del vídeo."),
         ("Check the ID and length. A transition needs 1–3600 frames and must fit the entry.", "Revisa el ID y la duración. La transición necesita de 1 a 3600 fotogramas y caber en la entrada.")].to_vec()

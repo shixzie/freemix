@@ -19,6 +19,7 @@ priv struct Reach {
 priv struct Watch {
     child: Option<u64> = .None
     identity: Option<std.sys.FileId> = .None
+    birth: Option<FileBirth> = .None
     next: u64 = 0
     moved_at: u64 = 0
     /// The unfinished last line of output, and the lines that describe no packet.
@@ -137,13 +138,14 @@ priv fn measured(mut w: Watch, found: Streams, g: Growth, video: bool, audio: bo
 
 /// Measures the file again when due, independently of decoding. One nonblocking pass.
 priv fn pump_watch(mut s: Source, now: u64) -> bool
-    needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } fails { SourceError } {
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Fs, FileBirths } fails { SourceError } {
     let .Some(g) = s.spec.growth else { return false }
     let .Some(child) = s.watch.child else {
         if s.stage == .Stopped || s.watch.complete || now < s.watch.next { return false }
         let .Clips { clips, .. } = s.spec.input else { return false }
-        let .Some(current) = check_clip_path(clips[0], true, s.watch.identity, s.watch.bytes)? else { fail SourceError.InvalidSpec }
+        let .Some(current) = check_clip_path(clips[0], true, s.watch.identity, s.watch.bytes, s.watch.birth)? else { fail SourceError.InvalidSpec }
         s.watch.identity = current.file_id()
+        if s.watch.birth.is_none() { s.watch.birth = FileBirths.of(clips[0].path, current) }
         let from: Option<i64> = .None
         for r in s.watch.reaches { from = .Some(std.num.min<i64>(from ?? r.settled, r.settled)) }
         let after = (from ?? 0) - REREAD_US
@@ -174,7 +176,7 @@ priv fn pump_watch(mut s: Source, now: u64) -> bool
     release_child(child)?
     s.watch.child = .None
     let .Clips { clips, .. } = s.spec.input else { fail SourceError.InvalidSpec }
-    let _ = check_clip_path(clips[0], true, s.watch.identity, s.watch.bytes)?
+    let _ = check_clip_path(clips[0], true, s.watch.identity, s.watch.bytes, s.watch.birth)?
     let found = parse_probe(s.watch.about, s.spec.audio_stream)
     measured(mut s.watch, found, g, has_video(s), s.spec.audio)?
     s.probes.insert(0, found)

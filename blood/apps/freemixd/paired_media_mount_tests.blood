@@ -24,7 +24,7 @@ test "paired media: the two desks admit only their own bounded requests" {
     let p = draw_project()?
     let launch = social_plan(social_text(SOCIAL_SOURCES, SOCIAL_TITLE))?
     let tokens = [draw_token("a", 1, .Graphics)].to_vec()
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, SocialInnerApp, freemix.api.TokenAuthenticator.Memory(tokens),
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, SocialInnerApp, freemix.ingress.Authority.Unavailable, freemix.api.TokenAuthenticator.Memory(tokens),
         SocialDesk.Live(launch), TelestratorDesk.Live(telestrator_seed(draw_launch(), p, 55)) } {
         SocialDesk.open(20_000, 0)
         provide { SocialRoutes(true), TelestratorRoutes(true), http.Exchange.FromApp } {
@@ -33,7 +33,7 @@ test "paired media: the two desks admit only their own bounded requests" {
             assert client.call(draw_open("/draw", token)).status == 200
             assert client.call(draw_open("/social", token)).status == 200
             for (path, limit) in [(SOCIAL_FORM, SOCIAL_MAX_FORM_BYTES), (SOCIAL_API_ACT, SOCIAL_MAX_FORM_BYTES),
-                (TELESTRATOR_INK, TELESTRATOR_BODY_BYTES), (TELESTRATOR_API, TELESTRATOR_BODY_BYTES)] {
+                (freemix.telestrator_web.INK_POST, freemix.telestrator_web.INK_BODY_BYTES), (freemix.telestrator_web.INK_API, freemix.telestrator_web.INK_BODY_BYTES)] {
                 let body = Vec.filled(limit + 1, 97u8)
                 let answer = client.call(http.TestReq.post(path).body_bytes(body))
                 assert answer.status == 413 && answer.closed

@@ -1,0 +1,37 @@
+namespace freemix.live_source
+
+priv fn deep_probe(pixel: str, range: str, transfer: str) -> str {
+    "index=0\ncodec_type=video\nheight=1080\npix_fmt=${pixel}\ncolor_range=${range}\ncolor_space=bt709\ncolor_transfer=${transfer}\ncolor_primaries=bt709\nfield_order=progressive\navg_frame_rate=25/1\nDISPOSITION:attached_pic=0\n"
+}
+
+test "deep source: the probe finds the depth and colour of the picture, and of no other stream" {
+    let found = parse_probe(deep_probe("yuv420p10le", "tv", "bt709"), .None)
+    assert found.deep == .Some(freemix.video.DeepSignal { bits: 10, rgb: false, color: freemix.types.BT709_LIMITED })
+    assert parse_probe(deep_probe("yuv420p", "tv", "bt709"), .None).deep is .None
+    let cover = "index=1\ncodec_type=video\npix_fmt=rgb48be\nDISPOSITION:attached_pic=1\n"
+    assert parse_probe("${deep_probe("yuv420p", "tv", "bt709")}${cover}", .None).deep is .None
+}
+
+test "deep source: only a deep canvas asks for 16 bits, and bars come before the packing" {
+    let spec = SourceSpec { input: clips(["a.mov"], false), video: .Some(SMALL) }
+    let plain = decode_args(spec, 0, Span { at_us: 0 }, true, false)?
+    assert plain.any { a => a.contains(",format=rgba,pad=64:64") }
+    for (pixel, range, first, last) in [("yuv420p10le", "tv", "fps=", ",format=yuva444p16le,pad=64:64:(ow-iw)/2:(oh-ih)/2:color=black@0,format=ayuv64le"),
+        ("yuv422p10le", "pc", "setparams=range=tv,", ",format=ayuv64le"), ("gbrp12le", "pc", "fps=", ",format=gbrap16le,pad=64:64:(ow-iw)/2:(oh-ih)/2:color=black@0,format=rgba64le")] {
+        let look = Picture { deep: parse_probe(deep_probe(pixel, range, "bt709"), .None).deep }
+        let args = decode_args(spec, 0, Span { at_us: 0 }, true, false, 2, look)?
+        assert args.any { a => a.contains(last) && a.starts_with(first) }
+        // Nothing that could bend the levels.
+        assert !(args.any { a => a.contains("tonemap") || a.contains("zscale") || a.contains("format=rgba,") })
+    }
+}
+
+test "deep source: the budget is in bytes, so a deep clip waits in half as many pictures" {
+    let hd = SourceSpec { input: clips(["a.mov"], false), video: .Some(Canvas { width: 1920, height: 1080, rate: freemix.types.FPS_25 }), buffer_frames: 6 }
+    let frame: u64 = 1920 * 1080 * 4
+    assert most_bytes(hd) == frame * 8
+    let deep = SourceSpec { input: clips(["a.mov"], false), video: .Some(Canvas { width: 1920, height: 1080, rate: freemix.types.FPS_25, deep: true }), buffer_frames: 6 }
+    assert deep_places(deep) == 3 && most_bytes(deep) == frame * 10
+    deep.buffer_frames = 2
+    assert deep_places(deep) == 2 && most_bytes(deep) == frame * 8
+}

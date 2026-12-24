@@ -44,10 +44,12 @@ priv fn production_submit(
 
 // ---- Scripts -------------------------------------------------------------
 
-priv fn script_ask(fd: std.os.Fd, mut w: RemoteWire, script: Option<u64>, page: u32, until: u64) -> freemix.protocol.ScriptDeskMessage
+priv fn script_ask(fd: std.os.Fd, mut w: RemoteWire, script: Option<u64>, page: u32, until: u64,
+    module: Option<freemix.protocol.ScriptModulePiece> = .None, log: Option<u64> = .None) -> freemix.protocol.ScriptDeskMessage
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
     let id = remote_id()?
-    let line = freemix.protocol.encode_client_line(.ScriptDeskRequest(freemix.protocol.ScriptDeskRequest { request_id: id.clone(), script, page })) catch {
+    let line = freemix.protocol.encode_client_line(.ScriptDeskRequest(freemix.protocol.ScriptDeskRequest {
+        request_id: id.clone(), script, page, module: module.clone(), log })) catch {
         _ => fail CliFailure.domain("invalid script query")
     }
     remote_write(fd, w, line, until)?
@@ -57,6 +59,8 @@ priv fn script_ask(fd: std.os.Fd, mut w: RemoteWire, script: Option<u64>, page: 
                 .List { .. } => script.is_none(),
                 .Detail { detail } => script == .Some(detail.row.script),
                 .Unknown { script: other } => script == .Some(other),
+                .Module { module: state } => module is .Some(piece) && piece.sha256 == state.sha256,
+                .Log { .. } => log.is_some(),
             }
             if !fits || w.server != .Some(msg.server.clone()) { fail CliFailure.domain("the daemon answered another script query") }
             return msg.clone()
@@ -80,6 +84,29 @@ priv fn script_read(fd: std.os.Fd, mut w: RemoteWire, script: u64, until: u64) -
     fail CliFailure.domain("the script is changing too quickly to read; nothing was changed")
 }
 
+/// Sends a module and returns the source for a script that runs it. Doing it
+/// twice is harmless: the daemon stores it under its digest.
+priv fn script_send_module(fd: std.os.Fd, mut w: RemoteWire, packed: str, until: u64) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let whole = std.enc.base64_decode_vec(packed, .Standard) catch { _ => fail CliFailure.domain("the module was not read; nothing was sent") }
+    let raw: [u8] = whole
+    let sha256 = std.enc.hex_32(std.crypto.sha256(raw))
+    let at: u64 = 0
+    // Somebody else may be sending the same module, so the place can move.
+    for _ in 0..64 {
+        let end = std.num.min(at + freemix.protocol.MAX_SCRIPT_MODULE_PIECE, whole.len())
+        let part: [u8] = whole[at..end]
+        let piece = freemix.protocol.ScriptModulePiece { sha256: sha256.clone(), bytes: whole.len(), offset: at, data: std.enc.base64_str(part, .Standard) }
+        let msg = script_ask(fd, mut w, .None, 0, until, .Some(piece))?
+        let .Module { module } = msg.reply else { fail CliFailure.domain("the daemon answered another script query") }
+        if module.problem is .Some(why) { fail CliFailure.domain("the daemon refused the module: ${why}; the show was not changed") }
+        if module.source is .Some(source) { return source.clone() }
+        if module.received >= whole.len() { break }
+        at = module.received
+    }
+    fail CliFailure.domain("the daemon did not take the whole module; the show was not changed")
+}
+
 /// What the daemon would refuse, said before a run is started or given up.
 priv fn script_check(msg: freemix.protocol.ScriptDeskMessage, action: freemix.routing.ScriptBoardAction, role: freemix.protocol.Role)
     fails { CliFailure } {
@@ -97,9 +124,14 @@ priv fn script_check(msg: freemix.protocol.ScriptDeskMessage, action: freemix.ro
 }
 
 priv fn script_session(
-    fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, production: ProductionCall, action: freemix.routing.ScriptBoardAction,
+    fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, production: ProductionCall, asked: freemix.routing.ScriptBoardAction,
     revision: u64, until: u64,
 ) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let action = asked.clone()
+    if asked is .Log { script, after } {
+        return production_script_out(script_ask(fd, mut w, script, 0, until, .None, .Some(after))?, call.json)
+    }
+    if asked.module() is .Some(packed) { action = asked.with_source(script_send_module(fd, mut w, packed, until)?) }
     if action is .List { return production_script_out(script_ask(fd, mut w, .None, 0, until)?, call.json) }
     if action is .Show { script } {
         let msg = script_read(fd, mut w, script, until)?
@@ -152,11 +184,11 @@ priv fn script_session(
 
 // ---- Clocks --------------------------------------------------------------
 
-priv fn clock_ask(fd: std.os.Fd, mut w: RemoteWire, offset: u64, until: u64) -> freemix.protocol.ClockDeskResponse
+priv fn clock_ask(fd: std.os.Fd, mut w: RemoteWire, offset: u64, until: u64, check: bool = false) -> freemix.protocol.ClockDeskResponse
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
     let id = remote_id()?
     let line = freemix.protocol.encode_client_line(.ClockDeskRequest(freemix.protocol.ClockDeskRequest {
-        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone(), offset,
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone(), offset, check_zones: if check { .Some(true) } else { .None },
     })) catch { _ => fail CliFailure.domain("invalid clock query") }
     remote_write(fd, w, line, until)?
     while remote_next(fd, mut w, until)? is .Some(frame) {
@@ -170,11 +202,11 @@ priv fn clock_ask(fd: std.os.Fd, mut w: RemoteWire, offset: u64, until: u64) -> 
 }
 
 /// Every clock at one revision.
-priv fn clock_read(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> ProductionClocks
+priv fn clock_read(fd: std.os.Fd, mut w: RemoteWire, until: u64, check: bool = false) -> ProductionClocks
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
     while remote_now() < until {
-        let first = clock_ask(fd, mut w, 0, until)?
-        let out = ProductionClocks { revision: first.current_revision, frame: first.frame, clocks: first.clocks.clone() }
+        let first = clock_ask(fd, mut w, 0, until, check)?
+        let out = ProductionClocks { revision: first.current_revision, frame: first.frame, clocks: first.clocks.clone(), zone_changes: first.zone_changes.clone() }
         let next = first.next_offset()
         let whole = true
         while whole && next is .Some(offset) {
@@ -191,10 +223,10 @@ priv fn clock_read(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> ProductionCl
 priv fn clock_session(
     fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, production: ProductionCall, action: freemix.routing.ClockDeskAction, until: u64,
 ) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
-    if action is .List {
-        let clocks = clock_read(fd, mut w, until)?
+    if action is .List | .Zones {
+        let clocks = clock_read(fd, mut w, until, action is .Zones)?
         if call.json { return "${std.json.encode(clocks)}\n" }
-        return "revision=${clocks.revision}\n${desk_lines(freemix.routing.production_clocks_text(clocks.clocks))}"
+        return "revision=${clocks.revision}\n${desk_lines(freemix.routing.production_clocks_text(clocks.clocks))}${freemix.routing.clock_zone_changes_text(clocks.zone_changes)}"
     }
     let (command, expected): (freemix.protocol.ClockDeskCommand, u64) = if production.repeat is .Some(earlier) {
         (production_repeat_clock(action, earlier.bind ?? 0)?, earlier.revision)
@@ -208,13 +240,15 @@ priv fn clock_session(
     let clock = match command {
         .Operate { clock, .. } | .Remove { clock, .. } => clock,
         .Create { definition } | .Replace { definition, .. } => definition.clock,
+        .RefreshZones { .. } => 0,
     }
     let receipt = ProductionReceipt { command: command.token(), revision: accepted }
     let state = ""
     if (try clock_read(fd, mut w, remote_now() + DESK_READBACK_MS)) is .Ok(now) {
         receipt.read_revision = .Some(now.revision)
         for row in now.clocks { if row.definition.clock == clock { receipt.clock = .Some(row.clone()) } }
-        state = if receipt.clock is .Some(row) { desk_lines(freemix.routing.production_clocks_text([row.clone()])) } else { "There is no clock ${clock}\n" }
+        state = if clock == 0 { "${desk_lines(freemix.routing.production_clocks_text(now.clocks))}${freemix.routing.clock_zone_changes_text(now.zone_changes)}" }
+            else if receipt.clock is .Some(row) { desk_lines(freemix.routing.production_clocks_text([row.clone()])) } else { "There is no clock ${clock}\n" }
     }
     production_receipt_out(receipt, state, call.json)
 }
@@ -322,6 +356,16 @@ priv fn feed_session(fd: std.os.Fd, mut w: RemoteWire, action: freemix.routing.F
         let shown = page.clone()
         shown.reply = .Mappings { start: 0, total: 1, rows: [after] }
         return desk_lines(freemix.routing.feed_board_text(shown))
+    }
+    if action is .Preview { mapping, row } {
+        loop {
+            let answer = feed_ask(fd, mut w, .Preview { mapping: mapping.clone(), row }, until)?
+            let .Preview { preview } = answer.reply else { fail CliFailure.domain("the daemon answered another feed query") }
+            if preview.ready { return if json { "${std.json.encode(preview)}\n" } else { desk_lines(freemix.routing.feed_preview_text(preview)) } }
+            // The feed worker answers on its next turn.
+            if remote_now() >= until { fail CliFailure.domain("the feed worker did not answer in time") }
+            std.tasks.sleep(std.time.millis(FEED_LOOK_MS)) catch { _ => fail CliFailure.domain("the feed worker did not answer in time") }
+        }
     }
     let out = ProductionFeeds { revision: 0, run: 0, mappings: [], sources: [] }
     let text = ""

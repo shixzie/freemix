@@ -74,6 +74,8 @@ priv struct AgentReplayEvent {
     out_frame: str
     angles: Vec<str>
     complete: bool
+    /// Session, in and out timecode of an event that plays ISO files.
+    @std.Json(omit_empty: true) recorded: Option<freemix.protocol.RecordedRange> = .None
 }
 
 @derive(std.Json)
@@ -137,6 +139,8 @@ priv struct AgentReelRows {
 /// The same fields that `reels.set` takes.
 @derive(std.Json)
 priv struct AgentReelClip {
+    /// Absent for a clip that has no ID, so that a clip read can be written back.
+    @std.Json(omit_empty: true) clip: Option<str> = .None
     event: str
     angle: str
     trim_in: u32
@@ -193,6 +197,15 @@ priv fn agent_replay_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("replay.captureLast", "Save the last seconds as an event.", .Replay, "replay", true, [
         agent_param("seconds", .Int { low: 5, high: 20 }, "5, 10 or 20."),
     ]))
+    out.push(agent_spec("replay.captureRecorded",
+        "Save a range of a recording session's ISO files as an event, also while they are written. Every input recorded at that time is an angle.",
+        .Replay, "replay", true, [
+            agent_param("session", .Text { bytes: 64 }, "Session ID from its manifest or edit list."),
+            agent_param("in", .Text { bytes: 11 }, "In timecode of the session, HH:MM:SS:FF."),
+            agent_param("out", .Text { bytes: 11 }, "Out timecode, not included."),
+            agent_param("inputs", .Array { limit: freemix.protocol.MAX_REPLAY_RECORD_SOURCES }, "Input IDs that must have the range. All that have it if omitted.", true),
+            agent_param("name", .Text { bytes: freemix.protocol.MAX_REPLAY_EVENT_NAME_BYTES }, "Event name. The daemon picks one if omitted.", true),
+        ]))
     out.push(agent_spec("replay.renameEvent", "Rename an event.", .Replay, "replay", true, [
         event.clone(), agent_param("name", .Text { bytes: freemix.protocol.MAX_REPLAY_EVENT_NAME_BYTES }, "New event name."),
     ]))
@@ -238,8 +251,9 @@ priv fn agent_replay_specs(mut out: Vec<AgentSpec>) {
             agent_param("fingerprint", .Text { bytes: 20 }, "The reel's fingerprint from the reels.get that this edit is based on, or 'new' to create a reel."),
             agent_param("name", .Text { bytes: freemix.protocol.MAX_REEL_NAME_BYTES }, "Reel name."),
             agent_param("clips", .Array { limit: freemix.protocol.MAX_REEL_CLIPS },
-                "Objects with 'event' and 'angle' IDs, and optional 'trim_in', 'trim_out' and 'dissolve' (frames), 'speed' (25, 50, 75 or 100) and 'reverse'. The first clip cannot dissolve."),
+                "Objects with 'event' and 'angle' IDs, and optional 'trim_in', 'trim_out' and 'dissolve' (frames), 'speed' (25, 50, 75 or 100), 'reverse' and 'clip', the ID that reels.get gave. Clips that keep their ID stay the same clip. The first clip cannot dissolve."),
         ]))
+    agent_reel_clip_specs(mut out)
 }
 
 priv fn agent_replay_u32(args: std.json.Value, name: str) -> u32 fails { AgentError } {
@@ -298,7 +312,7 @@ priv fn agent_replay_entry(row: std.json.Value) -> freemix.protocol.ReplayPlayli
 }
 
 priv fn agent_reel_clip(row: std.json.Value) -> freemix.protocol.ReelClip fails { AgentError } {
-    agent_replay_fields(row, ["event", "angle", "trim_in", "trim_out", "speed", "reverse", "dissolve"])?
+    agent_replay_fields(row, ["event", "angle", "trim_in", "trim_out", "speed", "reverse", "dissolve", "clip"])?
     let trim = freemix.protocol.MAX_REEL_TRIM_FRAMES.to_i64()
     freemix.protocol.ReelClip {
         event: agent_replay_u32(row, "event")?
@@ -308,6 +322,7 @@ priv fn agent_reel_clip(row: std.json.Value) -> freemix.protocol.ReelClip fails 
         speed_percent: agent_replay_speed(row)?.percent()
         reverse: if agent_has(row, "reverse") { agent_bool(row, "reverse")? } else { false }
         dissolve_frames: agent_replay_number(row, "dissolve", 0, freemix.protocol.MAX_REEL_DISSOLVE_FRAMES.to_i64(), 0)?.to_u32()
+        id: if agent_has(row, "clip") { .Some(agent_clip_id(row)?) } else { .None }
     }
 }
 
@@ -335,6 +350,7 @@ priv fn agent_replay_operation(path: str, args: std.json.Value) -> freemix.proto
             if n != 5 && n != 10 && n != 20 { fail agent_bad("seconds") }
             .CaptureLast { seconds: n.to_u8() }
         }
+        "replay.captureRecorded" => agent_recorded_capture(args)?,
         "replay.renameEvent" => .RenameEvent { event: agent_replay_u32(args, "event")?, name: agent_text(args, "name")? },
         "replay.cue" => .Cue {
             input: agent_replay_input(args, "deck")?, event: agent_replay_u32(args, "event")?
@@ -429,6 +445,7 @@ priv fn agent_replay_plan(path: str, args: std.json.Value, id: str) -> AgentPlan
         if !operation.is_valid() { fail agent_bad("clips") }
         return .Change(.Reel { operation })
     }
+    if path.starts_with("reels.") { return .Change(.Reel { operation: agent_reel_clip_operation(path, args)? }) }
     let operation = agent_replay_operation(path, args)?
     if operation is .CaptureMarks { name: .Some(n) } && !freemix.protocol.replay_event_name_is_valid(n) { fail agent_bad("name") }
     if operation is .RenameEvent { name, .. } && !freemix.protocol.replay_event_name_is_valid(name) { fail agent_bad("name") }
@@ -540,7 +557,7 @@ priv fn agent_replay_events_data(s: freemix.protocol.ReplayStatusMessage, args: 
         if more { next = .Some("${e.id}") }
         events.push(AgentReplayEvent {
             event: "${e.id}", name: remote_clean(e.name), in_frame: "${e.in_frame}", out_frame: "${e.out_frame}"
-            angles: agent_replay_inputs(e.angles), complete: e.complete
+            angles: agent_replay_inputs(e.angles), complete: e.complete, recorded: e.recorded.clone()
         })
     }
     agent_value(AgentReplayEvents { events, total: s.events.len(), next })?
@@ -611,6 +628,7 @@ priv fn agent_reel_data(s: freemix.protocol.ReelStatusMessage, args: std.json.Va
         let clips: Vec<AgentReelClip> = []
         for c in r.spec.clips {
             clips.push(AgentReelClip {
+                clip: agent_replay_text(c.id)
                 event: "${c.event}", angle: "${c.angle.value}", trim_in: c.trim_in_frames, trim_out: c.trim_out_frames
                 speed: c.speed_percent, reverse: c.reverse, dissolve: c.dissolve_frames
             })

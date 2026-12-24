@@ -77,3 +77,18 @@ test "title warnings: a cached title repeats its shaping warnings, scaled or not
     cache.put(title_render_key(scene, 0, .Hold, 64, 32), frame.video)
     assert cache.entries.len() == 2 && cache.entries[1].shape_warnings.is_empty()
 }
+
+test "title warnings: a cached title repeats its drawing warnings and reads its drawing once" {
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(7), "Logo", 64, 32, freemix.titles.COLOR_TRANSPARENT)
+    template.elements = [freemix.titles.Element.new_drawing(freemix.titles.ElementId.new(3), "Logo",
+        freemix.titles.Bounds.new(0, 0, 32, 32), "<svg viewBox='0 0 20 20'><text>Hi</text><rect width='5' height='5'/></svg>")]
+    let scene = template.instantiate(freemix.titles.TitleId.new(7))?
+    let cache = TitleRenderCache.new()
+    let bare = freemix.titles.TitleAssets.empty()
+    let (first, _) = render_title_cached_with(mut cache, scene, bare, 1, 0, .Hold, 64, 32)?
+    let (again, warm) = render_title_cached_with(mut cache, scene, bare, 1, 0, .Hold, 64, 32)?
+    assert warm && first.drawing_warnings.len() == 1 && again.drawing_warnings == first.drawing_warnings
+    // Frames at other times are drawn anew from the drawing already read.
+    for ms in 1..30u64 { let _ = render_title_cached_with(mut cache, scene, bare, 1, ms * 33, .Hold, 64, 32)? }
+    assert cache.renders == 30 && cache.drawings.reads == 1 && cache.drawings.flattened == 1
+}

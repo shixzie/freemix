@@ -1,0 +1,75 @@
+namespace freemixd_main
+
+// Extra audio tracks of an SRT stream (IN-017): surround mixes and discrete
+// language or commentary feeds beside the main stereo mix, for example
+//   --stream-track "5:Surround=aux:A+aux:B+aux:C" --stream-track "5:Spanish=aux:D"
+// They run through the desk of the recording tracks. A strip is refused here:
+// it would put a muted microphone on a public stream.
+
+pub const STREAM_TRACKS_HELP: str = "  --stream-track ID:NAME=SOURCES add an audio track to SRT stream target ID; repeat for more.\n                                SOURCES joins master, program, aux:A..G, mix:1..16 or output:ID\n                                with +, for 1 to 6 or 8 channels in the order left, right,\n                                centre, LFE, back pair, side pair. The main mix stays first\n  --stream-track-codec ID=aac|ac3\n                                aac (default) reaches 7.1; ac3 reaches 5.1\n"
+
+priv fn stream_track_id(text: str, end: u64, name: str) -> u64 fails { freemix.daemon_arguments.ArgError } {
+    let id = std.num.parse_u64(text[0..end]) ?? 0
+    if id == 0 || text[0..end] != "${id}" { fail recorder_arg("${name} starts with a stream target ID") }
+    id
+}
+
+/// `name` is one of the two options above.
+priv fn add_stream_track(mut requests: RecordTrackRequests, name: str, value: str) fails { freemix.daemon_arguments.ArgError } {
+    let codec = name == "--stream-track-codec"
+    let at = std.text.find(value, if codec { "=" } else { ":" }) ?? 0
+    let id = stream_track_id(value, at, name)?
+    if codec && value[at + 1..] != "aac" && value[at + 1..] != "ac3" { fail recorder_arg("${name} expects ID=aac or ID=ac3") }
+    let k = requests.streams.find_index { row => row.0 == id }
+    if k.is_none() {
+        requests.streams.push((id, RecordTrackRequest {}))
+        k = .Some(requests.streams.len() - 1)
+    }
+    let i = k ?? 0
+    let request = requests.streams[i].1.clone()
+    set_record_track(mut request, name, codec, value[at + 1..].clone())?
+    requests.streams[i].1 = move request
+}
+
+priv fn check_stream_tracks(requests: RecordTrackRequests, config: Option<freemix.daemon_arguments.DaemonConfig>)
+    fails { freemix.daemon_arguments.ArgError } {
+    for (id, request) in requests.streams {
+        let .Some(tracks) = record_sink_tracks(request) else {
+            fail recorder_arg("--stream-track-codec ${id} requires --stream-track ${id}")
+        }
+        let allowed = if config is .Some(c) { c.stream_targets.contains(id) } else { false }
+        if !allowed { fail recorder_arg("--stream-track ${id} also requires --allow-stream ${id}") }
+        for plan in request.plans {
+            if (plan.picks.any { pick => pick.tap is .Strip { .. } }) {
+                fail recorder_arg("--stream-track ${id}: a strip is dry and ignores its mute, so it cannot be streamed; use a bus")
+            }
+        }
+        freemix.live_audio.check_record_tracks(request.plans) catch {
+            e => fail recorder_arg("--stream-track ${id}: ${record_track_reason(e)}")
+        }
+        // The address does not matter for what a track may be.
+        let target: freemix.live_sink.SinkTarget = .Srt {
+            host: "127.0.0.1", port: 9, mode: .Caller, latency_ms: 120, stream_id: .None, passphrase: .None,
+        }
+        freemix.live_sink.check_sink_tracks(tracks, target, .None) catch {
+            e => fail recorder_arg("--stream-track ${id}: ${sink_error(e)}")
+        }
+    }
+}
+
+/// Gives a stream target its tracks. `require_spec` then refuses a target that
+/// is not SRT and an FFmpeg that lacks the encoder.
+priv fn open_stream_tracks(requests: RecordTrackRequests, id: u64,
+    mut spec: freemix.live_sink.SinkSpec) -> (Option<RecordTrackDesk>, Vec<RecordTrackReport>) fails { MediaError } {
+    for (target, request) in requests.streams {
+        if target != id { continue }
+        if (request.plans.any { plan => plan.picks.any { pick => pick.tap is .Strip { .. } } }) {
+            fail destination_error(id, "a stream track cannot take a strip")
+        }
+        spec.tracks = record_sink_tracks(request)
+        let desk = RecordTrackDesk { request: request.clone() }
+        let reports = record_track_reports(desk)
+        return (.Some(move desk), move reports)
+    }
+    (.None, [])
+}

@@ -1,0 +1,341 @@
+namespace freemix_studio_main
+
+// Joining a running daemon: the choices and the supervision against a scripted
+// door, and the real door against a scripted daemon on a real Unix socket. The
+// daemon's own side is tested in apps/freemixd/rejoin_tests.blood.
+
+priv const RJS_KEY: str = "0123456789abcdef0123456789abcdef"
+
+priv fn rjs_reply(why: str) -> freemix.daemon_arguments.RejoinReply {
+    if !why.is_empty() { return freemix.daemon_arguments.RejoinReply { why: why.clone() } }
+    freemix.daemon_arguments.RejoinReply { ok: true, instance: "one", project: "7", revision: 42, http_port: 9_000, control_port: 9_001,
+        operator: "operator-${RJS_KEY}", viewer: "viewer-${RJS_KEY}", admin: "admin-${RJS_KEY}" }
+}
+
+// ---- Scripted door ---------------------------------------------------------
+
+priv struct RjsScript {
+    /// What each look finds. The last one repeats.
+    finds: Vec<DoorState>
+    /// Why each `attach` is refused; empty accepts. The last one repeats.
+    attach: Vec<str> = [""]
+    version: u64 = 1
+    mute: bool = false
+    answers: Vec<RejoinAnswer> = []
+    /// The daemon's connection ends after so many looks at it.
+    dies_after: u64 = 1_000_000
+    /// The lock is free after so many looks once a stop or death came.
+    frees_after: u64 = 3
+    ending: str = "ended 0"
+    close_at: u64 = 40
+}
+
+priv struct RjsSeen {
+    looks: u64 = 0, attaches: u64 = 0, asks: Vec<str> = [], proofs: Vec<str> = [], problems: Vec<str> = [], stoppable: Vec<bool> = []
+    connected: bool = false, polls: u64 = 0, frees: u64 = 0, ended: bool = false, now: u64 = 0, said: Vec<str> = [], turns: u64 = 0
+    starts: u64 = 0, asked_stop: bool = false
+}
+
+priv service RjsLook { fn seen() -> RjsSeen }
+
+priv layer RjsWorld(script: RjsScript, door: std.sync.Channel<bool>): DaemonDoor, RejoinChoice, LaunchHost, freemix.process.Processes, RjsLook {
+    let world: std.sync.Mutex<RjsSeen> = std.sync.Mutex.new(RjsSeen {})
+
+    fn seen() -> RjsSeen { world.with { w => w.clone() } }
+
+    fn find(_bundle: str) -> DoorState {
+        world.with { mut w =>
+            let state = script.finds[std.num.min(w.looks, script.finds.len() - 1)]
+            w.looks += 1
+            w.connected = state == .Open
+            if w.ended { DoorState.Free } else { state }
+        }
+    }
+    fn request(what: str, proof: str) -> Option<freemix.daemon_arguments.RejoinReply> {
+        world.with { mut w =>
+            w.asks.push(what.clone())
+            w.proofs.push(proof.clone())
+            if script.mute || !w.connected { return .None }
+            if what == "attach" {
+                let why = script.attach[std.num.min(w.attaches, script.attach.len() - 1)].clone()
+                w.attaches += 1
+                let reply = rjs_reply(why)
+                reply.version = script.version
+                return .Some(reply)
+            }
+            if what == "stop" { w.ended = true }
+            .Some(freemix.daemon_arguments.RejoinReply { ok: true, held: true })
+        }
+    }
+    fn linked() -> bool {
+        world.with { mut w =>
+            w.polls += 1
+            if w.polls > script.dies_after {
+                w.connected = false
+                w.ended = true
+            }
+            w.connected
+        }
+    }
+    fn leave() { world.with { mut w => { w.connected = false } } }
+    fn vacant(_bundle: str) -> bool {
+        world.with { mut w =>
+            if w.ended { w.frees += 1 }
+            w.ended && w.frees >= script.frees_after
+        }
+    }
+    fn story(_bundle: str) -> Option<(str, str)> { .Some(("one", script.ending.clone())) }
+    fn clock_ms() -> u64 { world.with { w => w.now } }
+    fn pause() { world.with { mut w => { w.now += 50 } } }
+    fn tell(line: str) { world.with { mut w => w.said.push(line.clone()) } }
+    fn ask(problem: str, can_stop: bool) -> RejoinAnswer {
+        world.with { mut w =>
+            w.problems.push(problem.clone())
+            w.stoppable.push(can_stop)
+            if w.problems.len() > script.answers.len() { RejoinAnswer.Quit } else { script.answers[w.problems.len() - 1] }
+        }
+    }
+    fn rest(_cancelled: bool) -> bool {
+        let turn = world.with { mut w =>
+            w.now += 50
+            w.turns += 1
+            w.turns
+        }
+        if turn == script.close_at { std.sync.Channel.close(door) }
+        false
+    }
+    fn now_ms() -> u64 { world.with { w => w.now } }
+    fn interrupted() -> bool { false }
+    fn command(spec: freemix.process.ProcSpec) -> freemix.process.ProcSpec { spec.clone() }
+    fn begin_probe() {}
+    fn probe(_now_ms: u64) -> Option<u64> { .Some(7) }
+    fn end_probe() {}
+    fn say(line: str) { world.with { mut w => w.said.push(line.clone()) } }
+
+    // A child that this Studio starts itself runs until it is asked to stop.
+    fn start(_spec: freemix.process.ProcSpec) -> u64 fails { freemix.process.ProcError } {
+        world.with { mut w =>
+            w.starts += 1
+            w.starts
+        }
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus fails { freemix.process.ProcError } {
+        let over = world.with { w => w.asked_stop }
+        freemix.process.ProcStatus {
+            id, pid: 100, phase: if over { .Exited { exit: .Code { code: 0 } } } else { .Running },
+            stdin_open: false, stdout_open: false, extra_open: false, stderr_bytes: 0,
+        }
+    }
+    fn stop(_id: u64, _policy: freemix.process.StopPolicy) fails { freemix.process.ProcError } { world.with { mut w => { w.asked_stop = true } } }
+    fn release(_id: u64) fails { freemix.process.ProcError } {}
+    fn abort(_id: u64) fails { freemix.process.ProcError } {}
+    fn stderr(_id: u64) -> freemix.process.StderrTail fails { freemix.process.ProcError } { freemix.process.StderrTail { bytes: [], dropped: 0 } }
+    fn write(_id: u64, _port: freemix.process.ProcPort, _bytes: [u8]) -> freemix.process.Transfer
+        fails { freemix.process.ProcError } { fail freemix.process.ProcError.WrongPort }
+    fn read(_id: u64, _port: freemix.process.ProcPort, mut _into: [u8]) -> freemix.process.Transfer
+        fails { freemix.process.ProcError } { fail freemix.process.ProcError.WrongPort }
+    fn close(_id: u64, _port: freemix.process.ProcPort) fails { freemix.process.ProcError } {}
+    fn wait(_id: u64, _writes: bool, _timeout_ms: u64) -> freemix.process.ProcReady fails { freemix.process.ProcError } {
+        freemix.process.ProcReady {}
+    }
+}
+
+priv enum RjsEnd { Started, Quit, Ran(LaunchOutcome) }
+
+/// Joins and, if that works, supervises until the window closes.
+priv fn rjs_run(script: RjsScript) -> (RjsEnd, RjsSeen, Vec<LaunchReport>) {
+    let stop = std.sync.Channel.new<bool>(1)
+    let reports = std.sync.Channel.new<LaunchReport>(4)
+    let (end, seen) = provide { RjsWorld(script, stop) } {
+        let end = match join_daemon("a.freemix") {
+            .Start => RjsEnd.Started,
+            .Quit => RjsEnd.Quit,
+            .Joined(joined) => {
+                let JoinedDaemon { keys, instance, http_port, control_port, .. } = move joined
+                let plan = LaunchPlan { spec: freemix.process.ProcSpec { program: "freemixd" }, keys: move keys, http_port, control_port, bundle: "a.freemix" }
+                RjsEnd.Ran(supervise_joined(plan, instance, stop, reports))
+            }
+        }
+        (end, RjsLook.seen())
+    }
+    let got: Vec<LaunchReport> = []
+    while reports.try_recv() is .Ok(report) { got.push(report) }
+    std.sync.Channel.release(move stop)
+    std.sync.Channel.release(move reports)
+    (end, seen, got)
+}
+
+test "studio rejoin: a free project is launched as before and nobody is asked" {
+    let (end, seen, _) = rjs_run(RjsScript { finds: [.Free] })
+    assert end is .Started && seen.asks.is_empty() && seen.problems.is_empty() && seen.said.is_empty()
+}
+
+test "studio rejoin: a running show is joined, held, controlled and stopped cleanly with the window" {
+    let (end, seen, reports) = rjs_run(RjsScript { finds: [.Open] })
+    assert end is .Ran(.Clean) && reports == [LaunchReport.Ready].to_vec()
+    assert seen.asks == ["attach", "hold", "stop"].to_vec() && (seen.proofs[1] == "admin-${RJS_KEY}")
+    assert seen.starts == 0 && seen.problems.is_empty()
+    for line in seen.said { assert !line.contains(RJS_KEY) }
+    assert seen.said[0].contains("revision 42")
+}
+
+test "studio rejoin: only the log of the joined daemon says that it ended well" {
+    for (event, code) in [("ended 1", 1u8), ("stopping", 0), ("ended 0x", 0)] {
+        let (end, seen, _) = rjs_run(RjsScript { finds: [.Open], ending: event.clone() })
+        let .Ran(outcome) = end else { return assert false }
+        assert outcome == (if code == 0 { LaunchOutcome.Unclean { exit: .Unknown } } else { LaunchOutcome.Unclean { exit: .Code { code } } })
+        assert outcome.exit_code(0) == 1 && (seen.said.any { line => line.contains("did not shut down cleanly") })
+    }
+    assert joined_ending(.Some(("two", "ended 0")), "one") == LaunchOutcome.Unclean { exit: .Unknown }
+    // One that never lets go is reported and not killed.
+    let (end, seen, _) = rjs_run(RjsScript { finds: [.Open], frees_after: 1_000_000 })
+    assert end is .Ran(.Stranded) && seen.now >= freemix.studio.STUDIO_STOP_GRACE_MS && seen.starts == 0
+}
+
+test "studio rejoin: no second daemon starts while the project is held, whatever the reason" {
+    for state in [DoorState.Locked, .Foreign, .Ending] {
+        let (end, seen, _) = rjs_run(RjsScript { finds: [state], answers: [.Retry, .Stop] })
+        assert end is .Quit && seen.problems.len() == 3 && seen.starts == 0 && seen.asks.is_empty()
+        assert !(seen.stoppable.any { can => can })
+    }
+    let (end, seen, _) = rjs_run(RjsScript { finds: [.Open], attach: ["busy"] })
+    assert end is .Quit && seen.problems[0].contains("Another Studio") && !seen.stoppable[0] && seen.asks == ["attach"].to_vec()
+    // Trying again after the other Studio closed works.
+    let (joined, _, _) = rjs_run(RjsScript { finds: [.Open], attach: ["busy", ""], answers: [.Retry] })
+    assert joined is .Ran(.Clean)
+}
+
+test "studio rejoin: a show that cannot be joined ends only when the operator says so" {
+    let (kept, before, _) = rjs_run(RjsScript { finds: [.Open], version: 9 })
+    assert kept is .Quit && before.problems[0].contains("another version") && before.stoppable[0] && !before.asks.contains("stop")
+    let (end, seen, _) = rjs_run(RjsScript { finds: [.Open], version: 9, answers: [.Stop] })
+    assert end is .Started && seen.asks == ["attach", "stop"].to_vec() && seen.problems.len() == 1
+    // A hung daemon cannot be asked, so stopping it is not offered.
+    let (hung, silent, _) = rjs_run(RjsScript { finds: [.Open], mute: true, answers: [.Stop] })
+    assert hung is .Quit && silent.problems.len() == 2 && silent.problems[0].contains("is not answering")
+    assert !(silent.stoppable.any { can => can }) && !silent.asks.contains("stop") && silent.starts == 0
+}
+
+test "studio rejoin: another daemon starts when the joined one dies and has let go" {
+    let (end, seen, reports) = rjs_run(RjsScript { finds: [.Open], dies_after: 12, close_at: 60 })
+    assert end is .Ran(.Clean) && seen.starts == 1 && seen.frees >= 3 && reports[0] == .Ready
+    let (held, stuck, _) = rjs_run(RjsScript { finds: [.Open], dies_after: 12, frees_after: 1_000_000 })
+    assert held is .Ran(.Stranded) && stuck.starts == 0
+}
+
+test "studio rejoin: only the whole word stops a show" {
+    assert rejoin_word(" STOP \n", true) == .Some(.Stop) && rejoin_word("stop", false) is .None
+    for word in ["s", "st", "y", "", "stop it"] { assert rejoin_word(word, true) is .None }
+    assert rejoin_word("retry", false) == .Some(.Retry) && rejoin_word("q", false) == .Some(.Quit)
+    for why in ["busy", "version", "ending", "silent", "denied"] {
+        let (text, can_stop) = join_problem(why)
+        assert rejoin_text(text, false) == text && rejoin_text(text, true) != text
+        assert can_stop == (why is "version" | "denied")
+    }
+}
+
+// ---- The real door ---------------------------------------------------------
+
+priv struct RjsPeer { asks: Vec<str> = [], ended: bool = false }
+
+/// One connection of a daemon that answers three questions.
+priv fn rjs_serve(listener: std.os.Fd) -> RjsPeer needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let seen = RjsPeer {}
+    for _ in 0..3 {
+        let rx = std.bytes.Bytes.new()
+        if std.sys.Net.recv_upto(fd, mut rx, 4_096)? == 0 {
+            seen.ended = true
+            break
+        }
+        let line = match (try std.text.from_utf8_slice(rx.view_of())) { .Ok(text) => text.trim().clone(), .Err(_) => "" }
+        let what = match freemix.daemon_arguments.rejoin_request(line) { .Some(r) => r.ask.clone(), .None => "?" }
+        seen.asks.push(what.clone())
+        // In two parts, as a stream may deliver it.
+        let answer = freemix.daemon_arguments.rejoin_reply_line(if what == "attach" { rjs_reply("") } else { freemix.daemon_arguments.RejoinReply { ok: true } })
+        std.sys.Net.send(fd, std.bytes.of_str(answer[0..10].clone()))?
+        std.sys.Net.send(fd, std.bytes.of_str(answer[10..].clone()))?
+    }
+    seen
+}
+
+test "studio rejoin: the door joins over a real socket and trusts only the project lock" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Live, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let home = std.os.temp_dir("/tmp", "fm_rejoin_door")?
+        defer { let _ = (try std.os.remove_all(home)).ok() }
+        let bundle = "${home}/a.freemix"
+        std.sys.Fs.make_dir_all(bundle)?
+        provide { DaemonDoor.Live(home), RejoinChoice.Never } {
+            assert DaemonDoor.find(bundle) == .Free
+            let .Ok(lock) = (try freemix.persistence.lock_project_writer(bundle)) else { return assert false }
+            assert DaemonDoor.find(bundle) == .Locked && !DaemonDoor.vacant(bundle)
+            let .Some(paths) = freemix.daemon_arguments.rejoin_paths(home, bundle) else {
+                std.sys.Fs.close_quiet(move lock)
+                return assert false
+            }
+            let made = freemix.daemon_arguments.rejoin_make_dir(paths.dir)
+            let bound = try std.sys.Unix.listen(paths.socket, 4)
+            let listener: std.os.Fd = match move bound { .Ok(fd) => fd, .Err(e) => { std.sys.Fs.close_quiet(move lock); fail e } }
+            let (joined, peer) = scope {
+                let daemon = fork { rjs_serve(listener)? }
+                let joined = match join_daemon(bundle) { .Joined(j) => j.instance == "one" && j.keys.admin == "admin-${RJS_KEY}", _ => false }
+                let alive = DaemonDoor.linked()
+                DaemonDoor.leave()
+                (joined && alive, std.tasks.Task.join(move daemon))
+            }
+            // The daemon's death leaves its socket's name. With the lock held
+            // it is not joined, and once the lock is free it means nothing.
+            std.sys.Net.close_quiet(move listener)
+            let dead = DaemonDoor.find(bundle)
+            let noted = freemix.daemon_arguments.rejoin_note(paths.log, 1, "one", "stopping")
+            let ending = DaemonDoor.find(bundle)
+            std.sys.Fs.close_quiet(move lock)
+            assert made && joined && noted && dead == .Locked && ending == .Ending
+            assert peer is .Ok(seen) && seen.ended && seen.asks == ["attach", "hold"].to_vec()
+            assert DaemonDoor.find(bundle) == .Free && DaemonDoor.vacant(bundle) && std.sys.Fs.exists(paths.socket)?
+        }
+    }
+}
+
+// ---- Command line ----------------------------------------------------------
+
+priv fn rjs_error(args: [str]) -> str { match (try parse_args(args.to_vec())) { .Ok(_) => "", .Err(e) => e.message.clone() } }
+
+test "studio rejoin: a refused command line repeats no password or token" {
+    for url in ["http://ana:hunter2@host:9000", "http://ana:hunter2", "hunter2://host", "http://host:9000/hunter2", "http://host?key=hunter2"] {
+        let message = rjs_error(["--url", url.clone()])
+        assert message.contains("invalid --url") && !message.contains("hunter2") && !message.contains("ana")
+    }
+    for args in [["--token=hunter2"].to_vec(), ["--window", "hunter2"].to_vec(), ["--project=a", "hunter2"].to_vec()] {
+        let message = rjs_error(args.view_of())
+        assert message.contains("unexpected argument") && !message.contains("hunter2")
+    }
+}
+
+test "studio rejoin: tokens come from the environment, and an argument is the documented exception" {
+    let .Run(window) = parse_args(["--window"].to_vec())? else { return assert false }
+    assert with_session_token(window, .Some("op"), .Some("view"))?.token == .Some("op")
+    assert with_session_token(window, .None, .Some("view"))?.token == .Some("view")
+    let why = match (try with_session_token(window, .None, .None)) { .Ok(_) => "", .Err(e) => e.message.clone() }
+    assert why.contains("FREEMIX_OPERATOR_TOKEN") && !why.contains("--token")
+    let .Run(typed) = parse_args(["--window", "--token", "typed"].to_vec())? else { return assert false }
+    assert with_session_token(typed, .Some("op"), .None)?.token == .Some("typed")
+    // Neither a supervised daemon nor a panel with its own key gets it.
+    let .Run(project) = parse_args(["--window", "--project", "a.freemix"].to_vec())? else { return assert false }
+    let .Run(panel) = parse_args(["--outputs", "--control", "127.0.0.1:1"].to_vec())? else { return assert false }
+    assert with_session_token(project, .Some("op"), .None)?.token is .None && with_session_token(panel, .Some("op"), .None)?.token is .None
+    assert help_text().contains("FREEMIX_OPERATOR_TOKEN or FREEMIX_VIEWER_TOKEN") && help_text().contains("Avoid it")
+}
+
+test "studio rejoin: the time limit reaches a simulated daemon and needs a project" {
+    let .Run(opts) = parse_args(["--project", "a.freemix", "--orphan-stop-after", "600"].to_vec())? else { return assert false }
+    assert !opts.grants.native_media
+    let args = freemix.studio.studio_daemon_argv("a.freemix", 1, 2, opts.grants)
+    assert args.contains("--sim") && args[args.len() - 2..].to_vec() == ["--orphan-stop-after", "600"].to_vec()
+    assert !rjs_error(["--orphan-stop-after", "600"]).is_empty() && !rjs_error(["--project", "a.freemix", "--orphan-stop-after", "0"]).is_empty()
+    assert rejoin_asker(opts, true) == .Terminal && rejoin_asker(opts, false) == .Nobody
+    let .Run(once) = parse_args(["--project", "a.freemix", "--once", "cut"].to_vec())? else { return assert false }
+    assert rejoin_asker(once, true) == .Nobody
+}

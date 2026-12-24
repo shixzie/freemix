@@ -53,7 +53,7 @@ priv fn agent_author_reply(path: str, args: std.json.Value, id: str, server: fre
         .DspDesk(m) => {
             if m.request_id != id { return .None }
             let .Ask(.DspDeskRequest(asked)) = agent_author_plan(path, args, id)? else { fail gx_mismatch() }
-            if m.server != server || (try m.validate()).is_err() || m.state.input != asked.query.input { fail gx_mismatch() }
+            if m.server != server || (try m.validate()).is_err() || m.state.input != asked.query.input || m.state.bus != asked.query.bus { fail gx_mismatch() }
             let data = au_dsp_data(m.state)?
             .Some(AgentReply { revision: m.revision, data: move data })
         },

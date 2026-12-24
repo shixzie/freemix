@@ -1,0 +1,91 @@
+namespace freemix_verify
+
+// `freemix-verify catalogs export DIR [ROOT]` writes messages.pot, en.po and
+// es.po from the texts in the source. `catalogs check DIR [ROOT]` reads every
+// translated file in DIR as a program would, and against today's source.
+
+priv const CATALOGS_USAGE: str = "usage: freemix-verify catalogs export|check DIR [repository-root]"
+
+/// Where the texts of each surface stand: a folder, and the start of the
+/// names of its files.
+priv const CATALOG_SOURCES: [(str, str, str); 9] = [
+    ("cli", "apps/freemix-cli", "catalog_"),
+    ("web", "pkgs/gateway", ""),
+    ("web", "pkgs/webui", "tally_page"),
+    ("guest", "apps/freemixd", "guest_page"),
+    ("draw", "pkgs/telestrator_web", ""),
+    ("studio", "apps/freemix-studio", ""),
+    ("studio", "pkgs/ui", ""),
+    ("studio", "pkgs/desktop", ""),
+    ("studio", "pkgs/routing", ""),
+]
+
+priv fn catalog_messages(root: str) -> Vec<freemix.catalog.CatalogMessage> needs { std.sys.Fs } fails { Invalid } {
+    let out: Vec<freemix.catalog.CatalogMessage> = []
+    for surface in freemix.catalog.CATALOG_SURFACES {
+        let files: Vec<(str, str)> = []
+        for source in CATALOG_SOURCES {
+            if source.0 != surface { continue }
+            let dir = "${root}/blood/${source.1}"
+            let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+            let .Some(rows) = listed else { fail Invalid { detail: "cannot list ${dir}" } }
+            for row in rows {
+                if !row.name.ends_with(".blood") || row.name.ends_with("_tests.blood") || row.name == "package.blood" || !row.name.starts_with(source.2) { continue }
+                files.push(("${source.1}/${row.name}", read("${dir}/${row.name}")?))
+            }
+        }
+        for m in freemix.catalog.scan_catalog(surface, files.view_of()) { out.push(m.clone()) }
+    }
+    out
+}
+
+priv fn catalog_counts(entries: [(freemix.catalog.PoEntry, str)]) -> str {
+    let out = ""
+    for surface in freemix.catalog.CATALOG_SURFACES {
+        let all: u64 = 0
+        let spanish: u64 = 0
+        for e in entries {
+            if !e.0.id.starts_with("${surface}.") { continue }
+            all += 1
+            if !e.1.is_empty() { spanish += 1 }
+        }
+        out.push("${surface}: ${all} messages, ${spanish} in Spanish\n")
+    }
+    out
+}
+
+priv fn catalog_write(path: str, text: str) needs { std.sys.Fs } fails { Invalid } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write(path, bytes.view_of().to_vec()) catch { _ => fail Invalid { detail: "cannot write ${path}" } }
+}
+
+priv fn catalogs(args: [str]) -> str needs { std.sys.Fs } fails { Invalid } {
+    if args.len < 2 || args.len > 3 || (args[0] != "export" && args[0] != "check") { fail Invalid { detail: CATALOGS_USAGE.clone() } }
+    let root = if args.len > 2 { args[2].clone() } else { "." }
+    let entries = freemix.catalog.catalog_entries(catalog_messages(root)?.view_of())
+    if args[0] == "export" {
+        std.sys.Fs.make_dir_all(args[1]) catch { _ => fail Invalid { detail: "cannot create ${args[1]}" } }
+        for (name, tag) in [("messages.pot", ""), ("en.po", "en"), ("es.po", "es")] {
+            catalog_write("${args[1]}/${name}", freemix.catalog.write_po(freemix.catalog.catalog_file(entries.view_of(), tag)))?
+        }
+        return "${catalog_counts(entries.view_of())}Wrote messages.pot, en.po and es.po to ${args[1]}.\n"
+    }
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(args[1])
+    let .Some(rows) = listed else { fail Invalid { detail: "cannot list ${args[1]}" } }
+    let out = ""
+    let wrong = ""
+    for row in rows {
+        if !row.name.ends_with(".po") { continue }
+        let tag = row.name[0..row.name.len() - 3].clone()
+        let text = freemix.catalog_files.catalog_read("${args[1]}/${row.name}") catch { why => {
+            wrong.push("${row.name}: ${why.message()}\n")
+            continue
+        } }
+        let (count, problems) = freemix.catalog.check_catalog(row.name, tag, text, entries.view_of())
+        for p in problems { wrong.push("${p.message()}\n") }
+        out.push("${row.name}: ${count} of ${entries.len()} messages translated\n")
+    }
+    if out.is_empty() && wrong.is_empty() { fail Invalid { detail: "no .po files in ${args[1]}" } }
+    if !wrong.is_empty() { fail Invalid { detail: wrong.trim() } }
+    out
+}

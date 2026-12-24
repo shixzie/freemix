@@ -1,0 +1,215 @@
+namespace freemix.titles
+
+// Drawings as Inkscape and Illustrator write them, with everything that is not
+// a picture still in them. `tools/e2e/svg_reference.sh` takes the drawings from
+// this file and compares them with librsvg.
+
+priv const SE_INKSCAPE: str = """
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!-- Created with Inkscape (http://www.inkscape.org/) -->
+
+<svg
+   width="120mm"
+   height="80mm"
+   viewBox="0 0 120 80"
+   version="1.1"
+   id="svg5"
+   xml:space="preserve"
+   inkscape:version="1.3.2 (091e20e, 2023-11-25)"
+   sodipodi:docname="club.svg"
+   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns:xlink="http://www.w3.org/1999/xlink"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg"
+   xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+   xmlns:cc="http://creativecommons.org/ns#"
+   xmlns:dc="http://purl.org/dc/elements/1.1/"><sodipodi:namedview
+     id="namedview7"
+     pagecolor="#ffffff"
+     bordercolor="#000000"
+     inkscape:document-units="mm"
+     inkscape:zoom="0.74653479"><inkscape:grid type="xygrid" id="grid9" /></sodipodi:namedview><defs
+     id="defs2"><linearGradient
+       inkscape:collect="always"
+       id="linearGradient1"><stop
+         style="stop-color:#ff8800;stop-opacity:1;"
+         offset="0"
+         id="stop1" /><stop
+         style="stop-color:#aa0044;stop-opacity:1;"
+         offset="1"
+         id="stop2" /></linearGradient><linearGradient
+       inkscape:collect="always"
+       xlink:href="#linearGradient1"
+       id="linearGradient3"
+       x1="10"
+       y1="10"
+       x2="60"
+       y2="40"
+       gradientUnits="userSpaceOnUse"
+       gradientTransform="matrix(1.1,0,0,0.9,-2,3)" /></defs><metadata
+     id="metadata1"><rdf:RDF><cc:Work
+         rdf:about=""><dc:title>Club &amp; Co</dc:title></cc:Work></rdf:RDF></metadata><g
+     inkscape:label="Shield"
+     inkscape:groupmode="layer"
+     id="layer1"
+     transform="translate(4,2)"><g
+       id="g12"
+       transform="matrix(0.96592583,0.25881905,-0.25881905,0.96592583,6,-4)"
+       style="stroke-width:1.5;stroke-dasharray:none"><path
+         style="fill:url(#linearGradient3);fill-opacity:1;stroke:#222244;stroke-width:1.5;stroke-linecap:butt;stroke-linejoin:round;stroke-dasharray:none;stroke-opacity:1"
+         d="m 12,12 h 44 v 22 c 0,14 -12,22 -22,27 -10,-5 -22,-13 -22,-27 z"
+         id="path10"
+         sodipodi:nodetypes="ccscsc" /><circle
+         style="fill:#ffffff;fill-opacity:0.8;stroke:none"
+         id="circle11"
+         cx="34"
+         cy="30"
+         r="9"
+         inkscape:export-filename="ball.png" /></g></g><g
+     inkscape:groupmode="layer"
+     id="layer2"
+     inkscape:label="Bars"
+     style="display:inline"><rect
+       style=""
+       id="rect20"
+       width="36"
+       height="6"
+       x="76"
+       y="14"
+       ry="3" /><rect
+       style="opacity:0.5;fill:#0066cc;stroke:#001122;stroke-width:2;stroke-dasharray:4, 2;stroke-dashoffset:1"
+       id="rect21"
+       width="36"
+       height="14"
+       x="76"
+       y="30"
+       rx="2"
+       ry="4" /><path
+       id="path22"
+       style="fill:none;stroke:#008855;stroke-width:3;stroke-linecap:round;stroke-linejoin:miter;stroke-miterlimit:4"
+       d="M 76,70 86,54 96,70 106,54 112,64" /></g></svg>
+"""
+
+priv const SE_ILLUSTRATOR: str = """
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Generator: Adobe Illustrator 27.0.0, SVG Export Plug-In . SVG Version: 6.00 Build 0)  -->
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg version="1.1" id="Layer_1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" x="0px" y="0px"
+	 width="300px" height="200px" viewBox="0 0 300 200" enable-background="new 0 0 300 200" xml:space="preserve">
+<g id="Backdrop">
+	<radialGradient id="SVGID_1_" cx="150" cy="100" r="120" gradientUnits="userSpaceOnUse">
+		<stop  offset="0" style="stop-color:#FFFFFF"/>
+		<stop  offset="0.45" style="stop-color:#66CCEE"/>
+		<stop  offset="1" style="stop-color:#114466"/>
+	</radialGradient>
+	<rect x="10" y="10" fill="url(#SVGID_1_)" width="280" height="180"/>
+</g>
+<g id="Star" opacity="0.7">
+	<polygon fill="#F7B500" stroke="#7A3300" stroke-width="4" stroke-miterlimit="10" points="150,30 168.5,79.5 221.3,81.8 180,114.8
+		194.1,165.7 150,136.5 105.9,165.7 120,114.8 78.7,81.8 131.5,79.5 	"/>
+	<path fill="#FFFFFF" fill-rule="evenodd" clip-rule="evenodd" d="M150,84c13.3,0,24,10.7,24,24s-10.7,24-24,24s-24-10.7-24-24S136.7,84,150,84z
+		 M150,96c-6.6,0-12,5.4-12,12s5.4,12,12,12s12-5.4,12-12S156.6,96,150,96z"/>
+</g>
+<g id="Lines">
+	<line fill="none" stroke="#FF0066" stroke-width="6" stroke-linecap="square" x1="30" y1="176" x2="110" y2="150"/>
+	<polyline fill="none" stroke="#003311" stroke-width="5" stroke-linejoin="bevel" points="200,170 225,150 250,172 275,150 	"/>
+	<ellipse transform="matrix(0.8660 -0.5000 0.5000 0.8660 -17.5 32.7)" fill="#22AA55" cx="52" cy="48" rx="26" ry="12"/>
+</g>
+</svg>
+"""
+
+priv const SE_UNITS: str = """
+<svg xmlns="http://www.w3.org/2000/svg" width="4in" height="3in" viewBox="0 0 400 300" xml:space="preserve">
+  <title>Percentages</title>
+  <defs>
+    <linearGradient id="fade" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="10%" stop-color="navy"/><stop offset="90%" stop-color="rgb(100%, 60%, 0%)" stop-opacity="50%"/></linearGradient>
+    <symbol id="tile" viewBox="0 0 10 10" preserveAspectRatio="none"><rect width="10" height="10" fill="teal"/><circle cx="50%" cy="50%" r="30%" fill="white"/></symbol>
+  </defs>
+  <rect x="5%" y="5%" width="90%" height="40%" fill="url(#fade)"/>
+  <svg x="20" y="150" width="50%" height="130" viewBox="0 0 100 100" preserveAspectRatio="xMinYMax slice">
+    <circle cx="50" cy="50" r="48" fill="crimson" stroke="black" stroke-width="2%"/>
+  </svg>
+  <use href="#tile" x="240" y="150" width="60" height="120"/>
+  <use href="#tile" x="75%" y="150" width="20%" height="60" transform="rotate(8 340 180)"/>
+  <g transform="translate(300 240) skewX(-20) scale(1.5 1)" fill="none" stroke="hsl(280, 60%, 40%)" stroke-width="1%"><path d="M0 0a20 15 30 1 0 40 10q10-30 20 0t10 5"/></g>
+</svg>
+"""
+
+priv const SE_CLIPPED: str = """
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Generator: Adobe Illustrator 27.0.0, SVG Export Plug-In . SVG Version: 6.00 Build 0)  -->
+<svg version="1.1" id="Ebene_1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" x="0px" y="0px"
+	 viewBox="0 0 100 50" style="enable-background:new 0 0 100 50;" xml:space="preserve">
+<style type="text/css">
+	.st0{clip-path:url(#SVGID_2_);fill:#E30613;}
+	.st1{font-family:'MyriadPro-Regular';font-size:12px;}
+</style>
+<g>
+	<defs>
+		<rect id="SVGID_1_" x="5" y="5" width="40" height="40"/>
+	</defs>
+	<clipPath id="SVGID_2_">
+		<use xlink:href="#SVGID_1_"  style="overflow:visible;"/>
+	</clipPath>
+	<path clip-path="url(#SVGID_2_)" fill="#E30613" d="M0,0h50v50H0V0z"/>
+	<path style="clip-path:url(#SVGID_2_);fill:#0044AA;" d="M50,10h40v30H50V10z"/>
+</g>
+<text transform="matrix(1 0 0 1 10 45)" class="st1">Club</text>
+</svg>
+"""
+
+priv fn se_import(svg: str) -> SvgTitle fails { SvgError } {
+    // The first line break is this file's, not the drawing's.
+    import_svg(std.bytes.of_str(svg.trim()), SvgOptions { id: TemplateId.new(1), name: "Editor" })?
+}
+
+test "svg editor: an Inkscape file is its layers, by their names and without losses" {
+    let title = se_import(SE_INKSCAPE)?
+    assert title.warnings.is_empty()
+    // 120 by 80 millimetres at 96 pixels an inch.
+    assert (title.design.template.width, title.design.template.height) == (454, 302)
+    assert title.design.template.elements.map { e => e.name.clone() } == ["Shield", "Bars"]
+    assert title.design.groups.len() == 1 && title.design.groups[0].elements.len() == 2
+    for e in title.design.template.elements {
+        let .Drawing { svg } = e.kind else { assert false; return }
+        // What the editor notes for itself does not reach the show.
+        assert !svg.contains("inkscape") && !svg.contains("sodipodi") && !svg.contains("rdf") && !svg.contains("Club")
+    }
+    let video = render_scene_hold(title.design.compile()?.instantiate(TitleId.new(1))?)?
+    // `style=""` leaves the first bar black, and its ends are round.
+    assert rgba_at(video, 355, 64) == COLOR_BLACK && rgba_at(video, 288, 53).a == 0
+    // Half of #0066cc.
+    let half = rgba_at(video, 355, 140)
+    assert half.a >= 127 && half.a <= 128 && half.b > half.g && half.r == 0
+}
+
+test "svg editor: an Illustrator file with a DOCTYPE keeps its groups and gradients" {
+    let title = se_import(SE_ILLUSTRATOR)?
+    assert title.warnings.is_empty() && title.design.template.elements.map { e => e.name.clone() } == ["Backdrop", "Star", "Lines"]
+    let video = render_scene_hold(title.design.compile()?.instantiate(TitleId.new(1))?)?
+    assert rgba_at(video, 5, 5).a == 0 && rgba_at(video, 150, 60).a == 255
+    // The ring has a hole, through which the star shows.
+    let ring = rgba_at(video, 150, 90)
+    let hole = rgba_at(video, 150, 108)
+    assert ring.b > hole.b && hole.r > hole.b
+}
+
+test "svg editor: percentages, units and nested views are measured from their own view" {
+    let title = se_import(SE_UNITS)?
+    assert "${title.warnings} ${title.design.template.width}x${title.design.template.height}" == "[] 384x288"
+    // 5 to 95 percent of the width and 5 to 45 of the height.
+    let first = title.design.template.elements[0].bounds
+    assert (first.x, first.y) == (19, 14) && first.width >= 346 && first.width <= 347 && first.height >= 115 && first.height <= 116
+}
+
+test "svg editor: a clip path from a `use`, a style sheet and text all reach the title" {
+    let title = se_import(SE_CLIPPED)?
+    // The sheet's font is the one thing the title lacks.
+    assert title.warnings == [SvgWarning.Font { family: "MyriadPro-Regular" }]
+    assert title.design.template.elements.len() == 2 && title.design.template.elements[1].kind is .Text { .. }
+    let video = render_scene_hold(title.design.compile()?.instantiate(TitleId.new(1))?)?
+    assert rgba_at(video, 2, 2).a == 0 && rgba_at(video, 7, 7) == Color.rgb(227, 6, 19) && rgba_at(video, 44, 25) == Color.rgb(227, 6, 19)
+    // Wholly outside the clip.
+    assert rgba_at(video, 70, 25).a == 0
+}

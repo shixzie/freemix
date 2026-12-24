@@ -77,8 +77,7 @@ priv fn provided_index(sources: [freemix.render.SourceFrame], id: freemix.types.
     }
     if found is .Some(i) {
         let d = sources[i].frame.format.dims
-        if sources[i].frame.format.pixel != .Rgba8 || !valid_size(d.width, d.height) ||
-            sources[i].frame.data.len() != d.width * d.height * 4 {
+        if !valid_size(d.width, d.height) || (try freemix.video.float_check(sources[i].frame)).is_err() {
             fail VideoError.InvalidFrame(id.value)
         }
     }
@@ -112,7 +111,11 @@ priv fn alias_picture(
 ) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
     let crop = alias_crop(c, row)?
     let id = show.inputs[source].id
-    if provided_index(sources, id)? is .Some(i) { return alias_cut(c, crop, sources[i].frame)? }
+    if provided_index(sources, id)? is .Some(i) {
+        if sources[i].frame.format.pixel == .Rgba8 { return alias_cut(c, crop, sources[i].frame)? }
+        // Cut at its own resolution, like any other provider picture.
+        return alias_cut(c, crop, frame_codes(sources[i].frame.clone())?)?
+    }
     let direct = c
     direct.shared = true
     let whole = source_frame(mut cache, direct, show, project, sources, id, depth + 1)?

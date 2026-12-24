@@ -1,0 +1,197 @@
+namespace freemixd_main
+
+// Real FFmpeg on both ends of an SRT link over 127.0.0.1.
+
+priv const SL_PASS: str = "loopback-pass-phrase"
+priv const SL_PORT: u64 = 29_490
+
+priv fn sl_able() -> bool needs { freemix.live_sink.Sinks, std.sys.Env, std.test.Asserts } {
+    let caps = try freemix.live_sink.Sinks.probe()
+    let able = caps is .Ok(c) && c.srt && c.private_options && c.audio_tracks
+    assert able || std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+    able
+}
+
+/// Stream target 5 of the project as an operator would launch it.
+priv fn sl_spec(p: freemix.model.Project, mode: str, port: u64, words: [str]) -> freemix.live_sink.SinkSpec
+    fails { MediaError, freemix.daemon_arguments.ArgError } {
+    let config = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+    config.stream_targets = [5]
+    let t = freemix.model.StreamTarget {
+        id: 5, protocol: .Srt, endpoint: "srt://127.0.0.1:${port}", key: .Some("loop"), srt_passphrase: .Some(SL_PASS.clone()),
+    }
+    let spec = publishing_spec(p, config, t, srt_args(["--srt-output", "5=${mode}:127.0.0.1:${port}"])?)?
+    let (rest, requests) = take_record_tracks(opt_strings(words))?
+    check_stream_tracks(requests, .Some(config))?
+    let (_, reports) = open_stream_tracks(requests, 5, mut spec)?
+    if !rest.is_empty() || reports.is_empty() != words.is_empty() { fail MediaError { message: "options were not taken" } }
+    spec.video_kbps = 600
+    move spec
+}
+
+/// A 1 kHz tone in one channel only.
+priv fn sl_sound(n: u64, width: u64, loud: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(1_600 * width)
+    for i in 0..1_600 {
+        for c in 0..width {
+            let up = (n * 1_600 + i) / 24 % 2 == 0
+            out.push(if c != loud { 0.0 } else if up { 0.4 } else { -0.4 })
+        }
+    }
+    out
+}
+
+/// Sends one tick if there is room, about as fast as a show does.
+priv fn sl_tick(handle: freemix.live_sink.SinkHandle, picture: [u8], mut sent: u64, width: u64, loud: u64)
+    needs { freemix.live_sink.Sinks, std.sys.Clock } fails { freemix.live_sink.SinkError } {
+    for _ in 0..2 {
+        freemix.live_sink.Sinks.pump(4_000)?
+        std.sys.Clock.sleep(std.time.millis(14))
+    }
+    if freemix.live_sink.Sinks.status(handle)?.queued_frames < 8 {
+        let _ = freemix.live_sink.Sinks.push(handle, picture, sl_sound(sent, width, loud))?
+        sent += 1
+    }
+}
+
+/// The arguments of every process on this machine that name the test's port, or all of them.
+priv fn sl_arguments() -> str needs { std.sys.Process } {
+    let out = try av_tool("ps", ["-A", "-ww", "-o", "args="].to_vec(), 4_000_000)
+    if out is .Ok(o) { std.text.from_utf8_lossy(o.stdout) } else { "" }
+}
+
+test "srt live: a real caller and listener carry a show over loopback and count what arrived, with no secret in arguments" {
+    provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
+        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), SrtFeeds.Live } {
+            if !sl_able() { return }
+            let p = srt_project(.Listener)?
+            let place = "127.0.0.1:${SL_PORT}"
+            p.inputs[2].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig {
+                url: "srt://${place}", mode: .Listener, passphrase: .Some(SL_PASS.clone()),
+            } }
+            let id = p.inputs[2].id.value
+            let plans = plan_srt_inputs(srt_args(["--srt-input", "${id}=listener:${place}"])?, .Some(srt_native(p)), p)?
+            let zero = direct_now()
+            SrtFeeds.start(plans, zero)?
+            for _ in 0..100 {
+                SrtFeeds.pump_once(direct_now())
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            let spec = sl_spec(p, "caller", SL_PORT, [])?
+            assert srt_stream_status(spec) is .Some(link) && link.role == .Caller && link.encrypted && link.audio_tracks == 1
+            let picture: Vec<u8> = Vec.filled(spec.width * spec.height * 4, 90u8)
+            let handle = freemix.live_sink.Sinks.open(spec)?
+            let sent = 0u64
+            let taken = 0u64
+            let seen = ""
+            for i in 0..900 {
+                sl_tick(handle, picture, mut sent, 2, 0)?
+                SrtFeeds.pump_once(direct_now())
+                if SrtFeeds.take(id, 1_600) is .Some(_) { taken += 1 }
+                if i == 30 { seen = sl_arguments() }
+                if taken > 60 && SrtFeeds.health(id, direct_now()).bitrate_kbps > 0 { break }
+            }
+            let h = SrtFeeds.health(id, direct_now())
+            assert h.state == "connected" && taken > 60 && h.pictures > 60 && h.samples > 48_000
+            assert h.media_bytes > 1_000 && h.bitrate_kbps > 0 && h.damaged == 0 && h.latency_ms >= 120
+            let status = freemix.live_sink.Sinks.status(handle)?
+            assert status.phase == .Running && status.output_bytes > h.media_bytes && status.encoded_frames > 60
+            assert seen.is_empty() || (seen.contains("ffmpeg") && !seen.contains(SL_PASS))
+            freemix.live_sink.Sinks.abort(handle)?
+            for _ in 0..200 {
+                if SrtFeeds.close() { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+        }
+    } }
+}
+
+/// Copies what an SRT listener on `port` sends into a file. The address and passphrase go over stdin.
+priv fn sl_receiver(port: u64, path: str) -> u64 needs { freemix.process.Processes }
+    fails { freemix.process.ProcError, freemix.network.SrtLiveError, freemix.network.SrtUrlError } {
+    let link = freemix.network.SrtLiveLink {
+        route: freemix.network.SrtLiveRoute.parse("caller:127.0.0.1:${port}")?, reconnect: freemix.network.SrtReconnectPolicy { max_attempts: 0, initial_delay_ms: 100, max_delay_ms: 400 },
+        passphrase: .Some(freemix.network.SrtPassphrase.new(SL_PASS)?),
+    }
+    let args = ["-hide_banner", "-loglevel", "error"].to_vec()
+    for a in freemix.network.srt_live_receive_args() { args.push(a.clone()) }
+    for a in ["-map", "0", "-c", "copy", "-f", "mpegts", "-y", path.clone()] { args.push(a.clone()) }
+    let id = freemix.process.Processes.start(freemix.process.ProcSpec { program: "ffmpeg", args: move args, stdin: true })?
+    let script = std.bytes.of_str(link.receive_script())
+    while !script.is_empty() {
+        if freemix.process.Processes.write(id, .Stdin, script)? is .Moved { bytes } { script.consume(bytes) }
+    }
+    freemix.process.Processes.close(id, .Stdin)?
+    id
+}
+
+/// Peak of each channel of one audio track.
+priv fn sl_peaks(path: str, track: u64, width: u64) -> Vec<u64> needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = av_tool("ffmpeg", ["-nostdin", "-v", "error", "-i", path.clone(), "-map", "0:a:${track}", "-f", "s16le", "-c:a", "pcm_s16le", "pipe:1"].to_vec(), 40_000_000)?
+    let peaks: Vec<u64> = Vec.filled(width, 0u64)
+    for i in 0..out.stdout.len() / 2 {
+        let v = std.bytes.load_i16_le(out.stdout, i * 2).to_i64()
+        let size = if v < 0 { -v } else { v }
+        peaks[i % width] = std.num.max<u64>(peaks[i % width], size.to_u64())
+    }
+    peaks
+}
+
+test "multichannel: 5.1, 7.1 and discrete tracks leave a real SRT listener with their layouts and channels" {
+    provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
+        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            if !sl_able() { return }
+            let tmp = std.test.TempDir.with_prefix("freemix-srt")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+            let p = og_project([])?
+            let five = "5:Surround=aux:A+aux:B+aux:C"
+            // The centre of the 5.1 track is its third channel, after the main pair.
+            for (n, words, layouts, codec) in [
+                (1u64, ["--stream-track", five.clone(), "--stream-track", "5:Wide=aux:A+aux:B+aux:C+aux:D", "--stream-track", "5:Spanish=aux:E"].to_vec(),
+                    "2,stereo 6,5.1 8,7.1 2,stereo", "aac"),
+                (2u64, ["--stream-track", five, "--stream-track-codec", "5=ac3"].to_vec(), "2,stereo 6,5.1(side)", "ac3"),
+            ] {
+                let spec = sl_spec(p, "listener", SL_PORT + n, words)?
+                let width = freemix.live_sink.sink_audio_channels(spec.tracks)
+                let caps = freemix.live_sink.Sinks.probe()?
+                if codec == "ac3" && !caps.ac3 { continue }
+                let picture: Vec<u8> = Vec.filled(spec.width * spec.height * 4, 90u8)
+                let handle = freemix.live_sink.Sinks.open(spec)?
+                let sent = 0u64
+                // The listener has to be there before the caller asks.
+                for _ in 0..30 { sl_tick(handle, picture, mut sent, width, 4)? }
+                let path = "${dir}/${n}.ts"
+                let receiver = sl_receiver(SL_PORT + n, path)?
+                let start = sent
+                for _ in 0..600 {
+                    sl_tick(handle, picture, mut sent, width, 4)?
+                    if sent > start + 90 { break }
+                }
+                freemix.live_sink.Sinks.stop(handle)?
+                for _ in 0..2_000 {
+                    freemix.live_sink.Sinks.pump(2_000)?
+                    let gone = freemix.process.Processes.poll_once(receiver)?.phase is .Exited { .. }
+                    if gone && freemix.live_sink.Sinks.status(handle)?.ended { break }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+                let _ = try freemix.process.Processes.abort(receiver)
+                let probed = av_tool("ffprobe", ["-v", "error", "-select_streams", "a", "-show_entries", "stream=channels,channel_layout",
+                    "-of", "csv=p=0", path.clone()].to_vec(), 4_096)?
+                let rows = std.text.split_whitespace(std.text.from_utf8_lossy(probed.stdout))
+                let kept: Vec<str> = []
+                for row in rows { if kept.len() < std.text.split_whitespace(layouts).len() { kept.push(row.clone()) } }
+                assert std.text.join(kept, " ") == layouts
+                assert ses_stream(path, "v:0")? == "h264" && ses_stream(path, "a:1")? == codec
+                let peaks = sl_peaks(path, 1, 6)?
+                for c in 0..6 { assert if c == 2 { peaks[c] > 6_000 } else { peaks[c] < 1_500 } }
+            }
+        }
+    } }
+}
+
+priv fn ses_stream(path: str, which: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = av_tool("ffprobe", ["-v", "error", "-select_streams", which.clone(), "-show_entries", "stream=codec_name", "-of", "csv=p=0", path.clone()].to_vec(), 4_096)?
+    let words = std.text.split_whitespace(std.text.from_utf8_lossy(out.stdout))
+    if words.is_empty() { "" } else { words[0].clone() }
+}

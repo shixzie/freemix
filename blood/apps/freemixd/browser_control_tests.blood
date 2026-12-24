@@ -1,0 +1,179 @@
+namespace freemixd_main
+
+// The helper here is `PagePipes` of `browser_host_tests.blood`: scripted, in
+// memory. No browser engine runs.
+
+priv const BCD_TEXT: str = "hunter2"
+
+priv fn bcd_order(show: freemix.engine.ShowState, key: str, order: freemix.protocol.BrowserOrder) -> freemix.protocol.BrowserControlRequest {
+    let row = show.inputs[2]
+    freemix.protocol.BrowserControlRequest { request_id: "r-${key}", idempotency_key: key.clone(), control: freemix.protocol.BrowserControl {
+        run: 72, input: freemix.protocol.WireInputId { value: row.id.value }, generation: row.generation, order: order.clone() } }
+}
+
+priv fn bcd_operator() -> freemix.ingress.CallerContext { freemix.ingress.CallerContext { role: .Operator, principal_id: 1, session_id: 8 } }
+
+/// A running page with sound that takes input.
+priv fn bcd_desk(p: freemix.model.Project, show: freemix.engine.ShowState) -> BrowserDesk
+    needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes, PageStage } fails { MediaError, freemix.daemon_arguments.ArgError } {
+    let id = p.inputs[2].id.value
+    let desk = prepare_browser(page_launch(p, ["--browser-options", "${id}=audio,interactive"])?, show, p, .Some(page_config(p)))?
+    begin_browser_run(mut desk, .Some(72))
+    let frames: Vec<freemix.render.SourceFrame> = []
+    let blocks: Vec<freemix.live_audio.SourceBlock> = []
+    browser_tick(mut desk, show, [], 1_600, 0, mut frames, mut blocks)
+    page_turns(mut desk, 0)
+    PageStage.say(PageStage.count(), freemix.browser.browser_record(freemix.browser.BROWSER_IN_READY, 0, page_words([1, 31])))
+    page_turns(mut desk, 10)
+    move desk
+}
+
+/// The tags of the input records the helper has heard.
+priv fn bcd_heard(id: u64) -> Vec<u32> needs { PageStage } {
+    let bytes = PageStage.child(id).heard
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at + 24 <= bytes.len() {
+        if std.bytes.load_u32_le(bytes, at + 4) == freemix.browser.BROWSER_OUT_INPUT { out.push(std.bytes.load_u32_le(bytes, at + 24)) }
+        at += 24 + std.bytes.load_u32_le(bytes, at + 16).to_u64()
+    }
+    out
+}
+
+test "browser control: orders reach the running page once, and never one that replaced it" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, PagePipes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { PageDisk } {
+            page_files()?
+            let p = page_project()?
+            let show = freemix.engine.from_project(p)?
+            let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo().with_bundle("page.freemix"), p)?
+            let live = test_roster(p)?
+            live.browser = bcd_desk(p, show)?
+            let receipts = browser_receipts(live)
+            defer { let _ = std.sync.Mutex.into_inner(move receipts) }
+            let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move live)
+            defer { let _ = std.sync.Mutex.into_inner(move media) }
+            let op = bcd_operator()
+            let click = bcd_order(show, "click", .Click { x: 3, y: 4, button: .Left })
+            for _ in 0..3 { assert submit_browser_order(media, core, receipts, op, click, 20) is .Accepted { id: "r-click", .. } }
+            assert submit_browser_order(media, core, receipts, op, bcd_order(show, "text", .Text { text: BCD_TEXT }), 20) is .Accepted { .. }
+            assert submit_browser_order(media, core, receipts, op, bcd_order(show, "key", .Key { key: "KeyA", shift: true, control: false, alt: false }), 20) is .Accepted { .. }
+            media.with { mut live => page_turns(mut live.browser, 20) }
+            // Focus, move, press, release; focus, text; focus, Shift, A, A, Shift.
+            assert bcd_heard(1) == [5u32, 0, 1, 1, 5, 4, 5, 3, 3, 3, 3].to_vec()
+            assert std.text.from_utf8_lossy(PageStage.child(1).heard.view_of()).contains(BCD_TEXT)
+
+            let outside = submit_browser_order(media, core, receipts, op, bcd_order(show, "far", .Click { x: 16, y: 0, button: .Left }), 20)
+            assert outside is .Rejected { code: "invalid_command", .. }
+            assert submit_browser_order(media, core, receipts, op, bcd_order(show, "evil", .Navigate { url: "https://evil.example/" }), 20) is .Rejected { code: "permission_denied", .. }
+            // A click meant for the page before this one.
+            assert submit_browser_order(media, core, receipts, op, bcd_order(show, "go", .Navigate { url: "https://overlay.example/b" }), 20) is .Accepted { .. }
+            let old = bcd_order(show, "old", .Click { x: 3, y: 4, button: .Left })
+            old.control.page = .Some(1)
+            assert submit_browser_order(media, core, receipts, op, old, 20) is .Rejected { code: "conflict", .. }
+            old.control.page = .Some(2)
+            assert submit_browser_order(media, core, receipts, op, old, 20) is .Accepted { .. }
+
+            let before = bcd_heard(1).len()
+            let wrong = bcd_order(show, "gen", .Click { x: 1, y: 1, button: .Left })
+            wrong.control.generation += 1
+            assert submit_browser_order(media, core, receipts, op, wrong, 20) is .Rejected { code: "conflict", .. }
+            let run = bcd_order(show, "run", .Reload)
+            run.control.run = 71
+            assert submit_browser_order(media, core, receipts, op, run, 20) is .Rejected { code: "conflict", .. }
+            let other = bcd_order(show, "other", .Reload)
+            other.control.input.value = p.inputs[0].id.value
+            assert submit_browser_order(media, core, receipts, op, other, 20) is .Rejected { code: "unavailable", .. }
+            media.with { mut live => page_turns(mut live.browser, 30) }
+            assert bcd_heard(1).len() == before + 4
+
+            let ask = freemix.protocol.BrowserPagesRequest { request_id: "s" }
+            let .Ok(status) = read_browser_pages(media, core, receipts, op, ask) else { assert false; return }
+            status.validate()?
+            let text = std.json.encode(status)
+            assert status.run == 72 && status.pages[0].page == 2 && status.pages[0].back && status.pages[0].away && status.recent.len() >= 6
+            assert !text.contains(BCD_TEXT) && !text.contains("overlay") && !text.contains("evil")
+            let .Ok(public) = read_browser_pages(media, core, receipts, bun_viewer(), ask) else { assert false; return }
+            assert public.recent.is_empty() && public.pages == status.pages
+            assert core.revision() == 0 && core.journal_sequence == 0
+            assert media.with { mut live => close_browser(mut live.browser) }
+        }
+    }
+}
+
+test "browser control: one page takes a burst of orders, then a steady rate, and any number of moves" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, PagePipes, freemix.persistence.ProjectPersistence.Disk } {
+        provide { PageDisk } {
+            page_files()?
+            let p = page_project()?
+            let show = freemix.engine.from_project(p)?
+            let desk = bcd_desk(p, show)?
+            let op = bcd_operator()
+            let scroll = bcd_order(show, "s", .Scroll { dx: 0, dy: 10 }).control
+            let taken: u64 = 0
+            for _ in 0..200u32 {
+                if drive_page(mut desk, op, show, scroll, 20) == .None { taken += 1 } else { assert drive_page(mut desk, op, show, scroll, 20) == .Some(.Busy) }
+            }
+            assert taken == PAGE_BURST
+            for i in 0..500u32 { assert drive_page(mut desk, op, show, bcd_order(show, "m", .Move { x: i % 16, y: 0 }).control, 20) == .None }
+            page_turns(mut desk, 20)
+            // One record for the first scroll, then one sum and one position.
+            assert bcd_heard(1).len() == 3
+            taken = 0
+            for _ in 0..200u32 { if drive_page(mut desk, op, show, scroll, 1_020) == .None { taken += 1 } }
+            assert taken == PAGE_RATE
+            assert close_browser(mut desk)
+        }
+    }
+}
+
+test "browser control: the authority mounts it, and saving an address ends the live page for good" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, PagePipes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { PageDisk } {
+            page_files()?
+            let p = page_project()?
+            let show = freemix.engine.from_project(p)?
+            let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo().with_bundle("save.freemix"), p)?
+            let _ = freemix.control.save_control_project(mut core)?
+            let live = test_roster(p)?
+            live.browser = bcd_desk(p, show)?
+            let op = bcd_operator()
+            let ask = freemix.protocol.BrowserPagesRequest { request_id: "s" }
+            provide { TitlePreviewQueue.Off, GradePreviewQueue.Off, DataFeeds.Off, DetachedLiveDesks, freemix.ptz.PtzDesk.Off, ZoneFiles.Off,
+                freemix.live_replay.ReplayDesk.Off, freemix.playback.LiveClips.Off, MediaDriver.Generated, DaemonControlLayer(core, move live) } {
+                let text = bcd_order(show, "text", .Text { text: BCD_TEXT })
+                let web = freemix.ingress.CallerContext { web: true, ..op }
+                assert freemix.server.ProductionHost.browser_control(web, text, 3) is .Some(.Rejected { code: "forbidden", .. })
+                assert freemix.server.ProductionHost.browser_control(op, text, 3) is .Some(.Accepted { id: "r-text", revision: 0, .. })
+                let journal = freemix.persistence.journal_path("save.freemix")
+                let journaled: Option<str> = try std.sys.Fs.read_text(journal)
+                assert !(journaled ?? "").contains(BCD_TEXT) && !(journaled ?? "").contains("browser")
+                let input = freemix.protocol.WireInputId { value: p.inputs[2].id.value }
+                let save = freemix.protocol.CommandMessage { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: "save", idempotency_key: "save",
+                    expected_revision: .Some(0), deadline_ms: .None, payload: freemix.protocol.browser_address_change(input, "https://overlay.example/next")? }
+                assert freemix.ingress.Authority.submit(op, save)? is .Rejected { .. }
+                let editor = freemix.ingress.CallerContext { role: .Graphics, principal_id: 2, session_id: 9 }
+                assert freemix.ingress.Authority.submit(editor, save)? is .Accepted { revision: 1, .. }
+                let .Some(.Ok(after)) = freemix.server.ProductionHost.browser_pages(op, ask) else { assert false; return }
+                assert after.revision == 1 && after.pages.len() == 1 && after.pages[0].state == .Ended && after.pages[0].generation > show.inputs[2].generation
+                // Neither the old source's order nor one for the new source reaches a page.
+                let late = bcd_order(show, "late", .Reload)
+                assert freemix.server.ProductionHost.browser_control(op, late, 4) is .Some(.Rejected { code: "conflict", .. })
+                late.idempotency_key = "later"
+                late.control.generation = after.pages[0].generation
+                assert freemix.server.ProductionHost.browser_control(op, late, 4) is .Some(.Rejected { code: "conflict", .. })
+                // The first order's answer is still there, and nothing is typed again.
+                assert freemix.server.ProductionHost.browser_control(op, text, 5) is .Some(.Accepted { .. })
+                assert !std.sys.Fs.read_text(journal)?.contains(BCD_TEXT)
+            }
+        }
+    }
+}
+
+test "browser control: every key an order may name is one the WebKit helper knows" {
+    for key in freemix.protocol.browser_keys() { assert freemix.browser.webkit_key(key).is_some() }
+    for action in [freemix.protocol.BrowserAction.Top, .Bottom, .Dismiss, .NextField, .PreviousField] {
+        let .Gesture(events) = page_action(.Action { action }) else { assert false; return }
+        for event in events { if event is .Key { code, .. } { assert freemix.browser.webkit_key(code).is_some() } }
+    }
+}

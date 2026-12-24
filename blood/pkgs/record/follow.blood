@@ -1,0 +1,91 @@
+namespace freemix.record
+
+// Follows a managed fragmented MP4 while another process or thread still writes
+// it. Only box headers and `moof` boxes are read, never the media, so a long
+// recording costs one short read for each fragment.
+
+/// Fragments one `advance` reads at most; call it again for the rest.
+pub const FOLLOW_MAX_FRAGMENTS: u64 = 65_536
+
+/// How much of a movie file is completely written.
+pub struct MovieFollower {
+    /// Every box before this offset is whole.
+    pub at: u64 = 0
+    pub tracks: Vec<Fmp4TrackInfo> = []
+    /// Pictures in whole fragments.
+    pub frames: u64 = 0
+    pub fragments: u64 = 0
+    /// Sample entry of the picture track, such as `avc1` or `hvc1`.
+    pub codec: str = ""
+}
+
+priv fn follow_read(fd: std.os.Fd, at: u64, len: u64, mut out: std.bytes.Bytes) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    out.clear()
+    let got = std.sys.Fs.read_at(fd, at, len, mut out)?
+    got == len && out.len() == len
+}
+
+/// The sample entry names the codec; FreeMix writes only these.
+priv fn follow_codec(moov: [u8]) -> str {
+    for name in ["avc1", "avc3", "hvc1", "hev1"] {
+        let wanted = std.bytes.of_str(name)
+        for i in 4..moov.len().saturating_sub(4) {
+            if moov[i] == wanted[0] && moov[i..i + 4] == wanted { return name.clone() }
+        }
+    }
+    ""
+}
+
+/// Reads what was added since the last call. False when nothing whole was. A
+/// fragment that is still being written, or was torn, is left for later.
+pub fn MovieFollower.advance(mut f: MovieFollower, path: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, RecError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    follow_open(mut f, fd)?
+}
+
+priv fn follow_open(mut f: MovieFollower, fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError, RecError } {
+    let size = std.sys.Fs.stat_fd(fd)?.len
+    if size < f.at { fail RecError.Corrupt { offset: size, detail: "the recording became shorter" } }
+    let raw = std.bytes.Bytes.new()
+    let before = f.at
+    let pending: Option<u64> = .None
+    let at = f.at
+    let seen = 0u64
+    while seen < FOLLOW_MAX_FRAGMENTS && at + 16 <= size {
+        if !follow_read(fd, at, 16, mut raw)? { break }
+        let kind = kind_at(raw.view_of(), 4)
+        let len = std.bytes.load_u32_be(raw.view_of(), 0).to_u64()
+        if len == 1 { len = std.bytes.load_u64_be(raw.view_of(), 8) }
+        if len < 8 || len > size - at { break }
+        if kind == "moof" || kind == "moov" {
+            if len > MAX_FMP4_BOX_BYTES { fail RecError.SizeLimit { requested: len, limit: MAX_FMP4_BOX_BYTES } }
+            if !follow_read(fd, at, len, mut raw)? { break }
+            let header = read_box_header(raw.view_of(), 0)?
+            if kind == "moov" {
+                f.tracks = parse_moov_tracks(raw.view_of(), header)?
+                f.codec = follow_codec(raw.view_of())
+            } else {
+                let count = 0u64
+                for run in parse_moof(raw.view_of(), header)?.tracks {
+                    for t in f.tracks { if t.track_id == run.track_id && t.handler == "vide" { count += run.sample_count.to_u64() } }
+                }
+                pending = .Some(count)
+            }
+        }
+        at += len
+        if kind == "mdat" {
+            // Only its media makes a fragment playable.
+            if pending is .Some(count) {
+                f.frames += count
+                f.fragments += 1
+                seen += 1
+            }
+            pending = .None
+        }
+        if pending is .None { f.at = at }
+    }
+    f.at != before
+}

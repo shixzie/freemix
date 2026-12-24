@@ -1,0 +1,91 @@
+namespace freemix.raw_midi
+
+// Which MIDI devices the kernel has. `/proc/asound/cardN/midiD` starts with
+// the device's name and then has a part for each direction; the device itself
+// is `/dev/snd/midiCND`.
+
+/// The kernel's own limits.
+priv const RAW_MAX_CARDS: u64 = 32
+priv const RAW_MAX_DEVICES: u64 = 8
+priv const RAW_MAX_NAME: u64 = 128
+priv const RAW_MAX_TEXT: u64 = 65_536
+
+/// Where the kernel shows them. Only evidence and tests use other folders.
+pub struct RawPlace { pub devices: str = "/dev/snd", pub cards: str = "/proc/asound" }
+
+/// One direction of one device. `id` is the same whenever the device sits in the same place.
+@derive(Eq, Show)
+pub struct RawEndpoint { pub id: u32, pub name: str, pub input: bool, pub path: str }
+
+/// Decimal digits with one way to write each number.
+priv fn raw_number(text: str, limit: u64) -> Option<u64> {
+    if text.is_empty() || text.len() > 3 || (text.len() > 1 && text.byte(0) == '0') { return .None }
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return .None } }
+    let value: Option<u64> = try std.num.parse_u64(text)
+    match value { .Some(n) if n < limit => .Some(n), _ => .None }
+}
+
+priv fn raw_after(text: str, start: str, limit: u64) -> Option<u64> {
+    if !text.starts_with(start) { return .None }
+    raw_number(text[start.len()..].clone(), limit)
+}
+
+/// The name, and whether it can be read from and written to.
+pub fn raw_describe(text: str) -> Option<(str, bool, bool)> {
+    let lines = std.text.split(text, "\n")
+    let name = lines[0].trim().clone()
+    if name.is_empty() || name.len() > RAW_MAX_NAME { return .None }
+    for i in 0..name.len() { if name.byte(i) < 32 || name.byte(i) == 127 { return .None } }
+    let input = false
+    let output = false
+    for i in 1..lines.len() {
+        if lines[i].starts_with("Input ") { input = true }
+        if lines[i].starts_with("Output ") { output = true }
+    }
+    if input || output { .Some((name, input, output)) } else { .None }
+}
+
+priv struct RawFound { card: u64, device: u64, name: str, input: bool, output: bool, id: str }
+
+priv fn raw_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { _ => return .None }
+    if bytes.len() > RAW_MAX_TEXT { return .None }
+    .Some(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+priv fn raw_find(place: RawPlace) -> Vec<RawFound> needs { std.sys.Fs } {
+    let out: Vec<RawFound> = []
+    let cards = std.sys.Fs.list(place.cards) catch { _ => return out }
+    for entry in cards {
+        let .Some(card) = raw_after(entry.name, "card", RAW_MAX_CARDS) else { continue }
+        let folder = "${place.cards}/card${card}"
+        let files = std.sys.Fs.list(folder) catch { _ => continue }
+        for file in files {
+            let .Some(device) = raw_after(file.name, "midi", RAW_MAX_DEVICES) else { continue }
+            let .Some(text) = raw_text("${folder}/midi${device}") else { continue }
+            let .Some((name, input, output)) = raw_describe(text) else { continue }
+            let id = match raw_text("${folder}/id") { .Some(word) => word.trim().clone(), .None => "card${card}" }
+            out.push(RawFound { card, device, name, input, output, id })
+        }
+    }
+    out
+}
+
+/// Devices with the same name also get the kernel's id of their card, which
+/// differs, so that a name never means two devices.
+pub fn raw_endpoints(place: RawPlace) -> Vec<RawEndpoint> needs { std.sys.Fs } {
+    let found = raw_find(place)
+    let out: Vec<RawEndpoint> = []
+    for i in 0..found.len() {
+        let same = false
+        for j in 0..found.len() { if j != i && found[j].name == found[i].name { same = true } }
+        let row = found[i]
+        let name = if same { "${row.name} (${row.id}:${row.device})" } else { row.name.clone() }
+        let path = "${place.devices}/midiC${row.card}D${row.device}"
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        let id = (1 + (row.card * RAW_MAX_DEVICES + row.device) * 2).to_u32()
+        if row.input { out.push(RawEndpoint { id, name: name.clone(), input: true, path: path.clone() }) }
+        if row.output { out.push(RawEndpoint { id: id + 1, name: name.clone(), input: false, path: path.clone() }) }
+    }
+    out
+}

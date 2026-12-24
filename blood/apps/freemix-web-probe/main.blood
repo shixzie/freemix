@@ -1,0 +1,241 @@
+namespace freemix_web_probe
+
+// Serves the gateway's pages on 127.0.0.1 with the daemon's own layers and a
+// demo show, and obeys a script on standard input. It is no product: it exists
+// so that a real browser can be pointed at the real pages.
+//
+// Each order is one line and gets one JSON line back:
+//   cut N | preview N | rename N NAME                change the show
+//   pair ROLE | revoke                               pairing codes and devices
+//   stall MS                                         block the server's thread
+//   state | exit
+
+priv const USAGE: str = "usage: freemix-web-probe --port PORT --state-dir DIR"
+
+/// Lines from standard input, for the server's thread.
+priv shareable service Orders {
+    fn give(line: str)
+    fn next() -> Option<str>
+}
+priv layer OrderQueue: Orders {
+    let lines: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn give(line: str) { lines.with { mut l => l.push(line.clone()) } }
+    fn next() -> Option<str> { lines.with { mut l => l.try_remove(0) } }
+}
+
+priv fn read_orders() needs { Orders, std.sys.Stdio } {
+    let text = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in_max(mut text, 4096) catch { _ => 0u64 }
+        let whole = std.text.from_utf8_lossy(text.view_of())
+        let lines = std.text.split(whole, "\n")
+        for i in 0..lines.len() - 1 {
+            Orders.give(lines[i].clone())
+            if lines[i] == "exit" { return }
+        }
+        text.clear()
+        text.push_str(lines[lines.len() - 1])
+        if n == 0 {
+            Orders.give("exit")
+            return
+        }
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${text}\n")) }
+
+priv fn director() -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 90, session_id: 90, role: .Admin }
+}
+
+priv fn change(id: str, payload: freemix.protocol.CommandPayload) -> bool needs { freemix.ingress.Authority } {
+    let command = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
+        payload: payload.clone(), expected_revision: .None, deadline_ms: .None,
+    }
+    let result: Option<freemix.protocol.CommandResult> = try { Option.Some(freemix.ingress.Authority.submit(director(), command)?) } catch { _ => Option.None }
+    result is .Some(.Accepted { .. })
+}
+
+priv fn revision() -> u64 needs { freemix.ingress.Authority } {
+    try { freemix.ingress.Authority.snapshot()?.revision } catch { _ => 0 }
+}
+
+/// The inputs on Program and Preview.
+priv fn shown() -> (u64, u64) needs { freemix.ingress.Authority } {
+    try {
+        let state = freemix.api.api_status_view(freemix.ingress.Authority.snapshot()?)
+        (state.realized_program, state.realized_preview)
+    } catch { _ => (0u64, 0u64) }
+}
+
+/// Microseconds of the wall clock, which the browser on this machine shares.
+priv fn wall_us() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000 }
+
+/// The answer to one order.
+priv fn obey(line: str, serial: u64) -> str
+    needs { freemix.ingress.Authority, freemix.web_access.WebAccess, Studio, std.sys.Clock } {
+    let words = std.text.split(line, " ")
+    let rest = if words.len() > 1 { line[words[0].len() + 1..line.len()].clone() } else { "" }
+    let input = freemix.protocol.WireInputId { value: std.num.parse_u64(if words.len() > 1 { words[1].clone() } else { "" }) ?? 0 }
+    let id = "probe-${serial}"
+    match words[0] {
+        "cut" => {
+            // Already on Preview is refused, and fine.
+            let _ = change("${id}-a", .SelectPreview { input })
+            let at = wall_us()
+            let done = change("${id}-b", .Cut)
+            "{\"ok\":${done && shown().0 == input.value},\"at_us\":${at}}"
+        }
+        "preview" => {
+            let at = wall_us()
+            let _ = change(id, .SelectPreview { input })
+            "{\"ok\":${shown().1 == input.value},\"at_us\":${at}}"
+        }
+        "rename" => {
+            let name = if words.len() > 2 { rest[words[1].len() + 1..rest.len()].clone() } else { "" }
+            "{\"ok\":${change(id, .RenameInput { input, name })}}"
+        }
+        "pair" => {
+            let role: freemix.protocol.WebDeviceRole = if rest == "graphics" { .Graphics } else if rest == "operator" { .Operator } else { .Viewer }
+            let answer = freemix.web_access.WebAccess.manage(.Pair { role })
+            let code: str = ""
+            if answer.gateway is .Some(status) && status.pairing is .Some(offer) { code = offer.link_code.clone() }
+            "{\"ok\":${!code.is_empty()},\"code\":${std.json.encode(code)}}"
+        }
+        "revoke" => {
+            let count: u64 = 0
+            if freemix.web_access.WebAccess.manage(.Status).gateway is .Some(status) {
+                for device in status.devices {
+                    let _ = freemix.web_access.WebAccess.manage(.Revoke { device: device.id.clone() })
+                    count += 1
+                }
+            }
+            "{\"ok\":${count > 0},\"revoked\":${count}}"
+        }
+        "stall" => {
+            std.sys.Clock.sleep(std.time.millis((input.value).to_i64()))
+            "{\"ok\":true}"
+        }
+        "state" => "{\"ok\":true,\"revision\":${revision()},\"program\":${shown().0},\"preview\":${shown().1},\"drawn\":${Studio.drawn()}}",
+        "exit" => "{\"ok\":true}",
+        _ => "{\"ok\":false}",
+    }
+}
+
+/// Runs the show, obeys orders and moves the previews on, as the daemon's
+/// session server does on each of its ticks.
+priv layer Driver: http.Ticker
+    needs { Orders, Desk, Studio, freemix.ingress.Authority, freemix.web_access.WebAccess, freemix.server.TitlePreviewHost, std.sys.Clock, std.sys.Stdio } {
+    let serial: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        let n = serial.with { mut s =>
+            s += 1
+            s
+        }
+        Desk.frame(n, now_ms)
+        let _ = freemix.server.TitlePreviewHost.finished_previews()
+        let .Some(line) = Orders.next() else { return .Continue }
+        say(obey(line, n))
+        if line == "exit" { .Stop } else { .Continue }
+    }
+}
+
+/// The two pictures that the operator page shows.
+priv layer StillMonitors(png: Vec<u8>): http.App needs { http.App, freemix.api.TokenAuthenticator } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.bytes.to_str(req.path()) ?? ""
+        if path == "/api/monitor/program" || path == "/api/monitor/preview" {
+            if freemix.api.TokenAuthenticator.authenticate(req.bearer() ?? "") is .None { return http.Response.status(401) }
+            return http.Response.bytes(200, png.clone()).with_content_type("image/png")
+        }
+        http.App.handle(mut req)
+    }
+    ..
+}
+
+priv fn secret() -> str needs { std.sys.Random } {
+    let bytes = try { std.sys.Random.bytes(24)? } catch { _ => return "" }
+    std.enc.hex_str(bytes.view_of())
+}
+
+priv fn staff(viewer: str, graphics: str, operator: str) -> Vec<freemix.api.TokenBinding> {
+    [
+        freemix.api.TokenBinding { token: viewer.clone(), caller: freemix.ingress.CallerContext { principal_id: 1, session_id: 1, role: .Viewer } },
+        freemix.api.TokenBinding { token: graphics.clone(), caller: freemix.ingress.CallerContext { principal_id: 2, session_id: 2, role: .Graphics } },
+        freemix.api.TokenBinding { token: operator.clone(), caller: freemix.ingress.CallerContext { principal_id: 3, session_id: 3, role: .Operator } },
+    ].to_vec()
+}
+
+priv fn serve(port: u16, state_dir: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let viewer = secret()
+    let graphics = secret()
+    let operator = secret()
+    if viewer.is_empty() || graphics.is_empty() || operator.is_empty() { return 1 }
+    let core = demo_core() catch { _ => return 1 }
+    let seed = freemix.web_access.open_web_access(.Some(state_dir.clone())) catch { _ => return 1 }
+    // One gray pixel.
+    let still = std.enc.base64_decode_vec(std.bytes.of_str("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNoAAAAggCBd81ytgAAAABJRU5ErkJggg=="), .Standard) catch { _ => [] }
+    provide { WorkStudio, OrderQueue, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        freemix.web_access.WebAccess.Live(seed), freemix.web_access.ClientAddress.Shared,
+        freemix.server.ReplayHost.Unavailable, freemix.ingress.Editors.Unavailable,
+        freemix.gateway.TallyDesk.Live, freemix.gateway.WebPreviews.Live,
+        freemix.api.TokenAuthenticator.Memory(staff(viewer, graphics, operator)) } {
+        provide { ProbeShow(core), freemix.web_access.DeviceTokens } {
+            provide { ProbeEditors, freemix.gateway.BrowserPreviews, freemix.gateway.TallySource.Snapshot,
+                freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+                provide { StillMonitors(still), freemix.web_access.PairingApi } {
+                    provide { freemix.gateway.PairedBrowser, Driver, freemix.gateway.TallyTicker } {
+                        provide { http.Exchange.FromApp, freemix.gateway.TallyPush, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                            scope {
+                                let painter = fork { draw_worker() }
+                                let listener = fork { read_orders() }
+                                let code = run(port, "{\"url\":\"http://127.0.0.1:${port}\",\"viewer\":\"${viewer}\",\"graphics\":\"${graphics}\",\"operator\":\"${operator}\"}")
+                                Studio.close()
+                                let _ = std.tasks.Task.join(move painter)
+                                let _ = std.tasks.Task.join(move listener)
+                                code
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The daemon's own server settings, on loopback.
+priv fn run(port: u16, hello: str) -> u8 needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, freemix.web_access.WebAccess } {
+    try {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { port, tick_ms: .Some(5), drain_ms: 200 })?
+        defer { handle.release() }
+        if (try freemix.web_access.WebAccess.publish(.Some(freemix.web_access.WebReach { url: "http://127.0.0.1:${port}" }))).is_err() {
+            server.close()
+            return 1
+        }
+        say(hello)
+        server.run()?
+        0u8
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("freemix-web-probe: the server failed")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let port: u16 = 0
+    let state_dir: str = ""
+    for i in 0..args.len() {
+        if args[i] == "--port" && i + 1 < args.len() { port = (std.num.parse_u64(args[i + 1]) ?? 0).to_u16() }
+        if args[i] == "--state-dir" && i + 1 < args.len() { state_dir = args[i + 1].clone() }
+    }
+    if port == 0 || state_dir.is_empty() {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    provide { std.os.Libc, std.tasks.PoolTasks } { serve(port, state_dir) }
+}

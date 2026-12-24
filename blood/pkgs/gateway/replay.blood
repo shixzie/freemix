@@ -201,7 +201,7 @@ priv fn events(es: bool, state: freemix.api.ApiStatusView, desk: freemix.protoco
         // Newest first: that is the one an operator wants on air.
         let e = desk.events[desk.events.len() - 1 - i]
         let length = frame_seconds(state, e.out_frame.saturating_sub(e.in_frame))
-        out.push("<section id='event-${e.id}'><h3>#${e.id} · ${esc(e.name)}</h3><p>${length} s · ${e.angles.len()} ${tr(es, "angles", "ángulos")}</p>")
+        out.push("<section id='event-${e.id}'><h3>#${e.id} · ${named(e.name)}</h3><p>${length} s · ${e.angles.len()} ${tr(es, "angles", "ángulos")}</p>")
         if !e.complete { out.push("<p>${tr(es, "Still recording", "Aún grabando")}</p>") }
         if control {
             let begin = "${start}${hidden("event", "${e.id}")}"

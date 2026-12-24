@@ -24,6 +24,7 @@ const PLACE_POST: u8 = 11
 const PLACE_AFTER_POST: u8 = 12
 const PLACE_SIGN: u8 = 14
 
+const DOTTED_CIRCLE: u32 = 0x25CC
 const KHMER_RO: u32 = 0x179A
 const MALAYALAM_REPH: u32 = 0xD4E
 const SINHALA_RA: u32 = 0xDBB
@@ -51,11 +52,54 @@ fn modern_tag(script: u64) -> u64 {
     0
 }
 
+/// The script of a cluster; a dotted circle has that of the sign it carries.
+fn cluster_script(cluster: TextCluster) -> u64 {
+    if cluster.base == DOTTED_CIRCLE && !cluster.marks.is_empty() { return script_of(cluster.marks[0]) }
+    script_of(cluster.base)
+}
+
+/// Puts a dotted circle under each sign of a syllabic script that follows no
+/// letter, where the face with the sign has one. Without it such a sign would
+/// draw over whatever stands before it.
+fn carry_stray_signs(mut clusters: Vec<TextCluster>, assets: TitleAssets, faces: [u64]) {
+    let after = false
+    for i in 0..clusters.len() {
+        if clusters[i].kind != .Ink {
+            // An al-lakuna or virama after a joiner belongs to the letter there.
+            if clusters[i].kind != .Hidden { after = false }
+            continue
+        }
+        let ch = clusters[i].base
+        let stray = !after && needs_letter(ch)
+        after = true
+        if !stray { continue }
+        for face in faces {
+            if face_glyph(assets, face, ch) == 0 { continue }
+            if face != BUILTIN_FACE && face_glyph(assets, face, DOTTED_CIRCLE) != 0 {
+                let marks: Vec<u32> = [ch].to_vec()
+                for mark in clusters[i].marks { marks.push(mark) }
+                clusters[i].base = DOTTED_CIRCLE
+                clusters[i].marks = marks
+            }
+            break
+        }
+    }
+}
+
+/// Whether a character of a syllabic script only makes sense on a letter.
+fn needs_letter(ch: u32) -> bool {
+    let model = syllable_model(script_of(ch))
+    if model == MODEL_NONE || mark_class(ch) is .None { return false }
+    let role = role_in(model, ch)
+    role == ROLE_VIRAMA || role == ROLE_PRE_VOWEL || role == ROLE_VOWEL || role == ROLE_MODIFIER
+        || ((model == MODEL_KHMER || model == MODEL_MYANMAR) && role == ROLE_NONE)
+}
+
 /// What a character does in a syllable, and its place when that is fixed.
 fn brahmic_part(ch: u32) -> (u8, u8) {
     let other = (ROLE_NONE, 0u8)
     // The dotted circle carries signs that have no letter.
-    if ch == 0x25CC { return (ROLE_LETTER, 0u8) }
+    if ch == DOTTED_CIRCLE { return (ROLE_LETTER, 0u8) }
     if ch >= 0x1780 && ch <= 0x17DD {
         if ch <= 0x17A2 { return (ROLE_CONSONANT, 0u8) }
         if ch <= 0x17B3 { return (ROLE_LETTER, 0u8) }

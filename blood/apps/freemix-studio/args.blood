@@ -20,14 +20,14 @@ pub enum StudioCliCommand {
 
 @derive(Copy, Eq, Show)
 pub enum OutputPage { Controls, Routing, Mixes, Stingers, Playlist, Inputs, Shortcuts, Designer, Titles, Mixer, Cues, Keyframes, Guests, Quad, VirtualSet, Plugins, Devices,
-    Clocks, Mics, Scoreboard, Settings, Grades, Dsp, Triggers, Overlays, Highlights, CueAuthor, MediaLists, Templates }
+    Clocks, Mics, Scoreboard, Settings, Grades, Dsp, Triggers, Overlays, Highlights, CueAuthor, MediaLists, Templates, Browser }
 
 // Each also has a `-snapshot` form with a PNG path. The Devices page is
 // `--pairing`, because `--devices` opens the panel of the switcher window.
-priv const OUTPUT_PAGE_FLAGS: [str; 29] = ["--outputs", "--routing", "--mixes", "--stingers", "--playlist", "--inputs",
+priv const OUTPUT_PAGE_FLAGS: [str; 30] = ["--outputs", "--routing", "--mixes", "--stingers", "--playlist", "--inputs",
     "--shortcuts", "--designer", "--titles", "--mixer", "--cues", "--keyframes", "--guests", "--quad",
     "--virtual-set", "--plugins", "--pairing", "--clocks", "--mics", "--scoreboard",
-    "--settings", "--grades", "--dsp", "--triggers", "--overlays", "--highlights", "--cue-author", "--media-lists", "--templates"]
+    "--settings", "--grades", "--dsp", "--triggers", "--overlays", "--highlights", "--cue-author", "--media-lists", "--templates", "--browser"]
 
 priv fn output_flag(arg: str) -> bool { OUTPUT_PAGE_FLAGS.any { flag => flag == arg } }
 
@@ -63,6 +63,7 @@ priv fn output_page(arg: str) -> OutputPage {
         "--cue-author" | "--cue-author-snapshot" => .CueAuthor,
         "--media-lists" | "--media-lists-snapshot" => .MediaLists,
         "--templates" | "--templates-snapshot" => .Templates,
+        "--browser" | "--browser-snapshot" => .Browser,
         _ => .Controls,
     }
 }
@@ -91,6 +92,9 @@ pub struct StudioCliOptions {
     pub page: OutputPage = OutputPage.Controls,
     /// Language of the Outputs window. Without one, the environment decides.
     pub language: Option<freemix.ui.GuideLocale> = .None,
+    /// A `--lang` that needs a file from `locale_dir`.
+    pub language_tag: Option<str> = .None,
+    pub locale_dir: Option<str> = .None,
     /// The preferences file of this console, for the Outputs window.
     pub preferences: Option<str> = .None,
     /// The Multiview window, over the same control session.
@@ -116,6 +120,7 @@ pub fn StudioCliOptions.default() -> StudioCliOptions {
 }
 
 /// Validates and normalizes a daemon base URL (`http(s)://host[:port]`, no path).
+/// A refusal never repeats any of `raw`, which may hold a password.
 pub fn validate_base_url(raw: str) -> Result<str, str> {
     let text: str = std.text.trim(raw.clone())
     if text.len == 0u64 {
@@ -212,7 +217,7 @@ pub fn validate_base_url(raw: str) -> Result<str, str> {
             let port = try {
                 std.num.parse_u64(text_port.clone())?
             } catch {
-                _ => return Result.Err("invalid port `${text_port}`: expected 1..=65535"),
+                _ => return Result.Err("invalid port: expected 1..=65535"),
             }
             if port < 1u64 || port > STUDIO_MAX_PORT {
                 return Result.Err("invalid port ${port}: expected 1..=65535")
@@ -230,6 +235,32 @@ priv fn parse_window_size(text: str) -> Option<(u64, u64)> {
     let height = std.num.parse_u64(parts[1]) ?? 0
     if width < 800 || height < 560 || width > 7680 || height > 4320 { return .None }
     .Some((width, height))
+}
+
+/// An option's name for a message. Never its value or a stray word: either may
+/// be a credential that was typed in the wrong place.
+priv fn argument_name(arg: str) -> str {
+    if !arg.starts_with("--") { return "" }
+    " `${arg[0..(std.text.find(arg, "=") ?? arg.len())]}`"
+}
+
+/// Adds the bearer token of the environment, where other users of this
+/// computer cannot read it. `--token` has priority. A window cannot open
+/// without one. Call it before connecting, not for `--project` or `--demo`.
+pub fn with_session_token(opts: StudioCliOptions, operator: Option<str>, viewer: Option<str>) -> StudioCliOptions
+    fails { StudioUsageError } {
+    let out = opts.clone()
+    if out.project.is_some() || out.demo { return out }
+    // Panels over --control have their own key. Do not offer this one to
+    // whatever listens on the default HTTP port.
+    if out.control.is_some() && out.url == DEFAULT_STUDIO_URL { return out }
+    for candidate in [operator.clone(), viewer.clone()] {
+        if out.token.is_none() && candidate is .Some(key) && !key.trim().is_empty() { out.token = .Some(key.clone()) }
+    }
+    if out.token.is_none() && (out.window || out.snapshot.is_some()) {
+        fail StudioUsageError { message: "--window requires FREEMIX_OPERATOR_TOKEN or FREEMIX_VIEWER_TOKEN for the live daemon" }
+    }
+    out
 }
 
 /// Drops the slash that shell completion adds to a directory.
@@ -302,6 +333,8 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     let outputs_snapshot: Option<str> = .None
     let page = OutputPage.Controls
     let language: Option<freemix.ui.GuideLocale> = .None
+    let language_tag: Option<str> = .None
+    let locale_dir: Option<str> = .None
     let preferences: Option<str> = .None
     let multiview = false
     let multiview_snapshot: Option<str> = .None
@@ -331,7 +364,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
                     url = normalized
                     remote = true
                 },
-                .Err(reason) => fail StudioUsageError { message: "invalid --url `${raw}`: ${reason}" },
+                .Err(reason) => fail StudioUsageError { message: "invalid --url: ${reason}" },
             }
             at += 2u64
         } else if arg == "--token" {
@@ -392,11 +425,16 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             page = output_page(arg)
             outputs = true
             at += 1
+        } else if arg == "--locale-dir" {
+            if at + 1 >= args.len() || args[at + 1].starts_with("--") { fail StudioUsageError { message: "missing value for --locale-dir" } }
+            if locale_dir.is_some() { fail StudioUsageError { message: "option --locale-dir was provided more than once" } }
+            locale_dir = .Some(args[at + 1].clone())
+            at += 2
         } else if arg == "--lang" {
             if at + 1 >= args.len() || args[at + 1].starts_with("--") { fail StudioUsageError { message: "missing value for --lang" } }
-            if language.is_some() { fail StudioUsageError { message: "option --lang was provided more than once" } }
+            if language.is_some() || language_tag.is_some() { fail StudioUsageError { message: "option --lang was provided more than once" } }
             let parsed = freemix.ui.guide_locale_from_tag(args[at + 1])
-            if parsed.is_none() { fail StudioUsageError { message: "unknown language `${args[at + 1]}`: expected en or es, such as es-MX" } }
+            if parsed.is_none() { language_tag = .Some(args[at + 1].clone()) }
             language = parsed
             at += 2
         } else if arg == "--preferences" {
@@ -452,7 +490,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
         } else if (grants.take(args, at) catch { e => fail StudioUsageError { message: e.message } }) is .Some(next) {
             at = next
         } else {
-            fail StudioUsageError { message: "unexpected argument `${arg}` (use --help for usage)" }
+            fail StudioUsageError { message: "unexpected argument${argument_name(arg)} (use --help for usage)" }
         }
     }
     if demo && once is .Some(_) {
@@ -474,7 +512,13 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     if panels > 1 || (console && (native || demo || once is .Some(_))) {
         fail StudioUsageError { message: "choose one Studio window or snapshot without other modes" }
     }
-    if language.is_some() && !outputs && outputs_snapshot is .None {
+    if language_tag is .Some(tag) && (locale_dir.is_none() || freemix.catalog.catalog_tag(tag).is_empty()) {
+        fail StudioUsageError { message: "unknown language `${tag}`: expected en or es, such as es-MX, or a file in --locale-dir" }
+    }
+    if locale_dir.is_some() && !outputs && outputs_snapshot is .None {
+        fail StudioUsageError { message: "--locale-dir requires an Outputs page, such as --outputs or --mixes" }
+    }
+    if (language.is_some() || language_tag.is_some()) && !outputs && outputs_snapshot is .None {
         fail StudioUsageError { message: "--lang requires an Outputs page, such as --outputs or --mixes" }
     }
     if preferences.is_some() && !outputs && outputs_snapshot is .None {
@@ -498,9 +542,6 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
         }
     }
     let supervised = project is .Some(_)
-    if native && token is .None && !supervised {
-        fail StudioUsageError { message: "--window requires --token for the live daemon" }
-    }
     if devices && (!native || (admin_control is .None && !supervised)) {
         fail StudioUsageError { message: "--devices requires --admin-control with --window or --window-snapshot" }
     }
@@ -509,7 +550,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     }
     let (width, height) = size ?? (1180, 760)
     StudioCliCommand.Run(StudioCliOptions { url, token, demo, once, role, window, snapshot, width, height, admin_control, devices,
-        control, outputs, outputs_snapshot, page, language, preferences, multiview, multiview_snapshot, replay, replay_snapshot, project, daemon, grants })
+        control, outputs, outputs_snapshot, page, language, language_tag, locale_dir, preferences, multiview, multiview_snapshot, replay, replay_snapshot, project, daemon, grants })
 }
 
 pub fn version_text() -> str {
@@ -521,15 +562,19 @@ pub fn help_text() -> str {
     out.push("FreeMix Studio (pure Blood)\n\n")
     out.push("Usage:\n")
     out.push("  freemix-studio [OPTIONS]\n")
-    out.push("  freemix-studio --window --token <token> [--url <base>]\n")
+    out.push("  freemix-studio --window [--url <base>]\n")
     out.push("  freemix-studio [OPTIONS] --once <command-line>\n")
-    out.push("  freemix-studio --demo [--token <token>]\n")
+    out.push("  freemix-studio --demo\n")
     out.push("  freemix-studio --help\n")
     out.push("  freemix-studio --version\n\n")
     out.push(project_help())
     out.push("Connection options:\n")
     out.push("  --url <base>       freemixd HTTP base URL [default: ${DEFAULT_STUDIO_URL}]\n")
-    out.push("  --token <token>    Bearer token sent as `Authorization: Bearer <token>`\n")
+    out.push("  FREEMIX_OPERATOR_TOKEN or FREEMIX_VIEWER_TOKEN\n")
+    out.push("                     Environment variable with the bearer token, tried in that\n")
+    out.push("                     order. --window needs one. freemixd reads the same names\n")
+    out.push("  --token <token>    Replaces these variables. Avoid it: every user of this computer\n")
+    out.push("                     can read a program's arguments\n")
     out.push("  --role <role>      viewer, graphics, audio, replay, operator, or admin\n")
     out.push("                     [default: operator]\n\n")
     out.push("Device administration:\n")
@@ -547,6 +592,7 @@ pub fn help_text() -> str {
     out.push("  --lang <en|es>     Language of the Outputs window, such as es-MX. Without it,\n")
     out.push("                     FREEMIX_STUDIO_LANG, LC_ALL, LC_MESSAGES or LANG decides. The\n")
     out.push("                     window's Help menu changes it while running\n")
+    out.push("  --locale-dir <DIR> Explanations in more languages, from files such as de.po\n")
     out.push("  --preferences </absolute/path>\n")
     out.push("                     Settings of this console, for the Outputs window. The file must\n")
     out.push("                     be outside project folders. Its language is used unless --lang\n")
@@ -565,7 +611,7 @@ pub fn help_text() -> str {
     out.push("  --guests           Admit remote guests, make invitations and chat. Needs an operator\n")
     out.push("                     or administrator key\n")
     out.push("  --quad             Watch the synchronized replay angles. With --control, also give\n")
-    out.push("                     --url and an operator or replay --token\n")
+    out.push("                     --url and an operator or replay token\n")
     out.push("  --virtual-set      Edit the virtual set of a scene and move its camera. Graphics may\n")
     out.push("                     edit, an operator may move the camera, an administrator both\n")
     out.push("  --plugins          Order, switch, set and restart the audio plugins of inputs. Needs\n")
@@ -586,6 +632,7 @@ pub fn help_text() -> str {
     out.push("  --cue-author       Write cue lists, their cues and steps. --cues runs them\n")
     out.push("  --media-lists      Edit the items of media list inputs and cue them\n")
     out.push("  --templates        Design title templates and their fields\n")
+    out.push("  --browser          Control the browser pages approved at launch\n")
     out.push("  --shortcuts-snapshot <png> | --designer-snapshot <png> | --titles-snapshot <png>\n")
     out.push("  --mixer-snapshot <png> | --cues-snapshot <png>\n")
     out.push("  --keyframes-snapshot <png> | --guests-snapshot <png> | --quad-snapshot <png>\n")
@@ -594,6 +641,7 @@ pub fn help_text() -> str {
     out.push("  --settings-snapshot <png> | --grades-snapshot <png> | --dsp-snapshot <png>\n")
     out.push("  --triggers-snapshot <png> | --overlays-snapshot <png> | --highlights-snapshot <png>\n")
     out.push("  --cue-author-snapshot <png> | --media-lists-snapshot <png> | --templates-snapshot <png>\n")
+    out.push("  --browser-snapshot <png>\n")
     out.push("                     Titles screenshots include the title text. A Guests screenshot\n")
     out.push("                     stays offline and shows no guest. A Devices screenshot asks for\n")
     out.push("                     nothing and shows no code, address or device. A Settings\n")
@@ -619,7 +667,12 @@ pub fn help_text() -> str {
     out.push("  --project <show.freemix>\n")
     out.push("                     Start freemixd for this bundle with new random keys. Add\n")
     out.push("                     --outputs, --multiview, --replay, --window or --once, or use\n")
-    out.push("                     the prompt\n")
+    out.push("                     the prompt. If Studio ended unexpectedly and the show still\n")
+    out.push("                     runs, this takes control of it again: the daemon gives new\n")
+    out.push("                     keys to the same user and the old ones end\n")
+    out.push("  --orphan-stop-after <seconds>\n")
+    out.push("                     If Studio is gone for so long, save and stop the show\n")
+    out.push("                     [default: keep it running]\n")
     out.push("  --daemon <path>    freemixd program [default: next to freemix-studio]\n")
     out.push("  Nothing below is allowed unless named. Any of them except --web-state-dir\n")
     out.push("  starts native media. See freemixd --help for each option:\n")

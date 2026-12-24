@@ -73,8 +73,8 @@ priv fn tpl_draw_element(mut p: KfPicture, e: freemix.protocol.WireDesignElement
             }
             if stroke_width > 0 && shape == .Rectangle { kf_box(mut p, tpl_corners(x, y, w, h), tpl_over(stroke, e.opacity), 1.0) }
         }
-        .Image { placeholder, .. } => {
-            if filled && placeholder.alpha > 0 { kf_fill(mut p, x, y, w, h, tpl_over(placeholder, e.opacity)) }
+        .Image { .. } | .Drawing { .. } => {
+            if filled && e.kind is .Image { placeholder, .. } && placeholder.alpha > 0 { kf_fill(mut p, x, y, w, h, tpl_over(placeholder, e.opacity)) }
             kf_line(mut p, (x, y), (x + w, y + h), 0.5, KF_LINE_INK)
             kf_line(mut p, (x + w, y), (x, y + h), 0.5, KF_LINE_INK)
         }
@@ -106,6 +106,10 @@ priv fn template_board_picture(v: TplStage) -> KfPicture {
     for e in v.elements {
         if !v.selected.contains(e.id) { continue }
         kf_box(mut p, tpl_corners(at.0 + e.x.to_f64() * at.2, at.1 + e.y.to_f64() * at.2, e.width.to_f64() * at.2, e.height.to_f64() * at.2), KF_PICK_INK, 1.0)
+        for mask in e.masks {
+            let .Some(m) = tpl_mask_box(mask.source) else { continue }
+            kf_box(mut p, tpl_corners(at.0 + (e.x.to_i64() + m.0.to_i64()).to_f64() * at.2, at.1 + (e.y.to_i64() + m.1.to_i64()).to_f64() * at.2, m.2.to_f64() * at.2, m.3.to_f64() * at.2), KF_CURVE_INK, 0.5)
+        }
     }
     if v.frame is .Some(f) {
         let corners = tpl_corners(at.0 + f.x.to_f64() * at.2, at.1 + f.y.to_f64() * at.2, f.width.to_f64() * at.2, f.height.to_f64() * at.2)

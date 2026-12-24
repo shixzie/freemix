@@ -93,3 +93,30 @@ test "feed desk: a page cannot carry free text or an impossible serial" {
     fdp_message(.Refused { fault: .Denied }).validate()?
     assert FeedDeskFault.Denied.code() == .PermissionDenied && FeedDeskFault.Stale.code() == .Conflict
 }
+
+test "data live: previews are bounded, answer their own question and go to native editors only" {
+    let value = FeedDeskValue { field: 1, name: "Home", status: "mapped", value: .Some("Ana"), shown: .None }
+    let p = FeedDeskPreview { mapping: "lower", asked: .Some(2), ready: true, row: .Some(2), rows: 3, stale: false, writes: true, fields: [value.clone()], more_fields: 0 }
+    let msg = fdp_message(.Preview { preview: p.clone() })
+    msg.validate()?
+    assert std.json.decode<FeedDeskMessage>(std.json.encode(msg))? == msg
+    let ask = FeedDeskRequest { request_id: "q", ask: .Preview { mapping: "lower", row: .Some(2) } }
+    ask.validate()?
+    assert msg.answers(ask)
+    for other in [FeedDeskAsk.Preview { mapping: "lower", row: .None }, .Preview { mapping: "upper", row: .Some(2) }, .Mappings { start: 0 }] {
+        assert !msg.answers(FeedDeskRequest { request_id: "q", ask: other.clone() })
+    }
+    for role in [Role.Viewer, .Operator, .Audio, .Replay] { assert !msg.safe_for(role, false) && !msg.safe_for(role, true) }
+    assert msg.safe_for(.Graphics, false) && msg.safe_for(.Admin, false) && !msg.safe_for(.Admin, true)
+    let long = value.clone()
+    long.value = .Some(std.text.repeat("x", MAX_FEED_VALUE_BYTES + 1))
+    let bad: Vec<FeedDeskPreview> = [FeedDeskPreview { row: .Some(3), ..p.clone() }, FeedDeskPreview { ready: false, ..p.clone() }, FeedDeskPreview { fields: [long], ..p.clone() }]
+    for one in bad { assert (try one.validate()).is_err() }
+    assert (try FeedDeskRequest { request_id: "q", ask: .Preview { mapping: "a b", row: .None } }.validate()).is_err()
+}
+
+test "data live: new diagnostics leave the bytes of older pages as they were" {
+    let d = FeedDeskSourceDetail { fault: .None, revision: 1, rows: 2, columns: 3, age_ms: .Some(4), reads: 5, failures: 0, refused_pushes: 0, reading: false, next_read_ms: .None }
+    let text = std.json.encode(d)
+    assert !text.contains("alarm") && !text.contains("failed_ms") && std.json.decode<FeedDeskSourceDetail>(text)? == d
+}

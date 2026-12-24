@@ -78,9 +78,10 @@ api() {
 }
 
 start_daemon() {
-    FREEMIX_OPERATOR_TOKEN="$OPERATOR" FREEMIX_VIEWER_TOKEN="$VIEWER" FREEMIX_ADMIN_TOKEN="$ADMIN" \
-        "$FM_BIN/freemixd" serve "$BUNDLE" --sim --port "$HTTP_PORT" --control-listen "$CONTROL" \
-        --web-state-dir "$FM_WORK/web-state" >>"$LOG" 2>&1 &
+    # An Admin token keeps paired devices below HOME; --web-state-dir needs --web-listen.
+    mkdir -p "$FM_WORK/home"
+    HOME="$FM_WORK/home" FREEMIX_OPERATOR_TOKEN="$OPERATOR" FREEMIX_VIEWER_TOKEN="$VIEWER" FREEMIX_ADMIN_TOKEN="$ADMIN" \
+        "$FM_BIN/freemixd" serve "$BUNDLE" --sim --port "$HTTP_PORT" --control-listen "$CONTROL" >>"$LOG" 2>&1 &
     DAEMON=$!
     tries=0
     while [ "$(api "$VIEWER" GET /api/status)" != 200 ]; do

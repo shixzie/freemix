@@ -1,0 +1,97 @@
+namespace freemix.protocol
+
+// Zone names and wall times of the production clock desk (SW-013).
+
+pub const MAX_CLOCK_ZONE_BYTES: u64 = 64
+pub const MIN_CLOCK_WALL_YEAR: i32 = 2020
+pub const MAX_CLOCK_WALL_YEAR: i32 = 2199
+
+/// The zone a kind names, if any.
+pub fn ClockDeskKind.zone(kind: ClockDeskKind) -> Option<str> {
+    match kind { .ZoneTime { zone } | .ZoneTarget { zone, .. } => .Some(zone.clone()), _ => .None }
+}
+
+/// Words divided by single slashes, such as `America/New_York`. Without dots
+/// a name cannot leave the server's zone directory.
+pub fn clock_zone_fits(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_CLOCK_ZONE_BYTES { return false }
+    let start = true
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '/' {
+            if start { return false }
+            start = true
+            continue
+        }
+        let word = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if !word && (start || !(b == '_' || b == '-' || b == '+' || b == ':')) { return false }
+        start = false
+    }
+    !start
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ClockDeskDate { pub year: i32, pub month: u8, pub day: u8 }
+
+/// Without a date it comes round every day. A time that a spring change skips
+/// means as long after the change; one that an autumn change repeats means
+/// the first of the two.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ClockDeskWall {
+    pub date: Option<ClockDeskDate> = .None
+    pub hour: u8
+    pub minute: u8
+    pub second: u8 = 0
+}
+
+pub fn ClockDeskWall.fits(w: ClockDeskWall) -> bool {
+    if w.hour > 23 || w.minute > 59 || w.second > 59 { return false }
+    let .Some(d) = w.date else { return true }
+    let leap = (d.year % 4 == 0 && d.year % 100 != 0) || d.year % 400 == 0
+    let days: u8 = match d.month { 2 => if leap { 29u8 } else { 28u8 }, 4 | 6 | 9 | 11 => 30u8, _ => 31u8 }
+    d.year >= MIN_CLOCK_WALL_YEAR && d.year <= MAX_CLOCK_WALL_YEAR && d.month >= 1 && d.month <= 12 && d.day >= 1 && d.day <= days
+}
+
+priv fn wall_two(n: u8) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// `20:00`, `20:00:30` or `2027-03-28T20:00`.
+pub fn ClockDeskWall.text(w: ClockDeskWall) -> str {
+    let out = if w.date is .Some(d) { "${d.year}-${wall_two(d.month)}-${wall_two(d.day)}T" } else { "" }
+    out.push("${wall_two(w.hour)}:${wall_two(w.minute)}")
+    if w.second != 0 { out.push(":${wall_two(w.second)}") }
+    out
+}
+
+priv fn wall_number(text: str, digits: u64) -> Option<i32> {
+    if text.len() != digits { return .None }
+    let n: i32 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_i32()
+    }
+    .Some(n)
+}
+
+/// Reads what `text` writes. A space may stand for the `T`.
+pub fn ClockDeskWall.from_text(text: str) -> Option<ClockDeskWall> {
+    let halves = text.trim().replace("T", " ").split(" ")
+    if halves.len() > 2 { return .None }
+    let date: Option<ClockDeskDate> = .None
+    if halves.len() == 2 {
+        let days = halves[0].split("-")
+        if days.len() != 3 { return .None }
+        let year = wall_number(days[0], 4)?
+        let month = wall_number(days[1], 2)?
+        let day = wall_number(days[2], 2)?
+        date = .Some(ClockDeskDate { year, month: month.to_u8(), day: day.to_u8() })
+    }
+    let times = halves[halves.len() - 1].split(":")
+    if times.len() < 2 || times.len() > 3 { return .None }
+    let hour = wall_number(times[0], 2)?
+    let minute = wall_number(times[1], 2)?
+    let second: i32 = 0
+    if times.len() == 3 { second = wall_number(times[2], 2)? }
+    let wall = ClockDeskWall { date, hour: hour.to_u8(), minute: minute.to_u8(), second: second.to_u8() }
+    if wall.fits() { .Some(wall) } else { .None }
+}

@@ -21,7 +21,7 @@ priv fn hf_byte(mut cache: Cache, show: freemix.engine.ShowState, project: freem
 
 /// The pixels of the first hold; none if it is an error.
 priv fn hf_raster(cache: Cache) -> Vec<u8> {
-    match cache.paused[0].image { .Ok(f) => f.data.clone(), .Err(_) => [] }
+    match cache.paused[0].image { .Ok(.Codes(f)) => f.data.clone(), _ => [] }
 }
 
 test "hold freeze: a scene keeps its straight picture through edits at every size until unfreeze" {

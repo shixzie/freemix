@@ -30,6 +30,11 @@ priv struct Worker {
     player_a: ReplayPlayer = ReplayPlayer {}
     player_b: ReplayPlayer = ReplayPlayer {}
     last_event: u64 = 0
+    reels: ReelHistory = ReelHistory {}
+    captures: Vec<WaitingCapture> = []
+    captures_ns: u64 = 0
+    followed: Vec<Followed> = []
+    decoding: Decoding = Decoding {}
     /// Events whose newest media is still being written.
     closing: Vec<freemix.replay.EventId> = []
     jobs: Vec<JobNote>
@@ -77,6 +82,7 @@ priv fn mount_worker(c: LiveReplayConfig) -> Worker
         voice_a: freemix.replay.PitchVoice.new(), voice_b: freemix.replay.PitchVoice.new()
         rate: TickRate { num: c.fps_num, den: c.fps_den }, jobs: read_jobs("${c.store.dir}/jobs.json"), floor, decks_saved: empty
     }
+    freemix.replay.ReplayState.settle_ids(mut w.store.state)
     resume_decks(mut w)
     launch_audio(mut w.decks, c)
     align_live_angles(mut w)
@@ -197,14 +203,21 @@ priv fn play_decks(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs } 
     for t in w.tick + 1..=due {
         let elapsed = tick_ns(w.rate, t) - tick_ns(w.rate, t - 1)
         let count = tick_sample(w.rate, t) - tick_sample(w.rate, t - 1)
-        let a = play_deck(mut w, .A, count, t == due)
-        let b = play_deck(mut w, .B, count, t == due)
+        // A deck whose recording is not decoded that far stands still, and a linked one with it.
+        let hold_a = deck_waits(mut w, w.decks.a, count)
+        let hold_b = deck_waits(mut w, w.decks.b, count)
+        if w.decks.linked && (hold_a || hold_b) {
+            hold_a = true
+            hold_b = true
+        }
+        let a: Option<ReplayOutput> = if hold_a { .None } else { play_deck(mut w, .A, count, t == due) }
+        let b: Option<ReplayOutput> = if hold_b { .None } else { play_deck(mut w, .B, count, t == due) }
         let live = w.store.live_edge_ns() ?? w.start_ns
         let a_plays = plays_on(w.decks.a)
         let b_plays = plays_on(w.decks.b)
         // Linked decks move together.
-        freemix.replay.ReplayDecks.advance(mut w.decks, .A, elapsed, live)
-        if !w.decks.linked { freemix.replay.ReplayDecks.advance(mut w.decks, .B, elapsed, live) }
+        if !hold_a { freemix.replay.ReplayDecks.advance(mut w.decks, .A, elapsed, live) }
+        if !w.decks.linked && !hold_b { freemix.replay.ReplayDecks.advance(mut w.decks, .B, elapsed, live) }
         w.a.expect_ns = w.decks.a.cursor_ns
         w.b.expect_ns = w.decks.b.cursor_ns
         settle_ends(mut w, a_plays && w.decks.a.transport == .Paused, b_plays && w.decks.b.transport == .Paused)
@@ -265,6 +278,7 @@ priv fn note_library(w: Worker) needs { ReplayFeed, std.sys.Fs } {
     ReplayFeed.publish_library(ReplayLibrary {
         events: w.store.state.events.events.clone(), reels: w.store.state.reels.clone(), exports
         lists: w.store.state.events.lists.clone(), list_overrides: w.store.state.events.overrides.clone(), incomplete
+        recordings: w.store.state.recordings.clone()
     })
 }
 
@@ -302,7 +316,10 @@ priv fn export_some(mut w: Worker) -> bool
             let moved = step != w.export
             if step is .Failed { job, detail } { ReplayFeed.fault("export ${job.value}: ${detail}") }
             w.export = step
-            if moved { w.stale = true }
+            if moved {
+                w.stale = true
+                w.store.release_recordings()
+            }
             moved
         }
     }
@@ -325,6 +342,11 @@ priv fn take_item(mut w: Worker, item: Item, now_ns: u64)
             ReplayFeed.captured(f.camera, note)
         }
         .Action(r) => {
+            if r.action is .CaptureRecorded { event } {
+                w.captures.push(WaitingCapture { ticket: r.ticket, event: event.clone(), until_ns: now_ns + RECORDED_WAIT_NS })
+                w.captures_ns = 0
+                return serve_captures(mut w, now_ns)
+            }
             let answer: ReplayAnswer = match (try act_on(mut w, r.action)) { .Ok(d) => .Done(d), .Err(e) => .Failed(e) }
             ReplayFeed.present(desk_state(w), .None, .None)
             w.stale = true
@@ -347,6 +369,7 @@ priv fn take_turn(mut w: Worker) -> u64
         taken += 1
     }
     let now = std.sys.Clock.now()
+    serve_captures(mut w, now)
     save_again(mut w, now)
     keep_decks_later(mut w, now)
     // Recording comes first: an export waits while the queue is filling.
@@ -378,6 +401,7 @@ priv fn stop_worker(mut w: Worker)
         take_item(mut w, item, std.sys.Clock.now())
     }
     ReplayFeed.abandon()
+    for c in std.mem.take(mut w.captures) { ReplayFeed.finish(c.ticket, .Failed(.NotRunning)) }
     w.exporter.close()
     ReplayFeed.clear(.A)
     ReplayFeed.clear(.B)
@@ -398,11 +422,11 @@ priv fn stop_worker(mut w: Worker)
 /// `serve_quad` without a quad monitor.
 priv fn serve(c: LiveReplayConfig)
     needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
-    provide { QuadFeed.Off } { serve_quad(c)? }
+    provide { QuadFeed.Off, RecordingReader.Off } { serve_quad(c)? }
 }
 
 priv fn serve_quad(c: LiveReplayConfig)
-    needs { ReplayFeed, QuadFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
+    needs { ReplayFeed, QuadFeed, RecordingReader, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
     // A refused start still tells what was measured.
     if (try check_start_space(c)) is .Err(e) {
         ReplayFeed.publish(ReplayView { free_bytes: freemix.live_sink.Volume.available(c.store.dir), storage_low: true })
@@ -417,8 +441,10 @@ priv fn serve_quad(c: LiveReplayConfig)
     while !ReplayFeed.stopping() && !std.tasks.scope_cancelled() {
         let spare = take_turn(mut w)
         let rest = quad_turn(mut quad, w, spare)
+        if decode_turn(mut w, std.sys.Clock.now()) { rest = std.num.min<u64>(rest, 1_000_000) }
         if rest > 0 { ReplayFeed.rest(std.num.min<u64>(rest, 50_000_000)) }
     }
+    stop_decoding(mut w)
     stop_worker(mut w)?
 }
 
@@ -431,12 +457,13 @@ priv fn serve_quad(c: LiveReplayConfig)
 /// `Sinks`: exports pump the service they use, and would stall live recorders that share it.
 pub fn run_live_replay()
     needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
-    provide { QuadFeed.Off } { run_live_replay_quad()? }
+    provide { QuadFeed.Off, RecordingReader.Off } { run_live_replay_quad()? }
 }
 
-/// The same worker, which also reads the angles of a watched `QuadDesk.Live`.
+/// The same worker, which also reads the angles of a watched `QuadDesk.Live` and plays recordings
+/// through `RecordingReader`.
 pub fn run_live_replay_quad()
-    needs { ReplayFeed, QuadFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
+    needs { ReplayFeed, QuadFeed, RecordingReader, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
     if !ReplayFeed.claim() { fail LiveReplayError.AlreadyRun }
     let c = ReplayFeed.config()
     let done = try {

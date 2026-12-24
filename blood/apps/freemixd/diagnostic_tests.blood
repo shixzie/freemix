@@ -81,7 +81,7 @@ test "diagnostic desk: source clocks are read from the running loops and a repla
 }
 
 test "diagnostic desk: the daemon answers from its own state without any provider text" {
-    provide { freemix.auth.AuthGate.Memory } {
+    provide { freemix.auth.AuthGate.Memory, StatisticsDesk.Off } {
         let core = freemix.control.ControlCore.from_config(freemix.control.ControlConfig.demo())
         let live = new_media()
         live.disk.available = .Some(1_000)

@@ -21,6 +21,27 @@ test "production clock: the console grammar" {
     }
 }
 
+test "zone clocks: the console grammar" {
+    let evening = freemix.protocol.ClockDeskWall { hour: 20, minute: 0 }
+    let date = freemix.protocol.ClockDeskDate { year: 2027, month: 3, day: 28 }
+    for (line, kind) in [("day A zone=Europe/Madrid", freemix.protocol.ClockDeskKind.ZoneTime { zone: "Europe/Madrid" }),
+        ("until A at=20:00 zone=UTC+05:30", .ZoneTarget { zone: "UTC+05:30", at: evening }), ("since A at=20:00", .ZoneTarget { zone: "UTC", at: evening, up: true }),
+        ("until A at=2027-03-28T20:00 overrun", .ZoneTarget { zone: "UTC", at: freemix.protocol.ClockDeskWall { date: .Some(date), ..evening }, overrun: true })] {
+        assert pr_parse("clock add ${line}") == .Some(.Define { clock: .None, name: "A", kind: kind.clone(), format: .HoursMinutesSeconds })
+    }
+    for bad in ["day A zone=../x", "day A zone=UTC utc=+01:00", "until A", "until A at=25:00", "since A at=20:00 overrun", "up A zone=UTC", "until A at=20:00 at=21:00"] {
+        assert pr_parse("clock add ${bad}").is_none()
+    }
+}
+
+test "deck clocks: the console grammar" {
+    for (line, kind) in [("replay A", freemix.protocol.ClockDeskKind.ReplayDeck {}), ("replay A deck=b left", .ReplayDeck { deck: .Some(2), remaining: true }),
+        ("rec A", .Recorder { slot: 1 }), ("rec A recorder=2", .Recorder { slot: 2 }), ("rec A recorder=iso", .IsoTake)] {
+        assert pr_parse("clock add ${line}") == .Some(.Define { clock: .None, name: "A", kind: kind.clone(), format: .HoursMinutesSeconds })
+    }
+    for bad in ["replay A deck=c", "replay A left=1", "rec A recorder=3", "rec A left", "media A deck=a"] { assert pr_parse("clock add ${bad}").is_none() }
+}
+
 test "production clock: console commands carry what was read" {
     let definition = freemix.protocol.ClockDeskDefinition { clock: 1, name: "Show", kind: .CountDown { preset_ms: 1_000, overrun: true } }
     let row = freemix.protocol.ClockDeskRow {

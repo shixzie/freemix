@@ -1,0 +1,261 @@
+namespace freemix_cli_main
+
+// `remote ... browser`: the live pages of a running daemon (IN-013). Orders
+// move this run's page, need operator access and are sent once. Saving another
+// address is a project edit: it needs graphics access and the exact revision,
+// and can be undone. Typed text comes from standard input, never from the
+// command line, and is not repeated in any answer.
+
+@derive(Eq, Show)
+pub enum BrowserCall {
+    List
+    Act { input: u64, order: freemix.protocol.BrowserOrder }
+    /// The text is read when the command runs.
+    Type { input: u64 }
+    Save { input: u64, url: str }
+}
+
+pub const BROWSER_USAGE: str = "browser [list] | browser INPUT go URL|reload|back|forward|move X Y|click X Y [left|middle|right]|scroll DX DY|key NAME [shift] [control] [alt]|type|zoom PERCENT|mute on|off|home|top|bottom|dismiss|next-field|previous-field|save URL"
+
+pub fn BrowserCall.role(call: BrowserCall) -> freemix.protocol.Role {
+    match call { .List => .Viewer, .Act { .. } | .Type { .. } => .Operator, .Save { .. } => .Graphics }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BrowserReceipt {
+    pub command: str
+    pub input: u64
+    pub revision: u64
+}
+
+priv fn browser_usage() -> CliUsageError { remote_usage(BROWSER_USAGE) }
+
+priv fn browser_signed(text: str) -> i64 fails { CliUsageError } {
+    let n = std.num.parse_i64(text) catch { _ => fail browser_usage() }
+    if n > freemix.protocol.MAX_BROWSER_SCROLL || n < -freemix.protocol.MAX_BROWSER_SCROLL { fail browser_usage() }
+    n
+}
+
+priv fn browser_place(text: str) -> u32 fails { CliUsageError } {
+    remote_number(text, "a page coordinate", 0, freemix.protocol.MAX_BROWSER_SIDE.to_u64() - 1)?.to_u32()
+}
+
+/// `words` follow the input number.
+priv fn browser_words(words: [str]) -> Option<freemix.protocol.BrowserOrder> fails { CliUsageError } {
+    let count = words.len()
+    let order: freemix.protocol.BrowserOrder = match words[0] {
+        "go" if count == 2 => .Navigate { url: words[1].clone() },
+        "reload" if count == 1 => .Reload,
+        "back" if count == 1 => .Back,
+        "forward" if count == 1 => .Forward,
+        "move" if count == 3 => .Move { x: browser_place(words[1])?, y: browser_place(words[2])? },
+        "click" if count == 3 || count == 4 => {
+            let button = freemix.protocol.BrowserButton.from_token(if count == 4 { words[3].clone() } else { "left" }) ?? fail browser_usage()
+            .Click { x: browser_place(words[1])?, y: browser_place(words[2])?, button }
+        }
+        "scroll" if count == 3 => .Scroll { dx: browser_signed(words[1])?, dy: browser_signed(words[2])? },
+        "key" if count >= 2 && count <= 5 => {
+            let (shift, control, alt) = (false, false, false)
+            for word in words[2..] {
+                match word {
+                    "shift" if !shift => shift = true,
+                    "control" if !control => control = true,
+                    "alt" if !alt => alt = true,
+                    _ => fail browser_usage(),
+                }
+            }
+            .Key { key: words[1].clone(), shift, control, alt }
+        }
+        "zoom" if count == 2 => .Zoom { percent: remote_number(words[1], "the zoom", freemix.protocol.MIN_BROWSER_ZOOM.to_u64(),
+            freemix.protocol.MAX_BROWSER_ZOOM.to_u64())?.to_u16() },
+        "mute" if count == 2 && (words[1] == "on" || words[1] == "off") => .Mute { muted: words[1] == "on" },
+        word => {
+            if count != 1 { return .None }
+            let name = std.text.join(word.split("-"), "_")
+            let .Some(action) = freemix.protocol.BrowserAction.from_token(name) else { return .None }
+            .Action { action }
+        }
+    }
+    if (try order.validate()).is_err() {
+        // Never the address or key itself.
+        fail remote_usage(match order {
+            .Navigate { .. } => "a page address is http:// or https:// with a host, and without credentials, a query or a fragment",
+            .Key { .. } => "unknown key; use a DOM code such as KeyA, Digit1, Enter, Tab, ArrowDown or F5",
+            _ => BROWSER_USAGE,
+        })
+    }
+    .Some(order)
+}
+
+/// `words` start with `browser`.
+pub fn parse_browser_words(words: [str]) -> BrowserCall fails { CliUsageError } {
+    let count = words.len()
+    if count == 1 || (count == 2 && words[1] == "list") { return .List }
+    if count < 3 { fail browser_usage() }
+    let input = remote_number(words[1], "input", 1, MAX_ID)?
+    if words[2] == "type" {
+        if count != 3 { fail remote_usage("type takes its text from standard input, not from the command line") }
+        return .Type { input }
+    }
+    if words[2] == "save" && count == 4 {
+        if !freemix.protocol.browser_address_valid(words[3]) {
+            fail remote_usage("a page address is http:// or https:// with a host, and without credentials, a query or a fragment")
+        }
+        return .Save { input, url: words[3].clone() }
+    }
+    let .Some(order) = browser_words(words[2..])? else { fail browser_usage() }
+    .Act { input, order }
+}
+
+priv fn parse_browser(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let o = remote_options(args)?
+    let action = parse_browser_words(o.words)?
+    let repeat: Option<ProductionRepeat> = .None
+    if action is .Save { .. } {
+        if o.repeat is .Some(text) {
+            let earlier = production_repeat(text)?
+            if earlier.bind.is_some() || o.key.is_none() || o.expected.is_some() {
+                fail remote_usage("--repeat needs the --key of the earlier command and takes no --expect")
+            }
+            repeat = .Some(earlier)
+        }
+    } else if o.expected.is_some() || o.key.is_some() || o.repeat.is_some() {
+        fail remote_usage("live browser commands take no --expect, --key or --repeat; after a lost answer look at the page first")
+    }
+    RemoteInvocation {
+        endpoint: endpoint.clone(), action: .Browser { action, repeat }, json: o.json, timeout_ms: o.timeout_ms,
+        expect_revision: o.expected, retry_key: o.key.clone(),
+    }
+}
+
+// ---- Session -------------------------------------------------------------
+
+priv fn browser_ask(fd: std.os.Fd, mut w: RemoteWire, id: str, until: u64) -> freemix.protocol.BrowserPagesMessage
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { CliFailure } {
+    let line = freemix.protocol.encode_client_line(.BrowserPagesRequest(freemix.protocol.BrowserPagesRequest { request_id: id.clone() })) catch {
+        _ => fail CliFailure.domain("invalid browser query")
+    }
+    remote_write(fd, w, line, until)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        if frame is .Server(.BrowserPages(status)) && status.request_id == id {
+            if w.server != .Some(status.server.clone()) { fail CliFailure.domain("the daemon answered for another show") }
+            return status.clone()
+        }
+        if frame is .CommandResult(.Rejected { id: got, code, message, .. }) && got == id {
+            fail CliFailure.domain("the daemon refused the browser status (${remote_text(w, code)}): ${remote_text(w, message)}")
+        }
+        desk_refusal(w, frame, id)?
+    }
+    fail CliFailure.domain("the daemon did not report its browser pages in time; nothing was changed")
+}
+
+pub fn browser_pages_text(status: freemix.protocol.BrowserPagesMessage) -> str {
+    let out = "revision=${status.revision}\n"
+    if status.pages.is_empty() { out.push("No input was approved as a browser page at launch.\n") }
+    for row in status.pages {
+        out.push("input ${row.input.value} ${row.state.token()}")
+        if row.state != .Ended {
+            out.push(" page=${row.page} ${row.width}x${row.height} zoom=${row.zoom}")
+            if row.interactive { out.push(" interactive") }
+            if row.audio { out.push(if row.muted { " muted" } else { " sound" }) }
+            if row.away { out.push(" away") }
+            if row.load_failed { out.push(" load-failed") }
+        } else { out.push("; its address or source changed, so only a new launch can approve a page again") }
+        out.push("\n")
+    }
+    for row in status.recent { out.push("  ${row.at_ms} principal=${row.principal} input=${row.input.value} ${remote_clean(row.action)} ${remote_clean(row.outcome)}\n") }
+    out
+}
+
+priv fn browser_row(status: freemix.protocol.BrowserPagesMessage, input: u64) -> freemix.protocol.BrowserPageRow fails { CliFailure } {
+    for row in status.pages { if row.input.value == input { return row } }
+    fail CliFailure.domain("input ${input} has no browser page; nothing was changed")
+}
+
+/// Sends the order once and returns the revision it was accepted at.
+priv fn browser_send(fd: std.os.Fd, mut w: RemoteWire, req: freemix.protocol.BrowserControlRequest, until: u64) -> u64
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { CliFailure } {
+    let line = freemix.protocol.encode_client_line(.BrowserControlRequest(req.clone())) catch { _ => fail CliFailure.domain("invalid browser order") }
+    let lost = CliFailure { code: 3, message: "the browser order was sent but not answered, and is not sent again. Look at the page before another order" }
+    w.sent = true
+    if (try remote_write(fd, w, line, until)).is_err() { fail lost.clone() }
+    loop {
+        let next = remote_next(fd, mut w, until) catch { _ => fail lost.clone() }
+        let .Some(frame) = next else { fail lost.clone() }
+        match frame {
+            .CommandResult(.Accepted { id, revision, .. }) if id == req.request_id => {
+                w.sent = false
+                return revision
+            }
+            .CommandResult(.Rejected { id, code, message, .. }) if id == req.request_id => {
+                w.sent = false
+                fail CliFailure.domain("refused (${remote_text(w, code)}): ${remote_text(w, message)}")
+            }
+            .Server(.Error(e)) if e.request_id is .None || e.request_id == .Some(req.request_id.clone()) => fail lost.clone(),
+            _ => (),
+        }
+    }
+}
+
+/// All of standard input, without the newline that ends it.
+priv fn browser_typed() -> str needs { std.sys.Stdio } fails { CliFailure } {
+    let most = freemix.protocol.MAX_BROWSER_TYPED_BYTES
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        if bytes.len() > most + 1 { fail CliFailure.domain("the text is longer than ${most} bytes; nothing was typed") }
+        let got = std.sys.Stdio.read_in_max(mut bytes, most + 2 - bytes.len()) catch { _ => fail CliFailure.domain("could not read the text; nothing was typed") }
+        if got == 0 { break }
+    }
+    let text = bytes.to_str() ?? ""
+    if text.ends_with("\n") { text = text[0..text.len() - 1].clone() }
+    let order = freemix.protocol.BrowserOrder.Text { text: text.clone() }
+    if (try order.validate()).is_err() { fail CliFailure.domain("type needs 1 to ${most} bytes of plain text on standard input; nothing was typed") }
+    text
+}
+
+priv fn browser_session(
+    fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: BrowserCall, repeat: Option<ProductionRepeat>, until: u64,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { CliFailure } {
+    w.only_read = true
+    let status = browser_ask(fd, mut w, remote_id()?, until)?
+    let (input, order) = match action {
+        .List => return if call.json { "${std.json.encode(status)}\n" } else { browser_pages_text(status) },
+        .Save { input, url } => {
+            let _ = browser_row(status, input)?
+            let expected = if repeat is .Some(earlier) { earlier.revision } else { desk_guard(call, status.revision)? }
+            let payload = freemix.protocol.browser_address_change(freemix.protocol.WireInputId { value: input }, url) catch {
+                _ => fail CliFailure.domain("invalid page address")
+            }
+            w.only_read = false
+            let revision = production_submit(fd, mut w, call, payload, expected, until)?
+            if call.json { return "${std.json.encode(BrowserReceipt { command: "browser_save", input, revision })}\n" }
+            return "browser_save accepted input=${input} revision=${revision}; the live page ended with its approval, restart the daemon to approve the new address\n"
+        }
+        .Act { input, order } => (input, order.clone()),
+        .Type { input } => (input, freemix.protocol.BrowserOrder.Text { text: browser_typed()? }),
+    }
+    let row = browser_row(status, input)?
+    if row.state == .Ended { fail CliFailure.domain("the approval of input ${input} ended; nothing was changed") }
+    // A click or a key belongs to the page that is there now.
+    let page: Option<u64> = if order is .Click { .. } | .Key { .. } | .Text { .. } { .Some(row.page) } else { .None }
+    let key = remote_id()?
+    w.only_read = false
+    let revision = browser_send(fd, mut w, freemix.protocol.BrowserControlRequest {
+        request_id: key.clone(), idempotency_key: key,
+        control: freemix.protocol.BrowserControl { run: status.run, input: row.input, generation: row.generation, page, order: order.clone() },
+    }, until)?
+    let command = "browser_${order.token()}"
+    if call.json { return "${std.json.encode(BrowserReceipt { command, input, revision })}\n" }
+    "${command} accepted input=${input}\n"
+}
+
+priv fn browser_remote_help() -> str {
+    let out: str = "\nBrowser pages of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):\n"
+    out.push("  R ${BROWSER_USAGE}\n")
+    out.push("  list needs viewer access, save graphics, everything else operator. Coordinates are pixels of the page's own\n")
+    out.push("  picture. type reads its text from standard input, so it is in no process list; it is never shown again.\n")
+    out.push("  Live commands stay inside the page's approval, change nothing in the project and work under a padlock.\n")
+    out.push("  save changes the project's address, which a padlock refuses and undo takes back. It ends the live page: the\n")
+    out.push("  approval names one address, so the new one needs --allow-browser at the next launch.\n")
+    out
+}

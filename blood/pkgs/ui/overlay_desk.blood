@@ -102,6 +102,7 @@ pub fn overlay_desk_send(rows: OverlayDeskRows, gate: ControlGate, channel: u8, 
             if row.queued == 0 { return .Err("this overlay queue is empty") }
             let first = overlay_desk_queued(rows, channel, 0)?
             if rows.queue[0].closed { return .Err("the next input is closed; reopen it first") }
+            if rows.queue[0].replaced == .Some(true) { return .Err("the next input was replaced; queue it again") }
             .Next { input: first.input }
         },
         .Enqueue { input, at } => {

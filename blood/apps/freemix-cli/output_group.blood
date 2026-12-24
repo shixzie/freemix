@@ -1,0 +1,106 @@
+namespace freemix_cli_main
+
+// `remote outputs start|stop|retry` and the agent method `outputs.group`
+// (OR-006): one command for several outputs with one answer for each.
+
+pub const OUTPUT_GROUP_HELP: str = "  freemix-cli remote <127.0.0.1:PORT> outputs start|stop|retry <all|streams|recorders|stream:ID|recorder:1-2>... [--wait] [--retry-key KEY]\n      tries each output by itself and exits 3 if any was refused; the same KEY never acts twice\n"
+
+@derive(Eq, Show, std.Json)
+pub struct RemoteGroupRow {
+    pub output: str
+    pub outcome: str
+}
+
+/// The parsed words and the place of the first option.
+priv fn output_group_line(verb: str, args: Vec<str>) -> (freemix.protocol.OutputGroupLine, u64) fails { CliUsageError } {
+    let .Some(action) = freemix.protocol.OutputGroupAction.from_token(verb) else { fail remote_usage("outputs needs start, stop or retry") }
+    let at: u64 = 3
+    let words: Vec<str> = []
+    while at < args.len() && !args[at].starts_with("--") {
+        words.push(args[at].clone())
+        at += 1
+    }
+    let .Some(line) = freemix.protocol.OutputGroupLine.parse(action, words) else {
+        fail remote_usage("outputs ${verb} takes all, streams, recorders, stream:ID or recorder:1-2")
+    }
+    (move line, at)
+}
+
+priv fn output_group_command(line: freemix.protocol.OutputGroupLine, snapshot: freemix.protocol.SnapshotMessage)
+    -> freemix.protocol.OutputGroupCommand fails { CliFailure } {
+    let streams = snapshot.streams.map { row => (row.target.value, row.desired_running) }
+    let recorders = snapshot.recordings.map { row => (row.recorder.value, row.desired_active) }
+    let .Some(command) = line.resolve(streams, recorders) else {
+        fail CliFailure.domain(if line.action == .Retry { "no output is requested, so there is nothing to retry" } else { "the show has no such output" })
+    }
+    if command.outputs.len() > freemix.protocol.MAX_OUTPUT_GROUP {
+        fail CliFailure.domain("a group has up to ${freemix.protocol.MAX_OUTPUT_GROUP} outputs")
+    }
+    command
+}
+
+/// The accepted members were acted on even if others were refused, so the
+/// message names every one of them.
+priv fn check_output_group(rows: Vec<freemix.protocol.OutputGroupResult>, revision: u64) fails { CliFailure } {
+    if (rows.all { row => row.outcome.accepted() }) { return }
+    fail CliFailure { code: 3, message: "applied at revision ${revision}, but not to every output: ${freemix.protocol.output_group_text(rows)}" }
+}
+
+priv fn remote_group_rows(rows: Vec<freemix.protocol.OutputGroupResult>) -> Vec<RemoteGroupRow> {
+    rows.map { row => RemoteGroupRow { output: row.output.token(), outcome: row.outcome.token() } }
+}
+
+/// `.None` while any output is on its way. After that the ones that failed are
+/// named together, so one failure does not hide the state of the others.
+priv fn output_group_reached(reports: RemoteReports, action: RemoteAction, rows: Vec<freemix.protocol.OutputGroupResult>)
+    -> Option<Result<(), str>> {
+    let .Group { line } = action else { return .None }
+    let active = line.action != .Stop
+    let failed: Vec<str> = []
+    for row in rows {
+        let one: RemoteAction = match row.output {
+            .Stream { target } => .Stream { target: target.value, active },
+            .Recorder { slot } => .Record { slot: slot.value, active },
+        }
+        match remote_reached(reports, one) {
+            .None => return .None,
+            .Some(.Ok(_)) => (),
+            .Some(.Err(reason)) => failed.push("${row.output.token()} ${reason}"),
+        }
+    }
+    if failed.is_empty() { .Some(.Ok(())) } else { .Some(.Err(std.text.join(failed, ", "))) }
+}
+
+priv fn output_group_spec() -> AgentSpec {
+    agent_spec("outputs.group", "Start, stop or retry several outputs with one command. Each is tried by itself: outputs in the reply gives every outcome (started, already_running, stopped, already_stopped, retrying, not_running, not_armed, unknown_output or refused). Retry restarts only failed or waiting ones. Confirm with outputs.get.",
+        .Operator, "stream", true, [
+        agent_param("action", .Choice(["start", "stop", "retry"]), "What to do."),
+        agent_param("outputs", .Array { limit: freemix.protocol.MAX_OUTPUT_GROUP }, "Different names such as \"stream:3\" or \"recorder:1\", with IDs from outputs.get. Recorders also need the record grant."),
+    ])
+}
+
+priv fn output_group_args(args: std.json.Value) -> freemix.protocol.OutputGroupCommand fails { AgentError } {
+    let action = freemix.protocol.OutputGroupAction.from_token(agent_text(args, "action")?) ?? fail agent_bad("action")
+    let .Some(list) = args.get_view("outputs") else { fail agent_bad("outputs") }
+    let outputs: Vec<freemix.protocol.WireOutputRef> = []
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { fail agent_bad("outputs") }
+        let .Some(text) = item.as_str() else { fail agent_bad("outputs") }
+        outputs.push(freemix.protocol.WireOutputRef.from_token(text) ?? fail agent_bad("outputs"))
+    }
+    let command = freemix.protocol.OutputGroupCommand { action, outputs: move outputs }
+    command.validate() catch { _ => fail agent_bad("outputs") }
+    command
+}
+
+priv fn agent_group_outcomes(rows: Vec<freemix.protocol.OutputGroupResult>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for row in rows {
+        let out = std.json.object()
+        out.push("output", agent_string(row.output.token()))
+        out.push("accepted", .Bool { value: row.outcome.accepted() })
+        out.push("outcome", agent_string(row.outcome.token()))
+        items.push(out.finish())
+    }
+    .List { items: move items }
+}

@@ -1,0 +1,51 @@
+namespace freemix.observability
+
+test "alerts: a receiver that fails is tried again later and then given up, in order" {
+    let box = AlertOutbox.new()
+    assert box.push("a", "1") && box.push("b", "2")
+    let now: u64 = 0
+    for tried in 1..=6 {
+        let .Some(m) = box.take(now) else { return assert false }
+        assert m.id == "a" && m.attempts == tried && box.take(now).is_none()
+        box.settle(.Retry("timeout"), now)
+        if tried < 6 {
+            let wait: u64 = 1_000 << (tried - 1)
+            assert box.take(now + wait - 1).is_none()
+            now += wait
+        }
+    }
+    assert box.failed == 1 && box.last_error == .Some("timeout") && box.len() == 1
+    let .Some(next) = box.take(now) else { return assert false }
+    assert next.id == "b"
+    box.settle(.Delivered, now)
+    assert box.delivered == 1 && box.last_error.is_none() && box.len() == 0
+}
+
+test "alerts: the queue to a dead receiver is bounded and a refusal is not repeated" {
+    let box = AlertOutbox.new()
+    for i in 0..100 { let _ = box.push("m${i}", "") }
+    assert box.len() == MAX_OUTBOX && box.dropped == 100 - MAX_OUTBOX
+    let _ = box.take(0)
+    box.settle(outbox_status(404), 0)
+    assert box.failed == 1 && box.len() == MAX_OUTBOX - 1 && box.last_error == .Some("http_404")
+    box.settle(.Delivered, 0)
+    assert box.delivered == 0
+    assert outbox_status(204) == .Delivered && outbox_status(503) == .Retry("http_503") && outbox_status(429) == .Retry("http_429")
+    assert outbox_status(302) == .Refused("http_302")
+}
+
+test "alerts: the webhook signature is the HMAC of the time and the body" {
+    // Computed with: printf '1700000000.{"a":1}' | openssl dgst -sha256 -hmac topsecret
+    assert sign_alert("topsecret", 1_700_000_000, "{\"a\":1}") == "sha256=6a939b0c71853d606167625a15168ee9188c6a511c773ef4f42d307f3849e50f"
+    assert sign_alert("topsecret", 1_700_000_001, "{\"a\":1}") != sign_alert("topsecret", 1_700_000_000, "{\"a\":1}")
+}
+
+test "support bundle: a project's own secrets are found wherever they are stored" {
+    let s = SupportSecrets.new()
+    let project = "{\"stream_targets\":[{\"key\":\"tgt-key-1\",\"endpoint\":\"rtmps://h.example/app/inpath77\",\"srt_passphrase\":\"srtpass99\"}],\"live_lan\":{\"pin\":\"80421\"},\"screen_capture_restore_tokens\":[{\"input\":1,\"token\":\"restore-xyz\"}],\"inputs\":[{\"url\":\"rtsp://cam:campw123@10.0.0.4/x?sig=abcdefghij&mode=main\"}],\"shortcuts\":[{\"key\":\"KeyA\"}]}"
+    s.register_document(std.json.Value.parse(project)?)
+    let d = SupportDraft.new(s, [], false)
+    let text = d.clean("tgt-key-1 inpath77 srtpass99 80421 restore-xyz campw123 abcdefghij KeyA main")
+    for gone in ["tgt-key", "inpath77", "srtpass99", "80421", "restore-xyz", "campw123", "abcdefghij"] { assert !text.contains(gone) }
+    assert text.contains("KeyA main")
+}

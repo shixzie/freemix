@@ -1,0 +1,85 @@
+namespace freemix.live_replay
+
+priv fn saved_text(w: Worker) -> str needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(decks_path(w))
+    read ?? ""
+}
+
+test "replay surface: a wheel moves a deck without a file write for each tick" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/wheel")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            feed(mut w, 0, 60)
+            let .Event(event) = act_on(mut w, .SaveLast { seconds: 5, name: "goal", angles: [] })? else { assert false; return }
+            assert (try act_on(mut w, .Turn { deck: .A, frames: 1 })) is .Err(.Refused { .. })
+            assert (try act_on(mut w, .Shuttle { deck: .A, permille: 500 })) is .Err(.Refused { .. })
+            assert did(mut w, .Cue { deck: .A, event }) && did(mut w, .Cue { deck: .B, event })
+            let start = w.decks.a.cursor_ns
+            let saved = saved_text(w)
+            assert !saved.is_empty()
+            for _ in 0..20 { assert did(mut w, .Turn { deck: .A, frames: 2 }) }
+            assert w.decks.a.cursor_ns == start + 40 * FRAME.to_i64() && w.decks.b.cursor_ns == start
+            assert did(mut w, .Shuttle { deck: .B, permille: 2000 }) && w.decks.b.transport == .Shuttle && w.decks.b.rate.permille == 2000
+            assert did(mut w, .Shuttle { deck: .B, permille: -500 }) && w.decks.b.rate.permille == -500
+            assert saved_text(w) == saved
+            // Then one write for all of them.
+            keep_decks_later(mut w, w.decks_ns)
+            let after = std.sys.Fs.read_regular_bounded_nofollow(decks_path(w), MAX_DECKS_BYTES)?
+            assert saved_text(w) != saved && decode_decks(after) is .Some(d) && d.a.cue is .Some(place) && place.cursor_ns == w.decks.a.cursor_ns
+            assert (try act_on(mut w, .Turn { deck: .A, frames: 601 })) is .Err(.Refused { .. })
+            assert (try act_on(mut w, .Shuttle { deck: .A, permille: 16_001 })) is .Err(.Refused { .. })
+        }
+    }
+}
+
+test "replay surface: letting go of a ring pauses only a deck that a ring runs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/ring")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            feed(mut w, 0, 60)
+            let .Event(event) = act_on(mut w, .SaveLast { seconds: 5, name: "goal", angles: [] })? else { assert false; return }
+            assert did(mut w, .Shuttle { deck: .A, permille: 0 })
+            assert did(mut w, .Cue { deck: .A, event }) && did(mut w, .Play { deck: .A, permille: 500 })
+            assert did(mut w, .Shuttle { deck: .A, permille: 0 }) && w.decks.a.transport == .Playing
+            assert did(mut w, .Shuttle { deck: .A, permille: 4000 }) && did(mut w, .Shuttle { deck: .A, permille: 0 })
+            assert w.decks.a.transport == .Paused && w.player_a.permille == 500
+        }
+    }
+}
+
+test "replay surface: motion needs a replay role and a deck of this show, and leaves no receipt" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable,
+        freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let config = session_config("/motion")
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo().with_bundle("/motion.freemix"), session_project()?)?
+        let _ = freemix.control.save_control_project(mut core)?
+        provide { ReplayDesk.Live(config.clone()) } {
+            let w = mount_worker(config)?
+            let session = ReplaySession.attach(mut core, config)?
+            feed(mut w, 0, 60)
+            let .Event(event) = act_on(mut w, .SaveLast { seconds: 5, name: "goal", angles: [] })? else { assert false; return }
+            assert did(mut w, .Cue { deck: .B, event })
+            let journal = core.journal_sequence
+            let one = ReplayMotion.Turn { frames: 25 }
+            for role in [freemix.protocol.Role.Viewer, .Graphics, .Audio] { assert session.move_deck(core, session_caller(role), 12, one) == .Refused }
+            // Camera 1 is no deck.
+            assert session.move_deck(core, session_caller(.Replay), 1, one) == .Refused
+            assert ReplayDesk.health().queued_actions == 0
+            let .Started(ticket) = session.move_deck(core, session_caller(.Replay), 12, one) else { assert false; return }
+            assert motion_result(ticket) == .Pending
+            consume_queue(mut w)
+            assert motion_result(ticket) == .Applied && motion_result(ticket) == .Refused
+            assert core.journal_sequence == journal && core.revision() == 0
+            let brief = session.brief(core.show(), true)
+            assert brief.decks.len() == 2 && brief.decks[0].event.is_none() && brief.decks[0].input == 11
+            assert brief.decks[1].event == .Some(1) && brief.decks[1].position_permille == 500 && !brief.decks[1].moving
+            assert brief.events == [1u32].to_vec() && session.brief(core.show(), false).events.is_empty()
+            assert did(mut w, .Shuttle { deck: .B, permille: -250 })
+            report_view(mut w, 1, true)
+            let running = session.brief(core.show(), false).decks[1]
+            assert running.moving && running.permille == -250 && running.chosen == 1000
+        }
+    }
+}

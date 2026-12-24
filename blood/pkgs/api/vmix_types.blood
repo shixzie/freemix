@@ -14,22 +14,77 @@ pub const MAX_PARAMETER_VALUE_BYTES: u64 = 4 * 1024
 pub const VMIX_MAX_INPUTS: u64 = 1_000
 /// Number of vMix overlay channels represented by the compatibility model.
 pub const OVERLAY_CHANNELS: u64 = 8
-/// Number of vMix output channels represented by the compatibility model.
-pub const OUTPUT_CHANNELS: u64 = 4
 /// Largest accepted transition duration, in milliseconds.
 pub const MAX_TRANSITION_MILLIS: u32 = 86_400_000
 /// vMix's default transition duration, in milliseconds.
 pub const DEFAULT_TRANSITION_MILLIS: u32 = 500
 
-/// A title text field exposed in a compatibility state snapshot.
+@derive(Copy, Eq, Show)
+pub enum VmixFieldKind { Text, Image, Color }
+
+/// A title field exposed in a compatibility state snapshot.
 @derive(Eq, Show)
 pub struct VmixTextField {
     pub name: str,
     pub value: str,
+    pub kind: VmixFieldKind = .Text,
 }
 
 pub fn VmixTextField.new(name: str, value: str) -> VmixTextField {
     VmixTextField { name: name.clone(), value: value.clone() }
+}
+
+/// Peaks of the first two channels, in millionths of full scale.
+@derive(Copy, Eq, Show)
+pub struct VmixMeter {
+    pub left: u32 = 0
+    pub right: u32 = 0
+}
+
+/// The mixer strip of an input.
+@derive(Copy, Eq, Show)
+pub struct VmixInputAudio {
+    pub muted: bool = false
+    pub gain_millidb: i32 = 0
+    pub balance_bp: i32 = 0
+    pub solo: bool = false
+    pub auto: bool = false
+    /// Bit 0 is Master, bits 1 to 7 are A to G.
+    pub buses: u8 = 1
+    pub meter: VmixMeter = VmixMeter {}
+}
+
+/// Bus 0 is Master, 1 to 7 are A to G.
+@derive(Copy, Eq, Show)
+pub struct VmixBusLevel {
+    pub bus: u8
+    pub gain_millidb: i32 = 0
+    pub muted: bool = false
+    pub meter: VmixMeter = VmixMeter {}
+}
+
+@derive(Eq, Show)
+pub struct VmixListEntry {
+    pub label: str
+    pub enabled: bool = true
+    pub selected: bool = false
+}
+
+/// A layer that shows an input. `index` counts from 0.
+@derive(Copy, Eq, Show)
+pub struct VmixInputLayer {
+    pub index: u64
+    pub input: freemix.protocol.WireInputId
+}
+
+/// What the replay deck of one input does. Cameras count from 1.
+@derive(Copy, Eq, Show)
+pub struct VmixReplayDeck {
+    pub live: bool = false
+    pub playing: bool = false
+    pub events: u64 = 0
+    pub camera: u64 = 0
+    pub speed_milli: u64 = 1_000
 }
 
 /// One input in the vMix compatibility state model.
@@ -38,52 +93,26 @@ pub struct VmixCompatInput {
     pub id: freemix.protocol.WireInputId,
     pub title: str,
     pub kind: str,
-    pub text_fields: Vec<VmixTextField>,
-    pub state: Option<str>,
-    pub position_ms: Option<u64>,
-    pub duration_ms: Option<u64>,
-    pub muted: Option<bool>,
-    pub volume_percent: Option<u8>,
+    pub state: freemix.server.InputPlayState = .Paused,
+    pub position_ms: u64 = 0,
+    pub duration_ms: u64 = 0,
+    pub looping: bool = false,
+    /// Item or page on show. Lists count from 1.
+    pub selected_index: Option<u64> = .None,
+    /// None for an input without a mixer strip.
+    pub audio: Option<VmixInputAudio> = .None,
+    pub text_fields: Vec<VmixTextField> = [],
+    pub layers: Vec<VmixInputLayer> = [],
+    pub items: Vec<VmixListEntry> = [],
+    pub replay: Option<VmixReplayDeck> = .None,
 }
 
 pub fn VmixCompatInput.new(id: freemix.protocol.WireInputId, title: str, kind: str) -> VmixCompatInput {
-    VmixCompatInput {
-        id,
-        title: title.clone(),
-        kind: kind.clone(),
-        text_fields: [],
-        state: .None,
-        position_ms: .None,
-        duration_ms: .None,
-        muted: .None,
-        volume_percent: .None,
-    }
+    VmixCompatInput { id, title: title.clone(), kind: kind.clone() }
 }
 
 pub fn VmixCompatInput.with_text_fields(move this: VmixCompatInput, fields: Vec<VmixTextField>) -> VmixCompatInput {
     this.text_fields = fields.clone()
-    this
-}
-
-pub fn VmixCompatInput.with_media(
-    move this: VmixCompatInput,
-    state: str,
-    position_ms: u64,
-    duration_ms: Option<u64>,
-) -> VmixCompatInput {
-    this.state = .Some(state.clone())
-    this.position_ms = .Some(position_ms)
-    this.duration_ms = duration_ms
-    this
-}
-
-pub fn VmixCompatInput.with_audio(
-    move this: VmixCompatInput,
-    muted: bool,
-    volume_percent: u8,
-) -> VmixCompatInput {
-    this.muted = .Some(muted)
-    this.volume_percent = .Some(if volume_percent > 100u8 { 100u8 } else { volume_percent })
     this
 }
 
@@ -94,7 +123,6 @@ pub enum VmixStateError {
     DuplicateInput
     InputNotFound
     InvalidOverlayChannel
-    InvalidOutput
 }
 
 pub fn VmixStateError.text(error: VmixStateError) -> str {
@@ -103,7 +131,6 @@ pub fn VmixStateError.text(error: VmixStateError) -> str {
         .DuplicateInput => "compatibility state contains a duplicate input ID"
         .InputNotFound => "compatibility state refers to an unknown input"
         .InvalidOverlayChannel => "overlay channel must be between 1 and 8"
-        .InvalidOutput => "output channel must be between 1 and 4"
     }
 }
 
@@ -125,29 +152,46 @@ pub struct VmixCompatState {
     pub preview: freemix.protocol.WireInputId,
     pub overlays: Vec<Option<freemix.protocol.WireInputId>>,
     pub previous_overlays: Vec<Option<freemix.protocol.WireInputId>>,
-    pub outputs: Vec<Option<freemix.protocol.WireInputId>>,
-    pub recording: bool,
-    pub streaming: bool,
-    pub transition_millis: u32,
-    pub transition_effect: freemix.protocol.TransitionFavoriteEffect,
+    pub outputs: Vec<VmixOutputRow> = [],
+    pub recording: bool = false,
+    pub recording_ms: u64 = 0,
+    pub streaming: bool = false,
+    /// Every destination in order, true while it runs.
+    pub streams: Vec<bool> = [],
+    pub playlist: bool = false,
+    pub multicorder: bool = false,
+    pub fullscreen: bool = false,
     pub fade_to_black: bool = false,
+    pub presets: VmixPresets,
     pub mixes: Vec<VmixCompatMix> = [],
     /// Inputs visible in Program besides `active` and the overlays: both
     /// sides of a running transition, and overlays still fading out.
     pub on_air: Vec<freemix.protocol.WireInputId> = [],
+    /// Master first. Empty for a caller who may not read the mixer.
+    pub buses: Vec<VmixBusLevel> = [],
+    /// Replay decks in order, and whether replay records.
+    pub replay_recording: bool = false,
+    pub decks: Vec<VmixReplayDeck> = [],
+    /// Only for the part of the document in FreeMix's own namespace.
+    pub show_name: str = "",
+    pub revision: u64 = 0,
+}
+
+/// One output and what it shows, as vMix names it.
+@derive(Eq, Show)
+pub struct VmixOutputRow {
+    /// `fullscreen` or `output`, numbered apart.
+    pub kind: str
+    pub number: u8
+    pub source: str
+    pub input: Option<freemix.protocol.WireInputId> = .None
+    /// 0 for the main mix, as in vMix.
+    pub mix: Option<u8> = .None
 }
 
 pub fn VmixCompatState.empty_channels() -> Vec<Option<freemix.protocol.WireInputId>> {
     let out: Vec<Option<freemix.protocol.WireInputId>> = []
     for _ in 0..OVERLAY_CHANNELS {
-        out.push(.None)
-    }
-    out
-}
-
-pub fn VmixCompatState.empty_outputs() -> Vec<Option<freemix.protocol.WireInputId>> {
-    let out: Vec<Option<freemix.protocol.WireInputId>> = []
-    for _ in 0..OUTPUT_CHANNELS {
         out.push(.None)
     }
     out
@@ -185,11 +229,7 @@ pub fn VmixCompatState.new(
         preview,
         overlays: VmixCompatState.empty_channels(),
         previous_overlays: VmixCompatState.empty_channels(),
-        outputs: VmixCompatState.empty_outputs(),
-        recording: false,
-        streaming: false,
-        transition_millis: DEFAULT_TRANSITION_MILLIS,
-        transition_effect: freemix.protocol.TransitionFavoriteEffect.Mix(freemix.protocol.AutoTransitionKind.Fade),
+        presets: VmixPresets.new(),
     }
 }
 
@@ -219,14 +259,6 @@ pub fn VmixCompatState.overlay_index(this: VmixCompatState, channel: u8) -> Opti
     }
 }
 
-pub fn VmixCompatState.output_index(this: VmixCompatState, output: u8) -> Option<u64> {
-    if output >= 1u8 && output.to_u64() <= OUTPUT_CHANNELS {
-        .Some(output.to_u64() - 1)
-    } else {
-        .None
-    }
-}
-
 pub fn VmixCompatState.set_overlay(
     mut this: VmixCompatState,
     channel: u8,
@@ -249,37 +281,6 @@ pub fn VmixCompatState.set_overlay(
         this.previous_overlays[index] = this.overlays[index]
     }
     this.overlays[index] = input
-}
-
-pub fn VmixCompatState.restore_overlay(
-    mut this: VmixCompatState,
-    channel: u8,
-) -> Option<freemix.protocol.WireInputId> fails { VmixStateError } {
-    let index = match this.overlay_index(channel) {
-        .Some(index) => index,
-        .None => fail VmixStateError.InvalidOverlayChannel,
-    }
-    let previous = this.previous_overlays[index]
-    let current = this.overlays[index]
-    this.previous_overlays[index] = current
-    this.overlays[index] = previous
-    previous
-}
-
-pub fn VmixCompatState.set_output(
-    mut this: VmixCompatState,
-    output: u8,
-    input: Option<freemix.protocol.WireInputId>,
-) -> () fails { VmixStateError } {
-    let index = match this.output_index(output) {
-        .Some(index) => index,
-        .None => fail VmixStateError.InvalidOutput,
-    }
-    match input {
-        .Some(id) => if !this.contains_input(id) { fail VmixStateError.InputNotFound },
-        .None => (),
-    }
-    this.outputs[index] = input
 }
 
 pub fn VmixCompatState.tally(this: VmixCompatState) -> str {
@@ -465,46 +466,16 @@ pub fn VmixParseError.text(error: VmixParseError) -> str {
     }
 }
 
-/// The Master or aux bus a vMix audio-bus function targets.
-@derive(Copy, Eq, Show)
-pub enum VmixAudioBus {
-    Master
-    Aux(u8)
-}
-
-/// A recognized function that has no current wire command.
+/// A documented function that FreeMix does not carry out, and why.
 @derive(Eq, Show)
 pub struct VmixUnsupportedReport {
     pub function: str,
     pub reason: str,
 }
 
-/// Semantics valid in vMix that are retained as an adapter intent.
-@derive(Eq, Show)
-pub enum VmixIntent {
-    CutTo { input: freemix.protocol.WireInputId }
-    Fade {
-        input: Option<freemix.protocol.WireInputId>
-        effect: freemix.protocol.TransitionFavoriteEffect
-        duration_millis: u32
-    }
-    SetTransitionDuration { millis: u32 }
-    SetTransitionEffect { effect: freemix.protocol.TransitionFavoriteEffect }
-    ToggleOverlay { channel: u8, input: freemix.protocol.WireInputId }
-    RestoreOverlay { channel: u8 }
-    ToggleRecording
-    ToggleStreaming { stream: Option<u16> }
-    ToggleFadeToBlack
-    AllOverlaysOff
-    SetRecording { enabled: bool }
-    SetStreaming { enabled: bool, stream: Option<u16> }
-    AddNetworkStream { url: str, name: Option<str> }
-}
-
-/// Result of translating one vMix function call.
+/// Result of looking one vMix function call up.
 @derive(Eq, Show)
 pub enum VmixTranslation {
-    Protocol(freemix.protocol.CommandPayload)
-    Compat(VmixIntent)
+    Call(VmixCall)
     Unsupported(VmixUnsupportedReport)
 }

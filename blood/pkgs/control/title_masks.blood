@@ -1,0 +1,35 @@
+namespace freemix.control
+
+// Title masks between the wire and the titles package.
+
+priv fn wire_mask(mask: freemix.titles.ElementMask) -> freemix.protocol.WireDesignMask {
+    let source: freemix.protocol.WireDesignMaskSource = match mask.source {
+        .Element { id } => .Element { id: id.value },
+        .Shape { shape, bounds: b } => match shape {
+            .Rectangle { radius_px } => .Rectangle { x: b.x, y: b.y, width: b.width, height: b.height, radius: radius_px },
+            .Ellipse => .Ellipse { x: b.x, y: b.y, width: b.width, height: b.height },
+            .Path { d, width, height, even_odd } => .Path { x: b.x, y: b.y, width: b.width, height: b.height, d: d.clone(),
+                path_width: width, path_height: height, even_odd },
+        },
+    }
+    freemix.protocol.WireDesignMask { source, invert: mask.invert, feather: mask.feather_px, fixed: mask.fixed }
+}
+
+priv fn title_mask(mask: freemix.protocol.WireDesignMask) -> freemix.titles.ElementMask {
+    let source: freemix.titles.MaskSource = match mask.source {
+        .Element { id } => .Element { id: freemix.titles.ElementId.new(id) },
+        .Rectangle { x, y, width, height, radius } => .Shape { shape: .Rectangle { radius_px: radius }, bounds: freemix.titles.Bounds.new(x, y, width, height) },
+        .Ellipse { x, y, width, height } => .Shape { shape: .Ellipse, bounds: freemix.titles.Bounds.new(x, y, width, height) },
+        .Path { x, y, width, height, d, path_width, path_height, even_odd } => .Shape {
+            shape: .Path { d: d.clone(), width: path_width, height: path_height, even_odd }, bounds: freemix.titles.Bounds.new(x, y, width, height) },
+    }
+    freemix.titles.ElementMask { source, invert: mask.invert, feather_px: mask.feather, fixed: mask.fixed }
+}
+
+priv fn wire_group_mask(mask: Option<freemix.titles.ElementMask>) -> Option<freemix.protocol.WireDesignMask> {
+    if mask is .Some(own) { .Some(wire_mask(own)) } else { .None }
+}
+
+priv fn title_group_mask(mask: Option<freemix.protocol.WireDesignMask>) -> Option<freemix.titles.ElementMask> {
+    if mask is .Some(own) { .Some(title_mask(own)) } else { .None }
+}

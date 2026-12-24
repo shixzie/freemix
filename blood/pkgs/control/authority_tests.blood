@@ -135,7 +135,7 @@ test "authority: handshake submit replay cut events page and resume over real en
                     at_cmd("c1", "k1", freemix.protocol.CommandPayload.SelectPreview { input: at_id(4) }),
                 )?
                 match r1.clone() {
-                    .Accepted { id, revision, scheduled_frame } => {
+                    .Accepted { id, revision, scheduled_frame, .. } => {
                         assert id == "c1" && revision == 1 && scheduled_frame is .None
                     }
                     _ => assert false,

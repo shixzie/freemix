@@ -1,0 +1,132 @@
+namespace freemix.script
+
+priv fn sk_fail(source: str) -> (FailureKind, u32, u32) needs { std.test.Asserts } {
+    match parse(source) {
+        .Ok(_) => { assert false; (.Runtime, 0, 0) },
+        .Err(why) => (why.kind, why.at.line, why.at.column),
+    }
+}
+
+priv fn sk_program(source: str) -> Program needs { std.test.Asserts } {
+    let .Ok(program) = parse(source) else { assert false; return Program { statements: [] } }
+    program
+}
+
+/// One valid use of each call.
+priv fn sk_example(call: Call) -> str {
+    let verb = match call { .Act(verb) => verb, .Read(_) => return "let x = ${call.word()}\n", .Pause => return "wait 1\n" }
+    let arguments = match verb {
+        .Transition => "fade, 1",
+        .PlaylistStart | .PlaylistStop | .Cut => "",
+        .TitleText => "1, 1, \"x\"",
+        .Clock => "\"show\", \"start\"",
+        _ => match verb.arity().0 { 1 => "1", 2 => "1, 1", _ => "1, 1, 1" },
+    }
+    "${verb.word()} ${arguments}\n"
+}
+
+test "script capabilities: every built-in has exactly one, and no other lets it save or run" {
+    let expected: Vec<(Capability, Vec<str>)> = [
+        (.State, ["program", "preview"]), (.Wait, ["wait"]),
+        (.Switch, ["preview", "cut", "transition", "stinger", "ftb", "ftb_off"]),
+        (.Overlays, ["overlay", "overlay_off", "title_on", "title_off"]), (.Scores, ["title_number", "title_add"]),
+        (.Edit, ["title_text"]), (.Audio, ["gain", "mute", "unmute"]),
+        (.Playback, ["playlist_start", "playlist_stop", "play", "pause", "seek", "restart",
+            "page_next", "page_previous", "page_first", "page_last", "page_goto"]),
+        (.Record, ["record_start", "record_stop"]), (.Stream, ["stream_start", "stream_stop"]), (.Clocks, ["clock"]),
+    ]
+    let calls = Call.all()
+    assert expected.len() == Capability.all().len() && calls.len() == Verb.all().len() + 3
+    let seen: u64 = 0
+    for (capability, words) in expected {
+        assert Capability.from_word(capability.word()) == .Some(capability)
+        let found: Vec<str> = []
+        for call in calls { if call.capability() == capability { found.push(call.word()) } }
+        assert found == words
+        seen += words.len()
+    }
+    assert seen == calls.len()
+    for call in calls {
+        let source = sk_example(call)
+        let needed = call.capability()
+        assert sk_program(source).capabilities() == CapabilitySet.of([needed])
+        for declared in Capability.all() {
+            let full = "needs ${declared.word()}\n${source}"
+            if declared == needed {
+                assert sk_program(full).is_declared()
+            } else {
+                assert sk_fail(full).0 == .Undeclared(needed)
+            }
+        }
+        provide { ScriptHost.Memory } {
+            let rest: Vec<Capability> = []
+            for c in Capability.all() { if c != needed { rest.push(c) } }
+            let denied = run(sk_program(source), Limits.default(), CapabilitySet.of(rest))
+            assert denied.failure is .Some(why) && why.kind == .Denied(needed) && ScriptHostControl.actions().is_empty()
+            let allowed = run(sk_program(source), Limits.default(), CapabilitySet.of([needed]))
+            assert allowed.failure.is_none()
+        }
+    }
+}
+
+test "script capabilities: a save names the first uncovered call, in any branch or expression" {
+    let cases: Vec<(str, FailureKind, u32, u32)> = [
+        ("needs switch\ncut 1\n  mute 1\ngain 1, 0\n", .Undeclared(.Audio), 3, 3),
+        ("needs switch\nif false\n  cut\nelse\n  wait 5\nend\n", .Undeclared(.Wait), 5, 3),
+        ("needs switch\nif 1 == program\ncut\nend\n", .Undeclared(.State), 2, 9),
+        ("needs switch, wait\nwait 1 + preview\n", .Undeclared(.State), 2, 10),
+        ("needs audio\nwhile not (program == 1)\nend\n", .Undeclared(.State), 2, 12),
+        ("needs audio\nrepeat preview\nstop\nend\n", .Undeclared(.State), 2, 8),
+        ("needs none\ncut\n", .Undeclared(.Switch), 2, 1),
+        ("needs\n", .Syntax, 1, 1), ("needs switch,\n", .Syntax, 1, 1), ("needs switch audio\n", .Syntax, 1, 14),
+        ("needs files\n", .Syntax, 1, 7), ("needs switch, switch\n", .Syntax, 1, 15), ("needs 4\n", .Syntax, 1, 7),
+        ("needs none, switch\n", .Syntax, 1, 7), ("cut\nneeds switch\n", .Syntax, 2, 1), ("needs switch\nneeds audio\n", .Syntax, 2, 1),
+        ("if true\nneeds switch\nend\n", .Syntax, 2, 1),
+    ]
+    for (source, kind, line, column) in cases { assert sk_fail(source) == (kind, line, column) }
+    // Comments and blank lines may stand above it.
+    let ok = sk_program("# Opening\n\nneeds audio, switch # both\ncut\nmute 1\n")
+    assert ok.capabilities().words() == ["switch", "audio"] && ok.format() == "needs switch, audio\ncut\nmute 1"
+    assert sk_program(ok.format()).format() == ok.format()
+    assert sk_program("needs none\nlet a = 1\n").format() == "needs none\nlet a = 1"
+}
+
+test "script capabilities: a script without a declaration may do what its text calls and no more" {
+    let old = sk_program("if program == 1\ncut 2\nelse\nmute 1\nend\nwait 3\n")
+    assert !old.is_declared() && old.capabilities().words() == ["state", "wait", "switch", "audio"]
+    assert sk_program("let a = 1\n").capabilities() == CapabilitySet.none()
+    // The word stays free as a variable name.
+    assert !sk_program("let needs = 2\ncut needs\n").is_declared()
+}
+
+test "script capabilities: a denied call stops the run at its place before it reads its arguments" {
+    provide { ScriptHost.Memory } {
+        let program = sk_program("cut 1\nif true\n  mute 1 / 0\nend\ncut 2\n")
+        let report = run(program, Limits.default(), CapabilitySet.of([.Switch]))
+        assert report.failure is .Some(why) && why.kind == .Denied(.Audio) && why.at == Span.new(3, 3)
+        assert report.actions == 1 && ScriptHostControl.actions().len() == 1
+        // What the starter may do adds nothing to the declaration.
+        assert program.capabilities().intersect(CapabilitySet.full()) == CapabilitySet.of([.Audio, .Switch])
+    }
+}
+
+test "script capabilities: the declaration costs nothing and a resumed run is checked again" {
+    provide { ScriptHost.Memory } {
+        let plain = sk_program("cut 1\nwait 5\nmute 1\n")
+        let declared = sk_program("needs switch, wait, audio\ncut 1\nwait 5\nmute 1\n")
+        let a = run(plain, Limits.default())
+        let b = run(declared, Limits.default())
+        assert a == b
+        let .Some(waiting) = b.suspension else { assert false; return }
+        assert declared.accepts(waiting.state, Limits.default())
+        ScriptHostControl.reset()
+        let less = resume(declared, waiting.state, Limits.default(), CapabilitySet.of([.Switch, .Wait]))
+        assert less.failure is .Some(why) && why.kind == .Denied(.Audio) && why.at.line == 4
+        assert ScriptHostControl.actions().is_empty()
+        assert resume(declared, waiting.state, Limits.default()).failure.is_none()
+        // Budgets hold as before.
+        let limits = Limits { instructions: 20, ..Limits.default() }
+        let spin = run(sk_program("needs none\nwhile true\nend\n"), limits)
+        assert spin.failure is .Some(why) && why.kind == .Budget(.Instructions) && spin.instructions == 20
+    }
+}

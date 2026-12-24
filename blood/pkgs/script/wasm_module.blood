@@ -1,0 +1,209 @@
+namespace freemix.script
+
+// WebAssembly modules as scripts (RC-011). A module can reach the show only
+// through `freemix_v1`, which has one function for each word of the text
+// language and `log`. Its import section is therefore the list of what it may
+// do. The project keeps that list as the script's source, in the text
+// language, with the digest of the module on the first line:
+//
+//     # freemix-wasm 1 sha256=<64 digits> bytes=<size>
+//     needs switch, wait
+//     stop
+//     wait 1
+//     cut
+//
+// So everything that reads what a script may do, from the author's ceiling to
+// the rights of whoever runs it, reads a module the same way. The text itself
+// does nothing. A run compares it with the module again, so a project file
+// cannot understate what its module imports.
+
+pub const WASM_SCRIPT_NAMESPACE: str = "freemix_v1"
+/// Small enough to check and compile within one show frame.
+pub const MAX_WASM_SCRIPT_BYTES: u64 = 256 * 1024
+/// 1 MiB for each run.
+pub const MAX_WASM_SCRIPT_PAGES: u64 = 16
+
+priv const WASM_MANIFEST_HEAD: str = "# freemix-wasm 1 sha256="
+
+/// What a function of `freemix_v1` takes, in order.
+@derive(Copy, Eq, Show)
+pub enum WasmArg {
+    /// Two i32: the address and length of a UTF-8 name. With length 0 the
+    /// first one is the input's number instead.
+    Input
+    /// The same. Both 0 leave it out.
+    MaybeInput
+    /// One i64.
+    Number
+    /// Two i32: address and length of UTF-8 text.
+    Text
+    /// Text that is the word of a transition effect.
+    Effect
+}
+
+@derive(Copy, Eq, Show)
+pub enum WasmCall {
+    Script(Call)
+    Log
+}
+
+pub fn WasmCall.all() -> Vec<WasmCall> {
+    let out: Vec<WasmCall> = [WasmCall.Log]
+    for call in Call.all() { out.push(WasmCall.Script(call)) }
+    out
+}
+
+/// The name a module imports. `preview` and `pause` are verbs, so the reads
+/// and the wait have names of their own.
+pub fn WasmCall.name(call: WasmCall) -> str {
+    match call {
+        .Log => "log",
+        .Script(.Act(verb)) => verb.word(),
+        .Script(.Read(.Program)) => "program_input",
+        .Script(.Read(.Preview)) => "preview_input",
+        .Script(.Pause) => "wait",
+    }
+}
+
+/// What it takes, in order.
+pub fn WasmCall.args(call: WasmCall) -> Vec<WasmArg> {
+    match call {
+        .Log => [.Text],
+        .Script(.Read(_)) => [],
+        .Script(.Pause) => [.Number],
+        .Script(.Act(verb)) => match verb {
+            .PlaylistStart | .PlaylistStop => [],
+            .Cut => [.MaybeInput],
+            .Transition => [.Effect, .Number, .MaybeInput],
+            .Stinger => [.Number, .Number, .MaybeInput],
+            .Overlay => [.Number, .Input],
+            .TitleOn | .Gain | .Seek | .PageGoto => [.Input, .Number],
+            .TitleText => [.Input, .Number, .Text],
+            .TitleNumber | .TitleAdd => [.Input, .Number, .Number],
+            .Clock => [.Text, .Text, .Number],
+            .OverlayOff | .Ftb | .FtbOff | .RecordStart | .RecordStop | .StreamStart | .StreamStop => [.Number],
+            .Preview | .TitleOff | .Mute | .Unmute | .Play | .Pause | .Restart | .PageNext | .PagePrevious
+            | .PageFirst | .PageLast => [.Input],
+        },
+    }
+}
+
+/// Its type as an import.
+pub fn WasmCall.type_of(call: WasmCall) -> freemix.wasm.WasmFuncType {
+    let params: Vec<u8> = []
+    for arg in call.args() {
+        if arg is .Number { params.push(freemix.wasm.WASM_I64) } else {
+            params.push(freemix.wasm.WASM_I32)
+            params.push(freemix.wasm.WASM_I32)
+        }
+    }
+    let results: Vec<u8> = if call is .Script(.Read(_)) { [freemix.wasm.WASM_I32] } else { [] }
+    freemix.wasm.WasmFuncType { params, results }
+}
+
+priv fn wasm_script_imports() -> freemix.wasm.WasmImports {
+    let funcs: Vec<freemix.wasm.WasmHostFunc> = []
+    for call in WasmCall.all() {
+        funcs.push(freemix.wasm.WasmHostFunc { module: WASM_SCRIPT_NAMESPACE, name: call.name(), ty: call.type_of() })
+    }
+    freemix.wasm.WasmImports { funcs }
+}
+
+/// Which module a script's source stands for. `None` for a script in text.
+@derive(Eq, Show)
+pub struct WasmReference { pub sha256: str, pub bytes: u64 }
+
+pub fn wasm_reference(source: str) -> Option<WasmReference> {
+    if !source.starts_with(WASM_MANIFEST_HEAD) { return .None }
+    let line = source.split("\n")[0]
+    let rest = line[WASM_MANIFEST_HEAD.len()..line.len()].clone()
+    let words = rest.split(" bytes=")
+    if words.len() != 2 || words[0].len() != 64 { return .None }
+    for i in 0..64u64 {
+        let b = words[0].byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return .None }
+    }
+    let bytes = std.num.parse_u64(words[1]) ?? 0
+    .Some(WasmReference { sha256: words[0].clone(), bytes })
+}
+
+/// A checked and compiled module.
+@derive(Eq, Show)
+pub struct WasmScript {
+    pub sha256: str
+    pub bytes: u64
+    /// The only source a script with this module may have.
+    pub manifest: str
+    priv program: freemix.wasm.WasmProgram
+    /// What import `i` is.
+    priv calls: Vec<WasmCall>
+    priv entry: u32
+}
+
+/// Refuses anything but a module that exports `run`, takes nothing except
+/// functions of `freemix_v1` and fits every cap. The answer names the reason.
+pub fn load_wasm_script(bytes: Vec<u8>) -> Result<WasmScript, str> {
+    let limits = freemix.wasm.WasmLimits {
+        module_bytes: MAX_WASM_SCRIPT_BYTES, pages: MAX_WASM_SCRIPT_PAGES, frames: 4_096, slots: 65_536, table: 16_384,
+        instructions: 262_144, functions: 8_192,
+    }
+    let program = match (try freemix.wasm.wasm_load(bytes, limits)) {
+        .Ok(loaded) => loaded.clone(),
+        .Err(why) => return .Err(why.describe()),
+    }
+    let calls: Vec<WasmCall> = []
+    for wanted in program.imports {
+        let found: Option<WasmCall> = .None
+        if wanted.module == WASM_SCRIPT_NAMESPACE && wanted.kind is .Func(ty) {
+            for call in WasmCall.all() {
+                if call.name() == wanted.name && call.type_of() == program.types[ty.to_u64()] { found = .Some(call) }
+            }
+        }
+        let .Some(call) = found else {
+            return .Err("${WASM_SCRIPT_NAMESPACE} does not provide the import ${wasm_word(wanted.module)}.${wasm_word(wanted.name)} as the module declares it")
+        }
+        calls.push(call)
+    }
+    let .Some(entry) = program.export_func("run") else { return .Err("the module exports no function run") }
+    if program.func_type(entry) != .Some(freemix.wasm.WasmFuncType { params: [], results: [] }) {
+        return .Err("the exported function run must take and return nothing")
+    }
+    let raw: [u8] = bytes
+    let sha256 = std.enc.hex_32(std.crypto.sha256(raw))
+    .Ok(WasmScript { manifest: wasm_manifest(sha256, bytes.len(), calls), sha256, bytes: bytes.len(), program, calls, entry })
+}
+
+/// A name from a module, made safe to show.
+priv fn wasm_word(name: str) -> str {
+    let out = ""
+    for i in 0..std.num.min(name.len(), 48u64) {
+        let b = name.byte(i)
+        if b > 0x20 && b < 0x7f { out.push_scalar(b.to_u32()) } else { out.push("?") }
+    }
+    out
+}
+
+/// The calls in the order of the language, whatever order the module has.
+priv fn wasm_manifest(sha256: str, bytes: u64, calls: Vec<WasmCall>) -> str {
+    let needed: Vec<Capability> = []
+    let lines = ""
+    for call in Call.all() {
+        if !(calls.any { c => c == WasmCall.Script(call) }) { continue }
+        needed.push(call.capability())
+        lines.push(match call {
+            .Read(.Program) => "let a = program\n",
+            .Read(.Preview) => "let b = preview\n",
+            .Pause => "wait 1\n",
+            .Act(verb) => {
+                let text = verb.word()
+                if verb is .Transition { text.push(" fade") }
+                for i in 0..verb.arity().0 { text.push(if i == 0 && !(verb is .Transition) { " 1" } else { ", 1" }) }
+                "${text}\n"
+            },
+        })
+    }
+    let words = CapabilitySet.of(needed).words()
+    let needs = if words.is_empty() { "none" } else { "" }
+    for i in 0..words.len() { needs.push(if i == 0 { words[i] } else { ", ${words[i]}" }) }
+    "${WASM_MANIFEST_HEAD}${sha256} bytes=${bytes}\nneeds ${needs}\nstop\n${lines}"
+}

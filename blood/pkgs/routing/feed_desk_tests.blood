@@ -68,3 +68,16 @@ test "feed desk: the text says what holds a mapping and how to resume it" {
     assert feed_board_next(sources) is .None
     assert feed_board_text(fb_message(.Refused { fault: .Denied })).starts_with("Refused: ")
 }
+
+test "data live: the console previews a row and shows why a source alarms" {
+    assert parse_feed_board(["feed", "preview", "lower"])? == .Preview { mapping: "lower", row: .None }
+    assert parse_feed_board(["feed", "preview", "lower", "12"])? == .Preview { mapping: "lower", row: .Some(12) }
+    for bad in ["feed preview", "feed preview a.b", "feed preview lower -1", "feed preview lower 10000"] { assert (try parse_feed_board(std.text.split(bad, " "))).is_err() }
+    let value = freemix.protocol.FeedDeskValue { field: 1, name: "Home", status: "mapped", value: .Some("A\nb \"c\""), shown: .Some("Reds") }
+    let p = freemix.protocol.FeedDeskPreview { mapping: "lower", asked: .None, ready: true, row: .Some(2), rows: 3, stale: true, writes: false, fields: [value], more_fields: 1 }
+    assert feed_preview_text(p) == "preview lower row=2 rows=3 stale WITHHELD\n    field 1 \"Home\" mapped \"A b  c \" now \"Reds\"\n    and 1 more fields\n"
+    let d = freemix.protocol.FeedDeskSourceDetail { fault: .Some("login_refused"), revision: 1, rows: 2, columns: 3, age_ms: .Some(9), reads: 1, failures: 1,
+        refused_pushes: 0, reading: false, next_read_ms: .Some(5), failed_ms: .Some(7), alarm: .Some(true) }
+    let text = feed_source_text(freemix.protocol.FeedDeskSource { id: "db", kind: "postgres", status: "stale", detail: .Some(d) })
+    assert text.contains("fault=login_refused") && text.contains("last_failure=7ms") && text.contains("ALARM=stale_on_title") && text.contains("next=5ms")
+}

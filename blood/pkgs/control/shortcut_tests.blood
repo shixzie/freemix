@@ -190,7 +190,9 @@ test "shortcut control: a script shortcut needs the rights of every verb in any 
         let editor = pc_caller(.Graphics)
         let operator = pc_caller(.Operator)
         let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
-        let _ = pc_accepted_revision(control_submit_at(mut core, editor, sc_script("s1", "cut\n"), 1)?)
+        // An editor may not switch, so may not save a script that does.
+        assert sc_issue(control_submit_at(mut core, editor, sc_script("over", "cut\n"), 1)?) == "forbidden:source:capability_not_permitted"
+        assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Admin), sc_script("s1", "cut\n"), 1)?) == 1
         let direct = sc_spec("Direct", "F6", [])
         direct.action = .Script { script: 1 }
         let _ = pc_accepted_revision(control_submit_at(mut core, editor, sc_cmd("d", .Create { shortcut: 1, spec: direct }), 1)?)
@@ -200,7 +202,7 @@ test "shortcut control: a script shortcut needs the rights of every verb in any 
         assert control_submit_at(mut core, operator, sc_fire("plain", 1), 2)? is .Accepted { .. }
         assert !core.snapshot().shortcuts[0].needs_edit
         // A running script cannot be edited.
-        assert sc_issue(control_submit_at(mut core, editor, sc_script("busy", "cut\n"), 2)?) == "conflict:script:script_running"
+        assert sc_issue(control_submit_at(mut core, pc_caller(.Admin), sc_script("busy", "cut\n"), 2)?) == "conflict:script:script_running"
         assert control_submit_at(mut core, operator, pc_cmd("stop", "stop", .StopScript { runs: [] }), 2)? is .Accepted { .. }
 
         // The privileged verb sits in a branch that would not run.

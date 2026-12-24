@@ -42,6 +42,8 @@ priv enum TplJob {
     Open { title: u64 }
     /// `epoch` is that of the frame the command was made on.
     Send { epoch: u64, order: TplOrder }
+    /// Reads a file of this computer. The connection has no part in it.
+    Svg { path: str, width: u32, height: u32 }
 }
 
 /// From the worker to the page. The answers belong to `epoch`.
@@ -49,6 +51,7 @@ priv struct TplFrame {
     epoch: u64 = 0
     data: TplData = TplData {}
     answers: Vec<TplAnswer> = []
+    svg: Option<TplSvgRead> = .None
 }
 
 priv struct TplSent { id: str, token: u64, until_ms: u64 }
@@ -90,6 +93,8 @@ priv struct TplSession {
     held_until: u64 = 0
     sent: Option<TplSent> = .None
     answers: Vec<TplAnswer> = []
+    // A drawing that the page has not been given yet.
+    svg: Option<TplSvgRead> = .None
     problem: str = ""
     refusal: str = ""
     changed: bool = true
@@ -592,6 +597,8 @@ priv fn template_board_session_job(mut s: TplSession, job: TplJob, now_ms: u64) 
                 s.held_until = now_ms.saturating_add(TPS_HOLD_MS)
             }
         }
+        // The worker's own business.
+        .Svg { .. } => {}
     }
     s.changed = true
 }
@@ -602,13 +609,13 @@ priv fn template_board_session_frame(s: TplSession) -> TplFrame {
         problem: s.problem.clone(), refusal: s.refusal.clone() }
     if online && !s.role.allows_edit() { data.refusal = TPL_ROLE.clone() }
     for row in s.titles.rows { data.titles.push(TplChoice { title: row.owner, name: row.name.clone() }) }
-    TplFrame { epoch: s.epoch, data, answers: s.answers.clone() }
+    TplFrame { epoch: s.epoch, data, answers: s.answers.clone(), svg: s.svg.clone() }
 }
 
 /// Owns the session until `jobs` is closed. Run it beside `outputs_worker`.
 /// Nothing that still waits when the window closes is sent.
 priv fn template_board_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<TplJob>, frames: std.sync.Channel<TplFrame>)
-    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, TemplateWire } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, TemplateWire } {
     provide { freemix.client.ClientTransport.Tcp } {
         let s = new_template_board_session(nonce)
         defer s.close()
@@ -617,6 +624,10 @@ priv fn template_board_worker(target: DeckTarget, nonce: str, jobs: std.sync.Cha
             let now = std.sys.Clock.now() / 1_000_000
             for _ in 0..KS_JOBS {
                 match jobs.try_recv() {
+                    .Ok(.Svg { path, width, height }) => {
+                        s.svg = .Some(tpl_svg_open(path, width, height))
+                        s.changed = true
+                    }
                     .Ok(job) => template_board_session_job(mut s, job, now),
                     .Err(.Closed) => return,
                     .Err(.Empty) => break,
@@ -627,6 +638,7 @@ priv fn template_board_worker(target: DeckTarget, nonce: str, jobs: std.sync.Cha
             if s.changed && frames.try_send(template_board_session_frame(s)) is .Ok(_) {
                 s.changed = false
                 s.answers = []
+                s.svg = .None
             }
             let rest: i64 = if s.phase == .Idle { 40 } else { 4 }
             std.tasks.sleep(std.time.millis(rest)) catch { _ => return }
@@ -660,12 +672,14 @@ priv fn template_board_port_take(mut port: TemplateBoardPort, frame: TplFrame) {
     }
     for answer in frame.answers { tpl_answer(mut port.state, answer) }
     port.data = frame.data.clone()
+    if frame.svg is .Some(read) { tpl_svg_take(mut port.state, read) }
 }
 
 priv fn template_board_port_job(port: TemplateBoardPort, request: TplRequest) -> TplJob {
     match request {
         .Open { title } => .Open { title }
         .Send(order) => .Send { epoch: port.epoch, order: order.clone() }
+        .Svg { path, width, height } => .Svg { path: path.clone(), width, height }
     }
 }
 
@@ -674,6 +688,7 @@ priv fn template_board_port_unsent(mut port: TemplateBoardPort, job: TplJob) {
     match job {
         .Show { .. } => {}
         .Open { .. } => { port.state.asked = false }
+        .Svg { path, .. } => if port.state.svg == .Reading { port.state.svg = .Ready { path: path.clone() } }
         .Send { order, .. } => tpl_answer(mut port.state, .Refused { token: order.token,
             why: "The session is busy. Nothing was sent; try again. / La sesión está ocupada. No se envió nada; repite." })
     }

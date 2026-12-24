@@ -5,7 +5,7 @@ namespace freemix.live_video
 // Neither reading, nor the iteration order of the banks, changes the delay.
 priv struct HeldMix {
     number: u8
-    picture: Result<freemix.types.RawVideo, VideoError>
+    picture: Result<HeldImage, VideoError>
     tally: Vec<freemix.switcher.MixSource>
 }
 
@@ -27,7 +27,7 @@ priv fn previous_picture(bank: MixPictures, c: Canvas, number: u8) -> freemix.ty
     for held in prior_frame(bank, c.frame) {
         if held.number != number { continue }
         match held.picture {
-            .Ok(picture) => return scaled(c, picture)?,
+            .Ok(picture) => return held_codes(c, picture)?,
             .Err(error) => fail error.clone(),
         }
     }
@@ -37,19 +37,23 @@ priv fn previous_picture(bank: MixPictures, c: Canvas, number: u8) -> freemix.ty
 
 priv fn remember_mix(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
-    sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState,
-) -> (freemix.types.RawVideo, Vec<freemix.switcher.MixSource>) needs { Raster } fails { VideoError } {
+    sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState, deep: bool,
+) -> (HeldImage, Vec<freemix.switcher.MixSource>) needs { Raster } fails { VideoError } {
     let d = project.settings.video.dims
     let c = begin(mut cache, show, project, d.width, d.height)?
-    let base = switched(mut cache, c, show, project, sources, mix, 0)?
-    let frame = keyed(mut cache, c, show, project, sources, mix, .None, move base, 0)?
-    // The final consumer applies the project grade exactly once.
-    fade(mut frame, mix.fade_to_black.position)?
-    stamp(c, mut frame)
+    let image = if capture_held(mut cache, show, project, sources, .Mix(mix.number), deep)? is .Some(drawn) { move drawn } else {
+        c = begin(mut cache, show, project, d.width, d.height)?
+        let base = switched(mut cache, c, show, project, sources, mix, 0)?
+        let frame = keyed(mut cache, c, show, project, sources, mix, .None, move base, 0)?
+        // The final consumer applies the project grade exactly once.
+        fade(mut frame, mix.fade_to_black.position)?
+        stamp(c, mut frame)
+        HeldImage.Codes(move frame)
+    }
     let tally: Vec<freemix.switcher.MixSource> = []
     mark_program(show, mix, mut tally)
     complete_tally(cache.mixes, c, show, mut tally)
-    (move frame, move tally)
+    (move image, move tally)
 }
 
 priv fn keep_mixes(
@@ -77,8 +81,9 @@ priv fn keep_mixes(
     // Retain at most 128 MiB per generation (all sixteen 1080p pictures),
     // less whatever the Program and Preview feeds hold.
     // Give active upstream banks priority over speculative reads for cuts.
-    let bytes = d.width.saturating_mul(d.height).saturating_mul(4)
+    let bytes = d.width.saturating_mul(d.height).saturating_mul(CODE_PIXEL_BYTES)
     let left = HELD_PICTURE_LIMIT.saturating_sub(bus_bytes(cache.mixes.buses))
+    let waiting = std.num.min(show.switcher.mixes.len(), freemix.switcher.MIX_BANK_CAPACITY)
     for needed in [true, false] {
         for mix in show.switcher.mixes {
             if cache.mixes.current.len() >= freemix.switcher.MIX_BANK_CAPACITY { break }
@@ -87,12 +92,14 @@ priv fn keep_mixes(
                 if paths.connected(other.number, mix.number) { used = true; break }
             }
             if used != needed { continue }
+            let deep = light_fits(cache, bytes, waiting, left)
+            waiting = waiting.saturating_sub(1)
             let held = if bytes > left || paths.connected(mix.number, mix.number) {
                 HeldMix { number: mix.number, picture: .Err(.GraphLimit), tally: [] }
             } else {
-                match (try remember_mix(mut cache, show, project, sources, mix)) {
+                match (try remember_mix(mut cache, show, project, sources, mix, deep)) {
                     .Ok((frame, tally)) => {
-                        left -= bytes
+                        left = left.saturating_sub(held_bytes(frame))
                         HeldMix { number: mix.number, picture: .Ok(move frame), tally: move tally }
                     }
                     .Err(error) => HeldMix { number: mix.number, picture: .Err(move error), tally: [] }

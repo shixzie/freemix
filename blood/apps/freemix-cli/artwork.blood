@@ -1,24 +1,30 @@
 namespace freemix_cli_main
 
 // One entrance to the commands that turn artwork files into title inputs:
-// `psd-import`, `archived-import` and `archived-report`. Each command keeps
+// `psd-import`, `svg-import`, `archived-import` and `archived-report`. Each command keeps
 // its own parser and runner; this file only chooses between them.
 
 @derive(Eq, Show)
 pub enum ArtworkCli {
     Psd { call: PsdCli }
+    Svg { call: SvgCli }
     /// Both archived commands: the call itself says whether it imports.
     Archived { call: ArchivedCli }
     /// `COMMAND --help`. Reads and changes nothing.
     Help { psd: bool }
+    SvgHelp
 }
 
-pub fn is_artwork(word: str) -> bool { word is "psd-import" | "archived-import" | "archived-report" }
+pub fn is_artwork(word: str) -> bool { word is "psd-import" | "svg-import" | "archived-import" | "archived-report" }
 
 /// `args` follow argv[0], so `args[0]` is the command word.
 pub fn artwork_args(args: [str]) -> ArtworkCli fails { CliUsageError } {
     if args.is_empty() || !is_artwork(args[0]) {
-        fail remote_usage("artwork commands are psd-import, archived-import and archived-report")
+        fail remote_usage("artwork commands are psd-import, svg-import, archived-import and archived-report")
+    }
+    if args[0] == SVG_CLI_WORD {
+        if args.len() == 2 && (args[1] is "--help" | "-h") { return .SvgHelp }
+        return .Svg { call: parse_svg_cli(args)? }
     }
     let psd = args[0] == PSD_CLI_WORD
     if args.len() == 2 && (args[1] is "--help" | "-h") { return .Help { psd } }
@@ -28,6 +34,7 @@ pub fn artwork_args(args: [str]) -> ArtworkCli fails { CliUsageError } {
 
 pub fn artwork_help() -> str {
     let out: str = psd_cli_help()
+    out.push(svg_cli_help())
     out.push(archived_cli_help())
     out
 }
@@ -35,6 +42,8 @@ pub fn artwork_help() -> str {
 pub fn run_artwork(call: ArtworkCli) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
     match call {
         .Psd { call: psd } => run_psd_cli(psd)?
+        .Svg { call: svg } => run_svg_cli(svg)?
+        .SvgHelp => CliOutcome.success(svg_cli_help())
         .Archived { call: archived } => run_archived_cli(archived)?
         .Help { psd } => CliOutcome.success(if psd { psd_cli_help() } else { archived_cli_help() })
     }

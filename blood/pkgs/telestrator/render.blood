@@ -492,7 +492,7 @@ pub fn render_stroke(mut layer: RenderLayer, stroke: Stroke) -> () {
     let lx = norm_to_pixel(last.x, w).to_i64()
     let ly = norm_to_pixel(last.y, h).to_i64()
     match kind {
-        .Freehand | .Eraser => {
+        .Freehand | .Eraser | .Highlighter => {
             if points.len() == 1 {
                 layer.stamp_disc(fx * 1000, fy * 1000, radius, color, alpha, blend)
             } else {

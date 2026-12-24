@@ -25,7 +25,7 @@ priv fn approve_publishers(launch: RtmpPublishLaunch, relay: Option<RelayLaunch>
 
 /// RTMP gets its own socket table. It needs no OMT inputs, names or discovery
 /// grants. Until the project confirms the approved sources no socket opens.
-priv fn serve_authority(options: DaemonRuntimeOptions, delivery: Delivery, relay: Option<RelayLaunch>) -> u8 needs {
+priv fn serve_authority(options: DaemonRuntimeOptions, delivery: Delivery, relay: Option<RelayLaunch>) -> u8 needs { SurfaceBook,
     freemix.live_source.KitFeeds, MidiSystem, SocialDesk, TlsRotation, WorkerWatch,
     OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds, freemix.capture_node.RelayGate, freemix.capture_node.RelayLink,
@@ -36,23 +36,23 @@ priv fn serve_authority(options: DaemonRuntimeOptions, delivery: Delivery, relay
 } {
     let own = listener_ports(options, delivery)
     if relay is .Some(link) { own.push(link.listen.port) }
-    let .Some(path) = options.publishers.file else {
-        provide { RtmpInlets.Off, RtmpTape.Off } {
-            return serve_approved(options, delivery, relay, RtmpPublishLaunch {}, own)
+    let on = options.publishers.file.is_some()
+    let launch = RtmpPublishLaunch {}
+    let ids: Vec<u64> = []
+    if options.publishers.file is .Some(path) {
+        launch = load_rtmp_publish(path, options.bundle, options.keys, own.view_of()) catch {
+            fault => {
+                std.sys.Stdio.eprintln("freemixd: ${fault.message()}")
+                return 1
+            }
         }
-    }
-    let launch = load_rtmp_publish(path, options.bundle, options.keys, own.view_of()) catch {
-        fault => {
-            std.sys.Stdio.eprintln("freemixd: ${fault.message()}")
+        if (try approve_publishers(launch, relay, options.publishers, mut own)) is .Err(error) {
+            std.sys.Stdio.eprintln("freemixd: ${error.message}")
             return 1
         }
+        ids = options.publishers.records.map { g => g.input }
     }
-    if (try approve_publishers(launch, relay, options.publishers, mut own)) is .Err(error) {
-        std.sys.Stdio.eprintln("freemixd: ${error.message}")
-        return 1
-    }
-    let ids = options.publishers.records.map { g => g.input }
-    provide { OmtNames, freemix.network.OmtLink.Tcp, RtmpTape.Live(ids) } {
-        provide { RtmpInlets.Live } { serve_approved(options, delivery, relay, launch, own) }
-    }
+    provide { OmtNames, freemix.network.OmtLink.Tcp, RtmpTape.Live(ids) } { provide { RtmpTapeWhen(on) } {
+        provide { RtmpInlets.Live } { provide { RtmpInletsWhen(on) } { serve_approved(options, delivery, relay, launch, own) } }
+    } }
 }

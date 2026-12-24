@@ -23,5 +23,6 @@ priv fn playlist_list(snapshot: freemix.protocol.SnapshotMessage, p: freemix.pro
     let out = "revision=${snapshot.revision} frame=${snapshot.frame} rate=${snapshot.frame_rate.num}/${snapshot.frame_rate.den}\n"
     out.push("Main program=input:${snapshot.desired_program.value} preview=input:${snapshot.desired_preview.value}\n")
     out.push(freemix.routing.playlist_text(p, snapshot.frame))
+    out.push(freemix.routing.playlist_times_text(p, snapshot.frame, snapshot.frame_rate))
     out
 }

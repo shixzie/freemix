@@ -215,6 +215,8 @@ priv struct GuestPictures {
     /// Inputs a guest's picture was taken out of since `revoke_guest_holds`.
     /// A frozen or paused picture of one may still show that guest.
     revoked: Vec<u64> = []
+    /// The lobby's rows as of the last `guest_pictures_out`, for OMT.
+    views: Vec<freemix.guest.LobbyMedia> = []
 }
 
 priv fn new_guest_pictures() -> GuestPictures { GuestPictures { rasters: freemix.live_video.Cache.new() } }
@@ -368,6 +370,7 @@ priv fn guest_pictures_out(mut g: GuestPictures, mut cache: freemix.live_video.C
     project: freemix.model.Project, frames: [freemix.render.SourceFrame], now_ms: u64)
     needs { freemix.guest.MediaLinks, GuestPictureQueue } {
     let lines = freemix.guest.MediaLinks.lines()
+    g.views = lines.clone()
     let .Some(i) = next_guest_screen(mut g, lines, now_ms) else { return }
     g.screens[i].due_ms = now_ms + GUEST_SCREEN_MS
     let .Some(bus) = guest_bus(g.screens[i].source) else { return }
@@ -393,5 +396,6 @@ priv fn close_guest_pictures(mut g: GuestPictures, mut frames: Vec<freemix.rende
     for place in g.places { clear_picture(mut frames, place.input) }
     g.places.clear()
     g.photos.clear()
+    g.views.clear()
     freemix.guest.MediaLinks.shut()
 }

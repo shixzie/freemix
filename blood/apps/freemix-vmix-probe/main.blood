@@ -1,0 +1,89 @@
+namespace freemix_vmix_probe
+
+// Serves the vMix listeners of the daemon on 127.0.0.1 with a demo show, so
+// that independent vMix clients can be pointed at them. It is no product.
+
+priv const USAGE: str = "usage: freemix-vmix-probe --tcp-port PORT --http-port PORT"
+/// As often as the daemon serves its sockets.
+priv const POLL_MS: i64 = 5
+priv const FRAME_MS: u64 = 33
+/// It is meant to be killed. One left behind ends by itself.
+priv const MAX_RUN_MS: u64 = 1_800_000
+
+priv fn vp_caller(id: u64, role: freemix.protocol.Role) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: id, session_id: id, role }
+}
+
+/// Only this machine reaches the probe, and it holds nothing but a demo.
+priv fn vp_tokens() -> Vec<freemix.api.TokenBinding> {
+    [
+        freemix.api.TokenBinding { token: "probe-viewer", caller: vp_caller(1, .Viewer) },
+        freemix.api.TokenBinding { token: "probe-graphics", caller: vp_caller(2, .Graphics) },
+        freemix.api.TokenBinding { token: "probe-operator", caller: vp_caller(3, .Operator) },
+    ].to_vec()
+}
+
+priv fn vp_config(tcp: u16, web: u16) -> freemix.session_io.Config {
+    freemix.session_io.Config {
+        ports: freemix.session_io.Ports { vmix_tcp: .Some(tcp), vmix_http: .Some(web) }, trusted_vmix: .Some(vp_caller(4, .Operator)),
+    }
+}
+
+priv fn vp_serve() -> u8
+    needs { freemix.session_io.SessionIo, freemix.ingress.Authority, Desk, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net } {
+    if (try vp_prepare()).is_err() {
+        std.sys.Stdio.eprintln("freemix-vmix-probe: the demo show could not be prepared")
+        return 1
+    }
+    let ports = freemix.session_io.SessionIo.open() catch { why => {
+        std.sys.Stdio.eprintln("freemix-vmix-probe: cannot listen: ${why}")
+        return 1
+    } }
+    defer freemix.session_io.SessionIo.close()
+    let hello = "{\"tcp\":${ports.vmix_tcp ?? 0},\"http\":${ports.vmix_http ?? 0},\"pid\":${std.sys.Process.pid()}}\n"
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(hello))
+    let start = std.sys.Clock.now() / 1_000_000
+    let frame: u64 = 0
+    let now: u64 = 0
+    while now < MAX_RUN_MS {
+        now = std.sys.Clock.now() / 1_000_000 - start
+        while frame < now / FRAME_MS {
+            frame += 1
+            Desk.frame(frame, now)
+        }
+        let _ = freemix.session_io.SessionIo.poll_once(now)
+        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let tcp: Option<u16> = .None
+    let web: Option<u16> = .None
+    for i in 0..args.len() {
+        if i + 1 == args.len() { break }
+        let port = std.num.parse_u64(args[i + 1]) ?? 65_536
+        if port > 65_535 { continue }
+        if args[i] == "--tcp-port" { tcp = .Some(port.to_u16()) }
+        if args[i] == "--http-port" { web = .Some(port.to_u16()) }
+    }
+    if tcp is .None || web is .None {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let core = vp_core() catch { _ => {
+        std.sys.Stdio.eprintln("freemix-vmix-probe: the demo show does not load")
+        return 1
+    } }
+    provide { std.os.Libc } {
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, freemix.api.TokenAuthenticator.Memory(vp_tokens()),
+            NotedGear, freemix.ingress.Editors.Unavailable, freemix.server.ProductionHost.Unavailable } {
+            provide { ProbeShow(core), GearReplay, GearIso, GearPtz, freemix.session_io.BearerRoles } {
+                provide { ProbeEditors, ProbeProduction, freemix.server.SessionServer.Memory } {
+                    provide { freemix.session_io.SessionIo.Live(vp_config(tcp ?? 0, web ?? 0)) } { vp_serve() }
+                }
+            }
+        }
+    }
+}

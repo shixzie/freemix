@@ -66,6 +66,10 @@ pub enum FailureKind {
     Runtime,
     Budget(Budget),
     Refused,
+    /// The source calls something its `needs` line leaves out.
+    Undeclared(Capability),
+    /// The run reached a call that it may not make.
+    Denied(Capability),
 }
 
 /// A failed parse or run: what, where, and an English explanation.
@@ -86,6 +90,8 @@ pub fn ScriptFailure.describe(failure: ScriptFailure) -> str {
         .Runtime => "runtime error",
         .Budget(_) => "budget exceeded",
         .Refused => "action refused",
+        .Undeclared(_) => "undeclared capability",
+        .Denied(_) => "not allowed",
     }
     "line ${failure.at.line}:${failure.at.column}: ${kind}: ${failure.message}"
 }

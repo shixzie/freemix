@@ -11,7 +11,7 @@ namespace freemixd_main
 /// Whether this slot's tracks are needed now. A failed take stays ended until
 /// the operator stops it; `output_tick` clears the latch when a new one starts.
 priv fn takes_tracks(d: Destination, show: freemix.engine.ShowState) -> bool {
-    wants_output(d, show) && !(d.latched && d.status.desired)
+    wants_output(d, show) && (!(d.latched && d.status.desired) || retry_due(d, show))
 }
 
 /// Gives the mixer the roster and routes that the coming render needs, so that

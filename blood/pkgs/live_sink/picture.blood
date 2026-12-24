@@ -139,6 +139,7 @@ priv const PICTURE_COLOR: str = "setparams=range=tv:color_primaries=bt709:color_
 /// full-resolution colour; its filter widens with the reduction, so fine
 /// detail is averaged instead of skipped. Bars are added last, sharp and black.
 priv fn picture_filter(spec: SinkSpec) -> str {
+    if spec.deep is .Some(deep) { return deep_filter(spec, deep) }
     if !resized(spec) { return "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,${PICTURE_COLOR}" }
     let (w, h) = spec.encoded_size()
     let at = spec.placement()
@@ -166,10 +167,10 @@ priv fn add_encoder(mut args: Vec<str>, spec: SinkSpec) {
         .VideoToolbox | .HevcVideoToolbox => add(mut args, ["-realtime", "1"])
     }
     if spec.encoder.codec() == .H264 {
-        add(mut args, ["-profile:v", "high"])
+        add(mut args, ["-profile:v", if spec.deep.is_some() { "high10" } else { "high" }])
         return
     }
-    add(mut args, ["-profile:v", "main"])
+    add(mut args, ["-profile:v", if spec.deep.is_some() { "main10" } else { "main" }])
     // Apple's players need this name for HEVC in MP4. Matroska has its own.
     if spec.target is .File { container: .Mp4, .. } | .Segments { container: .Mp4, .. } { add(mut args, ["-tag:v", "hvc1"]) }
 }

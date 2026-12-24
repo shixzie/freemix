@@ -6,6 +6,7 @@ priv struct MovieBinding {
     uri: str = ""
     root: str = ""
     original: Option<std.sys.Stat> = .None
+    birth: Option<freemix.live_source.FileBirth> = .None
 }
 
 /// A preload may happen much later than the ordinary reader's first open.
@@ -32,6 +33,7 @@ priv fn movie_spec(
     let clip = clip_range(binding.path, rate, settings.trim_in, settings.trim_out)?
     if binding.original.is_some() {
         clip.original = binding.original
+        clip.birth = binding.birth
         clip.asset_parents = asset_depth(binding.uri)
     }
     let growth: Option<freemix.live_source.Growth> = .None

@@ -1,0 +1,56 @@
+namespace freemix.control
+
+priv fn ar_see(mut desk: HealthDesk, rule: freemix.protocol.HealthAlertRule, milli: i64, at: u64) {
+    desk.observe(HealthSample { readings: [HealthReading { rule, milli }].to_vec() }, at)
+}
+
+test "alerts: an edited rule keeps its hold and its distance between firing and resolving" {
+    let desk = HealthDesk.new(0)
+    let mine = freemix.protocol.AlertRuleConfig { rule: .MemoryHigh, severity: .Info, trigger_milli: 500, clear_milli: 300, hold_ms: 2_000 }
+    assert desk.configure(mine, 0)
+    for (at, milli) in [(1_000u64, 600i64), (2_000, 600), (2_500, 400), (3_000, 600), (4_000, 600)] { ar_see(mut desk, .MemoryHigh, milli, at) }
+    assert desk.history().is_empty()
+    ar_see(mut desk, .MemoryHigh, 600, 5_000)
+    assert desk.history().len() == 1 && desk.history()[0].severity == .Info && desk.history()[0].kind == .Firing
+    // Wobbling between the two limits neither resolves nor repeats it.
+    for at in 6..40 { ar_see(mut desk, .MemoryHigh, if at % 2 == 0 { 310 } else { 900 }, at * 1_000) }
+    assert desk.history().len() == 1
+    ar_see(mut desk, .MemoryHigh, 300, 40_000)
+    assert desk.news(1).len() == 1 && desk.news(1)[0].kind == .Resolved && desk.news(2).is_empty()
+}
+
+test "alerts: rules where little is bad fire downwards and resolve above" {
+    let desk = HealthDesk.new(0)
+    for at in 1..12 { ar_see(mut desk, .DiskFilling, 600_000, at * 1_000) }
+    assert desk.health(12_000).alert(.DiskFilling).is_some()
+    ar_see(mut desk, .DiskFilling, 1_000_000, 12_000)
+    assert desk.health(12_000).alert(.DiskFilling).is_some()
+    ar_see(mut desk, .DiskFilling, 1_800_000, 13_000)
+    assert desk.health(13_000).alert(.DiskFilling).is_none()
+    // Equal limits: exactly seven days still fires.
+    ar_see(mut desk, .CertificateExpiring, 604_800_000, 14_000)
+    ar_see(mut desk, .CertificateExpiring, 604_800_000, 15_000)
+    assert desk.health(15_000).alert(.CertificateExpiring).is_some()
+    ar_see(mut desk, .CertificateExpiring, 604_800_001, 16_000)
+    assert desk.health(16_000).alert(.CertificateExpiring).is_none()
+}
+
+test "alerts: a rule that is switched off resolves its alert and stays quiet" {
+    let desk = HealthDesk.new(0)
+    ar_see(mut desk, .JournalFenced, 1_000, 1_000)
+    let off = freemix.protocol.AlertRuleConfig { enabled: false, ..freemix.protocol.default_alert_rule(.JournalFenced) }
+    assert desk.configure(off, 2_000) && desk.history().len() == 2 && desk.history()[1].kind == .Resolved
+    ar_see(mut desk, .JournalFenced, 1_000, 3_000)
+    assert desk.health(3_000).alerts.is_empty() && desk.history().len() == 2
+    assert !desk.configure(freemix.protocol.AlertRuleConfig { trigger_milli: 0, ..off }, 4_000)
+    let same: u64 = 0
+    for rule in desk.rules() { if rule == freemix.protocol.default_alert_rule(rule.rule) { same += 1 } }
+    assert same == freemix.protocol.HEALTH_ALERT_RULE_COUNT - 1
+}
+
+test "alerts: the history is bounded and keeps the newest" {
+    let desk = HealthDesk.new(0)
+    for i in 1..500 { ar_see(mut desk, .OutputFailed, if i % 2 == 1 { 1_000 } else { 0 }, i * 1_000) }
+    let kept = desk.history()
+    assert kept.len() == freemix.protocol.MAX_ALERT_HISTORY && kept[kept.len() - 1].sequence == 499 && kept[0].sequence == 300
+}

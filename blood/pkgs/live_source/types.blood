@@ -41,6 +41,8 @@ pub enum SourceError {
     /// A live input ended, or one of its streams did.
     Disconnected
     Decoder { code: u8 }
+    /// The server's certificate is not one the system or `Access.ca_file` vouches for.
+    Untrusted
     /// The process service failed.
     Process
 }
@@ -58,6 +60,8 @@ pub struct Clip {
     /// directories below the bundle root, including assets itself.
     pub original: Option<std.sys.Stat> = .None
     pub asset_parents: u64 = 0
+    /// `FileBirths.of` `original`. Without it a growing file is known by volume and number alone.
+    pub birth: Option<FileBirth> = .None
 }
 
 pub enum Input {
@@ -75,6 +79,10 @@ pub struct Canvas {
     pub width: u64
     pub height: u64
     pub rate: freemix.types.FrameRate
+    /// Deliver a clip of more than 8 bits with all of them, as `Rgba64` or `Ayuv64` in the file's own
+    /// signal. Clips of 8 bits, devices and URLs stay RGBA8. A deep picture is twice the bytes of an
+    /// RGBA8 one, so half of `buffer_frames` is held, and at least two.
+    pub deep: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -115,6 +123,10 @@ pub struct SourceSpec {
     /// Absolute container stream index from ffprobe, not the audio ordinal.
     pub audio_stream: Option<u32> = .None
     pub rtsp_transport: RtspTransport = .Auto
+    /// The login of a URL.
+    pub access: Option<Access> = .None
+    /// Wait for the sender on the URL's address instead of calling it.
+    pub srt_listener: bool = false
     pub device_mode: Option<freemix.devices.VideoMode> = .None
     /// Decoded frames held ahead (2..=MAX_BUFFER_FRAMES). For live inputs this bounds latency.
     pub buffer_frames: u64 = 6
@@ -145,7 +157,7 @@ pub struct Block {
     /// The last delivered picture of a cleanly decoded clip, even when a
     /// following iteration or list item has already been buffered.
     pub clip_end: bool = false
-    /// Tightly packed straight RGBA8.
+    /// Tightly packed straight RGBA8, or what `Canvas.deep` says.
     pub image: Option<freemix.types.RawVideo> = .None
     /// Interleaved stereo at 48 kHz, exactly the requested count.
     pub audio: Option<Vec<f32>> = .None
@@ -196,6 +208,8 @@ pub struct SourceStatus {
     pub message_bytes: u64
     /// The current clip's own audio channel count, once known. Always None for live inputs.
     pub channels: Option<u64> = .None
+    /// See `tls_unchecked`. The operator should know.
+    pub tls_unchecked: bool = false
 }
 
 /// Media ingestion through FFmpeg children. Clips advance only as they are read, so neither

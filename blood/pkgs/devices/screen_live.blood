@@ -42,6 +42,14 @@ pub fn ScreenTarget.is_x11(t: ScreenTarget) -> bool {
     match t { .Window(_) => true, .Display(d) => d.backend == .X11 }
 }
 
+/// Read by `freemix-desktop`, which measures the target itself.
+pub fn ScreenTarget.is_desktop(t: ScreenTarget) -> bool {
+    t is .Display(d) && (d.backend == .Pipewire || d.backend == .Portal)
+}
+
+/// The operator may look for the right window in the desktop's dialog for a while.
+pub fn ScreenTarget.asks(t: ScreenTarget) -> bool { t is .Display(d) && d.backend == .Portal }
+
 /// Whether a lost target may be picked up again without a new grant. A closed
 /// window never returns, and neither does a display without a serial number.
 pub fn ScreenTarget.returns(t: ScreenTarget) -> bool {
@@ -76,12 +84,12 @@ priv fn screen_tool(program: str, args: Vec<str>) -> ScreenTool {
 }
 
 /// The queries that measure `target` again; `screen_sight` reads their
-/// outputs in this order. Empty for a macOS display, which has no query tool.
+/// outputs in this order. Empty for a target without a query tool.
 pub fn screen_queries(target: ScreenTarget) -> Vec<ScreenTool> fails { DeviceError } {
     match target {
         .Display(d) => {
             if d.kind != .Screen { fail DeviceError.InvalidSelection }
-            if d.backend == .CoreGraphics { return [] }
+            if d.backend is .CoreGraphics | .Pipewire | .Portal { return [] }
             if d.backend != .X11 { fail DeviceError.InvalidSelection }
             [screen_tool("xrandr", ["--display", x11_display(d)?, "--listactivemonitors"])]
         }
@@ -226,6 +234,8 @@ pub fn screen_sight(target: ScreenTarget, outputs: Vec<str>) -> ScreenSight
     match target {
         .Display(d) => {
             if d.backend == .CoreGraphics { return screen_display_now(d, displays()?)? }
+            // Its reader follows changes of size, and ends when the target does.
+            if target.is_desktop() { return ScreenSight { target: target.clone(), desktop_width: 0, desktop_height: 0 } }
             if outputs.len() != 1 { fail DeviceError.MalformedInventory }
             screen_display_now(d, monitors(x11_display(d)?, outputs[0])?)?
         }
@@ -257,6 +267,8 @@ priv fn on_desktop(at: i64, size: u64, extent: u64) -> (u64, u64) {
 /// What to capture: the crop, cut to the target's current size and, for a
 /// window, to the desktop, with even sides. None when nothing is left.
 pub fn screen_region(sight: ScreenSight, crop: Option<ScreenRegion>) -> Option<ScreenRegion> {
+    // The size is not known here; zero means all of it.
+    if sight.target.is_desktop() { return .Some(crop ?? ScreenRegion { x: 0, y: 0, width: 0, height: 0 }) }
     let (width, height) = match sight.target { .Display(d) => (d.width, d.height), .Window(w) => (w.width, w.height) }
     let c = crop ?? ScreenRegion { x: 0, y: 0, width, height }
     if c.x >= width || c.y >= height { return .None }
@@ -330,6 +342,41 @@ pub fn screen_input(target: ScreenTarget, area: ScreenRegion, cursor: bool, fps:
     }
     ScreenInput { args, filter }
 }
+
+/// The command that writes RGBA pictures of `width` x `height`. It is the only way to read a desktop
+/// target, and for X11 the way without the MIT-SHM extension, which FFmpeg cannot do without.
+/// `area` as for `screen_input`; do not log the arguments.
+pub fn screen_desktop_tool(target: ScreenTarget, area: ScreenRegion, cursor: bool, fps: u64, width: u64, height: u64)
+    -> ScreenTool fails { DeviceError } {
+    if fps == 0 || fps > 240 { fail DeviceError.InvalidFormat }
+    let args: Vec<str> = []
+    let at = area
+    match target {
+        .Window(w) => args = ["x11", w.display.clone(), "${w.id}"],
+        .Display(d) => match d.backend {
+            .Pipewire => args = ["screen", "node", d.source.clone()],
+            .Portal => args = ["screen", "portal", d.source.clone()],
+            .X11 => {
+                let place = d.source.split("+")
+                if place.len() != 2 { fail DeviceError.InvalidSelection }
+                let corner = place[1].split(",")
+                if corner.len() != 2 || !decimal(corner[0]) || !decimal(corner[1]) { fail DeviceError.InvalidSelection }
+                at.x += std.num.parse_u64(corner[0]) ?? 0
+                at.y += std.num.parse_u64(corner[1]) ?? 0
+                args = ["x11", place[0].clone(), "root"]
+            },
+            _ => fail DeviceError.InvalidSelection,
+        },
+    }
+    args.push("${width}x${height}")
+    args.push("${fps}")
+    args.push(if cursor { "cursor" } else { "bare" })
+    if at.width > 0 { args.push("${at.x},${at.y},${at.width},${at.height}") }
+    screen_tool("freemix-desktop", args)
+}
+
+/// Records what the default output plays, without the PulseAudio tools.
+pub fn screen_desktop_sound() -> ScreenTool { screen_tool("freemix-desktop", ["sound", "default"]) }
 
 /// Lists the windows a grant can name. Runs a few short queries per window,
 /// so call it on a worker or before the show starts. Windows without a local

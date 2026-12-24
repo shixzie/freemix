@@ -57,23 +57,29 @@ pub fn scheduled_domains(command: EngineCommand) -> Vec<EngineDomain> {
         .StreamStart { .. } | .StreamStop { .. } | .StreamRestart { .. } | .SetLiveLan { .. }
         | .SetStreamArmed { .. } | .AddStream { .. } | .RemoveStream { .. } => [EngineDomain.Stream].to_vec(),
         .RecordStart { .. } | .RecordStop { .. } | .ArmRecorder { .. } => [EngineDomain.Record].to_vec(),
+        .OutputGroup { outputs, .. } => {
+            let domains: Vec<EngineDomain> = []
+            if (outputs.any { o => o is .Recorder { .. } }) { domains.push(.Record) }
+            if (outputs.any { o => o is .Stream { .. } }) { domains.push(.Stream) }
+            domains
+        }
         .SetInputAudioStrip { .. } | .SetInputChannelMap { .. } | .SetInputPlugins { .. } | .SetStripGain { .. } | .SetStripBalance { .. }
         | .SetStripPan { .. } | .SetStripMute { .. } | .SetStripSolo { .. }
         | .SetStripFollowVideo { .. } | .SetStripDelay { .. } | .SetStripMasterSend { .. }
-        | .SetStripSend { .. } | .ConfigureStripDsp { .. } | .StripDsp { .. } | .SetBusGain { .. }
+        | .SetStripSend { .. } | .ConfigureStripDsp { .. } | .StripDsp { .. } | .BusDsp { .. } | .SetBusGain { .. }
         | .SetBusMute { .. } | .SetAuxBus { .. } | .SetMicAutomix { .. } | .SetMasterGain { .. } | .SetMasterMute { .. } => [EngineDomain.Audio].to_vec(),
         .AddTitle { .. } | .CreateDesignedTitle { .. } | .PutTitleDesign { .. } | .SetTitleFields { .. } | .SetTitleField { .. } | .SetTitleAnimation { .. }
         | .TitleAdjustNumber { .. } | .TitleTake { .. } | .TitleOffAir { .. }
         | .TitlePlay { .. } | .TitlePause { .. } | .TitleSeek { .. }
         | .TitleSetSpeed { .. } | .TitleSetMode { .. } => [EngineDomain.Titles].to_vec(),
-        .SetPlaylist { .. } | .PlaylistControl { .. } | .MediaConfigure { .. }
+        .SetPlaylist { .. } | .SetPlaylistTimes { .. } | .PlaylistControl { .. } | .MediaConfigure { .. }
         | .MediaControl { .. } | .SetMediaPlayback { .. } | .EditMediaList { .. } => [EngineDomain.Playback].to_vec(),
         .ReplayControl { .. } | .SetReplaySettings { .. } => [EngineDomain.Replay].to_vec(),
         .ReplayReturn { .. } => [EngineDomain.Switcher, EngineDomain.Replay].to_vec(),
-        .EditProductionClock { .. } | .ControlClock { .. } => [EngineDomain.Titles, EngineDomain.Automation].to_vec(),
-        .SetInputTriggers { .. } => [EngineDomain.Automation].to_vec(),
+        .SetZoneRules { .. } | .EditProductionClock { .. } | .ControlClock { .. } => [EngineDomain.Titles, EngineDomain.Automation].to_vec(),
+        .SetInputTriggers { .. } | .SetDrawBoard { .. } => [EngineDomain.Automation].to_vec(),
         // Taking a title plays it in.
-        .OverlayDesk { .. } => [EngineDomain.Switcher, EngineDomain.Titles].to_vec(),
+        .OverlayDesk { .. } | .OverlayQueue { .. } => [EngineDomain.Switcher, EngineDomain.Titles].to_vec(),
         .SetCueList { .. } | .EditCues { .. } | .CueControl { .. } | .SetShortcut { .. }
         | .RemoveShortcut { .. } | .FireShortcut { .. } => [EngineDomain.Automation, EngineDomain.Cues].to_vec(),
         .SetScript { .. } | .RemoveScript { .. } | .RunScript { .. }
@@ -449,6 +455,7 @@ pub fn tick_show(
     // 4. Rehearsal ticks apply the same operation locally. A persistent host
     // submits it through prepare / append / commit before acquiring pictures.
     observe_playlist_position(mut draft.playlist, frame)
+    observe_timed_starts(mut draft)
     if local_playlist && draft.main_settled() && playlist_due(draft, frame) is .Some(operation) {
         if apply_playlist_control(mut draft, operation, frame, mut events) is .Err(rejection) {
             diagnostics.push(.RefusedWork { frame, detail: rejection.message.clone() })

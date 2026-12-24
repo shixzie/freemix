@@ -1,0 +1,10 @@
+namespace freemix.engine
+
+/// Why a script cannot be saved. An undeclared call is named with its place:
+/// both words come from the language, never from the script's own text.
+priv fn script_source_rejection(why: freemix.script.ScriptFailure) -> freemix.command.Rejection {
+    if why.kind is .Undeclared(_) {
+        return reject_invalid("source", "undeclared_capability", "line ${why.at.line}:${why.at.column}: ${why.message}")
+    }
+    reject_invalid("source", "syntax_error", "script source does not parse")
+}

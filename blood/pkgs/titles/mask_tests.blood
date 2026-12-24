@@ -1,0 +1,311 @@
+namespace freemix.titles
+
+priv fn mk_box(id: u64, bounds: Bounds, color: Color) -> Element {
+    Element.new_shape(ElementId.new(id), "Box ${id}", bounds, ShapeStyle.rect(color))
+}
+
+/// Element 1: a white square, 20 pixels wide at (10, 10), on a 40 pixel canvas.
+priv fn mk_title(masks: Vec<ElementMask>) -> TitleTemplate {
+    let template = TitleTemplate.new(TemplateId.new(1), "Masks", 40, 40, COLOR_BLACK)
+    let square = mk_box(1, Bounds.new(10, 10, 20, 20), COLOR_WHITE)
+    square.masks = masks.clone()
+    template.elements = [square]
+    template
+}
+
+priv fn mk_draw(template: TitleTemplate, time_ms: u64 = 0, phase: AnimationPhase = .Hold) -> freemix.types.RawVideo fails { RenderError } {
+    // An unusable title reads as one without a canvas.
+    let scene = template.instantiate(TitleId.new(1)) catch { _ => fail RenderError.InvalidCanvas }
+    render_scene_at(scene, time_ms, phase)?
+}
+
+/// Red of the pixels `x0..x1` of row `y`.
+priv fn mk_row(video: freemix.types.RawVideo, y: u64, x0: u64, x1: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in x0..x1 { out.push(rgba_at(video, x, y).r) }
+    out
+}
+
+/// White on the canvas, in pixels and parts of them.
+priv fn mk_area(video: freemix.types.RawVideo) -> f64 {
+    let total: u64 = 0
+    for y in 0..40u64 { for x in 0..40u64 { total += rgba_at(video, x, y).r.to_u64() } }
+    total.to_f64() / 255.0
+}
+
+priv fn mk_rect(x: i32, y: i32, w: u32, h: u32) -> ElementMask { ElementMask.shape(.Rectangle { radius_px: 0 }, Bounds.new(x, y, w, h)) }
+
+priv fn mk_path(d: str, side: u32) -> ElementMask {
+    ElementMask.shape(.Path { d: d.clone(), width: side, height: side, even_odd: false }, Bounds.new(0, 0, 20, 20))
+}
+
+priv fn mk_move(id: u64, property: AnimationProperty, from: i64, to: i64) -> TitleAnimation {
+    TitleAnimation { in_duration_ms: 100, out_duration_ms: 0, stagger_ms: 0,
+        tracks: [AnimationTrack { element: ElementId.new(id), property, keyframes: [Keyframe.linear(0, from), Keyframe.linear(100, to)] }] }
+}
+
+test "title masks: a rectangle shows exactly its own pixels and its inverse the rest" {
+    let shown = mk_draw(mk_title([mk_rect(5, 4, 10, 6)]))?
+    assert count_pixels_equal(shown, COLOR_WHITE) == 60 && count_pixels_equal(shown, COLOR_BLACK) == 1_540
+    assert mk_row(shown, 14, 14, 16) == [0u8, 255].to_vec() && mk_row(shown, 19, 24, 26) == [255u8, 0].to_vec()
+    assert mk_row(shown, 13, 15, 16) == [0u8].to_vec() && mk_row(shown, 20, 15, 16) == [0u8].to_vec()
+    let rest = mk_draw(mk_title([ElementMask { invert: true, ..mk_rect(5, 4, 10, 6) }]))?
+    assert count_pixels_equal(rest, COLOR_WHITE) == 340 && rgba_at(rest, 15, 14) == COLOR_BLACK && rgba_at(rest, 10, 10) == COLOR_WHITE
+    // A mask reaching past the element shows no more than the element.
+    assert count_pixels_equal(mk_draw(mk_title([mk_rect(-30, -30, 100, 100)]))?, COLOR_WHITE) == 400
+    assert count_pixels_equal(mk_draw(mk_title([mk_rect(100, 0, 10, 10)]))?, COLOR_WHITE) == 0
+}
+
+test "title masks: a path edge is half covered along its diagonal" {
+    // The diagonal of the triangle halves each pixel it crosses: 128 of 255.
+    let shown = mk_draw(mk_title([mk_path("M0 0H20L0 20z", 20)]))?
+    for i in 0..20u64 {
+        assert mk_row(shown, 10 + i, 29 - i, 30 - i) == [128u8].to_vec()
+        if i < 19 { assert mk_row(shown, 10 + i, 28 - i, 29 - i) == [255u8].to_vec() }
+        if i > 0 { assert mk_row(shown, 10 + i, 30 - i, 31 - i) == [0u8].to_vec() }
+    }
+    // The same triangle drawn in a box of another size, and in relative steps.
+    assert mk_draw(mk_title([mk_path("m0,0 5,0 -5 5z", 5)]))?.data == shown.data
+    let other = mk_draw(mk_title([ElementMask { invert: true, ..mk_path("M0 0H20L0 20z", 20) }]))?
+    assert mk_row(other, 15, 23, 26) == [0u8, 127, 255].to_vec()
+}
+
+test "title masks: rounded corners and ellipses cover their true area" {
+    // Area lost at four corners of radius 10: (4 - pi) * 100 = 85.8 pixels.
+    let round = mk_area(mk_draw(mk_title([ElementMask.shape(.Rectangle { radius_px: 10 }, Bounds.new(0, 0, 20, 20))]))?)
+    let circle = mk_area(mk_draw(mk_title([ElementMask.shape(.Ellipse, Bounds.new(0, 0, 20, 20))]))?)
+    assert std.f64.abs(round - 314.159) < 0.7 && std.f64.abs(circle - 314.159) < 0.7
+    let some = mk_area(mk_draw(mk_title([ElementMask.shape(.Rectangle { radius_px: 5 }, Bounds.new(0, 0, 20, 20))]))?)
+    assert std.f64.abs(some - 378.54) < 0.7
+}
+
+test "title masks: a feathered edge ramps by hand-computed steps" {
+    // One average of three pixels: 2/3 and 1/3 beside the edge at x = 20.
+    let one = mk_draw(mk_title([ElementMask { feather_px: 1, ..mk_rect(-20, -20, 30, 60) }]))?
+    assert mk_row(one, 20, 17, 23) == [255u8, 255, 170, 85, 0, 0].to_vec()
+    // Two of them: weights 1 2 3 2 1 over 9.
+    let two = mk_draw(mk_title([ElementMask { feather_px: 2, ..mk_rect(-20, -20, 30, 60) }]))?
+    assert mk_row(two, 20, 17, 23) == [255u8, 227, 170, 85, 28, 0].to_vec()
+    // Softening does not darken the element's own edges, even at the canvas's.
+    assert mk_row(two, 10, 10, 12) == [255u8, 255].to_vec()
+    let edge = mk_title([ElementMask { feather_px: 8, ..mk_rect(-50, -50, 200, 200) }])
+    edge.elements[0].bounds = Bounds.new(0, 0, 40, 40)
+    assert count_pixels_equal(mk_draw(edge)?, COLOR_WHITE) == 1_600
+}
+
+test "title masks: another element's alpha masks, also while hidden and inverted" {
+    let title = mk_title([ElementMask.element(ElementId.new(2))])
+    let matte = mk_box(2, Bounds.new(0, 0, 20, 40), Color.new(9, 9, 9, 100))
+    matte.visible = false
+    title.elements.push(matte)
+    // 100 of 255 is let through to the left of x = 20, nothing to the right.
+    let shown = mk_draw(title)?
+    assert mk_row(shown, 15, 9, 22) == [0u8, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 0, 0].to_vec()
+    title.elements[0].masks[0].invert = true
+    assert mk_row(mk_draw(title)?, 15, 18, 22) == [155u8, 155, 255, 255].to_vec()
+    // Text is a mask too: the square shows only inside the letters.
+    let words = Element.new_text_runs(ElementId.new(2), "Words", Bounds.new(10, 10, 20, 20), [TextRun.plain("H")], TextStyle.default())
+    words.visible = false
+    title.elements[1] = words
+    title.elements[0].masks[0].invert = false
+    let letters = count_pixels_equal(mk_draw(title)?, COLOR_WHITE)
+    title.elements[0].masks[0].invert = true
+    let around = count_pixels_equal(mk_draw(title)?, COLOR_WHITE)
+    assert letters > 40 && letters < 300 && letters + around == 400
+}
+
+test "title masks: several masks show what all of them let through" {
+    let half = ElementMask { feather_px: 1, ..mk_rect(-20, -20, 30, 60) }
+    let both = mk_draw(mk_title([half.clone(), half.clone()]))?
+    // 170 * 170 / 255 = 113.3 and 85 * 85 / 255 = 28.3.
+    assert mk_row(both, 20, 18, 22) == [255u8, 113, 28, 0].to_vec()
+    assert count_pixels_equal(mk_draw(mk_title([mk_rect(0, 0, 8, 20), mk_rect(6, 0, 14, 5)]))?, COLOR_WHITE) == 10
+}
+
+test "title masks: color survives a soft edge on a clear canvas" {
+    let title = mk_title([mk_path("M0 0H20L0 20z", 20)])
+    title.background = COLOR_TRANSPARENT
+    title.elements[0].kind = .Shape { shape: ShapeStyle.rect(Color.new(200, 40, 10, 128)) }
+    let shown = mk_draw(title)?
+    // Half of alpha 128 is 64; the color itself does not darken.
+    assert rgba_at(shown, 29, 10) == Color.new(200, 40, 10, 64) && rgba_at(shown, 10, 10) == Color.new(200, 40, 10, 128)
+    assert rgba_at(shown, 29, 29) == COLOR_TRANSPARENT
+}
+
+test "title masks: a mask moves, grows and turns with its element unless it is fixed" {
+    let title = mk_title([mk_rect(0, 0, 10, 20)])
+    title.animation = mk_move(1, .OffsetX, -10, 0)
+    let along = mk_draw(title, 0, .In)?
+    assert mk_row(along, 15, 0, 11) == [255u8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0].to_vec()
+    // Fixed: the square slides out from behind the edge at x = 10.
+    title.elements[0].masks = [ElementMask { fixed: true, ..mk_rect(0, 0, 20, 20) }]
+    for step in [(0u64, 10u64), (50, 15), (100, 20)] {
+        let shown = mk_draw(title, step.0, .In)?
+        assert count_pixels_equal(shown, COLOR_WHITE) == step.1 * 20 && rgba_at(shown, 9, 15) == COLOR_BLACK
+        assert rgba_at(shown, 9 + step.1, 15) == COLOR_WHITE && rgba_at(shown, 10 + step.1, 15) == COLOR_BLACK
+    }
+    // A quarter turn clockwise takes the left half to the top.
+    title.elements[0].masks = [mk_rect(0, 0, 10, 20)]
+    title.animation = mk_move(1, .Rotation, 90_000, 90_000)
+    let turned = mk_draw(title, 0, .In)?
+    assert count_pixels_equal(turned, COLOR_WHITE) == 200 && rgba_at(turned, 29, 19) == COLOR_WHITE && rgba_at(turned, 10, 20) == COLOR_BLACK
+    // Twice as large about its centre: 20 by 40 pixels from the canvas's corner.
+    title.animation = mk_move(1, .Scale, 20_000, 20_000)
+    let large = mk_draw(title, 0, .In)?
+    assert count_pixels_equal(large, COLOR_WHITE) == 800 && rgba_at(large, 19, 39) == COLOR_WHITE && rgba_at(large, 20, 0) == COLOR_BLACK
+}
+
+test "title masks: a moving element wipes another in" {
+    let title = mk_title([ElementMask.element(ElementId.new(2))])
+    let wipe = mk_box(2, Bounds.new(10, 0, 20, 40), COLOR_RED)
+    wipe.visible = false
+    title.elements.push(wipe)
+    title.animation = mk_move(2, .OffsetX, -20, 0)
+    for step in [(0u64, 0u64), (25, 5), (50, 10), (100, 20)] {
+        let shown = mk_draw(title, step.0, .In)?
+        assert count_pixels_equal(shown, COLOR_WHITE) == step.1 * 20
+        if step.1 > 0 && step.1 < 20 { assert mk_row(shown, 20, 9 + step.1, 11 + step.1) == [255u8, 0].to_vec() }
+    }
+    // The wipe's own fixed window still holds while it is used as a mask.
+    title.elements[1].masks = [ElementMask { fixed: true, ..mk_rect(5, 0, 20, 40) }]
+    assert count_pixels_equal(mk_draw(title, 100, .In)?, COLOR_WHITE) == 300
+}
+
+test "title masks: unusable masks are refused" {
+    let far = 2 * MAX_GEOMETRY_EXTENT.to_i32() + 1
+    let bad: Vec<(str, ElementMask)> = [
+        ("no width", mk_rect(0, 0, 0, 5)), ("no height", mk_rect(0, 0, 5, 0)), ("too wide", mk_rect(0, 0, 32_769, 5)),
+        ("too far", mk_rect(far, 0, 5, 5)), ("too far up", mk_rect(0, -far, 5, 5)),
+        ("radius", ElementMask.shape(.Rectangle { radius_px: 6 }, Bounds.new(0, 0, 11, 30))),
+        ("feather", ElementMask { feather_px: 257, ..mk_rect(0, 0, 5, 5) }),
+        ("empty path", mk_path("", 20)), ("none", mk_path("none", 20)), ("no box", mk_path("M0 0H1V1z", 0)), ("large box", mk_path("M0 0H1V1z", 40_000)),
+        ("no move", mk_path("L1 1", 20)), ("word", mk_path("hello", 20)), ("command", mk_path("M0 0 B1 1", 20)), ("missing number", mk_path("M0 0 L1", 20)),
+        ("after close", mk_path("M0 0z 1 1", 20)), ("arc flag", mk_path("M0 0A1 1 0 2 0 5 5", 20)), ("huge number", mk_path("M0 0L1e300 0", 20)),
+        ("two points", mk_path("M0 0 1..2 3", 20)), ("long", mk_path("M0 0${std.text.repeat("L1 1", 600)}", 20)),
+    ]
+    for row in bad {
+        let found = validate_template_structure(mk_title([row.1.clone()]))
+        let outcome = if found == [ValidationError.InvalidMask { element: ElementId.new(1), index: 0 }].to_vec() { "refused" } else { row.0 }
+        assert outcome == "refused"
+    }
+    let title = mk_title([])
+    title.elements.push(mk_box(2, Bounds.new(0, 0, 5, 5), COLOR_RED))
+    title.elements.push(mk_box(3, Bounds.new(0, 0, 5, 5), COLOR_RED))
+    // Missing, itself, and a mask that is masked by a third element.
+    title.elements[1].masks = [ElementMask.element(ElementId.new(3))]
+    for id in [9u64, 1, 2] {
+        title.elements[0].masks = [ElementMask.element(ElementId.new(id))]
+        assert validate_template_structure(title) == [ValidationError.InvalidMatte { element: ElementId.new(1), matte: ElementId.new(id) }].to_vec()
+    }
+    title.elements[0].masks = Vec.filled(13, mk_rect(0, 0, 5, 5))
+    assert validate_template_structure(title) == [ValidationError.TooManyMasks { element: ElementId.new(1), count: 13 }].to_vec()
+    // Drawing a scene nobody checked shows nothing and does not trap.
+    let wild = mk_title([mk_path("M0 0L1e300 0", 20), ElementMask.element(ElementId.new(77)), ElementMask.element(ElementId.new(1))])
+    let checked = mk_title([])
+    let scene = checked.instantiate(TitleId.new(1))?
+    scene.elements = wild.elements.clone()
+    assert count_pixels_equal(render_scene_hold(scene)?, COLOR_BLACK) == 1_600
+}
+
+test "title masks: titles without masks are saved as before and masks survive saving" {
+    let plain = std.json.encode(mk_title([]))
+    assert !plain.contains("mask")
+    assert std.json.decode<TitleTemplate>(plain)? == mk_title([])
+    let design = TitleDesign.new(mk_title([ElementMask { invert: true, feather_px: 3, ..mk_path("M0 0H20L0 20z", 20) }, ElementMask { fixed: true, ..mk_rect(1, 2, 3, 4) }]))
+    design.groups = [DesignGroup.new(DesignGroupId.new(1), "All", [ElementId.new(1)])]
+    assert !std.json.encode(TitleDesign { template: mk_title([]), groups: design.groups.clone() }).contains("mask")
+    design.groups[0].mask = .Some(ElementMask.shape(.Ellipse, Bounds.new(0, 0, 40, 40)))
+    assert design.issues().is_empty() && std.json.decode<TitleDesign>(std.json.encode(design))? == design
+}
+
+/// Elements 1 and 2 side by side in group 1, inside group 2.
+priv fn mk_design() -> TitleDesign {
+    let template = TitleTemplate.new(TemplateId.new(1), "Boxes", 40, 40, COLOR_BLACK)
+    template.elements = [mk_box(1, Bounds.new(0, 10, 20, 20), COLOR_WHITE), mk_box(2, Bounds.new(20, 10, 20, 20), COLOR_RED), mk_box(3, Bounds.new(5, 0, 30, 40), COLOR_BLUE)]
+    template.elements[2].visible = false
+    let design = TitleDesign.new(template)
+    let inner = DesignGroup.new(DesignGroupId.new(1), "Inner", [ElementId.new(1), ElementId.new(2)])
+    inner.parent = .Some(DesignGroupId.new(2))
+    design.groups = [inner, DesignGroup.new(DesignGroupId.new(2), "Outer", [])]
+    design
+}
+
+test "title masks: a group's mask is one window over all its elements" {
+    let design = mk_design()
+    design.groups[0].mask = .Some(ElementMask.shape(.Rectangle { radius_px: 0 }, Bounds.new(10, 0, 20, 40)))
+    let shown = mk_draw(design.compile()?)?
+    assert mk_row(shown, 20, 8, 12) == [0u8, 0, 255, 255].to_vec() && rgba_at(shown, 29, 20) == COLOR_RED && rgba_at(shown, 30, 20) == COLOR_BLACK
+    assert count_pixels_equal(shown, COLOR_WHITE) == 200 && count_pixels_equal(shown, COLOR_RED) == 200
+    // The outer group's mask is another element, and both apply.
+    design.groups[1].mask = .Some(ElementMask { invert: true, ..ElementMask.element(ElementId.new(3)) })
+    assert count_pixels_equal(mk_draw(design.compile()?)?, COLOR_BLACK) == 1_600
+    design.groups[1].mask = .Some(ElementMask.element(ElementId.new(3)))
+    assert count_pixels_equal(mk_draw(design.compile()?)?, COLOR_WHITE) == 200
+    // It stays while an element slides beneath it, and the design is untouched.
+    design.template.animation = mk_move(1, .OffsetX, -5, 0)
+    assert count_pixels_equal(mk_draw(design.compile()?, 0, .In)?, COLOR_WHITE) == 100 && design.template.elements[0].masks.is_empty()
+    // An element that masks others cannot be masked by a further one.
+    let twice = mk_design()
+    twice.template.elements[2].masks = [ElementMask.element(ElementId.new(1))]
+    twice.groups[0].mask = .Some(ElementMask.element(ElementId.new(3)))
+    assert twice.issues().any { i => i is .Template { error: .InvalidMatte { .. } } }
+    twice.groups[0].mask = .Some(ElementMask.element(ElementId.new(30)))
+    assert twice.issues() == [DesignIssue.BadMask { group: DesignGroupId.new(1) }].to_vec()
+}
+
+test "title masks: moving, fitting and removing keep masks in step" {
+    let design = mk_design()
+    let window = ElementMask.shape(.Rectangle { radius_px: 10 }, Bounds.new(10, 0, 20, 40))
+    design.groups[0].mask = .Some(window)
+    design.template.elements[0].masks = [mk_rect(5, 5, 10, 10), ElementMask.element(ElementId.new(3))]
+    let outer = DesignGroupId.new(2)
+    let moved = design.edited([.MoveGroup { id: outer, dx: 3, dy: -4 }])?
+    assert moved.groups[0].mask == .Some(ElementMask.shape(.Rectangle { radius_px: 10 }, Bounds.new(13, -4, 20, 40)))
+    assert moved.template.elements[0].masks == design.template.elements[0].masks
+    // Half as wide and twice as tall: 40 by 20 becomes 20 by 40.
+    let fitted = design.edited([.FitGroup { id: outer, bounds: Bounds.new(0, 0, 20, 40) }])?
+    assert fitted.template.elements[0].masks[0] == mk_rect(2, 10, 5, 20)
+    assert fitted.groups[0].mask == .Some(ElementMask.shape(.Rectangle { radius_px: 5 }, Bounds.new(5, -20, 10, 80)))
+    let copied = design.edited([.Title { edit: .DuplicateElement { source: ElementId.new(1), new_id: ElementId.new(8) } }])?
+    assert copied.template.elements[3].masks == design.template.elements[0].masks
+    // Without its picture a mask is gone, not a reason to refuse.
+    design.groups[1].mask = .Some(ElementMask.element(ElementId.new(3)))
+    let less = design.edited([.Title { edit: .RemoveElement { id: ElementId.new(3) } }])?
+    assert less.template.elements[0].masks.len() == 1 && less.groups[1].mask.is_none() && less.groups[0].mask.is_some()
+}
+
+test "title masks: undo and redo restore them exactly" {
+    let editor = TitleEditor.new(mk_title([]))?
+    let square = editor.document.elements[0].clone()
+    square.masks = [ElementMask { feather_px: 2, ..mk_rect(0, 0, 10, 20) }]
+    let _ = editor.update_element(square)?
+    let after = mk_draw(editor.document())?.data
+    let _ = editor.undo()?
+    assert editor.document() == mk_title([])
+    let _ = editor.redo()?
+    assert mk_draw(editor.document())?.data == after
+    square.masks = [ElementMask.element(ElementId.new(1))]
+    assert (try editor.update_element(square)).is_err() && editor.document.elements[0].masks.len() == 1
+}
+
+test "title masks: a snapshot holds a hidden mask's picture and the work counts it" {
+    let title = mk_title([ElementMask.element(ElementId.new(2))])
+    title.fields = [FieldDefinition.new(FieldId.new(1), "Matte", .Image("asset://matte"))]
+    let matte = Element.new_image(ElementId.new(2), "Matte", Bounds.new(10, 10, 20, 20), FieldId.new(1), COLOR_BLACK)
+    matte.visible = false
+    title.elements.push(matte)
+    let assets = TitleAssets.empty()
+    let pixels: Vec<u8> = []
+    for i in 0..400u64 { for v in [0u8, 0, 0, if i % 20 < 5 { 255 } else { 0 }] { pixels.push(v) } }
+    assets.add_image("asset://matte", TitleImage.new(20, 20, move pixels)?)?
+    let scene = title.instantiate(TitleId.new(1))?
+    let options = RenderOptions.hold(0)
+    let shown = render_scene_with(scene, assets, options)?
+    assert count_pixels_equal(shown.video, COLOR_WHITE) == 100 && shown.diagnostics.is_empty()
+    let copy = assets.snapshot_for(scene, options, 1_600, 1_000)?
+    assert copy.byte_size() == 1_600 && render_scene_with(scene, copy, options)?.video.data == shown.video.data
+    assert render_scene_with(scene, TitleAssets.empty(), options)?.diagnostics.len() == 1
+    let work = assets.draw_work(scene, options, 1_000_000)?
+    scene.elements[0].masks[0].feather_px = 100
+    assert work >= 400 + 400 * 4 && assets.draw_work(scene, options, 1_000_000)? > 220 * 220 * 4
+}

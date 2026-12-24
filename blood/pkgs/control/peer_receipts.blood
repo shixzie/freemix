@@ -48,13 +48,13 @@ pub fn peer_command(caller: freemix.ingress.CallerContext, cmd: freemix.protocol
 pub fn peer_reply(request: str, expected: str, result: freemix.protocol.CommandResult, current: u64)
     -> freemix.protocol.CommandResult {
     match result {
-        .Accepted { id, revision, scheduled_frame } if id == expected =>
-            .Accepted { id: request.clone(), revision, scheduled_frame },
+        .Accepted { id, revision, scheduled_frame, outputs } if id == expected =>
+            .Accepted { id: request.clone(), revision, scheduled_frame, outputs: outputs.clone() },
         .Rejected { id, code, message, fields, current_revision, retryable, reason } if id == expected =>
             .Rejected { id: request.clone(), code: code.clone(), message: message.clone(), fields: fields.clone(),
                 current_revision, retryable, reason },
         _ => .Rejected { id: request.clone(), code: "conflict", reason: .Some(.Conflict),
-            message: "this retry key was used for a different command", fields: [],
+            message: KEY_REUSED_MESSAGE, fields: [],
             current_revision: current, retryable: false },
     }
 }

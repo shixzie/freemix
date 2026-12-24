@@ -1,0 +1,166 @@
+namespace freemix.control
+
+// Time zones for clock commands (SW-013). The host reads the zone file before
+// it submits the command. The rules made of it go into the edit, the journal
+// and the project, so nothing reads a zone file again to show the clock.
+
+@derive(Eq, Show)
+pub enum ClockZoneFault {
+    /// This host has no zone data at all.
+    Unavailable
+    Unknown
+    Malformed
+}
+
+@derive(Eq, Show)
+pub struct ClockZoneAnswer {
+    pub name: str
+    pub rules: Result<freemix.clock.ZoneRules, ClockZoneFault>
+}
+
+/// The zones whose files the host must read for `cmd`.
+pub fn clock_zones_wanted(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> Vec<str> {
+    let none: Vec<str> = []
+    if !caller.role.allows_edit() { return none }
+    match cmd.payload {
+        .ProductionClock { operation: .Create { definition } | .Replace { definition, .. } } => {
+            let .Some(zone) = definition.kind.zone() else { return none }
+            if (try definition.validate()).is_err() || !freemix.clock.zone_needs_file(zone) { none } else { [zone] }
+        },
+        .ProductionClock { operation: .RefreshZones { zones } } => {
+            if (try freemix.protocol.ClockDeskCommand.RefreshZones { zones: zones.clone() }.validate()).is_err() { return none }
+            zones.filter { zone => freemix.clock.zone_needs_file(zone) }
+        },
+        .Playlist { operation: .Times { starts } } => timed_zones_wanted(starts),
+        _ => none,
+    }
+}
+
+/// `bytes` is the whole zone file.
+pub fn resolve_clock_zone(name: str, bytes: Result<Vec<u8>, ClockZoneFault>) -> ClockZoneAnswer {
+    let rules: Result<freemix.clock.ZoneRules, ClockZoneFault> = match bytes {
+        .Err(why) => .Err(why),
+        .Ok(file) => match (try freemix.clock.ZoneRules.from_tzif(name, file)) { .Ok(made) => .Ok(made), .Err(_) => .Err(.Malformed) },
+    }
+    ClockZoneAnswer { name: name.clone(), rules }
+}
+
+/// Offer before the command and withdraw after it, under one lock.
+pub fn ControlCore.offer_clock_zones(mut core: ControlCore, answers: Vec<ClockZoneAnswer>) { core.clock_zones = answers.clone() }
+
+/// Fresh rules if the host has them. A host without the zone's file still
+/// lets a clock of the show keep the rules it has.
+priv fn clock_zone_rules(name: str, show: freemix.engine.ShowState, answers: [ClockZoneAnswer])
+    -> Result<freemix.clock.ZoneRules, ControlRefusal> {
+    if freemix.clock.ZoneRules.fixed(name) is .Some(rules) { return .Ok(rules) }
+    let fault = ClockZoneFault.Unavailable
+    for given in answers {
+        if given.name != name { continue }
+        match given.rules { .Ok(rules) => return .Ok(rules.clone()), .Err(why) => fault = why.clone() }
+    }
+    for row in show.clocks { if row.zone is .Some(rules) && rules.name == name { return .Ok(rules.clone()) } }
+    if show.playlist.times is .Some(times) && times.rules(name) is .Some(rules) { return .Ok(rules) }
+    .Err(zone_refusal(fault))
+}
+
+priv fn zone_refusal(fault: ClockZoneFault) -> ControlRefusal {
+    match fault {
+        .Unavailable => clock_refusal(.Unavailable, "zone", "zones_unavailable", "this server has no time zone data; use UTC or an offset such as UTC+05:30"),
+        .Unknown => clock_refusal(.NotFound, "zone", "unknown_zone", "the server does not know this time zone"),
+        .Malformed => clock_refusal(.InvalidCommand, "zone", "invalid_zone", "the server's data for this time zone cannot be used"),
+    }
+}
+
+/// The engine command for one clock command.
+priv fn clock_desk_commands(operation: freemix.protocol.ClockDeskCommand, show: freemix.engine.ShowState, answers: Vec<ClockZoneAnswer>)
+    -> Result<ControlCommandPlan, ControlRefusal> {
+    let command: freemix.engine.EngineCommand = match clock_desk_plan(operation, show, answers)? {
+        .Operate { name, operation } => .ControlClock { name, operation },
+        .Edit { edit } => .EditProductionClock { edit },
+        .Zones { clocks, starts } => .SetZoneRules { clocks, starts },
+    }
+    .Ok(ControlCommandPlan { commands: [command] })
+}
+
+// ------------------------- rules that have changed -------------------------
+
+/// Every zone whose rules the show has saved from a file.
+pub fn saved_zone_names(show: freemix.engine.ShowState) -> Vec<str> {
+    let out: Vec<str> = []
+    for rules in saved_zone_rules(show) {
+        let name = rules.name.clone()
+        if freemix.clock.zone_needs_file(name) && !(out.any { z => z == name }) { out.push(move name) }
+    }
+    out
+}
+
+priv fn saved_zone_rules(show: freemix.engine.ShowState) -> Vec<freemix.clock.ZoneRules> {
+    let out: Vec<freemix.clock.ZoneRules> = []
+    for row in show.clocks { if row.zone is .Some(rules) { out.push(rules.clone()) } }
+    if show.playlist.times is .Some(times) { for rules in times.zones { out.push(rules.clone()) } }
+    out
+}
+
+/// Compares what the show has saved with the host's files. It only takes
+/// note: a file that is missing or damaged says nothing about the rules.
+pub fn ControlCore.compare_zones(mut core: ControlCore, answers: Vec<ClockZoneAnswer>) {
+    let saved = saved_zone_rules(freemix.engine.authority_show_view(core.engine))
+    let next: Vec<freemix.clock.ZoneRules> = []
+    for answer in answers {
+        let .Ok(now) = answer.rules.clone() else { continue }
+        if (saved.any { old => old.name == now.name && !old.same_times(now) }) { next.push(move now) }
+    }
+    core.zones_now = move next
+}
+
+/// The zones to read again for a client that asks, or none within a second of
+/// the last time: anyone who may read the clocks may ask.
+pub fn ControlCore.zones_to_check(mut core: ControlCore) -> Vec<str> {
+    let show = freemix.engine.authority_show_view(core.engine)
+    let second = show.frame_rate.num / std.num.max<u64>(show.frame_rate.den, 1) + 1
+    if core.zones_asked is .Some(last) && core.now_frame >= last && core.now_frame - last < second { return [] }
+    core.zones_asked = .Some(core.now_frame)
+    saved_zone_names(show)
+}
+
+pub fn ControlCore.zones_now(core: ControlCore) -> Vec<freemix.clock.ZoneRules> { core.zones_now.clone() }
+
+priv fn zone_changes(show: freemix.engine.ShowState, zones_now: [freemix.clock.ZoneRules]) -> Vec<freemix.protocol.ClockZoneChange> {
+    let out: Vec<freemix.protocol.ClockZoneChange> = []
+    for now in zones_now {
+        let change = freemix.protocol.ClockZoneChange { zone: now.name.clone() }
+        for row in show.clocks { if row.zone is .Some(old) && old.name == now.name && old != now { change.clocks += 1 } }
+        if show.playlist.times is .Some(times) && times.rules(now.name) is .Some(old) && old != now {
+            for row in times.starts { if row.zone == now.name { change.starts += 1 } }
+        }
+        if change.clocks + change.starts > 0 && out.len() < freemix.protocol.MAX_CLOCK_DESK_ZONES { out.push(move change) }
+    }
+    out
+}
+
+/// One undoable edit for every clock and timed start of the named zones.
+priv fn refresh_zones_plan(zones: [str], show: freemix.engine.ShowState, answers: [ClockZoneAnswer]) -> Result<ClockDeskPlan, ControlRefusal> {
+    let clocks: Vec<freemix.model.ProductionClockZone> = []
+    let starts: Vec<freemix.clock.ZoneRules> = []
+    for zone in zones {
+        let used = false
+        let fresh: Result<freemix.clock.ZoneRules, ClockZoneFault> = .Err(.Unavailable)
+        for answer in answers { if answer.name == zone { fresh = answer.rules.clone() } }
+        for row in show.clocks {
+            let (.Some(saved), .Some(old)) = (row.saved.clone(), row.zone.clone()) else { continue }
+            if old.name != zone { continue }
+            used = true
+            // The old rules are no answer here: this is to replace them.
+            match fresh {
+                .Ok(rules) => clocks.push(freemix.model.ProductionClockZone { clock: saved.id, rules: rules.clone() }),
+                .Err(why) => return .Err(zone_refusal(why.clone())),
+            }
+        }
+        if show.playlist.times is .Some(times) && times.rules(zone).is_some() {
+            used = true
+            match fresh { .Ok(rules) => starts.push(rules.clone()), .Err(why) => return .Err(zone_refusal(why.clone())) }
+        }
+        if !used { return .Err(clock_refusal(.NotFound, "zones", "unknown_zone", "nothing in the show uses this time zone")) }
+    }
+    .Ok(.Zones { clocks, starts })
+}

@@ -69,11 +69,16 @@ priv fn exporter() -> ReplayExporter fails { ReplayIoError } {
     ReplayExporter.new(ReplayExportSettings { width: W, height: H })?
 }
 
-/// Steps until the job ends, for at most about 30 seconds.
+/// Steps until the job ends, for at most two minutes: a busy machine may starve the encoder.
 priv fn run(mut e: ReplayExporter, mut s: ReplayStore) -> ExportStep
     needs { std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks } fails { ReplayIoError } {
-    for _ in 0..6000 {
+    let until = std.sys.Clock.now() + 120_000_000_000
+    let last = ExportStep.Idle
+    while std.sys.Clock.now() < until {
         let step = e.step(mut s, 5000)?
+        // The same frame again means the encoder's queue is full.
+        if step == last { std.sys.Clock.sleep(std.time.millis(1)) }
+        last = step.clone()
         match step {
             .Rendering { .. } => (),
             .Finishing { .. } => std.sys.Clock.sleep(std.time.millis(5)),
@@ -176,7 +181,8 @@ test "a two-camera reel exports to a real MP4 and only then frees its media" {
             assert run(mut e, mut s)? is .Failed { .. }
             let names: Vec<str> = []
             for f in std.sys.Fs.list(dir)? { names.push(f.name.clone()) }
-            assert names == ["goal.mp4", "replay"]
+            names.sort()
+            assert names == ["goal.mp4", "goal.mp4.clips.json", "replay"]
         }
     } }
 }

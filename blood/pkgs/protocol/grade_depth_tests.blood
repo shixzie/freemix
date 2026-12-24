@@ -1,0 +1,46 @@
+namespace freemix.protocol
+
+priv fn gdw_values(depth: Option<freemix.color.GradeDepth> = .None) -> GradeDeskValues {
+    GradeDeskValues { exposure: -250, contrast: 1_100, saturation: 900, temperature: 7_200, tint: -40, depth }
+}
+
+test "grade depth: a grade without the new parts is written as it was before them" {
+    let old = "{\"exposure\":-250,\"contrast\":1100,\"saturation\":900,\"temperature\":7200,\"tint\":-40}"
+    assert std.json.encode(gdw_values()) == old && std.json.decode<GradeDeskValues>(old)? == gdw_values()
+    let project = "{\"exposure_millistops\":-250,\"contrast_milli\":1100,\"saturation_milli\":900,\"temperature_kelvin\":7200,\"tint_milli\":-40}"
+    let kept = freemix.model.GradeValues { exposure_millistops: -250, contrast_milli: 1_100, saturation_milli: 900, temperature_kelvin: 7_200, tint_milli: -40 }
+    assert std.json.encode(kept) == project && std.json.decode<freemix.model.GradeValues>(project)? == kept
+    let lut = freemix.model.ProjectLut { id: 3, name: "Film", kind: .ThreeD, size: 33 }
+    assert !std.json.encode(lut).contains("hash") && lut.file() == "3.cube"
+}
+
+test "grade depth: wheels, curves and a LUT travel in one spelling and within their limits" {
+    let wheels = freemix.color.GradeWheels.neutral()
+    wheels.lift.blue = -50_000
+    let curves = freemix.color.GradeCurveSet { green: freemix.color.grade_curve("0,0 5000,6000 10000,10000") }
+    let whole = freemix.color.GradeDepth { wheels: .Some(wheels), curves: .Some(curves), lut: .Some(freemix.color.GradeLutUse { lut: 3, mix: 400 }) }
+    let command = GradeDeskCommand { operation: .Set { target: .Program, values: gdw_values(.Some(whole)) } }
+    command.validate()?
+    let text = std.json.encode(command)
+    assert text.contains("\"curves\":{\"green\":\"0,0 5000,6000 10000,10000\"}") && std.json.decode<GradeDeskCommand>(text)? == command
+    for bad in ["0,0 5000,6000 5000,7000 10000,10000", "1,0 10000,10000", "0,0 10000,10001", "0,0  10000,10000", "0,0", ""] {
+        let sent = text.replace("0,0 5000,6000 10000,10000", bad)
+        assert (try std.json.decode<GradeDeskCommand>(sent)).is_err()
+    }
+    for part in 0..4 {
+        let wrong = whole
+        let w = wheels
+        if part == 0 { w.power.red = 99_999 } else if part == 1 { w.lift.master = 1_000_001 }
+        wrong.wheels = .Some(w)
+        if part == 2 { wrong.lut = .Some(freemix.color.GradeLutUse { lut: 3, mix: 1_001 }) }
+        if part == 3 { wrong.lut = .Some(freemix.color.GradeLutUse { lut: 0, mix: 1 }) }
+        assert (try gdw_values(.Some(wrong)).validate()).is_err()
+    }
+    let import = GradeDeskCommand { operation: .LutImport { name: "Film", asset: "asset://looks/film.cube" } }
+    import.validate()?
+    assert import.imports_lut() && import.token() == "grade_lut_import" && std.json.decode<GradeDeskCommand>(std.json.encode(import))? == import
+    for asset in ["asset://looks/film.png", "asset://../film.cube", "/Users/me/film.cube", "asset://", ""] {
+        assert (try GradeDeskCommand { operation: .LutImport { name: "Film", asset: asset.clone() } }.validate()).is_err()
+    }
+    assert (try GradeDeskCommand { operation: .LutRemove { lut: 0 } }.validate()).is_err()
+}

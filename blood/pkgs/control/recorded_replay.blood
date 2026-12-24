@@ -68,6 +68,11 @@ priv fn observe_program(mut core: ControlCore) {
     core.recorded_replay = .Some(move binding)
 }
 
+/// The input that was last on Program without being a replay, while it exists.
+pub fn ControlCore.last_live_program(core: ControlCore) -> Option<freemix.types.InputId> {
+    if core.recorded_replay is .Some(binding) { binding.live } else { .None }
+}
+
 /// Identifies a continuous stay on Program, even across unrelated edits.
 /// A cut away and back between two frame callbacks invalidates older ends.
 pub fn ControlCore.on_air_generation(core: ControlCore) -> u64 {

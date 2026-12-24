@@ -1,0 +1,106 @@
+namespace freemix_cli_main
+
+// Modules and run logs from the command line and for agents. The daemon here
+// keeps the pieces and answers as `freemix.control` does; that package tests
+// the real one with the same module.
+
+/// tools/e2e/wasm/cutter.c
+priv const SWT_CUTTER: str = "AGFzbQEAAAABEQRgAn9/AGAAAX9gAX4AYAAAAlAECmZyZWVtaXhfdjEDbG9nAAAKZnJlZW1peF92MQ1wcm9ncmFtX2lucHV0AAEKZnJlZW1peF92MQNjdXQAAApmcmVlbWl4X3YxBHdhaXQAAgMCAQMEBQFwAQEBBQMBAAEGCAF/AUGQyAALBxACBm1lbW9yeQIAA3J1bgAECjMBMQBBgIiAgABBCxCAgICAAANAEIGAgIAAQQNvQQFqQQAQgoCAgABCBRCDgICAAAwACwsLEwEAQYAICwxjdXR0ZXIgcnVucwA="
+
+/// The module with a custom section that makes it take two pieces.
+priv fn swt_large() -> Vec<u8> {
+    let out = std.enc.base64_decode_vec(SWT_CUTTER, .Standard) ?? []
+    // 40,002 bytes: a name of one letter, then filler.
+    for b in [0u8, 0xc2, 0xb8, 0x02, 1, 'x'] { out.push(b) }
+    for i in 0..40_000u64 { out.push((i % 251).to_u8()) }
+    out
+}
+
+priv fn pt_module(mut s: DtState, server: freemix.protocol.ServerIdentity, id: str, piece: freemix.protocol.ScriptModulePiece) -> str {
+    if !s.role.allows_edit() { return dt_error(id, "permission_denied") }
+    if piece.offset == 0 { s.prod.module = [] }
+    if s.prod.module.len() == piece.offset { for b in std.enc.base64_decode_vec(piece.data, .Standard) ?? [] { s.prod.module.push(b) } }
+    let state = freemix.protocol.ScriptModuleState { sha256: piece.sha256.clone(), received: s.prod.module.len() }
+    if state.received == piece.bytes {
+        match freemix.script.load_wasm_script(s.prod.module) {
+            .Ok(script) => if script.sha256 == piece.sha256 { state.source = .Some(script.manifest.clone()) },
+            .Err(why) => state.problem = .Some(why.clone()),
+        }
+    }
+    dt_line(.ScriptDesk(freemix.protocol.ScriptDeskMessage { request_id: id.clone(), server: server.clone(), revision: s.revision,
+        frame: 5, reply: .Module { module: state } }))
+}
+
+priv fn pt_log(s: DtState, server: freemix.protocol.ServerIdentity, id: str, script: u64, after: u64) -> str {
+    let lines: Vec<freemix.protocol.ScriptLogLine> = []
+    for row in [(3u64, "started", ""), (4, "said", "it \u{202e}runs"), (5, "failed", "why")] {
+        if row.0 > after { lines.push(freemix.protocol.ScriptLogLine { line: row.0, run: 8, script, frame: 90, kind: row.1.clone(), text: row.2.clone() }) }
+    }
+    dt_line(.ScriptDesk(freemix.protocol.ScriptDeskMessage { request_id: id.clone(), server: server.clone(), revision: s.revision,
+        frame: 5, reply: .Log { log: freemix.protocol.ScriptLogPage { lines, more: false } } }))
+}
+
+test "wasm scripts: the command line takes a module by option or word, only where a script is saved" {
+    let by_option = remote_parsed("127.0.0.1:9 script create --wasm /a/b.wasm 5 Cutter --as-admin")?
+    assert by_option == remote_parsed("127.0.0.1:9 script create 5 Cutter wasm:/a/b.wasm --as-admin")?
+    assert by_option.action is .Production { call } && call.role == .Admin &&
+        call.action == .Script(.Create { script: 5, name: "Cutter", source: .Module("/a/b.wasm") })
+    assert remote_parsed("127.0.0.1:9 script edit 5 --wasm b.wasm")?.action is .Production { .. }
+    let log = remote_parsed("127.0.0.1:9 script log 5 after:7 --json")?
+    assert log.action == .Production { call: ProductionCall { action: .Script(.Log { script: .Some(5), after: 7 }), role: .Operator, repeat: .None } }
+    for bad in ["script run 5 --wasm a", "scripts --wasm a", "script create 5 A text:cut --wasm a", "script create 5 A --wasm", "clock start 1 --wasm a",
+        "script log 0", "script log 5 6", "script log after:x", "script log 5 --key a"] {
+        assert remote_refused("127.0.0.1:9 ${bad}")
+    }
+}
+
+test "wasm scripts: the command line sends the pieces, then saves the script the daemon described" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(pt_show()) } {
+        provide { DtNet } {
+            let whole = swt_large()
+            let raw: [u8] = whole
+            std.sys.Fs.write_atomic("cutter.wasm", raw)?
+            let cut: [u8] = whole[0..200]
+            std.sys.Fs.write_atomic("broken.wasm", cut)?
+            for name in ["none.wasm", "broken.wasm"] {
+                let out = pt_files("script create 5 New --wasm ${name}")?
+                assert out.exit_code == 1 && !out.stderr.contains(name) && DtDaemon.commands().is_empty()
+            }
+            let done = pt_files("script create --wasm cutter.wasm 5 Cutter")?
+            assert done.exit_code == 0 && done.stdout.contains("may=state,wait,switch")
+            let .Ok(script) = freemix.script.load_wasm_script(whole) else { assert false; return }
+            assert script.bytes > freemix.protocol.MAX_SCRIPT_MODULE_PIECE
+            assert DtDaemon.commands()[0].payload == .SetScript { script: 5, position: .None,
+                spec: freemix.protocol.ScriptSpec { name: "Cutter", source: script.manifest.clone() } }
+            let log = dt_run("script log 5 after:3")?
+            assert log.stdout.contains("4 frame=90 script=5 run=8 said: it \\u{8238}runs\n5 frame=90") && !log.stdout.contains("started")
+        }
+    }
+}
+
+test "wasm scripts: an agent sends a module, saves its script and reads the log, but writes no text" {
+    let packed = SWT_CUTTER
+    let bytes = std.enc.base64_decode_vec(packed, .Standard) ?? []
+    let .Ok(script) = freemix.script.load_wasm_script(bytes) else { assert false; return }
+    let args = "{\"sha256\":\"${script.sha256}\",\"bytes\":${bytes.len()},\"data\":\"${packed}\"}"
+    let piece = freemix.protocol.ScriptModulePiece { sha256: script.sha256.clone(), bytes: bytes.len(), offset: 0, data: packed }
+    assert apt_ask("scripts.send", args) == .Some(.ScriptDeskRequest(freemix.protocol.ScriptDeskRequest { request_id: "q", module: .Some(piece) }))
+    let state = freemix.protocol.ScriptModuleState { sha256: script.sha256.clone(), received: bytes.len(), source: .Some(script.manifest.clone()) }
+    assert apt_read("scripts.send", args, apt_scripts(.Module { module: state.clone() })).contains("needs state, wait, switch")
+    state.source = .None
+    state.problem = .Some("byte 9: SIMD is not supported")
+    assert apt_read("scripts.send", args, apt_scripts(.Module { module: state.clone() })) == "error invalid_module"
+    state.sha256 = std.text.repeat("0", 64)
+    assert apt_read("scripts.send", args, apt_scripts(.Module { module: state })) == "error invalid_reply"
+    for bad in ["{\"sha256\":\"AB\",\"bytes\":5,\"data\":\"AAAA\"}", "{\"sha256\":\"${script.sha256}\",\"bytes\":300000,\"data\":\"AAAA\"}"] {
+        assert !apt_refused("scripts.send", bad).is_empty()
+    }
+    let save = "{\"script\":\"5\",\"name\":\"Cutter\",\"manifest\":${std.json.encode(script.manifest)}}"
+    assert apt_change("scripts.module", save) is .Some(.SetScript { script: 5, spec, .. }) && spec.source == script.manifest
+    assert !apt_refused("scripts.module", "{\"script\":\"5\",\"name\":\"A\",\"manifest\":\"cut 1\"}").is_empty()
+    assert apt_ask("scripts.log", "{\"script\":\"5\",\"after\":\"9\"}") ==
+        .Some(.ScriptDeskRequest(freemix.protocol.ScriptDeskRequest { request_id: "q", script: .Some(5), log: .Some(9) }))
+    let line = freemix.protocol.ScriptLogLine { line: 10, run: 8, script: 5, frame: 90, kind: "said", text: "hello" }
+    let read = apt_read("scripts.log", "{}", apt_scripts(.Log { log: freemix.protocol.ScriptLogPage { lines: [line], more: true } }))
+    assert read.contains("\"text\":\"hello\"") && read.contains("\"next_after\":\"10\"") && read.contains("\"more\":true")
+}

@@ -13,7 +13,7 @@ priv fn gg_other() -> http.TestReq {
 
 test "guest gate: a stranger's body is never asked for" {
     provide { std.sys.Clock.Test, GuestDice, GuestBodyNeighbour, GuestDeskProbe } { provide { freemix.guest.GuestLobby.Live } {
-        provide { freemix.guest.MediaLinks.Live } { provide { GuestRoutes(true), GuestMediaRoutes(true) } {
+        provide { freemix.guest.MediaLinks.Live } { provide { freemix.guest_media.GuestRtc.Off, GuestRoutes(true), GuestMediaRoutes(true) } {
             provide { http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443) } {
                 let server = http.TestServer.new()?
                 let made_up = "${freemix.guest.MEDIA_KEY_PREFIX}${GP_HEX}"
@@ -60,7 +60,7 @@ test "guest gate: a stranger's body is never asked for" {
 
 test "guest gate: a guest gets through, and the key stops with the connection" {
     provide { std.sys.Clock.Test, GuestDice, GuestBodyNeighbour, GuestDeskProbe } { provide { freemix.guest.GuestLobby.Live } {
-        provide { freemix.guest.MediaLinks.Live } { provide { GuestRoutes(true), GuestMediaRoutes(true) } {
+        provide { freemix.guest.MediaLinks.Live } { provide { freemix.guest_media.GuestRtc.Off, GuestRoutes(true), GuestMediaRoutes(true) } {
             provide { http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443) } {
                 let server = http.TestServer.new()?
                 assert server.call(gr_seat("/v1/guest/link", "{}")).status == 200
@@ -87,7 +87,7 @@ test "guest gate: a guest gets through, and the key stops with the connection" {
 
 test "guest gate: without TLS or guests nothing is read" {
     provide { GuestBodyNeighbour, GuestDeskProbe, freemix.guest.MediaLinks.Off } {
-        provide { GuestRoutes(false), GuestMediaRoutes(false) } { provide { http.Exchange.FromApp, GuestGate(false, gg_hosts(), 8443) } {
+        provide { freemix.guest_media.GuestRtc.Off, GuestRoutes(false), GuestMediaRoutes(false) } { provide { http.Exchange.FromApp, GuestGate(false, gg_hosts(), 8443) } {
             let server = http.TestServer.new()?
             for req in [gr_seat("/v1/guest/act", "{}"), gm_req("sound", "x", gm_body(1, []))] {
                 let answer = server.call(req.clone().expect_continue())

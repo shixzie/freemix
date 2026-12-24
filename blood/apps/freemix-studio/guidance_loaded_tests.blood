@@ -1,0 +1,35 @@
+namespace freemix_studio_main
+
+priv fn loaded_entry() -> GuideEntry {
+    GuideEntry { id: "t", first: 1, count: 2, need: .Open, name: freemix.ui.guide_text("Recorder {n}", "Grabador {n}"), what: freemix.ui.guide_text("Starts it.", "Lo inicia.") }
+}
+
+priv fn loaded_files(rows: [(str, str)]) -> GuideFiles {
+    let text = "msgid \"\"\nmsgstr \"\"\n\"Language: ar\\n\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n"
+    for row in rows { text.push("\nmsgctxt \"${freemix.catalog.catalog_id("studio", row.0)}\"\nmsgid \"${row.0}\"\nmsgstr \"${row.1}\"\n") }
+    let (loaded, bad) = freemix.catalog.catalog_from_po("ar.po", "ar", text)
+    assert bad.is_empty()
+    let .Some(c) = loaded else { return GuideFiles {} }
+    let out = GuideFiles { files: [move c].to_vec() }
+    guide_files_use(mut out, "ar-EG")
+    out
+}
+
+test "catalogs: a loaded language explains a control as a whole or not at all" {
+    let rows = [("Recorder {n}", "المسجل {n}"), ("Starts it.", "يبدأ التسجيل."), ("Key", "مفتاح")]
+    let files = loaded_files(rows)
+    let .Some(locale) = guide_file_locale(files, "ar_EG.UTF-8") else { assert false; return }
+    assert locale.direction == .RightToLeft && guide_file_locale(files, "de").is_none()
+    let lines = guide_loaded_lines(files, loaded_entry(), locale, 2, "", "⌘2")
+    assert lines == ["المسجل \u{2068}2\u{2069}. يبدأ التسجيل.", "مفتاح: \u{2068}⌘2\u{2069}"]
+    // Without the word for the key, nothing of it is Arabic.
+    assert guide_loaded_lines(loaded_files(rows[0..2]), loaded_entry(), locale, 2, "", "⌘2")[0] == "Recorder \u{2068}2\u{2069}. Starts it."
+    assert guide_loaded_lines(GuideFiles {}, loaded_entry(), freemix.ui.guide_locale(.Es), 2, "", "") == ["Grabador 2. Lo inicia."]
+}
+
+test "catalogs: Studio takes a language of a file only with its folder" {
+    let open = t_options(["--project", "a.freemix", "--outputs", "--lang", "de", "--locale-dir", "/l"].to_vec())?
+    assert open.language.is_none() && open.language_tag == .Some("de") && open.locale_dir == .Some("/l")
+    assert t_parse_fails(["--project", "a.freemix", "--outputs", "--lang", "de"].to_vec())
+    assert t_parse_fails(["--project", "a.freemix", "--outputs", "--locale-dir"].to_vec())
+}

@@ -1,0 +1,280 @@
+namespace freemix.network
+
+// The streams below were written by libvmx's own encoder, built from
+// https://github.com/openmediatransport/libvmx (MIT), and the hashes are of
+// the pictures its own decoder makes of them (arm64 build). No peer is here.
+
+priv struct VmxSample {
+    width: u32
+    height: u32
+    /// 64-bit FNV-1a of the UYVA, PA16 and small UYVA pictures. Zero where
+    /// libvmx leaves a sample unwritten.
+    whole: u64
+    deep: u64
+    small: u64
+    /// Bytes up to the end of the DC streams, which is what a preview sends.
+    dc_bytes: u64
+    hex: Vec<str>
+}
+
+priv fn vmx_samples() -> Vec<VmxSample> {
+    [
+        // ramp in every plane, odd block counts
+        VmxSample {
+            width: 18, height: 24, whole: 11031189995327388686, deep: 8412266237810073288, small: 8598070299036077553,
+            dc_bytes: 102, hex: ["013c023400000000320002810059801cd0050200fb00002208038a002858013680003608016e800e760070a000a080281007120048800502009a40270000000068000a0400a18008d3c000",
+            "3a08018a800dd78000138200216800d37800220805040f000ba7c054000000c8a0f88a0f86d89710a2d28242283e2283e1f62cb10a2d2823c8a0f8f652cedc5b8252283e13672ce5716e09",
+            "00c8a0f85d893ce52c5b8252283e17624f394b16dc1180c8a0f88a0f8d6450744507c4507cad41d04b000000c8a0f88a0f82762cb10a2c8a038cc8a0f85d893ce52c5b80a4c8a0f86d8b13",
+            "39cb16dc0518c8a0f8e720c314e5de892aa6e54929db85c30728b1c4396d959dbb729dd25bdd25694ca032c0"],
+        },
+        // noise at the finest quality
+        VmxSample {
+            width: 16, height: 16, whole: 9765327168144558569, deep: 13053422463816874173, small: 10092983767392457130,
+            dc_bytes: 28, hex: ["0162011500000004e090180d003d280b1000107a06d0140b0084012f53030000c1f01281483d121a02c83407c0520e01642004805c14120440543c1160e83628360400a833078088198733",
+            "83106605210402304c0aa0a036100420bc830261706c088e3ce2c61481409e280e230159009804e0268e0661e03b82307a08c0c82819878190a0401f07c09c1d81743c1f0802163009a0a0",
+            "30170c0200744424602e04430520e0d428140f08044a1d142d026c08c08c0a01602c818c0ac0670f02305a0900ac0ace0640580780220300501b1a0905064202c6901d83306a0bc4832282",
+            "105008058321c15382307a0d03e303ac3a84b304448230d8c581100821602f8310460d079c3a122943c0c010811702885009e05b0440640348124281307434262c3404d05e110b035ca281",
+            "482e0882c120c4200cc18181402a0894304306c2244cc1b81701c00da04208018844e151c0560b07c2830150600981618502806c138f04c0bc3e0ac26049101702b837204c221802002b08",
+            "86840b40c41c870a161c83698251784c382f0110280e00bc0b2832043011e131e403602e04a1a1c0670760801d0220f9880c46868300c0198440da04507e0e4e1e040c12a1e24100805870",
+            "963c50446054c1a30b0b84448540c1c8907c0631c0550700610200a0481b07a04b0e81282081c070084404644058050341d0b0e8483c1602002304c160481c4707024c1060c426704c4080",
+            "4811b0521a2868813a011a088c60420cc1283a06c0e8260f40962c702c42408c709011860110c0d00921a285c1901440860ac08a2c3481685048581803204808ca1c40908171c282420170",
+            "f38d04408180c3e370a00df02885c08a0a022058c8851f0460f81a8904a0a8c0cc263079c241840d41583a0700541a1b181b0f044279c3641a0b4260fccc482c089878ec3a4c1f81100ae0",
+            "ec120220e8300e2090a02a860a3c170242103c1b07c1b3864200c0c0900a6340f01e382707040461f0500fc24160c891050e60f808c14088b056150660941384043c0c20841203f0760510",
+            "68341683f0e02a04e281f0250e83d04a350700980401a1a090d1604a0260164783c3850e04a06c347b02d04c2a15306050d0481a624120642a190461c0a06c218350540941b82604a08809",
+            "e0620d01640b04d86c68503f8405817c1a86c24160881a410819c10e14046098c40f09650228280a82860b4240883c0d478240b0682e331c5c40"],
+        },
+        // full swing edges, coarse
+        VmxSample {
+            width: 32, height: 32, whole: 9548813245688837925, deep: 16780016659073665829, small: 9771868210931397757,
+            dc_bytes: 131, hex: ["0134023c00000000380000db1001b600036c7001b600036c4006d8000080800db1c006d8000080800db1c006d80000380000db1001b600036c7001b600036c4006d8003c00000000380000",
+            "db1001b600036c7001b600036c4006d8000080800db1c006d8000080800db1c006d80000380000db1001b600036c7001b600036c4006d8000c0000008020008040008040008020000c0000",
+            "00802000804000804000802000"],
+        },
+        // coarse DC, extended header
+        VmxSample {
+            width: 32, height: 16, whole: 15380713598112371507, deep: 1353354181314094885, small: 9312817539535569181,
+            dc_bytes: 49, hex: ["0303015a012800000001cc05b031818c023c05b031818c0d816c0b405b0d816c0b405b01cc05b031818c023c05b031818cb4000000c29677391c5b504818b42272c6160942d21e20918e09",
+            "0316c54e48c2412852cee7238b6a090316854e58c2c1285a43c41231c12062d889c9184824c29677391c5b504818b42272c61609429677391c5b504818b42a72c6160900c29677391c5b50",
+            "4818b42272c61609429677391c5b504818b42a72c6160900c29677391c5b504818b42272c6160942d21e20918e090316c54e48c2412852cee7238b6a090316854e58c2c1285a43c41231c1",
+            "2062d889c9184824"],
+        },
+        // Two fields. At 16 wide libvmx 2025 loses the chroma of its own P216, so 32.
+        VmxSample {
+            width: 32, height: 480, whole: 3760305425983624869, deep: 7934860098049979141, small: 6640829735017550037,
+            dc_bytes: 933, hex: ["02341e1b000000001001fff8ffff00396002d10061a00c3400474002d10061a00c341b000000001001fff8ffff00396002d10061a00c3400474002d10061a00c341b000000001001fff8ff",
+            "ff00396002d10061a00c3400474002d10061a00c341b000000001001fff8ffff00396002d10061a00c3400474002d10061a00c341b000000001001fff8ffff00396002d10061a00c340047",
+            "4002d10061a00c341b000000001001fff8ffff00396002d10061a00c3400474002d10061a00c341b000000001001fff8ffff00396002d10061a00c3400474002d10061a00c341b00000000",
+            "1001fff8ffff00396002d10061a00c3400474002d10061a00c341b000000001001fff8ffff00396002d10061a00c3400474002d10061a00c341b000000001001fff8ffff00396002d10061",
+            "a00c3400474002d10061a00c341b000000001001fff8ffff00396002d10061a00c3400474002d10061a00c341b000000001001fff8ffff00396002d10061a00c3400474002d10061a00c34",
+            "1b000000001001fff8ffff00396002d10061a00c3400474002d10061a00c341b000000001001fff8ffff00396002d10061a00c3400474002d10061a00c341b000000001001fff8ffff0039",
+            "6002d10061a00c3400474002d10061a00c341b000000001001fff8ffff00396002d10061a00c3400474002d10061a00c341b000000001001fff8ffff00396002d10061a00c3400474002d1",
+            "0061a00c341b000000001001fff8ffff00396002d10061a00c3400474002d10061a00c341b000000001001fff8ffff00396002d10061a00c3400474002d10061a00c341b000000001001ff",
+            "f8ffff00396002d10061a00c3400474002d10061a00c341b000000001001fff8ffff00396002d10061a00c3400474002d10061a00c341b000000001001fff8ffff00396002d10061a00c34",
+            "00474002d10061a00c341b000000001001fff8ffff00396002d10061a00c3400474002d10061a00c341b000000001001fff8ffff00396002d10061a00c3400474002d10061a00c341b0000",
+            "00001001fff8ffff00396002d10061a00c3400474002d10061a00c341b000000001001fff8ffff00396002d10061a00c3400474002d10061a00c341b000000001001fff8ffff00396002d1",
+            "0061a00c3400474002d10061a00c341b000000001001fff8ffff00396002d10061a00c3400474002d10061a00c341b000000001001fff8ffff00396002d10061a00c3400474002d10061a0",
+            "0c341b000000001001fff8ffff00396002d10061a00c3400474002d10061a00c3423000000802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e4230000",
+            "00802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e423000000802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e4",
+            "23000000802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e423000000802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a2",
+            "48a0e423000000802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e423000000802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e89",
+            "2383a248a0e423000000802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e423000000802000804000804000c96e0ec92283a248e0e892283a25b83b24",
+            "8a0e892383a248a0e423000000802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e423000000802000804000804000c96e0ec92283a248e0e892283a25",
+            "b83b248a0e892383a248a0e423000000802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e423000000802000804000804000c96e0ec92283a248e0e892",
+            "283a25b83b248a0e892383a248a0e423000000802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e423000000802000804000804000c96e0ec92283a248",
+            "e0e892283a25b83b248a0e892383a248a0e423000000802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e423000000802000804000804000c96e0ec922",
+            "83a248e0e892283a25b83b248a0e892383a248a0e423000000802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e423000000802000804000804000c96e",
+            "0ec92283a248e0e892283a25b83b248a0e892383a248a0e423000000802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e4230000008020008040008040",
+            "00c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e423000000802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e4230000008020008040",
+            "00804000c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e423000000802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e4230000008020",
+            "00804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e423000000802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e4230000",
+            "00802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e423000000802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e4",
+            "23000000802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a248a0e423000000802000804000804000c96e0ec92283a248e0e892283a25b83b248a0e892383a2",
+            "48a0e4"],
+        },
+        // ten bit source
+        VmxSample {
+            width: 24, height: 40, whole: 7690942926142997156, deep: 784110738085822413, small: 0,
+            dc_bytes: 133, hex: ["015a032700000003580bc0460530e054003d7803e20075e00e58003ba803720023e801250004202881d818c1203a2c00000001fe03e80438c01b428000110a0048a002668015e000106600",
+            "e3001f780126000150011901d405702b80480023000000040014b01b000214bc003e3803660075380010c60047e00212e002f02c00d7801b67c01f030000c7a1620a6183470c14848f30c4",
+            "2030c714a24ea882b288179c50a30d16622ca2c56c50e080814248f2a2510685451c88a2478ec40d08850614a30c34c2466cc86881291c48b62d3148a373637268e9a2e8a9e6088c6620a1",
+            "0130a042887214a1128f3918b385ca305886219c86c88206c854f4248c4a39122347261ba088c31479cc6ce218ad31c71f9c828e305a12621c68830928c1424e349988256638d14e85249e",
+            "1d1c60a8745973634ec8988430ad0b08e20e545cc99c625b2858e72188c4891794c521da7a58410a1e53e520a1da4d1848ad9c84c508ce628499050d1ac59d18db1f9320b10313083a3119",
+            "00c60b1a71186881138b3942e208173e412244999c49862226111628e63ba162c79ca3339859d18a64dab02ca3b418390c204040a85e3840829f4659051731d0b10616c590c51043892a48",
+            "e91169b232970b0f090402a28e8cf20b630e1219881a8a43152430e6d092a1224c2c98b42198a3191e250b12b425605f1c608090810c62108ca3d91984091864914c462083048f16cc8852",
+            "14a4d1042290e42e47bde0c36387840e2478a20c294247267214e5d10718698e76c49c32850b1254c41848829ca7390a62e2716deb02f88388618424a439cf8445b390598e43e24e42e721",
+            "8824ac5119d968ccc648b9510a252caf081422638c208106122cc7304020ca131f902424e388528a2848d9c72c519262b106cc8426768e749501747146618ca620a7a1a4cc88f2b4666485",
+            "9c4a102109626994c52910b62b332e523314a0cc418c24878488385893910e428c6184428e2c68c41039c851484989844c9910b3081824db29ce513b62f0c880918e103312305970cb3082",
+            "040e2078b21c524465446410210c232a33090912410415b297294acb6d8f3a09b20a389452317a3e114273a08131d890808179d94ab08220fc78b48bb3904b211d0d62c279c68c08844e11",
+            "284022d8f163312569b315070421890b47107165291e30cf2919710c94d6150a8e0d8c63c817080c1e242a2468c14d14e3420410103942e24a2c43c5a65d10b428e846841988a3ed2d9822",
+            "15ccccb19b143063c4a204508c68921f390404d8bcc2d144e2d0c102482da466b32264281b030000c2e1308b2660963c85091da461231320459d9b2068e73055841a1051261424633aca25",
+            "e8508269eb79082c48e58b09102061e612388414538b20d10c509086621d18830ac98d1876259cb94a73951c698a5c361c1041e38242ce408a0c10e51e41631e6ca24e51634489384f168c",
+            "388644c484c82b394ac4646528979338e16126462840a1b8b183c6b210ac81808a1224a878c298a5211e8207d2122289b218872111164c3a459828c362886294b8e163504851c60a144148",
+            "e721b123078b30a323b629b20b4d32896459099b4176282230a151c38e202638568699946e2759c490a66246107e34418e4ccc843959d323294add00ce50894e408218386081e4364c6e71",
+            "65d05443105124265299a2328914412d119ca514416778b7bc0bb840530a04852cac2051e463d90c8a349a184322948db1251888c6313662e6d99ba7608859c78a148c4c50ace2049720c6",
+            "28465250931c666430c2c50b3bc8344083378a1052d19b212808e34a2c606366c42ce13799d9ccf628c531712111e135acdb441ac9add1969d80c4a1a9930a091f8d331224e24430a0b143",
+            "4591a321224c630d089ca8790205148e30ecef4565673e75818ce87850160da12ca530f314a3469058d2e420e6428946da48a6290e20e51224e24514c52975ab1250c051a12710c2038434",
+            "8a382271c6cc41e3f1a5214841c13218a30851024c1010531c85485892652a6f02f9c68b6142945840a2b2844c2840cda633314c8a6c4644430c2510c3b214e8a423795ca0c27848202cc7",
+            "c73398236113b08058c3ce20504348f982228e20421e2450908950d4433439a22d699f0907458241031e6125106c8716c8285886c51848916c489594c609093886766142d32a2b3331d1a9",
+            "d1c684461c61c6844618267c51ca20c4789cc19390433848a728a1cc40d6c834e61a258842d94c7146119596878c3090a8671061a6a3e6420415624c8c7d0d14420b125c49060f2091220e",
+            "866665c873a1693588088b1c2b32c263440918766158b28c20e318c4c40a1246231d9743c70828d14444cd4245a66cad6cc136d9520b1049d230e223b14c49e991641671c538919ba0831c",
+            "34493179c49ce8864b209a010000d190456d238bc5b67105161448a163109a2a1c419881394202518431e6214714d90c47a369628c414100b0418c620498c359ce103e29d0ad22891ac40b",
+            "141031c4184104149893e103b36205919345c79c2a09c2834239994c2068b420410e2478b098a290c746c40f38d6c9b2144b318a462510c41075a21d406000c5183608071d8f298ac68e08",
+            "0b33461038cd8e105441c4163cc43b3b1194509122c494e71c8594a9d10827030b4c5071b65389670ae2cba168410e420404144191cac84c87314b911041d18e665234c872c04000ce3078",
+            "202881e614143891a64409e101c61b844d9a8e4cc286313a1234710c2d319420a136b232933bc0be3468f38518b38e3b263d1188ca42e629c8248ce285ec7884887443239ca4c84a35129b",
+            "8080c20382638408098f62998c2861cc644c8cc420845687148c88a2b122c40d318811104491c4118a1076cb840c7080c199309b3881c3342460c1f9d90e89882150830ec41051589794a3",
+            "53290e52a3e7214961809020098dd0a410185cc344b661e6663184e88b78f6202221905951440a3620995d359919406000"],
+        },
+    ]
+}
+
+@overflow(wrap)
+priv fn vmx_hash(d: [u8]) -> u64 {
+    let h: u64 = 14_695_981_039_346_656_037
+    for b in d { h = (h ^ b.to_u64()) * 1_099_511_628_211 }
+    h
+}
+
+priv fn vmx_nibble(b: u8) -> u8 { if b >= 97 { b - 87 } else { b - 48 } }
+
+priv fn vmx_bytes(hex: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for line in hex {
+        let text = std.bytes.of_str(line)
+        for i in 0..text.len() / 2 { out.push(vmx_nibble(text[i * 2]) * 16 + vmx_nibble(text[i * 2 + 1])) }
+    }
+    out
+}
+
+priv fn vmx_frame(width: u32, height: u32, data: Vec<u8>, bits: u32) -> OmtVideoFrame {
+    OmtVideoFrame {
+        timestamp: 77, codec: .Vmx1, width, height, frame_rate_num: 60, frame_rate_den: 1, aspect_ratio: 1.5,
+        flags: OmtVideoFlags { bits }, color_space: .Bt709, data: data.clone(), metadata: [],
+    }
+}
+
+test "omt vmx: pictures match the reference decoder bit for bit" {
+    let seen: u64 = 0
+    for s in vmx_samples() {
+        let data = vmx_bytes(s.hex)
+        let pixels = s.width.to_u64() * s.height.to_u64()
+        let .Some(keyed) = omt_decode_vmx(vmx_frame(s.width, s.height, data, 2)) else { assert false; return }
+        assert keyed.codec == .Uyva && keyed.data.len() == pixels * 3 && keyed.timestamp == 77
+        assert vmx_hash(keyed.data) == s.whole
+        keyed.validate()?
+        // Without the flag the alpha plane in the stream is passed over.
+        let .Some(plain) = omt_decode_vmx(vmx_frame(s.width, s.height, data, 0)) else { assert false; return }
+        assert plain.codec == .Uyvy && plain.data == keyed.data[0..pixels * 2].to_vec()
+        plain.validate()?
+        seen += 1
+    }
+    assert seen == 6
+}
+
+test "omt vmx: high bit depth pictures match the reference decoder bit for bit" {
+    for s in vmx_samples() {
+        let data = vmx_bytes(s.hex)
+        let pixels = s.width.to_u64() * s.height.to_u64()
+        let .Some(keyed) = omt_decode_vmx(vmx_frame(s.width, s.height, data, 18)) else { assert false; return }
+        assert keyed.codec == .Pa16 && vmx_hash(keyed.data) == s.deep
+        keyed.validate()?
+        for i in 0..pixels * 3 { assert keyed.data[i * 2] & 63 == 0 }
+        let .Some(plain) = omt_decode_vmx(vmx_frame(s.width, s.height, data, 16)) else { assert false; return }
+        assert plain.codec == .P216 && plain.data == keyed.data[0..pixels * 4].to_vec()
+        assert omt_to_deep_picture(plain) is .Some(p) && p.format.pixel == .Rgba32F && p.format.dims.width == s.width.to_u64()
+    }
+}
+
+test "omt vmx: whole pictures in 16-bit codes hold the reference's samples" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for bits in [16u32, 18] {
+            for s in vmx_samples() {
+                let frame = vmx_frame(s.width, s.height, vmx_bytes(s.hex), bits)
+                let .Some(planes) = omt_decode_vmx(frame) else { continue }
+                let .Some(codes) = omt_to_codes_wide(frame) else { assert false; return }
+                let from = planes.data.view_of()
+                let d = codes.data.view_of()
+                let pixels = s.width.to_u64() * s.height.to_u64()
+                for i in 0..pixels {
+                    let c = pixels + i / 2 * 2
+                    assert omt_word_at(d, i * 4 + 1) == omt_word_at(from, i)
+                    assert omt_word_at(d, i * 4 + 2) == omt_word_at(from, c) && omt_word_at(d, i * 4 + 3) == omt_word_at(from, c + 1)
+                    let key = omt_word_at(d, i * 4)
+                    assert key >> 6 == (if bits == 18 { omt_word_at(from, pixels * 2 + i) >> 6 } else { 1_023 })
+                }
+                frame.flags = OmtVideoFlags { bits: bits | OmtVideoFlags.pre_multiplied().bits }
+                assert omt_to_codes_wide(frame).is_none()
+            }
+        }
+    }
+}
+
+test "omt vmx: previews need only the first streams and match the reference" {
+    for s in vmx_samples() {
+        let data = vmx_bytes(s.hex)
+        let cut = data[0..s.dc_bytes].to_vec()
+        let .Some(small) = omt_decode_vmx(vmx_frame(s.width, s.height, cut, 10)) else { assert false; return }
+        let width = (s.width / 8 + 1) / 2 * 2
+        assert small.width == width && small.height == s.height / 8 && small.codec == .Uyva
+        assert s.small == 0 || vmx_hash(small.data) == s.small
+        // The same streams with the rest behind them, and asked for in 10 bits.
+        assert omt_decode_vmx(vmx_frame(s.width, s.height, data, 10)) is .Some(full) && full.data == small.data
+        assert omt_decode_vmx(vmx_frame(s.width, s.height, cut, 26)) is .Some(deep) && deep.data == small.data
+        assert omt_to_picture(vmx_frame(s.width, s.height, cut, 10)) is .Some(p) && p.format.dims.width == width.to_u64()
+    }
+}
+
+test "omt vmx: every cut, damaged length and wrong size is refused" {
+    let samples = vmx_samples()
+    let s = samples[0]
+    let data = vmx_bytes(s.hex)
+    for n in 0..data.len() {
+        let cut = data[0..n].to_vec()
+        let got = omt_decode_vmx(vmx_frame(s.width, s.height, cut, 2))
+        // A whole set of DC streams is a preview, and nothing else is anything.
+        assert got.is_some() == (n == s.dc_bytes)
+    }
+    let sizes: [(u32, u32); 7] = [(18, 40), (18, 8), (17, 24), (7_682, 24), (18, 4_322), (0, 24), (4_096, 24)]
+    for (w, h) in sizes { assert omt_decode_vmx(vmx_frame(w, h, data, 2)) is .None }
+    for (at, byte) in [(0u64, 0u8), (0, 4), (0, 3), (2, 3), (2, 0), (3, 255), (6, 1)] {
+        let bad = data.clone()
+        bad[at] = byte
+        assert omt_decode_vmx(vmx_frame(s.width, s.height, bad, 2)) is .None
+    }
+    // An 8K header over nothing is refused before any picture is made.
+    let huge: Vec<u8> = [1, 80, 14]
+    for _ in 0..540 { for _ in 0..4 { huge.push(0) } }
+    assert omt_decode_vmx(vmx_frame(7_680, 4_320, huge, 0)) is .None
+}
+
+test "omt vmx: random damage never traps the decoder" (seed: u64, mut t: std.Tape) {
+    let samples = vmx_samples()
+    let s = samples[t.uint_span(0, 2)]
+    let data = vmx_bytes(s.hex)
+    for _ in 0..t.uint_span(1, 12) { data[t.uint_span(0, data.len() - 1)] = t.uint_span(0, 255).to_u8() }
+    let bits: u32 = t.uint_span(0, 31).to_u32() & 27
+    if omt_decode_vmx(vmx_frame(s.width, s.height, data, bits)) is .Some(picture) { picture.validate()? }
+}
+
+test "omt vmx: a preview frame over an in-memory link becomes a small picture" {
+    provide { SimulatedLink } {
+        let samples = vmx_samples()
+        let outlet = OmtOutlet.new(sim_outlet(6_490))?
+        let _ = outlet.open()?
+        let hub = OmtHub.new()
+        hub.receive(1, OmtApproval { ip: sim_ip(2), port: .Some(6_490) }, OmtIntakeConfig {})?
+        for now in 0..6 { hub.pump(now); outlet.pump(now) }
+        let whole = vmx_frame(18, 24, vmx_bytes(samples[0].hex), 2)
+        assert outlet.publish_video(whole)? == 1
+        for now in 6..10 { hub.pump(now); outlet.pump(now) }
+        let .Some(picture) = hub.picture(1) else { assert false; return }
+        assert picture.format.dims.width == 18 && picture.format.dims.height == 24 && picture.data.len() == 18 * 24 * 4
+        assert hub.input_status(1) is .Some(st) && st.unsupported == 0
+        // Damage is counted, and the link stays.
+        whole.data[3] = 255
+        assert outlet.publish_video(whole)? == 1
+        for now in 10..14 { hub.pump(now); outlet.pump(now) }
+        assert hub.picture(1) is .None && hub.input_status(1) is .Some(after) && after.unsupported == 1 && after.link.phase == .Connected
+        hub.close()
+        outlet.close()
+    }
+}

@@ -1,0 +1,376 @@
+namespace freemix.automation
+
+// Jog and shuttle wheels. A jog wheel moves a deck by frames and a sprung
+// shuttle ring sets its speed. Both arrive far faster than frames, so at most
+// one motion for each deck leaves in a frame, and none while the deck has not
+// answered the last. They are transient: the host must not journal them.
+//
+// Two controllers may drive one deck. Jog turns add up, so their order does
+// not matter. The ring that left its centre first keeps the deck until it is
+// back; of two in one frame, the first in the file. While a ring holds the
+// deck, jog turns do nothing.
+
+/// Most frames that wait for a deck, and that one motion moves it.
+pub const SURFACE_MAX_JOG: i32 = 600
+/// The fastest a shuttle ring may be set to.
+pub const SURFACE_MAX_SHUTTLE_PERCENT: u64 = 1_600
+/// Turns this close together count as one spin of the wheel.
+priv const SURFACE_SPIN_MS: u64 = 100
+priv const SURFACE_SPIN_SLOW: i32 = 5
+priv const SURFACE_SPIN_PER_GAIN: i32 = 3
+/// Turns that waited longer than this for a deck are not made any more.
+priv const SURFACE_JOG_MS: u64 = 1_000
+
+@derive(Copy, Eq, Show)
+pub enum SurfaceWheelCode {
+    Relative(SurfaceTurnStyle)
+    /// Where the wheel is. A jog wheel goes round from its top to 0, and a
+    /// shuttle ring rests in the middle.
+    Absolute
+}
+
+@derive(Copy, Eq, Show)
+pub enum SurfaceWheelWork {
+    /// `frames` for a slow tick, and up to `gain` times that in a fast spin.
+    Jog { frames: i32, gain: i32 }
+    /// Still within `dead_permille` of the centre, then up to `top_permille`.
+    Shuttle { dead_permille: i32, top_permille: i64 }
+}
+
+pub struct SurfaceWheelRow {
+    pub device: u64
+    pub control: ControlId
+    pub code: SurfaceWheelCode
+    pub work: SurfaceWheelWork
+}
+
+@derive(Copy, Eq, Show)
+pub enum SurfaceMotion {
+    Jog { frames: i32 }
+    /// 0 ends the shuttle and leaves the deck paused.
+    Shuttle { permille: i64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceDeckMotion {
+    pub device: u64
+    pub deck: SurfaceDeck
+    pub input: u64
+    pub operator: bool
+    pub motion: SurfaceMotion
+}
+
+@derive(Copy, Eq, Show)
+pub enum SurfaceMotionResult {
+    Applied
+    Refused
+    /// Never started: the deck's desk had no room.
+    Busy
+}
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceWheelStats {
+    pub events: u64 = 0
+    /// Turns that were too old, for a deck that is not there or not selected any
+    /// more, or made under a shuttle.
+    pub dropped: u64 = 0
+    pub refused: u64 = 0
+}
+
+// ------------------------------------------------------------------- maths
+
+/// How much further a tick goes when `spin` ticks came within the last tenth
+/// of a second. A slow turn is always exact.
+pub fn surface_jog_gain(spin: i32, most: i32) -> i32 {
+    let extra = std.num.max(0, spin - SURFACE_SPIN_SLOW) / SURFACE_SPIN_PER_GAIN
+    1 + std.num.min(extra, std.num.max(0, most - 1))
+}
+
+/// The shorter way round from one position to another, or 0 exactly between.
+pub fn surface_wheel_steps(from: u8, to: u8) -> i32 {
+    let ahead = (to.to_i32() - from.to_i32() + 128) % 128
+    if ahead < 64 { ahead } else if ahead == 64 { 0 } else { ahead - 128 }
+}
+
+/// The speed for a ring at `at`, from -1000 to 1000. Speeds come in steps, so
+/// that a hand that is not quite still does not send a new one each frame.
+pub fn surface_shuttle_speed(at: i32, dead_permille: i32, top_permille: i64) -> i64 {
+    let away = std.num.min(if at < 0 { 0 - at } else { at }, 1_000)
+    if away <= dead_permille { return 0 }
+    let speeds: Vec<i64> = []
+    for speed in [100i64, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000] { if speed < top_permille { speeds.push(speed) } }
+    speeds.push(top_permille)
+    let step = (away - dead_permille).to_u64() * speeds.len() / (1_000 - dead_permille).to_u64()
+    let speed = speeds[std.num.min(step, speeds.len() - 1)]
+    if at < 0 { 0 - speed } else { speed }
+}
+
+priv fn surface_ring_at(code: SurfaceWheelCode, raw: u16, max: u16) -> i32 {
+    let off: i32 = raw.to_i32() - 8_192
+    let half: i32 = 8_191
+    if max <= 127 {
+        off = match code { .Relative(style) => style.steps(raw.to_u8()), .Absolute => raw.to_i32() - 64 }
+        half = 63
+    }
+    std.num.max(-1_000, std.num.min(off * 1_000 / half, 1_000))
+}
+
+// ---------------------------------------------------------------- the file
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SurfaceFileWheel {
+    device: str
+    control: str
+    does: str
+    style: str
+    frames: Option<u64> = .None
+    gain: Option<u64> = .None
+    dead_percent: Option<u64> = .None
+    top_percent: Option<u64> = .None
+}
+
+priv fn surface_in(value: u64, low: u64, high: u64) -> bool { value >= low && value <= high }
+
+priv fn surface_wheel(saved: SurfaceFileWheel, row: u64, devices: [SurfaceFileDevice], plan: SurfacePlan)
+    -> SurfaceWheelRow fails { SurfacePlanError } {
+    let .Some(device) = surface_device_index(devices, saved.device) else { fail SurfacePlanError.Wheel { row, problem: .Device } }
+    if !plan.layout.devices[device].link.is_midi() { fail SurfacePlanError.Wheel { row, problem: .Device } }
+    if !plan.layout.devices[device].may_replay() { fail SurfacePlanError.Wheel { row, problem: .Permission } }
+    let .Some(control) = surface_control(saved.control) else { fail SurfacePlanError.Wheel { row, problem: .Control } }
+    let code: SurfaceWheelCode = if saved.style == "absolute" { .Absolute } else {
+        match surface_style(saved.style) { .Some(style) => .Relative(style), .None => fail SurfacePlanError.WheelStyle { row } }
+    }
+    let short = control is .MidiCc { .. }
+    let work: SurfaceWheelWork = match saved.does {
+        "jog" => {
+            let frames = saved.frames ?? 1
+            let gain = saved.gain ?? 4
+            if !short { fail SurfacePlanError.Wheel { row, problem: .Control } }
+            if !surface_in(frames, 1, 25) || !surface_in(gain, 1, 20) || saved.dead_percent.is_some() || saved.top_percent.is_some() {
+                fail SurfacePlanError.Wheel { row, problem: .Range }
+            }
+            .Jog { frames: frames.to_i32(), gain: gain.to_i32() }
+        }
+        "shuttle" => {
+            let dead = saved.dead_percent ?? 10
+            let top = saved.top_percent ?? 400
+            if control is .MidiNote { .. } || (!short && code != .Absolute) { fail SurfacePlanError.Wheel { row, problem: .Control } }
+            if !surface_in(dead, 2, 50) || !surface_in(top, 25, SURFACE_MAX_SHUTTLE_PERCENT) || saved.frames.is_some() || saved.gain.is_some() {
+                fail SurfacePlanError.Wheel { row, problem: .Range }
+            }
+            .Shuttle { dead_permille: dead.to_i32() * 10, top_permille: top.to_i64() * 10 }
+        }
+        _ => fail SurfacePlanError.Wheel { row, problem: .Target }
+    }
+    if surface_used_by_plan(plan, device, control) { fail SurfacePlanError.Wheel { row, problem: .Taken } }
+    SurfaceWheelRow { device, control, code, work }
+}
+
+// ------------------------------------------------------------------- state
+
+priv struct SurfaceWheelState {
+    /// Frames this jog wheel asks for.
+    frames: i32 = 0
+    since_ms: u64 = 0
+    /// The last position of an absolute jog wheel.
+    last: Option<u8> = .None
+    spin: Vec<(u64, i32)> = []
+    permille: i64 = 0
+    /// False for a ring that must first come back to its centre.
+    armed: bool = true
+}
+
+priv struct SurfaceDrive {
+    owner: Option<u64> = .None
+    /// What the deck was last told. Nothing if that is not known.
+    told: Option<i64> = .Some(0)
+    waiting: bool = false
+}
+
+priv struct SurfaceWheelDevice { generation: Option<u64> = .None, parser: MidiParser, decoder: MidiControlDecoder }
+
+pub struct SurfaceWheels {
+    priv rows: Vec<SurfaceWheelRow>
+    priv owners: Vec<SurfaceDevice>
+    priv states: Vec<SurfaceWheelState>
+    priv devices: Vec<SurfaceWheelDevice>
+    priv drives: Vec<SurfaceDrive>
+    priv selected: SurfaceDeck = .A
+    priv show: Option<str> = .None
+    priv stats: SurfaceWheelStats = SurfaceWheelStats {}
+}
+
+priv fn surface_wheel_device(plan: SurfacePlan, device: u64) -> SurfaceWheelDevice {
+    let decoder = MidiControlDecoder.new()
+    for row in plan.wheels {
+        if row.device == device && row.control is .MidiCc14 { channel, controller } { let _ = try decoder.enable_14bit(channel, controller) }
+    }
+    SurfaceWheelDevice { parser: MidiParser.default_parser(), decoder }
+}
+
+/// `plan` must come from `parse_surface_plan`.
+pub fn SurfaceWheels.new(plan: SurfacePlan) -> SurfaceWheels {
+    let states: Vec<SurfaceWheelState> = []
+    for _ in 0..plan.wheels.len() { states.push(SurfaceWheelState {}) }
+    let devices: Vec<SurfaceWheelDevice> = []
+    for i in 0..plan.layout.devices.len() { devices.push(surface_wheel_device(plan, i)) }
+    let drives: Vec<SurfaceDrive> = []
+    for _ in 0..2 { drives.push(SurfaceDrive {}) }
+    SurfaceWheels { rows: plan.wheels.clone(), owners: plan.layout.devices.clone(), states, devices, drives }
+}
+
+pub fn SurfaceWheels.stats(w: SurfaceWheels) -> SurfaceWheelStats { w.stats }
+
+/// Call before every read. A ring that is unplugged lets go of its deck.
+pub fn SurfaceWheels.connection(mut w: SurfaceWheels, device: u64, generation: Option<u64>) {
+    if device >= w.devices.len() || w.devices[device].generation == generation { return }
+    w.devices[device].generation = generation
+    w.devices[device].parser.reset()
+    w.devices[device].decoder.reset()
+    for i in 0..w.rows.len() { if w.rows[i].device == device { w.states[i] = SurfaceWheelState {} } }
+}
+
+priv fn surface_wheel_deck(w: SurfaceWheels, i: u64) -> SurfaceDeck { w.owners[w.rows[i].device].deck.of(w.selected) }
+
+/// Follows the selection. Turns made for the other deck are dropped, and a
+/// ring that is held must come back before it drives the new deck.
+pub fn SurfaceWheels.follow(mut w: SurfaceWheels, selected: SurfaceDeck) {
+    if w.selected == selected { return }
+    w.selected = selected
+    for i in 0..w.rows.len() {
+        if w.owners[w.rows[i].device].deck != .Selected { continue }
+        if w.states[i].frames != 0 { w.stats.dropped += 1 }
+        w.states[i].frames = 0
+        w.states[i].spin.clear()
+        if w.states[i].permille != 0 { w.states[i].armed = false }
+    }
+}
+
+priv fn surface_jog_turn(mut state: SurfaceWheelState, steps: i32, frames: i32, gain: i32, now_ms: u64) {
+    if steps == 0 { return }
+    // Turning back is precise again at once.
+    if !state.spin.is_empty() && (state.spin[state.spin.len() - 1].1 > 0) != (steps > 0) { state.spin.clear() }
+    state.spin.retain { row => now_ms.saturating_sub(row.0) < SURFACE_SPIN_MS }
+    if !state.spin.is_empty() && state.spin[state.spin.len() - 1].0 == now_ms {
+        let at = state.spin.len() - 1
+        state.spin[at] = (now_ms, std.num.max(-10_000, std.num.min(state.spin[at].1 + steps, 10_000)))
+    } else { state.spin.push((now_ms, steps)) }
+    let spin: i32 = 0
+    for row in state.spin { spin += row.1 }
+    if state.frames == 0 { state.since_ms = now_ms }
+    let sum = state.frames + steps * frames * surface_jog_gain(if spin < 0 { 0 - spin } else { spin }, gain)
+    state.frames = std.num.max(0 - SURFACE_MAX_JOG, std.num.min(sum, SURFACE_MAX_JOG))
+}
+
+/// Takes the same bytes as `SurfaceDesk.receive`.
+pub fn SurfaceWheels.receive(mut w: SurfaceWheels, device: u64, generation: u64, bytes: [u8], now_ms: u64) {
+    if w.rows.is_empty() || device >= w.devices.len() || w.devices[device].generation != .Some(generation) { return }
+    for item in w.devices[device].parser.feed(bytes) {
+        let .Ok(message) = item else { continue }
+        let .Some(event) = w.devices[device].decoder.decode(message) else { continue }
+        let .Absolute { raw, max } = event.value else { continue }
+        for i in 0..w.rows.len() {
+            if w.rows[i].device != device || w.rows[i].control != event.control { continue }
+            w.stats.events += 1
+            let code = w.rows[i].code
+            match w.rows[i].work {
+                .Jog { frames, gain } => {
+                    let value = raw.to_u8()
+                    let steps = match code {
+                        .Relative(style) => style.steps(value)
+                        .Absolute => if w.states[i].last is .Some(last) { surface_wheel_steps(last, value) } else { 0 }
+                    }
+                    w.states[i].last = .Some(value)
+                    surface_jog_turn(mut w.states[i], steps, frames, gain, now_ms)
+                }
+                .Shuttle { dead_permille, top_permille } => {
+                    w.states[i].permille = surface_shuttle_speed(surface_ring_at(code, raw, max), dead_permille, top_permille)
+                    if w.states[i].permille == 0 { w.states[i].armed = true }
+                }
+            }
+            break
+        }
+    }
+}
+
+/// The ring that holds a deck, which keeps it while it is off its centre.
+priv fn surface_ring_owner(w: SurfaceWheels, deck: SurfaceDeck, before: Option<u64>) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 0..w.rows.len() {
+        if w.states[i].permille == 0 || !w.states[i].armed || surface_wheel_deck(w, i) != deck { continue }
+        if before == .Some(i) { return before }
+        if first.is_none() { first = .Some(i) }
+    }
+    first
+}
+
+/// The frames all jog wheels of a deck ask for, and the first of them.
+priv fn surface_take_jog(mut w: SurfaceWheels, deck: SurfaceDeck, now_ms: u64, usable: bool) -> Option<(u64, i32)> {
+    let sum: i32 = 0
+    let first: Option<u64> = .None
+    for i in 0..w.rows.len() {
+        let frames = w.states[i].frames
+        if frames == 0 || surface_wheel_deck(w, i) != deck { continue }
+        w.states[i].frames = 0
+        if !usable || now_ms.saturating_sub(w.states[i].since_ms) >= SURFACE_JOG_MS {
+            w.stats.dropped += 1
+            continue
+        }
+        sum += frames
+        if first.is_none() { first = .Some(w.rows[i].device) }
+    }
+    let .Some(device) = first else { return .None }
+    if sum == 0 { return .None }
+    .Some((device, std.num.max(0 - SURFACE_MAX_JOG, std.num.min(sum, SURFACE_MAX_JOG))))
+}
+
+/// At most one motion for each deck. Call it in every frame, after
+/// `follow`, and answer each motion with `settled`.
+pub fn SurfaceWheels.motions(mut w: SurfaceWheels, view: SurfaceView, now_ms: u64, late: bool) -> Vec<SurfaceDeckMotion> {
+    let out: Vec<SurfaceDeckMotion> = []
+    if w.rows.is_empty() { return out }
+    if w.show != .Some(view.show.clone()) {
+        if w.show.is_some() {
+            for i in 0..w.states.len() {
+                w.states[i].frames = 0
+                if w.states[i].permille != 0 { w.states[i].armed = false }
+            }
+        }
+        w.show = .Some(view.show.clone())
+    }
+    for deck in [SurfaceDeck.A, SurfaceDeck.B] {
+        let at: u64 = if deck == .A { 0 } else { 1 }
+        let found: Option<SurfaceDeckView> = if view.replay is .Some(replay) { replay.deck(deck) } else { .None }
+        let .Some(shown) = found else {
+            let _ = surface_take_jog(mut w, deck, now_ms, false)
+            continue
+        }
+        let before = w.drives[at].owner
+        let owner = surface_ring_owner(w, deck, before)
+        w.drives[at].owner = owner
+        if owner.is_some() || late { let _ = surface_take_jog(mut w, deck, now_ms, false) }
+        if w.drives[at].waiting { continue }
+        let want = if owner is .Some(i) { w.states[i].permille } else { 0 }
+        let motion: SurfaceMotion = .Shuttle { permille: want }
+        let hand = if owner.is_some() { owner } else { before }
+        let device = if hand is .Some(i) { w.rows[i].device } else { w.rows[0].device }
+        if w.drives[at].told == .Some(want) {
+            let .Some((from, frames)) = surface_take_jog(mut w, deck, now_ms, true) else { continue }
+            motion = .Jog { frames }
+            device = from
+        } else { w.drives[at].told = .Some(want) }
+        w.drives[at].waiting = true
+        out.push(SurfaceDeckMotion { device, deck, input: shown.input, operator: w.owners[device].operator, motion })
+    }
+    out
+}
+
+/// What became of a deck's motion. A refused one is not tried again, but a
+/// shuttle that never started is, so that a deck cannot be left running.
+pub fn SurfaceWheels.settled(mut w: SurfaceWheels, motion: SurfaceDeckMotion, result: SurfaceMotionResult) {
+    let at: u64 = if motion.deck == .A { 0 } else { 1 }
+    w.drives[at].waiting = false
+    if result == .Applied { return }
+    if result == .Refused { w.stats.refused += 1 } else if motion.motion is .Shuttle { .. } { w.drives[at].told = .None } else { w.stats.dropped += 1 }
+}

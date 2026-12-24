@@ -34,6 +34,12 @@ pub enum ProviderFault {
     Schema
     TableLimit
     Cancelled
+    LoginRefused
+    /// A login that would show the password on an open connection.
+    LoginUnsafe
+    /// A database refused the query, with its packed SQLSTATE.
+    Database { state: u32 }
+    Unsupported
 }
 
 pub fn ProviderFault.code(f: ProviderFault) -> str {
@@ -54,6 +60,10 @@ pub fn ProviderFault.code(f: ProviderFault) -> str {
         .Schema => "schema"
         .TableLimit => "table_limit"
         .Cancelled => "cancelled"
+        .LoginRefused => "login_refused"
+        .LoginUnsafe => "login_needs_tls"
+        .Database { state } => "sql_${pg_state_text(state)}"
+        .Unsupported => "unsupported"
     }
 }
 
@@ -65,6 +75,12 @@ pub enum ProviderFormat {
     XmlRows { row_xpath: str }
     /// The whole payload as one row with a single `text` column.
     Text
+    /// A workbook's sheet by its place, counted from 0.
+    SheetAt { ods: bool, index: u64 }
+    /// One table of an SQLite 3 file, with the commits still in its log.
+    Sqlite(SqliteQuery)
+    /// Rows that arrive typed: a database answer or a stream.
+    Typed
 }
 
 /// Holds only the digest of a push token.
@@ -89,6 +105,30 @@ pub enum ProviderOrigin {
     /// One exact HTTPS URL. A secret goes to this URL only, as a bearer token.
     Https { url: str, secret: Option<SecretRefId> }
     Push { key: ProviderPushKey }
+    /// One read-only SELECT against one PostgreSQL server.
+    Postgres { peer: ProviderPeer, user: str, database: str, secret: SecretRefId, statement: str, rows: u64 }
+    /// A connection that stays open and pushes rows.
+    Stream { peer: ProviderPeer, talk: StreamTalk, secret: Option<SecretRefId>, keep: u64 }
+}
+
+/// A server reached without HTTP. Without TLS only private addresses are
+/// dialled, and only when `private` says the operator meant one.
+pub struct ProviderPeer {
+    pub host: str
+    pub port: u16
+    pub tls: bool = true
+    pub private: bool = false
+}
+
+/// What a stream speaks. Its newest row is always row 0.
+pub enum StreamTalk {
+    /// Lines of text, one row each.
+    Lines
+    /// One JSON object for each line.
+    JsonLines
+    /// One JSON object for each WebSocket text message.
+    WebSocket { path: str }
+    Irc { nick: str, channels: Vec<str> }
 }
 
 pub struct ProviderGrant {
@@ -99,6 +139,12 @@ pub struct ProviderGrant {
     pub interval_ms: u64 = 5_000
     pub stale_ttl_ms: u64 = 30_000
     pub max_bytes: u64 = 1_048_576
+    /// For HTTPS: one redirect may lead to this host or a name under it, as a
+    /// published sheet's does. The secret stays behind. Off by default.
+    pub redirect_host: Option<str> = .None
+    /// Lets image cells name pictures that the host reads under its own rules.
+    /// This is what an image field holds while there is no picture.
+    pub no_picture: Option<str> = .None
     pub retry: RetryPolicy = RetryPolicy { max_attempts: 5, initial_backoff_ms: 1_000, max_backoff_ms: 60_000, multiplier: 2 }
 }
 
@@ -131,6 +177,60 @@ priv fn provider_https_problem(url: str) -> Option<str> {
     .None
 }
 
+priv fn provider_host_ok(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.starts_with(".") || host.ends_with(".") || host.contains("..") { return false }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9') && b != '-' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn provider_peer_problem(peer: ProviderPeer) -> Option<str> {
+    if !provider_host_ok(peer.host) || peer.port == 0 { return .Some("the host or port is not valid") }
+    if !peer.tls && !peer.private { return .Some("a connection without TLS is only for a private address") }
+    let host = std.text.ascii_lower_str(peer.host)
+    if !peer.private && (host == "localhost" || host.ends_with(".localhost") || http.is_private(host)) { return .Some("the host is not public") }
+    .None
+}
+
+priv fn provider_login_ok(text: str) -> bool { !text.is_empty() && text.len() <= 63 && !text_has_control(text) }
+
+priv fn provider_talk_problem(talk: StreamTalk, sealed: bool, secret: bool) -> Option<str> {
+    if secret && !sealed { return .Some("a stream password needs TLS") }
+    match talk {
+        .Lines | .JsonLines => if secret { .Some("this stream takes no password") } else { .None }
+        .WebSocket { path } => {
+            if !path.starts_with("/") || path.len() > 1_024 || text_has_control(path) || path.contains(" ") || path.contains("#") { .Some("the path is not valid") }
+            else { .None }
+        }
+        .Irc { nick, channels } => {
+            if !irc_name_ok(nick) || nick.len() > 30 || channels.is_empty() || channels.len() > 10 { return .Some("the nick or channels are not valid") }
+            for channel in channels { if !irc_name_ok(channel) || !(channel.starts_with("#") || channel.starts_with("&")) { return .Some("the nick or channels are not valid") } }
+            .None
+        }
+    }
+}
+
+/// Workbooks and databases are read whole, so they may be larger.
+pub fn provider_max_bytes(format: ProviderFormat) -> u64 {
+    match format {
+        .Sqlite(_) | .SheetAt { .. } | .Table(.Xlsx { .. }) | .Table(.Ods { .. }) => MAX_SQLITE_BYTES
+        _ => PROVIDER_MAX_PAYLOAD_BYTES
+    }
+}
+
+/// Typed rows come from a database or a stream, and from nothing else.
+priv fn provider_fits(origin: ProviderOrigin, format: ProviderFormat) -> bool {
+    match (origin, format) {
+        (.Postgres { .. }, .Typed) | (.Stream { .. }, .Typed) => true
+        (.Postgres { .. }, _) | (.Stream { .. }, _) | (_, .Typed) => false
+        (.File { .. }, .Sqlite(_)) => true
+        (_, .Sqlite(_)) => false
+        _ => true
+    }
+}
+
 priv fn provider_grant_problem(grant: ProviderGrant) -> Option<str> {
     let shape = SourceSpec { id: grant.id.clone(), kind: .Push, format: .Json(ParseLimits.default()) }
     let options = SourceValidationOptions { allow_http: false }
@@ -148,11 +248,34 @@ priv fn provider_grant_problem(grant: ProviderGrant) -> Option<str> {
             minimum = PROVIDER_MIN_HTTPS_INTERVAL_MS
         }
         .Push { .. } => {}
+        .Postgres { peer, user, database, secret, statement, rows } => {
+            if provider_peer_problem(peer) is .Some(reason) { return .Some(reason) }
+            if pg_statement_problem(statement) is .Some(reason) { return .Some(reason) }
+            if !provider_login_ok(user) || !provider_login_ok(database) { return .Some("the user or database is not valid") }
+            if rows == 0 || rows > PROVIDER_MAX_ROWS { return .Some("the row limit is out of range") }
+            shape.auth_secret = .Some(secret.clone())
+            minimum = PROVIDER_MIN_HTTPS_INTERVAL_MS
+        }
+        .Stream { peer, talk, secret, keep } => {
+            if provider_peer_problem(peer) is .Some(reason) { return .Some(reason) }
+            if provider_talk_problem(talk, peer.tls, secret is .Some(_)) is .Some(reason) { return .Some(reason) }
+            if keep == 0 || keep > MAX_STREAM_ROWS { return .Some("the row limit is out of range") }
+            shape.auth_secret = secret.clone()
+        }
+    }
+    if !provider_fits(grant.origin, grant.format) { return .Some("the format does not fit the source") }
+    if grant.format is .Sqlite(query) {
+        if query.table.is_empty() || query.table.len() > 256 || query.columns.len() > PROVIDER_MAX_COLUMNS || query.limit == 0 || query.limit > MAX_SQLITE_ROWS {
+            return .Some("the table, columns or row limit is not valid")
+        }
+    }
+    if grant.redirect_host is .Some(host) {
+        if !(grant.origin is .Https { .. }) || !provider_host_ok(host) || !host.contains(".") || http.parse_ip(host) is .Some(_) { return .Some("the redirect host is not valid") }
     }
     if (try validate_source_spec(shape, options)).is_err() { return .Some("the id, path or URL is not valid") }
     if grant.interval_ms < minimum || grant.interval_ms > PROVIDER_MAX_INTERVAL_MS { return .Some("the interval is out of range") }
     if grant.stale_ttl_ms < grant.interval_ms { return .Some("the stale time is shorter than the interval") }
-    if grant.max_bytes == 0 || grant.max_bytes > PROVIDER_MAX_PAYLOAD_BYTES { return .Some("the size limit is out of range") }
+    if grant.max_bytes == 0 || grant.max_bytes > provider_max_bytes(grant.format) { return .Some("the size limit is out of range") }
     if (try RetryPolicy.validate(grant.retry)).is_err() { return .Some("the retry policy is not valid") }
     if grant.retry.max_backoff_ms > PROVIDER_MAX_INTERVAL_MS { return .Some("the retry delay is out of range") }
     .None
@@ -176,6 +299,12 @@ priv fn provider_origin_name(origin: ProviderOrigin) -> str {
         .File { .. } => "file"
         .Https { .. } => "https"
         .Push { .. } => "push"
+        .Postgres { .. } => "postgres"
+        .Stream { talk, .. } => match talk {
+            .Lines | .JsonLines => "lines"
+            .WebSocket { .. } => "websocket"
+            .Irc { .. } => "irc"
+        }
     }
 }
 
@@ -190,6 +319,12 @@ priv fn provider_parse(format: ProviderFormat, schema: Option<TableSchema>, byte
             .Some(name) => try { parse_ods_sheet(bytes, name)? } catch { _ => fail ProviderFault.Parse }
             .None => try { parse_ods(bytes)? } catch { _ => fail ProviderFault.Parse }
         }
+        .SheetAt { ods, index } => {
+            if ods { try { parse_ods_at(bytes, index)? } catch { _ => fail ProviderFault.Parse } }
+            else { try { parse_xlsx_at(bytes, index)? } catch { _ => fail ProviderFault.Parse } }
+        }
+        .Sqlite(query) => try { parse_sqlite(bytes, query)? } catch { e => fail sqlite_fault(e) }
+        .Typed => rows_decode(bytes) catch { _ => fail ProviderFault.Encoding }
         .Table(inner) => {
             let text = try { std.text.from_utf8_slice(bytes)? } catch { _ => fail ProviderFault.Encoding }
             // The schema also types CSV cells, so it has to be given here.
@@ -212,4 +347,27 @@ priv fn provider_parse(format: ProviderFormat, schema: Option<TableSchema>, byte
         if (try validate_table(required, table)).is_err() { fail ProviderFault.Schema }
     }
     table
+}
+
+priv fn sqlite_fault(e: SqliteError) -> ProviderFault {
+    match e {
+        .NoTable | .NoColumn => .Schema
+        .TooLarge => .TooLarge
+        .TooManyRows => .TableLimit
+        .Unsupported => .Unsupported
+        // Half of a file that is being copied looks like this.
+        .Truncated => .Unstable
+        _ => .Parse
+    }
+}
+
+priv fn pg_fault(e: PgError) -> ProviderFault {
+    match e {
+        .LoginRefused => .LoginRefused
+        .LoginUnsafe => .LoginUnsafe
+        .Server { state } => .Database { state }
+        .Protocol => .Encoding
+        .TooLarge => .TooLarge
+        .TooManyRows => .TableLimit
+    }
 }

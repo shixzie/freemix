@@ -1,0 +1,377 @@
+namespace freemixd_main
+
+// `--rejoin` over a real Unix socket and the real control listener, session
+// server and control core. Only the time that the desk sees is made up.
+// Keys are compared inside boolean expressions, so no failure prints one.
+
+priv const RJ_OPERATOR: str = "rejoin-operator-0123456789abcdef0123"
+priv const RJ_VIEWER: str = "rejoin-viewer-0123456789abcdef012345"
+priv const RJ_ADMIN: str = "rejoin-admin-0123456789abcdef01234567"
+
+priv fn rj_here() -> bool { std.os.target() is .Linux | .MacOs }
+
+priv fn rj_options(bundle: str, control: u16, stop_after: u64) -> DaemonRuntimeOptions fails { freemix.daemon_arguments.ArgError } {
+    let args = ["serve", bundle.clone(), "--sim", "--headless", "--port", "18080", "--control-listen", "127.0.0.1:${control}",
+        "--token", RJ_OPERATOR.clone(), "--viewer-token", RJ_VIEWER.clone(), "--admin-token", RJ_ADMIN.clone(), "--rejoin"].to_vec()
+    if stop_after != 0 {
+        args.push("--orphan-stop-after")
+        args.push("${stop_after}")
+    }
+    let .Serve { options } = resolve_options(args)? else { fail freemix.daemon_arguments.ArgError { message: "not serve" } }
+    options
+}
+
+priv fn rj_bundle(home: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bundle = "${home}/show.freemix"
+    std.sys.Fs.make_dir_all(bundle)?
+    std.sys.Fs.write("${bundle}/.writer.lock", [])?
+    bundle
+}
+
+priv fn rj_paths(home: str) -> freemix.daemon_arguments.RejoinPaths needs { std.sys.Fs } {
+    freemix.daemon_arguments.rejoin_paths(home, "${home}/show.freemix") ?? freemix.daemon_arguments.RejoinPaths { dir: "", socket: "", log: "" }
+}
+
+priv fn rj_dial(home: str) -> i32 needs { std.sys.Fs, std.sys.Unix } fails { std.sys.IoError } {
+    std.os.into_raw(std.sys.Unix.connect(rj_paths(home).socket)?)
+}
+
+priv fn rj_drop(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+
+priv fn rj_send(raw: i32, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    let sent = try std.sys.Net.send(fd, std.bytes.of_str(text))
+    let _ = std.os.into_raw(move fd)
+    sent?
+}
+
+/// Asks once on an open connection. `turn` is one tick of the daemon.
+priv fn rj_ask(raw: i32, state: std.sync.Mutex<RejoinState>, now: u64, ask: str, proof: str = "") -> freemix.daemon_arguments.RejoinReply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Stdio, freemix.server.SessionServer, freemix.ingress.Authority }
+    fails { std.sys.IoError } {
+    let line = freemix.daemon_arguments.rejoin_request_line(freemix.daemon_arguments.RejoinRequest { version: 1, ask: ask.clone(), proof: proof.clone() })
+    rj_send(raw, line)?
+    let _ = rj_turn(state, now)
+    let got = std.bytes.Bytes.new()
+    let fd = std.os.from_raw(raw)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let read = try std.sys.Net.recv_upto(fd, mut got, 4_096)
+    let _ = std.os.into_raw(move fd)
+    let _ = read?
+    let text = match (try std.text.from_utf8_slice(got.view_of())) { .Ok(t) => t.trim().clone(), .Err(_) => "" }
+    freemix.daemon_arguments.rejoin_reply(text) ?? freemix.daemon_arguments.RejoinReply { why: "no reply" }
+}
+
+priv fn rj_turn(state: std.sync.Mutex<RejoinState>, now: u64) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Stdio, freemix.server.SessionServer, freemix.ingress.Authority } {
+    let over = state.with { mut s => poll_rejoin(mut s, now) }
+    while rejoin_write_next(state) {}
+    over
+}
+
+priv fn rj_last(home: str) -> str needs { std.sys.Fs } {
+    let .Some((_, event)) = freemix.daemon_arguments.rejoin_last(rj_paths(home).log) else { return "" }
+    event
+}
+
+priv fn rj_broken() -> std.sys.IoError { std.sys.io(.Invalid, "test daemon") }
+
+@derive(Copy, Eq)
+priv enum RjPart { Keys, Hold, Time, User }
+
+/// The authentication, sessions and listeners that `serve_listeners` mounts,
+/// with a real pairing store.
+priv fn rj_daemon(home: str, state: std.sync.Mutex<RejoinState>, part: RjPart, limit: u64 = 0)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Ok(seed) = (try freemix.web_access.open_web_access(.Some("${home}/web"))) else { fail rj_broken() }
+    provide {
+        freemix.control.ControlMemoryRig, freemix.web_access.WebAccess.Live(seed), RejoinTokens(state), freemix.web_access.DeviceTokens,
+        freemix.web_access.DeviceManager, freemix.session_io.BearerRoles, freemix.server.NoMediaHost,
+        freemix.server.SessionServer.Managed(freemix.server.ServerCore.default()),
+        freemix.session_io.SessionIo.Live(freemix.session_io.Config { ports: freemix.session_io.Ports { control: .Some(0) } }),
+    } {
+        if (try freemix.server.SessionServer.mark_ready()).is_err() { fail rj_broken() }
+        let .Ok(ports) = (try freemix.session_io.SessionIo.open()) else { fail rj_broken() }
+        defer freemix.session_io.SessionIo.close()
+        let port = ports.control ?? 0
+        match part {
+            .Keys => rj_keys(home, state, port, limit)?,
+            .Hold => rj_hold(home, state, port, limit)?,
+            .Time => rj_time(home, state, port, limit)?,
+            .User => rj_user(home, state, port, limit)?,
+        }
+    }
+}
+
+/// `controller_lost` of `/api/status`. None if the token is refused.
+priv fn rj_status(state: std.sync.Mutex<RejoinState>, token: str) -> Option<Option<bool>>
+    needs { std.sys.Random, freemix.ingress.Authority, freemix.api.TokenAuthenticator } {
+    provide { freemix.api.ControlApiLive } {
+        provide { RejoinStatus(state) } {
+            match (try freemix.api.ControlApi.status(.Some("Bearer ${token}"))) { .Ok(view) => .Some(view.controller_lost), .Err(_) => .None }
+        }
+    }
+}
+
+/// Whether the daemon has closed the connection.
+priv fn rj_ended(raw: i32) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let rx = std.bytes.Bytes.new()
+    let over: Option<bool> = .None
+    while over is .None {
+        match (try std.sys.Net.recv_upto(fd, mut rx, 4_096)) {
+            .Ok(0) => over = .Some(true),
+            .Ok(_) => (),
+            .Err(e) => over = .Some(e.kind != .WouldBlock),
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    over ?? true
+}
+
+priv fn rj_admits(token: str) -> bool needs { freemix.server.SessionServer } {
+    match (try freemix.server.SessionServer.connect(token, 0)) {
+        .Ok(grant) => {
+            let _ = freemix.server.SessionServer.disconnect(grant.session_id, .ClientDisconnect)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+priv fn rj_keys(home: str, state: std.sync.Mutex<RejoinState>, port: u16, _limit: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Stdio, freemix.server.SessionServer,
+        freemix.session_io.SessionIo, freemix.ingress.Authority, freemix.api.TokenAuthenticator, freemix.web_access.WebAccess }
+    fails { std.sys.IoError } {
+    let _ = try freemix.web_access.WebAccess.publish(.Some(freemix.web_access.WebReach { url: "http://localhost" }))
+    let answer = freemix.web_access.WebAccess.manage(.Pair { role: .Operator })
+    let code = if answer.gateway is .Some(g) && g.pairing is .Some(offer) { offer.code.clone() } else { "" }
+    let .Ok(phone) = (try freemix.web_access.WebAccess.redeem(code, "Phone", "10.0.0.2")) else { return assert false }
+    let .Ok(device) = (try freemix.server.SessionServer.connect(phone.token, 0)) else { return assert false }
+    let .Ok(crashed) = (try freemix.server.SessionServer.connect(RJ_OPERATOR, 0)) else { return assert false }
+    let wire = std.os.into_raw(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)
+    defer rj_drop(wire)
+    rj_send(wire, "Bearer ${RJ_ADMIN}\n")?
+    for _ in 0..50 {
+        let _ = freemix.session_io.SessionIo.poll_once(1)
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    assert !rj_ended(wire) && freemix.server.SessionServer.session_count() == 3
+
+    let studio = rj_dial(home)?
+    defer rj_drop(studio)
+    let got = rj_ask(studio, state, 10, "attach")?
+    assert got.ok && got.project == "show-7" && got.http_port == 18_080 && got.control_port == 19_100
+    let shot = match (try freemix.ingress.Authority.snapshot()) { .Ok(x) => x.revision, .Err(_) => 999 }
+    assert got.revision == shot
+    assert got.operator.len() == 64 && got.viewer.len() == 64 && got.admin.len() == 64
+    assert got.operator != got.viewer && got.viewer != got.admin && got.operator != got.admin
+
+    // The keys that the crashed Studio had are worth nothing.
+    for old in [RJ_OPERATOR, RJ_VIEWER, RJ_ADMIN] { assert !rj_admits(old) && freemix.api.TokenAuthenticator.authenticate(old) is .None }
+    assert freemix.server.SessionServer.session_info(crashed.session_id) is .None
+    let _ = freemix.session_io.SessionIo.poll_once(11)
+    assert rj_ended(wire)
+    // The phone keeps its token and its session.
+    assert freemix.server.SessionServer.session_info(device.session_id) is .Some(_) && rj_admits(phone.token)
+
+    // Principals stay, so retries of the last commands still match.
+    let roles = [(got.operator.clone(), 1u64, freemix.protocol.Role.Operator), (got.viewer.clone(), 2, .Viewer), (got.admin.clone(), 4, .Admin)]
+    for (key, principal, role) in roles {
+        let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(key) else { return assert false }
+        assert caller.principal_id == principal && caller.role == role
+    }
+    assert !rj_ask(studio, state, 12, "hold", RJ_ADMIN)?.ok
+}
+
+priv fn rj_hold(home: str, state: std.sync.Mutex<RejoinState>, _port: u16, _limit: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Stdio, freemix.server.SessionServer,
+        freemix.session_io.SessionIo, freemix.ingress.Authority, freemix.api.TokenAuthenticator, freemix.web_access.WebAccess }
+    fails { std.sys.IoError } {
+    // The Studio that started the daemon holds it with its own key.
+    let first = rj_dial(home)?
+    assert rj_ask(first, state, 1, "hold", RJ_ADMIN)?.held && rj_last(home) == "controller"
+    for ask in ["attach", "stop", "hold"] {
+        let second = rj_dial(home)?
+        let no = rj_ask(second, state, 2, ask, RJ_ADMIN)?
+        assert !no.ok && no.why == "busy" && no.admin.is_empty()
+        rj_drop(second)
+    }
+    // Ordinary clients with a key are not controllers and stay unlimited.
+    assert rj_admits(RJ_OPERATOR) && rj_admits(RJ_ADMIN)
+    assert !rj_turn(state, 1_000_000) && !(state.with { s => s.lost })
+
+    rj_drop(first)
+    assert !rj_turn(state, 1_000_001)
+    assert state.with { s => s.lost } && rj_last(home) == "controller_lost"
+    // The phone in the producer's hand sees it too, and later not any more.
+    assert rj_status(state, RJ_VIEWER) == .Some(.Some(true))
+    let next = rj_dial(home)?
+    let keys = rj_ask(next, state, 1_000_002, "attach")?
+    assert keys.ok && state.with { s => s.lost }
+    assert rj_ask(next, state, 1_000_003, "hold", keys.admin)?.held
+    assert !(state.with { s => s.lost }) && rj_last(home) == "controller_rejoined"
+    assert rj_status(state, keys.viewer) == .Some(.None) && rj_status(state, RJ_VIEWER) is .None
+    // Its own clean stop works, and is the ordinary one.
+    assert rj_ask(next, state, 1_000_004, "stop")?.ok && rj_turn(state, 1_000_005)
+    rj_drop(next)
+}
+
+priv fn rj_time(home: str, state: std.sync.Mutex<RejoinState>, _port: u16, limit: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Stdio, freemix.server.SessionServer,
+        freemix.session_io.SessionIo, freemix.ingress.Authority, freemix.api.TokenAuthenticator, freemix.web_access.WebAccess }
+    fails { std.sys.IoError } {
+    let studio = rj_dial(home)?
+    assert rj_ask(studio, state, 1_000, "hold", RJ_ADMIN)?.ok
+    assert !rj_turn(state, 900_000)
+    rj_drop(studio)
+    assert !rj_turn(state, 1_000_000) && rj_last(home) == "controller_lost"
+    assert !rj_turn(state, 1_059_999)
+    if limit == 0 { return assert !rj_turn(state, 900_000_000) }
+    // One that is just taking over is given its time.
+    let next = rj_dial(home)?
+    assert rj_ask(next, state, 1_059_999, "attach")?.ok && !rj_turn(state, 1_060_000)
+    rj_drop(next)
+    assert rj_turn(state, 1_060_001) && rj_last(home) == "orphan_stop"
+}
+
+priv fn rj_user(home: str, state: std.sync.Mutex<RejoinState>, _port: u16, _limit: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Stdio, freemix.server.SessionServer,
+        freemix.session_io.SessionIo, freemix.ingress.Authority, freemix.api.TokenAuthenticator, freemix.web_access.WebAccess }
+    fails { std.sys.IoError } {
+    let silent = rj_dial(home)?
+    defer rj_drop(silent)
+    let _ = rj_turn(state, 1)
+    assert !rj_ended(silent)
+    let _ = rj_turn(state, 1 + REJOIN_SILENT_MS)
+    assert rj_ended(silent)
+    let loud = rj_dial(home)?
+    defer rj_drop(loud)
+    let noise = ""
+    for _ in 0..5_000 { noise.push("a") }
+    rj_send(loud, noise)?
+    for n in 0..3 { let _ = rj_turn(state, 10_000 + n) }
+    assert rj_ended(loud)
+    // As if the kernel named another user for this process.
+    let mine = state.with { s => s.user }
+    state.with { mut s => s.user = mine + 1 }
+    let foreign = rj_dial(home)?
+    defer rj_drop(foreign)
+    rj_send(foreign, "{\"version\":1,\"ask\":\"attach\"}\n")?
+    let _ = rj_turn(state, 10_010)
+    assert rj_ended(foreign) && rj_admits(RJ_ADMIN)
+}
+
+test "studio rejoin: attach rotates every key, ends old sessions and keeps paired devices" {
+    if !rj_here() { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null } {
+        let home = std.os.temp_dir("/tmp", "fm_rejoin_keys")?
+        defer { let _ = (try std.os.remove_all(home)).ok() }
+        let options = rj_options(rj_bundle(home)?, 19_100, 0)?
+        let state = std.sync.Mutex.new(open_rejoin(options, home, "show-7"))
+        defer {
+            let last = std.sync.Mutex.into_inner(move state)
+            close_rejoin(mut last)
+        }
+        assert state.with { s => s.enabled }
+        rj_daemon(home, state, .Keys)?
+    }
+}
+
+test "studio rejoin: the holder keeps other controllers out until its connection ends" {
+    if !rj_here() { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null } {
+        let home = std.os.temp_dir("/tmp", "fm_rejoin_hold")?
+        defer { let _ = (try std.os.remove_all(home)).ok() }
+        let options = rj_options(rj_bundle(home)?, 19_100, 0)?
+        let state = std.sync.Mutex.new(open_rejoin(options, home, "p"))
+        defer {
+            let last = std.sync.Mutex.into_inner(move state)
+            close_rejoin(mut last)
+        }
+        rj_daemon(home, state, .Hold)?
+    }
+}
+
+test "studio rejoin: a lost controller stops the show only if that was asked for" {
+    if !rj_here() { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null } {
+        for limit in [0u64, 60] {
+            let home = std.os.temp_dir("/tmp", "fm_rejoin_time")?
+            defer { let _ = (try std.os.remove_all(home)).ok() }
+            let options = rj_options(rj_bundle(home)?, 19_100, limit)?
+            let state = std.sync.Mutex.new(open_rejoin(options, home, "p"))
+            defer {
+            let last = std.sync.Mutex.into_inner(move state)
+            close_rejoin(mut last)
+        }
+            rj_daemon(home, state, .Time, limit)?
+        }
+    }
+}
+
+test "studio rejoin: another user and a silent or shouting peer get nothing" {
+    if !rj_here() { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null } {
+        let home = std.os.temp_dir("/tmp", "fm_rejoin_user")?
+        defer { let _ = (try std.os.remove_all(home)).ok() }
+        let options = rj_options(rj_bundle(home)?, 19_100, 0)?
+        let state = std.sync.Mutex.new(open_rejoin(options, home, "p"))
+        defer {
+            let last = std.sync.Mutex.into_inner(move state)
+            close_rejoin(mut last)
+        }
+        rj_daemon(home, state, .User)?
+    }
+}
+
+test "studio rejoin: the socket is private, replaces what a dead daemon left and goes with a clean exit" {
+    if !rj_here() { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null } {
+        let home = std.os.temp_dir("/tmp", "fm_rejoin_door")?
+        defer { let _ = (try std.os.remove_all(home)).ok() }
+        let options = rj_options(rj_bundle(home)?, 19_100, 0)?
+        let paths = rj_paths(home)
+        // A crash leaves the name behind; a link there is removed, not followed.
+        assert freemix.daemon_arguments.rejoin_make_dir(paths.dir)
+        std.sys.Fs.write("${home}/victim", b"keep".to_vec())?
+        std.sys.Fs.symlink("${home}/victim", paths.socket)?
+        let one = open_rejoin(options, home, "p")
+        assert one.enabled && std.sys.Fs.read("${home}/victim")?.view_of().eq(b"keep")
+        assert std.sys.Fs.lstat(paths.socket)?.kind != .Symlink && (std.sys.Fs.lstat(paths.dir)?.mode & 0o777) == 0o700
+        let text = std.sys.Fs.read_text(paths.log)?
+        for key in [RJ_OPERATOR, RJ_VIEWER, RJ_ADMIN] { assert !text.contains(key) }
+        std.sys.Net.close_quiet(std.os.from_raw(one.listener))
+        // The first is gone without cleaning up. Nothing it wrote is believed.
+        assert (try rj_dial(home)) is .Err(_)
+        let two = open_rejoin(options, home, "p")
+        assert two.enabled && two.instance != one.instance
+        close_rejoin(mut two)
+        assert !std.sys.Fs.exists(paths.socket)? && rj_last(home) == "stopping"
+        assert end_rejoin(options, home, 0) == 0 && freemix.daemon_arguments.rejoin_last(paths.log) == .Some((two.instance.clone(), "ended 0"))
+        // An unsafe directory costs rejoining, not the show.
+        std.sys.Fs.remove_tree(paths.dir)?
+        std.sys.Fs.create_dir_mode(paths.dir, 0o755)?
+        let three = open_rejoin(options, home, "p")
+        assert !three.enabled && std.sys.Fs.list(paths.dir)?.is_empty()
+    }
+}
+
+priv fn rj_refusal(base: Vec<str>, extra: [str], admin: Option<str>) -> str {
+    let args = base.clone()
+    for a in extra { args.push(a.clone()) }
+    match (try resolve_options_with_tokens(args, .Some(RJ_OPERATOR), .Some(RJ_VIEWER), admin)) { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+test "studio rejoin: the daemon option needs an administrator, a fixed port and no OSC" {
+    let base = ["serve", "a.freemix", "--sim", "--port", "8080"].to_vec()
+    assert rj_refusal(base, ["--rejoin", "--control-listen", "127.0.0.1:9100"], .Some(RJ_ADMIN)) == ""
+    assert rj_refusal(base, ["--rejoin", "--control-listen", "127.0.0.1:9100"], .None).contains("requires an Admin token")
+    assert rj_refusal(base, ["--rejoin", "--control-listen", "127.0.0.1:0"], .Some(RJ_ADMIN)).contains("fixed port")
+    assert rj_refusal(base, ["--rejoin", "--control-listen", "127.0.0.1:9100", "--osc-listen", "127.0.0.1:9200"], .Some(RJ_ADMIN)).contains("--osc-listen")
+    let .Serve { options } = resolve_options(base.clone())? else { return assert false }
+    assert !options.rejoin.enabled
+    let help = daemon_help_text()
+    assert help.contains("--rejoin") && help.contains("FREEMIX_OPERATOR_TOKEN") && help.contains("Avoid them")
+}

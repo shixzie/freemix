@@ -1,0 +1,85 @@
+namespace freemix_desktop
+
+// A screen or a window of an X11 server without the MIT-SHM extension, one
+// picture for each request.
+
+priv const X11_ANSWER_NS: u64 = 5_000_000_000
+
+priv struct X11Place { path: str, display: u64, screen: u64 }
+
+/// Local servers only: `:1` or `:1.0`.
+priv fn x11_place(name: str) -> Option<X11Place> {
+    if !name.starts_with(":") { return .None }
+    let parts = name[1..].clone().split(".")
+    if parts.len() > 2 || parts[0].is_empty() || parts[0].len() > 5 { return .None }
+    let display = std.num.parse_u64(parts[0]) catch { _ => return .None }
+    let screen = if parts.len() == 2 { std.num.parse_u64(parts[1]) catch { _ => return .None } } else { 0u64 }
+    .Some(X11Place { path: "/tmp/.X11-unix/X${display}", display, screen })
+}
+
+priv fn x11_permission(display: u64) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("XAUTHORITY") ?? "${std.sys.Env.var("HOME") ?? ""}/.Xauthority"
+    let file = std.sys.Fs.read(path) catch { _ => return .None }
+    let host = std.sys.Fs.read_text("/proc/sys/kernel/hostname") catch { _ => "" }
+    freemix.io.x11_cookie(file.view_of(), display, host.trim())
+}
+
+priv fn x11_ending(f: freemix.io.X11Fault) -> Ending {
+    match f { .Refused => .Denied, .Unsupported => .Unsupported, .Gone => .Gone, .Malformed | .Oversized => .Broken }
+}
+
+priv fn show_x11(display: str, window: str, job: PictureJob)
+    needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Ending } {
+    let .Some(place) = x11_place(display) else { fail Ending.Unsupported }
+    let id = if window == "root" { 0u64 } else { number(window) }
+    let .Some((x, y, width, height)) = job.crop else { fail Ending.Unsupported }
+    if id == 0 && window != "root" || id > 0x7fff_ffff || x + width > 32_767 || y + height > 32_767 ||
+        width * height * 4 + 32 > freemix.io.X11_MAX_REPLY { fail Ending.Unsupported }
+    let fd = std.sys.Unix.connect(place.path) catch { _ => fail Ending.NoServer }
+    let raw = std.os.into_raw(move fd)
+    let port = freemix.devices.pipewire_port(raw) catch { _ => { freemix.devices.pipewire_close(raw); fail Ending.Broken } }
+    defer port.shut()
+    let c = freemix.io.x11_client(place.screen, id.to_u32(), freemix.io.X11Area { x, y, width, height }, job.cursor, x11_permission(place.display))
+    // The server has cut the area already.
+    let whole = PictureJob { width: job.width, height: job.height, fps: job.fps, cursor: job.cursor }
+    let shape = freemix.io.PipewireRawVideo { format: freemix.io.PW_VIDEO_BGRX, width, height }
+    let pipe = Pipe {}
+    let step = 1_000_000_000 / job.fps
+    let due = std.sys.Clock.now()
+    let heard = due
+    loop {
+        let now = std.sys.Clock.now()
+        // Nothing is asked for while the daemon still reads the last picture.
+        if c.stage == .Idle && now >= due && !pipe.busy() {
+            c.shoot()
+            due = if now > due + step { now + step } else { due + step }
+            heard = now
+        }
+        while c.outbox.len() > 0 {
+            let n = port.send(c.outbox, []) catch {
+                freemix.devices.PipewireSysError.Blocked => break,
+                _ => fail Ending.NoServer,
+            }
+            c.outbox.consume(n)
+        }
+        let rows = [freemix.devices.PipewireWait { fd: 1, read: false, write: pipe.busy() },
+            freemix.devices.PipewireWait { fd: port.number(), write: c.outbox.len() > 0 }].to_vec()
+        let wait = if c.stage == .Idle && !pipe.busy() { due.saturating_sub(now) / 1_000_000 + 1 } else { 100u64 }
+        freemix.devices.pipewire_wait(mut rows, wait) catch { _ => fail Ending.Broken }
+        if rows[0].closed { return }
+        if rows[1].readable || rows[1].closed {
+            let fds: Vec<i32> = []
+            let got = try port.receive(mut c.inbox, mut fds)
+            for left in fds { freemix.devices.pipewire_close(left) }
+            if got is .Err(e) && e != .Blocked { fail Ending.NoServer }
+            c.advance() catch { f => fail x11_ending(f) }
+        }
+        if c.picture.take() is .Some(picture) {
+            let .Some(fitted) = fit_picture(whole, shape, picture, width * 4) else { fail Ending.Broken }
+            pipe.next = .Some(move fitted)
+        }
+        if c.stage != .Idle && std.sys.Clock.now() > heard + X11_ANSWER_NS { fail Ending.TimedOut }
+        pipe.push()?
+        continue
+    }
+}

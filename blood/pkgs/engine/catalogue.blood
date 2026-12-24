@@ -49,6 +49,8 @@ pub struct InputCopy {
     pub row: ShowInput
     pub list: Option<freemix.model.MediaList> = .None
     pub title: Option<ShowTitle> = .None
+    /// The trigger rules it starts with, as saved ones: not armed.
+    pub triggers: Vec<freemix.model.InputTriggerRule> = []
 }
 
 @derive(Eq, Show)
@@ -185,6 +187,8 @@ priv fn copy_input(show: ShowState, i: u64, input: freemix.types.InputId, name: 
             template_id: show.titles[k].template_id, on_air_channel: .None,
             template_animation: show.titles[k].template_animation.clone() })
     }
+    copy.triggers = if source == input { freemix.model.input_triggers_of(show.input_triggers, input) }
+        else { freemix.model.copied_input_triggers(show.input_triggers, source, input) }
     move copy
 }
 
@@ -199,6 +203,7 @@ priv fn append_copy(mut show: ShowState, copy: InputCopy, mut events: Vec<Engine
     show.inputs[i] = move row
     if copy.list is .Some(list) { show.media_lists.push(ShowMediaList { input, list: list.clone() }) }
     if copy.title is .Some(title) { show.titles.push(title.clone()) }
+    append_copied_triggers(mut show, copy.triggers)?
     events.push(.CatalogueChanged { operation: .Duplicate, inputs: [input], refused: [] })
     .Ok(())
 }
@@ -309,6 +314,7 @@ priv fn apply_catalogue(mut show: ShowState, edit: CatalogueEdit, mut events: Ve
             for input in inputs { let _ = apply_command_body(mut show, .RemoveInput { input }, mut ignored)? }
             events.push(.CatalogueChanged { operation: .Remove, inputs: inputs.clone(), refused: [] })
             if (ignored.any { event => event is .MicAutomixChanged }) { events.push(.MicAutomixChanged) }
+            for event in ignored { if event is .OverlayQueueChanged { channel } { events.push(.OverlayQueueChanged { channel }) } }
         },
     }
     .Ok(())

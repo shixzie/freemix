@@ -250,6 +250,27 @@ pub fn FloatSignal.uses_table(s: FloatSignal) -> bool { !s.premultiplied }
 @budget(max_heap_allocs: 0)
 pub fn FloatSignal.decode_codes(s: FloatSignal, table: [f64], src: [u8], order: [u64; 4], mut row: [f32]) {
     let i: u64 = 0
+    // `store_working` with the three rows of the matrix side by side: the same
+    // products added in the same order, so the same bits.
+    if !s.hlg {
+        let m = s.to_working.m
+        let red = std.simd.f64x4.from_array([m[0], m[3], m[6], 0.0])
+        let green = std.simd.f64x4.from_array([m[1], m[4], m[7], 0.0])
+        let blue = std.simd.f64x4.from_array([m[2], m[5], m[8], 0.0])
+        while i + 4 <= row.len() && i + 4 <= src.len() {
+            let a = src[i + order[3]].to_f32() / 255.0
+            if a == 0.0 { clear_pixel(mut row, i) } else {
+                let light = (red * std.simd.f64x4.splat(table[src[i + order[0]].to_u64()]) +
+                    green * std.simd.f64x4.splat(table[src[i + order[1]].to_u64()]) +
+                    blue * std.simd.f64x4.splat(table[src[i + order[2]].to_u64()])) * std.simd.f64x4.splat(a.to_f64())
+                row[i] = light.lane(0).to_f32()
+                row[i + 1] = light.lane(1).to_f32()
+                row[i + 2] = light.lane(2).to_f32()
+                row[i + 3] = a
+            }
+            i += 4
+        }
+    }
     while i + 4 <= row.len() && i + 4 <= src.len() {
         let a = src[i + order[3]].to_f32() / 255.0
         if a == 0.0 { clear_pixel(mut row, i) } else {

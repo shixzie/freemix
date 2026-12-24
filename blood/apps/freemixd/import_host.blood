@@ -3,7 +3,7 @@ namespace freemixd_main
 /// Only this foreground layer can turn a file grant into an ordinary
 /// catalogue command. The wrapped authority has no host path operation.
 priv layer ImportDesk(files: Vec<ImportFile>): freemix.server.ImportHost, freemix.ingress.Authority
-    needs { DaemonMaintenance, freemix.ingress.Authority, ImportQueue, std.sys.Fs } {
+    needs { DaemonMaintenance, freemix.ingress.Authority, ImportQueue, LutQueue, std.sys.Fs } {
     fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
         -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
         if cmd.payload is .Inputs { operation } && operation.requests_import() {
@@ -17,7 +17,8 @@ priv layer ImportDesk(files: Vec<ImportFile>): freemix.server.ImportHost, freemi
     }
     fn begin_import(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage,
         now_ms: u64) -> Option<freemix.protocol.CommandResult> {
-        if ImportQueue.owner().is_some() { return .Some(import_busy(cmd.id)) }
+        if ImportQueue.owner().is_some() || LutQueue.owner().is_some() { return .Some(import_busy(cmd.id)) }
+        if cmd.payload is .Grade { .. } { return begin_lut_import(caller, cmd) }
         let job = match DaemonMaintenance.plan_files(files, caller, cmd, now_ms) {
             .Ok(request) => request,
             .Err(answer) => return .Some(answer),
@@ -29,9 +30,10 @@ priv layer ImportDesk(files: Vec<ImportFile>): freemix.server.ImportHost, freemi
         .None
     }
     fn import_owner() -> Option<freemix.ingress.CallerContext> {
-        if ImportQueue.owner() is .Some(owner) { .Some(owner.caller) } else { .None }
+        if ImportQueue.owner() is .Some(owner) { .Some(owner.caller) } else { LutQueue.owner() }
     }
     fn finish_import(active: bool, now_ms: u64) -> Option<freemix.protocol.CommandResult> {
+        if LutQueue.owner().is_some() { return end_lut_import(active, now_ms) }
         finish_files(active, now_ms, false)
     }
     fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest)

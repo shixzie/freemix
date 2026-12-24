@@ -1,44 +1,50 @@
 namespace freemix.session_io
 
-priv fn execute_function(
-    caller: freemix.ingress.CallerContext,
-    snapshot: freemix.protocol.SnapshotMessage,
-    state: freemix.api.VmixCompatState,
-    translation: freemix.api.VmixTranslation,
-    mut sequence: u64,
-    now: u64,
-) -> Result<(), str> needs { freemix.ingress.Authority } {
+/// What one listener keeps for its vMix clients. The desks of each caller are
+/// read again only after a change.
+priv struct VmixDesk {
+    presets: freemix.api.VmixPresets
+    live: freemix.api.VmixLive = freemix.api.VmixLive {}
+    caller: Option<freemix.ingress.CallerContext> = .None
+    desks: freemix.api.VmixDesks = freemix.api.VmixDesks {}
+}
+
+fn VmixDesk.state(mut desk: VmixDesk, caller: freemix.ingress.CallerContext, snapshot: freemix.protocol.SnapshotMessage,
+    detail: bool) -> freemix.api.VmixCompatState needs { freemix.api.VmixHost } {
+    // What one caller may read another may not.
+    if desk.caller != .Some(caller) {
+        desk.caller = .Some(caller)
+        desk.desks = freemix.api.VmixDesks {}
+    }
+    freemix.api.vmix_state(caller, snapshot, mut desk.desks, desk.live, desk.presets, detail)
+}
+
+priv fn execute_function(caller: freemix.ingress.CallerContext, snapshot: freemix.protocol.SnapshotMessage,
+    state: freemix.api.VmixCompatState, call: freemix.api.VmixCall, mut desk: VmixDesk, mut sequence: u64, now: u64)
+    -> Result<(), str> needs { freemix.api.VmixHost } {
     sequence += 1
     let id = "vmix-${now}-${sequence}-${snapshot.revision}"
-    match (try freemix.api.execute_vmix_translation(caller, snapshot, state, translation, id)) {
-        .Ok(acks) => {
-            if acks.len() == 0 { return .Err("No command submitted") }
-            for ack in acks {
-                if !ack.accepted { return .Err("Command refused") }
-            }
-            .Ok(())
-        }
-        .Err(.Unsupported { .. }) => .Err("Unsupported function"),
-        .Err(.CommandRejected { .. }) => .Err("Command refused"),
-        .Err(_) => .Err("Command failed"),
+    match (try freemix.api.vmix_execute(caller, snapshot, state, call, id, now, mut desk.presets)) {
+        .Ok(_) => .Ok(()),
+        .Err(error) => .Err(error.message()),
     }
 }
 
 priv fn vmix_input(
-    mut peer: Peer, line: str, caller: freemix.ingress.CallerContext, mut sequence: u64, now: u64,
-) -> bool needs { freemix.ingress.Authority } {
+    mut peer: Peer, line: str, caller: freemix.ingress.CallerContext, mut desk: VmixDesk, mut sequence: u64, now: u64,
+) -> bool needs { freemix.api.VmixHost } {
     let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else {
         return queue(mut peer, "ERROR Authority unavailable\r\n", now)
     }
-    let state = freemix.api.snapshot_compat_state(snapshot)
+    let state = desk.state(caller, snapshot, line.starts_with("XML"))
     let .Ok(reply) = (try peer.vmix.handle_line(line, state)) else { return false }
     match reply {
         .Respond { payload, close } => {
             peer.closing = close
             queue(mut peer, payload, now)
         }
-        .Dispatch(translation) => {
-            let outcome = execute_function(caller, snapshot, state, translation, mut sequence, now)
+        .Dispatch(call) => {
+            let outcome = execute_function(caller, snapshot, state, call, mut desk, mut sequence, now)
             let .Ok(payload) = (try peer.vmix.complete_function(outcome)) else { return false }
             queue(mut peer, payload, now)
         }
@@ -53,12 +59,14 @@ priv struct VmixShared {
 /// At most one batch of events waits for a client. Until it is sent, later
 /// changes merge into the next one, so a slow client skips intermediate
 /// states but never ends on an old one.
-priv fn vmix_events(mut peer: Peer, now: u64, mut shared: VmixShared) -> bool needs { freemix.ingress.Authority } {
+priv fn vmix_events(mut peer: Peer, now: u64, caller: Option<freemix.ingress.CallerContext>, mut desk: VmixDesk, mut shared: VmixShared)
+    -> bool needs { freemix.api.VmixHost } {
     if !peer.vmix.is_subscribed(.Tally) && !peer.vmix.is_subscribed(.Acts) { return true }
     if peer.tx.sent_bytes_total < peer.events_end { return true }
     if shared.state is .None {
         let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else { return false }
-        shared.state = .Some(freemix.api.snapshot_compat_state(snapshot))
+        let .Some(trusted) = caller else { return false }
+        shared.state = .Some(desk.state(trusted, snapshot, false))
     }
     let .Some(state) = shared.state else { return false }
     let next = peer.vmix.clone()
@@ -76,15 +84,15 @@ priv fn vmix_events(mut peer: Peer, now: u64, mut shared: VmixShared) -> bool ne
     true
 }
 
-priv fn http_input(mut peer: Peer, mut sequence: u64, now: u64) -> bool needs {
-    freemix.ingress.Authority, freemix.server.SessionServer, freemix.api.TokenAuthenticator,
+priv fn http_input(mut peer: Peer, mut desk: VmixDesk, mut sequence: u64, now: u64) -> bool needs {
+    freemix.api.VmixHost, freemix.server.SessionServer, freemix.api.TokenAuthenticator,
 } {
     let bytes = peer.rx.buffer.view_of()
     if bytes.len() < 4 { return true }
     for i in 3..bytes.len() {
         if bytes[i - 3] == 13 && bytes[i - 2] == 10 && bytes[i - 1] == 13 && bytes[i] == 10 {
             let .Ok(head) = (try peer.rx.buffer.to_str_range(0, i + 1)) else { return false }
-            let response = http_reply(peer.kind, head, mut sequence, now)
+            let response = http_reply(peer.kind, head, mut desk, mut sequence, now)
             peer.rx.clear()
             peer.closing = true
             return queue(mut peer, response.raw(), now)
@@ -93,8 +101,8 @@ priv fn http_input(mut peer: Peer, mut sequence: u64, now: u64) -> bool needs {
     peer.rx.remaining_room() > 0
 }
 
-priv fn http_reply(kind: Kind, head: str, mut sequence: u64, now: u64) -> freemix.api.VmixHttpResponse
-    needs { freemix.ingress.Authority, freemix.server.SessionServer, freemix.api.TokenAuthenticator } {
+priv fn http_reply(kind: Kind, head: str, mut desk: VmixDesk, mut sequence: u64, now: u64) -> freemix.api.VmixHttpResponse
+    needs { freemix.api.VmixHost, freemix.server.SessionServer, freemix.api.TokenAuthenticator } {
     let .Some(req) = freemix.api.parse_gateway_request(head) else {
         return freemix.api.vmix_http_response(400, "Bad Request", "text/plain", "Bad request")
     }
@@ -113,7 +121,7 @@ priv fn http_reply(kind: Kind, head: str, mut sequence: u64, now: u64) -> freemi
         if ok { return freemix.api.vmix_http_response(200, "OK", "application/json", body) }
         return freemix.api.vmix_http_response(503, "Service Unavailable", "application/json", body)
     }
-    if req.path != "/api" && req.path != "/api/" { return missing }
+    if !(req.path is "/api" | "/api/" | "/API" | "/API/") { return missing }
     let auth: Option<str> = .None
     for h in req.headers {
         if h.name == "authorization" {
@@ -132,13 +140,11 @@ priv fn http_reply(kind: Kind, head: str, mut sequence: u64, now: u64) -> freemi
     let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else {
         return freemix.api.vmix_http_response(503, "Service Unavailable", "text/plain", "Unavailable")
     }
-    let state = freemix.api.snapshot_compat_state(snapshot)
-    let decision = freemix.api.route_vmix_http_head(head, state)
-    if decision is .Execute(translation) {
-        match execute_function(caller, snapshot, state, translation, mut sequence, now) {
-            .Ok(_) => return freemix.api.vmix_http_ok(),
-            .Err(message) => return freemix.api.vmix_http_error(message),
-        }
+    let decision = freemix.api.route_vmix_http_head(head)
+    let state = desk.state(caller, snapshot, decision is .XmlState)
+    let outcome: Option<str> = .None
+    if decision is .Execute(call) {
+        if execute_function(caller, snapshot, state, call, mut desk, mut sequence, now) is .Err(message) { outcome = .Some(message) }
     }
-    freemix.api.render_vmix_http_decision(decision, state, .None)
+    freemix.api.render_vmix_http_decision(decision, state, outcome)
 }

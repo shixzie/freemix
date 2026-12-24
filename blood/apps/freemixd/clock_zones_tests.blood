@@ -1,0 +1,91 @@
+namespace freemixd_main
+
+test "zone clocks: the daemon reads only bounded plain files below its zone directory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let tmp = std.test.TempDir.with_prefix("fmzones")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let root = "${dir}/zones"
+        std.sys.Fs.make_dir_all("${root}/Europe")?
+        std.sys.Fs.write("${root}/Europe/Madrid", [1u8, 2, 3])?
+        std.sys.Fs.write("${dir}/secret", [9u8])?
+        let big: Vec<u8> = []
+        for _ in 0..=freemix.clock.MAX_TZIF_BYTES { big.push(0u8) }
+        std.sys.Fs.write("${root}/Big", big)?
+        provide { ZoneFiles.System(root) } {
+            assert ZoneFiles.read("Europe/Madrid") is .Ok(bytes) && bytes == [1u8, 2, 3]
+            for name in ["../secret", "Europe/../../secret", "/etc/passwd", "Europe", "Europe/Paris", ""] { assert ZoneFiles.read(name) is .Err(.Unknown) }
+            assert ZoneFiles.read("Big") is .Err(.Malformed)
+        }
+        provide { ZoneFiles.System("${dir}/none") } { assert ZoneFiles.read("Europe/Madrid") is .Err(.Unavailable) }
+        provide { ZoneFiles.Off } { assert ZoneFiles.read("Europe/Madrid") is .Err(.Unavailable) }
+    }
+}
+
+test "deck clocks: the daemon reports ISO time from its written frames and stops with the take" {
+    provide { IsoCalls(false, 1000), IsoSpace(.Some(SPACE_FLOOR * 8)) } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        assert recording_samples([], IsoDesk {}).is_empty()
+        let desk = IsoDesk { plans: plan_iso(p, iso_config(p), iso_two(p), [], IsoReserved {})?, requested: true }
+        let still = [freemix.engine.RecordingSample { source: .Iso }].to_vec()
+        assert recording_samples([], desk) == still
+        for i in 0..30 {
+            show.current_frame = 50 + i
+            feed_iso(mut desk, show, p, [], [], 1600)
+        }
+        let .Some(running) = recording_samples([], desk)[0].elapsed_ms else { assert false; return }
+        let rate = desk.lanes[0].spec
+        assert desk.tick == 30 && running == 30 * 1000 * rate.fps_den / rate.fps_num
+        stop_iso(mut desk, 1000)
+        assert recording_samples([], desk) == still
+        let _ = poll_iso(mut desk, 1000)
+        assert recording_samples([], desk) == still
+    }
+}
+
+/// A zone file of New York with no transitions, only its rule.
+priv fn czt_file(rule: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..2 {
+        for b in [84u8, 90, 105, 102, 50] { out.push(b) }
+        for _ in 0..27 { out.push(0u8) }
+        for n in [0u8, 1, 4] { for b in [0u8, 0, 0, n] { out.push(b) } }
+        for b in [255u8, 255, 185, 176, 0, 0, 69, 83, 84, 0] { out.push(b) }
+    }
+    let text = "\n${rule}\n"
+    for i in 0..text.len() { out.push(text.byte(i)) }
+    out
+}
+
+priv fn czt_changes(check: bool) -> Vec<freemix.protocol.ClockZoneChange> needs { freemix.server.ProductionHost } {
+    let request = freemix.protocol.ClockDeskRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: "zones", check_zones: if check { .Some(true) } else { .None } }
+    if freemix.server.ProductionHost.clock_desk(request) is .Some(page) { page.zone_changes.clone() } else { [] }
+}
+
+test "zone clocks: a daemon that starts with newer zone files says so, and looks again when asked" {
+    let zone = "America/New_York"
+    provide { NativeTestHost, std.sys.Stdio.Capture } {
+        let tmp = std.test.TempDir.with_prefix("fmzonestart")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp).clone()
+        std.sys.Fs.make_dir_all("${root}/America")?
+        let old = czt_file("EST5EDT,M3.2.0,M11.1.0")
+        let p = default_demo_project()?
+        p.production_clocks = [freemix.model.ProductionClock { id: 1, name: "NY", kind: .ZoneTime }]
+        let .Ok(rules) = freemix.control.resolve_clock_zone(zone, .Ok(old.clone())).rules else { assert false; return }
+        p.production_clock_zones = [freemix.model.ProductionClockZone { clock: 1, rules }]
+        // The country has given up daylight saving since.
+        std.sys.Fs.write("${root}/${zone}", czt_file("EST5"))?
+        provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.ControlCore.from_project(control_config_for(daemon_options("zones.freemix")?, p), p)?
+            provide { DetachedWorkers } { provide { std.sys.SystemFs } { provide { ZoneFiles.System(root) } {
+                provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                    assert czt_changes(false) == [freemix.protocol.ClockZoneChange { zone: zone.clone(), clocks: 1, starts: 0 }].to_vec()
+                    std.sys.Fs.write("${root}/${zone}", old)?
+                    assert czt_changes(false).len() == 1 && czt_changes(true).is_empty() && czt_changes(false).is_empty()
+                }
+            } } }
+        }
+    }
+}

@@ -15,6 +15,9 @@ pub service TitlePreviewHost default TitlePreviewHost.Unavailable {
         -> Option<freemix.protocol.TitlePreviewFault>
     /// Never blocks. Each picture still matches the live title.
     fn finished_previews() -> Vec<TitlePreviewAnswer>
+    /// Nobody waits for this request any more. It is still answered once, with
+    /// anything, and a host may ignore this.
+    fn cancel_preview(session: u64, request_id: str) {}
 }
 
 pub layer TitlePreviewHost.Unavailable: TitlePreviewHost {

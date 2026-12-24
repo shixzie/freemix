@@ -11,7 +11,7 @@ namespace freemix.video
 pub enum ChromaSiting { Left, Center }
 
 /// Whether rows of this format are Y'CbCr. Gray is luma with neutral chroma.
-pub fn float_is_ycbcr(p: freemix.types.PixelFormat) -> bool { p is .Nv12 | .I420 | .P010 | .Gray8 }
+pub fn float_is_ycbcr(p: freemix.types.PixelFormat) -> bool { p is .Nv12 | .I420 | .P010 | .Gray8 | .Ayuv64 }
 
 priv fn float_subsampled(p: freemix.types.PixelFormat) -> bool { p is .Nv12 | .I420 | .P010 }
 
@@ -142,6 +142,18 @@ pub fn float_signal_row(
         }
         return
     }
+    if p == .Rgba64 || p == .Ayuv64 {
+        let yuv = p == .Ayuv64
+        for i in 0..w {
+            let at = (y * w + i) * 4
+            for k in 0..3 {
+                let code = u16_at(data, at + k + (if yuv { 1u64 } else { 0u64 })).to_f32()
+                row[i * 4 + k] = if yuv && k > 0 { chroma_of(code, 16, range) } else { level_of(code, 16, range) }
+            }
+            row[i * 4 + 3] = u16_at(data, at + (if yuv { 0u64 } else { 3u64 })).to_f32() / 65535.0
+        }
+        return
+    }
     if p == .Gray8 {
         for i in 0..w {
             row[i * 4] = level_of(data[y * w + i].to_f32(), 8, range)
@@ -225,6 +237,19 @@ pub fn FloatWriter.push(mut w: FloatWriter, row: [f32]) -> () fails { VideoError
             } else {
                 let bits = v.to_bits()
                 for k in 0..4 { w.out[at * 4 + k] = ((bits >> (k * 8).to_u32()) & 255).to_u8() }
+            }
+        }
+        return
+    }
+    if p == .Rgba64 || p == .Ayuv64 {
+        let yuv = p == .Ayuv64
+        for i in 0..width {
+            let at = (y * width + i) * 4
+            for k in 0..4 {
+                let code = if k == 3 { code_for(row[i * 4 + 3], 16, .Full, false) } else { code_for(row[i * 4 + k], 16, range, yuv && k > 0) }
+                let sample = at + (if !yuv { k } else if k == 3 { 0u64 } else { k + 1 })
+                w.out[sample * 2] = (code & 255).to_u8()
+                w.out[sample * 2 + 1] = (code >> 8).to_u8()
             }
         }
         return

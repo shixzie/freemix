@@ -25,6 +25,9 @@ pub struct BrowserDesk {
     feeds: Vec<BrowserFeed> = []
     /// Every input approved at launch, also after its approval ended.
     reserved: Vec<freemix.types.InputId> = []
+    /// Names this launch in every order. 0 allows none.
+    run: u64 = 0
+    paces: Vec<BrowserPace> = []
 }
 
 /// Takes the browser options out of the arguments. No error repeats a value.
@@ -132,7 +135,7 @@ priv fn browser_reason(e: freemix.browser.BrowserIsolateError) -> str {
 priv fn browser_row(row: freemix.model.Input, url: str) -> bool {
     let .NetworkStream { config: net } = row.kind else { return false }
     net.url == url && net.mode == .Caller && net.transport == .Auto && net.jitter_ms == 0 &&
-        net.stream_id.is_none() && net.stream_key.is_none() && net.passphrase.is_none()
+        net.stream_id.is_none() && net.stream_key.is_none() && net.passphrase.is_none() && net.credential.is_none()
 }
 
 /// Checks every approval against the loaded project. Call it before
@@ -287,14 +290,74 @@ pub fn close_browser(mut desk: BrowserDesk) -> bool needs { freemix.process.Proc
 
 pub enum BrowserAction {
     Event(freemix.browser.InteractionKind)
+    /// All of it or nothing.
+    Gesture(Vec<freemix.browser.InteractionKind>)
     Reload
+    Open(str)
+    Step { forward: bool }
+    Home
+    Zoom(u16)
+    Mute(bool)
 }
 
 @derive(Copy, Eq, Show)
-pub enum BrowserRefusal { Forbidden, NotOurs, Refused }
+pub enum BrowserRefusal { Forbidden, NotOurs, Refused(freemix.protocol.BrowserFault) }
+
+priv fn browser_fault(e: freemix.browser.BrowserIsolateError) -> freemix.protocol.BrowserFault {
+    match e {
+        .InteractionDisabled => .NotInteractive,
+        .OutOfBounds => .OutsidePage,
+        .NotReady => .NotRunning,
+        .Busy => .Busy,
+        .Policy { .. } => .Address,
+        .Unknown { .. } => .Stale,
+        _ => .Invalid,
+    }
+}
+
+priv fn act_on_page(mut host: freemix.browser.BrowserIsolates, input: u64, action: BrowserAction, now_ms: u64)
+    -> Option<freemix.protocol.BrowserFault> {
+    let result: Result<bool, freemix.browser.BrowserIsolateError> = try {
+        match action {
+            .Event(kind) => {
+                host.interact(input, kind)?
+                .Ok(true)
+            }
+            .Gesture(kinds) => {
+                host.act(input, kinds.clone())?
+                .Ok(true)
+            }
+            .Reload => {
+                host.reload(input, now_ms)?
+                .Ok(true)
+            }
+            .Open(url) => {
+                host.navigate(input, url, now_ms)?
+                .Ok(true)
+            }
+            .Home => {
+                host.home(input, now_ms)?
+                .Ok(true)
+            }
+            .Zoom(percent) => {
+                let zoom = freemix.browser.Zoom.new(percent) catch { _ => return .Some(.Invalid) }
+                host.zoom(input, zoom)?
+                .Ok(true)
+            }
+            .Step { forward } => .Ok(host.step(input, forward, now_ms)?),
+            .Mute(on) => .Ok(host.mute(input, on)?),
+        }
+    } catch { e => .Err(e) }
+    match result {
+        .Ok(true) => .None,
+        .Ok(false) => .Some(if action is .Mute(_) { .NoSound } else { .NoHistory }),
+        .Err(e) => .Some(browser_fault(e)),
+    }
+}
 
 /// One operator action on a running page. Pages can sign in and post, so only
-/// operators and administrators may touch them. No action leaves the page's grant.
+/// operators and administrators may touch them. No action leaves the page's
+/// grant, and none reaches a source that replaced the granted one.
 pub fn browser_action(
     mut desk: BrowserDesk, caller: freemix.ingress.CallerContext, show: freemix.engine.ShowState,
     ticket: InputTicket, action: BrowserAction, now_ms: u64,
@@ -306,12 +369,9 @@ pub fn browser_action(
     }
     if !ours { fail BrowserRefusal.NotOurs }
     let .Some(host) = desk.host.take() else { fail BrowserRefusal.NotOurs }
-    let result: Result<(), freemix.browser.BrowserIsolateError> = match action {
-        .Event(kind) => try host.interact(ticket.input.value, kind),
-        .Reload => try host.reload(ticket.input.value, now_ms),
-    }
+    let fault = act_on_page(mut host, ticket.input.value, action, now_ms)
     desk.host = .Some(move host)
-    if result.is_err() { fail BrowserRefusal.Refused }
+    if fault is .Some(why) { fail BrowserRefusal.Refused(why) }
 }
 
 priv fn browser_feed_status(s: freemix.browser.BrowserIsolateStatus, delay_fault: bool) -> FeedStatus {

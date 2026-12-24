@@ -31,6 +31,8 @@ pub struct ReplayStore {
     media: Vec<Media>
     next_segment: u64
     undeleted: Vec<Undeleted>
+    /// Decoded frames of recordings. See `recorded.blood`.
+    decoded: DecodedFrames = DecodedFrames {}
     stored: u64
     lost: u64
     evicted: u64
@@ -384,6 +386,7 @@ pub fn ReplayStore.remove_event(mut s: ReplayStore, id: freemix.replay.EventId) 
     try { let _ = freemix.replay.EventDatabase.remove_event(mut s.state.events, id, mut s.state.catalog)? } catch {
         error => fail ReplayIoError.Replay { error }
     }
+    s.release_recordings()
     s.save()?
 }
 
@@ -397,6 +400,7 @@ pub fn ReplayStore.submit_export(
         .Err(e) => fail ReplayIoError.State { detail: "${e}" },
     }
     for clip in compiled.clips {
+        if clip.angle.is_recorded() { continue }
         if newest(s, clip.angle.value) is .Some(i) {
             if s.media[i].open { finish_segment(mut s, i, s.media[i].end_ns)? }
         }
@@ -434,7 +438,9 @@ pub fn ReplayStore.status(s: ReplayStore) -> ReplayStoreStatus {
     let frames: u64 = 0
     for m in s.media { frames += m.entries.len() }
     let protected_bytes: u64 = 0
-    for segment in s.state.catalog.segments { if segment.is_protected() { protected_bytes += segment.bytes } }
+    for segment in s.state.catalog.segments {
+        if segment.storage_root_id == ROOT_ID && segment.is_protected() { protected_bytes += segment.bytes }
+    }
     ReplayStoreStatus {
         segments: s.media.len(), frames, media_bytes: used_bytes(s), max_bytes: s.config.max_bytes, protected_bytes,
         stored_frames: s.stored, lost_frames: s.lost, evicted_segments: s.evicted,

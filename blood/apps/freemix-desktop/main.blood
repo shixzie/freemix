@@ -1,0 +1,174 @@
+namespace freemix_desktop
+
+// The daemon starts one of these for each job and reads its output through a
+// pipe. A desktop server that stalls, lies or dies takes this process with it
+// and not the show; the daemon starts the next one after its usual delay.
+
+priv const USAGE: str = "usage: freemix-desktop nodes
+       freemix-desktop sound (SINK|default)
+       freemix-desktop screen (node NAME | portal SLOT) WxH FPS (cursor|bare) [X,Y,W,H]
+       freemix-desktop x11 DISPLAY (root|WINDOW) WxH FPS (cursor|bare) X,Y,W,H
+       freemix-desktop freemix-device-bridge VERSION"
+
+/// Why this process ends. The words on stderr are the ones that `freemix.live_source` knows.
+@derive(Copy, Eq, Show)
+pub enum Ending {
+    /// The daemon closed the pipe.
+    Done
+    NoServer
+    Denied
+    Gone
+    TimedOut
+    Unsupported
+    Broken
+}
+
+priv fn trouble(t: freemix.devices.PipewireTrouble) -> Ending {
+    match t {
+        .NoServer => .NoServer,
+        .Closed => .Gone,
+        .Protocol(_) | .System(_) => .Broken,
+    }
+}
+
+priv fn tell(e: Ending) -> u8 needs { std.sys.Stdio } {
+    let (code, words) = match e {
+        .Done => (0u8, ""),
+        .NoServer => (3u8, "Connection refused: no desktop server"),
+        .Denied => (4u8, "Permission denied"),
+        .Gone => (5u8, "No such device"),
+        .TimedOut => (6u8, "timed out"),
+        .Unsupported => (7u8, "Unknown input format"),
+        .Broken => (8u8, "Connection reset: unexpected answer from the desktop server"),
+    }
+    if !words.is_empty() { std.sys.Stdio.eprintln(words) }
+    code
+}
+
+priv fn number(text: str) -> u64 { std.num.parse_u64(text) ?? 0 }
+
+/// The pipe to the daemon. It never blocks: what does not fit waits, and only the newest picture does.
+pub struct Pipe {
+    now: Vec<u8> = []
+    at: u64 = 0
+    next: Option<Vec<u8>> = .None
+}
+
+pub fn Pipe.busy(p: Pipe) -> bool { p.at < p.now.len() }
+
+pub fn Pipe.push(mut p: Pipe) needs { freemix.devices.PipewireSys } fails { Ending } {
+    loop {
+        if !p.busy() {
+            let .Some(next) = p.next.take() else { return }
+            p.now = move next
+            p.at = 0
+        }
+        let end = std.num.min<u64>(p.now.len(), p.at + 1_048_576)
+        let n = freemix.devices.pipewire_write(1, p.now[p.at..end]) catch {
+            freemix.devices.PipewireSysError.Blocked => return,
+            _ => fail Ending.Done,
+        }
+        p.at += n
+        continue
+    }
+}
+
+/// Adds sound. More than `most` waiting bytes means that nobody listens: then the oldest go.
+pub fn Pipe.append(mut p: Pipe, bytes: [u8], most: u64) {
+    p.now.consume(p.at)
+    p.at = 0
+    p.now.push_bytes(bytes)
+    if p.now.len() > most { p.now.consume((p.now.len() - most + 7) / 8 * 8) }
+}
+
+priv fn open_pipe(fd: i32) needs { std.os.Libc, freemix.devices.PipewireSys } {
+    let _ = try std.os.fcntl_nonblocking(fd, true)
+    freemix.devices.pipewire_widen(fd)
+}
+
+priv fn application(role: str) -> Vec<(str, str)> {
+    [("application.name", "FreeMix"), ("application.id", "freemix"), ("application.process.binary", "freemix-desktop"), ("media.role", role.clone())]
+}
+
+priv fn connect(role: str) -> freemix.devices.PipewireStream
+    needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env } fails { Ending } {
+    freemix.devices.pipewire_connect(freemix.devices.pipewire_address(), application(role)) catch { t => fail trouble(t) }
+}
+
+/// Handles everything until the server has answered sync `number`.
+priv fn settle(mut s: freemix.devices.PipewireStream, number: u64, mut name: str)
+    needs { freemix.devices.PipewireSys, std.sys.Clock } fails { Ending } {
+    s.client.sync(number)
+    let until = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        if std.sys.Clock.now() > until { fail Ending.TimedOut }
+        let rows: Vec<freemix.devices.PipewireWait> = []
+        let at = s.watch(mut rows)
+        let _ = s.flush() catch { t => fail trouble(t) }
+        freemix.devices.pipewire_wait(mut rows, 200) catch { _ => fail Ending.Broken }
+        let _ = s.served(rows, at) catch { t => fail trouble(t) }
+        loop {
+            let .Some(event) = (s.next() catch { t => fail trouble(t) }) else { break }
+            if event is .Done { sequence } && sequence == number { return }
+            if event is .Setting { key, value } && key == "default.audio.sink" { name = default_name(value) }
+            continue
+        }
+        continue
+    }
+}
+
+@derive(std.Json)
+priv struct NamedDefault { name: str = "" }
+
+priv fn default_name(value: str) -> str {
+    let row = std.json.decode<NamedDefault>(value) catch { _ => return "" }
+    row.name
+}
+
+@derive(std.Json)
+priv struct NodeLine { id: u64, serial: str, name: str, description: str, class: str }
+
+/// One JSON line for each node that carries pictures or sound.
+priv fn list_nodes() needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Ending } {
+    let s = connect("Production")?
+    let name = ""
+    let result = try settle(mut s, 1, mut name)
+    if result.is_ok() {
+        for g in s.client.globals {
+            if !g.is_node() || g.prop("media.class").is_empty() { continue }
+            let description = g.prop("node.description")
+            let line = NodeLine { id: g.id, serial: g.prop("object.serial"), name: g.prop("node.name"),
+                description: if description.is_empty() { g.prop("node.name") } else { description }, class: g.prop("media.class") }
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(line)}\n"))
+        }
+    }
+    s.close()
+    if result is .Err(e) { fail e }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.is_empty() { std.sys.Stdio.eprintln(USAGE); return 2 }
+    provide { freemix.devices.PipewireSys, std.os.Libc, std.sys.Unix.Live, std.sys.FsSys } {
+        let result: Result<(), Ending> = .Err(.Unsupported)
+        if args.len() == 1 && args[0] == "nodes" { result = try list_nodes() }
+        else if args.len() == 2 && args[0] == "sound" { open_pipe(1); result = try tap_sound(args[1]) }
+        else if (args.len() == 6 || args.len() == 7) && args[0] == "screen" {
+            let .Some(job) = picture_job(args[3..].to_vec()) else { std.sys.Stdio.eprintln(USAGE); return 2 }
+            open_pipe(1)
+            result = if args[1] == "node" { try show_node(args[2], job) } else { try show_portal(number(args[2]), job) }
+        } else if args.len() == 7 && args[0] == "x11" {
+            let .Some(job) = picture_job(args[3..].to_vec()) else { std.sys.Stdio.eprintln(USAGE); return 2 }
+            open_pipe(1)
+            result = try show_x11(args[1], args[2], job)
+        } else if args.len() == 2 && args[0] == "freemix-device-bridge" {
+            open_pipe(1)
+            open_pipe(0)
+            result = try serve_virtual()
+        } else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        match result { .Ok(_) => 0, .Err(e) => tell(e) }
+    }
+}

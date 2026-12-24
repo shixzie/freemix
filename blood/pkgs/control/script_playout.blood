@@ -10,11 +10,16 @@ priv const MAX_SCRIPT_ATTEMPTS: u64 = 8
 /// The authority owns the run, the grant and the revision throughout this
 /// turn. New automatic runs can only see publicly exposed title fields.
 priv fn commit_script_clock(mut core: ControlCore, mut tick: freemix.engine.FrameTick)
-    needs { freemix.persistence.ProjectPersistence } {
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     let runs = freemix.engine.authority_show_view(core.engine).script_runs.len()
+    let tick_frame = core.now_frame
     if runs == 0 && core.script_grants.rows.is_empty() && tick.script_work.is_empty() { return }
+    // A run that nobody submitted has an operator's rights, like a trigger.
+    let automatic = caller_script_capabilities(input_trigger_caller())
     if !tick.script_work.is_empty() || runs != core.script_grants.rows.len() {
-        core.script_grants.capture(freemix.engine.authority_show_view(core.engine), true)
+        core.script_grants.capture(freemix.engine.authority_show_view(core.engine), true, automatic)
+        core.script_modules.prune(core.script_grants)
+        core.script_log.follow(core.script_grants, tick_frame)
     }
     if tick.script_work.is_empty() { return }
     // Keep the original grants available to the pending project projection.
@@ -32,8 +37,9 @@ priv fn commit_script_clock(mut core: ControlCore, mut tick: freemix.engine.Fram
             try submit_plan(mut core, intent, step.plan, now)
         finish_script_step(mut core, mut grants, step, result, mut tick)
     }
-    grants.capture(freemix.engine.authority_show_view(core.engine), true)
+    grants.capture(freemix.engine.authority_show_view(core.engine), true, automatic)
     core.script_grants = move grants
+    core.script_modules.prune(core.script_grants)
     tick.script_work.clear()
 }
 
@@ -63,10 +69,19 @@ pub fn begin_script_step(mut core: ControlCore, mut grants: freemix.engine.Scrip
     }
     let before = freemix.engine.authority_show_view(core.engine).script_runs[at].clone()
     let planned = if position >= freemix.engine.MAX_SCRIPT_PARTS_PER_FRAME { freemix.engine.ScriptPlan.Later } else {
-        freemix.engine.plan_script_part(freemix.engine.authority_show_view(core.engine), grants, work.run, frame, grants.used)
+        freemix.engine.plan_script_part(freemix.engine.authority_show_view(core.engine), grants, work.run, frame, grants.used,
+            core.script_modules)
     }
     let part = match planned {
         .Part(part) => part,
+        .Computing(part) => {
+            // Nothing for the show, so nothing to save. The run is due again
+            // on the next frame, after the ones that wait longer.
+            core.script_modules.settle(part.run, part.module)
+            for line in part.logs { core.script_log.note(part.run, part.script, frame, "said", line) }
+            core.engine.runtime_update { mut s => freemix.engine.postpone_script_run(mut s, before.run, frame.saturating_add(1)) }
+            return .None
+        },
         .Later => {
             // Keep the old due frame. It puts this run first next time.
             core.engine.runtime_update { mut s => freemix.engine.postpone_script_run(mut s, before.run, before.due_frame) }
@@ -77,10 +92,11 @@ pub fn begin_script_step(mut core: ControlCore, mut grants: freemix.engine.Scrip
     core.engine.runtime_update { mut s => freemix.engine.settle_script_run(mut s, part) }
     let revision = core.revision()
     let outcome = match part.next { .Done => "done", .Wait { .. } => "wait", .Fault { .. } => "fault" }
+    let denied = if part.denied is .Some(needed) { ",\"denied\":\"${needed.word()}\"" } else { "" }
     .Some(ScriptStep {
         id: "script-clock-${revision}-${frame}-${part.run}", revision,
         plan: ControlCommandPlan { commands: [.RunScriptActions { run: part.run, actions: part.actions.clone(), frame }] },
-        audit: "{\"script_clock\":${part.run},\"script\":${part.script},\"frame\":${frame},\"actions\":${part.actions.len()},\"outcome\":\"${outcome}\"}",
+        audit: "{\"script_clock\":${part.run},\"script\":${part.script},\"frame\":${frame},\"actions\":${part.actions.len()},\"outcome\":\"${outcome}\"${denied}}",
         part, before,
     })
 }
@@ -94,6 +110,8 @@ pub fn finish_script_step(mut core: ControlCore, mut grants: freemix.engine.Scri
     let again = match result {
         .Ok(.Accepted { .. }) => {
             grants.used += step.part.actions.len()
+            core.script_modules.settle(run, step.part.module)
+            core.script_log.part(step.part)
             match step.part.next {
                 .Wait { .. } => if grants.index(run) is .Some(i) { grants.rows[i].attempts = 0 },
                 .Fault { .. } => grants.forget(run),
@@ -120,6 +138,7 @@ pub fn finish_script_step(mut core: ControlCore, mut grants: freemix.engine.Scri
             due = .Some(frame.saturating_add(1))
         }
     }
+    core.script_log.note(run, step.part.script, frame, "retry", "the part could not be saved")
     if due is .Some(next) {
         core.engine.runtime_update { mut s => freemix.engine.postpone_script_run(mut s, run, next) }
     } else {
@@ -127,6 +146,7 @@ pub fn finish_script_step(mut core: ControlCore, mut grants: freemix.engine.Scri
         let lost = step.part.clone()
         lost.next = .Fault { detail: "script_failed:refused:1:1" }
         core.engine.runtime_update { mut s => freemix.engine.settle_script_run(mut s, lost) }
+        core.script_log.part(lost)
         grants.forget(run)
     }
     tick.diagnostics.push(.RefusedWork { frame, detail: "script run ${run} could not be saved" })

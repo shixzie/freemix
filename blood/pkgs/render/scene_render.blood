@@ -121,6 +121,7 @@ pub struct TitleRenderCacheEntry {
     pub frame: freemix.types.RawVideo
     pub diagnostics: Vec<freemix.titles.TitleDiagnostic> = []
     pub shape_warnings: Vec<freemix.titles.TitleShapeWarning> = []
+    pub drawing_warnings: Vec<freemix.titles.TitleDrawingWarning> = []
 }
 
 /// One animation that cached frames were drawn with. Its frames share this
@@ -142,6 +143,9 @@ pub struct TitleRenderCache {
     pub renders: u64
     priv animations: Vec<TitleRenderAnimation> = []
     priv last_animation: u64 = 0
+    /// Drawings read for earlier frames. A title that moves needs a new frame
+    /// each time, but not a new reading of its drawings.
+    pub drawings: freemix.titles.DrawingCache = freemix.titles.DrawingCache.new()
 }
 
 pub fn TitleRenderCache.new() -> TitleRenderCache {
@@ -249,8 +253,16 @@ pub fn render_title_overlay_with(
     scene: freemix.titles.TitleScene, assets: freemix.titles.TitleAssets,
     time_ms: u64, phase: freemix.titles.AnimationPhase, width: u64, height: u64,
 ) -> freemix.titles.TitleFrame fails { RenderError } {
+    let drawings = freemix.titles.DrawingCache.new()
+    draw_title_overlay(scene, assets, time_ms, phase, width, height, mut drawings)?
+}
+
+priv fn draw_title_overlay(
+    scene: freemix.titles.TitleScene, assets: freemix.titles.TitleAssets, time_ms: u64, phase: freemix.titles.AnimationPhase,
+    width: u64, height: u64, mut drawings: freemix.titles.DrawingCache,
+) -> freemix.titles.TitleFrame fails { RenderError } {
     let rendered = try {
-        freemix.titles.render_scene_with(scene, assets, freemix.titles.RenderOptions.at(time_ms, phase))?
+        freemix.titles.render_scene_cached(scene, assets, freemix.titles.RenderOptions.at(time_ms, phase), mut drawings)?
     } catch { e => fail RenderError.Title(e) }
     let dims = rendered.video.format.dims
     if dims.width != width || dims.height != height {
@@ -290,18 +302,19 @@ pub fn render_title_cached_with(
         if known.is_some() && entry.key == key && entry.clock_readings == clock_readings {
             let frame = freemix.titles.TitleFrame {
                 video: entry.frame.clone(), diagnostics: entry.diagnostics.clone(), shape_warnings: entry.shape_warnings.clone(),
+                drawing_warnings: entry.drawing_warnings.clone(),
             }
             cache.hits += 1u64
             return (move frame, true)
         }
     }
-    let frame = render_title_overlay_with(scene, assets, time_ms, phase, width, height)?
+    let frame = draw_title_overlay(scene, assets, time_ms, phase, width, height, mut cache.drawings)?
     cache.renders += 1u64
     if cache.max_entries > 0 {
         if known.is_none() { key.animation = keep_title_animation(mut cache, scene.animation) }
         store_title(mut cache, TitleRenderCacheEntry {
             key, clock_readings: clock_readings.clone(), frame: frame.video.clone(), diagnostics: frame.diagnostics.clone(),
-            shape_warnings: frame.shape_warnings.clone(),
+            shape_warnings: frame.shape_warnings.clone(), drawing_warnings: frame.drawing_warnings.clone(),
         })
         drop_unused_title_animations(mut cache)
     }

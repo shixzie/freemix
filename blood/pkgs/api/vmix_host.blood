@@ -1,0 +1,189 @@
+namespace freemix.api
+
+// What the vMix adapter reads besides the snapshot. Each desk is the one that
+// Studio reads, with the caller's own role.
+
+pub bundle VmixHost = {
+    freemix.ingress.Authority, freemix.ingress.Editors, freemix.server.ProductionHost, freemix.server.PtzHost,
+    freemix.server.ReplayHost, freemix.server.IsoHost,
+}
+
+/// The transition buttons and dynamic slots of vMix. FreeMix saves none of
+/// them, so they last as long as the listener that serves vMix clients.
+@derive(Eq, Show)
+pub struct VmixPresets {
+    pub effects: Vec<freemix.protocol.AutoTransitionKind>
+    pub cuts: Vec<bool>
+    pub millis: Vec<u32>
+    pub inputs: Vec<str>
+    pub values: Vec<str>
+    /// False where nothing outlives one request, so that setting is refused.
+    pub kept: bool = true
+}
+
+pub fn VmixPresets.new() -> VmixPresets {
+    VmixPresets {
+        effects: [freemix.protocol.AutoTransitionKind.Fade, .Merge, .Wipe, .CubeZoom], cuts: [false, false, false, false],
+        millis: [500u32, 1_000, 1_000, 1_000], inputs: ["", "", "", ""], values: ["", "", "", ""],
+    }
+}
+
+pub fn VmixPresets.passing() -> VmixPresets {
+    let out = VmixPresets.new()
+    out.kept = false
+    out
+}
+
+/// Desk pages of one revision. They are read again only after a change.
+@derive(Eq, Show)
+pub struct VmixDesks {
+    pub revision: Option<u64> = .None
+    pub mixer: Option<freemix.protocol.MixerDeskView> = .None
+    pub titles: Vec<freemix.protocol.TitleState> = []
+    pub layers: Vec<VmixLayers> = []
+    pub kinds: Vec<(freemix.protocol.WireInputId, str)> = []
+    pub detailed: bool = false
+}
+
+/// The layers of an input that shows a scene, first layer first.
+@derive(Eq, Show)
+pub struct VmixLayers {
+    pub input: freemix.protocol.WireInputId
+    pub scene: freemix.protocol.WireSceneId
+    pub width: u32
+    pub height: u32
+    pub layers: Vec<freemix.protocol.WireSceneLayer>
+}
+
+/// `detail` adds titles and layers, which only the document needs.
+pub fn VmixDesks.refresh(mut desks: VmixDesks, caller: freemix.ingress.CallerContext,
+    snapshot: freemix.protocol.SnapshotMessage, detail: bool) needs { freemix.ingress.Editors, freemix.server.ProductionHost } {
+    if desks.revision != .Some(snapshot.revision) {
+        desks.revision = .Some(snapshot.revision)
+        desks.detailed = false
+        desks.titles = []
+        desks.layers = []
+        desks.mixer = vmix_read_mixer(caller)
+        desks.kinds = freemix.server.ProductionHost.vmix_kinds()
+    }
+    if detail && !desks.detailed {
+        desks.detailed = true
+        desks.titles = vmix_read_titles(caller)
+        desks.layers = vmix_read_layers(caller)
+    }
+}
+
+priv const VMIX_READ: str = "vmix-read"
+/// More pages than any full desk has.
+priv const VMIX_PAGES: u64 = 520
+
+priv fn vmix_read_mixer(caller: freemix.ingress.CallerContext) -> Option<freemix.protocol.MixerDeskView>
+    needs { freemix.ingress.Editors } {
+    let view: Option<freemix.protocol.MixerDeskView> = .None
+    let query: freemix.protocol.MixerQuery = .Strips { offset: 0 }
+    for _ in 0..VMIX_PAGES {
+        let .Some(page) = freemix.ingress.Editors.mixer_desk(caller, freemix.protocol.MixerDeskRequest { request_id: VMIX_READ.clone(), query })
+            else { return .None }
+        let now = match view {
+            .Some(v) => v.clone(),
+            .None => freemix.protocol.MixerDeskView.new(page.server, page.revision),
+        }
+        let taken = now.install(page) catch { _ => return .None }
+        if !taken { return .None }
+        let next = now.next_query()
+        view = .Some(now)
+        query = match next { .Some(q) => q, .None => return view }
+    }
+    .None
+}
+
+priv fn vmix_title_page(caller: freemix.ingress.CallerContext, query: freemix.protocol.TitleQuery)
+    -> Option<freemix.protocol.TitleReply> needs { freemix.ingress.Editors } {
+    let .Some(page) = freemix.ingress.Editors.title_desk(caller,
+        freemix.protocol.TitleDeskRequest { request_id: VMIX_READ.clone(), query }) else { return .None }
+    .Some(page.reply.clone())
+}
+
+pub fn vmix_read_title(caller: freemix.ingress.CallerContext, input: freemix.protocol.WireInputId)
+    -> Option<freemix.protocol.TitleState> needs { freemix.ingress.Editors } {
+    let whole: Option<freemix.protocol.TitleState> = .None
+    let offset: u32 = 0
+    for _ in 0..VMIX_PAGES {
+        let .Some(.Title { state }) = vmix_title_page(caller, .Title { input, offset }) else { return .None }
+        let sum = match whole {
+            .None => state.clone(),
+            .Some(old) => {
+                // An edit between two pages.
+                if old.field_revision != state.field_revision { return .None }
+                let both = old.clone()
+                for field in state.fields { both.fields.push(field.clone()) }
+                both
+            }
+        }
+        offset = sum.fields.len().to_u32()
+        let done = offset >= sum.total || state.fields.is_empty()
+        whole = .Some(sum)
+        if done { break }
+    }
+    whole
+}
+
+priv fn vmix_read_titles(caller: freemix.ingress.CallerContext) -> Vec<freemix.protocol.TitleState>
+    needs { freemix.ingress.Editors } {
+    let out: Vec<freemix.protocol.TitleState> = []
+    let offset: u32 = 0
+    for _ in 0..VMIX_PAGES {
+        let .Some(.Index { total, titles, .. }) = vmix_title_page(caller, .Index { offset }) else { return out }
+        for row in titles { if row.ready && vmix_read_title(caller, row.input) is .Some(state) { out.push(state) } }
+        offset += titles.len().to_u32()
+        if titles.is_empty() || offset >= total { break }
+    }
+    out
+}
+
+priv fn vmix_read_layers(caller: freemix.ingress.CallerContext) -> Vec<VmixLayers> needs { freemix.ingress.Editors } {
+    let out: Vec<VmixLayers> = []
+    let offset: u32 = 0
+    for _ in 0..VMIX_PAGES {
+        let .Some(page) = freemix.ingress.Editors.scene_layout(caller,
+            freemix.protocol.SceneLayoutRequest { request_id: VMIX_READ.clone(), query: .Index { offset } }) else { return out }
+        let .Index { total, scenes, .. } = page.reply else { return out }
+        for row in scenes {
+            for input in row.inputs { if vmix_read_scene(caller, input, row.scene) is .Some(found) { out.push(found) } }
+        }
+        offset += scenes.len().to_u32()
+        if scenes.is_empty() || offset >= total { break }
+    }
+    out
+}
+
+priv fn vmix_read_scene(caller: freemix.ingress.CallerContext, input: freemix.protocol.WireInputId,
+    scene: freemix.protocol.WireSceneId) -> Option<VmixLayers> needs { freemix.ingress.Editors } {
+    let .Some(page) = freemix.ingress.Editors.scene_layout(caller,
+        freemix.protocol.SceneLayoutRequest { request_id: VMIX_READ.clone(), query: .Layout { scene } }) else { return .None }
+    let .Layout { layout } = page.reply else { return .None }
+    let layers = layout.layers() catch { _ => return .None }
+    .Some(VmixLayers { input, scene, width: layout.width, height: layout.height, layers })
+}
+
+// ---- Levels ------------------------------------------------------------------
+// A vMix level of 0 to 100 is the fourth root of the gain it stands for.
+
+pub fn vmix_level_to_millidb(level: f64) -> i32 {
+    if level <= 0.0 { return freemix.protocol.MIN_MIXER_GAIN_MILLIDB }
+    let exact = 80_000.0 * std.f64.log10(level / 100.0)
+    let floor = freemix.protocol.MIN_MIXER_GAIN_MILLIDB.to_f64()
+    if exact <= floor { freemix.protocol.MIN_MIXER_GAIN_MILLIDB } else { std.f64.round(exact).to_i32() }
+}
+
+/// The gain that vMix would state, 0 to 1. What lies above is its gain in dB.
+pub fn vmix_gain(millidb: i32) -> f64 {
+    if millidb <= freemix.protocol.MIN_MIXER_GAIN_MILLIDB { return 0.0 }
+    if millidb >= 0 { return 1.0 }
+    let level = 100.0 * std.f64.exp(millidb.to_f64() / 80_000.0 * 2.302585092994046)
+    // A fader keeps thousandths of a dB. Undo that for whole levels.
+    let whole = std.f64.round(level)
+    if std.f64.abs(level - whole) < 0.002 { level = whole }
+    let part = level / 100.0
+    part * part * part * part
+}

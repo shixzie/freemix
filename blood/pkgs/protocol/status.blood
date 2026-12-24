@@ -252,6 +252,8 @@ pub struct StreamStatusSample {
     pub bitrate_kbps: u32,
     pub failure: Option<OutputFailure>,
     pub local: Option<StreamLocalStatus>,
+    /// Only for a stream sent over SRT.
+    @std.Json(omit_empty: true) pub srt: Option<StreamSrtStatus> = .None,
 }
 
 pub fn StreamStatusSample.is_valid(sample: StreamStatusSample) -> bool {

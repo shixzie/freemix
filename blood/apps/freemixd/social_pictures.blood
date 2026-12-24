@@ -1,0 +1,284 @@
+namespace freemixd_main
+
+// Pictures of chat messages: reading them on a worker, naming them in title
+// fields and lending their pixels to the renderer. The addresses never leave
+// this process. A title, a page and the API see only a content key.
+
+/// Two, so that one slow host does not hold up the rest.
+priv const SOCIAL_PICTURE_LANES: u64 = 2
+priv const SOCIAL_PICTURE_MAX_SIDE: u32 = 4_096
+/// Larger pictures are made smaller before they are kept.
+priv const SOCIAL_PICTURE_KEEP_SIDE: u32 = 1_024
+priv const SOCIAL_THUMB_SIDE: u32 = 160
+priv const SOCIAL_PICTURE_URI: str = "${freemix.persistence.LIVE_ASSET_PREFIX}social/"
+/// A field cannot be blank, so this name stands for no picture.
+priv const SOCIAL_NO_PICTURE: str = "none"
+
+/// One image field of the bound title. Slot 0 is the profile picture and
+/// slot n the nth photo.
+@derive(Copy, Eq)
+priv struct SocialPictureField { field: freemix.titles.FieldId, slot: u64 }
+
+@derive(std.Json)
+pub struct SocialPictureReport {
+    /// `pending`, `ready`, `failed` or `blocked`.
+    state: str
+    /// Names the picture at `/social/picture`. Set only when it is ready.
+    key: Option<str>
+}
+
+@derive(std.Json)
+pub struct SocialPicturesReport { avatar: Option<SocialPictureReport> = .None, photos: Vec<SocialPictureReport> = [] }
+
+/// What the bound title shows or is about to show. `fresh` has the pixels of
+/// the names that the caller does not hold yet.
+pub struct SocialPins {
+    names: Vec<str>
+    fresh: Vec<(str, freemix.social.Picture)> = []
+}
+
+priv fn social_picture_uri(key: str) -> str { "${SOCIAL_PICTURE_URI}${if key.is_empty() { SOCIAL_NO_PICTURE } else { key }}" }
+
+priv fn social_picture_slot(source: str) -> Option<u64> {
+    match source {
+        "avatar" => .Some(0)
+        "photo1" => .Some(1)
+        "photo2" => .Some(2)
+        "photo3" => .Some(3)
+        "photo4" => .Some(4)
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------- reading
+
+priv fn social_side(n: u32, side: u32, longest: u32) -> u32 {
+    std.num.max(1, (n.to_u64() * side.to_u64() / longest.to_u64()).to_u32())
+}
+
+priv fn social_scale(move picture: freemix.social.Picture, side: u32) -> Option<freemix.social.Picture> {
+    let longest = std.num.max(picture.width, picture.height)
+    if longest <= side { return .Some(move picture) }
+    let (width, height) = (social_side(picture.width, side, longest), social_side(picture.height, side, longest))
+    let whole = image.Image { w: picture.width, h: picture.height, pixels: move picture.rgba }
+    let small = image.resize(whole, width, height) catch { _ => return .None }
+    .Some(freemix.social.Picture { width, height, rgba: move small.pixels })
+}
+
+/// Turns untrusted bytes into pixels, through the decoder that opens stills.
+/// The size in the header is checked before anything is unpacked, and only
+/// the first frame of an animation is used.
+priv fn social_decode(bytes: [u8]) -> freemix.social.Picture fails { freemix.social.PictureFault } {
+    if freemix.social.picture_kind(bytes) is .None { fail freemix.social.PictureFault.NotAPicture }
+    if bytes.len() > freemix.social.PICTURE_MAX_BYTES { fail freemix.social.PictureFault.TooLarge }
+    let limits = freemix.video.StillDecodeLimits.default()
+    limits.max_encoded_bytes = freemix.social.PICTURE_MAX_BYTES
+    limits.max_width = SOCIAL_PICTURE_MAX_SIDE
+    limits.max_height = SOCIAL_PICTURE_MAX_SIDE
+    limits.max_decoded_rgba_bytes = 67_108_864
+    limits.max_image_alloc_bytes = 134_217_728
+    let still = freemix.video.decode_still(bytes, limits) catch {
+        freemix.video.VideoError.Limits { .. } => fail freemix.social.PictureFault.TooManyPixels
+        _ => fail freemix.social.PictureFault.Damaged
+    }
+    let whole = freemix.social.Picture { width: still.frame.width, height: still.frame.height, rgba: move still.frame.pixels }
+    social_scale(move whole, SOCIAL_PICTURE_KEEP_SIDE) ?? fail freemix.social.PictureFault.Damaged
+}
+
+priv fn social_source_at(launch: SocialLaunch, id: str) -> Option<u64> {
+    for i in 0..launch.sources.len() { if launch.sources[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn social_read_picture(launch: SocialLaunch, job: freemix.social.PictureJob, mut clients: Map<str, str>) -> freemix.social.Picture
+    needs { http.Client, std.sys.Clock } fails { freemix.social.PictureFault } {
+    let deadline = freemix.social.picture_deadline()
+    let url: str = match job.source {
+        .Url(given) => given.clone()
+        .TwitchUser(user) => {
+            let .Some(at) = social_source_at(launch, job.account) else { fail freemix.social.PictureFault.Denied }
+            let client = clients.lookup(job.account) ?? ""
+            let found: Result<str, freemix.social.PictureFault> =
+                try freemix.social.twitch_picture_url(user, launch.sources[at].secret, mut client, deadline)
+            clients.insert(job.account.clone(), client)
+            match found { .Ok(there) => there.clone(), .Err(why) => fail why }
+        }
+    }
+    let target = freemix.social.picture_target(url, job.hosts.view_of())?
+    let bytes = freemix.social.read_picture(target, job.hosts.view_of(), deadline)?
+    social_decode(bytes.view_of())?
+}
+
+/// Reads one picture if one is wanted.
+priv fn social_picture_once(launch: SocialLaunch, mut clients: Map<str, str>) -> bool needs { SocialDesk, http.Client, std.sys.Clock } {
+    let .Some(job) = SocialDesk.claim_picture() else { return false }
+    let result: Result<freemix.social.Picture, freemix.social.PictureFault> = try social_read_picture(launch, job, mut clients)
+    SocialDesk.finish_picture(job.id, result, social_ms())
+    true
+}
+
+priv fn social_has_pictures(launch: SocialLaunch) -> bool { launch.sources.any { s => !s.picture_hosts.is_empty() } }
+
+priv fn social_picture_lane(launch: SocialLaunch) needs { SocialDesk, http.Client, std.sys.Clock } {
+    let clients: Map<str, str> = Map.new()
+    while !SocialDesk.closed() {
+        if !social_picture_once(launch, mut clients) { std.sys.Clock.sleep(std.time.millis(SOCIAL_IDLE_MS)) }
+    }
+}
+
+// ----------------------------------------------------------------- the desk
+
+priv fn social_want(mut m: SocialState, launch: SocialLaunch, message: freemix.social.SocialMessage, urgent: bool, now_ms: u64)
+    -> (Option<freemix.social.PictureStatus>, Vec<freemix.social.PictureStatus>) {
+    let account = message.key.account_id.as_str()
+    let hosts: Vec<str> = []
+    if social_source_at(launch, account) is .Some(at) { hosts = launch.sources[at].picture_hosts.clone() }
+    let ask = freemix.social.PictureAsk { account, author: message.author_id.as_str(), hosts, urgent }
+    let avatar: Option<freemix.social.PictureStatus> = .None
+    if message.pictures.avatar is .Some(source) { avatar = .Some(m.pictures.want(source, ask, now_ms)) }
+    let photos: Vec<freemix.social.PictureStatus> = []
+    for source in message.pictures.photos { photos.push(m.pictures.want(source, ask, now_ms)) }
+    (avatar, photos)
+}
+
+priv fn social_picture_report(status: freemix.social.PictureStatus) -> SocialPictureReport {
+    SocialPictureReport { state: status.state.token(), key: if status.state == .Ready { .Some(status.key.clone()) } else { .None } }
+}
+
+/// The states for one page of messages, asking for what is missing.
+priv fn social_page_pictures(mut m: SocialState, launch: SocialLaunch, rows: Vec<freemix.social.DeskRow>, now_ms: u64) -> Vec<SocialPicturesReport> {
+    let out: Vec<SocialPicturesReport> = []
+    for row in rows {
+        let (avatar, photos) = social_want(mut m, launch, row.message, false, now_ms)
+        let report = SocialPicturesReport {}
+        if avatar is .Some(status) { report.avatar = .Some(social_picture_report(status)) }
+        for status in photos { report.photos.push(social_picture_report(status)) }
+        out.push(report)
+    }
+    out
+}
+
+priv fn social_blank_pictures(launch: SocialLaunch) -> Vec<str> {
+    let .Some(link) = launch.title else { return [] }
+    let out: Vec<str> = []
+    for _ in link.pictures { out.push("") }
+    out
+}
+
+/// The key each image field should hold now, "" for none. It follows only the
+/// message on air, so what the last one showed can never stay.
+priv fn social_title_pictures(mut m: SocialState, launch: SocialLaunch, link: SocialTitleLink, now_ms: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if link.pictures.is_empty() { return out }
+    let avatar: Option<freemix.social.PictureStatus> = .None
+    let photos: Vec<freemix.social.PictureStatus> = []
+    if m.desk.on_air_message() is .Some(message) {
+        let (face, attached) = social_want(mut m, launch, message, true, now_ms)
+        avatar = face.clone()
+        photos = attached.clone()
+    }
+    for binding in link.pictures {
+        let key: str = ""
+        if binding.slot == 0 {
+            if avatar is .Some(status) { key = status.key.clone() }
+        } else if binding.slot <= photos.len() { key = photos[binding.slot - 1].key.clone() }
+        out.push(key)
+    }
+    out
+}
+
+/// Keeps what the title shows, and what the write under way will show.
+priv fn social_pin(mut m: SocialState) {
+    let keys: Vec<str> = []
+    for key in m.title.pictures { if !key.is_empty() && !keys.contains(key) { keys.push(key.clone()) } }
+    for key in m.title.issuing { if !key.is_empty() && !keys.contains(key) { keys.push(key.clone()) } }
+    m.pictures.pin(keys)
+}
+
+priv fn social_pins(m: SocialState, have: [str]) -> Option<SocialPins> {
+    let names: Vec<str> = []
+    if !m.closed && !(m.title.slot is .Detached) {
+        for key in m.title.pictures {
+            let name = social_picture_uri(key)
+            if !key.is_empty() && !names.contains(name) { names.push(name) }
+        }
+    }
+    if names.len() == have.len() && !(names.any { name => !(have.any { h => h == name }) }) { return .None }
+    let pins = SocialPins { names: names.clone() }
+    for key in m.title.pictures {
+        let name = social_picture_uri(key)
+        if !names.contains(name) || (have.any { h => h == name }) || (pins.fresh.any { f => f.0 == name }) { continue }
+        if m.pictures.picture(key) is .Some(picture) { pins.fresh.push((name, picture.clone())) }
+    }
+    .Some(pins)
+}
+
+// ------------------------------------------------------------- the renderer
+
+/// Belongs to no input, so nothing that closes one releases it.
+priv fn social_lease_ticket() -> InputTicket { InputTicket { input: freemix.types.InputId { value: 0 }, generation: 0 } }
+
+/// Gives the renderer the pictures of the message on air and takes back all
+/// others. Call it after `tick_social`, before the frame is drawn. Returns 1
+/// if they did not fit; the elements then stay empty.
+priv fn mount_social_pictures(mut live: MediaState) -> u64 needs { SocialDesk } {
+    if !SocialDesk.enabled() { return 0 }
+    let ticket = social_lease_ticket()
+    let old = TitleLease { ticket, pictures: [], fonts: [], stamps: [] }
+    for lease in live.roster.titles { if lease.ticket == ticket { old = lease.clone() } }
+    let .Some(pins) = SocialDesk.pins(old.pictures.view_of()) else { return 0 }
+    let set = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
+    for name in pins.names {
+        let size: u64 = 0
+        for i in 0..old.pictures.len() { if old.pictures[i] == name { size = old.sizes[i] } }
+        for (fresh, picture) in pins.fresh {
+            if fresh != name { continue }
+            let rgba = picture.rgba.clone()
+            let shown = freemix.titles.TitleImage.new(picture.width, picture.height, move rgba) catch { _ => continue }
+            if (try set.decoded.add_image(name, move shown)).is_ok() { size = picture.rgba.len() }
+        }
+        set.pictures.push(name.clone())
+        set.sizes.push(size)
+    }
+    live.roster.titles.retain { lease => lease.ticket != ticket }
+    let fits = title_set_fits(live, ticket, set)
+    if !fits { set.sizes = Vec.filled(set.pictures.len(), 0u64) }
+    if !set.pictures.is_empty() {
+        live.roster.titles.push(TitleLease { ticket, pictures: set.pictures.clone(), sizes: set.sizes.clone(), fonts: [], stamps: [] })
+    }
+    // Drops the old ones first, so both never count together.
+    retain_leased_assets(mut live)
+    if fits && (try live.video.extend_assets(move set.decoded)).is_err() { fits = false }
+    live.program = .None
+    live.preview = .None
+    if fits { 0 } else { 1 }
+}
+
+// ----------------------------------------------------------------- the page
+
+/// A small PNG made from the kept pixels, never the bytes that arrived.
+priv fn social_thumb(move picture: freemix.social.Picture) -> Option<Vec<u8>> {
+    let small = social_scale(move picture, SOCIAL_THUMB_SIDE)?
+    let source = image.Image { w: small.width, h: small.height, pixels: move small.rgba }
+    (try image.png_encode(source)).ok()
+}
+
+priv fn social_picture_reply(caller: freemix.ingress.CallerContext, req: http.Request) -> http.Response needs { SocialDesk } {
+    let key = freemix.api.form_field(std.bytes.to_str(req.query()) ?? "", "key") ?? ""
+    if !freemix.persistence.is_sha256_hex(key) { return social_refused(.Malformed) }
+    let found = SocialDesk.picture(caller, key) catch { why => return social_refused(why) }
+    let .Some(png) = social_thumb(move found) else { return social_refused(.Unavailable) }
+    social_guard(http.Response.bytes(200, move png).with_content_type("image/png"))
+}
+
+priv fn social_picture_html(report: SocialPictureReport, what: str) -> str {
+    if report.key is .Some(key) { return "<img src='/social/picture?key=${social_esc(key)}' alt='${what}' height='64'> " }
+    "<small>${what}: ${social_esc(report.state)}</small> "
+}
+
+priv fn social_pictures_html(row: SocialRow) -> str {
+    let out: str = ""
+    if row.pictures.avatar is .Some(report) { out.push(social_picture_html(report, "Profile picture")) }
+    for i in 0..row.pictures.photos.len() { out.push(social_picture_html(row.pictures.photos[i], "Photo ${i + 1}")) }
+    if out.is_empty() { "" } else { "<p>${out}</p>" }
+}

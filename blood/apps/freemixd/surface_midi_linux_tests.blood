@@ -1,0 +1,75 @@
+namespace freemixd_main
+
+// The daemon's own desk, authority and mixer over the Linux layer. The device
+// is a FIFO: real descriptors, but not a MIDI device.
+
+priv fn ml_fifo(path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("mkfifo")
+    command.args.push(path.clone())
+    let _ = std.sys.Process.run(command)?
+}
+
+priv fn ml_play(fd: i32, bytes: [u8]) needs { std.os.Libc } {
+    let count = std.os.Libc.write(fd, bytes) catch { _ => 0 }
+    assert count == bytes.len.to_i64()
+}
+
+priv fn ml_device(root: str) -> i32 needs { std.os.Libc, std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno } {
+    std.sys.Fs.write("${root}/p/card1/midi0", std.bytes.of_str("Desk\n\nInput 0\n"))?
+    ml_fifo("${root}/d/midiC1D0")?
+    std.os.Libc.open("${root}/d/midiC1D0", 2 | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0)?
+}
+
+test "fader ride: a Linux raw device rides the real mixer, and does so again after it was pulled out" {
+    if !(std.os.target() is .Linux) { return }
+    let config = su_config()?
+    let core = su_core()
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemFs } {
+        let root = "${std.sys.temp_dir()}/fm-raw-desk-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all("${root}/p/card1")?
+        std.sys.Fs.make_dir_all("${root}/d")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let desk = ml_device(root)?
+        let place = freemix.raw_midi.RawPlace { devices: "${root}/d", cards: "${root}/p" }
+        provide { SuWire, std.sys.Clock.Test, MidiSystem.Sim } { provide { MidiWhen(false, place) } { provide { SurfaceMidi.Live } {
+            provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+                provide { OscNet, SuAuthority(core) } { provide { SurfaceBook.Off, ControlSurface.Live(config) } {
+                    assert ControlSurface.open()? == 2
+                    su_turn(1)
+                    assert ControlSurface.report().connected == 2
+                    let before = SuStage.view().revision
+                    // 1 kHz with running status: many moves in a frame, one revision.
+                    for frame in 20..30 {
+                        ml_play(desk, [0xE1u8])
+                        for step in 0..16 { ml_play(desk, [0u8, (frame * 4 - 15 + step).to_u8()]) }
+                        su_turn(frame)
+                    }
+                    assert SuStage.view().revision == before + 10
+                    assert su_master().gain_millidb == freemix.automation.surface_gain(116 * 128, 16_383, -60_000, 12_000)
+                    // Pulled out in the middle of a message, and back in the same place.
+                    ml_play(desk, [0xE1u8, 5])
+                    std.os.close_quiet(std.os.from_raw(desk))
+                    // One turn reads what was left, the next finds the end.
+                    su_turn(31)
+                    ControlSurface.poll_once(31 * 33 + 5)
+                    assert ControlSurface.report().connected == 1
+                    provide { std.sys.SystemFs } { std.sys.Fs.remove("${root}/d/midiC1D0")? }
+                    mt_wait()
+                    su_turn(32)
+                    assert ControlSurface.report().connected == 1
+                    let again = provide { std.sys.SystemFs } { ml_device(root)? }
+                    mt_wait()
+                    su_turn(33)
+                    assert ControlSurface.report().connected == 2
+                    // Past the time in which a motor may still be travelling to the level.
+                    su_turn(50)
+                    ml_play(again, [9u8, 0xE1, 0, 64])
+                    su_turn(51)
+                    assert su_master().gain_millidb == freemix.automation.surface_gain(64 * 128, 16_383, -60_000, 12_000)
+                    ControlSurface.close()
+                    std.os.close_quiet(std.os.from_raw(again))
+                } }
+            }
+        } } }
+    }
+}

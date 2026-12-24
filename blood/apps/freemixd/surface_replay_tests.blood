@@ -1,0 +1,156 @@
+namespace freemixd_main
+
+// The whole way from MIDI bytes to a deck: the real authority, project journal,
+// replay worker and store on a real disk. Only the MIDI cable is simulated.
+
+priv const SR_FILE: str = "{\"version\":1,\"devices\":[{\"id\":\"desk\",\"midi\":\"Desk\",\"role\":\"operator\"}],\"wheels\":[{\"device\":\"desk\",\"control\":\"cc.1.10\",\"does\":\"jog\",\"style\":\"twos-complement\",\"gain\":1},{\"device\":\"desk\",\"control\":\"cc.1.11\",\"does\":\"shuttle\",\"style\":\"absolute\"}],\"buttons\":[{\"device\":\"desk\",\"control\":\"note.1.1\",\"action\":\"replay.mark-in\"},{\"device\":\"desk\",\"control\":\"note.1.2\",\"action\":\"replay.mark-out\"},{\"device\":\"desk\",\"control\":\"note.1.3\",\"action\":\"replay.create\"},{\"device\":\"desk\",\"control\":\"note.1.4\",\"action\":\"replay.next\"},{\"device\":\"desk\",\"control\":\"note.1.5\",\"action\":\"replay.program\"},{\"device\":\"desk\",\"control\":\"note.1.6\",\"action\":\"replay.exit\"},{\"device\":\"desk\",\"control\":\"note.1.7\",\"action\":\"replay.deck.b\"}],\"lamps\":[{\"device\":\"desk\",\"output\":\"note.1.1\",\"shows\":\"replay.mark-in\"},{\"device\":\"desk\",\"output\":\"note.1.2\",\"shows\":\"replay.mark-out\"},{\"device\":\"desk\",\"output\":\"cc.1.20\",\"shows\":\"replay.position.a\"},{\"device\":\"desk\",\"output\":\"note.1.21\",\"shows\":\"replay.playing.a\"},{\"device\":\"desk\",\"output\":\"note.1.5\",\"shows\":\"replay.on-air.a\"}]}"
+
+/// Frames of the show, each followed by one turn of the reactor.
+priv struct SrRun { frame: u64 = 0, start_ms: u64 }
+
+priv fn sr_step(mut r: SrRun) needs { DaemonMaintenance, ControlSurface, freemix.server.ReplayHost, std.sys.Clock } {
+    r.frame += 1
+    let now = r.start_ms + r.frame * 33
+    let _ = DaemonMaintenance.tick(r.frame, now)
+    ControlSurface.poll_once(now)
+    let _ = freemix.server.ReplayHost.completed(now)
+    std.sys.Clock.sleep(std.time.millis(33))
+}
+
+priv fn sr_view() -> freemix.automation.SurfaceReplayView needs { SurfaceReplay } {
+    SurfaceReplay.read_replay(true) ?? freemix.automation.SurfaceReplayView {}
+}
+
+priv fn sr_deck_a() -> freemix.automation.SurfaceDeckView needs { SurfaceReplay } {
+    sr_view().a ?? freemix.automation.SurfaceDeckView { input: 0 }
+}
+
+priv fn sr_press(note: u8) needs { SuMidi } { SuMidi.play([0x90u8, note, 127, 0x90, note, 0]) }
+
+test "replay surface: a wheel jogs and shuttles the real deck without touching the project journal" {
+    provide { NativeTestHost, std.tasks.PoolTasks, std.sys.Stdio.Capture, SuCables,
+        freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let tmp = std.test.TempDir.with_prefix("fmsurfacereplay")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let root = "${dir}/show.freemix"
+        let exports = "${dir}/exports"
+        std.sys.Fs.make_dir_all(exports)?
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 48 }
+        p.inputs[2].kind = .Replay
+        p.inputs[3].kind = .Replay
+        p.replay.sources = [p.inputs[0].id, p.inputs[1].id]
+        let deck_a = p.inputs[2].id
+        let options = replay_options(root, "${dir}/worker", exports)?
+        let cfg = control_config_for(options, p)
+        let core = freemix.control.ControlCore.from_project(cfg, p)?
+        let _ = freemix.control.save_control_project(mut core)?
+        let .Some(c) = replay_config(options, p)? else { assert false; return }
+        let session = freemix.live_replay.ReplaySession.attach(mut core, c)?
+        let surface = SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(SR_FILE)?), run: 5 }
+        let journal = freemix.persistence.journal_path(root)
+        provide { freemix.process.Processes.Posix, freemix.live_replay.ReplayDesk.Live(c.clone()) } {
+            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
+                freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}) } {
+                let live = prepare_media(mut core, options)?
+                live.replay = .Some(move session)
+                provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected, DaemonControlLayer(core, move live) } {
+                    provide { ControlSurface.Live(surface) } {
+                        assert ControlSurface.open()? == 1
+                        let trouble = scope {
+                            let worker = fork { provide { std.sys.Env.Snapshot } { disk_worker()? } }
+                            let said = if replay_ready() { sr_ride(journal, deck_a) } else { "the worker did not start" }
+                            freemix.live_replay.ReplayDesk.shutdown()
+                            let _ = DaemonMaintenance.service_media(true)
+                            if std.tasks.Task.join(move worker).is_err() && said.is_empty() { said = "the worker failed" }
+                            said
+                        }
+                        ControlSurface.close()
+                        assert trouble == ""
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The operator's part. Returns what went wrong, because the worker must be
+/// stopped before a test may fail.
+priv fn sr_ride(journal: str, deck: freemix.types.InputId) -> str
+    needs { DaemonMaintenance, ControlSurface, SurfaceReplay, SurfaceShow, SuMidi, freemix.server.ReplayHost, std.sys.Clock, std.sys.Fs } {
+    let r = SrRun { start_ms: std.sys.Clock.now() / 1_000_000 }
+    for _ in 0..6 { sr_step(mut r) }
+    sr_press(1)
+    for _ in 0..200 {
+        sr_step(mut r)
+        if sr_view().mark_in { break }
+    }
+    if !sr_view().mark_in { return "no mark in" }
+    for _ in 0..40 { sr_step(mut r) }
+    sr_press(2)
+    for _ in 0..200 {
+        sr_step(mut r)
+        if sr_view().mark_out { break }
+    }
+    sr_press(3)
+    for _ in 0..200 {
+        sr_step(mut r)
+        if !sr_view().events.is_empty() { break }
+    }
+    if sr_view().events.len() != 1 { return "no event" }
+    sr_press(4)
+    for _ in 0..200 {
+        sr_step(mut r)
+        if sr_deck_a().event.is_some() { break }
+    }
+    let cued = sr_deck_a()
+    if cued.event != .Some(sr_view().events[0]) || cued.input != deck.value { return "not cued: ${cued}" }
+    for _ in 0..10 { sr_step(mut r) }
+    let _ = SuMidi.take()
+    let .Ok(before) = (try std.sys.Fs.read(journal)) else { return "no journal" }
+    if before.is_empty() { return "an empty journal" }
+    let started = ControlSurface.report().motions
+
+    // Three ticks a frame for twelve frames are at most twelve motions.
+    for _ in 0..12 {
+        SuMidi.play(b"\xB0\x0A\x01\x0A\x01\x0A\x01")
+        sr_step(mut r)
+    }
+    for _ in 0..10 { sr_step(mut r) }
+    let jogged = sr_deck_a()
+    let motions = ControlSurface.report().motions - started
+    if jogged.position_permille == 0 || jogged.moving { return "not jogged: ${jogged}" }
+    if motions == 0 || motions > 12 { return "${motions} motions" }
+    // The lamp for the position followed it.
+    let ring = false
+    for bytes in SuMidi.take() { if bytes.len() == 3 && bytes[0] == 0xB0 && bytes[1] == 20 && bytes[2] > 0 { ring = true } }
+    if !ring { return "no position feedback" }
+
+    // Back at up to four times the speed, and let go.
+    SuMidi.play(b"\xB0\x0B\x00")
+    let ran = false
+    for _ in 0..30 {
+        sr_step(mut r)
+        if sr_deck_a().permille == -4_000 { ran = true }
+        if ran { break }
+    }
+    if !ran { return "no shuttle" }
+    SuMidi.play(b"\xB0\x0B\x40")
+    for _ in 0..20 { sr_step(mut r) }
+    let rest = sr_deck_a()
+    if rest.moving || rest.position_permille >= jogged.position_permille { return "still running: ${rest}" }
+    let .Ok(after) = (try std.sys.Fs.read(journal)) else { return "no journal later" }
+    if after != before { return "the wheels wrote ${after.len() - before.len()} bytes to the journal" }
+
+    // On air and off again are ordinary show commands.
+    let home = SurfaceShow.read_surface([]).program
+    sr_press(5)
+    sr_step(mut r)
+    if SurfaceShow.read_surface([]).program != .Some(deck) { return "not on Program" }
+    for _ in 0..6 { sr_step(mut r) }
+    sr_press(6)
+    sr_step(mut r)
+    if SurfaceShow.read_surface([]).program != home { return "still on Program" }
+    ""
+}

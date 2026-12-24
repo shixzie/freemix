@@ -2,6 +2,8 @@ Package {
     name: "freemix.control"
     deps: [
         Dep { name: "freemix.types" }
+        Dep { name: "freemix.clock" }
+        Dep { name: "freemix.color" }
         Dep { name: "freemix.protocol" }
         Dep { name: "freemix.ingress" }
         Dep { name: "freemix.command" }

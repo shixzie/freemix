@@ -1,0 +1,19 @@
+/// `freemix.telestrator_web`: the drawing desk that devices share, its page, and its addresses.
+Package {
+    name: "freemix.telestrator_web"
+    deps: [
+        Dep { name: "freemix.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "freemix.catalog" }
+        Dep { name: "freemix.ingress" }
+        Dep { name: "freemix.protocol" }
+        Dep { name: "freemix.server" }
+        Dep { name: "freemix.telestrator" }
+        Dep { name: "freemix.titles" }
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.web_access", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

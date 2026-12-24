@@ -394,6 +394,10 @@ pub enum ElementKind {
     ProductionClock { spec: ProductionClockSpec }
     /// Horizontal ticker bound to a text or number field.
     Ticker { spec: TickerSpec }
+    /// A still SVG drawing, painted sharp at any size. Its viewBox and
+    /// `preserveAspectRatio` place it in the element. A color field or color
+    /// animation replaces every fill, and a stroke animation every stroke.
+    Drawing { svg: str }
 }
 
 /// One z-ordered title element.
@@ -409,6 +413,8 @@ pub struct Element {
     /// Optional colour field overriding `style.color` and shape fill.
     pub color_field: Option<FieldId>
     pub kind: ElementKind
+    /// Only what every mask lets through is drawn.
+    @std.Json(omit_empty: true) pub masks: Vec<ElementMask> = []
 }
 
 pub fn Element.new_text(
@@ -547,6 +553,20 @@ pub fn Element.new_ticker(
         style: style.clone(),
         color_field: .None,
         kind: ElementKind.Ticker { spec },
+    }
+}
+
+pub fn Element.new_drawing(id: ElementId, name: str, bounds: Bounds, svg: str) -> Element {
+    Element {
+        id,
+        name: name.clone(),
+        bounds,
+        z_index: 0,
+        visible: true,
+        opacity: 255,
+        style: TextStyle.default(),
+        color_field: .None,
+        kind: ElementKind.Drawing { svg: svg.clone() },
     }
 }
 

@@ -84,7 +84,8 @@ pub fn store_asset_bounded(root: str, bytes: [u8], maximum: u64) -> AssetRef nee
     }
     let dir = path_parent(path)
     ensure_dir(dir)?
-    write_bytes_atomic(path, bytes.to_vec())?
+    // If another writer was first, its file is checked like any other.
+    if !publish_new(path, bytes, 0o644)? { return store_asset_bounded(root, bytes, maximum)? }
     asset_ref_for_hash(hash, bytes.len())?
 }
 

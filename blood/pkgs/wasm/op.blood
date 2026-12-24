@@ -1,0 +1,522 @@
+namespace freemix.wasm
+
+// The internal instruction set and the maps from Wasm opcodes to it. A checked
+// function is a run of `WasmInstr`: three frame slots and an immediate, so one
+// instruction reads its operands where they lie instead of through a stack.
+
+@derive(Copy, Eq, Show)
+pub enum WasmOp {
+    I32Eqz
+    I32Eq
+    I32EqI
+    I32Ne
+    I32NeI
+    I32LtS
+    I32LtSI
+    I32LtU
+    I32LtUI
+    I32GtS
+    I32GtSI
+    I32GtU
+    I32GtUI
+    I32LeS
+    I32LeSI
+    I32LeU
+    I32LeUI
+    I32GeS
+    I32GeSI
+    I32GeU
+    I32GeUI
+    I32Clz
+    I32Ctz
+    I32Popcnt
+    I32Add
+    I32AddI
+    I32Sub
+    I32SubI
+    I32Mul
+    I32MulI
+    I32DivS
+    I32DivSI
+    I32DivU
+    I32DivUI
+    I32RemS
+    I32RemSI
+    I32RemU
+    I32RemUI
+    I32And
+    I32AndI
+    I32Or
+    I32OrI
+    I32Xor
+    I32XorI
+    I32Shl
+    I32ShlI
+    I32ShrS
+    I32ShrSI
+    I32ShrU
+    I32ShrUI
+    I32Rotl
+    I32RotlI
+    I32Rotr
+    I32RotrI
+    I64Eqz
+    I64Eq
+    I64EqI
+    I64Ne
+    I64NeI
+    I64LtS
+    I64LtSI
+    I64LtU
+    I64LtUI
+    I64GtS
+    I64GtSI
+    I64GtU
+    I64GtUI
+    I64LeS
+    I64LeSI
+    I64LeU
+    I64LeUI
+    I64GeS
+    I64GeSI
+    I64GeU
+    I64GeUI
+    I64Clz
+    I64Ctz
+    I64Popcnt
+    I64Add
+    I64AddI
+    I64Sub
+    I64SubI
+    I64Mul
+    I64MulI
+    I64DivS
+    I64DivSI
+    I64DivU
+    I64DivUI
+    I64RemS
+    I64RemSI
+    I64RemU
+    I64RemUI
+    I64And
+    I64AndI
+    I64Or
+    I64OrI
+    I64Xor
+    I64XorI
+    I64Shl
+    I64ShlI
+    I64ShrS
+    I64ShrSI
+    I64ShrU
+    I64ShrUI
+    I64Rotl
+    I64RotlI
+    I64Rotr
+    I64RotrI
+    F32Eq
+    F32Ne
+    F32Lt
+    F32Gt
+    F32Le
+    F32Ge
+    F32Abs
+    F32Neg
+    F32Ceil
+    F32Floor
+    F32Trunc
+    F32Nearest
+    F32Sqrt
+    F32Add
+    F32Sub
+    F32Mul
+    F32Div
+    F32Min
+    F32Max
+    F32Copysign
+    F64Eq
+    F64Ne
+    F64Lt
+    F64Gt
+    F64Le
+    F64Ge
+    F64Abs
+    F64Neg
+    F64Ceil
+    F64Floor
+    F64Trunc
+    F64Nearest
+    F64Sqrt
+    F64Add
+    F64Sub
+    F64Mul
+    F64Div
+    F64Min
+    F64Max
+    F64Copysign
+    I32WrapI64
+    I32TruncF32S
+    I32TruncSatF32S
+    I32TruncF32U
+    I32TruncSatF32U
+    I32TruncF64S
+    I32TruncSatF64S
+    I32TruncF64U
+    I32TruncSatF64U
+    I64TruncF32S
+    I64TruncSatF32S
+    I64TruncF32U
+    I64TruncSatF32U
+    I64TruncF64S
+    I64TruncSatF64S
+    I64TruncF64U
+    I64TruncSatF64U
+    I64ExtendI32S
+    Copy
+    F32ConvertI32S
+    F32ConvertI32U
+    F32ConvertI64S
+    F32ConvertI64U
+    F64ConvertI32S
+    F64ConvertI32U
+    F64ConvertI64S
+    F64ConvertI64U
+    F32DemoteF64
+    F64PromoteF32
+    I32Extend8S
+    I32Extend16S
+    I64Extend8S
+    I64Extend16S
+    Load8U
+    Load16U
+    Load32U
+    Load64
+    Load8S32
+    Load16S32
+    Load8S64
+    Load16S64
+    Load32S64
+    Store8
+    Store16
+    Store32
+    Store64
+    Const
+    Select
+    GlobalGet
+    GlobalSet
+    MemorySize
+    MemoryGrow
+    MemoryCopy
+    MemoryFill
+    Jump
+    BranchIf
+    BranchIfNot
+    BranchEq
+    BranchEqI
+    BranchNe
+    BranchNeI
+    BranchLtS
+    BranchLtSI
+    BranchLtU
+    BranchLtUI
+    BranchGtS
+    BranchGtSI
+    BranchGtU
+    BranchGtUI
+    BranchLeS
+    BranchLeSI
+    BranchLeU
+    BranchLeUI
+    BranchGeS
+    BranchGeSI
+    BranchGeU
+    BranchGeUI
+    BranchTable
+    Call
+    CallHost
+    CallIndirect
+    Return
+    ReturnOne
+    Unreachable
+}
+
+/// `a` is the slot written, `b` and `c` are slots read, all from the frame's
+/// start. `imm` is a constant, a memory offset or a branch target.
+@derive(Copy, Eq, Show)
+pub struct WasmInstr {
+    pub op: WasmOp
+    pub a: u16 = 0
+    pub b: u16 = 0
+    pub c: u16 = 0
+    pub imm: u64 = 0
+}
+
+@derive(Copy)
+priv struct WasmNumeric { op: WasmOp, operands: u8, takes: u8, gives: u8 }
+
+@derive(Copy)
+priv struct WasmAccess { op: WasmOp, ty: u8, natural: u8 }
+
+/// Opcodes 0x45 to 0xc4: pure instructions on one or two operands of a type.
+priv fn wasm_numeric(byte: u8) -> Option<WasmNumeric> {
+    .Some(match byte {
+        0x45 => WasmNumeric { op: .I32Eqz, operands: 1, takes: WASM_I32, gives: WASM_I32 },
+        0x46 => WasmNumeric { op: .I32Eq, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x47 => WasmNumeric { op: .I32Ne, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x48 => WasmNumeric { op: .I32LtS, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x49 => WasmNumeric { op: .I32LtU, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x4a => WasmNumeric { op: .I32GtS, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x4b => WasmNumeric { op: .I32GtU, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x4c => WasmNumeric { op: .I32LeS, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x4d => WasmNumeric { op: .I32LeU, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x4e => WasmNumeric { op: .I32GeS, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x4f => WasmNumeric { op: .I32GeU, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x50 => WasmNumeric { op: .I64Eqz, operands: 1, takes: WASM_I64, gives: WASM_I32 },
+        0x51 => WasmNumeric { op: .I64Eq, operands: 2, takes: WASM_I64, gives: WASM_I32 },
+        0x52 => WasmNumeric { op: .I64Ne, operands: 2, takes: WASM_I64, gives: WASM_I32 },
+        0x53 => WasmNumeric { op: .I64LtS, operands: 2, takes: WASM_I64, gives: WASM_I32 },
+        0x54 => WasmNumeric { op: .I64LtU, operands: 2, takes: WASM_I64, gives: WASM_I32 },
+        0x55 => WasmNumeric { op: .I64GtS, operands: 2, takes: WASM_I64, gives: WASM_I32 },
+        0x56 => WasmNumeric { op: .I64GtU, operands: 2, takes: WASM_I64, gives: WASM_I32 },
+        0x57 => WasmNumeric { op: .I64LeS, operands: 2, takes: WASM_I64, gives: WASM_I32 },
+        0x58 => WasmNumeric { op: .I64LeU, operands: 2, takes: WASM_I64, gives: WASM_I32 },
+        0x59 => WasmNumeric { op: .I64GeS, operands: 2, takes: WASM_I64, gives: WASM_I32 },
+        0x5a => WasmNumeric { op: .I64GeU, operands: 2, takes: WASM_I64, gives: WASM_I32 },
+        0x5b => WasmNumeric { op: .F32Eq, operands: 2, takes: WASM_F32, gives: WASM_I32 },
+        0x5c => WasmNumeric { op: .F32Ne, operands: 2, takes: WASM_F32, gives: WASM_I32 },
+        0x5d => WasmNumeric { op: .F32Lt, operands: 2, takes: WASM_F32, gives: WASM_I32 },
+        0x5e => WasmNumeric { op: .F32Gt, operands: 2, takes: WASM_F32, gives: WASM_I32 },
+        0x5f => WasmNumeric { op: .F32Le, operands: 2, takes: WASM_F32, gives: WASM_I32 },
+        0x60 => WasmNumeric { op: .F32Ge, operands: 2, takes: WASM_F32, gives: WASM_I32 },
+        0x61 => WasmNumeric { op: .F64Eq, operands: 2, takes: WASM_F64, gives: WASM_I32 },
+        0x62 => WasmNumeric { op: .F64Ne, operands: 2, takes: WASM_F64, gives: WASM_I32 },
+        0x63 => WasmNumeric { op: .F64Lt, operands: 2, takes: WASM_F64, gives: WASM_I32 },
+        0x64 => WasmNumeric { op: .F64Gt, operands: 2, takes: WASM_F64, gives: WASM_I32 },
+        0x65 => WasmNumeric { op: .F64Le, operands: 2, takes: WASM_F64, gives: WASM_I32 },
+        0x66 => WasmNumeric { op: .F64Ge, operands: 2, takes: WASM_F64, gives: WASM_I32 },
+        0x67 => WasmNumeric { op: .I32Clz, operands: 1, takes: WASM_I32, gives: WASM_I32 },
+        0x68 => WasmNumeric { op: .I32Ctz, operands: 1, takes: WASM_I32, gives: WASM_I32 },
+        0x69 => WasmNumeric { op: .I32Popcnt, operands: 1, takes: WASM_I32, gives: WASM_I32 },
+        0x6a => WasmNumeric { op: .I32Add, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x6b => WasmNumeric { op: .I32Sub, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x6c => WasmNumeric { op: .I32Mul, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x6d => WasmNumeric { op: .I32DivS, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x6e => WasmNumeric { op: .I32DivU, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x6f => WasmNumeric { op: .I32RemS, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x70 => WasmNumeric { op: .I32RemU, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x71 => WasmNumeric { op: .I32And, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x72 => WasmNumeric { op: .I32Or, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x73 => WasmNumeric { op: .I32Xor, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x74 => WasmNumeric { op: .I32Shl, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x75 => WasmNumeric { op: .I32ShrS, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x76 => WasmNumeric { op: .I32ShrU, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x77 => WasmNumeric { op: .I32Rotl, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x78 => WasmNumeric { op: .I32Rotr, operands: 2, takes: WASM_I32, gives: WASM_I32 },
+        0x79 => WasmNumeric { op: .I64Clz, operands: 1, takes: WASM_I64, gives: WASM_I64 },
+        0x7a => WasmNumeric { op: .I64Ctz, operands: 1, takes: WASM_I64, gives: WASM_I64 },
+        0x7b => WasmNumeric { op: .I64Popcnt, operands: 1, takes: WASM_I64, gives: WASM_I64 },
+        0x7c => WasmNumeric { op: .I64Add, operands: 2, takes: WASM_I64, gives: WASM_I64 },
+        0x7d => WasmNumeric { op: .I64Sub, operands: 2, takes: WASM_I64, gives: WASM_I64 },
+        0x7e => WasmNumeric { op: .I64Mul, operands: 2, takes: WASM_I64, gives: WASM_I64 },
+        0x7f => WasmNumeric { op: .I64DivS, operands: 2, takes: WASM_I64, gives: WASM_I64 },
+        0x80 => WasmNumeric { op: .I64DivU, operands: 2, takes: WASM_I64, gives: WASM_I64 },
+        0x81 => WasmNumeric { op: .I64RemS, operands: 2, takes: WASM_I64, gives: WASM_I64 },
+        0x82 => WasmNumeric { op: .I64RemU, operands: 2, takes: WASM_I64, gives: WASM_I64 },
+        0x83 => WasmNumeric { op: .I64And, operands: 2, takes: WASM_I64, gives: WASM_I64 },
+        0x84 => WasmNumeric { op: .I64Or, operands: 2, takes: WASM_I64, gives: WASM_I64 },
+        0x85 => WasmNumeric { op: .I64Xor, operands: 2, takes: WASM_I64, gives: WASM_I64 },
+        0x86 => WasmNumeric { op: .I64Shl, operands: 2, takes: WASM_I64, gives: WASM_I64 },
+        0x87 => WasmNumeric { op: .I64ShrS, operands: 2, takes: WASM_I64, gives: WASM_I64 },
+        0x88 => WasmNumeric { op: .I64ShrU, operands: 2, takes: WASM_I64, gives: WASM_I64 },
+        0x89 => WasmNumeric { op: .I64Rotl, operands: 2, takes: WASM_I64, gives: WASM_I64 },
+        0x8a => WasmNumeric { op: .I64Rotr, operands: 2, takes: WASM_I64, gives: WASM_I64 },
+        0x8b => WasmNumeric { op: .F32Abs, operands: 1, takes: WASM_F32, gives: WASM_F32 },
+        0x8c => WasmNumeric { op: .F32Neg, operands: 1, takes: WASM_F32, gives: WASM_F32 },
+        0x8d => WasmNumeric { op: .F32Ceil, operands: 1, takes: WASM_F32, gives: WASM_F32 },
+        0x8e => WasmNumeric { op: .F32Floor, operands: 1, takes: WASM_F32, gives: WASM_F32 },
+        0x8f => WasmNumeric { op: .F32Trunc, operands: 1, takes: WASM_F32, gives: WASM_F32 },
+        0x90 => WasmNumeric { op: .F32Nearest, operands: 1, takes: WASM_F32, gives: WASM_F32 },
+        0x91 => WasmNumeric { op: .F32Sqrt, operands: 1, takes: WASM_F32, gives: WASM_F32 },
+        0x92 => WasmNumeric { op: .F32Add, operands: 2, takes: WASM_F32, gives: WASM_F32 },
+        0x93 => WasmNumeric { op: .F32Sub, operands: 2, takes: WASM_F32, gives: WASM_F32 },
+        0x94 => WasmNumeric { op: .F32Mul, operands: 2, takes: WASM_F32, gives: WASM_F32 },
+        0x95 => WasmNumeric { op: .F32Div, operands: 2, takes: WASM_F32, gives: WASM_F32 },
+        0x96 => WasmNumeric { op: .F32Min, operands: 2, takes: WASM_F32, gives: WASM_F32 },
+        0x97 => WasmNumeric { op: .F32Max, operands: 2, takes: WASM_F32, gives: WASM_F32 },
+        0x98 => WasmNumeric { op: .F32Copysign, operands: 2, takes: WASM_F32, gives: WASM_F32 },
+        0x99 => WasmNumeric { op: .F64Abs, operands: 1, takes: WASM_F64, gives: WASM_F64 },
+        0x9a => WasmNumeric { op: .F64Neg, operands: 1, takes: WASM_F64, gives: WASM_F64 },
+        0x9b => WasmNumeric { op: .F64Ceil, operands: 1, takes: WASM_F64, gives: WASM_F64 },
+        0x9c => WasmNumeric { op: .F64Floor, operands: 1, takes: WASM_F64, gives: WASM_F64 },
+        0x9d => WasmNumeric { op: .F64Trunc, operands: 1, takes: WASM_F64, gives: WASM_F64 },
+        0x9e => WasmNumeric { op: .F64Nearest, operands: 1, takes: WASM_F64, gives: WASM_F64 },
+        0x9f => WasmNumeric { op: .F64Sqrt, operands: 1, takes: WASM_F64, gives: WASM_F64 },
+        0xa0 => WasmNumeric { op: .F64Add, operands: 2, takes: WASM_F64, gives: WASM_F64 },
+        0xa1 => WasmNumeric { op: .F64Sub, operands: 2, takes: WASM_F64, gives: WASM_F64 },
+        0xa2 => WasmNumeric { op: .F64Mul, operands: 2, takes: WASM_F64, gives: WASM_F64 },
+        0xa3 => WasmNumeric { op: .F64Div, operands: 2, takes: WASM_F64, gives: WASM_F64 },
+        0xa4 => WasmNumeric { op: .F64Min, operands: 2, takes: WASM_F64, gives: WASM_F64 },
+        0xa5 => WasmNumeric { op: .F64Max, operands: 2, takes: WASM_F64, gives: WASM_F64 },
+        0xa6 => WasmNumeric { op: .F64Copysign, operands: 2, takes: WASM_F64, gives: WASM_F64 },
+        0xa7 => WasmNumeric { op: .I32WrapI64, operands: 1, takes: WASM_I64, gives: WASM_I32 },
+        0xa8 => WasmNumeric { op: .I32TruncF32S, operands: 1, takes: WASM_F32, gives: WASM_I32 },
+        0xa9 => WasmNumeric { op: .I32TruncF32U, operands: 1, takes: WASM_F32, gives: WASM_I32 },
+        0xaa => WasmNumeric { op: .I32TruncF64S, operands: 1, takes: WASM_F64, gives: WASM_I32 },
+        0xab => WasmNumeric { op: .I32TruncF64U, operands: 1, takes: WASM_F64, gives: WASM_I32 },
+        0xac => WasmNumeric { op: .I64ExtendI32S, operands: 1, takes: WASM_I32, gives: WASM_I64 },
+        0xad => WasmNumeric { op: .Copy, operands: 1, takes: WASM_I32, gives: WASM_I64 },
+        0xae => WasmNumeric { op: .I64TruncF32S, operands: 1, takes: WASM_F32, gives: WASM_I64 },
+        0xaf => WasmNumeric { op: .I64TruncF32U, operands: 1, takes: WASM_F32, gives: WASM_I64 },
+        0xb0 => WasmNumeric { op: .I64TruncF64S, operands: 1, takes: WASM_F64, gives: WASM_I64 },
+        0xb1 => WasmNumeric { op: .I64TruncF64U, operands: 1, takes: WASM_F64, gives: WASM_I64 },
+        0xb2 => WasmNumeric { op: .F32ConvertI32S, operands: 1, takes: WASM_I32, gives: WASM_F32 },
+        0xb3 => WasmNumeric { op: .F32ConvertI32U, operands: 1, takes: WASM_I32, gives: WASM_F32 },
+        0xb4 => WasmNumeric { op: .F32ConvertI64S, operands: 1, takes: WASM_I64, gives: WASM_F32 },
+        0xb5 => WasmNumeric { op: .F32ConvertI64U, operands: 1, takes: WASM_I64, gives: WASM_F32 },
+        0xb6 => WasmNumeric { op: .F32DemoteF64, operands: 1, takes: WASM_F64, gives: WASM_F32 },
+        0xb7 => WasmNumeric { op: .F64ConvertI32S, operands: 1, takes: WASM_I32, gives: WASM_F64 },
+        0xb8 => WasmNumeric { op: .F64ConvertI32U, operands: 1, takes: WASM_I32, gives: WASM_F64 },
+        0xb9 => WasmNumeric { op: .F64ConvertI64S, operands: 1, takes: WASM_I64, gives: WASM_F64 },
+        0xba => WasmNumeric { op: .F64ConvertI64U, operands: 1, takes: WASM_I64, gives: WASM_F64 },
+        0xbb => WasmNumeric { op: .F64PromoteF32, operands: 1, takes: WASM_F32, gives: WASM_F64 },
+        0xbc => WasmNumeric { op: .Copy, operands: 1, takes: WASM_F32, gives: WASM_I32 },
+        0xbd => WasmNumeric { op: .Copy, operands: 1, takes: WASM_F64, gives: WASM_I64 },
+        0xbe => WasmNumeric { op: .Copy, operands: 1, takes: WASM_I32, gives: WASM_F32 },
+        0xbf => WasmNumeric { op: .Copy, operands: 1, takes: WASM_I64, gives: WASM_F64 },
+        0xc0 => WasmNumeric { op: .I32Extend8S, operands: 1, takes: WASM_I32, gives: WASM_I32 },
+        0xc1 => WasmNumeric { op: .I32Extend16S, operands: 1, takes: WASM_I32, gives: WASM_I32 },
+        0xc2 => WasmNumeric { op: .I64Extend8S, operands: 1, takes: WASM_I64, gives: WASM_I64 },
+        0xc3 => WasmNumeric { op: .I64Extend16S, operands: 1, takes: WASM_I64, gives: WASM_I64 },
+        0xc4 => WasmNumeric { op: .I64ExtendI32S, operands: 1, takes: WASM_I64, gives: WASM_I64 },
+        _ => return .None,
+    })
+}
+
+/// The saturating conversions behind the 0xfc prefix.
+priv fn wasm_saturating(sub: u32) -> Option<WasmNumeric> {
+    .Some(match sub {
+        0 => WasmNumeric { op: .I32TruncSatF32S, operands: 1, takes: WASM_F32, gives: WASM_I32 },
+        1 => WasmNumeric { op: .I32TruncSatF32U, operands: 1, takes: WASM_F32, gives: WASM_I32 },
+        2 => WasmNumeric { op: .I32TruncSatF64S, operands: 1, takes: WASM_F64, gives: WASM_I32 },
+        3 => WasmNumeric { op: .I32TruncSatF64U, operands: 1, takes: WASM_F64, gives: WASM_I32 },
+        4 => WasmNumeric { op: .I64TruncSatF32S, operands: 1, takes: WASM_F32, gives: WASM_I64 },
+        5 => WasmNumeric { op: .I64TruncSatF32U, operands: 1, takes: WASM_F32, gives: WASM_I64 },
+        6 => WasmNumeric { op: .I64TruncSatF64S, operands: 1, takes: WASM_F64, gives: WASM_I64 },
+        7 => WasmNumeric { op: .I64TruncSatF64U, operands: 1, takes: WASM_F64, gives: WASM_I64 },
+        _ => return .None,
+    })
+}
+
+priv fn wasm_access(byte: u8) -> Option<WasmAccess> {
+    .Some(match byte {
+        0x28 => WasmAccess { op: .Load32U, ty: WASM_I32, natural: 2 },
+        0x29 => WasmAccess { op: .Load64, ty: WASM_I64, natural: 3 },
+        0x2a => WasmAccess { op: .Load32U, ty: WASM_F32, natural: 2 },
+        0x2b => WasmAccess { op: .Load64, ty: WASM_F64, natural: 3 },
+        0x2c => WasmAccess { op: .Load8S32, ty: WASM_I32, natural: 0 },
+        0x2d => WasmAccess { op: .Load8U, ty: WASM_I32, natural: 0 },
+        0x2e => WasmAccess { op: .Load16S32, ty: WASM_I32, natural: 1 },
+        0x2f => WasmAccess { op: .Load16U, ty: WASM_I32, natural: 1 },
+        0x30 => WasmAccess { op: .Load8S64, ty: WASM_I64, natural: 0 },
+        0x31 => WasmAccess { op: .Load8U, ty: WASM_I64, natural: 0 },
+        0x32 => WasmAccess { op: .Load16S64, ty: WASM_I64, natural: 1 },
+        0x33 => WasmAccess { op: .Load16U, ty: WASM_I64, natural: 1 },
+        0x34 => WasmAccess { op: .Load32S64, ty: WASM_I64, natural: 2 },
+        0x35 => WasmAccess { op: .Load32U, ty: WASM_I64, natural: 2 },
+        0x36 => WasmAccess { op: .Store32, ty: WASM_I32, natural: 2 },
+        0x37 => WasmAccess { op: .Store64, ty: WASM_I64, natural: 3 },
+        0x38 => WasmAccess { op: .Store32, ty: WASM_F32, natural: 2 },
+        0x39 => WasmAccess { op: .Store64, ty: WASM_F64, natural: 3 },
+        0x3a => WasmAccess { op: .Store8, ty: WASM_I32, natural: 0 },
+        0x3b => WasmAccess { op: .Store16, ty: WASM_I32, natural: 1 },
+        0x3c => WasmAccess { op: .Store8, ty: WASM_I64, natural: 0 },
+        0x3d => WasmAccess { op: .Store16, ty: WASM_I64, natural: 1 },
+        0x3e => WasmAccess { op: .Store32, ty: WASM_I64, natural: 2 },
+        _ => return .None,
+    })
+}
+
+/// The form of `op` whose right operand is `imm`.
+priv fn wasm_immediate(op: WasmOp) -> Option<WasmOp> {
+    .Some(match op {
+        .I32Eq => .I32EqI,
+        .I32Ne => .I32NeI,
+        .I32LtS => .I32LtSI,
+        .I32LtU => .I32LtUI,
+        .I32GtS => .I32GtSI,
+        .I32GtU => .I32GtUI,
+        .I32LeS => .I32LeSI,
+        .I32LeU => .I32LeUI,
+        .I32GeS => .I32GeSI,
+        .I32GeU => .I32GeUI,
+        .I32Add => .I32AddI,
+        .I32Sub => .I32SubI,
+        .I32Mul => .I32MulI,
+        .I32DivS => .I32DivSI,
+        .I32DivU => .I32DivUI,
+        .I32RemS => .I32RemSI,
+        .I32RemU => .I32RemUI,
+        .I32And => .I32AndI,
+        .I32Or => .I32OrI,
+        .I32Xor => .I32XorI,
+        .I32Shl => .I32ShlI,
+        .I32ShrS => .I32ShrSI,
+        .I32ShrU => .I32ShrUI,
+        .I32Rotl => .I32RotlI,
+        .I32Rotr => .I32RotrI,
+        .I64Eq => .I64EqI,
+        .I64Ne => .I64NeI,
+        .I64LtS => .I64LtSI,
+        .I64LtU => .I64LtUI,
+        .I64GtS => .I64GtSI,
+        .I64GtU => .I64GtUI,
+        .I64LeS => .I64LeSI,
+        .I64LeU => .I64LeUI,
+        .I64GeS => .I64GeSI,
+        .I64GeU => .I64GeUI,
+        .I64Add => .I64AddI,
+        .I64Sub => .I64SubI,
+        .I64Mul => .I64MulI,
+        .I64DivS => .I64DivSI,
+        .I64DivU => .I64DivUI,
+        .I64RemS => .I64RemSI,
+        .I64RemU => .I64RemUI,
+        .I64And => .I64AndI,
+        .I64Or => .I64OrI,
+        .I64Xor => .I64XorI,
+        .I64Shl => .I64ShlI,
+        .I64ShrS => .I64ShrSI,
+        .I64ShrU => .I64ShrUI,
+        .I64Rotl => .I64RotlI,
+        .I64Rotr => .I64RotrI,
+        _ => return .None,
+    })
+}
+
+/// The branch that does an `i32` comparison itself, taken when it holds or, for
+/// `unless`, when it does not. The flag says that the right side is constant.
+priv fn wasm_branch(op: WasmOp, unless: bool) -> Option<(WasmOp, bool)> {
+    .Some(match op {
+        .I32Eq => (if unless { WasmOp.BranchNe } else { WasmOp.BranchEq }, false),
+        .I32EqI => (if unless { WasmOp.BranchNeI } else { WasmOp.BranchEqI }, true),
+        .I32Ne => (if unless { WasmOp.BranchEq } else { WasmOp.BranchNe }, false),
+        .I32NeI => (if unless { WasmOp.BranchEqI } else { WasmOp.BranchNeI }, true),
+        .I32LtS => (if unless { WasmOp.BranchGeS } else { WasmOp.BranchLtS }, false),
+        .I32LtSI => (if unless { WasmOp.BranchGeSI } else { WasmOp.BranchLtSI }, true),
+        .I32LtU => (if unless { WasmOp.BranchGeU } else { WasmOp.BranchLtU }, false),
+        .I32LtUI => (if unless { WasmOp.BranchGeUI } else { WasmOp.BranchLtUI }, true),
+        .I32GtS => (if unless { WasmOp.BranchLeS } else { WasmOp.BranchGtS }, false),
+        .I32GtSI => (if unless { WasmOp.BranchLeSI } else { WasmOp.BranchGtSI }, true),
+        .I32GtU => (if unless { WasmOp.BranchLeU } else { WasmOp.BranchGtU }, false),
+        .I32GtUI => (if unless { WasmOp.BranchLeUI } else { WasmOp.BranchGtUI }, true),
+        .I32LeS => (if unless { WasmOp.BranchGtS } else { WasmOp.BranchLeS }, false),
+        .I32LeSI => (if unless { WasmOp.BranchGtSI } else { WasmOp.BranchLeSI }, true),
+        .I32LeU => (if unless { WasmOp.BranchGtU } else { WasmOp.BranchLeU }, false),
+        .I32LeUI => (if unless { WasmOp.BranchGtUI } else { WasmOp.BranchLeUI }, true),
+        .I32GeS => (if unless { WasmOp.BranchLtS } else { WasmOp.BranchGeS }, false),
+        .I32GeSI => (if unless { WasmOp.BranchLtSI } else { WasmOp.BranchGeSI }, true),
+        .I32GeU => (if unless { WasmOp.BranchLtU } else { WasmOp.BranchGeU }, false),
+        .I32GeUI => (if unless { WasmOp.BranchLtUI } else { WasmOp.BranchGeUI }, true),
+        _ => return .None,
+    })
+}

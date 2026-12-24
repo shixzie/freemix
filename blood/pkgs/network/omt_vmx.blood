@@ -1,0 +1,672 @@
+namespace freemix.network
+
+// A decoder for VMX1, the codec that OMT's reference sender always uses.
+// Written from the bitstream that https://github.com/openmediatransport/libvmx
+// (MIT) reads and writes. Its integer steps are kept, so the pictures are the
+// ones libvmx decodes, bit for bit. The encoder is in `omt_vmx_encode.blood`.
+//
+//   byte 0    1 progressive, 2 interlaced, 3 extended
+//   [2 bytes  DC shift, then 1 or 2 again]          only when extended
+//   2 bytes   quality, number of slices
+//   slices x  u32 length, DC stream
+//   slices x  u32 length, AC stream                 absent in a preview
+//
+// A slice is 16 lines of 8x8 blocks: Y, Cb, Cr and, if the frame has one, a
+// plane of alpha. Both streams hold the planes in turn, each byte aligned.
+//
+// Every length is checked against the frame, and a stream that ends too soon
+// refuses the picture. The first check costs a header, not a picture.
+
+/// Larger pictures are refused: a small frame can name an 8K picture.
+pub const OMT_VMX_MAX_PIXELS: u64 = 4_096 * 2_304
+
+priv const VMX_LINES: u64 = 16
+
+/// By raster position. The first is the DC and does not follow the quality.
+priv const VMX_MATRIX: [u8; 64] = [
+    16, 16, 19, 22, 26, 27, 29, 34,
+    16, 16, 22, 24, 27, 29, 34, 37,
+    19, 22, 26, 27, 29, 34, 34, 38,
+    22, 22, 26, 27, 29, 34, 37, 40,
+    22, 26, 27, 29, 32, 35, 40, 48,
+    26, 27, 29, 32, 35, 40, 48, 58,
+    26, 27, 29, 34, 38, 46, 56, 69,
+    27, 29, 35, 38, 46, 56, 69, 83,
+]
+
+/// The raster position of each coded coefficient.
+priv const VMX_ORDER: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+priv const VMX_STEPS: [u8; 25] = [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64]
+
+// ---------------------------------------------------------------- bits
+
+/// A position in one slice's stream. Reading past the end gives ones, which
+/// always decode to something short; the caller then finds `at` too far.
+@derive(Copy)
+priv struct VmxBits { at: u64, end: u64 }
+
+/// At least 57 bits from bit `at`, first bit on top.
+@inline @budget(max_heap_allocs: 0)
+priv fn vmx_window(d: [u8], at: u64) -> u64 {
+    let from = at >> 3
+    let word = 0u64
+    if from + 8 <= d.len() {
+        word = std.bytes.load_u64_be(d, from)
+    } else {
+        for k in 0..8 { word = (word << 8) | (if from + k < d.len() { d[from + k].to_u64() } else { 255u64 }) }
+    }
+    word << (at & 7).to_u32()
+}
+
+/// The longest prefix any real number has. They are 16 bits wide at most.
+priv const VMX_PREFIX: u64 = 20
+
+/// `n` zeros, then a number of `n + 2` bits, from the top of `w`. Gives the
+/// number and the bits it took, or no bits when the prefix is absurd.
+@inline @budget(max_heap_allocs: 0)
+priv fn vmx_number(w: u64) -> (u64, u64) {
+    let zeros = w.leading_zeros()
+    if zeros > VMX_PREFIX { return (0, 0) }
+    ((w << zeros.to_u32()) >> (62 - zeros).to_u32(), zeros * 2 + 2)
+}
+
+/// 1, 2, 3, 4 ... stand for -1, 1, -2, 2 ...
+@inline @budget(max_heap_allocs: 0)
+priv fn vmx_signed(number: u64) -> i32 {
+    let half = (number / 2).to_i32()
+    if number % 2 == 0 { 0 - half } else { half }
+}
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn vmx_wrap(v: i32) -> i32 { (v << 16) >> 16 }
+
+/// The change of DC to the next block. None at the end or on nonsense.
+priv fn vmx_dc(d: [u8], mut b: VmxBits) -> Option<i32> {
+    if b.at >= b.end { return .None }
+    let w = vmx_window(d, b.at)
+    if w >> 63 == 1 {
+        b.at += 2
+        return .Some(0)
+    }
+    let (number, bits) = vmx_number(w << 1)
+    if bits == 0 { return .None }
+    b.at += bits + 1
+    if b.at > b.end { return .None }
+    .Some(vmx_signed(number))
+}
+
+// ---------------------------------------------------------------- transform
+
+@inline @budget(max_heap_allocs: 0)
+priv fn vmx_sat(v: simd<i32, 8>) -> simd<i32, 8> {
+    std.simd.i32x8.min(std.simd.i32x8.max(v, std.simd.i32x8.splat(-32_768)), std.simd.i32x8.splat(32_767))
+}
+
+/// The high half of a 16 by 16 bit product.
+@inline @budget(max_heap_allocs: 0)
+priv fn vmx_high(v: simd<i32, 8>, k: i32) -> simd<i32, 8> { (v * std.simd.i32x8.splat(k)) >> std.simd.i32x8.splat(16) }
+
+/// What differs between 8-bit and 10-bit pictures.
+@derive(Copy)
+priv struct VmxDepth {
+    /// Taken off each coefficient after its multiplication.
+    scale: i32
+    row_round: i32
+    row_shift: i32
+    column_round: i32
+    column_shift: i32
+    top: i32
+}
+
+priv const VMX_EIGHT: VmxDepth =
+    VmxDepth { scale: 4, row_round: 1_024, row_shift: 11, column_round: 32, column_shift: 6, top: 255 }
+priv const VMX_TEN: VmxDepth =
+    VmxDepth { scale: 2, row_round: 2_048, row_shift: 12, column_round: 16, column_shift: 5, top: 1_023 }
+
+/// One line of `c` holds one coefficient of all eight rows, so the rows are
+/// transformed side by side. Each row has its own scale.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn vmx_rows(mut c: [i32; 64], depth: VmxDepth) {
+    let k1 = std.simd.i32x8.from_array([22_725, 31_521, 29_692, 26_722, 22_725, 26_722, 29_692, 31_521])
+    let k2 = std.simd.i32x8.from_array([21_407, 29_692, 27_969, 25_172, 21_407, 25_172, 27_969, 29_692])
+    let k3 = std.simd.i32x8.from_array([19_266, 26_722, 25_172, 22_654, 19_266, 22_654, 25_172, 26_722])
+    let k4 = std.simd.i32x8.from_array([16_384, 22_725, 21_407, 19_266, 16_384, 19_266, 21_407, 22_725])
+    let k5 = std.simd.i32x8.from_array([12_873, 17_855, 16_819, 15_137, 12_873, 15_137, 16_819, 17_855])
+    let k6 = std.simd.i32x8.from_array([8_867, 12_299, 11_585, 10_426, 8_867, 10_426, 11_585, 12_299])
+    let k7 = std.simd.i32x8.from_array([4_520, 6_270, 5_906, 5_315, 4_520, 5_315, 5_906, 6_270])
+    let x0 = std.simd.i32x8.load_slice(c[0..64], 0)
+    let x1 = std.simd.i32x8.load_slice(c[0..64], 8)
+    let x2 = std.simd.i32x8.load_slice(c[0..64], 16)
+    let x3 = std.simd.i32x8.load_slice(c[0..64], 24)
+    let x4 = std.simd.i32x8.load_slice(c[0..64], 32)
+    let x5 = std.simd.i32x8.load_slice(c[0..64], 40)
+    let x6 = std.simd.i32x8.load_slice(c[0..64], 48)
+    let x7 = std.simd.i32x8.load_slice(c[0..64], 56)
+    let shift = std.simd.i32x8.splat(depth.row_shift)
+    let sum = (x0 + x4) * k4 + std.simd.i32x8.splat(depth.row_round)
+    let gap = (x0 - x4) * k4 + std.simd.i32x8.splat(depth.row_round)
+    let wide = x2 * k2 + x6 * k6
+    let thin = x2 * k6 - x6 * k2
+    let e0 = sum + wide
+    let e1 = gap + thin
+    let e2 = gap - thin
+    let e3 = sum - wide
+    let o0 = x1 * k1 + x3 * k3 + x5 * k5 + x7 * k7
+    let o1 = x1 * k3 - x3 * k7 - x5 * k1 - x7 * k5
+    let o2 = x1 * k5 - x3 * k1 + x5 * k7 + x7 * k3
+    let o3 = x1 * k7 - x3 * k5 + x5 * k3 - x7 * k1
+    std.simd.i32x8.store_slice(vmx_sat((e0 + o0) >> shift), mut c[0..64], 0)
+    std.simd.i32x8.store_slice(vmx_sat((e1 + o1) >> shift), mut c[0..64], 8)
+    std.simd.i32x8.store_slice(vmx_sat((e2 + o2) >> shift), mut c[0..64], 16)
+    std.simd.i32x8.store_slice(vmx_sat((e3 + o3) >> shift), mut c[0..64], 24)
+    std.simd.i32x8.store_slice(vmx_sat((e3 - o3) >> shift), mut c[0..64], 32)
+    std.simd.i32x8.store_slice(vmx_sat((e2 - o2) >> shift), mut c[0..64], 40)
+    std.simd.i32x8.store_slice(vmx_sat((e1 - o1) >> shift), mut c[0..64], 48)
+    std.simd.i32x8.store_slice(vmx_sat((e0 - o0) >> shift), mut c[0..64], 56)
+}
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn vmx_finish(v: simd<i32, 8>, depth: VmxDepth, base: i32) -> simd<i32, 8> {
+    let out = (vmx_sat(v) >> std.simd.i32x8.splat(depth.column_shift)) + std.simd.i32x8.splat(base)
+    std.simd.i32x8.min(std.simd.i32x8.max(out, std.simd.i32x8.splat(0)), std.simd.i32x8.splat(depth.top))
+}
+
+/// Eight columns side by side. The order of the saturating steps and the odd
+/// roundings are part of the format: another order gives other pictures.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn vmx_columns(r: [i32; 64], mut out: [i32], to: u64, stride: u64, depth: VmxDepth, base: i32) {
+    let r0 = std.simd.i32x8.load_slice(r[0..64], 0)
+    let r1 = std.simd.i32x8.load_slice(r[0..64], 8)
+    let r2 = std.simd.i32x8.load_slice(r[0..64], 16)
+    let r3 = std.simd.i32x8.load_slice(r[0..64], 24)
+    let r4 = std.simd.i32x8.load_slice(r[0..64], 32)
+    let r5 = std.simd.i32x8.load_slice(r[0..64], 40)
+    let r6 = std.simd.i32x8.load_slice(r[0..64], 48)
+    let r7 = std.simd.i32x8.load_slice(r[0..64], 56)
+    let one = std.simd.i32x8.splat(1)
+    // Odd rows: tan(pi/16) is 13036, tan(3pi/16) - 1 is -21746.
+    let a = vmx_sat(vmx_sat(vmx_high(r5, -21_746) + r5) + r3)
+    let b = vmx_sat(r5 - vmx_sat(vmx_high(r3, -21_746) + r3))
+    let c = vmx_sat(vmx_high(r7, 13_036) + r1)
+    let d = vmx_sat(vmx_high(r1, 13_036) - r7)
+    let s0 = vmx_sat(vmx_sat(a + c) + one)
+    let s3 = vmx_sat(d + b)
+    let p = vmx_sat(c - a)
+    let q = vmx_sat(vmx_sat(d - b) + one)
+    // cos(pi/4) - 1 is -19195.
+    let sum = vmx_sat(p + q)
+    let gap = vmx_sat(p - q)
+    let s1 = vmx_sat(sum + vmx_high(sum, -19_195)) | one
+    let s2 = vmx_sat(gap + vmx_high(gap, -19_195)) | one
+    // Even rows: tan(pi/8) is 27146.
+    let wide = vmx_sat(vmx_high(r6, 27_146) + r2)
+    let thin = vmx_sat(vmx_high(r2, 27_146) - r6)
+    let top = vmx_sat(r0 + r4)
+    let low = vmx_sat(r0 - r4)
+    let round = std.simd.i32x8.splat(depth.column_round)
+    let less = std.simd.i32x8.splat(depth.column_round - 1)
+    let e0 = vmx_sat(vmx_sat(top + wide) + round)
+    let e1 = vmx_sat(vmx_sat(low + thin) + round)
+    let e2 = vmx_sat(vmx_sat(low - thin) + less)
+    let e3 = vmx_sat(vmx_sat(top - wide) + less)
+    std.simd.i32x8.store_slice(vmx_finish(e0 + s0, depth, base), mut out, to)
+    std.simd.i32x8.store_slice(vmx_finish(e1 + s1, depth, base), mut out, to + stride)
+    std.simd.i32x8.store_slice(vmx_finish(e2 + s2, depth, base), mut out, to + stride * 2)
+    std.simd.i32x8.store_slice(vmx_finish(e3 + s3, depth, base), mut out, to + stride * 3)
+    std.simd.i32x8.store_slice(vmx_finish(e3 - s3, depth, base), mut out, to + stride * 4)
+    std.simd.i32x8.store_slice(vmx_finish(e2 - s2, depth, base), mut out, to + stride * 5)
+    std.simd.i32x8.store_slice(vmx_finish(e1 - s1, depth, base), mut out, to + stride * 6)
+    std.simd.i32x8.store_slice(vmx_finish(e0 - s0, depth, base), mut out, to + stride * 7)
+}
+
+// ---------------------------------------------------------------- planes
+
+/// What stays the same for a whole frame.
+priv struct VmxSetup {
+    depth: VmxDepth
+    deep: bool
+    dc_shift: i32
+    /// The step and the place of each coded coefficient. Places run down the
+    /// columns, as `vmx_rows` wants them.
+    steps: [i32; 64]
+    places: [u64; 64]
+}
+
+/// What a quality multiplies the matrix by: the first step that is no finer.
+priv fn vmx_step(quality: u8) -> u8 {
+    for s in VMX_STEPS { if s.to_u64() + quality.to_u64() >= 100 { return s } }
+    VMX_STEPS[0]
+}
+
+/// The heights libvmx splits into fields.
+priv fn vmx_two_fields(height: u64) -> bool { height == 480 || height == 576 || height == 1_080 }
+
+priv fn vmx_setup(quality: u8, dc_shift: i32, deep: bool) -> VmxSetup {
+    let step = vmx_step(quality).to_i32()
+    let steps: [i32; 64] = [0; 64]
+    let places: [u64; 64] = [0; 64]
+    for i in 0..64 {
+        let at = VMX_ORDER[i].to_u64()
+        steps[i] = VMX_MATRIX[at].to_i32() * (if i == 0 { 1 } else { step })
+        places[i] = at % 8 * 8 + at / 8
+    }
+    VmxSetup { depth: if deep { VMX_TEN } else { VMX_EIGHT }, deep, dc_shift, steps, places }
+}
+
+/// Reads the coefficients of one block into `c`, already multiplied. `run` is
+/// the zeros left over from the block before, which may cover several blocks.
+/// False when the stream makes no sense.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn vmx_block(d: [u8], mut b: VmxBits, mut run: u64, s: VmxSetup, mut c: [i32; 64]) -> bool {
+    let term = run
+    let w = vmx_window(d, b.at)
+    let left: u64 = 57
+    while term < 64 {
+        // A number takes 2 + 2 * 20 + 2 bits at most.
+        if left < 44 {
+            w = vmx_window(d, b.at)
+            left = 57
+        }
+        let used: u64 = 0
+        if w >> 63 == 0 {
+            let (number, bits) = vmx_number(w << 1)
+            if bits == 0 { return false }
+            used = bits + 1
+            c[s.places[term]] = vmx_wrap(vmx_wrap(vmx_signed(number)) * s.steps[term]) >> s.depth.scale
+            term += 1
+        } else if w >> 62 == 3 {
+            used = 2
+            term += 1
+        } else {
+            let (number, bits) = vmx_number(w << 2)
+            if bits == 0 { return false }
+            used = bits + 2
+            term += number
+        }
+        w = w << used.to_u32()
+        left -= used
+        b.at += used
+    }
+    run = term - 64
+    b.at <= b.end
+}
+
+priv fn vmx_align(mut b: VmxBits) { b.at = (b.at + 7) / 8 * 8 }
+
+/// Decodes 16 lines of one plane, `stride` samples wide. False when either
+/// stream is damaged or too short.
+priv fn vmx_plane(dc: [u8], mut dc_at: VmxBits, ac: [u8], mut ac_at: VmxBits, s: VmxSetup, base: i32, stride: u64, mut out: [i32]) -> bool {
+    let run: u64 = 0
+    let level: i32 = 0
+    let c: [i32; 64] = [0; 64]
+    let turned: [i32; 64] = [0; 64]
+    for row in 0..VMX_LINES / 8 {
+        for column in 0..stride / 8 {
+            let coded = run < 64
+            if coded {
+                c = [0; 64]
+                if !vmx_block(ac, mut ac_at, mut run, s, mut c) { return false }
+            } else { run -= 64 }
+            let .Some(change) = vmx_dc(dc, mut dc_at) else { return false }
+            level = vmx_wrap(vmx_wrap(vmx_wrap(change) << s.dc_shift) + level)
+            let to = row * 8 * stride + column * 8
+            if !coded && !s.deep {
+                let flat = std.num.max<i32>(std.num.min<i32>((vmx_wrap(level + 4) >> 3) + base, 255), 0)
+                for y in 0..8 { std.simd.i32x8.store_slice(std.simd.i32x8.splat(flat), mut out, to + y * stride) }
+                continue
+            }
+            if !coded { c = [0; 64] }
+            c[0] = vmx_wrap(level * s.steps[0]) >> s.depth.scale
+            vmx_rows(mut c, s.depth)
+            for y in 0..8 { for x in 0..8 { turned[y * 8 + x] = c[x * 8 + y] } }
+            vmx_columns(turned, mut out, to, stride, s.depth, base)
+        }
+    }
+    vmx_align(mut dc_at)
+    vmx_align(mut ac_at)
+    dc_at.at <= dc_at.end && ac_at.at <= ac_at.end
+}
+
+/// The mean of every block of 16 lines: two lines of `stride / 8` samples.
+priv fn vmx_small_plane(dc: [u8], mut dc_at: VmxBits, s: VmxSetup, base: i32, stride: u64, mut out: [i32]) -> bool {
+    let level: i32 = 0
+    for i in 0..stride / 8 * 2 {
+        let .Some(change) = vmx_dc(dc, mut dc_at) else { return false }
+        level = vmx_wrap(vmx_wrap(vmx_wrap(change) << s.dc_shift) + level)
+        out[i] = std.num.max<i32>(std.num.min<i32>((vmx_wrap(level + 4) >> 3) + base, 255), 0)
+    }
+    vmx_align(mut dc_at)
+    dc_at.at <= dc_at.end
+}
+
+// ---------------------------------------------------------------- frames
+
+/// Where each slice's streams are. No stream is copied.
+priv struct VmxFrame {
+    interlaced: bool
+    dc_shift: i32
+    quality: u8
+    dc: Vec<(u64, u64)>
+    /// Empty in a preview.
+    ac: Vec<(u64, u64)>
+}
+
+priv fn vmx_streams(d: [u8], mut at: u64, count: u64) -> Option<Vec<(u64, u64)>> {
+    let out: Vec<(u64, u64)> = []
+    for _ in 0..count {
+        if d.len() - at < 4 { return .None }
+        let size = omt_read_u32_le(d, at).to_u64()
+        at += 4
+        if d.len() - at < size { return .None }
+        out.push((at, at + size))
+        at += size
+    }
+    .Some(move out)
+}
+
+priv fn vmx_open(d: [u8], height: u64) -> Option<VmxFrame> {
+    if d.len() < 5 { return .None }
+    let at: u64 = 0
+    let shift: i32 = 0
+    if d[0] == 3 {
+        shift = d[1].to_i32()
+        at = 2
+    }
+    if d[at] == 0 || d[at] > 2 || shift > 7 { return .None }
+    let slices = (height + VMX_LINES - 1) / VMX_LINES
+    // 4320 lines are 270 slices, of which one byte keeps 14.
+    let named = d[at + 2].to_u64()
+    if named != slices && !(slices == 270 && named == 14) { return .None }
+    let interlaced = d[at] == 2 && vmx_two_fields(height)
+    let quality = d[at + 1]
+    at += 3
+    let .Some(dc) = vmx_streams(d, mut at, slices) else { return .None }
+    let ac: Vec<(u64, u64)> = []
+    if at < d.len() {
+        let .Some(rows) = vmx_streams(d, mut at, slices) else { return .None }
+        ac = move rows
+    }
+    .Some(VmxFrame { interlaced, dc_shift: shift, quality, dc: move dc, ac: move ac })
+}
+
+/// The picture line of line `y` in slice `i`. The second half of an
+/// interlaced frame's slices is its lower field.
+priv fn vmx_line(interlaced: bool, slices: u64, i: u64, y: u64, lines: u64) -> u64 {
+    if !interlaced { return i * lines + y }
+    if i < slices / 2 { (i * lines + y) * 2 } else { ((i - slices / 2) * lines + y) * 2 + 1 }
+}
+
+/// A block's DC takes two bits at least.
+priv fn vmx_dc_whole(f: VmxFrame, strides: [u64; 2], alpha: bool) -> bool {
+    let least = (strides[0] * (if alpha { 2u64 } else { 1u64 }) + strides[1] * 2) / 8 * 2 * 2 / 8
+    for (from, to) in f.dc { if to - from < least { return false } }
+    true
+}
+
+/// Room for one slice: Y, Cb, Cr and maybe alpha.
+priv fn vmx_planes(strides: [u64; 2], lines: u64, alpha: bool) -> Vec<Vec<i32>> {
+    let planes: Vec<Vec<i32>> = []
+    for p in 0..(if alpha { 4u64 } else { 3u64 }) {
+        let stride = if p == 1 || p == 2 { strides[1] } else { strides[0] }
+        planes.push(Vec.filled(stride * lines, 0i32))
+    }
+    planes
+}
+
+/// Decodes slice `i` into `planes`. False when it is damaged.
+@budget(max_heap_allocs: 0)
+priv fn vmx_slice(d: [u8], f: VmxFrame, s: VmxSetup, strides: [u64; 2], i: u64, small: bool, mut planes: Vec<Vec<i32>>) -> bool {
+    let dc = d[f.dc[i].0..f.dc[i].1]
+    let dc_at = VmxBits { at: 0, end: dc.len() * 8 }
+    let ac = if small { d[0..0] } else { d[f.ac[i].0..f.ac[i].1] }
+    let ac_at = VmxBits { at: 0, end: ac.len() * 8 }
+    for p in 0..planes.len() {
+        let coloured = p == 1 || p == 2
+        let stride = if coloured { strides[1] } else { strides[0] }
+        // Chroma has no offset: its DC already carries the middle.
+        let base: i32 = if coloured { 0 } else if s.deep { 512 } else { 128 }
+        let whole = if small { vmx_small_plane(dc, mut dc_at, s, base, stride, mut planes[p]) }
+            else { vmx_plane(dc, mut dc_at, ac, mut ac_at, s, base, stride, mut planes[p]) }
+        if !whole { return false }
+    }
+    true
+}
+
+/// Copies one decoded line into place. Bytes for 8 bits, words for 10.
+@budget(max_heap_allocs: 0)
+priv fn vmx_place(planes: Vec<Vec<i32>>, strides: [u64; 2], deep: bool, line: u64, y: u64, w: u64, h: u64, mut out: Vec<u8>) {
+    let luma = planes[0][y * strides[0]..y * strides[0] + w]
+    let blue = planes[1][y * strides[1]..y * strides[1] + w / 2]
+    let red = planes[2][y * strides[1]..y * strides[1] + w / 2]
+    if deep {
+        for x in 0..w { omt_put_word(mut out, line * w + x, (luma[x] << 6).to_u16()) }
+        for x in 0..w / 2 {
+            omt_put_word(mut out, w * h + line * w + x * 2, (blue[x] << 6).to_u16())
+            omt_put_word(mut out, w * h + line * w + x * 2 + 1, (red[x] << 6).to_u16())
+        }
+    } else {
+        for x in 0..w / 2 {
+            let to = (line * w + x * 2) * 2
+            out[to] = blue[x].to_u8()
+            out[to + 1] = luma[x * 2].to_u8()
+            out[to + 2] = red[x].to_u8()
+            out[to + 3] = luma[x * 2 + 1].to_u8()
+        }
+    }
+    if planes.len() < 4 { return }
+    let key = planes[3][y * strides[0]..y * strides[0] + w]
+    if deep { for x in 0..w { omt_put_word(mut out, w * h * 2 + line * w + x, (key[x] << 6).to_u16()) } }
+    else { for x in 0..w { out[w * h * 2 + line * w + x] = key[x].to_u8() } }
+}
+
+/// The picture in a VMX1 frame: UYVY, or UYVA with the alpha flag. With the
+/// high bit depth flag it is P216 or PA16, whose lowest six bits are zero. A
+/// preview comes out at an eighth of the size, always in 8 bits. None if the
+/// frame is damaged, too large or not VMX1.
+pub fn omt_decode_vmx(v: OmtVideoFrame) -> Option<OmtVideoFrame> { omt_decode_vmx_as(v, v.flags) }
+
+priv fn omt_decode_vmx_as(v: OmtVideoFrame, flags: OmtVideoFlags) -> Option<OmtVideoFrame> {
+    let w = v.width.to_u64()
+    let h = v.height.to_u64()
+    if v.codec != .Vmx1 || w < 16 || h < 16 || w > 7_680 || h > 4_320 || w % 2 != 0 || w * h > OMT_VMX_MAX_PIXELS { return .None }
+    let d = v.data.view_of()
+    let .Some(f) = vmx_open(d, h) else { return .None }
+    let small = f.ac.is_empty() || flags.contains(OmtVideoFlags.preview())
+    let deep = !small && flags.contains(OmtVideoFlags.high_bit_depth())
+    let alpha = flags.contains(OmtVideoFlags.alpha())
+    let strides: [u64; 2] = [(w + 7) / 8 * 8, (w / 2 + 7) / 8 * 8]
+    let width = if small { (w / 8 + 1) / 2 * 2 } else { w }
+    let height = if !small { h } else if f.interlaced { h / 16 * 2 } else { h / 8 }
+    let slices = f.dc.len()
+    // A block's DC takes two bits at least. Check that before making room.
+    if !vmx_dc_whole(f, strides, alpha) { return .None }
+    let s = vmx_setup(f.quality, f.dc_shift, deep)
+    let codec: OmtVideoCodec = if deep { if alpha { .Pa16 } else { .P216 } } else if alpha { .Uyva } else { .Uyvy }
+    let .Some(size) = codec.data_len(width.to_u32(), height.to_u32()) else { return .None }
+    let out = Vec.filled(size, 0u8)
+    let kept: [u64; 2] = if small { [strides[0] / 8, strides[1] / 8] } else { strides }
+    let lines: u64 = if small { 2 } else { VMX_LINES }
+    let planes = vmx_planes(kept, lines, alpha)
+    for i in 0..slices {
+        if !vmx_slice(d, f, s, strides, i, small, mut planes) { return .None }
+        for y in 0..lines {
+            let line = vmx_line(f.interlaced, slices, i, y, lines)
+            if line >= height { continue }
+            if small && width > kept[0] {
+                vmx_place_narrow(planes, kept, line, y, width, height, mut out)
+            } else { vmx_place(planes, kept, deep, line, y, width, height, mut out) }
+        }
+    }
+    let kinds = if deep { flags } else { OmtVideoFlags { bits: flags.bits & ~OmtVideoFlags.high_bit_depth().bits } }
+    .Some(OmtVideoFrame {
+        timestamp: v.timestamp, codec, width: width.to_u32(), height: height.to_u32(), frame_rate_num: v.frame_rate_num,
+        frame_rate_den: v.frame_rate_den, aspect_ratio: v.aspect_ratio, flags: kinds,
+        // The size on the wire decides, not the size of the preview.
+        color_space: if v.color_space == .Undefined { OmtColorSpace.for_height(v.height) } else { v.color_space },
+        data: move out, metadata: v.metadata.clone(),
+    })
+}
+
+/// A preview is rounded up to an even width, which can be one sample more
+/// than there are blocks. The last one is then shown twice.
+priv fn vmx_place_narrow(planes: Vec<Vec<i32>>, kept: [u64; 2], line: u64, y: u64, w: u64, h: u64, mut out: Vec<u8>) {
+    let to = line * w * 2
+    for x in 0..w {
+        let near = std.num.min<u64>(x, kept[0] - 1)
+        out[to + x * 2] = planes[1 + x % 2][y * kept[1] + std.num.min<u64>(x / 2, kept[1] - 1)].to_u8()
+        out[to + x * 2 + 1] = planes[0][y * kept[0] + near].to_u8()
+        if planes.len() > 3 { out[w * h * 2 + line * w + x] = planes[3][y * kept[0] + near].to_u8() }
+    }
+}
+
+// ---------------------------------------------------------------- whole pictures
+
+/// A checked frame on its way to straight RGBA8, or to `Ayuv64` in 10 bits.
+priv struct VmxShow {
+    frame: VmxFrame
+    setup: VmxSetup
+    strides: [u64; 2]
+    width: u64
+    alpha: bool
+    multiplied: bool
+    /// Red of Cr, green of Cb and of Cr, blue of Cb.
+    colour: (i32, i32, i32, i32)
+}
+
+/// Lines in a band: a slice, or a slice of each field.
+priv fn vmx_show_lines(v: VmxShow) -> u64 { if v.frame.interlaced { VMX_LINES * 2 } else { VMX_LINES } }
+
+/// None for a preview, which `omt_decode_vmx` handles, and for what it refuses.
+priv fn vmx_show(v: OmtVideoFrame, deep: bool) -> Option<VmxShow> {
+    let w = v.width.to_u64()
+    let h = v.height.to_u64()
+    if v.codec != .Vmx1 || w < 16 || h < 16 || w > 7_680 || h > 4_320 || w % 2 != 0 || w * h > OMT_VMX_MAX_PIXELS { return .None }
+    let .Some(frame) = vmx_open(v.data.view_of(), h) else { return .None }
+    if frame.ac.is_empty() || v.flags.contains(OmtVideoFlags.preview()) { return .None }
+    let alpha = v.flags.contains(OmtVideoFlags.alpha())
+    let strides: [u64; 2] = [(w + 7) / 8 * 8, (w / 2 + 7) / 8 * 8]
+    if !vmx_dc_whole(frame, strides, alpha) { return .None }
+    let setup = vmx_setup(frame.quality, frame.dc_shift, deep)
+    .Some(VmxShow {
+        frame: move frame, setup: move setup, strides, width: w, alpha,
+        multiplied: v.flags.contains(OmtVideoFlags.pre_multiplied()), colour: omt_colour(omt_sd(v)),
+    })
+}
+
+/// Decodes the bands from `first` on until `out` is full. False when damaged.
+priv fn vmx_bands(d: [u8], v: VmxShow, first: u64, mut out: [u8]) -> bool {
+    let planes = vmx_planes(v.strides, VMX_LINES, v.alpha)
+    let line_bytes = v.width * (if v.setup.deep { 8u64 } else { 4u64 })
+    let slices = v.frame.dc.len()
+    let fields: u64 = if v.frame.interlaced { 2 } else { 1 }
+    let top: u64 = 0
+    let band = first
+    while top * line_bytes < out.len() {
+        for field in 0..fields {
+            if !vmx_slice(d, v.frame, v.setup, v.strides, band + field * (slices / 2), false, mut planes) { return false }
+            for y in 0..VMX_LINES {
+                let to = (top + y * fields + field) * line_bytes
+                if to >= out.len() { continue }
+                if v.setup.deep { vmx_codes_line(planes, y * v.strides[0], y * v.strides[1], v.width, mut out, to) }
+                else { vmx_rgba_line(planes, y * v.strides[0], y * v.strides[1], v.width, v.colour, mut out, to) }
+            }
+        }
+        top += vmx_show_lines(v)
+        band += 1
+    }
+    if v.multiplied && !v.setup.deep { omt_straighten(mut out) }
+    true
+}
+
+/// The same numbers as `omt_put_pixel`, eight pixels at once.
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn omt_rgba8(y: simd<i32, 8>, cb: simd<i32, 8>, cr: simd<i32, 8>, key: simd<i32, 8>, k: (i32, i32, i32, i32)) -> simd<i32, 8> {
+    let zero = std.simd.i32x8.splat(0)
+    let full = std.simd.i32x8.splat(255)
+    let down = std.simd.i32x8.splat(16)
+    // 16 * 76309, less a half for rounding.
+    let luma = y * std.simd.i32x8.splat(76_309) - std.simd.i32x8.splat(1_188_176)
+    let red = (luma + cr * std.simd.i32x8.splat(k.0)) >> down
+    let green = (luma - cb * std.simd.i32x8.splat(k.1) - cr * std.simd.i32x8.splat(k.2)) >> down
+    let blue = (luma + cb * std.simd.i32x8.splat(k.3)) >> down
+    std.simd.i32x8.max(std.simd.i32x8.min(red, full), zero)
+        | (std.simd.i32x8.max(std.simd.i32x8.min(green, full), zero) << std.simd.i32x8.splat(8))
+        | (std.simd.i32x8.max(std.simd.i32x8.min(blue, full), zero) << down)
+        | (key << std.simd.i32x8.splat(24))
+}
+
+/// One line. `from` and `half` are where it starts in the planes, whose lines
+/// are padded to eight samples.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn vmx_rgba_line(planes: Vec<Vec<i32>>, from: u64, half: u64, w: u64, k: (i32, i32, i32, i32), mut out: [u8], to: u64) {
+    let middle = std.simd.i32x8.splat(128)
+    let x: u64 = 0
+    while x < w {
+        let c = half + x / 2
+        let b0 = planes[1][c]
+        let b1 = planes[1][c + 1]
+        let b2 = planes[1][c + 2]
+        let b3 = planes[1][c + 3]
+        let r0 = planes[2][c]
+        let r1 = planes[2][c + 1]
+        let r2 = planes[2][c + 2]
+        let r3 = planes[2][c + 3]
+        let px = omt_rgba8(
+            std.simd.i32x8.load_slice(planes[0], from + x),
+            std.simd.i32x8.from_array([b0, b0, b1, b1, b2, b2, b3, b3]) - middle,
+            std.simd.i32x8.from_array([r0, r0, r1, r1, r2, r2, r3, r3]) - middle,
+            if planes.len() > 3 { std.simd.i32x8.load_slice(planes[3], from + x) } else { std.simd.i32x8.splat(255) }, k)
+        if x + 8 <= w { std.simd.i32x8.store(px, mut out, to + x * 4) }
+        else {
+            let last = std.simd.i32x8.to_array(px)
+            for i in 0..w - x { std.bytes.store_u32_le_slice(mut out, to + (x + i) * 4, last[i].cast_unsigned()) }
+        }
+        x += 8
+    }
+}
+
+/// One line of 16-bit alpha, Y, Cb and Cr. The lowest six bits are zero, but
+/// alpha that is full stays full.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn vmx_codes_line(planes: Vec<Vec<i32>>, from: u64, half: u64, w: u64, mut out: [u8], to: u64) {
+    for x in 0..w {
+        let c = half + x / 2
+        let a: u64 = if planes.len() > 3 { omt_full_key(planes[3][from + x].to_u64()) } else { 65_535 }
+        let word = a | (planes[0][from + x].to_u64() << 22) | (planes[1][c].to_u64() << 38) | (planes[2][c].to_u64() << 54)
+        std.bytes.store_u64_le_slice(mut out, to + x * 8, word)
+    }
+}
+
+/// Ten bits of alpha as sixteen, so that all ones stay all ones.
+@inline @budget(max_heap_allocs: 0)
+priv fn omt_full_key(ten: u64) -> u64 { (ten << 6) | (ten >> 4) }
+
+/// Bands one worker takes at a time.
+priv const VMX_BANDS: u64 = 2
+
+/// The whole picture of a VMX1 frame, on this thread: straight RGBA8, or
+/// `Ayuv64` codes when `deep`.
+priv fn omt_vmx_whole(v: OmtVideoFrame, deep: bool) -> Option<Vec<u8>> {
+    let .Some(show) = vmx_show(v, deep) else { return .None }
+    let out = Vec.filled(show.width * v.height.to_u64() * (if deep { 8u64 } else { 4u64 }), 0u8)
+    if vmx_bands(v.data.view_of(), show, 0, mut out) { .Some(move out) } else { .None }
+}
+
+/// The same bytes, made by as many workers as there are.
+priv fn omt_vmx_whole_wide(v: OmtVideoFrame, deep: bool) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    let .Some(show) = vmx_show(v, deep) else { return .None }
+    let d = v.data.view_of()
+    let line_bytes = show.width * (if deep { 8u64 } else { 4u64 })
+    let out = Vec.filled(line_bytes * v.height.to_u64(), 0u8)
+    let damaged = std.sync.Atomic.new<bool>(false)
+    std.tasks.par_for_chunks_mut<u8>(mut out, vmx_show_lines(show) * VMX_BANDS * line_bytes) { n, mut part =>
+        if !vmx_bands(d, show, n * VMX_BANDS, mut part) { damaged.store(true, std.sync.Ordering.Release) }
+    }
+    if damaged.load(std.sync.Ordering.Acquire) { .None } else { .Some(move out) }
+}

@@ -1,0 +1,78 @@
+namespace freemixd_main
+
+// MIDI on Linux, over the kernel's raw MIDI devices in freemix.raw_midi.
+// Chosen over the ALSA sequencer: reading and writing bytes is all it takes,
+// while the sequencer's structures do not fit the buffer `std` gives an
+// ioctl. The cost is that a device belongs to one program at a time, and that
+// only the first of several ports behind one device can be used.
+
+priv struct RawMidiHere { on: bool = false, ports: freemix.raw_midi.RawPorts }
+
+priv fn raw_midi_here(place: freemix.raw_midi.RawPlace) -> std.sync.Mutex<RawMidiHere> {
+    std.sync.Mutex.new(RawMidiHere { ports: freemix.raw_midi.RawPorts.new(place) })
+}
+
+/// CoreMIDI below on a Mac, and the kernel's devices elsewhere. `place` is
+/// another folder only in tests.
+pub layer MidiWhen(mac: bool, place: freemix.raw_midi.RawPlace): MidiSystem needs { MidiSystem, std.os.Libc, std.sys.Fs } {
+    let state: std.sync.Mutex<RawMidiHere> = raw_midi_here(place)
+    fn open() -> bool {
+        if mac { return MidiSystem.open() }
+        // Without a device there is nothing to see yet, which is no error.
+        if !(std.os.target() is .Linux) { return false }
+        state.with { mut s =>
+            if s.on { return false }
+            s.on = true
+            true
+        }
+    }
+    fn pump() { if mac { MidiSystem.pump() } }
+    fn endpoints() -> Vec<MidiEndpoint> {
+        if mac { return MidiSystem.endpoints() }
+        state.with { mut s =>
+            let out: Vec<MidiEndpoint> = []
+            if s.on {
+                for row in s.ports.scan() {
+                    if out.len() < MIDI_MAX_ENDPOINTS { out.push(MidiEndpoint { id: row.id, name: row.name.clone(), input: row.input }) }
+                }
+            }
+            out
+        }
+    }
+    fn connect(source: u32, tag: u64) -> bool {
+        if mac { return MidiSystem.connect(source, tag) }
+        state.with { mut s => if s.on { s.ports.connect(source, tag) } else { false } }
+    }
+    fn disconnect(source: u32) {
+        if mac { MidiSystem.disconnect(source); return }
+        state.with { mut s => if s.on { s.ports.end_input(source) } }
+    }
+    fn take() -> Vec<MidiEvent> {
+        if mac { return MidiSystem.take() }
+        state.with { mut s =>
+            let out: Vec<MidiEvent> = []
+            if s.on {
+                for event in s.ports.take() {
+                    out.push(match event {
+                        .Short { tag, count, first, second, third } => MidiEvent.Short { tag, count, first, second, third }
+                        .Changed { id } => MidiEvent.Changed { object: id }
+                    })
+                }
+            }
+            out
+        }
+    }
+    /// Raw devices start over one by one after a gap, so here it is never the queue of all.
+    fn lost() -> u64 { if mac { MidiSystem.lost() } else { 0 } }
+    fn send(destination: u32, bytes: [u8]) -> bool {
+        if mac { return MidiSystem.send(destination, bytes) }
+        state.with { mut s => if s.on { s.ports.send(destination, bytes) } else { false } }
+    }
+    fn close() {
+        if mac { MidiSystem.close(); return }
+        state.with { mut s =>
+            if s.on { s.ports.close() }
+            s.on = false
+        }
+    }
+}

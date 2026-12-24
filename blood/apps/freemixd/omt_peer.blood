@@ -16,7 +16,7 @@ pub struct OmtInputHealth {
     pub sounds: u64 = 0
     pub dropped: u64 = 0
     pub corrupt: u64 = 0
-    /// Pictures in a format this build cannot decode, such as VMX.
+    /// Pictures that could not be decoded: damaged, or too large.
     pub unsupported: u64 = 0
 }
 
@@ -44,10 +44,18 @@ pub service OmtPeers {
     fn revoke(input: u64)
     /// Whether any receiver wants pictures, then sound.
     fn wanted(output: u64) -> (bool, bool)
-    /// Straight RGBA8. False when the picture cannot be sent, for example over 16 MiB.
+    /// Closes one output for the rest of the launch, with its announcement to
+    /// the discovery server.
+    fn retire(output: u64)
+    /// Drops whatever waits for this output's receivers, and with `cut` the
+    /// receivers too. The listener stays.
+    fn renew(output: u64, cut: bool)
+    /// Straight RGBA8, or `Rgba32F` for a 16-bit output. False when the picture cannot be sent, for example over 16 MiB.
     fn show(output: u64, picture: freemix.types.RawVideo) -> bool
     /// Interleaved stereo at 48 kHz.
     fn play(output: u64, samples: [f32], pts_ns: i64) -> bool
+    /// The same with any number of channels.
+    fn play_as(output: u64, samples: [f32], channels: u64, pts_ns: i64) -> bool
     fn input_health(input: u64) -> OmtInputHealth
     fn output_health(output: u64) -> OmtOutputHealth
     fn close()
@@ -62,8 +70,11 @@ pub layer OmtPeers.Off: OmtPeers {
     fn tally(_input: u64, _preview: bool, _program: bool) {}
     fn revoke(_input: u64) {}
     fn wanted(_output: u64) -> (bool, bool) { (false, false) }
+    fn retire(_output: u64) {}
+    fn renew(_output: u64, _cut: bool) {}
     fn show(_output: u64, _picture: freemix.types.RawVideo) -> bool { false }
     fn play(_output: u64, _samples: [f32], _pts_ns: i64) -> bool { false }
+    fn play_as(_output: u64, _samples: [f32], _channels: u64, _pts_ns: i64) -> bool { false }
     fn input_health(_input: u64) -> OmtInputHealth { OmtInputHealth {} }
     fn output_health(_output: u64) -> OmtOutputHealth { OmtOutputHealth {} }
     fn close() {}
@@ -177,6 +188,19 @@ priv struct OmtSend {
     mode: OmtOutputMode
     fault: Option<str> = .None
     advert: Option<u64> = .None
+    /// The generation of the published input.
+    owner: u64 = 0
+    /// Its input is gone. The rest of the row only serves the status.
+    retired: bool = false
+    /// The guest's connection and the terms of their return picture and sound.
+    term: OmtTerm = OmtTerm {}
+    /// Has no picture to show now.
+    dark: bool = false
+    /// Already has this frame's picture.
+    done: bool = false
+    /// The published input's dry block of this tick.
+    sound: Vec<f32> = []
+    channels: u64 = 0
 }
 
 /// One launch's OMT inputs and outputs, kept beside the driver's media state.
@@ -201,8 +225,15 @@ pub fn prepare_omt(
         desk.feeds.push(OmtFeed { id, owner: show.inputs[i].generation })
     }
     for g in launch.outputs {
-        let route = picture_route(project, if g.output == 0 { .None } else { .Some(g.output) })?
-        desk.sends.push(OmtSend { output: g.output, route, mode: g.mode })
+        let route = omt_source_route(omt_source(g.output), project)?
+        let owner: u64 = 0
+        if omt_source(g.output) is .Input { id } {
+            let .Some(i) = show.input_index(freemix.types.InputId { value: id }) else {
+                fail input_error(freemix.types.InputId { value: id }, "unknown OMT source")
+            }
+            owner = show.inputs[i].generation
+        }
+        desk.sends.push(OmtSend { output: g.output, route, mode: g.mode, owner })
     }
     OmtPeers.start(launch) catch {
         OmtStartError.Settings => fail MediaError { message: "OMT settings were refused" },
@@ -312,11 +343,23 @@ priv fn omt_begin_send(mut desk: OmtDesk, live: MediaState, show: freemix.engine
     let turn = OmtTurn {}
     if desk.sends.is_empty() { return move turn }
     turn.pts_ns = (desk.samples / 48_000 * 1_000_000_000 + desk.samples % 48_000 * 1_000_000_000 / 48_000).to_i64()
+    omt_retire_sources(mut desk, show)
+    // The mixer's block sets the pace of every output, whatever each sends.
     let advance: u64 = 0
+    if live.meters.error.is_none() && live.audio is .Some(mixer) { advance = mixer.master().len() / 2 }
     for send in mut desk.sends {
         send.fault = .None
-        advance = std.num.max<u64>(advance, omt_send_sound(mut send, live, turn.pts_ns))
-        if send.mode != .Audio && OmtPeers.wanted(send.output).0 && !turn.routes.contains(send.route) { turn.routes.push(send.route) }
+        send.done = false
+        if send.retired {
+            send.fault = .Some("source_closed")
+            continue
+        }
+        let source = omt_source(send.output)
+        if source is .Guest { id } { omt_follow_guest(mut send, omt_guest_view(live, id)) }
+        if source is .Program || source is .Output { .. } { let _ = omt_send_sound(mut send, live, turn.pts_ns) }
+        else if advance > 0 { omt_source_sound(mut send, live, advance, turn.pts_ns) }
+        else { send.fault = .Some("no_audio_mix") }
+        if omt_takes(send, send.route) && !turn.routes.contains(send.route) { turn.routes.push(send.route) }
     }
     let rate = show.frame_rate
     // Without a mixer the pictures still need a moving clock.
@@ -335,7 +378,7 @@ priv fn omt_send_route(
             let own = frame.pts_ns
             frame.pts_ns = pts_ns
             for send in mut desk.sends {
-                if send.route != route || send.mode == .Audio || !OmtPeers.wanted(send.output).0 { continue }
+                if !omt_takes(send, route) { continue }
                 if !OmtPeers.show(send.output, frame) { send.fault = .Some("picture_refused") }
             }
             frame.pts_ns = own
@@ -343,7 +386,7 @@ priv fn omt_send_route(
         },
         .Err(error) => {
             for send in mut desk.sends {
-                if send.route != route || send.mode == .Audio || !OmtPeers.wanted(send.output).0 { continue }
+                if !omt_takes(send, route) { continue }
                 send.fault = .Some("waiting_for_source")
             }
             .Err(move error)
@@ -356,6 +399,7 @@ priv fn omt_send_route(
 pub fn omt_send_tick(mut desk: OmtDesk, mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project)
     needs { OmtPeers, PictureRenderer } {
     let turn = omt_begin_send(mut desk, live, show)
+    omt_send_deep(mut desk, mut live, show, project, mut turn)
     for route in turn.routes {
         let drawn = try render_route(mut live, show, project, route)
         let _ = omt_send_route(mut desk, route, move drawn, turn.pts_ns)
@@ -386,6 +430,11 @@ pub fn omt_advertise(mut desk: OmtDesk, launch: OmtLaunch) needs { OmtPeers, fre
 pub fn omt_follow_adverts(mut desk: OmtDesk) needs { freemix.discovery.Responder } {
     for send in mut desk.sends {
         let .Some(id) = send.advert else { continue }
+        if send.retired {
+            let _ = try freemix.discovery.Responder.withdraw(id)
+            send.advert = .None
+            continue
+        }
         let state = try freemix.discovery.Responder.poll_once(id)
         if state.is_err() || state is .Ok(.Failed { .. }) {
             let _ = try freemix.discovery.Responder.withdraw(id)
@@ -415,8 +464,10 @@ pub struct OmtInputReport {
 
 @derive(Eq, Show, std.Json)
 pub struct OmtOutputReport {
-    /// Zero is the main Program.
+    /// Zero is the main Program. For other sources see `source`.
     pub output: u64
+    /// As on the command line: program, 4, input-3, guest-2, master, bus-A.
+    pub source: str
     pub receivers: u64
     pub refused: u64
     pub sent: u64
@@ -448,7 +499,7 @@ pub fn describe_omt(desk: OmtDesk) -> Option<OmtReport> needs { OmtPeers } {
     for send in desk.sends {
         let h = OmtPeers.output_health(send.output)
         report.outputs.push(OmtOutputReport {
-            output: send.output, receivers: h.receivers, refused: h.refused, sent: h.sent, dropped: h.dropped,
+            output: send.output & 0xffff_ffff, source: omt_source(send.output).word(), receivers: h.receivers, refused: h.refused, sent: h.sent, dropped: h.dropped,
             preview: h.preview, program: h.program, advertised: send.advert.is_some(),
             fault: if send.fault.is_some() { send.fault.clone() } else { h.fault.clone() },
         })

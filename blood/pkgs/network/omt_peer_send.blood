@@ -76,6 +76,8 @@ pub struct OmtOutlet {
     priv listener: Option<u64> = .None
     priv state: OmtSenderState
     priv lanes: Vec<OmtLane> = []
+    /// Lanes the hub has room for.
+    priv room: u64 = OMT_OUTLET_MAX_PEERS
     priv packets: Vec<OmtPacket> = []
     priv next_packet: u64 = 1
     priv texts: Vec<str> = []
@@ -224,7 +226,7 @@ priv fn omt_lane_drop(mut o: OmtOutlet, at: u64) needs { OmtLink } {
 }
 
 priv fn omt_admitted(o: OmtOutlet, peer: Option<std.sys.IpAddr>) -> bool {
-    if o.lanes.len() >= o.config.max_peers { return false }
+    if o.lanes.len() >= o.config.max_peers || o.lanes.len() >= o.room { return false }
     if o.config.allow.is_empty() { return true }
     let .Some(ip) = peer else { return false }
     o.config.allow.contains(ip)
@@ -349,6 +351,21 @@ pub fn OmtOutlet.status(o: OmtOutlet) -> OmtOutletStatus {
     s.preview = o.state.preview_requested()
     for p in o.packets { s.held_bytes += p.bytes.len() }
     s
+}
+
+/// Nothing queued before this call reaches a receiver after it, but the rest
+/// of a frame already on the wire: without `cut` that one is finished, since
+/// half a frame would break the stream. `cut` closes every connection instead.
+/// Receivers may dial again at once, as the listener stays.
+pub fn OmtOutlet.renew(mut o: OmtOutlet, cut: bool) needs { OmtLink } {
+    if cut {
+        while !o.lanes.is_empty() { omt_lane_drop(mut o, 0) }
+    } else {
+        for lane in mut o.lanes {
+            for kind in [OmtFrameKind.Video, OmtFrameKind.Audio] { while omt_lane_skip(mut lane, kind) { o.counts.dropped += 1 } }
+        }
+    }
+    omt_release(mut o)
 }
 
 pub fn OmtOutlet.close(mut o: OmtOutlet) needs { OmtLink } {

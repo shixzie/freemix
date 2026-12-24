@@ -1,0 +1,24 @@
+namespace freemix.engine
+
+priv fn eck_title(first: freemix.titles.Color) -> freemix.titles.TitleAnimation {
+    sa_motion(400, [freemix.titles.AnimationTrack.new(freemix.titles.ElementId.new(1), .FillColor,
+        [freemix.titles.Keyframe.colored(0, first, .Hold), freemix.titles.Keyframe.colored(400, freemix.titles.Color.new(1, 2, 3, 4), .BackOut)])])
+}
+
+test "color keys: a title's colors are saved, undone, redone and restored exactly" {
+    let show = sa_show()
+    let own = eck_title(freemix.titles.COLOR_RED)
+    let out = ok(show, sa_put(.Some(own.clone()))).show
+    assert out.title_animation(input6()) == .Some(own.clone()) && out.titles[0].runtime.scene.animation == own
+    let saved = sa_saved(out, 4)
+    assert std.json.encode(saved).contains("\"color\":\"#01020304\"") && std.json.decode<freemix.model.TitleInput>(std.json.encode(saved))? == saved
+    let .Some(mounted) = sa_mount(input6(), saved) else { assert false; return }
+    assert mounted.runtime.scene.animation == own
+    let next = ok(out, sa_put(.Some(eck_title(freemix.titles.COLOR_BLUE)))).show
+    let undone = sa_undo(next).show
+    assert undone.title_animation(input6()) == .Some(own.clone())
+    assert sa_redo(undone).show.title_animation(input6()) == .Some(eck_title(freemix.titles.COLOR_BLUE))
+    let mixed = eck_title(freemix.titles.COLOR_RED)
+    mixed.tracks[0].property = .OffsetX
+    assert (try save_title_animation(mixed)).is_err()
+}

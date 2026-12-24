@@ -1,0 +1,217 @@
+namespace freemix.live_source
+
+// Every server here is real: FFmpeg, OpenSSL or the few lines of HTTP and RTSP in `url_tests.blood`.
+
+/// Reads until `ticks` were delivered or `ms` have passed, with `serve` called in between.
+priv struct Got { ticks: u64 = 0, images: u64 = 0, loud: u64 = 0, state: SourceState = .Buffering }
+
+priv fn collect(id: u64, ticks: u64, ms: u64) -> Got needs { Sources, std.sys.Clock } fails { SourceError } {
+    let out = Got {}
+    let until = std.sys.Clock.now() + ms * NS_PER_MS
+    while out.ticks < ticks && std.sys.Clock.now() < until {
+        Sources.poll(5)
+        let b = Sources.read(id, 1920)?
+        out.state = b.state
+        if b.state is .Failed { .. } { break }
+        if b.state != .Playing { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        out.ticks += 1
+        if b.image.is_some() { out.images += 1 }
+        if b.audio is .Some(xs) { if (xs.any { x => x > 0.05 }) { out.loud += 1 } }
+    }
+    out
+}
+
+/// True, or false when a tool is missing and the machine does not have to have it.
+priv fn make_stream(path: str, seconds: u64) -> bool needs { freemix.process.Processes, std.sys.Env, std.test.Asserts } fails { freemix.process.ProcError } {
+    let made = run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25:duration=${seconds}",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=${seconds}", "-c:v", "mpeg2video", "-g", "5", "-c:a", "mp2", path.clone()])?
+    assert made || std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
+    made
+}
+
+priv fn background(program: str, args: Vec<str>, dir: str) -> u64 needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    freemix.process.Processes.start(freemix.process.ProcSpec { program: program.clone(), args: args.clone(), cwd: .Some(dir.clone()) })?
+}
+
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.local_port(fd)?
+}
+
+test "url transports: a playlist of three qualities downloads only the first" {
+    provide { Host, std.sys.Net.Live } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmhls")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let whole = std.path.join(root, "whole.ts")
+        if !make_stream(whole, 12)? { return }
+        let master = "#EXTM3U\n".clone()
+        for q in ["one", "two", "three"] {
+            assert run("ffmpeg", ["-nostdin", "-v", "error", "-i", whole.clone(), "-c", "copy", "-f", "hls", "-hls_time", "1",
+                "-hls_playlist_type", "vod", "-hls_segment_filename", std.path.join(root, "${q}-%d.ts"), std.path.join(root, "${q}.m3u8")])?
+            master.push("#EXT-X-STREAM-INF:BANDWIDTH=${if q == "two" { "900000" } else { "500000" }},RESOLUTION=160x90\n${q}.m3u8\n")
+        }
+        std.sys.Fs.write(std.path.join(root, "all.m3u8"), std.bytes.of_str(master))?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        std.sys.Net.set_nonblocking(listener, true)?
+        // Paused reading would let the buffers fill, so everything is read to the end.
+        let id = Sources.open(SourceSpec { input: .Url("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/x/all.m3u8"),
+            video: .Some(SMALL), audio: true, retries: 0 })?
+        let asked: Vec<str> = []
+        let ticks: u64 = 0
+        let until = std.sys.Clock.now() + 60_000 * NS_PER_MS
+        while std.sys.Clock.now() < until {
+            if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) {
+                defer { std.sys.Net.close_quiet(move fd) }
+                std.sys.Net.set_nonblocking(fd, false)?
+                asked.push(url_serve_file(fd, root)?)
+            }
+            Sources.poll(2)
+            let b = Sources.read(id, 1920)?
+            if b.state == .Playing { ticks += 1 }
+            // The end of the stream is a lost connection.
+            if b.state is .Failed { error } { assert error == .Disconnected; break }
+        }
+        let media: Vec<u64> = [0, 0, 0]
+        for path in asked {
+            if !path.ends_with(".ts") { continue }
+            if path.contains("one-") { media[0] += 1 } else if path.contains("two-") { media[1] += 1 } else { media[2] += 1 }
+        }
+        // FFmpeg opens every quality to learn what is in it: its first segment, and the next one ahead.
+        assert "${media} ${ticks > 0}" == "[12, 2, 2] true"
+        Sources.close(id)?
+    } } }
+}
+
+/// An authority and a certificate for 127.0.0.1 signed by it. False without OpenSSL.
+priv fn make_identity(root: str) -> bool needs { freemix.process.Processes, std.sys.Fs } fails { freemix.process.ProcError, std.sys.IoError } {
+    if !run("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", std.path.join(root, "ca.key"), "-out", std.path.join(root, "ca.pem"), "-days", "2", "-subj", "/CN=fm-test"])? { return false }
+    std.sys.Fs.write(std.path.join(root, "ext"), b"subjectAltName=IP:127.0.0.1\n")?
+    run("openssl", ["req", "-newkey", "rsa:2048", "-nodes", "-keyout", std.path.join(root, "s.key"), "-out", std.path.join(root, "s.csr"), "-subj", "/CN=127.0.0.1"])? &&
+        run("openssl", ["x509", "-req", "-in", std.path.join(root, "s.csr"), "-CA", std.path.join(root, "ca.pem"), "-CAkey", std.path.join(root, "ca.key"), "-CAcreateserial", "-days", "2",
+            "-extfile", std.path.join(root, "ext"), "-out", std.path.join(root, "s.pem")])?
+}
+
+test "url transports: an HTTPS stream plays from an authority we trust and from no other" {
+    provide { Host, std.sys.Net.Live } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmtls")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        if !make_stream(std.path.join(root, "whole.ts"), 3)? || !make_identity(root)? { return }
+        let port = free_port()?
+        let server = background("openssl", ["s_server", "-accept", "127.0.0.1:${port}", "-cert", "s.pem", "-key", "s.key", "-WWW", "-quiet"], root)?
+        std.sys.Clock.sleep(std.time.millis(300))
+        let spec = SourceSpec { input: .Url("https://127.0.0.1:${port}/whole.ts"), video: .Some(SMALL), audio: true, retries: 3 }
+        let stranger = Sources.open(spec)?
+        let refused = collect(stranger, 1, 20_000)?
+        // Trying again cannot help.
+        assert refused.state == .Failed { error: .Untrusted } && refused.ticks == 0 && Sources.status(stranger)?.reconnects == 0
+        spec.access = .Some(Access { ca_file: .Some(std.path.join(root, "ca.pem")) })
+        let known = Sources.open(spec)?
+        let got = collect(known, 10, 20_000)?
+        assert got.ticks == 10 && got.images == 10 && got.loud > 5 && !Sources.status(known)?.tls_unchecked
+        Sources.close(known)?
+        freemix.process.Processes.abort(server)?
+    } } }
+}
+
+test "url transports: SRT plays as caller and as listener with a passphrase, and refuses a wrong one" {
+    provide { Host, std.sys.Net.Live } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmsrt")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        if !make_stream(std.path.join(root, "whole.ts"), 20)? { return }
+        for ours in ["caller", "listener", "wrong"] {
+            let port = free_port()?
+            let theirs = if ours == "listener" { "caller" } else { "listener" }
+            let spec = SourceSpec { input: .Url("srt://127.0.0.1:${port}"), video: .Some(SMALL), audio: true, srt_listener: ours == "listener",
+                access: .Some(Access { passphrase: .Some(if ours == "wrong" { "not-the-secret" } else { "a'long-secret" }) }), retries: 50 }
+            let id = Sources.open(spec)?
+            if ours == "listener" { for _ in 0..100 { Sources.poll(5) } }
+            let sender = background("ffmpeg", ["-nostdin", "-v", "error", "-re", "-i", "whole.ts", "-c", "copy", "-f", "mpegts",
+                "srt://127.0.0.1:${port}?mode=${theirs}&passphrase=a%27long-secret&transtype=live"], root)?
+            let got = collect(id, 25, if ours == "wrong" { 4_000 } else { 30_000 })?
+            if ours == "wrong" { assert got.ticks == 0 && Sources.status(id)?.last_error.is_some() }
+            else { assert got.ticks == 25 && got.images == 25 && got.loud > 15 }
+            Sources.close(id)?
+            freemix.process.Processes.abort(sender)?
+        }
+    } } }
+}
+
+/// The command line and environment of every process this user may look at. Empty where there is no /proc.
+priv fn every_process() -> str needs { std.sys.Fs } {
+    let out = "".clone()
+    let found: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("/proc")
+    for e in found ?? [] {
+        if (std.num.parse_u64(e.name) ?? 0) == 0 { continue }
+        for part in ["cmdline", "environ"] {
+            let bytes: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow("/proc/${e.name}/${part}", 1_048_576)
+            if bytes is .Some(b) { out.push("${std.text.replace(std.text.from_utf8_lossy(b.view_of()), "\u{0}", " ")}\n") }
+        }
+    }
+    out
+}
+
+/// Answers one HTTP request only with the right `Authorization`. Returns what it said.
+priv fn serve_locked(fd: std.os.Fd, dir: str, want: str) -> bool needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let held = std.bytes.Bytes.new()
+    let .Some(head) = url_request(fd, mut held) else { return false }
+    if !head.contains("Authorization: ${want}") {
+        std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))?
+        return false
+    }
+    let body = std.sys.Fs.read(std.path.join(dir, "whole.ts"))?
+    std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"))?
+    // The reader may have seen enough.
+    let _ = try std.sys.Net.send(fd, body)
+    true
+}
+
+test "url secrets: HTTP basic and bearer logins open a real stream, and no process on the machine shows them" {
+    provide { Host, std.sys.Net.Live } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmauth")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        if !make_stream(std.path.join(root, "whole.ts"), 2)? { return }
+        let bearer = "PLANTED-b34r3r".clone()
+        let cases: Vec<(Option<Access>, str)> = [
+            (.Some(Access { user: .Some("cam"), password: .Some("PLANTED p@ss") }), "Basic Y2FtOlBMQU5URUQgcEBzcw==")
+            (.Some(Access { bearer: .Some(bearer.clone()) }), "Bearer ${bearer}")
+            (.None, "Bearer ${bearer}")
+        ]
+        for (access, want) in cases {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer { std.sys.Net.close_quiet(move listener) }
+            std.sys.Net.set_nonblocking(listener, true)?
+            let id = Sources.open(SourceSpec { input: .Url("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/PLANTED/live"),
+                video: .Some(SMALL), audio: true, access: access.clone(), retries: 0 })?
+            let opened = false
+            let seen = false
+            let ticks: u64 = 0
+            let until = std.sys.Clock.now() + 60_000 * NS_PER_MS
+            while ticks < 5 && std.sys.Clock.now() < until {
+                if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) {
+                    defer { std.sys.Net.close_quiet(move fd) }
+                    // FFmpeg is up and waits for this answer.
+                    let table = every_process()
+                    if table.contains("pipe:0") { seen = true }
+                    assert !table.contains("PLANTED")
+                    std.sys.Net.set_nonblocking(fd, false)?
+                    if serve_locked(fd, root, want)? { opened = true }
+                }
+                Sources.poll(5)
+                let b = Sources.read(id, 1920)?
+                if b.state == .Playing { ticks += 1 }
+                if b.state is .Failed { .. } { break }
+            }
+            let status = Sources.status(id)?
+            assert !"${status}".contains("PLANTED")
+            if access is .Some(_) { assert "${ticks} ${opened} ${status.last_error} ${want}" == "5 true Option.None ${want}" } else { assert ticks == 0 && status.state == .Failed { error: .Denied } }
+            assert seen || !(std.os.target() is .Linux)
+            Sources.close(id)?
+        }
+    } } }
+}

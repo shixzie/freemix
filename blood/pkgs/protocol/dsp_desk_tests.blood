@@ -92,3 +92,34 @@ test "dsp desk: a read takes any saved value and only native audio roles" {
         assert dsp_desk_allowed(role, false) == (role is .Audio | .Operator | .Admin) && !dsp_desk_allowed(role, true)
     }
 }
+
+test "bus racks: a record without a bus keeps its bytes, and a bus is one more field" {
+    let strip = dsp_cmd(.Eq { enabled: true })
+    let text = std.json.encode(strip)
+    assert !text.contains("bus") && text.starts_with("{\"input\":")
+    assert std.json.encode(DspDeskQuery { input: strip.input }) == "{\"input\":${strip.input.value}}"
+    assert std.json.encode(DspDeskChange { input: strip.input }) == "{\"input\":${strip.input.value}}"
+    assert std.json.decode<DspDeskCommand>(text)? == strip
+    for number in 0..=DSP_DESK_AUX_BUSES {
+        let .Some(bus) = dsp_desk_bus(number) else { assert false; return }
+        assert bus.number() == number
+        let command = DspDeskCommand { input: WireInputId { value: 0 }, bus: .Some(bus), generation: 0, ..strip.clone() }
+        command.validate()?
+        assert std.json.decode<DspDeskCommand>(std.json.encode(command))? == command
+        let request: ClientMessage = .DspDeskRequest(DspDeskRequest { request_id: "q", query: DspDeskQuery { input: command.input, bus: .Some(bus) } })
+        assert decode_client_line(encode_client_line(request)?)? == request
+    }
+    assert dsp_desk_bus(8).is_none()
+}
+
+test "bus racks: a command names a strip or a bus, never both or none" {
+    let good = DspDeskCommand { input: WireInputId { value: 0 }, bus: .Some(.Master), generation: 0, ..dsp_cmd(.Eq { enabled: true }) }
+    assert (try good.validate()).is_ok()
+    for bad in [DspDeskCommand { bus: .None, ..good.clone() }, DspDeskCommand { input: WireInputId { value: 4 }, ..good.clone() },
+        DspDeskCommand { generation: 1, ..good.clone() }, DspDeskCommand { bus: .Some(.Aux { number: 0 }), ..good.clone() },
+        DspDeskCommand { bus: .Some(.Aux { number: 8 }), ..good.clone() }] {
+        assert (try bad.validate()).is_err()
+    }
+    assert (try DspDeskChange { input: WireInputId { value: 0 } }.validate()).is_err()
+    assert (try DspDeskRequest { request_id: "q", query: DspDeskQuery { input: WireInputId { value: 0 } } }.validate()).is_err()
+}

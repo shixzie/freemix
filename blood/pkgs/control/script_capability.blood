@@ -1,0 +1,64 @@
+namespace freemix.control
+
+// Script capabilities and roles (RC-011). Both the ceiling when a script is
+// saved and the rights of a run come from the ordinary permission of each
+// verb, so a script can never do what its author or starter could not.
+
+/// The permissions that using all of `capability` takes.
+pub fn script_capability_permissions(capability: freemix.script.Capability) -> freemix.auth.PermissionSet {
+    // Reading the show and letting time pass take no more than watching it.
+    let out = freemix.auth.PermissionSet.single(.ViewStatus)
+    for verb in freemix.script.Verb.all() {
+        if verb.capability() == capability { out = out.union(shortcut_verb_action(verb).required_permissions()) }
+    }
+    out
+}
+
+priv fn script_capability_allowed(caller: freemix.ingress.CallerContext, capability: freemix.script.Capability) -> bool
+    needs { freemix.auth.AuthGate } {
+    if authorize_action(caller, .ViewStatus).is_err() { return false }
+    for verb in freemix.script.Verb.all() {
+        if verb.capability() == capability && authorize_action(caller, shortcut_verb_action(verb)).is_err() { return false }
+    }
+    true
+}
+
+/// What a script may do at most when `caller` starts or resumes it.
+pub fn caller_script_capabilities(caller: freemix.ingress.CallerContext) -> freemix.script.CapabilitySet
+    needs { freemix.auth.AuthGate } {
+    let out: Vec<freemix.script.Capability> = []
+    for c in freemix.script.Capability.all() { if script_capability_allowed(caller, c) { out.push(c) } }
+    freemix.script.CapabilitySet.of(out)
+}
+
+/// Nobody may save a script that can do more than their own role, declared or
+/// not. Otherwise its author would act through whoever runs it later. Scripts
+/// already in a project load and run as before, but saving one again, even
+/// unchanged, is a save like any other.
+priv fn script_author_refusal(caller: freemix.ingress.CallerContext, source: str) -> Option<ControlRefusal>
+    needs { freemix.auth.AuthGate } {
+    // The engine refuses a source that does not parse and says where.
+    let .Ok(program) = freemix.script.parse(source) else { return .None }
+    let allowed = caller_script_capabilities(caller)
+    // The declaration covers every call, so its own words are the first to check.
+    if program.declaration is .Some(declared) {
+        for (capability, at) in declared.entries {
+            if !allowed.contains(capability) { return .Some(script_ceiling_refusal(at, "declare ${capability.word()}")) }
+        }
+    }
+    for (call, at) in program.calls() {
+        let needed = call.capability()
+        if !allowed.contains(needed) {
+            return .Some(script_ceiling_refusal(at, "save a script that calls ${call.word()}, which needs ${needed.word()}"))
+        }
+    }
+    .None
+}
+
+priv fn script_ceiling_refusal(at: freemix.script.Span, what: str) -> ControlRefusal {
+    ControlRefusal {
+        code: "forbidden", field: "source", issue: "capability_not_permitted",
+        message: "line ${at.line}:${at.column}: your role may not ${what}",
+        retryable: false, reason: .Some(.PermissionDenied),
+    }
+}

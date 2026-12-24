@@ -1,0 +1,186 @@
+namespace freemix.network
+
+priv fn rtcp_t_report() -> RtcpReport {
+    RtcpReport { ssrc: 5, fraction: 64, lost: -2, highest: 0x10002, jitter: 7, last_sr: 0xb7052000, since_sr: 0x54000 }
+}
+
+priv fn rtcp_t_all() -> Vec<RtcpPacket> {
+    [
+        .SenderReport { ssrc: 1, ntp: 0xb44db705_20000000, rtp_time: 9, packets: 10, octets: 11, reports: [rtcp_t_report()] },
+        .ReceiverReport { ssrc: 1, reports: [] },
+        .SourceDescription { sources: [RtcpSource { ssrc: 1, cname: "abc" }, RtcpSource { ssrc: 2, cname: "abcd" }] },
+        .Nack { sender: 1, media: 5, lost: [65_534, 65_535, 0, 14, 15] },
+        .PictureLoss { sender: 1, media: 5 },
+        .FullIntra { sender: 1, entries: [RtcpFir { ssrc: 5, command: 3 }] },
+        .Bye { sources: [1, 2] },
+    ]
+}
+
+test "rtp: RTCP compound of every kind round trips" {
+    let wire = rtcp_build(rtcp_t_all())?
+    assert rtcp_parse(wire.view_of(), false)? == rtcp_t_all()
+}
+
+test "rtp: RTCP wire layouts of RFC 3550, 4585 and 5104" {
+    assert rtcp_build([.ReceiverReport { ssrc: 1, reports: [rtcp_t_report()] }])?
+        == rtc_hex("81c90007 00000001 00000005 40fffffe 00010002 00000007 b7052000 00054000")
+    assert rtcp_build([.SourceDescription { sources: [RtcpSource { ssrc: 1, cname: "abc" }] }])?
+        == rtc_hex("81ca0003 00000001 01036162 63000000")
+    // 65534 leads; 65535, 0 and 14 are 1, 2 and 16 after it; 15 needs its own entry.
+    assert rtcp_build([.Nack { sender: 1, media: 5, lost: [65_534, 65_535, 0, 14, 15] }])?
+        == rtc_hex("81cd0004 00000001 00000005 fffe8003 000f0000")
+    assert rtcp_build([.PictureLoss { sender: 1, media: 5 }])? == rtc_hex("81ce0002 00000001 00000005")
+    assert rtcp_build([.FullIntra { sender: 1, entries: [RtcpFir { ssrc: 5, command: 3 }] }])?
+        == rtc_hex("84ce0004 00000001 00000000 00000005 03000000")
+}
+
+test "rtp: RFC 3550 6.4.1 round trip example is 6.125 seconds" {
+    let r = rtcp_t_report()
+    let .Some(rtt) = rtcp_round_trip(0xb7108000, r) else { assert false; return }
+    assert rtt == 0x00062000
+    r.last_sr = 0
+    assert rtcp_round_trip(0xb7108000, r) is .None
+    assert rtcp_middle_ntp(0xb44db705_20000000) == 0xb7052000
+}
+
+priv fn rtcp_t_error(text: str, reduced: bool) -> Option<RtcpError> {
+    try { let _ = rtcp_parse(rtc_hex(text).view_of(), reduced)?; Option.None } catch { e => Option.Some(e) }
+}
+
+test "rtp: RTCP compound rules" {
+    assert rtcp_t_error("81ce0002 00000001 00000005", false) == .Some(RtcpError.BadFirstPacket)
+    assert rtcp_t_error("81ce0002 00000001 00000005", true) is .None
+    assert rtcp_t_error("80c90001 00000001 80cb0000", false) is .None
+    // Padding is legal only in the last packet.
+    assert rtcp_t_error("a0c90002 00000001 00000004 80cb0000", false) == .Some(RtcpError.BadPadding)
+    assert rtcp_t_error("a0c90002 00000001 00000004", false) is .None
+    assert rtcp_t_error("a0c90002 00000001 00000003", false) == .Some(RtcpError.BadPadding)
+    assert rtcp_t_error("a0c90002 00000001 0000000c", false) == .Some(RtcpError.BadPadding)
+    assert rtcp_t_error("80c90002 00000001", false) == .Some(RtcpError.BadLength)
+    assert rtcp_t_error("81c90001 00000001", false) == .Some(RtcpError.BadLength)
+    assert rtcp_t_error("40c90001 00000001", false) == .Some(RtcpError.BadVersion)
+    assert rtcp_t_error("81ca0002 00000001 01ff6162", true) == .Some(RtcpError.BadLength)
+    assert rtcp_t_error("81ca0002 00000001 01026162", true) == .Some(RtcpError.BadLength)
+    // Transport-wide feedback is carried but not interpreted.
+    assert rtcp_parse(rtc_hex("8fcd0003 00000001 00000005 00000000").view_of(), true)? == [RtcpPacket.Other { kind: 205, count: 15 }]
+}
+
+test "rtp: RTCP truncations and random bytes never trap" (seed: u64, mut t: std.Tape) {
+    let wire = rtcp_build(rtcp_t_all())?
+    for n in 0..wire.len() { let _ = try { let _ = rtcp_parse(wire.view_of()[0..n], false)?; true } catch { _ => false } }
+    for _ in 0..24 {
+        let bad = wire.clone()
+        for _ in 0..3 { bad[t.uint_span(0, bad.len() - 1)] = t.uint_span(0, 255).to_u8() }
+        let _ = try { let _ = rtcp_parse(bad.view_of(), true)?; true } catch { _ => false }
+    }
+}
+
+priv fn rtp_t_seq(sequence: u16) -> RtpPacket {
+    RtpPacket { marker: false, payload_type: 96, sequence, timestamp: 0, ssrc: 5, csrc: [], extension: .None, payload: [] }
+}
+
+test "rtp: reception report counts loss, jitter and rollover" {
+    let r = RtpReception.new(5, 8000)
+    // 20 ms packets, one lost at the rollover, each on time.
+    for i in 0..10 {
+        if i == 6 { continue }
+        r.packet(1000 + 20 * i, ((65_530 + i) % 65_536).to_u16(), (160 * i).to_u32())
+    }
+    r.sender_report(1000, 0xb44db705_20000000)
+    let a = r.report(1500)
+    assert a.lost == 1 && a.fraction == 25 && a.highest == 65_539 && a.jitter == 0
+    assert a.last_sr == 0xb7052000 && a.since_sr == 32_768
+    // 10 ms late is 80 timestamp units; A.8 adds a sixteenth of the difference.
+    r.packet(1000 + 20 * 10 + 10, 4, 1600)
+    let b = r.report(1500)
+    assert b.lost == 1 && b.fraction == 0 && b.jitter == 5
+}
+
+test "rtp: jitter buffer reorders and asks for the gap" {
+    let b = RtpJitterBuffer.new(16, 100)?
+    assert b.push(0, rtp_t_seq(65_534)) == .Queued
+    assert b.push(1, rtp_t_seq(1)) == .Queued
+    assert b.nacks(1, 20, 64) == [65_535, 0]
+    assert b.nacks(10, 20, 64) == []
+    assert b.nacks(21, 20, 1) == [65_535]
+    assert b.push(22, rtp_t_seq(0)) == .Queued
+    assert b.push(22, rtp_t_seq(0)) == .Duplicate
+    assert b.pop(22) == .Packet { packet: rtp_t_seq(65_534) }
+    // 65535 is still missing; 0 waits 100 ms from its arrival.
+    assert b.pop(121) == .Wait
+    assert b.pop(122) == .Lost { count: 1 }
+    assert b.pop(122) == .Packet { packet: rtp_t_seq(0) }
+    assert b.pop(122) == .Packet { packet: rtp_t_seq(1) }
+    assert b.pop(122) == .Wait
+    assert b.push(123, rtp_t_seq(65_535)) == .Late
+    assert b.nacks(500, 20, 64) == []
+    assert b.stats() == RtpJitterStats { lost: 1, late: 1, duplicates: 1, reordered: 1, restarts: 0 }
+}
+
+test "rtp: jitter buffer stays bounded when the stream jumps" {
+    let b = RtpJitterBuffer.new(16, 100)?
+    let _ = b.push(0, rtp_t_seq(10))
+    assert b.push(0, rtp_t_seq(25)) == .Queued
+    assert b.push(0, rtp_t_seq(9_000)) == .Restarted
+    assert b.len() == 1 && b.nacks(0, 20, 64) == []
+    assert b.pop(0) == .Packet { packet: rtp_t_seq(9_000) }
+    // Before the first pop an earlier packet moves the start back.
+    let c = RtpJitterBuffer.new(16, 100)?
+    let _ = c.push(0, rtp_t_seq(12))
+    assert c.push(0, rtp_t_seq(10)) == .Queued
+    assert c.nacks(0, 20, 64) == [11]
+    assert c.pop(0) == .Packet { packet: rtp_t_seq(10) }
+    assert (try { let _ = RtpJitterBuffer.new(0, 1)?; false } catch { _ => true })
+}
+
+test "rtp: jitter buffer delivers any arrival order once and in order" (seed: u64, mut t: std.Tape) {
+    let b = RtpJitterBuffer.new(64, 50)?
+    let start = 65_500u64
+    let last: Option<u64> = .None
+    let got: u64 = 0
+    for step in 0..300 {
+        let n = start + step + t.uint_span(0, 12)
+        let _ = b.push(step, rtp_t_seq((n % 65_536).to_u16()))
+        assert b.len() <= 64 && b.missing.len() <= 64
+        while b.pop(step) is .Packet { packet } {
+            let full = if packet.sequence.to_u64() < 32_768 { 65_536 + packet.sequence.to_u64() } else { packet.sequence.to_u64() }
+            if last is .Some(l) { assert full > l }
+            last = .Some(full)
+            got += 1
+        }
+    }
+    assert got > 100
+}
+
+test "rtp: resending is byte exact and rate limited" {
+    let h = RtpSendHistory.new(2)?
+    h.store(1, [1])
+    h.store(2, [2])
+    h.store(3, [3])
+    assert h.answer(0, 10, [1, 2, 3]) == [[2u8], [3u8]]
+    assert h.answer(5, 10, [3]).len() == 0
+    assert h.answer(10, 10, [3]) == [[3u8]]
+    assert h.answer(20, 10, [3]) == [[3u8]]
+    assert h.answer(30, 10, [3]).len() == 0
+}
+
+test "rtp: keyframe requests are spaced and FIR repeats ignored" {
+    let g = RtpKeyframeGate.new(500)
+    assert g.pass(0) && !g.pass(499) && g.pass(500)
+    assert g.pass_command(1000, 7) && !g.pass_command(2000, 7)
+    assert !g.pass_command(1200, 8) && g.pass_command(1500, 8)
+}
+
+test "rtp: REMB carries a bitrate in 18 bits and an exponent" {
+    let wire = rtcp_build([.ReceiverReport { ssrc: 1, reports: [] }, .Bandwidth { sender: 1, bitrate_bps: 1_500_000, sources: [7, 8] }])?
+    // draft-alvestrand-rmcat-remb-03 2.2: 1500000 = 187500 << 3.
+    assert wire.view_of()[8..36].to_vec() == rtc_hex("8fce0006 00000001 00000000 52454d42 020edc6c 00000007 00000008")
+    assert rtcp_parse(wire.view_of(), false)?[1] == RtcpPacket.Bandwidth { sender: 1, bitrate_bps: 1_500_000, sources: [7, 8] }
+    // A count that does not match its length, and an exponent beyond reason.
+    let bad = wire.clone()
+    bad[24] = 3
+    assert (try { let _ = rtcp_parse(bad.view_of(), false)?; false } catch { e => e == RtcpError.BadLength })
+    let huge = wire.clone()
+    huge[25] = 0xff
+    assert rtcp_parse(huge.view_of(), false)?.len() == 2
+}

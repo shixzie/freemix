@@ -1,0 +1,14 @@
+/// `freemix-relay-probe`: the studio's end of a sealed capture relay as its own process, for evidence only.
+Package {
+    name: "freemix-relay-probe"
+    src: "."
+    entry: "freemix_relay_probe.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.io" }
+        Dep { name: "freemix.network" }
+        Dep { name: "image", source: .Blood, allow_ffi: true }
+        Dep { name: "freemix.capture_node", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

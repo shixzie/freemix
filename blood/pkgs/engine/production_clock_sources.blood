@@ -1,0 +1,173 @@
+namespace freemix.engine
+
+// The replay decks and recordings that production clocks follow (SW-013).
+// Only the host knows them. It reports them each frame, as it does the place
+// in a media list, and nothing here is saved or undone.
+
+@derive(Copy, Eq, Show)
+pub enum ReplayDeckPhase { Playing, Paused, Ended }
+
+/// One deck with a clip. A deck on its live angle has no row.
+@derive(Copy, Eq, Show)
+pub struct ReplayDeckTiming {
+    /// 1 is deck A, 2 is deck B.
+    pub deck: u8
+    pub phase: ReplayDeckPhase
+    /// From the clip's mark-in, in the clip's own time.
+    pub position_ms: u64
+    /// Until the clip ends at its present speed and direction.
+    pub remaining_ms: u64
+    /// With a length and a speed the clock counts on between two reports.
+    pub length_ms: u64 = 0
+    pub speed_permille: i64 = 0
+}
+
+/// How far a clock counts on by itself when the reports stop.
+priv const DECK_REPORT_SPAN_US: i64 = 500_000
+/// A report this near to the clock is met by running a quarter faster or
+/// slower. A larger difference is a jump of the deck.
+priv const DECK_DRIFT_US: i64 = 250_000
+
+/// A deck between two reports: where the clock stood at `frame`, and how far
+/// the report was from there. Only frames and reports decide the reading.
+@derive(Copy, Eq, Show)
+priv struct DeckRun { report: ReplayDeckTiming, speed: i64, frame: u64, place_us: i64, drift_us: i64 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum RecordingSource { Recorder(u8), Iso }
+
+/// `elapsed_ms` is only there while it records.
+@derive(Copy, Eq, Show)
+pub struct RecordingSample { pub source: RecordingSource, pub elapsed_ms: Option<u64> = .None }
+
+@derive(Copy, Eq, Show)
+priv struct RecordingTiming { source: RecordingSource, elapsed_ms: Option<u64>, running: bool }
+
+@derive(Eq, Show)
+pub struct ShowClockSources {
+    /// `None` without a recorded replay desk: then the show's own deck counts.
+    pub decks: Option<Vec<ReplayDeckTiming>> = .None
+    priv recordings: Vec<RecordingTiming> = []
+    priv runs: Vec<DeckRun> = []
+}
+
+/// Whether any clock needs the decks, which cost the host a report.
+pub fn production_clocks_need_decks(show: ShowState) -> bool {
+    show.clocks.any { row => row.saved is .Some(d) && d.kind is .ReplayDeck { .. } }
+}
+
+priv fn deck_us(ms: u64) -> i64 { std.num.min<u64>(ms, 1_000_000_000_000).to_i64() * 1000 }
+
+priv fn DeckRun.moving(run: DeckRun) -> bool {
+    run.speed != 0 && (run.report.phase == .Playing || (run.report.phase == .Ended && run.drift_us != 0))
+}
+
+/// The place in the clip at a show frame, in microseconds.
+priv fn DeckRun.place(run: DeckRun, frame: u64, rate: freemix.types.FrameRate) -> i64 {
+    if !run.moving() || rate.num == 0 { return run.place_us }
+    let frames = std.num.min<u64>(frame.saturating_sub(run.frame), 100_000)
+    let us = std.num.min<u64>(frames * rate.den * 1_000_000 / rate.num, DECK_REPORT_SPAN_US.to_u64()).to_i64()
+    let speed = std.num.max<i64>(-100_000, std.num.min<i64>(run.speed, 100_000))
+    let travel = us * speed / 1000
+    let most = std.i64.unsigned_abs(travel).to_i64() / 4
+    let at = run.place_us + travel + std.num.max(-most, std.num.min(run.drift_us, most))
+    // It never runs past the place where the deck has already stopped.
+    if run.report.phase == .Ended {
+        let end = deck_us(run.report.position_ms)
+        return if speed > 0 { std.num.min(at, end) } else { std.num.max(at, end) }
+    }
+    std.num.max<i64>(0, std.num.min(at, deck_us(run.report.length_ms)))
+}
+
+priv fn DeckRun.timing(run: DeckRun, frame: u64, rate: freemix.types.FrameRate) -> ReplayDeckTiming {
+    if !run.moving() { return run.report }
+    let at = run.place(frame, rate)
+    if run.report.phase == .Ended && at == deck_us(run.report.position_ms) { return run.report }
+    let left = if run.speed > 0 { deck_us(run.report.length_ms) - at } else { at }
+    let size = std.i64.unsigned_abs(run.speed)
+    let left_us = (std.num.max<i64>(left, 0).to_u64().saturating_mul(1000).saturating_add(size - 1)) / size
+    ReplayDeckTiming { deck: run.report.deck, phase: .Playing, position_ms: at.to_u64() / 1000,
+        remaining_ms: left_us.saturating_add(999) / 1000, length_ms: run.report.length_ms, speed_permille: run.report.speed_permille }
+}
+
+priv fn follow_deck(old: Option<DeckRun>, report: ReplayDeckTiming, frame: u64, rate: freemix.types.FrameRate) -> DeckRun {
+    let fresh = DeckRun { report, speed: report.speed_permille, frame, place_us: deck_us(report.position_ms) }
+    let .Some(run) = old else { return fresh }
+    if run.report == report { return run }
+    let same = run.report.length_ms == report.length_ms && run.moving() && run.report.phase == .Playing &&
+        (report.phase == .Ended || (report.phase == .Playing && report.speed_permille == run.speed))
+    if !same { return fresh }
+    let now = run.place(frame, rate)
+    let drift = fresh.place_us - now
+    if drift > DECK_DRIFT_US || drift < -DECK_DRIFT_US { return fresh }
+    // A deck that ended behind the clock has nothing left to run.
+    if report.phase == .Ended && (drift == 0 || (drift > 0) != (run.speed > 0)) { return fresh }
+    DeckRun { report, speed: run.speed, frame, place_us: now, drift_us: drift }
+}
+
+/// The decks as last reported. The host may repeat a report every frame.
+pub fn observe_replay_decks(mut show: ShowState, decks: Option<Vec<ReplayDeckTiming>>) {
+    let runs: Vec<DeckRun> = []
+    if decks is .Some(rows) {
+        for row in rows {
+            let old: Option<DeckRun> = .None
+            for run in show.clock_sources.runs { if run.report.deck == row.deck { old = .Some(run) } }
+            runs.push(follow_deck(old, row, show.current_frame, show.frame_rate))
+        }
+    }
+    show.clock_sources.runs = move runs
+    show.clock_sources.decks = decks.clone()
+}
+
+/// Every recording the host could make. One that stops keeps its length until
+/// the next one begins. One that is no longer listed is forgotten.
+pub fn observe_recordings(mut show: ShowState, samples: [RecordingSample]) {
+    let next: Vec<RecordingTiming> = []
+    for sample in samples {
+        let held: Option<u64> = .None
+        for old in show.clock_sources.recordings { if old.source == sample.source { held = old.elapsed_ms } }
+        next.push(if sample.elapsed_ms is .Some(ms) { RecordingTiming { source: sample.source, elapsed_ms: .Some(ms), running: true } }
+            else { RecordingTiming { source: sample.source, elapsed_ms: held, running: false } })
+    }
+    show.clock_sources.recordings = move next
+}
+
+priv fn clock_whole(ms: u64) -> i64 { std.num.min<u64>(ms, freemix.model.MAX_PRODUCTION_CLOCK_MS.to_u64()).to_i64() }
+
+priv fn recording_reading(show: ShowState, source: RecordingSource) -> (ProductionClockPhase, Option<i64>) {
+    for row in show.clock_sources.recordings {
+        if row.source != source { continue }
+        let .Some(ms) = row.elapsed_ms else { return (.Idle, .Some(0)) }
+        return (if row.running { .Running } else { .Stopped }, .Some(clock_whole(ms)))
+    }
+    (.Unavailable, .None)
+}
+
+/// The deck in the show itself, where no recorded replay is mounted.
+priv fn show_deck(replay: ShowReplay) -> Option<ReplayDeckTiming> {
+    if replay.mode == .LivePassthrough || replay.duration_ms == 0 { return .None }
+    let position = std.num.min(replay.position_ms, replay.duration_ms)
+    let speed = if replay.speed_permille == 0 { 1000i64 } else { replay.speed_permille }
+    let left = if speed > 0 { replay.duration_ms - position } else { position }
+    let phase: ReplayDeckPhase = if replay.playing { .Playing } else if left == 0 { .Ended } else { .Paused }
+    .Some(ReplayDeckTiming { deck: replay.active_channel, phase, position_ms: position,
+        remaining_ms: left.saturating_mul(1000) / std.i64.unsigned_abs(speed) })
+}
+
+priv fn deck_reading(show: ShowState, deck: Option<u8>, remaining: bool) -> (ProductionClockPhase, Option<i64>) {
+    let rows: Vec<ReplayDeckTiming> = []
+    if show.clock_sources.decks.is_some() {
+        for run in show.clock_sources.runs { rows.push(run.timing(show.current_frame, show.frame_rate)) }
+    }
+    else if show_deck(show.replay) is .Some(own) { rows.push(own) }
+    let found: Option<ReplayDeckTiming> = .None
+    for row in rows {
+        if deck is .Some(n) && n != row.deck { continue }
+        // Without a deck: the one that plays, else the first with a clip.
+        let better = match found { .None => true, .Some(old) => old.phase != .Playing && row.phase == .Playing }
+        if better { found = .Some(row) }
+    }
+    let .Some(row) = found else { return (.Unavailable, .None) }
+    let phase: ProductionClockPhase = match row.phase { .Playing => .Running, .Paused => .Paused, .Ended => .Expired }
+    (phase, .Some(clock_whole(if remaining { row.remaining_ms } else { row.position_ms })))
+}

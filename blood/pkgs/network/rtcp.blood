@@ -1,0 +1,339 @@
+/// RTCP (RFC 3550 §6) with the feedback a mixer endpoint needs: generic NACK and PLI (RFC 4585)
+/// and FIR (RFC 5104), and the receiver bandwidth estimate browsers send (draft-alvestrand-rmcat-remb).
+/// Transport-wide congestion control is not interpreted; it arrives as `Other`.
+namespace freemix.network
+
+pub const RTCP_MAX_PACKETS: u64 = 32
+pub const RTCP_MAX_REPORTS: u64 = 31
+/// Sequence numbers one NACK may name, however it is packed.
+pub const RTCP_MAX_LOST: u64 = 512
+
+@derive(Copy, Eq, Show)
+pub enum RtcpError {
+    Truncated
+    TooLarge
+    BadVersion
+    BadLength
+    /// Padding anywhere but in the last packet (RFC 3550 §6.4.1), or longer than its packet.
+    BadPadding
+    /// A full compound packet must begin with a sender or receiver report.
+    BadFirstPacket
+    BadField
+    TooMany
+}
+
+/// One report block. `lost` is the signed 24-bit cumulative count.
+@derive(Copy, Eq, Show)
+pub struct RtcpReport {
+    pub ssrc: u32
+    pub fraction: u8
+    pub lost: i64
+    pub highest: u32
+    pub jitter: u32
+    pub last_sr: u32
+    pub since_sr: u32
+}
+
+@derive(Eq, Show)
+pub struct RtcpSource {
+    pub ssrc: u32
+    /// Empty when the chunk had no CNAME.
+    pub cname: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct RtcpFir {
+    pub ssrc: u32
+    pub command: u8
+}
+
+@derive(Eq, Show)
+pub enum RtcpPacket {
+    SenderReport { ssrc: u32, ntp: u64, rtp_time: u32, packets: u32, octets: u32, reports: Vec<RtcpReport> }
+    ReceiverReport { ssrc: u32, reports: Vec<RtcpReport> }
+    SourceDescription { sources: Vec<RtcpSource> }
+    Bye { sources: Vec<u32> }
+    /// Lost sequence numbers in ascending wire order.
+    Nack { sender: u32, media: u32, lost: Vec<u16> }
+    PictureLoss { sender: u32, media: u32 }
+    FullIntra { sender: u32, entries: Vec<RtcpFir> }
+    /// The sender of this can take `bitrate_bps` from these sources together.
+    Bandwidth { sender: u32, bitrate_bps: u64, sources: Vec<u32> }
+    Other { kind: u8, count: u8 }
+}
+
+/// Reads one datagram. `reduced` admits RFC 5506 packets, which need not start with a report.
+pub fn rtcp_parse(bytes: [u8], reduced: bool) -> Vec<RtcpPacket> fails { RtcpError } {
+    if bytes.len < 4 { fail RtcpError.Truncated }
+    if bytes.len > RTP_MAX_PACKET_BYTES { fail RtcpError.TooLarge }
+    let out: Vec<RtcpPacket> = []
+    let at: u64 = 0
+    while at < bytes.len {
+        if out.len() >= RTCP_MAX_PACKETS { fail RtcpError.TooMany }
+        if bytes.len - at < 4 { fail RtcpError.Truncated }
+        if bytes[at] >> 6 != 2 { fail RtcpError.BadVersion }
+        let size = 4 + 4 * std.bytes.load_u16_be(bytes, at + 2).to_u64()
+        if size > bytes.len - at { fail RtcpError.BadLength }
+        let end = at + size
+        let kind = bytes[at + 1]
+        if at == 0 && !reduced && kind != 200 && kind != 201 { fail RtcpError.BadFirstPacket }
+        let stop = end
+        if bytes[at] & 0x20 != 0 {
+            if end != bytes.len { fail RtcpError.BadPadding }
+            let pad = bytes[end - 1].to_u64()
+            if pad == 0 || pad % 4 != 0 || pad > size - 4 { fail RtcpError.BadPadding }
+            stop = end - pad
+        }
+        out.push(rtcp_parse_one(kind, bytes[at] & 0x1f, bytes[at + 4..stop])?)
+        at = end
+    }
+    out
+}
+
+priv fn rtcp_parse_one(kind: u8, count: u8, b: [u8]) -> RtcpPacket fails { RtcpError } {
+    let n = count.to_u64()
+    if kind == 200 {
+        if b.len < 24 + 24 * n { fail RtcpError.BadLength }
+        return RtcpPacket.SenderReport {
+            ssrc: std.bytes.load_u32_be(b, 0),
+            ntp: std.bytes.load_u64_be(b, 4),
+            rtp_time: std.bytes.load_u32_be(b, 12),
+            packets: std.bytes.load_u32_be(b, 16),
+            octets: std.bytes.load_u32_be(b, 20),
+            reports: rtcp_parse_reports(b, 24, n),
+        }
+    }
+    if kind == 201 {
+        if b.len < 4 + 24 * n { fail RtcpError.BadLength }
+        return RtcpPacket.ReceiverReport { ssrc: std.bytes.load_u32_be(b, 0), reports: rtcp_parse_reports(b, 4, n) }
+    }
+    if kind == 202 { return RtcpPacket.SourceDescription { sources: rtcp_parse_sdes(b, n)? } }
+    if kind == 203 {
+        if b.len < 4 * n { fail RtcpError.BadLength }
+        let sources: Vec<u32> = []
+        for i in 0..n { sources.push(std.bytes.load_u32_be(b, 4 * i)) }
+        return RtcpPacket.Bye { sources }
+    }
+    if (kind == 205 || kind == 206) && b.len < 8 { fail RtcpError.BadLength }
+    if kind == 205 && count == 1 {
+        let lost: Vec<u16> = []
+        let at: u64 = 8
+        if b.len < 12 { fail RtcpError.BadLength }
+        while at < b.len {
+            let first = std.bytes.load_u16_be(b, at)
+            let mask = std.bytes.load_u16_be(b, at + 2)
+            lost.push(first)
+            for i in 0..16 {
+                if (mask >> i.to_u16()) & 1 == 1 { lost.push(first.wrapping_add((i + 1).to_u16())) }
+            }
+            if lost.len() > RTCP_MAX_LOST { fail RtcpError.TooMany }
+            at += 4
+        }
+        return RtcpPacket.Nack { sender: std.bytes.load_u32_be(b, 0), media: std.bytes.load_u32_be(b, 4), lost }
+    }
+    if kind == 206 && count == 1 {
+        if b.len != 8 { fail RtcpError.BadLength }
+        return RtcpPacket.PictureLoss { sender: std.bytes.load_u32_be(b, 0), media: std.bytes.load_u32_be(b, 4) }
+    }
+    if kind == 206 && count == 4 {
+        if b.len < 16 || b.len % 8 != 0 { fail RtcpError.BadLength }
+        let entries: Vec<RtcpFir> = []
+        let at: u64 = 8
+        while at < b.len {
+            if entries.len() >= RTCP_MAX_REPORTS { fail RtcpError.TooMany }
+            entries.push(RtcpFir { ssrc: std.bytes.load_u32_be(b, at), command: b[at + 4] })
+            at += 8
+        }
+        return RtcpPacket.FullIntra { sender: std.bytes.load_u32_be(b, 0), entries }
+    }
+    // Application feedback is anybody's; only the one marked REMB is read.
+    if kind == 206 && count == 15 && b.len >= 16 && b[8..12] == b"REMB" {
+        let n = b[12].to_u64()
+        if b.len != 16 + 4 * n { fail RtcpError.BadLength }
+        if n > RTCP_MAX_REPORTS { fail RtcpError.TooMany }
+        // Six bits of exponent, 18 of mantissa. No sane link needs more than 45 bits.
+        let scale = b[13].to_u64() >> 2
+        let mantissa = ((b[13].to_u64() & 3) << 16) | std.bytes.load_u16_be(b, 14).to_u64()
+        let sources: Vec<u32> = []
+        for i in 0..n { sources.push(std.bytes.load_u32_be(b, 16 + 4 * i)) }
+        return RtcpPacket.Bandwidth { sender: std.bytes.load_u32_be(b, 0), bitrate_bps: mantissa << (if scale > 27 { 27 } else { scale }), sources }
+    }
+    RtcpPacket.Other { kind, count }
+}
+
+priv fn rtcp_parse_reports(b: [u8], from: u64, n: u64) -> Vec<RtcpReport> requires n <= 31 && b.len >= from + 24 * n {
+    let out: Vec<RtcpReport> = []
+    for i in 0..n {
+        let at = from + 24 * i
+        let raw = std.bytes.load_u24_be(b, at + 5).to_i64()
+        out.push(RtcpReport {
+            ssrc: std.bytes.load_u32_be(b, at),
+            fraction: b[at + 4],
+            lost: if raw >= 0x80_0000 { raw - 0x100_0000 } else { raw },
+            highest: std.bytes.load_u32_be(b, at + 8),
+            jitter: std.bytes.load_u32_be(b, at + 12),
+            last_sr: std.bytes.load_u32_be(b, at + 16),
+            since_sr: std.bytes.load_u32_be(b, at + 20),
+        })
+    }
+    out
+}
+
+priv fn rtcp_parse_sdes(b: [u8], n: u64) -> Vec<RtcpSource> fails { RtcpError } {
+    let out: Vec<RtcpSource> = []
+    let at: u64 = 0
+    for _ in 0..n {
+        if b.len - at < 8 { fail RtcpError.BadLength }
+        let ssrc = std.bytes.load_u32_be(b, at)
+        let cname = ""
+        at += 4
+        loop {
+            if at >= b.len { fail RtcpError.BadLength }
+            if b[at] == 0 { break }
+            if b.len - at < 2 { fail RtcpError.BadLength }
+            let len = b[at + 1].to_u64()
+            if len > b.len - at - 2 { fail RtcpError.BadLength }
+            if b[at] == 1 { cname = try { std.bytes.to_str(b[at + 2..at + 2 + len])? } catch { _ => fail RtcpError.BadField } }
+            at += 2 + len
+        }
+        // The item list ends with one to four zero bytes, up to the next word.
+        at = at / 4 * 4 + 4
+        if at > b.len { fail RtcpError.BadLength }
+        out.push(RtcpSource { ssrc, cname })
+    }
+    out
+}
+
+/// Serializes a compound packet. The caller orders it: a report, then SDES, then the rest.
+pub fn rtcp_build(packets: Vec<RtcpPacket>) -> Vec<u8> fails { RtcpError } {
+    if packets.len() == 0 || packets.len() > RTCP_MAX_PACKETS { fail RtcpError.TooMany }
+    let out = std.bytes.Bytes.with_capacity(128)
+    for p in packets {
+        let start = out.len()
+        out.push_u32_be(0)
+        let (kind, count) = rtcp_build_one(p, mut out)?
+        if out.len() > RTP_MAX_PACKET_BYTES { fail RtcpError.TooLarge }
+        out.set(start, 0x80 | count)
+        out.set(start + 1, kind)
+        out.put_u16_be(start + 2, ((out.len() - start) / 4 - 1).to_u16())
+    }
+    out.into_vec()
+}
+
+priv fn rtcp_build_one(p: RtcpPacket, mut out: std.bytes.Bytes) -> (u8, u8) fails { RtcpError } {
+    match p {
+        .SenderReport { ssrc, ntp, rtp_time, packets, octets, reports } => {
+            out.push_u32_be(ssrc)
+            out.push_u64_be(ntp)
+            out.push_u32_be(rtp_time)
+            out.push_u32_be(packets)
+            out.push_u32_be(octets)
+            (200u8, rtcp_build_reports(reports, mut out)?)
+        }
+        .ReceiverReport { ssrc, reports } => {
+            out.push_u32_be(ssrc)
+            (201u8, rtcp_build_reports(reports, mut out)?)
+        }
+        .SourceDescription { sources } => {
+            if sources.len() > RTCP_MAX_REPORTS { fail RtcpError.TooMany }
+            for s in sources {
+                if s.cname.len() > 255 { fail RtcpError.BadField }
+                out.push_u32_be(s.ssrc)
+                if s.cname.len() > 0 {
+                    out.push_byte(1)
+                    out.push_byte(s.cname.len().to_u8())
+                    out.push_str(s.cname)
+                }
+                out.push_byte(0)
+                while out.len() % 4 != 0 { out.push_byte(0) }
+            }
+            (202u8, sources.len().to_u8())
+        }
+        .Bye { sources } => {
+            if sources.len() > RTCP_MAX_REPORTS { fail RtcpError.TooMany }
+            for s in sources { out.push_u32_be(s) }
+            (203u8, sources.len().to_u8())
+        }
+        .Nack { sender, media, lost } => {
+            if lost.len() == 0 { fail RtcpError.BadField }
+            if lost.len() > RTCP_MAX_LOST { fail RtcpError.TooMany }
+            out.push_u32_be(sender)
+            out.push_u32_be(media)
+            let i: u64 = 0
+            while i < lost.len() {
+                let first = lost[i]
+                let mask: u16 = 0
+                i += 1
+                while i < lost.len() {
+                    let gap = lost[i].wrapping_sub(first)
+                    if gap == 0 || gap > 16 { break }
+                    mask = mask | (1u16 << (gap - 1))
+                    i += 1
+                }
+                out.push_u16_be(first)
+                out.push_u16_be(mask)
+            }
+            (205u8, 1u8)
+        }
+        .PictureLoss { sender, media } => {
+            out.push_u32_be(sender)
+            out.push_u32_be(media)
+            (206u8, 1u8)
+        }
+        .FullIntra { sender, entries } => {
+            if entries.len() == 0 || entries.len() > RTCP_MAX_REPORTS { fail RtcpError.TooMany }
+            out.push_u32_be(sender)
+            // RFC 5104 §4.3.1.2: the media source field is zero; each entry names its own.
+            out.push_u32_be(0)
+            for e in entries {
+                out.push_u32_be(e.ssrc)
+                out.push_byte(e.command)
+                out.push_u24_be(0)
+            }
+            (206u8, 4u8)
+        }
+        .Bandwidth { sender, bitrate_bps, sources } => {
+            if sources.len() > RTCP_MAX_REPORTS { fail RtcpError.TooMany }
+            let mantissa = bitrate_bps
+            let scale: u64 = 0
+            while mantissa > 0x3_ffff {
+                mantissa = mantissa >> 1
+                scale += 1
+            }
+            out.push_u32_be(sender)
+            out.push_u32_be(0)
+            out.push_str("REMB")
+            out.push_byte(sources.len().to_u8())
+            out.push_u24_be(((scale << 18) | mantissa).to_u32())
+            for s in sources { out.push_u32_be(s) }
+            (206u8, 15u8)
+        }
+        .Other { .. } => fail RtcpError.BadField,
+    }
+}
+
+priv fn rtcp_build_reports(reports: Vec<RtcpReport>, mut out: std.bytes.Bytes) -> u8 fails { RtcpError } {
+    if reports.len() > RTCP_MAX_REPORTS { fail RtcpError.TooMany }
+    for r in reports {
+        let lost = if r.lost > 0x7f_ffff { 0x7f_ffff } else if r.lost < -0x80_0000 { -0x80_0000 } else { r.lost }
+        out.push_u32_be(r.ssrc)
+        out.push_byte(r.fraction)
+        out.push_u24_be((if lost < 0 { lost + 0x100_0000 } else { lost }).to_u32())
+        out.push_u32_be(r.highest)
+        out.push_u32_be(r.jitter)
+        out.push_u32_be(r.last_sr)
+        out.push_u32_be(r.since_sr)
+    }
+    reports.len().to_u8()
+}
+
+/// The middle 32 bits of an NTP time, the unit of LSR and DLSR (1/65536 s).
+pub fn rtcp_middle_ntp(ntp: u64) -> u32 { ((ntp >> 16) & 0xffff_ffff).to_u32() }
+
+/// Round trip in 1/65536 s from a report about our own stream (RFC 3550 §6.4.1). `.None` before
+/// the peer has seen a sender report, or when the values cannot be true.
+pub fn rtcp_round_trip(now: u32, r: RtcpReport) -> Option<u32> {
+    if r.last_sr == 0 { return .None }
+    let rtt = now.wrapping_sub(r.last_sr).wrapping_sub(r.since_sr)
+    if rtt > 0x7fff_ffff { .None } else { .Some(rtt) }
+}

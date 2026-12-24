@@ -27,6 +27,8 @@ pub enum Easing {
     ElasticIn
     ElasticOut
     ElasticInOut
+    /// Stays until the next key. Only color tracks may use it.
+    Hold
 }
 
 /// `10 ln 2`, matching the reference easing implementation.
@@ -117,6 +119,7 @@ pub fn ease(easing: Easing, u: f64) -> f64 {
             0.0 - std.f64.pow(2.0, 10.0 * t - 10.0) * std.f64.sin((t * 10.0 - 10.75) * c4)
         }
         .ElasticOut => elastic_out(t)
+        .Hold => 0.0
         .ElasticInOut => {
             if t <= 0.0 { return 0.0 }
             if t >= 1.0 { return 1.0 }

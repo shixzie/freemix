@@ -1278,6 +1278,7 @@ priv struct WebrtcSessionDraft {
     pwd: Option<str>
     fingerprint: Option<WebrtcFingerprint>
     setup: Option<WebrtcSetupRole>
+    direction: Option<WebrtcSdpDirection>
 }
 
 @derive(Eq, Show)
@@ -1330,6 +1331,7 @@ pub fn WebrtcSdpParser.parse_root(text: str) -> WebrtcSdp fails { WebrtcSdpError
             pwd: .None,
             fingerprint: .None,
             setup: .None,
+            direction: .None,
         },
         media: [],
     }
@@ -1497,11 +1499,19 @@ priv fn WebrtcSdpParser.session_attribute(mut p: WebrtcSdpParser, attribute: str
             p.session.setup = .Some(role)
             return
         }
+        // RFC 8866 §6.7: the default for sections without their own. Firefox writes one.
+        if webrtc_direction_parse(name) is .Some(direction) {
+            if value_opt is .Some(_) { fail WebrtcSdpError.UnsupportedAttribute { name: name.clone() } }
+            if p.session.direction is .Some(_) { fail WebrtcSdpError.DuplicateAttribute { name: "direction" } }
+            p.session.direction = .Some(direction)
+            return
+        }
         if name == "simulcast" || name == "rid" {
             fail WebrtcSdpError.SimulcastUnsupported
         }
-        if webrtc_ignored_attribute(name) { return }
-        fail WebrtcSdpError.UnsupportedAttribute { name: name.clone() }
+        // Two lite agents would both wait for the other's checks.
+        if name == "ice-lite" { fail WebrtcSdpError.UnsupportedAttribute { name: name.clone() } }
+        // RFC 8866 §5.13: an attribute that is not understood is ignored.
     }
 
 priv fn WebrtcSdpParser.media_attribute(mut p: WebrtcSdpParser, attribute: str) -> () fails { WebrtcSdpError } {
@@ -1631,8 +1641,9 @@ priv fn WebrtcSdpParser.media_attribute(mut p: WebrtcSdpParser, attribute: str) 
         if name == "ssrc-group" && value_opt is .Some(v) && v.starts_with("SIM ") {
             fail WebrtcSdpError.SimulcastUnsupported
         }
-        if webrtc_ignored_attribute(name) { return }
-        fail WebrtcSdpError.UnsupportedAttribute { name: name.clone() }
+        // Two lite agents would both wait for the other's checks.
+        if name == "ice-lite" { fail WebrtcSdpError.UnsupportedAttribute { name: name.clone() } }
+        // RFC 8866 §5.13: an attribute that is not understood is ignored.
     }
 
 priv fn WebrtcSdpParser.finish(p: WebrtcSdpParser) -> WebrtcSdp fails { WebrtcSdpError } {
@@ -1650,13 +1661,6 @@ priv fn WebrtcSdpParser.finish(p: WebrtcSdpParser) -> WebrtcSdp fails { WebrtcSd
         sdp.validate()?
         sdp
     }
-
-priv fn webrtc_ignored_attribute(name: str) -> bool {
-    name == "extmap" || name == "extmap-allow-mixed" || name == "msid"
-        || name == "msid-semantic" || name == "ssrc" || name == "rtcp"
-        || name == "rtcp-rsize" || name == "rtcp-mux-only" || name == "ice-options"
-        || name == "ptime" || name == "maxptime"
-}
 
 priv fn webrtc_split_attribute(attribute: str) -> Option<(str, Option<str>)> {
     match hls_split_once_char(attribute, ':') {
@@ -1843,9 +1847,8 @@ priv fn webrtc_finish_media(
         let feedback: Vec<WebrtcRtcpFeedback> = []
         for entry in draft.feedback {
             if entry.payload_type == pt {
-                let .Some(fb) = webrtc_feedback_parse(entry.text) else {
-                    fail WebrtcSdpError.UnsupportedRtcpFeedback { value: entry.text.clone() }
-                }
+                // RFC 4585 §4.2: unknown feedback is ignored, and so not agreed to.
+                let .Some(fb) = webrtc_feedback_parse(entry.text) else { continue }
                 for existing in feedback {
                     if existing == fb { fail WebrtcSdpError.DuplicateAttribute { name: "rtcp-fb" } }
                 }
@@ -1865,7 +1868,7 @@ priv fn webrtc_finish_media(
         kind: draft.kind,
         port: draft.port,
         mid,
-        direction: draft.direction ?? .SendRecv,
+        direction: draft.direction ?? (session.direction ?? .SendRecv),
         ice,
         fingerprint,
         setup,

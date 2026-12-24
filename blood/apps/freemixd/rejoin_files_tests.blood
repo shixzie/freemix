@@ -1,0 +1,43 @@
+namespace freemixd_main
+
+// The directory and log of `--rejoin` on a real disk.
+
+test "studio rejoin: the log is private, replaces a planted link and keeps its newest lines" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let home = std.os.temp_dir("/tmp", "fm_rejoin_log")?
+        defer { let _ = (try std.os.remove_all(home)).ok() }
+        let dir = freemix.daemon_arguments.rejoin_dir(home) ?? ""
+        assert freemix.daemon_arguments.rejoin_make_dir(dir) && freemix.daemon_arguments.rejoin_make_dir(dir)
+        assert (std.sys.Fs.stat(dir)?.mode & 0o777) == 0o700
+        let log = "${dir}/a.log"
+        std.sys.Fs.write("${home}/victim", b"keep".to_vec())?
+        std.sys.Fs.symlink("${home}/victim", log)?
+        assert freemix.daemon_arguments.rejoin_note(log, 5, "one", "started")
+        assert std.sys.Fs.read("${home}/victim")?.view_of().eq(b"keep")
+        let st = std.sys.Fs.lstat(log)?
+        assert st.kind == .File && (st.mode & 0o777) == 0o600
+        assert freemix.daemon_arguments.rejoin_last(log) == .Some(("one", "started"))
+        for n in 0..40 {
+            let long = ""
+            for _ in 0..2_000 { long.push("x") }
+            assert freemix.daemon_arguments.rejoin_note(log, 6, "n${n}", long)
+        }
+        assert freemix.daemon_arguments.rejoin_note(log, 7, "two", "ended 0") && freemix.daemon_arguments.rejoin_last(log) == .Some(("two", "ended 0"))
+        assert std.sys.Fs.stat(log)?.len < 70_000
+    }
+}
+
+test "studio rejoin: a shared or linked socket directory is refused, not repaired" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let home = std.os.temp_dir("/tmp", "fm_rejoin_dir")?
+        defer { let _ = (try std.os.remove_all(home)).ok() }
+        std.sys.Fs.create_dir_mode("${home}/open", 0o755)?
+        std.sys.Fs.create_dir_mode("${home}/real", 0o700)?
+        std.sys.Fs.symlink("${home}/real", "${home}/link")?
+        assert !freemix.daemon_arguments.rejoin_make_dir("${home}/open") && !freemix.daemon_arguments.rejoin_make_dir("${home}/link") && freemix.daemon_arguments.rejoin_make_dir("${home}/real")
+        assert (std.sys.Fs.stat("${home}/open")?.mode & 0o777) == 0o755
+        assert freemix.daemon_arguments.rejoin_paths(home, "${home}/none") is .None
+    }
+}

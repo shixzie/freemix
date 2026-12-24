@@ -1,0 +1,28 @@
+namespace freemix.live_replay
+
+test "deck clocks: a deck's place, speed, direction and end become clock time" {
+    let camera = freemix.replay.CameraId { value: 1 }
+    let view = ReplayView { decks: .Some(freemix.replay.ReplayDecks.new(camera, camera, 0)) }
+    // Both on their live angles.
+    assert replay_deck_timings(view).is_empty()
+    let .Some(decks) = view.decks else { assert false; return }
+    let second: i64 = 1_000_000_000
+    decks.b.mode = .Recorded { event_id: freemix.replay.EventId { value: 1 }, timeline: freemix.replay.TimelineRange { start_ns: 5 * second, end_ns: 15 * second } }
+    decks.b.cursor_ns = 7 * second
+    decks.b.play(freemix.replay.PlaybackRate { permille: 500 })
+    view.decks = .Some(decks)
+    let row = freemix.engine.ReplayDeckTiming { deck: 2, phase: .Playing, position_ms: 2_000, remaining_ms: 16_000,
+        length_ms: 10_000, speed_permille: 500 }
+    assert replay_deck_timings(view) == [row].to_vec()
+    // Backwards it ends at the mark-in.
+    decks.b.play(freemix.replay.PlaybackRate { permille: -1_000 })
+    view.decks = .Some(decks)
+    assert replay_deck_timings(view)[0].remaining_ms == 2_000
+    decks.b.pause()
+    view.decks = .Some(decks)
+    let paused = replay_deck_timings(view)[0]
+    assert paused.phase == .Paused && paused.position_ms == 2_000
+    view.player_b.ended = true
+    let ended = replay_deck_timings(view)[0]
+    assert ended.phase == .Ended && ended.position_ms == 10_000 && ended.remaining_ms == 0
+}

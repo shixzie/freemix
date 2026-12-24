@@ -1,0 +1,177 @@
+namespace freemix_web_probe
+
+// The demo show behind the pages: the real control core with four inputs, the
+// last of which is a title, and the daemon's steps from a draft to a picture.
+
+priv const TITLE_INPUT: u64 = 4
+
+priv fn demo_core() -> freemix.control.ControlCore fails { freemix.model.ModelError, freemix.titles.InstantiateError } {
+    let show = freemix.engine.ShowState.demo()
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Lower", 1280u32, 720u32, freemix.titles.COLOR_BLACK)
+    let name = freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(1), "Name", .Text("Ana"))
+    name.exposed = true
+    let color = freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(2), "Bar", .Color(freemix.titles.COLOR_RED))
+    color.exposed = true
+    template.fields = [name, color]
+    let bar = freemix.titles.Element.new_shape(freemix.titles.ElementId.new(1), "Bar", freemix.titles.Bounds.new(80, 480, 1120, 160),
+        freemix.titles.ShapeStyle.rect(freemix.titles.COLOR_WHITE))
+    bar.color_field = .Some(freemix.titles.FieldId.new(2))
+    let text = freemix.titles.Element.new_text(freemix.titles.ElementId.new(2), "Name", freemix.titles.Bounds.new(100, 500, 1080, 120),
+        freemix.titles.FieldId.new(1), freemix.titles.TextStyle.new("Sans", 96, freemix.titles.COLOR_WHITE))
+    text.z_index = 1
+    template.elements = [bar, text]
+    let input = freemix.types.InputId { value: TITLE_INPUT }
+    let runtime = freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(1))?
+    show.inputs[3].source = .Title
+    show.inputs[3].name = "Lower third"
+    show.titles.push(freemix.engine.ShowTitle { input, runtime, template_id: 1, on_air_channel: .None })
+    let base = freemix.model.Project.new(freemix.types.ProjectId { value: 9 }, "Web probe")?
+    freemix.control.ControlCore.new(show, freemix.control.project_from_show(base, show), freemix.control.ControlConfig.demo())
+}
+
+priv struct Drawing {
+    caller: freemix.ingress.CallerContext
+    request_id: str
+    snapshot: freemix.live_video.TitlePreviewSnapshot
+}
+
+priv struct Drawn {
+    caller: freemix.ingress.CallerContext
+    request_id: str
+    result: Result<freemix.live_video.TitlePreview, freemix.live_video.TitlePreviewError>
+}
+
+priv struct Easel {
+    waiting: Vec<Drawing> = []
+    done: Vec<Drawn> = []
+    drawn: u64 = 0
+    closed: bool = false
+}
+
+/// Pictures are drawn on a worker, away from the server's thread.
+priv shareable service Studio {
+    fn put(job: Drawing)
+    fn next() -> Option<Drawing>
+    fn finish(result: Drawn)
+    fn take() -> Vec<Drawn>
+    fn drawn() -> u64
+    fn close()
+    fn closed() -> bool
+}
+
+priv layer WorkStudio: Studio {
+    let easel: std.sync.Mutex<Easel> = std.sync.Mutex.new(Easel {})
+    fn put(job: Drawing) { easel.with { mut e => e.waiting.push(job.clone()) } }
+    fn next() -> Option<Drawing> { easel.with { mut e => e.waiting.try_remove(0) } }
+    fn finish(result: Drawn) {
+        easel.with { mut e =>
+            e.done.push(result.clone())
+            e.drawn += 1
+        }
+    }
+    fn take() -> Vec<Drawn> { easel.with { mut e => std.mem.take(mut e.done) } }
+    fn drawn() -> u64 { easel.with { e => e.drawn } }
+    fn close() { easel.with { mut e => { e.closed = true } } }
+    fn closed() -> bool { easel.with { e => e.closed } }
+}
+
+priv fn draw_worker() needs { Studio, std.sys.Clock } {
+    while !Studio.closed() {
+        let .Some(job) = Studio.next() else {
+            std.sys.Clock.sleep(std.time.millis(2))
+            continue
+        }
+        let Drawing { caller, request_id, snapshot } = move job
+        let result: Result<freemix.live_video.TitlePreview, freemix.live_video.TitlePreviewError> = try draw_one(move snapshot)
+        Studio.finish(Drawn { caller, request_id: move request_id, result: move result })
+    }
+}
+
+priv fn draw_one(move snapshot: freemix.live_video.TitlePreviewSnapshot) -> freemix.live_video.TitlePreview
+    fails { freemix.live_video.TitlePreviewError } {
+    let drawn = freemix.live_video.TitlePreviewSnapshot.draw(move snapshot)?
+    freemix.live_video.DrawnTitlePreview.finish(move drawn)?
+}
+
+/// What the driver and the editors need from the one core.
+priv service Desk {
+    fn title(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDeskRequest) -> Option<freemix.protocol.TitleDeskMessage>
+    fn mixer(caller: freemix.ingress.CallerContext, request: freemix.protocol.MixerDeskRequest) -> Option<freemix.protocol.MixerDeskMessage>
+    fn frame(number: u64, now_ms: u64)
+}
+
+priv fn snapshot_draft(core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext,
+    request: freemix.protocol.TitlePreviewRequest) -> Result<Drawing, freemix.protocol.TitlePreviewFault> {
+    let show = freemix.engine.authority_show_view(core.engine)
+    let draft = match freemix.control.title_preview_draft(show, caller, request) {
+        .Ok(draft) => draft,
+        .Err(why) => return .Err(why),
+    }
+    let audience: freemix.live_video.TitlePreviewAudience = if draft.exposed_only { .ExposedOnly } else { .Operator }
+    let made: Option<freemix.live_video.TitlePreviewSnapshot> = try {
+        let job = freemix.live_video.prepare_title_preview_for(show, audience, draft.input, request.base_revision, draft.updates,
+            request.width.to_u64(), request.height.to_u64())?
+        Option.Some(freemix.live_video.Cache.new().snapshot_title_preview(move job)?)
+    } catch { _ => Option.None }
+    match move made {
+        .Some(snapshot) => .Ok(Drawing { caller, request_id: request.request_id.clone(), snapshot: move snapshot }),
+        .None => .Err(.NotReady),
+    }
+}
+
+priv layer ProbeShow(core: freemix.control.ControlCore): freemix.ingress.Authority, freemix.server.TitlePreviewHost, Desk
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, Studio } {
+    let state: std.sync.Mutex<freemix.control.ControlCore> = freemix.control.control_mutex_from(core)
+
+    fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest) -> freemix.ingress.HandshakeReply
+        fails { freemix.ingress.AuthorityError } { freemix.control.control_handshake(state, caller, req) }
+    fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult
+        fails { freemix.ingress.AuthorityError } { freemix.control.control_submit(state, caller, cmd)? }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { freemix.control.control_snapshot(state) }
+    fn events_page(after_revision: u64, max_batches: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        freemix.control.control_events_page(state, after_revision, max_batches)
+    }
+
+    fn title(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDeskRequest) -> Option<freemix.protocol.TitleDeskMessage> {
+        state.with { core => freemix.control.editor_title(core, caller, request) }
+    }
+    fn mixer(caller: freemix.ingress.CallerContext, request: freemix.protocol.MixerDeskRequest) -> Option<freemix.protocol.MixerDeskMessage> {
+        state.with { core => freemix.control.editor_mixer(core, caller, request) }
+    }
+    fn frame(number: u64, now_ms: u64) { state.with { mut core => { let _ = core.tick_in_place(number, now_ms) } } }
+
+    fn begin_preview(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitlePreviewRequest)
+        -> Option<freemix.protocol.TitlePreviewFault> {
+        let made = state.with { core => snapshot_draft(core, caller, request) }
+        match move made {
+            .Ok(job) => {
+                Studio.put(job)
+                .None
+            }
+            .Err(why) => .Some(why),
+        }
+    }
+    fn finished_previews() -> Vec<freemix.server.TitlePreviewAnswer> {
+        let out: Vec<freemix.server.TitlePreviewAnswer> = []
+        for done in move Studio.take() {
+            out.push(freemix.server.TitlePreviewAnswer { caller: done.caller, request_id: done.request_id.clone(), result: match done.result {
+                .Ok(made) => .Ok(freemix.protocol.TitlePreviewPicture {
+                    input: freemix.protocol.WireInputId { value: made.input.value }, live_revision: made.live_revision,
+                    width: made.width.to_u16(), height: made.height.to_u16(), png: made.png.clone(), warnings: [], warnings_truncated: false,
+                }),
+                .Err(_) => .Err(.Internal),
+            } })
+        }
+        move out
+    }
+}
+
+priv layer ProbeEditors: freemix.ingress.Editors needs { freemix.ingress.Editors, Desk } {
+    fn title_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDeskRequest) -> Option<freemix.protocol.TitleDeskMessage> {
+        Desk.title(caller, request)
+    }
+    fn mixer_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.MixerDeskRequest) -> Option<freemix.protocol.MixerDeskMessage> {
+        Desk.mixer(caller, request)
+    }
+    ..
+}

@@ -14,7 +14,7 @@ pub const MAX_SAVED_ANIMATION_FRAME: u64 = 1_080_000
 pub const MAX_SAVED_ANIMATION_MS: u64 = 3_600_000
 
 @derive(Copy, Eq, Show, std.Json)
-pub enum SavedTitleProperty { Opacity, OffsetX, OffsetY, Scale, Rotation }
+pub enum SavedTitleProperty { Opacity, OffsetX, OffsetY, Scale, Rotation, FillColor, StrokeColor, ShadowColor, BackgroundColor }
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum SavedTitleEasing {
@@ -38,6 +38,8 @@ pub enum SavedTitleEasing {
     ElasticIn
     ElasticOut
     ElasticInOut
+    /// Stays until the next key. Only color tracks may use it.
+    Hold
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -45,6 +47,8 @@ pub struct SavedTitleKeyframe {
     pub time_ms: u64
     pub value: i64
     pub easing: SavedTitleEasing
+    /// On color tracks only, where `value` is zero.
+    @std.Json(omit_empty: true) pub color: Option<AnimationColor> = .None
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -104,6 +108,7 @@ pub fn SavedTitleAnimation.validate(animation: SavedTitleAnimation) -> () fails 
             if key.time_ms > MAX_SAVED_ANIMATION_MS || (k > 0 && key.time_ms <= track.keyframes[k - 1].time_ms) {
                 fail ModelError.OutOfRange { field: "animation.keyframes" }
             }
+            if !key.fits(track.property) { fail ModelError.OutOfRange { field: "animation.color" } }
             // Editors carry values in 32 bits.
             if key.value > 2_147_483_647 || key.value < -2_147_483_648 {
                 fail ModelError.OutOfRange { field: "animation.value" }

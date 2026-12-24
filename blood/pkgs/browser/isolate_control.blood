@@ -1,0 +1,151 @@
+namespace freemix.browser
+
+// Live control of a running page: whole gestures, steps through the addresses
+// operators opened, zoom and mute. Everything goes into the same bounded
+// outbox. A helper that stops reading gets no more than `PENDING_EVENTS`.
+
+/// Events a helper may leave unread before the next gesture is refused.
+pub const PENDING_EVENTS: u64 = 64
+/// Addresses one page remembers, the approved one included.
+priv const HISTORY_MAX: u64 = 32
+
+/// Safe to publish: no address, title or page text.
+@derive(Copy, Eq, Show)
+pub struct BrowserPageView {
+    pub interactive: bool
+    pub audio: bool
+    pub muted: bool
+    pub zoom: u16
+    pub width: u64
+    pub height: u64
+    pub back: bool
+    pub forward: bool
+    /// Whether an operator opened another address than the approved one.
+    pub away: bool
+}
+
+priv fn clamp_scroll(v: i64) -> i64 { if v > 10_000 { 10_000 } else if v < -10_000 { -10_000 } else { v } }
+
+priv fn event_body(s: Isolate, kind: InteractionKind, limits: BrowserLimits) -> Vec<u8> fails { BrowserIsolateError } {
+    let d = s.grant.config.dimensions
+    let inside = match kind {
+        .PointerMove { x, y } => x < d.width && y < d.height,
+        .PointerButton { x, y, .. } => x < d.width && y < d.height,
+        _ => true,
+    }
+    if !inside { fail BrowserIsolateError.OutOfBounds }
+    let .Some(body) = input_body(kind, limits) else { fail BrowserIsolateError.InvalidEvent }
+    body
+}
+
+/// Sends one operator gesture, all of it or nothing. While the helper is busy,
+/// the newest pointer position replaces the last and wheel steps add up; such
+/// a merged scroll happens where the pointer is by then.
+pub fn BrowserIsolates.act(mut b: BrowserIsolates, input: u64, events: Vec<InteractionKind>) fails { BrowserIsolateError } {
+    let i = isolate_index(b, input)?
+    if b.rows[i].grant.config.interaction != .Enabled { fail BrowserIsolateError.InteractionDisabled }
+    let bodies: Vec<Vec<u8>> = []
+    let bytes: u64 = 0
+    for kind in events {
+        let body = event_body(b.rows[i], kind, b.limits)?
+        bytes += body.len() + BROWSER_WIRE_HEADER
+        bodies.push(move body)
+    }
+    if !b.rows[i].ready { fail BrowserIsolateError.NotReady }
+    if events.len() == 1 {
+        if events[0] is .PointerMove { .. } {
+            b.rows[i].pointer = bodies.try_remove(0)
+            return
+        }
+        if events[0] is .Scroll { delta_x, delta_y } && !b.rows[i].outbox.is_empty() {
+            let held = b.rows[i].scroll ?? (0i64, 0i64)
+            b.rows[i].scroll = .Some((clamp_scroll(held.0 + delta_x), clamp_scroll(held.1 + delta_y)))
+            return
+        }
+    }
+    // Leave room for answers and pings, so typing cannot fault the helper.
+    if b.rows[i].outbox.len() + bytes > OUTBOX_BYTES / 2 || b.rows[i].events + bodies.len() > PENDING_EVENTS {
+        fail BrowserIsolateError.Busy
+    }
+    let sent: Result<(), BrowserFault> = try {
+        post_pointer(mut b.rows[i])?
+        for body in bodies { post(mut b.rows[i], BROWSER_OUT_INPUT, body)? }
+        .Ok(())
+    } catch { fault => .Err(fault) }
+    if sent.is_err() { fail BrowserIsolateError.Busy }
+    b.rows[i].events += bodies.len()
+}
+
+/// Sends one operator event.
+pub fn BrowserIsolates.interact(mut b: BrowserIsolates, input: u64, kind: InteractionKind) fails { BrowserIsolateError } {
+    b.act(input, [kind.clone()])?
+}
+
+/// Opens `url`, which the policy has already checked.
+priv fn open_address(mut s: Isolate, url: str, now_ms: u64) fails { BrowserIsolateError } {
+    if s.outbox.len() > OUTBOX_BYTES / 2 { fail BrowserIsolateError.Busy }
+    s.grant.url = url.clone()
+    s.load_tries = 0
+    if s.ready { load_page(mut s, now_ms) catch { _ => fail BrowserIsolateError.Busy } }
+}
+
+/// Goes to another page within the same grant. A closed input opens there.
+pub fn BrowserIsolates.navigate(mut b: BrowserIsolates, input: u64, url: str, now_ms: u64) fails { BrowserIsolateError } {
+    let i = isolate_index(b, input)?
+    let next = b.rows[i].policy.check(url) catch { _ => fail BrowserIsolateError.Policy { input } }
+    if !web_document(next) || (b.rows[i].grant.connections && !connection_url(next)) { fail BrowserIsolateError.Policy { input } }
+    let address = next.as_str()
+    open_address(mut b.rows[i], address, now_ms)?
+    if b.rows[i].history[b.rows[i].place] == address { return }
+    b.rows[i].history.truncate(b.rows[i].place + 1)
+    // The approved address stays the first step.
+    if b.rows[i].history.len() >= HISTORY_MAX { let _ = b.rows[i].history.try_remove(1) }
+    b.rows[i].history.push(address)
+    b.rows[i].place = b.rows[i].history.len() - 1
+}
+
+/// One step through the addresses operators opened. False when there is none.
+pub fn BrowserIsolates.step(mut b: BrowserIsolates, input: u64, forward: bool, now_ms: u64) -> bool fails { BrowserIsolateError } {
+    let i = isolate_index(b, input)?
+    let at = b.rows[i].place
+    if (forward && at + 1 >= b.rows[i].history.len()) || (!forward && at == 0) { return false }
+    let next = if forward { at + 1 } else { at - 1 }
+    let address = b.rows[i].history[next].clone()
+    open_address(mut b.rows[i], address, now_ms)?
+    b.rows[i].place = next
+    true
+}
+
+/// Back to the approved address and zoom. The way there can be stepped back.
+pub fn BrowserIsolates.home(mut b: BrowserIsolates, input: u64, now_ms: u64) fails { BrowserIsolateError } {
+    let i = isolate_index(b, input)?
+    let address = b.rows[i].history[0].clone()
+    let zoom = b.rows[i].home_zoom
+    b.zoom(input, zoom)?
+    b.navigate(input, address, now_ms)?
+}
+
+/// Changes the zoom of a running page without reloading it.
+pub fn BrowserIsolates.zoom(mut b: BrowserIsolates, input: u64, zoom: Zoom) fails { BrowserIsolateError } {
+    let css = b.rows[isolate_index(b, input)?].grant.config.custom_css()
+    b.set_look(input, zoom, css)?
+}
+
+/// Silences the page before the mixer. The page itself keeps playing, so its
+/// sound returns in time with its picture. False for a page without sound.
+pub fn BrowserIsolates.mute(mut b: BrowserIsolates, input: u64, muted: bool) -> bool fails { BrowserIsolateError } {
+    let i = isolate_index(b, input)?
+    if !b.rows[i].grant.audio { return false }
+    b.rows[i].muted = muted
+    true
+}
+
+pub fn BrowserIsolates.page(b: BrowserIsolates, input: u64) -> BrowserPageView fails { BrowserIsolateError } {
+    let i = isolate_index(b, input)?
+    let c = b.rows[i].grant.config
+    BrowserPageView {
+        interactive: c.interaction == .Enabled, audio: b.rows[i].grant.audio, muted: b.rows[i].muted, zoom: c.zoom.percent(),
+        width: c.dimensions.width, height: c.dimensions.height, back: b.rows[i].place > 0,
+        forward: b.rows[i].place + 1 < b.rows[i].history.len(), away: b.rows[i].history[b.rows[i].place] != b.rows[i].history[0],
+    }
+}

@@ -7,8 +7,13 @@ pub enum AnimationPhase { In, Hold, Out }
 /// Animated properties. Keyframe values use one fixed unit per property:
 /// `Opacity` is `0..=255`; `OffsetX`/`OffsetY` are pixels; `Scale` is basis
 /// points (`10_000` is identity); `Rotation` is millidegrees clockwise.
+///
+/// The color properties replace the element's own color, also one that comes
+/// from a field. `FillColor` is the text or the inside of a shape,
+/// `StrokeColor` the outline of either, `ShadowColor` the text's shadow and
+/// `BackgroundColor` the box behind the text.
 @derive(Copy, Eq, Show, std.Json)
-pub enum AnimationProperty { Opacity, OffsetX, OffsetY, Scale, Rotation }
+pub enum AnimationProperty { Opacity, OffsetX, OffsetY, Scale, Rotation, FillColor, StrokeColor, ShadowColor, BackgroundColor }
 
 pub const SCALE_IDENTITY_BP: i64 = 10_000
 
@@ -17,6 +22,14 @@ pub fn AnimationProperty.default_value(p: AnimationProperty) -> i64 {
         .Opacity => 255
         .Scale => SCALE_IDENTITY_BP
         .OffsetX | .OffsetY | .Rotation => 0
+        .FillColor | .StrokeColor | .ShadowColor | .BackgroundColor => 0
+    }
+}
+
+pub fn AnimationProperty.is_color(p: AnimationProperty) -> bool {
+    match p {
+        .FillColor | .StrokeColor | .ShadowColor | .BackgroundColor => true
+        _ => false
     }
 }
 
@@ -25,6 +38,18 @@ pub struct Keyframe {
     pub time_ms: u64
     pub value: i64
     pub easing: Easing
+    /// On color tracks only, where `value` is zero.
+    @std.Json(omit_empty: true) pub color: Option<Color> = .None
+}
+
+pub fn Keyframe.colored(time_ms: u64, color: Color, easing: Easing) -> Keyframe {
+    Keyframe { time_ms, value: 0, easing, color: .Some(color) }
+}
+
+/// Whether the key has what `property` animates.
+pub fn Keyframe.fits(key: Keyframe, property: AnimationProperty) -> bool {
+    if property.is_color() { return key.color.is_some() && key.value == 0 }
+    key.color.is_none() && key.easing != .Hold
 }
 
 pub fn Keyframe.new(time_ms: u64, value: i64, easing: Easing) -> Keyframe {
@@ -168,6 +193,28 @@ pub fn sample_track(track: AnimationTrack, at_ms: f64) -> f64 {
     last.value.to_f64()
 }
 
+/// Samples a color track at `at_ms` (clamped to its keys), mixing as light.
+pub fn sample_color_track(track: AnimationTrack, at_ms: f64) -> Option<Color> {
+    let n = track.keyframes.len()
+    if n == 0 { return .None }
+    if at_ms <= track.keyframes[0].time_ms.to_f64() { return track.keyframes[0].color }
+    for i in 1..n {
+        let b = track.keyframes[i]
+        if at_ms >= b.time_ms.to_f64() { continue }
+        let a = track.keyframes[i - 1]
+        let .Some(from) = a.color else { return .None }
+        let .Some(to) = b.color else { return .None }
+        let u = (at_ms - a.time_ms.to_f64()) / (b.time_ms - a.time_ms).to_f64()
+        let mixed = freemix.animation.mix_light(
+            freemix.animation.Rgba { r: from.r, g: from.g, b: from.b, a: from.a },
+            freemix.animation.Rgba { r: to.r, g: to.g, b: to.b, a: to.a },
+            freemix.animation.progress_eased(ease(a.easing, u)),
+        )
+        return .Some(Color { r: mixed.r, g: mixed.g, b: mixed.b, a: mixed.a })
+    }
+    track.keyframes[n - 1].color
+}
+
 fn track_last_ms(track: AnimationTrack) -> u64 {
     let n = track.keyframes.len()
     if n == 0 { 0 } else { track.keyframes[n - 1].time_ms }
@@ -183,6 +230,11 @@ pub struct ElementPose {
     pub offset_y: f64
     pub scale: f64
     pub rotation_deg: f64
+    /// Colors in place of the element's own.
+    @std.Json(omit_empty: true) pub fill: Option<Color> = .None
+    @std.Json(omit_empty: true) pub stroke: Option<Color> = .None
+    @std.Json(omit_empty: true) pub shadow: Option<Color> = .None
+    @std.Json(omit_empty: true) pub background: Option<Color> = .None
 }
 
 pub fn ElementPose.identity() -> ElementPose {
@@ -197,7 +249,8 @@ pub fn ElementPose.offset(pose: ElementPose, dx: i64, dy: i64) -> ElementPose {
     }
 }
 
-fn sample_track_for_phase(
+/// The time on the track's own clock at which `phase` samples it.
+fn track_time_for_phase(
     track: AnimationTrack,
     element_index: u64,
     stagger_ms: u64,
@@ -210,17 +263,16 @@ fn sample_track_for_phase(
     match phase {
         .In => {
             let local = time_ms.saturating_sub(delay)
-            sample_track(track, local.to_f64())
+            local.to_f64()
         }
-        .Hold => sample_track(track, last)
+        .Hold => last
         .Out => {
             let local = time_ms.saturating_sub(delay)
             if out_duration_ms == 0 || local >= out_duration_ms {
-                sample_track(track, 0.0)
+                0.0
             } else {
                 let remaining = (out_duration_ms - local).to_f64()
-                let t = last * remaining / out_duration_ms.to_f64()
-                sample_track(track, t)
+                last * remaining / out_duration_ms.to_f64()
             }
         }
     }
@@ -240,9 +292,13 @@ pub fn sample_pose(
     let offset_y: f64 = 0.0
     let scale: f64 = 1.0
     let rotation_deg: f64 = 0.0
+    let fill: Option<Color> = .None
+    let stroke: Option<Color> = .None
+    let shadow: Option<Color> = .None
+    let background: Option<Color> = .None
     for track in anim.tracks {
         if track.element != element { continue }
-        let value = sample_track_for_phase(
+        let at_ms = track_time_for_phase(
             track,
             element_index,
             anim.stagger_ms,
@@ -250,15 +306,20 @@ pub fn sample_pose(
             anim.out_duration_ms,
             phase,
         )
+        let value = if track.property.is_color() { 0.0 } else { sample_track(track, at_ms) }
         match track.property {
             .Opacity => opacity = value.clamp(0.0, 255.0) / 255.0
             .OffsetX => offset_x = value
             .OffsetY => offset_y = value
             .Scale => scale = value / SCALE_IDENTITY_BP.to_f64()
             .Rotation => rotation_deg = value / 1000.0
+            .FillColor => fill = sample_color_track(track, at_ms)
+            .StrokeColor => stroke = sample_color_track(track, at_ms)
+            .ShadowColor => shadow = sample_color_track(track, at_ms)
+            .BackgroundColor => background = sample_color_track(track, at_ms)
         }
     }
-    ElementPose { opacity, offset_x, offset_y, scale, rotation_deg }
+    ElementPose { opacity, offset_x, offset_y, scale, rotation_deg, fill, stroke, shadow, background }
 }
 
 /// Samples an element at its index in `template.elements`, so stagger uses

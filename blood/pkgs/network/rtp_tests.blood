@@ -1,0 +1,92 @@
+namespace freemix.network
+
+priv fn rtp_t_packet() -> RtpPacket {
+    RtpPacket {
+        marker: true, payload_type: 96, sequence: 0x1234, timestamp: 0xdeadbeef, ssrc: 0xcafebabe,
+        csrc: [1, 2], extension: .Some(RtpExtension { profile: 0xbede, data: [0x31, 0x61, 0x62, 0x00] }),
+        payload: [9, 8, 7],
+    }
+}
+
+test "rtp: a packet with CSRCs and an extension has the RFC 3550 layout" {
+    let wire = rtp_t_packet().build()?
+    assert wire == rtc_hex("92e01234 deadbeef cafebabe 00000001 00000002 bede0001 31616200 090807")
+    assert RtpPacket.parse(wire.view_of())? == rtp_t_packet()
+    assert rtp_header_len(wire.view_of())? == 28
+}
+
+test "rtp: padding is removed and bad padding refused" {
+    let padded = rtc_hex("a0600001 00000000 00000001 0908 000003")
+    assert RtpPacket.parse(padded.view_of())?.payload == [9, 8]
+    for last in [0u8, 6u8, 255u8] {
+        let bad = padded.clone()
+        bad[bad.len() - 1] = last
+        assert (try { let _ = RtpPacket.parse(bad.view_of())?; false } catch { e => e == RtpError.BadPadding })
+    }
+}
+
+test "rtp: truncated headers are refused at every length" {
+    let wire = rtp_t_packet().build()?
+    for n in 0..28 { assert (try { let _ = RtpPacket.parse(wire.view_of()[0..n])?; false } catch { e => e == RtpError.Truncated }) }
+    let old = wire.clone()
+    old[0] = 0x12
+    assert (try { let _ = RtpPacket.parse(old.view_of())?; false } catch { e => e == RtpError.BadVersion })
+}
+
+test "rtp: RFC 8285 one-byte and two-byte elements" {
+    let one = RtpExtension { profile: 0xbede, data: rtc_hex("10aa 22bbccdd 00 f0ffff 0000") }
+    let got = one.elements()?
+    assert got == [RtpExtensionElement { id: 1, value: [0xaa] }, RtpExtensionElement { id: 2, value: [0xbb, 0xcc, 0xdd] }]
+    let two = RtpExtension { profile: 0x1000, data: rtc_hex("0100 0201aa 00") }
+    assert two.elements()? == [RtpExtensionElement { id: 1, value: [] }, RtpExtensionElement { id: 2, value: [0xaa] }]
+    let over = RtpExtension { profile: 0xbede, data: rtc_hex("1f000000") }
+    assert (try { let _ = over.elements()?; false } catch { e => e == RtpError.BadExtension })
+    let cut = RtpExtension { profile: 0x1000, data: rtc_hex("00000001") }
+    assert (try { let _ = cut.elements()?; false } catch { e => e == RtpError.BadExtension })
+}
+
+test "rtp: RFC 7983 first-byte ranges share one socket" {
+    for b in 0..256 {
+        let want: RtcPacketKind = if b <= 3 { .Stun } else if b >= 20 && b <= 63 { .Dtls } else if b >= 128 && b <= 191 { .Rtp } else { .Unknown }
+        assert rtc_classify([b.to_u8(), 96]) == want
+    }
+    assert rtc_classify([0x80, 200]) == .Rtcp && rtc_classify([0x80, 206]) == .Rtcp
+    // A marked Opus packet is not RTCP.
+    assert rtc_classify([0x80, 0x80 | 111]) == .Rtp
+    assert rtc_classify("") == .Unknown && rtc_classify([0x80]) == .Unknown
+}
+
+test "rtp: bundled packets find their section by MID, then source, then type" {
+    let b = RtpBundle.new(.Some(3))
+    b.section("ab", [96, 97])?
+    b.section("0", [111, 97])?
+    let tagged = rtp_t_packet()
+    tagged.extension = .Some(RtpExtension { profile: 0xbede, data: [0x31, 'a', 'b', 0] })
+    assert b.route(tagged) == .Some("ab")
+    let later = rtp_t_packet()
+    later.extension = .None
+    later.payload_type = 97
+    assert b.route(later) == .Some("ab")
+    // Payload type 97 is in both sections, so an unknown source is not guessed.
+    later.ssrc = 5
+    assert b.route(later) is .None
+    later.payload_type = 111
+    assert b.route(later) == .Some("0")
+    let odd = rtp_t_packet()
+    odd.ssrc = 6
+    odd.extension = .Some(RtpExtension { profile: 0xbede, data: [0x31, 'z', 'z', 0] })
+    assert b.route(odd) is .None
+}
+
+test "rtp: random packets never trap" (seed: u64, mut t: std.Tape) {
+    for _ in 0..24 {
+        let raw = t.bytes(80)
+        if raw.len() > 0 { raw[0] = 0x80 | (raw[0] & 0x3f) }
+        let _ = try {
+            let p = RtpPacket.parse(raw.view_of())?
+            if p.extension is .Some(x) { let _ = x.elements()? }
+            true
+        } catch { _ => false }
+        let _ = rtc_classify(raw.view_of())
+    }
+}

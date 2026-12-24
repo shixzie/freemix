@@ -1,0 +1,146 @@
+namespace freemixd_main
+
+// Where the drawing is seen: over Program, on one output and not another, as a
+// layer of a scene, and over a replay that stands still. The frames are drawn
+// by the real desk and mixed by the real renderer. No display or network.
+
+priv const DRR_W: u64 = 64
+priv const DRR_H: u64 = 48
+
+priv fn drr_id(n: u64) -> freemix.types.InputId { freemix.types.InputId { value: n } }
+
+/// Red where the line of `draw_line` runs, and something else beside it.
+priv fn drr_marked(f: freemix.types.RawVideo) -> bool {
+    let at = (14 * DRR_W + 32) * 4
+    let away = (40 * DRR_W + 32) * 4
+    f.data[at..at + 3] == [255u8, 0, 0] && f.data[away..away + 3] != [255u8, 0, 0]
+}
+
+/// The desk's picture of one red line.
+priv fn drr_frames(p: freemix.model.Project, show: freemix.engine.ShowState) -> Vec<freemix.render.SourceFrame>
+    needs { TelestratorDesk } fails { MediaError, freemix.telestrator_web.InkFault } {
+    let who = draw_caller(1, .Graphics)
+    let frames: Vec<freemix.render.SourceFrame> = []
+    let feed = prepare_telestrator(draw_launch(), show, p, mut frames)?
+    let seat = TelestratorDesk.act(who, freemix.telestrator_web.InkAsk { op: "join" }, 0)?.reply.seat
+    let _ = TelestratorDesk.act(who, draw_line(seat, 1, "line", 0xff0000), 0)?
+    telestrator_tick(mut feed, show, p.settings.video, 10, mut frames)
+    move frames
+}
+
+test "telestrator live: the stream can carry the drawing while the venue screen stays clean" {
+    let p = draw_project()?
+    let show = freemix.engine.from_project(p)?
+    for n in 1..=3 { p.outputs.push(freemix.model.Output { id: freemix.types.OutputId { value: 90 + n } }) }
+    let slots: [freemix.model.LogicalOutputSlot; 3] = [1, 2, 3]
+    let policies: [freemix.model.LogicalOverlayPolicy; 3] = [.Routed, .Routed, .Clean]
+    for i in 0..3 {
+        p.logical_outputs.push(freemix.model.LogicalOutputConfig {
+            slot: slots[i], output: freemix.types.OutputId { value: 91 + i }, source: .Program, overlays: policies[i].clone() })
+    }
+    show.switcher.mixes[0].preview = .Some(.Input(drr_id(2)))
+    show.switcher.overlays[0].take(drr_id(DRAW_INPUT))
+    // Channel 1, which carries the drawing, goes to the stream (91) only.
+    show.switcher.overlays[0].set_output_inclusion(freemix.types.OutputId { value: 91 }, true)
+    provide { TelestratorDesk.Live(telestrator_seed(draw_launch(), p, 1_000)), freemix.metal.MetalCompositor.Unavailable } {
+        let frames = drr_frames(p, show)?
+        let seen: Vec<bool> = []
+        for n in 91..=93u64 {
+            seen.push(drr_marked(freemix.live_video.render_output_local(mut freemix.live_video.Cache.new(), show, p, frames.view_of(),
+                freemix.types.OutputId { value: n }, DRR_W, DRR_H)?))
+        }
+        assert seen == [true, false, false]
+        assert drr_marked(freemix.live_video.render_local(mut freemix.live_video.Cache.new(), show, p, frames.view_of(), .Program, DRR_W, DRR_H)?)
+        assert !drr_marked(freemix.live_video.render_local(mut freemix.live_video.Cache.new(), show, p, frames.view_of(), .Preview, DRR_W, DRR_H)?)
+    }
+}
+
+test "telestrator live: a replay that stands still keeps its picture while marks are drawn over it" {
+    let p = draw_project()?
+    let show = freemix.engine.from_project(p)?
+    show.inputs[1].source = .Replay
+    show.switcher.mixes[0].program = .Input(drr_id(2))
+    show.switcher.overlays[0].take(drr_id(DRAW_INPUT))
+    provide { TelestratorDesk.Live(telestrator_seed(draw_launch(), p, 1_000)), freemix.metal.MetalCompositor.Unavailable } {
+        let who = draw_caller(1, .Graphics)
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let feed = prepare_telestrator(draw_launch(), show, p, mut frames)?
+        // The frame the deck holds while it is paused: a green one.
+        let held: Vec<u8> = []
+        for _ in 0..DRR_W * DRR_H { for b in [0u8, 160, 0, 255] { held.push(b) } }
+        let format = p.settings.video
+        format.pixel = .Rgba8
+        put_picture(mut frames, 2, freemix.types.RawVideo { format, pts_ns: 0, duration_ns: 0, data: move held })
+        let cache = freemix.live_video.Cache.new()
+        let before = freemix.live_video.render_local(mut cache, show, p, frames.view_of(), .Program, DRR_W, DRR_H)?
+        let away = (40 * DRR_W + 32) * 4
+        let mark = (14 * DRR_W + 32) * 4
+        assert before.data[mark..mark + 3] == before.data[away..away + 3]
+        let seat = TelestratorDesk.act(who, freemix.telestrator_web.InkAsk { op: "join" }, 0)?.reply.seat
+        for (n, color, want) in [(1u64, 0xff0000u32, [255u8, 0, 0]), (2, 0x0000ff, [0, 0, 255])] {
+            let _ = TelestratorDesk.act(who, draw_line(seat, n, "line", color), n * 100)?
+            show.current_frame += 1
+            telestrator_tick(mut feed, show, p.settings.video, n * 100, mut frames)
+            let drawn = freemix.live_video.render_local(mut cache, show, p, frames.view_of(), .Program, DRR_W, DRR_H)?
+            assert drawn.data[mark..mark + 3] == want && drawn.data[away..away + 4] == before.data[away..away + 4]
+        }
+    }
+}
+
+test "telestrator live: the drawing is a transparent layer of a scene" {
+    let p = draw_project()?
+    let show = freemix.engine.from_project(p)?
+    let layers: Vec<freemix.model.Layer> = []
+    for (n, input) in [(1u64, 3u64), (2, DRAW_INPUT)] {
+        layers.push(freemix.model.Layer {
+            id: freemix.types.LayerId { value: n }, source: .Input { id: drr_id(input) }, z_order: n.to_i32(),
+            geometry: freemix.model.LayerGeometry { translation_x: 0, translation_y: 0, width: DRR_W.to_u32(), height: DRR_H.to_u32() }
+        })
+    }
+    let scene = freemix.types.SceneId { value: 1 }
+    show.scenes = [freemix.model.Scene { id: scene, layers }]
+    provide { TelestratorDesk.Live(telestrator_seed(draw_launch(), p, 1_000)), freemix.metal.MetalCompositor.Unavailable } {
+        let frames = drr_frames(p, show)?
+        let whole = freemix.live_video.render_local(mut freemix.live_video.Cache.new(), show, p, frames.view_of(), .Scene(scene), DRR_W, DRR_H)?
+        show.scenes[0].layers.truncate(1)
+        let bare = freemix.live_video.render_local(mut freemix.live_video.Cache.new(), show, p, frames.view_of(), .Scene(scene), DRR_W, DRR_H)?
+        let away = (40 * DRR_W + 32) * 4
+        assert drr_marked(whole) && !drr_marked(bare) && whole.data[away..away + 4] == bare.data[away..away + 4]
+    }
+}
+
+test "telestrator live: the page learns the show's buttons, its images and the pointer's time" {
+    let p = draw_project()?
+    let show = freemix.engine.from_project(p)?
+    let who = draw_caller(1, .Graphics)
+    show.draw_boards = [freemix.model.DrawBoard { input: drr_id(DRAW_INPUT), laser_ms: 400, buttons: [
+        freemix.model.DrawButton { slot: 3, label: "Hide", action: .Toggle }, freemix.model.DrawButton { slot: 9, action: .Shortcut { shortcut: 44 } }] }]
+    show.inputs[2].saved_kind = .Some(.Image { config: freemix.model.ImageInputConfig {} })
+    show.inputs[2].name = "Logo"
+    provide { TelestratorDesk.Live(telestrator_seed(draw_launch(), p, 1_000)) } {
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let feed = prepare_telestrator(draw_launch(), show, p, mut frames)?
+        // Half of the logo is clear and must not darken the rest.
+        let pixels: Vec<u8> = []
+        for y in 0..32 { for _ in 0..600 { for b in (if y < 16 { [0u8, 200, 40, 255] } else { [9u8, 9, 9, 0] }) { pixels.push(b) } } }
+        let format = p.settings.video
+        format.pixel = .Rgba8
+        format.dims = freemix.types.VideoDimensions { width: 600, height: 32 }
+        put_picture(mut frames, 3, freemix.types.RawVideo { format, pts_ns: 0, duration_ns: 0, data: move pixels })
+        telestrator_tick(mut feed, show, p.settings.video, 10, mut frames)
+        let state = TelestratorDesk.view(who, 0, .None, 10)?
+        assert state.laser_ms == 400 && state.buttons.map { b => b.ready } == [true, false]
+        assert state.stamps.len() == 1 && state.stamps[0].name == "Logo" && state.stamps[0].width == 256
+        let .Some((width, height, data)) = TelestratorDesk.picture(who, state.stamps[0].key, 0) else { assert false; return }
+        assert data[0..4] == [0u8, 200, 40, 255] && data[(width * height - 1) * 4 + 3] == 0
+        // The same picture is not offered again, and a pressed button hides the marks for an operator only.
+        telestrator_tick(mut feed, show, p.settings.video, 20, mut frames)
+        assert TelestratorDesk.view(who, 0, .None, 20)?.stamps.len() == 1
+        let press = freemix.telestrator_web.InkAsk { op: "button", slot: 3 }
+        assert (try TelestratorDesk.act(who, press, 30)) is .Err(.Denied)
+        let _ = TelestratorDesk.act(draw_caller(2, .Operator), press, 30)?
+        assert !TelestratorDesk.view(who, 0, .None, 30)?.shown
+        let absent = freemix.telestrator_web.InkAsk { op: "button", slot: 9 }
+        assert (try TelestratorDesk.act(draw_caller(2, .Operator), absent, 40)) is .Err(.NoButton)
+    }
+}

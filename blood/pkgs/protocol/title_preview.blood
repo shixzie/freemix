@@ -47,6 +47,21 @@ pub enum WireTitleTextWarning {
     TextTooComplex { element: u64 }
 }
 
+/// A drawing that does not show all of its file. `name` is an SVG word such as
+/// `filter`, or a word for what else is amiss: `reference`, `style`, `empty`
+/// or `other`. Text of the file itself, such as its ids, never appears.
+@derive(Eq, Show, std.Json)
+pub enum WireTitleDrawingWarning {
+    LeftOut { element: u64, name: str }
+    /// It has too much detail to draw in one frame.
+    DrawingTooComplex { element: u64 }
+    DrawingUnreadable { element: u64 }
+    /// There were more. Only as the last one.
+    More
+}
+
+pub const MAX_DRAWING_WARNING_NAME: u64 = 32
+
 @derive(Eq, Show, std.Json)
 pub struct TitlePreviewPart {
     pub request_id: str
@@ -67,6 +82,8 @@ pub struct TitlePreviewPart {
     /// from `warnings`, whose readers refuse a variant they do not know.
     @std.Json(omit_empty: true) pub text_warnings: Vec<WireTitleTextWarning> = []
     pub text_warnings_truncated: bool = false
+    /// Only in the first part, and sent only when there are any.
+    @std.Json(omit_empty: true) pub drawing_warnings: Vec<WireTitleDrawingWarning> = []
     pub data: MonitorBytes
 }
 
@@ -82,6 +99,7 @@ pub struct TitlePreviewPicture {
     pub warnings_truncated: bool
     pub text_warnings: Vec<WireTitleTextWarning> = []
     pub text_warnings_truncated: bool = false
+    pub drawing_warnings: Vec<WireTitleDrawingWarning> = []
 }
 
 /// Why there is no picture. Each has one fixed text, so that no refusal can
@@ -162,6 +180,25 @@ priv fn check_text_warnings(warnings: [WireTitleTextWarning], truncated: bool) f
     if warnings.len() > MAX_TITLE_PREVIEW_WARNINGS || (truncated && warnings.is_empty()) { fail bad_preview("text_warnings") }
 }
 
+/// Whether a drawing warning may carry `name`.
+pub fn drawing_warning_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_DRAWING_WARNING_NAME { return false }
+    for c in std.bytes.of_str(name) { if !((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45) { return false } }
+    true
+}
+
+priv fn check_drawing_warnings(warnings: [WireTitleDrawingWarning]) fails { WireError } {
+    if warnings.len() > MAX_TITLE_PREVIEW_WARNINGS { fail bad_preview("drawing_warnings") }
+    for i in 0..warnings.len() {
+        let sound = match warnings[i] {
+            .LeftOut { name, .. } => drawing_warning_name(name)
+            .More => i > 0 && i + 1 == warnings.len()
+            _ => true
+        }
+        if !sound { fail bad_preview("drawing_warnings") }
+    }
+}
+
 /// The start of a PNG of exactly this size: its signature and header chunk.
 priv fn preview_png_starts(data: [u8], width: u16, height: u16) -> bool {
     let w = width.to_u64()
@@ -186,10 +223,12 @@ pub fn TitlePreviewPart.validate(p: TitlePreviewPart) fails { WireError } {
     if p.part == 0 {
         check_preview_warnings(p.warnings, p.warnings_truncated)?
         check_text_warnings(p.text_warnings, p.text_warnings_truncated)?
+        check_drawing_warnings(p.drawing_warnings)?
         if !preview_png_starts(p.data.raw, p.width, p.height) { fail bad_preview("data") }
     } else if !p.warnings.is_empty() || p.warnings_truncated {
         fail bad_preview("warnings")
     } else if !p.text_warnings.is_empty() || p.text_warnings_truncated { fail bad_preview("text_warnings") }
+    else if !p.drawing_warnings.is_empty() { fail bad_preview("drawing_warnings") }
 }
 
 /// Splits a picture into the parts to send, in order.
@@ -207,6 +246,7 @@ pub fn TitlePreviewPicture.parts(p: TitlePreviewPicture, server: ServerIdentity,
             warnings: if i == 0 { p.warnings.clone() } else { [] }, warnings_truncated: i == 0 && p.warnings_truncated,
             text_warnings: if i == 0 { p.text_warnings.clone() } else { [] },
             text_warnings_truncated: i == 0 && p.text_warnings_truncated,
+            drawing_warnings: if i == 0 { p.drawing_warnings.clone() } else { [] },
             data: MonitorBytes { raw: p.png[start..std.num.min(bytes, start + MAX_TITLE_PREVIEW_PART_BYTES)].to_vec() },
         }
         part.validate()?
@@ -231,6 +271,7 @@ pub struct TitlePreviewAssembly {
     priv warnings_truncated: bool = false
     priv text_warnings: Vec<WireTitleTextWarning> = []
     priv text_warnings_truncated: bool = false
+    priv drawing_warnings: Vec<WireTitleDrawingWarning> = []
     priv png: Vec<u8> = []
     priv closed: bool = false
 }
@@ -272,6 +313,7 @@ pub fn TitlePreviewAssembly.add(mut a: TitlePreviewAssembly, part: TitlePreviewP
         a.warnings_truncated = part.warnings_truncated
         a.text_warnings = part.text_warnings.clone()
         a.text_warnings_truncated = part.text_warnings_truncated
+        a.drawing_warnings = part.drawing_warnings.clone()
     }
     for b in part.data.raw { a.png.push(b) }
     a.next += 1
@@ -281,5 +323,6 @@ pub fn TitlePreviewAssembly.add(mut a: TitlePreviewAssembly, part: TitlePreviewP
         input: a.input, live_revision: a.live_revision, width: a.width, height: a.height,
         png: std.mem.take(mut a.png), warnings: std.mem.take(mut a.warnings), warnings_truncated: a.warnings_truncated,
         text_warnings: std.mem.take(mut a.text_warnings), text_warnings_truncated: a.text_warnings_truncated,
+        drawing_warnings: std.mem.take(mut a.drawing_warnings),
     })
 }

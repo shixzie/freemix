@@ -1,0 +1,64 @@
+namespace freemixd_main
+
+// Languages of the pages in a browser. `--locale-dir` names a folder with
+// files such as de.po; without it they come from the app itself, if it has
+// any. A file with mistakes never keeps the daemon from starting.
+
+priv const LOCALE_OPTION: str = "--locale-dir"
+priv const LOCALE_HELP: str = "  --locale-dir DIR               translated texts for the web pages, one TAG.po for each language\n"
+
+/// Takes the option out of `args`.
+priv fn take_locale_option(args: Vec<str>) -> (Vec<str>, Option<str>) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let dir: Option<str> = .None
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at].clone()
+        at += 1
+        if raw != LOCALE_OPTION && !raw.starts_with("${LOCALE_OPTION}=") {
+            rest.push(raw)
+            continue
+        }
+        if dir.is_some() { fail talk_option_error("duplicate option `${LOCALE_OPTION}`") }
+        let value = ""
+        if raw != LOCALE_OPTION { value = raw[LOCALE_OPTION.len() + 1..raw.len()].clone() }
+        else if at < args.len() && !args[at].starts_with("--") {
+            value = args[at].clone()
+            at += 1
+        }
+        if value.is_empty() { fail talk_option_error("missing value for ${LOCALE_OPTION}") }
+        dir = .Some(value)
+    }
+    (rest, dir)
+}
+
+priv fn with_locales(options: DaemonRuntimeOptions) -> DaemonRuntimeOptions needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    DaemonRuntimeOptions { locales: freemix.catalog_files.locale_dir(options.locales, std.sys.Env.var("FREEMIX_LOCALE_DIR")), ..options.clone() }
+}
+
+priv fn page_catalogs(dir: Option<str>) -> Vec<freemix.catalog.Catalog> needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(path) = dir else { return [] }
+    let (files, problems) = freemix.catalog_files.load_catalogs(path)
+    for problem in problems { std.sys.Stdio.eprintln("freemixd: language file ${problem.message()}") }
+    files
+}
+
+/// Both built-in languages need no files. For another tag the texts stay as
+/// they are until `PageLanguages` fills them in.
+priv fn page_in_words(response: http.Response, lang: str) -> http.Response {
+    if lang == "" || lang == "en" || lang == "es" { freemix.gateway.spoken(response, lang == "es") } else { response.clone() }
+}
+
+/// The guest and drawing pages in a loaded language. Mount it outside both.
+priv layer PageLanguages: http.App needs { http.App, freemix.catalog.Catalogs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.bytes.to_str(req.path()) ?? ""
+        let surface = if path == "/guest" { "guest" } else if path == freemix.telestrator_web.INK_PAGE { "draw" } else { "" }
+        let wanted = freemix.api.form_field(std.bytes.to_str(req.query()) ?? "", "lang") ?? ""
+        let response = http.App.handle(mut req)
+        if surface.is_empty() { return response }
+        freemix.gateway.localized(response, freemix.catalog.Catalogs.resolve(wanted) ?? "en", surface)
+    }
+}

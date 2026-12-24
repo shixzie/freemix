@@ -152,11 +152,13 @@ pub enum StrokeKind {
     Image
     Text
     Eraser
+    /// A translucent pen. Overlaps within one mark do not add up.
+    Highlighter
 }
 
 /// Whether a finalized stroke of this kind needs a start and an end point.
 pub fn StrokeKind.requires_two_points(kind: StrokeKind) -> bool {
-    !(kind is .Freehand | .Eraser)
+    !(kind is .Freehand | .Eraser | .Highlighter)
 }
 
 /// A non-premultiplied RGBA8 image a stroke stamps into its bounding box.
@@ -254,6 +256,12 @@ pub struct Stroke {
     priv image: Option<ImageStamp>
     priv text: Option<TextStamp>
     priv finalized: bool
+    /// Pen pressure of each point, or empty where the device has none.
+    priv pressure: Vec<u8> = []
+    /// The input an image came from.
+    priv source: u64 = 0
+    /// The version of a live board that last added this stroke.
+    priv touched: u64 = 0
 }
 
 priv fn validate_points(points: [Point]) -> () fails { ModelError } {
@@ -356,7 +364,7 @@ pub fn Stroke.is_finalized(stroke: Stroke) -> bool { stroke.finalized }
 pub fn stroke_validate(stroke: Stroke, max_points: u64) -> () fails { ModelError } {
     stroke_style_validate(stroke.style)?
     validate_points(stroke.points.view_of())?
-    if stroke.kind == .Image && stroke.image.is_none() {
+    if stroke.kind == .Image && stroke.image.is_none() && stroke.source == 0 {
         fail ModelError.ImageRequired
     }
     if stroke.kind != .Image && stroke.image.is_some() {

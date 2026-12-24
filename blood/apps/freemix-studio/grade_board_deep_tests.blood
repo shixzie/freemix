@@ -1,0 +1,70 @@
+namespace freemix_studio_main
+
+priv fn gdt_page() -> GbState {
+    let s = gbt_page()
+    s.asked = true
+    gb_press(mut s, GB_DEEP, 1)
+    s
+}
+
+test "grade depth: wheels, curves and the LUT are typed into the draft and sent with it" {
+    let s = gdt_page()
+    assert s.deep && gb_field_open(s, .Wheel(0)) && !gb_field_open(s, .LutMix)
+    assert gb_type(mut s, .Wheel(9), "1,25") && gb_type(mut s, .Wheel(3), "-0.05") && gb_type(mut s, .WheelSaturation, "120")
+    assert gb_type(mut s, .Curve(0), "0,0 5000,6000 10000,10000")
+    gb_press(mut s, GB_LUT_ROW, 1)
+    assert s.lut == 1 && gb_refusal(s, GB_LUT_USE).is_empty()
+    gb_press(mut s, GB_LUT_USE, 1)
+    assert gb_type(mut s, .LutMix, "35") && gb_refusal(s, GB_LUT_REMOVE).contains("uses this LUT")
+    let .Some(.Set { target, values }) = gbt_sent(mut s, GB_APPLY) else { assert false; return }
+    let wheels = freemix.color.GradeWheels.neutral()
+    wheels.gain.red = 1_250_000
+    wheels.lift.blue = -50_000
+    wheels.saturation = 1_200_000
+    assert target == .Input { input: 1 } && values == freemix.protocol.GradeDeskValues { depth: .Some(freemix.color.GradeDepth { wheels: .Some(wheels),
+        curves: .Some(freemix.color.GradeCurveSet { master: freemix.color.grade_curve("0,0 5000,6000 10000,10000") }),
+        lut: .Some(freemix.color.GradeLutUse { lut: 1, mix: 350 }) }), ..gbt_values(200) }
+}
+
+test "grade depth: what a grade cannot have is refused, and undo and clear take parts back" {
+    let s = gdt_page()
+    for (field, text) in [(GbField.Wheel(4), "0"), (GbField.Wheel(0), "1.5"), (GbField.Wheel(9), "-1"), (GbField.WheelSaturation, "401"),
+        (GbField.Curve(1), "0,0 1"), (GbField.Curve(1), "0,0 5000,1 5000,2 10000,3"), (GbField.LutMix, "10"), (GbField.Wheel(0), "x")] {
+        assert !gb_type(mut s, field, text) && !s.drafted && gbt_both(gb_deep_need(field))
+    }
+    assert !gb_refusal(s, GB_DEEP_CLEAR).is_empty() && gb_type(mut s, .Wheel(12), "0.1") && gb_refusal(s, GB_DEEP_CLEAR).is_empty()
+    gb_press(mut s, GB_UNDO, 1)
+    assert s.values.depth.is_none()
+    assert gb_type(mut s, .Curve(2), "0,100 10000,10000") && s.values.depth.is_some()
+    // An empty curve is none.
+    assert gb_type(mut s, .Curve(2), "") && s.values.depth.is_none()
+    assert gb_type(mut s, .Wheel(12), "0.1")
+    gb_press(mut s, GB_DEEP_CLEAR, 1)
+    assert s.values == gbt_values(200)
+}
+
+test "grade depth: LUTs are imported and removed from the page" {
+    let s = gdt_page()
+    assert !gb_refusal(s, GB_LUT_IMPORT).is_empty()
+    assert gb_type(mut s, .LutAsset, "asset://looks/night.cube") && gb_type(mut s, .LutName, "Film") && gb_refusal(s, GB_LUT_IMPORT).contains("that name")
+    assert gb_type(mut s, .LutName, "Night")
+    assert gbt_sent(mut s, GB_LUT_IMPORT) == .Some(.LutImport { name: "Night", asset: "asset://looks/night.cube" })
+    s = gdt_page()
+    assert !gb_refusal(s, GB_LUT_REMOVE).is_empty()
+    gb_press(mut s, GB_LUT_ROW, 1)
+    gb_press(mut s, GB_LUT_REMOVE, 1)
+    assert s.confirm == GB_LUT_REMOVE && s.flight.is_none()
+    gb_press(mut s, GB_LUT_REMOVE, 2)
+    assert gb_next(mut s) is .Some(.Send(order)) && order.command.operation == (.LutRemove { lut: 1 })
+}
+
+test "grade depth: every new field and button speaks English and Spanish" {
+    for field in GB_FIELDS {
+        if field is .Exposure | .Contrast | .Saturation | .Temperature | .Tint | .Name | .Scene { continue }
+        assert gbt_both(gb_deep_name(field)) && gbt_both(gb_deep_help(field)) && gbt_both(gb_deep_need(field))
+    }
+    for title in GB_WHEEL_NAMES { assert gbt_both(title) }
+    let v = gbt_values()
+    v.depth = .Some(freemix.color.GradeDepth { wheels: .Some(freemix.color.GradeWheels.neutral()), lut: .Some(freemix.color.GradeLutUse { lut: 1, mix: 355 }) })
+    assert gb_deep_summary(v, .En) == " · wheels · LUT 1, 35.5 %" && gb_deep_summary(v, .Es).contains("ruedas")
+}

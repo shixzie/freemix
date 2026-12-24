@@ -1,0 +1,150 @@
+namespace freemix.live_replay
+
+// Reel clips by their IDs: edits of one clip, what an edit keeps of a clip it
+// names, and the undo history of all reels.
+
+/// Reel changes that can be taken back.
+pub const REEL_HISTORY: u64 = 32
+
+/// One change of one reel. Nothing before means it was new, nothing after that
+/// it was deleted.
+priv struct ReelStep {
+    reel: freemix.replay.ReelId
+    before: Option<freemix.replay.NamedReel>
+    after: Option<freemix.replay.NamedReel>
+}
+
+priv struct ReelHistory {
+    done: Vec<ReelStep> = []
+    undone: Vec<ReelStep> = []
+}
+
+/// Call after a reel changed, with what it was.
+priv fn note_reel(mut w: Worker, reel: freemix.replay.ReelId, before: Option<freemix.replay.NamedReel>) {
+    let after = freemix.replay.ReplayState.reel(w.store.state, reel)
+    if after == before { return }
+    w.reels.undone = []
+    if w.reels.done.len() >= REEL_HISTORY { let _ = w.reels.done.try_remove(0) }
+    w.reels.done.push(ReelStep { reel, before: before.clone(), after })
+}
+
+/// Puts a reel back as it was, with the clip IDs it had then.
+priv fn step_reel_history(mut w: Worker, forward: bool) -> ReplayDone needs { std.sys.Fs } fails { LiveReplayError } {
+    let steps = if forward { w.reels.undone.len() } else { w.reels.done.len() }
+    if steps == 0 { refuse(if forward { "there is no reel change to redo" } else { "there is no reel change to undo" })? }
+    let (id, from, to) = if forward {
+        let s = w.reels.undone[steps - 1].clone()
+        (s.reel, s.before, s.after)
+    } else {
+        let s = w.reels.done[steps - 1].clone()
+        (s.reel, s.after, s.before)
+    }
+    if freemix.replay.ReplayState.reel(w.store.state, id) != from { refuse("reel ${id.value} was changed since")? }
+    if to is .Some(reel) {
+        // An event may have been deleted while no reel used it.
+        if (try freemix.replay.ReelTimeline.compile(reel.timeline, w.store.state.events)) is .Err(e) { refuse(reel_text(e))? }
+        check_reel_room(w.store.state.reels, id, reel.timeline.clips.len())?
+        let put: Option<()> = try freemix.replay.ReplayState.put_reel(mut w.store.state, reel)
+        if put is .None { refuse("the reel cannot be put back")? }
+    } else if (try freemix.replay.ReplayState.remove_reel(mut w.store.state, id)).is_err() { refuse("there is no reel ${id.value}")? }
+    if forward {
+        if w.reels.undone.try_pop() is .Some(s) { w.reels.done.push(move s) }
+    } else if w.reels.done.try_pop() is .Some(s) { w.reels.undone.push(move s) }
+    save_done(mut w, .Reel(id))?
+}
+
+/// True when whoever made this reel version knows clip IDs.
+priv fn names_clips(t: freemix.replay.ReelTimeline) -> bool {
+    for c in t.clips { if c.id.is_named() { return true } }
+    false
+}
+
+priv fn clip_named(t: freemix.replay.ReelTimeline, id: freemix.replay.HighlightId) -> Option<freemix.replay.ReelClipSpec> {
+    for c in t.clips { if c.id == id { return .Some(c) } }
+    .None
+}
+
+/// Carries over what a status does not show of each clip that is named.
+priv fn keep_named(old: freemix.replay.ReelTimeline, mut next: freemix.replay.ReelTimeline, rate: TickRate) {
+    for c in mut next.clips {
+        let .Some(from) = clip_named(old, c.id) else { continue }
+        c.program_audio = from.program_audio
+        // Another event or angle has other frames, so its trims are what was asked for.
+        if !same_shot(from, c) { continue }
+        let trims = single_trims(from, c, rate)
+        c.trim_in_nanos = trims.0
+        c.trim_out_nanos = trims.1
+    }
+}
+
+priv fn clip_place(t: freemix.replay.ReelTimeline, clip: freemix.protocol.ReelClipRef, fingerprint: Option<u64>) -> u64 fails { LiveReplayError } {
+    match clip {
+        .Id { id } => {
+            for i in 0..t.clips.len() { if t.clips[i].id.value == id { return i } }
+            refuse("clip ${id} is not in the reel")?
+        }
+        .Position { position, fingerprint: read } => {
+            if fingerprint != .Some(read) { refuse("the reel was changed; read it again")? }
+            if position.to_u64() < t.clips.len() { return position.to_u64() }
+            refuse("the reel has ${t.clips.len()} clips")?
+        }
+    }
+    0
+}
+
+/// The reel after an edit of one clip.
+priv fn clip_edited(reel: freemix.replay.NamedReel, edit: freemix.protocol.ReelClipEdit, rate: TickRate)
+    -> freemix.replay.ReelTimeline fails { LiveReplayError } {
+    let next = reel.timeline.clone()
+    let shown: Option<u64> = .None
+    if reel_spec(rate, reel) is .Some(spec) { shown = .Some(spec.fingerprint()) }
+    let at = clip_place(next, edit.clip, shown)?
+    match edit.change {
+        .Remove => {
+            if next.clips.len() == 1 { refuse("it is the reel's only clip; delete the reel instead")? }
+            let _ = next.clips.try_remove(at)
+        }
+        .Move { to } => {
+            if to.to_u64() >= next.clips.len() { refuse("the reel has ${next.clips.len()} clips")? }
+            let moved = next.clips[at]
+            let rest: Vec<freemix.replay.ReelClipSpec> = []
+            for i in 0..next.clips.len() { if i != at { rest.push(next.clips[i]) } }
+            next.clips = []
+            for i in 0..=rest.len() {
+                if i == to.to_u64() { next.clips.push(moved) }
+                if i < rest.len() { next.clips.push(rest[i]) }
+            }
+        }
+        .Replace { clip } => {
+            let old = reel.timeline
+            let speed = match (try freemix.replay.ReelSpeed.new(clip.speed_percent.to_u64(), 100)) {
+                .Ok(x) => x,
+                .Err(_) => fail LiveReplayError.Refused { detail: "the clip's speed is not valid" },
+            }
+            next.clips[at] = freemix.replay.ReelClipSpec {
+                id: old.clips[at].id, event_id: wire_event(clip.event), angle: freemix.replay.CameraId { value: clip.angle.value }
+                trim_in_nanos: tick_ns(rate, clip.trim_in_frames.to_u64()), trim_out_nanos: tick_ns(rate, clip.trim_out_frames.to_u64())
+                speed, reverse: clip.reverse, program_audio: true
+                transition_in: if clip.dissolve_frames == 0 { .Cut } else { .Dissolve { frames: clip.dissolve_frames.to_u64() } }
+            }
+            keep_named(old, mut next, rate)
+        }
+    }
+    // Whatever is first now has nothing to dissolve from.
+    next.clips[0].transition_in = .Cut
+    next
+}
+
+priv fn edit_clip(mut w: Worker, edit: freemix.protocol.ReelClipEdit) -> ReplayDone needs { std.sys.Fs } fails { LiveReplayError } {
+    if !edit.is_valid() { refuse("the clip edit is not valid")? }
+    let id = freemix.replay.ReelId { value: edit.reel }
+    let .Some(reel) = freemix.replay.ReplayState.reel(w.store.state, id) else {
+        fail LiveReplayError.Refused { detail: "there is no reel ${edit.reel}" }
+    }
+    let changed = edit
+    if edit.change is .Replace { clip } {
+        let camera = event_angle(w.store.state.events, wire_event(clip.event), clip.angle.value)
+        changed.change = .Replace { clip: freemix.protocol.ReelClip { angle: freemix.protocol.WireInputId { value: camera.value }, ..clip } }
+    }
+    protect_reel(mut w, .Some(id), reel.name, clip_edited(reel, changed, w.rate)?)?
+}

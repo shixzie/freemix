@@ -288,12 +288,12 @@ test "vMix raw HTTP head router handles methods limits and exact responses" {
         api_id(1),
         api_id(1),
     )?
-    let cut = route_vmix_http_head("GET /?Function=Cut HTTP/1.1\r\nHost: x\r\n\r\n", state)
+    let cut = route_vmix_http_head("GET /?Function=Cut HTTP/1.1\r\nHost: x\r\n\r\n")
     match cut {
-        .Execute(translation) => assert translation == VmixTranslation.Protocol(freemix.protocol.CommandPayload.Cut),
+        .Execute(call) => assert call.op == .Cut,
         _ => assert false,
     }
-    let post = route_vmix_http_head("POST / HTTP/1.1\r\nHost: x\r\n\r\n", state)
+    let post = route_vmix_http_head("POST / HTTP/1.1\r\nHost: x\r\n\r\n")
     match post {
         .Reply { response } => {
             assert response.status == 405u16
@@ -303,7 +303,7 @@ test "vMix raw HTTP head router handles methods limits and exact responses" {
         }
         _ => assert false,
     }
-    let xml_decision = route_vmix_http_head("GET / HTTP/1.1\r\n\r\n", state)
+    let xml_decision = route_vmix_http_head("GET / HTTP/1.1\r\n\r\n")
     match xml_decision {
         .XmlState => {
             let response = render_vmix_http_decision(xml_decision, state, .None)
@@ -313,35 +313,35 @@ test "vMix raw HTTP head router handles methods limits and exact responses" {
         }
         _ => assert false,
     }
-    match route_vmix_http_head("GET / HTTP/1.1 extra\r\n\r\n", state) {
+    match route_vmix_http_head("GET / HTTP/1.1 extra\r\n\r\n") {
         .Reply { response } => assert response.status == 400u16 && response.body == "Error: malformed request",
         _ => assert false,
     }
     let huge = "GET / HTTP/1.1\r\nX: ${"a".repeat(MAX_HTTP_REQUEST_BYTES)}\r\n\r\n"
-    match route_vmix_http_head(huge, state) {
+    match route_vmix_http_head(huge) {
         .Reply { response } => assert response.status == 413u16 && response.body == "Error: request too large",
         _ => assert false,
     }
-    match route_vmix_http_head("GET /?Function=PreviewInput&Input=%GG HTTP/1.1\r\n\r\n", state) {
+    match route_vmix_http_head("GET /?Function=PreviewInput&Input=%GG HTTP/1.1\r\n\r\n") {
         .Reply { response } => {
-            assert response.status == 200u16
+            assert response.status == 500u16
             assert response.body == "Error: invalid percent encoding"
         }
         _ => assert false,
     }
-    match route_vmix_http_head("GET /?Function=Cut HTTP/1.1\r\n\r\n", state) {
-        .Execute(translation) => {
-            let response = render_vmix_http_decision(VmixHttpDecision.Execute(translation), state, .None)
+    match route_vmix_http_head("GET /?Function=Cut HTTP/1.1\r\n\r\n") {
+        .Execute(call) => {
+            let response = render_vmix_http_decision(VmixHttpDecision.Execute(call), state, .None)
             assert response.status == 200u16 && response.body == "OK"
             assert response.content_type == "text/plain; charset=utf-8"
         }
         _ => assert false,
     }
     let err = render_vmix_http_decision(
-        VmixHttpDecision.Execute(VmixTranslation.Protocol(freemix.protocol.CommandPayload.Cut)),
+        VmixHttpDecision.Execute(VmixCall { function: "Cut", op: .Cut, parameters: [] }),
         state,
         Option<str>.Some("line\r\nbreak".clone()),
     )
-    assert err.body == "Error: line  break"
-    assert route_vmix_http("POST", "/api", state) is .Reply { .. }
+    assert err.body == "Error: line  break" && err.status == 500
+    assert route_vmix_http("POST", "/api") is .Reply { .. }
 }

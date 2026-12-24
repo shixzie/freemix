@@ -1,0 +1,475 @@
+namespace freemix_studio_main
+
+// The Browser page's controls, its session and its mount. The session has a
+// connection of its own, like Plugins. What a control means and why it is off
+// is decided in `freemix.ui`. Every operation is written at most once, and
+// typed text and addresses are in no message, log or explanation.
+
+priv const BW_FIRST: i64 = 3101
+priv const BW_REFRESH: i64 = 3101
+priv const BW_OPEN: i64 = 3102
+priv const BW_SAVE: i64 = 3103
+priv const BW_RELOAD: i64 = 3104
+priv const BW_BACK: i64 = 3105
+priv const BW_FORWARD: i64 = 3106
+priv const BW_HOME: i64 = 3107
+priv const BW_CLICK: i64 = 3108
+priv const BW_UP: i64 = 3109
+priv const BW_DOWN: i64 = 3110
+priv const BW_TOP: i64 = 3111
+priv const BW_BOTTOM: i64 = 3112
+priv const BW_TYPE: i64 = 3113
+priv const BW_ENTER: i64 = 3114
+priv const BW_TAB: i64 = 3115
+priv const BW_ESCAPE: i64 = 3116
+priv const BW_ZOOM_OUT: i64 = 3117
+priv const BW_ZOOM_IN: i64 = 3118
+priv const BW_MUTE: i64 = 3119
+priv const BW_LAST: i64 = 3199
+
+priv const BROWSER_JOB_ROOM: u64 = 8
+priv const BROWSER_FRAME_ROOM: u64 = 2
+priv const BROWSER_LINK_COMMAND_MS: u64 = 8_000
+priv const BROWSER_LINK_POLL_MS: u64 = 1_000
+
+/// None: Refresh, or no control of this page.
+priv fn browser_desk_act(tag: i64) -> Option<freemix.ui.BrowserDeskAct> {
+    .Some(match tag {
+        BW_OPEN => .Open, BW_SAVE => .Save, BW_RELOAD => .Reload, BW_BACK => .Back, BW_FORWARD => .Forward, BW_HOME => .Home, BW_CLICK => .Click,
+        BW_UP => .Up, BW_DOWN => .Down, BW_TOP => .Top, BW_BOTTOM => .Bottom, BW_TYPE => .Type, BW_ENTER => .Enter, BW_TAB => .Tab,
+        BW_ESCAPE => .Escape, BW_ZOOM_OUT => .ZoomOut, BW_ZOOM_IN => .ZoomIn, BW_MUTE => .Mute,
+        _ => return .None,
+    })
+}
+
+// ---- Words ---------------------------------------------------------------
+
+/// Title and explanation of a button.
+priv fn browser_desk_words(tag: i64) -> (freemix.ui.GuideText, freemix.ui.GuideText) {
+    match tag {
+        BW_OPEN => (freemix.ui.guide_text("Open now", "Abrir ahora"), freemix.ui.guide_text("Opens this address on the live page, for this run only.", "Abre esta dirección en la página en vivo, solo en esta sesión.")),
+        BW_SAVE => (freemix.ui.guide_text("Save to project", "Guardar en el proyecto"), freemix.ui.guide_text("Press twice. Saves the address and ends the live page until the server starts again.", "Pulsa dos veces. Guarda la dirección y termina la página en vivo hasta reiniciar el servidor.")),
+        BW_RELOAD => (freemix.ui.guide_text("Reload page", "Recargar página"), freemix.ui.guide_text("Loads the last opened address again.", "Vuelve a cargar la última dirección abierta.")),
+        BW_BACK => (freemix.ui.guide_text("Page back", "Página anterior"), freemix.ui.guide_text("Steps back through the addresses opened here.", "Retrocede por las direcciones abiertas aquí.")),
+        BW_FORWARD => (freemix.ui.guide_text("Page forward", "Página siguiente"), freemix.ui.guide_text("Steps forward through the addresses opened here.", "Avanza por las direcciones abiertas aquí.")),
+        BW_HOME => (freemix.ui.guide_text("Page home", "Página inicial"), freemix.ui.guide_text("Returns to the approved address and zoom.", "Vuelve a la dirección y al zoom aprobados.")),
+        BW_CLICK => (freemix.ui.guide_text("Click there", "Hacer clic ahí"), freemix.ui.guide_text("Clicks the page at X and Y. A page can sign in, post or buy.", "Hace clic en X e Y. Una página puede iniciar sesión, publicar o comprar.")),
+        BW_UP => (freemix.ui.guide_text("Scroll up", "Subir"), freemix.ui.guide_text("Turns the wheel up.", "Gira la rueda hacia arriba.")),
+        BW_DOWN => (freemix.ui.guide_text("Scroll down", "Bajar"), freemix.ui.guide_text("Turns the wheel down.", "Gira la rueda hacia abajo.")),
+        BW_TOP => (freemix.ui.guide_text("Page top", "Inicio de la página"), freemix.ui.guide_text("Presses Home in the page.", "Pulsa Inicio en la página.")),
+        BW_BOTTOM => (freemix.ui.guide_text("Page bottom", "Final de la página"), freemix.ui.guide_text("Presses End in the page.", "Pulsa Fin en la página.")),
+        BW_TYPE => (freemix.ui.guide_text("Type text", "Escribir texto"), freemix.ui.guide_text("Types the text into the page's active field. It is not saved or logged.", "Escribe el texto en el campo activo de la página. No se guarda ni se registra.")),
+        BW_ENTER => (freemix.ui.guide_text("Press Enter", "Pulsar Intro"), freemix.ui.guide_text("Presses Enter in the page.", "Pulsa Intro en la página.")),
+        BW_TAB => (freemix.ui.guide_text("Next page field", "Campo siguiente"), freemix.ui.guide_text("Presses Tab in the page.", "Pulsa Tabulador en la página.")),
+        BW_ESCAPE => (freemix.ui.guide_text("Dismiss in page", "Cerrar en la página"), freemix.ui.guide_text("Presses Escape in the page.", "Pulsa Escape en la página.")),
+        BW_ZOOM_OUT => (freemix.ui.guide_text("Page zoom out", "Alejar página"), freemix.ui.guide_text("One step smaller, for this run only.", "Un paso menos, solo en esta sesión.")),
+        BW_ZOOM_IN => (freemix.ui.guide_text("Page zoom in", "Acercar página"), freemix.ui.guide_text("One step larger, for this run only.", "Un paso más, solo en esta sesión.")),
+        BW_MUTE => (freemix.ui.guide_text("Mute or unmute page", "Silenciar o activar página"), freemix.ui.guide_text("Silences the page's sound before the mixer.", "Silencia el sonido de la página antes del mezclador.")),
+        _ => (freemix.ui.guide_text("Refresh pages", "Leer páginas"), freemix.ui.guide_text("Reads the pages again.", "Vuelve a leer las páginas.")),
+    }
+}
+
+priv const BROWSER_DESK_IDS: [(str, i64); 19] = [("browser.refresh", BW_REFRESH), ("browser.open", BW_OPEN), ("browser.save", BW_SAVE), ("browser.reload", BW_RELOAD),
+    ("browser.back", BW_BACK), ("browser.forward", BW_FORWARD), ("browser.home", BW_HOME), ("browser.click", BW_CLICK), ("browser.up", BW_UP),
+    ("browser.down", BW_DOWN), ("browser.top", BW_TOP), ("browser.bottom", BW_BOTTOM), ("browser.type", BW_TYPE), ("browser.enter", BW_ENTER),
+    ("browser.tab", BW_TAB), ("browser.escape", BW_ESCAPE), ("browser.zoom.out", BW_ZOOM_OUT), ("browser.zoom.in", BW_ZOOM_IN), ("browser.mute", BW_MUTE)]
+priv const GUIDE_BROWSER_FIELDS: [str; 5] = ["browser.input", "browser.address", "browser.text", "browser.x", "browser.y"]
+
+priv fn browser_desk_guides(mut o: Vec<GuideEntry>) {
+    for row in BROWSER_DESK_IDS {
+        let (title, help) = browser_desk_words(row.1)
+        guide_add(mut o, row.0, row.1, 1, if row.1 == BW_REFRESH { .Open } else if row.1 == BW_SAVE { .Edit } else { .Take }, title.en, title.es, help.en, help.es)
+    }
+}
+
+priv fn browser_desk_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "browser.input", .Open, "Browser page to control", "Página que se controla", "Only pages approved when the server started are listed.", "Solo aparecen las páginas aprobadas al arrancar el servidor.")
+    guide_field(mut o, "browser.address", .Open, "Web address", "Dirección web", "Nothing is opened until you press a button.", "No se abre nada hasta que pulses un botón.")
+    guide_field(mut o, "browser.text", .Open, "Text to type into the page", "Texto para la página", "Cleared as soon as it is sent.", "Se borra en cuanto se envía.")
+    guide_field(mut o, "browser.x", .Open, "Pixels from the page's left edge", "Píxeles desde el borde izquierdo", "Below the page's width.", "Menor que el ancho de la página.")
+    guide_field(mut o, "browser.y", .Open, "Pixels from the page's top edge", "Píxeles desde el borde superior", "Below the page's height.", "Menor que el alto de la página.")
+}
+
+priv fn browser_desk_menu() -> Vec<MenuRow> {
+    [menu_row("Refresh Pages", BW_REFRESH), menu_row("Reload Page", BW_RELOAD), menu_row("Page Back", BW_BACK), menu_row("Page Forward", BW_FORWARD),
+        menu_row("Page Home", BW_HOME), menu_row("Mute or Unmute Page", BW_MUTE)].to_vec()
+}
+
+/// Why a control of the page is off, for the window's Help.
+priv fn guide_browser_reason(m: BrowserMount, tag: i64) -> str {
+    let why = if browser_desk_act(tag) is .Some(act) { freemix.ui.browser_desk_off(m.state, m.data, act) } else { freemix.ui.browser_desk_blocked(m.state, m.data) }
+    guide_joined(why)
+}
+
+// ---- The session ---------------------------------------------------------
+
+priv enum BrowserLinkJob {
+    /// Whether the page is on screen or waits for an answer.
+    Show { visible: bool }
+    Refresh
+    /// `epoch` is that of the picture the operation was made on.
+    Send { epoch: u64, operation: freemix.ui.BrowserDeskOperation }
+}
+
+priv struct BrowserLinkAnswer { token: u64, outcome: freemix.ui.BrowserDeskOutcome }
+
+priv struct BrowserLinkFrame { data: freemix.ui.BrowserDeskData, answers: Vec<BrowserLinkAnswer> = [] }
+
+priv struct BrowserLinkSent { token: u64, id: str, save: bool, until_ms: u64 }
+
+priv struct BrowserLink {
+    nonce: str
+    phase: PluginLinkPhase = .Idle
+    epoch: u64 = 1
+    role: Option<freemix.protocol.Role> = .None
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    wanted: bool = false
+    hidden_at: u64 = 0
+    stopped: bool = false
+    attempts: u64 = 0
+    retry_at: u64 = 0
+    began_at: u64 = 0
+    heard_at: u64 = 0
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    serial: u64 = 0
+    status: Option<freemix.protocol.BrowserPagesMessage> = .None
+    current: bool = false
+    ask: Option<(str, u64)> = .None
+    poll_at: u64 = 0
+    sent: Option<BrowserLinkSent> = .None
+    last_token: u64 = 0
+    answers: Vec<BrowserLinkAnswer> = []
+    changed: bool = true
+    // The transport keeps every sent line. A live session drops them at once:
+    // one is the credential and others hold typed text.
+    scrub: bool = true
+}
+
+/// `nonce` must be unique per process: it begins every retry key.
+priv fn new_browser_link(nonce: str) -> BrowserLink { BrowserLink { nonce: nonce.clone() } }
+
+priv fn browser_link_report(mut s: BrowserLink, token: u64, outcome: freemix.ui.BrowserDeskOutcome) {
+    s.answers.push(BrowserLinkAnswer { token, outcome: outcome.clone() })
+    s.changed = true
+}
+
+priv fn browser_link_write(s: BrowserLink, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+/// `stop`: trying again by itself would not help.
+priv fn browser_link_offline(mut s: BrowserLink, en: str, es: str, now_ms: u64, stop: bool = false) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    // The new epoch tells the page that what was out is uncertain.
+    if s.phase == .Live { s.epoch += 1 }
+    s.phase = .Idle
+    s.role = .None
+    s.server = .None
+    s.status = .None
+    s.current = false
+    s.ask = .None
+    s.sent = .None
+    s.answers = []
+    s.attempts += 1
+    s.stopped = stop || s.attempts >= PLUGIN_LINK_ATTEMPTS
+    s.retry_at = now_ms.saturating_add(500 * (1u64 << std.num.min(s.attempts, 5).to_u32()))
+    s.problem = freemix.ui.guide_text(en, es)
+    s.changed = true
+}
+
+priv fn browser_link_lost(mut s: BrowserLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    browser_link_offline(mut s, "The control connection was lost.", "Se perdió la conexión de control.", now_ms)
+}
+
+priv fn browser_link_greet(mut s: BrowserLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.phase = .Greeting
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    s.server = .None
+    // The control protocol is plaintext, so it stays on this computer.
+    if (try DeckTarget.open(target.endpoint, target.token)).is_err() {
+        return browser_link_offline(mut s, "Browser pages work only over local control.", "Las páginas solo funcionan con control local.", now_ms, true)
+    }
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() {
+        return browser_link_offline(mut s, "The server's control port is unreachable.", "No se alcanza el puerto de control del servidor.", now_ms)
+    }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+    })) catch { _ => return browser_link_offline(mut s, "Invalid handshake.", "Conexión no válida.", now_ms, true) }
+    if !browser_link_write(s, "Bearer ${target.token}\n") || !browser_link_write(s, hello) { browser_link_lost(mut s, now_ms) }
+}
+
+/// Advances the session without waiting. Call it every few milliseconds.
+priv fn browser_link_step(mut s: BrowserLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase == .Idle {
+        if !s.wanted || s.stopped || now_ms < s.retry_at { return }
+        browser_link_greet(mut s, target, now_ms)
+    }
+    for _ in 0..PLUGIN_LINK_LINES {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch { _ => return browser_link_lost(mut s, now_ms) }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            browser_link_accept(mut s, text, now_ms)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            if s.phase == .Greeting && s.server.is_none() {
+                return browser_link_offline(mut s, "The server refused the control credential.", "El servidor rechazó la credencial de control.", now_ms, true)
+            }
+            return browser_link_lost(mut s, now_ms)
+        }
+        break
+    }
+    if s.phase == .Idle { return }
+    if now_ms.saturating_sub(s.heard_at) >= PLUGIN_LINK_SILENCE_MS || (s.phase == .Greeting && now_ms.saturating_sub(s.began_at) >= PLUGIN_LINK_GREET_MS) {
+        return browser_link_offline(mut s, "The server stopped responding.", "El servidor no responde.", now_ms)
+    }
+    if s.phase != .Live { return }
+    if s.sent is .Some(sent) && now_ms >= sent.until_ms { browser_link_settle(mut s, .Unknown) }
+    if s.sent.is_some() { return }
+    if !s.wanted {
+        if now_ms.saturating_sub(s.hidden_at) >= PLUGIN_LINK_HIDDEN_MS {
+            browser_link_offline(mut s, "", "", now_ms)
+            s.attempts = 0
+            s.stopped = false
+        }
+        return
+    }
+    if s.ask is .Some(ask) && now_ms.saturating_sub(ask.1) < PLUGIN_LINK_ASK_MS { return }
+    if now_ms < s.poll_at { return }
+    s.serial += 1
+    let id = "${s.nonce}-browser-read-${s.serial}"
+    let line = freemix.protocol.encode_client_line(.BrowserPagesRequest(freemix.protocol.BrowserPagesRequest { request_id: id.clone() })) catch { _ => return }
+    s.ask = .Some((id, now_ms))
+    s.poll_at = now_ms.saturating_add(BROWSER_LINK_POLL_MS)
+    if !browser_link_write(s, line) { browser_link_lost(mut s, now_ms) }
+}
+
+priv fn browser_link_accept(mut s: BrowserLink, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => return browser_link_offline(mut s, "The server sent an invalid record.", "El servidor envió datos no válidos.", now_ms)
+    }
+    match move frame {
+        .CommandResult(result) => {
+            let .Some(sent) = s.sent else { return }
+            if sent.id != freemix.client.command_result_id(result) { return }
+            let save = sent.save
+            // A refused order never reached the page; a save can have lost its reply.
+            let outcome: freemix.ui.BrowserDeskOutcome = match plugin_link_outcome(result, !save) {
+                .Accepted { .. } => .Done, .Refused { issue } => .Refused { issue }, .Stale => .Stale, .Unsent => .Unsent, .Unknown => .Unknown,
+            }
+            browser_link_settle(mut s, outcome)
+        }
+        .Server(message) => match move message {
+            .HandshakeResponse(response) => {
+                if response.outcome is .Rejected { .. } {
+                    return browser_link_offline(mut s, "The server rejected this Studio version.", "El servidor rechazó esta versión de Studio.", now_ms, true)
+                }
+                if s.phase != .Greeting || s.server.is_some() { return browser_link_offline(mut s, "Unexpected handshake.", "Conexión inesperada.", now_ms) }
+                s.role = .Some(response.granted_role)
+                s.server = .Some(response.server.clone())
+            }
+            .Snapshot(_) => {
+                if s.phase == .Live { return }
+                if s.server.is_none() { return browser_link_offline(mut s, "Unexpected show state.", "Estado inesperado del proyecto.", now_ms) }
+                s.phase = .Live
+                s.problem = freemix.ui.guide_text("", "")
+                s.poll_at = 0
+                s.changed = true
+            }
+            .Heartbeat(beat) => {
+                if s.server != .Some(beat.server.clone()) { return browser_link_offline(mut s, "The server changed.", "El servidor cambió.", now_ms) }
+                if s.phase == .Live { s.attempts = 0 }
+                let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+                    freemix.protocol.HeartbeatAcknowledgementMessage {
+                        server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                    })) catch { _ => return }
+                if !browser_link_write(s, answer) { browser_link_lost(mut s, now_ms) }
+            }
+            .BrowserPages(status) => {
+                let .Some(ask) = s.ask else { return }
+                if ask.0 != status.request_id || s.server != .Some(status.server.clone()) || (try status.validate()).is_err() { return }
+                s.ask = .None
+                let same = s.current && s.status is .Some(old) && old.revision == status.revision && old.run == status.run && old.pages == status.pages
+                if !same || !s.problem.en.is_empty() { s.changed = true }
+                s.status = .Some(status)
+                s.current = true
+                s.problem = freemix.ui.guide_text("", "")
+            }
+            .Error(error) => {
+                if s.phase == .Greeting {
+                    return browser_link_offline(mut s, "The server refused the browser session.", "El servidor rechazó la sesión de páginas.", now_ms, true)
+                }
+                let .Some(id) = error.request_id else { return }
+                let code = error.error.code
+                if s.sent is .Some(sent) && sent.id == id {
+                    // Only these are answered before the order is looked at.
+                    let certain = code == "resource_exhausted" || code == "permission_denied"
+                    let issue: str = if code == "permission_denied" { "forbidden" } else { code.clone() }
+                    return browser_link_settle(mut s, if certain { freemix.ui.BrowserDeskOutcome.Refused { issue } } else { freemix.ui.BrowserDeskOutcome.Unknown })
+                }
+                if s.ask is .Some(ask) && ask.0 == id {
+                    s.ask = .None
+                    s.poll_at = now_ms.saturating_add(PLUGIN_LINK_REST_MS)
+                    if code == "resource_exhausted" { return }
+                    s.current = false
+                    s.problem = freemix.ui.guide_text("The server has no browser pages.", "El servidor no ofrece páginas web.")
+                    s.changed = true
+                }
+            }
+            _ => (),
+        },
+    }
+}
+
+priv fn browser_link_settle(mut s: BrowserLink, outcome: freemix.ui.BrowserDeskOutcome) {
+    let .Some(sent) = s.sent.take() else { return }
+    // Whatever became of it, the page goes on from what the server holds.
+    s.current = false
+    s.ask = .None
+    s.poll_at = 0
+    browser_link_report(mut s, sent.token, outcome)
+}
+
+priv fn browser_link_send(mut s: BrowserLink, epoch: u64, operation: freemix.ui.BrowserDeskOperation, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let token = operation.token
+    // Made for a connection that broke, or sent already.
+    if epoch != s.epoch || token <= s.last_token { return }
+    s.last_token = token
+    if s.phase != .Live || s.sent.is_some() { return browser_link_report(mut s, token, .Unsent) }
+    let id = "${s.nonce}-browser-${token}"
+    let save = false
+    let message: freemix.protocol.ClientMessage = match operation.work {
+        .Order(control) => .BrowserControlRequest(freemix.protocol.BrowserControlRequest { request_id: id.clone(), idempotency_key: id.clone(), control: control.clone() }),
+        .Save { input, url, revision } => {
+            save = true
+            let payload = freemix.protocol.browser_address_change(input_wire(input), url) catch { _ => return browser_link_report(mut s, token, .Unsent) }
+            .Command(freemix.protocol.CommandMessage {
+                protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
+                expected_revision: .Some(revision), deadline_ms: .None, payload,
+            })
+        }
+    }
+    let line = freemix.protocol.encode_client_line(message) catch { _ => return browser_link_report(mut s, token, .Unsent) }
+    s.sent = .Some(BrowserLinkSent { token, id, save, until_ms: now_ms.saturating_add(BROWSER_LINK_COMMAND_MS) })
+    // Part of the line may have left.
+    if !browser_link_write(s, line) { browser_link_lost(mut s, now_ms) }
+}
+
+priv fn browser_link_job(mut s: BrowserLink, job: BrowserLinkJob, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let retry = false
+    match job {
+        .Show { visible } => {
+            if s.wanted && !visible { s.hidden_at = now_ms }
+            s.wanted = visible
+            retry = visible
+        }
+        .Refresh => {
+            retry = true
+            s.poll_at = 0
+        }
+        .Send { epoch, operation } => browser_link_send(mut s, epoch, operation, now_ms),
+    }
+    if retry && s.phase == .Idle {
+        s.stopped = false
+        s.attempts = 0
+        s.retry_at = now_ms
+        s.problem = freemix.ui.guide_text("", "")
+    }
+    s.changed = true
+}
+
+priv fn browser_link_frame(s: BrowserLink) -> BrowserLinkFrame {
+    let answers: Vec<BrowserLinkAnswer> = []
+    for a in s.answers { answers.push(BrowserLinkAnswer { token: a.token, outcome: a.outcome.clone() }) }
+    BrowserLinkFrame { data: freemix.ui.BrowserDeskData { online: s.phase == .Live, epoch: s.epoch, role: s.role, problem: s.problem.clone(),
+        current: s.current, status: s.status.clone() }, answers }
+}
+
+/// Owns the session until `jobs` is closed. Nothing that still waits then is sent.
+priv fn browser_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<BrowserLinkJob>, frames: std.sync.Channel<BrowserLinkFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = new_browser_link(nonce)
+        loop {
+            let now = std.sys.Clock.now() / 1_000_000
+            for _ in 0..BROWSER_JOB_ROOM {
+                match jobs.try_recv() {
+                    .Ok(job) => browser_link_job(mut s, job, now),
+                    .Err(.Closed) => {
+                        freemix.client.ClientTransport.reset()
+                        return
+                    }
+                    .Err(.Empty) => break,
+                }
+            }
+            browser_link_step(mut s, target, now)
+            // A frame without room is made again, with its answers.
+            if s.changed && frames.try_send(browser_link_frame(s)) is .Ok(_) {
+                s.changed = false
+                s.answers = []
+            }
+            let rest: i64 = if s.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch {
+                _ => {
+                    freemix.client.ClientTransport.reset()
+                    return
+                }
+            }
+        }
+    }
+}
+
+// ---- The window's side ---------------------------------------------------
+
+/// The page and what it knows of its session. Main thread.
+priv struct BrowserMount {
+    state: freemix.ui.BrowserDeskState = freemix.ui.BrowserDeskState {}
+    data: freemix.ui.BrowserDeskData = freemix.ui.BrowserDeskData {}
+    told: bool = false
+}
+
+priv fn browser_mount_take(mut m: BrowserMount, move frame: BrowserLinkFrame) {
+    // Answers of a connection the page has not seen yet are for nobody.
+    if frame.data.epoch == m.data.epoch || m.data.epoch == 0 {
+        for answer in frame.answers { let _ = freemix.ui.browser_desk_answer(mut m.state, answer.token, answer.outcome) }
+    }
+    m.data = frame.data.clone()
+}
+
+/// Call once per pass, also while another page is shown and before any press.
+priv fn browser_mount_pull(mut m: BrowserMount, visible: bool, now_ms: u64, jobs: std.sync.Channel<BrowserLinkJob>, frames: std.sync.Channel<BrowserLinkFrame>) {
+    while frames.try_recv() is .Ok(frame) {
+        browser_mount_take(mut m, move frame)
+        freemix.ui.browser_desk_sync(mut m.state, m.data, now_ms)
+    }
+    freemix.ui.browser_desk_sync(mut m.state, m.data, now_ms)
+    let wanted = visible || freemix.ui.browser_desk_saving(m.state)
+    if wanted != m.told && jobs.try_send(.Show { visible: wanted }) is .Ok(_) { m.told = wanted }
+}
+
+priv fn browser_mount_press(mut m: BrowserMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<BrowserLinkJob>) {
+    if tag == BW_REFRESH {
+        let _ = jobs.try_send(.Refresh)
+        return
+    }
+    let .Some(act) = browser_desk_act(tag) else { return }
+    let .Some(operation) = freemix.ui.browser_desk_press(mut m.state, m.data, act, now_ms) else { return }
+    let token = operation.token
+    if jobs.try_send(.Send { epoch: m.data.epoch, operation: move operation }) is .Err(_) { let _ = freemix.ui.browser_desk_answer(mut m.state, token, .Unsent) }
+}
+
+/// Call after the worker has ended. True: an address may or may not be saved.
+priv fn browser_mount_end(mut m: BrowserMount, frames: std.sync.Channel<BrowserLinkFrame>) -> bool {
+    while frames.try_recv() is .Ok(frame) { browser_mount_take(mut m, move frame) }
+    let open = freemix.ui.browser_desk_saving(m.state)
+    m.state = freemix.ui.BrowserDeskState {}
+    m.data = freemix.ui.BrowserDeskData {}
+    open
+}
+
+priv fn browser_mount_reported(m: BrowserMount) -> bool { !m.data.problem.en.is_empty() || (m.data.online && m.data.current) }

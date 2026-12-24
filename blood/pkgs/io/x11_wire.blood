@@ -1,0 +1,300 @@
+namespace freemix.io
+
+// Reading pictures from an X11 server with core requests only, without any
+// I/O. FFmpeg's x11grab is the usual way; it needs the MIT-SHM extension and
+// hangs on a server that lacks it. This one asks for each picture over the
+// socket, and draws the pointer itself.
+
+/// 8192 x 4320 pixels of four bytes, with room for a header.
+pub const X11_MAX_REPLY: u64 = 141_557_792
+priv const X11_MAX_CURSOR: u64 = 1024
+priv const X11_MAX_EVENT: u64 = 4096
+priv const X11_COOKIE: str = "MIT-MAGIC-COOKIE-1"
+
+@derive(Copy, Eq, Show)
+pub enum X11Fault {
+    /// The server does not accept this user.
+    Refused
+    /// Not a 24-bit desktop in little-endian order, or no such screen.
+    Unsupported
+    Malformed
+    /// A reply larger than what was asked for can be.
+    Oversized
+    /// The window does not exist any more.
+    Gone
+}
+
+@derive(Copy, Eq, Show)
+pub struct X11Area {
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum X11Stage { Setup, Extension, Version, Idle, Waiting }
+
+@derive(Copy, Eq, Show)
+priv enum X11Ask { Extension, Version, Place, Cursor, Image }
+
+pub struct X11Client {
+    pub stage: X11Stage = .Setup
+    pub inbox: Vec<u8> = []
+    pub outbox: Vec<u8> = []
+    pub root: u32 = 0
+    /// Blue, green, red and an unused byte for each pixel, once a picture is complete.
+    pub picture: Option<Vec<u8>> = .None
+    /// Pictures that the server could not give, because the window had just moved or shrunk.
+    pub missed: u64 = 0
+    screen: u64
+    window: u32
+    area: X11Area
+    cursor: bool
+    fixes: u8 = 0
+    sequence: u16 = 0
+    asked: Vec<(u16, X11Ask)> = []
+    /// Where the window lies on the root.
+    place_x: i64 = 0
+    place_y: i64 = 0
+    pointer: Vec<u8> = []
+}
+
+priv fn x11_pad(mut out: Vec<u8>) { while out.len() % 4 != 0 { out.push(0) } }
+
+/// The cookie for `display` in an Xauthority file, or None. A damaged file has none.
+pub fn x11_cookie(file: [u8], display: u64, host: str) -> Option<Vec<u8>> {
+    let at = 0u64
+    while at + 2 <= file.len() {
+        let family = std.bytes.load_u16_be(file, at)
+        at += 2
+        let parts: Vec<Vec<u8>> = []
+        for _ in 0..4 {
+            if at + 2 > file.len() { return .None }
+            let size = std.bytes.load_u16_be(file, at).to_u64()
+            at += 2
+            if size > file.len() - at { return .None }
+            parts.push(file[at..at + size].to_vec())
+            at += size
+        }
+        // 256 is this host by name, 65535 any host.
+        let here = family == 65535 || family == 256 && std.text.from_utf8_lossy(parts[0].view_of()) == host
+        let number = std.text.from_utf8_lossy(parts[1].view_of())
+        if here && (number.is_empty() || number == "${display}") && std.text.from_utf8_lossy(parts[2].view_of()) == X11_COOKIE {
+            return .Some(parts[3].clone())
+        }
+    }
+    .None
+}
+
+/// Queues the greeting. `window` 0 is the whole screen; `area` counts from its corner.
+pub fn x11_client(screen: u64, window: u32, area: X11Area, cursor: bool, cookie: Option<Vec<u8>>) -> X11Client {
+    let c = X11Client { screen, window, area, cursor }
+    let data = cookie ?? []
+    let name = if data.is_empty() { "" } else { X11_COOKIE }
+    c.outbox.push_bytes([('l'), 0])
+    c.outbox.push_u16_le(11)
+    c.outbox.push_u16_le(0)
+    c.outbox.push_u16_le(name.len().to_u16())
+    c.outbox.push_u16_le(data.len().to_u16())
+    c.outbox.push_u16_le(0)
+    c.outbox.push_bytes(std.bytes.of_str(name))
+    x11_pad(mut c.outbox)
+    c.outbox.push_bytes(data)
+    x11_pad(mut c.outbox)
+    move c
+}
+
+@overflow(wrap)
+priv fn X11Client.request(mut c: X11Client, ask: X11Ask, opcode: u8, detail: u8, body: [u8]) {
+    c.sequence = c.sequence + 1
+    c.asked.push((c.sequence, ask))
+    c.outbox.push_bytes([opcode, detail])
+    c.outbox.push_u16_le((1 + body.len() / 4).to_u16())
+    c.outbox.push_bytes(body)
+}
+
+/// Asks for one picture. Does nothing while another one is on its way.
+pub fn X11Client.shoot(mut c: X11Client) {
+    if c.stage != .Idle { return }
+    c.stage = .Waiting
+    c.pointer.clear()
+    if c.cursor && c.fixes != 0 {
+        if c.window != 0 {
+            let body: Vec<u8> = []
+            for word in [c.window, c.root, 0u32] { body.push_u32_le(word) }
+            c.request(.Place, 40, 0, body)
+        }
+        c.request(.Cursor, c.fixes, 4, [])
+    }
+    let body: Vec<u8> = []
+    body.push_u32_le(if c.window == 0 { c.root } else { c.window })
+    for v in [c.area.x, c.area.y, c.area.width, c.area.height] { body.push_u16_le(v.to_u16()) }
+    body.push_u32_le(0xffff_ffff)
+    // Whole pixels, not planes.
+    c.request(.Image, 73, 2, body)
+}
+
+/// Reads what has arrived. Any fault is final.
+pub fn X11Client.advance(mut c: X11Client) fails { X11Fault } {
+    if c.stage == .Setup {
+        if c.inbox.len() < 8 { return }
+        let size = 8 + std.bytes.load_u16_le(c.inbox, 6).to_u64() * 4
+        if c.inbox.len() < size { return }
+        if c.inbox[0] != 1 { fail X11Fault.Refused }
+        c.root = x11_root(c.inbox[0..size], c.screen)?
+        c.inbox.consume(size)
+        if !c.cursor { c.stage = .Idle } else {
+            c.stage = .Extension
+            let body: Vec<u8> = []
+            body.push_u16_le(6)
+            body.push_u16_le(0)
+            body.push_bytes(std.bytes.of_str("XFIXES"))
+            x11_pad(mut body)
+            c.request(.Extension, 98, 0, body)
+        }
+    }
+    while c.inbox.len() >= 32 {
+        let kind = c.inbox[0]
+        let extra = if kind == 1 || kind & 0x7f == 35 { std.bytes.load_u32_le(c.inbox, 4).to_u64() * 4 } else { 0u64 }
+        if kind > 1 {
+            // An event. None was asked for, but some come to every client.
+            if extra > X11_MAX_EVENT { fail X11Fault.Oversized }
+            if c.inbox.len() < 32 + extra { return }
+            c.inbox.consume(32 + extra)
+            continue
+        }
+        if c.asked.is_empty() { fail X11Fault.Malformed }
+        let (sequence, ask) = c.asked[0]
+        if std.bytes.load_u16_le(c.inbox, 2) != sequence { fail X11Fault.Malformed }
+        if kind == 1 {
+            let most = match ask {
+                .Image => c.area.width * c.area.height * 4,
+                .Cursor => X11_MAX_CURSOR * X11_MAX_CURSOR * 4,
+                _ => 0,
+            }
+            if extra > most { fail X11Fault.Oversized }
+            if c.inbox.len() < 32 + extra { return }
+        }
+        let _ = c.asked.try_remove(0)
+        if kind == 0 { c.refused(ask, c.inbox[1])? } else { c.reply(ask, 32 + extra)? }
+        c.inbox.consume(32 + extra)
+    }
+}
+
+priv fn X11Client.refused(mut c: X11Client, ask: X11Ask, code: u8) fails { X11Fault } {
+    match ask {
+        // 3 is an unknown window, 9 an unknown drawable.
+        .Image | .Place => {
+            if code == 3 || code == 9 { fail X11Fault.Gone }
+            // 8: a part of the area is not on the screen now.
+            if code != 8 { fail X11Fault.Unsupported }
+            if ask == .Image {
+                c.missed += 1
+                c.stage = .Idle
+            }
+        },
+        .Extension | .Version => {
+            c.fixes = 0
+            c.stage = .Idle
+        },
+        .Cursor => (),
+    }
+}
+
+priv fn X11Client.reply(mut c: X11Client, ask: X11Ask, size: u64) fails { X11Fault } {
+    match ask {
+        .Extension => {
+            if c.inbox[8] == 0 { c.stage = .Idle; return }
+            c.fixes = c.inbox[9]
+            c.stage = .Version
+            let body: Vec<u8> = []
+            body.push_u32_le(4)
+            body.push_u32_le(0)
+            c.request(.Version, c.fixes, 0, body)
+        },
+        .Version => c.stage = .Idle,
+        .Place => {
+            c.place_x = x11_short(c.inbox, 12)
+            c.place_y = x11_short(c.inbox, 14)
+        },
+        .Cursor => c.pointer = c.inbox[0..size].to_vec(),
+        .Image => {
+            let depth = c.inbox[1]
+            if depth != 24 && depth != 32 || size != 32 + c.area.width * c.area.height * 4 { fail X11Fault.Unsupported }
+            let picture = c.inbox[32..size].to_vec()
+            let (x, y) = if c.window == 0 { (0i64, 0i64) } else { (c.place_x, c.place_y) }
+            x11_pointer(mut picture, c.area, x, y, c.pointer)
+            c.picture = .Some(move picture)
+            c.stage = .Idle
+        },
+    }
+}
+
+priv fn x11_short(b: [u8], at: u64) -> i64 {
+    let v = std.bytes.load_u16_le(b, at).to_i64()
+    if v >= 32768 { v - 65536 } else { v }
+}
+
+// Draws the pointer, whose colours are already multiplied by their alpha.
+priv fn x11_pointer(mut picture: Vec<u8>, area: X11Area, x: i64, y: i64, image: [u8]) {
+    if image.len() < 32 { return }
+    let width = std.bytes.load_u16_le(image, 12).to_u64()
+    let height = std.bytes.load_u16_le(image, 14).to_u64()
+    if image.len() < 32 + width * height * 4 { return }
+    let left = x11_short(image, 8) - x11_short(image, 16) - x - area.x.to_i64()
+    let top = x11_short(image, 10) - x11_short(image, 18) - y - area.y.to_i64()
+    for row in 0..height {
+        let v = top + row.to_i64()
+        if v < 0 || v >= area.height.to_i64() { continue }
+        for column in 0..width {
+            let h = left + column.to_i64()
+            if h < 0 || h >= area.width.to_i64() { continue }
+            let from = 32 + (row * width + column) * 4
+            let to = (v.to_u64() * area.width + h.to_u64()) * 4
+            let rest = 255 - image[from + 3].to_u32()
+            if rest == 255 { continue }
+            for i in 0..3 {
+                picture[to + i] = std.num.min<u32>(255, image[from + i].to_u32() + (picture[to + i].to_u32() * rest + 127) / 255).to_u8()
+            }
+        }
+    }
+}
+
+// The root window of one screen, if its pixels are the usual ones.
+priv fn x11_root(b: [u8], screen: u64) -> u32 fails { X11Fault } {
+    if b.len() < 40 { fail X11Fault.Malformed }
+    if b[30] != 0 { fail X11Fault.Unsupported }
+    let formats = b[29].to_u64()
+    let at = 40 + (std.bytes.load_u16_le(b, 24).to_u64() + 3) / 4 * 4
+    if at + formats * 8 > b.len() { fail X11Fault.Malformed }
+    let wide = false
+    for i in 0..formats { if b[at + i * 8] == 24 && b[at + i * 8 + 1] == 32 { wide = true } }
+    if !wide || screen >= b[28].to_u64() { fail X11Fault.Unsupported }
+    at += formats * 8
+    for n in 0..screen + 1 {
+        if at + 40 > b.len() { fail X11Fault.Malformed }
+        let root = std.bytes.load_u32_le(b, at)
+        let visual = std.bytes.load_u32_le(b, at + 32)
+        let depth = b[at + 38]
+        let depths = b[at + 39].to_u64()
+        at += 40
+        let usual = false
+        for _ in 0..depths {
+            if at + 8 > b.len() { fail X11Fault.Malformed }
+            let visuals = std.bytes.load_u16_le(b, at + 2).to_u64()
+            at += 8
+            if visuals * 24 > b.len() - at { fail X11Fault.Malformed }
+            for _ in 0..visuals {
+                if std.bytes.load_u32_le(b, at) == visual && std.bytes.load_u32_le(b, at + 8) == 0xff_0000 &&
+                    std.bytes.load_u32_le(b, at + 12) == 0xff00 && std.bytes.load_u32_le(b, at + 16) == 0xff { usual = true }
+                at += 24
+            }
+        }
+        if n == screen {
+            if depth != 24 || !usual { fail X11Fault.Unsupported }
+            return root
+        }
+    }
+    fail X11Fault.Malformed
+}

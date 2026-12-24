@@ -1,0 +1,29 @@
+namespace freemix.live_video
+
+test "color keys: an animated chroma key color changes what a layer removes" {
+    let (show, project) = rig([box(0, 0, 64, 32)].to_vec())
+    show.inputs[1].source = .Color { r: 0, g: 255, b: 0, a: 255 }
+    show.scenes[0].layers[0].key = .Some(.Chroma(freemix.model.ChromaLayerKey {}))
+    show.frame_rate = freemix.types.FPS_30
+    let green = freemix.model.AnimationColor { rgba: 0x00FF00FF }
+    let blue = freemix.model.AnimationColor { rgba: 0x0000FFFF }
+    let keys: Vec<freemix.model.AnimationKeyframe> = [freemix.model.AnimationKeyframe { frame: 0, color: .Some(green), easing: .Some(.Hold) },
+        freemix.model.AnimationKeyframe { frame: 30, color: .Some(blue) }]
+    show.scenes[0].animation.tracks.push(freemix.model.LayerAnimationTrack { property: "key_color", keyframes: keys })
+    show.scenes[0].check_animation()?
+    let at = (16 * W + 32) * 4 + 1
+    show.current_frame = 29
+    assert draw(show, project)?.data[at] == 0
+    show.current_frame = 30
+    let kept = draw(show, project)?
+    assert kept.data[at] > 200 && draw(show, project)?.data == kept.data
+    // Without the hold the key color is mixed: half way from green to blue.
+    show.scenes[0].animation.tracks[0].keyframes[0].easing = .None
+    show.current_frame = 15
+    let area = Canvas { frame: 0, rate: freemix.types.FPS_30, width: W, height: H, design: project.settings.video.dims }
+    let .Some(layer) = posed_layer(area, show.scenes[0], show.scenes[0].layers[0], .Some(freemix.animation.ClipPosition.frame(15)))? else { assert false; return }
+    assert layer.key is .Some(.Chroma(k)) && k.red == 0 && k.green == 188 && k.blue == 188 && k.similarity == 64
+    // A layer without a chroma key is left alone.
+    show.scenes[0].layers[0].key = .None
+    assert draw(show, project)?.data[at] == 255
+}

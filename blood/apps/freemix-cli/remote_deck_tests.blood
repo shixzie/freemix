@@ -137,7 +137,7 @@ priv fn FakeDesk.apply(mut d: FakeDesk, payload: freemix.protocol.CommandPayload
                 .Err(e) => return .Some(freemix.live_replay.replay_error_text(e)),
             }
             match operation {
-                .Edit { .. } => return .Some("unexpected reel edit"),
+                .Edit { .. } | .Clip { .. } | .Undo | .Redo => return .Some("unexpected reel edit"),
                 .Set { spec } => {
                     d.reels.retain { r => r.id != spec.id }
                     d.reels.push(freemix.protocol.ReelStatus { id: spec.id, spec: spec.clone(), total_frames: .Some(100), error: .None })

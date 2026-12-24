@@ -83,3 +83,10 @@ pub fn surface_view(core: freemix.control.ControlCore, media: std.sync.Mutex<Med
     }
     view
 }
+
+pub fn surface_names(core: freemix.control.ControlCore, inputs: [freemix.types.InputId]) -> Vec<Option<str>> {
+    let show = freemix.engine.authority_show_view(core.engine)
+    let out: Vec<Option<str>> = []
+    for id in inputs { out.push(match show.input_index(id) { .Some(i) => .Some(show.inputs[i].name.clone()), .None => .None }) }
+    out
+}

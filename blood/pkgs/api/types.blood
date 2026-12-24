@@ -137,6 +137,9 @@ pub struct ApiStatusView {
     pub inputs: Vec<ApiInputView>
     pub input_categories: Vec<freemix.protocol.InputCategoryStatus> = []
     pub overlays: Vec<ApiOverlayView>
+    /// Present, and true, only while the program that controls the daemon has
+    /// gone and the show runs on without it.
+    @std.Json(omit_empty: true) pub controller_lost: Option<bool> = .None
 }
 
 /// Input list served by `/api/inputs`.
@@ -402,7 +405,6 @@ pub fn handle_vmix_http_route(
             return http.Response.text(status, ApiError.message(error)).with_content_type("text/plain; charset=utf-8")
         }
     }
-    let state = snapshot_compat_state(snapshot)
     let path = std.bytes.to_str(req.path()) ?? "/"
     let query = std.bytes.to_str(req.query()) ?? ""
     let target = if query.len() > 0 { "${path}?${query}" } else { path.clone() }
@@ -410,21 +412,22 @@ pub fn handle_vmix_http_route(
         http.Method.Get => "GET"
         _ => "OTHER",
     }
-    let decision = route_vmix_http(method, target, state)
-    match decision {
-        .Reply { response } => response.to_http(),
-        .XmlState => vmix_http_xml(state).to_http(),
-        .Execute(translation) => {
-            let failure: Option<str> = try {
-                let _ = execute_vmix_translation(caller, snapshot, state, translation, cmd_id)?
+    let decision = route_vmix_http(method, target)
+    // This address reaches the authority alone. The vMix listeners have the
+    // desks too, and keep presets from one request to the next.
+    provide { freemix.server.NoMediaHost } {
+        let presets = VmixPresets.passing()
+        let desks = VmixDesks {}
+        let state = vmix_state(caller, snapshot, mut desks, VmixLive {}, presets, decision is .XmlState)
+        let outcome: Option<str> = .None
+        if decision is .Execute(call) {
+            outcome = try {
+                vmix_execute(caller, snapshot, state, call, cmd_id, 0, mut presets)?
                 Option<str>.None
             } catch {
                 error => .Some(ApiError.message(error))
             }
-            match failure {
-                .Some(message) => vmix_http_error(message).to_http(),
-                .None => vmix_http_ok().to_http(),
-            }
         }
+        render_vmix_http_decision(decision, state, outcome).to_http()
     }
 }

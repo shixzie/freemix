@@ -28,6 +28,8 @@ struct CffFont {
     second: bool
     /// The ItemVariationStore of a variable CFF2 face, or 0.
     store: u64
+    /// Each region's share at the chosen place; none at the default instance.
+    scalars: Vec<f64>
     charstrings: CffIndex
     globals: CffIndex
     /// One entry, or one for each font dictionary of a CID-keyed face.
@@ -152,7 +154,7 @@ fn cff_dict_of(
         let b = be8(data, at)
         at += 1
         if second && b == 23 {
-            if !drop_deltas(data, store, variation, mut operands) { fail bad_cff(what) }
+            if !blend_deltas(data, store, variation, [], mut operands) { fail bad_cff(what) }
             continue
         }
         if b <= 21 || (second && b <= 24) {
@@ -330,7 +332,7 @@ fn CffFont.parse(data: [u8], start: u64, length: u64, units: u64, glyphs: u64) -
     let em = units.to_f64()
     if dict_values(top, 1_230, 3, "Top DICT")? is .None {
         let private = private_data(data, top, start, length, unit_matrix(outer, em)?, false, 0)?
-        return CffFont { second: false, store: 0, charstrings, globals, privates: [private].to_vec(), select: 0, end }
+        return CffFont { second: false, store: 0, scalars: [], charstrings, globals, privates: [private].to_vec(), select: 0, end }
     }
     let .Some(array_at) = dict_values(top, 1_236, 1, "Top DICT")? else { fail bad_cff("Top DICT") }
     let .Some(select_at) = dict_values(top, 1_237, 1, "Top DICT")? else { fail bad_cff("Top DICT") }
@@ -338,7 +340,7 @@ fn CffFont.parse(data: [u8], start: u64, length: u64, units: u64, glyphs: u64) -
     let select = start + table_offset(select_at[0], length, "FDSelect")?
     let privates = font_dicts(data, start, length, array, outer, em, false, 0)?
     check_select(data, select, end, glyphs, false)?
-    CffFont { second: false, store: 0, charstrings, globals, privates, select, end }
+    CffFont { second: false, store: 0, scalars: [], charstrings, globals, privates, select, end }
 }
 
 /// The private data `glyph` uses. A glyph that FDSelect leaves out has none.
@@ -718,7 +720,7 @@ fn CffFont.outline(cff: CffFont, data: [u8], glyph: u64, m: GlyphMatrix) -> Opti
         }
         if cff.second {
             if b == 15 || b == 16 {
-                if !p.vary(data, cff.store, b == 16) { return .None }
+                if !p.vary(data, cff.store, cff.scalars, b == 16) { return .None }
                 continue
             }
             // CFF2 has no `endchar`, `return`, or arithmetic, and no odd stems.

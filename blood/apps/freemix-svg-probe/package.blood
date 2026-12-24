@@ -1,0 +1,9 @@
+/// `freemix-svg-probe`: draws an SVG file the way a title does, for comparison with other programs. Evidence only.
+Package {
+    name: "freemix-svg-probe"
+    src: "."
+    entry: "freemix_svg_probe.main"
+    deps: [
+        Dep { name: "freemix.titles" }
+    ]
+}

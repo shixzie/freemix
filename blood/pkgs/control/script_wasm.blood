@@ -1,0 +1,148 @@
+namespace freemix.control
+
+// WebAssembly modules of scripts (RC-011). The bytes are an ordinary asset of
+// the project, named by their digest. They are read, checked and compiled
+// when they arrive, when a project opens and when an edit brings a script
+// back, so the frame clock never reads a file or compiles.
+
+/// Uploads under way at once, over all sessions.
+priv const MAX_MODULE_UPLOADS: u64 = 2
+/// Compiled modules that no script uses, kept for the `SetScript` or undo
+/// that may follow.
+priv const MAX_IDLE_MODULES: u64 = 4
+
+priv struct ModuleUpload { sha256: str, bytes: u64, data: Vec<u8> }
+
+pub struct ScriptFiles {
+    priv uploads: Vec<ModuleUpload> = []
+    /// Digests whose file is missing or bad. Not looked for again until a new
+    /// upload or opening.
+    priv missing: Vec<str> = []
+}
+
+/// Compiles the modules of the show's scripts that are not at hand yet, and
+/// lets go of the ones nobody has used for longest.
+priv fn load_script_modules(mut core: ControlCore) needs { freemix.persistence.ProjectPersistence } {
+    let wanted: Vec<str> = []
+    for script in freemix.engine.authority_show_view(core.engine).scripts {
+        if freemix.script.wasm_reference(script.source) is .Some(found) { wanted.push(found.sha256.clone()) }
+    }
+    if wanted.is_empty() && core.script_modules.loaded.is_empty() { return }
+    for sha256 in wanted { let _ = fetch_script_module(mut core, sha256) }
+    let idle: u64 = 0
+    for module in core.script_modules.loaded { if !wanted.contains(module.sha256) { idle += 1 } }
+    let kept: Vec<freemix.script.WasmScript> = []
+    for module in core.script_modules.loaded {
+        if !wanted.contains(module.sha256) && idle > MAX_IDLE_MODULES { idle -= 1 } else { kept.push(module.clone()) }
+    }
+    if kept.len() < core.script_modules.loaded.len() { core.script_modules.loaded = kept }
+}
+
+/// Whether the module is at hand now.
+priv fn fetch_script_module(mut core: ControlCore, sha256: str) -> bool needs { freemix.persistence.ProjectPersistence } {
+    if core.script_modules.index(sha256).is_some() { return true }
+    if core.script_files.missing.contains(sha256) { return false }
+    let found: Option<freemix.script.WasmScript> = .None
+    if core.bundle_root is .Some(root) {
+        // The store checks the digest of what it reads.
+        if (try freemix.persistence.ProjectPersistence.load_asset(root, sha256)) is .Ok(bytes) &&
+            freemix.script.load_wasm_script(bytes) is .Ok(script) { found = .Some(script.clone()) }
+    }
+    let .Some(script) = found else {
+        if core.script_files.missing.len() < 64 { core.script_files.missing.push(sha256.clone()) }
+        return false
+    }
+    core.script_modules.loaded.push(script)
+    true
+}
+
+/// A script that stands for a module needs the module, and must describe it
+/// as it is. Otherwise it could ask for fewer rights than it uses.
+priv fn script_module_refusal(mut core: ControlCore, source: str) -> Option<ControlRefusal>
+    needs { freemix.persistence.ProjectPersistence } {
+    let .Some(wanted) = freemix.script.wasm_reference(source) else { return .None }
+    if !fetch_script_module(mut core, wanted.sha256) {
+        return .Some(ControlRefusal { code: "not_found", field: "source", issue: "script_module_missing",
+            message: "the project has no WebAssembly module ${wanted.sha256}; send the module first", retryable: false, reason: .Some(.NotFound) })
+    }
+    if core.script_modules.index(wanted.sha256) is .Some(i) && core.script_modules.loaded[i].manifest == source { return .None }
+    .Some(ControlRefusal { code: "invalid_command", field: "source", issue: "script_module_mismatch",
+        message: "the text does not describe the module; use the source that the daemon gave for it", retryable: false, reason: .Some(.InvalidCommand) })
+}
+
+/// Takes one piece. The last one checks, compiles and stores the module.
+priv fn take_module_piece(mut core: ControlCore, piece: freemix.protocol.ScriptModulePiece) -> freemix.protocol.ScriptModuleState
+    needs { freemix.persistence.ProjectPersistence } {
+    let state = freemix.protocol.ScriptModuleState { sha256: piece.sha256.clone(), received: 0 }
+    let at: Option<u64> = .None
+    for i in 0..core.script_files.uploads.len() { if core.script_files.uploads[i].sha256 == piece.sha256 { at = .Some(i) } }
+    let .Ok(data) = (try std.enc.base64_decode_vec(piece.data, .Standard)) else {
+        state.problem = .Some("a piece is not base64")
+        return state
+    }
+    if data.is_empty() || data.len() > freemix.protocol.MAX_SCRIPT_MODULE_PIECE || data.len() > piece.bytes - piece.offset {
+        state.problem = .Some("a piece does not fit the module")
+        return state
+    }
+    let upload = ModuleUpload { sha256: piece.sha256.clone(), bytes: piece.bytes, data: [] }
+    if at is .Some(i) {
+        if piece.offset != 0 && core.script_files.uploads[i].bytes == piece.bytes {
+            // A piece that came twice, or one too early: say where to go on.
+            if core.script_files.uploads[i].data.len() != piece.offset {
+                state.received = core.script_files.uploads[i].data.len()
+                return state
+            }
+            upload = std.mem.replace(mut core.script_files.uploads[i], ModuleUpload { sha256: "", bytes: 0, data: [] })
+        }
+        let _ = core.script_files.uploads.try_remove(i)
+    }
+    if upload.data.len() != piece.offset { return state }
+    for b in data { upload.data.push(b) }
+    state.received = upload.data.len()
+    if state.received < piece.bytes {
+        if core.script_files.uploads.len() >= MAX_MODULE_UPLOADS { let _ = core.script_files.uploads.try_remove(0) }
+        core.script_files.uploads.push(upload)
+        return state
+    }
+    let .Some(root) = core.bundle_root.clone() else {
+        state.problem = .Some("the show has no project folder for the module")
+        return state
+    }
+    match freemix.script.load_wasm_script(upload.data) {
+        .Err(why) => state.problem = .Some(script_log_text(why)),
+        .Ok(script) => {
+            if script.sha256 != piece.sha256 {
+                state.problem = .Some("the module does not have the digest it was sent with")
+                return state
+            }
+            if (try freemix.persistence.ProjectPersistence.store_asset(root, upload.data)).is_err() {
+                state.problem = .Some("the project folder did not take the module")
+                return state
+            }
+            state.source = .Some(script.manifest.clone())
+            let kept: Vec<str> = []
+            for sha256 in core.script_files.missing { if sha256 != script.sha256 { kept.push(sha256.clone()) } }
+            core.script_files.missing = kept
+            if core.script_modules.index(script.sha256).is_none() { core.script_modules.loaded.push(script.clone()) }
+            // Drops the longest unused beyond the cap.
+            load_script_modules(mut core)
+        },
+    }
+    state
+}
+
+/// Answers the scripting desk. Only a module piece changes anything, and
+/// that is a file, never the show.
+pub fn answer_script_desk(mut core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.ScriptDeskRequest)
+    -> Option<freemix.protocol.ScriptDeskMessage> needs { freemix.persistence.ProjectPersistence } {
+    if request.module.is_none() && request.log.is_none() { return editor_script(core, caller, request) }
+    if !freemix.protocol.script_desk_allows(caller.role, caller.web) || (try request.validate()).is_err() { return .None }
+    let reply: freemix.protocol.ScriptDeskReply = if request.module is .Some(piece) {
+        if !freemix.protocol.script_desk_reads_text(caller.role, caller.web) { return .None }
+        .Module { module: take_module_piece(mut core, piece) }
+    } else { .Log { log: core.script_log.page(request.script, request.log ?? 0) } }
+    let msg = freemix.protocol.ScriptDeskMessage { request_id: request.request_id.clone(), server: core.server.clone(),
+        revision: core.revision(), frame: core.now_frame, reply }
+    if (try msg.validate()).is_err() || !msg.safe_for(caller.role, caller.web) { return .None }
+    .Some(msg)
+}

@@ -25,7 +25,15 @@ priv fn refused_boundary(mut core: ControlCore, mut tick: freemix.engine.FrameTi
 priv fn commit_playlist_boundary(mut core: ControlCore, mut tick: freemix.engine.FrameTick)
     needs { freemix.persistence.ProjectPersistence } {
     let frame = core.now_frame
-    let .Some(op) = freemix.engine.playlist_due(freemix.engine.authority_show_view(core.engine), frame) else {
+    let due = freemix.engine.playlist_due(freemix.engine.authority_show_view(core.engine), frame)
+    // A timed start that was refused, such as for a movie that is not open
+    // yet, must not hold up the next item of what is on air.
+    if due is .Some(.TimedStart { .. }) && core.playlist_retry is .Some(retry) && retry.revision == core.revision() && frame < retry.next_frame {
+        due = freemix.engine.playlist_due(freemix.engine.authority_show_view(core.engine), frame, false)
+        if due.is_none() { return }
+        core.playlist_retry = .None
+    }
+    let .Some(op) = due else {
         core.playlist_retry = .None
         return
     }

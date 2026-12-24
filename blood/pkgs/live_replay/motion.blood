@@ -1,0 +1,123 @@
+namespace freemix.live_replay
+
+// Jog and shuttle wheels, and the short report their controllers show. A
+// wheel's motion has no receipt in the project journal: it is worth nothing
+// after a restart, and there are far too many of them.
+
+@derive(Copy, Eq, Show)
+pub enum ReplayMotion {
+    /// 1 to `REPLAY_MAX_JOG` frames either way.
+    Turn { frames: i64 }
+    /// 0 ends the shuttle.
+    Shuttle { permille: i64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayMotionStart {
+    /// A ticket for `motion_result`.
+    Started(u64)
+    Refused
+    /// The worker has no room now. Nothing was queued.
+    Busy
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayMotionResult { Pending, Applied, Refused }
+
+@derive(Copy, Eq, Show)
+pub struct ReplayDeckBrief {
+    pub input: u64
+    pub event: Option<u32> = .None
+    pub moving: bool = false
+    /// The speed right now; 0 while it stands.
+    pub permille: i64 = 0
+    /// The last chosen speed: 250, 500, 750 or 1000.
+    pub chosen: i64 = 1000
+    /// How far it is into its event.
+    pub position_permille: u16 = 0
+}
+
+@derive(Eq, Show)
+pub struct ReplayBrief {
+    /// At most two, first deck A.
+    pub decks: Vec<ReplayDeckBrief> = []
+    pub mark_in: bool = false
+    pub mark_out: bool = false
+    pub events: Vec<u32> = []
+}
+
+/// Only the deck's `.Shuttle` transport belongs to a ring.
+priv fn shuttle_deck(mut w: Worker, deck: freemix.replay.ReplayChannelId, permille: i64) -> ReplayDone
+    needs { ReplayFeed } fails { LiveReplayError } {
+    if permille == 0 {
+        if freemix.replay.ReplayDecks.channel(w.decks, deck).transport == .Shuttle { freemix.replay.ReplayDecks.pause(mut w.decks, deck) }
+        return .Done
+    }
+    let rate = try { freemix.replay.PlaybackRate.from_milli(permille)? } catch {
+        e => fail LiveReplayError.Refused { detail: "${e}" }
+    }
+    leave_live(mut w, deck)
+    need_cue(w, deck)?
+    rearm(mut w, deck)
+    freemix.replay.ReplayDecks.shuttle(mut w.decks, deck, rate)
+    .Done
+}
+
+priv fn motion_deck(show: freemix.engine.ShowState, input: u64) -> Option<freemix.replay.ReplayChannelId> {
+    let ids = deck_ids(show)
+    if ids.len() > 0 && ids[0].value == input { return .Some(.A) }
+    if ids.len() > 1 && ids[1].value == input { return .Some(.B) }
+    .None
+}
+
+/// Moves the deck behind a Replay input. The caller keeps to one motion for
+/// each deck at a time, and must collect its result.
+pub fn ReplaySession.move_deck(s: ReplaySession, core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext,
+    input: u64, motion: ReplayMotion) -> ReplayMotionStart needs { ReplayDesk } {
+    if s.server != core.server || !caller.role.allows_replay() { return .Refused }
+    let .Some(deck) = motion_deck(freemix.engine.authority_show_view(core.engine), input) else { return .Refused }
+    let action: ReplayAction = match motion {
+        .Turn { frames } => .Turn { deck, frames }
+        .Shuttle { permille } => .Shuttle { deck, permille }
+    }
+    match (try ReplayDesk.submit(action)) {
+        .Ok(ticket) => .Started(ticket)
+        .Err(.Busy) => .Busy
+        .Err(_) => .Refused
+    }
+}
+
+pub fn motion_result(ticket: u64) -> ReplayMotionResult needs { ReplayDesk } {
+    match ReplayDesk.answer(ticket) {
+        .Pending => .Pending
+        .Done(_) | .Failed(.Unsaved { .. }) => .Applied
+        .Failed(_) | .Unknown => .Refused
+    }
+}
+
+priv fn deck_brief(input: freemix.protocol.WireInputId, c: freemix.replay.ReplayChannel, p: ReplayPlayer) -> ReplayDeckBrief {
+    let out = ReplayDeckBrief { input: input.value, chosen: p.permille }
+    if cued(c) is .Some((id, range)) {
+        if fits_u32(id.value) { out.event = .Some(id.value.to_u32()) }
+        out.moving = c.rate.permille != 0 && (c.transport == .Playing || c.transport == .Shuttle)
+        if out.moving { out.permille = c.rate.permille }
+        let span = std.num.max<i64>(range.end_ns - range.start_ns, 1)
+        let at = std.num.max<i64>(0, std.num.min<i64>(c.cursor_ns - range.start_ns, span))
+        out.position_permille = (at.to_f64() * 1000.0 / span.to_f64()).to_u64().to_u16()
+    } else if p.live && p.recall is .Some(x) && fits_u32(x.event.value) { out.event = .Some(x.event.value.to_u32()) }
+    out
+}
+
+/// What a controller shows, without the whole status message. `events` asks
+/// for the list, which is a copy of the library.
+pub fn ReplaySession.brief(s: ReplaySession, show: freemix.engine.ShowState, events: bool) -> ReplayBrief needs { ReplayDesk } {
+    let v = ReplayDesk.health().view
+    let out = ReplayBrief { mark_in: v.marks.mark_in_ns.is_some(), mark_out: v.marks.mark_out_ns.is_some() }
+    let ids = deck_ids(show)
+    if v.decks is .Some(decks) {
+        if ids.len() > 0 { out.decks.push(deck_brief(ids[0], decks.a, v.player_a)) }
+        if ids.len() > 1 { out.decks.push(deck_brief(ids[1], decks.b, v.player_b)) }
+    }
+    if events { for e in ReplayDesk.library().events { if fits_u32(e.id.value) { out.events.push(e.id.value.to_u32()) } } }
+    out
+}

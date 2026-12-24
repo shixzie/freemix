@@ -7,11 +7,18 @@ namespace freemix.animation
 pub enum KeyKind { Scene, Title }
 
 @derive(Copy, Eq, Ord, Show)
-pub enum KeyChannel { X, Y, Width, Height, Scale, Rotation, Tilt, Opacity, CropX, CropY, CropWidth, CropHeight }
+pub enum KeyChannel {
+    X, Y, Width, Height, Scale, Rotation, Tilt, Opacity, CropX, CropY, CropWidth, CropHeight
+    /// Colors. A key's value is then `Rgba.packed`. `KeyColor` is what a
+    /// layer's chroma key removes; the others are parts of a title element.
+    KeyColor, Fill, Stroke, Shadow, Background
+}
 
-pub const KEY_CHANNELS: [KeyChannel; 12] = [
+pub const KEY_CHANNEL_COUNT: u64 = 17
+pub const KEY_CHANNELS: [KeyChannel; 17] = [
     KeyChannel.X, KeyChannel.Y, KeyChannel.Width, KeyChannel.Height, KeyChannel.Scale, KeyChannel.Rotation,
     KeyChannel.Tilt, KeyChannel.Opacity, KeyChannel.CropX, KeyChannel.CropY, KeyChannel.CropWidth, KeyChannel.CropHeight,
+    KeyChannel.KeyColor, KeyChannel.Fill, KeyChannel.Stroke, KeyChannel.Shadow, KeyChannel.Background,
 ]
 
 /// Most tracks, keys in one track and keys in all, as edited and as saved.
@@ -78,6 +85,15 @@ pub fn KeyDeskError.text(e: KeyDeskError) -> str {
 
 // ---- Channels -------------------------------------------------------------
 
+pub fn KeyChannel.is_color(c: KeyChannel) -> bool {
+    match c { .KeyColor | .Fill | .Stroke | .Shadow | .Background => true, _ => false }
+}
+
+/// The color a key of a color channel holds.
+pub fn key_color(value: i64) -> Rgba {
+    rgba_of((if value < 0 { 0 } else if value > 4_294_967_295 { 4_294_967_295 } else { value }).to_u32())
+}
+
 /// The name the file uses, or None if that kind of file has no such property.
 pub fn KeyChannel.saved_name(c: KeyChannel, kind: KeyKind) -> Option<str> {
     if kind == .Title {
@@ -87,6 +103,10 @@ pub fn KeyChannel.saved_name(c: KeyChannel, kind: KeyKind) -> Option<str> {
             .Scale => Option.Some("Scale")
             .Rotation => Option.Some("Rotation")
             .Opacity => Option.Some("Opacity")
+            .Fill => Option.Some("FillColor")
+            .Stroke => Option.Some("StrokeColor")
+            .Shadow => Option.Some("ShadowColor")
+            .Background => Option.Some("BackgroundColor")
             _ => Option.None
         }
     }
@@ -103,11 +123,13 @@ pub fn KeyChannel.saved_name(c: KeyChannel, kind: KeyKind) -> Option<str> {
         .CropY => "crop_y"
         .CropWidth => "crop_width"
         .CropHeight => "crop_height"
+        .KeyColor => "key_color"
+        .Fill | .Stroke | .Shadow | .Background => return Option.None
     })
 }
 
 priv fn key_channel_saved(name: str, kind: KeyKind) -> Option<KeyChannel> {
-    for i in 0..12u64 {
+    for i in 0..KEY_CHANNEL_COUNT {
         if KEY_CHANNELS[i].saved_name(kind) is .Some(own) && own == name { return Option.Some(KEY_CHANNELS[i]) }
     }
     Option.None
@@ -120,12 +142,15 @@ pub fn KeyChannel.limits(c: KeyChannel) -> (i64, i64) {
         .Rotation | .Tilt => (-36_000_000, 36_000_000)
         .Scale => (0, MAX_SCALE_BP)
         .Opacity => (0, OPACITY_IDENTITY)
+        .KeyColor | .Fill | .Stroke | .Shadow | .Background => (0, 4_294_967_295)
         _ => (0, 16_384)
     }
 }
 
 pub fn KeyChannel.clamp(c: KeyChannel, value: i64) -> i64 {
     let (low, high) = c.limits()
+    // A chroma key has no alpha, so its color is always opaque.
+    if c == .KeyColor { return Rgba.packed(Rgba { a: 255, ..key_color(value) }).to_i64() }
     if value < low { low } else if value > high { high } else { value }
 }
 
@@ -186,7 +211,8 @@ pub fn KeyDoc.key_total(d: KeyDoc) -> u64 {
     total
 }
 
-/// The track's value at `time`, as the renderer finds it. Ends hold.
+/// The track's value at `time`, as the renderer finds it. Ends hold. A color
+/// is one packed number, exact in an f64.
 pub fn KeyTrack.at(t: KeyTrack, time: f64) -> f64 {
     let count = t.keys.len()
     if count == 0 { return 0.0 }
@@ -196,6 +222,9 @@ pub fn KeyTrack.at(t: KeyTrack, time: f64) -> f64 {
         if time < b.time.to_f64() {
             let a = t.keys[i - 1]
             let u = (time - a.time.to_f64()) / (b.time - a.time).to_f64()
+            if t.channel.is_color() {
+                return mix_light(key_color(a.value), key_color(b.value), progress_eased(a.curve.at(u))).packed().to_f64()
+            }
             return a.value.to_f64() + (b.value - a.value).to_f64() * a.curve.at(u)
         }
     }
@@ -214,9 +243,15 @@ pub fn KeyDoc.plain(d: KeyDoc) -> KeyDoc {
 @derive(Copy, Eq, Show, std.Json)
 pub struct SavedKeyId { pub value: u64 }
 
-/// Field for field the `animation` of a saved scene.
-@derive(Copy, Eq, Show, std.Json)
-pub struct SavedSceneKey { pub frame: u64, pub value: i32 }
+/// Field for field the `animation` of a saved scene. A color key has `color`
+/// as `#RRGGBBAA`, a `value` of zero, and a curve unless that is linear.
+@derive(Eq, Show, std.Json)
+pub struct SavedSceneKey {
+    pub frame: u64
+    pub value: i32
+    @std.Json(omit_empty: true) pub color: Option<str> = Option.None
+    @std.Json(omit_empty: true) pub easing: Option<str> = Option.None
+}
 
 @derive(Eq, Show, std.Json)
 pub struct SavedSceneTrack { pub layer: SavedKeyId, pub property: str, pub keyframes: Vec<SavedSceneKey> }
@@ -226,7 +261,12 @@ pub struct SavedSceneKeys { pub tracks: Vec<SavedSceneTrack> }
 
 /// Field for field the `animation` of a saved title.
 @derive(Eq, Show, std.Json)
-pub struct SavedTitleKey { pub time_ms: u64, pub value: i64, pub easing: str }
+pub struct SavedTitleKey {
+    pub time_ms: u64
+    pub value: i64
+    pub easing: str
+    @std.Json(omit_empty: true) pub color: Option<str> = Option.None
+}
 
 @derive(Eq, Show, std.Json)
 pub struct SavedTitleTrack { pub element: SavedKeyId, pub property: str, pub keyframes: Vec<SavedTitleKey> }
@@ -251,6 +291,25 @@ priv fn saved_time(time: u64, last: u32) -> u32 fails { KeyDeskError } {
     time.to_u32()
 }
 
+// The number a key is edited as. Only color tracks have colors.
+priv fn saved_value(channel: KeyChannel, value: i64, color: Option<str>) -> i64 fails { KeyDeskError } {
+    if !channel.is_color() {
+        if color.is_some() { fail KeyDeskError.BadValue }
+        return value
+    }
+    let .Some(text) = color else { fail KeyDeskError.BadValue }
+    let .Some(found) = rgba_read(text) else { fail KeyDeskError.BadValue }
+    let own = found.packed().to_i64()
+    if value != 0 || channel.clamp(own) != own { fail KeyDeskError.BadValue }
+    own
+}
+
+priv fn saved_curve(channel: KeyChannel, name: str) -> KeyCurve fails { KeyDeskError } {
+    if channel.is_color() && name == "Hold" { return KeyCurve.Hold }
+    let .Some(curve) = key_curve_saved(name) else { fail KeyDeskError.UnknownName }
+    curve
+}
+
 /// Reads a saved animation. Anything that could not be written back the same
 /// is refused, so that saving never loses it. Tracks without keys do nothing
 /// in either format and are left out.
@@ -263,7 +322,14 @@ pub fn KeyDoc.read(saved: SavedKeys) -> KeyDoc fails { KeyDeskError } {
             for t in scene.tracks {
                 let .Some(channel) = key_channel_saved(t.property, .Scene) else { fail KeyDeskError.UnknownName }
                 let keys: Vec<KeyPoint> = Vec.with_capacity(t.keyframes.len())
-                for k in t.keyframes { keys.push(KeyPoint { time: saved_time(k.frame, last)?, value: k.value.to_i64() }) }
+                for k in t.keyframes {
+                    let curve = KeyCurve.Linear
+                    if k.easing is .Some(name) {
+                        if !channel.is_color() { fail KeyDeskError.UnknownName }
+                        curve = saved_curve(channel, name)?
+                    }
+                    keys.push(KeyPoint { time: saved_time(k.frame, last)?, value: saved_value(channel, k.value.to_i64(), k.color)?, curve })
+                }
                 doc.join(t.layer.value, channel, keys)?
             }
         }
@@ -276,10 +342,10 @@ pub fn KeyDoc.read(saved: SavedKeys) -> KeyDoc fails { KeyDeskError } {
                 let .Some(channel) = key_channel_saved(t.property, .Title) else { fail KeyDeskError.UnknownName }
                 let keys: Vec<KeyPoint> = Vec.with_capacity(t.keyframes.len())
                 for k in t.keyframes {
-                    let .Some(curve) = key_curve_saved(k.easing) else { fail KeyDeskError.UnknownName }
+                    let curve = saved_curve(channel, k.easing)?
                     // Keeps every later sum and product exact.
                     if k.value > 2_147_483_647 || k.value < -2_147_483_648 { fail KeyDeskError.BadValue }
-                    keys.push(KeyPoint { time: saved_time(k.time_ms, last)?, value: k.value, curve })
+                    keys.push(KeyPoint { time: saved_time(k.time_ms, last)?, value: saved_value(channel, k.value, k.color)?, curve })
                 }
                 doc.join(t.element.value, channel, keys)?
             }
@@ -303,7 +369,14 @@ pub fn KeyDoc.write(d: KeyDoc) -> SavedKeys fails { KeyDeskError } {
         for t in doc.tracks {
             let .Some(property) = t.channel.saved_name(.Scene) else { fail KeyDeskError.NotSaved }
             let keyframes: Vec<SavedSceneKey> = Vec.with_capacity(t.keys.len())
-            for k in t.keys { keyframes.push(SavedSceneKey { frame: k.time.to_u64(), value: k.value.to_i32() }) }
+            for k in t.keys {
+                if t.channel.is_color() {
+                    let easing: Option<str> = if k.curve == .Linear { Option.None } else { Option.Some(k.curve.name()) }
+                    keyframes.push(SavedSceneKey { frame: k.time.to_u64(), value: 0, color: Option.Some(key_color(k.value).text()), easing })
+                    continue
+                }
+                keyframes.push(SavedSceneKey { frame: k.time.to_u64(), value: k.value.to_i32() })
+            }
             tracks.push(SavedSceneTrack { layer: SavedKeyId { value: t.target }, property, keyframes })
         }
         return SavedKeys.Scene(SavedSceneKeys { tracks })
@@ -312,7 +385,11 @@ pub fn KeyDoc.write(d: KeyDoc) -> SavedKeys fails { KeyDeskError } {
     for t in doc.tracks {
         let .Some(property) = t.channel.saved_name(.Title) else { fail KeyDeskError.NotSaved }
         let keyframes: Vec<SavedTitleKey> = Vec.with_capacity(t.keys.len())
-        for k in t.keys { keyframes.push(SavedTitleKey { time_ms: k.time.to_u64(), value: k.value, easing: k.curve.name() }) }
+        let colored = t.channel.is_color()
+        for k in t.keys {
+            let color: Option<str> = if colored { Option.Some(key_color(k.value).text()) } else { Option.None }
+            keyframes.push(SavedTitleKey { time_ms: k.time.to_u64(), value: if colored { 0 } else { k.value }, easing: k.curve.name(), color })
+        }
         tracks.push(SavedTitleTrack { element: SavedKeyId { value: t.target }, property, keyframes })
     }
     SavedKeys.Title(SavedTitleKeys { in_duration_ms: doc.length.to_u64(), out_duration_ms: doc.leave.to_u64(), stagger_ms: doc.stagger.to_u64(), tracks })
@@ -417,7 +494,7 @@ priv fn KeyDoc.moved(mut d: KeyDoc, marks: [KeyMark], how: KeyMove) -> Vec<KeyMa
                 .Shift { by, lift } => {
                     next.time = (k.time.to_i64() + by).to_u32()
                     // A saved value beyond the limits stays unless it is lifted.
-                    if lift != 0 { next.value = t.channel.clamp(k.value + lift) }
+                    if lift != 0 && !t.channel.is_color() { next.value = t.channel.clamp(k.value + lift) }
                 }
                 .Scale { anchor, old, new } => next.time = retime_frame(k.time, anchor, old, new, last)
             }
@@ -534,10 +611,32 @@ pub struct KeyTarget {
     pub opacity: i64 = 255
     /// x, y, width and height of the part shown. None is all of the source.
     pub crop: Option<(u32, u32, u32, u32)> = Option.None
+    /// The colors it has, packed. None: there is nothing to color.
+    pub key_color: Option<i64> = Option.None
+    pub fill: Option<i64> = Option.None
+    pub stroke: Option<i64> = Option.None
+    pub shadow: Option<i64> = Option.None
+    pub background: Option<i64> = Option.None
 }
+
+/// The target's own color for a color channel, or None if it has no such part.
+pub fn KeyTarget.color(t: KeyTarget, channel: KeyChannel) -> Option<i64> {
+    match channel {
+        .KeyColor => t.key_color
+        .Fill => t.fill
+        .Stroke => t.stroke
+        .Shadow => t.shadow
+        .Background => t.background
+        _ => Option.None
+    }
+}
+
+/// Whether keys of `channel` would change this target.
+pub fn KeyTarget.takes(t: KeyTarget, channel: KeyChannel) -> bool { !channel.is_color() || t.color(channel).is_some() }
 
 /// What `channel` is worth without keys. `canvas` is the size of the scene.
 pub fn KeyTarget.rest(t: KeyTarget, kind: KeyKind, channel: KeyChannel, canvas: (u32, u32)) -> i64 {
+    if channel.is_color() { return t.color(channel) ?? 255 }
     if channel == .Scale { return SCALE_IDENTITY_BP }
     if kind == .Title { return if channel == .Opacity { OPACITY_IDENTITY } else { 0 } }
     let crop = t.crop ?? (0u32, 0u32, canvas.0, canvas.1)
@@ -554,6 +653,7 @@ pub fn KeyTarget.rest(t: KeyTarget, kind: KeyKind, channel: KeyChannel, canvas: 
         .CropY => crop.1.to_i64()
         .CropWidth => crop.2.to_i64()
         .CropHeight => crop.3.to_i64()
+        .KeyColor | .Fill | .Stroke | .Shadow | .Background => 255
     }
 }
 

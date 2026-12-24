@@ -1,0 +1,63 @@
+namespace freemix.live_source
+
+/// When a file itself was created, in nanoseconds since 1970. Writes, renames and links keep it.
+///
+/// Linux gives a deleted file's number to the next new file, so volume and number alone do not
+/// prove that a growing file is still the one that was admitted. This tells the two apart. The
+/// kernel stamps it from a coarse clock, about 4 ms on Linux.
+@derive(Copy, Eq, Show)
+pub struct FileBirth { pub ns: i64 }
+
+priv const STATX_BTIME: u32 = 2048
+
+priv fn birth_ns(sec: i64, nsec: i64) -> Option<FileBirth> {
+    // Some filesystems answer zero instead of leaving the time out.
+    if sec <= 0 || sec > 9_000_000_000 || nsec < 0 || nsec >= 1_000_000_000 { return .None }
+    .Some(FileBirth { ns: sec * 1_000_000_000 + nsec })
+}
+
+priv fn birth_in(dir: std.os.BorrowedDirFd, name: str, seen: std.sys.FileId) -> Option<FileBirth>
+    needs { std.os.Libc } fails { std.os.Errno } {
+    // `struct stat` states a birth time on macOS only. Linux has it in `statx`.
+    if std.os.target() is .Linux {
+        let text = std.bytes.Bytes.new()
+        text.push_str(name)
+        text.push_byte(0)
+        let out = std.os.zero_statx()
+        dir.statx_in(text, 0, name.len(), std.os.AT_SYMLINK_NOFOLLOW, std.os.STATX_INO | STATX_BTIME, mut out)?
+        if out.mask & STATX_BTIME == 0 || out.ino != seen.low || out.dev() != seen.dev { return .None }
+        return birth_ns(out.btime_sec, out.btime_nsec.to_i64())
+    }
+    let st = dir.fstatat_bytes(std.bytes.of_str(name), std.os.AT_SYMLINK_NOFOLLOW)?
+    if std.sys.stat_ino(st) != seen.low || std.sys.stat_dev(st) != seen.dev { return .None }
+    let .Some(at) = std.sys.stat_birth(st) else { return .None }
+    birth_ns(at.sec, at.nsec)
+}
+
+priv fn file_birth(path: str, seen: std.sys.Stat) -> Option<FileBirth> needs { std.os.Libc } {
+    let .Some(id) = seen.file_id() else { return .None }
+    if !(std.os.target() is .Linux) && !(std.os.target() is .MacOs) { return .None }
+    let slash: Option<u64> = try std.text.rfind(path, "/")
+    let name: str = if slash is .Some(at) { path[at + 1..].clone() } else { path.clone() }
+    let parent: str = if slash is .Some(at) { if at == 0 { "/" } else { path[..at].clone() } } else { "." }
+    if name.len() == 0 { return .None }
+    let dir = std.os.DirFd.open_dir(parent) catch { _ => return .None }
+    let got = try birth_in(dir.borrow_dir(), name, id)
+    std.os.DirFd.close_quiet(move dir)
+    if got is .Ok(found) { found } else { .None }
+}
+
+pub shareable service FileBirths default FileBirths.Unknown {
+    /// The birth time of the file at `path`, which must still be the one `seen` describes. None where
+    /// the system or the filesystem does not say; the other identity checks then stand alone.
+    fn of(path: str, seen: std.sys.Stat) -> Option<FileBirth>
+}
+
+/// For simulated filesystems. A program that follows real files provides `FileBirths.System`.
+pub layer FileBirths.Unknown: FileBirths {
+    fn of(path: str, seen: std.sys.Stat) -> Option<FileBirth> { .None }
+}
+
+pub layer FileBirths.System: FileBirths needs { std.os.Libc } {
+    fn of(path: str, seen: std.sys.Stat) -> Option<FileBirth> { file_birth(path, seen) }
+}

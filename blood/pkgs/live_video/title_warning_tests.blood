@@ -146,3 +146,19 @@ test "title warnings: a preview lists each problem of an element once and says w
         assert made.text_warnings.len() == 32 && made.text_warnings_truncated == (count == 33) && !made.warnings_truncated
     }
 }
+
+test "title warnings: a preview says what a drawing left out, without repeating the file" {
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(7), "Logo", 64, 32, freemix.titles.COLOR_TRANSPARENT)
+    let svg = "<svg viewBox='0 0 20 20'><style>g a{}</style><text>Hi</text><rect width='5' height='5' filter='wobble(1)' fill='url(#secret)'/><private-name-that-is-much-longer-than-any-word/></svg>"
+    template.elements = [freemix.titles.Element.new_drawing(freemix.titles.ElementId.new(3), "Logo", freemix.titles.Bounds.new(0, 0, 32, 32), svg)]
+    let shown = tp_preview(Cache.new(), tp_show(template)?, 0, [], 64, 36)?
+    let wanted: Vec<TitlePreviewDrawingWarning> = []
+    for name in ["style", "font", "reference", "filter", "other"] { wanted.push(.LeftOut { element: 3, name: name.clone() }) }
+    assert shown.drawing_warnings == wanted && shown.warnings.is_empty() && shown.text_warnings.is_empty()
+    // More than fit end in a word that says so.
+    let many: Vec<freemix.titles.TitleDrawingWarning> = []
+    for i in 0..40u64 { many.push(freemix.titles.TitleDrawingWarning { element: freemix.titles.ElementId.new(i + 1), issue: .TooComplex }) }
+    let cut = title_preview_drawing_warnings(many)
+    assert cut.len() == MAX_TITLE_PREVIEW_WARNINGS && cut[cut.len() - 1] == .More && cut[0] == .DrawingTooComplex { element: 1 }
+    assert title_preview_drawing_warnings(many[0..2]).len() == 2
+}

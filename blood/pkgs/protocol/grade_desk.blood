@@ -3,7 +3,8 @@ namespace freemix.protocol
 // Colour grades over the wire (SW-019, SW-007): commands. A grade belongs to
 // the program, an input or a scene layer, either as its own values or by the
 // id of a library grade. Every command names the revision that it was planned
-// against. A saved grade holds no LUT, so LUTs can be listed and not applied.
+// against. Wheels, curves and a LUT travel as the grade's `depth`; the order in
+// which they apply is documented in `freemix.color`, `grade_depth.blood`.
 
 pub const MAX_GRADE_DESK_GRADES: u64 = 256
 pub const MAX_GRADE_DESK_NAME_BYTES: u64 = 128
@@ -37,6 +38,8 @@ pub struct GradeDeskValues {
     pub temperature: u32
     /// Thousandths; 0 is neutral.
     pub tint: i32
+    /// Wheels, curves and a LUT of the show.
+    @std.Json(omit_empty: true) pub depth: Option<freemix.color.GradeDepth> = .None
 }
 
 /// The looks that come with the program.
@@ -61,6 +64,12 @@ pub enum GradeDeskOperation {
     LibraryEdit { grade: u64, name: Option<str>, values: Option<GradeDeskValues> }
     /// Never a grade that is in use.
     LibraryRemove { grade: u64 }
+    /// Keeps a copy of a `.cube` file that lies among the project's assets, as
+    /// `asset://looks/film.cube`. The show picks the id. The answer waits until
+    /// the file has been read.
+    LutImport { name: str, asset: str }
+    /// Never a LUT that a grade uses.
+    LutRemove { lut: u64 }
 }
 
 @derive(Eq, Show, std.Json)
@@ -96,6 +105,8 @@ pub fn GradeDeskCommand.token(command: GradeDeskCommand) -> str {
         .LibraryAdd { .. } => "grade_library_add",
         .LibraryEdit { .. } => "grade_library_edit",
         .LibraryRemove { .. } => "grade_library_remove",
+        .LutImport { .. } => "grade_lut_import",
+        .LutRemove { .. } => "grade_lut_remove",
     }
 }
 
@@ -111,8 +122,16 @@ pub fn GradeDeskValues.drawable(v: GradeDeskValues) -> bool {
     v.exposure >= -MAX_GRADE_DESK_EXPOSURE && v.exposure <= MAX_GRADE_DESK_EXPOSURE &&
         v.contrast <= MAX_GRADE_DESK_CONTRAST && v.saturation <= MAX_GRADE_DESK_SATURATION &&
         v.temperature >= MIN_GRADE_DESK_KELVIN && v.temperature <= MAX_GRADE_DESK_KELVIN &&
-        v.tint >= -MAX_GRADE_DESK_TINT && v.tint <= MAX_GRADE_DESK_TINT
+        v.tint >= -MAX_GRADE_DESK_TINT && v.tint <= MAX_GRADE_DESK_TINT && (try check_grade_depth(v)).is_ok()
 }
+
+priv fn check_grade_depth(v: GradeDeskValues) fails { WireError } {
+    let .Some(depth) = v.depth else { return }
+    depth.validate() catch { why => fail bad_grade_desk(why.field()) }
+}
+
+/// Whether the host must read a file before the command can be planned.
+pub fn GradeDeskCommand.imports_lut(command: GradeDeskCommand) -> bool { command.operation is .LutImport { .. } }
 
 /// For values to save.
 pub fn GradeDeskValues.validate(v: GradeDeskValues) fails { WireError } {
@@ -121,6 +140,7 @@ pub fn GradeDeskValues.validate(v: GradeDeskValues) fails { WireError } {
     if v.saturation > MAX_GRADE_DESK_SATURATION { fail bad_grade_desk("saturation") }
     if v.temperature < MIN_GRADE_DESK_KELVIN || v.temperature > MAX_GRADE_DESK_KELVIN { fail bad_grade_desk("temperature") }
     if v.tint < -MAX_GRADE_DESK_TINT || v.tint > MAX_GRADE_DESK_TINT { fail bad_grade_desk("tint") }
+    check_grade_depth(v)?
 }
 
 /// For values read from a show, which may not be drawable.
@@ -130,6 +150,7 @@ priv fn check_saved_grade_desk(v: GradeDeskValues) fails { WireError } {
     if v.contrast > MAX_GRADE_DESK_SAVED_GAIN || v.saturation > MAX_GRADE_DESK_SAVED_GAIN { fail bad_grade_desk("values") }
     if v.temperature < MIN_GRADE_DESK_KELVIN || v.temperature > MAX_GRADE_DESK_KELVIN { fail bad_grade_desk("temperature") }
     if v.tint < -MAX_GRADE_DESK_TINT || v.tint > MAX_GRADE_DESK_TINT { fail bad_grade_desk("tint") }
+    check_grade_depth(v)?
 }
 
 pub fn GradeDeskTarget.validate(target: GradeDeskTarget) fails { WireError } {
@@ -166,6 +187,11 @@ pub fn GradeDeskCommand.validate(command: GradeDeskCommand) fails { WireError } 
             if values is .Some(v) { v.validate()? }
         },
         .LibraryRemove { grade } => if grade == 0 { fail bad_grade_desk("grade") },
+        .LutImport { name, asset } => {
+            check_grade_desk_name(name)?
+            if !valid_title_asset(asset) || !asset.ends_with(".cube") { fail bad_grade_desk("asset") }
+        },
+        .LutRemove { lut } => if lut == 0 { fail bad_grade_desk("lut") },
     }
 }
 

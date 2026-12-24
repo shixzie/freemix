@@ -305,6 +305,15 @@ pub fn health_rule_rank(rule: freemix.protocol.HealthAlertRule) -> u8 {
         .EncoderSaturated => 6,
         .StreamReconnecting => 7,
         .SyncDegraded => 8,
+        .DiskFilling => 9,
+        .DiskWriteFailed => 10,
+        .InputLost => 11,
+        .ProgramClipping => 12,
+        .ProgramSilent => 13,
+        .MemoryHigh => 14,
+        .JournalFenced => 15,
+        .HelperRestarted => 16,
+        .CertificateExpiring => 17,
     }
 }
 

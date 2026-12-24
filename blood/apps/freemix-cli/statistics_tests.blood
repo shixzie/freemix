@@ -1,0 +1,245 @@
+namespace freemix_cli_main
+
+// Statistics, alert rules and the support bundle against a daemon in memory
+// whose rules and refusals are those of `freemix.control`, and on a real disk.
+
+priv const SBT_KEY: str = "rtmp-key-9f8e7d6c5b"
+
+priv struct SbtState {
+    core: freemix.control.ControlCore
+    desk: freemix.control.HealthDesk
+    role: freemix.protocol.Role = .Viewer
+    rx: freemix.transport.TcpLineSplitter
+    out: std.bytes.Bytes
+    lines: u64 = 0
+    dials: u64 = 0
+    closed: u64 = 0
+    archive: str
+    asked: u64 = 0
+    damage: bool = false
+}
+
+priv shareable service SbtDesk { fn damage() }
+
+priv fn sbt_state(core: freemix.control.ControlCore, archive: str) -> std.sync.Mutex<SbtState> {
+    let desk = freemix.control.HealthDesk.new(0)
+    desk.observe(freemix.control.HealthSample { readings: [freemix.control.HealthReading { rule: .DiskLow, milli: 5_500 }].to_vec() }, 1_000)
+    std.sync.Mutex.new(SbtState { core: core.clone(), desk, rx: freemix.transport.TcpLineSplitter.new(), out: std.bytes.Bytes.new(), archive: archive.clone() })
+}
+
+priv fn sbt_alerts(desk: freemix.control.HealthDesk) -> freemix.protocol.StatisticsBody {
+    .Alerts(freemix.protocol.AlertPage { health: desk.health(1_000), rules: desk.rules(), history: desk.history(), saved: false, webhook: freemix.protocol.AlertWebhookStatus {} })
+}
+
+priv fn sbt_body(mut s: SbtState, action: freemix.protocol.StatisticsAction) -> freemix.protocol.StatisticsBody {
+    match action {
+        .Read => .Page(freemix.protocol.StatisticsPage { at_ms: 9, cost_us: 691, rows: [
+            freemix.protocol.StatisticsRow { metric: "memory.total", unit: "bytes", value: .Some(33_669_181_440) },
+            freemix.protocol.StatisticsRow { metric: "gpu.busy", unit: "permille", missing: .Some("no_reader") }].to_vec(),
+            encoders: [freemix.protocol.EncoderRow { kind: "recorder", id: 1, hardware: false, pace: "behind", speed_permille: .Some(750), encoded_centi_fps: .Some(4_550), queued: 41 }].to_vec(),
+            extra: freemix.protocol.ExtraEncodeRow { answer: "no", reason: "encoder_behind" } }),
+        .SetRule { config } => {
+            let _ = s.desk.configure(config, 1_000)
+            sbt_alerts(s.desk)
+        }
+        .ResetRule { rule } => {
+            let _ = s.desk.configure(freemix.protocol.default_alert_rule(rule), 1_000)
+            sbt_alerts(s.desk)
+        }
+        .Alerts | .TestWebhook => sbt_alerts(s.desk),
+        .SupportStart { .. } => .Support(freemix.protocol.SupportPart { bundle: 4, state: .Gathering }),
+        .SupportRead { bundle, offset } => {
+            s.asked += 1
+            if s.asked == 1 { return .Support(freemix.protocol.SupportPart { bundle, state: .Gathering }) }
+            let bytes: [u8] = s.archive
+            let end = std.num.min<u64>(offset + 700, bytes.len)
+            let digest = freemix.observability.support_digest(if s.damage { "other" } else { s.archive })
+            .Support(freemix.protocol.SupportPart { bundle, offset, state: .Ready { bytes: bytes.len, sha256: digest }, data: std.enc.base64_str(bytes[offset..end], .Standard) })
+        }
+    }
+}
+
+priv fn sbt_answer(mut s: SbtState, line: str) -> str {
+    let .Ok(message) = (try freemix.protocol.decode_client_line(line)) else { return "" }
+    let server = freemix.control.ControlConfig.default_server()
+    let caller = freemix.ingress.CallerContext { principal_id: 3, session_id: 4, role: s.role }
+    match message {
+        .Handshake(hello) => {
+            s.role = hello.desired_role
+            let hi = dt_line(.HandshakeResponse(freemix.protocol.HandshakeResponse {
+                protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, granted_role: s.role, permissions: [],
+                capabilities: freemix.protocol.CapabilityReportSummary { digest: "d", total: 0, available: 0, degraded: 0, unavailable: 0 },
+                server: server.clone(), current_revision: 5, outcome: .Snapshot { reason: .NoCursor },
+            }))
+            "${hi}${dt_line(.Snapshot(freemix.control.snapshot_from_show(s.core.show(), 5, server.engine_identity())))}"
+        }
+        .StatisticsRequest(req) => {
+            let refused = provide { freemix.auth.AuthGate.Memory } { freemix.control.authorize_statistics(s.core, caller, req) }
+            if refused is .Some(result) { return pt_result(result) }
+            let body = sbt_body(mut s, req.action)
+            dt_line(.Statistics(freemix.protocol.StatisticsMessage { server, request_id: req.request_id.clone(), body }))
+        }
+        .HealthAlertRequest(req) => {
+            let done = provide { freemix.auth.AuthGate.Memory } { freemix.control.submit_health_alert(s.core, mut s.desk, caller, req, 1_000) }
+            match done { .Ok(status) => dt_line(.HealthStatus(status)), .Err(result) => pt_result(result) }
+        }
+        _ => "",
+    }
+}
+
+priv layer SbtMemory(core: freemix.control.ControlCore, archive: str): DtDaemon, SbtDesk {
+    let state: std.sync.Mutex<SbtState> = sbt_state(core, archive)
+    fn dial() {
+        state.with { mut s =>
+            s.dials += 1
+            s.lines = 0
+            s.asked = 0
+            s.rx = freemix.transport.TcpLineSplitter.new()
+            s.out = std.bytes.Bytes.new()
+        }
+    }
+    fn hear(bytes: [u8]) {
+        state.with { mut s =>
+            let lines = s.rx.feed(bytes) ?? []
+            for line in lines {
+                s.lines += 1
+                if s.lines == 1 { continue }
+                let reply = sbt_answer(mut s, line)
+                s.out.push_str(reply)
+            }
+        }
+    }
+    fn take(max: u64) -> Option<Vec<u8>> {
+        state.with { mut s =>
+            let n = std.num.min(max, s.out.len())
+            if n == 0 { return .None }
+            let got = s.out.view_range(0, n).to_vec()
+            s.out.consume(n)
+            .Some(got)
+        }
+    }
+    fn close() { state.with { mut s => s.closed += 1 } }
+    fn damage() { state.with { mut s => s.damage = true } }
+    fn set(_change: DtSet) { () }
+    fn commands() -> Vec<freemix.protocol.CommandMessage> { [] }
+    fn role() -> freemix.protocol.Role { state.with { s => s.role } }
+    fn revision() -> u64 { 5 }
+    fn counts() -> (u64, u64) { state.with { s => (s.dials, s.closed) } }
+    fn iso_requests() -> Vec<freemix.protocol.IsoControlRequest> { [] }
+    fn iso_take() -> (u64, freemix.protocol.IsoTakeState) { (0, .Off) }
+    fn feed_orders() -> Vec<freemix.protocol.FeedDeskOrder> { [] }
+    fn ptz() -> ZtState { ZtState {} }
+    fn delay() -> LtState { LtState {} }
+    fn restarts() -> Vec<freemix.protocol.PluginRestartRequest> { [] }
+    fn guests() -> GtState { GtState {} }
+}
+
+priv fn sbt_archive(more: str = "") -> freemix.observability.SupportArchive fails { freemix.observability.SupportError } {
+    let d = freemix.observability.SupportDraft.new(freemix.observability.SupportSecrets.new(), [], false)
+    d.add("system.txt", "kernel 6.18.57\n${more}")
+    d.add("alert-events.jsonl", std.text.repeat("{\"rule\":\"disk_low\"}\n", 90))
+    d.seal("2026-12-24T00:00:00Z")?
+}
+
+test "alerts: remote grammar takes decimals, needs an operator to change and no project options" {
+    let set = remote_parsed("127.0.0.1:9 alerts set disk_low off critical trigger=1.5 clear=2 hold=0.25")?
+    assert set.action == .Statistics { action: .Set { rule: .DiskLow, change: AlertRuleChange { enabled: .Some(false), severity: .Some(.Critical),
+        trigger_milli: .Some(1_500), clear_milli: .Some(2_000), hold_ms: .Some(250) } } }
+    assert remote_role(set.action) == .Operator && remote_role(remote_parsed("127.0.0.1:9 stats --json")?.action) == .Viewer
+    assert remote_parsed("127.0.0.1:9 alerts ack disk_low")?.action == .Statistics { action: .Acknowledge { rule: .DiskLow, minutes: 15 } }
+    for bad in ["stats now", "alerts set disk_low", "alerts set nothing on", "alerts set disk_low on off", "alerts set disk_low trigger=-1", "alerts set disk_low trigger=1.2345",
+        "alerts set disk_low trigger=", "alerts ack disk_low 0", "alerts reset", "alerts list now", "stats --expect 5", "alerts test --key a"] {
+        assert remote_refused("127.0.0.1:9 ${bad}")
+    }
+    assert remote_help().contains(STATISTICS_USAGE) && help_text().contains(SUPPORT_USAGE)
+}
+
+test "alerts: remote commands read, edit and acknowledge through the daemon's own checks" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        provide { SbtMemory(bt_core()?, "") } { provide { DtNet } {
+            let stats = dt_run("stats")?
+            assert stats.exit_code == 0 && stats.stdout.contains("memory.total 33669181440 bytes\n") && stats.stdout.contains("gpu.busy unavailable (no_reader)\n")
+            assert stats.stdout.contains("recorder 1 behind queued=41 growth=0 dropped=0 speed=0.750 fps=45.500\n") && stats.stdout.contains("encode: no (encoder_behind)")
+            let listed = dt_run("alerts")?.stdout
+            assert listed.contains("firing disk_low critical") && listed.contains("value=5.500") && listed.contains("webhook none") && DtDaemon.role() == .Viewer
+            assert dt_run("alerts ack cpu_saturated")?.stderr.contains("only a firing alert")
+            assert dt_run("alerts ack disk_low 30")?.stdout.contains("acknowledged")
+            assert dt_run("alerts set disk_low clear=0")?.stderr.contains("do not fit together")
+            let set = dt_run("alerts set memory_high trigger=0.8 clear=0.7")?
+            assert set.exit_code == 0 && set.stdout.contains("rule memory_high on critical trigger=0.800 clear=0.700 hold=5\n") && DtDaemon.role() == .Operator
+            assert dt_run("alerts reset memory_high")?.stdout.contains("rule memory_high on critical trigger=0.900 clear=0.800 hold=5\n")
+            assert DtDaemon.counts().0 == DtDaemon.counts().1
+        } }
+    }
+}
+
+test "alerts: agent methods declare their roles, act only with the station grant and refuse in words" {
+    let specs = agent_catalogue().filter { s => agent_station_owns(s.path) }
+    assert specs.len() == 7
+    for s in specs {
+        let reads = s.path is "stats.get" | "alerts.list" | "alerts.rules"
+        assert s.role == (if reads { freemix.protocol.Role.Viewer } else { freemix.protocol.Role.Operator }) && s.grant == (if reads { "inspect" } else { "station" }) && !s.write
+    }
+    let archive = std.json.encode(sbt_archive()?)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { provide { SbtMemory(bt_core()?, archive) } {
+        let stats = agt_ok(agt_call("stats.get")?)?
+        assert agent_text(stats, "revision")? == "5" && agent_text(stats.get("rows")?.at(1)?, "missing")? == "no_reader"
+        assert agent_text(agt_ok(agt_call("alerts.list")?)?.get("alerts")?.at(0)?, "rule")? == "DiskLow"
+        let change = r#"{"rule":"memory_high","enabled":true,"severity":"warning","trigger_milli":800,"clear_milli":700,"hold_ms":0}"#
+        let _ = agt_err(agt_call("alerts.rule_set", change)?, "grant_required")?
+        let _ = agt_err(agt_call("alerts.rule_set", change.replace("700", "900"), "station")?, "invalid_argument")?
+        assert agt_call("alerts.rule_set", change, "station")?.stdout.contains("\"trigger_milli\":800")
+        let _ = agt_err(agt_call("alerts.ack", r#"{"rule":"cpu_saturated"}"#, "station")?, "conflict")?
+        assert !agt_call("alerts.ack", r#"{"rule":"disk_low"}"#, "station")?.stdout.contains("\"acknowledged_until_ms\":null")
+        assert agent_text(agt_ok(agt_call("support.bundle", "{}", "station")?)?, "bundle")? == "4"
+        assert agent_text(agt_ok(agt_call("support.bundle", r#"{"bundle":"4","offset":0}"#, "station")?)?, "state")? == "gathering"
+    } }
+}
+
+test "support bundle: the command writes one checked archive to a real disk, or nothing" {
+    let archive = std.json.encode(sbt_archive()?)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = "${std.sys.temp_dir()}/fm-support-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        // A closed project with a stream key and names of people.
+        let project = "${dir}/show.freemix"
+        assert run_cli(["new", project.clone(), "--name", "Boda de Ana"].to_vec()).exit_code == 0
+        let session = load_session(project)?
+        let p = session.project.clone()
+        p.stream_targets = [freemix.model.StreamTarget { name: "Ana live", endpoint: "rtmps://live.example/app", key: .Some(SBT_KEY) }].to_vec()
+        p.inputs[0].name = "Camara de Marta"
+        save_session_manifest(project, p)?
+        let wall = std.time.Timestamp { ns: 1_766_534_400_000_000_000 }
+        provide { SbtMemory(bt_core()?, archive), std.sys.Env.Test } {
+            std.sys.Env.Test.set(REMOTE_TOKEN_ENV, OPERATOR)
+            provide { DtNet } {
+                let zip = "${dir}/a.zip"
+                let call = SupportCli { out: zip.clone(), control: .Some("127.0.0.1:9"), project: .Some(project.clone()) }
+                assert support_bundle(call, "/home/ana", wall)?.starts_with("support bundle written: ")
+                let bytes = std.sys.Fs.read(zip)?
+                let text = std.text.from_utf8_lossy(bytes.view_of())
+                assert text.contains("closed-project.json") && text.contains("daemon-manifest.json") && text.contains("6.18.57") && text.contains("\"stream_targets\":1")
+                for gone in [SBT_KEY, "Ana", "Marta", "live.example", OPERATOR, dir.clone()] { assert !text.contains(gone) }
+                // A second one never replaces the first, and a folder works too.
+                assert (try support_bundle(call, "", wall)).is_err()
+                let folder = SupportCli { out: "${dir}/b", control: .Some("127.0.0.1:9") }
+                let _ = support_bundle(folder, "", wall)?
+                assert std.sys.Fs.exists("${dir}/b/manifest.json")? && !std.sys.Fs.exists("${dir}/b.partial")? && !std.sys.Fs.exists("${dir}/b/closed-project.json")?
+                SbtDesk.damage()
+                let bad = SupportCli { out: "${dir}/c.zip", control: .Some("127.0.0.1:9") }
+                assert (try support_bundle(bad, "", wall)) is .Err(e) && e.message.contains("damaged")
+                assert !std.sys.Fs.exists("${dir}/c.zip")?
+            }
+        }
+    }
+}
+
+test "support bundle: the command line names one destination and at least one source" {
+    let good = parse_support_cli(["support-bundle", "a.zip", "--control", "127.0.0.1:9", "--keep-addresses", "--timeout-ms", "500"])?
+    assert good.out == "a.zip" && good.keep_addresses && good.timeout_ms == 500 && good.project.is_none()
+    for bad in ["", "a.zip", "a.zip b.zip --project p", "a.zip --control", "a.zip --control example.com:9", "--project p", "a.zip --project p --project q", "a.zip --project p --force yes"] {
+        let args: Vec<str> = ["support-bundle"].to_vec()
+        for word in bad.split(" ") { if !word.is_empty() { args.push(word.clone()) } }
+        assert (try parse_support_cli(args)).is_err()
+    }
+}

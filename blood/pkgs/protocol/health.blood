@@ -19,11 +19,21 @@ pub enum HealthAlertRule {
     EncoderSaturated,
     StreamReconnecting,
     SyncDegraded,
+    /// Seconds until a recording volume is full, at its present rate.
+    DiskFilling,
+    DiskWriteFailed,
+    InputLost,
+    ProgramClipping,
+    ProgramSilent,
+    MemoryHigh,
+    JournalFenced,
+    HelperRestarted,
+    CertificateExpiring,
 }
 
-pub const HEALTH_ALERT_RULE_COUNT: u64 = 9
+pub const HEALTH_ALERT_RULE_COUNT: u64 = 18
 
-pub fn HealthAlertRule.all() -> [HealthAlertRule; 9] {
+pub fn HealthAlertRule.all() -> [HealthAlertRule; 18] {
     [
         .CpuSaturated,
         .DiskLow,
@@ -34,6 +44,15 @@ pub fn HealthAlertRule.all() -> [HealthAlertRule; 9] {
         .EncoderSaturated,
         .StreamReconnecting,
         .SyncDegraded,
+        .DiskFilling,
+        .DiskWriteFailed,
+        .InputLost,
+        .ProgramClipping,
+        .ProgramSilent,
+        .MemoryHigh,
+        .JournalFenced,
+        .HelperRestarted,
+        .CertificateExpiring,
     ]
 }
 
@@ -48,6 +67,15 @@ pub fn HealthAlertRule.token(rule: HealthAlertRule) -> str {
         .EncoderSaturated => "encoder_saturated",
         .StreamReconnecting => "stream_reconnecting",
         .SyncDegraded => "sync_degraded",
+        .DiskFilling => "disk_filling",
+        .DiskWriteFailed => "disk_write_failed",
+        .InputLost => "input_lost",
+        .ProgramClipping => "program_clipping",
+        .ProgramSilent => "program_silent",
+        .MemoryHigh => "memory_high",
+        .JournalFenced => "journal_fenced",
+        .HelperRestarted => "helper_restarted",
+        .CertificateExpiring => "certificate_expiring",
     }
 }
 

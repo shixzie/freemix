@@ -108,6 +108,22 @@ priv fn cue_list(
     reader.generation = reader.generation.wrapping_add(1)
 }
 
+priv fn list_codes(move picture: freemix.types.RawVideo) -> freemix.types.RawVideo fails { freemix.live_source.SourceError } {
+    freemix.live_video.frame_codes(move picture) catch { _ => fail freemix.live_source.SourceError.InvalidRead }
+}
+
+priv fn list_blend(kind: freemix.video.ItemTransition, a: freemix.types.RawVideo, move b: freemix.types.RawVideo, weight: u16)
+    -> freemix.types.RawVideo fails { freemix.live_source.SourceError } {
+    let size = b.format.dims
+    let pixels = Vec.zeroed_u8(b.data.len())
+    freemix.video.blend_items(kind, a.data.view_of(), b.data.view_of(), mut pixels,
+        size.width.to_u32(), size.height.to_u32(), size.width * 4, weight) catch {
+        _ => fail freemix.live_source.SourceError.InvalidRead
+    }
+    b.data = move pixels
+    move b
+}
+
 priv fn mix_list_frame(
     mut incoming: freemix.live_source.Block, outgoing: Option<freemix.types.RawVideo>,
     previous: Option<freemix.live_source.EmbeddedSound>, transition: freemix.model.MediaListTransition, step: u32,
@@ -117,14 +133,9 @@ priv fn mix_list_frame(
     }
     let weight = transition.mix_basis_points(step).to_u16()
     if outgoing is .Some(a) && incoming.image.take() is .Some(b) {
-        let size = b.format.dims
-        let pixels = Vec.zeroed_u8(b.data.len())
-        freemix.video.blend_items(kind, a.data.view_of(), b.data.view_of(), mut pixels,
-            size.width.to_u32(), size.height.to_u32(), size.width * 4, weight) catch {
-            _ => fail freemix.live_source.SourceError.InvalidRead
-        }
-        b.data = move pixels
-        incoming.image = .Some(move b)
+        // Two clips blend as codes, and either may have more than 8 bits.
+        incoming.image = .Some(if a.format.pixel == .Rgba8 { list_blend(kind, a, list_codes(move b)?, weight)? }
+            else { list_blend(kind, list_codes(a.clone())?, list_codes(move b)?, weight)? })
     }
     let (a, b) = kind.audio_gains(weight)
     blend_sound(mut incoming, previous, a, b)

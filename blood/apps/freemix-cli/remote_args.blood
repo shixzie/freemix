@@ -24,11 +24,13 @@ pub struct RemoteLiveLanEdit {
 @derive(Eq, Show)
 pub enum RemoteAction {
     Status { section: RemoteSection }
+    Controller
     Watch { seconds: u64 }
     Routing(freemix.routing.Action)
     LiveLanSet { edit: RemoteLiveLanEdit }
     Record { slot: u8, active: bool }
     Stream { target: u64, active: bool }
+    Group { line: freemix.protocol.OutputGroupLine }
     History { redo: bool, edit: Option<u64> }
     ReplayStatus
     ReplaySet { edit: RemoteReplayEdit }
@@ -48,6 +50,8 @@ pub enum RemoteAction {
     Talk { action: freemix.routing.TalkBoardAction, guest: Option<u64> }
     Page { action: PageAction }
     VirtualDesk { action: VirtualDeskAction, repeat: Option<ProductionRepeat> }
+    Browser { action: BrowserCall, repeat: Option<ProductionRepeat> }
+    Statistics { action: StatisticsCall }
 }
 
 @derive(Eq, Show)
@@ -176,7 +180,7 @@ priv fn remote_options(args: Vec<str>, guests: bool = false) -> RemoteOptions fa
 /// The first words that also have a `remote-VERB` form, besides the routing words.
 priv fn is_board_word(word: str) -> bool {
     is_desk_word(word) || is_production_word(word) || word is "mic" | "ptz" | "live-delay"
-        | "plugins" | "plugin" | "guests" | "guest" | "talk" | "page" | "disc" | "vset"
+        | "plugins" | "plugin" | "guests" | "guest" | "talk" | "page" | "disc" | "vset" | "browser" | "stats" | "alerts"
 }
 
 /// The command words of `remote-VERB`: `cues` stays one word, and `cue-go`
@@ -222,6 +226,8 @@ pub fn parse_remote(args: Vec<str>) -> RemoteInvocation fails { CliUsageError } 
     if command == "talk" { return parse_talk(endpoint, args)? }
     if command == "page" || command == "disc" { return parse_page(endpoint, args)? }
     if command == "vset" { return parse_virtual_desk_remote(endpoint, args)? }
+    if command == "browser" { return parse_browser(endpoint, args)? }
+    if command == "stats" || command == "alerts" { return parse_statistics(endpoint, args)? }
     if command == "route" || command == "display" || command == "mix" || command == "stinger" || routing_words(command).is_some() {
         let words = if command == "stinger" && remote_word(args, 2) is "list" | "configure" | "remove" | "fire" {
             [command.clone()].to_vec()
@@ -238,10 +244,11 @@ pub fn parse_remote(args: Vec<str>) -> RemoteInvocation fails { CliUsageError } 
     let seconds = DEFAULT_WATCH_SECONDS
     let edit_id: Option<u64> = .None
     let action: RemoteAction = match command {
-        "status" | "watch" | "undo" | "redo" => {
+        "status" | "controller" | "watch" | "undo" | "redo" => {
             at = 2
             match command {
                 "status" => .Status { section: .All },
+                "controller" => .Controller,
                 "watch" => .Watch { seconds },
                 _ => .History { redo: command == "redo", edit: .None },
             }
@@ -273,13 +280,19 @@ pub fn parse_remote(args: Vec<str>) -> RemoteInvocation fails { CliUsageError } 
             }
             _ => fail remote_usage("stream needs status, start or stop"),
         },
+        "outputs" => {
+            let (line, next) = output_group_line(verb, args)?
+            at = next
+            .Group { line }
+        }
         "" => fail remote_usage("missing remote command"),
         _ => fail remote_usage("unknown remote command"),
     }
     let out = RemoteInvocation { endpoint, action: action.clone() }
     let settings = action is .LiveLanSet { .. }
-    let switches = action is .Record { .. } | .Stream { .. }
-    let mutates = !(action is .Status { .. } | .Watch { .. })
+    let group = action is .Group { .. }
+    let switches = action is .Record { .. } | .Stream { .. } || group
+    let mutates = !(action is .Status { .. } | .Controller | .Watch { .. })
     let history = action is .History { .. }
     while at < args.len() {
         let option = args[at].clone()
@@ -287,6 +300,12 @@ pub fn parse_remote(args: Vec<str>) -> RemoteInvocation fails { CliUsageError } 
         match option {
             "--json" => out.json = true,
             "--wait" if switches || settings => out.wait = true,
+            "--retry-key" if group => {
+                let key = remote_value(args, at - 1, option)?
+                if key.is_empty() || key.len() > 128 { fail remote_usage("--retry-key takes 1 to 128 bytes") }
+                out.retry_key = .Some(key)
+                at += 1
+            }
             "--on" | "--off" if settings => {
                 if edit.enabled is .Some(_) { fail remote_usage("use --on or --off once") }
                 edit.enabled = .Some(option == "--on")
@@ -333,10 +352,13 @@ pub fn parse_remote(args: Vec<str>) -> RemoteInvocation fails { CliUsageError } 
 pub fn remote_help() -> str {
     let out: str = "\nRemote control of a running daemon (its --control-listen address, loopback only):\n"
     out.push("  freemix-cli remote <127.0.0.1:PORT> status\n")
+    out.push("  freemix-cli remote <127.0.0.1:PORT> controller\n")
+    out.push("  Controller says whether a Studio controls the daemon, or since when it is gone. Any role may ask.\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> watch [--seconds N]\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> live-lan status\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> live-lan set [--on|--off] [--source program|output:ID] [--max-viewers 1-32] [--pin-env|--clear-pin] [--wait]\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> undo|redo [--edit ID]\n")
+    out.push(OUTPUT_GROUP_HELP)
     out.push("  freemix-cli remote <127.0.0.1:PORT> record status|start|stop [1|2] [--wait]\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> stream status|start|stop <ID> [--wait]\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.DISPLAY_USAGE}\n")
@@ -379,6 +401,8 @@ pub fn remote_help() -> str {
     out.push(guest_remote_help())
     out.push(page_remote_help())
     out.push(virtual_desk_remote_help())
+    out.push(browser_remote_help())
+    out.push(statistics_remote_help())
     out.push("  remote-VERB <127.0.0.1:PORT> is short for the cue, patch, mixer, iso, script, feed, clock, mic, ptz,\n")
     out.push("  live-delay, plugin, guest, talk, page, disc and vset commands too, such as remote-cues, remote-cue-go, remote-ptz-stop or remote-live-delay.\n")
     out.push(remote_deck_help())

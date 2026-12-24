@@ -242,6 +242,17 @@ struct SampleArea {
     height: i64
     /// Repeat edge pixels outside the area instead of reading transparency.
     clamp: bool
+    /// Start again at the other side instead.
+    repeat: bool = false
+}
+
+fn wrapped(at: i64, size: i64) -> i64 {
+    let r = at % size
+    if r < 0 { r + size } else { r }
+}
+
+fn SampleArea.along(area: SampleArea, at: i64, size: i64) -> i64 {
+    if area.repeat { wrapped(at, size) } else if area.clamp { std.num.max(std.num.min(at, size - 1), 0) } else { at }
 }
 
 /// Averages a `span_u` by `span_v` box centred on `(u, v)`, weighting colour by
@@ -259,11 +270,11 @@ fn sample_box(data: [u8], area: SampleArea, u: f64, v: f64, span_u: f64, span_v:
     let y = std.f64.floor(v0).to_i64()
     while y.to_f64() < v1 {
         let wy = std.f64.min(v1, y.to_f64() + 1.0) - std.f64.max(v0, y.to_f64())
-        let sy = if area.clamp { std.num.max(std.num.min(y, area.height - 1), 0) } else { y }
+        let sy = area.along(y, area.height)
         if sy >= 0 && sy < area.height {
             let x = std.f64.floor(u0).to_i64()
             while x.to_f64() < u1 {
-                let sx = if area.clamp { std.num.max(std.num.min(x, area.width - 1), 0) } else { x }
+                let sx = area.along(x, area.width)
                 if sx >= 0 && sx < area.width {
                     let wx = std.f64.min(u1, x.to_f64() + 1.0) - std.f64.max(u0, x.to_f64())
                     let at = ((area.y + sy).to_u64() * area.stride + (area.x + sx).to_u64()) * 4
@@ -614,10 +625,7 @@ fn render_rotated(
     angle: f64,
 ) -> () fails { RenderError } {
     // Quarter turns are exact, so they stay sharp.
-    let (sin, cos): (f64, f64) = if angle == 90.0 { (1.0, 0.0) }
-        else if angle == 180.0 { (0.0, -1.0) }
-        else if angle == 270.0 { (-1.0, 0.0) }
-        else { (std.f64.sin(angle * std.f64.PI / 180.0), std.f64.cos(angle * std.f64.PI / 180.0)) }
+    let (sin, cos) = turn_of(angle)
     let half_w = rect.width.to_f64() / 2.0
     let half_h = rect.height.to_f64() / 2.0
     let cx = rect.x.to_f64() + half_w
@@ -670,6 +678,32 @@ fn render_rotated(
     }
 }
 
+/// Draws a placed element without its masks, on a canvas whose corner lies at
+/// `(left, top)`.
+fn render_placed(
+    mut pixels: Vec<u8>, canvas_w: u64, canvas_h: u64, left: i64, top: i64, scene: TitleScene, assets: TitleAssets,
+    mut notes: FrameNotes, placed: PlacedElement, options: RenderOptions,
+) -> () fails { RenderError } {
+    let rect = DrawRect { x: placed.rect.x - left, y: placed.rect.y - top, ..placed.rect }
+    if placed.angle == 0.0 {
+        render_element(mut pixels, canvas_w, canvas_h, scene, assets, mut notes, placed.element, rect, options, placed.pose)?
+    } else {
+        render_rotated(
+            mut pixels, canvas_w, canvas_h, scene, assets, mut notes, placed.element, rect, options, placed.pose, placed.angle,
+        )?
+    }
+}
+
+/// The element's style with the colors its animation gives it now. An outline
+/// or shadow the design does not have stays absent; a background appears.
+fn colored_style(style: TextStyle, pose: ElementPose) -> TextStyle {
+    let out = style.clone()
+    if pose.stroke is .Some(color) && out.outline is .Some(own) { out.outline = .Some(TextOutline { color, ..own }) }
+    if pose.shadow is .Some(color) && out.shadow is .Some(own) { out.shadow = .Some(TextShadow { color, ..own }) }
+    if pose.background is .Some(color) { out.background = .Some(color) }
+    out
+}
+
 fn render_element(
     mut pixels: Vec<u8>,
     canvas_w: u64,
@@ -687,18 +721,22 @@ fn render_element(
     }
     let opacity = unit_clamp(pose.opacity * element.opacity.to_f64() / 255.0)
     if opacity <= 0.0 { return }
-    let override_color: Option<Color> = match element.color_field {
-        .Some(field) => scene.fields.color_value(field)
-        .None => .None
+    let override_color: Option<Color> = if pose.fill is .Some(color) { .Some(color) } else {
+        match element.color_field {
+            .Some(field) => scene.fields.color_value(field)
+            .None => .None
+        }
     }
     let base_color = match override_color {
         .Some(color) => color
         .None => element.style.color
     }
-    let style = scaled_style(element.style.clone(), pose.scale)
+    let own_style = colored_style(element.style, pose)
+    let style = scaled_style(own_style.clone(), pose.scale)
     match element.kind.clone() {
         .Shape { shape } => {
-            draw_shape(mut pixels, canvas_w, canvas_h, rect, shape, override_color, opacity)
+            let drawn = ShapeStyle { stroke: pose.stroke ?? shape.stroke, ..shape }
+            draw_shape(mut pixels, canvas_w, canvas_h, rect, drawn, override_color, opacity)
             return
         }
         .Image { field, fit, .. } => {
@@ -728,7 +766,7 @@ fn render_element(
             if !drew_field && runs.len() > 0 {
                 let cursor_y = rect.y
                 let bottom = rect.y + rect.height.to_i64()
-                let background = element.style.background
+                let background = own_style.background
                 for run in runs {
                     if cursor_y >= bottom { break }
                     if run.size_px > MAX_FONT_SIZE_PX {
@@ -753,7 +791,7 @@ fn render_element(
                         line_height_px: run.line_height_px,
                         alignment: Alignment { vertical: .Start, ..style.alignment },
                         background,
-                        ..element.style.clone()
+                        ..own_style.clone()
                     }, pose.scale)
                     // The first run's background already fills the whole box.
                     background = .None
@@ -764,6 +802,10 @@ fn render_element(
                     cursor_y += used.to_i64()
                 }
             }
+            return
+        }
+        .Drawing { svg } => {
+            draw_svg(mut pixels, canvas_w, canvas_h, assets, mut notes, element.id, svg, rect, override_color, pose.stroke, opacity)
             return
         }
         .Clock { spec } => {
@@ -806,6 +848,9 @@ pub struct TitleFrame {
     /// Text that was drawn but may read wrongly. Kept apart from `diagnostics`,
     /// which other packages match variant by variant.
     pub shape_warnings: Vec<TitleShapeWarning> = []
+    /// Drawings that lost something, by element: too much detail, or features
+    /// an SVG layer does without.
+    pub drawing_warnings: Vec<TitleDrawingWarning> = []
 }
 
 /// Renders one title frame without supplied assets: text uses the built-in
@@ -826,7 +871,23 @@ pub fn render_scene_with(
     assets: TitleAssets,
     options: RenderOptions,
 ) -> TitleFrame fails { RenderError } {
-    let notes = FrameNotes { diagnostics: [], shaping: [] }
+    let drawings = DrawingCache.new()
+    render_scene_cached(scene, assets, options, mut drawings)?
+}
+
+/// `render_scene_with` for one frame after another: `drawings` keeps what was
+/// read of the drawings, so that the next frame need not read them again. It
+/// never changes the frame.
+pub fn render_scene_cached(
+    scene: TitleScene, assets: TitleAssets, options: RenderOptions, mut drawings: DrawingCache,
+) -> TitleFrame fails { RenderError } {
+    let notes = FrameNotes { diagnostics: [], shaping: [], drawings: [], art: std.mem.replace(mut drawings, DrawingCache.new()) }
+    let frame = try paint_scene(scene, assets, options, mut notes)
+    drawings = std.mem.replace(mut notes.art, DrawingCache.new())
+    frame?
+}
+
+fn paint_scene(scene: TitleScene, assets: TitleAssets, options: RenderOptions, mut notes: FrameNotes) -> TitleFrame fails { RenderError } {
     if scene.width == 0 || scene.height == 0 {
         fail RenderError.InvalidCanvas
     }
@@ -861,22 +922,11 @@ pub fn render_scene_with(
                 if element.style.size_px > MAX_FONT_SIZE_PX {
                     fail RenderError.FontSizeTooLarge { element: element.id, size_px: element.style.size_px }
                 }
-                let pose = sample_pose(
-                    scene.animation, element.id, element_index, options.time_ms, options.phase,
-                )
-                let rect = scaled_rect(element.bounds, pose)
-                if rect.width == 0 || rect.height == 0 { continue }
-                let angle = std.f64.rem_euclid(pose.rotation_deg, 360.0)
-                if angle == 0.0 {
-                    render_element(
-                        mut pixels, canvas_w, canvas_h, scene, assets, mut notes,
-                        element, rect, options, pose,
-                    )?
+                let .Some(placed) = place_element(scene, element_index, options) else { continue }
+                if element.masks.is_empty() {
+                    render_placed(mut pixels, canvas_w, canvas_h, 0, 0, scene, assets, mut notes, placed, options)?
                 } else {
-                    render_rotated(
-                        mut pixels, canvas_w, canvas_h, scene, assets, mut notes,
-                        element, rect, options, pose, angle,
-                    )?
+                    render_masked(mut pixels, canvas_w, canvas_h, scene, assets, mut notes, placed, options, true)?
                 }
             }
             .None => {}
@@ -897,7 +947,10 @@ pub fn render_scene_with(
         pts_ns: pts_ms.to_i64() * 1_000_000,
         duration_ns: 33_333_333,
     }
-    TitleFrame { video, diagnostics: move notes.diagnostics, shape_warnings: move notes.shaping }
+    TitleFrame {
+        video, diagnostics: std.mem.take(mut notes.diagnostics), shape_warnings: std.mem.take(mut notes.shaping),
+        drawing_warnings: std.mem.take(mut notes.drawings),
+    }
 }
 
 pub fn render_scene_at(

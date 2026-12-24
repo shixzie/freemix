@@ -1,0 +1,28 @@
+namespace freemix.engine
+
+// Editing the settings of a drawing input (GX-007). An edit replaces all
+// settings of one input or changes nothing. Drawing is no edit.
+
+/// The saved rows after an edit, or `None` if it says what is already so.
+/// Both padlocks hold it.
+pub fn plan_draw_board(show: ShowState, board: freemix.model.DrawBoard)
+    -> Result<Option<Vec<freemix.model.DrawBoard>>, freemix.command.Rejection> {
+    if show.project_locked { return .Err(reject_project_locked()) }
+    let .Some(at) = show.input_index(board.input) else { return .Err(reject_unknown_input(board.input)) }
+    if show.inputs[at].locked { return .Err(reject_input_locked(board.input)) }
+    if (try board.validate()).is_err() { return .Err(reject_invalid("board", "invalid_board", "the drawing settings are out of range")) }
+    let next = freemix.model.with_draw_board(show.draw_boards, board)
+    if next.len() > freemix.model.MAX_DRAW_BOARDS {
+        return .Err(rejection_with(.ResourceExhausted, "input", "too_many", "a project holds settings for at most ${freemix.model.MAX_DRAW_BOARDS} drawing inputs"))
+    }
+    if next == show.draw_boards { return .Ok(.None) }
+    .Ok(.Some(move next))
+}
+
+priv fn apply_draw_board(mut show: ShowState, board: freemix.model.DrawBoard, mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
+    if plan_draw_board(show, board)? is .Some(rows) {
+        show.draw_boards = rows.clone()
+        events.push(.DrawBoardChanged { input: board.input })
+    }
+    .Ok(())
+}

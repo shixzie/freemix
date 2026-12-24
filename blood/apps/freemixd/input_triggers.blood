@@ -26,3 +26,42 @@ priv fn load_input_triggers(mut core: freemix.control.ControlCore, path: str, bu
     let text = bytes.to_str() catch { _ => fail trigger_error("expected UTF-8") }
     arm_input_triggers(mut core, text)?
 }
+
+// ---- Guests and the active speaker ---------------------------------------
+
+/// The inputs that carry a guest who is there: the desk has a line for them
+/// and their page's media link is open. A line alone outlives a page that hung
+/// up until the lobby misses it. `hear_guests` has just asked for both.
+priv fn trigger_calls(live: MediaState, show: freemix.engine.ShowState) -> Vec<freemix.engine.InputTriggerCall> {
+    let out: Vec<freemix.engine.InputTriggerCall> = []
+    let .Some(g) = live.guests else { return out }
+    for line in g.talk.desk.lines() {
+        let .Some(input) = line.input else { continue }
+        if !(g.talk.linked.any { l => l.0 == line.guest.value && l.1 == line.generation }) { continue }
+        let .Some(i) = show.input_index(input) else { continue }
+        out.push(freemix.engine.InputTriggerCall { input, generation: show.inputs[i].generation, call: line.guest.value })
+    }
+    out
+}
+
+/// This tick's strip meters: after the fader, the mute and the gain sharing.
+/// None if the mixer failed.
+priv fn trigger_levels(live: MediaState, show: freemix.engine.ShowState) -> Option<Vec<freemix.engine.InputTriggerLevel>> {
+    if live.meters.error.is_some() { return .None }
+    let out: Vec<freemix.engine.InputTriggerLevel> = []
+    for row in live.meters.inputs {
+        let input = freemix.types.InputId { value: row.input }
+        let .Some(i) = show.input_index(input) else { continue }
+        let level = if std.f32.is_finite(row.rms_dbfs) { (row.rms_dbfs * 1000.0).to_i64() } else { freemix.engine.SPEAKER_SILENT_MILLIDB }
+        out.push(freemix.engine.InputTriggerLevel { input, generation: show.inputs[i].generation, level_millidb: level })
+    }
+    .Some(move out)
+}
+
+/// Once a tick, after the mix. Its matches act in the next tick.
+priv fn observe_trigger_people(mut core: freemix.control.ControlCore, live: MediaState) {
+    let calls = trigger_calls(live, freemix.engine.authority_show_view(core.engine))
+    let levels: Option<Vec<freemix.engine.InputTriggerLevel>> = if calls.is_empty() && !core.wants_trigger_levels() { .None }
+        else { trigger_levels(live, freemix.engine.authority_show_view(core.engine)) }
+    core.observe_trigger_people(calls.view_of(), levels)
+}

@@ -1,5 +1,6 @@
 Package {
     name: "freemix.daemon_statistics"
+    ffi: Ffi { symbols: ["statvfs"] }
     test_deps: [
         Dep { name: "verify", source: .Blood }
     ]

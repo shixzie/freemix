@@ -1,0 +1,9 @@
+namespace freemix.persistence
+
+/// A title can show a picture that never was a file, such as a chat author's
+/// profile picture. Its image field then holds a name below this one. No
+/// loader reads it, and no project check calls it a missing file: without its
+/// pixels in memory the element shows nothing.
+pub const LIVE_ASSET_PREFIX: str = "asset://freemix-live/"
+
+pub fn is_live_asset(uri: str) -> bool { uri.starts_with(LIVE_ASSET_PREFIX) }

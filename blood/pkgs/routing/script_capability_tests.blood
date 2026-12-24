@@ -1,0 +1,10 @@
+namespace freemix.routing
+
+test "script capabilities: the board says what a script may do and flags an undeclared one" {
+    let declared = freemix.protocol.ScriptDeskRow { capabilities: ["switch", "audio"], declared: true, ..sb_row() }
+    assert script_board_text(sb_message(.List { rows: [declared.clone()] })).ends_with(" verbs=cut may=switch,audio\n")
+    let old = freemix.protocol.ScriptDeskRow { declared: false, ..declared.clone() }
+    assert script_board_text(sb_message(.List { rows: [old] })).ends_with(" may=switch,audio undeclared\n")
+    let none = freemix.protocol.ScriptDeskRow { capabilities: [], verbs: [], ..declared }
+    assert script_board_text(sb_message(.List { rows: [none] })).ends_with(" may=none\n")
+}

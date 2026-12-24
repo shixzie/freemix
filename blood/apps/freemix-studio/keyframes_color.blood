@@ -1,0 +1,56 @@
+namespace freemix_studio_main
+
+// Colors on the keyframe page. A color track has no height to drag: its graph
+// is the strip of colors it plays, over a checkerboard where it is transparent.
+
+/// Whether the property can be animated here, or already is.
+priv fn kf_offered(s: KeyframesState, channel: freemix.animation.KeyChannel) -> bool {
+    if channel.saved_name(s.kind).is_none() { return false }
+    if s.edit.doc.track_index(s.target, channel).is_some() { return true }
+    if s.edit.target(s.target) is .Some(t) { t.takes(channel) } else { !channel.is_color() }
+}
+
+/// A value as an operator reads and types it.
+priv fn kf_text(channel: freemix.animation.KeyChannel, value: i64) -> str {
+    if channel.is_color() { return freemix.animation.key_color(value).text() }
+    designer_decimal(value, kf_places(channel))
+}
+
+/// None: the property takes no such value.
+priv fn kf_read(channel: freemix.animation.KeyChannel, text: str) -> Option<i64> {
+    if !channel.is_color() { return designer_parse(text.trim(), kf_places(channel)) }
+    let .Some(color) = freemix.animation.rgba_typed(text) else { return .None }
+    .Some(color.packed().to_i64())
+}
+
+priv fn kf_read_help(channel: freemix.animation.KeyChannel) -> str {
+    if channel == .KeyColor { return "A chroma key color is six hex digits, as in #00FF00." }
+    if channel.is_color() { return "A color is six or eight hex digits, as in #FF8800 or #FF880080." }
+    "The value is not a number this property takes."
+}
+
+/// How high a key sits on the graph.
+priv fn kf_key_y(s: KeyframesState, channel: freemix.animation.KeyChannel, value: i64) -> f64 {
+    if channel.is_color() { KF_GRAPH_H / 2.0 } else { kf_y(s, value.to_f64()) }
+}
+
+priv fn kf_over(color: freemix.animation.Rgba, below: u8) -> (u8, u8, u8) {
+    let a = color.a.to_u32()
+    let under = below.to_u32() * (255 - a)
+    (((color.r.to_u32() * a + under + 127) / 255).to_u8(), ((color.g.to_u32() * a + under + 127) / 255).to_u8(),
+        ((color.b.to_u32() * a + under + 127) / 255).to_u8())
+}
+
+priv fn kf_color_strip(mut p: KfPicture, s: KeyframesState) {
+    let track = kf_track(s)
+    let top = KF_GRAPH_H / 4.0
+    let half = KF_GRAPH_H / 4.0
+    for i in 0..(KF_GRAPH_W / 2.0).to_u64() {
+        let x = i.to_f64() * 2.0
+        let value = if track is .Some(t) { t.at(kf_time(s, x, KF_GRAPH_W)).to_i64() } else { kf_value(s, 0.0) }
+        let color = freemix.animation.key_color(value)
+        let odd = i / 4 % 2 == 1
+        kf_fill(mut p, x, top, 2.0, half, kf_over(color, if odd { 96 } else { 160 }))
+        kf_fill(mut p, x, top + half, 2.0, half, kf_over(color, if odd { 160 } else { 96 }))
+    }
+}

@@ -1,0 +1,270 @@
+namespace freemix_cli_main
+
+// `remote ... browser` and the `browser.` agent methods against a daemon in
+// memory. Its answers come from the real authority checks of `freemix.control`;
+// the pages behind them are a table. No browser or socket is opened.
+
+priv const BCT_TEXT: str = "hunter2"
+
+priv struct BtState {
+    core: freemix.control.ControlCore
+    kept: freemix.control.BrowserReceipts
+    pages: Vec<freemix.protocol.BrowserPageRow>
+    max_role: freemix.protocol.Role = .Admin
+    role: freemix.protocol.Role = .Viewer
+    revision: u64 = 5
+    rx: freemix.transport.TcpLineSplitter
+    out: std.bytes.Bytes
+    lines: u64 = 0
+    dials: u64 = 0
+    closed: u64 = 0
+    ended: bool = false
+    /// Carry the next order out but lose the answer.
+    lose: bool = false
+    /// Orders that reached a page, over all sessions.
+    done: Vec<freemix.protocol.BrowserControl> = []
+    commands: Vec<freemix.protocol.CommandMessage> = []
+}
+
+priv shareable service BtDesk {
+    fn max(role: freemix.protocol.Role)
+    fn lose()
+    fn swap()
+    fn done() -> Vec<freemix.protocol.BrowserControl>
+}
+
+priv fn bt_row(input: u64) -> freemix.protocol.BrowserPageRow {
+    freemix.protocol.BrowserPageRow { input: freemix.protocol.WireInputId { value: input }, generation: 3, page: 2, state: .Live, load_failed: false,
+        interactive: true, audio: true, muted: false, zoom: 100, width: 640, height: 360, back: false, forward: false, away: false }
+}
+
+priv fn bt_core() -> freemix.control.ControlCore fails { CliFailure, freemix.ingress.AuthorityError } {
+    freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), default_project("Test")?)?
+}
+
+priv fn bt_state(core: freemix.control.ControlCore) -> std.sync.Mutex<BtState> {
+    std.sync.Mutex.new(BtState { core: core.clone(),
+        kept: freemix.control.BrowserReceipts.new(77), pages: [bt_row(2)], rx: freemix.transport.TcpLineSplitter.new(), out: std.bytes.Bytes.new() })
+}
+
+priv fn bt_apply(mut s: BtState, order: freemix.protocol.BrowserControl) -> Option<freemix.protocol.BrowserFault> {
+    for row in s.pages {
+        if row.input != order.input { continue }
+        if row.generation != order.generation || (order.page.is_some() && order.page != .Some(row.page)) { return .Some(.Stale) }
+        if order.order is .Click { x, y, .. } && (x >= row.width || y >= row.height) { return .Some(.OutsidePage) }
+        s.done.push(order.clone())
+        return .None
+    }
+    .Some(.NotGranted)
+}
+
+priv fn bt_answer(mut s: BtState, line: str) -> str {
+    let .Ok(message) = (try freemix.protocol.decode_client_line(line)) else { return "" }
+    let server = freemix.control.ControlConfig.default_server()
+    let caller = freemix.ingress.CallerContext { principal_id: 3, session_id: 4, role: s.role }
+    match message {
+        .Handshake(hello) => {
+            s.role = freemix.server.clamp_role(hello.desired_role, s.max_role)
+            let hi = dt_line(.HandshakeResponse(freemix.protocol.HandshakeResponse {
+                protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, granted_role: s.role, permissions: [],
+                capabilities: freemix.protocol.CapabilityReportSummary { digest: "d", total: 0, available: 0, degraded: 0, unavailable: 0 },
+                server: server.clone(), current_revision: s.revision, outcome: .Snapshot { reason: .NoCursor },
+            }))
+            "${hi}${dt_line(.Snapshot(freemix.control.snapshot_from_show(s.core.show(), s.revision, server.engine_identity())))}"
+        }
+        .BrowserPagesRequest(req) => dt_line(.BrowserPages(freemix.protocol.BrowserPagesMessage {
+            request_id: req.request_id.clone(), server, revision: s.revision, run: 77, pages: s.pages.clone(), recent: s.kept.recent() })),
+        .BrowserControlRequest(req) => {
+            let checked = provide { freemix.auth.AuthGate.Memory } { freemix.control.check_browser_order(s.core, s.kept, caller, req, 1) }
+            let result = match checked {
+                .Err(answer) => answer,
+                .Ok(ticket) => {
+                    let fault = bt_apply(mut s, req.control)
+                    freemix.control.finish_browser_order(s.core, mut s.kept, ticket, fault)
+                }
+            }
+            if s.lose {
+                s.lose = false
+                s.ended = true
+                return ""
+            }
+            pt_result(result)
+        }
+        .Command(c) => {
+            s.commands.push(c.clone())
+            if c.expected_revision != .Some(s.revision) { return pt_result(dt_refused(c.id, s.revision, "revision_conflict", "no")) }
+            s.revision += 1
+            s.pages[0].state = .Ended
+            pt_result(.Accepted { id: c.id.clone(), revision: s.revision, scheduled_frame: .None })
+        }
+        _ => "",
+    }
+}
+
+priv layer BtMemory(core: freemix.control.ControlCore): DtDaemon, BtDesk {
+    let state: std.sync.Mutex<BtState> = bt_state(core)
+    fn dial() {
+        state.with { mut s =>
+            s.dials += 1
+            s.lines = 0
+            s.ended = false
+            s.rx = freemix.transport.TcpLineSplitter.new()
+            s.out = std.bytes.Bytes.new()
+        }
+    }
+    fn hear(bytes: [u8]) {
+        state.with { mut s =>
+            let lines = s.rx.feed(bytes) ?? []
+            for line in lines {
+                s.lines += 1
+                if s.lines == 1 { continue }
+                let reply = bt_answer(mut s, line)
+                s.out.push_str(reply)
+            }
+        }
+    }
+    fn take(max: u64) -> Option<Vec<u8>> {
+        state.with { mut s =>
+            let n = std.num.min(max, s.out.len())
+            if n == 0 { return if s.ended { .Some([]) } else { .None } }
+            let got = s.out.view_range(0, n).to_vec()
+            s.out.consume(n)
+            .Some(got)
+        }
+    }
+    fn close() { state.with { mut s => s.closed += 1 } }
+    fn max(role: freemix.protocol.Role) { state.with { mut s => s.max_role = role } }
+    fn lose() { state.with { mut s => s.lose = true } }
+    fn swap() { state.with { mut s => s.pages[0].page += 1 } }
+    fn done() -> Vec<freemix.protocol.BrowserControl> { state.with { s => s.done.clone() } }
+    fn set(_change: DtSet) { () }
+    fn commands() -> Vec<freemix.protocol.CommandMessage> { state.with { s => s.commands.clone() } }
+    fn role() -> freemix.protocol.Role { state.with { s => s.role } }
+    fn revision() -> u64 { state.with { s => s.revision } }
+    fn counts() -> (u64, u64) { state.with { s => (s.dials, s.closed) } }
+    fn iso_requests() -> Vec<freemix.protocol.IsoControlRequest> { [] }
+    fn iso_take() -> (u64, freemix.protocol.IsoTakeState) { (0, .Off) }
+    fn feed_orders() -> Vec<freemix.protocol.FeedDeskOrder> { [] }
+    fn ptz() -> ZtState { ZtState {} }
+    fn delay() -> LtState { LtState {} }
+    fn restarts() -> Vec<freemix.protocol.PluginRestartRequest> { [] }
+    fn guests() -> GtState { GtState {} }
+}
+
+test "browser control: remote grammar, roles and options, with no text on the command line" {
+    let click = remote_parsed("127.0.0.1:9 browser 2 click 10 20 right --json")?
+    assert click.action == .Browser { action: .Act { input: 2, order: .Click { x: 10, y: 20, button: .Right } }, repeat: .None }
+    assert remote_role(click.action) == .Operator && remote_role(remote_parsed("127.0.0.1:9 browser")?.action) == .Viewer
+    let save = remote_parsed("127.0.0.1:9 browser 2 save https://a.example/x --expect 5")?
+    assert remote_role(save.action) == .Graphics && save.expect_revision == .Some(5)
+    let good: Vec<(str, freemix.protocol.BrowserOrder)> = [("go https://a.example/", .Navigate { url: "https://a.example/" }), ("reload", .Reload), ("back", .Back),
+        ("forward", .Forward), ("move 1 2", .Move { x: 1, y: 2 }), ("click 1 2", .Click { x: 1, y: 2, button: .Left }), ("scroll 0 -90", .Scroll { dx: 0, dy: -90 }),
+        ("key KeyA control shift", .Key { key: "KeyA", shift: true, control: true, alt: false }), ("zoom 150", .Zoom { percent: 150 }), ("mute off", .Mute { muted: false }),
+        ("next-field", .Action { action: .NextField }), ("home", .Action { action: .Home })]
+    for row in good { assert remote_parsed("127.0.0.1:9 browser 2 ${row.0}")?.action == .Browser { action: .Act { input: 2, order: row.1.clone() }, repeat: .None } }
+    for bad in ["0 reload", "2", "2 fly", "2 go file:///etc/passwd", "2 go javascript:alert(1)", "2 go https://u:p@a.example/", "2 click 1", "2 click -1 2", "2 click 4096 1",
+        "2 scroll 0 0", "2 scroll 0 10001", "2 key MetaLeft", "2 key KeyA shift shift", "2 type hunter2", "2 zoom 24", "2 mute maybe", "2 save rtsp://a.example/",
+        "2 reload --expect 5", "2 reload --key a", "2 save https://a.example/ --repeat 5", "list --key a"] {
+        assert remote_refused("127.0.0.1:9 browser ${bad}")
+    }
+    let .Err(e) = (try remote_parsed("127.0.0.1:9 browser 2 type hunter2")) else { assert false; return }
+    assert !e.message.contains(BCT_TEXT) && remote_help().contains(BROWSER_USAGE)
+    let typed = RemoteAction.Browser { action: .Act { input: 2, order: .Text { text: BCT_TEXT } }, repeat: .None }
+    assert !std.text.show(typed).contains(BCT_TEXT)
+}
+
+test "browser control: remote orders name the page just read, are sent once and never show typed text" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        provide { BtMemory(bt_core()?) } { provide { DtNet } {
+            assert dt_run("browser")?.stderr == ""
+            assert dt_run("browser")?.stdout.contains("input 2 live page=2 640x360 zoom=100 interactive sound") && DtDaemon.role() == .Viewer
+            assert dt_run("browser 2 click 10 20")?.stdout == "browser_click accepted input=2\n" && DtDaemon.role() == .Operator
+            let sent = BtDesk.done()
+            assert sent.len() == 1 && sent[0].run == 77 && sent[0].generation == 3 && sent[0].page == .Some(2)
+            std.sys.Stdio.Capture.feed_text("${BCT_TEXT}\n")
+            let typed = dt_run("browser 2 type --json")?
+            assert typed.exit_code == 0 && typed.stdout.contains("browser_text") && !typed.stdout.contains(BCT_TEXT) && typed.stderr.is_empty()
+            assert BtDesk.done()[1].order == .Text { text: BCT_TEXT }
+            let listed = dt_run("browser list")?.stdout
+            assert listed.contains("text accepted") && !listed.contains(BCT_TEXT)
+            assert dt_run("browser 2 click 640 1")?.stderr.contains("outside the page")
+            assert dt_run("browser 3 reload")?.stderr.contains("no browser page") && BtDesk.done().len() == 2
+            BtDesk.lose()
+            let lost = dt_run("browser 2 reload")?
+            assert lost.exit_code == 3 && lost.stderr.contains("not sent again") && BtDesk.done().len() == 3
+            BtDesk.max(.Graphics)
+            assert dt_run("browser 2 reload")?.stderr.contains("needs operator access")
+            // A project edit, bound to the revision.
+            assert dt_run("browser 2 save https://b.example/ --expect 4")?.stderr.contains("not 4") && DtDaemon.commands().is_empty()
+            let saved = dt_run("browser 2 save https://b.example/")?
+            assert saved.exit_code == 0 && saved.stdout.contains("revision=6") && saved.stdout.contains("ended")
+            let commands = DtDaemon.commands()
+            assert commands.len() == 1 && commands[0].expected_revision == .Some(5)
+            assert commands[0].payload == freemix.protocol.browser_address_change(freemix.protocol.WireInputId { value: 2 }, "https://b.example/")?
+            BtDesk.max(.Admin)
+            assert dt_run("browser 2 reload")?.stderr.contains("ended") && dt_run("browser")?.stdout.contains("new launch")
+            assert DtDaemon.counts().0 == DtDaemon.counts().1
+        } }
+    }
+}
+
+test "browser control: agent methods declare roles, grants and closed values" {
+    let specs = agent_catalogue().filter { s => s.path.starts_with("browser.") }
+    let names = specs.map { s => s.path.clone() }
+    for name in ["list", "navigate", "reload", "back", "forward", "click", "scroll", "key", "type", "zoom", "mute", "action", "save"] { assert names.contains("browser.${name}") }
+    assert specs.len() == 13
+    for s in specs {
+        let expected = match s.path {
+            "browser.list" => (freemix.protocol.Role.Viewer, "inspect"),
+            "browser.save" => (freemix.protocol.Role.Graphics, "edit"),
+            _ => (freemix.protocol.Role.Operator, "media"),
+        }
+        assert s.role == expected.0 && s.grant == expected.1 && s.write == (s.path != "browser.list")
+        let schema = agent_schema(agent_parameters(s))
+        assert !agent_bool(schema, "additionalProperties")?
+        let fields = agent_parameters(s).map { p => p.name.clone() }
+        if s.grant == "media" { assert fields.contains("run") && fields.contains("generation") && fields.contains("retryKey") }
+        if s.path is "browser.click" | "browser.key" | "browser.type" { assert fields.contains("page") }
+        if s.path == "browser.key" {
+            for p in s.params { if p.name == "key" { assert p.kind == .Choice(freemix.protocol.browser_keys()) } }
+        }
+    }
+}
+
+test "browser control: agent orders are bound to what was read, applied once and never echo text" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { provide { BtMemory(bt_core()?) } {
+        let listed = agt_ok(agt_call("browser.list")?)?
+        let row = listed.get("pages")?.at(0)?
+        assert agent_text(listed, "run")? == "77" && agent_text(row, "generation")? == "3" && agent_text(row, "page")? == "2"
+        let guard = r#""project":"1","log":"log-1","revision":"5","input":"2""#
+        let bound = "${guard},\"run\":\"77\",\"generation\":\"3\",\"page\":\"2\""
+        let typing = "{${bound},\"retryKey\":\"t1\",\"text\":\"${BCT_TEXT}\"}"
+        let _ = agt_err(agt_call("browser.type", typing)?, "grant_required")?
+        let _ = agt_err(agt_call("browser.type", typing, "edit")?, "grant_required")?
+        let first = agt_call("browser.type", typing, "media")?
+        assert !first.stdout.contains(BCT_TEXT) && !first.stdout.contains(freemix.persistence.sha256_text(BCT_TEXT))
+        let receipt = agt_ok(first)?
+        assert agent_bool(receipt, "accepted")? && agent_text(receipt, "retryKey")? == "t1"
+        // An exact retry types nothing more; another text under the key is refused.
+        let again = agt_ok(agt_call("browser.type", typing, "media")?)?
+        assert agent_text(again, "command")? == agent_text(receipt, "command")? && BtDesk.done().len() == 1
+        let _ = agt_err(agt_call("browser.type", "{${bound},\"retryKey\":\"t1\",\"text\":\"other\"}", "media")?, "conflict")?
+        BtDesk.lose()
+        let click = "{${bound},\"retryKey\":\"c1\",\"x\":10,\"y\":20}"
+        let _ = agt_err(agt_call("browser.click", click, "media")?, "outcome_unknown")?
+        let _ = agt_ok(agt_call("browser.click", click, "media")?)?
+        assert BtDesk.done().len() == 2
+        BtDesk.swap()
+        let _ = agt_err(agt_call("browser.click", "{${bound},\"retryKey\":\"c2\",\"x\":10,\"y\":20}", "media")?, "conflict")?
+        for bad in ["\"url\":\"file:///etc/passwd\"", "\"url\":\"javascript:alert(1)\"", "\"url\":\"https://a.example/?token=${BCT_TEXT}\""] {
+            let out = agt_call("browser.navigate", "{${guard},\"run\":\"77\",\"generation\":\"3\",\"retryKey\":\"n1\",${bad}}", "media")?
+            assert !out.stderr.contains(BCT_TEXT)
+            let _ = agt_err(out, "invalid_argument")?
+        }
+        assert BtDesk.done().len() == 2 && DtDaemon.commands().is_empty()
+        let _ = agt_err(agt_call("browser.save", r#"{"project":"1","log":"log-1","revision":"5","retryKey":"s0","input":"3","url":"https://b.example/"}"#, "edit")?, "not_found")?
+        assert DtDaemon.commands().is_empty()
+        let saved = agt_ok(agt_call("browser.save", "{${guard},\"retryKey\":\"s1\",\"url\":\"https://b.example/\"}", "edit")?)?
+        assert agent_text(saved, "revision")? == "6" && DtDaemon.commands().len() == 1 && DtDaemon.role() == .Graphics
+    } }
+}

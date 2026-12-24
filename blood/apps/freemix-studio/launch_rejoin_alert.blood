@@ -1,0 +1,69 @@
+namespace freemix_studio_main
+
+// The Mac's own alerts for joining a running show. In a file of their own: the
+// other choices must also work where AppKit does not exist.
+
+@target(os: "macos")
+pub extern service RejoinAlertKit {
+    @objc_class("NSAlert")
+    priv fn alert_class() -> Ref;
+    @objc("init")
+    priv fn create(obj: Ref) -> Ref;
+    @objc("setMessageText:")
+    priv fn title(alert: Ref, text: Ref);
+    @objc("setInformativeText:")
+    priv fn detail(alert: Ref, text: Ref);
+    @objc("addButtonWithTitle:")
+    priv fn button(alert: Ref, text: Ref) -> Ref;
+    /// 1000 for the first button, 1001 for the second and so on.
+    @objc("runModal")
+    priv fn run(alert: Ref) -> i64;
+}
+
+/// Standard alerts, before the first window opens. Main thread only.
+pub layer RejoinChoice.Mac(es: bool): RejoinChoice needs { OutputKit, RejoinAlertKit, std.sys.Stdio } {
+    fn ask(problem: str, can_stop: bool) -> RejoinAnswer {
+        std.sys.Stdio.eprintln("freemix-studio: ${problem}")
+        if std.os.target() is .MacOs {
+            if OutputKit.main_thread() == 0 { return .Quit }
+            let pool = OutputKit.pool()
+            defer OutputKit.drain(pool)
+            let app = OutputKit.shared(OutputKit.app_class())
+            let _ = OutputKit.policy(app, 0)
+            OutputKit.activate(app, true)
+            let names: Vec<str> = if es { ["Reintentar", "Salir"] } else { ["Try Again", "Quit"] }
+            if can_stop { names.push(if es { "Detener la producción…" } else { "Stop the Show…" }) }
+            let picked = rejoin_alert(if es { "La producción ya está en marcha" } else { "The show is already running" }, rejoin_text(problem, es), names)
+            if picked == 0 { return .Retry }
+            if picked != 2 || !can_stop { return .Quit }
+            // Return keeps the show.
+            let sure: Vec<str> = if es { ["Mantener en marcha", "Detener"] } else { ["Keep Running", "Stop the Show"] }
+            let answer = rejoin_alert(if es { "¿Detener la producción?" } else { "Stop the show?" },
+                if es { "Terminarán la salida, las grabaciones y las transmisiones. El proyecto se guardará." }
+                else { "Its output, recordings and streams will end. The project is saved first." }, sure)
+            if answer == 1 { .Stop } else { .Retry }
+        } else { .Quit }
+    }
+}
+
+priv fn rejoin_alert(title: str, detail: str, buttons: Vec<str>) -> i64 needs { OutputKit, RejoinAlertKit } {
+    if std.os.target() is .MacOs {
+        let alert = OutputKit.autorelease(RejoinAlertKit.create(OutputKit.alloc(RejoinAlertKit.alert_class())))
+        RejoinAlertKit.title(alert, words(title))
+        RejoinAlertKit.detail(alert, words(detail))
+        for name in buttons { let _ = RejoinAlertKit.button(alert, words(name)) }
+        RejoinAlertKit.run(alert) - 1_000
+    } else { -1 }
+}
+
+/// The alert's text in the operator's language. Terminals show English.
+priv fn rejoin_text(problem: str, es: bool) -> str {
+    if !es { return problem.clone() }
+    if problem.starts_with("Another Studio") { return "Otro Studio controla esta producción. Ciérrelo primero y vuelva a intentarlo." }
+    if problem.starts_with("Another user") { return "Otro usuario de este equipo ejecuta esta producción. Solo esa persona puede controlarla o detenerla." }
+    if problem.contains("another version") { return "La producción usa otra versión de FreeMix, que este Studio no puede controlar." }
+    if problem.contains("does not respond") { return "La producción está en marcha, pero su servicio no responde." }
+    if problem.contains("shutting down") { return "La producción se está cerrando y aún no ha terminado." }
+    if problem.contains("private socket") { return "La producción está en marcha, pero este Studio no puede tomar el control: se inició a mano o se eliminó su conexión privada. Deténgala donde se inició y vuelva a intentarlo." }
+    "La producción está en marcha, pero su servicio rechazó este Studio."
+}

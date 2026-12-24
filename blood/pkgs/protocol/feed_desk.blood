@@ -1,8 +1,9 @@
 namespace freemix.protocol
 
 // Operator control of the title data feeds granted when the daemon was
-// launched. No answer holds a path, an address, a secret, a column name or a
-// cell value, and no order can name a new source, title or field.
+// launched. No answer holds a path, an address, a secret or a column name,
+// and no order can name a new source, title or field. Only a preview, which a
+// native project editor asks for, holds values: those a title would show.
 
 pub const MAX_FEED_MAPPINGS: u64 = 64
 pub const MAX_FEED_SOURCES: u64 = 32
@@ -15,6 +16,9 @@ pub const MAX_FEED_TOKEN_BYTES: u64 = 32
 pub const MAX_FEED_ROW: u64 = 9_999
 pub const MAX_FEED_COLUMN_BYTES: u64 = 256
 pub const MAX_FEED_KEY_BYTES: u64 = 1_024
+/// Fields and bytes of one shown value in a preview.
+pub const MAX_FEED_PREVIEW_FIELDS: u64 = 64
+pub const MAX_FEED_VALUE_BYTES: u64 = 160
 pub const MAX_FEED_DESK_BYTES: u64 = 32 * 1024
 
 @derive(Copy, Eq, Show, std.Json)
@@ -53,6 +57,9 @@ pub enum FeedDeskAsk {
     Mappings { start: u32 }
     Sources { start: u32 }
     Change { order: FeedDeskOrder }
+    /// What a title would get from `row`, or from the row it is on now. It
+    /// changes nothing. Until the answer is `ready`, ask again.
+    Preview { mapping: str, row: Option<u64> }
 }
 
 @derive(Eq, Show, std.Json)
@@ -216,16 +223,50 @@ pub struct FeedDeskSourceDetail {
     pub refused_pushes: u64
     pub reading: bool
     pub next_read_ms: Option<u64>
+    /// How long ago the newest failure was, also when a later read worked.
+    @std.Json(omit_empty: true) pub failed_ms: Option<u64> = .None
+    /// `true` while a title shows this source and its data is too old.
+    @std.Json(omit_empty: true) pub alarm: Option<bool> = .None
 }
 
 @derive(Eq, Show, std.Json)
 pub struct FeedDeskSource {
     pub id: str
-    /// `file`, `https` or `push`.
+    /// `file`, `https`, `push`, `postgres`, `lines`, `websocket` or `irc`.
     pub kind: str
     /// `fresh`, `stale` or `unavailable`.
     pub status: str
     pub detail: Option<FeedDeskSourceDetail>
+}
+
+/// One mapped field. `status` is a fixed token such as `mapped` or `missing`.
+@derive(Eq, Show, std.Json)
+pub struct FeedDeskValue {
+    pub field: u64
+    pub name: str
+    pub status: str
+    /// What the title would get; absent when it keeps what it has. An image is
+    /// named by its state only.
+    pub value: Option<str>
+    /// What the title has now.
+    pub shown: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FeedDeskPreview {
+    pub mapping: str
+    /// The row that was asked for; absent for the row the mapping is on.
+    pub asked: Option<u64>
+    /// False while the feed worker has not answered yet.
+    pub ready: bool
+    /// Absent when there is no such row.
+    pub row: Option<u64>
+    pub rows: u64
+    pub stale: bool
+    /// False when a field problem withholds the whole row.
+    pub writes: bool
+    pub fields: Vec<FeedDeskValue>
+    pub more_fields: u32
 }
 
 @derive(Eq, Show, std.Json)
@@ -236,6 +277,7 @@ pub enum FeedDeskReply {
     /// ended once that has this serial.
     Taken { mapping: str, serial: u64 }
     Refused { fault: FeedDeskFault }
+    Preview { preview: FeedDeskPreview }
 }
 
 @derive(Eq, Show, std.Json)
@@ -256,7 +298,7 @@ pub fn FeedDeskMessage.safe_for(msg: FeedDeskMessage, role: Role, web: bool) -> 
     match msg.reply {
         .Sources { rows, .. } => !(rows.any { row => row.detail.is_some() }),
         .Mappings { rows, .. } => !(rows.any { row => row.detail.is_some() }),
-        .Taken { .. } => false,
+        .Taken { .. } | .Preview { .. } => false,
         .Refused { .. } => true,
     }
 }
@@ -268,6 +310,7 @@ pub fn FeedDeskMessage.answers(msg: FeedDeskMessage, request: FeedDeskRequest) -
         .Sources { start, .. } => request.ask == .Sources { start },
         .Taken { mapping, serial } => request.ask is .Change { order } && order.run == msg.run &&
             order.mapping == mapping && order.serial < std.u64.MAX && order.serial + 1 == serial,
+        .Preview { preview } => request.ask is .Preview { mapping, row } && mapping == preview.mapping && row == preview.asked,
         .Refused { .. } => true,
     }
 }
@@ -334,6 +377,22 @@ pub fn FeedDeskRequest.validate(req: FeedDeskRequest) fails { WireError } {
         .Mappings { start } => if start.to_u64() >= MAX_FEED_MAPPINGS { fail bad_feed("start") },
         .Sources { start } => if start.to_u64() >= MAX_FEED_SOURCES { fail bad_feed("start") },
         .Change { order } => order.validate()?,
+        .Preview { mapping, row } => {
+            if !feed_desk_id(mapping) { fail bad_feed("mapping") }
+            if row is .Some(n) && n > MAX_FEED_ROW { fail bad_feed("row") }
+        },
+    }
+}
+
+priv fn feed_value_ok(text: Option<str>) -> bool { if text is .Some(t) { t.len() <= MAX_FEED_VALUE_BYTES } else { true } }
+
+pub fn FeedDeskPreview.validate(p: FeedDeskPreview) fails { WireError } {
+    if !feed_desk_id(p.mapping) { fail bad_feed("mapping") }
+    if p.asked is .Some(n) && n > MAX_FEED_ROW { fail bad_feed("row") }
+    if p.row is .Some(n) && n >= p.rows { fail bad_feed("row") }
+    if p.fields.len() > MAX_FEED_PREVIEW_FIELDS || (!p.ready && (!p.fields.is_empty() || p.writes)) { fail bad_feed("fields") }
+    for f in p.fields {
+        if f.name.len() > MAX_FEED_VALUE_BYTES || !feed_desk_token(f.status) || !feed_value_ok(f.value) || !feed_value_ok(f.shown) { fail bad_feed("fields") }
     }
 }
 
@@ -384,6 +443,7 @@ pub fn FeedDeskMessage.validate(msg: FeedDeskMessage) fails { WireError } {
             if !feed_desk_id(mapping) || serial == 0 || msg.run == 0 { fail bad_feed("mapping") }
         },
         .Refused { .. } => {},
+        .Preview { preview } => preview.validate()?,
     }
     let bytes = std.json.encode(msg).len()
     if bytes > MAX_FEED_DESK_BYTES { fail WireError.FieldValueTooLong { field: "reply", bytes, maximum: MAX_FEED_DESK_BYTES } }

@@ -68,6 +68,8 @@ priv struct IsoDesk {
     halt: bool = false
     /// Shutdown has begun; operators can start nothing more.
     closed: bool = false
+    /// The session timecode of this tick, for a take that begins in it.
+    timecode: Option<u64> = .None
 }
 
 priv fn iso_sink_token(error: freemix.live_sink.SinkError) -> str {
@@ -152,6 +154,7 @@ priv fn start_iso(mut desk: IsoDesk, show: freemix.engine.ShowState, p: freemix.
     desk.skipped = 0
     desk.skew = 0
     desk.lanes = iso_lanes(desk.plans, show, p, desk.take)
+    for lane in mut desk.lanes { lane.spec.timecode = desk.timecode }
     if desk.lanes.is_empty() { return }
     // The plan has already passed every group rule this could refuse.
     if (try freemix.live_sink.IsoGroup.start(desk.lanes, freemix.live_sink.IsoLimits {})) is .Ok(group) {
@@ -230,6 +233,23 @@ priv fn iso_flat(mut desk: IsoDesk, frame: freemix.types.RawVideo, bytes: u64) -
     true
 }
 
+/// Offers an RGBA8 picture of the lane's size, or a flat colour. False if it is neither.
+priv fn iso_offer_picture(
+    mut desk: IsoDesk, mut g: freemix.live_sink.IsoGroup, lane: freemix.live_sink.IsoLane, picture: freemix.types.RawVideo,
+    blocks: [freemix.live_audio.SourceBlock],
+) -> bool needs { freemix.live_sink.Sinks } {
+    let d = picture.format.dims
+    if d.width == lane.spec.width && d.height == lane.spec.height {
+        iso_offer(mut desk, mut g, lane, picture.data, blocks)
+        return true
+    }
+    if !iso_flat(mut desk, picture, lane.spec.width * lane.spec.height * 4) { return false }
+    let flat = std.mem.take(mut desk.flat)
+    iso_offer(mut desk, mut g, lane, flat, blocks)
+    desk.flat = move flat
+    true
+}
+
 priv fn iso_offer(
     mut desk: IsoDesk, mut g: freemix.live_sink.IsoGroup, lane: freemix.live_sink.IsoLane, rgba: [u8],
     blocks: [freemix.live_audio.SourceBlock],
@@ -269,21 +289,16 @@ priv fn iso_tick(
     desk.tick += 1
     for i in 0..desk.lanes.len() {
         let lane = desk.lanes[i].clone()
-        let bytes = lane.spec.width * lane.spec.height * 4
         let found: Option<u64> = .None
-        for k in 0..frames.len() { if frames[k].input == lane.camera.input && frames[k].frame.format.pixel == .Rgba8 { found = .Some(k) } }
+        for k in 0..frames.len() { if frames[k].input == lane.camera.input { found = .Some(k) } }
         let sent = false
         if found is .Some(k) {
-            let picture = frames[k].frame
-            let d = picture.format.dims
-            if d.width == lane.spec.width && d.height == lane.spec.height {
-                iso_offer(mut desk, mut g, lane, picture.data, blocks)
-                sent = true
-            } else if iso_flat(mut desk, picture, bytes) {
-                let flat = std.mem.take(mut desk.flat)
-                iso_offer(mut desk, mut g, lane, flat, blocks)
-                desk.flat = move flat
-                sent = true
+            if frames[k].frame.format.pixel == .Rgba8 {
+                sent = iso_offer_picture(mut desk, mut g, lane, frames[k].frame, blocks)
+            } else {
+                // ISO files are 8 bits; a deep source is rounded here, once.
+                let codes: Option<freemix.types.RawVideo> = try freemix.live_video.frame_codes(frames[k].frame.clone())
+                if codes is .Some(picture) { sent = iso_offer_picture(mut desk, mut g, lane, picture, blocks) }
             }
         }
         if !sent { iso_offer(mut desk, mut g, lane, [], blocks) }

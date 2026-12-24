@@ -1,0 +1,55 @@
+namespace freemix.server
+
+priv layer SessionPages: ProductionHost needs { ProductionHost } {
+    fn browser_pages(caller: freemix.ingress.CallerContext, request: freemix.protocol.BrowserPagesRequest)
+        -> Option<Result<freemix.protocol.BrowserPagesMessage, freemix.protocol.CommandResult>> {
+        let recent: Vec<freemix.protocol.BrowserLogEntry> = []
+        if request.request_id == "leak" {
+            recent.push(freemix.protocol.BrowserLogEntry { at_ms: 1, principal: 1, input: freemix.protocol.WireInputId { value: 3 }, action: "click", outcome: "accepted" })
+        }
+        .Some(.Ok(freemix.protocol.BrowserPagesMessage { request_id: request.request_id.clone(),
+            server: test_server_identity(), revision: 20, run: 0, pages: [], recent }))
+    }
+    fn browser_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.BrowserControlRequest, now_ms: u64)
+        -> Option<freemix.protocol.CommandResult> {
+        assert !caller.web && caller.role is .Admin | .Operator
+        .Some(.Accepted { id: request.request_id.clone(), revision: 4, scheduled_frame: .None })
+    }
+    ..
+}
+
+test "browser control: no web session or other role reaches the host, and quota answers by request" {
+    let ask = freemix.protocol.encode_client_line(.BrowserPagesRequest(freemix.protocol.BrowserPagesRequest { request_id: "status" }))?
+    let leak = freemix.protocol.encode_client_line(.BrowserPagesRequest(freemix.protocol.BrowserPagesRequest { request_id: "leak" }))?
+    let click = freemix.protocol.encode_client_line(.BrowserControlRequest(freemix.protocol.BrowserControlRequest {
+        request_id: "click", idempotency_key: "key",
+        control: freemix.protocol.BrowserControl { run: 1, input: freemix.protocol.WireInputId { value: 3 }, generation: 2, order: .Text { text: "hunter2" } } }))?
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { SessionPages } {
+            for web in [false, true] {
+                for role in [freemix.protocol.Role.Operator, .Admin, .Audio, .Viewer, .Graphics, .Replay] {
+                    let core = ready_core(ServerConfig { command_rate: RateLimit { per_second: 1, burst: 3 }, ..test_config() })?
+                    let id = admit_and_activate(mut core, role, role, 0)?
+                    core.sessions[0].web = web
+                    let _ = take_outbound(mut core, id)
+                    let allowed = !web && (role is .Admin | .Operator)
+                    assert dispatch_managed_line(mut core, id, ask, 1).outcome == .Handled
+                    let .BrowserPages(answer) = freemix.protocol.decode_server_line(take_outbound(mut core, id).lines[0])? else { assert false; return }
+                    assert answer.revision == 20 && core.sessions[0].current_revision == 7
+                    // Who did what stays with those who can act.
+                    let _ = dispatch_managed_line(mut core, id, leak, 1)
+                    let reply = freemix.protocol.decode_server_line(take_outbound(mut core, id).lines[0])?
+                    assert (reply is .BrowserPages(_)) == allowed
+                    assert dispatch_managed_line(mut core, id, click, 2).authority_invoked == allowed
+                    let line = take_outbound(mut core, id).lines[0].clone()
+                    assert !line.contains("hunter2")
+                    let result = decode_command_result_line(line)
+                    if allowed { assert result is .Accepted { id: "click", .. } }
+                    else { assert result is .Rejected { id: "click", code: "forbidden", .. } }
+                    assert dispatch_managed_line(mut core, id, click, 2).outcome is .RateLimited { .. }
+                    assert core.sessions[0].current_revision == 7
+                }
+            }
+        }
+    }
+}

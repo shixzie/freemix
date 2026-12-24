@@ -121,7 +121,7 @@ priv fn title_list(ctx: Context, caller: freemix.ingress.CallerContext, state: f
     out.push("<div class='grid'>")
     for row in titles {
         let id = row.input.value
-        out.push("<section><h3>#${id} · ${esc(row.name)}</h3><p>${title_badges(es, state, id)}</p>")
+        out.push("<section><h3>#${id} · ${named(row.name)}</h3><p>${title_badges(es, state, id)}</p>")
         if row.ready {
             out.push("<p>${tr(es, "Fields", "Campos")}: ${row.fields}</p><a href='${esc(title_link(es, id))}'>${tr(es, "Open", "Abrir")} #${id}</a>")
         } else { out.push("<p>${tr(es, "Template not loaded", "Plantilla no cargada")}</p>") }
@@ -243,14 +243,14 @@ priv fn title_editor(ctx: Context, caller: freemix.ingress.CallerContext, state:
     let channels = title_channels(state, input)
     let program = title_on_program(state, input)
     let out = "<p><a href='${esc(url("/titles", es, false))}'>${tr(es, "All titles", "Todos los títulos")}</a></p>"
-    out.push("<section id='title'><h2>#${input} · ${esc(desk.state.name)}</h2><p>${title_badges(es, state, input)}</p>")
+    out.push("<section id='title'><h2>#${input} · ${named(desk.state.name)}</h2><p>${title_badges(es, state, input)}</p>")
     if !note.is_empty() { out.push("<p class='note' role='alert'>${note}</p>") }
     if desk.state.fields.is_empty() {
         out.push("<p>${tr(es, "This title has no fields for browsers.", "Este título no tiene campos para el navegador.")}</p>")
     }
     if !edit {
         out.push("<dl>")
-        for f in desk.state.fields { out.push("<dt>${esc(f.name)}</dt><dd>${title_shown(es, f.value)}</dd>") }
+        for f in desk.state.fields { out.push("<dt>${named(f.name)}</dt><dd>${title_shown(es, f.value)}</dd>") }
         out.push("</dl><p><a href='${esc(here(ctx, es, false))}'>${tr(es, "Refresh", "Actualizar")}</a></p>")
     }
     let .Some(once) = nonce() else { return problem(503, es, "/titles") }
@@ -289,6 +289,7 @@ priv fn title_editor(ctx: Context, caller: freemix.ingress.CallerContext, state:
         out.push("<button name='op' value='title-review' formnovalidate>${tr(es, "Refresh and keep my changes", "Actualizar y conservar mis cambios")}</button>")
     }
     out.push("</form></section>")
+    if edit && ctx.preview && !desk.state.fields.is_empty() { out.push(preview_panel(es)) }
     shell(ctx, out, status)
 }
 

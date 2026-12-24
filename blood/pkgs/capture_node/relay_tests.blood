@@ -40,7 +40,7 @@ priv shareable service RelayTestWire {
     fn close(id: u64)
 }
 
-priv layer RelayTestWire.Memory: RelayTestWire {
+priv layer RelayTestWireMemory: RelayTestWire {
     let net: std.sync.Mutex<RelayTestNet> = std.sync.Mutex.new(RelayTestNet {})
     fn tune(chunk: u64, window: u64) {
         net.with { mut s =>
@@ -280,7 +280,7 @@ test "capture relay: random bytes never trap the framing" (seed: u64, mut t: std
 }
 
 test "capture relay: a chosen screen arrives with sound, times, latency and tally" {
-    provide { RelayTestWire.Memory } { provide { RelayTestLink, RelayTestGate } {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
         RelayTestWire.tune(37, 4_096)
         let d = relay_test_desk()?
         let n = relay_test_node("desk")?
@@ -332,7 +332,7 @@ test "capture relay: a chosen screen arrives with sound, times, latency and tall
 }
 
 test "capture relay: a cut link resumes the same input with its tally" {
-    provide { RelayTestWire.Memory } { provide { RelayTestLink, RelayTestGate } {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
         let d = relay_test_desk()?
         let n = relay_test_node("desk")?
         d.choose(4, relay_test_choice("desk", "screen:1"))?
@@ -366,7 +366,7 @@ test "capture relay: a cut link resumes the same input with its tally" {
 }
 
 test "capture relay: only a protected link and a granted token are served" {
-    provide { RelayTestWire.Memory } { provide { RelayTestLink, RelayTestGate } {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
         RelayTestWire.protect(.Plain)
         let d = relay_test_desk()?
         let n = relay_test_node("desk")?
@@ -401,7 +401,7 @@ test "capture relay: only a protected link and a granted token are served" {
 }
 
 test "capture relay: the operating system's permission decides what is captured" {
-    provide { RelayTestWire.Memory } { provide { RelayTestLink, RelayTestGate } {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
         let d = relay_test_desk()?
         let n = RelayNode.new(relay_test_config("desk", RELAY_TEST_TOKEN), [relay_test_offer(1, .Screen, "screen:1")])?
         n.start()
@@ -432,7 +432,7 @@ test "capture relay: the operating system's permission decides what is captured"
 }
 
 test "capture relay: a slow studio loses old pictures, never sound, and counts them" {
-    provide { RelayTestWire.Memory } { provide { RelayTestLink, RelayTestGate } {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
         let d = relay_test_desk()?
         let n = relay_test_node("desk")?
         d.choose(4, relay_test_choice("desk", "screen:1"))?
@@ -467,7 +467,7 @@ priv fn relay_test_say(conn: u64, message: RelayToStudio) needs { RelayLink } fa
 }
 
 test "capture relay: a hostile node costs only its own connection" {
-    provide { RelayTestWire.Memory } { provide { RelayTestLink, RelayTestGate } {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
         let d = relay_test_desk()?
         let n = relay_test_node("desk")?
         d.choose(4, relay_test_choice("desk", "screen:1"))?
@@ -508,7 +508,7 @@ test "capture relay: a hostile node costs only its own connection" {
 }
 
 test "capture relay: a node keeps to the engine it was paired with" {
-    provide { RelayTestWire.Memory } { provide { RelayTestLink, RelayTestGate } {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
         let d = relay_test_desk()?
         let config = relay_test_config("desk", RELAY_TEST_TOKEN)
         config.engine = .Some(relay_test_engine("another"))

@@ -8,6 +8,8 @@ namespace freemix.protocol
 /// A full page always fits one line.
 pub const MAX_CLOCK_DESK_PAGE: u64 = 64
 pub const MAX_CLOCK_DESK_CLOCKS: u64 = 256
+/// Most zones one answer or refresh names.
+pub const MAX_CLOCK_DESK_ZONES: u64 = 16
 pub const MAX_CLOCK_DESK_NAME_BYTES: u64 = 64
 pub const MAX_CLOCK_DESK_MS: i64 = 360_000_000
 
@@ -28,7 +30,7 @@ pub fn ClockDeskFormat.from_token(token: str) -> Option<ClockDeskFormat> {
     }
 }
 
-@derive(Copy, Eq, Show, std.Json)
+@derive(Eq, Show, std.Json)
 pub enum ClockDeskKind {
     CountUp { preset_ms: i64, limit_ms: Option<i64> = .None, overrun: bool = false }
     /// Expires at zero.
@@ -37,6 +39,19 @@ pub enum ClockDeskKind {
     TimeOfDay { utc_offset_minutes: i32 }
     /// Without an input it follows Program.
     MediaRemaining { input: Option<WireInputId> = .None }
+    /// Local time in a named zone, with its daylight saving. `UTC` and
+    /// `UTC+05:30` need no zone data on the server.
+    ZoneTime { zone: str }
+    /// Counts down to a wall time of a zone or, with `up`, on from it.
+    /// `overrun` goes on below zero and needs a date.
+    ZoneTarget { zone: str, at: ClockDeskWall, up: bool = false, overrun: bool = false }
+    /// Replay deck 1 (A) or 2 (B), or whichever is playing. Shows how far the
+    /// clip is, or how long it still plays at its speed.
+    ReplayDeck { deck: Option<u8> = .None, remaining: bool = false }
+    /// How long program recorder 1 or 2 has been recording.
+    Recorder { slot: u8 }
+    /// How long the ISO recording has been running.
+    IsoTake
 }
 
 @derive(Eq, Show, std.Json)
@@ -57,7 +72,16 @@ pub fn ClockDeskDefinition.validate(d: ClockDeskDefinition) fails { WireError } 
         fail bad_clock_desk("name")
     }
     let day = false
+    if d.kind.zone() is .Some(zone) && !clock_zone_fits(zone) { fail bad_clock_desk("zone") }
     match d.kind {
+        .ZoneTime { .. } => day = true,
+        .ZoneTarget { at, up, overrun, .. } => {
+            if !at.fits() { fail bad_clock_desk("at") }
+            if overrun && (up || at.date.is_none()) { fail bad_clock_desk("overrun") }
+        },
+        .ReplayDeck { deck, .. } => if deck is .Some(n) && (n < 1 || n > 2) { fail bad_clock_desk("deck") },
+        .Recorder { slot } => if WireRecorderSlot.new(slot).is_none() { fail bad_clock_desk("recorder") },
+        .IsoTake => {},
         .CountUp { preset_ms, limit_ms, overrun } => {
             if preset_ms < 0 || preset_ms > MAX_CLOCK_DESK_MS { fail bad_clock_desk("preset_ms") }
             if limit_ms is .Some(limit) && (limit <= preset_ms || limit > MAX_CLOCK_DESK_MS) { fail bad_clock_desk("limit_ms") }
@@ -103,12 +127,16 @@ pub enum ClockDeskCommand {
     Create { definition: ClockDeskDefinition }
     Replace { fingerprint: u32, definition: ClockDeskDefinition }
     Remove { clock: u64, fingerprint: u32 }
+    /// Saves what the server's zone files say now, for the clocks and timed
+    /// playlist starts of these zones.
+    RefreshZones { zones: Vec<str> }
 }
 
 pub fn ClockDeskCommand.token(cmd: ClockDeskCommand) -> str {
     match cmd {
         .Operate { .. } => "production_clock_operate", .Create { .. } => "production_clock_create",
         .Replace { .. } => "production_clock_replace", .Remove { .. } => "production_clock_remove",
+        .RefreshZones { .. } => "production_clock_refresh_zones",
     }
 }
 
@@ -126,6 +154,13 @@ pub fn ClockDeskCommand.validate(cmd: ClockDeskCommand) fails { WireError } {
         },
         .Create { definition } | .Replace { definition, .. } => definition.validate()?,
         .Remove { clock, .. } => if clock == 0 { fail bad_clock_desk("clock") },
+        .RefreshZones { zones } => {
+            if zones.is_empty() || zones.len() > MAX_CLOCK_DESK_ZONES { fail bad_clock_desk("zones") }
+            for i in 0..zones.len() {
+                if !clock_zone_fits(zones[i]) { fail bad_clock_desk("zones") }
+                for j in 0..i { if zones[j] == zones[i] { fail bad_clock_desk("zones") } }
+            }
+        },
     }
 }
 
@@ -137,6 +172,8 @@ pub struct ClockDeskRequest {
     pub protocol: ProtocolVersion
     pub request_id: str
     pub offset: u64 = 0
+    /// Reads the server's zone files again and compares them with the show.
+    @std.Json(omit_empty: true) pub check_zones: Option<bool> = .None
 }
 
 pub fn ClockDeskRequest.validate(req: ClockDeskRequest) fails { WireError } {
@@ -176,6 +213,17 @@ pub struct ClockDeskResponse {
     pub offset: u64
     pub total: u64
     pub clocks: Vec<ClockDeskRow>
+    /// Zones whose rules changed since the show saved them. The show keeps
+    /// the old rules until `RefreshZones` names the zone.
+    @std.Json(omit_empty: true) pub zone_changes: Vec<ClockZoneChange> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClockZoneChange {
+    pub zone: str
+    /// How many clocks and timed playlist starts use the old rules.
+    pub clocks: u64 = 0
+    pub starts: u64 = 0
 }
 
 pub fn ClockDeskResponse.next_offset(resp: ClockDeskResponse) -> Option<u64> {
@@ -192,6 +240,8 @@ pub fn ClockDeskResponse.validate(resp: ClockDeskResponse) fails { WireError } {
     if resp.total > MAX_CLOCK_DESK_CLOCKS || resp.offset > MAX_CLOCK_DESK_CLOCKS { fail bad_clock_desk("total") }
     if resp.clocks.is_empty() && resp.offset < resp.total { fail bad_clock_desk("clocks") }
     if !resp.clocks.is_empty() && resp.offset + resp.clocks.len() > resp.total { fail bad_clock_desk("total") }
+    if resp.zone_changes.len() > MAX_CLOCK_DESK_ZONES { fail bad_clock_desk("zone_changes") }
+    for row in resp.zone_changes { if !clock_zone_fits(row.zone) || row.clocks + row.starts == 0 { fail bad_clock_desk("zone_changes") } }
     for i in 0..resp.clocks.len() {
         resp.clocks[i].validate()?
         for j in 0..i { if resp.clocks[j].definition.clock == resp.clocks[i].definition.clock { fail bad_clock_desk("clock") } }

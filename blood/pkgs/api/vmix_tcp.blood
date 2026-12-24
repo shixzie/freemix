@@ -22,10 +22,9 @@ pub fn VmixSubscriptionTopic.keyword(topic: VmixSubscriptionTopic) -> str {
 }
 
 priv fn vmix_subscription_from_text(value: str) -> Option<VmixSubscriptionTopic> {
-    let lower = vmix_ascii_lower(value)
-    if lower == "tally" {
+    if value == "TALLY" {
         .Some(VmixSubscriptionTopic.Tally)
-    } else if lower == "acts" {
+    } else if value == "ACTS" {
         .Some(VmixSubscriptionTopic.Acts)
     } else {
         .None
@@ -51,7 +50,7 @@ pub enum VmixTcpRequest {
 pub enum VmixTcpRequestError {
     LineTooLong
     EmbeddedLineEnding
-    UnknownCommand
+    UnknownCommand { keyword: str }
     InvalidArguments { command: str, reason: str }
 }
 
@@ -59,7 +58,7 @@ pub fn VmixTcpRequestError.text(error: VmixTcpRequestError) -> str {
     match error {
         .LineTooLong => "Line too long"
         .EmbeddedLineEnding => "Embedded line ending"
-        .UnknownCommand => "Unknown command"
+        .UnknownCommand { .. } => "Unknown Command"
         .InvalidArguments { reason, .. } => reason.clone()
     }
 }
@@ -67,6 +66,7 @@ pub fn VmixTcpRequestError.text(error: VmixTcpRequestError) -> str {
 pub fn VmixTcpRequestError.response(error: VmixTcpRequestError) -> str {
     match error {
         .InvalidArguments { command, reason } => vmix_tcp_error_line(command, reason)
+        .UnknownCommand { keyword } => vmix_tcp_error_line(vmix_single_line(keyword, 64), "Unknown Command")
         other => {
             let message = VmixTcpRequestError.text(other)
             "ERROR ${vmix_single_line(message, MAX_TCP_MESSAGE_BYTES)}\r\n"
@@ -74,12 +74,14 @@ pub fn VmixTcpRequestError.response(error: VmixTcpRequestError) -> str {
     }
 }
 
-/// Parses one TCP API line. Command keywords match ASCII case-insensitively;
-/// one trailing CRLF is accepted.
+/// Parses one TCP API line, ending in CRLF or LF. As in vMix, the keyword is
+/// matched exactly, case included.
 pub fn parse_tcp_request(line: str) -> VmixTcpRequest fails { VmixTcpRequestError } {
     let body = line.clone()
     if std.text.ends_with(line, "\r\n") {
         body = line[0..line.len() - 2].clone()
+    } else if std.text.ends_with(line, "\n") {
+        body = line[0..line.len() - 1].clone()
     }
     if body.len() > MAX_TCP_LINE_BYTES {
         fail VmixTcpRequestError.LineTooLong
@@ -91,8 +93,7 @@ pub fn parse_tcp_request(line: str) -> VmixTcpRequest fails { VmixTcpRequestErro
         }
     }
     let (keyword, rest) = vmix_split_space(body)
-    let upper = vmix_ascii_upper(keyword)
-    match upper {
+    match keyword {
         "FUNCTION" => {
             let (function, query) = vmix_split_space(rest)
             if function.len() == 0 {
@@ -182,7 +183,7 @@ pub fn parse_tcp_request(line: str) -> VmixTcpRequest fails { VmixTcpRequestErro
             }
             VmixTcpRequest.Acts { activator, input: parsed_input }
         }
-        _ => fail VmixTcpRequestError.UnknownCommand,
+        _ => fail VmixTcpRequestError.UnknownCommand { keyword },
     }
 }
 
@@ -210,132 +211,7 @@ pub fn VmixTcpSessionError.text(error: VmixTcpSessionError) -> str {
 @derive(Eq, Show)
 pub enum VmixTcpReply {
     Respond { payload: str, close: bool }
-    Dispatch(VmixTranslation)
-}
-
-fn vmix_u8_from_bool(value: bool) -> u8 {
-    if value { 1u8 } else { 0u8 }
-}
-
-fn vmix_bit_mask(bit: u64) -> u16 {
-    let mask: u16 = 1u16
-    let i: u64 = 0
-    while i < bit {
-        mask = mask * 2u16
-        i += 1
-    }
-    mask
-}
-
-fn vmix_activator(index: u64) -> str {
-    match index {
-        0u64 => "Input"
-        1u64 => "InputPreview"
-        2u64 => "Overlay1"
-        3u64 => "Overlay2"
-        4u64 => "Overlay3"
-        5u64 => "Overlay4"
-        6u64 => "Overlay5"
-        7u64 => "Overlay6"
-        8u64 => "Overlay7"
-        _ => "Overlay8"
-    }
-}
-
-/// The input numbers on the buses of one further mix, 0 for an empty bus.
-@derive(Copy, Eq, Show)
-priv struct VmixMixActs {
-    program: u64
-    preview: u64
-}
-
-/// Activator values for one state. `inputs` is indexed by zero-based input
-/// ordinal and `mixes` by mix number, whose first two entries stay empty.
-@derive(Eq, Show)
-priv struct VmixActsSnapshot {
-    inputs: Vec<u16>
-    mixes: Vec<VmixMixActs>
-    recording: bool
-    streaming: bool
-    fade_to_black: bool
-}
-
-priv fn VmixActsSnapshot.capture(state: VmixCompatState) -> VmixActsSnapshot {
-    let inputs: Vec<u16> = []
-    for input in state.inputs {
-        let bits: u16 = 0
-        if input.id == state.active { bits = bits | 1u16 }
-        if input.id == state.preview { bits = bits | 2u16 }
-        for channel in 0..OVERLAY_CHANNELS {
-            match state.overlays[channel] {
-                .Some(overlay) => if overlay == input.id {
-                    bits = bits | vmix_bit_mask(channel + 2u64)
-                },
-                .None => (),
-            }
-        }
-        inputs.push(bits)
-    }
-    let mixes: Vec<VmixMixActs> = []
-    for _ in 0..=VMIX_MAX_MIXES { mixes.push(VmixMixActs { program: 0, preview: 0 }) }
-    for mix in state.mixes {
-        let number = mix.number.to_u64()
-        if number < 2 || number > VMIX_MAX_MIXES { continue }
-        mixes[number] = VmixMixActs {
-            program: vmix_bus_ordinal(state, mix.program),
-            preview: vmix_bus_ordinal(state, mix.preview),
-        }
-    }
-    VmixActsSnapshot {
-        inputs, mixes, recording: state.recording, streaming: state.streaming,
-        fade_to_black: state.fade_to_black,
-    }
-}
-
-priv fn vmix_bus_ordinal(state: VmixCompatState, input: Option<freemix.protocol.WireInputId>) -> u64 {
-    match input {
-        .Some(id) => state.ordinal(id) ?? 0,
-        .None => 0,
-    }
-}
-
-priv fn vmix_bus_change(name: str, before: u64, after: u64, mut output: Vec<str>) {
-    if before == after { return }
-    if before > 0 { output.push("ACTS OK ${name} ${before} 0\r\n") }
-    if after > 0 { output.push("ACTS OK ${name} ${after} 1\r\n") }
-}
-
-priv fn VmixActsSnapshot.diff(this: VmixActsSnapshot, next: VmixActsSnapshot, mut output: Vec<str>) {
-    let width = if this.inputs.len() > next.inputs.len() { this.inputs.len() } else { next.inputs.len() }
-    for bit in 0..10u64 {
-        let activator = vmix_activator(bit)
-        let mask = vmix_bit_mask(bit)
-        for target in 0..2u64 {
-            let want = target == 1u64
-            for index in 0..width {
-                let before = index < this.inputs.len() && (this.inputs[index] & mask) != 0u16
-                let after = index < next.inputs.len() && (next.inputs[index] & mask) != 0u16
-                if before != after && after == want {
-                    output.push("ACTS OK ${activator} ${index + 1} ${vmix_u8_from_bool(after)}\r\n")
-                }
-            }
-        }
-    }
-    for number in 2..=VMIX_MAX_MIXES {
-        let before = this.mixes[number]
-        let after = next.mixes[number]
-        vmix_bus_change("InputMix${number}", before.program, after.program, mut output)
-        vmix_bus_change("InputPreviewMix${number}", before.preview, after.preview, mut output)
-    }
-    if this.fade_to_black != next.fade_to_black {
-        output.push("ACTS OK FadeToBlack ${vmix_u8_from_bool(next.fade_to_black)}\r\n")
-    }
-    if this.recording != next.recording {
-        output.push("ACTS OK Recording ${vmix_u8_from_bool(next.recording)}\r\n")
-    }
-    if this.streaming != next.streaming {
-        output.push("ACTS OK Streaming ${vmix_u8_from_bool(next.streaming)}\r\n")
-    }
+    Dispatch(VmixCall)
 }
 
 /// Per-connection TCP API state machine.
@@ -392,7 +268,7 @@ pub fn VmixTcpSession.handle_line(
     match request {
         .Function { function, query } => {
             let translated = try {
-                vmix_translate_function(function, query, state)?
+                vmix_translate_function(function, query)?
             } catch {
                 error => return VmixTcpReply.Respond {
                     payload: vmix_tcp_error_line("FUNCTION", VmixParseError.text(error)),
@@ -404,9 +280,9 @@ pub fn VmixTcpSession.handle_line(
                     payload: vmix_tcp_error_line("FUNCTION", report.reason),
                     close: false,
                 },
-                translation => {
+                .Call(call) => {
                     this.function_pending = true
-                    VmixTcpReply.Dispatch(translation)
+                    VmixTcpReply.Dispatch(call)
                 }
             }
         }
@@ -415,7 +291,9 @@ pub fn VmixTcpSession.handle_line(
         .XmlText { xpath } => {
             let payload = try {
                 let value = state.xml_text(xpath)?
-                vmix_tcp_ok_line("XMLTEXT", value)
+                // The documentation gives a length once a value has lines.
+                if value.contains("\n") || value.contains("\r") { "XMLTEXT ${value.len()}\r\n${value}" }
+                    else { "XMLTEXT OK ${value}\r\n" }
             } catch {
                 error => vmix_tcp_error_line("XMLTEXT", VmixXPathError.text(error)),
             }
@@ -430,7 +308,7 @@ pub fn VmixTcpSession.handle_line(
                 },
             }
             VmixTcpReply.Respond {
-                payload: "SUBSCRIBE OK ${VmixSubscriptionTopic.keyword(topic)}\r\n",
+                payload: "SUBSCRIBE OK ${VmixSubscriptionTopic.keyword(topic)} Subscribed\r\n",
                 close: false,
             }
         }
@@ -443,7 +321,7 @@ pub fn VmixTcpSession.handle_line(
                 .Acts => this.acts_baseline = .None,
             }
             VmixTcpReply.Respond {
-                payload: "UNSUBSCRIBE OK ${VmixSubscriptionTopic.keyword(topic)}\r\n",
+                payload: "UNSUBSCRIBE OK ${VmixSubscriptionTopic.keyword(topic)} Unsubscribed\r\n",
                 close: false,
             }
         }
@@ -498,8 +376,10 @@ pub fn VmixTcpSession.events(
     match this.acts_baseline.clone() {
         .Some(baseline) => {
             let next = VmixActsSnapshot.capture(state)
-            baseline.diff(next.clone(), mut output)
-            this.acts_baseline = .Some(next)
+            if baseline != next {
+                baseline.diff(next, mut output)
+                this.acts_baseline = .Some(next)
+            }
         }
         .None => (),
     }
@@ -631,82 +511,14 @@ pub fn VmixTcpHub.publish(mut this: VmixTcpHub, state: VmixCompatState) -> Vec<V
     events
 }
 
-/// Renders `XML <len>\r\n<payload>` where `len` is the payload's UTF-8 byte length.
+/// `XML <len>` and the document, whose own CRLF counts.
 pub fn vmix_xml_response(state: VmixCompatState) -> str {
     let xml = state.xml()
-    "XML ${xml.len()}\r\n${xml}"
+    "XML ${xml.len() + 2}\r\n${xml}\r\n"
 }
 
-/// What an activator is about. A bus or overlay channel holds one input.
-priv enum VmixActTarget {
-    Unknown
-    Bus(Option<freemix.protocol.WireInputId>)
-    Switch(bool)
-}
-
-priv fn vmix_act_target(state: VmixCompatState, activator: str) -> VmixActTarget {
-    match activator {
-        "Input" => return .Bus(.Some(state.active)),
-        "InputPreview" => return .Bus(.Some(state.preview)),
-        "FadeToBlack" => return .Switch(state.fade_to_black),
-        "Recording" => return .Switch(state.recording),
-        "Streaming" => return .Switch(state.streaming),
-        _ => (),
-    }
-    for channel in 0..OVERLAY_CHANNELS {
-        if activator == vmix_activator(channel + 2) { return .Bus(state.overlays[channel]) }
-    }
-    for number in 2..=VMIX_MAX_MIXES {
-        let program = activator == "InputMix${number}"
-        if !program && activator != "InputPreviewMix${number}" { continue }
-        for mix in state.mixes {
-            if mix.number.to_u64() == number { return .Bus(if program { mix.program } else { mix.preview }) }
-        }
-        return .Bus(.None)
-    }
-    .Unknown
-}
-
-/// With an input, whether the bus holds it. Without one, the input it holds.
-priv fn vmix_acts_response(state: VmixCompatState, activator: str, input: Option<str>) -> str {
-    match vmix_act_target(state, activator) {
-        .Unknown => vmix_tcp_error_line("ACTS", "Unknown activator"),
-        .Switch(on) => match input {
-            .Some(_) => vmix_tcp_error_line("ACTS", "Activator takes no input"),
-            .None => "ACTS OK ${activator} ${vmix_u8_from_bool(on)}\r\n",
-        },
-        .Bus(held) => {
-            let current = vmix_bus_ordinal(state, held)
-            match input {
-                .Some(reference) => try {
-                    let id = state.resolve_input(reference)?
-                    let number = state.ordinal(id) ?? 0
-                    if number == 0 { return vmix_tcp_error_line("ACTS", "No Input") }
-                    "ACTS OK ${activator} ${number} ${vmix_u8_from_bool(number == current)}\r\n"
-                } catch {
-                    error => vmix_tcp_error_line("ACTS", VmixParseError.text(error)),
-                },
-                .None => {
-                    if current == 0 { return vmix_tcp_error_line("ACTS", "No Input") }
-                    "ACTS OK ${activator} ${current} 1\r\n"
-                }
-            }
-        }
-    }
-}
-
-priv fn vmix_ascii_upper(text: str) -> str {
-    let out = std.text.Builder.new()
-    for i in 0..text.len() {
-        let byte = std.text.byte(text, i)
-        if byte >= 'a' && byte <= 'z' {
-            out.push_byte(byte - 32u8)
-        } else {
-            out.push_byte(byte)
-        }
-    }
-    out.to_str()
-}
+/// What vMix sends before the first command.
+pub fn vmix_tcp_banner() -> str { "VERSION OK ${VMIX_COMPAT_VERSION}\r\n" }
 
 priv fn vmix_single_line(value: str, limit: u64) -> str {
     let out = std.text.Builder.new()

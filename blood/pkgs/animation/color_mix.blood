@@ -1,0 +1,163 @@
+/// Colors of keyframes: their one spelling, and the light between two of them.
+///
+/// Between two keys a color is mixed as light, not as code values, so that red
+/// into green passes a clear yellow and not a dark brown. The sums are whole
+/// numbers, so equal inputs give equal pixels on every machine:
+///
+/// 1. A channel is decoded by the sRGB curve to Q30 light, from the table.
+/// 2. Light is weighted by alpha (premultiplied) and by the Q16 progress. An
+///    invisible key therefore lends its alpha and never its hue.
+/// 3. The sum is divided by its weight, rounded half up, and becomes the code
+///    whose light is nearest, the higher one for a tie.
+/// 4. Alpha itself is linear, rounded half up.
+///
+/// Progress 0 and 1 give the keys exactly. Curves may overshoot; every result
+/// is held inside its range.
+namespace freemix.animation
+
+// round(sRGB decode(code / 255) * 2^30)
+priv const SRGB_LIGHT: [i64; 256] = [
+    0, 325_910, 651_819, 977_729, 1_303_638, 1_629_548, 1_955_458, 2_281_367,
+    2_607_277, 2_933_187, 3_259_096, 3_593_315, 3_947_620, 4_321_507, 4_715_275, 5_129_215,
+    5_563_611, 6_018_743, 6_494_885, 6_992_304, 7_511_264, 8_052_024, 8_614_838, 9_199_955,
+    9_807_621, 10_438_078, 11_091_563, 11_768_311, 12_468_553, 13_192_516, 13_940_425, 14_712_500,
+    15_508_959, 16_330_018, 17_175_889, 18_046_782, 18_942_904, 19_864_460, 20_811_652, 21_784_679,
+    22_783_739, 23_809_028, 24_860_738, 25_939_060, 27_044_185, 28_176_297, 29_335_584, 30_522_228,
+    31_736_409, 32_978_309, 34_248_105, 35_545_972, 36_872_087, 38_226_621, 39_609_746, 41_021_632,
+    42_462_447, 43_932_358, 45_431_531, 46_960_130, 48_518_318, 50_106_255, 51_724_102, 53_372_019,
+    55_050_162, 56_758_688, 58_497_751, 60_267_507, 62_068_108, 63_899_705, 65_762_450, 67_656_491,
+    69_581_978, 71_539_057, 73_527_875, 75_548_577, 77_601_309, 79_686_212, 81_803_430, 83_953_105,
+    86_135_376, 88_350_384, 90_598_267, 92_879_164, 95_193_211, 97_540_545, 99_921_301, 102_335_613,
+    104_783_616, 107_265_443, 109_781_225, 112_331_094, 114_915_182, 117_533_617, 120_186_529, 122_874_047,
+    125_596_298, 128_353_410, 131_145_508, 133_972_719, 136_835_167, 139_732_978, 142_666_274, 145_635_179,
+    148_639_815, 151_680_304, 154_756_767, 157_869_325, 161_018_098, 164_203_205, 167_424_766, 170_682_897,
+    173_977_717, 177_309_344, 180_677_893, 184_083_480, 187_526_222, 191_006_232, 194_523_626, 198_078_517,
+    201_671_019, 205_301_244, 208_969_304, 212_675_312, 216_419_380, 220_201_616, 224_022_134, 227_881_041,
+    231_778_447, 235_714_462, 239_689_194, 243_702_751, 247_755_241, 251_846_770, 255_977_446, 260_147_374,
+    264_356_662, 268_605_413, 272_893_733, 277_221_727, 281_589_499, 285_997_153, 290_444_792, 294_932_518,
+    299_460_435, 304_028_645, 308_637_249, 313_286_350, 317_976_047, 322_706_442, 327_477_635, 332_289_726,
+    337_142_814, 342_036_999, 346_972_379, 351_949_053, 356_967_119, 362_026_675, 367_127_818, 372_270_646,
+    377_455_255, 382_681_741, 387_950_201, 393_260_730, 398_613_424, 404_008_378, 409_445_687, 414_925_445,
+    420_447_746, 426_012_685, 431_620_355, 437_270_848, 442_964_258, 448_700_678, 454_480_200, 460_302_916,
+    466_168_917, 472_078_296, 478_031_143, 484_027_549, 490_067_605, 496_151_400, 502_279_026, 508_450_572,
+    514_666_128, 520_925_782, 527_229_623, 533_577_741, 539_970_223, 546_407_158, 552_888_633, 559_414_737,
+    565_985_557, 572_601_179, 579_261_691, 585_967_179, 592_717_729, 599_513_428, 606_354_362, 613_240_616,
+    620_172_276, 627_149_426, 634_172_152, 641_240_538, 648_354_668, 655_514_628, 662_720_500, 669_972_369,
+    677_270_318, 684_614_430, 692_004_789, 699_441_477, 706_924_577, 714_454_171, 722_030_342, 729_653_171,
+    737_322_740, 745_039_131, 752_802_424, 760_612_702, 768_470_045, 776_374_533, 784_326_247, 792_325_268,
+    800_371_676, 808_465_549, 816_606_969, 824_796_014, 833_032_764, 841_317_297, 849_649_694, 858_030_031,
+    866_458_389, 874_934_845, 883_459_477, 892_032_363, 900_653_581, 909_323_208, 918_041_323, 926_808_001,
+    935_623_320, 944_487_357, 953_400_188, 962_361_890, 971_372_539, 980_432_212, 989_540_983, 998_698_930,
+    1_007_906_126, 1_017_162_649, 1_026_468_572, 1_035_823_971, 1_045_228_922, 1_054_683_498, 1_064_187_774, 1_073_741_824,
+]
+priv const LIGHT_ONE: i64 = 1_073_741_824
+
+/// Red in the highest byte, alpha in the lowest.
+pub fn Rgba.packed(c: Rgba) -> u32 {
+    c.r.to_u32() * 16_777_216 + c.g.to_u32() * 65_536 + c.b.to_u32() * 256 + c.a.to_u32()
+}
+
+pub fn rgba_of(packed: u32) -> Rgba {
+    Rgba { r: (packed / 16_777_216).to_u8(), g: (packed / 65_536 % 256).to_u8(), b: (packed / 256 % 256).to_u8(), a: (packed % 256).to_u8() }
+}
+
+// The code whose light is nearest.
+priv fn light_code(light: i64) -> u8 {
+    let low: u64 = 0
+    let high: u64 = 255
+    while low < high {
+        let middle = (low + high + 1) / 2
+        if SRGB_LIGHT[middle] <= light { low = middle } else { high = middle - 1 }
+    }
+    if low < 255 && 2 * light >= SRGB_LIGHT[low] + SRGB_LIGHT[low + 1] { low += 1 }
+    low.to_u8()
+}
+
+priv fn mixed_code(a: u8, b: u8, near: i64, far: i64) -> u8 {
+    let weight = near + far
+    let sum = SRGB_LIGHT[a.to_u64()] * near + SRGB_LIGHT[b.to_u64()] * far
+    let light = std.i64.div_floor(sum + weight / 2, weight)
+    light_code(if light < 0 { 0 } else if light > LIGHT_ONE { LIGHT_ONE } else { light })
+}
+
+/// The color `eased` of the way from `from` to `to`, in Q16.
+pub fn mix_light(from: Rgba, to: Rgba, eased: i32) -> Rgba {
+    if eased == 0 { return from }
+    if eased == 65_536 { return to }
+    // No curve leaves these bounds. They keep the sums inside 64 bits.
+    let t: i64 = if eased < -131_072 { -131_072 } else if eased > 196_608 { 196_608 } else { eased.to_i64() }
+    let near = from.a.to_i64() * (65_536 - t)
+    let far = to.a.to_i64() * t
+    let alpha = std.i64.div_floor(near + far + 32_768, 65_536)
+    if alpha <= 0 { return Rgba { r: from.r, g: from.g, b: from.b, a: 0 } }
+    Rgba {
+        r: mixed_code(from.r, to.r, near, far),
+        g: mixed_code(from.g, to.g, near, far),
+        b: mixed_code(from.b, to.b, near, far),
+        a: if alpha > 255 { 255 } else { alpha.to_u8() },
+    }
+}
+
+// ---- Text -----------------------------------------------------------------
+
+priv const HEX_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+
+/// `#RRGGBBAA`, in capitals.
+pub fn Rgba.text(c: Rgba) -> str {
+    let out = "#"
+    for v in [c.r, c.g, c.b, c.a] {
+        out.push(HEX_DIGITS[(v / 16).to_u64()])
+        out.push(HEX_DIGITS[(v % 16).to_u64()])
+    }
+    out
+}
+
+priv fn hex_digit(b: u8) -> Option<u32> {
+    if b >= 48 && b <= 57 { return Option.Some((b - 48).to_u32()) }
+    if b >= 65 && b <= 70 { return Option.Some((b - 55).to_u32()) }
+    if b >= 97 && b <= 102 { return Option.Some((b - 87).to_u32()) }
+    Option.None
+}
+
+/// Reads what an operator typed: six or eight hex digits, with or without `#`,
+/// in either case. Six digits are opaque.
+pub fn rgba_typed(text: str) -> Option<Rgba> {
+    let own = text.trim()
+    let start: u64 = if own.starts_with("#") { 1 } else { 0 }
+    let digits = own.len() - start
+    if digits != 6 && digits != 8 { return Option.None }
+    let packed: u32 = 0
+    for i in start..own.len() {
+        let .Some(d) = hex_digit(own.byte(i)) else { return Option.None }
+        packed = packed * 16 + d
+    }
+    Option.Some(rgba_of(if digits == 6 { packed * 256 + 255 } else { packed }))
+}
+
+/// Reads the one spelling that `Rgba.text` writes.
+pub fn rgba_read(text: str) -> Option<Rgba> {
+    let .Some(color) = rgba_typed(text) else { return Option.None }
+    if color.text() == text { Option.Some(color) } else { Option.None }
+}
+
+// ---- Sampling -------------------------------------------------------------
+
+/// Eased progress in Q16, rounded half up. May leave 0 to 65 536.
+pub fn progress_eased(eased: f64) -> i32 { std.f64.floor(eased * 65_536.0 + 0.5).to_i64().to_i32() }
+
+/// A color key of a scene; `curve` shapes the way to the next one.
+@derive(Copy, Eq, Show)
+pub struct ColorKey { pub frame: u32, pub color: Rgba, pub curve: KeyCurve = KeyCurve.Linear }
+
+/// The color at an exact position. Ends hold. Frames must rise.
+pub fn sample_colors(keys: [ColorKey], at: ClipPosition) -> Option<Rgba> {
+    if keys.len() == 0 { return Option.None }
+    if at.at_or_before(keys[0].frame) { return Option.Some(keys[0].color) }
+    for i in 1..keys.len() {
+        if !at.before(keys[i].frame) { continue }
+        let from = keys[i - 1]
+        let progress = progress_between(at, from.frame, keys[i].frame).to_f64() / 65_536.0
+        return Option.Some(mix_light(from.color, keys[i].color, progress_eased(from.curve.at(progress))))
+    }
+    Option.Some(keys[keys.len() - 1].color)
+}

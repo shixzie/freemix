@@ -1,0 +1,183 @@
+namespace freemix_cli_main
+
+// Browser pages for agents. Every live order carries the run, source and page
+// numbers that the agent read, so it cannot reach a page it has not seen.
+// Results say which method was accepted and never what was typed or opened.
+
+priv enum AgentPage {
+    Order(freemix.protocol.BrowserControlRequest)
+    Save { input: freemix.protocol.WireInputId, payload: freemix.protocol.CommandPayload }
+    /// A live drawing order, from `agent_telestrator.blood`.
+    Draw(freemix.protocol.DrawOrderRequest)
+}
+
+priv fn agent_browser_specs(mut out: Vec<AgentSpec>) {
+    let input = agent_param("input", .Id, "Input ID from browser.list.")
+    let bound = [
+        input.clone(), agent_param("run", .Id, "run from browser.list. Changes when the daemon restarts."),
+        agent_param("generation", .Counter, "generation of this input from browser.list."),
+    ].to_vec()
+    let page = agent_param("page", .Id, "page of this input from browser.list. The order is refused once another page has begun to load.")
+    let x = agent_param("x", .Int { low: 0, high: freemix.protocol.MAX_BROWSER_SIDE.to_i64() - 1 }, "Pixels from the left of the page picture; below its width.")
+    let y = agent_param("y", .Int { low: 0, high: freemix.protocol.MAX_BROWSER_SIDE.to_i64() - 1 }, "Pixels from the top of the page picture; below its height.")
+    let url = agent_param("url", .Text { bytes: 1_024 }, "http or https address with a host. No credentials, query or fragment.")
+    let live = "The page is live and may be on air. "
+    out.push(agent_spec("browser.list", "Browser pages approved at launch: run, generation, page, state, size, zoom, sound and history steps. Never an address or page text.", .Viewer, "inspect", false))
+    let rows: Vec<(str, str, Vec<AgentParam>)> = [
+        ("navigate", "Open another address inside the page's launch approval, for this run only.", [url.clone()]),
+        ("reload", "Load the last opened address again.", []),
+        ("back", "Step back through the addresses operators opened.", []),
+        ("forward", "Step forward through the addresses operators opened.", []),
+        ("click", "Click one point. Pages can sign in, post and buy, so confirm the effect with the operator first.", [page.clone(), x, y,
+            agent_param("button", .Choice(["left", "middle", "right"]), "Default left.", true)]),
+        ("scroll", "Turn the wheel. Positive dy scrolls down.", [
+            agent_param("dx", .Int { low: -10_000, high: 10_000 }, "Pixels across."), agent_param("dy", .Int { low: -10_000, high: 10_000 }, "Pixels down.")]),
+        ("key", "Press and release one key, with optional modifiers.", [page.clone(),
+            agent_param("key", .Choice(freemix.protocol.browser_keys()), "DOM key code."), agent_param("shift", .Flag, "Hold Shift.", true),
+            agent_param("control", .Flag, "Hold Control.", true), agent_param("alt", .Flag, "Hold Alt.", true)]),
+        ("type", "Type plain text into the focused field. The text is not repeated in any result or log.", [page,
+            agent_param("text", .Text { bytes: freemix.protocol.MAX_BROWSER_TYPED_BYTES }, "Text to type. Never credentials.")]),
+        ("zoom", "Set the page zoom for this run.", [agent_param("percent", .Int { low: 25, high: 500 }, "Zoom in percent.")]),
+        ("mute", "Silence the page's own sound before the mixer, or restore it.", [agent_param("muted", .Flag, "True silences the page.")]),
+        ("action", "A fixed safe step: home returns to the approved address and zoom.", [
+            agent_param("name", .Choice(["home", "top", "bottom", "dismiss", "next_field", "previous_field"]), "Step.")]),
+    ]
+    for row in rows {
+        let params = bound.clone()
+        for p in row.2 { params.push(p.clone()) }
+        out.push(agent_spec("browser.${row.0}", "${live}${row.1}", .Operator, "media", true, params))
+    }
+    out.push(agent_spec("browser.save", "Save another address for a browser input in the project. Undoable. It ends the live page: the new address needs approval at the next launch.",
+        .Graphics, "edit", true, [input, url]))
+}
+
+priv fn agent_small(args: std.json.Value, name: str) -> u32 fails { AgentError } { agent_int(args, name)?.to_u32() }
+
+priv fn agent_optional_flag(args: std.json.Value, name: str) -> bool fails { AgentError } { agent_has(args, name) && agent_bool(args, name)? }
+
+/// Casts follow range validation against `agent_browser_specs`.
+priv fn agent_browser_order(method: str, args: std.json.Value) -> freemix.protocol.BrowserOrder fails { AgentError } {
+    match method {
+        "navigate" => .Navigate { url: agent_text(args, "url")? },
+        "reload" => .Reload,
+        "back" => .Back,
+        "forward" => .Forward,
+        "click" => {
+            let button = freemix.protocol.BrowserButton.from_token(if agent_has(args, "button") { agent_text(args, "button")? } else { "left" }) ?? fail agent_bad("button")
+            .Click { x: agent_small(args, "x")?, y: agent_small(args, "y")?, button }
+        }
+        "scroll" => .Scroll { dx: agent_int(args, "dx")?, dy: agent_int(args, "dy")? },
+        "key" => .Key { key: agent_text(args, "key")?, shift: agent_optional_flag(args, "shift")?,
+            control: agent_optional_flag(args, "control")?, alt: agent_optional_flag(args, "alt")? },
+        "type" => .Text { text: agent_text(args, "text")? },
+        "zoom" => .Zoom { percent: agent_int(args, "percent")?.to_u16() },
+        "mute" => .Mute { muted: agent_bool(args, "muted")? },
+        "action" => .Action { action: freemix.protocol.BrowserAction.from_token(agent_text(args, "name")?) ?? fail agent_bad("name") },
+        _ => fail agent_unsupported(),
+    }
+}
+
+priv fn agent_browser_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails { AgentError } {
+    if path == "browser.list" { return .Ask(.BrowserPagesRequest(freemix.protocol.BrowserPagesRequest { request_id: id.clone() })) }
+    let input = freemix.protocol.WireInputId { value: agent_id(args, "input")? }
+    if path == "browser.save" {
+        let payload = freemix.protocol.browser_address_change(input, agent_text(args, "url")?) catch { _ => fail agent_bad("url") }
+        return .Page(.Save { input, payload })
+    }
+    let method: str = path[8..].clone()
+    let order = agent_browser_order(method, args)?
+    order.validate() catch { _ => fail agent_bad(if order is .Navigate { .. } { "url" } else if order is .Text { .. } { "text" } else { "order" }) }
+    let seen: Option<u64> = if agent_has(args, "page") { .Some(agent_id(args, "page")?) } else { .None }
+    let key = freemix.persistence.sha256_text(agent_text(args, "retryKey")?)
+    .Page(.Order(freemix.protocol.BrowserControlRequest {
+        // The ID comes back in the result, so it must not depend on the text.
+        request_id: "agent-${freemix.persistence.sha256_text("${key}:${path}")}", idempotency_key: "agent-key-${key}",
+        control: freemix.protocol.BrowserControl { run: agent_id(args, "run")?, input, generation: agent_counter(args, "generation")?, page: seen, order },
+    }))
+}
+
+@derive(std.Json)
+priv struct AgentBrowserRow {
+    input: str
+    generation: str
+    page: str
+    state: str
+    load_failed: bool
+    interactive: bool
+    sound: bool
+    muted: bool
+    zoom: u16
+    width: u32
+    height: u32
+    back: bool
+    forward: bool
+    away: bool
+}
+
+@derive(std.Json)
+priv struct AgentBrowserPages { run: str, pages: Vec<AgentBrowserRow> }
+
+priv fn agent_browser_reply(id: str, server: freemix.protocol.ServerIdentity, msg: freemix.protocol.ServerMessage)
+    -> Option<AgentReply> fails { AgentError } {
+    let .BrowserPages(status) = msg else { return .None }
+    if status.request_id != id { return .None }
+    if status.server != server { fail agent_foreign() }
+    let rows: Vec<AgentBrowserRow> = []
+    for p in status.pages {
+        rows.push(AgentBrowserRow {
+            input: "${p.input.value}", generation: "${p.generation}", page: "${p.page}", state: p.state.token(), load_failed: p.load_failed,
+            interactive: p.interactive, sound: p.audio, muted: p.muted, zoom: p.zoom, width: p.width, height: p.height,
+            back: p.back, forward: p.forward, away: p.away,
+        })
+    }
+    .Some(AgentReply { revision: status.revision, data: agent_value(AgentBrowserPages { run: "${status.run}", pages: rows })? })
+}
+
+/// Sends a live order once; `order` is its request ID. An exact retry gets the first receipt from the daemon.
+priv fn agent_page_order(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protocol.ServerIdentity,
+    path: str, args: std.json.Value, order: str, message: freemix.protocol.ClientMessage, basis: u64, until: u64)
+    -> std.json.Value needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AgentError } {
+    if agent_text(args, "project")? != server.project_id || agent_text(args, "log")? != server.log_id { fail agent_foreign() }
+    if agent_counter(args, "revision")? > basis { fail agent_refusal("revision_conflict", .None, .Some(basis), false) }
+    let line = freemix.protocol.encode_client_line(message) catch { _ => fail agent_bad("order") }
+    if remote_now() >= until { fail agent_refusal("deadline_exceeded", .None, .Some(basis), true) }
+    wire.sent = true
+    remote_write(fd, wire, line, until) catch { _ => fail agent_unknown() }
+    loop {
+        let next = remote_next(fd, mut wire, until) catch { _ => fail agent_unknown() }
+        let .Some(frame) = next else { fail agent_unknown() }
+        match frame {
+            .CommandResult(.Accepted { id, revision, .. }) => {
+                if id != order { fail agent_unknown() }
+                wire.sent = false
+                let receipt = std.json.object()
+                receipt.push("accepted", .Bool { value: true })
+                receipt.push("command", agent_string(id))
+                receipt.push("retryKey", agent_string(agent_text(args, "retryKey")?))
+                return agent_annotate(path, server, revision, receipt.finish())?
+            }
+            .CommandResult(.Rejected { id, code, current_revision, retryable, reason, .. }) => {
+                if id != order { fail agent_unknown() }
+                wire.sent = false
+                fail agent_refusal(code, reason, .Some(current_revision), retryable)
+            }
+            .Server(.Error(_)) | .Server(.HandshakeResponse(_)) | .Server(.Snapshot(_)) => fail agent_unknown(),
+            _ => (),
+        }
+    }
+}
+
+priv fn agent_page(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protocol.ServerIdentity,
+    path: str, args: std.json.Value, id: str, plan: AgentPage, basis: u64, until: u64)
+    -> std.json.Value needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AgentError } {
+    match plan {
+        .Order(req) => agent_page_order(fd, mut wire, server, path, args, req.request_id, .BrowserControlRequest(req.clone()), basis, until)?,
+        .Draw(req) => agent_page_order(fd, mut wire, server, path, args, req.request_id, .DrawOrderRequest(req.clone()), basis, until)?,
+        .Save { input, payload } => {
+            // This grant must not turn a camera or a movie into a network source.
+            let status = browser_ask(fd, mut wire, id, until) catch { e => fail agent_link_error(e) }
+            if !(status.pages.any { row => row.input == input }) { fail agent_refusal("not_found", .None, .Some(status.revision), false) }
+            agent_change(fd, mut wire, server, path, args, payload, basis, until)?
+        }
+    }
+}

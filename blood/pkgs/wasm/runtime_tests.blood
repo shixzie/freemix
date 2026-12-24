@@ -1,0 +1,304 @@
+namespace freemix.wasm
+
+// Bounds, fuel, host calls and hostile bytes. The official suite, in
+// `spec_tests.blood`, covers what the instructions compute.
+
+priv fn wt_leb(mut out: Vec<u8>, value: u64) {
+    let v = value
+    while v >= 0x80 {
+        out.push((v & 0x7f).to_u8() | 0x80)
+        v = v >> 7
+    }
+    out.push(v.to_u8())
+}
+
+priv fn wt_section(mut out: Vec<u8>, id: u8, items: Vec<Vec<u8>>) {
+    let body: Vec<u8> = []
+    wt_leb(mut body, items.len())
+    for item in items { for b in item { body.push(b) } }
+    out.push(id)
+    wt_leb(mut out, body.len())
+    for b in body { out.push(b) }
+}
+
+priv fn wt_name(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    wt_leb(mut out, text.len())
+    let raw: [u8] = text
+    for b in raw { out.push(b) }
+    out
+}
+
+priv fn wt_body(locals: Vec<u8>, code: Vec<u8>) -> Vec<u8> {
+    let inner = locals.clone()
+    if inner.is_empty() { inner.push(0) }
+    for b in code { inner.push(b) }
+    inner.push(0x0b)
+    let out: Vec<u8> = []
+    wt_leb(mut out, inner.len())
+    for b in inner { out.push(b) }
+    out
+}
+
+/// A module with one import `host.f`, one memory of a page that may grow, and
+/// `code` as the exported function `f`. All three take and give an `i32`.
+priv fn wt_module(locals: Vec<u8>, code: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [0, 'a', 's', 'm', 1, 0, 0, 0]
+    wt_section(mut out, 1, [[0x60, 1, 0x7f, 1, 0x7f]])
+    let import_f = wt_name("host")
+    for b in wt_name("f") { import_f.push(b) }
+    import_f.push(0)
+    import_f.push(0)
+    wt_section(mut out, 2, [import_f])
+    wt_section(mut out, 3, [[0]])
+    wt_section(mut out, 5, [[0, 1]])
+    let export_f = wt_name("f")
+    export_f.push(0)
+    export_f.push(1)
+    wt_section(mut out, 7, [export_f])
+    wt_section(mut out, 10, [wt_body(locals, code)])
+    out
+}
+
+priv fn wt_imports() -> WasmImports {
+    WasmImports { funcs: [WasmHostFunc { module: "host", name: "f", ty: WasmFuncType { params: [WASM_I32], results: [WASM_I32] } }] }
+}
+
+priv fn wt_ready(p: WasmProgram) -> WasmInstance fails { WasmError } {
+    match wasm_instantiate(p, wt_imports())? {
+        .Ok(m) => m.clone(),
+        .Err(_) => fail WasmError.BadCall,
+    }
+}
+
+/// f(n) = 1 + 2 + .. + n, in a loop.
+priv fn wt_sum() -> Vec<u8> {
+    // loop: sum += n; n -= 1; br_if n
+    wt_module([1, 1, 0x7f], [0x03, 0x40, 0x20, 1, 0x20, 0, 0x6a, 0x21, 1, 0x20, 0, 0x41, 1, 0x6b, 0x22, 0, 0x0d, 0, 0x0b, 0x20, 1])
+}
+
+/// f(n) = if n < 2 { n } else { f(n - 1) + f(n - 2) }
+priv fn wt_fib() -> Vec<u8> {
+    wt_module([], [0x20, 0, 0x41, 2, 0x48, 0x04, 0x7f, 0x20, 0, 0x05, 0x20, 0, 0x41, 1, 0x6b, 0x10, 1, 0x20, 0, 0x41, 2, 0x6b, 0x10, 1, 0x6a, 0x0b])
+}
+
+/// f(n) = if n { f(n - 1) + 1 } else { 0 }
+priv fn wt_deep() -> Vec<u8> {
+    wt_module([], [0x20, 0, 0x04, 0x7f, 0x20, 0, 0x41, 1, 0x6b, 0x10, 1, 0x41, 1, 0x6a, 0x05, 0x41, 0, 0x0b])
+}
+
+test "wasm: a recursion one million deep ends in StackExhausted and the instance lives on" {
+    let p = wasm_load(wt_deep(), WasmLimits {})?
+    let m = wt_ready(p)?
+    m.begin(p, 1, [1_000_000])?
+    assert m.run(p, 1_000_000_000) == .Trapped(.StackExhausted)
+    m.begin(p, 1, [1_000])?
+    assert m.run(p, 1_000_000_000) == .Done && m.result(0) == 1_000
+    // With room for it the same depth works: it lies on the heap.
+    let wide = WasmLimits { frames: 2_000_000, slots: 8_000_000 }
+    let q = wasm_load(wt_deep(), wide)?
+    let n = wt_ready(q)?
+    n.begin(q, 1, [1_000_000])?
+    assert n.run(q, 1_000_000_000) == .Done && n.result(0) == 1_000_000
+    // The slots have a cap of their own.
+    let r = wasm_load(wt_deep(), WasmLimits { frames: 2_000_000, slots: 1_000 })?
+    let o = wt_ready(r)?
+    o.begin(r, 1, [1_000_000])?
+    assert o.run(r, 1_000_000_000) == .Trapped(.StackExhausted) && o.slots.len() <= 1_000
+}
+
+test "wasm: a run in slices of any size ends like one run and costs the same" {
+    let p = wasm_load(wt_fib(), WasmLimits {})?
+    let whole = wt_ready(p)?
+    whole.begin(p, 1, [15])?
+    assert whole.run(p, 1_000_000) == .Done && whole.result(0) == 610
+    for slice in [1u64, 2, 7, 100, 999] {
+        let m = wt_ready(p)?
+        m.begin(p, 1, [15])?
+        let out: WasmOutcome = .OutOfFuel
+        while out is .OutOfFuel {
+            // A copy of a stopped run is a run of its own.
+            if slice == 999 { m = m.clone() }
+            out = m.run(p, slice)
+        }
+        assert out == .Done && m.result(0) == 610 && m.spent == whole.spent
+    }
+}
+
+test "wasm: an endless loop uses its fuel and no more" {
+    let p = wasm_load(wt_module([], [0x03, 0x40, 0x0c, 0, 0x0b, 0x20, 0]), WasmLimits {})?
+    let m = wt_ready(p)?
+    m.begin(p, 1, [0])?
+    for _ in 0..10 { assert m.run(p, 100_000) == .OutOfFuel && m.left() == 0 }
+    assert m.spent == 1_000_000
+    m.cancel()
+    assert m.run(p, 10) == .Done
+}
+
+test "wasm: a host call stops the run, and its answer lets it go on" {
+    // f(n) = host.f(n + 1) * 2
+    let p = wasm_load(wt_module([], [0x20, 0, 0x41, 1, 0x6a, 0x10, 0, 0x41, 2, 0x6c]), WasmLimits {})?
+    let m = wt_ready(p)?
+    m.begin(p, 1, [41])?
+    assert m.run(p, 1_000) == .Host { func: 0 } && m.argument(0) == 42
+    // Nothing moves without an answer, and a wrong one is refused.
+    assert m.run(p, 1_000) == .Host { func: 0 }
+    assert (try m.answer(p, [])).is_err() && (try m.begin(p, 1, [1])).is_err()
+    let later = m.clone()
+    m.answer(p, [5])?
+    assert m.run(p, 1_000) == .Done && m.result(0) == 10
+    later.answer(p, [0xffff_ffff_0000_0007])?
+    assert later.run(p, 1_000) == .Done && later.result(0) == 14
+}
+
+test "wasm: memory grows to its cap and refuses more" {
+    // f(n) = memory.grow(n)
+    let p = wasm_load(wt_module([], [0x20, 0, 0x40, 0]), WasmLimits { pages: 4 })?
+    let m = wt_ready(p)?
+    let ask = [(4u64, 0xffff_ffffu64, 1u64), (2, 1, 3), (0xffff_ffff, 0xffff_ffff, 3), (1, 3, 4), (1, 0xffff_ffff, 4), (0, 4, 4)]
+    for (more, answer, pages) in ask {
+        m.begin(p, 1, [more])?
+        assert m.run(p, 1_000_000) == .Done && m.result(0) == answer && m.memory.len() == pages * WASM_PAGE_BYTES
+    }
+    assert m.read(4 * WASM_PAGE_BYTES - 1, 1).is_some() && m.read(4 * WASM_PAGE_BYTES, 1).is_none()
+    assert m.read(std.u64.MAX, 1).is_none() && m.read(1, std.u64.MAX).is_none() && !m.write(4 * WASM_PAGE_BYTES - 1, [1, 2])
+}
+
+test "wasm: only what the embedder names can be imported" {
+    let p = wasm_load(wt_sum(), WasmLimits {})?
+    assert (try wasm_instantiate(p, WasmImports {})) is .Err(.Unlinkable { module, name }) && module == "host" && name == "f"
+    let other = wt_imports()
+    other.funcs[0].ty.results = [WASM_I64]
+    assert (try wasm_instantiate(p, other)) is .Err(.Unlinkable { .. })
+}
+
+priv fn wt_too_large(bytes: Vec<u8>, limits: WasmLimits) -> str {
+    match (try wasm_load(bytes, limits)) { .Err(.TooLarge { what, .. }) => what.clone(), .Err(why) => why.describe(), .Ok(_) => "loaded" }
+}
+
+test "wasm: every cap refuses with its own name" {
+    let sum = wt_sum()
+    assert wt_too_large(sum, WasmLimits { module_bytes: 10 }) == "bytes"
+    assert wt_too_large(sum, WasmLimits { locals: 1 }) == "locals"
+    assert wt_too_large(sum, WasmLimits { operands: 1 }) == "operands"
+    assert wt_too_large(sum, WasmLimits { nesting: 0 }) == "nested blocks"
+    assert wt_too_large(sum, WasmLimits { instructions: 2 }) == "instructions"
+    assert wt_too_large(sum, WasmLimits { pages: 0 }) == "memory pages"
+    assert wt_too_large(sum, WasmLimits { imports: 0 }) == "imports"
+    assert wt_too_large(sum, WasmLimits { exports: 0 }) == "exports"
+    assert wt_too_large(sum, WasmLimits { functions: 0 }) == "functions"
+    assert wt_too_large(sum, WasmLimits { types: 0 }) == "types"
+    // Four billion locals in six bytes.
+    assert wt_too_large(wt_module([1, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x7f], [0x20, 0]), WasmLimits {}).contains("too many locals")
+    let deep: Vec<u8> = []
+    for _ in 0..100_000 { deep.push(0x02)
+        deep.push(0x40) }
+    assert wt_too_large(wt_module([], deep), WasmLimits {}) == "nested blocks"
+    let wide: Vec<u8> = []
+    for _ in 0..100_000 { wide.push(0x20)
+        wide.push(0) }
+    assert wt_too_large(wt_module([], wide), WasmLimits {}) == "operands"
+}
+
+test "wasm: features beyond the supported set are refused by name" {
+    let cases: Vec<(Vec<u8>, str)> = [([0xfd, 0x0c], "SIMD"), ([0xfe, 0x00], "threads"), ([0x06, 0x40], "exception handling"),
+        ([0xd0, 0x70], "reference types"), ([0xfb, 0x00], "garbage collection"), ([0x12, 0x00], "tail calls"),
+        ([0xfc, 0x08, 0, 0], "passive data segments"), ([0xfc, 0x0c, 0, 0], "table instructions")]
+    for (code, name) in cases {
+        assert (try wasm_load(wt_module([], code), WasmLimits {})) is .Err(.Unsupported { feature, .. }) && feature == name
+    }
+}
+
+test "wasm: every NaN an instruction makes has the same bits" {
+    // f(n) = reinterpret(op(reinterpret(n), 1.0)) for add, sub, mul, div, min, max
+    for op in 0x92u8..=0x97 {
+        let p = wasm_load(wt_module([], [0x20, 0, 0xbe, 0x43, 0, 0, 0x80, 0x3f, op, 0xbc]), WasmLimits {})?
+        let m = wt_ready(p)?
+        for nan in [0x7f80_0001u64, 0xff80_0001, 0x7fc1_2345, 0xffff_ffff] {
+            m.begin(p, 1, [nan])?
+            assert m.run(p, 100) == .Done && m.result(0) == 0x7fc0_0000
+        }
+    }
+}
+
+/// A number from `low` to `high`, from a fixed sequence.
+priv fn wt_pick(mut state: u64, low: u64, high: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    low + (state >> 8) % (high - low + 1)
+}
+
+/// Loads `bytes` and, if that works, runs what it exports for a while.
+priv fn wt_survives(bytes: Vec<u8>, imports: WasmImports) -> str {
+    let limits = WasmLimits { pages: 16, frames: 1_000, slots: 20_000 }
+    let p = match (try wasm_load(bytes, limits)) { .Ok(p) => p.clone(), .Err(_) => return "refused" }
+    let m = match (try wasm_instantiate(p, imports)) { .Ok(.Ok(m)) => m.clone(), _ => return "not linked" }
+    for e in p.exports {
+        if !(e.kind is .Func) { continue }
+        let args: Vec<u64> = []
+        if p.func_type(e.index) is .Some(ty) { for _ in ty.params { args.push(3) } }
+        if (try m.begin(p, e.index, args)).is_err() { return "call refused" }
+        let fuel: u64 = 20_000
+        for _ in 0..20 {
+            let out = m.run(p, fuel)
+            fuel = m.left()
+            if out is .Host { func } && p.func_type(func) is .Some(ty) {
+                let zeros: Vec<u64> = []
+                for _ in ty.results { zeros.push(0) }
+                if (try m.answer(p, zeros)).is_err() { return "answer refused" }
+                continue
+            }
+            break
+        }
+        m.cancel()
+        if m.memory.len() > 16 * WASM_PAGE_BYTES || m.slots.len() > 20_000 || m.frames.len() > 1_000 { return "over a cap" }
+    }
+    "ran"
+}
+
+priv fn wt_corpus() -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [wt_sum(), wt_fib(), wt_deep()]
+    for packed in [SPEC_BR_TABLE, SPEC_IF, SPEC_CALL_INDIRECT, SPEC_MEMORY_GROW, SPEC_LEFT_TO_RIGHT, SPEC_FAC, SPEC_LOOP, SPEC_CONVERSIONS] {
+        for line in spec_text(packed).split("\n") {
+            if !line.starts_with("M ") { continue }
+            let words: Vec<str> = []
+            for w in line.split(" ") { words.push(w.clone()) }
+            out.push(spec_bytes(words[2]))
+            break
+        }
+    }
+    out
+}
+
+test "wasm: fuzz mutated modules are refused or run within every cap" {
+    let t: u64 = 0x77a5_e11e
+    let ran: u64 = 0
+    let refused: u64 = 0
+    let imports = spectest()
+    imports.funcs.push(wt_imports().funcs[0].clone())
+    for whole in wt_corpus() {
+        for round in 0..1_500 {
+            let bytes = whole.clone()
+            match round % 5 {
+                0 => { let i = wt_pick(mut t, 8, bytes.len() - 1)
+                    bytes[i] = bytes[i] ^ (1u8 << wt_pick(mut t, 0, 7).to_u8()) },
+                1 => bytes.truncate(wt_pick(mut t, 0, bytes.len() - 1)),
+                2 => { let i = wt_pick(mut t, 8, bytes.len() - 1)
+                    // A size or count of up to four billion.
+                    for k in i..std.num.min(i + 4, bytes.len()) { bytes[k] = 0xff }
+                    if i + 4 < bytes.len() { bytes[i + 4] = 0x0f } },
+                3 => for _ in 0..4 { bytes[wt_pick(mut t, 8, bytes.len() - 1)] = wt_pick(mut t, 0, 255).to_u8() },
+                _ => { let from = wt_pick(mut t, 8, bytes.len() - 1)
+                    let to = wt_pick(mut t, 8, bytes.len() - 1)
+                    for k in 0..std.num.min(16u64, bytes.len() - std.num.max(from, to)) { bytes[to + k] = bytes[from + k] } },
+            }
+            match wt_survives(bytes, imports) {
+                "ran" | "not linked" => ran += 1,
+                "refused" => refused += 1,
+                other => assert other == "",
+            }
+        }
+    }
+    assert ran + refused == 16_500 && ran > 1_000 && refused > 5_000
+}

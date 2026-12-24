@@ -1,0 +1,110 @@
+namespace freemix_studio_main
+
+// The Browser page's session over the scripted in-memory transport. There is
+// no daemon, browser or window. `td_*` are the daemon's records.
+
+priv struct BwtRig { link: BrowserLink, page: BrowserMount = BrowserMount {}, now: u64 = 1_000 }
+
+priv fn bwt_status(id: str, state: freemix.protocol.BrowserPageState = .Live) -> freemix.protocol.BrowserPagesMessage {
+    let row = freemix.protocol.BrowserPageRow { input: input_wire(2), generation: 0, page: 4, state, load_failed: false, interactive: true, audio: true,
+        muted: false, zoom: 100, width: 640, height: 360, back: true, forward: false, away: false }
+    freemix.protocol.BrowserPagesMessage { request_id: id.clone(), server: td_server(), revision: 5, run: 77, pages: [row] }
+}
+
+priv fn bwt_pass(mut r: BwtRig) needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError } {
+    r.now += 50
+    browser_link_step(mut r.link, td_target()?, r.now)
+    if r.link.changed {
+        browser_mount_take(mut r.page, browser_link_frame(r.link))
+        r.link.changed = false
+        r.link.answers = []
+    }
+    freemix.ui.browser_desk_sync(mut r.page.state, r.page.data, r.now)
+}
+
+// Answers every read. What else was sent is returned.
+priv fn bwt_serve(mut r: BwtRig) -> Vec<freemix.protocol.ClientMessage> needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let out: Vec<freemix.protocol.ClientMessage> = []
+    for _ in 0..4 {
+        bwt_pass(mut r)?
+        for message in td_sent()? {
+            if message is .BrowserPagesRequest(ask) { td_inject(.BrowserPages(bwt_status(ask.request_id)))? }
+            else if !(message is .Handshake(_)) { out.push(message.clone()) }
+        }
+    }
+    bwt_pass(mut r)?
+    out
+}
+
+priv fn bwt_open(role: freemix.protocol.Role) -> BwtRig needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = BwtRig { link: new_browser_link("run1") }
+    r.link.scrub = false
+    browser_link_job(mut r.link, .Show { visible: true }, r.now)
+    bwt_pass(mut r)?
+    td_hello(role)?
+    let _ = bwt_serve(mut r)?
+    move r
+}
+
+priv fn bwt_press(mut r: BwtRig, act: freemix.ui.BrowserDeskAct) -> bool needs { freemix.client.ClientTransport } {
+    let epoch = r.page.data.epoch
+    let .Some(operation) = freemix.ui.browser_desk_press(mut r.page.state, r.page.data, act, r.now) else { return false }
+    browser_link_job(mut r.link, .Send { epoch, operation: move operation }, r.now)
+    true
+}
+
+test "browser control: Studio sends one order for the page on screen and keeps no typed text" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = bwt_open(.Operator)?
+        assert browser_mount_reported(r.page) && r.page.state.input == 2 && r.page.data.current
+        r.page.state.text = "hunter2"
+        assert bwt_press(mut r, .Type) && r.page.state.text.is_empty()
+        let sent = bwt_serve(mut r)?
+        assert sent.len() == 1
+        let .BrowserControlRequest(order) = sent[0] else { assert false; return }
+        assert order.control.run == 77 && order.control.generation == 0 && order.control.page == .Some(4) && order.control.order == .Text { text: "hunter2" }
+        assert !bwt_press(mut r, .Reload)
+        td_answer(.Accepted { id: order.request_id.clone(), revision: 5, scheduled_frame: .None })?
+        assert bwt_serve(mut r)?.is_empty() && r.page.state.note.en.starts_with("Sent")
+        assert bwt_press(mut r, .Back)
+        let back = bwt_serve(mut r)?
+        assert back.len() == 1 && back[0] is .BrowserControlRequest(b) && b.control.order == .Back && b.idempotency_key != order.idempotency_key
+        // The connection breaks: it is not sent again.
+        freemix.client.ClientTransport.reset()
+        bwt_pass(mut r)?
+        assert !r.page.data.online && r.page.state.note.en.contains("may have been done")
+        // An operator may not rewrite the project.
+        r.page.state.address = "https://b.example/"
+        assert !bwt_press(mut r, .Save)
+    }
+}
+
+test "browser control: Studio saves an address as a guarded project edit" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = bwt_open(.Admin)?
+        r.page.state.address = "https://b.example/"
+        assert !bwt_press(mut r, .Save) && bwt_press(mut r, .Save)
+        let sent = bwt_serve(mut r)?
+        assert sent.len() == 1
+        let .Command(command) = sent[0] else { assert false; return }
+        assert command.expected_revision == .Some(5) && command.payload == freemix.protocol.browser_address_change(input_wire(2), "https://b.example/")?
+        td_answer(.Rejected { id: command.id.clone(), code: "revision_conflict", message: "", fields: [], current_revision: 6, retryable: true, reason: .None })?
+        let _ = bwt_serve(mut r)?
+        assert r.page.state.note.en.contains("changed first")
+    }
+}
+
+test "browser control: Studio's page has a tag, title, help and reason for every control" {
+    let actions = guide_actions()
+    for row in BROWSER_DESK_IDS {
+        assert native_tag_page(row.1) == .Some(.Browser) && browser_desk_act(row.1).is_some() == (row.1 != BW_REFRESH)
+        let .Some(found) = guide_tagged(actions, row.1) else { assert false; return }
+        assert found.0.id == row.0
+        if row.1 != BW_REFRESH { mpt_known(row.0, guide_browser_reason(BrowserMount {}, row.1)) }
+    }
+    let es = freemix.ui.guide_locale(.Es)
+    for row in browser_desk_menu() { assert guide_menu_title(es, row.title, row.tag) != row.title }
+    assert t_options(["--project", "a.freemix", "--browser"].to_vec())?.page == .Browser
+}

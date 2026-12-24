@@ -90,6 +90,13 @@ pub fn KeyCurve.is_saved(c: KeyCurve, kind: KeyKind) -> bool {
     }
 }
 
+/// Whether a file of `kind` can hold this curve for this property. Color keys
+/// name their curve in both kinds of file, and may hold until the next key.
+pub fn KeyChannel.saves_curve(channel: KeyChannel, c: KeyCurve, kind: KeyKind) -> bool {
+    if channel.is_color() { return c == .Hold || c.is_saved(.Title) }
+    c.is_saved(kind)
+}
+
 priv const DESK_BACK: f64 = 1.25
 
 priv fn desk_expo_in(u: f64) -> f64 { (std.f64.pow(2.0, 10.0 * u - 10.0) - 0.000_976_562_5) * 1.000_977_5 }
@@ -235,6 +242,58 @@ priv fn desk_bends(a: KeyPoint, b: KeyPoint, slack: f64) -> Vec<(u32, i64)> {
     out
 }
 
+priv fn color_miss(a: Rgba, b: Rgba) -> i64 {
+    let most: i64 = 0
+    let pairs: [(u8, u8); 4] = [(a.r, b.r), (a.g, b.g), (a.b, b.b), (a.a, b.a)]
+    for pair in pairs {
+        let miss = std.i64.abs(pair.0.to_i64() - pair.1.to_i64())
+        if miss > most { most = miss }
+    }
+    most
+}
+
+// `desk_bends` for colors: where straight mixes must bend to stay within two
+// steps of every channel.
+priv fn color_bends(a: KeyPoint, b: KeyPoint) -> Vec<(u32, i64)> {
+    let out: Vec<(u32, i64)> = []
+    if b.time <= a.time + 1 { return out }
+    let span = (b.time - a.time).to_u64()
+    let steps = if span < DESK_SAMPLES { span } else { DESK_SAMPLES }
+    let first = key_color(a.value)
+    let last = key_color(b.value)
+    let times: Vec<u32> = []
+    let colors: Vec<Rgba> = []
+    let keep: Vec<bool> = []
+    for i in 0..=steps {
+        let offset = span * i / steps
+        times.push(a.time + offset.to_u32())
+        colors.push(mix_light(first, last, progress_eased(a.curve.at(offset.to_f64() / span.to_f64()))))
+        keep.push(false)
+    }
+    let work: Vec<(u64, u64)> = [(0u64, steps)].to_vec()
+    while work.try_pop() is .Some(part) {
+        let (from, to) = part
+        if to <= from + 1 { continue }
+        let across = (times[to] - times[from]).to_f64()
+        let worst: i64 = 2
+        let at: u64 = 0
+        for i in from + 1..to {
+            let line = mix_light(colors[from], colors[to], progress_eased((times[i] - times[from]).to_f64() / across))
+            let miss = color_miss(line, colors[i])
+            if miss > worst {
+                worst = miss
+                at = i
+            }
+        }
+        if at == 0 { continue }
+        keep[at] = true
+        work.push((from, at))
+        work.push((at, to))
+    }
+    for i in 1..steps { if keep[i] { out.push((times[i], colors[i].packed().to_i64())) } }
+    out
+}
+
 /// This track with only curves its file can hold. Others become short straight
 /// lines, within a pixel or the like of the curve.
 pub fn KeyTrack.plain(t: KeyTrack, kind: KeyKind) -> KeyTrack {
@@ -243,13 +302,14 @@ pub fn KeyTrack.plain(t: KeyTrack, kind: KeyKind) -> KeyTrack {
     for i in 0..count {
         let k = t.keys[i]
         // Nothing follows the last key, so its curve means nothing.
-        if k.curve.is_saved(kind) {
+        if t.channel.saves_curve(k.curve, kind) {
             out.push(k)
             continue
         }
         out.push(KeyPoint { time: k.time, value: k.value, curve: .Linear })
         if i + 1 == count { continue }
-        for bend in desk_bends(k, t.keys[i + 1], key_slack(t.channel)) {
+        let bends = if t.channel.is_color() { color_bends(k, t.keys[i + 1]) } else { desk_bends(k, t.keys[i + 1], key_slack(t.channel)) }
+        for bend in bends {
             out.push(KeyPoint { time: bend.0, value: t.channel.clamp(bend.1), curve: .Linear })
         }
     }

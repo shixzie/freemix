@@ -1,0 +1,260 @@
+namespace freemix.catalog
+
+// GNU gettext files, strictly. msgctxt is the message's ID and msgid its
+// English text. The reader takes what gettext tools write and refuses the
+// rest with the line it stands in. It does not evaluate Plural-Forms.
+
+pub const MAX_PO_BYTES: u64 = 4_194_304
+pub const MAX_PO_MESSAGES: u64 = 20_000
+priv const MAX_PO_NOTE_BYTES: u64 = 16_384
+pub const MAX_PLURAL_FORMS: u64 = 6
+
+@derive(Eq, Show)
+pub struct CatalogError {
+    /// 0 when it is about the whole file.
+    pub line: u64 = 0
+    pub detail: str
+}
+
+pub fn CatalogError.message(e: CatalogError) -> str { if e.line == 0 { e.detail.clone() } else { "line ${e.line}: ${e.detail}" } }
+
+@derive(Eq, Show)
+pub struct PoEntry {
+    pub id: str
+    pub en: str
+    pub plural: Option<str> = .None
+    /// One text, or one for each plural form. Empty means untranslated.
+    pub texts: Vec<str> = []
+    /// `#.` comments, written by the exporter.
+    pub notes: Vec<str> = []
+    /// `#:` source places.
+    pub places: Vec<str> = []
+    pub fuzzy: bool = false
+    pub line: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct PoFile {
+    /// Header fields in order, such as `Language`.
+    pub header: Vec<(str, str)> = []
+    pub entries: Vec<PoEntry> = []
+}
+
+pub fn PoFile.field(f: PoFile, name: str) -> str {
+    for row in f.header { if row.0 == name { return row.1.clone() } }
+    ""
+}
+
+// ---- Writing -------------------------------------------------------------
+
+priv fn po_quote(text: str) -> str {
+    let t = text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t")
+    "\"${t}\""
+}
+
+/// One line for each line of the text, as gettext tools break them.
+priv fn po_field(mut out: str, keyword: str, text: str) {
+    out.push(keyword)
+    let .Ok(first) = (try std.text.find(text, "\n")) else {
+        out.push(" ${po_quote(text)}\n")
+        return
+    }
+    if first + 1 == text.len() {
+        out.push(" ${po_quote(text)}\n")
+        return
+    }
+    out.push(" \"\"\n")
+    let from: u64 = 0
+    while from < text.len() {
+        let end = std.text.find_from(text, "\n", from) ?? text.len()
+        let to = if end < text.len() { end + 1 } else { end }
+        out.push("${po_quote(text[from..to])}\n")
+        from = to
+    }
+}
+
+pub fn write_po(file: PoFile) -> str {
+    let out = ""
+    let head = ""
+    for row in file.header { head.push("${row.0}: ${row.1}\n") }
+    out.push("msgid \"\"\n")
+    po_field(mut out, "msgstr", head)
+    for e in file.entries {
+        out.push("\n")
+        for note in e.notes { out.push("#. ${note}\n") }
+        for place in e.places { out.push("#: ${place}\n") }
+        if e.fuzzy { out.push("#, fuzzy\n") }
+        po_field(mut out, "msgctxt", e.id)
+        po_field(mut out, "msgid", e.en)
+        if e.plural is .Some(many) {
+            po_field(mut out, "msgid_plural", many)
+            for i in 0..e.texts.len() { po_field(mut out, "msgstr[${i}]", e.texts[i]) }
+        } else { po_field(mut out, "msgstr", if e.texts.is_empty() { "" } else { e.texts[0] }) }
+    }
+    out
+}
+
+// ---- Reading -------------------------------------------------------------
+
+/// The text between the quotes that open and close `raw`.
+priv fn po_unquote(raw: str, line: u64) -> str fails { CatalogError } {
+    if raw.len() < 2 || raw.byte(0) != '"' || raw.byte(raw.len() - 1) != '"' { fail CatalogError { line, detail: "expected a quoted text" } }
+    let out = ""
+    let end = raw.len() - 1
+    let from: u64 = 1
+    let at: u64 = 1
+    while at < end {
+        let b = raw.byte(at)
+        if b == '"' { fail CatalogError { line, detail: "a quote inside a text needs a backslash" } }
+        if b < 0x20 || b == 0x7F { fail CatalogError { line, detail: "control character in a text" } }
+        if b != '\\' {
+            at += 1
+            continue
+        }
+        out.push(raw[from..at].clone())
+        if at + 1 >= end { fail CatalogError { line, detail: "the text is not closed" } }
+        match raw.byte(at + 1) {
+            'n' => out.push("\n"), 't' => out.push("\t"), '"' => out.push("\""), '\\' => out.push("\\"),
+            _ => fail CatalogError { line, detail: "unknown escape; use \\n, \\t, \\\" or \\\\" },
+        }
+        at += 2
+        from = at
+    }
+    out.push(raw[from..end].clone())
+    out
+}
+
+priv enum PoStage { Start, Context, Source, Plural, Text }
+
+priv struct PoReader {
+    file: PoFile = PoFile {}
+    entry: PoEntry = PoEntry { id: "", en: "" }
+    stage: PoStage = PoStage.Start
+    context: bool = false
+    headed: bool = false
+    seen: std.Map<str, u64> = std.Map.new()
+}
+
+priv fn po_finish(mut r: PoReader, line: u64) fails { CatalogError } {
+    if r.stage is .Start {
+        r.entry = PoEntry { id: "", en: "" }
+        return
+    }
+    if !(r.stage is .Text) { fail CatalogError { line, detail: "the message has no msgstr" } }
+    let e = std.mem.replace(mut r.entry, PoEntry { id: "", en: "" })
+    let named = r.context
+    r.stage = .Start
+    r.context = false
+    if !named {
+        if !e.en.is_empty() { fail CatalogError { line: e.line, detail: "a message needs a msgctxt with its ID" } }
+        if r.headed || !r.file.entries.is_empty() { fail CatalogError { line: e.line, detail: "the header must come first and only once" } }
+        r.headed = true
+        for row in e.texts[0].split("\n") {
+            if row.is_empty() { continue }
+            let .Ok(cut) = (try std.text.find(row, ":")) else { fail CatalogError { line: e.line, detail: "malformed header line" } }
+            r.file.header.push((row[0..cut].clone(), row[cut + 1..row.len()].trim()))
+        }
+        return
+    }
+    if !r.headed { fail CatalogError { line: e.line, detail: "the file does not start with a header" } }
+    if e.id.is_empty() || e.en.is_empty() { fail CatalogError { line: e.line, detail: "msgctxt and msgid must not be empty" } }
+    if r.seen.get_cloned(e.id) is .Some(first) { fail CatalogError { line: e.line, detail: "duplicate ID ${e.id}, first on line ${first}" } }
+    if r.file.entries.len() >= MAX_PO_MESSAGES { fail CatalogError { line: e.line, detail: "more than ${MAX_PO_MESSAGES} messages" } }
+    let _ = r.seen.insert(e.id.clone(), e.line)
+    r.file.entries.push(move e)
+}
+
+priv fn po_append(mut r: PoReader, text: str, line: u64) fails { CatalogError } {
+    let size: u64 = 0
+    match r.stage {
+        .Start => fail CatalogError { line, detail: "a text without a keyword" },
+        .Context => {
+            r.entry.id.push(text)
+            size = r.entry.id.len()
+        },
+        .Source => {
+            r.entry.en.push(text)
+            size = r.entry.en.len()
+        },
+        .Plural => {
+            let many = r.entry.plural.clone() ?? ""
+            many.push(text)
+            size = many.len()
+            r.entry.plural = .Some(many)
+        },
+        .Text => {
+            let i = r.entry.texts.len() - 1
+            r.entry.texts[i].push(text)
+            size = r.entry.texts[i].len()
+        },
+    }
+    if size > MAX_CATALOG_TEXT_BYTES { fail CatalogError { line, detail: "a text is longer than ${MAX_CATALOG_TEXT_BYTES} bytes" } }
+}
+
+priv fn po_keyword(mut r: PoReader, word: str, line: u64) fails { CatalogError } {
+    // A finished message ends where the next one starts, blank line or not.
+    if (word == "msgctxt" || word == "msgid") && r.stage is .Text { po_finish(mut r, line)? }
+    let order = CatalogError { line, detail: "${word} is out of order" }
+    if word == "msgctxt" {
+        if !(r.stage is .Start) { fail order }
+        r.stage = .Context
+        r.context = true
+        r.entry.line = line
+    } else if word == "msgid" {
+        if !(r.stage is .Start | .Context) { fail order }
+        if r.stage is .Start { r.entry.line = line }
+        r.stage = .Source
+    } else if word == "msgid_plural" {
+        if !(r.stage is .Source) || !r.context { fail order }
+        r.stage = .Plural
+        r.entry.plural = .Some("")
+    } else if word == "msgstr" {
+        if !(r.stage is .Source) { fail order }
+        r.stage = .Text
+        r.entry.texts.push("")
+    } else if word.starts_with("msgstr[") {
+        let next = r.entry.texts.len()
+        if r.entry.plural.is_none() || word != "msgstr[${next}]" || next >= MAX_PLURAL_FORMS { fail order }
+        r.stage = .Text
+        r.entry.texts.push("")
+    } else { fail CatalogError { line, detail: "unknown keyword" } }
+}
+
+pub fn read_po(text: str) -> PoFile fails { CatalogError } {
+    if text.len() > MAX_PO_BYTES { fail CatalogError { detail: "the file is larger than ${MAX_PO_BYTES} bytes" } }
+    let r = PoReader {}
+    let line: u64 = 0
+    let from: u64 = 0
+    while from < text.len() {
+        let end = std.text.find_from(text, "\n", from) ?? text.len()
+        let row = text[from..end].trim()
+        from = end + 1
+        line += 1
+        if row.is_empty() {
+            if r.stage is .Text { po_finish(mut r, line)? }
+            continue
+        }
+        if row.byte(0) == '#' {
+            if r.stage is .Text { po_finish(mut r, line)? }
+            if !(r.stage is .Start) { fail CatalogError { line, detail: "a comment inside a message" } }
+            if row.len() > MAX_PO_NOTE_BYTES { fail CatalogError { line, detail: "the comment is too long" } }
+            // `#~` keeps old messages for translators, `#|` old sources.
+            if row.starts_with("#. ") { r.entry.notes.push(row[3..row.len()].clone()) }
+            else if row.starts_with("#: ") { r.entry.places.push(row[3..row.len()].clone()) }
+            else if row.starts_with("#,") && row.replace(" ", "").replace("#", "").split(",").contains("fuzzy") { r.entry.fuzzy = true }
+            continue
+        }
+        if row.byte(0) == '"' {
+            po_append(mut r, po_unquote(row, line)?, line)?
+            continue
+        }
+        let .Ok(cut) = (try std.text.find(row, " ")) else { fail CatalogError { line, detail: "expected a keyword and a quoted text" } }
+        po_keyword(mut r, row[0..cut].clone(), line)?
+        po_append(mut r, po_unquote(row[cut + 1..row.len()].trim(), line)?, line)?
+    }
+    po_finish(mut r, line)?
+    if !r.headed { fail CatalogError { detail: "the file has no header" } }
+    let kind = r.file.field("Content-Type").replace(" ", "")
+    if std.text.ascii_lower_str(kind) != "text/plain;charset=utf-8" { fail CatalogError { detail: "Content-Type must be text/plain; charset=UTF-8" } }
+    move r.file
+}

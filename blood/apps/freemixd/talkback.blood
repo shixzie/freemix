@@ -58,6 +58,8 @@ priv struct Talkback {
     desk: freemix.guest.GuestReturns = freemix.guest.GuestReturns.new()
     lines: freemix.live_audio.Returns = freemix.live_audio.Returns.new()
     paths: Vec<TalkPath> = []
+    /// Guest and generation of every page whose media link was open this tick.
+    linked: Vec<(u64, u64)> = []
     seat: Option<TalkSeat> = .None
     seats: u64 = 0
     /// This tick's talkers and length.

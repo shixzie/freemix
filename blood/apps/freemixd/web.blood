@@ -31,7 +31,7 @@ priv fn allowed_authority(authority: str, names: Vec<str>, port: u16) -> bool {
 
 /// The listener, and never a forwarded header, determines the scheme.
 /// Check before serving even the login form or handing off to the bearer API.
-priv layer WebBoundary(gateway: Gateway, port: u16): http.App needs { http.App } {
+priv layer WebBoundary(gateway: Gateway, port: u16): http.App needs { http.App, freemix.catalog.Catalogs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
         b.add(.Get, "/freemix-ca.crt", b.len().to_u32())?
@@ -53,7 +53,7 @@ priv layer WebBoundary(gateway: Gateway, port: u16): http.App needs { http.App }
                 http.Response.wrong_method("GET, HEAD")
             } else if path == "/" {
                 let query = std.bytes.to_str(req.query()) ?? ""
-                freemix.gateway.start_page(!gateway.ca.is_empty(), freemix.api.form_field(query, "lang") == .Some("es"))
+                freemix.gateway.localized_start_page(!gateway.ca.is_empty(), freemix.api.form_field(query, "lang") ?? "")
             } else if gateway.ca.is_empty() {
                 http.Response.status(404)
             } else {

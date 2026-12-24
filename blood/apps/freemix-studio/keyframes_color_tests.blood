@@ -1,0 +1,34 @@
+namespace freemix_studio_main
+
+priv fn kct_open(mut l: KeyframesLink, mut s: KeyframesState, keys: str) {
+    klt_connect(mut l, mut s, .Some(klt_server(1)))
+    link_open(mut l, .Scene, 7)
+    link_take(mut l, klt_message(1, 5, klt_tracks([klt_track("key_color", keys)].to_vec())))
+    let one = freemix.protocol.AnimationTarget { id: 1, name: "Camera", x: 0, y: 0, width: 960, height: 540, rotation: 0, tilt: 0, opacity: 255,
+        colors: .Some(freemix.protocol.AnimationColors { key: .Some("#00FF00FF") }) }
+    link_take(mut l, klt_message(1, 5, .Targets { offset: 0, total: 1, targets: [one].to_vec() }))
+    klt_pass(mut l, mut s)
+}
+
+test "color keys: the page types, shows and sends a color" {
+    let l = KeyframesLink {}
+    let s = new_keyframes_state(1)
+    kct_open(mut l, mut s, "0,#00FF00FF,20;30,#0000FFFF,0")
+    assert keyframes_ready(s) && s.channel == .KeyColor && keyframes_detail(s).contains("#00FF00FF")
+    assert kf_offered(s, .KeyColor) && !kf_offered(s, .Fill) && kf_offered(s, .X)
+    s.edit.select([freemix.animation.KeyMark { target: 1, channel: .KeyColor, time: 30 }])
+    for bad in ["12", "#12345", "blue"] {
+        keyframes_press(mut s, KeyframesForm { time: "30", value: bad.clone() }, KF_SET)
+        assert !s.edit.is_dirty() && s.edit.note.contains("hex")
+    }
+    keyframes_press(mut s, KeyframesForm { time: "30", value: "ff8800" }, KF_SET)
+    assert s.edit.is_dirty() && kf_segment(s) is .Some(part) && kf_text(.KeyColor, part.0.value) == "#FF8800FF"
+    keyframes_press(mut s, KeyframesForm {}, KF_SAVE)
+    let .Some(save) = s.edit.next_save() else { assert false; return }
+    let .Ok(sent) = link_submit(l, save) else { assert false; return }
+    assert sent.change.tracks == [klt_track("key_color", "0,#00FF00FF,20;30,#FF8800FF,0")].to_vec()
+    // The graph is the strip of colors: held green, then orange.
+    let strip = keyframes_graph_picture(s)
+    let at = ((KF_GRAPH_H * KF_DOTS / 3.0).to_u64() * strip.w + (kf_x(s, 10.0, KF_GRAPH_W) * KF_DOTS).to_u64()) * 4
+    assert strip.pixels[at] == 0 && strip.pixels[at + 1] == 255 && strip.pixels[at + 2] == 0
+}

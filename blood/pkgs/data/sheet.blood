@@ -14,6 +14,8 @@ pub enum ZipError {
     MissingLocalHeader { entry: str }
     CrcMismatch { entry: str }
     EntryTooLarge { entry: str, cap: u64 }
+    TooManyEntries { limit: u64 }
+    InflatesTooMuch { limit: u64 }
 }
 
 pub fn ZipError.message(e: ZipError) -> str {
@@ -28,6 +30,8 @@ pub fn ZipError.message(e: ZipError) -> str {
         .MissingLocalHeader { entry } => "zip entry `${entry}` has no readable local header"
         .CrcMismatch { entry } => "zip entry `${entry}` failed its CRC check"
         .EntryTooLarge { entry, cap } => "zip entry `${entry}` exceeds the ${cap}-byte limit"
+        .TooManyEntries { limit } => "the zip package has more than ${limit} entries"
+        .InflatesTooMuch { limit } => "the zip package inflates past ${limit} bytes or expands suspiciously"
     }
 }
 
@@ -36,6 +40,13 @@ pub const ZIP_METHOD_DEFLATED: u16 = 8
 pub const ZIP_LOCAL_SIGNATURE: u32 = 0x0403_4b50
 pub const ZIP_CENTRAL_SIGNATURE: u32 = 0x0201_4b50
 pub const ZIP_EOCD_SIGNATURE: u32 = 0x0605_4b50
+pub const MAX_ZIP_ENTRIES: u64 = 4_096
+/// Sum of the declared sizes. An entry that inflates past its own declared
+/// size is refused too, so this bounds what a package can expand to.
+pub const MAX_ZIP_INFLATED_BYTES: u64 = 67_108_864
+/// Sheet XML rarely shrinks more than fiftyfold. Small entries are exempt.
+pub const MAX_ZIP_RATIO: u64 = 250
+priv const ZIP_RATIO_FLOOR_BYTES: u64 = 1_048_576
 
 @derive(Copy, Eq, Show)
 pub struct ZipEntry {
@@ -110,6 +121,8 @@ pub fn open_zip(bytes: [u8]) -> ZipArchive fails { ZipError } {
     if !zip_has_bytes(bytes, cd_offset, cd_size) || cd_offset + cd_size > eocd_at {
         fail ZipError.MalformedDirectory
     }
+    if total_entries > MAX_ZIP_ENTRIES { fail ZipError.TooManyEntries { limit: MAX_ZIP_ENTRIES } }
+    let inflated: u64 = 0
     let entries: Vec<ZipNamedEntry> = []
     let cursor: u64 = cd_offset
     let i: u64 = 0u64
@@ -136,6 +149,10 @@ pub fn open_zip(bytes: [u8]) -> ZipArchive fails { ZipError } {
             _ => { fail ZipError.InvalidName }
         }
         if flags & 1u16 != 0u16 { fail ZipError.Encrypted { entry: name.clone() } }
+        inflated += uncomp
+        if inflated > MAX_ZIP_INFLATED_BYTES || (uncomp > ZIP_RATIO_FLOOR_BYTES && uncomp / MAX_ZIP_RATIO > comp) {
+            fail ZipError.InflatesTooMuch { limit: MAX_ZIP_INFLATED_BYTES }
+        }
         entries.push(ZipNamedEntry {
             name: name.clone()
             entry: ZipEntry {
@@ -197,7 +214,8 @@ pub fn ZipArchive.read_entry(a: ZipArchive, name: str, cap: u64) -> Option<Vec<u
         }
     } else if meta.method == ZIP_METHOD_DEFLATED {
         let input = a.bytes[data_at..data_end].clone()
-        let cap_limit = if cap == 0u64 { 1u64 } else { cap }
+        // The declared size is the limit: a package that lies about it is refused.
+        let cap_limit = if meta.uncompressed_size == 0u64 { 1u64 } else { meta.uncompressed_size }
         let inflated: Vec<u8> = try {
             std.compress.deflate.inflate_raw(input, cap_limit)?
         } catch {
@@ -207,6 +225,7 @@ pub fn ZipArchive.read_entry(a: ZipArchive, name: str, cap: u64) -> Option<Vec<u
     } else {
         fail ZipError.UnsupportedCompression { method: meta.method }
     }
+    if out.len() != meta.uncompressed_size { fail ZipError.InflateFailed { entry: name.clone() } }
     if meta.crc32 != 0u32 {
         let actual = crc32(out.view_of())
         if actual != meta.crc32 { fail ZipError.CrcMismatch { entry: name.clone() } }
@@ -314,7 +333,6 @@ pub fn OdsError.message(e: OdsError) -> str {
 
 pub const MAX_XLSX_BYTES: u64 = 33_554_432
 pub const MAX_XLSX_PART_BYTES: u64 = 16_777_216
-pub const MAX_XLSX_INFLATED_BYTES: u64 = 67_108_864
 pub const MAX_XLSX_ROWS: u64 = 50_000
 pub const MAX_XLSX_COLUMNS: u64 = 256
 pub const MAX_XLSX_SHARED_STRINGS: u64 = 200_000
@@ -339,12 +357,20 @@ priv fn xml_part_limits() -> ParseLimits {
     }
 }
 
+@derive(Eq, Show)
+priv enum SheetPick { At(u64), Named(str) }
+
+/// The sheet at `index`, counted from 0 in the order the workbook lists them.
+pub fn parse_xlsx_at(bytes: [u8], index: u64) -> DataTable fails { XlsxError } { parse_xlsx_workbook(bytes, .At(index))? }
+
+pub fn parse_ods_at(bytes: [u8], index: u64) -> DataTable fails { OdsError } { parse_ods_workbook(bytes, .At(index))? }
+
 pub fn parse_xlsx(bytes: [u8]) -> DataTable fails { XlsxError } {
-    parse_xlsx_workbook(bytes, .None)?
+    parse_xlsx_workbook(bytes, .At(0))?
 }
 
 pub fn parse_xlsx_sheet(bytes: [u8], sheet_name: str) -> DataTable fails { XlsxError } {
-    parse_xlsx_workbook(bytes, .Some(sheet_name.clone()))?
+    parse_xlsx_workbook(bytes, .Named(sheet_name.clone()))?
 }
 
 priv fn xlsx_read_part(package: ZipArchive, name: str, limit: u64, required: bool) -> Option<Vec<u8>> fails { XlsxError } {
@@ -428,6 +454,8 @@ priv fn column_from_letters(letters: str) -> Option<u64> {
         let upper: u8 = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
         if upper < 'A' || upper > 'Z' { return .None }
         value = value * 26u64 + (upper - 'A').to_u64() + 1u64
+        // XFD is the last column of any workbook.
+        if value > 16_384u64 { return .None }
         i += 1u64
     }
     if value == 0u64 { return .None }
@@ -452,46 +480,56 @@ priv fn parse_cell_ref(reference: str) -> Option<(u64, u64)> {
     .Some((col, row_1 - 1u64))
 }
 
-priv fn excel_serial_to_iso(text: str) -> Option<str> {
-    let trimmed = std.text.trim(text.clone())
-    if trimmed.len() == 0u64 { return .None }
-    let dec: Option<DataDecimal> = try { .Some(DataDecimal.parse(trimmed.clone())?) } catch { _ => .None }
-    let d = match dec {
-        .Some(v) => v
-        .None => return .None
+/// A date serial as ISO text. `base_1904` is the workbook's own epoch. Excel
+/// counts 29 February 1900, a day that never was, so earlier days are one off.
+/// A serial below 1 is a time of day without a date.
+priv fn excel_serial_to_iso(text: str, base_1904: bool) -> Option<str> {
+    let value: f64 = try { std.num.parse_f64(std.text.trim(text))? } catch { _ => return .None }
+    if !(value >= 0.0) || value >= 3_000_000.0 { return .None }
+    let serial = value.to_u64()
+    let secs = ((value - serial.to_f64()) * 86_400.0 + 0.5).to_u64()
+    if secs >= 86_400 {
+        serial += 1
+        secs = 0
     }
-    if DataDecimal.is_negative(d) { return .None }
-    let (integer, fraction) = decimal_parts(d)
-    let serial: u64 = try { std.num.parse_u64(integer.clone())? } catch { _ => return .None }
-    let epoch_days = days_from_civil(1899i64, 12u32, 30u32)
-    let days = epoch_days + serial.to_i64()
-    // Convert fraction of a day to seconds (floor).
-    let secs: u64 = 0u64
-    if fraction.len() > 0u64 {
-        let take = if fraction.len() > 9u64 { 9u64 } else { fraction.len() }
-        let num: u64 = 0u64
-        let i: u64 = 0u64
-        while i < take {
-            num = num * 10u64 + (std.text.byte(fraction, i) - '0').to_u64()
-            i += 1u64
-        }
-        let denom: u64 = 1u64
-        let k: u64 = 0u64
-        while k < take {
-            denom = denom * 10u64
-            k += 1u64
-        }
-        secs = num * 86_400u64 / denom
+    let time = "${pad_u64(secs / 3600, 2)}:${pad_u64(secs % 3600 / 60, 2)}:${pad_u64(secs % 60, 2)}"
+    if serial == 0 && !base_1904 { return .Some(time) }
+    let date: str = ""
+    if serial == 60 && !base_1904 { date = "1900-02-29" } else {
+        let epoch = if base_1904 { days_from_civil(1904i64, 1u32, 1u32) }
+            else if serial < 60 { days_from_civil(1899i64, 12u32, 31u32) }
+            else { days_from_civil(1899i64, 12u32, 30u32) }
+        let (year, month, day) = civil_from_days(epoch + serial.to_i64())
+        if year < 0i64 || year > 9999i64 { return .None }
+        date = "${pad_u64(year.to_u64(), 4)}-${pad_u64(month.to_u64(), 2)}-${pad_u64(day.to_u64(), 2)}"
     }
-    let (year, month, day) = civil_from_days(days)
-    if year < 0i64 || year > 9999i64 { return .None }
-    let hh = secs / 3600u64
-    let mm = (secs % 3600u64) / 60u64
-    let ss = secs % 60u64
-    if hh > 23u64 { return .None }
-    let date = "${pad_u64(year.to_u64(), 4u64)}-${pad_u64(month.to_u64(), 2u64)}-${pad_u64(day.to_u64(), 2u64)}"
-    if secs == 0u64 { return .Some(date) }
-    .Some("${date}T${pad_u64(hh, 2u64)}:${pad_u64(mm, 2u64)}:${pad_u64(ss, 2u64)}")
+    if secs == 0 { return .Some(date) }
+    .Some("${date}T${time}")
+}
+
+/// Whether a number format shows a date or time. Quoted text, escaped
+/// characters, colours and conditions do not count; `[h]`, `[m]` and `[s]` do.
+priv fn format_is_date(code: str) -> bool {
+    let lower = std.text.ascii_lower_str(code)
+    if lower == "general" { return false }
+    let i: u64 = 0
+    while i < lower.len() {
+        let b = lower.byte(i)
+        // Only the first section formats ordinary values.
+        if b == ';' { return false }
+        if b == '"' {
+            i += 1
+            while i < lower.len() && lower.byte(i) != '"' { i += 1 }
+        } else if b == '\\' || b == '_' || b == '*' { i += 1 }
+        else if b == '[' {
+            let start = i + 1
+            while i < lower.len() && lower.byte(i) != ']' { i += 1 }
+            let inner = lower[start..i].clone()
+            if inner == "h" || inner == "hh" || inner == "m" || inner == "mm" || inner == "s" || inner == "ss" { return true }
+        } else if b == 'y' || b == 'm' || b == 'd' || b == 'h' || b == 's' { return true }
+        i += 1
+    }
+    false
 }
 
 priv fn workbook_sheets(workbook: XmlNode) -> Vec<(str, str)> {
@@ -529,10 +567,23 @@ priv fn workbook_rels(rels: XmlNode) -> Vec<(str, str)> {
     out
 }
 
+/// The text of a string item: its own `t` and those of its runs, but not the
+/// phonetic guide in `rPh`.
+priv fn rich_text(item: XmlNode) -> str {
+    let out: str = ""
+    for part in item.children {
+        if part.name == "t" { out.push(XmlNode.text_content(part)) }
+        else if part.name == "r" {
+            for run in part.children { if run.name == "t" { out.push(XmlNode.text_content(run)) } }
+        }
+    }
+    out
+}
+
 priv fn parse_shared_strings(root: XmlNode) -> Vec<str> fails { XlsxError } {
     let out: Vec<str> = []
     for si in XmlNode.find_all(root, "si".clone()) {
-        out.push(XmlNode.text_content(si))
+        out.push(rich_text(si))
         if out.len() > MAX_XLSX_SHARED_STRINGS {
             fail XlsxError.TooManySharedStrings { maximum: MAX_XLSX_SHARED_STRINGS }
         }
@@ -552,15 +603,7 @@ priv fn parse_date_styles(root: Option<XmlNode>) -> Vec<bool> {
             .None => 0u64
         }
         let code = find_attr(node.clone(), "formatCode".clone()) ?? "".clone()
-        let lower = std.text.ascii_lower_str(code)
-        let has_date = false
-        let i: u64 = 0u64
-        while i < lower.len() {
-            let b = std.text.byte(lower, i)
-            if b == 'y' || b == 'm' || b == 'd' || b == 'h' || b == 's' { has_date = true }
-            i += 1u64
-        }
-        custom.insert(id, has_date)
+        custom.insert(id, format_is_date(code))
     }
     let out: Vec<bool> = []
     let cell_xfs = match XmlNode.find_descendant(styles, "cellXfs".clone()) {
@@ -592,7 +635,7 @@ priv fn style_is_date(dates: Vec<bool>, style_index: u64) -> bool {
     if style_index < dates.len() { dates[style_index] } else { false }
 }
 
-priv fn worksheet_rows(worksheet: XmlNode, shared: Vec<str>, dates: Vec<bool>) -> Vec<Vec<str>> fails { XlsxError } {
+priv fn worksheet_rows(worksheet: XmlNode, shared: Vec<str>, dates: Vec<bool>, base_1904: bool) -> Vec<Vec<str>> fails { XlsxError } {
     let rows: Vec<Vec<str>> = []
     let sheet_data = match XmlNode.find_descendant(worksheet, "sheetData".clone()) {
         .Some(node) => node
@@ -602,7 +645,11 @@ priv fn worksheet_rows(worksheet: XmlNode, shared: Vec<str>, dates: Vec<bool>) -
     for row in sheet_data.children {
         if row.name != "row" { continue }
         let row_index = match find_attr(row.clone(), "r".clone()) {
-            .Some(v) => try { std.num.parse_u64(v)? - 1u64 } catch { _ => next_row }
+            .Some(v) => {
+                let named: u64 = try { std.num.parse_u64(v)? } catch { _ => 0u64 }
+                if named == 0u64 { fail XlsxError.InvalidCellReference(v.clone()) }
+                named - 1u64
+            }
             .None => next_row
         }
         let cells: Vec<str> = []
@@ -626,7 +673,7 @@ priv fn worksheet_rows(worksheet: XmlNode, shared: Vec<str>, dates: Vec<bool>) -
             let value_node = XmlNode.child(cell.clone(), "v".clone())
             let text: str = if cell_type == "inlineStr" {
                 match XmlNode.child(cell.clone(), "is".clone()) {
-                    .Some(node) => XmlNode.text_content(node)
+                    .Some(node) => rich_text(node)
                     .None => "".clone()
                 }
             } else if cell_type == "s" {
@@ -652,8 +699,8 @@ priv fn worksheet_rows(worksheet: XmlNode, shared: Vec<str>, dates: Vec<bool>) -
                 } else if cell_type == "str" || cell_type == "e" {
                     raw
                 } else if cell_type == "" || cell_type == "n" {
-                    if style_is_date(dates.clone(), style_index) && raw.len() > 0u64 && raw != "0" {
-                        match excel_serial_to_iso(raw.clone()) {
+                    if style_is_date(dates, style_index) && raw.len() > 0u64 {
+                        match excel_serial_to_iso(raw, base_1904) {
                             .Some(iso) => iso
                             .None => raw
                         }
@@ -667,17 +714,18 @@ priv fn worksheet_rows(worksheet: XmlNode, shared: Vec<str>, dates: Vec<bool>) -
             if text.len() > MAX_XLSX_CELL_BYTES {
                 fail XlsxError.CellTooLong { row: row_index, column: col_index }
             }
-            while cells.len() <= col_index { cells.push("".clone()) }
-            cells[col_index] = text
             next_col = col_index + 1u64
+            // Styled but empty cells reach far past the data; only text counts.
+            if text.is_empty() { continue }
+            if col_index >= MAX_XLSX_COLUMNS { fail XlsxError.TooManyColumns { maximum: MAX_XLSX_COLUMNS } }
+            while cells.len() <= col_index { cells.push("") }
+            cells[col_index] = text
         }
-        while rows.len() <= row_index + 1u64 { rows.push([]) }
-        rows[row_index] = cells
         next_row = row_index + 1u64
-        if rows.len() > MAX_XLSX_ROWS + 64u64 {
-            // Keep the row array bounded even for sparse row references.
-            fail XlsxError.TooManyRows { maximum: MAX_XLSX_ROWS }
-        }
+        if cells.is_empty() { continue }
+        if row_index >= MAX_XLSX_ROWS + 64u64 { fail XlsxError.TooManyRows { maximum: MAX_XLSX_ROWS } }
+        while rows.len() <= row_index { rows.push([]) }
+        rows[row_index] = cells
     }
     rows
 }
@@ -811,7 +859,7 @@ priv fn map_sheet_build_ods(e: SheetBuildError) -> OdsError {
     }
 }
 
-priv fn parse_xlsx_workbook(bytes: [u8], selected: Option<str>) -> DataTable fails { XlsxError } {
+priv fn parse_xlsx_workbook(bytes: [u8], selected: SheetPick) -> DataTable fails { XlsxError } {
     if bytes.len() > MAX_XLSX_BYTES {
         fail XlsxError.PackageTooLarge { actual: bytes.len(), maximum: MAX_XLSX_BYTES }
     }
@@ -825,10 +873,15 @@ priv fn parse_xlsx_workbook(bytes: [u8], selected: Option<str>) -> DataTable fai
         .Some(data) => xlsx_parse_xml("xl/workbook.xml".clone(), data)?
         .None => fail XlsxError.MissingPart("xl/workbook.xml".clone())
     }
+    let base_1904 = false
+    if XmlNode.child(workbook, "workbookPr") is .Some(properties) {
+        let flag = find_attr(properties, "date1904") ?? ""
+        base_1904 = flag == "1" || flag == "true"
+    }
     let sheets = workbook_sheets(workbook)
     if sheets.len() == 0u64 { fail XlsxError.NoSheets }
-    let chosen = match selected.clone() {
-        .Some(name) => {
+    let chosen = match selected {
+        .Named(name) => {
             let found: Option<(str, str)> = .None
             for item in sheets {
                 let sheet_name = match item.clone() { (n, _) => n }
@@ -839,9 +892,9 @@ priv fn parse_xlsx_workbook(bytes: [u8], selected: Option<str>) -> DataTable fai
                 .None => { fail XlsxError.UnknownSheet(name.clone()) }
             }
         }
-        .None => match sheets.get_cloned(0) {
+        .At(index) => match sheets.get_cloned(index) {
             .Some(pair) => pair
-            .None => fail XlsxError.NoSheets
+            .None => fail XlsxError.UnknownSheet("number ${index + 1}")
         }
     }
     let chosen_name = match chosen.clone() { (name, _) => name }
@@ -891,7 +944,7 @@ priv fn parse_xlsx_workbook(bytes: [u8], selected: Option<str>) -> DataTable fai
         }
         .None => []
     }
-    let rows = worksheet_rows(worksheet, shared, dates)?
+    let rows = worksheet_rows(worksheet, shared, dates, base_1904)?
     try {
         build_sheet_table(rows, MAX_XLSX_ROWS, MAX_XLSX_COLUMNS, MAX_XLSX_CELL_BYTES, MAX_XLSX_CELL_BYTES)?
     } catch {
@@ -902,18 +955,19 @@ priv fn parse_xlsx_workbook(bytes: [u8], selected: Option<str>) -> DataTable fai
 // ---------------------------------------------------------------- ODS
 
 pub fn parse_ods(bytes: [u8]) -> DataTable fails { OdsError } {
-    parse_ods_workbook(bytes, .None)?
+    parse_ods_workbook(bytes, .At(0))?
 }
 
 pub fn parse_ods_sheet(bytes: [u8], sheet_name: str) -> DataTable fails { OdsError } {
-    parse_ods_workbook(bytes, .Some(sheet_name.clone()))?
+    parse_ods_workbook(bytes, .Named(sheet_name.clone()))?
 }
 
 priv fn ods_cell_text(cell: XmlNode, row_index: u64, col_index: u64) -> str fails { OdsError } {
     let cell_type = find_attr(cell.clone(), "office:value-type".clone()) ?? "".clone()
     let text: str = ""
     if cell_type == "string" {
-        let paragraphs = XmlNode.find_all(cell.clone(), "text:p".clone())
+        // Direct children only: a comment on the cell has paragraphs too.
+        let paragraphs = XmlNode.children_named(cell, "text:p")
         if paragraphs.len() > 0u64 {
             let joined: str = ""
             let i: u64 = 0u64
@@ -969,7 +1023,7 @@ priv fn collect_ods_rows(node: XmlNode, mut out: Vec<XmlNode>) {
     }
 }
 
-priv fn parse_ods_workbook(bytes: [u8], selected: Option<str>) -> DataTable fails { OdsError } {
+priv fn parse_ods_workbook(bytes: [u8], selected: SheetPick) -> DataTable fails { OdsError } {
     if bytes.len() > MAX_ODS_BYTES {
         fail OdsError.PackageTooLarge { actual: bytes.len(), maximum: MAX_ODS_BYTES }
     }
@@ -1014,8 +1068,8 @@ priv fn parse_ods_workbook(bytes: [u8], selected: Option<str>) -> DataTable fail
     for child in spreadsheet.children {
         if child.name == "table:table" { tables.push(child.clone()) }
     }
-    let table = match selected.clone() {
-        .Some(name) => {
+    let table = match selected {
+        .Named(name) => {
             let found: Option<XmlNode> = .None
             for candidate in tables {
                 match find_attr(candidate.clone(), "table:name".clone()) {
@@ -1030,9 +1084,9 @@ priv fn parse_ods_workbook(bytes: [u8], selected: Option<str>) -> DataTable fail
                 .None => { fail OdsError.UnknownSheet(name.clone()) }
             }
         }
-        .None => match tables.get_cloned(0) {
+        .At(index) => match tables.get_cloned(index) {
             .Some(node) => node
-            .None => { fail OdsError.NoSheets }
+            .None => { if tables.is_empty() { fail OdsError.NoSheets } else { fail OdsError.UnknownSheet("number ${index + 1}") } }
         }
     }
     match find_attr(table.clone(), "table:name".clone()) {
@@ -1061,35 +1115,23 @@ priv fn parse_ods_workbook(bytes: [u8], selected: Option<str>) -> DataTable fail
             } else {
                 ods_cell_text(cell.clone(), row_index, col_index)?
             }
-            let r: u64 = 0u64
-            while r < repeat {
-                if cells.len() >= MAX_ODS_COLUMNS {
+            // Sheets end in one blank cell repeated to the last column.
+            if !is_blank(value) {
+                if repeat > MAX_ODS_COLUMNS || col_index > MAX_ODS_COLUMNS - repeat {
                     fail OdsError.TooManyColumns { maximum: MAX_ODS_COLUMNS }
                 }
-                cells.push(value.clone())
-                r += 1u64
+                while cells.len() < col_index { cells.push("") }
+                for _ in 0..repeat { cells.push(value.clone()) }
             }
-            col_index += repeat
+            col_index = col_index.saturating_add(repeat)
         }
-        let any = false
-        for cell in cells {
-            if !is_blank(cell.clone()) { any = true }
-        }
-        if any {
-            if rows.len() + row_repeat > MAX_ODS_ROWS {
+        if !cells.is_empty() {
+            if row_repeat > MAX_ODS_ROWS || rows.len() > MAX_ODS_ROWS - row_repeat {
                 fail OdsError.TooManyRows { maximum: MAX_ODS_ROWS }
             }
-            let rep: u64 = 0u64
-            let count = if row_repeat > MAX_ODS_ROWS + 64u64 { MAX_ODS_ROWS + 65u64 } else { row_repeat }
-            while rep < count {
-                rows.push(cells.clone())
-                rep += 1u64
-            }
+            for _ in 0..row_repeat { rows.push(cells.clone()) }
         }
-        row_index += row_repeat
-        if row_index > MAX_ODS_ROWS + 64u64 {
-            fail OdsError.TooManyRows { maximum: MAX_ODS_ROWS }
-        }
+        row_index = row_index.saturating_add(row_repeat)
     }
     try {
         build_sheet_table(rows, MAX_ODS_ROWS, MAX_ODS_COLUMNS, MAX_ODS_CELL_BYTES, MAX_ODS_CELL_BYTES)?

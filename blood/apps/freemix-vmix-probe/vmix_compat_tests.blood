@@ -1,0 +1,198 @@
+namespace freemix_vmix_probe
+
+// Every function that the table maps, carried out on the demo show. The desks
+// that `Gear` stands in for are proven only as far as the order they get.
+
+priv bundle VpRig = { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, NotedGear,
+    freemix.ingress.Editors.Unavailable, freemix.server.ProductionHost.Unavailable }
+
+/// What a function may change, as one text.
+priv fn vp_look(caller: freemix.ingress.CallerContext, presets: freemix.api.VmixPresets) -> str needs { freemix.api.VmixHost, Gear }
+    fails { freemix.ingress.AuthorityError } {
+    let snapshot = freemix.ingress.Authority.snapshot()?
+    let desks = freemix.api.VmixDesks {}
+    let state = freemix.api.vmix_state(caller, snapshot, mut desks, freemix.api.VmixLive {}, presets, true)
+    "${snapshot.revision}|${Gear.orders()}|${presets}|${state.xml()}"
+}
+
+/// Lists, layers, grades and marks belong to the graphics role, the rest to an
+/// operator. `None` when one of them could do it.
+priv fn vp_call(query: str, id: str, mut presets: freemix.api.VmixPresets) -> Option<str> needs { freemix.api.VmixHost } {
+    let .Some(first) = vp_as(vp_caller(3, .Operator), query, id, mut presets) else { return .None }
+    let .Some(second) = vp_as(vp_caller(2, .Graphics), query, "${id}-g", mut presets) else { return .None }
+    .Some("${first} | ${second}")
+}
+
+/// Calls `query` as a listener would.
+priv fn vp_as(caller: freemix.ingress.CallerContext, query: str, id: str, mut presets: freemix.api.VmixPresets) -> Option<str>
+    needs { freemix.api.VmixHost } {
+    let translated = freemix.api.parse_http_query(query) catch { why => return .Some("${why}") }
+    let call = match translated {
+        .Call(call) => call,
+        .Unsupported(report) => return .Some(report.reason.clone()),
+    }
+    let snapshot = freemix.ingress.Authority.snapshot() catch { _ => return .Some("no authority") }
+    let desks = freemix.api.VmixDesks {}
+    let state = freemix.api.vmix_state(caller, snapshot, mut desks, freemix.api.VmixLive {}, presets, true)
+    match (try freemix.api.vmix_execute(caller, snapshot, state, call, id, 1_000, mut presets)) {
+        .Ok(_) => .None,
+        .Err(why) => .Some(why.message()),
+    }
+}
+
+/// The function that brings about the opposite, to start from.
+priv fn vp_opposite(op: freemix.api.VmixOp) -> Option<freemix.api.VmixOp> {
+    match op {
+        .Loop(.Off) => .Some(.Loop(.On)), .InputAudio(.On) => .Some(.InputAudio(.Off)), .InputAudioAuto(.Off) => .Some(.InputAudioAuto(.On)),
+        .InputBus(.Off) => .Some(.InputBus(.On)), .Solo(.Off) | .SoloAllOff => .Some(.Solo(.On)),
+        .BusAudio(bus, .On) => .Some(.BusAudio(bus, .Off)), .Record(.Off) => .Some(.Record(.On)), .Stream(.Off) => .Some(.Stream(.On)),
+        .MultiCorder(.Off) => .Some(.MultiCorder(.On)), .LayerShow(.On) => .Some(.LayerShow(.Off)),
+        .List(.AutoNext(.Off)) => .Some(.List(.AutoNext(.On))), .List(.AutoFirst(.Off)) => .Some(.List(.AutoFirst(.On))),
+        .Overlay(n, .Out) | .Overlay(n, .Off) => .Some(.Overlay(n, .In)), .Overlay(n, .Last) => .Some(.Overlay(n, .Out)),
+        .OverlayAllOff => .Some(.Overlay(2, .In)), .PlayList(.Stop) | .PlayList(.Next) => .Some(.PlayList(.Start)),
+        .PlayList(.Previous) => .Some(.PlayList(.Next)), .Countdown(.Stop) | .Countdown(.Suspend) => .Some(.Countdown(.Start)),
+        .Script(.Stop) | .Script(.StopAll) => .Some(.Script(.Start)), .GradeReset => .Some(.Grade(.Saturation)),
+        .Mark(.Reset) | .Mark(.ResetIn) => .Some(.Mark(.In)), .Mark(.ResetOut) => .Some(.Mark(.Out)), .Mark(_) => .Some(.Position),
+        .Page(.Previous) => .Some(.Page(.Next)), .Undo => .Some(.RenameInput), .Pause => .Some(.Play), .Restart => .Some(.Position),
+        .Replay(.Live(.On)) => .Some(.Replay(.Live(.Off))),
+        _ => .None,
+    }
+}
+
+/// Parameters that make sense for the demo show.
+priv fn vp_sample(op: freemix.api.VmixOp) -> str {
+    match op {
+        .Play | .Pause | .PlayPause | .Restart | .Loop(_) | .Mark(_) | .QuickPlay => "Input=3",
+        .Position => "Input=3&Value=2000",
+        .Rate => "Input=3&Value=0.5",
+        .ActiveInput | .CutDirect | .PreviewInput => "Input=5",
+        .TransitionEffect(_) => "Value=Slide", .TransitionDuration(_) => "Value=777",
+        .Overlay(_, .Toggle) | .Overlay(_, .In) => "Input=5",
+        .Page(.Select) => "Input=4&Value=2", .Page(_) => "Input=4",
+        .List(.Add) => "Input=4&Value=asset://media/four.mp4", .List(.Remove) => "Input=4&Value=2", .List(_) => "Input=4",
+        .InputAudio(_) | .InputAudioAuto(_) | .Solo(_) => "Input=1",
+        .InputBus(_) => "Input=1&Value=A", .Volume | .BusVolume(_) | .SendVolume(.Some(_)) => "Input=1&Value=50",
+        .SendVolume(.None) => "Input=1&Value=A,50", .Balance => "Input=1&Value=0.5", .BusAudio(.None, _) => "Value=B",
+        .OutputSource(_) => "Value=Preview",
+        .TitleText => "Input=6&SelectedName=Name.Text&Value=Bo", .TitleColor => "Input=6&SelectedName=Bar&Value=%2300FF00",
+        .TitleImage => "Input=6&SelectedName=Logo.Source&Value=asset://images/other.png",
+        .Countdown(.SetLength) => "Input=6&SelectedName=Timer.Text&Value=00:05:00",
+        .Countdown(.Change) => "Input=6&SelectedName=Timer.Text&Value=00:01:00",
+        .Countdown(.Adjust) => "Input=6&SelectedName=Timer.Text&Value=10", .Countdown(_) => "Input=6&SelectedName=Timer.Text",
+        .AddInput => "Value=Colour|%23112233", .RemoveInput => "Input=5", .MoveInput => "Input=5&Value=1", .RenameInput => "Input=5&Value=Guest",
+        .LayerSource => "Input=7&Value=1,3", .LayerMove => "Input=7&Value=1,2", .LayerShow(_) => "Input=7&Value=1",
+        .LayerPlace(_, .Rectangle) => "Input=7&Value=1,2,300,200", .LayerPlace(_, .X) | .LayerPlace(_, .Y) | .LayerPlace(_, .Width)
+            | .LayerPlace(_, .Height) => "Input=7&Value=10",
+        .LayerPlace(_, _) => "Input=7&Value=0.5",
+        .Grade(_) => "Input=2&Value=0.5", .GradeReset => "Input=2",
+        .Script(.StopAll) => "", .Script(_) => "Value=Startup",
+        .DataRow(.Select) => "Value=scores,Sheet1,3", .DataRow(_) => "Value=scores,Sheet1",
+        .Browser(.Navigate) => "Input=8&Value=https://example.test/", .Browser(_) => "Input=8",
+        .PtzRecall => "Input=1&Value=2", .PtzDrive(_, _, _, _) | .PtzFocus(_) | .PtzStop => "Input=1",
+        .Replay(.CaptureLast) => "Value=10", .Replay(.PlayEvent) => "Value=1", .Replay(.Speed) => "Value=0.5", .Replay(.Step) => "Value=5",
+        .Replay(.NameLast) => "Value=Goal",
+        .KeyPress => "Value=F5", .DynamicInput(_) => "Value=3", .DynamicValue(_) => "Value=abc",
+        _ => "",
+    }
+}
+
+priv fn vp_query(op: freemix.api.VmixOp) -> Option<str> {
+    for row in freemix.api.VMIX_FUNCTIONS { if row.support == .Mapped(op) { return .Some("Function=${row.name}&${vp_sample(op)}") } }
+    .None
+}
+
+/// Runs what leads to `op`, then the function itself.
+priv fn vp_steps(name: str, op: freemix.api.VmixOp) -> Option<str> needs { freemix.api.VmixHost, Gear }
+    fails { freemix.api.ApiError, freemix.ingress.AuthorityError } {
+    vp_prepare()?
+    let presets = freemix.api.VmixPresets.new()
+    let before: Vec<str> = []
+    let first = vp_opposite(op)
+    while first is .Some(earlier) {
+        let .Some(query) = vp_query(earlier) else { return .Some("nothing leads to it") }
+        before.push(query)
+        first = vp_opposite(earlier)
+    }
+    // The furthest one first.
+    for i in 0..before.len() {
+        let query = before[before.len() - 1 - i]
+        if vp_call(query, "before-${i}", mut presets) is .Some(why) { return .Some("${query}: ${why}") }
+    }
+    let look = vp_look(vp_caller(3, .Operator), presets)?
+    if vp_call("Function=${name}&${vp_sample(op)}", "call", mut presets) is .Some(why) { return .Some(why) }
+    if vp_look(vp_caller(3, .Operator), presets)? == look { .Some("nothing changed") } else { .None }
+}
+
+/// Runs one function on a fresh show and says what went wrong, if anything.
+priv fn vp_problem(name: str, op: freemix.api.VmixOp) -> Option<str>
+    needs { freemix.api.VmixHost, Gear, Desk, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let core = vp_core() catch { _ => return .Some("the show does not load") }
+    provide { NotedGear, freemix.ingress.Editors.Unavailable, freemix.server.ProductionHost.Unavailable } {
+      provide { ProbeShow(core), GearReplay, GearIso, GearPtz } { provide { ProbeEditors, ProbeProduction } {
+        let done: Option<Option<str>> = try vp_steps(name, op)
+        match done { .Some(result) => result, .None => .Some("the authority failed") }
+    } } }
+}
+
+/// The mapped functions of `categories` that did nothing or were refused, and
+/// how many were tried.
+priv fn vp_failures(categories: [freemix.api.VmixCategory]) -> (u64, Vec<str>)
+    needs { freemix.api.VmixHost, Gear, Desk, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let failures: Vec<str> = []
+    let tried: u64 = 0
+    for row in freemix.api.VMIX_FUNCTIONS {
+        if !(categories.any { wanted => wanted == row.category }) { continue }
+        let .Mapped(op) = row.support else { continue }
+        tried += 1
+        if vp_problem(row.name, op) is .Some(why) { failures.push("${row.name}: ${why}\n") }
+    }
+    (tried, failures)
+}
+
+test "vmix compat: every mapped switching and overlay function changes the show or gives its desk an order" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } {
+        let (tried, failures) = vp_failures([.Transition, .Overlay])
+        provide { std.os.Libc } { for line in failures { std.os.print(line)? } }
+        assert failures.len() == 0 && tried == 82
+    } }
+}
+
+test "vmix compat: every mapped audio function changes the show or gives its desk an order" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } {
+        let (tried, failures) = vp_failures([.Audio])
+        provide { std.os.Libc } { for line in failures { std.os.print(line)? } }
+        assert failures.len() == 0 && tried == 43
+    } }
+}
+
+test "vmix compat: every mapped output function changes the show or gives its desk an order" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } {
+        let (tried, failures) = vp_failures([.Output])
+        provide { std.os.Libc } { for line in failures { std.os.print(line)? } }
+        assert failures.len() == 0 && tried == 12
+    } }
+}
+
+test "vmix compat: every mapped replay and PTZ function changes the show or gives its desk an order" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } {
+        let (tried, failures) = vp_failures([.Replay, .Ptz])
+        provide { std.os.Libc } { for line in failures { std.os.print(line)? } }
+        assert failures.len() == 0 && tried == 61
+    } }
+}
+
+test "vmix compat: every mapped input, title and list function changes the show or gives its desk an order" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearReplay, GearIso, GearPtz } {
+        let (tried, failures) = vp_failures([.General, .Title, .Input, .PlayList, .Scripting, .DataSources, .Browser, .Preset, .Ndi, .Omt])
+        provide { std.os.Libc } { for line in failures { std.os.print(line)? } }
+        assert failures.len() == 0 && tried == 169
+    } }
+}
+
+test "vmix compat: the demo project is valid and its show loads" {
+    let project = vp_project()?
+    assert "${freemix.model.validate_project(project).errors}" == "[]"
+    let _ = freemix.engine.from_project(project)?
+    let _ = vp_player()?
+    let _ = freemix.titles.TitleRuntime.load(vp_title(), freemix.titles.TitleId.new(1))?
+}

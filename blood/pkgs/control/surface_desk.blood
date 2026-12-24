@@ -1,0 +1,18 @@
+namespace freemix.control
+
+/// The desk checks again what the server did, since it is the authority.
+pub fn authorize_surface_desk(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.SurfaceDeskRequest)
+    -> Option<freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    let id = request.request_id
+    if authorize_diagnostic(core, caller, id, .Transition) is .Some(refusal) { return .Some(refusal) }
+    if !(caller.role is .Operator | .Admin) { return .Some(diagnostic_denied(core, id, "caller role is not authorized for this command")) }
+    if (try request.validate()).is_err() {
+        return .Some(simple_rejected(id, "invalid_command", "invalid control surface request", core.revision(), false, .Some(.InvalidCommand)))
+    }
+    .None
+}
+
+/// `retry`: the same request may succeed later or after reading again.
+pub fn surface_desk_refused(core: ControlCore, id: str, code: str, message: str, retry: bool) -> freemix.protocol.CommandResult {
+    simple_rejected(id, code, message, core.revision(), retry, .Some(if code == "unavailable" { .Unavailable } else { .InvalidCommand }))
+}

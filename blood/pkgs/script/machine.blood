@@ -11,6 +11,8 @@ priv enum Flow {
 
 priv struct Machine {
     limits: Limits,
+    /// What this run may call: the script's capabilities and the starter's.
+    allowed: CapabilitySet,
     variables: Vec<(str, ScriptValue)>,
     instructions: u32,
     actions: u32,
@@ -37,8 +39,10 @@ priv fn mismatch() -> ScriptFailure {
 /// Runs `program`: every statement in order until the end, a `stop`, a
 /// `wait` (the report then holds the suspension to `resume`), or the first
 /// failure. Actions the host accepted before a failure stay accepted.
-pub fn run(program: Program, limits: Limits) -> ScriptReport needs { ScriptHost } {
-    let machine = Machine.new(limits)
+/// `granted` is what whoever started the run may do. The run may make only
+/// the calls that the script's own capabilities cover as well.
+pub fn run(program: Program, limits: Limits, granted: CapabilitySet = CapabilitySet.full()) -> ScriptReport needs { ScriptHost } {
+    let machine = Machine.new(limits, program.capabilities().intersect(granted))
     let flow = machine.block(program.statements.view_of(), 0u64)
     finish_report(machine, flow)
 }
@@ -51,8 +55,9 @@ pub fn resume(
     program: Program,
     suspended: Suspended,
     limits: Limits,
+    granted: CapabilitySet = CapabilitySet.full(),
 ) -> ScriptReport needs { ScriptHost } {
-    let machine = Machine.new(limits)
+    let machine = Machine.new(limits, program.capabilities().intersect(granted))
     if !program.accepts(suspended, limits) {
         return finish_report(machine, Result.Err(mismatch()))
     }
@@ -178,9 +183,10 @@ pub fn Program.accepts(program: Program, suspended: Suspended, limits: Limits) -
         && suspended.wait_frames >= 1u32 && suspended.wait_frames <= limits.wait_frames
 }
 
-priv fn Machine.new(limits: Limits) -> Machine {
+priv fn Machine.new(limits: Limits, allowed: CapabilitySet) -> Machine {
     Machine {
         limits,
+        allowed: allowed.clone(),
         variables: [],
         instructions: 0u32,
         actions: 0u32,
@@ -228,6 +234,13 @@ priv fn finish_report(m: Machine, flow: Result<Flow, ScriptFailure>) -> ScriptRe
             },
         },
     }
+}
+
+/// Checked before the call's arguments are read, so a denied call does nothing.
+priv fn Machine.permit(m: Machine, call: Call, at: Span) -> Result<(), ScriptFailure> {
+    let needed = call.capability()
+    if m.allowed.contains(needed) { return Result.Ok(()) }
+    Result.Err(ScriptFailure.new(.Denied(needed), at, "this run may not use ${call.word()}, which needs ${needed.word()}"))
 }
 
 priv fn Machine.tick(mut m: Machine, at: Span) -> Result<(), ScriptFailure> {
@@ -443,8 +456,12 @@ priv fn Machine.statement(mut m: Machine, statement: Statement) -> Result<Flow, 
             return m.repeat_while(statement.at, condition, body.view_of())
         }
         .Stop => return Result.Ok(Flow.Stop),
-        .Wait { frames } => return m.wait(frames, statement.at),
+        .Wait { frames } => {
+            m.permit(.Pause, statement.at)?
+            return m.wait(frames, statement.at)
+        }
         .Action { verb, effect, arguments } => {
+            m.permit(.Act(verb), statement.at)?
             let values: Vec<(ScriptValue, Span)> = []
             for argument in arguments {
                 let evaluated = m.eval(argument)?
@@ -579,9 +596,11 @@ priv fn Machine.eval(mut m: Machine, expression: Expr) -> Result<ScriptValue, Sc
             Result.Err(runtime(at, "${name} is not defined"))
         }
         .Builtin(Builtin.Program) => {
+            m.permit(.Read(.Program), at)?
             Result.Ok(ScriptValue.Int(ScriptHost.program().to_u64().to_i64()))
         }
         .Builtin(Builtin.Preview) => {
+            m.permit(.Read(.Preview), at)?
             Result.Ok(ScriptValue.Int(ScriptHost.preview().to_u64().to_i64()))
         }
         .Unary(UnaryOp.Not, operand) => match m.eval(operand.view())? {

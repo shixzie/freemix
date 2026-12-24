@@ -1,0 +1,214 @@
+namespace freemix.titles
+
+// Pictures inside a drawing and pattern tiles. Both are read from pixels, so a
+// tile is drawn once at the size it is shown and then repeated.
+
+/// Pixels all pictures of one drawing may have together.
+const MAX_SVG_PICTURE_PIXELS: u64 = 4_194_304
+/// Pixels of one pattern tile.
+const MAX_PATTERN_PIXELS: u64 = 4_194_304
+
+/// Straight-alpha pixels placed in a part's units.
+struct VectorPicture {
+    width: u64
+    height: u64
+    rgba: Vec<u8>
+    /// From the part's units to pixels of the picture.
+    back: Affine
+    repeat: bool
+    /// Every pixel is a hard square when enlarged.
+    sharp: bool = false
+}
+
+struct VectorPattern {
+    /// The tile's own steps; its view is the tile.
+    art: VectorArt
+    /// From the part's units to the tile's, whose corner is zero.
+    back: Affine
+}
+
+fn VectorPicture.color_at(p: VectorPicture, u: f64, v: f64, span_u: f64, span_v: f64) -> Color {
+    let w = p.width.to_i64()
+    let h = p.height.to_i64()
+    if p.sharp && span_u <= 1.0 && span_v <= 1.0 {
+        let x = std.f64.clamp(std.f64.floor(u), -1.0e9, 1.0e9).to_i64()
+        let y = std.f64.clamp(std.f64.floor(v), -1.0e9, 1.0e9).to_i64()
+        return p.pixel(if p.repeat { wrapped(x, w) } else { std.num.clamp(x, 0, w - 1) }, if p.repeat { wrapped(y, h) } else { std.num.clamp(y, 0, h - 1) })
+    }
+    let area = SampleArea { stride: p.width, x: 0, y: 0, width: w, height: h, clamp: true, repeat: p.repeat }
+    sample_box(p.rgba, area, u, v, span_u, span_v)
+}
+
+fn VectorPicture.pixel(p: VectorPicture, x: i64, y: i64) -> Color {
+    let at = (y.to_u64() * p.width + x.to_u64()) * 4
+    Color { r: p.rgba[at], g: p.rgba[at + 1], b: p.rgba[at + 2], a: p.rgba[at + 3] }
+}
+
+/// Paints covered pixels from the picture. `back` maps canvas pixels to the
+/// part's units; the buffer's corner lies at `(left, top)`. False once `work`
+/// is used up.
+fn VectorPicture.pour(
+    p: VectorPicture, mut pixels: Vec<u8>, canvas_w: u64, canvas_h: u64, left: i64, top: i64, box: PixelBox, cover: Vec<u8>,
+    back: Option<Affine>, opacity: f64, mut work: u64,
+) -> bool {
+    let .Some(inner) = back else { return true }
+    let t = p.back.after(inner)
+    if !t.sane() || p.width == 0 || p.height == 0 { return true }
+    // How far one canvas pixel reaches in the picture, at least one pixel.
+    let span_u = std.f64.max(std.f64.min(std.f64.hypot(t.a, t.c), p.width.to_f64()), 1.0)
+    let span_v = std.f64.max(std.f64.min(std.f64.hypot(t.b, t.d), p.height.to_f64()), 1.0)
+    let cost = box.area().saturating_mul(((span_u + 1.0) * (span_v + 1.0)).to_u64())
+    if work < cost { return false }
+    work -= cost
+    let width = box.width()
+    for y in 0..box.height() {
+        for x in 0..width {
+            let c = cover[y * width + x]
+            if c == 0 { continue }
+            let px = box.x0 + x.to_i64()
+            let py = box.y0 + y.to_i64()
+            let q = t.at(VectorPoint { x: px.to_f64() + 0.5, y: py.to_f64() + 0.5 })
+            // Whole numbers that arrive a hair off would smear every pixel.
+            let u = std.f64.round(q.x * 4096.0) / 4096.0
+            let v = std.f64.round(q.y * 4096.0) / 4096.0
+            if !(std.f64.abs(u) <= 1.0e9) || !(std.f64.abs(v) <= 1.0e9) { continue }
+            if p.repeat {
+                u = std.f64.rem_euclid(u, p.width.to_f64())
+                v = std.f64.rem_euclid(v, p.height.to_f64())
+            }
+            let color = p.color_at(u, v, span_u, span_v)
+            blend_pixel(mut pixels, canvas_w, canvas_h, px - left, py - top, color, opacity * c.to_f64() / 255.0)
+        }
+    }
+    true
+}
+
+/// The pattern's tile at the size `place` shows it, ready to repeat. `None`
+/// if it cannot be drawn.
+fn VectorPattern.tile(p: VectorPattern, place: Affine, depth: u64, mut work: u64) -> Option<VectorPicture> {
+    let .Some(forth) = p.back.inverse() else { return .None }
+    let t = place.after(forth)
+    let view = p.art.view
+    let wide = std.f64.hypot(t.a, t.b) * view.width
+    let high = std.f64.hypot(t.c, t.d) * view.height
+    if !(wide <= 1.0e6) || !(high <= 1.0e6) { return .None }
+    let w = std.f64.max(std.f64.round(wide), 1.0).to_u64()
+    let h = std.f64.max(std.f64.round(high), 1.0).to_u64()
+    if w * h > MAX_PATTERN_PIXELS || work < w * h || depth > MAX_SVG_USE_DEPTH { return .None }
+    work -= w * h
+    let rgba: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    let rect = DrawRect { x: 0, y: 0, width: w.to_u32(), height: h.to_u32() }
+    if !p.art.paint_within(mut rgba, w, h, rect, .None, .None, 1.0, [], depth + 1, mut work) { return .None }
+    let scale = Affine.new(w.to_f64() / view.width, 0.0, 0.0, h.to_f64() / view.height, 0.0, 0.0)
+    .Some(VectorPicture { width: w, height: h, rgba: move rgba, back: scale.after(p.back), repeat: true })
+}
+
+// ------------------------------- reading -------------------------------
+
+/// Pixels of a PNG or JPEG written into the file itself.
+fn SvgBuild.embedded(mut b: SvgBuild, link: str) -> Option<VectorPicture> fails { SvgError } {
+    let comma = std.text.find(link, ",") catch { _ => return .None }
+    let kind: str = link[5..comma].clone()
+    let head = svg_lower(kind)
+    if !(head is "image/png;base64" | "image/jpeg;base64" | "image/jpg;base64") { return .None }
+    let packed: Vec<u8> = []
+    for c in std.bytes.of_str(link[comma + 1..link.len()]) { if c > 32 { packed.push(c) } }
+    let data = std.enc.base64_decode_vec(packed, .Standard) catch { _ => return .None }
+    let left = MAX_SVG_PICTURE_PIXELS - b.pixels
+    let made = image.decode(data, image.Caps { max_pixels: left }) catch {
+        image.Error.PixelLimit { .. } => fail svg_big("the pictures in the drawing have too many pixels")
+        _ => return .None
+    }
+    let width = made.w.to_u64()
+    let height = made.h.to_u64()
+    if width == 0 || height == 0 || made.pixels.len() != width * height * 4 || width * height > left { return .None }
+    b.pixels += width * height
+    .Some(VectorPicture { width, height, rgba: move made.pixels, back: Affine.identity(), repeat: false })
+}
+
+fn SvgBuild.image(mut b: SvgBuild, node: XamlNode, t: Affine, view: VectorView) fails { SvgError } {
+    let .Some(link) = svg_href(node) else { return }
+    let .Some(found) = b.embedded(link)? else { return b.warn(.Element { name: "image" }) }
+    let w = found.width.to_f64()
+    let h = found.height.to_f64()
+    let width = svg_radius(node, "width", view.width)?
+    let height = svg_radius(node, "height", view.height)?
+    let wide = width ?? (if height is .Some(v) { v * w / h } else { w })
+    let high = height ?? (wide * h / w)
+    if !(wide > 0.0) || !(high > 0.0) { return }
+    let x = b.length(node, "x", view.width)?
+    let y = b.length(node, "y", view.height)?
+    let whole = VectorView { x: 0.0, y: 0.0, width: w, height: h, align_x: 0.5, align_y: 0.5, slice: false, stretch: false, natural_width: w, natural_height: h }
+    let fitted = svg_aspect(whole, svg_attr(node, "preserveAspectRatio") ?? "")?
+    let place = fitted.fit(x, y, wide, high)
+    let .Some(back) = place.inverse() else { return }
+    let edge: Vec<PathSeg> = []
+    // Only where both the box and the picture are.
+    let x0 = std.f64.max(x, place.e)
+    let y0 = std.f64.max(y, place.f)
+    let x1 = std.f64.min(x + wide, place.e + w * place.a)
+    let y1 = std.f64.min(y + high, place.f + h * place.d)
+    add_rect(mut edge, x0, y0, x1 - x0, y1 - y0, 0.0, 0.0)?
+    let how = svg_declared(node, "image-rendering") ?? "auto"
+    let sharp = how is "pixelated" | "crisp-edges" | "optimizeSpeed"
+    b.art.pictures.push(VectorPicture { back, sharp, ..found })
+    b.count(edge.len())?
+    b.art.ops.push(.Part { part: VectorPart {
+        segs: move edge, t, fill: .Picture { index: b.art.pictures.len() - 1 }, fill_opacity: 1.0, even_odd: false,
+        stroke: .None, stroke_opacity: 1.0, line: SvgLook.start().line,
+    } })
+}
+
+/// The pattern as something to paint with. Its tile is a drawing of its own.
+fn SvgBuild.pattern(mut b: SvgBuild, fonts: TitleAssets, first: u64, box: Option<SvgBox>, view: VectorView) -> VectorPaint fails { SvgError } {
+    let chain = b.chain(first)?
+    let content: Option<u64> = .None
+    for i in chain { if content.is_none() && b.nodes[i].end > i + 1 { content = .Some(i) } }
+    let .Some(source) = content else { return .None }
+    let own = b.chained(chain, "patternUnits") == .Some("userSpaceOnUse")
+    let wide: f64 = if own { view.width } else { 1.0 }
+    let high: f64 = if own { view.height } else { 1.0 }
+    let tile = SvgBox {
+        x: svg_length(b.chained(chain, "x") ?? "0", wide)?, y: svg_length(b.chained(chain, "y") ?? "0", high)?,
+        width: svg_length(b.chained(chain, "width") ?? "0", wide)?, height: svg_length(b.chained(chain, "height") ?? "0", high)?,
+    }
+    let unit = svg_unit_box(box)
+    if !own {
+        let .Some(u) = unit else { return .None }
+        tile = SvgBox { x: u.e + tile.x * u.a, y: u.f + tile.y * u.d, width: tile.width * u.a, height: tile.height * u.d }
+    }
+    if !(tile.width > 0.0) || !(tile.height > 0.0) { return .None }
+    let place = Affine.identity()
+    if b.chained(chain, "patternTransform") is .Some(text) { place = svg_transform(text)? }
+    let .Some(back) = place.after(Affine.new(1.0, 0.0, 0.0, 1.0, tile.x, tile.y)).inverse() else { return .None }
+    // The content counts from the tile's corner, as browsers and librsvg do.
+    let inner = Affine.identity()
+    let sight = view
+    if b.chained(chain, "viewBox") is .Some(text) {
+        let v = svg_numbers(text, 4)?
+        if v.len() != 4 || !(v[2] > 0.0) || !(v[3] > 0.0) { fail svg_bad("the viewBox is malformed") }
+        sight = svg_aspect(VectorView { x: v[0], y: v[1], width: v[2], height: v[3], align_x: 0.5, align_y: 0.5, slice: false, stretch: false, natural_width: v[2], natural_height: v[3] },
+            b.chained(chain, "preserveAspectRatio") ?? "")?
+        inner = sight.fit(0.0, 0.0, tile.width, tile.height)
+    } else if b.chained(chain, "patternContentUnits") == .Some("objectBoundingBox") {
+        let .Some(u) = unit else { return .None }
+        inner = Affine.new(u.a, 0.0, 0.0, u.d, 0.0, 0.0)
+    }
+    let own_view = VectorView { x: 0.0, y: 0.0, width: tile.width, height: tile.height, align_x: 0.0, align_y: 0.0, slice: false, stretch: true, natural_width: tile.width, natural_height: tile.height }
+    let outer_ops = b.enter(source)?
+    let outer = std.mem.replace(mut b.art, VectorArt.new(own_view))
+    let outside = b.clipping
+    b.clipping = false
+    let node = b.nodes[source].clone()
+    let look = b.look(node, SvgLook.start(), std.f64.hypot(sight.width, sight.height) / std.f64.sqrt(2.0))?
+    b.children(fonts, source, look, inner, sight)?
+    b.clipping = outside
+    b.using.truncate(b.using.len() - 1)
+    let art = std.mem.replace(mut b.art, move outer)
+    b.art.ops = move outer_ops
+    for w in art.warnings { b.warn(w) }
+    art.warnings = []
+    if art.text { b.art.text = true }
+    b.art.patterns.push(VectorPattern { art: move art, back })
+    .Pattern { index: b.art.patterns.len() - 1 }
+}

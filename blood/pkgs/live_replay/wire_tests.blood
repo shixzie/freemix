@@ -205,7 +205,7 @@ test "clients set reels and control exports by their own job IDs" {
             assert tell_reel(mut w, "/t", .Set { spec: spec.clone() }) == .Done(.Reel(freemix.replay.ReelId { value: 5 }))
             let s = reels_now("/t")?
             // 47 frames, then 47 at half speed, less the dissolve.
-            assert s.reels.len() == 1 && s.reels[0].spec == spec && s.reels[0].total_frames == .Some(47 + 94 - 4) && s.reels[0].error == .None
+            assert s.reels.len() == 1 && s.reels[0].spec.without_ids() == spec && s.reels[0].spec.clips[1].id == .Some(2) && s.reels[0].total_frames == .Some(47 + 94 - 4) && s.reels[0].error == .None
             assert tell(mut w, .DeleteEvent { event: 1 }) == .Failed(.ReelInUse { reel: freemix.replay.ReelId { value: 5 } })
 
             let music = spec.clone()
@@ -312,7 +312,7 @@ test "the largest library still fits one protocol line" {
             let r = freemix.replay.ReelTimeline.new(freemix.replay.ReelFrameRate.new(10, 1)?)
             for i in 0..32 {
                 freemix.replay.ReelTimeline.push(mut r, freemix.replay.ReelClipSpec {
-                    id: freemix.replay.HighlightId { value: i + 1 }, event_id: library.events[i].id, angle: angles[0]
+                    id: freemix.replay.HighlightId { value: freemix.replay.MAX_CLIP_ID - i }, event_id: library.events[i].id, angle: angles[0]
                     trim_in_nanos: 21_600_000_000_000, trim_out_nanos: 21_600_000_000_000, speed: freemix.replay.REEL_SPEED_REAL_TIME
                     reverse: false, transition_in: if i == 0 { .Cut } else { .Dissolve { frames: 600 } }, program_audio: true
                 })?
@@ -334,7 +334,7 @@ test "the largest library still fits one protocol line" {
         let line = freemix.protocol.encode_server_line(.ReelStatus(t.clone()))?
         assert !line.contains("/t/") && t.reels.len() == 8 && t.exports.len() == 8
         for x in t.exports { assert x.state == .Queued && x.reel == 0 }
-        assert t.reels[0].error == .Some("the trims of clip 1 leave nothing")
+        assert t.reels[0].error == .Some("the trims of clip ${freemix.replay.MAX_CLIP_ID} leave nothing")
     }
 }
 
@@ -358,6 +358,16 @@ test "errors for clients never tell a path" {
     }
 }
 
+/// The encoder is another process, so only the end of its work or a very long time ends the wait.
+priv fn finish_exports(mut w: Worker)
+    needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume, std.test.Asserts } {
+    let until = std.sys.Clock.now() + 120_000_000_000
+    while has_export(w) && std.sys.Clock.now() < until {
+        if !export_some(mut w) { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+    assert !has_export(w)
+}
+
 test "a client's export writes the file and reports its size" {
     provide { HostRig } { provide { freemix.process.Processes.Posix } {
         let tmp = std.test.TempDir.with_prefix("fmwire")?
@@ -375,17 +385,47 @@ test "a client's export writes the file and reports its size" {
             assert tell(mut w, .CaptureLast { seconds: 5 }) is .Done(.Event(_))
             assert tell_reel(mut w, dir, .Set { spec: wire_spec(3, [wire_clip(1, 1, 100, 0)]) }) is .Done(.Reel(_))
             assert tell_reel(mut w, dir, .Export { job: 77, reel: 3, destination: "/exports/goal.mp4" }) is .Done(.Export(_))
-            for _ in 0..20_000 {
-                let _ = export_some(mut w)
-                if !has_export(w) { break }
-            }
+            finish_exports(mut w)
             report_view(mut w, 0, true)
             let x = reels_now(dir)?.exports[0].clone()
+            assert "${w.export}" == "${freemix.replay_io.ExportStep.Completed { job: freemix.replay.ExportJobId { value: 77 }, path: "${dir}/out/goal.mp4" }}"
             assert x.job == 77 && x.reel == 3 && x.state == .Completed && x.failure == .None && x.completed_frames == 47
             assert x.bytes == .Some(std.sys.Fs.stat("${dir}/out/goal.mp4")?.len)
             assert refused(tell_reel(mut w, dir, .Export { job: 78, reel: 3, destination: "/exports/goal.mp4" }))
             assert tell_reel(mut w, dir, .ForgetExport { job: 77 }) == .Done(.Done)
             assert std.sys.Fs.exists("${dir}/out/goal.mp4")? && reels_now(dir)?.exports.len() == 0
+            stop_worker(mut w)?
+        }
+    } }
+}
+
+test "an export waits for an encoder that takes pictures at once and sound only later" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } {
+        let tmp = std.test.TempDir.with_prefix("fmslow")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        std.sys.Fs.make_dir_all("${dir}/out")?
+        let c = test_config(dir)
+        // As FFmpeg on a busy machine: `cat` drains the pictures while nobody has opened the sound.
+        let slow = "${dir}/slow-ffmpeg"
+        let text = "#!/bin/sh\ncase \"$*\" in *-progress*) cat | { sleep 1; exec ffmpeg \"$@\"; } ;; *) exec ffmpeg \"$@\" ;; esac\n"
+        let file = std.sys.AtomicFile.create(slow, 448)?
+        let wrote = try file.write_all(std.bytes.of_str(text))
+        std.sys.AtomicFile.commit(move file)?
+        assert wrote is .Ok(_)
+        provide { freemix.live_sink.Volume.Unavailable, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig { ffmpeg: slow }), ReplayDesk.Live(c.clone()) } {
+            if (try freemix.live_sink.Sinks.probe()) is .Err(_) {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
+                return
+            }
+            let w = mount_worker(c)?
+            feed(mut w, 0, 60)
+            assert tell(mut w, .CaptureLast { seconds: 5 }) is .Done(.Event(_))
+            assert tell_reel(mut w, dir, .Set { spec: wire_spec(3, [wire_clip(1, 1, 100, 0)]) }) is .Done(.Reel(_))
+            assert tell_reel(mut w, dir, .Export { job: 5, reel: 3, destination: "/exports/slow.mp4" }) is .Done(.Export(_))
+            finish_exports(mut w)
+            assert "${w.export}" == "${freemix.replay_io.ExportStep.Completed { job: freemix.replay.ExportJobId { value: 5 }, path: "${dir}/out/slow.mp4" }}"
+            assert w.store.state.exports.jobs[0].state == .Completed
             stop_worker(mut w)?
         }
     } }

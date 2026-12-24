@@ -46,6 +46,8 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
         | .CreateDesignedTitle { .. }
         | .PutTitleDesign { .. }
         | .SetPlaylist { .. }
+        | .SetPlaylistTimes { .. }
+        | .SetZoneRules { .. }
         | .AddStream { .. }
         | .RemoveStream { .. }
         | .ConfigureStinger { .. }
@@ -67,8 +69,10 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
         | .RemoveScript { .. }
         | .EditCues { .. }
         | .SetInputTriggers { .. }
-        | .StripDsp { .. } => .ProjectEdit,
+        | .SetDrawBoard { .. }
+        | .StripDsp { .. } | .BusDsp { .. } => .ProjectEdit,
         .EditMediaList { edit } => if edit.is_live() { .LiveOperation } else { .ProjectEdit },
+        .OverlayQueue { .. } => .ProjectEdit,
         .OverlayDesk { edit } => if edit.is_live() { .LiveOperation } else { .ProjectEdit },
         .SetShowName { .. } | .ReplaceProject { .. } | .SetAuxBus { change: .Name { .. }, .. } => .ProjectEdit,
         _ => .LiveOperation,
@@ -76,7 +80,8 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
 }
 
 /// Commands that name a removed input must be forgotten when it is removed.
-/// Not `SetMicAutomix`: it names many, and `without_microphone` rewrites it.
+/// Not `SetMicAutomix` or `OverlayQueue`: they name many, and `without_microphone`
+/// and `without_queued` rewrite them.
 pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId) -> bool {
     if scene_lifecycle_of(command) is .Some(edit) { return edit.names_input(input) }
     match command {
@@ -91,6 +96,7 @@ pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId)
         .SetInputPlugins { edit } => edit.input == input,
         .StripDsp { edit } => edit.input == input,
         .SetInputTriggers { edit } => edit.input == input,
+        .SetDrawBoard { board } => board.input == input,
         .EditMediaList { edit } => edit.input == input,
         .EditCues { edit } => cue_edit_names_input(edit, input),
         .Catalogue { edit } => edit.names_input(input),
@@ -250,7 +256,9 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
         }
         .SetInputPlugins { edit } => .Some(.SetInputPlugins { edit: plugin_chain_inverse(show, edit)? }),
         .SetInputTriggers { edit } => .Some(.SetInputTriggers { edit: input_triggers_inverse(show.input_triggers, edit) }),
+        .SetDrawBoard { board } => .Some(.SetDrawBoard { board: freemix.model.draw_board_of(show.draw_boards, board.input) }),
         .StripDsp { edit } => .Some(.StripDsp { edit: strip_dsp_inverse(show, edit)? }),
+        .BusDsp { edit } => .Some(.BusDsp { edit: bus_dsp_inverse(show, edit)? }),
         .EditMediaList { edit } => .Some(.EditMediaList { edit: media_list_inverse(show, edit)? }),
         .OverlayDesk { edit } => .Some(.OverlayDesk { edit: overlay_inclusion_inverse(show, edit)? }),
         .EditCues { edit } => .Some(.EditCues { edit: cue_edit_inverse(show, edit)? }),
@@ -344,6 +352,9 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
         // A playlist replacement clears redo, but must not be replayed by
         // Undo over a now-airing schedule.
         .SetPlaylist { .. } => .None,
+        // What has already started never starts again: see `set_playlist_times`.
+        .SetZoneRules { clocks, starts } => .Some(zone_rules_inverse(show, clocks, starts)),
+        .SetPlaylistTimes { utc_ms, .. } => .Some(.SetPlaylistTimes { times: show.playlist.times.clone(), utc_ms }),
         .SetCueList { list, .. } => {
             let old_cues: Vec<freemix.automation.StackCue> = []
             match show.cue_list_index(list) {
@@ -434,8 +445,8 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
 /// Removes every undo/redo entry naming `input` (input removal forgets it).
 pub fn forget_input_entries(mut show: ShowState, input: freemix.types.InputId) {
     show.history = ShowHistory {
-        undo: without_microphone(without_input(show.history.undo, input), input),
-        redo: without_microphone(without_input(show.history.redo, input), input),
+        undo: without_queued(without_microphone(without_input(show.history.undo, input), input), input),
+        redo: without_queued(without_microphone(without_input(show.history.redo, input), input), input),
     }
 }
 

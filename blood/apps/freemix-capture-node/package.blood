@@ -50,8 +50,10 @@ Package {
     }
     deps: [
         Dep { name: "freemix.browser", allow_ffi: true }
-        Dep { name: "freemix.capture_node" }
+        Dep { name: "freemix.capture_node", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "freemix.devices", allow_ffi: true }
         Dep { name: "freemix.io" }
+        Dep { name: "freemix.live_source", allow_ffi: true }
         Dep { name: "freemix.observability" }
         Dep { name: "freemix.process", allow_ffi: true }
         Dep { name: "freemix.types" }

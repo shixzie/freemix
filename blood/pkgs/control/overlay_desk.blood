@@ -153,6 +153,12 @@ priv fn overlay_desk_input(show: freemix.engine.ShowState, input: freemix.types.
     out
 }
 
+priv fn overlay_desk_waiting(show: freemix.engine.ShowState, entry: freemix.engine.OverlayQueueEntry) -> freemix.protocol.OverlayDeskInput {
+    let out = overlay_desk_input(show, entry.input)
+    if freemix.engine.overlay_queue_replaced(show, entry) { out.replaced = .Some(true) }
+    out
+}
+
 priv fn overlay_desk_channel(show: freemix.engine.ShowState, number: u8, ch: freemix.switcher.OverlayChannelState)
     -> freemix.protocol.OverlayDeskChannel {
     let air: freemix.protocol.OverlayDeskAir = .Off
@@ -202,8 +208,8 @@ pub fn overlay_desk_query_reply(show: freemix.engine.ShowState, caller: freemix.
             .Channels { offset: from, total: rows.len().to_u32(), channels: rows.view_of()[offset..end].to_vec() }
         },
         .Queue { channel } => {
-            let queue = show.switcher.overlays[(channel.number - 1).to_u64()].queue.clone()
-            let rows = queue.map { id => overlay_desk_input(show, id) }
+            let queue = freemix.engine.overlay_queue(show, channel.number)
+            let rows = queue.map { entry => overlay_desk_waiting(show, entry) }
             if offset > rows.len() { return .Err(past_end) }
             let end = overlay_desk_fit(rows.view_of(), offset)
             .Queue { channel, offset: from, total: rows.len().to_u32(), inputs: rows.view_of()[offset..end].to_vec() }

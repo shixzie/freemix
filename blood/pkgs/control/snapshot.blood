@@ -465,7 +465,7 @@ pub fn snapshot_from_show(
         edit_history: edit_history_from_show(show, revision)
         input_video_delays: delays
         frame_rate: show.frame_rate
-        playlist_follows: show.playlist.entries.len() > 0 || !(show.playlist.state is freemix.model.PlaylistRunState.Stopped) || !(show.playlist.loop_mode is freemix.model.PlaylistLoop.Off)
+        playlist_follows: show.playlist.entries.len() > 0 || show.playlist.times.is_some() || !(show.playlist.state is freemix.model.PlaylistRunState.Stopped) || !(show.playlist.loop_mode is freemix.model.PlaylistLoop.Off)
         media_states
         paged_states: 0u16
         frozen_inputs: sorted_wire_input_values(frozen_values)

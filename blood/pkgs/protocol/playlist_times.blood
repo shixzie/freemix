@@ -1,0 +1,97 @@
+namespace freemix.protocol
+
+// Playlist starts at a wall time (OR-015). A row names a zone; the server
+// keeps the rules, so a client needs no zone data to show the next start.
+
+pub const MAX_TIMED_STARTS: u64 = 32
+pub const MAX_TIMED_GRACE_SECONDS: u32 = 43_200
+/// Bit 0 is Monday.
+pub const TIMED_EVERY_DAY: u8 = 127
+
+/// A start whose time passed while the show was not running: within the grace
+/// it joins what would be on air, or it is skipped.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TimedLate { Join, Skip }
+
+/// The item on air at the time: it is cut, plays to its end first, or is left
+/// with the transition of the entry that starts.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TimedBusy { Cut, Wait, Overlap }
+
+@derive(Eq, Show, std.Json)
+pub struct WireTimedStart {
+    pub id: u64
+    /// Without an entry the whole playlist starts, from its first enabled one.
+    @std.Json(omit_empty: true) pub entry: Option<u64> = .None
+    pub zone: str
+    /// With a date it starts once, else on `days`.
+    pub at: ClockDeskWall
+    pub days: u8 = 127
+    pub late: TimedLate = TimedLate.Join
+    pub grace_seconds: u32 = 300
+    pub busy: TimedBusy = TimedBusy.Cut
+    pub enabled: bool = true
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PlaylistNextStart {
+    pub start: u64
+    pub utc_ms: i64
+    /// The show frame it falls on, as of the status's own frame.
+    pub frame: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlaylistTimes {
+    pub starts: Vec<WireTimedStart>
+    @std.Json(omit_empty: true) pub next: Option<PlaylistNextStart> = .None
+    /// The start that waits for the item on air to end.
+    @std.Json(omit_empty: true) pub waiting: Option<u64> = .None
+    /// Starts of the past day that did not happen.
+    @std.Json(omit_empty: true) pub missed: Vec<u64> = []
+}
+
+pub fn validate_timed_starts(starts: [WireTimedStart]) fails { WireError } {
+    if starts.len() > MAX_TIMED_STARTS {
+        fail WireError.TooManyItems { field: "starts", count: starts.len(), maximum: MAX_TIMED_STARTS }
+    }
+    for i in 0..starts.len() {
+        let row = starts[i].clone()
+        if row.id == 0 || row.entry == .Some(0) || !row.at.fits() || !clock_zone_fits(row.zone) || row.days == 0 || row.days > TIMED_EVERY_DAY ||
+            (row.at.date.is_some() && row.days != TIMED_EVERY_DAY) || row.grace_seconds > MAX_TIMED_GRACE_SECONDS {
+            fail WireError.InvalidField { field: "starts", value: "invalid timed start" }
+        }
+        for j in 0..i { if starts[j].id == row.id { fail WireError.InvalidField { field: "starts", value: "duplicate timed start" } } }
+    }
+}
+
+pub fn PlaylistTimes.validate(t: PlaylistTimes, entries: [WirePlaylistEntry]) fails { WireError } {
+    validate_timed_starts(t.starts)?
+    let named: Vec<u64> = t.missed.clone()
+    if t.next is .Some(next) { named.push(next.start) }
+    if t.waiting is .Some(id) { named.push(id) }
+    let known = named.all { id => t.starts.any { row => row.id == id } }
+    let placed = t.starts.all { row => row.entry is .None || (row.entry is .Some(id) && entries.any { e => e.id == id }) }
+    if t.starts.is_empty() || t.missed.len() > t.starts.len() || !known || !placed {
+        fail WireError.InvalidField { field: "times", value: "invalid playlist times" }
+    }
+}
+
+/// How long until the next start, in milliseconds, at a show frame.
+pub fn PlaylistNextStart.left_ms(next: PlaylistNextStart, frame: u64, rate: freemix.types.FrameRate) -> u64 {
+    if rate.num == 0 { return 0 }
+    next.frame.saturating_sub(frame).saturating_mul(rate.den * 1000) / rate.num
+}
+
+/// Such as `Mon Wed Fri`, `daily` or the row's date.
+pub fn WireTimedStart.days_text(row: WireTimedStart) -> str {
+    if row.at.date.is_some() { return "once" }
+    if row.days == TIMED_EVERY_DAY { return "daily" }
+    let out: Vec<str> = []
+    let left = row.days
+    for name in ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] {
+        if left % 2 == 1 { out.push(name.clone()) }
+        left /= 2
+    }
+    std.text.join(out, "+")
+}

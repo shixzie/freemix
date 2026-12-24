@@ -41,116 +41,239 @@ pub fn vmix_uuid(id: freemix.protocol.WireInputId) -> str {
     out.to_str()
 }
 
-/// Renders deterministic vMix-shaped XML without an XML declaration.
+// ---- Numbers -------------------------------------------------------------------
+
+/// A count of millionths in the shortest form: `-0.25`, `0`, `3`.
+pub fn vmix_millionths(value: i64) -> str {
+    let size = if value < 0 { -value } else { value }
+    let part = size % 1_000_000
+    let sign = if value < 0 { "-" } else { "" }
+    if part == 0 { return "${sign}${size / 1_000_000}" }
+    let digits = "${1_000_000 + part}"
+    let end = digits.len()
+    while std.text.byte(digits, end - 1) == '0' { end -= 1 }
+    "${sign}${size / 1_000_000}.${digits[1..end]}"
+}
+
+/// Seven significant digits at most, as vMix writes a 32-bit float.
+pub fn vmix_float(value: f64) -> str {
+    if value <= 0.0 { return "0" }
+    let scaled = value
+    let places: u64 = 0
+    while scaled < 999_999.95 && places < 12 {
+        scaled = scaled * 10.0
+        places += 1
+    }
+    let digits = "${std.f64.round(scaled).to_u64()}"
+    if places == 0 { return digits }
+    while digits.len() <= places { digits = "0${digits}" }
+    let point = digits.len() - places
+    let end = digits.len()
+    while end > point && std.text.byte(digits, end - 1) == '0' { end -= 1 }
+    if end == point { return digits[0..point].clone() }
+    "${digits[0..point]}.${digits[point..end]}"
+}
+
+/// `CubeZoom` for `cube_zoom`.
+fn vmix_effect_name(kind: freemix.protocol.AutoTransitionKind) -> str {
+    let token = kind.token()
+    let out = std.text.Builder.new()
+    let start = true
+    for i in 0..token.len() {
+        let b = std.text.byte(token, i)
+        if b == '_' {
+            start = true
+            continue
+        }
+        out.push_byte(if start && b >= 'a' && b <= 'z' { b - 32u8 } else { b })
+        start = false
+    }
+    out.to_str()
+}
+
+// ---- The document ----------------------------------------------------------------
+
+fn vmix_flag(value: bool) -> str { if value { "True" } else { "False" } }
+
+fn vmix_play_name(state: freemix.server.InputPlayState) -> str {
+    match state { .Paused => "Paused", .Running => "Running", .Completed => "Completed" }
+}
+
+fn vmix_bus_letter(bus: u8) -> str {
+    match bus { 0 => "M", 1 => "A", 2 => "B", 3 => "C", 4 => "D", 5 => "E", 6 => "F", _ => "G" }
+}
+
+priv fn x_attrs(pairs: [(str, str)]) -> Vec<XAttr> {
+    let out: Vec<XAttr> = []
+    for pair in pairs { out.push(XAttr { name: pair.0.clone(), value: pair.1.clone() }) }
+    out
+}
+
+priv fn x_input_node(state: VmixCompatState, index: u64) -> XNode {
+    let input = state.inputs[index]
+    let attrs = x_attrs([
+        ("key", vmix_uuid(input.id)), ("number", "${index + 1}"), ("type", input.kind.clone()), ("title", input.title.clone()),
+        ("shortTitle", input.title.clone()), ("state", vmix_play_name(input.state)), ("position", "${input.position_ms}"),
+        ("duration", "${input.duration_ms}"), ("loop", vmix_flag(input.looping)),
+    ])
+    if input.audio is .Some(audio) {
+        let buses = ""
+        for bus in 0u8..8u8 {
+            if audio.buses & (1u8 << bus) == 0 { continue }
+            if !buses.is_empty() { buses.push(",") }
+            buses.push(vmix_bus_letter(bus))
+        }
+        for pair in x_attrs([
+            ("muted", vmix_flag(audio.muted)), ("volume", vmix_float(vmix_gain(audio.gain_millidb) * 100.0)),
+            ("balance", vmix_millionths(audio.balance_bp.to_i64() * 100)), ("solo", vmix_flag(audio.solo)), ("audiobusses", buses),
+            ("meterF1", vmix_millionths(audio.meter.left.to_i64())), ("meterF2", vmix_millionths(audio.meter.right.to_i64())),
+            ("gainDb", vmix_millionths(std.num.max(audio.gain_millidb, 0i32).to_i64() * 1_000)),
+        ]) { attrs.push(pair.clone()) }
+    }
+    if input.selected_index is .Some(at) { attrs.push(x_attr_pair("selectedIndex", "${at}")) }
+    x_node_with_attrs("input", attrs, input.title)
+}
+
+priv fn x_add_input(mut doc: Vec<XNode>, parent: u64, state: VmixCompatState, index: u64) {
+    let input = state.inputs[index]
+    let at = x_add_node(mut doc, parent, x_input_node(state, index))
+    for kind in [VmixFieldKind.Text, VmixFieldKind.Image, VmixFieldKind.Color] {
+        let name = match kind { .Text => "text", .Image => "image", .Color => "color" }
+        let count: u64 = 0
+        for field in input.text_fields {
+            if field.kind != kind { continue }
+            let _ = x_add_node(mut doc, at, x_node_with_attrs(name, x_attrs([("index", "${count}"), ("name", field.name.clone())]), field.value))
+            count += 1
+        }
+    }
+    for layer in input.layers {
+        let _ = x_add_node(mut doc, at, x_node_with_attrs("overlay",
+            x_attrs([("index", "${layer.index}"), ("key", vmix_uuid(layer.input))]), ""))
+    }
+    if !input.items.is_empty() {
+        let list = x_add_leaf(mut doc, at, "list", "")
+        for item in input.items {
+            let attrs: Vec<XAttr> = []
+            if item.selected { attrs.push(x_attr_pair("selected", "true")) }
+            if !item.enabled { attrs.push(x_attr_pair("enabled", "false")) }
+            let _ = x_add_node(mut doc, list, x_node_with_attrs("item", attrs, item.label))
+        }
+    }
+    if input.replay is .Some(deck) {
+        let first = if state.decks.is_empty() { deck } else { state.decks[0] }
+        let second = if state.decks.len() < 2 { VmixReplayDeck { camera: first.camera } } else { state.decks[1] }
+        let _ = x_add_node(mut doc, at, x_node_with_attrs("replay", x_attrs([
+            ("live", vmix_flag(deck.live)), ("recording", vmix_flag(state.replay_recording)), ("channelMode", "AB"),
+            ("events", "1"), ("eventsA", "1"), ("eventsB", "1"),
+            ("cameraA", "${first.camera}"), ("cameraB", "${second.camera}"),
+            ("speed", vmix_millionths(deck.speed_milli.to_i64() * 1_000)),
+            ("speedA", vmix_millionths(first.speed_milli.to_i64() * 1_000)), ("speedB", vmix_millionths(second.speed_milli.to_i64() * 1_000)),
+        ]), ""))
+    }
+}
+
+priv fn x_ordinal(state: VmixCompatState, input: Option<freemix.protocol.WireInputId>) -> str {
+    match input {
+        .Some(id) => match state.ordinal(id) { .Some(number) => "${number}", .None => "" },
+        .None => "",
+    }
+}
+
+/// The one document that XML, XMLTEXT and HTTP answer from. Element and
+/// attribute order follow what vMix 29 sends.
+priv fn x_build_document(state: VmixCompatState) -> Vec<XNode> {
+    let doc: Vec<XNode> = [x_leaf("vmix", "")]
+    let _ = x_add_leaf(mut doc, 0, "version", state.version)
+    let _ = x_add_leaf(mut doc, 0, "edition", "Max")
+    let inputs = x_add_leaf(mut doc, 0, "inputs", "")
+    for index in 0..state.inputs.len() { x_add_input(mut doc, inputs, state, index) }
+    let outputs = x_add_leaf(mut doc, 0, "outputs", "")
+    for row in state.outputs {
+        let attrs = x_attrs([("type", row.kind.clone()), ("number", "${row.number}"), ("source", row.source.clone())])
+        if row.input is .Some(id) && state.ordinal(id) is .Some(number) { attrs.push(x_attr_pair("inputNumber", "${number}")) }
+        if row.mix is .Some(mix) { attrs.push(x_attr_pair("mix", "${mix}")) }
+        let _ = x_add_node(mut doc, outputs, x_node_with_attrs("output", attrs, ""))
+    }
+    let overlays = x_add_leaf(mut doc, 0, "overlays", "")
+    for index in 0..state.overlays.len() {
+        let _ = x_add_node(mut doc, overlays,
+            x_node_with_attrs("overlay", x_attrs([("number", "${index + 1}")]), x_ordinal(state, state.overlays[index])))
+    }
+    let _ = x_add_leaf(mut doc, 0, "preview", x_ordinal(state, .Some(state.preview)))
+    let _ = x_add_leaf(mut doc, 0, "active", x_ordinal(state, .Some(state.active)))
+    let _ = x_add_leaf(mut doc, 0, "fadeToBlack", vmix_flag(state.fade_to_black))
+    let transitions = x_add_leaf(mut doc, 0, "transitions", "")
+    for slot in 0..4 {
+        let effect = if state.presets.cuts[slot] { "Cut" } else { vmix_effect_name(state.presets.effects[slot]) }
+        let _ = x_add_node(mut doc, transitions, x_node_with_attrs("transition",
+            x_attrs([("number", "${slot + 1}"), ("effect", effect), ("duration", "${state.presets.millis[slot]}")]), ""))
+    }
+    let recording: Vec<XAttr> = if state.recording { x_attrs([("duration", "${state.recording_ms / 1_000}")]) } else { [] }
+    let _ = x_add_node(mut doc, 0, x_node_with_attrs("recording", recording, vmix_flag(state.recording)))
+    let _ = x_add_leaf(mut doc, 0, "external", "False")
+    let channels: Vec<XAttr> = []
+    if state.streaming { for i in 0..state.streams.len() { channels.push(x_attr_pair("channel${i + 1}", vmix_flag(state.streams[i]))) } }
+    let _ = x_add_node(mut doc, 0, x_node_with_attrs("streaming", channels, vmix_flag(state.streaming)))
+    let _ = x_add_leaf(mut doc, 0, "playList", vmix_flag(state.playlist))
+    let _ = x_add_leaf(mut doc, 0, "multiCorder", vmix_flag(state.multicorder))
+    let _ = x_add_leaf(mut doc, 0, "fullscreen", vmix_flag(state.fullscreen))
+    for mix in state.mixes {
+        let at = x_add_node(mut doc, 0, x_node_with_attrs("mix", x_attrs([("number", "${mix.number}")]), ""))
+        let _ = x_add_leaf(mut doc, at, "preview", x_ordinal(state, mix.preview))
+        let _ = x_add_leaf(mut doc, at, "active", x_ordinal(state, mix.program))
+    }
+    let audio = x_add_leaf(mut doc, 0, "audio", "")
+    for row in state.buses {
+        let name = if row.bus == 0 { "master" } else { "bus${vmix_bus_letter(row.bus)}" }
+        let attrs = x_attrs([
+            ("volume", vmix_float(vmix_gain(row.gain_millidb) * 100.0)), ("muted", vmix_flag(row.muted)),
+            ("meterF1", vmix_millionths(row.meter.left.to_i64())), ("meterF2", vmix_millionths(row.meter.right.to_i64())),
+        ])
+        if row.bus > 0 {
+            attrs.push(x_attr_pair("solo", "False"))
+            attrs.push(x_attr_pair("sendToMaster", "False"))
+        }
+        let _ = x_add_node(mut doc, audio, x_node_with_attrs(name, attrs, ""))
+    }
+    let dynamic = x_add_leaf(mut doc, 0, "dynamic", "")
+    for i in 0..4 { let _ = x_add_leaf(mut doc, dynamic, "input${i + 1}", state.presets.inputs[i]) }
+    for i in 0..4 { let _ = x_add_leaf(mut doc, dynamic, "value${i + 1}", state.presets.values[i]) }
+    // What vMix has no place for stays in a namespace of its own.
+    let _ = x_add_node(mut doc, 0, x_node_with_attrs("freemix:show", x_attrs([
+        ("xmlns:freemix", VMIX_EXTENSION_NAMESPACE.clone()), ("name", state.show_name.clone()), ("revision", "${state.revision}"),
+    ]), ""))
+    doc
+}
+
+pub const VMIX_EXTENSION_NAMESPACE: str = "urn:freemix:vmix-extension:1"
+
+priv fn x_render(doc: Vec<XNode>, at: u64, mut out: std.text.Builder) {
+    let node = doc[at]
+    out.push_str("<")
+    out.push_str(node.name)
+    for attr in node.attrs {
+        out.push_str(" ")
+        out.push_str(attr.name)
+        out.push_str("=\"")
+        out.push_str(xml_escape(attr.value))
+        out.push_str("\"")
+    }
+    // An element of attributes alone closes itself, as in vMix.
+    if !node.attrs.is_empty() && node.text.is_empty() && node.children.is_empty() {
+        out.push_str(" />")
+        return
+    }
+    out.push_str(">")
+    out.push_str(xml_escape(node.text))
+    for child in node.children { x_render(doc, child, mut out) }
+    out.push_str("</")
+    out.push_str(node.name)
+    out.push_str(">")
+}
+
+/// The state document, without an XML declaration.
 pub fn VmixCompatState.xml(this: VmixCompatState) -> str {
     let out = std.text.Builder.new()
-    out.push_str("<vmix><version>")
-    out.push_str(xml_escape(this.version))
-    out.push_str("</version><inputs>")
-    for index in 0..this.inputs.len() {
-        let input = this.inputs[index]
-        out.push_str("<input key=\"")
-        out.push_str(vmix_uuid(input.id))
-        out.push_str("\" number=\"")
-        out.push_u64(index + 1)
-        out.push_str("\" type=\"")
-        out.push_str(xml_escape(input.kind))
-        out.push_str("\" title=\"")
-        out.push_str(xml_escape(input.title))
-        out.push_str("\">")
-        out.push_str(xml_escape(input.title))
-        for field_index in 0..input.text_fields.len() {
-            let field = input.text_fields[field_index]
-            out.push_str("<text index=\"")
-            out.push_u64(field_index)
-            out.push_str("\" name=\"")
-            out.push_str(xml_escape(field.name))
-            out.push_str("\">")
-            out.push_str(xml_escape(field.value))
-            out.push_str("</text>")
-        }
-        match input.state {
-            .Some(value) => {
-                out.push_str("<state>")
-                out.push_str(xml_escape(value))
-                out.push_str("</state>")
-            }
-            .None => (),
-        }
-        match input.position_ms {
-            .Some(position) => {
-                out.push_str("<position>")
-                out.push_u64(position)
-                out.push_str("</position>")
-            }
-            .None => (),
-        }
-        match input.duration_ms {
-            .Some(duration) => {
-                out.push_str("<duration>")
-                out.push_u64(duration)
-                out.push_str("</duration>")
-            }
-            .None => (),
-        }
-        match input.muted {
-            .Some(muted) => {
-                out.push_str("<muted>")
-                out.push_str(if muted { "True" } else { "False" })
-                out.push_str("</muted>")
-            }
-            .None => (),
-        }
-        match input.volume_percent {
-            .Some(volume) => {
-                out.push_str("<volume>")
-                out.push_u64(volume.to_u64())
-                out.push_str("</volume>")
-            }
-            .None => (),
-        }
-        out.push_str("</input>")
-    }
-    out.push_str("</inputs><overlays>")
-    for index in 0..this.overlays.len() {
-        out.push_str("<overlay number=\"")
-        out.push_u64(index + 1)
-        out.push_str("\">")
-        match this.overlays[index] {
-            .Some(input) => match this.ordinal(input) {
-                .Some(ordinal) => out.push_u64(ordinal),
-                .None => (),
-            },
-            .None => (),
-        }
-        out.push_str("</overlay>")
-    }
-    out.push_str("</overlays><outputs>")
-    for index in 0..this.outputs.len() {
-        out.push_str("<output number=\"")
-        out.push_u64(index + 1)
-        out.push_str("\">")
-        match this.outputs[index] {
-            .Some(input) => match this.ordinal(input) {
-                .Some(ordinal) => out.push_u64(ordinal),
-                .None => (),
-            },
-            .None => (),
-        }
-        out.push_str("</output>")
-    }
-    out.push_str("</outputs><transitions><transition number=\"1\"><effect>")
-    out.push_str(xml_escape(freemix.protocol.TransitionFavoriteEffect.token(this.transition_effect)))
-    out.push_str("</effect><duration_millis>")
-    out.push_u64(this.transition_millis.to_u64())
-    out.push_str("</duration_millis></transition></transitions><preview>")
-    out.push_u64(this.ordinal(this.preview) ?? 0)
-    out.push_str("</preview><active>")
-    out.push_u64(this.ordinal(this.active) ?? 0)
-    out.push_str("</active><recording>")
-    out.push_str(if this.recording { "True" } else { "False" })
-    out.push_str("</recording><streaming>")
-    out.push_str(if this.streaming { "True" } else { "False" })
-    out.push_str("</streaming></vmix>")
+    x_render(x_build_document(this), 0, mut out)
     out.to_str()
 }

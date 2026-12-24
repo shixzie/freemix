@@ -8,6 +8,10 @@ pub const MAX_SCREEN_FEEDS: u64 = 8
 priv const SCREEN_CHECK_NS: u64 = 500 * NS_PER_MS
 priv const SCREEN_CHECK_LIMIT_NS: u64 = 3000 * NS_PER_MS
 priv const SCREEN_STALL_NS: u64 = 10_000 * NS_PER_MS
+/// An X11 server without MIT-SHM leaves FFmpeg waiting for ever before its first picture.
+priv const SCREEN_X11_FIRST_NS: u64 = 3000 * NS_PER_MS
+/// The operator may still be choosing in the desktop's dialog, which ends by itself after three minutes.
+priv const SCREEN_CHOICE_NS: u64 = 200_000 * NS_PER_MS
 priv const SCREEN_SOUND_NS: u64 = 2000 * NS_PER_MS
 priv const SCREEN_TRIES: u64 = 10
 /// Sound held before a tap is first heard, and the most it may hold.
@@ -138,7 +142,14 @@ priv struct ScreenFeed {
     check: Option<ScreenCheck> = .None
     next_check: u64 = 0
     child: Option<u64> = .None
-    input: Option<freemix.devices.ScreenInput> = .None
+    /// The running capture's program and arguments.
+    input: Option<freemix.devices.ScreenTool> = .None
+    /// Reads X11 with freemix-desktop instead of FFmpeg.
+    plain: bool = false
+    /// freemix-desktop is not installed.
+    alone: bool = false
+    /// Sound comes from freemix-desktop, for the PulseAudio tools are not installed.
+    native_sound: bool = false
     area: Option<freemix.devices.ScreenRegion> = .None
     partial: Vec<u8> = []
     filled: u64 = 0
@@ -196,6 +207,8 @@ priv fn stop_screen(mut f: ScreenFeed, mut dead: Vec<u64>) needs { freemix.proce
 }
 
 priv fn screen_fault(mut f: ScreenFeed, mut dead: Vec<u64>, error: SourceError, now: u64) needs { freemix.process.Processes } {
+    // Not one picture: the other way to read X11 may work where this one does not.
+    if f.child.is_some() && !f.framed && !f.alone && f.spec.target.is_x11() { f.plain = !f.plain }
     stop_screen(mut f, mut dead)
     if error == .Device(.Lost) {
         let returns = f.spec.target.returns()
@@ -290,6 +303,17 @@ priv fn screen_fps(spec: ScreenSpec) -> u64 {
     std.num.min<u64>(spec.fps, (spec.canvas.rate.num + spec.canvas.rate.den - 1) / spec.canvas.rate.den)
 }
 
+priv fn screen_reader(f: ScreenFeed, area: freemix.devices.ScreenRegion) -> freemix.devices.ScreenTool fails { SourceError } {
+    let target = f.spec.target.clone()
+    let c = f.spec.canvas
+    let fps = screen_fps(f.spec)
+    if f.plain || target.is_desktop() {
+        return freemix.devices.screen_desktop_tool(target, area, f.spec.cursor, fps, c.width, c.height) catch { e => fail SourceError.Device(e) }
+    }
+    let input = freemix.devices.screen_input(target, area, f.spec.cursor, fps) catch { e => fail SourceError.Device(e) }
+    freemix.devices.ScreenTool { program: "ffmpeg", args: screen_decode_args(input, c) }
+}
+
 /// Applies one measurement of a target that is still the granted one.
 priv fn apply_sight(mut f: ScreenFeed, mut dead: Vec<u64>, sight: freemix.devices.ScreenSight, covers: bool, now: u64)
     needs { freemix.process.Processes, std.sys.Env } fails { SourceError } {
@@ -300,9 +324,7 @@ priv fn apply_sight(mut f: ScreenFeed, mut dead: Vec<u64>, sight: freemix.device
         f.state = .Hidden
         return
     }
-    let input = freemix.devices.screen_input(f.spec.target, area, f.spec.cursor, screen_fps(f.spec)) catch {
-        e => fail SourceError.Device(e),
-    }
+    let input = screen_reader(f, area)?
     if f.child.is_some() {
         if f.area == .Some(area) && f.input == .Some(input.clone()) {
             if covers && !f.proven {
@@ -315,7 +337,16 @@ priv fn apply_sight(mut f: ScreenFeed, mut dead: Vec<u64>, sight: freemix.device
         stop_screen(mut f, mut dead)
         f.reopens += 1
     }
-    f.child = .Some(spawn("ffmpeg", screen_decode_args(input, f.spec.canvas), true, false)?)
+    match (try spawn(input.program, input.args, true, false)) {
+        .Ok(child) => f.child = .Some(child),
+        .Err(error) => {
+            if error != .MissingTool || !f.plain { fail error }
+            // Only FFmpeg is left, whatever it can do here.
+            f.plain = false
+            f.alone = true
+            fail SourceError.Disconnected
+        }
+    }
     f.input = .Some(input)
     f.area = .Some(area)
     f.moved_at = now
@@ -363,6 +394,8 @@ priv fn pump_picture(mut f: ScreenFeed, now: u64) needs { freemix.process.Proces
                 // X11 answers "permission denied" for a rectangle that no longer exists.
                 if f.spec.target.is_x11() && error == .Denied { error = .Disconnected }
                 if error is .Decoder { .. } { error = .Disconnected }
+                if error == .NotFound && f.spec.target.is_desktop() { error = .Device(.Lost) }
+                if error == .UnsupportedMedia { error = if f.spec.target.is_desktop() { .Device(.Unsupported) } else { .Disconnected } }
                 fail error
             }
             .Moved { bytes } => {
@@ -383,7 +416,9 @@ priv fn pump_picture(mut f: ScreenFeed, now: u64) needs { freemix.process.Proces
         }
     }
     let _ = check_child(child)?
-    if now > f.moved_at + SCREEN_STALL_NS { fail SourceError.Stalled }
+    let patience = if f.framed { SCREEN_STALL_NS } else if f.spec.target.asks() { SCREEN_CHOICE_NS }
+        else if f.spec.target.is_x11() && !f.alone { SCREEN_X11_FIRST_NS } else { SCREEN_STALL_NS }
+    if now > f.moved_at + patience { fail SourceError.Stalled }
 }
 
 /// The taps the last query calls for.
@@ -477,6 +512,19 @@ priv fn pump_taps(mut f: ScreenFeed, mut dead: Vec<u64>) needs { freemix.process
 priv fn pump_sound(mut f: ScreenFeed, mut dead: Vec<u64>, now: u64)
     needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } {
     if f.spec.sound == .Off || !f.proven || f.sound == .Unsupported { return }
+    if f.native_sound || f.spec.target.is_desktop() {
+        // The tap ends when the default output changes, and then finds the new one.
+        if now >= f.next_query {
+            f.next_query = now + SCREEN_SOUND_NS
+            if (try sync_taps(mut f, mut dead, [freemix.devices.screen_desktop_sound()])) is .Err(error) {
+                stop_taps(mut f, mut dead)
+                f.sound = if error == .MissingTool { .Unsupported } else { .Failed }
+                f.next_query = now + 2 * SCREEN_SOUND_NS
+            }
+        }
+        pump_taps(mut f, mut dead)
+        return
+    }
     // macOS offers no such tap to a tool. A loopback device is a separate input.
     if !f.spec.target.is_x11() {
         f.sound = .Unsupported
@@ -484,6 +532,10 @@ priv fn pump_sound(mut f: ScreenFeed, mut dead: Vec<u64>, now: u64)
     }
     if (try pump_query(mut f, mut dead, now)) is .Err(error) {
         stop_taps(mut f, mut dead)
+        if error == .MissingTool && f.spec.sound == .System {
+            f.native_sound = true
+            return
+        }
         f.sound = if error == .MissingTool { .Unsupported } else { .Failed }
         f.next_query = now + 2 * SCREEN_SOUND_NS
     }
@@ -580,7 +632,7 @@ priv fn close_screens(state: std.sync.Mutex<ScreenTable>) needs { freemix.proces
     }
 }
 
-/// Runs xprop, xwininfo, xrandr, pactl, parec and ffmpeg from PATH, each
+/// Runs xprop, xwininfo, xrandr, pactl, parec, ffmpeg and freemix-desktop from PATH, each
 /// without a shell. Leaving its scope ends every child.
 pub layer ScreenFeeds.Tools: ScreenFeeds
     needs { freemix.process.Processes, freemix.devices.Displays, std.sys.Clock, std.sys.Env, std.sys.Fs } {

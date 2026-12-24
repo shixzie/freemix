@@ -18,6 +18,7 @@ pub enum OutputCommand {
     List
     Record { slot: u8, on: bool }
     Stream { target: u64, on: bool }
+    Group(freemix.protocol.OutputGroupLine)
     Lan(LanEdit)
     Routing(freemix.routing.Action)
     Undo
@@ -55,6 +56,7 @@ pub fn parse_output_line(line: str) -> Option<OutputCommand> {
             if target > 0 && on_word(words[1]) is .Some(on) { return .Some(.Stream { target, on }) }
             .Some(.Usage("usage: stream <start|stop> <target>"))
         }
+        "group" => .Some(parse_group_line(words)),
         "lan" => {
             if count == 2 && words[1] == "on" { return .Some(.Lan(.Enable(true))) }
             if count == 2 && words[1] == "off" { return .Some(.Lan(.Enable(false))) }
@@ -160,6 +162,7 @@ pub fn stream_text(row: freemix.studio_admin.StreamRow) -> str {
     if sample.dropped_pairs > 0 { state.push(", ${sample.dropped_pairs} frames dropped") }
     if sample.reconnects > 0 { state.push(", ${sample.reconnects} reconnects") }
     if sample.local is .Some(local) { state.push(", ${bytes_text(local.free_bytes)} free") }
+    if sample.srt is .Some(link) { state.push(srt_text(link)) }
     state
 }
 
@@ -280,6 +283,10 @@ pub fn run_output_command(command: OutputCommand, control: Option<freemix.studio
         .Routing(.Route { slot, config }) => .Route { slot, config: config.clone(), revision: view.revision },
         .Record { slot, on } => .Record { slot, on },
         .Stream { target: id, on } => .Stream { target: id, on },
+        .Group(line) => match group_command(line, view) {
+            .Ok(chosen) => .Group { command: move chosen },
+            .Err(why) => return failed(1, why),
+        },
         .Lan(edit) => .LiveLan { settings: lan_settings(base, edit, pin), base: base.clone() },
         .Redo => .Redo,
         .Undo => .Undo,

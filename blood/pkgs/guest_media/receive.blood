@@ -1,0 +1,210 @@
+/// From a guest's RTP to 48 kHz mono PCM and pictures.
+namespace freemix.guest_media
+
+/// How long a gap may hold back what follows it.
+priv const VOICE_WAIT_MS: u64 = 60
+priv const PICTURE_WAIT_MS: u64 = 250
+/// Lost packets concealed in a row; a longer gap is silence anyway.
+priv const MAX_CONCEALED: u64 = 10
+/// Two seconds of samples nobody took.
+priv const MAX_VOICE_SAMPLES: u64 = 96_000
+priv const MAX_PICTURES: u64 = 4
+priv const NACK_EVERY_MS: u64 = 40
+priv const NACK_MOST: u64 = 64
+
+pub struct VoiceIn {
+    priv codec: Codec
+    priv jitter: freemix.network.RtpJitterBuffer
+    priv last: Vec<u8>
+    priv page: u32
+    priv granule: u64
+    priv samples: Vec<f32>
+    priv concealed: u64
+}
+
+pub fn VoiceIn.new() -> VoiceIn fails { freemix.network.RtpError } {
+    VoiceIn {
+        codec: Codec { args: [
+            // No `nobuffer`: it throws away the first packet.
+            "-probesize", "32", "-analyzeduration", "0", "-f", "ogg", "-c:a", "libopus", "-i", "pipe:0",
+            "-f", "s16le", "-ar", "48000", "-ac", "1", "-flush_packets", "1", "pipe:1",
+        ] },
+        jitter: freemix.network.RtpJitterBuffer.new(256, VOICE_WAIT_MS)?, last: [], page: 0, granule: 0, samples: [], concealed: 0,
+    }
+}
+
+pub fn VoiceIn.packet(mut v: VoiceIn, now_ms: u64, p: freemix.network.RtpPacket) -> () { let _ = v.jitter.push(now_ms, p) }
+
+priv fn voice_page(mut v: VoiceIn, now_ms: u64, packet: [u8]) -> () {
+    let .Some(samples) = freemix.network.opus_samples(packet) else { return }
+    let granule = v.granule + samples
+    if codec_offer(mut v.codec, now_ms, ogg_page(false, granule, v.page, packet).view_of()) {
+        v.granule = granule
+        v.page += 1
+    }
+}
+
+pub fn VoiceIn.pump(mut v: VoiceIn, now_ms: u64) -> () needs { freemix.process.Processes, std.sys.Env } {
+    if codec_start(mut v.codec, now_ms) {
+        v.page = 2
+        v.granule = 0
+        let _ = codec_offer(mut v.codec, now_ms, ogg_opus_head().view_of())
+        // The header alone earns no answer.
+        v.codec.owed_ms = .None
+    }
+    loop {
+        match v.jitter.pop(now_ms) {
+            .Wait => break
+            .Lost { count } => {
+                if v.last.is_empty() { continue }
+                let frame = freemix.network.opus_lost_frame(v.last.view_of())
+                let each = freemix.network.opus_samples(frame.view_of()) ?? 960
+                let missing = std.num.min(count, MAX_CONCEALED) * ((freemix.network.opus_samples(v.last.view_of()) ?? each) / each)
+                for _ in 0..missing { voice_page(mut v, now_ms, frame.view_of()) }
+                v.concealed += missing
+            }
+            .Packet { packet } => {
+                if freemix.network.opus_samples(packet.payload.view_of()) is .None { continue }
+                voice_page(mut v, now_ms, packet.payload.view_of())
+                v.last = packet.payload.clone()
+            }
+        }
+    }
+    codec_pump(mut v.codec, now_ms)
+    let whole = v.codec.out.len() / 2
+    for i in 0..whole {
+        let raw = std.bytes.load_u16_le(v.codec.out.view_of(), 2 * i).to_i32()
+        v.samples.push((if raw >= 32_768 { raw - 65_536 } else { raw }).to_f32() / 32_768.0)
+    }
+    v.codec.out.drop_front(whole * 2)
+    if v.samples.len() > MAX_VOICE_SAMPLES { v.samples.drop_front(v.samples.len() - MAX_VOICE_SAMPLES) }
+}
+
+/// Forgets everything received and not yet taken.
+pub fn VoiceIn.flush(mut v: VoiceIn) -> () needs { freemix.process.Processes } {
+    codec_flush(mut v.codec)
+    v.jitter = freemix.network.RtpJitterBuffer.new(256, VOICE_WAIT_MS) catch { _ => return }
+    v.last = []
+    v.samples = []
+}
+
+/// Everything decoded since the last call.
+pub fn VoiceIn.take(mut v: VoiceIn) -> Vec<f32> { std.mem.replace(mut v.samples, []) }
+pub fn VoiceIn.close(mut v: VoiceIn) -> () needs { freemix.process.Processes } { codec_close(mut v.codec) }
+
+/// How decoded pictures come out.
+@derive(Copy, Eq, Show)
+pub enum PictureForm {
+    /// RGBA, fitted into the size; the rest is clear.
+    Rgba
+    /// A baseline JPEG no larger than the size, for the page's existing picture path.
+    Jpeg
+}
+
+@derive(Copy, Eq, Show)
+pub struct PictureShape {
+    pub form: PictureForm
+    pub width: u64
+    pub height: u64
+    /// Pictures beyond this many in a second are left out.
+    pub rate: u64
+}
+
+pub struct PictureIn {
+    priv codec: Codec
+    priv fourcc: str
+    priv shape: PictureShape
+    priv jitter: freemix.network.RtpJitterBuffer
+    priv frames: freemix.network.RtpFrameAssembler
+    priv last_rtp: Option<u32>
+    priv ticks: u64
+    priv last_ms: u64
+    priv pictures: Vec<Vec<u8>>
+    priv decoded: u64
+}
+
+/// `codec` is VP8 or H.264.
+pub fn PictureIn.new(codec: freemix.network.WebrtcCodecName, shape: PictureShape) -> PictureIn fails { freemix.network.RtpError } {
+    if codec == .Opus || shape.width < 2 || shape.height < 2 || shape.width > 1920 || shape.height > 1920 || shape.rate == 0 || shape.rate > 60 {
+        fail freemix.network.RtpError.BadField
+    }
+    // A guest changes its size with its bitrate, so every picture is fitted anew.
+    let fit = "select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,0.9/${shape.rate}),scale=${shape.width}:${shape.height}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+    let args: Vec<str> = [
+        "-probesize", "32", "-analyzeduration", "0", "-flags", "low_delay", "-threads", "1",
+        "-c:v", if codec == .H264 { "h264" } else { "vp8" }, "-f", "ivf", "-i", "pipe:0", "-an", "-fps_mode", "passthrough", "-vf",
+    ]
+    match shape.form {
+        .Rgba => args.append_cloned(["${fit},format=rgba,pad=${shape.width}:${shape.height}:-1:-1:color=black@0", "-f", "rawvideo"])
+        .Jpeg => args.append_cloned([fit, "-c:v", "mjpeg", "-q:v", "5", "-pix_fmt", "yuvj420p", "-f", "mpjpeg"])
+    }
+    args.append_cloned(["-flush_packets", "1", "pipe:1"])
+    PictureIn {
+        codec: Codec { args }, fourcc: if codec == .H264 { "H264" } else { "VP80" }, shape,
+        jitter: freemix.network.RtpJitterBuffer.new(1024, PICTURE_WAIT_MS)?, frames: freemix.network.RtpFrameAssembler.new(codec),
+        last_rtp: .None, ticks: 0, last_ms: 0, pictures: [], decoded: 0,
+    }
+}
+
+pub fn PictureIn.packet(mut v: PictureIn, now_ms: u64, p: freemix.network.RtpPacket) -> () { let _ = v.jitter.push(now_ms, p) }
+
+pub fn PictureIn.pump(mut v: PictureIn, now_ms: u64) -> () needs { freemix.process.Processes, std.sys.Env } {
+    if codec_start(mut v.codec, now_ms) {
+        // The size is a placeholder; the decoder finds the true one.
+        let _ = codec_offer(mut v.codec, now_ms, ivf_header(v.fourcc, 640, 360).view_of())
+        v.codec.owed_ms = .None
+        v.frames.interrupt()
+    }
+    loop {
+        match v.jitter.pop(now_ms) {
+            .Wait => break
+            .Lost { .. } => v.frames.interrupt()
+            .Packet { packet } => for f in v.frames.push(packet) {
+                // Unwraps the 32-bit clock; a step back does not move the time.
+                if v.last_rtp is .Some(before) {
+                    let step = f.timestamp.wrapping_sub(before).to_u64()
+                    if step < 0x8000_0000 { v.ticks += step }
+                }
+                v.last_rtp = .Some(f.timestamp)
+                let at_ms = std.num.max(v.ticks / 90, v.last_ms + 1)
+                v.last_ms = at_ms
+                if !codec_offer(mut v.codec, now_ms, ivf_frame(at_ms, f.bytes.view_of()).view_of()) { v.frames.interrupt() }
+            }
+        }
+    }
+    codec_pump(mut v.codec, now_ms)
+    let good = try {
+        while picture_next(mut v)? is .Some(picture) {
+            v.decoded += 1
+            v.pictures.push(picture.clone())
+            // The newest matter: a consumer that fell behind loses the oldest.
+            if v.pictures.len() > MAX_PICTURES { v.pictures.drop_front(1) }
+        }
+        true
+    } catch { _ => false }
+    if !good { codec_fail(mut v.codec, now_ms) }
+}
+
+priv fn picture_next(mut v: PictureIn) -> Option<Vec<u8>> fails { BadStream } {
+    if v.shape.form == .Jpeg { return read_mpjpeg(mut v.codec.out)? }
+    let size = v.shape.width * v.shape.height * 4
+    if v.codec.out.len() < size { return .None }
+    let frame = v.codec.out.view_of()[0..size].to_vec()
+    v.codec.out.drop_front(size)
+    .Some(frame)
+}
+
+/// Forgets everything received and not yet taken. The next picture needs a keyframe.
+pub fn PictureIn.flush(mut v: PictureIn) -> () needs { freemix.process.Processes } {
+    codec_flush(mut v.codec)
+    v.jitter = freemix.network.RtpJitterBuffer.new(1024, PICTURE_WAIT_MS) catch { _ => return }
+    v.frames.interrupt()
+    v.pictures = []
+}
+
+/// Decoded pictures since the last call, oldest first.
+pub fn PictureIn.take(mut v: PictureIn) -> Vec<Vec<u8>> { std.mem.replace(mut v.pictures, []) }
+/// Whether the guest should be asked for a keyframe. Only once a decoder runs that could use it.
+pub fn PictureIn.needs_keyframe(v: PictureIn) -> bool { v.codec.id is .Some(_) && v.frames.needs_keyframe() }
+pub fn PictureIn.missing(mut v: PictureIn, now_ms: u64) -> Vec<u16> { v.jitter.nacks(now_ms, NACK_EVERY_MS, NACK_MOST) }
+pub fn PictureIn.close(mut v: PictureIn) -> () needs { freemix.process.Processes } { codec_close(mut v.codec) }

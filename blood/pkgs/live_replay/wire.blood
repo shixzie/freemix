@@ -18,6 +18,8 @@ pub struct ReplayWiring {
     pub fps_den: u64
     /// The worker's `export_dir`.
     pub export_dir: str
+    /// Events may refer to recordings, whose inputs need no replay grant.
+    pub recorded: bool = false
 }
 
 priv const EXPORT_ROOT: str = "/exports/"
@@ -26,7 +28,10 @@ priv const MAX_EXPORT_NAME: u64 = 200
 /// Bytes of JSON that the event lists or reels of one status may take, so that it fits
 /// `freemix.protocol.MAX_LINE_BYTES` with everything else in it.
 priv const LISTS_BUDGET: u64 = 24_000
-priv const REELS_BUDGET: u64 = 44_000
+priv const REELS_BUDGET: u64 = 53_000
+/// Reels and exports together. Reels come first, because a client has to see every one it can set;
+/// the oldest finished exports are left out when both are at their largest.
+priv const REEL_STATUS_BUDGET: u64 = 63_000
 
 priv fn wire_deck(w: ReplayWiring, input: freemix.protocol.WireInputId) -> freemix.replay.ReplayChannelId fails { LiveReplayError } {
     if w.decks.len() > 0 { if w.decks[0] == input { return .A } }
@@ -36,7 +41,8 @@ priv fn wire_deck(w: ReplayWiring, input: freemix.protocol.WireInputId) -> freem
 
 priv fn wire_angle(w: ReplayWiring, input: freemix.protocol.WireInputId) -> freemix.replay.CameraId fails { LiveReplayError } {
     let allowed = if w.cameras.is_empty() { w.settings.sources.contains(input) } else { w.cameras.contains(input) }
-    if !allowed { refuse("input ${input.value} is not recorded for replay")? }
+    // The worker checks that the event has the angle.
+    if !allowed && !(w.recorded && input.value > 0) { refuse("input ${input.value} is not recorded for replay")? }
     freemix.replay.CameraId { value: input.value }
 }
 
@@ -94,6 +100,10 @@ pub fn submit_replay(w: ReplayWiring, op: freemix.protocol.ReplayOperation) -> u
             need_sources(w)?
             if seconds != 5 && seconds != 10 && seconds != 20 { refuse("only the last 5, 10 or 20 seconds can be captured")? }
             .CaptureLast { seconds: seconds.to_u64() }
+        }
+        .CaptureRecorded { range, inputs, name } => {
+            if name is .Some(n) { check_event_name(n)? }
+            .CaptureRecorded { event: recorded_event(w, range, inputs, name)? }
         }
         .RenameEvent { event, name } => {
             check_event_name(name)?
@@ -172,8 +182,8 @@ priv fn build_reel(w: ReplayWiring, spec: freemix.protocol.ReelSpec, rate: TickR
     for i in 0..spec.clips.len() {
         let c = spec.clips[i]
         freemix.replay.ReelTimeline.push(mut r, freemix.replay.ReelClipSpec {
-            id: freemix.replay.HighlightId { value: i + 1 }, event_id: wire_event(c.event)
-            angle: freemix.replay.CameraId { value: c.angle.value }
+            id: if c.id is .Some(id) { freemix.replay.HighlightId { value: id } } else { freemix.replay.unnamed_clip(i) }
+            event_id: wire_event(c.event), angle: freemix.replay.CameraId { value: c.angle.value }
             trim_in_nanos: tick_ns(rate, c.trim_in_frames.to_u64()), trim_out_nanos: tick_ns(rate, c.trim_out_frames.to_u64())
             speed: freemix.replay.ReelSpeed.new(c.speed_percent.to_u64(), 100)?, reverse: c.reverse
             transition_in: if c.dissolve_frames == 0 { .Cut } else { .Dissolve { frames: c.dissolve_frames.to_u64() } }
@@ -193,6 +203,12 @@ pub fn submit_reel(w: ReplayWiring, op: freemix.protocol.ReelOperation) -> u64 n
         .Edit { edit } => .EditReel {
             id: freemix.replay.ReelId { value: edit.reel }, base: edit.base, name: edit.name.clone(), timeline: wire_reel(w, edit.spec())?
         },
+        .Clip { edit } => {
+            if edit.change is .Replace { clip } { let _ = wire_angle(w, clip.angle)? }
+            .EditClip { edit }
+        }
+        .Undo => .ReelHistory { forward: false },
+        .Redo => .ReelHistory { forward: true },
         .Delete { reel } => .RemoveReel { reel: freemix.replay.ReelId { value: reel } },
         .Export { job, reel, destination } => {
             if job == 0 { refuse("the export job must not be zero")? }
@@ -207,12 +223,19 @@ pub fn submit_reel(w: ReplayWiring, op: freemix.protocol.ReelOperation) -> u64 n
     ReplayDesk.submit(action)?
 }
 
+/// New clips have no ID yet, so they are told by their place.
+priv fn clip_text(id: freemix.replay.HighlightId) -> str {
+    if id.is_named() { "clip ${id.value}" } else { "clip number ${id.value - freemix.replay.UNNAMED_CLIP}" }
+}
+
 priv fn reel_text(e: freemix.replay.ReelError) -> str {
     match e {
         .UnknownEvent(id) => "there is no event ${id.value}",
-        .AngleNotInEvent { event, camera } => "event ${event.value} has no angle ${camera.value}",
-        .TrimLeavesNoMedia(clip) => "the trims of clip ${clip.value} leave nothing",
-        .TransitionTooLong { clip, available, .. } => "clip ${clip.value} can dissolve for at most ${available} frames",
+        .AngleNotInEvent { event, camera } => "event ${event.value} has no angle ${camera.input()}",
+        .TrimLeavesNoMedia(clip) => "the trims of ${clip_text(clip)} leave nothing",
+        .TransitionTooLong { clip, available, .. } => "${clip_text(clip)} can dissolve for at most ${available} frames",
+        .UnknownClip(clip) => "${clip_text(clip)} is not in the reel; read the reel again",
+        .FirstClipTransition(_) => "the first clip cannot dissolve",
         .ReelTooLong { maximum } => "the reel is longer than ${maximum} frames",
         _ => "the reel cannot be built from its events",
     }
@@ -230,7 +253,7 @@ priv fn wire_text(s: str) -> str {
 /// A failure as text for a client: one short line that never holds a path of this machine.
 pub fn replay_error_text(e: LiveReplayError) -> str {
     match e {
-        .Refused { detail } => wire_text(detail),
+        .Refused { detail } | .NotYet { detail } => wire_text(detail),
         .BadPath { detail } => wire_text("export destination: ${detail}"),
         .ReelInUse { reel } => "reel ${reel.value} uses this event",
         .Busy => "too many replay commands are waiting",
@@ -264,7 +287,7 @@ priv fn frames_of(r: TickRate, range: freemix.replay.TimelineRange) -> (u64, u64
 
 priv fn fits_u32(x: u64) -> bool { x <= 4_294_967_295 }
 
-priv fn wire_input(c: freemix.replay.CameraId) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value: c.value } }
+priv fn wire_input(c: freemix.replay.CameraId) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value: c.input() } }
 
 priv fn wire_input_option(c: Option<freemix.replay.CameraId>) -> Option<freemix.protocol.WireInputId> {
     let .Some(x) = c else { return .None }
@@ -372,6 +395,7 @@ pub fn replay_status(
             id: e.id.value.to_u32()
             name: if freemix.protocol.replay_event_name_is_valid(e.name) { e.name.clone() } else { "Event ${e.id.value}" }
             in_frame: from, out_frame: end, angles, complete: !library.incomplete.contains(e.id)
+            recorded: recorded_range(library.recordings, e)
         })
     }
 
@@ -414,6 +438,7 @@ priv fn reel_wire_clip(r: TickRate, c: freemix.replay.ReelClipSpec) -> Option<fr
         event: c.event_id.value.to_u32(), angle: wire_input(c.angle), trim_in_frames: trim_in.to_u32()
         trim_out_frames: trim_out.to_u32(), speed_percent: percent.to_u8(), reverse: c.reverse
         dissolve_frames: c.transition_in.frames().to_u32()
+        id: if c.id.value > 0 && c.id.value <= freemix.protocol.MAX_REEL_CLIP_ID { .Some(c.id.value) } else { .None }
     })
 }
 
@@ -498,7 +523,11 @@ pub fn reel_status(
         for i in 0..library.exports.len() {
             let x = library.exports[library.exports.len() - 1 - i].clone()
             if x.state.is_terminal() != ended || exports.len() >= freemix.protocol.MAX_REEL_EXPORTS { continue }
-            exports.push(wire_export(w, x, step))
+            let row = wire_export(w, x, step)
+            let size = std.json.encode<freemix.protocol.ReelExportStatus>(row).len() + 1
+            if used + size > REEL_STATUS_BUDGET { continue }
+            used += size
+            exports.push(row)
         }
     }
     freemix.protocol.ReelStatusMessage { server: server.clone(), sequence, request_id: good_request(request_id), reels, exports }

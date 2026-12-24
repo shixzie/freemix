@@ -65,7 +65,10 @@ priv fn grant_screen(mut host: ScreenLive, row: freemix.model.Input, ticket: Inp
         return
     }
     let target = try {
-        if !config.window.trim().is_empty() {
+        if config.window.starts_with("pipewire:") {
+            // A video node by name, because its number changes with the others.
+            freemix.devices.ScreenTarget.Display(freemix.devices.probe(.Screen, config.window)?)
+        } else if !config.window.trim().is_empty() {
             freemix.devices.ScreenTarget.Window(pick_screen_window(freemix.devices.screen_windows()?, config.window)?)
         } else {
             let displays = freemix.devices.discover(.Screen)?

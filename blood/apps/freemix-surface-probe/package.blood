@@ -1,0 +1,12 @@
+/// `freemix-surface-probe`: the daemon's Linux MIDI ports and control surface desk as their own process, for evidence only.
+Package {
+    name: "freemix-surface-probe"
+    src: "."
+    entry: "freemix_surface_probe.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.automation" }
+        Dep { name: "freemix.raw_midi", allow_ffi: true, caps: [.Fs] }
+    ]
+}

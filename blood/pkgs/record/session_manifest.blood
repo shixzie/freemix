@@ -1,0 +1,282 @@
+namespace freemix.record
+
+// What post-production needs to line a session's files up. All offsets count
+// show frames from the session's first frame, and an end is exclusive. What
+// is not known is null: nothing here is ever estimated.
+
+pub const SESSION_SCHEMA: u64 = 1
+pub const SESSION_PREFIX: str = "freemix-session-"
+pub const SESSION_SUFFIX: str = ".json"
+pub const MAX_SESSION_TAKES: u64 = 1024
+pub const MAX_SESSION_GAPS: u64 = 4096
+pub const MAX_SESSION_SWITCHES: u64 = 20_000
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SessionState {
+    /// Being written, or interrupted if no recorder runs any more.
+    Recording
+    Complete
+    /// Interrupted, then completed from what was on disk.
+    Recovered
+    /// The manifest itself was lost. Only the files' own data is in it.
+    Rebuilt
+}
+
+@derive(Eq, Show, std.Json)
+pub enum SessionRole {
+    /// The finished Program picture and mix.
+    Program { recorder: u64 }
+    /// A recorder bound to a project output.
+    Output { recorder: u64, output: u64 }
+    /// One input before the mixer, with its name when recording began.
+    Iso { input: u64, name: str }
+    Unknown
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SessionGapKind {
+    /// No picture arrived. The file has black frames here.
+    SourceLost
+    /// No sound arrived. The file has silence here.
+    SoundLost
+    /// The show skipped these frames. The file does not contain them, so
+    /// everything after them is that much earlier in the file.
+    FramesMissing
+    /// This recorder was not running between its previous file and this one.
+    Restarted
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SessionGap {
+    pub kind: SessionGapKind
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SessionFileState {
+    Recording
+    /// Finalized with every frame that was given to it.
+    Complete
+    /// Playable as far as `frames` says, but it ended early or was interrupted.
+    Incomplete
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SessionVideo {
+    pub codec: str
+    pub width: u64
+    pub height: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SessionSound {
+    pub name: str
+    pub codec: str
+    /// `mono`, `stereo` or a count such as `6 channels`.
+    pub layout: str
+    pub channels: u64
+    pub sample_rate: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SessionFile {
+    /// Files with one number are consecutive parts of one recording, which
+    /// continues in another file when its disk fails or fills up.
+    pub take: u64
+    pub part: u64
+    pub role: SessionRole
+    /// Relative to the manifest's directory.
+    pub file: str
+    pub wav: Option<str> = .None
+    /// The name the EDL uses for this file.
+    pub reel: str
+    pub state: SessionFileState
+    /// Why the recording ended, as a fixed token.
+    pub reason: Option<str> = .None
+    /// The timecode inside the file.
+    pub start_timecode: str
+    /// Null for a later part that began after the last known gap.
+    pub start: Option<u64>
+    pub end: Option<u64>
+    /// Frames missing earlier in the same take. A later part's own timecode
+    /// is behind the session by this many frames.
+    @std.Json(omit_empty: true) pub behind: Option<u64> = .None
+    pub frames: Option<u64>
+    pub video: Option<SessionVideo>
+    /// The tracks in the file. The WAV holds the first one as 24-bit PCM.
+    pub audio: Option<Vec<SessionSound>>
+    pub size: Option<u64>
+    /// Of the whole finished file. Null when it was not computed while recording.
+    pub sha256: Option<str>
+    pub gaps: Vec<SessionGap>
+    /// Every gap before this offset is listed.
+    pub gaps_known_to: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub enum SessionSource {
+    Input { input: u64, name: str }
+    /// Another mixer's Program.
+    Mix { mix: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SessionSwitch {
+    /// The first frame of the new source, or of the transition to it.
+    pub at: u64
+    pub source: SessionSource
+    /// A transition style; null for a cut.
+    pub effect: Option<str> = .None
+    pub duration: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SessionManifest {
+    pub schema: u64
+    pub session: str
+    pub state: SessionState
+    pub fps_num: u64
+    pub fps_den: u64
+    pub drop_frame: bool
+    /// The time of day of the session's first frame in the machine's zone.
+    pub start_timecode: str
+    pub start_unix_ms: Option<u64>
+    pub utc_offset_s: Option<i64>
+    pub files: Vec<SessionFile>
+    /// What was on Program. The first entry is the source at frame 0.
+    pub switches: Vec<SessionSwitch>
+    /// Every switch before this offset is listed.
+    pub switches_known_to: u64
+}
+
+@derive(Eq, Show)
+pub enum SessionManifestError {
+    /// Not JSON of this shape.
+    Format
+    Schema { found: u64 }
+    /// Well formed but contradictory.
+    Invalid { detail: str }
+}
+
+pub fn session_leaf(id: str) -> str { "${SESSION_PREFIX}${id}${SESSION_SUFFIX}" }
+
+/// The session ID in a manifest's filename.
+pub fn session_of_leaf(leaf: str) -> Option<str> {
+    if !leaf.starts_with(SESSION_PREFIX) || !leaf.ends_with(SESSION_SUFFIX) ||
+        leaf.len() <= SESSION_PREFIX.len() + SESSION_SUFFIX.len() { return .None }
+    let id: str = leaf[SESSION_PREFIX.len()..leaf.len() - SESSION_SUFFIX.len()].clone()
+    if valid_session_id(id) { .Some(id) } else { .None }
+}
+
+priv fn valid_session_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for b in std.bytes.of_str(id) {
+        if !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '-') { return false }
+    }
+    true
+}
+
+pub fn encode_session(m: SessionManifest) -> str { "${std.json.encode(m)}\n" }
+
+pub fn decode_session(text: str) -> SessionManifest fails { SessionManifestError } {
+    let m = std.json.decode<SessionManifest>(text) catch { _ => fail SessionManifestError.Format }
+    check_session(m)?
+    move m
+}
+
+priv fn wrong(detail: str) fails { SessionManifestError } { fail SessionManifestError.Invalid { detail: detail.clone() } }
+
+/// Frames of `gaps` that the file lacks in `[from, to)`.
+pub fn session_missing(gaps: [SessionGap], from: u64, to: u64) -> u64 {
+    let n = 0u64
+    for g in gaps {
+        if g.kind != .FramesMissing { continue }
+        n += std.num.min<u64>(g.end, to).saturating_sub(std.num.max<u64>(g.start, from))
+    }
+    n
+}
+
+/// The same manifest as seen from another directory.
+pub fn rebase_session(m: SessionManifest, from: str, to: str) -> Option<SessionManifest> {
+    let out = m.clone()
+    for f in mut out.files {
+        let path = absolute_path(from, f.file) ?? return .None
+        f.file = relative_path(to, path)
+        if f.wav is .Some(name) {
+            let sound = absolute_path(from, name) ?? return .None
+            f.wav = .Some(relative_path(to, sound))
+        }
+    }
+    .Some(out)
+}
+
+pub fn check_session(m: SessionManifest) fails { SessionManifestError } {
+    if m.schema != SESSION_SCHEMA { fail SessionManifestError.Schema { found: m.schema } }
+    if !valid_session_id(m.session) { wrong("session ID")? }
+    let day = timecode_day(m.fps_num, m.fps_den)
+    if day == 0 || m.drop_frame != timecode_drops(m.fps_num, m.fps_den) { wrong("frame rate")? }
+    let .Some(zero) = timecode_number(m.start_timecode, m.fps_num, m.fps_den) else { return wrong("start timecode")? }
+    if m.files.len() > MAX_SESSION_TAKES * 4 || m.switches.len() > MAX_SESSION_SWITCHES { wrong("too many entries")? }
+    for f in m.files {
+        if f.file.is_empty() || f.file.starts_with("/") { wrong("a file name is not relative")? }
+        for b in std.bytes.of_str(f.file) { if b < 32 || b == 127 { wrong("a file name has a control character")? } }
+        let .Some(label) = timecode_number(f.start_timecode, m.fps_num, m.fps_den) else { return wrong("a file's timecode")? }
+        let start = f.start ?? 0
+        if start > 0x7FFF_FFFF_FFFF { wrong("a start is out of range")? }
+        if f.start is .Some(_) && (zero + start % day + day - (f.behind ?? 0) % day) % day != label {
+            wrong("a file's timecode is not at its start")?
+        }
+        if f.start is .None && f.end is .Some(_) { wrong("a file has an end without a start")? }
+        if f.gaps.len() > MAX_SESSION_GAPS { wrong("too many gaps")? }
+        let last: [u64; 4] = [0; 4]
+        for g in f.gaps {
+            if g.start >= g.end { wrong("an empty gap")? }
+            let row: u64 = match g.kind { .SourceLost => 0, .SoundLost => 1, .FramesMissing => 2, .Restarted => 3 }
+            if g.start < last[row] { wrong("gaps overlap")? }
+            last[row] = g.end
+            if g.kind == .Restarted { if f.start != .Some(g.end) { wrong("a restart is not before its file")? } }
+            else if g.start < start { wrong("a gap is outside its file")? }
+        }
+        if f.end is .Some(end) {
+            if end < start { wrong("a file ends before it starts")? }
+            if f.frames is .Some(n) && f.gaps_known_to >= end && n + session_missing(f.gaps, start, end) != end - start {
+                wrong("a file's length does not match its frames")?
+            }
+        }
+    }
+    for i in 1..m.switches.len() { if m.switches[i].at < m.switches[i - 1].at { wrong("switches are out of order")? } }
+}
+
+/// `path` as seen from directory `from`. Both are absolute, without `.` or `..`.
+pub fn relative_path(from: str, path: str) -> str {
+    let a: Vec<str> = []
+    for part in std.text.split(from, "/") { if part.len() > 0 { a.push(part.clone()) } }
+    let b: Vec<str> = []
+    for part in std.text.split(path, "/") { if part.len() > 0 { b.push(part.clone()) } }
+    let same = 0u64
+    while same < a.len() && same + 1 < b.len() && a[same] == b[same] { same += 1 }
+    let out: Vec<str> = []
+    for _ in same..a.len() { out.push("..") }
+    for part in b[same..] { out.push(part.clone()) }
+    std.text.join(out, "/")
+}
+
+/// Undoes `relative_path`, `.None` for anything it would not have made.
+pub fn absolute_path(from: str, relative: str) -> Option<str> {
+    if relative.is_empty() || relative.starts_with("/") { return .None }
+    let out: Vec<str> = []
+    for part in std.text.split(from, "/") { if part.len() > 0 { out.push(part.clone()) } }
+    let named = false
+    for part in std.text.split(relative, "/") {
+        if part.is_empty() || part == "." { return .None }
+        if part == ".." {
+            if named || out.try_pop().is_none() { return .None }
+            continue
+        }
+        named = true
+        out.push(part.clone())
+    }
+    if !named { return .None }
+    .Some("/${std.text.join(out, "/")}")
+}

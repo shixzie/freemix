@@ -419,7 +419,8 @@ test "title layout: hostile feature counts and long mark runs stay bounded" {
         put16(mut hostile, 0)
     }
     let assets = face_assets(block_font([block(600, 0, 500, 500)], map_of([65]), [(TAG_GPOS, hostile)]))?
-    assert assets.fonts[0].face.pair_subtables.len() <= MAX_LAYOUT_SUBTABLES
+    let font = assets.fonts[0].face.layout.clone()
+    assert ShapePlan.read(assets.fonts[0].face.data, font, 0, layout_tag("latn"), false).places.len() <= MAX_STAGE_LOOKUPS
     let _ = draw(assets, "AAAA")?
     let stacked = std.bytes.Bytes.new()
     stacked.push_str("e")

@@ -1,0 +1,238 @@
+namespace freemix.wasm
+
+// Runs the converted files of the official test suite. A check that does not
+// apply is never silent: every file's test states how many checks passed and
+// what was left out and why.
+
+priv struct SpecModule { name: str, program: WasmProgram, instance: WasmInstance }
+
+@derive(Eq, Show)
+priv struct SpecCount { why: str, count: u64 }
+
+priv struct SpecRun {
+    modules: Vec<SpecModule>
+    current: Option<u64>
+    passed: u64
+    failures: Vec<str>
+    left_out: Vec<SpecCount>
+    /// Why the module at hand could not be used, if it could not.
+    refused: str
+    /// Set once a module that writes to another one's table was left out. The
+    /// modules it would have changed are the ones named from outside.
+    unlinked: bool = false
+}
+
+priv fn spec_limits() -> WasmLimits { WasmLimits { pages: 2_048 } }
+
+priv fn spectest() -> WasmImports {
+    let out = WasmImports { memory: .Some(("spectest", "memory", WasmLimit { min: 1, max: .Some(2) })),
+        table: .Some(("spectest", "table", WasmLimit { min: 10, max: .Some(20) })) }
+    let prints: Vec<(str, Vec<u8>)> = [("print", []), ("print_i32", [WASM_I32]), ("print_i64", [WASM_I64]), ("print_f32", [WASM_F32]),
+        ("print_f64", [WASM_F64]), ("print_i32_f32", [WASM_I32, WASM_F32]), ("print_f64_f64", [WASM_F64, WASM_F64])]
+    for (name, params) in prints {
+        out.funcs.push(WasmHostFunc { module: "spectest", name: name.clone(), ty: WasmFuncType { params: params.clone(), results: [] } })
+    }
+    let globals: Vec<(str, u8, u64)> = [("global_i32", WASM_I32, 666), ("global_i64", WASM_I64, 666),
+        ("global_f32", WASM_F32, canon_f32(666.6)), ("global_f64", WASM_F64, canon_f64(666.6))]
+    for (name, ty, value) in globals {
+        out.globals.push(WasmGlobalValue { module: "spectest", name: name.clone(), ty: WasmGlobalType { ty, mutable: false }, value })
+    }
+    out
+}
+
+priv fn spec_bytes(text: str) -> Vec<u8> { std.enc.base64_decode_vec(text, .Standard) ?? [] }
+
+priv fn spec_text(packed: str) -> str {
+    let raw = std.compress.deflate.inflate_raw(spec_bytes(packed), 16_000_000) ?? []
+    std.bytes.to_str(raw) ?? ""
+}
+
+priv fn spec_leave_out(mut run: SpecRun, why: str, n: u64 = 1) {
+    for i in 0..run.left_out.len() {
+        if run.left_out[i].why == why {
+            run.left_out[i].count += n
+            return
+        }
+    }
+    run.left_out.push(SpecCount { why: why.clone(), count: n })
+}
+
+priv fn spec_rest(words: Vec<str>) -> str {
+    let out = ""
+    for i in 2..words.len() { out = if i == 2 { words[i].clone() } else { "${out} ${words[i]}" } }
+    out
+}
+
+priv fn spec_hex(text: str) -> u64 {
+    let out: u64 = 0
+    let bytes: [u8] = text
+    for b in bytes[1..] { out = (out << 4) | (std.enc.hex_nibble(b) ?? 0).to_u64() }
+    out
+}
+
+priv fn spec_same(want: str, got: u64) -> bool {
+    match want {
+        "fn" => (got & 0x7fff_ffff) == 0x7fc0_0000,
+        "Fn" => (got & 0x7fff_ffff_ffff_ffff) == 0x7ff8_0000_0000_0000,
+        "fa" => (got & 0x7fc0_0000) == 0x7fc0_0000,
+        "Fa" => (got & 0x7ff8_0000_0000_0000) == 0x7ff8_0000_0000_0000,
+        _ => spec_hex(want) == got,
+    }
+}
+
+/// Runs to the end. The spectest functions take values and give none.
+priv fn spec_finish(mut m: WasmInstance, p: WasmProgram) -> WasmOutcome {
+    while true {
+        let out = m.run(p, 400_000_000)
+        if out is .Host { .. } {
+            if (try m.answer(p, [])).is_err() { return out }
+            continue
+        }
+        return out
+    }
+    .Done
+}
+
+/// An instance whose start function has run, or why there is none.
+priv fn spec_start(p: WasmProgram) -> Result<WasmInstance, str> {
+    let made = try wasm_instantiate(p, spectest())
+    match move made {
+        .Err(why) => .Err("link: ${why.describe()}"),
+        .Ok(.Err(trap)) => .Err("trap: ${trap.describe()}"),
+        .Ok(.Ok(instance)) => {
+            let m = instance.clone()
+            if (try m.begin_start(p)) is .Ok(true) {
+                let out = spec_finish(mut m, p)
+                if out is .Trapped(why) { return .Err("trap: ${why.describe()}") }
+                if !(out is .Done) { return .Err("start did not end") }
+            }
+            .Ok(m)
+        },
+    }
+}
+
+priv fn spec_trap_matches(text: str, trap: WasmTrap) -> bool {
+    match trap {
+        .Unreachable => text == "unreachable",
+        .TableOutOfBounds => text.starts_with("undefined") || text.starts_with("out of bounds table"),
+        _ => text.starts_with(trap.describe()),
+    }
+}
+
+/// `None` when the action's module was left out.
+priv fn spec_act(mut run: SpecRun, words: Vec<str>) -> Option<(WasmOutcome, Vec<u64>)> {
+    let at: Option<u64> = run.current
+    if words[1] != "-" {
+        if run.unlinked {
+            run.refused = "imports from another module"
+            return .None
+        }
+        at = .None
+        for i in 0..run.modules.len() { if run.modules[i].name == words[1] { at = .Some(i) } }
+    }
+    let .Some(i) = at else { return .None }
+    let name = ""
+    std.enc.push_percent_decode_lossy(mut name, words[2][1..].clone())
+    let p = run.modules[i].program.clone()
+    if words[0] == "g" {
+        for e in p.exports {
+            if e.name == name && e.kind is .Global { return .Some((.Done, [run.modules[i].instance.globals[e.index.to_u64()]])) }
+        }
+        return .Some((.OutOfFuel, []))
+    }
+    let .Some(f) = p.export_func(name) else { return .Some((.OutOfFuel, [])) }
+    let args: Vec<u64> = []
+    for w in words[3..] { args.push(spec_hex(w)) }
+    if (try run.modules[i].instance.begin(p, f, args)).is_err() { return .Some((.OutOfFuel, [])) }
+    let out = spec_finish(mut run.modules[i].instance, p)
+    let results: Vec<u64> = []
+    if out is .Done && p.func_type(f) is .Some(ty) {
+        for k in 0..ty.results.len() { results.push(run.modules[i].instance.result(k)) }
+    }
+    .Some((out, results))
+}
+
+priv fn spec_line(mut run: SpecRun, line: str) {
+    let words: Vec<str> = []
+    for w in line.split(" ") { words.push(w.clone()) }
+    let kind = words[0].clone()
+    if kind == "F" { return }
+    if kind == "S" { return spec_leave_out(mut run, spec_rest(words), std.num.parse_u64(words[1]) ?? 0) }
+    if kind == "K" { return spec_leave_out(mut run, "register") }
+    if kind == "M" {
+        run.current = .None
+        match (try wasm_load(spec_bytes(words[2]), spec_limits())) {
+            .Err(.Unsupported { feature, .. }) => {
+                run.refused = feature.clone()
+                spec_leave_out(mut run, "module with ${feature}")
+            },
+            .Err(.TooLarge { what, .. }) => {
+                run.refused = what.clone()
+                spec_leave_out(mut run, "module with too many ${what}")
+            },
+            .Err(why) => run.failures.push("module: ${why.describe()}"),
+            .Ok(p) => match spec_start(p) {
+                .Ok(m) => {
+                    run.modules.push(SpecModule { name: words[1].clone(), program: p.clone(), instance: m.clone() })
+                    run.current = .Some(run.modules.len() - 1)
+                    run.passed += 1
+                },
+                .Err(why) => {
+                    // Modules that import from each other are not a feature here.
+                    if why.starts_with("link: nothing provides") {
+                        run.refused = "imports from another module"
+                        run.unlinked = true
+                        spec_leave_out(mut run, "module with imports from another module")
+                    } else { run.failures.push("module: ${why}") }
+                },
+            },
+        }
+        return
+    }
+    let split = line.split(" > ")
+    if kind == "R" || kind == "A" || kind == "T" {
+        let act: Vec<str> = []
+        for w in split[0].split(" ") { act.push(w.clone()) }
+        let done = spec_act(mut run, act[1..].to_vec())
+        let .Some(found) = done else {
+            let why = "check on a module with ${run.refused}"
+            return spec_leave_out(mut run, why)
+        }
+        let good = if kind == "T" {
+            if found.0 is .Trapped(trap) { spec_trap_matches(split[1], trap) } else { false }
+        } else if kind == "A" { found.0 is .Done } else {
+            let want: Vec<str> = []
+            if split.len() > 1 { for w in split[1].split(" ") { if w != "" { want.push(w.clone()) } } }
+            let same = found.0 is .Done && want.len() == found.1.len()
+            if same { for k in 0..want.len() { if !spec_same(want[k], found.1[k]) { same = false } } }
+            same
+        }
+        if good { run.passed += 1 } else { run.failures.push("${line} got ${found.0} ${found.1}") }
+        return
+    }
+    let text = spec_rest(words)
+    let loaded = try wasm_load(spec_bytes(words[1]), spec_limits())
+    let verdict = match loaded {
+        .Err(.Malformed { .. }) => "B",
+        .Err(.Invalid { .. }) => "V",
+        .Err(.Unsupported { feature, .. }) => { spec_leave_out(mut run, "refusal of a module with ${feature}")
+            return },
+        .Err(why) => why.describe(),
+        .Ok(p) => match spec_start(p) { .Ok(_) => "ran", .Err(why) => if why.starts_with("link") { "L" } else { "U" } },
+    }
+    if verdict == kind { run.passed += 1 } else { run.failures.push("${kind} ${text} (${words[1].len()}) got ${verdict}: ${loaded.is_ok()}") }
+}
+
+/// `passed N`, then what was left out, then the first failures.
+priv fn spec_file(packed: str) -> str {
+    let run = SpecRun { modules: [], current: .None, passed: 0, failures: [], left_out: [], refused: "" }
+    for line in spec_text(packed).split("\n") { if line != "" { spec_line(mut run, line) } }
+    if !run.failures.is_empty() { return "FAILED ${run.failures.len()}: ${run.failures[0].len()} ${run.failures[0][0..std.num.min(run.failures[0].len(), 150)]}" }
+    let out = "passed ${run.passed}"
+    for s in run.left_out { out = "${out}; ${s.count} ${s.why}" }
+    if !run.failures.is_empty() {
+        out = "${out}; FAILED ${run.failures.len()}"
+        for i in 0..std.num.min(run.failures.len(), 4) { out = "${out} | ${run.failures[i]}" }
+    }
+    out
+}

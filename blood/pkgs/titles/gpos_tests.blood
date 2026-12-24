@@ -1,0 +1,131 @@
+namespace freemix.titles
+
+// Positioning rules, over the block faces of `layout_tests` and `shape_tests`.
+// Glyphs 1, 2, 3, ... stand for a, b, c, ..., and each is 600 units wide.
+
+priv fn placed_by(rules: [(str, u64, u64, Vec<u8>)], letters: u64) -> TitleAssets fails { TitleAssetError } {
+    let chars: Vec<u32> = []
+    for i in 0..letters { chars.push(97 + i.to_u32()) }
+    rule_face(chars, 0, [(TAG_GPOS, rules_of("latn", rules).1)].to_vec())?
+}
+
+/// Where each glyph is drawn, from the start of the line, and how high, with
+/// the width of the whole line last.
+priv fn spots(assets: TitleAssets, text: str) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    let pen: i64 = 0
+    for g in shape_text(assets, [0u64], text, "").glyphs {
+        out.push((pen + g.kern, g.dy))
+        pen += g.kern + g.advance.to_i64()
+    }
+    out.push((pen, 0))
+    out
+}
+
+/// Moves glyph `glyph` by a value record of all four plain fields.
+priv fn move_rule(glyph: u64, value: [i64; 4]) -> Vec<u8> {
+    let out = words([1, 14, 15])
+    for v in value { put16(mut out, wrapped16(v)) }
+    for word in [1u64, 1, glyph] { put16(mut out, word) }
+    out
+}
+
+test "gpos: single rules of both formats move glyphs and change advances" {
+    let one = placed_by([("kern", 1u64, 0u64, move_rule(2, [30, -40, 50, 0]))], 3)?
+    assert spots(one, "abc") == [(0i64, 0i64), (630, -40), (1_250, 0), (1_850, 0)].to_vec()
+    // At the end of the line the changed advance is still part of its width.
+    assert spots(one, "ab") == [(0i64, 0i64), (630, -40), (1_250, 0)].to_vec()
+    // One value for each glyph: b up by 70, c up by 90 and narrower by 100.
+    let each = words([2, 16, 6, 2, 70, 0, 90, wrapped16(-100), 1, 2, 2, 3])
+    let two = placed_by([("dist", 1u64, 0u64, each)], 3)?
+    assert spots(two, "abcb") == [(0i64, 0i64), (600, 70), (1_200, 90), (1_700, 70), (2_300, 0)].to_vec()
+}
+
+test "gpos: a pair may move its second glyph, which then starts no pair" {
+    // a and b by glyph: a loses 100, b goes up by 60 and loses 10.
+    let both = words([1, 22, 4, 6, 1, 12, 1, 2, wrapped16(-100), 60, wrapped16(-10), 1, 1, 1])
+    let assets = placed_by([("kern", 2u64, 0u64, both)], 2)?
+    assert spots(assets, "aba") == [(0i64, 0i64), (500, 60), (1_090, 0), (1_690, 0)].to_vec()
+}
+
+test "gpos: contextual rules of all three formats place only what they match" {
+    let nudge = move_rule(2, [0, 200, 0, 0])
+    // b after a, in every way of writing it; the classes also
+    // take b after c.
+    let by_glyph = words([1, 22, 1, 8, 1, 4, 2, 1, 2, 1, 1, 1, 1, 1])
+    let by_class = words([2, 26, 34, 2, 0, 12, 1, 4, 2, 1, 2, 1, 1, 1, 2, 1, 3, 1, 1, 4, 1, 2, 1, 2])
+    let by_set = words([3, 2, 1, 14, 20, 1, 1, 1, 1, 1, 1, 1, 2])
+    let rules = [by_glyph, by_class, by_set]
+    for which in 0..3u64 {
+        let assets = placed_by([("kern", 7u64, 0u64, rules[which].clone()), ("zzzz", 1u64, 0u64, nudge.clone())], 4)?
+        assert spots(assets, "ab") == [(0i64, 0i64), (600, 200), (1_200, 0)].to_vec()
+        assert spots(assets, "bdb") == [(0i64, 0i64), (600, 0), (1_200, 0), (1_800, 0)].to_vec()
+        assert spots(assets, "cb") == [(0i64, 0i64), (600, if which == 1 { 200i64 } else { 0 }), (1_200, 0)].to_vec()
+    }
+    let chain_coverage = words([3, 1, 20, 1, 26, 1, 32, 1, 0, 1, 1, 1, 1, 1, 1, 2, 1, 1, 3])
+    let chain_glyphs = words([1, 28, 1, 8, 1, 4, 1, 1, 1, 1, 3, 1, 0, 1, 1, 1, 2])
+    let chain_classes = words([2, 36, 42, 50, 58, 2, 0, 16, 1, 4, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 2, 1, 1, 1, 1, 1, 2, 1, 1, 1, 3, 1, 1])
+    for rule in [chain_coverage, chain_glyphs, chain_classes] {
+        let direct = placed_by([("kern", 8u64, 0u64, rule.clone()), ("zzzz", 1u64, 0u64, nudge.clone())], 4)?
+        let wide = placed_by([("kern", 9u64, 0u64, extension_of(8, rule.clone())), ("zzzz", 9u64, 0u64, extension_of(1, nudge.clone()))], 4)?
+        for assets in [direct, wide] {
+            assert spots(assets, "abc") == [(0i64, 0i64), (600, 200), (1_200, 0), (1_800, 0)].to_vec()
+            assert spots(assets, "bbc") == [(0i64, 0i64), (600, 0), (1_200, 0), (1_800, 0)].to_vec()
+            assert spots(assets, "ab") == [(0i64, 0i64), (600, 0), (1_200, 0)].to_vec()
+        }
+    }
+}
+
+test "gpos: a contextual rule may run a pair rule or another contextual one" {
+    let pair = words([1, 18, 4, 0, 1, 12, 1, 3, wrapped16(-250), 1, 1, 2])
+    // After a, b and c kern; the outer rule reaches the pair through another.
+    let inner = words([3, 2, 1, 14, 20, 0, 2, 1, 1, 2, 1, 1, 3])
+    let outer = words([3, 1, 18, 1, 24, 0, 1, 0, 1, 1, 1, 1, 1, 1, 2])
+    let assets = placed_by([("kern", 8u64, 0u64, outer), ("zzzz", 7u64, 0u64, inner), ("zzzz", 2u64, 0u64, pair)], 3)?
+    assert spots(assets, "abc") == [(0i64, 0i64), (600, 0), (950, 0), (1_550, 0)].to_vec()
+    assert spots(assets, "bbc") == [(0i64, 0i64), (600, 0), (1_200, 0), (1_800, 0)].to_vec()
+}
+
+test "gpos: rules without end are cut short, reported, and move nothing far" {
+    // This rule runs itself for ever, and so twice at every level.
+    let looped = words([3, 1, 2, 16, 0, 0, 0, 0, 1, 1, 1])
+    let endless = placed_by([("kern", 7u64, 0u64, looped)], 1)?
+    assert issues_of(endless, "aaa").contains(TextShapeIssue.DamagedRules)
+    let long = std.bytes.Bytes.new()
+    for _ in 0..1_000 { long.push_str("a") }
+    let text = long.to_str()?
+    assert shaped_glyphs(endless, text).len() == 1_000 && !issues_of(endless, text).is_empty()
+    // A rule that says it is longer than the table.
+    let short = placed_by([("kern", 7u64, 0u64, words([3, 200, 0, 8, 1, 1, 1]))], 1)?
+    assert spots(short, "aa").len() == 3 && issues_of(short, "aa") == [TextShapeIssue.DamagedRules].to_vec()
+}
+
+test "gpos: damaged positioning tables never trap" {
+    let nudge = move_rule(2, [30, 200, 10, 0])
+    let curs = words([1, 26, 2, 0, 14, 20, 0, 1, 0, 100, 1, 500, 0, 1, 2, 1, 2])
+    let rules = rules_of("latn", [
+        ("kern", 8u64, 0u64, words([3, 1, 20, 1, 26, 1, 32, 1, 0, 1, 1, 1, 1, 1, 1, 2, 1, 1, 3])),
+        ("dist", 7u64, 0u64, words([2, 26, 34, 2, 0, 12, 1, 4, 2, 1, 2, 1, 1, 1, 2, 1, 3, 1, 1, 4, 1, 2, 1, 2])),
+        ("kern", 9u64, 0u64, extension_of(2, pair_classes())), ("curs", 3u64, 1u64, curs), ("zzzz", 1u64, 0u64, nudge),
+        ("mark", 4u64, 0u64, words([1, 12, 18, 1, 24, 36, 1, 1, 4, 1, 1, 1, 1, 0, 6, 1, 50, 0, 1, 4, 1, 400, 700])),
+        ("mkmk", 6u64, 0u64, words([1, 12, 18, 1, 24, 36, 1, 1, 4, 1, 1, 4, 1, 0, 6, 1, 50, 0, 1, 4, 1, 400, 700])),
+    ])
+    let good = block_font(Vec.filled(4, block(600, 0, 500, 500)), map_of([97u32, 98, 99, 0x301]), [(TAG_GPOS, rules.1.clone())].to_vec())
+    let state: u64 = 5
+    let drawn: u64 = 0
+    for _ in 0..1_500 {
+        let bytes = good.clone()
+        for _ in 0..2 {
+            state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+            let at = bytes.len() - 1 - state / 256 % rules.1.len()
+            state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+            bytes[at] = if state / 256 % 3 == 0 { 255u8 } else { (state / 1_024 % 48).to_u8() }
+        }
+        let assets = TitleAssets.empty()
+        if (try assets.add_font("Test", .Regular, move bytes)).is_err() { continue }
+        drawn += 1
+        assert spots(assets, "abcaabbcca\u{301}\u{301}b").len() == 14
+        let _ = draw(assets, "abca\u{301}\u{301}b")?
+    }
+    assert drawn == 1_500
+}

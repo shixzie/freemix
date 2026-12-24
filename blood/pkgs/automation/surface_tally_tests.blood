@@ -1,0 +1,204 @@
+namespace freemix.automation
+
+// The packets below were written out by hand from the field tables in TSL
+// Products' "TSL UMD Protocols" (tslproducts.com, TSL-UMD-protocol.pdf). They
+// are not captures: no third-party display has been tried.
+
+priv const TL_FILE: str = "{\"version\":1,\"devices\":[],\"tally\":[{\"protocol\":\"tsl-3.1\",\"send_to\":[\"192.168.10.20:40001\"],\"displays\":[{\"address\":0,\"input\":1},{\"address\":126,\"input\":2,\"label\":\"Goal cam\"}]},{\"protocol\":\"tsl-5.0\",\"send_to\":[\"10.0.0.9:8900\",\"127.0.0.1:8901\"],\"screen\":2,\"refresh_ms\":1000,\"displays\":[{\"address\":1,\"input\":1},{\"address\":258,\"input\":2},{\"address\":3,\"input\":3}]}]}"
+
+priv fn tl_input(value: u64) -> freemix.types.InputId { freemix.types.InputId { value } }
+
+priv fn tl_view() -> SurfaceView {
+    SurfaceView { show: "a", revision: 1, frame: 1, program: .Some(tl_input(1)), preview: .Some(tl_input(2)), on_air: [tl_input(1)].to_vec() }
+}
+
+priv fn tl_problem(text: str) -> Option<SurfacePlanError> {
+    match (try parse_surface_plan(text)) { .Ok(_) => .None, .Err(why) => .Some(why) }
+}
+
+priv fn tl_edit(from: str, to: str) -> Option<SurfacePlanError> { tl_problem(std.text.replace(TL_FILE, from, to)) }
+
+priv fn tl_wrong(row: u64, problem: SurfaceTallyProblem) -> Option<SurfacePlanError> { .Some(.Tally { row, problem }) }
+
+priv struct TlDisplay { index: u16, control: u16, text: Vec<u8> }
+
+priv fn tl_u16(bytes: [u8], at: u64) -> u16 { bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8) }
+
+/// Reads a 5.0 datagram back, or nothing if any length in it is wrong.
+priv fn tl_read(bytes: [u8]) -> Option<Vec<TlDisplay>> {
+    if bytes.len() < 6 || tl_u16(bytes, 0).to_u64() + 2 != bytes.len() || bytes[2] != 0 { return .None }
+    let out: Vec<TlDisplay> = []
+    let at: u64 = 6
+    while at < bytes.len() {
+        if at + 6 > bytes.len() { return .None }
+        let size = tl_u16(bytes, at + 4).to_u64()
+        if at + 6 + size > bytes.len() { return .None }
+        out.push(TlDisplay { index: tl_u16(bytes, at), control: tl_u16(bytes, at + 2), text: bytes[at + 6..at + 6 + size].to_vec() })
+        at += 6 + size
+    }
+    .Some(out)
+}
+
+test "net tally: a 3.1 packet is the 18 bytes of the published layout" {
+    let control = tsl31_control([true, false, false, true], 3)
+    let packet = tsl31_packet(5, control, tsl31_text("CAM 1").view_of())
+    assert packet == b"\x85\x39CAM 1           ".to_vec() && packet.len() == TSL31_BYTES
+    assert tsl31_packet(0, 0, tsl31_text("").view_of()) == b"\x80\x00                ".to_vec()
+    assert tsl31_packet(126, tsl31_control([false, true, true, false], 1), tsl31_text("0123456789ABCDEFGH").view_of()) == b"\xFE\x260123456789ABCDEF".to_vec()
+    assert tsl31_control([false; 4], 0) == 0 && tsl31_control([false; 4], 1) == 0x20 && tsl31_control([false; 4], 2) == 0x10
+    // One mark for each character that the display cannot show.
+    assert tsl31_text("Café\n😀!") == b"Caf???!         ".to_vec()
+}
+
+test "net tally: a 5.0 packet has the published layout, low bytes first, without a stream frame" {
+    let red = tsl50_control(.Red, .Red, .Off, 3)
+    let one = TslDisplay { index: 1, control: red, text: tsl50_text("CAM 1", true) }
+    assert tsl50_packet(0, true, [one]) ==
+        b"\x14\x00\x00\x01\x00\x00\x01\x00\xD4\x00\x0A\x00C\x00A\x00M\x00 \x001\x00".to_vec()
+    let two = TslDisplay { index: 258, control: tsl50_control(.Green, .Green, .Amber, 1), text: tsl50_text("B", false) }
+    let ascii = TslDisplay { index: 1, control: red, text: tsl50_text("A", false) }
+    assert tsl50_packet(513, false, [ascii, two]) ==
+        b"\x12\x00\x00\x00\x01\x02\x01\x00\xD4\x00\x01\x00A\x02\x01\x6B\x00\x01\x00B".to_vec()
+}
+
+test "net tally: UTF-16 labels end between characters" {
+    // U+1F600 is D83D DE00.
+    assert tsl50_text("é😀", true) == b"\xE9\x00\x3D\xD8\x00\xDE".to_vec()
+    let odd = "0123456789012345678901234567890"
+    assert odd.len() == 31 && tsl50_text("${odd}😀", true).len() == 62 && tsl50_text("${odd}é😀", true).len() == 64
+    assert tsl50_text("${odd}é😀", false).len() == 32
+}
+
+priv fn tl_named(mut t: SurfaceTallies, view: SurfaceView) {
+    let names: Vec<Option<str>> = []
+    for id in t.wants_names(view) { names.push(if id.value == 3 { .None } else { .Some("Camera ${id.value}") }) }
+    t.name(view, names)
+}
+
+test "net tally: each address shows its input's state and name" {
+    let t = SurfaceTallies.new(parse_surface_plan(TL_FILE)?)
+    let view = tl_view()
+    view.recording = true
+    assert t.wants_names(view) == [tl_input(1), tl_input(2), tl_input(3)].to_vec()
+    tl_named(mut t, view)
+    assert t.wants_names(view).is_empty()
+    let packets = t.packets(view, 100)
+    assert packets.len() == 3 && packets[0].output == 0 && packets[2].output == 1
+    // On air and recording, then Preview and recording with the file's label.
+    assert packets[0].bytes == b"\x80\x39Camera 1        ".to_vec() && packets[1].bytes == b"\xFE\x3AGoal cam        ".to_vec()
+    let .Some(rows) = tl_read(packets[2].bytes.view_of()) else { assert false; return }
+    assert packets[2].bytes[3] == 1 && tl_u16(packets[2].bytes.view_of(), 4) == 2 && rows.len() == 3
+    assert rows[0].index == 1 && rows[0].control == 0b11_01_01_01 && rows[0].text == tsl50_text("Camera 1", true)
+    assert rows[1].index == 258 && rows[1].control == 0b11_10_10_01
+    // Input 3 is gone: a dark display without a name.
+    assert rows[2].index == 3 && rows[2].control == 0b11_00_00_01 && rows[2].text.is_empty()
+    view.overlays = [tl_input(2)].to_vec()
+    view.on_air.push(tl_input(2))
+    let after = t.packets(view, 133)
+    // On air wins over Preview, and the overlay has its own lamp.
+    assert after.len() == 2 && after[0].bytes[1] == 0x3F
+    let .Some(changed) = tl_read(after[1].bytes.view_of()) else { assert false; return }
+    assert changed.len() == 1 && changed[0].index == 258 && changed[0].control == 0b11_01_01_11
+}
+
+test "net tally: changes go at once, the rest again after the refresh, and a failure soon" {
+    let t = SurfaceTallies.new(parse_surface_plan(TL_FILE)?)
+    let view = tl_view()
+    tl_named(mut t, view)
+    assert t.packets(view, 1_000).len() == 3 && t.packets(view, 1_033).is_empty()
+    // 5.0 repeats after its second, 3.1 after two.
+    assert t.packets(view, 1_999).is_empty() && t.packets(view, 2_000).len() == 1 && t.packets(view, 3_000).len() == 3
+    t.unsent(0)
+    assert t.packets(view, 3_033).len() == 2
+    // A new revision with the same names sends nothing.
+    view.revision = 2
+    assert t.wants_names(view).len() == 3
+    tl_named(mut t, view)
+    assert t.packets(view, 3_066).is_empty()
+    // A name that changed goes only to the display that shows it.
+    view.revision = 3
+    t.name(view, [.Some("Wide"), .Some("Camera 2"), .None])
+    let renamed = t.packets(view, 3_099)
+    assert renamed.len() == 2 && renamed[0].bytes == b"\x80\x31Wide            ".to_vec()
+    // Stopping leaves no lamp lit.
+    let dark = t.dark()
+    assert dark.len() == 3 && dark[0].bytes == b"\x80\x30Wide            ".to_vec() && dark[1].bytes[1] == 0x30
+    let .Some(rows) = tl_read(dark[2].bytes.view_of()) else { assert false; return }
+    for row in rows { assert row.control == 0b11_00_00_00 }
+    assert SurfaceTallies.new(parse_surface_plan(TL_FILE)?).dark().is_empty()
+}
+
+/// 128 displays that all show input 1.
+priv fn tl_wall(protocol: str) -> str {
+    let rows: Vec<str> = []
+    for i in 0..SURFACE_MAX_DISPLAYS - 2 { rows.push("{\"address\":${i},\"input\":1}") }
+    "{\"version\":1,\"devices\":[],\"tally\":[{\"protocol\":\"${protocol}\",\"send_to\":[\"10.0.0.9:8900\"],\"displays\":[${std.text.join(rows, ",")}]}]}"
+}
+
+test "net tally: a wall of displays flickering every frame stays within its send rate" {
+    let t = SurfaceTallies.new(parse_surface_plan(tl_wall("tsl-3.1"))?)
+    let view = tl_view()
+    tl_named(mut t, view)
+    let sent: u64 = 0
+    let told: Vec<u8> = []
+    for frame in 0..60 {
+        view.on_air = if frame % 2 == 0 { [tl_input(1)].to_vec() } else { [] }
+        let packets = t.packets(view, 1_000 + frame * 16)
+        assert packets.len() <= SURFACE_TALLY_PER_FRAME
+        sent += packets.len()
+        for packet in packets { if !told.contains(packet.bytes[0]) { told.push(packet.bytes[0]) } }
+    }
+    assert sent == SURFACE_TALLY_PER_SECOND
+    // Nobody was left out meanwhile.
+    assert told.len() == SURFACE_MAX_DISPLAYS - 2
+
+    let wide = SurfaceTallies.new(parse_surface_plan(tl_wall("tsl-5.0"))?)
+    wide.name(view, [.Some("0123456789012345678901234567890123456789")])
+    let count: u64 = 0
+    for packet in wide.packets(view, 5_000) {
+        assert packet.bytes.len() <= 1_400
+        let .Some(rows) = tl_read(packet.bytes.view_of()) else { assert false; return }
+        count += rows.len()
+    }
+    assert count == SURFACE_MAX_DISPLAYS - 2
+}
+
+test "net tally: only listed numeric addresses are taken, and groups only when allowed" {
+    let one = "192.168.10.20:40001"
+    for bad in ["display.local:40001", "192.168.10.20", "192.168.10.20:0", "192.168.10.20:70000", "192.168.10.020:40001", "[::1]:40001",
+        "0.0.0.0:40001", "0.1.2.3:40001", "255.255.255.255:40001", "192.168.10.255:40001", "239.1.2.3:40001", "250.1.2.3:40001"] {
+        assert tl_edit(one, bad) == tl_wrong(1, .Address)
+    }
+    for group in ["255.255.255.255:40001", "192.168.10.255:40001", "239.1.2.3:40001"] {
+        assert tl_edit("\"send_to\":[\"${one}\"]", "\"group\":true,\"send_to\":[\"${group}\"]").is_none()
+    }
+    // Never a reserved address or port 0, whatever the file allows.
+    for bad in ["250.1.2.3:40001", "0.0.0.0:40001", "239.1.2.3:0"] {
+        assert tl_edit("\"send_to\":[\"${one}\"]", "\"group\":true,\"send_to\":[\"${bad}\"]") == tl_wrong(1, .Address)
+    }
+    assert tl_edit(one, "10.0.0.9:8900") == tl_wrong(2, .Address)
+    assert tl_edit("127.0.0.1:8901", "10.0.0.9:8900") == tl_wrong(2, .Address)
+    assert tl_edit("\"send_to\":[\"${one}\"]", "\"send_to\":[]") == tl_wrong(1, .Address)
+    assert tl_edit("tsl-3.1", "tsl-4.0") == tl_wrong(1, .Protocol)
+    assert tl_edit("\"address\":126", "\"address\":127") == tl_wrong(1, .Displays) && tl_edit("\"address\":258", "\"address\":65535") == tl_wrong(2, .Displays)
+    assert tl_edit("\"address\":126", "\"address\":0") == tl_wrong(1, .Displays)
+    assert tl_edit("\"refresh_ms\":1000", "\"refresh_ms\":999") == tl_wrong(2, .Settings)
+    assert tl_edit("\"screen\":2", "\"lamps\":[\"on-air\",\"preview\",\"overlay\",\"recording\"]") == tl_wrong(2, .Settings)
+}
+
+test "net tally: OSC feedback takes the same list, and tells a device only what its role may know" {
+    let head = "{\"version\":1,\"devices\":[{\"id\":\"wall\",\"send_to\":[\"192.168.10.30:9000\",\"127.0.0.1:9001\"]"
+    let rest = "}],\"lamps\":[{\"device\":\"wall\",\"output\":\"/a\",\"shows\":\"program.1\"}]}"
+    let plan = parse_surface_plan("${head}${rest}")?
+    assert plan.layout.devices[0].link.addresses().len() == 2 && !plan.layout.devices[0].link.is_midi()
+    assert tl_problem("${head},\"osc\":\"127.0.0.1:9002\"${rest}") == .Some(.File(.Device { row: 1, problem: .Link }))
+    assert tl_problem(std.text.replace("${head}${rest}", "192.168.10.30", "wall.local")) == .Some(.File(.Device { row: 1, problem: .Link }))
+    assert tl_problem(std.text.replace("${head}${rest}", "192.168.10.30", "239.0.0.1")) == .Some(.File(.Device { row: 1, problem: .Link }))
+    assert tl_problem(std.text.replace("${head},\"group\":true${rest}", "192.168.10.30", "239.0.0.1")).is_none()
+    // Replay state needs a replay device, and mixer levels must not reach one.
+    let replay = std.text.replace("${head}${rest}", "program.1", "replay.playing.a")
+    assert tl_problem(replay) == .Some(.File(.Lamp { row: 1, problem: .Permission }))
+    assert tl_problem(std.text.replace(replay, "\"id\":\"wall\"", "\"id\":\"wall\",\"role\":\"replay\"")).is_none()
+    let level = std.text.replace("${head},\"role\":\"replay\"${rest}", "program.1", "level.master")
+    assert tl_problem(level) == .Some(.File(.Lamp { row: 1, problem: .Permission }))
+}

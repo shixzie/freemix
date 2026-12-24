@@ -1,0 +1,64 @@
+namespace freemix.live_video
+
+// Stinger media in light: `stinger_frame` for the linear renderer. A clip is
+// decoded from its stored frames, whatever their format, and its alpha meets
+// the bus as premultiplied light. Input grades run here in float as well.
+
+priv fn float_stinger(
+    mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], input: freemix.types.InputId, ordinal: u32, duration: u32, depth: u64,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    let .Some(i) = show.input_index(input) else { fail VideoError.MissingInput(input.value) }
+    if is_alias(show.inputs[i]) {
+        return float_alias_stinger(mut cache, mut run, c, show, project, sources, i, ordinal, duration, depth)?
+    }
+    let title = show.inputs[i].source is .Title
+    if title || plays_clip(show.inputs[i]) {
+        visit(mut cache, depth)?
+        let picture = if title {
+            let .Some(t) = show.title_index(input) else { fail VideoError.ProviderRequired(input.value) }
+            let playback = stinger_playback(c, show.titles[t].runtime.playback, ordinal, duration)?
+            float_own(run, c, live_title_picture(mut cache, c, show, t, playback)?)?
+        } else { float_clip(run, cache.stingers, c, input, ordinal)? }
+        if c.shared { return move picture }
+        return float_input_grade(mut cache, run, show, input, move picture)?
+    }
+    let local = c
+    local.clip_local = true
+    if show.inputs[i].source is .Bars { local.frame = ordinal.to_u64() }
+    float_source(mut cache, mut run, local, show, project, sources, input, depth)?
+}
+
+/// The stored picture at `ordinal`, read in place.
+priv fn float_clip(
+    run: FloatRun, clips: [StingerPictures], c: Canvas, input: freemix.types.InputId, ordinal: u32,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    for clip in clips {
+        if clip.input == input { return float_own(run, c, clip.frames[clip_index(clip, ordinal)])? }
+    }
+    fail VideoError.ProviderRequired(input.value)
+}
+
+/// `alias_stinger` in light.
+priv fn float_alias_stinger(
+    mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], index: u64, ordinal: u32, duration: u32, depth: u64,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    visit(mut cache, depth)?
+    let row = show.inputs[index]
+    let source = acquisition(show, index)?
+    if source.closed { return float_solid(run, c, 0, 0, 0, 0)? }
+    let direct = c
+    direct.shared = true
+    let p = float_stinger(mut cache, mut run, direct, show, project, sources, show.inputs[source.row].id, ordinal, duration, depth + 1)?
+    let canvas = freemix.types.VideoDimensions { width: c.width, height: c.height }
+    if alias_region(c, alias_crop(c, row)?, canvas) is .Some(r) { p = float_resize(p, r, c.width, c.height) }
+    float_input_grade(mut cache, run, show, row.id, float_alias_look(run, c, row, move p)?)?
+}
+
+/// A clip as the 8-bit renderer needs it, for a show that left linear video
+/// or falls back. An RGBA8 clip is read as it is stored.
+priv fn clip_codes(c: Canvas, frame: freemix.types.RawVideo) -> freemix.types.RawVideo fails { VideoError } {
+    if frame.format.pixel == .Rgba8 { return scaled(c, frame)? }
+    light_codes(c, float_own(float_run(live_float()), c, frame)?)?
+}

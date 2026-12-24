@@ -1,0 +1,111 @@
+namespace freemix.control
+
+// `gdc_show` has the LUTs 3 and 4, which no grade uses.
+
+priv const GDL_ASSET: str = "asset://looks/film.cube"
+
+priv fn gdl_depth(lut: u64) -> freemix.color.GradeDepth {
+    let wheels = freemix.color.GradeWheels.neutral()
+    wheels.gain.red = 1_200_000
+    freemix.color.GradeDepth { wheels: .Some(wheels), curves: .Some(freemix.color.GradeCurveSet { master: freemix.color.grade_curve("0,0 5000,6000 10000,10000") }),
+        lut: .Some(freemix.color.GradeLutUse { lut, mix: 500 }) }
+}
+
+priv fn gdl_values(lut: u64 = 3) -> freemix.protocol.GradeDeskValues {
+    freemix.protocol.GradeDeskValues { depth: .Some(gdl_depth(lut)), ..gdc_values() }
+}
+
+priv fn gdl_answer(size: u32 = 33, digit: str = "a") -> LutFileAnswer {
+    LutFileAnswer { asset: GDL_ASSET, result: .Ok((digit.repeat(64), LutFileFacts { kind: .ThreeD, size })) }
+}
+
+priv fn gdl_import(show: freemix.engine.ShowState, file: Option<LutFileAnswer>, name: str = "Film", role: freemix.protocol.Role = .Graphics,
+    web: bool = false, expected: u64 = 7) -> Result<ControlCommandPlan, ControlRefusal> {
+    grade_desk_plan(show, kfd_caller(role, web), 7, .Some(expected),
+        freemix.protocol.GradeDeskCommand { operation: .LutImport { name: name.clone(), asset: GDL_ASSET } }, file)
+}
+
+priv fn gdl_why(made: Result<ControlCommandPlan, ControlRefusal>) -> str {
+    match made { .Ok(_) => "", .Err(why) => why.issue.clone() }
+}
+
+test "grade depth: wheels, curves and a LUT are saved, read back, undone and redone" {
+    let start = gdc_show()
+    for target in [freemix.protocol.GradeDeskTarget.Program, .Input { input: 2 }, .Layer { scene: 5, layer: 2 }] {
+        let set = gdc_apply(start, .Set { target, values: gdl_values() })
+        assert grade_desk_state(set, target) == .Some(freemix.protocol.GradeDeskState { values: .Some(gdl_values()) })
+        assert set.grading.lut_uses(3) == 1
+        let back = freemix.engine.step(set, .Undo { expected_edit: .None })
+        assert back.show.grading == start.grading
+        let again = freemix.engine.step(back.show, .Redo { expected_edit: .None })
+        assert again.rejection.is_none() && again.show.grading == set.grading
+        assert std.json.decode<freemix.model.ProjectGrading>(std.json.encode(set.grading))? == set.grading
+    }
+    // Neutral parts are not saved, so such a grade is a plain one.
+    let plain = freemix.color.GradeDepth { wheels: .Some(freemix.color.GradeWheels.neutral()),
+        curves: .Some(freemix.color.GradeCurveSet { red: .Some(freemix.color.GradeCurve.identity()) }) }
+    let set = gdc_apply(start, .Set { target: .Program, values: freemix.protocol.GradeDeskValues { depth: .Some(plain), ..gdc_values(1) } })
+    assert set.grading.program == .Some(.Inline { values: grade_desk_model_values(gdc_values(1)) })
+}
+
+test "grade depth: a LUT must be in the show, and stays while a grade uses it" {
+    let start = gdc_show()
+    assert gdc_issue(start, .Set { target: .Program, values: gdl_values(9) }) == "unknown_lut"
+    assert gdc_issue(start, .LibraryAdd { name: "Night", values: gdl_values(9) }) == "unknown_lut"
+    assert gdc_issue(start, .LibraryEdit { grade: 7, name: .None, values: .Some(gdl_values(9)) }) == "unknown_lut"
+    assert gdc_issue(start, .LutRemove { lut: 9 }) == "unknown_lut"
+    let used = gdc_apply(start, .LibraryEdit { grade: 9, name: .None, values: .Some(gdl_values()) })
+    assert gdc_issue(used, .LutRemove { lut: 3 }) == "lut_in_use"
+    // The engine holds to it as well, whoever asks.
+    assert freemix.engine.step(used, .Grade { target: .Program, edit: .RemoveLut { id: 3 } }).rejection.is_some()
+    let less = gdc_apply(used, .LutRemove { lut: 4 })
+    assert less.grading.luts.len() == 1 && less.grading.luts[0].id == 3
+    assert freemix.engine.step(less, .Undo { expected_edit: .None }).show.grading.luts == start.grading.luts
+}
+
+test "grade depth: an import records the hash, the kind and the size of a file the host read" {
+    let start = gdc_show()
+    let .Ok(plan) = gdl_import(start, .Some(gdl_answer())) else { assert false; return }
+    let out = freemix.engine.step(start, plan.commands[0].clone())
+    assert out.rejection.is_none() && out.show.grading.luts.len() == 3
+    let row = out.show.grading.luts[2]
+    assert row == freemix.model.ProjectLut { id: 5, name: "Film", kind: .ThreeD, size: 33, hash: .Some("a".repeat(64)) } && row.file() == "${"a".repeat(64)}.cube"
+    let later = gdc_ask(out.show, .Luts)
+    assert later is .Ok(message) && message.reply is .Luts { luts, .. } && luts.len() == 3 && luts[2].name == "Film" && luts[2].cube
+    assert gdc_apply(out.show, .Set { target: .Program, values: gdl_values(5) }).grading.lut_uses(5) == 1
+    assert freemix.engine.step(out.show, .Undo { expected_edit: .None }).show.grading == start.grading
+
+    assert gdl_why(gdl_import(start, .None)) == "lut_unread"
+    let other = gdl_answer()
+    other.asset = "asset://looks/other.cube"
+    assert gdl_why(gdl_import(start, .Some(other))) == "lut_unread"
+    let faults: Vec<(LutFileFault, str)> = [(.Missing, "unknown_asset"), (.TooLarge, "lut_too_large"),
+        (.Malformed { detail: "line 4: expected three numbers" }, "invalid_lut"), (.NotStored, "lut_not_stored")]
+    for (fault, issue) in faults { assert gdl_why(gdl_import(start, .Some(LutFileAnswer { asset: GDL_ASSET, result: .Err(fault.clone()) }))) == issue }
+    assert gdl_why(gdl_import(start, .Some(gdl_answer()), "Log")) == "duplicate_lut_name"
+    assert gdl_why(gdl_import(start, .Some(gdl_answer()), "/Users/me/x.cube")) == "path_like_name"
+    // 30 cubes of 65 a side would be 132 million bytes, and one of 33 more.
+    let full = gdc_show()
+    full.grading.luts = []
+    for i in 1..=30u64 { full.grading.luts.push(freemix.model.ProjectLut { id: i, name: "L${i}", kind: .ThreeD, size: 65 }) }
+    assert gdl_import(full, .Some(gdl_answer(33))).is_ok() && gdl_why(gdl_import(full, .Some(gdl_answer(65)))) == "lut_memory"
+}
+
+test "grade depth: role, browser, revision and padlock hold for the new parts" {
+    let show = gdc_show()
+    for role in [freemix.protocol.Role.Viewer, .Audio, .Replay] { assert gdl_import(show, .Some(gdl_answer()), "Film", role).is_err() }
+    for role in [freemix.protocol.Role.Graphics, .Operator, .Admin] {
+        assert gdl_import(show, .Some(gdl_answer()), "Film", role).is_ok() && gdl_import(show, .Some(gdl_answer()), "Film", role, true).is_err()
+    }
+    assert gdl_import(show, .Some(gdl_answer()), "Film", .Admin, false, 6) is .Err(why) && why.reason == .Some(.RevisionConflict)
+    show.project_locked = true
+    assert gdl_why(gdl_import(show, .Some(gdl_answer()))) == "project_locked" && gdc_issue(show, .LutRemove { lut: 4 }) == "project_locked"
+    assert gdc_issue(show, .Set { target: .Program, values: gdl_values() }) == "project_locked"
+}
+
+test "grade depth: the journal's note says neither the name nor the file of a LUT" {
+    let import = freemix.protocol.GradeDeskCommand { operation: .LutImport { name: "Secret", asset: GDL_ASSET } }
+    let note = grade_desk_audit(import)
+    assert note == "{\"operation\":\"grade_lut_import\"}"
+    assert grade_desk_audit(freemix.protocol.GradeDeskCommand { operation: .LutRemove { lut: 4 } }).contains("\"lut\":4")
+}

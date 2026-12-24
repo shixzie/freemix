@@ -59,11 +59,10 @@ priv fn save_done(mut w: Worker, done: ReplayDone) -> ReplayDone needs { std.sys
     done
 }
 
-/// IDs are not used again while the worker runs, so a playlist never plays a different event.
+/// IDs are never used again, so a playlist never plays a different event. The newest one is saved
+/// with the events as well as with the decks.
 priv fn next_event(w: Worker) -> u64 {
-    let next = w.last_event.saturating_add(1)
-    for e in w.store.state.events.events { next = std.num.max<u64>(next, e.id.value.saturating_add(1)) }
-    next
+    std.num.max<u64>(w.last_event, freemix.replay.ReplayState.newest_event(w.store.state)).saturating_add(1)
 }
 
 priv fn check_event_room(w: Worker) fails { LiveReplayError } {
@@ -112,6 +111,8 @@ priv fn save_event(
     let event = freemix.replay.ReplayEvent {
         id, name: name.clone(), timeline: range, angles, preferred_angle: first, tags: [], note: "", folders: []
     }
+    let newest = w.store.state.last_event
+    w.store.state.last_event = id.value
     if (try w.store.capture_event(event)) is .Err(e) {
         if freemix.replay.EventDatabase.event(w.store.state.events, id) is .Some(_) {
             w.unsaved = true
@@ -119,6 +120,7 @@ priv fn save_event(
             w.closing.push(id)
             fail LiveReplayError.Unsaved { done: .Event(id), detail: "${e}" }
         }
+        w.store.state.last_event = newest
         refuse(store_text(e))?
     }
     w.unsaved = false
@@ -147,17 +149,23 @@ priv fn remove_event(mut w: Worker, id: freemix.replay.EventId) -> ReplayDone ne
 priv fn protect_reel(
     mut w: Worker, wanted: Option<freemix.replay.ReelId>, name: str, timeline: freemix.replay.ReelTimeline,
 ) -> ReplayDone needs { std.sys.Fs } fails { LiveReplayError } {
-    if (try freemix.replay.ReelTimeline.compile(timeline, w.store.state.events)) is .Err(e) { refuse("${e}")? }
+    if (try freemix.replay.ReelTimeline.compile(timeline, w.store.state.events)) is .Err(e) { refuse(reel_text(e))? }
     let next: u64 = 1
     for r in w.store.state.reels {
         if wanted.is_none() && r.id.value == std.u64.MAX { refuse("reel identifiers exhausted")? }
         next = std.num.max<u64>(next, r.id.value.saturating_add(1))
     }
     let id = wanted ?? freemix.replay.ReelId { value: next }
-    let reel = freemix.replay.NamedReel { id, name: name.clone(), timeline: timeline.clone() }
+    let before = freemix.replay.ReplayState.reel(w.store.state, id)
+    let named = timeline.clone()
+    let old: Option<freemix.replay.ReelTimeline> = .None
+    if before is .Some(b) { old = .Some(b.timeline.clone()) }
+    if (try freemix.replay.ReplayState.name_clips(mut w.store.state, old, mut named)) is .Err(e) { refuse(reel_text(e))? }
+    let reel = freemix.replay.NamedReel { id, name: name.clone(), timeline: move named }
     try { freemix.replay.ReplayState.put_reel(mut w.store.state, reel)? } catch {
         _ => fail LiveReplayError.Refused { detail: "the reel's id or name is not valid, or there are too many reels" }
     }
+    note_reel(mut w, id, before)
     save_done(mut w, .Reel(id))?
 }
 
@@ -270,7 +278,7 @@ priv fn set_recording(mut w: Worker, cameras: Vec<freemix.replay.CameraId>, rete
 
 priv fn apply_action(mut w: Worker, action: ReplayAction) -> ReplayDone
     needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks } fails { LiveReplayError } {
-    match action {
+    match with_angles(w, action) {
         .SetRecording { cameras, retention_seconds } => set_recording(mut w, cameras, retention_seconds)?,
         .MarkIn { deck } => {
             let at = deck_position(w, deck)?
@@ -345,10 +353,13 @@ priv fn apply_action(mut w: Worker, action: ReplayAction) -> ReplayDone
             leave_live(mut w, deck)
             need_cue(w, deck)?
             rearm(mut w, deck)
-            if (try freemix.replay.ReplayDecks.jog(mut w.decks, deck, frames, tick_ns(w.rate, 1))) is .Err(e) { refuse("${e}")? }
+            let (steps, step_ns) = jog_step(w, deck, frames)
+            if (try freemix.replay.ReplayDecks.jog(mut w.decks, deck, steps, step_ns)) is .Err(e) { refuse("${e}")? }
             refresh_deck(mut w, deck)
             .Done
         }
+        .Turn { deck, frames } => apply_action(mut w, .Jog { deck, frames })?,
+        .Shuttle { deck, permille } => shuttle_deck(mut w, deck, permille)?,
         .Angle { deck, camera } => {
             if deck_player(w, deck).live {
                 if !w.recording.contains(camera) { refuse("camera ${camera.value} is not recorded")? }
@@ -386,7 +397,9 @@ priv fn apply_action(mut w: Worker, action: ReplayAction) -> ReplayDone
         }
         .ProtectReel { id, name, timeline } => protect_reel(mut w, id, name, timeline)?,
         .RemoveReel { reel } => {
+            let before = freemix.replay.ReplayState.reel(w.store.state, reel)
             if (try freemix.replay.ReplayState.remove_reel(mut w.store.state, reel)) is .Err(e) { refuse("${e}")? }
+            note_reel(mut w, reel, before)
             save_done(mut w, .Done)?
         }
         .Export { reel, path } => export_reel(mut w, reel, path, .None)?,
@@ -427,6 +440,9 @@ priv fn apply_action(mut w: Worker, action: ReplayAction) -> ReplayDone
             let next = edited_reel(w.store.state.reels, w.rate, id, base, name, timeline)?
             protect_reel(mut w, .Some(id), next.name, next.timeline)?
         }
+        .EditClip { edit } => edit_clip(mut w, edit)?,
+        .ReelHistory { forward } => step_reel_history(mut w, forward)?,
+        .CaptureRecorded { event } => capture_recorded(mut w, event)?,
         .ExportAs { job, reel, path } => export_reel(mut w, reel, path, .Some(job))?,
         .ForgetExport { job } => {
             match (try freemix.replay.RecordExportQueue.forget(mut w.store.state.exports, job)) {

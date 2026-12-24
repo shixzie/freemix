@@ -1,0 +1,182 @@
+namespace freemix.script
+
+priv fn wm_leb(mut out: Vec<u8>, value: u64) {
+    let v = value
+    while v >= 0x80 {
+        out.push((v & 0x7f).to_u8() | 0x80)
+        v = v >> 7
+    }
+    out.push(v.to_u8())
+}
+
+priv fn wm_bytes(mut out: Vec<u8>, bytes: [u8]) {
+    wm_leb(mut out, bytes.len())
+    for b in bytes { out.push(b) }
+}
+
+priv fn wm_section(mut out: Vec<u8>, id: u8, items: Vec<Vec<u8>>) {
+    let body: Vec<u8> = []
+    wm_leb(mut body, items.len())
+    for item in items { for b in item { body.push(b) } }
+    out.push(id)
+    wm_bytes(mut out, body)
+}
+
+/// A module whose `run` is `code`. Import `i` is function `i`, and `text` lies
+/// at address 0 of one page of memory.
+priv fn wm_module(calls: Vec<WasmCall>, code: Vec<u8>, text: str = "", space: str = WASM_SCRIPT_NAMESPACE) -> Vec<u8> {
+    let out: Vec<u8> = [0, 'a', 's', 'm', 1, 0, 0, 0]
+    let types: Vec<Vec<u8>> = [[0x60, 0, 0]]
+    let imports: Vec<Vec<u8>> = []
+    for i in 0..calls.len() {
+        let ty = calls[i].type_of()
+        let one: Vec<u8> = [0x60]
+        wm_bytes(mut one, ty.params)
+        wm_bytes(mut one, ty.results)
+        types.push(one)
+        let name: Vec<u8> = []
+        wm_bytes(mut name, std.bytes.of_str(space))
+        wm_bytes(mut name, std.bytes.of_str(calls[i].name()))
+        name.push(0)
+        wm_leb(mut name, i + 1)
+        imports.push(name)
+    }
+    wm_section(mut out, 1, types)
+    wm_section(mut out, 2, imports)
+    wm_section(mut out, 3, [[0]])
+    wm_section(mut out, 5, [[0, 1]])
+    let entry: Vec<u8> = []
+    wm_bytes(mut entry, std.bytes.of_str("run"))
+    entry.push(0)
+    wm_leb(mut entry, calls.len())
+    wm_section(mut out, 7, [entry])
+    let body: Vec<u8> = [0]
+    for b in code { body.push(b) }
+    body.push(0x0b)
+    let sized: Vec<u8> = []
+    wm_bytes(mut sized, body)
+    wm_section(mut out, 10, [sized])
+    let data: Vec<u8> = [0, 0x41, 0, 0x0b]
+    wm_bytes(mut data, std.bytes.of_str(text))
+    wm_section(mut out, 11, [data])
+    out
+}
+
+priv fn wm_verb(verb: Verb) -> WasmCall { .Script(.Act(verb)) }
+
+priv fn wm_run(script: WasmScript, before: Option<WasmRun> = .None, granted: CapabilitySet = CapabilitySet.full()) -> WasmPart
+    needs { ScriptHost } { script.part(before, granted, 1_000) }
+
+test "wasm scripts: the manifest is a script that names each import, needs its rights and does nothing" {
+    let calls: Vec<WasmCall> = WasmCall.all()
+    let .Ok(all) = load_wasm_script(wm_module(calls, [])) else { assert false; return }
+    let program = match parse(all.manifest) { .Ok(p) => p.clone(), .Err(why) => { assert why.describe() == ""; return } }
+    assert program.is_declared() && program.capabilities() == CapabilitySet.full() && program.calls().len() == Call.all().len()
+    assert program.verbs().len() == Verb.all().len() && all.manifest.len() < MAX_SOURCE_BYTES
+    assert wasm_reference(all.manifest) == .Some(WasmReference { sha256: all.sha256.clone(), bytes: all.bytes })
+    provide { ScriptHost.Memory } {
+        let report = run(program, Limits.default())
+        assert report.failure.is_none() && report.suspension.is_none() && ScriptHostControl.actions().is_empty()
+    }
+    // The order of the imports does not matter, and one import is one right.
+    let .Ok(some) = load_wasm_script(wm_module([.Script(.Pause), .Log, wm_verb(.Cut)], [])) else { assert false; return }
+    assert some.manifest == "# freemix-wasm 1 sha256=${some.sha256} bytes=${some.bytes}\nneeds wait, switch\nstop\nwait 1\ncut\n"
+    let .Ok(none) = load_wasm_script(wm_module([.Log], [])) else { assert false; return }
+    assert none.manifest.ends_with("\nneeds none\nstop\n") && parse(none.manifest).is_ok()
+    for text in ["", "cut\n", "# freemix-wasm 1 sha256=ab bytes=1\n", "# freemix-wasm 2 sha256=${some.sha256} bytes=1\n"] {
+        assert wasm_reference(text).is_none()
+    }
+}
+
+test "wasm scripts: a module may import nothing but freemix_v1 as it is" {
+    for space in ["env", "wasi_snapshot_preview1", "freemix_v2"] {
+        assert load_wasm_script(wm_module([.Log], [], "", space)) is .Err(why) && why.contains("${space}.log")
+    }
+    // The name of one function with the type of another.
+    let bytes = wm_module([wm_verb(.Mute)], [])
+    for i in 0..bytes.len() - 4 {
+        if bytes[i] == 'm' && bytes[i + 1] == 'u' && bytes[i + 2] == 't' && bytes[i + 3] == 'e' { bytes[i] = 'c' }
+    }
+    assert load_wasm_script(bytes) is .Err(why) && why.contains("freemix_v1.cute")
+    let big: Vec<u8> = std.bytes.of_str(std.text.repeat("x", MAX_WASM_SCRIPT_BYTES + 1))
+    assert load_wasm_script(big) is .Err(why) && why.contains("${MAX_WASM_SCRIPT_BYTES}")
+    assert load_wasm_script(std.bytes.of_str("cut 1\n")) is .Err(_)
+}
+
+test "wasm scripts: typed arguments follow the rules of the text language" {
+    // title_text("Ana", 2, "Hi"); cut(3); cut(); transition("wipe", 10, 3); clock("game", "start", 7); log("Hi")
+    let calls: Vec<WasmCall> = [wm_verb(.TitleText), wm_verb(.Cut), wm_verb(.Transition), wm_verb(.Clock), .Log]
+    let code: Vec<u8> = [0x41, 0, 0x41, 3, 0x42, 2, 0x41, 3, 0x41, 2, 0x10, 0, 0x41, 3, 0x41, 0, 0x10, 1, 0x41, 0, 0x41, 0, 0x10, 1,
+        0x41, 5, 0x41, 4, 0x42, 10, 0x41, 3, 0x41, 0, 0x10, 2, 0x41, 9, 0x41, 4, 0x41, 13, 0x41, 5, 0x42, 7, 0x10, 3, 0x41, 3, 0x41, 2, 0x10, 4]
+    let .Ok(script) = load_wasm_script(wm_module(calls, code, "AnaHiwipegamestart")) else { assert false; return }
+    provide { ScriptHost.Memory } {
+        let part = wm_run(script)
+        assert part.pause == .Done && part.logs == ["Hi"]
+        assert ScriptHostControl.actions() == [
+            .TitleText { input: .Name("Ana"), field: 2, text: "Hi" }, .Take { input: .Some(.Number(3)), effect: .Cut, frames: 0 },
+            .Take { input: .None, effect: .Cut, frames: 0 }, .Take { input: .Some(.Number(3)), effect: .Transition(.Wipe), frames: 10 },
+            .Clock { name: "game", operation: .Start }]
+        // A right the starter lacks stops the run before anything is read.
+        ScriptHostControl.reset()
+        let denied = wm_run(script, .None, CapabilitySet.of([Capability.Switch]))
+        assert denied.pause is .Failed { kind: .Denied(.Edit), .. } && ScriptHostControl.actions().is_empty()
+        ScriptHostControl.refuse_next("secret")
+        assert wm_run(script).pause is .Failed { kind: .Refused, message } && !message.contains("secret")
+    }
+}
+
+test "wasm scripts: bad pointers, lengths, text and numbers end the run, never the host" {
+    let cases: Vec<(WasmCall, Vec<u8>, FailureKind)> = [
+        // log(65535, 2), log(-1, 2), log(0, -1), log(0, 201), log(1, 1)
+        (.Log, [0x41, 0xff, 0xff, 0x03, 0x41, 2], .Runtime), (.Log, [0x41, 0x7f, 0x41, 2], .Runtime),
+        (.Log, [0x41, 0, 0x41, 0x7f], .Budget(.StringBytes)), (.Log, [0x41, 0, 0x41, 0xc9, 0x01], .Budget(.StringBytes)),
+        (.Log, [0x41, 1, 0x41, 1], .Runtime),
+        // wait(0), wait(-1), wait(1001)
+        (.Script(.Pause), [0x42, 0], .Runtime), (.Script(.Pause), [0x42, 0x7f], .Runtime),
+        (.Script(.Pause), [0x42, 0xe9, 0x07], .Budget(.WaitFrames)),
+        // preview(0), overlay_off(256), clock("x!", "x!", 0)
+        (wm_verb(.Preview), [0x41, 0, 0x41, 0], .Runtime), (wm_verb(.OverlayOff), [0x42, 0x80, 0x02], .Runtime),
+        (wm_verb(.Clock), [0x41, 3, 0x41, 2, 0x41, 3, 0x41, 2, 0x42, 0], .Runtime)]
+    provide { ScriptHost.Memory } {
+        for (call, arguments, kind) in cases {
+            let code = arguments.clone()
+            code.push(0x10)
+            code.push(0)
+            let .Ok(script) = load_wasm_script(wm_module([call], code, "\u{e9}yx!")) else { assert false; return }
+            let part = wm_run(script)
+            assert part.pause is .Failed { kind: found, .. } && found == kind
+        }
+        assert ScriptHostControl.actions().is_empty()
+    }
+}
+
+test "wasm scripts: waits and slices keep the run, and an endless loop ends by its budget" {
+    // loop { cut(program_input()); wait(5) }
+    let code: Vec<u8> = [0x03, 0x40, 0x10, 0, 0x41, 0, 0x10, 1, 0x42, 5, 0x10, 2, 0x0c, 0, 0x0b]
+    let .Ok(script) = load_wasm_script(wm_module([.Script(.Read(.Program)), wm_verb(.Cut), .Script(.Pause)], code)) else { assert false; return }
+    provide { ScriptHost.Memory } {
+        ScriptHostControl.set_program(4)
+        let run: Option<WasmRun> = .None
+        // Far beyond the 32 waits and 64 actions of a script in text.
+        for i in 1..=200u32 {
+            let part = wm_run(script, run)
+            assert part.pause == .Wait { frames: 5 } && part.run is .Some(next) && next.waits == i
+            run = part.run
+        }
+        assert ScriptHostControl.actions().len() == 200 && ScriptHostControl.actions()[0] == .Take { input: .Some(.Number(4)), effect: .Cut, frames: 0 }
+        let .Ok(loops) = load_wasm_script(wm_module([.Log], [0x03, 0x40, 0x0c, 0, 0x0b])) else { assert false; return }
+        let state: Option<WasmRun> = .None
+        let parts: u64 = 0
+        while parts < 200 {
+            let part = wm_run(loops, state)
+            parts += 1
+            if part.pause is .Failed { kind, .. } {
+                assert kind == .Budget(.Instructions)
+                break
+            }
+            assert part.pause == .Slice
+            state = part.run
+        }
+        assert parts == WASM_IDLE_FUEL / WASM_SLICE_FUEL
+    }
+}

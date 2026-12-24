@@ -323,7 +323,12 @@ pub fn store_lut(root: str, id: u64, text: str, overwrite: bool) -> StoredLut ne
         }
     }
     ensure_dir(luts_root(root))?
-    write_text_atomic(path, text.clone())?
+    if exists {
+        write_text_atomic(path, text.clone())?
+    } else if !publish_new(path, std.bytes.of_str(text), 0o644)? {
+        // Another writer was first. Its file decides, as if it had been there.
+        return store_lut(root, id, text, overwrite)?
+    }
     StoredLut { id, path, bytes: std.bytes.of_str(text).len(), info }
 }
 

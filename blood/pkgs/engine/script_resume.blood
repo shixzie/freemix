@@ -15,6 +15,9 @@ pub enum ScriptResumeIssue {
     SourceChanged
     InvalidSource
     InvalidState
+    /// It ran when the process ended and cannot go on: the memory of a module
+    /// is not saved.
+    Interrupted
 }
 
 pub fn ScriptResumeIssue.token(issue: ScriptResumeIssue) -> str {
@@ -23,6 +26,7 @@ pub fn ScriptResumeIssue.token(issue: ScriptResumeIssue) -> str {
         .SourceChanged => "script_changed",
         .InvalidSource => "script_invalid",
         .InvalidState => "script_state_invalid",
+        .Interrupted => "script_interrupted",
     }
 }
 
@@ -182,6 +186,11 @@ pub fn hold_saved_scripts(project: freemix.model.Project, opening: str) -> Scrip
             },
         }
     }
+    for lost in project.script_run.runs {
+        if held.index(lost.script).is_none() && !(held.refused.any { note => note.script == lost.script }) {
+            held.refused.push(ScriptHeldRefusal { script: lost.script, issue: .Interrupted })
+        }
+    }
     held
 }
 
@@ -228,6 +237,8 @@ pub fn saved_script_runs(show: ShowState, grants: ScriptGrants, held: ScriptHeld
         let .Some(waiting) = run.suspension else { continue }
         let .Some(g) = grants.index(run.run) else { continue }
         let grant = grants.rows[g]
+        // A module's state is its memory, which the project does not hold.
+        if freemix.script.wasm_reference(grant.source).is_some() { continue }
         let .Some(at) = show.script_index(run.script) else { continue }
         if grant.refused || grant.script != run.script || show.scripts[at].source != grant.source { continue }
         out.push(script_state_to_save(run, waiting, grant, show.current_frame))
@@ -248,8 +259,10 @@ pub fn script_hold_unsaved(saved: freemix.model.Project, held: ScriptHeld) -> bo
 
 /// Puts a held run back into the show with a new id and a new grant. The
 /// caller has already checked the rights of whoever asked, for every verb.
-/// `public_only` can add the restriction and never lifts it.
-pub fn start_held_run(mut show: ShowState, mut grants: ScriptGrants, held: ScriptHeldRun, frame: u64, public_only: bool)
+/// `public_only` can add the restriction and never lifts it. `allowed` is
+/// what the caller may do, whoever started the run before the restart.
+pub fn start_held_run(mut show: ShowState, mut grants: ScriptGrants, held: ScriptHeldRun, frame: u64, public_only: bool,
+    allowed: freemix.script.CapabilitySet)
     -> Result<u64, freemix.command.Rejection> {
     if check_script_resume(held.row, held.source, show.frame_rate) is .Err(issue) {
         return .Err(reject_conflict("script", issue.token(), "the saved run of script ${held.row.script} cannot be resumed"))
@@ -267,6 +280,6 @@ pub fn start_held_run(mut show: ShowState, mut grants: ScriptGrants, held: Scrip
     })
     grants.forget(run)
     grants.rows.push(ScriptGrant { run, script: held.row.script, source: held.source.clone(),
-        public_only: public_only || held.row.public_only })
+        public_only: public_only || held.row.public_only, allowed: allowed.clone() })
     .Ok(run)
 }

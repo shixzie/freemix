@@ -35,7 +35,7 @@ pub struct ProductionClockSetup {
     pub limit_ms: Option<i64> = .None
     /// Keep counting past expiry. Otherwise the timer stops there.
     pub overrun: bool = false
-    /// Fixed offset east of UTC. There is no daylight saving rule.
+    /// Fixed offset east of UTC, for `TimeOfDay`. `ZoneTime` has daylight saving.
     pub utc_offset_minutes: i32 = 0
     pub format: ProductionClockFormat = ProductionClockFormat.HoursMinutesSeconds
 }
@@ -58,6 +58,9 @@ pub fn ProductionClockSetup.validate(s: ProductionClockSetup, kind: ProductionCl
         if s.utc_offset_minutes < MIN_CLOCK_UTC_OFFSET_MINUTES || s.utc_offset_minutes > MAX_CLOCK_UTC_OFFSET_MINUTES {
             fail bad_clock_setup("utc_offset_minutes")
         }
+        if s.format is .MinutesSeconds | .HoursMinutesSecondsTenths { fail bad_clock_setup("format") }
+    } else if kind is .ZoneTime {
+        if s.utc_offset_minutes != 0 { fail bad_clock_setup("utc_offset_minutes") }
         if s.format is .MinutesSeconds | .HoursMinutesSecondsTenths { fail bad_clock_setup("format") }
     } else {
         if s.utc_offset_minutes != 0 { fail bad_clock_setup("utc_offset_minutes") }
@@ -83,6 +86,66 @@ pub fn ProductionClockSetup.validate(s: ProductionClockSetup, kind: ProductionCl
 pub fn production_clock_setup(rows: [ProductionClockSetup], clock: u64) -> ProductionClockSetup {
     for row in rows { if row.clock == clock { return row } }
     ProductionClockSetup { clock }
+}
+
+/// The rules a clock's zone had when the clock was saved.
+@derive(Eq, Show, std.Json)
+pub struct ProductionClockZone {
+    pub clock: u64
+    pub rules: freemix.clock.ZoneRules
+}
+
+/// A timer that is not at its preset. One that runs was at `value_ms` at
+/// `utc_ms`: it measures real time, so it goes on while the show is down.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ProductionClockRun {
+    pub clock: u64
+    pub value_ms: i64
+    pub running: bool = false
+    pub expired: bool = false
+    pub utc_ms: Option<i64> = .None
+}
+
+pub fn validate_production_clock_runs(clocks: [ProductionClock], runs: [ProductionClockRun]) fails { ModelError } {
+    for i in 0..runs.len() {
+        let run = runs[i]
+        if !(clocks.any { c => c.id == run.clock && c.kind is .ShowElapsed }) {
+            fail ModelError.Invalid { field: "production_clock_runs.clock", detail: "no such timer" }
+        }
+        for j in 0..i { if runs[j].clock == run.clock { fail ModelError.DuplicateId { what: "production_clock_runs.clock", id: run.clock } } }
+        if run.value_ms < -MAX_PRODUCTION_CLOCK_MS || run.value_ms > MAX_PRODUCTION_CLOCK_MS || (run.utc_ms.is_some() && !run.running) {
+            fail ModelError.OutOfRange { field: "production_clock_runs.value_ms" }
+        }
+    }
+}
+
+pub fn ProductionClockKind.has_zone(kind: ProductionClockKind) -> bool { kind is .ZoneTime | .ZoneTarget { .. } }
+
+/// Each clock with a zone has exactly one row, and no other clock has any.
+pub fn validate_production_clock_zones(clocks: [ProductionClock], zones: [ProductionClockZone]) fails { ModelError } {
+    for i in 0..zones.len() {
+        let id = zones[i].clock
+        if !(clocks.any { c => c.id == id && c.kind.has_zone() }) {
+            fail ModelError.Invalid { field: "production_clock_zones.clock", detail: "no clock with a zone" }
+        }
+        for j in 0..i { if zones[j].clock == id { fail ModelError.DuplicateId { what: "production_clock_zones.clock", id } } }
+        if (try zones[i].rules.validate()).is_err() {
+            fail ModelError.Invalid { field: "production_clock_zones.rules", detail: "time zone rules" }
+        }
+    }
+    for clock in clocks {
+        if clock.kind.has_zone() && !(zones.any { z => z.clock == clock.id }) {
+            fail ModelError.Invalid { field: "production_clock_zones.clock", detail: "a clock lacks its time zone" }
+        }
+        match clock.kind {
+            .ZoneTarget { at, up, overrun } => if !at.fits() || (overrun && (up || at.date.is_none())) {
+                fail ModelError.OutOfRange { field: "production_clocks.at" }
+            },
+            .ReplayDeck { deck: .Some(deck), .. } => if deck < 1 || deck > 2 { fail ModelError.OutOfRange { field: "production_clocks.deck" } },
+            .Recorder { slot } => if slot < 1 || slot > 2 { fail ModelError.OutOfRange { field: "production_clocks.recorder" } },
+            _ => {},
+        }
+    }
 }
 
 priv fn clock_name_fits(name: str) -> bool {

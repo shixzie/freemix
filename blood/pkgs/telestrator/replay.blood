@@ -189,7 +189,10 @@ pub fn ReplayTimeline.sample(
     }
 }
 
-/// Renders one sampled replay frame into an overlay layer.
+/// Renders one sampled replay frame into an overlay layer, with the same smooth
+/// painter as the live board.
 pub fn render_replay_frame(frame: ReplayFrame, width: u64, height: u64) -> RenderLayer fails { RenderError } {
-    render_strokes(frame.strokes.view_of(), width, height)?
+    let layer = RenderLayer.blank(width, height)?
+    for stroke in frame.strokes { let _ = ink_stroke(mut layer, stroke, InkArea { x1: width, y1: height }) }
+    layer
 }

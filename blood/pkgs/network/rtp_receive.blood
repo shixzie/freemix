@@ -1,0 +1,315 @@
+/// Receiving and resending RTP: reception statistics (RFC 3550 A.3 and A.8), a bounded jitter
+/// buffer that asks for what is missing, a history to answer NACKs from, and a keyframe limiter.
+/// Everything is pure and takes the time from its caller.
+namespace freemix.network
+
+pub const RTP_MAX_JITTER_PACKETS: u64 = 1024
+/// Requests for one lost packet before it is left to the gap timer.
+pub const RTP_MAX_NACKS: u64 = 8
+pub const RTP_MAX_RESENDS: u64 = 3
+
+/// Reception statistics of one source.
+@derive(Copy, Eq, Show)
+pub struct RtpReception {
+    pub ssrc: u32
+    pub clock_rate: u32
+    priv window: SrtpWindow
+    priv base: u64
+    priv received: u64
+    priv expected_prior: u64
+    priv received_prior: u64
+    priv transit: Option<i64>
+    /// Scaled by 16, as in RFC 3550 A.8.
+    priv jitter16: i64
+    priv last_sr: u32
+    priv last_sr_ms: u64
+}
+
+pub fn RtpReception.new(ssrc: u32, clock_rate: u32) -> RtpReception {
+    RtpReception {
+        ssrc, clock_rate, window: SrtpWindow {}, base: 0, received: 0, expected_prior: 0,
+        received_prior: 0, transit: .None, jitter16: 0, last_sr: 0, last_sr_ms: 0,
+    }
+}
+
+/// Counts one authenticated packet.
+pub fn RtpReception.packet(mut r: RtpReception, now_ms: u64, sequence: u16, timestamp: u32) -> () {
+    let .Some(index) = srtp_estimate_index(r.window, sequence) else { return }
+    if !r.window.started { r.base = index }
+    if index < r.base { r.base = index }
+    r.window.accept(index)
+    r.received += 1
+    // Arrival in timestamp units; both sides wrap at 2^32, so only differences are used.
+    let arrival = ((now_ms & 0xff_ffff_ffff) * r.clock_rate.to_u64() / 1000) & 0xffff_ffff
+    let transit = arrival.to_i64() - timestamp.to_i64()
+    if r.transit is .Some(before) {
+        let d = rtp_signed32(transit - before)
+        if d < 0 { d = 0 - d }
+        r.jitter16 += d - ((r.jitter16 + 8) >> 4)
+    }
+    r.transit = .Some(transit)
+}
+
+/// Folds a difference of 32-bit clocks into -2^31..2^31.
+priv fn rtp_signed32(x: i64) -> i64 {
+    let low = x & 0xffff_ffff
+    if low >= 0x8000_0000 { low - 0x1_0000_0000 } else { low }
+}
+
+pub fn RtpReception.sender_report(mut r: RtpReception, now_ms: u64, ntp: u64) -> () {
+    r.last_sr = rtcp_middle_ntp(ntp)
+    r.last_sr_ms = now_ms
+}
+
+/// The report block for now; starts the next interval.
+pub fn RtpReception.report(mut r: RtpReception, now_ms: u64) -> RtcpReport {
+    let expected = if r.window.started { r.window.highest - r.base + 1 } else { 0 }
+    let lost = expected.to_i64() - r.received.to_i64()
+    let expected_now = expected - r.expected_prior
+    let received_now = r.received - r.received_prior
+    r.expected_prior = expected
+    r.received_prior = r.received
+    let fraction: u8 = if expected_now == 0 || received_now >= expected_now { 0 } else {
+        let f = ((expected_now - received_now) << 8) / expected_now
+        if f > 255 { 255 } else { f.to_u8() }
+    }
+    let since = if r.last_sr == 0 || now_ms < r.last_sr_ms { 0 } else { ((now_ms - r.last_sr_ms) & 0xffff_ffff) * 65_536 / 1000 }
+    RtcpReport {
+        ssrc: r.ssrc,
+        fraction,
+        lost,
+        highest: (r.window.highest & 0xffff_ffff).to_u32(),
+        jitter: (r.jitter16 >> 4).to_u32(),
+        last_sr: r.last_sr,
+        since_sr: (since & 0xffff_ffff).to_u32(),
+    }
+}
+
+@derive(Eq)
+priv struct RtpHeld {
+    index: u64
+    arrived_ms: u64
+    packet: RtpPacket
+}
+
+@derive(Copy)
+priv struct RtpMissing {
+    index: u64
+    asked: u64
+    asked_ms: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum RtpQueued {
+    Queued
+    Duplicate
+    /// Its place was already played or given up.
+    Late
+    /// The stream jumped past the buffer; everything held was dropped.
+    Restarted
+}
+
+@derive(Eq, Show)
+pub enum RtpNext {
+    Packet { packet: RtpPacket }
+    /// This many packets were given up. The next call continues after them.
+    Lost { count: u64 }
+    Wait
+}
+
+@derive(Copy, Eq, Show)
+pub struct RtpJitterStats {
+    pub lost: u64 = 0
+    pub late: u64 = 0
+    pub duplicates: u64 = 0
+    pub reordered: u64 = 0
+    pub restarts: u64 = 0
+}
+
+/// Reorders one source. Holds packets whose index is within `capacity` of the next one due, so
+/// neither the queue nor the list of missing packets can grow past it.
+pub struct RtpJitterBuffer {
+    priv capacity: u64
+    priv wait_ms: u64
+    priv window: SrtpWindow
+    priv next: u64
+    priv played: bool
+    priv held: Vec<RtpHeld>
+    priv missing: Vec<RtpMissing>
+    priv stats: RtpJitterStats
+}
+
+/// `wait_ms` is how long a gap may hold back the packet behind it.
+pub fn RtpJitterBuffer.new(capacity: u64, wait_ms: u64) -> RtpJitterBuffer fails { RtpError } {
+    if capacity == 0 || capacity > RTP_MAX_JITTER_PACKETS { fail RtpError.BadField }
+    RtpJitterBuffer {
+        capacity, wait_ms, window: SrtpWindow {}, next: 0, played: false, held: [], missing: [], stats: RtpJitterStats {},
+    }
+}
+
+pub fn RtpJitterBuffer.stats(b: RtpJitterBuffer) -> RtpJitterStats { b.stats }
+pub fn RtpJitterBuffer.len(b: RtpJitterBuffer) -> u64 { b.held.len() }
+
+pub fn RtpJitterBuffer.push(mut b: RtpJitterBuffer, now_ms: u64, packet: RtpPacket) -> RtpQueued {
+    let .Some(index) = srtp_estimate_index(b.window, packet.sequence) else {
+        b.stats.late += 1
+        return .Late
+    }
+    let first = !b.window.started
+    let highest = b.window.highest
+    if first { b.next = index }
+    if index < b.next {
+        // Before anything was played, an early arrival out of order may still move the start back.
+        if b.played || highest - index >= b.capacity {
+            b.stats.late += 1
+            return .Late
+        }
+        for i in index + 1..b.next { b.missing.push(RtpMissing { index: i, asked: 0, asked_ms: 0 }) }
+        b.next = index
+    }
+    if index - b.next >= b.capacity {
+        b.stats.lost += index - b.next - b.held.len()
+        b.stats.restarts += 1
+        b.held = []
+        b.missing = []
+        b.next = index
+        b.window.accept(index)
+        b.held.push(RtpHeld { index, arrived_ms: now_ms, packet: packet.clone() })
+        return .Restarted
+    }
+    let at = b.held.len()
+    while at > 0 && b.held[at - 1].index > index { at -= 1 }
+    if at > 0 && b.held[at - 1].index == index {
+        b.stats.duplicates += 1
+        return .Duplicate
+    }
+    if !first && index < highest { b.stats.reordered += 1 }
+    if !first && index > highest {
+        for i in highest + 1..index {
+            if i >= b.next { b.missing.push(RtpMissing { index: i, asked: 0, asked_ms: 0 }) }
+        }
+    }
+    b.missing.retain({ m => m.index != index })
+    b.window.accept(index)
+    b.held.insert(at, RtpHeld { index, arrived_ms: now_ms, packet: packet.clone() }) catch { _ => return .Late }
+    .Queued
+}
+
+pub fn RtpJitterBuffer.pop(mut b: RtpJitterBuffer, now_ms: u64) -> RtpNext {
+    if b.held.len() == 0 { return .Wait }
+    let index = b.held[0].index
+    if index > b.next {
+        let waited = if now_ms > b.held[0].arrived_ms { now_ms - b.held[0].arrived_ms } else { 0 }
+        if waited < b.wait_ms { return .Wait }
+        let count = index - b.next
+        b.stats.lost += count
+        b.next = index
+        b.played = true
+        b.missing.retain({ m => m.index > index })
+        return .Lost { count }
+    }
+    let item = b.held.remove(0) catch { _ => return .Wait }
+    b.next = index + 1
+    b.played = true
+    .Packet { packet: item.packet }
+}
+
+/// Sequence numbers to ask for now: each missing packet at most once per `every_ms`, at most
+/// `RTP_MAX_NACKS` times, and at most `limit` in one call.
+pub fn RtpJitterBuffer.nacks(mut b: RtpJitterBuffer, now_ms: u64, every_ms: u64, limit: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < b.missing.len() && out.len() < limit {
+        let m = b.missing[i]
+        let due = m.asked == 0 || (now_ms >= m.asked_ms && now_ms - m.asked_ms >= every_ms)
+        if due && m.asked < RTP_MAX_NACKS {
+            out.push((m.index & 0xffff).to_u16())
+            b.missing[i] = RtpMissing { index: m.index, asked: m.asked + 1, asked_ms: now_ms }
+        }
+        i += 1
+    }
+    out
+}
+
+@derive(Eq)
+priv struct RtpSent {
+    sequence: u16
+    bytes: Vec<u8>
+    resent: u64
+    resent_ms: u64
+}
+
+/// The last protected packets of one source, resent byte for byte so no keystream is reused.
+pub struct RtpSendHistory {
+    priv capacity: u64
+    priv sent: Vec<RtpSent>
+    priv at: u64
+}
+
+pub fn RtpSendHistory.new(capacity: u64) -> RtpSendHistory fails { RtpError } {
+    if capacity == 0 || capacity > RTP_MAX_JITTER_PACKETS { fail RtpError.BadField }
+    RtpSendHistory { capacity, sent: [], at: 0 }
+}
+
+pub fn RtpSendHistory.store(mut h: RtpSendHistory, sequence: u16, bytes: Vec<u8>) -> () {
+    let entry = RtpSent { sequence, bytes: bytes.clone(), resent: 0, resent_ms: 0 }
+    if h.sent.len() < h.capacity {
+        h.sent.push(entry)
+        return
+    }
+    let slot = h.at
+    h.sent[slot] = entry
+    h.at = (slot + 1) % h.capacity
+}
+
+/// Packets to resend for a NACK. One packet goes out at most `RTP_MAX_RESENDS` times and not twice
+/// within `every_ms`, so a peer cannot turn small NACKs into a flood.
+pub fn RtpSendHistory.answer(mut h: RtpSendHistory, now_ms: u64, every_ms: u64, lost: Vec<u16>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for want in lost {
+        let i: u64 = 0
+        while i < h.sent.len() {
+            if h.sent[i].sequence == want {
+                let resent = h.sent[i].resent
+                let since = if now_ms > h.sent[i].resent_ms { now_ms - h.sent[i].resent_ms } else { 0 }
+                if resent < RTP_MAX_RESENDS && (resent == 0 || since >= every_ms) {
+                    h.sent[i].resent = resent + 1
+                    h.sent[i].resent_ms = now_ms
+                    out.push(h.sent[i].bytes.clone())
+                }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+/// Spaces keyframe requests, sent or obeyed, and numbers FIR commands (RFC 5104 §4.3.1.2: a repeat
+/// keeps its number, a new request takes the next).
+@derive(Copy, Eq, Show)
+pub struct RtpKeyframeGate {
+    pub every_ms: u64
+    priv last_ms: Option<u64>
+    priv command: Option<u8>
+}
+
+pub fn RtpKeyframeGate.new(every_ms: u64) -> RtpKeyframeGate {
+    RtpKeyframeGate { every_ms, last_ms: .None, command: .None }
+}
+
+/// True when a keyframe may be asked for or made now.
+pub fn RtpKeyframeGate.pass(mut g: RtpKeyframeGate, now_ms: u64) -> bool {
+    if g.last_ms is .Some(last) {
+        if now_ms < last || now_ms - last < g.every_ms { return false }
+    }
+    g.last_ms = .Some(now_ms)
+    true
+}
+
+/// As `pass`, for a received FIR: a command number already obeyed is a repeat and is ignored.
+pub fn RtpKeyframeGate.pass_command(mut g: RtpKeyframeGate, now_ms: u64, command: u8) -> bool {
+    if g.command == .Some(command) { return false }
+    if !g.pass(now_ms) { return false }
+    g.command = .Some(command)
+    true
+}

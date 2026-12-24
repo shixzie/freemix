@@ -74,6 +74,7 @@ pub struct IncomingMessage {
     pub body: str
     pub created_at: Timestamp
     pub expires_at: Option<Timestamp>
+    pub pictures: SocialPictures = SocialPictures {}
 }
 
 pub fn IncomingMessage.key(message: IncomingMessage) -> MessageKey {
@@ -131,6 +132,8 @@ pub struct SocialMessage {
     pub expires_at: Option<Timestamp>
     pub moderation: ModerationState
     pub flags: Vec<ModerationFlag>
+    /// Not in the desk document: a restored message has no pictures.
+    pub pictures: SocialPictures = SocialPictures {}
 }
 
 @derive(Eq, Show)

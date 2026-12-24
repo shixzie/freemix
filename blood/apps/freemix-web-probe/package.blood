@@ -1,0 +1,24 @@
+/// `freemix-web-probe`: serves the real browser pages over loopback for a real browser, for evidence only.
+Package {
+    name: "freemix-web-probe"
+    src: "."
+    entry: "freemix_web_probe.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.protocol" }
+        Dep { name: "freemix.ingress" }
+        Dep { name: "freemix.engine" }
+        Dep { name: "freemix.model" }
+        Dep { name: "freemix.titles" }
+        Dep { name: "freemix.control" }
+        Dep { name: "freemix.persistence" }
+        Dep { name: "freemix.auth" }
+        Dep { name: "freemix.server" }
+        Dep { name: "freemix.live_video", allow_ffi: true }
+        Dep { name: "freemix.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "freemix.web_access", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "freemix.gateway", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

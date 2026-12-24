@@ -1,0 +1,68 @@
+namespace freemixd_main
+
+// SIGINT, SIGTERM and SIGHUP all ask for the same orderly stop.
+//
+// Linux delivers a signal to any thread that does not block it, and a thread
+// inherits its mask from the one that made it. So the signals are held in main,
+// before the first worker thread, and stay pending until the server reads them.
+
+/// How long an orderly stop may take before SIGALRM ends the process.
+priv const STOP_LIMIT_S: u32 = 60
+
+priv shareable extern service StopSys {
+    fn alarm(seconds: u32) -> u32 = "alarm";
+}
+
+/// What changes once a stop has begun.
+priv service StopForce {
+    fn arm()
+}
+
+/// From here a second SIGINT or SIGTERM ends the process at once, even if this
+/// thread is stuck: a shell shows 130 or 143, and 142 when the limit passed.
+/// The guards of the child processes then end those. A second SIGHUP changes
+/// nothing, because a closing terminal may send several.
+priv layer SignalForce: StopForce needs { std.sys.ProcSys, StopSys } {
+    fn arm() {
+        let _ = StopSys.alarm(STOP_LIMIT_S)
+        let _ = std.sys.ProcSys.signal(1, std.sys.SIG_IGN)
+        // 0 is SIG_DFL.
+        let _ = std.sys.ProcSys.signal(2, 0)
+        let _ = std.sys.ProcSys.signal(15, 0)
+        if std.os.target() is .Linux {
+            let set = std.sys.SigSet { words: [0; 16] }
+            set.words[0] = (1u64 << 1) | (1u64 << 14)
+            let old = std.sys.SigSet { words: [0; 16] }
+            let _ = std.sys.ProcSys.sigmask(std.os.SIG_UNBLOCK, mut set, mut old)
+        }
+    }
+}
+
+/// The signals to hold. A SIGHUP ignored by the parent (`nohup`) stays ignored.
+priv fn held_signals() -> Vec<std.sys.Signal> needs { std.sys.ProcSys } {
+    let before = std.sys.ProcSys.signal(1, std.sys.SIG_IGN)
+    if before == std.sys.SIG_IGN { return [std.sys.Signal.Int, std.sys.Signal.Term] }
+    let _ = std.sys.ProcSys.signal(1, before)
+    [std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]
+}
+
+/// Signals for the server, together with those that `early` caught before the
+/// server was up. Each reads as SIGTERM: the HTTP server would take SIGHUP as a
+/// request to reload.
+priv layer StopSignals(early: std.sys.SignalWatcher): std.sys.Signals needs { std.sys.Signals, StopForce } {
+    fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } { std.sys.Signals.open(signals)? }
+    fn poll_fd(w: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> { std.sys.Signals.poll_fd(w) }
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        // All that wait are one request, so that none of them is the second.
+        let asked = false
+        while std.sys.Signals.try_recv(w)? is .Some(_) { asked = true }
+        while std.sys.Signals.try_recv(early)? is .Some(_) { asked = true }
+        if !asked { return .None }
+        StopForce.arm()
+        .Some(std.sys.Signal.Term)
+    }
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        std.sys.Signals.wait(w, timeout_ns)?
+    }
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } { std.sys.Signals.close(move w)? }
+}

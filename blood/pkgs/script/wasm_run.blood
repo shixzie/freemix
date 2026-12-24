@@ -1,0 +1,184 @@
+namespace freemix.script
+
+// Running a module. A part is what happens up to the next `wait`, as for a
+// script in text, or up to the end of the fuel for one frame. The state of a
+// run is plain data: the host keeps the old one until a part is accepted.
+
+/// Fuel for one part. It takes about a millisecond.
+pub const WASM_SLICE_FUEL: u64 = 200_000
+/// Fuel a run may use without reaching a `wait`: 100 parts.
+pub const WASM_IDLE_FUEL: u64 = 20_000_000
+/// What a call to the host costs, besides one for each byte of its text.
+priv const WASM_CALL_FUEL: u64 = 500
+/// Log lines of one part, and bytes of one line.
+pub const MAX_WASM_LOG_LINES: u64 = 16
+pub const MAX_WASM_LOG_BYTES: u64 = 200
+
+@derive(Eq, Show)
+pub struct WasmRun {
+    priv instance: freemix.wasm.WasmInstance
+    /// The start function is over and `run` has begun.
+    priv entered: bool
+    /// Fuel used since the last `wait`.
+    priv idle: u64
+    /// How often it has waited.
+    pub waits: u32 = 0
+    /// Every instruction so far, with the cost of host calls.
+    pub fuel: u64 = 0
+}
+
+@derive(Eq, Show)
+pub enum WasmPause {
+    Done
+    Wait { frames: u32 }
+    /// The fuel for this frame is spent. It goes on with the next one.
+    Slice
+    /// `message` says what happened in fixed words and numbers only.
+    Failed { kind: FailureKind, message: str }
+}
+
+@derive(Eq, Show)
+pub struct WasmPart {
+    /// Where the run stands now. Meaningless after `Done` and `Failed`.
+    pub run: Option<WasmRun>
+    pub pause: WasmPause
+    pub logs: Vec<str>
+}
+
+priv fn wasm_failed(kind: FailureKind, message: str, logs: Vec<str>) -> WasmPart {
+    WasmPart { run: .None, pause: .Failed { kind, message: message.clone() }, logs: logs.clone() }
+}
+
+/// Runs one part: the first when `before` is absent. `granted` is what whoever
+/// started the run may do, and `longest` the most frames one `wait` may take.
+pub fn WasmScript.part(script: WasmScript, before: Option<WasmRun>, granted: CapabilitySet, longest: u32) -> WasmPart
+    needs { ScriptHost } {
+    let logs: Vec<str> = []
+    let p = script.program
+    let run = match before {
+        .Some(waiting) => waiting.clone(),
+        .None => match (try freemix.wasm.wasm_instantiate(p, wasm_script_imports())) {
+            .Ok(.Ok(instance)) => WasmRun { instance: instance.clone(), entered: false, idle: 0 },
+            .Ok(.Err(trap)) => return wasm_failed(.Runtime, trap.describe(), logs),
+            .Err(why) => return wasm_failed(.Runtime, why.describe(), logs),
+        },
+    }
+    if before.is_none() && (try run.instance.begin_start(p)) is .Err(why) { return wasm_failed(.Runtime, why.describe(), logs) }
+    let fuel = WASM_SLICE_FUEL
+    while true {
+        let before_part = run.instance.spent
+        let out = run.instance.run(p, fuel)
+        let used = run.instance.spent - before_part
+        fuel = fuel.saturating_sub(used)
+        run.idle += used
+        run.fuel += used
+        match out {
+            .Done => {
+                if run.entered { return WasmPart { run: .None, pause: .Done, logs } }
+                run.entered = true
+                if (try run.instance.begin(p, script.entry, [])) is .Err(why) { return wasm_failed(.Runtime, why.describe(), logs) }
+            },
+            .Trapped(trap) => return wasm_failed(.Runtime, trap.describe(), logs),
+            .OutOfFuel => {
+                if run.idle >= WASM_IDLE_FUEL {
+                    return wasm_failed(.Budget(.Instructions), "it ran ${WASM_IDLE_FUEL} instructions without a wait", logs)
+                }
+                return WasmPart { run: .Some(run), pause: .Slice, logs }
+            },
+            .Host { func } => {
+                let call = script.calls[func.to_u64()]
+                let cost = WASM_CALL_FUEL
+                let answer: Vec<u64> = []
+                let wait: Option<u32> = .None
+                match run.perform(call, granted, longest, mut logs, mut cost) {
+                    .Ok(.Value(value)) => answer.push(value),
+                    .Ok(.Nothing) => {},
+                    .Ok(.Wait(frames)) => wait = .Some(frames),
+                    .Err(failure) => return wasm_failed(failure.kind, failure.message, logs),
+                }
+                if (try run.instance.answer(p, answer)) is .Err(why) { return wasm_failed(.Runtime, why.describe(), logs) }
+                run.idle += cost
+                run.fuel += cost
+                fuel = fuel.saturating_sub(cost)
+                if wait is .Some(frames) {
+                    run.idle = 0
+                    run.waits = run.waits.saturating_add(1)
+                    return WasmPart { run: .Some(run), pause: .Wait { frames }, logs }
+                }
+            },
+        }
+    }
+    wasm_failed(.Runtime, "", logs)
+}
+
+priv enum WasmAnswer { Nothing, Value(u64), Wait(u32) }
+
+priv fn wasm_refused(kind: FailureKind, message: str) -> ScriptFailure { ScriptFailure.new(kind, Span.new(1, 1), message) }
+
+/// Does what one import asks. Its arguments become the values the text
+/// language would have, and `build_action` applies the same rules to them.
+priv fn WasmRun.perform(mut run: WasmRun, call: WasmCall, granted: CapabilitySet, longest: u32, mut logs: Vec<str>,
+    mut cost: u64) -> Result<WasmAnswer, ScriptFailure> needs { ScriptHost } {
+    let word = call.name()
+    if call is .Script(wanted) && !granted.contains(wanted.capability()) {
+        return .Err(wasm_refused(.Denied(wanted.capability()), "this run may not use ${word}, which needs ${wanted.capability().word()}"))
+    }
+    let values: Vec<(ScriptValue, Span)> = []
+    let effect: Option<Effect> = .None
+    let at: u64 = 0
+    let place = Span.new(1, 1)
+    for arg in call.args() {
+        let low = run.instance.argument(at)
+        if arg is .Number {
+            at += 1
+            values.push((ScriptValue.Int(low.cast_signed()), place))
+            continue
+        }
+        let len = run.instance.argument(at + 1)
+        at += 2
+        if arg is .Input | .MaybeInput && len == 0 {
+            if arg is .MaybeInput && low == 0 { continue }
+            values.push((ScriptValue.Int(low.to_i64()), place))
+            continue
+        }
+        let most = if call is .Log { MAX_WASM_LOG_BYTES } else { DEFAULT_STRING_BYTES.to_u64() }
+        if len > most { return .Err(wasm_refused(.Budget(.StringBytes), "${word} got a text of ${len} bytes; the most is ${most}")) }
+        let .Some(bytes) = run.instance.read(low, len) else {
+            return .Err(wasm_refused(.Runtime, "${word} got a text outside the memory"))
+        }
+        cost += len
+        let .Ok(text) = (try std.text.from_utf8(bytes)) else { return .Err(wasm_refused(.Runtime, "${word} got a text that is not UTF-8")) }
+        if arg is .Effect {
+            effect = Effect.from_word(text)
+            if effect.is_none() { return .Err(wasm_refused(.Runtime, "${word} got an unknown effect")) }
+        } else { values.push((ScriptValue.Str(text.clone()), place)) }
+    }
+    match call {
+        .Log => {
+            if logs.len() < MAX_WASM_LOG_LINES && values[0].0 is .Str(text) { logs.push(wasm_log_line(text)) }
+            .Ok(.Nothing)
+        },
+        .Script(.Read(.Program)) => .Ok(.Value(ScriptHost.program().to_u64())),
+        .Script(.Read(.Preview)) => .Ok(.Value(ScriptHost.preview().to_u64())),
+        .Script(.Pause) => {
+            let .Int(frames) = values[0].0 else { return .Err(wasm_refused(.Runtime, "wait needs a number")) }
+            if frames < 1 { return .Err(wasm_refused(.Runtime, "wait needs 1 or more frames, not ${frames}")) }
+            if frames > longest.to_i64() { return .Err(wasm_refused(.Budget(.WaitFrames), "wait got ${frames} frames; the most is ${longest}")) }
+            .Ok(.Wait(frames.to_u32()))
+        },
+        .Script(.Act(verb)) => {
+            // Only `set`, `adjust` and `preset` of a clock take the number.
+            if verb is .Clock && values[1].0 is .Str(operation) && !(operation is "set" | "adjust" | "preset") { values.truncate(2) }
+            let action = build_action(verb, effect, values, place)?
+            if try_host_act(action) is .Some(_) { return .Err(wasm_refused(.Refused, "the show refused ${word}")) }
+            .Ok(.Nothing)
+        },
+    }
+}
+
+/// One line, without control characters.
+priv fn wasm_log_line(text: str) -> str {
+    let out = ""
+    for c: u32 in text.chars() { if is_control(c) { out.push(" ") } else { out.push_scalar(c) } }
+    out
+}

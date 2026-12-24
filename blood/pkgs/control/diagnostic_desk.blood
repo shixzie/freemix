@@ -82,3 +82,20 @@ pub fn submit_health_alert(core: ControlCore, mut desk: HealthDesk, caller: free
     }
     .Ok(desk.report(core.server, .Some(id.clone()), now_ms))
 }
+
+/// `None` when the caller may do it.
+pub fn authorize_statistics(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.StatisticsRequest)
+    -> Option<freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    let id = request.request_id
+    let control = request.action.needs_operator()
+    if authorize_diagnostic(core, caller, id, if control { .Transition } else { .ViewStatus }) is .Some(refusal) { return .Some(refusal) }
+    if control && !(caller.role is .Operator | .Admin) { return .Some(diagnostic_denied(core, id, "caller role is not authorized for this command")) }
+    if (try request.validate()).is_err() {
+        return .Some(simple_rejected(id, "invalid_command", "invalid statistics request", core.revision(), false, .Some(.InvalidCommand)))
+    }
+    .None
+}
+
+pub fn statistics_refused(core: ControlCore, id: str, code: str, message: str) -> freemix.protocol.CommandResult {
+    simple_rejected(id, code, message, core.revision(), true, .Some(.Unavailable))
+}

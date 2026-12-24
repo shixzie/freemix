@@ -30,15 +30,15 @@ priv fn is_production_word(word: str) -> bool { word is "script" | "scripts" | "
 /// Whether it is a project or show command, which has a revision and a key.
 priv fn production_commands(action: ProductionAction) -> bool {
     match action {
-        .Script(script) => !(script is .Help | .List | .Show { .. }),
-        .Clock(clock) => !(clock is .List),
+        .Script(script) => !(script is .Help | .List | .Show { .. } | .Log { .. }),
+        .Clock(clock) => !(clock is .List | .Zones),
         .Feed(_) => false,
     }
 }
 
 /// Whether the command carries something from the state read before it.
 priv fn production_binds(action: ProductionAction) -> bool {
-    match action { .Clock(clock) => !(clock is .List), .Script(script) => script is .Stop { .. }, .Feed(_) => false }
+    match action { .Clock(clock) => !(clock is .List | .Zones | .RefreshZones { .. }), .Script(script) => script is .Stop { .. }, .Feed(_) => false }
 }
 
 priv fn production_action(words: Vec<str>) -> ProductionAction fails { CliUsageError } {
@@ -74,6 +74,7 @@ priv fn parse_production(endpoint: str, args: Vec<str>) -> RemoteInvocation fail
     let words: Vec<str> = []
     let json = false
     let details = false
+    let module: Option<str> = .None
     let admin = false
     let expected: Option<u64> = .None
     let key: Option<str> = .None
@@ -86,6 +87,10 @@ priv fn parse_production(endpoint: str, args: Vec<str>) -> RemoteInvocation fail
             "--json" if !json => json = true,
             "--details" if !details => details = true,
             "--as-admin" if !admin => admin = true,
+            "--wasm" if module.is_none() && more && !args[i + 1].is_empty() => {
+                i += 1
+                module = .Some(args[i].clone())
+            }
             "--expect" | "--expect-revision" if expected.is_none() && more => {
                 i += 1
                 expected = .Some(remote_number(args[i], "revision", 0, MAX_ID)?)
@@ -109,6 +114,12 @@ priv fn parse_production(endpoint: str, args: Vec<str>) -> RemoteInvocation fail
         }
         i += 1
     }
+    if module is .Some(path) {
+        if words.len() < 2 || words[0] != "script" || !(words[1] is "create" | "edit") {
+            fail remote_usage("--wasm applies to script create and script edit")
+        }
+        words.push("wasm:${path}")
+    }
     let action = production_action(words)?
     let commands = production_commands(action)
     if (expected.is_some() || key.is_some() || repeat.is_some()) && !commands {
@@ -126,7 +137,9 @@ priv fn parse_production(endpoint: str, args: Vec<str>) -> RemoteInvocation fail
     let reads = action is .Script(.Show { .. }) | .Feed(.Mappings) | .Feed(.Sources)
     if details && !reads { fail remote_usage("--details applies to script show and feeds") }
     let runs = action is .Script(.Run { .. }) | .Script(.Recover(.Resume { .. }))
-    if admin && !runs { fail remote_usage("--as-admin applies only to script run and script resume") }
+    // Saving a script takes the rights of everything it calls.
+    let saves = action is .Script(.Create { .. }) | .Script(.Edit { .. })
+    if admin && !runs && !saves { fail remote_usage("--as-admin applies only to script create, edit, run and resume") }
     let role = if admin { freemix.protocol.Role.Admin } else if details { freemix.protocol.Role.Graphics } else {
         match action { .Script(script) => script.role(), .Feed(feed) => feed.role(), .Clock(clock) => clock.role() }
     }
@@ -165,6 +178,12 @@ priv fn read_script_file(path: str) -> str needs { std.sys.Fs } fails { CliFailu
     text
 }
 
+/// The module file in base64, which `script_send_module` cuts into pieces.
+priv fn read_module_file(path: str) -> str needs { std.sys.Fs } fails { CliFailure } {
+    let bytes = read_remote_file(path, freemix.protocol.MAX_SCRIPT_MODULE_BYTES, "WebAssembly module")?
+    std.enc.base64_str(bytes.view_of(), .Standard)
+}
+
 /// The same call with the content of its script or plugin state file in it.
 priv fn production_load(call: RemoteInvocation) -> RemoteInvocation needs { std.sys.Fs } fails { CliFailure } {
     let out = call.clone()
@@ -174,6 +193,17 @@ priv fn production_load(call: RemoteInvocation) -> RemoteInvocation needs { std.
     }
     let .Production { call: production } = call.action else { return out }
     let .Script(action) = production.action else { return out }
+    if action.module() is .Some(path) {
+        let packed = read_module_file(path)?
+        let held: freemix.routing.ScriptBoardSource = .Module(packed)
+        let sent: freemix.routing.ScriptBoardAction = match action {
+            .Create { script, name, .. } => .Create { script, name: name.clone(), source: held },
+            .Edit { script, name, .. } => .Edit { script, name: name.clone(), source: .Some(held) },
+            _ => return out,
+        }
+        out.action = .Production { call: ProductionCall { action: .Script(sent), role: production.role, repeat: production.repeat } }
+        return out
+    }
     let .Some(path) = action.file() else { return out }
     let text = read_script_file(path)?
     let loaded: freemix.routing.ScriptBoardAction = match action {
@@ -205,6 +235,7 @@ priv fn production_bind(payload: freemix.protocol.CommandPayload) -> Option<u64>
         .ProductionClock { operation } => match operation {
             .Operate { fingerprint, .. } | .Replace { fingerprint, .. } | .Remove { fingerprint, .. } => .Some(fingerprint.to_u64()),
             .Create { definition } => .Some(definition.clock),
+            .RefreshZones { .. } => .None,
         },
         .MicAutomix { operation } => .Some(operation.fingerprint.to_u64()),
         _ => .None,
@@ -221,12 +252,13 @@ priv fn production_repeat_clock(action: freemix.routing.ClockDeskAction, bind: u
         .Operate { clock, operation } => .Operate { clock, fingerprint: bind.to_u32(), operation },
         .Remove { clock } => .Remove { clock, fingerprint: bind.to_u32() },
         .Define { clock: .Some(clock), name, kind, format } => .Replace {
-            fingerprint: bind.to_u32(), definition: freemix.protocol.ClockDeskDefinition { clock, name: name.clone(), kind, format },
+            fingerprint: bind.to_u32(), definition: freemix.protocol.ClockDeskDefinition { clock, name: name.clone(), kind: kind.clone(), format },
         },
         .Define { clock: .None, name, kind, format } => .Create {
-            definition: freemix.protocol.ClockDeskDefinition { clock: bind, name: name.clone(), kind, format },
+            definition: freemix.protocol.ClockDeskDefinition { clock: bind, name: name.clone(), kind: kind.clone(), format },
         },
-        .List => fail CliFailure.domain("not a change"),
+        .RefreshZones { zones } => .RefreshZones { zones: zones.clone() },
+        .List | .Zones => fail CliFailure.domain("not a change"),
     }
 }
 
@@ -282,6 +314,8 @@ pub struct ProductionClocks {
     pub revision: u64
     pub frame: u64
     pub clocks: Vec<freemix.protocol.ClockDeskRow>
+    /// Zones whose rules changed since the show saved them.
+    @std.Json(omit_empty: true) pub zone_changes: Vec<freemix.protocol.ClockZoneChange> = []
 }
 
 @derive(Eq, Show, std.Json)
@@ -337,8 +371,15 @@ priv fn production_remote_help() -> str {
     out.push("  Reading clocks needs viewer access; scripts, feeds, runs and clock transport need operator. Edits and\n")
     out.push("  feed changes need graphics or admin. --details shows script text and feed rows, and needs that too.\n")
     out.push("  A script marked needs=edit runs or resumes only with an admin token and --as-admin.\n")
+    out.push("  A script may start with a line such as `needs switch, audio`: what it calls beyond that is refused.\n")
+    out.push("  Nobody can save a script that does more than their own role: one that switches, streams or records needs\n")
+    out.push("  an admin token and --as-admin on script create and script edit.\n")
+    out.push("  --wasm FILE, or wasm:FILE, saves a WebAssembly module instead of text. It imports only freemix_v1, exports\n")
+    out.push("  run, has at most 256 KiB, and may do what it imports. script log shows what runs did, said and why they ended.\n")
+    out.push("  script show prints it as may=...; `undeclared` means the script has no such line.\n")
     out.push("  After a restart, look at a held run with script show ID --details before you resume it.\n")
     out.push("  script edit keeps the name or text you leave out. clock edit replaces every setting of the clock.\n")
+    out.push("  feed preview shows what a title would get from a row, and changes nothing.\n")
     out.push("  feed row, next and the like last until the daemon restarts. feeds --details shows the revision for resume.\n")
     out.push("  Each change reads the current state first and is sent once. If the show changed, nothing is applied.\n")
     out.push("  After exit code 3 a script or clock change prints the --repeat and --key that repeat exactly it; the\n")

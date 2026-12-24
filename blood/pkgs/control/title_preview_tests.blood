@@ -20,7 +20,9 @@ test "preview delivery: a draft needs edit rights, and hidden fields refuse ever
         assert draft.updates[0].value == .Text("Ana")
         let web = pc_caller(role)
         web.web = true
-        assert title_preview_draft(show, web, edit) is .Err(.Denied)
+        // Not `UnknownField`: that would tell a browser which fields exist.
+        assert title_preview_draft(show, web, edit) is .Err(.Hidden)
+        assert title_preview_draft(show, web, tv_request(0, [tk_text(1, "Ana")])) is .Err(.Hidden)
     }
     assert tv_fault(show, .Operator, edit) == .Some(.Denied)
     assert tv_fault(show, .Operator, tv_request(0, [])) == .Some(.Hidden)
@@ -29,6 +31,14 @@ test "preview delivery: a draft needs edit rights, and hidden fields refuse ever
     show.titles[0].runtime.scene.fields.definitions[2].exposed = true
     let .Ok(plain) = title_preview_draft(show, pc_caller(.Operator), tv_request(0, [])) else { assert false; return }
     assert plain.exposed_only && plain.updates.is_empty()
+    // In a browser only an editor may preview, and still as a browser.
+    let web = freemix.ingress.CallerContext { web: true, ..pc_caller(.Graphics) }
+    let .Ok(draft) = title_preview_draft(show, web, edit) else { assert false; return }
+    assert draft.exposed_only && draft.updates.len() == 2
+    for role in [freemix.protocol.Role.Operator, .Viewer, .Audio, .Replay] {
+        let other = freemix.ingress.CallerContext { web: true, ..pc_caller(role) }
+        assert title_preview_draft(show, other, tv_request(0, [])) is .Err(.Denied)
+    }
 }
 
 test "preview delivery: stale, unknown and mistyped drafts are refused like a commit" {

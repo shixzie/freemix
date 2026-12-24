@@ -1,0 +1,83 @@
+namespace freemix.protocol
+
+// Edits of one reel clip, which keep every other clip as it is, and events
+// taken from the files of a recording session.
+
+/// Clip IDs stay exact in clients that read numbers as doubles.
+pub const MAX_REEL_CLIP_ID: u64 = 9_007_199_254_740_991
+/// Longest recorded event, in show frames.
+pub const MAX_RECORDED_EVENT_FRAMES: u32 = 36_000
+
+/// One clip of a reel. An ID stays with its clip when others move or go.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ReelClipRef {
+    Id { id: u64 }
+    /// From 0. Needs the reel it was read from, or it may name another clip.
+    Position { position: u32, fingerprint: u64 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ReelClipChange {
+    /// To this position, counted without the clip itself.
+    Move { to: u32 }
+    Remove
+    /// New settings. The clip keeps its ID whatever `clip.id` says.
+    Replace { clip: ReelClip }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReelClipEdit {
+    pub reel: u64
+    pub clip: ReelClipRef
+    pub change: ReelClipChange
+}
+
+pub fn ReelClipEdit.is_valid(e: ReelClipEdit) -> bool {
+    if e.reel == 0 { return false }
+    if e.clip is .Id { id } { if id == 0 || id > MAX_REEL_CLIP_ID { return false } }
+    if e.clip is .Position { position, .. } { if position.to_u64() >= MAX_REEL_CLIPS { return false } }
+    match e.change {
+        .Move { to } => to.to_u64() < MAX_REEL_CLIPS,
+        .Remove => true,
+        .Replace { clip } => {
+            // A dissolve is checked against the clip's position by the worker.
+            let alone = ReelClip { id: .None, dissolve_frames: 0, ..clip }
+            clip.dissolve_frames <= MAX_REEL_DISSOLVE_FRAMES &&
+                reel_can_be_set(ReelSpec { id: e.reel, name: "x", clips: [alone], music: .None })
+        }
+    }
+}
+
+/// The same definition without clip IDs, as clients that do not know them see it.
+pub fn ReelSpec.without_ids(spec: ReelSpec) -> ReelSpec {
+    let out = spec.clone()
+    for c in mut out.clips { c.id = .None }
+    out
+}
+
+/// A range of one recording session, which is the same moment in the file of
+/// every input. The out timecode is exclusive.
+@derive(Eq, Show, std.Json)
+pub struct RecordedRange {
+    pub session: str
+    pub in_timecode: str
+    pub out_timecode: str
+}
+
+priv fn timecode_shaped(t: str) -> bool {
+    if t.len() != 11 { return false }
+    for i in 0..11 {
+        let b = std.text.byte(t, i)
+        let good = if i == 8 { b == ':' || b == ';' } else if i == 2 || i == 5 { b == ':' } else { b >= '0' && b <= '9' }
+        if !good { return false }
+    }
+    true
+}
+
+pub fn RecordedRange.is_valid(r: RecordedRange) -> bool {
+    if r.session.is_empty() || r.session.len() > 64 || !timecode_shaped(r.in_timecode) || !timecode_shaped(r.out_timecode) { return false }
+    for b in std.bytes.of_str(r.session) {
+        if !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '-') { return false }
+    }
+    r.in_timecode != r.out_timecode
+}

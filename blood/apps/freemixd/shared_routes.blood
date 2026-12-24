@@ -79,10 +79,11 @@ priv fn begin_shared_ports(mut live: MediaState, show: freemix.engine.ShowState,
 
 /// Sends the sound and moves the OMT clock. Nothing happens unless this launch
 /// approved OMT.
-priv fn begin_shared_omt(mut live: MediaState, show: freemix.engine.ShowState) -> OmtTurn needs { OmtPeers } {
+priv fn begin_shared_omt(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> OmtTurn needs { OmtPeers } {
     if live.omt_status.is_none() || live.omt.sends.is_empty() { return OmtTurn {} }
     let desk = std.mem.replace<OmtDesk>(mut live.omt, OmtDesk {})
     let turn = omt_begin_send(mut desk, live, show)
+    omt_send_deep(mut desk, mut live, show, project, mut turn)
     live.omt = move desk
     move turn
 }
@@ -94,7 +95,7 @@ priv fn encode_shared_outputs(mut live: MediaState, show: freemix.engine.ShowSta
         DisplayProbe, freemix.process.Processes, std.sys.Clock, std.sys.Fs, OmtPeers } {
     let plan = SharedPlan {}
     plan.ports = begin_shared_ports(mut live, show, project, now_ms)
-    plan.omt = begin_shared_omt(mut live, show)
+    plan.omt = begin_shared_omt(mut live, show, project)
     sync_renditions(mut live.renditions, show, now_ms)
     provide { SharedTapsLive } { shared_output_tick(mut live, mut plan, show, project, now_ms) }
     if live.omt_status.is_some() { live.omt_status = describe_omt(live.omt) }

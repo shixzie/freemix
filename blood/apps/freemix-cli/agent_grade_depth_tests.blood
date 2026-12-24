@@ -1,0 +1,41 @@
+namespace freemix_cli_main
+
+priv fn agd_values(text: str) -> Option<freemix.protocol.GradeDeskValues> {
+    if aut_change("grades.set", "{'target':'program','exposure':0,'contrast':1000,'saturation':1000,'temperature':6500,'tint':0${text}}") is
+        .Some(.Grade { operation }) && operation.operation is .Set { values, .. } { .Some(values) } else { .None }
+}
+
+priv const AGD_WHEEL: str = "{'master':1000000,'red':1000000,'green':1000000,'blue':1000000}"
+priv const AGD_ZERO: str = "{'master':0,'red':0,'green':0,'blue':0}"
+
+test "grade depth: agents set wheels, curves and a LUT, and read back what they may send" {
+    let wheels = "{'lift':${AGD_ZERO},'power':${AGD_WHEEL},'gain':${AGD_WHEEL},'offset':${AGD_ZERO},'saturation':800000}"
+    let .Some(values) = agd_values(",'wheels':${wheels},'curves':{'red':'0,0 5000,4000 10000,10000'},'lut':'6','lutMix':300") else { assert false; return }
+    let .Some(depth) = values.depth else { assert false; return }
+    assert depth.wheels is .Some(w) && w.saturation == 800_000 && depth.curves is .Some(c) && c.red is .Some(r) && r.text() == "0,0 5000,4000 10000,10000"
+    assert depth.lut == .Some(freemix.color.GradeLutUse { lut: 6, mix: 300 })
+    let row = freemix.protocol.GradeDeskGrade { grade: 5, name: "Night", values, uses: 0, locked: false }
+    let text = aut_reply("grades.library", "{}", aut_grades(.Library { offset: 0, total: 1, grades: [row.clone()] }))
+    let shown = aut_args(text).get("grades")?.at(0)?
+    let given = shown.get("values")?.encode()
+    assert aut_change("grades.set", "{\"target\":\"program\",${given[1..]}") is .Some(.Grade { operation }) &&
+        operation.operation == (.Set { target: .Program, values })
+    // The same wheels as a CDL file go in again.
+    let cdl = shown.get("cdl")?.encode()
+    let .Some(from) = agd_values(",\"cdl\":${cdl}") else { assert false; return }
+    assert from.depth is .Some(d) && d.wheels == depth.wheels
+    // Without the new parts the answer is as it was.
+    row.values.depth = .None
+    let plain = aut_reply("grades.library", "{}", aut_grades(.Library { offset: 0, total: 1, grades: [row] }))
+    assert !plain.contains("wheels") && !plain.contains("cdl") && !plain.contains("lut")
+    assert agd_values("") is .Some(v) && v.depth.is_none()
+}
+
+test "grade depth: agents are told of parts that are wrong or not known" {
+    for bad in [",'lutMix':5", ",'lut':'6','lutMix':1001", ",'wheels':{'lift':${AGD_ZERO}}", ",'wheels':{'gamma':${AGD_ZERO}}",
+        ",'curves':{'luma':'0,0 10000,10000'}", ",'curves':{'red':'0,0 0,1'}", ",'cdl':'<ColorCorrection>'",
+        ",'wheels':{'lift':${AGD_ZERO},'power':${AGD_ZERO},'gain':${AGD_WHEEL},'offset':${AGD_ZERO},'saturation':1}"] {
+        let text = "{'target':'program','exposure':0,'contrast':1000,'saturation':1000,'temperature':6500,'tint':0${bad}}"
+        assert aut_refusal("grades.set", text) == "invalid_argument"
+    }
+}

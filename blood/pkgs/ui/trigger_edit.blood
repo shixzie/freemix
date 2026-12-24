@@ -52,7 +52,14 @@ pub fn trigger_event_text(event: freemix.protocol.TriggerEditEvent) -> str {
         .CountdownCompleted { clock } => "${clock} completes",
         .CountdownTime { clock, value_ms } => "${clock} reaches ${value_ms} ms",
         .CountdownRemaining { clock, remaining_ms } => "${clock} has ${remaining_ms} ms left",
+        .CallConnected => "its guest connects", .CallDisconnected => "its guest disconnects",
+        .SpeakerStarted => "becomes the active speaker", .SpeakerStopped => "stops being the active speaker",
+        .Entered { place } => "goes to ${trigger_place_text(place)}", .Left { place } => "leaves ${trigger_place_text(place)}",
     }
+}
+
+pub fn trigger_place_text(place: freemix.protocol.TriggerEditPlace) -> str {
+    match place { .Program => "Program", .Mix { mix } => "mix ${mix}", .Output { output } => "output ${output}" }
 }
 
 pub fn trigger_state_text(state: freemix.protocol.TriggerEditState) -> str {

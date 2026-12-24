@@ -6,6 +6,8 @@ Package {
     deps: [
         Dep { name: "freemix.replay" }
         Dep { name: "freemix.replay_io", allow_ffi: true }
+        Dep { name: "freemix.record" }
+        Dep { name: "freemix.live_source", allow_ffi: true }
         Dep { name: "freemix.live_sink", allow_ffi: true }
         Dep { name: "freemix.protocol" }
         Dep { name: "freemix.types" }

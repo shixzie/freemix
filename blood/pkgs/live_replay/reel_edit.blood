@@ -52,7 +52,12 @@ priv fn shot_places(t: freemix.replay.ReelTimeline, like: freemix.replay.ReelCli
 /// Every clip as a status shows it.
 priv fn visible_rows(t: freemix.replay.ReelTimeline, rate: TickRate) -> Vec<Option<freemix.protocol.ReelClip>> {
     let out: Vec<Option<freemix.protocol.ReelClip>> = []
-    for c in t.clips { out.push(reel_wire_clip(rate, c)) }
+    for c in t.clips {
+        let row = reel_wire_clip(rate, c)
+        // Compared without the ID, which a client may not send back.
+        if row is .Some(x) { row = .Some(freemix.protocol.ReelClip { id: .None, ..x }) }
+        out.push(row)
+    }
     move out
 }
 
@@ -65,6 +70,10 @@ priv fn keep_unseen(old: freemix.replay.ReelTimeline, edited: freemix.replay.Ree
         if old.frame_rate != edited.frame_rate { refuse("the reel's fades were made for another frame rate; edit it in FreeMix")? }
         next.fade_in_frames = old.fade_in_frames
         next.fade_out_frames = old.fade_out_frames
+    }
+    if names_clips(edited) {
+        keep_named(old, mut next, rate)
+        return next
     }
     // Both reels were checked to hold at most `freemix.protocol.MAX_REEL_CLIPS` clips.
     let was = visible_rows(old, rate)

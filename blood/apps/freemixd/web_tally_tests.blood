@@ -1,0 +1,185 @@
+namespace freemixd_main
+
+// Live tally through the daemon's own HTTP server: the real gateway, stream
+// layer, ticker and reactor over in-memory sockets that can stop reading.
+
+priv service Lamps {
+    fn light(input: u64)
+}
+priv layer LampSource: freemix.gateway.TallySource, Lamps {
+    let on: std.sync.Mutex<u64> = std.sync.Mutex.new(1u64)
+    fn light(input: u64) { on.with { mut n => n = input } }
+    fn tally_rows() -> Option<Vec<freemix.gateway.TallyRow>> {
+        let lit = on.with { n => n }
+        .Some([freemix.gateway.TallyRow { input: 1, name: "Cam 1", program: lit == 1, preview: lit != 1 },
+            freemix.gateway.TallyRow { input: lit + 1_000, name: "Take ${lit}", program: true, preview: false }])
+    }
+}
+
+priv fn wtl_count(text: str, mark: str) -> u64 { std.text.split(text, mark).len() - 1 }
+
+/// The first cookie that is set and not cleared.
+priv fn wtl_cookie(res: http.TestRes) -> str {
+    for value in res.headers_all("Set-Cookie") {
+        let pair = std.text.split(value, ";")[0].clone()
+        if !pair.ends_with("=") { return pair }
+    }
+    ""
+}
+
+/// The cookies of a new sign-in.
+priv fn wtl_sign_in(server: http.TestServer) -> str needs { http.Exchange } {
+    let door = server.get("/tally")
+    let html = door.body_text() ?? ""
+    let key = std.text.split(std.text.split(html, "name='csrf' value='")[1], "'")[0].clone()
+    let res = server.call(http.TestReq.post("/login").header("Cookie", wtl_cookie(door)).header("Origin", "https://localhost")
+        .header("Content-Type", "application/x-www-form-urlencoded").body_text("token=operator&csrf=${key}&page=%2Ftally"))
+    wtl_cookie(res)
+}
+
+priv fn wtl_request(jar: str) -> str {
+    "GET /tally/events?input=0 HTTP/1.1\r\nHost: localhost\r\nCookie: ${jar}\r\nAccept: text/event-stream\r\n\r\n"
+}
+
+priv fn wtl_heard(i: u64) -> str needs { Browsers } { std.text.from_utf8_lossy(Browsers.heard(i).view_of()) }
+
+priv layer TallyStory(jar: str): http.Ticker needs { Story, Browsers, Pipes, Lamps, freemix.gateway.TallyDesk } {
+    let mark: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        Browsers.pump()
+        if Story.ticks() > 6_000 { return .Stop }
+        match Story.step() {
+            0 => {
+                Browsers.say(Browsers.open(false), std.bytes.of_str(wtl_request(jar)).view_of())
+                Story.advance(1, "")
+            }
+            1 => {
+                let text = wtl_heard(0)
+                if !text.contains("event: state") { return .Continue }
+                Story.advance(2, "${text.contains("HTTP/1.1 200")} ${text.contains("text/event-stream")} ${text.contains("no-store")} ${text.contains("Content-Length")} ${text.contains("Take 1\",\"light\":\"program\"")}")
+                Lamps.light(2)
+                mark.with { mut m => m = now_ms }
+            }
+            2 => {
+                if !wtl_heard(0).contains("Take 2") { return .Continue }
+                let late = now_ms - mark.with { m => m }
+                Story.advance(3, "pushed ${late < 50}")
+                // The page stops reading while the show goes on.
+                Pipes.block(true)
+                mark.with { mut m => m = now_ms }
+            }
+            3 => {
+                let past = now_ms - mark.with { m => m }
+                Lamps.light(3 + past)
+                if past < 1_000 { return .Continue }
+                Lamps.light(9_999)
+                Pipes.block(false)
+                Story.advance(4, "")
+                mark.with { mut m => m = now_ms }
+            }
+            4 => {
+                if now_ms - (mark.with { m => m }) < 100 { return .Continue }
+                let text = wtl_heard(0)
+                Story.advance(5, "${wtl_count(text, "event: state")} ${text.contains("Take 9999")}")
+                let _ = freemix.gateway.TallyDesk.ack(std.text.split(jar, "=")[1], 1, freemix.gateway.TALLY_WINDOW, now_ms)
+            }
+            5 => {
+                let text = wtl_heard(0)
+                if !text.contains("Take 9999") { return .Continue }
+                Story.advance(6, "${wtl_count(text, "event: state")} ${freemix.gateway.TallyDesk.viewers()}")
+                Pipes.close(WT_FIRST + 1)
+            }
+            6 => {
+                // The place is free once the phone is gone.
+                if freemix.gateway.TallyDesk.viewers() != 0 { return .Continue }
+                Browsers.say(Browsers.open(false), std.bytes.of_str(wtl_request("x=y")).view_of())
+                Browsers.say(Browsers.open(false), std.bytes.of_str(wtl_request(jar)).view_of())
+                Story.advance(7, "left")
+            }
+            7 => {
+                if !wtl_heard(2).contains("event: state") { return .Continue }
+                Story.advance(8, "${wtl_heard(1).contains("HTTP/1.1 401")} ${wtl_heard(1).contains("Take")}")
+                return .Stop
+            }
+            _ => (),
+        }
+        .Continue
+    }
+}
+
+test "web tally: the daemon's server pushes cuts, sends a stalled page only the newest state and ends its streams" {
+    provide { MemPipes, StoryBook, std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, LampSource } {
+        provide { PipeNet, PipePoll } {
+            let callers = std.sync.Shared.new_mutex<Vec<Caller>>(Vec.new_linear<Caller>())
+            defer hang_up(move callers)
+            provide { WebBrowsers(callers), freemix.api.TokenAuthenticator.Memory(wt_tokens()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+                freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable,
+                freemix.ingress.Editors.Unavailable, freemix.gateway.TallyDesk.Live, freemix.gateway.WebPreviews.Off } {
+                provide { freemix.gateway.PairedBrowser } {
+                    provide { http.Exchange.FromApp, freemix.gateway.TallyPush, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                        let jar = wtl_sign_in(http.TestServer.new()?)
+                        provide { TallyStory(jar), freemix.gateway.TallyTicker } {
+                            let (server, handle) = http.BoundServer.bind(http.ServerConfig { port: 8443, tick_ms: .Some(1), drain_ms: 200 })?
+                            handle.release()
+                            server.run()?
+                        }
+                        Browsers.pump()
+                        assert Story.notes() == ["", "true true true false true", "pushed true", "", "4 false", "5 1", "left", "true false"].to_vec()
+                        assert wtl_heard(2).contains("event: end\ndata: {\"why\":\"stopping\"}") && freemix.gateway.TallyDesk.viewers() == 0
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "web tally: the daemon lights the main mix's Program and Preview by the names of the show" {
+    let show = freemix.engine.ShowState.demo()
+    let rows = web_tally_rows(show)
+    assert rows.len() == show.inputs.len()
+    let .Some(main) = show.switcher.mix(1) else { assert false; return }
+    for i in 0..rows.len() {
+        let id = show.inputs[i].id
+        assert rows[i].input == id.value && rows[i].name == show.inputs[i].name
+        assert rows[i].preview == (main.preview == .Some(freemix.switcher.MixSource.Input(id)))
+        assert rows[i].program == (main.program == freemix.switcher.MixSource.Input(id))
+    }
+    assert (rows.any { r => r.program }) && (rows.any { r => r.preview })
+}
+
+test "web title preview: a browser's draft becomes a real picture beside a native session's and the show stays as it was" {
+    provide { TitlePreviewQueue.Live, std.sys.Clock.Test, freemix.gateway.WebPreviews.Live } {
+        let core = preview_core()?
+        // The browser is not shown a title with hidden fields.
+        core.engine.runtime_update { mut show => for i in 0..show.titles[0].runtime.scene.fields.definitions.len() {
+            show.titles[0].runtime.scene.fields.definitions[i].exposed = true
+        } }
+        provide { PreviewRig(core, new_media()) } { provide { freemix.gateway.BrowserPreviews } {
+            let caller = freemix.ingress.CallerContext { principal_id: 5, session_id: 3, role: .Graphics }
+            let ask = freemix.gateway.WebPreviewAsk { caller, request: preview_request("any") }
+            let .Some(id) = freemix.gateway.WebPreviews.ask("jar", ask, 0) else { assert false; return }
+            assert freemix.server.TitlePreviewHost.begin_preview(preview_caller(7), preview_request("p1")) == .None
+            assert freemix.server.TitlePreviewHost.finished_previews().is_empty()
+            assert title_preview_step() && title_preview_step()
+            // Only the control session's answer goes on to its server.
+            let answers = freemix.server.TitlePreviewHost.finished_previews()
+            assert answers.len() == 1 && answers[0].request_id == "p1"
+            let .Ready(picture) = freemix.gateway.WebPreviews.look("jar", id, 0) else { assert false; return }
+            let pixels = image.decode(picture.png, image.Caps {})?
+            assert pixels.w == 64 && pixels.h == 32 && pixels.pixels[0] == 0 && pixels.pixels[2] == 255
+            // The same base revision still fits: nothing was edited.
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            let .Some(second) = freemix.gateway.WebPreviews.ask("jar", ask, 1_000) else { assert false; return }
+            assert freemix.server.TitlePreviewHost.finished_previews().is_empty()
+            // Superseded before it is drawn: the worker skips it.
+            let .Some(third) = freemix.gateway.WebPreviews.ask("jar", ask, 1_001) else { assert false; return }
+            assert freemix.server.TitlePreviewHost.finished_previews().is_empty()
+            assert TitlePreviewQueue.cancelled(freemix.gateway.WEB_PREVIEW_SESSION, "web-${second}") && title_preview_step()
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            assert freemix.server.TitlePreviewHost.finished_previews().is_empty() && title_preview_step()
+            assert freemix.server.TitlePreviewHost.finished_previews().is_empty()
+            assert freemix.gateway.WebPreviews.look("jar", second, 2_000) == .Gone
+            assert freemix.gateway.WebPreviews.look("jar", third, 2_000) is .Ready(_)
+        } }
+    }
+}

@@ -1,0 +1,9 @@
+namespace freemix.control
+
+/// How `peer_reply` refuses a retry key that belongs to another command. The
+/// code `conflict` alone also covers commands that do not fit the show, so
+/// clients ask `is_key_reuse` and never compare the text themselves.
+pub const KEY_REUSED_MESSAGE: str = "this retry key was used for a different command"
+
+/// Whether a refusal says that the retry key belongs to another command.
+pub fn is_key_reuse(code: str, message: str) -> bool { code == "conflict" && message == KEY_REUSED_MESSAGE }

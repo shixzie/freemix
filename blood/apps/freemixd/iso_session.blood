@@ -1,0 +1,308 @@
+namespace freemixd_main
+
+// One recording session covers every Program recorder and camera recording
+// that overlaps in time. It gives them a common timecode and keeps the
+// manifest beside their files. It only watches the desks that own the
+// encoders and never stops one. Its few durable writes run on the media tick,
+// as those of the recordings' own books do.
+
+/// How stale the manifest of a running session may be. New and finished files are written at once.
+priv const SESSION_SAVE_MS: u64 = 10_000
+
+@derive(Copy, Eq)
+priv enum SessionOrigin {
+    Iso { take: u64, lane: u64 }
+    Recorder { slot: u64, handle: u64 }
+}
+
+priv struct SessionSlot {
+    origin: SessionOrigin
+    /// Index in the log.
+    take: u64
+    path: str
+    wav: Option<str>
+    others: Vec<str>
+    managed: bool
+    ticks: u64 = 0
+    gaps: u64 = 0
+    silent: u64 = 0
+    closed: bool = false
+    settled: bool = false
+}
+
+priv struct SessionDesk {
+    log: Option<freemix.record.SessionLog> = .None
+    slots: Vec<SessionSlot> = []
+    /// Per destination: frames accepted before this tick, and finalized files already accounted for.
+    accepted: Vec<u64> = []
+    finalized: Vec<u64> = []
+    dirty: bool = false
+    saved_ms: u64 = 0
+    /// Manifest writes that failed in every directory.
+    failures: u64 = 0
+}
+
+priv fn records_file(d: Destination) -> bool { d.recorder && d.spec.target is .File { .. } }
+
+/// Before the first encoder of a tick can open. A session starts at the first
+/// frame that a recorder wants, at the local time of day.
+priv fn begin_session(mut live: MediaState, show: freemix.engine.ShowState) needs { std.sys.Clock, std.sys.Fs } {
+    if live.session.log is .None {
+        let wanted = live.iso.requested && !live.iso.plans.is_empty()
+        for d in live.destinations { if records_file(d) && wants_output(d, show) { wanted = true } }
+        if wanted {
+            let wall = std.sys.Clock.wall()
+            let ms = if wall.ns > 0 { (wall.ns / 1_000_000).to_u64() } else { 0u64 }
+            let zone = std.sys.Clock.zone_offset(wall) catch { _ => 0 }
+            // The process and its counter tell apart sessions of one second.
+            let (pid, nonce) = std.sys.Fs.temp_seed("freemix-session")
+            let id = "${freemix.record.session_stamp(ms)}-${pid}-${nonce}"
+            live.session.log = freemix.record.SessionLog.begin(id, show.current_frame, ms, zone, show.frame_rate.num, show.frame_rate.den)
+            live.session.slots = []
+            live.session.finalized = []
+            for d in live.destinations { live.session.finalized.push(d.status.finalized) }
+        }
+    }
+    let number: Option<u64> = .None
+    if live.session.log is .Some(log) { number = .Some(log.number_at(show.current_frame)) }
+    live.iso.timecode = number
+    live.session.accepted.clear()
+    for d in mut live.destinations {
+        d.timecode = if d.recorder { number } else { .None }
+        live.session.accepted.push(d.status.accepted)
+    }
+}
+
+/// Links resolved, so relative names are right.
+priv fn session_path(path: str) -> str needs { std.sys.Fs } { iso_real_path(path, "/") catch { _ => path.clone() } }
+
+priv fn session_video(spec: freemix.live_sink.SinkSpec) -> freemix.record.SessionVideo {
+    let (width, height) = spec.encoded_size()
+    let codec = match spec.encoder { .X264 | .VideoToolbox => "h264", .X265 | .HevcVideoToolbox => "hevc" }
+    freemix.record.SessionVideo { codec, width, height }
+}
+
+priv fn session_sound(name: str, codec: str, channels: u64) -> freemix.record.SessionSound {
+    let layout = if channels == 1 { "mono" } else if channels == 2 { "stereo" } else { "${channels} channels" }
+    freemix.record.SessionSound { name: name.clone(), codec: codec.clone(), layout, channels, sample_rate: freemix.live_sink.SINK_AUDIO_RATE }
+}
+
+priv fn open_session_slot(
+    mut desk: SessionDesk, mut log: freemix.record.SessionLog, origin: SessionOrigin, role: freemix.record.SessionRole,
+    spec: freemix.live_sink.SinkSpec, sound: str, frame: u64,
+) needs { std.sys.Fs } {
+    let .File { path, wav, .. } = spec.target else { return }
+    if log.is_full() { return }
+    let tracks = [session_sound(sound, "aac", 2)].to_vec()
+    if spec.tracks is .Some(more) {
+        tracks[0].name = more.main.clone()
+        let codec = if more.codec == .Aac { "aac" } else { "pcm_s24le" }
+        for t in more.tracks { tracks.push(session_sound(t.name, codec, t.channels)) }
+    }
+    let others: Vec<str> = []
+    if spec.recording is .Some(plan) && plan.fallback is .Some(dir) { others.push(std.sys.Fs.resolve(dir) catch { _ => dir.clone() }) }
+    let real = session_path(path)
+    let side: Option<str> = if wav is .Some(w) { .Some(session_path(w)) } else { .None }
+    let take = log.open(freemix.record.SessionOpening {
+        role: role.clone(), path: real.clone(), wav: side.clone(), video: .Some(session_video(spec)), audio: .Some(move tracks),
+    }, frame)
+    desk.slots.push(SessionSlot { origin, take, path: real, wav: side, others: move others, managed: spec.recording.is_some() })
+    desk.dirty = true
+}
+
+priv fn session_slot(desk: SessionDesk, origin: SessionOrigin) -> Option<u64> {
+    for i in 0..desk.slots.len() { if desk.slots[i].origin == origin { return .Some(i) } }
+    .None
+}
+
+priv fn note_iso(mut desk: SessionDesk, mut log: freemix.record.SessionLog, iso: IsoDesk, show: freemix.engine.ShowState)
+    needs { std.sys.Fs } {
+    let .Some(group) = iso.group else { return }
+    let rows = group.status()
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let origin = SessionOrigin.Iso { take: iso.take, lane: i }
+        if session_slot(desk, origin) is .None && r.ticks > 0 && iso.first is .Some(first) && i < iso.lanes.len() {
+            let lane = iso.lanes[i]
+            let name = "Input ${r.camera.input}"
+            if show.input_index(freemix.types.InputId { value: r.camera.input }) is .Some(k) { name = show.inputs[k].name.clone() }
+            let sound = "no sound"
+            if lane.sound is .Some(s) {
+                sound = "Input ${s.feed.input}"
+                if show.input_index(freemix.types.InputId { value: s.feed.input }) is .Some(k) { sound = show.inputs[k].name.clone() }
+            }
+            open_session_slot(mut desk, mut log, origin, .Iso { input: r.camera.input, name }, lane.spec, sound, first)
+        }
+        let .Some(k) = session_slot(desk, origin) else { continue }
+        if r.ticks > desk.slots[k].ticks {
+            log.note(desk.slots[k].take, iso.frame, r.gaps > desk.slots[k].gaps, r.silent > desk.slots[k].silent)
+            desk.slots[k].ticks = r.ticks
+            desk.slots[k].gaps = r.gaps
+            desk.slots[k].silent = r.silent
+        }
+        if r.end is .Some(end) && !desk.slots[k].closed {
+            desk.slots[k].closed = true
+            log.close(desk.slots[k].take, iso_reason(end))
+        }
+    }
+}
+
+priv fn note_recorders(mut desk: SessionDesk, mut log: freemix.record.SessionLog, all: [Destination], frame: u64)
+    needs { std.sys.Fs } {
+    for i in 0..all.len() {
+        let d = all[i]
+        if !records_file(d) || i >= desk.accepted.len() { continue }
+        let .Some(handle) = d.handle else { continue }
+        let origin = SessionOrigin.Recorder { slot: i, handle: handle.id }
+        // Only a tick that stored a frame can begin a file.
+        if d.status.accepted <= desk.accepted[i] { continue }
+        if session_slot(desk, origin) is .None && d.spec.target is .File { path, wav, .. } {
+            let spec = d.spec.clone()
+            spec.target = file_target(path, wav is .Some(_), d.status.generation) catch { _ => continue }
+            let role: freemix.record.SessionRole = if d.status.output is .Some(output) {
+                .Output { recorder: d.status.id, output }
+            } else { .Program { recorder: d.status.id } }
+            open_session_slot(mut desk, mut log, origin, role, spec, "Program", frame)
+        }
+        if session_slot(desk, origin) is .Some(k) { log.note(desk.slots[k].take, frame, false, false) }
+    }
+}
+
+priv fn session_on_air(show: freemix.engine.ShowState) -> Option<(freemix.record.SessionSource, Option<str>)> {
+    let .Some(mix) = show.switcher.mix(1) else { return .None }
+    let source: freemix.record.SessionSource = match mix.program {
+        .Input(id) => {
+            let name = "Input ${id.value}"
+            if show.input_index(id) is .Some(i) { name = show.inputs[i].name.clone() }
+            .Input { input: id.value, name }
+        },
+        .Mix(number) => .Mix { mix: number.to_u64() },
+    }
+    let effect: Option<str> = .None
+    if mix.transition is .Some(run) && !run.swapped { effect = .Some(run.kind.token()) }
+    else if mix.t_bar is .Some(bar) { effect = .Some(bar.kind.token()) }
+    .Some((source, effect))
+}
+
+/// After every encoder has had this tick's frame.
+priv fn note_session(mut live: MediaState, show: freemix.engine.ShowState, now_ms: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(log) = live.session.log.take() else { return }
+    note_iso(mut live.session, mut log, live.iso, show)
+    note_recorders(mut live.session, mut log, live.destinations, show.current_frame)
+    // No file came of it, so the next tick begins a new session.
+    if log.is_empty() { return }
+    if session_on_air(show) is .Some((source, effect)) { log.watch(show.current_frame, source, effect) }
+    live.session.log = .Some(move log)
+    settle_session(mut live, false, now_ms)
+}
+
+/// Whether the slot's encoder is gone, and why it stopped taking frames.
+priv fn session_ended(slot: SessionSlot, iso: IsoDesk, all: [Destination]) -> (bool, Option<str>) {
+    match slot.origin {
+        .Iso { take, lane } => {
+            if take != iso.take { return (true, Option.Some("stopped")) }
+            let .Some(group) = iso.group else { return (true, Option.Some("stopped")) }
+            let rows = group.status()
+            let gone = lane >= rows.len() || rows[lane].phase == .Ended
+            (gone, if lane < rows.len() && rows[lane].end is .Some(end) { Option.Some(iso_reason(end)) } else { Option.None })
+        },
+        .Recorder { slot, handle } => {
+            let d = all[slot]
+            if d.handle is .Some(h) && h.id == handle { return (false, Option.None) }
+            let why = if d.latched {
+                if d.status.failure is .Some(f) { f.token() } else { "failed" }
+            } else if d.status.desired { "next_file" } else { "stopped" }
+            (!(d.finishing.any { row => row.0.id == handle }), Option.Some(why))
+        },
+    }
+}
+
+/// The files of one slot as they are on disk now.
+priv fn session_pieces(slot: SessionSlot, frames: u64, finalized: bool) -> (Vec<freemix.record.SessionPiece>, bool)
+    needs { std.sys.Fs } {
+    let out: Vec<freemix.record.SessionPiece> = []
+    if slot.managed && freemix.live_sink.recorded_movie(slot.path, slot.others) is .Some(movie) {
+        let (rows, count) = movie_pieces(movie)
+        return (move rows, movie.finished && movie.lost == 0 && count == frames)
+    }
+    let .Ok(st) = (try std.sys.Fs.lstat(slot.path)) else { return (move out, false) }
+    if st.kind != .File { return (move out, false) }
+    out.push(freemix.record.SessionPiece {
+        path: slot.path.clone(), wav: slot.wav.clone(), frames: if finalized { .Some(frames) } else { .None }, size: .Some(st.len),
+    })
+    (move out, finalized)
+}
+
+priv fn movie_pieces(movie: freemix.live_sink.RecordedMovie) -> (Vec<freemix.record.SessionPiece>, u64) {
+    let rows: Vec<freemix.record.SessionPiece> = []
+    let count = 0u64
+    for p in movie.pieces {
+        count += p.frames
+        rows.push(freemix.record.SessionPiece {
+            path: p.path.clone(), wav: p.wav.clone(), frames: .Some(p.frames), size: .Some(p.size), sha256: p.sha256.clone(),
+        })
+    }
+    (move rows, count)
+}
+
+priv fn session_idle(live: MediaState) -> bool {
+    if live.iso.requested && !live.iso.closed { return false }
+    if live.iso.group is .Some(g) && !g.finished() && !live.iso.aborted { return false }
+    !(live.destinations.any { d => records_file(d) && d.status.desired && !d.latched })
+}
+
+/// Collects finished files, stores the manifest when it is due and ends the
+/// session once nothing records. `last` treats every encoder as gone.
+priv fn settle_session(mut live: MediaState, last: bool, now_ms: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(log) = live.session.log.take() else { return }
+    for i in 0..live.session.slots.len() {
+        let slot = live.session.slots[i].clone()
+        if slot.settled { continue }
+        let (gone, why) = session_ended(slot, live.iso, live.destinations)
+        if !slot.closed && why is .Some(reason) {
+            live.session.slots[i].closed = true
+            log.close(slot.take, reason)
+        }
+        if !gone && !last { continue }
+        let finalized = false
+        if slot.origin is .Recorder { slot: n, .. } && live.destinations[n].status.finalized > live.session.finalized[n] {
+            // Files of one recorder are finalized in the order they were opened.
+            live.session.finalized[n] += 1
+            finalized = true
+        }
+        let (pieces, complete) = session_pieces(slot, log.frames(slot.take), finalized)
+        log.found(slot.take, pieces, true, complete)
+        live.session.slots[i].settled = true
+        live.session.dirty = true
+    }
+    let done = last || (log.settled() && session_idle(live))
+    if done || live.session.dirty || now_ms >= live.session.saved_ms.saturating_add(SESSION_SAVE_MS) {
+        for slot in live.session.slots {
+            if slot.settled || !slot.managed { continue }
+            let (pieces, _) = session_pieces(slot, 0, false)
+            log.found(slot.take, pieces, false, false)
+        }
+        store_session(mut live.session, log, done)
+        live.session.dirty = false
+        live.session.saved_ms = now_ms
+    }
+    if !done { live.session.log = .Some(move log) }
+}
+
+/// A copy goes beside the files in every directory they use, so the loss of
+/// one disk does not lose the manifest. Prints no path.
+priv fn store_session(mut desk: SessionDesk, log: freemix.record.SessionLog, done: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let saved = false
+    for dir in log.directories() {
+        let m = log.manifest(dir, done)
+        if (try freemix.record.save_session(m, dir)).is_err() { continue }
+        saved = true
+        if done { let _ = try freemix.record.save_session_edl(m, dir) }
+    }
+    if saved { return }
+    desk.failures += 1
+    if desk.failures == 1 { std.sys.Stdio.eprintln("FREEMIXD_SESSION_MANIFEST\tv=1\tstatus=failed") }
+}
+
+/// After the last encoder has been drained or killed.
+priv fn close_session(mut live: MediaState) needs { std.sys.Fs, std.sys.Stdio } { settle_session(mut live, true, 0) }

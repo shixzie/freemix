@@ -1,0 +1,119 @@
+namespace freemix_cli_main
+
+// The language of what people read: help, errors and the sentences of a
+// listing. Commands write English, and this is the last step before the
+// terminal. JSON and everything for agents never comes here.
+
+priv const LANGUAGE_VARIABLES: [str; 3] = ["LC_ALL", "LC_MESSAGES", "LANG"]
+
+priv struct LanguageOptions { wanted: Option<str> = .None, dir: Option<str> = .None, rest: Vec<str> = [] }
+
+/// `--lang` and `--locale-dir` stand before the command, so that no command
+/// can take them for a name.
+priv fn language_options(args: [str]) -> LanguageOptions fails { CliUsageError } {
+    let out = LanguageOptions {}
+    let at: u64 = 0
+    while at < args.len && (args[at] == "--lang" || args[at] == "--locale-dir") {
+        let option = args[at].clone()
+        if at + 1 >= args.len || args[at + 1].is_empty() { fail CliUsageError { message: "missing value for ${option}" } }
+        if (option == "--lang" && out.wanted.is_some()) || (option == "--locale-dir" && out.dir.is_some()) { fail CliUsageError { message: "${option} is repeated" } }
+        if option == "--lang" { out.wanted = .Some(args[at + 1].clone()) } else { out.dir = .Some(args[at + 1].clone()) }
+        at += 2
+    }
+    out.rest = args[at..].to_vec()
+    out
+}
+
+/// The tag to write in. An unknown `--lang` is an error, an unknown
+/// environment is English.
+priv fn language_tag(wanted: Option<str>, environment: [str]) -> str needs { freemix.catalog.Catalogs } fails { CliUsageError } {
+    if wanted is .Some(tag) {
+        let .Some(known) = freemix.catalog.Catalogs.resolve(tag) else { fail CliUsageError { message: "unknown language `${tag}`" } }
+        return known
+    }
+    for tag in environment {
+        // An empty variable is not set. "C" is set, and asks for English.
+        if !tag.is_empty() { return freemix.catalog.Catalogs.resolve(tag) ?? "en" }
+    }
+    "en"
+}
+
+priv struct CliPhrase { en: Vec<freemix.catalog.CatalogPart>, es: Vec<freemix.catalog.CatalogPart>, weight: u64 }
+
+priv fn cli_phrases() -> Vec<CliPhrase> {
+    let out: Vec<CliPhrase> = []
+    for list in [cli_error_phrases(), cli_help_phrases()] {
+        for row in list {
+            let en = freemix.catalog.catalog_parts(row.0) ?? []
+            out.push(CliPhrase { weight: freemix.catalog.catalog_weight(en.view_of()), en, es: freemix.catalog.catalog_parts(row.1) ?? [] })
+        }
+    }
+    out
+}
+
+/// One sentence. A value named `why` is itself a sentence. What the list does
+/// not have stays as it is.
+priv fn cli_sentence(phrases: [CliPhrase], text: str, tag: str, depth: u64) -> str needs { freemix.catalog.Catalogs } {
+    let best: Option<u64> = .None
+    let found: Vec<(str, str)> = []
+    for i in 0..phrases.len {
+        if best is .Some(b) && phrases[i].weight <= phrases[b].weight { continue }
+        if freemix.catalog.catalog_match(phrases[i].en.view_of(), text) is .Some(values) {
+            best = .Some(i)
+            found = values.clone()
+        }
+    }
+    let .Some(at) = best else { return text.clone() }
+    let values: Vec<(str, str)> = []
+    for row in found {
+        let value = if row.0 == "why" && depth > 0 { cli_sentence(phrases, row.1, tag, depth - 1) } else { row.1.clone() }
+        values.push((row.0.clone(), value))
+    }
+    let en = freemix.catalog.catalog_fill(phrases[at].en.view_of(), values.view_of(), false)
+    let es = freemix.catalog.catalog_fill(phrases[at].es.view_of(), values.view_of(), false)
+    freemix.catalog.Catalogs.text(tag, "cli", en, es)
+}
+
+/// Every sentence of a text. Two or more blanks part the columns of a line.
+priv fn cli_translate(text: str, tag: str) -> str needs { freemix.catalog.Catalogs } {
+    if tag == "en" && freemix.catalog.Catalogs.loaded().is_empty() { return text.clone() }
+    let phrases = cli_phrases()
+    let out = ""
+    let from: u64 = 0
+    while from < text.len() {
+        let end = std.text.find_from(text, "\n", from) ?? text.len()
+        let at = from
+        while at < end {
+            while at < end && text.byte(at) == ' ' {
+                out.push(" ")
+                at += 1
+            }
+            let gap = std.text.find_from(text, "  ", at) ?? end
+            if gap > end { gap = end }
+            let part = text[at..gap].clone()
+            if part.starts_with("error: ") {
+                out.push("error: ${cli_sentence(phrases.view_of(), part[7..part.len()].clone(), tag, 2)}")
+            } else if !part.is_empty() { out.push(cli_sentence(phrases.view_of(), part, tag, 2)) }
+            at = gap
+        }
+        if end < text.len() { out.push("\n") }
+        from = end + 1
+    }
+    out
+}
+
+/// Answers that hold somebody else's text, or are for a program.
+priv fn cli_verbatim(args: [str]) -> bool {
+    for arg in args { if arg == "--json" || arg == "--details" || arg == "watch" { return true } }
+    for i in 0..args.len { if args[i] == "script" && i + 1 < args.len && args[i + 1] == "show" { return true } }
+    false
+}
+
+priv fn cli_localized(args: [str], outcome: CliOutcome, tag: str) -> CliOutcome needs { freemix.catalog.Catalogs } {
+    for arg in args { if arg == "--json" { return outcome.clone() } }
+    CliOutcome {
+        exit_code: outcome.exit_code
+        stdout: if cli_verbatim(args) { outcome.stdout.clone() } else { cli_translate(outcome.stdout, tag) }
+        stderr: cli_translate(outcome.stderr, tag)
+    }
+}

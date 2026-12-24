@@ -1,0 +1,152 @@
+namespace freemix_desktop
+
+// Pictures of a PipeWire node, fitted into the daemon's canvas as RGBA. The
+// daemon gets the newest picture; older ones that did not fit into the pipe
+// are dropped here.
+
+pub struct PictureJob {
+    width: u64
+    height: u64
+    fps: u64
+    cursor: bool
+    /// x, y, width and height in pixels of the source.
+    crop: Option<(u64, u64, u64, u64)> = .None
+}
+
+priv const PICTURE_REPEAT_NS: u64 = 500_000_000
+/// How long a producer may take to send its first picture.
+priv const PICTURE_FIRST_NS: u64 = 8_000_000_000
+
+/// WxH FPS (cursor|bare) [X,Y,W,H]
+priv fn picture_job(args: Vec<str>) -> Option<PictureJob> {
+    let size = args[0].split("x")
+    if size.len() != 2 { return .None }
+    let job = PictureJob { width: number(size[0]), height: number(size[1]), fps: number(args[1]), cursor: args[2] == "cursor" }
+    if job.width < 2 || job.height < 2 || job.width > 8192 || job.height > 8192 || job.width * job.height > 4096 * 2160 ||
+        job.fps == 0 || job.fps > 240 { return .None }
+    if args.len() > 3 {
+        let c = args[3].split(",")
+        if c.len() != 4 || number(c[2]) < 2 || number(c[3]) < 2 { return .None }
+        job.crop = .Some((number(c[0]), number(c[1]), number(c[2]), number(c[3])))
+    }
+    .Some(job)
+}
+
+/// None when the picture has not the bytes it should have, or the crop is outside of it.
+priv fn fit_picture(job: PictureJob, v: freemix.io.PipewireRawVideo, bytes: [u8], stride: u64) -> Option<Vec<u8>> {
+    let (x, y, w, h) = job.crop ?? (0u64, 0u64, v.width, v.height)
+    if x + 2 > v.width || y + 2 > v.height { return .None }
+    let (width, height) = (std.num.min<u64>(w, v.width - x), std.num.min<u64>(h, v.height - y))
+    let rgba = freemix.io.pipewire_to_rgba(v, bytes, stride, x, y, width, height)?
+    if width == job.width && height == job.height { return .Some(rgba) }
+    let fitted = try freemix.video.fit_rgba8(rgba, width.to_u32(), height.to_u32(), width * 4, job.width.to_u32(), job.height.to_u32(), .Fit)
+    match fitted { .Ok(out) => .Some(out.clone()), .Err(_) => .None }
+}
+
+/// Keeps the pace and the last picture. A still desktop sends nothing, and the daemon would take
+/// that for a stall.
+pub struct Pacer {
+    due: u64 = 0
+    sent: u64 = 0
+    last: Vec<u8> = []
+    held: Option<Vec<u8>> = .None
+}
+
+pub fn Pacer.run(mut p: Pacer, job: PictureJob, mut pipe: Pipe, now: u64) {
+    if p.held.is_some() && now >= p.due {
+        let .Some(picture) = p.held.take() else { return }
+        p.last = picture.clone()
+        pipe.next = .Some(move picture)
+        let step = 1_000_000_000 / job.fps
+        p.due = if now > p.due + step { now + step / 2 } else { p.due + step }
+        p.sent = now
+    } else if p.last.len() > 0 && now > p.sent + PICTURE_REPEAT_NS {
+        pipe.next = .Some(p.last.clone())
+        p.sent = now
+    }
+}
+
+pub fn Pacer.timeout_ms(p: Pacer, now: u64) -> u64 {
+    if p.held.is_none() { return 100 }
+    p.due.saturating_sub(now) / 1_000_000 + 1
+}
+
+priv fn picture_node(job: PictureJob, target: str, managed: bool) -> freemix.io.PipewireNodeSpec {
+    let props: Vec<(str, str)> = [("node.name", "freemix-screen"), ("node.description", "FreeMix screen input"), ("media.type", "Video"),
+        ("media.category", "Capture"), ("media.role", "Screen"), ("media.class", "Stream/Input/Video"),
+        ("node.autoconnect", if managed { "true" } else { "false" })]
+    if managed {
+        props.push(("target.object", target.clone()))
+        props.push(("node.dont-reconnect", "true"))
+    }
+    freemix.io.PipewireNodeSpec { output: false, props, ports: [freemix.io.PipewirePortSpec {
+        name: "input", offers: [freemix.io.pipewire_picture_wish(job.width, job.height, job.fps)],
+    }] }
+}
+
+/// Shows the video node with this name or serial number.
+priv fn show_node(target: str, job: PictureJob) needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock } fails { Ending } {
+    let s = connect("Production")?
+    defer s.close()
+    let name = ""
+    settle(mut s, 1, mut name)?
+    let found: Option<u64> = .None
+    for g in s.client.globals {
+        if g.is_node() && g.prop("media.class").contains("Video") && (g.prop("node.name") == target || g.prop("object.serial") == target) {
+            if found.is_some() { fail Ending.Unsupported }
+            found = .Some(g.id)
+        }
+    }
+    let .Some(peer) = found else { fail Ending.Gone }
+    s.client.create_node(picture_node(job, target, false)) catch { _ => fail Ending.Broken }
+    run_picture(mut s, job, Links { peer }, false)?
+}
+
+/// `managed`: the session manager makes the link, because this connection may not.
+priv fn run_picture(mut s: freemix.devices.PipewireStream, job: PictureJob, links: Links, managed: bool)
+    needs { freemix.devices.PipewireSys, std.sys.Clock } fails { Ending } {
+    let l = Links { peer: links.peer }
+    let pipe = Pipe {}
+    let pacer = Pacer {}
+    let video: Option<freemix.io.PipewireRawVideo> = .None
+    let start = std.sys.Clock.now()
+    loop {
+        let rows = [freemix.devices.PipewireWait { fd: 1, read: false, write: pipe.busy() }].to_vec()
+        let at = s.watch(mut rows)
+        freemix.devices.pipewire_wait(mut rows, pacer.timeout_ms(std.sys.Clock.now())) catch { _ => fail Ending.Broken }
+        if rows[0].closed { return }
+        if (s.served(rows, at) catch { t => fail trouble(t) }) && s.begin(std.sys.Clock.now()) {
+            let blocks = s.take(0)
+            // The others wait for this node, so convert only afterwards.
+            s.finish(std.sys.Clock.now())
+            if video is .Some(v) {
+                for b in blocks { if fit_picture(job, v, b.bytes, b.stride) is .Some(picture) { pacer.held = .Some(picture.clone()) } }
+            }
+        }
+        loop {
+            let .Some(event) = (s.next() catch { t => fail trouble(t) }) else { break }
+            if l.broken(event) { fail Ending.Gone }
+            match event {
+                .Format { port, format } => {
+                    video = .None
+                    if format is .Some(f) {
+                        let .Some(v) = freemix.io.pipewire_picture_format(f) else { fail Ending.Unsupported }
+                        video = .Some(v)
+                        let bytes = v.width * v.height * 4
+                        s.client.describe_port(port, .Some(f.clone()), freemix.io.pipewire_buffers(bytes, bytes, 0))
+                    } else { s.client.describe_port(port, .None, []) }
+                },
+                .Refused { object, .. } if object == s.client.node_proxy || object == 0 => fail Ending.Broken,
+                .Deleted { object } if object == s.client.node_proxy => fail Ending.Gone,
+                .Bound { .. } | .Appeared(_) => if !managed { l.make(mut s, false) },
+                _ => (),
+            }
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if pacer.last.is_empty() && pacer.held.is_none() && now > start + PICTURE_FIRST_NS { fail Ending.TimedOut }
+        pacer.run(job, mut pipe, now)
+        pipe.push()?
+        continue
+    }
+}

@@ -1,0 +1,246 @@
+/// The resolved rules of one named zone. They are pure data: whoever reads the zone file
+/// makes them once, the project keeps them, and every copy of the show then computes the
+/// same local time without a file or a clock.
+///
+/// A wall time that a spring change skips means the moment that many minutes after the
+/// change (02:30 becomes 03:30). One that an autumn change repeats means the first of the
+/// two. Both read the wall time with the offset from before the change.
+namespace freemix.clock
+
+pub const MAX_ZONE_NAME: u64 = 64
+pub const MAX_ZONE_SHIFTS: u64 = 512
+/// 2020-01-01T00:00:00Z. Earlier changes are not kept: the offset at this moment also
+/// stands for all time before it.
+pub const ZONE_HISTORY_START: i64 = 1_577_836_800
+/// The years a wall target may name.
+pub const MIN_WALL_YEAR: i32 = 2020
+pub const MAX_WALL_YEAR: i32 = 2199
+const MAX_RULE_OFFSET: i32 = 26 * 3_600
+/// Longer than any offset, so the offsets on both sides of a change are seen.
+const WALL_REACH: i64 = 100_000
+
+/// From `at` on, local time is this.
+@derive(Eq, Show, std.Json)
+pub struct ZoneShift {
+    pub at: i64
+    pub local: ZoneResolution
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ZoneRules {
+    pub name: str
+    /// Before the first shift.
+    pub base: ZoneResolution
+    pub shifts: Vec<ZoneShift> = []
+    /// From the last shift on, or always when there is none. Without it the last offset stays.
+    pub tail: Option<TimeZone> = Option.None
+}
+
+@derive(Eq, Show)
+pub enum ZoneRulesError {
+    Name
+    File(TzifError)
+    TooManyShifts { count: u64 }
+    Shift
+    Tail
+}
+
+/// A relative path of plain words, such as `America/Argentina/Buenos_Aires`. It has no dots,
+/// so it can never leave the directory it is looked up in.
+pub fn zone_name_fits(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_ZONE_NAME { return false }
+    let start = true
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '/' {
+            if start { return false }
+            start = true
+            continue
+        }
+        let word = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if !word && (start || !(b == '_' || b == '-' || b == '+' || b == ':')) { return false }
+        start = false
+    }
+    !start
+}
+
+/// `UTC` or `UTC+05:30`, from -12:00 to +14:00, in seconds. These need no zone file.
+pub fn fixed_zone_offset(name: str) -> Option<i32> {
+    if name == "UTC" { return Option.Some(0) }
+    if name.len() != 9 || !name.starts_with("UTC") || name.byte(6) != ':' { return Option.None }
+    let sign = name.byte(3)
+    if sign != '+' && sign != '-' { return Option.None }
+    let digits: [u64; 4] = [4, 5, 7, 8]
+    let value: i32 = 0
+    for at in digits {
+        let b = name.byte(at)
+        if b < '0' || b > '9' { return Option.None }
+        value = value * 10 + (b - '0').to_i32()
+    }
+    let minutes = value / 100 * 60 + value % 100
+    if value % 100 > 59 { return Option.None }
+    if sign == '-' { minutes = -minutes }
+    if minutes < -720 || minutes > 840 { return Option.None }
+    Option.Some(minutes * 60)
+}
+
+/// Whether the zone's rules have to come from a zone file.
+pub fn zone_needs_file(name: str) -> bool { fixed_zone_offset(name).is_none() }
+
+pub fn ZoneRules.fixed(name: str) -> Option<ZoneRules> {
+    let .Some(utc_offset_seconds) = fixed_zone_offset(name) else { return Option.None }
+    Option.Some(ZoneRules { name: name.clone(), base: ZoneResolution { utc_offset_seconds, abbreviation: name.clone(), is_dst: false } })
+}
+
+priv fn shift_local(kind: TzifType) -> ZoneResolution {
+    ZoneResolution { utc_offset_seconds: kind.offset_seconds, abbreviation: kind.abbreviation.clone(), is_dst: kind.is_dst }
+}
+
+/// Whether the tail alone says the same as an offset that begins at `from` and `next`,
+/// which replaces it at `to`.
+priv fn tail_covers(tail: TimeZone, local: ZoneResolution, from: i64, next: ZoneShift) -> bool {
+    if tail.resolve_seconds(from) != local || tail.resolve_seconds(next.at - 1) != local || tail.resolve_seconds(next.at) != next.local {
+        return false
+    }
+    let (first, _, _) = civil_from_days(std.i64.div_floor(from, SECONDS_PER_DAY))
+    let (last, _, _) = civil_from_days(std.i64.div_floor(next.at, SECONDS_PER_DAY))
+    for year in first - 1..=last + 1 {
+        let .Some((start, end)) = tail.changes_in(year) else { return true }
+        for at in [start, end] {
+            if at > from && at < next.at && tail.resolve_seconds(at) != local { return false }
+        }
+    }
+    true
+}
+
+/// Keeps what matters since `ZONE_HISTORY_START`, without the changes the tail repeats.
+pub fn ZoneRules.from_tzif(name: str, bytes: Vec<u8>) -> ZoneRules fails { ZoneRulesError } {
+    if !zone_name_fits(name) { fail ZoneRulesError.Name }
+    let zone = TzifZone.from_bytes(bytes) catch { why => fail ZoneRulesError.File(why) }
+    let .Some(first) = zone.offset_at(ZONE_HISTORY_START) else { fail ZoneRulesError.Shift }
+    let base = shift_local(first)
+    let shifts: Vec<ZoneShift> = []
+    for (at, kind) in zone.changes() {
+        if at > ZONE_HISTORY_START { shifts.push(ZoneShift { at, local: shift_local(kind) }) }
+    }
+    let tail = zone.tail()
+    if tail is .Some(rule) {
+        while !shifts.is_empty() {
+            let last = shifts.len() - 1
+            let covered = if last == 0 { tail_covers(rule, base, ZONE_HISTORY_START, shifts[0]) }
+                else { tail_covers(rule, shifts[last - 1].local, shifts[last - 1].at, shifts[last]) }
+            if !covered { break }
+            shifts.truncate(last)
+        }
+    }
+    let rules = ZoneRules { name: name.clone(), base, shifts, tail }
+    rules.validate()?
+    rules
+}
+
+priv fn local_fits(local: ZoneResolution) -> bool {
+    let offset = local.utc_offset_seconds
+    if offset <= -MAX_RULE_OFFSET || offset >= MAX_RULE_OFFSET { return false }
+    let name = local.abbreviation
+    if name.is_empty() || name.len() > 16 { return false }
+    for i in 0..name.len() { if name.byte(i) <= 0x20 || name.byte(i) >= 0x7f { return false } }
+    true
+}
+
+/// For rules from a saved project, which may have been edited by hand.
+pub fn ZoneRules.validate(r: ZoneRules) fails { ZoneRulesError } {
+    if !zone_name_fits(r.name) { fail ZoneRulesError.Name }
+    if r.shifts.len() > MAX_ZONE_SHIFTS { fail ZoneRulesError.TooManyShifts { count: r.shifts.len() } }
+    if !local_fits(r.base) { fail ZoneRulesError.Shift }
+    for i in 0..r.shifts.len() {
+        let at = r.shifts[i].at
+        if !local_fits(r.shifts[i].local) || at <= ZONE_HISTORY_START || at > MAX_UNIX_SECONDS { fail ZoneRulesError.Shift }
+        if i > 0 && at <= r.shifts[i - 1].at { fail ZoneRulesError.Shift }
+    }
+    if fixed_zone_offset(r.name) is .Some(offset) {
+        if offset != r.base.utc_offset_seconds || !r.shifts.is_empty() || r.tail.is_some() { fail ZoneRulesError.Tail }
+    }
+    if r.tail is .Some(rule) {
+        if (try TimeZone.new(rule.abbreviation(), rule.utc_offset_seconds(), rule.daylight())).is_err() { fail ZoneRulesError.Tail }
+    }
+}
+
+/// Local time at a moment.
+pub fn ZoneRules.at(r: ZoneRules, unix_seconds: i64) -> ZoneResolution {
+    let low: u64 = 0
+    let high = r.shifts.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if r.shifts[middle].at <= unix_seconds { low = middle + 1 } else { high = middle }
+    }
+    if low == r.shifts.len() && r.tail is .Some(rule) {
+        // Before the history starts there is only one offset.
+        return rule.resolve_seconds(std.num.max(unix_seconds, ZONE_HISTORY_START))
+    }
+    if low == 0 { r.base.clone() } else { r.shifts[low - 1].local.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WallFit { Once, Skipped, Twice }
+
+@derive(Copy, Eq, Show)
+pub struct WallInstant { pub unix_seconds: i64, pub fit: WallFit }
+
+/// The moment of a wall time, given as the Unix seconds it would be in UTC.
+pub fn ZoneRules.instant_of(r: ZoneRules, wall_seconds: i64) -> WallInstant {
+    let before = r.at(wall_seconds - WALL_REACH).utc_offset_seconds.to_i64()
+    let offsets: Vec<i64> = [before]
+    let after = r.at(wall_seconds + WALL_REACH).utc_offset_seconds.to_i64()
+    if after != before { offsets.push(after) }
+    let found: Option<i64> = Option.None
+    let count: u64 = 0
+    for offset in offsets {
+        let at = wall_seconds - offset
+        if r.at(at).utc_offset_seconds.to_i64() != offset { continue }
+        count += 1
+        found = Option.Some(if found is .Some(best) { std.num.min(best, at) } else { at })
+    }
+    match found {
+        .Some(at) => WallInstant { unix_seconds: at, fit: if count > 1 { .Twice } else { .Once } }
+        .None => WallInstant { unix_seconds: wall_seconds - before, fit: .Skipped }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WallDate { pub year: i32, pub month: u8, pub day: u8 }
+
+/// A wall time to count to or from. Without a date it comes round every day.
+@derive(Copy, Eq, Show, std.Json)
+pub struct WallTarget {
+    pub date: Option<WallDate> = Option.None
+    pub hour: u8
+    pub minute: u8
+    pub second: u8 = 0
+}
+
+pub fn WallTarget.fits(t: WallTarget) -> bool {
+    if t.hour > 23 || t.minute > 59 || t.second > 59 { return false }
+    let .Some(d) = t.date else { return true }
+    d.year >= MIN_WALL_YEAR && d.year <= MAX_WALL_YEAR && d.month >= 1 && d.month <= 12 && d.day >= 1 && d.day <= days_in_month(d.year, d.month)
+}
+
+/// Milliseconds until the target, or since it when counting `up`. With a date it is
+/// negative on the other side of it. A daily target is always the next or the last one.
+pub fn WallTarget.distance_ms(t: WallTarget, rules: ZoneRules, unix_ms: i64, up: bool) -> i64 {
+    let now = std.num.max(MIN_UNIX_SECONDS, std.num.min(std.i64.div_floor(unix_ms, 1000), MAX_UNIX_SECONDS))
+    let now_ms = now * 1000 + std.i64.rem_floor(unix_ms, 1000)
+    let clock = t.hour.to_i64() * 3_600 + t.minute.to_i64() * 60 + t.second.to_i64()
+    if t.date is .Some(d) {
+        let at = rules.instant_of(days_from_civil(d.year, d.month, d.day) * SECONDS_PER_DAY + clock).unix_seconds * 1000
+        return if up { now_ms - at } else { at - now_ms }
+    }
+    let today = std.i64.div_floor(now + rules.at(now).utc_offset_seconds.to_i64(), SECONDS_PER_DAY)
+    let best: Option<i64> = Option.None
+    // A skipped time may land on the next day, so look one day further on both sides.
+    for day in today - 2..=today + 2 {
+        let at = rules.instant_of(day * SECONDS_PER_DAY + clock).unix_seconds * 1000
+        let distance = if up { now_ms - at } else { at - now_ms }
+        if distance >= 0 && (best is .None || best is .Some(old) && distance < old) { best = Option.Some(distance) }
+    }
+    best ?? 0
+}

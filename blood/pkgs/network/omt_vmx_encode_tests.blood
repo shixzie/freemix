@@ -1,0 +1,221 @@
+namespace freemix.network
+
+// The sizes and hashes below are of the streams libvmx's own encoder makes of
+// the pictures `vmx_made_picture` draws. libvmx was built from
+// https://github.com/openmediatransport/libvmx (MIT) for arm64; a small C++
+// program drew the same pictures, called VMX_SetQuality, VMX_EncodeUYVA or
+// VMX_EncodePA16 and VMX_SaveTo, and printed this table. No peer is here.
+// Only sides that are multiples of 16 are compared, as libvmx pads others with
+// what its buffers held. Fields are 64 wide: its own encoder writes a black
+// picture at 32.
+
+priv struct VmxMade {
+    width: u32
+    height: u32
+    quality: u8
+    /// 0 ramps, 1 noise, 2 hard squares, 3 flat, 4 steps with a fine grain.
+    picture: u64
+    /// PA16 instead of UYVA.
+    deep: bool
+    fields: bool
+    dc_shift: u8
+    size: u64
+    dc_bytes: u64
+    /// 64-bit FNV-1a.
+    stream: u64
+}
+
+priv fn vmx_made() -> Vec<VmxMade> {
+    [
+        VmxMade { width: 32, height: 32, quality: 80, picture: 0, deep: false, fields: false, dc_shift: 0, size: 428, dc_bytes: 131, stream: 8939487198172789966 },
+        VmxMade { width: 64, height: 48, quality: 98, picture: 1, deep: false, fields: false, dc_shift: 0, size: 10500, dc_bytes: 280, stream: 17197707738432954464 },
+        VmxMade { width: 32, height: 32, quality: 52, picture: 2, deep: false, fields: false, dc_shift: 0, size: 163, dc_bytes: 131, stream: 3665173072471522626 },
+        VmxMade { width: 32, height: 16, quality: 90, picture: 4, deep: false, fields: false, dc_shift: 3, size: 233, dc_bytes: 49, stream: 8997273270653204137 },
+        VmxMade { width: 48, height: 64, quality: 52, picture: 1, deep: false, fields: false, dc_shift: 3, size: 3036, dc_bytes: 179, stream: 896060401715402170 },
+        VmxMade { width: 64, height: 480, quality: 52, picture: 4, deep: false, fields: true, dc_shift: 0, size: 7383, dc_bytes: 3303, stream: 14309680873516619487 },
+        VmxMade { width: 64, height: 480, quality: 70, picture: 1, deep: false, fields: true, dc_shift: 0, size: 37723, dc_bytes: 2674, stream: 264692849027047775 },
+        VmxMade { width: 64, height: 576, quality: 90, picture: 0, deep: false, fields: true, dc_shift: 3, size: 27783, dc_bytes: 3027, stream: 8395535520330635289 },
+        VmxMade { width: 32, height: 32, quality: 90, picture: 1, deep: true, fields: false, dc_shift: 0, size: 2051, dc_bytes: 97, stream: 12441005004111990927 },
+        VmxMade { width: 64, height: 48, quality: 60, picture: 0, deep: true, fields: false, dc_shift: 3, size: 1153, dc_bytes: 256, stream: 14384052881005524296 },
+        VmxMade { width: 64, height: 480, quality: 80, picture: 1, deep: true, fields: true, dc_shift: 0, size: 46204, dc_bytes: 2673, stream: 4056012182906972078 },
+        VmxMade { width: 16, height: 16, quality: 98, picture: 3, deep: true, fields: false, dc_shift: 3, size: 45, dc_bytes: 19, stream: 14171477399703604677 },
+    ]
+}
+
+/// The noise of the C++ program: `rand` of the C standard's example.
+@overflow(wrap)
+priv fn vmx_noise(mut seed: u32) -> u64 {
+    seed = seed * 1_103_515_245 + 12_345
+    ((seed >> 16) & 32_767).to_u64()
+}
+
+priv fn vmx_made_sample(m: VmxMade, mut seed: u32, x: u64, y: u64, plane: u64) -> u64 {
+    match m.picture {
+        0 => (x * 5 + y * 3 + plane * 40) & 255,
+        1 => vmx_noise(mut seed) & 255,
+        2 => if (x / 8 + y / 8) & 1 == 1 { 235 } else { 16 },
+        3 => if plane > 0 { 128 } else { 100 },
+        _ => x / (m.width.to_u64() / 8 + 1) * 30 + (x + y) % 5,
+    }
+}
+
+/// UYVA, or PA16 with something in all ten bits.
+priv fn vmx_made_picture(m: VmxMade) -> Vec<u8> {
+    let w = m.width.to_u64()
+    let h = m.height.to_u64()
+    let seed = m.width * 7 + m.height
+    let out = Vec.filled(w * h * (if m.deep { 6u64 } else { 3u64 }), 0u8)
+    for y in 0..h {
+        for x in 0..w {
+            let at = y * w + x
+            let luma = vmx_made_sample(m, mut seed, x, y, 0)
+            let chroma = vmx_made_sample(m, mut seed, x / 2, y, 1 + x % 2)
+            let key = vmx_made_sample(m, mut seed, x, y, 3)
+            if m.deep {
+                for (to, v) in [(at, luma), (w * h + at, chroma), (w * h * 2 + at, key)] {
+                    omt_put_word(mut out, to, ((v * 4 + to % 4) << 6).to_u16())
+                }
+            } else {
+                out[at * 2 + 1] = luma.to_u8()
+                out[at * 2] = chroma.to_u8()
+                out[w * h * 2 + at] = key.to_u8()
+            }
+        }
+    }
+    out
+}
+
+priv fn vmx_made_plan(m: VmxMade) -> OmtVmxPlan {
+    OmtVmxPlan {
+        from: if m.deep { .Pa16 } else { .Uyva }, width: m.width, height: m.height, alpha: true,
+        interlaced: m.fields, quality: m.quality, dc_shift: m.dc_shift,
+    }
+}
+
+test "omt vmx encoder: streams match the reference encoder byte for byte" {
+    let deep: u64 = 0
+    let fields: u64 = 0
+    for m in vmx_made() {
+        let data = vmx_made_picture(m)
+        let .Some(stream) = omt_encode_vmx(data, vmx_made_plan(m)) else { assert false; return }
+        assert stream.len() == m.size
+        assert vmx_hash(stream) == m.stream
+        // A preview is the part of it that ends with the DC streams.
+        let .Some(small) = omt_vmx_preview(vmx_frame(m.width, m.height, stream, 2)) else { assert false; return }
+        assert small.data.len() == m.dc_bytes && small.data == stream[0..m.dc_bytes].to_vec()
+        assert small.flags.contains(OmtVideoFlags.preview()) && omt_to_picture(small).is_some()
+        if m.deep { deep += 1 }
+        if m.fields { fields += 1 }
+    }
+    assert deep == 4 && fields == 4
+}
+
+test "omt vmx encoder: workers make the same bytes as one thread" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for m in vmx_made() {
+            let data = vmx_made_picture(m)
+            let plan = vmx_made_plan(m)
+            let .Some(one) = omt_encode_vmx(data, plan) else { assert false; return }
+            assert omt_encode_vmx_wide(data, plan) is .Some(many) && many == one
+            let frame = vmx_frame(m.width, m.height, one, if m.deep { 18 } else { 2 })
+            let .Some(shown) = omt_to_picture(frame) else { assert false; return }
+            assert omt_to_picture_wide(frame) is .Some(wide) && wide.data == shown.data
+            // Straight to RGBA8, or by way of UYVA: the same picture.
+            let .Some(yuv) = omt_decode_vmx(vmx_frame(m.width, m.height, one, 2)) else { assert false; return }
+            assert omt_to_picture(yuv) is .Some(slow) && slow.data == shown.data
+        }
+    }
+}
+
+/// A smooth picture with a hard diagonal edge and a slope of alpha.
+priv fn vmx_scene(w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let far = x * h > y * w
+            out.push((if far { 40 + x * 180 / w } else { 200 }).to_u8())
+            out.push((30 + y * 200 / h).to_u8())
+            out.push((if far { 90 } else { 40 + (x + y) * 120 / (w + h) }).to_u8())
+            out.push((x * 255 / (w - 1)).to_u8())
+        }
+    }
+    out
+}
+
+/// Mean square error of colour, then of alpha.
+priv fn vmx_errors(a: [u8], b: [u8]) -> (f64, f64) {
+    let colour: u64 = 0
+    let key: u64 = 0
+    for i in 0..a.len() {
+        let gap = if a[i] > b[i] { a[i] - b[i] } else { b[i] - a[i] }
+        if i % 4 == 3 { key += gap.to_u64() * gap.to_u64() } else { colour += gap.to_u64() * gap.to_u64() }
+    }
+    let pixels = (a.len() / 4).to_f64()
+    (colour.to_f64() / (pixels * 3.0), key.to_f64() / pixels)
+}
+
+test "omt vmx encoder: RGBA and float pictures come back close, at odd sizes too" {
+    for (w, h, sd) in [(64u64, 48u64, true), (50, 34, true), (18, 17, true)] {
+        let flat = vmx_scene(w, h)
+        let deep: Vec<u8> = []
+        for b in flat { omt_put_float(mut deep, b.to_f64() / 255.0) }
+        // The same picture through uncompressed PA16, so that what halving the
+        // chroma costs is not held against the coder.
+        let format = freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: w, height: h }, rate: freemix.types.FrameRate { num: 60, den: 1 },
+            pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED,
+        }
+        let halved = omt_from_deep_picture(freemix.types.RawVideo { data: flat.clone(), format, pts_ns: 0, duration_ns: 0 }, true)?
+        let .Some(ideal) = omt_to_picture(halved) else { assert false; return }
+        for (from, data) in [(OmtVmxFrom.Rgba, flat.clone()), (OmtVmxFrom.Float, deep)] {
+            // At the coarsest quality hard edges in so small a picture come to 26 dB, and to 29 dB at the first
+            // one used. The finest gives 41 dB.
+            for (quality, bound) in [(52u8, 160.0f64), (80, 80.0), (98, 5.2)] {
+                let plan = OmtVmxPlan { from, width: w.to_u32(), height: h.to_u32(), alpha: true, sd, quality }
+                let .Some(stream) = omt_encode_vmx(data, plan) else { assert false; return }
+                let frame = vmx_frame(w.to_u32(), h.to_u32(), stream, if from is .Float { 18 } else { 2 })
+                frame.color_space = .Bt601
+                if !sd { frame.color_space = .Bt709 }
+                let .Some(back) = omt_to_picture(frame) else { assert false; return }
+                let (colour, key) = vmx_errors(ideal.data, back.data)
+                assert colour <= bound && key <= bound
+            }
+        }
+    }
+}
+
+test "omt vmx encoder: what VMX cannot carry is refused" {
+    let plan = OmtVmxPlan { from: .Rgba, width: 16, height: 16 }
+    let data = Vec.filled(1_024, 9u8)
+    assert omt_encode_vmx(data, plan) is .Some(_)
+    assert omt_encode_vmx(data[0..1_020], plan) is .None
+    for (w, h) in [(0u32, 16u32), (15, 16), (16, 8), (17, 16), (7_682, 16), (16, 4_322)] {
+        let bad = plan
+        bad.width = w
+        bad.height = h
+        assert omt_encode_vmx(Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8), bad) is .None
+    }
+    let odd = plan
+    odd.quality = 101
+    assert omt_encode_vmx(data, odd) is .None
+    let keyless = OmtVmxPlan { from: .Uyvy, width: 16, height: 16, alpha: true }
+    assert omt_encode_vmx(Vec.filled(512, 0u8), keyless) is .None
+}
+
+test "omt vmx encoder: the reference profiles steer the quality" {
+    // Bytes in a frame are the megabits of the profile over 60, near 5 %.
+    let hq = omt_vmx_profile(1_080, .High)
+    assert hq.dc_shift == 0 && hq.least < 567_978 && hq.most > 567_978 && hq.most - hq.least < 60_000
+    assert omt_vmx_profile(1_080, .Default) == omt_vmx_profile(1_080, .Medium)
+    assert omt_vmx_profile(1_080, .Low).dc_shift == 3 && omt_vmx_profile(1_080, .Medium).dc_shift == 0
+    assert omt_vmx_profile(2_160, .Medium).most > omt_vmx_profile(1_440, .Medium).most / 2
+    assert omt_vmx_profile(480, .High).most < omt_vmx_profile(720, .High).most
+    let q: u8 = 80
+    for _ in 0..40 { q = hq.next_quality(q, 1_000) }
+    assert q == OMT_VMX_BEST
+    q = hq.next_quality(q, hq.most + 1)
+    assert q == 97
+    for _ in 0..60 { q = hq.next_quality(q, hq.most * 3) }
+    assert q == OMT_VMX_WORST
+    assert hq.next_quality(q, hq.least) == q && hq.next_quality(q, hq.least - 1) == q + 4
+}

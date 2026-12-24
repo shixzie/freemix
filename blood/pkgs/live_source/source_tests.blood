@@ -1,7 +1,7 @@
 namespace freemix.live_source
 
 priv bundle Host = {
-    std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv
+    std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, FileBirths.System
 }
 
 priv const SMALL: Canvas = Canvas { width: 64, height: 64, rate: freemix.types.FPS_25 }
@@ -114,9 +114,9 @@ test "Stinger reservations and decoder buffer replacements share an atomic capac
 
 test "urls, paths and shapes are validated without opening anything" {
     for bad in ["", "file:///etc/passwd", "concat:a|b", "http://", "http:///x", "https://a b", "HTTP://x", "-i", "pipe:0",
-        "tcp://h:1", "data:text/plain,x", "http://h/\n"] { assert protocols(bad) is .None }
+        "tcp://h:1", "data:text/plain,x", "http://h/\n", "rtsp://user:word@h/a", "https://h/a?token=x", "srt://h:9000?passphrase=x", "http://h/a#x"] { assert protocols(bad) is .None }
     assert protocols("https://h/live.m3u8") == .Some("https,tls,tcp,crypto")
-    assert protocols("srt://h:9000?mode=caller") == .Some("srt")
+    assert protocols("srt://h:9000") == .Some("srt")
     check_spec(SourceSpec { input: clips(["a.mp4"], false), video: .Some(SMALL), audio: true })?
     let bad: Vec<SourceSpec> = [
         SourceSpec { input: clips(["a.mp4"], false) },

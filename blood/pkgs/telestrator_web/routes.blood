@@ -1,0 +1,229 @@
+namespace freemix.telestrator_web
+
+// Drawing over HTTP. The page at `/draw` and its addresses take only the
+// cookie of a paired device, which page scripts cannot read, together with a
+// key made for that device, host and run. Other programs send their access
+// token as a bearer to `/v1/telestrator`. Every request is authenticated again,
+// so revoking a device ends its drawing at once.
+
+pub const INK_PAGE: str = "/draw"
+pub const INK_POST: str = "/draw/ink"
+pub const INK_STATE: str = "/draw/state"
+pub const INK_EVENTS: str = "/draw/events"
+pub const INK_VIEW: str = "/draw/view"
+pub const INK_STAMP: str = "/draw/stamp"
+pub const INK_API: str = "/v1/telestrator"
+/// A browser asks before another site may send this header.
+priv const INK_KEY: str = "X-FreeMix-Draw"
+/// 256 points of 65535 by 65535 with their pressure fit.
+pub const INK_BODY_BYTES: u64 = 8_192
+priv const INK_COOKIE: str = "__Host-freemix-device"
+
+/// Whether `path` is one of the browser's addresses.
+pub fn ink_web_path(path: str) -> bool {
+    path == INK_PAGE || path == INK_POST || path == INK_STATE || path == INK_EVENTS || path == INK_VIEW || path == INK_STAMP
+}
+
+pub fn ink_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    for path in [INK_PAGE, INK_STATE, INK_EVENTS, INK_VIEW, INK_STAMP, INK_API] { b.add(.Get, path, b.len().to_u32())? }
+    for path in [INK_POST, INK_API] { b.add(.Post, path, b.len().to_u32(), http.RoutePolicy { max_body: .Some(INK_BODY_BYTES) })? }
+}
+
+/// 32 random bytes for one run of the routes, or none without a random source.
+pub fn ink_secret() -> Vec<u8> needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(32) catch { _ => return [] }
+    bytes.view_of().to_vec()
+}
+
+priv fn ink_guard(move res: http.Response) -> http.Response {
+    res.with_header("Cache-Control", "private, no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("Referrer-Policy", "same-origin")
+        .with_header("Cross-Origin-Resource-Policy", "same-origin")
+}
+
+priv fn ink_sealed(move res: http.Response) -> http.Response {
+    ink_guard(move res).with_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+}
+
+priv fn ink_json(status: u16, body: str) -> http.Response {
+    ink_sealed(http.Response.text(status, body.clone()).with_content_type("application/json; charset=utf-8"))
+}
+
+priv fn ink_status(why: InkFault) -> u16 {
+    match why {
+        .Denied => 403
+        .Malformed => 400
+        .NoButton => 404
+        .SeatOver | .OutOfOrder | .Full | .Paused => 409
+        .Closed => 410
+        .Busy | .Barred => 429
+    }
+}
+
+priv fn ink_refused(why: InkFault) -> http.Response {
+    let res = ink_json(ink_status(why), "{\"refusal\":\"${why.token()}\"}")
+    if why == .Busy { return res.with_header("Retry-After", "1") }
+    if why == .Barred { return res.with_header("Retry-After", "${freemix.telestrator.LIVE_BARRED_MS / 1_000}") }
+    res
+}
+
+/// `stale`: sign in again or load the page again.
+priv fn ink_stale(status: u16) -> http.Response { ink_json(status, "{\"refusal\":\"stale\"}") }
+
+/// Bound to the device, the host and this run, so nothing has to be stored.
+priv fn ink_key(secret: Vec<u8>, token: str, host: str) -> str {
+    let message = std.bytes.Bytes.new()
+    message.push_str("freemix-draw-v1\n${std.text.ascii_lower_str(host)}\n${token}")
+    std.enc.hex_str(std.crypto.hmac_sha256(secret.view_of(), message.view_of()))
+}
+
+priv fn ink_html(status: u16, body: str) -> http.Response {
+    let js = std.enc.base64_str(std.crypto.sha256(INK_SCRIPT), .Standard)
+    let css = std.enc.base64_str(std.crypto.sha256(INK_STYLE), .Standard)
+    ink_guard(http.Response.text(status, body.clone()).with_content_type("text/html; charset=utf-8"))
+        // Scripts may still set single style properties, such as the shape of the picture.
+        .with_header("Content-Security-Policy", "default-src 'none'; script-src 'sha256-${js}'; style-src 'sha256-${css}'; img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
+        .with_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+}
+
+pub fn ink_problem(status: u16, text: str) -> http.Response {
+    ink_html(status, ink_document("<header><strong>FreeMix</strong></header><main><p role='alert'>${text}</p><p><a href='/operator'>${ink_tr("Sign in or pair this device", "Inicia sesión o empareja este dispositivo")}</a></p></main>"))
+}
+
+/// The token of a paired device, or nothing unless there is exactly one.
+priv fn ink_cookie(req: http.Request) -> str {
+    let prefix = "${INK_COOKIE}="
+    let value: str = ""
+    for part in std.text.split(req.header("Cookie") ?? "", ";") {
+        let pair: str = std.text.trim(part)
+        if !pair.starts_with(prefix) { continue }
+        if !value.is_empty() || pair.len() != prefix.len() + freemix.web_access.DEVICE_TOKEN_BYTES { return "" }
+        value = pair[prefix.len()..].clone()
+    }
+    if value.starts_with(freemix.web_access.DEVICE_TOKEN_PREFIX) { value } else { "" }
+}
+
+priv fn ink_field(req: http.Request, name: str) -> str { freemix.api.form_field(std.bytes.to_str(req.query()) ?? "", name) ?? "" }
+
+priv fn ink_number(req: http.Request, name: str) -> u64 { std.num.parse_u64(ink_field(req, name)) ?? 0 }
+
+priv fn ink_read(req: http.Request, who: freemix.ingress.CallerContext) -> http.Response needs { InkDesk, std.sys.Clock } {
+    let since: Option<u64> = if ink_field(req, "marks") == "0" { .None } else { .Some(ink_number(req, "version")) }
+    match (try InkDesk.view(who, ink_number(req, "seat"), since, ink_now())) {
+        .Ok(view) => ink_json(200, std.json.encode(view))
+        .Err(why) => ink_refused(why)
+    }
+}
+
+/// The authority decides, with the presser's own role and as a browser's
+/// command, exactly as for a shortcut fired from the operator page.
+priv fn ink_fire(who: freemix.ingress.CallerContext, shortcut: u64, id: str) -> http.Response needs { freemix.ingress.Authority } {
+    let caller = who
+    caller.web = true
+    let command = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
+        payload: .Shortcut { operation: .Invoke { shortcut, selected: .None } }, expected_revision: .None, deadline_ms: .None,
+    }
+    let result: Option<freemix.protocol.CommandResult> = try { Option.Some(freemix.ingress.Authority.submit(caller, command)?) } catch { _ => Option.None }
+    match result {
+        .Some(.Accepted { revision, .. }) => ink_json(200, "{\"seat\":0,\"points\":0,\"version\":0,\"revision\":${revision}}"),
+        .Some(.Rejected { reason: .Some(.PermissionDenied), .. }) => ink_refused(.Denied),
+        .Some(.Rejected { code, .. }) => ink_json(409, "{\"refusal\":\"button\",\"code\":${std.json.encode(code)}}"),
+        .None => ink_json(503, "{\"refusal\":\"button\",\"code\":\"unavailable\"}"),
+    }
+}
+
+priv fn ink_write(req: http.Request, who: freemix.ingress.CallerContext) -> http.Response
+    needs { InkDesk, freemix.ingress.Authority, std.sys.Clock, std.sys.Random } {
+    if req.body_bytes().len() > INK_BODY_BYTES { return ink_json(413, "{\"refusal\":\"malformed\"}") }
+    let kind = std.text.split(req.header("Content-Type") ?? "", ";")
+    if std.text.ascii_lower_str(std.text.trim(kind[0])) != "application/json" { return ink_json(415, "{\"refusal\":\"malformed\"}") }
+    let ask = std.json.decode_bytes<InkAsk>(req.body_bytes()) catch { _ => return ink_refused(.Malformed) }
+    match (try InkDesk.act(who, ask, ink_now())) {
+        .Ok(done) => {
+            let .Some(shortcut) = done.shortcut else { return ink_json(200, std.json.encode(done.reply)) }
+            let nonce = std.sys.Random.bytes(12) catch { _ => return ink_json(503, "{\"refusal\":\"button\",\"code\":\"unavailable\"}") }
+            ink_fire(who, shortcut, "draw-${std.enc.hex_str(nonce.view_of())}")
+        }
+        .Err(why) => ink_refused(why)
+    }
+}
+
+/// Program or Preview from the show's own monitor address, asked for with the
+/// device's token, so that it shows only what this device may see.
+priv fn ink_monitor(of: str, token: str) -> http.Response needs { http.App } {
+    let target = if of == "preview" { "/api/monitor/preview" } else { "/api/monitor/program" }
+    let res = http.call(.Get, target, "Authorization: Bearer ${token}\r\n")
+    if res.status != 200 { return ink_json(res.status, "{\"refusal\":\"no_picture\"}") }
+    if !std.text.starts_with(res.content_type, "image/") { return ink_json(502, "{\"refusal\":\"no_picture\"}") }
+    ink_sealed(move res)
+}
+
+/// Width and height as two 32-bit numbers, low byte first, then RGBA8.
+priv fn ink_pixels(req: http.Request, who: freemix.ingress.CallerContext) -> http.Response needs { InkDesk } {
+    let .Some((width, height, data)) = InkDesk.picture(who, ink_number(req, "image"), ink_number(req, "mark")) else { return ink_json(404, "{\"refusal\":\"gone\"}") }
+    let out: Vec<u8> = []
+    for n in [width, height] { for shift in [0u64, 8, 16, 24] { out.push(((n >> shift) & 255).to_u8()) } }
+    for b in data { out.push(b) }
+    ink_sealed(http.Response.bytes(200, move out).with_content_type("application/octet-stream"))
+}
+
+priv fn ink_open_stream(req: http.Request, who: freemix.ingress.CallerContext, token: str) -> http.Response needs { InkDesk, std.sys.Clock } {
+    if !ink_draws(who) && !ink_controls(who) { return ink_refused(.Denied) }
+    let join = InkJoin { caller: who, token: token.clone(), seat: ink_number(req, "seat"), version: ink_number(req, "version") }
+    if !(InkDesk.stream(.Offer(move join), ink_now()) is .Yes) { return ink_json(503, "{\"refusal\":\"full\"}").with_header("Retry-After", "5") }
+    ink_sealed(http.Response.ok("").with_content_type("text/event-stream")).with_header("X-Accel-Buffering", "no")
+}
+
+/// Answers the browser's addresses. The texts of the page are still in both
+/// languages, as `freemix.catalog.catalog_mark` left them.
+pub fn ink_web(req: http.Request, path: str, secret: Vec<u8>, tls: bool) -> http.Response
+    needs { http.App, InkDesk, freemix.ingress.Authority, freemix.api.TokenAuthenticator, std.sys.Clock, std.sys.Random } {
+    let posting = path == INK_POST
+    if posting && req.method() != .Post { return http.Response.wrong_method("POST") }
+    if !posting && req.method() != .Get { return http.Response.wrong_method("GET") }
+    let page = path == INK_PAGE
+    let host = req.header("Host") ?? ""
+    // Following a link to the page is fine from anywhere; the rest is not.
+    if !page && (!freemix.server.web_same_origin(req.header("Host"), req.header("Origin"), tls, posting)
+        || (req.header("Sec-Fetch-Site") ?? "same-origin") != "same-origin") { return ink_refused(.Denied) }
+    if secret.len() != 32 {
+        return if page { ink_problem(503, ink_tr("This page is not available. Restart FreeMix.", "Esta página no está disponible. Reinicia FreeMix.")) }
+            else { ink_stale(503) }
+    }
+    let token = ink_cookie(req)
+    let caller: Option<freemix.ingress.CallerContext> = if token.is_empty() { .None } else { freemix.api.TokenAuthenticator.authenticate(token) }
+    let .Some(who) = caller else {
+        return if page { ink_problem(401, ink_tr("Pair this device to draw.", "Empareja este dispositivo para dibujar.")) }
+            else { ink_stale(401) }
+    }
+    let own = ink_key(secret, token, host)
+    if page {
+        if !ink_draws(who) && !ink_controls(who) {
+            return ink_problem(403, ink_tr("Drawing needs the Graphics role.", "Para dibujar se necesita el rol Gráficos."))
+        }
+        return ink_html(200, ink_page(own))
+    }
+    if !std.crypto.ct_eq(std.bytes.of_str(own).view_of(), std.bytes.of_str(req.header(INK_KEY) ?? "").view_of()) { return ink_stale(403) }
+    match path {
+        "/draw/ink" => ink_write(req, who),
+        "/draw/events" => ink_open_stream(req, who, token),
+        "/draw/view" => if ink_draws(who) || ink_controls(who) { ink_monitor(ink_field(req, "of"), token) } else { ink_refused(.Denied) },
+        "/draw/stamp" => ink_pixels(req, who),
+        _ => ink_read(req, who),
+    }
+}
+
+/// Answers `/v1/telestrator`, for programs with an access token.
+pub fn ink_api(req: http.Request) -> http.Response
+    needs { InkDesk, freemix.ingress.Authority, freemix.api.TokenAuthenticator, std.sys.Clock, std.sys.Random } {
+    if req.method() != .Get && req.method() != .Post { return http.Response.wrong_method("GET, POST") }
+    // Browsers use the page. A cookie never counts here.
+    if req.header("Cookie").is_some() || req.header("Origin").is_some() || req.header("Sec-Fetch-Site").is_some() { return ink_refused(.Denied) }
+    let token = req.bearer() ?? ""
+    let caller: Option<freemix.ingress.CallerContext> = if token.is_empty() { .None } else { freemix.api.TokenAuthenticator.authenticate(token) }
+    let .Some(who) = caller else { return ink_stale(401).with_header("WWW-Authenticate", "Bearer") }
+    if req.method() == .Post { ink_write(req, who) } else { ink_read(req, who) }
+}

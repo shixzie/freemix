@@ -1,0 +1,60 @@
+namespace freemix.catalog_files
+
+// Language files from a folder. Apart from `freemix.catalog`, so that code
+// which only shows texts needs no access to files.
+
+pub const MAX_CATALOG_FILES: u64 = 32
+
+/// Where the language files are: the folder that the operator names, then the
+/// variable FREEMIX_LOCALE_DIR, then `Resources/locale` of the app this
+/// program lies in, or `locale` beside the program. None without any.
+pub fn locale_dir(option: Option<str>, variable: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if option.is_some() { return option.clone() }
+    if variable is .Some(dir) && !dir.is_empty() { return .Some(dir.clone()) }
+    let own = std.sys.Process.self_path() catch { _ => return .None }
+    let slash = std.text.rfind(own, "/") ?? 0
+    for dir in ["${own[0..slash]}/../Resources/locale", "${own[0..slash]}/locale"] {
+        if std.sys.Fs.exists(dir) ?? false { return .Some(dir.clone()) }
+    }
+    .None
+}
+
+/// Reads every `TAG.po` in the folder. A file that cannot be used is left out
+/// and named in the problems; it never stops the program.
+pub fn load_catalogs(dir: str) -> (Vec<freemix.catalog.Catalog>, Vec<freemix.catalog.CatalogProblem>) needs { std.sys.Fs } {
+    let out: Vec<freemix.catalog.Catalog> = []
+    let bad: Vec<freemix.catalog.CatalogProblem> = []
+    let rows = std.sys.Fs.list(dir) catch { _ => return (out, [freemix.catalog.CatalogProblem { file: dir.clone(), detail: "cannot read the language folder" }].to_vec()) }
+    let seen: u64 = 0
+    for row in rows {
+        if !row.name.ends_with(".po") { continue }
+        seen += 1
+        if seen > MAX_CATALOG_FILES {
+            bad.push(freemix.catalog.CatalogProblem { file: dir.clone(), detail: "more than ${MAX_CATALOG_FILES} language files" })
+            break
+        }
+        let tag = row.name[0..row.name.len() - 3].clone()
+        if freemix.catalog.catalog_tag(tag) != tag {
+            bad.push(freemix.catalog.CatalogProblem { file: row.name.clone(), detail: "the file name is not a language tag such as de.po or pt-BR.po" })
+            continue
+        }
+        let text = catalog_read("${dir}/${row.name}") catch { why => {
+            bad.push(freemix.catalog.CatalogProblem { file: row.name.clone(), detail: why.detail.clone() })
+            continue
+        } }
+        let (loaded, problems) = freemix.catalog.catalog_from_po(row.name, tag, text)
+        for p in problems { bad.push(p.clone()) }
+        if loaded is .Some(c) { out.push(move c) }
+    }
+    (out, bad)
+}
+
+/// Checks the size before and after reading, since the file could grow.
+pub fn catalog_read(path: str) -> str needs { std.sys.Fs } fails { freemix.catalog.CatalogError } {
+    let info = std.sys.Fs.stat(path) catch { _ => fail freemix.catalog.CatalogError { detail: "cannot read the file" } }
+    if info.kind != .File { fail freemix.catalog.CatalogError { detail: "not an ordinary file" } }
+    if info.len > freemix.catalog.MAX_PO_BYTES { fail freemix.catalog.CatalogError { detail: "the file is larger than ${freemix.catalog.MAX_PO_BYTES} bytes" } }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(whole) = text else { fail freemix.catalog.CatalogError { detail: "the file is not UTF-8 text" } }
+    whole
+}

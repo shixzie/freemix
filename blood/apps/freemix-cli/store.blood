@@ -290,9 +290,11 @@ pub fn apply_engine_command(
                             let next = session.project.clone()
                             next.production_clocks = freemix.engine.saved_production_clocks(staged_show)
                             next.production_clock_setups = freemix.engine.saved_production_clock_setups(staged_show)
+                            next.production_clock_zones = freemix.engine.saved_production_clock_zones(staged_show)
+                            next.production_clock_runs = freemix.engine.saved_production_clock_runs(staged_show)
                             move next
                         }
-                        .SetPlaylist { .. } | .PlaylistControl { .. } => {
+                        .SetPlaylist { .. } | .SetPlaylistTimes { .. } | .PlaylistControl { .. } => {
                             let next = session.project.clone()
                             if staged_show.playlist.next_take != session.show.playlist.next_take {
                                 if staged_show.destination() is .Some(mix) { next.main_mix = .Some(mix) }

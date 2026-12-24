@@ -20,11 +20,11 @@ pub fn dither_offset(x: u64, y: u64) -> f64 {
 ///
 /// Red, green and blue share an offset, so a grey stays grey. YCbCr formats
 /// are dithered in luma only: 4:2:0 averages chroma after this. Alpha,
-/// transparent pixels and float formats are left alone. The pattern does not
+/// transparent pixels, 16-bit and float formats are left alone. The pattern does not
 /// move between frames, so a still picture stays still.
 @budget(max_heap_allocs: 0)
 pub fn dither_signal_row(mut row: [f32], y: u64, format: freemix.types.PixelFormat, range: freemix.types.SignalRange) {
-    if format is .Rgba16F | .Rgba32F { return }
+    if format is .Rgba16F | .Rgba32F | .Rgba64 | .Ayuv64 { return }
     let ten = format == .P010
     // Codes from black to white.
     let steps: f64 = if range == .Full { if ten { 1023.0 } else { 255.0 } } else if ten { 876.0 } else { 219.0 }

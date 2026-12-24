@@ -431,6 +431,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         aux_buses: loaded_aux_buses(project.aux_buses)
         master_gain_millidb: 0
         master_muted: false
+        bus_dsp: loaded_bus_dsp(project)
         mic_automix: mic_automix_inverse(project.mic_automix)
         scenes: project.scenes.clone()
         scene_flatten
@@ -446,9 +447,10 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         script_runs: []
         shortcuts: project.shortcuts.clone()
         input_triggers: freemix.model.canonical_input_triggers(project.input_triggers)
+        draw_boards: project.draw_boards.clone()
         replay: ShowReplay.default()
         replay_settings: project.replay.clone()
-        clocks: restore_production_clocks(project.production_clocks, project.production_clock_setups)
+        clocks: restore_production_clocks(project.production_clocks, project.production_clock_setups, project.production_clock_zones, project.production_clock_runs)
         recording_desired: project.recording_desired.clone()
         deferred_streams
         outputs
@@ -465,6 +467,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         next_edit: 1
         action_budget_used: 0
     }
+    load_overlay_queues(mut show, project.overlay_channels)
     show.cues = restore_cue_sheets(show, project.cue_lists, project.cue_cursors)
     restore_mixer_state(mut show, project.mixer_state)?
     if !air_sources_open(show) { fail EngineLoadError.SwitcherRefused { token: "input_closed" } }

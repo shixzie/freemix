@@ -108,7 +108,7 @@ pub fn control_handshake_core(
             let playlist: Option<freemix.protocol.PlaylistStateMessage> =
                 if initial is .Some(.SnapshotData(snapshot)) && snapshot.playlist_follows {
                     let show = freemix.engine.authority_show_view(core.engine)
-                    .Some(freemix.protocol.PlaylistStateMessage { revision: current, playlist: playlist_status(show.playlist) })
+                    .Some(freemix.protocol.PlaylistStateMessage { revision: current, playlist: show_playlist_status(show) })
                 } else { .None }
             freemix.ingress.HandshakeReply { response, initial, playlist }
         }

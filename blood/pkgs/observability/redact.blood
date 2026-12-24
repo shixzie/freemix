@@ -626,6 +626,12 @@ pub fn Redactor.validate_ipv4(redactor: Redactor, candidate: str) -> bool { pars
 pub fn Redactor.validate_ipv6(redactor: Redactor, candidate: str) -> bool { parse_ipv6(candidate) }
 
 priv fn redact_ips(value: str) -> str {
+    let ranges = ip_ranges(value)
+    replace_ranges(value, mut ranges, IP_MARKER)
+}
+
+/// Where the addresses are, in order and without overlap.
+priv fn ip_ranges(value: str) -> Vec<(u64, u64)> {
     let bytes: [u8] = value
     let n = bytes.len
     let ranges: Vec<(u64, u64)> = Vec.new()
@@ -635,7 +641,8 @@ priv fn redact_ips(value: str) -> str {
         if b == '[' {
             let close: Option<u64> = Option.None
             let j: u64 = index + 1
-            while j < n {
+            // No address is longer, zone included.
+            while j < n && j < index + 80 {
                 if bytes[j] == ']' { close = Option.Some(j); break }
                 j += 1
             }
@@ -707,7 +714,7 @@ priv fn redact_ips(value: str) -> str {
         }
         index += 1
     }
-    replace_ranges(value, mut ranges, IP_MARKER)
+    ranges
 }
 
 // ---------------------------------------------------------------------------

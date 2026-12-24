@@ -1,7 +1,10 @@
 namespace freemix_capture_node
 
-// `relay`: offers this Mac's chosen cameras, screens and windows to one
+// `relay`: offers this machine's chosen cameras, screens and windows to one
 // studio and captures only what the studio opens.
+
+/// Compressing pictures since the operator was last told about it.
+priv struct HostCoded { made: u64 = 0, took_ns: u64 = 0, left_out: u64 = 0, quality: u8 = 0, told_ns: u64 = 0 }
 
 priv struct RelayHost {
     options: freemix.capture_node.RelayHostOptions
@@ -14,6 +17,9 @@ priv struct RelayHost {
     microphones: HostProbe = HostProbe {}
     screens: HostProbe = HostProbe {}
     feeds: Vec<Feed> = []
+    shares: Vec<DesktopShare> = []
+    desktop_due: u64 = 0
+    coded: HostCoded = HostCoded {}
     retiring: Vec<u64> = []
     fault: Option<freemix.capture_node.RelayFault> = .None
     said: Vec<str> = []
@@ -33,6 +39,9 @@ priv fn relay_fault_text(f: freemix.capture_node.RelayFault) -> str {
         .Config => "the studio runs an incompatible version, or the options are not valid",
         .Unreachable => "nothing answers on the studio's port; retrying",
         .Untrusted => "the connection is not protected; nothing was sent",
+        .Stranger => "whoever answered does not have the key of the studio code; nothing was sent; retrying",
+        .Waiting => "the studio has not approved this machine yet; its operator needs the code above; retrying",
+        .Revoked => "the studio's operator ended this machine's pairing; retrying",
         .Closed | .Link => "the connection closed; retrying",
         .Protocol => "the other end does not follow the relay protocol; retrying",
         .Stalled => "the studio stopped responding; retrying",
@@ -67,6 +76,7 @@ priv fn relay_host_new(options: freemix.capture_node.RelayHostOptions, token: st
     let node = freemix.capture_node.RelayNode.new(freemix.capture_node.RelayNodeConfig {
         studio: options.studio.clone(), node_id: options.node_id.clone(), node_name: options.node_name.clone(),
         session_id: options.node_id.clone(), token: token.clone(),
+        pictures: options.pictures, picture_mbits: options.picture_mbits,
     }, [])?
     RelayHost { options: options.clone(), node: move node }
 }
@@ -128,8 +138,24 @@ priv fn look_screens(mut h: RelayHost, program: HostProgram, now: u64)
     h.screens.due = now + 3_000
 }
 
+/// Listing waits for its answers, so it is left alone while a source is
+/// shared; the capture itself notices when its window goes.
+priv fn look_desktop(mut h: RelayHost, now: u64) needs { std.sys.Stdio, Desktop } {
+    if !Desktop.on() || !h.shares.is_empty() || now < h.desktop_due || h.options.screens.len() + h.options.windows.len() == 0 { return }
+    h.desktop_due = now + 3_000
+    let .Some(rows) = Desktop.list() else {
+        host_trouble(mut h, "screens: this desktop cannot be captured; it needs a local X11 session (DISPLAY)")
+        return
+    }
+    // The desktop's user started this program, and X11 asks nobody.
+    host_permit(mut h, .ScreenRecording, .Granted)
+    host_permit(mut h, .ApplicationAudio, if h.options.desktop_sound { .Granted } else { .Unknown })
+    h.inventory.screens = move rows
+}
+
 priv fn host_look(mut h: RelayHost, now: u64)
-    needs { std.sys.Fs, std.sys.Stdio, freemix.process.Processes, ScreenAccess } {
+    needs { std.sys.Fs, std.sys.Stdio, freemix.process.Processes, ScreenAccess, Desktop } {
+    look_desktop(mut h, now)
     // A failed look keeps what is known, so it does not interrupt a capture.
     if h.camera.clone() is .Some(program) {
         if (try look_cameras(mut h, program, now)) is .Err(fault) {
@@ -161,11 +187,19 @@ priv fn host_look(mut h: RelayHost, now: u64)
 // ---------------------------------------------------------------- captures
 
 priv fn host_open(mut h: RelayHost, stream: u64, key: str, format: Option<freemix.io.CaptureFormat>,
-    sound: Option<freemix.capture_node.RelaySound>) -> bool {
+    sound: Option<freemix.capture_node.RelaySound>) -> bool needs { Desktop } {
     let window = key.starts_with("window:")
     if window || key.starts_with("screen:") {
         let .Some(id) = freemix.capture_node.cn_parse_u64(key[7..]) else { return false }
         let .Some(row) = freemix.capture_node.relay_find_screen(h.inventory, window, id) else { return false }
+        if Desktop.on() {
+            // Sound without a picture still needs a size; the smallest does.
+            let (w, x) = if format is .Some(f) { (f.width, f.height) } else { (16u64, 16u64) }
+            let wish = DesktopWish { window, id, width: w, height: x, fps: h.options.screen_fps, sound: sound.is_some() }
+            let .Some(feed) = Desktop.open(wish) else { return false }
+            h.shares.push(DesktopShare { stream, feed, picture: format.is_some(), sound: sound.is_some() })
+            return true
+        }
         if format is .Some(f) {
             h.feeds.push(feed_new(stream, .Screen, [
                 "capture", if window { "window" } else { "display" }, "${id}", "0", "0",
@@ -192,7 +226,9 @@ priv fn host_open(mut h: RelayHost, stream: u64, key: str, format: Option<freemi
     true
 }
 
-priv fn host_close(mut h: RelayHost, stream: u64) needs { freemix.process.Processes } {
+priv fn host_close(mut h: RelayHost, stream: u64) needs { freemix.process.Processes, Desktop } {
+    for s in h.shares { if s.stream == stream { Desktop.close(s.feed) } }
+    h.shares.retain { s => s.stream != stream }
     let i: u64 = 0
     while i < h.feeds.len() {
         if h.feeds[i].stream != stream {
@@ -204,7 +240,7 @@ priv fn host_close(mut h: RelayHost, stream: u64) needs { freemix.process.Proces
     }
 }
 
-priv fn host_events(mut h: RelayHost) needs { std.sys.Stdio, freemix.process.Processes } {
+priv fn host_events(mut h: RelayHost) needs { std.sys.Stdio, freemix.process.Processes, Desktop } {
     for e in h.node.take_events() {
         match e {
             .Connected { .. } => {
@@ -221,7 +257,7 @@ priv fn host_events(mut h: RelayHost) needs { std.sys.Stdio, freemix.process.Pro
                 }
             }
             .Stop { stream, reason, .. } => {
-                if (h.feeds.any { f => f.stream == stream }) { host_say("stopped sharing (${std.text.show(reason)})") }
+                if (h.feeds.any { f => f.stream == stream }) || (h.shares.any { f => f.stream == stream }) { host_say("stopped sharing (${std.text.show(reason)})") }
                 host_close(mut h, stream)
             }
             .Tally { source, preview, program, .. } => {
@@ -232,8 +268,43 @@ priv fn host_events(mut h: RelayHost) needs { std.sys.Stdio, freemix.process.Pro
     }
 }
 
+/// Tells the operator when the network changes what the pictures can be.
+priv fn host_quality(mut h: RelayHost, now_ns: u64) needs { std.sys.Stdio } {
+    let status = h.node.status()
+    let .Some(quality) = status.quality else { return }
+    if h.coded.told_ns == 0 { h.coded.told_ns = now_ns }
+    let moved = if quality > h.coded.quality { quality - h.coded.quality } else { h.coded.quality - quality }
+    if h.coded.made == 0 || now_ns.saturating_sub(h.coded.told_ns) < 3_000_000_000 || moved < 6 { return }
+    let each = h.coded.took_ns / h.coded.made / 10_000
+    let cents = if each % 100 < 10 { "0${each % 100}" } else { "${each % 100}" }
+    host_say("compressed pictures: quality ${quality} of 92, up to ${(status.picture_bps ?? 0) / 1_000_000} Mbit/s, ${each / 100}.${cents} ms to encode, ${status.displaced - h.coded.left_out} left out")
+    h.coded = HostCoded { left_out: status.displaced, quality, told_ns: now_ns }
+}
+
+priv fn host_shares(mut h: RelayHost, now_ns: u64) -> bool needs { std.sys.Stdio, freemix.process.Processes, Desktop } {
+    if h.shares.is_empty() { return false }
+    Desktop.poll()
+    let shares = std.mem.take(mut h.shares)
+    let ended: Vec<u64> = []
+    let busy = false
+    for s in mut shares {
+        match (try desktop_feed(mut s, mut h.node, now_ns)) {
+            .Ok(moved) => if moved { busy = true },
+            .Err(_) => ended.push(s.stream),
+        }
+    }
+    h.shares = move shares
+    for stream in ended {
+        host_trouble(mut h, "screen: the window closed or its capture failed")
+        h.desktop_due = 0
+        h.node.end(stream)
+        host_close(mut h, stream)
+    }
+    busy
+}
+
 priv fn host_feeds(mut h: RelayHost, now_ns: u64) -> bool
-    needs { std.sys.Fs, std.sys.Stdio, freemix.process.Processes } {
+    needs { std.sys.Fs, std.sys.Stdio, freemix.process.Processes, Desktop } {
     let now = now_ns / 1_000_000
     let feeds = std.mem.take(mut h.feeds)
     let ended: Vec<u64> = []
@@ -270,11 +341,19 @@ priv fn host_feeds(mut h: RelayHost, now_ns: u64) -> bool
 
 /// One turn, without waiting. True if there may be more to do right away.
 priv fn host_step(mut h: RelayHost, now_ns: u64) -> bool
-    needs { std.sys.Fs, std.sys.Stdio, freemix.process.Processes, ScreenAccess, freemix.capture_node.RelayLink } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, freemix.process.Processes, ScreenAccess, Desktop, std.tasks.Tasks, freemix.capture_node.RelayLink } {
     let before = h.node.status().sent_bytes
     host_reap(mut h.retiring)
     host_look(mut h, now_ns / 1_000_000)
     let busy = host_feeds(mut h, now_ns)
+    if host_shares(mut h, now_ns) { busy = true }
+    while h.node.next_encode(now_ns) is .Some(job) {
+        let from = std.sys.Clock.now()
+        h.node.finish_encode(freemix.capture_node.RelayEncode.run(move job), now_ns)
+        h.coded.made += 1
+        h.coded.took_ns += std.sys.Clock.now().saturating_sub(from)
+    }
+    host_quality(mut h, now_ns)
     h.node.pump(now_ns)
     host_events(mut h)
     let status = h.node.status()
@@ -286,8 +365,10 @@ priv fn host_step(mut h: RelayHost, now_ns: u64) -> bool
 }
 
 /// Ends every capture and closes the connection.
-priv fn host_finish(mut h: RelayHost, now_ns: u64) needs { freemix.process.Processes, freemix.capture_node.RelayLink } {
+priv fn host_finish(mut h: RelayHost, now_ns: u64) needs { freemix.process.Processes, Desktop, freemix.capture_node.RelayLink } {
     h.node.stop(now_ns)
+    for s in h.shares { Desktop.close(s.feed) }
+    h.shares = []
     host_forget(mut h.cameras, mut h.retiring, 0)
     host_forget(mut h.microphones, mut h.retiring, 0)
     host_forget(mut h.screens, mut h.retiring, 0)
@@ -299,15 +380,20 @@ priv fn host_finish(mut h: RelayHost, now_ns: u64) needs { freemix.process.Proce
 
 priv fn relay_run(options: freemix.capture_node.RelayHostOptions) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, freemix.process.Processes, ScreenAccess,
-        freemix.capture_node.RelayLink } {
-    let .Some(token) = read_relay_token(options.token_file) else {
-        host_say("the token file must be a regular file of yours with mode 600 and one token of 32 to 256 characters")
-        return 2
+        Desktop, std.tasks.Tasks, freemix.capture_node.RelayLink } {
+    // Sealed, the studio knows this machine by its key.
+    let token: str = ""
+    if options.token_file is .Some(path) {
+        let .Some(text) = read_relay_token(path) else {
+            host_say("the token file must be a regular file of yours with mode 600 and one token of 32 to 256 characters")
+            return 2
+        }
+        token = text
     }
     let h = relay_host_new(options, token) catch { fault => { host_say(relay_fault_text(fault)); return 2 } }
     if options.camera_helper is .Some(path) { if !options.cameras.is_empty() { h.camera = host_program(path) } }
     if options.screen_helper is .Some(path) { if options.screens.len() + options.windows.len() > 0 { h.screen = host_program(path) } }
-    if (!options.cameras.is_empty() && h.camera.is_none()) || (options.screens.len() + options.windows.len() > 0 && h.screen.is_none()) {
+    if (!options.cameras.is_empty() && h.camera.is_none()) || (options.screens.len() + options.windows.len() > 0 && h.screen.is_none() && !Desktop.on()) {
         host_say("a helper must be an executable file that other users cannot change")
         return 2
     }
@@ -332,8 +418,43 @@ priv fn relay_run(options: freemix.capture_node.RelayHostOptions) -> u8
         for f in h.feeds { if waiting.is_none() { waiting = f.child } }
         if waiting is .Some(child) {
             if (try freemix.process.Processes.wait(child, false, 2)).is_err() { std.sys.Clock.sleep(std.time.millis(2)) }
-        } else { std.sys.Clock.sleep(std.time.millis(5)) }
+        } else if h.shares.is_empty() { std.sys.Clock.sleep(std.time.millis(5)) } else { std.sys.Clock.sleep(desktop_rest(h.shares, h.options.screen_fps, std.sys.Clock.now())) }
     }
     host_finish(mut h, std.sys.Clock.now())
     code
+}
+
+/// This machine's code on standard output.
+priv fn relay_show_code(key_dir: str, fresh: bool) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let made = freemix.capture_node.relay_identity(key_dir, fresh) catch {
+        why => {
+            host_say(why.message())
+            return 1
+        }
+    }
+    let code = made.code().text()
+    made.wipe()
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${code}\n").view_of())
+    0
+}
+
+/// Loopback in the clear with a token, or sealed for exactly one studio.
+priv fn relay_run_linked(options: freemix.capture_node.RelayHostOptions) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals,
+        freemix.process.Processes, ScreenAccess, Desktop, std.tasks.Tasks } {
+    let .Some(seal) = options.seal else {
+        return provide { freemix.capture_node.RelaySeal.Nothing } {
+            provide { freemix.capture_node.RelayLink.Tcp } { relay_run(options) }
+        }
+    }
+    let identity = freemix.capture_node.relay_identity(seal.key_dir) catch {
+        why => {
+            host_say(why.message())
+            return 2
+        }
+    }
+    host_say("this machine's code is ${identity.code().text()}")
+    provide { freemix.capture_node.RelaySeal.Node(identity, seal.studio) } {
+        provide { freemix.capture_node.RelayLink.Tcp } { relay_run(options) }
+    }
 }

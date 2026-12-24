@@ -48,6 +48,8 @@ pub struct SurfaceView {
     /// Inputs that can be heard.
     pub peaks: Vec<SurfacePeak> = []
     pub levels: Vec<SurfaceLevel> = []
+    /// Nothing while the host has no replay desk.
+    pub replay: Option<SurfaceReplayView> = .None
 }
 
 pub fn SurfaceView.level(view: SurfaceView, target: SurfaceFader) -> Option<SurfaceLevel> {
@@ -62,6 +64,7 @@ pub enum SurfaceCommand {
     Gain { target: SurfaceFader, gain_millidb: i32 }
     Mute { target: SurfaceFader, muted: bool }
     Shortcut { shortcut: u64 }
+    Replay(SurfaceReplayCommand)
 }
 
 @derive(Copy, Eq, Show)
@@ -69,6 +72,8 @@ pub struct SurfaceOrder {
     pub device: u64
     pub operator: bool
     pub command: SurfaceCommand
+    /// From a device that reaches only the replay desk.
+    pub replay: bool = false
 }
 
 /// For one connection of one device; the host must not send it to a later one.
@@ -139,6 +144,7 @@ priv fn surface_lamp_binding(row: SurfaceLampRow, index: u64) -> FeedbackBinding
         .OnAir(input) => .Level { key: "air.${input.value}", minimum: 0.0, maximum: 1.0 }
         .Mute(target) => .Level { key: "mute.${surface_fader_key(target)}", minimum: 0.0, maximum: 1.0 }
         .Level(target) => .Level { key: "gain.${surface_fader_key(target)}", minimum: row.low_millidb.to_f64(), maximum: row.high_millidb.to_f64() }
+        .Replay(sign) => .Level { key: surface_replay_key(sign), minimum: 0.0, maximum: 1.0 }
     }
     FeedbackBinding { id: "l${index}", device: "${row.device}", source, target: row.output.clone() }
 }
@@ -192,6 +198,8 @@ pub struct SurfaceDesk {
     priv targets: Vec<SurfaceFader>
     priv shown: Vec<Option<SurfaceLevel>>
     priv air: Vec<(freemix.types.InputId, Option<bool>)>
+    priv signs: Vec<(SurfaceReplaySign, Option<f64>)>
+    priv decks: SurfaceDecks = SurfaceDecks {}
     priv audio: Vec<SurfaceAudio> = []
     priv tally: Option<TallySnapshot> = .None
     priv show: Option<str> = .None
@@ -215,6 +223,7 @@ pub fn SurfaceDesk.new(layout: SurfaceLayout) -> SurfaceDesk fails { CoalesceErr
     let queue = ControlCoalescer.new(SURFACE_QUEUE)?
     let targets: Vec<SurfaceFader> = []
     let air: Vec<(freemix.types.InputId, Option<bool>)> = []
+    let signs: Vec<(SurfaceReplaySign, Option<f64>)> = []
     for i in 0..layout.faders.len() {
         let row = layout.faders[i]
         if surface_motor_binding(row, i) is .Some(binding) { router.add(binding)? }
@@ -230,13 +239,14 @@ pub fn SurfaceDesk.new(layout: SurfaceLayout) -> SurfaceDesk fails { CoalesceErr
         match layout.lamps[i].sign {
             .Mute(target) | .Level(target) => if !targets.contains(target) { targets.push(target) }
             .OnAir(input) => if !air.any({ row => row.0 == input }) { air.push((input, .None)) }
+            .Replay(sign) => if !signs.any({ row => row.0 == sign }) { signs.push((sign, .None)) }
             .Tally(_) => {}
         }
     }
     let devices: Vec<SurfaceDeviceState> = []
     for i in 0..layout.devices.len() { devices.push(surface_reader(layout, i)) }
     SurfaceDesk {
-        layout: layout.clone(), devices, queue, router, air,
+        layout: layout.clone(), devices, queue, router, air, signs,
         faders: Vec.filled(layout.faders.len(), SurfaceFaderState {}), buttons: Vec.filled(layout.buttons.len(), SurfaceButtonState {}),
         shown: targets.map { _ => .None }, targets,
     }
@@ -244,6 +254,19 @@ pub fn SurfaceDesk.new(layout: SurfaceLayout) -> SurfaceDesk fails { CoalesceErr
 
 /// The mixer controls the host must put into every view.
 pub fn SurfaceDesk.targets(d: SurfaceDesk) -> Vec<SurfaceFader> { d.targets.clone() }
+
+/// The deck that controllers without their own drive.
+pub fn SurfaceDesk.selected(d: SurfaceDesk) -> SurfaceDeck { d.decks.selected }
+
+/// Whether the next `orders` needs the list of events, for a step button.
+pub fn SurfaceDesk.wants_events(d: SurfaceDesk) -> bool {
+    for item in d.queue.pending {
+        for row in d.layout.buttons {
+            if row.action is .Replay(.Next) | .Replay(.Previous) && item.port == "${row.device}" && row.control == item.event.control { return true }
+        }
+    }
+    false
+}
 
 pub fn SurfaceDesk.stats(d: SurfaceDesk) -> SurfaceStats { d.stats }
 
@@ -413,6 +436,17 @@ pub fn SurfaceDesk.orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, la
             let operator = d.layout.devices[row.device].operator
             let command: SurfaceCommand = match row.action {
                 .Shortcut(shortcut) => .Shortcut { shortcut }
+                .Replay(action) => match surface_replay_press(mut d.decks, d.layout.devices[row.device].deck, action, view.replay, now_ms) {
+                    .Order(command) => .Replay(command)
+                    .Done => {
+                        d.presses.push(now_ms)
+                        continue
+                    }
+                    .Unknown => {
+                        d.stats.unknown += 1
+                        continue
+                    }
+                }
                 .Mute(target) => {
                     let .Some(level) = view.level(target) else {
                         d.stats.unknown += 1
@@ -426,7 +460,7 @@ pub fn SurfaceDesk.orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, la
                 }
             }
             d.presses.push(now_ms)
-            presses.push(SurfaceOrder { device: row.device, operator, command })
+            presses.push(SurfaceOrder { device: row.device, operator, command, replay: d.layout.devices[row.device].replay })
         }
     }
     let count = d.faders.len()
@@ -500,6 +534,12 @@ priv fn surface_observe(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64) {
         let _ = try d.router.observe_level("air.${d.air[i].0.value}", if on { 1.0 } else { 0.0 })
         d.air[i].1 = .Some(on)
     }
+    for i in 0..d.signs.len() {
+        let level = surface_replay_level(d.signs[i].0, d.decks.selected, view.replay)
+        if d.signs[i].1 == .Some(level) { continue }
+        let _ = try d.router.observe_level(surface_replay_key(d.signs[i].0), level)
+        d.signs[i].1 = .Some(level)
+    }
     for i in 0..d.targets.len() {
         let target = d.targets[i]
         let level = view.level(target) ?? SurfaceLevel { target, gain_millidb: SURFACE_OFF_MILLIDB, muted: false }
@@ -562,7 +602,7 @@ pub fn SurfaceDesk.feedback(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64) 
     surface_observe(mut d, view, now_ms)
     if d.router.pending() == 0 {
         for i in 0..d.devices.len() {
-            if !(d.layout.devices[i].link is .Osc { .. }) || now_ms < d.devices[i].refresh_ms { continue }
+            if d.layout.devices[i].link.is_midi() || now_ms < d.devices[i].refresh_ms { continue }
             d.devices[i].refresh_ms = now_ms.saturating_add(SURFACE_REFRESH_MS)
             d.router.resync_device("${i}")
         }

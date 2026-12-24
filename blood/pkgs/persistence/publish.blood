@@ -1,0 +1,93 @@
+namespace freemix.persistence
+
+// Names that a crash or another writer could spoil.
+
+/// Durably gives a new file its name. False if the name is taken, also when
+/// another process took it a moment ago: a link never replaces, unlike a
+/// rename, so checking first is not needed for safety.
+priv fn publish_new(path: str, bytes: [u8], mode: u32) -> bool needs { std.sys.Fs } fails { PersistenceError } {
+    let staged = std.sys.AtomicFile.create(path, mode) catch { e => fail fs_io_detail(path, e) }
+    let (stage, fd) = std.sys.AtomicFile.into_parts(move staged)
+    let written = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    let closed = try std.sys.Fs.close(move fd)
+    let failed: Option<std.sys.IoError> = if written is .Err(e) { .Some(e) } else if closed is .Err(e) { .Some(e) } else { .None }
+    if failed is .Some(e) {
+        let _ = try std.sys.Fs.remove_os(stage)
+        fail fs_io_detail(path, e)
+    }
+    let linked = try std.sys.Fs.link_os(stage, std.path.OsPath.from_str(path))
+    let _ = try std.sys.Fs.remove_os(stage)
+    match linked {
+        .Ok(_) => (),
+        .Err(std.sys.IoError { kind: .Exists, .. }) => return false,
+        // Some disks have no links.
+        .Err(_) => if !create_exclusive(path, bytes, mode)? { return false },
+    }
+    sync_folder(path_parent(path))?
+    true
+}
+
+/// Never opens a file that exists either, but others can see this one before
+/// it is complete.
+priv fn create_exclusive(path: str, bytes: [u8], mode: u32) -> bool needs { std.sys.Fs } fails { PersistenceError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode) catch {
+        std.sys.IoError { kind: .Exists, .. } => return false,
+        e => fail fs_io_detail(path, e),
+    }
+    let written = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    let closed = try std.sys.Fs.close(move fd)
+    let failed: Option<std.sys.IoError> = if written is .Err(e) { .Some(e) } else if closed is .Err(e) { .Some(e) } else { .None }
+    if failed is .Some(e) {
+        let _ = try std.sys.Fs.remove(path)
+        fail fs_io_detail(path, e)
+    }
+    true
+}
+
+priv const STAGE_MARK: str = ".blood-tmp-"
+
+/// A stage file of `std.sys.AtomicFile`: `.NAME.blood-tmp-PID-NONCE`.
+priv fn is_stage_name(name: str) -> bool {
+    if !name.starts_with(".") { return false }
+    let parts = name.split(STAGE_MARK)
+    parts.len() == 2 && parts[0].len() > 1 && !parts[1].is_empty() &&
+        std.bytes.of_str(parts[1]).view_of().all { c => c == '-' || (c >= '0' && c <= '9') }
+}
+
+/// A writer killed between creating a stage and renaming it leaves the stage.
+/// Only for the holder of the writer lock, before it stages anything: every
+/// writer of these folders holds that lock. Failing here must not keep a
+/// project closed.
+priv fn sweep_stages(root: str) needs { std.sys.Fs } {
+    for folder in [root.clone(), journal_directory(root), autosave_directory(root)] {
+        if !((try std.sys.Fs.lstat(folder)) is .Ok(st) && st.kind == .Dir) { continue }
+        let .Ok(entries) = (try std.sys.Fs.list(folder)) else { continue }
+        for entry in entries {
+            if !is_stage_name(entry.name) { continue }
+            let path = join_path(folder, entry.name)
+            if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind == .File { let _ = try std.sys.Fs.remove(path) }
+        }
+    }
+}
+
+/// What recovery read may still be only in memory: a killed writer never
+/// synced its last write. Answering a retry from it would promise more than
+/// the disk holds.
+priv fn settle_bundle(root: str) needs { std.sys.Fs } fails { PersistenceError } {
+    let journal = journal_directory(root)
+    for path in [journal_path(root), manifest_path(root)] {
+        if !path_exists(path)? { continue }
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail fs_io_error(path, e) }
+        let synced = try std.sys.Fs.sync(fd, .Stable)
+        std.sys.Fs.close_quiet(move fd)
+        if synced is .Err(e) { fail fs_io_detail(path, e) }
+    }
+    if path_exists(journal)? { sync_folder(journal)? }
+    sync_folder(root)?
+}

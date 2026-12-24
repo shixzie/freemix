@@ -1,0 +1,228 @@
+namespace freemix.engine
+
+// What waits in the queue of each overlay channel (SW-005). The entries are
+// part of the project: they are saved, and editing them can be undone. Taking
+// the first one to air is played live, and also removes it from the project.
+//
+// The switcher holds the inputs in order. The rest of each entry is kept
+// beside it, in `ShowState.overlay_queues`, and both change together.
+
+@derive(Copy, Eq, Show)
+pub struct OverlayQueueEntry {
+    pub input: freemix.types.InputId
+    /// Tells it from another entry with the same input. Never saved.
+    pub serial: u64 = 0
+    /// Of the input as it was queued. `None` once its source was replaced,
+    /// also after a restart. Closing and reopening keeps the source.
+    pub generation: Option<u64> = .None
+}
+
+/// One step of undo or redo. An entry that has been taken since stays away,
+/// and one that came since stays, so a step never has to refuse.
+@derive(Eq, Show)
+pub struct OverlayQueueStep {
+    pub channel: u8
+    pub from: Vec<OverlayQueueEntry>
+    pub to: Vec<OverlayQueueEntry>
+}
+
+priv fn no_overlay_queues() -> Vec<Vec<OverlayQueueEntry>> {
+    let out: Vec<Vec<OverlayQueueEntry>> = []
+    for _ in 0..freemix.switcher.OVERLAY_CHANNEL_COUNT { out.push([]) }
+    move out
+}
+
+/// The entries of a channel in order. The switcher decides which inputs wait.
+pub fn overlay_queue(show: ShowState, channel: u8) -> Vec<OverlayQueueEntry> {
+    let out: Vec<OverlayQueueEntry> = []
+    let .Some(ch) = show.switcher.overlay_channel(channel) else { return out }
+    let known: Vec<OverlayQueueEntry> = show.overlay_queues.get_cloned((channel - 1).to_u64()) ?? []
+    let at = 0u64
+    for input in ch.queue {
+        let next = at
+        while next < known.len() && known[next].input != input { next += 1 }
+        if next < known.len() {
+            out.push(known[next])
+            at = next + 1
+        } else { out.push(OverlayQueueEntry { input, generation: overlay_queue_generation(show, input) }) }
+    }
+    move out
+}
+
+priv fn overlay_queue_generation(show: ShowState, input: freemix.types.InputId) -> Option<u64> {
+    .Some(show.input_by_id(input)?.generation)
+}
+
+/// Whether the source of the entry's input was replaced after it was queued.
+/// Such an entry stays where it is, but must be queued again to be taken.
+pub fn overlay_queue_replaced(show: ShowState, entry: OverlayQueueEntry) -> bool {
+    entry.generation.is_none() || entry.generation != overlay_queue_generation(show, entry.input)
+}
+
+/// For whatever takes the first entry to air.
+priv fn check_overlay_queue_front(show: ShowState, channel: u8) -> Result<(), freemix.command.Rejection> {
+    let queue = overlay_queue(show, channel)
+    if queue.len() > 0 && overlay_queue_replaced(show, queue[0]) {
+        return .Err(reject_conflict("queue", "queued_input_replaced",
+            "the source of this input was replaced after it was queued; queue it again or remove it"))
+    }
+    .Ok(())
+}
+
+priv fn set_overlay_queue(mut show: ShowState, channel: u8, queue: Vec<OverlayQueueEntry>) {
+    let index = (channel - 1).to_u64()
+    if index >= show.switcher.overlays.len() { return }
+    if show.overlay_queues.len() != show.switcher.overlays.len() { show.overlay_queues = no_overlay_queues() }
+    show.switcher.overlays[index].queue = queue.map { entry => entry.input }
+    show.overlay_queues[index] = queue.clone()
+}
+
+/// After every switcher step: a new entry gets its tags, a taken one leaves.
+priv fn follow_overlay_queue(mut show: ShowState, before: [Vec<OverlayQueueEntry>], event: freemix.switcher.SwitcherEvent) {
+    let added: Option<freemix.types.InputId> = .None
+    let channel = match event {
+        .OverlayQueued { channel, source, .. } => {
+            added = .Some(source)
+            channel
+        },
+        .OverlayQueueAdvanced { channel, .. } => channel,
+        _ => return,
+    }
+    let queue = before[(channel - 1).to_u64()].clone()
+    if added is .Some(input) {
+        show.next_overlay_entry += 1
+        queue.push(OverlayQueueEntry { input, serial: show.next_overlay_entry, generation: overlay_queue_generation(show, input) })
+    } else { queue.drop_front(1) }
+    set_overlay_queue(mut show, channel, queue)
+}
+
+/// Whether the edit changes what waits, and nothing on air.
+pub fn OverlayDeskEdit.edits_queue(edit: OverlayDeskEdit) -> bool {
+    edit.change is .Enqueue { .. } | .Dequeue { .. } | .Move { .. } | .ClearQueue
+}
+
+/// Undo or redo. Returns whether the queue changed.
+priv fn replay_overlay_queue(mut show: ShowState, step: OverlayQueueStep) -> bool {
+    let now = overlay_queue(show, step.channel)
+    let next: Vec<OverlayQueueEntry> = []
+    for entry in step.to {
+        let before = step.from.any { e => e.serial == entry.serial }
+        // One that waits now knows best which source it was queued with.
+        if now.find({ e => e.serial == entry.serial }) is .Some(here) { next.push(here) }
+        else if !before && show.has_input(entry.input) { next.push(entry) }
+    }
+    for entry in now {
+        if !(step.from.any { e => e.serial == entry.serial }) && !(next.any { e => e.serial == entry.serial }) { next.push(entry) }
+    }
+    next.truncate(freemix.switcher.MAX_OVERLAY_QUEUE_DEPTH)
+    if next == now { return false }
+    set_overlay_queue(mut show, step.channel, next)
+    true
+}
+
+/// Records an accepted queue edit, with the entries themselves so that redo
+/// brings back the same ones.
+priv fn record_overlay_queue(mut show: ShowState, channel: u8, before: Vec<OverlayQueueEntry>) {
+    let after = overlay_queue(show, channel)
+    if after == before { return }
+    let forward = OverlayQueueStep { channel, from: before.clone(), to: after.clone() }
+    let _ = record_edit(mut show, .OverlayQueue { step: move forward },
+        .Some(.OverlayQueue { step: OverlayQueueStep { channel, from: move after, to: before.clone() } }))
+}
+
+/// The queues without a removed input. Returns the channels that changed.
+priv fn drop_queued_input(mut show: ShowState, input: freemix.types.InputId) -> Vec<u8> {
+    let changed: Vec<u8> = []
+    for i in 0..show.switcher.overlays.len() {
+        let channel = (i + 1).to_u8()
+        let queue = overlay_queue(show, channel)
+        let kept = queue.filter { entry => entry.input != input }
+        if kept.len() == queue.len() { continue }
+        set_overlay_queue(mut show, channel, kept)
+        changed.push(channel)
+    }
+    move changed
+}
+
+/// After a new generation that kept the source: its entries stay good, also
+/// those that undo or redo would bring back.
+priv fn keep_queued_input(mut show: ShowState, input: freemix.types.InputId, before: u64) {
+    let now = overlay_queue_generation(show, input)
+    for entry in mut show.history.undo {
+        keep_queue_step(mut entry.forward, input, before, now)
+        keep_queue_step(mut entry.inverse, input, before, now)
+    }
+    for entry in mut show.history.redo {
+        keep_queue_step(mut entry.forward, input, before, now)
+        keep_queue_step(mut entry.inverse, input, before, now)
+    }
+    for queue in mut show.overlay_queues {
+        for entry in mut queue { if entry.input == input && entry.generation == .Some(before) { entry.generation = now } }
+    }
+}
+
+priv fn keep_queue_step(mut command: EngineCommand, input: freemix.types.InputId, before: u64, now: Option<u64>) {
+    let .OverlayQueue { step } = command else { return }
+    let next = step.clone()
+    for entry in mut next.from { if entry.input == input && entry.generation == .Some(before) { entry.generation = now } }
+    for entry in mut next.to { if entry.input == input && entry.generation == .Some(before) { entry.generation = now } }
+    command = .OverlayQueue { step: move next }
+}
+
+/// After every input got the generation of a loaded show.
+priv fn renew_overlay_queues(mut show: ShowState) {
+    for queue in mut show.overlay_queues {
+        for entry in mut queue { if entry.generation.is_some() { entry.generation = .Some(show.input_generation) } }
+    }
+}
+
+/// The saved queues of a project. An entry without its input is dropped: the
+/// file was edited by hand, and refusing it would close the whole show.
+priv fn load_overlay_queues(mut show: ShowState, rows: [freemix.model.OverlayChannelSettings]) {
+    show.overlay_queues = no_overlay_queues()
+    for row in rows {
+        let number: u64 = row.channel
+        let queue: Vec<OverlayQueueEntry> = []
+        for saved in row.queue {
+            if !show.has_input(saved.input) { continue }
+            show.next_overlay_entry += 1
+            queue.push(OverlayQueueEntry {
+                input: saved.input, serial: show.next_overlay_entry,
+                generation: if saved.replaced == .Some(true) { .None } else { overlay_queue_generation(show, saved.input) },
+            })
+        }
+        set_overlay_queue(mut show, number.to_u8(), queue)
+    }
+}
+
+priv fn saved_overlay_queue(show: ShowState, channel: u8) -> Vec<freemix.model.SavedOverlayQueueEntry> {
+    let out: Vec<freemix.model.SavedOverlayQueueEntry> = []
+    for entry in overlay_queue(show, channel) {
+        if !show.has_input(entry.input) { continue }
+        out.push(freemix.model.SavedOverlayQueueEntry { input: entry.input, replaced: if overlay_queue_replaced(show, entry) { .Some(true) } else { .None } })
+    }
+    move out
+}
+
+/// History without a removed input's entries. A step that is then empty goes.
+priv fn without_queued(entries: [HistoryEntry], input: freemix.types.InputId) -> Vec<HistoryEntry> {
+    let out: Vec<HistoryEntry> = []
+    for entry in entries {
+        if entry.forward is .OverlayQueue { step: after } && entry.inverse is .OverlayQueue { step: before } {
+            let forward = queue_step_without(after, input)
+            if forward.from == forward.to { continue }
+            out.push(HistoryEntry {
+                forward: .OverlayQueue { step: move forward }, inverse: .OverlayQueue { step: queue_step_without(before, input) }, ..entry.clone()
+            })
+            continue
+        }
+        out.push(entry.clone())
+    }
+    move out
+}
+
+priv fn queue_step_without(step: OverlayQueueStep, input: freemix.types.InputId) -> OverlayQueueStep {
+    OverlayQueueStep {
+        channel: step.channel, from: step.from.filter { e => e.input != input }, to: step.to.filter { e => e.input != input },
+    }
+}

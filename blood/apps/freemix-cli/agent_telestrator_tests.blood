@@ -1,0 +1,78 @@
+namespace freemix_cli_main
+
+// The `telestrator.` agent methods: what they declare, what they send, and
+// what they read back. No daemon; the authority's side is tested with it.
+
+priv fn atl_args(more: str) -> std.json.Value { aut_args("{'project':'1','log':'log-1','revision':'5','retryKey':'k1','input':'4','run':'77'${more}}") }
+
+priv fn atl_order(path: str, more: str = "") -> Option<freemix.protocol.DrawOrder> {
+    let plan = agent_draw_plan(path, atl_args(more), "r1") catch { _ => return .None }
+    let .Page(.Draw(req)) = plan else { return .None }
+    if (try req.validate()).is_err() || req.run != 77 || req.input.value != 4 { return .None }
+    .Some(req.order.clone())
+}
+
+test "telestrator live: agent methods declare who may use them and what they take" {
+    let specs = agent_catalogue().filter { s => s.path.starts_with("telestrator.") }
+    assert specs.len() == 15
+    for s in specs {
+        let expected = match s.path {
+            "telestrator.list" => (freemix.protocol.Role.Viewer, "inspect"),
+            "telestrator.clearAll" | "telestrator.show" | "telestrator.hide" => (freemix.protocol.Role.Operator, "media"),
+            "telestrator.onAir" => (freemix.protocol.Role.Operator, "switch"),
+            "telestrator.setRoute" | "telestrator.setButton" | "telestrator.removeButton" | "telestrator.setPointer" => (freemix.protocol.Role.Graphics, "edit"),
+            _ => (freemix.protocol.Role.Graphics, "media"),
+        }
+        assert s.role == expected.0 && s.grant == expected.1 && s.write == (s.path != "telestrator.list") && agent_family(s.path) == .Draw
+        assert !agent_bool(agent_schema(agent_parameters(s)), "additionalProperties")?
+    }
+}
+
+test "telestrator live: agent orders draw, write, point and take back" {
+    assert atl_order("telestrator.draw", ",'tool':'arrow','color':255,'width':12,'points':[0,1,65535,3]") ==
+        .Some(.Mark { tool: .Arrow, color: 255, width: 12, brief: false, points: [0, 1, 65535, 3], pressure: [] })
+    assert atl_order("telestrator.draw", ",'tool':'pen','color':1,'width':8,'brief':true,'points':[5,5]") ==
+        .Some(.Mark { tool: .Pen, color: 1, width: 8, brief: true, points: [5, 5], pressure: [] })
+    assert atl_order("telestrator.text", ",'x':9,'y':8,'color':7,'size':60,'text':'Goal'") == .Some(.Text { text: "Goal", x: 9, y: 8, size: 60, color: 7 })
+    assert atl_order("telestrator.point", ",'x':9,'y':8,'color':7") == .Some(.Point { x: 9, y: 8, color: 7 })
+    for (path, want) in [("undo", freemix.protocol.DrawOrder.Undo), ("redo", .Redo), ("clear", .Clear), ("clearAll", .ClearAll), ("show", .Show), ("hide", .Hide)] {
+        assert atl_order("telestrator.${path}") == .Some(want.clone())
+    }
+    // Half a place, one place for a line, and places off the picture.
+    for points in ["[1,2,3]", "[1,2]", "[1,2,3,70000]", "[1,2,3,-1]", "[1,2,3,'4']", "[]"] {
+        assert atl_order("telestrator.draw", ",'tool':'line','color':1,'width':8,'points':${points}").is_none()
+    }
+    // The request ID comes back in results, so it must not depend on the words.
+    let ids: Vec<str> = []
+    for word in ["one", "two"] {
+        let .Page(.Draw(req)) = agent_draw_plan("telestrator.text", atl_args(",'x':9,'y':8,'color':7,'size':60,'text':'${word}'"), "r1")? else { assert false; return }
+        ids.push(req.request_id.clone())
+    }
+    assert ids[0] == ids[1]
+}
+
+test "telestrator live: agents route the drawing and set its buttons through project commands" {
+    let on = agent_draw_plan("telestrator.onAir", atl_args(",'channel':2,'on':true"), "r1")?
+    assert on is .Change(.SetOverlay { channel, source: .Some(source), active: true, .. }) && channel.number == 2 && source.value == 4
+    let route = agent_draw_plan("telestrator.setRoute", atl_args(",'channel':2,'output':'91','included':false"), "r1")?
+    assert route is .Change(.OverlayDesk { operation }) && operation.channel.number == 2 &&
+        operation.operation == .Output { output: freemix.protocol.WireOutputId { value: 91 }, included: false }
+    let button = agent_draw_plan("telestrator.setButton", atl_args(",'slot':3,'action':'shortcut','shortcut':'12'"), "r1")?
+    assert button is .Change(.DrawDesk { operation }) && operation.operation == .SetButton { slot: 3, label: "", action: .Shortcut { shortcut: 12 } }
+    let time = agent_draw_plan("telestrator.setPointer", atl_args(",'milliseconds':900"), "r1")?
+    assert time is .Change(.DrawDesk { operation }) && operation.operation == .SetLaser { laser_ms: 900 }
+    for bad in [",'slot':3,'action':'shortcut'", ",'slot':3,'action':'clear','shortcut':'12'"] {
+        assert (try agent_draw_plan("telestrator.setButton", atl_args(bad), "r1")).is_err()
+    }
+}
+
+test "telestrator live: an agent reads the boards of its own request and daemon only" {
+    let row = freemix.protocol.DrawBoardRow { input: freemix.protocol.WireInputId { value: 4 }, state: .Live, shown: true, width: 1920, height: 1080, laser_ms: 900,
+        buttons: [freemix.protocol.DrawButtonRow { slot: 3, label: "Cut to 2", action: .Shortcut { shortcut: 12 }, ready: true }],
+        people: [freemix.protocol.DrawPerson { principal: 8, drawing: true, marks: 5 }] }
+    let msg: freemix.protocol.ServerMessage = .DrawBoards(freemix.protocol.DrawBoardsMessage { request_id: "r1", server: aut_server(), revision: 5, run: 77, boards: [row] })
+    let .Some(reply) = agent_draw_reply("r1", aut_server(), msg)? else { assert false; return }
+    let text = reply.data.encode()
+    assert reply.revision == 5 && text.contains("\"run\":\"77\"") && text.contains("\"shortcut\":\"12\"") && text.contains("\"principal\":\"8\"")
+    assert agent_draw_reply("r2", aut_server(), msg)?.is_none() && (try agent_draw_reply("r1", aut_server(2), msg)).is_err()
+}

@@ -12,6 +12,8 @@ priv const PL_DOWN: i64 = 109
 priv const PL_REMOVE: i64 = 110
 priv const PL_LOOP: i64 = 111
 priv const PL_RELOAD: i64 = 112
+priv const PL_TIME_SAVE: i64 = 113
+priv const PL_TIME_REMOVE: i64 = 114
 
 priv fn sheet_index(p: freemix.protocol.PlaylistStatus, id: u64) -> Option<u64> {
     for i in 0..p.entries.len() { if p.entries[i].id == id { return .Some(i) } }

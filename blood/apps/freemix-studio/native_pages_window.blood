@@ -112,6 +112,7 @@ priv fn native_menus() -> Vec<(str, Vec<MenuRow>)> {
         ("Clocks", clock_page_menu(.En)), ("Mic Mix", mic_board_menu()), ("Scoreboard", score_page_menu()),
         ("Settings", settings_desk_menu())].to_vec()
     for group in guide_author_menus() { out.push(group.clone()) }
+    out.push(("Browser Pages", browser_desk_menu()))
     out
 }
 

@@ -1,0 +1,321 @@
+namespace freemix.color
+
+priv fn gd_near(a: f64, b: f64, reach: f64) -> bool { (a - b).abs() <= reach }
+
+priv fn gd_curve(points: [(u16, u16)]) -> GradeCurve {
+    let out: Vec<CurvePoint> = []
+    for (x, y) in points { out.push(CurvePoint { x, y }) }
+    GradeCurve.new(out) ?? GradeCurve.identity()
+}
+
+/// Every eighth code of each channel against every other, opaque and not.
+priv fn gd_picture() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for r in 0..33 { for g in 0..33 { for b in 0..33 {
+        for v in [r, g, b] { out.push(std.num.min(v * 8, 255).to_u8()) }
+        out.push((r * 7 % 256).to_u8())
+    } } }
+    move out
+}
+
+priv fn gd_hash(bytes: [u8]) -> u64 {
+    let h: u64 = 14_695_981_039_346_656_037
+    for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(1_099_511_628_211) }
+    h
+}
+
+/// `n` entries a side, each from `value`.
+priv fn gd_cube(n: u64, value: |f32, f32, f32| -> color.Rgb) -> CubeLut fails { CubeError } {
+    let entries: Vec<color.Rgb> = []
+    let top = (n - 1).to_f32()
+    for b in 0..n { for g in 0..n { for r in 0..n { entries.push(value(r.to_f32() / top, g.to_f32() / top, b.to_f32() / top)) } } }
+    new_3d(n, move entries, color.Rgb.new(0.0, 0.0, 0.0), color.Rgb.new(1.0, 1.0, 1.0))?
+}
+
+priv fn gd_basic() -> Grade {
+    let g = Grade.identity()
+    g.exposure_millistops = 350
+    g.white_balance = WhiteBalance.new(-220, 90)
+    g.contrast = Contrast.new(180, 5_000)
+    g
+}
+
+test "grade depth: the CDL is the published formula" {
+    // Worked by hand: 0.5 * 1.2 - 0.1 = 0.5, squared is 0.25; 0.25 * 0.8 + 0.05
+    // = 0.25, whose root is 0.5; 0.9 * 1.5 + 0.2 = 1.55 is held at 1.
+    let c = Cdl { slope: [1.2, 0.8, 1.5], offset: [-0.1, 0.05, 0.2], power: [2.0, 0.5, 1.3], saturation: 1.0 }
+    let sop = c.apply([0.5, 0.25, 0.9], true)
+    assert gd_near(sop[0], 0.25, 1.0e-12) && gd_near(sop[1], 0.5, 1.0e-12) && sop[2] == 1.0
+    // Luma of those is 0.2126 * 0.25 + 0.7152 * 0.5 + 0.0722 = 0.48295.
+    c.saturation = 0.5
+    let out = c.apply([0.5, 0.25, 0.9], true)
+    assert gd_near(out[0], 0.366475, 1.0e-12) && gd_near(out[1], 0.491475, 1.0e-12) && gd_near(out[2], 0.741475, 1.0e-12)
+    // Black under a negative offset is held at 0, and too much saturation at both ends.
+    assert Cdl { offset: [-0.5; 3], power: [0.5; 3], ..Cdl.neutral() }.apply([0.2, 0.5, 0.75], true) == [0.0, 0.0, 0.5]
+    let wide = Cdl { saturation: 4.0, ..Cdl.neutral() }.apply([1.0, 0.0, 0.0], true)
+    assert wide == [1.0, 0.0, 0.0]
+    // In light above white nothing is held, and below black the power waits.
+    let open = Cdl { slope: [2.0; 3], offset: [0.0, 0.0, -1.0], power: [2.0; 3], saturation: 1.0 }.apply([1.0, 0.25, 0.25], false)
+    assert open == [4.0, 0.25, -0.5]
+}
+
+test "grade depth: wheels are one CDL" {
+    let w = GradeWheels.neutral()
+    assert w.cdl() == Cdl.neutral()
+    // A file's own numbers come back exactly.
+    w.gain = GradeWheel { master: DEPTH_UNIT, red: 1_234_567, green: 900_000, blue: 1_000_001 }
+    w.offset = GradeWheel { master: 0, red: -12_345, green: 7, blue: 0 }
+    w.power = GradeWheel { master: DEPTH_UNIT, red: 1_100_000, green: 950_001, blue: DEPTH_UNIT }
+    assert w.cdl() == Cdl { slope: [1.234567, 0.9, 1.000001], offset: [-0.012345, 0.000007, 0.0], power: [1.1, 0.950001, 1.0], saturation: 1.0 }
+    // Lift moves black and leaves white; gain does the reverse.
+    let lift = GradeWheels { lift: GradeWheel { master: 100_000, red: 50_000, green: 0, blue: -100_000 }, ..GradeWheels.neutral() }.cdl()
+    assert gd_near(lift.sop(0, 0.0, true), 0.15, 1.0e-12) && gd_near(lift.sop(1, 0.0, true), 0.1, 1.0e-12) && lift.sop(2, 0.0, true) == 0.0
+    for i in 0..3 { assert gd_near(lift.sop(i, 1.0, true), 1.0, 1.0e-12) }
+    let gain = GradeWheels { gain: GradeWheel { master: 500_000, red: 1_500_000, green: DEPTH_UNIT, blue: 0 }, ..GradeWheels.neutral() }.cdl()
+    assert gain.slope == [0.75, 0.5, 0.0] && gain.offset == [0.0; 3]
+
+    let bad: [(GradeWheels, GradeDepthError); 6] = [
+        (GradeWheels { lift: GradeWheel.of(MAX_DEPTH_LIFT + 1), ..GradeWheels.neutral() }, .Lift),
+        (GradeWheels { lift: GradeWheel { master: 900_000, red: 0, green: 200_000, blue: 0 }, ..GradeWheels.neutral() }, .Lift),
+        (GradeWheels { power: GradeWheel.of(0), ..GradeWheels.neutral() }, .Power),
+        (GradeWheels { gain: GradeWheel.of(-1), ..GradeWheels.neutral() }, .Gain),
+        (GradeWheels { offset: GradeWheel.of(-MAX_DEPTH_OFFSET - 1), ..GradeWheels.neutral() }, .Offset),
+        (GradeWheels { saturation: MAX_DEPTH_SATURATION + 1, ..GradeWheels.neutral() }, .Saturation)]
+    for (wheels, why) in bad { assert (try wheels.validate()) is .Err(found) && found == why }
+    w.validate()?
+}
+
+priv fn gd_green(deep: DeepGrade, x: f32) -> f32 { deep.evaluate(LutTable.empty(), color.Rgb.new(x, x, x), true).g }
+
+/// 0 to 7, red counting 1, green 2 and blue 4, but the far corner is 10.
+priv fn gd_corner(r: f32, g: f32, b: f32) -> color.Rgb {
+    let v: f32 = if r + g + b == 3.0 { 10.0 } else { r + 2.0 * g + 4.0 * b }
+    color.Rgb.new(v, -v, v * 0.5)
+}
+
+priv fn gd_read(table: LutTable, r: f32, g: f32, b: f32) -> simd<f32, 4> { table.sample(std.simd.f32x4.from_array([r, g, b, 0.0])) }
+
+test "grade depth: curves pass their points, never overshoot and have one spelling" {
+    let steep = gd_curve([(0, 500), (2_500, 600), (5_000, 9_000), (7_500, 9_100), (10_000, 9_800)])
+    let grade = Grade.identity()
+    grade.depth = .Some(GradeDepth { curves: .Some(GradeCurveSet { master: .Some(steep) }) })
+    let deep = DeepGrade.new(grade)?
+    // The ends exactly, the points between as near as the table is fine.
+    assert gd_green(deep, 0.0) == 0.05 && gd_green(deep, 1.0) == 0.98
+    let between: [(f32, f32); 3] = [(0.25, 0.06), (0.5, 0.9), (0.75, 0.91)]
+    for (x, y) in between { assert (gd_green(deep, x) - y).abs() < 1.0e-5 }
+    let last: f32 = 0.0
+    for n in 0..=2_000 {
+        let y = gd_green(deep, n.to_f32() / 2_000.0)
+        assert y >= last && y <= 0.98
+        if n >= 500 && n <= 1_000 { assert y >= 0.05999 && y <= 0.90001 }
+        last = y
+    }
+    // Points on the diagonal change nothing at all.
+    let line = gd_curve([(0, 0), (3_333, 3_333), (10_000, 10_000)])
+    assert line.is_identity() && GradeDepth { curves: .Some(GradeCurveSet { red: .Some(line) }) }.tidy().is_none()
+    // Master first, then the channel: 0.5 goes to 0.25 and red takes that to 0.75.
+    grade.depth = .Some(GradeDepth { curves: .Some(GradeCurveSet { master: .Some(gd_curve([(0, 0), (5_000, 2_500), (10_000, 10_000)])),
+        red: .Some(gd_curve([(0, 0), (2_500, 7_500), (10_000, 10_000)])) }) })
+    let both = DeepGrade.new(grade)?.evaluate(LutTable.empty(), color.Rgb.new(0.5, 0.5, 0.5), true)
+    assert (both.r - 0.75).abs() < 1.0e-5 && (both.g - 0.25).abs() < 1.0e-5 && both.g == both.b
+
+    assert steep.text() == "0,500 2500,600 5000,9000 7500,9100 10000,9800" && grade_curve(steep.text()) == .Some(steep)
+    assert std.json.decode<GradeCurve>(std.json.encode(steep))? == steep
+    let refused: [str; 12] = ["", "0,0", "0,0 0,5 10000,1", "0,0 10000,10001", "1,0 10000,0", "0,0 9999,0", "0,0 5000 10000,0",
+        "0,0  10000,0", "0,00 10000,0", "0,-1 10000,0", "0,0,0 10000,0", "0,0 65536,0"]
+    for text in refused { assert grade_curve(text).is_none() }
+    let many = "0,0"
+    for n in 1..16 { many.push(" ${n * 100},5") }
+    assert grade_curve("${many} 10000,0").is_none()
+}
+
+test "grade depth: a cube is read tetrahedron by tetrahedron" {
+    // One cell whose corners are 0 to 7, red counting 1, green 2 and blue 4,
+    // but the far corner is 10. By hand, for fractions 0.75, 0.5 and 0.25:
+    // 0 * 0.25 + 1 * 0.25 + 3 * 0.25 + 10 * 0.25 = 3.5.
+    let lut = gd_cube(2, |r, g, b| gd_corner(r, g, b))?
+    let table = LutTable.new(lut)
+    let inner = gd_read(table, 0.75, 0.5, 0.25)
+    assert inner.lane(0) == 3.5 && inner.lane(1) == -3.5 && inner.lane(2) == 1.75
+    // The other five ways through the cell, also by hand.
+    assert gd_read(table, 0.75, 0.25, 0.5).lane(0) == 0.25 + 5.0 * 0.25 + 10.0 * 0.25
+    assert gd_read(table, 0.5, 0.75, 0.25).lane(0) == 2.0 * 0.25 + 3.0 * 0.25 + 10.0 * 0.25
+    assert gd_read(table, 0.25, 0.75, 0.5).lane(0) == 2.0 * 0.25 + 6.0 * 0.25 + 10.0 * 0.25
+    assert gd_read(table, 0.5, 0.25, 0.75).lane(0) == 4.0 * 0.25 + 5.0 * 0.25 + 10.0 * 0.25
+    assert gd_read(table, 0.25, 0.5, 0.75).lane(0) == 4.0 * 0.25 + 6.0 * 0.25 + 10.0 * 0.25
+    for r in 0..2 { for g in 0..2 { for b in 0..2 {
+        let want = gd_corner(r.to_f32(), g.to_f32(), b.to_f32())
+        assert gd_read(table, r.to_f32(), g.to_f32(), b.to_f32()).lane(0) == want.r
+    } } }
+    // Outside the domain, and for what is no number, the edge holds.
+    assert gd_read(table, -3.0, 0.0, 0.0).lane(0) == 0.0 && gd_read(table, 9.0, 9.0, 9.0).lane(0) == 10.0 && gd_read(table, 0.0 / 0.0, 0.0, 0.0).lane(0) == 0.0
+
+    // An identity LUT keeps every code, and greys stay neutral to the bit.
+    for n in [2u64, 17, 33] {
+        let same = LutTable.new(gd_cube(n, |r, g, b| color.Rgb.new(r, g, b))?)
+        for code in 0..256 {
+            let v = code.to_f32() / 255.0
+            let grey = same.sample(std.simd.f32x4.splat(v))
+            assert grey.lane(0) == grey.lane(1) && grey.lane(1) == grey.lane(2) && quantize_channel(grey.lane(0)) == code.to_u8()
+        }
+        let grade = Grade.identity()
+        grade.depth = .Some(GradeDepth { lut: .Some(GradeLutUse { lut: 1, mix: 1_000 }) })
+        let pixels = gd_picture()
+        DeepGrade.new(grade)?.apply_rgba8(same, mut pixels)
+        assert pixels == gd_picture()
+    }
+    // The scalar sampler that files were checked with agrees.
+    let bent = gd_cube(9, |r, g, b| color.Rgb.new(r * r, g * b, 1.0 - b * r))?
+    let fast = LutTable.new(bent)
+    for i in 0..500 {
+        let p = color.Rgb.new((i * 37 % 101).to_f32() / 100.0, (i * 53 % 97).to_f32() / 96.0, (i * 71 % 89).to_f32() / 88.0)
+        let a = bent.sample(p, .Tetrahedral)
+        let b = fast.sample(std.simd.f32x4.from_array([p.r, p.g, p.b, 0.0]))
+        assert (a.r - b.lane(0)).abs() < 1.0e-6 && (a.g - b.lane(1)).abs() < 1.0e-6 && (a.b - b.lane(2)).abs() < 1.0e-6
+    }
+}
+
+test "grade depth: a line LUT and its domain" {
+    let lut = parse_cube("LUT_1D_SIZE 3\nDOMAIN_MIN -1 0 0\nDOMAIN_MAX 1 2 1\n0 0 1\n0.5 1 0.5\n1 4 0\n")?
+    let out = LutTable.new(lut).sample(std.simd.f32x4.from_array([0.0, 1.5, 0.25, 0.0]))
+    assert out.lane(0) == 0.5 && out.lane(1) == 2.5 && out.lane(2) == 0.75
+}
+
+test "grade depth: the steps run in the documented order" {
+    // Each step alone is told apart from the others by what it does to 0.5.
+    let grade = Grade.identity()
+    grade.saturation_permille = 0
+    let w = GradeWheels { gain: GradeWheel { master: DEPTH_UNIT, red: 500_000, green: DEPTH_UNIT, blue: DEPTH_UNIT }, ..GradeWheels.neutral() }
+    grade.depth = .Some(GradeDepth { wheels: .Some(w),
+        curves: .Some(GradeCurveSet { red: .Some(gd_curve([(0, 10_000), (10_000, 0)])) }),
+        lut: .Some(GradeLutUse { lut: 1, mix: 500 }) })
+    let deep = DeepGrade.new(grade)?
+    // Black and white first, or red would not equal green before the wheels:
+    // luma of (1, 0, 0) is 0.2126. Gain halves red to 0.1063, the curve turns
+    // it over to 0.8937, and the LUT, which squares, is mixed in by half.
+    let square = LutTable.new(gd_cube(65, |r, g, b| color.Rgb.new(r * r, g * g, b * b))?)
+    let out = deep.evaluate(square, color.Rgb.new(1.0, 0.0, 0.0), true)
+    assert (out.r - (0.8937 + 0.8937 * 0.8937) / 2.0).abs() < 2.0e-4 && (out.g - (0.2126 + 0.2126 * 0.2126) / 2.0).abs() < 2.0e-4
+    // Without the LUT's file that step alone is left out.
+    assert (deep.evaluate(LutTable.empty(), color.Rgb.new(1.0, 0.0, 0.0), true).r - 0.8937).abs() < 1.0e-5
+}
+
+test "grade depth: 8-bit tables equal the computed steps" {
+    let cube = LutTable.new(gd_cube(17, |r, g, b| color.Rgb.new(r * 0.9 + 0.05, g * g, (b + r) * 0.5))?)
+    let w = GradeWheels { lift: GradeWheel { master: 20_000, red: 0, green: -10_000, blue: 5_000 }, power: GradeWheel { master: 700_000, red: DEPTH_UNIT, green: 1_300_000, blue: 400_000 },
+        gain: GradeWheel { master: 1_100_000, red: DEPTH_UNIT, green: 900_000, blue: DEPTH_UNIT }, offset: GradeWheel.of(-3_000), saturation: DEPTH_UNIT }
+    let bend = GradeCurveSet { master: .Some(gd_curve([(0, 0), (4_000, 3_000), (10_000, 10_000)])), blue: .Some(gd_curve([(0, 800), (10_000, 9_000)])) }
+    let mixes: [(u16, i32); 4] = [(1_000, 1_000_000), (1_000, 1_400_000), (600, 1_000_000), (1_500, 300_000)]
+    for saturations in mixes {
+        for lut in [0u32, 650] {
+            let grade = gd_basic()
+            grade.saturation_permille = saturations.0
+            grade.depth = .Some(GradeDepth { wheels: .Some(GradeWheels { saturation: saturations.1, ..w }), curves: .Some(bend),
+                lut: if lut == 0 { .None } else { .Some(GradeLutUse { lut: 1, mix: lut }) } })
+            let deep = DeepGrade.new(grade)?
+            let pixels = gd_picture()
+            let raw = gd_picture()
+            deep.apply_rgba8(cube, mut pixels)
+            let cdl = GradeWheels { saturation: saturations.1, ..w }.cdl()
+            for p in 0..pixels.len() / 4 {
+                let i = p * 4
+                assert pixels[i + 3] == raw[i + 3]
+                // Step by step, straight from the definitions.
+                let v = color.Rgb.new(normalize_code(raw[i]), normalize_code(raw[i + 1]), normalize_code(raw[i + 2]))
+                v = contrast_stage(white_balance_exposure(v, grade.white_balance, grade.exposure_millistops), grade.contrast)
+                v = saturation_stage(v, grade.saturation_permille)
+                let c = cdl.apply([v.r.to_f64(), v.g.to_f64(), v.b.to_f64()], true)
+                let own = [deep_spline(bend.red), deep_spline(bend.green), deep_spline(bend.blue)]
+                let q: [f32; 4] = [0.0; 4]
+                for n in 0..3 { q[n] = deep_curve_exact(deep_spline(bend.master), own[n], c[n].to_f32()) }
+                let from = std.simd.f32x4.from_array(q)
+                let end = from + (cube.sample(from) - from) * std.simd.f32x4.splat(lut.to_f32() / 1_000.0)
+                for n in 0..3 { assert (end.lane(n).to_f64() * 255.0 - pixels[i + n].to_f64()).abs() < 0.51 }
+            }
+        }
+    }
+}
+
+test "grade depth: pictures without depth are the bytes they were" {
+    let rows: [(i16, i16, i16, i16, u16, u64); 4] = [
+        (0, 0, 0, 0, 1_000, 0), (350, -220, 90, 180, 1_000, 0), (-700, 400, 0, -250, 1_300, 0), (0, 0, 0, 100, 0, 0)]
+    let hashes: Vec<u64> = []
+    for (exposure, temperature, tint, contrast, saturation, _) in rows {
+        let grade = Grade.identity()
+        grade.exposure_millistops = exposure
+        grade.white_balance = WhiteBalance.new(temperature, tint)
+        grade.contrast = Contrast.new(contrast, 5_000)
+        grade.saturation_permille = saturation
+        let old = gd_picture()
+        CompiledGrade.new(grade.clone(), .None)?.apply_rgba8_in_place(mut old)
+        let deep = gd_picture()
+        DeepGrade.new(grade)?.apply_rgba8(LutTable.empty(), mut deep)
+        assert deep == old
+        hashes.push(gd_hash(old))
+    }
+    std.test.assert_eq_str("golden", "${hashes}", "[14855839772631167100, 5035967516255883425, 7869364352972129586, 14116894026027680577]")
+}
+
+test "grade depth: light above white keeps its differences until a LUT" {
+    let grade = Grade.identity()
+    grade.depth = .Some(GradeDepth { wheels: .Some(GradeWheels { gain: GradeWheel { master: 1_500_000, red: DEPTH_UNIT, green: DEPTH_UNIT, blue: DEPTH_UNIT }, ..GradeWheels.neutral() }),
+        curves: .Some(GradeCurveSet { master: .Some(gd_curve([(0, 0), (10_000, 9_000)])) }) })
+    let deep = DeepGrade.new(grade)?
+    let bright = deep.evaluate(LutTable.empty(), color.Rgb.new(1.0, 2.0, 0.5), false)
+    assert (bright.r - 1.4).abs() < 1.0e-5 && (bright.g - 2.9).abs() < 1.0e-5 && (bright.b - 0.675).abs() < 1.0e-5
+    let held = deep.evaluate(LutTable.empty(), color.Rgb.new(1.0, 2.0, 0.5), true)
+    assert (held.r - 0.9).abs() < 1.0e-6 && held.r == held.g && (held.b - bright.b).abs() < 1.0e-5
+    // The working row of the float path runs the very same steps.
+    let signal = FloatSignal.new(float_grading_metadata(), .Straight)
+    let row: [f32; 8] = [0.2, 0.4, 0.1, 1.0, 0.3, 0.3, 0.3, 0.0]
+    let coded = row
+    signal.encode_row(mut coded[0..4])
+    let want = deep.evaluate(LutTable.empty(), color.Rgb.new(coded[0], coded[1], coded[2]), false)
+    deep.apply_working_row(LutTable.empty(), signal, mut row)
+    signal.encode_row(mut row)
+    assert (row[0] - want.r).abs() < 1.0e-5 && (row[1] - want.g).abs() < 1.0e-5 && (row[2] - want.b).abs() < 1.0e-5
+}
+
+test "grade depth: a depth has one form, and an old grade has none" {
+    let depth = GradeDepth { wheels: .Some(GradeWheels.neutral()), curves: .Some(GradeCurveSet {}), lut: .Some(GradeLutUse { lut: 4, mix: 0 }) }
+    let tidy = depth.tidy()
+    assert tidy == .Some(GradeDepth { lut: .Some(GradeLutUse { lut: 4, mix: 0 }) }) && depth.is_identity()
+    assert std.json.encode(tidy ?? GradeDepth {}) == "{\"lut\":{\"lut\":4,\"mix\":0}}" && std.json.decode<GradeDepth>("{}")? == GradeDepth {}
+    assert (try GradeDepth { lut: .Some(GradeLutUse { lut: 0, mix: 5 }) }.validate()) is .Err(.Lut)
+    assert (try GradeDepth { lut: .Some(GradeLutUse { lut: 1, mix: 1_001 }) }.validate()) is .Err(.LutMix)
+}
+
+test "grade depth: cube files are read exactly or refused at their line" {
+    let good = parse_cube("\u{FEFF}# made by hand\r\nTITLE \"Warm # look\"\r\nLUT_3D_SIZE 2\r\nDOMAIN_MIN 0 0 0\r\nDOMAIN_MAX 1 1 2\r\n\r\n0 0 0\n1 0 0 # red\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1.5e0 1 -0.25\n")?
+    assert good.title == "Warm # look" && good.size == 2 && good.domain_max.b == 2.0 && good.entry(1, 0, 0).r == 1.0
+    assert good.entry(1, 1, 1) == color.Rgb.new(1.5, 1.0, -0.25)
+    let rows: [(str, CubeError); 13] = [
+        ("", .MissingSize), ("0 0 0\n", .DataBeforeSize { line: 1 }), ("LUT_3D_SIZE 66\n", .InvalidSize { line: 1 }),
+        ("LUT_3D_SIZE 1\n", .InvalidSize { line: 1 }), ("LUT_3D_SIZE 99999999999999999999\n", .InvalidSize { line: 1 }),
+        ("LUT_1D_SIZE 2\nLUT_3D_SIZE 2\n", .ConflictingSize { line: 2 }), ("LUT_1D_SIZE 2\n0 0 0\n", .SizeMismatch { expected: 2, actual: 1 }),
+        ("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n2 2 2\n", .TooManyEntries { line: 4, expected: 2 }), ("LUT_1D_SIZE 2\n0 0\n", .MalformedRow { line: 2 }),
+        ("LUT_1D_SIZE 2\n0 0 x\n", .MalformedRow { line: 2 }), ("LUT_1D_SIZE 2\n0 0 0\nTITLE \"late\"\n", .KeywordAfterData { line: 3 }),
+        ("LUT_1D_SIZE 2\nDOMAIN_MIN 1 1 1\nDOMAIN_MAX 1 1 1\n0 0 0\n1 1 1\n", .InvalidDomain), ("LUT_1D_SIZE 2\n0 0 1e99\n1 1 1\n", .NonFiniteValue { line: 2 })]
+    for (text, why) in rows { assert (try parse_cube(text)) is .Err(found) && found == why }
+}
+
+test "grade depth: CDL files go in and out" {
+    let text = "<?xml version=\"1.0\"?>\n<ColorCorrectionCollection xmlns=\"urn:ASC:CDL:v1.2\"><!-- two > shots -->\n<ColorCorrection id=\"a &amp; b\"><SOPNode><Description>x &lt; y</Description><Slope>1.2 0.9 1.0000004</Slope><Offset>-0.01 0 0.5</Offset><Power>1 1.1 0.95</Power></SOPNode><SatNode><Saturation> 0.85 </Saturation></SatNode></ColorCorrection>\n<cdl:ColorCorrection id='c'/></ColorCorrectionCollection>"
+    let found = read_cdl_file(text)?
+    assert found.len() == 2 && found[0].id == "a & b" && found[1] == CdlCorrection { id: "c", wheels: GradeWheels.neutral() }
+    assert found[0].wheels.cdl() == Cdl { slope: [1.2, 0.9, 1.0], offset: [-0.01, 0.0, 0.5], power: [1.0, 1.1, 0.95], saturation: 0.85 }
+    // Wheels with lift and masters come back as the same CDL.
+    let w = GradeWheels { lift: GradeWheel { master: 50_000, red: 0, green: 10_000, blue: 0 }, gain: GradeWheel.of(1_200_000), ..found[0].wheels }
+    let back = read_cdl_file(write_cdl_file("<\"1\"&>", w))?
+    assert back[0].id == "<\"1\"&>"
+    for i in 0..3 { assert gd_near(back[0].wheels.cdl().slope[i], w.cdl().slope[i], 5.1e-7) && gd_near(back[0].wheels.cdl().offset[i], w.cdl().offset[i], 5.1e-7) }
+
+    let refused: [str; 12] = ["", "plain", "<!DOCTYPE a [<!ENTITY b \"c\">]><ColorCorrection/>", "<ColorCorrection>&b;</ColorCorrection>",
+        "<ColorCorrection><Slope>1 1</Slope></ColorCorrection>", "<ColorCorrection><Slope>1 1 nan</Slope></ColorCorrection>",
+        "<ColorCorrection><Slope>1 1 17</Slope></ColorCorrection>", "<ColorCorrection><Power>1 1 1</Power><Power>1 1 1</Power></ColorCorrection>",
+        "<ColorCorrection></Wrong>", "<ColorCorrection>", "<a/><ColorCorrection/>", "<Other/>"]
+    for bad in refused { assert (try read_cdl_file(bad)).is_err() }
+    let deep = std.text.repeat("<a>", 17)
+    assert (try read_cdl_file(deep)) is .Err(.TooDeep { .. })
+}

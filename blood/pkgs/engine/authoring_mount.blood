@@ -11,6 +11,7 @@ priv fn check_not_history_only(command: EngineCommand) -> Result<(), freemix.com
         .EditCues { edit } => edit.restoring,
         .EditMediaList { edit } => edit.change is .Restore { .. } | .Dissolve,
         .PutTitleDesign { put, .. } => put.back.is_some(),
+        .OverlayQueue { .. } => true,
         _ => false,
     }
     if internal { return .Err(reject_invalid("edit", "history_only", "only undo and redo may send this edit")) }

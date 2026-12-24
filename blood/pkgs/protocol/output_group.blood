@@ -1,0 +1,191 @@
+namespace freemix.protocol
+
+// One command for several outputs (OR-006). Each named output is attempted by
+// itself, and the accepted result says what became of each one.
+
+/// Five stream targets and two recorders.
+pub const MAX_OUTPUT_GROUP: u64 = 7
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireOutputRef {
+    Stream { target: WireStreamTargetId }
+    Recorder { slot: WireRecorderSlot }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OutputGroupAction { Start, Stop, Retry }
+
+pub fn OutputGroupAction.token(action: OutputGroupAction) -> str {
+    match action { .Start => "start", .Stop => "stop", .Retry => "retry" }
+}
+
+/// `outputs` has no duplicates. Nothing outside of it is touched.
+@derive(Eq, Show, std.Json)
+pub struct OutputGroupCommand {
+    pub action: OutputGroupAction
+    pub outputs: Vec<WireOutputRef>
+}
+
+pub fn OutputGroupCommand.token(command: OutputGroupCommand) -> str { "output_group_${command.action.token()}" }
+
+pub fn OutputGroupCommand.has_streams(command: OutputGroupCommand) -> bool {
+    command.outputs.any { o => o is .Stream { .. } }
+}
+
+pub fn OutputGroupCommand.has_recorders(command: OutputGroupCommand) -> bool {
+    command.outputs.any { o => o is .Recorder { .. } }
+}
+
+pub fn OutputGroupCommand.validate(command: OutputGroupCommand) fails { WireError } {
+    let count = command.outputs.len()
+    if count == 0 { fail WireError.InvalidField { field: "outputs", value: "empty" } }
+    if count > MAX_OUTPUT_GROUP { fail WireError.TooManyItems { field: "outputs", count, maximum: MAX_OUTPUT_GROUP } }
+    for i in 0..count {
+        let known = match command.outputs[i] {
+            .Stream { target } => target.value > 0,
+            .Recorder { slot } => slot.value >= 1 && slot.value <= 2,
+        }
+        if !known { fail WireError.InvalidField { field: "outputs", value: "unknown output" } }
+        for j in 0..i {
+            if command.outputs[j] == command.outputs[i] { fail WireError.InvalidField { field: "outputs", value: "duplicate" } }
+        }
+    }
+}
+
+/// What the authority did with one output. Whether its encoder then works is
+/// in `StreamStatus` and `RecorderStatus`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum OutputGroupOutcome {
+    Started
+    AlreadyRunning
+    Stopped
+    AlreadyStopped
+    Retrying
+    NotRunning
+    NotArmed
+    Unknown
+    Refused
+}
+
+pub fn OutputGroupOutcome.accepted(o: OutputGroupOutcome) -> bool {
+    o is .Started | .AlreadyRunning | .Stopped | .AlreadyStopped | .Retrying
+}
+
+pub fn OutputGroupOutcome.token(o: OutputGroupOutcome) -> str {
+    match o {
+        .Started => "started",
+        .AlreadyRunning => "already_running",
+        .Stopped => "stopped",
+        .AlreadyStopped => "already_stopped",
+        .Retrying => "retrying",
+        .NotRunning => "not_running",
+        .NotArmed => "not_armed",
+        .Unknown => "unknown_output",
+        .Refused => "refused",
+    }
+}
+
+pub fn OutputGroupOutcome.from_token(text: str) -> Option<OutputGroupOutcome> {
+    for o in [OutputGroupOutcome.Started, .AlreadyRunning, .Stopped, .AlreadyStopped, .Retrying, .NotRunning, .NotArmed,
+        .Unknown, .Refused] { if o.token() == text { return .Some(o) } }
+    .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct OutputGroupResult {
+    pub output: WireOutputRef
+    pub outcome: OutputGroupOutcome
+}
+
+pub fn WireOutputRef.token(output: WireOutputRef) -> str {
+    match output { .Stream { target } => "stream:${target.value}", .Recorder { slot } => "recorder:${slot.value}" }
+}
+
+/// Reads `stream:ID` or `recorder:SLOT`.
+pub fn WireOutputRef.from_token(text: str) -> Option<WireOutputRef> {
+    let at = std.text.find(text, ":") ?? 0
+    if at == 0 { return .None }
+    let number = std.num.parse_u64(text[at + 1..]) ?? 0
+    match text[0..at] {
+        "stream" => if WireStreamTargetId.new(number) is .Some(target) { .Some(.Stream { target }) } else { .None },
+        "recorder" => if number >= 1 && number <= 2 {
+            .Some(.Recorder { slot: WireRecorderSlot { value: number.to_u8() } })
+        } else { .None },
+        _ => .None,
+    }
+}
+
+/// One compact word for a durable receipt, for example `stream:3=started`.
+pub fn OutputGroupResult.token(r: OutputGroupResult) -> str { "${r.output.token()}=${r.outcome.token()}" }
+
+pub fn OutputGroupResult.from_token(text: str) -> Option<OutputGroupResult> {
+    let at = std.text.find(text, "=") ?? 0
+    if at == 0 { return .None }
+    let .Some(output) = WireOutputRef.from_token(text[0..at].clone()) else { return .None }
+    let .Some(outcome) = OutputGroupOutcome.from_token(text[at + 1..].clone()) else { return .None }
+    .Some(OutputGroupResult { output, outcome })
+}
+
+/// A group as an operator types it: `streams`, `recorders`, `all` or names such
+/// as `stream:3`.
+@derive(Eq, Show)
+pub struct OutputGroupLine {
+    pub action: OutputGroupAction
+    pub streams: bool = false
+    pub recorders: bool = false
+    pub outputs: Vec<WireOutputRef> = []
+}
+
+pub fn OutputGroupAction.from_token(text: str) -> Option<OutputGroupAction> {
+    match text { "start" => .Some(.Start), "stop" => .Some(.Stop), "retry" => .Some(.Retry), _ => .None }
+}
+
+/// `None` for a word that names no output.
+pub fn OutputGroupLine.parse(action: OutputGroupAction, words: Vec<str>) -> Option<OutputGroupLine> {
+    let line = OutputGroupLine { action }
+    if words.is_empty() { return .None }
+    for word in words {
+        match word {
+            "all" => {
+                line.streams = true
+                line.recorders = true
+            }
+            "streams" => line.streams = true,
+            "recorders" => line.recorders = true,
+            _ => {
+                let .Some(output) = WireOutputRef.from_token(word) else { return .None }
+                if !line.outputs.contains(output) { line.outputs.push(output) }
+            }
+        }
+    }
+    .Some(move line)
+}
+
+/// The command for a show with these outputs, each with whether it was asked
+/// to run. A whole kind is every output of it, or for a retry every one that
+/// should run. `None` if that names nothing.
+pub fn OutputGroupLine.resolve(line: OutputGroupLine, streams: Vec<(u64, bool)>, recorders: Vec<(u8, bool)>)
+    -> Option<OutputGroupCommand> {
+    let outputs = line.outputs.clone()
+    if line.streams {
+        for (id, wanted) in streams {
+            let .Some(target) = WireStreamTargetId.new(id) else { continue }
+            let output: WireOutputRef = .Stream { target }
+            if (wanted || line.action != .Retry) && !outputs.contains(output) { outputs.push(output) }
+        }
+    }
+    if line.recorders {
+        for (slot, wanted) in recorders {
+            let output: WireOutputRef = .Recorder { slot: WireRecorderSlot { value: slot } }
+            if (wanted || line.action != .Retry) && !outputs.contains(output) { outputs.push(output) }
+        }
+    }
+    if outputs.is_empty() { .None } else { .Some(OutputGroupCommand { action: line.action, outputs: move outputs }) }
+}
+
+/// One line for an operator, for example `stream:3 started, recorder:1 not_armed`.
+pub fn output_group_text(rows: Vec<OutputGroupResult>) -> str {
+    let words: Vec<str> = []
+    for row in rows { words.push("${row.output.token()} ${row.outcome.token()}") }
+    std.text.join(words, ", ")
+}

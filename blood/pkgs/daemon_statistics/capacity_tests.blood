@@ -1,0 +1,61 @@
+namespace freemix.daemon_statistics
+
+priv fn cp_row(accepted: u64, encoded: u64, queued: u64) -> EncoderCounters {
+    EncoderCounters { id: 1, recorder: true, generation: 1, accepted, encoded, dropped: 0, queued, pixels: 1_920 * 1_080, hardware: false }
+}
+
+test "capacity: an encoder's pace follows its speed, its queue and its losses" {
+    let m = CapacityMeter.new()
+    let none: Gauge = .Unavailable(.NotExposed)
+    let r = m.measure(1_000_000_000, [cp_row(60, 58, 2)], none, none)
+    assert r.encoders[0].pace == .Measuring && r.encoders[0].speed_permille == .Unavailable(.FirstSample)
+    r = m.measure(2_000_000_000, [cp_row(120, 118, 2)], none, none)
+    assert r.encoders[0].pace == .Keeping && r.encoders[0].speed_permille == .Value(1_000) && r.encoders[0].encoded_centi_fps == .Value(6_000)
+    r = m.measure(3_000_000_000, [cp_row(180, 175, 5)], none, none)
+    assert r.encoders[0].pace == .Slipping && r.encoders[0].queue_growth == 3
+    r = m.measure(4_000_000_000, [cp_row(240, 205, 35)], none, none)
+    assert r.encoders[0].pace == .Behind && r.encoders[0].speed_permille == .Value(500)
+    assert r.extra.answer == .No && r.extra.reason == .EncoderBehind
+    r = m.measure(5_000_000_000, [EncoderCounters { dropped: 4, ..cp_row(300, 265, 35) }], none, none)
+    assert r.encoders[0].pace == .Behind && r.encoders[0].dropped == 4
+    // A restarted process counts from the start again.
+    r = m.measure(6_000_000_000, [EncoderCounters { generation: 2, ..cp_row(5, 1, 4) }], none, none)
+    assert r.encoders[0].pace == .Measuring && r.encoders[0].queue_growth == 0
+    r = m.measure(7_000_000_000, [EncoderCounters { generation: 2, ..cp_row(5, 1, 4) }], none, none)
+    assert r.encoders[0].pace == .Idle
+}
+
+priv fn cp_even(n: u64) -> EncoderCounters { cp_row(n * 60, n * 60, 0) }
+
+test "capacity: one more encode is answered from measured numbers or not at all" {
+    let m = CapacityMeter.new()
+    assert m.measure(0, [], .Value(100), .Value(9_000)).extra.reason == .NoEncoder
+    let _ = m.measure(1_000_000_000, [cp_even(1)], .Value(2_000), .Value(9_000))
+    // 1080p60 costs two cores here, and a quarter more must be idle.
+    let r = m.measure(2_000_000_000, [cp_even(2)], .Value(2_000), .Value(2_500)).extra
+    assert r.answer == .Yes && r.reason == .Fits && r.cost_permille == .Value(2_000) && r.encoded_pixels_per_second == 1_920 * 1_080 * 60
+    r = m.measure(3_000_000_000, [cp_even(3)], .Value(2_000), .Value(2_499)).extra
+    assert r.answer == .Unknown && r.reason == .Uncertain && r.cost_permille == .Value(2_000)
+    r = m.measure(4_000_000_000, [cp_even(4)], .Unavailable(.NotExposed), .Value(30_000)).extra
+    assert r.answer == .Unknown && r.reason == .NotMeasured && !r.cost_permille.is_known()
+    r = m.measure(5_000_000_000, [EncoderCounters { pixels: 0, ..cp_even(5) }], .Value(2_000), .Value(30_000)).extra
+    assert r.answer == .Unknown && r.reason == .NotMeasured
+    r = m.measure(6_000_000_000, [EncoderCounters { hardware: true, ..cp_even(6) }], .Value(20), .Value(30_000)).extra
+    assert r.answer == .Unknown && r.reason == .HardwareEncoder
+}
+
+test "capacity: the show's frame time and jitter come from a bounded window" {
+    let p = ShowPacer.new(20_000_000)
+    assert p.pace().work_p99_us == .Unavailable(.FirstSample) && p.pace().used_permille == .Unavailable(.FirstSample)
+    for i in 0..1_000 { p.note(i * 20_000_000, 5_000_000, 1, 0) }
+    let even = p.pace()
+    assert even.work_p99_us == .Value(5_000) && even.used_permille == .Value(250) && even.jitter_p99_us == .Value(0) && even.late == 0
+    // A stall of five frames: two run at once, three are skipped.
+    p.note(999 * 20_000_000 + 103_000_000, 30_000_000, 2, 3)
+    p.note(0, 0, 0, 0)
+    let after = p.pace()
+    assert after.late == 1 && after.skipped == 3 && p.work.len() == DEFAULT_FRAME_SAMPLES && p.drift.len() == DEFAULT_FRAME_SAMPLES
+    assert (p.drift.any { d => d == 3_000_000 }) && (p.work.any { w => w == 15_000_000 })
+    for i in 0..DEFAULT_FRAME_SAMPLES { p.note(30_000_000_000 + i * 26_000_000, 25_000_000, 1, 0) }
+    assert p.pace().used_permille == .Value(1_250) && p.pace().jitter_p95_us == .Value(6_000)
+}

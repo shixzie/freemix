@@ -186,7 +186,7 @@ priv fn load_title(
     }
     let limits = picture_limits()
     for value in title.runtime.scene.fields.values {
-        if value is .Image(uri) && !uri.is_empty() && !assets.pictures.contains(uri) {
+        if value is .Image(uri) && !uri.is_empty() && !freemix.persistence.is_live_asset(uri) && !assets.pictures.contains(uri) {
             let data = title_asset_bytes(mut assets, root, uri, id, limits.max_encoded_bytes)?
             let image = freemix.video.decode_still(data.view_of(), limits) catch {
                 _ => fail input_error(id, "invalid title image")

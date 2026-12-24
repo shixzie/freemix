@@ -1,0 +1,159 @@
+namespace freemix_source_probe
+
+// Evidence, not product. Reads a source once every frame, as the daemon does, and prints a line whenever
+// its state changes. A stream of a white picture and a beep at the start of every second shows whether
+// picture and sound are still together.
+
+priv const USAGE: str = "usage: freemix-source-probe URL SECONDS [--ticks N] [--retries N] [--retry-ms N] [--stall-ms N] [--udp] [--tcp] [--listen] [--secret FILE]"
+priv const TICK: u64 = 1600
+priv const MS: u64 = 1_000_000
+
+@derive(std.Json)
+priv struct Secret {
+    user: Option<str> = .None
+    password: Option<str> = .None
+    bearer: Option<str> = .None
+    query: Option<str> = .None
+    stream_key: Option<str> = .None
+    passphrase: Option<str> = .None
+    stream_id: Option<str> = .None
+    ca_file: Option<str> = .None
+    allow_unchecked_tls: bool = false
+}
+
+priv struct Plan {
+    spec: freemix.live_source.SourceSpec
+    seconds: u64
+    /// Stop after this many ticks of media.
+    ticks: u64 = std.u64.MAX
+}
+
+/// One write per line, so a kill leaves whole lines.
+priv fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${text}\n")) }
+
+priv fn number(text: str) -> u64 { std.text.parse_u64(text) ?? 0 }
+
+priv fn plan(args: Vec<str>) -> Option<Plan> needs { std.sys.Fs } {
+    if args.len() < 2 { return .None }
+    let canvas = freemix.live_source.Canvas { width: 160, height: 90, rate: freemix.types.FrameRate { num: 30, den: 1 } }
+    let out = Plan { seconds: number(args[1]), spec: freemix.live_source.SourceSpec { input: .Url(args[0].clone()), video: .Some(canvas), audio: true } }
+    let at: u64 = 2
+    while at < args.len() {
+        let name = args[at].clone()
+        at += 1
+        if name == "--udp" { out.spec.rtsp_transport = .Udp; continue }
+        if name == "--tcp" { out.spec.rtsp_transport = .Tcp; continue }
+        if name == "--listen" { out.spec.srt_listener = true; continue }
+        if at >= args.len() { return .None }
+        let value = args[at].clone()
+        at += 1
+        if name == "--ticks" { out.ticks = number(value) }
+        else if name == "--retries" { out.spec.retries = number(value) }
+        else if name == "--retry-ms" { out.spec.retry_delay_ms = number(value) }
+        else if name == "--stall-ms" { out.spec.stall_ms = number(value) }
+        else if name == "--secret" {
+            let text: Option<Vec<u8>> = try std.sys.Fs.read(value)
+            let .Some(bytes) = text else { return .None }
+            let found: Option<Secret> = try std.json.decode_bytes<Secret>(bytes.view_of())
+            let .Some(s) = found else { return .None }
+            out.spec.access = .Some(freemix.live_source.Access {
+                user: s.user.clone(), password: s.password.clone(), bearer: s.bearer.clone(), query: s.query.clone(), key: s.stream_key.clone(),
+                passphrase: s.passphrase.clone(), stream_id: s.stream_id.clone(), ca_file: s.ca_file.clone(), allow_unchecked: s.allow_unchecked_tls,
+            })
+        }
+        else { return .None }
+    }
+    .Some(move out)
+}
+
+/// The states an operator tells apart, without the counters.
+priv fn state_word(state: freemix.live_source.SourceState) -> str {
+    match state {
+        .Playing => "Playing", .Buffering => "Buffering", .Paused => "Paused", .Ended => "Ended",
+        .Recovering { error, .. } => "Recovering ${error}",
+        .Failed { error } => "Failed ${error}",
+    }
+}
+
+/// Where the flashes and beeps are, in sample frames of delivered media since the last break.
+priv struct Marks {
+    at: u64 = 0
+    generation: u64 = 0
+    white: bool = true
+    quiet: u64 = 0
+    flash: Option<u64> = .None
+    beep: Option<u64> = .None
+}
+
+/// Milliseconds from a flash to its beep, once both have come.
+priv fn Marks.take(mut m: Marks, b: freemix.live_source.Block) -> Option<i64> {
+    if b.generation != m.generation { m = Marks { generation: b.generation } }
+    if b.image is .Some(f) {
+        let white = f.data[f.data.len() / 8 * 4] > 128
+        if white && !m.white { m.flash = .Some(m.at) }
+        m.white = white
+    }
+    if b.audio is .Some(xs) {
+        for i in 0..xs.len() / 2 {
+            if std.f32.abs(xs[i * 2]) > 0.1 {
+                if m.quiet > 9_600 { m.beep = .Some(m.at + i) }
+                m.quiet = 0
+            } else { m.quiet += 1 }
+        }
+    }
+    m.at += TICK
+    if m.flash is .Some(f) && m.beep is .Some(s) {
+        let off = s.to_i64() - f.to_i64()
+        // Half a second apart they are of different seconds.
+        if off > 24_000 { m.flash = .None; return .None }
+        if off < -24_000 { m.beep = .None; return .None }
+        m.flash = .None
+        m.beep = .None
+        return .Some(off / 48)
+    }
+    .None
+}
+
+priv fn play(p: Plan) needs { freemix.live_source.Sources, std.sys.Clock, std.sys.Stdio } fails { freemix.live_source.SourceError } {
+    let id = freemix.live_source.Sources.open(p.spec)?
+    let start = std.sys.Clock.now()
+    let next = start
+    let before = "".clone()
+    let marks = Marks {}
+    let (ticks, images, slowest) = (0u64, 0u64, 0u64)
+    let lost_at: Option<u64> = .Some(start)
+    while next < start + p.seconds * 1000 * MS && ticks < p.ticks {
+        let begun = std.sys.Clock.now()
+        freemix.live_source.Sources.poll(10)
+        let b = freemix.live_source.Sources.read(id, TICK)?
+        slowest = std.num.max<u64>(slowest, std.sys.Clock.now() - begun)
+        let ms = (std.sys.Clock.now() - start) / MS
+        let word = state_word(b.state)
+        if word != before {
+            let gap = if b.state == .Playing && lost_at is .Some(at) { " after=${(std.sys.Clock.now() - at) / MS}ms" } else { "" }
+            // Every second tick may wait in a stream that comes in bursts; that is no news.
+            if !(before == "Buffering" && ticks > 0 && gap.is_empty()) || word.starts_with("Fail") { say("t=${ms}ms ${word}${gap}") }
+            lost_at = if b.state == .Playing { .None } else { .Some(lost_at ?? std.sys.Clock.now()) }
+            before = word
+        }
+        if b.state == .Playing {
+            ticks += 1
+            if b.image.is_some() { images += 1 }
+            if marks.take(b) is .Some(off) { say("t=${ms}ms sync=${off}ms") }
+        }
+        if b.state is .Failed { .. } { break }
+        next += 1_000_000_000 / 30
+        let now = std.sys.Clock.now()
+        if now < next { std.sys.Clock.sleep(std.time.nanos(next - now)) }
+    }
+    let s = freemix.live_source.Sources.status(id)?
+    say("end ms=${(std.sys.Clock.now() - start) / MS} ticks=${ticks} images=${images} dropped=${s.dropped} underruns=${s.underruns} reconnects=${s.reconnects} slowest_ms=${slowest / MS} tls_unchecked=${s.tls_unchecked} state=${state_word(s.state)}")
+    freemix.live_source.Sources.close(id)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let .Some(p) = plan(std.os.args()) else { say(USAGE); return 2 }
+    provide { std.os.Libc, std.sys.ProcSys, freemix.live_source.FileBirths.System } { provide { freemix.process.Processes.Posix } { provide { freemix.live_source.Sources.Ffmpeg } {
+        try { play(p)?; 0 } catch { e => { say("refused ${e}"); 1 } }
+    } } }
+}

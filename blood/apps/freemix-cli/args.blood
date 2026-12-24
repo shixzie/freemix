@@ -238,6 +238,8 @@ pub fn help_text() -> str {
     out.push("  fade     Run a Fade transition to completion (default 30 frames), advancing ticks.\n")
     out.push("  render   Render the current Program (or --target preview) to binary P6 PPM or PNG.\n")
     out.push("  demo     Create, save, reload, preview 2, cut, preview 3, fade 4 frames, reload and render.\n\n")
+    out.push("  Language: freemix-cli [--lang TAG] [--locale-dir DIR] COMMAND ... TAG is en, es or a file TAG.po in DIR.\n")
+    out.push("  Without --lang it is taken from LC_ALL, LC_MESSAGES or LANG. JSON and agent answers are always the same.\n\n")
     out.push("Examples:\n")
     out.push("  freemix-cli new studio.freemix --name \"Studio Show\"\n")
     out.push("  freemix-cli preview studio.freemix 2\n")
@@ -245,6 +247,7 @@ pub fn help_text() -> str {
     out.push("  freemix-cli fade studio.freemix 30\n")
     out.push("  freemix-cli render studio.freemix program.ppm --width 1280 --height 720\n")
     out.push("  freemix-cli demo demo.freemix program.ppm\n")
+    out.push(support_help())
     out.push(AGENT_HELP)
     out.push(remote_help())
     out

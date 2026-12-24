@@ -415,6 +415,10 @@ impl std.Default for Layer {
 pub struct AnimationKeyframe {
     pub frame: u64 = 0
     pub value: i32 = 0
+    /// On color tracks only, where `value` is zero.
+    @std.Json(omit_empty: true) pub color: Option<AnimationColor> = Option.None
+    /// The way to the next key of a color track. None is linear.
+    @std.Json(omit_empty: true) pub easing: Option<SavedTitleEasing> = Option.None
 }
 
 @derive(Eq, Show, Default, std.Json)
@@ -460,7 +464,7 @@ impl std.Default for SceneFlattenEntry {
 pub fn animation_property_is_known(property: str) -> bool {
     match property {
         "x" | "y" | "width" | "height" | "rotation" | "tilt" | "opacity" | "scale"
-        | "crop_x" | "crop_y" | "crop_width" | "crop_height" => true,
+        | "crop_x" | "crop_y" | "crop_width" | "crop_height" | "key_color" => true,
         _ => false,
     }
 }
@@ -516,6 +520,9 @@ pub fn Scene.check_animation(scene: Scene) -> () fails { ModelError } {
         }
         if !animation_property_is_known(track.property) {
             fail ModelError.OutOfRange { field: "animation.property" }
+        }
+        for key in track.keyframes {
+            if !key.fits(track.property) { fail ModelError.OutOfRange { field: "animation.color" } }
         }
         let i = 1
         while i < track.keyframes.len() {

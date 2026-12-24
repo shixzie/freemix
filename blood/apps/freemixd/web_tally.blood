@@ -1,0 +1,18 @@
+namespace freemixd_main
+
+/// The lights of the browsers' tally pages (RC-014): the same sources as for
+/// network cameras, including those inside mixes and nested scenes. An alias
+/// that is used itself is lit as well as the input behind it.
+priv fn web_tally_rows(show: freemix.engine.ShowState) -> Vec<freemix.gateway.TallyRow> {
+    let (cued, on_air) = network_tallies(show)
+    if show.switcher.mix(1) is .Some(main) {
+        for source in relay_mix_sources(show, main) {
+            if source is .Input(id) && !on_air.contains(id.value) { on_air.push(id.value) }
+        }
+        if main.preview is .Some(.Input(id)) && !cued.contains(id.value) { cued.push(id.value) }
+    }
+    show.inputs.map { input => freemix.gateway.TallyRow {
+        input: input.id.value, name: input.name.clone(),
+        program: on_air.contains(input.id.value), preview: cued.contains(input.id.value),
+    } }
+}

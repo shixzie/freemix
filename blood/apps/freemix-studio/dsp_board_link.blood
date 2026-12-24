@@ -234,7 +234,7 @@ priv fn dsp_link_ask(mut s: DspLink, now_ms: u64) needs { freemix.client.ClientT
     if now_ms < s.poll_at || now_ms.saturating_sub(s.asked_at) < DSP_LINK_GAP_MS { return }
     s.serial += 1
     let id = "${s.nonce}-dsp-read-${s.serial}"
-    let .Some(line) = dsp_wire_ask(freemix.protocol.DspDeskRequest { request_id: id.clone(), query: freemix.protocol.DspDeskQuery { input: input_wire(s.focus) } }) else { return }
+    let .Some(line) = dsp_wire_ask(freemix.protocol.DspDeskRequest { request_id: id.clone(), query: dsp_board_query(s.focus) }) else { return }
     s.ask = .Some(DspLinkAsk { id, input: s.focus, at_ms: now_ms })
     s.asked_at = now_ms
     if !dsp_link_write(s, line) { dsp_link_lost(mut s, now_ms) }
@@ -245,7 +245,7 @@ priv fn dsp_link_take(mut s: DspLink, message: freemix.protocol.DspDeskMessage, 
     let .Some(ask) = s.ask.clone() else { return }
     if ask.id != message.request_id || s.phase != .Live || !dsp_board_audio(s.role) { return }
     s.ask = .None
-    if s.server != .Some(message.server.clone()) || message.state.input.value != ask.input {
+    if s.server != .Some(message.server.clone()) || dsp_board_key(message.state.input, message.state.bus) != ask.input {
         s.stale = true
         s.poll_at = now_ms.saturating_add(DSP_LINK_REST_MS)
         s.problem = freemix.ui.guide_text("The server's processing report cannot be read.", "No se puede leer el informe de procesado del servidor.")
@@ -476,7 +476,7 @@ priv fn dsp_link_send(mut s: DspLink, epoch: u64, operation: DspBoardOperation, 
         // guards are still those of the strip the operator saw.
         let same: Option<u64> = .None
         let c = operation.command
-        if !s.stale && s.message is .Some(held) && held.state.input == c.input && held.state.generation == c.generation
+        if !s.stale && s.message is .Some(held) && held.state.input == c.input && held.state.bus == c.bus && held.state.generation == c.generation
             && held.state.fingerprint == c.fingerprint { same = .Some(held.revision) }
         let .Some(now) = same else { return dsp_link_report(mut s, token, .Stale) }
         expected = now

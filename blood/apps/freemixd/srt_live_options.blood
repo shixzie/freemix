@@ -199,6 +199,7 @@ pub fn plan_srt_inputs(l: SrtLaunch, native: Option<freemix.daemon_arguments.Dae
         let .Some(row) = p.input(id) else { fail input_error(id, "unknown SRT grant") }
         let .NetworkStream { config: net } = row.kind else { fail input_error(id, "an SRT grant needs a network input") }
         if config.network_inputs.contains(g.input) { fail input_error(id, "choose either --srt-input or --allow-network-input") }
+        if net.credential is .Some(_) { fail input_error(id, "--srt-input takes the project's own passphrase; use --allow-network-input for a named login") }
         let mode: freemix.network.SrtModeToken = match net.mode {
             .Caller => .Caller, .Listener => .Listener, .Rendezvous => .Rendezvous,
         }

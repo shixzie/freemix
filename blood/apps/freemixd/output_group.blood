@@ -1,0 +1,41 @@
+namespace freemixd_main
+
+// What a group retry (OR-006) does to one encoder. Starts and stops of a group
+// need nothing of their own: `shared_output_tick` samples every output before
+// the first one gets a frame, and all encoders then drain side by side, each
+// within its own `drain_ms` and the process service's kill deadline.
+
+/// The show's name of this output. LiveLAN has none and is in no group.
+priv fn output_ref(d: Destination) -> Option<freemix.engine.OutputRef> {
+    if d.recorder { return .Some(.Recorder { slot: d.status.id.to_u8() }) }
+    if d.status.kind == "stream" { .Some(.Stream { target: d.status.id }) } else { .None }
+}
+
+/// Whether the operator asked for a retry that this output has yet to act on
+/// and can use: it has given up or waits, and nothing of it is still closing.
+priv fn retry_due(d: Destination, show: freemix.engine.ShowState) -> bool {
+    let .Some(output) = output_ref(d) else { return false }
+    d.status.desired && d.handle.is_none() && d.finishing.is_empty() && (d.latched || d.retry_at > 0) &&
+        freemix.engine.output_retries(show, output) != d.retries_seen
+}
+
+/// Runs a failed or waiting encoder again at once. One that works, or is just
+/// connecting, keeps its connection and its file.
+priv fn take_retry(mut d: Destination, desired: bool, show: freemix.engine.ShowState) {
+    let .Some(output) = output_ref(d) else { return }
+    let due = desired && retry_due(d, show)
+    // A failed output that still closes its last file gets its retry after it.
+    if desired && d.latched && !due { return }
+    d.retries_seen = freemix.engine.output_retries(show, output)
+    if !due { return }
+    d.latched = false
+    d.attempts = 0
+    d.retry_at = 0
+    if !d.recorder { d.status.backup = false }
+    d.started_ms = .None
+    d.confirmed = false
+    d.take += 1
+    d.status.fault = .None
+    d.status.failure = .None
+    d.status.state = "starting"
+}

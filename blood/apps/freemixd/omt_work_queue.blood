@@ -1,0 +1,70 @@
+namespace freemixd_main
+
+// Conversions and VMX for the OMT connections, away from the show. The hub
+// holds what waits and drops the oldest; here are only the jobs it let go.
+
+/// Jobs with a worker, waiting for one, or answered and not yet taken. Each
+/// can hold a picture, so this bounds the memory.
+priv const OMT_MAX_JOBS: u64 = 4
+
+/// One producer, which never waits, and the workers.
+pub shareable service OmtWork default OmtWork.Off {
+    /// Whether there are workers at all.
+    fn on() -> bool
+    fn room() -> bool
+    /// Only after `room` said yes.
+    fn offer(move job: freemix.network.OmtJob)
+    /// Blocks. None once closed.
+    fn next() -> Option<freemix.network.OmtJob>
+    fn finish(move done: freemix.network.OmtJobDone)
+    fn take() -> Option<freemix.network.OmtJobDone>
+    fn close()
+}
+
+pub layer OmtWork.Off: OmtWork {
+    fn on() -> bool { false }
+    fn room() -> bool { false }
+    fn offer(move _job: freemix.network.OmtJob) {}
+    fn next() -> Option<freemix.network.OmtJob> { .None }
+    fn finish(move _done: freemix.network.OmtJobDone) {}
+    fn take() -> Option<freemix.network.OmtJobDone> { .None }
+    fn close() {}
+}
+
+priv fn omt_job_channel() -> std.sync.Channel<freemix.network.OmtJob> { std.sync.Channel.new<freemix.network.OmtJob>(OMT_MAX_JOBS) }
+priv fn omt_done_channel() -> std.sync.Channel<freemix.network.OmtJobDone> { std.sync.Channel.new<freemix.network.OmtJobDone>(OMT_MAX_JOBS) }
+priv fn release_omt_jobs(move ch: std.sync.Channel<freemix.network.OmtJob>) { std.sync.Channel.release(move ch) }
+priv fn release_omt_done(move ch: std.sync.Channel<freemix.network.OmtJobDone>) { std.sync.Channel.release(move ch) }
+
+pub layer OmtWork.Live: OmtWork {
+    let out: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let jobs: std.sync.Channel<freemix.network.OmtJob> = omt_job_channel()
+    let answers: std.sync.Channel<freemix.network.OmtJobDone> = omt_done_channel()
+    defer release_omt_jobs(move jobs)
+    defer release_omt_done(move answers)
+
+    fn on() -> bool { true }
+    fn room() -> bool { out.load(std.sync.Ordering.Acquire) < OMT_MAX_JOBS }
+    fn offer(move job: freemix.network.OmtJob) {
+        let _ = out.fetch_add(1, std.sync.Ordering.AcqRel)
+        // Neither channel can be full, as both hold every job there may be.
+        let _ = jobs.try_send(move job)
+    }
+    fn next() -> Option<freemix.network.OmtJob> { (try jobs.recv()).ok() }
+    fn finish(move done: freemix.network.OmtJobDone) { let _ = answers.try_send(move done) }
+    fn take() -> Option<freemix.network.OmtJobDone> {
+        let .Some(done) = answers.try_recv().ok() else { return .None }
+        let _ = out.fetch_sub(1, std.sync.Ordering.AcqRel)
+        .Some(move done)
+    }
+    fn close() {
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(answers)
+    }
+}
+
+/// Works until `OmtWork.close`. `main` starts two, and each spreads a large
+/// picture over the task pool.
+priv fn omt_worker() needs { OmtWork, std.tasks.Tasks } {
+    while OmtWork.next() is .Some(job) { OmtWork.finish(freemix.network.OmtJob.run(move job)) }
+}

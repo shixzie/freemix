@@ -1,0 +1,285 @@
+namespace freemix.capture_node
+
+// Compressed pictures over a link of numbers: every clock is counted, and a
+// slow network is one that moves only so many bytes in a turn.
+
+/// These move more bytes than the interpreter allows. A test that asks the real
+/// system anything runs as machine code instead; see `pictures_pair`.
+priv bundle PicturesRig = { RelayTestWireMemory, std.tasks.Tasks.Deterministic, std.sys.SystemFs }
+
+priv fn pictures_format(width: u64, height: u64, pixel_format: freemix.io.CapturePixelFormat) -> freemix.io.CaptureFormat {
+    freemix.io.CaptureFormat { width, height, rate: freemix.types.FrameRate { num: 30, den: 1 }, pixel_format, scan: .Progressive }
+}
+
+/// A slope with soft blobs, moved on by `n`; `grain` makes it hard to compress.
+priv fn pictures_bgra(w: u64, h: u64, n: u64, grain: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    let dice: u64 = 0x9e37_79b9_7f4a_7c15 ^ (n + 1)
+    for y in 0..h {
+        for x in 0..w {
+            dice = dice ^ (dice << 13)
+            dice = dice ^ (dice >> 7)
+            dice = dice ^ (dice << 17)
+            let noise = if grain > 0 { (dice >> 40) % grain } else { 0 }
+            out.push((40 + (x + n) % 256 / 4 + noise).to_u8())
+            out.push((60 + y * 60 / h + noise).to_u8())
+            out.push((80 + (x + y) * 60 / (w + h) + noise).to_u8())
+            out.push(0u8)
+        }
+    }
+    out
+}
+
+/// Mean difference of a shown RGBA picture from the BGRA that was captured,
+/// in hundredths of a level.
+priv fn pictures_error(shown: [u8], source: [u8]) -> u64 {
+    if shown.len != source.len { return 999_999 }
+    let sum: u64 = 0
+    for i in 0..shown.len / 4 {
+        for c in 0..3 {
+            let a = shown[i * 4 + c].to_i64()
+            let b = source[i * 4 + 2 - c].to_i64()
+            sum += (if a > b { a - b } else { b - a }).to_u64()
+        }
+        if shown[i * 4 + 3] != 255 { return 999_999 }
+    }
+    sum * 100 / (shown.len / 4 * 3)
+}
+
+priv struct PicturesPair { node: RelayNode, desk: RelayDesk, stream: u64 = 0, now_ms: u64 = 0 }
+
+/// One millisecond: both ends run and compressed pictures are made and shown.
+priv fn PicturesPair.turn(mut p: PicturesPair) needs { RelayLink, RelayGate, std.tasks.Tasks } {
+    let now = p.now_ms * 1_000_000
+    let ahead = now + RELAY_TEST_AHEAD
+    while p.node.next_encode(ahead) is .Some(job) { p.node.finish_encode(RelayEncode.run(move job), ahead) }
+    p.node.pump(ahead)
+    p.desk.pump(now)
+    while p.desk.next_decode() is .Some(job) { p.desk.finish_decode(RelayDecode.run(move job), now) }
+    p.now_ms += 1
+}
+
+/// Connected and open, compressed even on loopback.
+priv fn pictures_pair(f: freemix.io.CaptureFormat, mbits: u64) -> PicturesPair
+    needs { RelayLink, RelayGate, std.tasks.Tasks, std.sys.Fs } fails { RelayFault } {
+    let _ = try std.sys.Fs.exists("/")
+    let config = relay_test_config("desk", RELAY_TEST_TOKEN)
+    config.pictures = .Compressed
+    config.picture_mbits = mbits
+    let n = RelayNode.new(move config, [RelayOffer { id: 1, source: .Screen, key: "screen:1", name: "Desk", formats: [f], sound: .None }])?
+    n.permit(.ScreenRecording, .Granted)
+    n.start()
+    let d = relay_test_desk()?
+    d.choose(4, RelayChoice { node_id: "desk", key: "screen:1", target: freemix.io.capture_target(f.width, f.height, f.rate) })?
+    let p = PicturesPair { node: move n, desk: move d }
+    for _ in 0..100 {
+        p.turn()
+        let opened = relay_test_stream(mut p.node)
+        if opened != 0 { p.stream = opened }
+    }
+    let _ = p.desk.take_events()
+    move p
+}
+
+test "relay pictures: only this machine gets raw pictures unless the operator says otherwise" {
+    let near = relay_test_config("desk", RELAY_TEST_TOKEN)
+    let far = relay_test_config("desk", "")
+    far.studio.host = "192.168.1.20"
+    assert !relay_compresses(near) && relay_compresses(far)
+    near.pictures = .Compressed
+    far.pictures = .Raw
+    assert relay_compresses(near) && !relay_compresses(far)
+    // What the codec takes, after padding.
+    assert relay_coded_size(pictures_format(333, 187, .Bgra)) == .Some((334, 187))
+    assert relay_coded_size(pictures_format(17, 16, .Bgra)) == .Some((18, 16))
+    assert relay_coded_size(pictures_format(3_840, 2_160, .Nv12)) == .Some((3_840, 2_160))
+    assert relay_coded_limit(pictures_format(16, 16, .Bgra)) == 1_024
+    assert relay_coded_limit(pictures_format(3_840, 2_160, .Bgra)) == freemix.network.OMT_VMX_MAX_BYTES
+}
+
+test "relay pictures: compressed ones of every size arrive close to what was captured and much smaller" {
+    provide { PicturesRig } { provide { RelayTestLink, RelayTestGate } {
+        for (w, h) in [(640u64, 360u64), (333, 187), (17, 40)] {
+            let p = pictures_pair(pictures_format(w, h, .Bgra), 100)?
+            assert p.stream != 0 && p.desk.report(4) is .Some(r) && r.live && r.coding == .Vmx
+            let source = pictures_bgra(w, h, 3, 0)
+            assert p.node.picture(p.stream, 1_000, p.now_ms * 1_000_000 + RELAY_TEST_AHEAD, source.clone()) == .Queued { displaced: 0 }
+            for _ in 0..5 { p.turn() }
+            let got = p.desk.take_events()
+            assert got.len() == 1
+            let .Picture { input, frame } = got[0] else { assert false; return }
+            assert input == 4 && frame.pts_ns == 1_000 && frame.format.dims.width == w && frame.format.dims.height == h
+            assert frame.format.pixel == .Rgba8 && frame.format.color.transfer == .Srgb
+            assert pictures_error(frame.data.view_of(), source.view_of()) < 300
+            let .Some(report) = p.desk.report(4) else { assert false; return }
+            assert report.pictures == 1 && report.latency_us.is_some()
+            if w == 640 { assert report.picture_bytes * 20 < w * h * 4 }
+            p.node.stop(p.now_ms * 1_000_000)
+            p.desk.close()
+        }
+    } }
+}
+
+test "relay pictures: NV12 keeps its colours" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let f = pictures_format(64, 32, .Nv12)
+        let data: Vec<u8> = Vec.filled(64 * 32, 120u8)
+        for _ in 0..512u64 {
+            data.push(90u8)
+            data.push(170u8)
+        }
+        let raw = relay_nv12(data.view_of(), 64, 32)
+        let coded = RelayEncode.run(RelayEncode { header: RelayHeader { kind: .Picture, length: 0 }, format: f, data, quality: 90 })
+        let .Some(bytes) = coded.data else { assert false; return }
+        let back = RelayDecode.run(RelayDecode { input: 1, stream: 1, format: f, pts_ns: 0, captured_ns: 0, data: bytes })
+        let .Some(frame) = back.frame else { assert false; return }
+        let worst: i64 = 0
+        for i in 0..raw.len() { worst = std.num.max<i64>(worst, (raw[i].to_i64() - frame.data[i].to_i64()).abs()) }
+        assert worst <= 4 && frame.format.color.transfer == .Rec709
+    }
+}
+
+test "relay pictures: a link slower than the camera lowers quality, then drops pictures, and never adds delay" {
+    provide { PicturesRig } { provide { RelayTestLink, RelayTestGate } {
+        let p = pictures_pair(pictures_format(640, 360, .Bgra), 100)?
+        // Bytes in a millisecond: wide open, then 2 Mbit/s, then open again.
+        let shown: [u64; 3] = [0, 0, 0]
+        let worst: [u64; 3] = [0, 0, 0]
+        let quality: [u8; 3] = [0, 0, 0]
+        let queued: u64 = 0
+        let start = p.now_ms
+        for phase in 0..3 {
+            RelayTestWire.tune(1_048_576, if phase == 1 { 250 } else { 67_108_864 })
+            for i in 0..4_000u64 {
+                if i % 33 == 0 {
+                    let at = p.now_ms * 1_000_000 + RELAY_TEST_AHEAD
+                    let _ = p.node.picture(p.stream, at.to_i64(), at, pictures_bgra(640, 360, p.now_ms, 24))
+                }
+                p.turn()
+                if p.node.lane is .Some(l) { queued = std.num.max<u64>(queued, l.waiting.len()) }
+                for e in p.desk.take_events() {
+                    // The first second of each phase is for finding the new rate.
+                    if e is .Picture { frame, .. } && i >= 1_000 {
+                        shown[phase] += 1
+                        let late = p.now_ms - (frame.pts_ns.to_u64() - RELAY_TEST_AHEAD) / 1_000_000
+                        worst[phase] = std.num.max<u64>(worst[phase], late)
+                    }
+                }
+            }
+            quality[phase] = p.node.status().quality ?? 0
+        }
+        assert shown[0] >= 88 && worst[0] <= 40 && quality[0] >= 88
+        assert shown[1] >= 15 && worst[1] <= 150 && quality[1] < 70
+        assert shown[2] >= 80 && worst[2] <= 60 && quality[2] > quality[1]
+        assert queued <= 2 && p.now_ms == start + 12_000
+        let .Some(r) = p.desk.report(4) else { assert false; return }
+        // Every captured picture is accounted for.
+        assert r.lost_pictures > 0 && r.lost_pictures + r.pictures <= p.node.status().pictures
+        p.node.stop(p.now_ms * 1_000_000)
+        p.desk.close()
+    } }
+}
+
+test "relay pictures: the bit rate the operator set is kept" {
+    provide { PicturesRig } { provide { RelayTestLink, RelayTestGate } {
+        let p = pictures_pair(pictures_format(640, 360, .Bgra), 5)?
+        let before: u64 = 0
+        for i in 0..5_000u64 {
+            if i == 1_000 { before = (p.desk.report(4) ?? RelayReport { input: 4 }).picture_bytes }
+            if i % 33 == 0 {
+                let at = p.now_ms * 1_000_000 + RELAY_TEST_AHEAD
+                let _ = p.node.picture(p.stream, at.to_i64(), at, pictures_bgra(640, 360, i, 24))
+            }
+            p.turn()
+        }
+        let took = (p.desk.report(4) ?? RelayReport { input: 4 }).picture_bytes - before
+        // Four seconds of 5 Mbit/s are 2.5 MB.
+        assert took <= 2_650_000 && took >= 1_500_000
+        p.node.stop(p.now_ms * 1_000_000)
+        p.desk.close()
+    } }
+}
+
+test "relay pictures: a slow decoder shows the newest and keeps their order" {
+    provide { PicturesRig } { provide { RelayTestLink, RelayTestGate } {
+        let p = pictures_pair(pictures_format(64, 64, .Bgra), 100)?
+        let busy: Vec<RelayDecode> = []
+        let taken: u64 = 0
+        for i in 1..=6u64 {
+            let at = p.now_ms * 1_000_000 + RELAY_TEST_AHEAD
+            let _ = p.node.picture(p.stream, i.to_i64(), at, pictures_bgra(64, 64, i, 0))
+            while p.node.next_encode(at) is .Some(job) { p.node.finish_encode(RelayEncode.run(move job), at) }
+            for _ in 0..3 {
+                p.node.pump(p.now_ms * 1_000_000 + RELAY_TEST_AHEAD)
+                p.desk.pump(p.now_ms * 1_000_000)
+                p.now_ms += 1
+            }
+            // Only one of a stream is out at a time.
+            if p.desk.next_decode() is .Some(job) {
+                taken += 1
+                busy.push(move job)
+            }
+        }
+        assert taken == 1 && busy.len() == 1
+        let first = busy.try_remove(0)
+        if move first is .Some(job) { p.desk.finish_decode(RelayDecode.run(move job), 0) }
+        p.turn()
+        let times: Vec<i64> = []
+        for e in p.desk.take_events() { if e is .Picture { frame, .. } { times.push(frame.pts_ns) } }
+        assert times == [1i64, 6]
+        assert p.desk.report(4) is .Some(r) && r.pictures == 6 && r.late_pictures == 4
+        p.node.stop(p.now_ms * 1_000_000)
+        p.desk.close()
+    } }
+}
+
+/// Whether the studio takes these bytes for a picture of 64x64.
+priv fn pictures_shows(data: [u8]) -> bool needs { std.tasks.Tasks } {
+    let f = pictures_format(64, 64, .Bgra)
+    let done = RelayDecode.run(RelayDecode { input: 1, stream: 1, format: f, pts_ns: 0, captured_ns: 0, data: data.to_vec() })
+    done.frame.is_some()
+}
+
+test "relay pictures: a frame may not outgrow the agreed size, and one that is no picture ends the connection" {
+    let limits: Vec<RelayLimit> = [RelayLimit { stream: 7, picture: 1_024, channels: 0, coded: true }]
+    for (length, fits) in [(1u64, true), (1_024, true), (0, false), (1_025, false), (4_294_967_295, false)] {
+        assert relay_admit(limits, RelayHeader { kind: .Picture, length, stream: 7 }) == fits
+    }
+    provide { std.tasks.Tasks.Deterministic } {
+        let whole = freemix.network.omt_encode_vmx(relay_test_shades(64, 64).view_of(),
+            freemix.network.OmtVmxPlan { from: .Rgba, width: 64, height: 64, quality: 80 })
+        let .Some(good) = whole else { assert false; return }
+        let big = freemix.network.omt_encode_vmx(relay_test_shades(128, 128).view_of(),
+            freemix.network.OmtVmxPlan { from: .Rgba, width: 128, height: 128, quality: 80 })
+        let .Some(other) = big else { assert false; return }
+        assert pictures_shows(good.view_of()) && !pictures_shows(other.view_of())
+        assert !pictures_shows([]) && !pictures_shows([0u8]) && !pictures_shows(good[0..good.len() / 2])
+        for i in 0..good.len() { let _ = pictures_shows(good[0..i]) }
+    }
+    provide { PicturesRig } { provide { RelayTestLink, RelayTestGate } {
+        let p = pictures_pair(pictures_format(64, 64, .Bgra), 100)?
+        // The node's own encoder is passed by.
+        let bad = RelayHeader { kind: .Picture, length: 300, stream: p.stream, sequence: 0, pts_ns: 5, captured_ns: 5 }
+        assert relay_node_queue(mut p.node, bad, Vec.filled(300, 0x55u8)) == .Queued { displaced: 0 }
+        for _ in 0..3 { p.turn() }
+        assert p.desk.last_fault() == .Some(.Protocol) && p.desk.listings().is_empty()
+        assert p.desk.take_events() == [RelayDeskEvent.Down { input: 4, reason: .Link }]
+        p.desk.close()
+    } }
+}
+
+priv fn relay_test_shades(w: u64, h: u64) -> Vec<u8> {
+    let out = pictures_bgra(w, h, 0, 0)
+    relay_bgra(mut out)
+    out
+}
+
+test "relay pictures: random bytes never trap the decoder" (seed: u64, mut t: std.Tape) {
+    let f = pictures_format(32, 32, .Bgra)
+    let whole = freemix.network.omt_encode_vmx(relay_test_shades(32, 32).view_of(),
+        freemix.network.OmtVmxPlan { from: .Rgba, width: 32, height: 32, quality: 80 })
+    let .Some(bytes) = whole else { return }
+    for _ in 0..t.uint_span(1, 12) { bytes[t.uint_span(0, bytes.len() - 1)] = t.uint_span(0, 255).to_u8() }
+    let done = RelayDecode.run_here(RelayDecode { input: 1, stream: 1, format: f, pts_ns: 0, captured_ns: 0, data: bytes })
+    if done.frame is .Some(frame) { assert frame.data.len() == 4_096 }
+}

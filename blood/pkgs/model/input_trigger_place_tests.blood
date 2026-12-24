@@ -1,0 +1,41 @@
+namespace freemix.model
+
+priv fn gtm_in(id: u64) -> freemix.types.InputId { freemix.types.InputId { value: id } }
+
+priv fn gtm_rule(event: InputTriggerEvent, place: Option<InputTriggerPlace> = .None) -> InputTriggerRule {
+    InputTriggerRule { id: 1, input: gtm_in(2), event: event.clone(), shortcut: 3, while_in: place }
+}
+
+priv fn gtm_valid(rule: InputTriggerRule) -> bool { (try validate_input_triggers(InputTriggerConfig { rules: [rule.clone()] })).is_ok() }
+
+test "guest triggers: every new event and place survives a file, and older rules keep their bytes" {
+    let events: Vec<InputTriggerEvent> = [.CallConnected, .CallDisconnected, .SpeakerStarted, .SpeakerStopped,
+        .Entered { place: .Output { output: 4 } }, .Left { place: .Mix { mix: 2 } }]
+    for event in events {
+        let gate: Option<InputTriggerPlace> = if event.place().is_some() { .None } else { .Some(.Output { output: 1 }) }
+        let config = InputTriggerConfig { rules: [gtm_rule(event, gate)] }
+        assert input_triggers_from_json(std.json.encode(config))? == config
+    }
+    let plain = std.json.encode(gtm_rule(.TransitionIn))
+    assert plain == "{\"id\":1,\"input\":2,\"event\":\"TransitionIn\",\"shortcut\":3,\"enabled\":true,\"delay_frames\":0,\"cooldown_frames\":0,\"while_active\":false}"
+}
+
+test "guest triggers: a place that cannot be, or that contradicts the event, is refused" {
+    let places: Vec<InputTriggerPlace> = [.Mix { mix: 0 }, .Mix { mix: 1 }, .Mix { mix: MAX_MIX_NUMBER + 1 }, .Output { output: 0 }, .Output { output: 5 }]
+    for place in places {
+        assert !gtm_valid(gtm_rule(.Entered { place })) && !gtm_valid(gtm_rule(.Left { place })) && !gtm_valid(gtm_rule(.CallConnected, .Some(place)))
+    }
+    assert gtm_valid(gtm_rule(.Entered { place: .Program })) && !gtm_valid(gtm_rule(.Entered { place: .Program }, .Some(.Program)))
+    assert !gtm_valid(gtm_rule(.TransitionOut, .Some(.Program))) && gtm_valid(gtm_rule(.TransitionOut, .Some(.Mix { mix: 2 })))
+    assert gtm_valid(gtm_rule(.TransitionIn, .Some(.Program)))
+}
+
+test "guest triggers: a copy takes the rules of its source under free numbers" {
+    let rows: Vec<InputTriggerRule> = [
+        InputTriggerRule { id: 1, ..gtm_rule(.CallConnected) }, InputTriggerRule { id: 3, ..gtm_rule(.SpeakerStarted, .Some(.Program)) },
+        InputTriggerRule { id: 4, input: gtm_in(5), ..gtm_rule(.TransitionIn) },
+    ]
+    let made = copied_input_triggers(rows, gtm_in(2), gtm_in(9))
+    assert made == [InputTriggerRule { id: 2, input: gtm_in(9), ..rows[0].clone() }, InputTriggerRule { id: 5, input: gtm_in(9), ..rows[1].clone() }].to_vec()
+    assert copied_input_triggers(rows, gtm_in(7), gtm_in(9)).is_empty()
+}

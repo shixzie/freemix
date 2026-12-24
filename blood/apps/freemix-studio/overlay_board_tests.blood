@@ -378,14 +378,14 @@ test "overlay board: an answer that never comes becomes a doubt" {
 test "overlay board: refusals have their own words and never the server's" {
     let other = ob_reason("?")
     for code in ["permission_denied", "project_locked", "input_locked", "revision_conflict", "missing_revision", "input_changed", "queue_changed", "title_on_air",
-        "already_on_air", "overlay_off", "overlay_queue_empty", "overlay_queue_full", "out_of_range", "invalid_channel", "invalid_overlay_desk_command",
+        "already_on_air", "overlay_off", "queued_input_replaced", "overlay_queue_empty", "overlay_queue_full", "out_of_range", "invalid_channel", "invalid_overlay_desk_command",
         "unknown_input", "unknown_output", "input_closed", "resource_exhausted", "unavailable"] {
         let text = ob_reason(code)
         assert text.en != other.en && !text.es.is_empty() && text.es != text.en
     }
     for text in ["the input is closed; reopen it first", "the input no longer exists", "the queue of this channel is not open", "the queue has no such place",
         "a padlock holds the settings of this channel", "the channel already shows this input", "the channel is off; take the input instead",
-        "this overlay channel is already off", "this overlay queue is empty", "the next input is closed; reopen it first", "the overlay queue is full",
+        "this overlay channel is already off", "this overlay queue is empty", "the next input is closed; reopen it first", "the next input was replaced; queue it again", "the overlay queue is full",
         "the outputs are not read yet", "the output no longer exists", "the output already has this setting"] {
         assert ob_desk_reason(text).en != ob_not_now().en
     }
@@ -475,4 +475,18 @@ test "overlay board: an assignment in doubt is told from the channel's outputs" 
     obt_row(mut data, 7, row)
     overlay_board_sync(mut s, data, 1_150)
     assert ob_verdict(s, data) == .Looks && ob_hint(s, data).en.contains("Show on output 4")
+}
+
+test "overlay queue: the page marks an entry whose source was replaced and keeps Next from it" {
+    let data = obt_data(.Operator)
+    let rows = obt_rows(5, [2, 4])
+    rows.queue[0].replaced = .Some(true)
+    data.rows = .Some(rows.clone())
+    let s = obt_state(data)
+    let marked = ob_entry_text(rows.queue[0])
+    assert marked.en.contains("REPLACED") && marked.es.contains("REEMPLAZADA") && !ob_entry_text(rows.queue[1]).en.contains("REPLACED")
+    assert ob_off(s, data, OB_NEXT).en == ob_reason("queued_input_replaced").en
+    assert ob_enabled(s, data, OB_REMOVE)
+    // Emptying it takes two presses, and says that undo brings it back.
+    assert obt_press(mut s, data, OB_CLEAR).is_none() && ob_hint(s, data).en.contains("Undo brings it back")
 }

@@ -45,6 +45,16 @@ priv const GB_LOAD: i64 = 2224
 priv const GB_REMOVE: i64 = 2225
 /// Opens the scene whose number was typed.
 priv const GB_SCENE: i64 = 2226
+/// Wheels, curves and LUT in place of the lists.
+priv const GB_DEEP: i64 = 2227
+/// Takes wheels, curves and LUT out of the draft.
+priv const GB_DEEP_CLEAR: i64 = 2228
+priv const GB_LUT_NONE: i64 = 2229
+priv const GB_LUT_IMPORT: i64 = 2230
+/// The chosen LUT into the draft.
+priv const GB_LUT_USE: i64 = 2236
+priv const GB_LUT_REMOVE: i64 = 2237
+priv const GB_LUT_ROW: i64 = 2286
 priv const GB_LESS: i64 = 2231
 priv const GB_MORE: i64 = 2241
 priv const GB_ZERO: i64 = 2246
@@ -112,9 +122,19 @@ priv enum GbRequest {
 }
 
 @derive(Copy, Eq, Show)
-priv enum GbField { Exposure, Contrast, Saturation, Temperature, Tint, Name, Scene }
+priv enum GbField {
+    Exposure, Contrast, Saturation, Temperature, Tint, Name, Scene,
+    /// Lift, power, gain and offset, each with master, red, green and blue.
+    Wheel(u8), WheelSaturation,
+    /// Master, red, green and blue.
+    Curve(u8), LutMix, LutAsset, LutName,
+}
 
-priv const GB_FIELDS: [GbField; 7] = [.Exposure, .Contrast, .Saturation, .Temperature, .Tint, .Name, .Scene]
+/// The first `GB_PARAMS` have buttons beside them.
+priv const GB_FIELDS: [GbField; 31] = [.Exposure, .Contrast, .Saturation, .Temperature, .Tint, .Name, .Scene,
+    .Wheel(0), .Wheel(1), .Wheel(2), .Wheel(3), .Wheel(4), .Wheel(5), .Wheel(6), .Wheel(7),
+    .Wheel(8), .Wheel(9), .Wheel(10), .Wheel(11), .Wheel(12), .Wheel(13), .Wheel(14), .Wheel(15),
+    .WheelSaturation, .Curve(0), .Curve(1), .Curve(2), .Curve(3), .LutMix, .LutAsset, .LutName]
 
 @derive(Copy, Eq, Show)
 priv struct GbFlight {
@@ -166,6 +186,12 @@ priv struct GbState {
     note: str = ""
     /// The picture beside the draft. It changes nothing in the show.
     look: GpLook = GpLook {}
+    /// The page shows wheels, curves and LUT. Not together with the picture.
+    deep: bool = false
+    /// The chosen LUT.
+    lut: u64 = 0
+    lut_asset: str = ""
+    lut_name: str = ""
 }
 
 /// `token` must be a fresh number, so that an old answer fits no new command.
@@ -194,7 +220,7 @@ priv fn gb_param(field: GbField) -> Option<freemix.ui.GradeEditorParam> {
         .Saturation => .Some(.Saturation),
         .Temperature => .Some(.Temperature),
         .Tint => .Some(.Tint),
-        .Name | .Scene => .None,
+        _ => .None,
     }
 }
 
@@ -231,6 +257,7 @@ priv fn gb_loaded(document: freemix.ui.GradeEditorDocument, v: freemix.protocol.
     -> Result<freemix.ui.GradeEditorDocument, freemix.ui.GradePanelError> {
     let next = freemix.ui.grade_begin_gesture(document)?
     for param in freemix.ui.GRADE_SIMPLE_PARAMS { next = freemix.ui.grade_update_gesture_param(next, param, gb_param_of(param, v))? }
+    next.draft.depth = freemix.ui.grade_desk_picture(v).depth
     freemix.ui.grade_commit_gesture(next)
 }
 
@@ -341,6 +368,8 @@ priv fn gb_refusal(s: GbState, tag: i64) -> str {
             gb_name_refusal(s, 0)
         }
         GB_OVER | GB_RENAME | GB_REMOVE | GB_FOLLOW | GB_LOAD => gb_grade_refusal(s, tag),
+        GB_DEEP => "",
+        GB_DEEP_CLEAR | GB_LUT_NONE | GB_LUT_USE | GB_LUT_IMPORT | GB_LUT_REMOVE => gb_deep_refusal(s, tag),
         GB_SCENE => {
             if s.source.is_none() && !s.foreign { return GB_READING.clone() }
             if gb_scene_number(s).is_none() { "Type the number of a scene. / Escribe el número de una escena." } else { "" }
@@ -354,6 +383,7 @@ priv fn gb_refusal(s: GbState, tag: i64) -> str {
         _ => {
             if tag >= GP_OPEN && tag <= GP_AGAIN { return gp_refusal(s, tag) }
             if gb_at(tag, GB_LOOK, GB_LOOKS).is_some() { return gb_target_refusal(s, true) }
+            if gb_at(tag, GB_LUT_ROW, GB_LUT_ROWS) is .Some(i) { return if s.luts_page * GB_LUT_ROWS + i < count.2 { "" } else { last } }
             if gb_nudge(tag) is .Some(way) {
                 if !edit.is_empty() { return edit }
                 return if gb_nudged(s, way.0, way.1).is_some() { "" } else if way.1 == 0 { "This value is neutral already. / Este valor ya es neutro." } else { last }
@@ -532,6 +562,7 @@ priv fn gb_take(mut s: GbState, source: GbSource) {
         if s.editor.is_none() && !source.rows.is_empty() { gb_choose(mut s, source.rows[0].target) }
     }
     if s.grade != 0 && gb_grade_of(s, s.grade).is_none() { s.grade = 0 }
+    if s.lut != 0 && !(source.luts.any { row => row.lut == s.lut }) { s.lut = 0 }
     while s.rows_page > 0 && s.rows_page * GB_ROWS >= source.rows.len() { s.rows_page -= 1 }
     while s.grades_page > 0 && s.grades_page * GB_GRADE_ROWS >= source.grades.len() { s.grades_page -= 1 }
     while s.luts_page > 0 && s.luts_page * GB_LUT_ROWS >= source.luts.len() { s.luts_page -= 1 }
@@ -597,7 +628,8 @@ priv fn gb_question(s: GbState, operation: freemix.protocol.GradeDeskOperation) 
             }
         }
         .LibraryRemove { .. } => "Press again to remove the grade from the library. / Pulsa otra vez para quitar el color de la biblioteca.",
-        .LibraryAdd { .. } => "",
+        .LutRemove { .. } => "Press again to remove the LUT from the show. / Pulsa otra vez para quitar la LUT del proyecto.",
+        .LibraryAdd { .. } | .LutImport { .. } => "",
     }
 }
 
@@ -638,6 +670,8 @@ priv fn gb_library_command(s: GbState, tag: i64) -> Option<freemix.protocol.Grad
     match tag {
         GB_RENAME => .Some(freemix.protocol.GradeDeskCommand { operation: .LibraryEdit { grade: s.grade, name: .Some(s.name.clone()), values: .None } }),
         GB_REMOVE => .Some(freemix.protocol.GradeDeskCommand { operation: .LibraryRemove { grade: s.grade } }),
+        GB_LUT_IMPORT => .Some(gb_lut_import(s)),
+        GB_LUT_REMOVE => .Some(freemix.protocol.GradeDeskCommand { operation: .LutRemove { lut: s.lut } }),
         _ => .None,
     }
 }
@@ -661,7 +695,15 @@ priv fn gb_press(mut s: GbState, tag: i64, now: u64) {
         GB_LUTS_BACK => { s.luts_page -= 1 }
         GB_LUTS_NEXT => { s.luts_page += 1 }
         GB_SCENE => if gb_scene_number(s) is .Some(scene) { let _ = gb_open(mut s, scene) }
-        GB_KEEP | GB_UNDO | GB_REDO | GB_COPY | GB_PASTE | GB_NEUTRAL | GB_LOAD | GB_STORE_A | GB_STORE_B => gb_draft_press(mut s, tag),
+        GB_KEEP | GB_UNDO | GB_REDO | GB_COPY | GB_PASTE | GB_NEUTRAL | GB_LOAD | GB_STORE_A | GB_STORE_B | GB_DEEP_CLEAR | GB_LUT_NONE | GB_LUT_USE => gb_draft_press(mut s, tag),
+        GB_DEEP => {
+            s.deep = !s.deep
+            if s.deep { s.look.open = false }
+        }
+        GP_OPEN => {
+            s.deep = false
+            gp_press(mut s, tag)
+        }
         _ => {
             if tag >= GP_OPEN && tag <= GP_AGAIN { return gp_press(mut s, tag) }
             if gb_at(tag, GB_ROW, GB_ROWS) is .Some(i) {
@@ -674,6 +716,11 @@ priv fn gb_press(mut s: GbState, tag: i64, now: u64) {
                 let at = s.grades_page * GB_GRADE_ROWS + i
                 let id: u64 = if s.source is .Some(source) && at < source.grades.len() { source.grades[at].grade } else { 0 }
                 gb_choose_grade(mut s, id)
+                return
+            }
+            if gb_at(tag, GB_LUT_ROW, GB_LUT_ROWS) is .Some(i) {
+                let at = s.luts_page * GB_LUT_ROWS + i
+                if s.source is .Some(source) && at < source.luts.len() { s.lut = source.luts[at].lut }
                 return
             }
             if gb_nudge(tag) is .Some(way) {
@@ -742,6 +789,7 @@ priv fn gb_draft_press(mut s: GbState, tag: i64) {
         GB_NEUTRAL => freemix.ui.grade_reset_section(document, .All),
         GB_STORE_A => freemix.ui.grade_save_slot(document, 0),
         GB_STORE_B => freemix.ui.grade_save_slot(document, 1),
+        GB_DEEP_CLEAR | GB_LUT_NONE | GB_LUT_USE => freemix.ui.grade_set_depth(document, gb_deep_pressed(s, tag)),
         _ => if gb_grade_of(s, s.grade) is .Some(row) { gb_loaded(document, row.values) } else { return },
     }
     let .Ok(next) = e.take(made) else {
@@ -770,7 +818,7 @@ priv fn gb_value_text(field: GbField, v: freemix.protocol.GradeDeskValues) -> st
         .Saturation => designer_decimal(v.saturation.to_i64(), 1),
         .Temperature => "${v.temperature}",
         .Tint => designer_decimal(v.tint.to_i64(), 1),
-        .Name | .Scene => "",
+        _ => gb_deep_text(field, v),
     }
 }
 
@@ -779,6 +827,8 @@ priv fn gb_field_text(s: GbState, field: GbField) -> str {
     match field {
         .Name => s.name.clone(),
         .Scene => s.number.clone(),
+        .LutAsset => s.lut_asset.clone(),
+        .LutName => s.lut_name.clone(),
         _ => if s.editor.is_some() { gb_value_text(field, s.values) } else { "" },
     }
 }
@@ -794,7 +844,8 @@ priv fn gb_saved_text(s: GbState, field: GbField) -> str {
 /// Whether the field can be typed in now.
 priv fn gb_field_open(s: GbState, field: GbField) -> bool {
     match field {
-        .Name => gb_base_refusal(s).is_empty(),
+        .Name | .LutAsset | .LutName => gb_base_refusal(s).is_empty(),
+        .LutMix => gb_edit_refusal(s).is_empty() && s.values.depth is .Some(depth) && depth.lut.is_some(),
         .Scene => s.source.is_some() && !s.foreign,
         _ => gb_edit_refusal(s).is_empty(),
     }
@@ -810,6 +861,7 @@ priv fn gb_field_need(field: GbField) -> str {
         .Tint => "Tint is -100 to 100 percent. / El tinte va de -100 a 100 por ciento.",
         .Name => "The name is too long. / El nombre es demasiado largo.",
         .Scene => "Type the number of a scene. / Escribe el número de una escena.",
+        _ => gb_deep_need(field),
     }
 }
 
@@ -835,7 +887,7 @@ priv fn gb_typed(field: GbField, text: str, now: freemix.protocol.GradeDeskValue
             out.temperature = value.to_u32()
         }
         .Tint => { out.tint = value.to_i32() }
-        .Name | .Scene => return .None,
+        _ => return .None,
     }
     if out.drawable() { .Some(out) } else { .None }
 }
@@ -860,6 +912,14 @@ priv fn gb_type(mut s: GbState, field: GbField, text: str) -> bool {
             s.number = if long { "" } else { text.clone() }
             return !long
         }
+        .LutAsset => {
+            s.lut_asset = if long { "" } else { text.clone() }
+            return !long
+        }
+        .LutName => {
+            s.lut_name = if long { "" } else { text.clone() }
+            return !long
+        }
         _ => {},
     }
     let ok = !long && gb_type_value(mut s, field, text)
@@ -869,14 +929,17 @@ priv fn gb_type(mut s: GbState, field: GbField, text: str) -> bool {
 }
 
 priv fn gb_type_value(mut s: GbState, field: GbField, text: str) -> bool {
-    let .Some(param) = gb_param(field) else { return false }
     let .Some(e) = s.editor.clone() else { return false }
-    let .Some(wanted) = gb_typed(field, text, s.values) else { return false }
+    let param = gb_param(field)
+    let typed = if param.is_some() { gb_typed(field, text, s.values) } else { gb_deep_typed(field, text, s.values) }
+    let .Some(wanted) = typed else { return false }
     let document = e.document.clone()
     if s.typing == .Some((field, document.generation)) {
         if freemix.ui.grade_undo(document) is .Ok(before) { document = before.clone() }
     }
-    let .Ok(next) = e.take(freemix.ui.grade_set_param(document, param, gb_param_of(param, wanted))) else { return false }
+    let made = if param is .Some(p) { freemix.ui.grade_set_param(document, p, gb_param_of(p, wanted)) }
+        else { freemix.ui.grade_set_depth(document, wanted.depth) }
+    let .Ok(next) = e.take(made) else { return false }
     let mark: Option<(GbField, u64)> = if next.document.draft != document.draft { Option.Some((field, next.document.generation)) } else { Option.None }
     gb_hold(mut s, .Some(move next))
     s.typing = mark

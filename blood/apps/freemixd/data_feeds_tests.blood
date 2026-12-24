@@ -295,6 +295,12 @@ test "data feeds: a file reaches the bound title as one guarded engine command" 
             let .Some(job) = DataFeeds.next_job() else { assert false; return }
             DataFeeds.finish_job(job.run())
             feed_turn_at(mut desk, launch, 200)
+            // A file counts once a second look finds it the same.
+            assert DataFeeds.ready() is .None
+            feed_turn_at(mut desk, launch, 300)
+            let .Some(second) = DataFeeds.next_job() else { assert false; return }
+            DataFeeds.finish_job(second.run())
+            feed_turn_at(mut desk, launch, 400)
             let .Some(batch) = DataFeeds.ready() else { assert false; return }
             assert batch.current(show) && batch.binding.generation == 4
             match batch.command {
@@ -308,7 +314,7 @@ test "data feeds: a file reaches the bound title as one guarded engine command" 
             assert !batch.current(feed_show(5, 9))
             assert DataFeeds.settle(batch.id, batch.outcome(feed_show(4, 10), .None))
             assert !DataFeeds.settle(batch.id, .Conflict)
-            feed_turn_at(mut desk, launch, 300)
+            feed_turn_at(mut desk, launch, 500)
             assert DataFeeds.ready() is .None
             assert DataFeeds.report().provider is .Some(done) && done.links[0].title_revision == 10
         }
@@ -443,10 +449,10 @@ test "data feeds: the push route refuses browsers and never answers with data" {
 
 test "data feeds: closing ends both workers" {
     let launch = feed_launch("scores")?
-    provide { std.tasks.PoolTasks, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()), DataFeeds.Live(launch), FeedSecrets(launch) } {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()), DataFeeds.Live(launch), FeedSecrets(launch), freemix.data.ProviderStreams.Live } {
         provide { freemix.data.ProviderIo.Live } {
             let (desk_done, reader_done) = scope {
-                let desk = fork { feed_desk_worker(launch) }
+                let desk = fork { feed_desk_turns(launch) }
                 let reader = fork { feed_read_jobs() }
                 DataFeeds.bind(feed_targets(DataFeeds.wanted(), feed_show(4, 9)))
                 DataFeeds.tick(0)

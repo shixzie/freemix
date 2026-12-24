@@ -75,8 +75,25 @@ priv fn tb_event_title(event: u64) -> freemix.ui.GuideText {
         4 => tb_text("Plays to its end", "Llega a su final"), 5 => tb_text("Frames after its start", "Fotogramas desde el inicio"),
         6 => tb_text("Frames before its end", "Fotogramas antes del final"), 7 => tb_text("Clock completes", "El reloj termina"),
         8 => tb_text("Clock reaches a time", "El reloj llega a un tiempo"), 9 => tb_text("Clock has time left", "Al reloj le queda un tiempo"),
+        11 => tb_text("Guest connects", "Se conecta el invitado"), 12 => tb_text("Guest disconnects", "Se desconecta el invitado"),
+        13 => tb_text("Becomes the active speaker", "Pasa a ser quien habla"), 14 => tb_text("Stops being the active speaker", "Deja de ser quien habla"),
+        15 => tb_text("Goes to a mix or output", "Va a una mezcla o salida"), 16 => tb_text("Leaves a mix or output", "Sale de una mezcla o salida"),
         _ => tb_text("Replay ends", "Termina la repetición"),
     }
+}
+
+priv fn tb_place_name(place: freemix.protocol.TriggerEditPlace) -> freemix.ui.GuideText {
+    match place {
+        .Program => tb_text("Program", "Programa"), .Mix { mix } => tb_text("mix ${mix}", "mezcla ${mix}"),
+        .Output { output } => tb_text("output ${output}", "salida ${output}"),
+    }
+}
+
+/// The menu of places. Beside most events it is a condition.
+priv fn tb_place_title(index: u64, placed: bool) -> freemix.ui.GuideText {
+    let .Some(place) = tb_place_at(index) else { return if placed { tb_text("Choose where", "Elige dónde") } else { tb_text("Anywhere", "En todas partes") } }
+    let name = tb_place_name(place)
+    if placed { name } else { tb_text("Only in ${name.en}", "Solo en ${name.es}") }
 }
 
 priv fn tb_event_text(event: freemix.protocol.TriggerEditEvent) -> freemix.ui.GuideText {
@@ -88,17 +105,24 @@ priv fn tb_event_text(event: freemix.protocol.TriggerEditEvent) -> freemix.ui.Gu
         .CountdownCompleted { clock } => tb_text("${clock} completes", "${clock} termina"),
         .CountdownTime { clock, value_ms } => tb_text("${clock} reaches ${designer_decimal(value_ms, 3)} s", "${clock} llega a ${designer_decimal(value_ms, 3)} s"),
         .CountdownRemaining { clock, remaining_ms } => tb_text("${clock} has ${designer_decimal(remaining_ms, 3)} s left", "A ${clock} le quedan ${designer_decimal(remaining_ms, 3)} s"),
+        .CallConnected => tb_event_title(11), .CallDisconnected => tb_event_title(12), .SpeakerStarted => tb_event_title(13), .SpeakerStopped => tb_event_title(14),
+        .Entered { place } => tb_text("Goes to ${tb_place_name(place).en}", "Va a ${tb_place_name(place).es}"),
+        .Left { place } => tb_text("Leaves ${tb_place_name(place).en}", "Sale de ${tb_place_name(place).es}"),
     }
 }
 
 /// When a rule runs, beside its number.
 priv fn tb_rule_text(rule: freemix.protocol.TriggerEditRule) -> freemix.ui.GuideText {
     let when = tb_event_text(rule.event)
+    if rule.while_in is .Some(place) {
+        let name = tb_place_name(place)
+        when = tb_text("${when.en}, only in ${name.en}", "${when.es}, solo en ${name.es}")
+    }
     if rule.delay_frames == 0 { when } else { tb_text("${when.en}, +${rule.delay_frames} frames", "${when.es}, +${rule.delay_frames} fotogramas") }
 }
 
 priv fn tb_shortcut_name(data: TbData, shortcut: u64) -> freemix.ui.GuideText {
-    for row in data.shortcuts { if row.id == shortcut { return tb_text(row.name, row.name) } }
+    for row in data.shortcuts { if row.id == shortcut { return if row.own { tb_text("${row.name} (this input)", "${row.name} (esta entrada)") } else { tb_text(row.name, row.name) } } }
     tb_text("Shortcut ${shortcut}", "Atajo ${shortcut}")
 }
 
@@ -316,12 +340,13 @@ priv fn tb_menu_title(tag: i64) -> freemix.ui.GuideText {
 }
 
 /// The page's menus and text fields, for the window's Help.
-priv const TB_FIELD_IDS: [str; 7] = ["trigger.input", "trigger.event", "trigger.amount", "trigger.shortcut", "trigger.clock", "trigger.delay", "trigger.pause"]
+priv const TB_FIELD_IDS: [str; 8] = ["trigger.input", "trigger.event", "trigger.amount", "trigger.place", "trigger.shortcut", "trigger.clock", "trigger.delay", "trigger.pause"]
 
 priv fn tb_field_name(id: str) -> freemix.ui.GuideText {
     match id {
         "trigger.input" => tb_text("Input whose rules are shown", "Entrada cuyas reglas se muestran"), "trigger.event" => tb_text("When the rule runs", "Cuándo se ejecuta la regla"),
         "trigger.amount" => tb_text("Frames or seconds of the event", "Fotogramas o segundos del evento"), "trigger.shortcut" => tb_text("Shortcut to run", "Atajo que se ejecuta"),
+        "trigger.place" => tb_text("Where the input has to be", "Dónde tiene que estar la entrada"),
         "trigger.clock" => tb_text("Name of the clock", "Nombre del reloj"), "trigger.delay" => tb_text("Delay, frames", "Retardo, fotogramas"),
         "trigger.pause" => tb_text("Pause after running, frames", "Pausa tras ejecutar, fotogramas"),
         _ => tb_fine(),
@@ -333,7 +358,8 @@ priv fn tb_field_help(id: str) -> freemix.ui.GuideText {
         "trigger.input" => tb_text("Its number of rules is in brackets. A dot marks inputs with armed rules.", "Entre paréntesis, su número de reglas. Un punto marca las entradas con reglas armadas."),
         "trigger.event" => tb_text("What has to happen to this input.", "Lo que tiene que pasar con esta entrada."),
         "trigger.amount" => tb_text("Frames for a clip, seconds for a clock, for example 12.5.", "Fotogramas para un clip, segundos para un reloj, por ejemplo 12,5."),
-        "trigger.shortcut" => tb_text("A shortcut of the show. The Shortcuts page says what it does.", "Un atajo del proyecto. La página Atajos dice qué hace."),
+        "trigger.shortcut" => tb_text("A shortcut of the show. One that acts on the selected input acts on this input here, and on the copy after duplicating it.", "Un atajo del proyecto. Si actúa sobre la entrada seleccionada, aquí actúa sobre esta entrada, y sobre la copia al duplicarla."),
+        "trigger.place" => tb_text("The mix or output of the event. For other events, the rule only acts while the input is there.", "La mezcla o salida del evento. En otros eventos, la regla solo actúa mientras la entrada esté ahí."),
         "trigger.clock" => tb_text("The exact name of a timer of this title.", "El nombre exacto de un temporizador de este título."),
         "trigger.delay" => tb_text("Frames between the event and the shortcut, 0 to 90000.", "Fotogramas entre el evento y el atajo, de 0 a 90000."),
         "trigger.pause" => tb_text("After running, ignore the event for this many frames, 0 to 90000.", "Tras ejecutar, ignorar el evento durante estos fotogramas, de 0 a 90000."),

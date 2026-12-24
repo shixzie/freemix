@@ -1,7 +1,8 @@
 namespace freemixd_main
 
 // Opt-in control surfaces. MIDI input becomes ordinary mixer and shortcut
-// commands, and motors, lamps and local OSC displays follow the realized show.
+// commands, and motors, lamps, OSC displays and network tally follow the
+// realized show. Replay is in surface_replay.blood, sockets in surface_net.blood.
 // Everything runs in the reactor, does a bounded amount of work and never
 // waits. Reports hold only counts.
 
@@ -18,7 +19,7 @@ pub fn SurfaceOpenError.message(e: SurfaceOpenError) -> str {
         .Run => "the control surface has no run number"
         .Layout => "the control surface layout could not be used"
         .Midi => "this daemon has no MIDI support for the control surface file"
-        .Socket => "could not open a local UDP socket for control surface feedback"
+        .Socket => "could not open a UDP socket for control surface feedback"
     }
 }
 
@@ -28,6 +29,10 @@ pub fn SurfaceOpenError.message(e: SurfaceOpenError) -> str {
 pub service SurfaceMidi default SurfaceMidi.Off {
     /// False when MIDI is not available. A device that is absent is no error.
     fn open(ports: [(u64, str)]) -> bool
+    /// Opens without a device, to see which there are.
+    fn watch() -> bool
+    /// The devices that are plugged in, while it is open.
+    fn names() -> Vec<str>
     fn connection(slot: u64) -> Option<u64>
     /// Up to `max` waiting bytes.
     fn read(slot: u64, generation: u64, max: u64) -> Vec<u8>
@@ -38,6 +43,8 @@ pub service SurfaceMidi default SurfaceMidi.Off {
 
 pub layer SurfaceMidi.Off: SurfaceMidi {
     fn open(ports: [(u64, str)]) -> bool { false }
+    fn watch() -> bool { false }
+    fn names() -> Vec<str> { [] }
     fn connection(slot: u64) -> Option<u64> { .None }
     fn read(slot: u64, generation: u64, max: u64) -> Vec<u8> { [] }
     fn send(slot: u64, generation: u64, bytes: [u8]) -> bool { false }
@@ -48,6 +55,8 @@ pub layer SurfaceMidi.Off: SurfaceMidi {
 /// owns it: `surface_view(core, media, targets)`.
 pub service SurfaceShow {
     fn read_surface(targets: [freemix.automation.SurfaceFader]) -> freemix.automation.SurfaceView
+    /// In the order asked, and nothing for an input that is gone.
+    fn input_names(inputs: [freemix.types.InputId]) -> Vec<Option<str>>
 }
 
 /// `None` leaves surfaces off. `run` must differ between daemon runs, because
@@ -63,18 +72,32 @@ pub struct SurfaceReport {
     pub unsent: u64 = 0
     pub input: freemix.automation.SurfaceStats = freemix.automation.SurfaceStats {}
     pub turns: freemix.automation.SurfaceKnobStats = freemix.automation.SurfaceKnobStats {}
+    pub wheels: freemix.automation.SurfaceWheelStats = freemix.automation.SurfaceWheelStats {}
+    /// Motions of a deck that wheels started.
+    pub motions: u64 = 0
+    pub tally_sent: u64 = 0
+    pub tally_unsent: u64 = 0
 }
 
-/// Faders, buttons and lamps, and beside them the encoders of the same devices.
-priv struct SurfaceParts { desk: freemix.automation.SurfaceDesk, knobs: freemix.automation.SurfaceKnobs }
+/// Faders, buttons and lamps, and beside them the encoders and wheels of the
+/// same devices, and the tally displays.
+priv struct SurfaceParts {
+    desk: freemix.automation.SurfaceDesk
+    knobs: freemix.automation.SurfaceKnobs
+    wheels: freemix.automation.SurfaceWheels
+    tallies: freemix.automation.SurfaceTallies
+    screens: freemix.automation.SurfaceScreens
+    replay: bool
+}
 
 priv struct SurfaceState {
     parts: Option<SurfaceParts> = .None
     targets: Vec<freemix.automation.SurfaceFader> = []
-    /// Sends OSC and is never read, so nothing can be answered or reflected.
-    socket: Option<i32> = .None
+    sockets: SurfaceSockets = SurfaceSockets {}
+    moving: Vec<SurfaceMoving> = []
     report: SurfaceReport = SurfaceReport {}
     frame: Option<u64> = .None
+    told_ms: Option<u64> = .None
     polled_ms: Option<u64> = .None
     late: bool = false
     next_request: u64 = 0
@@ -88,47 +111,39 @@ pub service ControlSurface {
     fn close()
 }
 
-priv fn surface_socket() -> i32 needs { std.sys.Net } fails { SurfaceOpenError } {
-    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0)) catch { _ => fail SurfaceOpenError.Socket }
-    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
-        std.sys.Net.close_quiet(move fd)
-        fail SurfaceOpenError.Socket
-    }
-    std.os.into_raw(move fd)
-}
-
 priv fn surface_open(mut s: SurfaceState, plan: freemix.automation.SurfacePlan)
-    needs { std.sys.Net, SurfaceMidi } fails { SurfaceOpenError } {
+    needs { std.sys.Net, std.os.Libc, SurfaceMidi, SurfaceBook } fails { SurfaceOpenError } {
     let layout = plan.layout
     let desk = freemix.automation.SurfaceDesk.new(layout) catch { _ => fail SurfaceOpenError.Layout }
     let ports: Vec<(u64, str)> = []
-    let osc = false
     for i in 0..layout.devices.len() {
-        match layout.devices[i].link {
-            .Midi { name } => ports.push((i, name.clone()))
-            .Osc { .. } => osc = true
-        }
+        if layout.devices[i].link is .Midi { name } { ports.push((i, name.clone())) }
     }
     if !ports.is_empty() && !SurfaceMidi.open(ports) { fail SurfaceOpenError.Midi }
-    if osc {
-        match (try surface_socket()) {
-            .Ok(raw) => s.socket = .Some(raw)
-            .Err(why) => {
-                SurfaceMidi.close()
-                fail why
-            }
+    // Without a device yet, to tell the operator which ones could be set up.
+    if ports.is_empty() && SurfaceBook.enabled() { let _ = SurfaceMidi.watch() }
+    match (try surface_sockets(plan)) {
+        .Ok(sockets) => s.sockets = sockets
+        .Err(why) => {
+            SurfaceMidi.close()
+            fail why
         }
     }
     let knobs = freemix.automation.SurfaceKnobs.new(plan)
     let targets = desk.targets()
     knobs.add_targets(mut targets)
+    let screens = freemix.automation.SurfaceScreens.new(plan)
+    screens.add_targets(mut targets)
     s.targets = targets
     s.report.devices = layout.devices.len()
-    s.parts = .Some(SurfaceParts { desk, knobs })
+    s.parts = .Some(SurfaceParts {
+        desk, knobs, wheels: freemix.automation.SurfaceWheels.new(plan), tallies: freemix.automation.SurfaceTallies.new(plan), screens, replay: plan.uses_replay(),
+    })
 }
 
-priv fn surface_payload(command: freemix.automation.SurfaceCommand) -> freemix.protocol.CommandPayload {
-    match command {
+priv fn surface_payload(command: freemix.automation.SurfaceCommand) -> Option<freemix.protocol.CommandPayload> {
+    let payload: freemix.protocol.CommandPayload = match command {
+        .Replay(_) => return .None
         .Shortcut { shortcut } => .Shortcut { operation: .Invoke { shortcut, selected: .None } }
         .Gain { target, gain_millidb } => .Mixer { operation: match target {
             .Strip(input) => .Strip { input: freemix.protocol.WireInputId { value: input.value }, change: .Gain { gain_millidb } }
@@ -143,15 +158,17 @@ priv fn surface_payload(command: freemix.automation.SurfaceCommand) -> freemix.p
             .Aux(aux) => .Aux { aux, change: .Mute { muted } }
         } }
     }
+    .Some(payload)
 }
 
 /// Returns the new revision when the authority accepted the order. It checks
 /// the role again, for a shortcut against every action in it.
 priv fn surface_submit(order: freemix.automation.SurfaceOrder, id: str, expected: Option<u64>) -> Option<u64>
     needs { freemix.ingress.Authority } {
+    let .Some(payload) = surface_payload(order.command) else { return .None }
     let command = freemix.protocol.CommandMessage {
         protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
-        expected_revision: expected, deadline_ms: .None, payload: surface_payload(order.command),
+        expected_revision: expected, deadline_ms: .None, payload,
     }
     let caller = freemix.ingress.CallerContext {
         principal_id: SURFACE_PRINCIPAL_ID, session_id: SURFACE_PRINCIPAL_ID, role: if order.operator { .Operator } else { .Audio },
@@ -162,52 +179,70 @@ priv fn surface_submit(order: freemix.automation.SurfaceOrder, id: str, expected
     }
 }
 
-priv fn surface_send(socket: Option<i32>, link: freemix.automation.SurfaceLink, message: freemix.automation.SurfaceMessage) -> bool
+priv fn surface_send(sockets: SurfaceSockets, link: freemix.automation.SurfaceLink, message: freemix.automation.SurfaceMessage) -> bool
     needs { std.sys.Net, SurfaceMidi } {
-    match link {
-        .Midi { .. } => SurfaceMidi.send(message.device, message.generation, message.bytes.view_of())
-        .Osc { port } => {
-            let .Some(raw) = socket else { return false }
-            let fd = std.os.from_raw(raw)
-            let sent = try std.sys.Net.send_to(fd, std.sys.SocketAddr.localhost(port), message.bytes.view_of())
-            let _ = std.os.into_raw(move fd)
-            sent is .Ok(count) && count == message.bytes.len()
-        }
-    }
+    if link.is_midi() { return SurfaceMidi.send(message.device, message.generation, message.bytes.view_of()) }
+    surface_datagram(sockets, link.addresses().view_of(), message.bytes.view_of())
 }
 
-priv fn surface_poll(mut s: SurfaceState, mut desk: freemix.automation.SurfaceDesk, mut knobs: freemix.automation.SurfaceKnobs, run: u64, now_ms: u64)
-    needs { std.sys.Net, SurfaceMidi, SurfaceShow, freemix.ingress.Authority } {
+priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now_ms: u64)
+    needs { std.sys.Net, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, freemix.ingress.Authority } {
     if s.polled_ms is .Some(last) && now_ms.saturating_sub(last) > SURFACE_STALL_MS { s.late = true }
     s.polled_ms = .Some(now_ms)
     let waiting = false
     let connected: u64 = 0
-    for i in 0..desk.layout.devices.len() {
-        let midi = desk.layout.devices[i].link is .Midi { .. }
+    let learning = SurfaceBook.learning()
+    let there: Vec<bool> = []
+    for i in 0..parts.desk.layout.devices.len() {
+        let midi = parts.desk.layout.devices[i].link.is_midi()
         let generation: Option<u64> = if midi { SurfaceMidi.connection(i) } else { .Some(1) }
-        desk.connection(i, generation, now_ms)
-        knobs.connection(i, generation)
+        parts.desk.connection(i, generation, now_ms)
+        parts.knobs.connection(i, generation)
+        parts.wheels.connection(i, generation)
+        parts.screens.connection(i, generation)
+        there.push(generation.is_some())
         let .Some(current) = generation else { continue }
         connected += 1
         if !midi { continue }
         let bytes = SurfaceMidi.read(i, current, freemix.automation.SURFACE_READ_BYTES)
         if bytes.is_empty() { continue }
+        // While the operator teaches a control it must not move the show.
+        if learning.is_some() && parts.desk.layout.devices[i].link is .Midi { name } && learning == .Some(name.clone()) {
+            SurfaceBook.heard(bytes.view_of(), now_ms)
+            continue
+        }
         waiting = true
-        desk.receive(i, current, bytes.view_of(), now_ms)
-        knobs.receive(i, current, bytes.view_of(), now_ms)
+        parts.desk.receive(i, current, bytes.view_of(), now_ms)
+        parts.knobs.receive(i, current, bytes.view_of(), now_ms)
+        parts.wheels.receive(i, current, bytes.view_of(), now_ms)
     }
     s.report.connected = connected
+    surface_tell(mut s, there, now_ms)
 
     let view = SurfaceShow.read_surface(s.targets)
     // The reactor turns several times in a frame. Input waits and merges.
     if s.frame == .Some(view.frame) { return }
     s.frame = .Some(view.frame)
+    let replay: Option<freemix.automation.SurfaceReplayView> = .None
+    if parts.replay {
+        surface_settle(mut s.moving, mut parts.wheels)
+        replay = SurfaceReplay.read_replay(parts.desk.wants_events())
+        view = surface_with_replay(view, replay)
+    }
     let expected = view.revision
     let changed = false
     let room = freemix.automation.SURFACE_GAINS_PER_FRAME
-    for order in desk.orders(view, now_ms, s.late) {
+    for order in parts.desk.orders(view, now_ms, s.late) {
         s.next_request += 1
         if order.command is .Gain { .. } { room = room.saturating_sub(1) }
+        if order.command is .Replay(command) {
+            let (taken, after) = surface_press_replay(order, command, "surface:${run}:${s.next_request}", expected, now_ms)
+            if taken { s.report.accepted += 1 }
+            if after != expected { changed = true }
+            expected = after
+            parts.desk.answered(order, taken)
+            continue
+        }
         let bound: Option<u64> = if order.command is .Shortcut { .. } { .Some(expected) } else { .None }
         let result = surface_submit(order, "surface:${run}:${s.next_request}", bound)
         if result is .Some(revision) {
@@ -217,14 +252,19 @@ priv fn surface_poll(mut s: SurfaceState, mut desk: freemix.automation.SurfaceDe
             // bound to. After anyone else's, the authority refuses it.
             if revision == expected + 1 { expected = revision }
         }
-        desk.answered(order, result.is_some())
+        parts.desk.answered(order, result.is_some())
+    }
+    if parts.replay {
+        // A selection made in this frame already counts for the wheels.
+        parts.wheels.follow(parts.desk.selected())
+        s.report.motions += surface_turn_decks(mut s.moving, mut parts.wheels, view, now_ms, s.late)
     }
     // A turn starts from the level after this frame's faders, and counts only
     // if nobody has changed the show since that level was read.
-    if changed && knobs.waiting() { view = SurfaceShow.read_surface(s.targets) }
+    if changed && parts.knobs.waiting() { view = surface_with_replay(SurfaceShow.read_surface(s.targets), replay) }
     expected = view.revision
     // Also without turns, so that the encoders notice when the show changes.
-    for order in knobs.orders(desk.layout, view, now_ms, s.late, room) {
+    for order in parts.knobs.orders(parts.desk.layout, view, now_ms, s.late, room) {
         s.next_request += 1
         let result = surface_submit(order, "surface:${run}:${s.next_request}", .Some(expected))
         if result is .Some(revision) {
@@ -232,32 +272,83 @@ priv fn surface_poll(mut s: SurfaceState, mut desk: freemix.automation.SurfaceDe
             changed = true
             if revision == expected + 1 { expected = revision }
         }
-        knobs.answered(result.is_some())
+        parts.knobs.answered(result.is_some())
     }
     if !waiting { s.late = false }
-    if changed { view = SurfaceShow.read_surface(s.targets) }
+    if changed { view = surface_with_replay(SurfaceShow.read_surface(s.targets), replay) }
     let failed: Vec<u64> = []
-    for message in desk.feedback(view, now_ms) {
+    for message in parts.desk.feedback(view, now_ms) {
         if failed.contains(message.device) { continue }
-        if surface_send(s.socket, desk.layout.devices[message.device].link, message) {
+        if surface_send(s.sockets, parts.desk.layout.devices[message.device].link, message) {
             s.report.sent += 1
-            knobs.sent(message, now_ms)
+            parts.knobs.sent(message, now_ms)
         } else {
             s.report.unsent += 1
             failed.push(message.device)
         }
     }
-    for device in failed { desk.unsent(device) }
-    s.report.input = desk.stats()
-    s.report.turns = knobs.stats()
+    for device in failed { parts.desk.unsent(device) }
+    surface_send_screens(mut s, mut parts, view, failed, now_ms)
+    let (sent, unsent) = surface_send_tally(s.sockets, mut parts.tallies, view, now_ms)
+    s.report.tally_sent += sent
+    s.report.tally_unsent += unsent
+    s.report.input = parts.desk.stats()
+    s.report.wheels = parts.wheels.stats()
+    s.report.turns = parts.knobs.stats()
+}
+
+/// Tells whoever sets up the surfaces what is plugged in, twice a second.
+priv fn surface_tell(mut s: SurfaceState, there: Vec<bool>, now_ms: u64) needs { SurfaceMidi, SurfaceBook } {
+    if !SurfaceBook.asked(now_ms) { return }
+    if s.told_ms is .Some(last) && now_ms.saturating_sub(last) < 500 { return }
+    s.told_ms = .Some(now_ms)
+    let ports: Vec<str> = []
+    for name in SurfaceMidi.names() {
+        if ports.len() < freemix.protocol.MAX_SURFACE_DESK_PORTS && name.len() <= freemix.protocol.MAX_SURFACE_DESK_NAME { ports.push(name.clone()) }
+    }
+    SurfaceBook.tell(.Some(ports), there, true)
+}
+
+/// Name displays, knob lights and coloured pads, after the motors and lamps.
+priv fn surface_send_screens(mut s: SurfaceState, mut parts: SurfaceParts, view: freemix.automation.SurfaceView, failed: Vec<u64>, now_ms: u64)
+    needs { std.sys.Net, SurfaceMidi, SurfaceShow } {
+    let wanted = parts.screens.wants_names(now_ms)
+    if !wanted.is_empty() { parts.screens.name(SurfaceShow.input_names(wanted), now_ms) }
+    let broken = failed.clone()
+    for message in parts.screens.feedback(view, now_ms) {
+        if broken.contains(message.device) { continue }
+        if surface_send(s.sockets, parts.desk.layout.devices[message.device].link, message) { s.report.sent += 1 } else {
+            s.report.unsent += 1
+            broken.push(message.device)
+        }
+    }
+    for device in broken { parts.screens.unsent(device) }
+}
+
+/// Goes over to an edited file. Every device starts over, so nothing that one
+/// held under the old file goes on.
+priv fn surface_reopen(mut s: SurfaceState, plan: freemix.automation.SurfacePlan) needs { std.sys.Net, std.os.Libc, SurfaceMidi, SurfaceBook } {
+    if s.parts.take() is .Some(parts) {
+        surface_dark(mut s, parts.desk, parts.screens)
+        surface_dark_tally(s.sockets, parts.tallies)
+    }
+    SurfaceMidi.close()
+    surface_close(mut s.sockets)
+    s.sockets = SurfaceSockets {}
+    s.moving = []
+    s.report.connected = 0
+    s.told_ms = .None
+    if (try surface_open(mut s, plan)).is_err() { SurfaceBook.tell(.None, [], false) }
 }
 
 /// One try for each lamp, and none after a device has failed.
-priv fn surface_dark(mut s: SurfaceState, desk: freemix.automation.SurfaceDesk) needs { std.sys.Net, SurfaceMidi } {
+priv fn surface_dark(mut s: SurfaceState, desk: freemix.automation.SurfaceDesk, screens: freemix.automation.SurfaceScreens) needs { std.sys.Net, SurfaceMidi } {
     let failed: Vec<u64> = []
-    for message in desk.dark() {
+    let all = desk.dark()
+    for message in screens.dark() { all.push(message.clone()) }
+    for message in all {
         if failed.contains(message.device) { continue }
-        if surface_send(s.socket, desk.layout.devices[message.device].link, message) {
+        if surface_send(s.sockets, desk.layout.devices[message.device].link, message) {
             s.report.sent += 1
         } else {
             s.report.unsent += 1
@@ -267,7 +358,7 @@ priv fn surface_dark(mut s: SurfaceState, desk: freemix.automation.SurfaceDesk) 
 }
 
 pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
-    needs { std.sys.Net, SurfaceMidi, SurfaceShow, freemix.ingress.Authority } {
+    needs { std.sys.Net, std.os.Libc, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, freemix.ingress.Authority } {
     let state: std.sync.Mutex<SurfaceState> = std.sync.Mutex.new(SurfaceState {})
 
     fn open() -> u64 fails { SurfaceOpenError } {
@@ -281,8 +372,9 @@ pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
 
     fn poll_once(now_ms: u64) {
         state.with { mut s =>
+            if config.run != 0 && SurfaceBook.next_plan(now_ms) is .Some(plan) { surface_reopen(mut s, plan) }
             if s.parts.take() is .Some(parts) {
-                surface_poll(mut s, mut parts.desk, mut parts.knobs, config.run, now_ms)
+                surface_poll(mut s, mut parts, config.run, now_ms)
                 s.parts = .Some(move parts)
             }
         }
@@ -293,10 +385,11 @@ pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
     fn close() {
         state.with { mut s =>
             if s.parts.take() is .Some(parts) {
-                surface_dark(mut s, parts.desk)
+                surface_dark(mut s, parts.desk, parts.screens)
+                surface_dark_tally(s.sockets, parts.tallies)
                 SurfaceMidi.close()
             }
-            if s.socket.take() is .Some(raw) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+            surface_close(mut s.sockets)
             s.report.connected = 0
         }
     }

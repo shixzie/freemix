@@ -1,0 +1,41 @@
+namespace freemix.protocol
+
+test "wasm scripts: the largest piece and the longest log fit one line, and bad ones are refused" {
+    let sha256 = std.text.repeat("a", 64)
+    let full: [u8] = std.bytes.of_str(std.text.repeat("x", MAX_SCRIPT_MODULE_PIECE))
+    let piece = ScriptModulePiece { sha256: sha256.clone(), bytes: MAX_SCRIPT_MODULE_BYTES, offset: 0, data: std.enc.base64_str(full, .Standard) }
+    let request = ScriptDeskRequest { request_id: "q", module: .Some(piece.clone()) }
+    let line = encode_client_line(.ScriptDeskRequest(request.clone()))?
+    assert line.len() <= MAX_LINE_BYTES && decode_client_line(line)? == .ScriptDeskRequest(request)
+    let bad: Vec<ScriptDeskRequest> = [
+        ScriptDeskRequest { request_id: "q", script: .Some(1), module: .Some(piece.clone()) },
+        ScriptDeskRequest { request_id: "q", log: .Some(0), module: .Some(piece.clone()) },
+        ScriptDeskRequest { request_id: "q", script: .Some(1), page: 1, log: .Some(0) }]
+    for other in [ScriptModulePiece { sha256: "A", ..piece.clone() }, ScriptModulePiece { bytes: MAX_SCRIPT_MODULE_BYTES + 1, ..piece.clone() },
+        ScriptModulePiece { offset: MAX_SCRIPT_MODULE_BYTES, ..piece.clone() }, ScriptModulePiece { data: "", ..piece.clone() },
+        ScriptModulePiece { data: "${piece.data}AAAA", ..piece.clone() }] {
+        bad.push(ScriptDeskRequest { request_id: "q", module: .Some(other.clone()) })
+    }
+    for req in bad { assert (try req.validate()).is_err() }
+
+    let lines: Vec<ScriptLogLine> = []
+    // Every character of the text needs an escape.
+    for i in 1..=MAX_SCRIPT_LOG_LINES {
+        lines.push(ScriptLogLine { line: std.u64.MAX - 64 + i, run: std.u64.MAX, script: std.u64.MAX, frame: std.u64.MAX, kind: "started",
+            text: std.text.repeat("\"", MAX_SCRIPT_LOG_BYTES) })
+    }
+    let log = sdp_message(.Log { log: ScriptLogPage { lines: lines.clone(), more: true } })
+    log.validate()?
+    assert decode_server_line(encode_server_line(.ScriptDesk(log.clone()))?)? == .ScriptDesk(log.clone())
+    assert log.safe_for(.Operator, false) && !log.safe_for(.Operator, true) && !log.safe_for(.Viewer, false)
+    lines[1].line = lines[0].line
+    assert (try sdp_message(.Log { log: ScriptLogPage { lines, more: false } }).validate()).is_err()
+
+    let state = ScriptModuleState { sha256, received: 5, source: .Some("needs none\n") }
+    let stored = sdp_message(.Module { module: state.clone() })
+    stored.validate()?
+    // The source is for whoever may read scripts.
+    assert stored.safe_for(.Graphics, false) && !stored.safe_for(.Operator, false) && !stored.safe_for(.Admin, true)
+    state.problem = .Some("both")
+    assert (try sdp_message(.Module { module: state }).validate()).is_err()
+}

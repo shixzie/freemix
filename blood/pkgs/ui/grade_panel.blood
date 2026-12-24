@@ -398,6 +398,15 @@ pub fn grade_set_lut(
     Result.Ok(updated)
 }
 
+/// Wheels, curves and the LUT of a show's grade, as one step of undo.
+pub fn grade_set_depth(doc: GradeEditorDocument, depth: Option<freemix.color.GradeDepth>) -> Result<GradeEditorDocument, GradePanelError> {
+    if doc.gesture is .Some(_) { return .Err(.GestureActive) }
+    let next = doc.draft.clone()
+    next.depth = if depth is .Some(d) { d.tidy() } else { .None }
+    if !grade_is_valid(next) { return .Err(.Invalid) }
+    .Ok(grade_commit_change(doc, next))
+}
+
 pub fn grade_set_bypass(doc: GradeEditorDocument, bypass: bool) -> Result<GradeEditorDocument, GradePanelError> {
     if doc.gesture is .Some(_) {
         return Result.Err(GradePanelError.GestureActive)

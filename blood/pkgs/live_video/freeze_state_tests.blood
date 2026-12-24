@@ -36,7 +36,7 @@ test "freeze state: a freeze over the byte limit is refused, and is taken once a
     let format = freemix.sim.sim_video_format(W, H, freemix.types.FPS_30)
     cache.paused.push(PausedPicture { input: vid(3), generation: show.inputs[2].generation, at: 0,
         source: vid(3), source_generation: show.inputs[2].generation, frozen: true,
-        image: .Ok(freemix.types.RawVideo { data: Vec.filled(134_217_728 - W * H * 4 + 1, 0u8), format, pts_ns: 0, duration_ns: 1 }) })
+        image: .Ok(.Codes(freemix.types.RawVideo { data: Vec.filled(134_217_728 - W * H * 4 + 1, 0u8), format, pts_ns: 0, duration_ns: 1 })) })
     show.inputs[0].frozen = true
     for _ in 0..2 {
         cache.reconcile_holds(show, project, [])

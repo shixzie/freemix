@@ -75,6 +75,21 @@ struct TitleFontSlot {
     family: str
     weight: FontWeight
     face: TitleFont
+    /// Tells this file at these axes from any other.
+    mark: u64
+}
+
+/// FNV-1a over eight bytes at a time.
+@overflow(wrap)
+fn bytes_mark(data: [u8], start: u64) -> u64 {
+    let out = start ^ 0xcbf29ce484222325
+    let i: u64 = 0
+    while i < data.len() {
+        out = (out ^ be32(data, i) ^ (be32(data, i + 4) << 32)) * 0x100000001b3
+        out = out ^ (out >> 29)
+        i += 8
+    }
+    (out ^ data.len()) * 0x100000001b3
 }
 
 /// Everything a title draws that its scene only names: decoded images keyed by
@@ -153,21 +168,38 @@ pub fn TitleAssets.add_image(mut assets: TitleAssets, asset: str, move picture: 
 }
 
 /// Parses `bytes` and registers the face, replacing the same family and weight.
+/// A variable face with a weight axis is drawn at `weight`, so one file may be
+/// added for several weights.
 pub fn TitleAssets.add_font(
     mut assets: TitleAssets,
     family: str,
     weight: FontWeight,
     move bytes: Vec<u8>,
 ) fails { TitleAssetError } {
+    assets.add_font_at(family, weight, move bytes, [])?
+}
+
+/// `add_font` with a variable face put at other places on its axes too, such as
+/// `("wdth", 75.0)`. A value for `wght` replaces that of `weight`.
+pub fn TitleAssets.add_font_at(
+    mut assets: TitleAssets, family: str, weight: FontWeight, move bytes: Vec<u8>, axes: [(str, f64)],
+) fails { TitleAssetError } {
     if family.trim().is_empty() { fail TitleAssetError.EmptyName }
+    let mark = bytes_mark(bytes, weight.numeric())
     let face = TitleFont.parse(move bytes)?
+    let values: Vec<(str, f64)> = [("wght", weight.numeric().to_f64())]
+    for axis in axes {
+        mark = bytes_mark(std.bytes.of_str("${axis.0}=${axis.1}"), mark)
+        values.push((axis.0.clone(), axis.1))
+    }
+    face.set_axes(values)?
     let existing: Option<u64> = .None
     let i: u64 = 0
     for slot in assets.fonts {
         if slot.weight == weight && slot.family == family { existing = .Some(i) }
         i += 1
     }
-    let added = TitleFontSlot { family: family.clone(), weight, face: move face }
+    let added = TitleFontSlot { family: family.clone(), weight, face: move face, mark: bytes_mark(std.bytes.of_str(family), mark) }
     match existing {
         .Some(at) => assets.fonts[at] = move added
         .None => {
@@ -176,6 +208,8 @@ pub fn TitleAssets.add_font(
         }
     }
 }
+
+fn TitleAssets.font_marks(assets: TitleAssets) -> Vec<u64> { assets.fonts.map { f => f.mark } }
 
 fn TitleAssets.image_index(assets: TitleAssets, asset: str) -> Option<u64> {
     for i in 0..assets.images.len() {
@@ -224,6 +258,9 @@ pub struct TitleShapeWarning {
 struct FrameNotes {
     diagnostics: Vec<TitleDiagnostic>
     shaping: Vec<TitleShapeWarning>
+    drawings: Vec<TitleDrawingWarning>
+    /// Drawings read by this frame and those before it.
+    art: DrawingCache
 }
 
 const MAX_TITLE_DIAGNOSTICS: u64 = 1_024

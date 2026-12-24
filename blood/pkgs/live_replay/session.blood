@@ -52,7 +52,7 @@ pub fn ReplaySession.attach(mut core: freemix.control.ControlCore, config: LiveR
         settings: freemix.control.public_replay_settings(show.replay_settings),
         cameras: config.store.cameras.map { id => freemix.protocol.WireInputId { value: id.value } },
         decks: deck_ids(show), fps_num: config.fps_num, fps_den: config.fps_den,
-        export_dir: config.export_dir.clone(),
+        export_dir: config.export_dir.clone(), recorded: !config.store.recordings.is_empty(),
     }
     let plan = plan_for(wiring.settings)
     if config.recording != .Some(plan.cameras.clone()) || config.store.max_age_ns != plan.seconds.to_u64() * 1_000_000_000 ||

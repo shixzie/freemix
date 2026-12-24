@@ -1,0 +1,222 @@
+namespace freemix.control
+
+priv fn sk_set(tag: str, source: str, script: u64 = 1) -> freemix.protocol.CommandMessage {
+    pc_cmd(tag, tag, .SetScript { script, spec: freemix.protocol.ScriptSpec { name: "Script ${script}", source: source.clone() }, position: .None })
+}
+
+priv fn sk_row(core: ControlCore, script: u64) -> freemix.protocol.ScriptDeskRow fails { std.NotFound, freemix.protocol.WireError } {
+    let request = freemix.protocol.ScriptDeskRequest { request_id: "list" }
+    let .Some(reply) = editor_script(core, pc_caller(.Operator), request) else { fail std.NotFound {} }
+    // What a client reads after the wire.
+    let line = freemix.protocol.encode_server_line(.ScriptDesk(reply))?
+    let .ScriptDesk(msg) = freemix.protocol.decode_server_line(line)? else { fail std.NotFound {} }
+    let .List { rows } = msg.reply else { fail std.NotFound {} }
+    for row in rows { if row.script == script { return row.clone() } }
+    fail std.NotFound {}
+}
+
+test "script capabilities: each needs the ordinary permissions of its calls" {
+    provide { freemix.auth.AuthGate.Memory } {
+        let expected: Vec<(freemix.protocol.Role, Vec<str>)> = [
+            (.Viewer, ["state", "wait"]), (.Graphics, ["state", "wait", "edit"]), (.Audio, ["state", "wait", "audio"]),
+            (.Operator, ["state", "wait", "switch", "overlays", "scores", "audio", "playback", "record", "stream", "clocks"]),
+        ]
+        for (role, words) in expected { assert caller_script_capabilities(pc_caller(role)).words() == words }
+        assert caller_script_capabilities(pc_caller(.Admin)) == freemix.script.CapabilitySet.full()
+        assert !caller_script_capabilities(input_trigger_caller()).contains(.Edit)
+        for verb in freemix.script.Verb.all() {
+            let whole = script_capability_permissions(verb.capability())
+            assert shortcut_verb_action(verb).required_permissions().is_subset_of(whole)
+        }
+    }
+}
+
+test "script capabilities: an author declares only what their role has, and a refusal changes nothing" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(ControlConfig.demo(), pc_new_project()?)?
+        let graphics = pc_caller(.Graphics)
+        let high = control_submit_at(mut core, graphics, sk_set("high", "needs edit, switch\ntitle_text 2, 1, \"x\"\n"), 1)?
+        assert sc_issue(high) == "forbidden:source:capability_not_permitted"
+        assert high is .Rejected { fields, .. } && fields[0].message.starts_with("line 1:13:")
+        let hole = control_submit_at(mut core, graphics, sk_set("hole", "needs edit\nwait 1\n"), 1)?
+        assert sc_issue(hole).ends_with(":source:undeclared_capability")
+        assert hole is .Rejected { fields, .. } && fields[0].message.starts_with("line 2:1:")
+        assert core.revision() == 0 && core.show().scripts.is_empty()
+        // An operator may not edit scripts at all.
+        assert control_submit_at(mut core, pc_caller(.Operator), sk_set("op", "needs switch\ncut\n"), 1)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+        assert control_submit_at(mut core, graphics, sk_set("ok", "needs edit\ntitle_text 2, 1, \"x\"\n"), 1)? is .Accepted { .. }
+        assert control_submit_at(mut core, pc_caller(.Admin), sk_set("all", "needs edit, switch\ncut\n", 2), 1)? is .Accepted { .. }
+        // An undeclared script within the author's rights saves, and is flagged.
+        assert control_submit_at(mut core, pc_caller(.Admin), sk_set("old", "cut\n", 3), 1)? is .Accepted { .. }
+        assert sk_row(core, 1)?.declared && sk_row(core, 1)?.capabilities == ["edit"]
+        assert sk_row(core, 2)?.capabilities == ["switch", "edit"] && sk_row(core, 2)?.verbs == ["cut"]
+        assert !sk_row(core, 3)?.declared && sk_row(core, 3)?.capabilities == ["switch"]
+    }
+}
+
+test "script capabilities: a declaration survives saving, reopening and undo, and is guarded by revision" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sr_core(["cut 3\n"])?
+        let admin = pc_caller(.Admin)
+        assert !sk_row(core, 1)?.declared
+        let source = "needs switch, wait\ncut 3\nwait 5\n"
+        let stale = sk_set("stale", source)
+        stale.expected_revision = .Some(core.revision() + 1)
+        assert control_submit_at(mut core, admin, stale, 1)? is .Rejected { reason: .Some(.RevisionConflict), .. }
+        assert control_submit_at(mut core, admin, sk_set("set", source), 1)? is .Accepted { .. }
+        let back = recover_control_core(sr_config(), SR_ROOT)?
+        assert back.show().scripts[0].source == source && sk_row(back, 1)?.capabilities == ["wait", "switch"] && sk_row(back, 1)?.declared
+        // The history lasts as long as the session. What it leads to is saved.
+        let .Some(last) = core.snapshot().edit_history.next_undo else { assert false; return }
+        assert control_submit_at(mut core, admin, pc_cmd("undo", "undo", .Undo { expected_edit: last }), 2)? is .Accepted { .. }
+        assert !sk_row(core, 1)?.declared && !sk_row(recover_control_core(sr_config(), SR_ROOT)?, 1)?.declared
+        let .Some(next) = core.snapshot().edit_history.next_redo else { assert false; return }
+        assert control_submit_at(mut core, admin, pc_cmd("redo", "redo", .Redo { expected_edit: next }), 2)? is .Accepted { .. }
+        assert sk_row(core, 1)?.declared && recover_control_core(sr_config(), SR_ROOT)?.show().scripts[0].source == source
+    }
+}
+
+test "script capabilities: a denied call is saved as a typed fault, named in the journal's audit" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sr_core([])?
+        sp_start(mut core, 1, "needs switch, wait, audio\ncut 3\nwait 5\ncut 2\nmute 1\n")?
+        core.script_grants.rows[0].allowed = caller_script_capabilities(pc_caller(.Operator))
+        assert sp_tick(mut core, 1).show.current_program() == .Some(tk_input(3))
+        // As if the starter had never held the right.
+        core.script_grants.rows[0].allowed = freemix.script.CapabilitySet.of([.Switch, .Wait])
+        let trial = core.show()
+        let grants = core.script_grants.clone()
+        let work = freemix.engine.ScriptWork { run: 1, script: 1, frame: 6, resume: true }
+        core.now_frame = 6
+        let .Some(step) = begin_script_step(mut core, mut grants, work, 0) else { assert false; return }
+        assert step.audit.contains("\"outcome\":\"fault\",\"denied\":\"audio\"")
+        core.engine.runtime_update { mut s => s.script_runs = trial.script_runs.clone() }
+        let base = core.revision()
+        assert sp_tick(mut core, 6).show.current_program() == .Some(tk_input(3))
+        assert core.revision() == base + 1 && core.script_grants.rows.is_empty()
+        assert script_playout_status(core.show(), 1, 6) is .Faulted { failure: .Denied, line: 5, column: 1, .. }
+        assert sk_row(core, 1)?.run is .Faulted { failure: .Denied, .. }
+        assert !core.show().script_runs.is_empty() && sp_tick(mut core, 7).show.current_program() == .Some(tk_input(3))
+    }
+}
+
+test "script capabilities: shortcuts and triggers run a script with their own rights" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        for (source, fires) in [("needs switch, wait\nwait 5\ncut 3\n", true), ("needs edit\ntitle_text 2, 1, \"x\"\n", false),
+            ("if false\ntitle_text 2, 1, \"x\"\nend\n", false)] {
+            let project = pc_new_project()?
+            project.scripts = [freemix.model.Script { id: 1, name: "S", source: source.clone() }]
+            project.shortcuts = [freemix.model.Shortcut { id: 1, name: "Run", action: .Script { script: 1 } }]
+            // A trigger that fires the shortcut when input 2 comes on.
+            let core = ControlCore.from_project(ControlConfig.demo(), project)?
+            assert core.arm_input_triggers(freemix.model.InputTriggerConfig { rules: [it_rule(1, 2, .TransitionIn, 1)] }).is_ok()
+            assert control_submit_at(mut core, pc_caller(.Operator), pc_cmd("cut", "cut", .Cut), 1)? is .Accepted { .. }
+            let _ = tick_control(mut core, 1, 33)
+            let outcome = core.input_triggers.reports()[0].outcome.clone()
+            assert (outcome is .Fired { .. }) == fires && (core.script_grants.rows.len() == 1) == fires
+            if fires {
+                assert core.script_grants.rows[0].allowed == caller_script_capabilities(input_trigger_caller())
+                assert !core.script_grants.rows[0].allowed.contains(.Edit) && core.script_grants.rows[0].public_only
+            } else { assert outcome == .Refused { code: "forbidden" } }
+
+            // Pressing it by hand: an operator, then an admin.
+            let hand = ControlCore.from_project(ControlConfig.demo(), project)?
+            let pressed = control_submit_at(mut hand, pc_caller(.Operator), sc_fire("op", 1), 1)?
+            assert (pressed is .Accepted { .. }) == fires
+            if fires {
+                assert hand.script_grants.rows[0].allowed == caller_script_capabilities(pc_caller(.Operator))
+            } else {
+                assert control_submit_at(mut hand, pc_caller(.Admin), sc_fire("admin", 1), 1)? is .Accepted { .. }
+                assert hand.script_grants.rows[0].allowed.contains(.Edit)
+            }
+        }
+    }
+}
+
+test "script capabilities: a held run resumes with the rights of whoever resumes it" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sr_core([])?
+        sp_start(mut core, 1, "needs switch, wait\nwait 5\ncut 3\n")?
+        assert core.script_grants.rows[0].allowed == freemix.script.CapabilitySet.full()
+        let _ = sp_tick(mut core, 1)
+        let back = open_control_project(core, SR_ROOT)?
+        let cmd = recovery_command(back, 1, "go")?
+        assert recovery_submit(mut back, pc_caller(.Operator), cmd)? is .Accepted { .. }
+        assert back.script_grants.rows[0].allowed == caller_script_capabilities(pc_caller(.Operator))
+        assert sp_tick(mut back, 6).show.current_program() == .Some(tk_input(3))
+    }
+}
+
+test "script capabilities: leaving out the declaration does not lift the author's ceiling" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(ControlConfig.demo(), pc_new_project()?)?
+        let graphics = pc_caller(.Graphics)
+        let within = "let p = program\nwait 5\nif p == 1\ntitle_text 2, 1, \"x\"\nend\n"
+        assert control_submit_at(mut core, graphics, sk_set("in", within), 1)? is .Accepted { .. }
+        assert !sk_row(core, 1)?.declared && sk_row(core, 1)?.capabilities == ["state", "wait", "edit"]
+        let base = core.revision()
+        let before = core.show().scripts
+        let cases: Vec<(str, str, str)> = [
+            ("title_text 2, 1, \"x\"\nif false\n  stream_start 1\nend\nrecord_start 1\n", "line 3:3:", "stream_start, which needs stream"),
+            ("wait 1\nrecord_stop 1\n", "line 2:1:", "record_stop, which needs record"),
+            ("cut\n", "line 1:1:", "cut, which needs switch"),
+        ]
+        for i in 0..cases.len() {
+            let (source, place, what) = cases[i]
+            // A new script and an edit of an allowed one are held to the same rule.
+            for script in 1..=2 {
+                let answer = control_submit_at(mut core, graphics, sk_set("over-${i}-${script}", source, script), 1)?
+                assert sc_issue(answer) == "forbidden:source:capability_not_permitted"
+                assert answer is .Rejected { fields, reason: .Some(.PermissionDenied), .. } &&
+                    fields[0].message.starts_with(place) && fields[0].message.ends_with(what)
+            }
+        }
+        assert core.revision() == base && core.show().scripts == before
+        for i in 0..cases.len() {
+            assert control_submit_at(mut core, pc_caller(.Admin), sk_set("admin-${i}", cases[i].0, 2), 1)? is .Accepted { .. }
+        }
+    }
+}
+
+test "script capabilities: a stored script loads and runs, but a lesser role cannot save it again" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let source = "cut 3\n"
+        let core = recover_control_core(sr_config(), sr_stored(source)?)?
+        let base = core.revision()
+        assert sk_row(core, 1)?.capabilities == ["switch"] && !sk_row(core, 1)?.declared
+        assert sc_issue(control_submit_at(mut core, pc_caller(.Graphics), sk_set("same", source), 1)?) == "forbidden:source:capability_not_permitted"
+        assert core.revision() == base
+        assert control_submit_at(mut core, pc_caller(.Operator), pc_cmd("run", "run", .RunScript { script: 1 }), 1)? is .Accepted { .. }
+        assert sp_tick(mut core, 1).show.current_program() == .Some(tk_input(3))
+    }
+}
+
+/// Saves a project that already holds script 1 and gives its folder.
+priv fn sr_stored(source: str) -> str
+    needs { freemix.persistence.ProjectPersistence } fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    let _ = sr_core([source.clone()])?
+    SR_ROOT.clone()
+}
+
+test "script capabilities: an operator's shortcut runs an admin's script with the operator's rights only" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(ControlConfig.demo(), pc_new_project()?)?
+        let admin = pc_caller(.Admin)
+        let operator = pc_caller(.Operator)
+        // The declaration allows more than the text calls.
+        assert control_submit_at(mut core, admin, sk_set("a", "needs switch, edit\ncut 3\n"), 1)? is .Accepted { .. }
+        assert control_submit_at(mut core, admin, sk_set("b", "cut 2\ntitle_text 2, 1, \"x\"\n", 2), 1)? is .Accepted { .. }
+        for id in 1..=2 {
+            let spec = sc_spec("Script ${id}", "F${id + 5}", [])
+            spec.action = .Script { script: id }
+            assert control_submit_at(mut core, admin, sc_cmd("bind${id}", .Create { shortcut: id, spec }), 1)? is .Accepted { .. }
+        }
+        assert control_submit_at(mut core, operator, sc_fire("go", 1), 1)? is .Accepted { .. }
+        assert core.script_grants.rows[0].allowed == caller_script_capabilities(operator) && !core.script_grants.rows[0].allowed.contains(.Edit)
+        assert sp_tick(mut core, 1).show.current_program() == .Some(tk_input(3))
+        let base = core.revision()
+        assert sc_issue(control_submit_at(mut core, operator, sc_fire("no", 2), 2)?) == "forbidden:shortcut:permission_denied"
+        assert core.revision() == base && core.script_grants.rows.is_empty()
+        assert sp_tick(mut core, 2).show.current_program() == .Some(tk_input(3))
+    }
+}

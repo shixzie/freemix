@@ -238,7 +238,7 @@ priv fn set_return_groups(mut a: LiveAudio, p: freemix.model.Project, show: free
         let at = 0u64
         while at < old.len() && old[at].minus != .Some(x) { at += 1 }
         if old.try_remove(at) is .Some(mix) { a.mixes.push(move mix) }
-        else { a.mixes.push(make_mix(p, a.block.len(), .Some(x))?) }
+        else { a.mixes.push(make_mix(p, show, a.block.len(), .Some(x))?) }
     }
     let buses = make_bus_audio(p, show, a.channels, a.mixes, a.block.len())?
     carry_bus_audio(mut buses, a.channels, a.buses, a.channels)

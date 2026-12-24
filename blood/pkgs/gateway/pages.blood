@@ -14,11 +14,18 @@ priv struct Context {
     offset: u64
     /// Reached by a redirect from an accepted action.
     done: bool
+    /// A tally page that gets its lights from a stream instead of reloading.
+    push: bool = false
+    /// The reloading tally page was asked for although there is a stream.
+    plain: bool = false
+    /// The title editor can show a picture of a draft.
+    preview: bool = false
 }
 
 /// This page's address, without the notice of the last action.
 priv fn here(ctx: Context, es: bool, live: bool) -> str {
     let target = url(ctx.path, es, live)
+    if ctx.plain { target.push("&plain=1") }
     if ctx.focus != 0 { return "${target}&input=${ctx.focus}" }
     if (ctx.path == "/titles" || mixer_path(ctx.path)) && ctx.offset != 0 { "${target}&offset=${ctx.offset}" } else { target }
 }
@@ -30,25 +37,39 @@ priv const PAIR_SCRIPT: str = "(()=>{const c=new URLSearchParams(location.hash.s
 
 priv fn script(paired: bool) -> str { if paired { "<script>${PAIR_SCRIPT}</script>" } else { "" } }
 
-/// Allows exactly that script by its hash.
-priv fn script_policy(paired: bool) -> str {
-    if !paired { return "" }
-    let digest = std.crypto.sha256(PAIR_SCRIPT)
-    "; script-src 'sha256-${std.enc.base64_str(digest, .Standard)}'"
+priv fn script_hash(text: str) -> str { " 'sha256-${std.enc.base64_str(std.crypto.sha256(text), .Standard)}'" }
+
+/// Allows exactly the scripts of the page at `path`, by their hashes. Only a
+/// page with a script of its own may connect, and only to this gateway.
+priv fn script_policy(paired: bool, path: str) -> str {
+    let hashes = if paired { script_hash(PAIR_SCRIPT) } else { "" }
+    let own = if path == "/tally" || std.text.starts_with(path, "/tally/") { freemix.webui.tally_page_script() }
+        else if path == "/titles" || path == "/titles/action" { PREVIEW_SCRIPT.clone() } else { "" }
+    if !own.is_empty() { hashes.push(script_hash(own)) }
+    if hashes.is_empty() { return "" }
+    "; script-src${hashes}${if own.is_empty() { "" } else { "; connect-src 'self'" }}"
 }
 
+/// A text of the page in both built-in languages. `spoken` or the localized
+/// browser puts one of them, or a loaded language, in its place.
 priv fn tr(es: bool, english: str, spanish: str) -> str {
-    if es { spanish.clone() } else { english.clone() }
+    let _ = es
+    freemix.catalog.catalog_mark(english, spanish)
 }
+
+/// A name from the show, which keeps its own direction in any page.
+priv fn named(text: str) -> str { "<bdi>${esc(text)}</bdi>" }
 
 priv fn esc(text: str) -> str {
-    let s = std.text.replace(text, "&", "&amp;")
+    // The marks of `tr` have no place in a name.
+    let s = std.text.replace(freemix.catalog.catalog_unmark(text, false), "&", "&amp;")
     let t = std.text.replace(std.text.replace(s, "<", "&lt;"), ">", "&gt;")
     std.text.replace(std.text.replace(t, "'", "&#39;"), "\"", "&quot;")
 }
 
 priv fn url(path: str, es: bool, live: bool) -> str {
-    let lang = tr(es, "en", "es")
+    // Part of an address, so never a text of the page.
+    let lang = if es { "es" } else { "en" }
     let auto = if live { "1" } else { "0" }
     "${path}?lang=${lang}&live=${auto}"
 }
@@ -67,7 +88,7 @@ priv fn title(path: str, es: bool) -> str {
 }
 
 priv fn document(status: u16, es: bool, heading: str, refresh: str, body: str) -> http.Response {
-    let lang = tr(es, "en", "es")
+    let lang = "${tr(es, "en", "es")}' dir='${tr(es, "ltr", "ltr")}"
     let reload = if refresh.is_empty() { "" } else { "<meta http-equiv='refresh' content='3;url=${esc(refresh)}'>" }
     let html = "<!doctype html><html lang='${lang}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>${reload}<title>${heading} · FreeMix</title><style>${style()}</style></head><body>${body}</body></html>"
     http.Response.text(status, move html).with_content_type("text/html; charset=utf-8")
@@ -75,7 +96,9 @@ priv fn document(status: u16, es: bool, heading: str, refresh: str, body: str) -
 
 /// The public start page has no forms, inline scripts or show information.
 /// Offer the install instructions only when this listener owns a local CA.
-pub fn start_page(ca: bool, es: bool) -> http.Response {
+pub fn start_page(ca: bool, es: bool) -> http.Response { spoken(marked_start_page(ca, es), es) }
+
+priv fn marked_start_page(ca: bool, es: bool) -> http.Response {
     let heading = tr(es, "Web console", "Consola web")
     let body = "<main class='narrow'><header><strong>FreeMix</strong>${lang_link("/", es, false)}</header><h1>${heading}</h1>"
     body.push("<nav>")
@@ -113,10 +136,11 @@ priv fn lang_link(path: str, es: bool, live: bool) -> str {
     "<a lang='${tr(es, "es", "en")}' href='${esc(url(path, !es, live))}'>${tr(es, "Español", "English")}</a>"
 }
 
-priv fn signin(es: bool, csrf: str, path: str, live: bool, paired: bool, focus: u64) -> http.Response {
+priv fn signin(es: bool, csrf: str, path: str, live: bool, paired: bool, focus: u64, ended: bool = false) -> http.Response {
     let heading = tr(es, "Sign in", "Iniciar sesión")
     let follow = if focus != 0 { hidden("follow", "${focus}") } else { "" }
     let body = "<main class='narrow'><header><strong>FreeMix</strong>${lang_link(path, es, live)}</header><h1>${heading}</h1>"
+    if ended { body.push("<p class='note' role='alert'>${tr(es, "This sign-in has ended. Sign in or pair again.", "Esta sesión ha terminado. Inicia sesión o empareja de nuevo.")}</p>") }
     body.push("<p>${tr(es, "Use HTTPS or localhost. Your session lasts eight hours.", "Usa HTTPS o localhost. Tu sesión dura ocho horas.")}</p>")
     if paired {
         body.push("<form id='pair' method='post' action='${esc(url("/login", es, false))}'>${hidden("csrf", csrf)}${hidden("page", path)}${hidden("live", if live { "1" } else { "0" })}${follow}")
@@ -125,7 +149,7 @@ priv fn signin(es: bool, csrf: str, path: str, live: bool, paired: bool, focus: 
     }
     body.push("<form method='post' action='${esc(url("/login", es, false))}'>${hidden("csrf", csrf)}${hidden("page", path)}${hidden("live", if live { "1" } else { "0" })}${follow}")
     body.push("<label>${tr(es, "Access token", "Token de acceso")} <input type='password' name='token' maxlength='1024' required autocomplete='off' spellcheck='false'></label><button>${heading}</button></form></main>${script(paired)}")
-    document(200, es, heading, "", body)
+    document(if ended { 401 } else { 200 }, es, heading, "", body)
 }
 
 priv fn shell(ctx: Context, content: str, status: u16 = 200) -> http.Response {
@@ -141,7 +165,7 @@ priv fn shell(ctx: Context, content: str, status: u16 = 200) -> http.Response {
     out.push("</nav><a lang='${tr(es, "es", "en")}' href='${esc(here(ctx, !es, ctx.live))}'>${tr(es, "Español", "English")}</a><form method='post' action='${esc(url("/logout", es, false))}'>${hidden("csrf", ctx.csrf)}<button>${tr(es, "Sign out", "Cerrar sesión")}</button></form></header>")
     out.push("<main id='main'><div class='row'><h1>${heading}</h1>")
     // The title page has its own links, which do not discard a draft.
-    if ctx.path != "/whoami" && ctx.path != "/titles" {
+    if ctx.path != "/whoami" && ctx.path != "/titles" && !ctx.push {
         let label = if ctx.live { tr(es, "Pause updates", "Pausar actualizaciones") } else { tr(es, "Update every 3 s", "Actualizar cada 3 s") }
         out.push("<a href='${esc(here(ctx, es, !ctx.live))}'>${label}</a><a href='${esc(here(ctx, es, ctx.live))}'>${tr(es, "Refresh", "Actualizar")}</a>")
     }
@@ -153,7 +177,7 @@ priv fn shell(ctx: Context, content: str, status: u16 = 200) -> http.Response {
         out.push("<p class='note' role='status'>${note}</p>")
     }
     out.push("${content}</main>${script(ctx.paired)}")
-    document(status, es, heading, if ctx.live && ctx.path != "/whoami" { here(ctx, es, true) } else { "" }, out)
+    document(status, es, heading, if ctx.live && !ctx.push && ctx.path != "/whoami" { here(ctx, es, true) } else { "" }, out)
 }
 
 priv fn identity(ctx: Context, who: freemix.api.ApiWhoAmI) -> http.Response {

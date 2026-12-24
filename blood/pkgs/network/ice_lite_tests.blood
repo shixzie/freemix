@@ -1,0 +1,196 @@
+namespace freemix.network
+
+priv const ICE_T_LOCAL_PWD: str = "localpassword1234567890ab"
+
+priv fn ice_t_agent() -> IceLiteAgent {
+    IceLiteAgent.new(WebrtcIceCredentials { ufrag: "FMix", pwd: ICE_T_LOCAL_PWD.clone() }, "peer")
+}
+
+@derive(Copy)
+priv struct IceAsk {
+    id: u8 = 1
+    priority: u32 = 100
+    nominate: bool = false
+    controlling: bool = true
+    controlled: bool = false
+    ranked: bool = true
+    integrity: bool = true
+    named: bool = true
+    fingerprint: bool = true
+    unknown: bool = false
+}
+
+priv fn ice_t_request(ask: IceAsk, username: str, password: str) -> Vec<u8> fails { StunError } {
+    let b = StunBuilder.new(.Request, STUN_METHOD_BINDING, [ask.id; 12])
+    if ask.named { b.attribute(STUN_ATTR_USERNAME, std.bytes.of_str(username))? }
+    if ask.ranked {
+        let p = std.bytes.Bytes.with_capacity(4)
+        p.push_u32_be(ask.priority)
+        b.attribute(STUN_ATTR_PRIORITY, p.view_of())?
+    }
+    let tie: [u8; 8] = [9; 8]
+    if ask.controlling { b.attribute(STUN_ATTR_ICE_CONTROLLING, tie)? }
+    if ask.controlled { b.attribute(STUN_ATTR_ICE_CONTROLLED, tie)? }
+    if ask.nominate { b.attribute(STUN_ATTR_USE_CANDIDATE, "")? }
+    if ask.unknown { b.attribute(0x7001, "")? }
+    if ask.integrity { b.integrity(std.bytes.of_str(password))? }
+    if ask.fingerprint { b.fingerprint()? }
+    b.finish()
+}
+
+priv fn ice_t_good(ask: IceAsk) -> Vec<u8> fails { StunError } {
+    ice_t_request(ask, "FMix:peer", ICE_T_LOCAL_PWD)?
+}
+
+priv fn ice_t_peer(n: u8) -> RtcAddress { RtcAddress.v4(203, 0, 113, n, 40_000) }
+
+test "ice lite: an authenticated check is answered with its own address" {
+    let a = ice_t_agent()
+    let from = ice_t_peer(5)
+    let wire = ice_t_good(IceAsk {})?
+    let out = a.receive(1_000, from, wire.view_of())
+    assert out.event == .Validated { peer: from }
+    let .Some(reply) = out.reply else { assert false; return }
+    let m = StunMessage.decode(reply.view_of())?
+    assert m.class == .Success && m.fingerprinted
+    assert m.transaction == [1u8; 12]
+    assert m.mapped_address() == .Some(from)
+    m.verify(reply.view_of(), std.bytes.of_str(ICE_T_LOCAL_PWD))?
+    // Validated is not nominated: nothing may be sent yet.
+    assert a.state() == .Checking
+    assert a.accepts_from(from, 1_000) && !a.accepts_from(ice_t_peer(6), 1_000)
+    assert a.send_target(1_000) is .None
+}
+
+test "ice lite: wrong or missing credentials get 401 or 400 and change nothing" {
+    let a = ice_t_agent()
+    let from = ice_t_peer(5)
+    let cases: Vec<(Vec<u8>, u16)> = [
+        (ice_t_request(IceAsk {}, "FMix:peer", "wrongpassword1234567890ab")?, 401),
+        (ice_t_request(IceAsk {}, "FMix:other", ICE_T_LOCAL_PWD)?, 401),
+        (ice_t_request(IceAsk {}, "peer:FMix", ICE_T_LOCAL_PWD)?, 401),
+        (ice_t_request(IceAsk {}, "", ICE_T_LOCAL_PWD)?, 401),
+        (ice_t_good(IceAsk { integrity: false })?, 400),
+        (ice_t_good(IceAsk { named: false })?, 400),
+    ]
+    for (wire, code) in cases {
+        let out = a.receive(1_000, from, wire.view_of())
+        assert out.event == .Refused { code }
+        let .Some(reply) = out.reply else { assert false; return }
+        let m = StunMessage.decode(reply.view_of())?
+        assert m.error_code() == .Some(code)
+        assert m.integrity_at is .None
+        assert a.pairs().len() == 0
+    }
+}
+
+test "ice lite: a controlled peer is told of the role conflict" {
+    let a = ice_t_agent()
+    let from = ice_t_peer(5)
+    let out = a.receive(0, from, ice_t_good(IceAsk { controlling: false, controlled: true, nominate: true })?.view_of())
+    assert out.event == .Refused { code: 487 }
+    let .Some(reply) = out.reply else { assert false; return }
+    StunMessage.decode(reply.view_of())?.verify(reply.view_of(), std.bytes.of_str(ICE_T_LOCAL_PWD))?
+    assert a.pairs().len() == 0
+    let both = a.receive(0, from, ice_t_good(IceAsk { id: 2, controlled: true })?.view_of())
+    assert both.event == .Refused { code: 400 }
+    let none = a.receive(0, from, ice_t_good(IceAsk { id: 3, controlling: false })?.view_of())
+    assert none.event == .Refused { code: 400 }
+    let unranked = a.receive(0, from, ice_t_good(IceAsk { id: 4, ranked: false })?.view_of())
+    assert unranked.event == .Refused { code: 400 }
+    let odd = a.receive(0, from, ice_t_good(IceAsk { id: 5, unknown: true })?.view_of())
+    assert odd.event == .Refused { code: 420 }
+    let .Some(said) = odd.reply else { assert false; return }
+    assert StunMessage.decode(said.view_of())?.attribute(STUN_ATTR_UNKNOWN_ATTRIBUTES) == .Some([0x70, 0x01])
+}
+
+test "ice lite: nomination selects the best nominated pair" {
+    let a = ice_t_agent()
+    let low = ice_t_peer(1)
+    let high = ice_t_peer(2)
+    let plain = ice_t_peer(3)
+    assert a.receive(0, low, ice_t_good(IceAsk { id: 1, priority: 10, nominate: true })?.view_of()).event == .Selected { peer: low }
+    assert a.state() == .Connected && a.send_target(0) == .Some(low)
+    // A better pair that is not nominated is validated only.
+    assert a.receive(10, plain, ice_t_good(IceAsk { id: 2, priority: 900 })?.view_of()).event == .Validated { peer: plain }
+    assert a.send_target(10) == .Some(low)
+    assert a.receive(20, high, ice_t_good(IceAsk { id: 3, priority: 50, nominate: true })?.view_of()).event == .Selected { peer: high }
+    // The worse nominated pair does not win it back.
+    assert a.receive(30, low, ice_t_good(IceAsk { id: 4, priority: 10, nominate: true })?.view_of()).event == .Quiet
+    assert a.send_target(30) == .Some(high)
+    // Once the better pair falls quiet, a live one takes over.
+    assert a.receive(5_100, low, ice_t_good(IceAsk { id: 5, priority: 10, nominate: true })?.view_of()).event == .Selected { peer: low }
+}
+
+test "ice lite: RFC 7675 consent ends exactly 30 s after the last check" {
+    let a = ice_t_agent()
+    let from = ice_t_peer(5)
+    let _ = a.receive(0, from, ice_t_good(IceAsk { id: 1, nominate: true })?.view_of())
+    let _ = a.receive(20_000, from, ice_t_good(IceAsk { id: 2, nominate: true })?.view_of())
+    assert a.tick(49_999) == .Quiet
+    assert a.send_target(49_999) == .Some(from)
+    // Even without a tick, the right to send is gone at the deadline.
+    assert a.send_target(50_000) is .None
+    assert a.tick(50_000) == .ConsentExpired
+    assert a.state() == .Expired
+    // Expiry is final.
+    let late = a.receive(50_001, from, ice_t_good(IceAsk { id: 3, nominate: true })?.view_of())
+    assert late.reply is .None && late.event == .Dropped { reason: .Finished }
+    assert a.tick(60_000) == .Quiet
+}
+
+test "ice lite: an unauthenticated check does not renew consent" {
+    let a = ice_t_agent()
+    let from = ice_t_peer(5)
+    let _ = a.receive(0, from, ice_t_good(IceAsk { id: 1, nominate: true })?.view_of())
+    let forged = ice_t_request(IceAsk { id: 2, nominate: true }, "FMix:peer", "wrongpassword1234567890ab")?
+    assert a.receive(29_000, from, forged.view_of()).event == .Refused { code: 401 }
+    assert a.tick(30_000) == .ConsentExpired
+}
+
+test "ice lite: a captured check replayed from another address is ignored" {
+    let a = ice_t_agent()
+    let from = ice_t_peer(5)
+    let wire = ice_t_good(IceAsk { nominate: true })?
+    let _ = a.receive(0, from, wire.view_of())
+    let stolen = a.receive(10, ice_t_peer(66), wire.view_of())
+    assert stolen.reply is .None && stolen.event == .Dropped { reason: .Replayed }
+    // The peer's own retransmission is answered again.
+    assert a.receive(20, from, wire.view_of()).reply is .Some(_)
+    assert a.pairs().len() == 1
+}
+
+test "ice lite: pairs are bounded and other traffic is dropped" {
+    let a = ice_t_agent()
+    for i in 0..16 {
+        let n = i.to_u8()
+        assert a.receive(0, ice_t_peer(n), ice_t_good(IceAsk { id: n })?.view_of()).reply is .Some(_)
+    }
+    let extra = a.receive(0, ice_t_peer(99), ice_t_good(IceAsk { id: 99 })?.view_of())
+    assert extra.event == .Dropped { reason: .TooManyPairs }
+    let bare = a.receive(0, ice_t_peer(1), ice_t_good(IceAsk { id: 40, fingerprint: false })?.view_of())
+    assert bare.event == .Dropped { reason: .NoFingerprint }
+    let indication = StunBuilder.new(.Indication, STUN_METHOD_BINDING, [3; 12])
+    assert a.receive(0, ice_t_peer(1), indication.finish().view_of()).event == .Dropped { reason: .NotARequest }
+    assert a.receive(0, ice_t_peer(1), b"junk").event == .Dropped { reason: .Malformed { error: .Truncated } }
+}
+
+test "ice lite: mutated checks never validate an address" (seed: u64, mut t: std.Tape) {
+    let wire = ice_t_good(IceAsk { nominate: true })?
+    for _ in 0..512 {
+        let bad = wire.clone()
+        let at = t.uint_span(0, bad.len() - 1)
+        let flip = t.uint_span(1, 255).to_u8()
+        bad[at] = bad[at] ^ flip
+        let a = ice_t_agent()
+        let _ = a.receive(0, ice_t_peer(1), bad.view_of())
+        assert a.pairs().len() == 0
+        let cut = t.uint_span(0, wire.len() - 1)
+        let _ = a.receive(0, ice_t_peer(1), wire.view_of()[0..cut])
+        assert a.pairs().len() == 0
+    }
+}
+
+test "ice lite: the host candidate priority matches RFC 8445" {
+    assert ice_host_priority(65535) == 2130706431
+}

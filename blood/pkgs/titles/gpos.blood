@@ -1,22 +1,204 @@
 namespace freemix.titles
 
-// Glyph positions that depend on writing direction or on the parts of a
-// ligature. Pair kerning for left-to-right text is `TitleFont.kerning`.
+// Glyph positions: every GPOS lookup type, over a run that GSUB has finished
+// with. Rules are matched by the code in `gsub.blood` and share its limits on
+// steps and nesting. Glyphs stand in reading order throughout.
 
-/// Placement and advance changes that a pair makes to its first glyph.
-fn pair_change(data: [u8], at: u64, first: u64, second: u64) -> Option<(i64, i64)> {
+/// Where a glyph goes, in font units.
+@derive(Copy)
+struct GlyphMove {
+    x: i64
+    y: i64
+    /// Its whole advance, as far as the rules have changed it.
+    advance: i64
+    /// The glyph it hangs on. `x` and `y` then count from that one's origin,
+    /// or `y` alone when the two are joined letters.
+    to: Option<u64> = .None
+    joined: bool = false
+}
+
+/// Features that move glyphs and are always on.
+const PLACE_FEATURES: [str; 7] = ["abvm", "blwm", "curs", "dist", "kern", "mark", "mkmk"]
+
+/// The face as the matching code sees it when it runs GPOS.
+fn LayoutFace.placing(face: LayoutFace) -> LayoutFace {
+    LayoutFace { gsub: face.gpos, gsub_end: face.gpos_end, wide: 9, ..face.clone() }
+}
+
+/// Whether GPOS has a feature called `tag` for any script.
+fn LayoutFace.places(face: LayoutFace, data: [u8], tag: u64) -> bool {
+    if face.gpos == 0 { return false }
+    let features = face.gpos + be16(data, face.gpos + 6)
+    for i in 0..std.num.min(be16(data, features), MAX_LAYOUT_FEATURES) {
+        if be32(data, features + 2 + i * 6) == tag { return true }
+    }
+    false
+}
+
+/// Chooses the lookups that place this script's glyphs. `old_kern` says that
+/// the face kerns by its old table, which then stands in for all GPOS pairs.
+fn ShapePlan.read_places(mut plan: ShapePlan, data: [u8], own: LayoutFace, tags: [u64], old_kern: bool) {
+    if own.gpos == 0 { return }
+    let face = own.placing()
+    let stage: Vec<PlanLookup> = []
+    let (language, _) = face.language(data, tags)
+    let scripts = be16(data, face.gsub + 4)
+    // A table that names no scripts at all means every one.
+    let any = language == 0 && (scripts == 0 || be16(data, face.gsub + scripts) == 0)
+    if language == 0 && !any { return }
+    let features = face.gsub + be16(data, face.gsub + 6)
+    for tag in PLACE_FEATURES {
+        if any {
+            for i in 0..std.num.min(be16(data, features), MAX_LAYOUT_FEATURES) {
+                if be32(data, features + 2 + i * 6) != layout_tag(tag) { continue }
+                if !face.add_feature(data, i, MASK_ALL, false, mut stage, mut plan.budget) { plan.damaged = true }
+            }
+        } else if !face.add_tag(data, language, layout_tag(tag), MASK_ALL, false, mut stage, mut plan.budget) { plan.damaged = true }
+        plan.scanned += std.num.min(be16(data, if any { features } else { language + 4 }), MAX_LAYOUT_FEATURES)
+    }
+    if old_kern { stage.retain { x => x.actual != 2 } }
+    stage.sort_by_key { x => x.index }
+    plan.places = move stage
+}
+
+/// How a pair moves its two glyphs and changes their advances.
+@derive(Copy)
+struct ValueShift {
+    x: i64
+    y: i64
+    advance: i64
+}
+
+/// Bytes of a value record: two per set bit.
+fn value_size(format: u64) -> u64 {
+    let bits: u64 = 0
+    let rest = format
+    while rest > 0 {
+        bits += rest % 2
+        rest /= 2
+    }
+    bits * 2
+}
+
+/// What a variable face adds to a number whose device table is at `at`. The
+/// pixel-size corrections that share this place are for hinted text only.
+fn LayoutFace.varied(face: LayoutFace, data: [u8], at: u64) -> f64 {
+    let .Some(store) = face.vary else { return 0.0 }
+    if be16(data, at + 4) != 0x8000 { return 0.0 }
+    store.delta(data, be16(data, at), be16(data, at + 2))
+}
+
+/// The value record at `at`; its device tables count from `parent`.
+fn LayoutFace.value(face: LayoutFace, data: [u8], at: u64, format: u64, parent: u64) -> ValueShift {
+    let out = [0i64, 0, 0, 0]
+    let next = at
+    for bit in 0..8u64 {
+        if (format >> bit) & 1 == 0 { continue }
+        if bit < 4 { out[bit] = be16s(data, next) } else if be16(data, next) != 0 {
+            out[bit - 4] += round_i64(face.varied(data, parent + be16(data, next)))
+        }
+        next += 2
+    }
+    ValueShift { x: out[0], y: out[1], advance: out[2] }
+}
+
+fn LayoutFace.anchor(face: LayoutFace, data: [u8], at: u64) -> (f64, f64) {
+    let x = be16s(data, at + 2).to_f64()
+    let y = be16s(data, at + 4).to_f64()
+    if be16(data, at) == 3 {
+        if be16(data, at + 6) != 0 { x += face.varied(data, at + be16(data, at + 6)) }
+        if be16(data, at + 8) != 0 { y += face.varied(data, at + be16(data, at + 8)) }
+    }
+    (x, y)
+}
+
+fn SubstRun.shift(mut r: SubstRun, i: u64, by: ValueShift) {
+    let old = r.moves[i]
+    r.moves[i] = GlyphMove { x: old.x + by.x, y: old.y + by.y, advance: old.advance + by.advance, ..old }
+}
+
+/// Tries one GPOS subtable at one glyph. Gives where to go on from.
+fn SubstRun.place(mut r: SubstRun, data: [u8], face: LayoutFace, lookup: PlanLookup, kind: u64, at: u64, i: u64, depth: u64) -> Option<u64> {
+    if kind == 7 || kind == 8 { return r.context(data, face, lookup, at, i, kind == 8, depth) }
+    let glyph = r.items[i].glyph
+    let .Some(index) = coverage_index(data, at + be16(data, at + 2), glyph) else { return .None }
+    if kind == 1 {
+        let format = be16(data, at + 4)
+        let record = at + 6
+        if be16(data, at) == 2 {
+            if index >= be16(data, at + 6) { return .None }
+            record = at + 8 + index * value_size(format)
+        } else if be16(data, at) != 1 { return .None }
+        r.shift(i, face.value(data, record, format, at))
+        return .Some(i + 1)
+    }
+    if kind == 2 { return r.pair(data, face, lookup, at, i, index) }
+    if be16(data, at) != 1 { return .None }
+    if kind == 3 { return r.cursive(data, face, lookup, at, i, index) }
+    // Marks: 4 hangs one on a letter, 5 on a part of a ligature, 6 on a mark.
+    let found: Option<u64> = .None
+    let j = i
+    while j > 0 && found.is_none() {
+        j -= 1
+        if !r.spend(1) { return .None }
+        let before = r.items[j]
+        if kind == 6 {
+            if face.skips(data, before.glyph, before.class, PlanLookup { flag: lookup.flag & 0xFFF1, ..lookup }) { continue }
+            if before.class != CLASS_MARK { return .None }
+        } else if before.class == CLASS_MARK { continue }
+        found = .Some(j)
+    }
+    let .Some(target) = found else { return .None }
+    let mark = r.items[i]
+    let base = r.items[target]
+    if kind == 6 {
+        // Marks stack over the same part of a ligature, or when one of them is
+        // a ligature itself, such as a letter that hangs below.
+        let stacks = if mark.ligature == base.ligature { mark.ligature == 0 || mark.part == base.part }
+            else { (mark.ligature != 0 && mark.part == 0) || (base.ligature != 0 && base.part == 0) }
+        if !stacks { return .None }
+    }
+    let .Some(row) = coverage_index(data, at + be16(data, at + 4), base.glyph) else { return .None }
+    let classes = be16(data, at + 6)
+    let marks = at + be16(data, at + 8)
+    let table = at + be16(data, at + 10)
+    if index >= be16(data, marks) || row >= be16(data, table) { return .None }
+    let class = be16(data, marks + 2 + index * 4)
+    if class >= classes { return .None }
+    if kind == 5 {
+        table += be16(data, table + 2 + row * 2)
+        let parts = be16(data, table)
+        if parts == 0 { return .None }
+        // A mark that names no part goes over the last one.
+        let own = mark.ligature != 0 && mark.ligature == base.ligature && mark.part > 0
+        row = if own { std.num.min(mark.part, parts) - 1 } else { parts - 1 }
+    }
+    let from = be16(data, marks + 4 + index * 4)
+    let to = be16(data, table + 2 + (row * classes + class) * 2)
+    if from == 0 || to == 0 { return .None }
+    let own = face.anchor(data, marks + from)
+    let there = face.anchor(data, table + to)
+    r.moves[i] = GlyphMove { x: round_i64(there.0 - own.0), y: round_i64(there.1 - own.1), to: .Some(target), joined: false, ..r.moves[i] }
+    .Some(i + 1)
+}
+
+fn SubstRun.pair(mut r: SubstRun, data: [u8], face: LayoutFace, lookup: PlanLookup, at: u64, i: u64, index: u64) -> Option<u64> {
+    let .Some(j) = r.seek(data, face, lookup, i + 1, i, false, false) else { return .None }
+    let first = r.items[i].glyph
+    let second = r.items[j].glyph
     let format = be16(data, at + 4)
+    let next = be16(data, at + 6)
+    let size = value_size(format) + value_size(next)
     let record: u64 = 0
-    let .Some(index) = coverage_index(data, at + be16(data, at + 2), first) else { return .None }
-    let size = value_size(format) + value_size(be16(data, at + 6))
+    let parent = at
     if be16(data, at) == 1 {
         if index >= be16(data, at + 8) { return .None }
-        let set = at + be16(data, at + 10 + index * 2)
+        parent = at + be16(data, at + 10 + index * 2)
         let lo: u64 = 0
-        let hi = be16(data, set)
+        let hi = be16(data, parent)
         while lo < hi && record == 0 {
             let mid = (lo + hi) / 2
-            let here = set + 2 + mid * (2 + size)
+            let here = parent + 2 + mid * (2 + size)
             let have = be16(data, here)
             if have == second { record = here + 2 } else if have < second { lo = mid + 1 } else { hi = mid }
         }
@@ -27,92 +209,204 @@ fn pair_change(data: [u8], at: u64, first: u64, second: u64) -> Option<(i64, i64
         let column = glyph_class(data, at + be16(data, at + 10), second)
         if row >= be16(data, at + 12) || column >= columns { return .None }
         record = at + 16 + (row * columns + column) * size
-    } else {
-        return .None
-    }
-    let placed: i64 = if (format & 1) == 0 { 0 } else { be16s(data, record) }
-    .Some((placed, value_advance(data, record, format)))
+    } else { return .None }
+    r.shift(i, face.value(data, record, format, parent))
+    if next == 0 { return .Some(j) }
+    r.shift(j, face.value(data, record + value_size(format), next, parent))
+    .Some(j + 1)
 }
 
-/// Space added between two right-to-left letters, `first` being read first and
-/// drawn on the right, and space added on the far side of `first`.
-fn TitleFont.kerning_rtl(font: TitleFont, first: u64, second: u64) -> (i64, i64) {
-    // The `kern` table lists glyphs as they are drawn, from left to right.
-    if font.pair_subtables.is_empty() { return (font.kerning(second, first), 0i64) }
-    let gap: i64 = 0
-    let beyond: i64 = 0
-    let done: Option<u64> = .None
-    for subtable in font.pair_subtables {
-        if done == .Some(subtable.lookup) { continue }
-        if pair_change(font.data, subtable.at, first, second) is .Some(change) {
-            // Moving the first glyph opens the gap to the second. Advance that
-            // the move does not use falls to the glyph read before both.
-            gap += change.0
-            beyond += change.1 - change.0
-            done = .Some(subtable.lookup)
+/// Joins letter `i` to the one before it, so that their anchors touch.
+fn SubstRun.cursive(mut r: SubstRun, data: [u8], face: LayoutFace, lookup: PlanLookup, at: u64, i: u64, index: u64) -> Option<u64> {
+    let count = be16(data, at + 4)
+    let enter = be16(data, at + 6 + index * 4)
+    if index >= count || enter == 0 { return .None }
+    let j = i
+    while true {
+        if j == 0 || !r.spend(1) { return .None }
+        j -= 1
+        if !face.skips(data, r.items[j].glyph, r.items[j].class, lookup) { break }
+    }
+    let .Some(row) = coverage_index(data, at + be16(data, at + 2), r.items[j].glyph) else { return .None }
+    let leave = be16(data, at + 6 + row * 4 + 2)
+    if row >= count || leave == 0 { return .None }
+    let leaving = face.anchor(data, at + leave)
+    let entering = face.anchor(data, at + enter)
+    let out = (round_i64(leaving.0), round_i64(leaving.1))
+    let into = (round_i64(entering.0), round_i64(entering.1))
+    let first = r.moves[j]
+    let second = r.moves[i]
+    if r.rtl {
+        let d = out.0 + first.x
+        r.moves[j] = GlyphMove { x: first.x - d, advance: first.advance - d, ..first }
+        r.moves[i] = GlyphMove { advance: into.0 + second.x, ..second }
+    } else {
+        let d = into.0 + second.x
+        r.moves[j] = GlyphMove { advance: out.0 + first.x, ..first }
+        r.moves[i] = GlyphMove { x: second.x - d, advance: second.advance - d, ..second }
+    }
+    // The flag says that the last letter of the word stays on the baseline.
+    let last_stays = (lookup.flag & 1) != 0
+    let child = if last_stays { j } else { i }
+    let parent = if last_stays { i } else { j }
+    let rise = if last_stays { into.1 - out.1 } else { out.1 - into.1 }
+    r.turn_chain(child, parent)
+    r.moves[child] = GlyphMove { y: rise, to: .Some(parent), joined: true, ..r.moves[child] }
+    if r.moves[parent].joined && r.moves[parent].to == .Some(child) {
+        r.moves[parent] = GlyphMove { y: 0, to: .None, joined: false, ..r.moves[parent] }
+    }
+    .Some(i + 1)
+}
+
+/// Before `from` hangs on `parent`, whatever it hung on hangs on it instead.
+fn SubstRun.turn_chain(mut r: SubstRun, from: u64, parent: u64) {
+    let at = from
+    let old = r.moves[from]
+    if !old.joined { return }
+    r.moves[from] = GlyphMove { to: .None, joined: false, ..old }
+    while old.to is .Some(next) {
+        if next == parent || !old.joined || !r.spend(1) { return }
+        let kept = r.moves[next]
+        r.moves[next] = GlyphMove { y: 0 - old.y, to: .Some(at), joined: true, ..kept }
+        if !kept.joined { return }
+        old = kept
+        at = next
+    }
+}
+
+/// Each glyph's height, with that of everything it hangs on.
+fn SubstRun.heights(r: SubstRun) -> Vec<i64> {
+    let out: Vec<i64> = []
+    // 0 not yet known, 1 being followed, 2 known.
+    let state: Vec<u8> = []
+    for m in r.moves {
+        out.push(m.y)
+        state.push(0)
+    }
+    let path: Vec<u64> = []
+    for i in 0..out.len() {
+        path.clear()
+        let at = i
+        while state[at] == 0 {
+            state[at] = 1
+            path.push(at)
+            let .Some(next) = r.moves[at].to else { break }
+            at = next
+        }
+        let n = path.len()
+        while n > 0 {
+            n -= 1
+            let k = path[n]
+            if r.moves[k].to is .Some(next) && state[next] == 2 { out[k] += out[next] }
+            state[k] = 2
         }
     }
-    (gap, beyond)
+    out
 }
 
-/// Where `mark` sits relative to the origin of a ligature, by the anchors of
-/// its part number `part`; 0 is the last part.
-fn ligature_offset(data: [u8], subtables: [LayoutSubtable], mark: u64, ligature: u64, part: u64) -> Option<(i64, i64)> {
-    for subtable in subtables {
-        let at = subtable.at
-        if be16(data, at) != 1 { continue }
-        let .Some(mark_index) = coverage_index(data, at + be16(data, at + 2), mark) else { continue }
-        let .Some(ligature_index) = coverage_index(data, at + be16(data, at + 4), ligature) else { continue }
-        let classes = be16(data, at + 6)
-        let marks = at + be16(data, at + 8)
-        let ligatures = at + be16(data, at + 10)
-        if mark_index >= be16(data, marks) || ligature_index >= be16(data, ligatures) { continue }
-        let attach = ligatures + be16(data, ligatures + 2 + ligature_index * 2)
-        let parts = be16(data, attach)
-        let class = be16(data, marks + 2 + mark_index * 4)
-        if class >= classes || parts == 0 { continue }
-        let row = if part == 0 || part > parts { parts - 1 } else { part - 1 }
-        let from = be16(data, marks + 4 + mark_index * 4)
-        let to = be16(data, attach + 2 + (row * classes + class) * 2)
-        if from == 0 || to == 0 { continue }
-        return .Some((
-            be16s(data, attach + to + 2) - be16s(data, marks + from + 2),
-            be16s(data, attach + to + 4) - be16s(data, marks + from + 4),
-        ))
+/// Runs the plan's placing rules over the finished glyphs of a run.
+fn Shaper.place_run(mut s: Shaper, assets: TitleAssets, face: u64, chosen: u64, mut run: SubstRun) {
+    run.moves = run.items.map { x => GlyphMove { x: 0, y: 0, advance: advance_of(assets, face, x.glyph).to_i64() } }
+    if s.plans[chosen].places.is_empty() || run.exhausted { return }
+    run.steps = s.steps
+    run.damaged = false
+    if s.plans[chosen].model == MODEL_MYANMAR {
+        for i in 0..run.items.len() { if run.items[i].class == CLASS_MARK { run.moves[i].advance = 0 } }
     }
-    .None
+    let rules = assets.fonts[face].face.layout.placing()
+    run.apply(assets.fonts[face].face.data, rules, s.plans[chosen].places)
+    s.steps = run.steps
+    if run.damaged { s.report(TextShapeIssue.DamagedRules) }
+    if run.exhausted { s.report(TextShapeIssue.TooComplex) }
 }
 
-/// How two cursive letters meet: the second one's rise over the first, and the
-/// space between them that makes their anchors touch.
-@derive(Copy)
-struct CursiveLink {
-    rise: i64
-    gap: i64
-    from_last: bool
-}
-
-fn cursive_link(
-    data: [u8], subtables: [CursiveSubtable], first: u64, second: u64, advance: (i64, i64), rtl: bool,
-) -> Option<CursiveLink> {
-    for subtable in subtables {
-        let at = subtable.at
-        if be16(data, at) != 1 { continue }
-        let coverage = at + be16(data, at + 2)
-        let .Some(a) = coverage_index(data, coverage, first) else { continue }
-        let .Some(b) = coverage_index(data, coverage, second) else { continue }
-        let count = be16(data, at + 4)
-        if a >= count || b >= count { continue }
-        let leave = be16(data, at + 6 + a * 4 + 2)
-        let enter = be16(data, at + 6 + b * 4)
-        if leave == 0 || enter == 0 { continue }
-        let leave_x = be16s(data, at + leave + 2)
-        let enter_x = be16s(data, at + enter + 2)
-        return .Some(CursiveLink {
-            rise: be16s(data, at + leave + 4) - be16s(data, at + enter + 4),
-            gap: if rtl { enter_x - advance.1 - leave_x } else { leave_x - enter_x - advance.0 },
-            from_last: subtable.from_last,
-        })
+/// Adds a placed run's glyphs to what is already out.
+fn Shaper.push_items(
+    mut s: Shaper, assets: TitleAssets, face: u64, chosen: u64, clusters: [TextCluster], from: u64, run: SubstRun, breaks: [bool],
+) {
+    let n = run.items.len()
+    let rtl = run.rtl
+    let model = s.plans[chosen].model
+    // Signs of these scripts keep whatever advance the face gives them, and
+    // stand where it draws them if it has no anchor for them.
+    let keeps = model == MODEL_FIRST || model == MODEL_INDIC || model == MODEL_KHMER
+    let classes = assets.fonts[face].face.layout.classes != 0
+    let heights = run.heights()
+    let over: Vec<bool> = []
+    let group: Option<u64> = .None
+    for item in run.items {
+        let advance = if keeps { run.moves[over.len()].advance } else { advance_of(assets, face, item.glyph).to_i64() }
+        // A mark the face made by itself has no advance of its own, and one it
+        // turned into a letter, or does not call a mark, takes its own space.
+        let letter = classes && item.class != CLASS_MARK && advance != 0
+        let hangs = if item.mark { !letter && !(keeps && advance != 0) } else { item.class == CLASS_MARK && advance == 0 }
+        over.push(hangs && group == .Some(item.group))
+        if group != .Some(item.group) { group = .Some(item.group) }
     }
-    .None
+    // Where each glyph's origin lies, counted from the start of the run.
+    let origins: Vec<i64> = []
+    let pen: i64 = 0
+    for i in 0..n {
+        let m = run.moves[i]
+        let advance = if over[i] { 0i64 } else { m.advance }
+        if rtl { pen -= advance }
+        let x = pen + m.x
+        if !m.joined && m.to is .Some(j) && j < i { x = origins[j] + m.x }
+        origins.push(x)
+        if !rtl { pen += advance }
+    }
+    // How far the glyphs already out reach.
+    let reach: i64 = 0
+    let base: u64 = 0
+    group = .None
+    for i in 0..n {
+        let item = run.items[i]
+        let m = run.moves[i]
+        let fresh = group != .Some(item.group)
+        if over[i] {
+            let hung = !m.joined && m.to.is_some()
+            if hung || keeps {
+                s.push_over(face, item.glyph, item.ch, origins[i] - origins[base], heights[i])
+            } else {
+                s.hang_mark(assets, face, item.glyph, item.ch, 0, (item.ligature, item.part))
+                let at = s.out.len() - 1
+                s.out[at].dx += m.x
+                s.out[at].dy += heights[i]
+            }
+            continue
+        }
+        // Another part of an emoji that no rule merged into the first.
+        if !fresh && clusters[item.source].follows {
+            s.report(TextShapeIssue.UnshapedScript { scalar: clusters[item.group].base })
+        }
+        let advance = advance_of(assets, face, item.glyph).to_i64()
+        let start = if rtl { 0 - origins[i] - advance } else { origins[i] }
+        s.push_base(assets, face, item.glyph, item.ch, clusters[item.group])
+        s.ligature = item.ligature
+        s.parts = item.parts
+        let at = s.out.len() - 1
+        s.out[at].kern += start - reach
+        s.out[at].dy = heights[i]
+        reach = start + advance
+        base = i
+        // Joined glyphs keep their order when a line is reversed, so parts of
+        // a right-to-left cluster stay apart.
+        if fresh {
+            s.out[at].breaks = breaks[item.group - from]
+        } else if clusters[item.group].level % 2 == 0 {
+            s.out[at].joined = true
+        }
+        group = .Some(item.group)
+    }
+    // What the rules added after the last glyph is part of its advance.
+    let rest = (if rtl { 0 - pen } else { pen }) - reach
+    if s.base is .Some(at) && rest != 0 {
+        s.out[at].advance = std.num.max(s.out[at].advance.to_i64() + rest, 0).to_u64()
+    }
+}
+
+/// A mark over the last base, at a place the face gave it.
+fn Shaper.push_over(mut s: Shaper, face: u64, glyph: u64, ch: u32, dx: i64, dy: i64) {
+    let .Some(at) = s.base else { return }
+    s.out.push(ShapedGlyph { ch, face, glyph, advance: 0, kern: 0, dx, dy, mark: true, joined: true, dots: false, breaks: false, missing: 0, ..s.out[at] })
 }

@@ -1,0 +1,44 @@
+namespace freemix.protocol
+
+priv fn ogw(text: str) -> Vec<str> { std.text.split_whitespace(text) }
+
+test "output group: operator words name outputs, kinds and all of a show" {
+    let streams: Vec<(u64, bool)> = [(5, true), (6, false)]
+    let recorders: Vec<(u8, bool)> = [(1u8, true), (2u8, false)]
+    for (action, text, expected) in [
+        (OutputGroupAction.Start, "all", "stream:5 stream:6 recorder:1 recorder:2"), (OutputGroupAction.Stop, "streams", "stream:5 stream:6"),
+        (OutputGroupAction.Retry, "all", "stream:5 recorder:1"), (OutputGroupAction.Start, "recorder:2 stream:9 streams", "recorder:2 stream:9 stream:5 stream:6"),
+        (OutputGroupAction.Start, "stream:5 stream:5", "stream:5"),
+    ] {
+        let .Some(line) = OutputGroupLine.parse(action, ogw(text)) else { assert false; return }
+        let .Some(command) = line.resolve(streams, recorders) else { assert false; return }
+        command.validate()?
+        assert std.text.join(command.outputs.map { o => o.token() }, " ") == expected && command.action == action
+    }
+    for bad in ["", "stream", "stream:0", "stream:x", "recorder:3", "recorder:0", "camera:1", ":1"] {
+        assert OutputGroupLine.parse(.Start, ogw(bad)) is .None
+    }
+    let .Some(none) = OutputGroupLine.parse(.Retry, ["streams"]) else { assert false; return }
+    assert none.resolve([(6u64, false)], recorders) is .None
+}
+
+test "output group: the command and its receipt keep every outcome on the wire and in a word" {
+    let outputs: Vec<WireOutputRef> = [
+        .Stream { target: WireStreamTargetId { value: 3 } }, .Recorder { slot: WireRecorderSlot { value: 2 } },
+    ]
+    let command = OutputGroupCommand { action: .Start, outputs: outputs.clone() }
+    let line = std.json.encode(CommandPayload.OutputGroup { operation: command.clone() })
+    assert std.json.decode<CommandPayload>(line)? == CommandPayload.OutputGroup { operation: command.clone() }
+    for outcome in [OutputGroupOutcome.Started, .AlreadyRunning, .Stopped, .AlreadyStopped, .Retrying, .NotRunning, .NotArmed, .Unknown, .Refused] {
+        for output in outputs {
+            let row = OutputGroupResult { output, outcome }
+            assert OutputGroupResult.from_token(row.token()) == .Some(row)
+        }
+    }
+    for bad in ["", "stream:3", "stream:3=", "=started", "stream:3=great", "recorder:9=started"] {
+        assert OutputGroupResult.from_token(bad) is .None
+    }
+    // A plain command's receipt has the bytes it always had.
+    let plain: CommandResult = .Accepted { id: "a", revision: 4, scheduled_frame: .None }
+    assert !std.json.encode(plain).contains("outputs")
+}

@@ -8,6 +8,7 @@ namespace freemix.control
 pub enum ClockDeskPlan {
     Operate { name: str, operation: freemix.engine.ClockOperation }
     Edit { edit: freemix.engine.ProductionClockEdit }
+    Zones { clocks: Vec<freemix.model.ProductionClockZone>, starts: Vec<freemix.clock.ZoneRules> }
 }
 
 /// Clocks run with the show, so operating one takes the operator's permission.
@@ -40,7 +41,17 @@ priv fn clock_format_from_wire(format: freemix.protocol.ClockDeskFormat) -> free
 pub fn clock_desk_definition(row: freemix.engine.ShowClock) -> Option<freemix.protocol.ClockDeskDefinition> {
     let saved = row.saved.clone()?
     let setup = row.setup ?? freemix.model.ProductionClockSetup { clock: saved.id }
+    let zone = if row.zone is .Some(rules) { rules.name.clone() } else { "" }
     let kind: freemix.protocol.ClockDeskKind = match saved.kind {
+        .ZoneTime => .ZoneTime { zone },
+        .ZoneTarget { at, up, overrun } => {
+            let date: Option<freemix.protocol.ClockDeskDate> = .None
+            if at.date is .Some(d) { date = .Some(freemix.protocol.ClockDeskDate { year: d.year, month: d.month, day: d.day }) }
+            .ZoneTarget { zone, at: freemix.protocol.ClockDeskWall { date, hour: at.hour, minute: at.minute, second: at.second }, up, overrun }
+        },
+        .ReplayDeck { deck, remaining } => .ReplayDeck { deck, remaining },
+        .Recorder { slot } => .Recorder { slot },
+        .IsoTake => .IsoTake,
         .ShowElapsed => if setup.direction is .Down {
             .CountDown { preset_ms: setup.preset_ms, overrun: setup.overrun }
         } else {
@@ -56,7 +67,10 @@ pub fn clock_desk_definition(row: freemix.engine.ShowClock) -> Option<freemix.pr
     })
 }
 
-priv fn clock_put(d: freemix.protocol.ClockDeskDefinition) -> freemix.engine.ProductionClockEdit {
+priv fn clock_put(d: freemix.protocol.ClockDeskDefinition, show: freemix.engine.ShowState, answers: [ClockZoneAnswer])
+    -> Result<freemix.engine.ProductionClockEdit, ControlRefusal> {
+    let zone: Option<freemix.clock.ZoneRules> = .None
+    if d.kind.zone() is .Some(name) { zone = .Some(clock_zone_rules(name, show, answers)?) }
     let setup = freemix.model.ProductionClockSetup { clock: d.clock, format: clock_format_from_wire(d.format) }
     let kind = freemix.model.ProductionClockKind.ShowElapsed
     match d.kind {
@@ -79,8 +93,17 @@ priv fn clock_put(d: freemix.protocol.ClockDeskDefinition) -> freemix.engine.Pro
             if input is .Some(id) { source = .Some(freemix.types.InputId { value: id.value }) }
             kind = .MediaRemaining { input: source }
         },
+        .ZoneTime { .. } => kind = .ZoneTime,
+        .ZoneTarget { at, up, overrun, .. } => {
+            let date: Option<freemix.clock.WallDate> = .None
+            if at.date is .Some(day) { date = .Some(freemix.clock.WallDate { year: day.year, month: day.month, day: day.day }) }
+            kind = .ZoneTarget { at: freemix.clock.WallTarget { date, hour: at.hour, minute: at.minute, second: at.second }, up, overrun }
+        },
+        .ReplayDeck { deck, remaining } => kind = .ReplayDeck { deck, remaining },
+        .Recorder { slot } => kind = .Recorder { slot },
+        .IsoTake => kind = .IsoTake,
     }
-    .Put { clock: freemix.model.ProductionClock { id: d.clock, name: d.name.clone(), kind }, setup }
+    .Ok(.Put { clock: freemix.model.ProductionClock { id: d.clock, name: d.name.clone(), kind }, setup, zone })
 }
 
 /// The name the engine knows a clock by, once the caller has seen its
@@ -97,7 +120,7 @@ priv fn current_clock(show: freemix.engine.ShowState, clock: u64, fingerprint: u
 
 /// `show` must be the state the plan is applied to. Padlocks, names and value
 /// ranges are the engine's to refuse.
-pub fn clock_desk_plan(command: freemix.protocol.ClockDeskCommand, show: freemix.engine.ShowState) -> Result<ClockDeskPlan, ControlRefusal> {
+pub fn clock_desk_plan(command: freemix.protocol.ClockDeskCommand, show: freemix.engine.ShowState, answers: Vec<ClockZoneAnswer> = []) -> Result<ClockDeskPlan, ControlRefusal> {
     if (try command.validate()) is .Err(why) {
         let field = if why is .InvalidField { field, .. } { field.clone() } else { "clock" }
         return .Err(ControlRefusal.invalid(field, "invalid_production_clock", "the production clock command has an invalid ${field}"))
@@ -114,16 +137,17 @@ pub fn clock_desk_plan(command: freemix.protocol.ClockDeskCommand, show: freemix
             if show.saved_clock_index(definition.clock).is_some() {
                 return .Err(clock_refusal(.Conflict, "clock", "clock_exists", "the show already has a production clock with this ID"))
             }
-            .Ok(.Edit { edit: clock_put(definition) })
+            .Ok(.Edit { edit: clock_put(definition, show, answers)? })
         },
         .Replace { fingerprint, definition } => {
             let _ = current_clock(show, definition.clock, fingerprint)?
-            .Ok(.Edit { edit: clock_put(definition) })
+            .Ok(.Edit { edit: clock_put(definition, show, answers)? })
         },
         .Remove { clock, fingerprint } => {
             let _ = current_clock(show, clock, fingerprint)?
             .Ok(.Edit { edit: .Remove { clock } })
         },
+        .RefreshZones { zones } => refresh_zones_plan(zones, show, answers),
     }
 }
 
@@ -131,7 +155,7 @@ pub fn clock_desk_plan(command: freemix.protocol.ClockDeskCommand, show: freemix
 
 priv fn clock_state(phase: freemix.engine.ProductionClockPhase) -> freemix.protocol.ProductionClockState {
     match phase {
-        .Idle => .Idle, .Running => .Running, .Paused => .Paused, .Expired => .Expired, .Unavailable => .Unavailable,
+        .Idle => .Idle, .Running => .Running, .Paused => .Paused, .Expired => .Expired, .Stopped => .Stopped, .Unavailable => .Unavailable,
     }
 }
 
@@ -150,8 +174,8 @@ pub fn clock_desk_rows(show: freemix.engine.ShowState, utc_ms: Option<i64>) -> V
 }
 
 /// Answers one page. `utc_ms` is the host's Unix time, not the tick's.
-pub fn clock_desk_response(request: freemix.protocol.ClockDeskRequest, show: freemix.engine.ShowState, revision: u64, utc_ms: Option<i64>)
-    -> Result<freemix.protocol.ClockDeskResponse, ControlRefusal> {
+pub fn clock_desk_response(request: freemix.protocol.ClockDeskRequest, show: freemix.engine.ShowState, revision: u64, utc_ms: Option<i64>,
+    zones_now: Vec<freemix.clock.ZoneRules> = []) -> Result<freemix.protocol.ClockDeskResponse, ControlRefusal> {
     if (try request.validate()).is_err() {
         return .Err(ControlRefusal.invalid("request", "invalid_production_clock", "the production clock request is invalid"))
     }
@@ -162,7 +186,7 @@ pub fn clock_desk_response(request: freemix.protocol.ClockDeskRequest, show: fre
     }
     .Ok(freemix.protocol.ClockDeskResponse {
         protocol: request.protocol, request_id: request.request_id.clone(), current_revision: revision,
-        frame: show.current_frame, offset: request.offset, total: rows.len(), clocks: move page,
+        frame: show.current_frame, offset: request.offset, total: rows.len(), clocks: move page, zone_changes: zone_changes(show, zones_now),
     })
 }
 
@@ -171,6 +195,15 @@ priv fn clock_zone_text(minutes: i32) -> str {
     let h = size / 60
     let m = size % 60
     "UTC${if minutes < 0 { "-" } else { "+" }}${if h < 10 { "0" } else { "" }}${h}:${if m < 10 { "0" } else { "" }}${m}"
+}
+
+/// Such as `CEST`: the short name of the zone's offset at this moment.
+priv fn clock_zone_now(show: freemix.engine.ShowState, name: str, utc_ms: Option<i64>) -> Option<str> {
+    let .Some(utc) = utc_ms else { return .None }
+    for row in show.clocks {
+        if row.zone is .Some(rules) && rules.name == name { return .Some(rules.at(std.i64.div_floor(utc, 1000)).abbreviation.clone()) }
+    }
+    .None
 }
 
 /// For the diagnostics response, whose names are plain tokens. A clock with a
@@ -187,6 +220,14 @@ pub fn production_clock_statuses(show: freemix.engine.ShowState, utc_ms: Option<
                 zone = .Some(clock_zone_text(utc_offset_minutes))
             },
             .MediaRemaining { .. } => kind = .MediaRemaining,
+            .ZoneTime { zone: name } => {
+                kind = .TimeOfDay
+                zone = clock_zone_now(show, name, utc_ms)
+            },
+            .ZoneTarget { zone: name, .. } => zone = clock_zone_now(show, name, utc_ms),
+            .ReplayDeck { .. } => kind = .Replay,
+            .Recorder { .. } => kind = .Recording,
+            .IsoTake => kind = .MultiCorder,
         }
         let status = freemix.protocol.ProductionClockStatus {
             name: row.definition.name.clone(), kind, state: row.state, text: row.text.clone(),

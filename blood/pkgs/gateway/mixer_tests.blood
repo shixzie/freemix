@@ -163,6 +163,9 @@ priv fn mix_ctx(path: str, es: bool = false, offset: u64 = 0, live: bool = false
 
 priv fn mix_text(res: http.Response) -> str { std.bytes.to_str(res.body.as_bytes()) ?? "" }
 
+/// As a reader gets it: in one language.
+priv fn mix_read(res: http.Response, es: bool = false) -> str { mix_text(spoken(res, es)) }
+
 /// The part of a page about one control.
 priv fn mix_part(html: str, key: str) -> str {
     let parts = std.text.split(html, "<section id='${key}'")
@@ -230,12 +233,12 @@ test "browser mixer: pages are bounded, bilingual, escaped and closed to other r
         MixerFixture(mix_config(40, 20), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
         provide { MixerMeters } {
             for role in [freemix.protocol.Role.Viewer, .Graphics, .Replay] {
-                let closed = mix_text(mix_open(mix_ctx("/mixer"), role)?)
+                let closed = mix_read(mix_open(mix_ctx("/mixer"), role)?)
                 assert std.text.contains(closed, "Your role cannot use the audio mixer") && !std.text.contains(closed, "name='seen'")
             }
             assert MixerProbe.asked() == 0
 
-            let html = mix_text(mix_open(mix_ctx("/mixer"), .Audio)?)
+            let html = mix_read(mix_open(mix_ctx("/mixer"), .Audio)?)
             assert std.text.count(html, "<section id='strip-") == 16 && std.text.count(html, "<section id='aux-") == 7
             assert std.text.count(html, "<section id='master'") == 1 && !std.text.contains(html, "<section id='bus-")
             assert std.text.contains(html, "1–16 / 40") && std.text.contains(html, "offset=16'>Next") && !std.text.contains(html, ">Previous")
@@ -251,19 +254,19 @@ test "browser mixer: pages are bounded, bilingual, escaped and closed to other r
             assert std.text.contains(mix_part(html, "master"), "-12 dBFS") && std.text.contains(mix_part(html, "strip-1"), "On air")
             assert !std.text.contains(html, "freemix-engine") && !std.text.contains(html, "Bearer") && !std.text.contains(html, "Clear all solos")
 
-            let last = mix_text(mix_open(mix_ctx("/mixer", false, 32), .Operator)?)
+            let last = mix_read(mix_open(mix_ctx("/mixer", false, 32), .Operator)?)
             assert std.text.contains(last, "33–40 / 40") && std.text.contains(last, "offset=16'>Previous") && !std.text.contains(last, ">Next")
             // Rows that were removed meanwhile lead to the last ones.
-            let past = mix_text(mix_open(mix_ctx("/mixer", false, 4_000_000_000_000), .Admin)?)
+            let past = mix_read(mix_open(mix_ctx("/mixer", false, 4_000_000_000_000), .Admin)?)
             assert std.text.contains(past, "33–40 / 40")
-            let buses = mix_text(mix_open(mix_ctx("/mixer/buses", true, 16), .Audio)?)
+            let buses = mix_read(mix_open(mix_ctx("/mixer/buses", true, 16), .Audio)?, true)
             assert std.text.contains(buses, "17–20 / 20") && std.text.contains(buses, "Buses del proyecto") && std.text.contains(buses, "Silenciar")
             assert std.text.contains(buses, "Bus 17 · Room 17") && !std.text.contains(buses, "<section id='strip-") && !std.text.contains(buses, "mixer-solo")
-            let spanish = mix_text(mix_open(mix_ctx("/mixer", true), .Audio)?)
+            let spanish = mix_read(mix_open(mix_ctx("/mixer", true), .Audio)?, true)
             assert std.text.contains(spanish, "name='gain' value='-6,5'") && std.text.contains(spanish, "Seguir al vídeo")
 
             // A page that reloads itself has no field to lose.
-            let live = mix_text(mix_open(mix_ctx("/mixer", false, 0, true), .Audio)?)
+            let live = mix_read(mix_open(mix_ctx("/mixer", false, 0, true), .Audio)?)
             assert !std.text.contains(live, "name='gain'") && std.text.contains(live, "value='mixer-mute'") && std.text.contains(live, "Pause updates")
             assert MixerProbe.all_web() && MixerProbe.sent().is_empty()
         }

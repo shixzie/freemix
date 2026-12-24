@@ -1,0 +1,17 @@
+namespace freemix_cli_main
+
+test "color keys: agents write and read colors as text" {
+    let args = "{'owner':'title','id':'3','tracks':[{'target':'2','property':'FillColor','keys':[[0,'#FF0000FF',20],[250,'#0A1B2C3D',19]]}]}"
+    let .Some(.Animation { change }) = gxt_change("animation.setTracks", args) else { assert false; return }
+    assert change.tracks[0].keys == "0,#FF0000FF,20;250,#0A1B2C3D,19"
+    for row in ["'property':'FillColor','keys':[[0,5,0]]", "'property':'FillColor','keys':[[0,'#ff0000FF',0]]", "'property':'FillColor','keys':[[0,'#FF0000FF',21]]",
+        "'property':'FillColor','keys':[['0','#FF0000FF',0]]", "'property':'OffsetX','keys':[[0,'#FF0000FF',0]]", "'property':'key_color','keys':[[0,'#FF0000FF',0]]"] {
+        assert gxt_refusal("animation.setTracks", "{'owner':'title','id':'3','tracks':[{'target':'2',${row}}]}") == "invalid_argument"
+    }
+    let tracks: freemix.protocol.ServerMessage = .Animation(freemix.protocol.AnimationMessage {
+        request_id: "r1", server: gxt_server(), owner: .Title { input: 3 }, revision: 7,
+        reply: .Tracks { width: 1_920, height: 1_080, times: freemix.protocol.AnimationTimes { in_ms: 0, out_ms: 0, stagger_ms: 0 },
+            offset: 0, total: 1, tracks: change.tracks.clone() },
+    })
+    assert gxt_reply("animation.tracks", "{'owner':'title','id':'3'}", tracks).contains("[[0,\"#FF0000FF\",20],[250,\"#0A1B2C3D\",19]]")
+}

@@ -1,0 +1,408 @@
+namespace freemix_studio_main
+
+// Finds a daemon that already serves a project, and takes control of it. The
+// daemon outlives a crash of Studio, so the next Studio must join it: a second
+// daemon would be refused by the project's writer lock, which stays the only
+// authority on whether one runs.
+//
+// The daemon's private socket gives new keys to the same user. If it does not
+// answer, the operator is told what is known and chooses. Studio never ends a
+// show without being told to, and never signals a process it did not start.
+
+/// What stands at a project.
+@derive(Eq, Show)
+pub enum DoorState {
+    /// Nobody holds the project.
+    Free
+    /// A daemon of this user answers. The connection is open.
+    Open
+    /// A daemon holds the project and is finishing.
+    Ending
+    /// Somebody holds the project and there is no usable socket.
+    Locked
+    /// The project's lock belongs to another user, or the socket's peer is one.
+    Foreign
+}
+
+/// One connection to a project's daemon. A service, so that the choices can be
+/// tested without a daemon. The task that supervises keeps it.
+pub service DaemonDoor {
+    /// Looks anew. Drops the previous connection.
+    fn find(bundle: str) -> DoorState
+    /// None if there is no connection or no answer in time.
+    fn request(what: str, proof: str) -> Option<freemix.daemon_arguments.RejoinReply>
+    /// Whether the daemon still keeps the connection.
+    fn linked() -> bool
+    fn leave()
+    /// Whether nobody holds the project now.
+    fn vacant(bundle: str) -> bool
+    /// The last event in the project's log and the daemon that wrote it.
+    fn story(bundle: str) -> Option<(str, str)>
+    fn clock_ms() -> u64
+    fn pause()
+    fn tell(line: str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum RejoinAnswer { Retry, Stop, Quit }
+
+/// Asks the operator. `can_stop`: a daemon of theirs answers and could be asked
+/// to stop. An implementation confirms `Stop` before it returns it.
+pub service RejoinChoice {
+    fn ask(problem: str, can_stop: bool) -> RejoinAnswer
+}
+
+/// A daemon that this Studio now controls. Not `Show`: it holds the keys.
+pub struct JoinedDaemon {
+    priv keys: freemix.studio.StudioDaemonKeys
+    pub instance: str
+    pub revision: u64
+    pub http_port: u16
+    pub control_port: u16
+}
+
+pub enum JoinOutcome { Start, Joined(JoinedDaemon), Quit }
+
+/// An answer takes at most this long. The daemon answers within one tick.
+priv const DOOR_WAIT_MS: u64 = 3_000
+
+// ---- Joining ---------------------------------------------------------------
+
+/// Joins the daemon of `bundle` if there is one. `Start` means that nobody
+/// holds the project, so the ordinary launch may follow.
+pub fn join_daemon(bundle: str) -> JoinOutcome needs { DaemonDoor, RejoinChoice } {
+    loop {
+        let (problem, can_stop) = match DaemonDoor.find(bundle) {
+            .Free => return .Start,
+            .Open => {
+                match join_attach() {
+                    .Ok(joined) => {
+                        DaemonDoor.tell("joined the running show at revision ${joined.revision}. Options that start a daemon do not change it")
+                        return .Joined(joined)
+                    }
+                    .Err(why) => join_problem(why),
+                }
+            }
+            .Ending => {
+                DaemonDoor.tell("the show is shutting down; waiting for it to save")
+                if join_wait(bundle) { continue }
+                ("The show is shutting down but has not finished.", false)
+            }
+            .Locked => ("The show is running, but this Studio cannot take control: its daemon offers no private socket. It was started by hand or its socket was removed. Stop it where it was started, then try again.", false),
+            .Foreign => ("Another user of this computer runs this show. Only that user can control or stop it.", false),
+        }
+        match RejoinChoice.ask(problem, can_stop) {
+            .Retry => (),
+            .Quit => {
+                DaemonDoor.leave()
+                return .Quit
+            }
+            .Stop => {
+                if !can_stop { continue }
+                // The refused connection may be closed already.
+                if !DaemonDoor.linked() && DaemonDoor.find(bundle) != .Open { continue }
+                let asked = DaemonDoor.request("stop", "") is .Some(reply) && reply.ok
+                if !asked { DaemonDoor.tell("the daemon did not accept the request to stop; nothing was changed") }
+                else if !join_wait(bundle) { DaemonDoor.tell("the daemon is still finishing its files") }
+            }
+        }
+    }
+}
+
+/// What Studio does with `--project`: joins the daemon that serves it, or plans
+/// a new one. None if the operator gave up; nothing was changed then.
+pub fn open_launch(project: str, daemon: Option<str>, grants: freemix.studio.StudioDaemonGrants) -> Option<LaunchPlan>
+    needs { DaemonDoor, RejoinChoice, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Random } fails { StudioUsageError } {
+    match join_daemon(launch_bundle(project)?) {
+        .Quit => .None,
+        .Start => .Some(plan_launch(project, daemon, grants)?),
+        .Joined(joined) => .Some(plan_joined(project, daemon, grants, move joined)?),
+    }
+}
+
+priv fn join_attach() -> Result<JoinedDaemon, str> needs { DaemonDoor } {
+    let .Some(reply) = DaemonDoor.request("attach", "") else { return .Err("silent") }
+    if reply.version != freemix.daemon_arguments.REJOIN_VERSION { return .Err("version") }
+    if !reply.ok { return .Err(reply.why.clone()) }
+    if reply.admin.len() < 32 || reply.operator.len() < 32 || reply.viewer.len() < 32 || reply.http_port == 0 || reply.control_port == 0 {
+        return .Err("invalid")
+    }
+    // From here on the daemon notices when this Studio ends.
+    if !(DaemonDoor.request("hold", reply.admin) is .Some(held) && held.ok) { return .Err("silent") }
+    .Ok(JoinedDaemon {
+        keys: freemix.studio.StudioDaemonKeys { operator: reply.operator.clone(), viewer: reply.viewer.clone(), admin: reply.admin.clone() },
+        instance: reply.instance.clone(), revision: reply.revision, http_port: reply.http_port, control_port: reply.control_port,
+    })
+}
+
+priv fn join_problem(why: str) -> (str, bool) {
+    match why {
+        "busy" => ("Another Studio controls this show. Close it there first, then try again.", false),
+        "version" => ("The show is running with another version of FreeMix, which this Studio cannot control.", true),
+        "ending" => ("The show is shutting down.", false),
+        // It cannot be asked to stop either, and is not Studio's to kill.
+        "silent" => ("The show is running, but its daemon is not answering. Its recordings and streams may still be running. Wait a moment, then try again.", false),
+        _ => ("The show is running, but its daemon refused this Studio.", true),
+    }
+}
+
+/// Waits for a clean stop. True once the project is free.
+priv fn join_wait(bundle: str) -> bool needs { DaemonDoor } {
+    let from = DaemonDoor.clock_ms()
+    loop {
+        if DaemonDoor.vacant(bundle) { return true }
+        if DaemonDoor.clock_ms().saturating_sub(from) >= freemix.studio.STUDIO_STOP_GRACE_MS { return false }
+        DaemonDoor.pause()
+    }
+}
+
+// ---- Holding and stopping --------------------------------------------------
+
+/// Tells a daemon that this Studio started that it is controlled. Without it
+/// the show runs as before, but a crash of Studio would go unnoticed.
+priv fn hold_daemon(bundle: str, admin: str) needs { DaemonDoor } {
+    if bundle.is_empty() { return }
+    let held = DaemonDoor.find(bundle) == .Open && DaemonDoor.request("hold", admin) is .Some(reply) && reply.ok
+    if !held { DaemonDoor.tell("the daemon offers no rejoining; if Studio crashes, the show runs on but no Studio can take control") }
+}
+
+/// Stops the joined daemon as closing Studio always does, and waits until it
+/// has saved. It is never killed: this Studio did not start it.
+priv fn stop_joined(bundle: str, instance: str) -> LaunchOutcome needs { DaemonDoor } {
+    let _ = DaemonDoor.request("stop", "")
+    if !join_wait(bundle) {
+        DaemonDoor.tell("freemixd did not end in time and may still hold the show")
+        return .Stranded
+    }
+    joined_ending(DaemonDoor.story(bundle), instance)
+}
+
+/// Only the log of this very daemon says how it ended.
+priv fn joined_ending(last: Option<(str, str)>, instance: str) -> LaunchOutcome {
+    if last is .Some((who, event)) && who == instance && event.starts_with("ended ") {
+        let code = std.num.parse_u64(event["ended ".len()..]) ?? 256
+        if code == 0 { return .Clean }
+        if code < 256 { return .Unclean { exit: .Code { code: code.to_u8() } } }
+    }
+    .Unclean { exit: .Unknown }
+}
+
+/// Watches a joined daemon as `supervise_child` watches its own. If it dies,
+/// the project is free again and the ordinary supervision starts another with
+/// the same addresses and keys, so open windows reconnect.
+priv fn supervise_joined(plan: LaunchPlan, instance: str, stop: std.sync.Channel<bool>, reports: std.sync.Channel<LaunchReport>) -> LaunchOutcome
+    needs { LaunchHost, DaemonDoor, freemix.process.Processes } {
+    let from = LaunchHost.now_ms()
+    let announced = false
+    LaunchHost.begin_probe()
+    loop {
+        let interrupted = LaunchHost.interrupted()
+        if interrupted || stop.is_closed() || LaunchHost.rest(false) {
+            LaunchHost.end_probe()
+            let outcome = stop_joined(plan.bundle, instance)
+            if outcome is .Unclean { .. } { LaunchHost.say("freemixd did not shut down cleanly; check the recordings and the last save") }
+            if interrupted { let _ = reports.try_send(.Interrupted) }
+            else if !announced { let _ = reports.try_send(.Failed("supervision was cancelled")) }
+            return outcome
+        }
+        if !DaemonDoor.linked() {
+            LaunchHost.end_probe()
+            LaunchHost.say("freemixd ended")
+            if !join_wait(plan.bundle) {
+                LaunchHost.say("the project is still held, so no other daemon was started")
+                if !announced { let _ = reports.try_send(.Failed("the daemon ended while Studio joined it")) }
+                return .Stranded
+            }
+            return supervise_child(plan, stop, reports)
+        }
+        if announced { continue }
+        if LaunchHost.probe(LaunchHost.now_ms()) is .Some(_) {
+            LaunchHost.end_probe()
+            announced = true
+            let _ = reports.try_send(.Ready)
+        } else if LaunchHost.now_ms().saturating_sub(from) >= freemix.studio.STUDIO_STOP_GRACE_MS {
+            // The show runs on. Only this Studio gives up.
+            LaunchHost.end_probe()
+            DaemonDoor.leave()
+            let _ = reports.try_send(.Failed("the daemon was joined but its control address does not answer; the show was left running"))
+            return .Stranded
+        }
+    }
+}
+
+// ---- The real door ---------------------------------------------------------
+
+priv struct DoorLink { raw: i32 = -1 }
+
+pub layer DaemonDoor.Live(home: str): DaemonDoor needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Stdio } {
+    let link: std.sync.Mutex<DoorLink> = std.sync.Mutex.new(DoorLink {})
+
+    fn find(bundle: str) -> DoorState {
+        link.with { mut l =>
+            door_drop(mut l)
+            door_find(mut l, home, bundle)
+        }
+    }
+    fn request(what: str, proof: str) -> Option<freemix.daemon_arguments.RejoinReply> {
+        link.with { mut l =>
+            let reply = door_ask(l.raw, what, proof)
+            if reply is .None { door_drop(mut l) }
+            reply
+        }
+    }
+    fn linked() -> bool { link.with { l => door_alive(l.raw) } }
+    fn leave() { link.with { mut l => door_drop(mut l) } }
+    fn vacant(bundle: str) -> bool { door_lock(bundle) == .Free }
+    fn story(bundle: str) -> Option<(str, str)> {
+        let .Some(paths) = freemix.daemon_arguments.rejoin_paths(home, bundle) else { return .None }
+        if !freemix.daemon_arguments.rejoin_dir_is_private(paths.dir) { return .None }
+        freemix.daemon_arguments.rejoin_last(paths.log)
+    }
+    fn clock_ms() -> u64 { std.sys.Clock.now() / 1_000_000 }
+    fn pause() { std.sys.Clock.sleep(std.time.millis(50)) }
+    fn tell(line: str) { std.sys.Stdio.eprintln("freemix-studio: ${line}") }
+}
+
+/// No connection is kept: the supervisor's tests and one-off uses.
+pub layer DaemonDoor.Off: DaemonDoor {
+    fn find(_bundle: str) -> DoorState { .Free }
+    fn request(_what: str, _proof: str) -> Option<freemix.daemon_arguments.RejoinReply> { .None }
+    fn linked() -> bool { false }
+    fn leave() {}
+    fn vacant(_bundle: str) -> bool { true }
+    fn story(_bundle: str) -> Option<(str, str)> { .None }
+    fn clock_ms() -> u64 { 0 }
+    fn pause() {}
+    fn tell(_line: str) {}
+}
+
+priv fn door_drop(mut l: DoorLink) needs { std.sys.Net } {
+    if l.raw >= 0 { std.sys.Net.close_quiet(std.os.from_raw(l.raw)) }
+    l.raw = -1
+}
+
+// The lock is taken and given back at once. Whoever holds it keeps it.
+priv fn door_lock(bundle: str) -> DoorState needs { std.sys.Fs } {
+    let path = std.path.OsPath.from_str("${bundle}/.writer.lock")
+    let opened = try std.sys.Fs.open_mode_os(path, .ReadWriteNoFollow, 0o600)
+    let fd: std.os.Fd = match move opened {
+        .Ok(fd) => fd,
+        // Any other fault is the daemon's to report, when it starts.
+        .Err(e) => return if e.kind == .Denied { .Foreign } else { .Free },
+    }
+    let got = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+    std.sys.Fs.close_quiet(move fd)
+    match got { .Err(e) if e.kind == .WouldBlock => .Locked, _ => .Free }
+}
+
+priv fn door_find(mut l: DoorLink, home: str, bundle: str) -> DoorState
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    // A socket whose project is free is what a dead daemon left. The next
+    // daemon removes it under the lock.
+    let lock = door_lock(bundle)
+    if lock != .Locked { return lock }
+    let .Some(paths) = freemix.daemon_arguments.rejoin_paths(home, bundle) else { return .Locked }
+    if !freemix.daemon_arguments.rejoin_dir_is_private(paths.dir) { return .Locked }
+    let made = try std.sys.Unix.connect(paths.socket)
+    let fd: std.os.Fd = match move made {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            let closing = freemix.daemon_arguments.rejoin_last(paths.log) is .Some((_, event)) && event == "stopping"
+            return if closing { .Ending } else { .Locked }
+        }
+    }
+    // Keys are asked only from a daemon of this user, on the kernel's word.
+    let same = match (try std.sys.Unix.peer(fd)) { .Ok(peer) => std.os.current_euid() is .Some(user) && peer.uid() == user, .Err(_) => false }
+    if !same || (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        return if same { .Locked } else { .Foreign }
+    }
+    l.raw = std.os.into_raw(move fd)
+    .Open
+}
+
+priv fn door_alive(raw: i32) -> bool needs { std.sys.Net } {
+    if raw < 0 { return false }
+    // The daemon speaks only when asked, so nothing but an end can be here.
+    let rx = std.bytes.Bytes.new()
+    let fd = std.os.from_raw(raw)
+    let got = try std.sys.Net.recv_upto(fd, mut rx, 1)
+    let _ = std.os.into_raw(move fd)
+    match got { .Ok(_) => false, .Err(e) => e.kind == .WouldBlock }
+}
+
+priv fn door_ask(raw: i32, what: str, proof: str) -> Option<freemix.daemon_arguments.RejoinReply>
+    needs { std.sys.Net, std.sys.Clock } {
+    if raw < 0 { return .None }
+    let request = freemix.daemon_arguments.RejoinRequest { version: freemix.daemon_arguments.REJOIN_VERSION, ask: what.clone(), proof: proof.clone() }
+    let line = std.bytes.Bytes.new()
+    line.push_bytes(std.bytes.of_str(freemix.daemon_arguments.rejoin_request_line(request)))
+    let rx = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() / 1_000_000 + DOOR_WAIT_MS
+    let fd = std.os.from_raw(raw)
+    let sent = (try std.sys.Net.send_from(fd, line, 0)) is .Ok(n) && n == line.len()
+    let going = sent
+    let reply: Option<freemix.daemon_arguments.RejoinReply> = .None
+    while going {
+        let room = freemix.daemon_arguments.REJOIN_LINE_MAX.saturating_sub(rx.len())
+        match (try std.sys.Net.recv_upto(fd, mut rx, room)) {
+            .Ok(0) => going = false,
+            .Ok(_) => {
+                let end = std.bytes.find_byte(rx.view_of(), 0, rx.len(), 10)
+                if end < rx.len() {
+                    if (try std.text.from_utf8_slice(rx.view_of()[0..end])) is .Ok(text) { reply = freemix.daemon_arguments.rejoin_reply(text) }
+                    going = false
+                }
+            }
+            .Err(e) => {
+                if e.kind != .WouldBlock || std.sys.Clock.now() / 1_000_000 >= until { going = false }
+                else { std.sys.Clock.sleep(std.time.millis(5)) }
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    reply
+}
+
+// ---- Asking ----------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum RejoinAsker { Alert, Terminal, Nobody }
+
+/// A window asks with an alert, also when Finder started it. A screenshot or
+/// `--once` may run in a script, so it only reports.
+priv fn rejoin_asker(opts: StudioCliOptions, terminal: bool) -> RejoinAsker {
+    if opts.once.is_some() || opts.snapshot.is_some() || opts.outputs_snapshot.is_some() || opts.multiview_snapshot.is_some() ||
+        opts.replay_snapshot.is_some() { return .Nobody }
+    if opts.window || opts.outputs || opts.multiview || opts.replay { return if std.os.target() is .MacOs { .Alert } else { .Nobody } }
+    if terminal { .Terminal } else { .Nobody }
+}
+
+/// For a run that nobody watches, such as `--once` or a screenshot.
+pub layer RejoinChoice.Never: RejoinChoice needs { std.sys.Stdio } {
+    fn ask(problem: str, _can_stop: bool) -> RejoinAnswer {
+        std.sys.Stdio.eprintln("freemix-studio: ${problem}")
+        .Quit
+    }
+}
+
+pub layer RejoinChoice.Terminal: RejoinChoice needs { std.sys.Stdio } {
+    fn ask(problem: str, can_stop: bool) -> RejoinAnswer {
+        std.sys.Stdio.eprintln(problem)
+        loop {
+            std.sys.Stdio.eprintln(if can_stop { "Type retry, stop (ends the show, its recordings and streams) or quit:" } else { "Type retry or quit:" })
+            let .Some(line) = studio_read_stdin_line() else { return .Quit }
+            if rejoin_word(line, can_stop) is .Some(answer) { return answer }
+        }
+    }
+}
+
+/// `stop` must be the whole word: a key pressed by accident ends no show.
+priv fn rejoin_word(line: str, can_stop: bool) -> Option<RejoinAnswer> {
+    match std.text.ascii_lower_str(line.trim()) {
+        "retry" | "r" => .Some(.Retry),
+        "quit" | "q" => .Some(.Quit),
+        "stop" => if can_stop { .Some(.Stop) } else { .None },
+        _ => .None,
+    }
+}

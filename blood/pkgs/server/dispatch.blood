@@ -308,7 +308,8 @@ pub fn dispatch_managed_line(
                     if command.payload is .Replay { .. } | .Reel { .. } {
                         return dispatch_replay(mut core, index, caller, command, now_ms)
                     }
-                    if command.payload is .Inputs { operation } && operation.requests_import() {
+                    if (command.payload is .Inputs { operation } && operation.requests_import()) ||
+                        (command.payload is .Grade { operation: edit } && edit.imports_lut()) {
                         return dispatch_import(mut core, index, caller, command, now_ms)
                     }
                     let result: Result<
@@ -414,6 +415,12 @@ pub fn dispatch_managed_line(
         .IsoControlRequest(request) => dispatch_iso_control(mut core, index, session_id, request, now_ms),
         .LiveDelayRequest(request) => dispatch_delay_control(mut core, index, session_id, request, now_ms),
         .LiveDelayStatusRequest(request) => dispatch_delay_status(mut core, index, session_id, request, now_ms),
+        .BrowserControlRequest(request) => dispatch_browser_control(mut core, index, session_id, request, now_ms),
+        .BrowserPagesRequest(request) => dispatch_browser_pages(mut core, index, session_id, request, now_ms),
+        .DrawBoardsRequest(request) => dispatch_draw_boards(mut core, index, session_id, request, now_ms),
+        .DrawOrderRequest(request) => dispatch_draw_order(mut core, index, session_id, request, now_ms),
+        .StatisticsRequest(request) => dispatch_statistics(mut core, index, session_id, request, now_ms),
+        .SurfaceDeskRequest(request) => dispatch_surface_desk(mut core, index, session_id, request, now_ms),
         .GuestLobby(request) => dispatch_guest_lobby(mut core, index, session_id, request, now_ms),
         .Talkback(request) => dispatch_talkback(mut core, index, session_id, request, now_ms),
         .AnimationRequest(request) => dispatch_animation(mut core, index, session_id, request, now_ms),

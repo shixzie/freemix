@@ -1,0 +1,141 @@
+namespace freemix.io
+
+// The formats FreeMix offers to PipeWire, and pixels out of and into them.
+// Sound travels as one mono port of 32-bit floats for each channel, the form
+// that every PipeWire graph uses inside. Pictures are 8-bit RGB in one plane.
+
+priv const PWF_SUBTYPE_DSP: u64 = 2
+priv const PWF_F32P: u64 = 0x206
+priv const PWF_BUFFERS_COUNT: u64 = 1
+priv const PWF_BUFFERS_BLOCKS: u64 = 2
+priv const PWF_BUFFERS_SIZE: u64 = 3
+priv const PWF_BUFFERS_STRIDE: u64 = 4
+/// Widest and highest picture accepted from another program.
+pub const PIPEWIRE_MAX_SIDE: u64 = 8192
+
+priv fn pwf_object(kind: u64, id: u64, properties: Vec<PipewireProperty>) -> Vec<u8> {
+    let value = PipewirePodValue.Object { object: PipewirePodObject { type_id: kind, id, properties: properties.clone() } }
+    value.encode() catch { _ => [] }
+}
+
+priv fn pwf_id(key: u64, value: u64) -> PipewireProperty { PipewireProperty { key, value: .Id { value } } }
+priv fn pwf_int(key: u64, value: u64) -> PipewireProperty { PipewireProperty { key, value: .Int { value: value.to_i64() } } }
+
+pub fn pipewire_sound_offer(id: u64) -> Vec<u8> {
+    pwf_object(PW_TYPE_OBJECT_FORMAT, id, [
+        pwf_id(PW_FORMAT_MEDIA_TYPE, PW_MEDIA_TYPE_AUDIO), pwf_id(PW_FORMAT_MEDIA_SUBTYPE, PWF_SUBTYPE_DSP),
+        pwf_id(PW_FORMAT_AUDIO_FORMAT, PWF_F32P),
+    ])
+}
+
+/// Whether the server settled on what `pipewire_sound_offer` offers.
+pub fn pipewire_is_sound(format: [u8]) -> bool {
+    let .Ok(.Object { object }) = (try PipewirePodValue.decode(format)) else { return false }
+    object.type_id == PW_TYPE_OBJECT_FORMAT && pw_current_id(object.get(PW_FORMAT_MEDIA_TYPE)) == .Some(PW_MEDIA_TYPE_AUDIO) &&
+        pw_current_id(object.get(PW_FORMAT_MEDIA_SUBTYPE)) == .Some(PWF_SUBTYPE_DSP) &&
+        pw_current_id(object.get(PW_FORMAT_AUDIO_FORMAT)) == .Some(PWF_F32P)
+}
+
+/// Any size and rate, for a consumer. `fps` is what it would like.
+pub fn pipewire_picture_wish(width: u64, height: u64, fps: u64) -> Vec<u8> {
+    let formats: Vec<PipewirePodValue> = [.Id { value: PW_VIDEO_BGRX }]
+    for f in [PW_VIDEO_BGRX, PW_VIDEO_RGBX, PW_VIDEO_BGRA, PW_VIDEO_RGBA, PW_VIDEO_XRGB, PW_VIDEO_XBGR, PW_VIDEO_ARGB, PW_VIDEO_ABGR] {
+        formats.push(.Id { value: f })
+    }
+    pwf_object(PW_TYPE_OBJECT_FORMAT, PW_PARAM_ENUM_FORMAT, [
+        pwf_id(PW_FORMAT_MEDIA_TYPE, PW_MEDIA_TYPE_VIDEO), pwf_id(PW_FORMAT_MEDIA_SUBTYPE, PW_MEDIA_SUBTYPE_RAW),
+        PipewireProperty { key: PW_FORMAT_VIDEO_FORMAT, value: .Choice { kind: .Enum, values: formats } },
+        PipewireProperty { key: PW_FORMAT_VIDEO_SIZE, value: .Choice { kind: .Range, values: [
+            .Rectangle { width, height }, .Rectangle { width: 1, height: 1 },
+            .Rectangle { width: PIPEWIRE_MAX_SIDE, height: PIPEWIRE_MAX_SIDE },
+        ] } },
+        PipewireProperty { key: PW_FORMAT_VIDEO_FRAMERATE, value: .Choice { kind: .Range, values: [
+            .Fraction { num: fps, denom: 1 }, .Fraction { num: 0, denom: 1 }, .Fraction { num: 1000, denom: 1 },
+        ] } },
+    ])
+}
+
+/// Exactly what a producer sends, in either order of colours.
+pub fn pipewire_picture_offer(width: u64, height: u64, num: u64, denom: u64) -> Vec<u8> {
+    let formats: Vec<PipewirePodValue> = [.Id { value: PW_VIDEO_RGBX }]
+    for f in [PW_VIDEO_RGBX, PW_VIDEO_RGBA, PW_VIDEO_BGRX, PW_VIDEO_BGRA] { formats.push(.Id { value: f }) }
+    pwf_object(PW_TYPE_OBJECT_FORMAT, PW_PARAM_ENUM_FORMAT, [
+        pwf_id(PW_FORMAT_MEDIA_TYPE, PW_MEDIA_TYPE_VIDEO), pwf_id(PW_FORMAT_MEDIA_SUBTYPE, PW_MEDIA_SUBTYPE_RAW),
+        PipewireProperty { key: PW_FORMAT_VIDEO_FORMAT, value: .Choice { kind: .Enum, values: formats } },
+        PipewireProperty { key: PW_FORMAT_VIDEO_SIZE, value: .Rectangle { width, height } },
+        PipewireProperty { key: PW_FORMAT_VIDEO_FRAMERATE, value: .Fraction { num, denom } },
+    ])
+}
+
+/// The picture format the server settled on, or None for one that was never offered.
+pub fn pipewire_picture_format(format: [u8]) -> Option<PipewireRawVideo> {
+    let v = pipewire_raw_video(format)?
+    if v.width == 0 || v.height == 0 || v.width > PIPEWIRE_MAX_SIDE || v.height > PIPEWIRE_MAX_SIDE { return .None }
+    if v.format < PW_VIDEO_RGBX || v.format > PW_VIDEO_ABGR { return .None }
+    .Some(v)
+}
+
+/// Shared memory only. `least` and `size` are bytes of one buffer. A consumer gives stride 0: the
+/// producer decides about it.
+pub fn pipewire_buffers(least: u64, size: u64, stride: u64) -> Vec<u8> {
+    let most: i64 = 0x7fff_ffff
+    let sizes: PipewirePodValue = .Choice { kind: .Range, values: [
+        .Int { value: size.to_i64() }, .Int { value: least.to_i64() }, .Int { value: most },
+    ] }
+    let rows: Vec<PipewireProperty> = [
+        PipewireProperty { key: PWF_BUFFERS_COUNT, value: .Choice { kind: .Range, values: [
+            .Int { value: 8 }, .Int { value: 2 }, .Int { value: 16 },
+        ] } },
+        pwf_int(PWF_BUFFERS_BLOCKS, 1),
+        PipewireProperty { key: PWF_BUFFERS_SIZE, value: sizes },
+    ]
+    if stride > 0 { rows.push(pwf_int(PWF_BUFFERS_STRIDE, stride)) }
+    rows.push(PipewireProperty { key: PW_PARAM_BUFFERS_DATA_TYPE, value: .Choice { kind: .Flags, values: [
+            .Int { value: ((1u64 << PW_DATA_MEM_PTR) | (1u64 << PW_DATA_MEM_FD)).to_i64() },
+    ] } })
+    pwf_object(PW_TYPE_OBJECT_PARAM_BUFFERS, PW_PARAM_BUFFERS, rows)
+}
+
+// Where red, green and blue are in one pixel.
+priv fn pwf_order(format: u64) -> (u64, u64, u64) {
+    match format {
+        PW_VIDEO_BGRX | PW_VIDEO_BGRA => (2, 1, 0),
+        PW_VIDEO_XRGB | PW_VIDEO_ARGB => (1, 2, 3),
+        PW_VIDEO_XBGR | PW_VIDEO_ABGR => (3, 2, 1),
+        _ => (0, 1, 2),
+    }
+}
+
+/// A part of a received picture as opaque RGBA without gaps. None when the bytes do not hold it.
+pub fn pipewire_to_rgba(v: PipewireRawVideo, bytes: [u8], stride: u64, x: u64, y: u64, width: u64, height: u64) -> Option<Vec<u8>> {
+    let step = if stride == 0 { v.width * 4 } else { stride }
+    if step < v.width * 4 || step > 0x100_0000 || width == 0 || height == 0 || x + width > v.width || y + height > v.height { return .None }
+    if (v.height - 1) * step + v.width * 4 > bytes.len() { return .None }
+    let (r, g, b) = pwf_order(v.format)
+    let out: Vec<u8> = Vec.zeroed_u8(width * height * 4)
+    let to = 0u64
+    for row in 0..height {
+        let from = (y + row) * step + x * 4
+        for _ in 0..width {
+            out[to] = bytes[from + r]
+            out[to + 1] = bytes[from + g]
+            out[to + 2] = bytes[from + b]
+            out[to + 3] = 255
+            to += 4
+            from += 4
+        }
+    }
+    .Some(out)
+}
+
+/// Swaps red and blue when the consumer chose that order.
+pub fn pipewire_from_rgba(format: u64, mut pixels: Vec<u8>) {
+    if format != PW_VIDEO_BGRX && format != PW_VIDEO_BGRA { return }
+    let at = 0u64
+    while at + 4 <= pixels.len() {
+        let red = pixels[at]
+        pixels[at] = pixels[at + 2]
+        pixels[at + 2] = red
+        at += 4
+    }
+}

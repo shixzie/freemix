@@ -2,10 +2,13 @@ Package {
     name: "freemix.gateway"
     deps: [
         Dep { name: "freemix.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "freemix.catalog" }
         Dep { name: "freemix.ingress" }
         Dep { name: "freemix.protocol" }
         Dep { name: "freemix.server" }
         Dep { name: "freemix.types" }
+        // Its Wasm exports are declared as foreign symbols.
+        Dep { name: "freemix.webui", allow_ffi: true }
         Dep { name: "freemix.web_access", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

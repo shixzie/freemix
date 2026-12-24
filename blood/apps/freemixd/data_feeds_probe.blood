@@ -1,0 +1,200 @@
+namespace freemixd_main
+
+// The title data feeds as the daemon runs them, over real sockets and files, on
+// a demo show made from the launch file. For evidence only: no command of the
+// daemon starts it, and `tools/e2e/data_probe` builds it apart.
+//
+// It prints one line for each change of a title or a source:
+//   title INPUT rev=N FIELD="VALUE" ...
+//   source ID STATUS fault=TOKEN rows=N alarm=BOOL
+//   picture INPUT RRGGBB                     the middle of the title as drawn
+// `POST /ask` takes a feed desk request and gives the daemon's own answer, as an
+// administrator of a native session gets it. `POST /v1/data/ID` takes pushes.
+
+priv const DATA_PROBE_USAGE: str = "usage: freemix-data-probe --feeds FILE --project DIR --port PORT --seconds N"
+
+priv struct DataProbeView { titles: Map<u64, str>, sources: Map<str, str>, pixels: Map<u64, str> }
+
+priv fn data_probe_view() -> std.sync.Mutex<DataProbeView> { std.sync.Mutex.new(DataProbeView { titles: Map.new(), sources: Map.new(), pixels: Map.new() }) }
+
+priv service DataProbeShow {
+    fn frame(number: u64, now_ms: u64)
+    fn ask(request: freemix.protocol.FeedDeskRequest) -> Option<freemix.protocol.FeedDeskMessage>
+}
+
+priv fn data_probe_value(value: Option<freemix.titles.FieldValue>) -> str {
+    match value {
+        .Some(.Text(text)) => std.json.encode(text)
+        .Some(.Number(n)) => "${n}"
+        .Some(.Color(c)) => feed_color(c.r, c.g, c.b, c.a)
+        .Some(.Image(name)) => std.json.encode(name)
+        .None => "-"
+    }
+}
+
+priv fn data_probe_say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${text}\n")) }
+
+/// The middle pixel of a title's picture on a small canvas.
+priv fn data_probe_pixel(mut live: MediaState, show: freemix.engine.ShowState, input: freemix.types.InputId) -> str {
+    let project = freemix.control.ControlConfig.demo().project_template.clone()
+    project.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+    let drawn = freemix.live_video.render(mut live.video, show, project, live.frames, .Input(input), 64, 32) catch { _ => return "error" }
+    let at: u64 = (16 * 64 + 32) * 4
+    std.enc.hex_str([drawn.data[at], drawn.data[at + 1], drawn.data[at + 2]])
+}
+
+priv layer DataProbeDesk(core: freemix.control.ControlCore, move initial: MediaState, launch: FeedLaunch): DataProbeShow
+    needs { DataFeeds, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.sys.Stdio } {
+    let state: std.sync.Mutex<freemix.control.ControlCore> = freemix.control.control_mutex_from(core)
+    let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move initial)
+    let seen: std.sync.Mutex<DataProbeView> = data_probe_view()
+    fn frame(number: u64, now_ms: u64) {
+        let show = state.with { mut c =>
+            let _ = freemix.control.tick_control_in_place(mut c, number, now_ms)
+            let _ = tick_feeds(mut c, now_ms)
+            c.show()
+        }
+        let _ = media.with { mut live => mount_feed_pictures(mut live) }
+        let lines: Vec<str> = []
+        for link in launch.links {
+            let .Some(i) = show.title_index(link.input) else { continue }
+            let line = "rev=${show.titles[i].runtime.revision()}"
+            let pictured = false
+            for (field, kind) in link.fields {
+                if kind is .Image { pictured = true }
+                line.push(" ${field.value}=${data_probe_value(show.titles[i].runtime.value(field))}")
+            }
+            let id = link.input.value
+            if seen.with({ v => v.titles.get(id) ?? "" }) != line {
+                lines.push("title ${id} ${line}")
+                seen.with { mut v => v.titles.insert(id, line.clone()) }
+            }
+            if !pictured || number % 4 != 0 { continue }
+            let pixel = media.with { mut live => data_probe_pixel(mut live, show, link.input) }
+            if seen.with({ v => v.pixels.get(id) ?? "" }) != pixel {
+                lines.push("picture ${id} ${pixel}")
+                seen.with { mut v => v.pixels.insert(id, pixel.clone()) }
+            }
+        }
+        if DataFeeds.report().provider is .Some(summary) {
+            for s in summary.sources {
+                let line = "${s.status} fault=${s.fault ?? "none"} rows=${s.rows} alarm=${s.alarm}"
+                if seen.with({ v => v.sources.get(s.id) ?? "" }) == line { continue }
+                lines.push("source ${s.id} ${line}")
+                seen.with { mut v => v.sources.insert(s.id.clone(), line.clone()) }
+            }
+        }
+        for line in lines { data_probe_say(line) }
+    }
+    fn ask(request: freemix.protocol.FeedDeskRequest) -> Option<freemix.protocol.FeedDeskMessage> {
+        let caller = freemix.ingress.CallerContext { principal_id: 1, session_id: 12, role: .Admin }
+        state.with { c => feed_desk_reply(c, caller, request) }
+    }
+}
+
+priv layer DataProbePages: http.App needs { DataProbeShow } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/ask", 0)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.method() != .Post || (std.bytes.to_str(req.path()) ?? "") != "/ask" { return http.Response.status(404) }
+        let request = std.json.decode_bytes<freemix.protocol.FeedDeskRequest>(req.body_bytes()) catch { _ => return http.Response.status(400) }
+        let .Some(answer) = DataProbeShow.ask(request) else { return http.Response.status(400) }
+        http.Response.text(200, std.json.encode(answer)).with_content_type("application/json")
+    }
+}
+
+priv layer DataProbeTicker(until_ns: u64): http.Ticker needs { DataProbeShow, std.sys.Clock } {
+    let frames: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        let n = frames.with { mut f =>
+            f += 1
+            f
+        }
+        DataProbeShow.frame(n, std.sys.Clock.now() / 1_000_000)
+        if std.sys.Clock.now() >= until_ns { .Stop } else { .Continue }
+    }
+}
+
+/// One title for each mapping, with exactly its fields. Image fields fill it.
+priv fn data_probe_show(launch: FeedLaunch) -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs = []
+    for link in launch.links {
+        let row = freemix.engine.ShowInput.initial(link.input, "Title ${link.input.value}", .Title)
+        row.saved_kind = .Some(.Title { title: freemix.model.TitleInput { template_uri: link.template_uri.clone() } })
+        row.generation = 1
+        show.inputs.push(row)
+        let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Title", 64, 32, freemix.titles.COLOR_BLACK)
+        for (field, kind) in link.fields {
+            let first: freemix.titles.FieldValue = match kind {
+                .Text => .Text("")
+                .Number => .Number(0)
+                .Color => .Color(freemix.titles.COLOR_BLACK)
+                .Image => .Image(feed_picture_uri(""))
+            }
+            template.fields.push(freemix.titles.FieldDefinition.new(field, "Field ${field.value}", first))
+            if kind is .Image {
+                template.elements.push(freemix.titles.Element.new_image(freemix.titles.ElementId.new(field.value), "Picture", freemix.titles.Bounds.new(0, 0, 64, 32), field, freemix.titles.COLOR_GREEN))
+            }
+        }
+        let runtime = freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(link.input.value)) catch { _ => continue }
+        show.titles.push(freemix.engine.ShowTitle { input: link.input, runtime, template_id: 1, on_air_channel: .None })
+    }
+    show
+}
+
+priv fn data_probe_serve(launch: FeedLaunch, port: u16) -> bool needs { DataProbeShow, DataFeeds, http.Ticker, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    provide { DataProbePages } { provide { DataPush } { provide { http.Exchange.FromApp, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        try {
+            let (server, handle) = http.BoundServer.bind(http.ServerConfig { port, tick_ms: .Some(20), drain_ms: 200 })?
+            defer { handle.release() }
+            data_probe_say("ready ${launch.links.len()}")
+            server.run()?
+            true
+        } catch { _ => false }
+    } } }
+}
+
+pub fn data_feeds_probe(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let (file, project, port, seconds): (str, str, u64, u64) = ("", "", 0, 0)
+    for i in 1..args.len() {
+        if i + 1 >= args.len() { break }
+        match args[i] {
+            "--feeds" => file = args[i + 1].clone()
+            "--project" => project = args[i + 1].clone()
+            "--port" => port = std.num.parse_u64(args[i + 1]) ?? 0
+            "--seconds" => seconds = std.num.parse_u64(args[i + 1]) ?? 0
+            _ => {}
+        }
+    }
+    if file.is_empty() || project.is_empty() || port == 0 || port > 65_535 || seconds == 0 {
+        std.sys.Stdio.eprintln(DATA_PROBE_USAGE)
+        return 2
+    }
+    let keys = StaticDigests {
+        operator: freemix.auth.TokenDigest.from_token("probe-operator-0123456789-0123456789"), viewer: freemix.auth.TokenDigest.from_token("probe-viewer-0123456789-0123456789"), admin: .None
+    }
+    let launch = load_data_feeds(file, project, keys) catch {
+        e => {
+            std.sys.Stdio.eprintln("freemix-data-probe: ${e.message()}")
+            return 1
+        }
+    }
+    launch.lab = true
+    launch.run = 1
+    let config = freemix.control.ControlConfig.demo()
+    let core = freemix.control.ControlCore.new(data_probe_show(launch), config.project_template.clone(), config)
+    provide { DataFeeds.Live(launch), freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        DataFeeds.open_pushes((std.sys.Clock.wall().ns / 1_000_000).to_u64())
+        provide { DataProbeDesk(core, new_media(), launch) } { provide { DataProbeTicker(std.sys.Clock.now() + seconds * 1_000_000_000) } { scope {
+            let desk = fork { feed_desk_worker(launch) }
+            let first = fork { feed_reader_worker(launch) }
+            let second = fork { feed_reader_worker(launch) }
+            let good = data_probe_serve(launch, port.to_u16())
+            DataFeeds.close()
+            let (one, two, three) = (std.tasks.Task.join(move desk).is_ok(), std.tasks.Task.join(move first).is_ok(), std.tasks.Task.join(move second).is_ok())
+            let ended = one && two && three
+            data_probe_say(if good && ended { "closed" } else { "failed" })
+            if good && ended { 0u8 } else { 1u8 }
+        } } }
+    }
+}

@@ -1,0 +1,233 @@
+namespace freemix.api
+
+// Activators: what `ACTS` answers and what a subscriber is pushed.
+
+priv const VMIX_ACT_OVERLAY: u32 = 2
+priv const VMIX_ACT_PLAYING: u32 = 10
+priv const VMIX_ACT_AUDIO: u32 = 11
+priv const VMIX_ACT_AUTO: u32 = 12
+priv const VMIX_ACT_SOLO: u32 = 13
+priv const VMIX_ACT_BUS: u32 = 14
+/// Not an activator: whether the input has a mixer strip.
+priv const VMIX_ACT_STRIP: u32 = 22
+
+/// The activators of one input, a bit each, in the order they are pushed.
+@derive(Copy, Eq, Show)
+priv struct VmixInputActs {
+    bits: u32 = 0
+    millidb: i32 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv struct VmixBusActs {
+    bus: u8
+    muted: bool
+    millidb: i32
+}
+
+/// The input numbers on the buses of one further mix, 0 for an empty bus.
+@derive(Copy, Eq, Show)
+priv struct VmixMixActs {
+    program: u64 = 0
+    preview: u64 = 0
+}
+
+/// Activator values for one state. `inputs` is indexed by input number less
+/// one and `mixes` by mix number, whose first two entries stay empty.
+@derive(Eq, Show)
+struct VmixActsSnapshot {
+    inputs: Vec<VmixInputActs>
+    mixes: Vec<VmixMixActs>
+    buses: Vec<VmixBusActs>
+    switches: Vec<bool>
+    decks: Vec<VmixReplayDeck>
+}
+
+priv fn vmix_input_act(bit: u32) -> str {
+    match bit {
+        0 => "Input",
+        1 => "InputPreview",
+        n if n >= 2 && n <= 9 => "Overlay${n - 1}",
+        10 => "InputPlaying",
+        11 => "InputAudio",
+        12 => "InputAudioAuto",
+        13 => "InputSolo",
+        14 => "InputMasterAudio",
+        _ => "InputBus${vmix_bus_letter((bit - VMIX_ACT_BUS).to_u8())}Audio",
+    }
+}
+
+priv const VMIX_SWITCHES: [str; 9] = [
+    "FadeToBlack", "Recording", "Streaming", "External", "MultiCorder", "Fullscreen", "PlayList", "ReplayRecording", "ReplayPlaying",
+]
+
+fn vmix_bit(value: bool) -> str { if value { "1" } else { "0" } }
+
+priv fn vmix_switches(state: VmixCompatState) -> Vec<bool> {
+    [state.fade_to_black, state.recording, state.streaming, false, state.multicorder, state.fullscreen, state.playlist,
+        state.replay_recording, (state.decks.any { deck => deck.playing })]
+}
+
+fn VmixActsSnapshot.capture(state: VmixCompatState) -> VmixActsSnapshot {
+    let inputs: Vec<VmixInputActs> = []
+    for input in state.inputs {
+        let now = VmixInputActs {}
+        if input.id == state.active { now.bits = now.bits | 1 }
+        if input.id == state.preview { now.bits = now.bits | 2 }
+        for channel in 0..OVERLAY_CHANNELS {
+            if state.overlays[channel] == .Some(input.id) { now.bits = now.bits | (1u32 << (channel.to_u32() + VMIX_ACT_OVERLAY)) }
+        }
+        if input.state is .Running { now.bits = now.bits | (1u32 << VMIX_ACT_PLAYING) }
+        if input.audio is .Some(audio) {
+            now.bits = now.bits | (1u32 << VMIX_ACT_STRIP) | (audio.buses.to_u32() << VMIX_ACT_BUS)
+            if !audio.muted { now.bits = now.bits | (1u32 << VMIX_ACT_AUDIO) }
+            if audio.auto { now.bits = now.bits | (1u32 << VMIX_ACT_AUTO) }
+            if audio.solo { now.bits = now.bits | (1u32 << VMIX_ACT_SOLO) }
+            now.millidb = audio.gain_millidb
+        }
+        inputs.push(now)
+    }
+    let mixes: Vec<VmixMixActs> = []
+    for _ in 0..=VMIX_MAX_MIXES { mixes.push(VmixMixActs {}) }
+    for mix in state.mixes {
+        let number = mix.number.to_u64()
+        if number < 2 || number > VMIX_MAX_MIXES { continue }
+        mixes[number] = VmixMixActs { program: vmix_bus_ordinal(state, mix.program), preview: vmix_bus_ordinal(state, mix.preview) }
+    }
+    let buses: Vec<VmixBusActs> = []
+    for row in state.buses { buses.push(VmixBusActs { bus: row.bus, muted: row.muted, millidb: row.gain_millidb }) }
+    VmixActsSnapshot { inputs, mixes, buses, switches: vmix_switches(state), decks: state.decks.clone() }
+}
+
+priv fn vmix_bus_ordinal(state: VmixCompatState, input: Option<freemix.protocol.WireInputId>) -> u64 {
+    match input {
+        .Some(id) => state.ordinal(id) ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn vmix_push_move(name: str, before: u64, after: u64, mut output: Vec<str>) {
+    if before == after { return }
+    if before > 0 { output.push("ACTS OK ${name} ${before} 0\r\n") }
+    if after > 0 { output.push("ACTS OK ${name} ${after} 1\r\n") }
+}
+
+/// What releases an input goes ahead of what takes the next one.
+fn VmixActsSnapshot.diff(this: VmixActsSnapshot, next: VmixActsSnapshot, mut output: Vec<str>) {
+    let width = std.num.max(this.inputs.len(), next.inputs.len())
+    let touched: u32 = 0
+    for i in 0..width {
+        let before = if i < this.inputs.len() { this.inputs[i].bits } else { 0u32 }
+        let after = if i < next.inputs.len() { next.inputs[i].bits } else { 0u32 }
+        touched = touched | (before ^ after)
+    }
+    for bit in 0u32..VMIX_ACT_STRIP {
+        if touched & (1u32 << bit) == 0 { continue }
+        for want in [false, true] {
+            for i in 0..width {
+                let before = i < this.inputs.len() && (this.inputs[i].bits & (1u32 << bit)) != 0
+                let after = i < next.inputs.len() && (next.inputs[i].bits & (1u32 << bit)) != 0
+                if before != after && after == want { output.push("ACTS OK ${vmix_input_act(bit)} ${i + 1} ${vmix_bit(after)}\r\n") }
+            }
+        }
+    }
+    for i in 0..next.inputs.len() {
+        let after = next.inputs[i]
+        if after.bits & (1u32 << VMIX_ACT_STRIP) == 0 { continue }
+        if i < this.inputs.len() && this.inputs[i].millidb == after.millidb && this.inputs[i].bits & (1u32 << VMIX_ACT_STRIP) != 0 { continue }
+        output.push("ACTS OK InputVolume ${i + 1} ${vmix_float(vmix_gain(after.millidb))}\r\n")
+    }
+    for number in 2..=VMIX_MAX_MIXES {
+        vmix_push_move("InputMix${number}", this.mixes[number].program, next.mixes[number].program, mut output)
+        vmix_push_move("InputPreviewMix${number}", this.mixes[number].preview, next.mixes[number].preview, mut output)
+    }
+    for row in next.buses {
+        let old: Option<VmixBusActs> = .None
+        for was in this.buses { if was.bus == row.bus { old = .Some(was) } }
+        if old == .Some(row) { continue }
+        let name = vmix_level_name(row.bus)
+        if !(old is .Some(was) && was.millidb == row.millidb) { output.push("ACTS OK ${name}Volume ${vmix_float(vmix_gain(row.millidb))}\r\n") }
+        if !(old is .Some(was) && was.muted == row.muted) { output.push("ACTS OK ${name}Audio ${vmix_bit(!row.muted)}\r\n") }
+    }
+    for i in 0..VMIX_SWITCHES.len() {
+        if this.switches[i] != next.switches[i] { output.push("ACTS OK ${VMIX_SWITCHES[i]} ${vmix_bit(next.switches[i])}\r\n") }
+    }
+    for i in 0..2 {
+        let before = if i < this.decks.len() { this.decks[i] } else { VmixReplayDeck {} }
+        let after = if i < next.decks.len() { next.decks[i] } else { VmixReplayDeck {} }
+        if i == 0 && before.live != after.live { output.push("ACTS OK ReplayLive ${vmix_bit(after.live)}\r\n") }
+        if before.camera == after.camera { continue }
+        let deck = if i == 0 { "A" } else { "B" }
+        if before.camera > 0 { output.push("ACTS OK Replay${deck}Camera${before.camera} 0\r\n") }
+        if after.camera > 0 { output.push("ACTS OK Replay${deck}Camera${after.camera} 1\r\n") }
+    }
+}
+
+priv fn vmix_level_name(bus: u8) -> str { if bus == 0 { "Master" } else { "Bus${vmix_bus_letter(bus)}" } }
+
+/// What an activator is about.
+priv enum VmixActTarget {
+    Unknown
+    /// A bus or an overlay channel, and the input it holds.
+    Held(Option<freemix.protocol.WireInputId>)
+    /// One value for every input.
+    PerInput
+    Value(str)
+}
+
+priv fn vmix_act_target(state: VmixCompatState, activator: str) -> VmixActTarget {
+    match activator {
+        "Input" => return .Held(.Some(state.active)),
+        "InputPreview" => return .Held(.Some(state.preview)),
+        "InputVolume" => return .PerInput,
+        "ReplayLive" => return .Value(vmix_bit(!state.decks.is_empty() && state.decks[0].live)),
+        _ => (),
+    }
+    for channel in 0..OVERLAY_CHANNELS { if activator == "Overlay${channel + 1}" { return .Held(state.overlays[channel]) } }
+    for number in 2..=VMIX_MAX_MIXES {
+        let program = activator == "InputMix${number}"
+        if !program && activator != "InputPreviewMix${number}" { continue }
+        for mix in state.mixes {
+            if mix.number.to_u64() == number { return .Held(if program { mix.program } else { mix.preview }) }
+        }
+        return .Held(.None)
+    }
+    for bit in VMIX_ACT_PLAYING..VMIX_ACT_STRIP { if activator == vmix_input_act(bit) { return .PerInput } }
+    for row in state.buses {
+        if activator == "${vmix_level_name(row.bus)}Volume" { return .Value(vmix_float(vmix_gain(row.gain_millidb))) }
+        if activator == "${vmix_level_name(row.bus)}Audio" { return .Value(vmix_bit(!row.muted)) }
+    }
+    let switches = vmix_switches(state)
+    for i in 0..VMIX_SWITCHES.len() { if activator == VMIX_SWITCHES[i] { return .Value(vmix_bit(switches[i])) } }
+    for deck in 0..2 {
+        for camera in 1..=8 {
+            if activator != "Replay${if deck == 0 { "A" } else { "B" }}Camera${camera}" { continue }
+            return .Value(vmix_bit(deck < state.decks.len() && state.decks[deck].camera == camera))
+        }
+    }
+    .Unknown
+}
+
+priv fn vmix_input_value(state: VmixCompatState, activator: str, number: u64) -> str {
+    let acts = VmixActsSnapshot.capture(state).inputs[number - 1]
+    if activator == "InputVolume" {
+        return if acts.bits & (1u32 << VMIX_ACT_STRIP) == 0 { "0" } else { vmix_float(vmix_gain(acts.millidb)) }
+    }
+    for bit in VMIX_ACT_PLAYING..VMIX_ACT_STRIP { if activator == vmix_input_act(bit) { return vmix_bit(acts.bits & (1u32 << bit) != 0) } }
+    "0"
+}
+
+/// With an input, whether the bus holds it. Without one, the input it holds.
+priv fn vmix_acts_response(state: VmixCompatState, activator: str, input: Option<str>) -> str {
+    let target = vmix_act_target(state, activator)
+    if target is .Unknown { return vmix_tcp_error_line("ACTS", "Unknown activator") }
+    if target is .Value(value) { return "ACTS OK ${activator} ${value}\r\n" }
+    let held: u64 = if target is .Held(id) { vmix_bus_ordinal(state, id) } else { 0 }
+    let .Some(reference) = input else {
+        return if held == 0 { vmix_tcp_error_line("ACTS", "No Input") } else { "ACTS OK ${activator} ${held} 1\r\n" }
+    }
+    let number: u64 = match (try state.resolve_input(reference)) { .Ok(id) => state.ordinal(id) ?? 0, .Err(_) => 0 }
+    if number == 0 { return vmix_tcp_error_line("ACTS", "No Input") }
+    let value = if target is .PerInput { vmix_input_value(state, activator, number) } else { vmix_bit(number == held) }
+    "ACTS OK ${activator} ${number} ${value}\r\n"
+}

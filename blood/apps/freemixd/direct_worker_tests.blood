@@ -110,8 +110,8 @@ priv layer DirectChildren(bytes: Vec<u8>): freemix.process.Processes needs { Dir
         }
         if first { DirectScript.count(0, 1, 0) }
     }
-    fn write(_id: u64, _port: freemix.process.ProcPort, _bytes: [u8]) -> freemix.process.Transfer
-        fails { freemix.process.ProcError } { fail freemix.process.ProcError.WrongPort }
+    fn write(_id: u64, _port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer
+        fails { freemix.process.ProcError } { .Moved { bytes: bytes.len() } }
     fn close(_id: u64, _port: freemix.process.ProcPort) fails { freemix.process.ProcError } {}
     fn wait(_id: u64, _writes: bool, _timeout_ms: u64) -> freemix.process.ProcReady fails { freemix.process.ProcError } {
         freemix.process.ProcReady {}

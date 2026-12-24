@@ -50,7 +50,9 @@ priv fn omt_open_all(mut hub: freemix.network.OmtHub, launch: OmtLaunch, host: s
         hub.receive(g.input, approval, omt_intake_config(g))?
     }
     for g in launch.outputs {
-        let _ = hub.send(g.output, "${host} (${g.name})", omt_outlet_config(g, launch.allow), g.mode == .Alpha)?
+        let _ = hub.send(g.output, "${host} (${g.name})", omt_outlet_config(g, launch.allow), g.mode.alpha())?
+        if g.mode.deep() { hub.deepen(g.output) }
+        if g.mode.vmx() { hub.compress(g.output) }
     }
 }
 
@@ -75,31 +77,64 @@ priv fn omt_shut(state: std.sync.Mutex<freemix.network.OmtHub>) needs { freemix.
     state.with { mut hub => hub.close() }
 }
 
-/// `host` names this machine in the discovery server's list. Leaving the
-/// scope closes every connection.
-pub layer OmtPeers.Live(host: str): OmtPeers needs { freemix.network.OmtLink } {
+/// Trades answers for new jobs. Never waits for a worker.
+priv fn omt_trade(mut hub: freemix.network.OmtHub) needs { OmtWork } {
+    while OmtWork.take() is .Some(done) { hub.finish_job(move done) }
+    while OmtWork.room() {
+        let .Some(job) = hub.next_job() else { break }
+        OmtWork.offer(move job)
+    }
+}
+
+/// With `OmtWork` on, its workers convert the pictures and `show` and
+/// `picture` only touch queues; `whole` then keeps every bit of deep pictures.
+/// `host` names this machine in the discovery server's list. Leaving the scope
+/// closes every connection.
+pub layer OmtPeers.Live(host: str, whole: bool): OmtPeers needs { freemix.network.OmtLink, OmtWork } {
     let state: std.sync.Mutex<freemix.network.OmtHub> = std.sync.Mutex.new(freemix.network.OmtHub.new())
     defer omt_shut(state)
 
     fn start(launch: OmtLaunch) fails { OmtStartError } {
         state.with_try { mut hub =>
+            if OmtWork.on() { hub.set_aside() }
+            if whole { hub.keep_bits() }
             if (try omt_open_all(mut hub, launch, host)) is .Err(fault) {
                 hub.close()
                 fail omt_start_error(fault)
             }
         }
     }
-    fn pump_once(now_ms: u64) { state.with { mut hub => hub.pump(now_ms) } }
-    fn picture(input: u64) -> Option<freemix.types.RawVideo> { state.with { mut hub => hub.picture(input) } }
+    fn pump_once(now_ms: u64) {
+        state.with { mut hub =>
+            omt_trade(mut hub)
+            hub.pump(now_ms)
+            omt_trade(mut hub)
+        }
+    }
+    fn picture(input: u64) -> Option<freemix.types.RawVideo> {
+        state.with { mut hub =>
+            omt_trade(mut hub)
+            hub.picture(input)
+        }
+    }
     fn sound(input: u64) -> Option<freemix.types.RawAudio> { state.with { mut hub => hub.sound(input) } }
     fn tally(input: u64, preview: bool, program: bool) { state.with { mut hub => hub.tally(input, preview, program) } }
     fn revoke(input: u64) { state.with { mut hub => hub.revoke(input) } }
     fn wanted(output: u64) -> (bool, bool) { state.with { mut hub => hub.wanted(output) } }
+    fn retire(output: u64) { state.with { mut hub => hub.retire(output) } }
+    fn renew(output: u64, cut: bool) { state.with { mut hub => hub.renew(output, cut) } }
     fn show(output: u64, picture: freemix.types.RawVideo) -> bool {
-        state.with { mut hub => (try hub.show(output, picture)).is_ok() }
+        state.with { mut hub =>
+            let shown = (try hub.show(output, picture)).is_ok()
+            omt_trade(mut hub)
+            shown
+        }
     }
     fn play(output: u64, samples: [f32], pts_ns: i64) -> bool {
         state.with { mut hub => (try hub.play(output, samples, 2, pts_ns)).is_ok() }
+    }
+    fn play_as(output: u64, samples: [f32], channels: u64, pts_ns: i64) -> bool {
+        state.with { mut hub => (try hub.play(output, samples, channels, pts_ns)).is_ok() }
     }
     fn input_health(input: u64) -> OmtInputHealth {
         state.with { mut hub => if hub.input_status(input) is .Some(s) { omt_input_health(s) } else { OmtInputHealth {} } }

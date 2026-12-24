@@ -1,0 +1,32 @@
+namespace freemixd_main
+
+test "catalogs: the guest page is right to left under the pseudo-locale, with styles for both directions" {
+    provide { GuestInnerApp, GuestMedia.Off, freemix.catalog.Catalogs.BuiltIn } { provide { GuestPage(true) } { provide { PageLanguages } { provide { http.Exchange.FromApp } {
+        let server = http.TestServer.new()?
+        for row in [("", "en", "ltr"), ("?lang=es", "es", "ltr"), ("?lang=ar-XB", "ar-XB", "rtl")] {
+            let page = server.call(http.TestReq.get("/guest${row.0}"))
+            let html = page.body_text()?
+            assert page.status == 200 && html.starts_with("<!doctype html><html lang='${row.1}' dir='${row.2}'>") && !freemix.catalog.catalog_marked(html)
+            let policy = page.headers_all("Content-Security-Policy")[0].clone()
+            let script = html.split("<script>")[1].split("</script>")[0].clone()
+            assert policy.contains("script-src 'sha256-${std.enc.base64_str(std.crypto.sha256(script), .Standard)}'")
+        }
+        assert server.call(http.TestReq.get("/hello?lang=ar-XB")).body_text()? == "hello"
+    } } } }
+    for css in [GUEST_STYLE, freemix.telestrator_web.INK_STYLE] {
+        for word in ["margin-left", "margin-right", "padding-left", "padding-right", "border-left", "border-right", "text-align:left", "text-align:right", "float:"] {
+            if css.contains(word) { assert word == "" }
+        }
+    }
+    let .Text(drawing) = page_in_words(freemix.telestrator_web.ink_problem(401, freemix.catalog.catalog_mark("Pen", "Lápiz")), "es").body.clone() else { assert false; return }
+    assert drawing.contains("<html lang='es' dir='ltr'>") && drawing.contains("Lápiz") && !drawing.contains("Pen\u{3}")
+}
+
+test "catalogs: the daemon takes one folder with language files" {
+    let (rest, dir) = take_locale_option(["a.freemix", "--locale-dir", "/l", "--sim"].to_vec())?
+    assert rest == ["a.freemix", "--sim"] && dir == .Some("/l")
+    assert take_locale_option(["--locale-dir=/m"].to_vec())?.1 == .Some("/m") && take_locale_option([])?.1.is_none()
+    for bad in [["--locale-dir"].to_vec(), ["--locale-dir", "--sim"].to_vec(), ["--locale-dir="].to_vec(), ["--locale-dir=a", "--locale-dir", "b"].to_vec()] {
+        assert (try take_locale_option(bad)).is_err()
+    }
+}

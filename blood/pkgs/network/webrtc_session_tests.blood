@@ -1,0 +1,227 @@
+namespace freemix.network
+
+// A scripted guest runs ICE, DTLS and SRTP against the session with this package's own codecs.
+// The offers are written by hand in the shape Chrome and Firefox use; no browser made them.
+
+priv const WS_GUEST_PWD: str = "guestpassword1234567890ab"
+
+/// `extra` goes at the end of the video section.
+priv fn ws_offer(fingerprint: str, setup: str, extra: str) -> str {
+    let session = "a=extmap-allow-mixed\r\na=msid-semantic: WMS s0\r\n"
+    let transport = "a=rtcp:9 IN IP4 0.0.0.0\r\na=ice-ufrag:peer\r\na=ice-pwd:${WS_GUEST_PWD}\r\na=ice-options:trickle\r\na=fingerprint:${fingerprint}\r\na=setup:${setup}\r\n"
+    let audio = "a=mid:0\r\na=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\na=sendrecv\r\na=msid:s0 a0\r\na=rtcp-mux\r\na=rtcp-rsize\r\na=rtpmap:111 opus/48000/2\r\na=rtcp-fb:111 transport-cc\r\na=fmtp:111 minptime=10;useinbandfec=1\r\na=rtpmap:0 PCMU/8000\r\na=ssrc:77 cname:x\r\n"
+    let video = "a=mid:1\r\na=sendrecv\r\na=msid:s0 v0\r\na=rtcp-mux\r\na=rtcp-rsize\r\na=rtpmap:96 VP8/90000\r\na=rtcp-fb:96 goog-remb\r\na=rtcp-fb:96 transport-cc\r\na=rtcp-fb:96 ccm fir\r\na=rtcp-fb:96 nack\r\na=rtcp-fb:96 nack pli\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\na=ssrc-group:FID 88 89\r\na=ssrc:88 cname:x\r\na=ssrc:89 cname:x\r\n${extra}"
+    "v=0\r\no=- 4611731400430051336 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\n${session}m=audio 9 UDP/TLS/RTP/SAVPF 111 0\r\nc=IN IP4 0.0.0.0\r\n${transport}${audio}m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\nc=IN IP4 0.0.0.0\r\n${transport}${video}"
+}
+
+priv fn ws_config() -> WebrtcSessionConfig {
+    WebrtcSessionConfig {
+        addresses: [WebrtcHostAddress { address: "192.0.2.1", port: 40_000 }, WebrtcHostAddress { address: "2001:db8::1", port: 40_000 }],
+        audio: [WebrtcCodecPreference.opus()], video: [WebrtcCodecPreference.vp8()],
+        audio_direction: .SendRecv, video_direction: .SendRecv, max_video_bitrate_bps: 2_000_000, unix_ms_at_zero: 1_700_000_000_000,
+    }
+}
+
+priv fn ws_session(offer: str) -> WebrtcSession fails { WebrtcSdpError } {
+    let entropy = DtlsEntropy { server_random: [0x31; 32], exchange_key: [0x41; 32], cookie_key: [0x51; 32] }
+    // Two packets before the sequence number wraps.
+    let secrets = WebrtcSessionSecrets { ice: WebrtcIceCredentials { ufrag: "FMix", pwd: ICE_T_LOCAL_PWD.clone() }, session_id: 5, first_ssrc: 1000, first_sequence: 65_534 }
+    WebrtcSession.accept(offer, ws_config(), secrets, dtls_t_identity(7), move entropy, 0)?
+}
+
+priv fn ws_good() -> WebrtcSession fails { WebrtcSdpError } {
+    ws_session(ws_offer(dtls_t_identity(9).fingerprint()?.format(), "actpass", ""))?
+}
+
+priv fn ws_datagrams(o: WebrtcSessionOutput) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for x in o.sends { out.push(x.bytes.clone()) }
+    out
+}
+
+/// The guest's own SRTP contexts: what it sends, then what it hears.
+priv fn ws_connect(mut s: WebrtcSession, mut g: DtlsGuest) -> Vec<SrtpContext>
+    fails { StunError, DtlsFault, tls.BadKeyShare, tls.BadSignature, SrtpError } {
+    let from = dtls_t_peer()
+    let _ = s.receive(1, from, ice_t_good(IceAsk { nominate: true })?.view_of())
+    let first = dtls_message(DTLS_CLIENT_HELLO, 0, dtls_t_hello(g, "").view_of())
+    dtls_t_hear(mut g, ws_datagrams(s.receive(2, from, dtls_t_clear(mut g, DTLS_HANDSHAKE, first.view_of()).view_of())))
+    let cookie = g.hello_retry.clone() ?? []
+    let second = dtls_message(DTLS_CLIENT_HELLO, 1, dtls_t_hello(g, cookie.view_of()).view_of())
+    g.transcript = second.clone()
+    g.next = 1
+    dtls_t_hear(mut g, ws_datagrams(s.receive(3, from, dtls_t_clear(mut g, DTLS_HANDSHAKE, second.view_of()).view_of())))
+    let seen: Vec<WebrtcSessionEvent> = []
+    for d in dtls_t_reply(mut g)? { for e in s.receive(4, from, d.view_of()).events { seen.push(e.clone()) } }
+    assert seen == [WebrtcSessionEvent.Connected { profile: .AeadAes128Gcm }]
+    let block = dtls_prf(g.master.view_of(), "EXTRACTOR-dtls_srtp", dtls_pair(g.random, g.server_random).view_of(), 56)
+    [SrtpContext.new(.AeadAes128Gcm, block.view_of()[0..16], block.view_of()[32..44])?,
+        SrtpContext.new(.AeadAes128Gcm, block.view_of()[16..32], block.view_of()[44..56])?]
+}
+
+priv fn ws_packet(payload_type: u8, ssrc: u32, sequence: u16) -> RtpPacket {
+    RtpPacket { marker: true, payload_type, sequence, timestamp: 960, ssrc, csrc: [], extension: .None, payload: [1, 2, 3] }
+}
+
+test "dtls: a session answers a browser-shaped offer as the passive, lite side" {
+    let s = ws_good()?
+    let text = s.answer()
+    assert text.contains("a=ice-lite\r\n") && text.contains("a=setup:passive\r\n") && !text.contains("a=setup:act")
+    assert text.contains("a=fingerprint:${dtls_t_identity(7).fingerprint()?.format()}\r\n")
+    assert text.contains("a=candidate:1 1 udp 2130706431 192.0.2.1 40000 typ host\r\na=candidate:2 1 udp 2130706175 2001:db8::1 40000 typ host\r\na=end-of-candidates\r\n")
+    assert text.contains("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n") && text.contains("m=video 9 UDP/TLS/RTP/SAVPF 96\r\n")
+    // Without the lite line it is a description this package reads back.
+    assert WebrtcSdp.parse(text.replace("a=ice-lite\r\n", ""))?.media.len() == 2
+
+    // A guest that insists on being the DTLS server, or is lite itself, cannot be served.
+    let print = dtls_t_identity(9).fingerprint()?.format()
+    assert (try { let _ = ws_session(ws_offer(print, "passive", ""))?; false } catch { e => e == WebrtcSdpError.InvalidAnswerSetup })
+    assert (try { let _ = ws_session(ws_offer(print, "actpass", "a=ice-lite\r\n"))?; false } catch { _ => true })
+}
+
+test "dtls: a session-level direction is the default for its sections" {
+    let offer = ws_offer(dtls_t_identity(9).fingerprint()?.format(), "actpass", "")
+    let moved = offer.replace("a=sendrecv\r\n", "").replace("a=extmap-allow-mixed\r\n", "a=sendonly\r\n")
+    let read = WebrtcSdp.parse(moved)?
+    assert read.media[0].direction == .SendOnly && read.media[1].direction == .SendOnly
+    assert ws_session(moved)?.answer().contains("a=recvonly\r\n")
+}
+
+test "dtls: nothing but STUN is heard from an address without a check" {
+    let s = ws_good()?
+    let g = dtls_t_guest(DtlsAsk {})
+    let hello = dtls_t_clear(mut g, DTLS_HANDSHAKE, dtls_message(DTLS_CLIENT_HELLO, 0, dtls_t_hello(g, "").view_of()).view_of())
+    assert s.receive(1, dtls_t_peer(), hello.view_of()) == webrtc_output()
+    assert s.stats().dropped == 1
+    let _ = s.receive(1, dtls_t_peer(), ice_t_good(IceAsk {})?.view_of())
+    assert s.receive(1, RtcAddress.v4(192, 0, 2, 10, 5000), hello.view_of()) == webrtc_output()
+    assert s.receive(1, dtls_t_peer(), hello.view_of()).sends.len() == 1
+}
+
+test "srtp: a session carries media, reports, resends and keyframe requests both ways" {
+    let s = ws_good()?
+    let g = dtls_t_guest(DtlsAsk {})
+    let from = dtls_t_peer()
+    let keys = ws_connect(mut s, mut g)?
+
+    // In: the right section by payload type, and nothing that was not negotiated or is a copy.
+    let voice = ws_packet(111, 77, 10)
+    let wire = keys[0].protect(voice.build()?.view_of())?
+    assert s.receive(10, from, wire.view_of()).events == [WebrtcSessionEvent.Media { mid: "0", packet: voice }]
+    assert s.receive(10, from, wire.view_of()).events.is_empty()
+    assert s.receive(10, from, keys[0].protect(ws_packet(0, 78, 1).build()?.view_of())?.view_of()).events.is_empty()
+    let picture = ws_packet(96, 88, 1)
+    assert s.receive(10, from, keys[0].protect(picture.build()?.view_of())?.view_of()).events == [WebrtcSessionEvent.Media { mid: "1", packet: picture }]
+    assert s.stats().received == 2 && s.stats().dropped == 2
+
+    // Out: three packets across the sequence wrap.
+    let sent: Vec<Vec<u8>> = []
+    for i in 0..3 {
+        let .Some(x) = s.send(20, "1", 96, 3000 * i.to_u32(), i == 2, [9, i.to_u8()]) else { assert false; return }
+        assert x.to == from
+        let p = RtpPacket.parse(keys[1].unprotect(x.bytes.view_of())?.view_of())?
+        assert p.ssrc == 1001 && p.sequence == [65_534u16, 65_535, 0][i] && p.payload == [9, i.to_u8()]
+        sent.push(x.bytes.clone())
+    }
+    assert s.send(20, "1", 97, 0, false, [1]) is .None && s.send(20, "9", 96, 0, false, [1]) is .None
+
+    // The guest lost one and asks for a keyframe.
+    let ask = rtcp_build([.ReceiverReport { ssrc: 88, reports: [] }, .Nack { sender: 88, media: 1001, lost: [65_535] }, .PictureLoss { sender: 88, media: 1001 }])?
+    let answered = s.receive(30, from, keys[0].protect_rtcp(ask.view_of())?.view_of())
+    assert ws_datagrams(answered) == [sent[1].clone()]
+    assert answered.events == [WebrtcSessionEvent.KeyframeWanted { mid: "1" }]
+
+    // Our report names what arrived and what was sent.
+    assert s.tick(1_003).sends.is_empty()
+    let due = s.tick(1_004)
+    assert due.sends.len() == 1
+    let packets = rtcp_parse(keys[1].unprotect_rtcp(due.sends[0].bytes.view_of())?.view_of(), false)?
+    let ntp: u64 = 0
+    match packets[0] {
+        .SenderReport { ssrc, ntp: at, packets: count, octets, rtp_time, reports } => {
+            assert ssrc == 1001 && count == 3 && octets == 6
+            // 984 ms after the packet stamped 6000.
+            assert rtp_time == 6000 + 984 * 90
+            assert reports.len() == 2 && reports[0].ssrc == 77 && reports[0].highest == 10
+            ntp = at
+        }
+        _ => assert false
+    }
+    assert ntp >> 32 == 1_700_000_001 + 2_208_988_800
+    // Heard 50 ms later and answered after 100 ms more: 50 ms on the road.
+    let back = rtcp_build([.ReceiverReport { ssrc: 88, reports: [RtcpReport {
+        ssrc: 1001, fraction: 64, lost: 1, highest: 0, jitter: 0, last_sr: rtcp_middle_ntp(ntp), since_sr: 6553,
+    }] }])?
+    let _ = s.receive(1_154, from, keys[0].protect_rtcp(back.view_of())?.view_of())
+    let trip = s.stats().round_trip_ms ?? 0
+    assert s.stats().remote_loss == 64 && trip >= 49 && trip <= 51
+
+    // We ask the guest, not more often than the gate allows.
+    let wanted = s.request_keyframe(1_200, "1")
+    let asked = rtcp_parse(keys[1].unprotect_rtcp(wanted.sends[0].bytes.view_of())?.view_of(), false)?
+    assert asked[asked.len() - 1] == RtcpPacket.PictureLoss { sender: 1001, media: 88 }
+    assert s.request_keyframe(1_300, "1").sends.is_empty()
+    let missing = s.request_packets(1_300, "0", [11, 12])
+    let nack = rtcp_parse(keys[1].unprotect_rtcp(missing.sends[0].bytes.view_of())?.view_of(), false)?
+    assert nack[nack.len() - 1] == RtcpPacket.Nack { sender: 1000, media: 77, lost: [11, 12] }
+}
+
+test "ice lite: a session ends when consent does, and sends nothing after" {
+    let s = ws_good()?
+    let g = dtls_t_guest(DtlsAsk {})
+    let keys = ws_connect(mut s, mut g)?
+    assert s.send(29_000, "0", 111, 0, true, [1]) is .Some(_)
+    assert s.tick(30_001).events == [WebrtcSessionEvent.Ended { reason: .ConsentExpired }]
+    assert s.send(30_001, "0", 111, 960, true, [1]) is .None && !s.connected()
+    let late = keys[0].protect(ws_packet(111, 77, 1).build()?.view_of())?
+    assert s.receive(30_002, dtls_t_peer(), late.view_of()) == webrtc_output()
+}
+
+test "ice lite: media follows the guest to a new network" {
+    let s = ws_good()?
+    let g = dtls_t_guest(DtlsAsk {})
+    let _ = ws_connect(mut s, mut g)?
+    let phone = RtcAddress.v4(198, 51, 100, 4, 6000)
+    let _ = s.receive(8_000, phone, ice_t_good(IceAsk { id: 2, nominate: true })?.view_of())
+    let .Some(x) = s.send(8_001, "0", 111, 0, true, [1]) else { assert false; return }
+    assert x.to == phone
+}
+
+test "dtls: a session gives up on a silent guest, and closing says goodbye" {
+    let silent = ws_good()?
+    assert silent.tick(29_999).events.is_empty()
+    assert silent.tick(30_000).events == [WebrtcSessionEvent.Ended { reason: .NeverConnected }]
+    let s = ws_good()?
+    let g = dtls_t_guest(DtlsAsk {})
+    let _ = ws_connect(mut s, mut g)?
+    let bye = s.close(5)
+    assert bye.events == [WebrtcSessionEvent.Ended { reason: .Closed }]
+    dtls_t_hear(mut g, ws_datagrams(bye))
+    assert g.alerts == [0]
+    assert s.close(6) == webrtc_output()
+}
+
+test "dtls: a session whose guest shows another certificate never connects" {
+    let s = ws_session(ws_offer(dtls_t_identity(8).fingerprint()?.format(), "actpass", ""))?
+    let g = dtls_t_guest(DtlsAsk {})
+    let from = dtls_t_peer()
+    let _ = s.receive(1, from, ice_t_good(IceAsk { nominate: true })?.view_of())
+    dtls_t_hear(mut g, ws_datagrams(s.receive(2, from, dtls_t_clear(mut g, DTLS_HANDSHAKE, dtls_message(DTLS_CLIENT_HELLO, 0, dtls_t_hello(g, "").view_of()).view_of()).view_of())))
+    let cookie = g.hello_retry.clone() ?? []
+    let second = dtls_message(DTLS_CLIENT_HELLO, 1, dtls_t_hello(g, cookie.view_of()).view_of())
+    g.transcript = second.clone()
+    g.next = 1
+    dtls_t_hear(mut g, ws_datagrams(s.receive(3, from, dtls_t_clear(mut g, DTLS_HANDSHAKE, second.view_of()).view_of())))
+    let wires = dtls_t_reply(mut g)?
+    assert s.receive(4, from, wires[0].view_of()).events == [WebrtcSessionEvent.Ended { reason: .HandshakeFailed { fault: .BadCertificate } }]
+    assert !s.connected()
+}
+
+test "ice lite: drawn session secrets are valid and differ" {
+    provide { std.sys.Random.Live } {
+        let a = WebrtcSessionSecrets.draw()?
+        let b = WebrtcSessionSecrets.draw()?
+        let _ = WebrtcIceCredentials.new(a.ice.ufrag, a.ice.pwd)?
+        assert a.ice.pwd.len() == 24 && a.ice.pwd != b.ice.pwd && a.first_sequence < 0x8000
+    }
+}

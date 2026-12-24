@@ -75,7 +75,7 @@ test "native playlist: a clean decoder end follows the matching take once, after
 test "native playlist: re-cue an ended movie twice, hold on pause and advance only on delivered end triggers" {
     provide { NativeTestHost } {
         provide { freemix.process.Processes.Posix, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
-            provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
                 if (try freemix.live_sink.Sinks.probe()).is_err() {
                     assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
                     return

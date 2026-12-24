@@ -183,6 +183,8 @@ pub struct Project {
     pub shortcuts: Vec<Shortcut> = []
     /// Rules that fire a shortcut on an event of an input. Loading arms none.
     @std.Json(omit_empty: true) pub input_triggers: Vec<InputTriggerRule> = []
+    /// Buttons and pointer of each drawing input. The drawing is never saved.
+    @std.Json(omit_empty: true) pub draw_boards: Vec<DrawBoard> = []
     pub media_lists: Vec<MediaListEntry> = []
     pub title_timelines: Vec<TitleTimelineEntry> = []
     pub grading: ProjectGrading = default_grading()
@@ -213,6 +215,9 @@ pub struct Project {
     /// Timer presets, presentation and fixed UTC offsets. Live readings are
     /// deliberately absent: a recovered timer is stopped at its preset.
     @std.Json(omit_empty: true) pub production_clock_setups: Vec<ProductionClockSetup> = []
+    /// Resolved time zone rules, so a project shows the same time anywhere.
+    @std.Json(omit_empty: true) pub production_clock_zones: Vec<ProductionClockZone> = []
+    @std.Json(omit_empty: true) pub production_clock_runs: Vec<ProductionClockRun> = []
     pub previews: Vec<TitleDocument> = []
     pub input_video_delays: Vec<InputVideoDelay> = []
     pub crawls: Vec<TitleDocument> = []

@@ -52,7 +52,11 @@ pub fn reduce_engine(
 ) -> Result<EngineOutcome, freemix.command.Rejection> {
     show.action_budget_used = 0
     let before = events.len()
-    let meta = reduce_command(mut show, command, mut events, true)?
+    let outputs: Vec<OutputGroupResult> = []
+    let meta = if command is .OutputGroup { action, outputs: group } {
+        outputs = run_output_group(mut show, action, group, mut events)?
+        ApplyMeta { class: .LiveOperation, scheduled_frame: .None }
+    } else { reduce_command(mut show, command, mut events, true)? }
     let produced = events.len() - before
     .Ok(EngineOutcome {
         class: meta.class
@@ -60,6 +64,7 @@ pub fn reduce_engine(
         undo_depth: show.history.undo.len()
         redo_depth: show.history.redo.len()
         scheduled_frame: meta.scheduled_frame
+        outputs
     })
 }
 
@@ -95,6 +100,9 @@ pub fn reduce_command(
     } else {
         .None
     }
+    let queue: Option<(u8, Vec<OverlayQueueEntry>)> = if record_history && command is .OverlayDesk { edit } && edit.edits_queue() {
+        .Some((edit.channel, overlay_queue(show, edit.channel)))
+    } else { .None }
     let old_count = show.inputs.len()
     let old_events = events.len()
     let scheduled = apply_command_body(mut show, command.clone(), mut events)?
@@ -104,9 +112,11 @@ pub fn reduce_command(
             record_appended(mut show, edit, old_count)
         } else if command is .EditSceneLayer { edit } {
             record_layer_edit(mut show, edit, inverse)
+        } else if queue is .Some((channel, before)) {
+            record_overlay_queue(mut show, channel, before.clone())
         } else if (command is .SetMicAutomix { .. } | .SetInputPlugins { .. } | .SetSceneAnimation { .. } |
-            .SetTitleAnimation { .. } | .SetVirtualSet { .. } | .EditCues { .. } | .EditMediaList { .. } | .StripDsp { .. } |
-            .SetInputTriggers { .. } | .PutTitleDesign { .. } | .OverlayDesk { .. }) && events.len() == old_events {
+            .SetTitleAnimation { .. } | .SetVirtualSet { .. } | .EditCues { .. } | .EditMediaList { .. } | .StripDsp { .. } | .BusDsp { .. } |
+            .SetInputTriggers { .. } | .SetDrawBoard { .. } | .PutTitleDesign { .. } | .OverlayDesk { .. }) && events.len() == old_events {
             // It said what was already so: keep the redo entries.
         } else {
             let _ = record_edit(mut show, command.clone(), inverse)
@@ -174,12 +184,17 @@ pub fn apply_switcher(
     mut events: Vec<EngineEvent>,
 ) -> Result<(), freemix.command.Rejection> {
     check_output_edit(show, command)?
+    let queues: Vec<Vec<OverlayQueueEntry>> = []
+    if command is .QueueOverlay { .. } | .TakeNextOverlay { .. } {
+        for i in 0..show.switcher.overlays.len() { queues.push(overlay_queue(show, (i + 1).to_u8())) }
+    }
     let outcome = freemix.switcher.step(show.switcher.clone(), command)
     match outcome.result {
         .Applied { events: emitted } => {
             step_output_fades(mut show.outputs, command)?
             show.switcher = outcome.state.clone()
             for ev in emitted {
+                if !queues.is_empty() { follow_overlay_queue(mut show, queues, ev) }
                 events.push(EngineEvent.Switcher(ev))
             }
             .Ok(())
@@ -194,9 +209,12 @@ fn direct_air_source(show: ShowState, input: freemix.types.InputId) -> bool {
     for config in show.secondary_mixes {
         if config.program is .Input { input: id } && id == input { return true }
     }
-    match freemix.switcher.input_usage_of(show.switcher, input) {
+    // One that only waits in an overlay queue is not on air. `Next` checks it.
+    let live = show.switcher.clone()
+    for ch in mut live.overlays { ch.queue.clear() }
+    match freemix.switcher.input_usage_of(live, input) {
         .Some(.Program) | .Some(.Transition) | .Some(.ManualTransition) | .Some(.Overlay(_))
-        | .Some(.OverlayQueue(_)) | .Some(.Stinger(_)) | .Some(.LogicalOutput(_)) => true,
+        | .Some(.Stinger(_)) | .Some(.LogicalOutput(_)) => true,
         _ => false,
     }
 }
@@ -367,11 +385,15 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     for row in mut target.inputs { row.generation = target.input_generation }
     target.categories = source.categories.clone()
     target.switcher = source.switcher.clone()
+    target.overlay_queues = source.overlay_queues.clone()
+    target.next_overlay_entry = source.next_overlay_entry
+    renew_overlay_queues(mut target)
     target.secondary_mixes = source.secondary_mixes.clone()
     target.buses = source.buses.clone()
     target.aux_buses = source.aux_buses.clone()
     target.master_gain_millidb = source.master_gain_millidb
     target.master_muted = source.master_muted
+    target.bus_dsp = source.bus_dsp.clone()
     target.mic_automix = source.mic_automix.clone()
     target.scenes = source.scenes.clone()
     target.scene_flatten = source.scene_flatten.clone()
@@ -388,11 +410,13 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.script_runs = source.script_runs.clone()
     target.shortcuts = source.shortcuts.clone()
     target.input_triggers = source.input_triggers.clone()
+    target.draw_boards = source.draw_boards.clone()
     target.replay = source.replay.clone()
     target.replay_settings = source.replay_settings.clone()
     target.clocks = source.clocks.clone()
     target.recording_desired = source.recording_desired.clone()
     target.deferred_streams = source.deferred_streams.clone()
+    target.output_retries = source.output_retries.clone()
     target.outputs = source.outputs.clone()
     target.live_lan = source.live_lan.clone()
     target.multiviews = source.multiviews.clone()
@@ -559,6 +583,7 @@ fn apply_command_body(
             .Ok(.None)
         }
         .TakeNextOverlay { channel } => {
+            check_overlay_queue_front(show, channel)?
             apply_switcher(
                 mut show,
                 freemix.switcher.SwitcherCommand.TakeNextOverlay { channel },
@@ -710,6 +735,10 @@ fn apply_command_body(
             }
             .Ok(.None)
         }
+        .OutputGroup { action, outputs } => {
+            let _ = run_output_group(mut show, action, outputs, mut events)?
+            .Ok(.None)
+        }
         .SetLogicalOutput { slot, config } => {
             apply_switcher(
                 mut show,
@@ -756,6 +785,11 @@ fn apply_command_body(
             .Ok(.None)
         }
 
+        .OverlayQueue { step } => {
+            if replay_overlay_queue(mut show, step) { events.push(.OverlayQueueChanged { channel: step.channel }) }
+            .Ok(.None)
+        }
+
         // ------------------------- authoring -------------------------
         .SceneLifecycle { edit } => {
             mount_scene_lifecycle(mut show, edit, false, mut events)?
@@ -771,6 +805,10 @@ fn apply_command_body(
         }
         .StripDsp { edit } => {
             if apply_strip_dsp(mut show, edit)? { announce_strip_dsp(edit.input, mut events) }
+            .Ok(.None)
+        }
+        .BusDsp { edit } => {
+            apply_bus_dsp(mut show, edit, mut events)?
             .Ok(.None)
         }
 
@@ -818,7 +856,14 @@ fn apply_command_body(
                 }
             }
             let microphones = microphones_after_removal(show, input)?
-            apply_switcher(mut show, freemix.switcher.SwitcherCommand.RemoveInput { input }, mut events)?
+            let (switcher, queues) = (show.switcher.clone(), show.overlay_queues.clone())
+            let waited = drop_queued_input(mut show, input)
+            if apply_switcher(mut show, .RemoveInput { input }, mut events) is .Err(why) {
+                show.switcher = switcher
+                show.overlay_queues = queues
+                return .Err(why)
+            }
+            for channel in waited { events.push(.OverlayQueueChanged { channel }) }
             let _ = show.inputs.try_remove(index)
             show.input_generation = show.input_generation.wrapping_add(1)
             remove_auxiliary_input_state(mut show, input)
@@ -1240,6 +1285,7 @@ fn apply_command_body(
                     return .Err(reject_invalid("entries", "playlist_media", "follow-media requires a movie input"))
                 }
             }
+            timed_entries_stay(show, entries)?
             match show.playlist.state {
                 .Playing { .. } | .Paused { .. } | .Armed { .. } => {
                     return .Err(reject_conflict("playlist", "playlist_running", "playlist can only be replaced while stopped or finished"))
@@ -1252,9 +1298,18 @@ fn apply_command_body(
                 state: .Stopped
                 next_take: show.playlist.next_take
                 observed_frame: std.num.max(show.current_frame, show.playlist.observed_frame)
+                times: show.playlist.times.clone()
             }
             show.playlist_end = .None
             events.push(EngineEvent.PlaylistChanged)
+            .Ok(.None)
+        }
+        .SetZoneRules { clocks, starts } => {
+            set_zone_rules(mut show, clocks, starts, mut events)?
+            .Ok(.None)
+        }
+        .SetPlaylistTimes { times, utc_ms } => {
+            set_playlist_times(mut show, times, utc_ms, mut events)?
             .Ok(.None)
         }
         .PlaylistControl { operation, frame } => {
@@ -1443,6 +1498,10 @@ fn apply_command_body(
             events.push(EngineEvent.ShortcutSet { shortcut })
             .Ok(.None)
         }
+        .SetDrawBoard { board } => {
+            apply_draw_board(mut show, board, mut events)?
+            .Ok(.None)
+        }
         .SetInputTriggers { edit } => {
             let planned = plan_input_triggers(show, show.input_triggers, edit)?
             if planned is .Some(rows) {
@@ -1571,6 +1630,7 @@ fn remove_auxiliary_input_state(mut show: ShowState, input: freemix.types.InputI
     }
     if show.media_list_index(input) is .Some(i) { let _ = show.media_lists.try_remove(i) }
     show.input_triggers = freemix.model.without_input_triggers(show.input_triggers, input)
+    show.draw_boards = freemix.model.without_draw_board(show.draw_boards, input)
     let kept: Vec<ShowScriptRun> = []
     for run in show.script_runs {
         if run.fault is .None { kept.push(run.clone()) }
@@ -1901,6 +1961,9 @@ fn apply_grade_edit(
             }
             if !found {
                 return .Err(reject_not_found("lut", "unknown_lut", "LUT ${id} does not exist"))
+            }
+            if show.grading.lut_uses(id) != 0 {
+                return .Err(reject_conflict("lut", "lut_in_use", "LUT ${id} is used by a grade"))
             }
             show.grading.luts = kept
         }
@@ -2588,7 +2651,7 @@ fn apply_set_script(
     }
     match freemix.script.parse(source.clone()) {
         .Ok(_) => {}
-        .Err(_) => return .Err(reject_invalid("source", "syntax_error", "script source does not parse"))
+        .Err(why) => return .Err(script_source_rejection(why))
     }
     match show.script_index(script) {
         .Some(i) => show.scripts[i] = ShowScript { script, name: name.clone(), source: source.clone() },

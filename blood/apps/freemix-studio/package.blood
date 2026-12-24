@@ -4,11 +4,16 @@ Package {
     entry: "freemix_studio_main.main"
     deps: [
         Dep { name: "freemix.types" }
+        Dep { name: "freemix.color" }
+        Dep { name: "freemix.catalog" }
+        Dep { name: "freemix.catalog_files", caps: [.Fs, .Process] }
         Dep { name: "freemix.protocol" }
+        Dep { name: "freemix.titles" }
         Dep { name: "freemix.routing" }
         Dep { name: "freemix.ui" }
         Dep { name: "freemix.animation" }
         Dep { name: "freemix.studio" }
+        Dep { name: "freemix.daemon_arguments" }
         Dep { name: "freemix.persistence" }
         Dep { name: "freemix.client" }
         Dep { name: "freemix.transport", caps: [.Clock, .Net, .Scheduler] }
@@ -31,6 +36,7 @@ Package {
             "setNameFieldStringValue:", "setCanCreateDirectories:", "setCanChooseFiles:", "setCanChooseDirectories:",
             "setAllowsMultipleSelection:", "setTreatsFilePackagesAsDirectories:", "runModal", "URL", "path",
             "NSText", "NSControl", "isKindOfClass:", "isKeyWindow", "firstResponder", "makeFirstResponder:",
+            "NSAlert", "init", "setMessageText:", "setInformativeText:", "addButtonWithTitle:",
             "modifierFlags", "keyCode", "isARepeat", "characters", "charactersIgnoringModifiers", "buttonNumber",
             "objc_release", "sel_registerName", "NSApplication", "NSWindow", "NSString", "NSTextField",
             "NSSecureTextField", "NSButton", "NSPopUpButton", "NSMutableArray", "NSMenu", "NSMenuItem", "NSDate",
@@ -47,7 +53,7 @@ Package {
             "labelColor", "windowBackgroundColor", "setDrawsBackground:", "setBackgroundColor:",
             "setAccessibilityElement:", "systemRedColor", "systemGreenColor", "systemOrangeColor",
             "systemYellowColor", "systemTealColor", "systemBlueColor", "systemPurpleColor", "systemPinkColor",
-            "buttonWithTitle:target:action:", "checkboxWithTitle:target:action:", "setTitle:", "setTarget:",
+            "buttonWithTitle:target:action:", "checkboxWithTitle:target:action:", "setTitle:", "setTarget:", "setUserInterfaceLayoutDirection:",
             "setAction:", "setTag:", "tag", "setEnabled:", "isEnabled", "setHidden:", "setState:", "state",
             "performClick:", "addItemWithTitle:", "removeAllItems", "selectItemAtIndex:", "indexOfSelectedItem",
             "setAccessibilityLabel:", "array", "count", "objectAtIndex:", "removeAllObjects", "initWithTitle:",

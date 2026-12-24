@@ -55,7 +55,7 @@ priv struct ClockLinkSent { token: u64, id: str, until_ms: u64 }
 priv struct ClockLinkAsk { id: str, offset: u64, at_ms: u64 }
 
 // Pages of one revision, until all are here.
-priv struct ClockLinkPages { revision: u64, total: u64, rows: Vec<freemix.protocol.ClockDeskRow> = [] }
+priv struct ClockLinkPages { revision: u64, total: u64, rows: Vec<freemix.protocol.ClockDeskRow> = [], zones: Vec<str> = [] }
 
 /// The revision that the first try of the last command named.
 @derive(Copy)
@@ -254,13 +254,16 @@ priv fn clock_link_take(mut s: ClockLink, page: freemix.protocol.ClockDeskRespon
     s.ask = .None
     if (try page.validate()).is_err() || page.offset != ask.offset { return clock_link_unreadable(mut s, now_ms) }
     let pages = ClockLinkPages { revision: page.current_revision, total: page.total }
-    if s.pages is .Some(held) { pages = ClockLinkPages { revision: held.revision, total: held.total, rows: held.rows.clone() } }
+    if s.pages is .Some(held) { pages = ClockLinkPages { revision: held.revision, total: held.total, rows: held.rows.clone(), zones: held.zones.clone() } }
     // Halves of two states must not be joined.
     if pages.revision != page.current_revision || pages.total != page.total || page.offset != pages.rows.len() {
         s.pages = .None
         s.poll_at = now_ms
         return
     }
+    // Every page has the whole list.
+    pages.zones = []
+    for change in page.zone_changes { pages.zones.push(change.zone.clone()) }
     for row in page.clocks {
         if pages.rows.any({ old => old.definition.clock == row.definition.clock }) { return clock_link_unreadable(mut s, now_ms) }
         pages.rows.push(row.clone())
@@ -289,7 +292,7 @@ priv fn clock_link_unreadable(mut s: ClockLink, now_ms: u64) {
 priv fn clock_link_finish(mut s: ClockLink, pages: ClockLinkPages, now_ms: u64) {
     // The answer has no identity of its own: it is that of the connection.
     let .Some(server) = s.server.clone() else { return }
-    let next = ClockPagePicture { server, revision: std.num.max(pages.revision, s.revision), rows: pages.rows.clone() }
+    let next = ClockPagePicture { server, revision: std.num.max(pages.revision, s.revision), rows: pages.rows.clone(), zones: pages.zones.clone() }
     let same = s.picture is .Some(old) && old == next
     if !same || s.stale || !s.problem.en.is_empty() { s.changed = true }
     s.picture = .Some(next)
@@ -447,7 +450,7 @@ priv fn clock_link_basis(s: ClockLink, command: freemix.protocol.ClockDeskComman
     let .Some(picture) = s.picture else { return .None }
     let clock = clock_page_named(command)
     let seen: Option<u32> = match command {
-        .Create { .. } => .None,
+        .Create { .. } | .RefreshZones { .. } => .None,
         .Operate { fingerprint, .. } | .Replace { fingerprint, .. } | .Remove { fingerprint, .. } => .Some(fingerprint),
     }
     let now: Option<u32> = .None

@@ -41,6 +41,9 @@ priv struct ManifestSocialSource {
     twitch: Option<ManifestTwitch> = .None
     irc: Option<ManifestIrc> = .None
     secret_env: Option<str> = .None
+    /// Replaces the platform's own list of picture hosts. An empty list turns
+    /// pictures off. `*.example.org` allows every host below that name.
+    picture_hosts: Option<Vec<str>> = .None
     interval_ms: u64 = 10_000
 }
 
@@ -80,7 +83,7 @@ pub enum SocialManifestError {
 pub enum SocialTitleProblem { Input, Taken, Template, Fields }
 
 @derive(Copy, Eq, Show)
-pub enum SocialSourceProblem { Id, Platform, Place, Interval, SecretName, SecretReused, SecretMissing, SecretUnused }
+pub enum SocialSourceProblem { Id, Platform, Place, Interval, SecretName, SecretReused, SecretMissing, SecretUnused, PictureHosts }
 
 pub fn SocialManifestError.message(e: SocialManifestError) -> str {
     match e {
@@ -117,6 +120,7 @@ pub fn SocialManifestError.message(e: SocialManifestError) -> str {
                 .SecretReused => "its secret is already used by another source or a FreeMix login"
                 .SecretMissing => "its secret is not set or is not usable"
                 .SecretUnused => "this platform takes no secret"
+                .PictureHosts => "picture_hosts must list at most 16 host names"
             }
             "social source ${row}: ${why}"
         }
@@ -129,6 +133,7 @@ priv struct SocialSource {
     place: freemix.social.SocialPlace
     secret: Option<str>
     interval_ms: u64
+    picture_hosts: Vec<str>
 }
 
 priv struct SocialTitleLink {
@@ -136,6 +141,7 @@ priv struct SocialTitleLink {
     template_uri: str
     mapping: freemix.social.TypedTitleMapping
     fields: Vec<freemix.titles.FieldId>
+    pictures: Vec<SocialPictureField> = []
 }
 
 /// Everything the daemon keeps from the file.
@@ -194,7 +200,14 @@ priv fn social_title(given: ManifestSocialTitle, taken: [freemix.types.InputId])
     if given.fields.is_empty() || given.fields.len() > 8 { fail bad }
     let mapping = freemix.social.TypedTitleMapping.new()
     let fields: Vec<freemix.titles.FieldId> = []
+    let pictures: Vec<SocialPictureField> = []
     for entry in given.fields {
+        if social_picture_slot(entry.source) is .Some(slot) {
+            let field = freemix.titles.FieldId.new(entry.field)
+            if fields.contains(field) || (pictures.any { p => p.field == field }) { fail bad }
+            pictures.push(SocialPictureField { field, slot })
+            continue
+        }
         let source: freemix.social.TitleSourceField = match entry.source {
             "author" => .AuthorName
             "handle" => .AuthorHandle
@@ -204,11 +217,11 @@ priv fn social_title(given: ManifestSocialTitle, taken: [freemix.types.InputId])
             _ => fail bad
         }
         let id = freemix.titles.FieldId.new(entry.field)
-        if entry.max_chars == 0 || entry.max_chars > SOCIAL_MAX_TITLE_CHARS || fields.contains(id) { fail bad }
+        if entry.max_chars == 0 || entry.max_chars > SOCIAL_MAX_TITLE_CHARS || fields.contains(id) || (pictures.any { p => p.field == id }) { fail bad }
         fields.push(id)
         mapping.bindings.push(freemix.social.TypedTitleBinding { field: "${entry.field}", source, max_chars: .Some(entry.max_chars) })
     }
-    SocialTitleLink { input, template_uri: given.template.clone(), mapping, fields }
+    SocialTitleLink { input, template_uri: given.template.clone(), mapping, fields, pictures }
 }
 
 priv fn plan_social(bytes: [u8], keys: StaticDigests, taken: [freemix.types.InputId]) -> SocialLaunch
@@ -233,13 +246,17 @@ priv fn plan_social(bytes: [u8], keys: StaticDigests, taken: [freemix.types.Inpu
             fail SocialManifestError.Source { row, problem: .Interval }
         }
         if place.is_chat() { chats += 1 }
+        let picture_hosts = if given.picture_hosts is .Some(own) { own.clone() } else { place.picture_hosts() }
+        if picture_hosts.len() > 16 || (picture_hosts.any { h => !freemix.social.picture_host_rule(h) }) {
+            fail SocialManifestError.Source { row, problem: .PictureHosts }
+        }
         if given.secret_env.is_none() && place.needs_secret() { fail SocialManifestError.Source { row, problem: .SecretMissing } }
         if given.secret_env.is_some() && place is .Bluesky { .. } { fail SocialManifestError.Source { row, problem: .SecretUnused } }
         let secret: Option<str> = .None
         if given.secret_env is .Some(name) { secret = .Some(social_secret(name, row, mut used)?) }
         // A dropped chat reconnects soon; the interval is for polling.
         let interval_ms = if place.is_chat() { freemix.social.SOCIAL_MIN_INTERVAL_MS } else { given.interval_ms }
-        sources.push(SocialSource { id: given.id.clone(), place, secret, interval_ms })
+        sources.push(SocialSource { id: given.id.clone(), place, secret, interval_ms, picture_hosts })
     }
     if chats > SOCIAL_MAX_CHATS { fail SocialManifestError.TooManyChats }
     let title: Option<SocialTitleLink> = .None

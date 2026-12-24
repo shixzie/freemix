@@ -1,0 +1,67 @@
+namespace freemix.engine
+
+// Which mixes and outputs show an input, for the trigger rules that name a
+// place (IN-027). It reads the buses only: a source that a fade is on its way
+// to is not there yet, and one that it is leaving still is.
+
+/// Mixes and outputs may show each other. Real shows are far below this.
+priv const TRIGGER_PLACE_DEPTH: u64 = 20
+
+priv fn trigger_source_shows(show: ShowState, source: freemix.switcher.MixSource, input: freemix.types.InputId, depth: u64) -> bool {
+    match source {
+        .Input(id) => id == input,
+        .Mix(number) => trigger_mix_shows(show, number, input, depth),
+    }
+}
+
+priv fn trigger_mix_shows(show: ShowState, number: u8, input: freemix.types.InputId, depth: u64) -> bool {
+    if depth == 0 { return false }
+    let .Some(mix) = show.switcher.mix(number) else { return false }
+    trigger_source_shows(show, mix.program, input, depth - 1)
+}
+
+priv fn trigger_preview_shows(show: ShowState, input: freemix.types.InputId, depth: u64) -> bool {
+    let .Some(mix) = show.switcher.mix(1) else { return false }
+    let .Some(source) = mix.preview else { return false }
+    trigger_source_shows(show, source, input, depth)
+}
+
+priv fn trigger_output_shows(show: ShowState, slot: u8, input: freemix.types.InputId, depth: u64) -> bool {
+    if depth == 0 { return false }
+    let .Some(config) = show.switcher.logical_output(slot) else { return false }
+    match config.source {
+        .Program => trigger_mix_shows(show, 1, input, depth - 1),
+        .Preview => trigger_preview_shows(show, input, depth - 1),
+        .Input(id) => id == input,
+        .Mix(number) => trigger_mix_shows(show, number, input, depth - 1),
+        .MultiView(cells) => cells.any { cell => match cell {
+            .Program => trigger_mix_shows(show, 1, input, depth - 1),
+            .Preview => trigger_preview_shows(show, input, depth - 1),
+            .Input(id) => id == input,
+            .Mix(number) => trigger_mix_shows(show, number, input, depth - 1),
+            .Output(other) => trigger_output_shows(show, other, input, depth - 1),
+        } },
+    }
+}
+
+/// False for a place that the show does not have.
+pub fn input_in_trigger_place(show: ShowState, input: freemix.types.InputId, place: freemix.model.InputTriggerPlace) -> bool {
+    if !place.is_valid() { return false }
+    match place {
+        .Program => trigger_mix_shows(show, 1, input, TRIGGER_PLACE_DEPTH),
+        .Mix { mix } => trigger_mix_shows(show, mix.to_u8(), input, TRIGGER_PLACE_DEPTH),
+        .Output { output } => trigger_output_shows(show, output.to_u8(), input, TRIGGER_PLACE_DEPTH),
+    }
+}
+
+/// Whether the rule's input is in the place that its event or its condition
+/// names.
+priv fn trigger_in_place(show: ShowState, rule: freemix.model.InputTriggerRule) -> bool {
+    let named = rule.event.place()
+    if named.is_none() { named = rule.while_in }
+    if named is .Some(place) { input_in_trigger_place(show, rule.input, place) } else { false }
+}
+
+priv fn trigger_gate_open(show: ShowState, rule: freemix.model.InputTriggerRule) -> bool {
+    if rule.while_in is .Some(place) { input_in_trigger_place(show, rule.input, place) } else { true }
+}

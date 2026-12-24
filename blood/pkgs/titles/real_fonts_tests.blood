@@ -1,0 +1,316 @@
+namespace freemix.titles
+
+// Shaping and outlines of font files that people install. Each test reads its
+// files where Debian's packages `fonts-noto-core`, `fonts-lklug-sinhala`, and
+// `fonts-cantarell` put them, and says which it had to leave out elsewhere.
+
+const REAL_NOTO: str = "/usr/share/fonts/truetype/noto"
+const REAL_LKLUG: str = "/usr/share/fonts/truetype/sinhala/lklug.ttf"
+const REAL_CANTARELL: str = "/usr/share/fonts/opentype/cantarell/Cantarell-VF.otf"
+
+struct RealFontMissing { path: str }
+
+/// The face at `path` as the only one of a family `Test`. `None`, with a line
+/// that says so, where it is not installed; an error if it had to be.
+priv fn real_face(path: str, weight: FontWeight) -> Option<TitleAssets>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, TitleAssetError, RealFontMissing } {
+    if !std.sys.Fs.exists(path)? {
+        if std.sys.Env.var("FM_REQUIRE_FONTS") == .Some("1") { fail RealFontMissing { path: path.clone() } }
+        std.sys.Stdio.eprintln("skipped: no font file ${path}")
+        return .None
+    }
+    let assets = TitleAssets.empty()
+    assets.add_font("Test", weight, std.sys.Fs.read(path)?)?
+    .Some(assets)
+}
+
+priv fn glyph_for(assets: TitleAssets, ch: u32) -> u64 { assets.fonts[0].face.glyph_index(ch) }
+
+/// Glyphs of `text`, once it is known that all are drawn and nothing is amiss.
+priv fn sound_glyphs(assets: TitleAssets, text: str) -> Vec<ShapedGlyph> {
+    let shaped = shape_text(assets, [0u64], text, "")
+    assert issues_of(assets, text).is_empty()
+    for g in shaped.glyphs {
+        assert g.face == 0 && g.missing == 0
+        assert g.glyph != 0
+    }
+    shaped.glyphs.clone()
+}
+
+/// How many glyphs start a new cluster.
+priv fn cluster_count(glyphs: [ShapedGlyph]) -> u64 {
+    let count: u64 = 0
+    for g in glyphs { if !g.joined { count += 1 } }
+    count
+}
+
+priv fn has_glyph(glyphs: [ShapedGlyph], glyph: u64) -> bool { glyphs.any { g => g.glyph == glyph } }
+
+priv fn sinhala_files() -> Vec<str> {
+    ["${REAL_NOTO}/NotoSansSinhala-Regular.ttf", "${REAL_NOTO}/NotoSansSinhala-Bold.ttf", "${REAL_NOTO}/NotoSerifSinhala-Regular.ttf", REAL_LKLUG].to_vec()
+}
+
+test "real fonts: Sinhala words in Noto and LKLUG form conjuncts and hide the al-lakuna" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        for path in sinhala_files() {
+            let .Some(assets) = real_face(path, .Regular)? else { continue }
+            let noto = path != REAL_LKLUG
+            let lakuna = glyph_for(assets, 0xDCA)
+            let kombuva = glyph_for(assets, 0xDD9)
+            let ka = glyph_for(assets, 0xD9A)
+            assert lakuna != 0 && kombuva != 0 && ka != 0
+            // The word, its glyphs in Noto and in LKLUG, and its clusters.
+            let words: Vec<(str, u64, u64, u64)> = []
+            // ශ්‍රී ලංකා: sri is one cluster, then a space, la with its anusvara, and kaa.
+            words.push(("\u{dc1}\u{dca}\u{200d}\u{dbb}\u{dd3} \u{dbd}\u{d82}\u{d9a}\u{dcf}", 7, 6, 4))
+            // ක්‍රියා
+            words.push(("\u{d9a}\u{dca}\u{200d}\u{dbb}\u{dd2}\u{dba}\u{dcf}", 4, 3, 2))
+            // කෞතුක
+            words.push(("\u{d9a}\u{dde}\u{dad}\u{dd4}\u{d9a}", 5, 5, 3))
+            // වෛද්‍ය
+            words.push(("\u{dc0}\u{ddb}\u{daf}\u{dca}\u{200d}\u{dba}", 4, 4, 2))
+            for word in words {
+                let glyphs = sound_glyphs(assets, word.0)
+                assert glyphs.len() == (if noto { word.1 } else { word.2 })
+                assert cluster_count(glyphs) == word.3
+                assert !has_glyph(glyphs, lakuna) && !has_glyph(glyphs, glyph_for(assets, 0x200D))
+            }
+            // Ka with its au sign: kombuva, ka, and what stays on the right.
+            let au = sound_glyphs(assets, "\u{d9a}\u{dde}")
+            assert au.len() == 3 && au[0].glyph == kombuva && au[1].glyph == ka
+            // ෛ leads its letter too.
+            assert sound_glyphs(assets, "\u{dc0}\u{ddb}")[1].glyph == glyph_for(assets, 0xDC0)
+            // Without the joiner the al-lakuna shows, over or in its letter.
+            let plain = sound_glyphs(assets, "\u{d9a}\u{dca}\u{dbb}")
+            assert cluster_count(plain) == 2 && plain[plain.len() - 1].glyph == glyph_for(assets, 0xDBB)
+        }
+    }
+}
+
+test "real fonts: Sinhala repaya, rakaransaya, and yansaya are the forms of each face" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        for path in sinhala_files() {
+            let .Some(assets) = real_face(path, .Regular)? else { continue }
+            let lakuna = glyph_for(assets, 0xDCA)
+            // ර්‍ය: every face has ya with its repaya as one glyph.
+            let rya = sound_glyphs(assets, "\u{dbb}\u{dca}\u{200d}\u{dba}")
+            assert cluster_count(rya) == 1 && !has_glyph(rya, lakuna)
+            assert rya.len() == 1 && rya[0].glyph != glyph_for(assets, 0xDBA) && rya[0].glyph != glyph_for(assets, 0xDBB)
+            // The same yansaya follows other letters.
+            let dya = sound_glyphs(assets, "\u{daf}\u{dca}\u{200d}\u{dba}")
+            let kya = sound_glyphs(assets, "\u{d9a}\u{dca}\u{200d}\u{dba}")
+            assert dya.len() == 2 && kya.len() == 2 && dya[1].glyph == kya[1].glyph
+            assert dya[0].glyph == glyph_for(assets, 0xDAF)
+            // ප්‍රේ: the kombuva leads the whole conjunct.
+            let pre = sound_glyphs(assets, "\u{db4}\u{dca}\u{200d}\u{dbb}\u{dda}")
+            assert pre[0].glyph == glyph_for(assets, 0xDD9) && cluster_count(pre) == 1
+        }
+    }
+}
+
+test "real fonts: a Sinhala sign that a rule turned into a letter takes its own space" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let .Some(assets) = real_face("${REAL_NOTO}/NotoSansSinhala-Regular.ttf", .Regular)? else { return }
+        // රු: the u sign is drawn as the ae sign, which stands behind ra.
+        let ru = sound_glyphs(assets, "\u{dbb}\u{dd4}")
+        assert ru.len() == 2 && ru[1].glyph == glyph_for(assets, 0xDD0)
+        assert !ru[1].mark && ru[1].advance > 0 && ru[1].joined
+        // Letters that touch are drawn closer than letters that do not.
+        let touching = shape_text(assets, [0u64], "\u{d9a}\u{200d}\u{dca}\u{d9a}", "").glyphs.clone()
+        assert touching.len() == 2 && touching[0].glyph != glyph_for(assets, 0xD9A)
+        assert touching[1].kern < 0
+    }
+}
+
+test "real fonts: stray signs stand on a dotted circle" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        for path in sinhala_files() {
+            let .Some(assets) = real_face(path, .Regular)? else { continue }
+            let circle = glyph_for(assets, 0x25CC)
+            assert circle != 0
+            // The vowel signs e, aa, and o, the al-lakuna, and the anusvara.
+            let e = sound_glyphs(assets, "\u{dd9}")
+            assert e.len() == 2 && e[0].glyph == glyph_for(assets, 0xDD9) && e[1].glyph == circle
+            assert sound_glyphs(assets, "\u{dcf}")[0].glyph == circle
+            let o = sound_glyphs(assets, "\u{ddc}")
+            assert o.len() == 3 && o[1].glyph == circle
+            assert sound_glyphs(assets, "\u{dca}")[0].glyph == circle && sound_glyphs(assets, "\u{d82}")[0].glyph == circle
+            // Letters, and text after a joiner, need none.
+            assert !has_glyph(sound_glyphs(assets, "\u{d9a}\u{dd9}"), circle)
+            assert !has_glyph(sound_glyphs(assets, "\u{d9a}\u{200d}\u{dca}\u{d9a}"), circle)
+        }
+        // The other scripts whose signs need a letter behave alike.
+        let others: Vec<(str, str, bool)> = []
+        others.push(("NotoSansDevanagari-Regular.ttf", "\u{93f}", true))
+        others.push(("NotoSansBengali-Regular.ttf", "\u{9bf}", true))
+        others.push(("NotoSansTamil-Regular.ttf", "\u{bc6}", true))
+        others.push(("NotoSansMalayalam-Regular.ttf", "\u{d46}", true))
+        others.push(("NotoSansKhmer-Regular.ttf", "\u{17c1}", true))
+        others.push(("NotoSansMyanmar-Regular.ttf", "\u{102d}", false))
+        for item in others {
+            let .Some(assets) = real_face("${REAL_NOTO}/${item.0}", .Regular)? else { continue }
+            let glyphs = sound_glyphs(assets, item.1)
+            assert glyphs.len() == 2 && (if item.2 { glyphs[1] } else { glyphs[0] }).glyph == glyph_for(assets, 0x25CC)
+        }
+    }
+}
+
+test "real fonts: Devanagari and Bengali order their vowel signs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        if real_face("${REAL_NOTO}/NotoSansDevanagari-Regular.ttf", .Regular)? is .Some(assets) {
+            // हिन्दी में समाचार: the short i, in whichever width, is drawn before ha.
+            let news = sound_glyphs(assets, "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940} \u{92e}\u{947}\u{902} \u{938}\u{92e}\u{93e}\u{91a}\u{93e}\u{930}")
+            assert news[0].glyph != glyph_for(assets, 0x939) && news[1].glyph == glyph_for(assets, 0x939)
+            assert !has_glyph(news, glyph_for(assets, 0x94D))
+            // क्षेत्र holds two conjuncts, र्क a reph after its letter.
+            assert !has_glyph(sound_glyphs(assets, "\u{915}\u{94d}\u{937}\u{947}\u{924}\u{94d}\u{930}"), glyph_for(assets, 0x94D))
+            let rka = sound_glyphs(assets, "\u{930}\u{94d}\u{915}")
+            assert rka.len() == 2 && rka[0].glyph == glyph_for(assets, 0x915) && rka[1].mark
+        }
+        if real_face("${REAL_NOTO}/NotoSansBengali-Regular.ttf", .Regular)? is .Some(assets) {
+            // কোথায়: o is split around ka.
+            let where_to = sound_glyphs(assets, "\u{995}\u{9cb}\u{9a5}\u{9be}\u{9df}")
+            assert where_to[1].glyph == glyph_for(assets, 0x995) && where_to[2].glyph == glyph_for(assets, 0x9BE)
+            assert cluster_count(where_to) == 3
+            // কৌশল: au too, with its length mark.
+            let skill = sound_glyphs(assets, "\u{995}\u{9cc}\u{9b6}\u{9b2}")
+            assert skill[1].glyph == glyph_for(assets, 0x995) && skill[2].glyph == glyph_for(assets, 0x9D7)
+            // বাংলাদেশ সংবাদ
+            assert sound_glyphs(assets, "\u{9ac}\u{9be}\u{982}\u{9b2}\u{9be}\u{9a6}\u{9c7}\u{9b6} \u{9b8}\u{982}\u{9ac}\u{9be}\u{9a6}").len() == 14
+        }
+    }
+}
+
+test "real fonts: Tamil, Thai, Khmer, Hebrew, and Arabic phrases" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        if real_face("${REAL_NOTO}/NotoSansTamil-Regular.ttf", .Regular)? is .Some(assets) {
+            // வணக்கம் தமிழ், and கொடு with its o around ka.
+            let _ = sound_glyphs(assets, "\u{bb5}\u{ba3}\u{b95}\u{bcd}\u{b95}\u{bae}\u{bcd} \u{ba4}\u{bae}\u{bbf}\u{bb4}\u{bcd}")
+            let give = sound_glyphs(assets, "\u{b95}\u{bca}\u{b9f}\u{bc1}")
+            assert give[0].glyph == glyph_for(assets, 0xBC6) && give[1].glyph == glyph_for(assets, 0xB95) && give[2].glyph == glyph_for(assets, 0xBBE)
+        }
+        if real_face("${REAL_NOTO}/NotoSansThai-Regular.ttf", .Regular)? is .Some(assets) {
+            // สวัสดี ที่นี่ น้ำ: vowels and tones take no space.
+            let hello = sound_glyphs(assets, "\u{e2a}\u{e27}\u{e31}\u{e2a}\u{e14}\u{e35} \u{e17}\u{e35}\u{e48}\u{e19}\u{e35}\u{e48} \u{e19}\u{e49}\u{e33}")
+            assert hello.len() == 18 && cluster_count(hello) == 10
+            assert hello[8].mark && hello[9].mark && hello[9].dy >= hello[8].dy
+        }
+        if real_face("${REAL_NOTO}/NotoSansKhmer-Regular.ttf", .Regular)? is .Some(assets) {
+            // ម្ពុ: the u hangs from the letter below, not from its letter.
+            let mpu = sound_glyphs(assets, "\u{1798}\u{17d2}\u{1796}\u{17bb}")
+            assert mpu.len() == 3 && mpu[1].mark && mpu[2].mark && mpu[2].dy < mpu[1].dy - 100
+        }
+        if real_face("${REAL_NOTO}/NotoSansHebrew-Regular.ttf", .Regular)? is .Some(assets) {
+            // חדשות, and שָׁלוֹם with the dot of its shin before the vowel.
+            let _ = sound_glyphs(assets, "\u{5d7}\u{5d3}\u{5e9}\u{5d5}\u{5ea}")
+            let peace = sound_glyphs(assets, "\u{5e9}\u{5c1}\u{5b8}\u{5dc}\u{5d5}\u{5b9}\u{5dd}")
+            assert peace.len() == 7 && peace[1].glyph == glyph_for(assets, 0x5C1) && peace[2].glyph == glyph_for(assets, 0x5B8)
+            assert peace[1].mark && peace[2].mark && peace[2].dy <= 0
+        }
+        if real_face("${REAL_NOTO}/NotoSansArabic-Regular.ttf", .Regular)? is .Some(assets) {
+            // بيت: the letters join, so none keeps its lone shape.
+            let house = sound_glyphs(assets, "\u{628}\u{64a}\u{62a}")
+            assert !has_glyph(house, glyph_for(assets, 0x628)) && !has_glyph(house, glyph_for(assets, 0x64A)) && !has_glyph(house, glyph_for(assets, 0x62A))
+            assert cluster_count(house) == 3
+            // The same letter three times has three shapes; a lone one is plain.
+            let row = sound_glyphs(assets, "\u{628}\u{628}\u{628}")
+            assert row[0].glyph != row[1].glyph && row[1].glyph != row[2].glyph && row[0].glyph != row[2].glyph
+            assert sound_glyphs(assets, "\u{628}")[0].glyph == glyph_for(assets, 0x628)
+            // السلام عليكم: lam and alef become one.
+            let greeting = sound_glyphs(assets, "\u{627}\u{644}\u{633}\u{644}\u{627}\u{645} \u{639}\u{644}\u{64a}\u{643}\u{645}")
+            let bases: u64 = 0
+            for g in greeting { if !g.mark { bases += 1 } }
+            assert bases == 11
+        }
+        if real_face("${REAL_NOTO}/NotoNastaliqUrdu-Regular.ttf", .Regular)? is .Some(assets) {
+            // A shadda sits on its letter and the fatha on the shadda.
+            let marked = sound_glyphs(assets, "\u{645}\u{64e}\u{651}\u{62f}")
+            let shadda: u64 = 0
+            while marked[shadda].ch != 0x651 { shadda += 1 }
+            assert marked[shadda + 1].ch == 0x64E && marked[shadda + 1].dy > marked[shadda].dy
+        }
+    }
+}
+
+/// Left, bottom, right, and top of a glyph's outline in font units, once every
+/// contour is known to close: as much ink edge goes down as up on each side of
+/// any point, so the ends of the edges cancel out.
+priv fn outline_box(font: TitleFont, glyph: u64) -> Option<[f64; 4]> {
+    let .Some(cff) = font.cff else { return .None }
+    let .Some(edges) = cff.outline(font.data, glyph, UNIT_MATRIX) else { return .None }
+    if edges.is_empty() { return .Some([0.0, 0.0, 0.0, 0.0]) }
+    let at = [edges[0].x0, edges[0].y0, edges[0].x0, edges[0].y0]
+    let start: u64 = 0
+    for i in 0..edges.len() {
+        let edge = edges[i]
+        at = [
+            std.f64.min(at[0], std.f64.min(edge.x0, edge.x1)), std.f64.min(at[1], std.f64.min(edge.y0, edge.y1)),
+            std.f64.max(at[2], std.f64.max(edge.x0, edge.x1)), std.f64.max(at[3], std.f64.max(edge.y0, edge.y1)),
+        ]
+        let follows = i + 1 < edges.len() && edges[i + 1].x0 == edge.x1 && edges[i + 1].y0 == edge.y1
+        if follows { continue }
+        // The contour ends here, where it began.
+        if edge.x1 != edges[start].x0 || edge.y1 != edges[start].y0 { return .None }
+        start = i + 1
+    }
+    .Some(at)
+}
+
+priv fn near(box: Option<[f64; 4]>, want: [f64; 4]) -> bool {
+    let .Some(have) = box else { return false }
+    for i in 0..4 { if std.f64.abs(have[i] - want[i]) > 0.75 { return false } }
+    true
+}
+
+test "real fonts: Cantarell's CFF2 outlines close, fit its metrics, and draw" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let .Some(assets) = real_face(REAL_CANTARELL, .Regular)? else { return }
+        let font = assets.fonts[0].face
+        assert font.cff is .Some(cff) && cff.second && cff.store != 0 && cff.scalars.is_empty()
+        // Every glyph of the file has a sound outline inside the box in `head`.
+        let .Some((head, _)) = font_table(font.data, 0, 0x68656164) else { assert false; return }
+        for glyph in 0..font.glyph_count {
+            let .Some(box) = outline_box(font, glyph) else { assert glyph == 1_000_000; return }
+            assert box[0] >= be16s(font.data, head + 36).to_f64() - 1.0 && box[1] >= be16s(font.data, head + 38).to_f64() - 1.0
+            assert box[2] <= be16s(font.data, head + 40).to_f64() + 1.0 && box[3] <= be16s(font.data, head + 42).to_f64() + 1.0
+            // The left edge is the side bearing in `hmtx`.
+            if box[2] > box[0] { assert std.f64.abs(box[0] - be16s(font.data, font.hmtx + glyph * 4 + 2).to_f64()) <= 1.0 }
+        }
+        // Boxes and advances as fontTools reads them.
+        assert near(outline_box(font, glyph_for(assets, 65)), [7.0, 0.0, 619.0, 694.0])
+        assert near(outline_box(font, glyph_for(assets, 79)), [54.0, -7.0, 706.0, 703.0])
+        assert near(outline_box(font, glyph_for(assets, 103)), [52.0, -227.0, 487.0, 492.0])
+        assert font.advance_units(glyph_for(assets, 65)) == 626 && font.advance_units(glyph_for(assets, 79)) == 760
+        // An O is dark on its sides and empty in the middle.
+        let style = TextStyle.new("Test", 48, COLOR_WHITE)
+        let frame = render_scene_with(text_scene("O", style, Bounds.new(0, 0, 64, 64))?, assets, RenderOptions.hold(0))?
+        assert frame.diagnostics.is_empty()
+        assert rgba_at(frame.video, 15, 26) == COLOR_BLACK && count_pixels_equal(frame.video, COLOR_WHITE) > 80
+    }
+}
+
+test "real fonts: Cantarell takes the weight it is added for" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        // The weight, the box of an i, and the advances of i and A, all as
+        // fontTools gives them. The axis stops at 800.
+        let wanted: Vec<(FontWeight, [f64; 4], u64, u64)> = []
+        wanted.push((.Bold, [58.31, 0.0, 215.24, 733.02], 272, 659))
+        wanted.push((.Black, [50.0, 0.0, 248.0, 756.0], 297, 691))
+        let ink: u64 = 0
+        for item in wanted {
+            let .Some(assets) = real_face(REAL_CANTARELL, item.0)? else { return }
+            let font = assets.fonts[0].face
+            assert near(outline_box(font, glyph_for(assets, 105)), item.1)
+            assert font.advance_units(glyph_for(assets, 105)) == item.2 && font.advance_units(glyph_for(assets, 65)) == item.3
+            let style = TextStyle.new("Test", 40, COLOR_WHITE)
+            let frame = render_scene_with(text_scene("Hi", style, Bounds.new(0, 0, 80, 48))?, assets, RenderOptions.hold(0))?
+            let now = count_pixels_equal(frame.video, COLOR_WHITE)
+            assert now > ink
+            ink = now
+        }
+        // Light lies on the other side of the default, where `avar` bends the axis.
+        let .Some(light) = real_face(REAL_CANTARELL, .Light)? else { return }
+        let .Some(thin) = outline_box(light.fonts[0].face, glyph_for(light, 105)) else { assert false; return }
+        assert thin[0] > 67.0 && thin[0] < 92.83 && thin[2] < 181.0 && thin[2] > 146.83
+    }
+}

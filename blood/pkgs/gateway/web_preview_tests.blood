@@ -1,0 +1,208 @@
+namespace freemix.gateway
+
+// The desk is told the time. The addresses run through the real gateway with
+// a scripted host; `apps/freemixd` draws a real picture.
+
+priv fn wp_ask(text: str, role: freemix.protocol.Role = .Graphics) -> WebPreviewAsk {
+    WebPreviewAsk {
+        caller: freemix.ingress.CallerContext { role, principal_id: 4, session_id: 9 },
+        request: freemix.protocol.TitlePreviewRequest {
+            request_id: "x", input: freemix.protocol.WireInputId { value: 3 }, base_revision: 0, width: 64, height: 32,
+            fields: [freemix.protocol.WireTitleField { field: freemix.protocol.WireTitleFieldId { value: 1 }, value: .Text { text: text.clone() } }],
+        },
+    }
+}
+
+priv fn wp_words(ask: Option<WebPreviewAsk>) -> str {
+    let .Some(found) = ask else { return "" }
+    let .Text { text } = found.request.fields[0].value else { return "?" }
+    text.clone()
+}
+
+test "web title preview: only the newest request of a client is drawn and older results are ignored" {
+    let d = WebPreviewDesk {}
+    let .Some(first) = web_preview_ask(mut d, "a", wp_ask("one"), 0) else { assert false; return }
+    let running = web_preview_next(mut d, 0)
+    assert wp_words(running) == "one" && d.cancel is .None
+    let .Some(started) = running else { return }
+    assert started.caller.web && started.caller.session_id == WEB_PREVIEW_SESSION && started.caller.role == .Graphics
+    // Three more while it draws: two are never started.
+    for text in ["two", "three", "four"] { assert web_preview_ask(mut d, "a", wp_ask(text), 10) is .Some(_) }
+    assert d.cancel == .Some(web_preview_name(first)) && web_preview_next(mut d, 400) is .None
+    web_preview_store(mut d, web_preview_name(first), .Refused(.Internal))
+    assert web_preview_look(mut d, "a", first, 400) == .Gone
+    assert web_preview_look(mut d, "a", first + 3, 400) == .Pending
+    assert wp_words(web_preview_next(mut d, 400)) == "four" && web_preview_next(mut d, 800) is .None
+    web_preview_store(mut d, web_preview_name(first + 3), .Refused(.Hidden))
+    assert web_preview_look(mut d, "a", first + 3, 800) == .Refused(.Hidden) && web_preview_next(mut d, 9_000) is .None
+    // Nobody sees the result of another sign-in.
+    assert web_preview_look(mut d, "b", first + 3, 800) == .Gone
+}
+
+test "web title preview: clients take turns, wait between drawings and are capped" {
+    let d = WebPreviewDesk {}
+    assert web_preview_ask(mut d, "a", wp_ask("a1"), 0) is .Some(_) && web_preview_ask(mut d, "b", wp_ask("b1"), 1) is .Some(_)
+    assert wp_words(web_preview_next(mut d, 1)) == "a1" && web_preview_next(mut d, 1) is .None
+    assert web_preview_ask(mut d, "a", wp_ask("a2"), 2) is .Some(_)
+    web_preview_store(mut d, web_preview_name(1), .Refused(.Internal))
+    assert wp_words(web_preview_next(mut d, 3)) == "b1"
+    web_preview_store(mut d, web_preview_name(2), .Refused(.Internal))
+    assert web_preview_next(mut d, WEB_PREVIEW_GAP_MS) is .None
+    assert wp_words(web_preview_next(mut d, 1 + WEB_PREVIEW_GAP_MS)) == "a2"
+
+    let busy = WebPreviewDesk {}
+    for n in 0..MAX_WEB_PREVIEW_ASKS { assert web_preview_ask(mut busy, "a", wp_ask("${n}"), n) is .Some(_) }
+    assert web_preview_ask(mut busy, "a", wp_ask("x"), 100) is .None && web_preview_ask(mut busy, "b", wp_ask("x"), 100) is .Some(_)
+    assert web_preview_ask(mut busy, "a", wp_ask("x"), WEB_PREVIEW_WINDOW_MS) is .Some(_)
+    let full = WebPreviewDesk {}
+    for n in 0..MAX_WEB_PREVIEW_CLIENTS { assert web_preview_ask(mut full, "s${n}", wp_ask("x"), 0) is .Some(_) }
+    assert web_preview_ask(mut full, "late", wp_ask("x"), 0) is .None
+    web_preview_forget(mut full, "s0")
+    assert web_preview_ask(mut full, "late", wp_ask("x"), 0) is .Some(_)
+}
+
+test "web title preview: a busy worker is asked again and a lost one does not block the desk" {
+    let d = WebPreviewDesk {}
+    let .Some(id) = web_preview_ask(mut d, "a", wp_ask("one"), 0) else { assert false; return }
+    let .Some(ask) = web_preview_next(mut d, 0) else { assert false; return }
+    web_preview_refused(mut d, ask, .Busy, 0)
+    assert web_preview_look(mut d, "a", id, 1) == .Pending
+    let .Some(again) = web_preview_next(mut d, WEB_PREVIEW_GAP_MS) else { assert false; return }
+    web_preview_refused(mut d, again, .Busy, WEB_PREVIEW_PATIENCE_MS)
+    assert web_preview_look(mut d, "a", id, 1) == .Refused(.Busy)
+    assert web_preview_ask(mut d, "a", wp_ask("two"), 20_000) is .Some(_) && web_preview_next(mut d, 20_000) is .Some(_)
+    assert web_preview_ask(mut d, "b", wp_ask("three"), 20_001) is .Some(_) && web_preview_next(mut d, 20_001) is .None
+    assert wp_words(web_preview_next(mut d, 20_000 + WEB_PREVIEW_DRAW_MS)) == "three"
+    assert web_preview_look(mut d, "a", id + 1, 50_001) == .Refused(.Unavailable)
+}
+
+/// Answers a request only when told to.
+priv service PreviewProbe {
+    fn begun() -> Vec<freemix.protocol.TitlePreviewRequest>
+    fn stopped() -> Vec<str>
+    fn finish()
+}
+priv struct ProbeState {
+    begun: Vec<freemix.protocol.TitlePreviewRequest> = []
+    waiting: Vec<(freemix.ingress.CallerContext, str)> = []
+    stopped: Vec<str> = []
+    due: bool = false
+}
+priv layer ScriptedPreviews: freemix.server.TitlePreviewHost, PreviewProbe {
+    let state: std.sync.Mutex<ProbeState> = std.sync.Mutex.new(ProbeState {})
+    fn begin_preview(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitlePreviewRequest)
+        -> Option<freemix.protocol.TitlePreviewFault> {
+        state.with { mut s =>
+            s.begun.push(request.clone())
+            s.waiting.push((caller, request.request_id.clone()))
+        }
+        .None
+    }
+    fn cancel_preview(session: u64, request_id: str) { state.with { mut s => s.stopped.push(request_id.clone()) } }
+    fn finished_previews() -> Vec<freemix.server.TitlePreviewAnswer> {
+        let done = state.with { mut s => if s.due { s.due = false; std.mem.take(mut s.waiting) } else { [] } }
+        let out: Vec<freemix.server.TitlePreviewAnswer> = []
+        for (caller, id) in done {
+            out.push(freemix.server.TitlePreviewAnswer { caller, request_id: id.clone(), result: .Ok(freemix.protocol.TitlePreviewPicture {
+                input: freemix.protocol.WireInputId { value: 3 }, live_revision: 5, width: 640, height: 360, png: std.bytes.of_str("PNG ${id}").view_of().to_vec(),
+                warnings: [], warnings_truncated: false,
+            }) })
+        }
+        move out
+    }
+    fn begun() -> Vec<freemix.protocol.TitlePreviewRequest> { state.with { s => s.begun.clone() } }
+    fn stopped() -> Vec<str> { state.with { s => s.stopped.clone() } }
+    fn finish() { state.with { mut s => { s.due = true } } }
+}
+
+priv fn wp_send(server: http.TestServer, jar: str, body: str) -> http.TestRes needs { http.Exchange } {
+    server.call(post("/titles/preview?input=3", jar, body))
+}
+
+test "web title preview: an editor sees the draft and neither the title nor the show changes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable,
+        TallyDesk.Live, WebPreviews.Live, ScriptedPreviews } {
+        provide { PairedBrowser, BrowserPreviews } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "editor"), COOKIE)
+            let page = server.call(get("/titles?input=3", jar))
+            let html = page.body_text()?
+            assert html.contains("id='preview'") && html.contains("It does not go on air") && !html.contains("http://") && !html.contains("https://")
+            let policy = tt_policy(page)
+            assert policy.contains(std.enc.base64_str(std.crypto.sha256(tt_script(html, "/titles/preview/state")), .Standard)) && policy.contains("connect-src 'self'")
+
+            let before = freemix.ingress.Authority.snapshot()?.revision
+            let asked = wp_send(server, jar, title_body(html, "title-save", [(1, "Draft+%3Cb%3E"), (6, "")]))
+            assert asked.status == 202 && asked.body_text()? == "{\"id\":1}"
+            assert server.call(get("/titles/preview/state?id=1", jar)).body_text()? == "{\"state\":\"pending\"}"
+            assert server.call(get("/titles/preview/image?id=1", jar)).status == 404
+            assert freemix.server.TitlePreviewHost.finished_previews().is_empty()
+            let begun = PreviewProbe.begun()
+            // Only the changed field travels, within the server's size.
+            assert begun.len() == 1 && begun[0].fields.len() == 1 && begun[0].fields[0].field.value == 1 && begun[0].base_revision == 5
+            assert begun[0].width == freemix.protocol.MAX_TITLE_PREVIEW_WIDTH && begun[0].height == freemix.protocol.MAX_TITLE_PREVIEW_HEIGHT
+            let .Text { text } = begun[0].fields[0].value else { assert false; return }
+            assert text == "Draft <b>"
+            // A newer draft stops the drawing and replaces it.
+            assert wp_send(server, jar, title_body(html, "title-save", [(1, "Newer")])).status == 202
+            assert freemix.server.TitlePreviewHost.finished_previews().is_empty() && PreviewProbe.stopped() == ["web-1"].to_vec()
+            PreviewProbe.finish()
+            std.sys.Clock.Test.advance(std.time.millis(300))
+            assert freemix.server.TitlePreviewHost.finished_previews().is_empty() && PreviewProbe.begun().len() == 2
+            PreviewProbe.finish()
+            assert freemix.server.TitlePreviewHost.finished_previews().is_empty()
+            assert server.call(get("/titles/preview/state?id=1", jar)).status == 404
+            let ready = server.call(get("/titles/preview/state?id=2", jar))
+            assert ready.body_text()? == "{\"state\":\"ready\",\"width\":640,\"height\":360,\"doubt\":false}"
+            let image = server.call(get("/titles/preview/image?id=2", jar))
+            assert image.status == 200 && image.header("Content-Type") == .Some("image/png") && image.body_text()? == "PNG web-2"
+            assert std.text.contains(image.headers_all("Cache-Control")[0], "no-store")
+            // Pictures belong to the sign-in that asked.
+            let other = extract(authenticate(server, "director"), COOKIE)
+            assert server.call(get("/titles/preview/image?id=2", other)).status == 404
+            assert TitleProbe.sent().is_empty() && stage_text(1) == "Ana <b>\n\"Host\"" && freemix.ingress.Authority.snapshot()?.revision == before
+        } }
+    }
+}
+
+test "web title preview: roles, sites, stale pages, bad values and floods are refused before any drawing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable,
+        TallyDesk.Live, WebPreviews.Live, ScriptedPreviews } {
+        provide { PairedBrowser, BrowserPreviews } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "editor"), COOKIE)
+            let html = server.call(get("/titles?input=3", jar)).body_text()?
+            let good = title_body(html, "title-save", [(1, "Draft")])
+            // An operator may take a title but not put text into it.
+            for token in ["secret%2Bkey", "read-only", "replayer", "mixer"] {
+                let theirs = extract(authenticate(server, token), COOKIE)
+                let key = csrf_value(server.call(get("/operator", theirs)))
+                assert !server.call(get("/titles?input=3", theirs)).body_text()?.contains("id='preview'")
+                assert wp_send(server, theirs, std.text.replace(good, scrape(html, "csrf"), key)).status == 403
+                assert server.call(get("/titles/preview/state?id=1", theirs)).status == 403
+            }
+            assert wp_send(server, "", good).status == 401 && wp_send(server, jar, std.text.replace(good, scrape(html, "csrf"), "x")).status == 403
+            assert server.call(post("/titles/preview?input=3", jar, good, "https://evil.test")).status == 403
+            assert server.call(get("/titles/preview/state?id=1", jar).header("Sec-Fetch-Site", "cross-site")).status == 403
+            assert server.call(get("/titles/preview?input=3", jar)).status == 405
+            assert server.call(post("/titles/preview?input=99", jar, good)).status == 404
+            assert wp_send(server, jar, title_body(html, "title-save", [(3, "many")])).status == 422
+            // A field the page was not shown.
+            assert wp_send(server, jar, "${title_body(html, "title-save", [])}&s2=${title_seal("t", "")}&v2=x").status == 409
+            let flood: str = ""
+            for _ in 0..TITLE_FORM_BYTES { flood.push("x") }
+            assert wp_send(server, jar, "${good}&${flood}").status == 413
+            assert freemix.server.TitlePreviewHost.finished_previews().is_empty() && PreviewProbe.begun().is_empty()
+            for _ in 0..MAX_WEB_PREVIEW_ASKS { assert wp_send(server, jar, good).status == 202 }
+            let many = wp_send(server, jar, good)
+            assert many.status == 429 && many.header("Retry-After") == .Some("2")
+            assert freemix.server.TitlePreviewHost.finished_previews().is_empty() && PreviewProbe.begun().len() == 1
+            TitleProbe.new_project()
+            assert wp_send(server, extract(authenticate(server, "director"), COOKIE), good).status == 403
+        } }
+    }
+}

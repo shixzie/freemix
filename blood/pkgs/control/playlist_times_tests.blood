@@ -1,0 +1,266 @@
+namespace freemix.control
+
+priv const PT_MINUTE: i64 = 60_000
+
+/// 10:00 in New York on 12 January 2027.
+priv fn pt_ten() -> i64 { (freemix.clock.days_from_civil(2027, 1, 12) * 86_400 + 15 * 3_600) * 1000 }
+
+/// Three one-minute items at 25 frames a second.
+priv fn pt_project() -> freemix.model.Project fails { freemix.model.ModelError } {
+    let project = pc_new_project()?
+    project.settings.frame_rate = freemix.types.FPS_25
+    project.settings.video.rate = freemix.types.FPS_25
+    let rows: Vec<freemix.model.PlaylistEntry> = []
+    for i in 0..3 { rows.push(freemix.model.PlaylistEntry { id: 10 + i, input: project.inputs[i].id, duration_frames: 1_500 }) }
+    project.playlist.entries = move rows
+    move project
+}
+
+priv fn pt_row(id: u64, hour: u8, minute: u8 = 0) -> freemix.protocol.WireTimedStart {
+    freemix.protocol.WireTimedStart { id, zone: ZC_YORK, at: freemix.protocol.ClockDeskWall { hour, minute } }
+}
+
+priv fn pt_times(id: str, starts: Vec<freemix.protocol.WireTimedStart>) -> freemix.protocol.CommandMessage {
+    pl_command(id, .Times { starts: starts.clone() })
+}
+
+/// As the daemon's ticker: the time of day first, then the frame.
+priv fn pt_tick(mut core: ControlCore, utc: i64) needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    core.engine.runtime_update { mut show => show.utc_ms = .Some(utc) }
+    let frame = core.now_frame + 1
+    let _ = tick_control(mut core, frame, frame * 40)
+}
+
+priv fn pt_air(core: ControlCore) -> (u64, u64) {
+    let show = core.show()
+    match show.playlist.state {
+        .Playing { entry, take, started_frame, .. } => (entry, show.current_frame - started_frame + show.playlist.joined_frames(take)),
+        _ => (0, 0),
+    }
+}
+
+test "timed starts: editors save them with undo, the start is journaled and every viewer sees the next one" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "timed.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(config, pt_project()?)?
+        let _ = save_control_project(mut core)?
+        let editor = pc_caller(.Graphics)
+        let order = pt_times("save", [pt_row(1, 10)])
+        assert zc_issue(zc_submit(mut core, editor, order, .Ok(zc_file()))?) == "clock_unavailable"
+        pt_tick(mut core, pt_ten() - 10 * PT_MINUTE)
+        for role in [freemix.protocol.Role.Viewer, .Operator] {
+            assert zc_submit(mut core, pc_caller(role), pt_times("no-${role.token()}", [pt_row(1, 10)]), .Ok(zc_file()))? is .Rejected { .. }
+        }
+        assert zc_issue(zc_submit(mut core, editor, pt_times("zone", [pt_row(1, 10)]), .Err(.Unknown))?) == "unknown_zone"
+        core.engine.runtime_update { mut show => show.project_locked = true }
+        assert zc_issue(zc_submit(mut core, editor, pt_times("lock", [pt_row(1, 10)]), .Ok(zc_file()))?) == "project_locked"
+        core.engine.runtime_update { mut show => show.project_locked = false }
+        assert core.revision() == 0
+
+        assert zc_issue(zc_submit(mut core, editor, pt_times("one", [pt_row(1, 10)]), .Ok(zc_file()))?) == "ok"
+        let status = show_playlist_status(core.show())
+        status.validate()?
+        let .Some(times) = status.times.clone() else { assert false; return }
+        assert times.starts == [pt_row(1, 10)].to_vec() && times.next is .Some(next) && next.utc_ms == pt_ten()
+        assert times.next is .Some(next) && next.left_ms(core.now_frame, freemix.types.FPS_25) == 600_000
+        let greeting = control_handshake_core(core, pc_caller(.Viewer), at_request(.Viewer))
+        assert greeting.playlist is .Some(message) && message.playlist == status
+
+        // Undo and Redo; the row still waits for its next occurrence.
+        let .Some(edit) = core.snapshot().edit_history.next_undo else { assert false; return }
+        assert recovery_submit(mut core, editor, pc_cmd("u", "u", .Undo { expected_edit: edit }))? is .Accepted { .. }
+        assert core.show().playlist.times.is_none() && core.project_template.playlist.times.is_none()
+        assert recovery_submit(mut core, editor, pc_cmd("r", "r", .Redo { expected_edit: edit }))? is .Accepted { .. }
+        let revision = core.revision()
+        pt_tick(mut core, pt_ten() - 40)
+        assert core.revision() == revision
+        // The start cannot be saved: nothing goes on air, and it is tried again.
+        provide { NoReturnWrites } { pt_tick(mut core, pt_ten()) }
+        assert core.revision() == revision && core.show().playlist.state is .Stopped
+        pt_tick(mut core, pt_ten() + 40)
+        assert core.revision() == revision + 1 && pt_air(core) == (10, 0)
+        let batch = core.batches[core.batches.len() - 1].clone()
+        batch.validate()?
+        let seen = false
+        for event in batch.events {
+            if event.event_type != "playlist_changed" { continue }
+            let .PlaylistChanged { playlist, .. } = std.json.decode<freemix.protocol.EventPayload>(event.payload)? else { assert false; return }
+            seen = playlist.times is .Some(t) && t.next is .Some(n) && n.utc_ms == pt_ten() + 24 * 60 * PT_MINUTE
+        }
+        assert seen
+        // The saved project has the rules and what has started.
+        let back = recover_control_core(config, root)?
+        assert back.show().playlist.times == core.show().playlist.times
+    }
+}
+
+test "timed starts: a daemon that was down at the time joins the right item, and one killed later never starts twice" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "late.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(config, pt_project()?)?
+        let _ = save_control_project(mut core)?
+        pt_tick(mut core, pt_ten() - 60 * PT_MINUTE)
+        assert zc_issue(zc_submit(mut core, pc_caller(.Graphics), pt_times("one", [pt_row(1, 10)]), .Ok(zc_file()))?) == "ok"
+        // Down from 09:00 until 95 seconds after 10:00. The new daemon has no zone files.
+        let core = recover_control_core(config, root)?
+        pt_tick(mut core, pt_ten() + 95_000)
+        assert pt_air(core) == (11, 875) && core.show().playlist.due_frame() == .Some(core.now_frame + 625)
+        show_playlist_status(core.show()).validate()?
+        for i in 1i64..20 { pt_tick(mut core, pt_ten() + 95_000 + i * 40) }
+        let revision = core.revision()
+        // Killed there. The journal has the airing, its offset and the start.
+        let core = recover_control_core(config, root)?
+        assert core.revision() == revision && pt_air(core).0 == 11
+        for i in 0i64..10 { pt_tick(mut core, pt_ten() + 97_000 + i * 40) }
+        std.test.assert_eq("takes", (core.show().playlist.next_take, core.revision(), pt_air(core).0), (3u64, revision, 11u64))
+    }
+}
+
+test "timed starts: a long running schedule resumes at its item and offset after a restart, and goes on to the end" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "long.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let project = pt_project()?
+        // Two hundred items: over three hours.
+        let rows: Vec<freemix.model.PlaylistEntry> = []
+        for i in 0..200 { rows.push(freemix.model.PlaylistEntry { id: 1 + i, input: project.inputs[i % 3].id, duration_frames: 1_500 }) }
+        project.playlist.entries = move rows
+        let core = ControlCore.from_project(config, project)?
+        let _ = save_control_project(mut core)?
+        let _ = tick_control(mut core, 1, 40)
+        assert control_submit_at(mut core, pc_caller(.Operator), pl_command("go", .Start { at: .Now, from: .None }), 41)? is .Accepted { .. }
+        for item in 1..=120 { let _ = tick_control(mut core, 2 + item * 1_500, 80 + item * 60_000) }
+        assert pt_air(core) == (121, 0)
+        // Twenty seconds into the item, saved as the idle writer does.
+        let _ = tick_control(mut core, 2 + 120 * 1_500 + 500, 7_220_080)
+        let _ = checkpoint_control(mut core)?
+        let core = recover_control_core(config, root)?
+        assert pt_air(core) == (121, 500) && core.show().current_program() == .Some(core.show().inputs[0].id)
+        let _ = tick_control(mut core, 2 + 121 * 1_500 - 1, 0)
+        assert pt_air(core) == (121, 1_499)
+        for item in 121..=199 { let _ = tick_control(mut core, 2 + item * 1_500, item * 60_000) }
+        assert pt_air(core) == (200, 0)
+        let _ = tick_control(mut core, 2 + 200 * 1_500, 0)
+        assert core.show().playlist.state == .Finished { last: .Some(200) } && core.show().playlist.next_take == 201
+    }
+}
+
+// ------------------------------ zone rules ------------------------------
+
+/// A zone that gave up daylight saving, under the same name.
+priv fn pt_file(rule: str) -> Vec<u8> {
+    let old = zc_file()
+    let out: Vec<u8> = []
+    for i in 0..old.len() - 24 { out.push(old[i]) }
+    let text = "\n${rule}\n"
+    for i in 0..text.len() { out.push(text.byte(i)) }
+    out
+}
+
+test "zone clocks: changed zone files are reported, and only a refresh changes the show, in one undoable step" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "rules.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(config, pt_project()?)?
+        let _ = save_control_project(mut core)?
+        let editor = pc_caller(.Graphics)
+        let summer = (freemix.clock.days_from_civil(2027, 7, 1) * 86_400 + 16 * 3_600) * 1000
+        pt_tick(mut core, summer)
+        let add = clock_order("add", .Create { definition: pj_def(3, "NY", .ZoneTime { zone: ZC_YORK }) })?
+        assert zc_issue(zc_submit(mut core, editor, add, .Ok(zc_file()))?) == "ok"
+        assert zc_issue(zc_submit(mut core, editor, pt_times("one", [pt_row(1, 10)]), .Ok(zc_file()))?) == "ok"
+        assert saved_zone_names(core.show()) == [ZC_YORK].to_vec()
+        let ask = freemix.protocol.ClockDeskRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: "q" }
+
+        // Asking often reads the files once a second.
+        assert core.zones_to_check() == [ZC_YORK].to_vec() && core.zones_to_check().is_empty()
+        for _ in 0..26 { pt_tick(mut core, summer) }
+        assert core.zones_to_check().len() == 1
+
+        // The same rules, then none that can be read: nothing to report.
+        core.compare_zones([resolve_clock_zone(ZC_YORK, .Ok(zc_file()))])
+        assert core.zones_now().is_empty()
+        core.compare_zones([resolve_clock_zone(ZC_YORK, .Err(.Unavailable))])
+        assert core.zones_now().is_empty()
+
+        let before = core.show()
+        let changed = pt_file("EST5")
+        core.compare_zones([resolve_clock_zone(ZC_YORK, .Ok(changed.clone()))])
+        let .Ok(page) = clock_desk_response(ask, core.show(), core.revision(), .Some(summer), core.zones_now()) else { assert false; return }
+        page.validate()?
+        assert page.zone_changes == [freemix.protocol.ClockZoneChange { zone: ZC_YORK, clocks: 1, starts: 1 }].to_vec()
+        // Reported, not changed.
+        assert core.show() == before && page.clocks[0].text == "12:00:00"
+
+        let refresh = clock_order("new", .RefreshZones { zones: [ZC_YORK] })?
+        assert clock_zones_wanted(editor, refresh) == [ZC_YORK].to_vec()
+        assert zc_submit(mut core, pc_caller(.Operator), refresh, .Ok(changed.clone()))? is .Rejected { .. }
+        assert zc_issue(zc_submit(mut core, editor, clock_order("gone", .RefreshZones { zones: [ZC_YORK] })?, .Err(.Unavailable))?) == "zones_unavailable"
+        assert zc_issue(zc_submit(mut core, editor, clock_order("other", .RefreshZones { zones: ["Europe/Madrid"] })?, .Ok(changed.clone()))?) == "unknown_zone"
+        assert core.show() == before
+        assert zc_issue(zc_submit(mut core, editor, refresh, .Ok(changed))?) == "ok"
+        assert clock_desk_rows(core.show(), .Some(summer))[0].text == "11:00:00"
+        assert show_playlist_status(core.show()).times is .Some(t) && t.next is .Some(n) && n.utc_ms == summer + 23 * 60 * PT_MINUTE
+        let .Ok(clean) = clock_desk_response(ask, core.show(), core.revision(), .Some(summer), core.zones_now()) else { assert false; return }
+        assert clean.zone_changes.is_empty()
+        let back = recover_control_core(config, root)?
+        assert back.show().clocks == core.show().clocks && back.show().playlist.times == core.show().playlist.times
+
+        let .Some(edit) = core.snapshot().edit_history.next_undo else { assert false; return }
+        assert recovery_submit(mut core, editor, pc_cmd("u", "u", .Undo { expected_edit: edit }))? is .Accepted { .. }
+        assert core.show().clocks == before.clocks && core.show().playlist.times == before.playlist.times
+    }
+}
+
+// ----------------------------- running timers -----------------------------
+
+test "zone clocks: a running countdown and count-up go on through a kill, by the time the show was down" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "timers.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(config, pt_project()?)?
+        let _ = save_control_project(mut core)?
+        let admin = pc_caller(.Admin)
+        let start = pt_ten()
+        pt_tick(mut core, start)
+        let defs = [pj_def(1, "Down", .CountDown { preset_ms: 600_000 }), pj_def(2, "Up", .CountUp { preset_ms: 0 }),
+            pj_def(3, "Paused", .CountDown { preset_ms: 600_000 }), pj_def(4, "Idle", .CountDown { preset_ms: 5_000 })]
+        for d in defs { assert recovery_submit(mut core, admin, clock_order("add-${d.clock}", .Create { definition: d.clone() })?)? is .Accepted { .. } }
+        for d in [defs[0].clone(), defs[1].clone(), defs[2].clone()] {
+            assert recovery_submit(mut core, admin, clock_order("go-${d.clock}", .Operate { clock: d.clock, fingerprint: d.fingerprint(), operation: .Start })?)? is .Accepted { .. }
+        }
+        for i in 1i64..=50 { pt_tick(mut core, start + i * 40) }
+        assert recovery_submit(mut core, admin, clock_order("hold", .Operate { clock: 3, fingerprint: defs[2].fingerprint(), operation: .Pause })?)? is .Accepted { .. }
+        for i in 51i64..=100 { pt_tick(mut core, start + i * 40) }
+        let live = clock_desk_rows(core.show(), .Some(start + 4_000))
+        assert live[0].value_ms == .Some(596_000) && live[1].value_ms == .Some(4_000) && live[2].value_ms == .Some(598_000)
+
+        // Killed without a save, and back after a minute.
+        let early = recover_control_core(config, root)?
+        pt_tick(mut early, start + 64_000)
+        let rows = clock_desk_rows(early.show(), .Some(start + 64_000))
+        assert rows[0].value_ms == .Some(536_000) && rows[0].state == .Running && rows[0].text == "00:08:56"
+        assert rows[1].value_ms == .Some(64_000) && rows[1].state == .Running
+        assert rows[2].value_ms == .Some(598_000) && rows[2].state == .Paused
+        assert rows[3].value_ms == .Some(5_000) && rows[3].state == .Idle
+        pt_tick(mut early, start + 64_040)
+        assert clock_desk_rows(early.show(), .Some(0))[0].value_ms == .Some(535_960)
+
+        // Back after the countdown would have ended: it has ended.
+        let late = recover_control_core(config, root)?
+        pt_tick(mut late, start + 700_000)
+        assert clock_desk_rows(late.show(), .Some(0))[0].state == .Expired && clock_desk_rows(late.show(), .Some(0))[0].value_ms == .Some(0)
+        // A machine whose clock is behind takes no time back.
+        let behind = recover_control_core(config, root)?
+        pt_tick(mut behind, start - 60_000)
+        assert clock_desk_rows(behind.show(), .Some(0))[0].value_ms == .Some(600_000)
+    }
+}
+
+test "zone clocks: a project whose timers are at rest is saved without any new field" {
+    let project = pt_project()?
+    let text = std.json.encode(project)
+    assert !text.contains("production_clock_runs") && !text.contains("\"times\"") && !text.contains("\"joined\"")
+}

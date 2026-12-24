@@ -1,0 +1,216 @@
+namespace freemix.live_video
+
+// A picture that outlives the draw it came from: a hold, a bus feed or an
+// upstream mix. While the show draws in light (`Cache.linear`), such a picture
+// is kept in that light, so reading it back is a copy and not a conversion.
+// Without it nothing here differs from keeping plain RGBA8.
+//
+//   what is kept                      8-bit show   linear show
+//   scene, bus, mix, alias            RGBA8        working light, f32
+//   16-bit provider of the show size  RGBA8        its own 16-bit codes
+//   any other deep provider           RGBA8        working light, f32
+//   title, test pattern, RGBA8 input  RGBA8        RGBA8: its own exact pixels
+//
+// Light costs four times the bytes of RGBA8 and 16-bit codes twice, and both
+// are charged as such.
+
+priv enum HeldImage {
+    /// Straight-alpha codes.
+    Codes(freemix.types.RawVideo)
+    /// Premultiplied linear BT.2020.
+    Light(freemix.compositor.FloatPicture)
+}
+
+priv const CODE_PIXEL_BYTES: u64 = 4
+priv const LIGHT_PIXEL_BYTES: u64 = 16
+priv const DEEP_PIXEL_BYTES: u64 = 8
+
+priv fn held_bytes(image: HeldImage) -> u64 {
+    match image {
+        .Codes(f) => f.data.len()
+        .Light(p) => p.data.len() * 4
+    }
+}
+
+/// How a kept picture was drawn. An SDR show brings each HDR source into SDR
+/// range before it blends; a show with HDR outputs keeps the light.
+priv fn capture_options(cache: Cache) -> FloatOptions {
+    FloatOptions { map_hdr_sources: !cache.hdr_captures, ..live_float() }
+}
+
+/// For the 8-bit renderer. Light is rounded once, with its alpha.
+priv fn held_codes(c: Canvas, image: HeldImage) -> freemix.types.RawVideo fails { VideoError } {
+    match image {
+        .Codes(f) => provided_codes(c, f)?
+        .Light(p) => light_codes(c, p)?
+    }
+}
+
+priv fn light_codes(c: Canvas, p: freemix.compositor.FloatPicture) -> freemix.types.RawVideo fails { VideoError } {
+    if p.width == c.width && p.height == c.height { return float_write(c, live_float(), p)? }
+    let whole = freemix.compositor.CropRect.new(0, 0, p.width, p.height)
+    float_write(c, live_float(), float_resize(p, whole, c.width, c.height))?
+}
+
+/// For the linear renderer. `own` as in `float_decode`.
+priv fn held_light(run: FloatRun, c: Canvas, image: HeldImage, own: bool) -> freemix.compositor.FloatPicture fails { VideoError } {
+    float_room(run, c)?
+    match image {
+        .Codes(f) => float_decode(run, f, .None, c.width, c.height, own)?
+        .Light(p) => {
+            if p.width == c.width && p.height == c.height { return p.clone() }
+            float_resize(p, freemix.compositor.CropRect.new(0, 0, p.width, p.height), c.width, c.height)
+        }
+    }
+}
+
+/// Whether to keep one more picture as light when `waiting` others, it
+/// included, still have to fit into `left` bytes. Light never takes the room
+/// that a later picture needs to be kept at all.
+priv fn light_fits(cache: Cache, codes: u64, waiting: u64, left: u64) -> bool {
+    if !cache.linear.enabled { return false }
+    let others = codes.saturating_mul(waiting.saturating_sub(1))
+    codes.saturating_mul(LIGHT_PIXEL_BYTES / CODE_PIXEL_BYTES) <= left.saturating_sub(others)
+}
+
+/// Draws one mix in light, up to its own fade but without the project grade.
+priv fn capture_light(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], source: LightSource,
+) -> (freemix.compositor.FloatPicture, Canvas) fails { VideoError } {
+    let d = project.settings.video.dims
+    let options = capture_options(cache)
+    let c = begin(mut cache, show, project, d.width, d.height)?
+    let run = float_run(options)
+    let p = match source {
+        .Feed(feed) => {
+            let .Some(main) = show.switcher.mix(1) else { fail VideoError.MissingBus }
+            match feed {
+                .Program => {
+                    let base = float_switched(mut cache, mut run, c, show, project, sources, main, 0)?
+                    float_keyed(mut cache, mut run, c, show, project, sources, main, .None, move base)?
+                }
+                .Preview => {
+                    let .Some(shown) = main.preview else { fail VideoError.MissingBus }
+                    float_bus_source(mut cache, mut run, c, show, project, sources, shown, 0)?
+                }
+            }
+        }
+        .Mix(number) => {
+            let .Some(mix) = show.switcher.mix(number) else { fail VideoError.MissingBus }
+            let base = float_switched(mut cache, mut run, c, show, project, sources, mix, 0)?
+            let keyed_picture = float_keyed(mut cache, mut run, c, show, project, sources, mix, .None, move base)?
+            float_program_look(mut cache, run, show, move keyed_picture, mix.fade_to_black.position, false)?
+        }
+    }
+    (move p, c)
+}
+
+@derive(Copy)
+priv enum LightSource { Feed(freemix.model.MixFeed), Mix(u8) }
+
+/// `capture_light` as it will be kept: light when `deep`, otherwise the same
+/// picture rounded once. None asks the caller to draw it with the 8-bit
+/// renderer, for the reasons that `render` falls back.
+priv fn capture_held(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], source: LightSource, deep: bool,
+) -> Option<HeldImage> fails { VideoError } {
+    if !cache.linear.enabled { return .None }
+    match (try capture_light(mut cache, show, project, sources, source)) {
+        .Ok((picture, c)) => if deep { .Some(.Light(move picture)) } else { .Some(.Codes(light_codes(c, picture)?)) }
+        .Err(error) => {
+            // Captures are not pictures of an output: leave its counters alone.
+            let uncounted = LinearVideoStatus {}
+            linear_fallback(mut uncounted, error)?
+            .None
+        }
+    }
+}
+
+/// Whether a hold taken from `source` now is best kept as light. A generator
+/// or an RGBA8 provider is already exact in its own codes.
+priv fn holds_light(cache: Cache, show: freemix.engine.ShowState, sources: [freemix.render.SourceFrame], source: u64) -> bool {
+    if !cache.linear.enabled { return false }
+    let row = show.inputs[source]
+    if bus_feed(row).is_some() { return true }
+    for item in sources {
+        if item.input == row.id.value { return item.frame.format.pixel != .Rgba8 }
+    }
+    row.source is .Scene { .. }
+}
+
+/// `hold_picture` in light, straight from the source and before any grade.
+priv fn hold_light(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], row: freemix.engine.ShowInput, source: u64,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    let d = project.settings.video.dims
+    let options = capture_options(cache)
+    let c = begin(mut cache, show, project, d.width, d.height)?
+    if row.lifecycle.paused { c.frame = std.num.min(row.held_at, c.frame) }
+    let run = float_run(options)
+    float_room(run, c)?
+    if is_alias(row) { return float_alias(mut cache, mut run, c, show, project, sources, row, source, 0)? }
+    if bus_feed(row) is .Some(feed) { return bus_light(run, cache.mixes.buses, c, feed)? }
+    if float_provided(sources, row.id)? is .Some(k) {
+        return float_decode(run, sources[k].frame, .None, c.width, c.height, false)?
+    }
+    let .Scene { scene } = row.source else { fail VideoError.ProviderRequired(row.id.value) }
+    float_scene(mut cache, mut run, c, show, project, sources, scene, 0)?
+}
+
+priv fn hold_image(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], row: freemix.engine.ShowInput, source: u64, light: bool,
+) -> HeldImage fails { VideoError } {
+    if light && !is_alias(row) && kept_frame(sources, row.id, project.settings.video.dims) is .Some(k) {
+        if float_provided(sources, row.id)? is .Some(_) { return .Codes(sources[k].frame.clone()) }
+    }
+    if light {
+        match (try hold_light(mut cache, show, project, sources, row, source)) {
+            .Ok(picture) => return .Light(move picture),
+            .Err(error) => {
+                let uncounted = LinearVideoStatus {}
+                linear_fallback(mut uncounted, error)?
+            }
+        }
+    }
+    provide { Raster.Cpu } { .Codes(hold_picture(mut cache, show, project, sources, row, source)?) }
+}
+
+/// The held picture of `row` for the linear renderer.
+priv fn paused_light(
+    run: FloatRun, holds: [PausedPicture], show: freemix.engine.ShowState, row: freemix.engine.ShowInput, c: Canvas,
+) -> Option<freemix.compositor.FloatPicture> fails { VideoError } {
+    for held in holds {
+        if held.declined || !same_pause(held, show, row) { continue }
+        match held.image {
+            .Ok(image) => return .Some(held_light(run, c, image, false)?),
+            .Err(error) => fail error.clone(),
+        }
+    }
+    .None
+}
+
+/// `bus_picture` for the linear renderer.
+priv fn bus_light(
+    run: FloatRun, bank: BusPictures, c: Canvas, feed: freemix.model.MixFeed,
+) -> freemix.compositor.FloatPicture fails { VideoError } {
+    for held in prior_bus(bank, c.frame) {
+        if held.feed == feed { return held_light(run, c, held.picture, true)? }
+    }
+    float_solid(run, c, 0, 0, 0, 255)?
+}
+
+/// `previous_picture` for the linear renderer.
+priv fn previous_light(run: FloatRun, bank: MixPictures, c: Canvas, number: u8) -> freemix.compositor.FloatPicture fails { VideoError } {
+    for held in prior_frame(bank, c.frame) {
+        if held.number != number { continue }
+        match held.picture {
+            .Ok(picture) => return held_light(run, c, picture, true)?,
+            .Err(error) => fail error.clone(),
+        }
+    }
+    float_solid(run, c, 0, 0, 0, 255)?
+}

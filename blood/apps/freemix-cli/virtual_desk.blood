@@ -262,6 +262,7 @@ priv fn virtual_desk_session(
 ) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
     let command = freemix.protocol.VirtualDeskCommand { scene: 0, operation: .Hold }
     let expected: u64 = 0
+    w.only_read = true
     match action {
         .List => return virtual_desk_cameras_text(virtual_desk_read_cameras(fd, mut w, .None, until)?, call.json),
         .Cameras { scene } => return virtual_desk_cameras_text(virtual_desk_read_cameras(fd, mut w, scene, until)?, call.json),
@@ -292,6 +293,7 @@ priv fn virtual_desk_session(
         }
     }
     if repeat is .Some(earlier) { expected = earlier.revision }
+    w.only_read = false
     let revision = production_submit(fd, mut w, call, .VirtualSet { operation: command.clone() }, expected, until)?
     let receipt = VirtualDeskReceipt { command: command.token(), scene: command.scene, revision }
     if call.json { return "${std.json.encode(receipt)}\n" }

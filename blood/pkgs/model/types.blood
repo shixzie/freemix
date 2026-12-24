@@ -327,6 +327,8 @@ pub fn pixel_format_token(format: freemix.types.PixelFormat) -> str {
         .P010 => "p010",
         .Rgba16F => "rgba16f",
         .Rgba32F => "rgba32f",
+        .Rgba64 => "rgba64",
+        .Ayuv64 => "ayuv64",
     }
 }
 

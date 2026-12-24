@@ -17,6 +17,8 @@ pub struct RecordTrackRequest {
 pub struct RecordTrackRequests {
     pub first: RecordTrackRequest = RecordTrackRequest {}
     pub second: RecordTrackRequest = RecordTrackRequest {}
+    /// Tracks of SRT stream targets, by target ID.
+    pub streams: Vec<(u64, RecordTrackRequest)> = []
     /// Inputs that may be recorded dry, in either slot.
     pub strips: Vec<freemix.types.InputId> = []
 }
@@ -80,6 +82,7 @@ priv fn set_record_track(mut request: RecordTrackRequest, name: str, codec: bool
     request.codec = match value {
         "aac" => .Some(.Aac)
         "pcm" => .Some(.Pcm24)
+        "ac3" => .Some(.Ac3)
         _ => fail recorder_arg("${name} expects aac or pcm")
     }
 }
@@ -98,7 +101,8 @@ pub fn take_record_tracks(args: Vec<str>) -> (Vec<str>, RecordTrackRequests) fai
         let option = if second { name[0..name.len() - 2].clone() } else { name.clone() }
         let codec = option == "--record-track-codec"
         let allow = name == "--allow-record-strip"
-        if option != "--record-track" && !codec && !allow {
+        let stream = name == "--stream-track" || name == "--stream-track-codec"
+        if option != "--record-track" && !codec && !allow && !stream {
             rest.push(raw)
             continue
         }
@@ -110,6 +114,10 @@ pub fn take_record_tracks(args: Vec<str>) -> (Vec<str>, RecordTrackRequests) fai
             at += 1
         }
         if value.is_empty() { fail recorder_arg("missing value for ${name}") }
+        if stream {
+            add_stream_track(mut requests, name, value)?
+            continue
+        }
         if allow {
             let .Some(input) = strip_input(value) else { fail recorder_arg("${name} expects an input number") }
             if requests.strips.contains(input) { fail recorder_arg("duplicate option `${name} ${value}`") }
@@ -145,6 +153,7 @@ priv fn record_track_reason(e: freemix.live_audio.RecordTrackError) -> str {
 /// cannot hold. A managed .mp4 takes AAC tracks of one or two channels.
 pub fn check_record_track_options(requests: RecordTrackRequests, config: Option<freemix.daemon_arguments.DaemonConfig>)
     fails { freemix.daemon_arguments.ArgError } {
+    check_stream_tracks(requests, config)?
     let used: Vec<freemix.types.InputId> = []
     for id in 1..=2 {
         let request = requests.slot(id)

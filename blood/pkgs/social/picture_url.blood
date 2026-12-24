@@ -1,0 +1,160 @@
+namespace freemix.social
+
+// Which picture addresses may be asked for at all. An address comes from a
+// stranger's account, so only an exact shape of HTTPS URL on a host that the
+// operator (or the platform's own list) allows gets as far as a request.
+
+pub const PICTURE_MAX_URL_BYTES: u64 = 1_024
+pub const PICTURE_MAX_PHOTOS: u64 = 4
+/// Stands for an address too long to keep. It can never pass `picture_target`.
+priv const PICTURE_TOO_LONG: str = "too-long"
+
+/// The pictures of one message as the platform named them. Nothing here has
+/// been checked; `PictureCache.want` does that.
+@derive(Eq, Show)
+pub struct SocialPictures {
+    pub avatar: Option<PictureSource> = .None
+    /// At most `PICTURE_MAX_PHOTOS`: attached photos, or the emotes used.
+    pub photos: Vec<PictureSource> = []
+}
+
+@derive(Eq, Show)
+pub enum PictureSource {
+    Url(str)
+    /// Twitch chat gives only the author's number. The worker asks Twitch for
+    /// the address of the picture.
+    TwitchUser(str)
+}
+
+/// Why there is no picture. Like `SocialFault` it carries no address.
+@derive(Copy, Eq, Show)
+pub enum PictureFault {
+    /// The address, or one it redirects to, is not one we may ask.
+    NotAllowed
+    /// The name leads to a private, local or reserved address.
+    PrivateAddress
+    TooManyRedirects
+    TooLarge
+    TooManyPixels
+    NotAPicture
+    Damaged
+    Denied
+    Http { status: u16 }
+    Timeout
+    Tls
+    Unreachable
+}
+
+/// A blocked picture was refused by our rules. Others merely failed.
+pub fn PictureFault.is_block(fault: PictureFault) -> bool {
+    fault is .NotAllowed | .PrivateAddress | .TooManyRedirects | .TooLarge | .TooManyPixels | .NotAPicture
+}
+
+/// A checked address. Only `picture_target` makes one outside tests.
+@derive(Eq, Show)
+pub struct PictureTarget {
+    pub url: str
+    pub host: str
+}
+
+/// Where each platform keeps its pictures.
+pub fn SocialPlace.picture_hosts(place: SocialPlace) -> Vec<str> {
+    match place {
+        .YouTube { .. } => ["yt3.ggpht.com", "yt4.ggpht.com", "yt3.googleusercontent.com", "lh3.googleusercontent.com"]
+        .Bluesky { .. } => ["cdn.bsky.app"]
+        .Facebook { .. } => ["*.fbcdn.net", "platform-lookaside.fbsbx.com"]
+        .Twitch { .. } => ["static-cdn.jtvnw.net"]
+        .Irc { .. } => []
+    }
+}
+
+/// A lower-case DNS name with at least two labels. The last one must be
+/// letters, so no spelling of an IP address (dotted, decimal, octal, hex or
+/// bracketed) passes, and neither do names that only mean something locally.
+priv fn picture_dns_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 253 { return false }
+    let labels = std.text.split(name, ".")
+    if labels.len() < 2 { return false }
+    for label in labels {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' { return false }
+        }
+    }
+    let last: str = labels[labels.len() - 1].clone()
+    if last.starts_with("xn--") { return true }
+    for i in 0..last.len() { if last.byte(i) < 'a' || last.byte(i) > 'z' { return false } }
+    last.len() >= 2 && last != "localhost" && last != "local" && last != "localdomain" && last != "internal"
+        && last != "intranet" && last != "lan" && last != "home" && last != "corp" && last != "arpa"
+}
+
+/// One entry of an allow-list: a host, or `*.` and a domain of two labels or
+/// more for every host below it.
+pub fn picture_host_rule(rule: str) -> bool {
+    if rule.starts_with("*.") { picture_dns_name(rule[2..].clone()) } else { picture_dns_name(rule) }
+}
+
+priv fn picture_host_allowed(host: str, hosts: [str]) -> bool {
+    for rule in hosts {
+        if !picture_host_rule(rule) { continue }
+        if rule.starts_with("*.") {
+            let tail: str = rule[1..].clone()
+            if host.len() > tail.len() && host.ends_with(tail) { return true }
+        } else if host == rule { return true }
+    }
+    false
+}
+
+/// Checks an address against the allow-list and rebuilds it from its parts.
+/// Refuses logins, ports other than 443, fragments, escapes in the host,
+/// backslashes and anything that two URL readers could read differently.
+pub fn picture_target(raw: str, hosts: [str]) -> PictureTarget fails { PictureFault } {
+    let refused = PictureFault.NotAllowed
+    if raw.len() > PICTURE_MAX_URL_BYTES || !raw.starts_with("https://") { fail refused }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b <= ' ' || b >= 127 || b == '\\' || b == '#' || b == '"' || b == '<' || b == '>' { fail refused }
+    }
+    let end: u64 = 8
+    while end < raw.len() && raw.byte(end) != '/' && raw.byte(end) != '?' { end += 1 }
+    let host = std.text.ascii_lower_str(raw[8..end].clone())
+    if host.ends_with(":443") { host = host[0..host.len() - 4].clone() }
+    // `@`, `:`, `%` and brackets are not in a DNS name, so they stop here.
+    if !picture_dns_name(host) || !picture_host_allowed(host, hosts) { fail refused }
+    let rest: str = raw[end..].clone()
+    let target: str = if rest.starts_with("/") { rest } else { "/${rest}" }
+    PictureTarget { url: "https://${host}${target}", host }
+}
+
+/// Where a redirect leads, under the same rules as a first address.
+pub fn PictureTarget.follow(from: PictureTarget, location: str, hosts: [str]) -> PictureTarget fails { PictureFault } {
+    if location.starts_with("/") && !location.starts_with("//") {
+        return picture_target("https://${from.host}${location}", hosts)?
+    }
+    picture_target(location, hosts)?
+}
+
+priv fn picture_source(url: Option<str>) -> Option<PictureSource> {
+    let .Some(text) = url else { return .None }
+    if text.is_empty() { return .None }
+    .Some(.Url(if text.len() > PICTURE_MAX_URL_BYTES { PICTURE_TOO_LONG.clone() } else { text.clone() }))
+}
+
+pub fn SocialPictures.add_photo(mut pictures: SocialPictures, url: Option<str>) {
+    if pictures.photos.len() >= PICTURE_MAX_PHOTOS { return }
+    if picture_source(url) is .Some(found) && !(pictures.photos.any { p => p == found }) { pictures.photos.push(found.clone()) }
+}
+
+/// Twitch lists the emotes of a line as `id:from-to,from-to/id:from-to`. Its
+/// documented address takes the id, so a line can only choose the id.
+priv fn twitch_emotes(tag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if tag.is_empty() { return out }
+    for part in std.text.split(tag, "/") {
+        let cut = std.text.find(part, ":") ?? 0
+        let id: str = part[0..cut].clone()
+        if social_word(id, 100, "_") { out.push("https://static-cdn.jtvnw.net/emoticons/v2/${id}/default/dark/3.0") }
+    }
+    out
+}

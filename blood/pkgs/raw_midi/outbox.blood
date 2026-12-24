@@ -1,0 +1,67 @@
+namespace freemix.raw_midi
+
+// Messages on their way to one device. A newer message for the same control
+// takes the place of one that still waits, so a device that reads slowly gets
+// the present state and not the history. A message that has begun is finished.
+
+/// Different controls that may wait for one device.
+pub const RAW_MAX_WAITING: u64 = 512
+pub const RAW_MAX_MESSAGE: u64 = 256
+/// Of a system exclusive message, what says which display or place it is for.
+priv const RAW_EXCLUSIVE_KEY: u64 = 7
+
+pub struct RawOutbox {
+    priv waiting: Vec<Vec<u8>> = []
+    /// The rest of a message the device took only in part.
+    priv begun: Vec<u8> = []
+    /// Messages that a newer one replaced.
+    pub replaced: u64 = 0
+}
+
+/// Bytes at the start that name the control.
+priv fn raw_key(bytes: [u8]) -> u64 {
+    let status = bytes[0]
+    let size: u64 = if status == 0xF0 { RAW_EXCLUSIVE_KEY } else if status >= 0xC0 { 1 } else { 2 }
+    std.num.min(size, bytes.len)
+}
+
+priv fn raw_same_control(a: [u8], b: [u8]) -> bool {
+    let size = raw_key(a)
+    if raw_key(b) != size || a.len != b.len { return false }
+    for i in 0..size { if a[i] != b[i] { return false } }
+    true
+}
+
+/// False when it was not taken: malformed, or too many controls wait.
+pub fn RawOutbox.put(mut o: RawOutbox, bytes: [u8]) -> bool {
+    if bytes.is_empty() || bytes.len > RAW_MAX_MESSAGE || bytes[0] < 0x80 { return false }
+    for i in 0..o.waiting.len() {
+        if !raw_same_control(o.waiting[i].view_of(), bytes) { continue }
+        // Its place stays, so a control that changes often never starves.
+        o.waiting[i] = bytes.to_vec()
+        o.replaced += 1
+        return true
+    }
+    if o.waiting.len() >= RAW_MAX_WAITING { return false }
+    o.waiting.push(bytes.to_vec())
+    true
+}
+
+pub fn RawOutbox.is_empty(o: RawOutbox) -> bool { o.waiting.is_empty() && o.begun.is_empty() }
+
+/// What to write next: always from one message only.
+pub fn RawOutbox.next(mut o: RawOutbox) -> Vec<u8> {
+    if o.begun.is_empty() && !o.waiting.is_empty() {
+        o.begun = o.waiting[0].clone()
+        o.waiting.drop_front(1)
+    }
+    o.begun.clone()
+}
+
+/// The device took this many bytes of `next`.
+pub fn RawOutbox.wrote(mut o: RawOutbox, count: u64) { o.begun.drop_front(std.num.min(count, o.begun.len())) }
+
+pub fn RawOutbox.clear(mut o: RawOutbox) {
+    o.waiting.clear()
+    o.begun.clear()
+}

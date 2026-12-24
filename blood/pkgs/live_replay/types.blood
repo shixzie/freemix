@@ -93,6 +93,11 @@ pub enum ReplayAction {
     /// Pauses at an offset from the start of the cued event.
     Seek { deck: freemix.replay.ReplayChannelId, offset_ns: u64 }
     Jog { deck: freemix.replay.ReplayChannelId, frames: i64 }
+    /// `Jog` and a shuttle ring as a wheel sends them, many times a second. They are not saved one by one:
+    /// the decks' position follows within two seconds, as while they play.
+    Turn { deck: freemix.replay.ReplayChannelId, frames: i64 }
+    /// Runs either way while the ring is held. 0 pauses a deck that a ring runs and no other.
+    Shuttle { deck: freemix.replay.ReplayChannelId, permille: i64 }
     Angle { deck: freemix.replay.ReplayChannelId, camera: freemix.replay.CameraId }
     Audio { deck: freemix.replay.ReplayChannelId, policy: freemix.replay.AudioPolicy }
     Link { on: bool }
@@ -129,6 +134,12 @@ pub enum ReplayAction {
     /// `SetReel` only while the reel is still what `base` says. The worker compares and changes it in
     /// one step, and keeps what a client cannot see of the reel.
     EditReel { id: freemix.replay.ReelId, base: freemix.protocol.ReelEditBase, name: str, timeline: freemix.replay.ReelTimeline }
+    /// One clip of a reel, whatever happened to the others since.
+    EditClip { edit: freemix.protocol.ReelClipEdit }
+    /// Takes back the last reel change of this run, or makes it again.
+    ReelHistory { forward: bool }
+    /// An event in the files of a recording session. See `RecordingMedia`.
+    CaptureRecorded { event: RecordedEvent }
     /// `Export` with a job ID that no listed export has, within `REPLAY_CLIENT_EXPORTS`.
     ExportAs { job: freemix.replay.ExportJobId, reel: freemix.replay.ReelId, path: str }
     /// Drops a finished export from the list. Its file stays.
@@ -203,6 +214,8 @@ pub enum LiveReplayError {
     /// The action took effect in memory, but saving failed. Saving is retried until it works.
     Unsaved { done: ReplayDone, detail: str }
     Store { error: freemix.replay_io.ReplayIoError }
+    /// A recording does not reach that far yet. The worker tries again for a while before it says so.
+    NotYet { detail: str }
     /// The saved time could not be read or written, so recording could repeat old times.
     Edge { detail: str }
 }
@@ -331,6 +344,8 @@ pub struct ReplayLibrary {
     pub list_overrides: Vec<freemix.replay.ListOverrideEntry> = []
     /// Events with media that is missing or still in a file being written.
     pub incomplete: Vec<freemix.replay.EventId> = []
+    /// Files that events refer to. Not for clients, because it names paths.
+    pub recordings: Vec<freemix.replay.RecordingRef> = []
 }
 
 @derive(Eq, Show)
@@ -343,6 +358,15 @@ pub struct ReplayExportInfo {
     pub reel: Option<freemix.replay.ReelId> = .None
     /// Size of a completed file.
     pub bytes: Option<u64> = .None
+}
+
+/// The same range of session timecode in the recordings of several inputs.
+@derive(Eq, Show)
+pub struct RecordedEvent {
+    pub range: freemix.protocol.RecordedRange
+    /// Empty for every input whose recordings have all of it.
+    pub inputs: Vec<u64>
+    pub name: Option<str>
 }
 
 priv fn bad_live_config(detail: str) fails { LiveReplayError } {

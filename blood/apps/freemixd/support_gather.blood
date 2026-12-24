@@ -1,0 +1,112 @@
+namespace freemixd_main
+
+// What goes into a support bundle. Everything here is a count, a state, a
+// setting or a fact about the system. The project itself never goes in.
+
+@derive(Eq, Show, std.Json)
+priv struct ShapeCount { name: str, count: u64 }
+
+/// The shape of a project without anything somebody typed.
+@derive(Eq, Show, std.Json)
+priv struct ProjectShape {
+    schema: u64
+    frame_rate: str
+    counts: Vec<ShapeCount>
+    /// Input and target kinds with how many there are.
+    kinds: Vec<ShapeCount>
+    live_lan: bool
+    locked: bool
+}
+
+priv fn shape_count(name: str, count: u64) -> ShapeCount { ShapeCount { name: name.clone(), count } }
+
+priv fn count_kind(mut kinds: Vec<ShapeCount>, name: str) {
+    for i in 0..kinds.len() {
+        if kinds[i].name == name {
+            kinds[i].count += 1
+            return
+        }
+    }
+    kinds.push(ShapeCount { name: name.clone(), count: 1 })
+}
+
+/// The name of an enum's variant, from how it is stored.
+priv fn variant_name(value: std.json.Value) -> str {
+    match value {
+        .Str { value: word } => word.clone(),
+        .Object { keys, .. } => if keys.len() == 1 { keys[0].clone() } else { "other" },
+        _ => "other",
+    }
+}
+
+priv fn project_shape(p: freemix.model.Project) -> str {
+    let kinds: Vec<ShapeCount> = []
+    for input in p.inputs {
+        let word = if (try std.json.Value.parse(std.json.encode(input.kind))) is .Ok(value) { variant_name(value) } else { "other" }
+        count_kind(mut kinds, "input.${word}")
+    }
+    for t in p.stream_targets { count_kind(mut kinds, "stream.${std.text.ascii_lower_str(std.text.show(t.protocol))}") }
+    let rate = p.settings.frame_rate
+    std.json.encode(ProjectShape {
+        schema: p.schema_version, frame_rate: std.text.show(rate), kinds, live_lan: p.live_lan.enabled, locked: p.locked,
+        counts: [shape_count("inputs", p.inputs.len()), shape_count("scenes", p.scenes.len()), shape_count("outputs", p.outputs.len()), shape_count("stream_targets", p.stream_targets.len()),
+            shape_count("stingers", p.stingers.len()), shape_count("cue_lists", p.cue_lists.len()), shape_count("scripts", p.scripts.len()), shape_count("shortcuts", p.shortcuts.len()),
+            shape_count("input_triggers", p.input_triggers.len()), shape_count("media_lists", p.media_lists.len()), shape_count("scoreboards", p.scoreboards.len()),
+            shape_count("previews", p.previews.len()), shape_count("crawls", p.crawls.len()), shape_count("audio_buses", p.audio_buses.len()), shape_count("secondary_mixes", p.secondary_mixes.len()),
+            shape_count("virtual_sets", p.virtual_sets.len()), shape_count("multiviews", p.multiviews.len()), shape_count("display_outputs", p.display_outputs.len())].to_vec(),
+    })
+}
+
+@derive(std.Json)
+priv struct ToolFacts { version: str, encoders: Vec<str>, found: Vec<str> }
+
+priv fn tool_facts(caps: freemix.live_sink.SinkCaps) -> str {
+    let encoders: Vec<str> = []
+    for e in [freemix.live_sink.SinkEncoder.X264, .VideoToolbox, .X265, .HevcVideoToolbox] { if caps.has_encoder(e) { encoders.push(e.name()) } }
+    let found: Vec<str> = []
+    for (name, has) in [("aac", caps.aac), ("files", caps.files), ("segments", caps.segments), ("hls", caps.hls), ("rtmp", caps.rtmp), ("rtmps", caps.rtmps),
+        ("srt", caps.srt), ("private_options", caps.private_options), ("scaling", caps.scaling), ("audio_tracks", caps.audio_tracks), ("ac3", caps.ac3),
+        ("x264_ten", caps.x264_ten), ("x265_ten", caps.x265_ten)] { if has { found.push(name.clone()) } }
+    std.json.encode(ToolFacts { version: caps.version.clone(), encoders, found })
+}
+
+/// Facts about the system that name neither the machine nor its owner.
+priv fn system_facts() -> str needs { freemix.daemon_statistics.CounterFiles, std.os.Libc } {
+    let out = "platform ${std.text.show(std.os.target())}\nprocessors ${std.os.cpu_count()}\n"
+    for (title, path, lines) in [("kernel", "/proc/sys/kernel/osrelease", 1u64), ("distribution", "/etc/os-release", 4), ("cgroup", "/proc/self/cgroup", 4),
+        ("limits", "/proc/self/limits", 20), ("memory", "/proc/meminfo", 8), ("load", "/proc/loadavg", 1), ("uptime", "/proc/uptime", 1)] {
+        let .Some(text) = freemix.daemon_statistics.CounterFiles.read(path, 65_536) else {
+            out.push("[${title}] not available\n")
+            continue
+        }
+        out.push("[${title}]\n")
+        let n: u64 = 0
+        for line in text.lines() {
+            if n >= lines { break }
+            out.push("${line}\n")
+            n += 1
+        }
+    }
+    out
+}
+
+/// Runs on a worker: the search looks at every byte for every secret.
+priv fn build_support(facts: SupportFacts, trend: [str], webhook_secret: str, homes: [str], launch: AlertLaunch, wall: std.time.Timestamp)
+    -> Result<str, freemix.observability.SupportError> needs { freemix.daemon_statistics.CounterFiles, std.os.Libc } {
+    let secrets = freemix.observability.SupportSecrets.new()
+    secrets.register(webhook_secret)
+    let parsed = std.json.Value.parse(std.json.encode(facts.project)) catch { _ => return .Err(.TooManySecrets) }
+    secrets.register_document(parsed)
+    let d = freemix.observability.SupportDraft.new(secrets, homes, facts.keep_addresses)
+    for file in facts.files { d.add(file.name, file.text) }
+    d.add("project.json", project_shape(facts.project))
+    d.add("launch.json", std.json.encode(launch.options))
+    d.add("capabilities.json", if launch.tools.is_empty() { "{\"missing\":\"no_native_media\"}" } else { launch.tools })
+    d.add("system.txt", system_facts())
+    d.add("children.json", if freemix.daemon_statistics.child_states() is .Some(rows) { std.json.encode(rows) } else { "{\"missing\":\"not_exposed\"}" })
+    let lines = ""
+    for row in trend { lines.push("${row}\n") }
+    d.add("statistics.jsonl", lines)
+    let archive = d.seal(std.time.format_rfc3339(wall)) catch { e => return .Err(e) }
+    .Ok(std.json.encode(archive))
+}

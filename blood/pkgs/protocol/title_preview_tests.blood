@@ -151,3 +151,37 @@ test "title warnings: text warnings cross the wire bounded, only in the first pa
     picture.text_warnings.push(.DamagedFont { element: 6 })
     assert (try picture.parts(pv_server("log"), "p1")).is_err()
 }
+
+test "title warnings: drawing warnings cross the wire bounded, only in the first part, and may be absent" {
+    let picture = pv_picture(MAX_TITLE_PREVIEW_PART_BYTES + 1)
+    // Without any the line is what it always was.
+    assert !std.json.encode(picture.parts(pv_server("log"), "p1")?[0]).contains("drawing_warnings")
+    for i in 0..MAX_TITLE_PREVIEW_WARNINGS - 3 {
+        picture.drawing_warnings.push(.LeftOut { element: std.u64.MAX - i, name: "x".repeat(MAX_DRAWING_WARNING_NAME) })
+    }
+    picture.drawing_warnings.push(.DrawingTooComplex { element: 3 })
+    picture.drawing_warnings.push(.DrawingUnreadable { element: 4 })
+    picture.drawing_warnings.push(.More)
+    let parts = picture.parts(pv_server("log"), "p1")?
+    assert parts[1].drawing_warnings.is_empty()
+    let line = std.json.encode(parts[0])
+    assert line.len() + 256 < MAX_LINE_BYTES
+    let join = TitlePreviewAssembly.new(pv_request(), pv_server("log"))
+    assert join.add(std.json.decode<TitlePreviewPart>(line)?)? == .None
+    assert join.add(parts[1])? == .Some(picture.clone())
+    let bad = parts[1].clone()
+    bad.drawing_warnings.push(.More)
+    assert (try bad.validate()).is_err()
+    for name in ["", "a b", "url(#secret)", "x".repeat(MAX_DRAWING_WARNING_NAME + 1)] {
+        let wrong = parts[0].clone()
+        wrong.drawing_warnings = [.LeftOut { element: 1, name: name.clone() }]
+        assert (try wrong.validate()).is_err()
+    }
+    for list in [[WireTitleDrawingWarning.More].to_vec(), [WireTitleDrawingWarning.DrawingTooComplex { element: 1 }, .More, .DrawingTooComplex { element: 2 }].to_vec()] {
+        let wrong = parts[0].clone()
+        wrong.drawing_warnings = list.clone()
+        assert (try wrong.validate()).is_err()
+    }
+    picture.drawing_warnings.push(.More)
+    assert (try picture.parts(pv_server("log"), "p1")).is_err()
+}

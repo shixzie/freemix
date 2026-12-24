@@ -52,6 +52,8 @@ priv fn aut_calls() -> Vec<(str, str)> {
         ("grades.addLibrary", "{'name':'Night',${AUT_VALUES}}"),
         ("grades.editLibrary", "{'grade':'5','name':'Dusk'}"),
         ("grades.removeLibrary", "{'grade':'5'}"),
+        ("grades.importLut", "{'name':'Film','asset':'asset://looks/film.cube'}"),
+        ("grades.removeLut", "{'lut':'6'}"),
         ("overlayDesk.channels", "{}"),
         ("overlayDesk.queue", "{'channel':3}"),
         ("overlayDesk.sources", "{}"),
@@ -387,4 +389,34 @@ test "agent author: a rack must be complete, known and in range" {
     let short = aut_rack()
     short.bands.truncate(4)
     assert aut_refusal("dsp.setRack", "{${AUT_GUARD},'rack':${aut_rack_text(short)}}") == "invalid_argument"
+}
+
+test "bus racks: an agent edits Master and the aux buses with the methods of a strip" {
+    let rack = aut_rack()
+    let .DspDesk(page) = aut_dsp(rack, 0) else { assert false; return }
+    page.state.bus = .Some(.Aux { number: 3 })
+    page.state.name = "Monitor"
+    page.state.generation = 0
+    let data = aut_args(aut_reply("dsp.get", "{'bus':'aux3'}", .DspDesk(page.clone())))
+    assert agent_text(data, "bus")? == "aux3" && !agent_has(data, "input") && agent_text(data, "name")? == "Monitor" && agent_text(data, "generation")? == "0"
+    assert aut_reply("dsp.get", "{'bus':'master'}", .DspDesk(page.clone())) == "bad_answer" && aut_reply("dsp.get", "{'input':'4'}", .DspDesk(page)) == "bad_answer"
+    let guard = "'generation':'0','fingerprint':'4294967295'"
+    for row in [("master", freemix.protocol.DspDeskBus.Master), ("aux1", .Aux { number: 1 }), ("aux7", .Aux { number: 7 })] {
+        let command = freemix.protocol.DspDeskCommand { input: aut_input(0), bus: .Some(row.1), generation: 0, fingerprint: 4_294_967_295, operation: .Eq { enabled: true } }
+        assert aut_change("dsp.setEq", "{'bus':'${row.0}',${guard},'enabled':true}") == .Some(.Dsp { operation: command })
+    }
+    // One target, never two or none, and a bus has no generation.
+    for target in ["'bus':'aux0',${guard}", "'bus':'aux8',${guard}", "'bus':'master','input':'4',${guard}", guard] {
+        assert aut_refusal("dsp.setEq", "{${target},'enabled':true}") == "invalid_argument"
+    }
+    assert aut_refusal("dsp.setEq", "{'bus':'master','generation':'3','fingerprint':'1','enabled':true}") != ""
+}
+
+test "overlay queue: an agent sees which entry has another source now" {
+    let cam = freemix.protocol.OverlayDeskInput { input: aut_input(4), generation: 2, name: "Cam", closed: false }
+    let other = cam.clone()
+    other.replaced = .Some(true)
+    let queue = aut_overlays(.Queue { channel: freemix.protocol.WireOverlayChannelId { number: 3 }, offset: 0, total: 2, inputs: [cam, other] })
+    let rows = aut_args(aut_reply("overlayDesk.queue", "{'channel':3}", queue)).get("queue")?
+    assert !agent_bool(rows.at(0)?, "replaced")? && agent_bool(rows.at(1)?, "replaced")?
 }

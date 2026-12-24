@@ -1,0 +1,27 @@
+namespace freemix.clock
+
+priv const COMPARE_DAYS: i64 = 9_500
+priv const COMPARE_QUARTER: i64 = 900
+
+/// Whether two readings of a zone give the same local times from 2020 until
+/// about 2045. Zone files of different systems write the same rules in
+/// different ways, so comparing their contents would find changes in nothing.
+pub fn ZoneRules.same_times(a: ZoneRules, b: ZoneRules) -> bool {
+    if a == b { return true }
+    let old = a.at(ZONE_HISTORY_START)
+    if old != b.at(ZONE_HISTORY_START) { return false }
+    for day in 1i64..=COMPARE_DAYS {
+        let end = ZONE_HISTORY_START + day * SECONDS_PER_DAY
+        let now = a.at(end)
+        if now != b.at(end) { return false }
+        if now != old {
+            // The day of a change: it has to be at the same moment.
+            for quarter in 1i64..96 {
+                let at = end - quarter * COMPARE_QUARTER
+                if a.at(at) != b.at(at) || a.at(at - 1) != b.at(at - 1) { return false }
+            }
+        }
+        old = now
+    }
+    true
+}

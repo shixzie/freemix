@@ -1,0 +1,290 @@
+namespace freemixd_main
+
+priv const SX_SECRET: str = "webhook-secret-0123456789"
+
+priv fn sx_keys() -> StaticDigests {
+    StaticDigests { operator: freemix.auth.TokenDigest.from_token("operator-0123456789"), viewer: freemix.auth.TokenDigest.from_token("viewer-0123456789"),
+        admin: .None }
+}
+
+priv fn sx_plan(text: str) -> AlertLaunch needs { std.sys.Env } fails { AlertFileError } { plan_alerts("/station/alerts.json", text, sx_keys())? }
+
+priv fn sx_file(url: str) -> str {
+    "{\"version\":1,\"rules\":[{\"rule\":\"memory_high\",\"trigger_milli\":700,\"clear_milli\":600}],\"webhook\":{\"url\":\"${url}\",\"secret_env\":\"FREEMIXD_ALERT_HOOK\",\"allow_private\":true}}"
+}
+
+test "alerts: the station file takes known rules, one https address and an unshared secret" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("FREEMIXD_ALERT_HOOK", SX_SECRET)
+        std.sys.Env.Test.set("FREEMIXD_ALERT_LOGIN", "operator-0123456789")
+        let plan = sx_plan(sx_file("https://hooks.example/a"))?
+        assert plan.rules.len() == 1 && plan.rules[0].trigger_milli == 700 && plan.rules[0].severity == .Critical
+        assert plan.webhook is .Some(hook) && hook.secret == SX_SECRET && hook.allow_private
+        for url in ["http://hooks.example/a", "https://u:p@hooks.example/a", "https://hooks.example/a?token=abc", "https://hooks.example/a#x", "https://a b"] {
+            assert (try sx_plan(sx_file(url))) is .Err(.Address)
+        }
+        assert (try sx_plan(sx_file("https://h.example/").replace("ALERT_HOOK", "ALERT_LOGIN"))) is .Err(.Secret)
+        assert (try sx_plan(sx_file("https://h.example/").replace("ALERT_HOOK", "ALERT_MISSING"))) is .Err(.Secret)
+        for rules in ["[{\"rule\":\"nothing\"}]", "[{\"rule\":\"disk_low\"},{\"rule\":\"disk_low\"}]", "[{\"rule\":\"cpu_saturated\",\"trigger_milli\":10}]"] {
+            assert (try sx_plan("{\"version\":1,\"rules\":${rules}}")) is .Err(.Rule)
+        }
+        assert (try sx_plan("{\"version\":2}")) is .Err(.Invalid) && (try sx_plan("{\"version\":1,\"version\":1}")) is .Err(.Invalid)
+        // Written back: only what differs, with the webhook but not its secret.
+        let kept = alert_file_text(plan, [plan.rules[0], freemix.protocol.default_alert_rule(.DiskLow)])
+        assert !kept.contains(SX_SECRET) && !kept.contains("disk_low") && sx_plan(kept)?.rules == plan.rules && sx_plan(kept)?.webhook.is_some()
+    }
+}
+
+/// Counts what is sent and answers as told.
+priv shareable service SentAlerts {
+    fn note(url: str, headers: Vec<(str, str)>, body: str) -> freemix.observability.OutboxOutcome
+    fn all() -> Vec<str>
+}
+priv fn sx_sent() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+priv layer SentAlerts.Memory(answer: freemix.observability.OutboxOutcome): SentAlerts {
+    let kept: std.sync.Mutex<Vec<str>> = sx_sent()
+    fn note(url: str, headers: Vec<(str, str)>, body: str) -> freemix.observability.OutboxOutcome {
+        let seconds = ""
+        let signature = ""
+        for h in headers {
+            if h.0 == "X-FreeMix-Timestamp" { seconds = h.1.clone() }
+            if h.0 == "X-FreeMix-Signature" { signature = h.1.clone() }
+        }
+        assert signature == freemix.observability.sign_alert(SX_SECRET, std.num.parse_u64(seconds) ?? 0, body)
+        kept.with { mut all => all.push(body.clone()) }
+        answer.clone()
+    }
+    fn all() -> Vec<str> { kept.with { all => all.clone() } }
+}
+priv layer SentSender: AlertSender needs { SentAlerts } {
+    fn send(url: str, headers: Vec<(str, str)>, body: str) -> freemix.observability.OutboxOutcome { SentAlerts.note(url, headers, body) }
+}
+
+priv fn sx_launch() -> AlertLaunch {
+    AlertLaunch { webhook: .Some(AlertWebhook { url: "https://example.test/hook", secret: SX_SECRET, allow_private: true, severity: .Warning }),
+        options: option_names(["--listen=0.0.0.0:9", "--token", "operator-0123456789", "--alerts", "/srv/a", "--alerts", "--Ana"]) }
+}
+
+priv fn sx_notice(sequence: u64, severity: freemix.protocol.HealthSeverity) -> freemix.protocol.HealthNotification {
+    freemix.protocol.HealthNotification { sequence, rule: .DiskLow, severity, kind: .Firing, at_ms: 1, value_milli: .Some(5) }
+}
+
+test "alerts: the watch announces once, tells the webhook and pushes to sessions without waiting for either" {
+    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlerts.Memory(.Retry("unreachable")) } {
+        provide { SentSender } { provide { StatisticsDesk.Live(sx_launch(), 7, []) } {
+            let live = new_media()
+            live.disk.available = .Some(1_000)
+            let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move live)
+            defer { let _ = std.sync.Mutex.into_inner(move media) }
+            let health: std.sync.Mutex<DiagnosticWatch> = std.sync.Mutex.new(new_diagnostics())
+            defer { let _ = std.sync.Mutex.into_inner(move health) }
+            for t in 1..=5 { watch_health(media, health, t, t, t * 1_000, true, 1_700_000_000_000) }
+            // Disk and journal, each once.
+            assert StatisticsDesk.webhook().queued == 2 && StatisticsDesk.webhook().delivered == 0
+            let server = freemix.control.ControlCore.from_config(freemix.control.ControlConfig.demo()).server
+            let .Some(.HealthStatus(first)) = health_push(health, server, 5_000) else { return assert false }
+            assert first.health.alerts.len() == 2 && health_push(health, server, 6_000).is_none() && health_push(health, server, 15_000).is_some()
+            // A receiver that is gone keeps its messages back and nothing else.
+            assert StatisticsDesk.errand() && !StatisticsDesk.errand()
+            assert SentAlerts.all().len() == 1 && SentAlerts.all()[0].contains("\"rule\":\"disk_low\"") && SentAlerts.all()[0].contains("2023-11-14T22:13:20Z")
+            assert StatisticsDesk.webhook().last_error == .Some("unreachable") && StatisticsDesk.webhook().queued == 2
+            for i in 10..200 { StatisticsDesk.announce([sx_notice(i, .Critical), sx_notice(i, .Info)], 1) }
+            assert StatisticsDesk.webhook().queued == freemix.observability.MAX_OUTBOX && StatisticsDesk.webhook().dropped > 100
+        } }
+    }
+}
+
+priv layer SxLookup: http.HostLookup { fn resolve(host: str) -> Vec<str> fails { http.FetchError } { ["127.0.0.1"].to_vec() } }
+priv layer SxRoots: std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { std.sys.RootSource.Der { certs: [wt_hex(WT_ROOT)].to_vec() } }
+}
+
+priv fn sx_caller(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let limit = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        match (try std.sys.Net.accept(listener)) {
+            .Ok(fd) => return move fd,
+            .Err(e) => if std.sys.Clock.now() >= limit { fail e },
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+priv fn sx_shake(move fd: std.os.Fd) -> tls.io.Handshake needs { std.sys.Net } fails { tls.ServerConfigError } {
+    let identity = wt_identity() catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let shake = tls.io.Handshake.server_manual(identity, move fd, [9u8; 32])
+    identity.close()
+    move shake
+}
+
+/// One connection of a real TLS receiver: the whole request, then 204.
+priv fn sx_receive(listener: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    // Never waits for a caller that does not come.
+    std.sys.Net.set_nonblocking(listener, true)?
+    let fd = sx_caller(listener)?
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let line: Dialed = Dialed.Shaking(sx_shake(move fd) catch { _ => return "no identity" })
+    let caller = Caller { raw: -1, line: move line, unsent: std.bytes.Bytes.new(), heard: std.bytes.Bytes.new() }
+    let until = std.sys.Clock.now() + 8_000_000_000
+    let answered = false
+    let text = ""
+    while std.sys.Clock.now() < until && !caller.ended {
+        pump_caller(mut caller)
+        if !answered {
+            text = std.text.from_utf8_lossy(caller.heard.view_of())
+            if text.contains("\"event\":\"test\"}") {
+                caller.unsent.push_str("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                answered = true
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+        if answered && caller.unsent.len() == 0 { caller.ended = true }
+    }
+    std.sys.Clock.sleep(std.time.millis(50))
+    let Caller { line: last, .. } = move caller
+    drop_line(move last)
+    text
+}
+
+priv fn sx_header(request: str, name: str) -> str {
+    for line in request.lines() {
+        if std.text.ascii_lower_str(line).starts_with("${name}: ") { return line[name.len() + 2..line.len()].trim().clone() }
+    }
+    ""
+}
+
+test "alerts: a signed message reaches a real HTTPS receiver, and a private address needs the grant" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "https://example.test:${port}/hook"
+        provide { SxLookup, SxRoots } {
+            provide { http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: false }) } {
+                assert post_alert(url, [], "{}") is .Refused(_) | .Retry(_)
+            }
+            let hook = AlertWebhook { url: url.clone(), secret: SX_SECRET, allow_private: true, severity: .Warning }
+            provide { http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: true }) } { provide { AlertSender.Https,
+                freemix.daemon_statistics.CounterFiles.Absent } { provide { StatisticsDesk.Live(AlertLaunch { webhook: .Some(hook) }, 7, []) } {
+                let request = scope {
+                    let receiver = fork { sx_receive(listener)? }
+                    assert StatisticsDesk.test_webhook(1_700_000_000_000)
+                    assert StatisticsDesk.errand()
+                    std.tasks.Task.join(move receiver)
+                }
+                let .Ok(text) = request else { return assert false }
+                assert text.starts_with("POST /hook HTTP/1.1") && StatisticsDesk.webhook().delivered == 1
+                let body = text[(std.text.find(text, "\r\n\r\n") ?? 0) + 4..text.len()].clone()
+                let seconds = std.num.parse_u64(sx_header(text, "x-freemix-timestamp"))?
+                assert sx_header(text, "x-freemix-signature") == freemix.observability.sign_alert(SX_SECRET, seconds, body)
+                assert sx_header(text, "x-freemix-delivery") == "7-test-1" && !text.contains(SX_SECRET)
+                assert (std.sys.Clock.wall().ns / 1_000_000_000 - seconds.to_i64()) < 30
+            } } }
+        }
+    }
+}
+
+test "capacity: the worker's page carries this machine's counters and every missing one says why" {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.SpaceSys, SentAlerts.Memory(.Delivered) } { provide { freemix.daemon_statistics.CounterFiles.Linux, SentSender } {
+            provide { StatisticsDesk.Live(AlertLaunch {}, 7, []) } {
+                assert StatisticsDesk.page().is_none() && StatisticsDesk.signals() == HostSignals {}
+                let row = freemix.daemon_statistics.EncoderCounters { id: 1, recorder: true, generation: 1, accepted: 60, encoded: 60, dropped: 0, queued: 1, pixels: 100, hardware: false }
+                StatisticsDesk.offer(ShowFacts { encoders: [row], volumes: ["/tmp"] })
+                StatisticsDesk.frames(FrameTiming { began_ns: 1, io_ns: 1_000, work_ns: 4_000_000, frames: 1, skipped: 0, budget_ns: 20_000_000 })
+                StatisticsDesk.measure()
+                row.accepted = 120
+                row.encoded = 80
+                row.queued = 41
+                StatisticsDesk.offer(ShowFacts { encoders: [row], volumes: ["/tmp"] })
+                std.sys.Clock.sleep(std.time.millis(300))
+                StatisticsDesk.measure()
+                let .Some(page) = StatisticsDesk.page() else { return assert false }
+                let message = freemix.protocol.StatisticsMessage { server: freemix.control.ControlCore.from_config(freemix.control.ControlConfig.demo()).server,
+                    request_id: "a", body: .Page(page.clone()) }
+                message.validate()?
+                assert freemix.protocol.encode_server_line(.Statistics(message))?.len() < freemix.protocol.MAX_LINE_BYTES
+                assert page.encoders[0].pace == "behind" && page.extra.answer == "no" && page.cost_us < 200_000
+                assert (page.rows.any { r => r.metric == "show.used" && r.value == .Some(200) }) && (page.rows.any { r => r.metric == "cpu.show_thread" && r.value.is_some() })
+                assert (page.rows.any { r => r.metric == "gpu.busy" && r.missing == .Some("no_reader") })
+                assert StatisticsDesk.signals().encoder_behind == .Some(true) && StatisticsDesk.signals().memory_permille.is_some()
+            }
+        } }
+    }
+}
+
+priv fn sx_ask(id: str, action: freemix.protocol.StatisticsAction) -> freemix.protocol.StatisticsRequest {
+    freemix.protocol.StatisticsRequest { request_id: id.clone(), action }
+}
+
+test "support bundle: a daemon's bundle holds its facts and none of the project's secrets" {
+    provide { std.sys.Host, std.os.Libc, freemix.auth.AuthGate.Memory, freemix.daemon_statistics.CounterFiles.Absent, SentAlerts.Memory(.Delivered) } {
+        provide { SentSender } { provide { StatisticsDesk.Live(sx_launch(), 7, ["/srv/people/ana"].to_vec()) } {
+            let core = freemix.control.ControlCore.from_config(freemix.control.ControlConfig.demo())
+            core.project_template.name = "Boda de Ana"
+            core.project_template.stream_targets = [freemix.model.StreamTarget { name: "Ana live", endpoint: "rtmps://live.example/app", key: .Some("abcd-efgh-ijkl"),
+                srt_passphrase: .Some("srt-pass-phrase") }].to_vec()
+            let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(new_media())
+            defer { let _ = std.sync.Mutex.into_inner(move media) }
+            let health: std.sync.Mutex<DiagnosticWatch> = std.sync.Mutex.new(new_diagnostics())
+            defer { let _ = std.sync.Mutex.into_inner(move health) }
+            let start = sx_ask("s", .SupportStart { keep_addresses: false })
+            assert answer_statistics(media, health, core, dgd_caller(.Viewer), start, 1_000, 1) is .Err(.Rejected { code: "forbidden", .. })
+            let web = dgd_caller(.Admin)
+            web.web = true
+            assert answer_statistics(media, health, core, web, sx_ask("r", .Alerts), 1_000, 1).is_err()
+            let .Ok(started) = answer_statistics(media, health, core, dgd_caller(.Operator), start, 1_000, 1) else { return assert false }
+            assert started.body is .Support(part) && part.bundle == 1 && part.state == .Gathering
+            assert StatisticsDesk.errand()
+            let coded: Vec<u8> = []
+            let expected = ""
+            while true {
+                let .Ok(m) = answer_statistics(media, health, core, dgd_caller(.Operator), sx_ask("n", .SupportRead { bundle: 1, offset: coded.len() }), 1_000, 1) else { return assert false }
+                m.validate()?
+                let .Support(part) = m.body else { return assert false }
+                let .Ready { bytes, sha256 } = part.state else { return assert false }
+                expected = sha256.clone()
+                for b in std.enc.base64_decode_vec(std.bytes.of_str(part.data), .Standard)? { coded.push(b) }
+                if coded.len() == bytes { break }
+            }
+            let text = std.text.from_utf8_lossy(coded.view_of())
+            let archive = std.json.decode<freemix.observability.SupportArchive>(text)?
+            assert archive.verify() && freemix.observability.support_digest(text) == expected
+            for gone in ["abcd-efgh", "srt-pass", "Ana", "ana", SX_SECRET, "live.example"] { assert !text.contains(gone) }
+            for name in ["versions.json", "alerts.json", "alert-rules.json", "alert-events.jsonl", "outputs.json", "journal.json", "project.json", "system.txt", "children.json", "statistics.jsonl"] {
+                assert (archive.files.any { f => f.name == name })
+            }
+            assert (archive.files.any { f => f.name == "launch.json" && f.text == "[\"--listen\",\"--token\",\"--alerts\"]" })
+            assert (archive.files.any { f => f.name == "project.json" && f.text.contains("{\"name\":\"stream_targets\",\"count\":1}") })
+        } }
+    }
+}
+
+test "alerts: an operator's edit applies at once, is saved to the station file and survives a restart" {
+    provide { std.sys.Host, std.os.Libc, freemix.auth.AuthGate.Memory, freemix.daemon_statistics.CounterFiles.Absent, SentAlerts.Memory(.Delivered) } {
+        let dir = std.os.temp_dir("/tmp", "fm_alerts")?
+        let path = "${dir}/alerts.json"
+        std.sys.Fs.write_atomic(path, "{\"version\":1}\n")?
+        let wanted = freemix.protocol.AlertRuleConfig { enabled: false, ..freemix.protocol.default_alert_rule(.InputLost) }
+        let plan = plan_alerts(path, "{\"version\":1}", sx_keys())?
+        provide { SentSender } { provide { StatisticsDesk.Live(plan, 7, []) } {
+            let core = freemix.control.ControlCore.from_config(freemix.control.ControlConfig.demo())
+            let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(new_media())
+            defer { let _ = std.sync.Mutex.into_inner(move media) }
+            let health: std.sync.Mutex<DiagnosticWatch> = std.sync.Mutex.new(new_diagnostics())
+            defer { let _ = std.sync.Mutex.into_inner(move health) }
+            let .Ok(done) = answer_statistics(media, health, core, dgd_caller(.Operator), sx_ask("s", .SetRule { config: wanted }), 1_000, 1) else { return assert false }
+            done.validate()?
+            assert done.body is .Alerts(page) && page.saved && (page.rules.any { r => r == wanted })
+            assert StatisticsDesk.errand()
+        } }
+        let again = plan_alerts(path, std.sys.Fs.read_text_os(std.path.OsPath.from_str(path))?, sx_keys())?
+        assert again.rules.len() == 1 && again.rules[0] == wanted
+        std.sys.Fs.remove(path)?
+    }
+}

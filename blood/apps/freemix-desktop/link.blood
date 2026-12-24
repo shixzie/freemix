@@ -1,0 +1,75 @@
+namespace freemix_desktop
+
+// Connecting our node to another one by ourselves, port by port, so that no
+// session manager has to guess what belongs together.
+
+pub struct Links {
+    made: Vec<u64> = []
+    peer: u64
+    /// Only channels of the same name belong together. For a node whose ports still appear one by one.
+    exact: bool = false
+}
+
+priv fn ports_of(s: freemix.devices.PipewireStream, node: u64, output: bool, monitor: bool) -> Vec<freemix.io.PipewireGlobal> {
+    let out: Vec<freemix.io.PipewireGlobal> = []
+    for g in s.client.globals {
+        if g.kind != "PipeWire:Interface:Port" || g.prop("node.id") != "${node}" { continue }
+        if g.prop("port.direction") != (if output { "out" } else { "in" }) { continue }
+        if monitor && g.prop("port.monitor") != "true" { continue }
+        out.push(g.clone())
+    }
+    out
+}
+
+/// Makes the missing links once both ends have announced all their ports.
+pub fn Links.make(mut l: Links, mut s: freemix.devices.PipewireStream, monitor: bool) {
+    let .Some(node) = s.client.node.clone() else { return }
+    if s.client.node_id == freemix.io.PIPEWIRE_NONE || l.made.len() > 0 { return }
+    let ours = ports_of(s, s.client.node_id, node.output, false)
+    let theirs = ports_of(s, l.peer, !node.output, monitor)
+    if ours.len() < node.ports.len() || theirs.is_empty() { return }
+    if l.exact {
+        for o in ours { if !(theirs.any { t => t.prop("audio.channel") == o.prop("audio.channel") }) { return } }
+    }
+    for i in 0..ours.len() {
+        let channel = ours[i].prop("audio.channel")
+        // The same channel, or the only one there is, or the one in the same place.
+        let other = theirs[if i < theirs.len() { i } else { theirs.len() - 1 }].id
+        for t in theirs { if !channel.is_empty() && t.prop("audio.channel") == channel { other = t.id } }
+        let link = if node.output { s.client.create_link(s.client.node_id, ours[i].id, l.peer, other) }
+            else { s.client.create_link(l.peer, other, s.client.node_id, ours[i].id) }
+        l.made.push(link)
+    }
+}
+
+/// Whether the other end is gone, or one of the links.
+pub fn Links.broken(l: Links, event: freemix.io.PipewireEvent) -> bool {
+    match event {
+        .Vanished { id } => id == l.peer,
+        .Deleted { object } | .Refused { object, .. } => l.made.any { m => m == object },
+        _ => false,
+    }
+}
+
+priv fn sound_node(name: str, title: str, output: bool, extra: Vec<(str, str)>) -> freemix.io.PipewireNodeSpec {
+    let ports: Vec<freemix.io.PipewirePortSpec> = []
+    for channel in ["FL", "FR"] {
+        ports.push(freemix.io.PipewirePortSpec {
+            name: if output { "output_${channel}" } else { "input_${channel}" },
+            props: [("format.dsp", "32 bit float mono audio"), ("audio.channel", channel.clone())],
+            offers: [freemix.io.pipewire_sound_offer(freemix.io.PW_PARAM_ENUM_FORMAT)],
+        })
+    }
+    let props: Vec<(str, str)> = [("node.name", name.clone()), ("node.description", title.clone()), ("media.type", "Audio"),
+        ("media.category", "Filter"), ("node.autoconnect", "false"), ("node.latency", "480/48000"), ("node.rate", "1/48000")]
+    for i in 0..extra.len() { props.push((extra[i].0.clone(), extra[i].1.clone())) }
+    freemix.io.PipewireNodeSpec { output, props, ports }
+}
+
+/// Settles the format of a sound port. False for a format that was never offered.
+priv fn sound_format(mut s: freemix.devices.PipewireStream, port: u64, format: Option<Vec<u8>>) -> bool {
+    if format is .Some(f) && !freemix.io.pipewire_is_sound(f) { return false }
+    // Room for the longest cycle that PipeWire has.
+    s.client.describe_port(port, format, freemix.io.pipewire_buffers(4, 8192 * 4, 4))
+    true
+}

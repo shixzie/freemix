@@ -57,6 +57,10 @@ struct SubstRun {
     exhausted: bool
     /// Nothing of its script stands right before it.
     opens: bool = true
+    /// Read from right to left.
+    rtl: bool = false
+    /// Where the glyphs go, once their shapes are settled.
+    moves: Vec<GlyphMove> = []
 }
 
 /// How the values of a rule name glyphs.
@@ -168,16 +172,17 @@ fn SubstRun.substitute(
         if !r.spend(1) { return .None }
         let at = lookup.at + be16(data, lookup.at + 6 + k * 2)
         let kind = lookup.kind
-        if kind == 7 {
+        if kind == face.wide {
             let wide = be32(data, at + 4)
             kind = be16(data, at + 2)
             at += wide
         }
-        if at + 6 > face.gsub_end || kind == 0 || kind > 8 || kind == 7 {
+        if at + 6 > face.gsub_end || kind == 0 || kind > 8 || kind == face.wide || (kind == 7 && face.wide == 7) {
             r.damaged = true
             continue
         }
-        let done: Option<u64> = if kind == 1 { r.single(data, face, at, i) }
+        let done: Option<u64> = if face.wide == 9 { r.place(data, face, lookup, kind, at, i, depth) }
+            else if kind == 1 { r.single(data, face, at, i) }
             else if kind == 2 { r.multiple(data, face, at, i) }
             else if kind == 3 { r.alternate(data, face, at, i) }
             else if kind == 4 { r.ligature(data, face, lookup, at, i) }

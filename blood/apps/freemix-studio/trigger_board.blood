@@ -43,7 +43,9 @@ priv const TB_WAIT_MS: u64 = 12_000
 
 /// The public part of a shortcut. What it does is not here.
 @derive(Eq)
-priv struct TbShortcut { id: u64, name: str, enabled: bool }
+/// `own` is true for one that acts on the selected input, which for a rule is
+/// the input the rule belongs to.
+priv struct TbShortcut { id: u64, name: str, enabled: bool, own: bool = false }
 
 /// What the page knows of its session.
 priv struct TbData {
@@ -110,6 +112,8 @@ priv struct TbForm {
     // Frames, or seconds of a clock.
     amount: str = ""
     clock: str = ""
+    // Place in `tb_place_at`: of the event, or where the input has to be.
+    place: u64 = 0
     shortcut: u64 = 0
     delay: str = "0"
     cooldown: str = "0"
@@ -183,7 +187,27 @@ priv fn tb_operator(role: Option<freemix.protocol.Role>) -> bool { if role is .S
 
 // ---- The editor's fields -------------------------------------------------
 
-priv const TB_EVENTS: u64 = 11
+priv const TB_EVENTS: u64 = 17
+/// None, Program, mixes 2 to 16 and four outputs.
+priv const TB_PLACES: u64 = 21
+
+priv fn tb_place_at(index: u64) -> Option<freemix.protocol.TriggerEditPlace> {
+    let mixes = freemix.protocol.MAX_TRIGGER_EDIT_MIX
+    if index == 0 || index >= TB_PLACES { .None } else if index == 1 { .Some(.Program) }
+        else if index <= mixes { .Some(.Mix { mix: index }) } else { .Some(.Output { output: index - mixes }) }
+}
+
+priv fn tb_place_index(place: Option<freemix.protocol.TriggerEditPlace>) -> u64 {
+    match place {
+        .None => 0,
+        .Some(.Program) => 1,
+        .Some(.Mix { mix }) => mix,
+        .Some(.Output { output }) => freemix.protocol.MAX_TRIGGER_EDIT_MIX + output,
+    }
+}
+
+/// The event itself happens in a place.
+priv fn tb_placed(event: u64) -> bool { event == 15 || event == 16 }
 
 @derive(Copy, Eq, Show)
 priv enum TbUnit { None, Frames, Seconds }
@@ -196,7 +220,8 @@ priv fn tb_clocked(event: u64) -> bool { event >= 7 && event <= 9 }
 priv fn tb_stays(event: u64) -> bool { event == 0 || event == 2 }
 
 priv fn tb_form(rule: freemix.protocol.TriggerEditRule) -> TbForm {
-    let out = TbForm { shortcut: rule.shortcut, delay: "${rule.delay_frames}", cooldown: "${rule.cooldown_frames}", active: rule.while_active, enabled: rule.enabled }
+    let out = TbForm { shortcut: rule.shortcut, delay: "${rule.delay_frames}", cooldown: "${rule.cooldown_frames}", active: rule.while_active, enabled: rule.enabled,
+        place: tb_place_index(rule.while_in) }
     match rule.event {
         .TransitionIn => out.event = 0, .TransitionOut => out.event = 1, .OverlayIn => out.event = 2, .OverlayOut => out.event = 3,
         .Completed => out.event = 4, .ReplayCompleted => out.event = 10,
@@ -221,6 +246,15 @@ priv fn tb_form(rule: freemix.protocol.TriggerEditRule) -> TbForm {
             out.event = 9
             out.clock = clock.clone()
             out.amount = designer_decimal(remaining_ms, 3)
+        }
+        .CallConnected => out.event = 11, .CallDisconnected => out.event = 12, .SpeakerStarted => out.event = 13, .SpeakerStopped => out.event = 14,
+        .Entered { place } => {
+            out.event = 15
+            out.place = tb_place_index(.Some(place))
+        }
+        .Left { place } => {
+            out.event = 16
+            out.place = tb_place_index(.Some(place))
         }
     }
     out
@@ -255,13 +289,18 @@ priv fn tb_rule(form: TbForm, id: u64) -> Result<freemix.protocol.TriggerEditRul
     let longest = freemix.protocol.MAX_TRIGGER_EDIT_FRAMES.to_i64()
     let .Some(delay_frames) = tb_frames(form.delay, 0, longest) else { return .Err(tb_text("The delay is 0 to 90000 frames.", "El retardo es de 0 a 90000 fotogramas.")) }
     let .Some(cooldown_frames) = tb_frames(form.cooldown, 0, longest) else { return .Err(tb_text("The pause is 0 to 90000 frames.", "La pausa es de 0 a 90000 fotogramas.")) }
+    let place = tb_place_at(form.place)
+    if tb_placed(form.event) && place.is_none() { return .Err(tb_text("Choose the mix or output.", "Elige la mezcla o la salida.")) }
+    if form.event == 1 && place is .Some(.Program) { return .Err(tb_text("An input that leaves Program is no longer in it. Choose another place.", "Una entrada que sale de Programa ya no está en él. Elige otro sitio.")) }
+    let there = place ?? freemix.protocol.TriggerEditPlace.Program
     let event: freemix.protocol.TriggerEditEvent = match form.event {
         0 => .TransitionIn, 1 => .TransitionOut, 2 => .OverlayIn, 3 => .OverlayOut, 4 => .Completed,
         5 => .PlaybackTime { frames }, 6 => .PlaybackRemaining { frames }, 7 => .CountdownCompleted { clock },
-        8 => .CountdownTime { clock, value_ms: ms }, 9 => .CountdownRemaining { clock, remaining_ms: ms }, _ => .ReplayCompleted,
+        8 => .CountdownTime { clock, value_ms: ms }, 9 => .CountdownRemaining { clock, remaining_ms: ms }, 11 => .CallConnected, 12 => .CallDisconnected,
+        13 => .SpeakerStarted, 14 => .SpeakerStopped, 15 => .Entered { place: there }, 16 => .Left { place: there }, _ => .ReplayCompleted,
     }
     let rule = freemix.protocol.TriggerEditRule { rule: id, event, shortcut: form.shortcut, enabled: form.enabled, delay_frames, cooldown_frames,
-        while_active: form.active && tb_stays(form.event) }
+        while_active: form.active && tb_stays(form.event), while_in: if tb_placed(form.event) { .None } else { place } }
     if (try rule.validate()).is_err() { return .Err(tb_text("Check the clock's name and the times.", "Revisa el nombre del reloj y los tiempos.")) }
     .Ok(rule)
 }
@@ -340,6 +379,8 @@ priv fn tb_type(mut s: TbState, data: TbData, form: TbForm) {
     if tb_unit(next.event) != tb_unit(old.event) { next.amount = "" }
     if !tb_clocked(next.event) { next.clock = "" }
     if !tb_stays(next.event) { next.active = false }
+    // Where it happens is no condition.
+    if tb_placed(next.event) != tb_placed(old.event) { next.place = 0 }
     if s.draft is .Some(draft) {
         let saved = if draft.base is .Some(base) { tb_form(base) == next } else { false }
         if saved && tb_clash(s) == .Clear { s.draft = .None } else { s.draft = .Some(TbDraft { form: next, ..draft.clone() }) }

@@ -81,6 +81,8 @@ pub enum WireDesignKind {
     /// Title time, or the named production clock.
     Clock { production: Option<str>, down: bool, start_ms: u64, at_ms: u64, format: WireDesignClockFormat }
     Ticker { field: u64, right: bool, speed: u32, gap: u32, at_ms: u64 }
+    /// A still SVG drawing, scaled into the element's box.
+    Drawing { svg: str }
 }
 
 @derive(Eq, Show, std.Json)
@@ -99,6 +101,7 @@ pub struct WireDesignElement {
     /// A color field that replaces the text color or shape fill.
     pub color_field: Option<u64> = .None
     pub kind: WireDesignKind
+    @std.Json(omit_empty: true) pub masks: Vec<WireDesignMask> = []
 }
 
 /// `value` is the default. Live values belong to the title desk.
@@ -121,6 +124,7 @@ pub struct WireDesignGroup {
     pub elements: Vec<u64>
     pub visible: bool
     pub opacity: u8
+    @std.Json(omit_empty: true) pub mask: Option<WireDesignMask> = .None
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -183,8 +187,10 @@ priv fn WireDesignElement.check(element: WireDesignElement) fails { WireError } 
         },
         .Image { field, .. } | .Ticker { field, .. } => if field == 0 { fail bad_design("elements") },
         .Clock { production: .Some(name), .. } => if !valid_label(name, MAX_DESIGN_NAME_BYTES) { fail bad_design("elements") },
+        .Drawing { svg } => check_design_drawing(svg)?,
         .Clock { .. } | .Shape { .. } => {},
     }
+    check_design_masks(element.masks)?
 }
 
 priv fn WireDesignField.check(field: WireDesignField) fails { WireError } {
@@ -197,6 +203,7 @@ priv fn WireDesignGroup.check(group: WireDesignGroup) fails { WireError } {
         !valid_label(group.name, MAX_DESIGN_NAME_BYTES) { fail bad_design("groups") }
     check_design_count("groups", group.elements.len(), MAX_DESIGN_ELEMENTS)?
     for id in group.elements { if id == 0 { fail bad_design("groups") } }
+    if group.mask is .Some(mask) { check_design_mask(mask)? }
 }
 
 priv fn check_design_fonts(fonts: [WireDesignFont]) fails { WireError } {

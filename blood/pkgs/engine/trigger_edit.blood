@@ -82,6 +82,20 @@ pub fn input_triggers_inverse(rows: Vec<freemix.model.InputTriggerRule>, edit: I
     InputTriggerEdit { input: edit.input, generation: edit.generation, rules: freemix.model.input_triggers_of(rows, edit.input) }
 }
 
+/// The rules of a duplicated input. A project without room for them refuses
+/// the copy: one that silently does less than its source would be found out
+/// on air.
+priv fn append_copied_triggers(mut show: ShowState, rules: Vec<freemix.model.InputTriggerRule>) -> Result<(), freemix.command.Rejection> {
+    if rules.is_empty() { return .Ok(()) }
+    match (try freemix.model.with_input_triggers(show.input_triggers, rules[0].input, rules)) {
+        .Ok(rows) => {
+            show.input_triggers = rows.clone()
+            .Ok(())
+        },
+        .Err(why) => .Err(reject_trigger_shape(why)),
+    }
+}
+
 /// Before a shortcut is removed. Undo cannot reach this: a rule that names a
 /// shortcut is always the younger edit.
 pub fn check_trigger_shortcut(rows: Vec<freemix.model.InputTriggerRule>, shortcut: u64) -> Result<(), freemix.command.Rejection> {
@@ -133,10 +147,18 @@ pub fn input_trigger_reach(show: ShowState, shortcut: u64) -> Option<InputTrigge
 pub fn InputTriggerWatch.replace_rules(mut watch: InputTriggerWatch, rules: Vec<freemix.model.InputTriggerRule>, show: ShowState) {
     let fresh = watch.rules.is_empty()
     let bound: Vec<bool> = []
+    let placed: Vec<bool> = []
     let kept: Vec<u64> = []
     for rule in rules {
         let was: Option<bool> = .None
-        for i in 0..watch.rules.len() { if watch.rules[i] == rule { was = .Some(watch.bound[i]) } }
+        // Where a new rule's input is now is where it starts.
+        let place = trigger_in_place(show, rule)
+        for i in 0..watch.rules.len() {
+            if watch.rules[i] != rule { continue }
+            was = .Some(watch.bound[i])
+            if i < watch.placed.len() { place = watch.placed[i] }
+        }
+        placed.push(place)
         if was.is_some() { kept.push(rule.id) }
         bound.push(was ?? true)
     }
@@ -146,6 +168,7 @@ pub fn InputTriggerWatch.replace_rules(mut watch: InputTriggerWatch, rules: Vec<
     } }
     watch.rules = rules.clone()
     watch.bound = move bound
+    watch.placed = move placed
     if fresh {
         // Nothing to compare with, so this only takes the starting point.
         watch.clips.clear()

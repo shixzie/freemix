@@ -1,0 +1,331 @@
+namespace freemix.data
+
+// Long-lived text streams without any I/O: a bounded line splitter, a rolling
+// table with the newest row first, and an IRC client. What a stranger types
+// ends up on air, so control codes go and every length has a limit.
+
+/// IRCv3 allows 8191 bytes of tags before a 512-byte message.
+pub const MAX_STREAM_LINE_BYTES: u64 = 8_704
+pub const MAX_STREAM_ROWS: u64 = 200
+pub const MAX_CHAT_TEXT_CHARS: u64 = 500
+/// Rows a stream may add in one second; the rest are counted and dropped.
+pub const MAX_STREAM_ROWS_PER_SECOND: u64 = 50
+priv const MAX_IRC_REPLIES_PER_SECOND: u64 = 5
+
+/// Splits bytes into lines. A line that is too long is dropped whole.
+pub struct StreamLines {
+    priv buffer: Vec<u8> = []
+    priv skipping: bool = false
+    pub dropped: u64 = 0
+}
+
+pub fn StreamLines.push(mut l: StreamLines, bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in bytes {
+        if b == '\n' {
+            if l.skipping { l.skipping = false } else {
+                if !l.buffer.is_empty() && l.buffer[l.buffer.len() - 1] == '\r' { l.buffer.truncate(l.buffer.len() - 1) }
+                match (try std.text.from_utf8_slice(l.buffer.view_of())) {
+                    .Ok(line) => { if !line.is_empty() { out.push(line.clone()) } }
+                    .Err(_) => { l.dropped += 1 }
+                }
+            }
+            l.buffer = []
+        } else if !l.skipping {
+            if l.buffer.len() >= MAX_STREAM_LINE_BYTES {
+                l.skipping = true
+                l.dropped += 1
+                l.buffer = []
+            } else { l.buffer.push(b) }
+        }
+    }
+    out
+}
+
+priv struct StreamRow { id: str, who: str, value: DataValue }
+
+/// The newest rows, newest first, so row 0 is always the latest.
+pub struct StreamRows {
+    priv keep: u64
+    priv rows: Vec<StreamRow> = []
+    priv second: u64 = 0
+    priv added: u64 = 0
+    pub dropped: u64 = 0
+    /// Rises with every change.
+    pub version: u64 = 0
+}
+
+pub fn StreamRows.new(keep: u64) -> StreamRows {
+    StreamRows { keep: if keep == 0 { 1 } else if keep > MAX_STREAM_ROWS { MAX_STREAM_ROWS } else { keep } }
+}
+
+priv fn stream_add(mut r: StreamRows, row: StreamRow, now_ms: u64) {
+    if now_ms / 1_000 != r.second {
+        r.second = now_ms / 1_000
+        r.added = 0
+    }
+    if r.added >= MAX_STREAM_ROWS_PER_SECOND {
+        r.dropped += 1
+        return
+    }
+    r.added += 1
+    let next: Vec<StreamRow> = [row.clone()]
+    for old in r.rows { if next.len() < r.keep { next.push(old.clone()) } }
+    r.rows = next
+    r.version += 1
+}
+
+/// Takes back rows, as a moderator of the channel did.
+priv fn stream_forget(mut r: StreamRows, id: str, who: str) {
+    let next: Vec<StreamRow> = []
+    for row in r.rows {
+        let gone = (id != "" && row.id == id) || (who != "" && row.who == who) || (id == "" && who == "")
+        if !gone { next.push(row.clone()) }
+    }
+    if next.len() != r.rows.len() {
+        r.rows = next
+        r.version += 1
+    }
+}
+
+pub fn StreamRows.table(r: StreamRows) -> DataTable {
+    let values: Vec<DataValue> = []
+    for row in r.rows { values.push(row.value.clone()) }
+    table_from_objects(values) catch { _ => return DataTable.empty() }
+}
+
+/// One plain line becomes a row with a `text` column.
+pub fn StreamRows.add_line(mut r: StreamRows, line: str, now_ms: u64) {
+    let cells: Map<str, DataValue> = Map.new()
+    cells.insert("text", .String(chat_clean(line)))
+    stream_add(mut r, StreamRow { id: "", who: "", value: .Object(cells) }, now_ms)
+}
+
+/// One JSON object becomes a row. Anything else is dropped.
+pub fn StreamRows.add_json(mut r: StreamRows, line: str, now_ms: u64) {
+    let limits = ParseLimits.default()
+    limits.max_input_bytes = MAX_STREAM_LINE_BYTES
+    limits.max_columns = 64
+    limits.max_depth = 8
+    match (try parse_json(std.bytes.of_str(line).view_of(), limits)) {
+        .Ok(.Object(cells)) => {
+            if cells.len() == 0 || cells.len() > 64 { r.dropped += 1 }
+            else { stream_add(mut r, StreamRow { id: "", who: "", value: .Object(cells.clone()) }, now_ms) }
+        }
+        _ => { r.dropped += 1 }
+    }
+}
+
+/// Text without control characters, mIRC formatting or direction overrides,
+/// cut to [[MAX_CHAT_TEXT_CHARS]].
+pub fn chat_clean(text: str) -> str {
+    let all: Vec<u32> = []
+    for c: u32 in text.chars() { if all.len() < MAX_STREAM_LINE_BYTES { all.push(c) } }
+    let out: str = ""
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < all.len() && count < MAX_CHAT_TEXT_CHARS {
+        let c = all[i]
+        i += 1
+        if c == 3 {
+            // A colour: one or two digits, then perhaps a comma and as many again.
+            let from = i
+            while i < all.len() && i < from + 2 && chat_digit(all[i]) { i += 1 }
+            if i > from && i + 1 < all.len() && all[i] == 44 && chat_digit(all[i + 1]) {
+                i += 2
+                if i < all.len() && chat_digit(all[i]) { i += 1 }
+            }
+            continue
+        }
+        if c == 4 {
+            let from = i
+            while i < all.len() && i < from + 6 && (chat_digit(all[i]) || (all[i] | 32) >= 97 && (all[i] | 32) <= 102) { i += 1 }
+            continue
+        }
+        if c < 32 || (c >= 127 && c < 160) { continue }
+        if (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) || c == 0x200e || c == 0x200f { continue }
+        out.push(std.text.from_scalar(c))
+        count += 1
+    }
+    out
+}
+
+priv fn chat_digit(c: u32) -> bool { c >= 48 && c <= 57 }
+
+// ---------------------------------------------------------------- IRC
+
+/// One parsed IRC line.
+@derive(Eq, Show)
+pub struct IrcLine {
+    pub tags: Vec<(str, str)>
+    pub nick: str
+    pub command: str
+    pub params: Vec<str>
+}
+
+priv fn irc_unescape(text: str) -> str {
+    let out: str = ""
+    let slash = false
+    for c: u32 in text.chars() {
+        if slash {
+            slash = false
+            match c {
+                58 => out.push(";")
+                115 => out.push(" ")
+                114 | 110 => {}
+                _ => out.push(std.text.from_scalar(c))
+            }
+        } else if c == 92 { slash = true }
+        else { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+priv fn irc_word(text: str, mut at: u64) -> str {
+    while at < text.len() && text.byte(at) == ' ' { at += 1 }
+    let from = at
+    while at < text.len() && text.byte(at) != ' ' { at += 1 }
+    text[from..at].clone()
+}
+
+/// `None` when it is not an IRC message.
+pub fn irc_line(text: str) -> Option<IrcLine> {
+    let at: u64 = 0
+    let tags: Vec<(str, str)> = []
+    let nick: str = ""
+    if text.starts_with("@") {
+        let word = irc_word(text, mut at)
+        let body = word[1..word.len()].clone()
+        for part in body.split(";") {
+            if part.is_empty() || tags.len() >= 64 { continue }
+            let cut = part.find("=") ?? part.len()
+            let value = if cut < part.len() { irc_unescape(part[cut + 1..part.len()]) } else { "" }
+            tags.push((part[0..cut].clone(), value))
+        }
+    }
+    let command = irc_word(text, mut at)
+    if command.starts_with(":") {
+        let end = command.find("!") ?? command.len()
+        nick = command[1..end].clone()
+        command = irc_word(text, mut at)
+    }
+    if command.is_empty() || command.len() > 16 { return .None }
+    for i in 0..command.len() {
+        let b = command.byte(i)
+        if !(b >= 'A' && b <= 'Z') && !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') { return .None }
+    }
+    let params: Vec<str> = []
+    loop {
+        while at < text.len() && text.byte(at) == ' ' { at += 1 }
+        if at >= text.len() { break }
+        if text.byte(at) == ':' || params.len() == 14 {
+            let from = if text.byte(at) == ':' { at + 1 } else { at }
+            params.push(text[from..text.len()].clone())
+            break
+        }
+        params.push(irc_word(text, mut at))
+    }
+    .Some(IrcLine { tags, nick, command: std.text.ascii_upper_str(command), params })
+}
+
+priv fn irc_tag(line: IrcLine, name: str) -> str {
+    for (key, value) in line.tags { if key == name { return value.clone() } }
+    ""
+}
+
+/// One IRC login that joins its channels and keeps their messages.
+pub struct IrcClient {
+    priv nick: str
+    priv channels: Vec<str>
+    priv tx: Vec<str> = []
+    priv second: u64 = 0
+    priv replies: u64 = 0
+    priv tries: u64 = 0
+    pub rows: StreamRows
+    pub joined: bool = false
+}
+
+/// A nick or channel name that cannot smuggle in a second command.
+pub fn irc_name_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= 32 || b == 127 || b == ',' || b == ':' { return false }
+    }
+    true
+}
+
+pub fn IrcClient.new(nick: str, channels: Vec<str>, password: Option<str>, keep: u64) -> IrcClient {
+    let c = IrcClient { nick: nick.clone(), channels: channels.clone(), rows: StreamRows.new(keep) }
+    // Servers without IRCv3 answer with an error, which is ignored.
+    c.tx.push("CAP REQ :message-tags")
+    c.tx.push("CAP REQ :twitch.tv/tags twitch.tv/commands")
+    c.tx.push("CAP END")
+    if password is .Some(secret) { c.tx.push("PASS ${secret}") }
+    c.tx.push("NICK ${nick}")
+    c.tx.push("USER ${nick} 0 * :FreeMix")
+    c
+}
+
+/// Lines to send, each still without its line end.
+pub fn IrcClient.take(mut c: IrcClient) -> Vec<str> { std.mem.replace<Vec<str>>(mut c.tx, []) }
+
+/// Handles one line. A fault ends the connection.
+pub fn IrcClient.line(mut c: IrcClient, text: str, now_ms: u64) fails { ProviderFault } {
+    let .Some(line) = irc_line(text) else { return }
+    let last = if line.params.is_empty() { "" } else { line.params[line.params.len() - 1].clone() }
+    match line.command {
+        "PING" => {
+            if now_ms / 1_000 != c.second {
+                c.second = now_ms / 1_000
+                c.replies = 0
+            }
+            c.replies += 1
+            if c.replies > MAX_IRC_REPLIES_PER_SECOND { fail ProviderFault.Unreachable }
+            c.tx.push("PONG :${last}")
+        }
+        "001" => { for channel in c.channels { c.tx.push("JOIN ${channel}") } }
+        "JOIN" => { if line.nick == c.nick || c.tries > 0 { c.joined = true } }
+        // The name is taken: add an underscore, a few times.
+        "433" => {
+            c.tries += 1
+            if c.tries > 3 { fail ProviderFault.LoginRefused }
+            c.nick.push("_")
+            c.tx.push("NICK ${c.nick}")
+        }
+        "464" | "465" => fail ProviderFault.LoginRefused
+        "NOTICE" => { if last == "Login authentication failed" || last == "Improperly formatted auth" { fail ProviderFault.LoginRefused } }
+        "ERROR" | "RECONNECT" => fail ProviderFault.Unreachable
+        "PRIVMSG" => irc_message(mut c, line, now_ms)
+        "CLEARMSG" => {
+            let id = irc_tag(line, "target-msg-id")
+            if id != "" { stream_forget(mut c.rows, id, "") }
+        }
+        "CLEARCHAT" => { if line.params.len() > 1 { stream_forget(mut c.rows, "", std.text.ascii_lower_str(last)) } else { stream_forget(mut c.rows, "", "") } }
+        _ => {}
+    }
+}
+
+priv fn irc_message(mut c: IrcClient, line: IrcLine, now_ms: u64) {
+    if line.params.len() < 2 || line.nick.is_empty() { return }
+    let channel = line.params[0].clone()
+    // Private messages are nobody's business on air.
+    if !(c.channels.any { own => std.text.ascii_lower_str(own) == std.text.ascii_lower_str(channel) }) { return }
+    let text = line.params[1].clone()
+    if text.starts_with("\x01") {
+        if !text.starts_with("\x01ACTION ") { return }
+        text = text[8..text.len()].clone()
+    }
+    let clean = std.text.trim(chat_clean(text)).clone()
+    if clean.is_empty() { return }
+    let shown = chat_clean(irc_tag(line, "display-name"))
+    let nick = chat_clean(line.nick)
+    let id = irc_tag(line, "id")
+    if id == "" { id = irc_tag(line, "msgid") }
+    let cells: Map<str, DataValue> = Map.new()
+    cells.insert("channel", .String(channel))
+    cells.insert("nick", .String(nick.clone()))
+    cells.insert("name", .String(if shown == "" { nick } else { shown }))
+    cells.insert("text", .String(clean))
+    stream_add(mut c.rows, StreamRow { id, who: std.text.ascii_lower_str(line.nick), value: .Object(cells) }, now_ms)
+}

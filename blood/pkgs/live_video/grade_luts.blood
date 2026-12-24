@@ -1,0 +1,123 @@
+namespace freemix.live_video
+
+// Grades with wheels, curves or a LUT (SW-019) in live pictures. The tables of
+// a LUT are held once a show. Those of a grade are held once for every target
+// that has the same grade, and are made again only when the grade changes.
+
+/// A 65-point cube is 4.2 MiB.
+pub const MAX_LUT_TABLE_BYTES: u64 = 134_217_728
+priv const MAX_DEEP_GRADES: u64 = 16
+
+priv struct LutRow {
+    file: str
+    /// Empty if the file cannot be used.
+    table: freemix.color.LutTable
+}
+
+priv struct DeepRow {
+    grade: freemix.color.Grade
+    made: freemix.color.DeepGrade
+    used: u64
+}
+
+/// Stays with the live compositor when rasters are exchanged.
+pub struct GradeLuts {
+    priv luts: Vec<LutRow> = []
+    priv grades: Vec<DeepRow> = []
+    priv empty: freemix.color.LutTable = freemix.color.LutTable.empty()
+    priv clock: u64 = 0
+    /// The LUTs that `follow` saw, and whether each has its row.
+    priv followed: Vec<freemix.model.ProjectLut> = []
+    priv settled: bool = false
+    /// How often the tables of a grade were made.
+    pub compiles: u64 = 0
+    /// Goes up with every change to the tables held.
+    pub generation: u64 = 0
+}
+
+/// Lets go of tables whose LUT has left the show, and returns the next file to
+/// load. A file that failed is not asked for again until it has left the show.
+pub fn GradeLuts.follow(mut g: GradeLuts, grading: freemix.model.ProjectGrading) -> Option<str> {
+    if g.settled && g.followed == grading.luts { return .None }
+    let before = g.luts.len()
+    g.luts.retain { row => grading.luts.any({ lut => lut.file() == row.file }) }
+    if g.luts.len() != before { g.generation += 1 }
+    g.followed = grading.luts.clone()
+    for lut in grading.luts {
+        let file = lut.file()
+        if !(g.luts.any { row => row.file == file }) {
+            g.settled = false
+            return .Some(file)
+        }
+    }
+    g.settled = true
+    .None
+}
+
+/// False when there is no room; the LUT then counts as one that failed.
+pub fn GradeLuts.install(mut g: GradeLuts, file: str, move table: freemix.color.LutTable) -> bool {
+    let bytes = table.bytes()
+    for row in g.luts { if row.file != file { bytes += row.table.bytes() } }
+    let fits = bytes <= MAX_LUT_TABLE_BYTES
+    g.luts.retain { row => row.file != file }
+    if fits { g.luts.push(LutRow { file: file.clone(), table: move table }) }
+    else { g.luts.push(LutRow { file: file.clone(), table: freemix.color.LutTable.empty() }) }
+    g.generation += 1
+    fits
+}
+
+/// Where the table of the grade's LUT is, if it is loaded.
+priv fn GradeLuts.place(g: GradeLuts, grading: freemix.model.ProjectGrading, grade: freemix.color.Grade) -> Option<u64> {
+    let .Some(depth) = grade.depth else { return .None }
+    let .Some(chosen) = depth.lut else { return .None }
+    for lut in grading.luts {
+        if lut.id != chosen.lut { continue }
+        let file = lut.file()
+        for i in 0..g.luts.len() { if g.luts[i].file == file && !g.luts[i].table.is_empty() { return .Some(i) } }
+    }
+    .None
+}
+
+/// Where the tables of `grade` are, which are made if they have to be.
+priv fn GradeLuts.compiled(mut g: GradeLuts, grade: freemix.color.Grade) -> u64 fails { VideoError } {
+    g.clock += 1
+    let oldest: u64 = 0
+    for i in 0..g.grades.len() {
+        if g.grades[i].grade == grade {
+            g.grades[i].used = g.clock
+            return i
+        }
+        if g.grades[i].used < g.grades[oldest].used { oldest = i }
+    }
+    let made = freemix.color.DeepGrade.new(grade) catch { e => fail VideoError.Render(freemix.render.RenderError.Grade(e)) }
+    g.compiles += 1
+    let row = DeepRow { grade: grade.clone(), made: move made, used: g.clock }
+    if g.grades.len() < MAX_DEEP_GRADES {
+        g.grades.push(move row)
+        return g.grades.len() - 1
+    }
+    g.grades[oldest] = move row
+    oldest
+}
+
+/// Straight RGBA8. A LUT that is not loaded leaves its step out, so a missing
+/// file costs a show its look and not its picture.
+fn GradeLuts.grade_rgba8(mut g: GradeLuts, grading: freemix.model.ProjectGrading, grade: freemix.color.Grade, mut pixels: [u8])
+    fails { VideoError } {
+    let at = g.compiled(grade)?
+    if g.place(grading, grade) is .Some(n) { g.grades[at].made.apply_rgba8(g.luts[n].table, mut pixels) }
+    else { g.grades[at].made.apply_rgba8(g.empty, mut pixels) }
+}
+
+fn GradeLuts.grade_working(mut g: GradeLuts, grading: freemix.model.ProjectGrading, grade: freemix.color.Grade,
+    signal: freemix.color.FloatSignal, mut row: [f32]) fails { VideoError } {
+    let at = g.compiled(grade)?
+    if g.place(grading, grade) is .Some(n) { g.grades[at].made.apply_working_row(g.luts[n].table, signal, mut row) }
+    else { g.grades[at].made.apply_working_row(g.empty, signal, mut row) }
+}
+
+/// A copy of the table for work without the show's lock.
+fn GradeLuts.lend(g: GradeLuts, grading: freemix.model.ProjectGrading, grade: freemix.color.Grade) -> Option<freemix.color.LutTable> {
+    let .Some(n) = g.place(grading, grade) else { return .None }
+    .Some(g.luts[n].table.clone())
+}

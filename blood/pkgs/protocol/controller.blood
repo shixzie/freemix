@@ -1,0 +1,27 @@
+namespace freemix.protocol
+
+/// Whether the program that started or took over the daemon still controls it.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ControllerPresence {
+    /// Nobody has taken control since the daemon started.
+    Waiting
+    Present
+    /// It ended without stopping the show, which runs on.
+    Lost
+}
+
+pub fn ControllerPresence.token(p: ControllerPresence) -> str {
+    match p { .Waiting => "waiting", .Present => "present", .Lost => "lost" }
+}
+
+/// Holds nothing that identifies or authorizes the controller.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ControllerStatus {
+    pub presence: ControllerPresence
+    /// Start of this presence, in Unix milliseconds of the daemon's clock.
+    pub since_utc_ms: i64
+    /// The daemon stops cleanly after so long without a controller. None: never.
+    @std.Json(omit_empty: true) pub stop_after_seconds: Option<u64> = .None
+}
+
+pub fn ControllerStatus.is_valid(s: ControllerStatus) -> bool { s.since_utc_ms >= 0 && (s.stop_after_seconds ?? 1) >= 1 && (s.stop_after_seconds ?? 1) <= 604_800 }

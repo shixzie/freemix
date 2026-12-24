@@ -26,15 +26,15 @@ priv fn draw_token(letter: str, person: u64, role: freemix.protocol.Role) -> fre
 }
 
 /// A thick line across the picture at row 14 of 48.
-priv fn draw_line(seat: u64, mark: u64, tool: str, color: u32) -> TelestratorAsk {
-    TelestratorAsk { op: "ink", seat, mark, tool: tool.clone(), color, width: if tool == "eraser" { 200 } else { 60 }, points: [6_000, 20_000, 59_000, 20_000], done: true }
+priv fn draw_line(seat: u64, mark: u64, tool: str, color: u32) -> freemix.telestrator_web.InkAsk {
+    freemix.telestrator_web.InkAsk { op: "ink", seat, mark, tool: tool.clone(), color, width: if tool == "eraser" { 200 } else { 60 }, points: [6_000, 20_000, 59_000, 20_000], done: true }
 }
 
 priv fn draw_open(path: str, device: str) -> http.TestReq {
     http.TestReq.get(path).header("Host", DRAW_HOST).header("Cookie", "__Host-freemix-device=${device}")
 }
 
-priv fn draw_post(ask: TelestratorAsk, device: str, key: str, origin: str) -> http.TestReq {
+priv fn draw_post(ask: freemix.telestrator_web.InkAsk, device: str, key: str, origin: str) -> http.TestReq {
     http.TestReq.post("/draw/ink").header("Host", DRAW_HOST).header("Origin", origin).header("Sec-Fetch-Site", "same-origin")
         .header("Content-Type", "application/json").header("Cookie", "__Host-freemix-device=${device}")
         .header("X-FreeMix-Draw", key).body_text(std.json.encode(ask))
@@ -93,7 +93,7 @@ test "telestrator live: two devices draw over HTTP, each with an eraser of its o
     let viewer = draw_device("v")
     let tokens = [draw_token("a", 1, .Graphics), draw_token("b", 2, .Graphics), draw_token("v", 3, .Viewer)].to_vec()
     let origin = "https://${DRAW_HOST}"
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, SocialInnerApp, freemix.api.TokenAuthenticator.Memory(tokens),
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, SocialInnerApp, freemix.ingress.Authority.Unavailable, freemix.api.TokenAuthenticator.Memory(tokens),
         TelestratorDesk.Live(telestrator_seed(draw_launch(), p, 1_000)) } {
         provide { TelestratorRoutes(true) } { provide { http.Exchange.FromApp } {
             let frames: Vec<freemix.render.SourceFrame> = []
@@ -115,19 +115,19 @@ test "telestrator live: two devices draw over HTTP, each with an eraser of its o
             assert keys[0] != keys[1]
 
             // A cookie alone, a foreign page and another device's key do nothing.
-            let join = TelestratorAsk { op: "join" }
+            let join = freemix.telestrator_web.InkAsk { op: "join" }
             assert server.call(draw_post(join, ana, "", origin)).status == 403
             assert server.call(draw_post(join, ana, keys[1], origin)).status == 403
             assert server.call(draw_post(join, ana, keys[0], "https://evil.example")).status == 403
             assert server.call(draw_post(join, viewer, keys[0], origin)).status == 403
             assert server.call(draw_open("/draw/state", ana)).status == 403
-            assert TelestratorDesk.view(draw_caller(1, .Graphics), 0, 0, social_ms())?.seats == 0
+            assert TelestratorDesk.view(draw_caller(1, .Graphics), 0, .Some(0), social_ms())?.seats == 0
 
             let seats: Vec<u64> = []
             for i in 0..2 {
                 let answer = server.call(draw_post(join, if i == 0 { ana } else { bo }, keys[i], origin))
                 assert answer.status == 200
-                seats.push(std.json.decode<TelestratorReply>(answer.body_text()?)?.seat)
+                seats.push(std.json.decode<freemix.telestrator_web.InkReply>(answer.body_text()?)?.seat)
             }
             assert seats[0] != seats[1]
             // A seat number is no permission.
@@ -148,14 +148,14 @@ test "telestrator live: two devices draw over HTTP, each with an eraser of its o
             assert state.status == 200 && text.contains("\"tool\":\"line\"") && text.contains("\"seated\":true") && text.contains("\"control\":false")
             // Graphics draws, but does not take marks off the air.
             for op in ["hide", "clear_all"] {
-                assert server.call(draw_post(TelestratorAsk { op: op.clone() }, ana, keys[0], origin)).status == 403
+                assert server.call(draw_post(freemix.telestrator_web.InkAsk { op: op.clone() }, ana, keys[0], origin)).status == 403
             }
             let wide = draw_line(seats[0], 2, "line", 0)
             wide.points = [70_000, 0, 1, 1]
             assert server.call(draw_post(wide, ana, keys[0], origin)).status == 400
             let large = draw_line(seats[0], 2, "pen", 0)
-            for _ in 0..TELESTRATOR_BODY_BYTES / 2 { large.points.push(1) }
-            assert std.json.encode(large).len() > TELESTRATOR_BODY_BYTES
+            for _ in 0..freemix.telestrator_web.INK_BODY_BYTES / 2 { large.points.push(1) }
+            assert std.json.encode(large).len() > freemix.telestrator_web.INK_BODY_BYTES
             let oversized = server.call(draw_post(large, ana, keys[0], origin).expect_continue())
             assert oversized.status == 413 && oversized.closed && !oversized.saw_continue
             assert server.call(http.TestReq.get("/other")).status == 404
@@ -169,7 +169,7 @@ test "telestrator live: the bearer API takes no browser request, and nothing is 
     let tokens = [draw_token("a", 1, .Graphics), draw_token("v", 3, .Viewer)].to_vec()
     for enabled in [true, false] {
         let launch = if enabled { draw_launch() } else { TelestratorLaunch {} }
-        provide { std.sys.Clock.Test, std.sys.Random.Fixed, SocialInnerApp, freemix.api.TokenAuthenticator.Memory(tokens),
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, SocialInnerApp, freemix.ingress.Authority.Unavailable, freemix.api.TokenAuthenticator.Memory(tokens),
             TelestratorDesk.Live(telestrator_seed(launch, p, 1_000)) } {
             provide { TelestratorRoutes(true) } { provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
@@ -200,7 +200,7 @@ test "telestrator live: a pause ends seats, and a replaced or reused input never
     provide { TelestratorDesk.Live(telestrator_seed(draw_launch(), p, 1_000)) } {
         let frames: Vec<freemix.render.SourceFrame> = []
         let feed = prepare_telestrator(draw_launch(), show, p, mut frames)?
-        let seat = TelestratorDesk.act(who, TelestratorAsk { op: "join" }, 0)?.seat
+        let seat = TelestratorDesk.act(who, freemix.telestrator_web.InkAsk { op: "join" }, 0)?.reply.seat
         let _ = TelestratorDesk.act(who, draw_line(seat, 1, "line", 0xff0000), 0)?
         telestrator_tick(mut feed, show, format, 10, mut frames)
         assert draw_pixel(frames, 32, 14) == DRAW_RED
@@ -209,7 +209,7 @@ test "telestrator live: a pause ends seats, and a replaced or reused input never
         telestrator_tick(mut feed, show, format, 20, mut frames)
         assert draw_pixel(frames, 32, 14) == DRAW_RED
         assert (try TelestratorDesk.act(who, draw_line(seat, 2, "line", 0), 20)) is .Err(.Paused)
-        assert (try TelestratorDesk.act(who, TelestratorAsk { op: "join", seat }, 20)) is .Err(.Paused)
+        assert (try TelestratorDesk.act(who, freemix.telestrator_web.InkAsk { op: "join", seat }, 20)) is .Err(.Paused)
         let rows: Vec<FeedStatus> = []
         telestrator_status(feed, mut rows)
         assert rows.len() == 1 && rows[0].state == "paused" && rows[0].input == DRAW_INPUT
@@ -217,7 +217,7 @@ test "telestrator live: a pause ends seats, and a replaced or reused input never
         show.inputs[3].lifecycle.paused = false
         telestrator_tick(mut feed, show, format, 30, mut frames)
         assert (try TelestratorDesk.act(who, draw_line(seat, 2, "line", 0), 30)) is .Err(.SeatOver)
-        let again = TelestratorDesk.act(who, TelestratorAsk { op: "join", seat }, 40)?.seat
+        let again = TelestratorDesk.act(who, freemix.telestrator_web.InkAsk { op: "join", seat }, 40)?.reply.seat
         assert again != seat && draw_pixel(frames, 32, 14) == DRAW_RED
 
         // Same number, another input.
@@ -225,10 +225,10 @@ test "telestrator live: a pause ends seats, and a replaced or reused input never
         retire_telestrator(mut feed, show, mut frames)
         assert feed.owner.is_none() && frames.is_empty()
         assert (try TelestratorDesk.act(who, draw_line(again, 3, "line", 0), 50)) is .Err(.Closed)
-        assert TelestratorDesk.view(who, again, 0, 50)?.state == "closed"
+        assert TelestratorDesk.view(who, again, .Some(0), 50)?.state == "closed"
         show.inputs[3].generation -= 1
         telestrator_tick(mut feed, show, format, 60, mut frames)
-        assert frames.is_empty() && (try TelestratorDesk.act(who, TelestratorAsk { op: "join" }, 60)) is .Err(.Closed)
+        assert frames.is_empty() && (try TelestratorDesk.act(who, freemix.telestrator_web.InkAsk { op: "join" }, 60)) is .Err(.Closed)
     }
 }
 
@@ -243,19 +243,19 @@ test "telestrator live: operators show, hide and clear, and other roles do nothi
         let feed = prepare_telestrator(draw_launch(), show, p, mut frames)?
         for role in [freemix.protocol.Role.Viewer, .Audio, .Replay] {
             for op in ["join", "clear_all", "hide"] {
-                assert (try TelestratorDesk.act(draw_caller(5, role), TelestratorAsk { op: op.clone() }, 0)) is .Err(.Denied)
+                assert (try TelestratorDesk.act(draw_caller(5, role), freemix.telestrator_web.InkAsk { op: op.clone() }, 0)) is .Err(.Denied)
             }
-            assert (try TelestratorDesk.view(draw_caller(5, role), 0, 0, 0)) is .Err(.Denied)
+            assert (try TelestratorDesk.view(draw_caller(5, role), 0, .Some(0), 0)) is .Err(.Denied)
         }
-        let seat = TelestratorDesk.act(artist, TelestratorAsk { op: "join" }, 0)?.seat
+        let seat = TelestratorDesk.act(artist, freemix.telestrator_web.InkAsk { op: "join" }, 0)?.reply.seat
         let _ = TelestratorDesk.act(artist, draw_line(seat, 1, "line", 0xff0000), 0)?
-        let _ = TelestratorDesk.act(operator, TelestratorAsk { op: "hide" }, 0)?
+        let _ = TelestratorDesk.act(operator, freemix.telestrator_web.InkAsk { op: "hide" }, 0)?
         telestrator_tick(mut feed, show, format, 10, mut frames)
         assert draw_pixel(frames, 32, 14) == DRAW_CLEAR
-        let _ = TelestratorDesk.act(operator, TelestratorAsk { op: "show" }, 20)?
+        let _ = TelestratorDesk.act(operator, freemix.telestrator_web.InkAsk { op: "show" }, 20)?
         telestrator_tick(mut feed, show, format, 30, mut frames)
         assert draw_pixel(frames, 32, 14) == DRAW_RED
-        let _ = TelestratorDesk.act(operator, TelestratorAsk { op: "clear_all" }, 40)?
+        let _ = TelestratorDesk.act(operator, freemix.telestrator_web.InkAsk { op: "clear_all" }, 40)?
         telestrator_tick(mut feed, show, format, 50, mut frames)
         assert draw_pixel(frames, 32, 14) == DRAW_CLEAR
         // A late copy of the cleared mark stays gone, and the seat goes on.
@@ -276,7 +276,7 @@ test "telestrator live: a freeze holds the picture and the input's delay postpon
     provide { TelestratorDesk.Live(telestrator_seed(draw_launch(), p, 1_000)) } {
         let frames: Vec<freemix.render.SourceFrame> = []
         let feed = prepare_telestrator(draw_launch(), show, p, mut frames)?
-        let seat = TelestratorDesk.act(who, TelestratorAsk { op: "join" }, 0)?.seat
+        let seat = TelestratorDesk.act(who, freemix.telestrator_web.InkAsk { op: "join" }, 0)?.reply.seat
         show.inputs[3].frozen = true
         let _ = TelestratorDesk.act(who, draw_line(seat, 1, "line", 0xff0000), 0)?
         telestrator_tick(mut feed, show, format, 10, mut frames)
@@ -313,7 +313,7 @@ test "telestrator live: over Program only the marks cover the picture" {
         // Nothing drawn yet: the input is there, but cannot be seen.
         let empty = freemix.live_video.render_local(mut cache, show, p, frames.view_of(), .Program, 64, 48)?
         assert empty.data == under.data
-        let seat = TelestratorDesk.act(who, TelestratorAsk { op: "join" }, 0)?.seat
+        let seat = TelestratorDesk.act(who, freemix.telestrator_web.InkAsk { op: "join" }, 0)?.reply.seat
         let _ = TelestratorDesk.act(who, draw_line(seat, 1, "line", 0xff0000), 0)?
         telestrator_tick(mut feed, show, p.settings.video, 10, mut frames)
         show.current_frame += 1

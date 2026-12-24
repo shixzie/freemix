@@ -1,0 +1,13 @@
+/// `freemix-rtc-probe`: connects one real browser to the WebRTC packages, for evidence only.
+Package {
+    name: "freemix-rtc-probe"
+    src: "."
+    entry: "freemix_rtc_probe.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.network" }
+        Dep { name: "freemix.guest" }
+        Dep { name: "freemix.guest_media", allow_ffi: true }
+        Dep { name: "freemix.process", allow_ffi: true }
+    ]
+}

@@ -9,6 +9,8 @@ priv fn replay_submit(
     freemix.live_replay.ReplayDesk, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate,
 } {
     media.with { mut live =>
+        // The worker finds a recording's frames through the manifest, so it should be current.
+        if cmd.payload is .Replay { operation: .CaptureRecorded { .. } } { live.session.dirty = true }
         let .Some(session) = live.replay.take() else { return freemix.server.ReplaySubmission.Unavailable }
         let result = session.execute(mut core, caller, cmd, now_ms)
         live.replay = .Some(move session)

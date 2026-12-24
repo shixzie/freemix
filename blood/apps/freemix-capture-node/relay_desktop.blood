@@ -1,0 +1,155 @@
+namespace freemix_capture_node
+
+// Screens and windows of a Linux desktop. The capture itself is the daemon's
+// own layer, `ScreenFeeds`, so whatever backend it has serves here too: X11
+// now, PipeWire once that layer opens it. macOS uses the screen helper.
+
+priv const DESKTOP_RATE: u64 = 48_000
+/// Sound is read in blocks of ten milliseconds.
+priv const DESKTOP_BLOCK: u64 = 480
+
+@derive(Copy, Eq, Show)
+priv struct DesktopWish { window: bool, id: u64, width: u64, height: u64, fps: u64, sound: bool }
+
+/// What a capture has made since it was last read. The picture is BGRA.
+priv struct DesktopTake {
+    picture: Option<Vec<u8>> = .None
+    sound: Option<Vec<f32>> = .None
+    /// The window closed or the capture failed for good.
+    over: bool = false
+}
+
+priv service Desktop {
+    fn on() -> bool
+    /// Screens are numbered from 1 and windows have their X11 number. It runs
+    /// a few short queries and waits for them.
+    fn list() -> Option<Vec<freemix.capture_node.RelayScreenRow>>
+    fn open(wish: DesktopWish) -> Option<u64>
+    fn poll()
+    fn read(feed: u64, sound: bool) -> DesktopTake
+    fn close(feed: u64)
+}
+
+/// Where the screen helper does this, or nothing can.
+priv layer DesktopNone: Desktop {
+    fn on() -> bool { false }
+    fn list() -> Option<Vec<freemix.capture_node.RelayScreenRow>> { .None }
+    fn open(_wish: DesktopWish) -> Option<u64> { .None }
+    fn poll() {}
+    fn read(_feed: u64, _sound: bool) -> DesktopTake { DesktopTake { over: true } }
+    fn close(_feed: u64) {}
+}
+
+/// Tabs and line ends would break the lists that show it.
+priv fn desktop_text(text: str, instead: str) -> str {
+    for i in 0..text.len() { if text.byte(i) < 32 || text.byte(i) == 127 { return instead.clone() } }
+    if text.is_empty() || text.len() > 256 { instead.clone() } else { text.clone() }
+}
+
+priv fn desktop_target(window: bool, id: u64) -> Option<freemix.devices.ScreenTarget>
+    needs { freemix.devices.Displays, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if window {
+        let rows = freemix.devices.screen_windows() catch { _ => return .None }
+        for w in rows { if w.id == id { return .Some(.Window(w.clone())) } }
+        return .None
+    }
+    let rows = freemix.devices.discover(.Screen) catch { _ => return .None }
+    if id == 0 || id > rows.len() { return .None }
+    let device = freemix.devices.probe(.Screen, rows[id - 1].key) catch { _ => return .None }
+    .Some(.Display(device))
+}
+
+priv layer DesktopLinux: Desktop
+    needs { freemix.live_source.ScreenFeeds, freemix.devices.Displays, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    fn on() -> bool { true }
+
+    fn list() -> Option<Vec<freemix.capture_node.RelayScreenRow>> {
+        let out: Vec<freemix.capture_node.RelayScreenRow> = []
+        let screens = freemix.devices.discover(.Screen) catch { _ => return .None }
+        for i in 0..screens.len() {
+            out.push(freemix.capture_node.RelayScreenRow {
+                window: false, id: i + 1, pid: 0, width: screens[i].width, height: screens[i].height,
+                name: desktop_text(screens[i].label, "Screen"), title: "",
+            })
+        }
+        // Without a list of windows the screens still work.
+        for w in freemix.devices.screen_windows() catch { _ => [] } {
+            if !w.visible { continue }
+            out.push(freemix.capture_node.RelayScreenRow {
+                window: true, id: w.id, pid: w.pid, width: w.width, height: w.height,
+                name: desktop_text(w.app, "Window"), title: desktop_text(w.title, ""),
+            })
+        }
+        .Some(out)
+    }
+
+    fn open(wish: DesktopWish) -> Option<u64> {
+        let .Some(target) = desktop_target(wish.window, wish.id) else { return .None }
+        let sound: freemix.live_source.ScreenSound = if !wish.sound { .Off } else if wish.window { .Application } else { .System }
+        let rate = freemix.types.FrameRate { num: wish.fps, den: 1 }
+        (try freemix.live_source.ScreenFeeds.open(freemix.live_source.ScreenSpec {
+            target, canvas: freemix.live_source.Canvas { width: wish.width, height: wish.height, rate }, fps: wish.fps, sound,
+        })).ok()
+    }
+
+    fn poll() { freemix.live_source.ScreenFeeds.poll() }
+
+    fn read(feed: u64, sound: bool) -> DesktopTake {
+        let block = freemix.live_source.ScreenFeeds.read(feed, if sound { DESKTOP_BLOCK } else { 0 }) catch { _ => return DesktopTake { over: true } }
+        let out = DesktopTake { over: block.state is .TargetGone { returns: false } || block.state is .Failed { .. } }
+        if block.image.take() is .Some(image) {
+            let pixels = std.mem.take(mut image.data)
+            freemix.capture_node.relay_swap(mut pixels)
+            out.picture = .Some(move pixels)
+        }
+        out.sound = block.audio.take()
+        move out
+    }
+
+    fn close(feed: u64) { let _ = try freemix.live_source.ScreenFeeds.close(feed) }
+}
+
+// ---------------------------------------------------------------- shares
+
+/// One stream that this desktop feeds.
+priv struct DesktopShare {
+    stream: u64
+    feed: u64
+    picture: bool
+    sound: bool
+    clock_ns: i64 = 0
+    /// Where the next block of sound belongs.
+    heard_ns: i64 = 0
+}
+
+/// Pictures get the time they were read. True if there was anything.
+priv fn desktop_feed(mut s: DesktopShare, mut node: freemix.capture_node.RelayNode, now_ns: u64) -> bool
+    needs { Desktop } fails { HostFault } {
+    let now = now_ns.to_i64()
+    let block = (DESKTOP_BLOCK * 1_000_000_000 / DESKTOP_RATE).to_i64()
+    if s.heard_ns == 0 || now - s.heard_ns > 200_000_000 { s.heard_ns = now }
+    // Sound is asked for by the clock, so nothing is read ahead of it.
+    if s.sound && now - s.heard_ns < block { return false }
+    let got = Desktop.read(s.feed, s.sound)
+    if got.over { fail HostFault.Transport }
+    let busy = false
+    if s.sound {
+        if got.sound.take() is .Some(samples) { feed_accepted(node.sound(s.stream, s.heard_ns, now_ns, samples))? }
+        s.heard_ns += block
+    }
+    if got.picture.take() is .Some(pixels) {
+        busy = true
+        s.clock_ns = std.num.max<i64>(s.clock_ns + 1, now)
+        if s.picture { feed_accepted(node.picture(s.stream, s.clock_ns, now_ns, move pixels))? }
+    }
+    busy
+}
+
+/// How long to wait before looking again. A picture comes through a pipe that
+/// holds only 64 KiB, so while one is due the pipe is emptied often. In the
+/// first half of the time to the next picture there is nothing to read.
+priv fn desktop_rest(shares: Vec<DesktopShare>, fps: u64, now_ns: u64) -> std.time.Duration {
+    let half = 500_000_000 / std.num.max<u64>(fps, 1)
+    for s in shares { if now_ns.saturating_sub(std.num.max<i64>(s.clock_ns, 0).to_u64()) >= half { return std.time.nanos(100_000) } }
+    std.time.millis(1)
+}

@@ -1,0 +1,387 @@
+namespace freemix.live_video
+
+// Input 2 is a 10-bit camera on an SDR signal. Its upper half climbs one
+// 10-bit code per column, a step 8 bits cannot hold; its lower half runs from
+// just above white to the last legal code, where 8 bits would clip.
+priv fn dp_code(x: u64, y: u64, base: u64) -> u32 { (if y < H / 2 { base + x } else { 956 + x }).to_u32() }
+
+priv fn dp_camera(base: u64 = 300) -> freemix.render.SourceFrame {
+    let data: Vec<u8> = Vec.with_capacity<u8>(W * H * 3)
+    for y in 0..H { for x in 0..W { dp_push(mut data, dp_code(x, y, base)) } }
+    for _ in 0..W * H / 2 { dp_push(mut data, 512) }
+    fl_frame(2, .P010, W, H, freemix.types.BT709_LIMITED, move data)
+}
+
+priv fn dp_push(mut data: Vec<u8>, code: u32) {
+    data.push(((code << 6) & 255).to_u8())
+    data.push((code >> 2).to_u8())
+}
+
+priv const DP_TEN: FloatOptions = FloatOptions { pixel: .P010, color: freemix.types.BT709_LIMITED }
+
+priv fn dp_deep() -> Cache {
+    let cache = Cache.new()
+    cache.linear.enabled = true
+    move cache
+}
+
+/// `bus` as a 10-bit output, which is where a lost bit would show.
+priv fn dp_ten(mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], bus: Bus) -> Vec<u8> fails { VideoError } {
+    let f = render_float(mut cache, show, project, sources, bus, W, H, DP_TEN)?
+    move f.data
+}
+
+priv fn dp_light(mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], bus: Bus) -> Vec<f32> fails { VideoError } {
+    let p = render_light(mut cache, show, project, sources, bus, W, H, FloatOptions {})?
+    move p.data
+}
+
+/// Input 1, on Program, shows scene 1, which shows the camera.
+priv fn dp_scene() -> (freemix.engine.ShowState, freemix.model.Project) {
+    let (show, project) = hf_scene()
+    show.inputs[1].source = .Device { stable_key: "cam" }
+    (show, project)
+}
+
+priv fn dp_near(a: f32, b: f32) -> bool { (a - b).abs() < 1.0e-5 }
+
+test "deep pipeline: a title is laid over 10-bit video without touching the pixels around it" {
+    let show = tp_show(tp_template())?
+    let (_, project) = rig([])
+    show.inputs[1].source = .Device { stable_key: "cam" }
+    show.switcher.mixes[0].program = .Input(vid(2))
+    // Half-covering grey over the left half; the image box stays elsewhere.
+    let _ = show.titles[0].runtime.update_field(0, tp_field(1), .Color(freemix.titles.Color { r: 128, g: 128, b: 128, a: 128 }))?
+    let camera = dp_camera()
+    let sources = [camera.clone()]
+    let out = dp_ten(mut Cache.new(), show, project, sources, .Program)?
+    let clean = dp_light(mut Cache.new(), show, project, sources, .Input(vid(2)))?
+    let light = dp_light(mut Cache.new(), show, project, sources, .Program)?
+    // The title's code on the show's own signal, worked out by hand with
+    // the unrounded BT.709 constants.
+    let grey = std.f64.pow((128.0 / 255.0 + 0.09929682680944) / 1.09929682680944, 1.0 / 0.45).to_f32()
+    let cover: f32 = 128.0 / 255.0
+    for y in 0..H {
+        for x in 0..W {
+            if x >= 48 && y < 16 { continue }
+            let i = y * W + x
+            if x >= 32 {
+                assert out[i * 2] == camera.frame.data[i * 2] && out[i * 2 + 1] == camera.frame.data[i * 2 + 1]
+                assert light[i * 4] == clean[i * 4]
+            } else {
+                for k in 0..3 { assert dp_near(light[i * 4 + k], grey * cover + clean[i * 4 + k] * (1.0 - cover)) }
+            }
+            assert light[i * 4 + 3] == 1.0
+        }
+    }
+    // White half over white is white: a fringe would be darker.
+    let _ = show.titles[0].runtime.update_field(1, tp_field(1), .Color(freemix.titles.Color { r: 255, g: 255, b: 255, a: 128 }))?
+    show.inputs[1].source = .Color { r: 255, g: 255, b: 255, a: 255 }
+    let white = dp_light(mut Cache.new(), show, project, [], .Program)?
+    for i in 0..W * H { if i % W < 48 { for k in 0..4 { assert (white[i * 4 + k] - 1.0).abs() < 1.0e-6 } } }
+}
+
+test "deep pipeline: a frozen scene keeps every 10-bit code at any later moment, and lets go of it" {
+    let (show, project) = dp_scene()
+    let cache = dp_deep()
+    let first = dp_camera()
+    let second = dp_camera(500)
+    let eight = render(mut cache, show, project, [first.clone()], .Program, W, H)?
+    show.inputs[0].frozen = true
+    cache.reconcile_holds(show, project, [first.clone()])
+    assert cache.paused[0].image is .Ok(.Light(_)) && cache.freeze_states(show, [first.clone()])[0].refusal.is_none()
+    show.current_frame += 5
+    for sources in [[second.clone()].to_vec(), []] {
+        cache.reconcile_holds(show, project, sources)
+        assert dp_ten(mut cache, show, project, sources, .Program)? == first.frame.data
+        assert render(mut cache, show, project, sources, .Program, W, H)?.data == eight.data
+    }
+    // A show that leaves linear video still has its picture.
+    cache.linear.enabled = false
+    assert render(mut cache, show, project, [], .Program, W, H)?.data == eight.data
+    cache.linear.enabled = true
+    show.inputs[0].frozen = false
+    cache.reconcile_holds(show, project, [second.clone()])
+    assert cache.paused.is_empty() && dp_ten(mut cache, show, project, [second.clone()], .Program)? == second.frame.data
+}
+
+test "deep pipeline: a hold keeps soft alpha, and an alias of a deep camera holds too" {
+    let (show, project) = dp_scene()
+    let cache = dp_deep()
+    add_alias(mut show, 21, alias_kind(2))
+    show.scenes[0].background.alpha = 0
+    show.scenes[0].layers[0].opacity = 51
+    let sources = [dp_camera()]
+    // Input 1 over white on an overlay, live and then held.
+    show.switcher.mixes[0].program = .Input(vid(3))
+    show.inputs[2].source = .Color { r: 255, g: 255, b: 255, a: 255 }
+    show.switcher.overlays[0].take(vid(1))
+    let live = dp_light(mut cache, show, project, sources, .Program)?
+    let alias = dp_ten(mut cache, show, project, sources, .Input(vid(21)))?
+    show.inputs[0].frozen = true
+    show.inputs[at(show, 21)].frozen = true
+    cache.reconcile_holds(show, project, sources)
+    assert cache.paused.len() == 2 && cache.paused[1].image is .Ok(.Light(_))
+    let next = [dp_camera(500)]
+    assert dp_light(mut cache, show, project, next, .Program)? == live
+    assert dp_ten(mut cache, show, project, next, .Input(vid(21)))? == alias && alias == sources[0].frame.data
+}
+
+test "deep pipeline: HDR light passes a hold and a bus feed for an HDR output, and an SDR show keeps its mapping" {
+    for hdr in [true, false] {
+        let (show, project) = dp_scene()
+        add_alias(mut show, 30, .MixFeed(.Program))
+        let cache = dp_deep()
+        cache.hdr_captures = hdr
+        show.current_frame = 0
+        let camera = fl_frame(2, .P010, 2, 2, HLG_2020, hf_grey(900))
+        let sources = [camera.clone()]
+        let mapped = render(mut cache, show, project, sources, .Program, W, H)?
+        advance_mixes(mut cache, show, project, sources)
+        show.current_frame = 1
+        advance_mixes(mut cache, show, project, sources)
+        show.inputs[0].frozen = true
+        cache.reconcile_holds(show, project, sources)
+        for id in [1u64, 30] {
+            let bus: Bus = .Input(vid(id))
+            if hdr {
+                let out = render_float(mut cache, show, project, [], bus, 2, 2, FloatOptions { pixel: .P010, color: HLG_2020 })?
+                assert out.data == camera.frame.data
+            } else { assert render(mut cache, show, project, [], bus, W, H)?.data == mapped.data }
+        }
+    }
+}
+
+test "deep pipeline: hold budgets charge light at its real size and codes at theirs" {
+    let light = W * H * LIGHT_PIXEL_BYTES
+    let codes = W * H * CODE_PIXEL_BYTES
+    // The room left beside another hold, and what fits into it.
+    for case in [(light, true, true), (light - 1, true, false), (codes, false, true), (codes - 1, false, false)] {
+        let (room, deep, fits) = case
+        let (show, project) = hf_scene()
+        let cache = Cache.new()
+        cache.linear.enabled = deep
+        show.inputs[2].source = .Scene { scene: show.scenes[0].id }
+        show.inputs[2].frozen = true
+        let format = freemix.sim.sim_video_format(W, H, freemix.types.FPS_30)
+        cache.paused.push(PausedPicture { input: vid(3), generation: show.inputs[2].generation, at: 0,
+            source: vid(3), source_generation: show.inputs[2].generation, frozen: true,
+            image: .Ok(.Codes(freemix.types.RawVideo { data: Vec.filled(134_217_728 - room, 0u8), format, pts_ns: 0, duration_ns: 1 })) })
+        show.inputs[0].frozen = true
+        for _ in 0..2 {
+            cache.reconcile_holds(show, project, [])
+            assert cache.paused.len() == 2 && cache.paused[1].over_budget == !fits
+            assert (fst_line(cache, show, [], 1) == .Some(.Some(.OverBudget))) == !fits
+        }
+        if fits { assert cache.paused[1].image is .Ok(kept) && held_bytes(kept) == room }
+        // A refused freeze is taken as soon as there is room for its real size.
+        show.inputs[2].frozen = false
+        cache.reconcile_holds(show, project, [])
+        assert cache.paused.len() == 1 && !cache.paused[0].over_budget
+        // A generator is exact in its own codes and costs no more than before.
+        show.inputs[1].source = .Bars
+        show.inputs[1].frozen = true
+        cache.reconcile_holds(show, project, [])
+        assert cache.paused[1].image is .Ok(.Codes(f)) && f.data.len() == codes
+    }
+}
+
+test "deep pipeline: bus feeds and upstream mixes hand on 10-bit pictures" {
+    let (show, project) = rig([])
+    let cache = dp_deep()
+    show.inputs[1].source = .Device { stable_key: "cam" }
+    add_alias(mut show, 30, .MixFeed(.Program))
+    show.switcher.mixes.push(chain_mix(2, .Input(vid(2))))
+    show.switcher.mixes[0].program = .Input(vid(2))
+    show.current_frame = 0
+    let first = [dp_camera()]
+    advance_mixes(mut cache, show, project, first)
+    assert bus_bytes(cache.mixes.buses) == W * H * LIGHT_PIXEL_BYTES
+    show.current_frame = 1
+    let next = [dp_camera(500)]
+    advance_mixes(mut cache, show, project, next)
+    assert dp_ten(mut cache, show, project, next, .Input(vid(30)))? == first[0].frame.data
+    show.switcher.mixes[0].program = .Mix(2)
+    assert dp_ten(mut cache, show, project, next, .Program)? == first[0].frame.data
+    // Without linear video the same picture arrives, rounded once.
+    let eight = render(mut cache, show, project, next, .Program, W, H)?
+    cache.linear.enabled = false
+    assert render(mut cache, show, project, [], .Program, W, H)?.data == eight.data
+}
+
+test "deep pipeline: a crowded mix bank keeps some pictures in codes before it drops one" {
+    let hd: u64 = 1920 * 1080 * CODE_PIXEL_BYTES
+    for total in [1u64, 4, 5, 9, 16] {
+        let cache = dp_deep()
+        let left = HELD_PICTURE_LIMIT
+        let deep = 0u64
+        for n in 0..total {
+            let light = light_fits(cache, hd, total - n, left)
+            let bytes = if light { hd * 4 } else { hd }
+            assert bytes <= left
+            left -= bytes
+            if light { deep += 1 }
+        }
+        assert (deep == total) == (total <= 4)
+        assert !light_fits(Cache.new(), hd, 1, HELD_PICTURE_LIMIT)
+    }
+    // A picture kept in codes is the linear picture, rounded once.
+    let (show, project) = dp_scene()
+    let cache = dp_deep()
+    let sources = [dp_camera()]
+    let want = render(mut cache, show, project, sources, .Program, W, H)?
+    let kept = capture_held(mut cache, show, project, sources, .Feed(.Program), false)?
+    assert kept is .Some(.Codes(f)) && f.data == want.data
+}
+
+// Straight linear BT.2020 with light far above white and every alpha.
+priv fn dp_clip_frame(peak: f32) -> freemix.types.RawVideo {
+    let data: Vec<u8> = Vec.with_capacity<u8>(W * H * 16)
+    for y in 0..H {
+        for x in 0..W {
+            for v in [peak, x.to_f32() / 1000.0, 0.25, dp_alpha(x)] {
+                let bits = v.to_bits()
+                for k in 0..4 { data.push(((bits >> (k * 8).to_u32()) & 255).to_u8()) }
+            }
+        }
+    }
+    let color = freemix.types.ColorMetadata { primaries: .Rec2020, transfer: .Linear, matrix: .Bt2020Ncl, range: .Full }
+    let f = fl_frame(3, .Rgba32F, W, H, color, move data)
+    move f.frame
+}
+
+priv fn dp_alpha(x: u64) -> f32 { if x < 8 { 0.0 } else if x >= 56 { 1.0 } else { x.to_f32() / 64.0 } }
+
+test "deep pipeline: a Stinger clip mixes its alpha and highlights with 10-bit video" {
+    let (show, project) = rig([])
+    show.inputs[1].source = .Device { stable_key: "cam" }
+    show.inputs[2].source = .Media { asset_uri: "asset://key.mov" }
+    add_alias(mut show, 21, .Alias { target: vid(3), crop: .None, effects: [], opacity: 51, mask: .None })
+    let frames = [dp_clip_frame(3.5), dp_clip_frame(2.5)].to_vec()
+    // Only a linear show can use such a clip, and it is charged as it is.
+    let eight = Cache.new()
+    assert !eight.install_stinger(vid(3), frames.clone())
+    let cache = dp_deep()
+    assert cache.install_stinger(vid(3), move frames)
+    assert cache.stingers[0].bytes == 2 * W * H * 16
+    let camera = dp_camera()
+    let sources = [camera.clone()]
+    let clean = dp_light(mut cache, show, project, sources, .Input(vid(2)))?
+    for media in [3u64, 21] {
+        show.switcher.stingers[0].descriptor = .Some(freemix.switcher.StingerDescriptor {
+            media_input: vid(media), preload: true, cut_point_frames: 1, audio_policy: .Muted, missing_media_fallback: .Cut })
+        let run = freemix.switcher.TransitionRun.for_stinger(1, .Input(vid(2)), .Input(vid(2)), 4, 1)
+        let level: f32 = if media == 21 { 51.0 / 255.0 } else { 1.0 }
+        for n in [0u32, 1, 3] {
+            run.elapsed_frames = n
+            show.switcher.mixes[0].transition = .Some(run)
+            let light = dp_light(mut cache, show, project, sources, .Program)?
+            let out = dp_ten(mut cache, show, project, sources, .Program)?
+            let peak: f32 = if n == 0 { 3.5 } else { 2.5 }
+            for y in 0..H {
+                for x in 0..W {
+                    let i = y * W + x
+                    let a = dp_alpha(x) * level
+                    let want: [f32; 3] = [peak, x.to_f32() / 1000.0, 0.25]
+                    for k in 0..3 {
+                        if a == 0.0 { assert light[i * 4 + k] == clean[i * 4 + k] }
+                        else { assert dp_near(light[i * 4 + k], want[k] * a + clean[i * 4 + k] * (1.0 - a)) }
+                    }
+                    if a == 0.0 { assert out[i * 2] == camera.frame.data[i * 2] && out[i * 2 + 1] == camera.frame.data[i * 2 + 1] }
+                }
+            }
+        }
+    }
+}
+
+test "deep pipeline: Stinger media in 8 bits looks the same as before in light, and deep clips have an 8-bit reading" {
+    let (show, project) = rig([])
+    show.inputs[1].source = .Color { r: 0, g: 0, b: 0, a: 255 }
+    show.inputs[2].source = .Media { asset_uri: "asset://key.mov" }
+    show.switcher.stingers[0].descriptor = .Some(freemix.switcher.StingerDescriptor {
+        media_input: vid(3), preload: true, cut_point_frames: 1, audio_policy: .Muted, missing_media_fallback: .Cut })
+    show.switcher.mixes[0].transition = .Some(freemix.switcher.TransitionRun.for_stinger(1, .Input(vid(1)), .Input(vid(2)), 4, 1))
+    let data: Vec<u8> = []
+    for i in 0..W * H {
+        for k in 0..3 { data.push(((i * (k + 3)) % 256).to_u8()) }
+        data.push(255)
+    }
+    let clip = fl_frame(3, .Rgba8, W, H, FULL_709, data.clone())
+    let cache = dp_deep()
+    assert cache.install_stinger(vid(3), [clip.frame.clone()])
+    assert render(mut cache, show, project, [], .Program, W, H)?.data == data
+    // A deep clip after the show went back to codes.
+    let deep = fl_frame(3, .P010, W, H, freemix.types.BT709_LIMITED, dp_camera().frame.data.clone())
+    assert cache.install_stinger(vid(3), [deep.frame.clone()])
+    let linear = render(mut cache, show, project, [], .Program, W, H)?
+    cache.linear.enabled = false
+    assert render(mut cache, show, project, [], .Program, W, H)?.data == linear.data
+}
+
+test "deep pipeline: MultiView cells are drawn in light and rounded once onto an 8-bit wall" {
+    let (show, project) = out_rig([(grid([.Program, .Preview, .Input { input: vid(3) }, .Output { slot: 2 }]), .All), (.Preview, .Clean)])
+    show.inputs[1].source = .Device { stable_key: "cam" }
+    let run = freemix.switcher.TransitionRun.for_mix(.Fade, .Input(vid(1)), .Input(vid(2)), 30)
+    run.elapsed_frames = 15
+    show.switcher.mixes[0].transition = .Some(run)
+    let sources = [dp_camera()]
+    // A show without linear video reads this camera too, rounded once.
+    assert render(mut Cache.new(), show, project, sources, .Input(vid(2)), W, H)?.data ==
+        render(mut dp_deep(), show, project, sources, .Input(vid(2)), W, H)?.data
+    let cache = dp_deep()
+    let wall = render_output(mut cache, show, project, sources, oid(1), W, H)?
+    assert wall.format.pixel == .Rgba8 && cache.linear.pictures == 4 && cache.linear.fallbacks == 0
+    let w = W / 2
+    let h = H / 2
+    let cells = [Bus.Program, Bus.Preview, Bus.Input(vid(3)), Bus.Preview]
+    for n in 0..4 {
+        let cell = render_float(mut Cache.new(), show, project, sources, cells[n], w, h, live_float())?
+        for y in 0..h {
+            for i in 0..w * 4 { assert wall.data[((n / 2 * h + y) * W + n % 2 * w) * 4 + i] == cell.data[y * w * 4 + i] }
+        }
+    }
+    project.multiviews.push(freemix.model.MultiviewSlot { slot: 1, definition: mv_plain([.Program, .Preview, mv_input(3), .Mix(1)]) })
+    let desk = render_multiview(mut cache, show, project, sources, 1, .Multiview, W, H, .None, .None)?
+    assert desk.failures.is_empty() && cache.linear.fallbacks == 0
+    for y in 0..h { for i in 0..W * 4 { assert desk.frame.data[y * W * 4 + i] == wall.data[y * W * 4 + i] } }
+}
+
+/// Buffer copies and heap bytes, in canvases of light, of one bus read.
+priv fn dp_read(mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project, id: u64) -> (u64, u64) fails { VideoError } {
+    let c = begin(mut cache, show, project, W, H)?
+    let run = float_run(live_float())
+    let copies = std.perf.buffer_copies()
+    let bytes = std.perf.heap_bytes()
+    let p = float_source(mut cache, mut run, c, show, project, [], vid(id), 0)?
+    let cost = (std.perf.buffer_copies() - copies, (std.perf.heap_bytes() - bytes) / (W * H * LIGHT_PIXEL_BYTES))
+    if p.data.len() != W * H * 4 { fail VideoError.InvalidCanvas }
+    cost
+}
+
+test "deep pipeline: a kept picture is read with one copy, and a clip with none" {
+    let (show, project) = dp_scene()
+    add_alias(mut show, 30, .MixFeed(.Program))
+    show.inputs[2].source = .Media { asset_uri: "asset://key.mov" }
+    let cache = dp_deep()
+    show.current_frame = 0
+    let sources = [dp_camera()]
+    advance_mixes(mut cache, show, project, sources)
+    show.current_frame = 1
+    advance_mixes(mut cache, show, project, sources)
+    show.inputs[0].frozen = true
+    cache.reconcile_holds(show, project, sources)
+    for id in [1u64, 30] {
+        let (copies, canvases) = dp_read(mut cache, show, project, id)?
+        assert copies <= 1 && canvases == 1
+    }
+    assert cache.install_stinger(vid(3), [dp_clip_frame(2.5)])
+    let c = begin(mut cache, show, project, W, H)?
+    let run = float_run(live_float())
+    let copies = std.perf.buffer_copies()
+    let bytes = std.perf.heap_bytes()
+    let p = float_stinger(mut cache, mut run, c, show, project, [], vid(3), 0, 4, 0)?
+    assert std.perf.buffer_copies() == copies && (std.perf.heap_bytes() - bytes) / (W * H * LIGHT_PIXEL_BYTES) == 1
+    assert p.data.len() == W * H * 4
+}

@@ -50,6 +50,8 @@ test "production clock: fractional rates count exactly, also over skipped frames
         let events: Vec<EngineEvent> = []
         tick_production_clocks(mut jumped, frames - 5, mut events)
         tick_production_clocks(mut jumped, 5, mut events)
+        // The pause only moved the place that a restart would go on from.
+        jumped.clocks[0].anchor = show.clocks[0].anchor
         assert jumped.clocks == show.clocks && events.is_empty()
     }
 }

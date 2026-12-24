@@ -50,7 +50,7 @@ test "bearer before handshake, role ceiling, command fan-out and resume over rea
     provide {
         std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
-        freemix.server.SessionServer.Memory, SessionIo.Live(config),
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(config),
     } {
         let _ = freemix.server.SessionServer.mark_ready()?
         let ports = SessionIo.open()?
@@ -119,7 +119,7 @@ test "LiveLAN status replaces pending samples and never precedes the handshake" 
     provide {
         std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
-        freemix.server.SessionServer.Memory, SessionIo.Live(config),
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(config),
     } {
         let _ = freemix.server.SessionServer.mark_ready()?
         let ports = SessionIo.open()?
@@ -166,7 +166,7 @@ test "rejects unauthenticated, oversized and stalled peers; bounds pending bytes
     provide {
         std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
-        freemix.server.SessionServer.Memory, SessionIo.Live(config),
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(config),
     } {
         let _ = freemix.server.SessionServer.mark_ready()?
         let ports = SessionIo.open()?
@@ -227,7 +227,7 @@ test "vMix execution, subscriptions, refusal and quit on dedicated sockets" {
     provide {
         std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
-        freemix.server.SessionServer.Memory, SessionIo.Live(config),
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(config),
     } {
         let _ = freemix.server.SessionServer.mark_ready()?
         let ports = SessionIo.open()?
@@ -235,12 +235,12 @@ test "vMix execution, subscriptions, refusal and quit on dedicated sockets" {
         let tcp = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.vmix_tcp ?? 0), .None)?
         defer std.sys.Net.close_quiet(move tcp)
         send_text(tcp, "SUBSCRIBE TALLY\r\nFUNCTION Cut\r\nFUNCTION Nope\r\n")?
-        let replies = collect(tcp, 0, 4)?
-        assert replies.len() == 4
-        assert replies[0] == "SUBSCRIBE OK TALLY\r\n"
-        assert replies[1] == "FUNCTION OK Completed\r\n"
-        assert std.text.starts_with(replies[2], "FUNCTION ER ")
-        assert std.text.starts_with(replies[3], "TALLY OK ")
+        let replies = collect(tcp, 0, 5)?
+        assert replies.len() == 5 && replies[0] == "VERSION OK ${freemix.api.VMIX_COMPAT_VERSION}\r\n"
+        assert replies[1] == "SUBSCRIBE OK TALLY Subscribed\r\n"
+        assert replies[2] == "FUNCTION OK Completed\r\n"
+        assert std.text.starts_with(replies[3], "FUNCTION ER ")
+        assert std.text.starts_with(replies[4], "TALLY OK ")
         assert freemix.ingress.Authority.snapshot()?.revision == 1
         let addr = std.sys.SocketAddr.localhost(ports.vmix_http ?? 0)
         let unauth = std.sys.Net.connect(addr, .None)?
@@ -258,7 +258,7 @@ test "vMix execution, subscriptions, refusal and quit on dedicated sockets" {
         assert freemix.ingress.Authority.snapshot()?.revision == 2
         let changed = collect(tcp, 3, 1)?
         assert std.text.starts_with(changed[0], "TALLY OK ")
-        assert changed[0] != replies[3]
+        assert changed[0] != replies[4]
         let status = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.status_http ?? 0), .None)?
         defer std.sys.Net.close_quiet(move status)
         send_text(status, "GET /ready HTTP/1.1\r\nHost: localhost\r\n\r\n")?
@@ -278,19 +278,19 @@ test "vMix TCP needs explicit trust and reports viewer refusal" {
         std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.DenyAll, BearerRoles, freemix.server.SessionServer.Memory,
     } {
-        provide { SessionIo.Live(Config { ports }) } {
+        provide { freemix.server.NoMediaHost, SessionIo.Live(Config { ports }) } {
             assert (try SessionIo.open()) is .Err(.InvalidConfig)
         }
         let config = Config { ports, trusted_vmix: .Some(caller(.Viewer)) }
-        provide { SessionIo.Live(config) } {
+        provide { freemix.server.NoMediaHost, SessionIo.Live(config) } {
             let bound = SessionIo.open()?
             defer SessionIo.close()
             let tcp = std.sys.Net.connect(std.sys.SocketAddr.localhost(bound.vmix_tcp ?? 0), .None)?
             defer std.sys.Net.close_quiet(move tcp)
             send_text(tcp, "FUNCTION Cut\r\n")?
-            let lines = collect(tcp, 1, 1)?
-            assert lines.len() == 1
-            assert std.text.starts_with(lines[0], "FUNCTION ER ")
+            let lines = collect(tcp, 1, 2)?
+            assert lines.len() == 2
+            assert std.text.starts_with(lines[1], "FUNCTION ER ")
             assert freemix.ingress.Authority.snapshot()?.revision == 0
         }
     }
@@ -301,7 +301,7 @@ test "resume continues beyond authority handshake page without duplicates or mis
     provide {
         std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
-        freemix.server.SessionServer.Memory, SessionIo.Live(config),
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(config),
     } {
         let _ = freemix.server.SessionServer.mark_ready()?
         let ports = SessionIo.open()?
@@ -336,7 +336,7 @@ test "a bind conflict rolls back earlier listeners and allows retry" {
     } {
         let busy = listen_loopback(.Status, 0)?
         let config = Config { ports: Ports { control: .Some(0), status_http: .Some(busy.port) } }
-        provide { SessionIo.Live(config) } {
+        provide { freemix.server.NoMediaHost, SessionIo.Live(config) } {
             let failed = try SessionIo.open()
             close_socket(busy.raw)
             assert failed is .Err(.Bind)
@@ -354,7 +354,7 @@ test "a more permissive session policy cannot elevate the authenticated caller" 
     provide {
         std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(bindings()), freemix.server.RolePolicy.Fixed(entry),
-        freemix.server.SessionServer.Memory, SessionIo.Live(config),
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(config),
     } {
         let _ = freemix.server.SessionServer.mark_ready()?
         let ports = SessionIo.open()?

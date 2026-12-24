@@ -1,0 +1,86 @@
+namespace freemix.observability
+
+priv const SB_KEY: str = "live_9f8e7d6c/5b4a+zz"
+priv const SB_PEM: str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJ1hsZ3v\n-----END PRIVATE KEY-----"
+
+priv fn sb_lines(lines: [str]) -> str {
+    let out = ""
+    for line in lines { out.push("${line}\n") }
+    out
+}
+
+priv fn sb_secrets() -> SupportSecrets {
+    let s = SupportSecrets.new()
+    for value in [SB_KEY, "4711", "operator-token-0123456789", "pass phrase \"q\""] { s.register(value) }
+    s.register_name("Zoë Quintana")
+    s.register_name("Ana")
+    s
+}
+
+test "support bundle: no planted secret, person, home path or peer address survives in any form" {
+    let d = SupportDraft.new(sb_secrets(), ["/srv/people/ana"], false)
+    let coded = std.enc.base64_str("operator-token-0123456789", .Standard)
+    let lines = ["push rtmp://live.example/app/${SB_KEY} failed", "pin 4711 port 14711", "Authorization: Bearer operator-token-0123456789", "basic ${coded}",
+        "https://ops:hunter22@relay.example/x?token=abcdefghijklmnop", "url key=live_9f8e7d6c%2F5b4a%2Bzz", "guest Zoë Quintana joined; Ana left; Canary stays",
+        "wrote /Users/ana/Movies/show.mp4 and file:/Users/ana/Movies/show.mp4", "again \"/Users/ana/My Movies/b.mov\", then /srv/people/ana/c.mov",
+        "peer 203.0.113.9:5000 then 203.0.113.9 and 2001:db8::7, local 127.0.0.1:9000", SB_PEM, "unregistered password=correcthorsebatterystaple"]
+    d.add("log.txt", sb_lines(lines))
+    d.add("facts.json", std.json.encode(["pass phrase \"q\"", "/home/ana/x", "10.1.2.3"].to_vec()))
+    let a = d.seal("2026-12-23")?
+    assert a.verify() && a.files.len() == 3
+    let all = std.json.encode(a)
+    for gone in [SB_KEY, "live_9f8e", "operator-token", coded[0..20].clone(), "hunter22", "abcdefghijklmnop", "Quintana", "Ana ", "/Users", "ana/", "Movies", "c.mov",
+        "203.0.113.9", "2001:db8", "10.1.2.3", "MC4CAQ", "correcthorse", "pass phrase", "pin 4711"] {
+        assert !all.contains(gone)
+    }
+    // What helps support is still there, and the same thing keeps its stand-in.
+    let log = a.files[0].text
+    assert log.contains("port 14711") && log.contains("Canary stays") && log.contains("127.0.0.1:9000") && log.contains("live.example")
+    assert log.contains("<address-1>:5000 then <address-1> and <address-2>")
+    assert log.contains("wrote <path-1> and file:<path-1>")
+    let facts = std.json.decode<Vec<str>>(a.files[1].text)?
+    assert facts.len() == 3 && facts[2] == "<address-3>"
+}
+
+test "support bundle: a secret that reached a finished file ends the bundle" {
+    let secrets = sb_secrets()
+    for text in ["x ${SB_KEY} y", "live_9f8e7d6c%2f5b4a%2bzz", "[4711]", "hello Zoë Quintana", hex_form("operator-token-0123456789")] {
+        assert (try check_support([SupportFile { name: "a.txt", text: text.clone() }], secrets)) is .Err(.Secret { file: "a.txt" })
+    }
+    let shapes: Vec<(str, SupportPattern)> = [(SB_PEM, .PrivateKey), ("bearer abcdefgh12", .Bearer), ("rtmps://a.example/live2/k3y", .StreamAddress),
+        ("srt://user:pw@host:1", .Login), ("{\"stream_key\":\"0123456789abcdef\"}", .KeyValue)]
+    for row in shapes {
+        assert (try check_support([SupportFile { name: "a.txt", text: row.0.clone() }], SupportSecrets.new())) is .Err(.Pattern { pattern, .. }) && pattern == row.1
+    }
+    for fine in ["bearer of news", "rtmp://a.example/live", "token: 12", "the secret is kept", "https://a.example/x/y", "14711"] {
+        check_support([SupportFile { name: "a.txt", text: fine.clone() }], secrets)?
+    }
+    let shown = SupportError.Secret { file: "a.txt" }.message()
+    assert shown.contains("a.txt") && !shown.contains("live_")
+}
+
+test "support bundle: size, names and changed files are held to the manifest" {
+    let d = SupportDraft.new(SupportSecrets.new(), [], true)
+    let long = ""
+    for i in 0..40_000 { long.push("line ${i}\n") }
+    d.add("events.txt", long)
+    d.add("big.json", "[\"${std.text.repeat("x ", 200_000)}\"]")
+    d.add("peers.txt", "203.0.113.9")
+    let a = d.seal("now")?
+    assert a.verify() && a.files[0].text.len() <= MAX_SUPPORT_FILE_BYTES && a.files[0].text.ends_with("line 39999\n") && a.files[0].text.starts_with("line ")
+    let manifest = std.json.decode<SupportManifest>(a.files[3].text)?
+    assert manifest.addresses_kept && a.files[2].text == "203.0.113.9" && manifest.files[0].omitted_lines > 1_000
+    assert std.json.Value.parse(a.files[1].text)?.get_view("omitted").is_some()
+    let changed = a.clone()
+    changed.files[2].text = "203.0.113.8"
+    assert !changed.verify()
+    for name in ["../x", ".x", "A.txt", "a/b", ""] {
+        assert (try check_support([SupportFile { name: name.clone(), text: "" }], SupportSecrets.new())) is .Err(.BadName)
+    }
+    let full = SupportDraft.new(SupportSecrets.new(), [], false)
+    for i in 0..8 { full.add("f${i}.txt", long) }
+    let bounded = full.seal("now")?
+    let total: u64 = 0
+    for file in bounded.files { total += file.text.len() }
+    assert bounded.verify() && total <= MAX_SUPPORT_BYTES && bounded.files[7].text.starts_with("omitted")
+}

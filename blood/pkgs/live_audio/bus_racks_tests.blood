@@ -1,0 +1,143 @@
+namespace freemix.live_audio
+
+/// Input 1 at 0.5 into Master and, before its fader, into aux A.
+priv fn brk_show() -> freemix.engine.ShowState {
+    let show = left_show()
+    show.inputs[0].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true, pre_fader: true }
+    show
+}
+
+priv fn brk_edit(show: freemix.engine.ShowState, bus: u8, change: freemix.engine.StripDspChange) -> freemix.engine.ShowState {
+    let out = freemix.engine.step(show, .BusDsp { edit: freemix.engine.BusDspEdit { bus, change: change.clone() } })
+    assert out.accepted()
+    out.show
+}
+
+/// Renders until a change must have been taken over, and keeps every left sample.
+priv fn brk_run(mut a: LiveAudio, show: freemix.engine.ShowState, blocks: u64) -> (Vec<f32>, Vec<f32>) fails { RenderError } {
+    let master: Vec<f32> = []
+    let aux: Vec<f32> = []
+    for _ in 0..blocks {
+        let _ = a.render(show, [constant(1, 0.5)])?
+        let .Some(second) = a.aux(1) else { fail RenderError.Capacity }
+        for f in 0..a.master().len() / 2 {
+            master.push(a.master()[2*f])
+            aux.push(second[2*f])
+        }
+    }
+    (move master, move aux)
+}
+
+test "bus racks: a rack on Master or on one aux bus changes that bus only" {
+    for bus in [0u8, 1] {
+        let show = brk_show()
+        let a = LiveAudio.new(freemix.model.Project {}, show)?
+        let (m, x) = brk_run(mut a, show, 2)?
+        assert near(m[0], 0.5) && near(x[0], 0.5)
+        show = brk_edit(show, bus, .Polarity { inverted: true })
+        let (m, x) = brk_run(mut a, show, 200)?
+        assert near(m[m.len() - 1], if bus == 0 { -0.5 } else { 0.5 })
+        assert near(x[x.len() - 1], if bus == 1 { -0.5 } else { 0.5 })
+        // The one that was left alone never moved.
+        for v in if bus == 0 { x } else { m } { assert near(v, 0.5) }
+        for n in 2..=7u64 { assert a.aux(n) is .Some(other) && other[0] == 0.0 }
+        // Undo is a change like any other.
+        show = freemix.engine.step(show, .Undo { expected_edit: .None }).show
+        let (m, x) = brk_run(mut a, show, 200)?
+        assert near(m[m.len() - 1], 0.5) && near(x[x.len() - 1], 0.5)
+    }
+}
+
+test "bus racks: a change fades in without a click or a hole" {
+    let show = freemix.engine.ShowState.demo()
+    show.frame_rate = freemix.types.FPS_50
+    let source: Vec<f32> = []
+    for _ in 0..1920 { source.push(0.5) }
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let block = [SourceBlock { input: show.inputs[0].id, samples: source }]
+    for _ in 0..3 { let _ = a.render(show, block)? }
+    let level = a.master()[0]
+    let last = level
+    // A delay has nothing to play at first, and the old sound covers that.
+    show = brk_edit(show, 0, .Delay { delay: freemix.model.StripDelay { enabled: true, delay_us: 100_000 } })
+    for _ in 0..10 {
+        let _ = a.render(show, block)?
+        for f in 0..a.master().len() / 2 { assert near(a.master()[2*f], level) }
+    }
+    show = brk_edit(show, 0, .Polarity { inverted: true })
+    for _ in 0..4 {
+        let _ = a.render(show, block)?
+        for f in 0..a.master().len() / 2 {
+            let v = a.master()[2*f]
+            assert std.f32.abs(v - last) < 0.002
+            last = v
+        }
+    }
+    assert near(last, -level)
+}
+
+test "bus racks: a fader that moves every tick is heard and lands on its last value" {
+    let show = freemix.engine.ShowState.demo()
+    show.frame_rate = freemix.types.FPS_50
+    let source: Vec<f32> = []
+    for f in 0..960u64 {
+        let v = (0.5 * std.f64.sin(6.283185307179586 * f.to_f64() / 48.0)).to_f32()
+        source.push(v)
+        source.push(v)
+    }
+    let block = [SourceBlock { input: show.inputs[0].id, samples: source }]
+    let moved = LiveAudio.new(freemix.model.Project {}, show)?
+    let eq = freemix.model.StripEqBand { kind: .Peak, frequency_hz: 1_000, gain_millidb: 0, q_milli: 1_000 }
+    show = brk_edit(show, 0, .EqSwitch { enabled: true })
+    let before = 0.0f32
+    for k in 1..=12i32 {
+        eq.gain_millidb = k * 1_000
+        show = brk_edit(show, 0, .EqBand { at: 2, band: eq })
+        let _ = moved.render(show, block)?
+        if k == 8 { before = stereo_peaks(moved.master()).left }
+    }
+    let settled = LiveAudio.new(freemix.model.Project {}, show)?
+    let _ = settled.render(show, block)?
+    let flat = freemix.engine.ShowState.demo()
+    flat.frame_rate = show.frame_rate
+    let plain = LiveAudio.new(freemix.model.Project {}, flat)?
+    let _ = plain.render(flat, block)?
+    // It rose while the hand was still moving.
+    assert before > stereo_peaks(plain.master()).left * 1.2
+    for _ in 0..12 {
+        let _ = moved.render(show, block)?
+        let _ = settled.render(show, block)?
+    }
+    assert std.f32.abs(stereo_peaks(moved.master()).left - stereo_peaks(settled.master()).left) < 0.001
+}
+
+test "bus racks: every mix-minus plays the changed rack, and a rebuild plays on" {
+    let show = brk_show()
+    let p = freemix.model.Project {}
+    p.outputs = [freemix.model.Output { id: oid(1) }]
+    p.output_mix_minus.push(freemix.model.OutputMixMinus { output: oid(1), input: iid(2) })
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(1, 0.5)])?
+    show = brk_edit(show, 0, .Polarity { inverted: true })
+    // The mixer is rebuilt before the change was heard.
+    a = a.rebuild(p, show)?
+    let _ = a.render(show, [constant(1, 0.5)])?
+    assert near(a.master()[0], 0.5) && a.output(oid(1)) is .Some(out) && near(out[0], 0.5)
+    for _ in 0..200 { let _ = a.render(show, [constant(1, 0.5)])? }
+    assert near(a.master()[0], -0.5) && a.output(oid(1)) is .Some(out) && near(out[0], -0.5)
+    a = a.rebuild(p, show)?
+    let _ = a.render(show, [constant(1, 0.5)])?
+    assert near(a.master()[0], -0.5)
+}
+
+test "bus racks: a delay line keeps its newest frames at another length" {
+    let d = freemix.audio.SampleDelay.new(2, 3)?
+    let out = [0.0f32; 8]
+    d.process([1.0f32, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0], mut out[0..8])?
+    let short = d.resized(2)
+    short.process([0.0f32; 8], mut out[0..8])?
+    assert out == [3.0f32, -3.0, 4.0, -4.0, 0.0, 0.0, 0.0, 0.0]
+    let long = d.resized(4)
+    long.process([0.0f32; 8], mut out[0..8])?
+    assert out == [0.0f32, 0.0, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0]
+}

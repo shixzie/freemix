@@ -223,7 +223,7 @@ priv fn DtState.answer(mut s: DtState, line: str) -> str {
         }
         .IsoDeskRequest(req) => dt_line(.IsoDesk(s.iso_status(req.request_id))),
         .IsoControlRequest(req) => s.iso_control(req),
-        .ScriptDeskRequest(req) => if muted { "" } else { pt_scripts(s, s.server(), req) },
+        .ScriptDeskRequest(req) => if muted { "" } else { { let server = s.server(); pt_scripts(mut s, server, req) } },
         .ClockDeskRequest(req) => if muted { "" } else { pt_clocks(s, req) },
         .FeedDeskRequest(req) => pt_feeds(mut s, s.server(), req),
         .MicDeskRequest(req) => if muted { "" } else { mt_read(s, s.server(), req) },

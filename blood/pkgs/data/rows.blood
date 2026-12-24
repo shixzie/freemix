@@ -1,0 +1,81 @@
+namespace freemix.data
+
+// Typed rows as bytes, so that a database answer passes through the same read,
+// digest and size checks as a file. It never leaves the process.
+
+priv fn rows_put_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_u32_be(text.len().to_u32())
+    out.push_bytes(std.bytes.of_str(text).view_of())
+}
+
+pub fn rows_encode(table: DataTable) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(table.headers.len().to_u32())
+    for header in table.headers { rows_put_text(mut out, header) }
+    out.push_u32_be(table.rows.len().to_u32())
+    for row in table.rows {
+        for cell in row {
+            match cell {
+                .Bool(v) => out.push_byte(if v { 2 } else { 1 })
+                .Integer(v) => { out.push_byte(3); rows_put_text(mut out, "${v}") }
+                .Float(v) => { out.push_byte(4); out.push_u64_be(v.to_bits()) }
+                .Decimal(v) => { out.push_byte(5); rows_put_text(mut out, v.text()) }
+                .String(v) => { out.push_byte(6); rows_put_text(mut out, v) }
+                // Databases print times as text, and lists do not occur.
+                _ => out.push_byte(0)
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy, Eq, Show)
+pub struct RowsBroken {}
+
+priv struct RowsReader { at: u64 }
+
+priv fn rows_take(mut r: RowsReader, bytes: [u8], count: u64) -> u64 fails { RowsBroken } {
+    if count > bytes.len - r.at { fail RowsBroken {} }
+    r.at += count
+    r.at - count
+}
+
+priv fn rows_text(mut r: RowsReader, bytes: [u8]) -> str fails { RowsBroken } {
+    let size = std.bytes.load_u32_be(bytes, rows_take(mut r, bytes, 4)?).to_u64()
+    let from = rows_take(mut r, bytes, size)?
+    let text = std.text.from_utf8_slice(bytes[from..from + size]) catch { _ => fail RowsBroken {} }
+    text.clone()
+}
+
+pub fn rows_decode(bytes: [u8]) -> DataTable fails { RowsBroken } {
+    let r = RowsReader { at: 0 }
+    let columns = std.bytes.load_u32_be(bytes, rows_take(mut r, bytes, 4)?).to_u64()
+    if columns > PROVIDER_MAX_COLUMNS { fail RowsBroken {} }
+    let headers: Vec<str> = []
+    for _ in 0..columns { headers.push(rows_text(mut r, bytes)?) }
+    let count = std.bytes.load_u32_be(bytes, rows_take(mut r, bytes, 4)?).to_u64()
+    if count > PROVIDER_MAX_ROWS { fail RowsBroken {} }
+    let rows: Vec<Vec<DataValue>> = []
+    for _ in 0..count {
+        let row: Vec<DataValue> = []
+        for _ in 0..columns {
+            let kind = bytes[rows_take(mut r, bytes, 1)?]
+            row.push(match kind {
+                0 => .Null
+                1 => .Bool(false)
+                2 => .Bool(true)
+                3 => {
+                    let n: Option<i64> = try std.num.parse_i64(rows_text(mut r, bytes)?)
+                    let .Some(v) = n else { fail RowsBroken {} }
+                    .Integer(v)
+                }
+                4 => .Float(std.f64.from_bits(std.bytes.load_u64_be(bytes, rows_take(mut r, bytes, 8)?)))
+                5 => .Decimal(DataDecimal.parse(rows_text(mut r, bytes)?) catch { _ => fail RowsBroken {} })
+                6 => .String(rows_text(mut r, bytes)?)
+                _ => fail RowsBroken {}
+            })
+        }
+        rows.push(row)
+    }
+    DataTable.new(headers, rows) catch { _ => fail RowsBroken {} }
+}

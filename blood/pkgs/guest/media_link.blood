@@ -320,7 +320,7 @@ priv fn media_give_screen(mut s: MediaCore, guest: GuestId, generation: u64, ter
 
 // ---- Service -------------------------------------------------------------
 
-pub service MediaLinks default MediaLinks.Off {
+pub shareable service MediaLinks default MediaLinks.Off {
     // For the guest's page.
 
     /// Uses the ticket. `seat` must be the token of the guest it was made for.

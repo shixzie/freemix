@@ -619,7 +619,7 @@ priv fn ob_enabled(s: OverlayBoardState, data: OverlayBoardData, tag: i64) -> bo
 
 // ---- Presses -------------------------------------------------------------
 
-/// There is no undo for a queue.
+/// Undo brings a queue back, but others may count on it meanwhile.
 priv fn ob_twice(tag: i64) -> bool { tag == OB_CLEAR }
 
 priv fn ob_queued_tag(tag: i64) -> bool { tag == OB_NEXT || tag == OB_CLEAR || (tag >= OB_INSERT && tag <= OB_LATER) }

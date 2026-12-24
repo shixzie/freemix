@@ -28,6 +28,17 @@ priv struct PlaylistPage {
     fade: Ref
     enabled: Ref
     media: Ref
+    /// Timed starts: the chosen one and its fields.
+    starts: Picker<u64>
+    start_at: Ref
+    start_zone: Ref
+    start_days: Ref
+    start_entry: Picker<u64>
+    start_busy: Picker<freemix.protocol.TimedBusy>
+    start_late: Picker<u32>
+    next_start: TextLine
+    start_loaded: u64 = 0
+    start_base: TimedForm = TimedForm {}
     hint: TextLine
     revision: Option<u64> = .None
     loaded: u64 = 0
@@ -73,40 +84,55 @@ priv fn build_playlist_page(root: Ref, picks: Ref) -> PlaylistPage needs { Outpu
     let mode = picker<freemix.protocol.PlaylistLoop>(root, "Playlist loop", "Loop the full list or repeat the current item. / Repetición.",
         349.0, 338.0, 173.0)
     fill_picker(mut mode, [(freemix.protocol.PlaylistLoop.Off, "Play once"), (.All, "Loop all"), (.One, "Repeat one")].to_vec())
-    heading(root, mut faces, 381.0, "Entry settings")
-    face_at(root, mut faces, 20.0, 410.0, 113.0, "Entry ID")
-    face_at(root, mut faces, 163.0, 410.0, 218.0, "Input")
-    face_at(root, mut faces, 435.0, 410.0, 165.0, "Duration (frames)")
-    let id = route_field(root, "Entry ID", "Unique positive number. / Número único positivo.", 21.0, 430.0, 131.0)
-    let source = picker<u64>(root, "Playlist input", "Each entry takes a show input to Program. / Entrada para Programa.", 159.0, 428.0, 267.0)
-    let length = route_field(root, "Duration in frames", "Entry length in frames. / Duración en fotogramas.", 437.0, 430.0, 112.0)
-    let enabled = check_box(root, picks, "Enabled", spot(562.0, 430.0, 98.0, 22.0))
+    heading(root, mut faces, 368.0, "Entry settings")
+    face_at(root, mut faces, 20.0, 388.0, 113.0, "Entry ID")
+    face_at(root, mut faces, 163.0, 388.0, 218.0, "Input")
+    face_at(root, mut faces, 435.0, 388.0, 165.0, "Duration (frames)")
+    let id = route_field(root, "Entry ID", "Unique positive number. / Número único positivo.", 21.0, 406.0, 131.0)
+    let source = picker<u64>(root, "Playlist input", "Each entry takes a show input to Program. / Entrada para Programa.", 159.0, 404.0, 267.0)
+    let length = route_field(root, "Duration in frames", "Entry length in frames. / Duración en fotogramas.", 437.0, 406.0, 112.0)
+    let enabled = check_box(root, picks, "Enabled", spot(562.0, 406.0, 98.0, 22.0))
     OutputKit.tip(enabled, words("Disabled entries are skipped. / Se omiten las entradas desactivadas."))
     let effect = picker<freemix.protocol.PlaylistEffect>(root, "Playlist transition", "Transition on entry. / Transición de entrada.",
-        16.0, 466.0, 210.0)
+        16.0, 434.0, 210.0)
     let effects = [(freemix.protocol.PlaylistEffect.Cut, "Cut"), (.Fade, "Fade"), (.AlphaFade, "Alpha fade"),
         (.Wipe, "Wipe"), (.Slide, "Slide"), (.Zoom, "Zoom")].to_vec()
     for i in 1..=8 { effects.push((.Stinger { slot: i.to_u8() }, "Stinger ${i}")) }
     fill_picker(mut effect, effects)
-    let fade = route_field(root, "Transition frames", "1–3600, no longer than the entry. / Duración de la transición.", 236.0, 468.0, 72.0)
-    face_at(root, mut faces, 315.0, 470.0, 66.0, "frames")
-    let media = check_box(root, picks, "Follow movie end", spot(434.0, 467.0, 224.0, 22.0))
+    let fade = route_field(root, "Transition frames", "1–3600, no longer than the entry. / Duración de la transición.", 236.0, 436.0, 72.0)
+    face_at(root, mut faces, 315.0, 438.0, 66.0, "frames")
+    let media = check_box(root, picks, "Follow movie end", spot(434.0, 435.0, 224.0, 22.0))
     OutputKit.tip(media, words("Re-cue a movie and advance on its end trigger. / Avanzar al terminar el vídeo."))
-    buttons.push(push_button(root, picks, "Save entry", PL_SAVE, spot(15.0, 507.0, 142.0, 28.0)))
-    buttons.push(push_button(root, picks, "Move up", PL_UP, spot(158.0, 507.0, 119.0, 28.0)))
-    buttons.push(push_button(root, picks, "Move down", PL_DOWN, spot(278.0, 507.0, 131.0, 28.0)))
-    buttons.push(push_button(root, picks, "Remove", PL_REMOVE, spot(410.0, 507.0, 131.0, 28.0)))
+    buttons.push(push_button(root, picks, "Save entry", PL_SAVE, spot(15.0, 464.0, 142.0, 28.0)))
+    buttons.push(push_button(root, picks, "Move up", PL_UP, spot(158.0, 464.0, 119.0, 28.0)))
+    buttons.push(push_button(root, picks, "Move down", PL_DOWN, spot(278.0, 464.0, 131.0, 28.0)))
+    buttons.push(push_button(root, picks, "Remove", PL_REMOVE, spot(410.0, 464.0, 131.0, 28.0)))
     buttons.push(push_button(root, picks, "Set loop", PL_LOOP, spot(524.0, 337.0, 140.0, 28.0)))
-    buttons.push(push_button(root, picks, "Reload", PL_RELOAD, spot(542.0, 507.0, 122.0, 28.0)))
-    let hints = ["Start now or arm the show clock.", "Hold or resume the current entry.", "Take the preceding enabled entry.",
+    buttons.push(push_button(root, picks, "Reload", PL_RELOAD, spot(542.0, 464.0, 122.0, 28.0)))
+    let hints: Vec<str> = ["Start now or arm the show clock.", "Hold or resume the current entry.", "Take the preceding enabled entry.",
         "Take the next enabled entry.", "Take the selected entry, keeping pause if held.", "Disarm or stop. Program is retained.",
         "Save this row at the inspected revision.", "Move the saved entry one place earlier.", "Move the saved entry one place later.",
         "Press twice to remove this entry.", "Save just the loop setting.", "Discard local edits and reload the saved entry."]
+    // Every weekday or one date, in a zone whose rules the show keeps.
+    let next_start = text_line(root, 20.0, 498.0, 640.0, true)
+    let starts = picker<u64>(root, "Timed start", "Select a start to change, or add one. / Selecciona un inicio programado o añade otro.", 16.0, 518.0, 168.0)
+    let start_at = route_field(root, "Wall time", "20:00, or 2027-03-28 20:00 for one date. / Hora, con fecha si es una sola vez.", 192.0, 520.0, 126.0)
+    let start_zone = route_field(root, "Time zone", "Such as Europe/Madrid, UTC or UTC+05:30. / Zona horaria del inicio.", 324.0, 520.0, 142.0)
+    let start_days = route_field(root, "Weekdays", "Such as mon+wed+fri. Empty for every day. / Días en inglés: mon, tue, wed, thu, fri, sat, sun. Vacío: todos.", 472.0, 520.0, 187.0)
+    let start_entry = picker<u64>(root, "Start from", "The whole playlist or one entry. / Toda la lista o una entrada.", 16.0, 546.0, 146.0)
+    let start_busy = picker<freemix.protocol.TimedBusy>(root, "If an entry is on air", "What happens to the entry on air. / Qué pasa con la entrada al aire.", 162.0, 546.0, 134.0)
+    fill_picker(mut start_busy, [(freemix.protocol.TimedBusy.Cut, "Cut in"), (.Wait, "Wait for its end"), (.Overlap, "Overlap")].to_vec())
+    let start_late = picker<u32>(root, "If the show was not running", "Join at the point it would have reached, or skip. / Si el servidor arranca tarde: incorporarse o saltar.", 296.0, 546.0, 154.0)
+    buttons.push(push_button(root, picks, "Save start", PL_TIME_SAVE, spot(449.0, 544.0, 108.0, 28.0)))
+    buttons.push(push_button(root, picks, "Remove start", PL_TIME_REMOVE, spot(555.0, 544.0, 110.0, 28.0)))
+    hints.push("Save this timed start. It also works while the playlist runs.")
+    hints.push("Remove this timed start.")
     for i in 0..buttons.len() { OutputKit.tip(buttons[i], words(hints[i])) }
-    let hint = text_line(root, 20.0, 550.0, 640.0)
-    face_at(root, mut faces, 20.0, 578.0, 640.0, "Playlist edits are saved immediately. Undo Show Edit applies to other project settings.")
+    let hint = text_line(root, 20.0, 576.0, 640.0)
+    face_at(root, mut faces, 20.0, 597.0, 640.0, "Playlist edits are saved immediately. Undo Show Edit applies to other project settings.")
     PlaylistPage { faces, root, progress, clock, current, next, when, offset, from, buttons, order, lines,
-        selection, mode, id, source, length, effect, fade, enabled, media, hint }
+        selection, mode, id, source, length, effect, fade, enabled, media, hint,
+        starts, start_at, start_zone, start_days, start_entry, start_busy, start_late, next_start }
 }
 
 priv fn playlist_row_name(view: freemix.studio_admin.OutputView, row: freemix.protocol.WirePlaylistEntry) -> str {

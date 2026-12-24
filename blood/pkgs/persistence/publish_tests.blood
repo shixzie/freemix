@@ -1,0 +1,82 @@
+namespace freemix.persistence
+
+priv fn pub_cube(name: str) -> str { "TITLE \"${name}\"\nLUT_1D_SIZE 2\n0 0 0\n1 1 1\n" }
+
+test "publish: a new name is given once, and the loser changes nothing and leaves nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("fm-publish")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let path = std.path.join(dir, "one.txt")
+        assert publish_new(path, std.bytes.of_str("first"), 0o600)?
+        assert !publish_new(path, std.bytes.of_str("second"), 0o600)?
+        assert !create_exclusive(path, std.bytes.of_str("third"), 0o600)?
+        assert std.sys.Fs.read_text(path)? == "first" && std.sys.Fs.list(dir)?.len() == 1
+        assert std.sys.Fs.lstat(path)?.mode & 0o777 == 0o600
+        // A dead link has the name too.
+        let link = std.path.join(dir, "two.txt")
+        std.sys.Fs.symlink("nowhere", link)?
+        assert !publish_new(link, std.bytes.of_str("x"), 0o600)?
+        assert std.sys.Fs.read_link(link)? == "nowhere"
+    }
+}
+
+test "publish: tasks racing for one name on a real disk have one winner" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("fm-race")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let root = std.path.join(dir, "race.freemix")
+        std.sys.Fs.create_dir(root)?
+        provide { std.tasks.PoolTasks } {
+            for name in 1..=40u64 {
+                let won = std.tasks.for_n_bounded<bool>(8, 8) { i =>
+                    match (try store_lut(root, name, pub_cube("w${i}"), false)) { .Ok(_) => true, .Err(_) => false }
+                }
+                let count = 0u64
+                let winner = 0u64
+                for i in 0..won.len() { if won[i] { count += 1; winner = i } }
+                assert count == 1
+                assert load_lut(root, name, .None, .None)?.0 == pub_cube("w${winner}")
+            }
+        }
+        assert std.sys.Fs.list(luts_root(root))?.len() == 40
+    }
+}
+
+test "publish: names in use are refused with their own error" {
+    provide { std.sys.MemFs } {
+        let root = "names.freemix"
+        let _ = store_lut(root, 1, pub_cube("a"), false)?
+        let _ = store_lut(root, 1, pub_cube("a"), false)?
+        assert (try store_lut(root, 1, pub_cube("b"), false)) is .Err(.LutAlreadyExists { .. })
+        let _ = store_lut(root, 1, pub_cube("b"), true)?
+        assert load_lut(root, 1, .None, .None)?.0 == pub_cube("b")
+    }
+}
+
+test "publish: only the holder of the writer lock clears killed stages, and nothing else goes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("fm-sweep")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let root = std.path.join(dir, "sweep.freemix")
+        std.sys.Fs.make_dir_all(journal_directory(root))?
+        let stage = std.path.join(root, ".project.json.blood-tmp-12-345")
+        let other = std.path.join(journal_directory(root), ".journal.log.blood-tmp-1-2")
+        let mine = std.path.join(root, ".notes.blood-tmp-draft")
+        for path in [stage.clone(), other.clone(), mine.clone()] { std.sys.Fs.write(path, std.bytes.of_str("x"))? }
+        let quiet = lock_project_writer(root, false)?
+        let kept = (try std.sys.Fs.exists(stage)) == .Ok(true) && (try std.sys.Fs.exists(other)) == .Ok(true)
+        let refused = match (try lock_project_writer(root)) {
+            .Ok(second) => { std.sys.Fs.close_quiet(move second); false },
+            .Err(_) => true,
+        }
+        let still = (try std.sys.Fs.exists(stage)) == .Ok(true)
+        std.sys.Fs.close_quiet(move quiet)
+        assert kept && refused && still
+        let lock = lock_project_writer(root)?
+        std.sys.Fs.close_quiet(move lock)
+        assert !std.sys.Fs.exists(stage)? && !std.sys.Fs.exists(other)? && std.sys.Fs.exists(mine)?
+    }
+}

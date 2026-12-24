@@ -139,6 +139,7 @@ priv fn plan_iso(
         let spec = sink_spec(p, config, file_target(grant.path, launch.wav == .Some(true), 1)?,
             (launch.kbps ?? 6000).to_u32(), 160)
         spec.queue_frames = queue
+        if launch.codec is .Some(codec) { spec.encoder = freemix.live_sink.sink_encoder(codec, config.video_toolbox) }
         spec.recording = .Some(freemix.live_sink.RecordPlan { fallback: reserved.fallback.clone(), minimum_free: SPACE_FLOOR })
         lanes.push(freemix.live_sink.IsoLane {
             camera: freemix.live_sink.IsoFeed { input: grant.input, generation: 0 }, spec: spec.clone(),
@@ -215,7 +216,12 @@ priv fn prepare_iso(
     let seen: Vec<str> = []
     for plan in plans {
         let id = plan.source.input
-        caps.require_spec(plan.spec) catch { error => fail input_error(id, iso_sink_token(error)) }
+        caps.require_spec(plan.spec) catch { error => {
+            if error is .Missing { .. } && !caps.has_encoder(plan.spec.encoder) {
+                fail input_error(id, "encoder_unsupported: this FFmpeg has no working ${plan.spec.encoder.name()} encoder")
+            }
+            fail input_error(id, iso_sink_token(error))
+        } }
         let .File { path, wav, .. } = plan.spec.target else { continue }
         iso_new_path(path, mut seen, id)?
         if wav is .Some(sidecar) { iso_new_path(sidecar, mut seen, id)? }

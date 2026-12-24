@@ -1,0 +1,94 @@
+namespace freemix.record
+
+// FFmpeg stores a file's timecode as one sample in the first fragment. When a
+// recording moves to another disk, the next file starts with a later fragment
+// and would have a timecode track without a label. These functions read that
+// sample and add a new one.
+
+priv fn tc_track(tracks: [Fmp4TrackInfo]) -> Option<Fmp4TrackInfo> {
+    for t in tracks { if t.handler == "tmcd" { return .Some(t.clone()) } }
+    .None
+}
+
+/// Rescales a decode time, rounding down.
+priv fn tc_scale(time: u64, from: u64, to: u64) -> u64 { time / from * to + time % from * to / from }
+
+/// `unit` is one whole fragment, as `Fmp4Framer` returns it with `fragment`
+/// and `tracks`. Answers the same fragment with a timecode sample for frame
+/// `number`, or `.None` when it already has one or the movie has no timecode track.
+pub fn stamp_fragment(unit: [u8], fragment: Fmp4ParsedFragment, tracks: [Fmp4TrackInfo], number: u64) -> Option<Vec<u8>> {
+    let .Some(lane) = tc_track(tracks) else { return .None }
+    if (fragment.tracks.any { t => t.track_id == lane.track_id }) || number > 0x7FFF_FFFF { return .None }
+    let head = fragment.mdat_offset
+    let end = fragment.mdat_payload_offset + fragment.mdat_payload_size
+    // Only the compact box headers that both muxers here write.
+    if fragment.offset != 0 || end != unit.len() || fragment.mdat_payload_offset != head + 8 || head > MAX_FMP4_BOX_BYTES ||
+        std.bytes.load_u32_be(unit, 0).to_u64() != head { return .None }
+    let start = 0u64
+    let length = 1u64
+    for run in fragment.tracks {
+        for t in tracks {
+            if t.track_id != run.track_id || t.handler != "vide" { continue }
+            start = tc_scale(run.base_decode_time, t.timescale.to_u64(), lane.timescale.to_u64())
+            let sum = 0u64
+            for d in run.sample_durations { sum += d.to_u64() }
+            length = std.num.clamp<u64>(tc_scale(sum, t.timescale.to_u64(), lane.timescale.to_u64()), 1, 0x7FFF_FFFF)
+        }
+    }
+    let sample = [Fmp4Sample { duration: length.to_u32(), size: 4, flags: FMP4_SAMPLE_FLAG_KEYFRAME }]
+    let added = tc_traf(lane.track_id, start, sample, 0).len()
+    let out = std.bytes.Bytes.with_capacity(unit.len() + added + 4)
+    out.push_bytes(unit[0..head])
+    // The payload now lies further from the start of the moof.
+    let moved = tc_runs(unit, head) catch { _ => return .None }
+    for at in moved { out.put_u32_be(at, std.bytes.load_u32_be(unit, at) + added.to_u32()) }
+    out.push_bytes(tc_traf(lane.track_id, start, sample, (end + added).to_u32()))
+    out.put_u32_be(0, (head + added).to_u32())
+    out.push_u32_be((fragment.mdat_payload_size + 12).to_u32())
+    out.push_bytes(unit[head + 4..end])
+    out.push_u32_be(number.to_u32())
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn tc_traf(track: u32, start: u64, sample: [Fmp4Sample], offset: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(96)
+    let at = begin_box(mut out, b"traf")
+    let head = begin_box(mut out, b"tfhd")
+    push_fullbox_header(mut out, 0, 0x020000)
+    out.push_u32_be(track)
+    end_box(mut out, head)
+    let time = begin_box(mut out, b"tfdt")
+    push_fullbox_header(mut out, 1, 0)
+    out.push_u64_be(start)
+    end_box(mut out, time)
+    append_trun(mut out, sample, offset)
+    end_box(mut out, at)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Where each trun of the moof at 0 keeps its data offset. The parser has
+/// already required that field.
+priv fn tc_runs(bytes: [u8], end: u64) -> Vec<u64> fails { RecError } {
+    let out: Vec<u64> = []
+    for child in scan_children(bytes, 8, end)? {
+        if child.kind != "traf" { continue }
+        for box in scan_children(bytes, child.offset + child.header_size, child.offset + child.size)? {
+            if box.kind == "trun" { out.push(box.offset + box.header_size + 8) }
+        }
+    }
+    out
+}
+
+/// The frame number in a movie's timecode track. `head` holds at least its
+/// first two units; a file without a timecode answers `.None`.
+pub fn movie_timecode(head: [u8]) -> Option<u64> {
+    let scan = scan_fmp4(head)
+    let .Some(lane) = tc_track(scan.tracks) else { return .None }
+    if scan.fragments.is_empty() { return .None }
+    let first = scan.fragments[0]
+    for run in first.tracks {
+        if run.track_id != lane.track_id || run.sample_bytes != 4 { continue }
+        return .Some(std.bytes.load_u32_be(head, first.offset + run.data_offset).to_u64())
+    }
+    .None
+}

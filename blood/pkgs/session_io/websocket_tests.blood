@@ -190,7 +190,7 @@ priv fn lan_status(viewers: u8) -> freemix.protocol.ServerMessage {
 
 test "websocket session: upgrades check host, handshake, origin and credential before admission" {
     provide { WebRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
-        freemix.server.SessionServer.Memory, SessionIo.Live(Config {}) } {
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config {}) } {
         let _ = freemix.server.SessionServer.mark_ready()?
         let good = browser_head("viewer", "https://desk.local:8443")
         let bearer = std.text.replace(good, "Origin: https://desk.local:8443\r\n", "Authorization: Bearer viewer\r\n")
@@ -257,7 +257,7 @@ test "websocket session: a parsed http request keeps its repeated headers" {
 
 test "websocket session: records, commands, fragments, pings, fan-out, status and resume" {
     provide { WebRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
-        freemix.server.SessionServer.Memory, SessionIo.Live(Config {}) } {
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config {}) } {
         let _ = freemix.server.SessionServer.mark_ready()?
         let viewer = started("viewer", 0)
         let greeting = text_frame(hello(.None)?)
@@ -326,7 +326,7 @@ test "websocket session: records, commands, fragments, pings, fan-out, status an
 
 test "websocket session: violations close with the right code and run nothing" {
     provide { WebRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
-        freemix.server.SessionServer.Memory, SessionIo.Live(Config {}) } {
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config {}) } {
         let _ = freemix.server.SessionServer.mark_ready()?
         let cut = std.bytes.of_str(cut_line("cut1")?)
         let half = client_frame(false, 1, "{")
@@ -379,7 +379,7 @@ test "websocket session: violations close with the right code and run nothing" {
 
 test "websocket session: a stalled client is bounded, coalesced and dropped" {
     provide { WebRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
-        freemix.server.SessionServer.Memory, SessionIo.Live(Config {}) } {
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config {}) } {
         let _ = freemix.server.SessionServer.mark_ready()?
         let slow = started("viewer", 0)
         assert SessionIo.feed(slow, text_frame(hello(.None)?)) is .Some(_)
@@ -416,8 +416,8 @@ priv fn staff() -> Vec<freemix.api.TokenBinding> {
 }
 
 test "websocket session: revocation discards buffered output, and capacity is bounded after authentication" {
-    provide { WebRig, freemix.api.TokenAuthenticator.Memory(staff()), BearerRoles, Revoker, freemix.server.NoMediaHost } {
-        provide { freemix.server.SessionServer.Managed(freemix.server.ServerCore.default()), SessionIo.Live(Config {}) } {
+    provide { WebRig, freemix.api.TokenAuthenticator.Memory(staff()), BearerRoles, Revoker } {
+        provide { freemix.server.SessionServer.Managed(freemix.server.ServerCore.default()), freemix.server.NoMediaHost, SessionIo.Live(Config {}) } {
             let _ = freemix.server.SessionServer.mark_ready()?
             let admin = freemix.server.SessionServer.connect("admin", 0)?.session_id
             let ask = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
@@ -461,7 +461,7 @@ test "websocket session: revocation discards buffered output, and capacity is bo
 
 test "websocket session: an adopted socket survives partial writes, early bytes and a clean close" {
     provide { WebRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
-        freemix.server.SessionServer.Memory, SessionIo.Live(Config {}) } {
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config {}) } {
         let _ = freemix.server.SessionServer.mark_ready()?
         let .Ok(accept) = offer(browser_head("operator", "https://desk.local:8443"), 0) else { assert false; return }
         let early = text_frame(hello(.None)?)

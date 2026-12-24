@@ -1,0 +1,274 @@
+/// UNAUDITED. AES-128 encryption in counter mode for SRTP's AES-CM (RFC 3711 §4.1.1).
+///
+/// `std.crypto` offers AES only inside GCM, whose counter cannot start where AES-CM needs it, so
+/// this file holds the one missing primitive. It is bitsliced: eight 64-bit planes carry four
+/// blocks, the S-box is the Boyar-Peralta depth-16 circuit (IACR 2011/332), and nothing branches
+/// or indexes on key or data. Compilers and hardware can still undo that; no timing analysis has
+/// been done. Checked against FIPS-197 and RFC 3711 Appendix B.
+namespace freemix.network
+
+/// An expanded AES-128 key. No `Show`: it is the key.
+pub struct SrtpAes128 {
+    priv planes: [u64; 88]
+}
+
+pub fn SrtpAes128.new(key: [u8]) -> SrtpAes128 requires key.len == 16 {
+    let bytes: [u8; 176] = [0; 176]
+    for i in 0..16 { bytes[i] = key[i] }
+    let rc: u8 = 1
+    for i in 4..44 {
+        let word: [u8; 4] = [0; 4]
+        for k in 0..4 { word[k] = bytes[4 * (i - 1) + k] }
+        if i % 4 == 0 {
+            let turned: [u8; 4] = [word[1], word[2], word[3], word[0]]
+            word = srtp_aes_sub_word(turned)
+            word[0] = word[0] ^ rc
+            rc = if rc == 0x80 { 0x1b } else { rc << 1 }
+        }
+        for k in 0..4 { bytes[4 * i + k] = bytes[4 * (i - 4) + k] ^ word[k] }
+    }
+    let planes: [u64; 88] = [0; 88]
+    for r in 0..11 {
+        let four: [u8; 64] = [0; 64]
+        for i in 0..64 { four[i] = bytes[16 * r + i % 16] }
+        let q = srtp_aes_load(four)
+        for j in 0..8 { planes[8 * r + j] = q[j] }
+        std.mem.volatile_zero(mut four)
+    }
+    std.mem.volatile_zero(mut bytes)
+    SrtpAes128 { planes }
+}
+
+/// Best effort: overwrites the round keys.
+pub fn SrtpAes128.wipe(mut k: SrtpAes128) -> () {
+    let seen: u64 = 0
+    for i in 0..88 { k.planes[i] = 0u64.black_box() }
+    for i in 0..88 { seen = seen | k.planes[i.black_box()] }
+    let _ = seen.black_box()
+}
+
+/// Encrypts four consecutive blocks in place.
+pub fn SrtpAes128.encrypt4(k: SrtpAes128, mut blocks: [u8; 64]) -> () {
+    let q = srtp_aes_load(blocks)
+    for j in 0..8 { q[j] = q[j] ^ k.planes[j] }
+    for r in 1..10 {
+        srtp_aes_sub(mut q)
+        srtp_aes_shift(mut q)
+        srtp_aes_mix(mut q)
+        for j in 0..8 { q[j] = q[j] ^ k.planes[8 * r + j] }
+    }
+    srtp_aes_sub(mut q)
+    srtp_aes_shift(mut q)
+    for j in 0..8 { q[j] = q[j] ^ k.planes[80 + j] }
+    srtp_aes_store(q, mut blocks)
+}
+
+/// XORs `data` with the AES-CM keystream starting `first` blocks in. `iv` is the 128-bit counter
+/// block whose low 16 bits are zero (RFC 3711 §4.1.1); the block counter fills them, so a call
+/// must stay inside 2^16 blocks.
+pub fn SrtpAes128.counter_xor(k: SrtpAes128, iv: [u8; 16], first: u64, mut data: [u8]) -> ()
+    requires first <= 65_535 && data.len <= (65_536 - first) * 16 {
+    let at: u64 = 0
+    let counter = first
+    while at < data.len {
+        let stream: [u8; 64] = [0; 64]
+        for b in 0..4 {
+            for i in 0..14 { stream[16 * b + i] = iv[i] }
+            let n = (counter + b) & 0xffff
+            stream[16 * b + 14] = (n >> 8).to_u8()
+            stream[16 * b + 15] = (n & 0xff).to_u8()
+        }
+        k.encrypt4(mut stream)
+        let take = if data.len - at < 64 { data.len - at } else { 64 }
+        for i in 0..take { data[at + i] = data[at + i] ^ stream[i] }
+        std.mem.volatile_zero(mut stream)
+        at += take
+        counter += 4
+    }
+}
+
+/// Transposes the 8x8 bit matrix in a word: bit j of byte k becomes bit k of byte j.
+@inline
+priv fn srtp_aes_turn(x0: u64) -> u64 {
+    let x = x0
+    let t = (x ^ (x >> 7)) & 0x00aa00aa00aa00aa
+    x = x ^ t ^ (t << 7)
+    t = (x ^ (x >> 14)) & 0x0000cccc0000cccc
+    x = x ^ t ^ (t << 14)
+    t = (x ^ (x >> 28)) & 0x00000000f0f0f0f0
+    x ^ t ^ (t << 28)
+}
+
+/// Bit i of plane j is bit j of byte i.
+priv fn srtp_aes_load(bytes: [u8; 64]) -> [u64; 8] {
+    let q: [u64; 8] = [0; 8]
+    for w in 0..8 {
+        let t = srtp_aes_turn(std.bytes.load_u64_le(bytes, 8 * w))
+        for j in 0..8 { q[j] = q[j] | (((t >> (8 * j)) & 0xff) << (8 * w)) }
+    }
+    q
+}
+
+priv fn srtp_aes_store(q: [u64; 8], mut bytes: [u8; 64]) -> () {
+    for w in 0..8 {
+        let t: u64 = 0
+        for j in 0..8 { t = t | (((q[j] >> (8 * w)) & 0xff) << (8 * j)) }
+        let x = srtp_aes_turn(t)
+        for i in 0..8 { bytes[8 * w + i] = ((x >> (8 * i)) & 0xff).to_u8() }
+    }
+}
+
+priv fn srtp_aes_sub_word(word: [u8; 4]) -> [u8; 4] {
+    let four: [u8; 64] = [0; 64]
+    for i in 0..4 { four[i] = word[i] }
+    let q = srtp_aes_load(four)
+    srtp_aes_sub(mut q)
+    srtp_aes_store(q, mut four)
+    let out: [u8; 4] = [four[0], four[1], four[2], four[3]]
+    std.mem.volatile_zero(mut four)
+    out
+}
+
+/// ShiftRows. Each 16-bit lane is a block; bit r + 4c is row r of column c.
+@inline
+priv fn srtp_aes_shift(mut q: [u64; 8]) -> () {
+    for j in 0..8 {
+        let x = q[j]
+        q[j] = (x & 0x1111111111111111)
+            | ((x >> 4) & 0x0222022202220222) | ((x << 12) & 0x2000200020002000)
+            | ((x >> 8) & 0x0044004400440044) | ((x << 8) & 0x4400440044004400)
+            | ((x >> 12) & 0x0008000800080008) | ((x << 4) & 0x8880888088808880)
+    }
+}
+
+/// MixColumns. A nibble is a column, so moving to the next row is a rotation inside nibbles.
+@inline
+priv fn srtp_aes_mix(mut q: [u64; 8]) -> () {
+    let near: [u64; 8] = [0; 8]
+    let pair: [u64; 8] = [0; 8]
+    for j in 0..8 {
+        let x = q[j]
+        near[j] = ((x >> 1) & 0x7777777777777777) | ((x & 0x1111111111111111) << 3)
+        pair[j] = x ^ near[j]
+    }
+    for j in 0..8 {
+        let d = pair[j]
+        let far = ((d >> 2) & 0x3333333333333333) | ((d & 0x3333333333333333) << 2)
+        let doubled = if j == 0 { pair[7] } else if j == 1 || j == 3 || j == 4 { pair[j - 1] ^ pair[7] } else { pair[j - 1] }
+        q[j] = doubled ^ near[j] ^ far
+    }
+}
+
+/// SubBytes: Boyar and Peralta's circuit, whose x0 and s0 are the high bit.
+priv fn srtp_aes_sub(mut q: [u64; 8]) -> () {
+    let x0 = q[7]
+    let x1 = q[6]
+    let x2 = q[5]
+    let x3 = q[4]
+    let x4 = q[3]
+    let x5 = q[2]
+    let x6 = q[1]
+    let x7 = q[0]
+    let y14 = x3 ^ x5
+    let y13 = x0 ^ x6
+    let y9 = x0 ^ x3
+    let y8 = x0 ^ x5
+    let t0 = x1 ^ x2
+    let y1 = t0 ^ x7
+    let y4 = y1 ^ x3
+    let y12 = y13 ^ y14
+    let y2 = y1 ^ x0
+    let y5 = y1 ^ x6
+    let y3 = y5 ^ y8
+    let t1 = x4 ^ y12
+    let y15 = t1 ^ x5
+    let y20 = t1 ^ x1
+    let y6 = y15 ^ x7
+    let y10 = y15 ^ t0
+    let y11 = y20 ^ y9
+    let y7 = x7 ^ y11
+    let y17 = y10 ^ y11
+    let y19 = y10 ^ y8
+    let y16 = t0 ^ y11
+    let y21 = y13 ^ y16
+    let y18 = x0 ^ y16
+    let t2 = y12 & y15
+    let t4 = (y3 & y6) ^ t2
+    let t6 = (y4 & x7) ^ t2
+    let t7 = y13 & y16
+    let t9 = (y5 & y1) ^ t7
+    let t11 = (y2 & y7) ^ t7
+    let t12 = y9 & y11
+    let t14 = (y14 & y17) ^ t12
+    let t16 = (y8 & y10) ^ t12
+    let t21 = t4 ^ t14 ^ y20
+    let t22 = t6 ^ t16 ^ y19
+    let t23 = t9 ^ t14 ^ y21
+    let t24 = t11 ^ t16 ^ y18
+    let t25 = t21 ^ t22
+    let t26 = t21 & t23
+    let t27 = t24 ^ t26
+    let t29 = (t25 & t27) ^ t22
+    let t30 = t23 ^ t24
+    let t33 = ((t22 ^ t26) & t30) ^ t24
+    let t34 = t23 ^ t33
+    let t35 = t27 ^ t33
+    let t36 = t24 & t35
+    let t37 = t36 ^ t34
+    let t38 = t27 ^ t36
+    let t40 = t25 ^ (t29 & t38)
+    let t41 = t40 ^ t37
+    let t42 = t29 ^ t33
+    let t43 = t29 ^ t40
+    let t44 = t33 ^ t37
+    let t45 = t42 ^ t41
+    let z0 = t44 & y15
+    let z1 = t37 & y6
+    let z2 = t33 & x7
+    let z3 = t43 & y16
+    let z4 = t40 & y1
+    let z5 = t29 & y7
+    let z6 = t42 & y11
+    let z7 = t45 & y17
+    let z8 = t41 & y10
+    let z9 = t44 & y12
+    let z10 = t37 & y3
+    let z11 = t33 & y4
+    let z12 = t43 & y13
+    let z13 = t40 & y5
+    let z14 = t29 & y2
+    let z15 = t42 & y9
+    let z16 = t45 & y14
+    let z17 = t41 & y8
+    let t46 = z15 ^ z16
+    let t47 = z10 ^ z11
+    let t48 = z5 ^ z13
+    let t49 = z9 ^ z10
+    let t50 = z2 ^ z12
+    let t51 = z2 ^ z5
+    let t52 = z7 ^ z8
+    let t53 = z0 ^ z3
+    let t54 = z6 ^ z7
+    let t55 = z16 ^ z17
+    let t56 = z12 ^ t48
+    let t57 = t50 ^ t53
+    let t58 = z4 ^ t46
+    let t59 = z3 ^ t54
+    let t60 = t46 ^ t57
+    let t61 = z14 ^ t57
+    let t62 = t52 ^ t58
+    let t63 = t49 ^ t58
+    let t64 = z4 ^ t59
+    let t65 = t61 ^ t62
+    let t66 = z1 ^ t63
+    let t67 = t64 ^ t65
+    let s3 = t53 ^ t66
+    q[7] = t59 ^ t63
+    q[6] = ~(t64 ^ s3)
+    q[5] = ~(t55 ^ t67)
+    q[4] = s3
+    q[3] = t51 ^ t66
+    q[2] = t47 ^ t65
+    q[1] = ~(t56 ^ t62)
+    q[0] = ~(t48 ^ t60)
+}

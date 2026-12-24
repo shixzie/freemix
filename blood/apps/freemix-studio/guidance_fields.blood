@@ -164,6 +164,7 @@ priv fn guide_fields() -> Vec<GuideEntry> {
     channel_patch_fields(mut out)
     guide_media_fields(mut out)
     guide_desk_page_fields(mut out)
+    browser_desk_fields(mut out)
     guide_production_fields(mut out)
     settings_guide_fields(mut out)
     guide_author_fields(mut out)

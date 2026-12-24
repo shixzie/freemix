@@ -1,0 +1,54 @@
+namespace freemix.control
+
+// Guests' calls and the active speaker on their way to the trigger rules
+// (IN-027), and what stops a rule that changes the speaker from feeding
+// itself.
+//
+// The host calls `observe_trigger_people` once a tick, after the mix. Matches
+// wait in the watch and act in the next tick, like those of a recorded deck.
+//
+// An action that opens or closes a microphone is heard only later, in the
+// levels, where its command is long over. So the change of speaker counts as
+// caused by the last such action for a while, and gets its depth in the chain
+// plus one. `MAX_INPUT_TRIGGER_DEPTH` then ends the loop as it ends any other.
+// Rules that only switch pictures leave no echo and follow a conversation for
+// as long as it lasts. Sound that a cue or script changes later has none
+// either; there only the speaker's own hold bounds the rate.
+
+/// Longer than a meter takes to fall silent and the speaker's release.
+pub const INPUT_TRIGGER_ECHO_MS: u64 = 5_000
+
+@derive(Copy, Eq, Show)
+priv struct TriggerEcho {
+    depth: u64 = 0
+    until: u64 = 0
+}
+
+priv fn trigger_echo_depth(echo: TriggerEcho, frame: u64) -> u64 { if frame <= echo.until { echo.depth } else { 0 } }
+
+priv fn note_trigger_echo(mut echo: TriggerEcho, core: ControlCore, depth: u64, frame: u64) {
+    let rate = freemix.engine.authority_show_view(core.engine).frame_rate
+    let frames = INPUT_TRIGGER_ECHO_MS * rate.num / std.num.max(1_000 * rate.den, 1)
+    echo.depth = std.num.max(depth, trigger_echo_depth(echo, frame))
+    echo.until = frame.saturating_add(frames)
+}
+
+priv fn trigger_speaker_controls(core: ControlCore) -> freemix.engine.SpeakerControls {
+    let mix = core.project_template.automix
+    core.input_watch.speaker_controls(freemix.engine.authority_show_view(core.engine), mix.enabled && mix.master_afv)
+}
+
+/// Whether the levels matter now. The host may pass none while it is false.
+pub fn ControlCore.wants_trigger_levels(core: ControlCore) -> bool {
+    core.input_watch.wants_levels(freemix.engine.authority_show_view(core.engine))
+}
+
+/// `levels` is None for a tick that was not mixed: that is no silence.
+pub fn ControlCore.observe_trigger_people(mut core: ControlCore, calls: [freemix.engine.InputTriggerCall],
+    levels: Option<Vec<freemix.engine.InputTriggerLevel>>) {
+    let (frame, now_ms) = (core.now_frame, core.now_ms)
+    core.input_watch.observe_calls(freemix.engine.authority_show_view(core.engine), calls, frame)
+    if levels is .Some(rows) {
+        core.input_watch.observe_levels(freemix.engine.authority_show_view(core.engine), rows.view_of(), frame, now_ms)
+    }
+}

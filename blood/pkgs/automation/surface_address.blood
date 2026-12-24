@@ -1,0 +1,54 @@
+namespace freemix.automation
+
+// Where a surface file lets feedback and tally go. An address is a dotted
+// quad with a port, written one way only. A name would need DNS and is refused.
+
+/// Addresses that one device or tally output may send to.
+pub const SURFACE_MAX_ADDRESSES: u64 = 8
+
+/// Whether an address may reach more than one machine. A subnet's size is not
+/// known here, so every address that ends in 255 counts; the socket refuses
+/// other subnet broadcasts unless the file allows a group.
+pub fn surface_address_is_group(at: std.sys.SocketAddr) -> bool {
+    let .V4 { ip, .. } = at else { return true }
+    let bits = ip.bits()
+    (bits >> 28) >= 14 || (bits & 0xFF) == 0xFF
+}
+
+pub fn surface_address(text: str, group: bool) -> Option<std.sys.SocketAddr> {
+    let found: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(text)
+    let .Some(at) = found else { return .None }
+    let .V4 { ip, port } = at else { return .None }
+    if port == 0 || at.text() != text { return .None }
+    let first = ip.bits() >> 24
+    // "This network", and the reserved block apart from the broadcast address.
+    if first == 0 || (first >= 240 && ip.bits() != 0xFFFF_FFFF) { return .None }
+    if surface_address_is_group(at) && !group { return .None }
+    .Some(at)
+}
+
+/// All of them, or nothing when one is not allowed or is repeated.
+priv fn surface_addresses(rows: [str], group: bool) -> Option<Vec<std.sys.SocketAddr>> {
+    if rows.is_empty() || rows.len() > SURFACE_MAX_ADDRESSES { return .None }
+    let out: Vec<std.sys.SocketAddr> = []
+    for row in rows {
+        let .Some(at) = surface_address(row, group) else { return .None }
+        if out.contains(at) { return .None }
+        out.push(at)
+    }
+    .Some(out)
+}
+
+priv fn surface_addresses_meet(a: [std.sys.SocketAddr], b: [std.sys.SocketAddr]) -> bool {
+    for x in a { for y in b { if x == y { return true } } }
+    false
+}
+
+/// Every address the link sends to.
+pub fn SurfaceLink.addresses(link: SurfaceLink) -> Vec<std.sys.SocketAddr> {
+    match link {
+        .Midi { .. } => []
+        .Osc { port } => [std.sys.SocketAddr.localhost(port)]
+        .OscTo { to, .. } => to.clone()
+    }
+}

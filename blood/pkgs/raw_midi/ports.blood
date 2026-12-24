@@ -1,0 +1,223 @@
+namespace freemix.raw_midi
+
+// Raw MIDI ports. Every descriptor is non-blocking and every call does a
+// bounded amount of work, so the caller's thread never waits for a device.
+// One thread at a time.
+
+/// Whole messages given out in one call.
+pub const RAW_TAKE_EVENTS: u64 = 256
+priv const RAW_READ_BYTES: u64 = 512
+priv const RAW_READS: u64 = 4
+priv const RAW_WRITES: u64 = 64
+priv const RAW_O_NOCTTY: i32 = 0x100
+
+@derive(Copy, Eq, Show)
+pub enum RawEvent {
+    /// One whole channel message from the input connected with `tag`.
+    Short { tag: u64, count: u64, first: u8, second: u8, third: u8 }
+    /// The device behind this endpoint went away, or fell so far behind that
+    /// the kernel dropped some of its input.
+    Changed { id: u32 }
+}
+
+priv struct RawInput { id: u32, fd: i32, tag: u64, parser: freemix.automation.MidiParser }
+priv struct RawOutput { id: u32, fd: i32, box: RawOutbox }
+
+pub struct RawPorts {
+    pub place: RawPlace
+    priv endpoints: Vec<RawEndpoint> = []
+    priv inputs: Vec<RawInput> = []
+    priv outputs: Vec<RawOutput> = []
+    /// Whole messages, oldest first. Nothing is read while they are many, so
+    /// input waits in the kernel, which says when it had to drop some.
+    priv queue: Vec<RawEvent> = []
+    /// Bytes the kernel dropped.
+    pub lost: u64 = 0
+    /// Bytes that were no MIDI message.
+    pub garbage: u64 = 0
+    /// Messages replaced on outputs that have ended.
+    priv replaced_before: u64 = 0
+}
+
+pub fn RawPorts.new(place: RawPlace) -> RawPorts { RawPorts { place: RawPlace { devices: place.devices.clone(), cards: place.cards.clone() } } }
+
+priv fn raw_open(path: str, input: bool) -> Option<i32> needs { std.os.Libc } {
+    if !(std.os.target() is .Linux) { return .None }
+    let way = if input { std.os.O_RDONLY } else { std.os.O_WRONLY }
+    let fd = std.os.Libc.open(path, way | std.os.O_NONBLOCK | std.os.O_CLOEXEC | RAW_O_NOCTTY, 0) catch { _ => return .None }
+    raw_size_buffer(fd, input)
+    .Some(fd)
+}
+
+priv fn raw_shut(fd: i32) needs { std.os.Libc } { std.os.close_quiet(std.os.from_raw(fd)) }
+
+/// What is plugged in now. Ports of what is gone are closed.
+pub fn RawPorts.scan(mut p: RawPorts) -> Vec<RawEndpoint> needs { std.os.Libc, std.sys.Fs } {
+    p.endpoints = raw_endpoints(p.place)
+    let here: Vec<u32> = []
+    for row in p.endpoints { here.push(row.id) }
+    let at: u64 = 0
+    while at < p.inputs.len() {
+        let id = p.inputs[at].id
+        if here.contains(id) { at += 1 } else { p.end_input(id) }
+    }
+    at = 0
+    while at < p.outputs.len() {
+        let id = p.outputs[at].id
+        if here.contains(id) { at += 1 } else { p.end_output(id) }
+    }
+    p.endpoints.clone()
+}
+
+priv fn RawPorts.path(p: RawPorts, id: u32, input: bool) -> Option<str> {
+    for row in p.endpoints { if row.id == id && row.input == input { return .Some(row.path.clone()) } }
+    .None
+}
+
+/// False when it is gone, or another program holds it.
+pub fn RawPorts.connect(mut p: RawPorts, id: u32, tag: u64) -> bool needs { std.os.Libc } {
+    p.end_input(id)
+    let .Some(path) = p.path(id, true) else { return false }
+    let .Some(fd) = raw_open(path, true) else { return false }
+    p.inputs.push(RawInput { id, fd, tag, parser: freemix.automation.MidiParser.default_parser() })
+    true
+}
+
+pub fn RawPorts.end_input(mut p: RawPorts, id: u32) needs { std.os.Libc } {
+    let .Some(at) = p.inputs.find_index({ row => row.id == id }) else { return }
+    raw_shut(p.inputs[at].fd)
+    p.inputs.retain { row => row.id != id }
+}
+
+pub fn RawPorts.end_output(mut p: RawPorts, id: u32) needs { std.os.Libc } {
+    let .Some(at) = p.outputs.find_index({ row => row.id == id }) else { return }
+    p.replaced_before += p.outputs[at].box.replaced
+    raw_shut(p.outputs[at].fd)
+    p.outputs.retain { row => row.id != id }
+}
+
+/// Feeds one read to the parser. System exclusive, clock and other system
+/// messages end here: nothing above uses them.
+priv fn raw_feed(mut input: RawInput, bytes: [u8], mut queue: Vec<RawEvent>) -> u64 {
+    let garbage: u64 = 0
+    for item in input.parser.feed(bytes) {
+        let .Ok(message) = item else {
+            garbage += 1
+            continue
+        }
+        let .Ok(raw) = (try message.encode()) else { continue }
+        let count = raw.len()
+        if count < 2 || count > 3 || raw[0] >= 0xF0 { continue }
+        queue.push(.Short { tag: input.tag, count, first: raw[0], second: raw[1], third: if count == 3 { raw[2] } else { 0 } })
+    }
+    garbage
+}
+
+/// Some bytes, or nothing yet, or the device is gone.
+priv enum RawRead { Some(u64), Empty, Gone }
+
+priv fn raw_read(fd: i32, mut into: [u8]) -> RawRead needs { std.os.Libc } {
+    try {
+        let count = std.os.Libc.read(fd, mut into)?
+        if count <= 0 { RawRead.Gone } else { RawRead.Some(count.to_u64()) }
+    } catch { std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { RawRead.Empty } else { RawRead.Gone } }
+}
+
+/// Reads what is there and writes what waits. At most `RAW_TAKE_EVENTS`.
+pub fn RawPorts.take(mut p: RawPorts) -> Vec<RawEvent> needs { std.os.Libc } {
+    let gone: Vec<u32> = []
+    let bytes: [u8; 512] = [0u8; 512]
+    for i in 0..p.inputs.len() {
+        // The kernel's count first: what is read after a gap must not join what came before it.
+        let lost = raw_lost(p.inputs[i].fd)
+        if lost > 0 {
+            p.lost += lost
+            gone.push(p.inputs[i].id)
+            continue
+        }
+        for _ in 0..RAW_READS {
+            if p.queue.len() >= RAW_TAKE_EVENTS { break }
+            match raw_read(p.inputs[i].fd, mut bytes) {
+                .Some(count) => {
+                    p.garbage += raw_feed(mut p.inputs[i], bytes[0..count], mut p.queue)
+                    if count < RAW_READ_BYTES { break }
+                }
+                .Empty => break
+                .Gone => {
+                    gone.push(p.inputs[i].id)
+                    break
+                }
+            }
+        }
+    }
+    for id in gone {
+        p.end_input(id)
+        p.queue.push(.Changed { id })
+    }
+    p.flush()
+    let count = std.num.min(p.queue.len(), RAW_TAKE_EVENTS)
+    let out = p.queue.view_of()[0..count].to_vec()
+    p.queue.drop_front(count)
+    out
+}
+
+/// Puts a message in line and writes what the device takes now.
+pub fn RawPorts.send(mut p: RawPorts, id: u32, bytes: [u8]) -> bool needs { std.os.Libc } {
+    if p.outputs.find_index({ row => row.id == id }).is_none() {
+        let .Some(path) = p.path(id, false) else { return false }
+        let .Some(fd) = raw_open(path, false) else { return false }
+        p.outputs.push(RawOutput { id, fd, box: RawOutbox {} })
+    }
+    let taken = false
+    for i in 0..p.outputs.len() { if p.outputs[i].id == id { taken = p.outputs[i].box.put(bytes) } }
+    p.flush()
+    taken && p.outputs.find_index({ row => row.id == id }).is_some()
+}
+
+/// Bytes the device took, or that it is gone.
+priv fn raw_write(fd: i32, bytes: [u8]) -> RawRead needs { std.os.Libc } {
+    try {
+        let count = std.os.Libc.write(fd, bytes)?
+        if count <= 0 { RawRead.Empty } else { RawRead.Some(count.to_u64()) }
+    } catch { std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { RawRead.Empty } else { RawRead.Gone } }
+}
+
+pub fn RawPorts.flush(mut p: RawPorts) needs { std.os.Libc } {
+    let gone: Vec<u32> = []
+    for i in 0..p.outputs.len() {
+        for _ in 0..RAW_WRITES {
+            let next = p.outputs[i].box.next()
+            if next.is_empty() { break }
+            match raw_write(p.outputs[i].fd, next.view_of()) {
+                .Some(count) => p.outputs[i].box.wrote(count)
+                .Empty => break
+                .Gone => {
+                    gone.push(p.outputs[i].id)
+                    break
+                }
+            }
+        }
+    }
+    for id in gone {
+        p.end_output(id)
+        p.queue.push(.Changed { id })
+    }
+}
+
+/// Messages a newer one replaced before the device took them.
+pub fn RawPorts.replaced(p: RawPorts) -> u64 {
+    let out = p.replaced_before
+    for row in p.outputs { out += row.box.replaced }
+    out
+}
+
+/// Writes what it still can, then ends every port.
+pub fn RawPorts.close(mut p: RawPorts) needs { std.os.Libc } {
+    p.flush()
+    for row in p.inputs { raw_shut(row.fd) }
+    for row in p.outputs { raw_shut(row.fd) }
+    p.inputs = []
+    p.outputs = []
+    p.queue = []
+    p.endpoints = []
+}

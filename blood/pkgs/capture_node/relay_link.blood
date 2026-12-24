@@ -6,7 +6,27 @@ namespace freemix.capture_node
 pub enum RelayTrust { Plain, Loopback, Tls }
 
 @derive(Copy, Eq, Show)
-pub enum RelayLinkError { NotOpen, Capacity, Failed, Untrusted }
+pub enum RelayLinkError {
+    NotOpen
+    Capacity
+    Failed
+    /// Not loopback, and nothing to seal it with.
+    Untrusted
+    /// Sealed bytes were changed, repeated, moved or cut, or never came.
+    Broken
+    /// The other end does not have the key it must have.
+    Stranger
+    /// The node proved its key, but nobody has approved it yet.
+    Waiting
+    Revoked
+}
+
+pub fn RelayLinkError.fault(e: RelayLinkError) -> RelayFault {
+    match e {
+        .Untrusted => .Untrusted, .Broken => .Protocol, .Stranger => .Stranger, .Waiting => .Waiting, .Revoked => .Revoked,
+        _ => .Link,
+    }
+}
 
 @derive(Eq, Show)
 pub enum RelayRead {
@@ -15,8 +35,9 @@ pub enum RelayRead {
     Closed
 }
 
+/// `peer` is the key the node proved, over TLS.
 @derive(Copy, Eq, Show)
-pub struct RelayArrival { pub id: u64, pub trust: RelayTrust }
+pub struct RelayArrival { pub id: u64, pub trust: RelayTrust, pub peer: Option<RelayCode> = .None }
 
 /// Nonblocking byte streams. IDs are never reused.
 pub shareable service RelayLink {
@@ -25,29 +46,31 @@ pub shareable service RelayLink {
     fn ready(id: u64) -> Option<RelayTrust> fails { RelayLinkError }
     fn listen(endpoint: BrokerEndpoint) -> u64 fails { RelayLinkError }
     fn port(listener: u64) -> u16 fails { RelayLinkError }
+    /// `Failed` and `NotOpen` concern the listener. Any other error is why one
+    /// caller was turned away.
     fn accept(listener: u64) -> Option<RelayArrival> fails { RelayLinkError }
     /// How many leading bytes were taken; zero means try again later.
     fn send(id: u64, bytes: [u8]) -> u64 fails { RelayLinkError }
     fn recv(id: u64, max_bytes: u64) -> RelayRead fails { RelayLinkError }
     /// Closing an unknown ID does nothing.
     fn close(id: u64)
+
+    /// The studio's decoding worker, which comes with the link. Without one
+    /// `works` is false, and the studio decodes on its own thread.
+    fn works() -> bool { false }
+    fn work_room() -> bool { false }
+    /// Only after `work_room` said yes.
+    fn work_give(move _job: RelayDecode) {}
+    fn work_take() -> Option<RelayDecoded> { .None }
 }
 
-/// A host whose `std.sys.Net` can carry TLS under a listener answers for each
-/// descriptor here. Without one, only loopback works.
-pub shareable service RelaySeal {
-    /// Puts TLS on a listener before anyone can connect. False: it cannot.
-    fn guard(listener: i32) -> bool
-    /// Whether this accepted descriptor carries TLS.
-    fn sealed(raw: i32) -> bool
-}
-
-pub layer RelaySeal.Nothing: RelaySeal {
-    fn guard(_listener: i32) -> bool { false }
-    fn sealed(_raw: i32) -> bool { false }
-}
-
-priv const RELAY_MAX_SOCKETS: u64 = 64
+/// The listener, 32 nodes, everyone at the door, and room for nodes that
+/// return before their old connection is given up.
+priv const RELAY_MAX_SOCKETS: u64 = 128
+/// How long a node waits for a studio to finish the handshake.
+priv const RELAY_GREETING_NS: u64 = 5_000_000_000
+/// One read of sealed bytes: four full records.
+priv const RELAY_SEALED_READ: u64 = 65_624
 
 @derive(Copy)
 priv struct RelaySocket {
@@ -55,12 +78,16 @@ priv struct RelaySocket {
     /// `std.os.Fd` is linear and cannot sit in a mutex.
     raw: i32
     dialing: bool = false
-    loopback: bool = false
+    /// Accepted, but the node has not proved its key.
+    greeting: bool = false
 }
 
 priv struct RelaySockets {
     next: u64 = 1
     rows: Vec<RelaySocket> = []
+    /// The seals of the rows that have one, by ID.
+    wires: Vec<RelayWire>
+    door: RelayDoor = RelayDoor {}
 }
 
 /// Names are never resolved, so a name cannot lead off this machine.
@@ -84,11 +111,32 @@ priv fn relay_socket(t: RelaySockets, id: u64) -> u64 fails { RelayLinkError } {
     fail RelayLinkError.NotOpen
 }
 
-priv fn relay_keep(mut t: RelaySockets, raw: i32, dialing: bool, loopback: bool) -> u64 {
+priv fn relay_keep(mut t: RelaySockets, raw: i32, dialing: bool) -> u64 {
     let id = t.next
     t.next += 1
-    t.rows.push(RelaySocket { id, raw, dialing, loopback })
+    t.rows.push(RelaySocket { id, raw, dialing })
     id
+}
+
+priv fn relay_wire_of(t: RelaySockets, id: u64) -> Option<u64> {
+    let wires = t.wires.view_linear()
+    for i in 0..wires.len { if wires[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Closes a socket and wipes its keys.
+priv fn relay_shut(mut t: RelaySockets, id: u64) needs { std.sys.Net } {
+    t.door.leave(id)
+    for i in 0..t.rows.len() {
+        if t.rows[i].id != id { continue }
+        relay_close_raw(t.rows[i].raw)
+        let _ = t.rows.try_remove(i)
+        break
+    }
+    let .Some(i) = relay_wire_of(t, id) else { return }
+    let last = t.wires.pop_linear() catch { _ => return }
+    if i == t.wires.len_linear() { relay_wire_end(move last) }
+    else { relay_wire_end(std.mem.replace<RelayWire>(mut t.wires[i], move last)) }
 }
 
 priv fn relay_room(t: RelaySockets) fails { RelayLinkError } {
@@ -130,57 +178,250 @@ priv fn relay_listener(address: std.sys.SocketAddr) -> i32 needs { std.sys.Net }
 
 priv fn relay_blocked(error: std.sys.IoError) -> bool { error.kind is .WouldBlock }
 
-priv fn relay_close_all(state: std.sync.Mutex<RelaySockets>) needs { std.sys.Net } {
-    state.with { mut t =>
-        for row in t.rows { relay_close_raw(row.raw) }
-        t.rows = []
+/// Closes every socket and wipes every key.
+priv fn relay_close_all(move state: std.sync.Mutex<RelaySockets>) needs { std.sys.Net } {
+    let RelaySockets { rows, wires, .. } = std.sync.Mutex.into_inner<RelaySockets>(move state)
+    for row in rows { relay_close_raw(row.raw) }
+    for w in move wires { relay_wire_end(move w) }
+}
+
+// ---------------------------------------------------------------- sealed sockets
+
+/// One write of what is already sealed.
+priv fn relay_flush(raw: i32, mut w: RelayWire) needs { std.sys.Net } fails { RelayLinkError } {
+    if !relay_wire_pending(w) { return }
+    let fd = std.os.from_raw(raw)
+    let result = try std.sys.Net.send_from(fd, w.tx, w.sent)
+    let _ = std.os.into_raw(move fd)
+    match result {
+        .Ok(n) => w.sent += n,
+        .Err(error) => if !relay_blocked(error) { fail RelayLinkError.Failed },
     }
 }
 
-/// TCP. Dials loopback only. Listens elsewhere only if `RelaySeal` guards the
-/// listener, and then admits only descriptors that it says carry TLS.
-/// Leaving the scope closes every socket.
-pub layer RelayLink.Tcp: RelayLink needs { std.sys.Net, std.sys.Poll, RelaySeal } {
-    let state: std.sync.Mutex<RelaySockets> = std.sync.Mutex.new(RelaySockets {})
-    defer relay_close_all(state)
+@derive(Copy, Eq)
+priv enum RelayPull { Some, Nothing, End }
+
+/// One read of sealed bytes, behind what is left of the last.
+priv fn relay_pull_sealed(raw: i32, mut w: RelayWire) -> RelayPull needs { std.sys.Net } fails { RelayLinkError } {
+    let fd = std.os.from_raw(raw)
+    let result = try std.sys.Net.recv_upto(fd, mut w.rx, RELAY_SEALED_READ)
+    let _ = std.os.into_raw(move fd)
+    match result {
+        .Ok(0) => .End,
+        .Ok(_) => .Some,
+        .Err(error) => {
+            if !relay_blocked(error) { fail RelayLinkError.Failed }
+            .Nothing
+        }
+    }
+}
+
+/// Goes on with a handshake. Whether there was anything to do. The end that
+/// speaks next without having heard more says `first`.
+priv fn relay_greet(raw: i32, mut w: RelayWire, first: bool, now_ns: u64) -> bool
+    needs { std.sys.Net, RelaySeal, std.sys.Random } fails { RelayLinkError } {
+    if now_ns.saturating_sub(w.since_ns) >= RELAY_GREETING_NS { fail RelayLinkError.Broken }
+    relay_flush(raw, mut w)?
+    let got = relay_pull_sealed(raw, mut w)?
+    if got == .Nothing && !first { return false }
+    let turned = try relay_wire_turn(mut w)
+    // A refusal is worth telling too.
+    let told = try relay_flush(raw, mut w)
+    turned?
+    told?
+    if got == .End && w.step != .Sealed { fail RelayLinkError.Broken }
+    true
+}
+
+priv fn relay_seal_dialed(id: u64, now_ns: u64) -> RelayWire
+    needs { RelaySeal, std.sys.Random, std.sys.Clock } fails { RelayLinkError } {
+    let .Some(own) = RelaySeal.code() else { fail RelayLinkError.Untrusted }
+    let .Some(studio) = RelaySeal.studio() else { fail RelayLinkError.Untrusted }
+    let hs = relay_tls_client(studio, relay_seed()?, std.sys.Clock.wall())?
+    relay_wire(id, true, own, studio, RelayShake.Client { hs }, now_ns)
+}
+
+priv fn relay_seal_accepted(id: u64, now_ns: u64) -> RelayWire needs { RelaySeal, std.sys.Random } fails { RelayLinkError } {
+    let found = RelaySeal.credentials()
+    let .Some(identity) = move found else { fail RelayLinkError.Untrusted }
+    let own = identity.code
+    let made = try relay_tls_server(identity)
+    identity.wipe()
+    match move made {
+        .Err(e) => fail e,
+        .Ok(server) => {
+            let seed = try relay_seed()
+            match seed {
+                .Err(e) => {
+                    server.close()
+                    fail e
+                }
+                .Ok(s) => {
+                    let hs = server.handshake(s)
+                    server.close()
+                    relay_wire(id, false, own, own, RelayShake.Server { hs }, now_ns)
+                }
+            }
+        }
+    }
+}
+
+/// Ends when the operator revokes the node or replaces the studio's key.
+priv fn relay_still_paired(w: RelayWire) needs { RelaySeal } fails { RelayLinkError } {
+    if w.dialed { return }
+    if RelaySeal.code() != .Some(w.own) || !RelaySeal.holds(w.peer) { fail RelayLinkError.Revoked }
+}
+
+priv fn relay_accept_raw(raw: i32) -> Option<i32> needs { std.sys.Net } fails { RelayLinkError } {
+    let fd = std.os.from_raw(raw)
+    let result: Result<i32, std.sys.IoError> = try { std.os.into_raw(std.sys.Net.accept_nonblocking(fd)?) }
+    let _ = std.os.into_raw(move fd)
+    match result {
+        .Ok(got) => .Some(got),
+        .Err(error) => {
+            if !relay_blocked(error) { fail RelayLinkError.Failed }
+            .None
+        }
+    }
+}
+
+/// Takes who is waiting at the listener and what the silent ones said.
+priv fn relay_at_door(mut t: RelaySockets, listener: i32, now_ns: u64) needs { std.sys.Net, RelayPlaces } fails { RelayLinkError } {
+    // One pass over all of them in a millisecond is enough.
+    if now_ns.saturating_sub(t.door.peeked_ns) < 1_000_000 { return }
+    t.door.peeked_ns = now_ns
+    for _ in 0..32 {
+        if t.rows.len() >= RELAY_MAX_SOCKETS { break }
+        let .Some(raw) = relay_accept_raw(listener)? else { break }
+        let id = relay_keep(mut t, raw, false)
+        t.rows[t.rows.len() - 1].greeting = true
+        if t.door.arrive(id, relay_place_of(RelayPlaces.of(raw)), now_ns) is .Some(old) { relay_shut(mut t, old) }
+    }
+    let gone: Vec<u64> = []
+    for c in mut t.door.callers {
+        if c.shaking || relay_first_whole(c.first.view_of()) { continue }
+        let raw: Option<i32> = .None
+        for r in t.rows { if r.id == c.id { raw = .Some(r.raw) } }
+        let .Some(from) = raw else { continue }
+        let fd = std.os.from_raw(from)
+        let result = try std.sys.Net.recv_upto(fd, mut c.first, RELAY_FIRST_BYTES - c.first.len())
+        let _ = std.os.into_raw(move fd)
+        let ended = match result { .Ok(n) => n == 0, .Err(error) => !relay_blocked(error) }
+        if ended || relay_first_wrong(c.first.view_of()) { gone.push(c.id) }
+    }
+    for id in gone { relay_shut(mut t, id) }
+    if !gone.is_empty() { fail RelayLinkError.Broken }
+}
+
+/// Starts one handshake, if a caller may have one now.
+priv fn relay_start_one(mut t: RelaySockets, now_ns: u64) -> Option<u64> needs { RelaySeal, std.sys.Net, std.sys.Random } fails { RelayLinkError } {
+    let ready: Vec<u64> = []
+    for c in t.door.callers { if !c.shaking && relay_first_whole(c.first.view_of()) { ready.push(c.id) } }
+    for id in ready {
+        if !t.door.start(id, now_ns) { continue }
+        match move (try relay_seal_accepted(id, now_ns)) {
+            .Ok(w) => {
+                if t.door.find(id) is .Some(i) { w.rx.push_bytes(t.door.callers[i].first.view_of()) }
+                t.wires.push_linear(move w)
+                return .Some(id)
+            }
+            .Err(e) => {
+                relay_shut(mut t, id)
+                fail e
+            }
+        }
+    }
+    .None
+}
+
+/// At most one caller's step of a handshake per call, in turn, so that
+/// strangers cannot take much of the studio's time.
+priv fn relay_accept_sealed(mut t: RelaySockets, listener: i32, now_ns: u64) -> Option<RelayArrival>
+    needs { std.sys.Net, RelayPlaces, RelaySeal, std.sys.Random } fails { RelayLinkError } {
+    if t.door.overdue(now_ns) is .Some(id) {
+        relay_shut(mut t, id)
+        fail RelayLinkError.Broken
+    }
+    relay_at_door(mut t, listener, now_ns)?
+    let started = relay_start_one(mut t, now_ns)?
+    let greeting: Vec<u64> = []
+    if started is .Some(id) { greeting.push(id) } else {
+        for r in t.rows { if r.greeting && relay_wire_of(t, r.id).is_some() { greeting.push(r.id) } }
+    }
+    for id in greeting {
+        let i = relay_socket(t, id)?
+        let .Some(k) = relay_wire_of(t, id) else { continue }
+        let row = t.rows[i]
+        match (try relay_greet(row.raw, mut t.wires[k], started == .Some(id), now_ns)) {
+            .Err(e) => {
+                relay_shut(mut t, id)
+                // Its own trouble, not the listener's.
+                fail if e == .Failed { RelayLinkError.Broken } else { e }
+            }
+            .Ok(false) => continue,
+            .Ok(true) => (),
+        }
+        let _ = t.rows.try_remove(i)
+        let sealed = t.wires[k].step == .Sealed
+        if sealed { row.greeting = false }
+        t.rows.push(row)
+        if sealed {
+            t.door.proved(id)
+            return .Some(RelayArrival { id, trust: .Tls, peer: .Some(t.wires[k].peer) })
+        }
+        return .None
+    }
+    .None
+}
+
+/// TCP, sealed whenever `RelaySeal` requires it. In the clear it dials and
+/// listens on loopback only. Leaving the scope closes every socket.
+pub layer RelayLink.Tcp: RelayLink needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, RelayPlaces, RelaySeal, RelayWork } {
+    let state: std.sync.Mutex<RelaySockets> = std.sync.Mutex.new(RelaySockets { wires: Vec.new_linear<RelayWire>() })
+    defer relay_close_all(move state)
 
     fn dial(endpoint: BrokerEndpoint) -> u64 fails { RelayLinkError } {
         let .Some(address) = relay_address(endpoint) else { fail RelayLinkError.Untrusted }
-        if !relay_loopback(address) { fail RelayLinkError.Untrusted }
+        if !RelaySeal.required() && !relay_loopback(address) { fail RelayLinkError.Untrusted }
         state.with_try { mut t =>
             relay_room(t)?
             let started = std.sys.Net.connect_start(address) catch { _ => fail RelayLinkError.Failed }
             match move started {
-                .Connected { fd } => relay_keep(mut t, std.os.into_raw(move fd), false, true),
-                .InProgress { fd } => relay_keep(mut t, std.os.into_raw(move fd), true, true),
+                .Connected { fd } => relay_keep(mut t, std.os.into_raw(move fd), false),
+                .InProgress { fd } => relay_keep(mut t, std.os.into_raw(move fd), true),
             }
         }
     }
 
     fn ready(id: u64) -> Option<RelayTrust> fails { RelayLinkError } {
+        let now_ns = std.sys.Clock.now()
         state.with_try { mut t =>
             let i = relay_socket(t, id)?
+            let raw = t.rows[i].raw
             if t.rows[i].dialing {
-                let done = relay_writable(t.rows[i].raw) catch { _ => fail RelayLinkError.Failed }
+                let done = relay_writable(raw) catch { _ => fail RelayLinkError.Failed }
                 if !done { return .None }
-                relay_finish(t.rows[i].raw) catch { _ => fail RelayLinkError.Failed }
+                relay_finish(raw) catch { _ => fail RelayLinkError.Failed }
                 t.rows[i].dialing = false
             }
-            .Some(if t.rows[i].loopback { RelayTrust.Loopback } else { RelayTrust.Tls })
+            if !RelaySeal.required() { return .Some(RelayTrust.Loopback) }
+            if relay_wire_of(t, id).is_none() { t.wires.push_linear(relay_seal_dialed(id, now_ns)?) }
+            let .Some(k) = relay_wire_of(t, id) else { fail RelayLinkError.NotOpen }
+            let first = t.wires[k].tx.is_empty()
+            let _ = relay_greet(raw, mut t.wires[k], first, now_ns)?
+            if t.wires[k].step == .Sealed { Option.Some(RelayTrust.Tls) } else { Option<RelayTrust>.None }
         }
     }
 
     fn listen(endpoint: BrokerEndpoint) -> u64 fails { RelayLinkError } {
         let .Some(address) = relay_address(endpoint) else { fail RelayLinkError.Failed }
-        let loopback = relay_loopback(address)
+        let safe = if RelaySeal.required() { RelaySeal.code().is_some() } else { relay_loopback(address) }
+        if !safe { fail RelayLinkError.Untrusted }
         state.with_try { mut t =>
             relay_room(t)?
             let raw = relay_listener(address) catch { _ => fail RelayLinkError.Failed }
-            if !loopback && !RelaySeal.guard(raw) {
-                relay_close_raw(raw)
-                fail RelayLinkError.Untrusted
-            }
-            relay_keep(mut t, raw, false, loopback)
+            relay_keep(mut t, raw, false)
         }
     }
 
@@ -197,40 +438,28 @@ pub layer RelayLink.Tcp: RelayLink needs { std.sys.Net, std.sys.Poll, RelaySeal 
     }
 
     fn accept(listener: u64) -> Option<RelayArrival> fails { RelayLinkError } {
+        let now_ns = std.sys.Clock.now()
         state.with_try { mut t =>
-            let i = relay_socket(t, listener)?
+            let raw = t.rows[relay_socket(t, listener)?].raw
+            if RelaySeal.required() { return relay_accept_sealed(mut t, raw, now_ns)? }
             relay_room(t)?
-            let loopback = t.rows[i].loopback
-            let fd = std.os.from_raw(t.rows[i].raw)
-            let result: Result<i32, std.sys.IoError> = try {
-                std.os.into_raw(std.sys.Net.accept_nonblocking(fd)?)
-            }
-            let _ = std.os.into_raw(move fd)
-            match result {
-                .Ok(raw) => {
-                    if !loopback && !RelaySeal.sealed(raw) {
-                        relay_close_raw(raw)
-                        return .None
-                    }
-                    let trust: RelayTrust = if loopback { .Loopback } else { .Tls }
-                    .Some(RelayArrival { id: relay_keep(mut t, raw, false, loopback), trust })
-                }
-                .Err(error) => {
-                    if !relay_blocked(error) { fail RelayLinkError.Failed }
-                    .None
-                }
-            }
+            let .Some(got) = relay_accept_raw(raw)? else { return .None }
+            Option.Some(RelayArrival { id: relay_keep(mut t, got, false), trust: .Loopback })
         }
     }
 
     fn send(id: u64, bytes: [u8]) -> u64 fails { RelayLinkError } {
         state.with_try { mut t =>
             let raw = t.rows[relay_socket(t, id)?].raw
-            // `send_from` is the one write that every TLS host implements.
-            let chunk = std.bytes.Bytes.with_capacity(std.num.min<u64>(bytes.len(), RELAY_READ_BYTES))
-            chunk.push_bytes(bytes[0..std.num.min<u64>(bytes.len(), RELAY_READ_BYTES)])
+            if relay_wire_of(t, id) is .Some(k) {
+                relay_flush(raw, mut t.wires[k])?
+                let taken = relay_wire_put(mut t.wires[k], bytes)?
+                relay_flush(raw, mut t.wires[k])?
+                return taken
+            }
+            if RelaySeal.required() { fail RelayLinkError.Untrusted }
             let fd = std.os.from_raw(raw)
-            let result = try std.sys.Net.send_from(fd, chunk, 0)
+            let result = try std.sys.Net.send_vectored2(fd, bytes[0..std.num.min<u64>(bytes.len(), RELAY_READ_BYTES)], [])
             let _ = std.os.into_raw(move fd)
             match result {
                 .Ok(n) => n,
@@ -244,7 +473,10 @@ pub layer RelayLink.Tcp: RelayLink needs { std.sys.Net, std.sys.Poll, RelaySeal 
 
     fn recv(id: u64, max_bytes: u64) -> RelayRead fails { RelayLinkError } {
         state.with_try { mut t =>
-            let fd = std.os.from_raw(t.rows[relay_socket(t, id)?].raw)
+            let raw = t.rows[relay_socket(t, id)?].raw
+            if relay_wire_of(t, id) is .Some(k) { return relay_recv_sealed(raw, mut t.wires[k], max_bytes)? }
+            if RelaySeal.required() { fail RelayLinkError.Untrusted }
+            let fd = std.os.from_raw(raw)
             let into = std.bytes.Bytes.with_capacity(max_bytes)
             let result = try std.sys.Net.recv_upto(fd, mut into, max_bytes)
             let _ = std.os.into_raw(move fd)
@@ -259,16 +491,32 @@ pub layer RelayLink.Tcp: RelayLink needs { std.sys.Net, std.sys.Poll, RelaySeal 
         }
     }
 
-    fn close(id: u64) {
-        state.with { mut t =>
-            for i in 0..t.rows.len() {
-                if t.rows[i].id != id { continue }
-                relay_close_raw(t.rows[i].raw)
-                let _ = t.rows.try_remove(i)
-                break
-            }
+    fn close(id: u64) { state.with { mut t => relay_shut(mut t, id) } }
+
+    fn works() -> bool { RelayWork.on() }
+    fn work_room() -> bool { RelayWork.room() }
+    fn work_give(move job: RelayDecode) { RelayWork.give(move job) }
+    fn work_take() -> Option<RelayDecoded> { RelayWork.take() }
+}
+
+/// Also sends what is still sealed and unsent, so that the last piece leaves
+/// without a further `send`. `max_bytes` holds at least one full record.
+priv fn relay_recv_sealed(raw: i32, mut w: RelayWire, max_bytes: u64) -> RelayRead
+    needs { std.sys.Net, RelaySeal } fails { RelayLinkError } {
+    relay_still_paired(w)?
+    relay_flush(raw, mut w)?
+    if !w.plain.is_empty() { return .Data { bytes: std.mem.take(mut w.plain).into_vec() } }
+    let most = std.num.min<u64>(max_bytes, 65_536)
+    let out = std.bytes.Bytes.with_capacity(most)
+    relay_wire_open(mut w, mut out, most)?
+    while out.is_empty() && !w.done {
+        match relay_pull_sealed(raw, mut w)? {
+            .Nothing => return .Idle,
+            .End => w.done = true,
+            .Some => relay_wire_open(mut w, mut out, most)?,
         }
     }
+    if out.is_empty() { .Closed } else { .Data { bytes: std.bytes.Bytes.into_vec(move out) } }
 }
 
 // ---------------------------------------------------------------- grants
@@ -282,6 +530,15 @@ pub fn RelayToken.of(token: str) -> Option<RelayToken> {
     if !relay_token_ok(token) { return .None }
     let raw: [u8] = token
     .Some(RelayToken { digest: std.crypto.sha256(raw) })
+}
+
+/// Stands for a node that proved its key. No typed token can match it: those
+/// have visible characters only.
+pub fn RelayToken.of_node(code: RelayCode) -> RelayToken {
+    let key = code.key()
+    let text: Vec<u8> = b"freemix relay node\x00".to_vec()
+    for i in 0..32 { text.push(key[i]) }
+    RelayToken { digest: std.crypto.sha256(text.view_of()) }
 }
 
 pub fn RelayToken.from_digest(digest: [u8; 32]) -> RelayToken { RelayToken { digest } }

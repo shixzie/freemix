@@ -1,0 +1,156 @@
+namespace freemix.automation
+
+// Ready-made rows for common controllers. Each writes ordinary rows into the
+// control surface file, which can then be changed one by one. The numbers come
+// from the published protocol and MIDI implementation descriptions; no unit of
+// any maker has been tried.
+//
+// HUI is not here: its buttons are pairs of messages, and a HUI device goes
+// offline without a reply to its ping, which this driver does not send.
+
+@derive(Copy, Eq, Show)
+pub enum SurfaceProfile {
+    /// Mackie Control Universal: eight faders and Master, knobs, name display.
+    Mackie
+    /// The eight more strips beside one.
+    MackieExtender
+    /// Behringer X-Touch in its MC mode, which speaks as a Mackie Control.
+    XTouch
+    /// Akai APC mini, first version: 64 pads in three colours, nine faders.
+    ApcMini
+    /// Novation Launchpad X, Mini MK3 or MK2 in programmer mode.
+    Launchpad
+    /// The jog wheel, Play and Cue of the left deck of a DJ controller.
+    DjJog
+}
+
+pub const SURFACE_PROFILES: [SurfaceProfile; 6] = [SurfaceProfile.Mackie, .MackieExtender, .XTouch, .ApcMini, .Launchpad, .DjJog]
+
+pub fn SurfaceProfile.token(p: SurfaceProfile) -> str {
+    match p {
+        .Mackie => "mackie-control", .MackieExtender => "mackie-extender", .XTouch => "x-touch",
+        .ApcMini => "apc-mini", .Launchpad => "launchpad", .DjJog => "dj-jog",
+    }
+}
+
+pub fn SurfaceProfile.from_token(word: str) -> Option<SurfaceProfile> {
+    for p in SURFACE_PROFILES { if p.token() == word { return .Some(p) } }
+    .None
+}
+
+pub struct SurfaceProfileUse {
+    pub profile: SurfaceProfile
+    pub id: str
+    /// The device's MIDI name.
+    pub midi: str
+    /// May drive replay and fire shortcuts, not only the mixer.
+    pub operator: bool = false
+    /// In the order of the show. The first ones get the strips and pads.
+    pub inputs: Vec<freemix.types.InputId>
+    /// Fired by the pads, from the first one on.
+    pub shortcuts: Vec<u64> = []
+}
+
+priv struct ProfileRows { file: SurfaceSaved, id: str }
+
+priv fn ProfileRows.fader(mut p: ProfileRows, control: str, target: str, touch: Option<str>) {
+    let motor = touch.is_some()
+    p.file.faders.push(SurfaceFileFader { device: p.id.clone(), control: control.clone(), target: target.clone(), touch: touch.clone(), motor })
+}
+
+priv fn ProfileRows.button(mut p: ProfileRows, control: str, action: str) {
+    p.file.buttons.push(SurfaceFileButton { device: p.id.clone(), control: control.clone(), action: action.clone() })
+}
+
+priv fn ProfileRows.lamp(mut p: ProfileRows, output: str, shows: str) {
+    p.file.lamps.push(SurfaceFileLamp { device: p.id.clone(), output: output.clone(), shows: shows.clone() })
+}
+
+priv fn ProfileRows.pads(mut p: ProfileRows, u: SurfaceProfileUse, notes: Vec<u8>, program: u8, preview: u8) {
+    for i in 0..notes.len() {
+        let note = "note.1.${notes[i]}"
+        if i < u.inputs.len() { p.file.pads.push(SurfaceFilePad { device: p.id.clone(), output: note.clone(), input: u.inputs[i].value, program, preview }) }
+        if u.operator && i < u.shortcuts.len() { p.button(note, "shortcut.${u.shortcuts[i]}") }
+    }
+}
+
+priv fn ProfileRows.mackie(mut p: ProfileRows, u: SurfaceProfileUse, main: bool) {
+    let strips: Vec<str> = []
+    for i in 0..SURFACE_SCREEN_CELLS {
+        if i >= u.inputs.len() { strips.push(""); continue }
+        let input = u.inputs[i].value
+        p.fader("bend.${i + 1}", "strip.${input}", .Some("note.1.${104 + i}"))
+        p.button("note.1.${16 + i}", "mute.strip.${input}")
+        p.lamp("note.1.${16 + i}", "mute.strip.${input}")
+        // The red REC and the SELECT light of a strip, as its tally.
+        p.lamp("note.1.${i}", "on-air.${input}")
+        p.lamp("note.1.${24 + i}", "preview.${input}")
+        strips.push("strip.${input}")
+    }
+    let rings: Vec<str> = []
+    if main {
+        p.fader("bend.9", "master", .Some("note.1.112"))
+        for i in 0..7u64 {
+            p.file.encoders.push(SurfaceFileEncoder { device: p.id.clone(), control: "cc.1.${16 + i}", target: "aux.${i + 1}", style: "sign-bit" })
+            rings.push("aux.${i + 1}")
+        }
+        p.lamp("note.1.95", "recording")
+    }
+    if u.inputs.len() > 0 {
+        p.file.screens.push(SurfaceFileScreen { device: p.id.clone(), kind: if main { "mackie" } else { "mackie-extender" }, strips, rings })
+    } else if main {
+        p.file.screens.push(SurfaceFileScreen { device: p.id.clone(), strips: ["master"], rings })
+    }
+    if !main || !u.operator { return }
+    p.file.wheels.push(SurfaceFileWheel { device: p.id.clone(), control: "cc.1.60", does: "jog", style: "sign-bit" })
+    // Rewind, forward, stop, play and record, then Drop and Replace.
+    p.button("note.1.91", "replay.previous")
+    p.button("note.1.92", "replay.next")
+    p.button("note.1.93", "replay.pause")
+    p.button("note.1.94", "replay.play")
+    p.button("note.1.95", "replay.create")
+    p.button("note.1.87", "replay.mark-in")
+    p.button("note.1.88", "replay.mark-out")
+    p.lamp("note.1.94", "replay.playing.selected")
+    p.lamp("note.1.87", "replay.mark-in")
+    p.lamp("note.1.88", "replay.mark-out")
+}
+
+/// Writes a profile into the file. A device with this id is replaced with
+/// everything that was bound on it.
+pub fn SurfaceDocument.use_profile(mut d: SurfaceDocument, u: SurfaceProfileUse) fails { SurfacePlanError } {
+    let p = ProfileRows { file: d.file.clone(), id: u.id.clone() }
+    let role: str = if u.operator { "operator" } else if u.profile is .DjJog { "replay" } else { "audio" }
+    let made = SurfaceFileDevice { id: u.id.clone(), midi: .Some(u.midi.clone()), role: role.clone() }
+    saved_without(mut p.file, u.id)
+    if p.file.devices.find_index({ r => r.id == u.id }) is .Some(i) { p.file.devices[i] = move made } else { p.file.devices.push(move made) }
+    match u.profile {
+        .Mackie | .XTouch => p.mackie(u, true)
+        .MackieExtender => p.mackie(u, false)
+        .ApcMini => {
+            // Note 0 is at the bottom left; the show starts at the top left.
+            let notes: Vec<u8> = []
+            for row in 0..8u8 { for column in 0..8u8 { notes.push((7 - row) * 8 + column) } }
+            for i in 0..8u64 { if i < u.inputs.len() { p.fader("cc.1.${48 + i}", "strip.${u.inputs[i].value}", .None) } }
+            p.fader("cc.1.56", "master", .None)
+            // Red and green.
+            p.pads(u, notes, 3, 1)
+        }
+        .Launchpad => {
+            let notes: Vec<u8> = []
+            for row in 0..8u8 { for column in 1..9u8 { notes.push((8 - row) * 10 + column) } }
+            // Red and green of its palette.
+            p.pads(u, notes, 5, 21)
+        }
+        .DjJog => {
+            // The platter's rim and top, both as steps around 64.
+            p.file.wheels.push(SurfaceFileWheel { device: p.id.clone(), control: "cc.1.33", does: "jog", style: "offset" })
+            p.file.wheels.push(SurfaceFileWheel { device: p.id.clone(), control: "cc.1.34", does: "jog", style: "offset" })
+            p.button("note.1.11", "replay.play-pause")
+            p.button("note.1.12", "replay.mark-in")
+            p.lamp("note.1.11", "replay.playing.selected")
+            p.lamp("note.1.12", "replay.mark-in")
+        }
+    }
+    document_keep(mut d, p.file)?
+}

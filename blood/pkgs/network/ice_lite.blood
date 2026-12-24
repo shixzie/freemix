@@ -1,0 +1,310 @@
+/// ICE-lite agent (RFC 8445 §2.5, RFC 8839) for one component on host candidates.
+///
+/// A lite agent never sends checks. It answers authenticated Binding requests, remembers which
+/// peer addresses proved they hold the credentials, and sends only to the pair the peer nominated.
+/// The state machine is pure: each call takes the time and one datagram and returns what to do.
+///
+/// Consent (RFC 7675) is judged from the peer's side of the exchange, the only one a lite agent
+/// sees: a request from an address that passes MESSAGE-INTEGRITY renews that address, and
+/// `ICE_CONSENT_MS` without one ends the right to send. Expiry is final; a new agent with fresh
+/// credentials (an ICE restart) is needed to go on.
+namespace freemix.network
+
+/// RFC 7675 §5.1: consent expires after 30 seconds.
+pub const ICE_CONSENT_MS: u64 = 30_000
+/// Local policy, not an RFC value: a nominated pair this quiet yields to a fresher nominated one,
+/// so a phone that changes network is followed before its old consent runs out.
+pub const ICE_QUIET_PAIR_MS: u64 = 5_000
+pub const ICE_MAX_PAIRS: u64 = 16
+pub const ICE_RECENT_TRANSACTIONS: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum IceLiteState {
+    /// No peer address is nominated yet.
+    Checking
+    Connected
+    /// Consent ran out. Final.
+    Expired
+    Closed
+}
+
+/// Why a datagram got no answer. Kept apart so statistics can count them; never holds content.
+@derive(Copy, Eq, Show)
+pub enum IceLiteDrop {
+    Finished
+    Malformed { error: StunError }
+    NotARequest
+    NoFingerprint
+    /// A transaction seen before from another address: a replayed request.
+    Replayed
+    TooManyPairs
+}
+
+@derive(Copy, Eq, Show)
+pub enum IceLiteEvent {
+    /// Nothing changed for the caller.
+    Quiet
+    /// The address proved it holds the credentials.
+    Validated { peer: RtcAddress }
+    /// Send media here from now on.
+    Selected { peer: RtcAddress }
+    ConsentExpired
+    /// Answered with this STUN error code.
+    Refused { code: u16 }
+    Dropped { reason: IceLiteDrop }
+}
+
+@derive(Eq)
+pub struct IceLiteOutcome {
+    /// Datagram to send back to the address the request came from.
+    pub reply: Option<Vec<u8>>
+    pub event: IceLiteEvent
+}
+
+@derive(Copy, Eq, Show)
+pub struct IceLitePair {
+    pub peer: RtcAddress
+    pub priority: u32
+    pub nominated: bool
+    pub last_consent_ms: u64
+}
+
+@derive(Copy)
+priv struct IceSeen {
+    transaction: [u8; 12]
+    peer: RtcAddress
+}
+
+/// No `Show`: the credentials must not reach a log.
+pub struct IceLiteAgent {
+    priv local: WebrtcIceCredentials
+    priv remote_ufrag: str
+    priv state: IceLiteState
+    priv pairs: Vec<IceLitePair>
+    priv selected: Option<RtcAddress>
+    priv seen: Vec<IceSeen>
+    priv seen_at: u64
+}
+
+pub fn IceLiteAgent.new(local: WebrtcIceCredentials, remote_ufrag: str) -> IceLiteAgent {
+    IceLiteAgent {
+        local: local.clone(),
+        remote_ufrag: remote_ufrag.clone(),
+        state: .Checking,
+        pairs: [],
+        selected: .None,
+        seen: [],
+        seen_at: 0,
+    }
+}
+
+pub fn IceLiteAgent.state(a: IceLiteAgent) -> IceLiteState { a.state }
+pub fn IceLiteAgent.pairs(a: IceLiteAgent) -> Vec<IceLitePair> { a.pairs.clone() }
+
+/// Priority of a UDP host candidate (RFC 8445 §5.1.2.1). `preference` orders local interfaces.
+pub fn ice_host_priority(preference: u16) -> u32 {
+    (126u32 << 24) | (preference.to_u32() << 8) | 255
+}
+
+/// Whether DTLS from `peer` may be processed: the address answered for the credentials and its
+/// consent still stands.
+pub fn IceLiteAgent.accepts_from(a: IceLiteAgent, peer: RtcAddress, now_ms: u64) -> bool {
+    if a.state == .Expired || a.state == .Closed { return false }
+    for p in a.pairs {
+        if p.peer == peer { return ice_elapsed(now_ms, p.last_consent_ms) < ICE_CONSENT_MS }
+    }
+    false
+}
+
+/// Where media may be sent now. `.None` before nomination and once consent has run out.
+pub fn IceLiteAgent.send_target(a: IceLiteAgent, now_ms: u64) -> Option<RtcAddress> {
+    if a.state != .Connected { return .None }
+    let .Some(peer) = a.selected else { return .None }
+    if a.accepts_from(peer, now_ms) { .Some(peer) } else { .None }
+}
+
+pub fn IceLiteAgent.close(mut a: IceLiteAgent) -> () {
+    a.state = .Closed
+    a.selected = .None
+    a.pairs = []
+    a.seen = []
+}
+
+/// Drops pairs without consent and moves off a lost selection. Call on a timer.
+pub fn IceLiteAgent.tick(mut a: IceLiteAgent, now_ms: u64) -> IceLiteEvent {
+    if a.state == .Expired || a.state == .Closed { return .Quiet }
+    a.pairs.retain({ p => ice_elapsed(now_ms, p.last_consent_ms) < ICE_CONSENT_MS })
+    if a.state != .Connected { return .Quiet }
+    let before = a.selected
+    ice_select(mut a, now_ms)
+    if a.selected is .None {
+        a.state = .Expired
+        a.pairs = []
+        return .ConsentExpired
+    }
+    if a.selected is .Some(peer) {
+        if before != a.selected { return .Selected { peer } }
+    }
+    .Quiet
+}
+
+/// Handles one datagram already classified as STUN.
+pub fn IceLiteAgent.receive(mut a: IceLiteAgent, now_ms: u64, from: RtcAddress, bytes: [u8]) -> IceLiteOutcome {
+    if a.state == .Expired || a.state == .Closed { return ice_drop(.Finished) }
+    let decoded: Result<StunMessage, StunError> = try { Result.Ok(StunMessage.decode(bytes)?) } catch { e => Result.Err(e) }
+    let message = match move decoded {
+        .Ok(m) => m
+        .Err(error) => return ice_drop(.Malformed { error })
+    }
+    if message.class != .Request || message.method != STUN_METHOD_BINDING { return ice_drop(.NotARequest) }
+    // RFC 8445 §7.1.1: every check carries FINGERPRINT.
+    if !message.fingerprinted { return ice_drop(.NoFingerprint) }
+    // RFC 8489 §9.1.3: 400 for a missing credential attribute, 401 for a wrong one. Neither
+    // answer carries integrity, because the asker has not shown it shares the key.
+    let .Some(username) = message.attribute(STUN_ATTR_USERNAME) else {
+        return a.refuse(message, 400, "Bad Request", false, [])
+    }
+    if message.integrity_at is .None || username.len() > STUN_MAX_USERNAME_BYTES {
+        return a.refuse(message, 400, "Bad Request", false, [])
+    }
+    let expected = "${a.local.ufrag}:${a.remote_ufrag}"
+    let named = std.crypto.ct_eq(username.view_of(), std.bytes.of_str(expected))
+    let sealed = try { message.verify(bytes, std.bytes.of_str(a.local.pwd))?; true } catch { _ => false }
+    if !named || !sealed { return a.refuse(message, 401, "Unauthenticated", false, []) }
+
+    let unknown = ice_unknown_attributes(message)
+    if unknown.len() > 0 { return a.refuse(message, 420, "Unknown Attribute", true, unknown) }
+    let controlling = message.attribute(STUN_ATTR_ICE_CONTROLLING)
+    let controlled = message.attribute(STUN_ATTR_ICE_CONTROLLED)
+    let priority = message.attribute(STUN_ATTR_PRIORITY)
+    let .Some(rank) = priority else { return a.refuse(message, 400, "Bad Request", true, []) }
+    if rank.len() != 4 || !ice_one_role(controlling, controlled) {
+        return a.refuse(message, 400, "Bad Request", true, [])
+    }
+    // A lite agent is always controlled (RFC 8445 §6.1.1) and cannot take the other role, so a
+    // peer that also claims to be controlled is always the one told to switch.
+    if controlled is .Some(_) { return a.refuse(message, 487, "Role Conflict", true, []) }
+    if ice_replayed(mut a, message.transaction, from) { return ice_drop(.Replayed) }
+
+    let nominate = message.attribute(STUN_ATTR_USE_CANDIDATE) is .Some(_)
+    let fresh = true
+    let i: u64 = 0
+    while i < a.pairs.len() {
+        if a.pairs[i].peer == from {
+            fresh = false
+            a.pairs[i].last_consent_ms = if now_ms > a.pairs[i].last_consent_ms { now_ms } else { a.pairs[i].last_consent_ms }
+            a.pairs[i].priority = std.bytes.load_u32_be(rank.view_of(), 0)
+            if nominate { a.pairs[i].nominated = true }
+        }
+        i += 1
+    }
+    if fresh {
+        if a.pairs.len() >= ICE_MAX_PAIRS { return ice_drop(.TooManyPairs) }
+        a.pairs.push(IceLitePair {
+            peer: from,
+            priority: std.bytes.load_u32_be(rank.view_of(), 0),
+            nominated: nominate,
+            last_consent_ms: now_ms,
+        })
+    }
+    let before = a.selected
+    ice_select(mut a, now_ms)
+    let event: IceLiteEvent = if fresh { .Validated { peer: from } } else { .Quiet }
+    if a.selected is .Some(peer) {
+        a.state = .Connected
+        if before != a.selected { event = .Selected { peer } }
+    }
+    IceLiteOutcome { reply: a.success(message.transaction, from), event }
+}
+
+priv fn ice_drop(reason: IceLiteDrop) -> IceLiteOutcome {
+    IceLiteOutcome { reply: .None, event: .Dropped { reason } }
+}
+
+/// Time since `then`, zero when the clock reads earlier.
+priv fn ice_elapsed(now_ms: u64, then: u64) -> u64 {
+    if now_ms > then { now_ms - then } else { 0 }
+}
+
+priv fn ice_one_role(controlling: Option<Vec<u8>>, controlled: Option<Vec<u8>>) -> bool {
+    match controlling {
+        .Some(v) => v.len() == 8 && controlled is .None,
+        .None => match controlled { .Some(v) => v.len() == 8, .None => false },
+    }
+}
+
+/// Comprehension-required attributes (below 0x8000) this agent does not know, at most eight.
+priv fn ice_unknown_attributes(m: StunMessage) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for x in m.attributes {
+        let known = x.kind >= 0x8000 || x.kind == STUN_ATTR_USERNAME || x.kind == STUN_ATTR_PRIORITY
+            || x.kind == STUN_ATTR_USE_CANDIDATE
+        if !known && out.len() < 8 { out.push(x.kind) }
+    }
+    out
+}
+
+/// Records a transaction. A retransmission from the same address is not a replay.
+priv fn ice_replayed(mut a: IceLiteAgent, transaction: [u8; 12], from: RtcAddress) -> bool {
+    for s in a.seen {
+        if s.transaction == transaction { return s.peer != from }
+    }
+    let entry = IceSeen { transaction, peer: from }
+    if a.seen.len() < ICE_RECENT_TRANSACTIONS {
+        a.seen.push(entry)
+    } else {
+        let slot = a.seen_at
+        a.seen[slot] = entry
+        a.seen_at = (slot + 1) % ICE_RECENT_TRANSACTIONS
+    }
+    false
+}
+
+/// Picks among nominated pairs: the highest priority one that is not quiet, else the highest
+/// priority one that still has consent. Peers that nominate every pair settle on one this way.
+priv fn ice_select(mut a: IceLiteAgent, now_ms: u64) -> () {
+    let best: Option<IceLitePair> = .None
+    for p in a.pairs {
+        let age = ice_elapsed(now_ms, p.last_consent_ms)
+        if !p.nominated || age >= ICE_CONSENT_MS { continue }
+        let better = match best {
+            .None => true,
+            .Some(b) => {
+                let p_quiet = age >= ICE_QUIET_PAIR_MS
+                let b_quiet = ice_elapsed(now_ms, b.last_consent_ms) >= ICE_QUIET_PAIR_MS
+                if p_quiet != b_quiet { b_quiet } else { p.priority > b.priority }
+            }
+        }
+        if better { best = .Some(p) }
+    }
+    a.selected = match best { .Some(b) => .Some(b.peer), .None => .None }
+}
+
+priv fn IceLiteAgent.success(a: IceLiteAgent, transaction: [u8; 12], from: RtcAddress) -> Option<Vec<u8>> {
+    let built: Option<Vec<u8>> = try {
+        let b = StunBuilder.new(.Success, STUN_METHOD_BINDING, transaction)
+        b.mapped_address(from)?
+        b.integrity(std.bytes.of_str(a.local.pwd))?
+        b.fingerprint()?
+        Option.Some(b.finish())
+    } catch { _ => Option.None }
+    built
+}
+
+priv fn IceLiteAgent.refuse(
+    a: IceLiteAgent, m: StunMessage, code: u16, reason: str, authenticated: bool, unknown: Vec<u16>,
+) -> IceLiteOutcome {
+    let reply: Option<Vec<u8>> = try {
+        let b = StunBuilder.new(.Error, STUN_METHOD_BINDING, m.transaction)
+        b.error(code, reason)?
+        if unknown.len() > 0 {
+            let list = std.bytes.Bytes.with_capacity(16)
+            for kind in unknown { list.push_u16_be(kind) }
+            b.attribute(STUN_ATTR_UNKNOWN_ATTRIBUTES, list.view_of())?
+        }
+        if authenticated { b.integrity(std.bytes.of_str(a.local.pwd))? }
+        b.fingerprint()?
+        Option.Some(b.finish())
+    } catch { _ => Option.None }
+    IceLiteOutcome { reply, event: .Refused { code } }
+}

@@ -1,0 +1,138 @@
+namespace freemix.gateway
+
+// The HTTP side of live tally: the page's three addresses, the stream that
+// carries the frames, and the tick that reads the show.
+
+priv const TALLY_EVENTS: str = "/tally/events"
+priv const TALLY_SEEN: str = "/tally/seen"
+
+/// `/tally/7` is the light of input 7. Anything else after `/tally/` is not.
+priv fn tally_path_input(path: str) -> Option<u64> {
+    if !std.text.starts_with(path, "/tally/") { return .None }
+    let rest = path[7..path.len()]
+    if rest.is_empty() || rest.len() > 20 { return .None }
+    for i in 0..rest.len() {
+        let c = std.text.byte(rest, i)
+        if c < '0' || c > '9' { return .None }
+    }
+    let input = std.num.parse_u64(rest) ?? 0
+    if input == 0 { .None } else { .Some(input) }
+}
+
+/// Where the lights come from. `None` when the show cannot be read.
+pub service TallySource default TallySource.Snapshot {
+    fn tally_rows() -> Option<Vec<TallyRow>>
+}
+
+/// Program, overlays and a running transition, as the other pages show them.
+pub layer TallySource.Snapshot: TallySource needs { freemix.ingress.Authority } {
+    fn tally_rows() -> Option<Vec<TallyRow>> {
+        let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else { return .None }
+        let state = freemix.api.api_status_view(snapshot)
+        let rows: Vec<TallyRow> = []
+        for item in state.inputs {
+            rows.push(TallyRow {
+                input: item.id, name: item.name.clone(), program: on_air(state, item.id), preview: state.realized_preview == item.id,
+            })
+        }
+        .Some(rows)
+    }
+}
+
+priv fn tally_plain(status: u16) -> http.Response { http.Response.empty(status) }
+
+/// A browser may only open these from a page of this gateway.
+priv fn tally_same_site(req: http.Request) -> bool {
+    (req.header("Sec-Fetch-Site") ?? "same-origin") == "same-origin" && (req.header("Origin") is .None || same_site(req, req.header("Host") ?? ""))
+}
+
+/// Answers `/tally/events`. Without `TallyPush` around the application the
+/// answer is an empty stream, never an unauthorized one.
+priv fn tally_events(req: http.Request, session: Session, caller: freemix.ingress.CallerContext, query: str) -> http.Response
+    needs { TallyDesk, std.sys.Clock } {
+    if !TallyDesk.enabled() { return tally_plain(404) }
+    if req.method() != .Get { return http.Response.wrong_method("GET") }
+    if !tally_same_site(req) { return tally_plain(403) }
+    let now = std.sys.Clock.now() / 1_000_000
+    // A page that was refused asks why, because EventSource does not say.
+    let asking = field(query, "check") == "1"
+    let admitted = if asking { TallyDesk.room(session.key) } else {
+        let last = req.header("Last-Event-ID") ?? field(query, "last")
+        TallyDesk.offer(TallyJoin {
+            session: session.key.clone(), token: session.token.clone(), caller,
+            until_ms: session.issued.saturating_add(TTL).saturating_mul(1_000),
+            focus: std.num.parse_u64(field(query, "input")) ?? 0,
+            last: if last.len() > 64 { "" } else { last.clone() },
+        }, now)
+    }
+    if !admitted { return tally_plain(503).with_header("Retry-After", "5") }
+    if asking { return tally_plain(204) }
+    http.Response.ok("").with_content_type("text/event-stream").with_header("X-Accel-Buffering", "no")
+}
+
+/// Answers `/tally/seen`, whose session and form key were checked. 410 tells a
+/// page that its stream is gone.
+priv fn tally_seen(session: Session, form: str) -> http.Response needs { TallyDesk, std.sys.Clock } {
+    let viewer = std.num.parse_u64(field(form, "viewer")) ?? 0
+    let seen = std.num.parse_u64(field(form, "n")) ?? 0
+    if viewer == 0 || seen == 0 { return tally_plain(400) }
+    tally_plain(if TallyDesk.ack(session.key, viewer, seen, std.sys.Clock.now() / 1_000_000) { 204 } else { 410 })
+}
+
+/// The live page of all inputs, or of the one in `ctx.focus`.
+priv fn tally_live_page(ctx: Context) -> http.Response {
+    let plain = esc("${here(Context { plain: true, ..ctx.clone() }, ctx.es, true)}")
+    let body = freemix.webui.tally_page_markup(ctx.es, ctx.focus, ctx.csrf, esc(url("/tally", ctx.es, true)), plain)
+    shell(ctx, "${body}<script>${freemix.webui.tally_page_script()}</script>")
+}
+
+/// Turns the answer to `/tally/events` into a stream. Mount it directly around
+/// `http.Exchange.FromApp`, so that every check of the application has run.
+pub layer TallyPush: http.Exchange needs { http.Exchange, TallyDesk, freemix.api.TokenAuthenticator, std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let ours = std.bytes.eq(req.path(), std.bytes.of_str(TALLY_EVENTS).view_of())
+        let outcome = http.Exchange.handle(meta, mut req, body)
+        if !ours { return outcome }
+        match move outcome {
+            .Reply(res) => {
+                if res.status != 200 || !TallyDesk.claim(meta.request_id) { return .Reply(move res) }
+                let head = http.ResponseHead.new(200)
+                let _ = try head.headers.append("Content-Type", res.content_type)
+                for line in std.text.split(res.headers, "\r\n") {
+                    let .Some(at) = (try std.text.find(line, ": ")).ok() else { continue }
+                    let _ = try head.headers.append(line[0..at].clone(), line[at + 2..line.len()].clone())
+                }
+                .Pull { head: move head, flight: http.FlightId.new(meta.request_id) }
+            }
+            other => other,
+        }
+    }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        if !TallyDesk.holds(meta.request_id) { return http.Exchange.pull(meta, flight, mut out) }
+        let now = std.sys.Clock.now() / 1_000_000
+        if TallyDesk.check(meta.request_id, now) is .Some((token, caller)) {
+            // A revoked device or a changed role ends the stream.
+            if freemix.api.TokenAuthenticator.authenticate(token) != .Some(caller) { TallyDesk.end(meta.request_id, "signed_out") }
+        }
+        TallyDesk.step(meta.request_id, now, mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        TallyDesk.leave(meta.request_id)
+        http.Exchange.on_close(meta, reason)
+    }
+    ..
+}
+
+/// Reads the show while someone watches, and ends the streams when the server
+/// starts to stop.
+pub layer TallyTicker: http.Ticker needs { http.Ticker, TallyDesk, TallySource } {
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        let action = http.Ticker.on_tick(now_ms)
+        if action is .Stop {
+            TallyDesk.close()
+        } else if TallyDesk.due(now_ms) { TallyDesk.publish(TallySource.tally_rows(), now_ms) }
+        action
+    }
+}

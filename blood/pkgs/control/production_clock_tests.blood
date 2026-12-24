@@ -1,7 +1,7 @@
 namespace freemix.control
 
 priv fn pj_def(clock: u64, name: str, kind: freemix.protocol.ClockDeskKind) -> freemix.protocol.ClockDeskDefinition {
-    freemix.protocol.ClockDeskDefinition { clock, name: name.clone(), kind }
+    freemix.protocol.ClockDeskDefinition { clock, name: name.clone(), kind: kind.clone() }
 }
 
 /// Plans and applies one command; the issue of a refusal, or `ok`.
@@ -11,6 +11,7 @@ priv fn pj_run(mut show: freemix.engine.ShowState, command: freemix.protocol.Clo
         .Err(why) => return why.issue.clone(),
         .Ok(.Operate { name, operation }) => freemix.engine.apply_production_clock(mut show, name, operation, mut events),
         .Ok(.Edit { edit }) => freemix.engine.edit_production_clock(mut show, edit, mut events),
+        .Ok(.Zones { .. }) => return "zones",
     }
     match done { .Ok(()) => "ok", .Err(why) => why.fields[0].code.clone() }
 }

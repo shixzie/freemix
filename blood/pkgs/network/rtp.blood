@@ -1,0 +1,237 @@
+/// RTP packets (RFC 3550 §5.1), header extensions (RFC 8285) and one-socket demultiplexing
+/// (RFC 7983, RFC 5761). Every length is checked before use and every list is bounded.
+namespace freemix.network
+
+pub const RTP_FIXED_HEADER_BYTES: u64 = 12
+pub const RTP_MAX_PACKET_BYTES: u64 = 1500
+pub const RTP_MAX_EXTENSION_ELEMENTS: u64 = 32
+pub const RTP_MAX_ROUTES: u64 = 32
+
+@derive(Copy, Eq, Show)
+pub enum RtpError {
+    Truncated
+    TooLarge
+    BadVersion
+    BadPadding
+    BadExtension
+    BadField
+    TooMany
+}
+
+@derive(Eq, Show)
+pub struct RtpExtension {
+    pub profile: u16
+    /// A whole number of 32-bit words.
+    pub data: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct RtpPacket {
+    pub marker: bool
+    pub payload_type: u8
+    pub sequence: u16
+    pub timestamp: u32
+    pub ssrc: u32
+    pub csrc: Vec<u32>
+    pub extension: Option<RtpExtension>
+    pub payload: Vec<u8>
+}
+
+/// Header length including CSRCs and the extension, which SRTP leaves in clear.
+pub fn rtp_header_len(bytes: [u8]) -> u64 fails { RtpError } {
+    if bytes.len < RTP_FIXED_HEADER_BYTES { fail RtpError.Truncated }
+    if bytes[0] >> 6 != 2 { fail RtpError.BadVersion }
+    let at = RTP_FIXED_HEADER_BYTES + 4 * (bytes[0] & 0x0f).to_u64()
+    if at > bytes.len { fail RtpError.Truncated }
+    if bytes[0] & 0x10 == 0 { return at }
+    if bytes.len - at < 4 { fail RtpError.Truncated }
+    let words = std.bytes.load_u16_be(bytes, at + 2).to_u64()
+    let end = at + 4 + 4 * words
+    if end > bytes.len { fail RtpError.Truncated }
+    end
+}
+
+pub fn RtpPacket.parse(bytes: [u8]) -> RtpPacket fails { RtpError } {
+    if bytes.len > RTP_MAX_PACKET_BYTES { fail RtpError.TooLarge }
+    let head = rtp_header_len(bytes)?
+    let end = bytes.len
+    if bytes[0] & 0x20 != 0 {
+        let pad = bytes[bytes.len - 1].to_u64()
+        if pad == 0 || pad > bytes.len - head { fail RtpError.BadPadding }
+        end = bytes.len - pad
+    }
+    let csrc: Vec<u32> = []
+    let count = (bytes[0] & 0x0f).to_u64()
+    for i in 0..count { csrc.push(std.bytes.load_u32_be(bytes, 12 + 4 * i)) }
+    let extension: Option<RtpExtension> = .None
+    if bytes[0] & 0x10 != 0 {
+        let at = 12 + 4 * count
+        extension = .Some(RtpExtension {
+            profile: std.bytes.load_u16_be(bytes, at),
+            data: bytes[at + 4..head].to_vec(),
+        })
+    }
+    RtpPacket {
+        marker: bytes[1] & 0x80 != 0,
+        payload_type: bytes[1] & 0x7f,
+        sequence: std.bytes.load_u16_be(bytes, 2),
+        timestamp: std.bytes.load_u32_be(bytes, 4),
+        ssrc: std.bytes.load_u32_be(bytes, 8),
+        csrc,
+        extension,
+        payload: bytes[head..end].to_vec(),
+    }
+}
+
+/// Serializes without padding.
+pub fn RtpPacket.build(p: RtpPacket) -> Vec<u8> fails { RtpError } {
+    if p.payload_type > 127 { fail RtpError.BadField }
+    if p.csrc.len() > 15 { fail RtpError.TooMany }
+    let extra: u64 = match p.extension {
+        .None => 0,
+        .Some(x) => {
+            if x.data.len() % 4 != 0 || x.data.len() > RTP_MAX_PACKET_BYTES { fail RtpError.BadExtension }
+            4 + x.data.len()
+        }
+    }
+    if p.payload.len() > RTP_MAX_PACKET_BYTES { fail RtpError.TooLarge }
+    let total = RTP_FIXED_HEADER_BYTES + 4 * p.csrc.len() + extra + p.payload.len()
+    if total > RTP_MAX_PACKET_BYTES { fail RtpError.TooLarge }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_byte(0x80 | (if extra > 0 { 0x10u8 } else { 0u8 }) | p.csrc.len().to_u8())
+    out.push_byte((if p.marker { 0x80u8 } else { 0u8 }) | p.payload_type)
+    out.push_u16_be(p.sequence)
+    out.push_u32_be(p.timestamp)
+    out.push_u32_be(p.ssrc)
+    for c in p.csrc { out.push_u32_be(c) }
+    if p.extension is .Some(x) {
+        out.push_u16_be(x.profile)
+        out.push_u16_be((x.data.len() / 4).to_u16())
+        out.push_bytes(x.data.view_of())
+    }
+    out.push_bytes(p.payload.view_of())
+    out.into_vec()
+}
+
+@derive(Eq, Show)
+pub struct RtpExtensionElement {
+    pub id: u8
+    pub value: Vec<u8>
+}
+
+/// RFC 8285 elements, in the one-byte (0xBEDE) or two-byte (0x100x) form. Another profile has none.
+pub fn RtpExtension.elements(x: RtpExtension) -> Vec<RtpExtensionElement> fails { RtpError } {
+    let out: Vec<RtpExtensionElement> = []
+    let one = x.profile == 0xbede
+    if !one && (x.profile & 0xfff0) != 0x1000 { return out }
+    let d = x.data.view_of()
+    let at: u64 = 0
+    while at < d.len {
+        if d[at] == 0 {
+            at += 1
+            continue
+        }
+        let id: u8 = d[at]
+        let len: u64 = 0
+        if one {
+            id = d[at] >> 4
+            // §4.2: identifier 15 stops processing.
+            if id == 15 { return out }
+            len = (d[at] & 0x0f).to_u64() + 1
+            at += 1
+        } else {
+            if d.len - at < 2 { fail RtpError.BadExtension }
+            len = d[at + 1].to_u64()
+            at += 2
+        }
+        if len > d.len - at { fail RtpError.BadExtension }
+        if out.len() >= RTP_MAX_EXTENSION_ELEMENTS { fail RtpError.TooMany }
+        out.push(RtpExtensionElement { id, value: d[at..at + len].to_vec() })
+        at += len
+    }
+    out
+}
+
+/// What one datagram on the shared socket is, from its first two bytes only.
+@derive(Copy, Eq, Show)
+pub enum RtcPacketKind { Stun, Dtls, Rtp, Rtcp, Unknown }
+
+/// RFC 7983 §7 ranges; ZRTP (16..=19) and TURN channels (64..=79) are not used here and are
+/// `Unknown`. RTCP is told from RTP by RFC 5761 §4's packet types 192..=223.
+pub fn rtc_classify(bytes: [u8]) -> RtcPacketKind {
+    if bytes.len == 0 { return .Unknown }
+    let b = bytes[0]
+    if b <= 3 { return .Stun }
+    if b >= 20 && b <= 63 { return .Dtls }
+    if b < 128 || b > 191 || bytes.len < 2 { return .Unknown }
+    if bytes[1] >= 192 && bytes[1] <= 223 { .Rtcp } else { .Rtp }
+}
+
+@derive(Eq)
+priv struct RtpTypeRoute {
+    payload_type: u8
+    mid: str
+}
+
+@derive(Eq)
+priv struct RtpSourceRoute {
+    ssrc: u32
+    mid: str
+}
+
+/// Finds the media section of a bundled RTP packet (RFC 8843 §9.2): by its MID extension, then a
+/// source already seen, then a payload type that belongs to one section only.
+pub struct RtpBundle {
+    priv mids: Vec<str>
+    priv mid_extension: Option<u8>
+    priv types: Vec<RtpTypeRoute>
+    priv sources: Vec<RtpSourceRoute>
+}
+
+pub fn RtpBundle.new(mid_extension: Option<u8>) -> RtpBundle {
+    RtpBundle { mids: [], mid_extension, types: [], sources: [] }
+}
+
+pub fn RtpBundle.section(mut b: RtpBundle, mid: str, payload_types: Vec<u8>) -> () fails { RtpError } {
+    if b.mids.len() >= WEBRTC_MAX_MEDIA_SECTIONS || b.types.len() + payload_types.len() > 128 { fail RtpError.TooMany }
+    b.mids.push(mid.clone())
+    for payload_type in payload_types { b.types.push(RtpTypeRoute { payload_type, mid: mid.clone() }) }
+}
+
+/// Call only with packets that passed SRTP authentication: it remembers the source.
+pub fn RtpBundle.route(mut b: RtpBundle, p: RtpPacket) -> Option<str> {
+    let found: Option<str> = .None
+    if b.mid_extension is .Some(want) {
+        if p.extension is .Some(x) {
+            let elements = (try { x.elements()? } catch { _ => return .None })
+            for e in elements {
+                if e.id != want { continue }
+                for mid in b.mids {
+                    if std.bytes.of_str(mid) == e.value { found = .Some(mid.clone()) }
+                }
+                // A MID nobody negotiated is dropped, not guessed.
+                if found is .None { return .None }
+            }
+        }
+    }
+    let known = false
+    let i: u64 = 0
+    while i < b.sources.len() {
+        if b.sources[i].ssrc == p.ssrc {
+            known = true
+            if found is .Some(mid) { b.sources[i].mid = mid.clone() } else { found = .Some(b.sources[i].mid.clone()) }
+        }
+        i += 1
+    }
+    if found is .None {
+        for t in b.types {
+            if t.payload_type != p.payload_type { continue }
+            if found is .Some(_) { return .None }
+            found = .Some(t.mid.clone())
+        }
+    }
+    if !known && b.sources.len() < RTP_MAX_ROUTES {
+        if found is .Some(mid) { b.sources.push(RtpSourceRoute { ssrc: p.ssrc, mid: mid.clone() }) }
+    }
+    found
+}

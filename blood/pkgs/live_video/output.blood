@@ -49,6 +49,15 @@ priv fn feed_frame(
     sources: [freemix.render.SourceFrame], id: freemix.types.OutputId, bus: Bus, move channels: Vec<bool>,
     width: u64, height: u64,
 ) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+    if cache.linear.enabled {
+        match (try float_feed(mut cache, show, project, sources, id, bus, channels.clone(), width, height, live_float())) {
+            .Ok(frame) => {
+                cache.linear.pictures = cache.linear.pictures.saturating_add(1)
+                return move frame
+            }
+            .Err(error) => linear_fallback(mut cache.linear, error)?
+        }
+    }
     let c = begin(mut cache, show, project, width, height)?
     let number: u8 = if bus is .Mix(n) { n } else { 1 }
     let .Some(mix) = show.switcher.mix(number) else { fail VideoError.MissingBus }
@@ -106,15 +115,6 @@ priv fn output_frame(
             return output_grid(mut cache, show, project, sources, id, cells, below, width, height)?
         }
     }
-    if cache.linear.enabled {
-        match (try render_output_float(mut cache, show, project, sources, id, width, height, live_float())) {
-            .Ok(frame) => {
-                cache.linear.pictures = cache.linear.pictures.saturating_add(1)
-                return move frame
-            }
-            .Err(error) => linear_fallback(mut cache.linear, error)?
-        }
-    }
     let channels = output_channels(show, id, config.overlays)?
     feed_frame(mut cache, show, project, sources, id, output_bus(id.value, single)?, move channels, width, height)?
 }
@@ -133,6 +133,11 @@ priv fn output_in_slot(
     output
 }
 
+// The wall is RGBA8 in a linear show too. Every cell is drawn in light at cell
+// size and rounded once, by its own writer, on its way in. From there cells are
+// only copied: nothing on the wall scales, blends or converts them again, so a
+// deep wall would cost four times the bytes to end in the same codes.
+// `multiview_on` works the same way.
 priv fn output_grid(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], id: freemix.types.OutputId, cells: [freemix.model.LogicalMultiViewCell],

@@ -42,5 +42,7 @@ pub fn playlist_status(p: freemix.model.Playlist) -> freemix.protocol.PlaylistSt
             enabled: row.enabled, follow_media: row.follow_media, effect, transition_frames: row.transition.duration_frames,
         })
     }
-    freemix.protocol.PlaylistStatus { state, loop_mode, entries, frame: p.observed_frame }
+    let joined_frames: Option<u64> = .None
+    if p.joined is .Some(j) { joined_frames = .Some(j.frames) }
+    freemix.protocol.PlaylistStatus { state, loop_mode, entries, frame: p.observed_frame, joined_frames }
 }

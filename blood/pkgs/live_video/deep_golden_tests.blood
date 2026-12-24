@@ -1,0 +1,57 @@
+namespace freemix.live_video
+
+priv fn dg_mix(mut sum: u64, data: [u8]) {
+    for b in data { sum = (sum ^ b.to_u64()).wrapping_mul(0x100_0000_01b3u64) }
+}
+
+/// One 8-bit show that passes through every stage which can also be deep.
+priv fn dg_show() -> u64 fails { VideoError, freemix.titles.InstantiateError } {
+    let show = tp_show(tp_template())?
+    let layer = box(3, 2, 50, 25)
+    layer.opacity = 170
+    let (_, project) = rig([])
+    show.scenes.push(freemix.model.Scene { id: freemix.types.SceneId { value: 1 }, layers: [layer] })
+    for n in 1..=2 { project.outputs.push(freemix.model.Output { id: oid(n) }) }
+    project.logical_outputs.push(freemix.model.LogicalOutputConfig { slot: 1, output: oid(1), overlays: .All,
+        source: grid([.Program, .Preview, .Input { input: vid(30) }, .Mix { number: 2 }]) })
+    show.inputs[1].source = .Bars
+    show.inputs.push(freemix.engine.ShowInput.initial(vid(40), "Scene", .Scene { scene: freemix.types.SceneId { value: 1 } }))
+    show.inputs.push(freemix.engine.ShowInput.initial(vid(41), "Clip", .Media { asset_uri: "asset://key.mov" }))
+    add_alias(mut show, 30, .MixFeed(.Program))
+    show.switcher.mixes.push(chain_mix(2, .Input(vid(30))))
+    show.switcher.stingers[0].descriptor = .Some(freemix.switcher.StingerDescriptor {
+        media_input: vid(41), preload: true, cut_point_frames: 2, audio_policy: .Muted, missing_media_fallback: .Cut })
+    let cache = Cache.new()
+    let clip: Vec<freemix.types.RawVideo> = []
+    for n in 0u64..4u64 {
+        let data: Vec<u8> = []
+        for i in 0..W * H * 4 { data.push(((i * 7 + n * 31) % 256).to_u8()) }
+        clip.push(freemix.types.RawVideo { data: move data, pts_ns: 0, duration_ns: 1,
+            format: freemix.sim.sim_video_format(W, H, freemix.types.FPS_30) })
+    }
+    if !cache.install_stinger(vid(41), move clip) { fail VideoError.InvalidCanvas }
+    let sum: u64 = 0xcbf2_9ce4_8422_2325u64
+    for n in 0u64..6u64 {
+        show.current_frame = n
+        show.switcher.mixes[0].program = .Input(vid(if n < 3 { 40 } else { 2 }))
+        show.switcher.mixes[0].preview = .Some(if n == 5 { .Mix(2) } else { .Input(vid(40)) })
+        let run = freemix.switcher.TransitionRun.for_stinger(1, .Input(vid(40)), .Input(vid(2)), 4, 2)
+        run.elapsed_frames = n.to_u32() % 4
+        show.switcher.mixes[0].transition = if n > 0 && n < 4 { .Some(run) } else { .None }
+        let i = show.input_index(vid(40)) ?? 0
+        show.inputs[i].frozen = n >= 2 && n < 5
+        cache.reconcile_holds(show, project, [])
+        advance_mixes(mut cache, show, project, [])
+        for bus in [Bus.Program, Bus.Preview, Bus.Mix(2), Bus.Input(vid(30))] {
+            dg_mix(mut sum, render(mut cache, show, project, [], bus, W, H)?.data)
+            dg_mix(mut sum, render(mut cache, show, project, [], bus, 40, 20)?.data)
+        }
+        dg_mix(mut sum, render_output(mut cache, show, project, [], oid(1), W, H)?.data)
+    }
+    sum
+}
+
+// The checksum was taken from the renderer as it was before held_image.blood.
+test "deep pipeline: an 8-bit show still draws the bytes it drew before pictures could be kept in light" {
+    std.test.assert_eq_str("golden", "${dg_show()?}", "8026274504004940594")
+}

@@ -35,6 +35,18 @@ pub layer KeyFillPictures.Cpu: KeyFillPictures {
     }
 }
 
+/// `Local` with a Metal device, `Cpu` without one.
+pub layer KeyFillPictures.Auto: KeyFillPictures needs { freemix.metal.MetalCompositor } {
+    fn pair(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], input: freemix.types.InputId, look: freemix.live_video.KeyFillLook)
+        -> freemix.live_video.KeyFillPair fails { freemix.live_video.VideoError } {
+        let d = project.settings.video.dims
+        if freemix.metal.has_device() {
+            freemix.live_video.render_key_fill_local(mut cache, show, project, frames, input, look, d.width, d.height)?
+        } else { freemix.live_video.render_key_fill(mut cache, show, project, frames, input, look, d.width, d.height)? }
+    }
+}
+
 /// Safe for the HTTP status: numbers and fixed tokens only.
 @derive(Eq, Show, std.Json)
 pub struct KeyFillReport {

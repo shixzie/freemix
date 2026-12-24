@@ -1,0 +1,88 @@
+namespace freemix.engine
+
+/// A real deck runs at the output rate, but its place is reported about ten
+/// times a second and a little late. Counts what a clock with tenths shows.
+priv struct DeckTrace { texts: Vec<i64> = [], largest: i64 = 0, back: u64 = 0, end: ProductionClockPhase = .Unavailable, copies: bool = true }
+
+priv fn deck_trace(speed: i64, remaining: bool, rate: freemix.types.FrameRate, every: u64) -> DeckTrace {
+    let show = ShowState.demo()
+    show.frame_rate = rate
+    show.current_frame = 5_000
+    let _ = zk_edit(mut show, zk_put(.ReplayDeck { deck: .Some(1), remaining }))
+    let copy = show.clone()
+    let length: i64 = 3_000
+    let out = DeckTrace {}
+    let row: Option<ReplayDeckTiming> = .None
+    // Time left falls in both directions.
+    let up = speed > 0 && !remaining
+    let frames = (length.to_u64() * 1000 / std.i64.unsigned_abs(speed) + 400) * rate.num / rate.den / 1000
+    for i in 0..frames {
+        let ms = (i * rate.den * 1000 / rate.num).to_i64()
+        if row.is_none() || (i * 7) % every < 7 {
+            // The report is from up to 30 ms ago.
+            let gone = std.num.max<i64>(ms - (i % 4).to_i64() * 10, 0) * speed / 1000
+            let at = std.num.max<i64>(0, std.num.min(if speed > 0 { gone } else { length + gone }, length))
+            let done = if speed > 0 { at == length } else { at == 0 }
+            let left = if speed > 0 { length - at } else { at }
+            row = .Some(ReplayDeckTiming { deck: 1, phase: if done { .Ended } else { .Playing }, position_ms: at.to_u64(),
+                remaining_ms: left.to_u64() * 1000 / std.i64.unsigned_abs(speed), length_ms: length.to_u64(), speed_permille: speed })
+        }
+        show.current_frame += 1
+        copy.current_frame += 1
+        let rows: Vec<ReplayDeckTiming> = []
+        if row is .Some(r) { rows.push(r) }
+        observe_replay_decks(mut show, .Some(rows.clone()))
+        observe_replay_decks(mut copy, .Some(rows))
+        let (phase, value, _) = zk_read(show)
+        out.copies = out.copies && zk_read(copy) == zk_read(show) && copy.clock_sources == show.clock_sources
+        out.end = phase
+        let ms_now = value ?? -1
+        // As the text rounds: down for a place, up for time left.
+        let tenth = if remaining { (ms_now + 99) / 100 } else { ms_now / 100 }
+        if out.texts.len() > 0 {
+            let step = if up { tenth - out.texts[out.texts.len() - 1] } else { out.texts[out.texts.len() - 1] - tenth }
+            if step < 0 { out.back += 1 }
+            out.largest = std.num.max(out.largest, step)
+        }
+        out.texts.push(tenth)
+    }
+    move out
+}
+
+test "deck clocks: tenths neither skip nor run backwards between reports, at full, half and reverse speed" {
+    for rate in [freemix.types.FPS_25, freemix.types.FPS_60, freemix.types.FrameRate { num: 30_000, den: 1001 }] {
+        for speed in [1_000i64, 500, -1_000, -500] {
+            for remaining in [false, true] {
+                // Reports every seventh of 25, 40 and 60 frames.
+                for every in [25u64, 40, 60] {
+                    let t = deck_trace(speed, remaining, rate, every)
+                    std.test.assert_eq("${rate.num} ${speed} ${remaining} ${every} back ${t.back} largest ${t.largest} end ${t.texts[t.texts.len().saturating_sub(24)..].to_vec()}", t.back == 0 && t.largest == 1, true)
+                    assert t.copies && t.end == .Expired
+                    let last = t.texts[t.texts.len() - 1]
+                    assert last == if speed > 0 && !remaining { 30 } else { 0i64 }
+                }
+            }
+        }
+    }
+}
+
+test "deck clocks: between reports the place follows speed, a jump lands at once and a silent deck stops counting" {
+    let show = ShowState.demo()
+    show.frame_rate = freemix.types.FPS_50
+    assert zk_edit(mut show, zk_put(.ReplayDeck { deck: .Some(1) })) == "ok"
+    let row = ReplayDeckTiming { deck: 1, phase: .Playing, position_ms: 1_000, remaining_ms: 18_000, length_ms: 10_000, speed_permille: 500 }
+    observe_replay_decks(mut show, .Some([row]))
+    assert zk_read(show).1 == .Some(1_000)
+    show.current_frame += 5
+    assert zk_read(show).1 == .Some(1_050)
+    // The same report again changes nothing.
+    observe_replay_decks(mut show, .Some([row]))
+    assert zk_read(show).1 == .Some(1_050)
+    observe_replay_decks(mut show, .Some([ReplayDeckTiming { position_ms: 6_000, remaining_ms: 8_000, ..row }]))
+    assert zk_read(show).1 == .Some(6_000)
+    show.current_frame += 5_000
+    assert zk_read(show) == (.Running, .Some(6_250), "00:00:06")
+    observe_replay_decks(mut show, .Some([ReplayDeckTiming { phase: .Paused, position_ms: 6_200, remaining_ms: 7_600, ..row }]))
+    show.current_frame += 50
+    assert zk_read(show) == (.Paused, .Some(6_200), "00:00:06")
+}

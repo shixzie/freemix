@@ -93,6 +93,12 @@ priv layer OmtScripted: OmtPeers needs { OmtBook } {
         OmtBook.note_play(output, pts_ns, samples.len())
         true
     }
+    fn retire(output: u64) { OmtBook.note_revoke(output) }
+    fn renew(output: u64, cut: bool) { OmtBook.note_tally(output, false, cut) }
+    fn play_as(output: u64, samples: [f32], channels: u64, pts_ns: i64) -> bool {
+        OmtBook.note_play(output, pts_ns, samples.len() / channels)
+        true
+    }
     fn input_health(_input: u64) -> OmtInputHealth { OmtBook.current() }
     fn output_health(_output: u64) -> OmtOutputHealth { OmtOutputHealth { port: 6_400, receivers: 1, program: true } }
     fn close() {}
@@ -302,5 +308,14 @@ test "omt peer: only consented outputs beyond this machine are announced" {
         assert desk.sends[0].advert == .Some(7)
         omt_follow_adverts(mut desk)
         assert desk.sends[0].advert.is_none()
+    } }
+}
+
+test "omt publish: a retired source is no longer announced" {
+    provide { OmtBook.Memory } { provide { OmtScripted, OmtResponder } {
+        let desk = OmtDesk { sends: [OmtSend { output: OmtSource.Input { id: 1 }.key(), route: .Bus(.Program), mode: .Opaque, advert: .Some(7) }] }
+        desk.sends[0].retired = true
+        omt_follow_adverts(mut desk)
+        assert desk.sends[0].advert is .None
     } }
 }

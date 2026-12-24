@@ -36,6 +36,9 @@ pub shareable service TitlePreviewQueue default TitlePreviewQueue.Off {
     fn next() -> Option<TitlePreviewWork>
     fn finish(move done: TitlePreviewDone) -> bool
     fn take() -> Option<TitlePreviewDone>
+    /// The worker may skip what is left of this request. It is still finished.
+    fn cancel(session: u64, request_id: str)
+    fn cancelled(session: u64, request_id: str) -> bool
     fn close()
 }
 
@@ -46,11 +49,15 @@ pub layer TitlePreviewQueue.Off: TitlePreviewQueue {
     fn next() -> Option<TitlePreviewWork> { .None }
     fn finish(move done: TitlePreviewDone) -> bool { false }
     fn take() -> Option<TitlePreviewDone> { .None }
+    fn cancel(session: u64, request_id: str) {}
+    fn cancelled(session: u64, request_id: str) -> bool { false }
     fn close() {}
 }
 
 priv struct PreviewPlaces {
     sessions: Vec<u64> = []
+    /// Requests nobody waits for. Each belongs to a session with a place.
+    cancelled: Vec<(u64, str)> = []
     closed: bool = false
 }
 
@@ -89,8 +96,19 @@ pub layer TitlePreviewQueue.Live: TitlePreviewQueue {
     fn take() -> Option<TitlePreviewDone> {
         let .Some(done) = answers.try_recv().ok() else { return .None }
         let session = done.caller.session_id
-        places.with { mut p => p.sessions.retain { s => s != session } }
+        places.with { mut p =>
+            p.sessions.retain { s => s != session }
+            p.cancelled.retain { c => c.0 != session }
+        }
         .Some(move done)
+    }
+    fn cancel(session: u64, request_id: str) {
+        places.with { mut p =>
+            if p.sessions.contains(session) && !(p.cancelled.any { c => c.0 == session }) { p.cancelled.push((session, request_id.clone())) }
+        }
+    }
+    fn cancelled(session: u64, request_id: str) -> bool {
+        places.with { p => p.cancelled.any { c => c.0 == session && c.1 == request_id } }
     }
     fn close() {
         places.with { mut p => { p.closed = true } }
@@ -199,6 +217,12 @@ priv fn wire_preview(made: freemix.live_video.TitlePreview) -> freemix.protocol.
             .TextTooComplex { element } => .TextTooComplex { element },
         } },
         text_warnings_truncated: made.text_warnings_truncated,
+        drawing_warnings: made.drawing_warnings.map { w => match w {
+            .LeftOut { element, name } => freemix.protocol.WireTitleDrawingWarning.LeftOut { element, name: name.clone() },
+            .DrawingTooComplex { element } => .DrawingTooComplex { element },
+            .DrawingUnreadable { element } => .DrawingUnreadable { element },
+            .More => .More,
+        } },
     }
 }
 
@@ -231,9 +255,13 @@ priv fn finish_title_previews(state: std.sync.Mutex<freemix.control.ControlCore>
     move out
 }
 
-priv fn draw_preview(move snapshot: freemix.live_video.TitlePreviewSnapshot)
-    -> freemix.live_video.TitlePreview fails { freemix.live_video.TitlePreviewError } {
+/// Checks between the steps whether anyone still waits. The answer to a
+/// request that was given up is never shown.
+priv fn draw_preview(move snapshot: freemix.live_video.TitlePreviewSnapshot, session: u64, request_id: str)
+    -> freemix.live_video.TitlePreview needs { TitlePreviewQueue } fails { freemix.live_video.TitlePreviewError } {
+    if TitlePreviewQueue.cancelled(session, request_id) { fail freemix.live_video.TitlePreviewError.Render }
     let drawn = freemix.live_video.TitlePreviewSnapshot.draw(move snapshot)?
+    if TitlePreviewQueue.cancelled(session, request_id) { fail freemix.live_video.TitlePreviewError.Render }
     freemix.live_video.DrawnTitlePreview.finish(move drawn)?
 }
 
@@ -244,7 +272,7 @@ priv fn title_preview_step() -> bool needs { TitlePreviewQueue } {
     let ticket = work.ticket
     let request_id = work.request_id.clone()
     let animation = move work.animation
-    let result = try draw_preview(move work.snapshot)
+    let result = try draw_preview(move work.snapshot, caller.session_id, request_id)
     TitlePreviewQueue.finish(TitlePreviewDone { caller, request_id, ticket, animation: move animation, result: move result })
 }
 
@@ -259,8 +287,12 @@ test "title warnings: the daemon sends every kind of text warning apart from the
         warnings: [.FontFallback { element: 9 }], warnings_truncated: false,
         text_warnings: [.UnshapedText { element: 1 }, .DamagedFont { element: 2 }, .TextTooComplex { element: 3 }],
         text_warnings_truncated: true,
+        drawing_warnings: [.LeftOut { element: 4, name: "filter" }, .DrawingTooComplex { element: 5 }, .DrawingUnreadable { element: 6 }, .More],
     }
     let sent = wire_preview(made)
+    let drawings = [freemix.protocol.WireTitleDrawingWarning.LeftOut { element: 4, name: "filter" }, .DrawingTooComplex { element: 5 },
+        .DrawingUnreadable { element: 6 }, .More]
+    assert sent.drawing_warnings == drawings.to_vec()
     let old = [freemix.protocol.WireTitlePreviewWarning.FontFallback { element: 9 }]
     let text = [freemix.protocol.WireTitleTextWarning.UnshapedText { element: 1 }, .DamagedFont { element: 2 },
         .TextTooComplex { element: 3 }]

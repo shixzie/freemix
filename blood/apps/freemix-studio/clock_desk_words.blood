@@ -13,6 +13,9 @@ priv fn clock_page_reason(issue: str) -> freemix.ui.GuideText {
         "invalid_clock_name" => freemix.ui.guide_text("The server does not take this name.", "El servidor no admite este nombre."),
         "invalid_production_clock" | "invalid_clock" | "out_of_range" => freemix.ui.guide_text("The server does not take this value.", "El servidor no admite este valor."),
         "too_many_clocks" => freemix.ui.guide_text("The show holds no more clocks.", "En el proyecto no caben más relojes."),
+        "unknown_zone" => freemix.ui.guide_text("The server does not know this time zone.", "El servidor no conoce esta zona horaria."),
+        "invalid_zone" => freemix.ui.guide_text("The server cannot use its data for this time zone.", "El servidor no puede usar sus datos de esta zona horaria."),
+        "zones_unavailable" => freemix.ui.guide_text("The server has no time zones. Use UTC or an offset such as UTC+05:30.", "El servidor no tiene zonas horarias. Usa UTC o un desfase como UTC+05:30."),
         "unknown_input" => freemix.ui.guide_text("The chosen input is no longer there.", "La entrada elegida ya no está."),
         "clock_expired" => freemix.ui.guide_text("The timer has run out. Reset or set it first.", "El temporizador terminó. Reinícialo o ajústalo antes."),
         "clock_not_a_timer" => freemix.ui.guide_text("This clock only shows a time.", "Este reloj solo muestra una hora."),
@@ -28,6 +31,11 @@ priv fn clock_page_kind_text(kind: ClockFormKind) -> freemix.ui.GuideText {
         .Down => freemix.ui.guide_text("Countdown", "Cuenta atrás"),
         .Day => freemix.ui.guide_text("Time of day", "Hora del día"),
         .Media => freemix.ui.guide_text("Media time left", "Resto del medio"),
+        .Zone => freemix.ui.guide_text("Time in a zone", "Hora de una zona"),
+        .Until => freemix.ui.guide_text("Until a time", "Hasta una hora"),
+        .Since => freemix.ui.guide_text("Since a time", "Desde una hora"),
+        .Replay => freemix.ui.guide_text("Replay deck", "Canal de repetición"),
+        .Record => freemix.ui.guide_text("Recording time", "Tiempo grabado"),
     }
 }
 
@@ -116,6 +124,7 @@ priv fn clock_page_command_text(command: freemix.protocol.ClockDeskCommand) -> f
     match command {
         .Create { definition } => freemix.ui.guide_text("Add ${definition.name}", "Añadir ${definition.name}"),
         .Replace { definition, .. } => freemix.ui.guide_text("Save ${definition.name}", "Guardar ${definition.name}"),
+        .RefreshZones { zones } => freemix.ui.guide_text("Update ${zones.len()} time zones", "Actualizar ${zones.len()} zonas horarias"),
         .Remove { clock, .. } => freemix.ui.guide_text("Remove clock ${clock}", "Quitar el reloj ${clock}"),
         .Operate { clock, operation, .. } => {
             let what = match operation {
@@ -166,13 +175,20 @@ priv fn clock_page_hint(s: ClockPageState, data: ClockPageData) -> freemix.ui.Gu
         }
         if clock_page_plan(s, data, CK_SAVE) is .Err(bad) && !bad.en.is_empty() { return bad }
     }
+    if s.picture is .Some(picture) && !picture.zones.is_empty() {
+        let names = ""
+        for i in 0..std.num.min(picture.zones.len(), 3) { names.push("${if i == 0 { "" } else { ", " }}${picture.zones[i]}") }
+        if picture.zones.len() > 3 { names.push(", +${picture.zones.len() - 3}") }
+        return freemix.ui.guide_text("ZONE RULES CHANGED since this show was saved: ${names}. The show keeps the old rules until you update.",
+            "CAMBIARON LAS REGLAS HORARIAS desde que se guardó: ${names}. El proyecto sigue con las antiguas hasta que actualices.")
+    }
     freemix.ui.guide_text("Timers act at once. Settings are sent by Save.", "Los temporizadores actúan al instante. Los ajustes se envían con Guardar.")
 }
 
 // ---- Controls ------------------------------------------------------------
 
-priv const CK_BUTTONS: [i64; 21] = [CK_REFRESH, CK_START, CK_PAUSE, CK_RESET, CK_SET, CK_ADD, CK_TAKE, CK_MINUTE_LESS, CK_TEN_LESS, CK_TEN_MORE,
-    CK_MINUTE_MORE, CK_BACK, CK_NEXT, CK_NEW, CK_SAVE, CK_DISCARD, CK_KEEP, CK_REMOVE, CK_OVERRUN, CK_REPEAT, CK_DISMISS]
+priv const CK_BUTTONS: [i64; 22] = [CK_REFRESH, CK_START, CK_PAUSE, CK_RESET, CK_SET, CK_ADD, CK_TAKE, CK_MINUTE_LESS, CK_TEN_LESS, CK_TEN_MORE,
+    CK_MINUTE_MORE, CK_BACK, CK_NEXT, CK_NEW, CK_SAVE, CK_DISCARD, CK_KEEP, CK_REMOVE, CK_OVERRUN, CK_REPEAT, CK_DISMISS, CK_ZONES]
 
 /// The title of a button now.
 priv fn clock_page_title(s: ClockPageState, tag: i64) -> freemix.ui.GuideText {
@@ -199,6 +215,7 @@ priv fn clock_page_title(s: ClockPageState, tag: i64) -> freemix.ui.GuideText {
         CK_OVERRUN => freemix.ui.guide_text("Count past the end", "Seguir tras el final"),
         CK_REPEAT => freemix.ui.guide_text("Repeat exactly", "Repetir igual"),
         CK_DISMISS => freemix.ui.guide_text("Dismiss", "Olvidar"),
+        CK_ZONES => freemix.ui.guide_text("Update zones", "Actualizar zonas"),
         _ => freemix.ui.guide_text("", ""),
     }
 }
@@ -227,6 +244,7 @@ priv fn clock_page_help(tag: i64) -> freemix.ui.GuideText {
         CK_OVERRUN => freemix.ui.guide_text("The timer goes on after its end instead of stopping.", "El temporizador sigue tras su final en vez de pararse."),
         CK_REPEAT => freemix.ui.guide_text("Send the same change with its first key. It is done at most once.", "Enviar el mismo cambio con su primera clave. Se hace una vez como máximo."),
         CK_DISMISS => freemix.ui.guide_text("You have looked. Nothing is sent.", "Ya lo has revisado. No se envía nada."),
+        CK_ZONES => freemix.ui.guide_text("Save the server's present time zone rules. Clocks and timed playlist starts can move. One undo brings the old rules back.", "Guardar las reglas horarias actuales del servidor. Los relojes y los inicios programados pueden moverse. Un solo deshacer recupera las antiguas."),
         _ => freemix.ui.guide_text("", ""),
     }
 }
@@ -249,7 +267,7 @@ priv fn clock_page_guides(mut o: Vec<GuideEntry>) {
     for row in [("clock.refresh", CK_REFRESH), ("clock.start", CK_START), ("clock.pause", CK_PAUSE), ("clock.reset", CK_RESET), ("clock.set", CK_SET), ("clock.add", CK_ADD),
         ("clock.take", CK_TAKE), ("clock.minute.less", CK_MINUTE_LESS), ("clock.ten.less", CK_TEN_LESS), ("clock.ten.more", CK_TEN_MORE), ("clock.minute.more", CK_MINUTE_MORE),
         ("clock.back", CK_BACK), ("clock.next", CK_NEXT), ("clock.new", CK_NEW), ("clock.save", CK_SAVE), ("clock.discard", CK_DISCARD), ("clock.keep", CK_KEEP),
-        ("clock.remove", CK_REMOVE), ("clock.overrun", CK_OVERRUN), ("clock.repeat", CK_REPEAT), ("clock.dismiss", CK_DISMISS)] {
+        ("clock.remove", CK_REMOVE), ("clock.overrun", CK_OVERRUN), ("clock.repeat", CK_REPEAT), ("clock.dismiss", CK_DISMISS), ("clock.zones", CK_ZONES)] {
         let title = match row.1 {
             CK_BACK => freemix.ui.guide_text("Previous clocks", "Relojes anteriores"),
             CK_NEXT => freemix.ui.guide_text("Next clocks", "Relojes siguientes"),
@@ -257,7 +275,7 @@ priv fn clock_page_guides(mut o: Vec<GuideEntry>) {
         }
         let help = clock_page_help(row.1)
         let need: GuideNeed = if clock_page_operates(row.1) { .Run }
-            else if row.1 == CK_NEW || row.1 == CK_SAVE || row.1 == CK_KEEP || row.1 == CK_REMOVE || row.1 == CK_OVERRUN { .Edit } else { .Open }
+            else if row.1 == CK_NEW || row.1 == CK_SAVE || row.1 == CK_KEEP || row.1 == CK_REMOVE || row.1 == CK_OVERRUN || row.1 == CK_ZONES { .Edit } else { .Open }
         guide_add(mut o, row.0, row.1, 1, need, title.en, title.es, help.en, help.es)
     }
     guide_add(mut o, "clock.row", CK_ROW, CK_ROWS.to_i64(), .Open, "Clock {n}", "Reloj {n}", "Chooses this clock.", "Elige este reloj.")
@@ -266,15 +284,16 @@ priv fn clock_page_guides(mut o: Vec<GuideEntry>) {
 
 /// The fields and menus of the page.
 @derive(Copy, Eq, Show)
-priv enum ClockPageField { Amount, Name, Kind, Format, Preset, Limit, Offset, Input }
+priv enum ClockPageField { Amount, Name, Kind, Format, Preset, Limit, Offset, Zone, Target, Input }
 
-priv const CK_FIELDS: [ClockPageField; 8] = [.Amount, .Name, .Kind, .Format, .Preset, .Limit, .Offset, .Input]
+priv const CK_FIELDS: [ClockPageField; 10] = [.Amount, .Name, .Kind, .Format, .Preset, .Limit, .Offset, .Zone, .Target, .Input]
 
 /// The stable name of a field in the window's Help.
 priv fn clock_page_field_id(field: ClockPageField) -> str {
     match field {
         .Amount => "clock.amount", .Name => "clock.name", .Kind => "clock.kind", .Format => "clock.format",
         .Preset => "clock.preset", .Limit => "clock.limit", .Offset => "clock.offset", .Input => "clock.input",
+        .Zone => "clock.zone", .Target => "clock.target",
     }
 }
 
@@ -283,19 +302,28 @@ priv fn clock_page_field_text(field: ClockPageField) -> (freemix.ui.GuideText, f
     match field {
         .Amount => (freemix.ui.guide_text("Time for Set, Add and Take off", "Tiempo para Ajustar, Sumar y Restar"), freemix.ui.guide_text("A time such as 90, 1:30 or 1:05:00.", "Un tiempo como 90, 1:30 o 1:05:00.")),
         .Name => (freemix.ui.guide_text("Clock name", "Nombre del reloj"), freemix.ui.guide_text("Titles show the clock by this name. Each name is used once.", "Los títulos muestran el reloj por este nombre. Cada nombre se usa una vez.")),
-        .Kind => (freemix.ui.guide_text("Kind of clock", "Tipo de reloj"), freemix.ui.guide_text("A timer, the time of day or the time left of a medium.", "Un temporizador, la hora del día o lo que queda de un medio.")),
+        .Kind => (freemix.ui.guide_text("Kind of clock", "Tipo de reloj"), freemix.ui.guide_text("A timer, a time of day, or what a medium, a replay deck or a recording has played.", "Un temporizador, una hora, o lo que lleva un medio, un canal de repetición o una grabación.")),
         .Format => (freemix.ui.guide_text("Clock format", "Formato del reloj"), freemix.ui.guide_text("How the time is written on screen.", "Cómo se escribe el tiempo en pantalla.")),
         .Preset => (freemix.ui.guide_text("Start time", "Tiempo inicial"), freemix.ui.guide_text("Where the timer starts and Reset returns to.", "Donde empieza el temporizador y adonde vuelve al reiniciarlo.")),
         .Limit => (freemix.ui.guide_text("End time", "Tiempo final"), freemix.ui.guide_text("Where a timer counting up ends. Empty for no end.", "Donde termina la cuenta adelante. Vacío para no terminar.")),
         .Offset => (freemix.ui.guide_text("Offset from UTC", "Desfase de UTC"), freemix.ui.guide_text("For example +05:45. Daylight saving is not added.", "Por ejemplo +05:45. No se añade el horario de verano.")),
-        .Input => (freemix.ui.guide_text("Media input", "Entrada del medio"), freemix.ui.guide_text("Whose time left is shown. Program follows what is on air.", "De qué entrada se muestra el resto. Programa sigue lo que está al aire.")),
+        .Zone => (freemix.ui.guide_text("Time zone", "Zona horaria"), freemix.ui.guide_text("For example Europe/Madrid, with its daylight saving, or UTC+05:30.", "Por ejemplo Europe/Madrid, con su horario de verano, o UTC+05:30.")),
+        .Target => (freemix.ui.guide_text("Wall time to count to or from", "Hora hasta o desde la que se cuenta"), freemix.ui.guide_text("20:00 for every day, or 2027-03-28 20:00 for one date. A time that daylight saving skips moves on by as much; a repeated one is the first.", "20:00 para cada día, o 2027-03-28 20:00 para una fecha. Una hora que el cambio de verano salta se retrasa lo mismo; una repetida es la primera.")),
+        .Input => (freemix.ui.guide_text("What the clock follows", "Qué sigue el reloj"), freemix.ui.guide_text("A media input, a replay deck or a recording. Program follows what is on air.", "Una entrada, un canal de repetición o una grabación. Programa sigue lo que está al aire.")),
     }
 }
+
+/// Whether the kind follows something from the menu.
+priv fn clock_form_picks(kind: ClockFormKind) -> bool { kind == .Media || kind == .Replay || kind == .Record }
+
+/// Whether the kind can go on past its end.
+priv fn clock_form_overruns(kind: ClockFormKind) -> bool { clock_form_timer(kind) || kind == .Until }
 
 /// Whether a field belongs to the kind of clock in the form.
 priv fn clock_page_field_shown(kind: ClockFormKind, field: ClockPageField) -> bool {
     match field {
-        .Preset => clock_form_timer(kind), .Limit => kind == .Up, .Offset => kind == .Day, .Input => kind == .Media, _ => true,
+        .Preset => clock_form_timer(kind), .Limit => kind == .Up, .Offset => kind == .Day, .Input => clock_form_picks(kind),
+        .Zone => kind == .Zone || kind == .Until || kind == .Since, .Target => kind == .Until || kind == .Since, _ => true,
     }
 }
 
@@ -311,7 +339,7 @@ priv fn clock_page_off(s: ClockPageState, data: ClockPageData, tag: i64) -> free
     }
     if tag == CK_NEW || tag == CK_OVERRUN {
         if clock_page_field_off(s, data) is .Some(why) { return why }
-        return if tag == CK_NEW { clock_page_reason("too_many_clocks") } else { freemix.ui.guide_text("Only a timer has an end.", "Solo un temporizador tiene final.") }
+        return if tag == CK_NEW { clock_page_reason("too_many_clocks") } else { freemix.ui.guide_text("This kind of clock has no end.", "Este tipo de reloj no tiene final.") }
     }
     if clock_page_plan(s, data, tag) is .Err(bad) && !bad.en.is_empty() { return bad }
     freemix.ui.guide_text("Not available now.", "No disponible ahora.")

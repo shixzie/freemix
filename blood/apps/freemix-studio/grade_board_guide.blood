@@ -22,8 +22,15 @@ priv fn grade_board_entries(mut o: Vec<GuideEntry>) {
     guide_add(mut o, "grade.rows.next", GB_ROWS_NEXT, 1, .Open, "Next grade targets", "Destinos siguientes", "Shows the next targets.", "Muestra los destinos siguientes.")
     guide_add(mut o, "grade.library.back", GB_GRADES_BACK, 1, .Open, "Previous library grades", "Colores anteriores", "Shows the library grades before.", "Muestra los colores anteriores.")
     guide_add(mut o, "grade.library.next", GB_GRADES_NEXT, 1, .Open, "Next library grades", "Colores siguientes", "Shows the next library grades.", "Muestra los colores siguientes.")
-    guide_add(mut o, "grade.luts.back", GB_LUTS_BACK, 1, .Open, "Previous LUTs", "LUT anteriores", "Shows the LUTs before. They can only be listed.", "Muestra las LUT anteriores. Solo se pueden listar.")
-    guide_add(mut o, "grade.luts.next", GB_LUTS_NEXT, 1, .Open, "Next LUTs", "LUT siguientes", "Shows the next LUTs. They can only be listed.", "Muestra las LUT siguientes. Solo se pueden listar.")
+    guide_add(mut o, "grade.luts.back", GB_LUTS_BACK, 1, .Open, "Previous LUTs", "LUT anteriores", "Shows the LUTs before.", "Muestra las LUT anteriores.")
+    guide_add(mut o, "grade.luts.next", GB_LUTS_NEXT, 1, .Open, "Next LUTs", "LUT siguientes", "Shows the next LUTs.", "Muestra las LUT siguientes.")
+    guide_add(mut o, "grade.deep", GB_DEEP, 1, .Open, "Wheels, curves and LUT", "Ruedas, curvas y LUT", "Shows those parts of the draft in place of the lists.", "Muestra esas partes del borrador en lugar de las listas.")
+    guide_add(mut o, "grade.deep.clear", GB_DEEP_CLEAR, 1, .Open, "Clear wheels, curves and LUT", "Vaciar ruedas, curvas y LUT", "Takes them out of the draft and keeps the other values.", "Las quita del borrador y conserva los demás valores.")
+    guide_add(mut o, "grade.lut.none", GB_LUT_NONE, 1, .Open, "Draft without LUT", "Borrador sin LUT", "Takes the LUT out of the draft.", "Quita la LUT del borrador.")
+    guide_add(mut o, "grade.lut.use", GB_LUT_USE, 1, .Open, "LUT to draft", "LUT al borrador", "Puts the chosen LUT in the draft. Apply sends it.", "Pone en el borrador la LUT elegida. Aplicar la envía.")
+    guide_add(mut o, "grade.lut.import", GB_LUT_IMPORT, 1, .Open, "Import LUT", "Importar LUT", "Keeps a copy of a .cube file of the project in the show.", "Guarda en el proyecto una copia de un archivo .cube suyo.")
+    guide_add(mut o, "grade.lut.remove", GB_LUT_REMOVE, 1, .Open, "Remove LUT", "Quitar LUT", "Press twice. Only works for a LUT that no grade uses.", "Pulsa dos veces. Solo funciona con una LUT que ningún color use.")
+    guide_add(mut o, "grade.lut.row", GB_LUT_ROW, GB_LUT_ROWS.to_i64(), .Open, "LUT {n} of the list", "LUT {n} de la lista", "Chooses this LUT. Nothing changes in the picture.", "Elige esta LUT. La imagen no cambia.")
     guide_add(mut o, "grade.library.add", GB_ADD, 1, .Open, "Add draft to library", "Añadir borrador a la biblioteca", "Saves the draft as a new library grade with the typed name.", "Guarda el borrador como color nuevo con el nombre escrito.")
     guide_add(mut o, "grade.library.replace", GB_OVER, 1, .Open, "Replace library grade", "Sustituir color de la biblioteca", "Press twice. Every target that follows it changes at once.", "Pulsa dos veces. Todos los destinos que lo siguen cambian al momento.")
     guide_add(mut o, "grade.library.rename", GB_RENAME, 1, .Open, "Rename library grade", "Renombrar color de la biblioteca", "Gives the chosen library grade the typed name.", "Da al color elegido el nombre escrito.")
@@ -49,6 +56,8 @@ priv fn grade_board_field_id(field: GbField) -> str {
     match field {
         .Exposure => "grade.exposure", .Contrast => "grade.contrast", .Saturation => "grade.saturation", .Temperature => "grade.temperature", .Tint => "grade.tint",
         .Name => "grade.name", .Scene => "grade.scene",
+        .Wheel(n) => "grade.wheel.${n}", .WheelSaturation => "grade.wheel.saturation", .Curve(n) => "grade.curve.${n}",
+        .LutMix => "grade.lut.mix", .LutAsset => "grade.lut.asset", .LutName => "grade.lut.name",
     }
 }
 
@@ -69,7 +78,7 @@ priv fn grade_board_reason(port: GradeBoardPort, tag: i64, id: str) -> str {
         if !port.data.refusal.is_empty() { return port.data.refusal.clone() }
         return if port.data.online { GB_READING.clone() } else { "Waiting for the daemon. / Esperando al servidor." }
     }
-    let why = if tag != 0 { gb_refusal(s, tag) } else if id == "grade.name" || id == "grade.place" || id == "grade.scene" { gb_base_refusal(s) } else { gb_edit_refusal(s) }
+    let why = if tag != 0 { gb_refusal(s, tag) } else if id == "grade.name" || id == "grade.lut.asset" || id == "grade.lut.name" || id == "grade.place" || id == "grade.scene" { gb_base_refusal(s) } else { gb_edit_refusal(s) }
     if why.is_empty() { GUIDE_NOT_NOW.clone() } else { why }
 }
 

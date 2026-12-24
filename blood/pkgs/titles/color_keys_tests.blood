@@ -1,0 +1,105 @@
+namespace freemix.titles
+
+// Colors of title elements over time, down to the pixels.
+
+priv fn ckt_scene(element: Element, property: AnimationProperty, keys: Vec<Keyframe>) -> TitleScene fails { std.NotFound } {
+    let template = TitleTemplate.new(TemplateId.new(1), "Lower", 40u32, 20u32, COLOR_TRANSPARENT)
+    template.fields.push(FieldDefinition.new(FieldId.new(1), "Name", .Text("Hi")))
+    template.fields.push(FieldDefinition.new(FieldId.new(2), "Tint", .Color(COLOR_GREEN)))
+    template.elements.push(element.clone())
+    template.animation = TitleAnimation { in_duration_ms: 1_000, out_duration_ms: 1_000, stagger_ms: 0,
+        tracks: [AnimationTrack.new(ElementId.new(1), property, keys)] }
+    if !validate_template(template).is_valid() { fail std.NotFound {} }
+    let .Ok(runtime) = (try TitleRuntime.load(template, TitleId.new(1))) else { fail std.NotFound {} }
+    runtime.scene.clone()
+}
+
+priv fn ckt_shape(style: ShapeStyle) -> Element { Element.new_shape(ElementId.new(1), "Bar", Bounds.new(0, 0, 40u32, 20u32), style) }
+
+priv fn ckt_text(style: TextStyle) -> Element { Element.new_text(ElementId.new(1), "Name", Bounds.new(0, 0, 40u32, 20u32), FieldId.new(1), style) }
+
+priv fn ckt_pixel(scene: TitleScene, time_ms: u64, phase: AnimationPhase, x: u64, y: u64) -> (u8, u8, u8, u8) fails { RenderError } {
+    let frame = render_scene(scene, RenderOptions.at(time_ms, phase))?
+    let at = (y * 40 + x) * 4
+    (frame.data[at], frame.data[at + 1], frame.data[at + 2], frame.data[at + 3])
+}
+
+priv fn ckt_fade() -> Vec<Keyframe> { [Keyframe.colored(0, COLOR_BLACK, .Linear), Keyframe.colored(1_000, COLOR_WHITE, .Linear)] }
+
+test "color keys: an animated fill changes the pixels of a title, in and backwards out" {
+    let scene = ckt_scene(ckt_shape(ShapeStyle.rect(COLOR_RED)), .FillColor, ckt_fade())?
+    assert ckt_pixel(scene, 0, .In, 20, 10)? == (0u8, 0u8, 0u8, 255u8)
+    assert ckt_pixel(scene, 500, .In, 20, 10)? == (188u8, 188u8, 188u8, 255u8)
+    assert ckt_pixel(scene, 250, .In, 20, 10)? == (137u8, 137u8, 137u8, 255u8)
+    assert ckt_pixel(scene, 7_000, .Hold, 20, 10)? == (255u8, 255u8, 255u8, 255u8)
+    assert ckt_pixel(scene, 750, .Out, 20, 10)? == (137u8, 137u8, 137u8, 255u8)
+    // Equal inputs, equal frames.
+    for time in [0u64, 333, 500, 999] {
+        assert render_scene(scene, RenderOptions.at(time, .In))?.data == render_scene(scene, RenderOptions.at(time, .In))?.data
+    }
+}
+
+test "color keys: a held fill steps and the animation wins over a color field" {
+    let bar = ckt_shape(ShapeStyle.rect(COLOR_RED))
+    bar.color_field = .Some(FieldId.new(2))
+    let scene = ckt_scene(bar, .FillColor, [Keyframe.colored(0, COLOR_RED, .Hold), Keyframe.colored(400, COLOR_BLUE, .Linear)])?
+    assert ckt_pixel(scene, 399, .In, 20, 10)? == (255u8, 0u8, 0u8, 255u8)
+    assert ckt_pixel(scene, 400, .In, 20, 10)? == (0u8, 0u8, 255u8, 255u8)
+    scene.animation.tracks = []
+    assert ckt_pixel(scene, 399, .In, 20, 10)? == (0u8, 255u8, 0u8, 255u8)
+}
+
+test "color keys: outlines, shadows, boxes and text take their own colors" {
+    let framed = ShapeStyle { stroke: COLOR_GREEN, stroke_width_px: 3, ..ShapeStyle.rect(COLOR_RED) }
+    let edge = ckt_scene(ckt_shape(framed), .StrokeColor, ckt_fade())?
+    assert ckt_pixel(edge, 500, .In, 0, 10)? == (188u8, 188u8, 188u8, 255u8) && ckt_pixel(edge, 500, .In, 20, 10)? == (255u8, 0u8, 0u8, 255u8)
+    // A box appears where the design has none.
+    let boxed = ckt_scene(ckt_text(TextStyle { size_px: 8, ..TextStyle.default() }), .BackgroundColor,
+        [Keyframe.colored(0, COLOR_TRANSPARENT, .Linear), Keyframe.colored(1_000, COLOR_BLUE, .Linear)])?
+    assert ckt_pixel(boxed, 0, .In, 39, 19)?.3 == 0 && ckt_pixel(boxed, 500, .In, 39, 19)? == (0u8, 0u8, 255u8, 128u8)
+    let style = TextStyle { size_px: 16, outline: .Some(TextOutline { color: COLOR_RED, width_px: 1 }),
+        shadow: .Some(TextShadow { color: COLOR_RED, offset_x_px: 3, offset_y_px: 3 }), ..TextStyle.default() }
+    for property in [AnimationProperty.FillColor, .StrokeColor, .ShadowColor] {
+        let moving = ckt_scene(ckt_text(style), property, [Keyframe.colored(0, COLOR_GREEN, .Hold), Keyframe.colored(500, COLOR_BLUE, .Hold)])?
+        let greens: u64 = 0
+        let blues: u64 = 0
+        let first = render_scene(moving, RenderOptions.at(0, .In))?
+        let second = render_scene(moving, RenderOptions.at(500, .In))?
+        for i in 0..800u64 {
+            if first.data[i * 4 + 1] == 255 && first.data[i * 4] == 0 { greens += 1 }
+            if second.data[i * 4 + 2] == 255 && second.data[i * 4] == 0 { blues += 1 }
+        }
+        assert greens > 0 && greens == blues
+    }
+}
+
+test "color keys: a template with mismatched keys is refused" {
+    let bar = ckt_shape(ShapeStyle.rect(COLOR_RED))
+    for case in [(AnimationProperty.FillColor, Keyframe.linear(0, 0)), (AnimationProperty.OffsetX, Keyframe.colored(0, COLOR_RED, .Linear)),
+        (AnimationProperty.OffsetX, Keyframe.new(0, 5, .Hold)), (AnimationProperty.FillColor, Keyframe { value: 1, ..Keyframe.colored(0, COLOR_RED, .Linear) })] {
+        assert (try ckt_scene(bar, case.0, [case.1])).is_err()
+    }
+    assert std.json.encode(Keyframe.linear(5, 6)) == "{\"time_ms\":5,\"value\":6,\"easing\":\"Linear\"}"
+}
+
+test "color keys: titles and the editor agree on every curve" {
+    let all: [Easing; 21] = [
+        .Linear, .Smoothstep, .QuadIn, .QuadOut, .QuadInOut, .CubicIn, .CubicOut, .CubicInOut, .SineIn, .SineOut, .SineInOut,
+        .ExpoIn, .ExpoOut, .ExpoInOut, .BackIn, .BackOut, .BackInOut, .ElasticIn, .ElasticOut, .ElasticInOut, .Hold,
+    ]
+    let red = freemix.animation.Rgba.new(255, 0, 0, 255)
+    let sky = freemix.animation.Rgba.new(0, 128, 255, 64)
+    for i in 0..21u64 {
+        let own = AnimationTrack.new(ElementId.new(1), .FillColor, [Keyframe.colored(0, COLOR_RED, all[i]), Keyframe.colored(1_000, Color.new(0, 128, 255, 64), .Linear)])
+        let drawn = freemix.animation.KeyTrack { target: 1, channel: .Fill, keys: [
+            freemix.animation.KeyPoint { time: 0, value: red.packed().to_i64(), curve: freemix.animation.KEY_CURVES[i] },
+            freemix.animation.KeyPoint { time: 1_000, value: sky.packed().to_i64() }] }
+        for step in 0..=20u64 {
+            let time = (step * 50).to_f64()
+            let .Some(c) = sample_color_track(own, time) else { assert false; return }
+            let e = freemix.animation.key_color(drawn.at(time).to_i64())
+            // Two spellings of one formula may round their last bit apart.
+            for pair in [(c.r, e.r), (c.g, e.g), (c.b, e.b), (c.a, e.a)] { assert std.i64.abs(pair.0.to_i64() - pair.1.to_i64()) <= 1 }
+        }
+    }
+}

@@ -1,0 +1,610 @@
+namespace freemix.api
+
+// The rest of `vmix_execute`: mixer, outputs, titles, layers and the live desks.
+
+// ---- Audio --------------------------------------------------------------------------
+
+fn VmixJob.mixer(job: VmixJob) -> freemix.protocol.MixerDeskView needs { freemix.ingress.Editors } fails { ApiError } {
+    if !job.caller.role.allows_audio() { fail vmix_denied("not authorized to change audio") }
+    match vmix_read_mixer(job.caller) { .Some(view) => view, .None => fail vmix_unavailable("the mixer cannot be read") }
+}
+
+fn VmixJob.strip(job: VmixJob, input: freemix.protocol.WireInputId) -> freemix.protocol.MixerStripState
+    needs { freemix.ingress.Editors } fails { ApiError } {
+    for row in job.mixer()?.strips { if row.input == input { return row.clone() } }
+    fail vmix_unavailable("the input has no audio")
+}
+
+fn VmixJob.set_strip(mut job: VmixJob, input: freemix.protocol.WireInputId, change: freemix.protocol.MixerStripChange)
+    needs { freemix.ingress.Authority } fails { ApiError } {
+    job.send(.Mixer { operation: .Strip { input, change } })?
+}
+
+/// A vMix volume, 0 to 100, as a gain.
+priv fn vmix_volume(text: str) -> i32 fails { ApiError } {
+    vmix_level_to_millidb(vmix_number(text, 0, 100)?.to_f64() / 1_000_000.0)
+}
+
+priv fn vmix_audio(mut job: VmixJob) needs { freemix.ingress.Authority, freemix.ingress.Editors } fails { ApiError } {
+    match job.call.op {
+        .SoloAllOff => return job.send(.Mixer { operation: .ClearSolo })?,
+        .BusVolume(bus) => {
+            let gain_millidb = vmix_volume(job.value()?)?
+            return job.send(.Mixer { operation: if bus == 0 { .Master { change: .Gain { gain_millidb } } } else {
+                .Aux { aux: bus, change: .Gain { gain_millidb } } } })?
+        }
+        .BusAudio(named, want) => {
+            let bus = match named { .Some(bus) => bus, .None => vmix_bus_of(job.value()?)? }
+            let mixer = job.mixer()?
+            let muted = if mixer.master is .Some(master) { master.muted } else { false }
+            if bus > 0 {
+                let found = false
+                for row in mixer.auxiliary {
+                    if row.aux == bus {
+                        muted = row.muted
+                        found = true
+                    }
+                }
+                if !found { fail vmix_unavailable("the bus cannot be read") }
+            }
+            let next = !want.after(!muted)
+            return job.send(.Mixer { operation: if bus == 0 { .Master { change: .Mute { muted: next } } } else {
+                .Aux { aux: bus, change: .Mute { muted: next } } } })?
+        }
+        _ => {},
+    }
+    let input = job.input()?
+    match job.call.op {
+        .Volume => job.set_strip(input, .Gain { gain_millidb: vmix_volume(job.value()?)? })?,
+        .Balance => job.set_strip(input, .Balance { balance_bp: (vmix_number(job.value()?, -1, 1)? / 100).to_i32() })?,
+        .InputAudio(want) => {
+            let on = !job.strip(input)?.muted
+            job.set_strip(input, .Mute { muted: !want.after(on) })?
+        }
+        .InputAudioAuto(want) => {
+            let on = job.strip(input)?.follow_video
+            job.set_strip(input, .FollowVideo { follow_video: want.after(on) })?
+        }
+        .Solo(want) => {
+            let on = job.strip(input)?.soloed
+            job.set_strip(input, .Solo { soloed: want.after(on) })?
+        }
+        .InputBus(want) => {
+            let bus = vmix_bus_of(job.value()?)?
+            let strip = job.strip(input)?
+            if bus == 0 { return job.set_strip(input, .MasterSend { enabled: want.after(strip.master_send) })? }
+            let on = strip.sends[bus.to_u64() - 1].enabled
+            job.set_strip(input, .AuxSend { aux: bus, change: .Enabled { enabled: want.after(on) } })?
+        }
+        .SendVolume(named) => {
+            let level = job.value()?
+            let bus = named ?? 0
+            if named is .None {
+                let at = std.text.find(level, ",") ?? 0
+                bus = vmix_bus_of(level[0..at].clone())?
+                level = level[at + 1..level.len()].clone()
+            }
+            if bus == 0 { fail vmix_bad("the Master send has no level of its own") }
+            job.set_strip(input, .AuxSend { aux: bus, change: .Level { level_millidb: vmix_volume(level)? } })?
+        }
+        _ => fail ApiError.Internal { detail: "not an audio function" },
+    }
+}
+
+// ---- Outputs ------------------------------------------------------------------------
+
+/// Outputs that already are as wanted count as done.
+priv fn vmix_outputs(mut job: VmixJob, want: VmixWant, move outputs: Vec<freemix.protocol.WireOutputRef>, running: bool)
+    needs { freemix.ingress.Authority } fails { ApiError } {
+    let action: freemix.protocol.OutputGroupAction = if want.after(running) { .Start } else { .Stop }
+    job.send(.OutputGroup { operation: freemix.protocol.OutputGroupCommand { action, outputs } })?
+}
+
+/// Value is the number of one destination from 0. Without it, all of them.
+priv fn vmix_stream(mut job: VmixJob, want: VmixWant) needs { freemix.ingress.Authority } fails { ApiError } {
+    let streams = job.snapshot.streams.clone()
+    if streams.is_empty() { fail vmix_unavailable("no stream is set up") }
+    let wanted = job.text("Value") ?? ""
+    if !wanted.is_empty() {
+        let index = vmix_whole(wanted, 0, 255)?
+        if index >= streams.len() { fail vmix_bad("there is no stream ${index}") }
+        return vmix_outputs(mut job, want, [.Stream { target: streams[index].target }], streams[index].desired_running)?
+    }
+    let outputs: Vec<freemix.protocol.WireOutputRef> = []
+    for row in streams { outputs.push(.Stream { target: row.target }) }
+    let running = job.state.streaming
+    vmix_outputs(mut job, want, outputs, running)?
+}
+
+priv fn vmix_iso(mut job: VmixJob, want: VmixWant) needs { freemix.server.IsoHost } fails { ApiError } {
+    if !(job.caller.role is .Admin | .Operator) { fail vmix_denied("not authorized to record") }
+    let .Some(.Ok(status)) = freemix.server.IsoHost.read_iso(job.caller, freemix.protocol.IsoDeskRequest { request_id: VMIX_READ.clone() })
+        else { fail vmix_unavailable("no camera is granted for ISO recording") }
+    let on = status.pending || status.state is .Recording
+    let next = want.after(on)
+    if next == on { return }
+    let command: freemix.protocol.IsoCommand = if next { .Start { run: status.run, after: status.take } } else {
+        .Stop { run: status.run, take: if status.pending { status.take + 1 } else { status.take } }
+    }
+    let id = job.next_id()
+    let request = freemix.protocol.IsoControlRequest { request_id: id.clone(), idempotency_key: id, expected_revision: .None, deadline_ms: .None, command }
+    match freemix.server.IsoHost.control_iso(job.caller, request, job.now_ms) {
+        .Some(result) => job.settle(result)?,
+        .None => fail vmix_unavailable("no ISO service"),
+    }
+}
+
+priv fn vmix_output_source(mut job: VmixJob, slot: u8) needs { freemix.ingress.Authority } fails { ApiError } {
+    let named = vmix_ascii_lower(job.text("Value") ?? "Input")
+    for row in job.snapshot.logical_outputs {
+        if row.slot.number != slot { continue }
+        let config = row.clone()
+        config.source = match named {
+            "output" => .Program,
+            "preview" => .Preview,
+            "input" => .Input(job.input()?),
+            "mix" => .Mix(job.mixes()?[0]),
+            _ => fail vmix_bad("an output shows Output, Preview, Mix or Input"),
+        }
+        return job.send(.SetLogicalOutput { config })?
+    }
+    fail vmix_unavailable("output ${slot} is not set up")
+}
+
+// ---- Inputs -------------------------------------------------------------------------
+
+priv fn vmix_add_input(mut job: VmixJob) needs { freemix.ingress.Authority } fails { ApiError } {
+    let value = vmix_trim(job.value()?)
+    let at = std.text.find(value, "|") ?? 0
+    let kind = vmix_ascii_lower(value[0..at].clone())
+    let rest = if at > 0 { value[at + 1..value.len()].clone() } else { value.clone() }
+    let lower = vmix_ascii_lower(rest)
+    let network = false
+    for scheme in ["rtmp://", "rtmps://", "srt://", "http://", "https://", "omt://"] { if lower.starts_with(scheme) { network = true } }
+    if rest.len() > 2_048 { fail vmix_bad("the address is longer than 2048 bytes") }
+    let source: freemix.protocol.LiveInputSource = if kind == "colour" || kind == "color" {
+        let (red, green, blue, alpha) = vmix_color(rest)?
+        .Solid { red, green, blue, alpha }
+    } else if kind == "image" { .Image { uri: rest.clone() } } else if network { .NetworkStream { url: rest.clone() } } else {
+        fail ApiError.Unsupported { detail: "only colours, images and network streams are added over this API" }
+    }
+    let last: u64 = 0
+    for row in job.snapshot.inputs { last = std.num.max(last, row.input.value) }
+    if last == std.u64.MAX { fail vmix_unavailable("no input identifier is free") }
+    let name = match source { .Solid { .. } => "Colour", .Image { .. } => "Image", _ => "Network Stream" }
+    if job.text("Input") is .Some(given) && !given.is_empty() { name = given.clone() }
+    job.send(.AddInput { input: freemix.protocol.WireInputId { value: last + 1 }, name: name.clone(), source })?
+}
+
+priv fn vmix_move_input(mut job: VmixJob) needs { freemix.ingress.Authority } fails { ApiError } {
+    let input = job.input()?
+    let count = job.state.inputs.len()
+    let place = vmix_whole(job.value()?, 1, count)?
+    let inputs: Vec<freemix.protocol.WireInputId> = []
+    for row in job.state.inputs {
+        if row.id == input { continue }
+        if inputs.len() == place - 1 { inputs.push(input) }
+        inputs.push(row.id)
+    }
+    if inputs.len() < count { inputs.push(input) }
+    for i in 0..count { if inputs[i] != job.state.inputs[i].id { return job.send(.ReorderInputs { inputs })? } }
+}
+
+// ---- Titles and countdowns ------------------------------------------------------------
+
+/// `Name.Text` and `Name.Source` name the parts of a vMix title.
+priv fn vmix_field_name(name: str) -> str {
+    for suffix in [".Text", ".Source", ".Fill.Color"] {
+        if name.ends_with(suffix) { return name[0..name.len() - suffix.len()].clone() }
+    }
+    name.clone()
+}
+
+priv fn vmix_title(mut job: VmixJob) needs { freemix.ingress.Authority, freemix.ingress.Editors } fails { ApiError } {
+    let input = job.input()?
+    let .Some(title) = vmix_read_title(job.caller, input) else { fail vmix_unavailable("the input has no title fields to show you") }
+    let fits: Vec<freemix.protocol.TitleFieldState> = []
+    for field in title.fields {
+        let right = match job.call.op {
+            .TitleText => field.value is .Text { .. } | .Number { .. },
+            .TitleColor => field.value is .Color { .. },
+            _ => field.value is .Image { .. },
+        }
+        if right { fits.push(field.clone()) }
+    }
+    let at: Option<u64> = .None
+    if job.text("SelectedName") is .Some(name) && !name.is_empty() {
+        for i in 0..fits.len() { if fits[i].name == name { at = .Some(i) } }
+        if at is .None { for i in 0..fits.len() { if fits[i].name == vmix_field_name(name) { at = .Some(i) } } }
+    } else {
+        let index = vmix_whole(job.text("SelectedIndex") ?? "0", 0, 1_000)?
+        if index < fits.len() { at = .Some(index) }
+    }
+    let .Some(found) = at else { fail vmix_bad("the title has no such field") }
+    let given = job.text("Value") ?? ""
+    let value: freemix.protocol.WireTitleValue = match job.call.op {
+        .TitleColor => {
+            let (red, green, blue, alpha) = vmix_color(given)?
+            .Color { red, green, blue, alpha }
+        }
+        .TitleImage => .Image { asset: if given.is_empty() { .None } else { .Some(given.clone()) } },
+        _ => if fits[found].value is .Number { .. } {
+            .Number { value: std.num.parse_i64(vmix_trim(given)) catch { _ => fail vmix_bad("the field holds a whole number") } }
+        } else { .Text { text: given.clone() } },
+    }
+    if value == fits[found].value { return }
+    let on_air = job.state.overlays.contains(.Some(input))
+    job.send(.Title { operation: .Fields {
+        input, base_revision: title.field_revision, require: if on_air { .OnAir } else { .OffAir },
+        fields: [freemix.protocol.WireTitleField { field: fits[found].field, value }],
+    } })?
+}
+
+/// vMix counts down inside a title. In FreeMix a production clock does, so the
+/// one meant is named like the field or, without one, like the input.
+fn VmixJob.clock(job: VmixJob) -> freemix.protocol.ClockDeskRow needs { freemix.server.ProductionHost } fails { ApiError } {
+    let input = job.input()?
+    let name: str = vmix_field_name(job.text("SelectedName") ?? "")
+    if name.is_empty() { for row in job.state.inputs { if row.id == input { name = row.title.clone() } } }
+    let offset: u64 = 0
+    for _ in 0..VMIX_PAGES {
+        let .Some(page) = freemix.server.ProductionHost.clock_desk(freemix.protocol.ClockDeskRequest {
+            protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: VMIX_READ.clone(), offset,
+        }) else { fail vmix_unavailable("the clocks cannot be read") }
+        for row in page.clocks {
+            if row.definition.name == name && row.definition.kind is .CountDown { .. } | .CountUp { .. } { return row.clone() }
+        }
+        offset = match page.next_offset() { .Some(next) => next, .None => break }
+    }
+    fail vmix_bad("there is no countdown clock named ${name}")
+}
+
+priv fn vmix_countdown(mut job: VmixJob, act: VmixCountdown) needs { freemix.ingress.Authority, freemix.server.ProductionHost }
+    fails { ApiError } {
+    let row = job.clock()?
+    let operation: freemix.protocol.ClockDeskOperation = match act {
+        .Start => .Start,
+        .Stop => .Reset,
+        .Suspend => .Pause,
+        .PauseOrResume => if row.state is .Running { .Pause } else { .Start },
+        .Change => .Set { value_ms: vmix_time(job.value()?)? },
+        .Adjust => .Adjust { delta_ms: vmix_number(job.value()?, -360_000, 360_000)? / 1_000 },
+        .SetLength => {
+            let definition = row.definition.clone()
+            definition.kind = match definition.kind {
+                .CountDown { overrun, .. } => .CountDown { preset_ms: vmix_time(job.value()?)?, overrun },
+                _ => fail vmix_bad("the clock does not count down"),
+            }
+            if definition == row.definition { return }
+            return job.send(.ProductionClock { operation: .Replace { fingerprint: row.fingerprint, definition } })?
+        }
+    }
+    job.send(.ProductionClock { operation: .Operate { clock: row.definition.clock, fingerprint: row.fingerprint, operation } })?
+}
+
+// ---- Layers and grades ------------------------------------------------------------------
+
+/// Pan 1 is half the picture, and up is positive.
+priv fn vmix_placed(was: freemix.protocol.WireLayerGeometry, width: u32, height: u32, place: VmixPlace, text: str)
+    -> freemix.protocol.WireLayerGeometry fails { ApiError } {
+    let g = was
+    let (w, h) = (width.to_i64(), height.to_i64())
+    match place {
+        .PanX => g.x = ((w - was.width.to_i64()) / 2 + vmix_number(text, -2, 2)? * w / 2_000_000).to_i32(),
+        .PanY => g.y = ((h - was.height.to_i64()) / 2 - vmix_number(text, -2, 2)? * h / 2_000_000).to_i32(),
+        .Zoom => {
+            let zoom = vmix_number(text, 0, 5)?
+            let (wide, high) = (w * zoom / 1_000_000, h * zoom / 1_000_000)
+            if wide < 1 || high < 1 { fail vmix_bad("the layer would vanish; turn it off instead") }
+            g.x = (was.x.to_i64() + (was.width.to_i64() - wide) / 2).to_i32()
+            g.y = (was.y.to_i64() + (was.height.to_i64() - high) / 2).to_i32()
+            g.width = wide.to_u32()
+            g.height = high.to_u32()
+        }
+        .X => g.x = (vmix_number(text, -4_096, 4_096)? / 1_000_000).to_i32(),
+        .Y => g.y = (vmix_number(text, -4_096, 4_096)? / 1_000_000).to_i32(),
+        .Width => g.width = (vmix_number(text, 1, 4_096)? / 1_000_000).to_u32(),
+        .Height => g.height = (vmix_number(text, 1, 4_096)? / 1_000_000).to_u32(),
+        .Rectangle => {
+            let parts = std.text.split(text, ",")
+            if parts.len() != 4 { fail vmix_bad("a rectangle is X,Y,Width,Height") }
+            g.x = (vmix_number(parts[0], -4_096, 4_096)? / 1_000_000).to_i32()
+            g.y = (vmix_number(parts[1], -4_096, 4_096)? / 1_000_000).to_i32()
+            g.width = (vmix_number(parts[2], 1, 4_096)? / 1_000_000).to_u32()
+            g.height = (vmix_number(parts[3], 1, 4_096)? / 1_000_000).to_u32()
+        }
+    }
+    g
+}
+
+priv fn vmix_layer(mut job: VmixJob) needs { freemix.ingress.Authority, freemix.ingress.Editors } fails { ApiError } {
+    if job.caller.web || !job.caller.role.allows_edit() { fail vmix_denied("not authorized to edit layers") }
+    let input = job.input()?
+    let sheet: Option<VmixLayers> = .None
+    for row in vmix_read_layers(job.caller) { if row.input == input { sheet = .Some(row.clone()) } }
+    let .Some(found) = sheet else { fail vmix_unavailable("the input has no layers") }
+    let given = job.value()?
+    let (number, rest) = match job.call.op {
+        .LayerPlace(n, _) => (n.to_u64(), given.clone()),
+        .LayerShow(_) => (vmix_whole(given, 1, 1_000)?, "".clone()),
+        _ => vmix_pair(given)?,
+    }
+    if number > found.layers.len() { fail vmix_bad("the input has no layer ${number}") }
+    let layer = found.layers[number - 1].clone()
+    let changes: Vec<freemix.protocol.WireLayerChange> = []
+    match job.call.op {
+        .LayerPlace(_, place) => changes.push(.Geometry { geometry: vmix_placed(layer.geometry, found.width, found.height, place, rest)? }),
+        .LayerShow(want) => {
+            let enabled = want.after(layer.enabled)
+            if enabled == layer.enabled { return }
+            changes.push(.Appearance { enabled, opacity: layer.opacity })
+        }
+        .LayerMove => {
+            let to = vmix_whole(rest, 1, found.layers.len())?
+            if to == number { return }
+            changes.push(.Move { index: (to - 1).to_u32() })
+        }
+        _ => {
+            let next = layer.clone()
+            next.source = .Input { input: job.find(rest)? }
+            if next.source == layer.source { return }
+            changes.push(.Remove)
+            changes.push(.Add { index: (number - 1).to_u32(), layer: next })
+        }
+    }
+    for change in changes {
+        job.send(.Scene { edit: freemix.protocol.SceneEdit { scene: found.scene, operation: .Layer {
+            layer: layer.id, change: change.clone(), continues: false, gesture: 0,
+        } } })?
+    }
+}
+
+priv fn vmix_tinted(was: freemix.color.GradeWheel, tint: VmixTint, value: i32) -> freemix.color.GradeWheel {
+    let w = was
+    match tint { .Master => w.master = value, .Red => w.red = value, .Green => w.green = value, .Blue => w.blue = value }
+    w
+}
+
+priv fn vmix_grade(mut job: VmixJob, part: VmixGrade) needs { freemix.ingress.Authority, freemix.server.ProductionHost }
+    fails { ApiError } {
+    let input = job.input()?
+    let target: freemix.protocol.GradeDeskTarget = .Input { input: input.value }
+    let values = freemix.protocol.GradeDeskValues.neutral()
+    let offset: u32 = 0
+    let at: Option<u64> = .None
+    let seen = false
+    for _ in 0..VMIX_PAGES {
+        let request = freemix.protocol.GradeDeskRequest { request_id: VMIX_READ.clone(), query: freemix.protocol.GradeDeskQuery { part: .Targets, offset, at } }
+        let .Some(.Ok(page)) = freemix.server.ProductionHost.grade_desk(job.caller, request) else { fail vmix_unavailable("the grades cannot be read") }
+        let .Targets { total, rows, .. } = page.reply else { fail vmix_unavailable("the grades cannot be read") }
+        at = .Some(page.revision)
+        for row in rows {
+            if row.target != target { continue }
+            seen = true
+            if row.state is .Some(state) {
+                values = match state.values { .Some(v) => v, .None => fail vmix_unavailable("the input uses a library grade") }
+            }
+        }
+        offset += rows.len().to_u32()
+        if seen || rows.is_empty() || offset >= total { break }
+    }
+    if !seen { fail vmix_unavailable("the input has no grade") }
+    let depth = values.depth ?? freemix.color.GradeDepth {}
+    let wheels = depth.wheels ?? freemix.color.GradeWheels.neutral()
+    let text = job.value()?
+    match part {
+        // -1 is grey and 0 the original in vMix.
+        .Saturation => values.saturation = ((vmix_number(text, -1, 1)? + 1_000_000) / 1_000).to_u32(),
+        .Lift(tint) => wheels.lift = vmix_tinted(wheels.lift, tint, vmix_number(text, -1, 1)?.to_i32()),
+        .Gain(tint) => wheels.gain = vmix_tinted(wheels.gain, tint, vmix_number(text, 0, 2)?.to_i32()),
+        // Our wheel is an exponent: brighter midtones are a smaller one.
+        .Gamma(tint) => {
+            let power = std.f64.exp(-0.6931471805599453 * vmix_number(text, -1, 1)?.to_f64() / 1_000_000.0) * 1_000_000.0
+            wheels.power = vmix_tinted(wheels.power, tint, std.f64.round(power).to_i32())
+        }
+    }
+    if !(part is .Saturation) {
+        depth.wheels = if wheels.is_neutral() { .None } else { .Some(wheels) }
+        values.depth = if depth == (freemix.color.GradeDepth {}) { .None } else { .Some(depth) }
+    }
+    job.send(.Grade { operation: freemix.protocol.GradeDeskCommand { operation: .Set { target, values } } })?
+}
+
+// ---- Scripts, data and pages ----------------------------------------------------------------
+
+priv fn vmix_script(mut job: VmixJob, act: VmixScriptAct) needs { freemix.ingress.Authority, freemix.server.ProductionHost }
+    fails { ApiError } {
+    if act is .StopAll { return job.send(.StopScript { runs: [] })? }
+    let name = job.value()?
+    let .Some(page) = freemix.server.ProductionHost.script_desk(job.caller, freemix.protocol.ScriptDeskRequest { request_id: VMIX_READ.clone() })
+        else { fail vmix_unavailable("the scripts cannot be read") }
+    let .List { rows } = page.reply else { fail vmix_unavailable("the scripts cannot be read") }
+    for row in rows {
+        if row.name != name { continue }
+        if act is .Start { return job.send(.RunScript { script: row.script })? }
+        // A script that is not running is stopped already.
+        if row.run is .Waiting { run, .. } { job.send(.StopScript { runs: [run] })? }
+        return
+    }
+    fail vmix_bad("there is no script named ${name}")
+}
+
+/// `Source,Table` with a row behind it for a selection. Our mappings have one table.
+priv fn vmix_data_row(mut job: VmixJob, step: VmixPage) needs { freemix.server.ProductionHost } fails { ApiError } {
+    if job.caller.web || !job.caller.role.allows_edit() { fail vmix_denied("not authorized to change data rows") }
+    let parts = std.text.split(job.value()?, ",")
+    let row: u64 = 0
+    if step is .Select {
+        if parts.len() < 2 { fail vmix_bad("Value ends with a row, from 0") }
+        row = vmix_whole(parts[parts.len() - 1], 0, 1_000_000)?
+    }
+    let id = job.next_id()
+    let start: u32 = 0
+    for _ in 0..VMIX_PAGES {
+        let .Some(page) = freemix.server.ProductionHost.feed_desk(job.caller,
+            freemix.protocol.FeedDeskRequest { request_id: VMIX_READ.clone(), ask: .Mappings { start } }) else { fail vmix_unavailable("there is no data source") }
+        let .Mappings { total, rows, .. } = page.reply else { fail vmix_unavailable("there is no data source") }
+        for found in rows {
+            if found.id != parts[0] && found.source != parts[0] { continue }
+            let .Some(detail) = found.detail else { fail vmix_unavailable("the data source cannot be read") }
+            let .Some(generation) = detail.generation else { fail vmix_unavailable("the data source is not ready") }
+            let change: freemix.protocol.FeedDeskChange = match step {
+                .Next => .Move { to: .Next }, .Previous => .Move { to: .Previous }, .Select => .Row { row },
+            }
+            let order = freemix.protocol.FeedDeskOrder { run: page.run, mapping: found.id.clone(), input: found.input, generation, serial: detail.serial, change }
+            let .Some(answer) = freemix.server.ProductionHost.feed_desk(job.caller,
+                freemix.protocol.FeedDeskRequest { request_id: id.clone(), ask: .Change { order } }) else { fail vmix_unavailable("there is no data source") }
+            match answer.reply {
+                .Taken { .. } => return,
+                .Refused { fault } => fail vmix_unavailable("data source ${fault.token()}"),
+                _ => fail vmix_unavailable("the data source gave no answer"),
+            }
+        }
+        start += rows.len().to_u32()
+        if rows.is_empty() || start >= total { break }
+    }
+    fail vmix_bad("there is no data source named ${parts[0]}")
+}
+
+priv fn vmix_browser(mut job: VmixJob, act: VmixBrowserAct) needs { freemix.server.ProductionHost } fails { ApiError } {
+    if job.caller.web || !(job.caller.role is .Admin | .Operator) { fail vmix_denied("not authorized to control browser pages") }
+    let input = job.input()?
+    let order: freemix.protocol.BrowserOrder = match act {
+        .Navigate => .Navigate { url: job.value()? }, .Reload => .Reload, .Back => .Back, .Forward => .Forward,
+    }
+    let .Some(.Ok(status)) = freemix.server.ProductionHost.browser_pages(job.caller, freemix.protocol.BrowserPagesRequest { request_id: VMIX_READ.clone() })
+        else { fail vmix_unavailable("there is no browser page") }
+    for row in status.pages {
+        if row.input != input { continue }
+        let id = job.next_id()
+        let request = freemix.protocol.BrowserControlRequest { request_id: id.clone(), idempotency_key: id, control: freemix.protocol.BrowserControl {
+            run: status.run, input, generation: row.generation, page: .Some(row.page), order,
+        } }
+        return match freemix.server.ProductionHost.browser_control(job.caller, request, job.now_ms) {
+            .Some(result) => job.settle(result)?,
+            .None => fail vmix_unavailable("there is no browser page"),
+        }
+    }
+    fail vmix_unavailable("the input has no browser page")
+}
+
+// ---- Cameras -------------------------------------------------------------------------------
+
+fn VmixJob.camera(job: VmixJob, input: freemix.protocol.WireInputId) -> (freemix.protocol.PtzTarget, u64)
+    needs { freemix.server.PtzHost } fails { ApiError } {
+    let status = match freemix.server.PtzHost.ptz_read(job.caller, freemix.protocol.PtzDeskRequest { request_id: VMIX_READ.clone() }, job.now_ms) {
+        .Ok(status) => status,
+        .Err(_) => fail vmix_unavailable("there is no PTZ camera"),
+    }
+    for row in status.cameras { if row.input == input { return (row.target(status.run), row.serial) } }
+    fail vmix_unavailable("the input has no PTZ camera")
+}
+
+fn VmixJob.move_camera(mut job: VmixJob, command: freemix.protocol.PtzCommand) needs { freemix.server.PtzHost } fails { ApiError } {
+    if !job.caller.role.allows_transition() { fail vmix_denied("not authorized to move cameras") }
+    let request = freemix.protocol.PtzControlRequest { request_id: job.next_id(), expected_revision: .None, deadline_ms: .None, command }
+    job.settle(freemix.server.PtzHost.ptz_control(job.caller, request, job.now_ms))?
+}
+
+/// A camera stops by itself after a second, so that a lost client cannot leave
+/// it turning. A longer move needs the function again.
+priv fn vmix_ptz_drive(mut job: VmixJob, axes: [i32; 4]) needs { freemix.server.PtzHost } fails { ApiError } {
+    let input = job.input()?
+    let speed = (vmix_number(job.text("Value") ?? "1", 0, 1)? / 1_000).to_i32()
+    let (target, serial) = job.camera(input)?
+    job.move_camera(.Drive { target, serial: serial + 1, pan: axes[0] * speed, tilt: axes[1] * speed, zoom: axes[2] * speed,
+        focus: axes[3] * speed, hold_ms: freemix.protocol.PTZ_MAX_HOLD_MS })?
+}
+
+priv fn vmix_ptz(mut job: VmixJob) needs { freemix.server.PtzHost } fails { ApiError } {
+    let input = job.input()?
+    if job.call.op is .PtzStop { return job.move_camera(.Stop { input })? }
+    let (target, _) = job.camera(input)?
+    if job.call.op is .PtzFocus(auto) { return job.move_camera(.Focus { target, auto })? }
+    job.move_camera(.Recall { target, slot: vmix_whole(job.value()?, 0, 100)?.to_u16() })?
+}
+
+// ---- Replay --------------------------------------------------------------------------------
+
+fn VmixJob.replay(mut job: VmixJob, move operation: freemix.protocol.ReplayOperation) needs { freemix.server.ReplayHost } fails { ApiError } {
+    let command = job.command(.Replay { operation })
+    match freemix.server.ReplayHost.execute(job.caller, command, job.now_ms) {
+        // The disk work goes on. vMix does not wait for it either.
+        .Pending => {},
+        .Answer(result) => job.settle(result)?,
+        .Unavailable => fail vmix_unavailable("replay is not enabled"),
+    }
+}
+
+priv fn vmix_replay(mut job: VmixJob, act: VmixReplay) needs { freemix.server.ReplayHost } fails { ApiError } {
+    if !job.caller.role.allows_replay() { fail vmix_denied("not authorized for replay") }
+    match act {
+        .MarkIn => return job.replay(.MarkIn)?,
+        .MarkOut => {
+            job.replay(.MarkOut)?
+            return job.replay(.CaptureMarks { name: .None })?
+        }
+        .CaptureLast => return job.replay(.CaptureLast { seconds: vmix_whole(job.value()?, 1, 255)?.to_u8() })?,
+        _ => {},
+    }
+    let .Some(.ReplayStatus(status)) = freemix.server.ReplayHost.status(VMIX_READ, false) else { fail vmix_unavailable("replay is not enabled") }
+    let count = status.events.len()
+    if act is .DeleteLast | .NameLast {
+        if count == 0 { fail vmix_unavailable("there is no replay event") }
+        let event = status.events[count - 1].id
+        return if act is .DeleteLast { job.replay(.DeleteEvent { event })? } else { job.replay(.RenameEvent { event, name: job.value()? })? }
+    }
+    let named = vmix_ascii_lower(job.text("Channel") ?? "a")
+    let deck = if named == "b" { 1u64 } else if named == "a" || named.is_empty() || named == "current" { 0u64 } else { fail vmix_bad("a replay channel is A or B") }
+    if act is .Camera(.Some(number), _) { deck = number.to_u64() - 1 }
+    if deck >= status.players.len() { fail vmix_unavailable("there is no such replay channel") }
+    let player = status.players[deck].clone()
+    let input = player.input
+    match act {
+        .Play => job.replay(.Play { input, speed: player.speed })?,
+        .Pause => job.replay(.Pause { input })?,
+        .PlayPause => job.replay(if player.playing { .Pause { input } } else { .Play { input, speed: player.speed } })?,
+        .Step => {
+            let frames = vmix_number(job.value()?, -100_000, 100_000)? / 1_000_000
+            job.replay(.Step { input, frames: frames.to_i32() })?
+        }
+        .Speed => {
+            // FreeMix plays at quarters of the full speed.
+            let speed = vmix_number(job.value()?, 0, 1)?
+            let chosen: freemix.protocol.ReplaySpeed = match speed {
+                250_000 => .Quarter, 500_000 => .Half, 750_000 => .ThreeQuarters, 1_000_000 => .Full,
+                _ => fail vmix_bad("a replay speed is 0.25, 0.5, 0.75 or 1"),
+            }
+            job.replay(.Play { input, speed: chosen })?
+        }
+        .Live(want) => {
+            let live = want.after(player.live)
+            if live != player.live { job.replay(.Live { input, live })? }
+        }
+        .Camera(_, number) => {
+            let sources = status.settings.sources
+            if number.to_u64() > sources.len() { fail vmix_bad("there is no replay camera ${number}") }
+            job.replay(.Angle { input, angle: sources[number.to_u64() - 1] })?
+        }
+        .PlayEvent | .PlayLast => {
+            // Event 0 is the newest, at the bottom of the vMix list.
+            let back = if act is .PlayEvent { vmix_whole(job.value()?, 0, 1_000)? } else { 0u64 }
+            if back >= count { fail vmix_bad("there is no such replay event") }
+            job.replay(.Cue { input, event: status.events[count - 1 - back].id, angle: .None })?
+            job.replay(.Play { input, speed: player.speed })?
+        }
+        _ => fail ApiError.Internal { detail: "not a replay function" },
+    }
+}
+
+/// Fires the shortcut that has this key without a modifier. Nothing is typed.
+priv fn vmix_key(mut job: VmixJob) needs { freemix.ingress.Authority } fails { ApiError } {
+    let wanted = job.value()?
+    for row in job.snapshot.shortcuts {
+        let .Some(key) = row.key else { continue }
+        if !row.enabled || key.command || key.shift || key.alt || !vmix_eq_ignore_ascii_case(key.key, wanted) { continue }
+        let selected: Option<freemix.protocol.WireInputId> = if row.needs_selection { .Some(job.snapshot.desired_preview) } else { .None }
+        return job.send(.Shortcut { operation: .Invoke { shortcut: row.id, selected } })?
+    }
+    fail vmix_unavailable("no shortcut has the key ${wanted}")
+}

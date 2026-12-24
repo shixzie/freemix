@@ -7,18 +7,18 @@ priv fn tier(name: str) -> Tier fails { Invalid } {
     if name.starts_with("freemix-") || name == "freemixd" { return .App }
     if !name.starts_with("freemix.") { fail Invalid { detail: "invalid package ${name}" } }
     match name[8..name.len()] {
-        "types" | "caps" | "capabilities" | "command" | "model" | "protocol" | "ingress" | "observability" | "plugin_api" | "graph" => .Foundation
-        "audio" | "video" | "clock" | "scheduler" | "frame" | "color" | "playback" | "compositor" => .Media
+        "types" | "caps" | "capabilities" | "command" | "model" | "protocol" | "ingress" | "observability" | "plugin_api" | "graph" | "catalog" | "wasm" | "clock" | "color" => .Foundation
+        "audio" | "video" | "scheduler" | "frame" | "playback" | "compositor" => .Media
         "gpu" | "metal" => .Gpu
         "io" | "network" | "codec" | "devices" | "process" | "discovery" | "routing" | "live_source" => .Io
-        "animation" | "automation" | "browser" | "data" | "guest" | "plugins" | "presentations" | "preset" | "ptz" | "record" | "replay" | "script" | "social" | "switcher" | "telestrator" | "titles" | "virtualset" => .Feature
+        "animation" | "automation" | "data" | "guest" | "plugins" | "preset" | "ptz" | "record" | "replay" | "script" | "social" | "switcher" | "telestrator" | "titles" | "virtualset" => .Feature
         "sim" => .Sim
         "client" => .Client
         "ui" | "webui" | "studio" | "studio_admin" | "desktop" => .Ui
         "api" | "auth" | "capture_node" | "control" | "daemon_arguments" | "daemon_journal" | "daemon_statistics"
         | "engine" | "gateway" | "host" | "integration" | "live_audio" | "live_video" | "persistence" | "render"
         | "server" | "session_io" | "transport" | "local_identity" | "web_access" | "live_sink" | "live_replay"
-        | "replay_io" | "live_web" | "presenter" => .Service
+        | "replay_io" | "live_web" | "presenter" | "browser" | "presentations" | "raw_midi" | "guest_media" | "catalog_files" | "telestrator_web" => .Service
         _ => fail Invalid { detail: "unclassified package ${name}" }
     }
 }
@@ -26,7 +26,7 @@ priv fn tier(name: str) -> Tier fails { Invalid } {
 priv fn allowed(from: Tier, to: Tier, target: str) -> bool {
     if to is .App || to is .Tool { return false }
     match from {
-        .Tool => false
+        .Tool => target == "freemix.catalog" || target == "freemix.catalog_files"
         .App => true
         .Foundation => to is .Foundation
         .Media => to is .Foundation || to is .Media
@@ -155,7 +155,10 @@ priv fn dependencies(packages: Map<str, Vec<Edge>>) fails { Invalid } {
             let to = tier(target)?
             // Keep sim's transitive support packages free of protocol and host imports.
             let surface = (name == "freemix.studio_admin" && target == "freemix.transport") ||
-                (name == "freemix.desktop" && target == "freemix.api")
+                (name == "freemix.desktop" && target == "freemix.api") ||
+                // The gateway is the HTTP face that serves the web pages; a probe drives an app's own code.
+                (name == "freemix.gateway" && target == "freemix.webui") ||
+                (name == "freemix-rejoin-probe" && target == "freemix-studio")
             if !edge.testing && (name == "freemix.types" || (name == "freemix.caps" && target != "freemix.types") ||
                 (!surface && !allowed(from, to, target))) {
                 fail Invalid { detail: "forbidden dependency ${name} -> ${target}" }

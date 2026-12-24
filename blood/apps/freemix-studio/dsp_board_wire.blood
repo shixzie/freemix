@@ -65,9 +65,10 @@ priv fn dsp_wire_answer(line: str) -> Option<freemix.protocol.DspDeskMessage> {
     if (try message.validate()).is_err() { .None } else { .Some(message.clone()) }
 }
 
-/// The input that a `dsp_changed` event names, or 0 if it cannot be read.
+/// The strip or bus that a `dsp_changed` event names, as the page numbers it, or
+/// 0 if it cannot be read.
 priv fn dsp_wire_changed(payload: str) -> u64 {
     let .Ok(read) = (try std.json.decode<DspWireEvent>(payload)) else { return 0 }
     let .DspChanged { change, .. } = read
-    change.input.value
+    dsp_board_key(change.input, change.bus)
 }

@@ -45,8 +45,8 @@ pub fn decode_journal(text: str) -> JournalFile fails { std.json.Bad, JournalErr
     file
 }
 
-/// Atomically replaces the journal document at `path` (temporary file plus
-/// atomic rename through `std.sys.Fs.write_atomic`), creating parent
+/// Atomically and durably replaces the journal document at `path` (temporary
+/// file, sync, rename and folder sync), creating parent
 /// directories when needed.
 pub fn save(path: str, file: JournalFile) -> () needs { std.sys.Fs } fails { std.sys.IoError, JournalError } {
     file.validate()?
@@ -60,7 +60,7 @@ pub fn save(path: str, file: JournalFile) -> () needs { std.sys.Fs } fails { std
         },
         .None => (),
     }
-    std.sys.Fs.write_atomic(path, bytes.view_of())?
+    std.sys.Fs.write_durable(path, bytes.view_of(), .Stable)?
 }
 
 /// Loads and validates the journal document at `path`.

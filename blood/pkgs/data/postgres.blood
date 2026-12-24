@@ -1,0 +1,366 @@
+namespace freemix.data
+
+// One read-only PostgreSQL query without any I/O: bytes from the server go in
+// through `feed`, bytes for it come out of `take`. Logins are SCRAM-SHA-256 on
+// any connection, or a plain password when the connection is encrypted. A
+// server message is never passed on, only its five-character state.
+
+pub const MAX_PG_STATEMENT_BYTES: u64 = 4_096
+priv const MAX_PG_MESSAGE_BYTES: u64 = 4_194_304
+priv const MAX_PG_COLUMNS: u64 = 256
+/// PostgreSQL's default is 4096. More only lets a server burn our time.
+priv const MAX_SCRAM_ROUNDS: u32 = 1_000_000
+
+@derive(Copy, Eq, Show)
+pub enum PgError {
+    LoginRefused
+    /// The server wants a password in a form this connection must not carry.
+    LoginUnsafe
+    /// SQLSTATE, five characters packed as base-36 digits.
+    Server { state: u32 }
+    Protocol
+    TooLarge
+    TooManyRows
+}
+
+/// No `Show`: it holds the password.
+pub struct PgQuery {
+    pub user: str
+    pub database: str
+    pub password: str
+    pub statement: str
+    pub timeout_ms: u64
+    pub max_rows: u64
+    pub max_bytes: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum PgStep { Hello, Proof, Verify, Login, Setup, Rows, Done }
+
+pub struct PgSession {
+    priv query: PgQuery
+    priv secure: bool
+    priv nonce: str
+    priv step: PgStep
+    priv rx: std.bytes.Bytes
+    priv tx: std.bytes.Bytes
+    priv first: str
+    priv signature: [u8; 32]
+    priv headers: Vec<str>
+    priv kinds: Vec<u32>
+    priv rows: Vec<Vec<DataValue>>
+    priv received: u64
+    priv described: bool
+}
+
+/// Why a statement may not be granted. One SELECT and nothing else: a second
+/// statement could undo the read-only setting.
+pub fn pg_statement_problem(statement: str) -> Option<str> {
+    if statement.len() > MAX_PG_STATEMENT_BYTES { return .Some("the statement is too long") }
+    if statement.contains(";") || statement.contains("\0") { return .Some("give one statement without a semicolon") }
+    let text = std.text.ascii_lower_str(std.text.trim(statement))
+    if !text.starts_with("select") || text.len() < 8 { return .Some("the statement must start with SELECT") }
+    match text.byte(6) {
+        ' ' | '\n' | '\t' | '\r' | '(' | '*' | '\'' | '"' => .None
+        _ => .Some("the statement must start with SELECT")
+    }
+}
+
+/// Asks for TLS before anything else is said.
+pub fn pg_tls_request() -> Vec<u8> { b"\x00\x00\x00\x08\x04\xd2\x16\x2f".to_vec() }
+
+priv fn pg_send(mut s: PgSession, kind: u8, body: [u8]) {
+    s.tx.push_byte(kind)
+    s.tx.push_u32_be((body.len + 4).to_u32())
+    s.tx.push_bytes(body)
+}
+
+priv fn pg_send_text(mut s: PgSession, kind: u8, text: str) {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(std.bytes.of_str(text).view_of())
+    body.push_byte(0)
+    pg_send(mut s, kind, body.view_of())
+    body.zeroize()
+}
+
+/// `nonce` must be fresh, random and printable without a comma.
+pub fn PgSession.new(query: PgQuery, secure: bool, nonce: str) -> PgSession {
+    let s = PgSession {
+        query: query.clone(), secure, nonce: nonce.clone(), step: .Hello
+        rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), first: "", signature: [0; 32]
+        headers: [], kinds: [], rows: [], received: 0, described: false
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(196_608)
+    for part in ["user", query.user.clone(), "database", query.database.clone(), "client_encoding", "UTF8", "application_name", "freemix"] {
+        body.push_bytes(std.bytes.of_str(part).view_of())
+        body.push_byte(0)
+    }
+    body.push_byte(0)
+    s.tx.push_u32_be((body.len() + 4).to_u32())
+    s.tx.push_bytes(body.view_of())
+    s
+}
+
+/// What to send now. Empty when the server has to speak first.
+pub fn PgSession.take(mut s: PgSession) -> Vec<u8> {
+    let out = s.tx.view_of().to_vec()
+    s.tx.zeroize()
+    s.tx.clear()
+    out
+}
+
+/// The answer, once the whole of it has arrived.
+pub fn PgSession.table(s: PgSession) -> Option<DataTable> fails { PgError } {
+    if s.step != .Done { return .None }
+    .Some(DataTable.new(s.headers.clone(), s.rows.clone()) catch { _ => fail PgError.Protocol })
+}
+
+pub fn PgSession.feed(mut s: PgSession, bytes: [u8]) fails { PgError } {
+    s.received += bytes.len
+    // Protocol overhead is small next to the smallest limit that is allowed.
+    if s.received > s.query.max_bytes.saturating_add(65_536) { fail PgError.TooLarge }
+    s.rx.push_bytes(bytes)
+    while s.rx.len() >= 5 && s.step != .Done {
+        let size = std.bytes.load_u32_be(s.rx.view_of(), 1).to_u64()
+        if size < 4 { fail PgError.Protocol }
+        if size > MAX_PG_MESSAGE_BYTES { fail PgError.TooLarge }
+        if s.rx.len() < size + 1 { return }
+        let kind = s.rx.view_of()[0]
+        let body = s.rx.view_range(5, size + 1).to_vec()
+        s.rx.consume(size + 1)
+        pg_message(mut s, kind, body.view_of())?
+    }
+}
+
+priv fn pg_message(mut s: PgSession, kind: u8, body: [u8]) fails { PgError } {
+    match kind {
+        'E' => fail pg_error(s.step, body)
+        // Notices, settings, the cancel key and notifications.
+        'N' | 'S' | 'K' | 'A' => {}
+        'R' => pg_login(mut s, body)?
+        'Z' => match s.step {
+            .Login => {
+                s.step = .Setup
+                pg_send_text(mut s, 'Q', "SET statement_timeout = ${s.query.timeout_ms}; SET default_transaction_read_only = on")
+            }
+            .Setup => {
+                s.step = .Rows
+                pg_send_text(mut s, 'Q', s.query.statement)
+            }
+            .Rows => {
+                if !s.described { fail PgError.Protocol }
+                s.step = .Done
+                pg_send(mut s, 'X', [])
+            }
+            _ => fail PgError.Protocol
+        }
+        'C' => { if s.step != .Setup && s.step != .Rows { fail PgError.Protocol } }
+        'T' => {
+            if s.step != .Rows || s.described { fail PgError.Protocol }
+            pg_describe(mut s, body)?
+        }
+        'D' => {
+            if s.step != .Rows || !s.described { fail PgError.Protocol }
+            if s.rows.len() >= s.query.max_rows { fail PgError.TooManyRows }
+            let row = pg_row(s.kinds, body)?
+            s.rows.push(row)
+        }
+        // COPY and anything else has no place in a SELECT.
+        _ => fail PgError.Protocol
+    }
+}
+
+priv fn pg_error(step: PgStep, body: [u8]) -> PgError {
+    let at: u64 = 0
+    while at < body.len && body[at] != 0 {
+        let field = body[at]
+        let from = at + 1
+        at = from
+        while at < body.len && body[at] != 0 { at += 1 }
+        if field == 'C' && at - from == 5 {
+            // Class 28: the login itself was refused.
+            if body[from] == '2' && body[from + 1] == '8' { return .LoginRefused }
+            let state: u32 = 0
+            for i in 0..5 {
+                let b = body[from + i]
+                let digit: u8 = if b >= '0' && b <= '9' { b - '0' } else if b >= 'A' && b <= 'Z' { b - 'A' + 10 } else { return .Protocol }
+                state = state * 36 + digit.to_u32()
+            }
+            return .Server { state }
+        }
+        at += 1
+    }
+    let _ = step
+    .Protocol
+}
+
+/// The five characters of a packed SQLSTATE.
+pub fn pg_state_text(state: u32) -> str {
+    let out: Vec<u8> = [48, 48, 48, 48, 48]
+    let left = state
+    for i in 0..5 {
+        let digit = (left % 36).to_u8()
+        out[4 - i] = if digit < 10 { '0' + digit } else { 'A' + digit - 10 }
+        left /= 36
+    }
+    let text = std.text.from_utf8_slice(out.view_of()) catch { _ => return "00000" }
+    text.clone()
+}
+
+// ---------------------------------------------------------------- login
+
+priv fn pg_login(mut s: PgSession, body: [u8]) fails { PgError } {
+    if body.len < 4 { fail PgError.Protocol }
+    let code = std.bytes.load_u32_be(body, 0)
+    let rest = body[4..body.len]
+    match (code, s.step) {
+        // Done. After SCRAM only once the server has proved itself.
+        (0, .Hello) | (0, .Verify) => {
+            if s.step == .Verify { fail PgError.Protocol }
+            s.step = .Login
+        }
+        (0, .Login) => {}
+        (3, .Hello) => {
+            if !s.secure { fail PgError.LoginUnsafe }
+            pg_send_text(mut s, 'p', s.query.password)
+            // The next message is the plain `ok` of code 0.
+        }
+        (10, .Hello) => {
+            let offered = false
+            let from: u64 = 0
+            for i in 0..rest.len {
+                if rest[i] != 0 { continue }
+                if rest[from..i] == b"SCRAM-SHA-256" { offered = true }
+                from = i + 1
+            }
+            if !offered { fail PgError.LoginUnsafe }
+            let first = "n,,n=,r=${s.nonce}"
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(b"SCRAM-SHA-256\0")
+            out.push_u32_be(first.len().to_u32())
+            out.push_bytes(std.bytes.of_str(first).view_of())
+            pg_send(mut s, 'p', out.view_of())
+            s.step = .Proof
+        }
+        (11, .Proof) => pg_prove(mut s, rest)?
+        (12, .Verify) => {
+            let expected = "v=${std.enc.base64_str(s.signature, .Standard)}"
+            if !std.crypto.ct_eq(std.crypto.sha256(rest), std.crypto.sha256(expected)) { fail PgError.LoginRefused }
+            s.step = .Login
+        }
+        // MD5, Kerberos and the rest: a stolen MD5 answer is as good as the password.
+        _ => fail PgError.LoginUnsafe
+    }
+}
+
+priv fn pg_attribute(text: str, name: u8) -> Option<str> {
+    for part in text.split(",") {
+        if part.len() >= 2 && part.byte(0) == name && part.byte(1) == '=' { return .Some(part[2..part.len()].clone()) }
+    }
+    .None
+}
+
+priv fn scram_salted(password: str, salt: [u8], rounds: u32) -> [u8; 32] {
+    let first = salt.to_vec()
+    first.push_bytes([0, 0, 0, 1])
+    let key = std.bytes.of_str(password)
+    let block: [u8; 32] = std.crypto.hmac_sha256(key.view_of(), first.view_of())
+    let out: [u8; 32] = block
+    for _ in 1..rounds {
+        block = std.crypto.hmac_sha256(key.view_of(), block)
+        for i in 0..32 { out[i] = out[i] ^ block[i] }
+    }
+    out
+}
+
+priv fn pg_prove(mut s: PgSession, message: [u8]) fails { PgError } {
+    let read = std.text.from_utf8_slice(message) catch { _ => fail PgError.Protocol }
+    let server = read.clone()
+    let (nonce, salt_text, rounds_text) = match (pg_attribute(server, 'r'), pg_attribute(server, 's'), pg_attribute(server, 'i')) {
+        (.Some(r), .Some(t), .Some(i)) => (r, t, i)
+        _ => fail PgError.Protocol
+    }
+    if !nonce.starts_with(s.nonce) || nonce.len() <= s.nonce.len() || nonce.len() > 256 { fail PgError.Protocol }
+    let salt = std.enc.base64_decode_vec(std.bytes.of_str(salt_text).view_of(), .Standard) catch { _ => fail PgError.Protocol }
+    let given: Option<u32> = try std.num.parse_u32(rounds_text)
+    let .Some(rounds) = given else { fail PgError.Protocol }
+    if rounds == 0 || rounds > MAX_SCRAM_ROUNDS || salt.is_empty() || salt.len() > 256 { fail PgError.Protocol }
+    let salted = scram_salted(s.query.password, salt.view_of(), rounds)
+    let client_key: [u8; 32] = std.crypto.hmac_sha256(salted, b"Client Key")
+    let stored: [u8; 32] = std.crypto.sha256(client_key)
+    let last = "c=biws,r=${nonce}"
+    let signed = std.bytes.of_str("n=,r=${s.nonce},${server},${last}")
+    let mask: [u8; 32] = std.crypto.hmac_sha256(stored, signed.view_of())
+    let proof: [u8; 32] = client_key
+    for i in 0..32 { proof[i] = proof[i] ^ mask[i] }
+    let server_key: [u8; 32] = std.crypto.hmac_sha256(salted, b"Server Key")
+    s.signature = std.crypto.hmac_sha256(server_key, signed.view_of())
+    let answer = "${last},p=${std.enc.base64_str(proof, .Standard)}"
+    pg_send(mut s, 'p', std.bytes.of_str(answer).view_of())
+    s.step = .Verify
+}
+
+// ---------------------------------------------------------------- rows
+
+priv fn pg_describe(mut s: PgSession, body: [u8]) fails { PgError } {
+    if body.len < 2 { fail PgError.Protocol }
+    let count = std.bytes.load_u16_be(body, 0).to_u64()
+    if count == 0 || count > MAX_PG_COLUMNS { fail PgError.Protocol }
+    let at: u64 = 2
+    for _ in 0..count {
+        let from = at
+        while at < body.len && body[at] != 0 { at += 1 }
+        if at + 19 > body.len { fail PgError.Protocol }
+        let name = std.text.from_utf8_slice(body[from..at]) catch { _ => fail PgError.Protocol }
+        s.headers.push(name.clone())
+        // Name, table, column, then the type we want; text format is code 0.
+        s.kinds.push(std.bytes.load_u32_be(body, at + 7))
+        if std.bytes.load_u16_be(body, at + 17) != 0 { fail PgError.Protocol }
+        at += 19
+    }
+    s.described = true
+}
+
+priv fn pg_row(kinds: Vec<u32>, body: [u8]) -> Vec<DataValue> fails { PgError } {
+    if body.len < 2 || std.bytes.load_u16_be(body, 0).to_u64() != kinds.len() { fail PgError.Protocol }
+    let out: Vec<DataValue> = []
+    let at: u64 = 2
+    for kind in kinds {
+        if at + 4 > body.len { fail PgError.Protocol }
+        let size = std.bytes.load_u32_be(body, at)
+        at += 4
+        if size == 0xffff_ffff {
+            out.push(.Null)
+            continue
+        }
+        let end = at + size.to_u64()
+        if end > body.len { fail PgError.Protocol }
+        let text = std.text.from_utf8_slice(body[at..end]) catch { _ => fail PgError.Protocol }
+        out.push(pg_value(kind, text))
+        at = end
+    }
+    out
+}
+
+/// Numbers and booleans get their own type; everything else stays the text
+/// the server printed.
+priv fn pg_value(kind: u32, text: str) -> DataValue {
+    match kind {
+        16 => .Bool(text == "t")
+        20 | 21 | 23 | 26 => {
+            let n: Option<i64> = try std.num.parse_i64(text)
+            if n is .Some(v) { .Integer(v) } else { .String(text.clone()) }
+        }
+        700 | 701 => {
+            let n: Option<f64> = try std.num.parse_f64(text)
+            if n is .Some(v) { if std.f64.is_finite(v) { return .Float(v) } }
+            .String(text.clone())
+        }
+        1700 => {
+            let n: Option<DataDecimal> = try DataDecimal.parse(text)
+            if n is .Some(v) { .Decimal(v) } else { .String(text.clone()) }
+        }
+        _ => .String(text.clone())
+    }
+}

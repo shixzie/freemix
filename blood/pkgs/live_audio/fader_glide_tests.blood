@@ -1,0 +1,45 @@
+namespace freemix.live_audio
+
+priv fn fg_left(a: LiveAudio) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..a.master().len() / 2 { out.push(a.master()[2*i]) }
+    out
+}
+
+test "fader ride: every way out of the mixer glides, a mute cuts, and a new strip starts at its level" {
+    let show = left_show()
+    show.inputs[0].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true }
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let _ = a.render(show, [constant(1, 1.0)])?
+    let half = freemix.audio.db_to_linear(-6_000)
+    show.inputs[0].strip.gain_millidb = -6_000
+    let _ = a.render(show, [constant(1, 1.0)])?
+    // Even in dB: each of the four samples is a quarter of the way.
+    let sound = fg_left(a)
+    for i in 0..4 { assert std.f32.abs(sound[i] - std.f32.pow(half, (i + 1).to_f32() / 4.0)) < 0.0001 }
+    assert a.aux(1) is .Some(aux) && std.f32.abs(aux[6] - half) < 0.0001 && aux[0] > aux[2]
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert near(fg_left(a)[0], half)
+    // Strip and Master at once: their glides multiply.
+    show.inputs[0].strip.gain_millidb = 0
+    show.master_gain_millidb = -6_000
+    let _ = a.render(show, [constant(1, 1.0)])?
+    for v in fg_left(a) { assert std.f32.abs(v - half) < 0.0001 }
+    show.master_gain_millidb = 0
+    // To silence and back in a straight line, without a sound that is not a number.
+    show.inputs[0].strip.gain_millidb = -96_000
+    show.master_gain_millidb = 0
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert fg_left(a)[3] == 0.0 && fg_left(a)[0] > 0.0 && fg_left(a)[0] < 1.0
+    show.inputs[0].strip.gain_millidb = 0
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert near(fg_left(a)[0], 0.25) && near(fg_left(a)[3], 1.0)
+    // A mute cuts, and what moved behind it is not heard as a glide.
+    show.inputs[0].strip.muted = true
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert fg_left(a)[0] == 0.0
+    show.inputs[0].strip.gain_millidb = -6_000
+    show.inputs[0].strip.muted = false
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert near(fg_left(a)[0], half)
+}

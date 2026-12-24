@@ -37,6 +37,7 @@ priv fn start_encoder(mut d: Destination, now_ms: u64) needs { freemix.live_sink
         return
     }
     let spec = d.spec.clone()
+    if d.recorder { spec.timecode = d.timecode }
     if spec.target is .File { path, wav, .. } && d.status.generation > 0 {
         let next = file_target(path, wav is .Some(_), d.status.generation + 1) catch {
             _ => {
@@ -195,6 +196,7 @@ priv fn set_desired(mut d: Destination, desired: bool, show: freemix.engine.Show
         restart = desired && d.status.desired && d.starts != stream.starts
         d.starts = stream.starts
     }
+    take_retry(mut d, desired, show)
     if restart { finish_segment(mut d, now_ms) }
     if d.status.desired != desired || restart {
         d.status.desired = desired
@@ -408,9 +410,16 @@ priv fn shared_output_tick(
             }
         }
     }
+    // Every output changes before any gets this frame, so a group starts and
+    // stops on one picture. Recorders come last and hold what was sent.
+    for recorders in [false, true] {
+        for slot in mut live.destinations {
+            if slot.recorder == recorders { set_desired(mut slot, wants_output(slot, show), show, now_ms) }
+        }
+    }
     for slot in mut live.destinations {
-        let desired = wants_output(slot, show)
-        set_desired(mut slot, desired, show, now_ms)
+        let desired = slot.status.desired
+        if slot.spec.deep.is_some() { continue }
         if !desired || slot.latched || slot.retry_at > now_ms { continue }
         if !slot.recorder && !slot.finishing.is_empty() { continue }
         if !routes.contains(slot.route) { routes.push(slot.route) }
@@ -439,7 +448,7 @@ priv fn shared_output_tick(
             }
         }
         for slot in mut live.destinations {
-            if slot.route != route || !slot.status.desired || slot.latched || slot.retry_at > now_ms { continue }
+            if slot.spec.deep.is_some() || slot.route != route || !slot.status.desired || slot.latched || slot.retry_at > now_ms { continue }
             if !slot.recorder && !slot.finishing.is_empty() { continue }
             match result {
                 .Ok(frame) => {
@@ -475,6 +484,7 @@ priv fn shared_output_tick(
             }
         }
     }
+    encode_deep(mut live, show, p, now_ms)
     if live.presenting { refresh_screens(mut live, p, unavailable) }
     if !routes.is_empty() { live.gpu_composites = PictureRenderer.gpu_composites() }
     if !live.destinations.is_empty() || !live.renditions.runs.is_empty() || live.key_fill.sink.is_some() || live.iso.group.is_some() {
@@ -516,7 +526,9 @@ priv fn service_outputs(mut live: MediaState, draining: bool) -> bool
     let ok = true
     if draining {
         for slot in mut live.destinations {
-            if slot.status.desired && slot.handle is .None { ok = false }
+            // Stopped before its first frame, an output has lost nothing.
+            let untried = slot.status.generation == 0 && slot.status.fault is .None
+            if slot.status.desired && slot.handle is .None && !untried { ok = false }
             slot.status.desired = false
             finish_segment(mut slot, start)
         }
@@ -531,6 +543,7 @@ priv fn service_outputs(mut live: MediaState, draining: bool) -> bool
         let pending = false
         for slot in mut live.destinations {
             refresh_sink(mut slot, now)
+            note_srt_queue(mut slot)
             if !slot.finishing.is_empty() { pending = true }
             if slot.latched { ok = false }
         }

@@ -1,0 +1,5 @@
+#!/bin/sh
+# The operator pages and pairing in a real headless Chromium, served by freemix-web-probe over loopback.
+#   web_operator_chromium.sh     five runs; FM_WEB_RUNS changes that
+# Needs freemix-web-probe in $FM_BIN, chromium and python3. Evidence of one browser on one machine, not of a phone.
+. tools/e2e/web_lib.sh

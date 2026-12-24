@@ -1,4 +1,4 @@
-/// The processing pane's draft of one strip (AU-005). The draft is the
+/// The processing pane's draft of one strip, of Master or of an aux bus (AU-005). The draft is the
 /// operator's own until `command` is sent. Another operator's edit of a part
 /// that the draft leaves alone is taken in; one of the same part is a conflict.
 namespace freemix.ui
@@ -203,14 +203,15 @@ pub fn DspDeskEditor.command(editor: DspDeskEditor) -> Option<freemix.protocol.D
     let operation: freemix.protocol.DspDeskOperation = if changes.len() == 1 { changes[0].clone() } else { .Rack { rack: editor.draft.clone() } }
     if (try operation.validate()).is_err() { return .None }
     .Some(freemix.protocol.DspDeskCommand {
-        input: editor.state.input, generation: editor.state.generation, fingerprint: editor.state.fingerprint, operation,
+        input: editor.state.input, bus: editor.state.bus, generation: editor.state.generation, fingerprint: editor.state.fingerprint, operation,
     })
 }
 
 /// Takes an answer for the strip. Older ones, those of another server and
 /// those for another strip do nothing.
 pub fn DspDeskEditor.observe(editor: DspDeskEditor, message: freemix.protocol.DspDeskMessage) -> DspDeskEditor {
-    if message.server != editor.server || message.revision < editor.revision || message.state.input != editor.state.input {
+    if message.server != editor.server || message.revision < editor.revision || message.state.input != editor.state.input
+        || message.state.bus != editor.state.bus {
         return editor.clone()
     }
     let next = DspDeskEditor.open(message)

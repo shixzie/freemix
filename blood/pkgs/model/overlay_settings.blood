@@ -1,14 +1,15 @@
 namespace freemix.model
 
 // How the eight overlay channels of Main look and move, and which outputs
-// carry them when an output's overlay policy is `Routed` (SW-005). What a
-// channel shows and what waits in its queue belong to the running show and
-// are never saved, so every channel is off after a load.
+// carry them when an output's overlay policy is `Routed` (SW-005), and what
+// waits in the queue of each. What a channel shows belongs to the running show
+// and is never saved, so every channel is off after a load.
 //
 // Only channels that differ from a fresh one are saved. These records mirror
 // the switcher package, which this one cannot depend on.
 
 pub const MAX_SAVED_OVERLAY_DURATION_FRAMES: u32 = 3_600
+pub const MAX_SAVED_OVERLAY_QUEUE: u64 = 64
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum SavedOverlayTransition {
@@ -33,6 +34,14 @@ pub enum SavedOverlayPosition { FullFrame, TopLeft, TopRight, BottomLeft, Bottom
 @derive(Copy, Eq, Show, std.Json)
 pub enum SavedOverlayBorder { None, ThinWhite, ThickWhite }
 
+/// One input waiting for its turn on a channel.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SavedOverlayQueueEntry {
+    pub input: freemix.types.InputId
+    /// Its source was replaced after it was queued, so it must be queued again.
+    @std.Json(omit_empty: true) pub replaced: Option<bool> = .None
+}
+
 @derive(Eq, Show, std.Json)
 pub struct OverlayChannelSettings {
     pub channel: OverlayChannel
@@ -41,12 +50,14 @@ pub struct OverlayChannelSettings {
     pub position: SavedOverlayPosition = SavedOverlayPosition.FullFrame
     pub border: SavedOverlayBorder = SavedOverlayBorder.None
     @std.Json(omit_empty: true) pub included_outputs: Vec<freemix.types.OutputId> = []
+    /// First to go on air first. An input may wait more than once.
+    @std.Json(omit_empty: true) pub queue: Vec<SavedOverlayQueueEntry> = []
 }
 
 /// Whether the row says no more than having no row does.
 pub fn OverlayChannelSettings.is_default(row: OverlayChannelSettings) -> bool {
     row.transition == .Cut && row.duration_frames == 1 && row.position == .FullFrame
-        && row.border == .None && row.included_outputs.is_empty()
+        && row.border == .None && row.included_outputs.is_empty() && row.queue.is_empty()
 }
 
 /// Channels must ascend, and every output must be one of `outputs`, once. A
@@ -65,6 +76,12 @@ pub fn validate_overlay_channels(rows: [OverlayChannelSettings], outputs: [freem
         }
         if row.duration_frames == 0 || row.duration_frames > MAX_SAVED_OVERLAY_DURATION_FRAMES {
             fail ModelError.OutOfRange { field: "overlay_channels.duration_frames" }
+        }
+        if row.queue.len() > MAX_SAVED_OVERLAY_QUEUE {
+            fail ModelError.TooMany { what: "overlay_channels.queue", count: row.queue.len(), maximum: MAX_SAVED_OVERLAY_QUEUE }
+        }
+        for entry in row.queue {
+            if entry.input.value == 0 { fail ModelError.OutOfRange { field: "overlay_channels.queue" } }
         }
         for j in 0..row.included_outputs.len() {
             let id = row.included_outputs[j]

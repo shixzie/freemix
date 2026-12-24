@@ -1,0 +1,359 @@
+namespace freemix.titles
+
+/// Draws `body` in a 20 by 20 viewBox on a black canvas `side` pixels wide.
+priv fn sv_draw(body: str, side: u32 = 20) -> freemix.types.RawVideo fails { RenderError } {
+    sv_whole("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'>${body}</svg>", side, side)?
+}
+
+priv fn sv_title(svg: str, width: u32, height: u32) -> TitleTemplate {
+    let template = TitleTemplate.new(TemplateId.new(1), "Drawing", width, height, COLOR_BLACK)
+    template.elements = [Element.new_drawing(ElementId.new(1), "Drawing", Bounds.new(0, 0, width, height), svg)]
+    template
+}
+
+priv fn sv_whole(svg: str, width: u32, height: u32) -> freemix.types.RawVideo fails { RenderError } {
+    // A refused drawing reads as a title without a canvas.
+    let scene = sv_title(svg, width, height).instantiate(TitleId.new(1)) catch { _ => fail RenderError.InvalidCanvas }
+    render_scene_hold(scene)?
+}
+
+/// Red of the pixels `x0..x1` of row `y`.
+priv fn sv_row(video: freemix.types.RawVideo, y: u64, x0: u64, x1: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in x0..x1 { out.push(rgba_at(video, x, y).r) }
+    out
+}
+
+priv fn sv_white(body: str) -> u64 fails { RenderError } { count_pixels_equal(sv_draw(body)?, COLOR_WHITE) }
+
+/// Covered pixels, counting partly covered ones by their share.
+priv fn sv_area(video: freemix.types.RawVideo) -> f64 {
+    let total: u64 = 0
+    for y in 0..video.format.dims.height { for x in 0..video.format.dims.width { total += rgba_at(video, x, y).r.to_u64() } }
+    total.to_f64() / 255.0
+}
+
+/// `ok`, or the kind of error.
+priv fn sv_outcome(svg: str) -> str {
+    match (try check_svg_layer(svg)) {
+        .Ok(_) => "ok"
+        .Err(.Malformed { .. }) => "malformed"
+        .Err(.Unsupported { .. }) => "unsupported"
+        .Err(.Unsafe { .. }) => "unsafe"
+        .Err(.Limit { .. }) => "limit"
+    }
+}
+
+priv fn sv_body(body: str) -> str { sv_outcome("<svg viewBox='0 0 20 20'>${body}</svg>") }
+
+test "svg layer: basic shapes cover exactly the pixels they describe" {
+    let shown = sv_draw("<rect x='2' y='3' width='5' height='4' fill='white'/>")?
+    assert count_pixels_equal(shown, COLOR_WHITE) == 20 && count_pixels_equal(shown, COLOR_BLACK) == 380
+    assert rgba_at(shown, 2, 3) == COLOR_WHITE && rgba_at(shown, 6, 6) == COLOR_WHITE && rgba_at(shown, 7, 6) == COLOR_BLACK
+    // A quarter, half and three quarters of a pixel: 64, 128 and 191 of 255.
+    assert sv_row(sv_draw("<rect x='2.75' width='2.75' height='20' fill='#fff'/>")?, 5, 1, 7) == [0u8, 64, 255, 255, 128, 0].to_vec()
+    assert sv_row(sv_draw("<rect width='20' height='3.75' fill='#fff'/>")?, 3, 4, 5) == [191u8].to_vec()
+    assert std.f64.abs(sv_area(sv_draw("<circle cx='10' cy='10' r='8' fill='white'/>")?) - 201.06) < 0.6
+    assert std.f64.abs(sv_area(sv_draw("<ellipse cx='10' cy='10' rx='9' ry='4' fill='white'/>")?) - 113.1) < 0.6
+    assert std.f64.abs(sv_area(sv_draw("<rect width='20' height='20' rx='5' fill='white'/>")?) - 378.54) < 0.6
+    assert sv_white("<polygon points='0,0 10,0 10,10 0,10' fill='white'/>")? == 100
+    assert sv_white("<polyline points='0 0 10 0 10 10 0 10' fill='white'/>")? == 100
+    assert sv_white("<line x1='2' y1='5' x2='12' y2='5' stroke='white' stroke-width='2'/>")? == 20
+    // Percentages count from the viewBox.
+    assert sv_white("<rect x='50%' width='25%' height='10%' fill='white'/>")? == 10
+}
+
+test "svg layer: every path command draws the same square" {
+    let square = sv_draw("<path d='M5 5L15 5L15 15L5 15Z' fill='white'/>")?
+    assert count_pixels_equal(square, COLOR_WHITE) == 100
+    for d in ["m5,5l10,0l0,10l-10,0z", "M5 5H15V15H5z", "m5 5h10v10h-10z", "M5 5 15 5 15 15 5 15", "m5 5 10 0 0 10-10 0", "M5,5h1e1v+10H.5e1Z",
+        "M5 5C5 5 15 5 15 5S15 15 15 15L5 15", "M5 5Q10 5 15 5T15 15L5 15", "M5 5A0 0 0 0 1 15 5L15 15 5 15z", "M0 0zM5 5H15V15H5z", "M5 5V15H15V5z"] {
+        // A smooth curve after a straight one starts in its direction.
+        if d.contains("T") { continue }
+        assert sv_draw("<path d='${d}' fill='white'/>")?.data == square.data
+    }
+    // After a close, drawing goes on from the start of the closed shape.
+    assert sv_white("<path d='M5 5h4v4h-4z h-4v-4h4z' fill='white'/>")? == 32
+}
+
+test "svg layer: arcs follow their flags and curves their control points" {
+    // Two half circles of radius 5 make 78.5 pixels; flags may touch.
+    let disc = sv_area(sv_draw("<path d='M5 10a5 5 0 0 1 10 0a5 5 0 01-10 0z' fill='white'/>")?)
+    assert std.f64.abs(disc - 78.54) < 0.5
+    // Radii that cannot reach are enlarged to a half circle over the chord.
+    assert std.f64.abs(sv_area(sv_draw("<path d='M5 10A1 1 0 0 1 15 10z' fill='white'/>")?) - 39.27) < 0.4
+    // The large arc of a quarter: three quarters of the disc and the triangle.
+    let large = sv_area(sv_draw("<path d='M10 5A5 5 0 1 0 15 10z' fill='white'/>")?)
+    let small = sv_area(sv_draw("<path d='M10 5A5 5 0 0 1 15 10z' fill='white'/>")?)
+    assert std.f64.abs(large - 71.4) < 0.5 && std.f64.abs(small - 7.13) < 0.3
+    // A parabola's segment is two thirds of the box around it.
+    assert std.f64.abs(sv_area(sv_draw("<path d='M0 20Q10 0 20 20z' fill='white'/>")?) - 133.33) < 0.5
+    assert std.f64.abs(sv_area(sv_draw("<path d='M0 10Q5 0 10 10T20 10z' fill='white'/>")?) - 66.67) < 0.6
+}
+
+test "svg layer: fill rules decide what lies inside" {
+    let nested = "M0 0H20V20H0zM5 5H15V15H5z"
+    assert sv_white("<path d='${nested}' fill='white'/>")? == 400
+    assert sv_white("<path d='${nested}' fill='white' fill-rule='evenodd'/>")? == 300
+    // Wound the other way, the inner square is a hole by either rule.
+    assert sv_white("<path d='M0 0H20V20H0zM5 5V15H15V5z' fill='white'/>")? == 300
+}
+
+test "svg layer: transforms nest from the outside in" {
+    let small = "<rect width='2' height='3' fill='white'/>"
+    let at = sv_draw("<g transform='translate(4 5) scale(2)'>${small}</g>")?
+    assert count_pixels_equal(at, COLOR_WHITE) == 24 && rgba_at(at, 4, 5) == COLOR_WHITE && rgba_at(at, 7, 10) == COLOR_WHITE && rgba_at(at, 8, 5) == COLOR_BLACK
+    assert sv_draw("<g transform='translate(4,5)'><g transform='scale(2,2)'>${small}</g></g>")?.data == at.data
+    assert sv_draw("<g transform='matrix(2 0 0 2 4 5)'>${small}</g>")?.data == at.data
+    // A quarter turn about (10, 10) takes the left edge to the top.
+    let turned = sv_draw("<rect y='8' width='6' height='4' fill='white' transform='rotate(90 10 10)'/>")?
+    assert count_pixels_equal(turned, COLOR_WHITE) == 24 && rgba_at(turned, 8, 0) == COLOR_WHITE && rgba_at(turned, 11, 5) == COLOR_WHITE && rgba_at(turned, 11, 6) == COLOR_BLACK
+    // A slant of 45 degrees moves each row by its height.
+    let slanted = sv_draw("<rect width='5' height='10' fill='white' transform='skewX(45)'/>")?
+    assert sv_row(slanted, 3, 2, 10) == [0u8, 128, 255, 255, 255, 255, 128, 0].to_vec()
+}
+
+test "svg layer: strokes have width, joins, caps and dashes" {
+    let line = "<path d='M5 10H15' fill='none' stroke='white' stroke-width='4'"
+    assert sv_white("${line}/>")? == 40 && sv_white("${line} stroke-linecap='square'/>")? == 56
+    assert std.f64.abs(sv_area(sv_draw("${line} stroke-linecap='round'/>")?) - 52.57) < 0.3
+    // Dashes of 3 with gaps of 2 leave 6 of 10; an odd pattern runs twice.
+    let dashed = sv_draw("${line} stroke-dasharray='3 2'/>")?
+    assert sv_row(dashed, 10, 5, 15) == [255u8, 255, 255, 0, 0, 255, 255, 255, 0, 0].to_vec()
+    assert sv_row(sv_draw("${line} stroke-dasharray='3'/>")?, 10, 5, 15) == [255u8, 255, 255, 0, 0, 0, 255, 255, 255, 0].to_vec()
+    assert sv_row(sv_draw("${line} stroke-dasharray='3 2' stroke-dashoffset='1'/>")?, 10, 5, 15) == [255u8, 255, 0, 0, 255, 255, 255, 0, 0, 255].to_vec()
+    assert sv_white("${line} stroke-dasharray='0 0'/>")? == 40
+    // The corner of a closed square: mitred full, bevelled half, round pi / 4.
+    let box = "<rect x='5' y='5' width='10' height='10' fill='none' stroke='white' stroke-width='4'"
+    assert sv_white("${box}/>")? == 160
+    assert std.f64.abs(sv_area(sv_draw("${box} stroke-linejoin='bevel'/>")?) - 152.0) < 0.1
+    assert std.f64.abs(sv_area(sv_draw("${box} stroke-linejoin='round'/>")?) - 156.57) < 0.3
+    assert std.f64.abs(sv_area(sv_draw("${box} stroke-miterlimit='1'/>")?) - 152.0) < 0.1
+    // A stroke grows with its transform.
+    assert sv_white("<path transform='scale(2)' d='M2 5H8' stroke='white' stroke-width='2'/>")? == 48
+}
+
+test "svg layer: colors, opacity and styles follow the cascade" {
+    let rows: Vec<(str, Color)> = [
+        ("fill='#1a2b3c'", Color.rgb(26, 43, 60)), ("fill='#abc'", Color.rgb(170, 187, 204)), ("fill='rgb(1, 2, 3)'", Color.rgb(1, 2, 3)),
+        ("fill='rgb(100% 0% 20%)'", Color.rgb(255, 0, 51)), ("fill='DarkSlateGrey'", Color.rgb(47, 79, 79)), ("fill='rebeccapurple'", Color.rgb(102, 51, 153)),
+        ("color='red' fill='currentColor'", COLOR_RED), ("fill='red' style='fill: blue'", COLOR_BLUE), ("fill='red' style='fill:lime !important'", COLOR_GREEN),
+        ("fill='white' fill-opacity='.4'", Color.rgb(102, 102, 102)), ("fill='white' opacity='40%'", Color.rgb(102, 102, 102)),
+        ("fill='#ffffff66'", Color.rgb(102, 102, 102)), ("fill='rgba(255,255,255,0.4)'", Color.rgb(102, 102, 102)), ("fill='rgb(255 255 255 / 40%)'", Color.rgb(102, 102, 102)),
+        ("fill='hsl(210, 100%, 40%)'", Color.rgb(0, 102, 204)), ("fill='hsl(-150deg 100% 40%)'", Color.rgb(0, 102, 204)), ("fill='hsla(0, 0%, 100%, 0.4)'", Color.rgb(102, 102, 102)),
+        ("", COLOR_BLACK), ("fill='none'", Color.rgb(0, 128, 0)), ("display='none'", Color.rgb(0, 128, 0)), ("visibility='hidden'", Color.rgb(0, 128, 0)),
+        ("fill='nonsense'", COLOR_WHITE), ("fill='inherit'", COLOR_WHITE),
+    ]
+    for row in rows {
+        let back = if row.1 == Color.rgb(0, 128, 0) { "<rect width='20' height='20' fill='green'/>" } else { "" }
+        let group = if row.0.contains("nonsense") || row.0.contains("inherit") { "<g fill='white'>" } else { "<g>" }
+        let shown = sv_draw("${back}${group}<rect width='20' height='20' ${row.0}/></g>")?
+        assert rgba_at(shown, 9, 9) == row.1
+    }
+}
+
+test "svg layer: a faded group fades as one picture" {
+    // Two overlapping squares at half: 128 everywhere, never 191 in the overlap.
+    let squares = "<rect width='10' height='20' fill='white'/><rect x='5' width='10' height='20' fill='white'/>"
+    assert sv_row(sv_draw("<g opacity='.5'>${squares}</g>")?, 9, 0, 16) == [128u8, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 0].to_vec()
+    assert sv_row(sv_draw("<g fill-opacity='.5'>${squares}</g>")?, 9, 4, 11) == [128u8, 192, 192, 192, 192, 192, 128].to_vec()
+    // So does a shape with a stroke over its fill, and the element itself.
+    let both = sv_draw("<rect x='5' y='5' width='10' height='10' fill='white' stroke='white' stroke-width='4' opacity='.5'/>")?
+    assert count_pixels_equal(both, Color.rgb(128, 128, 128)) == 196
+    let title = sv_title("<svg viewBox='0 0 20 20'>${squares}</svg>", 20, 20)
+    title.elements[0].opacity = 128
+    assert count_pixels_equal(render_scene_hold(title.instantiate(TitleId.new(1))?)?, Color.rgb(128, 128, 128)) == 300
+}
+
+test "svg layer: gradients have hand-computed colors" {
+    // Pixel centres at 1/40, 3/40 ... of the way: 255 * 0.025 = 6.4 and on.
+    let ramp = "<linearGradient id='g'><stop offset='0' stop-color='black'/><stop offset='1' stop-color='white'/></linearGradient>"
+    let across = sv_draw("<defs>${ramp}</defs><rect width='20' height='20' fill='url(#g)'/>")?
+    assert sv_row(across, 4, 0, 4) == [6u8, 19, 32, 45].to_vec() && sv_row(across, 15, 19, 20) == [249u8].to_vec()
+    // In the drawing's own units, turned downward, and by reference.
+    let down = "<linearGradient id='h' href='#g' gradientUnits='userSpaceOnUse' x1='0' y1='5' x2='0' y2='15'/>"
+    let tall = sv_draw("${ramp}${down}<rect width='20' height='20' fill='url(#h)'/>")?
+    assert rgba_at(tall, 3, 4).r == 0 && rgba_at(tall, 3, 5).r == 13 && rgba_at(tall, 3, 9).r == 115 && rgba_at(tall, 3, 15).r == 255
+    // Repeated and reflected beyond the ends.
+    for row in [("repeat", 13u8), ("reflect", 242)] {
+        let g = "<linearGradient id='r' href='#g' gradientUnits='userSpaceOnUse' x1='0' x2='10' spreadMethod='${row.0}'/>"
+        assert sv_row(sv_draw("${ramp}${g}<rect width='20' height='20' fill='url(#r)'/>")?, 3, 10, 11) == [row.1].to_vec()
+    }
+    // Radial: a centre at (10, 10), radius 10, sampled 0.5 and 9.5 to the side.
+    let round = "<radialGradient id='c' xlink:href='#g'/><rect width='20' height='20' fill='url(#c)'/>"
+    let disc = sv_draw("${ramp}${round}")?
+    // sqrt(0.5) / 10 and sqrt(0.5^2 + 9.5^2) / 10 of white.
+    assert rgba_at(disc, 10, 10).r == 18 && rgba_at(disc, 19, 10).r == 243 && rgba_at(disc, 0, 0).r == 255
+    // Half transparent stops, a single stop, and none at all.
+    let clear = "<linearGradient id='t'><stop stop-color='white' stop-opacity='.4'/></linearGradient><rect width='20' height='20' fill='url(#t)'/>"
+    assert rgba_at(sv_draw(clear)?, 5, 5) == Color.rgb(102, 102, 102)
+    assert sv_white("<rect width='20' height='20' fill='white'/><linearGradient id='n'/><rect width='20' height='20' fill='url(#n)'/>")? == 400
+}
+
+test "svg layer: use repeats a definition with its own place and color" {
+    let defs = "<defs><rect id='r' width='4' height='4'/><symbol id='s' viewBox='0 0 2 2'><rect width='1' height='2'/></symbol></defs>"
+    let shown = sv_draw("${defs}<use href='#r' x='3' y='2' fill='white'/><use xlink:href='#r' transform='translate(10 10)' fill='red'/>")?
+    assert count_pixels_equal(shown, COLOR_WHITE) == 16 && count_pixels_equal(shown, COLOR_RED) == 16 && rgba_at(shown, 3, 2) == COLOR_WHITE && rgba_at(shown, 13, 13) == COLOR_RED
+    let symbol = sv_draw("${defs}<use href='#s' x='2' y='4' width='10' height='10' fill='white'/>")?
+    assert count_pixels_equal(symbol, COLOR_WHITE) == 50 && rgba_at(symbol, 2, 4) == COLOR_WHITE && rgba_at(symbol, 6, 13) == COLOR_WHITE && rgba_at(symbol, 7, 4) == COLOR_BLACK
+    // An inner viewport works the same way.
+    assert sv_white("<svg x='2' width='10' height='10' viewBox='0 0 5 5'><rect width='2' height='2' fill='white'/></svg>")? == 16
+}
+
+test "svg layer: the viewBox fits, fills or stretches as asked" {
+    let body = "><rect width='10' height='10' fill='white'/></svg>"
+    let rows: Vec<(str, u64, u64)> = [
+        // A 10 by 10 drawing in 40 by 20: white pixels, and where they begin.
+        ("", 400, 10), (" preserveAspectRatio='xMinYMin'", 400, 0), (" preserveAspectRatio='xMaxYMid meet'", 400, 20),
+        (" preserveAspectRatio='none'", 800, 0), (" preserveAspectRatio='xMidYMid slice'", 800, 0),
+    ]
+    for row in rows {
+        let shown = sv_whole("<svg viewBox='0 0 10 10'${row.0}${body}", 40, 20)?
+        assert count_pixels_equal(shown, COLOR_WHITE) == row.1 && rgba_at(shown, row.2, 10) == COLOR_WHITE
+        assert row.2 == 0 || rgba_at(shown, row.2 - 1, 10) == COLOR_BLACK
+    }
+    // The view may start anywhere, and what lies outside the element is cut.
+    assert count_pixels_equal(sv_whole("<svg viewBox='5 5 10 10'${body}", 20, 20)?, COLOR_WHITE) == 100
+    // Twice the size is drawn anew, not enlarged: edges stay sharp.
+    let large = sv_draw("<rect x='2.5' width='5' height='20' fill='white'/>", 40)?
+    assert sv_row(large, 7, 4, 16) == [0u8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0].to_vec()
+}
+
+test "svg layer: unsafe content and damaged files are refused by kind" {
+    let long = std.text.repeat("<g>", 70)
+    let rows: Vec<(str, str)> = [
+        ("<script>x()</script>", "unsafe"), ("<rect onclick='x()'/>", "unsafe"), ("<foreignObject/>", "unsafe"), ("<use href='other.svg#a'/>", "unsafe"),
+        ("<use href='http://example.com/a.svg#a'/>", "unsafe"), ("<image href='http://example.com/a.png'/>", "unsafe"), ("<image href='/etc/passwd'/>", "unsafe"),
+        ("<rect fill='url(http://example.com/a#b)'/>", "unsafe"), ("<linearGradient id='a' href='b.svg#c'><stop/><stop/></linearGradient><rect width='1' height='1' fill='url(#a)'/>", "unsafe"),
+        ("<path d='M0 0 L'/>", "malformed"), ("<path d='1 1'/>", "malformed"), ("<path d='M0 0 X1'/>", "malformed"), ("<path d='M0 0A1 1 0 3 0 1 1'/>", "malformed"),
+        ("<rect width='-1' height='1'/>", "malformed"), ("<rect width='x'/>", "malformed"), ("<rect width='1em'/>", "unsupported"), ("<polygon points='1 2 3'/>", "malformed"),
+        ("<g transform='rotate(1 2)'/>", "malformed"), ("<g transform='spin(1)'/>", "malformed"), ("<g transform='scale(2'/>", "malformed"), ("<g transform='scale(1e9) scale(1e9)'/>", "limit"),
+        ("<path d='M0 0L1e40 0'/>", "limit"), ("<g id='a'><use href='#a'/></g>", "malformed"),
+        ("<g id='a'><use href='#b'/></g><g id='b'><use href='#a'/></g>", "malformed"), ("<g opacity='x'/>", "malformed"), ("<g style='fill'/>", "malformed"),
+        ("<linearGradient id='a' href='#b'/><linearGradient id='b' href='#a'/><rect width='1' height='1' fill='url(#a)'/>", "malformed"),
+        ("<rect>", "malformed"), ("</g>", "malformed"), ("<rect x='1' x='2'/>", "malformed"), ("<rect x=1/>", "malformed"), ("<rect x='&a;'/>", "unsupported"), (long, "limit"),
+    ]
+    for row in rows {
+        let found = sv_body(row.0)
+        let told = if found == row.1 { "right" } else { "${row.0} was ${found}" }
+        assert told == "right"
+    }
+    for doc in ["", "<", "<svg", "<svg>", "<html/>", "<svg/><svg/>", "text", "<svg viewBox='0 0 0 5'/>", "<svg viewBox='1 2 3'/>", "<svg width='0'/>", "<svg viewBox='0 0 1 1' preserveAspectRatio='left'/>", "<svg xmlns='urn:x'/>"] {
+        assert sv_outcome(doc) == "malformed"
+    }
+    assert sv_outcome("<!DOCTYPE svg [<!ENTITY a 'b'>]><svg/>") == "unsupported" && sv_outcome("<?xml-stylesheet href='a.css'?><svg/>") == "unsupported"
+    assert sv_outcome("<?xml version='1.0'?><!DOCTYPE svg PUBLIC '-//W3C//DTD SVG 1.1//EN' 'a.dtd'><!-- x --><svg/>") == "ok"
+}
+
+test "svg layer: growth by repetition and detail is bounded" {
+    // Each level shows the one before it ten times.
+    let bomb = "<g id='a0'><rect width='1' height='1'/></g>"
+    for i in 1..=6u64 { bomb.push("<g id='a${i}'>${std.text.repeat("<use href='#a${i - 1}'/>", 10)}</g>") }
+    assert sv_body(bomb) == "limit" && sv_body(std.text.repeat("<g/>", 9_000)) == "limit"
+    assert sv_outcome("<svg><!--${std.text.repeat("x", 33_000)}--></svg>") == "limit"
+    // Accepted, but too much for one frame: told, not trapped.
+    let zigzag = "M0 0"
+    for i in 0..3_000u64 { zigzag.push(if i % 2 == 0 { "V20" } else { "V0" }) }
+    let heavy = "<svg viewBox='0 0 20 20'><path id='p' d='${zigzag}' transform='scale(1 1)'/><rect width='20' height='20' fill='white' stroke-width='1e8' stroke='red' stroke-dasharray='1e-7'/></svg>"
+    let frame = render_scene_with(sv_title(heavy, 64, 64).instantiate(TitleId.new(1))?, TitleAssets.empty(), RenderOptions.hold(0))?
+    assert frame.drawing_warnings == [TitleDrawingWarning { element: ElementId.new(1), issue: .TooComplex }].to_vec()
+}
+
+test "svg layer: what is left out is listed" {
+    let svg = "<svg viewBox='0 0 20 20'><style>g rect{fill:red}</style><text>Hi</text><image href='data:image/png;base64,AA'/><rect width='5' height='5' filter='url(#f)' fill='url(#gone)'/><use href='#nobody'/><animate/><title>T</title></svg>"
+    let found = check_svg_layer(svg)?
+    assert found == [SvgWarning.StyleSheet, .Font { family: "sans-serif" }, .Element { name: "image" },
+        .MissingReference { id: "gone" }, .MissingReference { id: "f" }, .MissingReference { id: "nobody" }, .Element { name: "animate" }].to_vec()
+    let frame = render_scene_with(sv_title(svg, 20, 20).instantiate(TitleId.new(1))?, TitleAssets.empty(), RenderOptions.hold(0))?
+    assert frame.drawing_warnings.len() == 7 && frame.diagnostics.is_empty()
+    for w in found { assert !w.message().is_empty() }
+}
+
+test "svg layer: a color field and color animation repaint it, and it can be a mask" {
+    let title = sv_title("<svg viewBox='0 0 20 20'><rect x='5' y='5' width='10' height='10' stroke='blue' stroke-width='2'/></svg>", 20, 20)
+    title.fields = [FieldDefinition.new(FieldId.new(1), "Ink", .Color(COLOR_WHITE))]
+    title.elements[0].color_field = .Some(FieldId.new(1))
+    let shown = render_scene_hold(title.instantiate(TitleId.new(1))?)?
+    assert count_pixels_equal(shown, COLOR_WHITE) == 64 && count_pixels_equal(shown, COLOR_BLUE) == 80
+    title.elements[0].visible = false
+    let square = Element.new_shape(ElementId.new(2), "Square", Bounds.new(0, 0, 20, 20), ShapeStyle.rect(COLOR_RED))
+    square.masks = [ElementMask.element(ElementId.new(1))]
+    title.elements.push(square)
+    assert count_pixels_equal(render_scene_hold(title.instantiate(TitleId.new(1))?)?, COLOR_RED) == 144
+}
+
+test "svg layer: a file becomes one movable element for each object" {
+    let file = "<?xml version='1.0'?><svg xmlns='http://www.w3.org/2000/svg' xmlns:inkscape='urn:i' width='40' height='20' viewBox='0 0 20 10' fill='white'>
+        <metadata>notes</metadata><defs><linearGradient id='g'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient><path id='unused' d='M0 0'/></defs>
+        <g transform='translate(1 1)'><rect id='left' width='4' height='3'/><g inkscape:label='Right side'><circle cx='14' cy='4' r='3' fill='url(#g)'/></g><switch>x</switch><g/></g></svg>"
+    let title = import_svg(std.bytes.of_str(file), SvgOptions { id: TemplateId.new(3), name: "Logo" })?
+    let t = title.design.template
+    assert t.width == 40 && t.height == 20 && t.elements.len() == 2 && title.design.groups.len() == 1
+    assert t.elements[0].name == "left" && t.elements[0].bounds == Bounds.new(2, 2, 8, 6)
+    assert t.elements[1].name == "Right side" && t.elements[1].bounds == Bounds.new(24, 4, 12, 12)
+    assert title.warnings.contains(.Element { name: "switch" }) && title.warnings.len() == 2
+    // Together they look like the file drawn whole.
+    let whole = render_scene_hold(sv_title(file, 40, 20).instantiate(TitleId.new(1))?)?
+    let apart = title.design.clone()
+    apart.template.background = COLOR_BLACK
+    assert render_scene_hold(apart.compile()?.instantiate(TitleId.new(1))?)?.data == whole.data
+    // Nothing the elements do not need came along.
+    let first = if t.elements[0].kind is .Drawing { svg } { svg.clone() } else { "" }
+    assert !first.contains("notes") && !first.contains("linearGradient") && !first.contains("unused") && first.contains("fill='white'")
+    // Each can be moved on its own, and the design saves and reads back.
+    let moved = apart.edited([.Title { edit: .MoveElement { id: ElementId.new(1), x: 0, y: 0 } }])?
+    assert rgba_at(render_scene_hold(moved.compile()?.instantiate(TitleId.new(1))?)?, 0, 0) == COLOR_WHITE
+    assert std.json.decode<TitleDesign>(std.json.encode(moved))? == moved
+    let one = import_svg(std.bytes.of_str(file), SvgOptions { id: TemplateId.new(3), name: "Logo", layering: .One, canvas: .Some((80, 80)) })?
+    assert one.design.template.elements.len() == 1 && one.design.template.elements[0].bounds == Bounds.new(4, 24, 68, 28) && one.design.groups.is_empty()
+}
+
+test "svg layer: percentages and gradients keep their place when a layer is cut" {
+    let file = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'><linearGradient id='g' gradientUnits='userSpaceOnUse'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient>
+        <rect x='50%' y='25%' width='25%' height='50%' fill='url(#g)'/><circle r='10%' cx='20%' cy='20%' fill='white'/></svg>"
+    let title = import_svg(std.bytes.of_str(file), SvgOptions { id: TemplateId.new(3), name: "Logo" })?
+    assert title.design.template.elements[0].bounds == Bounds.new(20, 10, 10, 20)
+    title.design.template.background = COLOR_BLACK
+    let whole = render_scene_hold(sv_title(file, 40, 40).instantiate(TitleId.new(1))?)?
+    assert render_scene_hold(title.design.compile()?.instantiate(TitleId.new(1))?)?.data == whole.data
+}
+
+test "svg layer: a drawing joins an existing design as one step" {
+    let design = TitlePreset.LowerThird.design(TemplateId.new(1), "Lower", 1920, 1080)?
+    let count = design.template.elements.len()
+    let file = std.bytes.of_str("<svg viewBox='0 0 10 10'><rect width='5' height='5'/><rect x='5' y='5' width='5' height='5'/></svg>")
+    let (edits, warnings) = design.svg_edits(file, "Logo", Bounds.new(100, 100, 50, 50), .PerObject)?
+    let next = design.edited(edits)?
+    assert warnings.is_empty() && next.template.elements.len() == count + 2 && next.groups.len() == design.groups.len() + 1
+    assert next.template.elements[count].bounds == Bounds.new(100, 100, 25, 25) && next.template.elements[count + 1].bounds == Bounds.new(125, 125, 25, 25)
+    let editor = TitleEditor.new(design.template)?
+    let _ = editor.apply(.AddElement { element: next.template.elements[count].clone() })?
+    let _ = editor.undo()?
+    assert editor.document() == design.template
+    let _ = editor.redo()?
+    assert editor.document().elements.len() == count + 1
+    for bad in ["", "<svg/>", "<html/>", "<svg><rect/></svg>", "<svg><script/></svg>"] {
+        assert (try design.svg_edits(std.bytes.of_str(bad), "Logo", Bounds.new(0, 0, 5, 5), .PerObject)).is_err()
+        assert (try import_svg(std.bytes.of_str(bad), SvgOptions { id: TemplateId.new(1), name: "Logo" })).is_err()
+    }
+}
+
+test "svg layer: no damaged file traps the reader or the renderer" {
+    let file = std.bytes.of_str("<svg viewBox='0 0 20 20'><defs><radialGradient id='g' fx='.2'><stop stop-color='#f00'/><stop offset='50%'/></radialGradient></defs><g transform='rotate(20 5 5)' opacity='.5'><path d='M1 1C2 9 9 2 12 12a3 4 20 0 1 5 5z' fill='url(#g)' stroke='red' stroke-dasharray='2 1'/><use href='#g'/></g></svg>")
+    let seed: u64 = 7
+    let drawn: u64 = 0
+    for at in 0..file.len() {
+        for _ in 0..2u64 {
+            let bytes = file.clone()
+            seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+            bytes[at] = (32 + seed / 65_536 % 95).to_u8()
+            let text = std.text.from_utf8_slice(bytes) catch { _ => continue }
+            if (try check_svg_layer(text)).is_err() { continue }
+            drawn += 1
+            let _ = sv_whole(text, 16, 16)?
+            let _ = try import_svg(bytes, SvgOptions { id: TemplateId.new(1), name: "Logo" })
+        }
+        assert (try read_svg(file[0..at], TitleAssets.empty())).is_err()
+    }
+    assert drawn > 100
+}

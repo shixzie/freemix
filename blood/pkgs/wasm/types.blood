@@ -1,0 +1,183 @@
+namespace freemix.wasm
+
+// A sandboxed WebAssembly runtime: the 1.0 instruction set with sign
+// extension, saturating conversions, multiple results, `memory.copy` and
+// `memory.fill`. A module can reach only what its embedder answers. There is
+// no clock, randomness, file, network or environment here, and no WASI.
+
+pub const WASM_PAGE_BYTES: u64 = 65_536
+
+pub const WASM_I32: u8 = 0x7f
+pub const WASM_I64: u8 = 0x7e
+pub const WASM_F32: u8 = 0x7d
+pub const WASM_F64: u8 = 0x7c
+
+/// Hard caps. A module over one is refused before anything of its size is
+/// allocated; a run over one traps.
+@derive(Copy, Eq, Show)
+pub struct WasmLimits {
+    pub module_bytes: u64 = 1_048_576
+    pub types: u64 = 4_096
+    /// Parameters, and separately results, of one function type.
+    pub arity: u64 = 256
+    pub functions: u64 = 16_384
+    pub imports: u64 = 1_024
+    pub exports: u64 = 4_096
+    pub globals: u64 = 4_096
+    pub segments: u64 = 4_096
+    pub table: u64 = 65_536
+    /// Declared locals and parameters of one function.
+    pub locals: u64 = 4_096
+    /// Values on the operand stack of one function.
+    pub operands: u64 = 4_096
+    /// Blocks inside each other.
+    pub nesting: u64 = 1_024
+    /// Internal instructions of the whole module.
+    pub instructions: u64 = 1_048_576
+    pub pages: u64 = 64
+    pub frames: u64 = 16_384
+    /// Eight-byte slots that all frames share.
+    pub slots: u64 = 262_144
+}
+
+/// Why bytes are not a module this runtime runs. `at` is a byte offset.
+@derive(Eq, Show)
+pub enum WasmError {
+    /// Not the binary format.
+    Malformed { at: u64, what: str }
+    /// The format, but it breaks a rule of validation.
+    Invalid { at: u64, what: str }
+    /// A feature this runtime leaves out.
+    Unsupported { at: u64, feature: str }
+    /// Over one of `WasmLimits`.
+    TooLarge { what: str, maximum: u64 }
+    /// An import that nobody provides, or provides differently.
+    Unlinkable { module: str, name: str }
+    NoSuchExport { name: str }
+    /// A call with the wrong number of values, or while another one runs.
+    BadCall
+}
+
+pub fn WasmError.describe(e: WasmError) -> str {
+    match e {
+        .Malformed { at, what } => "byte ${at}: not a WebAssembly module: ${what}",
+        .Invalid { at, what } => "byte ${at}: invalid WebAssembly: ${what}",
+        .Unsupported { at, feature } => "byte ${at}: ${feature} is not supported",
+        .TooLarge { what, maximum } => "the module has too many ${what}; the most is ${maximum}",
+        .Unlinkable { module, name } => "nothing provides the import ${module}.${name}",
+        .NoSuchExport { name } => "the module exports no ${name} that can be called",
+        .BadCall => "the call does not fit the function",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WasmTrap {
+    Unreachable
+    DivideByZero
+    IntegerOverflow
+    InvalidConversion
+    MemoryOutOfBounds
+    TableOutOfBounds
+    UninitializedElement
+    IndirectCallMismatch
+    StackExhausted
+}
+
+pub fn WasmTrap.describe(t: WasmTrap) -> str {
+    match t {
+        .Unreachable => "unreachable code was reached",
+        .DivideByZero => "integer divide by zero",
+        .IntegerOverflow => "integer overflow",
+        .InvalidConversion => "invalid conversion to integer",
+        .MemoryOutOfBounds => "out of bounds memory access",
+        .TableOutOfBounds => "undefined element",
+        .UninitializedElement => "uninitialized element",
+        .IndirectCallMismatch => "indirect call type mismatch",
+        .StackExhausted => "call stack exhausted",
+    }
+}
+
+@derive(Eq, Show)
+pub struct WasmFuncType { pub params: Vec<u8>, pub results: Vec<u8> }
+
+@derive(Copy, Eq, Show)
+pub struct WasmLimit { pub min: u64, pub max: Option<u64> = .None }
+
+@derive(Copy, Eq, Show)
+pub struct WasmGlobalType { pub ty: u8, pub mutable: bool }
+
+@derive(Copy, Eq, Show)
+pub enum WasmImportKind {
+    /// Index of its type.
+    Func(u32)
+    Table(WasmLimit)
+    Memory(WasmLimit)
+    Global(WasmGlobalType)
+}
+
+@derive(Eq, Show)
+pub struct WasmImport { pub module: str, pub name: str, pub kind: WasmImportKind }
+
+@derive(Copy, Eq, Show)
+pub enum WasmExportKind { Func, Table, Memory, Global }
+
+@derive(Eq, Show)
+pub struct WasmExport { pub name: str, pub kind: WasmExportKind, pub index: u32 }
+
+/// A constant expression: a value, or an imported global.
+@derive(Copy, Eq, Show)
+priv enum WasmInit { Value(u64), Global(u32) }
+
+@derive(Copy, Eq, Show)
+priv struct WasmGlobal { ty: WasmGlobalType, init: WasmInit }
+
+@derive(Eq, Show)
+priv struct WasmElements { offset: WasmInit, funcs: Vec<u32> }
+
+@derive(Eq, Show)
+priv struct WasmData { offset: WasmInit, bytes: Vec<u8> }
+
+@derive(Copy, Eq, Show)
+pub struct WasmFuncMeta {
+    pub entry: u32
+    pub params: u16
+    /// Declared locals, which start as zero.
+    pub locals: u16
+    pub frame: u32
+    /// The first type that is equal to its type.
+    pub ty: u32
+}
+
+/// A validated module, ready to run. It never changes, so any number of
+/// instances may share it.
+@derive(Eq, Show)
+pub struct WasmProgram {
+    pub types: Vec<WasmFuncType>
+    pub imports: Vec<WasmImport>
+    pub exports: Vec<WasmExport>
+    pub memory: Option<WasmLimit>
+    pub table: Option<WasmLimit>
+    pub start: Option<u32>
+    /// Imported functions come first, as in every Wasm index space.
+    pub funcs: Vec<WasmFuncMeta>
+    pub imported_funcs: u64
+    pub limits: WasmLimits
+    priv globals: Vec<WasmGlobal>
+    priv elements: Vec<WasmElements>
+    priv data: Vec<WasmData>
+    priv code: Vec<WasmInstr>
+}
+
+/// The function exported as `name`.
+pub fn WasmProgram.export_func(p: WasmProgram, name: str) -> Option<u32> {
+    for e in p.exports { if e.kind is .Func && e.name == name { return .Some(e.index) } }
+    .None
+}
+
+pub fn WasmProgram.func_type(p: WasmProgram, func: u32) -> Option<WasmFuncType> {
+    if func.to_u64() >= p.funcs.len() { return .None }
+    .Some(p.types[p.funcs[func.to_u64()].ty.to_u64()].clone())
+}
+
+/// Internal instructions, the unit of fuel.
+pub fn WasmProgram.instructions(p: WasmProgram) -> u64 { p.code.len() }

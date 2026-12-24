@@ -1,0 +1,131 @@
+namespace freemix.video
+
+// Decoded video of more than 8 bits, as FFmpeg hands it over: packed 16-bit
+// samples that keep the file's own signal. Nothing has touched its transfer,
+// primaries, matrix or range; whoever draws the picture converts it once.
+//
+// A 10-bit code v arrives as v << 6. For limited range that is exactly the
+// same level at 16 bits. For full range it is not: see `widen_full_range`.
+
+/// What a probe says about a video stream, in ffprobe's own words.
+@derive(Eq, Show)
+pub struct DeepTags {
+    pub pixel: str = ""
+    pub range: str = ""
+    pub space: str = ""
+    pub transfer: str = ""
+    pub primaries: str = ""
+    pub height: u64 = 0
+}
+
+/// How the pictures of such a stream are read.
+@derive(Copy, Eq, Show)
+pub struct DeepSignal {
+    /// Of one stored component, 9 to 16.
+    pub bits: u32
+    /// R'G'B' and not Y'CbCr.
+    pub rgb: bool
+    pub color: freemix.types.ColorMetadata
+}
+
+/// Bits of one component and whether it is RGB, from FFmpeg's name of a pixel
+/// format. None for 8 bits, for floats and for a name not known here.
+pub fn deep_pixel(name: str) -> Option<(u32, bool)> {
+    let base = if name.ends_with("le") || name.ends_with("be") { name[..name.len() - 2] } else { name }
+    match base {
+        "x2rgb10" | "x2bgr10" => return .Some((10, true))
+        "rgb48" | "bgr48" | "rgba64" | "bgra64" => return .Some((16, true))
+        "ayuv64" => return .Some((16, false))
+        "y210" | "xv30" | "v30x" => return .Some((10, false))
+        "y212" | "xv36" => return .Some((12, false))
+        _ => ()
+    }
+    let rgb = base.starts_with("gbrp") || base.starts_with("gbrap")
+    let planar = rgb || base.starts_with("yuv") || base.starts_with("gray") ||
+        base.starts_with("p0") || base.starts_with("p2") || base.starts_with("p4")
+    if !planar || base.len() < 4 { return .None }
+    let bits = if base.ends_with("p9") || base == "gray9" { 9u64 } else { std.num.parse_u64(base[base.len() - 2..]) ?? 0 }
+    // `yuv420p` and `yuv410p` end in a letter; `gbrpf32` is out of range.
+    if bits < 9 || bits > 16 { return .None }
+    .Some((bits.to_u32(), rgb))
+}
+
+/// None when the stream is not deep, or is coded in a way that would be shown
+/// in wrong colours (constant luminance, ICtCp, YCgCo, XYZ). Such a stream is
+/// decoded to 8 bits by FFmpeg, as before.
+///
+/// Tags that are missing are filled in the usual way: PQ and HLG mean BT.2020,
+/// and otherwise 720 lines and up mean BT.709 and less means BT.601. A curve
+/// that has no name here is read as BT.709, like a missing one.
+pub fn DeepSignal.of(tags: DeepTags) -> Option<DeepSignal> {
+    let .Some((bits, rgb)) = deep_pixel(tags.pixel) else { return .None }
+    let transfer: freemix.types.TransferFunction = match tags.transfer {
+        "smpte2084" => .Pq
+        "arib-std-b67" => .Hlg
+        "iec61966-2-1" => .Srgb
+        "bt470m" | "gamma22" => .Gamma22
+        "linear" => .Linear
+        _ => .Rec709
+    }
+    let hdr = transfer is .Pq | .Hlg
+    let primaries: freemix.types.ColorPrimaries = match tags.primaries {
+        "bt2020" => .Rec2020
+        "smpte432" => .DisplayP3
+        "" | "unknown" | "reserved" => if hdr || tags.space == "bt2020nc" { .Rec2020 } else { .Rec709 }
+        _ => .Rec709
+    }
+    let matrix: freemix.types.MatrixCoefficients = match tags.space {
+        "bt709" => .Bt709
+        "bt2020nc" => .Bt2020Ncl
+        "bt470bg" => .Bt470Bg
+        "smpte170m" => .Smpte170M
+        "fcc" => .Fcc
+        "" | "unknown" | "reserved" | "gbr" =>
+            if primaries == .Rec2020 { .Bt2020Ncl } else if tags.height >= 720 { .Bt709 } else { .Smpte170M }
+        _ => if rgb { .Bt709 } else { return .None }
+    }
+    let range: freemix.types.SignalRange = if rgb || tags.range == "pc" { .Full } else { .Limited }
+    .Some(DeepSignal { bits, rgb, color: freemix.types.ColorMetadata { primaries, transfer, matrix, range } })
+}
+
+pub fn DeepSignal.pixel(s: DeepSignal) -> freemix.types.PixelFormat { if s.rgb { .Rgba64 } else { .Ayuv64 } }
+
+/// Full-range Y'CbCr of fewer than 16 bits ends at `(2^bits - 1) << (16 - bits)`
+/// after FFmpeg's shift, not at 65535. This makes white and the ends of chroma
+/// exact. Alpha is already complete.
+pub fn widen_full_range(mut data: [u8], bits: u32) {
+    if bits < 9 || bits >= 16 { return }
+    let top = (((1u32 << bits) - 1) << (16 - bits)).to_i64()
+    let i: u64 = 0
+    while i + 8 <= data.len() {
+        for k in 1..4 {
+            let at = i + k * 2
+            let code = (data[at].to_u32() | (data[at + 1].to_u32() << 8)).to_i64()
+            let zero = if k == 1 { 0i64 } else { 32_768i64 }
+            let from = (code - zero) * 65_535
+            let wide = std.num.min<i64>(65_535, std.num.max<i64>(0, zero + (if from < 0 { from - top / 2 } else { from + top / 2 }) / top))
+            data[at] = (wide & 255).to_u8()
+            data[at + 1] = (wide >> 8).to_u8()
+        }
+        i += 8
+    }
+}
+
+/// Labels packed 16-bit samples for the renderer, which accepts them as any
+/// input's frame. `data` is A Y' Cb Cr, or R G B A when `signal.rgb`, 16 bits
+/// each, little-endian, straight alpha. Every source of deep pictures enters a
+/// show through here. `samples_wide` says that full-range codes already end at
+/// 65535, as those of a true 16-bit source do.
+pub fn deep_video(
+    move data: Vec<u8>, dims: freemix.types.VideoDimensions, rate: freemix.types.FrameRate, signal: DeepSignal,
+    pts_ns: i64, duration_ns: u64, samples_wide: bool = false,
+) -> freemix.types.RawVideo fails { VideoError } {
+    let expected = dims.pixels() * 8
+    if data.len() != expected { fail VideoError.BufferLengthMismatch { expected, actual: data.len() } }
+    if !samples_wide && !signal.rgb && signal.color.range == .Full { widen_full_range(mut data, signal.bits) }
+    freemix.types.RawVideo {
+        data: move data
+        format: freemix.types.VideoFormat { dims, rate, pixel: signal.pixel(), scan: .Progressive, color: signal.color }
+        pts_ns, duration_ns
+    }
+}

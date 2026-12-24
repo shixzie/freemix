@@ -1,0 +1,135 @@
+namespace freemix_tele_probe
+
+// The show behind the drawing page: the real control core with four inputs,
+// the last of which is the drawing, over Program on overlay channel 1.
+
+priv const DRAW_INPUT: u64 = 4
+priv const DRAW_WIDTH: u64 = 1280
+priv const DRAW_HEIGHT: u64 = 720
+
+priv fn demo_core() -> freemix.control.ControlCore fails { freemix.model.ModelError } {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[DRAW_INPUT - 1].name = "Drawing"
+    let base = freemix.model.Project.new(freemix.types.ProjectId { value: 9 }, "Drawing probe")?
+    base.settings.video.dims = freemix.types.VideoDimensions { width: DRAW_WIDTH, height: DRAW_HEIGHT }
+    freemix.control.ControlCore.new(show, freemix.control.project_from_show(base, show), freemix.control.ControlConfig.demo())
+}
+
+/// The drawing itself, as the daemon's `TelestratorDesk` keeps it.
+priv shareable service Easel {
+    fn board() -> str
+    /// The layer as straight RGBA8, or nothing while nobody drew.
+    fn layer() -> Vec<u8>
+    fn tick(setup: freemix.telestrator_web.InkSetup, now_ms: u64)
+}
+
+priv struct EaselState { room: freemix.telestrator_web.InkRoom, layer: Vec<u8> = [] }
+
+priv fn new_easel(run: u64) -> std.sync.Mutex<EaselState> {
+    let room = freemix.telestrator_web.InkRoom.new(.Some(freemix.telestrator_web.InkSeed { width: DRAW_WIDTH, height: DRAW_HEIGHT, run }))
+    std.sync.Mutex.new(EaselState { room })
+}
+
+/// A stamp to place: a white ring on nothing.
+priv fn ring_stamp() -> Option<freemix.telestrator.ImageStamp> {
+    let pixels: Vec<u8> = []
+    for y in 0..64 { for x in 0..64 {
+        let dx = x.to_i64() * 2 - 63
+        let dy = y.to_i64() * 2 - 63
+        let d = dx * dx + dy * dy
+        let on = d <= 3_900 && d >= 1_900
+        for _ in 0..3 { pixels.push(255) }
+        pixels.push(if on { 255 } else { 0 })
+    } }
+    (try freemix.telestrator.ImageStamp.new(64, 64, pixels)).ok()
+}
+
+priv layer DrawEasel(run: u64): Easel, freemix.telestrator_web.InkDesk {
+    let state: std.sync.Mutex<EaselState> = new_easel(run)
+
+    fn board() -> str {
+        let marks: Vec<freemix.telestrator.InkMark> = []
+        state.with { mut s => marks = s.room.marks() }
+        std.json.encode(marks)
+    }
+    fn layer() -> Vec<u8> { state.with { s => s.layer.clone() } }
+    fn tick(setup: freemix.telestrator_web.InkSetup, now_ms: u64) {
+        state.with { mut s =>
+            s.room.arrange(setup)
+            if s.room.stamps() == 0 && ring_stamp() is .Some(ring) { let _ = s.room.stock("Ring", ring) }
+            match s.room.frame(false, false, now_ms) {
+                .Same => (),
+                .Blank => s.layer = [],
+                .Drawn { data, .. } => s.layer = data.clone(),
+            }
+        }
+    }
+
+    fn enabled() -> bool { true }
+    fn act(caller: freemix.ingress.CallerContext, ask: freemix.telestrator_web.InkAsk, now_ms: u64) -> freemix.telestrator_web.InkDone
+        fails { freemix.telestrator_web.InkFault } {
+        let words: Option<freemix.telestrator.TextStamp> = .None
+        if ask.op == "text" {
+            let (height, side) = state.with_try { mut s => s.room.lettering(caller, ask, now_ms)? }
+            words = freemix.telestrator_web.ink_words(ask.text, height, side)
+        }
+        state.with_try { mut s => s.room.act(caller, ask, words, now_ms)? }
+    }
+    fn view(caller: freemix.ingress.CallerContext, seat: u64, since: Option<u64>, now_ms: u64) -> freemix.telestrator_web.InkState
+        fails { freemix.telestrator_web.InkFault } { state.with_try { mut s => s.room.view(caller, seat, since, now_ms)? } }
+    fn picture(caller: freemix.ingress.CallerContext, image: u64, mark: u64) -> Option<(u64, u64, Vec<u8>)> {
+        state.with { s => s.room.picture(caller, image, mark) }
+    }
+    fn stream(ask: freemix.telestrator_web.InkStreamAsk, now_ms: u64) -> freemix.telestrator_web.InkStreamAnswer {
+        state.with { mut s => s.room.stream(ask, now_ms) }
+    }
+}
+
+/// What the driver and the monitors need from the one core.
+priv service Studio {
+    fn frame(number: u64, now_ms: u64) -> freemix.telestrator_web.InkSetup
+    /// A bus as a PNG with the drawing in it.
+    fn monitor(program: bool) -> Vec<u8>
+}
+
+priv fn show_now(core: freemix.control.ControlCore) -> (freemix.engine.ShowState, freemix.model.Project) {
+    let show = freemix.engine.authority_show_view(core.engine)
+    (freemix.engine.authority_show(core.engine), freemix.control.project_from_show(core.project_template, show))
+}
+
+priv layer ProbeShow(core: freemix.control.ControlCore): freemix.ingress.Authority, Studio
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, Easel } {
+    let state: std.sync.Mutex<freemix.control.ControlCore> = freemix.control.control_mutex_from(core)
+
+    fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest) -> freemix.ingress.HandshakeReply
+        fails { freemix.ingress.AuthorityError } { freemix.control.control_handshake(state, caller, req) }
+    fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult
+        fails { freemix.ingress.AuthorityError } { freemix.control.control_submit(state, caller, cmd)? }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { freemix.control.control_snapshot(state) }
+    fn events_page(after_revision: u64, max_batches: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        freemix.control.control_events_page(state, after_revision, max_batches)
+    }
+
+    fn frame(number: u64, now_ms: u64) -> freemix.telestrator_web.InkSetup {
+        state.with { mut core =>
+            let _ = core.tick_in_place(number, now_ms)
+            let show = freemix.engine.authority_show_view(core.engine)
+            let input = freemix.types.InputId { value: DRAW_INPUT }
+            freemix.telestrator_web.InkSetup { laser_ms: freemix.model.draw_board_of(show.draw_boards, input).laser_ms, buttons: freemix.control.draw_button_rows(show, input) }
+        }
+    }
+
+    fn monitor(program: bool) -> Vec<u8> {
+        let (show, project) = state.with { core => show_now(core) }
+        let layer = Easel.layer()
+        let format = project.settings.video
+        format.pixel = .Rgba8
+        if layer.is_empty() {
+            format.dims = freemix.types.VideoDimensions { width: 1, height: 1 }
+            layer = [0, 0, 0, 0]
+        }
+        let source = freemix.render.SourceFrame { input: DRAW_INPUT, frame: freemix.types.RawVideo { format, pts_ns: 0, duration_ns: 0, data: move layer } }
+        let cache = freemix.live_video.Cache.new()
+        freemix.live_video.canvas_monitor_png(mut cache, show, project, [source], if program { .Program } else { .Preview }) catch { _ => [] }
+    }
+}

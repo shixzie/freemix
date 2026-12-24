@@ -7,7 +7,7 @@ priv fn sp_show(sources: [str]) -> (ShowState, ScriptGrants) {
         show = ok(show, .SetScript { script: i + 1, name: "Script ${i + 1}", source: sources[i].clone() }).show
         show = ok(show, .RunScript { script: i + 1, frame: 10 }).show
     }
-    grants.capture(show, false)
+    grants.capture(show, false, freemix.script.CapabilitySet.full())
     (show, grants)
 }
 
@@ -38,7 +38,7 @@ test "script playout: a part reads its own effects, waits exact frames and keeps
     // Replacing the saved text changes neither the run nor what it may do.
     show = due.show.clone()
     show.scripts[0].source = "ftb 1\n"
-    grants.capture(show, false)
+    grants.capture(show, false, freemix.script.CapabilitySet.full())
     let second = sp_part(show, grants, 1, 16)
     assert second.actions == [freemix.script.ScriptAction.Preview(.Number(2u32))] && second.next == .Done
     // State that does not fit the captured program runs nothing.
@@ -74,7 +74,7 @@ test "script playout: stopped, unknown and ungranted runs do nothing, and runs s
     let denied = sp_part(show, ScriptGrants {}, 3, 11)
     assert denied.actions.is_empty() && denied.next is .Fault { .. }
     show = ok(show, .StopScript { runs: [2] }).show
-    grants.capture(show, false)
+    grants.capture(show, false, freemix.script.CapabilitySet.full())
     assert grants.index(2).is_none() && grants.rows.len() == 2
     assert check_script_idle(show, 1).is_err() && check_script_idle(show, 2).is_ok()
     assert admit_script_run(mut show, 1).is_err() && admit_script_run(mut show, 2).is_ok()
@@ -106,7 +106,7 @@ test "script playout: stopping one run among many leaves the others waiting, and
     assert out.events == [EngineEvent.ScriptStopped { run: 2 }, .ScriptStarted { script: 2, frame: show.current_frame }]
     let left = out.show
     assert left.script_runs == [show.script_runs[0].clone(), show.script_runs[2].clone()]
-    grants.capture(left, false)
+    grants.capture(left, false, freemix.script.CapabilitySet.full())
     assert grants.rows.len() == 2 && plan_script_part(left, grants, 2, 16, 0) == .Gone
     assert sp_issue(left, .RunScriptActions { run: 2, actions: late.actions, frame: 16 }) == "unknown_script_run"
     assert sp_issue(left, .StopScript { runs: [2] }) == "unknown_script_run"

@@ -13,6 +13,12 @@ namespace freemixd_main
 // thrown away here. When the guest stops sharing, the next request says so, and
 // nothing is captured again until the studio answered with a new number.
 //
+// Where the studio has WebRTC, that is tried first, under the same key and the
+// same numbers: a track is taken off the connection at once when the guest
+// stops sharing, and put back once the studio gave a new number. If no
+// connection comes about, or it fails, the requests above go on under numbers
+// so high that the studio knows the page took the link back.
+//
 // The studio's own sound and picture have a mark. When it changes, what still
 // waits to be played or shown here is dropped as well.
 priv const GUEST_MEDIA_SCRIPT: str = r##"
@@ -34,6 +40,8 @@ async function start(host){
   // The last mark of each return, and the worklet that plays the sound.
   const marks={sound:0,picture:0};
   let player=null;
+  // WebRTC, while it carries this.
+  let peer=null,senders={},wake=()=>{},numbers=null,first=1;
   const audio=new AudioContext();
   // Never shown: the camera as it is, and the small copy that is sent.
   const camera=document.createElement('video'),small=document.createElement('canvas'),big=document.createElement('canvas');
@@ -74,6 +82,7 @@ async function start(host){
 
   /// Follows the tracks and the studio's word.
   function apply(){
+    if(peer){steer();wake();return;}
     if(!sendsSound()||(heard&&heard!==tracks.audio)){
       withdraw('sound');
       if(source)stopSound();
@@ -111,10 +120,114 @@ async function start(host){
     seen=null;camera.srcObject=null;
     audio.close().catch(()=>{});
     if(screen)for(const x of screen.getTracks())x.stop();
+    if(peer)peer.close();
+    wake();
     button.remove();
     // The page's own `fetch` is over by now. This one names only this link.
     if(key)fetch(PATH+'close',{method:'POST',headers:{'Content-Type':'application/json',[KEY]:key},body:'{}',keepalive:true,cache:'no-store',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer'}).catch(()=>{});
     key='';
+  }
+
+  /// In place of `apply` over WebRTC.
+  function steer(){
+    for(const [kind,on,track] of [['audio',sendsSound(),tracks.audio],['video',sendsPicture(),tracks.video]]){
+      const want=on?track:null;
+      if(senders[kind].track!==want)senders[kind].replaceTrack(want).catch(()=>{});
+    }
+    host.view.hidden=!(flags&PICTURE);
+  }
+
+  const ask=(path,body)=>host.fetch(PATH+path,{method:'POST',headers:{'Content-Type':'application/json',[KEY]:key},body:JSON.stringify(body)});
+
+  /// Tries WebRTC. Nothing is sent before `steer` attaches a track.
+  async function direct(){
+    if(typeof RTCPeerConnection!=='function')return false;
+    // No servers: no third party learns of this, and the studio is reached directly or not at all.
+    const mine=new RTCPeerConnection({iceServers:[],bundlePolicy:'max-bundle'});
+    let up=false;
+    try{
+      const a=mine.addTransceiver('audio',{direction:'sendrecv'}),v=mine.addTransceiver('video',{direction:'sendrecv'});
+      const stream=new MediaStream();
+      mine.ontrack=e=>stream.addTrack(e.track);
+      await mine.setLocalDescription(await mine.createOffer());
+      first=2147483649;
+      const r=await ask('rtc',{offer:mine.localDescription.sdp});
+      if(!r.ok)throw new Error('refused');
+      await mine.setRemoteDescription({type:'answer',sdp:(await r.json()).answer});
+      up=await new Promise(done=>{
+        const timer=setTimeout(()=>done(false),6000);
+        const look=()=>{
+          const s=mine.connectionState;
+          if(s==='connected'||s==='failed'||s==='closed'||over){clearTimeout(timer);done(s==='connected'&&!over);}
+        };
+        mine.onconnectionstatechange=look;
+        host.signal.addEventListener('abort',look);
+        look();
+      });
+      if(up){
+        senders={audio:a.sender,video:v.sender};
+        peer=mine;
+        host.view.srcObject=stream;
+        host.view.play().catch(()=>{});
+      }
+    }catch(e){up=false;}
+    if(!up)mine.close();
+    return up;
+  }
+
+  async function measure(){
+    const out={};
+    for(const s of (await peer.getStats()).values()){
+      if(s.type==='candidate-pair'&&s.nominated&&s.currentRoundTripTime!==undefined)out.round_trip_ms=s.currentRoundTripTime*1000;
+      if(s.type==='remote-inbound-rtp'&&s.kind==='video'){
+        if(s.jitter!==undefined)out.jitter_ms=s.jitter*1000;
+        if(s.fractionLost!==undefined)out.loss_permille=s.fractionLost*1000;
+      }
+      if(s.type==='transport')sent=s.bytesSent;
+    }
+    const now=performance.now();
+    if(numbers&&now>numbers.at)out.send_kbps=(sent-numbers.sent)*8/(now-numbers.at);
+    numbers={at:now,sent,out};
+  }
+
+  /// Runs while WebRTC carries this. True when the other way should take over.
+  async function follow(){
+    let shaky=0,rounds=0;
+    while(!over){
+      const said={sound:cuts.sound,picture:cuts.picture};
+      let got=null,refusal='Network';
+      try{
+        const r=await ask('rtc/state',{cut_sound:said.sound>0,cut_picture:said.picture>0}),body=await r.json();
+        if(r.ok)got=body;else refusal=body.refusal||'Network';
+      }catch(e){}
+      if(over)return false;
+      const now=performance.now();
+      if(got){
+        good=now;
+        cuts.sound-=said.sound;cuts.picture-=said.picture;
+        terms.sound=got.sound_term;terms.picture=got.picture_term;
+        flags=got.flags;
+        steer();
+        tell();
+        if(peer.connectionState==='connected')shaky=now;
+        if(got.ended||now-(shaky||began)>4000)return true;
+        if(rounds++%8===0)await measure().catch(()=>{});
+      }else if((refusal!=='Network'&&refusal!=='RateLimited')||now-good>10000){
+        host.ended(refusal==='Network'?t('The connection failed. Try again.','Falló la conexión. Inténtalo de nuevo.'):t('The studio connection ended. You can connect again.','Terminó la conexión con el estudio. Puedes conectarte de nuevo.'));
+        return false;
+      }
+      await new Promise(done=>{wake=done;setTimeout(done,250);});
+    }
+    return false;
+  }
+
+  /// Hands over to the requests: from nothing, as at the start.
+  function leave(){
+    peer.onconnectionstatechange=null;
+    peer.close();
+    peer=null;numbers=null;sent=0;
+    host.view.srcObject=null;host.view.hidden=true;
+    terms.sound=terms.picture=0;flags=0;
   }
 
   /// One request. Gives the answer, or null when the next one should be tried.
@@ -173,7 +286,7 @@ async function start(host){
   }
 
   async function soundLoop(out){
-    for(let seq=1;!over;seq++){
+    for(let seq=first;!over;seq++){
       const from=performance.now();
       const back=await exchange('sound',seq,sendsSound()?pcm.splice(0):[]);
       if(back){
@@ -196,7 +309,7 @@ async function start(host){
   }
 
   async function pictureLoop(){
-    for(let seq=1;!over;seq++){
+    for(let seq=first;!over;seq++){
       const from=performance.now(),mine=turn;
       let photo=sendsPicture()?await snap():null;
       // Sharing may have stopped while the picture was made, and even begun
@@ -251,8 +364,13 @@ async function start(host){
     }
     good=performance.now();
     host.view.after(button);
-    soundLoop(out);
-    pictureLoop();
+    // Not waited for: until then the page can already take tracks away.
+    (async()=>{
+      if(await direct()&&await follow())leave();
+      if(over||peer)return;
+      soundLoop(out);
+      pictureLoop();
+    })();
   }catch(e){close();throw e;}
   return {
     update(next){
@@ -262,8 +380,9 @@ async function start(host){
       apply();
     },
     close,
-    /// Jitter and loss are not known here, and not guessed.
+    /// Over the requests, jitter and loss are not known, and not guessed.
     stats(){
+      if(numbers)return {...numbers.out};
       const now=performance.now(),ms=now-counted;
       if(ms>=1000){rate=sent*8/ms;sent=0;counted=now;}
       const out={};
@@ -278,7 +397,8 @@ globalThis.FreeMixGuestMedia=Object.freeze({start});
 })();
 "##
 
-/// Runs the script above on the page. The page's own WebRTC is not used.
+/// Runs the script above on the page. The page's own WebRTC, which signals
+/// through the lobby, is not used.
 priv layer GuestMediaHost: GuestMedia {
     fn open(_ticket: str) fails { freemix.protocol.GuestRefusal } { fail freemix.protocol.GuestRefusal.Unavailable }
     fn script() -> str { GUEST_MEDIA_SCRIPT.clone() }

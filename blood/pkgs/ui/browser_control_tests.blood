@@ -1,0 +1,90 @@
+namespace freemix.ui
+
+priv fn bdt_row(input: u64) -> freemix.protocol.BrowserPageRow {
+    freemix.protocol.BrowserPageRow { input: freemix.protocol.WireInputId { value: input }, generation: 0, page: 2, state: .Live, load_failed: false,
+        interactive: true, audio: true, muted: false, zoom: 100, width: 640, height: 360, back: false, forward: true, away: false }
+}
+
+priv fn bdt_data(role: freemix.protocol.Role) -> BrowserDeskData {
+    BrowserDeskData { online: true, epoch: 1, role: .Some(role), current: true, status: .Some(freemix.protocol.BrowserPagesMessage {
+        request_id: "q", server: freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" },
+        revision: 5, run: 77, pages: [bdt_row(2), bdt_row(4)] }) }
+}
+
+priv const BDT_ACTS: [BrowserDeskAct; 18] = [.Open, .Save, .Reload, .Back, .Forward, .Home, .Click, .Up, .Down, .Top, .Bottom, .Type, .Enter, .Tab, .Escape, .ZoomOut, .ZoomIn, .Mute]
+
+test "browser control: the desk binds every order to the page on screen and drops typed text once sent" {
+    let s = BrowserDeskState {}
+    let data = bdt_data(.Operator)
+    browser_desk_sync(mut s, data, 0)
+    assert s.input == 2 && browser_desk_press(mut s, data, .Click, 0).is_none() && s.note.en.contains("640")
+    s.x = "10"
+    s.y = "360"
+    assert browser_desk_press(mut s, data, .Click, 0).is_none()
+    s.y = "20"
+    let .Some(click) = browser_desk_press(mut s, data, .Click, 0) else { assert false; return }
+    assert click.work == .Order(freemix.protocol.BrowserControl { run: 77, input: freemix.protocol.WireInputId { value: 2 }, generation: 0, page: .Some(2), order: .Click { x: 10, y: 20, button: .Left } })
+    // One at a time, and an old answer settles nothing.
+    assert browser_desk_press(mut s, data, .Reload, 0).is_none() && !browser_desk_answer(mut s, click.token + 1, .Done)
+    assert browser_desk_answer(mut s, click.token, .Done) && !browser_desk_answer(mut s, click.token, .Done)
+    s.text = "hunter2"
+    let .Some(typed) = browser_desk_press(mut s, data, .Type, 0) else { assert false; return }
+    assert typed.work is .Order(o) && o.order == .Text { text: "hunter2" } && s.text.is_empty()
+    assert !std.text.show(s.note).contains("hunter2")
+    browser_desk_sync(mut s, data, BROWSER_DESK_WAIT_MS)
+    assert s.note.en.contains("may have been done") && browser_desk_off(s, data, .Reload).en.is_empty()
+    s.text = "for page 2"
+    browser_desk_choose(mut s, 4)
+    assert s.text.is_empty()
+    let .Some(zoom) = browser_desk_press(mut s, data, .ZoomIn, 0) else { assert false; return }
+    assert zoom.work is .Order(o) && o.order == .Zoom { percent: 110 } && o.input.value == 4 && o.page.is_none()
+}
+
+test "browser control: the desk says in two languages why each control is off, by role and page" {
+    let s = BrowserDeskState { address: "https://a.example/", text: "a", x: "1", y: "1" }
+    for role in [freemix.protocol.Role.Viewer, .Audio, .Graphics, .Replay, .Operator, .Admin] {
+        let data = bdt_data(role)
+        browser_desk_sync(mut s, data, 0)
+        s.text = "a"
+        for act in BDT_ACTS {
+            let why = browser_desk_off(s, data, act)
+            let allowed = if act == .Save { role.allows_edit() } else if act == .Back { false } else { role is .Operator | .Admin }
+            assert why.en.is_empty() == allowed && why.es.is_empty() == allowed
+        }
+    }
+    let data = bdt_data(.Admin)
+    let quiet = bdt_row(2)
+    quiet.interactive = false
+    quiet.audio = false
+    let ended = bdt_row(2)
+    ended.state = .Ended
+    if data.status is .Some(status) {
+        let one = status.clone()
+        one.pages = [quiet]
+        let still = BrowserDeskData { status: .Some(one.clone()), ..data.clone() }
+        assert !browser_desk_off(s, still, .Click).en.is_empty() && !browser_desk_off(s, still, .Mute).en.is_empty() && browser_desk_off(s, still, .Reload).en.is_empty()
+        one.pages = [ended]
+        let over = BrowserDeskData { status: .Some(one), ..data.clone() }
+        assert browser_desk_off(s, over, .Reload).en.contains("ended") && browser_desk_line(s, over).en == "Ended"
+    }
+    for bad in ["", "file:///etc/passwd", "javascript:alert(1)", "https://u:p@a.example/"] {
+        s.address = bad.clone()
+        assert !browser_desk_off(s, data, .Open).en.is_empty() && !browser_desk_off(s, data, .Save).en.is_empty()
+    }
+    let gone = BrowserDeskData { epoch: 2 }
+    for act in BDT_ACTS { assert !browser_desk_off(s, gone, act).es.is_empty() }
+}
+
+test "browser control: the desk saves an address only on a second press, at the revision on screen" {
+    let s = BrowserDeskState { address: "https://a.example/" }
+    let data = bdt_data(.Admin)
+    browser_desk_sync(mut s, data, 0)
+    assert browser_desk_press(mut s, data, .Save, 0).is_none() && s.note.en.contains("again")
+    s.address = "https://b.example/"
+    assert browser_desk_press(mut s, data, .Save, 10).is_none()
+    browser_desk_sync(mut s, data, 10_000)
+    assert browser_desk_press(mut s, data, .Save, 10_000).is_none()
+    let .Some(save) = browser_desk_press(mut s, data, .Save, 10_001) else { assert false; return }
+    assert save.work == .Save { input: 2, url: "https://b.example/", revision: 5 } && browser_desk_saving(s)
+    assert browser_desk_answer(mut s, save.token, .Refused { issue: "input_in_use" }) && s.note.en.contains("on air") && !browser_desk_saving(s)
+}

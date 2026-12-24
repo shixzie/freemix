@@ -1,0 +1,43 @@
+namespace freemix.network
+
+test "srt live: statistics count media and unrepaired packets once, over reconnects and a cut log" {
+    let s = SrtReceiveStats {}
+    let log = "total_size=N/A\n[in#0/concat @ 0x1] [warning] corrupt input packet in stream 0\n[mpegts @ 0x2] [warning] Packet corrupt (stream = 0, dts = 1).\ntotal_size=1000\nprogress=continue\ntotal_si"
+    let bytes = std.bytes.of_str(log)
+    s.read(bytes.view_of(), 0)
+    assert s.media_bytes == 1000 && s.damaged == 1 && !s.unread(bytes.len())
+    // The same tail again adds nothing, and a line may arrive in two pieces.
+    s.read(bytes.view_of(), 0)
+    assert s.media_bytes == 1000 && s.damaged == 1
+    let more = std.bytes.of_str("${log}ze=2500\n")
+    s.read(more.view_of(), 0)
+    assert s.media_bytes == 2500
+    // What the tail lost is not guessed at.
+    let late = std.bytes.of_str("rubbish\ntotal_size=4000\n")
+    s.read(late.view_of(), 9_000)
+    assert s.media_bytes == 4000 && s.damaged == 1
+    // A new child counts from zero and the totals go on.
+    s.restart()
+    let next = std.bytes.of_str("total_size=500\n[in#0/concat @ 0x1] [warning] corrupt input packet in stream 1\n")
+    s.read(next.view_of(), 0)
+    assert s.media_bytes == 4500 && s.damaged == 2
+}
+
+test "srt live: the received bit rate is an average of at least a second" {
+    let s = SrtReceiveStats {}
+    s.sample(5_000)
+    let log = std.bytes.of_str("total_size=250000\n")
+    s.read(log.view_of(), 0)
+    s.sample(5_900)
+    assert s.bitrate_kbps == 0
+    s.sample(6_000)
+    assert s.bitrate_kbps == 2_000
+    s.sample(7_000)
+    assert s.bitrate_kbps == 0
+}
+
+test "srt live: warnings do not decide why a connection ended" {
+    let log = "[h264 @ 0x1] [warning] data unreachable\ntotal_size=5\n[in#0 @ 0x2] [error] Connection setup failure: connection rejected\n"
+    assert srt_live_classify(srt_error_text(log)) == .Rejected
+    assert srt_live_classify(srt_error_text("[h264 @ 0x1] [warning] data unreachable\n")) == .Ended
+}

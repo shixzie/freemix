@@ -1,0 +1,204 @@
+namespace freemix.daemon_arguments
+
+// What a restarted Studio and a running daemon say to each other on the
+// daemon's private Unix socket, and where that socket is. Both ends check the
+// other's user with the kernel first. Keys are made for each attach and exist
+// only in memory: neither the socket's name nor any file holds one.
+
+pub const REJOIN_VERSION: u64 = 1
+/// The longest line of either side, with its line end.
+pub const REJOIN_LINE_MAX: u64 = 4_096
+/// How long a controller may take between `attach` and `hold`.
+pub const REJOIN_RESERVE_MS: u64 = 15_000
+/// Longest `--orphan-stop-after` value: one week.
+pub const MAX_ORPHAN_STOP_SECONDS: u64 = 604_800
+/// Longest socket path that every supported system accepts.
+pub const REJOIN_PATH_MAX: u64 = 103
+
+/// Not `Show`: `proof` is a credential.
+@derive(Eq, std.Json)
+pub struct RejoinRequest {
+    pub version: u64 = 0
+    /// `status`, `attach`, `hold` or `stop`.
+    pub ask: str = ""
+    /// `hold`: the current administrator key.
+    pub proof: str = ""
+}
+
+/// Not `Show`: it may hold keys.
+@derive(Eq, std.Json)
+pub struct RejoinReply {
+    pub version: u64 = REJOIN_VERSION
+    pub ok: bool = false
+    /// Why not: `busy`, `denied`, `invalid`, `version` or `ending`.
+    pub why: str = ""
+    pub instance: str = ""
+    pub project: str = ""
+    pub revision: u64 = 0
+    pub http_port: u16 = 0
+    pub control_port: u16 = 0
+    /// A controller holds this daemon now.
+    pub held: bool = false
+    /// Only in the answer to `attach`.
+    pub operator: str = ""
+    pub viewer: str = ""
+    pub admin: str = ""
+}
+
+pub fn rejoin_request_line(request: RejoinRequest) -> str { "${std.json.encode(request)}\n" }
+pub fn rejoin_reply_line(reply: RejoinReply) -> str { "${std.json.encode(reply)}\n" }
+
+/// The caller compares `version`: `status` and `stop` work with any.
+pub fn rejoin_request(line: str) -> Option<RejoinRequest> {
+    if line.len() >= REJOIN_LINE_MAX { return .None }
+    let .Ok(request) = (try std.json.decode<RejoinRequest>(line)) else { return .None }
+    .Some(request.clone())
+}
+
+pub fn rejoin_reply(line: str) -> Option<RejoinReply> {
+    if line.len() >= REJOIN_LINE_MAX { return .None }
+    let .Ok(reply) = (try std.json.decode<RejoinReply>(line)) else { return .None }
+    .Some(reply.clone())
+}
+
+/// The private directory of this user's sockets. It is under the home
+/// directory, where no other user can create the name first, and does not
+/// depend on TMPDIR or XDG variables, which two launches may see differently.
+pub fn rejoin_dir(home: str) -> Option<str> {
+    if !home.starts_with("/") || home.len() < 2 { return .None }
+    .Some(if home.ends_with("/") { "${home}.freemix-run" } else { "${home}/.freemix-run" })
+}
+
+priv fn rejoin_hex(value: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let shift = 60u64
+    let begun = false
+    loop {
+        let nibble = (value >> shift) & 15
+        if nibble != 0 || begun || shift == 0 {
+            out.push(digits[nibble..nibble + 1])
+            begun = true
+        }
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out
+}
+
+/// The name for a bundle, from the identity of its writer lock file. All
+/// paths and links to one bundle therefore give one name.
+pub fn rejoin_name(id: std.sys.FileId) -> str { "${rejoin_hex(id.dev)}-${rejoin_hex(id.high)}-${rejoin_hex(id.low)}" }
+
+/// `--rejoin` and `--orphan-stop-after`.
+@derive(Copy, Eq, Show)
+pub struct RejoinSettings {
+    pub enabled: bool = false
+    /// Stop cleanly after so long without a controller. 0 keeps running.
+    pub stop_after_seconds: u64 = 0
+}
+
+pub const REJOIN_HELP: str = "  --rejoin                       let a restarted Studio of the same user take control through a\n                                private socket in ~/.freemix-run. Each time gets new operator,\n                                viewer and administrator keys and the old ones end (requires\n                                --control-listen and an Admin token; excludes --osc-listen)\n  --orphan-stop-after SECONDS    with --rejoin: finish files, save and stop after so long without\n                                a controller, 1 to 604800 (default: keep the show running)\n"
+
+/// Takes both options out of `args`.
+pub fn take_rejoin_options(args: Vec<str>) -> (Vec<str>, RejoinSettings) fails { ArgError } {
+    let rest: Vec<str> = []
+    let found = RejoinSettings {}
+    let at = 0u64
+    while at < args.len() {
+        let raw = args[at].clone()
+        at += 1
+        if raw == "--rejoin" {
+            if found.enabled { fail ArgError { message: "duplicate option `--rejoin`" } }
+            found.enabled = true
+            continue
+        }
+        let joined = raw.starts_with("--orphan-stop-after=")
+        if raw != "--orphan-stop-after" && !joined {
+            rest.push(raw)
+            continue
+        }
+        if found.stop_after_seconds != 0 { fail ArgError { message: "duplicate option `--orphan-stop-after`" } }
+        let value = ""
+        if joined { value = raw["--orphan-stop-after=".len()..].clone() }
+        else if at < args.len() {
+            value = args[at].clone()
+            at += 1
+        }
+        let seconds = std.num.parse_u64(value) ?? 0
+        if seconds == 0 || seconds > MAX_ORPHAN_STOP_SECONDS {
+            fail ArgError { message: "--orphan-stop-after requires 1 to ${MAX_ORPHAN_STOP_SECONDS} seconds" }
+        }
+        found.stop_after_seconds = seconds
+    }
+    if found.stop_after_seconds != 0 && !found.enabled { fail ArgError { message: "--orphan-stop-after requires --rejoin" } }
+    (rest, found)
+}
+
+// ---- Files -----------------------------------------------------------------
+
+/// Where one bundle's socket and log are.
+@derive(Eq, Show)
+pub struct RejoinPaths { pub dir: str, pub socket: str, pub log: str }
+
+/// None if the bundle has no writer lock file, so no daemon ever served it.
+/// The caller must not follow a link here, so neither does this.
+pub fn rejoin_paths(home: str, bundle: str) -> Option<RejoinPaths> needs { std.sys.Fs } {
+    let .Some(dir) = rejoin_dir(home) else { return .None }
+    let .Ok(st) = (try std.sys.Fs.lstat("${bundle}/.writer.lock")) else { return .None }
+    if st.kind != .File { return .None }
+    let .Some(id) = st.file_id() else { return .None }
+    let name = rejoin_name(id)
+    .Some(RejoinPaths { socket: "${dir}/${name}", log: "${dir}/${name}.log", dir })
+}
+
+/// Whether `dir` is a real directory that only its owner can use.
+pub fn rejoin_dir_is_private(dir: str) -> bool needs { std.sys.Fs } {
+    let .Ok(st) = (try std.sys.Fs.lstat(dir)) else { return false }
+    st.kind == .Dir && (st.mode & 0o077) == 0
+}
+
+/// Creates the directory 0700 if it is missing. An unsafe one is refused and
+/// never repaired: whoever made it may still be there.
+pub fn rejoin_make_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.create_dir_mode(dir, 0o700)
+    rejoin_dir_is_private(dir)
+}
+
+priv const REJOIN_LOG_MAX: u64 = 65_536
+
+priv fn rejoin_log_text(path: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, REJOIN_LOG_MAX * 2)?
+        Option.Some(std.text.from_utf8_slice(bytes.view_of())?.clone())
+    } catch { _ => Option.None }
+    text ?? ""
+}
+
+/// Adds `<utc ms> <instance> <event>` to the log of a bundle. The file is
+/// replaced in one rename and flushed, so a link in its place is replaced and
+/// not followed, and a crash leaves the old or the new one. Oldest lines go
+/// first. It holds no credential. False if it could not be written.
+pub fn rejoin_note(path: str, utc_ms: i64, instance: str, event: str) -> bool needs { std.sys.Fs } {
+    let text = rejoin_log_text(path)
+    while text.len() > REJOIN_LOG_MAX {
+        let end = std.text.find(text, "\n") ?? (text.len() - 1)
+        text = text[end + 1..].clone()
+    }
+    text.push("${utc_ms} ${instance} ${event}\n")
+    let .Ok(staged) = (try std.sys.AtomicFile.create(path, 0o600)) else { return false }
+    if (try std.sys.AtomicFile.write_all(staged, std.bytes.of_str(text))).is_err() {
+        std.sys.AtomicFile.abort(move staged)
+        return false
+    }
+    (try std.sys.AtomicFile.commit_durable(move staged, .Stable)).is_ok()
+}
+
+/// The instance and event of the last complete line.
+pub fn rejoin_last(path: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let lines = std.text.split(rejoin_log_text(path), "\n")
+    if lines.len() < 2 { return .None }
+    let words = std.text.split(lines[lines.len() - 2], " ")
+    if words.len() < 3 { return .None }
+    .Some((words[1].clone(), std.text.join(words[2..].to_vec(), " ")))
+}

@@ -1,0 +1,47 @@
+namespace freemix.model
+
+priv fn mck_scene(property: str, keys: Vec<AnimationKeyframe>) -> Scene {
+    Scene { layers: [Layer {}], animation: SceneAnimation { tracks: [LayerAnimationTrack { property: property.clone(), keyframes: keys.clone() }] } }
+}
+
+priv fn mck_key(frame: u64, color: str, easing: Option<SavedTitleEasing> = Option.None) -> AnimationKeyframe {
+    AnimationKeyframe { frame, color: animation_color(color), easing }
+}
+
+test "color keys: a project writes #RRGGBBAA, reads it back exactly and leaves old keys as they were" {
+    let scene = mck_scene("key_color", [mck_key(0, "#00FF00FF"), mck_key(30, "#0A1B2CFF", .Some(.Hold))])
+    scene.check_animation()?
+    let text = std.json.encode(scene.animation)
+    assert text.contains("{\"frame\":0,\"value\":0,\"color\":\"#00FF00FF\"},{\"frame\":30,\"value\":0,\"color\":\"#0A1B2CFF\",\"easing\":\"Hold\"}")
+    let back = std.json.decode<SceneAnimation>(text)?
+    assert back == scene.animation && std.json.encode(back) == text
+    let old = "{\"tracks\":[{\"layer\":{\"value\":1},\"property\":\"x\",\"keyframes\":[{\"frame\":0,\"value\":-5},{\"frame\":30,\"value\":7}]}]}"
+    assert std.json.encode(std.json.decode<SceneAnimation>(old)?) == old
+    let key = "{\"time_ms\":5,\"value\":6,\"easing\":\"BackOut\"}"
+    assert std.json.encode(std.json.decode<SavedTitleKeyframe>(key)?) == key
+    let tinted = "{\"time_ms\":5,\"value\":0,\"easing\":\"Hold\",\"color\":\"#01020304\"}"
+    assert std.json.encode(std.json.decode<SavedTitleKeyframe>(tinted)?) == tinted
+}
+
+test "color keys: malformed colors do not load and mismatched keys do not check" {
+    for bad in ["\"#00FF00\"", "\"#00ff00FF\"", "\"00FF00FF0\"", "\"#00FF00GG\"", "\"\"", "65280"] {
+        assert (try std.json.decode<AnimationKeyframe>("{\"frame\":0,\"value\":0,\"color\":${bad}}")).is_err()
+    }
+    let cases: Vec<Scene> = [
+        mck_scene("key_color", [AnimationKeyframe { frame: 0, value: 5 }]),
+        mck_scene("key_color", [AnimationKeyframe { value: 5, ..mck_key(0, "#00FF00FF") }]),
+        mck_scene("key_color", [mck_key(0, "#00FF0080")]),
+        mck_scene("key_color", [mck_key(9, "#00FF00FF"), mck_key(9, "#00FF00FF")]),
+        mck_scene("x", [mck_key(0, "#00FF00FF")]),
+        mck_scene("x", [AnimationKeyframe { frame: 0, value: 5, easing: .Some(.Hold) }]),
+    ]
+    for scene in cases { assert (try scene.check_animation()).is_err() }
+    let key = SavedTitleKeyframe { time_ms: 0, value: 0, easing: .Hold, color: animation_color("#01020304") }
+    let numeric = SavedTitleKeyframe { time_ms: 0, value: 0, easing: .Hold }
+    for case in [(SavedTitleProperty.FillColor, key, true), (SavedTitleProperty.BackgroundColor, key, true), (SavedTitleProperty.Scale, key, false),
+        (SavedTitleProperty.StrokeColor, numeric, false), (SavedTitleProperty.Scale, numeric, false)] {
+        let own = SavedTitleAnimation { in_duration_ms: 0, out_duration_ms: 0, stagger_ms: 0,
+            tracks: [SavedTitleTrack { element: SavedTitleElement { value: 1 }, property: case.0, keyframes: [case.1] }] }
+        assert (try own.validate()).is_ok() == case.2
+    }
+}

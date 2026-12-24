@@ -21,7 +21,7 @@ pub enum ZoneError {
 }
 
 /// The local date on which a daylight-saving transition happens.
-@derive(Copy, Eq, Hash, Show)
+@derive(Copy, Eq, Hash, Show, std.Json)
 pub enum TransitionDate {
     /// `Mm.w.d`: weekday `d` (0 = Sunday) of week `w` (1..=5, 5 = last) of month `m`.
     MonthWeekDay { month: u8, week: u8, weekday: u8 }
@@ -72,7 +72,7 @@ priv fn rem_euclid(a: i64, b: i64) -> i64 {
 }
 
 /// The daylight-saving half of a `TimeZone`.
-@derive(Eq, Hash, Show)
+@derive(Eq, Hash, Show, std.Json)
 pub struct DaylightRule {
     pub abbreviation: str
     pub utc_offset_seconds: i32
@@ -83,7 +83,7 @@ pub struct DaylightRule {
 }
 
 /// A fixed offset or a standard offset plus one annual daylight rule.
-@derive(Eq, Hash, Show)
+@derive(Eq, Hash, Show, std.Json)
 pub struct TimeZone {
     priv abbreviation: str
     priv utc_offset_seconds: i32
@@ -91,7 +91,7 @@ pub struct TimeZone {
 }
 
 /// The offset in effect at one instant.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct ZoneResolution {
     pub utc_offset_seconds: i32
     pub abbreviation: str
@@ -177,7 +177,18 @@ pub fn TimeZone.utc_offset_seconds(z: TimeZone) -> i32 { z.utc_offset_seconds }
 pub fn TimeZone.daylight(z: TimeZone) -> Option<DaylightRule> { z.daylight.clone() }
 
 /// Returns the offset and abbreviation in effect at `instant`.
-pub fn TimeZone.resolve(z: TimeZone, instant: UtcInstant) -> ZoneResolution {
+pub fn TimeZone.resolve(z: TimeZone, instant: UtcInstant) -> ZoneResolution { z.resolve_seconds(instant.unix_seconds()) }
+
+/// When daylight time starts and ends by the rule of `year`, in Unix seconds.
+pub fn TimeZone.changes_in(z: TimeZone, year: i32) -> Option<(i64, i64)> {
+    let .Some(rule) = z.daylight else { return Option.None }
+    let start = rule.start.days_in_year(year) * SECONDS_PER_DAY + rule.start_time_seconds.to_i64() - z.utc_offset_seconds.to_i64()
+    let end = rule.end.days_in_year(year) * SECONDS_PER_DAY + rule.end_time_seconds.to_i64() - rule.utc_offset_seconds.to_i64()
+    Option.Some((start, end))
+}
+
+/// `resolve` for Unix seconds. Beyond the calendar's years it holds the edge's offset.
+pub fn TimeZone.resolve_seconds(z: TimeZone, unix_seconds: i64) -> ZoneResolution {
     let standard = ZoneResolution {
         utc_offset_seconds: z.utc_offset_seconds,
         abbreviation: z.abbreviation.clone(),
@@ -187,7 +198,7 @@ pub fn TimeZone.resolve(z: TimeZone, instant: UtcInstant) -> ZoneResolution {
     let .Some(rule) = rule_opt else {
         return standard
     }
-    let seconds = instant.unix_seconds()
+    let seconds = std.num.max(MIN_UNIX_SECONDS, std.num.min(unix_seconds, MAX_UNIX_SECONDS))
     let local_standard = seconds + z.utc_offset_seconds.to_i64()
     let (year, _, _) = civil_from_days(std.i64.div_floor(local_standard, SECONDS_PER_DAY))
     let is_dst = false

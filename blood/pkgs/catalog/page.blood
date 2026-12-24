@@ -1,0 +1,148 @@
+namespace freemix.catalog
+
+// Texts inside a finished web page. A page writes each of its own texts with
+// `catalog_mark`, which keeps both built-in languages, and the last step puts
+// in the language of the reader. So a page needs no service while it is
+// written, and a name from the show is never taken for a text of the page.
+
+priv const MARK_OPEN: str = "\u{1}"
+priv const MARK_CLOSE: str = "\u{2}"
+priv const MARK_NEXT: str = "\u{3}"
+
+pub fn catalog_mark(en: str, es: str) -> str { "${MARK_OPEN}${en}${MARK_NEXT}${es}${MARK_CLOSE}" }
+
+pub fn catalog_marked(text: str) -> bool { text.contains(MARK_OPEN) }
+
+/// Codes and the names of the built-in languages, which no file translates.
+pub fn catalog_fixed(en: str) -> bool { en == "en" || en == "es" || en == "ltr" || en == "Español" || en == "English" }
+
+/// Where the words of an HTML text are: outside its tags, without the blanks
+/// around them. A text without tags is one place.
+pub fn catalog_html_words(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let open = std.text.find_from(text, "<", from) ?? text.len()
+        let a = from
+        let b = open
+        while a < b && (text.byte(a) == ' ' || text.byte(a) == '\n') { a += 1 }
+        while b > a && (text.byte(b - 1) == ' ' || text.byte(b - 1) == '\n') { b -= 1 }
+        if a < b { out.push((a, b)) }
+        if open == text.len() { break }
+        from = (std.text.find_from(text, ">", open) ?? (text.len() - 1)) + 1
+    }
+    out
+}
+
+pub fn catalog_html_plain(text: str) -> str {
+    if !text.contains("&") { return text.clone() }
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&#39;", "'").replace("&quot;", "\"").replace("&amp;", "&")
+}
+
+pub fn catalog_html_escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "&#39;").replace("\"", "&quot;")
+}
+
+priv struct MarkFrame { en: str = "", es: str = "", second: bool = false }
+
+priv fn mark_push(mut stack: Vec<MarkFrame>, text: str) {
+    let i = stack.len() - 1
+    if stack[i].second { stack[i].es.push(text) } else { stack[i].en.push(text) }
+}
+
+/// The next mark at or after `from`, or the end.
+priv fn mark_next(text: str, from: u64) -> u64 {
+    for i in from..text.len() { if text.byte(i) >= 1 && text.byte(i) <= 3 { return i } }
+    text.len()
+}
+
+/// The page in one of the built-in languages.
+pub fn catalog_unmark(text: str, spanish: bool) -> str {
+    if !catalog_marked(text) { return text.clone() }
+    let stack: Vec<MarkFrame> = [MarkFrame {}]
+    let from: u64 = 0
+    while from < text.len() {
+        let at = mark_next(text, from)
+        mark_push(mut stack, text[from..at])
+        from = at + 1
+        if at == text.len() { break }
+        match text.byte(at) {
+            1 => stack.push(MarkFrame {}),
+            3 => { if stack.len() > 1 { stack[stack.len() - 1].second = true } },
+            _ => {
+                if stack.len() < 2 { continue }
+                let .Ok(top) = (try stack.pop()) else { continue }
+                mark_push(mut stack, if spanish { top.es } else { top.en })
+            },
+        }
+    }
+    while stack.len() > 1 {
+        let .Ok(top) = (try stack.pop()) else { break }
+        mark_push(mut stack, top.en)
+    }
+    stack[0].en.clone()
+}
+
+/// One text of a page. Only words change, never a tag: a translation that has
+/// one is shown as plain characters.
+priv fn mark_text(tag: str, surface: str, en: str, es: str) -> str needs { Catalogs } {
+    let rtl = catalog_rtl(tag)
+    if en == "ltr" { return if rtl { "rtl" } else { "ltr" } }
+    if en == "en" && es == "es" { return tag.clone() }
+    let spanish = catalog_language(tag) == "es"
+    if catalog_fixed(en) { return if spanish { es.clone() } else { en.clone() } }
+    // Numbers come as a pair of their own.
+    let locale = display_locale(tag)
+    if en != "" && en.byte(0) <= '9' && locale.restyle(en) != en { return locale.restyle(en) }
+    let words = catalog_html_words(en)
+    let other = catalog_html_words(es)
+    let out = ""
+    let from: u64 = 0
+    // The tags of the language whose text stands in when nothing is loaded.
+    if words.len() != other.len() {
+        for w in words {
+            out.push(en[from..w.0])
+            out.push(catalog_html_escape(Catalogs.text(tag, surface, catalog_html_plain(en[w.0..w.1].clone()), "")))
+            from = w.1
+        }
+        out.push(en[from..en.len()])
+        return if spanish { es.clone() } else { out }
+    }
+    let frame = if spanish { es.clone() } else { en.clone() }
+    let spots = if spanish { other.clone() } else { words.clone() }
+    for i in 0..spots.len() {
+        out.push(frame[from..spots[i].0])
+        out.push(catalog_html_escape(Catalogs.text(tag, surface, catalog_html_plain(en[words[i].0..words[i].1].clone()), catalog_html_plain(es[other[i].0..other[i].1].clone()))))
+        from = spots[i].1
+    }
+    out.push(frame[from..frame.len()])
+    out
+}
+
+/// The page in the language `tag`, from the texts of `surface`.
+pub fn catalog_page(text: str, tag: str, surface: str) -> str needs { Catalogs } {
+    if !catalog_marked(text) { return text.clone() }
+    let stack: Vec<MarkFrame> = [MarkFrame {}]
+    let from: u64 = 0
+    while from < text.len() {
+        let at = mark_next(text, from)
+        mark_push(mut stack, text[from..at])
+        from = at + 1
+        if at == text.len() { break }
+        match text.byte(at) {
+            1 => stack.push(MarkFrame {}),
+            3 => { if stack.len() > 1 { stack[stack.len() - 1].second = true } },
+            _ => {
+                if stack.len() < 2 { continue }
+                let .Ok(top) = (try stack.pop()) else { continue }
+                let done = mark_text(tag, surface, top.en, top.es)
+                mark_push(mut stack, done)
+            },
+        }
+    }
+    while stack.len() > 1 {
+        let .Ok(top) = (try stack.pop()) else { break }
+        mark_push(mut stack, top.en)
+    }
+    stack[0].en.clone()
+}

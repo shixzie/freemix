@@ -22,6 +22,8 @@ priv layer SuCables: SuMidi, SurfaceMidi {
     fn take() -> Vec<Vec<u8>> { state.with { mut s => std.mem.replace<Vec<Vec<u8>>>(mut s.sent, []) } }
     fn closed() -> u64 { state.with { s => s.closed } }
     fn open(ports: [(u64, str)]) -> bool { ports.len() == 1 && ports[0].0 == 0 && ports[0].1 == "Desk" }
+    fn watch() -> bool { true }
+    fn names() -> Vec<str> { ["Desk"] }
     fn connection(slot: u64) -> Option<u64> { state.with { s => if slot == 0 { s.generation } else { .None } } }
     fn read(slot: u64, generation: u64, max: u64) -> Vec<u8> {
         state.with { mut s =>
@@ -46,14 +48,51 @@ priv service SuStage {
     fn tick(frame: u64)
     fn output(kind: str, state: str)
     fn view() -> freemix.automation.SurfaceView
+    /// The mixer's Program sound for this frame, with `samples` on input 1 and nothing else.
+    fn hear(samples: [f32]) -> Vec<f32>
+    fn block_frames() -> u64
 }
+
+priv struct SuSound { mixer: Option<freemix.live_audio.LiveAudio> = .None }
+
+priv fn su_mixer(core: freemix.control.ControlCore) -> Option<freemix.live_audio.LiveAudio> {
+    let made: Option<freemix.live_audio.LiveAudio> = try freemix.live_audio.LiveAudio.new(freemix.model.Project {}, freemix.engine.authority_show_view(core.engine))
+    move made
+}
+
+priv fn su_hear(mut s: SuSound, show: freemix.engine.ShowState, samples: [f32]) -> Vec<f32> {
+    let .Some(mixer) = s.mixer.take() else { return [] }
+    let blocks: Vec<freemix.live_audio.SourceBlock> = []
+    for input in show.inputs {
+        let pcm = if input.id.value == 1 { samples.to_vec() } else { Vec.filled(samples.len, 0.0f32) }
+        blocks.push(freemix.live_audio.SourceBlock { input: input.id, samples: pcm })
+    }
+    let good = (try mixer.render(show, blocks.view_of())).is_ok()
+    let out: Vec<f32> = if good { mixer.master().to_vec() } else { [] }
+    s.mixer = .Some(move mixer)
+    out
+}
+
+priv fn su_sound() -> std.sync.Mutex<SuSound> { std.sync.Mutex.new(SuSound {}) }
 
 priv fn su_media() -> std.sync.Mutex<MediaState> { std.sync.Mutex.new(new_media()) }
 
-priv layer SuAuthority(core: freemix.control.ControlCore): freemix.ingress.Authority, SurfaceShow, SuStage
+priv layer SuAuthority(core: freemix.control.ControlCore): freemix.ingress.Authority, SurfaceShow, SurfaceReplay, SuStage
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     let state: std.sync.Mutex<freemix.control.ControlCore> = freemix.control.control_mutex_from(core)
     let media: std.sync.Mutex<MediaState> = su_media()
+    let sound: std.sync.Mutex<SuSound> = su_sound()
+    fn block_frames() -> u64 {
+        if sound.with({ s => s.mixer.is_none() }) {
+            let made = state.with { core => su_mixer(core) }
+            sound.with { mut s => s.mixer = move made }
+        }
+        sound.with { s => match s.mixer { .Some(mixer) => mixer.next_frames(), .None => 0 } }
+    }
+    fn hear(samples: [f32]) -> Vec<f32> {
+        let show = state.with { core => freemix.engine.authority_show_view(core.engine).to_owned() }
+        sound.with { mut s => su_hear(mut s, show, samples) }
+    }
     fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest)
         -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } { freemix.control.control_handshake(state, caller, req) }
     fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
@@ -65,6 +104,13 @@ priv layer SuAuthority(core: freemix.control.ControlCore): freemix.ingress.Autho
     fn read_surface(targets: [freemix.automation.SurfaceFader]) -> freemix.automation.SurfaceView {
         state.with { core => surface_view(core, media, targets) }
     }
+    fn input_names(inputs: [freemix.types.InputId]) -> Vec<Option<str>> { state.with { core => surface_names(core, inputs) } }
+    // A daemon without a replay worker.
+    fn read_replay(events: bool) -> Option<freemix.automation.SurfaceReplayView> { .None }
+    fn press_replay(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64) -> bool { false }
+    fn move_deck(caller: freemix.ingress.CallerContext, input: u64, motion: freemix.live_replay.ReplayMotion)
+        -> freemix.live_replay.ReplayMotionStart { .Refused }
+    fn motion_result(ticket: u64) -> freemix.live_replay.ReplayMotionResult { .Refused }
     fn tick(frame: u64) { state.with { mut core => { let _ = freemix.control.tick_control(mut core, frame, frame * 33) } } }
     fn output(kind: str, state: str) {
         media.with { mut live =>
@@ -153,7 +199,7 @@ test "control surface: a ride becomes one mixer revision a frame and the motor f
     let core = su_core()
     provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         provide { OscNet, SuAuthority(core) } {
-            provide { ControlSurface.Live(config) } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
                 assert ControlSurface.open()? == 2
                 su_turn(1)
                 assert SuMidi.take().len() == 3 && ControlSurface.report().connected == 2
@@ -187,7 +233,7 @@ test "control surface: presses use the ordinary guards for role, revision and sh
     let core = su_core()
     provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         provide { OscNet, SuAuthority(core) } {
-            provide { ControlSurface.Live(config) } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
                 let _ = ControlSurface.open()?
                 su_turn(1)
                 let _ = SuMidi.take()
@@ -221,7 +267,7 @@ test "control surface: lamps show outputs that run, only at the granted port" {
     let core = su_core()
     provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         provide { OscNet, SuPostBox, SuAuthority(core) } { provide { SuNet } {
-            provide { ControlSurface.Live(config) } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
                 let _ = ControlSurface.open()?
                 assert OscWire.view().0 == .Some(std.sys.SocketAddr.localhost(0)) && OscWire.view().1
                 su_turn(1)
@@ -251,7 +297,7 @@ test "control surface: an unplugged or full device loses nothing it should show"
     let core = su_core()
     provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         provide { OscNet, SuAuthority(core) } {
-            provide { ControlSurface.Live(config) } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
                 let _ = ControlSurface.open()?
                 SuMidi.jam(true)
                 su_turn(1)
@@ -275,10 +321,10 @@ test "control surface: an unplugged or full device loses nothing it should show"
             }
             let off = SurfaceConfig { layout: .None, run: 0 }
             let unnumbered = SurfaceConfig { layout: config.layout.clone(), run: 0 }
-            provide { ControlSurface.Live(off) } { assert ControlSurface.open()? == 0 }
-            provide { ControlSurface.Live(unnumbered) } { assert (try ControlSurface.open()) == .Err(.Run) }
+            provide { SurfaceBook.Off, ControlSurface.Live(off) } { assert ControlSurface.open()? == 0 }
+            provide { SurfaceBook.Off, ControlSurface.Live(unnumbered) } { assert (try ControlSurface.open()) == .Err(.Run) }
             provide { SurfaceMidi.Off } {
-                provide { ControlSurface.Live(config) } { assert (try ControlSurface.open()) == .Err(.Midi) }
+                provide { SurfaceBook.Off, ControlSurface.Live(config) } { assert (try ControlSurface.open()) == .Err(.Midi) }
             }
         }
     }
@@ -289,7 +335,7 @@ test "control surface: the option names one protected file outside the project" 
     for bad in [["--control-surface"].to_vec(), ["--control-surface="].to_vec(), ["--control-surface=/a", "--control-surface=/b"].to_vec()] {
         assert (try take_surface_option(bad.clone())).is_err()
     }
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Net.Live, SurfaceBook.Off } {
         std.sys.Fs.make_dir_all("/etc/fm")?
         std.sys.Fs.make_dir_all("/shows/a.freemix")?
         std.sys.Fs.write_atomic("/shows/a.freemix/project.json", b"{}")?
@@ -312,7 +358,7 @@ test "surface midi: a ride through the driver moves the mixer and its motor" {
     let core = su_core()
     provide { SuWire, MidiSystem.Sim, std.sys.Clock.Test, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         provide { OscNet, SuAuthority(core), SurfaceMidi.Live } {
-            provide { ControlSurface.Live(config) } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
                 assert ControlSurface.open()? == 2
                 su_turn(1)
                 assert ControlSurface.report().connected == 1 && MidiSim.sent().is_empty()

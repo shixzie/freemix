@@ -27,7 +27,7 @@ pub fn VmixXPathError.text(error: VmixXPathError) -> str {
         .TooLong => "XPath exceeds the byte limit"
         .TooComplex => "XPath exceeds the step or predicate limit"
         .Syntax { reason } => "unsupported XPath: ${reason}"
-        .NotFound => "XPath selected no node"
+        .NotFound => "XML Entry Not Found"
     }
 }
 
@@ -153,90 +153,6 @@ priv fn x_add_node(mut doc: Vec<XNode>, parent: u64, move node: XNode) -> u64 {
 
 priv fn x_add_leaf(mut doc: Vec<XNode>, parent: u64, name: str, text: str) -> u64 {
     x_add_node(mut doc, parent, x_leaf(name, text))
-}
-
-priv fn x_add_child(mut doc: Vec<XNode>, parent: u64, move node: XNode) -> u64 {
-    x_add_node(mut doc, parent, node)
-}
-
-priv fn x_build_document(state: VmixCompatState) -> Vec<XNode> {
-    let doc: Vec<XNode> = []
-    let root = XNode { name: "vmix", attrs: [], text: "", children: [], parent: .None }
-    doc.push(root)
-    x_add_leaf(mut doc, 0, "version", state.version.clone())
-    let inputs_index = x_add_leaf(mut doc, 0, "inputs", "")
-    for index in 0..state.inputs.len() {
-        let input = state.inputs[index]
-        let attrs: Vec<XAttr> = [
-            x_attr_pair("key", vmix_uuid(input.id)),
-            x_attr_pair("number", "${index + 1}"),
-            x_attr_pair("type", input.kind.clone()),
-            x_attr_pair("title", input.title.clone()),
-        ]
-        let input_index = x_add_child(mut doc, inputs_index, x_node_with_attrs("input", attrs, input.title.clone()))
-        for field_index in 0..input.text_fields.len() {
-            let field = input.text_fields[field_index]
-            let field_attrs: Vec<XAttr> = [
-                x_attr_pair("index", "${field_index}"),
-                x_attr_pair("name", field.name.clone()),
-            ]
-            x_add_child(mut doc, input_index, x_node_with_attrs("text", field_attrs, field.value.clone()))
-        }
-        match input.state {
-            .Some(value) => { let _ = x_add_leaf(mut doc, input_index, "state", value.clone()) },
-            .None => (),
-        }
-        match input.position_ms {
-            .Some(position) => { let _ = x_add_leaf(mut doc, input_index, "position", "${position}") },
-            .None => (),
-        }
-        match input.duration_ms {
-            .Some(duration) => { let _ = x_add_leaf(mut doc, input_index, "duration", "${duration}") },
-            .None => (),
-        }
-        match input.muted {
-            .Some(muted) => { let _ = x_add_leaf(mut doc, input_index, "muted", if muted { "True" } else { "False" }) },
-            .None => (),
-        }
-        match input.volume_percent {
-            .Some(volume) => { let _ = x_add_leaf(mut doc, input_index, "volume", "${volume}") },
-            .None => (),
-        }
-    }
-    let overlays_index = x_add_leaf(mut doc, 0, "overlays", "")
-    for index in 0..state.overlays.len() {
-        let text = match state.overlays[index] {
-            .Some(input) => match state.ordinal(input) {
-                .Some(ordinal) => "${ordinal}",
-                .None => "",
-            },
-            .None => "",
-        }
-        let attrs: Vec<XAttr> = [x_attr_pair("number", "${index + 1}")]
-        let _ = x_add_child(mut doc, overlays_index, x_node_with_attrs("overlay", attrs, text))
-    }
-    let outputs_index = x_add_leaf(mut doc, 0, "outputs", "")
-    for index in 0..state.outputs.len() {
-        let text = match state.outputs[index] {
-            .Some(input) => match state.ordinal(input) {
-                .Some(ordinal) => "${ordinal}",
-                .None => "",
-            },
-            .None => "",
-        }
-        let attrs: Vec<XAttr> = [x_attr_pair("number", "${index + 1}")]
-        let _ = x_add_child(mut doc, outputs_index, x_node_with_attrs("output", attrs, text))
-    }
-    let transitions_index = x_add_leaf(mut doc, 0, "transitions", "")
-    let transition_attrs: Vec<XAttr> = [x_attr_pair("number", "1")]
-    let transition_index = x_add_child(mut doc, transitions_index, x_node_with_attrs("transition", transition_attrs, ""))
-    let _ = x_add_leaf(mut doc, transition_index, "effect", freemix.protocol.TransitionFavoriteEffect.token(state.transition_effect))
-    let _ = x_add_leaf(mut doc, transition_index, "duration_millis", "${state.transition_millis}")
-    let _ = x_add_leaf(mut doc, 0, "preview", "${state.ordinal(state.preview) ?? 0}")
-    let _ = x_add_leaf(mut doc, 0, "active", "${state.ordinal(state.active) ?? 0}")
-    let _ = x_add_leaf(mut doc, 0, "recording", if state.recording { "True" } else { "False" })
-    let _ = x_add_leaf(mut doc, 0, "streaming", if state.streaming { "True" } else { "False" })
-    doc
 }
 
 priv fn x_string_value(doc: Vec<XNode>, node: u64, mut out: str) {
@@ -621,7 +537,9 @@ priv fn x_name(mut p: XParser) -> str fails { VmixXPathError } {
     let start = p.pos
     while p.pos < p.source.len() {
         let byte = std.text.byte(p.source, p.pos)
-        if !x_is_name_byte(byte) { break }
+        // One colon binds a prefix; two are an axis.
+        let prefix = byte == ':' && p.pos > start && !std.text.matches_at(p.source, p.pos, "::")
+        if !x_is_name_byte(byte) && !prefix { break }
         p.pos += 1
     }
     if p.pos == start || !x_is_name_start(std.text.byte(p.source, start)) {

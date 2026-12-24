@@ -17,6 +17,8 @@ priv struct InputRoster {
     stills: Vec<freemix.types.InputId> = []
     titles: Vec<TitleLease> = []
     aliases: Vec<AliasBinding> = []
+    /// Read once at launch.
+    secrets: Vec<NetworkSecret> = []
 }
 
 /// The only engine-side state an activation can install. Feedback is

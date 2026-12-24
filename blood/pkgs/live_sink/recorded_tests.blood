@@ -1,0 +1,98 @@
+namespace freemix.live_sink
+
+priv fn tc_probe(path: str) -> str needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let out = tool("ffprobe", ["-v", "error", "-show_entries", "stream_tags=timecode:format_tags=timecode",
+        "-of", "default=nw=1:nk=1", path.clone()])?
+    std.text.from_utf8_lossy(out)
+}
+
+/// Every place that carries a label has this one, and at least one does.
+priv fn tc_labels(path: str, want: str) -> bool needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let n = 0u64
+    for line in std.text.split(tc_probe(path)?, "\n") {
+        let label = std.text.trim(line)
+        if label.is_empty() { continue }
+        if label != want { return false }
+        n += 1
+    }
+    n > 0
+}
+
+test "iso timecode: only files get a timecode argument, in the label form of their rate" {
+    let spec = spec_for(.File { path: "/a.mp4", container: .Mp4, wav: .None })
+    assert !(sink_args(spec, .None)?.any { a => a == "-timecode" })
+    spec.timecode = .Some(1800)
+    assert has_pair(sink_args(spec, .None)?, "-timecode", "00:01:00;02")
+    spec.fps_num = 25
+    spec.fps_den = 1
+    assert has_pair(sink_args(spec, .None)?, "-timecode", "00:01:12:00")
+    let live = rtmp_to("rtmp://example.test/live", "k")
+    let stream = spec_for(live)
+    stream.timecode = .Some(1800)
+    assert !(sink_args(stream, .None)?.any { a => a == "-timecode" })
+}
+
+test "iso timecode: ffprobe reads the label from MP4 and MKV files around drop-frame boundaries" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() { return }
+        let tmp = std.test.TempDir.with_prefix("timecode")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let n = 0u64
+        for (num, den, number, label) in [(30_000u64, 1001u64, 1800u64, "00:01:00;02"), (30_000, 1001, 2_589_407, "23:59:59;29"),
+            (30_000, 1001, 17_982, "00:10:00;00")] {
+            for mp4 in [true, false] {
+                n += 1
+                let path = "${dir}/${n}.${if mp4 { "mp4" } else { "mkv" }}"
+                let spec = spec_for(.File { path: path.clone(), container: if mp4 { .Mp4 } else { .Mkv }, wav: .None })
+                if mp4 { spec.recording = .Some(RecordPlan {}) }
+                spec.fps_num = num
+                spec.fps_den = den
+                spec.timecode = .Some(number)
+                let h = Sinks.open(spec)?
+                assert send(h, 0, 12)?
+                Sinks.stop(h)?
+                assert finish(h)?.status.phase == .Finished
+                assert tc_labels(path, label)?
+                if mp4 { assert recorded_timecode(path) == .Some(number) }
+            }
+        }
+    } } }
+}
+
+test "iso timecode: a recording that moves to another disk keeps its timecode, count and whole-file hash" {
+    provide { HostRig } { provide { TornFragment, freemix.process.Processes.Posix } { provide { Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() { return }
+        let tmp = std.test.TempDir.with_prefix("timecode parts")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        let other = "${root}/second"
+        std.sys.Fs.make_dir_all(other)?
+        let path = "${root}/program.mp4"
+        let spec = managed(path, .Some(other.clone()))
+        spec.timecode = .Some(1790)
+        let h = Sinks.open(spec)?
+        assert recording_busy(path, [other.clone()])
+        assert send(h, 0, 95)?
+        Sinks.stop(h)?
+        assert finish(h)?.status.phase == .Finished
+        assert !recording_busy(path, [other.clone()]) && recorded_names(root) == ["program.mp4"]
+        let .Some(movie) = recorded_movie(path, [other.clone()]) else { assert false; return }
+        assert movie.finished && movie.lost == 0 && movie.pieces.len() == 2
+        assert movie.pieces[0].frames + movie.pieces[1].frames == 95 && movie.pieces[1].path == "${other}/program.mp4"
+        let number = 1790u64
+        for piece in movie.pieces {
+            assert recorded_timecode(piece.path) == .Some(number)
+            assert tc_labels(piece.path, freemix.record.timecode_text(number, 30_000, 1001) ?? "")?
+            assert decoded_video(piece.path)?.len() == piece.frames * 64 * 48 * 3
+            let bytes = std.sys.Fs.read(piece.path)?
+            assert piece.size == bytes.len()
+            let hash = std.crypto.Sha256.new()
+            hash.update(bytes)
+            assert piece.sha256 == .Some(freemix.record.hex_encode(hash.finish()))
+            number += piece.frames
+        }
+        // Without the second directory its frames are reported as lost, not forgotten.
+        assert recorded_movie(path, []) is .Some(half) && half.pieces.len() == 1 && half.lost == movie.pieces[1].frames
+    } } }
+}

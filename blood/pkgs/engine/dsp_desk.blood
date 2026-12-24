@@ -167,8 +167,13 @@ pub fn replay_strip_dsp(mut show: ShowState, edit: StripDspEdit) -> Result<bool,
 /// was heard; switches that the edit saved stay saved.
 pub fn strip_dsp_inverse(show: ShowState, edit: StripDspEdit) -> Option<StripDspEdit> {
     let index = show.input_index(edit.input)?
-    let old = heard_strip_dsp(show.inputs[index])
-    let change: StripDspChange = match edit.change {
+    let change = dsp_change_back(heard_strip_dsp(show.inputs[index]), edit.change)?
+    .Some(StripDspEdit { input: edit.input, generation: edit.generation, change })
+}
+
+/// The change that gives `old` back after `change`.
+priv fn dsp_change_back(old: freemix.model.StripDsp, change: StripDspChange) -> Option<StripDspChange> {
+    let back: StripDspChange = match change {
         .Bypass { .. } => .Bypass { bypass: old.bypass },
         .Delay { .. } => .Delay { delay: old.delay },
         .Polarity { .. } => .Polarity { inverted: old.invert_polarity },
@@ -182,7 +187,7 @@ pub fn strip_dsp_inverse(show: ShowState, edit: StripDspEdit) -> Option<StripDsp
         .Expander { .. } => .Expander { expander: old.expander },
         .Compressor { .. } => .Compressor { compressor: old.compressor },
         .Limiter { .. } => .Limiter { limiter: old.limiter },
-        .Rack { .. } => .Rack { dsp: old },
+        .Rack { .. } => .Rack { dsp: old.clone() },
     }
-    .Some(StripDspEdit { input: edit.input, generation: edit.generation, change })
+    .Some(move back)
 }

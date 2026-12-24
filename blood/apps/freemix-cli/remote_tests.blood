@@ -93,7 +93,7 @@ test "remote control over the real socket: roles, PIN, history, outputs and watc
         std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.tasks.PoolTasks,
         std.sys.Stdio.Capture, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         freemix.ingress.Authority.ControlWith(core), freemix.api.TokenAuthenticator.Memory(bindings),
-        freemix.session_io.BearerRoles, freemix.server.SessionServer.Memory, freemix.session_io.SessionIo.Live(config),
+        freemix.session_io.BearerRoles, freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, freemix.session_io.SessionIo.Live(config),
     } {
         let _ = freemix.server.SessionServer.mark_ready()?
         let ports = freemix.session_io.SessionIo.open()?

@@ -1,0 +1,116 @@
+namespace freemix.control
+
+// LUTs of the show (SW-019). The host reads the file before it submits the
+// command, and keeps a copy named after its contents. The show records only
+// that name, the kind and the size, so a journal holds no table.
+
+/// Memory that the tables of all LUTs in a show may take: 16 bytes an entry.
+pub const MAX_SHOW_LUT_BYTES: u64 = 134_217_728
+
+@derive(Copy, Eq, Show)
+pub struct LutFileFacts {
+    pub kind: freemix.model.CubeKind
+    pub size: u32
+}
+
+@derive(Eq, Show)
+pub enum LutFileFault {
+    Missing
+    TooLarge
+    /// What is wrong, and at which line. It quotes nothing of the file.
+    Malformed { detail: str }
+    /// The copy could not be written.
+    NotStored
+}
+
+@derive(Eq, Show)
+pub struct LutFileAnswer {
+    pub asset: str
+    /// SHA-256 of the file, and what it holds.
+    pub result: Result<(str, LutFileFacts), LutFileFault>
+}
+
+/// Offer before the command and withdraw after it, under one lock.
+pub fn ControlCore.offer_lut_file(mut core: ControlCore, answer: Option<LutFileAnswer>) { core.lut_file = answer.clone() }
+
+/// The answer to an import that needs no file: a receipt of the same command,
+/// or a refusal. `None` when the host must read the file.
+pub fn lut_import_early(core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+    -> Option<freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    if read_peer_receipt(core, caller, cmd) is .Some(answer) { return .Some(answer) }
+    let .Grade { operation } = cmd.payload else { return .None }
+    let show = freemix.engine.authority_show_view(core.engine)
+    let .Err(why) = grade_desk_plan(show, caller, core.revision(), cmd.expected_revision, operation) else { return .None }
+    if why.issue == LUT_UNREAD { return .None }
+    .Some(refused_result(cmd.id, why, core.revision()))
+}
+
+priv const LUT_UNREAD: str = "lut_unread"
+
+pub fn lut_table_bytes(lut: freemix.model.ProjectLut) -> u64 {
+    let n = lut.size.to_u64()
+    (if lut.kind == .ThreeD { n * n * n } else { n }) * 16
+}
+
+/// The LUT that `values` name must be one of the show's.
+priv fn grade_desk_lut(show: freemix.engine.ShowState, values: freemix.protocol.GradeDeskValues) -> Result<(), ControlRefusal> {
+    if values.depth is .Some(depth) && depth.lut is .Some(chosen) && !(show.grading.luts.any { row => row.id == chosen.lut }) {
+        return .Err(title_refusal(.NotFound, "lut", "unknown_lut", "the show has no LUT ${chosen.lut}"))
+    }
+    .Ok(())
+}
+
+/// At most 64 LUTs, so one of the first 65 ids is free. An id is not given
+/// again while a later one exists.
+priv fn next_lut(show: freemix.engine.ShowState) -> u64 {
+    let last: u64 = 0
+    for row in show.grading.luts { last = std.num.max(last, row.id) }
+    if last < 18_446_744_073_709_551_615 { return last + 1 }
+    let id: u64 = 1
+    while show.grading.luts.any({ row => row.id == id }) { id += 1 }
+    id
+}
+
+priv fn lut_import_edit(show: freemix.engine.ShowState, name: str, asset: str, file: Option<LutFileAnswer>)
+    -> Result<freemix.engine.EngineCommand, ControlRefusal> {
+    if animation_path_like(name) {
+        return .Err(ControlRefusal.invalid("name", "path_like_name", "a LUT name cannot look like a file path"))
+    }
+    if show.grading.luts.len() >= freemix.model.MAX_PROJECT_LUTS {
+        return .Err(title_refusal(.ResourceExhausted, "lut", "lut_limit", "the show already has the most LUTs it can"))
+    }
+    if show.grading.luts.any({ row => row.name == name }) {
+        return .Err(title_refusal(.Conflict, "name", "duplicate_lut_name", "another LUT has that name"))
+    }
+    let .Some(answer) = file else { return .Err(title_refusal(.Unavailable, "asset", LUT_UNREAD, "the LUT file has not been read")) }
+    if answer.asset != asset { return .Err(title_refusal(.Unavailable, "asset", LUT_UNREAD, "the LUT file has not been read")) }
+    let (hash, facts) = match answer.result {
+        .Ok(found) => (found.0.clone(), found.1),
+        .Err(why) => return .Err(match why {
+            .Missing => title_refusal(.NotFound, "asset", "unknown_asset", "the project has no such file"),
+            .TooLarge => title_refusal(.ResourceExhausted, "asset", "lut_too_large", "the LUT file is larger than 16 MiB"),
+            .Malformed { detail } => title_refusal(.InvalidCommand, "asset", "invalid_lut", detail),
+            .NotStored => title_refusal(.Unavailable, "asset", "lut_not_stored", "the project could not keep a copy of the LUT"),
+        }),
+    }
+    let lut = freemix.model.ProjectLut { id: next_lut(show), name: name.clone(), kind: facts.kind, size: facts.size, hash: .Some(hash) }
+    let bytes = lut_table_bytes(lut)
+    for row in show.grading.luts { bytes += lut_table_bytes(row) }
+    if bytes > MAX_SHOW_LUT_BYTES {
+        return .Err(title_refusal(.ResourceExhausted, "asset", "lut_memory", "the show's LUTs would take more than 128 MiB of memory"))
+    }
+    let next = show.grading.clone()
+    next.luts.push(lut.clone())
+    if (try next.validate()).is_err() { return .Err(ControlRefusal.invalid("lut", "invalid_lut", "the LUT cannot be saved")) }
+    .Ok(.Grade { target: .Program, edit: .AddLut { lut } })
+}
+
+priv fn lut_remove_edit(show: freemix.engine.ShowState, lut: u64) -> Result<freemix.engine.EngineCommand, ControlRefusal> {
+    if !(show.grading.luts.any { row => row.id == lut }) {
+        return .Err(title_refusal(.NotFound, "lut", "unknown_lut", "the show has no LUT ${lut}"))
+    }
+    if show.grading.lut_uses(lut) != 0 {
+        return .Err(title_refusal(.Conflict, "lut", "lut_in_use", "LUT ${lut} is used by a grade; take it out of the grade first"))
+    }
+    .Ok(.Grade { target: .Program, edit: .RemoveLut { id: lut } })
+}

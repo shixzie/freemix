@@ -48,6 +48,8 @@ priv enum AgentPlan {
     Outputs
     Ask(freemix.protocol.ClientMessage)
     Change(freemix.protocol.CommandPayload)
+    /// A live browser or drawing order, or a save bound to a browser input.
+    Page(AgentPage)
 }
 
 /// A read response before the dispatcher attaches identity and revision.

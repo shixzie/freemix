@@ -9,6 +9,12 @@ priv fn page(path: str, deck: bool) -> bool {
     (deck && (path == "/replay" || path == "/titles" || mixer_path(path))) || path == "/operator" || path == "/tally" || path == "/status" || path == "/inputs" || path == "/whoami"
 }
 
+/// Scripts name the charset of a form as well; plain forms never do.
+priv fn form_type(kind: str, path: str) -> bool {
+    kind == "application/x-www-form-urlencoded"
+        || ((path == TALLY_SEEN || path == PREVIEW_ASK) && std.text.ascii_lower_str(kind) == "application/x-www-form-urlencoded;charset=utf-8")
+}
+
 priv fn origin_page(form: str, deck: bool) -> str {
     let path = field(form, "page")
     if page(path, deck) { path.clone() } else { "/operator" }
@@ -26,14 +32,15 @@ priv fn redirect(target: str) -> http.Response {
     http.Response.empty(303).with_header("Location", target)
 }
 
-priv fn protect(move response: http.Response, paired: bool) -> http.Response {
+/// `path` is empty where the page has no script of its own.
+priv fn protect(move response: http.Response, paired: bool, path: str = "") -> http.Response {
     response.with_header("Cache-Control", "private, no-store")
         .with_header("X-Content-Type-Options", "nosniff")
         .with_header("X-Frame-Options", "DENY")
         // Browsers may send Origin: null on form POSTs under no-referrer.
         .with_header("Referrer-Policy", "same-origin")
         .with_header("Cross-Origin-Resource-Policy", "same-origin")
-        .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'${script_policy(paired)}")
+        .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'${script_policy(paired, path)}")
 }
 
 // Re-dispatch only fixed image targets through the inner bearer service. Never
@@ -53,6 +60,7 @@ priv fn page_for(path: str, deck: bool) -> str {
         "/replay" if !deck => "/operator",
         "/titles" if !deck => "/inputs",
         "/titles/action" => "/titles",
+        _ if tally_path_input(path) is .Some(_) => "/tally",
         "/mixer" | "/mixer/buses" if !deck => "/operator",
         "/mixer/action" => "/mixer",
         _ => path.clone(),
@@ -74,18 +82,20 @@ priv fn sign_out(move res: http.Response, paired: bool) -> http.Response {
 
 priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>, deck: bool) -> http.Response
     needs { http.App, freemix.api.TokenAuthenticator, freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Random, std.sys.Clock,
-        freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ReplayHost } {
+        freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ReplayHost, TallyDesk, WebPreviews } {
+    if path == ICON_PATH { return http.Response.ok(ICON.clone()).with_content_type("image/svg+xml") }
     let paired = freemix.web_access.WebAccess.enabled()
     let query = std.bytes.to_str(req.query()) ?? ""
-    let es = field(query, "lang") == "es"
+    let es = freemix.catalog.catalog_language(field(query, "lang")) == "es"
     let host = req.header("Host") ?? ""
     let posting = path == "/login" || path == "/logout" || path == "/action" || path == "/titles/action" || path == "/mixer/action"
+        || path == TALLY_SEEN || path == PREVIEW_ASK
     let form: str = ""
     if posting {
         if req.method() != .Post { return http.Response.wrong_method("POST") }
         if !same_site(req, host) { return problem(403, es) }
-        if req.body_bytes().len() > (if path == "/titles/action" { TITLE_FORM_BYTES } else { 4096 }) { return problem(413, es) }
-        if req.header("Content-Type") != .Some("application/x-www-form-urlencoded") { return problem(415, es) }
+        if req.body_bytes().len() > (if path == "/titles/action" || path == PREVIEW_ASK { TITLE_FORM_BYTES } else { 4096 }) { return problem(413, es) }
+        if !form_type(req.header("Content-Type") ?? "", path) { return problem(415, es) }
         form = std.bytes.to_str(req.body_bytes()) ?? ""
         if path == "/login" { return login(req, form, host, es, store, deck) }
     } else if req.method() != .Get && req.method() != .Head {
@@ -97,12 +107,14 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>,
         purge(mut sessions, now, "")
         find_session(sessions, key, host)
     }
-    let image = path == "/monitor/program" || path == "/monitor/preview"
+    // Answers for a page, not pages: they never carry a sign-in form.
+    let image = path == "/monitor/program" || path == "/monitor/preview" || path == TALLY_EVENTS || path == PREVIEW_STATE || path == PREVIEW_IMAGE
     let wanted = page_for(field(query, "page"), deck)
     let current = if path != "/pair" { page_for(path, deck) } else if page(wanted, deck) { wanted } else { "/operator" }
     // A title page with a draft must never reload itself.
     let live = current != "/titles" && (field(query, "live") == "1" || (current == "/tally" && field(query, "live") != "0"))
-    let focus = if current == "/tally" || current == "/titles" { std.num.parse_u64(field(query, "input")) ?? 0 } else { 0 }
+    let named = tally_path_input(path)
+    let focus = if named is .Some(input) { input } else if current == "/tally" || current == "/titles" { std.num.parse_u64(field(query, "input")) ?? 0 } else { 0 }
     let resumed = false
     if found is .None && paired && !posting && !image && path != "/pair" {
         found = resume(req, host, store)
@@ -119,16 +131,30 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>,
         if !equal_secret(session.csrf, field(form, "csrf")) { return problem(403, es) }
         if path == "/logout" {
             store.with { mut sessions => purge(mut sessions, now, key) }
+            TallyDesk.sign_out(key)
+            WebPreviews.forget(key)
             return sign_out(redirect(url("/", es, false)), paired)
         }
     }
     let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(session.token) else {
         store.with { mut sessions => purge(mut sessions, now, session.key) }
-        return sign_out(problem(401, es), paired)
+        TallyDesk.sign_out(session.key)
+        WebPreviews.forget(session.key)
+        if posting || image { return sign_out(problem(401, es), paired) }
+        // Someone who watched a light is asked to sign in where the light was.
+        let .Some(challenge) = nonce() else { return sign_out(problem(503, es), paired) }
+        return set_cookie(sign_out(signin(es, challenge, current, live, paired, focus, true), paired), CHALLENGE, challenge, 600)
     }
+    let web = freemix.ingress.CallerContext { web: true, ..caller }
+    if path == TALLY_EVENTS { return tally_events(req, session, caller, query) }
+    if path == TALLY_SEEN { return tally_seen(session, form) }
+    if path == PREVIEW_ASK { return preview_ask(session, web, std.num.parse_u64(field(query, "input")) ?? 0, form) }
+    if path == PREVIEW_STATE || path == PREVIEW_IMAGE { return preview_look(req, path, session, web, query) }
     if image { return monitor(path, session.token) }
-    let ctx = Context { path: current, es, live, csrf: session.csrf.clone(), paired, deck, focus, offset: std.num.parse_u64(field(query, "offset")) ?? 0, done: field(query, "done") == "1" }
-    let res = answer(ctx, session, freemix.ingress.CallerContext { web: true, ..caller }, form, posting)
+    let plain = field(query, "plain") == "1"
+    let ctx = Context { path: current.clone(), es, live, csrf: session.csrf.clone(), paired, deck, focus, offset: std.num.parse_u64(field(query, "offset")) ?? 0, done: field(query, "done") == "1",
+        push: current == "/tally" && !posting && !plain && TallyDesk.enabled(), plain: plain && TallyDesk.enabled(), preview: WebPreviews.enabled() }
+    let res = answer(ctx, session, web, form, posting)
     if resumed {
         let fresh = set_cookie(move res, COOKIE, session.key, TTL)
         return set_cookie(move fresh, DEVICE, session.token, DEVICE_TTL)
@@ -144,6 +170,7 @@ priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerCon
     try {
         let who = freemix.api.ControlApi.whoami(auth)?
         if ctx.path == "/whoami" { return identity(ctx, who) }
+        if ctx.push { return tally_live_page(ctx) }
         // The form names which of the two mixer pages it came from.
         if posting && ctx.path == "/mixer" { return mixer_action(ctx, caller, session.token, form)? }
         let state = freemix.api.ControlApi.status(auth)?
@@ -169,13 +196,17 @@ priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerCon
     }
 }
 
+/// Browsers ask for it by themselves, before and after sign-in.
+priv const ICON_PATH: str = "/favicon.ico"
+priv const ICON: str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='#0b1019'/><circle cx='8' cy='8' r='4' fill='#85dfff'/></svg>"
+
 priv fn browser_path(path: str) -> bool {
-    page(path, false) || path == "/" || path == "/login" || path == "/logout" || path == "/action"
+    page(path, false) || path == ICON_PATH || path == "/" || path == "/login" || path == "/logout" || path == "/action"
         || path == "/monitor/program" || path == "/monitor/preview"
 }
 
 priv fn browser_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    for path in ["/", "/operator", "/tally", "/status", "/inputs", "/whoami", "/monitor/program", "/monitor/preview"] {
+    for path in ["/", "/operator", "/tally", "/status", "/inputs", "/whoami", "/monitor/program", "/monitor/preview", ICON_PATH] {
         b.add(.Get, path, b.len().to_u32())?
     }
     for path in ["/login", "/logout", "/action"] {
@@ -198,11 +229,28 @@ pub layer Browser: http.App needs {
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.bytes.to_str(req.path()) ?? ""
         if browser_path(path) {
-            provide { freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, freemix.ingress.Editors.Unavailable } {
-                return protect(serve(req, path, store, false), false)
+            provide { freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, freemix.ingress.Editors.Unavailable,
+                TallyDesk.Off, WebPreviews.Off } {
+                return protect(spoken(serve(req, path, store, false), page_spanish(req)), false)
             }
         }
         http.App.handle(mut req)
+    }
+}
+
+priv fn paired_path(path: str) -> bool {
+    browser_path(path) || path == "/pair" || path == "/titles" || path == "/titles/action" || path == "/replay" || mixer_path(path) || path == "/mixer/action"
+        || path == TALLY_EVENTS || path == TALLY_SEEN || path == PREVIEW_ASK || path == PREVIEW_STATE || path == PREVIEW_IMAGE
+        || tally_path_input(path) is .Some(_)
+}
+
+priv fn paired_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    browser_routes(mut b)?
+    for path in ["/pair", "/titles", "/replay", "/mixer", "/mixer/buses", TALLY_EVENTS, "/tally/{input}", PREVIEW_STATE, PREVIEW_IMAGE] {
+        b.add(.Get, path, b.len().to_u32())?
+    }
+    for path in ["/titles/action", "/mixer/action", TALLY_SEEN, PREVIEW_ASK] {
+        b.add(.Post, path, b.len().to_u32())?
     }
 }
 
@@ -214,25 +262,19 @@ pub layer Browser: http.App needs {
 pub layer PairedBrowser: http.App needs {
     http.App, freemix.api.TokenAuthenticator, freemix.api.ControlApi,
     freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock, std.sys.Random,
-    freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ReplayHost
+    freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ReplayHost, TallyDesk, WebPreviews
 } {
     let store: std.sync.Mutex<Vec<Session>> = std.sync.Mutex.new([])
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
-        browser_routes(mut b)?
-        for path in ["/pair", "/titles", "/replay", "/mixer", "/mixer/buses"] {
-            b.add(.Get, path, b.len().to_u32())?
-        }
-        for path in ["/titles/action", "/mixer/action"] {
-            b.add(.Post, path, b.len().to_u32())?
-        }
+        paired_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.bytes.to_str(req.path()) ?? ""
-        if browser_path(path) || path == "/pair" || path == "/titles" || path == "/titles/action" || path == "/replay" || mixer_path(path) || path == "/mixer/action" {
-            return protect(serve(req, path, store, true), freemix.web_access.WebAccess.enabled())
+        if paired_path(path) {
+            return protect(spoken(serve(req, path, store, true), page_spanish(req)), freemix.web_access.WebAccess.enabled(), path)
         }
         http.App.handle(mut req)
     }

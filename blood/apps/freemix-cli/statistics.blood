@@ -1,0 +1,248 @@
+namespace freemix_cli_main
+
+// `remote ... stats` and `remote ... alerts` (RC-015). Statistics describe the
+// daemon and its machine. Rules belong to the station, not to the project, so
+// a change needs no revision and no undo takes it back.
+
+@derive(Eq, Show)
+pub enum StatisticsCall {
+    Read
+    Alerts
+    Set { rule: freemix.protocol.HealthAlertRule, change: AlertRuleChange }
+    Reset { rule: freemix.protocol.HealthAlertRule }
+    Acknowledge { rule: freemix.protocol.HealthAlertRule, minutes: u64 }
+    Test
+}
+
+/// What a rule keeps when it is not named.
+@derive(Eq, Show)
+pub struct AlertRuleChange {
+    pub enabled: Option<bool> = .None
+    pub severity: Option<freemix.protocol.HealthSeverity> = .None
+    pub trigger_milli: Option<i64> = .None
+    pub clear_milli: Option<i64> = .None
+    pub hold_ms: Option<u64> = .None
+}
+
+pub const STATISTICS_USAGE: str = "stats | alerts [list] | alerts set RULE [on|off] [info|warning|critical] [trigger=N] [clear=N] [hold=SECONDS] | alerts reset RULE | alerts ack RULE [MINUTES] | alerts test"
+
+pub fn StatisticsCall.role(call: StatisticsCall) -> freemix.protocol.Role { match call { .Read | .Alerts => .Viewer, _ => .Operator } }
+
+pub fn AlertRuleChange.apply(c: AlertRuleChange, old: freemix.protocol.AlertRuleConfig) -> freemix.protocol.AlertRuleConfig {
+    freemix.protocol.AlertRuleConfig { rule: old.rule, enabled: c.enabled ?? old.enabled, severity: c.severity ?? old.severity,
+        trigger_milli: c.trigger_milli ?? old.trigger_milli, clear_milli: c.clear_milli ?? old.clear_milli, hold_ms: c.hold_ms ?? old.hold_ms }
+}
+
+priv fn statistics_usage() -> CliUsageError { remote_usage(STATISTICS_USAGE) }
+
+priv fn alert_rule_word(text: str) -> freemix.protocol.HealthAlertRule fails { CliUsageError } {
+    for rule in freemix.protocol.HealthAlertRule.all() { if rule.token() == text { return rule } }
+    fail remote_usage("unknown rule; alerts list names them")
+}
+
+/// A decimal in thousandths: 0.9 is 900.
+priv fn milli_word(text: str) -> i64 fails { CliUsageError } {
+    let parts = text.split(".")
+    if parts.len() > 2 || parts[0].is_empty() || parts[0].len() > 15 { fail statistics_usage() }
+    let whole = std.num.parse_u64(parts[0]) catch { _ => fail statistics_usage() }
+    let part: u64 = 0
+    if parts.len() == 2 {
+        if parts[1].is_empty() || parts[1].len() > 3 { fail remote_usage("values take at most three decimals") }
+        part = std.num.parse_u64(parts[1]) catch { _ => fail statistics_usage() }
+        for _ in parts[1].len()..3 { part *= 10 }
+    }
+    (whole * 1_000 + part).to_i64()
+}
+
+/// `words` start with `stats` or `alerts`.
+pub fn parse_statistics_words(words: [str]) -> StatisticsCall fails { CliUsageError } {
+    let count = words.len()
+    if words[0] == "stats" {
+        if count != 1 { fail statistics_usage() }
+        return .Read
+    }
+    if count == 1 || (count == 2 && words[1] == "list") { return .Alerts }
+    if words[1] == "test" && count == 2 { return .Test }
+    if count < 3 { fail statistics_usage() }
+    let rule = alert_rule_word(words[2])?
+    match words[1] {
+        "reset" if count == 3 => return .Reset { rule },
+        "ack" if count == 3 || count == 4 => {
+            let minutes: u64 = if count == 4 { remote_number(words[3], "minutes", 1, 1_440)? } else { 15 }
+            return .Acknowledge { rule, minutes }
+        }
+        "set" if count > 3 => (),
+        _ => fail statistics_usage(),
+    }
+    let change = AlertRuleChange {}
+    for word in words[3..] {
+        let at = word.split("=")
+        match at[0] {
+            "on" | "off" if at.len() == 1 && change.enabled.is_none() => change.enabled = .Some(word == "on"),
+            "info" | "warning" | "critical" if at.len() == 1 && change.severity.is_none() =>
+                change.severity = .Some(match word { "info" => freemix.protocol.HealthSeverity.Info, "warning" => .Warning, _ => .Critical }),
+            "trigger" if at.len() == 2 && change.trigger_milli.is_none() => change.trigger_milli = .Some(milli_word(at[1])?),
+            "clear" if at.len() == 2 && change.clear_milli.is_none() => change.clear_milli = .Some(milli_word(at[1])?),
+            "hold" if at.len() == 2 && change.hold_ms.is_none() => change.hold_ms = .Some(milli_word(at[1])?.to_u64()),
+            _ => fail statistics_usage(),
+        }
+    }
+    .Set { rule, change }
+}
+
+priv fn parse_statistics(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let o = remote_options(args)?
+    let action = parse_statistics_words(o.words)?
+    if o.expected.is_some() || o.key.is_some() || o.repeat.is_some() {
+        fail remote_usage("stats and alerts take no --expect, --key or --repeat; they change nothing in the project")
+    }
+    RemoteInvocation { endpoint: endpoint.clone(), action: .Statistics { action }, json: o.json, timeout_ms: o.timeout_ms,
+        expect_revision: .None, retry_key: .None }
+}
+
+// ---- Words ---------------------------------------------------------------
+
+priv fn milli_text(milli: i64) -> str {
+    let n = milli.to_u64()
+    let rest = "${n % 1_000 + 1_000}"
+    if n % 1_000 == 0 { "${n / 1_000}" } else { "${n / 1_000}.${rest[1..4]}" }
+}
+
+pub fn statistics_text(page: freemix.protocol.StatisticsPage) -> str {
+    let out = "measured_ms=${page.at_ms} cost_us=${page.cost_us}\n"
+    for row in page.rows {
+        let subject = if row.subject.is_empty() { "" } else { "[${remote_clean(row.subject)}]" }
+        // Never a zero for something nobody could measure.
+        let value = if row.value is .Some(n) { "${n} ${remote_clean(row.unit)}" } else { "unavailable (${remote_clean(row.missing ?? "unknown")})" }
+        out.push("${remote_clean(row.metric)}${subject} ${value}\n")
+    }
+    for e in page.encoders {
+        out.push("${remote_clean(e.kind)} ${e.id} ${remote_clean(e.pace)} queued=${e.queued} growth=${e.queue_growth} dropped=${e.dropped}")
+        if e.speed_permille is .Some(n) { out.push(" speed=${milli_text(n.to_i64())}") }
+        if e.encoded_centi_fps is .Some(n) { out.push(" fps=${milli_text((n * 10).to_i64())}") }
+        out.push(if e.hardware { " hardware\n" } else { "\n" })
+    }
+    let x = page.extra
+    out.push("one more 1080p60 encode: ${remote_clean(x.answer)} (${remote_clean(x.reason)})")
+    if x.cost_permille is .Some(n) { out.push(" cost_cores=${milli_text(n.to_i64())}") }
+    if x.idle_permille is .Some(n) { out.push(" idle_cores=${milli_text(n.to_i64())}") }
+    out.push(" encoded_pixels_per_second=${x.encoded_pixels_per_second}\n")
+    out
+}
+
+pub fn alert_page_text(page: freemix.protocol.AlertPage) -> str {
+    let out = "active=${page.health.alerts.len()} rules_saved=${page.saved}\n"
+    for a in page.health.alerts {
+        out.push("firing ${a.rule.token()} ${a.severity.token()} since_ms=${a.since_ms}")
+        if a.value_milli is .Some(n) { out.push(" value=${milli_text(n)}") }
+        if a.acknowledged_until_ms.is_some() { out.push(" acknowledged") }
+        out.push("\n")
+    }
+    for r in page.rules {
+        out.push("rule ${r.rule.token()} ${if r.enabled { "on" } else { "off" }} ${r.severity.token()} trigger=${milli_text(r.trigger_milli)} clear=${milli_text(r.clear_milli)} hold=${milli_text(r.hold_ms.to_i64())}\n")
+    }
+    let w = page.webhook
+    if w.configured {
+        out.push("webhook delivered=${w.delivered} failed=${w.failed} dropped=${w.dropped} queued=${w.queued}")
+        if w.last_error is .Some(why) { out.push(" last_error=${remote_clean(why)}") }
+        out.push("\n")
+    } else { out.push("webhook none\n") }
+    out
+}
+
+// ---- Session -------------------------------------------------------------
+
+/// Asks once. A change that was sent but not answered has an unknown outcome;
+/// repeating it is harmless, since a rule is set and never counted up.
+priv fn statistics_ask(fd: std.os.Fd, mut w: RemoteWire, action: freemix.protocol.StatisticsAction, until: u64) -> freemix.protocol.StatisticsBody
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(.StatisticsRequest(freemix.protocol.StatisticsRequest { request_id: id.clone(), action })) catch {
+        _ => fail CliFailure.domain("invalid statistics request; check that trigger and clear are on the right sides of each other")
+    }
+    w.only_read = !action.needs_operator()
+    w.sent = !w.only_read
+    remote_write(fd, w, line, until)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        match frame {
+            .Server(.Statistics(m)) if m.request_id == id => {
+                if w.server != .Some(m.server.clone()) { fail CliFailure.domain("the daemon answered for another show") }
+                w.sent = false
+                return m.body.clone()
+            }
+            .CommandResult(.Rejected { id: got, code, message, .. }) if got == id => {
+                w.sent = false
+                fail CliFailure.domain("refused (${remote_text(w, code)}): ${remote_text(w, message)}")
+            }
+            _ => desk_refusal(w, frame, id)?,
+        }
+    }
+    fail remote_fault(w, "the daemon did not answer in time")
+}
+
+priv fn statistics_session(fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: StatisticsCall, until: u64) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let body = match action {
+        .Read => statistics_ask(fd, mut w, .Read, until)?,
+        .Alerts => statistics_ask(fd, mut w, .Alerts, until)?,
+        .Test => statistics_ask(fd, mut w, .TestWebhook, until)?,
+        .Reset { rule } => statistics_ask(fd, mut w, .ResetRule { rule }, until)?,
+        .Set { rule, change } => {
+            let .Alerts(page) = statistics_ask(fd, mut w, .Alerts, until)? else { fail CliFailure.domain("unexpected statistics answer") }
+            let config = change.apply(alert_rule_of(page, rule)?)
+            if !config.is_valid() { fail CliFailure.domain("these limits do not fit together: a rule must resolve on the good side of its trigger") }
+            statistics_ask(fd, mut w, .SetRule { config }, until)?
+        }
+        .Acknowledge { rule, minutes } => {
+            alert_acknowledge(fd, mut w, rule, minutes, until)?
+            statistics_ask(fd, mut w, .Alerts, until)?
+        }
+    }
+    match body {
+        .Page(page) => if call.json { "${std.json.encode(page)}\n" } else { statistics_text(page) },
+        .Alerts(page) => if call.json { "${std.json.encode(page)}\n" } else { alert_page_text(page) },
+        .Support(_) => fail CliFailure.domain("unexpected statistics answer"),
+    }
+}
+
+priv fn alert_rule_of(page: freemix.protocol.AlertPage, rule: freemix.protocol.HealthAlertRule) -> freemix.protocol.AlertRuleConfig fails { CliFailure } {
+    for r in page.rules { if r.rule == rule { return r } }
+    fail CliFailure.domain("this daemon does not have the rule ${rule.token()}")
+}
+
+priv fn alert_request(id: str, rule: freemix.protocol.HealthAlertRule, minutes: u64) -> freemix.protocol.HealthAlertRequest {
+    freemix.protocol.HealthAlertRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone(), rule,
+        action: .Acknowledge { duration_ms: minutes * 60_000 } }
+}
+
+priv fn alert_acknowledge(fd: std.os.Fd, mut w: RemoteWire, rule: freemix.protocol.HealthAlertRule, minutes: u64, until: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(.HealthAlertRequest(alert_request(id, rule, minutes))) catch { _ => fail CliFailure.domain("invalid alert request") }
+    w.only_read = false
+    w.sent = true
+    remote_write(fd, w, line, until)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        match frame {
+            .Server(.HealthStatus(m)) if m.request_id == .Some(id.clone()) => {
+                w.sent = false
+                return
+            }
+            .CommandResult(.Rejected { id: got, code, message, .. }) if got == id => {
+                w.sent = false
+                fail CliFailure.domain("refused (${remote_text(w, code)}): ${remote_text(w, message)}")
+            }
+            _ => desk_refusal(w, frame, id)?,
+        }
+    }
+    fail remote_fault(w, "the daemon did not answer in time")
+}
+
+priv fn statistics_remote_help() -> str {
+    let out: str = "\nStatistics and alerts of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):\n"
+    out.push("  R ${STATISTICS_USAGE}\n")
+    out.push("  stats and alerts list need viewer access, everything else operator. A counter this machine does not offer\n")
+    out.push("  says unavailable and why. Values are in the rule's own unit: shares from 0 to 1, bytes, seconds or a count.\n")
+    out.push("  Rules belong to this station. Without --alerts FILE at the daemon's launch, edits last until it ends.\n")
+    out
+}

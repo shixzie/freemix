@@ -1,0 +1,68 @@
+namespace freemix.gateway
+
+// Pages in the language of the reader. Every page is written with both
+// built-in languages in it, see `tr`. `Browser` and `PairedBrowser` keep the
+// one that the address asks for. `LocalizedBrowser` also has the languages
+// that were loaded from files, and lays out right-to-left pages.
+
+priv fn page_spanish(req: http.Request) -> bool { freemix.catalog.catalog_language(page_wanted(req)) == "es" }
+
+priv fn page_wanted(req: http.Request) -> str { field(std.bytes.to_str(req.query()) ?? "", "lang") }
+
+priv fn with_text(r: http.Response, text: str) -> http.Response {
+    http.Response { status: r.status, content_type: r.content_type.clone(), headers: r.headers.clone(), body: http.Body.Text(text.clone()) }
+}
+
+/// The page in one of the built-in languages.
+pub fn spoken(r: http.Response, spanish: bool) -> http.Response {
+    if r.body is .Text(text) && freemix.catalog.catalog_marked(text) { return with_text(r, freemix.catalog.catalog_unmark(text, spanish)) }
+    r.clone()
+}
+
+/// The page in any language, for a tag from `Catalogs.resolve`. Links and
+/// forms of the page keep the tag; the link to the other language does not.
+pub fn localized(r: http.Response, tag: str, surface: str) -> http.Response needs { freemix.catalog.Catalogs } {
+    let base = if freemix.catalog.catalog_language(tag) == "es" { "es" } else { "en" }
+    let out = r.clone()
+    if tag != base && r.header("Location") is .Some(target) { out = (move out).with_header("Location", target.replace("?lang=${base}&", "?lang=${tag}&")) }
+    if r.body is .Text(text) && freemix.catalog.catalog_marked(text) {
+        let page = freemix.catalog.catalog_page(text, tag, surface)
+        if tag != base { page = page.replace("?lang=${base}&amp;", "?lang=${tag}&amp;") }
+        return with_text(out, page)
+    }
+    out
+}
+
+/// The start page, with a link to each loaded language.
+pub fn localized_start_page(ca: bool, wanted: str) -> http.Response needs { freemix.catalog.Catalogs } {
+    let tag = freemix.catalog.Catalogs.resolve(wanted) ?? "en"
+    let page = localized(marked_start_page(ca, freemix.catalog.catalog_language(tag) == "es"), tag, "web")
+    let links = ""
+    for other in freemix.catalog.Catalogs.loaded() {
+        if other != "en" && other != "es" && other != tag { links.push("<a lang='${other}' href='/?lang=${other}'>${other}</a>") }
+    }
+    if links.is_empty() { return page }
+    let .Text(text) = page.body.clone() else { return page }
+    with_text(page, text.replace("</header>", "${links}</header>"))
+}
+
+/// `PairedBrowser` with loaded languages.
+pub layer LocalizedBrowser: http.App needs {
+    http.App, freemix.api.TokenAuthenticator, freemix.api.ControlApi, freemix.catalog.Catalogs,
+    freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock, std.sys.Random,
+    freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ReplayHost, TallyDesk, WebPreviews
+} {
+    let store: std.sync.Mutex<Vec<Session>> = std.sync.Mutex.new([])
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        paired_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.bytes.to_str(req.path()) ?? ""
+        if !paired_path(path) { return http.App.handle(mut req) }
+        let tag = freemix.catalog.Catalogs.resolve(page_wanted(req)) ?? "en"
+        protect(localized(serve(req, path, store, true), tag, "web"), freemix.web_access.WebAccess.enabled(), path)
+    }
+}

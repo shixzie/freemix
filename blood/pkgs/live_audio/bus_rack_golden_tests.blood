@@ -1,0 +1,81 @@
+namespace freemix.live_audio
+
+// What a project saved before the racks were part of the show sounded like.
+// The numbers were taken from the mixer as it was then, when it read the
+// master and aux racks from the project itself.
+
+/// Two generators into Master, one of them also into aux A, with every kind of
+/// stage in use on both buses.
+priv fn brg_project() -> freemix.model.Project fails { freemix.model.ModelError } {
+    let p = freemix.model.Project { name: "Racks" }
+    for n in 1..=2u32 {
+        p.add_input(freemix.model.Input {
+            id: freemix.types.InputId { value: n.to_u64() }, name: "Tone ${n}",
+            kind: .Simulated { video: .Bars, audio: .Sine { frequency_hz: 300 * n + 100 }, video_format: freemix.model.SimulatedVideoFormat {} },
+        })?
+    }
+    p.add_starter_outputs()
+    let m = p.master_audio_dsp.clone()
+    m.delay = freemix.model.StripDelay { enabled: true, delay_us: 2_500 }
+    m.high_pass.enabled = true
+    m.eq.enabled = true
+    m.eq.bands[0].gain_millidb = 4_000
+    m.eq.bands[2].gain_millidb = -5_000
+    m.compressor = freemix.model.StripCompressor { enabled: true, threshold_millidb: -30_000, ..m.compressor }
+    m.limiter.enabled = true
+    p.master_audio_dsp = move m
+    let a = p.aux_buses.buses[0].dsp.clone()
+    a.invert_polarity = true
+    a.gate.enabled = true
+    a.expander.enabled = true
+    a.eq.enabled = true
+    a.eq.bands[4].gain_millidb = 6_000
+    p.aux_buses.buses[0].dsp = move a
+    p
+}
+
+priv fn brg_show(p: freemix.model.Project) -> freemix.engine.ShowState fails { freemix.engine.EngineLoadError } {
+    let show = freemix.engine.from_project(p)?
+    show.inputs[1].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true, pre_fader: true }
+    move show
+}
+
+/// Every 97th sample of ten blocks of Master, then of aux A.
+priv fn brg_samples(p: freemix.model.Project, show: freemix.engine.ShowState) -> (Vec<f32>, u64) fails { RenderError } {
+    let a = LiveAudio.new(p, show)?
+    let master: Vec<f32> = []
+    let aux: Vec<f32> = []
+    let at = 0u64
+    let brg_hash = 0u64
+    for _ in 0..10 {
+        let _ = a.render(show, [])?
+        let .Some(second) = a.aux(1) else { fail RenderError.Capacity }
+        for i in 0..a.master().len() {
+            if at % 1_997 == 0 {
+                master.push(a.master()[i])
+                aux.push(second[i])
+            }
+            brg_hash = (brg_hash.wrapping_mul(1_099_511_628_211)) ^ std.f32.to_bits(a.master()[i]).to_u64() ^ (std.f32.to_bits(second[i]).to_u64() << 32)
+            at += 1
+        }
+    }
+    for v in aux { master.push(v) }
+    (move master, brg_hash)
+}
+
+
+/// Bits of 17 samples of Master and the same 17 of aux A.
+priv const BRG_BEFORE: [u32; 34] = [
+    0, 1008889622, 3151530603, 3171084408, 1027762563, 3164134947, 3172462313, 1032265508, 3174888026,
+    994473561, 1011819215, 1013082252, 3173342184, 1023413599, 1016795312, 3179167530, 1030974828, 0,
+    1027142701, 3182944314, 1038663537, 3187664581, 1039199759, 3182868648, 1029759376, 3141247795, 3172974185,
+    1034834188, 3185760051, 1040160679, 3186959223, 1035982222, 3178798571, 1008334957,
+]
+
+test "bus racks: a saved project sounds as it did before the show held its racks" {
+    let p = brg_project()?
+    let (got, _) = brg_samples(p, brg_show(p)?)?
+    assert got.len() == BRG_BEFORE.len()
+    // Another platform's sine may differ in its last bit.
+    for i in 0..got.len() { assert std.f32.abs(got[i] - std.f32.from_bits(BRG_BEFORE[i])) < 0.000001 }
+}

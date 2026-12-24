@@ -14,7 +14,10 @@ pub struct TitlePreviewDraft {
 pub fn title_preview_draft(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
     request: freemix.protocol.TitlePreviewRequest) -> Result<TitlePreviewDraft, freemix.protocol.TitlePreviewFault> {
     let edits = caller.role.allows_edit()
-    if caller.web || (!edits && !caller.role.allows_transition()) { return .Err(.Denied) }
+    // A browser previews only a draft it could save, and like anyone who may
+    // not edit it gets no picture of a title with hidden fields.
+    if !edits && (caller.web || !caller.role.allows_transition()) { return .Err(.Denied) }
+    let limited = caller.web || !edits
     if (try request.validate()).is_err() { return .Err(.Invalid) }
     if !edits && !request.fields.is_empty() { return .Err(.Denied) }
     let input = freemix.types.InputId { value: request.input.value }
@@ -24,9 +27,9 @@ pub fn title_preview_draft(show: freemix.engine.ShowState, caller: freemix.ingre
     }
     let live = show.titles[index].runtime.scene.fields
     // First, so that no later refusal says anything about a hidden value.
-    if !edits && (live.definitions.any { d => !d.exposed }) { return .Err(.Hidden) }
-    match title_updates(live, request.base_revision, request.fields, !edits) {
-        .Ok(updates) => .Ok(TitlePreviewDraft { input, exposed_only: !edits, updates }),
+    if limited && (live.definitions.any { d => !d.exposed }) { return .Err(.Hidden) }
+    match title_updates(live, request.base_revision, request.fields, limited) {
+        .Ok(updates) => .Ok(TitlePreviewDraft { input, exposed_only: limited, updates }),
         .Err(why) => .Err(match why.reason {
             .Some(.Conflict) => .Stale,
             .Some(.NotFound) => .UnknownField,

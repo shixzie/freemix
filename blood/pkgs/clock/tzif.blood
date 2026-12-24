@@ -1,4 +1,5 @@
-/// IANA `TZif` (zoneinfo) parsing: 64-bit transitions and local-time types.
+/// IANA `TZif` (RFC 9636, versions 1 to 4) parsing: transitions, local-time types and the
+/// POSIX rule for the time after them. Version 2 and later use only the 64-bit block.
 namespace freemix.clock
 
 /// Largest `TZif` file accepted, in bytes.
@@ -24,7 +25,7 @@ pub struct TzifZone {
     priv transitions: Vec<i64>
     priv transition_types: Vec<u8>
     priv types: Vec<TzifType>
-    priv first_standard: u64
+    priv tail: Option<TimeZone>
 }
 
 @derive(Eq, Show)
@@ -34,6 +35,14 @@ pub enum TzifError {
     Counts
     TypeIndex
     AbbreviationIndex
+    /// Transition times must increase.
+    Order
+    /// A UTC offset or a daylight flag no real type has.
+    LocalType
+    /// The file counts leap seconds, so its times are not Unix times.
+    LeapSeconds
+    /// The rule after the data is missing, malformed or contradicts the data.
+    Footer
 }
 
 pub fn TzifZone.from_bytes(bytes: Vec<u8>) -> TzifZone fails { TzifError } {
@@ -51,10 +60,14 @@ pub fn TzifZone.from_bytes(bytes: Vec<u8>) -> TzifZone fails { TzifError } {
         if skipped is .None {
             fail TzifError.Counts
         }
-        let (_, second) = read_header(mut cursor)?
+        let (again, second) = read_header(mut cursor)?
+        if again != version { fail TzifError.Header }
         counts = second
         wide = true
+    } else if version != 0u8 {
+        fail TzifError.Header
     }
+    if counts.leapcnt != 0 { fail TzifError.LeapSeconds }
     let transitions: Vec<i64> = Vec.with_capacity(counts.timecnt)
     let index: u64 = 0
     while index < counts.timecnt {
@@ -67,6 +80,7 @@ pub fn TzifZone.from_bytes(bytes: Vec<u8>) -> TzifZone fails { TzifError } {
             if maybe is .None { fail TzifError.Counts }
             transitions.push((cursor.last_i32 ?? 0i32).to_i64())
         }
+        if index > 0 && transitions[index] <= transitions[index - 1] { fail TzifError.Order }
         index += 1
     }
     let transition_types: Vec<u8> = Vec.with_capacity(counts.timecnt)
@@ -114,17 +128,39 @@ pub fn TzifZone.from_bytes(bytes: Vec<u8>) -> TzifZone fails { TzifError } {
         })
         index += 1
     }
-    let first_standard: u64 = 0
-    let found = false
-    index = 0
-    while index < types.len() {
-        if !types[index].is_dst && !found {
-            first_standard = index
-            found = true
-        }
-        index += 1
+    for kind in types {
+        if kind.offset_seconds <= -MAX_LOCAL_OFFSET || kind.offset_seconds >= MAX_LOCAL_OFFSET { fail TzifError.LocalType }
     }
-    TzifZone { transitions, transition_types, types, first_standard }
+    for flag in raw_dst { if flag > 1u8 { fail TzifError.LocalType } }
+    // The standard and UT indicators only matter for POSIX strings without rules.
+    if cursor.take(counts.ttisstdcnt + counts.ttisgmtcnt).is_none() { fail TzifError.Counts }
+    let tail: Option<TimeZone> = Option.None
+    if wide { tail = read_footer(mut cursor)? }
+    if cursor.position != length { fail TzifError.Footer }
+    let zone = TzifZone { transitions, transition_types, types, tail }
+    if zone.tail is .Some(rule) && zone.transitions.len() > 0 {
+        let last = zone.transitions.len() - 1
+        let kind = zone.types[zone.transition_types[last].to_u64()].clone()
+        if rule.resolve_seconds(zone.transitions[last]).utc_offset_seconds != kind.offset_seconds { fail TzifError.Footer }
+    }
+    zone
+}
+
+/// Offsets east of UTC are within 26 hours, as RFC 9636 recommends.
+const MAX_LOCAL_OFFSET: i32 = 26 * 3_600
+const MAX_FOOTER: u64 = 256
+
+/// A line of its own. An empty one says that nothing is known after the data.
+priv fn read_footer(mut c: Cursor) -> Option<TimeZone> fails { TzifError } {
+    if c.u8() != .Some(10u8) { fail TzifError.Footer }
+    let start = c.position
+    while c.position < c.bytes.len() && c.bytes[c.position] != 10u8 { c.position += 1 }
+    let end = c.position
+    if c.u8().is_none() || end - start > MAX_FOOTER { fail TzifError.Footer }
+    if end == start { return Option.None }
+    let text = slice_to_str(c.bytes, start, end) ?? fail TzifError.Footer
+    let rule = TimeZone.parse_posix(text) catch { _ => fail TzifError.Footer }
+    Option.Some(rule)
 }
 
 priv fn find_zero(bytes: Vec<u8>, start: u64) -> Option<u64> {
@@ -148,26 +184,21 @@ priv fn slice_to_str(bytes: Vec<u8>, start: u64, end: u64) -> Option<str> {
     Option.Some(b.to_str() ?? "")
 }
 
-/// The local-time type in effect at `unix_seconds`.
+/// The local-time type in effect at `unix_seconds`: the first type before the
+/// first transition, and the POSIX rule from the last one on.
 pub fn TzifZone.offset_at(z: TzifZone, unix_seconds: i64) -> Option<TzifType> {
-    let reached: u64 = 0
-    let i: u64 = 0
-    while i < z.transitions.len() {
-        if z.transitions[i] <= unix_seconds { reached += 1 }
-        i += 1
+    let low: u64 = 0
+    let high = z.transitions.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if z.transitions[middle] <= unix_seconds { low = middle + 1 } else { high = middle }
     }
-    let index: u64 = if reached == 0 {
-        z.first_standard
-    } else {
-        z.transition_types[reached - 1].to_u64()
+    if low == z.transitions.len() && z.tail is .Some(rule) {
+        let now = rule.resolve_seconds(unix_seconds)
+        return Option.Some(TzifType { offset_seconds: now.utc_offset_seconds, is_dst: now.is_dst, abbreviation: now.abbreviation })
     }
-    if index < z.types.len() {
-        Option.Some(z.types[index].clone())
-    } else if z.types.len() > 0 {
-        Option.Some(z.types[0].clone())
-    } else {
-        Option.None
-    }
+    let index: u64 = if low == 0 { 0 } else { z.transition_types[low - 1].to_u64() }
+    z.types.get_cloned(index)
 }
 
 /// The local wall-clock seconds at UTC `unix_seconds`, when representable.
@@ -180,6 +211,16 @@ pub fn TzifZone.local_at(z: TzifZone, unix_seconds: i64) -> Option<i64> {
 
 /// How many transitions the file carries.
 pub fn TzifZone.transition_count(z: TzifZone) -> u64 { z.transitions.len() }
+
+/// Every transition with the type it begins, in order.
+pub fn TzifZone.changes(z: TzifZone) -> Vec<(i64, TzifType)> {
+    let out: Vec<(i64, TzifType)> = []
+    for i in 0..z.transitions.len() { out.push((z.transitions[i], z.types[z.transition_types[i].to_u64()].clone())) }
+    out
+}
+
+/// The rule for the time after the last transition, if the file has one.
+pub fn TzifZone.tail(z: TzifZone) -> Option<TimeZone> { z.tail.clone() }
 
 /// The parsed local-time types, in file order.
 pub fn TzifZone.types(z: TzifZone) -> Vec<TzifType> { z.types.clone() }
@@ -221,6 +262,9 @@ priv fn read_header(mut c: Cursor) -> (u8, Counts) fails { TzifError } {
     let timecnt = c.read_u32()?
     let typecnt = c.read_u32()?
     let charcnt = c.read_u32()?
+    if (ttisstdcnt != 0 && ttisstdcnt != typecnt) || (ttisgmtcnt != 0 && ttisgmtcnt != typecnt) || charcnt == 0 {
+        fail TzifError.Counts
+    }
     if typecnt == 0 || typecnt > MAX_TYPES || timecnt > MAX_TRANSITIONS || charcnt > MAX_ABBREVIATIONS {
         fail TzifError.Counts
     }

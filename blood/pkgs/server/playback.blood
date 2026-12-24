@@ -1,0 +1,20 @@
+namespace freemix.server
+
+/// What a control surface shows of a player.
+@derive(Copy, Eq, Show)
+pub enum InputPlayState { Paused, Running, Completed }
+
+/// Where a movie or media list input stands in the running show.
+@derive(Copy, Eq, Show)
+pub struct InputPlayback {
+    pub input: freemix.protocol.WireInputId
+    pub state: InputPlayState
+    pub position_ms: u64 = 0
+    pub duration_ms: Option<u64> = .None
+    pub looping: bool = false
+    /// Frame rate of the file, in which marks and seeks count.
+    pub rate: Option<freemix.types.FrameRate> = .None
+    pub list: bool = false
+    /// Item on show, from 1.
+    pub item: Option<u64> = .None
+}

@@ -1,0 +1,83 @@
+namespace freemixd_main
+
+// In memory only. The worker's steps are taken by hand.
+
+priv const LUT_SHOW: str = "/luts.freemix"
+priv const LUT_TEXT: str = "LUT_3D_SIZE 2\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n"
+
+priv bundle LutRig = {
+    std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+    freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, ImportQueue.Live, std.sys.Stdio.Capture,
+}
+
+priv fn lut_command(id: str, revision: u64, operation: freemix.protocol.GradeDeskOperation) -> freemix.protocol.CommandMessage {
+    let cmd = bun_command(id, id, .Grade { operation: freemix.protocol.GradeDeskCommand { operation: operation.clone() } })
+    cmd.expected_revision = .Some(revision)
+    cmd
+}
+
+priv fn lut_import_command(id: str, revision: u64, file: str = "film") -> freemix.protocol.CommandMessage {
+    lut_command(id, revision, .LutImport { name: "Film", asset: "asset://looks/${file}.cube" })
+}
+
+test "grade depth: an imported LUT is copied, recorded, saved and there again after a restart" {
+    provide { LutRig } {
+        std.sys.Fs.make_dir_all("${LUT_SHOW}/assets/looks")?
+        std.sys.Fs.write_atomic("${LUT_SHOW}/assets/looks/film.cube", std.bytes.of_str(LUT_TEXT))?
+        std.sys.Fs.write_atomic("${LUT_SHOW}/assets/looks/bad.cube", std.bytes.of_str("LUT_3D_SIZE 2\n0 0\n"))?
+        let p = default_demo_project()?
+        let cfg = control_config_for(bun_options(LUT_SHOW)?, p).with_checkpoint_cadence(0, 0)
+        let core = freemix.control.ControlCore.from_project(cfg, p)?
+        let _ = freemix.control.save_control_project(mut core)?
+        let admin = import_admin()
+        // `DetachedWorkers` has the queue off, so the live one goes inside.
+        provide { DetachedWorkers } { provide { LutQueue.Live } { provide { DaemonControlLayer(core, new_media()), ImportDesk([]) } {
+            // Straight to the show there is no file, so nothing can be recorded.
+            assert freemix.ingress.Authority.submit(admin, lut_import_command("direct", 0))? is .Rejected { .. }
+            for bad in ["bad", "none"] {
+                assert freemix.server.ImportHost.begin_import(admin, lut_import_command(bad, 0, bad), 0).is_none()
+                assert freemix.server.ImportHost.begin_import(admin, lut_import_command("second", 0), 0) is .Some(.Rejected { retryable: true, .. })
+                assert lut_step(LUT_SHOW)
+                assert freemix.server.ImportHost.finish_import(true, 1) is .Some(.Rejected { .. })
+            }
+            // What is known to be wrong is answered without the file.
+            assert freemix.server.ImportHost.begin_import(admin, lut_import_command("old", 3), 0) is .Some(.Rejected { reason: .Some(.RevisionConflict), .. })
+            assert DaemonMaintenance.revision() == 0
+            let cmd = lut_import_command("film", 0)
+            assert freemix.server.ImportHost.begin_import(admin, cmd, 0).is_none() && freemix.server.ImportHost.finish_import(true, 1).is_none()
+            assert lut_step(LUT_SHOW)
+            let answer = freemix.server.ImportHost.finish_import(true, 2)
+            assert answer is .Some(.Accepted { revision: 1, .. }) && freemix.server.ImportHost.begin_import(admin, cmd, 3) == answer
+            assert freemix.server.ImportHost.import_owner().is_none()
+            let depth = freemix.color.GradeDepth { lut: .Some(freemix.color.GradeLutUse { lut: 1, mix: 1_000 }) }
+            let values = freemix.protocol.GradeDeskValues { depth: .Some(depth), ..freemix.protocol.GradeDeskValues.neutral() }
+            assert freemix.ingress.Authority.submit(admin, lut_command("use", 1, .Set { target: .Program, values }))? is .Accepted { revision: 2, .. }
+        } } }
+        // The original may go; the show has its own copy.
+        std.sys.Fs.remove("${LUT_SHOW}/assets/looks/film.cube")?
+        let back = freemix.control.recover_control_core(cfg, LUT_SHOW)?
+        let grading = freemix.engine.authority_show_view(back.engine).grading
+        assert grading.luts.len() == 1 && grading.lut_uses(1) == 1 && freemix.persistence.collect_luts(LUT_SHOW, grading)? == 0
+        assert load_lut_table(LUT_SHOW, grading.luts[0].file()) is .Ok(table) && !table.is_empty()
+        assert freemix.persistence.collect_luts(LUT_SHOW, freemix.model.ProjectGrading {})? <= 1
+    }
+}
+
+test "grade depth: the show asks for each table once and hears of a damaged file" {
+    provide { std.sys.MemFs, LutQueue.Live, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all(LUT_SHOW)?
+        let live = new_media()
+        let show = freemix.engine.ShowState.demo()
+        let hash = freemix.persistence.keep_lut(LUT_SHOW, std.bytes.of_str(LUT_TEXT))?
+        show.grading.luts = [freemix.model.ProjectLut { id: 1, name: "Film", kind: .ThreeD, size: 2, hash: .Some(hash) },
+            freemix.model.ProjectLut { id: 2, name: "Lost", kind: .ThreeD, size: 2, hash: .Some("b".repeat(64)) }]
+        assert follow_luts(mut live, show) == 0 && follow_luts(mut live, show) == 0
+        assert lut_step(LUT_SHOW) && follow_luts(mut live, show) == 0
+        assert lut_step(LUT_SHOW) && follow_luts(mut live, show) == 1
+        assert follow_luts(mut live, show) == 0
+        let settled = live.video.luts.generation
+        assert follow_luts(mut live, show) == 0 && live.video.luts.generation == settled
+        LutQueue.close()
+        assert !lut_step(LUT_SHOW)
+    }
+}

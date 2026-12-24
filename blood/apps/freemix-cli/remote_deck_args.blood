@@ -15,6 +15,10 @@ priv const MAX_EXPORT_FILE_BYTES: u64 = 200
 pub enum RemoteReelEdit {
     Create { name: str, clips: Vec<freemix.protocol.ReelClip> }
     Replace { reel: u64, name: str, clips: Vec<freemix.protocol.ReelClip> }
+    /// By ID, or by position when there is no ID.
+    Clip { reel: u64, clip: Option<u64>, position: u32, change: freemix.protocol.ReelClipChange }
+    Undo
+    Redo
     Delete { reel: u64 }
     Export { reel: u64, destination: str, job: Option<u64> }
     Cancel { job: u64 }
@@ -42,6 +46,7 @@ priv struct DeckOptions {
     angle: Option<u64> = .None
     speed: Option<freemix.protocol.ReplaySpeed> = .None
     job: Option<u64> = .None
+    inputs: Option<Vec<freemix.protocol.WireInputId>> = .None
 }
 
 priv fn deck_misplaced(option: str) -> CliUsageError { remote_usage("${option} does not apply to this command") }
@@ -106,7 +111,7 @@ priv fn deck_playlist_entry(text: str) -> freemix.protocol.ReplayPlaylistEntry f
     freemix.protocol.ReplayPlaylistEntry { event: deck_u32(ids, 0, "playlist event")?, angle, speed }
 }
 
-/// `EVENT:ANGLE[,speed=P][,trim-in=F][,trim-out=F][,dissolve=F][,reverse]`
+/// `EVENT:ANGLE[,speed=P][,trim-in=F][,trim-out=F][,dissolve=F][,reverse][,id=N]`
 priv fn deck_clip(text: str, first: bool) -> freemix.protocol.ReelClip fails { CliUsageError } {
     let parts: Vec<str> = []
     for part in text.split(",") { parts.push(part.clone()) }
@@ -131,8 +136,10 @@ priv fn deck_clip(text: str, first: bool) -> freemix.protocol.ReelClip fails { C
         } else if part.starts_with("dissolve=") {
             let most = freemix.protocol.MAX_REEL_DISSOLVE_FRAMES.to_u64()
             clip.dissolve_frames = remote_number(part[9..part.len()].clone(), "dissolve", 0, most)?.to_u32()
+        } else if part.starts_with("id=") {
+            clip.id = .Some(remote_number(part[3..part.len()].clone(), "clip id", 1, freemix.protocol.MAX_REEL_CLIP_ID)?)
         } else {
-            fail remote_usage("clip settings are speed=P, trim-in=F, trim-out=F, dissolve=F and reverse")
+            fail remote_usage("clip settings are speed=P, trim-in=F, trim-out=F, dissolve=F, reverse and id=N")
         }
     }
     if first && clip.dissolve_frames > 0 { fail remote_usage("the first clip cannot dissolve") }
@@ -144,6 +151,42 @@ priv fn deck_clips(words: Vec<str>, from: u64) -> Vec<freemix.protocol.ReelClip>
     for i in from..words.len() { clips.push(deck_clip(words[i], i == from)?) }
     if clips.len() == 0 || clips.len() > freemix.protocol.MAX_REEL_CLIPS { fail remote_usage("a reel needs 1 to 64 clips") }
     clips
+}
+
+/// `<REEL> <id:N|at:N> move <TO> | remove | set <CLIP>`
+priv fn deck_clip_edit(words: Vec<str>) -> RemoteReelEdit fails { CliUsageError } {
+    let reel = deck_u64(words, 0, "reel ID")?
+    let which = require_arg(words, 1, "clip (id:N or at:N)")?
+    let clip: Option<u64> = .None
+    let position: u32 = 0
+    let last = freemix.protocol.MAX_REEL_CLIPS - 1
+    if which.starts_with("id:") {
+        clip = .Some(remote_number(which[3..which.len()].clone(), "clip ID", 1, freemix.protocol.MAX_REEL_CLIP_ID)?)
+    } else if which.starts_with("at:") {
+        position = remote_number(which[3..which.len()].clone(), "clip position", 0, last)?.to_u32()
+    } else { fail remote_usage("name a clip as id:N, or at:N for its position from 0") }
+    let count: u64 = 4
+    let change: freemix.protocol.ReelClipChange = match require_arg(words, 2, "clip move, remove or set")? {
+        "move" => .Move { to: remote_number(require_arg(words, 3, "new position")?, "new position", 0, last)?.to_u32() },
+        "remove" => {
+            count = 3
+            .Remove
+        }
+        "set" => .Replace { clip: deck_clip(require_arg(words, 3, "clip settings")?, false)? },
+        _ => fail remote_usage("reel clip needs move, remove or set"),
+    }
+    deck_end(words, count)?
+    .Clip { reel, clip, position, change }
+}
+
+priv fn deck_recorded(words: Vec<str>, options: DeckOptions) -> freemix.protocol.ReplayOperation fails { CliUsageError } {
+    let range = freemix.protocol.RecordedRange {
+        session: require_arg(words, 0, "session ID")?, in_timecode: require_arg(words, 1, "in timecode")?
+        out_timecode: require_arg(words, 2, "out timecode")?
+    }
+    if !range.is_valid() { fail remote_usage("capture-recorded takes a session ID and two different timecodes, HH:MM:SS:FF") }
+    if options.name is .Some(name) { let _ = deck_event_name(name)? }
+    .CaptureRecorded { range, inputs: options.inputs.clone() ?? [], name: options.name.clone() }
 }
 
 priv fn deck_reel_name(words: Vec<str>, at: u64) -> str fails { CliUsageError } {
@@ -212,6 +255,10 @@ priv fn deck_replay(verb: str, words: Vec<str>, options: DeckOptions) -> RemoteA
             "20" => .CaptureLast { seconds: 20 },
             _ => fail remote_usage("capture-last takes 5, 10 or 20 seconds"),
         },
+        "capture-recorded" => {
+            count = 3
+            deck_recorded(words, options)?
+        }
         "rename" => {
             count = 2
             .RenameEvent { event: deck_u32(words, 0, "event ID")?, name: deck_event_name(require_arg(words, 1, "event name")?)? }
@@ -300,6 +347,18 @@ priv fn deck_reel(verb: str, words: Vec<str>, options: DeckOptions) -> RemoteAct
             count = words.len()
             .Replace { reel: deck_u64(words, 0, "reel ID")?, name: deck_reel_name(words, 1)?, clips: deck_clips(words, 2)? }
         }
+        "clip" => {
+            count = words.len()
+            deck_clip_edit(words)?
+        }
+        "undo" => {
+            count = 0
+            .Undo
+        }
+        "redo" => {
+            count = 0
+            .Redo
+        }
         "delete" => .Delete { reel: deck_u64(words, 0, "reel ID")? },
         "export" => {
             count = 2
@@ -365,6 +424,10 @@ priv fn parse_deck(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { Cl
             "--timeout-ms" => o.timeout_ms = .Some(remote_number(remote_value(args, at - 1, word)?, word, 100, 60_000)?),
             "--expect-revision" => o.expect = .Some(remote_number(remote_value(args, at - 1, word)?, word, 0, MAX_ID)?),
             "--seconds" => o.seconds = .Some(remote_number(remote_value(args, at - 1, word)?, word, 1, 86_400)?),
+            "--inputs" => {
+                if o.inputs is .Some(_) { fail remote_usage("use --inputs once") }
+                o.inputs = .Some(deck_sources(remote_value(args, at - 1, word)?)?)
+            }
             "--name" => o.name = .Some(remote_value(args, at - 1, word)?),
             "--angle" => o.angle = .Some(remote_number(remote_value(args, at - 1, word)?, word, 1, MAX_ID)?),
             "--speed" => o.speed = .Some(deck_speed(remote_value(args, at - 1, word)?)?),
@@ -377,7 +440,8 @@ priv fn parse_deck(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { Cl
     let waits = export || !replay && verb == "cancel"
     if o.wait && !waits { fail deck_misplaced("--wait") }
     if o.seconds is .Some(_) && !o.wait { fail remote_usage("--seconds needs --wait") }
-    if o.name is .Some(_) && !(replay && verb == "capture") { fail deck_misplaced("--name") }
+    if o.name is .Some(_) && !(replay && (verb == "capture" || verb == "capture-recorded")) { fail deck_misplaced("--name") }
+    if o.inputs is .Some(_) && !(replay && verb == "capture-recorded") { fail deck_misplaced("--inputs") }
     if o.angle is .Some(_) && !(replay && verb == "cue") { fail deck_misplaced("--angle") }
     if o.speed is .Some(_) && !(replay && verb == "play") { fail deck_misplaced("--speed") }
     if o.job is .Some(_) && !export { fail deck_misplaced("--job") }
@@ -396,6 +460,7 @@ priv fn remote_deck_help() -> str {
     out.push("  R replay status\n")
     out.push("  R replay set [--sources ID,ID...|--disarm] [--retention 10-3600] [--transition cut|fade:FRAMES] [--auto-return FRAMES|off]\n")
     out.push("  R replay mark-in | mark-out | capture [--name NAME] | capture-last 5|10|20\n")
+    out.push("  R replay capture-recorded <SESSION> <IN> <OUT> [--inputs ID,ID...] [--name NAME]\n")
     out.push("  R replay rename <EVENT> <NAME> | delete <EVENT>\n")
     out.push("  R replay cue <INPUT> <EVENT> [--angle INPUT] | angle <INPUT> <ANGLE>\n")
     out.push("  R replay play <INPUT> [--speed 25|50|75|100] | pause <INPUT> | step <INPUT> <FRAMES>\n")
@@ -406,12 +471,17 @@ priv fn remote_deck_help() -> str {
     out.push("  R replay return <INPUT> <TO>      Take Program from the Replay input to another input.\n")
     out.push("  R reel status\n")
     out.push("  R reel create <NAME> <CLIP>... | replace <REEL> <NAME> <CLIP>... | delete <REEL>\n")
+    out.push("  R reel clip <REEL> <id:N|at:N> move <TO> | remove | set <CLIP>\n")
+    out.push("  R reel undo | redo                Take back the last change of any reel, or make it again.\n")
     out.push("  R reel export <REEL> </exports/FILE.mp4|.mkv> [--job N] [--wait [--seconds N]]\n")
     out.push("  R reel cancel <JOB> [--wait [--seconds N]] | forget <JOB>\n")
-    out.push("  CLIP is EVENT:ANGLE[,speed=25|50|75|100][,trim-in=F][,trim-out=F][,dissolve=F][,reverse], in frames.\n\n")
+    out.push("  CLIP is EVENT:ANGLE[,speed=25|50|75|100][,trim-in=F][,trim-out=F][,dissolve=F][,reverse][,id=N], in frames.\n\n")
     out.push("  Status needs viewer access; replay set and reel create, replace and delete need graphics\n")
     out.push("  or admin; replay return needs operator; the rest needs replay or operator.\n")
     out.push("  INPUT is a Replay input; ANGLE is a recorded input.\n")
+    out.push("  capture-recorded makes an event from the ISO files of a recording session, also while they\n")
+    out.push("  are written. IN and OUT are session timecodes; every input at that time is an angle.\n")
+    out.push("  A clip's id stays when others move. at:N counts from 0.\n")
     out.push("  replay set keeps what is not named and applies only if the show did not change meanwhile.\n")
     out.push("  --sources picks what is recorded, among the inputs the daemon was started to allow. --disarm\n")
     out.push("  records nothing. --transition takes a Replay input to Program; --auto-return mixes back\n")

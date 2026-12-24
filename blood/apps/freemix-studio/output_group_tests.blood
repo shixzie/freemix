@@ -1,0 +1,53 @@
+namespace freemix_studio_main
+
+priv fn ogs_stream(target: u64, desired: bool, realized: freemix.protocol.StreamRealizedState) -> freemix.studio_admin.StreamRow {
+    freemix.studio_admin.StreamRow { target, name: "S${target}", desired, sample: .Some(freemix.protocol.StreamStatusSample {
+        target: freemix.protocol.WireStreamTargetId { value: target }, realized, connected: realized is .Live, muxed_bytes: 9, enqueued_pairs: 9,
+        dropped_pairs: 0, reconnects: 0, uptime_ms: 0, bitrate_kbps: 0,
+        failure: if realized is .Failed { .Some(freemix.protocol.OutputFailure.new(.WriteError)) } else { .None }, local: .None,
+    }) }
+}
+
+priv fn ogs_view() -> freemix.studio_admin.OutputView {
+    freemix.studio_admin.OutputView {
+        online: true, streams: [ogs_stream(1, true, .Live), ogs_stream(2, true, .Failed), ogs_stream(3, false, .Stopped)],
+        recorders: [freemix.studio_admin.RecorderRow { slot: 1, desired: true, sample: .Some(freemix.protocol.RecorderStatusSample {
+            recorder: freemix.protocol.WireRecorderSlot { value: 1 }, realized: .Failed, elapsed_ms: 0,
+            failure: .Some(freemix.protocol.OutputFailure.new(.DiskFull)), free_bytes: .None, remaining_seconds: .None,
+        }) }, freemix.studio_admin.RecorderRow { slot: 2, desired: false }],
+    }
+}
+
+priv fn ogs_names(command: Option<freemix.protocol.OutputGroupCommand>) -> str {
+    let .Some(c) = command else { return "none" }
+    "${c.action.token()} ${std.text.join(c.outputs.map { o => o.token() }, " ")}"
+}
+
+test "output group: Studio's buttons leave recorders alone, except to retry one that failed" {
+    let view = ogs_view()
+    assert ogs_names(group_choice(TAG_GROUP_START, view)) == "start stream:3"
+    assert ogs_names(group_choice(TAG_GROUP_STOP, view)) == "stop stream:1 stream:2"
+    assert ogs_names(group_choice(TAG_GROUP_RETRY, view)) == "retry stream:2 recorder:1"
+    assert group_choice(TAG_GROUP_RETRY, freemix.studio_admin.OutputView { online: true }) is .None
+}
+
+test "output group: Studio's console reads the same names as the CLI" {
+    let view = ogs_view()
+    for (text, expected) in [("group start all", "start stream:1 stream:2 stream:3 recorder:1 recorder:2"),
+        ("group retry streams", "retry stream:1 stream:2"), ("group stop recorder:1 stream:9", "stop recorder:1 stream:9")] {
+        let .Some(.Group(line)) = parse_output_line(text) else { assert false; return }
+        let .Ok(command) = group_command(line, view) else { assert false; return }
+        assert ogs_names(.Some(command)) == expected
+    }
+    for bad in ["group", "group start", "group run all", "group start secret-8642"] {
+        assert parse_output_line(bad) is .Some(.Usage(text)) && !text.contains("8642")
+    }
+}
+
+test "srt live: Studio says what is known of an SRT output" {
+    let row = ogs_stream(1, true, .Live)
+    let .Some(sample) = row.sample.clone() else { assert false; return }
+    sample.srt = .Some(freemix.protocol.StreamSrtStatus { role: .Listener, latency_ms: 200, encrypted: true, queued_ms: 40, audio_tracks: 3 })
+    row.sample = .Some(sample)
+    assert stream_text(row).contains("SRT listener 200 ms encrypted, 3 audio tracks, 40 ms queued")
+}

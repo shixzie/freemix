@@ -1,0 +1,69 @@
+namespace freemix.control
+
+// Colors of keyframes between the show and the wire, and which colors a layer
+// or title element has.
+
+priv fn packed_color(c: freemix.titles.Color) -> u32 {
+    c.r.to_u32() * 16_777_216 + c.g.to_u32() * 65_536 + c.b.to_u32() * 256 + c.a.to_u32()
+}
+
+priv fn unpacked_color(n: u32) -> freemix.titles.Color {
+    freemix.titles.Color { r: (n / 16_777_216).to_u8(), g: (n / 65_536 % 256).to_u8(), b: (n / 256 % 256).to_u8(), a: (n % 256).to_u8() }
+}
+
+priv fn color_text(c: freemix.titles.Color) -> Option<str> { .Some(freemix.protocol.animation_color_text(packed_color(c))) }
+
+/// In the order of the wire's curve numbers.
+priv const SCENE_EASINGS: [freemix.model.SavedTitleEasing; 21] = [
+    freemix.model.SavedTitleEasing.Linear, freemix.model.SavedTitleEasing.Smoothstep,
+    freemix.model.SavedTitleEasing.QuadIn, freemix.model.SavedTitleEasing.QuadOut, freemix.model.SavedTitleEasing.QuadInOut,
+    freemix.model.SavedTitleEasing.CubicIn, freemix.model.SavedTitleEasing.CubicOut, freemix.model.SavedTitleEasing.CubicInOut,
+    freemix.model.SavedTitleEasing.SineIn, freemix.model.SavedTitleEasing.SineOut, freemix.model.SavedTitleEasing.SineInOut,
+    freemix.model.SavedTitleEasing.ExpoIn, freemix.model.SavedTitleEasing.ExpoOut, freemix.model.SavedTitleEasing.ExpoInOut,
+    freemix.model.SavedTitleEasing.BackIn, freemix.model.SavedTitleEasing.BackOut, freemix.model.SavedTitleEasing.BackInOut,
+    freemix.model.SavedTitleEasing.ElasticIn, freemix.model.SavedTitleEasing.ElasticOut, freemix.model.SavedTitleEasing.ElasticInOut,
+    freemix.model.SavedTitleEasing.Hold,
+]
+
+priv fn scene_curve(easing: Option<freemix.model.SavedTitleEasing>) -> u32 {
+    let .Some(own) = easing else { return 0 }
+    for i in 0..21u64 { if SCENE_EASINGS[i] == own { return i.to_u32() } }
+    0
+}
+
+/// Linear is left out of the project, as it is for every other scene track.
+priv fn scene_easing(curve: u32) -> Option<freemix.model.SavedTitleEasing> {
+    if curve == 0 { .None } else { .Some(SCENE_EASINGS[curve.to_u64()]) }
+}
+
+priv fn layer_colors(layer: freemix.model.Layer) -> Option<freemix.protocol.AnimationColors> {
+    let .Some(.Chroma(key)) = layer.key else { return .None }
+    let own = freemix.titles.Color { r: key.red, g: key.green, b: key.blue, a: 255 }
+    .Some(freemix.protocol.AnimationColors { key: color_text(own) })
+}
+
+/// What `render_element` colors, with the values it uses at rest.
+priv fn element_colors(scene: freemix.titles.TitleScene, element: freemix.titles.Element) -> Option<freemix.protocol.AnimationColors> {
+    let field: Option<freemix.titles.Color> = if element.color_field is .Some(id) { scene.fields.color_value(id) } else { Option.None }
+    match element.kind {
+        .Image { .. } => return .None,
+        .Shape { shape } => return .Some(freemix.protocol.AnimationColors {
+            fill: color_text(field ?? shape.fill),
+            stroke: if shape.stroke_width_px > 0 { color_text(shape.stroke) } else { Option.None },
+        }),
+        // A drawing has many colors and animating one replaces them all, so
+        // the element's own is only where an editor starts.
+        .Drawing { .. } => return .Some(freemix.protocol.AnimationColors {
+            fill: color_text(field ?? element.style.color), stroke: color_text(element.style.color),
+        }),
+        _ => {},
+    }
+    let base = element.style.color
+    if element.kind is .Text { field: bound, runs } && bound.is_none() && !runs.is_empty() { base = runs[0].color }
+    .Some(freemix.protocol.AnimationColors {
+        fill: color_text(field ?? base),
+        stroke: if element.style.outline is .Some(outline) { color_text(outline.color) } else { Option.None },
+        shadow: if element.style.shadow is .Some(shadow) { color_text(shadow.color) } else { Option.None },
+        background: color_text(element.style.background ?? freemix.titles.COLOR_TRANSPARENT),
+    })
+}

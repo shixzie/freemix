@@ -94,7 +94,7 @@ pub fn OmtVideoCodec.from_token(token: u32) -> Option<OmtVideoCodec> {
 pub fn OmtVideoCodec.is_compressed(c: OmtVideoCodec) -> bool { c is .Vmx1 }
 
 pub fn OmtVideoCodec.has_alpha(c: OmtVideoCodec) -> bool {
-    c is .Bgra || c is .Uyva || c is .Pa16
+    c is .Bgra || c is .Uyva || c is .Pa16 || c is .Vmx1
 }
 
 pub fn OmtVideoCodec.data_len(c: OmtVideoCodec, width: u32, height: u32) -> Option<u64> {
@@ -259,19 +259,15 @@ pub fn OmtAudioFrame.samples_per_channel(a: OmtAudioFrame) -> u64 {
     if a.channels.is_empty() { 0 } else { a.channels[0].len() }
 }
 
+/// The channels whose samples are not all zero bits. Only these are sent.
 pub fn OmtAudioFrame.active_channels(a: OmtAudioFrame) -> u32 {
     let mask: u32 = 0
-    let index: u64 = 0
-    while index < a.channels.len() {
-        let plane = a.channels[index]
-        let active = false
-        let i: u64 = 0
-        while i < plane.len() {
-            if plane[i] != 0.0 { active = true }
-            i += 1
+    for index in 0..std.num.min<u64>(a.channels.len(), OMT_MAX_AUDIO_CHANNELS) {
+        for sample in a.channels[index] {
+            if std.f32.to_bits(sample) == 0 { continue }
+            mask |= 1u32 << index.to_u32()
+            break
         }
-        if active && index < 32 { mask |= (1u32 << index.to_u32()) }
-        index += 1
     }
     mask
 }
@@ -407,10 +403,10 @@ pub fn OmtFrame.encode(f: OmtFrame) -> Vec<u8> fails { OmtError } {
     match f {
         .Metadata(m) => {
             m.validate()?
-            let payload = std.bytes.Bytes.with_capacity(m.xml.len()
-                + 1)
+            // OMT's PROTOCOL.md asks for a null here. libomtnet writes none, and
+            // ignores a command that has one, so it is left out.
+            let payload = std.bytes.Bytes.with_capacity(m.xml.len())
             payload.push_str(m.xml)
-            payload.push_byte(0)
             omt_encode_frame(OmtHeader {
                 kind: .Metadata,
                 timestamp: m.timestamp,
@@ -441,20 +437,23 @@ pub fn OmtFrame.encode(f: OmtFrame) -> Vec<u8> fails { OmtError } {
         }
         .Audio(a) => {
             a.validate()?
-            let payload = std.bytes.Bytes.with_capacity(64 + a.samples_per_channel() * a.channels.len() * 4 + a.metadata.len())
+            let active = a.active_channels()
+            let bytes = a.samples_per_channel() * active.popcount().to_u64() * 4
+            let payload = std.bytes.Bytes.with_capacity(64 + bytes + a.metadata.len())
             payload.push_u32_le(OMT_FPA1)
             payload.push_u32_le(a.sample_rate)
             payload.push_u32_le(a.samples_per_channel().to_u32())
             payload.push_u32_le(a.channels.len().to_u32())
-            payload.push_u32_le(a.active_channels())
+            payload.push_u32_le(active)
             payload.push_u32_le(0)
-            for plane in a.channels {
-                for sample in plane {
+            for index in 0..a.channels.len() {
+                if (active >> index.to_u32()) & 1 == 0 { continue }
+                for sample in a.channels[index] {
                     payload.push_u32_le(std.f32.to_bits(sample))
                 }
             }
             payload.push_bytes(a.metadata)
-            let data_length = OMT_AUDIO_EXTENDED_HEADER_BYTES + a.samples_per_channel() * a.channels.len() * 4 + a.metadata.len()
+            let data_length = OMT_AUDIO_EXTENDED_HEADER_BYTES + bytes + a.metadata.len()
             omt_encode_frame(OmtHeader {
                 kind: .Audio,
                 timestamp: a.timestamp,
@@ -492,13 +491,12 @@ priv fn omt_decode_metadata(header: OmtHeader, payload: [u8]) -> OmtFrame fails 
     if header.metadata_length != 0 {
         fail OmtError.Metadata { reason: "a metadata frame carries no metadata length" }
     }
-    if payload.is_empty() || payload[payload.len() - 1] != 0 {
-        fail OmtError.Metadata { reason: "a metadata frame must end with one null" }
-    }
-    let text = payload[..payload.len() - 1]
+    if payload.is_empty() { fail OmtError.Metadata { reason: "the text is empty" } }
+    // One null at the end, as OMT's PROTOCOL.md has it, or none, as libomtnet does.
+    let text = if payload[payload.len() - 1] == 0 { payload[..payload.len() - 1] } else { payload }
     let i: u64 = 0
     while i < text.len() {
-        if text[i] == 0 { fail OmtError.Metadata { reason: "a metadata frame must end with one null" } }
+        if text[i] == 0 { fail OmtError.Metadata { reason: "a null may only end the text" } }
         i += 1
     }
     let xml = try { std.text.from_utf8_slice(text)? } catch { std.Malformed { .. } => fail OmtError.Metadata { reason: "the metadata is not UTF-8" } }
@@ -579,25 +577,25 @@ priv fn omt_decode_audio(header: OmtHeader, payload: [u8]) -> OmtFrame fails { O
     if active & (0xFFFF_FFFFu32 ^ omt_channel_mask(channels)) != 0 {
         fail OmtError.Audio { reason: "the active channel mask is out of range" }
     }
-    let expected = channels.saturating_mul(samples).saturating_mul(4)
-    if data_length != expected {
+    // Silent channels are named in the mask and not sent.
+    let expected = active.popcount().to_u64().saturating_mul(samples).saturating_mul(4)
+    // Their silence still takes room here, so a short frame may not ask for much.
+    if data_length != expected || channels.saturating_mul(samples) > OMT_MAX_FRAME_BYTES / 4 {
         fail OmtError.Audio { reason: "the sample data length is wrong" }
     }
     let data = body[..data_length]
     let metadata = body[data_length..body.len()]
     let planes: Vec<Vec<f32>> = []
-    let plane: u64 = 0
-    while plane < channels {
-        let start = plane * samples * 4
-        let plane_values: Vec<f32> = []
-        let sample: u64 = 0
-        while sample < samples {
-            let at = start + sample * 4
-            plane_values.push(std.f32.from_bits(omt_read_u32_le(data, at)))
-            sample += 1
+    let start: u64 = 0
+    for plane in 0..channels {
+        if (active >> plane.to_u32()) & 1 == 0 {
+            planes.push(Vec.filled(samples, 0.0f32))
+            continue
         }
-        planes.push(plane_values)
-        plane += 1
+        let values: Vec<f32> = Vec.with_capacity(samples)
+        for sample in 0..samples { values.push(std.f32.from_bits(omt_read_u32_le(data, start + sample * 4))) }
+        start += samples * 4
+        planes.push(move values)
     }
     let frame = OmtAudioFrame {
         timestamp: header.timestamp,

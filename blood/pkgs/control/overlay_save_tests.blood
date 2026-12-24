@@ -1,6 +1,6 @@
 namespace freemix.control
 
-test "overlay settings: the project round trip restores settings without taking or queuing a picture" {
+test "overlay settings: the project round trip restores settings and queues without taking a picture" {
     let template = pc_new_project()?
     let show = freemix.engine.ShowState.demo()
     let one = show.inputs[0].id
@@ -24,9 +24,107 @@ test "overlay settings: the project round trip restores settings without taking 
     let row = loaded.switcher.overlays[7]
     assert row.transition == .Wipe && row.duration_frames == 21
     assert row.position == .BottomRight && row.border == .ThickWhite
-    assert !row.active && row.source.is_none() && row.automatic.is_none() && row.queue.is_empty()
+    assert !row.active && row.source.is_none() && row.automatic.is_none() && row.queue == [two]
     assert project_from_show(back, loaded).overlay_channels == document.overlay_channels
     back.overlay_channels[0].duration_frames = 0
     assert !freemix.model.validate_project(back).errors.is_empty()
     assert (try freemix.engine.from_project(back)).is_err()
+}
+
+priv fn oqc_send(mut core: ControlCore, key: str, payload: freemix.protocol.CommandPayload, role: freemix.protocol.Role = .Operator)
+    -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
+    let cmd = pc_cmd(key, key, payload)
+    cmd.expected_revision = .Some(core.revision())
+    recovery_submit(mut core, pc_caller(role), cmd)?
+}
+
+priv fn oqc_queue(core: ControlCore, operation: freemix.protocol.OverlayDeskOperation) -> freemix.protocol.CommandPayload {
+    .OverlayDesk { operation: odc_command(operation) }
+}
+
+priv fn oqc_ids(core: ControlCore) -> Vec<u64> { freemix.engine.overlay_queue(core.show(), odc_command(.ClearQueue).channel.number).map { e => e.input.value } }
+
+test "overlay queue: edits commit with a revision and come back from the journal" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.new(freemix.engine.from_project(pc_new_project()?)?, pc_new_project()?, aia_config("queues.freemix"))
+        let _ = save_control_project(mut core)?
+        let row = core.show().inputs[2].generation
+        for step in [(3u64, 1u64), (4, 2), (3, 3)] {
+            let done = oqc_send(mut core, "add-${step.1}", oqc_queue(core, .Enqueue { source: odc_source(step.0, row), at: .None }))?
+            assert pc_accepted_revision(done) == step.1
+        }
+        assert oqc_ids(core) == [3, 4, 3]
+        let status = edit_history_from_show(core.show(), core.revision())
+        assert status.undo_depth == 3
+        // A new process reads the bundle and its journal.
+        let back = recover_control_core(aia_config("queues.freemix"), "queues.freemix")?
+        assert back.revision() == 3 && oqc_ids(back) == [3, 4, 3]
+        // Airing one is live, and still the next start does not bring it back.
+        let first = freemix.protocol.WireInputId { value: 3 }
+        let live = back.show().inputs[2].generation
+        assert oqc_send(mut back, "next", oqc_queue(back, .Next { input: first }))? is .Accepted { .. }
+        assert oqc_ids(back) == [4, 3] && live == back.show().inputs[2].generation
+        let again = recover_control_core(aia_config("queues.freemix"), "queues.freemix")?
+        assert oqc_ids(again) == [4, 3]
+        for ch in again.show().switcher.overlays { assert !ch.active }
+        // Undo is one more revision that a restart finds.
+        let cleared = oqc_send(mut again, "clear", oqc_queue(again, .ClearQueue))?
+        assert cleared is .Accepted { .. } && oqc_ids(again).is_empty()
+        assert oqc_send(mut again, "undo", .Undo { expected_edit: edit_history_from_show(again.show(), again.revision()).next_undo ?? 0 }, .Admin)? is .Accepted { .. }
+        assert oqc_ids(again) == [4, 3]
+        let last = recover_control_core(aia_config("queues.freemix"), "queues.freemix")?
+        assert oqc_ids(last) == [4, 3] && last.revision() == again.revision()
+    }
+}
+
+test "overlay queue: a project without one keeps its bytes" {
+    let project = pc_new_project()?
+    let text = std.json.encode(project)
+    let show = freemix.engine.from_project(project)?
+    let saved = project_from_show(project, show)
+    assert std.json.encode(saved.overlay_channels) == std.json.encode(project.overlay_channels) && !text.contains("\"queue\"")
+    // Also beside other settings of the same channel.
+    let row = freemix.model.OverlayChannelSettings { channel: freemix.model.OverlayChannel(2), duration_frames: 9 }
+    assert std.json.encode(row) == "{\"channel\":2,\"transition\":\"Cut\",\"duration_frames\":9,\"position\":\"FullFrame\",\"border\":\"None\"}"
+    row.queue.push(freemix.model.SavedOverlayQueueEntry { input: freemix.types.InputId { value: 4 } })
+    assert std.json.encode(row).contains("\"queue\":[{\"input\":{\"value\":4}}]")
+    assert std.json.decode<freemix.model.OverlayChannelSettings>(std.json.encode(row))? == row
+    row.queue[0].input.value = 0
+    assert (try freemix.model.validate_overlay_channels([row], [])).is_err()
+}
+
+test "overlay queue: retry key" {
+    provide { RkHost } {
+        let row = rk_core(.Outputs, "")?.show().inputs[2].generation
+        let add = rk_overlay(.Enqueue { source: odc_source(3, row), at: .None })
+        assert rk_family("overlay queue", .Outputs, [
+            rk_case("replaced input", rk_overlay(.Enqueue { source: odc_source(3, row + 1), at: .None }), add, "input_changed"),
+            rk_case("no such place", rk_overlay(.Enqueue { source: odc_source(3, row), at: .Some(5) }), add, "out_of_range"),
+            rk_padlock(add),
+        ])?
+    }
+}
+
+test "overlay queue: roles, the exact revision and what a reader sees" {
+    let show = freemix.engine.ShowState.demo()
+    let command = odc_command(.Enqueue { source: odc_source(3, show.inputs[2].generation), at: .None })
+    let roles: Vec<freemix.protocol.Role> = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    for role in roles {
+        for web in [false, true] {
+            let allowed = !web && role is .Operator | .Admin
+            assert overlay_desk_plan(show, kfd_caller(role, web), 7, .Some(7), command).is_ok() == allowed
+        }
+    }
+    let caller = kfd_caller(.Operator, false)
+    assert overlay_desk_plan(show, caller, 7, .None, command) is .Err(why) && why.issue == "missing_revision"
+    assert overlay_desk_plan(show, caller, 7, .Some(6), command) is .Err(why) && why.reason == .Some(.RevisionConflict)
+    let .Ok(.Play { edit }) = overlay_desk_plan(show, caller, 7, .Some(7), command) else { assert false; return }
+    let events: Vec<freemix.engine.EngineEvent> = []
+    assert freemix.engine.apply_overlay_desk(mut show, edit, mut events).is_ok()
+    // The host gave the input another source meanwhile.
+    show.inputs[2].generation += 1
+    let entry = freemix.engine.overlay_queue(show, command.channel.number)[0]
+    let seen = overlay_desk_waiting(show, entry)
+    assert seen.replaced == .Some(true) && std.json.encode(seen).contains("\"replaced\":true")
+    assert !std.json.encode(overlay_desk_input(show, entry.input)).contains("replaced")
 }

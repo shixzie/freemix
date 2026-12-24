@@ -424,6 +424,7 @@ priv fn deck_label(action: DeckAction) -> str {
             .MarkOut => "Mark out",
             .CaptureMarks { .. } => "Capture between marks",
             .CaptureLast { seconds } => "Capture last ${seconds} s",
+            .CaptureRecorded { range, .. } => "Capture ${range.in_timecode} to ${range.out_timecode} from the recordings",
             .RenameEvent { event, .. } => "Rename event ${event}",
             .DeleteEvent { event } => "Delete event ${event}",
             .Cue { input, event, .. } => "Cue event ${event} on ${input.value}",
@@ -442,6 +443,9 @@ priv fn deck_label(action: DeckAction) -> str {
         .Reel(op) => match op {
             .Set { spec } => "Save reel ${spec.id}",
             .Edit { edit } => "Edit reel ${edit.reel}",
+            .Clip { edit } => "Edit a clip of reel ${edit.reel}",
+            .Undo => "Undo the last reel change",
+            .Redo => "Redo the last reel change",
             .Delete { reel } => "Delete reel ${reel}",
             .Export { job, reel, .. } => "Queue export ${job} of reel ${reel}",
             .CancelExport { job } => "Cancel export ${job}",

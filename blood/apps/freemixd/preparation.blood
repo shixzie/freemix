@@ -112,7 +112,7 @@ pub layer InputQueue.Live: InputQueue {
 }
 
 priv fn prepare_one(request: InputRequest) -> PreparedInput
-    needs { InputQueue, std.sys.Fs, std.sys.Process, std.sys.Env } fails { MediaError } {
+    needs { InputQueue, std.sys.Fs, std.sys.Process, std.sys.Env, freemix.live_source.FileBirths } fails { MediaError } {
     let id = request.ticket.input
     if !InputQueue.current(request.ticket) { fail input_error(id, "superseded") }
     match request.source {
@@ -154,7 +154,7 @@ priv fn probe_input(id: freemix.types.InputId, kind: freemix.devices.Kind, key: 
 }
 
 priv fn complete_preparation(request: InputRequest) -> InputResult
-    needs { InputQueue, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    needs { InputQueue, std.sys.Fs, std.sys.Process, std.sys.Env, freemix.live_source.FileBirths } {
     let result: Result<PreparedInput, freemix.protocol.InputOfflineReason> = match (try prepare_one(request)) {
         .Ok(prepared) => .Ok(move prepared),
         .Err(error) => .Err(preparation_reason(error)),
@@ -162,7 +162,7 @@ priv fn complete_preparation(request: InputRequest) -> InputResult
     InputResult { ticket: request.ticket, result: move result }
 }
 
-priv fn input_worker() needs { InputQueue, std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn input_worker() needs { InputQueue, std.sys.Fs, std.sys.Process, std.sys.Env, freemix.live_source.FileBirths } {
     while InputQueue.next() is .Some(request) {
         if !InputQueue.finish(complete_preparation(request)) { break }
     }

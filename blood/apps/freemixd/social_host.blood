@@ -71,6 +71,7 @@ pub struct SocialRow {
     hidden: bool
     on_air: bool
     in_rotation: bool
+    pictures: SocialPicturesReport
 }
 
 @derive(std.Json)
@@ -101,6 +102,10 @@ priv struct SocialTitleState {
     shown: u64 = 0
     batches: u64 = 0
     issued: Option<(u64, u64)> = .None
+    /// The picture keys the title shows and those being written, one for each
+    /// image field and "" for none.
+    pictures: Vec<str> = []
+    issuing: Vec<str> = []
     retry_ms: u64 = 0
     /// Somebody else changed the title first. An operator must take it back.
     held: bool = false
@@ -110,6 +115,7 @@ priv struct SocialState {
     desk: freemix.social.ModerationDesk
     feeds: Vec<SocialFeed>
     title: SocialTitleState = SocialTitleState {}
+    pictures: freemix.social.PictureCache
     /// Wall and monotonic time at `open`. The desk refuses a clock that goes
     /// back, so its time is the first plus what has passed on the second.
     opened: Option<(u64, u64)> = .None
@@ -138,6 +144,12 @@ pub shareable service SocialDesk default SocialDesk.Off {
     fn settle(batch: u64, outcome: FeedOutcome) -> bool
     fn act(caller: freemix.ingress.CallerContext, ask: SocialAsk, now_ms: u64) fails { SocialRefusal }
     fn view(caller: freemix.ingress.CallerContext, offset: u64, now_ms: u64) -> SocialView fails { SocialRefusal }
+    /// Pictures: a read to run, its result, and what the renderer should hold.
+    fn claim_picture() -> Option<freemix.social.PictureJob>
+    fn finish_picture(id: str, result: Result<freemix.social.Picture, freemix.social.PictureFault>, now_ms: u64)
+    /// `None` while `have` is still right.
+    fn pins(have: [str]) -> Option<SocialPins>
+    fn picture(caller: freemix.ingress.CallerContext, key: str) -> freemix.social.Picture fails { SocialRefusal }
     fn close()
 }
 
@@ -159,6 +171,10 @@ pub layer SocialDesk.Off: SocialDesk {
     fn view(caller: freemix.ingress.CallerContext, offset: u64, now_ms: u64) -> SocialView fails { SocialRefusal } {
         fail SocialRefusal.Unavailable
     }
+    fn claim_picture() -> Option<freemix.social.PictureJob> { .None }
+    fn finish_picture(id: str, result: Result<freemix.social.Picture, freemix.social.PictureFault>, now_ms: u64) {}
+    fn pins(have: [str]) -> Option<SocialPins> { .None }
+    fn picture(caller: freemix.ingress.CallerContext, key: str) -> freemix.social.Picture fails { SocialRefusal } { fail SocialRefusal.Unavailable }
     fn close() {}
 }
 
@@ -207,14 +223,16 @@ priv fn social_refusal(error: freemix.social.DeskError) -> SocialRefusal {
     }
 }
 
-priv fn social_rows(rows: Vec<freemix.social.DeskRow>) -> Vec<SocialRow> {
+/// `pictures` has one entry for each row.
+priv fn social_rows(rows: Vec<freemix.social.DeskRow>, pictures: Vec<SocialPicturesReport>) -> Vec<SocialRow> {
     let out: Vec<SocialRow> = []
-    for row in rows {
+    for i in 0..rows.len() {
+        let row = rows[i]
         out.push(SocialRow {
             platform: row.message.key.provider_id.as_str(), source: row.message.key.account_id.as_str()
             message: row.message.key.message_id.as_str(), author: row.message.author_name.clone()
             handle: row.message.author_handle.clone(), body: row.message.body.clone(), at_ms: row.message.created_at.ms
-            hidden: row.hidden, on_air: row.on_air, in_rotation: row.in_rotation
+            hidden: row.hidden, on_air: row.on_air, in_rotation: row.in_rotation, pictures: pictures[i].clone()
         })
     }
     out
@@ -269,10 +287,13 @@ priv fn social_bind(link: SocialTitleLink, state: FeedSlotState, target: Option<
     for field in link.fields {
         if !(design.fields.any { have => have.0 == field && have.1 == freemix.titles.FieldType.Text }) { return (.Detached, 0) }
     }
+    for slot in link.pictures {
+        if !(design.fields.any { have => have.0 == slot.field && have.1 == freemix.titles.FieldType.Image }) { return (.Detached, 0) }
+    }
     (.Attached { generation }, design.revision)
 }
 
-priv fn social_batch(mut m: SocialState, link: SocialTitleLink, generation: u64) -> Option<FeedBatch> {
+priv fn social_batch(mut m: SocialState, link: SocialTitleLink, generation: u64, pictures: Vec<str>) -> Option<FeedBatch> {
     let values = m.desk.on_air_fields(link.mapping) catch { _ => return .None }
     let fields: Vec<freemix.titles.FieldUpdate> = []
     for (name, value) in values {
@@ -280,6 +301,11 @@ priv fn social_batch(mut m: SocialState, link: SocialTitleLink, generation: u64)
         let .Text(text) = value else { return .None }
         fields.push(freemix.titles.FieldUpdate.new(freemix.titles.FieldId.new(id), .Text(text.clone())))
     }
+    for i in 0..link.pictures.len() {
+        fields.push(freemix.titles.FieldUpdate.new(link.pictures[i].field, .Image(social_picture_uri(pictures[i]))))
+    }
+    m.title.issuing = pictures.clone()
+    social_pin(mut m)
     m.title.batches += 1
     let id = SOCIAL_BATCH_BASE + m.title.batches
     m.title.issued = .Some((id, m.desk.on_air_generation()))
@@ -315,7 +341,10 @@ priv fn social_reports(m: SocialState, launch: SocialLaunch, now_ms: u64) -> Vec
 priv fn social_state(launch: SocialLaunch) -> std.sync.Mutex<SocialState> {
     let feeds: Vec<SocialFeed> = []
     for source in launch.sources { feeds.push(SocialFeed { schedule: freemix.social.SocialSchedule.new(source.interval_ms) }) }
-    std.sync.Mutex.new(SocialState { desk: launch.desk.clone(), feeds })
+    std.sync.Mutex.new(SocialState {
+        desk: launch.desk.clone(), feeds, pictures: freemix.social.PictureCache.new(freemix.social.PictureLimits {})
+        title: SocialTitleState { pictures: social_blank_pictures(launch) }
+    })
 }
 
 pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
@@ -391,9 +420,11 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
         let .Some(link) = launch.title else { return .None }
         state.with { mut m =>
             let .Attached { generation } = m.title.slot else { return Option<FeedBatch>.None }
-            if m.closed || m.title.held || m.title.issued.is_some() || now_ms < m.title.retry_ms ||
-                m.title.shown == m.desk.on_air_generation() { return Option<FeedBatch>.None }
-            social_batch(mut m, link, generation)
+            if m.closed || m.title.held || m.title.issued.is_some() || now_ms < m.title.retry_ms { return Option<FeedBatch>.None }
+            // A picture that arrives late is a write of its own.
+            let pictures = social_title_pictures(mut m, launch, link, now_ms)
+            if m.title.shown == m.desk.on_air_generation() && m.title.pictures == pictures { return Option<FeedBatch>.None }
+            social_batch(mut m, link, generation, pictures)
         }
     }
 
@@ -406,11 +437,17 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
                 .Applied { revision } => {
                     m.title.revision = revision
                     m.title.shown = generation
+                    m.title.pictures = m.title.issuing.clone()
                 }
                 .Conflict | .Refused => m.title.held = true
                 .NotSubmitted => m.title.retry_ms = m.now_ms.saturating_add(SOCIAL_TITLE_RETRY_MS)
-                .Detached => m.title.slot = .Detached
+                .Detached => {
+                    m.title.slot = .Detached
+                    m.title.pictures = social_blank_pictures(launch)
+                }
             }
+            m.title.issuing = []
+            social_pin(mut m)
             true
         }
     }
@@ -447,17 +484,38 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
         let role = social_role(caller.role)
         if role == .Viewer { fail SocialRefusal.Denied }
         let produce = role >= freemix.social.Role.Producer
-        let (sources, title, start, waiting, pending, approved, blocked) = state.with { m =>
+        let (sources, title, start, waiting, pending, approved, blocked, waiting_pictures, approved_pictures) = state.with { mut m =>
             let count = m.desk.pending_len()
             let from = if offset < count { offset } else { 0 }
             let barred: Vec<freemix.social.BlockedRow> = if produce { m.desk.blocked_page() } else { [] }
+            let queue = m.desk.pending_page(from, SOCIAL_PAGE_ROWS)
+            let decided = m.desk.approved_page(SOCIAL_PAGE_ROWS)
+            let queue_pictures = social_page_pictures(mut m, launch, queue, now_ms)
+            let decided_pictures = social_page_pictures(mut m, launch, decided, now_ms)
             (social_reports(m, launch, now_ms), social_title_token(launch, m.title), from, count,
-                m.desk.pending_page(from, SOCIAL_PAGE_ROWS), m.desk.approved_page(SOCIAL_PAGE_ROWS), barred)
+                queue, decided, barred, queue_pictures, decided_pictures)
         }
         SocialView {
-            sources, title, offset: start, waiting, pending: social_rows(pending), approved: social_rows(approved)
+            sources, title, offset: start, waiting, pending: social_rows(pending, waiting_pictures)
+            approved: social_rows(approved, approved_pictures)
             blocked: social_blocked(blocked), moderate: true, produce
         }
+    }
+
+    fn claim_picture() -> Option<freemix.social.PictureJob> {
+        state.with { mut m => if m.closed { Option<freemix.social.PictureJob>.None } else { m.pictures.claim() } }
+    }
+
+    fn finish_picture(id: str, result: Result<freemix.social.Picture, freemix.social.PictureFault>, now_ms: u64) {
+        state.with { mut m => m.pictures.finish(id, result, now_ms) }
+    }
+
+    fn pins(have: [str]) -> Option<SocialPins> { state.with { m => social_pins(m, have) } }
+
+    fn picture(caller: freemix.ingress.CallerContext, key: str) -> freemix.social.Picture fails { SocialRefusal } {
+        if social_role(caller.role) == .Viewer { fail SocialRefusal.Denied }
+        let found = state.with { m => m.pictures.picture(key) }
+        found ?? fail SocialRefusal.Gone
     }
 
     fn close() { state.with { mut m => m.closed = true } }

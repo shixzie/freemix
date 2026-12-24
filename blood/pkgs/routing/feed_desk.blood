@@ -3,24 +3,26 @@ namespace freemix.routing
 // Data feed control for the CLI and the Studio console: the grammar, the
 // binding of a change to the status the operator saw, and the text.
 
-pub const FEED_BOARD_USAGE: str = "feeds | feeds sources | feed resume ID revision:N | feed row ID ROW | feed first|last|next|previous ID | feed key ID VALUE [column:NAME] | feed refresh ID"
+pub const FEED_BOARD_USAGE: str = "feeds | feeds sources | feed preview ID [ROW] | feed resume ID revision:N | feed row ID ROW | feed first|last|next|previous ID | feed key ID VALUE [column:NAME] | feed refresh ID"
 
 @derive(Eq, Show)
 pub enum FeedBoardAction {
     Help
     Mappings
     Sources
+    Preview { mapping: str, row: Option<u64> }
     Change { mapping: str, change: freemix.protocol.FeedDeskChange }
 }
 
-/// The least role. The daemon also refuses changes from browsers, and from
+/// The least role. A preview shows values, so it needs the role that may
+/// write them. The daemon also refuses changes from browsers, and from
 /// Operator, which may only read.
 pub fn FeedBoardAction.role(action: FeedBoardAction) -> freemix.protocol.Role {
-    match action { .Change { .. } => .Graphics, .Help => .Viewer, _ => .Operator }
+    match action { .Change { .. } | .Preview { .. } => .Graphics, .Help => .Viewer, _ => .Operator }
 }
 
 pub fn feed_board_help() -> str {
-    "  ${FEED_BOARD_USAGE}\n    ROW counts from 0. Resume lets the feed overwrite the title as it is at revision N; `feeds` shows it as title=N.\n    Row changes last until the daemon restarts.\n"
+    "  ${FEED_BOARD_USAGE}\n    ROW counts from 0. Preview shows what the title would get, and sends nothing to it. Resume lets the feed overwrite the title as it is at revision N; `feeds` shows it as title=N.\n    Row changes last until the daemon restarts.\n"
 }
 
 /// Whether `parse_feed_board` takes this line.
@@ -37,6 +39,16 @@ pub fn parse_feed_board(words: [str]) -> FeedBoardAction fails { Usage } {
         fail problem(FEED_BOARD_USAGE)
     }
     if count < 3 { fail problem(FEED_BOARD_USAGE) }
+    if words[1] == "preview" {
+        if count > 4 { fail problem(FEED_BOARD_USAGE) }
+        if !freemix.protocol.feed_desk_id(words[2]) { fail problem("ID must be a mapping shown by `feeds`") }
+        let row: Option<u64> = .None
+        if count == 4 {
+            row = freemix.protocol.parse_canonical_u64(words[3])
+            if row is .None || (row ?? 0) > freemix.protocol.MAX_FEED_ROW { fail problem("ROW must be a whole number from 0 to ${freemix.protocol.MAX_FEED_ROW}") }
+        }
+        return .Preview { mapping: words[2].clone(), row }
+    }
     let change: freemix.protocol.FeedDeskChange = match words[1] {
         "resume" if count == 4 => {
             if !words[3].starts_with("revision:") { fail problem(FEED_BOARD_USAGE) }
@@ -127,10 +139,40 @@ priv fn feed_source_text(row: freemix.protocol.FeedDeskSource) -> str {
     out.push(" rows=${d.rows} columns=${d.columns} revision=${d.revision} reads=${d.reads} failures=${d.failures}")
     if d.fault is .Some(code) { out.push(" fault=${code}") }
     if d.age_ms is .Some(ms) { out.push(" age=${ms}ms") }
+    if d.failed_ms is .Some(ms) { out.push(" last_failure=${ms}ms") }
+    if d.alarm == .Some(true) { out.push(" ALARM=stale_on_title") }
     if d.refused_pushes > 0 { out.push(" refused_pushes=${d.refused_pushes}") }
     if d.reading { out.push(" reading") }
     else if d.next_read_ms is .Some(ms) { out.push(" next=${ms}ms") }
     out.push("\n")
+    out
+}
+
+/// Text from a feed on one line, in quotes, without control characters.
+priv fn feed_quoted(text: str) -> str {
+    let out = "\""
+    for c: u32 in text.chars() { if c >= 32 && c != 34 && !(c >= 127 && c < 160) { out.push(std.text.from_scalar(c)) } else { out.push(" ") } }
+    out.push("\"")
+    out
+}
+
+/// What a title would get, field by field.
+pub fn feed_preview_text(p: freemix.protocol.FeedDeskPreview) -> str {
+    if !p.ready { return "preview ${p.mapping} waiting\n" }
+    let place = if p.row is .Some(n) { "row=${n}" } else if p.asked is .Some(n) { "no row ${n}" } else { "no row" }
+    let out = "preview ${p.mapping} ${place} rows=${p.rows}"
+    if p.stale { out.push(" stale") }
+    if !p.writes { out.push(" WITHHELD") }
+    out.push("\n")
+    for f in p.fields {
+        out.push("    field ${f.field}")
+        if !f.name.is_empty() { out.push(" ${feed_quoted(f.name)}") }
+        out.push(" ${f.status}")
+        if f.value is .Some(text) { out.push(" ${feed_quoted(text)}") }
+        if f.shown is .Some(text) && f.shown != f.value { out.push(" now ${feed_quoted(text)}") }
+        out.push("\n")
+    }
+    if p.more_fields > 0 { out.push("    and ${p.more_fields} more fields\n") }
     out
 }
 
@@ -150,6 +192,7 @@ pub fn feed_board_text(msg: freemix.protocol.FeedDeskMessage) -> str {
             out
         },
         .Taken { mapping, serial } => "feed ${mapping} change=${serial}:waiting\n",
+        .Preview { preview } => feed_preview_text(preview),
         .Refused { fault } => "Refused: ${fault.message()}\n",
     }
 }

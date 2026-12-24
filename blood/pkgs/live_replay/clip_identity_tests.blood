@@ -1,0 +1,145 @@
+namespace freemix.live_replay
+
+priv fn ci_ids(s: freemix.protocol.ReelStatusMessage) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in s.reels { for c in r.spec.clips { out.push(c.id ?? 0) } }
+    out
+}
+
+priv fn ci_edit(reel: u64, clip: freemix.protocol.ReelClipRef, change: freemix.protocol.ReelClipChange) -> freemix.protocol.ReelOperation {
+    .Clip { edit: freemix.protocol.ReelClipEdit { reel, clip, change } }
+}
+
+priv fn ci_whole(clips: Vec<freemix.protocol.ReelClip>, read: u64) -> freemix.protocol.ReelOperation {
+    .Edit { edit: freemix.protocol.ReelEdit { reel: 5, base: .Read { fingerprint: read }, name: "best 5", clips: clips.clone() } }
+}
+
+priv fn ci_reel(id: u64) -> ReplayAnswer { .Done(.Reel(freemix.replay.ReelId { value: id })) }
+
+test "clip identity: clips keep their IDs when others move, go, come back and after a restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            feed(mut w, 0, 60)
+            assert tell(mut w, .CaptureLast { seconds: 5 }) is .Done(.Event(_))
+            // Three clips that look the same: only an ID can tell them apart.
+            let same = wire_clip(1, 1, 100, 0)
+            assert tell_reel(mut w, "/t", .Set { spec: wire_spec(5, [same, same, same]) }) == ci_reel(5)
+            assert ci_ids(reels_now("/t")?) == [1u64, 2, 3]
+            assert tell_reel(mut w, "/t", ci_edit(5, .Id { id: 3 }, .Move { to: 0 })) == ci_reel(5)
+            assert ci_ids(reels_now("/t")?) == [3u64, 1, 2]
+            assert tell_reel(mut w, "/t", ci_edit(5, .Id { id: 1 }, .Remove)) == ci_reel(5)
+            assert ci_ids(reels_now("/t")?) == [3u64, 2]
+            // New settings are the same clip.
+            assert tell_reel(mut w, "/t", ci_edit(5, .Id { id: 2 }, .Replace { clip: wire_clip(1, 2, 50, 0) })) == ci_reel(5)
+            let replaced = reels_now("/t")?.reels[0].spec.clips[1]
+            assert replaced.id == .Some(2) && replaced.angle == wid(2) && replaced.speed_percent == 50
+
+            // Undo brings the removed clip back as itself, and redo removes it again.
+            assert tell_reel(mut w, "/t", .Undo) == ci_reel(5) && tell_reel(mut w, "/t", .Undo) == ci_reel(5)
+            assert ci_ids(reels_now("/t")?) == [3u64, 1, 2]
+            assert tell_reel(mut w, "/t", .Redo) == ci_reel(5)
+            assert ci_ids(reels_now("/t")?) == [3u64, 2]
+            // A deleted ID is not given to a new clip.
+            assert tell_reel(mut w, "/t", .Set { spec: wire_spec(6, [same]) }) == ci_reel(6)
+            assert ci_ids(reels_now("/t")?) == [3u64, 2, 4]
+            // The new change ended what could be redone.
+            assert refused(tell_reel(mut w, "/t", .Redo))
+            assert tell_reel(mut w, "/t", .Delete { reel: 6 }) == .Done(.Done)
+            stop_worker(mut w)?
+
+            let again = mount_worker(c)?
+            report_view(mut again, 0, true)
+            assert ci_ids(reels_now("/t")?) == [3u64, 2]
+            // The desk itself does not restart, so the action goes to the worker.
+            assert act_on(mut again, .ProtectReel { id: .None, name: "next", timeline: reel_of(1)? })? is .Reel(_)
+            again.stale = true
+            report_view(mut again, 0, true)
+            assert ci_ids(reels_now("/t")?) == [3u64, 2, 5]
+        }
+    }
+}
+
+test "clip identity: undoing a new or deleted reel removes it or brings its clips back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            feed(mut w, 0, 60)
+            assert tell(mut w, .CaptureLast { seconds: 5 }) is .Done(.Event(_))
+            assert refused(tell_reel(mut w, "/t", .Undo))
+            assert tell_reel(mut w, "/t", .Set { spec: wire_spec(5, [wire_clip(1, 1, 100, 0), wire_clip(1, 2, 100, 0)]) }) == ci_reel(5)
+            assert tell_reel(mut w, "/t", .Delete { reel: 5 }) == .Done(.Done)
+            assert reels_now("/t")?.reels.is_empty()
+            assert tell_reel(mut w, "/t", .Undo) == ci_reel(5)
+            assert ci_ids(reels_now("/t")?) == [1u64, 2]
+            assert tell_reel(mut w, "/t", .Undo) == ci_reel(5)
+            assert reels_now("/t")?.reels.is_empty()
+            // The event went while no reel used it, so the reel cannot come back.
+            assert tell(mut w, .DeleteEvent { event: 1 }) == .Done(.Done)
+            assert refused(tell_reel(mut w, "/t", .Redo)) && reels_now("/t")?.reels.is_empty()
+        }
+    }
+}
+
+test "clip identity: a clip is named by its ID or by its position in the reel that was read" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            feed(mut w, 0, 60)
+            assert tell(mut w, .CaptureLast { seconds: 5 }) is .Done(.Event(_))
+            let (a, b, d) = (wire_clip(1, 1, 100, 0), wire_clip(1, 2, 50, 4), wire_clip(1, 1, 25, 0))
+            assert tell_reel(mut w, "/t", .Set { spec: wire_spec(5, [a, b, d]) }) == ci_reel(5)
+            let read = reels_now("/t")?.reels[0].spec.fingerprint()
+            let last = freemix.protocol.ReelClipRef.Position { position: 2, fingerprint: read }
+            assert tell_reel(mut w, "/t", ci_edit(5, last, .Move { to: 0 })) == ci_reel(5)
+            assert ci_ids(reels_now("/t")?) == [3u64, 1, 2]
+            // Position 2 is another clip now. The ID still finds the one that was meant.
+            assert refused(tell_reel(mut w, "/t", ci_edit(5, last, .Remove)))
+            assert tell_reel(mut w, "/t", ci_edit(5, .Id { id: 3 }, .Remove)) == ci_reel(5)
+            assert ci_ids(reels_now("/t")?) == [1u64, 2]
+            for bad in [ci_edit(5, .Id { id: 3 }, .Remove), ci_edit(5, .Id { id: 9 }, .Move { to: 0 }), ci_edit(5, .Id { id: 1 }, .Move { to: 2 }),
+                ci_edit(4, .Id { id: 1 }, .Remove), ci_edit(5, .Id { id: 1 }, .Replace { clip: wire_clip(9, 1, 100, 0) })] {
+                assert refused(tell_reel(mut w, "/t", bad))
+            }
+            // Moved to the front, a clip has nothing to dissolve from. The only clip is never removed.
+            assert tell_reel(mut w, "/t", ci_edit(5, .Id { id: 2 }, .Move { to: 0 })) == ci_reel(5)
+            let s = reels_now("/t")?
+            assert ci_ids(s) == [2u64, 1] && s.reels[0].spec.clips[0].dissolve_frames == 0
+            assert tell_reel(mut w, "/t", ci_edit(5, .Id { id: 1 }, .Remove)) == ci_reel(5)
+            assert refused(tell_reel(mut w, "/t", ci_edit(5, .Id { id: 2 }, .Remove)))
+        }
+    }
+}
+
+test "clip identity: whole edits keep the IDs they name, and clients without IDs keep working" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            feed(mut w, 0, 60)
+            assert tell(mut w, .CaptureLast { seconds: 5 }) is .Done(.Event(_))
+            let (a, b) = (wire_clip(1, 1, 100, 0), wire_clip(1, 2, 50, 0))
+            assert tell_reel(mut w, "/t", .Set { spec: wire_spec(5, [a, b]) }) == ci_reel(5)
+            let seen = reels_now("/t")?.reels[0].spec.clone()
+            // An older client's fingerprint, made without IDs, is the same.
+            assert seen.fingerprint() == wire_spec(5, [a, b]).fingerprint()
+            // Without IDs: swapped clips are found by what they show.
+            assert tell_reel(mut w, "/t", ci_whole([b, a], seen.fingerprint())) == ci_reel(5)
+            assert ci_ids(reels_now("/t")?) == [2u64, 1]
+            // With IDs: one named clip changed its angle, and one is new.
+            let now = reels_now("/t")?.reels[0].spec.clone()
+            let kept = freemix.protocol.ReelClip { id: .Some(2), ..wire_clip(1, 1, 75, 0) }
+            assert tell_reel(mut w, "/t", ci_whole([wire_clip(1, 2, 100, 0), kept], now.fingerprint())) == ci_reel(5)
+            let mixed = ci_ids(reels_now("/t")?)
+            assert mixed[1] == 2 && mixed[0] != 2
+            // An ID that this reel does not have is refused, not adopted.
+            let latest = reels_now("/t")?.reels[0].spec.clone()
+            let foreign = freemix.protocol.ReelClip { id: .Some(77), ..a }
+            assert refused(tell_reel(mut w, "/t", ci_whole([foreign], latest.fingerprint())))
+            assert reels_now("/t")?.reels[0].spec == latest
+        }
+    }
+}

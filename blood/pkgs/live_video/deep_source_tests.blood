@@ -1,0 +1,114 @@
+namespace freemix.live_video
+
+/// `dp_camera` as the reader delivers it: the same codes, packed in 16 bits.
+priv fn ds_clip(base: u64 = 300) -> freemix.render.SourceFrame {
+    let data: Vec<u8> = Vec.with_capacity<u8>(W * H * 8)
+    for y in 0..H {
+        for x in 0..W {
+            data.push(255)
+            data.push(255)
+            dp_push(mut data, dp_code(x, y, base))
+            for _ in 0..2 { dp_push(mut data, 512) }
+        }
+    }
+    fl_frame(2, .Ayuv64, W, H, freemix.types.BT709_LIMITED, move data)
+}
+
+test "deep source: a packed 16-bit clip keeps every 10-bit code through a scene, a hold and an alias" {
+    let (show, project) = dp_scene()
+    add_alias(mut show, 21, alias_kind(2))
+    let cache = dp_deep()
+    let want = dp_camera().frame.data
+    let sources = [ds_clip()]
+    assert dp_ten(mut cache, show, project, sources, .Program)? == want
+    assert dp_ten(mut cache, show, project, sources, .Input(vid(21)))? == want
+    // A clip that is held itself is kept in its own 16-bit codes, at half the bytes of light.
+    show.inputs[1].frozen = true
+    cache.reconcile_holds(show, project, sources)
+    assert cache.paused[0].image is .Ok(.Codes(f)) && f.format.pixel == .Ayuv64
+    assert cache.paused[0].image is .Ok(kept) && held_bytes(kept) == W * H * DEEP_PIXEL_BYTES
+    assert dp_ten(mut cache, show, project, [ds_clip(500)], .Program)? == want
+}
+
+test "deep source: parts of a show that work in 8 bits get the clip rounded once" {
+    let (show, project) = dp_scene()
+    let clip = ds_clip()
+    let codes = frame_codes(clip.frame.clone())?
+    assert codes.format.pixel == .Rgba8 && codes.data.len() == W * H * 4 && codes.pts_ns == 5 && codes.duration_ns == 1
+    // Within one code of the exact level, and not cut to the code below.
+    let light = dp_light(mut Cache.new(), show, project, [clip.clone()], .Input(vid(2)))?
+    let signal = freemix.color.FloatSignal.new(live_float().color, .Straight)
+    signal.encode_row(mut light)
+    let total = 0.0f64
+    for i in 0..light.len() {
+        let error = codes.data[i].to_f64() - std.f64.clamp(light[i].to_f64(), 0.0, 1.0) * 255.0
+        assert error.abs() <= 1.01
+        total += error
+    }
+    assert (total / light.len().to_f64()).abs() < 0.05
+    // Without linear video, in a key and fill, and through an alias.
+    assert render(mut Cache.new(), show, project, [clip.clone()], .Input(vid(2)), W, H)?.data == codes.data
+    let pair = render_key_fill(mut dp_deep(), show, project, [clip.clone()], vid(2), KeyFillLook {}, W, H)?
+    assert pair.fill.data == codes.data
+    for v in pair.key.data { assert v == 255 }
+    add_alias(mut show, 21, alias_kind(2))
+    assert render(mut Cache.new(), show, project, [clip.clone()], .Input(vid(21)), W, H)?.data == codes.data
+    // RGBA8 comes back untouched, and a frame of the wrong length is refused.
+    assert frame_codes(codes.clone())?.data == codes.data
+    let short = clip.clone()
+    short.frame.data.truncate(8)
+    assert (try render(mut Cache.new(), show, project, [short], .Input(vid(2)), W, H)) is .Err(.InvalidFrame(2))
+}
+
+test "deep source: PQ and HLG clips are mapped to SDR in an 8-bit show as in a linear one" {
+    let (show, project) = dp_scene()
+    for color in [DEEP_HLG, DEEP_PQ] {
+        let clip = ds_clip()
+        clip.frame.format.color = color
+        let linear = render(mut dp_deep(), show, project, [clip.clone()], .Input(vid(2)), W, H)?
+        assert render(mut Cache.new(), show, project, [clip], .Input(vid(2)), W, H)?.data == linear.data
+    }
+}
+
+test "deep output: every route gives P010 of the size asked, also a MultiView and a picture that fell back" {
+    let (show, project) = out_rig([(grid([.Program, .Preview, .Input { input: vid(3) }, .Output { slot: 2 }]), .All), (.Preview, .Clean)])
+    show.inputs[1].source = .Device { stable_key: "cam" }
+    let sources = [ds_clip()]
+    let cache = dp_deep()
+    let options = deep_options(DEEP_SDR)
+    let bus = render_deep(mut cache, show, project, sources, .Bus(.Preview), W, H, options)?
+    let same = render_deep(mut cache, show, project, sources, .Output(oid(2)), W, H, options)?
+    assert bus.format.pixel == .P010 && bus.format.color == DEEP_SDR && bus.data == same.data
+    assert cache.linear.pictures == 2 && cache.linear.fallbacks == 0
+    // The wall is the 8-bit one, in the encoder's codes.
+    let wall = render_deep(mut cache, show, project, sources, .Output(oid(1)), W, H, options)?
+    assert wall.format.pixel == .P010 && wall.data.len() == W * H * 3
+    let eight = render_output(mut dp_deep(), show, project, sources, oid(1), W, H)?
+    for i in 0..W * H {
+        let y = ((wall.data[i * 2].to_u32() | (wall.data[i * 2 + 1].to_u32() << 8)) >> 6).to_f64()
+        let luma = eight.data[i * 4].to_f64() * 0.2126 + eight.data[i * 4 + 1].to_f64() * 0.7152 + eight.data[i * 4 + 2].to_f64() * 0.0722
+        assert (y - (64.0 + luma / 255.0 * 876.0)).abs() <= 1.1
+    }
+    // OMT still learns that it cannot have a deep wall.
+    assert (try render_output_float(mut cache, show, project, sources, oid(1), W, H, options)).is_err()
+    // A missing source is not drawn as something else.
+    show.inputs[0].source = .Device { stable_key: "gone" }
+    assert (try render_deep(mut cache, show, project, [], .Bus(.Input(vid(1))), W, H, options)) is .Err(.ProviderRequired(1))
+}
+
+test "deep source: a virtual set keeps the levels of a 10-bit wall and light above white" {
+    let (show, project, set) = vs_rig([vs_wall()].to_vec())
+    show.inputs[0].source = .Device { stable_key: "clip" }
+    show.virtual_sets.push(set)
+    show.inputs[2].source = .Scene { scene: show.scenes[0].id }
+    let clip = ds_clip()
+    clip.input = 1
+    let sources = [clip.clone()]
+    let plain = dp_light(mut Cache.new(), show, project, sources, .Input(vid(1)))?
+    let seen = dp_light(mut Cache.new(), show, project, sources, .Input(vid(3)))?
+    // At the wide preset the wall fills the set, so nothing may change.
+    for i in 0..plain.len() { assert dp_near(plain[i], seen[i]) }
+    let peak = 0.0f32
+    for v in seen { peak = std.f32.max(peak, v) }
+    assert peak > 1.1
+}

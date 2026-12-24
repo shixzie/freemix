@@ -1,0 +1,221 @@
+/// One guest's call: the WebRTC session and the four FFmpeg children behind it. The owner moves
+/// datagrams, gives the return and takes what the guest sends.
+namespace freemix.guest_media
+
+/// Keyframes cost several pictures' worth of bits, so wishes closer than this share one.
+priv const KEYFRAME_EVERY_MS: u64 = 500
+/// How long a browser's estimate must differ before the encoder is started again for it.
+priv const LESS_AFTER_MS: u64 = 2_000
+priv const MORE_AFTER_MS: u64 = 10_000
+priv const LEAST_BITRATE_BPS: u64 = 150_000
+
+@derive(Copy, Eq, Show)
+pub struct CallMedia {
+    /// The guest's camera as the studio wants it.
+    pub picture: PictureShape
+    /// The return as the studio gives it, and at best.
+    pub feed: PictureFeed
+    pub quality: PictureQuality
+}
+
+priv struct Lane {
+    mid: str
+    payload_type: u8
+}
+
+pub struct GuestCall {
+    priv session: freemix.network.WebrtcSession
+    priv sound: Option<Lane>
+    priv sight: Option<Lane>
+    // None or one of each: an element can be changed in its place, an `Option`'s value cannot.
+    priv voice_in: Vec<VoiceIn>
+    priv picture_in: Vec<PictureIn>
+    priv voice_out: Vec<VoiceOut>
+    priv picture_out: Vec<PictureOut>
+    priv best: PictureQuality
+    /// What the guest sends is taken only while these are set.
+    priv hears: bool
+    priv sees: bool
+    priv forced_ms: Option<u64>
+    priv wish: bool
+    /// Since when the estimate asks for less, or allows more.
+    priv less_ms: Option<u64>
+    priv more_ms: Option<u64>
+}
+
+/// Answers an offer. Children start once the guest is connected, not for an offer alone.
+pub fn GuestCall.accept(
+    offer: str, config: freemix.network.WebrtcSessionConfig, media: CallMedia, secrets: freemix.network.WebrtcSessionSecrets,
+    move identity: freemix.network.DtlsIdentity, move entropy: freemix.network.DtlsEntropy, now_ms: u64,
+) -> GuestCall fails { freemix.network.WebrtcSdpError } {
+    let session = freemix.network.WebrtcSession.accept(offer, config, secrets, move identity, move entropy, now_ms)?
+    let sound: Option<Lane> = .None
+    let sight: Option<Lane> = .None
+    let voice_in: Vec<VoiceIn> = []
+    let picture_in: Vec<PictureIn> = []
+    let voice_out: Vec<VoiceOut> = []
+    let picture_out: Vec<PictureOut> = []
+    let bad = freemix.network.WebrtcSdpError.InvalidMediaLine
+    // One microphone and one camera; further sections stay silent.
+    for s in session.sections() {
+        let lane = Lane { mid: s.mid.clone(), payload_type: s.payload_type }
+        if s.codec == .Opus {
+            if sound is .Some(_) { continue }
+            sound = .Some(lane)
+            if s.receives { voice_in.push(VoiceIn.new() catch { _ => fail bad }) }
+            if s.sends { voice_out.push(VoiceOut.new()) }
+        } else {
+            if sight is .Some(_) { continue }
+            sight = .Some(lane)
+            if s.receives { picture_in.push(PictureIn.new(s.codec, media.picture) catch { _ => fail bad }) }
+            if s.sends { picture_out.push(PictureOut.new(s.codec, media.feed, media.quality) catch { _ => fail bad }) }
+        }
+    }
+    GuestCall {
+        session: move session, sound, sight, voice_in, picture_in, voice_out, picture_out, best: media.quality, hears: true, sees: true,
+        forced_ms: .None, wish: false, less_ms: .None, more_ms: .None,
+    }
+}
+
+pub fn GuestCall.answer(c: GuestCall) -> str { c.session.answer() }
+pub fn GuestCall.connected(c: GuestCall) -> bool { c.session.connected() }
+pub fn GuestCall.ended(c: GuestCall) -> Option<freemix.network.WebrtcEnd> { c.session.ended() }
+pub fn GuestCall.stats(c: GuestCall) -> freemix.network.WebrtcSessionStats { c.session.stats() }
+pub fn GuestCall.ice_state(c: GuestCall) -> freemix.network.IceLiteState { c.session.ice_state() }
+pub fn GuestCall.dtls_state(c: GuestCall) -> freemix.network.DtlsState { c.session.dtls_state() }
+
+priv fn call_events(mut c: GuestCall, now_ms: u64, events: Vec<freemix.network.WebrtcSessionEvent>) -> () {
+    for e in events {
+        match e {
+            .KeyframeWanted { .. } => { c.wish = true }
+            .Media { mid, packet } => {
+                if c.sound is .Some(lane) && lane.mid == mid {
+                    if !c.hears { continue }
+                    for i in 0..c.voice_in.len() { c.voice_in[i].packet(now_ms, packet) }
+                } else if c.sight is .Some(lane) && lane.mid == mid {
+                    if !c.sees { continue }
+                    for i in 0..c.picture_in.len() { c.picture_in[i].packet(now_ms, packet) }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Takes the guest's microphone from now on, or refuses it before it is decoded. Either way what
+/// came before is forgotten.
+pub fn GuestCall.hear(mut c: GuestCall, on: bool) -> () needs { freemix.process.Processes } {
+    c.hears = on
+    for i in 0..c.voice_in.len() { c.voice_in[i].flush() }
+}
+/// The same for the camera.
+pub fn GuestCall.see(mut c: GuestCall, on: bool) -> () needs { freemix.process.Processes } {
+    c.sees = on
+    for i in 0..c.picture_in.len() { c.picture_in[i].flush() }
+}
+/// Drops return sound, or pictures, that were given and not sent yet.
+pub fn GuestCall.cut_voice(mut c: GuestCall) -> () needs { freemix.process.Processes } { for i in 0..c.voice_out.len() { c.voice_out[i].flush() } }
+pub fn GuestCall.cut_picture(mut c: GuestCall) -> () needs { freemix.process.Processes } { for i in 0..c.picture_out.len() { c.picture_out[i].flush() } }
+pub fn GuestCall.heard_ms(c: GuestCall) -> u64 { c.session.heard_ms() }
+pub fn GuestCall.knows(c: GuestCall, from: freemix.network.RtcAddress, now_ms: u64) -> bool { c.session.knows(from, now_ms) }
+
+/// Takes one datagram from the socket.
+pub fn GuestCall.receive(mut c: GuestCall, now_ms: u64, from: freemix.network.RtcAddress, bytes: [u8]) -> Vec<freemix.network.WebrtcSend> {
+    let out = c.session.receive(now_ms, from, bytes)
+    call_events(mut c, now_ms, out.events)
+    out.sends
+}
+
+/// Follows the browser's own estimate of what the line takes (REMB). A new rate restarts the
+/// encoder, so it waits for the estimate to hold.
+priv fn call_adapt(mut c: GuestCall, now_ms: u64) needs { freemix.process.Processes } {
+    let .Some(line) = c.session.stats().bandwidth_bps else { return }
+    if c.picture_out.is_empty() { return }
+    let q = c.picture_out[0].quality
+    let room = std.num.min(std.num.max((line * 8 / 10).saturating_sub(96_000), LEAST_BITRATE_BPS), c.best.bitrate_bps)
+    c.less_ms = if room * 10 < q.bitrate_bps * 7 { .Some(c.less_ms ?? now_ms) } else { .None }
+    c.more_ms = if room * 10 > q.bitrate_bps * 13 { .Some(c.more_ms ?? now_ms) } else { .None }
+    let less = c.less_ms is .Some(since) && now_ms >= since + LESS_AFTER_MS
+    let more = c.more_ms is .Some(since) && now_ms >= since + MORE_AFTER_MS
+    if less || more {
+        c.picture_out[0].set_quality(PictureQuality { width: q.width, height: q.height, bitrate_bps: room, rate: q.rate })
+        c.less_ms = .None
+        c.more_ms = .None
+    }
+}
+
+/// Runs timers and children. Call it at least every 10 ms.
+pub fn GuestCall.step(mut c: GuestCall, now_ms: u64) -> Vec<freemix.network.WebrtcSend> needs { freemix.process.Processes, std.sys.Env } {
+    let due = c.session.tick(now_ms)
+    call_events(mut c, now_ms, due.events)
+    let sends = due.sends
+    if !c.session.connected() || c.session.ended() is .Some(_) { return sends }
+    if c.hears { for i in 0..c.voice_in.len() { c.voice_in[i].pump(now_ms) } }
+    if c.sound is .Some(lane) && c.voice_out.len() > 0 {
+        for o in c.voice_out[0].pump(now_ms) {
+            if c.session.send(now_ms, lane.mid, lane.payload_type, o.timestamp, o.marker, o.payload.view_of()) is .Some(x) { sends.push(x) }
+        }
+    }
+    let .Some(lane) = c.sight else { return sends }
+    let mid = lane.mid.clone()
+    if c.sees && c.picture_in.len() > 0 {
+        c.picture_in[0].pump(now_ms)
+        let missing = c.picture_in[0].missing(now_ms)
+        // The session spaces these requests itself.
+        if c.picture_in[0].needs_keyframe() { for x in c.session.request_keyframe(now_ms, mid).sends { sends.push(x.clone()) } }
+        if missing.len() > 0 { for x in c.session.request_packets(now_ms, mid, missing).sends { sends.push(x.clone()) } }
+    }
+    if c.picture_out.len() > 0 {
+        if c.wish && (c.forced_ms is .None || (c.forced_ms ?? 0) + KEYFRAME_EVERY_MS <= now_ms) {
+            c.picture_out[0].force_keyframe()
+            c.forced_ms = .Some(now_ms)
+            c.wish = false
+        }
+        for o in c.picture_out[0].pump(now_ms) {
+            if c.session.send(now_ms, mid, lane.payload_type, o.timestamp, o.marker, o.payload.view_of()) is .Some(x) { sends.push(x) }
+        }
+    }
+    call_adapt(mut c, now_ms)
+    sends
+}
+
+/// The guest's sound since the last call: mono at 48 kHz.
+pub fn GuestCall.voice(mut c: GuestCall) -> Vec<f32> { if c.voice_in.is_empty() { [] } else { c.voice_in[0].take() } }
+/// The guest's pictures since the last call, in the shape asked for.
+pub fn GuestCall.pictures(mut c: GuestCall) -> Vec<Vec<u8>> { if c.picture_in.is_empty() { [] } else { c.picture_in[0].take() } }
+/// The guest's own mix: interleaved stereo at 48 kHz.
+pub fn GuestCall.give_voice(mut c: GuestCall, now_ms: u64, samples: [f32]) -> () { for i in 0..c.voice_out.len() { c.voice_out[i].give(now_ms, samples) } }
+pub fn GuestCall.give_picture(mut c: GuestCall, now_ms: u64, picture: [u8]) -> () { for i in 0..c.picture_out.len() { c.picture_out[i].give(now_ms, picture) } }
+
+/// Ends the call: tells the guest, and ends every child.
+pub fn GuestCall.close(mut c: GuestCall, now_ms: u64) -> Vec<freemix.network.WebrtcSend> needs { freemix.process.Processes } {
+    for i in 0..c.voice_in.len() { c.voice_in[i].close() }
+    for i in 0..c.picture_in.len() { c.picture_in[i].close() }
+    for i in 0..c.voice_out.len() { c.voice_out[i].close() }
+    for i in 0..c.picture_out.len() { c.picture_out[i].close() }
+    c.session.close(now_ms).sends
+}
+
+/// What the children did, for a status page.
+@derive(Copy, Eq, Show)
+pub struct CallMediaStats {
+    pub pictures_in: u64 = 0
+    pub concealed: u64 = 0
+    pub pictures_out: u64 = 0
+    pub keyframes_out: u64 = 0
+    pub bitrate_bps: u64 = 0
+    /// Children started again after a failure or for another bitrate.
+    pub restarts: u64 = 0
+}
+
+pub fn GuestCall.media_stats(c: GuestCall) -> CallMediaStats {
+    let s = CallMediaStats {}
+    for v in c.voice_in { s.concealed = v.concealed; s.restarts += v.codec.run.saturating_sub(1) }
+    for v in c.picture_in { s.pictures_in = v.decoded; s.restarts += v.codec.run.saturating_sub(1) }
+    for v in c.voice_out { s.restarts += v.codec.run.saturating_sub(1) }
+    for v in c.picture_out {
+        s.pictures_out = v.encoded; s.keyframes_out = v.keyframes; s.bitrate_bps = v.quality.bitrate_bps
+        s.restarts += v.codec.run.saturating_sub(1)
+    }
+    s
+}

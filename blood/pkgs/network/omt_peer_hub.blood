@@ -4,13 +4,26 @@ namespace freemix.network
 // waits: `pump` moves bytes, and the rest only touches its bounded queues.
 
 pub const OMT_HUB_MAX_INPUTS: u64 = 8
-pub const OMT_HUB_MAX_OUTPUTS: u64 = 8
+pub const OMT_HUB_MAX_OUTPUTS: u64 = 24
+/// Receivers of all outputs together.
+pub const OMT_HUB_MAX_RECEIVERS: u64 = 64
 
 priv struct OmtHubInput {
     id: u64
     intake: OmtIntake
+    /// A second connection, for the sound of a source watched as a preview.
+    /// On a connection set to preview libomtnet cuts its sound frames short
+    /// too, then stops sending. Its own receiver always uses two.
+    ears: Vec<OmtIntake> = []
     /// Pictures in a format this build cannot decode.
     unsupported: u64 = 0
+    /// The job a worker has, see `omt_work.blood`.
+    flying: Option<u64> = .None
+    /// Pictures from workers, all of connection `ready_term`.
+    ready: Vec<freemix.types.RawVideo> = []
+    ready_term: u64 = 0
+    /// Of those, how many went unseen.
+    late: u64 = 0
 }
 
 priv struct OmtHubOutput {
@@ -18,8 +31,19 @@ priv struct OmtHubOutput {
     outlet: OmtOutlet
     name: str
     alpha: bool
+    /// Sent as P216 or PA16.
+    deep: bool = false
+    /// Sent as VMX1, at this quality.
+    vmx: bool = false
+    quality: u8 = 80
     /// The directory was told about it.
     listed: bool = false
+    /// The job a worker has, see `omt_work.blood`.
+    flying: Option<u64> = .None
+    /// Rises when what was shown before must not be sent any more.
+    term: u64 = 0
+    /// The last picture could not be sent.
+    refused: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -32,6 +56,14 @@ pub struct OmtHub {
     priv inputs: Vec<OmtHubInput> = []
     priv outputs: Vec<OmtHubOutput> = []
     priv directory: Option<OmtDirectory> = .None
+    /// Workers do the conversions.
+    priv aside: bool = false
+    /// They keep more than 8 bits of what is received.
+    priv whole: bool = false
+    priv waiting: Vec<OmtWaiting> = []
+    priv serial: u64 = 0
+    priv turn: u64 = 0
+    priv reading: bool = false
 }
 
 pub fn OmtHub.new() -> OmtHub { OmtHub {} }
@@ -44,7 +76,17 @@ pub fn OmtHub.discover(mut h: OmtHub, server: std.sys.SocketAddr) fails { OmtPee
 
 pub fn OmtHub.receive(mut h: OmtHub, id: u64, approval: OmtApproval, config: OmtIntakeConfig) fails { OmtPeerFault } {
     if h.inputs.len() >= OMT_HUB_MAX_INPUTS || (h.inputs.any { row => row.id == id }) { fail OmtPeerFault.Config }
-    h.inputs.push(OmtHubInput { id, intake: OmtIntake.new(approval, config)? })
+    let eyes = config
+    let ears: Vec<OmtIntake> = []
+    if config.preview && config.video && config.audio {
+        eyes.audio = false
+        let only = config
+        only.video = false
+        only.metadata = false
+        only.preview = false
+        ears.push(OmtIntake.new(approval, only)?)
+    }
+    h.inputs.push(OmtHubInput { id, intake: OmtIntake.new(approval, eyes)?, ears })
 }
 
 /// Opens the listener at once and returns its port. `name` is what the
@@ -59,6 +101,13 @@ pub fn OmtHub.send(mut h: OmtHub, id: u64, name: str, config: OmtOutletConfig, a
     port
 }
 
+/// Sends this output in 16 bits from now on: P216, or PA16 with alpha.
+pub fn OmtHub.deepen(mut h: OmtHub, id: u64) { for row in mut h.outputs { if row.id == id { row.deep = true } } }
+
+/// Sends this output as VMX1 from now on, which is all that the reference
+/// receiver takes: 8 bits, or 10 after `deepen`.
+pub fn OmtHub.compress(mut h: OmtHub, id: u64) { for row in mut h.outputs { if row.id == id { row.vmx = true } } }
+
 pub fn OmtHub.pump(mut h: OmtHub, now_ms: u64) needs { OmtLink } {
     if h.directory.take() is .Some(d) {
         for row in mut h.outputs {
@@ -69,17 +118,35 @@ pub fn OmtHub.pump(mut h: OmtHub, now_ms: u64) needs { OmtLink } {
         }
         d.pump(now_ms)
         let listed = d.sources()
-        for row in mut h.inputs { row.intake.locate(listed) }
+        for row in mut h.inputs {
+            row.intake.locate(listed)
+            for e in mut row.ears { e.locate(listed) }
+        }
         h.directory = .Some(move d)
     }
-    for row in mut h.inputs { row.intake.pump(now_ms) }
-    for row in mut h.outputs { row.outlet.pump(now_ms) }
+    for row in mut h.inputs {
+        row.intake.pump(now_ms)
+        for e in mut row.ears { e.pump(now_ms) }
+    }
+    let taken: u64 = 0
+    for row in h.outputs { taken += row.outlet.lanes.len() }
+    for row in mut h.outputs {
+        let had = row.outlet.lanes.len()
+        row.outlet.room = had + OMT_HUB_MAX_RECEIVERS.saturating_sub(taken)
+        row.outlet.pump(now_ms)
+        taken = taken - had + row.outlet.lanes.len()
+    }
 }
 
 /// The next received picture, at its own size.
 pub fn OmtHub.picture(mut h: OmtHub, id: u64) -> Option<freemix.types.RawVideo> {
     for row in mut h.inputs {
         if row.id != id { continue }
+        if h.aside {
+            // Pictures of an earlier connection are no longer wanted.
+            if row.ready_term != row.intake.status().generation { row.ready = [] }
+            return row.ready.try_remove(0)
+        }
         while row.intake.take_video() is .Some(frame) {
             if omt_to_picture(frame) is .Some(picture) { return .Some(move picture) }
             row.unsupported += 1
@@ -90,7 +157,9 @@ pub fn OmtHub.picture(mut h: OmtHub, id: u64) -> Option<freemix.types.RawVideo> 
 
 pub fn OmtHub.sound(mut h: OmtHub, id: u64) -> Option<freemix.types.RawAudio> {
     for row in mut h.inputs {
-        if row.id == id && row.intake.take_audio() is .Some(block) { return .Some(omt_to_sound(block)) }
+        if row.id != id { continue }
+        let block = if row.ears.is_empty() { row.intake.take_audio() } else { row.ears[0].take_audio() }
+        if block is .Some(b) { return .Some(omt_to_sound(b)) }
     }
     .None
 }
@@ -104,8 +173,34 @@ pub fn OmtHub.revoke(mut h: OmtHub, id: u64) needs { OmtLink } {
     for i in 0..h.inputs.len() {
         if h.inputs[i].id != id { continue }
         h.inputs[i].intake.close()
+        for e in mut h.inputs[i].ears { e.close() }
         let _ = h.inputs.try_remove(i)
         return
+    }
+}
+
+/// Ends one output for good: its listener, receivers and announcement.
+pub fn OmtHub.retire(mut h: OmtHub, id: u64) needs { OmtLink } {
+    for i in 0..h.outputs.len() {
+        if h.outputs[i].id != id { continue }
+        h.outputs[i].outlet.close()
+        let _ = omt_forget(mut h, id)
+        if h.directory.take() is .Some(d) {
+            if h.outputs[i].listed { d.withdraw(h.outputs[i].name) }
+            h.directory = .Some(move d)
+        }
+        let _ = h.outputs.try_remove(i)
+        return
+    }
+}
+
+pub fn OmtHub.renew(mut h: OmtHub, id: u64, cut: bool) needs { OmtLink } {
+    let missed = omt_forget(mut h, id)
+    for row in mut h.outputs {
+        if row.id != id { continue }
+        row.outlet.renew(cut)
+        row.outlet.counts.dropped += missed
+        row.term += 1
     }
 }
 
@@ -115,10 +210,21 @@ pub fn OmtHub.wanted(h: OmtHub, id: u64) -> (bool, bool) {
     (false, false)
 }
 
+/// Straight RGBA8, or `Rgba32F` for an output that sends 16 bits. With workers
+/// a picture that turns out unfit fails the call after it.
 pub fn OmtHub.show(mut h: OmtHub, id: u64, picture: freemix.types.RawVideo) fails { OmtPeerFault } {
-    for row in mut h.outputs {
-        if row.id == id && row.outlet.wanted(.Video) { let _ = row.outlet.publish_video(omt_from_picture(picture, row.alpha)?)? }
+    let .Some(i) = omt_output_at(h, id) else { return }
+    if !h.outputs[i].outlet.wanted(.Video) { return }
+    if h.aside {
+        omt_offer(mut h, i, picture)
+        if h.outputs[i].refused { fail OmtPeerFault.Frame }
+        return
     }
+    let making = omt_making(h.outputs[i], picture.format.dims.height)
+    let made = omt_make(picture, making)
+    omt_steer(mut h.outputs[i], making, if made is .Some(f) { .Some(f.data.len()) } else { .None })
+    let .Some(frame) = made else { fail OmtPeerFault.Frame }
+    let _ = h.outputs[i].outlet.publish_video(frame)?
 }
 
 /// Interleaved sound at 48 kHz.
@@ -131,7 +237,19 @@ pub fn OmtHub.play(mut h: OmtHub, id: u64, samples: [f32], channels: u64, pts_ns
 }
 
 pub fn OmtHub.input_status(h: OmtHub, id: u64) -> Option<OmtHubInputStatus> {
-    for row in h.inputs { if row.id == id { return .Some(OmtHubInputStatus { link: row.intake.status(), unsupported: row.unsupported }) } }
+    for row in h.inputs {
+        if row.id != id { continue }
+        let link = row.intake.status()
+        link.dropped += row.late
+        for e in row.ears {
+            let heard = e.status()
+            link.audio_frames += heard.audio_frames
+            link.dropped += heard.dropped
+            link.corrupt += heard.corrupt
+            if link.fault.is_none() { link.fault = heard.fault }
+        }
+        return .Some(OmtHubInputStatus { link, unsupported: row.unsupported })
+    }
     .None
 }
 
@@ -144,9 +262,13 @@ pub fn OmtHub.output_status(h: OmtHub, id: u64) -> Option<OmtOutletStatus> {
 pub fn OmtHub.sources(h: OmtHub) -> Vec<OmtAddress> { if h.directory is .Some(d) { d.sources() } else { [] } }
 
 pub fn OmtHub.close(mut h: OmtHub) needs { OmtLink } {
-    for row in mut h.inputs { row.intake.close() }
+    for row in mut h.inputs {
+        row.intake.close()
+        for e in mut row.ears { e.close() }
+    }
     for row in mut h.outputs { row.outlet.close() }
     if h.directory.take() is .Some(d) { d.close() }
     h.inputs = []
     h.outputs = []
+    h.waiting = []
 }

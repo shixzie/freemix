@@ -2,19 +2,34 @@ namespace freemix.live_source
 
 /// A prepared descriptor can wait in a queue. Recheck the original
 /// identity before installing it, and again on every child launch.
+/// The birth time is left to the launch.
 pub fn Clip.verify_asset(clip: Clip, growing: bool) needs { std.sys.Fs } fails { SourceError } {
     if clip.original.is_none() { fail SourceError.InvalidSpec }
-    let _ = check_clip_path(clip, growing, .None, 0)?
+    let _ = check_clip_number(clip, growing, .None, 0)?
 }
 
 /// Every child reopens the path. Recheck on each spawn, including a loop
 /// or a delayed seek. A growing file can change length and timestamps but
 /// cannot change volume, identity or shrink below an observed measurement.
 ///
-/// Identity is the volume and file number. Linux may give a deleted file's number to a new one, so a
-/// growing file replaced that way by one at least as long is not noticed. A fixed file is still
-/// told apart by its timestamps.
-priv fn check_clip_path(clip: Clip, growing: bool, watched: Option<std.sys.FileId>, floor: u64)
+/// Identity is the volume, the file number and, where the filesystem states it, the birth time.
+/// Linux may give a deleted file's number to a new one, and only the birth time tells a growing
+/// file from a replacement that got its number. Without one, such a replacement is not noticed if
+/// it is at least as long.
+priv fn check_clip_path(clip: Clip, growing: bool, watched: Option<std.sys.FileId>, floor: u64, born: Option<FileBirth> = .None)
+    -> Option<std.sys.Stat> needs { std.sys.Fs, FileBirths } fails { SourceError } {
+    let .Some(current) = check_clip_number(clip, growing, watched, floor)? else { return .None }
+    if born.is_some() || clip.birth.is_some() {
+        if FileBirths.of(clip.path, current) is .Some(now) {
+            if born is .Some(b) && b != now { fail SourceError.Replaced }
+            if clip.birth is .Some(b) && b != now { fail SourceError.Replaced }
+        }
+    }
+    .Some(current)
+}
+
+/// Everything `check_clip_path` checks except the birth time.
+priv fn check_clip_number(clip: Clip, growing: bool, watched: Option<std.sys.FileId>, floor: u64)
     -> Option<std.sys.Stat> needs { std.sys.Fs } fails { SourceError } {
     if !growing && clip.original.is_none() { return .None }
     let path = clip.path.clone()

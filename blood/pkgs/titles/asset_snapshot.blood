@@ -115,18 +115,33 @@ struct SceneNeeds {
     images: Vec<str>
 }
 
+/// Every element as often as it is drawn: once if it is visible, and once more
+/// for each visible element it masks.
+fn drawn_elements(scene: TitleScene) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..scene.elements.len() {
+        if !scene.elements[i].visible { continue }
+        out.push(i)
+        for mask in scene.elements[i].masks {
+            let .Some(id) = mask.matte() else { continue }
+            for j in 0..scene.elements.len() { if scene.elements[j].id == id { out.push(j) } }
+        }
+    }
+    out
+}
+
 fn scene_needs(scene: TitleScene, options: RenderOptions, max_text: u64) -> SceneNeeds fails { TitleSnapshotError } {
     let texts: Vec<SceneText> = []
     let images: Vec<str> = []
     let bytes: u64 = 0
-    for i in 0..scene.elements.len() {
+    for i in drawn_elements(scene) {
         let element = scene.elements[i]
-        if !element.visible || element.opacity == 0 { continue }
+        if element.opacity == 0 { continue }
         let pose = sample_pose(scene.animation, element.id, i, options.time_ms, options.phase)
         if pose.opacity <= 0.0 || pose.scale <= 0.0 { continue }
         let text = ""
         match element.kind {
-            .Shape { .. } => continue,
+            .Shape { .. } | .Drawing { .. } => continue,
             .Image { field, .. } => {
                 images.push(scene.fields.image_asset(field) ?? "")
                 continue
@@ -160,10 +175,15 @@ fn scene_needs(scene: TitleScene, options: RenderOptions, max_text: u64) -> Scen
 
 /// The parsed face's own memory: its file and the table lists.
 fn TitleFont.byte_size(font: TitleFont) -> u64 {
-    let lists = font.kern_pairs.len() + font.pair_subtables.len() + font.mark_base_subtables.len() + font.mark_mark_subtables.len()
-        + font.layout.tables()
-    let dicts = if font.cff is .Some(cff) { cff.privates.len() } else { 0 }
-    font.data.len() + lists * 16 + dicts * 128
+    let lists = font.kern_pairs.len()
+    let dicts = if font.cff is .Some(cff) { cff.privates.len() * 16 + cff.scalars.len() } else { 0 }
+    let shares: u64 = 0
+    if font.variation is .Some(varied) {
+        shares = varied.shares.len()
+        if varied.advances is .Some(store) { shares += store.scalars.len() }
+    }
+    if font.layout.vary is .Some(store) { shares += store.scalars.len() }
+    font.data.len() + lists * 16 + (dicts + shares) * 8
 }
 
 /// Bytes of pixels and faces held.
@@ -280,12 +300,25 @@ const SHAPE_STEP_WORK: u64 = 8
 
 /// An estimate of the work that depends on the assets: source pixels, kerning,
 /// substitution, fitting, and glyph outlines. It stops soon after `limit`, so asking is bounded too.
+/// Masks and drawings are counted here as well.
 /// Add the canvas area an element covers, which the scene alone gives.
 pub fn TitleAssets.draw_work(
     assets: TitleAssets, scene: TitleScene, options: RenderOptions, limit: u64,
 ) -> u64 fails { TitleSnapshotError } {
     let needs = scene_needs(scene, options, limit)?
     let work: u64 = 0
+    let canvas = PixelBox { x0: 0, y0: 0, x1: scene.width.to_i64(), y1: scene.height.to_i64() }
+    for i in 0..scene.elements.len() {
+        if !scene.elements[i].visible || scene.elements[i].masks.is_empty() { continue }
+        if place_element(scene, i, options) is .Some(placed) { work = work.saturating_add(mask_work(scene, placed, canvas)) }
+        if work > limit { return work }
+    }
+    for i in drawn_elements(scene) {
+        if scene.elements[i].kind is .Drawing { svg } && place_element(scene, i, options) is .Some(placed) {
+            work = work.saturating_add(drawing_work(svg, assets, placed, canvas, limit - work))
+        }
+        if work > limit { return work }
+    }
     for asset in needs.images {
         let .Some(at) = assets.image_index(asset) else { continue }
         let crop = assets.images[at].picture.crop
@@ -294,9 +327,7 @@ pub fn TitleAssets.draw_work(
     }
     let tables: u64 = 1
     for slot in assets.fonts {
-        tables = std.num.max(tables, slot.face.pair_subtables.len() + slot.face.kern_pairs.len()
-            + slot.face.mark_base_subtables.len() + slot.face.mark_mark_subtables.len()
-            + slot.face.layout.tables())
+        tables = std.num.max(tables, slot.face.kern_pairs.len())
     }
     for item in needs.texts {
         let style = item.style

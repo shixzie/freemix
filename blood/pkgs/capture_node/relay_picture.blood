@@ -1,0 +1,291 @@
+namespace freemix.capture_node
+
+// Compressed pictures. Each is a VMX frame of its own, so one that is dropped
+// costs nothing later. A node encodes only when the link has room for the
+// result, and then the newest picture there is: a slow link lowers the
+// quality first and the number of pictures next, but never adds delay.
+//
+// VMX was chosen by measurement (tools/e2e/relay_bench.sh, 1080p, grainy
+// picture, optimised build): 200 KB, 0.9 ms to encode and 1.3 ms to decode on
+// the worker pool, 7.5 and 5.8 ms on one core. JPEG needs about half as much
+// again for the same error at high quality, and works on one core only.
+
+/// How a stream's pictures travel.
+@derive(Copy, Eq, Show, std.Json)
+pub enum RelayCoding { Raw, Vmx }
+
+/// What a node's operator asked for. `Auto`: raw inside this machine, else
+/// compressed.
+@derive(Copy, Eq, Show)
+pub enum RelayPictures { Auto, Raw, Compressed }
+
+/// Megabits in a second that one stream's pictures may take at most.
+pub const RELAY_PICTURE_MBITS: u64 = 100
+pub const RELAY_MAX_PICTURE_MBITS: u64 = 2_000
+
+/// VMX wraps below 52. Above 92 a frame doubles for a third of a decibel.
+priv const RELAY_WORST: u8 = 52
+priv const RELAY_BEST: u8 = 92
+priv const RELAY_LEAST_BPS: u64 = 1_000_000
+priv const RELAY_FIRST_BPS: u64 = 50_000_000
+priv const RELAY_PACE_NS: u64 = 200_000_000
+
+/// VMX takes even widths and at least 16 pixels each way. The picture is
+/// padded to that and cropped again. None if it cannot take the picture.
+priv fn relay_coded_size(f: freemix.io.CaptureFormat) -> Option<(u64, u64)> {
+    if relay_picture_bytes(f).is_none() { return .None }
+    let w = std.num.max<u64>(f.width + f.width % 2, 16)
+    let h = std.num.max<u64>(f.height, 16)
+    if freemix.network.omt_vmx_fits(w, h) { .Some((w, h)) } else { .None }
+}
+
+/// The most a compressed picture may take. It never exceeds the raw one.
+priv fn relay_coded_limit(f: freemix.io.CaptureFormat) -> u64 {
+    std.num.min<u64>(relay_picture_bytes(f) ?? 0, freemix.network.OMT_VMX_MAX_BYTES)
+}
+
+/// Four-byte pixels from one size to another: cropped, or padded with the
+/// last column and row.
+priv fn relay_fit(data: [u8], w: u64, h: u64, to_w: u64, to_h: u64) -> Vec<u8>
+    requires w > 0 && h > 0 && data.len >= w * h * 4 {
+    let out: Vec<u8> = Vec.with_capacity(to_w * to_h * 4)
+    let keep = std.num.min<u64>(w, to_w)
+    for y in 0..to_h {
+        let row = std.num.min<u64>(y, h - 1) * w * 4
+        out.push_bytes(data[row..row + keep * 4])
+        for _ in keep..to_w { out.push_bytes(data[row + (w - 1) * 4..row + w * 4]) }
+    }
+    out
+}
+
+/// NV12 as UYVY: each line of chroma serves two lines.
+priv fn relay_uyvy(data: [u8], w: u64, h: u64) -> Vec<u8> requires data.len >= w * h * 3 / 2 {
+    let out: Vec<u8> = Vec.zeroed_u8(w * h * 2)
+    for y in 0..h {
+        let luma = data[y * w..y * w + w]
+        let chroma = data[w * h + y / 2 * w..w * h + y / 2 * w + w]
+        for x in 0..w / 2 {
+            let to = (y * w + x * 2) * 2
+            out[to] = chroma[x * 2]
+            out[to + 1] = luma[x * 2]
+            out[to + 2] = chroma[x * 2 + 1]
+            out[to + 3] = luma[x * 2 + 1]
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- jobs
+
+/// A picture to encode, away from the network if the host wants that.
+pub struct RelayEncode {
+    priv header: RelayHeader
+    priv format: freemix.io.CaptureFormat
+    priv data: Vec<u8>
+    priv quality: u8
+}
+
+pub struct RelayEncoded { priv header: RelayHeader, priv data: Option<Vec<u8>> }
+
+pub fn RelayEncode.run(move job: RelayEncode) -> RelayEncoded needs { std.tasks.Tasks } {
+    let RelayEncode { header, format: f, data, quality } = move job
+    let .Some((w, h)) = relay_coded_size(f) else { return RelayEncoded { header, data: .None } }
+    let from = freemix.network.OmtVmxFrom.Rgba
+    // NV12 has even sides, but they may be less than VMX needs.
+    if f.pixel_format == .Nv12 && w == f.width && h == f.height {
+        data = relay_uyvy(data.view_of(), w, h)
+        from = .Uyvy
+    } else {
+        if f.pixel_format == .Bgra { relay_bgra(mut data) } else { data = relay_nv12(data.view_of(), f.width, f.height) }
+        if w != f.width || h != f.height { data = relay_fit(data.view_of(), f.width, f.height, w, h) }
+    }
+    let plan = freemix.network.OmtVmxPlan { from, width: w.to_u32(), height: h.to_u32(), quality }
+    RelayEncoded { header, data: freemix.network.omt_encode_vmx_wide(data.view_of(), plan) }
+}
+
+/// A received picture to decode, away from the show.
+pub struct RelayDecode {
+    priv input: u64
+    priv stream: u64
+    priv format: freemix.io.CaptureFormat
+    priv pts_ns: u64
+    priv captured_ns: u64
+    priv data: Vec<u8>
+}
+
+/// `frame` None: the bytes were not a picture of the agreed size.
+pub struct RelayDecoded {
+    priv input: u64
+    priv stream: u64
+    priv captured_ns: u64
+    priv frame: Option<freemix.types.RawVideo>
+}
+
+priv fn relay_vmx_frame(w: u64, h: u64, f: freemix.io.CaptureFormat, move data: Vec<u8>) -> freemix.network.OmtVideoFrame {
+    freemix.network.OmtVideoFrame {
+        timestamp: 0, codec: .Vmx1, width: w.to_u32(), height: h.to_u32(), frame_rate_num: f.rate.num.to_u32(),
+        frame_rate_den: f.rate.den.to_u32(), aspect_ratio: 1.0, flags: freemix.network.OmtVideoFlags.none(),
+        color_space: .Bt709, data: move data, metadata: [],
+    }
+}
+
+/// The size comes from the agreed format, never from the bytes.
+priv fn relay_shown(f: freemix.io.CaptureFormat, pts_ns: u64, size: (u64, u64), move got: freemix.types.RawVideo) -> Option<freemix.types.RawVideo> {
+    let (w, h) = size
+    // A stream may also hold a preview, which is smaller.
+    if got.format.dims.width != w || got.format.dims.height != h || got.data.len() != w * h * 4 { return .None }
+    let data = std.mem.take(mut got.data)
+    if w != f.width || h != f.height { data = relay_fit(data.view_of(), w, h, f.width, f.height) }
+    .Some(relay_rgba_video(f, pts_ns, move data))
+}
+
+/// On every worker there is.
+pub fn RelayDecode.run(move job: RelayDecode) -> RelayDecoded needs { std.tasks.Tasks } {
+    let RelayDecode { input, stream, format: f, pts_ns, captured_ns, data } = move job
+    let frame: Option<freemix.types.RawVideo> = .None
+    if relay_coded_size(f) is .Some((w, h)) {
+        let got = freemix.network.omt_to_picture_wide(relay_vmx_frame(w, h, f, move data))
+        if move got is .Some(p) { frame = relay_shown(f, pts_ns, (w, h), move p) }
+    }
+    RelayDecoded { input, stream, captured_ns, frame: move frame }
+}
+
+/// On this thread, where there are no workers.
+pub fn RelayDecode.run_here(move job: RelayDecode) -> RelayDecoded {
+    let RelayDecode { input, stream, format: f, pts_ns, captured_ns, data } = move job
+    let frame: Option<freemix.types.RawVideo> = .None
+    if relay_coded_size(f) is .Some((w, h)) {
+        let got = freemix.network.omt_to_picture(relay_vmx_frame(w, h, f, move data))
+        if move got is .Some(p) { frame = relay_shown(f, pts_ns, (w, h), move p) }
+    }
+    RelayDecoded { input, stream, captured_ns, frame: move frame }
+}
+
+// ---------------------------------------------------------------- workers
+
+/// Jobs with the worker, waiting for it, or done and not yet taken.
+priv const RELAY_MAX_JOBS: u64 = 4
+
+/// Between the studio's relay, which never waits, and its decoding worker.
+/// Every `RelaySeal` layer brings one without a worker, and the studio then
+/// decodes on its own thread; `RelayWork.Live` inside it takes over.
+pub shareable service RelayWork {
+    fn on() -> bool { false }
+    fn room() -> bool { false }
+    /// Only after `room` said yes.
+    fn give(move _job: RelayDecode) {}
+    /// Blocks. None once closed.
+    fn next() -> Option<RelayDecode> { .None }
+    fn finish(move _done: RelayDecoded) {}
+    fn take() -> Option<RelayDecoded> { .None }
+    fn shut() {}
+}
+
+priv fn relay_job_channel() -> std.sync.Channel<RelayDecode> { std.sync.Channel.new<RelayDecode>(RELAY_MAX_JOBS) }
+priv fn relay_done_channel() -> std.sync.Channel<RelayDecoded> { std.sync.Channel.new<RelayDecoded>(RELAY_MAX_JOBS) }
+priv fn relay_end_jobs(move ch: std.sync.Channel<RelayDecode>) { std.sync.Channel.release(move ch) }
+priv fn relay_end_done(move ch: std.sync.Channel<RelayDecoded>) { std.sync.Channel.release(move ch) }
+
+pub layer RelayWork.Live: RelayWork {
+    let out: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let jobs: std.sync.Channel<RelayDecode> = relay_job_channel()
+    let answers: std.sync.Channel<RelayDecoded> = relay_done_channel()
+    defer relay_end_jobs(move jobs)
+    defer relay_end_done(move answers)
+
+    fn on() -> bool { true }
+    fn room() -> bool { out.load(std.sync.Ordering.Acquire) < RELAY_MAX_JOBS }
+    fn give(move job: RelayDecode) {
+        let _ = out.fetch_add(1, std.sync.Ordering.AcqRel)
+        // Neither channel can be full: both hold every job there may be.
+        let _ = jobs.try_send(move job)
+    }
+    fn next() -> Option<RelayDecode> { (try jobs.recv()).ok() }
+    fn finish(move done: RelayDecoded) { let _ = answers.try_send(move done) }
+    fn take() -> Option<RelayDecoded> {
+        let .Some(done) = answers.try_recv().ok() else { return .None }
+        let _ = out.fetch_sub(1, std.sync.Ordering.AcqRel)
+        .Some(move done)
+    }
+    fn shut() {
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(answers)
+    }
+}
+
+/// Works until `RelayWork.shut`.
+pub fn relay_worker() needs { RelayWork, std.tasks.Tasks } {
+    while RelayWork.next() is .Some(job) { RelayWork.finish(RelayDecode.run(move job)) }
+}
+
+// ---------------------------------------------------------------- pace
+
+@derive(Copy)
+pub struct RelayFlown { sequence: u64, bytes: u64 }
+
+/// How much one stream sends. The studio confirms every picture, and that
+/// tells what the link carries. While pictures pile up the rate falls below
+/// that, and it grows again while there is room.
+pub struct RelayPace {
+    most: u64
+    rate: u64
+    interval_ns: u64
+    quality: u8 = 80
+    /// When what was sent so far is paid for at `rate`.
+    paid_ns: u64 = 0
+    flown: Vec<RelayFlown> = []
+    landed: u64 = 0
+    looked_ns: u64 = 0
+    /// A new picture came while the link was still full.
+    crowded: bool = false
+    calm: u64 = 0
+}
+
+pub fn RelayPace.new(mbits: u64, rate: freemix.types.FrameRate, now_ns: u64) -> RelayPace {
+    let most = std.num.max<u64>(mbits * 1_000_000, RELAY_LEAST_BPS)
+    RelayPace {
+        most, rate: std.num.min<u64>(most, RELAY_FIRST_BPS), looked_ns: now_ns,
+        interval_ns: 1_000_000_000 * rate.den / std.num.max<u64>(rate.num, 1),
+    }
+}
+
+/// Bytes one picture should take.
+pub fn RelayPace.budget(p: RelayPace) -> u64 { p.rate / 8 * (p.interval_ns / 1_000) / 1_000_000 }
+
+/// Whether the rate allows another picture. One interval may be borrowed.
+pub fn RelayPace.open(p: RelayPace, now_ns: u64) -> bool { p.paid_ns <= now_ns + p.interval_ns }
+
+pub fn RelayPace.sent(mut p: RelayPace, sequence: u64, bytes: u64, now_ns: u64) {
+    p.flown.push(RelayFlown { sequence, bytes })
+    p.paid_ns = std.num.max<u64>(p.paid_ns, now_ns) + bytes * 8_000_000 / (p.rate / 1_000)
+    let budget = p.budget()
+    let q = p.quality
+    if bytes > budget * 2 { q -= 12 } else if bytes > budget * 5 / 4 { q -= 4 } else if bytes > budget * 21 / 20 { q -= 2 }
+    else if bytes < budget * 17 / 20 { q += if q < 76 { 4 } else { 2 } }
+    p.quality = std.num.min<u8>(std.num.max<u8>(q, RELAY_WORST), RELAY_BEST)
+}
+
+pub fn RelayPace.confirmed(mut p: RelayPace, sequence: u64) {
+    for f in p.flown { if f.sequence <= sequence { p.landed += f.bytes } }
+    p.flown.retain { f => f.sequence > sequence }
+}
+
+/// Five times a second.
+pub fn RelayPace.look(mut p: RelayPace, now_ns: u64) {
+    let passed = now_ns.saturating_sub(p.looked_ns)
+    if passed < RELAY_PACE_NS { return }
+    let carried = p.landed * 8_000_000 / (passed / 1_000)
+    if p.crowded {
+        // Below what the link carries, so that what waits in it drains.
+        p.rate = std.num.min<u64>(p.rate * 7 / 8, if carried > 0 { carried * 7 / 8 } else { p.rate / 2 })
+        p.calm = 0
+    } else {
+        p.calm += 1
+        // Room that is not used proves nothing.
+        if p.calm >= 5 && carried >= p.rate * 5 / 8 { p.rate += p.rate / 16 }
+    }
+    p.rate = std.num.min<u64>(std.num.max<u64>(p.rate, RELAY_LEAST_BPS), p.most)
+    p.crowded = false
+    p.landed = 0
+    p.looked_ns = now_ns
+}

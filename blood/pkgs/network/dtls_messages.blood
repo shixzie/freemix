@@ -1,0 +1,378 @@
+/// DTLS 1.2 handshake messages for one suite: TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 on P-256,
+/// with use_srtp (RFC 5764), extended master secret (RFC 7627) and secure renegotiation signalling
+/// (RFC 5746). Parsers take a complete, reassembled body and refuse trailing bytes.
+namespace freemix.network
+
+pub const DTLS_MESSAGE_HEADER_BYTES: u64 = 12
+/// Largest reassembled handshake message. A WebRTC certificate is well under 1 KiB.
+pub const DTLS_MAX_MESSAGE_BYTES: u64 = 8192
+/// Messages held ahead of the next one due.
+pub const DTLS_REASSEMBLY_SLOTS: u64 = 4
+
+pub const DTLS_CLIENT_HELLO: u8 = 1
+pub const DTLS_SERVER_HELLO: u8 = 2
+pub const DTLS_HELLO_VERIFY_REQUEST: u8 = 3
+pub const DTLS_CERTIFICATE: u8 = 11
+pub const DTLS_SERVER_KEY_EXCHANGE: u8 = 12
+pub const DTLS_CERTIFICATE_REQUEST: u8 = 13
+pub const DTLS_SERVER_HELLO_DONE: u8 = 14
+pub const DTLS_CERTIFICATE_VERIFY: u8 = 15
+pub const DTLS_CLIENT_KEY_EXCHANGE: u8 = 16
+pub const DTLS_FINISHED: u8 = 20
+
+pub const DTLS_SUITE: u16 = 0xc02b
+priv const DTLS_SIGNATURE: u16 = 0x0403
+
+/// Fatal alert descriptions this side sends (RFC 5246 §7.2).
+@derive(Copy, Eq, Show)
+pub enum DtlsFault {
+    UnexpectedMessage
+    HandshakeFailure
+    BadCertificate
+    UnsupportedCertificate
+    IllegalParameter
+    DecodeError
+    DecryptError
+    ProtocolVersion
+    InternalError
+}
+
+pub fn DtlsFault.code(f: DtlsFault) -> u8 {
+    match f {
+        .UnexpectedMessage => 10
+        .HandshakeFailure => 40
+        .BadCertificate => 42
+        .UnsupportedCertificate => 43
+        .IllegalParameter => 47
+        .DecodeError => 50
+        .DecryptError => 51
+        .ProtocolVersion => 70
+        .InternalError => 80
+    }
+}
+
+/// A bounds-checked reader over a message body.
+@derive(Copy)
+priv struct DtlsCursor {
+    at: u64
+    end: u64
+}
+
+priv fn dtls_take(mut c: DtlsCursor, len: u64) -> u64 fails { DtlsFault } {
+    if len > c.end - c.at { fail DtlsFault.DecodeError }
+    let from = c.at
+    c.at += len
+    from
+}
+
+priv fn dtls_u8(mut c: DtlsCursor, b: [u8]) -> u8 fails { DtlsFault } { b[dtls_take(mut c, 1)?] }
+priv fn dtls_u16(mut c: DtlsCursor, b: [u8]) -> u16 fails { DtlsFault } { std.bytes.load_u16_be(b, dtls_take(mut c, 2)?) }
+priv fn dtls_u24(mut c: DtlsCursor, b: [u8]) -> u64 fails { DtlsFault } { std.bytes.load_u24_be(b, dtls_take(mut c, 3)?).to_u64() }
+
+/// A cursor over the next `len` bytes.
+priv fn dtls_part(mut c: DtlsCursor, len: u64) -> DtlsCursor fails { DtlsFault } {
+    let at = dtls_take(mut c, len)?
+    DtlsCursor { at, end: at + len }
+}
+
+/// A message with its header as if sent in one fragment, the form transcripts hash.
+pub fn dtls_message(kind: u8, sequence: u16, body: [u8]) -> Vec<u8> requires body.len <= 0xff_ffff {
+    let out = std.bytes.Bytes.with_capacity(DTLS_MESSAGE_HEADER_BYTES + body.len)
+    out.push_byte(kind)
+    out.push_u24_be(body.len.to_u32())
+    out.push_u16_be(sequence)
+    out.push_u24_be(0)
+    out.push_u24_be(body.len.to_u32())
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+/// One fragment header; the fragment's bytes start at `at` in the record.
+@derive(Copy, Eq, Show)
+pub struct DtlsFragment {
+    pub kind: u8
+    pub total: u64
+    pub sequence: u16
+    pub offset: u64
+    pub at: u64
+    pub len: u64
+}
+
+/// The fragments of a handshake record, or `.None` when any is malformed.
+pub fn dtls_fragments(b: [u8]) -> Option<Vec<DtlsFragment>> {
+    let out: Vec<DtlsFragment> = []
+    let at: u64 = 0
+    while at < b.len {
+        if b.len - at < DTLS_MESSAGE_HEADER_BYTES || out.len() >= DTLS_MAX_RECORDS { return .None }
+        let total = std.bytes.load_u24_be(b, at + 1).to_u64()
+        let offset = std.bytes.load_u24_be(b, at + 6).to_u64()
+        let len = std.bytes.load_u24_be(b, at + 9).to_u64()
+        let body = at + DTLS_MESSAGE_HEADER_BYTES
+        if len > b.len - body || offset > total || len > total - offset { return .None }
+        if len == 0 && total > 0 { return .None }
+        out.push(DtlsFragment { kind: b[at], total, sequence: std.bytes.load_u16_be(b, at + 4), offset, at: body, len })
+        at = body + len
+    }
+    .Some(out)
+}
+
+@derive(Eq)
+priv struct DtlsPartial {
+    kind: u8
+    epoch: u16
+    sequence: u16
+    body: Vec<u8>
+    have: Vec<bool>
+    missing: u64
+}
+
+/// Rebuilds messages from fragments in any order, overlapping or repeated. Memory is bounded by
+/// slots times the largest message. The first bytes to arrive for an offset win.
+@derive(Eq)
+pub struct DtlsReassembly {
+    priv partial: Vec<DtlsPartial>
+}
+
+pub fn DtlsReassembly.new() -> DtlsReassembly { DtlsReassembly { partial: [] } }
+
+/// Adds a fragment for a message in `next..next + DTLS_REASSEMBLY_SLOTS`. Epochs are kept apart:
+/// clear text can never complete or replace a protected message.
+pub fn DtlsReassembly.add(mut r: DtlsReassembly, next: u16, epoch: u16, f: DtlsFragment, record: [u8]) -> () {
+    if f.sequence < next || (f.sequence - next).to_u64() >= DTLS_REASSEMBLY_SLOTS || f.total > DTLS_MAX_MESSAGE_BYTES { return }
+    if f.at > record.len || f.len > record.len - f.at { return }
+    let slot = r.partial.len()
+    for i in 0..r.partial.len() {
+        if r.partial[i].sequence == f.sequence && r.partial[i].epoch == epoch { slot = i }
+    }
+    if slot == r.partial.len() {
+        if slot >= 2 * DTLS_REASSEMBLY_SLOTS { return }
+        r.partial.push(DtlsPartial {
+            kind: f.kind, epoch, sequence: f.sequence, body: [0u8 for _ in 0..f.total],
+            have: [false for _ in 0..f.total], missing: f.total,
+        })
+    }
+    if r.partial[slot].kind != f.kind || r.partial[slot].body.len() != f.total { return }
+    for i in 0..f.len {
+        let to = f.offset + i
+        if !r.partial[slot].have[to] {
+            r.partial[slot].have[to] = true
+            r.partial[slot].body[to] = record[f.at + i]
+            r.partial[slot].missing -= 1
+        }
+    }
+}
+
+@derive(Eq)
+pub struct DtlsWhole {
+    pub kind: u8
+    pub sequence: u16
+    pub body: Vec<u8>
+}
+
+/// Takes message `next` of `epoch` when complete, and forgets anything older.
+pub fn DtlsReassembly.take(mut r: DtlsReassembly, next: u16, epoch: u16) -> Option<DtlsWhole> {
+    r.partial.retain({ p => p.sequence >= next })
+    for i in 0..r.partial.len() {
+        if r.partial[i].sequence == next && r.partial[i].epoch == epoch && r.partial[i].missing == 0 {
+            let whole = DtlsWhole { kind: r.partial[i].kind, sequence: next, body: r.partial[i].body.clone() }
+            r.partial.retain({ p => p.sequence > next })
+            return .Some(whole)
+        }
+    }
+    .None
+}
+
+/// What this server needs from a ClientHello.
+@derive(Eq)
+pub struct DtlsClientHello {
+    pub version: u16
+    pub random: [u8; 32]
+    pub cookie: Vec<u8>
+    /// Everything but the cookie and extensions: what the cookie binds (RFC 6347 §4.2.1).
+    pub bound: Vec<u8>
+    pub suite: bool
+    pub plain_compression: bool
+    pub group: bool
+    pub uncompressed: bool
+    pub signature: bool
+    pub extended_master: bool
+    pub renegotiation: bool
+    pub srtp: Vec<u16>
+}
+
+pub fn DtlsClientHello.parse(b: [u8]) -> DtlsClientHello fails { DtlsFault } {
+    let c = DtlsCursor { at: 0, end: b.len }
+    let version = dtls_u16(mut c, b)?
+    let random_at = dtls_take(mut c, 32)?
+    let random: [u8; 32] = [0; 32]
+    for i in 0..32 { random[i] = b[random_at + i] }
+    let session = dtls_u8(mut c, b)?.to_u64()
+    if session > 32 { fail DtlsFault.DecodeError }
+    let _ = dtls_take(mut c, session)?
+    let bound = b[0..c.at].to_vec()
+    let cookie_len = dtls_u8(mut c, b)?.to_u64()
+    let cookie_at = dtls_take(mut c, cookie_len)?
+    let rest = c.at
+    let suites_len = dtls_u16(mut c, b)?.to_u64()
+    if suites_len < 2 || suites_len % 2 != 0 { fail DtlsFault.DecodeError }
+    let suites = dtls_part(mut c, suites_len)?
+    let suite = false
+    let renegotiation = false
+    while suites.at < suites.end {
+        let id = dtls_u16(mut suites, b)?
+        if id == DTLS_SUITE { suite = true }
+        // RFC 5746 §3.3: the signalling suite stands for an empty renegotiation_info.
+        if id == 0x00ff { renegotiation = true }
+    }
+    let methods_len = dtls_u8(mut c, b)?.to_u64()
+    if methods_len == 0 { fail DtlsFault.DecodeError }
+    let methods = dtls_part(mut c, methods_len)?
+    let plain_compression = false
+    while methods.at < methods.end { if dtls_u8(mut methods, b)? == 0 { plain_compression = true } }
+    bound.push_bytes(b[rest..c.at])
+    let hello = DtlsClientHello {
+        version, random, cookie: b[cookie_at..cookie_at + cookie_len].to_vec(), bound, suite, plain_compression,
+        group: false, uncompressed: true, signature: false, extended_master: false, renegotiation, srtp: [],
+    }
+    if c.at == c.end { return hello }
+    let all_len = dtls_u16(mut c, b)?.to_u64()
+    if all_len != c.end - c.at { fail DtlsFault.DecodeError }
+    let seen: Vec<u16> = []
+    while c.at < c.end {
+        let kind = dtls_u16(mut c, b)?
+        let len = dtls_u16(mut c, b)?.to_u64()
+        let x = dtls_part(mut c, len)?
+        if (seen.any { k => k == kind }) || seen.len() >= 64 { fail DtlsFault.IllegalParameter }
+        seen.push(kind)
+        dtls_hello_extension(mut hello, kind, x, b)?
+    }
+    hello
+}
+
+priv fn dtls_hello_extension(mut h: DtlsClientHello, kind: u16, whole: DtlsCursor, b: [u8]) -> () fails { DtlsFault } {
+    let x = whole
+    if kind == 10 {
+        let list = dtls_list16(mut x, b)?
+        while list.at < list.end { if dtls_u16(mut list, b)? == 23 { h.group = true } }
+    } else if kind == 11 {
+        let len = dtls_u8(mut x, b)?.to_u64()
+        let list = dtls_part(mut x, len)?
+        h.uncompressed = false
+        while list.at < list.end { if dtls_u8(mut list, b)? == 0 { h.uncompressed = true } }
+    } else if kind == 13 {
+        let list = dtls_list16(mut x, b)?
+        while list.at < list.end { if dtls_u16(mut list, b)? == DTLS_SIGNATURE { h.signature = true } }
+    } else if kind == 14 {
+        let list = dtls_list16(mut x, b)?
+        while list.at < list.end { h.srtp.push(dtls_u16(mut list, b)?) }
+        // An offered MKI is declined by answering without one (RFC 5764 §4.1.3).
+        let mki = dtls_u8(mut x, b)?.to_u64()
+        let _ = dtls_take(mut x, mki)?
+    } else if kind == 23 {
+        h.extended_master = true
+    } else if kind == 0xff01 {
+        // Not empty would claim an earlier handshake, and there is none.
+        if dtls_u8(mut x, b)? != 0 { fail DtlsFault.HandshakeFailure }
+        h.renegotiation = true
+    } else {
+        return
+    }
+    if x.at != x.end { fail DtlsFault.DecodeError }
+}
+
+/// A non-empty list of 16-bit values behind a 16-bit length.
+priv fn dtls_list16(mut x: DtlsCursor, b: [u8]) -> DtlsCursor fails { DtlsFault } {
+    let len = dtls_u16(mut x, b)?.to_u64()
+    if len == 0 || len % 2 != 0 { fail DtlsFault.DecodeError }
+    dtls_part(mut x, len)?
+}
+
+pub fn dtls_hello_verify(cookie: [u8]) -> Vec<u8> requires cookie.len <= 255 {
+    let out = std.bytes.Bytes.with_capacity(3 + cookie.len)
+    // RFC 6347 §4.2.1: DTLS 1.0 here, whatever is negotiated later.
+    out.push_u16_be(0xfeff)
+    out.push_byte(cookie.len.to_u8())
+    out.push_bytes(cookie)
+    out.into_vec()
+}
+
+pub fn dtls_server_hello(random: [u8; 32], profile: SrtpProfile, renegotiation: bool) -> Vec<u8> {
+    let x = std.bytes.Bytes.with_capacity(32)
+    if renegotiation { x.push_bytes([0xff, 0x01, 0x00, 0x01, 0x00]) }
+    x.push_bytes([0x00, 0x17, 0x00, 0x00])
+    x.push_bytes([0x00, 0x0b, 0x00, 0x02, 0x01, 0x00])
+    x.push_bytes([0x00, 0x0e, 0x00, 0x05, 0x00, 0x02])
+    x.push_u16_be(profile.id())
+    x.push_byte(0)
+    let out = std.bytes.Bytes.with_capacity(80)
+    out.push_u16_be(0xfefd)
+    out.push_bytes(random)
+    // An empty session id: this server never resumes.
+    out.push_byte(0)
+    out.push_u16_be(DTLS_SUITE)
+    out.push_byte(0)
+    out.push_u16_be(x.len().to_u16())
+    out.push_bytes(x.view_of())
+    out.into_vec()
+}
+
+pub fn dtls_certificate_body(der: [u8]) -> Vec<u8> requires der.len <= 8000 {
+    let out = std.bytes.Bytes.with_capacity(6 + der.len)
+    out.push_u24_be((der.len + 3).to_u32())
+    out.push_u24_be(der.len.to_u32())
+    out.push_bytes(der)
+    out.into_vec()
+}
+
+/// The first certificate of a Certificate message. The rest of the chain is only bounds-checked.
+pub fn dtls_first_certificate(b: [u8]) -> Vec<u8> fails { DtlsFault } {
+    let c = DtlsCursor { at: 0, end: b.len }
+    if dtls_u24(mut c, b)? != c.end - 3 { fail DtlsFault.DecodeError }
+    let first: Option<Vec<u8>> = .None
+    while c.at < c.end {
+        let len = dtls_u24(mut c, b)?
+        let at = dtls_take(mut c, len)?
+        if len == 0 { fail DtlsFault.DecodeError }
+        if first is .None { first = .Some(b[at..at + len].to_vec()) }
+    }
+    // The guest must prove its fingerprint, so no certificate is a failure.
+    let .Some(der) = first else { fail DtlsFault.HandshakeFailure }
+    der
+}
+
+/// Our ephemeral point, signed with the randoms (RFC 8422 §5.4).
+pub fn dtls_server_key_exchange(identity: DtlsIdentity, client: [u8; 32], server: [u8; 32], point: [u8]) -> Vec<u8>
+    requires point.len == 65 {
+    let params = std.bytes.Bytes.with_capacity(69)
+    params.push_bytes([3, 0, 23, 65])
+    params.push_bytes(point)
+    let signed = std.bytes.Bytes.with_capacity(133)
+    signed.push_bytes(client)
+    signed.push_bytes(server)
+    signed.push_bytes(params.view_of())
+    let signature = tls.ecdsa_p256_sign(identity.key, std.crypto.sha256(signed.view_of()))
+    params.push_u16_be(DTLS_SIGNATURE)
+    params.push_u16_be(signature.len().to_u16())
+    params.push_bytes(signature.view_of())
+    params.into_vec()
+}
+
+/// Asks for an ECDSA certificate and a P-256/SHA-256 signature, from any issuer.
+pub fn dtls_certificate_request() -> Vec<u8> { [1, 64, 0, 2, 0x04, 0x03, 0, 0] }
+
+pub fn dtls_client_point(b: [u8]) -> Vec<u8> fails { DtlsFault } {
+    if b.len != 66 || b[0] != 65 { fail DtlsFault.DecodeError }
+    let point = b[1..66].to_vec()
+    if !tls.ec_point_valid(tls.Curve.P256, point.view_of()) { fail DtlsFault.IllegalParameter }
+    point
+}
+
+/// Checks a CertificateVerify body over the handshake messages so far.
+pub fn dtls_check_verify(b: [u8], point: [u8], messages: [u8]) -> () fails { DtlsFault } {
+    let c = DtlsCursor { at: 0, end: b.len }
+    if dtls_u16(mut c, b)? != DTLS_SIGNATURE { fail DtlsFault.IllegalParameter }
+    let len = dtls_u16(mut c, b)?.to_u64()
+    let at = dtls_take(mut c, len)?
+    if c.at != c.end { fail DtlsFault.DecodeError }
+    try { tls.ecdsa_verify(tls.Curve.P256, point, std.crypto.sha256(messages), b[at..at + len])? } catch { _ => fail DtlsFault.DecryptError }
+}

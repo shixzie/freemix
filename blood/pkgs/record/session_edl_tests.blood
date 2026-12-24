@@ -1,0 +1,119 @@
+namespace freemix.record
+
+/// Starts at exactly 10:00:00;00 or 10:00:00:00.
+priv fn edl_log(num: u64, den: u64) -> SessionLog fails { RecError } {
+    let log = SessionLog.begin("a", 0, 0, 0, num, den) ?? fail RecError.NotFound { what: "timecode" }
+    log.number = timecode_number(if timecode_drops(num, den) { "10:00:00;00" } else { "10:00:00:00" }, num, den) ?? fail RecError.NotFound { what: "timecode" }
+    move log
+}
+
+/// Sixty-two seconds of Program across a dropped minute: camera 1, a cut to 2
+/// at 1790, a half-second mix back to 1 at 1805, then a still that nobody recorded.
+priv fn edl_show(num: u64, den: u64) -> SessionManifest fails { RecError } {
+    let log = edl_log(num, den)?
+    let _ = log.open(sm_program("/rec/show.mp4"), 0)
+    let _ = log.open(sm_iso(1, "Wide", "/rec/wide.mp4"), 0)
+    let _ = log.open(sm_iso(2, "Close up", "/rec/cam-close.mp4"), 0)
+    for n in 0..1860 {
+        for take in 0..3 { log.note(take, n, false, false) }
+        let source = if n < 1790 { sm_input(1, "Wide") } else if n < 1820 { sm_input(2, "Close up") }
+            else if n < 1840 { sm_input(1, "Wide") } else { sm_input(9, "Logo") }
+        log.watch(n, source, if n >= 1805 && n < 1820 { .Some("fade") } else { .None })
+    }
+    log.manifest("/rec", true)
+}
+
+test "iso timecode: EDL golden, 29.97 drop-frame with a cut, a mix and an unrecorded source" {
+    let want = "TITLE: Evening show
+FCM: DROP FRAME
+
+001  WIDE     V     C        10:00:00;00 10:00:59;20 10:00:00;00 10:00:59;20
+* FROM CLIP NAME: Wide
+* SOURCE FILE: wide.mp4
+
+002  CAMCLOSE V     C        10:00:59;20 10:01:00;07 10:00:59;20 10:01:00;07
+* FROM CLIP NAME: Close up
+* SOURCE FILE: cam-close.mp4
+
+003  CAMCLOSE V     C        10:01:00;07 10:01:00;07 10:01:00;07 10:01:00;07
+003  WIDE     V     D    015 10:01:00;07 10:01:01;12 10:01:00;07 10:01:01;12
+* FROM CLIP NAME: Close up
+* SOURCE FILE: cam-close.mp4
+* TO CLIP NAME: Wide
+* SOURCE FILE: wide.mp4
+
+004  AX       V     C        10:01:01;12 10:01:02;02 10:01:01;12 10:01:02;02
+* FROM CLIP NAME: Logo
+* NOT RECORDED SEPARATELY
+"
+    assert program_edl(edl_show(30_000, 1001)?, "Evening show")? == want
+}
+
+test "iso timecode: EDL golden, 25 fps non-drop splits an event where its camera's file ends" {
+    let log = edl_log(25, 1)?
+    let _ = log.open(sm_program("/rec/show.mp4"), 25)
+    let first = log.open(sm_iso(1, "Wide", "/rec/wide.mp4"), 0)
+    let second = 0u64
+    for n in 0..200 {
+        if n == 150 { second = log.open(sm_iso(1, "Wide", "/rec/wide-002.mp4"), 150) }
+        if n >= 25 { log.note(0, n, false, false) }
+        if n < 100 { log.note(first, n, false, false) }
+        if n >= 150 { log.note(second, n, false, false) }
+        log.watch(n, sm_input(1, "Wide"), .None)
+    }
+    let want = "TITLE: cut
+FCM: NON-DROP FRAME
+
+001  WIDE     V     C        10:00:01:00 10:00:04:00 10:00:01:00 10:00:04:00
+* FROM CLIP NAME: Wide
+* SOURCE FILE: wide.mp4
+
+002  AX       V     C        10:00:04:00 10:00:06:00 10:00:04:00 10:00:06:00
+* FROM CLIP NAME: Wide
+* NOT RECORDED SEPARATELY
+
+003  WIDE002  V     C        10:00:06:00 10:00:08:00 10:00:06:00 10:00:08:00
+* FROM CLIP NAME: Wide
+* SOURCE FILE: wide-002.mp4
+"
+    assert program_edl(log.manifest("/rec", true), "cut\n")? == want
+}
+
+test "iso timecode: EDL times point into the files when the show skipped frames" {
+    // Three frames skipped at 40..43 are in no file, so the cut at 70 lies at file frame 67.
+    let log = sm_log()?
+    let m = log.manifest("/rec", true)
+    let zero = timecode_number(m.start_timecode, 30_000, 1001) ?? 0
+    let label = timecode_text(zero + 57, 30_000, 1001) ?? ""
+    let text = program_edl(m, "x")?
+    // The mix began at 60. All three files lack the same three frames.
+    assert text.contains("003  WIDE     V     D    010 ${label} ")
+    let stop = timecode_text(zero + 97, 30_000, 1001) ?? ""
+    assert text.contains("${label} ${stop} ${label} ${stop}\n")
+}
+
+test "iso timecode: a stinger is a cut at its hidden frame, and a cancelled mix leaves nothing" {
+    let log = edl_log(25, 1)?
+    for n in 0..100 {
+        let effect: Option<str> = if n >= 10 && n < 20 { .Some("fade") } else if n >= 40 && n < 55 { .Some("stinger") }
+            else if n >= 80 && n < 90 { .Some("wipe") } else { .None }
+        log.watch(n, if n < 55 { sm_input(1, "A") } else if n < 90 { sm_input(2, "B") } else { SessionSource.Mix { mix: 2 } }, effect)
+    }
+    let m = log.manifest("/", true)
+    assert m.switches == [
+        SessionSwitch { at: 0, source: sm_input(1, "A") },
+        SessionSwitch { at: 55, source: sm_input(2, "B"), effect: .Some("stinger") },
+        SessionSwitch { at: 80, source: .Mix { mix: 2 }, effect: .Some("wipe"), duration: 10 },
+    ]
+    let text = program_edl(m, "x")?
+    assert text.contains("* EFFECT NAME: WIPE\n") && text.contains("AX       V     D    010 10:00:03:05 10:00:04:00")
+    assert text.contains("* TO CLIP NAME: Mix 2\n")
+}
+
+test "iso timecode: EDL refuses an empty session and rates that CMX cannot count" {
+    let log = edl_log(25, 1)?
+    assert (try program_edl(log.manifest("/", true), "x")) is .Err(.Empty)
+    let fast = edl_log(120, 1)?
+    fast.watch(0, sm_input(1, "A"), .None)
+    assert (try program_edl(fast.manifest("/", true), "x")) is .Err(.Rate)
+}

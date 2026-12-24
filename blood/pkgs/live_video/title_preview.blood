@@ -82,6 +82,18 @@ pub enum TitlePreviewTextWarning {
     TextTooComplex { element: u64 }
 }
 
+/// A drawing that does not show all of its file.
+@derive(Eq, Show)
+pub enum TitlePreviewDrawingWarning {
+    /// `name` is an SVG word such as `filter`, or `reference`, `style`, `empty`
+    /// or `other`. Text of the file, such as its ids, is left out.
+    LeftOut { element: u64, name: str }
+    DrawingTooComplex { element: u64 }
+    DrawingUnreadable { element: u64 }
+    /// There were more than fit.
+    More
+}
+
 /// A checked draft, detached from the show.
 pub struct TitlePreviewJob {
     priv scene: freemix.titles.TitleScene
@@ -106,6 +118,7 @@ pub struct DrawnTitlePreview {
     priv warnings_truncated: bool
     priv text_warnings: Vec<TitlePreviewTextWarning>
     priv text_warnings_truncated: bool
+    priv drawing_warnings: Vec<TitlePreviewDrawingWarning>
     priv input: freemix.types.InputId
     priv live_revision: u64
     priv width: u64
@@ -125,6 +138,7 @@ pub struct TitlePreview {
     pub warnings_truncated: bool
     pub text_warnings: Vec<TitlePreviewTextWarning>
     pub text_warnings_truncated: bool
+    pub drawing_warnings: Vec<TitlePreviewDrawingWarning> = []
 }
 
 /// `prepare_title_preview_for` an operator who may see every field. Never use
@@ -235,6 +249,7 @@ priv fn draw_title_preview_with(job: TitlePreviewJob, assets: freemix.titles.Tit
     DrawnTitlePreview {
         picture: move frame.video, warnings: move warnings, warnings_truncated: truncated,
         text_warnings: move text_warnings, text_warnings_truncated,
+        drawing_warnings: title_preview_drawing_warnings(frame.drawing_warnings),
         input: job.input, live_revision: job.live_revision, width: job.width, height: job.height,
     }
 }
@@ -254,6 +269,27 @@ priv fn title_preview_text_warnings(found: [freemix.titles.TitleShapeWarning]) -
         out.push(warning)
     }
     (move out, false)
+}
+
+/// One warning for each kind of loss of an element, ending in `More` if some
+/// did not fit.
+priv fn title_preview_drawing_warnings(found: [freemix.titles.TitleDrawingWarning]) -> Vec<TitlePreviewDrawingWarning> {
+    let out: Vec<TitlePreviewDrawingWarning> = []
+    for item in found {
+        let element = item.element.value
+        let warning: TitlePreviewDrawingWarning = match item.issue {
+            .TooComplex => .DrawingTooComplex { element },
+            .Unreadable => .DrawingUnreadable { element },
+            .Lost { warning: lost } => .LeftOut { element, name: lost.word() },
+        }
+        if out.contains(warning) { continue }
+        if out.len() + 1 >= MAX_TITLE_PREVIEW_WARNINGS {
+            out.push(.More)
+            break
+        }
+        out.push(warning)
+    }
+    move out
 }
 
 /// Fits the picture into the thumbnail without changing its shape. Bars are
@@ -286,6 +322,7 @@ pub fn DrawnTitlePreview.finish(move d: DrawnTitlePreview) -> TitlePreview fails
         png: move png, width: d.width, height: d.height, input: d.input, live_revision: d.live_revision,
         warnings: move d.warnings, warnings_truncated: d.warnings_truncated,
         text_warnings: move d.text_warnings, text_warnings_truncated: d.text_warnings_truncated,
+        drawing_warnings: move d.drawing_warnings,
     }
 }
 
@@ -331,7 +368,8 @@ priv fn title_preview_work(scene: freemix.titles.TitleScene, time_ms: u64) -> u6
             work = work.saturating_add(std.num.min(area, canvas_w * canvas_h).saturating_mul(4))
         }
         match element.kind {
-            .Shape { .. } => work = work.saturating_add(area.saturating_mul(2)),
+            // `draw_work` counts what lies inside a drawing.
+            .Shape { .. } | .Drawing { .. } => work = work.saturating_add(area.saturating_mul(2)),
             .Image { .. } => {
                 images += 1
                 if images > MAX_TITLE_PREVIEW_IMAGES { return 0xffff_ffff_ffff_ffffu64 }

@@ -31,7 +31,7 @@ priv fn dispatch_replay(
     mut core: ServerCore, index: u64, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64,
 ) -> SubmitReport needs { ReplayHost } {
     let allowed = match cmd.payload {
-        .Replay { operation: .Configure { .. } } | .Reel { operation: .Set { .. } | .Edit { .. } | .Delete { .. } } => caller.role.allows_edit(),
+        .Replay { operation: .Configure { .. } } | .Reel { operation: .Set { .. } | .Edit { .. } | .Clip { .. } | .Undo | .Redo | .Delete { .. } } => caller.role.allows_edit(),
         .Replay { operation: .Return { .. } } => caller.role.allows_transition(),
         .Replay { .. } | .Reel { .. } => caller.role.allows_replay(),
         _ => false,

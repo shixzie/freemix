@@ -7,6 +7,8 @@ priv const MAX_FEED_PUSH_BYTES: u64 = 262_144
 priv const FEED_ENV_PREFIX: str = "FREEMIXD_FEED_"
 // Endpoints choose their own keys; push tokens are ours to make strong.
 priv const MIN_FEED_BEARER_BYTES: u64 = 16
+// Databases and chat networks hand out shorter ones.
+priv const MIN_FEED_LOGIN_BYTES: u64 = 8
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -20,6 +22,55 @@ priv struct ManifestHttps { url: str, secret_env: Option<str> = .None }
 @std.Json(deny_unknown_fields)
 priv struct ManifestPush { token_env: str }
 
+/// One SELECT, run again at every interval. Without TLS only an address
+/// marked `private` is dialled.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestPostgres {
+    host: str
+    port: u16 = 5432
+    tls: bool = true
+    private: bool = false
+    user: str
+    database: str
+    secret_env: str
+    query: str
+    max_rows: u64 = 100
+}
+
+/// `kind` is `lines`, `json_lines`, `websocket` or `irc`. Row 0 is the newest.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestStream {
+    kind: str
+    host: str
+    port: u16
+    tls: bool = true
+    private: bool = false
+    path: Option<str> = .None
+    nick: Option<str> = .None
+    channels: Vec<str> = []
+    secret_env: Option<str> = .None
+    keep: u64 = 20
+}
+
+/// What to read from an SQLite file.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestTable {
+    name: str
+    columns: Vec<str> = []
+    /// Only rows whose cell reads this.
+    only: Option<ManifestKey> = .None
+    max_rows: u64 = 1_000
+}
+
+/// Where image cells may lead: addresses on these hosts, or files under this
+/// folder.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestPictures { hosts: Vec<str> = [], folder: Option<str> = .None }
+
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct ManifestSource {
@@ -27,8 +78,16 @@ priv struct ManifestSource {
     file: Option<ManifestFile> = .None
     https: Option<ManifestHttps> = .None
     push: Option<ManifestPush> = .None
-    format: str
+    postgres: Option<ManifestPostgres> = .None
+    stream: Option<ManifestStream> = .None
+    /// Left out for a database or a stream, whose rows arrive typed.
+    format: str = ""
     sheet: Option<str> = .None
+    /// Counted from 0.
+    sheet_index: Option<u64> = .None
+    table: Option<ManifestTable> = .None
+    redirect_host: Option<str> = .None
+    pictures: Option<ManifestPictures> = .None
     rows_xpath: Option<str> = .None
     interval_ms: u64 = 5_000
     stale_ms: u64 = 30_000
@@ -102,7 +161,7 @@ pub enum FeedManifestError {
 }
 
 @derive(Copy, Eq, Show)
-pub enum FeedSourceProblem { Id, Origin, Format, Size, SecretName, SecretReused, SecretMissing, Cleartext, Credential, Folder, InsideProject, Refused }
+pub enum FeedSourceProblem { Id, Origin, Format, Size, SecretName, SecretReused, SecretMissing, Cleartext, Credential, Folder, InsideProject, Pictures, Refused }
 
 @derive(Copy, Eq, Show)
 pub enum FeedTitleProblem { Id, Source, Input, Template, Fields, Kind, Fallback, Rule, Row, Missing }
@@ -122,7 +181,7 @@ pub fn FeedManifestError.message(e: FeedManifestError) -> str {
         .Source { row, problem } => {
             let why = match problem {
                 .Id => "the id is not valid or is repeated"
-                .Origin => "give exactly one of file, https or push"
+                .Origin => "give exactly one of file, https, push, postgres or stream"
                 .Format => "the format is not valid"
                 .Size => "the size limit is out of range"
                 .SecretName => "a secret must name a FREEMIXD_FEED_ environment variable"
@@ -132,6 +191,7 @@ pub fn FeedManifestError.message(e: FeedManifestError) -> str {
                 .Credential => "the address must not contain a login or key; use secret_env"
                 .Folder => "the root must be an absolute folder path that can be checked"
                 .InsideProject => "a file source must not be inside a project"
+                .Pictures => "pictures needs public host names, or an absolute folder outside every project"
                 .Refused => "the location or timing is not allowed"
             }
             "data feed source ${row}: ${why}"
@@ -143,7 +203,7 @@ pub fn FeedManifestError.message(e: FeedManifestError) -> str {
                 .Input => "the input is not valid or is already mapped"
                 .Template => "the template is not valid"
                 .Fields => "the fields are not valid"
-                .Kind => "a field must be text, number or color"
+                .Kind => "a field must be text, number or color, or image when its source grants pictures"
                 .Fallback => "a fallback must match its field's kind, and when_missing fallback needs one for every field"
                 .Rule => "a field rule is not valid or does not fit its field's kind"
                 .Row => "give either a row or a valid key"
@@ -162,6 +222,9 @@ priv struct FeedLink {
     fields: Vec<(freemix.titles.FieldId, freemix.titles.FieldType)>
 }
 
+/// Where the image cells of one source may lead.
+priv struct FeedPictureGrant { source: str, hosts: Vec<str>, folder: Option<str> }
+
 priv struct FeedKey { source: str, token: str, max_bytes: u64 }
 priv struct FeedSecret { name: str, value: str }
 
@@ -174,7 +237,11 @@ pub struct FeedLaunch {
     keys: Vec<FeedKey>
     secrets: Vec<FeedSecret>
     files: Vec<FeedFile>
+    pictures: Vec<FeedPictureGrant> = []
     project: str
+    /// Lets the evidence probe reach servers on its own machine. No launch
+    /// file can set it.
+    lab: bool = false
 }
 
 priv fn feed_name(text: str) -> bool {
@@ -226,6 +293,18 @@ priv fn read_feed_file(path: str, project: str, limit: u64 = MAX_FEED_MANIFEST_B
 
 priv fn feed_format(source: ManifestSource) -> Option<freemix.data.ProviderFormat> {
     let workbook = source.format == "xlsx" || source.format == "ods"
+    if source.postgres is .Some(_) || source.stream is .Some(_) {
+        return if source.format.is_empty() && source.sheet is .None && source.sheet_index is .None && source.table is .None && source.rows_xpath is .None { .Some(.Typed) } else { .None }
+    }
+    if source.table.is_some() != (source.format == "sqlite") || (source.sheet_index is .Some(_) && (!workbook || source.sheet is .Some(_))) { return .None }
+    if source.sheet_index is .Some(index) { return .Some(.SheetAt { ods: source.format == "ods", index }) }
+    if source.table is .Some(table) {
+        let filter: Option<freemix.data.SqliteFilter> = match table.only {
+            .Some(key) => .Some(freemix.data.SqliteFilter { column: key.column.clone(), equals: key.value.clone() })
+            .None => .None
+        }
+        return .Some(.Sqlite(freemix.data.SqliteQuery { table: table.name.clone(), columns: table.columns.clone(), filter, limit: table.max_rows }))
+    }
     if (source.sheet is .Some(_) && !workbook) || source.rows_xpath.is_some() != (source.format == "xml") { return .None }
     let limits = freemix.data.ParseLimits.default()
     match source.format {
@@ -261,7 +340,7 @@ priv fn feed_rule(given: ManifestRule, kind: freemix.data.TitleFieldKind) -> Opt
     .Some(rule)
 }
 
-priv fn feed_link(title: ManifestTitle, row: u64) -> FeedLink fails { FeedManifestError } {
+priv fn feed_link(title: ManifestTitle, row: u64, pictured: Vec<str>) -> FeedLink fails { FeedManifestError } {
     if !feed_name(title.id) { fail FeedManifestError.Title { row, problem: .Id } }
     if title.input == 0 { fail FeedManifestError.Title { row, problem: .Input } }
     if !feed_plain_text(title.template, freemix.model.MAX_INPUT_SOURCE_BYTES) ||
@@ -273,11 +352,11 @@ priv fn feed_link(title: ManifestTitle, row: u64) -> FeedLink fails { FeedManife
     let fields: Vec<(freemix.titles.FieldId, freemix.titles.FieldType)> = []
     for entry in title.fields {
         if !feed_plain_text(entry.column, 256) { fail bad_fields }
-        // Images stay out until something vets what a feed may show.
         let (kind, expected): (freemix.data.TitleFieldKind, freemix.titles.FieldType) = match entry.kind {
             "text" => (.Text, .Text)
             "number" => (.Number, .Number)
             "color" => (.Color, .Color)
+            "image" if pictured.contains(title.source) && entry.fallback is .None && entry.rule is .None => (.Image, .Image)
             _ => fail FeedManifestError.Title { row, problem: .Kind }
         }
         let binding = freemix.data.TitleFieldBinding.new("${entry.field}", freemix.data.DataPath.root().field(entry.column), kind)
@@ -285,7 +364,7 @@ priv fn feed_link(title: ManifestTitle, row: u64) -> FeedLink fails { FeedManife
         if entry.fallback is .Some(given) {
             binding.fallback = feed_fallback(given, kind)
             if binding.fallback.is_none() { fail bad_fallback }
-        } else if title.when_missing == "fallback" { fail bad_fallback }
+        } else if title.when_missing == "fallback" && !(kind is .Image) { fail bad_fallback }
         if entry.rule is .Some(given) {
             binding.rule = feed_rule(given, kind)
             if binding.rule.is_none() { fail FeedManifestError.Title { row, problem: .Rule } }
@@ -316,6 +395,43 @@ priv fn feed_link(title: ManifestTitle, row: u64) -> FeedLink fails { FeedManife
     }
 }
 
+priv fn feed_peer(host: str, port: u16, sealed: bool, inside: bool) -> freemix.data.ProviderPeer {
+    freemix.data.ProviderPeer { host: host.clone(), port, tls: sealed, private: inside }
+}
+
+priv fn feed_talk(stream: ManifestStream) -> Option<freemix.data.StreamTalk> {
+    let chat = stream.nick is .Some(_) || !stream.channels.is_empty()
+    match (stream.kind, stream.path, stream.nick) {
+        ("lines", .None, .None) if !chat => .Some(.Lines)
+        ("json_lines", .None, .None) if !chat => .Some(.JsonLines)
+        ("websocket", .Some(path), .None) if !chat => .Some(.WebSocket { path: path.clone() })
+        ("irc", .None, .Some(nick)) => .Some(.Irc { nick: nick.clone(), channels: stream.channels.clone() })
+        _ => .None
+    }
+}
+
+/// `None` when the grant is empty, too wide or inside a project.
+priv fn feed_picture_grant(source: str, given: ManifestPictures, project: str) -> Option<FeedPictureGrant> needs { std.sys.Fs } {
+    if (given.hosts.is_empty() && given.folder is .None) || given.hosts.len() > 16 { return .None }
+    if (given.hosts.any { h => !freemix.social.picture_host_rule(h) }) { return .None }
+    let folder: Option<str> = .None
+    if given.folder is .Some(path) {
+        if !feed_absolute(path) { return .None }
+        let root = std.sys.Fs.resolve(path) catch { _ => return .None }
+        if (try inside_project(root, project)) != .Ok(false) { return .None }
+        folder = .Some(root)
+    }
+    .Some(FeedPictureGrant { source: source.clone(), hosts: given.hosts.clone(), folder })
+}
+
+priv fn feed_secret_ref(name: str, row: u64, mut used: FeedCredentials, mut secrets: Vec<FeedSecret>, minimum: u64) -> freemix.data.SecretRefId
+    needs { std.sys.Env } fails { FeedManifestError } {
+    let value = feed_secret(name, minimum, row, mut used)?
+    let id = freemix.data.SecretRefId.parse(name) catch { _ => fail FeedManifestError.Source { row, problem: .SecretName } }
+    secrets.push(FeedSecret { name: name.clone(), value })
+    id
+}
+
 priv fn plan_feeds(bytes: [u8], project: str, keys: StaticDigests) -> FeedLaunch
     needs { std.sys.Env, std.sys.Fs } fails { FeedManifestError } {
     let raw = std.json.decode_value_bytes(bytes, 16) catch { _ => fail FeedManifestError.Invalid }
@@ -329,6 +445,7 @@ priv fn plan_feeds(bytes: [u8], project: str, keys: StaticDigests) -> FeedLaunch
     let grants: Vec<freemix.data.ProviderGrant> = []
     let push_keys: Vec<FeedKey> = []
     let files: Vec<FeedFile> = []
+    let pictures: Vec<FeedPictureGrant> = []
     let secrets: Vec<FeedSecret> = []
     let used = feed_credentials(keys)
     let names: Vec<str> = []
@@ -338,28 +455,26 @@ priv fn plan_feeds(bytes: [u8], project: str, keys: StaticDigests) -> FeedLaunch
         if !feed_name(source.id) || names.contains(source.id) { fail FeedManifestError.Source { row, problem: .Id } }
         names.push(source.id.clone())
         let .Some(format) = feed_format(source) else { fail FeedManifestError.Source { row, problem: .Format } }
-        let origin: freemix.data.ProviderOrigin = match (source.file, source.https, source.push) {
-            (.Some(file), .None, .None) => {
+        let origin: freemix.data.ProviderOrigin = match (source.file, source.https, source.push, source.postgres, source.stream) {
+            (.Some(file), .None, .None, .None, .None) => {
                 let bad = FeedManifestError.Source { row, problem: .Folder }
                 if !feed_absolute(file.root) { fail bad }
                 let root = std.sys.Fs.resolve(file.root) catch { _ => fail bad }
                 files.push(FeedFile { root: root.clone(), path: file.path.clone() })
                 .File { root, path: file.path.clone() }
             }
-            (.None, .Some(web), .None) => {
+            (.None, .Some(web), .None, .None, .None) => {
                 if !std.text.ascii_lower_str(web.url).starts_with("https://") { fail FeedManifestError.Source { row, problem: .Cleartext } }
                 if feed_url_has_key(web.url) { fail FeedManifestError.Source { row, problem: .Credential } }
                 match web.secret_env {
                     .None => .Https { url: web.url.clone(), secret: .None }
                     .Some(name) => {
-                        let value = feed_secret(name, MIN_FEED_BEARER_BYTES, row, mut used)?
-                        let id = freemix.data.SecretRefId.parse(name) catch { _ => fail FeedManifestError.Source { row, problem: .SecretName } }
-                        secrets.push(FeedSecret { name: name.clone(), value })
+                        let id = feed_secret_ref(name, row, mut used, mut secrets, MIN_FEED_BEARER_BYTES)?
                         .Https { url: web.url.clone(), secret: .Some(id) }
                     }
                 }
             }
-            (.None, .None, .Some(push)) => {
+            (.None, .None, .Some(push), .None, .None) => {
                 if source.max_bytes > MAX_FEED_PUSH_BYTES { fail FeedManifestError.Source { row, problem: .Size } }
                 let token = feed_secret(push.token_env, freemix.data.PROVIDER_MIN_PUSH_TOKEN_BYTES, row, mut used)?
                 let .Some(key) = freemix.data.ProviderPushKey.from_token(token) else {
@@ -368,10 +483,28 @@ priv fn plan_feeds(bytes: [u8], project: str, keys: StaticDigests) -> FeedLaunch
                 push_keys.push(FeedKey { source: source.id.clone(), token, max_bytes: source.max_bytes })
                 .Push { key }
             }
+            (.None, .None, .None, .Some(db), .None) => {
+                let secret = feed_secret_ref(db.secret_env, row, mut used, mut secrets, MIN_FEED_LOGIN_BYTES)?
+                .Postgres {
+                    peer: feed_peer(db.host, db.port, db.tls, db.private), user: db.user.clone(), database: db.database.clone()
+                    secret, statement: db.query.clone(), rows: db.max_rows
+                }
+            }
+            (.None, .None, .None, .None, .Some(stream)) => {
+                let .Some(talk) = feed_talk(stream) else { fail FeedManifestError.Source { row, problem: .Format } }
+                let secret: Option<freemix.data.SecretRefId> = .None
+                if stream.secret_env is .Some(name) { secret = .Some(feed_secret_ref(name, row, mut used, mut secrets, MIN_FEED_LOGIN_BYTES)?) }
+                .Stream { peer: feed_peer(stream.host, stream.port, stream.tls, stream.private), talk, secret, keep: stream.keep }
+            }
             _ => fail FeedManifestError.Source { row, problem: .Origin }
         }
+        if source.pictures is .Some(given) {
+            let .Some(found) = feed_picture_grant(source.id, given, project) else { fail FeedManifestError.Source { row, problem: .Pictures } }
+            pictures.push(found)
+        }
         let grant = freemix.data.ProviderGrant {
-            id: source.id.clone(), origin, format
+            id: source.id.clone(), origin, format, redirect_host: source.redirect_host.clone()
+            no_picture: if source.pictures is .Some(_) { .Some(feed_picture_uri("")) } else { .None }
             interval_ms: source.interval_ms, stale_ttl_ms: source.stale_ms, max_bytes: source.max_bytes
         }
         // Check one at a time so the answer can point at its row.
@@ -387,17 +520,19 @@ priv fn plan_feeds(bytes: [u8], project: str, keys: StaticDigests) -> FeedLaunch
         grants.push(grant)
     }
     let links: Vec<FeedLink> = []
+    let pictured: Vec<str> = []
+    for grant in pictures { pictured.push(grant.source.clone()) }
     row = 0
     for title in manifest.titles {
         row += 1
-        let link = feed_link(title, row)?
+        let link = feed_link(title, row, pictured)?
         if !names.contains(title.source) { fail FeedManifestError.Title { row, problem: .Source } }
         if (links.any { other => other.spec.id == link.spec.id }) { fail FeedManifestError.Title { row, problem: .Id } }
         if (links.any { other => other.input == link.input }) { fail FeedManifestError.Title { row, problem: .Input } }
         links.push(link)
     }
     let built = freemix.data.ProviderGrants.build(grants) catch { _ => fail FeedManifestError.Invalid }
-    FeedLaunch { grants: built, links, keys: push_keys, secrets, files, project: project.clone() }
+    FeedLaunch { grants: built, links, keys: push_keys, secrets, files, pictures, project: project.clone() }
 }
 
 /// Reads `--data-feeds FILE`. Call it once at startup, after taking the project

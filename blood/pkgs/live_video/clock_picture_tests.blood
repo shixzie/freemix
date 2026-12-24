@@ -10,7 +10,7 @@ priv fn clock_show() -> freemix.engine.ShowState fails { freemix.titles.Instanti
     let show = tp_show(template)?
     show.clocks = freemix.engine.restore_production_clocks(
         [freemix.model.ProductionClock { id: 1, name: "Intro", kind: .ShowElapsed }],
-        [freemix.model.ProductionClockSetup { clock: 1, direction: .Down, preset_ms: 15_000 }])
+        [freemix.model.ProductionClockSetup { clock: 1, direction: .Down, preset_ms: 15_000 }], [])
     show
 }
 

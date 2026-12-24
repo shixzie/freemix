@@ -84,6 +84,7 @@ pub fn append_project(
     target_frame: u64,
     previous: freemix.model.Project,
     next: freemix.model.Project,
+    outputs: Vec<str> = [],
 ) -> JournalMutation needs { std.sys.Fs } fails { PersistenceError } {
     require_bundle_root(root)?
     let change = project_delta(previous, next)?
@@ -96,6 +97,10 @@ pub fn append_project(
     }
     let mutation = accepted_mutation(scan.head_sequence + 1, base_revision, key, command_id, payload, target_frame)
     mutation.project_delta = .Some(change)
+    if !outputs.is_empty() && mutation.receipt.take() is .Some(receipt) {
+        receipt.outputs = outputs.clone()
+        mutation.receipt = .Some(move receipt)
+    }
     append_scanned_record(root, mutation, scan)?
     mutation
 }

@@ -25,7 +25,7 @@ priv fn sf_apply(mut view: SurfaceView, orders: [SurfaceOrder]) {
             match order.command {
                 .Gain { target, gain_millidb } => if row.target == target { row.gain_millidb = gain_millidb }
                 .Mute { target, muted } => if row.target == target { row.muted = muted }
-                .Shortcut { .. } => {}
+                .Shortcut { .. } | .Replay(_) => {}
             }
         }
     }

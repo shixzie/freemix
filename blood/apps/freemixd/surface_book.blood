@@ -1,0 +1,313 @@
+namespace freemixd_main
+
+// The control surface file while the daemon runs: edits from Studio, the
+// command line and agents, and learning. The reactor only changes the text in
+// memory; a worker writes it. What the surfaces run with is taken over by
+// their own poll, so an edit never interrupts a frame.
+
+/// Learning ends this long after the last question about it.
+priv const SURFACE_LEARN_MS: u64 = 30_000
+/// Devices are looked for this long after the last question.
+priv const SURFACE_ASKED_MS: u64 = 5_000
+
+/// A code of the protocol and a sentence without anything from the file.
+@derive(Eq, Show)
+pub struct SurfaceBookRefusal { pub code: str, pub message: str, pub retry: bool = false }
+
+/// What only the show knows.
+pub struct SurfaceBookShow { pub inputs: Vec<freemix.types.InputId> = [], pub shortcuts: Vec<u64> = [] }
+
+/// A page without the show's identity.
+pub struct SurfaceBookPage { pub page: freemix.protocol.SurfaceDeskMessage }
+
+@derive(Copy, Eq, Show)
+priv enum SurfaceBookFile { Saved, Writing, Failed, Conflict }
+
+priv struct SurfaceBookState {
+    document: freemix.automation.SurfaceDocument
+    /// The file as this daemon last read or wrote it.
+    stored: str
+    file: SurfaceBookFile = .Saved
+    own: Vec<u16> = []
+    /// The running surfaces need another plan.
+    due: bool = false
+    learning: Option<str> = .None
+    learner: freemix.automation.SurfaceLearner
+    /// Learning a device that is not in the file has added it to the plan.
+    guest: bool = false
+    asked_ms: Option<u64> = .None
+    ports: Option<Vec<str>> = .None
+    connected: Vec<bool> = []
+    running: bool = true
+    closed: bool = false
+}
+
+pub shareable service SurfaceBook default SurfaceBook.Off {
+    fn enabled() -> bool
+    /// The text that the daemon started with, and the ports it listens on.
+    fn begin(text: str, own: [u16])
+    fn ask(action: freemix.protocol.SurfaceDeskAction, show: SurfaceBookShow, now_ms: u64) -> Result<freemix.protocol.SurfaceDeskMessage, SurfaceBookRefusal>
+
+    // For the surfaces, every poll.
+    fn next_plan(now_ms: u64) -> Option<freemix.automation.SurfacePlan>
+    fn learning() -> Option<str>
+    fn heard(bytes: [u8], now_ms: u64)
+    /// Whether somebody looks at the page.
+    fn asked(now_ms: u64) -> bool
+    fn tell(ports: Option<Vec<str>>, connected: Vec<bool>, running: bool)
+
+    // For the worker.
+    /// Writes what is due; `false` when nothing was.
+    fn store() -> bool
+    fn close()
+    fn closed() -> bool
+}
+
+priv fn surface_book_absent() -> SurfaceBookRefusal {
+    SurfaceBookRefusal { code: "unavailable", message: "start the daemon with --control-surface FILE to set up control surfaces" }
+}
+
+pub layer SurfaceBook.Off: SurfaceBook {
+    fn enabled() -> bool { false }
+    fn begin(text: str, own: [u16]) {}
+    fn ask(action: freemix.protocol.SurfaceDeskAction, show: SurfaceBookShow, now_ms: u64) -> Result<freemix.protocol.SurfaceDeskMessage, SurfaceBookRefusal> {
+        .Err(surface_book_absent())
+    }
+    fn next_plan(now_ms: u64) -> Option<freemix.automation.SurfacePlan> { .None }
+    fn learning() -> Option<str> { .None }
+    fn heard(bytes: [u8], now_ms: u64) {}
+    fn asked(now_ms: u64) -> bool { false }
+    fn tell(ports: Option<Vec<str>>, connected: Vec<bool>, running: bool) {}
+    fn store() -> bool { false }
+    fn close() {}
+    fn closed() -> bool { true }
+}
+
+priv fn surface_book_state() -> std.sync.Mutex<SurfaceBookState> {
+    std.sync.Mutex.new(SurfaceBookState { document: freemix.automation.SurfaceDocument.empty(), stored: "", learner: freemix.automation.SurfaceLearner.new() })
+}
+
+priv fn surface_book_version(d: freemix.automation.SurfaceDocument) -> str { freemix.persistence.sha256_text(d.text())[0..12].clone() }
+
+priv fn book_refusal(why: freemix.automation.SurfacePlanError) -> SurfaceBookRefusal { SurfaceBookRefusal { code: "invalid_surface", message: why.message() } }
+
+/// An empty id or name in an edit never reaches this: the request is checked.
+priv fn surface_book_edit(mut s: SurfaceBookState, action: freemix.protocol.SurfaceDeskAction, show: SurfaceBookShow) fails { SurfaceBookRefusal } {
+    let version: str = match action {
+        .Bind { version, .. } | .Unbind { version, .. } | .Device { version, .. } | .Remove { version, .. } | .Profile { version, .. } => version.clone()
+        .List { .. } | .Learn { .. } | .LearnEnd => return
+    }
+    if version != surface_book_version(s.document) {
+        fail SurfaceBookRefusal { code: "surface_changed", message: "the control surface file changed first; read it again", retry: true }
+    }
+    let next = freemix.automation.SurfaceDocument.read(s.document.text()) catch { why => fail book_refusal(why) }
+    match action {
+        .Bind { row, .. } => {
+            let .Some(kind) = freemix.automation.SurfaceRowKind.from_token(row.kind) else { fail SurfaceBookRefusal { code: "invalid_surface", message: "unknown kind of binding" } }
+            let binding = freemix.automation.SurfaceBinding { device: row.device.clone(), kind, control: row.control.clone(), target: row.target.clone(),
+                touch: row.touch.clone(), motor: row.motor, style: row.style.clone(), on: row.on, preview: row.preview, off: row.off }
+            next.bind(binding) catch { why => fail book_refusal(why) }
+        }
+        .Unbind { device, kind, control, .. } => {
+            let .Some(kind) = freemix.automation.SurfaceRowKind.from_token(kind) else { fail SurfaceBookRefusal { code: "invalid_surface", message: "unknown kind of binding" } }
+            if !(next.unbind(device, kind, control) catch { why => fail book_refusal(why) }) { fail SurfaceBookRefusal { code: "not_found", message: "there is no such binding" } }
+        }
+        .Device { id, midi, role, .. } => next.device(id, midi, role) catch { why => fail book_refusal(why) }
+        .Remove { id, .. } => if !(next.remove(id) catch { why => fail book_refusal(why) }) { fail SurfaceBookRefusal { code: "not_found", message: "there is no such device" } }
+        .Profile { profile, id, midi, operator, skip, .. } => {
+            let .Some(kind) = freemix.automation.SurfaceProfile.from_token(profile) else { fail SurfaceBookRefusal { code: "invalid_surface", message: "unknown profile" } }
+            let inputs: Vec<freemix.types.InputId> = []
+            for i in 0..show.inputs.len() { if i >= skip.to_u64() && inputs.len() < 64 { inputs.push(show.inputs[i]) } }
+            next.use_profile(freemix.automation.SurfaceProfileUse { profile: kind, id: id.clone(), midi: midi.clone(), operator, inputs, shortcuts: show.shortcuts.clone() }) catch { why => fail book_refusal(why) }
+        }
+        _ => ()
+    }
+    let plan = next.plan() catch { why => fail book_refusal(why) }
+    check_surface_ports(plan.layout, s.own.view_of()) catch { why => fail SurfaceBookRefusal { code: "invalid_surface", message: why.message() } }
+    if next.text() == s.document.text() { return }
+    s.document = move next
+    s.due = true
+    if s.file != .Conflict { s.file = .Writing }
+}
+
+priv fn surface_book_learn(mut s: SurfaceBookState, midi: str) fails { SurfaceBookRefusal } {
+    if s.learning is .Some(name) && name == midi { return }
+    let known = s.document.devices().any { d => d.midi == midi }
+    if !known && s.document.devices().len() >= freemix.automation.SURFACE_MAX_DEVICES {
+        fail SurfaceBookRefusal { code: "invalid_surface", message: "the control surface file has no room for another device" }
+    }
+    s.learning = .Some(midi.clone())
+    s.learner = freemix.automation.SurfaceLearner.new()
+    // Also for a known device: whatever it held is let go.
+    s.guest = !known
+    s.due = true
+}
+
+priv fn surface_book_rest(mut s: SurfaceBookState) {
+    if s.learning.is_none() { return }
+    s.learning = .None
+    s.guest = false
+    s.due = true
+}
+
+priv fn surface_book_page(s: SurfaceBookState, from: u32) -> freemix.protocol.SurfaceDeskMessage {
+    let out = freemix.protocol.SurfaceDeskMessage {
+        server: freemix.protocol.ServerIdentity { engine_id: "", project_id: "", state_epoch: 0, log_id: "" }, request_id: "",
+        version: surface_book_version(s.document), file: match s.file { .Saved => "saved", .Writing => "writing", .Failed => "failed", .Conflict => "conflict" },
+        running: s.running, from, ports: s.ports.clone(), learning: s.learning.clone(),
+    }
+    let devices = s.document.devices()
+    for i in 0..devices.len() {
+        out.devices.push(freemix.protocol.SurfaceDeskDevice { id: devices[i].id.clone(), midi: devices[i].midi.clone(), role: devices[i].role.clone(),
+            connected: !s.due && i < s.connected.len() && s.connected[i] })
+    }
+    let rows = s.document.rows()
+    out.total = rows.len().to_u32()
+    for i in 0..rows.len() {
+        if i < from.to_u64() || out.rows.len() >= freemix.protocol.MAX_SURFACE_DESK_ROWS { continue }
+        let r = rows[i]
+        out.rows.push(freemix.protocol.SurfaceDeskRow { device: r.device.clone(), kind: r.kind.token(), control: r.control.clone(), target: r.target.clone(),
+            touch: r.touch.clone(), motor: r.motor, style: r.style.clone(), on: r.on, preview: r.preview, off: r.off })
+    }
+    for p in freemix.automation.SURFACE_PROFILES { out.profiles.push(p.token()) }
+    if s.learning.is_some() {
+        for p in s.learner.proposals() {
+            out.heard.push(freemix.protocol.SurfaceDeskHeard { control: p.control.clone(), touch: p.touch.clone() ?? "", style: p.style.clone(), sure: p.sure, seen: p.seen,
+                kind: match p.kind { .Fader => "fader", .Button => "button", .Encoder => "encoder" } })
+        }
+    }
+    out
+}
+
+/// `path` is the file of `--control-surface`. Without one every question is refused.
+pub layer SurfaceBook.Live(path: Option<str>): SurfaceBook needs { std.sys.Fs } {
+    let state: std.sync.Mutex<SurfaceBookState> = surface_book_state()
+
+    fn enabled() -> bool { path.is_some() }
+
+    fn begin(text: str, own: [u16]) {
+        state.with { mut s =>
+            if (try freemix.automation.SurfaceDocument.read(text)) is .Ok(document) {
+                s.document = move document
+                s.stored = text.clone()
+                s.own = own.to_vec()
+            }
+        }
+    }
+
+    fn ask(action: freemix.protocol.SurfaceDeskAction, show: SurfaceBookShow, now_ms: u64) -> Result<freemix.protocol.SurfaceDeskMessage, SurfaceBookRefusal> {
+        if path.is_none() { return .Err(surface_book_absent()) }
+        state.with { mut s =>
+            s.asked_ms = .Some(now_ms)
+            let done: Result<(), SurfaceBookRefusal> = match action {
+                .Learn { midi } => try surface_book_learn(mut s, midi)
+                .LearnEnd => { surface_book_rest(mut s); .Ok(()) }
+                _ => try surface_book_edit(mut s, action, show)
+            }
+            match done {
+                .Err(why) => .Err(why)
+                .Ok(_) => .Ok(surface_book_page(s, if action is .List { from } { from } else { 0 }))
+            }
+        }
+    }
+
+    fn next_plan(now_ms: u64) -> Option<freemix.automation.SurfacePlan> {
+        state.with { mut s =>
+            if s.learning.is_some() && (s.asked_ms is .Some(last)) && now_ms.saturating_sub(last) > SURFACE_LEARN_MS { surface_book_rest(mut s) }
+            if !s.due { return .None }
+            s.due = false
+            let plan = s.document.plan() catch { _ => return .None }
+            // No rows are bound to it, so nothing that it sends is acted on.
+            if s.guest && s.learning is .Some(name) { plan.layout.devices.push(freemix.automation.SurfaceDevice { link: .Midi { name: name.clone() }, operator: false }) }
+            .Some(move plan)
+        }
+    }
+
+    fn learning() -> Option<str> { state.with { s => s.learning.clone() } }
+    fn heard(bytes: [u8], now_ms: u64) { state.with { mut s => s.learner.feed(bytes, now_ms) } }
+    fn asked(now_ms: u64) -> bool { state.with { s => s.asked_ms is .Some(last) && now_ms.saturating_sub(last) <= SURFACE_ASKED_MS } }
+    fn tell(ports: Option<Vec<str>>, connected: Vec<bool>, running: bool) {
+        state.with { mut s =>
+            if ports.is_some() { s.ports = ports.clone() }
+            s.connected = connected.clone()
+            s.running = running
+        }
+    }
+
+    fn store() -> bool {
+        let work: Option<(str, str)> = state.with { s => if s.file == .Writing { .Some((s.document.text(), s.stored.clone())) } else { .None } }
+        let .Some((text, stored)) = work else { return false }
+        let .Some(file) = path else { return false }
+        // Whoever changed the file by hand meant it: it is left alone.
+        let same = (try std.sys.Fs.read_regular_bounded_nofollow(file, freemix.automation.SURFACE_MAX_CONFIG_BYTES)) is .Ok(now) && (try now.to_str()) == .Ok(stored.clone())
+        let written = same && (try std.sys.Fs.write_durable(file, text, .Stable)).is_ok()
+        state.with { mut s =>
+            if written { s.stored = text.clone() }
+            // Another edit may have come meanwhile; it is written next.
+            if !same { s.file = .Conflict } else if !written { s.file = .Failed } else if s.document.text() == text { s.file = .Saved }
+        }
+        true
+    }
+    fn close() { state.with { mut s => s.closed = true } }
+    fn closed() -> bool { state.with { s => s.closed } }
+}
+
+pub fn surface_book_worker() needs { SurfaceBook, std.sys.Clock } {
+    while !SurfaceBook.closed() { if !SurfaceBook.store() { std.sys.Clock.sleep(std.time.millis(100)) } }
+    let _ = SurfaceBook.store()
+}
+
+/// Called with the authority's lock held.
+priv fn answer_surface_desk(core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.SurfaceDeskRequest, now_ms: u64)
+    -> Result<freemix.protocol.SurfaceDeskMessage, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate, SurfaceBook } {
+    let id = request.request_id
+    if freemix.control.authorize_surface_desk(core, caller, request) is .Some(refusal) { return .Err(refusal) }
+    let show = freemix.engine.authority_show_view(core.engine)
+    let known = SurfaceBookShow {}
+    for input in show.inputs { known.inputs.push(input.id) }
+    for row in show.shortcuts { if row.enabled && known.shortcuts.len() < 64 { known.shortcuts.push(row.id) } }
+    match SurfaceBook.ask(request.action, known, now_ms) {
+        .Ok(page) => .Ok(freemix.protocol.SurfaceDeskMessage { server: core.server.clone(), request_id: id.clone(), ..page })
+        .Err(why) => .Err(freemix.control.surface_desk_refused(core, id, why.code, why.message, why.retry))
+    }
+}
+
+/// Makes the file if it is not there yet, under the rules of `load_surface`,
+/// so that a first controller can be set up without writing one by hand.
+pub fn found_surface_file(path: str, bundle: str) needs { std.sys.Fs } fails { SurfaceFileError } {
+    if !feed_absolute(path) { fail SurfaceFileError.NotAbsolute }
+    if std.sys.Fs.exists(path) ?? true { return }
+    let slash = std.text.rfind(path, "/") ?? 0
+    let folder: str = if slash == 0 { "/" } else { path[0..slash].clone() }
+    let stat = std.sys.Fs.stat(folder) catch { _ => fail SurfaceFileError.Unreadable }
+    if (stat.mode & 0o022) != 0 { fail SurfaceFileError.Unprotected }
+    let project = feed_project_root(bundle) catch { _ => fail SurfaceFileError.Project }
+    if inside_project(path, project) ?? true { fail SurfaceFileError.InsideProject }
+    std.sys.Fs.write_durable(path, freemix.automation.SurfaceDocument.empty().text(), .Stable) catch { _ => fail SurfaceFileError.Unreadable }
+}
+
+/// Runs the show with the book of its control surface file, if it has one.
+priv fn serve_surfaces(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs {
+    SocialDesk,
+    freemix.live_source.KitFeeds, MidiSystem, TlsRotation, WorkerWatch,
+    OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
+    std.tasks.Tasks, freemix.process.Processes, freemix.process.ProcessShutdown, DataFeeds, std.sys.TlsRoots, std.sys.Dns,
+    std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
+    std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
+    std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
+    freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
+} {
+    if options.surface_file is .Some(path) && (try found_surface_file(path, options.bundle)) is .Err(fault) {
+        std.sys.Stdio.eprintln("freemixd: control surface: ${fault.message()}")
+        return 1
+    }
+    provide { SurfaceBook.Live(options.surface_file) } {
+        scope {
+            let writing = fork { surface_book_worker() }
+            let status = serve_locked(options, delivery)
+            SurfaceBook.close()
+            if std.tasks.Task.join(move writing).is_err() { std.sys.Stdio.eprintln("freemixd: the control surface file could not be written") }
+            status
+        }
+    }
+}

@@ -1,0 +1,587 @@
+namespace freemix.titles
+
+// Paints a drawing into a rectangle of the canvas. Every part becomes coverage
+// first and color second, so solid colors and gradients share one path.
+
+/// Edge rows, pixels and layer pixels one drawing may cost in one frame.
+const MAX_DRAWING_WORK: u64 = 400_000_000
+/// Pixels in the layers of faded groups that exist at the same time.
+const MAX_DRAWING_LAYER_PIXELS: u64 = 72_000_000
+
+/// Why part of a drawing is missing or differs.
+@derive(Eq, Show, std.Json)
+pub enum DrawingIssue {
+    /// It has too much detail to draw in one frame.
+    TooComplex
+    /// It cannot be read. Checked designs never have one.
+    Unreadable
+    Lost { warning: SvgWarning }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TitleDrawingWarning {
+    pub element: ElementId
+    pub issue: DrawingIssue
+}
+
+fn FrameNotes.lose(mut notes: FrameNotes, element: ElementId, issue: DrawingIssue) {
+    let found = TitleDrawingWarning { element, issue: issue.clone() }
+    if notes.drawings.len() < MAX_TITLE_DIAGNOSTICS && !notes.drawings.contains(found) { notes.drawings.push(found) }
+}
+
+/// Drawings kept between frames, so that a title on air reads each one once
+/// and flattens it once for each size it is shown at. Asking for a drawing
+/// compares its whole text, so another one can never stand in for it.
+pub struct DrawingCache {
+    priv kept: Vec<KeptDrawing>
+    priv turn: u64
+    /// Drawings read and sizes flattened since the start.
+    pub reads: u64
+    pub flattened: u64
+}
+
+pub const MAX_KEPT_DRAWINGS: u64 = 64
+/// Bytes that the kept drawings may take together.
+pub const MAX_KEPT_DRAWING_BYTES: u64 = 67_108_864
+/// Sizes kept of one drawing: preview, program and a scale in between.
+const MAX_KEPT_SIZES: u64 = 4
+/// A size with more detail is flattened anew for every frame.
+const MAX_KEPT_EDGES: u64 = 524_288
+const EDGE_BYTES: u64 = 32
+/// More than a segment or a gradient stop takes, with what its part adds.
+const SEGMENT_BYTES: u64 = 64
+const PART_BYTES: u64 = 512
+
+struct KeptDrawing {
+    svg: str
+    fonts: Vec<u64>
+    art: VectorArt
+    sizes: Vec<FlatDrawing>
+    bytes: u64
+    turn: u64
+}
+
+/// A drawing's edges in pixels at one size, from its rectangle's corner: the
+/// fill and the stroke of every step. `None` if there is too much detail.
+struct FlatDrawing {
+    width: u64
+    height: u64
+    edges: Vec<Option<Vec<GlyphEdge>>>
+    count: u64
+    turn: u64
+}
+
+/// Equal ones hold the same drawings and have worked as much.
+impl std.Eq for DrawingCache {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.reads != b.reads || a.flattened != b.flattened || a.turn != b.turn || a.kept.len() != b.kept.len() { return false }
+        for i in 0..a.kept.len() { if a.kept[i].svg != b.kept[i].svg { return false } }
+        true
+    }
+}
+
+impl std.Show for DrawingCache {
+    fn show(c: Self, mut out: str) { out.push("DrawingCache(${c.kept.len()} kept, ${c.reads} read, ${c.flattened} flattened)") }
+}
+
+pub fn DrawingCache.new() -> DrawingCache { DrawingCache { kept: [], turn: 0, reads: 0, flattened: 0 } }
+
+/// About how many bytes it holds.
+pub fn DrawingCache.byte_size(c: DrawingCache) -> u64 {
+    let out: u64 = 0
+    for k in c.kept { out += k.bytes }
+    out
+}
+
+/// Where the drawing is kept, once it is read.
+fn DrawingCache.open(mut c: DrawingCache, svg: str, fonts: TitleAssets) -> u64 fails { SvgError } {
+    c.turn += 1
+    let marks = fonts.font_marks()
+    for i in 0..c.kept.len() {
+        // Text looks different once the title's fonts change.
+        if c.kept[i].svg == svg && (!c.kept[i].art.text || c.kept[i].fonts == marks) {
+            c.kept[i].turn = c.turn
+            return i
+        }
+    }
+    c.reads += 1
+    let art = read_svg(std.bytes.of_str(svg), fonts)?
+    let bytes = svg.len() + art.byte_size()
+    c.make_room(bytes, .None)
+    c.kept.push(KeptDrawing { svg: svg.clone(), fonts: marks, art: move art, sizes: [], bytes, turn: c.turn })
+    c.kept.len() - 1
+}
+
+/// Drops the drawings asked for longest ago until `bytes` more fit. The one
+/// called `keep` stays, and moves to where the answer says.
+fn DrawingCache.make_room(mut c: DrawingCache, bytes: u64, keep: Option<u64>) -> u64 {
+    let held = keep ?? 0
+    while c.kept.len() >= MAX_KEPT_DRAWINGS || c.byte_size() + bytes > MAX_KEPT_DRAWING_BYTES {
+        let oldest: Option<u64> = .None
+        for i in 0..c.kept.len() {
+            if keep.is_some() && i == held { continue }
+            if oldest is .None { oldest = .Some(i) } else if oldest is .Some(k) && c.kept[i].turn < c.kept[k].turn { oldest = .Some(i) }
+        }
+        let .Some(at) = oldest else { return held }
+        let _ = c.kept.try_remove(at)
+        if at < held { held -= 1 }
+    }
+    held
+}
+
+/// The drawing asked for last.
+fn DrawingCache.newest(c: DrawingCache) -> u64 {
+    let best: u64 = 0
+    for i in 1..c.kept.len() { if c.kept[i].turn > c.kept[best].turn { best = i } }
+    best
+}
+
+/// The drawing's edges at one size, or `None` when they are too many to keep.
+fn DrawingCache.size(mut c: DrawingCache, at: u64, width: u64, height: u64) -> Option<(u64, u64)> {
+    c.turn += 1
+    c.kept[at].turn = c.turn
+    for i in 0..c.kept[at].sizes.len() {
+        if c.kept[at].sizes[i].width == width && c.kept[at].sizes[i].height == height {
+            c.kept[at].sizes[i].turn = c.turn
+            return if c.kept[at].sizes[i].edges.is_empty() && !c.kept[at].art.ops.is_empty() { .None } else { .Some((at, i)) }
+        }
+    }
+    c.flattened += 1
+    let flat = c.kept[at].art.flatten(width, height, c.turn)
+    let here = at
+    if c.kept[here].sizes.len() >= MAX_KEPT_SIZES {
+        let oldest: u64 = 0
+        for i in 1..c.kept[here].sizes.len() { if c.kept[here].sizes[i].turn < c.kept[here].sizes[oldest].turn { oldest = i } }
+        c.kept[here].bytes -= c.kept[here].sizes[oldest].count * EDGE_BYTES
+        let _ = c.kept[here].sizes.try_remove(oldest)
+    }
+    let bytes = flat.count * EDGE_BYTES
+    let whole = !flat.edges.is_empty() || c.kept[here].art.ops.is_empty()
+    here = c.make_room(bytes, .Some(here))
+    c.kept[here].bytes += bytes
+    c.kept[here].sizes.push(move flat)
+    if whole { .Some((here, c.kept[here].sizes.len() - 1)) } else { .None }
+}
+
+fn VectorArt.byte_size(art: VectorArt) -> u64 {
+    let out: u64 = 0
+    for g in art.gradients { out += PART_BYTES + g.stops.len() * SEGMENT_BYTES }
+    for w in art.warnings { out += PART_BYTES }
+    for p in art.pictures { out += PART_BYTES + p.rgba.len() }
+    for p in art.patterns { out += PART_BYTES + p.art.byte_size() }
+    for e in art.effects { out += PART_BYTES * (1 + e.steps.len()) }
+    for op in art.ops {
+        out += PART_BYTES
+        match op {
+            .Part { part } => out += (part.segs.len() + part.line.dashes.len()) * SEGMENT_BYTES
+            .Clip { segs, .. } => out += segs.len() * SEGMENT_BYTES
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Edges at one size, or none of them if they are too many to keep.
+fn VectorArt.flatten(art: VectorArt, width: u64, height: u64, turn: u64) -> FlatDrawing {
+    let out = FlatDrawing { width, height, edges: [], count: 0, turn }
+    let place = art.view.fit(0.0, 0.0, width.to_f64(), height.to_f64())
+    if !place.sane() { return out }
+    for op in art.ops {
+        for stroked in [false, true] {
+            let found = op.edges(place, art.view.screen(), stroked)
+            if found is .Some(list) { out.count += list.len() }
+            if out.count > MAX_KEPT_EDGES { return FlatDrawing { width, height, edges: [], count: 0, turn } }
+            out.edges.push(found)
+        }
+    }
+    out
+}
+
+/// What one step fills or strokes, in pixels. `None` if it cannot be drawn.
+fn VectorOp.edges(op: VectorOp, place: Affine, screen: Affine, stroked: bool) -> Option<Vec<GlyphEdge>> {
+    match op {
+        .Part { part } => {
+            if (if stroked { part.stroke } else { part.fill }) is .None { return .Some([]) }
+            let edges = part.edges(place, screen, stroked) catch { _ => return .None }
+            .Some(move edges)
+        }
+        .Clip { segs, t, .. } => {
+            if stroked { return .Some([]) }
+            let whole = place.after(t)
+            let list = EdgeList { edges: [] }
+            let path = flatten_path(segs, whole.stretch()) catch { _ => return .None }
+            list.fill(path, whole) catch { _ => return .None }
+            .Some(move list.edges)
+        }
+        _ => .Some([])
+    }
+}
+
+/// The drawing's units to its own pixels, at the size it was made for.
+fn VectorView.screen(v: VectorView) -> Affine { v.fit(0.0, 0.0, v.natural_width, v.natural_height) }
+
+fn draw_svg(
+    mut pixels: Vec<u8>, canvas_w: u64, canvas_h: u64, assets: TitleAssets, mut notes: FrameNotes, element: ElementId, svg: str, rect: DrawRect,
+    fill: Option<Color>, stroke: Option<Color>, opacity: f64,
+) {
+    let at = notes.art.open(svg, assets) catch { _ => return notes.lose(element, .Unreadable) }
+    let warnings = notes.art.kept[at].art.warnings.clone()
+    for warning in warnings { notes.lose(element, .Lost { warning: warning.clone() }) }
+    let whole = if notes.art.size(at, rect.width.to_u64(), rect.height.to_u64()) is .Some((k, i)) {
+        let kept = notes.art.kept[k]
+        kept.art.paint(mut pixels, canvas_w, canvas_h, rect, fill, stroke, opacity, MAX_DRAWING_WORK, kept.sizes[i].edges)
+    } else {
+        // Too much detail to keep.
+        let art = notes.art.newest()
+        notes.art.kept[art].art.paint(mut pixels, canvas_w, canvas_h, rect, fill, stroke, opacity, MAX_DRAWING_WORK, [])
+    }
+    if !whole { notes.lose(element, .TooComplex) }
+}
+
+/// The part's edges in canvas pixels: its fill, or its stroke.
+fn VectorPart.edges(part: VectorPart, place: Affine, screen: Affine, stroked: bool) -> Vec<GlyphEdge> fails { SvgError } {
+    let t = place.after(part.t)
+    let list = EdgeList { edges: [] }
+    if stroked && part.steady && screen.inverse() is .Some(back) {
+        // Stroked as the drawing's own pixels, then taken to the canvas.
+        let own = screen.after(part.t)
+        let last = place.after(back)
+        if !own.sane() || !last.sane() { fail svg_big("a transform is too large") }
+        let path = flatten_path(part.segs.map { s => s.moved(own) }, last.stretch())?
+        list.stroke(path, part.line, last)?
+        return move list.edges
+    }
+    let path = flatten_path(part.segs, t.stretch())?
+    if stroked { list.stroke(path, part.line, t)? } else { list.fill(path, t)? }
+    move list.edges
+}
+
+/// One picture on its way to the canvas.
+struct PaintLayer {
+    data: Vec<u8>
+    /// Clips from outside, which wait until an effect or a mask is done.
+    waiting: Option<Vec<ClipEdges>>
+    /// Becomes a mask instead of being shown.
+    mask: bool = false
+}
+
+struct ClipEdges {
+    edges: Vec<GlyphEdge>
+    even_odd: bool
+}
+
+/// Whether everything was drawn. A part that costs too much is skipped, and
+/// once `room` is used up nothing further is drawn. `flat` holds the edges of
+/// every step at this size, or is empty to find them on the way.
+fn VectorArt.paint(
+    art: VectorArt, mut pixels: Vec<u8>, canvas_w: u64, canvas_h: u64, rect: DrawRect, fill: Option<Color>, stroke: Option<Color>,
+    opacity: f64, room: u64, flat: [Option<Vec<GlyphEdge>>],
+) -> bool {
+    let work = room
+    art.paint_within(mut pixels, canvas_w, canvas_h, rect, fill, stroke, opacity, flat, 0, mut work)
+}
+
+/// `paint` as part of something larger that shares its `work`; `depth` counts
+/// the patterns around it.
+fn VectorArt.paint_within(
+    art: VectorArt, mut pixels: Vec<u8>, canvas_w: u64, canvas_h: u64, rect: DrawRect, fill: Option<Color>, stroke: Option<Color>,
+    opacity: f64, flat: [Option<Vec<GlyphEdge>>], depth: u64, mut work: u64,
+) -> bool {
+    let window = PixelBox { x0: rect.x, y0: rect.y, x1: rect.x + rect.width.to_i64(), y1: rect.y + rect.height.to_i64() }
+        .and(PixelBox { x0: 0, y0: 0, x1: canvas_w.to_i64(), y1: canvas_h.to_i64() })
+    if window.is_empty() { return true }
+    // Edges count from the corner of `rect`; pixels from that of the canvas.
+    let near = art.view.fit(0.0, 0.0, rect.width.to_f64(), rect.height.to_f64())
+    let place = Affine.new(1.0, 0.0, 0.0, 1.0, rect.x.to_f64(), rect.y.to_f64()).after(near)
+    if !place.sane() { return false }
+    let screen = art.view.screen()
+    let whole = true
+    // The drawing fades as one picture, like any group in it.
+    let faded = opacity < 1.0 && art.ops.len() > 1
+    let own: f64 = if faded { 1.0 } else { opacity }
+    let layers: Vec<PaintLayer> = []
+    let size = window.area()
+    if faded {
+        if work < size { return false }
+        work -= size
+        layers.push(PaintLayer { data: Vec.filled(size * 4, 0u8), waiting: .None })
+    }
+    // Groups opened after the layers ran out; their contents are left out.
+    let lost: u64 = 0
+    let clips: Vec<ClipEdges> = []
+    // Finished masks over the window. An empty one hides everything.
+    let masks: Vec<Vec<u8>> = []
+    for n in 0..art.ops.len() {
+        match art.ops[n] {
+            .Open | .Mask => {
+                if lost > 0 || (layers.len() + masks.len() + 1) * size > MAX_DRAWING_LAYER_PIXELS || work < size * 2 {
+                    lost += 1
+                    whole = false
+                    continue
+                }
+                work -= size * 2
+                let waits = art.ops[n] is .Mask || art.effect_at(n).is_some()
+                let waiting: Option<Vec<ClipEdges>> = if waits { .Some(std.mem.replace(mut clips, [])) } else { .None }
+                layers.push(PaintLayer { data: Vec.filled(size * 4, 0u8), waiting, mask: art.ops[n] is .Mask })
+            }
+            .Masked { bright } => {
+                if lost > 0 {
+                    lost -= 1
+                    masks.push([])
+                    continue
+                }
+                let top = layers.pop() catch { _ => return false }
+                clips = top.waiting ?? []
+                masks.push(mask_of(top.data, bright))
+            }
+            .Close { opacity: share, masks: count, effect } => {
+                let used: Vec<Vec<u8>> = []
+                for _ in 0..count { used.push(masks.pop() catch { _ => return false }) }
+                if lost > 0 {
+                    lost -= 1
+                    continue
+                }
+                let top = layers.pop() catch { _ => return false }
+                if effect is .Some(index) {
+                    clips = top.waiting.clone() ?? []
+                    if !art.effects[index].apply(mut top.data, window, place, mut work) { whole = false }
+                    // The blur went past the clips around it.
+                    for clip in clips {
+                        let inside_of = cover_edges(clip.edges, window.moved(0 - rect.x, 0 - rect.y), clip.even_odd, mut work)
+                        if inside_of is .Some(inside) { keep_shown(mut top.data, inside) } else { return false }
+                    }
+                }
+                for mask in used {
+                    if mask.is_empty() { top.data = Vec.filled(size * 4, 0u8) } else { keep_shown(mut top.data, mask) }
+                }
+                if layers.is_empty() { lay_over(mut pixels, canvas_w, canvas_h, window, top.data, share * own) } else {
+                    let at = layers.len() - 1
+                    lay_over(mut layers[at].data, window.width(), window.height(), window.shifted(), top.data, share)
+                }
+            }
+            .Clip { even_odd, .. } => {
+                let found = if flat.is_empty() { art.ops[n].edges(near, screen, false) } else { flat[n * 2].clone() }
+                // One that cannot be drawn hides what is in it.
+                if found.is_none() { whole = false }
+                clips.push(ClipEdges { edges: found ?? [], even_odd })
+            }
+            .Unclip => { let _ = clips.pop() catch { _ => return false } }
+            .Part { part } => {
+                if lost > 0 { continue }
+                for stroked in [false, true] {
+                    let base = if stroked { part.stroke } else { part.fill }
+                    if base is .None { continue }
+                    let share = if stroked { part.stroke_opacity } else { part.fill_opacity }
+                    // What a mask lets through is not a matter of color.
+                    let override = if (layers.any { l => l.mask }) { Option<Color>.None } else if stroked { stroke } else { fill }
+                    let paint: VectorPaint = if override is .Some(color) && !(base is .Picture { .. }) { .Solid { color } } else { base }
+                    let slot = n * 2 + (if stroked { 1u64 } else { 0 })
+                    let fresh: Option<Vec<GlyphEdge>> = if flat.is_empty() { art.ops[n].edges(near, screen, stroked) } else { .Some([]) }
+                    if fresh.is_none() || (!flat.is_empty() && flat[slot].is_none()) {
+                        whole = false
+                        continue
+                    }
+                    let even = !stroked && part.even_odd
+                    let found = if flat.is_empty() {
+                        covered(fresh ?? [], clips, rect, window, even, mut work)
+                    } else if flat[slot] is .Some(kept) {
+                        covered(kept, clips, rect, window, even, mut work)
+                    } else { return false }
+                    let .Some((box, cover)) = found else { return false }
+                    if box.is_empty() { continue }
+                    let whole_place = place.after(part.t)
+                    let back = whole_place.inverse()
+                    let tile: Option<VectorPicture> = .None
+                    if paint is .Pattern { index } {
+                        tile = art.patterns[index].tile(whole_place, depth, mut work)
+                        if tile.is_none() {
+                            whole = false
+                            continue
+                        }
+                    }
+                    let last = if layers.is_empty() { 0u64 } else { layers.len() - 1 }
+                    let ok = if tile is .Some(made) {
+                        if layers.is_empty() { made.pour(mut pixels, canvas_w, canvas_h, 0, 0, box, cover, back, share * own, mut work) } else {
+                            made.pour(mut layers[last].data, window.width(), window.height(), window.x0, window.y0, box, cover, back, share, mut work)
+                        }
+                    } else if paint is .Picture { index } {
+                        if layers.is_empty() { art.pictures[index].pour(mut pixels, canvas_w, canvas_h, 0, 0, box, cover, back, share * own, mut work) } else {
+                            art.pictures[index].pour(mut layers[last].data, window.width(), window.height(), window.x0, window.y0, box, cover, back, share, mut work)
+                        }
+                    } else {
+                        if layers.is_empty() {
+                            art.color_in(mut pixels, canvas_w, canvas_h, 0, 0, box, cover, paint, back, share * own)
+                        } else {
+                            art.color_in(mut layers[last].data, window.width(), window.height(), window.x0, window.y0, box, cover, paint, back, share)
+                        }
+                        true
+                    }
+                    if !ok { return false }
+                }
+            }
+        }
+    }
+    if faded && layers.len() == 1 { lay_over(mut pixels, canvas_w, canvas_h, window, layers[0].data, opacity) }
+    whole
+}
+
+/// The effect that the group opened at `n` ends with.
+fn VectorArt.effect_at(art: VectorArt, n: u64) -> Option<u64> {
+    let open: u64 = 0
+    for i in n..art.ops.len() {
+        match art.ops[i] {
+            .Open => open += 1
+            .Close { effect, .. } => {
+                open -= 1
+                if open == 0 { return effect }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// How much each pixel of a layer lets through.
+fn mask_of(layer: [u8], bright: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(layer.len() / 4)
+    for i in 0..layer.len() / 4 {
+        let a = layer[i * 4 + 3].to_f64()
+        out.push(if !bright || a == 0.0 { layer[i * 4 + 3] } else {
+            opacity_byte((0.2125 * layer[i * 4].to_f64() + 0.7154 * layer[i * 4 + 1].to_f64() + 0.0721 * layer[i * 4 + 2].to_f64()) * a / 65_025.0)
+        })
+    }
+    out
+}
+
+/// Scales a straight-alpha layer's opacity.
+fn keep_shown(mut layer: Vec<u8>, cover: [u8]) {
+    for i in 0..cover.len() { if cover[i] < 255 { layer[i * 4 + 3] = times(layer[i * 4 + 3], cover[i]) } }
+}
+
+/// The canvas pixels that `edges` cover inside every clip, and how much.
+/// `None` once `work` is used up.
+fn covered(
+    edges: [GlyphEdge], clips: [ClipEdges], rect: DrawRect, window: PixelBox, even_odd: bool, mut work: u64,
+) -> Option<(PixelBox, Vec<u8>)> {
+    let near = window.moved(0 - rect.x, 0 - rect.y)
+    let box = edge_box(edges).and(near)
+    for clip in clips { box = box.and(edge_box(clip.edges)) }
+    let place = box.moved(rect.x, rect.y)
+    if box.is_empty() { return .Some((place, [])) }
+    let .Some(cover) = cover_edges(edges, box, even_odd, mut work) else { return .None }
+    for clip in clips {
+        let .Some(inside) = cover_edges(clip.edges, box, clip.even_odd, mut work) else { return .None }
+        for i in 0..cover.len() {
+            if inside[i] < 255 { cover[i] = ((cover[i].to_u64() * inside[i].to_u64() + 127) / 255).to_u8() }
+        }
+    }
+    .Some((place, cover))
+}
+
+fn PixelBox.moved(b: PixelBox, x: i64, y: i64) -> PixelBox { PixelBox { x0: b.x0 + x, y0: b.y0 + y, x1: b.x1 + x, y1: b.y1 + y } }
+
+/// The same size, with its corner at zero.
+fn PixelBox.shifted(b: PixelBox) -> PixelBox { PixelBox { x0: 0, y0: 0, x1: b.x1 - b.x0, y1: b.y1 - b.y0 } }
+
+/// Blends a straight-alpha layer of `box`'s size over `box`.
+fn lay_over(mut pixels: Vec<u8>, canvas_w: u64, canvas_h: u64, box: PixelBox, layer: Vec<u8>, opacity: f64) {
+    let width = box.width()
+    for y in 0..box.height() {
+        for x in 0..width {
+            let at = (y * width + x) * 4
+            if layer[at + 3] == 0 { continue }
+            let color = Color { r: layer[at], g: layer[at + 1], b: layer[at + 2], a: layer[at + 3] }
+            blend_pixel(mut pixels, canvas_w, canvas_h, box.x0 + x.to_i64(), box.y0 + y.to_i64(), color, opacity)
+        }
+    }
+}
+
+/// Paints covered pixels. The buffer's corner lies at `(left, top)`.
+fn VectorArt.color_in(
+    art: VectorArt, mut pixels: Vec<u8>, canvas_w: u64, canvas_h: u64, left: i64, top: i64, box: PixelBox, cover: Vec<u8>,
+    paint: VectorPaint, back: Option<Affine>, opacity: f64,
+) {
+    let width = box.width()
+    for y in 0..box.height() {
+        for x in 0..width {
+            let c = cover[y * width + x]
+            if c == 0 { continue }
+            let px = box.x0 + x.to_i64()
+            let py = box.y0 + y.to_i64()
+            let color = match paint {
+                .None | .Picture { .. } | .Pattern { .. } => return
+                .Solid { color } => color
+                .Gradient { index } => {
+                    let .Some(t) = back else { return }
+                    art.gradients[index].color_at(t.at(VectorPoint { x: px.to_f64() + 0.5, y: py.to_f64() + 0.5 }))
+                }
+            }
+            blend_pixel(mut pixels, canvas_w, canvas_h, px - left, py - top, color, opacity * c.to_f64() / 255.0)
+        }
+    }
+}
+
+/// About what `paint` will spend, stopping soon after `limit`.
+fn drawing_work(svg: str, fonts: TitleAssets, placed: PlacedElement, canvas: PixelBox, limit: u64) -> u64 {
+    // Reading costs a few steps for each byte.
+    let work = svg.len() * 8
+    let art = read_svg(std.bytes.of_str(svg), fonts) catch { _ => return work }
+    let r = placed.rect
+    // A turned element is drawn upright first, at most as wide as it can show.
+    let reach = canvas.width().to_i64() + canvas.height().to_i64()
+    let window = PixelBox { x0: r.x, y0: r.y, x1: r.x + r.width.to_i64(), y1: r.y + r.height.to_i64() }
+        .and(if placed.angle == 0.0 { canvas } else { canvas.grown(reach) })
+    let place = art.view.fit(r.x.to_f64(), r.y.to_f64(), r.width.to_f64(), r.height.to_f64())
+    if window.is_empty() || !place.sane() { return work }
+    art.steps_work(window, place, 0, work, limit)
+}
+
+/// `work` and what the steps add to it, stopping soon after `limit`.
+fn VectorArt.steps_work(art: VectorArt, window: PixelBox, place: Affine, depth: u64, before: u64, limit: u64) -> u64 {
+    let work = before
+    let screen = art.view.screen()
+    let clips: u64 = 0
+    for op in art.ops {
+        match op {
+            .Open | .Mask => work = work.saturating_add(window.area() * 3)
+            .Masked { .. } => work = work.saturating_add(window.area())
+            .Close { masks, effect, .. } => {
+                work = work.saturating_add(window.area() * masks)
+                if effect is .Some(i) {
+                    let box = edge_box(art.effects[i].edges(place)).and(window)
+                    work = work.saturating_add(art.effects[i].cost(box.area())).saturating_add(window.area() * (1 + clips))
+                }
+            }
+            .Unclip => clips = clips.saturating_sub(1)
+            // Each part inside pays for its cover once more.
+            .Clip { .. } => clips += 1
+            .Part { part } => for stroked in [false, true] {
+                let paint = if stroked { part.stroke } else { part.fill }
+                if paint is .None { continue }
+                let edges = part.edges(place, screen, stroked) catch { _ => continue }
+                let box = edge_box(edges).and(window)
+                work = work.saturating_add(box.area() * (3 + clips * 2)).saturating_add(edge_work(edges, box)).saturating_add(edges.len() * 4)
+                if paint is .Picture { index } && place.after(part.t).inverse() is .Some(back) {
+                    let t = art.pictures[index].back.after(back)
+                    let span = (std.f64.hypot(t.a, t.c) + 2.0) * (std.f64.hypot(t.b, t.d) + 2.0)
+                    work = work.saturating_add(box.area().saturating_mul(std.f64.min(span, 1.0e8).to_u64()))
+                }
+                if paint is .Pattern { index } && depth <= MAX_SVG_USE_DEPTH {
+                    work = work.saturating_add(box.area() * 9)
+                    let p = art.patterns[index]
+                    if p.back.inverse() is .Some(forth) {
+                        let t = place.after(part.t).after(forth)
+                        let wide = std.f64.hypot(t.a, t.b) * p.art.view.width
+                        let high = std.f64.hypot(t.c, t.d) * p.art.view.height
+                        if wide * high <= MAX_PATTERN_PIXELS.to_f64() && wide < 1.0e6 && high < 1.0e6 {
+                            let tile = PixelBox { x0: 0, y0: 0, x1: std.f64.ceil(wide).to_i64(), y1: std.f64.ceil(high).to_i64() }
+                            work = p.art.steps_work(tile, p.art.view.fit(0.0, 0.0, wide, high), depth + 1, work.saturating_add(tile.area()), limit)
+                        }
+                    }
+                }
+            }
+        }
+        if work > limit { return work }
+    }
+    work
+}

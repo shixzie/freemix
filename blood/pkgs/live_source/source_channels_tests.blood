@@ -107,7 +107,7 @@ priv layer ScriptedPipes: freemix.process.Processes, ScriptLog {
     fn stderr(id: u64) -> freemix.process.StderrTail { freemix.process.StderrTail { bytes: [], dropped: 0 } }
 }
 
-priv bundle Synthetic = { ScriptedPipes, std.sys.Clock.Test, std.sys.Env.Empty, std.sys.MemFs }
+priv bundle Synthetic = { ScriptedPipes, std.sys.Clock.Test, std.sys.Env.Empty, std.sys.MemFs, FileBirths.Unknown }
 
 priv fn wide(paths: Vec<str>, channels: u64, repeat: bool = false) -> SourceSpec {
     SourceSpec { input: clips(paths, repeat), audio: true, audio_channels: .Discrete { channels } }

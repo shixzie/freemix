@@ -182,8 +182,10 @@ priv fn change_closed(mut show: ShowState, input: freemix.types.InputId, closed:
     // An assigned Stinger blocks closing above. A slot loaded with a closed
     // link has no clip yet, and a reopen acquires its source again.
     else { revoke_stingers(mut show, input, mut events)? }
+    let old = show.inputs[index].generation
     show.input_generation = show.input_generation.wrapping_add(1)
     show.inputs[index].generation = show.input_generation
+    keep_queued_input(mut show, input, old)
     show.inputs[index].lifecycle = next
     // Reopening starts a new acquisition without a latched picture.
     show.inputs[index].frozen = false

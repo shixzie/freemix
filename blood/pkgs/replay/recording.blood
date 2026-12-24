@@ -1,0 +1,269 @@
+namespace freemix.replay
+
+// Media that replay refers to but does not own: files of a recording session,
+// also while they are still written. They are ordinary closed segments of the
+// catalog under a storage root of their own, so events and exports protect
+// them like the store's media. Retention only works on the store's own root,
+// and the key of such a segment is never a path that a deleter could use.
+
+/// The recording of an input is another camera than what the store records of
+/// the same input, because their clocks and their coverage differ.
+pub const RECORDED_CAMERA_BASE: u64 = 1_099_511_627_776
+pub const RECORDINGS_ROOT: StorageRootId = StorageRootId { value: 2 }
+pub const MAX_RECORDINGS: u64 = 4_096
+/// Longest event that refers to recordings, in frames.
+pub const MAX_RECORDED_EVENT_FRAMES: u64 = 36_000
+
+pub fn recorded_camera(input: u64) -> Option<CameraId> {
+    if input == 0 || input >= RECORDED_CAMERA_BASE { return .None }
+    .Some(CameraId { value: RECORDED_CAMERA_BASE + input })
+}
+
+pub fn CameraId.is_recorded(c: CameraId) -> bool { c.value > RECORDED_CAMERA_BASE }
+
+/// The project input behind either kind of camera.
+pub fn CameraId.input(c: CameraId) -> u64 { if c.is_recorded() { c.value - RECORDED_CAMERA_BASE } else { c.value } }
+
+/// Session frames `[start, end)` that a file does not contain.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RecordingGap {
+    pub start: u64
+    pub end: u64
+}
+
+/// One file of a recording session. Offsets count show frames from the
+/// session's first frame, like the session manifest.
+@derive(Eq, Show, std.Json)
+pub struct RecordingRef {
+    pub segment: SegmentId
+    pub input: u64
+    pub session: str
+    /// The file's name in the session's EDL.
+    pub reel: str
+    pub path: str
+    /// A replaced file with the same name is not this recording.
+    pub volume: u64
+    pub file: u64
+    pub file_high: u64
+    pub codec: str
+    pub width: u64
+    pub height: u64
+    pub fps_num: u64
+    pub fps_den: u64
+    /// Replay time and timecode number of the session's first frame.
+    pub zero_ns: i64
+    pub zero_timecode: u64
+    pub start: u64
+    /// Exclusive. Everything before it is whole on disk and all its gaps are known.
+    pub end: u64
+    pub bytes: u64
+    @std.Json(omit_empty: true) pub gaps: Vec<RecordingGap> = []
+}
+
+priv fn recording_ns(num: u64, den: u64, frames: u64) -> u64 {
+    let block = den * 1_000_000_000
+    frames / num * block + frames % num * block / num
+}
+
+/// Replay time at which session frame `offset` starts.
+pub fn RecordingRef.time_at(r: RecordingRef, offset: u64) -> i64 {
+    r.zero_ns + recording_ns(r.fps_num, r.fps_den, offset).to_i64()
+}
+
+/// The session frame on screen at a replay time.
+pub fn RecordingRef.offset_at(r: RecordingRef, at_ns: i64) -> u64 {
+    if at_ns <= r.zero_ns { return 0 }
+    let elapsed = (at_ns - r.zero_ns).to_u64()
+    let block = r.fps_den * 1_000_000_000
+    let near = elapsed / block * r.fps_num + elapsed % block * r.fps_num / block
+    if recording_ns(r.fps_num, r.fps_den, near + 1) <= elapsed { near + 1 } else { near }
+}
+
+/// The file's own number of a session frame, or nothing where it has none.
+pub fn RecordingRef.frame_of(r: RecordingRef, offset: u64) -> Option<u64> {
+    if offset < r.start || offset >= r.end { return .None }
+    let missing = 0u64
+    for g in r.gaps {
+        if offset >= g.start && offset < g.end { return .None }
+        if g.end <= offset { missing += g.end - g.start }
+    }
+    .Some(offset - r.start - missing)
+}
+
+/// The session frame that file frame `frame` shows.
+pub fn RecordingRef.offset_of(r: RecordingRef, frame: u64) -> u64 {
+    let at = r.start + frame
+    for g in r.gaps {
+        if g.start > at { break }
+        at += g.end - g.start
+    }
+    at
+}
+
+/// Frames of the file that may be read.
+pub fn RecordingRef.frames(r: RecordingRef) -> u64 {
+    let missing = 0u64
+    for g in r.gaps { missing += g.end - g.start }
+    (r.end - r.start).saturating_sub(missing)
+}
+
+pub fn RecordingRef.range(r: RecordingRef) -> TimelineRange {
+    TimelineRange { start_ns: r.time_at(r.start), end_ns: r.time_at(r.end) }
+}
+
+pub fn RecordingRef.is_file(r: RecordingRef, path: str, volume: u64, file: u64, file_high: u64) -> bool {
+    r.path == path && r.volume == volume && r.file == file && r.file_high == file_high
+}
+
+pub fn recording_key(id: SegmentId) -> str { "recordings/${id.value}" }
+
+pub fn RecordingRef.validate(r: RecordingRef) fails { ReplayError } {
+    let bad = ReplayError.InvalidFileKey(r.segment)
+    if r.segment.value == 0 || recorded_camera(r.input) is .None { fail bad }
+    if !r.path.starts_with("/") || r.path.len() > MAX_FILE_KEY_BYTES { fail bad }
+    if r.session.is_empty() || r.session.len() > 64 || r.reel.len() > MAX_NAME_BYTES || r.codec.len() > 16 { fail bad }
+    if r.width == 0 || r.height == 0 || r.width > 8192 || r.height > 8192 { fail bad }
+    if r.fps_den == 0 || r.fps_den > 1001 || r.fps_num < r.fps_den || r.fps_num > r.fps_den * MAX_REEL_FPS { fail bad }
+    if r.zero_ns < 0 || r.zero_ns > 3_000_000_000_000_000_000 { fail bad }
+    if r.start >= r.end || r.end > 4_294_967_295 { fail bad }
+    let last = r.start
+    for g in r.gaps {
+        // A file begins and ends with a frame that it has.
+        if g.start <= last || g.end <= g.start || g.end >= r.end { fail bad }
+        last = g.end
+    }
+}
+
+priv fn recording_segment(r: RecordingRef) -> SegmentMetadata fails { ReplayError } {
+    let .Some(camera_id) = recorded_camera(r.input) else { fail ReplayError.InvalidFileKey(r.segment) }
+    let range = r.range()
+    SegmentMetadata {
+        id: r.segment, camera_id, storage_root_id: RECORDINGS_ROOT, source_index: 0, track_index: 0,
+        recorder_segment_index: r.segment.value, start_pts_ns: range.start_ns, end_pts_ns: range.end_ns,
+        file_key: recording_key(r.segment), bytes: r.bytes, state: SegmentState.Closed, protections: [],
+    }
+}
+
+pub fn ReplayState.recording(state: ReplayState, id: SegmentId) -> Option<RecordingRef> {
+    for r in state.recordings { if r.segment == id { return .Some(r.clone()) } }
+    .None
+}
+
+/// Enters a file, or what has been added to it since. Fails without a change
+/// if it overlaps another recording of the same input.
+pub fn ReplayState.put_recording(mut state: ReplayState, r: RecordingRef) fails { ReplayError } {
+    r.validate()?
+    let segment = recording_segment(r)?
+    for s in state.catalog.segments {
+        if s.camera_id == segment.camera_id && s.id != segment.id && s.overlaps(segment.timeline()) { fail ReplayError.InvalidRange }
+    }
+    if RollingSegmentCatalog.root(state.catalog, RECORDINGS_ROOT) is .None {
+        RollingSegmentCatalog.add_root(mut state.catalog, StorageRoot { id: RECORDINGS_ROOT, key: "recordings", capacity_bytes: 0 })?
+    }
+    RollingSegmentCatalog.assign_camera(mut state.catalog, segment.camera_id, RECORDINGS_ROOT)?
+    if RollingSegmentCatalog.segment(state.catalog, r.segment) is .Some(_) {
+        RollingSegmentCatalog.set_segment_extent(mut state.catalog, r.segment, segment.timeline(), r.bytes, .Closed)?
+    } else { RollingSegmentCatalog.insert_segment(mut state.catalog, segment)? }
+    for i in 0..state.recordings.len() {
+        if state.recordings[i].segment == r.segment {
+            state.recordings[i] = r.clone()
+            return
+        }
+    }
+    if state.recordings.len() >= MAX_RECORDINGS { fail ReplayError.TooManySegments }
+    state.recordings.push(r.clone())
+}
+
+/// True while an event, a highlight or an unfinished export needs the file.
+/// Whoever owns recordings has to keep it until then.
+pub fn ReplayState.needs_recording(state: ReplayState, r: RecordingRef) -> bool {
+    if RollingSegmentCatalog.segment_is_protected(state.catalog, r.segment) { return true }
+    // Without a segment the file is missing, for example with its disk. It may come back.
+    let .Some(camera) = recorded_camera(r.input) else { return false }
+    let range = r.range()
+    for e in state.events.events { if ReplayEvent.has_angle(e, camera) && TimelineRange.overlaps(e.timeline, range) { return true } }
+    false
+}
+
+/// Forgets the files nothing refers to any more. The files themselves stay.
+pub fn ReplayState.release_recordings(mut state: ReplayState) -> u64 {
+    if state.recordings.is_empty() { return 0 }
+    let kept: Vec<RecordingRef> = []
+    let gone: Vec<SegmentId> = []
+    for r in state.recordings { if ReplayState.needs_recording(state, r) { kept.push(r.clone()) } else { gone.push(r.segment) } }
+    if gone.is_empty() { return 0 }
+    state.recordings = move kept
+    let segments: Vec<SegmentMetadata> = []
+    for s in state.catalog.segments { if !gone.contains(s.id) { segments.push(s.clone()) } }
+    state.catalog.segments = move segments
+    gone.len()
+}
+
+priv fn validate_recordings(state: ReplayState) fails { ReplayError } {
+    if state.recordings.len() > MAX_RECORDINGS { fail ReplayError.TooManySegments }
+    let seen = Set.new<u64>()
+    for r in state.recordings {
+        r.validate()?
+        if !seen.insert(r.segment.value) { fail ReplayError.DuplicateSegment(r.segment) }
+        if RollingSegmentCatalog.segment(state.catalog, r.segment) is .Some(s) {
+            if s.storage_root_id != RECORDINGS_ROOT || s.file_key != recording_key(r.segment) { fail ReplayError.InvalidFileKey(r.segment) }
+        }
+    }
+    for s in state.catalog.segments {
+        if s.storage_root_id == RECORDINGS_ROOT && !seen.contains(s.id.value) { fail ReplayError.UnknownSegment(s.id) }
+    }
+}
+
+/// Times that events and unfinished exports show of one camera.
+priv fn recorded_ranges(state: ReplayState, camera: CameraId) -> Vec<TimelineRange> {
+    let out: Vec<TimelineRange> = []
+    for e in state.events.events { if ReplayEvent.has_angle(e, camera) { out.push(e.timeline) } }
+    for j in state.exports.jobs {
+        if j.state.is_terminal() { continue }
+        for c in j.reel.clips { if c.angle == camera { out.push(c.source) } }
+    }
+    out.sort()
+    move out
+}
+
+/// Describes every frame that is referred to in the timeline, again from the
+/// start, because an earlier part of a recording may be added after a later one.
+pub fn ReplayState.observe_recordings(state: ReplayState, mut timeline: SourceTimeline) fails { ReplayError } {
+    let cameras: Vec<CameraId> = []
+    for t in timeline.tracks { if t.camera_id.is_recorded() { cameras.push(t.camera_id) } }
+    for r in state.recordings {
+        let .Some(camera) = recorded_camera(r.input) else { continue }
+        if cameras.contains(camera) { continue }
+        cameras.push(camera)
+        timeline.tracks.push(CameraTrack { camera_id: camera, epoch: 0, observations: [] })
+    }
+    for camera in cameras {
+        for t in mut timeline.tracks { if t.camera_id == camera { t.observations = [] } }
+        let files: Vec<(i64, u64)> = []
+        for i in 0..state.recordings.len() {
+            let r = state.recordings[i]
+            if recorded_camera(r.input) == .Some(camera) && RollingSegmentCatalog.segment(state.catalog, r.segment).is_some() {
+                files.push((r.range().start_ns, i))
+            }
+        }
+        files.sort()
+        let wanted = recorded_ranges(state, camera)
+        let last: Option<i64> = .None
+        for (_, i) in files {
+            let r = state.recordings[i]
+            for range in wanted {
+                let from = std.num.max<u64>(r.offset_at(range.start_ns), r.start)
+                let to = std.num.min<u64>(r.offset_at(range.end_ns - 1) + 1, r.end)
+                // The picture on screen at the in point may be older than a gap there.
+                while from > r.start && r.frame_of(from).is_none() { from -= 1 }
+                for offset in from..std.num.max<u64>(from, to) {
+                    if r.frame_of(offset).is_none() { continue }
+                    let at_ns = r.time_at(offset)
+                    if last is .Some(before) && at_ns <= before { continue }
+                    let _ = SourceTimeline.observe(mut timeline, camera, at_ns, at_ns.to_u64(), offset)?
+                    last = .Some(at_ns)
+                }
+            }
+        }
+    }
+}

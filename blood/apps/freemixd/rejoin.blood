@@ -1,0 +1,443 @@
+namespace freemixd_main
+
+// `--rejoin`: a restarted Studio finds this daemon again and takes control.
+//
+// The daemon listens on a Unix socket in a directory that only its user can
+// enter, asks the kernel for the user of each peer, and gives a new controller
+// keys made at that moment. The previous operator, viewer and administrator
+// keys stop working and their sessions end, so a crashed Studio's keys are
+// worth nothing. Paired devices have their own tokens and notice nothing.
+//
+// The controller keeps its connection open. When the kernel closes it, the
+// controller is gone: that is written to the log beside the socket, shown in
+// the status, and after `--orphan-stop-after` ends in the ordinary clean stop.
+// The socket is served in the reactor's tick, where no call waits for a peer or
+// a disk: log lines go through a short queue to a worker of their own.
+//
+// Threat model. Processes of the same user are trusted, as before: they could
+// already read the daemon's environment or stop it. Other local users cannot
+// enter the directory, and the kernel names them if they could; LAN peers have
+// no way to a Unix socket. No key is written to disk and no process number is
+// believed, so neither a stolen file nor a reused number helps anyone. After a
+// crash or reboot only a name without a listener is left. The next daemon
+// removes it unread, under the project's writer lock.
+
+priv const REJOIN_PEERS: u64 = 8
+/// A connection that asked for nothing in this time is closed.
+priv const REJOIN_SILENT_MS: u64 = 5_000
+
+priv struct RejoinPeer {
+    raw: i32
+    rx: std.bytes.Bytes
+    /// Closed at this time unless it holds the daemon.
+    until: u64
+    /// It has been given the current keys and may take hold until then.
+    attached: bool = false
+    holds: bool = false
+}
+
+/// Log lines that a slow disk may hold up. A full queue loses its oldest line.
+priv const REJOIN_NOTES: u64 = 32
+priv const REJOIN_WRITER_MS: i64 = 20
+
+priv struct RejoinNote { utc_ms: i64, event: str }
+
+/// Not `Show`: `keys` are digests, but nothing needs to print them.
+priv struct RejoinState {
+    keys: StaticDigests
+    enabled: bool = false
+    listener: i32 = -1
+    paths: freemix.daemon_arguments.RejoinPaths = freemix.daemon_arguments.RejoinPaths { dir: "", socket: "", log: "" }
+    /// The user that may connect.
+    user: u32 = 0
+    instance: str = ""
+    project: str = ""
+    http_port: u16 = 0
+    control_port: u16 = 0
+    stop_after_ms: u64 = 0
+    peers: Vec<RejoinPeer> = []
+    /// Since when nobody holds the daemon. None before the first tick.
+    alone_since: Option<u64> = .None
+    lost: bool = false
+    stopping: bool = false
+    /// When the controller last came or went, or else the daemon started.
+    since_utc_ms: i64 = 0
+    /// For the writer. `notes_over`: it writes what is left and ends.
+    notes: Vec<RejoinNote> = []
+    notes_over: bool = false
+}
+
+priv fn rejoin_off(keys: StaticDigests) -> std.sync.Mutex<RejoinState> { std.sync.Mutex.new(RejoinState { keys }) }
+
+/// Call after the tokens are resolved, so a refusal comes before startup.
+priv fn check_rejoin_option(found: freemix.daemon_arguments.RejoinSettings, options: DaemonRuntimeOptions)
+    fails { freemix.daemon_arguments.ArgError } {
+    if !found.enabled { return }
+    if options.keys.admin.is_none() || (options.sessions.control ?? 0) == 0 {
+        fail freemix.daemon_arguments.ArgError { message: "--rejoin requires an Admin token and --control-listen with a fixed port" }
+    }
+    // An OSC sender proves itself with the operator key of this launch.
+    if options.osc_listen.is_some() {
+        fail freemix.daemon_arguments.ArgError { message: "--rejoin cannot be combined with --osc-listen: rejoining replaces its operator token" }
+    }
+}
+
+// ---- Opening and closing ---------------------------------------------------
+
+/// Call it with the project's writer lock held: then any socket with this
+/// bundle's name belongs to a daemon that has ended, and is removed unread.
+/// The show runs without rejoining if the socket cannot be made safely.
+priv fn open_rejoin(options: DaemonRuntimeOptions, home: str, project: str) -> RejoinState
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let s = RejoinState { keys: options.keys }
+    if !options.rejoin.enabled { return s }
+    let why = try {
+        rejoin_listen(mut s, options, home)?
+        ""
+    } catch { RejoinUnsafe { why } => why.clone() }
+    if !why.is_empty() {
+        std.sys.Stdio.eprintln("freemixd: --rejoin is not available: ${why}. The show runs, but a restarted Studio cannot take control")
+        return RejoinState { keys: options.keys }
+    }
+    s.enabled = true
+    s.project = project.clone()
+    s.http_port = options.port
+    s.control_port = options.sessions.control ?? 0
+    s.stop_after_ms = options.rejoin.stop_after_seconds.saturating_mul(1_000)
+    s.since_utc_ms = rejoin_utc()
+    rejoin_write(s, RejoinNote { utc_ms: s.since_utc_ms, event: "started" })
+    s
+}
+
+priv struct RejoinUnsafe { why: str }
+
+priv fn rejoin_listen(mut s: RejoinState, options: DaemonRuntimeOptions, home: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random } fails { RejoinUnsafe } {
+    let .Some(user) = std.os.current_euid() else { fail RejoinUnsafe { why: "this system cannot identify local users" } }
+    let .Some(paths) = freemix.daemon_arguments.rejoin_paths(home, options.bundle) else {
+        fail RejoinUnsafe { why: "HOME or the project lock file cannot be used" }
+    }
+    if paths.socket.len() > freemix.daemon_arguments.REJOIN_PATH_MAX { fail RejoinUnsafe { why: "the home directory's path is too long" } }
+    if !freemix.daemon_arguments.rejoin_make_dir(paths.dir) {
+        fail RejoinUnsafe { why: "${paths.dir} must be a directory that only you can enter (mode 0700)" }
+    }
+    let .Some(instance) = rejoin_random(16) else { fail RejoinUnsafe { why: "no random numbers are available" } }
+    // `remove` unlinks a link itself. A directory with this name is not ours.
+    if (try std.sys.Fs.lstat(paths.socket)) is .Ok(st) {
+        if st.kind == .Dir || (try std.sys.Fs.remove(paths.socket)).is_err() {
+            fail RejoinUnsafe { why: "${paths.socket} is in the way" }
+        }
+    }
+    let .Ok(listener) = (try rejoin_bind(paths.socket)) else { fail RejoinUnsafe { why: "cannot listen on ${paths.socket}" } }
+    s.listener = listener
+    s.user = user
+    s.instance = instance
+    s.paths = move paths
+}
+
+priv fn rejoin_bind(path: str) -> i32 needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.listen(path, REJOIN_PEERS.to_i32())?
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    std.os.into_raw(move fd)
+}
+
+priv fn close_rejoin(mut s: RejoinState) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    if !s.enabled { return }
+    s.enabled = false
+    // Said first, so that a Studio which finds no socket knows to wait.
+    while s.notes.try_remove(0) is .Some(note) { rejoin_write(s, note) }
+    rejoin_write(s, RejoinNote { utc_ms: rejoin_utc(), event: "stopping" })
+    let _ = try std.sys.Fs.remove(s.paths.socket)
+    std.sys.Net.close_quiet(std.os.from_raw(s.listener))
+    s.listener = -1
+    while s.peers.try_remove(0) is .Some(peer) { std.sys.Net.close_quiet(std.os.from_raw(peer.raw)) }
+}
+
+/// Records how this daemon ended, after the last checkpoint, and returns
+/// `code`. The writer lock is still held, so the log's last start is ours.
+priv fn end_rejoin(options: DaemonRuntimeOptions, home: str, code: u8) -> u8 needs { std.sys.Fs, std.sys.Clock } {
+    if !options.rejoin.enabled { return code }
+    let .Some(paths) = freemix.daemon_arguments.rejoin_paths(home, options.bundle) else { return code }
+    if !freemix.daemon_arguments.rejoin_dir_is_private(paths.dir) { return code }
+    if freemix.daemon_arguments.rejoin_last(paths.log) is .Some((instance, _)) {
+        let _ = freemix.daemon_arguments.rejoin_note(paths.log, std.sys.Clock.wall().ns / 1_000_000, instance, "ended ${code}")
+    }
+    code
+}
+
+priv fn rejoin_utc() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Queues a log line. Called in the tick, so it touches no file.
+priv fn rejoin_record(mut s: RejoinState, event: str) needs { std.sys.Clock } {
+    if s.notes.len() >= REJOIN_NOTES { let _ = s.notes.try_remove(0) }
+    s.notes.push(RejoinNote { utc_ms: rejoin_utc(), event: event.clone() })
+}
+
+priv fn rejoin_write(s: RejoinState, note: RejoinNote) needs { std.sys.Fs, std.sys.Stdio } {
+    rejoin_write_to(s.paths.log, s.instance, note)
+}
+
+priv fn rejoin_write_to(log: str, instance: str, note: RejoinNote) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("FREEMIXD_CONTROLLER\tv=1\tevent=${note.event}")
+    if !freemix.daemon_arguments.rejoin_note(log, note.utc_ms, instance, note.event) {
+        std.sys.Stdio.eprintln("freemixd: could not write ${log}")
+    }
+}
+
+/// Writes the oldest waiting line. The lock is free meanwhile, so the show goes
+/// on while the disk does not answer. False if none waited.
+priv fn rejoin_write_next(state: std.sync.Mutex<RejoinState>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let (next, log, instance) = state.with { mut s => (s.notes.try_remove(0), s.paths.log.clone(), s.instance.clone()) }
+    let .Some(note) = next else { return false }
+    rejoin_write_to(log, instance, note)
+    true
+}
+
+/// The only writer while the daemon serves. Ends at once without `--rejoin`,
+/// and otherwise when [[rejoin_writer_end]] was called and nothing waits.
+priv fn rejoin_writer(state: std.sync.Mutex<RejoinState>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    loop {
+        let over = state.with { s => !s.enabled || s.notes_over }
+        if rejoin_write_next(state) { continue }
+        if over { return }
+        std.sys.Clock.sleep(std.time.millis(REJOIN_WRITER_MS))
+    }
+}
+
+priv fn rejoin_writer_end(state: std.sync.Mutex<RejoinState>) { state.with { mut s => { s.notes_over = true } } }
+
+priv fn rejoin_random(count: u64) -> Option<str> needs { std.sys.Random } {
+    let .Ok(bytes) = (try std.sys.Random.bytes(count)) else { return .None }
+    if bytes.len() != count { return .None }
+    .Some(std.enc.hex_str(bytes.view_of()))
+}
+
+// ---- One turn --------------------------------------------------------------
+
+/// Serves the socket once. True once the daemon should stop cleanly.
+priv fn poll_rejoin(mut s: RejoinState, now: u64) -> bool
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Stdio,
+        freemix.server.SessionServer, freemix.ingress.Authority } {
+    if !s.enabled { return false }
+    if s.alone_since.is_none() && !rejoin_held(s) { s.alone_since = .Some(now) }
+    rejoin_accept(mut s, now)
+    let at = 0u64
+    while at < s.peers.len() {
+        if rejoin_serve(mut s, at, now) {
+            at += 1
+            continue
+        }
+        let .Some(peer) = s.peers.try_remove(at) else { break }
+        std.sys.Net.close_quiet(std.os.from_raw(peer.raw))
+        if peer.holds {
+            s.alone_since = .Some(now)
+            rejoin_lose(mut s)
+        }
+    }
+    if rejoin_held(s) { return s.stopping }
+    let alone = now.saturating_sub(s.alone_since ?? now)
+    // Nobody came at all, or whoever attached did not stay.
+    if !s.lost && alone >= freemix.daemon_arguments.REJOIN_RESERVE_MS { rejoin_lose(mut s) }
+    let arriving = s.peers.any { p => p.attached }
+    if !s.stopping && s.stop_after_ms != 0 && alone >= s.stop_after_ms && !arriving {
+        s.stopping = true
+        std.sys.Stdio.eprintln("freemixd: no controller for ${alone / 1_000} s; stopping cleanly as --orphan-stop-after asks")
+        rejoin_record(mut s, "orphan_stop")
+    }
+    s.stopping
+}
+
+priv fn rejoin_held(s: RejoinState) -> bool { s.peers.any { p => p.holds } }
+
+priv fn rejoin_lose(mut s: RejoinState) needs { std.sys.Clock } {
+    if s.lost || s.stopping { return }
+    s.lost = true
+    s.since_utc_ms = rejoin_utc()
+    rejoin_record(mut s, "controller_lost")
+}
+
+priv fn rejoin_accept(mut s: RejoinState, now: u64) needs { std.sys.Net, std.sys.Unix } {
+    for _ in 0..REJOIN_PEERS {
+        let listener = std.os.from_raw(s.listener)
+        let got = try std.sys.Unix.accept(listener)
+        let _ = std.os.into_raw(move listener)
+        let fd: std.os.Fd = match move got { .Ok(fd) => fd, .Err(_) => return }
+        // The kernel's word for who connected, not the peer's own.
+        let same = match (try std.sys.Unix.peer(fd)) { .Ok(peer) => peer.uid() == s.user, .Err(_) => false }
+        if !same || s.peers.len() >= REJOIN_PEERS || (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        s.peers.push(RejoinPeer { raw: std.os.into_raw(move fd), rx: std.bytes.Bytes.new(), until: now.saturating_add(REJOIN_SILENT_MS) })
+    }
+}
+
+/// False when the connection is over.
+priv fn rejoin_serve(mut s: RejoinState, at: u64, now: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, freemix.server.SessionServer, freemix.ingress.Authority } {
+    let room = freemix.daemon_arguments.REJOIN_LINE_MAX.saturating_sub(s.peers[at].rx.len())
+    if room == 0 { return false }
+    let fd = std.os.from_raw(s.peers[at].raw)
+    let got = try std.sys.Net.recv_upto(fd, mut s.peers[at].rx, room)
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(0) => return false,
+        .Ok(_) => (),
+        .Err(e) => if e.kind != .WouldBlock { return false },
+    }
+    // One question at a time: each waits for its answer.
+    let end = std.bytes.find_byte(s.peers[at].rx.view_of(), 0, s.peers[at].rx.len(), 10)
+    if end >= s.peers[at].rx.len() { return s.peers[at].holds || now < s.peers[at].until }
+    if end + 1 != s.peers[at].rx.len() { return false }
+    let line = match (try std.text.from_utf8_slice(s.peers[at].rx.view_of()[0..end])) { .Ok(text) => text.clone(), .Err(_) => return false }
+    s.peers[at].rx = std.bytes.Bytes.new()
+    let .Some(request) = freemix.daemon_arguments.rejoin_request(line) else {
+        let _ = rejoin_answer(s.peers[at].raw, rejoin_refuse(s, "invalid"))
+        return false
+    }
+    let reply = rejoin_decide(mut s, at, request, now)
+    rejoin_answer(s.peers[at].raw, reply) && (reply.ok || s.peers[at].holds)
+}
+
+priv fn rejoin_refuse(s: RejoinState, why: str) -> freemix.daemon_arguments.RejoinReply {
+    freemix.daemon_arguments.RejoinReply { why: why.clone(), instance: s.instance.clone(), held: rejoin_held(s) }
+}
+
+priv fn rejoin_decide(mut s: RejoinState, at: u64, request: freemix.daemon_arguments.RejoinRequest, now: u64)
+    -> freemix.daemon_arguments.RejoinReply
+    needs { std.sys.Clock, std.sys.Random, freemix.server.SessionServer, freemix.ingress.Authority } {
+    let held = rejoin_held(s)
+    let revision = match (try freemix.ingress.Authority.snapshot()) { .Ok(shot) => shot.revision, .Err(_) => 0 }
+    let good = freemix.daemon_arguments.RejoinReply {
+        ok: true, instance: s.instance.clone(), project: s.project.clone(), revision,
+        http_port: s.http_port, control_port: s.control_port, held,
+    }
+    if request.ask == "status" { return good }
+    if s.stopping { return rejoin_refuse(s, "ending") }
+    // Only the controller may end or take a show that it holds.
+    let other = false
+    for i in 0..s.peers.len() { if i != at && (s.peers[i].holds || s.peers[i].attached) { other = true } }
+    if other { return rejoin_refuse(s, "busy") }
+    if request.ask == "stop" {
+        s.stopping = true
+        rejoin_record(mut s, "stop_requested")
+        return good
+    }
+    if request.version != freemix.daemon_arguments.REJOIN_VERSION { return rejoin_refuse(s, "version") }
+    if request.ask == "hold" {
+        let digest = freemix.auth.TokenDigest.from_token(request.proof)
+        let known = valid_bearer_token(request.proof) && (s.keys.admin is .Some(key) && key.matches(digest))
+        if !known { return rejoin_refuse(s, "denied") }
+        let back = s.lost
+        s.peers[at].holds = true
+        s.peers[at].attached = false
+        s.alone_since = .None
+        s.lost = false
+        good.held = true
+        if !held {
+            s.since_utc_ms = rejoin_utc()
+            rejoin_record(mut s, if back { "controller_rejoined" } else { "controller" })
+        }
+        return good
+    }
+    if request.ask != "attach" || held { return rejoin_refuse(s, "invalid") }
+    let .Some(one) = rejoin_random(32) else { return rejoin_refuse(s, "invalid") }
+    let .Some(two) = rejoin_random(32) else { return rejoin_refuse(s, "invalid") }
+    let .Some(three) = rejoin_random(32) else { return rejoin_refuse(s, "invalid") }
+    s.keys = StaticDigests {
+        operator: freemix.auth.TokenDigest.from_token(one),
+        viewer: freemix.auth.TokenDigest.from_token(two),
+        admin: .Some(freemix.auth.TokenDigest.from_token(three)),
+    }
+    rejoin_end_sessions()
+    s.peers[at].attached = true
+    s.peers[at].until = now.saturating_add(freemix.daemon_arguments.REJOIN_RESERVE_MS)
+    good.operator = one.clone()
+    good.viewer = two.clone()
+    good.admin = three.clone()
+    good
+}
+
+/// Ends the sessions that the replaced keys opened, on every transport.
+/// Queued output is discarded, as for a revoked device. Paired devices and the
+/// vMix listener have other principals. Session numbers count up from 1.
+priv fn rejoin_end_sessions() needs { freemix.server.SessionServer } {
+    let left = freemix.server.SessionServer.session_count()
+    let id = freemix.server.SessionServer.metrics().sessions_admitted_total
+    while id > 0 && left > 0 {
+        if freemix.server.SessionServer.session_info(id) is .Some(info) {
+            left -= 1
+            if info.principal_id == OPERATOR_PRINCIPAL_ID || info.principal_id == VIEWER_PRINCIPAL_ID || info.principal_id == ADMIN_PRINCIPAL_ID {
+                let _ = freemix.server.SessionServer.disconnect(id, .Revoked)
+            }
+        }
+        id -= 1
+    }
+}
+
+// An answer is smaller than any socket buffer. A peer that left no room for
+// it is not reading, and is dropped.
+priv fn rejoin_answer(raw: i32, reply: freemix.daemon_arguments.RejoinReply) -> bool needs { std.sys.Net } {
+    let line = std.bytes.Bytes.new()
+    line.push_bytes(std.bytes.of_str(freemix.daemon_arguments.rejoin_reply_line(reply)))
+    let fd = std.os.from_raw(raw)
+    let sent = try std.sys.Net.send_from(fd, line, 0)
+    let _ = std.os.into_raw(move fd)
+    match sent { .Ok(n) => n == line.len(), .Err(_) => false }
+}
+
+// ---- Layers ----------------------------------------------------------------
+
+/// [[StaticTokens]] with the keys that are current now.
+priv layer RejoinTokens(state: std.sync.Mutex<RejoinState>): freemix.api.TokenAuthenticator {
+    fn authenticate(token: str) -> Option<freemix.ingress.CallerContext> {
+        let keys = state.with { s => s.keys }
+        provide { StaticTokens(keys) } { freemix.api.TokenAuthenticator.authenticate(token) }
+    }
+}
+
+/// The status also says that the controller is gone. The rest is unchanged.
+priv layer RejoinStatus(state: std.sync.Mutex<RejoinState>): freemix.api.ControlApi needs { freemix.api.ControlApi } {
+    fn status(auth: Option<str>) -> freemix.api.ApiStatusView fails { freemix.api.ApiError } {
+        let view = freemix.api.ControlApi.status(auth)?
+        if (state.with { s => s.lost }) { view.controller_lost = .Some(true) }
+        view
+    }
+    ..
+}
+
+/// Who controls this daemon. None without `--rejoin`, where nobody can tell.
+priv fn rejoin_controller(s: RejoinState) -> Option<freemix.protocol.ControllerStatus> {
+    if !s.enabled { return .None }
+    .Some(freemix.protocol.ControllerStatus {
+        presence: if rejoin_held(s) { .Present } else if s.lost { .Lost } else { .Waiting },
+        since_utc_ms: s.since_utc_ms, stop_after_seconds: if s.stop_after_ms == 0 { .None } else { .Some(s.stop_after_ms / 1_000) },
+    })
+}
+
+/// Adds the controller to the diagnostics that native sessions may read.
+priv layer RejoinDiagnostics(state: std.sync.Mutex<RejoinState>): freemix.server.ProductionHost needs { freemix.server.ProductionHost } {
+    fn diagnostics(caller: freemix.ingress.CallerContext, request: freemix.protocol.DiagnosticsRequest, now_ms: u64)
+        -> Option<Result<freemix.protocol.DiagnosticsResponse, freemix.protocol.CommandResult>> {
+        let answer = freemix.server.ProductionHost.diagnostics(caller, request, now_ms)
+        let .Some(.Ok(page)) = answer else { return answer }
+        let full = page.clone()
+        full.controller = state.with { s => rejoin_controller(s) }
+        .Some(.Ok(full))
+    }
+    ..
+}
+
+priv layer RejoinTicker(state: std.sync.Mutex<RejoinState>): http.Ticker
+    needs { http.Ticker, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Stdio,
+        freemix.server.SessionServer, freemix.ingress.Authority } {
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        let action = http.Ticker.on_tick(now_ms)
+        if !(action is .Continue) { return action }
+        let over = state.with { mut s => poll_rejoin(mut s, now_ms) }
+        if over { .Stop } else { action }
+    }
+}

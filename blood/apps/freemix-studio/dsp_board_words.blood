@@ -93,10 +93,18 @@ priv fn dsp_board_limits(field: freemix.ui.DspDeskField) -> freemix.ui.GuideText
     freemix.ui.guide_text("${where_.en}, ${name.en}: enter a number from ${range.en}.", "${where_.es}, ${name.es}: escribe un número de ${range.es}.")
 }
 
+/// A bus as the list names it, until the show's own name of it is read.
+priv fn dsp_board_bus_name(bus: freemix.protocol.DspDeskBus) -> freemix.ui.GuideText {
+    let .Aux { number } = bus else { return freemix.ui.guide_text("Master", "Máster") }
+    let letters = ["A", "B", "C", "D", "E", "F", "G"].to_vec()
+    let letter = letters.get_cloned(number.to_u64().saturating_sub(1)) ?? "?"
+    freemix.ui.guide_text("Aux ${letter}", "Auxiliar ${letter}")
+}
+
 priv fn dsp_board_input_name(s: DspBoardState, data: DspBoardData) -> str {
     if s.editor is .Some(editor) { return editor.state.name.clone() }
     for row in data.stage.inputs { if row.0 == s.input { return row.1.clone() } }
-    ""
+    if dsp_board_bus(s.input) is .Some(bus) { dsp_board_bus_name(bus).en } else { "" }
 }
 
 /// Parts of the rack that are not saved.
@@ -108,6 +116,11 @@ priv fn dsp_board_count(s: DspBoardState) -> u64 {
 
 priv fn dsp_board_header(s: DspBoardState, data: DspBoardData) -> freemix.ui.GuideText {
     let (en, es) = ("Strip processing", "Procesado del canal")
+    if dsp_board_bus(s.input) is .Some(bus) {
+        let name = dsp_board_bus_name(bus)
+        en = "Processing of ${name.en}"
+        es = "Procesado de ${name.es}"
+    }
     if data.role.is_some() && !dsp_board_audio(data.role) { return freemix.ui.guide_text("${en}   ·   No access", "${es}   ·   Sin acceso") }
     if s.editor.is_none() {
         return if !data.online { freemix.ui.guide_text("${en}   ·   Offline", "${es}   ·   Sin conexión") }
@@ -279,7 +292,7 @@ priv fn dsp_board_guides(mut o: Vec<GuideEntry>) {
 priv const GUIDE_DSP_FIELDS: [str; 8] = ["dsp.input", "dsp.shape", "dsp.value.1", "dsp.value.2", "dsp.value.3", "dsp.value.4", "dsp.value.5", "dsp.value.6"]
 
 priv fn dsp_board_field_guides(mut o: Vec<GuideEntry>) {
-    guide_field(mut o, GUIDE_DSP_FIELDS[0], .Open, "Strip to edit", "Canal que se edita", "The input whose processing is shown.", "La entrada cuyo procesado se muestra.")
+    guide_field(mut o, GUIDE_DSP_FIELDS[0], .Open, "Strip or bus to edit", "Canal o bus que se edita", "The input, Master or aux bus whose processing is shown.", "La entrada, el máster o el bus auxiliar cuyo procesado se muestra.")
     guide_field(mut o, GUIDE_DSP_FIELDS[1], .Audio, "Shape of the EQ band", "Forma de la banda EQ", "A shelf changes everything beyond its frequency, a peak only around it.", "Graves y agudos cambian todo a partir de su frecuencia; la campana, solo alrededor.")
     for n in 1..=DB_FIELDS {
         guide_field(mut o, GUIDE_DSP_FIELDS[n + 1], .Audio, "Value ${n} of the stage", "Valor ${n} de la etapa", "Its name and range are beside it. Save sends it.", "Su nombre y su rango están al lado. Guardar lo envía.")
@@ -290,7 +303,6 @@ priv fn dsp_board_field_guides(mut o: Vec<GuideEntry>) {
 /// menu or field, which `id` names.
 priv fn dsp_board_why(s: DspBoardState, data: DspBoardData, tag: i64, id: str = "") -> freemix.ui.GuideText {
     let why = if tag != 0 { dsp_board_off(s, data, tag) }
-        else if id == GUIDE_DSP_FIELDS[0] && data.stage.inputs.is_empty() { freemix.ui.guide_text("The show has no inputs.", "El proyecto no tiene entradas.") }
         else { dsp_board_fixed(s) }
     if why.en.is_empty() { freemix.ui.guide_text("Not available now.", "No disponible ahora.") } else { why }
 }

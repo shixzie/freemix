@@ -1,0 +1,158 @@
+namespace freemix.record
+
+@derive(Copy, Eq, Show)
+pub enum EdlError {
+    /// CMX lists have two-digit frames.
+    Rate
+    /// The manifest has no switch inside a recorded span.
+    Empty
+}
+
+/// The most characters of a name that a comment line keeps.
+priv const EDL_NAME_BYTES: u64 = 120
+
+priv fn edl_text(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for b in std.bytes.of_str(name) { out.push_byte(if b < 32 || b == 127 { ' ' } else { b }) }
+    if out.len() > EDL_NAME_BYTES { out.truncate(EDL_NAME_BYTES) }
+    std.text.trim(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// Frames the file has before session offset `at`.
+priv fn file_frames(f: SessionFile, at: u64) -> u64 {
+    let start = f.start ?? at
+    if at <= start { return 0 }
+    at - start - session_missing(f.gaps, start, at)
+}
+
+/// How far the file is known to run.
+priv fn file_reach(f: SessionFile) -> u64 { f.end ?? f.gaps_known_to }
+
+priv struct EdlSource {
+    reel: str = "AX"
+    clip: str = ""
+    file: Option<SessionFile> = .None
+}
+
+priv fn source_clip(source: SessionSource) -> str {
+    match source { .Input { name, .. } => edl_text(name), .Mix { mix } => "Mix ${mix}" }
+}
+
+priv fn iso_of(f: SessionFile, source: SessionSource) -> bool {
+    f.role is .Iso { input: a, .. } && source is .Input { input: b, .. } && a == b && f.start is .Some(_)
+}
+
+/// The camera file that holds `at`, or a source without a reel.
+priv fn edl_source(m: SessionManifest, source: SessionSource, at: u64) -> EdlSource {
+    for f in m.files {
+        if !iso_of(f, source) || at < (f.start ?? 0) || at >= file_reach(f) { continue }
+        return EdlSource { reel: f.reel.clone(), clip: source_clip(source), file: .Some(f.clone()) }
+    }
+    EdlSource { clip: source_clip(source) }
+}
+
+/// Where a source that holds from `at` changes: its file ends or one begins.
+priv fn edl_until(m: SessionManifest, source: SessionSource, held: EdlSource, at: u64, end: u64) -> u64 {
+    if held.file is .Some(f) { return std.num.min<u64>(end, file_reach(f)) }
+    let stop = end
+    for f in m.files { if iso_of(f, source) && (f.start ?? 0) > at { stop = std.num.min<u64>(stop, f.start ?? stop) } }
+    stop
+}
+
+priv struct EdlWriter { zero: u64, num: u64, den: u64, out: str = "", events: u64 = 0 }
+
+/// The label in `file` of the frame at `at`, or the session's own.
+priv fn edl_label(w: EdlWriter, file: Option<SessionFile>, at: u64) -> str {
+    let number = w.zero + at
+    if file is .Some(f) {
+        number = (timecode_number(f.start_timecode, w.num, w.den) ?? 0) + file_frames(f, at)
+    }
+    timecode_text(number, w.num, w.den) ?? ""
+}
+
+priv fn edl_reel(name: str) -> str {
+    let out = name.clone()
+    while out.len() < 8 { out.push(" ") }
+    out
+}
+
+priv fn edl_comments(mut w: EdlWriter, source: EdlSource, verb: str) {
+    w.out.push("* ${verb} CLIP NAME: ${source.clip}\n")
+    if source.file is .Some(f) { w.out.push("* SOURCE FILE: ${edl_text(f.file)}\n") } else { w.out.push("* NOT RECORDED SEPARATELY\n") }
+}
+
+/// The Program cut as a CMX3600 list: one event per switch, with the camera
+/// recordings as reels. An event is split only where its camera's file or the
+/// Program file changes. Record times are those inside the Program files; a
+/// session without one uses its own timecode. Sources that were not recorded
+/// have reel AX. Nothing after the last known switch is listed. Transitions
+/// other than a mix are listed as dissolves of the same length and named in a comment.
+pub fn program_edl(m: SessionManifest, title: str) -> str fails { EdlError } {
+    let rate = tc_rate(m.fps_num, m.fps_den) ?? fail EdlError.Rate
+    if rate.fps_nominal() > 100 { fail EdlError.Rate }
+    let zero = timecode_number(m.start_timecode, m.fps_num, m.fps_den) ?? fail EdlError.Rate
+    let w = EdlWriter { zero, num: m.fps_num, den: m.fps_den }
+    w.out.push("TITLE: ${edl_text(title)}\nFCM: ${if m.drop_frame { "DROP FRAME" } else { "NON-DROP FRAME" }}\n")
+    // Two recorders may both have recorded Program. One is the reference.
+    let main: Option<u64> = .None
+    for f in m.files {
+        if f.role is .Program { recorder } && f.start is .Some(_) && recorder < (main ?? std.u64.MAX) { main = .Some(recorder) }
+    }
+    let spans: Vec<(u64, u64, Option<SessionFile>)> = []
+    if main is .Some(id) {
+        for f in m.files {
+            if f.role is .Program { recorder } && recorder == id && f.start is .Some(start) {
+                spans.push((start, std.num.min<u64>(file_reach(f), m.switches_known_to), Option.Some(f.clone())))
+            }
+        }
+    } else { spans.push((0, m.switches_known_to, Option.None)) }
+    for (from, to, file) in spans {
+        for i in 0..m.switches.len() {
+            let s = m.switches[i]
+            let next = if i + 1 < m.switches.len() { m.switches[i + 1].at } else { to }
+            let at = std.num.max<u64>(from, s.at)
+            let end = std.num.min<u64>(to, next)
+            // A transition into the first frame has no outgoing picture here.
+            let mixed = s.duration > 0 && i > 0 && s.at > from
+            while at < end {
+                let source = edl_source(m, s.source, at)
+                let stop = edl_until(m, s.source, source, at, end)
+                if mixed { edl_dissolve(mut w, m, s, m.switches[i - 1].source, source, file, at, stop) }
+                else { edl_cut(mut w, source, file, at, stop) }
+                mixed = false
+                at = stop
+            }
+        }
+    }
+    if w.events == 0 { fail EdlError.Empty }
+    w.out
+}
+
+priv fn edl_times(w: EdlWriter, source: Option<SessionFile>, file: Option<SessionFile>, at: u64, stop: u64) -> str {
+    "${edl_label(w, source, at)} ${edl_label(w, source, stop)} ${edl_label(w, file, at)} ${edl_label(w, file, stop)}"
+}
+
+priv fn edl_cut(mut w: EdlWriter, source: EdlSource, file: Option<SessionFile>, at: u64, stop: u64) {
+    if file is .Some(f) && file_frames(f, at) == file_frames(f, stop) { return }
+    w.events += 1
+    w.out.push("\n${zero_padded(w.events, 3)}  ${edl_reel(source.reel)} V     C        ${edl_times(w, source.file, file, at, stop)}\n")
+    edl_comments(mut w, source, "FROM")
+}
+
+priv fn edl_dissolve(mut w: EdlWriter, m: SessionManifest, s: SessionSwitch, before: SessionSource, source: EdlSource,
+    file: Option<SessionFile>, at: u64, stop: u64) {
+    let length = std.num.min<u64>(s.duration, stop - at)
+    if file is .Some(f) { length = file_frames(f, at + length) - file_frames(f, at) }
+    if length == 0 {
+        edl_cut(mut w, source, file, at, stop)
+        return
+    }
+    let old = edl_source(m, before, at)
+    w.events += 1
+    let event = zero_padded(w.events, 3)
+    w.out.push("\n${event}  ${edl_reel(old.reel)} V     C        ${edl_times(w, old.file, file, at, at)}\n")
+    w.out.push("${event}  ${edl_reel(source.reel)} V     D    ${zero_padded(std.num.min<u64>(length, 999), 3)} ${edl_times(w, source.file, file, at, stop)}\n")
+    if s.effect is .Some(name) && name != "fade" { w.out.push("* EFFECT NAME: ${std.text.ascii_upper_str(edl_text(name))}\n") }
+    edl_comments(mut w, old, "FROM")
+    edl_comments(mut w, source, "TO")
+}

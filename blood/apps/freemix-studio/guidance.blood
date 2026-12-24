@@ -292,6 +292,7 @@ priv fn guide_playlist_reason(view: freemix.studio_admin.OutputView, tag: i64, s
         return if tag == PL_PREVIOUS || tag == PL_NEXT { GUIDE_LAST.clone() } else { GUIDE_NOT_NOW.clone() }
     }
     if !s.current { return stale.clone() }
+    if tag == PL_TIME_SAVE || tag == PL_TIME_REMOVE { return "Change the timed start first, or select a saved one to remove." }
     if !idle { return "Stop the playlist before editing." }
     match tag {
         PL_UP | PL_DOWN => if s.changed || s.chosen == 0 { "Save or reload the changed entry first." } else { GUIDE_LAST.clone() },

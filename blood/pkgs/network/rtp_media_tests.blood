@@ -1,0 +1,106 @@
+namespace freemix.network
+
+priv fn rm_packet(sequence: u16, timestamp: u32, marker: bool, payload: [u8]) -> RtpPacket {
+    RtpPacket { marker, payload_type: 96, sequence, timestamp, ssrc: 1, csrc: [], extension: .None, payload: payload.to_vec() }
+}
+
+priv fn rm_all(mut a: RtpFrameAssembler, timestamp: u32, payloads: Vec<Vec<u8>>) -> Vec<RtpVideoFrame> {
+    let out: Vec<RtpVideoFrame> = []
+    for i in 0..payloads.len() {
+        for f in a.push(rm_packet(i.to_u16(), timestamp, i + 1 == payloads.len(), payloads[i].view_of())) {
+            out.push(RtpVideoFrame { bytes: f.bytes.clone(), keyframe: f.keyframe, timestamp: f.timestamp })
+        }
+    }
+    out
+}
+
+priv fn rm_vp8(key: bool, len: u64) -> Vec<u8> {
+    let f: Vec<u8> = [if key { 0x10 } else { 0x11 }, 0, 0, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xb4, 0x00]
+    for i in 10..len { f.push((i % 251).to_u8()) }
+    f
+}
+
+test "rtp: VP8 frames survive splitting, and descriptors of RFC 7741 are skipped" {
+    let a = RtpFrameAssembler.new(.Vp8)
+    let key = rm_vp8(true, 3000)
+    let parts = rtp_vp8_payloads(key.view_of(), 1200)
+    assert parts.len() == 3 && parts[0].len() == 1200 && parts[0][0] == 0x10 && parts[1][0] == 0
+    let got = rm_all(mut a, 5, parts)
+    assert got.len() == 1 && got[0].keyframe && got[0].timestamp == 5 && got[0].bytes == key && !a.needs_keyframe()
+    // X, then I with a 15-bit picture, L, T and K: five bytes after the first.
+    let long: Vec<u8> = [0x90, 0xf0, 0x81, 0x02, 0x03, 0x04]
+    long.push_bytes(rm_vp8(false, 20).view_of())
+    let next = a.push(rm_packet(9, 6, true, long.view_of()))
+    assert next.len() == 1 && !next[0].keyframe && next[0].bytes == rm_vp8(false, 20)
+    // Cut inside the descriptor.
+    for n in 1..6 {
+        let cut = RtpFrameAssembler.new(.Vp8)
+        assert cut.push(rm_packet(1, 1, true, long.view_of()[0..n])).is_empty() && cut.dropped() == 1
+    }
+}
+
+test "rtp: H.264 single, aggregated and fragmented units follow RFC 6184" {
+    let a = RtpFrameAssembler.new(.H264)
+    let idr: Vec<u8> = [0x65]
+    for i in 0..2500 { idr.push((i % 253).to_u8()) }
+    let units: Vec<Vec<u8>> = [[0x67, 1, 2, 3], [0x68, 4], idr.clone()]
+    let parts = rtp_h264_payloads(units, 1200)
+    // Two whole units, then FU-A with the reference bits kept and S and E at the ends.
+    assert parts.len() == 5 && parts[0] == [0x67, 1, 2, 3]
+    assert parts[2][0] == 0x7c && parts[2][1] == 0x85 && parts[3][1] == 0x05 && parts[4][1] == 0x45
+    let want: Vec<u8> = [0, 0, 0, 1, 0x67, 1, 2, 3, 0, 0, 0, 1, 0x68, 4, 0, 0, 0, 1]
+    want.push_bytes(idr.view_of())
+    let got = rm_all(mut a, 1, parts)
+    assert got.len() == 1 && got[0].keyframe && got[0].bytes == want
+    // STAP-A: 0x18, then each unit after its length.
+    let b = RtpFrameAssembler.new(.H264)
+    let stap: Vec<u8> = [0x78, 0, 4, 0x67, 1, 2, 3, 0, 2, 0x68, 4, 0, 2, 0x65, 9]
+    let joined = b.push(rm_packet(1, 1, true, stap.view_of()))
+    assert joined.len() == 1 && joined[0].bytes == [0, 0, 0, 1, 0x67, 1, 2, 3, 0, 0, 0, 1, 0x68, 4, 0, 0, 0, 1, 0x65, 9]
+    // A later keyframe without parameter sets gets the known ones.
+    let bare = b.push(rm_packet(2, 2, true, [0x65, 7]))
+    assert bare[0].bytes == [0, 0, 0, 1, 0x67, 1, 2, 3, 0, 0, 0, 1, 0x68, 4, 0, 0, 0, 1, 0x65, 7]
+}
+
+test "rtp: after a loss no video frame is given before a keyframe" {
+    let a = RtpFrameAssembler.new(.Vp8)
+    assert a.needs_keyframe() && rm_all(mut a, 1, rtp_vp8_payloads(rm_vp8(false, 50).view_of(), 1200)).is_empty()
+    assert rm_all(mut a, 2, rtp_vp8_payloads(rm_vp8(true, 50).view_of(), 1200)).len() == 1
+    assert rm_all(mut a, 3, rtp_vp8_payloads(rm_vp8(false, 50).view_of(), 1200)).len() == 1
+    let parts = rtp_vp8_payloads(rm_vp8(false, 3000).view_of(), 1200)
+    let _ = a.push(rm_packet(1, 4, false, parts[0].view_of()))
+    a.interrupt()
+    assert a.push(rm_packet(3, 4, true, parts[2].view_of())).is_empty()
+    assert a.needs_keyframe() && rm_all(mut a, 5, rtp_vp8_payloads(rm_vp8(false, 50).view_of(), 1200)).is_empty()
+    assert rm_all(mut a, 6, rtp_vp8_payloads(rm_vp8(true, 50).view_of(), 1200)).len() == 1
+    // A new timestamp ends a frame whose marker never came.
+    let _ = a.push(rm_packet(1, 7, false, rtp_vp8_payloads(rm_vp8(false, 50).view_of(), 1200)[0].view_of()))
+    assert a.push(rm_packet(2, 8, false, rtp_vp8_payloads(rm_vp8(false, 60).view_of(), 1200)[0].view_of())).len() == 1
+}
+
+test "rtp: malformed H.264 payloads give nothing" {
+    let cases: Vec<Vec<u8>> = [[0x78, 0, 9, 0x65], [0x78, 0, 0, 0], [0x7c, 0xc5, 1], [0x7c, 0x05, 1], [0x7c, 0x85], [0x7c, 0x9c, 1], [0xe5, 1], [0x79, 1, 1, 1], [0x60]]
+    for bad in cases {
+        let a = RtpFrameAssembler.new(.H264)
+        assert a.push(rm_packet(1, 1, true, bad.view_of())).is_empty() && a.dropped() == 1 && a.needs_keyframe()
+    }
+}
+
+test "rtp: random video payloads never trap and stay bounded" (seed: u64, mut t: std.Tape) {
+    for codec in [WebrtcCodecName.H264, WebrtcCodecName.Vp8] {
+        let a = RtpFrameAssembler.new(codec)
+        for i in 0..24 {
+            let raw = t.bytes(40)
+            let _ = a.push(rm_packet(i.to_u16(), t.uint_span(0, 2).to_u32(), t.uint_span(0, 3) == 0, raw.view_of()))
+        }
+        assert a.bytes.len() <= 24 * 200
+    }
+}
+
+test "rtp: Opus packet durations and concealment headers of RFC 6716" {
+    // Config 31 is 20 ms CELT, 1 is 20 ms SILK, 15 is 20 ms hybrid, 3 is 60 ms SILK.
+    assert opus_samples([0xf8, 1]) == .Some(960) && opus_samples([0x08, 1]) == .Some(960) && opus_samples([0x78, 1]) == .Some(960)
+    assert opus_samples([0x18]) == .Some(2880) && opus_samples([0xfa, 1]) == .Some(1920) && opus_samples([0xfb, 3]) == .Some(2880)
+    assert opus_samples([]) is .None && opus_samples([0xfb]) is .None && opus_samples([0xfb, 0]) is .None && opus_samples([0x1b, 3]) is .None
+    assert opus_lost_frame([0xfb, 3, 9]) == [0xf8]
+}

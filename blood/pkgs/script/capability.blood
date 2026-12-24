@@ -1,0 +1,247 @@
+namespace freemix.script
+
+// What a script may do (RC-011). A script says so on its first line of code:
+//
+//     needs switch, audio
+//
+// `needs none` declares that it only computes. The line is part of the source,
+// so it is saved, sent, undone and shown with it. A script without the line is
+// undeclared: it may do exactly what its text calls, as before the line
+// existed, and listings say that nobody declared it.
+//
+// A call outside the declared set does not parse. When a script runs, each
+// call is checked again against the declared set and against the rights of
+// whoever started it. A refused call ends the run like any other failure: the
+// part since the last `wait` changes nothing, and earlier parts stay.
+
+/// A closed set. Every built-in belongs to exactly one.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Capability {
+    /// Read which inputs are on Program and Preview.
+    State
+    /// Let show time pass.
+    Wait
+    /// Choose Preview and change Program, with fade to black.
+    Switch
+    /// Put overlays and titles on air and take them off.
+    Overlays
+    /// Count live title numbers.
+    Scores
+    /// Write title text, which edits the project.
+    Edit
+    Audio
+    /// Playlist, clips and pages.
+    Playback
+    Record
+    Stream
+    Clocks
+}
+
+pub fn Capability.all() -> [Capability; 11] {
+    [Capability.State, Capability.Wait, Capability.Switch, Capability.Overlays, Capability.Scores, Capability.Edit,
+        Capability.Audio, Capability.Playback, Capability.Record, Capability.Stream, Capability.Clocks]
+}
+
+/// The word a script writes and listings show.
+pub fn Capability.word(c: Capability) -> str {
+    match c {
+        .State => "state",
+        .Wait => "wait",
+        .Switch => "switch",
+        .Overlays => "overlays",
+        .Scores => "scores",
+        .Edit => "edit",
+        .Audio => "audio",
+        .Playback => "playback",
+        .Record => "record",
+        .Stream => "stream",
+        .Clocks => "clocks",
+    }
+}
+
+pub fn Capability.from_word(word: str) -> Option<Capability> {
+    for c in Capability.all() { if c.word() == word { return .Some(c) } }
+    .None
+}
+
+/// Everything a script can call. These matches have no default arm, so a new
+/// verb or value does not compile until it has a capability.
+@derive(Copy, Eq, Hash, Show)
+pub enum Call {
+    Act(Verb)
+    Read(Builtin)
+    Pause
+}
+
+pub fn Call.all() -> Vec<Call> {
+    let out: Vec<Call> = [Call.Read(Builtin.Program), Call.Read(Builtin.Preview), Call.Pause]
+    for verb in Verb.all() { out.push(Call.Act(verb)) }
+    out
+}
+
+pub fn Call.word(call: Call) -> str {
+    match call {
+        .Act(verb) => verb.word(),
+        .Read(.Program) => "program",
+        .Read(.Preview) => "preview",
+        .Pause => "wait",
+    }
+}
+
+pub fn Call.capability(call: Call) -> Capability {
+    match call {
+        .Act(verb) => verb.capability(),
+        .Read(.Program) | .Read(.Preview) => .State,
+        .Pause => .Wait,
+    }
+}
+
+pub fn Verb.capability(verb: Verb) -> Capability {
+    match verb {
+        .Preview | .Cut | .Transition | .Stinger | .Ftb | .FtbOff => .Switch,
+        .Overlay | .OverlayOff | .TitleOn | .TitleOff => .Overlays,
+        .TitleNumber | .TitleAdd => .Scores,
+        .TitleText => .Edit,
+        .Gain | .Mute | .Unmute => .Audio,
+        .PlaylistStart | .PlaylistStop | .Play | .Pause | .Seek | .Restart
+        | .PageNext | .PagePrevious | .PageFirst | .PageLast | .PageGoto => .Playback,
+        .RecordStart | .RecordStop => .Record,
+        .StreamStart | .StreamStop => .Stream,
+        .Clock => .Clocks,
+    }
+}
+
+/// A set in `Capability.all` order, without repeats.
+@derive(Eq, Show, Default)
+pub struct CapabilitySet { priv items: Vec<Capability> }
+
+pub fn CapabilitySet.none() -> CapabilitySet { CapabilitySet { items: [] } }
+
+pub fn CapabilitySet.of(items: [Capability]) -> CapabilitySet {
+    let out = CapabilitySet.none()
+    for c in Capability.all() { if (items.any { x => x == c }) { out.items.push(c) } }
+    out
+}
+
+pub fn CapabilitySet.full() -> CapabilitySet { CapabilitySet.of(Capability.all()) }
+
+pub fn CapabilitySet.contains(set: CapabilitySet, c: Capability) -> bool { set.items.any { x => x == c } }
+
+pub fn CapabilitySet.items(set: CapabilitySet) -> Vec<Capability> { set.items.clone() }
+
+pub fn CapabilitySet.intersect(set: CapabilitySet, other: CapabilitySet) -> CapabilitySet {
+    let out = CapabilitySet.none()
+    for c in set.items { if other.contains(c) { out.items.push(c) } }
+    out
+}
+
+pub fn CapabilitySet.words(set: CapabilitySet) -> Vec<str> { set.items.map { c => c.word() } }
+
+/// The `needs` line.
+@derive(Eq, Show)
+pub struct Declaration {
+    pub at: Span
+    pub set: CapabilitySet
+    /// Where each capability stands, in source order.
+    pub entries: Vec<(Capability, Span)>
+}
+
+/// Whether somebody wrote down what this script may do.
+pub fn Program.is_declared(program: Program) -> bool { program.declaration.is_some() }
+
+/// What the script may do at most: the declared set, or for an undeclared
+/// script what its text calls.
+pub fn Program.capabilities(program: Program) -> CapabilitySet {
+    if program.declaration is .Some(declared) { return declared.set.clone() }
+    let found: Vec<Capability> = []
+    for (call, _) in program.calls() { found.push(call.capability()) }
+    CapabilitySet.of(found)
+}
+
+/// Every call in any branch, in source order.
+pub fn Program.calls(program: Program) -> Vec<(Call, Span)> {
+    let out: Vec<(Call, Span)> = []
+    collect_calls(program.statements, mut out)
+    out.sort_by_key { found => found.1 }
+    out
+}
+
+priv fn collect_calls(statements: [Statement], mut out: Vec<(Call, Span)>) {
+    for statement in statements {
+        match statement.kind {
+            .Let { value, .. } => collect_reads(value, mut out),
+            .If { arms, otherwise } => {
+                for arm in arms {
+                    collect_reads(arm.1, mut out)
+                    collect_calls(arm.2, mut out)
+                }
+                collect_calls(otherwise, mut out)
+            },
+            .Repeat { count, body } => {
+                collect_reads(count, mut out)
+                collect_calls(body, mut out)
+            },
+            .While { condition, body } => {
+                collect_reads(condition, mut out)
+                collect_calls(body, mut out)
+            },
+            .Stop => {},
+            .Wait { frames } => {
+                out.push((Call.Pause, statement.at))
+                collect_reads(frames, mut out)
+            },
+            .Action { verb, arguments, .. } => {
+                out.push((Call.Act(verb), statement.at))
+                for argument in arguments { collect_reads(argument, mut out) }
+            },
+        }
+    }
+}
+
+priv fn collect_reads(expr: Expr, mut out: Vec<(Call, Span)>) {
+    match expr.kind {
+        .Builtin(which) => out.push((Call.Read(which), expr.at)),
+        .Unary(_, operand) => collect_reads(operand.view(), mut out),
+        .Binary(_, left, right) => {
+            collect_reads(left.view(), mut out)
+            collect_reads(right.view(), mut out)
+        },
+        .Int(_) | .Str(_) | .Bool(_) | .Var(_) => {},
+    }
+}
+
+/// The first call that the declaration does not cover.
+priv fn uncovered_call(program: Program) -> Option<ScriptFailure> {
+    let .Some(declared) = program.declaration else { return .None }
+    for (call, at) in program.calls() {
+        let needed = call.capability()
+        if !declared.set.contains(needed) {
+            return .Some(ScriptFailure.new(.Undeclared(needed), at, "${call.word()} needs ${needed.word()}, which the script does not declare"))
+        }
+    }
+    .None
+}
+
+/// Reads the words after `needs`.
+priv fn parse_declaration(at: Span, rest: [Token]) -> Result<Declaration, ScriptFailure> {
+    let entries: Vec<(Capability, Span)> = []
+    if rest.len() == 1 && rest[0].tok is .Ident(word) && word == "none" {
+        return .Ok(Declaration { at, set: CapabilitySet.none(), entries })
+    }
+    let i: u64 = 0
+    while true {
+        if i >= rest.len() { return .Err(syntax(at, "expected a capability in needs")) }
+        let place = rest[i].at
+        let .Ident(word) = rest[i].tok else { return .Err(syntax(place, "expected a capability, found ${rest[i].tok.describe()}")) }
+        let .Some(found) = Capability.from_word(word) else { return .Err(syntax(place, "unknown capability ${word}")) }
+        if (entries.any { e => e.0 == found }) { return .Err(syntax(place, "${word} is declared twice")) }
+        entries.push((found, place))
+        i += 1
+        if i == rest.len() { break }
+        if !(rest[i].tok is .Comma) { return .Err(syntax(rest[i].at, "expected , found ${rest[i].tok.describe()}")) }
+        i += 1
+    }
+    let listed: Vec<Capability> = []
+    for e in entries { listed.push(e.0) }
+    .Ok(Declaration { at, set: CapabilitySet.of(listed), entries })
+}

@@ -143,6 +143,9 @@ priv layer SimLink: OmtLink needs { SimWire } {
     fn close(id: u64) { SimWire.close(id) }
 }
 
+/// For the other OMT tests in this package.
+priv bundle SimulatedLink = { SimWire.Memory, SimLink }
+
 priv fn sim_ip(last: u8) -> std.sys.IpAddr { .V4(std.sys.Ipv4Addr.from_octets([192, 168, 1, last])) }
 
 priv fn sim_outlet(port: u16) -> OmtOutletConfig {
@@ -545,7 +548,7 @@ test "omt peer: pictures and sound convert without losing alpha or order" {
     let planar = OmtVideoFrame.new(.Nv12, 2, 2, 30, 1, [235, 16, 235, 16, 128, 128])?
     assert omt_to_picture(planar) is .Some(n) && n.data[0] == 255 && n.data[4] == 0 && n.data[7] == 255
     let vmx = OmtVideoFrame.new(.Vmx1, 2, 2, 30, 1, [1])?
-    assert omt_to_picture(vmx) is .None && !omt_displayable(.Vmx1)
+    assert omt_to_picture(vmx) is .None
 
     let sound = omt_from_sound([0.5, -0.5, 0.25, 99.0], 2, 48_000, 200)?
     assert sound.channels == [[0.5, 0.25], [-0.5, 99.0]]

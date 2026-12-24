@@ -73,7 +73,7 @@ test "replay: the daemon drains a disconnected operator's disk command before ch
         let op = freemix.ingress.CallerContext { principal_id: 1, session_id: 12, role: .Operator }
         let mark = replay_call("replay-in", .MarkIn)
         provide { freemix.process.Processes.Posix, freemix.live_replay.ReplayDesk.Live(c.clone()) } {
-            provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
+            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
                 freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}) } {
                 let live = prepare_media(mut core, options)?
                 live.replay = .Some(move session)

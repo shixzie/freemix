@@ -1,0 +1,376 @@
+namespace freemix.titles
+
+// Masks let only a part of an element show: a shape, or wherever another
+// element has drawn. A mask is one byte of coverage for each pixel, and an
+// element with several shows only what all of them let through.
+//
+// A shape moves, grows and turns with its element. A `fixed` one stays where
+// the design put it, so an element that slides is revealed from behind an edge.
+// Another element used as a mask keeps its own animation, which makes wipes.
+
+/// Most masks one element of a design may have.
+pub const MAX_ELEMENT_MASKS: u64 = 4
+/// The same after its groups' masks have been added.
+const MAX_FOLDED_MASKS: u64 = MAX_ELEMENT_MASKS + MAX_DESIGN_GROUP_DEPTH
+/// Widest soft edge, in pixels to either side.
+pub const MAX_MASK_FEATHER_PX: u32 = 256
+/// Longest outline of a path mask.
+pub const MAX_MASK_PATH_BYTES: u64 = 2_048
+/// Edges times rows a frame may spend on one mask.
+const MAX_MASK_WORK: u64 = 400_000_000
+
+@derive(Eq, Show, std.Json)
+pub enum MaskShape {
+    Rectangle { radius_px: u32 }
+    Ellipse
+    /// SVG path data drawn in a `width` by `height` box, which is stretched
+    /// over the mask's bounds.
+    Path { d: str, width: u32, height: u32, even_odd: bool }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum MaskSource {
+    /// `bounds` is measured from the element's top left corner. In a group's
+    /// mask it is measured on the canvas.
+    Shape { shape: MaskShape, bounds: Bounds }
+    /// Shows where element `id` is opaque. That element counts even while it
+    /// is hidden, and no other element may mask it in turn.
+    Element { id: ElementId }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ElementMask {
+    pub source: MaskSource
+    /// Hides what the mask would show, and the reverse.
+    pub invert: bool = false
+    /// Softens the edge this far to either side.
+    pub feather_px: u32 = 0
+    /// Keeps a shape in place while its element moves. A group's always stays.
+    pub fixed: bool = false
+}
+
+pub fn ElementMask.shape(shape: MaskShape, bounds: Bounds) -> ElementMask {
+    ElementMask { source: .Shape { shape: shape.clone(), bounds } }
+}
+
+pub fn ElementMask.element(id: ElementId) -> ElementMask { ElementMask { source: .Element { id } } }
+
+/// The element whose picture the mask uses.
+pub fn ElementMask.matte(mask: ElementMask) -> Option<ElementId> {
+    match mask.source { .Element { id } => .Some(id), .Shape { .. } => .None }
+}
+
+// ------------------------------- checking -------------------------------
+
+/// Whether SVG path data can be the outline of a mask.
+pub fn mask_path_draws(d: str) -> bool {
+    if d.len() > MAX_MASK_PATH_BYTES { return false }
+    match (try parse_path(d)) { .Ok(segs) => !segs.is_empty(), .Err(_) => false }
+}
+
+/// Whether the mask's own numbers and outline can be drawn.
+fn ElementMask.drawable(mask: ElementMask) -> bool {
+    if mask.feather_px > MAX_MASK_FEATHER_PX { return false }
+    let .Shape { shape, bounds } = mask.source else { return true }
+    // Measured from an element, so up to twice as far as on the canvas.
+    let far = 2 * MAX_GEOMETRY_EXTENT
+    let x = bounds.x.to_i64()
+    let y = bounds.y.to_i64()
+    let w = bounds.width.to_i64()
+    let h = bounds.height.to_i64()
+    if w < 1 || h < 1 || w > MAX_GEOMETRY_EXTENT || h > MAX_GEOMETRY_EXTENT { return false }
+    if x < -far || x > far || y < -far || y > far { return false }
+    match shape {
+        .Rectangle { radius_px } => radius_px.to_i64() <= std.num.min(w, h) / 2
+        .Ellipse => true
+        .Path { d, width, height, .. } => {
+            let side = MAX_GEOMETRY_EXTENT.to_u32()
+            if width == 0 || height == 0 || width > side || height > side { return false }
+            mask_path_draws(d)
+        }
+    }
+}
+
+/// Problems of every element's masks.
+fn validate_masks(elements: [Element]) -> Vec<ValidationError> {
+    let errors: Vec<ValidationError> = []
+    for element in elements {
+        if element.masks.len() > MAX_FOLDED_MASKS {
+            errors.push(ValidationError.TooManyMasks { element: element.id, count: element.masks.len() })
+            continue
+        }
+        for index in 0..element.masks.len() {
+            let mask = element.masks[index]
+            if !mask.drawable() { errors.push(ValidationError.InvalidMask { element: element.id, index }) }
+            let .Some(id) = mask.matte() else { continue }
+            let good = false
+            for other in elements {
+                if other.id == id { good = id != element.id && !(other.masks.any { m => m.matte().is_some() }) }
+            }
+            if !good { errors.push(ValidationError.InvalidMatte { element: element.id, matte: id }) }
+        }
+    }
+    errors
+}
+
+// ------------------------------- editing -------------------------------
+
+/// Forgets every mask that uses element `id`.
+fn drop_mattes(mut elements: Vec<Element>, id: ElementId) {
+    for i in 0..elements.len() {
+        if elements[i].masks.is_empty() { continue }
+        let kept = elements[i].masks.filter { m => m.matte() != .Some(id) }
+        elements[i].masks = kept
+    }
+}
+
+/// A group's mask as one of its elements wears it. Nothing masks itself.
+fn ElementMask.worn_by(mask: ElementMask, element: Element) -> Option<ElementMask> {
+    let out = mask.clone()
+    out.fixed = true
+    match mask.source {
+        .Element { id } => if id == element.id { return .None },
+        .Shape { shape, bounds } => {
+            let at = Bounds.new(bounds.x.saturating_sub(element.bounds.x), bounds.y.saturating_sub(element.bounds.y), bounds.width, bounds.height)
+            out.source = .Shape { shape: shape.clone(), bounds: at }
+        },
+    }
+    .Some(out)
+}
+
+// ------------------------------- drawing -------------------------------
+
+/// The sine and cosine of a clockwise turn. Quarter turns are exact.
+fn turn_of(angle: f64) -> (f64, f64) {
+    if angle == 0.0 { return (0.0, 1.0) }
+    if angle == 90.0 { return (1.0, 0.0) }
+    if angle == 180.0 { return (0.0, -1.0) }
+    if angle == 270.0 { return (-1.0, 0.0) }
+    (std.f64.sin(angle * std.f64.PI / 180.0), std.f64.cos(angle * std.f64.PI / 180.0))
+}
+
+/// An element with everything its animation decides for one frame.
+struct PlacedElement {
+    element: Element
+    pose: ElementPose
+    rect: DrawRect
+    /// Clockwise degrees, from 0 up to 360.
+    angle: f64
+}
+
+/// `None` when the element is too small to draw.
+fn place_element(scene: TitleScene, index: u64, options: RenderOptions) -> Option<PlacedElement> {
+    let element = scene.elements[index].clone()
+    let pose = sample_pose(scene.animation, element.id, index, options.time_ms, options.phase)
+    let rect = scaled_rect(element.bounds, pose)
+    if rect.width == 0 || rect.height == 0 { return .None }
+    .Some(PlacedElement { element, pose, rect, angle: std.f64.rem_euclid(pose.rotation_deg, 360.0) })
+}
+
+/// The canvas pixels the element can touch.
+fn PlacedElement.reach(p: PlacedElement) -> PixelBox {
+    let r = p.rect
+    if p.angle == 0.0 { return PixelBox { x0: r.x, y0: r.y, x1: r.x + r.width.to_i64(), y1: r.y + r.height.to_i64() } }
+    let (sin, cos) = turn_of(p.angle)
+    let half_w = r.width.to_f64() / 2.0
+    let half_h = r.height.to_f64() / 2.0
+    let cx = r.x.to_f64() + half_w
+    let cy = r.y.to_f64() + half_h
+    let x = std.f64.abs(cos) * half_w + std.f64.abs(sin) * half_h + 1.0
+    let y = std.f64.abs(sin) * half_w + std.f64.abs(cos) * half_h + 1.0
+    PixelBox {
+        x0: std.f64.floor(cx - x).to_i64(), y0: std.f64.floor(cy - y).to_i64(),
+        x1: std.f64.ceil(cx + x).to_i64(), y1: std.f64.ceil(cy + y).to_i64(),
+    }
+}
+
+/// Turns the element's own pixels into canvas pixels.
+fn PlacedElement.map(p: PlacedElement, fixed: bool) -> Affine {
+    let b = p.element.bounds
+    if fixed { return Affine.new(1.0, 0.0, 0.0, 1.0, b.x.to_f64(), b.y.to_f64()) }
+    let upright = Affine.new(p.rect.width.to_f64() / b.width.to_f64(), 0.0, 0.0, p.rect.height.to_f64() / b.height.to_f64(),
+        p.rect.x.to_f64(), p.rect.y.to_f64())
+    if p.angle == 0.0 { return upright }
+    let (sin, cos) = turn_of(p.angle)
+    let cx = p.rect.x.to_f64() + p.rect.width.to_f64() / 2.0
+    let cy = p.rect.y.to_f64() + p.rect.height.to_f64() / 2.0
+    Affine.new(cos, sin, 0.0 - sin, cos, cx - cos * cx + sin * cy, cy - sin * cx - cos * cy).after(upright)
+}
+
+/// The shape's outline in canvas pixels. It was checked with the design, so
+/// it fails only for a scene that was not.
+fn mask_edges(shape: MaskShape, bounds: Bounds, t: Affine) -> Vec<GlyphEdge> fails { SvgError } {
+    let w = bounds.width.to_f64()
+    let h = bounds.height.to_f64()
+    let segs: Vec<PathSeg> = []
+    let place = t.after(Affine.new(1.0, 0.0, 0.0, 1.0, bounds.x.to_f64(), bounds.y.to_f64()))
+    match shape {
+        .Rectangle { radius_px } => {
+            let r = std.f64.min(radius_px.to_f64(), std.f64.min(w, h) / 2.0)
+            add_rect(mut segs, 0.0, 0.0, w, h, r, r)?
+        }
+        .Ellipse => add_ellipse(mut segs, w / 2.0, h / 2.0, w / 2.0, h / 2.0)?
+        .Path { d, width, height, .. } => {
+            segs = parse_path(d)?
+            place = place.after(Affine.new(w / std.num.max(width, 1).to_f64(), 0.0, 0.0, h / std.num.max(height, 1).to_f64(), 0.0, 0.0))
+        }
+    }
+    let list = EdgeList { edges: [] }
+    list.fill(flatten_path(segs, place.stretch())?, place)?
+    move list.edges
+}
+
+/// One mask, ready to cover pixels.
+struct PreparedMask {
+    edges: Vec<GlyphEdge>
+    even_odd: bool
+    matte: Option<u64>
+    feather: i64
+    invert: bool
+}
+
+fn prepare_mask(scene: TitleScene, placed: PlacedElement, mask: ElementMask) -> PreparedMask {
+    let out = PreparedMask { edges: [], even_odd: false, matte: .None, feather: mask.feather_px.to_i64(), invert: mask.invert }
+    match mask.source {
+        .Element { id } => {
+            for i in 0..scene.elements.len() { if scene.elements[i].id == id { out.matte = .Some(i) } }
+        }
+        .Shape { shape, bounds } => {
+            if !mask.fixed { out.feather = round_i64(std.f64.min(mask.feather_px.to_f64() * placed.pose.scale, 512.0)) }
+            // An outline that cannot be drawn shows nothing, rather than all.
+            out.edges = mask_edges(shape, bounds, placed.map(mask.fixed)) catch { _ => [] }
+            out.even_odd = shape is .Path { even_odd: true, .. }
+        }
+    }
+    out
+}
+
+/// A running average over `2 * by + 1` pixels in each row, then each column.
+/// What lies outside counts as empty.
+fn blur_box(mut data: Vec<u8>, width: u64, height: u64, by: u64) {
+    if by == 0 || width == 0 || height == 0 { return }
+    blur_lines(mut data, width, 1, height, width, by)
+    blur_lines(mut data, height, width, width, 1, by)
+}
+
+/// `lines` lines of `count` bytes, `step` apart.
+fn blur_lines(mut data: Vec<u8>, count: u64, step: u64, lines: u64, next: u64, by: u64) {
+    let size = 2 * by + 1
+    let line: Vec<u8> = Vec.filled(count, 0u8)
+    for l in 0..lines {
+        let sum: u64 = 0
+        for i in 0..count {
+            line[i] = data[l * next + i * step]
+            if i < by { sum += line[i].to_u64() }
+        }
+        for i in 0..count {
+            // The window's far end comes in and its near end goes out.
+            if i + by < count { sum += line[i + by].to_u64() }
+            if i > by { sum -= line[i - by - 1].to_u64() }
+            data[l * next + i * step] = ((sum + size / 2) / size).to_u8()
+        }
+    }
+}
+
+/// Two averages make an edge that eases in and out, `feather` pixels wide to
+/// either side and half open where the hard edge was.
+fn feather_cover(mut data: Vec<u8>, width: u64, height: u64, feather: u64) {
+    blur_box(mut data, width, height, (feather + 1) / 2)
+    blur_box(mut data, width, height, feather / 2)
+}
+
+/// Draws `placed` through its masks. `whole` is false for an element that is
+/// itself being used as a mask, whose own mattes are then ignored.
+fn render_masked(
+    mut pixels: Vec<u8>, canvas_w: u64, canvas_h: u64, scene: TitleScene, assets: TitleAssets, mut notes: FrameNotes,
+    placed: PlacedElement, options: RenderOptions, whole: bool,
+) -> () fails { RenderError } {
+    let masks: Vec<PreparedMask> = []
+    let window = placed.reach().and(PixelBox { x0: 0, y0: 0, x1: canvas_w.to_i64(), y1: canvas_h.to_i64() })
+    for mask in placed.element.masks {
+        if mask.matte().is_some() && !whole { continue }
+        let ready = prepare_mask(scene, placed, mask)
+        if !ready.invert && ready.matte.is_none() { window = window.and(edge_box(ready.edges).grown(ready.feather)) }
+        masks.push(ready)
+    }
+    if window.is_empty() { return }
+    if masks.is_empty() { return render_placed(mut pixels, canvas_w, canvas_h, 0, 0, scene, assets, mut notes, placed, options)? }
+
+    let width = window.width()
+    let height = window.height()
+    let cover: Vec<u8> = Vec.filled(width * height, 255u8)
+    for mask in masks {
+        // Softening looks past the region's edge.
+        let around = window.grown(mask.feather)
+        let one = mask_cover(scene, assets, mut notes, mask, around, options)?
+        feather_cover(mut one, around.width(), around.height(), mask.feather.to_u64())
+        let margin = mask.feather.to_u64()
+        for y in 0..height {
+            for x in 0..width {
+                let c = one[(y + margin) * around.width() + x + margin].to_u64()
+                if mask.invert { c = 255 - c }
+                cover[y * width + x] = ((cover[y * width + x].to_u64() * c + 127) / 255).to_u8()
+            }
+        }
+    }
+    let layer: Vec<u8> = Vec.filled(width * height * 4, 0u8)
+    render_placed(mut layer, width, height, window.x0, window.y0, scene, assets, mut notes, placed, options)?
+    for y in 0..height {
+        for x in 0..width {
+            let c = cover[y * width + x]
+            let at = (y * width + x) * 4
+            if c == 0 || layer[at + 3] == 0 { continue }
+            let color = Color { r: layer[at], g: layer[at + 1], b: layer[at + 2], a: layer[at + 3] }
+            blend_pixel(mut pixels, canvas_w, canvas_h, window.x0 + x.to_i64(), window.y0 + y.to_i64(), color, c.to_f64() / 255.0)
+        }
+    }
+}
+
+/// The mask's coverage of `box`, before softening and inverting.
+fn mask_cover(
+    scene: TitleScene, assets: TitleAssets, mut notes: FrameNotes, mask: PreparedMask, box: PixelBox, options: RenderOptions,
+) -> Vec<u8> fails { RenderError } {
+    let .Some(index) = mask.matte else {
+        let work = MAX_MASK_WORK
+        return cover_edges(mask.edges, box, mask.even_odd, mut work) ?? Vec.filled(box.area(), 0u8)
+    }
+    let out: Vec<u8> = Vec.filled(box.area(), 0u8)
+    let .Some(matte) = place_element(scene, index, options) else { return out }
+    // Drawn as if the box were the whole canvas.
+    let layer: Vec<u8> = Vec.filled(box.area() * 4, 0u8)
+    let shifted = PlacedElement { rect: DrawRect { x: matte.rect.x - box.x0, y: matte.rect.y - box.y0, ..matte.rect }, ..matte.clone() }
+    // A fixed shape is placed by the element's bounds, so they move too.
+    shifted.element.bounds.x = (matte.element.bounds.x.to_i64() - box.x0).to_i32()
+    shifted.element.bounds.y = (matte.element.bounds.y.to_i64() - box.y0).to_i32()
+    render_masked(mut layer, box.width(), box.height(), scene, assets, mut notes, shifted, options, false)?
+    for i in 0..out.len() { out[i] = layer[i * 4 + 3] }
+    out
+}
+
+/// The work masks add to a frame, in pixels: layers, softening and rows of
+/// edges. Text and pictures of a matte are counted where they are drawn.
+fn mask_work(scene: TitleScene, placed: PlacedElement, canvas: PixelBox) -> u64 {
+    let window = placed.reach().and(canvas)
+    let work = window.area() * 2
+    for mask in placed.element.masks {
+        let ready = prepare_mask(scene, placed, mask)
+        let around = window.grown(ready.feather).area()
+        work = work.saturating_add(around * (if ready.feather > 0 { 6 } else { 2 }))
+        if ready.matte.is_some() { work = work.saturating_add(around * 4) }
+        work = work.saturating_add(edge_work(ready.edges, window.grown(ready.feather)))
+    }
+    work
+}
+
+/// Sample rows that the edges cross inside the box.
+fn edge_work(edges: [GlyphEdge], box: PixelBox) -> u64 {
+    let rows: f64 = 0.0
+    let top = box.y0.to_f64()
+    let bottom = box.y1.to_f64()
+    for e in edges {
+        let from = std.f64.max(std.f64.min(e.y0, e.y1), top)
+        let to = std.f64.min(std.f64.max(e.y0, e.y1), bottom)
+        rows += 1.0 + std.f64.max(to - from, 0.0) * COVER_ROWS.to_f64()
+    }
+    std.f64.min(rows, 1.0e15).to_u64()
+}

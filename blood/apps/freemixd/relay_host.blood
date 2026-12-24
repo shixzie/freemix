@@ -57,6 +57,8 @@ pub struct RelayHost {
 @derive(Eq, Show, std.Json)
 pub struct RelayStatus {
     pub nodes: u64 = 0
+    /// Of those, paired by key and encrypted.
+    pub sealed: u64 = 0
     pub refused: u64 = 0
     /// Why the last connection ended.
     pub fault: Option<str> = .None
@@ -78,7 +80,8 @@ priv fn relay_bind(launch: RelayLaunch, row: freemix.model.Input, stable_key: st
     let .Some((node_id, key)) = relay_key_parts(stable_key) else {
         fail input_error(row.id, "a relay source is written relay:NODE:KEY")
     }
-    if !(launch.grants.any { g => g.node_id == node_id }) { fail input_error(row.id, "its capture node is not in the relay file") }
+    // A sealed relay's nodes may be approved while it runs.
+    if launch.sealed.is_none() && !(launch.grants.any { g => g.node_id == node_id }) { fail input_error(row.id, "its capture node is not in the relay file") }
     if capture.audio_device is .Some(device) && device != RELAY_OWN_SOUND {
         fail input_error(row.id, "a relay source has only its own sound; set its audio device to `relay` or none")
     }
@@ -113,7 +116,8 @@ priv fn prepare_relay(launch: Option<RelayLaunch>, project: freemix.model.Projec
     let .Some(l) = launch else { return .None }
     if binds.is_empty() { fail MediaError { message: "--capture-relay requires an authorized relay input" } }
     let desk = freemix.capture_node.RelayDesk.new(freemix.capture_node.RelayDeskConfig {
-        listen: l.listen.clone(), engine: relay_engine(server), max_nodes: l.grants.len(),
+        listen: l.listen.clone(), engine: relay_engine(server),
+        max_nodes: if l.sealed.is_some() { freemix.capture_node.RELAY_MAX_NODES } else { l.grants.len() },
     }) catch { _ => fail MediaError { message: "invalid capture relay settings" } }
     let _ = desk.open() catch { _ => fail MediaError { message: "could not open the capture relay listener" } }
     for bind in binds { put_picture(mut frames, bind.id.value, camera_pixel(project.settings.video, 0x000000FF)) }
@@ -275,9 +279,23 @@ priv fn relay_poll(mut host: Option<RelayHost>, rate: freemix.types.FrameRate, n
     needs { freemix.capture_node.RelayLink, freemix.capture_node.RelayGate } {
     let .Some(h) = host.take() else { return }
     h.now_ns = now_ns
+    relay_trade(mut h, now_ns)
     h.desk.pump(now_ns)
+    relay_trade(mut h, now_ns)
     relay_drain(mut h, rate)
     host = .Some(move h)
+}
+
+/// Takes decoded pictures from the worker and gives it the next. Without a
+/// worker they are decoded here.
+priv fn relay_trade(mut h: RelayHost, now_ns: u64) needs { freemix.capture_node.RelayLink } {
+    while freemix.capture_node.RelayLink.work_take() is .Some(done) { h.desk.finish_decode(move done, now_ns) }
+    let works = freemix.capture_node.RelayLink.works()
+    while !works || freemix.capture_node.RelayLink.work_room() {
+        let .Some(job) = h.desk.next_decode() else { return }
+        if works { freemix.capture_node.RelayLink.work_give(move job) }
+        else { h.desk.finish_decode(job.run_here(), now_ns) }
+    }
 }
 
 priv fn relay_release(mut h: RelayHost, i: u64, rate: freemix.types.FrameRate) {
@@ -424,6 +442,10 @@ priv fn relay_condition(mut bind: RelayBind, report: freemix.capture_node.RelayR
     } else if report.refused is .Some(reason) {
         state = if reason is .Permission | .Format { "failed" } else { "recovering" }
         fault = .Some(relay_stop_token(reason))
+    } else if report.node is .Revoked | .Denied {
+        // Nothing comes back until the operator approves the node again.
+        state = "failed"
+        fault = .Some(if report.node == .Revoked { "node_revoked" } else { "node_denied" })
     } else if bind.lost || now_ns.saturating_sub(bind.since_ns) >= RELAY_WAIT_NS {
         state = "recovering"
         fault = .Some("node_offline")
@@ -432,7 +454,7 @@ priv fn relay_condition(mut bind: RelayBind, report: freemix.capture_node.RelayR
     bind.status.offline = if fault.is_some() { .Some(.DeviceUnavailable) } else { .None }
     bind.status.fault = fault
     bind.status.buffered = bind.pending.len()
-    bind.status.dropped = report.lost_pictures + bind.late
+    bind.status.dropped = report.lost_pictures + report.late_pictures + bind.late
     bind.status.reconnects = bind.status.generation.saturating_sub(1)
     let capture = CaptureReport {
         signal: if bind.live { "live" } else { "lost" }, audio: bind.live && bind.sound.is_some(),
@@ -538,7 +560,8 @@ priv fn relay_fault_token(fault: freemix.capture_node.RelayFault) -> str {
     match fault {
         .Config => "config", .Unreachable => "unreachable", .Untrusted => "untrusted", .Closed => "closed",
         .Link => "link", .Protocol => "protocol", .Stalled => "stalled", .Denied => "denied",
-        .Identity => "identity", .Replaced => "replaced", .Busy => "busy",
+        .Identity => "identity", .Replaced => "replaced", .Busy => "busy", .Stranger => "wrong_key",
+        .Waiting => "waiting_for_approval", .Revoked => "revoked",
     }
 }
 
@@ -546,7 +569,9 @@ priv fn describe_relay(host: Option<RelayHost>) -> Option<RelayStatus> {
     let .Some(h) = host else { return .None }
     let nodes: Vec<str> = []
     for l in h.desk.listings() { if !nodes.contains(l.node_id) { nodes.push(l.node_id.clone()) } }
-    let status = RelayStatus { nodes: nodes.len(), refused: h.desk.refusals() }
+    let sealed: Vec<str> = []
+    for l in h.desk.listings() { if l.trust == .Tls && !sealed.contains(l.node_id) { sealed.push(l.node_id.clone()) } }
+    let status = RelayStatus { nodes: nodes.len(), sealed: sealed.len(), refused: h.desk.refusals() }
     if h.desk.last_fault() is .Some(fault) { status.fault = .Some(relay_fault_token(fault)) }
     for bind in h.binds { if h.desk.report(bind.id.value) is .Some(r) { status.inputs.push(r) } }
     .Some(move status)
@@ -555,6 +580,19 @@ priv fn describe_relay(host: Option<RelayHost>) -> Option<RelayStatus> {
 /// Ends every connection and the listener. Repeating it is harmless.
 priv fn close_relay(mut host: Option<RelayHost>) needs { freemix.capture_node.RelayLink } {
     if host.take() is .Some(h) { h.desk.close() }
+}
+
+/// Tells the relay's door where a caller comes from.
+priv layer RelayPeers: freemix.capture_node.RelayPlaces needs { std.os.Libc } {
+    fn of(socket: i32) -> Option<std.sys.IpAddr> {
+        let addr = std.os.SockAddrIn { len: 0u8, family: 0u8, port: 0u16, addr: 0u32, zero: [0u8; 120] }
+        let len = std.os.SockLen { len: 128 }
+        let got: Result<std.sys.SocketAddr, std.os.Errno> = try {
+            let _ = std.os.Libc.getpeername(socket, mut addr, mut len)?
+            std.os.sockaddr_decode(addr, len.len)?
+        }
+        match got { .Ok(a) => .Some(a.ip()), .Err(_) => .None }
+    }
 }
 
 /// For compositions without a relay, such as tests of the connected driver.

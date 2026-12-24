@@ -1,0 +1,440 @@
+namespace freemix.record
+
+/// A file of a take that is known to be on disk.
+@derive(Eq, Show)
+pub struct SessionPiece {
+    pub path: str
+    pub wav: Option<str> = .None
+    pub frames: Option<u64>
+    pub size: Option<u64> = .None
+    pub sha256: Option<str> = .None
+}
+
+/// What is known about a recording when it opens. Paths are real and absolute.
+@derive(Eq, Show)
+pub struct SessionOpening {
+    pub role: SessionRole
+    pub path: str
+    pub wav: Option<str> = .None
+    pub video: Option<SessionVideo> = .None
+    pub audio: Option<Vec<SessionSound>> = .None
+}
+
+priv struct SessionTake {
+    opening: SessionOpening
+    reel: str
+    start: u64
+    /// Offset after the last frame given to the recorder.
+    next: u64
+    frames: u64 = 0
+    gaps: Vec<SessionGap> = []
+    /// Set when the gap list is full; nothing after it is known.
+    full_at: Option<u64> = .None
+    open: bool = true
+    reason: Option<str> = .None
+    settled: bool = false
+    complete: bool = false
+    pieces: Vec<SessionPiece> = []
+}
+
+/// The running account of one recording session. It is pure: the owner tells
+/// it what each recorder got, and stores what `manifest` answers.
+pub struct SessionLog {
+    pub id: str
+    pub fps_num: u64
+    pub fps_den: u64
+    /// Show frame of offset 0.
+    pub first: u64
+    /// That frame's timecode, as frames since midnight.
+    pub number: u64
+    start_ms: u64
+    zone: i64
+    next: u64 = 0
+    takes: Vec<SessionTake> = []
+    switches: Vec<SessionSwitch> = []
+    switches_full: Option<u64> = .None
+    /// A transition on air, with the frame it began.
+    moving: Option<(u64, str)> = .None
+}
+
+/// `unix_ms` is the wall clock at show frame `first`, `zone_s` the local
+/// zone's seconds east of UTC there. `.None` for a rate without timecode.
+pub fn SessionLog.begin(id: str, first: u64, unix_ms: u64, zone_s: i64, fps_num: u64, fps_den: u64) -> Option<SessionLog> {
+    if timecode_day(fps_num, fps_den) == 0 || !valid_session_id(id) || zone_s > 86_400 || zone_s < -86_400 { return .None }
+    let local = (unix_ms % 86_400_000 + 86_400_000).to_i64() + zone_s * 1000
+    let number = timecode_at_time(local.to_u64() % 86_400_000 * 1_000_000, fps_num, fps_den)
+    .Some(SessionLog { id: id.clone(), fps_num, fps_den, first, number, start_ms: unix_ms, zone: zone_s })
+}
+
+/// The timecode number of a show frame, for a file that starts there.
+pub fn SessionLog.number_at(log: SessionLog, frame: u64) -> u64 {
+    (log.number + frame.saturating_sub(log.first)) % timecode_day(log.fps_num, log.fps_den)
+}
+
+pub fn SessionLog.is_empty(log: SessionLog) -> bool { log.takes.is_empty() }
+
+pub fn SessionLog.settled(log: SessionLog) -> bool { log.takes.all { t => t.settled } }
+
+pub fn SessionLog.is_full(log: SessionLog) -> bool { log.takes.len() >= MAX_SESSION_TAKES }
+
+/// Real directories that hold a file of this session, in order of first use.
+pub fn SessionLog.directories(log: SessionLog) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in log.takes {
+        let own = [t.opening.path.clone()].to_vec()
+        for p in t.pieces { own.push(p.path.clone()) }
+        for path in own {
+            let dir = std.path.parent(path) ?? "/"
+            if !out.contains(dir) { out.push(dir.clone()) }
+        }
+    }
+    out
+}
+
+/// At most eight capitals and digits from the file's name, as CMX lists need,
+/// with a number at the end when another take has the same.
+priv fn reel_name(path: str, used: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(8)
+    let leaf = std.path.file_name_in(.Posix, path) ?? ""
+    let end = leaf.len()
+    let bytes = std.bytes.of_str(leaf)
+    for i in 0..bytes.len() { if bytes[i] == '.' { end = i } }
+    for b in bytes[0..end] {
+        let c = if b >= 'a' && b <= 'z' { b - 32 } else { b }
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) && out.len() < 8 { out.push_byte(c) }
+    }
+    let base = out.to_str() ?? ""
+    // CMX reserves these for black and for sources without a reel.
+    if base.is_empty() || base == "BL" || base == "AX" { base = "REEL" }
+    let name = base.clone()
+    let n = 2u64
+    while used.contains(name) {
+        let tail = "${n}"
+        name = "${base[0..std.num.min<u64>(base.len(), 8 - tail.len())]}${tail}"
+        n += 1
+    }
+    name
+}
+
+/// A recorder whose first frame is `frame`. Answers the take's index.
+pub fn SessionLog.open(mut log: SessionLog, opening: SessionOpening, frame: u64) -> u64 {
+    let start = frame.saturating_sub(log.first)
+    let used: Vec<str> = []
+    let before: Option<u64> = .None
+    for t in log.takes {
+        used.push(t.reel.clone())
+        if same_recorder(t.opening.role, opening.role) { before = .Some(t.next) }
+    }
+    let gaps: Vec<SessionGap> = []
+    if before is .Some(end) && end < start { gaps.push(SessionGap { kind: .Restarted, start: end, end: start }) }
+    log.takes.push(SessionTake { opening: opening.clone(), reel: reel_name(opening.path, used), start, next: start, gaps: move gaps })
+    log.takes.len() - 1
+}
+
+/// A renamed input is still the same camera.
+priv fn same_recorder(a: SessionRole, b: SessionRole) -> bool {
+    if a is .Iso { input: x, .. } && b is .Iso { input: y, .. } { return x == y }
+    a != .Unknown && a == b
+}
+
+priv fn note_gap(mut t: SessionTake, kind: SessionGapKind, start: u64, end: u64) {
+    if t.full_at is .Some(_) { return }
+    let i = t.gaps.len()
+    while i > 0 {
+        i -= 1
+        if t.gaps[i].kind != kind { continue }
+        if t.gaps[i].end == start {
+            t.gaps[i].end = end
+            return
+        }
+        break
+    }
+    if t.gaps.len() >= MAX_SESSION_GAPS { t.full_at = .Some(start) }
+    else { t.gaps.push(SessionGap { kind, start, end }) }
+}
+
+/// The recorder took show frame `frame`. Frames since its last one were never
+/// given to it. `lost` and `silent` say what the frame stands in for.
+pub fn SessionLog.note(mut log: SessionLog, take: u64, frame: u64, lost: bool, silent: bool) {
+    if take >= log.takes.len() || !log.takes[take].open { return }
+    let at = frame.saturating_sub(log.first)
+    if at < log.takes[take].next { return }
+    if at > log.takes[take].next {
+        let from = log.takes[take].next
+        note_gap(mut log.takes[take], .FramesMissing, from, at)
+    }
+    if lost { note_gap(mut log.takes[take], .SourceLost, at, at + 1) }
+    if silent { note_gap(mut log.takes[take], .SoundLost, at, at + 1) }
+    log.takes[take].next = at + 1
+    log.takes[take].frames += 1
+}
+
+/// The recorder takes no more frames. The first reason stays.
+pub fn SessionLog.close(mut log: SessionLog, take: u64, reason: str) {
+    if take >= log.takes.len() || !log.takes[take].open { return }
+    log.takes[take].open = false
+    log.takes[take].reason = .Some(reason.clone())
+}
+
+pub fn SessionLog.frames(log: SessionLog, take: u64) -> u64 { log.takes[take].frames }
+
+/// Replaces what is known about the take's files. The last call is `settled`:
+/// `complete` then says that they were finalized as one whole recording.
+pub fn SessionLog.found(mut log: SessionLog, take: u64, pieces: Vec<SessionPiece>, settled: bool, complete: bool) {
+    if take >= log.takes.len() || log.takes[take].settled { return }
+    log.takes[take].pieces = pieces.clone()
+    if !settled { return }
+    log.close(take, "stopped")
+    log.takes[take].settled = true
+    log.takes[take].complete = complete
+}
+
+/// What Program shows in show frame `frame`. `effect` is the style of a
+/// transition that still has to change the source. Call it once per frame.
+pub fn SessionLog.watch(mut log: SessionLog, frame: u64, source: SessionSource, effect: Option<str>) {
+    let at = frame.saturating_sub(log.first)
+    log.next = std.num.max<u64>(log.next, at + 1)
+    let was = log.moving.take()
+    let same = log.switches.len() > 0 && same_source(log.switches[log.switches.len() - 1].source, source)
+    if !same && log.switches_full is .None {
+        let start = at
+        let style: Option<str> = .None
+        if log.switches.len() > 0 && was is .Some((began, name)) {
+            style = .Some(name.clone())
+            // A stinger hides a cut. The others mix the two pictures.
+            if name != "stinger" { start = began }
+        }
+        if log.switches.len() >= MAX_SESSION_SWITCHES { log.switches_full = .Some(start) }
+        else { log.switches.push(SessionSwitch { at: start, source: source.clone(), effect: style, duration: at - start }) }
+    }
+    let .Some(name) = effect else { return }
+    if same && was is .Some((began, old)) && old == name { log.moving = .Some((began, old.clone())) }
+    else { log.moving = .Some((at, name.clone())) }
+}
+
+priv fn same_source(a: SessionSource, b: SessionSource) -> bool {
+    if a is .Input { input: x, .. } && b is .Input { input: y, .. } { return x == y }
+    a == b
+}
+
+/// The session offset of a take's file frame `n`, given all gaps up to there.
+priv fn offset_of(start: u64, gaps: [SessionGap], n: u64) -> u64 {
+    let at = start + n
+    for g in gaps {
+        if g.kind != .FramesMissing { continue }
+        if g.start > at { break }
+        at += g.end - g.start
+    }
+    at
+}
+
+/// The offset after file frame `n - 1`, before any gap that follows it.
+priv fn end_of(start: u64, gaps: [SessionGap], n: u64) -> u64 { if n == 0 { start } else { offset_of(start, gaps, n - 1) + 1 } }
+
+/// The part of `gaps` inside `[from, to)`.
+priv fn gaps_within(gaps: [SessionGap], from: u64, to: u64, first: bool) -> Vec<SessionGap> {
+    let out: Vec<SessionGap> = []
+    for g in gaps {
+        if g.kind == .Restarted {
+            if first { out.push(g) }
+            continue
+        }
+        let start = std.num.max<u64>(g.start, from)
+        let end = std.num.min<u64>(g.end, to)
+        if start < end { out.push(SessionGap { kind: g.kind, start, end }) }
+    }
+    out
+}
+
+/// Shared by the running log and by recovery, so both describe a file alike.
+priv struct TakeFacts {
+    number: u64
+    opening: SessionOpening
+    reel: str
+    start: u64
+    gaps: Vec<SessionGap>
+    /// Every gap before this offset is in `gaps`.
+    known: u64
+    /// Frames the file has before `known`.
+    counted: u64
+    reason: Option<str>
+}
+
+/// One entry per piece. `state` is for the take as a whole; its earlier
+/// pieces are complete once they have their size.
+priv fn take_files(facts: TakeFacts, pieces: [SessionPiece], state: SessionFileState, zero: u64, num: u64, den: u64, root: str)
+    -> Vec<SessionFile> {
+    let out: Vec<SessionFile> = []
+    let day = timecode_day(num, den)
+    let before: Option<u64> = .Some(0)
+    for i in 0..pieces.len() {
+        let piece = pieces[i]
+        let .Some(begin) = before else { break }
+        // Frames may have been skipped before a part whose first frame was
+        // never observed, so its place in the session is unknown.
+        let start: Option<u64> = if i == 0 { .Some(facts.start) }
+            else if begin < facts.counted { .Some(offset_of(facts.start, facts.gaps, begin)) } else { .None }
+        let end: Option<u64> = .None
+        before = .None
+        if piece.frames is .Some(n) {
+            before = .Some(begin + n)
+            // More frames follow in a file that is still being written.
+            let growing = state == .Recording && i + 1 == pieces.len()
+            if !growing && begin + n <= facts.counted { end = .Some(end_of(facts.start, facts.gaps, begin + n)) }
+        }
+        let known = std.num.min<u64>(facts.known, end ?? facts.known)
+        let behind = if start is .Some(at) { at - facts.start - begin } else { 0u64 }
+        let last = i + 1 == pieces.len()
+        let wav: Option<str> = .None
+        if piece.wav is .Some(path) { wav = .Some(relative_path(root, path)) }
+        out.push(SessionFile {
+            take: facts.number, part: i + 1, role: facts.opening.role.clone(), file: relative_path(root, piece.path), wav,
+            reel: facts.reel.clone(), state: if last { state } else { .Complete },
+            reason: if last { facts.reason.clone() } else { .Some("continued") },
+            start_timecode: timecode_text((zero + facts.start + begin) % day, num, den) ?? "",
+            start, end, behind: if behind == 0 { .None } else { .Some(behind) }, frames: piece.frames,
+            video: facts.opening.video.clone(), audio: facts.opening.audio.clone(),
+            size: piece.size, sha256: piece.sha256.clone(),
+            gaps: gaps_within(facts.gaps, start ?? facts.known, end ?? facts.known, i == 0),
+            gaps_known_to: std.num.max<u64>(known, start ?? known),
+        })
+    }
+    out
+}
+
+/// The account so far, with file names relative to directory `root`.
+pub fn SessionLog.manifest(log: SessionLog, root: str, finished: bool) -> SessionManifest {
+    let files: Vec<SessionFile> = []
+    for i in 0..log.takes.len() {
+        let t = log.takes[i]
+        let pieces = t.pieces.clone()
+        if pieces.is_empty() {
+            // A settled take without a file never stored anything.
+            if t.settled { continue }
+            pieces.push(SessionPiece { path: t.opening.path.clone(), wav: t.opening.wav.clone(), frames: .None })
+        }
+        let known = t.full_at ?? t.next
+        let facts = TakeFacts {
+            number: i + 1, opening: t.opening.clone(), reel: t.reel.clone(), start: t.start, gaps: t.gaps.clone(), known,
+            counted: if t.full_at is .Some(full) { full - t.start - session_missing(t.gaps, t.start, full) } else { t.frames },
+            reason: t.reason.clone(),
+        }
+        let state: SessionFileState = if !t.settled { .Recording } else if t.complete { .Complete } else { .Incomplete }
+        for f in take_files(facts, pieces, state, log.number, log.fps_num, log.fps_den, root) { files.push(f.clone()) }
+    }
+    SessionManifest {
+        schema: SESSION_SCHEMA, session: log.id.clone(), state: if finished { .Complete } else { .Recording },
+        fps_num: log.fps_num, fps_den: log.fps_den, drop_frame: timecode_drops(log.fps_num, log.fps_den),
+        start_timecode: timecode_text(log.number, log.fps_num, log.fps_den) ?? "",
+        start_unix_ms: .Some(log.start_ms), utc_offset_s: .Some(log.zone), files: move files,
+        switches: log.switches.clone(), switches_known_to: log.switches_full ?? log.next,
+    }
+}
+
+/// What recovery found on disk for one take of a manifest.
+@derive(Eq, Show)
+pub struct SessionTakeFound {
+    pub take: u64
+    /// Every file of the take, in order.
+    pub pieces: Vec<SessionPiece>
+    /// The recorder itself had finalized the take.
+    pub complete: bool = false
+}
+
+priv fn or_interrupted(reason: Option<str>) -> Option<str> { .Some(reason.clone() ?? "interrupted") }
+
+/// Completes an interrupted manifest. Frame counts come only from `found`;
+/// a take without an entry keeps unknown ends. Frames stored after the last
+/// update are counted, but their place and gaps stay unknown.
+pub fn repair_session(m: SessionManifest, found: [SessionTakeFound], root: str) -> SessionManifest {
+    let zero = timecode_number(m.start_timecode, m.fps_num, m.fps_den) ?? 0
+    let out = m.clone()
+    out.files = []
+    let i = 0u64
+    while i < m.files.len() {
+        let head = m.files[i]
+        let gaps: Vec<SessionGap> = []
+        let start = head.start ?? 0
+        let known = start
+        let last = i
+        while last < m.files.len() && m.files[last].take == head.take {
+            for g in m.files[last].gaps { gaps.push(g) }
+            known = std.num.max<u64>(known, m.files[last].gaps_known_to)
+            last += 1
+        }
+        let disk: Option<SessionTakeFound> = .None
+        for f in found { if f.take == head.take { disk = .Some(f.clone()) } }
+        let open = m.files[i..last].any { f => f.state == .Recording }
+        if open && disk is .Some(have) {
+            let facts = TakeFacts {
+                number: head.take, reel: head.reel.clone(), start, known,
+                opening: SessionOpening { role: head.role.clone(), path: "", video: head.video.clone(), audio: head.audio.clone() },
+                counted: known - start - session_missing(gaps, start, known), gaps: gaps.clone(),
+                reason: or_interrupted(m.files[last - 1].reason),
+            }
+            // An encoder that was stopped early also finalizes its file, but without every frame.
+            let stored = 0u64
+            for p in have.pieces { stored += p.frames ?? 0 }
+            let state: SessionFileState = if have.complete && stored >= facts.counted { .Complete } else { .Incomplete }
+            for f in take_files(facts, have.pieces, state, zero, m.fps_num, m.fps_den, root) { out.files.push(f.clone()) }
+        } else {
+            for f in m.files[i..last] {
+                let kept = f.clone()
+                if kept.state == .Recording {
+                    kept.state = .Incomplete
+                    kept.reason = or_interrupted(kept.reason)
+                }
+                out.files.push(move kept)
+            }
+        }
+        i = last
+    }
+    if out.state == .Recording { out.state = .Recovered }
+    out
+}
+
+/// A recording whose session manifest is lost.
+@derive(Eq, Show)
+pub struct SessionOrphan {
+    /// The timecode number stored in the first file.
+    pub number: u64
+    pub pieces: Vec<SessionPiece>
+    pub complete: bool = false
+}
+
+/// A manifest from the files alone. Offset 0 is the earliest file, since the
+/// session's own start is lost. Roles, codecs, gaps and switches stay unknown.
+pub fn rebuild_session(id: str, orphans: [SessionOrphan], fps_num: u64, fps_den: u64, root: str) -> Option<SessionManifest> {
+    let day = timecode_day(fps_num, fps_den)
+    if orphans.is_empty() || day == 0 || !valid_session_id(id) || (orphans.any { o => o.pieces.is_empty() }) { return .None }
+    // Across midnight the earliest file is the one after the longest pause.
+    let zero = orphans[0].number % day
+    let widest = day
+    for a in orphans {
+        let reach = 0u64
+        for b in orphans { reach = std.num.max<u64>(reach, (b.number % day + day - a.number % day) % day) }
+        if reach < widest {
+            widest = reach
+            zero = a.number % day
+        }
+    }
+    let files: Vec<SessionFile> = []
+    let used: Vec<str> = []
+    for i in 0..orphans.len() {
+        let o = orphans[i]
+        let reel = reel_name(o.pieces[0].path, used)
+        used.push(reel.clone())
+        let start = (o.number % day + day - zero) % day
+        let facts = TakeFacts {
+            number: i + 1, opening: SessionOpening { role: .Unknown, path: "" }, reel, start, gaps: [], known: start, counted: 0,
+            reason: .Some("interrupted"),
+        }
+        let state: SessionFileState = if o.complete { .Complete } else { .Incomplete }
+        for f in take_files(facts, o.pieces, state, zero, fps_num, fps_den, root) { files.push(f.clone()) }
+    }
+    .Some(SessionManifest {
+        schema: SESSION_SCHEMA, session: id.clone(), state: .Rebuilt, fps_num, fps_den, drop_frame: timecode_drops(fps_num, fps_den),
+        start_timecode: timecode_text(zero, fps_num, fps_den) ?? "", start_unix_ms: .None, utc_offset_s: .None,
+        files: move files, switches: [], switches_known_to: 0,
+    })
+}

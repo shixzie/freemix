@@ -1,0 +1,245 @@
+namespace freemix.wasm
+
+// An instance: the changing half of a module. It is plain data, so a clone is
+// a snapshot, and a run that must not happen can be dropped. `run` never
+// calls out. When the module calls an import it stops and says which one, and
+// `answer` lets it go on, at once or many frames later.
+
+/// What a global import is given.
+@derive(Eq, Show)
+pub struct WasmGlobalValue { pub module: str, pub name: str, pub ty: WasmGlobalType, pub value: u64 }
+
+@derive(Eq, Show)
+pub struct WasmHostFunc { pub module: str, pub name: str, pub ty: WasmFuncType }
+
+/// The only things a module can be linked to. Function `i` of a module is
+/// answered by its import `i`.
+@derive(Eq, Show)
+pub struct WasmImports {
+    pub funcs: Vec<WasmHostFunc> = []
+    pub globals: Vec<WasmGlobalValue> = []
+    /// Names under which a fresh memory or table may be imported, and its size.
+    pub memory: Option<(str, str, WasmLimit)> = .None
+    pub table: Option<(str, str, WasmLimit)> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum WasmOutcome {
+    /// The call returned; `result` reads its values.
+    Done
+    /// The module called import function `func`.
+    Host { func: u32 }
+    /// The fuel is spent. Another `run` goes on exactly here.
+    OutOfFuel
+    /// The instance stays as the trap left it and can be called again.
+    Trapped(WasmTrap)
+}
+
+@derive(Eq, Show)
+pub struct WasmInstance {
+    pub memory: Vec<u8>
+    pub globals: Vec<u64>
+    priv table: Vec<u32>
+    priv slots: Vec<u64>
+    priv frames: Vec<WasmFrame>
+    priv st: WasmRegisters
+    /// The function an outside call started, while it runs.
+    priv running: Option<u32>
+    priv host: Option<(u32, u64)>
+    /// Instructions of fuel used since the instance was made.
+    pub spent: u64
+}
+
+priv fn limit_fits(have: WasmLimit, want: WasmLimit) -> bool {
+    if have.min < want.min { return false }
+    match (have.max, want.max) {
+        (_, .None) => true,
+        (.Some(a), .Some(b)) => a <= b,
+        (.None, .Some(_)) => false,
+    }
+}
+
+/// Links and makes an instance. Its start function has not run: call
+/// `begin_start` next. A segment that does not fit is a trap.
+pub fn wasm_instantiate(p: WasmProgram, given: WasmImports) -> Result<WasmInstance, WasmTrap> fails { WasmError } {
+    let globals: Vec<u64> = []
+    let pages: u64 = if p.memory is .Some(m) { m.min } else { 0u64 }
+    let top: u64 = if p.memory is .Some(m) { std.num.min(m.max ?? 65_536, p.limits.pages) } else { 0u64 }
+    let entries: u64 = if p.table is .Some(t) { t.min } else { 0u64 }
+    for wanted in p.imports {
+        let found = false
+        match wanted.kind {
+            .Func(ty) => for f in given.funcs {
+                if f.name == wanted.name && f.module == wanted.module { found = f.ty == p.types[ty.to_u64()] }
+            },
+            .Global(ty) => for g in given.globals {
+                if !found && g.name == wanted.name && g.module == wanted.module && g.ty == ty {
+                    found = true
+                    globals.push(g.value)
+                }
+            },
+            .Memory(want) => if given.memory is .Some(m) && m.0 == wanted.module && m.1 == wanted.name && limit_fits(m.2, want) {
+                found = true
+                pages = m.2.min
+                top = std.num.min(m.2.max ?? 65_536, p.limits.pages)
+            },
+            .Table(want) => if given.table is .Some(t) && t.0 == wanted.module && t.1 == wanted.name && limit_fits(t.2, want) {
+                found = true
+                entries = t.2.min
+            },
+        }
+        if !found { fail WasmError.Unlinkable { module: wanted.module.clone(), name: wanted.name.clone() } }
+    }
+    capped(pages, p.limits.pages, "memory pages")?
+    capped(entries, p.limits.table, "table elements")?
+    for g in p.globals { globals.push(init_value(g.init, globals)) }
+    let table: Vec<u32> = []
+    table.reserve(entries)
+    for _ in 0..entries { table.push(0) }
+    let memory = std.bytes.Bytes.zeroed(pages * WASM_PAGE_BYTES)
+    for e in p.elements {
+        let at = init_value(e.offset, globals)
+        if at + e.funcs.len() > entries { return .Err(.TableOutOfBounds) }
+        for i in 0..e.funcs.len() { table[at + i] = e.funcs[i] + 1 }
+    }
+    for s in p.data {
+        let at = init_value(s.offset, globals)
+        if at + s.bytes.len() > memory.len() { return .Err(.MemoryOutOfBounds) }
+        if !s.bytes.is_empty() { memory.copy_from_slice(at, s.bytes, 0, s.bytes.len()) }
+    }
+    .Ok(WasmInstance { memory: memory.into_vec(), globals: move globals, table: move table, slots: [], frames: [],
+        st: WasmRegisters { max_pages: top, max_frames: p.limits.frames }, running: .None, host: .None, spent: 0 })
+}
+
+priv fn init_value(init: WasmInit, globals: Vec<u64>) -> u64 {
+    match init { .Value(v) => v, .Global(g) => globals[g.to_u64()] }
+}
+
+/// Starts a call from outside. Nothing runs until `run`. An `i32` or `f32`
+/// argument uses the low half of its value.
+pub fn WasmInstance.begin(mut m: WasmInstance, p: WasmProgram, func: u32, args: [u64]) fails { WasmError } {
+    if m.running.is_some() { fail WasmError.BadCall }
+    let .Some(ty) = p.func_type(func) else { fail WasmError.BadCall }
+    if args.len() != ty.params.len() { fail WasmError.BadCall }
+    let f = p.funcs[func.to_u64()]
+    m.host = .None
+    m.frames.clear()
+    m.st.fp = 0
+    let size = std.num.max(f.frame.to_u64(), std.num.max(ty.params.len(), ty.results.len()))
+    grow_slots(mut m.slots, size)
+    for i in 0..args.len() {
+        m.slots[i] = if ty.params[i] == WASM_I32 || ty.params[i] == WASM_F32 { args[i] & 0xffff_ffff } else { args[i] }
+    }
+    for i in 0..f.locals.to_u64() { m.slots[args.len() + i] = 0 }
+    m.running = .Some(func)
+    if f.entry == WASM_HOST_ENTRY {
+        m.host = .Some((func, 0))
+        m.st.pc = WASM_HOST_ENTRY.to_u64()
+        return
+    }
+    m.frames.push(WasmFrame { pc: WASM_HOST_ENTRY, fp: 0 })
+    m.st.pc = f.entry.to_u64()
+}
+
+/// Starts the module's start function. `false` when it has none.
+pub fn WasmInstance.begin_start(mut m: WasmInstance, p: WasmProgram) -> bool fails { WasmError } {
+    let .Some(f) = p.start else { return false }
+    m.begin(p, f, [])?
+    true
+}
+
+priv fn grow_slots(mut slots: Vec<u64>, size: u64) {
+    if slots.len() >= size { return }
+    slots.reserve(size - slots.len())
+    while slots.len() < size { slots.push(0) }
+}
+
+/// Runs until the call ends, needs its host or has used `fuel`. `p` must be
+/// the program that made the instance.
+pub fn WasmInstance.run(mut m: WasmInstance, p: WasmProgram, fuel: u64) -> WasmOutcome {
+    m.st.fuel = fuel
+    if m.running.is_none() { return .Done }
+    if m.host is .Some(call) { return .Host { func: call.0 } }
+    // The answer to a host function that was called from outside.
+    if m.st.pc == WASM_HOST_ENTRY.to_u64() {
+        m.running = .None
+        return .Done
+    }
+    let out: WasmOutcome = .OutOfFuel
+    // The storage moves over and back; nothing is copied.
+    let memory = std.bytes.Bytes.from_vec(std.mem.take(mut m.memory))
+    while true {
+        let exit = wasm_loop(p.code, p.funcs, m.table, mut m.st, mut m.slots, mut m.globals, mut memory, mut m.frames)
+        match exit {
+            .Grow(size) => {
+                if size > p.limits.slots {
+                    out = .Trapped(.StackExhausted)
+                    break
+                }
+                // The instruction runs again and is not paid for twice.
+                m.st.fuel += 1
+                grow_slots(mut m.slots, std.num.min(std.num.max(size, m.slots.len() * 2), p.limits.slots))
+            },
+            .Fuel => break,
+            .Done => {
+                out = .Done
+                break
+            },
+            .Host { func, base } => {
+                m.host = .Some((func, base))
+                out = .Host { func }
+                break
+            },
+            .Trap(why) => {
+                out = .Trapped(why)
+                break
+            },
+        }
+    }
+    m.memory = memory.into_vec()
+    m.spent += fuel - m.st.fuel
+    if out is .Done | .Trapped(_) { m.running = .None }
+    out
+}
+
+/// Fuel left over from the last `run`.
+pub fn WasmInstance.left(m: WasmInstance) -> u64 { m.st.fuel }
+
+/// Argument `i` of the host call that is waiting for its answer.
+pub fn WasmInstance.argument(m: WasmInstance, i: u64) -> u64 {
+    if m.host is .Some(call) { m.slots[call.1 + i] } else { 0u64 }
+}
+
+/// Gives the waiting host call its results. The next `run` goes on after it.
+pub fn WasmInstance.answer(mut m: WasmInstance, p: WasmProgram, results: [u64]) fails { WasmError } {
+    let .Some(call) = m.host else { fail WasmError.BadCall }
+    let .Some(ty) = p.func_type(call.0) else { fail WasmError.BadCall }
+    if ty.results.len() != results.len() { fail WasmError.BadCall }
+    for i in 0..results.len() {
+        m.slots[call.1 + i] = if ty.results[i] == WASM_I32 || ty.results[i] == WASM_F32 { results[i] & 0xffff_ffff } else { results[i] }
+    }
+    m.host = .None
+}
+
+/// Result `i` of the call that ended.
+pub fn WasmInstance.result(m: WasmInstance, i: u64) -> u64 { if i < m.slots.len() { m.slots[i] } else { 0u64 } }
+
+/// Ends whatever runs. Memory and globals stay as they are.
+pub fn WasmInstance.cancel(mut m: WasmInstance) {
+    m.running = .None
+    m.host = .None
+    m.frames.clear()
+}
+
+/// Bytes `at..at + len` of the memory, or `None` when any of them is outside.
+pub fn WasmInstance.read(m: WasmInstance, at: u64, len: u64) -> Option<Vec<u8>> {
+    if at > m.memory.len() || len > m.memory.len() - at { return .None }
+    .Some(m.memory[at..at + len].to_vec())
+}
+
+/// Writes all of `bytes` or nothing.
+pub fn WasmInstance.write(mut m: WasmInstance, at: u64, bytes: [u8]) -> bool {
+    if at > m.memory.len() || bytes.len() > m.memory.len() - at { return false }
+    for i in 0..bytes.len() { m.memory[at + i] = bytes[i] }
+    true
+}

@@ -1,0 +1,427 @@
+namespace freemixd_main
+
+// Replay from the ISO files of a session, with FFmpeg encoding and decoding
+// real files on a real disk. The daemon's own disk worker runs in a thread.
+
+/// One camera with its own encoder, which may start later than the others.
+priv struct DrCamera {
+    input: u64
+    /// Show frame of its first picture.
+    begins: u64
+    lane: freemix.live_sink.IsoLane
+    group: Option<freemix.live_sink.IsoGroup> = .None
+    take: u64 = 0
+    skew: i64 = 0
+    ticks: u64 = 0
+}
+
+priv struct DrShow {
+    dir: str
+    log: freemix.record.SessionLog
+    desk: SessionDesk = SessionDesk {}
+    cameras: Vec<DrCamera>
+    frame: u64 = 0
+}
+
+priv const DR_FIRST: u64 = 5000
+
+/// Tells every two frames of 30 apart, and the two cameras from each other.
+priv fn dr_level(input: u64, frame: u64) -> u8 {
+    let step = (frame % 30 * 7).to_u8()
+    if input == 3 { 20 + step } else { 230 - step }
+}
+
+priv fn dr_show(dir: str, encoder: freemix.live_sink.SinkEncoder, starts: [u64]) -> Option<DrShow> {
+    let .Some(log) = freemix.record.SessionLog.begin("20261224-100000-7-1", DR_FIRST, 1_798_106_400_000, 0, 30_000, 1001) else { return .None }
+    let show = DrShow { dir: dir.clone(), log: move log, cameras: [] }
+    for i in 0..starts.len() {
+        let input = i + 3
+        let spec = freemix.live_sink.SinkSpec {
+            target: .File { path: "${dir}/cam${input}.mp4", container: .Mp4, wav: .None }, width: 96, height: 64, fps_num: 30_000, fps_den: 1001, encoder
+            video_kbps: 2000, queue_frames: 8, recording: .Some(freemix.live_sink.RecordPlan { fallback: .None, minimum_free: 1 })
+        }
+        let camera = freemix.live_sink.IsoFeed { input, generation: 0 }
+        let sound = freemix.live_sink.IsoSound { feed: camera, left: 0, right: 1 }
+        show.cameras.push(DrCamera { input, begins: starts[i], lane: freemix.live_sink.IsoLane { camera, sound: .Some(sound), spec } })
+    }
+    .Some(move show)
+}
+
+/// Encodes the next frames of the show. False if an encoder did not take one.
+priv fn dr_record(mut s: DrShow, count: u64) -> bool
+    needs { freemix.live_sink.Sinks, freemix.live_sink.Volume, std.sys.Fs, std.sys.Clock } {
+    for _ in 0..count {
+        for c in mut s.cameras {
+            if s.frame < c.begins { continue }
+            let at = DR_FIRST + s.frame
+            if c.group is .None {
+                c.lane.spec.timecode = .Some(s.log.number_at(at))
+                let .Ok(group) = (try freemix.live_sink.IsoGroup.start([c.lane.clone()], freemix.live_sink.IsoLimits {})) else { return false }
+                c.group = .Some(move group)
+                c.take = s.desk.slots.len()
+                open_session_slot(mut s.desk, mut s.log, .Iso { take: 1, lane: c.take }, .Iso { input: c.input, name: "Camera ${c.input}" }, c.lane.spec, "Camera", at)
+            }
+            let .Some(g) = c.group.take() else { return false }
+            let samples = iso_samples(mut c.skew, 1601, 30_000, 1001)
+            let level = dr_level(c.input, s.frame)
+            let rgba: Vec<u8> = []
+            for _ in 0u64..96 * 64 { rgba.push_bytes([level, level, level, 255u8]) }
+            let sound: Vec<f32> = []
+            // Camera 3 is loud and camera 4 is quiet.
+            let loud: f32 = if c.input == 3 { 0.5 } else { 0.1 }
+            for i in 0..samples {
+                let x: f32 = if (i / 50) % 2 == 0 { loud } else { -loud }
+                sound.push(x)
+                sound.push(x)
+            }
+            let begun = (try g.begin(c.ticks, samples)).is_ok()
+            let queued = begun && g.offer(c.lane.camera, rgba, .Some(c.lane.camera), sound, 2) == .Queued
+            g.end_tick()
+            c.ticks += 1
+            for _ in 0..4000 {
+                let _ = try freemix.live_sink.Sinks.pump(1000)
+                g.poll()
+                let rows = g.status()
+                if rows[0].end is .Some(_) { break }
+                if rows[0].sink is .Some(st) && st.queued_frames < 4 { break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            c.group = .Some(move g)
+            s.log.note(c.take, at, false, false)
+            if !queued { return false }
+        }
+        s.frame += 1
+    }
+    true
+}
+
+/// Writes the manifest as the daemon does when replay asks for a recording.
+priv fn dr_publish(mut s: DrShow) needs { std.sys.Fs, std.sys.Stdio } {
+    for slot in s.desk.slots {
+        let (pieces, _) = session_pieces(slot, 0, false)
+        s.log.found(slot.take, pieces, false, false)
+    }
+    store_session(mut s.desk, s.log, false)
+}
+
+priv fn dr_finish(mut s: DrShow) -> bool needs { freemix.live_sink.Sinks, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    for c in mut s.cameras {
+        let .Some(g) = c.group.take() else { return false }
+        g.stop()
+        for _ in 0..10_000 {
+            let _ = try freemix.live_sink.Sinks.pump(1000)
+            g.poll()
+            if g.finished() { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        s.log.close(c.take, "stopped")
+        let (pieces, complete) = session_pieces(s.desk.slots[c.take], s.log.frames(c.take), false)
+        s.log.found(c.take, pieces, true, complete)
+        if !g.finished() || !complete { return false }
+    }
+    store_session(mut s.desk, s.log, true)
+    true
+}
+
+priv fn dr_label(s: DrShow, frame: u64) -> str {
+    freemix.record.timecode_text(s.log.number_at(DR_FIRST + frame), 30_000, 1001) ?? ""
+}
+
+priv fn dr_capture(s: DrShow, from: u64, to: u64, inputs: Vec<u64>) -> freemix.live_replay.ReplayAction {
+    let range = freemix.protocol.RecordedRange { session: s.log.id.clone(), in_timecode: dr_label(s, from), out_timecode: dr_label(s, to) }
+    .CaptureRecorded { event: freemix.live_replay.RecordedEvent { range, inputs: inputs.clone(), name: .None } }
+}
+
+priv fn dr_config(dir: str, iso: str) -> freemix.live_replay.LiveReplayConfig {
+    freemix.live_replay.LiveReplayConfig {
+        store: freemix.replay_io.ReplayStoreConfig {
+            dir: "${dir}/replay", cameras: [replay_camera(9)], max_bytes: 4_000_000, segment_bytes: 1_000_000, recordings: [iso.clone()]
+        }
+        export: freemix.replay_io.ReplayExportSettings { width: 96, height: 64 }
+        export_dir: "${dir}/out", fps_num: 30_000, fps_den: 1001, minimum_free_bytes: 1
+    }
+}
+
+priv fn dr_wait(ticket: u64) -> freemix.live_replay.ReplayAnswer
+    needs { freemix.live_replay.ReplayDesk, freemix.live_sink.Sinks, std.sys.Clock } {
+    for _ in 0..6000 {
+        // The recorder goes on in this thread, as it does on the media tick.
+        let _ = try freemix.live_sink.Sinks.pump(1000)
+        let a = freemix.live_replay.ReplayDesk.answer(ticket)
+        if a != .Pending { return a }
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+    .Pending
+}
+
+priv fn dr_ask(action: freemix.live_replay.ReplayAction) -> freemix.live_replay.ReplayAnswer
+    needs { freemix.live_replay.ReplayDesk, freemix.live_sink.Sinks, std.sys.Clock } {
+    match (try freemix.live_replay.ReplayDesk.submit(action)) { .Ok(ticket) => dr_wait(ticket), .Err(e) => .Failed(e) }
+}
+
+/// The picture of deck A at a show frame of the event, seen from an input. Empty if none came or its size is wrong.
+priv fn dr_seen(event: u64, input: u64, first: u64, frame: u64) -> Option<u8>
+    needs { freemix.live_replay.ReplayDesk, freemix.live_sink.Sinks, std.sys.Clock } {
+    let id = freemix.replay.EventId { value: event }
+    if dr_ask(.CueAngle { deck: .A, event: id, angle: .Some(replay_camera(input)) }) != .Done(.Done) { return .None }
+    if frame > first && dr_ask(.Jog { deck: .A, frames: (frame - first).to_i64() }) != .Done(.Done) { return .None }
+    for _ in 0..4000 {
+        if freemix.live_replay.ReplayDesk.take(.A) is .Some(o) && o.picture is .Some(p) {
+            if p.frame.observation.source_frame == frame {
+                if p.frame.camera.input() != input || p.rgba.len() != 96 * 64 * 4 { return .None }
+                return .Some(p.rgba[96 * 32 * 4 + 1])
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+    .None
+}
+
+/// Within half the step between two frames, so no other frame passes.
+priv fn dr_is(got: Option<u8>, input: u64, frame: u64) -> bool {
+    let .Some(a) = got else { return false }
+    let b = dr_level(input, frame)
+    (if a > b { a - b } else { b - a }) <= 3
+}
+
+test "direct replay: files that are still recorded play the same timecode from cameras that started on different frames" {
+    provide { NativeTestHost, std.tasks.PoolTasks, std.sys.Stdio.Capture } { provide { freemix.process.Processes.Posix } {
+        let tmp = std.test.TempDir.with_prefix("freemix-direct-replay")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        for name in ["iso", "out", "replay"] { std.sys.Fs.make_dir_all("${dir}/${name}")? }
+        let c = dr_config(dir, "${dir}/iso")
+        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_replay.ReplayDesk.Live(c.clone()) } {
+            if (try freemix.live_sink.Sinks.probe()).is_err() {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                return
+            }
+            let .Some(s) = dr_show("${dir}/iso", .X264, [0, 17]) else { assert false; return }
+            let end = scope {
+                let worker = fork { provide { std.sys.Env.Snapshot } { disk_worker()? } }
+                defer freemix.live_replay.ReplayDesk.shutdown()
+                assert replay_ready() && dr_record(mut s, 40)
+                dr_publish(mut s)
+                // Asked for before the files hold any of it: it waits for the recorder.
+                let ticket = freemix.live_replay.ReplayDesk.submit(dr_capture(s, 20, 50, [])) catch { _ => 0 }
+                std.sys.Clock.sleep(std.time.millis(300))
+                assert freemix.live_replay.ReplayDesk.answer(ticket) == .Pending
+                assert dr_record(mut s, 100)
+                dr_publish(mut s)
+                assert dr_wait(ticket) == .Done(.Event(freemix.replay.EventId { value: 1 }))
+                // The recorders were not stopped or restarted for it.
+                for cam in s.cameras { assert cam.group is .Some(g) && g.status()[0].end is .None }
+
+                let l = freemix.live_replay.ReplayDesk.library()
+                assert l.events[0].angles.map { a => a.input() } == [3u64, 4] && l.events[0].angles.all { a => a.is_recorded() }
+                assert l.recordings.len() == 2 && l.recordings[0].start == 0 && l.recordings[1].start == 17
+                for r in l.recordings { assert r.session == s.log.id && r.codec == "avc1" && r.end >= 50 }
+                for frame in [20u64, 21, 37, 49] {
+                    for input in [3u64, 4] { assert dr_is(dr_seen(1, input, 20, frame), input, frame) }
+                }
+
+                // Backwards by one frame, then in real time to the end with sound.
+                assert dr_ask(.CueAngle { deck: .A, event: freemix.replay.EventId { value: 1 }, angle: .Some(replay_camera(3)) }) == .Done(.Done)
+                assert dr_ask(.Play { deck: .A, permille: 1000 }) == .Done(.Done)
+                let (shown, last, heard) = (0u64, 0u64, 0u64)
+                let level = 0.0f64
+                for _ in 0..3000 {
+                    if freemix.live_replay.ReplayDesk.take(.A) is .Some(o) {
+                        // The camera's tone is a square wave of 0.5; its average is steadier than its peak.
+                        if o.moving {
+                            for x in o.audio {
+                                level += (if x < 0.0 { -x } else { x }).to_f64()
+                                heard += 1
+                            }
+                        }
+                        if o.picture is .Some(p) {
+                            let at = p.frame.observation.source_frame
+                            assert at >= last && dr_is(.Some(p.rgba[96 * 32 * 4 + 1]), 3, at)
+                            last = at
+                            shown += 1
+                        }
+                    }
+                    if last == 49 { break }
+                    std.sys.Clock.sleep(std.time.millis(2))
+                }
+                assert last == 49 && shown >= 20 && heard > 48_000 && level / heard.to_f64() > 0.42 && level / heard.to_f64() < 0.58
+
+                // An event before the later camera began has only the other one; asking for both is refused.
+                assert dr_ask(dr_capture(s, 5, 15, [])) == .Done(.Event(freemix.replay.EventId { value: 2 }))
+                assert freemix.live_replay.ReplayDesk.library().events[1].angles.map { a => a.input() } == [3u64]
+                assert dr_ask(dr_capture(s, 5, 15, [3, 4])) is .Failed(.Refused { .. })
+                assert dr_ask(dr_capture(s, 20, 30, [8])) is .Failed(.Refused { .. })
+                assert dr_finish(mut s)
+                freemix.live_replay.ReplayDesk.shutdown()
+                std.tasks.Task.join(move worker)
+            }
+            assert end.is_ok()
+        }
+        // Reading changed nothing: every frame is there and both files are still their manifest's.
+        let .Some(m) = ses_only("${dir}/iso") else { assert false; return }
+        assert m.state == .Complete && m.files.len() == 2 && m.files[0].frames == .Some(140) && m.files[1].frames == .Some(123)
+        for f in m.files { assert ses_agrees("${dir}/iso", f)? }
+        // The next launch finds both events again.
+        let back = freemix.replay_io.mount_replay(c.store)?
+        assert back.store.state.events.events.len() == 2 && back.store.state.recordings.len() == 2 && back.store.state.last_event == 2
+    } }
+}
+
+/// Records a finished session with `encoder` and exports two clips of it.
+priv fn dr_round_trip(dir: str, encoder: freemix.live_sink.SinkEncoder, entry: str, codec: str) -> bool
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks,
+        freemix.live_sink.VolumeSys, freemix.live_sink.Volume, freemix.live_sink.Sinks, std.test.Asserts }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed, freemix.live_replay.LiveReplayError, freemix.replay.ReelError } {
+    for name in ["iso", "out", "replay"] { std.sys.Fs.make_dir_all("${dir}/${name}")? }
+    let iso = "${dir}/iso"
+    let .Some(s) = dr_show(iso, encoder, [0, 11]) else { return false }
+    assert dr_record(mut s, 90) && dr_finish(mut s)
+    let .Some(m) = ses_only(iso) else { return false }
+    for f in m.files {
+        assert f.video is .Some(v) && v.codec == codec
+        assert ses_agrees(iso, f)?
+        let path = freemix.record.absolute_path(iso, f.file) ?? ""
+        assert ses_probe(path, "stream=codec_name,codec_tag_string", true)? == "${codec}\n${entry}"
+    }
+    let c = dr_config(dir, iso)
+    let out = "${dir}/out/best.mp4"
+    let reel = freemix.replay.ReelTimeline.new(freemix.replay.ReelFrameRate.new(30_000, 1001)?)
+    for k in 0..2 {
+        freemix.replay.ReelTimeline.push(mut reel, freemix.replay.ReelClipSpec {
+            id: freemix.replay.unnamed_clip(k), event_id: freemix.replay.EventId { value: 1 }, angle: replay_camera(3 + k)
+            trim_in_nanos: 0, trim_out_nanos: 0, speed: freemix.replay.REEL_SPEED_REAL_TIME, reverse: false
+            transition_in: .Cut, program_audio: true
+        })?
+    }
+    provide { freemix.live_replay.ReplayDesk.Live(c.clone()) } {
+        let end = scope {
+            let worker = fork { provide { std.sys.Env.Snapshot } { disk_worker()? } }
+            defer freemix.live_replay.ReplayDesk.shutdown()
+            assert replay_ready() && dr_ask(dr_capture(s, 30, 60, [])) == .Done(.Event(freemix.replay.EventId { value: 1 }))
+            assert freemix.live_replay.ReplayDesk.library().recordings.all { r => r.codec == entry }
+            for frame in [30u64, 45, 59] { for input in [3u64, 4] { assert dr_is(dr_seen(1, input, 30, frame), input, frame) } }
+
+            let id = freemix.replay.ReelId { value: 1 }
+            assert dr_ask(.SetReel { id, name: "best", timeline: reel }) == .Done(.Reel(id))
+            assert dr_ask(.Export { reel: id, path: out.clone() }) is .Done(.Export(_))
+            let state: Option<freemix.replay.RecordExportState> = .None
+            for _ in 0..8000 {
+                let l = freemix.live_replay.ReplayDesk.library()
+                if l.exports.len() == 1 && l.exports[0].state.is_terminal() {
+                    state = .Some(l.exports[0].state.clone())
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            assert state == .Some(.Completed)
+            freemix.live_replay.ReplayDesk.shutdown()
+            std.tasks.Task.join(move worker)
+        }
+        assert end.is_ok()
+    }
+    assert ses_probe(out, "stream=nb_read_frames", true)? == "60"
+    // The first frame of each clip, decoded by FFmpeg itself.
+    let raw = av_tool("ffmpeg", ["-v", "error", "-i", out.clone(), "-an", "-vf", "scale=1:1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"].to_vec(), 4096)?.stdout
+    assert raw.len() == 180
+    for frame in [0u64, 15, 29] {
+        assert dr_is(.Some(raw[frame * 3]), 3, 30 + frame) && dr_is(.Some(raw[(30 + frame) * 3]), 4, 30 + frame)
+    }
+    let record = std.json.decode<freemix.replay_io.ExportRecord>(std.sys.Fs.read_text("${out}.clips.json")?)?
+    assert record.file == "best.mp4" && record.clips.len() == 2
+    for k in 0..2 {
+        let clip = record.clips[k]
+        assert clip.clip == k + 1 && clip.event == 1 && clip.input == 3 + k && clip.start_frame == 30 * k && clip.end_frame == 30 * k + 30
+        assert clip.sources.len() == 1
+        let source = clip.sources[0]
+        let begins = if k == 0 { 0u64 } else { 11 }
+        assert source.file == "cam${3 + k}.mp4" && source.codec == entry && source.first_frame == 30 - begins && source.end_frame == 60 - begins
+        assert source.in_timecode == dr_label(s, 30) && source.out_timecode == dr_label(s, 60)
+    }
+    true
+}
+
+test "direct replay: an H.264 session plays and exports with its clip IDs, files and timecodes on record" {
+    provide { NativeTestHost, std.tasks.PoolTasks, std.sys.Stdio.Capture } { provide { freemix.process.Processes.Posix } {
+        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            if (try freemix.live_sink.Sinks.probe()).is_err() {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                return
+            }
+            let tmp = std.test.TempDir.with_prefix("freemix-direct-h264")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            assert dr_round_trip(std.sys.Fs.resolve(std.test.TempDir.path(tmp))?, .X264, "avc1", "h264")?
+        }
+    } }
+}
+
+test "direct replay: an HEVC session is tagged hvc1, plays and exports, or is refused where FFmpeg has no encoder" {
+    provide { NativeTestHost, std.tasks.PoolTasks, std.sys.Stdio.Capture } { provide { freemix.process.Processes.Posix } {
+        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            let .Ok(caps) = (try freemix.live_sink.Sinks.probe()) else {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                return
+            }
+            let tmp = std.test.TempDir.with_prefix("freemix-direct-hevc")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+            if !caps.has_encoder(.X265) {
+                let .Some(s) = dr_show(dir, .X265, [0]) else { assert false; return }
+                assert (try caps.require_spec(s.cameras[0].lane.spec)) is .Err(.Missing { .. })
+                assert std.sys.Env.var("FM_REQUIRE_HEVC") != .Some("1")
+                return
+            }
+            assert dr_round_trip(dir, .X265, "hvc1", "hevc")?
+        }
+    } }
+}
+
+test "direct replay: the ISO codec option picks HEVC for every camera and is never replaced by H.264" {
+    let p = iso_project()?
+    let c = iso_config(p)
+    let launch = iso_two(p)
+    assert plan_iso(p, c, launch, [], IsoReserved {})?.all { x => x.spec.encoder == .X264 }
+    iso_option(mut launch, "--record-iso-codec", "hevc")?
+    assert plan_iso(p, c, launch, [], IsoReserved {})?.all { x => x.spec.encoder == .X265 }
+    c.video_toolbox = true
+    assert plan_iso(p, c, launch, [], IsoReserved {})?.all { x => x.spec.encoder == .HevcVideoToolbox }
+    assert (try iso_option(mut launch, "--record-iso-codec", "h264")).is_err()
+    assert !iso_flag("--record-iso-codec", "av1") && iso_flag("--record-iso-codec", "h264")
+    assert (try check_iso_options(IsoLaunch { codec: .Some(.Hevc) }, true)).is_err()
+    let options = opt_serve(iso_args(["--native-media", "--allow-capture", "2", "--record-iso", "2=/iso/wide.mp4", "--record-iso-codec=hevc"]))?
+    assert options.iso.codec == .Some(.Hevc)
+}
+
+/// An FFmpeg that has every encoder but the HEVC ones.
+priv layer DrNoHevc: freemix.live_sink.Sinks needs { freemix.live_sink.Sinks } {
+    fn probe() -> freemix.live_sink.SinkCaps fails { freemix.live_sink.SinkError } {
+        freemix.live_sink.SinkCaps {
+            version: "7.1", x264: true, videotoolbox: true, aac: true, files: true, segments: true, hls: true, rtmp: true, rtmps: true
+            srt: true, private_options: true
+        }
+    }
+    ..
+}
+
+test "direct replay: a launch that asks for HEVC without an encoder is refused by name before anything is created" {
+    provide { NativeTestHost } {
+        let tmp = std.test.TempDir.with_prefix("freemix-no-hevc")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        std.sys.Fs.make_dir_all("${dir}/show.freemix")?
+        std.sys.Fs.make_dir_all("${dir}/iso")?
+        let p = iso_project()?
+        let c = iso_config(p)
+        c.project = "${dir}/show.freemix"
+        let launch = IsoLaunch { grants: [IsoGrant { input: p.inputs[0].id.value, path: "${dir}/iso/wide.mp4" }] }
+        provide { IsoCalls(false, 1) } { provide { DrNoHevc } {
+            assert (try prepare_iso([], p, c, launch, "/")).is_ok()
+            launch.codec = .Some(.Hevc)
+            for (mac, name) in [(false, "libx265"), (true, "hevc_videotoolbox")] {
+                c.video_toolbox = mac
+                let refused = try prepare_iso([], p, c, launch, "/")
+                assert refused is .Err(e) && e.message.contains(name) && e.message.contains("encoder_unsupported") && !e.message.contains(dir)
+            }
+        } }
+        assert std.sys.Fs.list("${dir}/iso")?.is_empty()
+    }
+}

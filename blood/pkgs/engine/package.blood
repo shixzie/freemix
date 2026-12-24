@@ -2,6 +2,7 @@ Package {
     name: "freemix.engine"
     deps: [
         Dep { name: "freemix.types" }
+        Dep { name: "freemix.clock" }
         Dep { name: "freemix.command" }
         Dep { name: "freemix.switcher" }
         Dep { name: "freemix.model" }

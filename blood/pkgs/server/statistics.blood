@@ -1,0 +1,35 @@
+namespace freemix.server
+
+/// Statistics, alert rules and the support bundle, for native sessions only.
+/// Everybody signed in there may read; the rest takes an operator.
+priv fn dispatch_statistics(mut core: ServerCore, index: u64, session: u64,
+    request: freemix.protocol.StatisticsRequest, now_ms: u64) -> SubmitReport needs { ProductionHost } {
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session, outcome, false)
+    }
+    let .Some(caller) = desk_caller(core, index) else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    if caller.web || (request.action.needs_operator() && !(caller.role is .Admin | .Operator)) {
+        return media_refusal(mut core, index, session, id, "permission_denied", "statistics control denied", now_ms)
+    }
+    let .Some(answer) = ProductionHost.statistics(caller, request, now_ms) else {
+        return refuse_unsupported(mut core, index, session, .Some(id.clone()), now_ms)
+    }
+    match answer {
+        .Ok(message) => {
+            if message.request_id != id || core.sessions[index].server != .Some(message.server.clone()) ||
+                enqueue_server_message_at(mut core, index, .Statistics(message), now_ms) is .InvalidMessage {
+                return media_refusal(mut core, index, session, id, "internal", "invalid statistics answer", now_ms)
+            }
+        },
+        .Err(result) => {
+            if !result_answers(result, id) {
+                return media_refusal(mut core, index, session, id, "internal", "invalid statistics refusal", now_ms)
+            }
+            let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+        },
+    }
+    dispatch_report(core, session, .Handled, true)
+}

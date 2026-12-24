@@ -112,7 +112,7 @@ priv fn title_lease(mut live: MediaState, ticket: InputTicket) -> u64 {
 
 priv fn title_assets_held(lease: TitleLease, title: freemix.engine.ShowTitle, design: freemix.model.SavedTitleDesign) -> bool {
     for value in title.runtime.scene.fields.values {
-        if value is .Image(uri) && !uri.is_empty() && !lease.pictures.contains(uri) { return false }
+        if value is .Image(uri) && !uri.is_empty() && !freemix.persistence.is_live_asset(uri) && !lease.pictures.contains(uri) { return false }
     }
     for wanted in design.fonts {
         let font = design_font(wanted)

@@ -131,7 +131,7 @@ priv fn dsp_board_collect(mut p: DspBoardPane, mut m: DspMount) needs { OutputKi
 priv fn paint_dsp_names(mut p: DspBoardPane) needs { OutputKit } {
     if p.named == .Some(p.lang) { return }
     p.named = .Some(p.lang)
-    let input = freemix.ui.guide_text("Input whose processing is shown", "Entrada cuyo procesado se muestra").pick(p.lang)
+    let input = freemix.ui.guide_text("Input or bus whose processing is shown", "Entrada o bus cuyo procesado se muestra").pick(p.lang)
     OutputKit.speak(p.inputs.view, words(input))
     OutputKit.tip(p.inputs.view, words(input))
     let shape = freemix.ui.guide_text("Shape of the EQ band", "Forma de la banda EQ").pick(p.lang)
@@ -236,7 +236,10 @@ priv fn paint_dsp_inputs(mut p: DspBoardPane, s: DspBoardState, data: DspBoardDa
     let rows: Vec<(u64, str)> = []
     // The number keeps titles apart: a menu drops one of two that are equal.
     for row in data.stage.inputs { rows.push((row.0, "${row.0}   ${row.1}")) }
-    let some = !rows.is_empty() && dsp_board_audio(s.role)
+    for number in 0..=freemix.protocol.DSP_DESK_AUX_BUSES {
+        if freemix.protocol.dsp_desk_bus(number) is .Some(bus) { rows.push((dsp_board_key(input_wire(0), .Some(bus)), dsp_board_bus_name(bus).pick(p.lang))) }
+    }
+    let some = dsp_board_audio(s.role)
     fill_picker(mut p.inputs, rows)
     pick_value(p.inputs, s.input)
     p.inputs_shown = selected(p.inputs) ?? 0

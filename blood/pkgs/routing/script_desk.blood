@@ -4,13 +4,17 @@ namespace freemix.routing
 // the checks against the answer the operator saw, and the text. Usage errors
 // repeat no argument, and only `script show` prints script text or a ticket.
 
-pub const SCRIPT_BOARD_USAGE: str = "scripts | script show ID | script create ID NAME file:PATH|text:SOURCE | script edit ID [name:NAME] [file:PATH|text:SOURCE] | script remove|run ID | script stop ID|all | script resume|discard ID ticket:TICKET"
+pub const SCRIPT_BOARD_USAGE: str = "scripts | script show ID | script log [ID] [after:LINE] | script create ID NAME file:PATH|text:SOURCE|wasm:PATH | script edit ID [name:NAME] [file:PATH|text:SOURCE|wasm:PATH] | script remove|run ID | script stop ID|all | script resume|discard ID ticket:TICKET"
 
 @derive(Eq, Show)
 pub enum ScriptBoardSource {
     /// The caller reads it, at most `MAX_SCRIPT_SOURCE_BYTES`.
     File(str)
     Inline(str)
+    /// The path of a WebAssembly module of at most `MAX_SCRIPT_MODULE_BYTES`.
+    /// Its reader puts the module itself here in base64, sends it, and then
+    /// saves the source that it is answered with.
+    Module(str)
 }
 
 @derive(Eq, Show)
@@ -18,6 +22,8 @@ pub enum ScriptBoardAction {
     Help
     List
     Show { script: u64 }
+    /// What runs did, from the line after `after` on.
+    Log { script: Option<u64>, after: u64 }
     Create { script: u64, name: str, source: ScriptBoardSource }
     Edit { script: u64, name: Option<str>, source: Option<ScriptBoardSource> }
     Remove { script: u64 }
@@ -57,7 +63,24 @@ pub fn ScriptBoardAction.file(action: ScriptBoardAction) -> Option<str> {
 }
 
 pub fn script_board_help() -> str {
-    "  ${SCRIPT_BOARD_USAGE}\n    After a restart, runs are held at their wait. `script show ID` gives the ticket; check the text and variables, then resume or discard.\n"
+    "  ${SCRIPT_BOARD_USAGE}\n    After a restart, runs are held at their wait. `script show ID` gives the ticket; check the text and variables, then resume or discard.\n    The first line of a script may declare what it does, such as: needs switch, audio\n"
+}
+
+/// The module file to send before `script_board_order`.
+pub fn ScriptBoardAction.module(action: ScriptBoardAction) -> Option<str> {
+    match action {
+        .Create { source: .Module(path), .. } | .Edit { source: .Some(.Module(path)), .. } => .Some(path.clone()),
+        _ => .None,
+    }
+}
+
+/// The same change with `text` as its source.
+pub fn ScriptBoardAction.with_source(action: ScriptBoardAction, text: str) -> ScriptBoardAction {
+    match action {
+        .Create { script, name, .. } => .Create { script, name: name.clone(), source: .Inline(text.clone()) },
+        .Edit { script, name, .. } => .Edit { script, name: name.clone(), source: .Some(.Inline(text.clone())) },
+        _ => action.clone(),
+    }
 }
 
 /// Whether `parse_script_board` takes this line.
@@ -65,6 +88,7 @@ pub fn is_script_board(words: [str]) -> bool { !words.is_empty() && (words[0] ==
 
 priv fn script_board_source(word: str) -> Option<ScriptBoardSource> {
     if word.starts_with("file:") && word.len() > 5 { return .Some(.File(word[5..].clone())) }
+    if word.starts_with("wasm:") && word.len() > 5 { return .Some(.Module(word[5..].clone())) }
     if word.starts_with("text:") { return .Some(.Inline(word[5..].clone())) }
     .None
 }
@@ -89,6 +113,18 @@ priv fn script_board_edit(script: u64, words: [str]) -> ScriptBoardAction fails 
     .Edit { script, name, source }
 }
 
+priv fn script_board_log(words: [str]) -> ScriptBoardAction fails { Usage } {
+    let script: Option<u64> = .None
+    let after: Option<u64> = .None
+    for word in words {
+        if word.starts_with("after:") && after.is_none() {
+            after = .Some(std.num.parse_u64(word[6..].clone()) catch { _ => fail problem(SCRIPT_BOARD_USAGE) })
+        } else if script.is_none() && after.is_none() { script = .Some(positive(word, "script ID")?) }
+        else { fail problem(SCRIPT_BOARD_USAGE) }
+    }
+    .Log { script, after: after ?? 0 }
+}
+
 pub fn parse_script_board(words: [str]) -> ScriptBoardAction fails { Usage } {
     let count = words.len()
     if !is_script_board(words) || count > 5 { fail problem(SCRIPT_BOARD_USAGE) }
@@ -97,6 +133,7 @@ pub fn parse_script_board(words: [str]) -> ScriptBoardAction fails { Usage } {
         if count == 1 { return .List }
         fail problem(SCRIPT_BOARD_USAGE)
     }
+    if count >= 2 && words[1] == "log" { return script_board_log(words[2..count])? }
     if count < 3 { fail problem(SCRIPT_BOARD_USAGE) }
     if count == 3 && words[1] == "stop" && words[2] == "all" { return .StopAll }
     let script = positive(words[2], "script ID")?
@@ -154,6 +191,7 @@ priv fn script_board_loaded(source: ScriptBoardSource, file: Option<str>) -> Res
     let text = match source {
         .Inline(text) => text.clone(),
         .File(_) => if file is .Some(read) { read.clone() } else { return .Err("the script file was not read") },
+        .Module(_) => return .Err("the module was not sent"),
     }
     if !freemix.protocol.script_source_is_valid(text) {
         return .Err("a script has at most ${freemix.protocol.MAX_SCRIPT_SOURCE_BYTES} bytes and no control characters")
@@ -175,7 +213,7 @@ priv fn script_board_idle(row: freemix.protocol.ScriptDeskRow) -> Result<(), str
 pub fn script_board_order(action: ScriptBoardAction, seen: Option<freemix.protocol.ScriptDeskMessage>, file: Option<str> = .None)
     -> Result<ScriptBoardOrder, str> {
     match action {
-        .Help | .List | .Show { .. } => return .Err("this only reads"),
+        .Help | .List | .Show { .. } | .Log { .. } => return .Err("this only reads"),
         .StopAll => return .Ok(.Command(.StopScript { runs: [] })),
         .Recover(op) => return .Ok(.Recover(op.clone())),
         _ => {},
@@ -184,7 +222,7 @@ pub fn script_board_order(action: ScriptBoardAction, seen: Option<freemix.protoc
     let known: Option<freemix.protocol.ScriptDeskDetail> = match msg.reply {
         .Detail { detail } => if action.reads() == .Some(detail.row.script) { .Some(detail.clone()) } else { return .Err("read the script first") },
         .Unknown { script } => if action.reads() == .Some(script) { .None } else { return .Err("read the script first") },
-        .List { .. } => return .Err("read the script first"),
+        .List { .. } | .Module { .. } | .Log { .. } => return .Err("read the script first"),
     }
     if action is .Create { script, name, source } {
         if known is .Some(d) && !d.row.missing { return .Err("this script ID is taken; use script edit") }
@@ -266,6 +304,9 @@ priv fn script_board_row_text(row: freemix.protocol.ScriptDeskRow, frame: u64) -
     else if row.needs_edit { out.push(" needs=edit") }
     else if row.needs_audio { out.push(" needs=audio") }
     if !row.verbs.is_empty() { out.push(" verbs=${std.text.join(row.verbs, ",")}") }
+    // Neither a script that cannot run nor an older daemon says what it may do.
+    if row.declared { out.push(" may=${if row.capabilities.is_empty() { "none" } else { std.text.join(row.capabilities, ",") }}") }
+    else if !row.capabilities.is_empty() { out.push(" may=${std.text.join(row.capabilities, ",")} undeclared") }
     out.push("\n")
     out
 }
@@ -308,5 +349,17 @@ pub fn script_board_text(msg: freemix.protocol.ScriptDeskMessage) -> str {
         },
         .Detail { detail } => script_board_detail_text(detail, msg.frame),
         .Unknown { script } => "There is no script ${script}\n",
+        .Module { module } => "module ${module.sha256} ${module.received} bytes\n",
+        .Log { log } => {
+            if log.lines.is_empty() { return "No log lines\n" }
+            let out = ""
+            for row in log.lines {
+                out.push("${row.line} frame=${row.frame} script=${row.script} run=${row.run} ${row.kind}")
+                if !row.text.is_empty() { out.push(": ${script_board_plain(row.text, false)}") }
+                out.push("\n")
+            }
+            if log.more { out.push("More: script log after:${log.lines[log.lines.len() - 1].line}\n") }
+            out
+        },
     }
 }

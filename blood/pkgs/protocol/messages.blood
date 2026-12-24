@@ -920,6 +920,8 @@ pub enum PlaylistOperation {
     Next
     Previous
     Jump { entry: u64 }
+    /// Replaces every start at a wall time. An edit, also while it plays.
+    Times { starts: Vec<WireTimedStart> }
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -995,6 +997,9 @@ pub enum ScriptFailureKind {
     Refused,
     WaitBudget,
     WaitFramesBudget,
+    /// The run reached a call outside its declared capabilities or the
+    /// rights of whoever started it.
+    Denied,
 }
 
 pub fn ScriptFailureKind.token(kind: ScriptFailureKind) -> str {
@@ -1008,6 +1013,7 @@ pub fn ScriptFailureKind.token(kind: ScriptFailureKind) -> str {
         .Refused => "refused",
         .WaitBudget => "waits",
         .WaitFramesBudget => "wait_frames",
+        .Denied => "denied",
     }
 }
 
@@ -1022,6 +1028,7 @@ pub fn ScriptFailureKind.from_token(token: str) -> Option<ScriptFailureKind> {
         "refused" => .Some(.Refused),
         "waits" => .Some(.WaitBudget),
         "wait_frames" => .Some(.WaitFramesBudget),
+        "denied" => .Some(.Denied),
         _ => .None,
     }
 }
@@ -1070,6 +1077,7 @@ pub enum CommandPayload {
     Grade { operation: GradeDeskCommand }
     Dsp { operation: DspDeskCommand }
     TriggerEdit { operation: TriggerEditCommand }
+    DrawDesk { operation: DrawDeskCommand }
     CueEdit { operation: CueEditCommand }
     ListEdit { operation: ListEditCommand }
     TitleDesign { operation: TitleDesignCommand }
@@ -1096,6 +1104,8 @@ pub enum CommandPayload {
     RecordStop { recorder: WireRecorderSlot }
     StreamStart { target: WireStreamTargetId }
     StreamStop { target: WireStreamTargetId }
+    /// Starts, stops or retries several outputs. The result says what became of each.
+    OutputGroup { operation: OutputGroupCommand }
     PageNavigate { input: WireInputId, navigation: PagedNavigation }
     /// One `valid_disc_operation` for an input that plays a granted DVD folder.
     Disc { input: WireInputId, operation: str }
@@ -1134,6 +1144,7 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .Grade { operation } => operation.token(),
         .Dsp { operation } => operation.token(),
         .TriggerEdit { operation } => operation.token(),
+        .DrawDesk { operation } => operation.token(),
         .CueEdit { operation } => operation.token(),
         .ListEdit { operation } => operation.token(),
         .TitleDesign { operation } => operation.token(),
@@ -1155,9 +1166,11 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .RecordStop { .. } => "record_stop",
         .StreamStart { .. } => "stream_start",
         .StreamStop { .. } => "stream_stop",
+        .OutputGroup { operation } => operation.token(),
         .PageNavigate { .. } => "page_navigate",
         .Disc { .. } => "disc",
         .Playlist { operation: .Set { .. } } => "playlist_set",
+        .Playlist { operation: .Times { .. } } => "playlist_times",
         .Playlist { .. } => "playlist",
         .Replay { .. } => "replay",
         .Reel { .. } => "reel",
@@ -1183,7 +1196,7 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
 /// Whether the command is refused unless it names an expected revision.
 pub fn CommandPayload.needs_revision(payload: CommandPayload) -> bool {
     payload is .Animation { .. } | .VirtualSet { .. } | .Plugins { .. } | .SceneLifecycle { .. } | .Grade { .. } | .Dsp { .. } |
-        .TriggerEdit { .. } | .CueEdit { .. } | .ListEdit { .. } | .TitleDesign { .. } | .OverlayDesk { .. } ||
+        .TriggerEdit { .. } | .CueEdit { .. } | .ListEdit { .. } | .TitleDesign { .. } | .OverlayDesk { .. } | .DrawDesk { .. } ||
         (payload is .Inputs { operation } && operation.adds_scene())
 }
 
@@ -1230,6 +1243,7 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
         .Grade { operation } => operation.validate()?,
         .Dsp { operation } => operation.validate()?,
         .TriggerEdit { operation } => operation.validate()?,
+        .DrawDesk { operation } => operation.validate()?,
         .CueEdit { operation } => operation.validate()?,
         .ListEdit { operation } => operation.validate()?,
         .TitleDesign { operation } => operation.validate()?,
@@ -1255,6 +1269,7 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
             }
         },
         .Shortcut { operation } => operation.validate()?,
+        .OutputGroup { operation } => operation.validate()?,
         .Bank { operation } => operation.validate()?,
         .Playlist { operation } => operation.validate()?,
         .Disc { input, operation } => {
@@ -1376,7 +1391,13 @@ pub fn RefusalCode.from_token(token: str) -> Option<RefusalCode> {
 /// Outcome of one submitted command.
 @derive(Eq, Show, std.Json)
 pub enum CommandResult {
-    Accepted { id: str, revision: u64, scheduled_frame: Option<u64> }
+    Accepted {
+        id: str,
+        revision: u64,
+        scheduled_frame: Option<u64>,
+        /// One row for each output of an `OutputGroup`, in the order asked.
+        @std.Json(omit_empty: true) outputs: Vec<OutputGroupResult> = []
+    }
     Rejected {
         id: str,
         code: str,
@@ -1407,6 +1428,7 @@ pub enum EventPayload {
     GradeChanged { change: GradeDeskChange, history: EditHistoryStatus }
     DspChanged { change: DspDeskChange, history: EditHistoryStatus }
     TriggerEditChanged { change: TriggerEditChange, history: EditHistoryStatus }
+    DrawDeskChanged { change: DrawDeskChange, history: EditHistoryStatus }
     /// A missing status invalidates the cue index; re-read at this revision.
     CueChanged { status: Option<CueDeskStatus>, frame: u64 }
     ShortcutChanged { change: ShortcutChange, total: u16, history: EditHistoryStatus }
@@ -1458,6 +1480,7 @@ pub fn EventPayload.kind(payload: EventPayload) -> str {
         .GradeChanged { .. } => "grade_changed",
         .DspChanged { .. } => "dsp_changed",
         .TriggerEditChanged { .. } => "trigger_edit_changed",
+        .DrawDeskChanged { .. } => "draw_desk_changed",
         .CueChanged { .. } => "cue_changed",
         .ShortcutChanged { .. } => "shortcut_changed",
         .InputRenamed { .. } => "input_renamed",
@@ -1526,7 +1549,7 @@ priv fn is_editor_event(kind: str) -> bool {
     match kind {
         "scene_layout_changed" | "title_changed" | "mixer_changed" | "mic_automix_changed" | "plugin_desk_changed" |
         "animation_changed" | "virtual_set_changed" | "cue_changed" | "scene_lifecycle_changed" | "grade_changed" |
-        "dsp_changed" | "trigger_edit_changed" => true,
+        "dsp_changed" | "trigger_edit_changed" | "draw_desk_changed" => true,
         _ => false,
     }
 }
@@ -1830,6 +1853,8 @@ pub struct DiagnosticsResponse {
     pub source_sync: Vec<SourceSyncSample>,
     pub health: DaemonHealth,
     pub production_clocks: Vec<ProductionClockStatus>,
+    /// None: this daemon does not follow its controller.
+    @std.Json(omit_empty: true) pub controller: Option<ControllerStatus> = .None,
 }
 
 pub fn DiagnosticsResponse.validate(resp: DiagnosticsResponse) -> () fails { WireError } {
@@ -1849,6 +1874,9 @@ pub fn DiagnosticsResponse.validate(resp: DiagnosticsResponse) -> () fails { Wir
     }
     if !DaemonHealth.is_valid(resp.health) {
         fail WireError.InvalidField { field: "health", value: "invalid" }
+    }
+    if resp.controller is .Some(controller) && !controller.is_valid() {
+        fail WireError.InvalidField { field: "controller", value: "invalid" }
     }
     if resp.production_clocks.len() > MAX_PRODUCTION_CLOCK_STATUSES {
         fail WireError.TooManyItems {
@@ -1893,6 +1921,12 @@ pub enum ClientMessage {
     IsoControlRequest(IsoControlRequest)
     LiveDelayRequest(LiveDelayRequest)
     LiveDelayStatusRequest(LiveDelayStatusRequest)
+    BrowserControlRequest(BrowserControlRequest)
+    BrowserPagesRequest(BrowserPagesRequest)
+    DrawBoardsRequest(DrawBoardsRequest)
+    DrawOrderRequest(DrawOrderRequest)
+    StatisticsRequest(StatisticsRequest)
+    SurfaceDeskRequest(SurfaceDeskRequest)
     GuestLobby(GuestLobbyRequest)
     Talkback(TalkbackRequest)
     AnimationRequest(AnimationRequest)
@@ -1957,6 +1991,10 @@ pub enum ServerMessage {
     ClockDesk(ClockDeskResponse)
     IsoDesk(IsoDeskStatus)
     LiveDelayStatus(LiveDelayStatusMessage)
+    BrowserPages(BrowserPagesMessage)
+    DrawBoards(DrawBoardsMessage)
+    Statistics(StatisticsMessage)
+    SurfaceDesk(SurfaceDeskMessage)
     GuestLobby(GuestLobbyMessage)
     Talkback(TalkbackMessage)
     Animation(AnimationMessage)

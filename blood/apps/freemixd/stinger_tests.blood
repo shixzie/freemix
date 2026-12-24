@@ -134,7 +134,7 @@ priv fn wait_for_key(mut frame: u64) -> bool needs { DaemonMaintenance, freemix.
 test "native Stinger: shared FFmpeg alpha and stereo re-cue at zero, hold only at EOF and retire on edit" {
     provide { NativeTestHost, std.sys.Stdio.Capture, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         provide { freemix.process.Processes.Posix } {
-            provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
+            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
                 freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}) } {
                 if (try freemix.live_sink.Sinks.probe()).is_err() {
                     assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
@@ -271,7 +271,7 @@ test "native Stinger: shared FFmpeg alpha and stereo re-cue at zero, hold only a
 test "native Stinger: missing ordinary and routed movies start offline, symlinks still prevent startup" {
     provide { NativeTestHost } {
         provide { freemix.process.Processes.Posix } {
-            provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
                 let tmp = std.test.TempDir.with_prefix("fmstinger")?
                 defer std.test.TempDir.close_quiet(move tmp)
                 let root = "${std.test.TempDir.path(tmp)}/show.freemix"

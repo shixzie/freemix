@@ -56,7 +56,7 @@ test "guest lobby: the page runs only its own script and is served only over TLS
                 }
                 for id in ["micon", "micoff", "micstate", "micshare", "camon", "camoff", "camstate", "camshare"] { assert html.split(" id='${id}'").len() == 2 }
             }
-            assert server.call(http.TestReq.get("/guest?lang=es")).body_text()?.contains("<html lang='es'>")
+            assert server.call(http.TestReq.get("/guest?lang=es")).body_text()?.contains("<html lang='es' dir='ltr'>")
             assert server.call(gp_media("fmt1_${GP_HEX}")).status == 503
         } }
     }

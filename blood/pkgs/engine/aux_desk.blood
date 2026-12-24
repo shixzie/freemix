@@ -3,8 +3,8 @@ namespace freemix.engine
 // Auxiliary buses A to G. Unlike the project buses they are always there,
 // carry their own mix of strip sends, and are numbered 1 through 7.
 
-/// The live part of an aux bus. Its processing and outputs stay in the
-/// project and never enter the show state.
+/// The live part of an aux bus. Its processing is in `ShowState.bus_dsp`. Its
+/// outputs stay in the project and never enter the show state.
 @derive(Eq, Show)
 pub struct ShowAuxBus {
     pub name: str
@@ -34,13 +34,14 @@ pub fn ShowState.aux_bus(show: ShowState, aux: u8) -> Option<ShowAuxBus> {
 }
 
 /// The project's aux buses with the show's names, faders and mutes. The rest
-/// of each row, such as its processing and device, comes from `base`.
+/// of each row, such as its device, comes from `base`.
 pub fn saved_aux_buses(show: ShowState, base: freemix.model.AuxBuses) -> freemix.model.AuxBuses {
     let out = base.clone()
     for i in 0..std.num.min(out.buses.len(), show.aux_buses.len()) {
         let row = show.aux_buses[i]
         out.buses[i].name = row.name.clone()
         out.buses[i].muted = row.muted
+        if show.bus_rack((i + 1).to_u8()) is .Some(dsp) { out.buses[i].dsp = dsp.clone() }
         if freemix.model.check_input_gain_millidb(row.gain_millidb) is .Some(gain) { out.buses[i].gain = gain }
     }
     move out

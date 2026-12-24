@@ -1,0 +1,507 @@
+namespace freemix.capture_node
+
+// Who may use a sealed relay. Each end has one Ed25519 key. Its public half,
+// written as 64 hex digits, is the end's code: people compare and exchange
+// codes, and a code is safe to show. A node is started with its studio's
+// code; the studio keeps a list of approved nodes. Nothing is trusted because
+// it was seen first.
+//
+// In the studio's private directory:
+//   relay-key       the studio's key
+//   nodes.json      approved and revoked nodes, written by the operator's command
+//   waiting.json    unknown nodes that proved a key, written by the daemon
+
+pub const RELAY_MAX_NODES: u64 = 32
+priv const RELAY_MAX_REVOKED: u64 = 256
+priv const RELAY_MAX_WAITING: u64 = 16
+priv const RELAY_KEY_FILE: str = "relay-key"
+priv const RELAY_NODES_FILE: str = "nodes.json"
+priv const RELAY_WAITING_FILE: str = "waiting.json"
+priv const RELAY_KEY_HEAD: str = "freemix-relay-key v1\n"
+priv const RELAY_STORE_BYTES: u64 = 65_536
+/// How often a running studio looks for a change of its files.
+priv const RELAY_LOOK_NS: u64 = 200_000_000
+
+// ---------------------------------------------------------------- codes
+
+/// A public key.
+@derive(Copy, Eq, Show)
+pub struct RelayCode { priv key: [u8; 32] }
+
+pub fn RelayCode.from_key(key: [u8; 32]) -> RelayCode { RelayCode { key } }
+pub fn RelayCode.key(c: RelayCode) -> [u8; 32] { c.key }
+
+priv fn relay_hex(bytes: [u8], group: u64) -> str {
+    let digits: str = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 3)
+    for i in 0..bytes.len() {
+        if group > 0 && i > 0 && i % group == 0 { out.push_byte('-') }
+        out.push_byte(digits.byte((bytes[i] >> 4).to_u64()))
+        out.push_byte(digits.byte((bytes[i] & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+/// 32 bytes from 64 hex digits. Dashes between digits are ignored.
+priv fn relay_unhex(text: [u8]) -> Option<[u8; 32]> {
+    let out: [u8; 32] = [0; 32]
+    let n: u64 = 0
+    for b in text {
+        if b == '-' { continue }
+        let v: u8 = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+            else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { return .None }
+        if n >= 64 { return .None }
+        out[n / 2] = (out[n / 2] << 4) | v
+        n += 1
+    }
+    if n == 64 { .Some(out) } else { .None }
+}
+
+/// Eight groups of eight digits.
+pub fn RelayCode.text(c: RelayCode) -> str {
+    let key = c.key
+    relay_hex(key[0..32], 4)
+}
+
+pub fn RelayCode.parse(text: str) -> Option<RelayCode> {
+    let .Some(key) = relay_unhex(text) else { return .None }
+    .Some(RelayCode { key })
+}
+
+// ---------------------------------------------------------------- one end's key
+
+/// No Show: it holds a private key.
+pub struct RelayIdentity { priv seed: [u8; 32], priv code: RelayCode }
+
+pub fn RelayIdentity.from_seed(seed: [u8; 32]) -> RelayIdentity {
+    RelayIdentity { seed, code: RelayCode { key: std.crypto.ed25519_public(seed) } }
+}
+
+pub fn RelayIdentity.code(i: RelayIdentity) -> RelayCode { i.code }
+pub fn RelayIdentity.wipe(mut i: RelayIdentity) { std.mem.volatile_zero(mut i.seed) }
+
+@derive(Copy, Eq, Show)
+pub enum RelayStoreError {
+    /// The directory or a file is missing, a link, or open to other users.
+    Storage
+    Invalid
+    Random
+    Full
+    /// The name is paired with another key.
+    Taken
+    /// The key is paired under another name.
+    KeyUsed
+    Unknown
+}
+
+pub fn RelayStoreError.message(e: RelayStoreError) -> str {
+    match e {
+        .Storage => "the relay directory and its files must be yours, private (700 and 600) and not links",
+        .Invalid => "a file in the relay directory is not valid",
+        .Random => "no random numbers are available",
+        .Full => "32 nodes are paired; revoke one first",
+        .Taken => "that node id is paired with another code; add --replace to change it",
+        .KeyUsed => "that code is paired under another node id; revoke that one first",
+        .Unknown => "no node with that id is paired",
+    }
+}
+
+priv fn relay_file(dir: str, name: str) -> str { freemix.persistence.join_path(dir, name) }
+
+priv fn relay_read_file(dir: str, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { RelayStoreError } {
+    freemix.persistence.read_private(relay_file(dir, name), RELAY_STORE_BYTES) catch { _ => fail RelayStoreError.Storage }
+}
+
+priv fn relay_write_file(dir: str, name: str, bytes: [u8]) needs { std.sys.Fs } fails { RelayStoreError } {
+    freemix.persistence.replace_private(relay_file(dir, name), bytes) catch { _ => fail RelayStoreError.Storage }
+}
+
+/// None: there is no key yet.
+priv fn relay_read_identity(dir: str) -> Option<RelayIdentity> needs { std.sys.Fs } fails { RelayStoreError } {
+    let found = relay_read_file(dir, RELAY_KEY_FILE)?
+    let .Some(bytes) = move found else { return .None }
+    defer std.crypto.Wipe.wipe_in_place(mut bytes)
+    let head = RELAY_KEY_HEAD.len()
+    if bytes.len() != head + 65 || bytes[head + 64] != 10 { fail RelayStoreError.Invalid }
+    let start: [u8] = RELAY_KEY_HEAD
+    if !std.bytes.eq(bytes[0..head], start) { fail RelayStoreError.Invalid }
+    let .Some(seed) = relay_unhex(bytes[head..head + 64]) else { fail RelayStoreError.Invalid }
+    let made = RelayIdentity.from_seed(seed)
+    std.mem.volatile_zero(mut seed)
+    .Some(move made)
+}
+
+priv fn relay_new_identity(dir: str) -> RelayIdentity needs { std.sys.Fs, std.sys.Random } fails { RelayStoreError } {
+    let raw = std.sys.Random.bytes(32) catch { _ => fail RelayStoreError.Random }
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    if raw.len() != 32 { fail RelayStoreError.Random }
+    let text = std.bytes.Bytes.with_capacity(128)
+    defer text.zeroize()
+    text.push_str(RELAY_KEY_HEAD)
+    let digits: str = "0123456789abcdef"
+    for b in raw {
+        text.push_byte(digits.byte((b >> 4).to_u64()))
+        text.push_byte(digits.byte((b & 15).to_u64()))
+    }
+    text.push_byte(10)
+    relay_write_file(dir, RELAY_KEY_FILE, text.view_of())?
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = raw[i] }
+    let made = RelayIdentity.from_seed(seed)
+    std.mem.volatile_zero(mut seed)
+    move made
+}
+
+/// Loads this end's key, making it on first use. `fresh` replaces it: every
+/// earlier pairing then ends.
+pub fn relay_identity(dir: str, fresh: bool = false) -> RelayIdentity
+    needs { std.sys.Fs, std.sys.Random } fails { RelayStoreError } {
+    let home = freemix.persistence.private_dir(dir) catch { _ => fail RelayStoreError.Storage }
+    try {
+        std.sys.Fs.with_lock(relay_file(home, "lock"), .Exclusive) {
+            if !fresh {
+                let known = relay_read_identity(home)?
+                if move known is .Some(i) { return i }
+            }
+            relay_new_identity(home)?
+        }?
+    } catch {
+        std.sys.IoError { .. } => fail RelayStoreError.Storage,
+        e => fail e,
+    }
+}
+
+// ---------------------------------------------------------------- the studio's list
+
+@derive(Eq)
+pub struct RelayPaired {
+    pub id: str
+    pub code: RelayCode
+    pub sources: Vec<CaptureSource>
+    pub paired_at_ms: u64 = 0
+}
+
+@derive(Eq)
+pub struct RelayRoster {
+    pub nodes: Vec<RelayPaired> = []
+    pub revoked: Vec<RelayCode> = []
+}
+
+@derive(Copy, Eq)
+pub struct RelayKnock { pub code: RelayCode, pub seen_at_ms: u64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RelayPairedRow { id: str, code: str, sources: Vec<str>, paired_at_ms: u64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RelayRosterFile { version: u64, nodes: Vec<RelayPairedRow>, revoked: Vec<str> }
+
+@derive(std.Json)
+priv struct RelayKnockRow { code: str, seen_at_ms: u64 }
+
+@derive(std.Json)
+priv struct RelayKnockFile { version: u64, nodes: Vec<RelayKnockRow> }
+
+/// The word for a kind of source in files and commands.
+pub fn relay_source_word(s: CaptureSource) -> str {
+    match s { .Camera => "camera", .Screen => "screen", .ApplicationAudio => "application_audio" }
+}
+
+pub fn relay_source_of(word: str) -> Option<CaptureSource> {
+    match word {
+        "camera" => .Some(.Camera),
+        "screen" => .Some(.Screen),
+        "application_audio" => .Some(.ApplicationAudio),
+        _ => .None,
+    }
+}
+
+priv fn relay_sources_of(words: Vec<str>) -> Option<Vec<CaptureSource>> {
+    let out: Vec<CaptureSource> = []
+    for w in words {
+        let .Some(kind) = relay_source_of(w) else { return .None }
+        if out.contains(kind) { return .None }
+        out.push(kind)
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// An empty list if there is no file yet.
+pub fn relay_roster(dir: str) -> RelayRoster needs { std.sys.Fs } fails { RelayStoreError } {
+    let found = relay_read_file(dir, RELAY_NODES_FILE)?
+    let .Some(bytes) = found else { return RelayRoster {} }
+    let file = std.json.decode_bytes<RelayRosterFile>(bytes.view_of()) catch { _ => fail RelayStoreError.Invalid }
+    if file.version != 1 || file.nodes.len() > RELAY_MAX_NODES || file.revoked.len() > RELAY_MAX_REVOKED {
+        fail RelayStoreError.Invalid
+    }
+    let out = RelayRoster {}
+    for row in file.nodes {
+        let .Some(code) = RelayCode.parse(row.code) else { fail RelayStoreError.Invalid }
+        let .Some(sources) = relay_sources_of(row.sources) else { fail RelayStoreError.Invalid }
+        if !relay_host_id(row.id) || (out.nodes.any { n => n.id == row.id || n.code == code }) { fail RelayStoreError.Invalid }
+        out.nodes.push(RelayPaired { id: row.id.clone(), code, sources, paired_at_ms: row.paired_at_ms })
+    }
+    for text in file.revoked {
+        let .Some(code) = RelayCode.parse(text) else { fail RelayStoreError.Invalid }
+        if (out.nodes.any { n => n.code == code }) { fail RelayStoreError.Invalid }
+        out.revoked.push(code)
+    }
+    out
+}
+
+priv fn relay_save_roster(dir: str, r: RelayRoster) needs { std.sys.Fs } fails { RelayStoreError } {
+    let file = RelayRosterFile { version: 1, nodes: [], revoked: [] }
+    for n in r.nodes {
+        let words: Vec<str> = []
+        for s in n.sources { words.push(relay_source_word(s)) }
+        file.nodes.push(RelayPairedRow { id: n.id.clone(), code: n.code.text(), sources: words, paired_at_ms: n.paired_at_ms })
+    }
+    for c in r.revoked { file.revoked.push(c.text()) }
+    relay_write_file(dir, RELAY_NODES_FILE, std.bytes.of_str(std.json.encode(file)).view_of())?
+}
+
+/// The oldest is forgotten first: it is then unknown again, not allowed.
+priv fn relay_bar(mut r: RelayRoster, code: RelayCode) {
+    r.revoked.retain { c => c != code }
+    r.revoked.push(code)
+    while r.revoked.len() > RELAY_MAX_REVOKED { let _ = r.revoked.try_remove(0) }
+}
+
+/// Pairs a node. A running studio takes it up at once.
+pub fn relay_approve(dir: str, node: RelayPaired, replace: bool) needs { std.sys.Fs } fails { RelayStoreError } {
+    if !relay_host_id(node.id) || node.sources.is_empty() { fail RelayStoreError.Invalid }
+    let home = freemix.persistence.private_dir(dir) catch { _ => fail RelayStoreError.Storage }
+    try {
+        std.sys.Fs.with_lock(relay_file(home, "lock"), .Exclusive) {
+            let r = relay_roster(home)?
+            let old: Option<RelayCode> = .None
+            for n in r.nodes {
+                if n.id == node.id { old = .Some(n.code) } else if n.code == node.code { fail RelayStoreError.KeyUsed }
+            }
+            if old is .Some(code) {
+                if code != node.code {
+                    if !replace { fail RelayStoreError.Taken }
+                    relay_bar(mut r, code)
+                }
+                r.nodes.retain { n => n.id != node.id }
+            }
+            if r.nodes.len() >= RELAY_MAX_NODES { fail RelayStoreError.Full }
+            r.revoked.retain { c => c != node.code }
+            r.nodes.push(node.clone())
+            relay_save_roster(home, r)?
+        }?
+    } catch {
+        std.sys.IoError { .. } => fail RelayStoreError.Storage,
+        e => fail e,
+    }
+}
+
+/// Ends a pairing. A running studio closes the node's connection at once.
+pub fn relay_revoke(dir: str, id: str) needs { std.sys.Fs } fails { RelayStoreError } {
+    let home = freemix.persistence.private_dir(dir) catch { _ => fail RelayStoreError.Storage }
+    try {
+        std.sys.Fs.with_lock(relay_file(home, "lock"), .Exclusive) {
+            let r = relay_roster(home)?
+            let old: Option<RelayCode> = .None
+            for n in r.nodes { if n.id == id { old = .Some(n.code) } }
+            let .Some(code) = old else { fail RelayStoreError.Unknown }
+            r.nodes.retain { n => n.id != id }
+            relay_bar(mut r, code)
+            relay_save_roster(home, r)?
+        }?
+    } catch {
+        std.sys.IoError { .. } => fail RelayStoreError.Storage,
+        e => fail e,
+    }
+}
+
+/// Unknown nodes that knocked at a running studio, the latest last.
+pub fn relay_waiting(dir: str) -> Vec<RelayKnock> needs { std.sys.Fs } fails { RelayStoreError } {
+    let found = relay_read_file(dir, RELAY_WAITING_FILE)?
+    let .Some(bytes) = found else { return [] }
+    let file = std.json.decode_bytes<RelayKnockFile>(bytes.view_of()) catch { _ => fail RelayStoreError.Invalid }
+    if file.version != 1 || file.nodes.len() > RELAY_MAX_WAITING { fail RelayStoreError.Invalid }
+    let out: Vec<RelayKnock> = []
+    for row in file.nodes {
+        let .Some(code) = RelayCode.parse(row.code) else { fail RelayStoreError.Invalid }
+        out.push(RelayKnock { code, seen_at_ms: row.seen_at_ms })
+    }
+    out
+}
+
+priv fn relay_save_waiting(dir: str, list: Vec<RelayKnock>) needs { std.sys.Fs } fails { RelayStoreError } {
+    let file = RelayKnockFile { version: 1, nodes: [] }
+    for k in list { file.nodes.push(RelayKnockRow { code: k.code.text(), seen_at_ms: k.seen_at_ms }) }
+    relay_write_file(dir, RELAY_WAITING_FILE, std.bytes.of_str(std.json.encode(file)).view_of())?
+}
+
+// ---------------------------------------------------------------- the seal
+
+@derive(Copy, Eq, Show)
+pub enum RelayAdmission { Paired, Waiting, Revoked }
+
+/// This end's key and whom it accepts. If `required`, every connection is
+/// sealed, on loopback too, and none opens without a key. Otherwise only
+/// loopback works, in the clear.
+pub shareable service RelaySeal {
+    fn required() -> bool
+    /// It changes when the key is replaced.
+    fn code() -> Option<RelayCode>
+    /// The certificate for TLS and a copy of the key, which the caller wipes.
+    fn credentials() -> Option<RelayIdentity>
+    /// The one studio this node talks to.
+    fn studio() -> Option<RelayCode>
+    /// Asked once for a node that has proved its key. Unknown ones are noted
+    /// for the operator.
+    fn admit(node: RelayCode) -> RelayAdmission
+    /// Whether an admitted node may still stay.
+    fn holds(node: RelayCode) -> bool
+}
+
+/// Loopback only.
+pub layer RelaySeal.Nothing: RelaySeal, RelayWork, RelayPlaces {
+    fn required() -> bool { false }
+    fn code() -> Option<RelayCode> { .None }
+    fn credentials() -> Option<RelayIdentity> { .None }
+    fn studio() -> Option<RelayCode> { .None }
+    fn admit(_node: RelayCode) -> RelayAdmission { .Waiting }
+    fn holds(_node: RelayCode) -> bool { false }
+}
+
+/// A capture node: its own key and its studio's code.
+pub layer RelaySeal.Node(identity: RelayIdentity, studio_code: RelayCode): RelaySeal, RelayWork, RelayPlaces {
+    fn required() -> bool { true }
+    fn code() -> Option<RelayCode> { .Some(identity.code) }
+    fn credentials() -> Option<RelayIdentity> { .Some(RelayIdentity.from_seed(identity.seed)) }
+    fn studio() -> Option<RelayCode> { .Some(studio_code) }
+    fn admit(_node: RelayCode) -> RelayAdmission { .Waiting }
+    fn holds(_node: RelayCode) -> bool { false }
+}
+
+/// `dir` None: tokens over loopback, as `RelaySeal.Nothing` with
+/// `RelayGate.Table`. Otherwise the studio's prepared private directory; only
+/// nodes paired there are served and `grants` is not used.
+pub struct RelayStudioConfig {
+    pub dir: Option<str> = .None
+    pub grants: Vec<RelayGrant> = []
+}
+
+priv struct RelayStudio {
+    identity: Option<RelayIdentity> = .None
+    roster: RelayRoster = RelayRoster {}
+    key_seen: Option<std.sys.Stat> = .None
+    nodes_seen: Option<std.sys.Stat> = .None
+    looked_ns: Option<u64> = .None
+    knocks: Vec<RelayKnock> = []
+    /// Knocks changed since they were written.
+    unsaved: bool = false
+}
+
+priv fn relay_forget_key(mut s: RelayStudio) {
+    if s.identity.take() is .Some(old) { old.wipe() }
+}
+
+priv fn relay_end_studio(state: std.sync.Mutex<RelayStudio>) { state.with { mut s => relay_forget_key(mut s) } }
+
+/// Follows the operator's changes. An unreadable list admits nobody and an
+/// unreadable key seals nothing.
+priv fn relay_look(mut s: RelayStudio, dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if s.looked_ns is .Some(at) { if now.saturating_sub(at) < RELAY_LOOK_NS { return } }
+    let first = s.looked_ns.is_none()
+    s.looked_ns = .Some(now)
+    // Looked at before reading, so a change in between is seen next time.
+    let key: Option<std.sys.Stat> = (try std.sys.Fs.lstat(relay_file(dir, RELAY_KEY_FILE))).ok()
+    if first || key != s.key_seen {
+        s.key_seen = key
+        relay_forget_key(mut s)
+        s.identity = relay_read_identity(dir) catch { _ => .None }
+    }
+    let nodes: Option<std.sys.Stat> = (try std.sys.Fs.lstat(relay_file(dir, RELAY_NODES_FILE))).ok()
+    if first || nodes != s.nodes_seen {
+        s.nodes_seen = nodes
+        s.roster = relay_roster(dir) catch { _ => RelayRoster {} }
+        let known = s.roster.clone()
+        let before = s.knocks.len()
+        s.knocks.retain { k => !(known.nodes.any { n => n.code == k.code }) && !known.revoked.contains(k.code) }
+        if s.knocks.len() != before { s.unsaved = true }
+    }
+    if s.unsaved {
+        s.unsaved = false
+        // The list is a convenience: approving by code works without it.
+        let _ = try relay_save_waiting(dir, s.knocks)
+    }
+}
+
+priv fn relay_knocked(mut s: RelayStudio, node: RelayCode, at_ms: u64) {
+    for k in s.knocks { if k.code == node { return } }
+    if s.knocks.len() >= RELAY_MAX_WAITING { let _ = s.knocks.try_remove(0) }
+    s.knocks.push(RelayKnock { code: node, seen_at_ms: at_ms })
+    s.unsaved = true
+}
+
+priv fn relay_wall_ms() -> u64 needs { std.sys.Clock } {
+    std.num.max<i64>(0, std.sys.Clock.wall().ns / 1_000_000).to_u64()
+}
+
+/// The studio's key, its list of nodes and what each may send. Changes by the
+/// operator's command take effect within a fifth of a second.
+pub layer RelaySeal.Studio(config: RelayStudioConfig): RelaySeal, RelayGate, RelayWork, RelayPlaces needs { std.sys.Fs, std.sys.Clock } {
+    let state: std.sync.Mutex<RelayStudio> = std.sync.Mutex.new(RelayStudio {})
+    defer relay_end_studio(state)
+
+    fn required() -> bool { config.dir.is_some() }
+
+    fn code() -> Option<RelayCode> {
+        let .Some(dir) = config.dir else { return .None }
+        state.with { mut s =>
+            relay_look(mut s, dir)
+            if s.identity is .Some(i) { Option.Some(i.code) } else { Option<RelayCode>.None }
+        }
+    }
+    fn credentials() -> Option<RelayIdentity> {
+        let .Some(dir) = config.dir else { return .None }
+        state.with { mut s =>
+            relay_look(mut s, dir)
+            if s.identity is .Some(i) { Option.Some(RelayIdentity.from_seed(i.seed)) } else { Option<RelayIdentity>.None }
+        }
+    }
+    fn studio() -> Option<RelayCode> { .None }
+    fn admit(node: RelayCode) -> RelayAdmission {
+        let .Some(dir) = config.dir else { return .Waiting }
+        let at_ms = relay_wall_ms()
+        state.with { mut s =>
+            relay_look(mut s, dir)
+            if (s.roster.nodes.any { n => n.code == node }) { return RelayAdmission.Paired }
+            if s.roster.revoked.contains(node) { return RelayAdmission.Revoked }
+            relay_knocked(mut s, node, at_ms)
+            RelayAdmission.Waiting
+        }
+    }
+    fn holds(node: RelayCode) -> bool {
+        let .Some(dir) = config.dir else { return false }
+        state.with { mut s =>
+            relay_look(mut s, dir)
+            s.roster.nodes.any { n => n.code == node }
+        }
+    }
+
+    fn grant(node_id: str, token: RelayToken) -> Option<RelayGrant> {
+        let .Some(dir) = config.dir else {
+            for g in config.grants { if g.node_id == node_id && g.token.matches(token) { return .Some(g.clone()) } }
+            return .None
+        }
+        state.with { mut s =>
+            relay_look(mut s, dir)
+            for n in s.roster.nodes {
+                let own = RelayToken.of_node(n.code)
+                if n.id == node_id && own.matches(token) {
+                    return Option.Some(RelayGrant { node_id: n.id.clone(), token: own, sources: n.sources.clone() })
+                }
+            }
+            Option<RelayGrant>.None
+        }
+    }
+}

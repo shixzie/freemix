@@ -76,18 +76,18 @@ priv fn build_template_board_pane(root: Ref, picks: Ref) -> TemplateBoardPane ne
     let rows_range = text_line(root, 430.0, 326.0, 154.0)
     tpl_button(root, picks, e, mut b, "‹", TPL_ROWS_BACK, 590.0, 321.0, 40.0)
     tpl_button(root, picks, e, mut b, "›", TPL_ROWS_NEXT, 626.0, 321.0, 40.0)
-    let adds: [(str, i64); 6] = [("+ Text / + Texto", TPL_ADD_TEXT), ("+ Shape / + Forma", TPL_ADD_SHAPE), ("+ Picture / + Imagen", TPL_ADD_IMAGE), ("+ Clock / + Reloj", TPL_ADD_CLOCK),
-        ("+ Ticker / + Teletipo", TPL_ADD_TICKER), ("+ Field / + Campo", TPL_ADD_FIELD)]
-    for i in 0..adds.len() { tpl_button(root, picks, e, mut b, adds[i].0, adds[i].1, 15.0 + i.to_f64() * 109.0, 350.0, 108.0) }
+    let adds: [(str, i64); 7] = [("+ Text / + Texto", TPL_ADD_TEXT), ("+ Shape / + Forma", TPL_ADD_SHAPE), ("+ Picture / + Imagen", TPL_ADD_IMAGE), ("+ Clock / + Reloj", TPL_ADD_CLOCK),
+        ("+ Ticker / + Teletipo", TPL_ADD_TICKER), ("+ Field / + Campo", TPL_ADD_FIELD), ("+ SVG… / + SVG…", TPL_SVG)]
+    for i in 0..adds.len() { tpl_button(root, picks, e, mut b, adds[i].0, adds[i].1, 15.0 + i.to_f64() * 93.0, 350.0, 96.0) }
     let acts: [(str, i64); 10] = [("Copy / Copiar", TPL_COPY), ("Remove / Quitar", TPL_REMOVE), ("Group / Grupo", TPL_GROUP), ("Split / Soltar", TPL_UNGROUP), ("Members / Miembros", TPL_MEMBERS),
         ("Front / Frente", TPL_FRONT), ("Back / Fondo", TPL_BACK), ("Snap / Imán", TPL_SNAP), ("Multi / Varios", TPL_MULTI), ("All / Todo", TPL_ALL)]
     for i in 0..acts.len() { tpl_button(root, picks, e, mut b, acts[i].0, acts[i].1, 15.0 + i.to_f64() * 65.0, 377.0, 68.0) }
     let moves: [(str, i64); 10] = [("⇤", TPL_ALIGN), ("↔", TPL_ALIGN + 1), ("⇥", TPL_ALIGN + 2), ("⤒", TPL_ALIGN + 3), ("↕", TPL_ALIGN + 4), ("⤓", TPL_ALIGN + 5), ("←", TPL_NUDGE),
         ("→", TPL_NUDGE + 1), ("↑", TPL_NUDGE + 2), ("↓", TPL_NUDGE + 3)]
     for i in 0..moves.len() { tpl_button(root, picks, e, mut b, moves[i].0, moves[i].1, 15.0 + i.to_f64() * 65.0, 404.0, 68.0) }
-    let chosen = text_line(root, 20.0, 441.0, 300.0, true)
-    let tabs: [str; 4] = ["Place / Lugar", "Letters / Letras", "Colours / Colores", "Content / Contenido"]
-    for i in 0..tabs.len() { tpl_button(root, picks, e, mut b, tabs[i], TPL_TAB + i.to_i64(), 324.0 + i.to_f64() * 85.0, 436.0, 88.0) }
+    let chosen = text_line(root, 20.0, 441.0, 236.0, true)
+    let tabs: [str; 5] = ["Place / Lugar", "Letters / Letras", "Colours / Colores", "Content / Contenido", "Mask / Máscara"]
+    for i in 0..tabs.len() { tpl_button(root, picks, e, mut b, tabs[i], TPL_TAB + i.to_i64(), 258.0 + i.to_f64() * 80.0, 436.0, 86.0) }
     let cells: Vec<TplCell> = []
     for i in 0..TPL_CELLS {
         let left = 20.0 + (i % 3).to_f64() * 216.0
@@ -117,7 +117,7 @@ priv fn template_board_collect(mut p: TemplateBoardPane, mut s: TplState) needs 
         for i in 0..p.cells.len() {
             let .Some(slot) = p.cells[i].slot else { continue }
             if tpl_turns(slot) { continue }
-            let text = if slot is .Value | .PartText { files_text(p.cells[i].field) } else { exact_text(p.cells[i].field) }
+            let text = if slot is .Value | .PartText | .MaskPath { files_text(p.cells[i].field) } else { exact_text(p.cells[i].field) }
             if text == p.cells[i].typed { continue }
             // The text stays as it was typed, also "010" for 10.
             if tpl_type(mut s, slot, text) { p.cells[i].shown = tpl_slot_text(s, slot) }
@@ -140,6 +140,14 @@ priv fn template_board_button(mut p: TemplateBoardPane, mut s: TplState, tag: i6
         if p.key != s.key || i >= slots.len() || p.cells[i].slot != .Some(slots[i]) { return }
     }
     tpl_press(mut s, tag, now)
+}
+
+/// After a press on "Import SVG": the Mac's own panel asks for the file.
+priv fn template_board_ask_file(p: TemplateBoardPane, mut s: TplState) needs { ProjectPanels } {
+    if s.svg != .Ask { return }
+    let answer = ProjectPanels.choose(ProjectPanelRequest { kind: .OpenMedia, message: vs_say("Choose an SVG drawing. / Elige un dibujo SVG.", p.lang), button: vs_say("Import / Importar", p.lang) })
+    tpl_svg_file(mut s, if answer is .Chosen { path } { .Some(path.clone()) } else { .None })
+    if answer == .Failed { s.note = "The file panel did not open. / No se abrió el panel de archivos." }
 }
 
 /// Offers a window event before AppKit sees it. True: it was used and must
@@ -207,7 +215,7 @@ priv fn paint_template_board_buttons(mut p: TemplateBoardPane, s: TplState) need
             OutputKit.speak(view, words(if sign { help.clone() } else { "${title}. ${help}" }))
             p.buttons[i].shown = move title
         }
-        if tpl_at(tag, TPL_TAB, 4).is_some() { OutputKit.hide(view, !(s.key is .Element { .. })) }
+        if tpl_at(tag, TPL_TAB, 5).is_some() { OutputKit.hide(view, !(s.key is .Element { .. } | .Group { .. })) }
         OutputKit.enable(view, tpl_refusal(s, tag).is_empty())
     }
 }

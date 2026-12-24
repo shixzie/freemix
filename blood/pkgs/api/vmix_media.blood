@@ -1,0 +1,82 @@
+namespace freemix.api
+
+// What the daemon's `ProductionHost` tells vMix clients, read from the show.
+
+/// Where each movie and media list stands.
+pub fn vmix_show_playback(show: freemix.engine.ShowState) -> Vec<freemix.server.InputPlayback> {
+    let out: Vec<freemix.server.InputPlayback> = []
+    for row in show.media {
+        let from = std.num.min(row.playback.trim_in, row.playback.position().value)
+        let rate = row.playback.source_rate
+        out.push(freemix.server.InputPlayback {
+            input: freemix.protocol.WireInputId { value: row.input.value },
+            state: match row.playback.state {
+                .Playing | .Waiting => freemix.server.InputPlayState.Running,
+                .Ended => freemix.server.InputPlayState.Completed,
+                .Stopped | .Paused => freemix.server.InputPlayState.Paused,
+            },
+            position_ms: vmix_frames_ms(row.playback.position().value - from, rate),
+            duration_ms: if row.playback.complete {
+                .Some(vmix_frames_ms(row.playback.playable_end().value.saturating_sub(row.playback.trim_in), rate))
+            } else { Option<u64>.None },
+            looping: row.playback.end_action is .Loop, rate: .Some(rate),
+        })
+    }
+    for row in show.media_lists {
+        out.push(freemix.server.InputPlayback {
+            input: freemix.protocol.WireInputId { value: row.input.value },
+            state: if row.ended { freemix.server.InputPlayState.Completed } else if row.playing { .Running } else { .Paused },
+            position_ms: if row.timing is .Some(at) { at.position_ms } else { 0u64 },
+            duration_ms: if row.timing is .Some(at) { at.duration_ms } else { Option<u64>.None },
+            looping: row.list.options.loop_list, list: true, item: .Some(row.list.active.to_u64()),
+        })
+    }
+    out
+}
+
+priv fn vmix_frames_ms(frames: u64, rate: freemix.types.FrameRate) -> u64 {
+    if rate.num == 0 { 0 } else { frames.saturating_mul(rate.den * 1_000) / rate.num }
+}
+
+/// The type name that vMix gives to each input.
+pub fn vmix_show_kinds(show: freemix.engine.ShowState) -> Vec<(freemix.protocol.WireInputId, str)> {
+    let out: Vec<(freemix.protocol.WireInputId, str)> = []
+    for row in show.inputs {
+        let listed = false
+        for list in show.media_lists { if list.input == row.id { listed = true } }
+        let kind = if listed { "VideoList" } else { vmix_kind(row) }
+        out.push((freemix.protocol.WireInputId { value: row.id.value }, kind.clone()))
+    }
+    out
+}
+
+priv fn vmix_kind(row: freemix.engine.ShowInput) -> str {
+    if row.saved_kind is .Some(kind) {
+        let named = match kind {
+            .Image { .. } => "Image",
+            .Slideshow { .. } => "Photos",
+            .Document { .. } => "PowerPoint",
+            .ScreenCapture { .. } => "Capture",
+            .SystemAudio { .. } => "Audio",
+            .Scene { .. } | .Alias { .. } => "Virtual",
+            .MixFeed(_) => "Mix",
+            .Title { .. } => "GT",
+            .Browser { .. } => "Browser",
+            .Replay => "Replay",
+            _ => "",
+        }
+        if !named.is_empty() { return named }
+    }
+    match row.source {
+        .Color { .. } | .Bars => "Colour",
+        .Media { asset_uri } => if freemix.model.is_audio_file_name(asset_uri) { "AudioFile" }
+            else if freemix.model.is_image_file_name(asset_uri) { "Image" } else { "Video" },
+        .Device { .. } => "Capture",
+        .Network { .. } => "Stream",
+        .Scene { .. } => "Virtual",
+        .Title => "GT",
+        .Replay => "Replay",
+    }
+}
+
+pub fn vmix_show_playlist(show: freemix.engine.ShowState) -> bool { show.playlist.state is .Playing { .. } }

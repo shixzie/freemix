@@ -286,6 +286,9 @@ pub struct Grade {
     pub curves: RgbCurves
     pub hue_curves: HueCurves
     pub lut: Option<GradeLut>
+    /// What `DeepGrade` draws after all of the above. `CompiledGrade` is only
+    /// the part before it.
+    pub depth: Option<GradeDepth> = .None
 }
 
 pub fn Grade.identity() -> Grade {
@@ -314,6 +317,7 @@ pub fn Grade.is_identity(grade: Grade) -> bool {
     if grade.lut is .Some(lut) {
         if lut.strength_permille != 0 { return false }
     }
+    if grade.depth is .Some(depth) && !depth.is_identity() { return false }
     true
 }
 
@@ -341,6 +345,7 @@ pub enum GradeError {
     LutUriScheme
     LutUriPath
     LutStrength(u16)
+    Depth(GradeDepthError)
 }
 
 @inline
@@ -460,6 +465,7 @@ pub fn Grade.validate(grade: Grade) -> () fails { GradeError } {
             fail GradeError.LutStrength(lut.strength_permille)
         }
     }
+    if grade.depth is .Some(depth) { depth.validate() catch { e => fail GradeError.Depth(e) } }
 }
 
 /// A built-in grade with a stable identifier.

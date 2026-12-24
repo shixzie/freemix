@@ -6,6 +6,16 @@ namespace freemix_capture_node
 // `relay-sources` use real devices and the studio's relay port instead. With
 // the one argument freemixd gives a browser helper, it becomes that helper.
 
+priv fn relay_main(command: freemix.capture_node.RelayHostCommand) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals,
+        freemix.process.Processes, ScreenAccess, Desktop, std.tasks.Tasks } {
+    match command {
+        .Sources { camera_helper, screen_helper, request } => relay_sources(camera_helper, screen_helper, request),
+        .Code { key_dir, fresh } => relay_show_code(key_dir, fresh),
+        .Run { options } => relay_run_linked(options),
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
     let argv = std.os.args()
     let args: Vec<str> = []
@@ -22,20 +32,16 @@ pub fn main() -> u8 needs { std.sys.Host } {
             }
         }
     }
-    match (try freemix.capture_node.parse_relay_host(args)) {
+    match (try freemix.capture_node.parse_relay_host(args, std.os.target() is .Linux)) {
         .Ok(.None) => ()
         .Ok(.Some(command)) => {
-            let code = provide { std.os.Libc, std.sys.ProcSys, ScreenSys } {
-                provide { freemix.process.Processes.Posix, ScreenAccess.Mac, freemix.capture_node.RelaySeal.Nothing } {
-                    provide { freemix.capture_node.RelayLink.Tcp } {
-                        match command {
-                            .Sources { camera_helper, screen_helper, request } => relay_sources(camera_helper, screen_helper, request)
-                            .Run { options } => relay_run(options)
-                        }
-                    }
+            return provide { std.os.Libc, std.sys.ProcSys, ScreenSys, std.sys.FsSys, std.tasks.PoolTasks, freemix.devices.Displays } {
+                provide { freemix.process.Processes.Posix, ScreenAccess.Mac, std.sys.Env.Snapshot } {
+                    if std.os.target() is .Linux {
+                        provide { freemix.live_source.ScreenFeeds.Tools } { provide { DesktopLinux } { relay_main(command) } }
+                    } else { provide { DesktopNone } { relay_main(command) } }
                 }
             }
-            return code
         }
         .Err(error) => {
             std.sys.Stdio.eprintln("error: ${freemix.capture_node.ArgsError.message(error)}")

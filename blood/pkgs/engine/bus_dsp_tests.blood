@@ -1,0 +1,56 @@
+namespace freemix.engine
+
+priv fn bdt_edit(bus: u8, change: StripDspChange) -> EngineCommand { .BusDsp { edit: BusDspEdit { bus, change: change.clone() } } }
+
+priv fn bdt_issue(show: ShowState, bus: u8, change: StripDspChange) -> str {
+    match check_bus_dsp(show, BusDspEdit { bus, change: change.clone() }) { .Ok(_) => "", .Err(why) => why.fields[0].code.clone() }
+}
+
+test "bus racks: every stage of every bus is changed alone, taken back and made again" {
+    let show = dspd_show()
+    show.project_locked = false
+    let first = show.clone()
+    for bus in 0..8u8 {
+        for change in dspd_changes() {
+            let before = show.bus_dsp.clone()
+            let out = ok(show, bdt_edit(bus, change))
+            assert out.events == [EngineEvent.BusDspChanged { bus }]
+            let after = out.show.bus_dsp.clone()
+            for other in 0..8u64 { assert (after[other] == before[other]) == (other != bus.to_u64()) }
+            let back = ok(out.show, .Undo { expected_edit: .None })
+            assert back.show.bus_dsp == before && back.events.contains(.BusDspChanged { bus })
+            show = ok(back.show, .Redo { expected_edit: .None }).show
+            assert show.bus_dsp == after
+            // The same again changes nothing and is no undo step.
+            let steps = show.history.undo.len()
+            let same = ok(show, bdt_edit(bus, change))
+            assert same.events.is_empty() && same.show.history.undo.len() == steps
+        }
+    }
+    assert show.inputs == first.inputs && show.switcher == first.switcher
+}
+
+test "bus racks: the project padlock, a wrong bus and wrong values are refused without a change" {
+    let show = dspd_show()
+    show.project_locked = false
+    // An input's padlock is not that of a bus.
+    for row in mut show.inputs { row.locked = true }
+    let on = StripDspChange.Polarity { inverted: true }
+    assert bdt_issue(show, 0, on) == "" && bdt_issue(show, 7, on) == "" && bdt_issue(show, 8, on) == "unknown_bus"
+    let limiter = freemix.model.StripLimiter { enabled: true, ceiling_millidb: 5 }
+    assert bdt_issue(show, 0, .Limiter { limiter }) == "out_of_range"
+    show.project_locked = true
+    assert bdt_issue(show, 0, on) == "project_locked" && refused(show, bdt_edit(0, on)).show == show
+}
+
+test "bus racks: a project loads into the show" {
+    let p = freemix.model.Project { name: "Racks" }
+    for n in 1..=2u64 { p.add_input(freemix.model.Input { id: freemix.switcher.input(n), name: "Input ${n}", kind: .Color })? }
+    p.add_starter_outputs()
+    p.master_audio_dsp.limiter.enabled = true
+    p.aux_buses.buses[6].dsp.invert_polarity = true
+    let show = from_project(p)?
+    assert show.bus_dsp.len() == BUS_DSP_COUNT && show.bus_dsp[0] == p.master_audio_dsp && show.bus_dsp[7] == p.aux_buses.buses[6].dsp
+    for n in 1..7u64 { assert show.bus_dsp[n] == freemix.model.StripDsp {} }
+    assert ShowState.demo().bus_dsp == default_bus_dsp()
+}

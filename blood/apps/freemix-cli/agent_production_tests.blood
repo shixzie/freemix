@@ -120,20 +120,26 @@ test "agent production: methods have least grants and unique valid names" {
     for i in 0..specs.len() {
         let spec = specs[i]
         let parts = spec.path.split(".")
-        assert parts.len() == 2 && parts[0] is "cues" | "clocks" | "feeds" | "scripts" | "iso"
+        assert parts.len() == 2 && parts[0] is "cues" | "clocks" | "feeds" | "data" | "scripts" | "iso"
         assert !parts[1].is_empty()
-        for at in 0..parts[1].len() { assert parts[1].byte(at) >= 'a' && parts[1].byte(at) <= 'z' }
+        for at in 0..parts[1].len() {
+            let c = parts[1].byte(at)
+            assert (c >= 'a' && c <= 'z') || (at > 0 && c >= 'A' && c <= 'Z')
+        }
         assert spec.role != .Admin && !spec.about.is_empty()
-        assert spec.write == (spec.grant != "inspect")
-        if spec.write { assert parts[0] == "cues" || parts[0] == "clocks" }
+        // A module is stored without a command, but only for whoever may edit.
+        assert spec.write == (spec.grant != "inspect") || spec.path is "scripts.send" | "data.refresh" | "data.select" && spec.grant == "edit"
+        if spec.write { assert parts[0] == "cues" || parts[0] == "clocks" || spec.path == "scripts.module" }
         for j in 0..i { assert specs[j].path != spec.path }
         for a in 0..spec.params.len() {
             assert !(spec.params[a].name is "show" | "revision" | "key")
             for b in 0..a { assert spec.params[b].name != spec.params[a].name }
         }
         // Every method in the catalogue has a plan of the kind it declares.
-        let args = "{\"list\":\"1\",\"cue\":\"2\",\"in_ms\":5,\"clock\":\"3\",\"fingerprint\":\"4\",\"value_ms\":1,\"delta_ms\":-1,\"name\":\"A\",\"kind\":\"count_up\",\"script\":\"5\"}"
-        if spec.write { assert apt_change(spec.path, args).is_some() } else { assert apt_ask(spec.path, args).is_some() }
+        let args = "{\"list\":\"1\",\"cue\":\"2\",\"in_ms\":5,\"clock\":\"3\",\"fingerprint\":\"4\",\"value_ms\":1,\"delta_ms\":-1,\"name\":\"A\",\"kind\":\"count_up\",\"script\":\"5\",\"bytes\":3,\"data\":\"AAAA\",\"sha256\":\"${std.text.repeat("a", 64)}\",\"manifest\":\"# freemix-wasm 1\",\"zones\":[\"Europe/Madrid\"]}"
+        if parts[0] == "data" { args = "{\"mapping\":\"lower\",\"run\":\"1\",\"input\":\"7\",\"generation\":\"1\",\"serial\":\"0\",\"row\":0}" }
+        let planned = if spec.write { apt_change(spec.path, args).is_some() } else { apt_ask(spec.path, args).is_some() }
+        assert "${spec.path} ${planned}" == "${spec.path} true"
     }
     for path in ["cues.fire", "clocks.list2", "feeds.resume", "scripts.run", "scripts.stop", "iso.start", "mixer.list", ""] {
         assert apt_refused(path, "{\"list\":\"1\",\"clock\":\"1\",\"fingerprint\":\"1\"}").starts_with("unknown_method:")
@@ -178,6 +184,7 @@ test "agent production: clock changes become typed commands" {
         .Some(.ProductionClock { operation: .Operate { clock: 3, fingerprint: 4_294_967_295, operation: .Start } })
     assert apt_change("clocks.adjust", "{${target},\"delta_ms\":-720000000}") ==
         .Some(.ProductionClock { operation: .Operate { clock: 3, fingerprint: 4_294_967_295, operation: .Adjust { delta_ms: -720_000_000 } } })
+    assert apt_change("clocks.refreshZones", "{\"zones\":[\"Europe/Madrid\"]}") == .Some(.ProductionClock { operation: .RefreshZones { zones: ["Europe/Madrid"] } })
     assert apt_change("clocks.remove", "{${target}}") == .Some(.ProductionClock { operation: .Remove { clock: 3, fingerprint: 4_294_967_295 } })
     assert apt_change("clocks.replace", "{${target},\"name\":\"Local\",\"kind\":\"time_of_day\",\"utc_offset_minutes\":-210,\"format\":\"12h\"}") ==
         .Some(.ProductionClock { operation: .Replace { fingerprint: 4_294_967_295, definition: freemix.protocol.ClockDeskDefinition {
@@ -198,6 +205,32 @@ test "agent production: clock changes become typed commands" {
     assert apt_refused("clocks.create", "{${made},\"kind\":\"count_up\",\"overrun\":true}").contains("'overrun'")
     assert apt_refused("clocks.create", "{${made},\"kind\":\"time_of_day\",\"utc_offset_minutes\":0,\"format\":\"ms\"}").contains("'format'")
     assert apt_refused("clocks.create", "{\"clock\":\"3\",\"name\":\" A\",\"kind\":\"count_up\"}").contains("'name'")
+}
+
+test "zone clocks: agents name a zone and a wall time, and wrong arguments are named" {
+    let made = "\"clock\":\"3\",\"name\":\"A\""
+    let at = freemix.protocol.ClockDeskWall { date: .Some(freemix.protocol.ClockDeskDate { year: 2027, month: 3, day: 28 }), hour: 20, minute: 0 }
+    for (args, kind) in [("\"kind\":\"zone_time\",\"zone\":\"Europe/Madrid\"", freemix.protocol.ClockDeskKind.ZoneTime { zone: "Europe/Madrid" }),
+        ("\"kind\":\"until_time\",\"zone\":\"UTC\",\"at\":\"2027-03-28T20:00\",\"overrun\":true", .ZoneTarget { zone: "UTC", at, overrun: true }),
+        ("\"kind\":\"since_time\",\"zone\":\"UTC\",\"at\":\"2027-03-28T20:00\"", .ZoneTarget { zone: "UTC", at, up: true })] {
+        assert apt_change("clocks.create", "{${made},${args}}") == .Some(.ProductionClock { operation: .Create {
+            definition: freemix.protocol.ClockDeskDefinition { clock: 3, name: "A", kind: kind.clone() } } })
+    }
+    assert apt_refused("clocks.create", "{${made},\"kind\":\"zone_time\"}").contains("'zone'")
+    assert apt_refused("clocks.create", "{${made},\"kind\":\"zone_time\",\"zone\":\"../x\"}").contains("'zone'")
+    assert apt_refused("clocks.create", "{${made},\"kind\":\"until_time\",\"zone\":\"UTC\",\"at\":\"8pm\"}").contains("'at'")
+    assert apt_refused("clocks.create", "{${made},\"kind\":\"count_up\",\"zone\":\"UTC\"}").contains("'zone'")
+}
+
+test "deck clocks: agents choose a replay deck or a recording" {
+    let made = "\"clock\":\"3\",\"name\":\"A\""
+    for (args, kind) in [("\"kind\":\"replay_deck\",\"deck\":2,\"remaining\":true", freemix.protocol.ClockDeskKind.ReplayDeck { deck: .Some(2), remaining: true }),
+        ("\"kind\":\"replay_deck\"", .ReplayDeck {}), ("\"kind\":\"recorder\",\"recorder\":1", .Recorder { slot: 1 }), ("\"kind\":\"iso_recording\"", .IsoTake)] {
+        assert apt_change("clocks.create", "{${made},${args}}") == .Some(.ProductionClock { operation: .Create {
+            definition: freemix.protocol.ClockDeskDefinition { clock: 3, name: "A", kind: kind.clone() } } })
+    }
+    assert apt_refused("clocks.create", "{${made},\"kind\":\"replay_deck\",\"deck\":3}").contains("'deck'")
+    assert apt_refused("clocks.create", "{${made},\"kind\":\"recorder\"}").contains("'recorder'")
 }
 
 test "agent production: cue answers are paged and keep exact numbers" {
@@ -235,6 +268,36 @@ test "agent production: feed answers follow the page that was asked for" {
     assert apt_read("feeds.sources", "{}", apt_feeds(.Sources { start: 0, total: 1, rows: [source] })).contains("\"status\":\"stale\"")
     assert apt_read("feeds.sources", "{}", apt_feeds(.Refused { fault: .Denied })) == "error permission_denied"
     assert apt_read("feeds.sources", "{}", apt_feeds(.Taken { mapping: "lower", serial: 1 })) == "error invalid_reply"
+}
+
+priv fn apt_feed_ask(ask: freemix.protocol.FeedDeskAsk) -> Option<freemix.protocol.ClientMessage> {
+    .Some(.FeedDeskRequest(freemix.protocol.FeedDeskRequest { request_id: "q", ask: ask.clone() }))
+}
+
+test "data live: agents preview a row, read diagnostics, refresh and select" {
+    let target = "\"mapping\":\"lower\",\"run\":\"${APT_BIG}\",\"input\":\"7\",\"generation\":\"4\",\"serial\":\"2\""
+    let order = freemix.protocol.FeedDeskOrder { run: APT_BIG, mapping: "lower", input: freemix.protocol.WireInputId { value: 7 }, generation: 4, serial: 2, change: .Refresh }
+    assert apt_ask("data.refresh", "{${target}}") == apt_feed_ask(.Change { order: order.clone() })
+    order.change = .Row { row: 5 }
+    assert apt_ask("data.select", "{${target},\"row\":5}") == apt_feed_ask(.Change { order: order.clone() })
+    order.change = .Key { column: .None, value: "Ana" }
+    assert apt_ask("data.select", "{${target},\"value\":\"Ana\"}") == apt_feed_ask(.Change { order })
+    assert apt_ask("data.preview", "{\"mapping\":\"lower\"}") == apt_feed_ask(.Preview { mapping: "lower", row: .None })
+    for bad in ["{${target}}", "{${target},\"row\":5,\"value\":\"Ana\"}", "{\"mapping\":\"lower\",\"row\":5}"] {
+        assert apt_refused("data.select", bad).starts_with("invalid_argument:")
+    }
+    let preview = freemix.protocol.FeedDeskPreview { mapping: "lower", asked: .Some(3), ready: true, row: .Some(3), rows: 9, stale: false, writes: true, more_fields: 0,
+        fields: [freemix.protocol.FeedDeskValue { field: 1, name: "Home", status: "mapped", value: .Some("Águilas"), shown: .Some("Reds") }] }
+    let reply = apt_feeds(.Preview { preview: preview.clone() })
+    let got = apt_read("data.preview", "{\"mapping\":\"lower\",\"row\":3}", reply)
+    assert got.contains("\"value\":\"Águilas\"") && got.contains("\"shown\":\"Reds\"") && got.contains("\"writes\":true")
+    assert apt_read("data.preview", "{\"mapping\":\"lower\"}", reply) == "error invalid_reply"
+    assert apt_read("feeds.mappings", "{}", reply) == "error invalid_reply"
+    let detail = freemix.protocol.FeedDeskSourceDetail { fault: .Some("timeout"), revision: 1, rows: 2, columns: 3, age_ms: .Some(40_000), reads: 4, failures: 5,
+        refused_pushes: 0, reading: false, next_read_ms: .Some(900), failed_ms: .Some(100), alarm: .Some(true) }
+    let page = apt_feeds(.Sources { start: 0, total: 1, rows: [freemix.protocol.FeedDeskSource { id: "scores", kind: "postgres", status: "unavailable", detail: .Some(detail) }] })
+    let health = apt_read("data.sources", "{}", page)
+    for part in ["\"fault\":\"timeout\"", "\"last_failure_ms\":\"100\"", "\"next_read_ms\":\"900\"", "\"alarm\":true"] { assert health.contains(part) }
 }
 
 test "agent production: script answers never hold text, variables or tickets" {

@@ -1,0 +1,131 @@
+namespace freemix_rtc_probe
+
+// Just enough HTTP/1.1 for one local test page: nonblocking, one request per connection, bounded.
+// Not a server for anything else.
+
+priv const MAX_CONNECTIONS: u64 = 16
+priv const MAX_REQUEST: u64 = 262_144
+priv const CONNECTION_MS: u64 = 5_000
+
+/// `fd` is a raw descriptor, wrapped again for each call (see `freemix.transport`).
+priv struct Conn {
+    fd: i32
+    since_ms: u64
+    got: std.bytes.Bytes
+    reply: std.bytes.Bytes
+    sent: u64 = 0
+    answered: bool = false
+    done: bool = false
+}
+
+priv struct Asked {
+    /// Which connection to answer.
+    at: u64
+    line: str
+    head: str
+    body: str
+    /// The body as it came, for requests that are not text.
+    raw: Vec<u8>
+}
+
+priv struct HttpSide {
+    listener: i32
+    conns: Vec<Conn>
+}
+
+priv fn close_raw(raw: i32) needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_http(h: HttpSide) needs { std.sys.Net } {
+    for c in h.conns { close_raw(c.fd) }
+    close_raw(h.listener)
+}
+
+priv fn accept_one(listener: i32) -> Option<i32> needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(listener)
+    let got: Option<i32> = try {
+        let peer = std.sys.Net.accept_nonblocking(fd)?
+        Option.Some(std.os.into_raw(move peer))
+    } catch { _ => Option.None }
+    let _ = std.os.into_raw(move fd)
+    got
+}
+
+/// Bytes read; `.None` when nothing is waiting, 0 at the end or on a failure.
+priv fn read_raw(raw: i32, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let got: Option<u64> = try { Option.Some(std.sys.Net.recv_upto(fd, mut into, 16_384)?) } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { Option.None } else { Option.Some(0) }
+    }
+    let _ = std.os.into_raw(move fd)
+    got
+}
+
+priv fn write_raw(raw: i32, bytes: std.bytes.Bytes, from: u64) -> Option<u64> needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let sent: Option<u64> = try { Option.Some(std.sys.Net.send_from(fd, bytes, from)?) } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { Option.Some(0) } else { Option.None }
+    }
+    let _ = std.os.into_raw(move fd)
+    sent
+}
+
+/// The request once it is whole.
+priv fn whole_request(at: u64, bytes: [u8]) -> Option<Asked> {
+    let head: u64 = 0
+    while head + 4 <= bytes.len && bytes[head..head + 4] != b"\r\n\r\n" { head += 1 }
+    if head + 4 > bytes.len { return .None }
+    let length: u64 = 0
+    let top = std.text.from_utf8_lossy(bytes[0..head])
+    let lines = top.split("\r\n")
+    for line in lines {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("content-length:") { length = std.num.parse_u64(lower[15..].trim()) ?? 0 }
+    }
+    if length > MAX_REQUEST || bytes.len < head + 4 + length { return .None }
+    let raw = bytes[head + 4..head + 4 + length].to_vec()
+    .Some(Asked { at, line: lines[0].clone(), head: top, body: std.text.from_utf8_lossy(raw.view_of()), raw })
+}
+
+/// Accepts, reads and writes what it can now, and returns requests that became whole.
+priv fn http_step(mut h: HttpSide, now_ms: u64) -> Vec<Asked> needs { std.sys.Net } {
+    let keep: Vec<Conn> = []
+    for c in h.conns {
+        if c.done || now_ms > c.since_ms + CONNECTION_MS { close_raw(c.fd) } else { keep.push(c.clone()) }
+    }
+    h.conns = keep
+    while h.conns.len() < MAX_CONNECTIONS && accept_one(h.listener) is .Some(raw) {
+        let fd: std.os.Fd = std.os.from_raw(raw)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let _ = std.os.into_raw(move fd)
+        h.conns.push(Conn { fd: raw, since_ms: now_ms, got: std.bytes.Bytes.new(), reply: std.bytes.Bytes.new() })
+    }
+    let out: Vec<Asked> = []
+    for i in 0..h.conns.len() {
+        if h.conns[i].answered {
+            match write_raw(h.conns[i].fd, h.conns[i].reply, h.conns[i].sent) {
+                .Some(n) => { h.conns[i].sent += n }
+                .None => { h.conns[i].done = true }
+            }
+            if h.conns[i].sent >= h.conns[i].reply.len() { h.conns[i].done = true }
+            continue
+        }
+        let got = read_raw(h.conns[i].fd, mut h.conns[i].got) ?? { continue }
+        if got == 0 || h.conns[i].got.len() > MAX_REQUEST {
+            h.conns[i].done = true
+            continue
+        }
+        if whole_request(i, h.conns[i].got.view_of()) is .Some(asked) { out.push(asked.clone()) }
+    }
+    out
+}
+
+priv fn http_answer(mut h: HttpSide, at: u64, status: str, kind: str, body: str) { http_answer_bytes(mut h, at, status, kind, std.bytes.of_str(body)) }
+
+priv fn http_answer_bytes(mut h: HttpSide, at: u64, status: str, kind: str, body: [u8]) {
+    h.conns[at].reply.push_str("HTTP/1.1 ${status}\r\nContent-Type: ${kind}\r\nContent-Length: ${body.len}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+    h.conns[at].reply.push_bytes(body)
+    h.conns[at].answered = true
+}

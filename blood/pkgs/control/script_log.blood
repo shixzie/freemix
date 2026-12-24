@@ -1,0 +1,98 @@
+namespace freemix.control
+
+// What each script run did, for operators and agents (RC-010, RC-011). It
+// lives as long as the process and is bounded, so a run that never ends only
+// pushes out its own old lines.
+
+priv const MAX_LOG_LINES: u64 = 1_024
+priv const MAX_LOG_LINES_PER_RUN: u64 = 128
+
+pub struct ScriptLog {
+    priv lines: Vec<freemix.protocol.ScriptLogLine> = []
+    priv last: u64 = 0
+    /// Runs that started and have not been seen to end.
+    priv open: Vec<(u64, u64)> = []
+}
+
+pub fn ScriptLog.note(mut log: ScriptLog, run: u64, script: u64, frame: u64, kind: str, text: str = "") {
+    log.last += 1
+    log.lines.push(freemix.protocol.ScriptLogLine { line: log.last, run, script, frame, kind: kind.clone(), text: script_log_text(text) })
+    let own: u64 = 0
+    let oldest: Option<u64> = .None
+    for i in 0..log.lines.len() {
+        if log.lines[i].run != run { continue }
+        own += 1
+        if oldest.is_none() { oldest = .Some(i) }
+    }
+    if own > MAX_LOG_LINES_PER_RUN && oldest is .Some(i) { let _ = log.lines.try_remove(i) }
+    else if log.lines.len() > MAX_LOG_LINES { let _ = log.lines.try_remove(0) }
+}
+
+/// At most the wire's length, cut between characters, without control ones.
+priv fn script_log_text(text: str) -> str {
+    let out = ""
+    for c: u32 in text.chars() {
+        if out.len() + 4 > freemix.protocol.MAX_SCRIPT_LOG_BYTES { break }
+        if c < 32 || (c >= 0x7f && c < 0xa0) { out.push(" ") } else { out.push_scalar(c) }
+    }
+    if out.trim().is_empty() { "" } else { out }
+}
+
+/// Notes the runs that began, and those that somebody stopped, since the
+/// last call.
+pub fn ScriptLog.follow(mut log: ScriptLog, grants: freemix.engine.ScriptGrants, frame: u64) {
+    if log.open.is_empty() && grants.rows.is_empty() { return }
+    let gone: Vec<(u64, u64)> = []
+    for row in log.open { if grants.index(row.0).is_none() { gone.push(row) } }
+    for row in gone {
+        log.note(row.0, row.1, frame, "stopped")
+        log.close(row.0)
+    }
+    for grant in grants.rows {
+        if (log.open.any { row => row.0 == grant.run }) { continue }
+        log.open.push((grant.run, grant.script))
+        log.note(grant.run, grant.script, frame, "started")
+    }
+}
+
+priv fn ScriptLog.close(mut log: ScriptLog, run: u64) {
+    for i in 0..log.open.len() {
+        if log.open[i].0 == run {
+            let _ = log.open.try_remove(i)
+            return
+        }
+    }
+}
+
+/// What an accepted part did.
+pub fn ScriptLog.part(mut log: ScriptLog, part: freemix.engine.ScriptPart) {
+    for line in part.logs { log.note(part.run, part.script, part.frame, "said", line) }
+    let count = part.actions.len()
+    if count > 0 && !(part.next is .Fault { .. }) {
+        log.note(part.run, part.script, part.frame, "acted", if count == 1 { "1 action" } else { "${count} actions" })
+    }
+    match part.next {
+        .Done => {
+            log.note(part.run, part.script, part.frame, "done")
+            log.close(part.run)
+        },
+        .Wait { due_frame, .. } => if part.actions.is_empty() || part.module.is_none() {
+            log.note(part.run, part.script, part.frame, "waits", "until frame ${due_frame}")
+        },
+        .Fault { detail } => {
+            log.note(part.run, part.script, part.frame, "failed", if part.problem.is_empty() { detail } else { "${detail}: ${part.problem}" })
+            log.close(part.run)
+        },
+    }
+}
+
+/// The oldest lines above `after`, of `script` if one is named.
+pub fn ScriptLog.page(log: ScriptLog, script: Option<u64>, after: u64) -> freemix.protocol.ScriptLogPage {
+    let out: Vec<freemix.protocol.ScriptLogLine> = []
+    for row in log.lines {
+        if row.line <= after || (script is .Some(wanted) && wanted != row.script) { continue }
+        if out.len() == freemix.protocol.MAX_SCRIPT_LOG_LINES { return freemix.protocol.ScriptLogPage { lines: out, more: true } }
+        out.push(row.clone())
+    }
+    freemix.protocol.ScriptLogPage { lines: out, more: false }
+}

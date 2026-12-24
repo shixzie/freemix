@@ -1,0 +1,389 @@
+namespace freemix.gateway
+
+// Live tally for browsers (RC-014). Tally is a state and not a log, so nothing
+// is ever queued here: a frame is made from the newest board at the moment a
+// viewer may have one. A viewer confirms what it has shown. Until it does, at
+// most TALLY_WINDOW frames are on their way to it, and whatever changes in the
+// meantime reaches it as one frame.
+
+/// Pages open at once, over all sessions.
+pub const MAX_TALLY_VIEWERS: u64 = 32
+/// Pages of one sign-in. A further one replaces the oldest.
+pub const MAX_TALLY_PAGES: u64 = 4
+/// Frames sent but not yet confirmed.
+pub const TALLY_WINDOW: u64 = 4
+/// A viewer that confirms nothing for this long is dropped.
+pub const TALLY_ACK_MS: u64 = 10_000
+/// Longest silence of a healthy stream.
+pub const TALLY_BEAT_MS: u64 = 1_500
+/// A board older than this is not shown as current.
+pub const TALLY_FRESH_MS: u64 = 2_000
+/// Rights are checked again this often while a stream is open.
+pub const TALLY_CHECK_MS: u64 = 1_000
+priv const TALLY_READ_MS: u64 = 10
+priv const TALLY_RETRY_MS: u64 = 1_000
+priv const TALLY_FRAME_BYTES: u64 = 32_768
+priv const TALLY_NAME_CHARS: u64 = 64
+
+/// All that a tally page learns about an input.
+@derive(Eq, Show)
+pub struct TallyRow {
+    pub input: u64
+    pub name: str
+    pub program: bool
+    pub preview: bool
+}
+
+/// A signed-in page that asked for the stream. Holds a token: no Show or JSON.
+pub struct TallyJoin {
+    pub session: str
+    pub token: str
+    pub caller: freemix.ingress.CallerContext
+    /// When the sign-in ends.
+    pub until_ms: u64
+    /// The one input to follow, or 0 for all.
+    pub focus: u64
+    /// The last frame this page had before it lost its stream.
+    pub last: str
+}
+
+priv struct TallyViewer {
+    id: u64
+    join: TallyJoin
+    /// The request that carries the stream, or 0 until it is claimed.
+    request: u64 = 0
+    greeted: bool = false
+    /// The board version last compared, and what the page was last sent.
+    seen: u64 = 0
+    shown: str = ""
+    sent: u64 = 0
+    acked: u64 = 0
+    /// Since when the oldest unconfirmed frame is waiting.
+    waiting_ms: u64 = 0
+    beat_ms: u64 = 0
+    check_ms: u64 = 0
+    /// Why the stream has to end.
+    ending: str = ""
+}
+
+priv struct TallyHub {
+    /// Differs between runs, so that an old frame's id is never taken for a
+    /// new one. Without it no page resumes.
+    run: str
+    next: u64 = 1
+    offered: u64 = 0
+    viewers: Vec<TallyViewer> = []
+    rows: Vec<TallyRow> = []
+    /// The rows are those of the last successful read.
+    known: bool = false
+    version: u64 = 0
+    published_ms: u64 = 0
+    read_ms: u64 = 0
+    closed: bool = false
+}
+
+priv fn tally_find(hub: TallyHub, request: u64) -> Option<u64> {
+    if request == 0 { return .None }
+    for i in 0..hub.viewers.len() { if hub.viewers[i].request == request { return .Some(i) } }
+    .None
+}
+
+priv fn tally_drop(mut hub: TallyHub, id: u64) { hub.viewers.retain { v => v.id != id } }
+
+/// Whether another page fits. The oldest page of the same sign-in makes room.
+priv fn tally_room(hub: TallyHub, session: str) -> bool {
+    if hub.closed { return false }
+    if hub.viewers.len() < MAX_TALLY_VIEWERS { return true }
+    let own: u64 = 0
+    for v in hub.viewers { if v.join.session == session { own += 1 } }
+    own >= MAX_TALLY_PAGES
+}
+
+/// Registers a page whose rights were checked. `tally_claim` must follow at
+/// once, on the same thread; an offer without one is forgotten.
+priv fn tally_offer(mut hub: TallyHub, join: TallyJoin, now_ms: u64) -> bool {
+    hub.offered = 0
+    hub.viewers.retain { v => v.request != 0 }
+    if !tally_room(hub, join.session) { return false }
+    // Nobody has watched, so the last board may be from long ago.
+    if hub.viewers.is_empty() {
+        hub.known = false
+        hub.published_ms = 0
+        hub.read_ms = 0
+        hub.version += 1
+    }
+    let own: u64 = 0
+    let oldest: u64 = 0
+    for v in hub.viewers {
+        if v.join.session != join.session { continue }
+        if own == 0 { oldest = v.id }
+        own += 1
+    }
+    if own >= MAX_TALLY_PAGES { tally_drop(mut hub, oldest) }
+    let id = hub.next
+    hub.next += 1
+    hub.offered = id
+    hub.viewers.push(TallyViewer {
+        id, join: join.clone(), waiting_ms: now_ms, beat_ms: now_ms.saturating_add(TALLY_BEAT_MS),
+        check_ms: now_ms.saturating_add(TALLY_CHECK_MS),
+    })
+    true
+}
+
+priv fn tally_claim(mut hub: TallyHub, request: u64) -> bool {
+    let id = hub.offered
+    hub.offered = 0
+    if id == 0 || request == 0 { return false }
+    for i in 0..hub.viewers.len() {
+        if hub.viewers[i].id == id {
+            hub.viewers[i].request = request
+            return true
+        }
+    }
+    false
+}
+
+priv fn tally_leave(mut hub: TallyHub, request: u64) {
+    if request != 0 { hub.viewers.retain { v => v.request != request } }
+}
+
+priv fn tally_end(mut hub: TallyHub, request: u64, why: str) {
+    let .Some(i) = tally_find(hub, request) else { return }
+    hub.viewers[i].ending = why.clone()
+}
+
+priv fn tally_sign_out(mut hub: TallyHub, session: str) {
+    for i in 0..hub.viewers.len() {
+        if hub.viewers[i].join.session == session { hub.viewers[i].ending = "signed_out" }
+    }
+}
+
+/// The page showed every frame up to `seen`. False if there is no such stream.
+priv fn tally_ack(mut hub: TallyHub, session: str, id: u64, seen: u64, now_ms: u64) -> bool {
+    for i in 0..hub.viewers.len() {
+        if hub.viewers[i].id != id { continue }
+        if hub.viewers[i].join.session != session || seen > hub.viewers[i].sent { return false }
+        if seen > hub.viewers[i].acked {
+            hub.viewers[i].acked = seen
+            hub.viewers[i].waiting_ms = now_ms
+        }
+        return true
+    }
+    false
+}
+
+priv fn tally_due(hub: TallyHub, now_ms: u64) -> bool {
+    !hub.closed && !hub.viewers.is_empty() && now_ms >= hub.read_ms
+}
+
+/// `None` when the show could not be read.
+priv fn tally_publish(mut hub: TallyHub, rows: Option<Vec<TallyRow>>, now_ms: u64) {
+    hub.read_ms = now_ms.saturating_add(TALLY_READ_MS)
+    hub.published_ms = now_ms
+    match rows {
+        .Some(next) => {
+            if hub.known && hub.rows == next { return }
+            hub.rows = next.clone()
+            hub.known = true
+        }
+        .None => {
+            if !hub.known { return }
+            hub.known = false
+        }
+    }
+    hub.version += 1
+}
+
+/// The token to check again, once per TALLY_CHECK_MS.
+priv fn tally_check(mut hub: TallyHub, request: u64, now_ms: u64) -> Option<(str, freemix.ingress.CallerContext)> {
+    let .Some(i) = tally_find(hub, request) else { return .None }
+    if now_ms >= hub.viewers[i].join.until_ms {
+        hub.viewers[i].ending = "signed_out"
+        return .None
+    }
+    if now_ms < hub.viewers[i].check_ms { return .None }
+    hub.viewers[i].check_ms = now_ms.saturating_add(TALLY_CHECK_MS)
+    .Some((hub.viewers[i].join.token.clone(), hub.viewers[i].join.caller))
+}
+
+/// Program wins: an input on both is on air.
+priv fn tally_light_word(row: TallyRow) -> str {
+    if row.program { "program" } else if row.preview { "preview" } else { "idle" }
+}
+
+priv fn tally_short_name(name: str) -> str {
+    let out = std.text.Builder.new()
+    let count: u64 = 0
+    for c in name.chars() {
+        if count == TALLY_NAME_CHARS { break }
+        let _ = out.push_scalar(c)
+        count += 1
+    }
+    out.to_str()
+}
+
+/// The part of a frame that depends on the show. One line, and bounded: inputs
+/// that do not fit are left out and `more` says so.
+priv fn tally_state(rows: [TallyRow], focus: u64) -> str {
+    let out = "\"inputs\":["
+    let more = false
+    let first = true
+    for row in rows {
+        if focus != 0 && row.input != focus { continue }
+        let item = "{\"id\":${row.input},\"name\":${std.json.encode(tally_short_name(row.name))},\"light\":\"${tally_light_word(row)}\"}"
+        if out.len() + item.len() > TALLY_FRAME_BYTES {
+            more = true
+            break
+        }
+        if !first { out.push(",") }
+        out.push(item)
+        first = false
+    }
+    out.push("],\"more\":${more}")
+    out
+}
+
+priv fn tally_frame_id(run: str, focus: u64, version: u64) -> str { "${run}-${focus}-${version}" }
+
+/// Writes at most one frame to `out`. `Done` and `Abort` also end the viewer.
+priv fn tally_step(mut hub: TallyHub, request: u64, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    let .Some(i) = tally_find(hub, request) else { return .Done }
+    let viewer = hub.viewers[i].id
+    if hub.closed || !hub.viewers[i].ending.is_empty() {
+        let why = if hub.closed { "stopping" } else { hub.viewers[i].ending.clone() }
+        http.sse_event(mut out, "end", "", "{\"why\":\"${why}\"}")
+        tally_drop(mut hub, viewer)
+        return .Done
+    }
+    let open = hub.viewers[i].sent - hub.viewers[i].acked
+    if open > 0 && now_ms >= hub.viewers[i].waiting_ms.saturating_add(TALLY_ACK_MS) {
+        tally_drop(mut hub, viewer)
+        return .Abort
+    }
+    if !hub.viewers[i].greeted {
+        hub.viewers[i].greeted = true
+        out.push_str("retry: ${TALLY_RETRY_MS}\n\n")
+    }
+    if open >= TALLY_WINDOW { return .Wait }
+    // The first read of the show is at most one tick away.
+    if hub.published_ms == 0 { return .Wait }
+
+    let focus = hub.viewers[i].join.focus
+    let current = hub.known && now_ms < hub.published_ms.saturating_add(TALLY_FRESH_MS)
+    let number = hub.viewers[i].sent + 1
+    let head = "{\"viewer\":${viewer},\"n\":${number}"
+    let sent = false
+    // An unreadable or old board is unknown, whatever it last said.
+    if !current {
+        if hub.viewers[i].shown != "unknown" {
+            http.sse_event(mut out, "unknown", "", "${head}}")
+            hub.viewers[i].shown = "unknown"
+            hub.viewers[i].seen = 0
+            sent = true
+        }
+    } else if hub.viewers[i].seen != hub.version {
+        hub.viewers[i].seen = hub.version
+        let id = if hub.run.is_empty() { "" } else { tally_frame_id(hub.run, focus, hub.version) }
+        let state = tally_state(hub.rows.view_of(), focus)
+        if hub.viewers[i].sent == 0 && !id.is_empty() && hub.viewers[i].join.last == id {
+            // The page still has exactly this state, but may not show it
+            // before it knows that it is current.
+            http.sse_event(mut out, "same", id, "${head}}")
+            hub.viewers[i].shown = state
+            sent = true
+        } else if state != hub.viewers[i].shown {
+            http.sse_event(mut out, "state", id, "${head},${state}}")
+            hub.viewers[i].shown = state
+            sent = true
+        }
+    }
+    if !sent && now_ms >= hub.viewers[i].beat_ms {
+        // Browsers hide comments from the page, and the page has to notice a
+        // silent line, so the heartbeat is a small event as well.
+        out.push_str(": beat\n")
+        http.sse_event(mut out, "beat", "", "${head}}")
+        sent = true
+    }
+    if sent {
+        if open == 0 { hub.viewers[i].waiting_ms = now_ms }
+        hub.viewers[i].sent = number
+        hub.viewers[i].beat_ms = now_ms.saturating_add(TALLY_BEAT_MS)
+    }
+    .Wait
+}
+
+/// What the gateway's pages and streams share about live tally.
+pub shareable service TallyDesk default TallyDesk.Off {
+    fn enabled() -> bool
+    fn room(session: str) -> bool
+    fn offer(join: TallyJoin, now_ms: u64) -> bool
+    fn claim(request: u64) -> bool
+    fn holds(request: u64) -> bool
+    fn ack(session: str, viewer: u64, seen: u64, now_ms: u64) -> bool
+    fn check(request: u64, now_ms: u64) -> Option<(str, freemix.ingress.CallerContext)>
+    fn step(request: u64, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep
+    fn end(request: u64, why: str)
+    fn leave(request: u64)
+    fn sign_out(session: str)
+    fn due(now_ms: u64) -> bool
+    fn publish(rows: Option<Vec<TallyRow>>, now_ms: u64)
+    fn viewers() -> u64
+    /// Ends every stream, for good.
+    fn close()
+}
+
+pub layer TallyDesk.Off: TallyDesk {
+    fn enabled() -> bool { false }
+    fn room(session: str) -> bool { false }
+    fn offer(join: TallyJoin, now_ms: u64) -> bool { false }
+    fn claim(request: u64) -> bool { false }
+    fn holds(request: u64) -> bool { false }
+    fn ack(session: str, viewer: u64, seen: u64, now_ms: u64) -> bool { false }
+    fn check(request: u64, now_ms: u64) -> Option<(str, freemix.ingress.CallerContext)> { .None }
+    fn step(request: u64, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep { .Done }
+    fn end(request: u64, why: str) {}
+    fn leave(request: u64) {}
+    fn sign_out(session: str) {}
+    fn due(now_ms: u64) -> bool { false }
+    fn publish(rows: Option<Vec<TallyRow>>, now_ms: u64) {}
+    fn viewers() -> u64 { 0 }
+    fn close() {}
+}
+
+priv fn tally_hub() -> std.sync.Mutex<TallyHub> needs { std.sys.Random } {
+    let run = nonce() ?? ""
+    std.sync.Mutex.new(TallyHub { run: if run.is_empty() { "" } else { run[0..16].clone() } })
+}
+
+pub layer TallyDesk.Live: TallyDesk needs { std.sys.Random } {
+    let state: std.sync.Mutex<TallyHub> = tally_hub()
+
+    fn enabled() -> bool { true }
+    fn room(session: str) -> bool { state.with { hub => tally_room(hub, session) } }
+    fn offer(join: TallyJoin, now_ms: u64) -> bool { state.with { mut hub => tally_offer(mut hub, join, now_ms) } }
+    fn claim(request: u64) -> bool { state.with { mut hub => tally_claim(mut hub, request) } }
+    fn holds(request: u64) -> bool { state.with { hub => tally_find(hub, request).is_some() } }
+    fn ack(session: str, viewer: u64, seen: u64, now_ms: u64) -> bool {
+        state.with { mut hub => tally_ack(mut hub, session, viewer, seen, now_ms) }
+    }
+    fn check(request: u64, now_ms: u64) -> Option<(str, freemix.ingress.CallerContext)> {
+        state.with { mut hub => tally_check(mut hub, request, now_ms) }
+    }
+    fn step(request: u64, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+        // The closure may not hold `out`, so the frame is made beside it.
+        let (step, frame) = state.with { mut hub =>
+            let made = std.bytes.Bytes.new()
+            let result = tally_step(mut hub, request, now_ms, mut made)
+            (result, move made)
+        }
+        out.push_bytes(frame.view_of())
+        step
+    }
+    fn end(request: u64, why: str) { state.with { mut hub => tally_end(mut hub, request, why) } }
+    fn leave(request: u64) { state.with { mut hub => tally_leave(mut hub, request) } }
+    fn sign_out(session: str) { state.with { mut hub => tally_sign_out(mut hub, session) } }
+    fn due(now_ms: u64) -> bool { state.with { hub => tally_due(hub, now_ms) } }
+    fn publish(rows: Option<Vec<TallyRow>>, now_ms: u64) { state.with { mut hub => tally_publish(mut hub, rows, now_ms) } }
+    fn viewers() -> u64 { state.with { hub => hub.viewers.len() } }
+    fn close() { state.with { mut hub => { hub.closed = true } } }
+}

@@ -30,10 +30,10 @@ priv fn apply_overlay_inclusion(mut show: ShowState, channel: u8, output: freemi
 }
 
 /// Whether a desk edit plays the channel. The other kind edits the project.
-pub fn OverlayDeskEdit.is_live(edit: OverlayDeskEdit) -> bool { !(edit.change is .Output { .. }) }
+pub fn OverlayDeskEdit.is_live(edit: OverlayDeskEdit) -> bool { !(edit.change is .Output { .. }) && !edit.edits_queue() }
 
 /// The edit that puts back what `edit` is about to change in `show`. `None`
-/// for a live edit, which has no undo.
+/// for a live edit, which has no undo, and for the queue, which has its own.
 pub fn overlay_inclusion_inverse(show: ShowState, edit: OverlayDeskEdit) -> Option<OverlayDeskEdit> {
     let .Output { output, .. } = edit.change else { return .None }
     let ch = show.switcher.overlay_channel(edit.channel)?

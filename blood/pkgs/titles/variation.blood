@@ -1,0 +1,460 @@
+namespace freemix.titles
+
+// Variable faces. A place on the axes gives each region of a variation store a
+// share between 0 and 1, and every value of the face then moves by the sum of
+// its regions' deltas, each times its share. Moves outlines (`gvar`, CFF2),
+// advances (`HVAR`), line metrics (`MVAR`), and kerning and anchors (GDEF).
+//
+// Not done: rules that swap glyphs along an axis (`FeatureVariations`) and
+// version 2 of `avar`.
+
+const MAX_FONT_AXES: u64 = 64
+/// Axis records that one place may have to look at, over all regions.
+const MAX_REGION_AXES: u64 = 262_144
+/// Points times rules that one glyph's variation may touch.
+const MAX_VARIED_POINTS: u64 = 1_048_576
+
+/// An item variation store at one place on the axes.
+struct DeltaStore {
+    store: u64
+    end: u64
+    scalars: Vec<f64>
+}
+
+/// What changes in a variable face away from its default instance.
+struct FontVariation {
+    /// Place on every axis, from -1 to 1.
+    shares: Vec<f64>
+    advances: Option<DeltaStore>
+    /// Maps glyphs to rows of `advances`; 0 uses the glyph's own number.
+    map: u64
+    /// Outline changes of a `glyf` face; 0 is none.
+    gvar: u64
+    gvar_end: u64
+}
+
+/// One axis of a variable face, such as `wght` or `wdth`.
+@derive(Eq, Show)
+pub struct TitleFontAxis {
+    pub tag: str
+    pub least: f64
+    pub normal: f64
+    pub most: f64
+}
+
+fn unsupported(move reason: str) -> TitleAssetError { TitleAssetError.FontUnsupported { reason } }
+
+/// The axes of `fvar`; none if any is malformed.
+fn font_axes(data: [u8], face: u64) -> Vec<TitleFontAxis> {
+    let out: Vec<TitleFontAxis> = []
+    let .Some((fvar, length)) = font_table(data, face, layout_tag("fvar")) else { return out }
+    let axes = fvar + be16(data, fvar + 4)
+    let count = be16(data, fvar + 8)
+    let size = be16(data, fvar + 10)
+    if length < 16 || size < 20 || count > MAX_FONT_AXES || axes + count * size > fvar + length { return out }
+    for i in 0..count {
+        let at = axes + i * size
+        let tag = ""
+        for k in 0..4u64 { tag.push(std.text.from_scalar(be8(data, at + k).to_u32())) }
+        let axis = TitleFontAxis { tag, least: fixed(data, at + 4), normal: fixed(data, at + 8), most: fixed(data, at + 12) }
+        if !(axis.least <= axis.normal && axis.normal <= axis.most) { return [] }
+        out.push(axis)
+    }
+    out
+}
+
+fn font_start(data: [u8]) -> u64 { if be32(data, 0) == 0x74746366 { be32(data, 12) } else { 0 } }
+
+/// The axes along which the face varies; none for a static one.
+pub fn TitleFont.axes(font: TitleFont) -> Vec<TitleFontAxis> { font_axes(font.data, font_start(font.data)) }
+
+/// A signed 16.16 number.
+fn fixed(data: [u8], at: u64) -> f64 { be16s(data, at).to_f64() + be16(data, at + 2).to_f64() / 65_536.0 }
+
+/// A value on an axis as -1 to 1, with 0 at the default, in steps of 1/16384.
+fn axis_share(value: f64, range: (f64, f64, f64)) -> f64 {
+    let share: f64 = if value < range.1 && range.1 > range.0 { (std.f64.max(value, range.0) - range.1) / (range.1 - range.0) }
+        else if value > range.1 && range.2 > range.1 { (std.f64.min(value, range.2) - range.1) / (range.2 - range.1) }
+        else { 0.0 }
+    round_i64(share * 16_384.0).to_f64() / 16_384.0
+}
+
+/// Bends an axis position by the face's `avar` map for axis `axis`.
+fn bent_share(data: [u8], face: u64, axis: u64, share: f64) -> f64 {
+    let .Some((avar, length)) = font_table(data, face, layout_tag("avar")) else { return share }
+    let end = avar + length
+    if length < 8 || be16(data, avar) != 1 || axis >= be16(data, avar + 6) { return share }
+    let at = avar + 8
+    for _ in 0..axis {
+        at += 2 + be16(data, at) * 4
+        if at + 2 > end { return share }
+    }
+    let count = be16(data, at)
+    if count < 2 || at + 2 + count * 4 > end { return share }
+    for i in 1..count {
+        let left = at + 2 + (i - 1) * 4
+        let from = f2dot14(data, left)
+        let to = f2dot14(data, left + 4)
+        if share > to && i + 1 < count { continue }
+        if share < from || to <= from { return share }
+        let low = f2dot14(data, left + 2)
+        let bent = low + (std.f64.min(share, to) - from) / (to - from) * (f2dot14(data, left + 6) - low)
+        return std.f64.clamp(round_i64(bent * 16_384.0).to_f64() / 16_384.0, -1.0, 1.0)
+    }
+    share
+}
+
+/// Every region's share at a place. The store has been checked.
+fn region_shares(data: [u8], store: u64, shares: [f64]) -> Vec<f64> fails { TitleAssetError } {
+    let regions = store + be32(data, store + 2)
+    let axes = be16(data, regions)
+    let count = be16(data, regions + 2)
+    if axes > MAX_FONT_AXES || axes * count > MAX_REGION_AXES { fail unsupported("too many variation regions") }
+    let out: Vec<f64> = Vec.with_capacity<f64>(count)
+    for i in 0..count {
+        let whole: f64 = 1.0
+        for k in 0..axes {
+            let at = regions + 4 + (i * axes + k) * 6
+            whole *= region_share(f2dot14(data, at), f2dot14(data, at + 2), f2dot14(data, at + 4), shares[k])
+        }
+        out.push(whole)
+    }
+    out
+}
+
+/// How far `here` reaches into a region along one axis. An axis that peaks at
+/// its default, or whose region is malformed, has no say.
+fn region_share(from: f64, peak: f64, to: f64, here: f64) -> f64 {
+    if peak == 0.0 || from > peak || peak > to || (from < 0.0 && to > 0.0) || here == peak { return 1.0 }
+    if here <= from || here >= to { 0.0 }
+        else if here < peak { (here - from) / (peak - from) }
+        else { (to - here) / (to - peak) }
+}
+
+/// The store at `store`, checked, with its shares at a place.
+fn delta_store(data: [u8], store: u64, end: u64, shares: [f64]) -> DeltaStore fails { TitleAssetError } {
+    check_item_store(data, store, end)?
+    if be16(data, store + be32(data, store + 2)) != shares.len() { fail unsupported("a VariationStore for other axes") }
+    DeltaStore { store, end, scalars: region_shares(data, store, shares)? }
+}
+
+/// Puts a variable face at the given values of its axes, by tag. An axis that
+/// is not named stands at its default, a value beyond an axis at its end, and
+/// tags the face lacks change nothing, so any static face stays as it is.
+pub fn TitleFont.set_axes(mut font: TitleFont, values: [(str, f64)]) fails { TitleAssetError } {
+    let face = font_start(font.data)
+    let axes = font_axes(font.data, face)
+    let shares: Vec<f64> = []
+    let moved = false
+    for i in 0..axes.len() {
+        let share: f64 = 0.0
+        for v in values {
+            if v.0 == axes[i].tag { share = bent_share(font.data, face, i, axis_share(v.1, (axes[i].least, axes[i].normal, axes[i].most))) }
+        }
+        if share != 0.0 { moved = true }
+        shares.push(share)
+    }
+    font.variation = .None
+    font.layout.vary = .None
+    let (hhea, _) = require_table(font.data, face, 0x68686561, "hhea", 36)?
+    font.ascent = be16s(font.data, hhea + 4)
+    font.descent = be16s(font.data, hhea + 6)
+    font.line_gap = std.num.max(be16s(font.data, hhea + 8), 0)
+    if font.cff is .Some(cff) && cff.store != 0 {
+        let scalars: Vec<f64> = if moved { delta_store(font.data, cff.store, font.data.len(), shares)?.scalars.clone() } else { [] }
+        font.cff = .Some(CffFont { scalars, ..cff.clone() })
+    }
+    if !moved { return }
+    let next = FontVariation { shares: shares.clone(), advances: .None, map: 0, gvar: 0, gvar_end: 0 }
+    if font_table(font.data, face, layout_tag("HVAR")) is .Some((hvar, length)) && length >= 20 && be16(font.data, hvar) == 1 {
+        let map = be32(font.data, hvar + 8)
+        if map >= length { fail unsupported("HVAR table") }
+        next.advances = .Some(delta_store(font.data, hvar + be32(font.data, hvar + 4), hvar + length, shares)?)
+        next.map = if map == 0 { 0 } else { hvar + map }
+    }
+    if font.cff is .None && font_table(font.data, face, layout_tag("gvar")) is .Some((gvar, length)) {
+        let glyphs = be16(font.data, gvar + 12)
+        let entry: u64 = if be16(font.data, gvar + 14) % 2 == 1 { 4 } else { 2 }
+        let tuples = be32(font.data, gvar + 8) + be16(font.data, gvar + 6) * shares.len() * 2
+        if length < 20 || be16(font.data, gvar) != 1 || be16(font.data, gvar + 4) != shares.len() || glyphs != font.glyph_count
+            || 20 + (glyphs + 1) * entry > length || tuples > length { fail unsupported("gvar table") }
+        next.gvar = gvar
+        next.gvar_end = gvar + length
+    }
+    if font_table(font.data, face, layout_tag("GDEF")) is .Some((gdef, length)) && length >= 18 && be32(font.data, gdef) >= 0x00010003 {
+        let store = be32(font.data, gdef + 14)
+        if store != 0 { font.layout.vary = .Some(delta_store(font.data, gdef + store, gdef + length, shares)?) }
+    }
+    font.variation = .Some(move next)
+    font.vary_metrics(face, shares)?
+}
+
+/// Moves the line's height by `MVAR`.
+fn TitleFont.vary_metrics(mut font: TitleFont, face: u64, shares: [f64]) fails { TitleAssetError } {
+    let .Some((mvar, length)) = font_table(font.data, face, layout_tag("MVAR")) else { return }
+    let size = be16(font.data, mvar + 6)
+    let count = be16(font.data, mvar + 8)
+    let store = be16(font.data, mvar + 10)
+    if length < 12 || be16(font.data, mvar) != 1 || store == 0 || count == 0 { return }
+    if size < 8 || 12 + size * count > length { fail unsupported("MVAR table") }
+    let deltas = delta_store(font.data, mvar + store, mvar + length, shares)?
+    let ascent = font.ascent
+    let descent = font.descent
+    for i in 0..count {
+        let at = mvar + 12 + i * size
+        let tag = be32(font.data, at)
+        let by = round_i64(deltas.delta(font.data, be16(font.data, at + 4), be16(font.data, at + 6)))
+        if tag == layout_tag("hasc") { ascent += by }
+        if tag == layout_tag("hdsc") { descent += by }
+        if tag == layout_tag("hlgp") { font.line_gap = std.num.max(font.line_gap + by, 0) }
+    }
+    if ascent <= 0 || ascent - descent < 16 { fail unsupported("unusable MVAR metrics") }
+    font.ascent = ascent
+    font.descent = descent
+}
+
+/// Puts a variable face at a weight of the usual 1 to 1000 scale.
+fn TitleFont.set_weight(mut font: TitleFont, weight: u64) fails { TitleAssetError } {
+    font.set_axes([("wght", weight.to_f64())])?
+}
+
+/// How much one glyph's advance changes, in font units.
+fn TitleFont.advance_delta(font: TitleFont, v: FontVariation, glyph: u64) -> i64 {
+    let .Some(store) = v.advances else {
+        if v.gvar == 0 { return 0 }
+        // Without `HVAR` the outline's own changes say it, by two points.
+        let .Some(moved) = font.varied_points(glyph) else { return 0 }
+        let n = moved.len()
+        return half_up(moved[n - 3].0 - moved[n - 4].0)
+    }
+    let outer: u64 = 0
+    let inner = glyph
+    if v.map != 0 {
+        let format = be8(font.data, v.map + 1)
+        let long = be8(font.data, v.map) == 1
+        let count = if long { be32(font.data, v.map + 2) } else { be16(font.data, v.map + 2) }
+        if count == 0 { return 0 }
+        let size = format / 16 % 4 + 1
+        let at = v.map + (if long { 6u64 } else { 4 }) + std.num.min(glyph, count - 1) * size
+        if at + size > store.end { return 0 }
+        let entry = be_sized(font.data, at, size)
+        let bits = format % 16 + 1
+        outer = entry >> bits
+        inner = entry & ((1u64 << bits) - 1)
+    }
+    half_up(store.delta(font.data, outer, inner))
+}
+
+/// To the nearest whole number, halves up, as others round the new advance.
+fn half_up(value: f64) -> i64 { std.f64.floor(value + 0.5).to_i64() }
+
+/// The change that a row of the store asks for. A row that it does not hold
+/// changes nothing.
+fn DeltaStore.delta(v: DeltaStore, data: [u8], outer: u64, inner: u64) -> f64 {
+    if outer >= be16(data, v.store + 6) { return 0.0 }
+    let list = v.store + be32(data, v.store + 8 + outer * 4)
+    let long = be16(data, list + 2) >= 32_768
+    let words = be16(data, list + 2) % 32_768
+    let regions = be16(data, list + 4)
+    if list == v.store || inner >= be16(data, list) || words > regions { return 0.0 }
+    let narrow: u64 = if long { 2 } else { 1 }
+    let row = regions * narrow + words * narrow
+    let at = list + 6 + regions * 2 + inner * row
+    if at + row > v.end { return 0.0 }
+    let sum: f64 = 0.0
+    for i in 0..regions {
+        let size = if i < words { narrow * 2 } else { narrow }
+        let which = be16(data, list + 6 + i * 2)
+        if which < v.scalars.len() { sum += signed_of(data, at, size) * v.scalars[which] }
+        at += size
+    }
+    if std.f64.abs(sum) > 65_536.0 { 0.0 } else { sum }
+}
+
+fn signed_of(data: [u8], at: u64, size: u64) -> f64 {
+    let raw = be_sized(data, at, size).to_f64()
+    let turn: f64 = if size == 4 { 4_294_967_296.0 } else if size == 2 { 65_536.0 } else { 256.0 }
+    if raw * 2.0 >= turn { raw - turn } else { raw }
+}
+
+// ------------------------------- outlines -------------------------------
+
+/// The plain points of a `glyf` glyph, or a place for each of its parts, and
+/// where its contours end.
+fn TitleFont.varied_points(font: TitleFont, glyph: u64) -> Option<Vec<(f64, f64)>> {
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    let ends: Vec<u64> = []
+    if font.outline_at(glyph) is .Some(base) {
+        let contours = be16s(font.data, base)
+        if contours < 0 {
+            let at = base + 10
+            let more = true
+            while more && xs.len() < MAX_GLYPH_COMPONENTS {
+                let flags = be16(font.data, at)
+                xs.push(0.0)
+                ys.push(0.0)
+                at += 4 + component_size(flags)
+                more = (flags & 32) != 0
+            }
+        } else if contours > 0 {
+            let .Some(found) = font.simple_points(base, contours.to_u64()) else { return .None }
+            for p in found.points {
+                xs.push(p.x)
+                ys.push(p.y)
+            }
+            ends = found.ends.clone()
+        }
+    }
+    font.point_deltas(glyph, xs, ys, ends)
+}
+
+/// How far each point of a glyph moves, followed by its four phantom points:
+/// left and right of the advance, then top and bottom. Without contours,
+/// points that a rule leaves out stay where they are.
+fn TitleFont.point_deltas(font: TitleFont, glyph: u64, xs: [f64], ys: [f64], ends: [u64]) -> Option<Vec<(f64, f64)>> {
+    let .Some(v) = font.variation else { return .None }
+    if v.gvar == 0 || glyph >= font.glyph_count { return .None }
+    let data = font.data.view_of()
+    let count = xs.len() + 4
+    let out: Vec<(f64, f64)> = Vec.filled(count, (0.0, 0.0))
+    let long = be16(data, v.gvar + 14) % 2 == 1
+    let first = v.gvar + be32(data, v.gvar + 16)
+    let from = first + (if long { be32(data, v.gvar + 20 + glyph * 4) } else { be16(data, v.gvar + 20 + glyph * 2) * 2 })
+    let to = first + (if long { be32(data, v.gvar + 24 + glyph * 4) } else { be16(data, v.gvar + 22 + glyph * 2) * 2 })
+    if to <= from + 4 || to > v.gvar_end { return .Some(out) }
+    let axes = v.shares.len()
+    let rules = be16(data, from) % 4_096
+    let body = from + be16(data, from + 2)
+    let shared: Option<Vec<u64>> = .None
+    if be16(data, from) >= 32_768 {
+        let (points, next) = packed_points(data, body, to, count)
+        shared = points
+        body = next
+    }
+    let header = from + 4
+    let left = MAX_VARIED_POINTS
+    for _ in 0..rules {
+        if header + 4 > to || left < count { return .Some(out) }
+        left -= count
+        let size = be16(data, header)
+        let index = be16(data, header + 2)
+        let peak = header + 4
+        header += 4
+        if index >= 32_768 { header += axes * 2 } else { peak = v.gvar + be32(data, v.gvar + 8) + index % 4_096 * axes * 2 }
+        let between = header
+        let inner = (index & 0x4000) != 0
+        if inner { header += axes * 4 }
+        if header > to || peak + axes * 2 > v.gvar_end { return .Some(out) }
+        let share: f64 = 1.0
+        for k in 0..axes {
+            let top = f2dot14(data, peak + k * 2)
+            let low = if inner { f2dot14(data, between + k * 2) } else { std.f64.min(top, 0.0) }
+            let high = if inner { f2dot14(data, between + (axes + k) * 2) } else { std.f64.max(top, 0.0) }
+            // Outside its region, zero included, a rule does nothing.
+            if top != 0.0 && v.shares[k] == 0.0 { share = 0.0 }
+            share *= region_share(low, top, high, v.shares[k])
+        }
+        let at = body
+        body += size
+        if body > to { return .Some(out) }
+        if share == 0.0 { continue }
+        let points = shared.clone()
+        if (index & 0x2000) != 0 {
+            let (own, next) = packed_points(data, at, body, count)
+            points = own
+            at = next
+        }
+        let touched = if points is .Some(list) { list.len() } else { count }
+        let (dx, then) = packed_deltas(data, at, body, touched)
+        let (dy, _) = packed_deltas(data, then, body, touched)
+        let .Some(list) = points else {
+            for i in 0..count { out[i] = (out[i].0 + dx[i] * share, out[i].1 + dy[i] * share) }
+            continue
+        }
+        let moves: Vec<Option<(f64, f64)>> = Vec.filled(count, .None)
+        for i in 0..list.len() {
+            if list[i] < count { moves[list[i]] = .Some((dx[i], dy[i])) }
+        }
+        let start: u64 = 0
+        for end in ends {
+            spread_moves(mut moves, xs, ys, start, end)
+            start = end
+        }
+        for i in 0..count {
+            if moves[i] is .Some(m) { out[i] = (out[i].0 + m.0 * share, out[i].1 + m.1 * share) }
+        }
+    }
+    .Some(out)
+}
+
+/// Point numbers that a rule names, `None` for all, and what follows them.
+fn packed_points(data: [u8], from: u64, end: u64, most: u64) -> (Option<Vec<u64>>, u64) {
+    let count = if from < end { be8(data, from) } else { 0 }
+    let at = from + 1
+    if count == 0 { return (.None, at) }
+    if count >= 128 {
+        count = count % 128 * 256 + be8(data, at)
+        at += 1
+    }
+    let out: Vec<u64> = []
+    let point: u64 = 0
+    while out.len() < count && at < end {
+        let control = be8(data, at)
+        at += 1
+        for _ in 0..control % 128 + 1 {
+            if out.len() >= count || at >= end { break }
+            let size: u64 = if control >= 128 { 2 } else { 1 }
+            point += be_sized(data, at, size)
+            at += size
+            out.push(point)
+        }
+    }
+    // Numbers past the glyph's own are skipped where they are used.
+    let _ = most
+    (.Some(out), at)
+}
+
+/// `count` numbers, with zeros for any that are missing.
+fn packed_deltas(data: [u8], from: u64, end: u64, count: u64) -> (Vec<f64>, u64) {
+    let out: Vec<f64> = Vec.with_capacity<f64>(count)
+    let at = from
+    while out.len() < count && at < end {
+        let control = be8(data, at)
+        at += 1
+        let size: u64 = if control >= 128 { 0 } else if control >= 64 { 2 } else { 1 }
+        for _ in 0..control % 64 + 1 {
+            if out.len() >= count || at + size > end { break }
+            out.push(if size == 0 { 0.0 } else { signed_of(data, at, size) })
+            at += size
+        }
+    }
+    while out.len() < count { out.push(0.0) }
+    (out, at)
+}
+
+/// Moves the points of one contour that a rule leaves out along with the
+/// nearest ones it names, before and after them.
+fn spread_moves(mut moves: Vec<Option<(f64, f64)>>, xs: [f64], ys: [f64], start: u64, end: u64) {
+    let named: Vec<u64> = []
+    for i in start..end { if moves[i].is_some() { named.push(i) } }
+    let n = named.len()
+    if n == 0 || n == end - start { return }
+    for k in 0..n {
+        let a = named[k]
+        let b = named[(k + 1) % n]
+        let from = moves[a] ?? (0.0, 0.0)
+        let to = moves[b] ?? (0.0, 0.0)
+        let i = if a + 1 < end { a + 1 } else { start }
+        while i != b {
+            moves[i] = .Some((spread(xs[i], xs[a], xs[b], from.0, to.0), spread(ys[i], ys[a], ys[b], from.1, to.1)))
+            i = if i + 1 < end { i + 1 } else { start }
+        }
+    }
+}
+
+fn spread(here: f64, a: f64, b: f64, da: f64, db: f64) -> f64 {
+    if a == b { return if da == db { da } else { 0.0 } }
+    let (low, high, dl, dh) = if a < b { (a, b, da, db) } else { (b, a, db, da) }
+    if here <= low { dl } else if here >= high { dh } else { dl + (here - low) / (high - low) * (dh - dl) }
+}

@@ -533,7 +533,7 @@ fn studio_apply_event(
     if payload is .SceneLayoutChanged { .. } | .TitleChanged { .. } | .MixerChanged { .. } |
         .MicAutomixChanged { .. } | .CueChanged { .. } | .AnimationChanged { .. } | .PluginDeskChanged { .. } |
         .VirtualSetChanged { .. } | .SceneLifecycleChanged { .. } | .GradeChanged { .. } | .DspChanged { .. } |
-        .TriggerEditChanged { .. } {
+        .TriggerEditChanged { .. } | .DrawDeskChanged { .. } {
         if model.engine != .Some(event.cursor.engine.clone()) || revision <= model.revision ||
             revision - model.revision != 1 || (try freemix.protocol.validate_event_message(event)).is_err() {
             return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Invalid editor update"] }
@@ -1038,6 +1038,7 @@ pub enum StudioMsg {
     RecordStop(u8)
     StreamStart(u64)
     StreamStop(u64)
+    OutputGroup(freemix.protocol.OutputGroupCommand)
     ConfigureLiveLan(freemix.protocol.LiveLanSettings)
     Bank(freemix.protocol.BankCommand)
     Inputs(freemix.protocol.InputCommand)
@@ -1944,6 +1945,7 @@ pub fn update(model: StudioModel, msg: StudioMsg) -> UiStep {
         .RecordStop(slot) => studio_queue_record(model, slot, false),
         .StreamStart(target) => studio_queue_stream(model, target, true),
         .StreamStop(target) => studio_queue_stream(model, target, false),
+        .OutputGroup(command) => studio_queue_group(model, command),
         .Bank(operation) => queue_bank(model, operation),
         .Inputs(operation) => queue_input_edit(model, operation),
         .Playlist(operation) => queue_playlist(model, operation),
@@ -2122,6 +2124,32 @@ fn studio_queue_record(model: StudioModel, slot: u8, active: bool) -> UiStep {
         }
         .None => studio_step_refused(updated, [notice ?? "refused".clone()]),
     }
+}
+
+/// Shows what was asked for at once. A refused member is put right by the
+/// snapshot that follows its receipt.
+fn studio_queue_group(model: StudioModel, group: freemix.protocol.OutputGroupCommand) -> UiStep {
+    if studio_gate(model).control_refusal(.Transition) is .Some(reason) {
+        return studio_step_refused(model, [switching_refusal_text(reason)])
+    }
+    if (try group.validate()).is_err() { return studio_step_refused(model, ["a group names 1 to 7 different outputs".clone()]) }
+    let (updated, command, notice) = studio_queue(model.clone(), .OutputGroup { operation: group.clone() }, .None)
+    let .Some(cmd) = command else { return studio_step_refused(updated, [notice ?? "refused".clone()]) }
+    let next = updated.clone()
+    if group.action != .Retry {
+        let on = group.action == .Start
+        for output in group.outputs {
+            match output {
+                .Stream { target } => {
+                    for row in mut next.streams { if row.target == target.value { row.desired_running = on } }
+                }
+                .Recorder { slot } => {
+                    for row in mut next.recordings { if row.slot == slot.value { row.desired_active = on } }
+                }
+            }
+        }
+    }
+    studio_step_ok(next, [cmd], [])
 }
 
 fn studio_queue_stream(model: StudioModel, target: u64, running: bool) -> UiStep {

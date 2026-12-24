@@ -1,0 +1,27 @@
+namespace freemix.protocol
+
+test "surface profiles: the control surface desk crosses the wire whole and refuses unprintable words" {
+    let row = SurfaceDeskRow { device: "desk", kind: "fader", control: "bend.1", target: "strip.1", touch: "note.1.104", motor: true }
+    for action in [SurfaceDeskAction.List { from: 96 }, .Learn { midi: "X-Touch" }, .LearnEnd, .Bind { version: "a", row: row.clone() },
+        .Unbind { version: "a", device: "desk", kind: "fader", control: "bend.1" }, .Device { version: "a", id: "desk", midi: "X", role: "audio" },
+        .Remove { version: "a", id: "desk" }, .Profile { version: "a", profile: "x-touch", id: "desk", midi: "X", operator: true, skip: 8 }] {
+        let request = SurfaceDeskRequest { request_id: "r", action: action.clone() }
+        assert decode_client_line(encode_client_line(.SurfaceDeskRequest(request.clone()))?)? == .SurfaceDeskRequest(request)
+    }
+    assert (try SurfaceDeskRequest { request_id: "r", action: .Learn { midi: "a\nb" } }.validate()).is_err()
+    let server = ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }
+    let message = SurfaceDeskMessage { server, request_id: "a", version: "v", file: "saved", running: true, rows: [row], total: 1, ports: .Some(["X-Touch"]),
+        learning: .Some("X-Touch"), heard: [SurfaceDeskHeard { control: "cc.1.16", kind: "encoder", style: "sign-bit", sure: true, seen: 4 }] }
+    assert decode_server_line(encode_server_line(.SurfaceDesk(message.clone()))?)? == .SurfaceDesk(message.clone())
+    assert (try SurfaceDeskMessage { file: "gone", ..message.clone() }.validate()).is_err()
+    assert (try SurfaceDeskMessage { total: 0, ..message }.validate()).is_err()
+}
+
+test "surface profiles: the longest page of rows fits on one line" {
+    let row = SurfaceDeskRow { device: "\"".repeat(64), kind: "screen", control: "mackie-extender", target: "strip.18446744073709551615 ".repeat(8), touch: "note.16.127" }
+    let ports: Vec<str> = []
+    for _ in 0..MAX_SURFACE_DESK_PORTS { ports.push("\"".repeat(128)) }
+    let message = SurfaceDeskMessage { server: ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }, request_id: "a", version: "v",
+        file: "saved", running: true, rows: Vec.filled(MAX_SURFACE_DESK_ROWS, row), total: 96, ports: .Some(ports) }
+    assert encode_server_line(.SurfaceDesk(message))?.len() <= MAX_LINE_BYTES
+}

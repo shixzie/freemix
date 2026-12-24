@@ -1,0 +1,125 @@
+namespace freemix_journal_probe
+
+// The command stream. Step `n` of a seed is a function of the seed, `n` and
+// the show before it, so an authority without a disk can produce it again.
+
+priv enum Step {
+    Edit(freemix.protocol.CommandMessage)
+    /// An action outside of the project, with a durable reservation.
+    Replay(freemix.protocol.CommandMessage)
+    Iso(freemix.protocol.IsoControlRequest)
+}
+
+priv fn mix(seed: u64, n: u64) -> u64 {
+    let x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(n.wrapping_mul(0xbf58_476d_1ce4_e5b9))
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    x ^ (x >> 31)
+}
+
+priv fn step_key(seed: u64, n: u64) -> str { "k-${seed}-${n}" }
+
+priv fn wire(id: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value: id } }
+
+priv fn has_input(show: freemix.engine.ShowState, id: u64) -> bool { show.inputs.any { row => row.id.value == id } }
+
+priv fn scene_step(show: freemix.engine.ShowState, r: u64, n: u64) -> freemix.protocol.CommandPayload {
+    let last = show.scenes[show.scenes.len() - 1].id.value
+    let request: freemix.protocol.SceneLifecycleRequest = if r % 3 == 0 && show.scenes.len() > 1 {
+        .Remove { scene: freemix.protocol.WireSceneId { value: last } }
+    } else if r % 3 == 1 && show.scenes.len() < 5 {
+        .Create { name: .Some("Scene ${n}") }
+    } else { .Rename { scene: freemix.protocol.WireSceneId { value: 5 }, name: "Studio ${n}" } }
+    .SceneLifecycle { request }
+}
+
+priv fn layer_step(r: u64, n: u64) -> freemix.protocol.CommandPayload {
+    let id = freemix.protocol.WireSceneLayerId { value: (1 + r % 3).to_u32() }
+    let change: freemix.protocol.WireLayerChange = if r % 2 == 0 {
+        .Add { index: 0, layer: freemix.protocol.WireSceneLayer {
+            id, name: "Layer ${n}", enabled: true, opacity: 255, z_order: 0,
+            source: .Input { input: wire(4) }, crop: .None, mask: .None, key: .None, effects: [],
+            geometry: freemix.protocol.WireLayerGeometry { x: 0, y: 0, width: 100, height: 100, quarter_turns: 0,
+                tilt_millidegrees: 0, anchor_x: 5_000, anchor_y: 5_000 },
+        } }
+    } else { .ZOrder { z_order: (r % 7).to_i32() } }
+    .Scene { edit: freemix.protocol.SceneEdit { scene: freemix.protocol.WireSceneId { value: 5 },
+        operation: .Layer { layer: id, change, continues: false, gesture: 0 } } }
+}
+
+priv fn history_step(show: freemix.engine.ShowState, r: u64) -> freemix.protocol.CommandPayload {
+    let undo = show.history.undo.len()
+    let redo = show.history.redo.len()
+    if redo > 0 && r % 2 == 0 { return .Redo { expected_edit: show.history.redo[redo - 1].edit } }
+    if undo > 0 { return .Undo { expected_edit: show.history.undo[undo - 1].edit } }
+    .Cut
+}
+
+priv fn payload_at(show: freemix.engine.ShowState, r: u64, n: u64) -> freemix.protocol.CommandPayload {
+    match n % 20 {
+        0 => .SelectPreview { input: wire(2 + r % 3) },
+        1 => .Cut,
+        2 => .Inputs { operation: .Rename { input: wire(3), name: "Camera ${n}" } },
+        3 | 12 => scene_step(show, r, n),
+        4 => {
+            let id = 20 + r % 3
+            .Inputs { operation: if has_input(show, id) { .Remove { inputs: [wire(id)] } } else {
+                .Create { input: wire(id), name: "Return ${id}", source: .ProgramFeed } } }
+        },
+        5 => .OverlayDesk { operation: freemix.protocol.OverlayDeskCommand {
+            channel: freemix.protocol.WireOverlayChannelId { number: 1 },
+            operation: .Appearance { position: if r % 2 == 0 { .TopRight } else { .BottomLeft },
+                border: if r % 3 == 0 { .ThinWhite } else { .ThickWhite } } } },
+        6 => .ListEdit { operation: freemix.protocol.ListEditCommand { input: 1, operation: .Rename { item: 7, title: .Some("Part ${n}") } } },
+        7 => .CueEdit { operation: .Rename { list: 1, name: "Act ${n}" } },
+        8 => .Grade { operation: freemix.protocol.GradeDeskCommand { operation: .Set { target: .Program,
+            values: freemix.protocol.GradeDeskValues { exposure: (r % 900).to_i32(), contrast: 1_200, saturation: 800, temperature: 5_000, tint: 30 } } } },
+        9 | 13 => history_step(show, r),
+        10 => .Shortcut { operation: if show.shortcuts.len() > 1 { .Remove { shortcut: 2 } } else {
+            .Create { shortcut: 2, spec: freemix.protocol.ShortcutSpec { name: "Two", enabled: true, osc: .None,
+                key: freemix.protocol.parse_shortcut_key("F2"),
+                action: .Actions([.Take { input: .Some(.Preview), effect: .Cut, duration_frames: 0 }]) } } } },
+        11 => .Mixer { operation: .Strip { input: wire(2), change: .Mute { muted: r % 2 == 0 } } },
+        14 => .TitleDesign { operation: if has_input(show, 77) { .Edit { input: wire(77), edits: [.Rename { name: "Lower ${n}" }] } } else {
+            .Create { input: wire(77), name: "Lower", preset: .LowerThird, width: 1920, height: 1080, logo: .None } } },
+        // Refused by the engine: it must leave nothing behind.
+        15 => .SelectPreview { input: wire(99) },
+        16 => .Playlist { operation: .Set { loop_mode: .All, entries: [
+            freemix.protocol.WirePlaylistEntry { id: 10, input: wire(3), duration_frames: 10 + r % 90 }] } },
+        17 => layer_step(r, n),
+        _ => .Inputs { operation: .Color { input: wire(2), color: if r % 2 == 0 { .Some(.Teal) } else { .Some(.Red) } } },
+    }
+}
+
+priv fn step_at(core: freemix.control.ControlCore, seed: u64, n: u64) -> Step {
+    let r = mix(seed, n)
+    let key = step_key(seed, n)
+    if n % 20 == 18 && r % 2 == 0 {
+        return .Iso(freemix.protocol.IsoControlRequest { request_id: "r${n}", idempotency_key: key,
+            expected_revision: .None, deadline_ms: .None, command: .Start { run: 1 + r % 1000, after: n } })
+    }
+    let replay = n % 20 == 18
+    let payload: freemix.protocol.CommandPayload = if replay { .Replay { operation: .CaptureMarks { name: .None } } } else { payload_at(core.show(), r, n) }
+    let cmd = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: "r${n}", idempotency_key: key,
+        expected_revision: .Some(core.revision()), deadline_ms: .None, payload,
+    }
+    if replay { .Replay(cmd) } else { .Edit(cmd) }
+}
+
+/// A show with something for every family: a media list on input 1, a scene,
+/// a cue list and a shortcut.
+priv fn probe_project() -> freemix.model.Project fails { freemix.model.ModelError } {
+    let project = freemix.control.project_from_show(
+        freemix.model.Project.new(freemix.types.ProjectId { value: 9 }, "Probe")?, freemix.engine.ShowState.demo())
+    project.inputs[0].kind = .Media { asset_uri: "asset://media/one.mp4", playback: freemix.model.MediaPlaybackSettings {} }
+    project.media_lists = [freemix.model.MediaListEntry { input: project.inputs[0].id, list: freemix.model.MediaList { items: [
+        freemix.model.MediaListItem { id: 4, asset_uri: "asset://media/one.mp4", title: .Some("Opening") },
+        freemix.model.MediaListItem { id: 7, asset_uri: "asset://media/two.mp4", title: .None },
+    ], active: 4 } }]
+    project.scenes = [freemix.model.Scene { id: freemix.types.SceneId { value: 5 }, name: "Main" }]
+    project.cue_lists = [freemix.model.CueList { id: 1, name: "Main", cues: [
+        freemix.model.Cue { id: 1, name: "Cue 1", actions: [.Cut], auto_follow: false }] }]
+    project.shortcuts = [freemix.model.Shortcut { id: 1, name: "One", action: .Actions { actions: [.Cut] } }]
+    project
+}

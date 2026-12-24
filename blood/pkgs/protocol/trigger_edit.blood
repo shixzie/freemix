@@ -12,6 +12,26 @@ pub const MAX_TRIGGER_EDIT_CLOCK_BYTES: u64 = 64
 /// Room for one answer. Every rule a project can hold fits.
 pub const MAX_TRIGGER_EDIT_BYTES: u64 = 48 * 1024
 priv const MAX_TRIGGER_EDIT_ISSUE_BYTES: u64 = 32
+pub const MAX_TRIGGER_EDIT_MIX: u64 = 16
+pub const MAX_TRIGGER_EDIT_OUTPUT: u64 = 4
+
+/// A picture bus that can show the input.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TriggerEditPlace {
+    Program
+    /// 2 and up.
+    Mix { mix: u64 }
+    /// A logical output, whatever it shows.
+    Output { output: u64 }
+}
+
+priv fn TriggerEditPlace.is_valid(place: TriggerEditPlace) -> bool {
+    match place {
+        .Program => true,
+        .Mix { mix } => mix >= 2 && mix <= MAX_TRIGGER_EDIT_MIX,
+        .Output { output } => output >= 1 && output <= MAX_TRIGGER_EDIT_OUTPUT,
+    }
+}
 
 @derive(Eq, Show, std.Json)
 pub enum TriggerEditEvent {
@@ -26,6 +46,14 @@ pub enum TriggerEditEvent {
     CountdownTime { clock: str, value_ms: i64 }
     CountdownRemaining { clock: str, remaining_ms: i64 }
     ReplayCompleted
+    /// The guest whose voice the input carries.
+    CallConnected
+    CallDisconnected
+    /// The input became or stopped being the active speaker.
+    SpeakerStarted
+    SpeakerStopped
+    Entered { place: TriggerEditPlace }
+    Left { place: TriggerEditPlace }
 }
 
 @derive(Eq, Show, std.Json)
@@ -39,6 +67,10 @@ pub struct TriggerEditRule {
     pub cooldown_frames: u32 = 0
     /// Only with `TransitionIn` and `OverlayIn`.
     pub while_active: bool = false
+    /// Only sees events while the input is there. Not with `Entered` and
+    /// `Left`, which name their place. Absent on the wire without one, so
+    /// the fingerprint of older rules stays.
+    @std.Json(omit_empty: true) pub while_in: Option<TriggerEditPlace> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -114,6 +146,14 @@ pub fn TriggerEditRule.validate(rule: TriggerEditRule) fails { WireError } {
     if rule.cooldown_frames > MAX_TRIGGER_EDIT_FRAMES { fail bad_trigger("cooldown_frames") }
     if rule.while_active && !(rule.event is .TransitionIn | .OverlayIn) { fail bad_trigger("while_active") }
     check_trigger_event(rule.event)?
+    match rule.event {
+        .Entered { place } | .Left { place } => if !place.is_valid() { fail bad_trigger("place") },
+        _ => {},
+    }
+    if rule.while_in is .Some(place) {
+        let named = rule.event is .Entered { .. } | .Left { .. }
+        if !place.is_valid() || named || (place is .Program && rule.event is .TransitionOut) { fail bad_trigger("while_in") }
+    }
 }
 
 pub fn TriggerEditCommand.validate(command: TriggerEditCommand) fails { WireError } {

@@ -21,7 +21,7 @@ test "surface feedback: an encoder makes one revision a frame and motor and ring
     let core = su_core()
     provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         provide { OscNet, SuAuthority(core) } {
-            provide { ControlSurface.Live(config) } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
                 assert ControlSurface.open()? == 2
                 su_turn(1)
                 let _ = SuMidi.take()
@@ -57,7 +57,7 @@ test "surface feedback: a fader and an encoder in one frame both count" {
     let core = su_core()
     provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         provide { OscNet, SuAuthority(core) } {
-            provide { ControlSurface.Live(config) } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
                 let _ = ControlSurface.open()?
                 su_turn(1)
                 SuMidi.play(b"\xE0\x00\x40\xB0\x11\x02\x12\x41")
@@ -75,7 +75,7 @@ test "surface feedback: turns before a new connection or a stall do nothing, and
     let core = su_core()
     provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         provide { OscNet, SuAuthority(core) } {
-            provide { ControlSurface.Live(config) } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
                 let _ = ControlSurface.open()?
                 su_turn(1)
                 assert SuMidi.take().len() == 3
@@ -118,7 +118,7 @@ test "surface feedback: closing puts the tally lamps out and leaves the motor al
     let core = su_core()
     provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         provide { OscNet, SuPostBox, SuAuthority(core) } { provide { SuNet } {
-            provide { ControlSurface.Live(config) } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
                 let _ = ControlSurface.open()?
                 su_turn(1)
                 assert su_admin(.Cut, "cut")

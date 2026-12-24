@@ -143,11 +143,23 @@ pub struct ControlCore {
     /// Process-local capability and tally. Neither belongs in a project file.
     priv recorded_replay: Option<RecordedReplay> = .None
     priv native_inputs: Option<Vec<freemix.types.InputId>> = .None
+    /// What the host last read for a clock command's time zone.
+    priv clock_zones: Vec<ClockZoneAnswer> = []
+    /// What the system's files now say of saved zones that differ from them.
+    priv zones_now: Vec<freemix.clock.ZoneRules> = []
+    /// The show frame of the last comparison that a client asked for.
+    priv zones_asked: Option<u64> = .None
+    /// What the host read for a LUT import.
+    priv lut_file: Option<LutFileAnswer> = .None
     priv playlist_retry: Option<PlaylistRetry> = .None
     priv cue_retries: CueClockRetries = CueClockRetries {}
     /// Grants never survive a restart. Held runs require a fresh decision.
     priv script_grants: freemix.engine.ScriptGrants = freemix.engine.ScriptGrants {}
     priv script_held: freemix.engine.ScriptHeld = freemix.engine.ScriptHeld {}
+    /// Compiled modules and the memory of their runs.
+    priv script_modules: freemix.engine.ScriptModules = freemix.engine.ScriptModules {}
+    priv script_files: ScriptFiles = ScriptFiles {}
+    priv script_log: ScriptLog = ScriptLog {}
     /// Armed by this launch, outside of the editable project and history.
     priv input_watch: freemix.engine.InputTriggerWatch = freemix.engine.InputTriggerWatch.off()
     priv input_triggers: InputTriggers = InputTriggers.off()

@@ -1,0 +1,88 @@
+namespace freemix.live_sink
+
+// Outputs of 10 bits. `push` then takes P010: Y'CbCr 4:2:0, limited range, 10
+// bits in the high end of 16, exactly the codes that are encoded. FFmpeg gets
+// them labelled and only repacks them.
+
+/// What the codes given to `push` mean, and what the stream's tags say.
+@derive(Copy, Eq, Show)
+pub enum SinkDeep {
+    /// BT.709.
+    Sdr
+    /// BT.2020 with HLG.
+    Hlg
+    /// BT.2020 with PQ. No mastering display or light level is written, because a show has no such
+    /// figures; players then fall back to their own defaults.
+    Pq
+}
+
+/// Primaries, transfer and matrix by FFmpeg's names.
+pub fn SinkDeep.tags(d: SinkDeep) -> (str, str, str) {
+    match d {
+        .Sdr => ("bt709".clone(), "bt709".clone(), "bt709".clone())
+        .Hlg => ("bt2020".clone(), "arib-std-b67".clone(), "bt2020nc".clone())
+        .Pq => ("bt2020".clone(), "smpte2084".clone(), "bt2020nc".clone())
+    }
+}
+
+/// Bytes of one frame given to `push`.
+pub fn SinkSpec.frame_bytes(spec: SinkSpec) -> u64 {
+    if spec.deep.is_some() { spec.width * spec.height * 3 } else { spec.width * spec.height * 4 }
+}
+
+priv fn raw_format(spec: SinkSpec) -> str { if spec.deep.is_some() { "p010le" } else { "rgb0" } }
+
+/// The layout the encoder is given. VideoToolbox takes P010 itself.
+priv fn coded_format(spec: SinkSpec) -> str {
+    if spec.deep is .None { return "yuv420p" }
+    if spec.encoder == .HevcVideoToolbox { "p010le" } else { "yuv420p10le" }
+}
+
+/// The labels come first. FFmpeg 7.1 converts the matrix of an unlabelled picture when it is told to
+/// tag the output, so without them every colour would shift.
+priv fn deep_filter(spec: SinkSpec, deep: SinkDeep) -> str {
+    let (primaries, transfer, space) = deep.tags()
+    "setparams=range=tv:color_primaries=${primaries}:color_trc=${transfer}:colorspace=${space},format=${coded_format(spec)}"
+}
+
+priv fn add_deep_tags(mut args: Vec<str>, spec: SinkSpec) {
+    let .Some(deep) = spec.deep else { return }
+    let (primaries, transfer, space) = deep.tags()
+    add(mut args, ["-color_primaries", primaries, "-color_trc", transfer, "-colorspace", space, "-color_range", "tv"])
+}
+
+priv fn check_deep(spec: SinkSpec) fails { SinkError } {
+    if spec.deep is .None { return }
+    if spec.encoder == .VideoToolbox { bad("VideoToolbox encodes H.264 in 8 bits only; choose HEVC for 10 bits")? }
+    if spec.picture.is_some() { bad("a 10-bit output has the size of its source")? }
+    if spec.target is .Rtmp { .. } | .Cmaf { .. } { bad("10 bits are offered for recordings, SRT and HLS")? }
+}
+
+/// The spec's encoder with 10 bits, from `ffmpeg -h encoder=NAME`. A build may have the encoder
+/// without them.
+pub fn SinkCaps.has_deep(caps: SinkCaps, e: SinkEncoder) -> bool {
+    match e {
+        .X264 => caps.x264_ten
+        .X265 => caps.x265_ten
+        .HevcVideoToolbox => caps.hevc_videotoolbox_ten
+        .VideoToolbox => false
+    }
+}
+
+/// Whether an encoder's help lists `format` among its pixel formats.
+priv fn takes_format(help: str, format: str) -> bool {
+    for line in std.text.split(help, "\n") {
+        if !line.contains("Supported pixel formats:") { continue }
+        for word in std.text.split(line, " ") { if word.trim() == format { return true } }
+    }
+    false
+}
+
+priv fn encodes_ten(program: str, name: str, format: str) -> bool
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Clock } {
+    // Only a 10-bit output asks for this, so a failure here refuses no other.
+    match (try query(program, ["-hide_banner", "-h", "encoder=${name}"])) {
+        .Ok(run) => run.ok && takes_format(run.text, format)
+        .Err(_) => false
+    }
+}

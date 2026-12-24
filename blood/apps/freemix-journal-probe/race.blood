@@ -1,0 +1,16 @@
+namespace freemix_journal_probe
+
+/// Two processes store different documents under the same names. For each name
+/// it prints whether this writer has it. The script then reads the files.
+priv fn race(root: str, writer: str, rounds: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    for n in 0..rounds {
+        let text = "TITLE \"${writer}\"\nLUT_1D_SIZE 2\n0 0 0\n1 1 1\n"
+        let word: str = match (try freemix.persistence.store_lut(root, n + 1, text, false)) {
+            .Ok(_) => "won",
+            .Err(.LutAlreadyExists { .. }) => "lost",
+            .Err(e) => "failed ${e.message()}",
+        }
+        say("RACE ${n + 1} ${word}")
+    }
+    0
+}

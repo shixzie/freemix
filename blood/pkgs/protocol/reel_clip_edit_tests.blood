@@ -1,0 +1,39 @@
+namespace freemix.protocol
+
+priv fn rce_edit(clip: ReelClipRef, change: ReelClipChange) -> bool {
+    ReelOperation.Clip { edit: ReelClipEdit { reel: 1, clip, change } }.is_valid()
+}
+
+priv fn rce_capture(range: RecordedRange, inputs: Vec<WireInputId>) -> bool {
+    ReplayOperation.CaptureRecorded { range: range.clone(), inputs: inputs.clone(), name: .None }.is_valid()
+}
+
+test "clip identity: messages without IDs keep their exact bytes, and IDs are optional and unique" {
+    let old = "{\"event\":1,\"angle\":2,\"trim_in_frames\":0,\"trim_out_frames\":0,\"speed_percent\":100,\"reverse\":false,\"dissolve_frames\":0}"
+    let clip = std.json.decode<ReelClip>(old)?
+    assert clip.id is .None && std.json.encode(clip) == old
+    let named = ReelClip { id: .Some(7), ..clip }
+    assert std.json.encode(named) == "${old[0..old.len() - 1]},\"id\":7}" && std.json.decode<ReelClip>(std.json.encode(named))? == named
+    let spec = ReelSpec { id: 1, name: "R", clips: [named, ReelClip { id: .Some(8), ..clip }], music: .None }
+    spec.validate()?
+    assert spec.fingerprint() == spec.without_ids().fingerprint()
+    for bad in [7u64, 0, MAX_REEL_CLIP_ID + 1] {
+        spec.clips[1].id = .Some(bad)
+        assert (try spec.validate()).is_err()
+    }
+    let event = "{\"id\":3,\"name\":\"goal\",\"in_frame\":1,\"out_frame\":2,\"angles\":[1],\"complete\":true}"
+    let row = std.json.decode<ReplayEventStatus>(event)?
+    assert row.recorded is .None && std.json.encode(row) == event
+}
+
+test "clip identity: clip edits and recorded ranges are checked before they are sent" {
+    let clip = ReelClip { event: 1, angle: WireInputId { value: 2 }, trim_in_frames: 0, trim_out_frames: 0, speed_percent: 100, reverse: false, dissolve_frames: 9 }
+    assert rce_edit(.Id { id: 4 }, .Move { to: 63 }) && rce_edit(.Position { position: 0, fingerprint: 0 }, .Remove) && rce_edit(.Id { id: 4 }, .Replace { clip })
+    assert !rce_edit(.Id { id: 0 }, .Remove) && !rce_edit(.Id { id: MAX_REEL_CLIP_ID + 1 }, .Remove) && !rce_edit(.Id { id: 4 }, .Move { to: 64 })
+    assert !rce_edit(.Position { position: 64, fingerprint: 0 }, .Remove) && !rce_edit(.Id { id: 4 }, .Replace { clip: ReelClip { speed_percent: 33, ..clip } })
+    let range = RecordedRange { session: "20261224-100000-1-1", in_timecode: "10:00:00;00", out_timecode: "10:00:05;00" }
+    let one = WireInputId { value: 1 }
+    assert rce_capture(range, []) && rce_capture(range, [one]) && !rce_capture(range, [one, one]) && !rce_capture(range, [WireInputId { value: 0 }])
+    for bad in ["", "../x", "a/b", "a b"] { assert !rce_capture(RecordedRange { session: bad.clone(), ..range.clone() }, []) }
+    for bad in ["10:00:00;00", "10:00:0", "1000000000a", "aa:00:00:00"] { assert !rce_capture(RecordedRange { out_timecode: bad.clone(), ..range.clone() }, []) }
+}

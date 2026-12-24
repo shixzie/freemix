@@ -21,6 +21,8 @@ pub enum OutputTone { Quiet, Good, Warn, Bad }
 pub enum OutputAction {
     Record { slot: u8, on: bool }
     Stream { target: u64, on: bool }
+    /// Several outputs at once. The receipt names what became of each.
+    Group { command: freemix.protocol.OutputGroupCommand }
     LiveLan { settings: freemix.protocol.LiveLanSettings, base: freemix.protocol.LiveLanEntry }
     /// Saves (or with None clears) one multiview grid. `base` is the saved
     /// grid the operator started from: the edit is refused if it changed since.
@@ -683,13 +685,18 @@ priv fn receipt(mut s: OutputSession, result: freemix.protocol.CommandResult) {
     let label = sent.label.clone()
     s.sent = .None
     match result {
-        .Accepted { revision, scheduled_frame, .. } => {
+        .Accepted { revision, scheduled_frame, outputs, .. } => {
             s.accepted = revision
             s.model = freemix.ui.update(s.model, .CommandResult(.Accepted { id: local, revision, scheduled_frame })).model
             if sent.bar { s.bar.accepted() }
             if sent.unlogged { s.resync = true }
             file_receipt(mut s, sent.tag, .Accepted { revision })
-            if !sent.quiet { say(mut s, .Good, "${label}: accepted at revision ${revision}") }
+            if !outputs.is_empty() {
+                // Refused members were never shown as running, so read the show again.
+                let all = outputs.all { row => row.outcome.accepted() }
+                if !all { s.resync = true }
+                say(mut s, if all { .Good } else { .Warn }, "${label}: ${freemix.protocol.output_group_text(outputs)}")
+            } else if !sent.quiet { say(mut s, .Good, "${label}: accepted at revision ${revision}") }
         }
         .Rejected { code, message, fields, current_revision, retryable, reason, .. } => {
             s.model = freemix.ui.update(s.model, .CommandResult(.Rejected {
@@ -723,6 +730,7 @@ priv fn label_of(action: OutputAction) -> str {
     match action {
         .Record { slot, on } => if on { "Start recorder ${slot}" } else { "Stop recorder ${slot}" },
         .Stream { target, on } => if on { "Start stream ${target}" } else { "Stop stream ${target}" },
+        .Group { command } => "${match command.action { .Start => "Start", .Stop => "Stop", .Retry => "Retry" }} ${command.outputs.len()} outputs",
         .LiveLan { .. } => "LiveLAN settings",
         .Grid { slot, definition, .. } => if definition is .None { "Clear multiview ${slot}" } else { "Save multiview ${slot}" },
         .Point { target, .. } => "Preview from multiview ${target.slot}",
@@ -733,7 +741,7 @@ priv fn label_of(action: OutputAction) -> str {
         .Playlist { operation, .. } => match operation {
             .Set { .. } => "Save playlist", .Start { .. } => "Start playlist", .Stop => "Stop playlist",
             .Pause => "Pause playlist", .Resume => "Resume playlist", .Jump { entry } => "Take entry ${entry}",
-            .Next => "Next entry", .Previous => "Previous entry",
+            .Next => "Next entry", .Previous => "Previous entry", .Times { .. } => "Save timed starts",
         },
         .Scene { edit, .. } => edit.token().replace("_", " "),
         .Title { operation, .. } => match operation { .Fields { .. } => "Save title", .Take { .. } => "Take title", .OffAir { .. } => "Title off air" },
@@ -848,6 +856,7 @@ priv fn send_action(mut s: OutputSession, action: OutputAction, tag: Option<Edit
         }
         .Record { slot, on } => if on { .RecordStart(slot) } else { .RecordStop(slot) },
         .Stream { target, on } => if on { .StreamStart(target) } else { .StreamStop(target) },
+        .Group { command } => .OutputGroup(command.clone()),
         .LiveLan { settings, base } => {
             if s.model.has_view && s.model.live_lan != base {
                 say(mut s, .Warn, "${label}: not sent, another operator changed them; review and try again")

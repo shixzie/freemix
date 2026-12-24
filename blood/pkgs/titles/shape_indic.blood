@@ -8,6 +8,8 @@ const MAX_SYLLABLE_CLUSTERS: u64 = 16
 
 /// What a character does in a syllable. The blocks share one arrangement.
 fn syllable_role(ch: u32) -> u8 {
+    // The dotted circle stands for the letter a sign should have had.
+    if ch == DOTTED_CIRCLE { return ROLE_CONSONANT }
     if script_of(ch) != 0 && !is_syllabic(script_of(ch)) { return ROLE_NONE }
     let tamil = ch >= 0xB80 && ch < 0xC00
     if ch < 0x900 || (ch >= 0x980 && ch < 0xA80) || (ch >= 0xB00 && ch < 0xB80) || ch >= 0xC00 { return ROLE_NONE }

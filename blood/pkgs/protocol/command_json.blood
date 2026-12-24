@@ -64,10 +64,12 @@ priv enum AuthorCommandJson {
     Grade { operation: GradeDeskCommand }
     Dsp { operation: DspDeskCommand }
     TriggerEdit { operation: TriggerEditCommand }
+    DrawDesk { operation: DrawDeskCommand }
     CueEdit { operation: CueEditCommand }
     ListEdit { operation: ListEditCommand }
     TitleDesign { operation: TitleDesignCommand }
     OverlayDesk { operation: OverlayDeskCommand }
+    OutputGroup { operation: OutputGroupCommand }
 }
 
 priv fn author_command(move value: AuthorCommandJson) -> CommandPayload {
@@ -76,10 +78,12 @@ priv fn author_command(move value: AuthorCommandJson) -> CommandPayload {
         .Grade { operation } => .Grade { operation },
         .Dsp { operation } => .Dsp { operation },
         .TriggerEdit { operation } => .TriggerEdit { operation },
+        .DrawDesk { operation } => .DrawDesk { operation },
         .CueEdit { operation } => .CueEdit { operation },
         .ListEdit { operation } => .ListEdit { operation },
         .TitleDesign { operation } => .TitleDesign { operation },
         .OverlayDesk { operation } => .OverlayDesk { operation },
+        .OutputGroup { operation } => .OutputGroup { operation },
     }
 }
 
@@ -90,10 +94,12 @@ priv fn encode_author(value: CommandPayload, mut out: [u8], mut at: u64) {
         .Grade { operation } => .Grade { operation: operation.clone() },
         .Dsp { operation } => .Dsp { operation: operation.clone() },
         .TriggerEdit { operation } => .TriggerEdit { operation: operation.clone() },
+        .DrawDesk { operation } => .DrawDesk { operation: operation.clone() },
         .CueEdit { operation } => .CueEdit { operation: operation.clone() },
         .ListEdit { operation } => .ListEdit { operation: operation.clone() },
         .TitleDesign { operation } => .TitleDesign { operation: operation.clone() },
         .OverlayDesk { operation } => .OverlayDesk { operation },
+        .OutputGroup { operation } => .OutputGroup { operation: operation.clone() },
         _ => { assert false; return },
     }
     std.Json.to_json<AuthorCommandJson>(author, mut out, mut at)

@@ -48,6 +48,7 @@ pub fn command_result_from_receipt(
                 id: command_id.as_str()
                 revision: acceptance.revision.value
                 scheduled_frame: scheduled
+                outputs: if acceptance.result.is_empty() { [] } else { wire_group_results(acceptance.result[0].outputs) }
             }
         }
         .Rejected { command_id, rejection } => {
@@ -150,6 +151,7 @@ fn authorize_submit(
     if payload is .TitleDesign { .. } { design_access(caller)? }
     if payload is .ListEdit { operation } { list_edit_access(caller, operation)? }
     if payload is .OverlayDesk { operation } { overlay_desk_access(caller, operation)? }
+    if payload is .OutputGroup { operation } { return output_group_access(caller, operation) }
     if payload is .TriggerEdit { .. } && !freemix.protocol.trigger_edit_allows(caller.role, caller.web) {
         return .Err(trigger_forbidden())
     }
@@ -403,6 +405,12 @@ pub fn control_submit_at(
             }
         }
     }
+    if cmd.payload is .SetScript { spec, .. } && script_author_refusal(caller, spec.source) is .Some(refusal) {
+        return refused_result(cmd.id, refusal, core.revision())
+    }
+    if cmd.payload is .SetScript { spec, .. } && script_module_refusal(mut core, spec.source) is .Some(refusal) {
+        return refused_result(cmd.id, refusal, core.revision())
+    }
     if cmd.payload is .RunScript { script } {
         let actions: Vec<freemix.auth.Action> = []
         shortcut_script_actions(freemix.engine.authority_show_view(core.engine), script, mut actions)
@@ -447,7 +455,12 @@ pub fn control_submit_at(
     }
     let answer = submit_plan(mut core, intent, plan, now_ms)?
     if answer is .Accepted { .. } {
-        core.script_grants.capture(freemix.engine.authority_show_view(core.engine), caller.web)
+        core.script_grants.capture(freemix.engine.authority_show_view(core.engine), caller.web,
+            caller_script_capabilities(caller))
+        let frame = core.now_frame
+        core.script_log.follow(core.script_grants, frame)
+        core.script_modules.prune(core.script_grants)
+        load_script_modules(mut core)
     }
     move answer
 }
@@ -466,14 +479,17 @@ priv fn peer_plan(core: ControlCore, caller: freemix.ingress.CallerContext,
             .Ok(ControlCommandPlan { commands: [move command] })
         },
         .VirtualSet { operation } => virtual_desk_plan(show, caller, core.revision(), cmd.expected_revision, operation),
+        .ProductionClock { operation } => clock_desk_commands(operation, show, core.clock_zones),
+        .Playlist { operation: .Times { starts } } =>
+            .Ok(ControlCommandPlan { commands: [playlist_times_edit(starts, show, core.clock_zones)?] }),
         .SceneLifecycle { request } => {
             let edit = scene_lifecycle_plan(show, caller, core.revision(), cmd.expected_revision, request)?
             .Ok(ControlCommandPlan { commands: [.SceneLifecycle { edit: move edit }] })
         },
-        .Grade { operation } => grade_desk_plan(show, caller, core.revision(), cmd.expected_revision, operation),
+        .Grade { operation } => grade_desk_plan(show, caller, core.revision(), cmd.expected_revision, operation, core.lut_file),
         .Dsp { operation } => {
-            let edit = dsp_desk_plan(operation, show, caller, core.revision(), cmd.expected_revision)?
-            .Ok(ControlCommandPlan { commands: [.StripDsp { edit: move edit }] })
+            let command = dsp_desk_command(operation, show, caller, core.revision(), cmd.expected_revision)?
+            .Ok(ControlCommandPlan { commands: [move command] })
         },
         .TriggerEdit { operation } => {
             let edit = trigger_edit_plan(show, show.input_triggers, caller, core.revision(), cmd.expected_revision, operation)?
@@ -512,8 +528,10 @@ priv fn peer_plan(core: ControlCore, caller: freemix.ingress.CallerContext,
             let edit = plugin_desk_plan(operation, show, caller)?
             .Ok(ControlCommandPlan { commands: [.SetInputPlugins { edit: move edit }] })
         },
-        .Inputs { operation } if operation.adds_scene() =>
-            scene_input_plan(show, caller, core.revision(), cmd.expected_revision, operation),
+        .Inputs { operation } if operation.adds_scene() => {
+            scene_input_admission(caller, core.revision(), cmd.expected_revision)?
+            catalogue_plan(operation)
+        },
         _ => command_payload_to_engine_plan(cmd.payload, show, frame, caller.web),
     }
 }
@@ -638,6 +656,7 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                                 .Peer(.Grade { operation }) => grade_desk_audit(operation),
                                 .Peer(.Dsp { operation }) => dsp_desk_audit(operation),
                                 .Peer(.TriggerEdit { operation }) => trigger_edit_audit(operation),
+                                .Peer(.DrawDesk { operation }) => draw_desk_audit(operation),
                                 .Peer(.CueEdit { operation }) => cue_edit_audit(operation),
                                 .Peer(.ListEdit { operation }) => list_edit_audit(operation),
                                 .Peer(.OverlayDesk { operation }) => overlay_desk_audit(operation),
@@ -661,8 +680,12 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                                 .MicLaunch => "{\"operation\":\"mic_automix_launch\"}",
                             }
                             let base_revision = new_revision - 1
+                            let group = group_receipt_words(acceptance.result)
                             let mutation = try {
-                                freemix.persistence.ProjectPersistence.append_project(
+                                if !group.is_empty() {
+                                    freemix.persistence.ProjectPersistence.append_output_group(root, base_revision,
+                                        cmd.idempotency_key, cmd.id, payload_json, group, core.project_template, draft_project)?
+                                } else { freemix.persistence.ProjectPersistence.append_project(
                                     root.clone()
                                     base_revision
                                     cmd.idempotency_key.clone()
@@ -671,7 +694,7 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                                     target_frame
                                     core.project_template
                                     draft_project
-                                )?
+                                )? }
                             } catch {
                                 error => {
                                     failed_append(mut core, error)
@@ -737,26 +760,17 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                         id: accepted_id
                         revision: new_revision
                         scheduled_frame
+                        outputs: if acceptance.result.is_empty() { [] } else { wire_group_results(acceptance.result[0].outputs) }
                     }
                 }
+                // The engine changed nothing, so nothing is kept under the
+                // retry key: the corrected command may use it again. A kept
+                // refusal would also push accepted receipts out of the
+                // bounded record, and a restart forgot it anyway. Actions
+                // with a durable reservation never come this way.
                 .Rejected { .. } => {
-                    if !(cmd.origin is .Peer(_)) { return command_result_from_receipt(receipt_snapshot) }
-                    let committed = try {
-                        freemix.engine.commit(mut core.engine, prepared)?
-                    } catch {
-                        _ => {
-                            return simple_rejected(
-                                cmd.id.clone(),
-                                "revision_conflict".clone(),
-                                "commit authority became stale".clone(),
-                                core.revision(),
-                                true,
-                                Option.Some(freemix.protocol.RefusalCode.RevisionConflict),
-                            )
-                        }
-                    }
-                    core.now_ms = now_ms
-                    command_result_from_receipt(committed.receipt)
+                    if cmd.origin is .Peer(_) { core.now_ms = now_ms }
+                    command_result_from_receipt(receipt_snapshot)
                 }
             }
         }

@@ -1,0 +1,18 @@
+namespace freemix_verify
+
+test "catalogs: export and check of a folder" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("r/blood/pkgs/gateway")?
+        for dir in ["apps/freemix-cli", "pkgs/webui", "apps/freemixd", "pkgs/telestrator_web", "apps/freemix-studio", "pkgs/ui", "pkgs/desktop", "pkgs/routing"] { std.sys.Fs.make_dir_all("r/blood/${dir}")? }
+        let source = "fn tr(es: bool, english: str, spanish: str) {}\nfn a() { tr(es, \"<b>Stop $${s.n}</b>\", \"<b>Parar $${s.n}</b>\") }\n"
+        std.sys.Fs.write("r/blood/pkgs/gateway/pages.blood", std.bytes.of_str(source).view_of().to_vec())?
+        assert catalogs(["export", "out", "r"])?.contains("web: 1 messages, 1 in Spanish\n")
+        let spanish = std.sys.Fs.read_text("out/es.po")?
+        assert spanish.contains("#: pkgs/gateway/pages.blood:2\n") && spanish.contains("msgid \"Stop {n}\"\nmsgstr \"Parar {n}\"\n")
+        assert catalogs(["check", "out", "r"])? == "en.po: 1 of 1 messages translated\nes.po: 1 of 1 messages translated\n"
+        std.sys.Fs.write("out/es.po", std.bytes.of_str(spanish.replace("Parar {n}", "Parar {m}")).view_of().to_vec())?
+        let .Err(e) = (try catalogs(["check", "out", "r"])) else { assert false; return }
+        assert e.detail.ends_with("the values differ: expected {n}, found {m}")
+        assert (try catalogs(["import", "out"])).is_err()
+    }
+}

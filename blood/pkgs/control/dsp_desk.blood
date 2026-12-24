@@ -1,6 +1,7 @@
 namespace freemix.control
 
-// The strips' processing racks between the wire and the engine (AU-005).
+// The processing racks of the strips, Master and the aux buses between the wire
+// and the engine (AU-005).
 // Everything here is pure: it checks, plans and describes.
 
 /// Every edit is audio work. `ControlAudio` covers it.
@@ -129,18 +130,7 @@ priv fn dsp_change(operation: freemix.protocol.DspDeskOperation) -> freemix.engi
 /// refuse.
 pub fn dsp_desk_plan(command: freemix.protocol.DspDeskCommand, show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
     revision: u64, expected_revision: Option<u64>) -> Result<freemix.engine.StripDspEdit, ControlRefusal> {
-    dsp_desk_access(caller)?
-    if (try command.validate()) is .Err(why) {
-        let field = if why is .InvalidField { field, .. } { field.clone() } else { "dsp" }
-        return .Err(ControlRefusal.invalid(field, "invalid_dsp_command", "the processing command has an invalid ${field}"))
-    }
-    let .Some(expected) = expected_revision else {
-        return .Err(ControlRefusal.invalid("expected_revision", "missing_revision", "a processing command must name its revision"))
-    }
-    if expected != revision {
-        return .Err(dsp_refusal(.RevisionConflict, "expected_revision", "revision_conflict",
-            "the command is based on revision ${expected}, but the show is at ${revision}"))
-    }
+    dsp_desk_current(command, caller, revision, expected_revision)?
     let input = wire_input(command.input)?
     let .Some(index) = show.input_index(input) else {
         return .Err(dsp_refusal(.NotFound, "input", "unknown_input", "input ${input.value} is not part of this show"))
@@ -155,15 +145,63 @@ pub fn dsp_desk_plan(command: freemix.protocol.DspDeskCommand, show: freemix.eng
     .Ok(freemix.engine.StripDspEdit { input, generation: command.generation, change: dsp_change(command.operation) })
 }
 
+/// The same for a command that names a bus.
+priv fn dsp_bus_plan(command: freemix.protocol.DspDeskCommand, bus: freemix.protocol.DspDeskBus, show: freemix.engine.ShowState,
+    caller: freemix.ingress.CallerContext, revision: u64, expected_revision: Option<u64>) -> Result<freemix.engine.BusDspEdit, ControlRefusal> {
+    dsp_desk_current(command, caller, revision, expected_revision)?
+    let rack = dsp_bus_rack(show, bus)?
+    if dsp_desk_fingerprint(rack) != command.fingerprint {
+        return .Err(dsp_refusal(.Conflict, "fingerprint", "dsp_changed", "the bus's processing was changed; read it again"))
+    }
+    .Ok(freemix.engine.BusDspEdit { bus: bus.number(), change: dsp_change(command.operation) })
+}
+
+/// The one engine command for a processing command of either kind.
+pub fn dsp_desk_command(command: freemix.protocol.DspDeskCommand, show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
+    revision: u64, expected_revision: Option<u64>) -> Result<freemix.engine.EngineCommand, ControlRefusal> {
+    if command.bus is .Some(bus) { return .Ok(.BusDsp { edit: dsp_bus_plan(command, bus, show, caller, revision, expected_revision)? }) }
+    .Ok(.StripDsp { edit: dsp_desk_plan(command, show, caller, revision, expected_revision)? })
+}
+
+priv fn dsp_bus_rack(show: freemix.engine.ShowState, bus: freemix.protocol.DspDeskBus) -> Result<freemix.model.StripDsp, ControlRefusal> {
+    match show.bus_rack(bus.number()) {
+        .Some(rack) => .Ok(rack.clone()),
+        .None => .Err(dsp_refusal(.NotFound, "bus", "unknown_bus", "the mixer has no such bus")),
+    }
+}
+
+/// What every processing command has to be, whatever it is for.
+priv fn dsp_desk_current(command: freemix.protocol.DspDeskCommand, caller: freemix.ingress.CallerContext,
+    revision: u64, expected_revision: Option<u64>) -> Result<(), ControlRefusal> {
+    dsp_desk_access(caller)?
+    if (try command.validate()) is .Err(why) {
+        let field = if why is .InvalidField { field, .. } { field.clone() } else { "dsp" }
+        return .Err(ControlRefusal.invalid(field, "invalid_dsp_command", "the processing command has an invalid ${field}"))
+    }
+    let .Some(expected) = expected_revision else {
+        return .Err(ControlRefusal.invalid("expected_revision", "missing_revision", "a processing command must name its revision"))
+    }
+    if expected != revision {
+        return .Err(dsp_refusal(.RevisionConflict, "expected_revision", "revision_conflict",
+            "the command is based on revision ${expected}, but the show is at ${revision}"))
+    }
+    .Ok(())
+}
+
 /// For the durable event, from the engine event's input.
 pub fn dsp_desk_change(input: freemix.types.InputId) -> freemix.protocol.DspDeskChange {
     freemix.protocol.DspDeskChange { input: snapshot_wire_input(input) }
 }
 
+priv fn dsp_bus_change(bus: u8) -> freemix.protocol.DspDeskChange {
+    freemix.protocol.DspDeskChange { input: freemix.protocol.WireInputId { value: 0 }, bus: freemix.protocol.dsp_desk_bus(bus) }
+}
+
 /// The journal's audit record. No value: the project delta beside it is what
 /// recovery reads.
 pub fn dsp_desk_audit(command: freemix.protocol.DspDeskCommand) -> str {
-    let head = "{\"operation\":\"${command.token()}\",\"input\":${command.input.value}"
+    let target = if command.bus is .Some(bus) { "\"bus\":${bus.number()}" } else { "\"input\":${command.input.value}" }
+    let head = "{\"operation\":\"${command.token()}\",${target}"
     if command.operation is .Band { band, .. } { head.push(",\"band\":${band}") }
     head.push("}")
     head
@@ -182,6 +220,24 @@ priv fn dsp_desk_state(show: freemix.engine.ShowState, row: freemix.engine.ShowI
     }
 }
 
+priv fn dsp_bus_state(show: freemix.engine.ShowState, bus: freemix.protocol.DspDeskBus) -> Result<freemix.protocol.DspDeskState, ControlRefusal> {
+    let dsp = dsp_bus_rack(show, bus)?
+    let name = "Master"
+    if bus is .Aux { number } && show.aux_bus(number) is .Some(row) { name = animation_label(row.name, "Aux ${number}", []) }
+    .Ok(freemix.protocol.DspDeskState {
+        input: freemix.protocol.WireInputId { value: 0 }, bus: .Some(bus), name, generation: 0, fingerprint: dsp_desk_fingerprint(dsp),
+        locked: show.project_locked, switched_live: false, rack: dsp_desk_rack(dsp),
+    })
+}
+
+priv fn dsp_strip_state(show: freemix.engine.ShowState, id: freemix.protocol.WireInputId) -> Result<freemix.protocol.DspDeskState, ControlRefusal> {
+    let input = wire_input(id)?
+    let .Some(index) = show.input_index(input) else {
+        return .Err(dsp_refusal(.NotFound, "input", "unknown_input", "input ${input.value} is not part of this show"))
+    }
+    .Ok(dsp_desk_state(show, show.inputs[index]))
+}
+
 /// Answers a read. `show` and `revision` must be of one authority state.
 pub fn dsp_desk_reply(show: freemix.engine.ShowState, server: freemix.protocol.ServerIdentity, revision: u64,
     caller: freemix.ingress.CallerContext, request: freemix.protocol.DspDeskRequest)
@@ -190,15 +246,10 @@ pub fn dsp_desk_reply(show: freemix.engine.ShowState, server: freemix.protocol.S
     if (try request.validate()).is_err() {
         return .Err(ControlRefusal.invalid("query", "invalid_dsp_query", "the processing query is invalid"))
     }
-    let input = wire_input(request.query.input)?
-    let .Some(index) = show.input_index(input) else {
-        return .Err(dsp_refusal(.NotFound, "input", "unknown_input", "input ${input.value} is not part of this show"))
-    }
-    let message = freemix.protocol.DspDeskMessage {
-        request_id: request.request_id.clone(), server: server.clone(), revision, state: dsp_desk_state(show, show.inputs[index]),
-    }
+    let state = if request.query.bus is .Some(bus) { dsp_bus_state(show, bus)? } else { dsp_strip_state(show, request.query.input)? }
+    let message = freemix.protocol.DspDeskMessage { request_id: request.request_id.clone(), server: server.clone(), revision, state }
     if (try message.validate()).is_err() {
-        return .Err(dsp_refusal(.Internal, "query", "unreadable_dsp", "the strip's processing cannot be sent"))
+        return .Err(dsp_refusal(.Internal, "query", "unreadable_dsp", "the processing cannot be sent"))
     }
     .Ok(move message)
 }

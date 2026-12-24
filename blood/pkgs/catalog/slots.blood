@@ -1,0 +1,193 @@
+namespace freemix.catalog
+
+// Message patterns. `{name}` is a slot for a value, `{{` and `}}` are braces.
+// A pattern is only ever compared and filled in. Nothing in a translation is
+// evaluated, and a value is never read for further slots.
+
+pub const MAX_CATALOG_TEXT_BYTES: u64 = 8_192
+priv const MAX_CATALOG_SLOTS: u64 = 32
+priv const MAX_CATALOG_SLOT_BYTES: u64 = 32
+
+/// Words, or the name of a slot.
+@derive(Eq, Show)
+pub struct CatalogPart { pub slot: bool, pub text: str }
+
+priv fn catalog_slot_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+pub fn catalog_slot_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_CATALOG_SLOT_BYTES { return false }
+    for i in 0..name.len() { if !catalog_slot_byte(name.byte(i)) { return false } }
+    true
+}
+
+/// None for a brace that neither opens a slot nor is written twice.
+pub fn catalog_parts(pattern: str) -> Option<Vec<CatalogPart>> {
+    let out: Vec<CatalogPart> = []
+    let words = ""
+    let slots: u64 = 0
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < pattern.len() {
+        let b = pattern.byte(at)
+        if b != '{' && b != '}' {
+            at += 1
+            continue
+        }
+        words.push(pattern[from..at].clone())
+        if at + 1 < pattern.len() && pattern.byte(at + 1) == b {
+            words.push(pattern[at..at + 1].clone())
+            at += 2
+            from = at
+            continue
+        }
+        if b == '}' { return .None }
+        let end = std.text.find_from(pattern, "}", at) ?? pattern.len()
+        if end == pattern.len() { return .None }
+        let name = pattern[at + 1..end].clone()
+        slots += 1
+        if !catalog_slot_name(name) || slots > MAX_CATALOG_SLOTS { return .None }
+        if !words.is_empty() { out.push(CatalogPart { slot: false, text: words.clone() }) }
+        words = ""
+        out.push(CatalogPart { slot: true, text: name })
+        at = end + 1
+        from = at
+    }
+    words.push(pattern[from..pattern.len()].clone())
+    if !words.is_empty() { out.push(CatalogPart { slot: false, text: words }) }
+    .Some(out)
+}
+
+/// Plain words as a pattern without slots.
+pub fn catalog_escape(text: str) -> str { text.replace("{", "{{").replace("}", "}}") }
+
+/// The slot names, sorted, one for each use.
+pub fn catalog_slots(parts: [CatalogPart]) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in parts { if part.slot { out.push(part.text.clone()) } }
+    out.sort()
+    out
+}
+
+/// A translation has each slot of its source exactly as often, in any order.
+pub fn catalog_same_slots(source: str, translation: str) -> bool {
+    let .Some(a) = catalog_parts(source) else { return false }
+    let .Some(b) = catalog_parts(translation) else { return false }
+    catalog_slots(a.view_of()) == catalog_slots(b.view_of())
+}
+
+/// How many bytes of the pattern are its own words. Of several patterns that
+/// fit a text, the one with the most is meant.
+pub fn catalog_weight(parts: [CatalogPart]) -> u64 {
+    let out: u64 = 0
+    for part in parts { if !part.slot { out += part.text.len() } }
+    out
+}
+
+/// The values with which the pattern spells `text`. None also when there is
+/// more than one way to divide the text, since a guess could put a name where
+/// a number belongs.
+pub fn catalog_match(parts: [CatalogPart], text: str) -> Option<Vec<(str, str)>> {
+    let first: u64 = 0
+    let last: u64 = parts.len()
+    let low: u64 = 0
+    let high = text.len()
+    if last > 0 && !parts[0].slot {
+        if !text.starts_with(parts[0].text) { return .None }
+        low = parts[0].text.len()
+        first = 1
+    }
+    if last > first && !parts[last - 1].slot {
+        if text.len() < low + parts[last - 1].text.len() || !text.ends_with(parts[last - 1].text) { return .None }
+        high -= parts[last - 1].text.len()
+        last -= 1
+    }
+    if first == last { return if low == high { .Some([]) } else { .None } }
+    // Now slots and words alternate. Every word as early as it can be, then
+    // every word as late as it can be: equal means there is only one way.
+    let early: Vec<u64> = []
+    let at = low
+    for i in first..last {
+        if parts[i].slot {
+            if i + 1 < last && parts[i + 1].slot { return .None }
+            continue
+        }
+        let .Ok(found) = (try std.text.find_from(text, parts[i].text, at)) else { return .None }
+        at = found + parts[i].text.len()
+        if at > high { return .None }
+        early.push(found)
+    }
+    let word = early.len()
+    let end = high
+    for back in 0..last - first {
+        let i = last - 1 - back
+        if parts[i].slot { continue }
+        word -= 1
+        let .Ok(found) = (try std.text.rfind(text[0..end], parts[i].text)) else { return .None }
+        if found != early[word] { return .None }
+        end = found
+    }
+    let out: Vec<(str, str)> = []
+    let from = low
+    word = 0
+    for i in first..last {
+        if !parts[i].slot {
+            from = early[word] + parts[i].text.len()
+            word += 1
+            continue
+        }
+        let to = if word < early.len() { early[word] } else { high }
+        let value = text[from..to].clone()
+        for row in out { if row.0 == parts[i].text && row.1 != value { return .None } }
+        out.push((parts[i].text.clone(), value))
+    }
+    .Some(out)
+}
+
+// ---- Direction -----------------------------------------------------------
+
+/// Whether the text has a letter of a right-to-left script.
+pub fn catalog_has_rtl(text: str) -> bool {
+    for i in 0..text.len() {
+        let a = text.byte(i)
+        // Hebrew, Arabic, Syriac, Thaana and N'Ko.
+        if a >= 0xD7 && a <= 0xDF { return true }
+        if i + 1 >= text.len() { return false }
+        let b = text.byte(i + 1)
+        if a == 0xD6 && b >= 0x90 { return true }
+        if a == 0xE0 && b >= 0xA0 && b <= 0xA3 { return true }
+        // Presentation forms, historic scripts and Adlam.
+        if a == 0xEF && b >= 0xAC && b <= 0xBB { return true }
+        if a == 0xF0 && (b == 0x90 || b == 0x9E) && i + 2 < text.len() && text.byte(i + 2) >= 0xA0 { return true }
+    }
+    false
+}
+
+/// A value with a direction of its own (FSI and PDI), so that it cannot
+/// reorder the words beside it. Marks inside it that would reach further go.
+pub fn catalog_isolate(value: str) -> str {
+    let plain = value.clone()
+    for mark in ["\u{202A}", "\u{202B}", "\u{202C}", "\u{202D}", "\u{202E}", "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}"] {
+        if plain.contains(mark) { plain = plain.replace(mark, "") }
+    }
+    "\u{2068}${plain}\u{2069}"
+}
+
+/// Puts the values into a pattern. In right-to-left words every value is
+/// isolated, otherwise only one that has right-to-left letters.
+pub fn catalog_fill(parts: [CatalogPart], values: [(str, str)], rtl: bool) -> str {
+    let out = ""
+    for part in parts {
+        if !part.slot {
+            out.push(part.text)
+            continue
+        }
+        for row in values {
+            if row.0 != part.text { continue }
+            out.push(if !row.1.is_empty() && (rtl || catalog_has_rtl(row.1)) { catalog_isolate(row.1) } else { row.1.clone() })
+            break
+        }
+    }
+    out
+}

@@ -200,6 +200,9 @@ pub struct Playlist {
     pub next_take: u64 = 1
     pub observed_frame: u64 = 0
     pub movie: Option<PlaylistMovie> = .None
+    /// Starts at a wall time.
+    @std.Json(omit_empty: true) pub times: Option<PlaylistTimes> = .None
+    @std.Json(omit_empty: true) pub joined: Option<PlaylistJoin> = .None
 }
 
 /// A restored frame becomes the source of every video PTS. Leave headroom
@@ -289,10 +292,10 @@ pub fn PlaylistMovie.matches(m: PlaylistMovie, p: Playlist) -> bool {
 pub fn Playlist.due_frame(p: Playlist) -> Option<u64> {
     match p.state {
         .Armed { start_frame, .. } => .Some(start_frame),
-        .Playing { entry, started_frame, .. } => {
+        .Playing { entry, take, started_frame, .. } => {
             let .Some(i) = p.index_of(entry) else { return .None }
             if p.entries[i].follow_media { return .None }
-            .Some(started_frame.saturating_add(p.entries[i].duration_frames))
+            .Some(started_frame.saturating_add(p.entries[i].duration_frames.saturating_sub(p.joined_frames(take))))
         }
         _ => .None,
     }
@@ -316,7 +319,7 @@ priv fn valid_playlist_position(p: Playlist) -> bool {
         .Paused { entry, take, elapsed_frames, .. } => {
             if take == 0 || take >= p.next_take || elapsed_frames > observed { return false }
             let .Some(i) = p.index_of(entry) else { return false }
-            if !p.entries[i].follow_media && elapsed_frames >= p.entries[i].duration_frames { return false }
+            if !p.entries[i].follow_media && elapsed_frames.saturating_add(p.joined_frames(take)) >= p.entries[i].duration_frames { return false }
             .Some(entry)
         }
     }
@@ -336,6 +339,11 @@ pub fn Playlist.validate(playlist: Playlist) -> () fails { ModelError } {
     if playlist.movie is .Some(m) && !m.matches(playlist) {
         fail ModelError.OutOfRange { field: "playlist.movie" }
     }
+    if playlist.joined is .Some(j) {
+        let current = match playlist.state { .Playing { take, .. } | .Paused { take, .. } => take, _ => 0u64 }
+        if j.take == 0 || j.take != current { fail ModelError.OutOfRange { field: "playlist.joined" } }
+    }
+    if playlist.times is .Some(times) { times.validate(playlist.entries)? }
 }
 
 /// Media list transitions (IN-006).
@@ -1575,6 +1583,14 @@ pub enum ProductionClockKind {
     ShowElapsed
     TimeOfDay
     MediaRemaining { input: Option<freemix.types.InputId> = Option.None }
+    /// Local time by the clock's row in `production_clock_zones`.
+    ZoneTime
+    /// Counts to or from a wall time in that zone.
+    ZoneTarget { at: freemix.clock.WallTarget, up: bool = false, overrun: bool = false }
+    /// Deck 1 (A) or 2 (B), or whichever is playing.
+    ReplayDeck { deck: Option<u8> = Option.None, remaining: bool = false }
+    Recorder { slot: u8 }
+    IsoTake
 }
 
 impl std.Default for ProductionClockKind {
@@ -1748,6 +1764,8 @@ pub struct GradeValues {
     pub saturation_milli: i64 = 1000
     pub temperature_kelvin: i64 = 6500
     pub tint_milli: i64 = 0
+    /// Wheels, curves and a LUT. Without them it is written as it always was.
+    @std.Json(omit_empty: true) pub depth: Option<freemix.color.GradeDepth> = Option.None
 }
 
 impl std.Default for GradeValues {
@@ -1772,6 +1790,9 @@ pub fn GradeValues.validate(values: GradeValues) -> () fails { ModelError } {
     if values.tint_milli < -1000 || values.tint_milli > 1000 {
         fail ModelError.OutOfRange { field: "grades.grade" }
     }
+    if values.depth is .Some(depth) {
+        depth.validate() catch { _ => fail ModelError.OutOfRange { field: "grades.depth" } }
+    }
 }
 
 @derive(Copy, Eq, Show, std.Default, std.Json)
@@ -1786,6 +1807,23 @@ pub struct ProjectLut {
     pub name: str = "LUT"
     pub kind: CubeKind = CubeKind.ThreeD
     pub size: u32 = 17
+    /// SHA-256 of the file, which is `assets/luts/<hash>.cube` in the project.
+    /// Without one it is `assets/luts/<id>.cube`.
+    @std.Json(omit_empty: true) pub hash: Option<str> = Option.None
+}
+
+/// The name of the LUT's file below `assets/luts/`.
+pub fn ProjectLut.file(lut: ProjectLut) -> str {
+    if lut.hash is .Some(hash) { "${hash}.cube" } else { "${lut.id}.cube" }
+}
+
+priv fn lut_hash_is_plain(hash: str) -> bool {
+    if hash.len() != 64 { return false }
+    for i in 0..64 {
+        let b = hash.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+    }
+    true
 }
 
 impl std.Default for ProjectLut {
@@ -1887,6 +1925,28 @@ pub fn ProjectGrading.lut(grading: ProjectGrading, id: u64) -> Option<ProjectLut
     Option.None
 }
 
+/// The values are in range, and their LUT is one of the project's.
+pub fn ProjectGrading.check_values(grading: ProjectGrading, values: GradeValues) -> () fails { ModelError } {
+    values.validate()?
+    if values.depth is .Some(depth) && depth.lut is .Some(chosen) && !(grading.luts.any { row => row.id == chosen.lut }) {
+        fail ModelError.Invalid { field: "grades.lut", detail: "LUT ${chosen.lut} is not in the show" }
+    }
+}
+
+/// How many grades use the LUT, in the library and on targets.
+pub fn ProjectGrading.lut_uses(grading: ProjectGrading, id: u64) -> u64 {
+    let count: u64 = 0
+    for row in grading.grades { if grade_uses_lut(row.grade, id) { count += 1 } }
+    for row in grading.inputs { if row.source is .Inline { values } && grade_uses_lut(values, id) { count += 1 } }
+    for row in grading.layers { if row.source is .Inline { values } && grade_uses_lut(values, id) { count += 1 } }
+    if grading.program is .Some(.Inline { values }) && grade_uses_lut(values, id) { count += 1 }
+    count
+}
+
+priv fn grade_uses_lut(values: GradeValues, id: u64) -> bool {
+    values.depth is .Some(depth) && depth.lut is .Some(chosen) && chosen.lut == id
+}
+
 pub fn ProjectGrading.check_source(grading: ProjectGrading, source: GradeSource) -> () fails { ModelError } {
     match source {
         .Library { id } => {
@@ -1894,7 +1954,7 @@ pub fn ProjectGrading.check_source(grading: ProjectGrading, source: GradeSource)
                 fail ModelError.UnknownInput { id }
             }
         },
-        .Inline { values } => values.validate()?,
+        .Inline { values } => grading.check_values(values)?,
     }
 }
 
@@ -1915,6 +1975,7 @@ pub fn ProjectGrading.validate(grading: ProjectGrading) -> () fails { ModelError
         if lut.name.trim().is_empty() { fail ModelError.EmptyName { what: "luts.name" } }
         if lut.name.len() > MAX_LUT_NAME_BYTES { fail ModelError.OutOfRange { field: "luts.name" } }
         if !lut.size_in_bounds() { fail ModelError.OutOfRange { field: "luts.size" } }
+        if lut.hash is .Some(hash) && !lut_hash_is_plain(hash) { fail ModelError.OutOfRange { field: "luts.hash" } }
         let j = 0
         while j < i {
             let prior = grading.luts[j]
@@ -1930,7 +1991,7 @@ pub fn ProjectGrading.validate(grading: ProjectGrading) -> () fails { ModelError
         if grade.id == 0 { fail ModelError.InvalidId { value: 0 } }
         if grade.name.trim().is_empty() { fail ModelError.EmptyName { what: "grades.name" } }
         if grade.name.len() > MAX_GRADE_NAME_BYTES { fail ModelError.OutOfRange { field: "grades.name" } }
-        grade.grade.validate()?
+        grading.check_values(grade.grade)?
         let j = 0
         while j < g {
             let prior = grading.grades[j]

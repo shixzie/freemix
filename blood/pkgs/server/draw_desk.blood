@@ -1,0 +1,53 @@
+namespace freemix.server
+
+/// The drawing inputs. Reading them cannot move the session's durable cursor.
+priv fn dispatch_draw_boards(mut core: ServerCore, index: u64, session: u64,
+    request: freemix.protocol.DrawBoardsRequest, now_ms: u64) -> SubmitReport needs { ProductionHost } {
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) { return dispatch_report(core, session, outcome, false) }
+    let .Some(caller) = core.sessions[index].caller else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    caller.web = caller.web || core.sessions[index].web
+    let .Some(answer) = ProductionHost.draw_boards(caller, request) else {
+        return media_refusal(mut core, index, session, id, "unavailable", "no drawing service", now_ms)
+    }
+    match answer {
+        .Ok(status) => {
+            let private = caller.web || !caller.role.allows_transition()
+            if status.request_id != id || core.sessions[index].server != .Some(status.server.clone()) ||
+                (private && (status.boards.any { row => !row.people.is_empty() })) ||
+                enqueue_server_message_at(mut core, index, .DrawBoards(status), now_ms) is .InvalidMessage {
+                return media_refusal(mut core, index, session, id, "internal", "invalid drawing status", now_ms)
+            }
+        },
+        .Err(result) => { let _ = enqueue_command_result_at(mut core, index, result, now_ms) },
+    }
+    dispatch_report(core, session, .Handled, true)
+}
+
+/// Answers with a correlated command result, also when the session is out of quota.
+priv fn dispatch_draw_order(mut core: ServerCore, index: u64, session: u64,
+    request: freemix.protocol.DrawOrderRequest, now_ms: u64) -> SubmitReport needs { ProductionHost } {
+    let id = request.request_id
+    let revision = core.sessions[index].current_revision
+    let .Some(caller) = core.sessions[index].caller else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    caller.web = caller.web || core.sessions[index].web
+    if !(core.sessions[index].command_limiter.check(ns_from_ms(now_ms)) is .Allowed) {
+        core.metrics.commands_rate_limited_total = core.metrics.commands_rate_limited_total.saturating_add(1)
+        let result = rejected_command_result(id, "resource_exhausted", "inbound command rate limit exceeded", revision, true, .Some(.ResourceExhausted))
+        let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+        return dispatch_report(core, session, .RateLimited { retryable: true }, false)
+    }
+    core.metrics.commands_admitted_total = core.metrics.commands_admitted_total.saturating_add(1)
+    let allowed = freemix.protocol.draw_order_allowed(caller.role, caller.web, request.order)
+    let result = if allowed {
+        ProductionHost.draw_order(caller, request, now_ms) ?? rejected_command_result(id, "unavailable", "no drawing service", revision, false, .Some(.Unavailable))
+    } else {
+        rejected_command_result(id, "forbidden", "drawing denied", revision, false, .Some(.PermissionDenied))
+    }
+    let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+    dispatch_report(core, session, .Handled, allowed)
+}

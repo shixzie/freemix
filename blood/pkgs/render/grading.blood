@@ -226,6 +226,7 @@ pub fn grade_fingerprint(grade: freemix.color.Grade) -> u64 {
         }
         .None => h = grade_mix(h, 0u64),
     }
+    if grade.depth is .Some(depth) { h = grade_mix(h, fnv1a_64(std.json.encode(depth))) }
     h
 }
 

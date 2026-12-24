@@ -1,0 +1,24 @@
+namespace freemix.protocol
+
+test "script capabilities: rows carry them, older rows decode without them, and bad ones are refused" {
+    let row = ScriptDeskRow { capabilities: ["switch", "audio"], declared: true, ..sdp_row(1) }
+    let msg = sdp_message(.List { rows: [row.clone()] })
+    msg.validate()?
+    assert decode_server_line(encode_server_line(.ScriptDesk(msg.clone()))?)? == .ScriptDesk(msg)
+    let old = std.json.decode<ScriptDeskRow>("{\"script\":1,\"name\":\"Opening\",\"run\":${std.json.encode(ScriptRunStatus.Idle)},\"verbs\":[\"cut\"],\"needs_edit\":false,\"needs_audio\":false}")?
+    old.validate()?
+    assert old.capabilities.is_empty() && !old.declared
+    let many: Vec<str> = []
+    for i in 0..=MAX_SCRIPT_DESK_CAPABILITIES { many.push(std.text.repeat("a", i + 1)) }
+    let bad: Vec<Vec<str>> = [["Switch"].to_vec(), ["a b"].to_vec(), [""].to_vec(), ["audio", "audio"].to_vec(), many]
+    for words in bad {
+        assert (try ScriptDeskRow { capabilities: words.clone(), ..row.clone() }.validate()).is_err()
+    }
+    assert (try ScriptDeskRow { syntax: .Some(ScriptDeskPlace { line: 1, column: 1 }), ..row }.validate()).is_err()
+}
+
+test "script capabilities: denied is a failure of its own and leaves the others as they were" {
+    assert ScriptFailureKind.from_token("denied") == .Some(.Denied) && ScriptFailureKind.Denied.token() == "denied"
+    assert std.json.decode<ScriptFailureKind>(std.json.encode(ScriptFailureKind.Denied))? == .Denied
+    assert ScriptFailureKind.from_token("refused") == .Some(.Refused) && ScriptFailureKind.from_token("wait_frames") == .Some(.WaitFramesBudget)
+}

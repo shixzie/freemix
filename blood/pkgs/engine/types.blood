@@ -405,7 +405,16 @@ pub struct ShowClock {
     /// none and is not saved.
     pub saved: Option<freemix.model.ProductionClock> = .None
     pub setup: Option<freemix.model.ProductionClockSetup> = .None
+    pub zone: Option<freemix.clock.ZoneRules> = .None
+    /// While it runs: a value it had, and the Unix time of that. A restarted
+    /// show counts on from there.
+    @std.Json(omit_empty: true) pub anchor: Option<ClockAnchor> = .None
+    /// Restored running. The next frame adds the time the show was down.
+    @std.Json(omit_empty: true) pub resume: Option<bool> = .None
 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ClockAnchor { pub value_ms: i64, pub utc_ms: Option<i64> = .None }
 
 /// One replay mark.
 @derive(Copy, Eq, Show, std.Json)
@@ -519,6 +528,10 @@ pub enum PlaylistOperation {
     /// Only the frame authority can emit these operations.
     Advance
     MediaEnded { take: u64 }
+    /// A timed start whose occurrence is `at_ms`, `late_frames` into its run.
+    TimedStart { start: u64, at_ms: i64, late_frames: u64 }
+    /// The item on air plays to its end before this occurrence starts.
+    TimedWait { start: u64, at_ms: i64 }
     Stop
     Pause
     Resume
@@ -618,6 +631,8 @@ pub enum EngineCommand {
     }
     /// Plays a channel or edits its queue. Always live, never undone.
     OverlayDesk { edit: OverlayDeskEdit }
+    /// Only undo and redo send it.
+    OverlayQueue { step: OverlayQueueStep }
     ConfigureStinger { slot: u8, descriptor: freemix.switcher.StingerDescriptor }
     RemoveStinger { slot: u8 }
     PreloadStinger { slot: u8, media_available: bool }
@@ -631,6 +646,8 @@ pub enum EngineCommand {
     ArmRecorder { slot: u8, armed: bool }
     RecordStart { recorder: u8 }
     RecordStop { recorder: u8 }
+    /// Attempts every output by itself; see `EngineOutcome.outputs`.
+    OutputGroup { action: OutputGroupAction, outputs: Vec<OutputRef> }
     SetLogicalOutput { slot: u8, config: freemix.switcher.LogicalOutputConfig }
     SetSecondaryMix { number: freemix.model.MixBankIndex, config: Option<freemix.model.SecondaryMixConfig> }
     SecondaryMix { number: freemix.model.MixBankIndex, action: SecondaryAction }
@@ -667,6 +684,8 @@ pub enum EngineCommand {
     ConfigureStripDsp { input: freemix.types.InputId, dsp: EngineStripDsp }
     /// The saved rack: a padlocked, undoable project edit.
     StripDsp { edit: StripDspEdit }
+    /// The saved rack of Master or of an aux bus.
+    BusDsp { edit: BusDspEdit }
     SetBusGain { bus: freemix.types.BusId, gain_millidb: i64 }
     SetBusMute { bus: freemix.types.BusId, muted: bool }
     /// Aux A to G is 1 through 7. Not a project bus.
@@ -731,6 +750,11 @@ pub enum EngineCommand {
     // --- playlist, media, replay, clocks ---
     SetPlaylist { entries: Vec<freemix.model.PlaylistEntry>, loop_mode: freemix.model.PlaylistLoop }
     PlaylistControl { operation: PlaylistOperation, frame: u64 }
+    /// Replaces every start at a wall time. A new or changed row waits for
+    /// its first occurrence after `utc_ms`.
+    SetPlaylistTimes { times: Option<freemix.model.PlaylistTimes>, utc_ms: i64 }
+    /// Newer rules for clocks and timed starts that have such a zone.
+    SetZoneRules { clocks: Vec<freemix.model.ProductionClockZone>, starts: Vec<freemix.clock.ZoneRules> }
     MediaConfigure { input: freemix.types.InputId, config: freemix.playback.MediaSourceConfig }
     MediaControl { input: freemix.types.InputId, operation: MediaTransportOperation }
     SetMediaPlayback { input: freemix.types.InputId, settings: freemix.model.MediaPlaybackSettings }
@@ -754,6 +778,8 @@ pub enum EngineCommand {
     RemoveShortcut { shortcut: u64 }
     /// Replaces the saved trigger rules of one input. It arms nothing.
     SetInputTriggers { edit: InputTriggerEdit }
+    /// All settings of one drawing input.
+    SetDrawBoard { board: freemix.model.DrawBoard }
     FireShortcut { shortcut: u64, frame: u64, selected: Option<freemix.types.InputId> = .None, public_only: bool = false }
     /// Saved cue lists. `SetCueList` is for lists that only live in memory.
     EditCues { edit: CueListEdit }
@@ -788,6 +814,8 @@ pub enum EngineEvent {
     StripChanged { input: freemix.types.InputId }
     /// The saved rack changed. Always follows a `StripChanged` of the input.
     InputDspChanged { input: freemix.types.InputId }
+    /// 0 for Master, 1 through 7 for an aux bus.
+    BusDspChanged { bus: u8 }
     /// With `aux`, `bus` is an aux number, 1 through 7, not a project bus.
     BusChanged { bus: freemix.types.BusId, aux: bool = false }
     MasterChanged
@@ -834,6 +862,7 @@ pub enum EngineEvent {
     ShortcutSet { shortcut: u64 }
     /// Not when the rules went with their input: `InputRemoved` tells that.
     InputTriggersChanged { input: freemix.types.InputId }
+    DrawBoardChanged { input: freemix.types.InputId }
     ShortcutFired { shortcut: u64 }
     ScriptSet { script: u64 }
     ScriptStarted { script: u64, frame: u64 }
@@ -854,6 +883,8 @@ pub struct EngineOutcome {
     pub undo_depth: u64
     pub redo_depth: u64
     pub scheduled_frame: Option<u64>
+    /// One row for each output of an `OutputGroup`, in the order asked.
+    @std.Json(omit_empty: true) pub outputs: Vec<OutputGroupResult> = []
 }
 
 /// Tick diagnostics emitted when a budget stops cascading work.
@@ -902,11 +933,17 @@ pub struct ShowState {
     pub switcher: freemix.switcher.SwitcherState
     /// Configured home positions. Live takes never overwrite the saved buses.
     pub secondary_mixes: Vec<freemix.model.SecondaryMixConfig> = []
+    /// What the switcher's overlay queues do not tell of their entries, by
+    /// channel. Read it with `overlay_queue`.
+    pub overlay_queues: Vec<Vec<OverlayQueueEntry>> = no_overlay_queues()
+    pub next_overlay_entry: u64 = 0
     pub buses: Vec<ShowBus>
     /// Always seven, A first.
     pub aux_buses: Vec<ShowAuxBus> = default_show_aux_buses()
     pub master_gain_millidb: i64
     pub master_muted: bool
+    /// The racks of Master and of A to G, always eight. See `bus_rack`.
+    pub bus_dsp: Vec<freemix.model.StripDsp> = default_bus_dsp()
     /// Never an empty record. Every member is an input of the show.
     pub mic_automix: Option<freemix.model.MicAutomix> = .None
     pub scenes: Vec<freemix.model.Scene>
@@ -928,6 +965,7 @@ pub struct ShowState {
     pub shortcuts: Vec<freemix.model.Shortcut>
     /// Saved trigger rules, grouped by input. The armed ones live in a watch.
     pub input_triggers: Vec<freemix.model.InputTriggerRule> = []
+    pub draw_boards: Vec<freemix.model.DrawBoard> = []
     pub replay: ShowReplay
     /// Durable recording intent. Storage grants and live decks belong to the host.
     pub replay_settings: freemix.model.ReplaySettings = freemix.model.default_replay_settings()
@@ -935,10 +973,16 @@ pub struct ShowState {
     /// Sampled by the host for this picture. Never infer Unix time from the
     /// monotonic scheduler or store a wall-clock reading with the show.
     pub utc_ms: Option<i64> = .None
+    /// Replay decks and recordings as the host last saw them. Never saved.
+    pub clock_sources: ShowClockSources = ShowClockSources {}
+    /// The timed start that is due. Never saved.
+    pub timed_watch: TimedWatch = TimedWatch {}
     pub recording_desired: Vec<bool>
     /// Saved requests awaiting a startup policy and an explicit publisher grant.
     /// The switcher must never run an unarmed destination.
     pub deferred_streams: Vec<u64> = []
+    /// See `output_retries`. Never saved.
+    pub output_retries: Vec<OutputRetry> = []
     pub outputs: Vec<ShowOutput> = []
     pub live_lan: freemix.model.LiveLanConfig = freemix.model.default_live_lan()
     pub multiviews: Vec<freemix.model.MultiviewSlot> = []

@@ -1,0 +1,128 @@
+namespace freemix.titles
+
+// Drawings kept between frames, and what inner viewports cut away.
+
+priv fn kept_scene(svg: str, side: u32) -> TitleScene fails { InstantiateError } { sv_title(svg, side, side).instantiate(TitleId.new(1))? }
+
+priv fn kept_frame(scene: TitleScene, mut cache: DrawingCache) -> TitleFrame fails { RenderError } {
+    render_scene_cached(scene, TitleAssets.empty(), RenderOptions.hold(0), mut cache)?
+}
+
+/// A drawing whose saved form is as long as one may be: a page of small
+/// leaves, or with `tangled` curves that all cross the whole picture.
+priv fn longest_drawing(tangled: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<svg viewBox='0 0 400 400'><path fill='white' d='")
+    if tangled { out.push_str("M0 0") }
+    let i: u64 = 0
+    while out.len() < MAX_SVG_LAYER_BYTES - 64 {
+        if tangled { out.push_str("Q${i * 7 % 400} ${i * 13 % 400} ${i * 29 % 400} ${i * 3 % 400}") } else {
+            out.push_str("M${i % 38 * 10} ${i / 38 * 10}q9 0 8 8 -8 0-8-8z")
+        }
+        i += 1
+    }
+    out.push_str("'/></svg>")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "svg cache: a drawing is read once and flattened once for each size" {
+    let svg = "<svg viewBox='0 0 20 20'><circle cx='10' cy='10' r='8' fill='white' stroke='red'/><g opacity='.5'><rect width='9' height='9' fill='blue'/></g><switch/></svg>"
+    let scene = kept_scene(svg, 40)?
+    let cache = DrawingCache.new()
+    let first = kept_frame(scene, mut cache)?
+    assert cache.reads == 1 && cache.flattened == 1 && first.drawing_warnings.len() == 1
+    let fresh = render_scene_with(scene, TitleAssets.empty(), RenderOptions.hold(0))?
+    for _ in 0..20 {
+        let again = kept_frame(scene, mut cache)?
+        assert again.video.data == fresh.video.data && again.drawing_warnings == first.drawing_warnings
+    }
+    assert cache.reads == 1 && cache.flattened == 1
+    // Moving it reads and flattens nothing; a new size only flattens.
+    for x in 0..10i32 {
+        scene.elements[0].bounds.x = x - 5
+        assert kept_frame(scene, mut cache)?.video.data == render_scene_with(scene, TitleAssets.empty(), RenderOptions.hold(0))?.video.data
+    }
+    assert cache.reads == 1 && cache.flattened == 1
+    for side in 20..40u32 {
+        scene.elements[0].bounds = Bounds.new(0, 0, side, side)
+        let _ = kept_frame(scene, mut cache)?
+    }
+    assert cache.reads == 1 && cache.flattened == 21 && cache.kept[0].sizes.len() == MAX_KEPT_SIZES
+    // Another drawing is another one, however alike.
+    let _ = kept_frame(kept_scene(svg.replace("'9'", "'8'"), 40)?, mut cache)?
+    assert cache.reads == 2 && cache.kept.len() == 2
+}
+
+test "svg cache: what it holds stays within its limits and drops the oldest first" {
+    let cache = DrawingCache.new()
+    for i in 0..MAX_KEPT_DRAWINGS + 10 {
+        let _ = kept_frame(kept_scene("<svg viewBox='0 0 20 20'><rect width='${i + 1}' height='5'/></svg>", 20)?, mut cache)?
+        // The first one is asked for again each time, so it stays.
+        let _ = kept_frame(kept_scene("<svg viewBox='0 0 20 20'><rect width='1' height='5'/></svg>", 20)?, mut cache)?
+        assert cache.kept.len() <= MAX_KEPT_DRAWINGS
+    }
+    assert cache.reads == MAX_KEPT_DRAWINGS + 10 && cache.kept.any { k => k.svg.contains("width='1'") }
+    let counted: u64 = 0
+    for k in cache.kept {
+        let sizes: u64 = 0
+        for s in k.sizes { sizes += s.count * EDGE_BYTES }
+        assert k.bytes == k.svg.len() + k.art.byte_size() + sizes
+        counted += k.bytes
+    }
+    assert counted == cache.byte_size() && counted < MAX_KEPT_DRAWING_BYTES
+    // Room for more than there is empties it, but for the one in use.
+    let left = cache.make_room(MAX_KEPT_DRAWING_BYTES, .Some(3))
+    assert left == 0 && cache.kept.len() == 1
+}
+
+test "svg cache: the longest drawing costs its reading once, and each frame a bounded amount" {
+    // What a frame may spend on covering pixels, in edge rows and pixels.
+    for (tangled, most) in [(false, 4_000_000u64), (true, MAX_DRAWING_WORK)] {
+        let svg = longest_drawing(tangled)
+        assert std.json.encode(svg).len() <= MAX_SVG_LAYER_BYTES && svg.len() > MAX_SVG_LAYER_BYTES - 128
+        let scene = kept_scene(svg, 400)?
+        let cache = DrawingCache.new()
+        let first = kept_frame(scene, mut cache)?
+        let held = cache.byte_size()
+        assert held < 8 * 1_048_576 && first.drawing_warnings.is_empty()
+        for _ in 0..(if tangled { 1u64 } else { 60 }) { assert kept_frame(scene, mut cache)?.video.data == first.video.data }
+        assert cache.reads == 1 && cache.flattened == 1 && cache.byte_size() == held
+        let rect = DrawRect { x: 0, y: 0, width: 400, height: 400 }
+        let pixels: Vec<u8> = Vec.filled(400 * 400 * 4, 0u8)
+        assert cache.kept[0].art.paint(mut pixels, 400, 400, rect, .None, .None, 1.0, most, cache.kept[0].sizes[0].edges)
+        assert !cache.kept[0].art.paint(mut pixels, 400, 400, rect, .None, .None, 1.0, most / 10, cache.kept[0].sizes[0].edges)
+    }
+}
+
+test "svg cache: a size with too much detail to keep is still drawn" {
+    let svg = "<svg viewBox='0 0 20 20'><path fill='none' stroke='white' stroke-width='.004' stroke-linecap='round' stroke-dasharray='.01' d='M0 5H20M0 10H20M0 15H20M0 2H20M0 7H20M0 12H20'/><rect width='4' height='4' fill='red'/></svg>"
+    let scene = kept_scene(svg, 400)?
+    scene.elements[0].bounds = Bounds.new(0, 0, 4_000, 4_000)
+    let cache = DrawingCache.new()
+    let shown = kept_frame(scene, mut cache)?
+    let again = kept_frame(scene, mut cache)?
+    assert rgba_at(shown.video, 100, 100) == COLOR_RED && again.video.data == shown.video.data
+    assert cache.reads == 1 && cache.byte_size() <= MAX_KEPT_DRAWING_BYTES
+}
+
+test "svg layer: an inner viewport cuts off what sticks out of it" {
+    let inside = "<rect x='-20' y='-20' width='60' height='60' fill='white'/>"
+    assert sv_white("<svg x='4' y='6' width='8' height='5'>${inside}</svg>")? == 40
+    assert sv_white("<svg x='4' y='6' width='8' height='5' overflow='visible'>${inside}</svg>")? == 400
+    assert sv_white("<svg x='4' y='6' width='8' height='5' style='overflow: visible'>${inside}</svg>")? == 400
+    // One in another shows only where both do, and what follows is whole again.
+    assert sv_white("<svg x='4' y='6' width='8' height='5'><svg x='6' y='3' width='8' height='8'>${inside}</svg></svg>")? == 4
+    assert sv_white("<svg x='4' y='6' width='2' height='2'>${inside}</svg><rect x='10' width='5' height='5' fill='white'/>")? == 29
+    // A slice fills its box and no more; a symbol does the same.
+    assert sv_white("<svg x='2' y='2' width='10' height='5' viewBox='0 0 10 10' preserveAspectRatio='xMidYMid slice'>${inside}</svg>")? == 50
+    assert sv_white("<symbol id='s'>${inside}</symbol><use href='#s' x='3' y='3' width='6' height='6'/>")? == 36
+    // The cut follows a turn and is smooth: half a pixel covers half.
+    assert std.f64.abs(sv_area(sv_draw("<svg x='4' y='4' width='8.5' height='4'>${inside}</svg>")?) - 34.0) < 0.1
+    assert std.f64.abs(sv_area(sv_draw("<g transform='rotate(45 10 10)'><svg x='6' y='6' width='8' height='8'>${inside}</svg></g>")?) - 64.0) < 0.6
+    // In a faded group the cut comes first.
+    assert std.f64.abs(sv_area(sv_draw("<g opacity='.5'><svg x='4' y='6' width='8' height='5'>${inside}${inside}</svg></g>")?) - 20.0) < 0.2
+    // The element that an import makes is only as large as what shows.
+    let file = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' width='20' height='20'><svg id='cut' x='4' y='6' width='8' height='5'>${inside}</svg><rect width='2' height='2'/></svg>"
+    let title = import_svg(std.bytes.of_str(file), SvgOptions { id: TemplateId.new(3), name: "Cut" })?
+    assert title.design.template.elements[0].bounds == Bounds.new(4, 6, 8, 5)
+}

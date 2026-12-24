@@ -92,6 +92,7 @@ pub struct MediaState {
     delivery: Delivery = Delivery {}
     disk: DiskWatch = DiskWatch {}
     iso: IsoDesk = IsoDesk {}
+    session: SessionDesk = SessionDesk {}
     direct: DirectWatch = DirectWatch {}
     key_fill: KeyFillDesk = KeyFillDesk {}
     virtual_cameras: VirtualDesk = VirtualDesk {}

@@ -1,0 +1,143 @@
+namespace freemix.control
+
+// Setting up a drawing input is a project edit; drawing on it is not.
+
+priv const DDT_INPUT: u64 = 4
+
+priv fn ddt_edit(operation: freemix.protocol.DrawDeskOperation, input: u64 = DDT_INPUT) -> freemix.protocol.CommandPayload {
+    .DrawDesk { operation: freemix.protocol.DrawDeskCommand { input: freemix.protocol.WireInputId { value: input }, operation: operation.clone() } }
+}
+
+priv fn ddt_board(core: ControlCore) -> freemix.model.DrawBoard { freemix.model.draw_board_of(core.show().draw_boards, freemix.types.InputId { value: DDT_INPUT }) }
+
+priv fn ddt_core(root: str) -> ControlCore fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    let p = project_from_show(pc_new_project()?, it_show())
+    ControlCore.new(it_show(), p, aia_config(root))
+}
+
+priv fn ddt_live(run: u64 = 7) -> Option<DrawLive> {
+    .Some(DrawLive { run, input: DDT_INPUT, state: .Live, shown: true, width: 1920, height: 1080,
+        people: [freemix.protocol.DrawPerson { principal: 3, drawing: true, marks: 2 }] })
+}
+
+test "telestrator live: buttons and pointer are project edits with a revision, undo, redo and a place in the journal" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ddt_core("draw-edit.freemix")?
+        let _ = save_control_project(mut core)?
+        let shortcut: freemix.protocol.DrawDeskOperation = .SetButton { slot: 7, label: "", action: .Shortcut { shortcut: 2 } }
+        for role in [freemix.protocol.Role.Viewer, .Operator, .Audio, .Replay] {
+            assert oqc_send(mut core, "no-${role.token()}", ddt_edit(shortcut), role)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+        }
+        assert core.revision() == 0
+        assert pc_accepted_revision(oqc_send(mut core, "a", ddt_edit(shortcut), .Graphics)?) == 1
+        assert pc_accepted_revision(oqc_send(mut core, "b", ddt_edit(.SetButton { slot: 1, label: "Wipe", action: .Clear }), .Graphics)?) == 2
+        assert pc_accepted_revision(oqc_send(mut core, "c", ddt_edit(.SetLaser { laser_ms: 900 }), .Graphics)?) == 3
+        assert ddt_board(core).buttons.map { b => b.slot } == [1, 7] && ddt_board(core).laser_ms == 900
+        let rows = draw_button_rows(core.show(), freemix.types.InputId { value: DDT_INPUT })
+        assert rows[0].label == "Wipe" && rows[1].label == core.show().shortcuts[1].name && rows[1].ready
+        // An edit made for an older revision changes nothing.
+        let late = pc_cmd("late", "late", ddt_edit(.RemoveButton { slot: 1 }))
+        late.expected_revision = .Some(1)
+        assert recovery_submit(mut core, pc_caller(.Graphics), late)? is .Rejected { .. } && core.revision() == 3
+        let unknown = oqc_send(mut core, "u", ddt_edit(.SetButton { slot: 2, label: "", action: .Shortcut { shortcut: 99 } }), .Graphics)?
+        assert unknown is .Rejected { reason: .Some(.NotFound), .. }
+
+        let back = recover_control_core(aia_config("draw-edit.freemix"), "draw-edit.freemix")?
+        assert back.revision() == 3 && back.show().draw_boards == core.show().draw_boards
+
+        let edit = edit_history_from_show(core.show(), core.revision()).next_undo ?? 0
+        assert oqc_send(mut core, "undo", .Undo { expected_edit: edit }, .Graphics)? is .Accepted { .. }
+        assert ddt_board(core).laser_ms == freemix.model.DRAW_LASER_MS && ddt_board(core).buttons.len() == 2
+        edit = edit_history_from_show(core.show(), core.revision()).next_redo ?? 0
+        assert oqc_send(mut core, "redo", .Redo { expected_edit: edit }, .Graphics)? is .Accepted { .. }
+        assert ddt_board(core).laser_ms == 900
+        // The rig has a shortcut that takes this input, which would hold it.
+        assert oqc_send(mut core, "free", .Shortcut { operation: .Remove { shortcut: 4 } }, .Graphics)? is .Accepted { .. }
+        assert oqc_send(mut core, "gone", .RemoveInput { input: freemix.protocol.WireInputId { value: DDT_INPUT } }, .Graphics)? is .Accepted { .. }
+        assert core.show().draw_boards.is_empty()
+    }
+}
+
+test "telestrator live: both padlocks hold the settings" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        for whole in [true, false] {
+            let show = it_show()
+            if whole { show.project_locked = true } else { show.inputs[DDT_INPUT - 1].locked = true }
+            let core = ControlCore.new(show, project_from_show(pc_new_project()?, show), aia_config("draw-lock-${whole}.freemix"))
+            let _ = save_control_project(mut core)?
+            assert oqc_send(mut core, "a", ddt_edit(.SetLaser { laser_ms: 900 }), .Admin)? is .Rejected { .. }
+            assert core.show().draw_boards.is_empty() && core.revision() == 0
+        }
+    }
+}
+
+test "telestrator live: a project without drawing settings is written exactly as before" {
+    let plain = project_from_show(pc_new_project()?, it_show())
+    let text = std.json.encode(plain)
+    assert !text.contains("draw") && std.json.encode(std.json.decode<freemix.model.Project>(text)?) == text
+    // Settings that say nothing leave no trace either.
+    let show = it_show()
+    let id = freemix.types.InputId { value: DDT_INPUT }
+    show.draw_boards = freemix.model.with_draw_board([], freemix.model.DrawBoard { input: id })
+    assert std.json.encode(project_from_show(pc_new_project()?, show)) == text
+    show.draw_boards = freemix.model.with_draw_board([], freemix.model.DrawBoard { input: id, laser_ms: 900 })
+    let saved = std.json.encode(project_from_show(pc_new_project()?, show))
+    assert saved != text && freemix.engine.from_project(std.json.decode<freemix.model.Project>(saved)?)?.draw_boards == show.draw_boards
+    let odd = std.json.decode<freemix.model.Project>(saved)?
+    odd.draw_boards[0].input = freemix.types.InputId { value: 99 }
+    assert !freemix.model.validate_project(odd).errors.is_empty()
+}
+
+test "telestrator live: an order is drawn once, moves no revision and needs the role of a hand on the page" {
+    provide { std.sys.MemFs, freemix.auth.AuthGate.Memory } {
+        let core = ddt_core("draw-order.freemix")?
+        let receipts = DrawReceipts.new()
+        let order: freemix.protocol.DrawOrder = .Mark { tool: .Line, color: 0xff0000, width: 8, brief: false, points: [0, 0, 9, 9], pressure: [] }
+        let req = freemix.protocol.DrawOrderRequest { request_id: "r1", idempotency_key: "k1", run: 7, input: freemix.protocol.WireInputId { value: DDT_INPUT }, order }
+        for role in [freemix.protocol.Role.Viewer, .Operator, .Audio, .Replay] {
+            assert check_draw_order(core, receipts, pc_caller(role), req, ddt_live(), 1) is .Err(.Rejected { reason: .Some(.PermissionDenied), .. })
+        }
+        let web = freemix.ingress.CallerContext { web: true, ..pc_caller(.Graphics) }
+        assert check_draw_order(core, receipts, web, req, ddt_live(), 1) is .Err(.Rejected { reason: .Some(.PermissionDenied), .. })
+        let hide = freemix.protocol.DrawOrderRequest { order: .Hide, ..req.clone() }
+        assert check_draw_order(core, receipts, pc_caller(.Graphics), hide, ddt_live(), 1).is_err()
+        assert check_draw_order(core, receipts, pc_caller(.Operator), hide, ddt_live(), 1).is_ok()
+        assert check_draw_order(core, receipts, pc_caller(.Graphics), req, .None, 1) is .Err(.Rejected { reason: .Some(.Unavailable), .. })
+        assert check_draw_order(core, receipts, pc_caller(.Graphics), req, ddt_live(8), 1) is .Err(.Rejected { reason: .Some(.Conflict), .. })
+
+        // Refused by the desk: the same key may try again.
+        let .Ok(first) = check_draw_order(core, receipts, pc_caller(.Graphics), req, ddt_live(), 1) else { assert false; return }
+        assert finish_draw_order(core, mut receipts, first, .Some(.Busy)) is .Rejected { retryable: true, .. } && receipts.len() == 0
+        let .Ok(second) = check_draw_order(core, receipts, pc_caller(.Graphics), req, ddt_live(), 1) else { assert false; return }
+        assert finish_draw_order(core, mut receipts, second, .None) is .Accepted { id: "r1", .. } && receipts.len() == 1
+        req.request_id = "r2"
+        assert check_draw_order(core, receipts, pc_caller(.Graphics), req, ddt_live(), 1) is .Err(.Accepted { id: "r2", .. })
+        req.order = .Undo
+        assert check_draw_order(core, receipts, pc_caller(.Graphics), req, ddt_live(), 1) is .Err(.Rejected { .. })
+        // Another person's key is another key.
+        assert check_draw_order(core, receipts, freemix.ingress.CallerContext { principal_id: 4, ..pc_caller(.Graphics) }, req, ddt_live(), 1).is_ok()
+        assert core.revision() == 0
+        // One person cannot push out everybody else's receipts.
+        for n in 0..200 {
+            let next = freemix.protocol.DrawOrderRequest { idempotency_key: "n${n}", ..req.clone() }
+            let .Ok(ticket) = check_draw_order(core, receipts, pc_caller(.Graphics), next, ddt_live(), 1) else { assert false; return }
+            let _ = finish_draw_order(core, mut receipts, ticket, .None)
+        }
+        assert receipts.len() == MAX_DRAW_RECEIPTS_EACH
+    }
+}
+
+test "telestrator live: the list of boards names people only to those who control the drawing" {
+    provide { std.sys.MemFs, freemix.auth.AuthGate.Memory } {
+        let core = ddt_core("draw-list.freemix")?
+        let request = freemix.protocol.DrawBoardsRequest { request_id: "q" }
+        for (role, web, people) in [(freemix.protocol.Role.Operator, false, 1u64), (.Operator, true, 0), (.Graphics, false, 0), (.Viewer, false, 0)] {
+            let caller = freemix.ingress.CallerContext { web, ..pc_caller(role) }
+            let .Ok(status) = draw_boards_reply(core, caller, request, ddt_live()) else { assert false; return }
+            status.validate()?
+            assert status.run == 7 && status.boards.len() == 1 && status.boards[0].people.len() == people && status.boards[0].state == .Live
+        }
+        let .Ok(none) = draw_boards_reply(core, pc_caller(.Operator), request, .None) else { assert false; return }
+        assert none.run == 0 && none.boards.is_empty()
+    }
+}

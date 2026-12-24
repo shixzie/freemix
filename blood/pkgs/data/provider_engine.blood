@@ -5,6 +5,10 @@ pub const PROVIDER_MAX_IN_FLIGHT: u64 = 4
 /// A worker that has not answered by now is presumed lost.
 pub const PROVIDER_JOB_LEASE_MS: u64 = 30_000
 pub const PROVIDER_MIN_PUSH_INTERVAL_MS: u64 = 100
+/// How soon a file with new content is read again to see whether it is whole.
+pub const PROVIDER_SETTLE_MS: u64 = 100
+/// Looks at a file that keeps growing before that is reported as a fault.
+priv const PROVIDER_MAX_DRAFTS: u64 = 20
 
 /// Which row a link shows. A key keeps following its row when a refresh
 /// reorders the table; a missing or repeated key is treated as no row.
@@ -66,7 +70,15 @@ pub struct ProviderPreview {
     pub publishable: bool
     pub updates: Vec<TitleTargetUpdate>
     pub fields: Vec<ProviderFieldDiagnostic>
+    /// Rows the source has, and the pictures this row names.
+    pub rows: u64 = 0
+    pub pictures: Vec<str> = []
 }
+
+/// How the host got on with one picture that a table names. `value` goes into
+/// the title field and `status` is a stable code such as `picture_pending`.
+@derive(Eq, Show)
+pub struct ProviderPicture { pub reference: str, pub value: str, pub status: str }
 
 /// Every mapped field of one title, in binding order, for one atomic write
 /// made against `expected_revision`. Unchanged fields are included so the
@@ -129,6 +141,10 @@ pub struct ProviderSourceSummary {
     pub refused_pushes: u64
     pub reading: bool
     pub next_read_ms: Option<u64>
+    /// How long ago the newest failure was, also when a later read worked.
+    pub failed_age_ms: Option<u64> = .None
+    /// A title shows this source live and its data is no longer fresh.
+    pub alarm: bool = false
 }
 
 @derive(Eq, Show, std.Json)
@@ -163,6 +179,11 @@ priv struct ProviderSource {
     push_sequence: Option<u64>
     pushed_ms: Option<u64>
     refused_pushes: u64
+    draft: Option<ProviderDraft> = .None
+    drafted: Option<Result<DataTable, ProviderFault>> = .None
+    drafts: u64 = 0
+    failed_ms: Option<u64> = .None
+    pictures: Vec<ProviderPicture> = []
 }
 
 @derive(Copy, Eq)
@@ -191,6 +212,7 @@ pub struct DataProvider {
     priv next_batch: u64
     priv cursor: u64
     priv ignored: u64
+    priv born_ms: u64 = 0
 }
 
 pub fn DataProvider.new(move grants: ProviderGrants, now_ms: u64) -> DataProvider {
@@ -208,7 +230,7 @@ pub fn DataProvider.new(move grants: ProviderGrants, now_ms: u64) -> DataProvide
             job: .None, started_ms: .None, push_sequence: .None, pushed_ms: .None, refused_pushes: 0
         })
     }
-    DataProvider { sources, links: [], next_job: 1, next_batch: 1, cursor: 0, ignored: 0 }
+    DataProvider { sources, links: [], next_job: 1, next_batch: 1, cursor: 0, ignored: 0, born_ms: now_ms }
 }
 
 priv fn provider_source_index(p: DataProvider, id: str) -> Option<u64> {
@@ -236,6 +258,14 @@ priv fn provider_reading(s: ProviderSource, now_ms: u64) -> bool {
     s.job is .Some(_) && provider_elapsed(s.started_ms, now_ms) < PROVIDER_JOB_LEASE_MS
 }
 
+/// Whether a source is read on a timer. The others push.
+priv fn provider_polled(origin: ProviderOrigin) -> bool {
+    match origin {
+        .Push { .. } | .Stream { .. } => false
+        _ => true
+    }
+}
+
 /// Takes the reads that are due, at most `max` and never more than
 /// [[PROVIDER_MAX_IN_FLIGHT]] outstanding. Later sources get their turn first
 /// on the next call.
@@ -250,7 +280,7 @@ pub fn DataProvider.due(mut p: DataProvider, now_ms: u64, max: u64) -> Vec<Provi
     for offset in 0..count {
         if jobs.len() >= max || active >= PROVIDER_MAX_IN_FLIGHT { break }
         let i = (first + offset) % count
-        if p.sources[i].grant.origin is .Push { .. } { continue }
+        if !provider_polled(p.sources[i].grant.origin) { continue }
         if provider_reading(p.sources[i], now_ms) || now_ms < p.sources[i].next_due_ms { continue }
         let id = p.next_job
         p.next_job += 1
@@ -258,10 +288,14 @@ pub fn DataProvider.due(mut p: DataProvider, now_ms: u64, max: u64) -> Vec<Provi
         p.sources[i].started_ms = .Some(now_ms)
         jobs.push(ProviderJob {
             id
-            target: ProviderTarget { origin: p.sources[i].grant.origin.clone(), max_bytes: p.sources[i].grant.max_bytes }
+            target: ProviderTarget {
+                origin: p.sources[i].grant.origin.clone(), max_bytes: p.sources[i].grant.max_bytes
+                redirect_host: p.sources[i].grant.redirect_host.clone(), database: p.sources[i].grant.format is .Sqlite(_)
+            }
             format: p.sources[i].grant.format.clone()
             schema: p.sources[i].grant.schema.clone()
             known: p.sources[i].digest
+            draft: p.sources[i].draft
         })
         active += 1
         p.cursor = (i + 1) % count
@@ -285,6 +319,13 @@ priv fn provider_accept(mut s: ProviderSource, table: DataTable, digest: [u8; 32
 priv fn provider_fail(mut s: ProviderSource, fault: ProviderFault, now_ms: u64) {
     s.state = feed_manager_apply(s.state, s.config, now_ms, .Failure(fault.code()))
     s.fault = .Some(fault)
+    s.failed_ms = .Some(now_ms)
+}
+
+priv fn provider_settled(mut s: ProviderSource) {
+    s.draft = .None
+    s.drafted = .None
+    s.drafts = 0
 }
 
 /// Records a finished read. False when the job was superseded, in which case
@@ -300,8 +341,31 @@ pub fn DataProvider.complete(mut p: DataProvider, completion: ProviderCompletion
     }
     p.sources[i].job = .None
     match completion.outcome {
-        .Loaded { table, digest } => { let _ = provider_accept(mut p.sources[i], table, digest, now_ms) }
+        .Loaded { table, digest } => {
+            provider_settled(mut p.sources[i])
+            let _ = provider_accept(mut p.sources[i], table, digest, now_ms)
+        }
+        .Unsettled { draft, parsed, replaced } => {
+            // The draft that has just been overwritten was whole after all, so
+            // a file that changes at every look still gets through.
+            let whole: Option<Result<DataTable, ProviderFault>> = if replaced { p.sources[i].drafted.clone() } else { .None }
+            let old = p.sources[i].draft
+            if whole is .Some(.Ok(table)) && old is .Some(d) {
+                p.sources[i].drafts = 0
+                let _ = provider_accept(mut p.sources[i], table, d.digest, now_ms)
+            }
+            p.sources[i].draft = .Some(draft)
+            p.sources[i].drafted = .Some(parsed.clone())
+            p.sources[i].drafts += 1
+            if p.sources[i].drafts <= PROVIDER_MAX_DRAFTS {
+                p.sources[i].next_due_ms = now_ms.saturating_add(PROVIDER_SETTLE_MS)
+                return true
+            }
+            provider_settled(mut p.sources[i])
+            provider_fail(mut p.sources[i], .Unstable, now_ms)
+        }
         .Unchanged => {
+            provider_settled(mut p.sources[i])
             let same = p.sources[i].state.last_good.clone()
             let digest = p.sources[i].digest
             if same is .Some(entry) {
@@ -321,7 +385,7 @@ pub fn DataProvider.complete(mut p: DataProvider, completion: ProviderCompletion
 /// interval, so a controller cannot use it to flood an endpoint.
 pub fn DataProvider.refresh(mut p: DataProvider, source_id: str, now_ms: u64) fails { ProviderRefreshError } {
     let .Some(i) = provider_source_index(p, source_id) else { fail ProviderRefreshError.UnknownSource }
-    if p.sources[i].grant.origin is .Push { .. } { fail ProviderRefreshError.NotPolled }
+    if !provider_polled(p.sources[i].grant.origin) { fail ProviderRefreshError.NotPolled }
     if provider_reading(p.sources[i], now_ms) { return }
     if p.sources[i].fault is .Some(_) && now_ms < p.sources[i].next_due_ms { fail ProviderRefreshError.BackingOff }
     if provider_elapsed(p.sources[i].started_ms, now_ms) < PROVIDER_MIN_HTTPS_INTERVAL_MS { fail ProviderRefreshError.TooSoon }
@@ -360,6 +424,22 @@ pub fn DataProvider.push(mut p: DataProvider, source_id: str, token: str, sequen
     ProviderPushReceipt { changed, source_revision: p.sources[i].revision }
 }
 
+/// Takes what a stream worker left. Quiet keeps the table fresh, a fault
+/// keeps it until it goes stale. False when the id is not a stream.
+pub fn DataProvider.stream(mut p: DataProvider, source_id: str, news: StreamNews, now_ms: u64) -> bool {
+    let .Some(i) = provider_source_index(p, source_id) else { return false }
+    if !(p.sources[i].grant.origin is .Stream { .. }) { return false }
+    match news {
+        .Rows(table) => { let _ = provider_accept(mut p.sources[i], table, std.crypto.sha256(rows_encode(table)), now_ms) }
+        .Quiet => {
+            let same = if p.sources[i].state.last_good is .Some(entry) { entry.table.clone() } else { DataTable.empty() }
+            let _ = provider_accept(mut p.sources[i], same, p.sources[i].digest ?? [0; 32], now_ms)
+        }
+        .Failed(fault) => provider_fail(mut p.sources[i], fault, now_ms)
+    }
+    true
+}
+
 /// The current table, or `None` once it is older than its stale time.
 pub fn DataProvider.table(p: DataProvider, source_id: str, now_ms: u64) -> Option<DataTable> {
     let .Some(i) = provider_source_index(p, source_id) else { return .None }
@@ -370,7 +450,7 @@ pub fn DataProvider.table(p: DataProvider, source_id: str, now_ms: u64) -> Optio
 pub fn DataProvider.next_due_ms(p: DataProvider, now_ms: u64) -> Option<u64> {
     let best: Option<u64> = .None
     for s in p.sources {
-        if s.grant.origin is .Push { .. } { continue }
+        if !provider_polled(s.grant.origin) { continue }
         let at = if provider_reading(s, now_ms) { (s.started_ms ?? now_ms).saturating_add(PROVIDER_JOB_LEASE_MS) } else { s.next_due_ms }
         best = match best {
             .Some(sooner) if sooner <= at => .Some(sooner)
@@ -444,9 +524,27 @@ priv fn provider_map(s: ProviderSource, spec: ProviderLinkSpec, mapper: TitleMap
     let updates: Vec<TitleTargetUpdate> = []
     let fields: Vec<ProviderFieldDiagnostic> = []
     let clean = true
+    let pictures: Vec<str> = []
     for report in result.fields {
         let status = provider_status_code(report.status)
         let good = !report.status.is_error()
+        if s.grant.no_picture is .Some(none) && row is .Some(_) && (mapper.bindings.any { b => b.field == report.field && b.kind is .Image }) {
+            // A row never keeps the picture of the row before it, and never
+            // waits for its own.
+            let shown = none.clone()
+            status = "picture_blank"
+            if result.values.get_cloned_str(report.field) is .Some(.Image(reference)) {
+                if !pictures.contains(reference) { pictures.push(reference.clone()) }
+                status = "picture_pending"
+                for known in s.pictures { if known.reference == reference {
+                    shown = known.value.clone()
+                    status = known.status.clone()
+                } }
+            }
+            updates.push(TitleTargetUpdate { field_id: report.field.clone(), value: .Image(shown) })
+            fields.push(ProviderFieldDiagnostic { field: report.field.clone(), status })
+            continue
+        }
         if result.values.get_cloned_str(report.field) is .Some(value) {
             let usable = match value {
                 .Image(reference) => provider_asset_reference(reference)
@@ -466,6 +564,7 @@ priv fn provider_map(s: ProviderSource, spec: ProviderLinkSpec, mapper: TitleMap
     if row is .None && spec.missing_row is .Clear {
         for binding in mapper.bindings {
             if binding.kind is .Text { updates.push(TitleTargetUpdate { field_id: binding.field.clone(), value: .Text("") }) }
+            if binding.kind is .Image && s.grant.no_picture is .Some(none) { updates.push(TitleTargetUpdate { field_id: binding.field.clone(), value: .Image(none.clone()) }) }
         }
     }
     ProviderPreview {
@@ -473,7 +572,8 @@ priv fn provider_map(s: ProviderSource, spec: ProviderLinkSpec, mapper: TitleMap
         source_revision: s.revision
         stale: row is .None || !(feed_manager_status(s.state, s.config, now_ms) is .Fresh)
         publishable: updates.len() > 0 && (clean || spec.allow_partial)
-        updates, fields
+        updates, fields, pictures
+        rows: if s.state.last_good is .Some(entry) { entry.table.rows.len() } else { 0 }
     }
 }
 
@@ -566,6 +666,48 @@ pub fn DataProvider.preview_link(p: DataProvider, link_id: str, now_ms: u64) -> 
     provider_map(p.sources[p.links[i].source], p.links[i].spec, p.links[i].mapper, p.links[i].applied, now_ms)
 }
 
+/// As [[DataProvider.preview_link]], for another row of the same table: what
+/// the title would get if the operator moved there.
+pub fn DataProvider.preview_row(p: DataProvider, link_id: str, row: u64, now_ms: u64) -> ProviderPreview fails { ProviderLinkError } {
+    let .Some(i) = provider_link_index(p, link_id) else { fail ProviderLinkError.UnknownLink }
+    let spec = p.links[i].spec.clone()
+    spec.selection = .Row(row)
+    provider_map(p.sources[p.links[i].source], spec, p.links[i].mapper, p.links[i].applied, now_ms)
+}
+
+/// The pictures that live links name now, with their source, for the host to
+/// read. Links without an image field cost nothing here.
+pub fn DataProvider.pictures_wanted(p: DataProvider, now_ms: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for link in p.links {
+        if !link.spec.live || p.sources[link.source].grant.no_picture is .None || !(link.mapper.bindings.any { b => b.kind is .Image }) { continue }
+        let mapped = provider_map(p.sources[link.source], link.spec, link.mapper, link.applied, now_ms)
+        for reference in mapped.pictures { out.push((link.spec.source_id.clone(), reference.clone())) }
+    }
+    out
+}
+
+/// Says how those reads stand. A change writes the titles that show them.
+pub fn DataProvider.set_pictures(mut p: DataProvider, source_id: str, pictures: Vec<ProviderPicture>) {
+    let .Some(i) = provider_source_index(p, source_id) else { return }
+    if p.sources[i].pictures == pictures { return }
+    p.sources[i].pictures = pictures.clone()
+    for k in 0..p.links.len() { if p.links[k].source == i { p.links[k].seen = .None } }
+}
+
+/// The values of every image field that links have written or are writing.
+pub fn DataProvider.pictures_shown(p: DataProvider) -> Vec<str> {
+    let out: Vec<str> = []
+    for link in p.links {
+        if p.sources[link.source].grant.no_picture is .None { continue }
+        for binding in link.mapper.bindings {
+            if link.applied.get_cloned_str(binding.field) is .Some(.Image(name)) && !out.contains(name) { out.push(name.clone()) }
+        }
+        for update in link.pending_updates { if update.value is .Image(name) && !out.contains(name) { out.push(name.clone()) } }
+    }
+    out
+}
+
 /// Tries a mapping that has not been added.
 pub fn DataProvider.preview_spec(p: DataProvider, spec: ProviderLinkSpec, now_ms: u64) -> ProviderPreview fails { ProviderLinkError } {
     let (source, mapper) = provider_link_prepare(p, spec)?
@@ -620,7 +762,7 @@ priv fn provider_problems(fields: Vec<ProviderFieldDiagnostic>) -> Vec<ProviderF
     let out: Vec<ProviderFieldDiagnostic> = []
     for field in fields {
         match field.status {
-            "mapped" | "fallback" | "omitted" | "retained" => {}
+            "mapped" | "fallback" | "omitted" | "retained" | "picture_ready" | "picture_blank" => {}
             _ => out.push(field.clone())
         }
     }
@@ -646,6 +788,21 @@ pub fn DataProvider.settle(mut p: DataProvider, batch_id: u64, settlement: Provi
         return true
     }
     false
+}
+
+/// Old data on air is worth a warning; a source no live title uses is not.
+/// Before the first answer the source has one stale time to come up.
+priv fn provider_alarm(p: DataProvider, s: ProviderSource, now_ms: u64) -> bool {
+    let shown = false
+    for link in p.links { if link.spec.live && link.spec.source_id == s.grant.id { shown = true } }
+    if !shown { return false }
+    match feed_manager_status(s.state, s.config, now_ms) {
+        .Fresh => false
+        .Stale | .Unavailable => match s.state.last_good {
+            .Some(entry) => now_ms.saturating_sub(entry.fetched_at_ms) > s.grant.stale_ttl_ms
+            .None => s.failed_ms.is_some() || now_ms.saturating_sub(p.born_ms) > s.grant.stale_ttl_ms
+        }
+    }
 }
 
 /// State for display. It names sources by id only: no path, URL, secret,
@@ -680,7 +837,9 @@ pub fn DataProvider.summary(p: DataProvider, now_ms: u64) -> ProviderSummary {
             failures: s.state.failure_count
             refused_pushes: s.refused_pushes
             reading: provider_reading(s, now_ms)
-            next_read_ms: if s.grant.origin is .Push { .. } { .None } else { .Some(s.next_due_ms) }
+            next_read_ms: if provider_polled(s.grant.origin) { .Some(s.next_due_ms) } else { .None }
+            failed_age_ms: if s.failed_ms is .Some(at) { .Some(now_ms.saturating_sub(at)) } else { .None }
+            alarm: provider_alarm(p, s, now_ms)
         })
     }
     let links: Vec<ProviderLinkSummary> = []
@@ -688,7 +847,7 @@ pub fn DataProvider.summary(p: DataProvider, now_ms: u64) -> ProviderSummary {
         let state = match link.held {
             .Some(reason) => reason.clone()
             .None => if link.pending is .Some(_) { "pending" }
-                else if link.problems.len() > 0 && !link.spec.allow_partial { "blocked" }
+                else if !link.spec.allow_partial && (link.problems.any { p => !p.status.starts_with("picture_") }) { "blocked" }
                 else if !link.spec.live || link.spec.selection is .Unselected || link.applied.len() == 0 { "idle" }
                 else { "current" }
         }

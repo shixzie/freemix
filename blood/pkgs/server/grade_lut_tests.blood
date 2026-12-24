@@ -1,0 +1,26 @@
+namespace freemix.server
+
+test "grade depth: whoever edits grades may import a LUT, and it still waits for its session" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        let cmd = test_command("request")
+        cmd.expected_revision = .Some(0)
+        cmd.payload = .Grade { operation: freemix.protocol.GradeDeskCommand { operation: .LutImport { name: "Film", asset: "asset://looks/film.cube" } } }
+        let line = freemix.protocol.encode_client_line(.Command(cmd))?
+        for (role, web, allowed) in [(freemix.protocol.Role.Viewer, false, false), (freemix.protocol.Role.Audio, false, false), (freemix.protocol.Role.Graphics, false, true),
+            (freemix.protocol.Role.Operator, false, true), (freemix.protocol.Role.Admin, false, true), (freemix.protocol.Role.Admin, true, false)] {
+            provide { PendingImport } {
+                let core = ready_core(test_config())?
+                let id = admit_and_activate(mut core, role, role, 0)?
+                core.sessions[0].web = web
+                let _ = take_outbound(mut core, id)
+                let _ = dispatch_managed_line(mut core, id, line, 1)
+                assert ImportHost.import_owner().is_some() == allowed
+                if !allowed { continue }
+                assert take_outbound(mut core, id).lines.is_empty()
+                complete_import(mut core, 2)
+                assert ImportProbe.decisions() == [true].to_vec()
+                assert decode_command_result_line(take_outbound(mut core, id).lines[0]) is .Accepted { revision: 8, .. }
+            }
+        }
+    }
+}

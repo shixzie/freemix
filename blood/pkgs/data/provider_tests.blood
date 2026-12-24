@@ -81,20 +81,23 @@ test "data provider: files reread with change detection and survive bad content"
             std.sys.Fs.make_dir_all("/show/data")?
             std.sys.Fs.write_atomic("/show/data/scores.csv", b"name,score\nAna,3\n")?
             let p = only(file_grant())?
-            assert read_due(mut p, 0) == 1
-            assert p.summary(0).sources[0].source_revision == 1
-            assert p.due(999, 8).len() == 0
-            assert read_due(mut p, 1_000) == 1
-            assert p.summary(1_000).sources[0].source_revision == 1
+            // Seen once, then the same again a moment later.
+            assert read_due(mut p, 0) == 1 && p.summary(0).sources[0].source_revision == 0
+            assert read_due(mut p, 100) == 1 && p.summary(100).sources[0].source_revision == 1
+            assert p.due(1_099, 8).len() == 0
+            assert read_due(mut p, 1_100) == 1
+            assert p.summary(1_100).sources[0].source_revision == 1
             std.sys.Fs.write_atomic("/show/data/scores.csv", b"name,score\nAna,4\n")?
-            assert read_due(mut p, 2_000) == 1
-            assert p.summary(2_000).sources[0].source_revision == 2
+            let _ = read_due(mut p, 2_100)
+            assert read_due(mut p, 2_200) == 1
+            assert p.summary(2_200).sources[0].source_revision == 2
             std.sys.Fs.write_atomic("/show/data/scores.csv", b"name,score\n\"Ana")?
-            assert read_due(mut p, 3_000) == 1
-            assert fault_of(p, 3_000) == .Some("parse")
-            assert p.summary(3_000).sources[0].status == "stale"
-            assert p.table("scores", 3_000).get()?.rows.len() == 1
-            assert p.table("scores", 7_001) is .None
+            let _ = read_due(mut p, 3_200)
+            assert read_due(mut p, 3_300) == 1
+            assert fault_of(p, 3_300) == .Some("parse")
+            assert p.summary(3_300).sources[0].status == "stale" && p.summary(3_400).sources[0].failed_age_ms == .Some(100)
+            assert p.table("scores", 3_300).get()?.rows.len() == 1
+            assert p.table("scores", 2_200 + 5_001) is .None
         }
     }
 }
@@ -331,4 +334,192 @@ test "data provider: xml, text and workbook payloads become rows" {
     assert (try provider_parse(.Text, .None, [255u8])) == .Err(.Encoding)
     let book = provider_parse(.Table(.Xlsx { sheet: .None }), .None, xlsx_package(true))?
     assert book.rows.len() > 0
+}
+
+priv fn write_scores(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("/show/data/scores.csv", std.bytes.of_str(text).view_of())?
+}
+
+priv fn score_now(p: DataProvider, now_ms: u64) -> str {
+    match p.table("scores", now_ms) {
+        .Some(t) => if t.rows.is_empty() || t.rows[0].len() < 2 { "half" } else { "${t.rows.len()}:${t.rows[0][1].scalar_text() ?? "?"}" }
+        .None => "none"
+    }
+}
+
+test "data adapters: a file caught half written never shows, and one that always changes still does" {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()), ProviderSecrets.DenyAll } {
+        provide { ProviderIo.Live } {
+            std.sys.Fs.make_dir_all("/show/data")?
+            write_scores("name,score\nAna,1\nBo,1\n")?
+            let p = only(file_grant())?
+            let now: u64 = 0
+            for _ in 0..2 { let _ = read_due(mut p, now); now += 100 }
+            assert score_now(p, now) == "2:1"
+            // Every part of the next file parses as a table of its own.
+            now = 1_100
+            for part in ["", "name,score\n", "name,score\nAna,2\n", "name,score\nAna,2\nBo,2\n"] {
+                write_scores(part)?
+                assert read_due(mut p, now) == 1
+                assert score_now(p, now) == "2:1"
+                now += 100
+            }
+            assert read_due(mut p, now) == 1 && score_now(p, now) == "2:2"
+            // Rewritten at every look: each is whole, and shows one look later.
+            now += 1_000
+            for n in 3..9 {
+                write_scores("name,score\nAna,${n}\nBo,${n}\n")?
+                assert read_due(mut p, now) == 1
+                if n > 3 { assert score_now(p, now) == "2:${n - 1}" }
+                now += 100
+            }
+            // One that only ever grows is a fault, and the last table stays.
+            // It starts as the last draft did, so that draft never counted as whole.
+            let log = "name,score\nAna,8\nBo,8\n"
+            for _ in 0..22 {
+                log.push("C,9\n")
+                write_scores(log)?
+                let _ = read_due(mut p, now)
+                now += 100
+            }
+            assert fault_of(p, now) == .Some("changed_while_reading") && score_now(p, now) == "2:7"
+        }
+    }
+}
+
+test "data adapters: a watched sqlite file reads through its log and waits out a journal" {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()), ProviderSecrets.DenyAll } {
+        provide { ProviderIo.Live } {
+            std.sys.Fs.make_dir_all("/show/data")?
+            std.sys.Fs.write_atomic("/show/data/s.db", golden(GOLD_WALDB))?
+            let g = file_grant()
+            g.origin = .File { root: "/show", path: "data/s.db" }
+            g.format = .Sqlite(SqliteQuery { table: "score" })
+            let p = only(g)?
+            for now in [0u64, 100] { let _ = read_due(mut p, now) }
+            assert p.table("scores", 100).get()?.rows == [[DataValue.Integer(1), DataValue.Integer(0)]]
+            std.sys.Fs.write_atomic("/show/data/s.db-wal", golden(GOLD_WAL))?
+            for now in [1_100u64, 1_200] { let _ = read_due(mut p, now) }
+            assert p.table("scores", 1_200).get()?.rows[0] == [DataValue.Integer(2), DataValue.Integer(1)]
+            std.sys.Fs.write_atomic("/show/data/s.db-journal", b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7")?
+            let _ = read_due(mut p, 2_200)
+            assert fault_of(p, 2_200) == .Some("changed_while_reading")
+            assert p.table("scores", 2_200).get()?.rows.len() == 2
+            // PERSIST mode leaves a journal with an empty head: not in use.
+            std.sys.Fs.write_atomic("/show/data/s.db-journal", b"\0\0\0\0\0\0\0\0")?
+            let _ = read_due(mut p, 9_000)
+            assert fault_of(p, 9_000) is .None
+        }
+    }
+}
+
+test "data adapters: a redirect leads only under the granted name" {
+    let ok = "https://doc-0s-sheets.googleusercontent.com/pub/abc?output=csv"
+    assert provider_redirect(ok, "googleusercontent.com") == .Some(ok)
+    for bad in ["https://googleusercontent.com.evil.example/", "https://evilgoogleusercontent.com/", "http://a.googleusercontent.com/", "/pub", "",
+        "https://127.0.0.1/", "https://a@googleusercontent.com/"] { assert provider_redirect(bad, "googleusercontent.com") is .None }
+    let g = web_grant(.None)
+    for (host, fine) in [("googleusercontent.com", true), ("com", false), ("10.0.0.1", false), ("", false)] {
+        g.redirect_host = .Some(host.clone())
+        assert refused(g.clone()) != fine
+    }
+}
+
+priv fn peer(host: str, sealed: bool, inside: bool) -> ProviderPeer { ProviderPeer { host: host.clone(), port: 5432, tls: sealed, private: inside } }
+
+priv fn stream_grant(talk: StreamTalk, server: ProviderPeer, secret: Option<SecretRefId>) -> ProviderGrant {
+    ProviderGrant { id: "chat", origin: .Stream { peer: server.clone(), talk: talk.clone(), secret: secret.clone(), keep: 5 }, format: .Typed, interval_ms: 1_000, stale_ttl_ms: 5_000 }
+}
+
+test "data adapters: database and stream grants keep to one SELECT, public hosts and TLS" {
+    let secret = SecretRefId.parse("FREEMIXD_FEED_DB")?
+    for (server, statement, fine) in [(peer("db.example.com", true, false), "SELECT 1", true), (peer("10.0.0.5", false, true), "SELECT 1", true),
+        (peer("db.example.com", false, false), "SELECT 1", false), (peer("10.0.0.5", true, false), "SELECT 1", false), (peer("localhost", true, false), "SELECT 1", false),
+        (peer("db.example.com", true, false), "DROP TABLE x", false), (peer("a b", true, false), "SELECT 1", false)] {
+        let g = ProviderGrant { id: "db", origin: .Postgres { peer: server.clone(), user: "feed", database: "show", secret: secret.clone(), statement: statement.clone(), rows: 10 }, format: .Typed }
+        assert refused(g) != fine
+    }
+    let irc: StreamTalk = .Irc { nick: "fm", channels: ["#show"] }
+    assert !refused(stream_grant(irc, peer("irc.example.com", true, false), .Some(secret.clone())))
+    assert !refused(stream_grant(irc, peer("127.0.0.1", false, true), .None))
+    // A password on an open wire, a second command in a name, the wrong format.
+    assert refused(stream_grant(irc, peer("127.0.0.1", false, true), .Some(secret)))
+    assert refused(stream_grant(.Irc { nick: "fm", channels: ["#a\r\nQUIT"] }, peer("irc.example.com", true, false), .None))
+    assert refused(stream_grant(.WebSocket { path: "no-slash" }, peer("ws.example.com", true, false), .None))
+    let odd = stream_grant(.JsonLines, peer("s.example.com", true, false), .None)
+    odd.format = .Table(.Csv(CsvOptions.default()))
+    assert refused(odd)
+}
+
+test "data adapters: stream news updates titles, goes stale without news and raises the alarm" {
+    let p = only(stream_grant(.JsonLines, peer("s.example.com", true, false), .None))?
+    let spec = name_link(.Row(0))
+    spec.source_id = "chat"
+    p.link(spec)?
+    assert p.due(0, 8).is_empty() && p.next_due_ms(0) is .None && !p.summary(4_000).sources[0].alarm
+    let rows = StreamRows.new(5)
+    rows.add_json("{\"name\":\"Ana\",\"score\":3}", 0)
+    assert p.stream("chat", .Rows(rows.table()), 0)
+    rows.add_json("{\"name\":\"Bo\",\"score\":9}", 0)
+    let next = p.preview_link("lower", 0)?
+    assert next.updates.len() == 2 && next.updates[0].value == .Text("Ana")
+    assert p.stream("chat", .Rows(rows.table()), 10)
+    assert p.preview_link("lower", 10)?.updates[0].value == .Text("Bo")
+    // Another row is only looked at.
+    assert p.preview_row("lower", 1, 10)?.updates[0].value == .Text("Ana")
+    assert p.preview_row("lower", 7, 10)?.row is .None && p.preview_link("lower", 10)?.row == .Some(0)
+    assert p.stream("chat", .Quiet, 4_000) && p.summary(8_900).sources[0].status == "fresh"
+    assert p.stream("chat", .Failed(.Unreachable), 8_950)
+    assert p.summary(8_950).sources[0].fault == .Some("unreachable") && p.table("chat", 8_950).is_some() && !p.summary(8_990).sources[0].alarm
+    let late = p.summary(9_100).sources[0].clone()
+    assert late.alarm && late.failed_age_ms == .Some(150) && p.table("chat", 9_100) is .None
+    assert !p.stream("other", .Quiet, 0)
+}
+
+test "data adapters: typed rows survive their byte form, and damage does not get through" {
+    let t = DataTable { headers: ["a", "é"], rows: [[.Null, .Bool(true)], [.Integer(-9), .Float(0.1)], [.Decimal(DataDecimal.parse("10.25")?), .String("ñ\n")]] }
+    let bytes = rows_encode(t)
+    assert rows_decode(bytes)? == t
+    for cut in 0..bytes.len() { assert (try rows_decode(bytes[0..cut].to_vec())).is_err() }
+    for at in 0..bytes.len() {
+        let hurt = bytes.clone()
+        hurt[at] = 255
+        let _ = try rows_decode(hurt)
+    }
+}
+
+test "data adapters: stream waits double, stop growing and are spread out" {
+    let waits: Vec<u64> = []
+    for n in 1..9 { waits.push(stream_wait_ms(n, 0)) }
+    assert waits == [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]
+    assert stream_wait_ms(1_000, 255) == 75_000 && stream_wait_ms(1, 255) == 1_250
+}
+
+test "data adapters: a picture cell never holds its row back and never outlives it" {
+    let g = push_grant()?
+    g.no_picture = .Some("asset://none")
+    let p = only(g)?
+    let spec = name_link(.Row(0))
+    spec.source_id = "live"
+    let logo = TitleFieldBinding.new("9", DataPath.root().field("logo"), .Image)
+    spec.bindings.push(logo)
+    p.link(spec)?
+    let url = "https://cdn.example.com/a.png"
+    let _ = p.push("live", PUSH_TOKEN, 1, std.bytes.of_str("name,score,logo\nAna,1,${url}\nBo,2,\n").view_of(), 0)?
+    assert p.pictures_wanted(0) == [("live", url.clone())]
+    let first = p.take_batches(0, 8)
+    assert first.len() == 1 && first[0].updates[2].value == .Image("asset://none") && first[0].updates[0].value == .Text("Ana")
+    assert p.settle(first[0].batch_id, .Applied { revision: 4 })
+    assert p.take_batches(10, 8).is_empty()
+    p.set_pictures("live", [ProviderPicture { reference: url.clone(), value: "asset://a", status: "picture_ready" }])
+    let second = p.take_batches(20, 8)
+    assert second.len() == 1 && second[0].updates[2].value == .Image("asset://a") && second[0].expected_revision == 4
+    assert p.pictures_shown() == ["asset://none", "asset://a"]
+    assert p.settle(second[0].batch_id, .Applied { revision: 5 }) && p.pictures_shown() == ["asset://a"]
+    // The next row has no logo: the old one goes in the same write.
+    let _ = p.navigate("lower", .Next, 30)?
+    let third = p.take_batches(30, 8)
+    assert third[0].updates[0].value == .Text("Bo") && third[0].updates[2].value == .Image("asset://none")
+    p.set_pictures("live", [ProviderPicture { reference: url.clone(), value: "asset://none", status: "picture_failed" }])
+    assert p.preview_row("lower", 0, 30)?.fields[2].status == "picture_failed" && p.preview_row("lower", 0, 30)?.publishable
 }

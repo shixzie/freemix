@@ -1,0 +1,143 @@
+/// Colors between keys, their text, and how the editor's document keeps them.
+/// Expected values were worked out by hand from the sRGB definition with 50
+/// digits, not with the code under test.
+namespace freemix.animation
+
+priv fn ck(text: str) -> Rgba { rgba_read(text) ?? Rgba.new(1, 2, 3, 4) }
+
+priv fn ck_mix(from: str, to: str, eased: i32) -> str { mix_light(ck(from), ck(to), eased).text() }
+
+priv fn ck_key(time: u32, color: str, curve: KeyCurve = KeyCurve.Linear) -> KeyPoint {
+    KeyPoint { time, value: ck(color).packed().to_i64(), curve }
+}
+
+priv fn ck_scene(keys: [(u64, str, Option<str>)]) -> SavedKeys {
+    let keyframes: Vec<SavedSceneKey> = []
+    for k in keys { keyframes.push(SavedSceneKey { frame: k.0, value: 0, color: Option.Some(k.1.clone()), easing: k.2.clone() }) }
+    .Scene(SavedSceneKeys { tracks: [SavedSceneTrack { layer: SavedKeyId { value: 1 }, property: "key_color", keyframes }].to_vec() })
+}
+
+priv fn ck_title(property: str, key: SavedTitleKey) -> SavedKeys {
+    let own = SavedTitleKey { time_ms: key.time_ms, value: key.value, easing: key.easing.clone(), color: key.color.clone() }
+    .Title(SavedTitleKeys { in_duration_ms: 1_000, out_duration_ms: 0, stagger_ms: 0,
+        tracks: [SavedTitleTrack { element: SavedKeyId { value: 1 }, property: property.clone(), keyframes: [own].to_vec() }].to_vec() })
+}
+
+priv fn ck_error(saved: SavedKeys) -> Option<KeyDeskError> {
+    match (try KeyDoc.read(saved)) { .Ok(_) => Option.None, .Err(e) => Option.Some(e) }
+}
+
+test "color keys: midpoints are mixed as light" {
+    // Half the light of white is 0.5, which sRGB writes as 188 and not 128.
+    assert ck_mix("#000000FF", "#FFFFFFFF", 32_768) == "#BCBCBCFF"
+    assert ck_mix("#FF0000FF", "#00FF00FF", 32_768) == "#BCBC00FF"
+    assert ck_mix("#FF0000FF", "#0000FFFF", 16_384) == "#E10089FF"
+    assert ck_mix("#FF0000FF", "#0000FFFF", 49_152) == "#8900E1FF"
+    assert ck_mix("#4080C0FF", "#C04020FF", 32_768) == "#92668EFF"
+    // Every code is its own nearest code, and the ends are exact.
+    for v in 0..=255u32 {
+        let c = Rgba.new(v.to_u8(), (255 - v).to_u8(), v.to_u8(), 255)
+        for t in [1i32, 9_999, 32_768, 65_535] { assert mix_light(c, c, t) == c }
+        assert mix_light(c, ck("#12345678"), 0) == c && mix_light(ck("#12345678"), c, 65_536) == c
+    }
+    // Overshoot is held inside the range.
+    assert ck_mix("#000000FF", "#FFFFFFFF", -3_000) == "#000000FF" && ck_mix("#000000FF", "#FFFFFFFF", 70_000) == "#FFFFFFFF"
+    assert ck_mix("#0064FF00", "#FFC800FF", 131_072) == "#FFC800FF"
+    assert mix_light(ck("#000000FF"), ck("#FFFFFFFF"), std.i32.MAX) == ck("#FFFFFFFF")
+}
+
+test "color keys: alpha weighs the hue" {
+    // An invisible blue takes red out without turning it purple.
+    assert ck_mix("#FF0000FF", "#0000FF00", 32_768) == "#FF000080"
+    assert ck_mix("#0064FF00", "#FFC800FF", 32_768) == "#FFC80080"
+    // Red weighs 255, green 128: 0.6658 and 0.3342 of the light.
+    assert ck_mix("#FF0000FF", "#00FF0080", 32_768) == "#D59C00C0"
+    assert ck_mix("#FF000000", "#00FF0000", 32_768) == "#FF000000"
+}
+
+test "color keys: every easing shapes the light and hold steps" {
+    // Black to white at a quarter and three quarters of the way.
+    let quarter: [str; 21] = ["89", "6E", "47", "B1", "63", "22", "C8", "47", "4E", "A6", "6B", "0E", "EA", "21", "00", "E1", "00", "00", "F5", "1D", "00"]
+    let late: [str; 21] = ["E1", "ED", "C6", "F8", "F0", "AE", "FD", "F8", "CE", "F6", "EE", "74", "FE", "FD", "88", "FF", "FF", "54", "FF", "FE", "00"]
+    for i in 0..21u64 {
+        let track = KeyTrack { target: 1, channel: .Fill, keys: [ck_key(0, "#000000FF", KEY_CURVES[i]), ck_key(100, "#FFFFFFFF")].to_vec() }
+        assert key_color(track.at(25.0).to_i64()).text() == "#${quarter[i]}${quarter[i]}${quarter[i]}FF"
+        assert key_color(track.at(75.0).to_i64()).text() == "#${late[i]}${late[i]}${late[i]}FF"
+        let keys = [ColorKey { frame: 0, color: ck("#000000FF"), curve: KEY_CURVES[i] }, ColorKey { frame: 100, color: ck("#FFFFFFFF") }]
+        assert sample_colors(keys, ClipPosition.frame(25)) == Option.Some(key_color(track.at(25.0).to_i64()))
+    }
+    let held = [ColorKey { frame: 10, color: ck("#FF0000FF"), curve: .Hold }, ColorKey { frame: 20, color: ck("#0000FFFF") }]
+    assert sample_colors(held, ClipPosition.frame(0)) == Option.Some(ck("#FF0000FF"))
+    assert sample_colors(held, ClipPosition.new(19_999, 1_000)) == Option.Some(ck("#FF0000FF"))
+    assert sample_colors(held, ClipPosition.frame(20)) == Option.Some(ck("#0000FFFF"))
+    assert sample_colors(held, ClipPosition.frame(900)) == Option.Some(ck("#0000FFFF"))
+    let none: Vec<ColorKey> = []
+    assert sample_colors(none, ClipPosition.frame(0)).is_none()
+}
+
+test "color keys: text has one spelling and typing has a few" {
+    for text in ["#00000000", "#FFFFFFFF", "#0A1B2C3D", "#FF8800FF"] {
+        let .Some(color) = rgba_read(text) else { assert false; return }
+        assert color.text() == text && rgba_of(color.packed()) == color
+    }
+    for text in ["", "#", "#FF8800", "FF8800FF", "#ff8800ff", "#FF8800F", "#FF8800FFF", "#GG8800FF", " #FF8800FF", "0", "red"] {
+        assert rgba_read(text).is_none()
+    }
+    assert rgba_typed(" #ff8800 ") == Option.Some(ck("#FF8800FF")) && rgba_typed("ff880080") == Option.Some(ck("#FF880080"))
+    for text in ["", "#", "#FFF", "#FF88000", "#FF88zz", "#FF88000011"] { assert rgba_typed(text).is_none() }
+}
+
+test "color keys: saved scenes and titles come back exactly and malformed ones are refused" {
+    let scene = ck_scene([(0, "#00FF00FF", Option.None), (30, "#0000FFFF", Option.Some("Hold")), (60, "#102030FF", Option.Some("BackOut"))])
+    let doc = KeyDoc.read(scene)?
+    assert doc.tracks[0].channel == .KeyColor && doc.tracks[0].keys[1].curve == .Hold && doc.write()? == scene
+    for easing in ["Linear", "Hold", "ElasticInOut"] {
+        let title = ck_title("FillColor", SavedTitleKey { time_ms: 5, value: 0, easing: easing.clone(), color: Option.Some("#01020304") })
+        assert KeyDoc.read(title)?.write()? == title
+    }
+    for text in ["#00FF0", "#00ff00FF", "00FF00FF", "#00FF0080"] {
+        // The last is well formed, but a chroma key has no alpha.
+        assert ck_error(ck_scene([(0, text.clone(), Option.None)])) == Option.Some(KeyDeskError.BadValue)
+    }
+    assert ck_error(ck_scene([(5, "#00FF00FF", Option.None), (5, "#00FF00FF", Option.None)])) == Option.Some(KeyDeskError.NotInOrder)
+    assert ck_error(ck_scene([(0, "#00FF00FF", Option.Some("Wobble"))])) == Option.Some(KeyDeskError.UnknownName)
+    let color: Option<str> = Option.Some("#FFFFFFFF")
+    assert ck_error(ck_title("OffsetX", SavedTitleKey { time_ms: 0, value: 0, easing: "Linear", color: color.clone() })) == Option.Some(KeyDeskError.BadValue)
+    assert ck_error(ck_title("FillColor", SavedTitleKey { time_ms: 0, value: 7, easing: "Linear", color: color.clone() })) == Option.Some(KeyDeskError.BadValue)
+    assert ck_error(ck_title("FillColor", SavedTitleKey { time_ms: 0, value: 0, easing: "Linear" })) == Option.Some(KeyDeskError.BadValue)
+    assert ck_error(ck_title("OffsetX", SavedTitleKey { time_ms: 0, value: 0, easing: "Hold" })) == Option.Some(KeyDeskError.UnknownName)
+    // A key of numbers is written as before.
+    let old = SavedSceneKey { frame: 3, value: -4 }
+    assert std.json.encode(old) == "{\"frame\":3,\"value\":-4}"
+}
+
+test "color keys: the editor sets, undoes and refuses colors and never lifts them" {
+    let s = KeySession.open(1)
+    let target = KeyTarget { id: 1, name: "Camera", key_color: Option.Some(ck("#00FF00FF").packed().to_i64()) }
+    let saved = ck_scene([(0, "#00FF00FF", Option.None), (30, "#0000FFFF", Option.None)])
+    s.sync(KeySource { epoch: "a", owner: 7, revision: 5, canvas: (1920, 1080), targets: [target.clone()].to_vec(), saved }, "")
+    let before = s.doc.clone()
+    assert target.takes(.KeyColor) && !target.takes(.Fill) && target.rest(.Scene, .KeyColor, (1920, 1080)) == 0x00FF00FF
+    assert s.set_key(1, .KeyColor, ck_key(15, "#FF0000FF", .Hold))
+    let after = s.doc.clone()
+    assert after != before && s.step_back() && s.doc == before && s.step_forward() && s.doc == after
+    assert !s.set_key(1, .KeyColor, ck_key(16, "#FF000080")) && !s.set_key(1, .Fill, ck_key(16, "#FF0000FF")) && s.doc == after
+    s.select([KeyMark { target: 1, channel: .KeyColor, time: 15 }])
+    assert s.begin_gesture() && s.show_gesture(.Move { by: 5, lift: 1_000 })
+    s.end_gesture()
+    assert s.doc.point(KeyMark { target: 1, channel: .KeyColor, time: 20 }) == Option.Some(ck_key(20, "#FF0000FF", .Hold))
+}
+
+test "color keys: curves without a name become short straight mixes close to the curve" {
+    for curve in [KeyCurve.BounceOut, KeyCurve.Custom(key_bezier(0.9, 0.0, 0.1, 1.0))] {
+        let drawn = KeyTrack { target: 1, channel: .Fill, keys: [ck_key(0, "#000000FF", curve), ck_key(200, "#FFFFFFFF")].to_vec() }
+        let plain = drawn.plain(.Title)
+        assert plain.keys.len() > 2 && plain.keys.len() < 200
+        for k in plain.keys { assert k.curve == .Linear }
+        for time in 0..=200u32 {
+            assert color_miss(key_color(drawn.at(time.to_f64()).to_i64()), key_color(plain.at(time.to_f64()).to_i64())) <= 2
+        }
+    }
+    let held = KeyTrack { target: 1, channel: .KeyColor, keys: [ck_key(0, "#000000FF", .Hold), ck_key(200, "#FFFFFFFF")].to_vec() }
+    assert held.plain(.Scene) == held
+}

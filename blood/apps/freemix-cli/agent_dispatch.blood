@@ -11,16 +11,24 @@ priv fn agent_catalogue() -> Vec<AgentSpec> {
     agent_replay_specs(mut specs)
     agent_author_specs(mut specs)
     agent_definition_specs(mut specs)
+    agent_browser_specs(mut specs)
+    agent_station_specs(mut specs)
+    agent_draw_specs(mut specs)
+    agent_control_specs(mut specs)
     move specs
 }
 
 @derive(Copy, Eq, Show)
-priv enum AgentFamily { Switch, Production, Graphics, Audio, Replay, Author, Definition }
+priv enum AgentFamily { Switch, Production, Graphics, Audio, Replay, Author, Definition, Browser, Draw, Control, Station }
 
 priv fn agent_family(path: str) -> AgentFamily {
     // Asked first: four `scenes.` methods are the author's, not the layers'.
     if agent_author_owns(path) { return .Author }
     if agent_definition_owns(path) { return .Definition }
+    if path.starts_with("browser.") { return .Browser }
+    if agent_station_owns(path) { return .Station }
+    if path.starts_with("telestrator.") { return .Draw }
+    if path.starts_with("control.") { return .Control }
     if path.starts_with("mixer.") || path.starts_with("plugins.") || path.starts_with("mic.") { return .Audio }
     if path.starts_with("titles.") || path.starts_with("scenes.") || path.starts_with("animation.") ||
         path.starts_with("sets.") { return .Graphics }
@@ -39,6 +47,10 @@ priv fn agent_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails 
         .Replay => agent_replay_plan(path, args, id)?,
         .Author => agent_author_plan(path, args, id)?,
         .Definition => agent_definition_plan(path, args, id)?,
+        .Browser => agent_browser_plan(path, args, id)?,
+        .Station => agent_station_plan(path, args, id)?,
+        .Draw => agent_draw_plan(path, args, id)?,
+        .Control => agent_control_plan(path, id)?,
     }
 }
 
@@ -52,6 +64,10 @@ priv fn agent_reply(path: str, args: std.json.Value, id: str, server: freemix.pr
         .Replay => agent_replay_reply(path, args, id, server, msg)?,
         .Author => agent_author_reply(path, args, id, server, msg)?,
         .Definition => agent_definition_reply(path, args, id, server, msg)?,
+        .Browser => agent_browser_reply(id, server, msg)?,
+        .Station => agent_station_reply(path, id, server, msg)?,
+        .Draw => agent_draw_reply(id, server, msg)?,
+        .Control => agent_control_reply(id, server, msg)?,
     }
 }
 
@@ -93,7 +109,7 @@ priv layer NativeAgentMethods(access: AgentAccess, catalogue: Vec<AgentSpec>): A
         agent_guards(access, spec, args)?
         let id = remote_id() catch { _ => fail agent_error("unavailable", "No request ID available.") }
         let plan = agent_plan(path, args, id)?
-        if spec.write != (plan is .Change(_)) {
+        if spec.write != (plan is .Change(_) | .Page(_)) {
             fail agent_error("internal", "The method does not match its declared permissions.")
         }
         agent_session(access, spec, args, id, plan)?

@@ -1,0 +1,183 @@
+namespace freemix.control
+
+// Drawing settings and live drawing orders between the wire, the engine and
+// the desk that holds the marks (GX-007). Settings are ordinary project edits.
+// Live orders leave no trace in the journal; their receipts live as long as
+// the daemon runs.
+
+pub const MAX_DRAW_RECEIPTS: u64 = 128
+priv const MAX_DRAW_RECEIPTS_EACH: u64 = 32
+
+/// The engine command for an edit, from what is saved now.
+pub fn draw_desk_plan(command: freemix.protocol.DrawDeskCommand, show: freemix.engine.ShowState) -> Result<freemix.engine.EngineCommand, ControlRefusal> {
+    if (try command.validate()) is .Err(_) { return .Err(ControlRefusal.invalid("operation", "invalid_draw", "the drawing setting is out of range")) }
+    let input = freemix.types.InputId { value: command.input.value }
+    let board = freemix.model.draw_board_of(show.draw_boards, input)
+    match command.operation {
+        .SetButton { slot, label, action } => {
+            if action is .Shortcut { shortcut } && show.shortcut_index(shortcut).is_none() {
+                return .Err(ControlRefusal { code: "not_found", field: "shortcut", issue: "unknown_shortcut", message: "the show has no such shortcut",
+                    retryable: false, reason: .Some(.NotFound) })
+            }
+            let button = freemix.model.DrawButton { slot: slot.to_u64(), label: label.clone(), action: match action {
+                .Shortcut { shortcut } => .Shortcut { shortcut }, .Clear => .Clear, .Toggle => .Toggle,
+            } }
+            let rows: Vec<freemix.model.DrawButton> = []
+            let placed = false
+            for b in board.buttons {
+                if b.slot == button.slot { continue }
+                if !placed && b.slot > button.slot {
+                    rows.push(button.clone())
+                    placed = true
+                }
+                rows.push(b.clone())
+            }
+            if !placed { rows.push(move button) }
+            board.buttons = move rows
+        }
+        .RemoveButton { slot } => board.buttons = board.buttons.filter { b => b.slot != slot.to_u64() },
+        .SetLaser { laser_ms } => board.laser_ms = laser_ms.to_u64(),
+    }
+    .Ok(.SetDrawBoard { board })
+}
+
+priv fn draw_desk_audit(command: freemix.protocol.DrawDeskCommand) -> str {
+    "{\"operation\":\"${command.token()}\",\"input\":${command.input.value}}"
+}
+
+priv fn draw_wire_action(action: freemix.model.DrawButtonAction) -> freemix.protocol.DrawAction {
+    match action { .Shortcut { shortcut } => .Shortcut { shortcut }, .Clear => .Clear, .Toggle => .Toggle }
+}
+
+/// The buttons as anybody who may draw sees them.
+pub fn draw_button_rows(show: freemix.engine.ShowState, input: freemix.types.InputId) -> Vec<freemix.protocol.DrawButtonRow> {
+    let out: Vec<freemix.protocol.DrawButtonRow> = []
+    for b in freemix.model.draw_board_of(show.draw_boards, input).buttons {
+        let label = b.label.clone()
+        let ready = true
+        if b.action is .Shortcut { shortcut } {
+            let at = show.shortcut_index(shortcut)
+            ready = at is .Some(i) && show.shortcuts[i].enabled
+            if label.is_empty() && at is .Some(i) { label = show.shortcuts[i].name.clone() }
+        }
+        out.push(freemix.protocol.DrawButtonRow { slot: b.slot.to_u8(), label, action: draw_wire_action(b.action), ready })
+    }
+    out
+}
+
+/// What the desk knows of the one input approved at launch.
+@derive(Eq, Show)
+pub struct DrawLive {
+    pub run: u64
+    pub input: u64
+    pub state: freemix.protocol.DrawBoardState
+    pub shown: bool
+    pub width: u32
+    pub height: u32
+    pub people: Vec<freemix.protocol.DrawPerson>
+}
+
+/// Every drawing input: the approved one, and those with settings.
+pub fn draw_boards_reply(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.DrawBoardsRequest, live: Option<DrawLive>)
+    -> Result<freemix.protocol.DrawBoardsMessage, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    if caller.principal_id == 0 || caller.session_id == 0 || (try request.validate()).is_err() {
+        return .Err(simple_rejected(request.request_id, "forbidden", "caller identity is invalid", core.revision(), false, .Some(.PermissionDenied)))
+    }
+    if authorize_action(caller, .ViewStatus) is .Err(refusal) { return .Err(refused_result(request.request_id, refusal, core.revision())) }
+    let show = freemix.engine.authority_show_view(core.engine)
+    let ids: Vec<u64> = []
+    if live is .Some(l) { ids.push(l.input) }
+    for b in show.draw_boards { if !ids.contains(b.input.value) { ids.push(b.input.value) } }
+    let rows: Vec<freemix.protocol.DrawBoardRow> = []
+    let private = caller.web || !caller.role.allows_transition()
+    for id in ids {
+        let input = freemix.types.InputId { value: id }
+        let saved = freemix.model.draw_board_of(show.draw_boards, input)
+        let row = freemix.protocol.DrawBoardRow {
+            input: snapshot_wire_input(input), state: .Off, shown: false, width: 0, height: 0,
+            laser_ms: saved.laser_ms.to_u32(), buttons: draw_button_rows(show, input),
+        }
+        if live is .Some(l) && l.input == id {
+            row.state = l.state
+            row.shown = l.shown
+            row.width = l.width
+            row.height = l.height
+            if !private { row.people = l.people.clone() }
+        }
+        rows.push(move row)
+    }
+    .Ok(freemix.protocol.DrawBoardsMessage {
+        request_id: request.request_id.clone(), server: core.server.clone(), revision: core.revision(),
+        run: if live is .Some(l) { l.run } else { 0 }, boards: move rows,
+    })
+}
+
+priv struct DrawReceipt { digest: str, principal: u64, result: freemix.protocol.CommandResult }
+
+/// What repeated orders are told, so that one sent twice draws once.
+pub struct DrawReceipts { priv rows: Vec<DrawReceipt> = [] }
+
+pub fn DrawReceipts.new() -> DrawReceipts { DrawReceipts {} }
+pub fn DrawReceipts.len(r: DrawReceipts) -> u64 { r.rows.len() }
+
+/// Why an order did nothing.
+@derive(Copy, Eq, Show)
+pub enum DrawFault { NotGranted, Stale, Denied, Paused, Closed, Busy, Full, Invalid }
+
+priv fn draw_fault(core: ControlCore, id: str, why: DrawFault) -> freemix.protocol.CommandResult {
+    let (code, message, retryable): (freemix.protocol.RefusalCode, str, bool) = match why {
+        .NotGranted => (freemix.protocol.RefusalCode.Unavailable, "this input was not approved for drawing at launch", false),
+        .Stale => (.Conflict, "the daemon was started again; list the boards again", false),
+        .Denied => (.PermissionDenied, "caller role is not authorized for this command", false),
+        .Paused => (.Unavailable, "the drawing input is paused", true),
+        .Closed => (.Unavailable, "the drawing input was closed", false),
+        .Busy => (.ResourceExhausted, "too many marks at once", true),
+        .Full => (.ResourceExhausted, "no room left; undo or clear some marks", false),
+        .Invalid => (.InvalidCommand, "the drawing order is invalid", false),
+    }
+    simple_rejected(id, code.token(), message, core.revision(), retryable, .Some(code))
+}
+
+/// An order that may be carried out now. Hand it to `finish_draw_order`.
+pub struct DrawTicket { priv id: str, priv digest: str, priv fingerprint: str, priv principal: u64, priv keep: bool }
+
+/// Checks an order. `Err` is the answer to give at once, also for a repeated one.
+pub fn check_draw_order(core: ControlCore, receipts: DrawReceipts, caller: freemix.ingress.CallerContext,
+    req: freemix.protocol.DrawOrderRequest, live: Option<DrawLive>, now_ms: u64) -> Result<DrawTicket, freemix.protocol.CommandResult> {
+    let id = req.request_id
+    if (try req.validate()).is_err() { return .Err(draw_fault(core, id, .Invalid)) }
+    if caller.principal_id == 0 || caller.session_id == 0 || !freemix.protocol.draw_order_allowed(caller.role, caller.web, req.order) {
+        return .Err(draw_fault(core, id, .Denied))
+    }
+    let digest = freemix.persistence.sha256_text("${caller.principal_id}:${req.idempotency_key}")
+    let fingerprint = "peer-${freemix.persistence.sha256_text("draw:${req.run}:${req.input.value}:${std.json.encode(req.order)}")}"
+    for row in receipts.rows { if row.digest == digest { return .Err(peer_reply(id, fingerprint, row.result, core.revision())) } }
+    if req.deadline_ms is .Some(deadline) && now_ms > deadline {
+        return .Err(simple_rejected(id, "deadline_exceeded", "command deadline exceeded", core.revision(), true, .Some(.DeadlineExceeded)))
+    }
+    let .Some(granted) = live else { return .Err(draw_fault(core, id, .NotGranted)) }
+    if granted.input != req.input.value { return .Err(draw_fault(core, id, .NotGranted)) }
+    if granted.run != req.run { return .Err(draw_fault(core, id, .Stale)) }
+    // A pointer is replaced by its next place and needs no receipt.
+    .Ok(DrawTicket { id: id.clone(), digest, fingerprint, principal: caller.principal_id, keep: !(req.order is .Point { .. }) })
+}
+
+/// What the desk made of the order. A refused one may be sent again.
+pub fn finish_draw_order(core: ControlCore, mut receipts: DrawReceipts, ticket: DrawTicket, fault: Option<DrawFault>) -> freemix.protocol.CommandResult {
+    if fault is .Some(why) { return draw_fault(core, ticket.id, why) }
+    let revision = core.revision()
+    if ticket.keep {
+        let own: u64 = 0
+        for row in receipts.rows { if row.principal == ticket.principal { own += 1 } }
+        if own >= MAX_DRAW_RECEIPTS_EACH || receipts.rows.len() >= MAX_DRAW_RECEIPTS {
+            let oldest: u64 = 0
+            if own >= MAX_DRAW_RECEIPTS_EACH { while receipts.rows[oldest].principal != ticket.principal { oldest += 1 } }
+            let _ = receipts.rows.try_remove(oldest)
+        }
+        receipts.rows.push(DrawReceipt {
+            digest: ticket.digest.clone(), principal: ticket.principal,
+            result: .Accepted { id: ticket.fingerprint.clone(), revision, scheduled_frame: .None },
+        })
+    }
+    .Accepted { id: ticket.id.clone(), revision, scheduled_frame: .None }
+}

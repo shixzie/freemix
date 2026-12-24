@@ -1,0 +1,228 @@
+namespace freemix.live_video
+
+// The whole 10-bit path with a real FFmpeg on both ends: a 10-bit file, the
+// daemon's reader, a linear show, the daemon's encoder, and the file it made
+// read back as 16-bit samples. Every luma column of the clip has its own level,
+// so a stage of 8 bits anywhere leaves at most 256 of the 877 levels.
+
+priv bundle DeepIoHost = {
+    std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, freemix.live_source.FileBirths.System,
+    freemix.live_sink.VolumeSys, freemix.live_sink.Volume.Posix
+}
+
+priv const DIO_W: u64 = 1024
+priv const DIO_H: u64 = 64
+priv const DIO_FRAMES: u64 = 12
+/// Rows from here on have no title above them, nor its edge.
+priv const DIO_CLEAR: u64 = 48
+
+/// The clip's 10-bit luma in column `x`: 64 to 940.
+priv fn dio_code(x: u64) -> i64 { 64 + ((x * 876 * 2 + 1023) / 2046).to_i64() }
+
+priv fn dio_tool(args: Vec<str>, program: str = "ffmpeg") -> Option<Vec<u8>>
+    needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let id = try {
+        freemix.process.Processes.start(freemix.process.ProcSpec { program: program.clone(), args: args.clone(), stdout: true })?
+    } catch {
+        freemix.process.ProcError.SpawnFailed { code, .. } if code == std.os.ENOENT => return .None,
+        _ => ?,
+    }
+    let out: Vec<u8> = []
+    let buf: [u8; 8192] = [0u8; 8192]
+    for _ in 0..40_000 {
+        match freemix.process.Processes.read(id, .Stdout, mut buf)? {
+            .Moved { bytes } => out.push_bytes(buf[0..bytes]),
+            .Closed => break,
+            .Blocked => { let _ = freemix.process.Processes.wait(id, false, 5)? }
+        }
+        let _ = freemix.process.Processes.poll_once(id)?
+    }
+    for _ in 0..2000 {
+        if freemix.process.Processes.poll_once(id)?.phase is .Exited { exit } {
+            freemix.process.Processes.release(id)?
+            let fine = exit == .Code { code: 0 }
+            if !fine { return .None }
+            return .Some(move out)
+        }
+        let _ = freemix.process.Processes.wait(id, false, 5)?
+    }
+    .None
+}
+
+/// A lossless 10-bit clip. `tags` are FFmpeg's names of primaries, transfer and matrix.
+priv fn dio_clip(path: str, tags: (str, str, str)) -> bool needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let look = "nullsrc=s=${DIO_W}x${DIO_H}:r=25:d=1,format=yuv420p10le,geq=lum='64+floor(X*876/1023+0.5)':cb=512:cr=512,setparams=range=tv:color_primaries=${tags.0}:color_trc=${tags.1}:colorspace=${tags.2}"
+    dio_tool(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", look, "-c:v", "ffv1", path.clone()])?.is_some()
+}
+
+priv fn dio_show() -> (freemix.engine.ShowState, freemix.model.Project) fails { freemix.titles.InstantiateError, freemix.titles.UpdateError } {
+    let title = tp_template()
+    title.width = DIO_W.to_u32()
+    title.height = DIO_H.to_u32()
+    title.elements[0].bounds = freemix.titles.Bounds.new(0, 0, 256, 32)
+    title.elements[1].bounds = freemix.titles.Bounds.new(0, 0, 16, 16)
+    let show = tp_show(title)?
+    let _ = show.titles[0].runtime.update_field(0, tp_field(1), .Color(freemix.titles.Color { r: 255, g: 255, b: 255, a: 255 }))?
+    show.frame_rate = freemix.types.FPS_25
+    let (_, project) = rig([])
+    project.settings.video.dims = freemix.types.VideoDimensions { width: DIO_W, height: DIO_H }
+    show.scenes.push(freemix.model.Scene { id: freemix.types.SceneId { value: 1 }, layers: [box(0, 0, DIO_W.to_u32(), DIO_H.to_u32())] })
+    // The clip in a scene on Program, under a title, seen through a bus feed.
+    show.inputs[0].source = .Scene { scene: freemix.types.SceneId { value: 1 } }
+    show.inputs[1].source = .Device { stable_key: "clip" }
+    show.switcher.mixes[0].program = .Input(vid(1))
+    add_alias(mut show, 30, .MixFeed(.Program))
+    (show, project)
+}
+
+/// Reads `clip`, runs the show for `DIO_FRAMES` frames and records it. The
+/// scene is held from frame 4 on and the clip taken away, so what the file ends
+/// with came through the hold, the title and the bus feed.
+priv fn dio_record(clip: str, path: str, encoder: freemix.live_sink.SinkEncoder, deep: Option<freemix.live_sink.SinkDeep>, linear: bool)
+    needs { freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock }
+    fails { freemix.live_source.SourceError, freemix.live_sink.SinkError, VideoError, freemix.titles.InstantiateError, freemix.titles.UpdateError } {
+    let (show, project) = dio_show()?
+    let cache = Cache.new()
+    cache.linear.enabled = linear
+    cache.hdr_captures = deep is .Some(.Hlg) | .Some(.Pq)
+    let from = freemix.live_source.Sources.open(freemix.live_source.SourceSpec {
+        input: .Clips { clips: [freemix.live_source.Clip { path: clip.clone() }], repeat: false }
+        video: .Some(freemix.live_source.Canvas { width: DIO_W, height: DIO_H, rate: freemix.types.FPS_25, deep: linear })
+    })?
+    let into = freemix.live_sink.Sinks.open(freemix.live_sink.SinkSpec {
+        target: .File { path: path.clone(), container: if path.ends_with(".mp4") { .Mp4 } else { .Mkv }, wav: .None }
+        width: DIO_W, height: DIO_H, fps_num: 25, fps_den: 1, encoder, deep, video_kbps: 40_000
+    })?
+    let color = match deep { .Some(.Hlg) => DEEP_HLG, .Some(.Pq) => DEEP_PQ, _ => DEEP_SDR }
+    let sound: Vec<f32> = Vec.filled(1920 * 2, 0.0f32)
+    for n in 0..DIO_FRAMES {
+        let sources: Vec<freemix.render.SourceFrame> = []
+        for _ in 0..5000 {
+            if n >= 5 { break }
+            freemix.live_source.Sources.poll(20)
+            let block = freemix.live_source.Sources.read(from, 1920)?
+            if block.state is .Failed { .. } { fail freemix.live_source.SourceError.Empty }
+            if block.image is .Some(image) {
+                assert image.format.pixel == (if linear { freemix.types.PixelFormat.Ayuv64 } else { .Rgba8 })
+                // The reader changes no code of the file.
+                if linear {
+                    for x in 0..DIO_W {
+                        let y = std.bytes.load_u32_le(image.data, (40 * DIO_W + x) * 8)
+                        assert y & 65_535 == 65_535 && (y >> 16).to_i64() == dio_code(x) * 64
+                        assert std.bytes.load_u32_le(image.data, (40 * DIO_W + x) * 8 + 4) == 0x8000_8000
+                    }
+                }
+                sources.push(freemix.render.SourceFrame.new(2, image.clone()))
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert sources.len() == (if n < 5 { 1u64 } else { 0u64 })
+        show.current_frame = n
+        advance_mixes(mut cache, show, project, sources)
+        if n == 4 {
+            show.inputs[0].frozen = true
+            cache.reconcile_holds(show, project, sources)
+        }
+        let picture = if deep.is_some() {
+            render_deep(mut cache, show, project, sources, .Bus(.Input(vid(30))), DIO_W, DIO_H, deep_options(color))?
+        } else { render(mut cache, show, project, sources, .Input(vid(30)), DIO_W, DIO_H)? }
+        assert cache.linear.fallbacks == 0
+        for _ in 0..4000 {
+            if freemix.live_sink.Sinks.status(into)?.queued_frames < 4 { break }
+            freemix.live_sink.Sinks.pump(5000)?
+        }
+        assert freemix.live_sink.Sinks.push(into, picture.data, sound)? == .Queued
+    }
+    freemix.live_source.Sources.close(from)?
+    freemix.live_sink.Sinks.stop(into)?
+    for _ in 0..8000 {
+        freemix.live_sink.Sinks.pump(5000)?
+        if freemix.live_sink.Sinks.status(into)?.ended { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    let report = freemix.live_sink.Sinks.reap(into)?
+    assert report.log == ""
+    assert report.status.phase == .Finished && report.status.encoded_frames == DIO_FRAMES
+}
+
+/// Luma of the last frame as 16-bit samples, a 10-bit code being 64 of them.
+priv fn dio_luma(path: str) -> Vec<i64> needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let raw = dio_tool(["-nostdin", "-v", "error", "-i", path.clone(), "-map", "0:v", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "yuv420p16le", "pipe:1"])? ?? Vec.new<u8>()
+    let frame = DIO_W * DIO_H * 3
+    assert raw.len() == DIO_FRAMES * frame
+    let out: Vec<i64> = []
+    for i in 0..DIO_W * DIO_H { out.push(std.bytes.load_u16_le(raw, raw.len() - frame + i * 2).to_i64()) }
+    out
+}
+
+/// Distinct levels, and the worst and the mean error in 10-bit codes, below the title.
+priv fn dio_measure(luma: [i64]) -> (u64, f64, f64) {
+    let seen: Vec<bool> = Vec.filled(65_536, false)
+    let distinct = 0u64
+    let worst = 0.0f64
+    let total = 0.0f64
+    for y in DIO_CLEAR..DIO_H {
+        for x in 0..DIO_W {
+            let v = luma[y * DIO_W + x]
+            if !seen[v.to_u64()] { distinct += 1 }
+            seen[v.to_u64()] = true
+            let error = (v.to_f64() / 64.0 - dio_code(x).to_f64()).abs()
+            worst = std.f64.max(worst, error)
+            total += error
+        }
+    }
+    (distinct, worst, total / (DIO_W * (DIO_H - DIO_CLEAR)).to_f64())
+}
+
+test "deep io: a 10-bit file crosses a linear show into 10-bit recordings, and an 8-bit show keeps 256 levels" {
+    provide { DeepIoHost } { provide { freemix.process.Processes.Posix } { provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+        let must = std.sys.Env.var("FM_REQUIRE_FFMPEG") == .Some("1")
+        let caps = freemix.live_sink.Sinks.probe() catch { _ => {
+            assert !must
+            std.sys.Stdio.eprintln("skipped: no usable FFmpeg")
+            return
+        } }
+        let tmp = std.test.TempDir.with_prefix("fmdeep")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let ran = 0u64
+        for (encoder, sink, file) in [
+            (freemix.live_sink.SinkEncoder.X265, freemix.live_sink.SinkDeep.Sdr, "x265.mp4"), (.X264, .Sdr, "x264.mkv"),
+            (.X265, .Hlg, "hlg.mp4"), (.X265, .Pq, "pq.mkv"), (.HevcVideoToolbox, .Sdr, "vt.mp4"),
+        ] {
+            if !caps.has_deep(encoder) {
+                std.sys.Stdio.eprintln("skipped: this FFmpeg has no 10-bit ${encoder.name()} encoder")
+                continue
+            }
+            let (primaries, transfer, space) = sink.tags()
+            let clip = "${dir}/in-${file}.mkv"
+            assert dio_clip(clip, (primaries.clone(), transfer.clone(), space.clone()))?
+            let path = "${dir}/${file}"
+            dio_record(clip, path, encoder, .Some(sink), true)?
+            let probed = dio_tool(["-v", "error", "-select_streams", "v:0", "-show_entries",
+                "stream=pix_fmt,color_range,color_space,color_transfer,color_primaries", "-of", "default=nw=1", path.clone()], "ffprobe")? ?? Vec.new<u8>()
+            let text = std.text.from_utf8_lossy(probed.view_of())
+            for line in ["pix_fmt=yuv420p10le", "color_range=tv", "color_space=${space}", "color_transfer=${transfer}", "color_primaries=${primaries}"] {
+                assert text.contains(line)
+            }
+            let luma = dio_luma(path)?
+            let (distinct, worst, mean) = dio_measure(luma)
+            std.sys.Stdio.eprintln("deep io ${file}: ${distinct} levels, worst error ${worst}, mean ${mean} (10-bit codes)")
+            assert distinct >= 700
+            assert worst <= 4.0 && mean <= 1.0
+            // The title is there, at the signal's own white.
+            if sink == .Sdr { assert (luma[16 * DIO_W + 100].to_f64() / 64.0 - 940.0).abs() <= 6.0 }
+            ran += 1
+        }
+        if ran == 0 { return }
+        // The same show without linear video.
+        let clip = "${dir}/eight-in.mkv"
+        assert dio_clip(clip, ("bt709".clone(), "bt709".clone(), "bt709".clone()))?
+        let path = "${dir}/eight.mkv"
+        dio_record(clip, path, .X264, .None, false)?
+        let (distinct, worst, _) = dio_measure(dio_luma(path)?)
+        std.sys.Stdio.eprintln("deep io 8-bit control: ${distinct} levels, worst error ${worst}")
+        assert distinct > 100 && distinct <= 256
+    } } }
+}

@@ -61,7 +61,7 @@ test "LiveLAN reports source withdrawal to status readers before the next video 
     provide { NativeTestHost, std.sys.Stdio.Capture } {
         let config = freemix.live_web.LiveWebConfig { live_lan: .Some(std.sys.SocketAddr.localhost(0)) }
         provide { freemix.process.Processes.Posix, freemix.live_web.LiveWeb.Live(config) } { provide {
-            freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {})
+            freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {})
         } { provide { InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected } {
             let live = new_media()
             let p = default_demo_project()?

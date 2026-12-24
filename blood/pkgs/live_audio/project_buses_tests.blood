@@ -36,6 +36,9 @@ test "project sends sum Program paths through full width IDs and live faders wit
     show.buses[2].gain_millidb = -6000
     let _ = a.render(show, blocks)?
     let gain = freemix.audio.db_to_linear(-6000)
+    // The fader glides over one block.
+    assert left(a, 3)[0] > 0.375 * gain && left(a, 3)[0] < 0.75 && near(left(a, 3)[3], 0.375 * gain)
+    let _ = a.render(show, blocks)?
     assert near(left(a, 1)[0], 0.375*(1.0+gain)) && near(left(a, 4)[0], 0.125*(1.0+gain))
     assert near(left(a, 3)[0], 0.375*gain) && near(left(a, 2)[0], 0.125)
     show.buses[1].muted = true

@@ -95,6 +95,7 @@ fn playlist_operation_to_engine(
     now_frame: u64,
 ) -> Result<freemix.engine.PlaylistOperation, ControlRefusal> {
     match operation {
+        .Times { .. } => .Err(ControlRefusal.unsupported("operation", "needs_server", "timed starts need a running server, which reads the zone files")),
         .Set { .. } => .Err(ControlRefusal.invalid("operation", "playlist_edit", "expected a playlist transport command")),
         .Start { at, from } => match at {
             .Now => match from {
@@ -218,7 +219,7 @@ fn replay_operation_to_engine(
                 .Ok(freemix.engine.ReplayOperation.SetMode { mode: .ReplayOutput })
             }
         }
-        .Configure { .. } | .MarkIn | .MarkOut | .CaptureMarks { .. } | .CaptureLast { .. }
+        .Configure { .. } | .MarkIn | .MarkOut | .CaptureMarks { .. } | .CaptureLast { .. } | .CaptureRecorded { .. }
         | .RenameEvent { .. } | .DeleteEvent { .. } | .Cue { .. } | .Angle { .. }
         | .Link { .. } | .PlaylistSet { .. } | .PlaylistFromList { .. }
         | .PlaylistNext { .. } | .PlaylistPrev { .. } | .Return { .. } => {
@@ -305,13 +306,8 @@ pub fn command_payload_to_engine_plan(
             let config = mic_desk_plan(operation, show.mic_automix)?
             .Ok(ControlCommandPlan { commands: [.SetMicAutomix { config }] })
         },
-        .ProductionClock { operation } => {
-            let command: freemix.engine.EngineCommand = match clock_desk_plan(operation, show)? {
-                .Operate { name, operation } => .ControlClock { name, operation },
-                .Edit { edit } => .EditProductionClock { edit },
-            }
-            .Ok(ControlCommandPlan { commands: [command] })
-        },
+        .DrawDesk { operation } => .Ok(ControlCommandPlan { commands: [draw_desk_plan(operation, show)?] }),
+        .ProductionClock { operation } => clock_desk_commands(operation, show, []),
         .Cue { operation } => {
             let plan = cue_desk_plan(show, operation, now_frame)?
             if web { plan.commands = plan.commands.map { cmd => freemix.engine.restrict_to_public(cmd) } }
@@ -426,6 +422,7 @@ pub fn command_payload_to_engine_plan(
                 commands: [freemix.engine.EngineCommand.StreamStop { target: target.value }].to_vec(),
             })
         }
+        .OutputGroup { operation } => output_group_plan(operation),
         .Media { input, operation } => match wire_input(input) {
             .Ok(id) => .Ok(ControlCommandPlan {
                 commands: [freemix.engine.EngineCommand.MediaControl {
@@ -669,7 +666,7 @@ pub fn payload_required_action(
         }
         .Scene { .. } => .EditProject,
         .SceneLifecycle { request } => scene_lifecycle_action(request),
-        .CueEdit { .. } | .TriggerEdit { .. } | .TitleDesign { .. } => .EditProject,
+        .CueEdit { .. } | .TriggerEdit { .. } | .TitleDesign { .. } | .DrawDesk { .. } => .EditProject,
         .Grade { .. } => .EditGrade,
         .Dsp { operation } => dsp_desk_action(operation),
         .ListEdit { operation } => list_edit_action(operation),
@@ -708,11 +705,13 @@ pub fn payload_required_action(
         }
         .RecordStart { .. } | .RecordStop { .. } => freemix.auth.Action.Record,
         .StreamStart { .. } | .StreamStop { .. } => freemix.auth.Action.Stream,
+        // Submission checks both kinds.
+        .OutputGroup { operation } => if operation.has_streams() { .Stream } else { .Record },
         .Disc { .. } | .PageNavigate { .. } | .Media { .. } => freemix.auth.Action.MediaTransport,
         .ConfigureMedia { .. } | .LiveLanSet { .. } | .MultiviewSet { .. } | .SetLogicalOutput { .. }
         | .ClearLogicalOutput { .. } | .SetDisplayOutput { .. } | .ClearDisplayOutput { .. }
         | .Undo { .. } | .Redo { .. } => freemix.auth.Action.EditProject,
-        .Playlist { operation: .Set { .. } } => .EditProject,
+        .Playlist { operation: .Set { .. } | .Times { .. } } => .EditProject,
         .Playlist { .. } => freemix.auth.Action.PlaylistControl,
         .Replay { operation } => match operation {
             .Configure { .. } => freemix.auth.Action.ReplayConfigure,
@@ -720,7 +719,7 @@ pub fn payload_required_action(
             _ => freemix.auth.Action.ReplayLive,
         },
         .Reel { operation } => match operation {
-            .Set { .. } | .Edit { .. } | .Delete { .. } => freemix.auth.Action.EditProject,
+            .Set { .. } | .Edit { .. } | .Clip { .. } | .Undo | .Redo | .Delete { .. } => freemix.auth.Action.EditProject,
             .Export { .. } | .CancelExport { .. } | .ForgetExport { .. } => freemix.auth.Action.ReplayLive,
         },
         .SetScript { .. } | .RemoveScript { .. } => freemix.auth.Action.EditProject,

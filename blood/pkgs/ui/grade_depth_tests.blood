@@ -1,0 +1,22 @@
+namespace freemix.ui
+
+test "grade depth: a draft holds wheels, curves and a LUT, with undo, and sends them" {
+    let wheels = freemix.color.GradeWheels.neutral()
+    wheels.offset.green = 20_000
+    let depth = freemix.color.GradeDepth { wheels: .Some(wheels), lut: .Some(freemix.color.GradeLutUse { lut: 3, mix: 250 }) }
+    let start = GradeDeskEditor.open(gdu_row(gdu_own(gdu_values())), 7)
+    let .Ok(next) = start.take(grade_set_depth(start.document, .Some(depth))) else { assert false; return }
+    let wanted = freemix.protocol.GradeDeskValues { depth: .Some(depth), ..gdu_values() }
+    assert gdu_sends(next.apply(), .Set { target: .Input { input: 3 }, values: wanted })
+    // Another control leaves them as they are.
+    assert gdu_set(next, .Exposure, 900).values() == freemix.protocol.GradeDeskValues { exposure: 900, ..wanted }
+    let .Ok(back) = next.take(grade_undo(next.document)) else { assert false; return }
+    assert !back.is_dirty() && back.values() == gdu_values()
+    assert !next.observe(gdu_row(gdu_own(wanted)), 8).is_dirty()
+    // Neutral wheels are no wheels, and wrong ones are refused.
+    let plain = freemix.color.GradeDepth { wheels: .Some(freemix.color.GradeWheels.neutral()) }
+    let .Ok(same) = start.take(grade_set_depth(start.document, .Some(plain))) else { assert false; return }
+    assert !same.is_dirty()
+    wheels.power.master = 0
+    assert grade_set_depth(start.document, .Some(freemix.color.GradeDepth { wheels: .Some(wheels) })) is .Err(.Invalid)
+}

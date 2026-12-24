@@ -1,0 +1,135 @@
+namespace freemix.replay_io
+
+/// 10 fps frames `[start, end)` of input 7 in a file that some recorder owns.
+priv fn rec_ref(path: str, start: u64, end: u64) -> freemix.replay.RecordingRef needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    let id = st.file_id() ?? { fail std.sys.io(.NotFound, "no identity") }
+    freemix.replay.RecordingRef {
+        segment: freemix.replay.SegmentId { value: 0 }, input: 7, session: "20261224-100000-1-1", reel: "CAM7", path: path.clone()
+        volume: id.dev, file: id.low, file_high: id.high, codec: "avc1", width: 8, height: 8, fps_num: 10, fps_den: 1
+        zero_ns: 0, zero_timecode: 0, start, end, bytes: st.len
+    }
+}
+
+priv fn rec_event(id: u64, from: u64, to: u64) -> freemix.replay.ReplayEvent {
+    let e = event(id, from, to)
+    e.angles = [freemix.replay.CameraId { value: freemix.replay.RECORDED_CAMERA_BASE + 7 }]
+    e.preferred_angle = e.angles[0]
+    e
+}
+
+/// Recordings that have no segment, because their file was not found.
+priv fn rec_missing(s: ReplayStore) -> u64 {
+    let n = 0u64
+    for r in s.state.recordings { if freemix.replay.RollingSegmentCatalog.segment(s.state.catalog, r.segment) is .None { n += 1 } }
+    n
+}
+
+test "direct replay: the store's budget never touches a recording, and a kept event keeps its reference" {
+    provide { HostRig } {
+        let tmp = std.test.TempDir.with_prefix("fmrecorded")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        std.sys.Fs.make_dir_all("${dir}/iso")?
+        let path = "${dir}/iso/cam7.mp4"
+        // Larger than the whole store, and none of its budget.
+        let media: Vec<u8> = Vec.filled(2_000_000, 7u8)
+        std.sys.Fs.write_atomic(path, media)?
+        let config = small_config("${dir}/replay", 4)
+        config.max_age_ns = 1_000_000_000
+        config.recordings = ["${dir}/iso"]
+        let s = mount_replay(config)?.store
+        s.capture_recorded([rec_ref(path, 0, 100)?], rec_event(1, 10, 20))?
+        let segment = s.state.recordings[0].segment
+        let used = s.status().media_bytes
+        // Ten times the budget goes through the store, and all of it is newer than the event.
+        for n in 200..400 { for c in 1..3 { let _ = put(mut s, c, n)? } }
+        assert s.status().evicted_segments > 10 && disk_bytes("${dir}/replay")? <= config.max_bytes && used < config.max_bytes
+        assert freemix.replay.RollingSegmentCatalog.segment_is_protected(s.state.catalog, segment)
+        assert s.state.recordings.len() == 1 && freemix.replay.ReplayState.needs_recording(s.state, s.state.recordings[0])
+        assert std.sys.Fs.read(path)? == media
+        // Unprotected store media does not become protected by it either.
+        assert !shows(s, 1, 201) && shows(s, 1, 399)
+
+        // Another event needs more of the same file, which has grown.
+        std.sys.Fs.write_atomic("${dir}/iso/other.mp4", b"1234")?
+        s.capture_recorded([rec_ref(path, 0, 120)?], rec_event(2, 100, 120))?
+        assert s.state.recordings.len() == 1 && s.state.recordings[0].segment == segment && s.state.recordings[0].end == 120
+        s.remove_event(freemix.replay.EventId { value: 1 })?
+        s.release_recordings()
+        assert s.state.recordings.len() == 1
+        // The last reference goes. The file is the recorder's and stays, byte for byte.
+        s.remove_event(freemix.replay.EventId { value: 2 })?
+        s.release_recordings()
+        assert s.state.recordings.is_empty() && freemix.replay.RollingSegmentCatalog.segment(s.state.catalog, segment) is .None
+        for n in 400..500 { let _ = put(mut s, 1, n)? }
+        s.save()?
+        s.close()?
+        assert std.sys.Fs.read(path)? == media && std.sys.Fs.exists("${dir}/iso/other.mp4")?
+    }
+}
+
+test "direct replay: an export holds its recording after the event is gone, until the export ends" {
+    provide { HostRig } {
+        let tmp = std.test.TempDir.with_prefix("fmrecorded")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        std.sys.Fs.make_dir_all("${dir}/iso")?
+        std.sys.Fs.write_atomic("${dir}/iso/cam7.mp4", b"frames")?
+        let config = small_config("${dir}/replay", 4)
+        config.recordings = ["${dir}/iso"]
+        let s = mount_replay(config)?.store
+        s.capture_recorded([rec_ref("${dir}/iso/cam7.mp4", 0, 100)?], rec_event(1, 10, 20))?
+        let r = freemix.replay.ReelTimeline.new(freemix.replay.ReelFrameRate.new(10, 1)?)
+        let c = clip(1, 1, 1, 1, 0)?
+        c.angle = rec_event(1, 10, 20).angles[0]
+        freemix.replay.ReelTimeline.push(mut r, c)?
+        s.submit_export(job(1), "${dir}/goal.mp4", r)?
+        s.remove_event(freemix.replay.EventId { value: 1 })?
+        s.release_recordings()
+        assert s.state.recordings.len() == 1 && freemix.replay.ReplayState.needs_recording(s.state, s.state.recordings[0])
+        // A restart in between keeps it too.
+        s.close()?
+        let again = mount_replay(config)?.store
+        again.release_recordings()
+        assert again.state.recordings.len() == 1
+        freemix.replay.RecordExportQueue.cancel(mut again.state.exports, job(1), mut again.state.catalog)?
+        again.release_recordings()
+        assert again.state.recordings.is_empty() && std.sys.Fs.read("${dir}/iso/cam7.mp4")? == b"frames"
+    }
+}
+
+test "direct replay: a missing, replaced or no longer granted file is not played, and its event waits for it" {
+    provide { HostRig } {
+        let tmp = std.test.TempDir.with_prefix("fmrecorded")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        std.sys.Fs.make_dir_all("${dir}/iso")?
+        let path = "${dir}/iso/cam7.mp4"
+        std.sys.Fs.write_atomic(path, b"frames")?
+        let config = small_config("${dir}/replay", 4)
+        config.recordings = ["${dir}/iso"]
+        let s = mount_replay(config)?.store
+        s.capture_recorded([rec_ref(path, 0, 100)?], rec_event(1, 10, 20))?
+        s.close()?
+        let e = freemix.replay.EventId { value: 1 }
+        // Its disk is away, then another file has the name, then the directory has no grant.
+        std.sys.Fs.rename(path, "${dir}/away.mp4")?
+        for round in 0..3 {
+            if round == 1 { std.sys.Fs.write_atomic(path, b"others")? }
+            if round == 2 {
+                std.sys.Fs.rename("${dir}/away.mp4", path)?
+                config.recordings = []
+            }
+            let m = mount_replay(config)?.store
+            m.release_recordings()
+            assert rec_missing(m) == 1 && m.recorded_frame_at(rec_event(1, 10, 20).angles[0], 10 * FRAME_NS) is .None
+            assert freemix.replay.EventDatabase.event(m.state.events, e).is_some()
+            m.close()?
+        }
+        config.recordings = ["${dir}/iso"]
+        let back = mount_replay(config)?.store
+        assert rec_missing(back) == 0
+        assert back.recorded_frame_at(rec_event(1, 10, 20).angles[0], 10 * FRAME_NS) is .Some((_, frame)) && frame == 10
+    }
+}

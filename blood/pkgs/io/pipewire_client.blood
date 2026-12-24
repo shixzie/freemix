@@ -1,0 +1,513 @@
+namespace freemix.io
+
+// The client's side of one PipeWire connection that carries at most one
+// stream node, without any I/O: it answers the server and turns its messages
+// into events. The owner moves bytes and descriptors, maps the memory the
+// events name, and calls `request_*`.
+//
+//   Hello, UpdateProperties, GetRegistry, Sync        ->
+//                              <- Global..., Done
+//   CreateObject(client-node), Update, PortUpdate     ->
+//                              <- AddMem, Transport, SetIO, SetActivation
+//   SetActive                                         ->
+//                              <- PortSetParam(Format)
+//   PortUpdate(Format, Buffers)                       ->
+//                              <- PortUseBuffers, PortSetIO, Command(Start)
+
+pub const PIPEWIRE_MAX_OBJECTS: u64 = 4096
+pub const PIPEWIRE_MAX_BUFFERS: u64 = 64
+pub const PIPEWIRE_MAX_PARTS: u64 = 16
+pub const PIPEWIRE_MAX_PORTS: u64 = 8
+
+priv const PWC_NODE: str = "PipeWire:Interface:Node"
+priv const PWC_PORT: str = "PipeWire:Interface:Port"
+
+/// What the server offers, as the registry announces it.
+@derive(Eq, Show)
+pub struct PipewireGlobal {
+    pub id: u64
+    pub kind: str
+    pub props: Vec<(str, str)>
+}
+
+pub fn PipewireGlobal.prop(g: PipewireGlobal, key: str) -> str {
+    for i in 0..g.props.len() { if g.props[i].0 == key { return g.props[i].1.clone() } }
+    ""
+}
+
+pub fn PipewireGlobal.is_node(g: PipewireGlobal) -> bool { g.kind == PWC_NODE }
+
+/// Memory named by a message: `memory` is an id from an earlier `Memory` event.
+@derive(Copy, Eq, Show)
+pub struct PipewireArea {
+    pub memory: u64
+    pub offset: u64
+    pub size: u64
+}
+
+pub fn PipewireArea.is_none(a: PipewireArea) -> bool { a.memory == PIPEWIRE_NONE }
+
+/// Plane 0 of one buffer, inside `area` or in memory of its own.
+@derive(Copy, Eq, Show)
+pub struct PipewireBuffer {
+    pub area: PipewireArea
+    /// The 16-byte chunk (offset, size, stride, flags) within `area`.
+    pub chunk: u64
+    pub data: PipewireArea
+    pub maximum: u64
+}
+
+@derive(Eq, Show)
+pub enum PipewireEvent {
+    Appeared(PipewireGlobal)
+    Vanished { id: u64 }
+    Done { sequence: u64 }
+    /// The server refused something. `code` is a negative errno.
+    Refused { object: u64, code: i64, text: str }
+    /// This node's number for others.
+    Bound { id: u64 }
+    /// An object of ours is gone, for example a link whose other end left.
+    Deleted { object: u64 }
+    /// The new owner of `fd` is whoever gets this. `kind` is 2 for plain shared memory.
+    Memory { id: u64, kind: u64, fd: i32 }
+    Forget { id: u64 }
+    /// `wake` is signalled for each cycle. Both descriptors change owner.
+    Transport { wake: i32, answer: i32, activation: PipewireArea }
+    NodeArea { kind: u64, area: PipewireArea }
+    Command { id: u64 }
+    /// None clears the format, and with it the buffers.
+    Format { port: u64, format: Option<Vec<u8>> }
+    Buffers { port: u64, mix: u64, rows: Vec<PipewireBuffer> }
+    PortArea { port: u64, mix: u64, kind: u64, area: PipewireArea }
+    /// A node to signal after this one. No area ends it. `signal` changes owner.
+    Peer { node: u64, signal: i32, activation: PipewireArea }
+    Unmixed { port: u64, mix: u64 }
+    /// A setting of the session, such as the default output. Empty when it was removed.
+    Setting { key: str, value: str }
+}
+
+/// What one port can carry.
+@derive(Eq, Show)
+pub struct PipewirePortSpec {
+    pub name: str
+    pub props: Vec<(str, str)> = []
+    /// Complete EnumFormat PODs, best first.
+    pub offers: Vec<Vec<u8>>
+}
+
+@derive(Eq, Show)
+pub struct PipewireNodeSpec {
+    pub output: bool
+    pub props: Vec<(str, str)>
+    pub ports: Vec<PipewirePortSpec>
+}
+
+@derive(Eq, Show)
+pub struct PipewirePacket {
+    pub bytes: Vec<u8>
+    pub fds: Vec<i32> = []
+}
+
+pub struct PipewireClient {
+    pub inbox: PipewireInbox = PipewireInbox {}
+    /// To send, in order.
+    pub outbox: Vec<PipewirePacket> = []
+    pub globals: Vec<PipewireGlobal> = []
+    pub node: Option<PipewireNodeSpec> = .None
+    /// The proxy of our node, and its number for others.
+    pub node_proxy: u64 = PIPEWIRE_NONE
+    pub node_id: u64 = PIPEWIRE_NONE
+    settings: u64 = PIPEWIRE_NONE
+    sequence: u64 = 0
+    next_id: u64 = 3
+    toggles: Vec<u64> = []
+}
+
+/// Queues the opening of the connection. `props` name the application.
+pub fn PipewireClient.open(props: [(str, str)]) -> PipewireClient {
+    let c = PipewireClient {}
+    let w = PipewireWriter {}
+    w.begin()
+    w.int(4)
+    w.end()
+    c.call(0, 1, w.bytes)
+    let w2 = PipewireWriter {}
+    w2.begin()
+    w2.pairs(props)
+    w2.end()
+    c.call(1, 2, w2.bytes)
+    let w3 = PipewireWriter {}
+    w3.begin()
+    w3.int(3)
+    w3.int(2)
+    w3.end()
+    c.call(0, 5, w3.bytes)
+    move c
+}
+
+priv fn PipewireClient.call(mut c: PipewireClient, object: u64, opcode: u64, body: [u8]) {
+    c.outbox.push(PipewirePacket { bytes: pipewire_frame(object, opcode, c.sequence, body, 0) })
+    c.sequence = (c.sequence + 1) & 0x3fff_ffff
+}
+
+/// The server answers `Done` with the same number once it has handled all before this.
+pub fn PipewireClient.sync(mut c: PipewireClient, number: u64) {
+    let w = PipewireWriter {}
+    w.begin()
+    w.int(0)
+    w.int(number)
+    w.end()
+    c.call(0, 2, w.bytes)
+}
+
+priv fn PipewireClient.create(mut c: PipewireClient, factory: str, kind: str, version: u64, props: [(str, str)]) -> u64 {
+    let id = c.next_id
+    c.next_id += 1
+    let w = PipewireWriter {}
+    w.begin()
+    w.text(factory)
+    w.text(kind)
+    w.int(version)
+    w.pairs(props)
+    w.int(id)
+    w.end()
+    c.call(0, 6, w.bytes)
+    id
+}
+
+/// A node made and run by the server, such as a virtual sound device. It ends with the connection.
+pub fn PipewireClient.create_adapter(mut c: PipewireClient, props: [(str, str)]) -> u64 { c.create("adapter", PWC_NODE, 3, props) }
+
+pub fn PipewireClient.create_link(mut c: PipewireClient, from_node: u64, from_port: u64, to_node: u64, to_port: u64) -> u64 {
+    c.create("link-factory", "PipeWire:Interface:Link", 3, [
+        ("link.output.node", "${from_node}"), ("link.output.port", "${from_port}"),
+        ("link.input.node", "${to_node}"), ("link.input.port", "${to_port}"), ("object.linger", "false"),
+    ])
+}
+
+/// Asks for the settings that a session manager keeps in the metadata object `global`.
+pub fn PipewireClient.follow_settings(mut c: PipewireClient, global: u64) {
+    c.settings = c.next_id
+    c.next_id += 1
+    let w = PipewireWriter {}
+    w.begin()
+    w.int(global)
+    w.text("PipeWire:Interface:Metadata")
+    w.int(3)
+    w.int(c.settings)
+    w.end()
+    c.call(2, 1, w.bytes)
+}
+
+pub fn PipewireClient.destroy(mut c: PipewireClient, object: u64) {
+    let w = PipewireWriter {}
+    w.begin()
+    w.int(object)
+    w.end()
+    c.call(0, 7, w.bytes)
+}
+
+/// Offers this process as a node. One for each connection.
+pub fn PipewireClient.create_node(mut c: PipewireClient, spec: PipewireNodeSpec) fails { PipewireFault } {
+    if c.node.is_some() || spec.ports.len() > PIPEWIRE_MAX_PORTS { fail PipewireFault.TooMany { count: spec.ports.len() } }
+    c.node_proxy = c.create("client-node", "PipeWire:Interface:ClientNode", 6, spec.props)
+    let w = PipewireWriter {}
+    w.begin()
+    // Parameters and information.
+    w.int(3)
+    w.int(0)
+    w.begin()
+    w.int(if spec.output { 0 } else { spec.ports.len() })
+    w.int(if spec.output { spec.ports.len() } else { 0 })
+    w.long(7)
+    w.long(1)
+    w.pairs_flat(spec.props)
+    w.int(0)
+    w.end()
+    w.end()
+    c.call(c.node_proxy, 2, w.bytes)
+    c.node = .Some(spec.clone())
+    for i in 0..spec.ports.len() {
+        c.toggles.push(0)
+        c.describe_port(i, .None, [])
+    }
+}
+
+/// Tells the server what port `port` offers and, with a format, what it uses now.
+pub fn PipewireClient.describe_port(mut c: PipewireClient, port: u64, format: Option<Vec<u8>>, buffers: [u8]) {
+    let .Some(node) = c.node.clone() else { return }
+    if port >= node.ports.len() { return }
+    let p = node.ports[port]
+    // A changed bit makes the server read the parameter again.
+    c.toggles[port] = c.toggles[port] ^ 1
+    let turn = c.toggles[port]
+    let w = PipewireWriter {}
+    w.begin()
+    w.int(if node.output { 1 } else { 0 })
+    w.int(port)
+    w.int(3)
+    w.int(p.offers.len() + (if format.is_some() { 2 } else { 0 }))
+    for o in p.offers { w.pod(o) }
+    if format is .Some(f) {
+        w.pod(f)
+        w.pod(buffers)
+    }
+    w.begin()
+    w.long(15)
+    w.long(0)
+    w.int(0)
+    w.int(1)
+    let props = [("port.name", p.name.clone())].to_vec()
+    for i in 0..p.props.len() { props.push((p.props[i].0.clone(), p.props[i].1.clone())) }
+    w.pairs_flat(props)
+    // EnumFormat can be read; Format can be read and written; Buffers can be read once there is a format.
+    w.int(3)
+    w.id(PW_PARAM_ENUM_FORMAT)
+    w.int(2)
+    w.id(PW_PARAM_FORMAT)
+    w.int((if format.is_some() { 6 } else { 4 }) | turn)
+    w.id(PW_PARAM_BUFFERS)
+    w.int((if format.is_some() { 2 } else { 0 }) | turn)
+    w.end()
+    w.end()
+    c.call(c.node_proxy, 3, w.bytes)
+}
+
+pub fn PipewireClient.set_active(mut c: PipewireClient, on: bool) {
+    let w = PipewireWriter {}
+    w.begin()
+    w.flag(on)
+    w.end()
+    c.call(c.node_proxy, 4, w.bytes)
+}
+
+/// Tells the server that it asked for something this node cannot do.
+pub fn PipewireClient.complain(mut c: PipewireClient, code: i64, text: str) {
+    let w = PipewireWriter {}
+    w.begin()
+    w.int(c.node_proxy)
+    w.int(0)
+    w.int(code.to_i32().to_u32().to_u64())
+    w.text(text)
+    w.end()
+    c.call(0, 4, w.bytes)
+}
+
+/// The next thing the server said that matters to the owner. None when more bytes are needed.
+/// Descriptors of messages that nobody asked about land in `spare`, for the owner to close.
+pub fn PipewireClient.next(mut c: PipewireClient, mut spare: Vec<i32>) -> Option<PipewireEvent> fails { PipewireFault } {
+    loop {
+        let .Some(message) = c.inbox.next()? else { return .None }
+        let fds = message.fds.clone()
+        match (try c.handle(move message)) {
+            .Ok(.Some(event)) => {
+                let kept = pwc_event_fds(event)
+                for fd in fds { if !(kept.any { k => k == fd }) { spare.push(fd) } }
+                return .Some(event.clone())
+            },
+            .Ok(.None) => for fd in fds { spare.push(fd) },
+            .Err(fault) => {
+                for fd in fds { spare.push(fd) }
+                fail fault
+            },
+        }
+        continue
+    }
+}
+
+priv fn pwc_event_fds(e: PipewireEvent) -> Vec<i32> {
+    match e {
+        .Memory { fd, .. } => [fd].to_vec(),
+        .Transport { wake, answer, .. } => [wake, answer].to_vec(),
+        .Peer { signal, .. } => [signal].to_vec(),
+        _ => [],
+    }
+}
+
+priv fn PipewireClient.handle(mut c: PipewireClient, move m: PipewireMessage) -> Option<PipewireEvent> fails { PipewireFault } {
+    let r = pipewire_reader(move m.body)
+    if m.id == 0 { return c.core(m.opcode, mut r, m.fds)? }
+    if m.id == 2 { return c.registry(m.opcode, mut r)? }
+    if m.id == c.settings && m.opcode == 0 {
+        r.enter()?
+        let _ = r.int()?
+        let key = r.text()?
+        let _ = r.text()?
+        return .Some(.Setting { key, value: r.text()? })
+    }
+    if m.id == c.node_proxy { return c.stream(m.opcode, mut r, m.fds)? }
+    .None
+}
+
+priv fn PipewireClient.core(mut c: PipewireClient, opcode: u64, mut r: PipewireReader, fds: [i32]) -> Option<PipewireEvent>
+    fails { PipewireFault } {
+    if opcode == 0 || opcode > 8 { return .None }
+    r.enter()?
+    match opcode {
+        1 => {
+            let _ = r.int()?
+            .Some(.Done { sequence: r.int()? })
+        },
+        2 => {
+            // The server drops a client that does not answer.
+            let id = r.int()?
+            let number = r.int()?
+            let w = PipewireWriter {}
+            w.begin()
+            w.int(id)
+            w.int(number)
+            w.end()
+            c.call(0, 3, w.bytes)
+            .None
+        },
+        3 => {
+            let object = r.int()?
+            let _ = r.int()?
+            let code = pipewire_signed(r.int()?)
+            .Some(.Refused { object, code, text: r.text()? })
+        },
+        4 => .Some(.Deleted { object: r.int()? }),
+        // With the node's properties behind it since version 4 of the interface.
+        5 | 8 => {
+            let object = r.int()?
+            let id = r.int()?
+            if object != c.node_proxy { return .None }
+            c.node_id = id
+            .Some(.Bound { id })
+        },
+        6 => {
+            let id = r.int()?
+            let kind = r.id()?
+            let fd = r.fd(fds)?
+            if fd < 0 { fail PipewireFault.Descriptors }
+            .Some(.Memory { id, kind, fd })
+        },
+        _ => .Some(.Forget { id: r.int()? }),
+    }
+}
+
+priv fn PipewireClient.registry(mut c: PipewireClient, opcode: u64, mut r: PipewireReader) -> Option<PipewireEvent> fails { PipewireFault } {
+    if opcode > 1 { return .None }
+    r.enter()?
+    let id = r.int()?
+    if opcode == 1 {
+        c.globals.retain { g => g.id != id }
+        return .Some(.Vanished { id })
+    }
+    let _ = r.int()?
+    let kind = r.text()?
+    let _ = r.int()?
+    let global = PipewireGlobal { id, kind, props: r.pairs()? }
+    c.globals.retain { g => g.id != id }
+    if c.globals.len() >= PIPEWIRE_MAX_OBJECTS { fail PipewireFault.TooMany { count: PIPEWIRE_MAX_OBJECTS + 1 } }
+    c.globals.push(global.clone())
+    .Some(.Appeared(global))
+}
+
+priv fn pwc_area(mut r: PipewireReader) -> PipewireArea fails { PipewireFault } {
+    let memory = r.int()?
+    let offset = r.int()?
+    let size = r.int()?
+    PipewireArea { memory, offset, size }
+}
+
+// None for a port of the other direction, which this node does not have.
+priv fn PipewireClient.port(c: PipewireClient, mut r: PipewireReader) -> Option<u64> fails { PipewireFault } {
+    let output = r.int()? == 1
+    let port = r.int()?
+    let .Some(node) = c.node else { return .None }
+    if output != node.output || port >= node.ports.len() { return .None }
+    .Some(port)
+}
+
+priv fn PipewireClient.stream(mut c: PipewireClient, opcode: u64, mut r: PipewireReader, fds: [i32]) -> Option<PipewireEvent>
+    fails { PipewireFault } {
+    if opcode > 11 || opcode == 1 || opcode == 3 || opcode == 5 || opcode == 6 { return .None }
+    r.enter()?
+    match opcode {
+        0 => {
+            let wake = r.fd(fds)?
+            let answer = r.fd(fds)?
+            if wake < 0 || answer < 0 { fail PipewireFault.Descriptors }
+            .Some(.Transport { wake, answer, activation: pwc_area(mut r)? })
+        },
+        2 => {
+            let kind = r.id()?
+            .Some(.NodeArea { kind, area: pwc_area(mut r)? })
+        },
+        4 => {
+            let .Some(pod) = r.pod()? else { return .None }
+            // A command is an object of type Command:Node; its id says which.
+            if pod.len() < 16 { fail PipewireFault.Truncated }
+            if std.bytes.load_u32_le(pod, 4) != 15 { fail PipewireFault.Unexpected { kind: std.bytes.load_u32_le(pod, 4).to_u64() } }
+            .Some(.Command { id: std.bytes.load_u32_le(pod, 12).to_u64() })
+        },
+        7 => {
+            let .Some(port) = c.port(mut r)? else { return .None }
+            let id = r.id()?
+            let _ = r.int()?
+            let format = r.pod()?
+            if id != PW_PARAM_FORMAT { return .None }
+            .Some(.Format { port, format })
+        },
+        8 => {
+            let .Some(port) = c.port(mut r)? else { return .None }
+            let mix = r.int()?
+            let _ = r.int()?
+            .Some(.Buffers { port, mix, rows: pwc_buffers(mut r)? })
+        },
+        9 => {
+            let .Some(port) = c.port(mut r)? else { return .None }
+            let mix = r.int()?
+            let kind = r.id()?
+            .Some(.PortArea { port, mix, kind, area: pwc_area(mut r)? })
+        },
+        10 => {
+            let node = r.int()?
+            let signal = r.fd(fds)?
+            .Some(.Peer { node, signal, activation: pwc_area(mut r)? })
+        },
+        _ => {
+            let .Some(port) = c.port(mut r)? else { return .None }
+            let mix = r.int()?
+            if r.int()? != PIPEWIRE_NONE { return .None }
+            .Some(.Unmixed { port, mix })
+        },
+    }
+}
+
+priv fn pwc_buffers(mut r: PipewireReader) -> Vec<PipewireBuffer> fails { PipewireFault } {
+    let count = r.int()?
+    if count > PIPEWIRE_MAX_BUFFERS { fail PipewireFault.TooMany { count } }
+    let rows: Vec<PipewireBuffer> = []
+    for _ in 0..count {
+        let area = pwc_area(mut r)?
+        let metas = r.int()?
+        if metas > PIPEWIRE_MAX_PARTS { fail PipewireFault.TooMany { count: metas } }
+        let chunk = 0u64
+        for _ in 0..metas {
+            let _ = r.id()?
+            chunk += (r.int()? + 7) / 8 * 8
+        }
+        let planes = r.int()?
+        if planes == 0 || planes > PIPEWIRE_MAX_PARTS { fail PipewireFault.TooMany { count: planes } }
+        let data = PipewireArea { memory: PIPEWIRE_NONE, offset: 0, size: 0 }
+        let maximum = 0u64
+        for plane in 0..planes {
+            let kind = r.id()?
+            let what = r.int()?
+            let _ = r.int()?
+            let offset = r.int()?
+            let size = r.int()?
+            if plane > 0 { continue }
+            maximum = size
+            // MemId names memory of its own; MemPtr is a place in this buffer's area.
+            if kind == 4 { data = PipewireArea { memory: what, offset, size } }
+            else if kind == 1 { data = PipewireArea { memory: area.memory, offset: area.offset + what, size } }
+            else { fail PipewireFault.Unexpected { kind } }
+        }
+        if chunk + planes * 16 > area.size { fail PipewireFault.Truncated }
+        rows.push(PipewireBuffer { area, chunk, data, maximum })
+    }
+    rows
+}

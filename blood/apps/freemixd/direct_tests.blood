@@ -44,8 +44,8 @@ priv layer DirectPipe(bytes: Vec<u8>, lasting: bool): freemix.process.Processes 
     fn stop(_id: u64, _policy: freemix.process.StopPolicy) fails { freemix.process.ProcError } {
         stopped.with { mut s => s = true }
     }
-    fn write(_id: u64, _port: freemix.process.ProcPort, _bytes: [u8]) -> freemix.process.Transfer
-        fails { freemix.process.ProcError } { fail freemix.process.ProcError.WrongPort }
+    fn write(_id: u64, _port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer
+        fails { freemix.process.ProcError } { .Moved { bytes: bytes.len() } }
     fn close(_id: u64, _port: freemix.process.ProcPort) fails { freemix.process.ProcError } {}
     fn wait(_id: u64, _writes: bool, _timeout_ms: u64) -> freemix.process.ProcReady fails { freemix.process.ProcError } {
         freemix.process.ProcReady {}

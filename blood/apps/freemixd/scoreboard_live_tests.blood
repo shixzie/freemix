@@ -1,0 +1,192 @@
+namespace freemixd_main
+
+// GX-003 and GX-005 together: a signed push, a watched file and a shortcut
+// change one scoreboard that is on air, through the real control core and frame
+// tick. Files and the network are in memory; nothing is drawn on a screen.
+
+priv const SBL_FIELDS: str = "[{\"field\":1,\"column\":\"home\",\"kind\":\"number\"},{\"field\":3,\"column\":\"team\",\"kind\":\"text\"},{\"field\":4,\"column\":\"news\",\"kind\":\"text\"}]"
+priv const SBL_CSV: str = "home,team,news\n1,Hawks,Goal one\n2,Hawks,Goal two\n3,Hawks,Goal three\n"
+
+priv fn sbl_launch(source: str) -> FeedLaunch fails { FeedManifestError } {
+    let text = "{\"version\":1,\"sources\":[${FEED_SOURCES}],\"titles\":[{\"id\":\"board\",\"source\":\"${source}\",\"input\":2,\"template\":\"asset://titles/score.fmtitle\",\"fields\":${SBL_FIELDS},\"row\":0}]}"
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        feed_env()
+        plan_feeds(std.bytes.of_str(text).view_of(), "/show.freemix", feed_logins())?
+    }
+}
+
+/// Input 1 is Program and input 2 a scoreboard with a ticker on overlay 1.
+priv fn sbl_show() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Score", 200, 40, freemix.titles.COLOR_BLACK)
+    let rows: [(str, freemix.titles.FieldValue); 4] = [("Home score", .Number(0)), ("Away score", .Number(0)), ("Home name", .Text("")), ("News", .Text(""))]
+    for i in 0..rows.len() { template.fields.push(freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(i + 1), rows[i].0, rows[i].1)) }
+    let style = freemix.titles.TextStyle { size_px: 14, color: freemix.titles.COLOR_WHITE, ..freemix.titles.TextStyle.default() }
+    for (id, x) in [(1u64, 4i32), (2, 104)] {
+        template.elements.push(freemix.titles.Element.new_text(freemix.titles.ElementId.new(id), "Score ${id}", freemix.titles.Bounds.new(x, 0, 90, 18), freemix.titles.FieldId.new(id), style))
+    }
+    let spec = freemix.titles.TickerSpec { field: freemix.titles.FieldId.new(4), direction: .Left, pixels_per_second: 50, gap_px: 10, starts_at_ms: 0 }
+    template.elements.push(freemix.titles.Element.new_ticker(freemix.titles.ElementId.new(3), "Ticker", freemix.titles.Bounds.new(0, 20, 200, 20), spec, style))
+    let .Ok(runtime) = (try freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(2))) else { assert false; return show }
+    let board = freemix.types.InputId { value: 2 }
+    show.inputs[1].source = .Title
+    show.inputs[1].saved_kind = .Some(.Title { title: freemix.model.TitleInput { template_uri: "asset://titles/score.fmtitle" } })
+    show.titles.push(freemix.engine.ShowTitle { input: board, runtime, template_id: 1, on_air_channel: .None })
+    let steps: Vec<freemix.engine.EngineCommand> = [.SelectPreview { input: freemix.types.InputId { value: 3 } }, .TitleTake { input: board, channel: 1 }]
+    for step in steps {
+        let out = freemix.engine.step(show, step)
+        assert out.accepted()
+        show = out.show
+    }
+    show
+}
+
+/// The four fields: home, away, team and news.
+priv fn sbl_read(core: freemix.control.ControlCore) -> str {
+    let out = ""
+    for id in 1..=4u64 {
+        if id > 1 { out.push("|") }
+        match core.show().titles[0].runtime.value(freemix.titles.FieldId.new(id)) {
+            .Some(.Number(n)) => out.push("${n}")
+            .Some(.Text(text)) => out.push(text)
+            _ => out.push("?")
+        }
+    }
+    out
+}
+
+priv fn sbl_drawn(core: freemix.control.ControlCore) -> Vec<u8> fails { freemix.titles.RenderError } {
+    freemix.titles.render_scene_at(core.show().titles[0].runtime.scene.clone(), 2_000, .Hold)?.data
+}
+
+priv fn sbl_send(mut core: freemix.control.ControlCore, tag: str, op: freemix.protocol.ShortcutCommand, now: u64) -> bool
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let cmd = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: tag.clone(), idempotency_key: tag.clone(), expected_revision: .None, deadline_ms: .None
+        payload: .Shortcut { operation: op.clone() }
+    }
+    (try freemix.control.control_submit_at(mut core, fd_caller(.Admin), cmd, now)) is .Ok(.Accepted { .. })
+}
+
+/// Scripts whose shortcuts add a point to one field.
+priv fn sbl_shortcuts(mut core: freemix.control.ControlCore) needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    for id in 1..=2u64 {
+        let cmd = freemix.protocol.CommandMessage {
+            protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: "s${id}", idempotency_key: "s${id}", expected_revision: .None, deadline_ms: .None
+            payload: .SetScript { script: id, spec: freemix.protocol.ScriptSpec { name: "Point ${id}", source: "title_add 2, ${id}, 1\n" }, position: .None }
+        }
+        assert (try freemix.control.control_submit_at(mut core, fd_caller(.Admin), cmd, 1)) is .Ok(.Accepted { .. })
+        let spec = freemix.protocol.ShortcutSpec { name: "Point ${id}", enabled: true, osc: .None, key: freemix.protocol.parse_shortcut_key("F${id}"), action: .Script { script: id } }
+        assert sbl_send(mut core, "k${id}", .Create { shortcut: id, spec }, 1)
+    }
+}
+
+/// One frame of the daemon: the show, its scripts, then the feeds. Program and
+/// the overlay must stay as they were.
+priv fn sbl_frame(mut core: freemix.control.ControlCore, mut desk: FeedDesk, launch: FeedLaunch, frame: u64) -> u64
+    needs { DataFeeds, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let now = frame * 100
+    let _ = freemix.control.tick_control_in_place(mut core, frame, now)
+    let failures = tick_feeds(mut core, now)
+    feed_turn_at(mut desk, launch, now)
+    let show = core.show()
+    assert show.switcher.mixes[0].program == .Input(freemix.types.InputId { value: 1 }) && show.titles[0].on_air_channel == .Some(1)
+    failures
+}
+
+priv fn sbl_push(stamp: u64, body: str, now: u64) needs { DataFeeds } {
+    assert DataFeeds.push("live", stamp, feed_sign("live", stamp, body), std.bytes.of_str(body).view_of(), now, stamp) is .Queued
+}
+
+test "scoreboard live: pushed rows reach a scoreboard on air whole and in order while shortcuts score" {
+    let launch = sbl_launch("live")?
+    provide { DataFeeds.Live(launch), std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let desk = FeedDesk {}
+        let core = fd_core(sbl_show())
+        sbl_shortcuts(mut core)
+        DataFeeds.open_pushes(0)
+        assert sbl_frame(mut core, mut desk, launch, 1) == 0
+        let before = sbl_drawn(core)?
+        let seen: Vec<str> = [sbl_read(core)]
+        let base = core.revision()
+        for goal in 1..=5u64 {
+            let at = goal * 10
+            sbl_push(6_000 + goal, "home,team,news\n${goal},Hawks,Goal ${goal}\n", at * 100)
+            if goal == 2 || goal == 4 { assert sbl_send(mut core, "f${goal}", .Invoke { shortcut: 2, selected: .None }, at * 100) }
+            for step in 0..6u64 {
+                assert sbl_frame(mut core, mut desk, launch, at + step) == 0
+                let now = sbl_read(core)
+                if now != seen[seen.len() - 1] { seen.push(now) }
+            }
+        }
+        // Score, name and news of one row always change together.
+        for text in seen {
+            let parts = text.split("|")
+            assert text == "0|0||" || (parts[2] == "Hawks" && parts[3] == "Goal ${parts[0]}")
+        }
+        // Seven writes: five rows and two points by hand, none lost.
+        assert seen.len() == 8 && sbl_read(core) == "5|2|Hawks|Goal 5"
+        let homes = seen.map { t => t.split("|")[0].clone() }
+        for i in 1..homes.len() { assert homes[i] >= homes[i - 1] }
+        assert core.revision() >= base + 7
+        let after = sbl_drawn(core)?
+        let (score, ticker) = (false, false)
+        for i in 0..after.len() { if after[i] != before[i] { if i < 200 * 18 * 4 { score = true } else { ticker = true } } }
+        assert score && ticker
+        assert DataFeeds.desk() is .Some(view) && view.rows[0].link is .Some(link) && !link.held
+    }
+}
+
+test "scoreboard live: a point by hand on a fed score holds the feed until an operator resumes it" {
+    let launch = sbl_launch("live")?
+    launch.run = 994
+    provide { DataFeeds.Live(launch), std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let desk = FeedDesk {}
+        let core = fd_core(sbl_show())
+        sbl_shortcuts(mut core)
+        DataFeeds.open_pushes(0)
+        let _ = sbl_frame(mut core, mut desk, launch, 1)
+        sbl_push(6_001, SBL_CSV, 1_000)
+        for f in 10..14u64 { assert sbl_frame(mut core, mut desk, launch, f) == 0 }
+        assert sbl_read(core) == "1|0|Hawks|Goal one"
+        // The correction and the next row meet.
+        assert sbl_send(mut core, "fix", .Invoke { shortcut: 1, selected: .None }, 1_400)
+        let _ = sbl_frame(mut core, mut desk, launch, 14)
+        assert sbl_read(core) == "2|0|Hawks|Goal one"
+        sbl_push(6_002, "home,team,news\n9,Hawks,Late\n", 2_000)
+        for f in 20..26u64 { let _ = sbl_frame(mut core, mut desk, launch, f) }
+        // Nothing of the refused row is on air, not even the free fields.
+        assert sbl_read(core) == "2|0|Hawks|Goal one" && fd_row(core.show())?.0 == .Conflict
+        // The other team's score is not fed, so it still counts.
+        assert sbl_send(mut core, "away", .Invoke { shortcut: 2, selected: .None }, 2_600)
+        for f in 26..30u64 { let _ = sbl_frame(mut core, mut desk, launch, f) }
+        assert sbl_read(core) == "2|1|Hawks|Goal one"
+        let show = core.show()
+        assert fd_send(show, .Graphics, freemix.protocol.FeedDeskOrder { mapping: "board", input: freemix.protocol.WireInputId { value: 2 },
+            ..fd_order(show, .Resume { title_revision: show.titles[0].runtime.revision() })? }) is .None
+        for f in 30..34u64 { assert sbl_frame(mut core, mut desk, launch, f) == 0 }
+        assert sbl_read(core) == "9|1|Hawks|Late" && fd_row(core.show())?.0 != .Conflict
+    }
+}
+
+test "scoreboard live: a watched file changes the board on air, and a broken file leaves the last good row" {
+    let launch = sbl_launch("scores")?
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()), DataFeeds.Live(launch), FeedSecrets(launch),
+        freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { freemix.data.ProviderIo.Live } {
+            std.sys.Fs.make_dir_all("/srv/feeds")?
+            let desk = FeedDesk {}
+            let core = fd_core(sbl_show())
+            let good: Vec<str> = []
+            for (from, body) in [(1u64, SBL_CSV), (40, "home,team,news\n4,Owls,Four\n"), (80, "home,team,news\nx\"y,Bad\n"), (160, "home,team,news\n5,Owls,Five\n")] {
+                std.sys.Fs.write_atomic("/srv/feeds/scores.csv", std.bytes.of_str(body).view_of())?
+                for f in from..from + 36 {
+                    let _ = sbl_frame(mut core, mut desk, launch, f)
+                    if DataFeeds.report().provider is .Some(p) && p.sources[0].reading { if DataFeeds.next_job() is .Some(job) { DataFeeds.finish_job(job.run()) } }
+                }
+                good.push(sbl_read(core))
+            }
+            assert good == ["1|0|Hawks|Goal one", "4|0|Owls|Four", "4|0|Owls|Four", "5|0|Owls|Five"].to_vec()
+        }
+    }
+}

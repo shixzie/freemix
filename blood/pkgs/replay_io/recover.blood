@@ -272,7 +272,11 @@ pub fn mount_replay(config: ReplayStoreConfig) -> MountedReplay needs { std.sys.
             frames += count
         } else { unreadable.push(name) }
     }
+    let missing = find_recordings(mut store, mut observed)
     let recovery = freemix.replay.ReplayState.recover(mut store.state, observed)
+    if (try freemix.replay.ReplayState.observe_recordings(store.state, mut store.timeline)) is .Err(error) {
+        fail ReplayIoError.Replay { error }
+    }
     for m in store.media {
         // Sources number their frames from the start again.
         let _ = try store.interrupt(freemix.replay.CameraId { value: m.head.camera }, "restart")
@@ -283,6 +287,7 @@ pub fn mount_replay(config: ReplayStoreConfig) -> MountedReplay needs { std.sys.
         store: move store
         report: ReplayMountReport {
             state: recovery, repaired, discarded_bytes: discarded, unreadable, recovered_frames: frames
+            missing_recordings: missing
         }
     }
 }

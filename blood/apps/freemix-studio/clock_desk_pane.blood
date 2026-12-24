@@ -70,6 +70,7 @@ priv fn build_clock_page_pane(root: Ref, picks: Ref) -> ClockPagePane needs { Ou
     let pages = text_line(root, 20.0, 354.0, 220.0)
     clock_page_button(mut b, root, picks, CK_BACK, 244.0, 348.0, 44.0)
     clock_page_button(mut b, root, picks, CK_NEXT, 286.0, 348.0, 44.0)
+    clock_page_button(mut b, root, picks, CK_ZONES, 360.0, 348.0, 168.0)
     clock_page_button(mut b, root, picks, CK_NEW, 534.0, 348.0, 130.0)
 
     let live = text_line(root, 20.0, 386.0, 640.0, true)
@@ -93,6 +94,8 @@ priv fn build_clock_page_pane(root: Ref, picks: Ref) -> ClockPagePane needs { Ou
     clock_page_entry(mut entries, root, .Preset, 20.0, 526.0, 60.0, 110.0)
     clock_page_entry(mut entries, root, .Limit, 208.0, 526.0, 50.0, 110.0)
     clock_page_entry(mut entries, root, .Offset, 20.0, 526.0, 60.0, 110.0)
+    clock_page_entry(mut entries, root, .Zone, 20.0, 526.0, 60.0, 136.0)
+    clock_page_entry(mut entries, root, .Target, 224.0, 526.0, 36.0, 126.0)
     let input = picker<u64>(root, "", "", 76.0, 524.0, 410.0)
     let overrun = check_box(root, picks, "", spot(390.0, 527.0, 270.0, 22.0))
     OutputKit.set_tag(overrun, CK_OVERRUN)
@@ -119,7 +122,8 @@ priv fn clock_page_view(p: ClockPagePane, field: ClockPageField) -> Ref {
 priv fn clock_page_entry_text(s: ClockPageState, form: ClockForm, field: ClockPageField) -> str {
     match field {
         .Amount => s.amount.clone(), .Name => form.name.clone(), .Preset => form.preset.clone(),
-        .Limit => form.limit.clone(), .Offset => form.offset.clone(), _ => "",
+        .Limit => form.limit.clone(), .Offset => form.offset.clone(),
+        .Zone => form.zone.clone(), .Target => form.target.clone(), _ => "",
     }
 }
 
@@ -131,6 +135,8 @@ priv fn clock_page_entered(form: ClockForm, field: ClockPageField, text: str) ->
         .Preset => next.preset = text.clone(),
         .Limit => next.limit = text.clone(),
         .Offset => next.offset = text.clone(),
+        .Zone => next.zone = text.clone(),
+        .Target => next.target = text.clone(),
         _ => {}
     }
     next
@@ -149,6 +155,7 @@ priv fn clock_page_collect(mut p: ClockPagePane, mut s: ClockPageState) needs { 
         if text == "\n" { continue }
         if p.entries[i].field == .Amount { s.amount = move text } else { form = clock_page_entered(form, p.entries[i].field, text) }
     }
+    let painted = p.kind_shown
     if selected(p.kind) is .Some(kind) && kind != p.kind_shown {
         p.kind_shown = kind
         form = clock_form_turned(form, kind)
@@ -159,7 +166,8 @@ priv fn clock_page_collect(mut p: ClockPagePane, mut s: ClockPageState) needs { 
     }
     if selected(p.input) is .Some(input) && input != p.input_shown {
         p.input_shown = input
-        form.input = input
+        // What the menu offered belongs to the kind it was painted for.
+        if painted == form.kind { if form.kind == .Media { form.input = input } else { form.source = input } }
     }
     clock_page_typed(mut s, form)
 }
@@ -174,7 +182,8 @@ priv fn clock_page_caption(field: ClockPageField) -> freemix.ui.GuideText {
     match field {
         .Amount => freemix.ui.guide_text("Time", "Tiempo"), .Name => freemix.ui.guide_text("Name", "Nombre"),
         .Preset => freemix.ui.guide_text("Start", "Inicio"), .Limit => freemix.ui.guide_text("End", "Final"),
-        .Offset => freemix.ui.guide_text("UTC", "UTC"), _ => freemix.ui.guide_text("", ""),
+        .Offset => freemix.ui.guide_text("UTC", "UTC"),
+        .Zone => freemix.ui.guide_text("Zone", "Zona"), .Target => freemix.ui.guide_text("At", "Hora"), _ => freemix.ui.guide_text("", ""),
     }
 }
 
@@ -262,7 +271,7 @@ priv fn paint_clock_form(mut p: ClockPagePane, s: ClockPageState, data: ClockPag
         }
     }
     let kinds: Vec<(ClockFormKind, str)> = []
-    for kind in [ClockFormKind.Down, .Up, .Day, .Media] { kinds.push((kind, clock_page_kind_text(kind).pick(p.lang))) }
+    for kind in CLOCK_FORM_KINDS { kinds.push((kind, clock_page_kind_text(kind).pick(p.lang))) }
     fill_picker(mut p.kind, kinds)
     pick_value(p.kind, form.kind)
     p.kind_shown = form.kind
@@ -271,19 +280,20 @@ priv fn paint_clock_form(mut p: ClockPagePane, s: ClockPageState, data: ClockPag
     fill_picker(mut p.format, formats)
     pick_value(p.format, form.format)
     p.format_shown = selected(p.format) ?? form.format
-    fill_picker(mut p.input, clock_page_inputs(names, form.input, p.lang))
-    pick_value(p.input, form.input)
-    p.input_shown = form.input
+    let source = if form.kind == .Media { form.input } else { form.source }
+    fill_picker(mut p.input, if form.kind == .Replay || form.kind == .Record { clock_form_sources(form.kind, p.lang) } else { clock_page_inputs(names, form.input, p.lang) })
+    pick_value(p.input, source)
+    p.input_shown = source
     OutputKit.hide(p.kind.view, !some)
     OutputKit.hide(p.format.view, !some)
-    OutputKit.hide(p.input.view, !some || form.kind != .Media)
+    OutputKit.hide(p.input.view, !some || !clock_form_picks(form.kind))
     OutputKit.enable(p.kind.view, editable)
     OutputKit.enable(p.format.view, editable)
     OutputKit.enable(p.input.view, editable)
 
     // A click has already switched the box: put back what is true.
     OutputKit.set_state(p.overrun, if form.overrun { 1 } else { 0 })
-    OutputKit.hide(p.overrun, !some || !clock_form_timer(form.kind))
+    OutputKit.hide(p.overrun, !some || !clock_form_overruns(form.kind))
     OutputKit.enable(p.overrun, editable)
     let title = clock_page_title(ClockPageState {}, CK_OVERRUN).pick(p.lang)
     if p.overrun_said != title {
@@ -303,6 +313,7 @@ priv fn paint_clock_page(mut p: ClockPagePane, s: ClockPageState, data: ClockPag
     for i in 0..p.buttons.len() {
         let tag = p.buttons[i].tag
         OutputKit.enable(p.buttons[i].view, clock_page_enabled(s, data, tag))
+        if tag == CK_ZONES { OutputKit.hide(p.buttons[i].view, !(s.picture is .Some(held) && !held.zones.is_empty())) }
         if tag == CK_REPEAT || tag == CK_DISMISS { OutputKit.hide(p.buttons[i].view, s.doubt.is_none()) }
         let title = clock_page_title(s, tag).pick(p.lang)
         let help = clock_page_help(tag).pick(p.lang)

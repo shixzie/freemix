@@ -53,6 +53,18 @@ pub struct SurfaceEncoderRow {
 pub struct SurfacePlan {
     pub layout: SurfaceLayout
     pub encoders: Vec<SurfaceEncoderRow> = []
+    pub wheels: Vec<SurfaceWheelRow> = []
+    pub tally: Vec<SurfaceTallyRow> = []
+    pub screens: Vec<SurfaceScreenRow> = []
+    pub pads: Vec<SurfacePadRow> = []
+}
+
+/// Whether anything in the file drives or shows the replay desk.
+pub fn SurfacePlan.uses_replay(plan: SurfacePlan) -> bool {
+    if !plan.wheels.is_empty() { return true }
+    for row in plan.layout.buttons { if row.action is .Replay(_) { return true } }
+    for row in plan.layout.lamps { if row.sign is .Replay(_) { return true } }
+    false
 }
 
 @derive(Copy, Eq, Show)
@@ -61,6 +73,11 @@ pub enum SurfacePlanError {
     Encoder { row: u64, problem: SurfaceProblem }
     Style { row: u64 }
     Step { row: u64 }
+    Wheel { row: u64, problem: SurfaceProblem }
+    WheelStyle { row: u64 }
+    Tally { row: u64, problem: SurfaceTallyProblem }
+    Screen { row: u64, problem: SurfaceProblem }
+    Pad { row: u64, problem: SurfaceProblem }
 }
 
 pub fn SurfacePlanError.message(e: SurfacePlanError) -> str {
@@ -69,6 +86,11 @@ pub fn SurfacePlanError.message(e: SurfacePlanError) -> str {
         .Encoder { row, problem } => "control surface encoder ${row}: ${problem.message()}"
         .Style { row } => "control surface encoder ${row}: the style must be twos-complement, offset or sign-bit"
         .Step { row } => "control surface encoder ${row}: the step must be from 10 to 3000 thousandths of a dB"
+        .Wheel { row, problem } => "control surface wheel ${row}: ${problem.message()}"
+        .WheelStyle { row } => "control surface wheel ${row}: the style must be absolute, twos-complement, offset or sign-bit"
+        .Tally { row, problem } => "tally output ${row}: ${problem.message()}"
+        .Screen { row, problem } => "control surface screen ${row}: ${problem.message()}"
+        .Pad { row, problem } => "control surface pad ${row}: ${problem.message()}"
     }
 }
 
@@ -95,10 +117,10 @@ priv fn surface_style(text: str) -> Option<SurfaceTurnStyle> {
     }
 }
 
-/// The devices of a file whose only controls are encoders, which
+/// The devices of a file without faders, buttons and lamps, which
 /// `parse_surface` calls empty.
-priv fn surface_only_devices(file: SurfaceFile) -> SurfaceLayout fails { SurfacePlanError } {
-    if file.devices.is_empty() { fail SurfacePlanError.File(.Empty) }
+priv fn surface_only_devices(file: SurfaceFile, none_ok: bool) -> SurfaceLayout fails { SurfacePlanError } {
+    if file.devices.is_empty() && !none_ok { fail SurfacePlanError.File(.Empty) }
     if file.devices.len() > SURFACE_MAX_DEVICES { fail SurfacePlanError.File(.TooMany) }
     let layout = SurfaceLayout { devices: [], faders: [], buttons: [], lamps: [] }
     for i in 0..file.devices.len() {
@@ -127,10 +149,18 @@ priv fn surface_used_by_layout(layout: SurfaceLayout, device: u64, control: Cont
     false
 }
 
+priv fn surface_used_by_plan(plan: SurfacePlan, device: u64, control: ControlId) -> bool {
+    if surface_used_by_layout(plan.layout, device, control) { return true }
+    for row in plan.encoders { if row.device == device && surface_same_control(row.control, control) { return true } }
+    for row in plan.wheels { if row.device == device && surface_same_control(row.control, control) { return true } }
+    false
+}
+
 priv fn surface_encoder(saved: SurfaceFileEncoder, row: u64, devices: [SurfaceFileDevice], plan: SurfacePlan)
     -> SurfaceEncoderRow fails { SurfacePlanError } {
     let .Some(device) = surface_device_index(devices, saved.device) else { fail SurfacePlanError.Encoder { row, problem: .Device } }
-    if plan.layout.devices[device].link is .Osc { .. } { fail SurfacePlanError.Encoder { row, problem: .Device } }
+    if !plan.layout.devices[device].link.is_midi() { fail SurfacePlanError.Encoder { row, problem: .Device } }
+    if !plan.layout.devices[device].may_mix() { fail SurfacePlanError.Encoder { row, problem: .Permission } }
     let .Some(control) = surface_control(saved.control) else { fail SurfacePlanError.Encoder { row, problem: .Control } }
     if !(control is .MidiCc { .. }) { fail SurfacePlanError.Encoder { row, problem: .Control } }
     if surface_used_by_layout(plan.layout, device, control) { fail SurfacePlanError.Encoder { row, problem: .Taken } }
@@ -145,8 +175,8 @@ priv fn surface_encoder(saved: SurfaceFileEncoder, row: u64, devices: [SurfaceFi
     }
 }
 
-/// Reads the whole file with its optional `encoders`, or refuses it. A file
-/// without them means exactly what it does to `parse_surface`.
+/// Reads the whole file with its optional `encoders`, `wheels` and `tally`, or
+/// refuses it. A file without them means exactly what it does to `parse_surface`.
 pub fn parse_surface_plan(text: str) -> SurfacePlan fails { SurfacePlanError } {
     if text.len() > SURFACE_MAX_CONFIG_BYTES { fail SurfacePlanError.File(.TooLarge) }
     let tree = std.json.decode<std.json.Value>(text) catch { _ => fail SurfacePlanError.File(.Invalid) }
@@ -155,33 +185,70 @@ pub fn parse_surface_plan(text: str) -> SurfacePlan fails { SurfacePlanError } {
     let rest: Vec<str> = []
     let named = false
     let saved: Vec<SurfaceFileEncoder> = []
+    let wheels: Vec<SurfaceFileWheel> = []
+    let tally: Vec<SurfaceFileTally> = []
+    let screens: Vec<SurfaceFileScreen> = []
+    let pads: Vec<SurfaceFilePad> = []
     if tree is .Object { keys, values } {
         for i in 0..keys.len() {
-            if keys[i] != "encoders" {
-                rest.push("${std.json.encode(keys[i])}:${std.json.encode(values[i])}")
-                continue
+            let part = std.json.encode(values[i])
+            match keys[i] {
+                "encoders" => { saved = std.json.decode<Vec<SurfaceFileEncoder>>(part) catch { _ => fail SurfacePlanError.File(.Invalid) } }
+                "wheels" => { wheels = std.json.decode<Vec<SurfaceFileWheel>>(part) catch { _ => fail SurfacePlanError.File(.Invalid) } }
+                "screens" => { screens = std.json.decode<Vec<SurfaceFileScreen>>(part) catch { _ => fail SurfacePlanError.File(.Invalid) } }
+                "pads" => { pads = std.json.decode<Vec<SurfaceFilePad>>(part) catch { _ => fail SurfacePlanError.File(.Invalid) } }
+                "tally" => { tally = std.json.decode<Vec<SurfaceFileTally>>(part) catch { _ => fail SurfacePlanError.File(.Invalid) } }
+                _ => {
+                    rest.push("${std.json.encode(keys[i])}:${part}")
+                    continue
+                }
             }
             named = true
-            saved = std.json.decode<Vec<SurfaceFileEncoder>>(std.json.encode(values[i])) catch { _ => fail SurfacePlanError.File(.Invalid) }
         }
     }
     let base: str = if named { "{${std.text.join(rest, ",")}}" } else { text.clone() }
-    if saved.is_empty() {
+    if saved.is_empty() && wheels.is_empty() && tally.is_empty() && screens.is_empty() && pads.is_empty() {
         let layout = parse_surface(base) catch { why => fail SurfacePlanError.File(why) }
         return SurfacePlan { layout }
     }
     let file = std.json.decode<SurfaceFile>(base) catch { _ => fail SurfacePlanError.File(.Invalid) }
     if file.version != 1 { fail SurfacePlanError.File(.Version) }
-    if file.faders.len() + file.buttons.len() + saved.len() > SURFACE_MAX_CONTROLS { fail SurfacePlanError.File(.TooMany) }
+    if file.faders.len() + file.buttons.len() + saved.len() + wheels.len() > SURFACE_MAX_CONTROLS || tally.len() > SURFACE_MAX_TALLIES ||
+        screens.len() > SURFACE_MAX_DEVICES || pads.len() > SURFACE_MAX_PADS { fail SurfacePlanError.File(.TooMany) }
     let plan = SurfacePlan { layout: SurfaceLayout { devices: [], faders: [], buttons: [], lamps: [] } }
     if file.faders.is_empty() && file.buttons.is_empty() && file.lamps.is_empty() {
-        plan.layout = surface_only_devices(file)?
+        plan.layout = surface_only_devices(file, saved.is_empty() && wheels.is_empty())?
     } else {
         plan.layout = parse_surface(base) catch { why => fail SurfacePlanError.File(why) }
     }
     for i in 0..saved.len() {
         let made = surface_encoder(saved[i], i + 1, file.devices, plan)?
         plan.encoders.push(move made)
+    }
+    for i in 0..wheels.len() {
+        let made = surface_wheel(wheels[i], i + 1, file.devices, plan)?
+        plan.wheels.push(move made)
+    }
+    for i in 0..screens.len() {
+        let made = surface_screen(screens[i], i + 1, file.devices, plan)?
+        plan.screens.push(move made)
+    }
+    for i in 0..pads.len() {
+        let made = surface_pad(pads[i], i + 1, file.devices, plan)?
+        plan.pads.push(move made)
+    }
+    // A lamp for a wheel's own controller would come back as a turn.
+    for i in 0..file.lamps.len() {
+        let device = plan.layout.lamps[i].device
+        if !plan.layout.devices[device].link.is_midi() { continue }
+        let .Some(control) = surface_control(file.lamps[i].output) else { continue }
+        for wheel in plan.wheels {
+            if wheel.device == device && surface_same_control(wheel.control, control) { fail SurfacePlanError.File(.Lamp { row: i + 1, problem: .Taken }) }
+        }
+    }
+    for i in 0..tally.len() {
+        let made = surface_tally_row(tally[i], plan) catch { problem => fail SurfacePlanError.Tally { row: i + 1, problem } }
+        plan.tally.push(move made)
     }
     plan
 }
@@ -356,7 +423,7 @@ pub fn SurfaceKnobs.answered(mut k: SurfaceKnobs, accepted: bool) { if !accepted
 pub fn SurfaceDesk.dark(d: SurfaceDesk) -> Vec<SurfaceMessage> {
     let out: Vec<SurfaceMessage> = []
     for row in d.layout.lamps {
-        if row.sign is .Level(_) || row.output is .MidiCc14 { .. } | .MidiPitchBend { .. } { continue }
+        if row.sign is .Level(_) | .Replay(.Position(_)) | .Replay(.Speed(_)) || row.output is .MidiCc14 { .. } | .MidiPitchBend { .. } { continue }
         let .Some(generation) = d.devices[row.device].generation else { continue }
         let .Ok(payload) = (try encode_feedback(row.output, 0.0)) else { continue }
         let bytes = match payload { .Midi(raw) | .Osc(raw) => raw.clone() }

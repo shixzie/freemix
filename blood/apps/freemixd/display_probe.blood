@@ -101,53 +101,87 @@ priv fn probe_rgb(frame: freemix.types.RawVideo, mode: freemix.io.DisplayMode,
     (p.r.to_u32() << 16) | (p.g.to_u32() << 8) | p.b.to_u32()
 }
 
+priv fn probe_attach(state: std.sync.Mutex<TestWall>, output: u64, display: freemix.io.ActiveDisplay)
+    fails { freemix.presenter.PresenterError } {
+    if output >= 2 { fail freemix.presenter.PresenterError.UnknownOutput }
+    state.with { mut wall =>
+        if wall.modes[output] != .Some(display.mode) || wall.ids[output] != .Some(display.id.clone()) {
+            wall.samples[output] = .None
+        }
+        wall.modes[output] = .Some(display.mode)
+        wall.ids[output] = .Some(display.id.clone())
+    }
+}
+
+priv fn probe_detach(state: std.sync.Mutex<TestWall>, output: u64) {
+    if output < 2 {
+        state.with { mut wall =>
+            wall.ids[output] = .None
+            wall.modes[output] = .None
+            wall.samples[output] = .None
+        }
+    }
+}
+
+priv fn probe_paint(state: std.sync.Mutex<TestWall>, output: u64, frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling)
+    fails { freemix.presenter.PresenterError } {
+    if output >= 2 { fail freemix.presenter.PresenterError.UnknownOutput }
+    let .Some(mode) = (state.with { wall => wall.modes[output] }) else {
+        fail freemix.presenter.PresenterError.NotAttached
+    }
+    let value = DisplaySample {
+        width: mode.width, height: mode.height,
+        center_rgb: probe_rgb(frame, mode, scaling, mode.width / 2, mode.height / 2)?,
+        corner_rgb: probe_rgb(frame, mode, scaling, 0, 0)?,
+    }
+    state.with { mut wall => wall.samples[output] = .Some(value) }
+}
+
+priv fn probe_blank(state: std.sync.Mutex<TestWall>, output: u64) {
+    if output < 2 { state.with { mut wall => wall.samples[output] = .None } }
+}
+
+priv fn probe_sample(state: std.sync.Mutex<TestWall>, output: u64) -> Option<DisplaySample> {
+    if output < 2 { state.with { wall => wall.samples[output] } } else { .None }
+}
+
 /// Exercise the real output tracker and raster scaling without opening a
 /// window. Evaluate the two probe points directly to keep CPU downsampling
 /// of a high-resolution picture off the recording path.
 priv layer DiagnosticStage(path: str): freemix.presenter.Stage, DisplayProbe needs { std.sys.Fs } {
     let state: std.sync.Mutex<TestWall> = std.sync.Mutex.new(TestWall {})
     fn begin() {}
-    fn displays() -> Vec<freemix.io.DisplayInfo> fails { freemix.presenter.PresenterError } {
-        read_screens(path)?
-    }
+    fn displays() -> Vec<freemix.io.DisplayInfo> fails { freemix.presenter.PresenterError } { read_screens(path)? }
     fn attach(output: u64, display: freemix.io.ActiveDisplay) fails { freemix.presenter.PresenterError } {
-        if output >= 2 { fail freemix.presenter.PresenterError.UnknownOutput }
-        state.with { mut wall =>
-            if wall.modes[output] != .Some(display.mode) || wall.ids[output] != .Some(display.id.clone()) {
-                wall.samples[output] = .None
-            }
-            wall.modes[output] = .Some(display.mode)
-            wall.ids[output] = .Some(display.id.clone())
-        }
+        probe_attach(state, output, display)?
     }
-    fn detach(output: u64) {
-        if output < 2 {
-            state.with { mut wall =>
-                wall.ids[output] = .None
-                wall.modes[output] = .None
-                wall.samples[output] = .None
-            }
-        }
-    }
+    fn detach(output: u64) { probe_detach(state, output) }
     fn paint(output: u64, frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling)
-        fails { freemix.presenter.PresenterError } {
-        if output >= 2 { fail freemix.presenter.PresenterError.UnknownOutput }
-        let .Some(mode) = (state.with { wall => wall.modes[output] }) else {
-            fail freemix.presenter.PresenterError.NotAttached
-        }
-        let value = DisplaySample {
-            width: mode.width, height: mode.height,
-            center_rgb: probe_rgb(frame, mode, scaling, mode.width / 2, mode.height / 2)?,
-            corner_rgb: probe_rgb(frame, mode, scaling, 0, 0)?,
-        }
-        state.with { mut wall => wall.samples[output] = .Some(value) }
-    }
-    fn blank(output: u64) {
-        if output < 2 { state.with { mut wall => wall.samples[output] = .None } }
-    }
-    fn sample(output: u64) -> Option<DisplaySample> {
-        if output < 2 { state.with { wall => wall.samples[output] } } else { .None }
-    }
+        fails { freemix.presenter.PresenterError } { probe_paint(state, output, frame, scaling)? }
+    fn blank(output: u64) { probe_blank(state, output) }
+    fn sample(output: u64) -> Option<DisplaySample> { probe_sample(state, output) }
     fn pump() -> bool { false }
     fn end() { state.with { mut wall => wall = TestWall {} } }
+}
+
+/// `DiagnosticStage` when a file lists the screens, else the stage it wraps.
+/// See layer_choice.blood.
+priv layer ChosenStage(path: Option<str>): freemix.presenter.Stage, DisplayProbe needs { freemix.presenter.Stage, std.sys.Fs } {
+    let state: std.sync.Mutex<TestWall> = std.sync.Mutex.new(TestWall {})
+    fn begin() fails { freemix.presenter.PresenterError } { if path.is_none() { freemix.presenter.Stage.begin()? } }
+    fn displays() -> Vec<freemix.io.DisplayInfo> fails { freemix.presenter.PresenterError } {
+        if path is .Some(file) { read_screens(file)? } else { freemix.presenter.Stage.displays()? }
+    }
+    fn attach(output: u64, display: freemix.io.ActiveDisplay) fails { freemix.presenter.PresenterError } {
+        if path.is_some() { probe_attach(state, output, display)? } else { freemix.presenter.Stage.attach(output, display)? }
+    }
+    fn detach(output: u64) { if path.is_some() { probe_detach(state, output) } else { freemix.presenter.Stage.detach(output) } }
+    fn paint(output: u64, frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling)
+        fails { freemix.presenter.PresenterError } {
+        if path.is_some() { probe_paint(state, output, frame, scaling)? } else { freemix.presenter.Stage.paint(output, frame, scaling)? }
+    }
+    fn blank(output: u64) { if path.is_some() { probe_blank(state, output) } else { freemix.presenter.Stage.blank(output) } }
+    fn sample(output: u64) -> Option<DisplaySample> { if path.is_some() { probe_sample(state, output) } else { .None } }
+    fn pump() -> bool { if path.is_some() { false } else { freemix.presenter.Stage.pump() } }
+    fn end() { if path.is_some() { state.with { mut wall => wall = TestWall {} } } else { freemix.presenter.Stage.end() } }
 }

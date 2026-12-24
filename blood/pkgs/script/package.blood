@@ -2,6 +2,7 @@ Package {
     name: "freemix.script"
     deps: [
         Dep { name: "freemix.types" }
+        Dep { name: "freemix.wasm" }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }

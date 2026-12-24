@@ -66,6 +66,11 @@ priv fn release_title_assets(mut live: MediaState, ticket: InputTicket) {
     let leases = live.roster.titles.len()
     live.roster.titles.retain { owner => owner.ticket != ticket }
     if leases == live.roster.titles.len() { return }
+    retain_leased_assets(mut live)
+}
+
+/// Drops the pixels and faces that no lease names.
+priv fn retain_leased_assets(mut live: MediaState) {
     let pictures: Vec<str> = []
     let fonts: Vec<freemix.titles.TitleFontKey> = []
     for owner in live.roster.titles {

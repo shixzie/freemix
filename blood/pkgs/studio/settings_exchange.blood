@@ -307,6 +307,12 @@ pub fn settings_store(path: str, text: str, replace: bool) needs { std.sys.Fs } 
     if !settings_path_is_valid(path) { fail freemix.preset.PresetError.Invalid { message: "the file name must end in .${freemix.preset.SETTINGS_EXTENSION}" } }
     let there = std.sys.Fs.exists(path) catch { _ => fail freemix.preset.PresetError.Io { detail: "the folder cannot be read" } }
     if there && !replace { fail freemix.preset.PresetError.Invalid { message: "that file exists; confirm to replace it" } }
+    if !there {
+        // Another program may take the name after the check above.
+        let made = freemix.preset.create_settings_text(path, text) catch { _ => fail freemix.preset.PresetError.Io { detail: "the file cannot be written" } }
+        if made { return }
+        if !replace { fail freemix.preset.PresetError.Invalid { message: "that file exists; confirm to replace it" } }
+    }
     freemix.preset.write_preset_text(path, text) catch { _ => fail freemix.preset.PresetError.Io { detail: "the file cannot be written" } }
 }
 

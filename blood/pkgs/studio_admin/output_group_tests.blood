@@ -1,0 +1,22 @@
+namespace freemix.studio_admin
+
+test "output group: Studio sends one command and names every outcome of its receipt" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = cs_start(.Operator)?
+        let outputs: Vec<freemix.protocol.WireOutputRef> = [
+            .Stream { target: freemix.protocol.WireStreamTargetId { value: 3 } }, .Recorder { slot: freemix.protocol.WireRecorderSlot { value: 1 } },
+        ]
+        let command = freemix.protocol.OutputGroupCommand { action: .Start, outputs: outputs.clone() }
+        assert s.act(.Group { command: command.clone() }, 3)
+        s.step(target()?, 3)
+        let cmd = last_command()?
+        assert cmd.payload == .OutputGroup { operation: command }
+        answer(.Accepted { id: cmd.id, revision: 6, scheduled_frame: .None, outputs: [
+            freemix.protocol.OutputGroupResult { output: outputs[0], outcome: .NotArmed },
+            freemix.protocol.OutputGroupResult { output: outputs[1], outcome: .Started },
+        ] })?
+        s.step(target()?, 4)
+        let view = s.view()
+        assert view.tone == .Warn && view.note.contains("stream:3 not_armed") && view.note.contains("recorder:1 started")
+    }
+}

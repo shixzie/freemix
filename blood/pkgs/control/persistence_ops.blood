@@ -63,6 +63,7 @@ pub fn restore_receipts_from_persisted(
                     undo_depth: 0
                     redo_depth: 0
                     scheduled_frame: scheduled
+                    outputs: group_results_from_words(receipt.outputs)
                 }].to_vec()
                 freemix.command.CommandReceipt.Accepted {
                     command_id
@@ -142,7 +143,7 @@ pub fn recover_control_core(
     } else {
         CONTROL_RETAINED_BATCHES
     }
-    ControlCore {
+    let core = ControlCore {
         engine
         script_held: freemix.engine.hold_saved_scripts(realized, script_opening(config.server, recovered.last_revision, config.now_ms))
         runtime: freemix.engine.EngineRuntime.new()
@@ -162,6 +163,8 @@ pub fn recover_control_core(
         checkpoint_interval_ms: config.checkpoint_interval_ms
         autosave_retain: config.autosave_retain
     }
+    load_script_modules(mut core)
+    core
 }
 
 /// Opens a project bundle into a new authority with a bumped state epoch and

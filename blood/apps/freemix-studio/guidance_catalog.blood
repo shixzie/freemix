@@ -39,6 +39,9 @@ priv fn guide_window_entries(mut o: Vec<GuideEntry>) {
     guide_add(mut o, "minimize", TAG_MINIMIZE, 1, .Open, "Minimize", "Minimizar", "Puts this window in the Dock.", "Guarda esta ventana en el Dock.")
     guide_add(mut o, "record", TAG_RECORD, 2, .Run, "Recorder {n}", "Grabador {n}", "Starts recording. To stop, press twice.", "Empieza a grabar. Para detener, pulsa dos veces.")
     guide_add(mut o, "stream", TAG_STREAM, STREAM_ROWS.to_i64(), .Run, "Stream {n}", "Emisión {n}", "Starts the stream. To stop, press twice.", "Inicia la emisión. Para detener, pulsa dos veces.")
+    guide_add(mut o, "streams.start", TAG_GROUP_START, 1, .Run, "Start all streams", "Iniciar todas las emisiones", "Starts every stream with one command. Recorders are not touched.", "Inicia todas las emisiones con una orden. No toca los grabadores.")
+    guide_add(mut o, "streams.stop", TAG_GROUP_STOP, 1, .Run, "Stop all streams", "Detener todas las emisiones", "Press twice to stop every stream. Recorders keep recording.", "Pulsa dos veces para detener las emisiones. Los grabadores siguen.")
+    guide_add(mut o, "outputs.retry", TAG_GROUP_RETRY, 1, .Run, "Retry failed outputs", "Reintentar salidas con fallos", "Tries failed streams and recorders again. The others go on.", "Reintenta emisiones y grabadores con fallos. Lo demás sigue.")
     guide_add(mut o, "route.save", SAVE_ROUTE, 1, .Edit, "Save route", "Guardar ruta", "Applies this route to everything that uses the output.", "Aplica la ruta a todo lo que usa esta salida.")
     guide_add(mut o, "route.clear", CLEAR_ROUTE, 1, .Edit, "Clear route", "Quitar ruta", "Press twice to remove the assignment.", "Pulsa dos veces para quitar la asignación.")
     guide_add(mut o, "route.load", LOAD_ROUTE, 1, .Open, "Reload route", "Recargar ruta", "Drops your changes and loads the saved route.", "Descarta tus cambios y carga la ruta guardada.")
@@ -87,6 +90,8 @@ priv fn guide_playlist_entries(mut o: Vec<GuideEntry>) {
     guide_add(mut o, "list.remove", PL_REMOVE, 1, .Edit, "Remove entry", "Eliminar entrada", "Press twice to remove this entry.", "Pulsa dos veces para eliminar esta entrada.")
     guide_add(mut o, "list.loop", PL_LOOP, 1, .Edit, "Set loop", "Fijar repetición", "Saves only the loop setting.", "Guarda solo el modo de repetición.")
     guide_add(mut o, "list.reload", PL_RELOAD, 1, .Open, "Reload entry", "Recargar entrada", "Drops your changes and loads the saved entry.", "Descarta tus cambios y carga la entrada guardada.")
+    guide_add(mut o, "list.time.save", PL_TIME_SAVE, 1, .Edit, "Save timed start", "Guardar inicio programado", "Starts the list or one entry at this wall time.", "Inicia la lista o una entrada a esta hora.")
+    guide_add(mut o, "list.time.remove", PL_TIME_REMOVE, 1, .Edit, "Remove timed start", "Quitar inicio programado", "The list no longer starts at this time.", "La lista ya no empieza a esta hora.")
 }
 
 priv fn guide_input_entries(mut o: Vec<GuideEntry>) {
@@ -234,6 +239,7 @@ priv fn guide_actions() -> Vec<GuideEntry> {
     score_page_guides(mut out)
     settings_guide_entries(mut out)
     guide_author_entries(mut out)
+    browser_desk_guides(mut out)
     guide_add(mut out, "guide.language", GUIDE_LANGUAGE, freemix.ui.GUIDE_LANGUAGES.len().to_i64(), .Open, "Language of the explanations", "Idioma de las explicaciones",
         "Changes this window only, at once.", "Cambia solo esta ventana, al instante.")
     guide_add(mut out, "guide.here", GUIDE_HERE, 1, .Open, "Explain this control", "Explicar este control", "Explains the control that has the keyboard.", "Explica el control que tiene el teclado.")
@@ -252,6 +258,6 @@ priv fn guide_page_name(page: WindowPage) -> freemix.ui.GuideText {
         .VirtualSet => "Set virtual", .Plugins => "Plugins de audio", .Devices => "Dispositivos",
         .Clocks => "Relojes", .Mics => "Mezcla de micrófonos", .Scoreboard => "Marcador",
         .Settings => "Ajustes", .Grades => "Color", .Dsp => "Procesado", .Triggers => "Disparadores", .Overlays => "Superposiciones",
-        .Highlights => "Resúmenes", .CueAuthor => "Editor de cues", .MediaLists => "Listas de medios", .Templates => "Plantillas",
+        .Highlights => "Resúmenes", .CueAuthor => "Editor de cues", .MediaLists => "Listas de medios", .Templates => "Plantillas", .Browser => "Páginas web",
     })
 }

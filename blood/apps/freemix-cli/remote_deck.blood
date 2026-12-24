@@ -253,7 +253,9 @@ pub fn deck_replay_text(s: RemoteReplayStatus, inputs: Vec<freemix.protocol.Inpu
     }
     out.push(deck_players_text(s.players, inputs))
     for e in s.events {
-        out.push("event id=${e.id} name=\"${remote_clean(e.name)}\" in=${e.in_frame} out=${e.out_frame} angles=${deck_ids(e.angles)} complete=${if e.complete { "yes" } else { "no" }}\n")
+        out.push("event id=${e.id} name=\"${remote_clean(e.name)}\" in=${e.in_frame} out=${e.out_frame} angles=${deck_ids(e.angles)} complete=${if e.complete { "yes" } else { "no" }}")
+        if e.recorded is .Some(r) { out.push(" session=${remote_clean(r.session)} timecode=${remote_clean(r.in_timecode)}-${remote_clean(r.out_timecode)}") }
+        out.push("\n")
     }
     for l in s.lists {
         let ids: Vec<str> = []
@@ -270,6 +272,7 @@ priv fn deck_clip_text(c: freemix.protocol.ReelClip) -> str {
     if c.trim_out_frames > 0 { out.push(",trim-out=${c.trim_out_frames}") }
     if c.dissolve_frames > 0 { out.push(",dissolve=${c.dissolve_frames}") }
     if c.reverse { out.push(",reverse") }
+    if c.id is .Some(id) { out.push(",id=${id}") }
     out
 }
 
@@ -319,6 +322,7 @@ priv fn deck_replay_inputs(op: freemix.protocol.ReplayOperation) -> Vec<freemix.
         .Angle { input, angle } => [input, angle].to_vec(),
         .Link { input, linked } => match linked { .Some(x) => [input, x].to_vec(), .None => [input].to_vec() },
         .Return { input, to } => [input, to].to_vec(),
+        .CaptureRecorded { inputs, .. } => inputs.clone(),
         .PlaylistSet { input, entries } => {
             let out: Vec<freemix.protocol.WireInputId> = [input].to_vec()
             for e in entries { if e.angle is .Some(a) { out.push(a) } }
@@ -358,6 +362,18 @@ priv fn deck_reel_operation(
             }
             fail CliFailure.domain("the show has no reel ${reel}; nothing was changed")
         }
+        .Clip { reel, clip, position, change } => {
+            if change is .Replace { clip: c } { deck_known(snapshot, [c.angle].to_vec())? }
+            if clip is .Some(id) { return .Clip { edit: freemix.protocol.ReelClipEdit { reel, clip: .Id { id }, change } } }
+            for r in deck_reels_or_fail(fd, mut w, until)?.reels {
+                if r.id != reel { continue }
+                if position.to_u64() >= r.spec.clips.len() { fail CliFailure.domain("reel ${reel} has no clip at ${position}; nothing was changed") }
+                return .Clip { edit: freemix.protocol.ReelClipEdit { reel, clip: .Position { position, fingerprint: r.spec.fingerprint() }, change } }
+            }
+            fail CliFailure.domain("the show has no reel ${reel}; nothing was changed")
+        }
+        .Undo => .Undo,
+        .Redo => .Redo,
         .Delete { reel } => .Delete { reel },
         .Export { reel, destination, job } => {
             let id = job ?? 0
@@ -455,6 +471,8 @@ priv fn deck_change(
             receipt.command = op.token()
             match op {
                 .Edit { edit } => receipt.reel = .Some(edit.reel),
+                .Clip { edit } => receipt.reel = .Some(edit.reel),
+                .Undo | .Redo => (),
                 .Set { spec } => {
                     receipt.reel = .Some(spec.id)
                     // The ID and any kept music come from what was just listed.

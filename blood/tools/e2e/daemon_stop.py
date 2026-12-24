@@ -1,0 +1,217 @@
+"""The runs behind daemon_stop.sh. Linux only: it reads /proc."""
+import collections, concurrent.futures as pool, glob, itertools, os, random, secrets, shutil
+import signal, socket, statistics, subprocess, sys, time, urllib.request
+
+BIN, WORK, DAEMON, RUNS, JOBS = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+S = signal
+ASKING = (S.SIGINT, S.SIGTERM, S.SIGHUP)
+HANG_S = int(os.environ.get("STOP_HANG_S", "30"))
+CPUS = sorted(os.sched_getaffinity(0))
+number = itertools.count(1)
+random.seed(7)
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def table():
+    """pid -> (parent, start time, state)"""
+    out = {}
+    for path in glob.glob("/proc/[0-9]*/stat"):
+        try:
+            with open(path) as f:
+                text = f.read()
+        except OSError:
+            continue
+        rest = text[text.rindex(")") + 2:].split()
+        out[int(path.split("/")[2])] = (int(rest[1]), rest[19], rest[0])
+    return out
+
+
+def below(root):
+    t = table()
+    found, look = {}, [root]
+    while look:
+        at = look.pop()
+        for pid, (parent, start, _) in t.items():
+            if parent == at and pid not in found:
+                found[pid] = start
+                look.append(pid)
+    return found
+
+
+def left_over(children, directory):
+    """Children still running after two seconds, and any process naming the run's directory."""
+    end = time.time() + 2
+    while True:
+        t = table()
+        left = [p for p, start in children.items() if p in t and t[p][1] == start and t[p][2] != "Z"]
+        for path in glob.glob("/proc/[0-9]*/cmdline"):
+            try:
+                with open(path, "rb") as f:
+                    if directory.encode() + b"/" in f.read():
+                        left.append(int(path.split("/")[2]))
+            except OSError:
+                pass
+        if not left or time.time() > end:
+            return len(set(left))
+        time.sleep(0.05)
+
+
+def judge(directory):
+    """(recordings, those ffprobe refuses or that hold no picture)"""
+    files = [f for f in glob.glob(directory + "/rec/**/*", recursive=True) if os.path.isfile(f)]
+    media = [f for f in files if ".mp4" in f]
+    bad = 0
+    for f in media:
+        r = subprocess.run(["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v", "-show_entries",
+                            "stream=nb_read_packets", "-of", "csv=p=0", f], capture_output=True, text=True)
+        packets = r.stdout.strip().split(",")[0]
+        if r.returncode or r.stderr.strip() or not packets.isdigit() or int(packets) == 0 or not f.endswith(".mp4"):
+            bad += 1
+            print("  bad recording", os.path.basename(f), r.stderr.strip()[:160], packets, flush=True)
+    return len(media), bad
+
+
+MODES = {
+    "plain": lambda d: [],
+    "recording": lambda d: ["--native-media", "--record-program", d + "/rec/a.mp4", "--record-on-start"],
+    "replay": lambda d: ["--native-media", "--allow-replay", "1", "--replay-dir", d + "/store",
+                         "--replay-export-dir", d + "/exp", "--replay-max-mib", "512"],
+    "children": lambda d: ["--native-media", "--record-program", d + "/rec/a.mp4", "--record-program-2",
+                           d + "/rec/b.mp4", "--record-wav", "--record-on-start"],
+}
+CASES = ["INT", "TERM", "HUP", "ignored by parent", "double", "during startup"]
+
+
+def run(mode, case):
+    n = next(number)
+    d = "%s/run%d" % (WORK, n)
+    for sub in ("", "/rec", "/exp", "/home"):
+        os.mkdir(d + sub, 0o700)
+    port = free_port()
+    env = dict(os.environ, HOME=d + "/home", FREEMIX_OPERATOR_TOKEN=secrets.token_hex(32), FREEMIX_VIEWER_TOKEN=secrets.token_hex(32))
+    ignore = case == "ignored by parent"
+
+    # Four cores each. With 16 or more, x264 holds back so many pictures that the
+    # recorder's queue overflows after a second (pkgs/live_sink/command.blood).
+    mine = [CPUS[(n * 4 + i) % len(CPUS)] for i in range(4)]
+
+    def before():
+        os.sched_setaffinity(0, mine)
+        for s in ASKING:
+            S.signal(s, S.SIG_IGN if ignore else S.SIG_DFL)
+
+    log = open(d + "/log", "w")
+    p = subprocess.Popen([DAEMON, "serve", d + "/s.freemix", "--port", str(port)] + MODES[mode](d),
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env, preexec_fn=before)
+    note, children = "", {}
+    if case == "during startup":
+        time.sleep(random.uniform(0, 0.4))
+    else:
+        for _ in range(300):
+            if p.poll() is not None:
+                break
+            try:
+                q = urllib.request.Request("http://127.0.0.1:%d/api/status" % port,
+                                           headers={"Authorization": "Bearer " + env["FREEMIX_OPERATOR_TOKEN"]})
+                urllib.request.urlopen(q, timeout=2).read()
+                break
+            except OSError:
+                time.sleep(0.05)
+        time.sleep(1.5 if mode in ("recording", "children") else 0.3)
+    children = below(p.pid)
+    if mode in ("recording", "children") and case != "during startup" and not children:
+        note = "no child ran"
+    if case == "ignored by parent":
+        # nohup: a SIGHUP stays ignored, and the others still stop the show.
+        p.send_signal(S.SIGHUP)
+        time.sleep(0.3)
+        if p.poll() is not None:
+            note = "SIGHUP was not ignored"
+    begin = time.time()
+    first = {"INT": S.SIGINT, "HUP": S.SIGHUP, "ignored by parent": random.choice([S.SIGINT, S.SIGTERM]),
+             "during startup": random.choice(ASKING)}.get(case, S.SIGTERM)
+    p.send_signal(first)
+    if case == "double":
+        time.sleep(0.05)
+        p.send_signal(random.choice([S.SIGINT, S.SIGTERM]))
+    try:
+        code = p.wait(HANG_S)
+    except subprocess.TimeoutExpired:
+        code = "HUNG"
+        p.kill()
+        p.wait()
+    took = time.time() - begin
+    log.close()
+    left = left_over(children, d)
+    made, bad = judge(d) if case != "double" else (0, 0)
+    text = open(d + "/log").read()
+    early = case == "during startup" and code in [-s for s in ASKING] and not text
+    expected = code == 0 or early or (case == "double" and code in (-S.SIGINT, -S.SIGTERM))
+    if mode in ("recording", "children") and case not in ("double", "during startup") and made == 0:
+        note = "no recording"
+    ok = expected and not left and not bad and not note
+    if not ok:
+        print("  FAILED", mode, case, code, note, "left", left, "bad", bad, "|", text[-420:].replace("\n", " / "), flush=True)
+    shutil.rmtree(d, ignore_errors=True)
+    return code, took, left, made, bad, ok
+
+
+def small(name, args, first):
+    """The other executables: they keep nothing, so ending at once is right."""
+    def before():
+        for s in ASKING:
+            S.signal(s, S.SIG_DFL)
+
+    p = subprocess.Popen([BIN + "/" + name] + args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         preexec_fn=before)
+    time.sleep(0.15)
+    children, begin = below(p.pid), time.time()
+    if p.poll() is not None:
+        return "ended early %s" % p.returncode, 0, 1
+    p.send_signal(first)
+    try:
+        code = p.wait(HANG_S)
+    except subprocess.TimeoutExpired:
+        code = "HUNG"
+        p.kill()
+        p.wait()
+    return code, time.time() - begin, left_over(children, "/nonexistent-run")
+
+
+good = True
+print("| mode | signal | runs | exit codes | hung | median s | worst s | recordings | bad | children left |\n|---|---|---|---|---|---|---|---|---|---|")
+with pool.ThreadPoolExecutor(JOBS) as workers:
+    for mode in os.environ.get("STOP_MODES", " ".join(MODES)).split():
+        for case in CASES:
+            got = list(workers.map(lambda _: run(mode, case), range(RUNS)))
+            codes = collections.Counter(str(g[0]) for g in got)
+            times = [g[1] for g in got]
+            good &= all(g[5] for g in got)
+            print("| %s | %s | %d | %s | %d | %.2f | %.2f | %d | %d | %d |" % (
+                mode, case, RUNS, " ".join("%s:%d" % c for c in sorted(codes.items())), codes["HUNG"],
+                statistics.median(times), max(times), sum(g[3] for g in got), sum(g[4] for g in got), sum(g[2] for g in got)), flush=True)
+    token = WORK + "/node-token"
+    with open(token, "w") as f:
+        f.write(secrets.token_hex(32))
+    os.chmod(token, 0o600)
+    others = {"freemix-dsp-host": [], "freemix-plugin-host": [],
+              "freemix-capture-node": ["relay", "--studio", "127.0.0.1:%d" % free_port(), "--trust-loopback",
+                                       "--token-file", token, "--node-id", "edit"]}
+    for name, args in others.items():
+        if not os.access(BIN + "/" + name, os.X_OK):
+            print("SKIP %s is not built" % name)
+            continue
+        for s in ASKING:
+            got = list(workers.map(lambda _: small(name, args, s), range(RUNS)))
+            codes = collections.Counter(str(g[0]) for g in got)
+            wanted = "0" if name == "freemix-capture-node" else str(-s)
+            good &= set(codes) == {wanted} and not any(g[2] for g in got)
+            print("| %s | %s | %d | %s | %d | %.2f | %.2f | - | - | %d |" % (
+                name, s.name, RUNS, " ".join("%s:%d" % c for c in sorted(codes.items())), codes["HUNG"],
+                statistics.median(g[1] for g in got), max(g[1] for g in got), sum(g[2] for g in got)), flush=True)
+sys.exit(0 if good else 1)

@@ -1,0 +1,241 @@
+namespace freemix.gateway
+
+// Pictures of unsaved title text for browsers (GX-006). They are drawn by the
+// same worker, under the same limits, as the previews of native sessions. This
+// desk decides whose turn it is: browsers together have one drawing at a time,
+// so a native session always finds a place, and each sign-in has only its
+// newest request. Nothing here reaches the show.
+
+/// Sign-ins with a request or a picture at once. Each picture is at most 1 MiB.
+pub const MAX_WEB_PREVIEW_CLIENTS: u64 = 16
+/// Shortest time between two drawings for one sign-in.
+pub const WEB_PREVIEW_GAP_MS: u64 = 300
+/// Requests one sign-in may send in each window.
+pub const MAX_WEB_PREVIEW_ASKS: u64 = 40
+pub const WEB_PREVIEW_WINDOW_MS: u64 = 10_000
+/// A picture that nobody fetches is dropped.
+pub const WEB_PREVIEW_KEEP_MS: u64 = 60_000
+/// How long a request waits for a busy worker, and for its drawing.
+pub const WEB_PREVIEW_PATIENCE_MS: u64 = 10_000
+pub const WEB_PREVIEW_DRAW_MS: u64 = 30_000
+/// Control sessions count up from 1. Browsers share one place of their own.
+pub const WEB_PREVIEW_SESSION: u64 = std.u64.MAX
+
+pub struct WebPreviewAsk {
+    pub caller: freemix.ingress.CallerContext
+    /// The desk sets its `request_id`.
+    pub request: freemix.protocol.TitlePreviewRequest
+}
+
+@derive(Eq, Show)
+pub enum WebPreviewLook {
+    /// Never asked, superseded or too old.
+    Gone
+    Pending
+    Refused(freemix.protocol.TitlePreviewFault)
+    Ready(freemix.protocol.TitlePreviewPicture)
+}
+
+priv struct WebPreviewClient {
+    session: str
+    /// The newest request. Only its result is kept.
+    id: u64 = 0
+    title: u64 = 0
+    waiting: Option<WebPreviewAsk> = .None
+    asked_ms: u64 = 0
+    started_ms: Option<u64> = .None
+    result: WebPreviewLook = .Gone
+    touched_ms: u64 = 0
+    window_ms: u64 = 0
+    asks: u64 = 0
+}
+
+priv struct WebPreviewRun {
+    session: str
+    id: u64
+    started_ms: u64
+}
+
+priv struct WebPreviewDesk {
+    next: u64 = 1
+    clients: Vec<WebPreviewClient> = []
+    run: Option<WebPreviewRun> = .None
+    /// The drawing nobody waits for any more, until the host was told.
+    cancel: Option<str> = .None
+}
+
+priv fn web_preview_name(id: u64) -> str { "web-${id}" }
+
+priv fn web_preview_find(d: WebPreviewDesk, session: str) -> Option<u64> {
+    for i in 0..d.clients.len() { if d.clients[i].session == session { return .Some(i) } }
+    .None
+}
+
+/// Marks the running drawing as unwanted if it is this sign-in's.
+priv fn web_preview_supersede(mut d: WebPreviewDesk, session: str) {
+    let .Some(run) = d.run else { return }
+    if run.session == session { d.cancel = .Some(web_preview_name(run.id)) }
+}
+
+/// The new request's number, or `None` for a sign-in that asks too often or
+/// finds every place taken.
+priv fn web_preview_ask(mut d: WebPreviewDesk, session: str, ask: WebPreviewAsk, now_ms: u64) -> Option<u64> {
+    d.clients.retain { c => c.waiting.is_some() || now_ms < c.touched_ms.saturating_add(WEB_PREVIEW_KEEP_MS) }
+    if web_preview_find(d, session) is .None {
+        if d.clients.len() >= MAX_WEB_PREVIEW_CLIENTS { return .None }
+        d.clients.push(WebPreviewClient { session: session.clone(), window_ms: now_ms })
+    }
+    let .Some(i) = web_preview_find(d, session) else { return .None }
+    if now_ms >= d.clients[i].window_ms.saturating_add(WEB_PREVIEW_WINDOW_MS) {
+        d.clients[i].window_ms = now_ms
+        d.clients[i].asks = 0
+    }
+    if d.clients[i].asks >= MAX_WEB_PREVIEW_ASKS { return .None }
+    let id = d.next
+    d.next += 1
+    let request = ask.request.clone()
+    request.request_id = web_preview_name(id)
+    d.clients[i].asks += 1
+    // Its place in the line stays, so that typing on does not lose the turn.
+    if d.clients[i].waiting is .None { d.clients[i].asked_ms = now_ms }
+    d.clients[i].id = id
+    d.clients[i].title = request.input.value
+    d.clients[i].result = .Pending
+    d.clients[i].touched_ms = now_ms
+    d.clients[i].waiting = .Some(WebPreviewAsk {
+        caller: freemix.ingress.CallerContext { session_id: WEB_PREVIEW_SESSION, web: true, ..ask.caller }, request,
+    })
+    web_preview_supersede(mut d, session)
+    .Some(id)
+}
+
+/// The request to start now, if the place is free. Longest wait first.
+priv fn web_preview_next(mut d: WebPreviewDesk, now_ms: u64) -> Option<WebPreviewAsk> {
+    if d.run is .Some(run) {
+        if now_ms < run.started_ms.saturating_add(WEB_PREVIEW_DRAW_MS) { return .None }
+        // The host answers everything it took, unless its worker is gone.
+        let name = web_preview_name(run.id)
+        web_preview_store(mut d, name, .Refused(.Unavailable))
+    }
+    let best: Option<u64> = .None
+    for i in 0..d.clients.len() {
+        if d.clients[i].waiting is .None { continue }
+        if d.clients[i].started_ms is .Some(at) && now_ms < at.saturating_add(WEB_PREVIEW_GAP_MS) { continue }
+        if best is .Some(b) && d.clients[b].asked_ms <= d.clients[i].asked_ms { continue }
+        best = .Some(i)
+    }
+    let .Some(i) = best else { return .None }
+    let ask = d.clients[i].waiting.take()
+    d.clients[i].started_ms = .Some(now_ms)
+    d.run = .Some(WebPreviewRun { session: d.clients[i].session.clone(), id: d.clients[i].id, started_ms: now_ms })
+    d.cancel = .None
+    ask
+}
+
+/// The host did not take it. A busy host is asked again for a while.
+priv fn web_preview_refused(mut d: WebPreviewDesk, ask: WebPreviewAsk, fault: freemix.protocol.TitlePreviewFault, now_ms: u64) {
+    if fault is .Busy {
+        for i in 0..d.clients.len() {
+            if web_preview_name(d.clients[i].id) != ask.request.request_id { continue }
+            if now_ms >= d.clients[i].asked_ms.saturating_add(WEB_PREVIEW_PATIENCE_MS) { break }
+            d.clients[i].waiting = .Some(WebPreviewAsk { caller: ask.caller, request: ask.request.clone() })
+            d.run = .None
+            return
+        }
+    }
+    web_preview_store(mut d, ask.request.request_id, .Refused(fault))
+}
+
+/// Ends the running drawing. Its result counts only for the newest request.
+priv fn web_preview_store(mut d: WebPreviewDesk, name: str, result: WebPreviewLook) {
+    let .Some(run) = d.run.clone() else { return }
+    if web_preview_name(run.id) != name { return }
+    d.run = .None
+    d.cancel = .None
+    for i in 0..d.clients.len() {
+        if d.clients[i].session == run.session && d.clients[i].id == run.id { d.clients[i].result = result.clone() }
+    }
+}
+
+priv fn web_preview_look(mut d: WebPreviewDesk, session: str, id: u64, now_ms: u64) -> WebPreviewLook {
+    let .Some(i) = web_preview_find(d, session) else { return .Gone }
+    if id == 0 || d.clients[i].id != id { return .Gone }
+    d.clients[i].touched_ms = now_ms
+    d.clients[i].result.clone()
+}
+
+priv fn web_preview_forget(mut d: WebPreviewDesk, session: str) {
+    web_preview_supersede(mut d, session)
+    d.clients.retain { c => c.session != session }
+}
+
+pub shareable service WebPreviews default WebPreviews.Off {
+    fn enabled() -> bool
+    fn ask(session: str, ask: WebPreviewAsk, now_ms: u64) -> Option<u64>
+    fn next(now_ms: u64) -> Option<WebPreviewAsk>
+    fn refused(ask: WebPreviewAsk, fault: freemix.protocol.TitlePreviewFault, now_ms: u64)
+    fn answer(name: str, result: WebPreviewLook)
+    /// The request whose drawing should stop. Each is named once.
+    fn cancelled() -> Option<str>
+    fn look(session: str, id: u64, now_ms: u64) -> WebPreviewLook
+    fn forget(session: str)
+}
+
+pub layer WebPreviews.Off: WebPreviews {
+    fn enabled() -> bool { false }
+    fn ask(session: str, ask: WebPreviewAsk, now_ms: u64) -> Option<u64> { .None }
+    fn next(now_ms: u64) -> Option<WebPreviewAsk> { .None }
+    fn refused(ask: WebPreviewAsk, fault: freemix.protocol.TitlePreviewFault, now_ms: u64) {}
+    fn answer(name: str, result: WebPreviewLook) {}
+    fn cancelled() -> Option<str> { .None }
+    fn look(session: str, id: u64, now_ms: u64) -> WebPreviewLook { .Gone }
+    fn forget(session: str) {}
+}
+
+pub layer WebPreviews.Live: WebPreviews {
+    let state: std.sync.Mutex<WebPreviewDesk> = std.sync.Mutex.new(WebPreviewDesk {})
+    fn enabled() -> bool { true }
+    fn ask(session: str, ask: WebPreviewAsk, now_ms: u64) -> Option<u64> {
+        state.with { mut d => web_preview_ask(mut d, session, ask, now_ms) }
+    }
+    fn next(now_ms: u64) -> Option<WebPreviewAsk> { state.with { mut d => web_preview_next(mut d, now_ms) } }
+    fn refused(ask: WebPreviewAsk, fault: freemix.protocol.TitlePreviewFault, now_ms: u64) {
+        state.with { mut d => web_preview_refused(mut d, ask, fault, now_ms) }
+    }
+    fn answer(name: str, result: WebPreviewLook) { state.with { mut d => web_preview_store(mut d, name, result) } }
+    fn cancelled() -> Option<str> { state.with { mut d => d.cancel.take() } }
+    fn look(session: str, id: u64, now_ms: u64) -> WebPreviewLook {
+        state.with { mut d => web_preview_look(mut d, session, id, now_ms) }
+    }
+    fn forget(session: str) { state.with { mut d => web_preview_forget(mut d, session) } }
+}
+
+/// Mount it around the daemon's preview host. The session server's tick then
+/// also moves the browsers' previews on, and gets only the answers that are
+/// for control sessions.
+pub layer BrowserPreviews: freemix.server.TitlePreviewHost needs { freemix.server.TitlePreviewHost, WebPreviews, std.sys.Clock } {
+    fn begin_preview(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitlePreviewRequest)
+        -> Option<freemix.protocol.TitlePreviewFault> { freemix.server.TitlePreviewHost.begin_preview(caller, request) }
+    fn cancel_preview(session: u64, request_id: str) { freemix.server.TitlePreviewHost.cancel_preview(session, request_id) }
+
+    fn finished_previews() -> Vec<freemix.server.TitlePreviewAnswer> {
+        let out: Vec<freemix.server.TitlePreviewAnswer> = []
+        for done in move freemix.server.TitlePreviewHost.finished_previews() {
+            if done.caller.session_id != WEB_PREVIEW_SESSION {
+                out.push(move done)
+                continue
+            }
+            WebPreviews.answer(done.request_id, match done.result {
+                .Ok(picture) => WebPreviewLook.Ready(picture.clone()),
+                .Err(why) => .Refused(why),
+            })
+        }
+        if WebPreviews.cancelled() is .Some(name) { freemix.server.TitlePreviewHost.cancel_preview(WEB_PREVIEW_SESSION, name) }
+        let now = std.sys.Clock.now() / 1_000_000
+        if WebPreviews.next(now) is .Some(ask) {
+            let fault = freemix.server.TitlePreviewHost.begin_preview(ask.caller, ask.request)
+            if fault is .Some(why) { WebPreviews.refused(ask, why, now) }
+        }
+        move out
+    }
+}

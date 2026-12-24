@@ -1,0 +1,30 @@
+namespace freemix.virtualset
+
+test "light compositing equals the 8-bit compositor on the same numbers, and passes values above white" {
+    for seed in 0..6 {
+        let plan = busy_plan(131 + seed, 77 + seed, seed, .FillAlpha)?
+        let codes = [grain(1, 97, 61)?, grain(2, 40, 33)?, grain(3, 29, 71)?].to_vec()
+        for gain in [1.0f32, 8.0] {
+            let sources: Vec<LightSource> = []
+            for s in codes {
+                let data: Vec<f32> = []
+                for i in 0..s.surface.pixels.len() / 4 {
+                    let a = s.surface.pixels[i * 4 + 3].to_f32() / 255.0
+                    for k in 0..3 { data.push(s.surface.pixels[i * 4 + k].to_f32() / 255.0 * a * gain) }
+                    data.push(a)
+                }
+                sources.push(LightSource.new(s.input, s.surface.width, s.surface.height, move data)?)
+            }
+            let light = composite_light(plan, sources)?
+            let want = composite_frame(plan, codes)?
+            for i in 0..light.len() / 4 {
+                let a = light[i * 4 + 3]
+                assert (a.to_f64() * 255.0 - want.pixels[i * 4 + 3].to_f64()).abs() < 0.51
+                if a < 0.01 { continue }
+                for k in 0..3 { assert ((light[i * 4 + k] / a / gain).to_f64() * 255.0 - want.pixels[i * 4 + k].to_f64()).abs() < 0.52 }
+            }
+        }
+    }
+    assert (try composite_light(busy_plan(64, 64, 0)?, [])) is .Err(.MissingSource(_))
+    assert (try LightSource.new(freemix.types.InputId { value: 1 }, 2, 2, [0.0f32])) is .Err(.InvalidSurface { .. })
+}

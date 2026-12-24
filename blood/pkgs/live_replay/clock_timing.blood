@@ -1,0 +1,29 @@
+namespace freemix.live_replay
+
+// The decks as production clocks read them (SW-013).
+
+priv fn deck_clock(deck: u8, c: freemix.replay.ReplayChannel, p: ReplayPlayer) -> Option<freemix.engine.ReplayDeckTiming> {
+    let .Some((_, range)) = cued(c) else { return .None }
+    let length = std.num.max<i64>(range.end_ns - range.start_ns, 0)
+    // The cursor rests one frame before the end.
+    let at = if p.ended { length } else { std.num.min(std.num.max<i64>(c.cursor_ns - range.start_ns, 0), length) }
+    let playing = c.rate.permille != 0 && (c.transport == .Playing || c.transport == .Shuttle)
+    // A paused deck counts at the speed it was last given.
+    let speed = if c.rate.permille != 0 { c.rate.permille } else if p.permille != 0 { p.permille } else { 1000i64 }
+    let left = (if speed > 0 { length - at } else { at }).to_u64()
+    let size = std.i64.unsigned_abs(speed)
+    let phase: freemix.engine.ReplayDeckPhase = if p.ended { .Ended } else if playing { .Playing } else { .Paused }
+    .Some(freemix.engine.ReplayDeckTiming { deck, phase, position_ms: at.to_u64() / 1_000_000,
+        remaining_ms: (left.saturating_mul(1_000) / size).saturating_add(999_999) / 1_000_000,
+        length_ms: length.to_u64() / 1_000_000, speed_permille: speed })
+}
+
+/// Decks A and B while they have a clip. The report changes about ten times a
+/// second; the show counts on between two reports.
+pub fn replay_deck_timings(view: ReplayView) -> Vec<freemix.engine.ReplayDeckTiming> {
+    let out: Vec<freemix.engine.ReplayDeckTiming> = []
+    let .Some(decks) = view.decks else { return out }
+    if deck_clock(1, decks.a, view.player_a) is .Some(row) { out.push(row) }
+    if deck_clock(2, decks.b, view.player_b) is .Some(row) { out.push(row) }
+    out
+}

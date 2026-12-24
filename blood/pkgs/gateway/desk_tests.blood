@@ -12,7 +12,7 @@ test "browser mixer: gateway pages need a session and keep their place and langu
         MixerFixture(mix_config(40, 20), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable } {
         provide { MixerMeters } {
-            provide { PairedBrowser } {
+            provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
                 provide { http.Exchange.FromApp } {
                     let server = http.TestServer.new()?
                     let first = server.get("/mixer/buses")
@@ -61,7 +61,7 @@ test "browser mixer: gateway actions check method, origin, size, session and CSR
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         MixerFixture(mix_config(40, 20), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable } {
-        provide { PairedBrowser } {
+        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
                 let jar = extract(authenticate(server, "mixer"), COOKIE)

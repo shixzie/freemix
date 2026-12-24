@@ -1,0 +1,50 @@
+namespace freemix.raw_midi
+
+// The two requests of <sound/asound.h> that raw MIDI needs, for 64-bit
+// kernels. They were written from that header and have never met a device.
+// `std` passes a buffer of 128 bytes, which both structures fit.
+
+/// `SNDRV_RAWMIDI_IOCTL_PARAMS`, `_IOWR('W', 0x10, struct snd_rawmidi_params)` with 48 bytes.
+pub const RAW_PARAMS_REQUEST: u64 = 0xC030_5710
+/// `SNDRV_RAWMIDI_IOCTL_STATUS`, `_IOWR('W', 0x20, struct snd_rawmidi_status)` with 56 bytes.
+pub const RAW_STATUS_REQUEST: u64 = 0xC038_5720
+priv const RAW_STREAM_OUTPUT: u32 = 0
+priv const RAW_STREAM_INPUT: u32 = 1
+/// Five seconds of a MIDI cable, for a reader that is held up.
+priv const RAW_INPUT_BUFFER: u64 = 16_384
+/// About 80 ms of a MIDI cable: what is in here can no longer be replaced by something newer.
+priv const RAW_OUTPUT_BUFFER: u64 = 256
+
+priv fn raw_zero() -> std.os.SockValue { std.os.SockValue { bytes: [0u8; 128] } }
+
+/// `int stream; size_t buffer_size; size_t avail_min; unsigned flags, mode; reserved[12]`.
+pub fn raw_params(input: bool) -> std.os.SockValue {
+    let out = raw_zero()
+    out.put_u32_le(0, if input { RAW_STREAM_INPUT } else { RAW_STREAM_OUTPUT })
+    out.put_u64_le(8, if input { RAW_INPUT_BUFFER } else { RAW_OUTPUT_BUFFER })
+    out.put_u64_le(16, 1)
+    out
+}
+
+/// `int stream; timespec tstamp; size_t avail; size_t xruns; reserved[16]`, asked for the input side.
+pub fn raw_status() -> std.os.SockValue {
+    let out = raw_zero()
+    out.put_u32_le(0, RAW_STREAM_INPUT)
+    out
+}
+
+/// Bytes the kernel dropped since the last question. It counts from zero again after each.
+pub fn raw_overruns(answer: std.os.SockValue) -> u64 { answer.load_u64_le(32) }
+
+/// Buffer sizes are a wish: a device that refuses keeps the kernel's own.
+priv fn raw_size_buffer(fd: i32, input: bool) needs { std.os.Libc } {
+    let value = raw_params(input)
+    let _ = try std.os.Libc.ioctl(fd, RAW_PARAMS_REQUEST, mut value)
+}
+
+/// Zero also where the question is not known, as on a terminal.
+priv fn raw_lost(fd: i32) -> u64 needs { std.os.Libc } {
+    let value = raw_status()
+    if (try std.os.Libc.ioctl(fd, RAW_STATUS_REQUEST, mut value)).is_err() { return 0 }
+    raw_overruns(value)
+}

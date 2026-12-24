@@ -1,0 +1,245 @@
+/// The small containers that carry whole frames through FFmpeg's pipes: IVF in for every video
+/// format and out for VP8, FLV out for H.264, multipart JPEG out, and Ogg both ways for Opus.
+/// A reader keeps at most `MAX_UNREAD` bytes and treats anything unexpected as `BadStream`; what
+/// it reads comes from our own child, so that means the child is unusable.
+namespace freemix.guest_media
+
+priv const MAX_UNREAD: u64 = 16_777_216
+
+@derive(Copy, Eq, Show)
+pub struct BadStream {}
+
+priv fn need(b: Vec<u8>, n: u64) -> bool fails { BadStream } {
+    if n > MAX_UNREAD || b.len() > MAX_UNREAD { fail BadStream {} }
+    b.len() >= n
+}
+
+// ---- IVF -----------------------------------------------------------------
+
+/// A header with a millisecond clock. FFmpeg takes the format from `fourcc`, and the size only for
+/// raw pictures.
+priv fn ivf_header(fourcc: str, width: u64, height: u64) -> Vec<u8> requires fourcc.len() == 4 && width <= 0xffff && height <= 0xffff {
+    let b = std.bytes.Bytes.with_capacity(32)
+    b.push_str("DKIF")
+    b.push_u16_le(0)
+    b.push_u16_le(32)
+    b.push_str(fourcc)
+    b.push_u16_le(width.to_u16())
+    b.push_u16_le(height.to_u16())
+    b.push_u32_le(1000)
+    b.push_u32_le(1)
+    b.push_u64_le(0)
+    b.into_vec()
+}
+
+priv fn ivf_frame(at_ms: u64, frame: [u8]) -> Vec<u8> requires frame.len <= 0xffff_ffff {
+    let b = std.bytes.Bytes.with_capacity(12 + frame.len)
+    b.push_u32_le(frame.len.to_u32())
+    b.push_u64_le(at_ms)
+    b.push_bytes(frame)
+    b.into_vec()
+}
+
+/// One encoded frame and its time.
+@derive(Eq)
+priv struct Timed {
+    at_ms: u64
+    bytes: Vec<u8>
+}
+
+priv fn read_ivf(mut b: Vec<u8>, mut begun: bool) -> Option<Timed> fails { BadStream } {
+    if !begun {
+        if !need(b, 32)? { return .None }
+        if b.view_of()[0..4] != b"DKIF" { fail BadStream {} }
+        b.drop_front(32)
+        begun = true
+    }
+    if !need(b, 12)? { return .None }
+    let size = std.bytes.load_u32_le(b.view_of(), 0).to_u64()
+    if !need(b, 12 + size)? { return .None }
+    let out = Timed { at_ms: std.bytes.load_u64_le(b.view_of(), 4), bytes: b.view_of()[12..12 + size].to_vec() }
+    b.drop_front(12 + size)
+    .Some(out)
+}
+
+// ---- WAV -----------------------------------------------------------------
+
+/// 16-bit stereo at 48 kHz without an end.
+priv fn wav_header() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(44)
+    b.push_str("RIFF")
+    b.push_u32_le(0xffff_ffff)
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(2)
+    b.push_u32_le(48_000)
+    b.push_u32_le(192_000)
+    b.push_u16_le(4)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(0xffff_ffff)
+    b.into_vec()
+}
+
+// ---- FLV -----------------------------------------------------------------
+
+/// One H.264 picture as units without start codes.
+@derive(Eq)
+priv struct Picture264 {
+    at_ms: u64
+    keyframe: bool
+    units: Vec<Vec<u8>>
+}
+
+/// Reads tags up to the next picture. The parameter sets come once, in front, and are put into
+/// every keyframe.
+priv fn read_flv(mut b: Vec<u8>, mut begun: bool, mut sets: Vec<Vec<u8>>) -> Option<Picture264> fails { BadStream } {
+    if !begun {
+        if !need(b, 13)? { return .None }
+        if b.view_of()[0..3] != b"FLV" { fail BadStream {} }
+        b.drop_front(13)
+        begun = true
+    }
+    loop {
+        if !need(b, 11)? { return .None }
+        let size = std.bytes.load_u24_be(b.view_of(), 1).to_u64()
+        if !need(b, 15 + size)? { return .None }
+        let kind = b[0]
+        let at_ms = std.bytes.load_u24_be(b.view_of(), 4).to_u64() | (b[7].to_u64() << 24)
+        let tag = b.view_of()[11..11 + size].to_vec()
+        b.drop_front(15 + size)
+        if kind != 9 { continue }
+        if tag.len() < 5 || tag[0] & 0x0f != 7 { fail BadStream {} }
+        if tag[1] == 0 { sets = read_avcc(tag.view_of()[5..tag.len()])? }
+        if tag[1] != 1 { continue }
+        let keyframe = tag[0] >> 4 == 1
+        let units: Vec<Vec<u8>> = if keyframe { sets.clone() } else { [] }
+        let at: u64 = 5
+        while at < tag.len() {
+            if tag.len() - at < 4 { fail BadStream {} }
+            let n = std.bytes.load_u32_be(tag.view_of(), at).to_u64()
+            if n == 0 || n > tag.len() - at - 4 { fail BadStream {} }
+            let unit = tag[at + 4] & 0x1f
+            // Its own parameter sets would only repeat ours; access unit delimiters say nothing.
+            if unit != 7 && unit != 8 && unit != 9 { units.push(tag.view_of()[at + 4..at + 4 + n].to_vec()) }
+            at += 4 + n
+        }
+        return .Some(Picture264 { at_ms, keyframe, units })
+    }
+}
+
+/// SPS and PPS of an AVCDecoderConfigurationRecord with four-byte lengths.
+priv fn read_avcc(b: [u8]) -> Vec<Vec<u8>> fails { BadStream } {
+    if b.len < 7 || b[0] != 1 || b[4] & 3 != 3 { fail BadStream {} }
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 5
+    for mask in [0x1fu8, 0xff] {
+        if at >= b.len { fail BadStream {} }
+        let count = b[at] & mask
+        at += 1
+        for _ in 0..count {
+            if b.len - at < 2 { fail BadStream {} }
+            let n = std.bytes.load_u16_be(b, at).to_u64()
+            if n > b.len - at - 2 { fail BadStream {} }
+            out.push(b[at + 2..at + 2 + n].to_vec())
+            at += 2 + n
+        }
+    }
+    out
+}
+
+// ---- Multipart JPEG ------------------------------------------------------
+
+priv fn read_mpjpeg(mut b: Vec<u8>) -> Option<Vec<u8>> fails { BadStream } {
+    let mark = b"Content-length: "
+    let end: u64 = 0
+    // The part's header is about 70 bytes.
+    while end + 4 <= b.len() && b.view_of()[end..end + 4] != b"\r\n\r\n" {
+        end += 1
+        if end > 300 { fail BadStream {} }
+    }
+    if end + 4 > b.len() { return .None }
+    let size: u64 = 0
+    for at in 0..end {
+        if end - at <= mark.len || b.view_of()[at..at + mark.len] != mark { continue }
+        let i = at + mark.len
+        while i < end && b[i] >= '0' && b[i] <= '9' && size < MAX_UNREAD {
+            size = size * 10 + (b[i] - '0').to_u64()
+            i += 1
+        }
+    }
+    if size == 0 { fail BadStream {} }
+    if !need(b, end + 4 + size)? { return .None }
+    let jpeg = b.view_of()[end + 4..end + 4 + size].to_vec()
+    b.drop_front(end + 4 + size)
+    .Some(jpeg)
+}
+
+// ---- Ogg Opus (RFC 3533, RFC 7845) ---------------------------------------
+
+/// The CRC of Ogg: polynomial 0x04c11db7, high bit first, from zero.
+priv fn ogg_crc(bytes: [u8]) -> u32 {
+    let crc: u32 = 0
+    for b in bytes {
+        crc = crc ^ (b.to_u32() << 24)
+        for _ in 0..8 { crc = if crc & 0x8000_0000 != 0 { ((crc & 0x7fff_ffff) << 1) ^ 0x04c1_1db7 } else { crc << 1 } }
+    }
+    crc
+}
+
+/// A page with one whole packet.
+priv fn ogg_page(first: bool, granule: u64, number: u32, packet: [u8]) -> Vec<u8> requires packet.len < 65_000 {
+    let b = std.bytes.Bytes.with_capacity(300 + packet.len)
+    b.push_str("OggS")
+    b.push_byte(0)
+    b.push_byte(if first { 2 } else { 0 })
+    b.push_u64_le(granule)
+    b.push_u32_le(0x464d_4758)
+    b.push_u32_le(number)
+    b.push_u32_le(0)
+    b.push_byte((packet.len / 255 + 1).to_u8())
+    for _ in 0..packet.len / 255 { b.push_byte(255) }
+    b.push_byte((packet.len % 255).to_u8())
+    b.push_bytes(packet)
+    let out = b.into_vec()
+    let crc = ogg_crc(out.view_of())
+    for i in 0..4 { out[22 + i] = ((crc >> (8 * i.to_u32())) & 0xff).to_u8() }
+    out
+}
+
+/// The two header pages of a stereo stream, without a skip: a live stream has no exact start.
+priv fn ogg_opus_head() -> Vec<u8> {
+    let head = std.bytes.Bytes.with_capacity(19)
+    head.push_str("OpusHead")
+    head.push_bytes([1, 2, 0, 0])
+    head.push_u32_le(48_000)
+    head.push_bytes([0, 0, 0])
+    let tags = std.bytes.Bytes.with_capacity(24)
+    tags.push_str("OpusTags")
+    tags.push_u32_le(7)
+    tags.push_str("FreeMix")
+    tags.push_u32_le(0)
+    let out = ogg_page(true, 0, 0, head.view_of())
+    out.push_bytes(ogg_page(false, 0, 1, tags.view_of()).view_of())
+    out
+}
+
+/// The next Opus packet, past the headers. Our encoder puts one packet on each page.
+priv fn read_ogg(mut b: Vec<u8>) -> Option<Vec<u8>> fails { BadStream } {
+    loop {
+        if !need(b, 27)? { return .None }
+        if b.view_of()[0..4] != b"OggS" { fail BadStream {} }
+        let parts = b[26].to_u64()
+        if !need(b, 27 + parts)? { return .None }
+        let size: u64 = 0
+        for i in 0..parts { size += b[27 + i].to_u64() }
+        if !need(b, 27 + parts + size)? { return .None }
+        // Exactly one packet ends here: only the last length may be under 255.
+        for i in 0..parts { if (b[27 + i] < 255) != (i + 1 == parts) { fail BadStream {} } }
+        let packet = b.view_of()[27 + parts..27 + parts + size].to_vec()
+        b.drop_front(27 + parts + size)
+        if packet.len() == 0 || (packet.len() >= 8 && packet.view_of()[0..4] == b"Opus") { continue }
+        return .Some(packet)
+    }
+}

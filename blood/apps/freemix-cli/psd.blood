@@ -122,18 +122,18 @@ pub fn parse_psd_cli(args: [str]) -> PsdCli fails { CliUsageError } {
 
 /// Reads exactly the named file: never through a final link, never more than
 /// `maximum`, and only if it stays the same file from first look to last byte.
-priv fn read_psd_source(path: str, maximum: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { CliFailure } {
-    let first = std.sys.Fs.lstat(path) catch { _ => fail CliFailure.domain("cannot open the PSD file") }
-    if first.kind != .File || first.file_id().is_none() { fail CliFailure.domain("the PSD source must be a regular file, not a link or folder") }
-    if first.len == 0 { fail CliFailure.domain("the PSD file is empty") }
-    if first.len > maximum { fail CliFailure.domain("the PSD file has ${first.len} bytes; at most ${maximum} are allowed") }
-    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail CliFailure.domain("cannot open the PSD file") }
+priv fn read_psd_source(path: str, maximum: u64, what: str = "PSD") -> std.bytes.Bytes needs { std.sys.Fs } fails { CliFailure } {
+    let first = std.sys.Fs.lstat(path) catch { _ => fail CliFailure.domain("cannot open the ${what} file") }
+    if first.kind != .File || first.file_id().is_none() { fail CliFailure.domain("the ${what} source must be a regular file, not a link or folder") }
+    if first.len == 0 { fail CliFailure.domain("the ${what} file is empty") }
+    if first.len > maximum { fail CliFailure.domain("the ${what} file has ${first.len} bytes; at most ${maximum} are allowed") }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail CliFailure.domain("cannot open the ${what} file") }
     defer std.sys.Fs.close_quiet(move fd)
-    if (try std.sys.Fs.stat_fd(fd)) != .Ok(first) { fail CliFailure.domain("the PSD file changed while it was opened") }
+    if (try std.sys.Fs.stat_fd(fd)) != .Ok(first) { fail CliFailure.domain("the ${what} file changed while it was opened") }
     let bytes = std.bytes.Bytes.with_capacity(first.len)
-    let count = std.sys.Fs.read_at(fd, 0, first.len, mut bytes) catch { _ => fail CliFailure.domain("cannot read the PSD file") }
+    let count = std.sys.Fs.read_at(fd, 0, first.len, mut bytes) catch { _ => fail CliFailure.domain("cannot read the ${what} file") }
     if count != first.len || (try std.sys.Fs.stat_fd(fd)) != .Ok(first) || (try std.sys.Fs.lstat(path)) != .Ok(first) {
-        fail CliFailure.domain("the PSD file changed while it was read")
+        fail CliFailure.domain("the ${what} file changed while it was read")
     }
     move bytes
 }

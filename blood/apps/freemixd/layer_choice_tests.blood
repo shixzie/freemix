@@ -1,0 +1,119 @@
+namespace freemixd_main
+
+// The layers of layer_choice.blood: off they answer like the service's `Off`
+// layer and leave the live one alone; on they pass everything through.
+
+test "layer choice: a tape turned off drops everything and reports itself closed" {
+    provide { RtmpTape.Live([7]) } {
+        provide { RtmpTapeWhen(false) } {
+            assert RtmpTape.closed()
+            RtmpTape.begin(7)
+            RtmpTape.close()
+            assert RtmpTape.next().is_none()
+            assert RtmpTape.look().is_empty()
+        }
+        // The live tape below never heard of it.
+        assert !RtmpTape.closed()
+        assert RtmpTape.next().is_none()
+        provide { RtmpTapeWhen(true) } {
+            assert !RtmpTape.closed()
+            RtmpTape.begin(7)
+            assert RtmpTape.next() == .Some((7, RtmpTapeItem.Begin))
+            assert RtmpTape.look().len() == 1
+            RtmpTape.close()
+        }
+        assert RtmpTape.closed()
+    }
+}
+
+test "layer choice: data feeds turned off are the Off layer" {
+    provide { DataFeeds.Live(no_feeds()) } {
+        provide { DataFeedsWhen(false) } {
+            assert !DataFeeds.enabled()
+            assert DataFeeds.desk().is_none()
+            assert DataFeeds.next().is_none()
+            assert DataFeeds.next_job().is_none()
+            assert DataFeeds.push("a", 1, "", [1u8], 1, 1) == FeedPushAnswer.Unauthorized
+            DataFeeds.close()
+        }
+        provide { DataFeedsWhen(true) } {
+            assert DataFeeds.enabled()
+            assert DataFeeds.desk().is_some()
+            DataFeeds.close()
+        }
+    }
+}
+
+test "layer choice: social messages turned off are the Off layer" {
+    let .Some(launch) = no_social() else { assert false; return }
+    provide { SocialDesk.Live(launch) } {
+        provide { SocialDeskWhen(false) } {
+            assert !SocialDesk.enabled()
+            assert SocialDesk.closed()
+            assert SocialDesk.claim(.None, 1).is_none()
+        }
+        provide { SocialDeskWhen(true) } {
+            assert SocialDesk.enabled()
+            assert !SocialDesk.closed()
+        }
+    }
+}
+
+test "layer choice: replay turned off never admits work" {
+    let c = no_replay()
+    let quad = freemix.live_replay.QuadConfig { cameras: [] }
+    let deck = freemix.replay.ReplayChannelId.A
+    provide { freemix.live_replay.ReplayDesk.Live(c), freemix.live_replay.QuadDesk.Live(move quad) } {
+        assert freemix.live_replay.ReplayDesk.health().phase == .Starting
+        provide { ReplayDeskWhen(false), QuadDeskWhen(false) } {
+            assert freemix.live_replay.ReplayDesk.health().phase == .Stopped
+            assert freemix.live_replay.QuadDesk.watch(deck, 320, 180, 1) == .Some(.Off)
+            assert freemix.live_replay.QuadDesk.next() is .Closed
+            provide { QuadMonitor.Live } { provide { QuadMonitorWhen(false) } {
+                assert !QuadMonitor.enabled()
+                assert QuadMonitor.picture(deck, .Small, .None, 1) is .Refused(.Off)
+            } }
+        }
+        provide { ReplayDeskWhen(true), QuadDeskWhen(true) } {
+            assert freemix.live_replay.ReplayDesk.health().phase == .Starting
+            assert freemix.live_replay.QuadDesk.watch(deck, 320, 180, 1).is_none()
+        }
+    }
+}
+
+test "layer choice: a presenter turned off is unsupported and a file of screens turns it on" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("screens", b"id=left\tmode=64x32@60\n")?
+        std.sys.Fs.write_atomic("below", b"id=a\tmode=64x32@60\nid=b\tmode=64x32@60\n")?
+        provide { DiagnosticStage("below") } {
+            provide { ChosenStage(.None), freemix.presenter.Presenter.Live } {
+                assert freemix.presenter.Presenter.inventory()?.len() == 2
+                assert DisplayProbe.sample(0).is_none()
+                // One made from a file never reaches the stage below.
+                provide { ChosenStage(.Some("screens")) } {
+                    assert (try freemix.presenter.Stage.displays()) is .Ok(found) && found.len() == 1
+                }
+                provide { PresenterWhen(false) } {
+                    assert (try freemix.presenter.Presenter.enable()) is .Err(.Unsupported)
+                    assert (try freemix.presenter.Presenter.revoke(0)) is .Err(.NotStarted)
+                    assert !freemix.presenter.Presenter.status().enabled
+                }
+                provide { PresenterWhen(true) } {
+                    assert (try freemix.presenter.Presenter.enable()).is_ok()
+                    freemix.presenter.Presenter.shutdown()
+                }
+            }
+        }
+    }
+}
+
+test "layer choice: without a wanted device Metal refuses like Unavailable" {
+    provide { freemix.metal.MetalSys } {
+        provide { freemix.metal.MetalCompositor.Auto(false, freemix.metal.MetalConfig {}) } {
+            assert !freemix.metal.has_device()
+            assert freemix.metal.MetalCompositor.device_name() == "none"
+            assert freemix.metal.MetalCompositor.stats().composites == 0
+            freemix.metal.MetalCompositor.trim()
+        }
+    }
+}

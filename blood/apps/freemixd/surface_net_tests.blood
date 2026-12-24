@@ -1,0 +1,112 @@
+namespace freemixd_main
+
+// Tally and OSC through the operating system's own UDP sockets on loopback.
+
+priv fn sn_open() -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    let set = try std.sys.Net.set_nonblocking(fd, true)
+    let raw = std.os.into_raw(move fd)
+    if set is .Err(e) { fail e.clone() }
+    raw
+}
+
+priv fn sn_port(raw: i32) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    let port = try std.sys.Net.local_port(fd)
+    let _ = std.os.into_raw(move fd)
+    match port { .Ok(found) => found, .Err(e) => fail e }
+}
+
+/// Every datagram that arrives within a tenth of a second.
+priv fn sn_read(raw: i32) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Clock } {
+    let out: Vec<Vec<u8>> = []
+    let fd = std.os.from_raw(raw)
+    for _ in 0..20 {
+        loop {
+            let into = std.bytes.Bytes.new()
+            if (try std.sys.Net.recv_from(fd, mut into, 2_048)) is .Err(_) { break }
+            out.push(into.view_of().to_vec())
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let _ = std.os.into_raw(move fd)
+    out
+}
+
+priv fn sn_close(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+
+test "net tally: real datagrams carry both protocols and OSC over loopback" {
+    let core = su_core()
+    provide { NativeTestHost, SuCables, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let old = sn_open()?
+        let new = sn_open()?
+        let osc = sn_open()?
+        defer sn_close(old)
+        defer sn_close(new)
+        defer sn_close(osc)
+        let text = "{\"version\":1,\"devices\":[{\"id\":\"wall\",\"send_to\":[\"127.0.0.1:${sn_port(osc)?}\"]}],\"lamps\":[{\"device\":\"wall\",\"output\":\"/program/2\",\"shows\":\"program.2\"}],\"tally\":[{\"protocol\":\"tsl-3.1\",\"send_to\":[\"127.0.0.1:${sn_port(old)?}\"],\"displays\":[{\"address\":7,\"input\":1,\"label\":\"ONE\"},{\"address\":8,\"input\":2,\"label\":\"TWO\"}]},{\"protocol\":\"tsl-5.0\",\"send_to\":[\"127.0.0.1:${sn_port(new)?}\"],\"ascii\":true,\"displays\":[{\"address\":9,\"input\":2,\"label\":\"TWO\"}]}]}"
+        let config = SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(text)?), run: 9 }
+        provide { SuAuthority(core) } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
+                assert ControlSurface.open()? == 1
+                su_turn(1)
+                let first = SuStage.view()
+                assert first.program == .Some(freemix.types.InputId { value: 1 }) && first.preview == .Some(freemix.types.InputId { value: 2 })
+                assert sn_read(old) == [b"\x87\x31ONE             ".to_vec(), b"\x88\x32TWO             ".to_vec()].to_vec()
+                // Preview is green left and in the text.
+                assert sn_read(new) == [b"\x0D\x00\x00\x00\x00\x00\x09\x00\xE8\x00\x03\x00TWO".to_vec()].to_vec()
+                assert sn_read(osc).len() == 1
+                assert su_admin(.Cut, "cut")
+                su_turn(2)
+                assert sn_read(old) == [b"\x87\x32ONE             ".to_vec(), b"\x88\x31TWO             ".to_vec()].to_vec()
+                assert sn_read(new) == [b"\x0D\x00\x00\x00\x00\x00\x09\x00\xD4\x00\x03\x00TWO".to_vec()].to_vec()
+                let lit = sn_read(osc)
+                assert lit.len() == 1
+                let packet = freemix.automation.decode_osc_packet(lit[0].view_of(), freemix.automation.OscLimits.standard())?
+                assert packet is .Message(message) && message.address == "/program/2" && message.args == [freemix.automation.OscArg.Float(1.0)].to_vec()
+                su_turn(3)
+                assert sn_read(old).is_empty() && sn_read(new).is_empty()
+                let report = ControlSurface.report()
+                assert report.tally_sent == 6 && report.tally_unsent == 0
+                ControlSurface.close()
+                assert sn_read(old) == [b"\x87\x30ONE             ".to_vec(), b"\x88\x30TWO             ".to_vec()].to_vec()
+            }
+        }
+    }
+}
+
+test "net tally: each address leaves through its own kind of socket, and names follow the show" {
+    let text = "{\"version\":1,\"devices\":[],\"tally\":[{\"protocol\":\"tsl-3.1\",\"send_to\":[\"10.0.0.9:8900\",\"127.0.0.1:8901\"],\"displays\":[{\"address\":1,\"input\":1}]}]}"
+    let config = SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(text)?), run: 9 }
+    let core = su_core()
+    provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuPostBox, SuAuthority(core) } { provide { SuNet } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
+                assert ControlSurface.open()? == 0
+                su_turn(1)
+                let sent = SuPost.take()
+                assert sent.len() == 2 && sent[0].1 == sent[1].1 && sent[1].0 == std.sys.SocketAddr.localhost(8_901)
+                assert su_admin(.RenameInput { input: freemix.protocol.WireInputId { value: 1 }, name: "Wide" }, "name")
+                su_turn(2)
+                let named = SuPost.take()
+                assert named.len() == 2 && named[0].1 == b"\x81\x31Wide            ".to_vec()
+                ControlSurface.close()
+                assert SuPost.take().len() == 2
+            }
+        } }
+    }
+}
+
+test "net tally: nothing in the file may reach a port of this daemon" {
+    let plan = (try freemix.automation.parse_surface_plan("{\"version\":1,\"devices\":[],\"tally\":[{\"protocol\":\"tsl-3.1\",\"group\":true,\"send_to\":[\"10.0.0.9:8900\",\"10.0.0.255:8902\"],\"displays\":[{\"address\":1,\"input\":1}]}]}"))
+    let .Ok(good) = plan else { assert false; return }
+    let here = std.sys.Ipv4Addr.from_bits(0x0A00_0009)
+    let other = std.sys.Ipv4Addr.from_bits(0x0A00_0008)
+    check_surface_addresses(good, [8_900u16], .Some([other].to_vec()))?
+    assert (try check_surface_addresses(good, [8_900u16], .Some([other, here].to_vec()))) is .Err(.OwnPort)
+    // A broadcast comes back to this machine as well.
+    assert (try check_surface_addresses(good, [8_902u16], .Some([other].to_vec()))) is .Err(.OwnPort)
+    // It cannot be told apart when the system does not say.
+    assert (try check_surface_addresses(good, [8_900u16], .None)) is .Err(.OwnPort)
+    check_surface_addresses(good, [8_901u16], .None)?
+}

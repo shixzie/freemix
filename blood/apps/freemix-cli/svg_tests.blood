@@ -1,0 +1,83 @@
+namespace freemix_cli_main
+
+// Every file lives in MemFs.
+
+priv fn svg_usage(args: [str]) -> bool { (try parse_svg_cli(args)).is_err() }
+
+test "svg layer: import arguments are bounded, unrepeated and complete" {
+    assert parse_svg_cli(["svg-import", "S.freemix", "a.SVG", "--name", "Logo", "--id", "9", "--canvas", "1920x1080", "--layers", "one",
+        "--expect", "0", "--key", "k1", "--json"])? == SvgCli {
+        path: "S.freemix", source: "a.SVG", name: .Some("Logo"), input: .Some(9), canvas: .Some((1920, 1080)), single: true,
+        expected: .Some(0), key: .Some("k1"), json: true,
+    }
+    assert svg_usage(["svg-import"]) && svg_usage(["svg-import", "S.freemix", "a.psd"]) && svg_usage(["svg-import", "S.freemix", "a.svg", "b.svg"])
+    for bad in ["1920", "0x5", "5x8193", "axb", "1x2x3"] { assert svg_usage(["svg-import", "S.freemix", "a.svg", "--canvas", bad.clone()]) }
+    assert svg_usage(["svg-import", "S.freemix", "a.svg", "--layers", "two"]) && svg_usage(["svg-import", "S.freemix", "a.svg", "--json", "--json"])
+    assert svg_usage(["svg-import", "S.freemix", "a.svg", "--text", "editable"])
+    assert artwork_args(["svg-import", "-h"])? == ArtworkCli.SvgHelp && help_text().contains(SVG_CLI_USAGE)
+}
+
+test "svg layer: an imported file is a title of separate elements after reopening" {
+    provide { std.sys.MemFs } {
+        let p = psd_rig()?
+        std.sys.Fs.write_atomic("/art/Logo.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 10\"><rect id=\"bar\" width=\"10\" height=\"10\" fill=\"red\"/><circle cx=\"15\" cy=\"5\" r=\"4\" fill=\"blue\"/><switch>Hi</switch></svg>")?
+        let args = ["svg-import", p.clone(), "/art/Logo.svg", "--canvas", "40x20", "--key", "one"].to_vec()
+        let out = run_cli(args)
+        assert out.stderr == ""
+        assert out.stdout == "title_import_svg saved revision=1\ninput id=5 name=\"Logo\" size=40x20 layers=2\ndiffers: 'switch' was left out\n"
+        let saved = load_session(p)?
+        let .Title { title } = saved.project.inputs[4].kind else { assert false; return }
+        // The show holds the design, with one group that ties the drawing together.
+        assert title.template_uri == ""
+        let .Some(held) = title.design else { assert false; return }
+        let .Some(design) = freemix.engine.live_title_design(held) else { assert false; return }
+        assert design.groups.len() == 1 && design.groups[0].elements == design.template.elements.map { e => e.id }
+        assert design.template.id.value == 5 && design.template.name == "Logo"
+        let moved = design.edited([.MoveGroup { id: design.groups[0].id, dx: 3, dy: 1 }])?
+        assert moved.template.elements[0].bounds == freemix.titles.Bounds.new(3, 1, 20, 20) && moved.template.elements[1].bounds == freemix.titles.Bounds.new(25, 3, 16, 16)
+        let template = design.compile()?
+        assert template.elements[0].name == "bar" && template.elements[0].bounds == freemix.titles.Bounds.new(0, 0, 20, 20)
+        assert template.elements[1].bounds == freemix.titles.Bounds.new(22, 2, 16, 16)
+        let runtime = freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(1))?
+        let frame = freemix.titles.render_scene_with(runtime.scene, freemix.titles.TitleAssets.empty(), freemix.titles.RenderOptions.hold(0))?
+        assert freemix.titles.rgba_at(frame.video, 19, 19) == freemix.titles.Color.rgb(255, 0, 0)
+        assert freemix.titles.rgba_at(frame.video, 30, 10) == freemix.titles.Color.rgb(0, 0, 255) && freemix.titles.rgba_at(frame.video, 39, 0).a == 0
+        // The same key adds nothing twice and cannot name another change.
+        assert run_cli(args).stdout.starts_with("title_import_svg already saved revision=1\n")
+        args[4] = "80x40"
+        assert run_cli(args).stderr.contains("different change")
+        assert load_session(p)?.revision == 1
+    }
+}
+
+test "svg layer: a drawing too large for the show is refused whole" {
+    provide { std.sys.MemFs } {
+        let p = psd_rig()?
+        let svg: str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 200'>"
+        for k in 0..18u64 {
+            svg.push("<path fill='red' d='M0 ${k * 10}")
+            for i in 0..2_200u64 { svg.push("L${i % 190} ${k * 10 + i % 9}") }
+            svg.push("z'/>")
+        }
+        svg.push("</svg>")
+        std.sys.Fs.write_atomic("/art/Big.svg", std.bytes.of_str(svg))?
+        let out = run_cli(["svg-import", p.clone(), "/art/Big.svg"].to_vec())
+        assert out.exit_code == 1 && out.stderr.contains("the drawing is too large for a title")
+        assert load_session(p)?.revision == 0
+    }
+}
+
+test "svg layer: refused files leave the show as it was" {
+    provide { std.sys.MemFs } {
+        let p = psd_rig()?
+        let rows: Vec<(str, str)> = [("<svg><script/></svg>", "unsafe SVG refused"), ("<svg>", "damaged SVG"), ("<svg><rect width='1em'/></svg>", "unsupported SVG"),
+            ("<svg><use href='http://example.com/a.svg#b'/></svg>", "unsafe SVG refused"), ("<svg/>", "draws nothing")]
+        for row in rows {
+            std.sys.Fs.write_atomic("/art/Bad.svg", std.bytes.of_str(row.0))?
+            let out = run_cli(["svg-import", p.clone(), "/art/Bad.svg"].to_vec())
+            assert out.exit_code == 1 && out.stderr.contains(row.1)
+        }
+        assert run_cli(["svg-import", p.clone(), "/art/gone.svg"].to_vec()).stderr.contains("cannot open the SVG file")
+        assert load_session(p)?.revision == 0
+    }
+}

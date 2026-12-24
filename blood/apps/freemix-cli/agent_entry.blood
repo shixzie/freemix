@@ -14,7 +14,7 @@ Agents:
   Supply FREEMIX_CONTROL_TOKEN in the environment. Default: inspect only.
   Options: --timeout-ms 50..10000 (per call), --project ID, --grant NAME[,NAME...].
   Grant names: graphics-read, switch, edit, media, audio, plugins, clocks, automation,
-  record, stream, replay, history. Every write grant needs --project.
+  record, stream, replay, history, station. Every write grant needs --project.
 "#
 
 @derive(Copy, Eq, Show)

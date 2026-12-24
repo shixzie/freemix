@@ -30,7 +30,7 @@ priv struct PausedPicture {
     /// Refused for its size alone, so it can be taken once there is room.
     over_budget: bool = false
     loans: Vec<HeldLoan> = []
-    image: Result<freemix.types.RawVideo, VideoError>
+    image: Result<HeldImage, VideoError>
 }
 
 priv fn same_pause(held: PausedPicture, show: freemix.engine.ShowState, row: freemix.engine.ShowInput) -> bool {
@@ -185,7 +185,7 @@ priv fn paused_picture(holds: [PausedPicture], show: freemix.engine.ShowState, r
     for held in holds {
         if held.declined || !same_pause(held, show, row) { continue }
         match held.image {
-            .Ok(frame) => return .Some(scaled(c, frame)?),
+            .Ok(image) => return .Some(held_codes(c, image)?),
             .Err(error) => fail error.clone(),
         }
     }
@@ -200,11 +200,20 @@ priv fn hold_picture(mut cache: Cache, show: freemix.engine.ShowState, project: 
     if row.lifecycle.paused { c.frame = std.num.min(row.held_at, c.frame) }
     if is_alias(row) { return alias_picture(mut cache, c, show, project, sources, row, source, 0)? }
     if bus_feed(row) is .Some(feed) { return bus_picture(cache.mixes.buses, c, feed)? }
-    if provided_index(sources, row.id)? is .Some(k) { return scaled(c, sources[k].frame)? }
+    if provided_index(sources, row.id)? is .Some(k) { return provided_codes(c, sources[k].frame)? }
     if row.source is .Scene { scene } { return scene_frame(mut cache, c, show, project, sources, scene, 0)? }
     if row.source is .Bars { return bars(mut cache, c, project, row.id.value)? }
     let .Some(i) = show.title_index(row.id) else { fail VideoError.ProviderRequired(row.id.value) }
     live_title_picture(mut cache, c, show, i, show.titles[i].runtime.playback)?
+}
+
+/// What a hold taken from `source` now will cost, given its size in RGBA8.
+priv fn hold_bytes(cache: Cache, show: freemix.engine.ShowState, dims: freemix.types.VideoDimensions,
+    sources: [freemix.render.SourceFrame], at: u64, source: u64, codes: u64) -> u64 {
+    if cache.linear.enabled && at == source && kept_frame(sources, show.inputs[at].id, dims).is_some() {
+        return codes.saturating_mul(DEEP_PIXEL_BYTES / CODE_PIXEL_BYTES)
+    }
+    if holds_light(cache, show, sources, source) { codes.saturating_mul(LIGHT_PIXEL_BYTES / CODE_PIXEL_BYTES) } else { codes }
 }
 
 /// Call while the preceding acquisition is still visible. Retiring a
@@ -214,7 +223,7 @@ pub fn Cache.reconcile_holds(mut cache: Cache, show: freemix.engine.ShowState, p
     let i = 0u64
     let left = 134_217_728u64
     let d = project.settings.video.dims
-    let size = d.width.saturating_mul(d.height).saturating_mul(4)
+    let codes = d.width.saturating_mul(d.height).saturating_mul(CODE_PIXEL_BYTES)
     track_freezes(mut cache, show, sources)
     while i < cache.paused.len() {
         if show.input_index(cache.paused[i].input) is .Some(k) && same_pause(cache.paused[i], show, show.inputs[k]) &&
@@ -225,7 +234,7 @@ pub fn Cache.reconcile_holds(mut cache: Cache, show: freemix.engine.ShowState, p
             if paused { cache.paused[i].at = show.inputs[k].held_at }
             cache.paused[i].frozen = show.inputs[k].frozen
             cache.paused[i].declined = !paused && !is_alias(show.inputs[k]) && cache.paused[i].image.is_err()
-            if cache.paused[i].image is .Ok(f) { left = left.saturating_sub(f.data.len()) }
+            if cache.paused[i].image is .Ok(kept) { left = left.saturating_sub(held_bytes(kept)) }
             i += 1
         } else {
             if cache.paused[i].frozen && !loans_stand(cache.paused[i], show, sources) {
@@ -239,7 +248,12 @@ pub fn Cache.reconcile_holds(mut cache: Cache, show: freemix.engine.ShowState, p
     let room = left
     let k = 0u64
     while k < cache.paused.len() {
-        let running = show.input_index(cache.paused[k].input) is .Some(at) && !show.inputs[at].lifecycle.paused
+        let running = false
+        let size = codes
+        if show.input_index(cache.paused[k].input) is .Some(at) {
+            running = !show.inputs[at].lifecycle.paused
+            if hold_source(cache, show, sources, at) is .Some(source) { size = hold_bytes(cache, show, d, sources, at, source, codes) }
+        }
         if cache.paused[k].over_budget && running && size <= room {
             room -= size
             let _ = cache.paused.try_remove(k)
@@ -250,16 +264,17 @@ pub fn Cache.reconcile_holds(mut cache: Cache, show: freemix.engine.ShowState, p
         if !row.lifecycle.paused && !row.frozen { continue }
         if (cache.paused.any { h => same_pause(h, show, row) }) { continue }
         let .Some(source) = hold_source(cache, show, sources, n) else { continue }
-        let over_budget = size > left
-        let image: Result<freemix.types.RawVideo, VideoError> = if over_budget {
+        let light = holds_light(cache, show, sources, source)
+        let over_budget = hold_bytes(cache, show, d, sources, n, source, codes) > left
+        let image: Result<HeldImage, VideoError> = if over_budget {
             .Err(.GraphLimit)
         } else {
-            provide { Raster.Cpu } { try hold_picture(mut cache, show, project, sources, row, source) }
+            try hold_image(mut cache, show, project, sources, row, source, light)
         }
         if is_alias(row) && image is .Err(.ProviderRequired(_)) { continue }
         let loans: Vec<HeldLoan> = []
-        if image.is_ok() {
-            left -= size
+        if image is .Ok(kept) {
+            left = left.saturating_sub(held_bytes(kept))
             loans = held_loans(cache, show, sources, row)
         }
         let declined = !row.lifecycle.paused && !is_alias(row) && image.is_err()

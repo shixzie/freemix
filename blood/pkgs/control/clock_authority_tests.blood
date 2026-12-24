@@ -19,7 +19,7 @@ priv fn clock_page(core: ControlCore) -> freemix.protocol.ClockDeskResponse fail
     resp
 }
 
-test "clock authority: only edits are undoable and the project reopens at the preset" {
+test "clock authority: only edits are undoable and a running timer goes on after a restart" {
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         let root = "clock.freemix"
         let config = pc_config(root).with_checkpoint_cadence(0, 0)
@@ -49,11 +49,12 @@ test "clock authority: only edits are undoable and the project reopens at the pr
         assert page.clocks[0].value_ms == .Some(5_000) && page.clocks[0].state == .Running
         assert page.clocks[0].definition == definition && page.clocks[0].fingerprint == fingerprint
         assert core.snapshot().edit_history.next_undo == .Some(edit)
+        // This machine never knew the time of day, so the timer goes on from where it was started.
         let back = recover_control_core(config, root)?
         let restored = clock_page(back)?
-        assert restored.clocks[0].state == .Idle && restored.clocks[0].value_ms == .Some(6_000)
+        assert restored.clocks[0].state == .Running && restored.clocks[0].value_ms == .Some(6_000)
         assert pc_accepted_revision(recovery_submit(mut back, operator, start)?) == 2
-        assert !back.show().clocks[0].running
+        assert back.show().clocks[0].running
         assert recovery_submit(mut core, editor, pc_cmd("u", "u", .Undo { expected_edit: edit }))? is .Accepted { .. }
         assert core.show().clocks.is_empty() && core.project_template.production_clock_setups.is_empty()
         assert recovery_submit(mut core, editor, pc_cmd("r", "r", .Redo { expected_edit: edit }))? is .Accepted { .. }

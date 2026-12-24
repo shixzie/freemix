@@ -1,0 +1,255 @@
+namespace freemix.catalog
+
+// Loaded languages. A message is found by its surface and English text, and
+// its ID is made from both, so a file proves by itself that an ID belongs to
+// the text beside it. Without files there are English and Spanish, whose
+// texts stand in the source, and the test language `ar-XB`.
+
+/// English words with every word turned around, laid out from right to left.
+pub const PSEUDO_TAG: str = "ar-XB"
+pub const CATALOG_SURFACES: [str; 5] = ["cli", "web", "guest", "draw", "studio"]
+
+priv fn catalog_hash(text: str, bytes: u64) -> str {
+    let sum = std.crypto.sha256(text)
+    std.enc.hex_str_in(sum[0..bytes], .Lower)
+}
+
+/// `surface.hash`, and with `es` the ID of one of several messages that are
+/// the same in English but not in Spanish.
+pub fn catalog_id(surface: str, en: str, es: str = "") -> str {
+    let id = "${surface}.${catalog_hash(en, 6)}"
+    if es.is_empty() { id } else { "${id}.${catalog_hash(es, 3)}" }
+}
+
+/// Whether the ID is one that the exporter gives this English text.
+pub fn catalog_id_fits(id: str, en: str) -> bool {
+    let parts = id.split(".")
+    if parts.len() < 2 || parts.len() > 3 { return false }
+    if !(CATALOG_SURFACES.any({ s => s == parts[0] })) { return false }
+    if parts.len() == 3 && parts[2].len() != 6 { return false }
+    "${parts[0]}.${parts[1]}" == catalog_id(parts[0], en)
+}
+
+/// A tag as this program writes it: `es-MX` for `es_MX.UTF-8`. "" when it is
+/// not a language tag, as "C" is not.
+pub fn catalog_tag(raw: str) -> str {
+    let end = raw.len()
+    for i in 0..raw.len() {
+        if raw.byte(i) == '.' || raw.byte(i) == '@' {
+            end = i
+            break
+        }
+    }
+    let out = ""
+    let parts = raw[0..end].trim().replace("_", "-").split("-")
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        if part.len() < 2 || part.len() > 8 { return "" }
+        for at in 0..part.len() {
+            let b = part.byte(at)
+            let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            if !letter && (i == 0 || b < '0' || b > '9') { return "" }
+        }
+        if i == 0 {
+            if part.len() > 3 { return "" }
+            out.push(std.text.ascii_lower_str(part))
+        } else {
+            out.push("-")
+            if part.len() == 2 { for at in 0..2 { out.push(std.text.from_scalar(std.text.ascii_upper(part.byte(at)).to_u32())) } } else { out.push(part) }
+        }
+    }
+    out
+}
+
+pub fn catalog_language(tag: str) -> str { tag.split("-")[0].clone() }
+
+/// Whether the language is written from right to left.
+pub fn catalog_rtl(tag: str) -> bool {
+    if tag == "en-XB" { return true }
+    match catalog_language(tag) { "ar" | "he" | "iw" | "fa" | "ur" | "yi" | "ps" | "sd" | "ug" | "dv" | "ckb" => true, _ => false }
+}
+
+// ---- Loading -------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct CatalogProblem { pub file: str, pub line: u64 = 0, pub id: str = "", pub detail: str }
+
+pub fn CatalogProblem.message(p: CatalogProblem) -> str {
+    let place = if p.line == 0 { p.file.clone() } else { "${p.file}:${p.line}" }
+    if p.id.is_empty() { "${place}: ${p.detail}" } else { "${place}: ${p.id}: ${p.detail}" }
+}
+
+priv struct CatalogRule {
+    surface: str
+    id: str
+    source: Vec<CatalogPart>
+    text: Vec<CatalogPart>
+}
+
+pub struct Catalog {
+    pub tag: str
+    pub rtl: bool = false
+    pub count: u64 = 0
+    /// ID to text, for messages without slots.
+    plain: std.Map<str, str> = std.Map.new()
+    rules: Vec<CatalogRule> = []
+}
+
+/// What is wrong with a translation, or None. An empty text is allowed: it
+/// means that the message is not translated yet.
+pub fn catalog_refusal(source: str, text: str) -> Option<str> {
+    if text.is_empty() { return .None }
+    if catalog_parts(source).is_none() { return .Some("the source has a stray brace") }
+    if catalog_parts(text).is_none() { return .Some("a brace is not closed or names no value") }
+    if !catalog_same_slots(source, text) {
+        return .Some("the values differ: expected ${catalog_slot_list(source)}, found ${catalog_slot_list(text)}")
+    }
+    for mark in ["\u{202A}", "\u{202B}", "\u{202C}", "\u{202D}", "\u{202E}", "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}", "\u{1}", "\u{2}", "\u{3}"] {
+        if text.contains(mark) { return .Some("a hidden direction or control character") }
+    }
+    if text.starts_with("\n") != source.starts_with("\n") || text.ends_with("\n") != source.ends_with("\n") {
+        return .Some("line breaks at the start and end must stay")
+    }
+    .None
+}
+
+priv fn catalog_slot_list(pattern: str) -> str {
+    let names = catalog_slots((catalog_parts(pattern) ?? []).view_of())
+    if names.is_empty() { return "none" }
+    let out = ""
+    for name in names { out.push("${if out.is_empty() { "" } else { " " }}{${name}}") }
+    out
+}
+
+/// Takes what is right in the file. A message that is not falls back to the
+/// built-in text, and is in the list of problems.
+pub fn catalog_from_po(name: str, tag: str, text: str) -> (Option<Catalog>, Vec<CatalogProblem>) {
+    let bad: Vec<CatalogProblem> = []
+    let file = read_po(text) catch { e => return (Option<Catalog>.None, [CatalogProblem { file: name.clone(), line: e.line, detail: e.detail.clone() }].to_vec()) }
+    let written = catalog_tag(file.field("Language"))
+    if written != tag { return (Option<Catalog>.None, [CatalogProblem { file: name.clone(), detail: "the header names the language `${written}`, the file name `${tag}`" }].to_vec()) }
+    let out = Catalog { tag: tag.clone(), rtl: catalog_rtl(tag) }
+    for e in file.entries {
+        let problem = CatalogProblem { file: name.clone(), line: e.line, id: e.id.clone(), detail: "" }
+        if !catalog_id_fits(e.id, e.en) {
+            problem.detail = "unknown ID for this English text"
+            bad.push(problem)
+            continue
+        }
+        if e.plural.is_some() {
+            problem.detail = "no message of this program has plural forms"
+            bad.push(problem)
+            continue
+        }
+        // A fuzzy text is a guess that a person has not confirmed.
+        if e.fuzzy || e.texts.is_empty() || e.texts[0].is_empty() { continue }
+        if catalog_refusal(e.en, e.texts[0]) is .Some(why) {
+            problem.detail = why
+            bad.push(problem)
+            continue
+        }
+        let source = catalog_parts(e.en) ?? []
+        let parts = catalog_parts(e.texts[0]) ?? []
+        out.count += 1
+        if catalog_slots(source.view_of()).is_empty() {
+            let _ = out.plain.insert(e.id.clone(), catalog_fill(parts.view_of(), [], false))
+        } else {
+            out.rules.push(CatalogRule { surface: e.id.split(".")[0].clone(), id: e.id.clone(), source, text: parts })
+        }
+    }
+    (Option<Catalog>.Some(out), bad)
+}
+
+/// The text of a message, or None when this language does not have it. Both
+/// built-in texts are given with their values already in place.
+pub fn Catalog.find(c: Catalog, surface: str, en: str, es: str) -> Option<str> {
+    let plain = catalog_escape(en)
+    if c.plain.get_cloned(catalog_id(surface, plain, catalog_escape(es))) is .Some(text) { return .Some(text) }
+    if c.plain.get_cloned(catalog_id(surface, plain)) is .Some(text) { return .Some(text) }
+    let best: u64 = 0
+    let found: Option<str> = .None
+    for rule in c.rules {
+        if rule.surface != surface || catalog_weight(rule.source.view_of()) < best { continue }
+        let .Some(values) = catalog_match(rule.source.view_of(), en) else { continue }
+        let text = catalog_fill(rule.text.view_of(), values.view_of(), c.rtl)
+        let weight = catalog_weight(rule.source.view_of())
+        // Two patterns that fit equally well, and say different things: no guess.
+        if weight == best && found is .Some(first) && first != text { return .None }
+        best = weight
+        found = .Some(text)
+    }
+    found
+}
+
+// ---- The test language ---------------------------------------------------
+
+/// Turns each word around for the eye only: the letters stay in order between
+/// the marks. A value in a slot is isolated, as in a real translation.
+pub fn catalog_pseudo(text: str) -> str {
+    let out = ""
+    let word = ""
+    for part in text.split(" ") {
+        if !out.is_empty() { out.push(" ") }
+        word = part.clone()
+        if word.is_empty() { continue }
+        out.push("\u{200F}\u{202E}${word}\u{202C}\u{200F}")
+    }
+    out
+}
+
+// ---- Service -------------------------------------------------------------
+
+/// Texts of every language this process has. A tag it does not have reads as
+/// English.
+pub shareable service Catalogs default Catalogs.BuiltIn {
+    /// The tag to use for a wanted one: itself, its language, or None.
+    fn resolve(wanted: str) -> Option<str>;
+    /// `en` and `es` are the built-in texts of one message.
+    fn text(tag: str, surface: str, en: str, es: str) -> str;
+    /// Tags with a loaded file, sorted.
+    fn loaded() -> Vec<str>;
+}
+
+priv fn catalog_built_in(tag: str, en: str, es: str) -> str {
+    if tag == PSEUDO_TAG { return catalog_pseudo(en) }
+    if catalog_language(tag) == "es" && !es.is_empty() { es.clone() } else { en.clone() }
+}
+
+priv fn catalog_choose(tags: [str], wanted: str) -> Option<str> {
+    let tag = catalog_tag(wanted)
+    if tag.is_empty() { return .None }
+    for have in tags { if have == tag { return .Some(tag) } }
+    let language = catalog_language(tag)
+    if tag == PSEUDO_TAG { return .Some(tag) }
+    // A region keeps its tag, because it can write numbers in its own way.
+    if language == "en" || language == "es" { return .Some(tag) }
+    for have in tags { if have == language { return .Some(tag) } }
+    .None
+}
+
+pub layer Catalogs.BuiltIn: Catalogs {
+    fn resolve(wanted: str) -> Option<str> { catalog_choose([], wanted) }
+    fn text(tag: str, surface: str, en: str, es: str) -> str { catalog_built_in(tag, en, es) }
+    fn loaded() -> Vec<str> { [] }
+}
+
+pub layer Catalogs.Loaded(move files: Vec<Catalog>): Catalogs {
+    fn resolve(wanted: str) -> Option<str> {
+        let tags: Vec<str> = []
+        for c in files { tags.push(c.tag.clone()) }
+        catalog_choose(tags.view_of(), wanted)
+    }
+    fn text(tag: str, surface: str, en: str, es: str) -> str {
+        if en.is_empty() { return "" }
+        for name in [tag.clone(), catalog_language(tag)] {
+            for c in files { if c.tag == name && c.find(surface, en, es) is .Some(text) { return text } }
+        }
+        catalog_built_in(tag, en, es)
+    }
+    fn loaded() -> Vec<str> {
+        let tags: Vec<str> = []
+        for c in files { tags.push(c.tag.clone()) }
+        tags.sort()
+        tags
+    }
+}

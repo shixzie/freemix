@@ -1,0 +1,139 @@
+namespace freemixd_main
+
+// `freemixd relay ...`: the operator's side of pairing capture nodes. It works
+// on the private folder that a sealed relay file names, whether or not a
+// daemon is running; a running one follows within a fifth of a second.
+
+priv const RELAY_COMMAND_HELP: str = "freemixd relay: capture nodes on a network
+
+  freemixd relay code --dir DIR
+        Print this studio's code, for `freemix-capture-node relay --studio-code`
+  freemixd relay list --dir DIR
+        Paired nodes, then unknown nodes that knocked at a running studio
+  freemixd relay approve --dir DIR --node-id ID --code CODE --sources KIND[,KIND] [--replace]
+        Pair a node, or change what it may send. Kinds: camera, screen, application_audio
+  freemixd relay revoke --dir DIR --node-id ID
+        End a pairing. A running studio closes the node's connection at once
+  freemixd relay new-key --dir DIR
+        Replace this studio's key. Every node then needs the new code
+
+DIR is the folder named by `sealed` in the --capture-relay file. It is made
+with mode 700 on first use. Before approving, compare the whole code with the
+one that `freemix-capture-node relay-code` shows on the node itself, by a way
+you trust. Codes are not secret. The keys in DIR are; do not copy them.
+"
+
+priv struct RelayCommand {
+    verb: str
+    dir: str
+    id: str = ""
+    code: Option<freemix.capture_node.RelayCode> = .None
+    sources: Vec<freemix.capture_node.CaptureSource> = []
+    replace: bool = false
+}
+
+/// The error says what is wrong and never repeats a value.
+priv fn relay_command_of(args: Vec<str>) -> RelayCommand fails { freemix.daemon_arguments.ArgError } {
+    let verb = args[0].clone()
+    let allowed: Vec<str> = match verb {
+        "code" | "list" | "new-key" => ["--dir"],
+        "revoke" => ["--dir", "--node-id"],
+        "approve" => ["--dir", "--node-id", "--code", "--sources"],
+        _ => fail freemix.daemon_arguments.ArgError { message: "unknown relay command; see `freemixd relay help`" },
+    }
+    let names: Vec<str> = []
+    let values: Vec<str> = []
+    let replace = false
+    let at: u64 = 1
+    while at < args.len() {
+        if args[at] == "--replace" && verb == "approve" && !replace {
+            replace = true
+            at += 1
+            continue
+        }
+        let name = args[at].clone()
+        if !allowed.contains(name) || names.contains(name) || at + 1 >= args.len() {
+            fail freemix.daemon_arguments.ArgError { message: "relay ${verb}: unknown, repeated or incomplete option" }
+        }
+        names.push(name)
+        values.push(args[at + 1].clone())
+        at += 2
+    }
+    if names.len() != allowed.len() {
+        fail freemix.daemon_arguments.ArgError { message: "relay ${verb} needs ${std.text.join(allowed, ", ")}" }
+    }
+    let out = RelayCommand { verb, dir: "", replace }
+    for i in 0..names.len() {
+        match names[i] {
+            "--dir" => out.dir = values[i].clone(),
+            "--node-id" => out.id = values[i].clone(),
+            "--code" => out.code = freemix.capture_node.RelayCode.parse(values[i]),
+            _ => {
+                for word in values[i].split(",") {
+                    let .Some(kind) = freemix.capture_node.relay_source_of(word) else {
+                        fail freemix.daemon_arguments.ArgError { message: "--sources takes camera, screen and application_audio" }
+                    }
+                    if !out.sources.contains(kind) { out.sources.push(kind) }
+                }
+            }
+        }
+    }
+    if !feed_absolute(out.dir) { fail freemix.daemon_arguments.ArgError { message: "--dir needs an absolute path" } }
+    if allowed.contains("--node-id") && !feed_name(out.id) {
+        fail freemix.daemon_arguments.ArgError { message: "--node-id takes 1 to 64 letters, digits, - and _" }
+    }
+    if allowed.contains("--code") && out.code.is_none() { fail freemix.daemon_arguments.ArgError { message: "--code takes the node's 64 digits" } }
+    out
+}
+
+priv fn relay_command_run(c: RelayCommand) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { freemix.capture_node.RelayStoreError } {
+    // Also checks the folder.
+    let own = freemix.capture_node.relay_identity(c.dir, c.verb == "new-key")?
+    let code = own.code().text()
+    own.wipe()
+    match c.verb {
+        "approve" => {
+            let .Some(node) = c.code else { fail freemix.capture_node.RelayStoreError.Invalid }
+            let at_ms = std.num.max<i64>(0, std.sys.Clock.wall().ns / 1_000_000).to_u64()
+            freemix.capture_node.relay_approve(c.dir, freemix.capture_node.RelayPaired {
+                id: c.id.clone(), code: node, sources: c.sources.clone(), paired_at_ms: at_ms,
+            }, c.replace)?
+            "paired ${c.id}\n"
+        }
+        "revoke" => {
+            freemix.capture_node.relay_revoke(c.dir, c.id)?
+            "revoked ${c.id}\n"
+        }
+        "list" => {
+            let text: str = ""
+            for n in freemix.capture_node.relay_roster(c.dir)?.nodes {
+                let words: Vec<str> = []
+                for s in n.sources { words.push(freemix.capture_node.relay_source_word(s)) }
+                text = "${text}paired ${n.id} ${n.code.text()} ${std.text.join(words, ",")}\n"
+            }
+            for k in freemix.capture_node.relay_waiting(c.dir)? { text = "${text}waiting ${k.code.text()}\n" }
+            text
+        }
+        _ => "${code}\n",
+    }
+}
+
+/// None: not a relay command.
+priv fn relay_command(args: Vec<str>) -> Option<u8> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    if args.is_empty() || args[0] != "relay" { return .None }
+    if args.len() == 1 || args[1] == "help" || args[1] == "--help" { return .Some(write_stdout(RELAY_COMMAND_HELP)) }
+    let command = relay_command_of(args[1..args.len()].to_vec()) catch {
+        why => {
+            std.sys.Stdio.eprintln("freemixd: ${why.message}")
+            return .Some(2)
+        }
+    }
+    let text = relay_command_run(command) catch {
+        why => {
+            std.sys.Stdio.eprintln("freemixd: ${why.message()}")
+            return .Some(1)
+        }
+    }
+    .Some(write_stdout(text))
+}

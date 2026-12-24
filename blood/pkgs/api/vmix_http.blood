@@ -28,7 +28,7 @@ pub fn VmixHttpResponse.to_http(this: VmixHttpResponse) -> http.Response {
 @derive(Eq, Show)
 pub enum VmixHttpDecision {
     XmlState
-    Execute(VmixTranslation)
+    Execute(VmixCall)
     Reply { response: VmixHttpResponse }
 }
 
@@ -59,8 +59,8 @@ pub fn vmix_http_ok() -> VmixHttpResponse {
 
 pub fn vmix_http_error(message: str) -> VmixHttpResponse {
     vmix_http_response(
-        200u16,
-        "OK",
+        500u16,
+        "Internal Server Error",
         "text/plain; charset=utf-8",
         "Error: ${vmix_http_single_line(message)}",
     )
@@ -78,7 +78,7 @@ pub fn vmix_http_reply_error(status: u16, reason: str, message: str) -> VmixHttp
 
 /// Routes a raw HTTP request head plus target path through the pure vMix
 /// query parser. A request without a `Function` parameter renders XML state.
-pub fn route_vmix_http_head(raw_head: str, state: VmixCompatState) -> VmixHttpDecision {
+pub fn route_vmix_http_head(raw_head: str) -> VmixHttpDecision {
     if raw_head.len() > MAX_HTTP_REQUEST_BYTES {
         return vmix_http_reply_error(413u16, "Payload Too Large", "Error: request too large")
     }
@@ -104,11 +104,11 @@ pub fn route_vmix_http_head(raw_head: str, state: VmixCompatState) -> VmixHttpDe
     if version.len() == 0 || vmix_http_find(version, ' ') is .Some(_) || !std.text.starts_with(version, "HTTP/") {
         return vmix_http_reply_error(400u16, "Bad Request", "Error: malformed request")
     }
-    route_vmix_http(method, target, state)
+    route_vmix_http(method, target)
 }
 
 /// Routes one parsed method and request target (`/path?query`).
-pub fn route_vmix_http(method: str, target: str, state: VmixCompatState) -> VmixHttpDecision {
+pub fn route_vmix_http(method: str, target: str) -> VmixHttpDecision {
     if method != "GET" {
         return vmix_http_reply_error(405u16, "Method Not Allowed", "Error: only GET is supported")
     }
@@ -120,19 +120,22 @@ pub fn route_vmix_http(method: str, target: str, state: VmixCompatState) -> Vmix
         .None => "".clone(),
     }
     let parsed = try {
-        parse_http_query(query, state)?
+        parse_http_query(query)?
     } catch {
         error => {
             if error is .MissingFunction {
                 return VmixHttpDecision.XmlState
             }
-            return vmix_http_reply_error(200u16, "OK", "Error: ${vmix_http_single_line(VmixParseError.text(error))}")
+            return .Reply { response: vmix_http_error(VmixParseError.text(error)) }
         }
     }
-    VmixHttpDecision.Execute(parsed)
+    match parsed {
+        .Call(call) => .Execute(call),
+        .Unsupported(report) => .Reply { response: vmix_http_error(report.reason) },
+    }
 }
 
-/// Renders a decision after the caller executed any dispatched translation.
+/// Renders a decision after the caller executed any dispatched call.
 pub fn render_vmix_http_decision(
     decision: VmixHttpDecision,
     state: VmixCompatState,

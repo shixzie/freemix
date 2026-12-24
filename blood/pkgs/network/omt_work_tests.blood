@@ -1,0 +1,242 @@
+namespace freemix.network
+
+// The hub with its conversions set aside. The tests are the worker here, so
+// they choose when an answer comes back. Links are the in-memory cables.
+
+priv fn work_scene(w: u64, h: u64, pts_ns: i64) -> freemix.types.RawVideo {
+    freemix.types.RawVideo {
+        data: vmx_scene(w, h)
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: w, height: h }, rate: freemix.types.FrameRate { num: 60, den: 1 },
+            pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED,
+        }
+        pts_ns, duration_ns: 0,
+    }
+}
+
+priv fn work_plain(shade: u8) -> freemix.types.RawVideo {
+    let p = work_scene(16, 16, 0)
+    p.data = Vec.filled(1_024, shade)
+    p
+}
+
+priv fn work_all(mut h: OmtHub) -> u64 needs { std.tasks.Tasks } {
+    let count: u64 = 0
+    while h.next_job() is .Some(job) {
+        h.finish_job(OmtJob.run(move job))
+        count += 1
+    }
+    count
+}
+
+/// One output for each port from `port`, each with its receiver, all connected.
+priv fn work_pair(port: u16, count: u64, config: OmtIntakeConfig) -> (OmtHub, OmtHub, u64) needs { OmtLink } fails { OmtPeerFault } {
+    let ours = OmtHub.new()
+    let theirs = OmtHub.new()
+    for i in 0..count {
+        let _ = ours.send(i, "studio (${i})", sim_outlet(port + i.to_u16()), true)?
+        theirs.receive(i, OmtApproval { ip: sim_ip(2), port: .Some(port + i.to_u16()) }, config)?
+    }
+    let now: u64 = 0
+    publish_step(mut ours, mut theirs, mut now, 6)
+    (ours, theirs, now)
+}
+
+test "omt work: VMX outputs reach a receiver in 8 and 10 bits, with alpha, and as previews" {
+    provide { SimulatedLink } {
+        for preview in [false, true] {
+            let (ours, theirs, now) = work_pair(6_700, 2, OmtIntakeConfig { preview })?
+            ours.compress(0)
+            ours.compress(1)
+            ours.deepen(1)
+            // A preview leaves its sound to a second connection.
+            assert ours.output_status(0) is .Some(st) && st.peers == (if preview { 2u64 } else { 1u64 })
+            let picture = work_scene(64, 48, 5_000)
+            for i in 0..2 {
+                ours.show(i, picture)?
+                ours.play(i, [0.5, -0.5], 2, 5_000)?
+            }
+            publish_step(mut ours, mut theirs, mut now, 4)
+            for i in 0..2 {
+                // What is on the wire, before it becomes a picture.
+                assert theirs.inputs[i].intake.video.len() == 1
+                let flags = theirs.inputs[i].intake.video[0].flags
+                assert theirs.inputs[i].intake.video[0].codec == .Vmx1 && flags.contains(OmtVideoFlags.alpha())
+                assert flags.contains(OmtVideoFlags.high_bit_depth()) == (i == 1) && flags.contains(OmtVideoFlags.preview()) == preview
+                let .Some(back) = theirs.picture(i) else { assert false; return }
+                assert back.pts_ns == 5_000 && theirs.sound(i) is .Some(s) && s.samples == [0.5f32, -0.5]
+                assert theirs.input_status(i) is .Some(st) && st.link.audio_frames == 1 && st.link.video_frames == 1
+                if preview {
+                    assert back.format.dims == freemix.types.VideoDimensions { width: 8, height: 6 }
+                    continue
+                }
+                let (colour, key) = vmx_errors(picture.data, back.data)
+                assert colour < 82.0 && key < 13.0
+            }
+            ours.close()
+            theirs.close()
+        }
+    }
+}
+
+test "omt work: a deep picture keeps its bits when the show takes them" {
+    provide { SimulatedLink, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (ours, theirs, now) = work_pair(6_760, 2, OmtIntakeConfig {})?
+        for i in 0..2 { ours.deepen(i) }
+        ours.compress(1)
+        // Coarser qualities flatten a ramp this faint.
+        ours.outputs[1].quality = OMT_VMX_BEST
+        theirs.set_aside()
+        theirs.keep_bits()
+        // A ramp finer than 8 bits.
+        let picture = work_scene(64, 16, 5_000)
+        picture.format.pixel = .Rgba32F
+        picture.data = []
+        for i in 0..1_024 {
+            let grey = 0.25f32 + (i % 64).to_f32() / 2_048.0
+            for v in [grey, grey, grey, 1.0f32] { for k in 0..4 { picture.data.push(((v.to_bits() >> (k * 8).to_u32()) & 255).to_u8()) } }
+        }
+        for i in 0..2 { ours.show(i, picture)? }
+        publish_step(mut ours, mut theirs, mut now, 4)
+        assert work_all(mut theirs) == 2
+        for i in 0..2 {
+            let .Some(back) = theirs.picture(i) else { assert false; return }
+            assert back.format.pixel == .Ayuv64 && back.data.len() == 8_192 && back.format.color.range == .Limited
+            // Sixteen lines are standard definition.
+            assert back.format.color.matrix == .Smpte170M && back.pts_ns == 5_000
+            let d = back.data.view_of()
+            let levels: u64 = 1
+            for x in 0..64 {
+                let want = 4_096.0 + 56_064.0 * (0.25 + x.to_f64() / 2_048.0)
+                // Exact but for rounding in P216, within four steps of ten bits in VMX.
+                let slack = if i == 0 { 0.51 } else { 256.0 }
+                assert std.f64.abs(omt_word_at(d, x * 4 + 1).to_f64() - want) <= slack
+                assert omt_word_at(d, x * 4) == 65_535
+                assert std.f64.abs(omt_word_at(d, x * 4 + 2).to_f64() - 32_768.0) <= slack
+                if x > 0 && omt_word_at(d, x * 4 + 1) != omt_word_at(d, x * 4 - 3) { levels += 1 }
+            }
+            // Eight bits have 8 levels here.
+            assert levels > 20
+        }
+        ours.close()
+        theirs.close()
+    }
+}
+
+test "omt work: each VMX sender steers its own quality, toward what receivers ask" {
+    provide { SimulatedLink } {
+        let (ours, theirs, now) = work_pair(6_710, 2, OmtIntakeConfig { quality: .Low })?
+        ours.compress(0)
+        ours.compress(1)
+        assert omt_making(ours.outputs[0], 1_080) is .Vmx { profile, quality, .. } && profile == omt_vmx_profile(1_080, .Low) && quality == 80
+        // Small pictures are far under every rate, so the quality climbs to the top.
+        for _ in 0..40 { ours.show(0, work_scene(32, 32, 0))? }
+        assert ours.outputs[0].quality == OMT_VMX_BEST && ours.outputs[1].quality == 80
+        // Too small for VMX, and refused without losing the output.
+        assert (try ours.show(0, publish_picture(1, 0))) is .Err(.Frame)
+        ours.show(0, work_scene(32, 32, 0))?
+        publish_step(mut ours, mut theirs, mut now, 4)
+        assert theirs.picture(0).is_some()
+        ours.close()
+        theirs.close()
+    }
+}
+
+test "omt work: a row has one job out and a slow worker costs only the oldest pictures" {
+    provide { SimulatedLink, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (ours, theirs, now) = work_pair(6_720, 1, OmtIntakeConfig {})?
+        assert ours.next_job() is .None
+        ours.set_aside()
+        ours.show(0, work_plain(1))?
+        let .Some(first) = ours.next_job() else { assert false; return }
+        for shade in [2u8, 3, 4] {
+            ours.show(0, work_plain(shade))?
+            assert ours.next_job() is .None && ours.waiting.len() == 1
+        }
+        assert ours.output_status(0) is .Some(st) && st.dropped == 2 && st.held_bytes == 0
+        ours.finish_job(OmtJob.run(move first))
+        publish_step(mut ours, mut theirs, mut now, 4)
+        assert theirs.picture(0) is .Some(p) && p.data[0] == 1
+        assert work_all(mut ours) == 1
+        publish_step(mut ours, mut theirs, mut now, 4)
+        assert theirs.picture(0) is .Some(p) && p.data[0] == 4 && ours.waiting.is_empty()
+        // A picture nobody can send is told at the next one.
+        ours.show(0, publish_picture(9, 0))?
+        ours.compress(0)
+        assert work_all(mut ours) == 1
+        assert (try ours.show(0, work_plain(5))) is .Err(.Frame)
+        assert work_all(mut ours) == 1
+        ours.show(0, work_plain(6))?
+        ours.close()
+        theirs.close()
+    }
+}
+
+test "omt work: outputs shown the same picture share one job unless they want different frames" {
+    provide { SimulatedLink, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (ours, theirs, now) = work_pair(6_730, 3, OmtIntakeConfig {})?
+        ours.set_aside()
+        ours.compress(2)
+        for i in 0..3 { ours.show(i, work_plain(77))? }
+        assert ours.waiting.len() == 1 && work_all(mut ours) == 2
+        // One other byte is another picture.
+        publish_step(mut ours, mut theirs, mut now, 4)
+        for i in 0..3 { assert theirs.picture(i) is .Some(p) && p.data[0] >= 76 && p.data[0] <= 78 }
+        let other = work_plain(77)
+        other.data[1_023] = 1
+        ours.show(0, work_plain(77))?
+        ours.show(1, other)?
+        assert ours.waiting.len() == 2 && work_all(mut ours) == 2
+        ours.close()
+        theirs.close()
+    }
+}
+
+test "omt work: answers from before a renewal, a retirement or a new connection are dropped" {
+    provide { SimulatedLink, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (ours, theirs, now) = work_pair(6_740, 2, OmtIntakeConfig {})?
+        ours.set_aside()
+        theirs.set_aside()
+        ours.show(0, work_plain(1))?
+        let .Some(old) = ours.next_job() else { assert false; return }
+        ours.show(0, work_plain(2))?
+        ours.renew(0, false)
+        assert ours.waiting.is_empty()
+        ours.finish_job(OmtJob.run(move old))
+        assert ours.output_status(0) is .Some(st) && st.held_bytes == 0 && st.peers == 1
+        // The row is free again.
+        ours.show(0, work_plain(3))?
+        ours.show(1, work_plain(4))?
+        let .Some(both) = ours.next_job() else { assert false; return }
+        let .Some(last) = ours.next_job() else { assert false; return }
+        ours.retire(1)
+        ours.finish_job(OmtJob.run(move both))
+        ours.finish_job(OmtJob.run(move last))
+        publish_step(mut ours, mut theirs, mut now, 4)
+
+        // The same on the way in.
+        assert theirs.picture(0) is .None
+        let .Some(read) = theirs.next_job() else { assert false; return }
+        assert theirs.next_job() is .None
+        ours.renew(0, true)
+        for _ in 0..80 {
+            publish_step(mut ours, mut theirs, mut now, 1)
+            now += 100
+        }
+        assert theirs.input_status(0) is .Some(st) && st.link.generation == 2 && st.link.phase == .Connected
+        theirs.finish_job(OmtJob.run(move read))
+        assert theirs.picture(0) is .None
+        for shade in 5..12 {
+            ours.show(0, work_plain(shade.to_u8()))?
+            assert work_all(mut ours) == 1
+            publish_step(mut ours, mut theirs, mut now, 4)
+            assert work_all(mut theirs) == 1
+        }
+        // Seven came and the show took none: the newest three are left.
+        assert theirs.input_status(0) is .Some(st) && st.link.dropped == 4
+        for shade in 9..12 { assert theirs.picture(0) is .Some(p) && p.data[0] == shade.to_u8() }
+        assert theirs.picture(0) is .None
+        ours.close()
+        theirs.close()
+    }
+}

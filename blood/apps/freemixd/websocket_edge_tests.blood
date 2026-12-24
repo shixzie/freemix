@@ -11,7 +11,7 @@ priv fn wt_ask(host: str, origin: str, token: str) -> http.TestReq {
 test "websocket gateway: refusals are ordinary replies and other routes are untouched" {
     provide { MemPipes, PipeNet, std.sys.Clock.Test, std.sys.MemFs, freemix.control.ControlMemoryRig } {
         provide { freemix.api.TokenAuthenticator.Memory(wt_tokens()), freemix.session_io.BearerRoles,
-            freemix.server.SessionServer.Memory, freemix.session_io.SessionIo.Live(freemix.session_io.Config {}) } {
+            freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, freemix.session_io.SessionIo.Live(freemix.session_io.Config {}) } {
             provide { WtApp, http.Exchange.FromApp, ControlUpgrade(["example.test"], 8443, true) } {
                 let _ = freemix.server.SessionServer.mark_ready()?
                 let server = http.TestServer.new()?
@@ -117,7 +117,7 @@ test "websocket gateway: TLS never answers plaintext, bounds every wait and clos
             provide { WebBrowsers(callers), RealCloser } { provide { KeepOpen } { provide { TlsSockets(table) } {
                 provide { SecureNet, SecurePoll } {
                     provide { freemix.api.TokenAuthenticator.Memory(wt_tokens()), freemix.session_io.BearerRoles,
-                        freemix.server.SessionServer.Memory, freemix.session_io.SessionIo.Live(freemix.session_io.Config {}) } {
+                        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, freemix.session_io.SessionIo.Live(freemix.session_io.Config {}) } {
                         provide { WtApp, http.Exchange.FromApp, ControlUpgrade(["example.test"], 8443, true),
                             EdgeStory, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
                             let _ = freemix.server.SessionServer.mark_ready()?

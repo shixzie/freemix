@@ -30,7 +30,7 @@ priv fn gc_key(link: freemix.guest.LobbyLink, seat: str) -> str
 
 test "guest consent: an upload from before the permission ended is refused by its number" {
     provide { std.sys.Clock.Test, GuestDice, GuestInnerApp } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
-        provide { GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
+        provide { freemix.guest_media.GuestRtc.Off, GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
             let (link, seat) = gm_join(lobby, "Ana")?

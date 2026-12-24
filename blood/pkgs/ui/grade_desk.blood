@@ -13,11 +13,13 @@ pub fn grade_desk_picture(values: freemix.protocol.GradeDeskValues) -> freemix.c
     grade.contrast = freemix.color.Contrast.new((values.contrast.to_i64() - 1_000).to_i16(), 5_000)
     grade.saturation_permille = values.saturation.to_u16()
     grade.exposure_millistops = values.exposure.to_i16()
+    if values.depth is .Some(depth) { grade.depth = depth.tidy() }
     grade
 }
 
 /// What to save for `grade`, or `None` if it uses what a show cannot hold:
-/// wheels, curves, a LUT, another pivot or a bypass. The panel's temperature
+/// the wheels, curves or LUT of the older panel, another pivot or a bypass.
+/// Its own are the `depth`. The panel's temperature
 /// is coarser than Kelvin, so an untouched one stays as it is in `near`.
 pub fn grade_desk_saved(grade: freemix.color.Grade, near: freemix.protocol.GradeDeskValues) -> Option<freemix.protocol.GradeDeskValues> {
     if (try grade.validate()).is_err() { return .None }
@@ -27,6 +29,7 @@ pub fn grade_desk_saved(grade: freemix.color.Grade, near: freemix.protocol.Grade
     let out = freemix.protocol.GradeDeskValues {
         exposure: grade.exposure_millistops.to_i32(), contrast: (grade.contrast.amount.to_i64() + 1_000).to_u32(),
         saturation: grade.saturation_permille.to_u32(), temperature: kelvin.to_u32(), tint: grade.white_balance.tint.to_i32(),
+        depth: grade.depth,
     }
     if grade_desk_picture(out) == grade { .Some(out) } else { .None }
 }
@@ -35,7 +38,7 @@ priv fn grade_desk_drawable(v: freemix.protocol.GradeDeskValues) -> freemix.prot
     let reach = freemix.protocol.MAX_GRADE_DESK_EXPOSURE
     freemix.protocol.GradeDeskValues {
         exposure: ui_clamp_i32(v.exposure, -reach, reach), contrast: std.num.min(v.contrast, freemix.protocol.MAX_GRADE_DESK_CONTRAST),
-        saturation: std.num.min(v.saturation, freemix.protocol.MAX_GRADE_DESK_SATURATION), temperature: v.temperature, tint: v.tint,
+        saturation: std.num.min(v.saturation, freemix.protocol.MAX_GRADE_DESK_SATURATION), temperature: v.temperature, tint: v.tint, depth: v.depth,
     }
 }
 

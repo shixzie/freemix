@@ -1,0 +1,278 @@
+namespace freemix.ui
+
+// What an operator sees of the approved browser pages and may do to them,
+// without a window or a socket. The host shows `browser_desk_off` beside each
+// control that is off and sends what `browser_desk_press` returns.
+//
+// The state holds what is being typed, so it is intentionally not Show.
+
+priv const BROWSER_DESK_SCROLL: i64 = 400
+/// Saving ends the live page, so it is pressed twice within this time.
+priv const BROWSER_DESK_AGAIN_MS: u64 = 4_000
+/// After this long an answer is no longer expected.
+pub const BROWSER_DESK_WAIT_MS: u64 = 10_000
+
+@derive(Copy, Eq, Show)
+pub enum BrowserDeskAct { Open, Save, Reload, Back, Forward, Home, Click, Up, Down, Top, Bottom, Type, Enter, Tab, Escape, ZoomOut, ZoomIn, Mute }
+
+/// What the page's session knows. `current` is false until this connection
+/// has read the pages.
+@derive(Eq)
+pub struct BrowserDeskData {
+    pub online: bool = false
+    /// Counts broken connections.
+    pub epoch: u64 = 0
+    pub role: Option<freemix.protocol.Role> = .None
+    pub problem: GuideText = GuideText { en: "", es: "" }
+    pub current: bool = false
+    pub status: Option<freemix.protocol.BrowserPagesMessage> = .None
+}
+
+@derive(Eq)
+pub enum BrowserDeskWork {
+    Order(freemix.protocol.BrowserControl)
+    /// A project edit, bound to the revision that was on screen.
+    Save { input: u64, url: str, revision: u64 }
+}
+
+@derive(Eq)
+pub struct BrowserDeskOperation { pub token: u64, pub work: BrowserDeskWork }
+
+@derive(Eq, Show)
+pub enum BrowserDeskOutcome { Done, Refused { issue: str }, Stale, Unsent, Unknown }
+
+priv struct BrowserDeskFlight { token: u64, save: bool, at_ms: u64 }
+
+pub struct BrowserDeskState {
+    pub input: u64 = 0
+    pub address: str = ""
+    /// Dropped as soon as it is sent.
+    pub text: str = ""
+    pub x: str = ""
+    pub y: str = ""
+    pub note: GuideText = GuideText { en: "", es: "" }
+    epoch: u64 = 0
+    tokens: u64 = 0
+    flight: Option<BrowserDeskFlight> = .None
+    /// The input and address that a second press of Save would save.
+    again: Option<(u64, str)> = .None
+    again_until: u64 = 0
+}
+
+priv fn browser_desk_none() -> GuideText { guide_text("", "") }
+
+pub fn browser_desk_row(s: BrowserDeskState, data: BrowserDeskData) -> Option<freemix.protocol.BrowserPageRow> {
+    let .Some(status) = data.status else { return .None }
+    for row in status.pages { if row.input.value == s.input { return .Some(row) } }
+    .None
+}
+
+pub fn browser_desk_choose(mut s: BrowserDeskState, input: u64) {
+    if s.input == input { return }
+    s.input = input
+    // Text meant for one page must not be typed into another.
+    s.text = ""
+    s.again = .None
+    s.note = browser_desk_none()
+}
+
+/// Follows the session. Call once per pass, before any press.
+pub fn browser_desk_sync(mut s: BrowserDeskState, data: BrowserDeskData, now_ms: u64) {
+    if s.epoch != data.epoch || !data.online {
+        s.epoch = data.epoch
+        if s.flight.is_some() { browser_desk_unsure(mut s) }
+    }
+    if s.flight is .Some(flight) && now_ms.saturating_sub(flight.at_ms) >= BROWSER_DESK_WAIT_MS { browser_desk_unsure(mut s) }
+    if now_ms >= s.again_until { s.again = .None }
+    if data.status is .Some(status) && browser_desk_row(s, data).is_none() {
+        browser_desk_choose(mut s, if status.pages.is_empty() { 0 } else { status.pages[0].input.value })
+    }
+}
+
+priv fn browser_desk_unsure(mut s: BrowserDeskState) {
+    s.flight = .None
+    s.note = guide_text("The answer was lost, so it may have been done. Look at the page before pressing again.",
+        "Se perdió la respuesta, así que quizá se hizo. Mira la página antes de volver a pulsar.")
+}
+
+/// Whether an address is on its way to the project without an answer.
+pub fn browser_desk_saving(s: BrowserDeskState) -> bool { if s.flight is .Some(flight) { flight.save } else { false } }
+
+priv fn browser_desk_number(text: str) -> Option<u32> {
+    let n = std.num.parse_u64(text.trim()) catch { _ => return .None }
+    if n < freemix.protocol.MAX_BROWSER_SIDE.to_u64() { .Some(n.to_u32()) } else { .None }
+}
+
+priv fn browser_desk_key(key: str) -> freemix.protocol.BrowserOrder { .Key { key: key.clone(), shift: false, control: false, alt: false } }
+
+priv fn browser_desk_order(s: BrowserDeskState, row: freemix.protocol.BrowserPageRow, act: BrowserDeskAct)
+    -> Result<freemix.protocol.BrowserOrder, GuideText> {
+    let address = guide_text("Type an address with http:// or https://, without a password, ? or #.", "Escribe una dirección con http:// o https://, sin contraseña, ? ni #.")
+    let interactive = act is .Click | .Up | .Down | .Top | .Bottom | .Type | .Enter | .Tab | .Escape
+    if interactive && !row.interactive { return .Err(guide_text("This page was approved without input.", "Esta página se aprobó sin interacción.")) }
+    .Ok(match act {
+        .Open => {
+            if !freemix.protocol.browser_address_valid(s.address) { return .Err(address) }
+            .Navigate { url: s.address.clone() }
+        }
+        .Reload => .Reload,
+        .Back => if row.back { .Back } else { return .Err(guide_text("There is no address before this one.", "No hay ninguna dirección anterior.")) },
+        .Forward => if row.forward { .Forward } else { return .Err(guide_text("There is no address after this one.", "No hay ninguna dirección posterior.")) },
+        .Home => .Action { action: .Home },
+        .Click => {
+            let place = guide_text("Type a place inside the page: X below ${row.width}, Y below ${row.height}.", "Escribe un punto de la página: X menor que ${row.width}, Y menor que ${row.height}.")
+            let .Some(x) = browser_desk_number(s.x) else { return .Err(place) }
+            let .Some(y) = browser_desk_number(s.y) else { return .Err(place) }
+            if x >= row.width || y >= row.height { return .Err(place) }
+            .Click { x, y, button: .Left }
+        }
+        .Up => .Scroll { dx: 0, dy: -BROWSER_DESK_SCROLL },
+        .Down => .Scroll { dx: 0, dy: BROWSER_DESK_SCROLL },
+        .Top => .Action { action: .Top },
+        .Bottom => .Action { action: .Bottom },
+        .Type => {
+            let order = freemix.protocol.BrowserOrder.Text { text: s.text.clone() }
+            if (try order.validate()).is_err() {
+                return .Err(guide_text("Type 1 to ${freemix.protocol.MAX_BROWSER_TYPED_BYTES} bytes of plain text first.", "Escribe antes de 1 a ${freemix.protocol.MAX_BROWSER_TYPED_BYTES} bytes de texto simple."))
+            }
+            order
+        }
+        .Enter => browser_desk_key("Enter"),
+        .Tab => .Action { action: .NextField },
+        .Escape => .Action { action: .Dismiss },
+        .ZoomOut | .ZoomIn => {
+            // The daemon's steps are free. These are the usual ones.
+            let next: u16 = 0
+            for step in [25u16, 50, 75, 90, 100, 110, 125, 150, 200, 300, 400, 500] {
+                if act == .ZoomIn && step > row.zoom && next == 0 { next = step }
+                if act == .ZoomOut && step < row.zoom { next = step }
+            }
+            if next == 0 { return .Err(guide_text("The zoom goes no further.", "El zoom no llega a más.")) }
+            .Zoom { percent: next }
+        }
+        .Mute => {
+            if !row.audio { return .Err(guide_text("This page was approved without sound.", "Esta página se aprobó sin sonido.")) }
+            .Mute { muted: !row.muted }
+        }
+        .Save => return .Err(address),
+    })
+}
+
+/// Why no control works now, or "".
+pub fn browser_desk_blocked(s: BrowserDeskState, data: BrowserDeskData) -> GuideText {
+    if !data.online { return if data.problem.en.is_empty() { guide_text("Waiting for the server.", "Esperando al servidor.") } else { data.problem.clone() } }
+    if !data.problem.en.is_empty() { return data.problem.clone() }
+    if s.flight.is_some() { return guide_text("Waiting for the last action.", "Esperando la última acción.") }
+    let .Some(status) = data.status else { return guide_text("Reading the pages.", "Leyendo las páginas.") }
+    if !data.current { return guide_text("Reading the pages.", "Leyendo las páginas.") }
+    if status.pages.is_empty() { return guide_text("No input was approved as a browser page when the server started.", "Ninguna entrada se aprobó como página al arrancar el servidor.") }
+    browser_desk_none()
+}
+
+priv fn browser_desk_plan(s: BrowserDeskState, data: BrowserDeskData, act: BrowserDeskAct) -> Result<BrowserDeskWork, GuideText> {
+    let why = browser_desk_blocked(s, data)
+    if !why.en.is_empty() { return .Err(why) }
+    let .Some(status) = data.status else { return .Err(why) }
+    let .Some(row) = browser_desk_row(s, data) else { return .Err(guide_text("Choose a page first.", "Elige antes una página.")) }
+    let role = data.role ?? .Viewer
+    if act == .Save {
+        if !role.allows_edit() { return .Err(guide_text("Saving an address needs the graphics or admin role.", "Guardar una dirección requiere el rol de gráficos o administrador.")) }
+        if !freemix.protocol.browser_address_valid(s.address) {
+            return .Err(guide_text("Type an address with http:// or https://, without a password, ? or #.", "Escribe una dirección con http:// o https://, sin contraseña, ? ni #."))
+        }
+        return .Ok(.Save { input: s.input, url: s.address.clone(), revision: status.revision })
+    }
+    if !(role is .Operator | .Admin) { return .Err(guide_text("Only an operator or administrator can control a page.", "Solo un operador o administrador puede controlar una página.")) }
+    if row.state == .Ended { return .Err(guide_text("The page ended with its approval. Start the server again to approve the new address.", "La página terminó con su aprobación. Reinicia el servidor para aprobar la nueva dirección.")) }
+    let order = match browser_desk_order(s, row, act) { .Ok(value) => value, .Err(bad) => return .Err(bad) }
+    // A click or a key belongs to the page that was on screen.
+    let page: Option<u64> = if order is .Click { .. } | .Key { .. } | .Text { .. } | .Action { .. } { .Some(row.page) } else { .None }
+    .Ok(.Order(freemix.protocol.BrowserControl { run: status.run, input: row.input, generation: row.generation, page, order }))
+}
+
+/// Why a control is off, or "".
+pub fn browser_desk_off(s: BrowserDeskState, data: BrowserDeskData, act: BrowserDeskAct) -> GuideText {
+    match browser_desk_plan(s, data, act) { .Ok(_) => browser_desk_none(), .Err(why) => why }
+}
+
+/// Send the result at once, once. It is never kept for later.
+pub fn browser_desk_press(mut s: BrowserDeskState, data: BrowserDeskData, act: BrowserDeskAct, now_ms: u64) -> Option<BrowserDeskOperation> {
+    let again = s.again.take()
+    let work = match browser_desk_plan(s, data, act) {
+        .Ok(value) => value,
+        .Err(why) => {
+            s.note = why
+            return .None
+        }
+    }
+    if work is .Save { input, url, .. } && again != .Some((input, url.clone())) {
+        s.again = .Some((input, url.clone()))
+        s.again_until = now_ms.saturating_add(BROWSER_DESK_AGAIN_MS)
+        s.note = guide_text("This ends the live page until the server starts again. Press Save again to go on.",
+            "Esto termina la página en vivo hasta reiniciar el servidor. Pulsa Guardar otra vez para seguir.")
+        return .None
+    }
+    s.tokens += 1
+    s.flight = .Some(BrowserDeskFlight { token: s.tokens, save: act == .Save, at_ms: now_ms })
+    s.note = browser_desk_none()
+    if act == .Type { s.text = "" }
+    .Some(BrowserDeskOperation { token: s.tokens, work })
+}
+
+/// False: late, or for something else.
+pub fn browser_desk_answer(mut s: BrowserDeskState, token: u64, outcome: BrowserDeskOutcome) -> bool {
+    let .Some(flight) = s.flight else { return false }
+    if flight.token != token { return false }
+    if outcome == .Unknown {
+        browser_desk_unsure(mut s)
+        return true
+    }
+    s.flight = .None
+    s.note = match outcome {
+        .Done => if flight.save { guide_text("Saved. Undo takes it back. The live page has ended.", "Guardado. Deshacer lo revierte. La página en vivo terminó.") }
+            else { guide_text("Sent to the page.", "Enviado a la página.") },
+        .Stale => guide_text("The show changed first, so nothing was done. Look again.", "El proyecto cambió antes, así que no se hizo nada. Revísalo."),
+        .Unsent => guide_text("Not sent. Try again.", "No se envió. Inténtalo otra vez."),
+        .Refused { issue } => browser_desk_reason(issue),
+        .Unknown => browser_desk_none(),
+    }
+    true
+}
+
+priv fn browser_desk_reason(issue: str) -> GuideText {
+    match issue {
+        "conflict" => guide_text("The page changed first, so nothing was done. Look again.", "La página cambió antes, así que no se hizo nada. Mírala otra vez."),
+        "permission_denied" => guide_text("This address is outside what was approved for the page.", "Esta dirección está fuera de lo aprobado para la página."),
+        "forbidden" => guide_text("This session may not do that.", "Esta sesión no puede hacer eso."),
+        "resource_exhausted" => guide_text("Too many actions at once. Wait a moment.", "Demasiadas acciones a la vez. Espera un momento."),
+        "unavailable" => guide_text("The page is not running.", "La página no está en marcha."),
+        "input_in_use" => guide_text("The input is on air or in use. Free it before saving another address.", "La entrada está al aire o en uso. Libérala antes de guardar otra dirección."),
+        "project_locked" | "input_locked" => guide_text("A padlock protects this input.", "Un candado protege esta entrada."),
+        _ => guide_text("The server refused this, so nothing was done.", "El servidor lo rechazó, así que no se hizo nada."),
+    }
+}
+
+/// The line about the chosen page. Never an address.
+pub fn browser_desk_line(s: BrowserDeskState, data: BrowserDeskData) -> GuideText {
+    let .Some(row) = browser_desk_row(s, data) else { return browser_desk_blocked(s, data) }
+    let state = match row.state {
+        .Paused => guide_text("Paused", "En pausa"), .Loading => guide_text("Loading", "Cargando"), .Live => guide_text("Live", "En vivo"),
+        .Recovering => guide_text("Starting again", "Reiniciando"), .Failed => guide_text("Failed", "Con fallo"), .Ended => guide_text("Ended", "Terminada"),
+    }
+    if row.state == .Ended { return state }
+    let en = "${state.en}, ${row.width} × ${row.height}, zoom ${row.zoom} %"
+    let es = "${state.es}, ${row.width} × ${row.height}, zoom ${row.zoom} %"
+    if row.load_failed {
+        en.push(", load failed")
+        es.push(", no se cargó")
+    }
+    if row.away {
+        en.push(", away from its saved address")
+        es.push(", fuera de su dirección guardada")
+    }
+    if row.muted {
+        en.push(", muted")
+        es.push(", sin sonido")
+    }
+    guide_text(en, es)
+}

@@ -1,0 +1,165 @@
+namespace freemix_surface_probe
+
+// Evidence, not product. It joins the daemon's raw MIDI ports to the daemon's
+// surface desk and a mixer of two strips in memory. Strip 2 always takes the
+// level of strip 1, as if someone else moved it, so that its motor is flooded
+// while strip 1 is ridden. Prints one JSON line for each thing that happens.
+
+priv const USAGE: str = "usage: freemix-surface-probe list | run SURFACE_FILE DEVICES CARDS MILLISECONDS"
+priv const FRAME_MS: u64 = 16
+priv const SCAN_MS: u64 = 100
+
+priv fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${text}\n")) }
+
+@derive(std.Json)
+priv struct DeviceLine { kind: str = "device", id: u32, name: str, input: bool, path: str }
+@derive(std.Json)
+priv struct LinkLine { kind: str, ms: u64, name: str }
+@derive(std.Json)
+priv struct GainLine { kind: str = "gain", ms: u64, target: u64, gain_millidb: i32 }
+@derive(std.Json)
+priv struct EndLine {
+    kind: str = "end"
+    gains: u64
+    events: u64
+    suppressed: u64
+    dropped: u64
+    lost: u64
+    garbage: u64
+    sent: u64
+    unsent: u64
+    replaced: u64
+    first_gain_millidb: i32
+    /// The longest one turn of the loop took, without its sleep.
+    slowest_turn_us: u64
+}
+
+priv struct Link { name: str, source: Option<u32> = .None, destination: Option<u32> = .None, generation: Option<u64> = .None }
+
+priv fn level(gains: [i32; 2], index: u64) -> freemix.automation.SurfaceLevel {
+    freemix.automation.SurfaceLevel {
+        target: .Strip(freemix.types.InputId { value: index + 1 }), gain_millidb: gains[index], muted: false,
+    }
+}
+
+priv fn view(gains: [i32; 2], frame: u64) -> freemix.automation.SurfaceView {
+    freemix.automation.SurfaceView { show: "probe", revision: frame, frame, levels: [level(gains, 0), level(gains, 1)] }
+}
+
+priv fn follow(mut link: Link, mut ports: freemix.raw_midi.RawPorts, mut last: u64, ms: u64)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let source: Option<u32> = .None
+    let destination: Option<u32> = .None
+    for row in ports.scan() {
+        if row.name != link.name { continue }
+        if row.input { source = .Some(row.id) } else { destination = .Some(row.id) }
+    }
+    if link.generation.is_some() && source == link.source && destination == link.destination { return }
+    drop_link(mut link, mut ports, ms)
+    let .Some(id) = source else { return }
+    last += 1
+    if !ports.connect(id, last) { return }
+    link.source = source
+    link.destination = destination
+    link.generation = .Some(last)
+    say(std.json.encode(LinkLine { kind: "connected", ms, name: link.name.clone() }))
+}
+
+priv fn drop_link(mut link: Link, mut ports: freemix.raw_midi.RawPorts, ms: u64) needs { std.os.Libc, std.sys.Stdio } {
+    if link.generation.is_none() { return }
+    if link.source is .Some(id) { ports.end_input(id) }
+    if link.destination is .Some(id) { ports.end_output(id) }
+    link.source = .None
+    link.destination = .None
+    link.generation = .None
+    say(std.json.encode(LinkLine { kind: "disconnected", ms, name: link.name.clone() }))
+}
+
+priv fn run(file: str, place: freemix.raw_midi.RawPlace, limit_ms: u64) -> u8
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let text = std.sys.Fs.read_text(file) catch { _ => { say(USAGE); return 2 } }
+    let layout = freemix.automation.parse_surface(text) catch { why => { say(why.message()); return 2 } }
+    let desk = freemix.automation.SurfaceDesk.new(layout) catch { _ => { say(USAGE); return 2 } }
+    let links: Vec<Link> = []
+    for device in layout.devices { if device.link is .Midi { name } { links.push(Link { name: name.clone() }) } }
+    let ports = freemix.raw_midi.RawPorts.new(place)
+    let gains: [i32; 2] = [0i32, 0]
+    let end = EndLine { gains: 0, events: 0, suppressed: 0, dropped: 0, lost: 0, garbage: 0, sent: 0, unsent: 0, replaced: 0, first_gain_millidb: 0, slowest_turn_us: 0 }
+    let start = std.sys.Clock.now()
+    let last: u64 = 0
+    let scanned: Option<u64> = .None
+    let framed: Option<u64> = .None
+    loop {
+        let began = std.sys.Clock.now()
+        let ms = (began - start) / 1_000_000
+        if ms >= limit_ms { break () }
+        for event in ports.take() {
+            match event {
+                .Changed { id } => for i in 0..links.len() {
+                    if links[i].source == .Some(id) || links[i].destination == .Some(id) { drop_link(mut links[i], mut ports, ms) }
+                }
+                .Short { tag, count, first, second, third } => for i in 0..links.len() {
+                    if links[i].generation != .Some(tag) { continue }
+                    let bytes: [u8; 3] = [first, second, third]
+                    desk.connection(i, .Some(tag), ms)
+                    let _ = desk.receive(i, tag, bytes[0..count], ms)
+                }
+            }
+        }
+        if scanned.is_none() || ms - (scanned ?? 0) >= SCAN_MS {
+            scanned = .Some(ms)
+            for i in 0..links.len() { follow(mut links[i], mut ports, mut last, ms) }
+        }
+        for i in 0..links.len() { desk.connection(i, links[i].generation, ms) }
+        let frame = ms / FRAME_MS
+        if framed != .Some(frame) {
+            framed = .Some(frame)
+            for order in desk.orders(view(gains, frame), ms, false) {
+                if order.command is .Gain { target: .Strip(input), gain_millidb } {
+                    if input.value == 0 || input.value > 2 { continue }
+                    gains[input.value - 1] = gain_millidb
+                    if input.value == 1 { gains[1] = gain_millidb }
+                    end.gains += 1
+                    say(std.json.encode(GainLine { ms, target: input.value, gain_millidb }))
+                }
+                desk.answered(order, true)
+            }
+            for message in desk.feedback(view(gains, frame), ms) {
+                let taken = links[message.device].destination is .Some(id) && ports.send(id, message.bytes.view_of())
+                if taken { end.sent += 1 } else {
+                    end.unsent += 1
+                    desk.unsent(message.device)
+                }
+            }
+        }
+        end.slowest_turn_us = std.num.max(end.slowest_turn_us, (std.sys.Clock.now() - began) / 1_000)
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    let stats = desk.stats()
+    end.events = stats.events
+    end.suppressed = stats.suppressed
+    end.dropped = stats.dropped
+    end.lost = ports.lost
+    end.garbage = ports.garbage
+    end.replaced = ports.replaced()
+    end.first_gain_millidb = gains[0]
+    ports.close()
+    say(std.json.encode(end))
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    provide { std.os.Libc } {
+        let words = args.view_of()
+        if words.len == 1 && words[0] == "list" {
+            for row in freemix.raw_midi.raw_endpoints(freemix.raw_midi.RawPlace {}) {
+                say(std.json.encode(DeviceLine { id: row.id, name: row.name.clone(), input: row.input, path: row.path.clone() }))
+            }
+            say("{\"kind\":\"listed\"}")
+            return 0
+        }
+        if words.len != 5 || words[0] != "run" { say(USAGE); return 2 }
+        run(words[1], freemix.raw_midi.RawPlace { devices: words[2].clone(), cards: words[3].clone() }, std.num.parse_u64(words[4]) ?? 0)
+    }
+}

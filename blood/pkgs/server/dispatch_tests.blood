@@ -113,7 +113,7 @@ test "service handshake forwards authority reply and clamped role, then dispatch
         let result_batch = SessionServer.take_outbound(admission.session_id)
         assert result_batch.lines.len() == 1
         match decode_command_result_line(result_batch.lines[0]) {
-            .Accepted { id, revision, scheduled_frame } => {
+            .Accepted { id, revision, scheduled_frame, .. } => {
                 assert id == "req-1" && revision == 101
                 assert scheduled_frame is Option.None
             }

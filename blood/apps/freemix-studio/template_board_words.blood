@@ -22,6 +22,10 @@ priv fn tpl_slot_name(slot: TplSlot) -> str {
         .Exposed => "Operators / Operadores", .Kind => "Holds / Contiene", .Value => "Default / Valor inicial", .Parent => "Inside / Dentro de",
         .Backdrop => "Background / Color de fondo", .Font => "Font file / Archivo n.º", .FontFamily => "Family / Familia", .FontWeight => "File weight / Grosor arch.", .FontAsset => "File / Archivo",
         .Number => "Input no. / Entrada n.º", .Preset => "Start from / Partir de", .Logo => "Logo / Logotipo",
+        .MaskPart => "Mask / Máscara", .MaskForm => "Its shape / Su forma", .MaskX => "From left / Desde izq.", .MaskY => "From top / Desde arriba",
+        .MaskWidth => "Mask width / Su ancho", .MaskHeight => "Mask height / Su alto", .MaskRadius => "Its corners / Sus esquinas", .MaskPath => "Its outline / Su trazado",
+        .MaskSpace => "Drawn in / Dibujado en", .MaskRule => "Overlaps / Cruces", .MaskFrom => "Taken from / Tomada de", .MaskInvert => "Shows / Deja ver",
+        .MaskFeather => "Soft edge px / Borde suave px", .MaskFixed => "In motion / Al moverse",
     }
 }
 
@@ -82,6 +86,19 @@ priv fn tpl_slot_help(slot: TplSlot) -> str {
         .Number => "A free input number for the new title. / Un número de entrada libre para el título nuevo.",
         .Preset => "The ready design to begin with. / El diseño con el que empezar.",
         .Logo => "A picture in the show, such as logos/home.png, or nothing. / Una imagen del proyecto, como logos/casa.png, o nada.",
+        .MaskPart => "Which mask the settings beside it change, of at most four. / Qué máscara cambian los ajustes de al lado, de cuatro como máximo.",
+        .MaskForm => "Rectangle, ellipse, an outline of your own, another element, or none. / Rectángulo, elipse, un trazado propio, otro elemento o ninguna.",
+        .MaskX => "Pixels from the left of the element, or of the canvas for a group, -65536 to 65536. / Píxeles desde la izquierda del elemento, o del lienzo para un grupo, de -65536 a 65536.",
+        .MaskY => "Pixels from the top of the element, or of the canvas for a group, -65536 to 65536. / Píxeles desde arriba del elemento, o del lienzo para un grupo, de -65536 a 65536.",
+        .MaskWidth | .MaskHeight => "1 to 32768 pixels. / De 1 a 32768 píxeles.",
+        .MaskRadius => "A whole number of pixels from 0, at most half its shorter side. / Un número entero de píxeles desde 0, como mucho la mitad de su lado corto.",
+        .MaskPath => "SVG path data of at most 2048 bytes, such as M0 0H100V100Z. / Datos de trazado SVG de 2048 bytes como máximo, como M0 0H100V100Z.",
+        .MaskSpace => "Width and height the outline is drawn in, such as 100x100. / Ancho y alto en que está dibujado el trazado, como 100x100.",
+        .MaskRule => "Whether parts that overlap make holes. / Si las partes que se cruzan forman huecos.",
+        .MaskFrom => "The element whose opacity is the mask, also while it is hidden. / El elemento cuya opacidad es la máscara, aunque esté oculto.",
+        .MaskInvert => "Which side of the mask is seen. / Qué lado de la máscara se ve.",
+        .MaskFeather => "0 to 256 pixels to either side of the edge. / De 0 a 256 píxeles a cada lado del borde.",
+        .MaskFixed => "Whether the mask moves with an animated element. / Si la máscara se mueve con un elemento animado.",
     }
 }
 
@@ -134,7 +151,7 @@ priv fn template_board_chosen(s: TplState, lang: freemix.ui.GuideLanguage) -> st
 }
 
 priv fn tpl_element_word(e: freemix.protocol.WireDesignElement) -> str {
-    match e.kind { .Text { .. } => "Text / Texto", .Image { .. } => "Picture / Imagen", .Shape { .. } => "Shape / Forma", .Clock { .. } => "Clock / Reloj", .Ticker { .. } => "Ticker / Teletipo" }
+    match e.kind { .Text { .. } => "Text / Texto", .Image { .. } => "Picture / Imagen", .Shape { .. } => "Shape / Forma", .Clock { .. } => "Clock / Reloj", .Ticker { .. } => "Ticker / Teletipo", .Drawing { .. } => "Drawing / Dibujo" }
 }
 
 priv fn tpl_row_text(s: TplState, row: TplRow, lang: freemix.ui.GuideLanguage) -> str {
@@ -148,6 +165,14 @@ priv fn tpl_row_text(s: TplState, row: TplRow, lang: freemix.ui.GuideLanguage) -
     if row.hidden { "${what} · ${vs_say("hidden / oculto", lang)}" } else { what }
 }
 
+priv fn tpl_open_tab(s: TplState) -> Option<TplTab> {
+    match s.mine {
+        .Some(.Element(e)) => .Some(tpl_tab(s, e)),
+        .Some(.Group(_)) => .Some(if s.tab == .Mask { .Mask } else { .Place }),
+        _ => .None,
+    }
+}
+
 /// The title a button has now.
 priv fn tpl_button_title(s: TplState, tag: i64, title: str) -> str {
     if s.confirm == tag && tag != 0 { return "Sure? / ¿Seguro?" }
@@ -159,7 +184,7 @@ priv fn tpl_button_title(s: TplState, tag: i64, title: str) -> str {
         TPL_GROUPS => if s.list == .Groups { "▸ Groups / ▸ Grupos" } else { title.clone() },
         TPL_FIELDS => if s.list == .Fields { "▸ Fields / ▸ Campos" } else { title.clone() },
         _ => {
-            if tpl_at(tag, TPL_TAB, 4) is .Some(i) && s.mine is .Some(.Element(e)) && tpl_tab(s, e) == TPL_TABS[i] {
+            if tpl_at(tag, TPL_TAB, 5) is .Some(i) && tpl_open_tab(s) == .Some(TPL_TABS[i]) {
                 return if vs_say(title, .En) == title { title.clone() } else { "▸ ${vs_say(title, .En)} / ▸ ${vs_say(title, .Es)}" }
             }
             title.clone()
@@ -189,6 +214,7 @@ priv fn template_board_entries(mut o: Vec<GuideEntry>) {
     guide_add(mut o, "template.add.clock", TPL_ADD_CLOCK, 1, .Open, "Add clock", "Añadir reloj", "Adds a clock that counts the title's time.", "Añade un reloj que cuenta el tiempo del título.")
     guide_add(mut o, "template.add.ticker", TPL_ADD_TICKER, 1, .Open, "Add ticker", "Añadir teletipo", "Adds a line of running text.", "Añade una línea de texto en movimiento.")
     guide_add(mut o, "template.add.field", TPL_ADD_FIELD, 1, .Open, "Add field", "Añadir campo", "Starts a new field. Apply sends it.", "Empieza un campo nuevo. Aplicar lo envía.")
+    guide_add(mut o, "template.add.svg", TPL_SVG, 1, .Open, "Import SVG", "Importar SVG", "Adds an SVG drawing as one group.", "Añade un dibujo SVG como un grupo.")
     guide_add(mut o, "template.copy", TPL_COPY, 1, .Open, "Copy selection", "Duplicar selección", "Adds a copy of every selected element.", "Añade una copia de cada elemento seleccionado.")
     guide_add(mut o, "template.remove", TPL_REMOVE, 1, .Open, "Remove from template", "Quitar de la plantilla", "Press twice. Removes the selection, group or field.", "Pulsa dos veces. Quita la selección, el grupo o el campo.")
     guide_add(mut o, "template.group", TPL_GROUP, 1, .Open, "Group selection", "Agrupar selección", "Makes a group that moves, hides and fades as one.", "Crea un grupo que se mueve, se oculta y se funde como uno.")
@@ -211,10 +237,11 @@ priv fn template_board_entries(mut o: Vec<GuideEntry>) {
         let row = ways[i]
         guide_add(mut o, "template.move.${row.0}", TPL_NUDGE + i.to_i64(), 1, .Open, "Move ${row.1}", "Mover ${row.2}", "Moves the selection 10 pixels ${row.1}.", "Mueve la selección 10 píxeles ${row.2}.")
     }
-    let tabs: [(str, str, str, str, str); 4] = [("place", "Place settings", "Ajustes de lugar", "Shows name, position, size, layer and opacity.", "Muestra nombre, posición, tamaño, capa y opacidad."),
+    let tabs: [(str, str, str, str, str); 5] = [("place", "Place settings", "Ajustes de lugar", "Shows name, position, size, layer and opacity.", "Muestra nombre, posición, tamaño, capa y opacidad."),
         ("letters", "Letter settings", "Ajustes de letra", "Shows font, size, spacing and alignment.", "Muestra fuente, tamaño, espaciado y alineación."),
-        ("look", "Colour settings", "Ajustes de color", "Shows colours, outline, shadow and masks.", "Muestra colores, contorno, sombra y máscaras."),
-        ("content", "Content settings", "Ajustes de contenido", "Shows what the element displays.", "Muestra lo que enseña el elemento.")]
+        ("look", "Colour settings", "Ajustes de color", "Shows colours, outline and shadow.", "Muestra colores, contorno y sombra."),
+        ("content", "Content settings", "Ajustes de contenido", "Shows what the element displays.", "Muestra lo que enseña el elemento."),
+        ("mask", "Mask settings", "Ajustes de máscara", "Shows the masks of the element or group.", "Muestra las máscaras del elemento o grupo.")]
     for i in 0..tabs.len() { guide_add(mut o, "template.tab.${tabs[i].0}", TPL_TAB + i.to_i64(), 1, .Open, tabs[i].1, tabs[i].2, tabs[i].3, tabs[i].4) }
     guide_add(mut o, "template.choice", TPL_CYCLE, TPL_CELLS.to_i64(), .Open, "Template choice {n}", "Opción {n} de la plantilla", "Turns this setting to its next choice. Apply sends it.", "Pasa este ajuste a su siguiente opción. Aplicar lo envía.")
     guide_add(mut o, "template.row", TPL_ROW, TPL_ROWS.to_i64(), .Open, "Template row {n}", "Fila {n} de la plantilla", "Chooses this element, group or field.", "Elige este elemento, grupo o campo.")

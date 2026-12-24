@@ -25,36 +25,14 @@ pub struct HealthSample {
     pub readings: Vec<HealthReading> = []
 }
 
-@derive(Copy)
-priv struct HealthPolicy {
-    severity: freemix.protocol.HealthSeverity
-    trigger: i64
-    clear: i64
-    hold_ms: u64
+priv fn rule_fires(p: freemix.protocol.AlertRuleConfig, milli: i64) -> bool {
+    if p.rule.low_is_bad() { milli <= p.trigger_milli } else { milli >= p.trigger_milli }
 }
 
-/// The defaults of `freemix.observability`, which this package cannot reach.
-priv fn health_policy(rule: freemix.protocol.HealthAlertRule) -> HealthPolicy {
-    let gib: i64 = 1_073_741_824_000
-    match rule {
-        .CpuSaturated => HealthPolicy { severity: .Warning, trigger: 900, clear: 750, hold_ms: 10_000 },
-        .DiskLow => HealthPolicy { severity: .Critical, trigger: gib, clear: 2 * gib, hold_ms: 0 },
-        .FrameLate => HealthPolicy { severity: .Warning, trigger: 250, clear: 50, hold_ms: 5_000 },
-        .FramesDropped => HealthPolicy { severity: .Warning, trigger: 1_000, clear: 0, hold_ms: 3_000 },
-        .GpuSaturated => HealthPolicy { severity: .Warning, trigger: 900, clear: 700, hold_ms: 5_000 },
-        .OutputFailed => HealthPolicy { severity: .Critical, trigger: 1_000, clear: 0, hold_ms: 0 },
-        .EncoderSaturated => HealthPolicy { severity: .Warning, trigger: 900, clear: 600, hold_ms: 5_000 },
-        .StreamReconnecting => HealthPolicy { severity: .Warning, trigger: 1_000, clear: 0, hold_ms: 10_000 },
-        .SyncDegraded => HealthPolicy { severity: .Warning, trigger: 1_000, clear: 0, hold_ms: 10_000 },
-    }
-}
-
-priv fn HealthPolicy.fires(p: HealthPolicy, milli: i64) -> bool {
-    if p.clear > p.trigger { milli <= p.trigger } else { milli >= p.trigger }
-}
-
-priv fn HealthPolicy.clears(p: HealthPolicy, milli: i64) -> bool {
-    if p.clear > p.trigger { milli >= p.clear } else { milli <= p.clear }
+/// With one value for both, only what no longer fires resolves.
+priv fn rule_clears(p: freemix.protocol.AlertRuleConfig, milli: i64) -> bool {
+    if rule_fires(p, milli) { return false }
+    if p.rule.low_is_bad() { milli >= p.clear_milli } else { milli <= p.clear_milli }
 }
 
 @derive(Copy, Eq)
@@ -67,6 +45,7 @@ priv enum HealthPhase {
 @derive(Copy)
 priv struct HealthRow {
     rule: freemix.protocol.HealthAlertRule
+    config: freemix.protocol.AlertRuleConfig
     phase: HealthPhase = .Quiet
     milli: Option<i64> = .None
     /// The present alert has been announced.
@@ -83,6 +62,8 @@ pub struct HealthDesk {
     priv gpu: Option<u16> = .None
     priv rows: Vec<HealthRow>
     priv notices: Vec<freemix.protocol.HealthNotification> = []
+    /// The same notices for longer. Kept in memory only.
+    priv history: Vec<freemix.protocol.HealthNotification> = []
     priv next_notice: u64 = 1
     priv reports: u64 = 0
 }
@@ -90,7 +71,7 @@ pub struct HealthDesk {
 /// `started_ms` and every later `now_ms` are the daemon's monotonic clock.
 pub fn HealthDesk.new(started_ms: u64) -> HealthDesk {
     let rows: Vec<HealthRow> = []
-    for rule in freemix.protocol.HealthAlertRule.all() { rows.push(HealthRow { rule }) }
+    for rule in freemix.protocol.HealthAlertRule.all() { rows.push(HealthRow { rule, config: freemix.protocol.default_alert_rule(rule) }) }
     HealthDesk { started_ms, rows }
 }
 
@@ -106,10 +87,13 @@ priv fn HealthDesk.fresh(desk: HealthDesk, at: u64) -> bool {
 
 priv fn notify(mut desk: HealthDesk, row: HealthRow, kind: freemix.protocol.HealthNotificationKind) {
     if desk.notices.len() >= freemix.protocol.MAX_HEALTH_NOTIFICATIONS { let _ = desk.notices.try_remove(0) }
-    desk.notices.push(freemix.protocol.HealthNotification {
-        sequence: desk.next_notice, rule: row.rule, severity: health_policy(row.rule).severity, kind,
+    if desk.history.len() >= freemix.protocol.MAX_ALERT_HISTORY { let _ = desk.history.try_remove(0) }
+    let notice = freemix.protocol.HealthNotification {
+        sequence: desk.next_notice, rule: row.rule, severity: row.config.severity, kind,
         at_ms: desk.at, value_milli: row.milli,
-    })
+    }
+    desk.notices.push(notice)
+    desk.history.push(notice)
     desk.next_notice += 1
 }
 
@@ -144,7 +128,8 @@ pub fn HealthDesk.observe(mut desk: HealthDesk, sample: HealthSample, now_ms: u6
     desk.gpu = known_share(sample.gpu_permille)
     for i in 0..desk.rows.len() {
         let row = desk.rows[i]
-        let policy = health_policy(row.rule)
+        let policy = row.config
+        if !policy.enabled { continue }
         row.milli = .None
         for reading in sample.readings { if reading.rule == row.rule { row.milli = .Some(reading.milli) } }
         // A hold is only proven by readings without a gap.
@@ -152,12 +137,12 @@ pub fn HealthDesk.observe(mut desk: HealthDesk, sample: HealthSample, now_ms: u6
         if row.milli is .Some(milli) {
             match row.phase {
                 .Quiet | .Pending(_) => {
-                    if policy.fires(milli) {
+                    if rule_fires(policy, milli) {
                         let since = if row.phase is .Pending(t) { t } else { at }
                         row.phase = if at - since >= policy.hold_ms { .Firing(at) } else { .Pending(since) }
                     } else { row.phase = .Quiet }
                 },
-                .Firing(_) => if policy.clears(milli) {
+                .Firing(_) => if rule_clears(policy, milli) {
                     if row.told { notify(mut desk, row, .Resolved) }
                     row.phase = .Quiet
                     row.told = false
@@ -198,6 +183,42 @@ pub fn HealthDesk.act(mut desk: HealthDesk, rule: freemix.protocol.HealthAlertRu
     true
 }
 
+/// Applies from the next measurement on. A firing alert that is switched off
+/// is resolved. `false` for settings that make no sense.
+pub fn HealthDesk.configure(mut desk: HealthDesk, config: freemix.protocol.AlertRuleConfig, now_ms: u64) -> bool {
+    if !config.is_valid() { return false }
+    desk.at = desk.time(now_ms)
+    for i in 0..desk.rows.len() {
+        let row = desk.rows[i]
+        if row.rule != config.rule { continue }
+        row.config = config
+        if row.phase is .Pending(_) { row.phase = .Quiet }
+        if !config.enabled {
+            if row.phase is .Firing(_) && row.told { notify(mut desk, row, .Resolved) }
+            row.phase = .Quiet
+            row.told = false
+            row.acknowledged = .None
+        }
+        desk.rows[i] = row
+    }
+    true
+}
+
+pub fn HealthDesk.rules(desk: HealthDesk) -> Vec<freemix.protocol.AlertRuleConfig> {
+    let out: Vec<freemix.protocol.AlertRuleConfig> = []
+    for row in desk.rows { out.push(row.config) }
+    out
+}
+
+pub fn HealthDesk.history(desk: HealthDesk) -> Vec<freemix.protocol.HealthNotification> { desk.history.clone() }
+
+/// Announcements behind number `last`, for those that carry them on.
+pub fn HealthDesk.news(desk: HealthDesk, last: u64) -> Vec<freemix.protocol.HealthNotification> {
+    let out: Vec<freemix.protocol.HealthNotification> = []
+    for notice in desk.history { if notice.sequence > last { out.push(notice) } }
+    out
+}
+
 /// What the desk knows now. Readings that are no longer fresh are left out,
 /// and so are holds which ran out since the last measurement.
 pub fn HealthDesk.health(desk: HealthDesk, now_ms: u64) -> freemix.protocol.DaemonHealth {
@@ -212,7 +233,7 @@ pub fn HealthDesk.health(desk: HealthDesk, now_ms: u64) -> freemix.protocol.Daem
         let .Firing(since_ms) = row.phase else { continue }
         let held: Option<u64> = if row.acknowledged is .Some(until) && until > at { .Some(until) } else { .None }
         alerts.push(freemix.protocol.HealthAlert {
-            rule: row.rule, severity: health_policy(row.rule).severity, since_ms,
+            rule: row.rule, severity: row.config.severity, since_ms,
             value_milli: if fresh { row.milli } else { .None }, acknowledged_until_ms: held,
         })
     }

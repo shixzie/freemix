@@ -1,0 +1,248 @@
+namespace freemix.live_replay
+
+// Reads what decks and exports need of recordings, a bounded piece per turn.
+// A deck stands still until its next frame is decoded and an export waits, so
+// neither shows a wrong frame. Decoding itself runs in child processes.
+
+/// Frames read ahead for one place at most.
+priv const DECODE_AHEAD: u64 = 16
+/// Two decks with sound from another angle, and both sides of a dissolve.
+priv const DECODE_LANES: u64 = 6
+priv const LANE_IDLE_NS: u64 = 3_000_000_000
+/// A decoder that gives nothing for this long has failed.
+priv const DECODE_STALL_NS: u64 = 15_000_000_000
+/// Decoding up to here is cheaper than starting again.
+priv const DECODE_SKIP: u64 = 48
+
+pub enum RecordingRead {
+    Frame { rgba: Vec<u8>, audio: Vec<f32> }
+    /// Ask again.
+    Wait
+    /// Nothing more comes.
+    Ended
+}
+
+/// Decodes recordings from any frame on. Provide it inside the worker's own task.
+pub service RecordingReader {
+    /// Nothing if the file is not the one that is described.
+    fn open(r: freemix.replay.RecordingRef, frame: u64) -> Option<u64>
+    fn poll()
+    /// The next frame with exactly `samples` of sound.
+    fn read(id: u64, samples: u64) -> RecordingRead
+    fn close(id: u64)
+}
+
+/// For hosts that refer to no recordings.
+pub layer RecordingReader.Off: RecordingReader {
+    fn open(r: freemix.replay.RecordingRef, frame: u64) -> Option<u64> { .None }
+    fn poll() {}
+    fn read(id: u64, samples: u64) -> RecordingRead { .Ended }
+    fn close(id: u64) {}
+}
+
+/// Reads through FFmpeg. The file may still grow; only its known frames are asked for.
+pub layer RecordingReader.Sources: RecordingReader needs { freemix.live_source.Sources, std.sys.Fs } {
+    fn open(r: freemix.replay.RecordingRef, frame: u64) -> Option<u64> {
+        let .Ok(st) = (try std.sys.Fs.lstat(r.path)) else { return .None }
+        let .Some(id) = st.file_id() else { return .None }
+        if st.kind != .File || st.len < r.bytes || !r.is_file(r.path, id.dev, id.low, id.high) { return .None }
+        let rate = freemix.types.FrameRate { num: r.fps_num, den: r.fps_den }
+        // Rounded down, a start is still after the frame before it.
+        let start_ms = frame * r.fps_den * 1000 / r.fps_num
+        let end_ms = (r.frames() * r.fps_den * 1000 + r.fps_num - 1) / r.fps_num
+        let spec = freemix.live_source.SourceSpec {
+            input: .Clips { clips: [freemix.live_source.Clip { path: r.path.clone(), start_ms, end_ms: .Some(end_ms) }], repeat: false }
+            video: .Some(freemix.live_source.Canvas { width: r.width, height: r.height, rate }), audio: true, buffer_frames: 4
+        }
+        match (try freemix.live_source.Sources.open(spec)) { .Ok(source) => .Some(source), .Err(_) => .None }
+    }
+    fn poll() { freemix.live_source.Sources.poll(1) }
+    fn read(id: u64, samples: u64) -> RecordingRead {
+        let .Ok(block) = (try freemix.live_source.Sources.read(id, samples)) else { return .Ended }
+        match block.state {
+            .Buffering | .Recovering { .. } | .Paused => .Wait,
+            .Ended | .Failed { .. } => .Ended,
+            .Playing => {
+                if block.image.take() is .Some(image) {
+                    .Frame { rgba: move image.data, audio: block.audio.take() ?? [] }
+                } else { .Wait }
+            }
+        }
+    }
+    fn close(id: u64) { let _ = try freemix.live_source.Sources.close(id) }
+}
+
+/// One place in one recording that somebody reads from.
+priv struct DecodeLane {
+    segment: freemix.replay.SegmentId
+    /// The frame that is needed now.
+    frame: u64
+    reverse: bool
+    used_ns: u64
+    source: Option<u64> = .None
+    /// The frame that `source` gives next.
+    next: u64 = 0
+    moved_ns: u64
+}
+
+priv struct Decoding {
+    lanes: Vec<DecodeLane> = []
+    wants: Vec<freemix.replay_io.DecodeWant> = []
+}
+
+priv fn lane_ahead(r: freemix.replay.RecordingRef) -> u64 {
+    let share = freemix.replay_io.DECODED_MAX_BYTES / DECODE_LANES / 2 / (r.width * r.height * 4)
+    std.num.max<u64>(2, std.num.min<u64>(DECODE_AHEAD, share))
+}
+
+/// The frames a lane keeps, the end exclusive. Backwards they come in blocks that are decoded forwards.
+priv fn lane_window(lane: DecodeLane, r: freemix.replay.RecordingRef) -> (u64, u64) {
+    let ahead = lane_ahead(r)
+    let from = if lane.reverse { (lane.frame / ahead * ahead).saturating_sub(ahead) } else { lane.frame }
+    let to = if lane.reverse { lane.frame / ahead * ahead + ahead } else { lane.frame + ahead }
+    (from, std.num.min<u64>(to, r.frames()))
+}
+
+/// The next frame a lane should decode.
+priv fn lane_missing(s: freemix.replay_io.ReplayStore, lane: DecodeLane, r: freemix.replay.RecordingRef) -> Option<u64> {
+    let (from, to) = lane_window(lane, r)
+    let ahead = lane_ahead(r)
+    let here = if lane.reverse { lane.frame / ahead * ahead } else { from }
+    for f in here..to { if !s.has_decoded(lane.segment, f) { return .Some(f) } }
+    for f in from..std.num.max<u64>(from, here) { if !s.has_decoded(lane.segment, f) { return .Some(f) } }
+    .None
+}
+
+priv fn assign_lane(mut d: Decoding, want: freemix.replay_io.DecodeWant, r: freemix.replay.RecordingRef, frame: u64, now_ns: u64)
+    needs { RecordingReader } {
+    let ahead = lane_ahead(r)
+    for lane in mut d.lanes {
+        if lane.segment != r.segment || lane.reverse != want.reverse || lane.used_ns == now_ns && lane.frame > frame + ahead { continue }
+        if frame + 2 * ahead < lane.frame || frame > lane.frame + DECODE_SKIP { continue }
+        // Sound reaches a little further than the picture; the earlier need stays.
+        lane.frame = if lane.used_ns == now_ns && !want.reverse { std.num.min<u64>(lane.frame, frame) } else { frame }
+        lane.used_ns = now_ns
+        return
+    }
+    if d.lanes.len() >= DECODE_LANES {
+        let oldest: u64 = 0
+        for i in 1..d.lanes.len() { if d.lanes[i].used_ns < d.lanes[oldest].used_ns { oldest = i } }
+        if d.lanes[oldest].used_ns == now_ns { return }
+        if d.lanes[oldest].source is .Some(id) { RecordingReader.close(id) }
+        let _ = d.lanes.try_remove(oldest)
+    }
+    d.lanes.push(DecodeLane { segment: r.segment, frame, reverse: want.reverse, used_ns: now_ns, moved_ns: now_ns })
+}
+
+/// One round of decoding. True while there is more to do.
+priv fn decode_turn(mut w: Worker, now_ns: u64) -> bool needs { RecordingReader } {
+    if w.store.state.recordings.is_empty() && w.decoding.lanes.is_empty() { return false }
+    w.store.forgive(now_ns)
+    let wants = std.mem.take(mut w.decoding.wants)
+    if w.exporter.waiting is .Some(x) { wants.push(x) }
+    for x in wants {
+        if w.store.recorded_frame_at(x.camera, x.at_ns) is .Some((r, frame)) { assign_lane(mut w.decoding, x, r, frame, now_ns) }
+    }
+    let lanes: Vec<DecodeLane> = []
+    let files: Vec<freemix.replay.RecordingRef> = []
+    let keep: Vec<(freemix.replay.SegmentId, u64, u64)> = []
+    let before = std.mem.take(mut w.decoding.lanes)
+    for lane in before {
+        let found = freemix.replay.ReplayState.recording(w.store.state, lane.segment)
+        if found is .Some(r) && now_ns < lane.used_ns + LANE_IDLE_NS {
+            let (from, to) = lane_window(lane, r)
+            keep.push((lane.segment, from, to))
+            files.push(r.clone())
+            lanes.push(lane.clone())
+        } else if lane.source is .Some(id) { RecordingReader.close(id) }
+    }
+    let busy = false
+    for i in 0..lanes.len() {
+        let r = files[i].clone()
+        let .Some(frame) = lane_missing(w.store, lanes[i], r) else {
+            lanes[i].moved_ns = now_ns
+            continue
+        }
+        busy = true
+        if lanes[i].source is .Some(id) {
+            if lanes[i].next > frame || frame - lanes[i].next > DECODE_SKIP {
+                RecordingReader.close(id)
+                lanes[i].source = .None
+            }
+        }
+        if lanes[i].source is .None {
+            lanes[i].source = RecordingReader.open(r, frame)
+            lanes[i].next = frame
+            lanes[i].moved_ns = now_ns
+            if lanes[i].source is .None { w.store.undecodable(lanes[i].segment, frame, now_ns) }
+        }
+    }
+    if busy { RecordingReader.poll() }
+    for i in 0..lanes.len() {
+        for _ in 0..4 {
+            let .Some(id) = lanes[i].source else { break }
+            let .Some(missing) = lane_missing(w.store, lanes[i], files[i]) else { break }
+            if missing < lanes[i].next { break }
+            let frame = lanes[i].next
+            match RecordingReader.read(id, freemix.replay_io.recorded_samples(files[i], frame)) {
+                .Frame { rgba, audio } => {
+                    lanes[i].next += 1
+                    lanes[i].moved_ns = now_ns
+                    if rgba.len() != files[i].width * files[i].height * 4 {
+                        w.store.undecodable(lanes[i].segment, frame, now_ns)
+                    } else {
+                        w.store.deliver(freemix.replay_io.DecodedFrame { segment: lanes[i].segment, frame, rgba: rgba.clone(), audio: audio.clone() }, keep)
+                    }
+                }
+                .Wait => {
+                    if now_ns < lanes[i].moved_ns + DECODE_STALL_NS { break }
+                    w.store.undecodable(lanes[i].segment, missing, now_ns)
+                    RecordingReader.close(id)
+                    lanes[i].source = .None
+                }
+                .Ended => {
+                    w.store.undecodable(lanes[i].segment, missing, now_ns)
+                    RecordingReader.close(id)
+                    lanes[i].source = .None
+                }
+            }
+        }
+    }
+    w.decoding.lanes = move lanes
+    busy
+}
+
+priv fn stop_decoding(mut w: Worker) needs { RecordingReader } {
+    for lane in std.mem.take(mut w.decoding.lanes) { if lane.source is .Some(id) { RecordingReader.close(id) } }
+}
+
+/// Asks for what a deck's next tick shows and plays. True while some of it is not decoded.
+priv fn deck_waits(mut w: Worker, c: freemix.replay.ReplayChannel, count: u64) -> bool {
+    let .Some((_, clip)) = cued(c) else { return false }
+    if w.store.state.recordings.is_empty() { return false }
+    let rate = c.rate.permille
+    let reverse = rate < 0
+    let waits = false
+    if c.angle.is_recorded() {
+        w.decoding.wants.push(freemix.replay_io.DecodeWant { camera: c.angle, at_ns: c.cursor_ns, reverse })
+        waits = w.store.undecoded(c.angle, c.cursor_ns, c.cursor_ns + 1).is_some()
+    }
+    let moving = rate != 0 && (c.transport == .Playing || c.transport == .Shuttle)
+    let sound: Option<freemix.replay.CameraId> = match c.audio.source {
+        .FollowAngle => .Some(c.angle),
+        .Camera(id) => .Some(id),
+        .Muted => .None,
+    }
+    let .Some(camera) = sound else { return waits }
+    if !moving || !camera.is_recorded() || (rate != 1000 && c.audio.variable_speed == .Mute) { return waits }
+    let speed = freemix.replay.abs_i64(rate).to_u64()
+    let span = (count * 1_000_000 / freemix.replay_io.REPLAY_AUDIO_RATE * speed + 3_000_000).to_i64()
+    let margin = if c.audio.variable_speed == .PitchCorrect && rate != 1000 { freemix.replay_io.DECODE_VOICE_NS } else { 1_000_000 }
+    let from = std.num.max<i64>(c.cursor_ns - margin - if reverse { span } else { 0 }, clip.start_ns)
+    let to = std.num.min<i64>(c.cursor_ns + margin + if reverse { 0 } else { span }, clip.end_ns)
+    if w.store.undecoded(camera, from, to) is .Some(at_ns) {
+        w.decoding.wants.push(freemix.replay_io.DecodeWant { camera, at_ns, reverse })
+        waits = true
+    }
+    waits
+}

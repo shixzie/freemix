@@ -1,0 +1,170 @@
+namespace freemix.titles
+
+// Style sheets inside a drawing, as Illustrator, Figma and Inkscape write them.
+// Every rule is copied into the `style` of the elements it applies to, so the
+// rest of the reader never sees a sheet. Selectors may join a name, classes and
+// an id, such as `path.st0`; anything that looks at where an element stands, at
+// media or at fonts is left out and listed.
+
+const MAX_SHEET_RULES: u64 = 2_048
+const MAX_SHEET_STYLE_BYTES: u64 = 4_194_304
+
+struct SheetRule {
+    name: str
+    id: str
+    classes: Vec<str>
+    /// Ids first, then classes, then names; the later of two equals wins.
+    rank: u64
+    text: str
+}
+
+/// `None` for a selector that is not understood.
+fn sheet_selector(text: str) -> Option<SheetRule> {
+    let out = SheetRule { name: "", id: "", classes: [], rank: 0, text: "" }
+    let bytes = std.bytes.of_str(text)
+    if bytes.is_empty() { return .None }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let mark = bytes[at]
+        let from = if mark == '.' || mark == '#' { at + 1 } else { at }
+        let end = from
+        while end < bytes.len() && bytes[end] != '.' && bytes[end] != '#' {
+            let c = bytes[end]
+            let word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c >= 128
+            if !word && !(c == '*' && bytes.len() == end + 1 && end == from) && !(c == '*' && end == 0) { return .None }
+            end += 1
+        }
+        if end == from { return .None }
+        let word: str = text[from..end].clone()
+        if mark == '.' {
+            out.classes.push(word)
+            out.rank += 1_000
+        } else if mark == '#' {
+            if !out.id.is_empty() { return .None }
+            out.id = word
+            out.rank += 1_000_000
+        } else if at == 0 {
+            if word != "*" {
+                out.name = word
+                out.rank += 1
+            }
+        } else { return .None }
+        at = end
+    }
+    .Some(out)
+}
+
+/// The sheet without its comments.
+fn sheet_plain(text: str) -> str {
+    let out: str = ""
+    let rest: str = text.replace("<!--", " ").replace("-->", " ")
+    while true {
+        let from = std.text.find(rest, "/*") catch { _ => break }
+        out.push(rest[0..from])
+        let after: str = rest[from + 2..rest.len()].clone()
+        let to = std.text.find(after, "*/") catch { _ => return out }
+        rest = after[to + 2..after.len()].clone()
+    }
+    out.push(rest)
+    out
+}
+
+/// Adds the rules of one sheet; false if some of it is left out.
+fn read_sheet(text: str, mut rules: Vec<SheetRule>) -> bool fails { SvgError } {
+    let whole = true
+    let rest: str = sheet_plain(text).trim().clone()
+    while !rest.is_empty() {
+        if rest.starts_with("@") {
+            whole = false
+            // Up to its `;`, or past the block it opens.
+            let bytes = std.bytes.of_str(rest)
+            let depth: u64 = 0
+            let end = bytes.len()
+            for i in 0..bytes.len() {
+                if bytes[i] == ';' && depth == 0 { end = i + 1 }
+                if bytes[i] == '{' { depth += 1 }
+                if bytes[i] == '}' && depth > 0 {
+                    depth -= 1
+                    if depth == 0 { end = i + 1 }
+                }
+                if end != bytes.len() { break }
+            }
+            rest = rest[end..rest.len()].trim().clone()
+            continue
+        }
+        let open = std.text.find(rest, "{") catch { _ => return false }
+        let tail: str = rest[open + 1..rest.len()].clone()
+        let close = std.text.find(tail, "}") catch { _ => tail.len() }
+        let body: str = tail[0..close].trim().clone()
+        let heads: str = rest[0..open].clone()
+        for part in heads.split(",") {
+            let .Some(rule) = sheet_selector(part.trim()) else {
+                whole = false
+                continue
+            }
+            if rules.len() >= MAX_SHEET_RULES { fail svg_big("a style sheet has too many rules") }
+            rule.text = body.clone()
+            rules.push(rule)
+        }
+        rest = if close >= tail.len() { "" } else { tail[close + 1..tail.len()].trim().clone() }
+    }
+    whole
+}
+
+fn SheetRule.fits(r: SheetRule, node: XamlNode, classes: [str]) -> bool {
+    if !r.name.is_empty() && r.name != node.name { return false }
+    if !r.id.is_empty() && svg_attr(node, "id") != .Some(r.id.clone()) { return false }
+    for c in r.classes { if !(classes.any { own => own == c }) { return false } }
+    true
+}
+
+/// Moves every style sheet into the elements it applies to and empties it.
+fn svg_apply_sheets(mut nodes: Vec<XamlNode>) -> Vec<SvgWarning> fails { SvgError } {
+    let rules: Vec<SheetRule> = []
+    let whole = true
+    for i in 0..nodes.len() {
+        if nodes[i].name != "style" || nodes[i].space != .Svg { continue }
+        let media = svg_attr(nodes[i], "media") ?? "all"
+        let text: str = ""
+        for k in i + 1..nodes[i].end {
+            text.push(nodes[k].text)
+            nodes[k].text = ""
+        }
+        if text.trim().is_empty() { continue }
+        if !(media is "" | "all" | "screen") { whole = false } else if !read_sheet(text, mut rules)? { whole = false }
+    }
+    // Stable, so of two equals the later one stays behind and wins.
+    rules.sort_by_key { r => r.rank }
+    let added: u64 = 0
+    if !rules.is_empty() {
+        for i in 0..nodes.len() {
+            if nodes[i].name.is_empty() || nodes[i].space != .Svg { continue }
+            let classes: Vec<str> = []
+            for word in (svg_attr(nodes[i], "class") ?? "").split(" ") { if !word.trim().is_empty() { classes.push(word.trim().clone()) } }
+            let first: str = ""
+            let last: str = ""
+            for r in rules {
+                if !r.fits(nodes[i], classes) { continue }
+                for d in r.text.split(";") {
+                    if d.trim().is_empty() { continue }
+                    if d.contains("!important") { last.push("${d.trim()};") } else { first.push("${d.trim()};") }
+                }
+            }
+            if first.is_empty() && last.is_empty() { continue }
+            added += first.len() + last.len()
+            if added > MAX_SHEET_STYLE_BYTES { fail svg_big("style sheets add too much to the drawing") }
+            let own = svg_attr(nodes[i], "style") ?? ""
+            // An element's own style wins over a sheet.
+            let joined: str = "${first}${own}${if own.is_empty() || own.ends_with(";") { "" } else { ";" }}${last}"
+            let found = false
+            for a in mut nodes[i].attrs {
+                if a.space == .Plain && a.name == "style" {
+                    a.value = joined.clone()
+                    found = true
+                }
+            }
+            if !found { nodes[i].attrs.push(XamlAttr { space: .Plain, name: "style", value: joined }) }
+        }
+    }
+    if whole { [] } else { [SvgWarning.StyleSheet] }
+}

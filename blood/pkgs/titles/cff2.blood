@@ -1,8 +1,8 @@
 namespace freemix.titles
 
-// Version 2 of the Compact Font Format: outlines that may vary. No title names
-// a place on a face's axes yet, so every glyph is drawn at the default instance,
-// where each variation region counts for nothing and its deltas are dropped.
+// Version 2 of the Compact Font Format: outlines that may vary. At the default
+// instance each variation region counts for nothing and its deltas are dropped;
+// `variation.blood` gives the regions their shares elsewhere on the axes.
 
 /// Operands a CFF2 DICT or charstring may hold at once.
 const MAX_CFF2_OPERANDS: u64 = 513
@@ -16,7 +16,16 @@ fn variation_store(data: [u8], at: u64, end: u64) -> u64 fails { TitleAssetError
     if at + 2 > end { fail bad_cff(what) }
     let store = at + 2
     let limit = store + be16(data, at)
-    if limit > end || store + 8 > limit { fail bad_cff(what) }
+    if limit > end { fail bad_cff(what) }
+    check_item_store(data, store, limit)?
+    store
+}
+
+/// Checks an ItemVariationStore that ends before `limit`: its regions, and the
+/// regions that its lists name.
+fn check_item_store(data: [u8], store: u64, limit: u64) fails { TitleAssetError } {
+    let what = "VariationStore"
+    if store + 8 > limit { fail bad_cff(what) }
     if be16(data, store) != 1 { fail TitleAssetError.FontUnsupported { reason: "CFF2 VariationStore format" } }
     let regions = store + be32(data, store + 2)
     let lists = be16(data, store + 6)
@@ -34,7 +43,6 @@ fn variation_store(data: [u8], at: u64, end: u64) -> u64 fails { TitleAssetError
             if be16(data, list + 6 + k * 2) >= known { fail bad_cff(what) }
         }
     }
-    store
 }
 
 /// A `vsindex` operand as the number of a list the store holds.
@@ -44,26 +52,36 @@ fn variation_list(data: [u8], store: u64, value: f64) -> Option<u64> {
     if index < be16(data, store + 6) { .Some(index) } else { .None }
 }
 
-/// Runs `blend` at the default instance: takes the count `n` and the deltas of
-/// `n` values off the stack, and leaves the values. False when it is malformed.
-fn drop_deltas(data: [u8], store: u64, variation: u64, mut stack: Vec<f64>) -> bool {
+/// Runs `blend`: takes the count `n` and the deltas of `n` values off the stack
+/// and leaves the values, moved by their deltas times the regions' shares. No
+/// shares are the default instance. False when it is malformed.
+fn blend_deltas(data: [u8], store: u64, variation: u64, shares: [f64], mut stack: Vec<f64>) -> bool {
     if store == 0 || variation >= be16(data, store + 6) || stack.is_empty() { return false }
-    let regions = be16(data, store + be32(data, store + 8 + variation * 4) + 4)
+    let list = store + be32(data, store + 8 + variation * 4)
+    let regions = be16(data, list + 4)
     let held = stack.len() - 1
     let wanted = stack[held]
     if !(wanted >= 1.0 && wanted <= held.to_f64()) || wanted != std.f64.floor(wanted) { return false }
     let values = wanted.to_u64()
     if values * (regions + 1) > held { return false }
+    let first = held - values * (regions + 1)
+    if !shares.is_empty() {
+        for k in 0..regions {
+            let share = shares[be16(data, list + 6 + k * 2)]
+            if share == 0.0 { continue }
+            for i in 0..values { stack[first + i] = stack[first + i] + stack[first + values + i * regions + k] * share }
+        }
+    }
     stack.truncate(held - values * regions)
     true
 }
 
 /// Runs `vsindex` or `blend`. A charstring may choose its list once, and only
 /// before it blends.
-fn Type2.vary(mut p: Type2, data: [u8], store: u64, blend: bool) -> bool {
+fn Type2.vary(mut p: Type2, data: [u8], store: u64, shares: [f64], blend: bool) -> bool {
     if blend {
         p.varied = true
-        return drop_deltas(data, store, p.variation, mut p.stack)
+        return blend_deltas(data, store, p.variation, shares, mut p.stack)
     }
     if p.varied || p.stack.len() != 1 { return false }
     let .Some(chosen) = variation_list(data, store, p.stack[0]) else { return false }
@@ -101,5 +119,5 @@ fn CffFont.parse_second(data: [u8], start: u64, length: u64, units: u64, glyphs:
     } else if privates.len() > 1 {
         fail bad_cff("FDSelect")
     }
-    CffFont { second: true, store, charstrings, globals, privates, select, end }
+    CffFont { second: true, store, scalars: [], charstrings, globals, privates, select, end }
 }

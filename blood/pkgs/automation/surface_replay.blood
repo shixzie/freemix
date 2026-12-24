@@ -1,0 +1,268 @@
+namespace freemix.automation
+
+// Instant replay on a control surface: what its buttons do, which deck each
+// controller drives, and what its lamps show. The wheels are in
+// surface_wheel.blood. Nothing here moves a deck by itself.
+
+/// How long a stepped event counts as the deck's before the show confirms it.
+priv const SURFACE_AIM_MS: u64 = 1_000
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SurfaceDeck { A, B }
+
+/// A deck, or whichever deck is selected at the moment.
+@derive(Copy, Eq, Show)
+pub enum SurfaceDeckRef { A, B, Selected }
+
+pub fn SurfaceDeckRef.of(who: SurfaceDeckRef, selected: SurfaceDeck) -> SurfaceDeck {
+    match who { .A => .A, .B => .B, .Selected => selected }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SurfaceReplayAction {
+    /// Selects the deck of every controller that has none of its own.
+    Select(SurfaceDeck)
+    SelectOther
+    PlayPause
+    Play
+    Pause
+    /// Plays at 25, 50, 75 or 100 percent.
+    Speed(u8)
+    MarkIn
+    MarkOut
+    /// Makes an event from the marks, or of the last 5, 10 or 20 seconds.
+    Create
+    Last(u8)
+    /// Cues the event after or before the one on the deck.
+    Next
+    Previous
+    /// Puts the deck on Program, or takes it off again.
+    Program
+    Exit
+}
+
+/// What a press comes to once deck and event are known.
+@derive(Copy, Eq, Show)
+pub enum SurfaceReplayCommand {
+    Play { input: u64, percent: u8 }
+    Pause { input: u64 }
+    MarkIn
+    MarkOut
+    Create
+    Last { seconds: u8 }
+    Cue { input: u64, event: u32 }
+    Program { input: u64 }
+    Exit { input: u64, to: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SurfaceReplaySign {
+    Playing(SurfaceDeckRef)
+    Selected(SurfaceDeck)
+    OnAir(SurfaceDeckRef)
+    /// How far the deck is into its event, from 0 to 1.
+    Position(SurfaceDeckRef)
+    /// The speed either way, where 1 is real time or faster.
+    Speed(SurfaceDeckRef)
+    /// The deck's chosen speed is this many percent.
+    Preset { deck: SurfaceDeckRef, percent: u8 }
+    MarkIn
+    MarkOut
+}
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceDeckView {
+    /// The Replay input that shows this deck.
+    pub input: u64
+    pub event: Option<u32> = .None
+    pub moving: bool = false
+    /// The speed right now; 0 while it stands.
+    pub permille: i64 = 0
+    /// The speed it plays at when told to play.
+    pub percent: u8 = 100
+    pub position_permille: u16 = 0
+    pub on_air: bool = false
+}
+
+/// The replay desk as it last reported.
+@derive(Eq, Show)
+pub struct SurfaceReplayView {
+    pub a: Option<SurfaceDeckView> = .None
+    pub b: Option<SurfaceDeckView> = .None
+    pub mark_in: bool = false
+    pub mark_out: bool = false
+    /// Events in order. Only read when `SurfaceDesk.wants_events`.
+    pub events: Vec<u32> = []
+    /// The input that was last on Program without being a replay.
+    pub home: Option<u64> = .None
+}
+
+pub fn SurfaceReplayView.deck(view: SurfaceReplayView, deck: SurfaceDeck) -> Option<SurfaceDeckView> {
+    match deck { .A => view.a, .B => view.b }
+}
+
+// ------------------------------------------------------------------ words
+
+priv fn surface_deck_ref(word: str) -> Option<SurfaceDeckRef> {
+    match word { "a" => .Some(.A), "b" => .Some(.B), "selected" => .Some(.Selected), _ => .None }
+}
+
+priv fn surface_percent(word: str) -> Option<u8> {
+    match word { "25" => .Some(25), "50" => .Some(50), "75" => .Some(75), "100" => .Some(100), _ => .None }
+}
+
+/// The words after `replay.`.
+priv fn surface_replay_action(words: [str]) -> Option<SurfaceReplayAction> {
+    if words.len() == 1 {
+        return match words[0] {
+            "play-pause" => .Some(.PlayPause)
+            "play" => .Some(.Play)
+            "pause" => .Some(.Pause)
+            "mark-in" => .Some(.MarkIn)
+            "mark-out" => .Some(.MarkOut)
+            "create" => .Some(.Create)
+            "next" => .Some(.Next)
+            "previous" => .Some(.Previous)
+            "program" => .Some(.Program)
+            "exit" => .Some(.Exit)
+            _ => .None
+        }
+    }
+    if words.len() != 2 { return .None }
+    match words[0] {
+        "deck" => match words[1] {
+            "a" => .Some(.Select(.A))
+            "b" => .Some(.Select(.B))
+            "other" => .Some(.SelectOther)
+            _ => .None
+        }
+        "speed" => match surface_percent(words[1]) { .Some(percent) => .Some(.Speed(percent)), .None => .None }
+        "last" => match words[1] { "5" => .Some(.Last(5)), "10" => .Some(.Last(10)), "20" => .Some(.Last(20)), _ => .None }
+        _ => .None
+    }
+}
+
+/// The words after `replay.`.
+priv fn surface_replay_sign(words: [str]) -> Option<SurfaceReplaySign> {
+    if words.len() == 1 { return match words[0] { "mark-in" => .Some(.MarkIn), "mark-out" => .Some(.MarkOut), _ => .None } }
+    if words.len() < 2 { return .None }
+    let .Some(deck) = surface_deck_ref(words[1]) else { return .None }
+    if words.len() == 3 && words[0] == "preset" {
+        return match surface_percent(words[2]) { .Some(percent) => .Some(.Preset { deck, percent }), .None => .None }
+    }
+    if words.len() != 2 { return .None }
+    match words[0] {
+        "playing" => .Some(.Playing(deck))
+        "on-air" => .Some(.OnAir(deck))
+        "position" => .Some(.Position(deck))
+        "speed" => .Some(.Speed(deck))
+        "selected" => match deck { .A => .Some(.Selected(.A)), .B => .Some(.Selected(.B)), .Selected => .None }
+        _ => .None
+    }
+}
+
+/// Program is the operator's, whoever may drive the decks.
+pub fn SurfaceReplayAction.needs_operator(action: SurfaceReplayAction) -> bool { action is .Program | .Exit }
+
+pub fn SurfaceReplayAction.selects(action: SurfaceReplayAction) -> bool { action is .Select(_) | .SelectOther }
+
+// ---------------------------------------------------------------- presses
+
+@derive(Copy)
+priv struct SurfaceAim { event: u32, until_ms: u64 }
+
+/// Which deck the free controllers drive, and events not yet confirmed.
+priv struct SurfaceDecks {
+    selected: SurfaceDeck = .A
+    aim_a: Option<SurfaceAim> = .None
+    aim_b: Option<SurfaceAim> = .None
+}
+
+priv enum SurfacePress { Order(SurfaceReplayCommand), Done, Unknown }
+
+/// The event a step leads to. Presses in quick succession each go one on,
+/// although the deck has not reported the first yet.
+priv fn surface_step_event(mut decks: SurfaceDecks, deck: SurfaceDeck, view: SurfaceReplayView, on_deck: Option<u32>, forward: bool, now_ms: u64)
+    -> Option<u32> {
+    if view.events.is_empty() { return .None }
+    let aim = if deck == .A { decks.aim_a } else { decks.aim_b }
+    let from = on_deck
+    if aim is .Some(held) && now_ms < held.until_ms { from = .Some(held.event) }
+    let last = view.events.len() - 1
+    let at: Option<u64> = .None
+    if from is .Some(event) { for i in 0..view.events.len() { if view.events[i] == event { at = .Some(i) } } }
+    // With nothing cued, both ways lead to the newest event.
+    let to = last
+    if at is .Some(i) {
+        if (forward && i == last) || (!forward && i == 0) { return .None }
+        to = if forward { i + 1 } else { i - 1 }
+    }
+    let next = Option.Some(SurfaceAim { event: view.events[to], until_ms: now_ms.saturating_add(SURFACE_AIM_MS) })
+    if deck == .A { decks.aim_a = next } else { decks.aim_b = next }
+    .Some(view.events[to])
+}
+
+priv fn surface_replay_press(mut decks: SurfaceDecks, who: SurfaceDeckRef, action: SurfaceReplayAction, replay: Option<SurfaceReplayView>, now_ms: u64)
+    -> SurfacePress {
+    let .Some(view) = replay else { return .Unknown }
+    if action.selects() {
+        let to: SurfaceDeck = match action {
+            .Select(deck) => deck
+            _ => if decks.selected == .A { .B } else { .A }
+        }
+        if view.deck(to).is_none() { return .Unknown }
+        decks.selected = to
+        return .Done
+    }
+    match action {
+        .MarkIn => return .Order(.MarkIn)
+        .MarkOut => return .Order(.MarkOut)
+        .Create => return .Order(.Create)
+        .Last(seconds) => return .Order(.Last { seconds })
+        _ => {}
+    }
+    let id = who.of(decks.selected)
+    let .Some(deck) = view.deck(id) else { return .Unknown }
+    let input = deck.input
+    match action {
+        .PlayPause => if deck.moving { .Order(.Pause { input }) } else { .Order(.Play { input, percent: deck.percent }) }
+        .Play => .Order(.Play { input, percent: deck.percent })
+        .Pause => .Order(.Pause { input })
+        .Speed(percent) => .Order(.Play { input, percent })
+        .Next | .Previous => match surface_step_event(mut decks, id, view, deck.event, action is .Next, now_ms) {
+            .Some(event) => .Order(.Cue { input, event })
+            .None => .Unknown
+        }
+        .Program => .Order(.Program { input })
+        .Exit => match view.home { .Some(to) if deck.on_air => .Order(.Exit { input, to }), _ => .Unknown }
+        _ => .Done
+    }
+}
+
+// ------------------------------------------------------------------ signs
+
+priv fn surface_replay_key(sign: SurfaceReplaySign) -> str { "replay.${std.text.show(sign)}" }
+
+/// Between 0 and 1. A deck that the show does not have is dark.
+priv fn surface_replay_level(sign: SurfaceReplaySign, selected: SurfaceDeck, replay: Option<SurfaceReplayView>) -> f64 {
+    let .Some(view) = replay else { return 0.0 }
+    let lit = match sign {
+        .Selected(deck) => deck == selected
+        .MarkIn => view.mark_in
+        .MarkOut => view.mark_out
+        .Playing(who) | .OnAir(who) | .Position(who) | .Speed(who) | .Preset { deck: who, .. } => {
+            let .Some(deck) = view.deck(who.of(selected)) else { return 0.0 }
+            match sign {
+                .Playing(_) => deck.moving
+                .OnAir(_) => deck.on_air
+                .Preset { percent, .. } => deck.percent == percent
+                .Position(_) => return std.num.min(deck.position_permille, 1_000).to_f64() / 1_000.0
+                _ => {
+                    let speed = if deck.permille < 0 { 0 - deck.permille } else { deck.permille }
+                    return std.num.min(speed, 1_000).to_f64() / 1_000.0
+                }
+            }
+        }
+    }
+    if lit { 1.0 } else { 0.0 }
+}

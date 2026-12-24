@@ -1,0 +1,24 @@
+namespace freemix.protocol
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum StreamSrtRole { Caller, Listener, Rendezvous }
+
+pub fn StreamSrtRole.token(role: StreamSrtRole) -> str {
+    match role { .Caller => "caller", .Listener => "listener", .Rendezvous => "rendezvous" }
+}
+
+/// What is known of a stream sent over SRT beside its bytes, bit rate, drops
+/// and reconnects. FFmpeg does not report SRT's round trip time, lost or
+/// retransmitted packets or its send buffer, so there is no field for them.
+@derive(Copy, Eq, Show, std.Json)
+pub struct StreamSrtStatus {
+    pub role: StreamSrtRole
+    /// As set for this side. The two sides use the higher one.
+    pub latency_ms: u32
+    pub encrypted: bool
+    /// Show time that waits in front of the encoder. It grows when the link
+    /// takes less than the stream needs, until frames are dropped.
+    pub queued_ms: u32 = 0
+    /// Audio tracks in the stream, the main mix included.
+    pub audio_tracks: u32 = 1
+}

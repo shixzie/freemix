@@ -1,0 +1,513 @@
+namespace freemix.data
+
+// Connections to servers that do not speak HTTP. The address rules are those
+// of an HTTPS source: every address a name resolves to must be public, unless
+// the operator marked the peer private, and without TLS it must be private.
+
+priv const PEER_CONNECT_MS: u64 = 5_000
+/// How long a server may stay silent before it is asked for a sign of life,
+/// and how long after that the connection counts as dead.
+priv const STREAM_PING_MS: u64 = 60_000
+priv const STREAM_DEAD_MS: u64 = 120_000
+priv const STREAM_FIRST_WAIT_MS: u64 = 1_000
+priv const STREAM_LONGEST_WAIT_MS: u64 = 60_000
+/// A connection this old was a good one, so the next wait starts small again.
+priv const STREAM_SETTLED_MS: u64 = 30_000
+
+/// What a stream worker found. Rows replace the whole table.
+pub enum StreamNews {
+    Rows(DataTable)
+    /// Connected, with nothing new.
+    Quiet
+    Failed(ProviderFault)
+}
+
+/// Where stream workers leave their latest news for the one owner of the
+/// [[DataProvider]]. Only the newest table is kept.
+pub shareable service ProviderStreams default ProviderStreams.Off {
+    fn leave(source: str, move news: StreamNews)
+    fn take(source: str) -> Option<StreamNews>
+    fn close()
+    fn closed() -> bool
+}
+
+pub layer ProviderStreams.Off: ProviderStreams {
+    fn leave(source: str, move news: StreamNews) { let _ = move news }
+    fn take(source: str) -> Option<StreamNews> { .None }
+    fn close() {}
+    fn closed() -> bool { true }
+}
+
+priv struct StreamMail { source: str, rows: Option<DataTable> = .None, quiet: bool = false, fault: Option<ProviderFault> = .None }
+priv struct StreamPost { closed: bool = false, mail: Vec<StreamMail> = [] }
+
+pub layer ProviderStreams.Live: ProviderStreams {
+    let post: std.sync.Mutex<StreamPost> = std.sync.Mutex.new(StreamPost {})
+
+    fn leave(source: str, move news: StreamNews) {
+        post.with { mut p =>
+            let at = p.mail.len()
+            for i in 0..p.mail.len() { if p.mail[i].source == source { at = i } }
+            if at == p.mail.len() { p.mail.push(StreamMail { source: source.clone() }) }
+            match news {
+                .Rows(table) => {
+                    p.mail[at].rows = .Some(table.clone())
+                    p.mail[at].fault = .None
+                }
+                .Quiet => {
+                    p.mail[at].quiet = true
+                    p.mail[at].fault = .None
+                }
+                .Failed(fault) => {
+                    p.mail[at].quiet = false
+                    p.mail[at].fault = .Some(fault)
+                }
+            }
+        }
+    }
+
+    /// Rows that came before a fault are handed out first.
+    fn take(source: str) -> Option<StreamNews> {
+        post.with { mut p =>
+            for i in 0..p.mail.len() {
+                if p.mail[i].source != source { continue }
+                if p.mail[i].rows.take() is .Some(table) {
+                    p.mail[i].quiet = false
+                    return Option<StreamNews>.Some(.Rows(table))
+                }
+                if p.mail[i].fault is .Some(fault) {
+                    p.mail[i].fault = .None
+                    return Option<StreamNews>.Some(.Failed(fault))
+                }
+                if p.mail[i].quiet {
+                    p.mail[i].quiet = false
+                    return Option<StreamNews>.Some(.Quiet)
+                }
+            }
+            Option<StreamNews>.None
+        }
+    }
+
+    fn close() { post.with { mut p => p.closed = true } }
+    fn closed() -> bool { post.with { p => p.closed } }
+}
+
+/// What a database read may touch. Only a grant makes one.
+pub struct PeerQuery { priv peer: ProviderPeer, priv query: PgQuery }
+
+/// Runs granted queries. The default reaches nothing.
+pub shareable service ProviderPeers default ProviderPeers.Off {
+    fn query(ask: PeerQuery) -> Vec<u8> fails { ProviderFault }
+}
+
+pub layer ProviderPeers.Off: ProviderPeers {
+    fn query(ask: PeerQuery) -> Vec<u8> fails { ProviderFault } { fail ProviderFault.Denied }
+}
+
+pub layer ProviderPeers.Live: ProviderPeers needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup,
+} {
+    fn query(ask: PeerQuery) -> Vec<u8> fails { ProviderFault } { rows_encode(peer_query(ask.peer, ask.query)?) }
+}
+
+/// Adds databases to the files and endpoints of the [[ProviderIo]] below it.
+pub layer ProviderIo.WithPeers: ProviderIo needs { ProviderIo, ProviderPeers, ProviderSecrets } {
+    fn read(target: ProviderTarget) -> Vec<u8> fails { ProviderFault } {
+        let .Postgres { peer, user, database, secret, statement, rows } = target.origin else { return ProviderIo.read(target)? }
+        let .Some(password) = ProviderSecrets.bearer(secret) else { fail ProviderFault.SecretUnavailable }
+        ProviderPeers.query(PeerQuery { peer: peer.clone(), query: PgQuery {
+            user: user.clone(), database: database.clone(), password, statement: statement.clone()
+            timeout_ms: PROVIDER_IDLE_TIMEOUT_MS, max_rows: rows, max_bytes: target.max_bytes
+        } })?
+    }
+}
+
+// ---------------------------------------------------------------- socket
+
+/// One TCP connection, sealed with TLS once a session is in place.
+priv struct PeerSocket {
+    fd: std.os.Fd
+    session: Vec<tls.Session>
+    cipher: std.bytes.Bytes
+    plain: std.bytes.Bytes
+    ended: bool
+}
+
+priv fn peer_deadline(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_add(ms * 1_000_000) }
+
+priv fn peer_dial(peer: ProviderPeer) -> PeerSocket needs { std.sys.Net, std.sys.Clock, http.HostLookup } fails { ProviderFault } {
+    let addresses = http.HostLookup.resolve(peer.host) catch { _ => fail ProviderFault.Unreachable }
+    for address in addresses {
+        // One private answer spoils the name, or a server could pick a target inside.
+        let inside = http.is_private(address)
+        if (inside && !peer.private) || (!inside && !peer.tls) { fail ProviderFault.Denied }
+    }
+    let last = ProviderFault.Unreachable
+    for address in addresses {
+        let .Some(.V4 { addr }) = http.parse_ip(address) else { continue }
+        let wait = std.os.Timespec { sec: (PEER_CONNECT_MS / 1_000).to_i64(), nsec: 0 }
+        match (try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), peer.port), .Some(wait))) {
+            .Ok(fd) => {
+                if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+                    std.sys.Net.close_quiet(move fd)
+                    fail ProviderFault.Unreachable
+                }
+                return PeerSocket { fd: move fd, session: Vec.new_linear<tls.Session>(), cipher: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(), ended: false }
+            }
+            .Err(error) => { if error.kind is .TimedOut { last = .Timeout } }
+        }
+    }
+    fail last
+}
+
+priv fn peer_close(move s: PeerSocket) needs { std.sys.Net } {
+    let PeerSocket { fd, session, cipher, plain, .. } = move s
+    cipher.zeroize()
+    plain.zeroize()
+    for one in move session { one.abort() }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Waits until the socket can be read, or written. False when time is up.
+priv fn peer_wait(s: PeerSocket, write: bool, until: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { ProviderFault } {
+    let now = std.sys.Clock.now()
+    if now >= until { return false }
+    let poll = std.sys.Poll.open() catch { _ => fail ProviderFault.Unreachable }
+    let events: Vec<std.sys.PollEvent> = []
+    let interest = std.sys.Interest.of(if write { .Writable } else { .Readable })
+    let ready: Result<u64, std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poll, s.fd.borrow(), std.sys.Token { raw: 1 }, interest)?
+        Result.Ok(std.sys.Poll.wait(mut poll, mut events, .Some(until - now))?)
+    } catch { e => Result.Err(e) }
+    let _ = try std.sys.Poll.close(mut poll)
+    match ready {
+        .Ok(count) => count > 0
+        .Err(_) => fail ProviderFault.Unreachable
+    }
+}
+
+priv fn peer_push(mut s: PeerSocket, bytes: std.bytes.Bytes, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ProviderFault } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        match (try std.sys.Net.send_from(s.fd, bytes, at)) {
+            .Ok(sent) => { at += sent }
+            .Err(error) => {
+                if error.kind != .WouldBlock { fail ProviderFault.Unreachable }
+                if !peer_wait(s, true, until)? && std.sys.Clock.now() >= until { fail ProviderFault.Timeout }
+            }
+        }
+    }
+}
+
+/// Reads once into `into`. False when nothing came before `until`.
+priv fn peer_pull(mut s: PeerSocket, mut into: std.bytes.Bytes, until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ProviderFault } {
+    loop {
+        match (try std.sys.Net.recv_upto(s.fd, mut into, 16_384)) {
+            .Ok(0) => {
+                s.ended = true
+                return false
+            }
+            .Ok(_) => return true
+            .Err(error) => {
+                if error.kind != .WouldBlock { fail ProviderFault.Unreachable }
+                if !peer_wait(s, false, until)? && std.sys.Clock.now() >= until { return false }
+            }
+        }
+    }
+}
+
+priv fn peer_seal(mut s: PeerSocket, host: str, until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ProviderFault } {
+    let name = tls.ServerName.parse(host) catch { _ => fail ProviderFault.Tls }
+    let roots = tls.TrustStore.system() catch { _ => fail ProviderFault.Tls }
+    let seed = std.bytes.Bytes.from_vec(std.sys.Random.bytes(32) catch { _ => fail ProviderFault.Tls })
+    if seed.len() != 32 { fail ProviderFault.Tls }
+    let start = tls.TlsHandshake.client(tls.ClientConfig { server_name: name, roots }, tls.array32(seed.view_of()), std.sys.Clock.wall())
+    seed.zeroize()
+    let rx = std.bytes.Bytes.new()
+    loop (hs: tls.TlsHandshake = start) {
+        let tx = std.bytes.Bytes.new()
+        let step: Result<tls.Progress, tls.Error> = try { Result.Ok(hs.step(mut rx, mut tx)?) } catch { e => Result.Err(e) }
+        match move step {
+            .Err(_) => fail ProviderFault.Tls
+            .Ok(.Established { session, .. }) => {
+                s.session.push(move session)
+                s.cipher = move rx
+                peer_push(mut s, tx, until)?
+                return
+            }
+            .Ok(.NeedMore { hs: next }) => {
+                let went: Result<bool, ProviderFault> = try {
+                    peer_push(mut s, tx, until)?
+                    Result.Ok(peer_pull(mut s, mut rx, until)?)
+                } catch { e => Result.Err(e) }
+                match went {
+                    .Ok(true) => continue(next)
+                    .Ok(false) => {
+                        let _ = next.abort()
+                        fail if s.ended { ProviderFault.Tls } else { ProviderFault.Timeout }
+                    }
+                    .Err(fault) => {
+                        let _ = next.abort()
+                        fail fault
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn peer_send(mut s: PeerSocket, bytes: [u8], until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ProviderFault } {
+    if bytes.len == 0 { return }
+    let out = std.bytes.Bytes.new()
+    if s.session.len_linear() == 0 { out.push_bytes(bytes) }
+    else if s.session[0].seal(bytes, mut out).is_err() { fail ProviderFault.Tls }
+    defer out.zeroize()
+    peer_push(mut s, out, until)?
+}
+
+/// Adds what has arrived to `s.plain`. False when nothing came in time; a
+/// server that hung up sets `s.ended`.
+priv fn peer_receive(mut s: PeerSocket, until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ProviderFault } {
+    let before = s.plain.len()
+    if s.session.len_linear() == 0 {
+        let into = std.mem.replace<std.bytes.Bytes>(mut s.plain, std.bytes.Bytes.new())
+        let got: Result<bool, ProviderFault> = try { Result.Ok(peer_pull(mut s, mut into, until)?) } catch { e => Result.Err(e) }
+        s.plain = move into
+        match got { .Ok(any) => return any, .Err(fault) => fail fault }
+    }
+    loop {
+        let answer = std.bytes.Bytes.new()
+        let opened = s.session[0].open(mut s.cipher, mut s.plain, mut answer) catch { _ => fail ProviderFault.Tls }
+        if answer.len() > 0 { peer_push(mut s, answer, until)? }
+        match opened {
+            .Data => { if s.plain.len() > before { return true } }
+            .Handled => {}
+            .PeerClosed => {
+                s.ended = true
+                return false
+            }
+            .NeedMore => {
+                let into = std.mem.replace<std.bytes.Bytes>(mut s.cipher, std.bytes.Bytes.new())
+                let got: Result<bool, ProviderFault> = try { Result.Ok(peer_pull(mut s, mut into, until)?) } catch { e => Result.Err(e) }
+                s.cipher = move into
+                match got {
+                    .Ok(true) => {}
+                    // Without its goodbye a sealed stream may have been cut short.
+                    .Ok(false) => { if s.ended { fail ProviderFault.Unreachable } else { return false } }
+                    .Err(fault) => fail fault
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- database
+
+priv fn peer_nonce() -> str needs { std.sys.Random } fails { ProviderFault } {
+    let bytes = std.sys.Random.bytes(18) catch { _ => fail ProviderFault.Unreachable }
+    std.enc.base64_str(bytes.view_of(), .Standard)
+}
+
+priv fn peer_query(peer: ProviderPeer, query: PgQuery) -> DataTable
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ProviderFault } {
+    let until = peer_deadline(PEER_CONNECT_MS + query.timeout_ms + 2_000)
+    let s = peer_dial(peer)?
+    let answer: Result<DataTable, ProviderFault> = try { Result.Ok(peer_ask(mut s, peer, query, until)?) } catch { e => Result.Err(e) }
+    peer_close(move s)
+    match answer { .Ok(table) => table, .Err(fault) => fail fault }
+}
+
+priv fn peer_ask(mut s: PeerSocket, peer: ProviderPeer, query: PgQuery, until: u64) -> DataTable
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ProviderFault } {
+    if peer.tls {
+        peer_send(mut s, pg_tls_request().view_of(), until)?
+        if !peer_receive(mut s, until)? { fail if s.ended { ProviderFault.Unreachable } else { ProviderFault.Timeout } }
+        // One byte and nothing after it: more would have come from someone
+        // in between, before the handshake.
+        if s.plain.len() != 1 || s.plain.view_of()[0] != 'S' { fail ProviderFault.Tls }
+        s.plain.clear()
+        peer_seal(mut s, peer.host, until)?
+    }
+    let session = PgSession.new(query, peer.tls, peer_nonce()?)
+    loop {
+        let out = session.take()
+        // The goodbye after a full answer may find nobody there.
+        let done = try { session.table()? } catch { e => fail pg_fault(e) }
+        if done is .Some(table) {
+            let _ = try peer_send(mut s, out.view_of(), until)
+            return table
+        }
+        peer_send(mut s, out.view_of(), until)?
+        if !peer_receive(mut s, until)? { fail if s.ended { ProviderFault.Unreachable } else { ProviderFault.Timeout } }
+        let bytes = s.plain.view_of().to_vec()
+        s.plain.clear()
+        try { session.feed(bytes.view_of())? } catch { e => fail pg_fault(e) }
+    }
+}
+
+// ---------------------------------------------------------------- streams
+
+/// One stream that a worker has to keep open.
+pub struct StreamGrant { pub source: str, priv peer: ProviderPeer, priv talk: StreamTalk, priv secret: Option<SecretRefId>, priv keep: u64 }
+
+pub fn ProviderGrants.streams(g: ProviderGrants) -> Vec<StreamGrant> {
+    let out: Vec<StreamGrant> = []
+    for grant in g.items {
+        if grant.origin is .Stream { peer, talk, secret, keep } {
+            out.push(StreamGrant { source: grant.id.clone(), peer: peer.clone(), talk: talk.clone(), secret: secret.clone(), keep })
+        }
+    }
+    out
+}
+
+/// The wait before the next try: twice the last one, and up to a quarter more
+/// so that many clients do not come back at the same moment.
+pub fn stream_wait_ms(tries: u64, chance: u8) -> u64 {
+    let wait = STREAM_FIRST_WAIT_MS
+    for _ in 1..(if tries < 1 { 1 } else if tries > 8 { 8 } else { tries }) { wait *= 2 }
+    if wait > STREAM_LONGEST_WAIT_MS { wait = STREAM_LONGEST_WAIT_MS }
+    wait + wait / 4 * chance.to_u64() / 255
+}
+
+/// Keeps one stream open until [[ProviderStreams.close]]. Fork one for each.
+pub fn run_stream(grant: StreamGrant) needs {
+    ProviderStreams, ProviderSecrets, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup,
+} {
+    let tries: u64 = 0
+    let rows = StreamRows.new(grant.keep)
+    while !ProviderStreams.closed() {
+        let from = std.sys.Clock.now()
+        let end: ProviderFault = try { stream_visit(grant, mut rows)? } catch { fault => fault }
+        if ProviderStreams.closed() { return }
+        ProviderStreams.leave(grant.source, .Failed(end))
+        tries = if std.sys.Clock.now() - from >= STREAM_SETTLED_MS * 1_000_000 { 1 } else { tries + 1 }
+        let chance: u8 = if (try std.sys.Random.bytes(1)) is .Ok(b) && b.len() == 1 { b[0] } else { 0 }
+        let until = peer_deadline(stream_wait_ms(tries, chance))
+        while std.sys.Clock.now() < until && !ProviderStreams.closed() { std.sys.Clock.sleep(std.time.millis(50)) }
+    }
+}
+
+/// One connection from dial to end. It answers why it ended.
+priv fn stream_visit(grant: StreamGrant, mut rows: StreamRows) -> ProviderFault needs {
+    ProviderStreams, ProviderSecrets, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup,
+} fails { ProviderFault } {
+    let secret: Option<str> = .None
+    if grant.secret is .Some(id) {
+        secret = ProviderSecrets.bearer(id)
+        if secret is .None { fail ProviderFault.SecretUnavailable }
+    }
+    let s = peer_dial(grant.peer)?
+    let end: ProviderFault = try { stream_listen(mut s, grant, secret, mut rows)? } catch { fault => fault }
+    peer_close(move s)
+    end
+}
+
+priv fn stream_mask() -> [u8; 4] needs { std.sys.Random } fails { ProviderFault } {
+    let raw = std.sys.Random.bytes(4) catch { _ => fail ProviderFault.Unreachable }
+    [raw[0], raw[1], raw[2], raw[3]]
+}
+
+priv fn stream_listen(mut s: PeerSocket, grant: StreamGrant, secret: Option<str>, mut rows: StreamRows) -> ProviderFault needs {
+    ProviderStreams, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+} fails { ProviderFault } {
+    if grant.peer.tls { peer_seal(mut s, grant.peer.host, peer_deadline(PEER_CONNECT_MS))? }
+    let lines = StreamLines {}
+    let irc: Vec<IrcClient> = []
+    let web: Vec<http.WsClient> = []
+    match grant.talk {
+        .Irc { nick, channels } => {
+            let client = IrcClient.new(nick, channels, secret, grant.keep)
+            // What was said before the line broke stays on the page.
+            client.rows = rows.clone()
+            irc.push(client)
+        }
+        .WebSocket { path } => {
+            let raw = std.sys.Random.bytes(16) catch { _ => fail ProviderFault.Unreachable }
+            let nonce: [u8; 16] = [0; 16]
+            for i in 0..16 { nonce[i] = raw[i] }
+            let usual = grant.peer.port == (if grant.peer.tls { 443 } else { 80 })
+            let host = if usual { grant.peer.host.clone() } else { "${grant.peer.host}:${grant.peer.port}" }
+            let headers: Vec<(str, str)> = []
+            if secret is .Some(token) { headers.push(("Authorization", "Bearer ${token}")) }
+            let config = http.WsClientConfig { max_frame_bytes: MAX_STREAM_LINE_BYTES, max_message_bytes: MAX_STREAM_LINE_BYTES }
+            web.push(http.WsClient.connect(host, path, nonce, headers.view_of(), .None, config) catch { _ => fail ProviderFault.Denied })
+        }
+        _ => {}
+    }
+    let seen = rows.version
+    let heard = std.sys.Clock.now()
+    let started = heard
+    let asked = false
+    let ready = !(grant.talk is .Irc { .. }) && !(grant.talk is .WebSocket { .. })
+    let told: u64 = 0
+    loop {
+        if ProviderStreams.closed() { return .Cancelled }
+        if !irc.is_empty() {
+            for line in irc[0].take() { peer_send(mut s, std.bytes.of_str("${line}\r\n").view_of(), peer_deadline(PEER_CONNECT_MS))? }
+        }
+        if !web.is_empty() {
+            while web[0].has_pending_reply() { if !web[0].encode_next_reply(stream_mask()?) { break } }
+            if web[0].has_tx() {
+                let out = web[0].tx_view().to_vec()
+                web[0].consume_tx(out.len())
+                peer_send(mut s, out.view_of(), peer_deadline(PEER_CONNECT_MS))?
+            }
+        }
+        let any = peer_receive(mut s, peer_deadline(100))?
+        let now = std.sys.Clock.now()
+        let now_ms = now / 1_000_000
+        if any {
+            heard = now
+            asked = false
+            let bytes = s.plain.view_of().to_vec()
+            s.plain.clear()
+            if !web.is_empty() {
+                let events: Vec<http.WsEvent> = []
+                let went = try web[0].receive(bytes.view_of(), mut events)
+                for event in events {
+                    match event {
+                        .Opened { .. } => { ready = true }
+                        .Message(.Text(text)) => rows.add_json(text, now_ms)
+                        .Message(_) => { rows.dropped += 1 }
+                        .Closed(_) => { s.ended = true }
+                        _ => {}
+                    }
+                }
+                if went.is_err() { fail if ready { ProviderFault.Encoding } else { ProviderFault.Denied } }
+            } else {
+                for line in lines.push(bytes.view_of()) {
+                    match grant.talk {
+                        .Lines => rows.add_line(line, now_ms)
+                        .JsonLines => rows.add_json(line, now_ms)
+                        _ => { irc[0].line(line, now_ms)? }
+                    }
+                }
+                if !irc.is_empty() {
+                    rows = irc[0].rows.clone()
+                    ready = irc[0].joined
+                }
+            }
+        }
+        if rows.version != seen {
+            seen = rows.version
+            told = now
+            ProviderStreams.leave(grant.source, .Rows(rows.table()))
+        } else if ready && now - told >= 500_000_000 {
+            told = now
+            ProviderStreams.leave(grant.source, .Quiet)
+        }
+        if s.ended { fail ProviderFault.Unreachable }
+        if !ready && now - started > 2 * PEER_CONNECT_MS * 1_000_000 { fail ProviderFault.Timeout }
+        // Plain lines have no question to ask, and their silence is no news.
+        if now - heard > STREAM_PING_MS * 1_000_000 && !asked {
+            asked = true
+            if !irc.is_empty() { peer_send(mut s, b"PING :freemix\r\n", peer_deadline(PEER_CONNECT_MS))? }
+            if !web.is_empty() {
+                let mask = stream_mask()?
+                let _ = try web[0].send_ping([], mask)
+            }
+        }
+        if now - heard > STREAM_DEAD_MS * 1_000_000 && (!irc.is_empty() || !web.is_empty()) { fail ProviderFault.Timeout }
+    }
+}

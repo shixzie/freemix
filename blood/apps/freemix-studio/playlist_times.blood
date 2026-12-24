@@ -1,0 +1,117 @@
+namespace freemix_studio_main
+
+// Timed starts on the Playlist page (OR-015): what the fields mean, and the
+// change that they make. The AppKit side is in `playlist_window.blood`.
+
+/// The "late" menu's value for a start that is not joined.
+priv const TIMED_SKIP: u32 = 4_294_967_295
+
+/// What the operator typed and chose for one start. `id` is 0 for a new one.
+@derive(Eq, Show)
+priv struct TimedForm {
+    id: u64 = 0
+    at: str = "20:00"
+    zone: str = "UTC"
+    days: str = ""
+    entry: u64 = 0
+    late: freemix.protocol.TimedLate = .Join
+    grace_seconds: u32 = 300
+    busy: freemix.protocol.TimedBusy = .Cut
+    enabled: bool = true
+}
+
+priv fn timed_form(row: freemix.protocol.WireTimedStart) -> TimedForm {
+    let days = if row.at.date.is_some() || row.days == freemix.protocol.TIMED_EVERY_DAY { "" } else { row.days_text() }
+    TimedForm { id: row.id, at: row.at.text(), zone: row.zone.clone(), days, entry: row.entry ?? 0,
+        late: row.late, grace_seconds: row.grace_seconds, busy: row.busy, enabled: row.enabled }
+}
+
+/// The start in the form, or `None` when a field does not fit.
+priv fn timed_form_row(form: TimedForm, id: u64) -> Option<freemix.protocol.WireTimedStart> {
+    // Commas would add options of the console's own.
+    if form.at.contains(",") || form.zone.contains(",") || form.days.contains(",") || form.at.contains("=") || form.zone.contains("=") || form.days.contains("=") { return .None }
+    let line = "${form.at.trim().replace(" ", "T")},${form.zone.trim()}"
+    let days = form.days.trim()
+    if !days.is_empty() { line.push(",${days}") }
+    let .Ok(row) = (try freemix.routing.timed_start(line, id)) else { return .None }
+    let out = row.clone()
+    // Words such as `wait` belong to the menus.
+    if !days.is_empty() && days != "daily" && row.days == freemix.protocol.TIMED_EVERY_DAY && days.split("+").len() != 7 { return .None }
+    if form.entry != 0 { out.entry = .Some(form.entry) }
+    out.late = form.late
+    out.grace_seconds = form.grace_seconds
+    out.busy = form.busy
+    out.enabled = form.enabled
+    if (try freemix.protocol.validate_timed_starts([out.clone()])).is_err() { .None } else { .Some(out) }
+}
+
+priv fn timed_rows(p: freemix.protocol.PlaylistStatus) -> Vec<freemix.protocol.WireTimedStart> {
+    if p.times is .Some(times) { times.starts.clone() } else { [] }
+}
+
+priv fn timed_row(p: freemix.protocol.PlaylistStatus, id: u64) -> Option<freemix.protocol.WireTimedStart> {
+    for row in timed_rows(p) { if row.id == id { return .Some(row.clone()) } }
+    .None
+}
+
+priv fn timed_free(rows: [freemix.protocol.WireTimedStart]) -> u64 {
+    let id: u64 = 1
+    while (rows.any { row => row.id == id }) { id += 1 }
+    id
+}
+
+/// The complete new list, or `None` when there is nothing to save. Unlike an
+/// entry, a start can also change while the playlist runs.
+priv fn timed_change(view: freemix.studio_admin.OutputView, revision: u64, form: TimedForm, remove: bool) -> Option<freemix.protocol.PlaylistOperation> {
+    if !view.online || view.busy || view.edit_refusal.is_some() || view.revision != revision { return .None }
+    let rows = timed_rows(view.playlist)
+    let out: Vec<freemix.protocol.WireTimedStart> = []
+    if remove {
+        for row in rows { if row.id != form.id { out.push(row.clone()) } }
+        if out.len() == rows.len() { return .None }
+        return .Some(.Times { starts: out })
+    }
+    let id = if form.id == 0 { timed_free(rows) } else { form.id }
+    let made = timed_form_row(form, id)?
+    if made.entry is .Some(entry) && view.playlist.entry(entry).is_none() { return .None }
+    let found = false
+    for row in rows {
+        if row.id != id { out.push(row.clone()); continue }
+        if row == made { return .None }
+        found = true
+        out.push(made.clone())
+    }
+    if !found {
+        if form.id != 0 || rows.len() >= freemix.protocol.MAX_TIMED_STARTS { return .None }
+        out.push(made)
+    }
+    .Some(.Times { starts: out })
+}
+
+/// "Next start at 20:00 Europe/Madrid in 00:12:31", what waits or was missed.
+priv fn timed_words(p: freemix.protocol.PlaylistStatus, frame: u64, rate: freemix.types.FrameRate) -> freemix.ui.GuideText {
+    let .Some(times) = p.times.clone() else { return freemix.ui.guide_text("No timed starts.", "Sin inicios programados.") }
+    let en = "No start ahead"
+    let es = "Ningún inicio pendiente"
+    if times.waiting is .Some(id) {
+        en = "Start ${id} waits for the current entry to end"
+        es = "El inicio ${id} espera a que termine la entrada actual"
+    } else if freemix.routing.next_start_text(p, frame, rate) is .Some(next) {
+        en = "Next start at ${next.0} in ${next.1}"
+        es = "Próximo inicio a las ${next.0} en ${next.1}"
+    }
+    if !times.missed.is_empty() {
+        en.push("   ·   MISSED: ${times.missed.len()}")
+        es.push("   ·   PERDIDOS: ${times.missed.len()}")
+    }
+    freemix.ui.guide_text(en, es)
+}
+
+/// Why the two buttons are off, or what they do.
+priv fn timed_hint(view: freemix.studio_admin.OutputView, current: bool, form: TimedForm) -> str {
+    if !view.online { return "Waiting for the daemon." }
+    if view.edit_refusal.is_some() { return "Editing requires project access. Select an enabled entry for Start or Jump." }
+    if !current { return "The show changed. Reload before editing or using the selection." }
+    if timed_form_row(form, 1).is_none() { return "A start needs a time such as 20:00 or 2027-03-28 20:00, a zone such as Europe/Madrid, and days such as mon+fri." }
+    "Save start keeps the server's rules for this zone in the show."
+}

@@ -13,7 +13,7 @@ priv fn index_of(t: Table, id: u64) -> u64 fails { SourceError } {
     fail SourceError.UnknownSource { id }
 }
 
-priv fn reserved(spec: SourceSpec) -> u64 { frame_bytes(spec) * (spec.buffer_frames + 2) + reserved_sound(spec) }
+priv fn reserved(spec: SourceSpec) -> u64 { most_bytes(spec) + reserved_sound(spec) }
 
 /// Whether `spec` fits beside every source except `replaced`.
 priv fn check_budget(t: Table, spec: SourceSpec, replaced: u64) fails { SourceError } {
@@ -76,7 +76,7 @@ priv fn resume_growth(mut watch: Watch, current: Option<std.sys.Stat>) {
 }
 
 priv fn reconfigure_source(mut t: Table, id: u64, spec: SourceSpec, clip: u64, at_ms: u64)
-    needs { freemix.process.Processes, std.sys.Fs } fails { SourceError } {
+    needs { freemix.process.Processes, std.sys.Fs, FileBirths } fails { SourceError } {
     let i = index_of(t, id)?
     if t.sources[i].spec.input is .Url(old) {
         // Whoever granted this URL granted no other.
@@ -101,7 +101,7 @@ priv fn reconfigure_source(mut t: Table, id: u64, spec: SourceSpec, clip: u64, a
             t.sources[i].spec.video is .Some(_) == (spec.video is .Some(_)) && t.sources[i].fault is .None
         if growing {
             let watch = t.sources[i].watch
-            let current = check_clip_path(new[clip], true, watch.identity, watch.bytes)?
+            let current = check_clip_path(new[clip], true, watch.identity, watch.bytes, watch.birth)?
             if same { resume_growth(mut t.sources[i].watch, current) }
         } else if new[clip].original.is_some() {
             let _ = check_clip_path(new[clip], spec.growth.is_some(), .None, 0)?
@@ -119,10 +119,10 @@ priv fn reconfigure_source(mut t: Table, id: u64, spec: SourceSpec, clip: u64, a
 }
 
 priv fn seek_source(mut s: Source, mut dead: Vec<u64>, clip: u64, at_ms: u64)
-    needs { freemix.process.Processes, std.sys.Fs } fails { SourceError } {
+    needs { freemix.process.Processes, std.sys.Fs, FileBirths } fails { SourceError } {
     check_position(s.spec, clip, at_ms)?
     if s.spec.input is .Clips { clips, .. } && (clips[clip].original.is_some() || s.watch.complete) {
-        let current = check_clip_path(clips[clip], s.spec.growth.is_some(), s.watch.identity, s.watch.bytes)?
+        let current = check_clip_path(clips[clip], s.spec.growth.is_some(), s.watch.identity, s.watch.bytes, s.watch.birth)?
         resume_growth(mut s.watch, current)
     }
     if s.spec.growth is .None {
@@ -133,7 +133,7 @@ priv fn seek_source(mut s: Source, mut dead: Vec<u64>, clip: u64, at_ms: u64)
 }
 
 priv fn restart_source(mut s: Source, mut dead: Vec<u64>)
-    needs { freemix.process.Processes, std.sys.Fs } fails { SourceError } {
+    needs { freemix.process.Processes, std.sys.Fs, FileBirths } fails { SourceError } {
     if s.spec.input is .Device(_) { fail SourceError.NotSupported }
     if is_live(s) {
         move_to(mut s, mut dead, 0, 0)
@@ -170,7 +170,7 @@ priv fn status_of(s: Source) -> SourceStatus {
         id: s.id, state, paused: s.paused, generation: s.generation, clip: at.clip, position_ms: at.base_ms,
         duration_ms: duration, growth: growth_status(s), buffered_frames: s.frames.len(), buffered_samples: held(s), dropped: s.dropped,
         underruns: s.underruns, reconnects: s.reconnects, last_error: s.last_error, message_bytes: s.messages,
-        channels
+        channels, tls_unchecked: s.spec.input is .Url(url) && tls_unchecked(url)
     }
 }
 
@@ -183,7 +183,7 @@ priv struct Pass {
     child: Option<u64> = .None
 }
 
-priv fn pump_all(mut t: Table, now: u64) -> Pass needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } {
+priv fn pump_all(mut t: Table, now: u64) -> Pass needs { freemix.process.Processes, std.sys.Env, std.sys.Fs, FileBirths } {
     let pass = Pass {}
     bury(mut t.dead)
     for i in 0..t.sources.len() {
@@ -209,7 +209,7 @@ priv fn close_all(state: std.sync.Mutex<Table>) needs { freemix.process.Processe
 }
 
 /// Runs `ffprobe` and `ffmpeg` from PATH. Leaving its scope ends every child.
-pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clock, std.sys.Env, std.sys.Fs, FileBirths } {
     let state: std.sync.Mutex<Table> = std.sync.Mutex.new(Table {})
     defer close_all(state)
 

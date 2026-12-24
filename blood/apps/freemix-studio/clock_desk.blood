@@ -34,6 +34,8 @@ priv const CK_REMOVE: i64 = 1818
 priv const CK_OVERRUN: i64 = 1819
 priv const CK_REPEAT: i64 = 1820
 priv const CK_DISMISS: i64 = 1821
+/// Saves the server's present rules for every zone that `zones` names.
+priv const CK_ZONES: i64 = 1822
 priv const CK_ROW: i64 = 1831
 /// Starts or pauses the timer of a row.
 priv const CK_ROW_RUN: i64 = 1851
@@ -51,6 +53,8 @@ priv struct ClockPagePicture {
     /// The newest revision that changed no definition in it.
     revision: u64
     rows: Vec<freemix.protocol.ClockDeskRow>
+    /// Zones whose rules changed on the server since the show saved them.
+    zones: Vec<str> = []
 }
 
 /// What the page knows of its session.
@@ -384,6 +388,7 @@ priv fn clock_page_named(command: freemix.protocol.ClockDeskCommand) -> u64 {
     match command {
         .Operate { clock, .. } | .Remove { clock, .. } => clock,
         .Create { definition } | .Replace { definition, .. } => definition.clock,
+        .RefreshZones { .. } => 0,
     }
 }
 
@@ -394,6 +399,7 @@ priv fn clock_page_verdict(s: ClockPageState, data: ClockPageData) -> ClockPageV
     if !clock_page_home(picture.server, doubt.server) { return .Gone }
     let row = clock_page_row_of(s, clock_page_named(doubt.order.command))
     match doubt.order.command {
+        .RefreshZones { zones } => if (zones.any { z => picture.zones.any({ left => left == z }) }) { .Untouched } else { .Looks },
         .Create { definition } => {
             let .Some(now) = row else { return .Untouched }
             if now.definition == definition { .Looks } else { .Changed }
@@ -525,8 +531,13 @@ priv fn clock_page_plan(s: ClockPageState, data: ClockPageData, tag: i64) -> Res
             .Err(off) => .Err(off),
         }
     }
-    if tag != CK_SAVE && tag != CK_REMOVE { return .Err(why) }
+    if tag != CK_SAVE && tag != CK_REMOVE && tag != CK_ZONES { return .Err(why) }
     if !clock_page_edits(s.role) { return .Err(freemix.ui.guide_text("Only graphics or an administrator can edit clocks.", "Solo gráficos o un administrador puede editar relojes.")) }
+    if tag == CK_ZONES {
+        let .Some(picture) = s.picture else { return .Err(freemix.ui.guide_text("Reading the clocks.", "Leyendo los relojes.")) }
+        if picture.zones.is_empty() { return .Err(freemix.ui.guide_text("The show has the server's time zone rules already.", "El proyecto ya tiene las reglas horarias del servidor.")) }
+        return .Ok(.RefreshZones { zones: picture.zones.clone() })
+    }
     if tag == CK_REMOVE {
         let .Some(row) = clock_page_row(s) else { return .Err(freemix.ui.guide_text("Choose a clock first.", "Elige antes un reloj.")) }
         return .Ok(.Remove { clock: row.definition.clock, fingerprint: row.fingerprint })
@@ -553,7 +564,7 @@ priv fn clock_page_plan(s: ClockPageState, data: ClockPageData, tag: i64) -> Res
 priv fn clock_page_twice(s: ClockPageState, command: freemix.protocol.ClockDeskCommand) -> bool {
     match command {
         .Remove { .. } => true,
-        .Create { .. } => false,
+        .Create { .. } | .RefreshZones { .. } => false,
         .Operate { operation, .. } => operation is .Reset && clock_page_row(s) is .Some(row) && clock_page_running(row),
         // Another way of counting returns the timer to its start.
         .Replace { definition, .. } => clock_page_row(s) is .Some(row) && clock_page_timer(row) && !(row.state is .Idle) && !clock_counts_like(row.definition.kind, definition.kind),
@@ -597,7 +608,7 @@ priv fn clock_page_local(mut s: ClockPageState, data: ClockPageData, tag: i64) -
         }
         CK_OVERRUN => {
             let form = clock_page_form(s)
-            if clock_page_editable(s, data) && clock_form_timer(form.kind) {
+            if clock_page_editable(s, data) && clock_form_overruns(form.kind) {
                 form.overrun = !form.overrun
                 clock_page_typed(mut s, form)
             }
@@ -677,7 +688,7 @@ priv fn clock_page_enabled(s: ClockPageState, data: ClockPageData, tag: i64) -> 
             && clock_page_free(clock_page_rows(s)).is_some(),
         CK_DISCARD => s.draft.is_some() && s.flight.is_none(),
         CK_KEEP => data.online && data.current && s.flight.is_none() && clock_page_drafted(s) is .Some(draft) && draft.conflict,
-        CK_OVERRUN => clock_page_editable(s, data) && clock_form_timer(clock_page_form(s).kind),
+        CK_OVERRUN => clock_page_editable(s, data) && clock_form_overruns(clock_page_form(s).kind),
         CK_REPEAT => s.doubt.is_some() && s.flight.is_none() && clock_page_unrepeatable(s, data).en.is_empty(),
         CK_DISMISS => s.doubt.is_some() && data.online && data.current,
         _ => clock_page_plan(s, data, tag).is_ok(),
@@ -713,6 +724,7 @@ priv fn clock_page_answer(mut s: ClockPageState, token: u64, outcome: ClockPageO
             let done = freemix.ui.guide_text("Done.", "Hecho.")
             match flight.order.command {
                 .Operate { .. } => {}
+                .RefreshZones { .. } => done = freemix.ui.guide_text("Zone rules saved. Undo Show Edit brings the old ones back.", "Reglas guardadas. Deshacer edición recupera las anteriores."),
                 .Create { definition } => {
                     s.own = .Some(ClockPageOwn { revision, clock: definition.clock, removed: false })
                     clock_page_saved(mut s, 0, definition, flight.form)

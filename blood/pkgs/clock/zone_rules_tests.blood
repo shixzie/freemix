@@ -1,0 +1,284 @@
+namespace freemix.clock
+
+priv struct TzKind { offset: i32, dst: u8 = 0, name: u8 }
+
+priv fn tz_word(mut out: Vec<u8>, value: i64, size: u64) {
+    let raw = std.i64.rem_floor(value, 4_294_967_296).to_u64()
+    if size == 8 { tz_word(mut out, std.i64.div_floor(value, 4_294_967_296), 4) }
+    for i in 0..4 { out.push(((raw >> (24 - i * 8)) & 255).to_u8()) }
+}
+
+priv fn tz_text(mut out: Vec<u8>, text: str) { for i in 0..text.len() { out.push(text.byte(i)) } }
+
+priv fn tz_head(mut out: Vec<u8>, version: u8, counts: [i64; 6]) {
+    tz_text(mut out, "TZif")
+    out.push(version)
+    for _ in 0..15 { out.push(0u8) }
+    for n in counts { tz_word(mut out, n, 4) }
+}
+
+/// A small file. `names` holds the abbreviations, `|` ending each one.
+priv fn tz_file(version: u8, times: [i64], kinds_of: [u8], kinds: [TzKind], names: str, footer: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let size: u64 = if version == 0u8 { 4 } else { 8 }
+    if version != 0u8 {
+        // The 32-bit block that new readers skip.
+        tz_head(mut out, version, [0, 0, 0, 0, 1, 1])
+        for _ in 0..7 { out.push(0u8) }
+    }
+    tz_head(mut out, version, [0, 0, 0, times.len().to_i64(), kinds.len().to_i64(), names.len().to_i64()])
+    for at in times { tz_word(mut out, at, size) }
+    for k in kinds_of { out.push(k) }
+    for k in kinds {
+        tz_word(mut out, k.offset.to_i64(), 4)
+        out.push(k.dst)
+        out.push(k.name)
+    }
+    for i in 0..names.len() { out.push(if names.byte(i) == '|' { 0u8 } else { names.byte(i) }) }
+    if version != 0u8 { tz_text(mut out, "\n${footer}\n") }
+    out
+}
+
+/// A made-up zone east of Greenwich: a change in 2020, then the European rule.
+priv fn tz_plain(version: u8 = '2', footer: str = "CET-1CEST,M3.5.0,M10.5.0/3") -> Vec<u8> {
+    // 2020-10-25T01:00Z and 2021-03-28T01:00Z.
+    tz_file(version, [1_603_587_600, 1_616_893_200], [1u8, 2u8],
+        [TzKind { offset: -880, name: 0 }, TzKind { offset: 3_600, name: 4 }, TzKind { offset: 7_200, dst: 1, name: 8 }], "LMT|CET|CEST|", footer)
+}
+
+priv fn tz_fault(bytes: Vec<u8>) -> str {
+    match (try TzifZone.from_bytes(bytes)) {
+        .Ok(_) => "ok", .Err(.TooLarge { .. }) => "large", .Err(.Header) => "header", .Err(.Counts) => "counts", .Err(.TypeIndex) => "type",
+        .Err(.AbbreviationIndex) => "name", .Err(.Order) => "order", .Err(.LocalType) => "local", .Err(.LeapSeconds) => "leap", .Err(.Footer) => "footer",
+    }
+}
+
+/// The offset a POSIX string gives for all time.
+priv fn tz_rules(tail: str) -> ZoneRules fails { ZoneError } {
+    let zone = TimeZone.parse_posix(tail)?
+    ZoneRules { name: "Test/Zone", base: zone.resolve_seconds(ZONE_HISTORY_START), tail: .Some(zone) }
+}
+
+priv fn tz_utc(year: i32, month: u8, day: u8, hour: i64, minute: i64 = 0) -> i64 {
+    days_from_civil(year, month, day) * SECONDS_PER_DAY + hour * 3_600 + minute * 60
+}
+
+priv fn tz_offset(r: ZoneRules, at: i64) -> i32 { r.at(at).utc_offset_seconds }
+
+test "zone clocks: hand-built files of every version give their types and rule" {
+    for version in [50u8, 51, 52] {
+        let zone = TzifZone.from_bytes(tz_plain(version))?
+        assert zone.transition_count() == 2
+        assert zone.offset_at(-5_000_000_000) is .Some(first) && first.offset_seconds == -880 && first.abbreviation == "LMT"
+        assert zone.offset_at(1_603_587_599) is .Some(before) && before.abbreviation == "LMT"
+        assert zone.offset_at(1_603_587_600) is .Some(at) && at.abbreviation == "CET" && !at.is_dst
+        assert zone.offset_at(1_616_893_200) is .Some(summer) && summer.abbreviation == "CEST" && summer.is_dst
+        // Long after the last transition only the rule knows.
+        assert zone.offset_at(tz_utc(2050, 1, 1, 0)) is .Some(winter) && winter.abbreviation == "CET"
+    }
+    // Version 1 has 32-bit times, also negative ones, and no rule.
+    let old = TzifZone.from_bytes(tz_file(0, [-100_000, 200_000], [1u8, 0u8], [TzKind { offset: -18_000, name: 0 }, TzKind { offset: -14_400, dst: 1, name: 4 }], "EST|EDT|", ""))?
+    assert old.offset_at(-100_001) is .Some(a) && a.offset_seconds == -18_000
+    assert old.offset_at(0) is .Some(b) && b.offset_seconds == -14_400
+    assert old.offset_at(tz_utc(2026, 7, 1, 0)) is .Some(c) && c.abbreviation == "EST" && old.tail().is_none()
+}
+
+test "zone clocks: truncated, oversized and malformed files are refused" {
+    let whole = tz_plain()
+    assert tz_fault(whole) == "ok"
+    for size in 0..whole.len() { assert tz_fault(whole.slice(0, size)) != "ok" }
+    let longer = whole.clone()
+    longer.push(0u8)
+    assert tz_fault(longer) == "footer"
+    let big: Vec<u8> = whole.clone()
+    while big.len() <= MAX_TZIF_BYTES { big.push(0u8) }
+    assert tz_fault(big) == "large"
+    // The second block's header starts at 44 + 7.
+    for (at, value, wanted) in [(0u64, 88u8, "header"), (4, '1', "header"), (55, '3', "header"), (51 + 20 + 11, 1, "leap"), (51 + 20 + 12, 255, "counts"),
+        (51 + 20 + 16, 255, "counts"), (51 + 44 + 16, 9, "type"), (51 + 44 + 18 + 5, 200, "name"), (51 + 44 + 18 + 4, 2, "local"), (51 + 44 + 18, 127, "local")] {
+        let bad = whole.clone()
+        bad[at] = value
+        assert tz_fault(bad) == wanted
+    }
+    let kinds = [TzKind { offset: 0, name: 0 }]
+    assert tz_fault(tz_file('2', [20, 10], [0u8, 0u8], kinds, "UTC|", "UTC0")) == "order"
+    assert tz_fault(tz_file('2', [10, 10], [0u8, 0u8], kinds, "UTC|", "UTC0")) == "order"
+    // A rule that contradicts the last transition, and one that is no rule.
+    for footer in ["CET-1", "CET", "CET-1CEST", "CET-1CEST,M13.1.0,M10.5.0", "x\ny"] { assert tz_fault(tz_plain('2', footer)) == "footer" }
+    // An empty rule is allowed: the last offset stays.
+    assert ZoneRules.from_tzif("A/B", tz_plain('2', ""))?.at(tz_utc(2050, 1, 1, 0)).abbreviation == "CEST"
+}
+
+test "zone clocks: rules keep only the changes that their tail does not repeat" {
+    let r = ZoneRules.from_tzif("Test/Zone", tz_plain())?
+    // The tail alone would have said CET before the change of 2020.
+    assert r.base.abbreviation == "LMT" && r.shifts.len() == 1 && r.shifts[0].at == 1_603_587_600
+    let zone = TzifZone.from_bytes(tz_plain())?
+    let at = ZONE_HISTORY_START
+    while at < tz_utc(2028, 1, 1, 0) {
+        assert zone.offset_at(at) is .Some(kind) && kind.offset_seconds == tz_offset(r, at) && kind.abbreviation == r.at(at).abbreviation
+        at += 9_000
+    }
+    assert std.json.decode<ZoneRules>(std.json.encode(r))? == r
+    r.validate()?
+    let bad = r.clone()
+    bad.shifts.push(bad.shifts[0].clone())
+    assert (try bad.validate()).is_err()
+    assert (try ZoneRules { base: ZoneResolution { utc_offset_seconds: 999_999, abbreviation: "X", is_dst: false }, ..r.clone() }.validate()).is_err()
+    assert (try ZoneRules { name: "../etc", ..r.clone() }.validate()).is_err()
+    assert (try ZoneRules.from_tzif("../etc/passwd", tz_plain())) is .Err(.Name)
+}
+
+test "zone clocks: names are plain paths and fixed offsets need no file" {
+    for good in ["UTC", "UTC+05:30", "Europe/Madrid", "America/Argentina/Buenos_Aires", "Etc/GMT+5", "EST5EDT", "America/Port-au-Prince"] { assert zone_name_fits(good) }
+    for bad in ["", "/etc/passwd", "../x", "a/../b", "a//b", "a/", "a b", ".", "a.b", "a\\b", "a\nb", "a/-x", "é"] { assert !zone_name_fits(bad) }
+    for (name, offset) in [("UTC", 0i32), ("UTC+05:30", 19_800), ("UTC-03:30", -12_600), ("UTC+14:00", 50_400), ("UTC-12:00", -43_200)] {
+        assert ZoneRules.fixed(name) is .Some(r) && tz_offset(r, 0) == offset && tz_offset(r, tz_utc(2030, 7, 1, 0)) == offset && (try r.validate()).is_ok()
+    }
+    for name in ["UTC+5:30", "UTC+14:01", "UTC-12:01", "UTC+05:60", "UTC 05:30", "UTC+0530", "GMT"] { assert ZoneRules.fixed(name).is_none() }
+}
+
+test "zone clocks: POSIX rules handle every date form, odd times and both hemispheres" {
+    // Greenland: the change is on Saturday evening, a negative time on Sunday.
+    let nuuk = tz_rules("<-02>2<-01>,M3.5.0/-1,M10.5.0/0")?
+    assert tz_offset(nuuk, tz_utc(2026, 3, 29, 0, 59)) == -7_200 && tz_offset(nuuk, tz_utc(2026, 3, 29, 1)) == -3_600
+    // Gaza: hour 50 after a Thursday is Saturday 02:00.
+    let gaza = tz_rules("EET-2EEST,M3.4.4/50,M10.4.4/50")?
+    assert tz_offset(gaza, tz_utc(2026, 3, 27, 23, 59)) == 7_200 && tz_offset(gaza, tz_utc(2026, 3, 28, 0)) == 10_800
+    // Dublin's winter time is the one with the flag, and spans the new year.
+    let dublin = tz_rules("IST-1GMT0,M10.5.0,M3.5.0/1")?
+    assert dublin.at(tz_utc(2026, 12, 31, 23, 59)).is_dst && dublin.at(tz_utc(2027, 1, 1, 0)).abbreviation == "GMT"
+    assert dublin.at(tz_utc(2026, 7, 1, 0)).abbreviation == "IST"
+    let south = tz_rules("AEST-10AEDT,M10.1.0,M4.1.0/3")?
+    assert south.at(tz_utc(2026, 12, 31, 12)).is_dst && south.at(tz_utc(2027, 1, 1, 12)).is_dst && !south.at(tz_utc(2027, 7, 1, 0)).is_dst
+    // J60 is always 1 March; day 59 is 29 February in a leap year.
+    let julian = tz_rules("AAA0BBB,J60/0,J300/0")?
+    let zero = tz_rules("AAA0BBB,59/0,300/0")?
+    for (year, day) in [(2027i32, 1u8), (2028, 1)] {
+        assert !julian.at(tz_utc(year, 3, day, 0) - 1).is_dst && julian.at(tz_utc(year, 3, day, 0)).is_dst
+    }
+    assert zero.at(tz_utc(2028, 2, 29, 0)).is_dst && !zero.at(tz_utc(2028, 2, 28, 23, 59)).is_dst
+    assert zero.at(tz_utc(2027, 3, 1, 0)).is_dst && !zero.at(tz_utc(2027, 2, 28, 23, 59)).is_dst
+    // Daylight time all year, as RFC 9636 writes it.
+    let always = tz_rules("XXX3EDT4,0/0,J365/23")?
+    for month in 1..=12 { assert always.at(tz_utc(2027, month.to_u8(), 1, 3)).abbreviation == "EDT" }
+    for bad in ["", "A0", "AAA", "AAA25", "AAA0BBB", "AAA0BBB,J0,J5", "AAA0BBB,366,J5", "AAA0BBB,M1.6.0,J5", "AAA0BBB,J1/168,J5", "AAA0BBB,J1", ":Europe/Madrid"] {
+        assert (try TimeZone.parse_posix(bad)).is_err()
+    }
+}
+
+test "zone clocks: a skipped wall time moves on by the gap and a repeated one is the first" {
+    let york = tz_rules("EST5EDT,M3.2.0,M11.1.0")?
+    let gap = york.instant_of(tz_utc(2026, 3, 8, 2, 30))
+    // 02:30 is not on the clock. It means 03:30 daylight time.
+    assert gap == WallInstant { unix_seconds: tz_utc(2026, 3, 8, 7, 30), fit: .Skipped }
+    assert york.instant_of(tz_utc(2026, 3, 8, 2)) == WallInstant { unix_seconds: tz_utc(2026, 3, 8, 7), fit: .Skipped }
+    assert york.instant_of(tz_utc(2026, 3, 8, 3)) == WallInstant { unix_seconds: tz_utc(2026, 3, 8, 7), fit: .Once }
+    assert york.instant_of(tz_utc(2026, 11, 1, 1, 30)) == WallInstant { unix_seconds: tz_utc(2026, 11, 1, 5, 30), fit: .Twice }
+    assert york.instant_of(tz_utc(2026, 11, 1, 2)) == WallInstant { unix_seconds: tz_utc(2026, 11, 1, 7), fit: .Once }
+    // Half an hour at Lord Howe.
+    let howe = tz_rules("<+1030>-10:30<+11>-11,M10.1.0,M4.1.0")?
+    assert howe.instant_of(tz_utc(2026, 10, 4, 2, 15)) == WallInstant { unix_seconds: tz_utc(2026, 10, 3, 15, 45), fit: .Skipped }
+    assert howe.instant_of(tz_utc(2026, 4, 5, 1, 45)) == WallInstant { unix_seconds: tz_utc(2026, 4, 4, 14, 45), fit: .Twice }
+    // Samoa left out a whole day by a single change of 24 hours.
+    let jump = ZoneRules { name: "A/B", base: ZoneResolution { utc_offset_seconds: -36_000, abbreviation: "A", is_dst: false },
+        shifts: [ZoneShift { at: tz_utc(2026, 12, 30, 10), local: ZoneResolution { utc_offset_seconds: 50_400, abbreviation: "B", is_dst: false } }] }
+    assert jump.instant_of(tz_utc(2026, 12, 30, 12)) == WallInstant { unix_seconds: tz_utc(2026, 12, 30, 22), fit: .Skipped }
+    assert jump.instant_of(tz_utc(2026, 12, 29, 12)).fit == .Once && jump.instant_of(tz_utc(2026, 12, 31, 12)).fit == .Once
+}
+
+test "zone clocks: targets count real time across changes, leap days and the new year" {
+    let york = tz_rules("EST5EDT,M3.2.0,M11.1.0")?
+    let noon = WallTarget { hour: 12, minute: 0 }
+    let hour: i64 = 3_600_000
+    // From noon to noon is 23 hours in spring and 25 in autumn.
+    assert noon.distance_ms(york, tz_utc(2026, 3, 7, 17, 1) * 1000, false) == 23 * hour - 60_000
+    assert noon.distance_ms(york, tz_utc(2026, 10, 31, 16, 1) * 1000, false) == 25 * hour - 60_000
+    assert noon.distance_ms(york, tz_utc(2026, 3, 8, 15) * 1000, true) == 22 * hour
+    assert noon.distance_ms(york, tz_utc(2026, 7, 1, 16) * 1000, false) == 0 && noon.distance_ms(york, tz_utc(2026, 7, 1, 16) * 1000, true) == 0
+    // One millisecond later the next one is a day away.
+    assert noon.distance_ms(york, tz_utc(2026, 7, 1, 16) * 1000 + 1, false) == 24 * hour - 1
+    let midnight = WallTarget { hour: 0, minute: 0, date: .Some(WallDate { year: 2027, month: 1, day: 1 }) }
+    assert midnight.distance_ms(york, tz_utc(2027, 1, 1, 4, 59) * 1000, false) == 60_000
+    assert midnight.distance_ms(york, tz_utc(2027, 1, 1, 6) * 1000, false) == -hour && midnight.distance_ms(york, tz_utc(2027, 1, 1, 6) * 1000, true) == hour
+    let leap = WallTarget { hour: 0, minute: 0, date: .Some(WallDate { year: 2028, month: 2, day: 29 }) }
+    assert leap.fits() && leap.distance_ms(york, tz_utc(2028, 2, 28, 5) * 1000, false) == 24 * hour
+    assert !WallTarget { date: .Some(WallDate { year: 2027, month: 2, day: 29 }), ..leap }.fits() && !WallTarget { hour: 24, minute: 0 }.fits()
+    // No host time can overflow the count.
+    for at in [std.i64.MIN, std.i64.MAX] { assert noon.distance_ms(york, at, false) >= 0 }
+}
+
+/// Unix time of each change and the offsets around it, 2024 to 2027.
+priv fn tz_known(name: str) -> Vec<(i64, i32, i32)> {
+    let out: Vec<(i64, i32, i32)> = []
+    for i in 0..4 {
+        let y = 2024 + i.to_i32()
+        match name {
+            "America/New_York" => {
+                out.push((tz_utc(y, 3, [10u8, 9, 8, 14][i], 7), -18_000, -14_400))
+                out.push((tz_utc(y, 11, [3u8, 2, 1, 7][i], 6), -14_400, -18_000))
+            },
+            "Europe/Madrid" => {
+                out.push((tz_utc(y, 3, [31u8, 30, 29, 28][i], 1), 3_600, 7_200))
+                out.push((tz_utc(y, 10, [27u8, 26, 25, 31][i], 1), 7_200, 3_600))
+            },
+            "Australia/Lord_Howe" => {
+                out.push((tz_utc(y, 4, [6u8, 5, 4, 3][i], 15), 39_600, 37_800))
+                out.push((tz_utc(y, 10, [5u8, 4, 3, 2][i], 15, 30), 37_800, 39_600))
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn tz_check_known(r: ZoneRules, name: str) -> bool {
+    let known = tz_known(name)
+    for (at, before, after) in known { if tz_offset(r, at - 1) != before || tz_offset(r, at) != after { return false } }
+    // Nothing else changes in those years.
+    let changes: u64 = 0
+    let at = tz_utc(2024, 1, 1, 0)
+    while at < tz_utc(2028, 1, 1, 0) {
+        if tz_offset(r, at) != tz_offset(r, at + 1_800) { changes += 1 }
+        at += 1_800
+    }
+    changes == known.len()
+}
+
+test "zone clocks: POSIX rules reproduce the known changes of 2024 to 2027" {
+    assert tz_utc(2024, 3, 10, 7) == 1_710_054_000
+    for (name, tail) in [("America/New_York", "EST5EDT,M3.2.0,M11.1.0"), ("Europe/Madrid", "CET-1CEST,M3.5.0,M10.5.0/3"),
+        ("Australia/Lord_Howe", "<+1030>-10:30<+11>-11,M10.1.0,M4.1.0"), ("Asia/Kolkata", "IST-5:30"), ("America/Sao_Paulo", "<-03>3")] {
+        assert tz_check_known(tz_rules(tail)?, name)
+    }
+}
+
+test "zone clocks: the system's own zone files give the known changes" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let root = "/usr/share/zoneinfo"
+        if !std.sys.Fs.exists("${root}/America/New_York")? {
+            std.sys.Stdio.eprintln("SKIPPED: this machine has no ${root}, so no real zone file was read")
+            return
+        }
+        for (name, offset) in [("America/New_York", -18_000i32), ("Europe/Madrid", 3_600), ("Australia/Lord_Howe", 39_600), ("Asia/Kolkata", 19_800), ("America/Sao_Paulo", -10_800)] {
+            let r = ZoneRules.from_tzif(name, std.sys.Fs.read("${root}/${name}")?)?
+            assert tz_offset(r, tz_utc(2026, 1, 1, 0)) == offset && tz_check_known(r, name)
+        }
+        // Zones with odd rules, against the whole file they were made from.
+        let read: u64 = 0
+        for name in ["Africa/Casablanca", "Africa/Cairo", "Asia/Gaza", "America/Nuuk", "Europe/Dublin", "Asia/Tehran", "Pacific/Apia", "Pacific/Chatham",
+            "America/St_Johns", "Antarctica/Troll", "Asia/Kathmandu", "Europe/Moscow", "America/Caracas", "Pacific/Kiritimati", "Australia/Sydney"] {
+            if !std.sys.Fs.exists("${root}/${name}")? { continue }
+            let bytes = std.sys.Fs.read("${root}/${name}")?
+            let zone = TzifZone.from_bytes(bytes)?
+            let r = ZoneRules.from_tzif(name, bytes)?
+            let at = ZONE_HISTORY_START
+            while at < tz_utc(2040, 1, 1, 0) {
+                assert zone.offset_at(at) is .Some(kind) && kind.offset_seconds == tz_offset(r, at)
+                at += 6 * 3_600
+            }
+            read += 1
+        }
+        assert read >= 10
+    }
+}

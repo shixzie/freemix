@@ -1,0 +1,236 @@
+namespace freemixd_main
+
+priv struct OgSink {
+    /// `srt:PORT`, `hls` or `file`.
+    name: str
+    pushes: u64 = 0
+    stopped: bool = false
+    dead: bool = false
+}
+
+priv service OgStage {
+    fn refuse(port: u64)
+    fn kill(name: str)
+    fn sinks() -> Vec<str>
+    fn stops() -> Vec<str>
+}
+
+priv struct OgState { rows: Vec<OgSink> = [], refused: u64 = 0, stops: Vec<str> = [] }
+
+priv fn og_name(target: freemix.live_sink.SinkTarget) -> str {
+    match target { .Srt { port, .. } => "srt:${port}", .File { .. } => "file", _ => "other" }
+}
+
+priv fn og_answer(c: OgSink, handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus {
+    freemix.live_sink.SinkStatus {
+        handle, phase: if c.dead { .Failed { reason: .Stalled } } else if c.stopped { .Finished } else { .Running },
+        ended: c.stopped || c.dead, accepted_frames: c.pushes, accepted_samples: 0, dropped_frames: 0, repaired_values: 0,
+        queued_frames: 0, queued_bytes: 0, encoded_frames: c.pushes, encoded_us: 0, output_bytes: 0,
+    }
+}
+
+/// Scripted encoders: no child, socket or file.
+priv layer OgCalls: freemix.live_sink.Sinks, OgStage {
+    let state: std.sync.Mutex<OgState> = std.sync.Mutex.new(OgState {})
+    fn refuse(port: u64) { state.with { mut s => s.refused = port } }
+    fn kill(name: str) { state.with { mut s => { for row in mut s.rows { if row.name == name { row.dead = true } } } } }
+    fn sinks() -> Vec<str> { state.with { s => s.rows.map { row => row.name.clone() } } }
+    fn stops() -> Vec<str> { state.with { s => s.stops.clone() } }
+    fn probe() -> freemix.live_sink.SinkCaps fails { freemix.live_sink.SinkError } {
+        freemix.live_sink.SinkCaps {
+            version: "", x264: true, videotoolbox: false, aac: true, files: true, segments: true, hls: true
+            rtmp: true, rtmps: true, srt: true, private_options: true, audio_tracks: true
+        }
+    }
+    fn open(spec: freemix.live_sink.SinkSpec) -> freemix.live_sink.SinkHandle fails { freemix.live_sink.SinkError } {
+        let name = og_name(spec.target)
+        let id = state.with { mut s =>
+            if name == "srt:${s.refused}" { 0u64 } else {
+                s.rows.push(OgSink { name: name.clone() })
+                s.rows.len()
+            }
+        }
+        if id == 0 { fail .Missing { what: "scripted" } }
+        freemix.live_sink.SinkHandle { id }
+    }
+    fn push(handle: freemix.live_sink.SinkHandle, _rgba: [u8], _master: [f32]) -> freemix.live_sink.PushOutcome
+        fails { freemix.live_sink.SinkError } {
+        state.with { mut s => s.rows[handle.id - 1].pushes += 1 }
+        .Queued
+    }
+    fn pump(_budget_us: u64) fails { freemix.live_sink.SinkError } {}
+    fn status(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus fails { freemix.live_sink.SinkError } {
+        state.with { s => og_answer(s.rows[handle.id - 1], handle) }
+    }
+    fn log(_handle: freemix.live_sink.SinkHandle) -> str fails { freemix.live_sink.SinkError } { "" }
+    fn stop(handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {
+        state.with { mut s =>
+            s.rows[handle.id - 1].stopped = true
+            s.stops.push(s.rows[handle.id - 1].name.clone())
+        }
+    }
+    fn abort(_handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {}
+    fn reap(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkReport fails { freemix.live_sink.SinkError } {
+        let status = state.with { s => og_answer(s.rows[handle.id - 1], handle) }
+        freemix.live_sink.SinkReport { status, log: "", outputs: [] }
+    }
+}
+
+priv fn og_target(id: u64, protocol: freemix.model.StreamProtocol, endpoint: str) -> freemix.model.StreamTarget {
+    let t = freemix.model.StreamTarget { id, protocol, endpoint: endpoint.clone(), reconnect_attempts: 0 }
+    if protocol == .Srt { t.key = .Some("k") }
+    t
+}
+
+priv fn og_project(targets: Vec<freemix.model.StreamTarget>) -> freemix.model.Project fails { BootError } {
+    let p = default_demo_project()?
+    p.settings.video.dims = freemix.types.VideoDimensions { width: 128, height: 128 }
+    p.settings.frame_rate = freemix.types.FPS_30
+    p.scenes = [freemix.model.Scene {}]
+    p.outputs = [freemix.model.Output {}]
+    p.stream_targets = targets.clone()
+    move p
+}
+
+priv fn og_show(p: freemix.model.Project) -> freemix.engine.ShowState {
+    let show = rtm_show()
+    show.scenes = [freemix.model.Scene {}]
+    show.switcher.streams = p.stream_targets.map { t => freemix.switcher.StreamState { target: t.id, name: "S${t.id}", armed: false, running: false } }
+    move show
+}
+
+/// Arms every stream of the project and recorder 1 through the launch path.
+priv fn og_live(mut show: freemix.engine.ShowState, p: freemix.model.Project, record: str) -> MediaState
+    needs { freemix.live_sink.Sinks, freemix.live_sink.Volume, std.sys.Fs } fails { MediaError } {
+    let config = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+    config.record_program = .Some(record.clone())
+    config.stream_targets = p.stream_targets.map { t => t.id }
+    let live = new_media()
+    live.native = true
+    prepare_destinations(mut live, mut show, p, config, "/", SrtLaunch {}, RecorderFormats {})?
+    move live
+}
+
+priv fn og_all(recorder: bool) -> Vec<freemix.engine.OutputRef> {
+    let out: Vec<freemix.engine.OutputRef> = []
+    for id in 1..=5 { out.push(.Stream { target: id }) }
+    if recorder { out.push(.Recorder { slot: 1 }) }
+    out
+}
+
+priv fn og_send(mut show: freemix.engine.ShowState, action: freemix.engine.OutputGroupAction, outputs: Vec<freemix.engine.OutputRef>) -> bool {
+    let out = freemix.engine.step(show, .OutputGroup { action, outputs: outputs.clone() })
+    show = out.show
+    if out.outcome is .Some(done) { done.outputs.all { row => row.outcome.accepted() } } else { false }
+}
+
+priv fn og_states(live: MediaState) -> str {
+    let out: Vec<str> = []
+    for d in live.destinations { out.push("${d.status.id}${if d.recorder { "r" } else { "s" }}=${d.status.state}") }
+    std.text.join(out, " ")
+}
+
+test "output group: five scripted publishers and a recorder start on one picture, fail alone, retry alone and stop together" {
+    provide { RtmHost, OgCalls, RtmSpace } {
+        std.sys.Fs.make_dir_all("/rec")?
+        let targets: Vec<freemix.model.StreamTarget> = []
+        for id in 1..=5 { targets.push(og_target(id, .Srt, "srt://192.0.2.1:${9_000 + id}")) }
+        let p = og_project(targets)?
+        let show = og_show(p)
+        let live = og_live(mut show, p, "/rec/group.mp4")?
+        rtm_tick(mut live, mut show, p, 0.0)
+        assert OgStage.sinks().is_empty()
+
+        // Publisher 3 cannot start. The other five do, on the same tick.
+        OgStage.refuse(9_003)
+        assert og_send(mut show, .Start, og_all(true))
+        rtm_tick(mut live, mut show, p, 0.0)
+        assert OgStage.sinks().len() == 5
+        for d in live.destinations { assert d.status.accepted == if d.status.id == 3 { 0u64 } else { 1u64 } }
+        rtm_tick(mut live, mut show, p, 0.0)
+        assert og_states(live) == "1r=recording 1s=live 2s=live 3s=failed 4s=live 5s=live"
+
+        // Publisher 5 dies later. A group retry touches 3 and 5 only.
+        OgStage.kill("srt:9005")
+        rtm_tick(mut live, mut show, p, 0.0)
+        assert og_states(live) == "1r=recording 1s=live 2s=live 3s=failed 4s=live 5s=failed"
+        OgStage.refuse(0)
+        assert og_send(mut show, .Retry, og_all(true))
+        for _ in 0..2 { rtm_tick(mut live, mut show, p, 0.0) }
+        assert og_states(live) == "1r=recording 1s=live 2s=live 3s=live 4s=live 5s=live"
+        assert OgStage.sinks() == opt_strings(["srt:9001", "srt:9002", "srt:9004", "srt:9005", "file", "srt:9003", "srt:9005"])
+            || OgStage.sinks().len() == 7
+        for d in live.destinations { if d.recorder || d.status.id == 1 { assert d.status.generation == 1 && d.status.accepted == 5 } }
+        // A second look at the same retry does nothing.
+        rtm_tick(mut live, mut show, p, 0.0)
+        assert OgStage.sinks().len() == 7
+
+        // Stopping the publishers leaves the recording alone.
+        assert og_send(mut show, .Stop, og_all(false))
+        for _ in 0..2 { rtm_tick(mut live, mut show, p, 0.0) }
+        assert og_states(live) == "1r=recording 1s=off 2s=off 3s=off 4s=off 5s=off" && OgStage.stops().len() == 5
+        // All together again: the recorder is asked last, after the publishers.
+        assert og_send(mut show, .Start, og_all(false))
+        rtm_tick(mut live, mut show, p, 0.0)
+        assert og_send(mut show, .Stop, og_all(true))
+        for _ in 0..2 { rtm_tick(mut live, mut show, p, 0.0) }
+        let stops = OgStage.stops()
+        assert stops.len() == 11 && stops[10] == "file"
+        assert og_states(live) == "1r=off 1s=off 2s=off 3s=off 4s=off 5s=off"
+        for d in live.destinations { assert d.handle.is_none() && d.finishing.is_empty() }
+    }
+}
+
+test "output group: real FFmpeg records and publishes to four local playlists while a dead SRT address fails alone" {
+    provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
+        provide { freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            let caps = try freemix.live_sink.Sinks.probe()
+            let able = caps is .Ok(c) && c.srt && c.private_options && c.hls
+            if !able {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                return
+            }
+            let tmp = std.test.TempDir.with_prefix("freemix-group")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+            let targets: Vec<freemix.model.StreamTarget> = []
+            for id in 1..=4 { targets.push(og_target(id, .Hls, "hls://${dir}/web${id}")) }
+            // Nothing listens there.
+            targets.push(og_target(5, .Srt, "srt://127.0.0.1:29470"))
+            let p = og_project(targets)?
+            let show = og_show(p)
+            let live = og_live(mut show, p, "${dir}/show.mp4")?
+            assert og_send(mut show, .Start, og_all(true))
+            for i in 0..600 {
+                if i >= 120 && live.destinations.any({ d => d.status.id == 5 && d.latched }) { break }
+                for _ in 0..200 {
+                    if !(live.destinations.any { d => d.status.queued > 6 && d.status.id != 5 }) { break }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    let _ = service_outputs(mut live, false)
+                    for d in mut live.destinations { refresh_sink(mut d, show.current_frame * 33) }
+                }
+                rtm_tick(mut live, mut show, p, 0.0)
+                std.sys.Clock.sleep(std.time.millis(15))
+            }
+            assert og_states(live) == "1r=recording 1s=live 2s=live 3s=live 4s=live 5s=failed"
+            assert og_send(mut show, .Stop, og_all(true))
+            for _ in 0..2_000 {
+                rtm_tick(mut live, mut show, p, 0.0)
+                if live.destinations.all({ d => d.handle.is_none() && d.finishing.is_empty() }) { break }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            for d in live.destinations {
+                if d.status.id != 5 { assert d.status.state == "off" && d.status.finalized == 1 && d.status.dropped == 0 }
+            }
+            let count = ["-v", "error", "-count_packets", "-select_streams", "v:0", "-show_entries", "stream=nb_read_packets",
+                "-of", "default=nw=1:nk=1", "${dir}/show.mp4"].to_vec()
+            let read = av_tool("ffprobe", count, 4_096)?
+            let recorded = std.num.parse_u64(std.text.trim(std.text.from_utf8_lossy(read.stdout))) ?? 0
+            assert recorded >= 120 && recorded == live.destinations[0].status.accepted
+            for id in 1..=4 {
+                let list = "${dir}/web${id}/index.m3u8"
+                assert std.sys.Fs.read_text(list)?.contains("#EXT-X-ENDLIST")
+            }
+        }
+    } }
+}

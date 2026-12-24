@@ -50,6 +50,8 @@ priv struct VirtualLane {
 
 priv struct VirtualDesk {
     program: Option<HelperProgram> = .None
+    /// Of every child. Where the desktop session listens is all a component learns of this machine.
+    env: Vec<str> = ["PATH=/usr/bin:/bin", "LC_ALL=C"]
     lanes: Vec<VirtualLane> = []
     /// Numbers every child of this process. No two share one.
     session: u64 = 0
@@ -91,9 +93,12 @@ priv fn vd_route(p: freemix.model.Project, source: VirtualSource) -> PictureRout
 }
 
 /// Checks the grant and starts nothing. Without a grant the desk is empty.
-priv fn prepare_virtual(launch: VirtualLaunch, p: freemix.model.Project) -> VirtualDesk needs { std.sys.Fs } fails { MediaError } {
+priv fn prepare_virtual(launch: VirtualLaunch, p: freemix.model.Project) -> VirtualDesk needs { std.sys.Fs, std.sys.Env } fails { MediaError } {
     let desk = VirtualDesk {}
     if launch.grants.is_empty() { return move desk }
+    if std.os.linux() {
+        for name in ["XDG_RUNTIME_DIR", "PIPEWIRE_REMOTE"] { if std.sys.Env.var(name) is .Some(v) { desk.env.push("${name}=${v}") } }
+    }
     let path = launch.component ?? ""
     let .Ok(program) = (try camera_program(path)) else {
         fail MediaError { message: "expected a trusted, executable, non-symlink virtual camera component" }
@@ -221,7 +226,7 @@ priv fn vd_failed(mut lane: VirtualLane, trouble: VirtualTrouble, now_ms: u64) n
     lane.retry_ms = now_ms.saturating_add(output_backoff(lane.attempts))
 }
 
-priv fn vd_start(mut lane: VirtualLane, program: HelperProgram, session: u64, now_ms: u64)
+priv fn vd_start(mut lane: VirtualLane, program: HelperProgram, env: Vec<str>, session: u64, now_ms: u64)
     needs { std.sys.Fs, freemix.process.Processes } fails { VirtualTrouble } {
     let .Some(granted) = lane.config else { return }
     let config = granted
@@ -233,7 +238,7 @@ priv fn vd_start(mut lane: VirtualLane, program: HelperProgram, session: u64, no
     if (try std.sys.Fs.lstat(program.path)) != .Ok(program.stamp) { fail VirtualTrouble.Changed }
     let child = freemix.process.Processes.start(freemix.process.ProcSpec {
         program: program.path.clone(), args: ["freemix-device-bridge", "${freemix.io.BRIDGE_VERSION}"], stdin: true, stdout: true, stderr_limit: 4096,
-        env: .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"]),
+        env: .Some(env.clone()),
     }) catch { _ => fail VirtualTrouble.Launch }
     lane.child = .Some(child)
     lane.feed = .Some(move feed)
@@ -320,7 +325,7 @@ priv fn pump_virtual(mut desk: VirtualDesk, now_ms: u64) needs { std.sys.Fs, fre
         if desk.closed || lane.child.is_some() || lane.config.is_none() || lane.latched || now_ms < lane.retry_ms ||
             !lane.retiring.is_empty() { continue }
         desk.session += 1
-        if (try vd_start(mut lane, program, desk.session, now_ms)) is .Err(trouble) { vd_failed(mut lane, trouble, now_ms) }
+        if (try vd_start(mut lane, program, desk.env, desk.session, now_ms)) is .Err(trouble) { vd_failed(mut lane, trouble, now_ms) }
     }
     let count = desk.lanes.len()
     let start = std.sys.Clock.now()

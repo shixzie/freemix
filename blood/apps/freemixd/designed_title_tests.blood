@@ -36,7 +36,7 @@ priv fn dtl_input() -> freemix.types.InputId { freemix.types.InputId { value: 77
 
 /// One turn of the worker for a title that is open.
 priv fn dtl_turn(mut live: MediaState, show: freemix.engine.ShowState, p: freemix.model.Project)
-    needs { InputQueue, std.sys.Fs, std.sys.Process, std.sys.Env, std.test.Asserts } fails { MediaError } {
+    needs { InputQueue, std.sys.Fs, std.sys.Process, std.sys.Env, freemix.live_source.FileBirths, std.test.Asserts } fails { MediaError } {
     dispatch_title_assets(mut live, show, freemix.control.project_from_show(p, show), native_canvas(p)?)
     assert InputQueue.finish(complete_preparation(pending_request()?))
     let .Some(answer) = InputQueue.take(false) else { assert false; return }

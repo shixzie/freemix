@@ -1,0 +1,188 @@
+namespace freemix.automation
+
+// Learning: the operator moves a control, and this says what it is, in the
+// words of the control surface file. It never guesses the way a wheel counts
+// from one direction only, because a wrong guess would make large jumps.
+
+/// Controls remembered while learning. The one that moved last is always there.
+priv const LEARN_CONTROLS: u64 = 16
+priv const LEARN_VALUES: u64 = 64
+/// A touch sensor reports at most this long before its fader moves.
+priv const LEARN_TOUCH_MS: u64 = 1_000
+
+@derive(Copy, Eq, Show)
+pub enum SurfaceLearned { Fader, Button, Encoder }
+
+@derive(Eq, Show)
+pub struct SurfaceProposal {
+    /// As in the file, such as `bend.1`.
+    pub control: str
+    pub kind: SurfaceLearned
+    pub touch: Option<str> = .None
+    /// How an encoder or wheel counts; empty while it is not known.
+    pub style: str = ""
+    /// False: move it more, an encoder in both directions.
+    pub sure: bool
+    pub seen: u64
+}
+
+priv struct LearnControl {
+    control: ControlId
+    values: Vec<u8> = []
+    seen: u64 = 0
+    /// How often the controller 32 above followed at once.
+    pairs: u64 = 0
+    touch: Option<ControlId> = .None
+    /// A touch sensor or the lower half of another control.
+    part: bool = false
+}
+
+pub struct SurfaceLearner {
+    priv parser: MidiParser
+    /// The one that moved last is at the end.
+    priv controls: Vec<LearnControl> = []
+    priv held: Vec<(ControlId, u64)> = []
+    priv last: Option<(MidiChannel, u8)> = .None
+}
+
+pub fn SurfaceLearner.new() -> SurfaceLearner { SurfaceLearner { parser: MidiParser.default_parser() } }
+
+/// The words of the file for a control. Those it cannot use have none.
+pub fn surface_control_text(control: ControlId) -> Option<str> {
+    match control {
+        .MidiCc { channel, controller } => .Some("cc.${channel.index + 1}.${controller}")
+        .MidiCc14 { channel, controller } => .Some("cc14.${channel.index + 1}.${controller}")
+        .MidiNote { channel, note } => .Some("note.${channel.index + 1}.${note}")
+        .MidiPitchBend { channel } => .Some("bend.${channel.index + 1}")
+        _ => .None
+    }
+}
+
+priv fn SurfaceLearner.at(mut l: SurfaceLearner, control: ControlId) -> u64 {
+    if l.controls.find_index({ row => row.control == control }) is .Some(i) {
+        // Moved to the end, so that the newest is known.
+        let row = l.controls[i].clone()
+        let _ = try std.Vec.remove(mut l.controls, i)
+        l.controls.push(row)
+    } else {
+        if l.controls.len() >= LEARN_CONTROLS { l.controls.drop_front(1) }
+        l.controls.push(LearnControl { control: control.clone() })
+    }
+    l.controls.len() - 1
+}
+
+priv fn SurfaceLearner.note_value(mut l: SurfaceLearner, control: ControlId, value: u8, now_ms: u64, fader: bool) -> u64 {
+    let i = l.at(control)
+    l.controls[i].seen += 1
+    if l.controls[i].values.len() >= LEARN_VALUES { l.controls[i].values.drop_front(1) }
+    l.controls[i].values.push(value)
+    if fader && l.controls[i].touch.is_none() {
+        let found: Option<ControlId> = .None
+        for row in l.held { if now_ms.saturating_sub(row.1) <= LEARN_TOUCH_MS { found = .Some(row.0.clone()) } }
+        if found is .Some(note) {
+            l.controls[i].touch = .Some(note.clone())
+            for k in 0..l.controls.len() { if l.controls[k].control == note { l.controls[k].part = true } }
+        }
+    }
+    i
+}
+
+pub fn SurfaceLearner.feed(mut l: SurfaceLearner, bytes: [u8], now_ms: u64) {
+    for item in l.parser.feed(bytes) {
+        let .Ok(message) = item else { continue }
+        let before = l.last
+        l.last = .None
+        match message {
+            .NoteOn { channel, note, velocity } => {
+                let control = ControlId.MidiNote { channel, note }
+                l.held.retain { row => row.0 != control }
+                if velocity > 0 { l.held.push((control.clone(), now_ms)) }
+                if l.held.len() > LEARN_CONTROLS { l.held.drop_front(1) }
+                let _ = l.note_value(control, velocity, now_ms, false)
+            }
+            .NoteOff { channel, note, .. } => {
+                let control = ControlId.MidiNote { channel, note }
+                l.held.retain { row => row.0 != control }
+                let _ = l.note_value(control, 0, now_ms, false)
+            }
+            .PitchBend { channel, value } => { let _ = l.note_value(.MidiPitchBend { channel }, (value >> 7).to_u8(), now_ms, true) }
+            .ControlChange { channel, controller, value } => {
+                l.last = .Some((channel, controller))
+                let i = l.note_value(.MidiCc { channel, controller }, value, now_ms, false)
+                if controller >= 32 && controller < 64 && before == .Some((channel, controller - 32)) {
+                    let upper = ControlId.MidiCc { channel, controller: controller - 32 }
+                    for k in 0..l.controls.len() { if l.controls[k].control == upper { l.controls[k].pairs += 1 } }
+                    l.controls[i].pairs += 1
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What the values of a 7-bit controller say about it: whether it is a
+/// button, a position, or turns, and how those count.
+pub fn surface_classify(values: [u8]) -> (SurfaceLearned, str, bool) {
+    let repeats: u64 = 0
+    let different: Vec<u8> = []
+    let ends = true
+    let up = false        // 1 to 31
+    let below = false     // 44 to 63
+    let above = false     // 65 to 95
+    let top = false       // 97 to 127
+    let other = false
+    for i in 0..values.len {
+        let v = values[i]
+        if i > 0 && values[i - 1] == v { repeats += 1 }
+        if !different.contains(v) { different.push(v) }
+        if v != 0 && v != 127 { ends = false }
+        if v >= 1 && v <= 31 { up = true }
+        else if v >= 44 && v <= 63 { below = true }
+        else if v >= 65 && v <= 95 { above = true }
+        else if v >= 97 { top = true }
+        else { other = true }
+    }
+    if ends && different.contains(0) { return (.Button, "", different.len() == 2) }
+    // A position never reports the same value twice in a row; turns do.
+    if values.len >= 4 && repeats * 3 >= values.len - 1 && !other {
+        let style = if (up || top) && !below && !above { if top { "twos-complement" } else { "" } }
+            else if (up || above) && !below && !top { if up && above { "sign-bit" } else { "" } }
+            else if !up && !top && below { "offset" }
+            else { "?" }
+        // One direction may be clear too: 127 is -1 only in two's complement.
+        if style != "?" { let sure = !style.is_empty() && (style != "offset" || above)
+            return (.Encoder, style, sure) }
+    }
+    (.Fader, "", different.len() >= 4)
+}
+
+/// The control that moved last comes first.
+pub fn SurfaceLearner.proposals(l: SurfaceLearner) -> Vec<SurfaceProposal> {
+    let out: Vec<SurfaceProposal> = []
+    for step in 0..l.controls.len() {
+        let row = l.controls[l.controls.len() - 1 - step]
+        if row.part { continue }
+        let touch: Option<str> = if row.touch is .Some(note) { surface_control_text(note) } else { .None }
+        match row.control {
+            .MidiNote { .. } => if surface_control_text(row.control) is .Some(control) {
+                out.push(SurfaceProposal { control, kind: .Button, sure: true, seen: row.seen })
+            }
+            .MidiPitchBend { .. } => if surface_control_text(row.control) is .Some(control) {
+                out.push(SurfaceProposal { control, kind: .Fader, touch, sure: row.seen >= 2, seen: row.seen })
+            }
+            .MidiCc { channel, controller } => {
+                let paired = row.pairs >= 3 && row.pairs * 10 >= row.seen * 8
+                // The lower half belongs to the control 32 below it.
+                if paired && controller >= 32 { continue }
+                if paired {
+                    out.push(SurfaceProposal { control: "cc14.${channel.index + 1}.${controller}", kind: .Fader, sure: true, seen: row.seen })
+                    continue
+                }
+                let (kind, style, sure) = surface_classify(row.values.view_of())
+                out.push(SurfaceProposal { control: "cc.${channel.index + 1}.${controller}", kind, style, sure, seen: row.seen })
+            }
+            _ => {}
+        }
+    }
+    out
+}

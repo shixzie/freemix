@@ -131,14 +131,19 @@ priv fn screenkit_target(id: freemix.types.InputId, config: freemix.model.Screen
     } catch { e => fail screen_refusal(id, e) }
 }
 
+priv fn screenkit_open(spec: freemix.live_source.ScreenSpec) -> u64
+    needs { freemix.live_source.KitFeeds } fails { freemix.live_source.SourceError } {
+    freemix.live_source.KitFeeds.open(freemix.live_source.KitSpec {
+        target: screenkit_unpack(spec.target)?, canvas: spec.canvas, crop: spec.crop, cursor: spec.cursor,
+        fps: spec.fps, sound: spec.sound, paused: spec.paused,
+    })?
+}
+
 /// Keeps no state of its own: every number is a `KitFeeds` number, and
 /// closing or leaving `KitFeeds` ends the captures.
 pub layer ScreenKitFeeds: freemix.live_source.ScreenFeeds needs { freemix.live_source.KitFeeds } {
     fn open(spec: freemix.live_source.ScreenSpec) -> u64 fails { freemix.live_source.SourceError } {
-        freemix.live_source.KitFeeds.open(freemix.live_source.KitSpec {
-            target: screenkit_unpack(spec.target)?, canvas: spec.canvas, crop: spec.crop, cursor: spec.cursor,
-            fps: spec.fps, sound: spec.sound, paused: spec.paused,
-        })?
+        screenkit_open(spec)?
     }
     fn poll() { freemix.live_source.KitFeeds.poll() }
     fn read(id: u64, frames: u64) -> freemix.live_source.ScreenBlock fails { freemix.live_source.SourceError } {

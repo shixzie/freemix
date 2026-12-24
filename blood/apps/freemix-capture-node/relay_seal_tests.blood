@@ -1,0 +1,117 @@
+namespace freemix_capture_node
+
+// Options, key and connection of a sealed relay. The sockets are real and on
+// loopback; the capture helpers are the scripted ones of relay_host_tests.
+
+/// The other end's link, seen from inside this end's scope.
+priv shareable service FarEnd {
+    fn dial(endpoint: freemix.capture_node.BrokerEndpoint) -> u64 fails { freemix.capture_node.RelayLinkError }
+    fn ready(id: u64) -> Option<freemix.capture_node.RelayTrust> fails { freemix.capture_node.RelayLinkError }
+    fn listen(endpoint: freemix.capture_node.BrokerEndpoint) -> u64 fails { freemix.capture_node.RelayLinkError }
+    fn port(listener: u64) -> u16 fails { freemix.capture_node.RelayLinkError }
+    fn accept(listener: u64) -> Option<freemix.capture_node.RelayArrival> fails { freemix.capture_node.RelayLinkError }
+    fn send(id: u64, bytes: [u8]) -> u64 fails { freemix.capture_node.RelayLinkError }
+    fn recv(id: u64, max_bytes: u64) -> freemix.capture_node.RelayRead fails { freemix.capture_node.RelayLinkError }
+    fn close(id: u64)
+}
+
+priv layer FarEndOf: FarEnd needs { freemix.capture_node.RelayLink } {
+    fn dial(endpoint: freemix.capture_node.BrokerEndpoint) -> u64 fails { freemix.capture_node.RelayLinkError } { freemix.capture_node.RelayLink.dial(endpoint)? }
+    fn ready(id: u64) -> Option<freemix.capture_node.RelayTrust> fails { freemix.capture_node.RelayLinkError } { freemix.capture_node.RelayLink.ready(id)? }
+    fn listen(endpoint: freemix.capture_node.BrokerEndpoint) -> u64 fails { freemix.capture_node.RelayLinkError } { freemix.capture_node.RelayLink.listen(endpoint)? }
+    fn port(listener: u64) -> u16 fails { freemix.capture_node.RelayLinkError } { freemix.capture_node.RelayLink.port(listener)? }
+    fn accept(listener: u64) -> Option<freemix.capture_node.RelayArrival> fails { freemix.capture_node.RelayLinkError } { freemix.capture_node.RelayLink.accept(listener)? }
+    fn send(id: u64, bytes: [u8]) -> u64 fails { freemix.capture_node.RelayLinkError } { freemix.capture_node.RelayLink.send(id, bytes)? }
+    fn recv(id: u64, max_bytes: u64) -> freemix.capture_node.RelayRead fails { freemix.capture_node.RelayLinkError } { freemix.capture_node.RelayLink.recv(id, max_bytes)? }
+    fn close(id: u64) { freemix.capture_node.RelayLink.close(id) }
+}
+
+priv layer FarEndLink: freemix.capture_node.RelayLink needs { FarEnd } {
+    fn dial(endpoint: freemix.capture_node.BrokerEndpoint) -> u64 fails { freemix.capture_node.RelayLinkError } { FarEnd.dial(endpoint)? }
+    fn ready(id: u64) -> Option<freemix.capture_node.RelayTrust> fails { freemix.capture_node.RelayLinkError } { FarEnd.ready(id)? }
+    fn listen(endpoint: freemix.capture_node.BrokerEndpoint) -> u64 fails { freemix.capture_node.RelayLinkError } { FarEnd.listen(endpoint)? }
+    fn port(listener: u64) -> u16 fails { freemix.capture_node.RelayLinkError } { FarEnd.port(listener)? }
+    fn accept(listener: u64) -> Option<freemix.capture_node.RelayArrival> fails { freemix.capture_node.RelayLinkError } { FarEnd.accept(listener)? }
+    fn send(id: u64, bytes: [u8]) -> u64 fails { freemix.capture_node.RelayLinkError } { FarEnd.send(id, bytes)? }
+    fn recv(id: u64, max_bytes: u64) -> freemix.capture_node.RelayRead fails { freemix.capture_node.RelayLinkError } { FarEnd.recv(id, max_bytes)? }
+    fn close(id: u64) { FarEnd.close(id) }
+}
+
+priv fn sealed_args(code: str, dir: str, studio: str) -> Vec<str> {
+    ["relay", "--studio", studio.clone(), "--studio-code", code.clone(), "--key-dir", dir.clone(), "--node-id", "edit",
+        "--camera-helper", "/opt/cam", "--camera", "av:video:uid:Cam-1"]
+}
+
+test "relay seal: options reach a network only with a studio code and never mix with a token" {
+    let studio = freemix.capture_node.RelayIdentity.from_seed([9; 32]).code()
+    let .Some(.Run { options }) = freemix.capture_node.parse_relay_host(sealed_args(studio.text(), "/keys", "192.168.1.9:9480"))? else { assert false; return }
+    assert options.seal == .Some(freemix.capture_node.RelayHostSeal { studio, key_dir: "/keys" }) && options.token_file.is_none()
+    let mixed = sealed_args(studio.text(), "/keys", "127.0.0.1:9480")
+    mixed.push("--trust-loopback")
+    let keyless = sealed_args(studio.text(), "/keys", "127.0.0.1:9480")
+    let _ = keyless.try_remove(6)
+    let _ = keyless.try_remove(5)
+    let stray = bench_args()
+    stray.push("--key-dir=/keys")
+    for args in [mixed, keyless, stray, sealed_args("1234", "/keys", "127.0.0.1:9480"), sealed_args(studio.text(), "keys", "127.0.0.1:9480"),
+        sealed_args(studio.text(), "/keys", "studio.example:9480")] { assert (try freemix.capture_node.parse_relay_host(args)).is_err() }
+    assert freemix.capture_node.parse_relay_host(["relay-code", "--key-dir", "/keys"])? is .Some(.Code { key_dir, fresh }) && key_dir == "/keys" && !fresh
+    assert freemix.capture_node.RELAY_HOST_HELP.contains("--studio-code") && freemix.capture_node.RELAY_HOST_HELP.contains("freemixd relay approve")
+}
+
+test "relay seal: a capture host proves its key, shares a camera over real sockets and stops when revoked" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Stdio.Capture } {
+        let tail: str = ""
+        for b in std.sys.Random.bytes(8)? { tail = "${tail}${b}" }
+        let home = "${std.sys.temp_dir()}/freemix-node-${tail}"
+        std.sys.Fs.create_dir_mode(home, 0o700)?
+        assert relay_show_code("${home}/keys", false) == 0
+        let mine = freemix.capture_node.relay_identity("${home}/keys")?
+        assert std.sys.Fs.lstat("${home}/keys/relay-key")?.mode & 0o777 == 0o600
+        let studio = freemix.capture_node.relay_identity("${home}/studio")?.code()
+        freemix.capture_node.relay_approve("${home}/studio", freemix.capture_node.RelayPaired {
+            id: "edit", code: mine.code(), sources: [.Camera],
+        }, false)?
+        freemix.persistence.replace_private("${home}/helper", b"fixture")?
+        let config = freemix.capture_node.RelayStudioConfig { dir: .Some("${home}/studio") }
+        provide { freemix.capture_node.RelaySeal.Studio(config) } { provide { freemix.capture_node.RelayLink.Tcp } { provide { FarEndOf } {
+            let d = freemix.capture_node.RelayDesk.new(freemix.capture_node.RelayDeskConfig {
+                listen: freemix.capture_node.BrokerEndpoint { host: "127.0.0.1", port: 0 },
+                engine: freemix.capture_node.EngineIdentity { engine_id: "studio", state_epoch: 1, log_id: "log" },
+            })?
+            let port = d.open()?
+            d.choose(1, bench_choice("av:video:uid:Cam-1"))?
+            provide { freemix.capture_node.RelaySeal.Node(mine, studio) } { provide { freemix.capture_node.RelayLink.Tcp } { provide { ToolBenchMemory, FixedAccess(true), DesktopNone, std.tasks.Tasks.Deterministic } {
+                let .Some(.Run { options }) = freemix.capture_node.parse_relay_host(sealed_args(studio.text(), "${home}/keys", "127.0.0.1:${port}"))? else { assert false; return }
+                let h = relay_host_new(options, "")?
+                h.camera = .Some(HostProgram { path: "${home}/helper", stamp: std.sys.Fs.lstat("${home}/helper")? })
+                h.node.start()
+                let pictures: u64 = 0
+                let revoked = false
+                for i in 0..10_000 {
+                    if h.fault == .Some(.Revoked) { break }
+                    let now = i * 5_000_000
+                    let _ = host_step(mut h, now)
+                    provide { FarEndLink } { d.pump(now) }
+                    for e in d.take_events() { if e is .Picture { frame, .. } { if frame.data.len() == 1_024 { pictures += 1 } } }
+                    if pictures > 0 && !revoked {
+                        assert h.node.status().trust == .Some(.Tls)
+                        freemix.capture_node.relay_revoke("${home}/studio", "edit")?
+                        revoked = true
+                    }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                }
+                assert pictures > 0 && revoked && h.fault == .Some(.Revoked) && h.feeds.is_empty()
+                host_finish(mut h, 60_000_000_000)
+                provide { FarEndLink } { d.close() }
+                assert ToolBench.live() == 0
+            } } }
+        } } }
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        assert said.contains("connected to the studio") && said.contains("ended this machine's pairing")
+        let secret = std.sys.Fs.read("${home}/keys/relay-key")?
+        assert !said.contains(std.text.from_utf8_slice(secret[22..86])?.clone())
+        std.sys.Fs.remove_tree(home)?
+    }
+}

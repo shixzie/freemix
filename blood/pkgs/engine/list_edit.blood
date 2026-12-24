@@ -208,8 +208,10 @@ pub fn edited_media_list(old: freemix.model.MediaList, change: MediaListChange)
 
 /// Disowns whatever is being prepared or played for the input.
 priv fn renew_list_input(mut show: ShowState, row: u64) {
+    let old = show.inputs[row].generation
     show.input_generation = show.input_generation.wrapping_add(1)
     show.inputs[row].generation = show.input_generation
+    keep_queued_input(mut show, show.inputs[row].id, old)
     show.inputs[row].held_at = if show.inputs[row].lifecycle.paused { show.current_frame } else { 0 }
 }
 

@@ -1,0 +1,503 @@
+namespace freemix.network
+
+// A scripted DTLS client. It shares this package's codecs, so these tests prove the server's state
+// machine, not interoperability; `dtls_openssl_tests.blood` meets an independent client.
+
+@derive(Copy)
+priv struct DtlsAsk {
+    version: u16 = 0xfefd
+    suite: u16 = 0xc02b
+    extended_master: bool = true
+    group: u16 = 23
+    signature: u16 = 0x0403
+    profile: u16 = 7
+    other_profile: u16 = 1
+    /// Bytes of padding in an unknown extension, to force fragments.
+    padding: u64 = 0
+}
+
+priv struct DtlsGuest {
+    identity: DtlsIdentity
+    ask: DtlsAsk
+    random: [u8; 32]
+    key: [u8; 32]
+    sequence: u64
+    sealed: u64
+    transcript: Vec<u8>
+    reassembly: DtlsReassembly
+    got: Vec<DtlsWhole>
+    next: u16
+    master: Vec<u8>
+    server_random: [u8; 32]
+    read: Option<DtlsCipher>
+    write: Option<DtlsCipher>
+    finished_ok: bool
+    hello_retry: Option<Vec<u8>>
+    alerts: Vec<u8>
+}
+
+priv fn dtls_t_guest(ask: DtlsAsk) -> DtlsGuest {
+    DtlsGuest {
+        identity: dtls_t_identity(9), ask, random: [0x11; 32], key: [0x21; 32], sequence: 0, sealed: 0, transcript: [],
+        reassembly: DtlsReassembly.new(), got: [], next: 0, master: [], server_random: [0; 32], read: .None, write: .None,
+        finished_ok: false, hello_retry: .None, alerts: [],
+    }
+}
+
+priv fn dtls_t_server() -> DtlsServer fails { WebrtcSdpError } {
+    let entropy = DtlsEntropy { server_random: [0x31; 32], exchange_key: [0x41; 32], cookie_key: [0x51; 32] }
+    DtlsServer.new(dtls_t_identity(7), dtls_t_identity(9).fingerprint()?, move entropy)
+}
+
+priv fn dtls_t_peer() -> RtcAddress { RtcAddress.v4(192, 0, 2, 9, 5000) }
+
+priv fn dtls_t_hello(g: DtlsGuest, cookie: [u8]) -> Vec<u8> {
+    let x = std.bytes.Bytes.new()
+    x.push_bytes([0, 10, 0, 4, 0, 2])
+    x.push_u16_be(g.ask.group)
+    x.push_bytes([0, 11, 0, 2, 1, 0])
+    x.push_bytes([0, 13, 0, 4, 0, 2])
+    x.push_u16_be(g.ask.signature)
+    x.push_bytes([0, 14, 0, 7, 0, 4])
+    x.push_u16_be(g.ask.profile)
+    x.push_u16_be(g.ask.other_profile)
+    x.push_byte(0)
+    if g.ask.extended_master { x.push_bytes([0, 23, 0, 0]) }
+    if g.ask.padding > 0 {
+        x.push_u16_be(21)
+        x.push_u16_be(g.ask.padding.to_u16())
+        for _ in 0..g.ask.padding { x.push_byte(0) }
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(g.ask.version)
+    b.push_bytes(g.random)
+    b.push_byte(0)
+    b.push_byte(cookie.len.to_u8())
+    b.push_bytes(cookie)
+    b.push_u16_be(4)
+    b.push_u16_be(g.ask.suite)
+    b.push_u16_be(0x00ff)
+    b.push_bytes([1, 0])
+    b.push_u16_be(x.len().to_u16())
+    b.push_bytes(x.view_of())
+    b.into_vec()
+}
+
+/// One clear record holding `bytes`.
+priv fn dtls_t_clear(mut g: DtlsGuest, kind: u8, bytes: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    dtls_push_record_header(mut out, kind, 0xfefd, 0, g.sequence, bytes.len)
+    out.push_bytes(bytes)
+    g.sequence += 1
+    out.into_vec()
+}
+
+priv fn dtls_t_sealed(mut g: DtlsGuest, kind: u8, bytes: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if g.write is .Some(c) { assert c.seal(kind, 1, g.sealed, bytes, mut out) }
+    g.sealed += 1
+    out.into_vec()
+}
+
+priv fn dtls_t_hear(mut g: DtlsGuest, datagrams: Vec<Vec<u8>>) -> () {
+    for d in datagrams {
+        assert d.len() <= DTLS_MAX_DATAGRAM_BYTES
+        for r in dtls_records(d.view_of()) {
+            let plain = d.view_of()[r.at..r.at + r.len].to_vec()
+            if r.epoch == 1 {
+                let opened: Option<Vec<u8>> = match g.read { .Some(c) => c.open(r, d.view_of()), .None => .None }
+                let .Some(p) = opened else { continue }
+                plain = p
+            }
+            if r.kind == DTLS_ALERT { g.alerts.push(plain[1]) }
+            if r.kind != DTLS_HANDSHAKE { continue }
+            let .Some(fragments) = dtls_fragments(plain.view_of()) else { assert false; return }
+            for f in fragments {
+                if f.kind == DTLS_HELLO_VERIFY_REQUEST {
+                    let body = plain.view_of()[f.at..f.at + f.len]
+                    assert body[0] == 0xfe && body[1] == 0xff && body[2] == 32
+                    g.hello_retry = .Some(body[3..35].to_vec())
+                    continue
+                }
+                g.reassembly.add(g.next, r.epoch, f, plain.view_of())
+                while g.reassembly.take(g.next, r.epoch) is .Some(m) {
+                    g.next += 1
+                    g.got.push(m)
+                }
+            }
+        }
+    }
+}
+
+/// Runs the cookie exchange; returns the datagrams of the server's first real flight.
+priv fn dtls_t_open(mut s: DtlsServer, mut g: DtlsGuest) -> DtlsOutput {
+    let first = dtls_message(DTLS_CLIENT_HELLO, 0, dtls_t_hello(g, "").view_of())
+    let asked = s.receive(0, dtls_t_peer(), dtls_t_clear(mut g, DTLS_HANDSHAKE, first.view_of()).view_of())
+    assert s.state() == .AwaitHello
+    dtls_t_hear(mut g, asked.datagrams)
+    let .Some(cookie) = g.hello_retry.clone() else { assert false; return asked }
+    let second = dtls_message(DTLS_CLIENT_HELLO, 1, dtls_t_hello(g, cookie.view_of()).view_of())
+    g.transcript = second.clone()
+    g.next = 1
+    s.receive(0, dtls_t_peer(), dtls_t_clear(mut g, DTLS_HANDSHAKE, second.view_of()).view_of())
+}
+
+/// Checks flight 4 and builds flight 5, one datagram per message.
+priv fn dtls_t_reply(mut g: DtlsGuest) -> Vec<Vec<u8>> fails { DtlsFault, tls.BadKeyShare, tls.BadSignature } {
+    let out: Vec<Vec<u8>> = []
+    let kinds: Vec<u8> = []
+    for m in g.got {
+        kinds.push(m.kind)
+        g.transcript.push_bytes(dtls_message(m.kind, m.sequence, m.body.view_of()).view_of())
+    }
+    assert kinds == [2, 11, 12, 13, 14]
+    let hello = g.got[0].body.view_of()
+    for i in 0..32 { g.server_random[i] = hello[2 + i] }
+    let der = dtls_first_certificate(g.got[1].body.view_of())?
+    let .Some(server_key) = dtls_certificate_key(der.view_of()) else { assert false; return out }
+    let exchange = g.got[2].body.view_of()
+    let signed = dtls_pair(g.random, g.server_random)
+    signed.push_bytes(exchange[0..69])
+    let length = std.bytes.load_u16_be(exchange, 71).to_u64()
+    tls.ecdsa_verify(tls.Curve.P256, server_key.view_of(), std.crypto.sha256(signed.view_of()), exchange[73..73 + length])?
+
+    let sequence: u16 = 2
+    let bodies: Vec<(u8, Vec<u8>)> = [(DTLS_CERTIFICATE, dtls_certificate_body(g.identity.certificate.view_of()))]
+    let share = std.bytes.Bytes.new()
+    share.push_byte(65)
+    tls.p256_public(g.key, mut share)
+    bodies.push((DTLS_CLIENT_KEY_EXCHANGE, share.into_vec()))
+    for (kind, body) in bodies {
+        let m = dtls_message(kind, sequence, body.view_of())
+        sequence += 1
+        g.transcript.push_bytes(m.view_of())
+        out.push(dtls_t_clear(mut g, DTLS_HANDSHAKE, m.view_of()))
+    }
+    let shared = tls.p256_shared(g.key, exchange[4..69])?
+    let raw = shared.expose()
+    shared.wipe()
+    g.master = dtls_prf(raw, "extended master secret", std.crypto.sha256(g.transcript.view_of()), 48)
+    let block = dtls_prf(g.master.view_of(), "key expansion", dtls_pair(g.server_random, g.random).view_of(), 40)
+    g.write = DtlsCipher.new(block.view_of()[0..16], block.view_of()[32..36])
+    g.read = DtlsCipher.new(block.view_of()[16..32], block.view_of()[36..40])
+    let signature = tls.ecdsa_p256_sign(g.identity.key, std.crypto.sha256(g.transcript.view_of()))
+    let verify = std.bytes.Bytes.new()
+    verify.push_u16_be(0x0403)
+    verify.push_u16_be(signature.len().to_u16())
+    verify.push_bytes(signature.view_of())
+    let proof = dtls_message(DTLS_CERTIFICATE_VERIFY, 4, verify.view_of())
+    g.transcript.push_bytes(proof.view_of())
+    out.push(dtls_t_clear(mut g, DTLS_HANDSHAKE, proof.view_of()))
+    out.push(dtls_t_clear(mut g, DTLS_CHANGE_CIPHER_SPEC, [1]))
+    out.push(dtls_t_done(mut g))
+    out
+}
+
+priv fn dtls_t_done(mut g: DtlsGuest) -> Vec<u8> {
+    let data = dtls_prf(g.master.view_of(), "client finished", std.crypto.sha256(g.transcript.view_of()), 12)
+    dtls_t_sealed(mut g, DTLS_HANDSHAKE, dtls_message(DTLS_FINISHED, 5, data.view_of()).view_of())
+}
+
+priv fn dtls_t_connect(mut s: DtlsServer, mut g: DtlsGuest) -> DtlsOutput fails { DtlsFault, tls.BadKeyShare, tls.BadSignature } {
+    let flight = dtls_t_open(mut s, mut g)
+    dtls_t_hear(mut g, flight.datagrams)
+    let last = DtlsOutput { datagrams: [], event: .Quiet }
+    for d in dtls_t_reply(mut g)? { last = s.receive(10, dtls_t_peer(), d.view_of()) }
+    last
+}
+
+test "dtls: scripted guest completes the handshake and both sides hold the same SRTP keys" {
+    for profile in [SrtpProfile.AeadAes128Gcm, SrtpProfile.Aes128CmSha1_80] {
+        let s = dtls_t_server()?
+        let g = dtls_t_guest(DtlsAsk { profile: profile.id(), other_profile: 5 })
+        assert s.srtp() is .None
+        let last = dtls_t_connect(mut s, mut g)?
+        assert last.event == .Connected { profile }
+        assert s.state() == .Connected && s.deadline() is .None
+        // The server's Finished covers the guest's.
+        g.transcript.push_bytes(dtls_message(DTLS_FINISHED, 5, dtls_prf(g.master.view_of(), "client finished", std.crypto.sha256(g.transcript.view_of()), 12).view_of()).view_of())
+        g.got = []
+        dtls_t_hear(mut g, last.datagrams)
+        assert g.got.len() == 1 && g.got[0].kind == DTLS_FINISHED
+        assert g.got[0].body == dtls_prf(g.master.view_of(), "server finished", std.crypto.sha256(g.transcript.view_of()), 12)
+        let .Some((from_guest, to_guest)) = s.srtp() else { assert false; return }
+        // The guest's own derivation, laid out by RFC 5764 §4.2.
+        let salt = profile.salt_len()
+        let block = dtls_prf(g.master.view_of(), "EXTRACTOR-dtls_srtp", dtls_pair(g.random, g.server_random).view_of(), 2 * (16 + salt))
+        let mine = SrtpContext.new(profile, block.view_of()[0..16], block.view_of()[32..32 + salt])?
+        let theirs = SrtpContext.new(profile, block.view_of()[16..32], block.view_of()[32 + salt..32 + 2 * salt])?
+        let packet = srtp_t_packet(1, 9)?
+        assert from_guest.unprotect(mine.protect(packet.view_of())?.view_of())? == packet
+        assert theirs.unprotect(to_guest.protect(packet.view_of())?.view_of())? == packet
+    }
+}
+
+test "dtls: no state is kept and nothing amplified before the cookie returns" {
+    let s = dtls_t_server()?
+    let g = dtls_t_guest(DtlsAsk {})
+    let first = dtls_message(DTLS_CLIENT_HELLO, 0, dtls_t_hello(g, "").view_of())
+    let wire = dtls_t_clear(mut g, DTLS_HANDSHAKE, first.view_of())
+    let a = s.receive(0, dtls_t_peer(), wire.view_of())
+    assert a.datagrams.len() == 1 && a.datagrams[0].len() <= wire.len()
+    assert s.deadline() is .None
+    dtls_t_hear(mut g, a.datagrams)
+    let .Some(cookie) = g.hello_retry.clone() else { assert false; return }
+    // The cookie is bound to the address and to the hello.
+    let second = dtls_t_clear(mut g, DTLS_HANDSHAKE, dtls_message(DTLS_CLIENT_HELLO, 1, dtls_t_hello(g, cookie.view_of()).view_of()).view_of())
+    let elsewhere = s.receive(0, RtcAddress.v4(192, 0, 2, 10, 5000), second.view_of())
+    assert s.state() == .AwaitHello && elsewhere.datagrams.len() == 1
+    let other = dtls_t_guest(DtlsAsk {})
+    other.random = [0x12; 32]
+    let swapped = dtls_t_clear(mut other, DTLS_HANDSHAKE, dtls_message(DTLS_CLIENT_HELLO, 1, dtls_t_hello(other, cookie.view_of()).view_of()).view_of())
+    let _ = s.receive(0, dtls_t_peer(), swapped.view_of())
+    assert s.state() == .AwaitHello
+    let _ = s.receive(0, dtls_t_peer(), second.view_of())
+    assert s.state() == .AwaitCertificate
+}
+
+test "dtls: a hello split across datagrams is reassembled" {
+    let s = dtls_t_server()?
+    let g = dtls_t_guest(DtlsAsk { padding: 1500 })
+    for (sequence, last) in [(0u16, DtlsState.AwaitHello), (1u16, DtlsState.AwaitCertificate)] {
+        let cookie = g.hello_retry.clone() ?? []
+        let whole = dtls_message(DTLS_CLIENT_HELLO, sequence, dtls_t_hello(g, cookie.view_of()).view_of())
+        let size = whole.len() - 12
+        // Last piece first.
+        for (from, to) in [(900u64, size), (0u64, 900u64)] {
+            let part = std.bytes.Bytes.new()
+            part.push_bytes(whole.view_of()[0..6])
+            part.push_u24_be(from.to_u32())
+            part.push_u24_be((to - from).to_u32())
+            part.push_bytes(whole.view_of()[12 + from..12 + to])
+            let out = s.receive(0, dtls_t_peer(), dtls_t_clear(mut g, DTLS_HANDSHAKE, part.view_of()).view_of())
+            dtls_t_hear(mut g, out.datagrams)
+        }
+        assert s.state() == last
+    }
+}
+
+test "dtls: unsuitable hellos are refused with their alert" {
+    let cases: Vec<(DtlsAsk, DtlsFault)> = [
+        (DtlsAsk { suite: 0xc02f }, .HandshakeFailure),
+        (DtlsAsk { extended_master: false }, .HandshakeFailure),
+        (DtlsAsk { group: 29 }, .HandshakeFailure),
+        (DtlsAsk { signature: 0x0401 }, .HandshakeFailure),
+        (DtlsAsk { profile: 2, other_profile: 8 }, .HandshakeFailure),
+        (DtlsAsk { version: 0xfeff }, .ProtocolVersion),
+    ]
+    for (ask, fault) in cases {
+        let s = dtls_t_server()?
+        let g = dtls_t_guest(ask)
+        let out = dtls_t_open(mut s, mut g)
+        assert out.event == .Failed { fault }
+        assert s.state() == .Failed
+        dtls_t_hear(mut g, out.datagrams)
+        assert g.alerts == [fault.code()]
+        // Failure is final.
+        assert dtls_t_open_quiet(mut s, mut g)
+    }
+}
+
+priv fn dtls_t_open_quiet(mut s: DtlsServer, mut g: DtlsGuest) -> bool {
+    let wire = dtls_t_clear(mut g, DTLS_HANDSHAKE, dtls_message(DTLS_CLIENT_HELLO, 0, dtls_t_hello(g, "").view_of()).view_of())
+    let out = s.receive(0, dtls_t_peer(), wire.view_of())
+    out.datagrams.len() == 0 && out.event == .Quiet
+}
+
+test "dtls: a certificate other than the signalled one is refused" {
+    let s = dtls_t_server()?
+    let g = dtls_t_guest(DtlsAsk {})
+    g.identity = dtls_t_identity(8)
+    let flight = dtls_t_open(mut s, mut g)
+    dtls_t_hear(mut g, flight.datagrams)
+    let wires = dtls_t_reply(mut g)?
+    assert s.receive(10, dtls_t_peer(), wires[0].view_of()).event == .Failed { fault: .BadCertificate }
+    assert s.srtp() is .None
+}
+
+test "dtls: the right certificate without its key is refused" {
+    let s = dtls_t_server()?
+    let g = dtls_t_guest(DtlsAsk {})
+    // The signalled certificate, copied by someone who signs with another key.
+    g.identity.key = [8; 32]
+    let flight = dtls_t_open(mut s, mut g)
+    dtls_t_hear(mut g, flight.datagrams)
+    let wires = dtls_t_reply(mut g)?
+    assert s.receive(10, dtls_t_peer(), wires[0].view_of()).event == .Quiet
+    assert s.receive(10, dtls_t_peer(), wires[1].view_of()).event == .Quiet
+    assert s.receive(10, dtls_t_peer(), wires[2].view_of()).event == .Failed { fault: .DecryptError }
+}
+
+test "dtls: skipping certificate, proof or finished never connects" {
+    // Leaving out message 2 (Certificate) by renumbering the rest.
+    let s = dtls_t_server()?
+    let g = dtls_t_guest(DtlsAsk {})
+    let flight = dtls_t_open(mut s, mut g)
+    dtls_t_hear(mut g, flight.datagrams)
+    let share = std.bytes.Bytes.new()
+    share.push_byte(65)
+    tls.p256_public(g.key, mut share)
+    let early = dtls_t_clear(mut g, DTLS_HANDSHAKE, dtls_message(DTLS_CLIENT_KEY_EXCHANGE, 2, share.view_of()).view_of())
+    assert s.receive(1, dtls_t_peer(), early.view_of()).event == .Failed { fault: .UnexpectedMessage }
+
+    // An empty certificate list.
+    let e = dtls_t_server()?
+    let h = dtls_t_guest(DtlsAsk {})
+    let _ = dtls_t_open(mut e, mut h)
+    let none = dtls_t_clear(mut h, DTLS_HANDSHAKE, dtls_message(DTLS_CERTIFICATE, 2, [0, 0, 0]).view_of())
+    assert e.receive(1, dtls_t_peer(), none.view_of()).event == .Failed { fault: .HandshakeFailure }
+
+    // Finished straight after the key exchange, without CertificateVerify.
+    let v = dtls_t_server()?
+    let k = dtls_t_guest(DtlsAsk {})
+    let open = dtls_t_open(mut v, mut k)
+    dtls_t_hear(mut k, open.datagrams)
+    let wires = dtls_t_reply(mut k)?
+    let _ = v.receive(1, dtls_t_peer(), wires[0].view_of())
+    let _ = v.receive(1, dtls_t_peer(), wires[1].view_of())
+    let jump = dtls_t_sealed(mut k, DTLS_HANDSHAKE, dtls_message(DTLS_FINISHED, 4, [0u8; 12]).view_of())
+    let _ = v.receive(1, dtls_t_peer(), jump.view_of())
+    assert v.state() == .AwaitVerify && v.srtp() is .None
+}
+
+test "dtls: a clear-text Finished and a wrong Finished do not connect" {
+    let s = dtls_t_server()?
+    let g = dtls_t_guest(DtlsAsk {})
+    let flight = dtls_t_open(mut s, mut g)
+    dtls_t_hear(mut g, flight.datagrams)
+    let wires = dtls_t_reply(mut g)?
+    for i in 0..3 { let _ = s.receive(1, dtls_t_peer(), wires[i].view_of()) }
+    assert s.state() == .AwaitFinished
+    let data = dtls_prf(g.master.view_of(), "client finished", std.crypto.sha256(g.transcript.view_of()), 12)
+    let bare = dtls_t_clear(mut g, DTLS_HANDSHAKE, dtls_message(DTLS_FINISHED, 5, data.view_of()).view_of())
+    assert s.receive(1, dtls_t_peer(), bare.view_of()).event == .Quiet
+    assert s.state() == .AwaitFinished
+    let wrong = dtls_t_sealed(mut g, DTLS_HANDSHAKE, dtls_message(DTLS_FINISHED, 5, [0u8; 12]).view_of())
+    assert s.receive(1, dtls_t_peer(), wrong.view_of()).event == .Failed { fault: .DecryptError }
+}
+
+test "dtls: flight 5 in any order, and repeated, still connects once" {
+    for turn in 0..6 {
+        let s = dtls_t_server()?
+        let g = dtls_t_guest(DtlsAsk {})
+        let flight = dtls_t_open(mut s, mut g)
+        dtls_t_hear(mut g, flight.datagrams)
+        let wires = dtls_t_reply(mut g)?
+        let connected: u64 = 0
+        // Three rounds stand for the guest's repeats; keys may only exist after the second message.
+        for round in 0..3 {
+            for i in 0..wires.len() {
+                let pick = wires[(i + turn) % wires.len()].clone()
+                if s.receive(10 + round, dtls_t_peer(), pick.view_of()).event is .Connected { .. } { connected += 1 }
+            }
+        }
+        assert connected == 1 && s.state() == .Connected
+    }
+}
+
+test "dtls: lost flights are resent under new record numbers with doubling timers" {
+    let s = dtls_t_server()?
+    let g = dtls_t_guest(DtlsAsk {})
+    let flight = dtls_t_open(mut s, mut g)
+    assert s.deadline() == .Some(1_000)
+    assert s.tick(999).datagrams.len() == 0
+    let again = s.tick(1_000)
+    assert again.datagrams.len() == flight.datagrams.len()
+    assert dtls_records(again.datagrams[0].view_of())[0].sequence > dtls_records(flight.datagrams[0].view_of())[0].sequence
+    assert s.deadline() == .Some(3_000)
+    assert s.tick(3_000).datagrams.len() > 0
+    assert s.deadline() == .Some(7_000)
+    // The resent flight is as good as the first.
+    dtls_t_hear(mut g, again.datagrams)
+    let wires = dtls_t_reply(mut g)?
+    for w in wires { let _ = s.receive(3_100, dtls_t_peer(), w.view_of()) }
+    assert s.state() == .Connected
+    // Our Finished was lost: the guest repeats its own under a new number and is answered.
+    let repeat = dtls_t_done(mut g)
+    assert s.receive(4_000, dtls_t_peer(), repeat.view_of()).datagrams.len() == 1
+    // A copy of the same record is a replay and is not.
+    assert s.receive(9_000, dtls_t_peer(), repeat.view_of()).datagrams.len() == 0
+    // Clear-text repeats cannot draw answers from a connected server.
+    assert s.receive(9_000, dtls_t_peer(), wires[0].view_of()).datagrams.len() == 0
+}
+
+test "dtls: an abandoned handshake times out and wipes" {
+    let s = dtls_t_server()?
+    let g = dtls_t_guest(DtlsAsk {})
+    let _ = dtls_t_open(mut s, mut g)
+    let sent: u64 = 0
+    let now: u64 = 0
+    while s.state() == .AwaitCertificate {
+        now = s.deadline() ?? 100_000
+        let out = s.tick(now)
+        if out.datagrams.len() > 0 { sent += 1 }
+        if s.state() == .Failed { assert out.event == .TimedOut }
+    }
+    assert now == DTLS_HANDSHAKE_MS && sent == 4
+    assert s.master.len() == 0 && s.identity.key == [0u8; 32]
+}
+
+test "dtls: forged clear-text alerts change nothing, authentic ones close" {
+    let s = dtls_t_server()?
+    let g = dtls_t_guest(DtlsAsk {})
+    let flight = dtls_t_open(mut s, mut g)
+    assert s.receive(1, dtls_t_peer(), dtls_t_clear(mut g, DTLS_ALERT, [2, 40]).view_of()).event == .Quiet
+    assert s.state() == .AwaitCertificate && s.unverified_alert() == .Some(40)
+    dtls_t_hear(mut g, flight.datagrams)
+    for w in dtls_t_reply(mut g)? { let _ = s.receive(2, dtls_t_peer(), w.view_of()) }
+    assert s.state() == .Connected
+    let _ = s.receive(3, dtls_t_peer(), dtls_t_clear(mut g, DTLS_ALERT, [2, 40]).view_of())
+    assert s.state() == .Connected
+    assert s.receive(3, dtls_t_peer(), dtls_t_sealed(mut g, DTLS_ALERT, [1, 0]).view_of()).event == .PeerClosed { alert: 0 }
+    assert s.state() == .Closed && s.srtp() is .None
+}
+
+test "dtls: closing tells a connected guest and forgets the keys" {
+    let s = dtls_t_server()?
+    let g = dtls_t_guest(DtlsAsk {})
+    let _ = dtls_t_connect(mut s, mut g)?
+    let out = s.close()
+    dtls_t_hear(mut g, out.datagrams)
+    assert g.alerts == [0]
+    assert s.state() == .Closed && s.srtp() is .None && s.master.len() == 0
+}
+
+test "dtls: hostile hello bodies are refused, never trapped" {
+    let g = dtls_t_guest(DtlsAsk {})
+    let body = dtls_t_hello(g, [1u8, 2, 3])
+    let good = DtlsClientHello.parse(body.view_of())?
+    assert good.cookie == [1, 2, 3] && good.srtp == [7, 1] && good.extended_master && good.renegotiation
+    for n in 0..body.len() {
+        // Stopping right after the compression methods is a legal hello without extensions.
+        let parsed: Option<DtlsClientHello> = try { Option.Some(DtlsClientHello.parse(body.view_of()[0..n])?) } catch { _ => Option.None }
+        if parsed is .Some(h) { assert !h.extended_master && h.srtp.len() == 0 }
+    }
+    // The extension block starts after version, random, session, cookie, suites and compression.
+    let block = 2 + 32 + 1 + 1 + 3 + 2 + 4 + 2
+    let doubled = body.clone()
+    doubled.push_bytes([0, 23, 0, 0])
+    let length = (doubled.len() - block - 2).to_u16()
+    doubled[block] = (length >> 8).to_u8()
+    doubled[block + 1] = (length & 0xff).to_u8()
+    assert (try { let _ = DtlsClientHello.parse(doubled.view_of())?; false } catch { e => e == DtlsFault.IllegalParameter })
+}
+
+test "dtls: mutated datagrams never trap and never leave the first state" {
+    let s = dtls_t_server()?
+    let g = dtls_t_guest(DtlsAsk {})
+    let hello = dtls_t_clear(mut g, DTLS_HANDSHAKE, dtls_message(DTLS_CLIENT_HELLO, 0, dtls_t_hello(g, "").view_of()).view_of())
+    // A fixed xorshift sequence, so a failure repeats.
+    let x: u64 = 0x9e37_79b9_7f4a_7c15
+    for _ in 0..3000 {
+        let bad = hello.clone()
+        for _ in 0..3 {
+            x = x ^ (x << 13)
+            x = x ^ (x >> 7)
+            x = x ^ (x << 17)
+            bad[(x >> 8) % bad.len()] = (x & 0xff).to_u8()
+        }
+        let _ = s.receive(0, dtls_t_peer(), bad.view_of())
+        let _ = s.receive(0, dtls_t_peer(), bad.view_of()[0..(x >> 24) % (bad.len() + 1)])
+        assert s.state() == .AwaitHello
+    }
+}

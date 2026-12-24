@@ -138,6 +138,8 @@ priv fn omt_intake_text(mut r: OmtIntake, move xml: str) {
 }
 
 priv fn omt_intake_frame(mut r: OmtIntake, bytes: [u8], now_ms: u64) fails { OmtError } {
+    // On a preview connection libomtnet cuts its texts down to nothing.
+    if bytes.len() == OMT_FRAME_HEADER_BYTES && OmtHeader.decode(bytes)?.kind == .Metadata { return }
     let .Some(frame) = r.state.accept_encoded(bytes)? else { return }
     match move frame {
         .Video(picture) => {

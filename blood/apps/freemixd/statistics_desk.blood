@@ -1,0 +1,452 @@
+namespace freemixd_main
+
+// Statistics away from the show. The ticker only leaves its numbers here and
+// takes the last finished ones; a worker reads the machine once a second, and
+// a second one talks to the webhook and builds support bundles. Neither ever
+// holds the lock while it reads, sends or searches.
+
+/// What the show thread knows, once a second.
+pub struct ShowFacts {
+    pub encoders: Vec<freemix.daemon_statistics.EncoderCounters> = []
+    /// Folders of recordings, the same order from one second to the next.
+    pub volumes: Vec<str> = []
+}
+
+/// Finished readings for the alert rules. `None` is not measured.
+@derive(Copy, Eq, Show)
+pub struct HostSignals {
+    pub cpu_permille: Option<u16> = .None
+    pub memory_permille: Option<u64> = .None
+    pub full_in_seconds: Option<u64> = .None
+    pub filling_known: bool = false
+    pub encoder_behind: Option<bool> = .None
+    pub certificate_until_ms: Option<u64> = .None
+}
+
+/// One wake that ran frames.
+@derive(Copy)
+pub struct FrameTiming {
+    pub began_ns: u64
+    pub io_ns: u64
+    pub work_ns: u64
+    pub frames: u64
+    pub skipped: u64
+    pub budget_ns: u64
+}
+
+/// Taken from the show at one moment, for a bundle that is built elsewhere.
+pub struct SupportFacts {
+    pub project: freemix.model.Project
+    pub files: Vec<freemix.observability.SupportFile> = []
+    pub keep_addresses: bool = false
+}
+
+priv struct SupportJob { id: u64, facts: SupportFacts }
+
+pub shareable service StatisticsDesk default StatisticsDesk.Off {
+    fn enabled() -> bool
+    /// UTC now, or zero without a desk.
+    fn wall_ms() -> u64
+    /// On the show thread, after every wake with frames.
+    fn frames(timing: FrameTiming)
+    /// On the show thread, once a second.
+    fn offer(move facts: ShowFacts)
+    fn signals() -> HostSignals
+    fn certificate(until_ms: Option<u64>)
+    fn page() -> Option<freemix.protocol.StatisticsPage>
+    /// Rules of the station's file, to apply at the start.
+    fn rules() -> Vec<freemix.protocol.AlertRuleConfig>
+    /// Writes the rules soon; `false` when there is no file for them.
+    fn keep_rules(rules: [freemix.protocol.AlertRuleConfig]) -> bool
+    /// Whether edits of the rules outlive this run.
+    fn keeps() -> bool
+    fn announce(notices: [freemix.protocol.HealthNotification], wall_ms: u64)
+    fn test_webhook(wall_ms: u64) -> bool
+    fn webhook() -> freemix.protocol.AlertWebhookStatus
+    /// The number of the bundle; the running one while it is being made.
+    fn start_support(move facts: SupportFacts) -> u64
+    fn read_support(bundle: u64, offset: u64) -> Option<freemix.protocol.SupportPart>
+
+    // For the workers.
+    fn closed() -> bool
+    fn measure()
+    fn errand() -> bool
+    fn close()
+}
+
+pub layer StatisticsDesk.Off: StatisticsDesk {
+    fn enabled() -> bool { false }
+    fn wall_ms() -> u64 { 0 }
+    fn frames(timing: FrameTiming) {}
+    fn offer(move facts: ShowFacts) {}
+    fn signals() -> HostSignals { HostSignals {} }
+    fn certificate(until_ms: Option<u64>) {}
+    fn page() -> Option<freemix.protocol.StatisticsPage> { .None }
+    fn rules() -> Vec<freemix.protocol.AlertRuleConfig> { [] }
+    fn keep_rules(rules: [freemix.protocol.AlertRuleConfig]) -> bool { false }
+    fn keeps() -> bool { false }
+    fn announce(notices: [freemix.protocol.HealthNotification], wall_ms: u64) {}
+    fn test_webhook(wall_ms: u64) -> bool { false }
+    fn webhook() -> freemix.protocol.AlertWebhookStatus { freemix.protocol.AlertWebhookStatus {} }
+    fn start_support(move facts: SupportFacts) -> u64 { 0 }
+    fn read_support(bundle: u64, offset: u64) -> Option<freemix.protocol.SupportPart> { .None }
+    fn closed() -> bool { true }
+    fn measure() {}
+    fn errand() -> bool { false }
+    fn close() {}
+}
+
+/// Sends one signed message. Never follows a redirect.
+pub shareable service AlertSender {
+    fn send(url: str, headers: Vec<(str, str)>, body: str) -> freemix.observability.OutboxOutcome
+}
+
+pub layer AlertSender.Https: AlertSender needs { http.Client } {
+    fn send(url: str, headers: Vec<(str, str)>, body: str) -> freemix.observability.OutboxOutcome { post_alert(url, headers, body) }
+}
+
+priv fn post_alert(url: str, headers: Vec<(str, str)>, body: str) -> freemix.observability.OutboxOutcome needs { http.Client } {
+    let options = http.RequestOptions { headers: headers.clone(), max_response_bytes: .Some(4_096),
+        timeout: .Some(http.ClientTimeout { connect_ms: 5_000, headers_ms: 5_000, idle_ms: 5_000, total_ms: 10_000 }) }
+    let response = http.Client.post(url, .Json { data: body.clone() }, options) catch {
+        http.ClientError.Response { kind, status, .. } =>
+            return if kind is .BodyTooLarge { .. } { freemix.observability.outbox_status(status) } else { .Retry("bad_answer") }
+        http.ClientError.Request { kind, .. } => return match kind {
+            .Timeout { .. } => .Retry("timeout"),
+            .Tls { .. } => .Retry("tls"),
+            // The address itself, or one it may not reach.
+            .Insecure | .InvalidUrl { .. } | .InvalidHeader { .. } => .Refused("denied"),
+            .Downgrade { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } => .Refused("redirected"),
+            _ => .Retry("unreachable"),
+        }
+    }
+    freemix.observability.outbox_status(response.status)
+}
+
+/// Samples kept for a bundle: one every ten seconds for ten minutes.
+priv const TREND_STEP_MS: u64 = 10_000
+priv const TREND_ROWS: u64 = 60
+/// A page older than this no longer speaks for the machine.
+priv const PAGE_FRESH_NS: u64 = 5_000_000_000
+/// A bundle nobody fetches is forgotten.
+priv const SUPPORT_KEEP_NS: u64 = 600_000_000_000
+
+priv struct FinishedBundle { id: u64, bytes: Option<Vec<u8>>, sha256: str, message: str, at_ns: u64 }
+
+priv struct DeskBoard {
+    began_ns: u64
+    pacer: freemix.daemon_statistics.ShowPacer
+    show_thread: Option<u64> = .None
+    asked_thread: bool = false
+    facts: ShowFacts = ShowFacts {}
+    signals: HostSignals = HostSignals {}
+    page: Option<freemix.protocol.StatisticsPage> = .None
+    page_ns: u64 = 0
+    trend: Vec<str> = []
+    trend_ms: Option<u64> = .None
+    outbox: freemix.observability.AlertOutbox = freemix.observability.AlertOutbox.new()
+    /// Distinguishes the messages of this run from an earlier one's.
+    run: u64
+    tests: u64 = 0
+    unsaved: Option<Vec<freemix.protocol.AlertRuleConfig>> = .None
+    bundles: u64 = 0
+    job: Option<SupportJob> = .None
+    building: Option<u64> = .None
+    done: Option<FinishedBundle> = .None
+    closed: bool = false
+}
+
+priv struct SamplerState {
+    host: freemix.daemon_statistics.HostSampler
+    meter: freemix.daemon_statistics.CapacityMeter = freemix.daemon_statistics.CapacityMeter.new()
+}
+
+priv fn desk_board(run: u64) -> std.sync.Mutex<DeskBoard> needs { std.sys.Clock } {
+    std.sync.Mutex.new(DeskBoard { began_ns: std.sys.Clock.now(), pacer: freemix.daemon_statistics.ShowPacer.new(16_666_667), run })
+}
+priv fn sampler_state() -> std.sync.Mutex<SamplerState> needs { std.os.Libc } { std.sync.Mutex.new(SamplerState { host: freemix.daemon_statistics.HostSampler.new(std.os.cpu_count()) }) }
+
+priv fn stat_row(metric: str, unit: str, gauge: freemix.daemon_statistics.Gauge, subject: str = "") -> freemix.protocol.StatisticsRow {
+    let row = freemix.protocol.StatisticsRow { metric: metric.clone(), unit: unit.clone(), subject: subject.clone() }
+    match gauge { .Value(n) => row.value = .Some(n), .Unavailable(why) => row.missing = .Some(why.token()) }
+    row
+}
+
+/// An interface name is chosen by whoever set up the machine.
+priv fn plain_subject(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b > 32 && b < 127 && out.len() < 32 { out.push(text[i..i + 1].clone()) }
+    }
+    out
+}
+
+pub fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.daemon_statistics.ShowPace) -> Vec<freemix.protocol.StatisticsRow> {
+    let out: Vec<freemix.protocol.StatisticsRow> = [
+        stat_row("cpu.system", "permille", h.system_permille), stat_row("cpu.process", "permille", h.process_permille),
+        stat_row("cpu.cores", "count", .Value(h.cores)), stat_row("cpu.show_thread", "core_permille", h.show_thread_permille),
+        stat_row("cpu.ffmpeg", "core_permille", h.children_permille), stat_row("cpu.ffmpeg_processes", "count", .Value(h.children)),
+        stat_row("cpu.threads", "count", h.thread_count), stat_row("cpu.pressure", "centipercent", h.cpu_pressure),
+        stat_row("memory.resident", "bytes", h.resident_bytes), stat_row("memory.proportional", "bytes", h.proportional_bytes),
+        stat_row("memory.total", "bytes", h.memory_total), stat_row("memory.available", "bytes", h.memory_available),
+        stat_row("memory.container_used", "bytes", h.container_bytes), stat_row("memory.container_limit", "bytes", h.container_limit),
+        stat_row("memory.used", "permille", h.memory_permille()), stat_row("memory.oom_kills", "count", h.out_of_memory_kills),
+        stat_row("memory.pressure", "centipercent", h.memory_pressure), stat_row("io.pressure", "centipercent", h.io_pressure),
+        stat_row("network.tcp_retransmits", "per_second", h.retransmits_per_second),
+        stat_row("files.open", "count", h.open_files), stat_row("files.limit", "count", h.open_file_limit),
+        stat_row("thermal.hottest", "millidegrees", h.temperature), stat_row("thermal.clock", "permille", h.clock_permille),
+        stat_row("gpu.busy", "permille", h.gpu_permille),
+        stat_row("show.budget", "microseconds", .Value(show.budget_us)), stat_row("show.work_p50", "microseconds", show.work_p50_us),
+        stat_row("show.work_p95", "microseconds", show.work_p95_us), stat_row("show.work_p99", "microseconds", show.work_p99_us),
+        stat_row("show.media_p99", "microseconds", show.io_p99_us), stat_row("show.used", "permille", show.used_permille),
+        stat_row("show.jitter_p95", "microseconds", show.jitter_p95_us), stat_row("show.jitter_p99", "microseconds", show.jitter_p99_us),
+        stat_row("show.late", "count", .Value(show.late)), stat_row("show.skipped", "count", .Value(show.skipped)),
+    ].to_vec()
+    for t in h.threads { out.push(stat_row("cpu.thread", "core_permille", t.permille, plain_subject("${t.name}.${t.id}"))) }
+    for v in h.volumes {
+        let name = "${v.volume + 1}"
+        out.push(stat_row("disk.free", "bytes", v.free_bytes, name))
+        out.push(stat_row("disk.total", "bytes", v.total_bytes, name))
+        out.push(stat_row("disk.read", "bytes_per_second", v.read_per_second, name))
+        out.push(stat_row("disk.written", "bytes_per_second", v.written_per_second, name))
+        out.push(stat_row("disk.busy", "permille", v.busy_permille, name))
+        out.push(stat_row("disk.full_in", "seconds", v.full_in_seconds, name))
+    }
+    for i in h.interfaces {
+        if out.len() + 2 > freemix.protocol.MAX_STATISTICS_ROWS { break }
+        out.push(stat_row("network.received", "bits_per_second", i.received_bits, plain_subject(i.name)))
+        out.push(stat_row("network.sent", "bits_per_second", i.sent_bits, plain_subject(i.name)))
+    }
+    out
+}
+
+priv fn encoder_rows(rows: [freemix.daemon_statistics.EncoderCapacity]) -> Vec<freemix.protocol.EncoderRow> {
+    let out: Vec<freemix.protocol.EncoderRow> = []
+    for c in rows {
+        out.push(freemix.protocol.EncoderRow { kind: if c.recorder { "recorder" } else { "stream" }, id: c.id, hardware: c.hardware, pace: c.pace.token(),
+            speed_permille: c.speed_permille.get(), encoded_centi_fps: c.encoded_centi_fps.get(), queued: c.queued, queue_growth: c.queue_growth, dropped: c.dropped })
+    }
+    out
+}
+
+priv fn host_signals(h: freemix.daemon_statistics.HostSample, report: freemix.daemon_statistics.CapacityReport) -> HostSignals {
+    let out = HostSignals { memory_permille: h.memory_permille().get() }
+    if h.system_permille is .Value(n) && n <= 1_000 { out.cpu_permille = .Some(n.to_u16()) }
+    for v in h.volumes {
+        match v.full_in_seconds {
+            .Value(n) => {
+                out.filling_known = true
+                out.full_in_seconds = .Some(std.num.min<u64>(n, out.full_in_seconds ?? n))
+            },
+            .Unavailable(.Steady) => out.filling_known = true,
+            _ => (),
+        }
+    }
+    let judged = false
+    let behind = false
+    for c in report.encoders {
+        if c.pace != .Measuring { judged = true }
+        if c.pace == .Behind { behind = true }
+    }
+    if judged || report.encoders.is_empty() { out.encoder_behind = .Some(behind) }
+    out
+}
+
+priv fn alert_body(run: u64, notice: freemix.protocol.HealthNotification, wall_ms: u64) -> str {
+    let at = std.time.format_rfc3339(std.time.Timestamp { ns: wall_ms.to_i64() * 1_000_000 })
+    let value = if notice.value_milli is .Some(n) { "${n}" } else { "null" }
+    "{\"version\":1,\"id\":\"${run}-${notice.sequence}\",\"at\":\"${at}\",\"rule\":\"${notice.rule.token()}\",\"severity\":\"${notice.severity.token()}\",\"event\":\"${notice.kind.token()}\",\"value_milli\":${value}}"
+}
+
+pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): StatisticsDesk
+    needs { freemix.daemon_statistics.CounterFiles, AlertSender, std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    let board: std.sync.Mutex<DeskBoard> = desk_board(run)
+    /// Used by one worker only; never locked together with the board.
+    let sampler: std.sync.Mutex<SamplerState> = sampler_state()
+
+    fn enabled() -> bool { true }
+    fn wall_ms() -> u64 { std.num.max<i64>(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64() }
+
+    fn frames(timing: FrameTiming) {
+        board.with { mut b => b.pacer.note(timing.began_ns, timing.work_ns, timing.frames, timing.skipped, timing.io_ns, timing.budget_ns) }
+    }
+
+    fn offer(move facts: ShowFacts) {
+        let ask = board.with { mut b =>
+            b.facts = move facts
+            let first = !b.asked_thread
+            b.asked_thread = true
+            first
+        }
+        if ask {
+            let id = freemix.daemon_statistics.current_thread()
+            board.with { mut b => b.show_thread = id }
+        }
+    }
+
+    fn signals() -> HostSignals {
+        let now = std.sys.Clock.now()
+        board.with { b => if now.saturating_sub(b.page_ns) <= PAGE_FRESH_NS { b.signals } else { HostSignals { certificate_until_ms: b.signals.certificate_until_ms } } }
+    }
+
+    fn certificate(until_ms: Option<u64>) { board.with { mut b => b.signals.certificate_until_ms = until_ms } }
+
+    fn page() -> Option<freemix.protocol.StatisticsPage> {
+        let now = std.sys.Clock.now()
+        board.with { b => if now.saturating_sub(b.page_ns) <= PAGE_FRESH_NS { b.page.clone() } else { .None } }
+    }
+
+    fn rules() -> Vec<freemix.protocol.AlertRuleConfig> { launch.rules.clone() }
+
+    fn keep_rules(rules: [freemix.protocol.AlertRuleConfig]) -> bool {
+        if launch.path.is_none() { return false }
+        board.with { mut b => b.unsaved = .Some(rules.to_vec()) }
+        true
+    }
+
+    fn keeps() -> bool { launch.path.is_some() }
+
+    fn announce(notices: [freemix.protocol.HealthNotification], wall_ms: u64) {
+        let .Some(hook) = launch.webhook else { return }
+        board.with { mut b =>
+            for n in notices { if n.severity >= hook.severity { let _ = b.outbox.push("${run}-${n.sequence}", alert_body(run, n, wall_ms)) } }
+        }
+    }
+
+    fn test_webhook(wall_ms: u64) -> bool {
+        if launch.webhook.is_none() { return false }
+        let at = std.time.format_rfc3339(std.time.Timestamp { ns: wall_ms.to_i64() * 1_000_000 })
+        board.with { mut b =>
+            b.tests += 1
+            let id = "${run}-test-${b.tests}"
+            b.outbox.push(id, "{\"version\":1,\"id\":\"${id}\",\"at\":\"${at}\",\"event\":\"test\"}")
+        }
+    }
+
+    fn webhook() -> freemix.protocol.AlertWebhookStatus {
+        board.with { b =>
+            freemix.protocol.AlertWebhookStatus { configured: launch.webhook.is_some(), delivered: b.outbox.delivered, failed: b.outbox.failed,
+                dropped: b.outbox.dropped, queued: b.outbox.len(), last_error: b.outbox.last_error.clone() }
+        }
+    }
+
+    fn start_support(move facts: SupportFacts) -> u64 {
+        board.with { mut b =>
+            if b.building is .Some(id) { return id }
+            b.bundles += 1
+            b.building = .Some(b.bundles)
+            b.done = .None
+            b.job = .Some(SupportJob { id: b.bundles, facts: move facts })
+            b.bundles
+        }
+    }
+
+    fn read_support(bundle: u64, offset: u64) -> Option<freemix.protocol.SupportPart> {
+        board.with { b =>
+            if b.building == .Some(bundle) { return .Some(freemix.protocol.SupportPart { bundle, state: .Gathering }) }
+            let .Some(done) = b.done else { return .None }
+            if done.id != bundle { return .None }
+            let .Some(bytes) = done.bytes else { return .Some(freemix.protocol.SupportPart { bundle, state: .Refused { message: done.message.clone() } }) }
+            if offset > bytes.len() { return .None }
+            let end = std.num.min<u64>(offset + freemix.protocol.MAX_SUPPORT_PART_BYTES, bytes.len())
+            let whole: [u8] = bytes.view_of()
+            .Some(freemix.protocol.SupportPart { bundle, offset, state: .Ready { bytes: bytes.len(), sha256: done.sha256.clone() },
+                data: std.enc.base64_str(whole[offset..end], .Standard) })
+        }
+    }
+
+    fn closed() -> bool { board.with { b => b.closed } }
+
+    fn measure() {
+        let began = std.sys.Clock.now()
+        let (thread, facts, pace) = board.with { b => (b.show_thread, ShowFacts { encoders: b.facts.encoders.clone(), volumes: b.facts.volumes.clone() }, b.pacer.clone()) }
+        let show = pace.pace()
+        let (host, report) = sampler.with { mut s =>
+            s.host.follow(thread)
+            let host = s.host.sample(began, facts.volumes)
+            let report = s.meter.measure(began, facts.encoders, host.children_permille, host.idle_permille())
+            (host, report)
+        }
+        let done = std.sys.Clock.now()
+        let page = freemix.protocol.StatisticsPage {
+            at_ms: 0, cost_us: (done - began) / 1_000, rows: statistics_rows(host, show), encoders: encoder_rows(report.encoders),
+            extra: freemix.protocol.ExtraEncodeRow { answer: report.extra.answer.token(), reason: report.extra.reason.token(),
+                cost_permille: report.extra.cost_permille.get(), idle_permille: report.extra.idle_permille.get(),
+                encoded_pixels_per_second: report.extra.encoded_pixels_per_second },
+        }
+        let signals = host_signals(host, report)
+        board.with { mut b =>
+            page.at_ms = began.saturating_sub(b.began_ns) / 1_000_000
+            signals.certificate_until_ms = b.signals.certificate_until_ms
+            b.signals = signals
+            if b.trend_ms is .None || b.trend_ms is .Some(last) && page.at_ms.saturating_sub(last) >= TREND_STEP_MS {
+                b.trend_ms = .Some(page.at_ms)
+                if b.trend.len() >= TREND_ROWS { let _ = b.trend.try_remove(0) }
+                b.trend.push(std.json.encode(page))
+            }
+            b.page = .Some(move page)
+            b.page_ns = done
+        }
+    }
+
+    fn errand() -> bool {
+        let now = std.sys.Clock.now()
+        let (unsaved, job, message) = board.with { mut b =>
+            if b.done is .Some(old) && now.saturating_sub(old.at_ns) > SUPPORT_KEEP_NS { b.done = .None }
+            (b.unsaved.take(), b.job.take(), b.outbox.take(now / 1_000_000))
+        }
+        let busy = unsaved.is_some() || job.is_some() || message.is_some()
+        if unsaved is .Some(rules) && !save_alerts(launch, rules) {
+            // Tried again until it works; the rules apply in the meantime.
+            board.with { mut b => if b.unsaved.is_none() { b.unsaved = .Some(rules.clone()) } }
+            busy = false
+        }
+        if job is .Some(work) {
+            let trend = board.with { b => b.trend.clone() }
+            let secret = if launch.webhook is .Some(hook) { hook.secret.clone() } else { "" }
+            let made = build_support(work.facts, trend, secret, homes, launch, std.sys.Clock.wall())
+            board.with { mut b =>
+                b.building = .None
+                b.done = .Some(match made {
+                    .Ok(text) => FinishedBundle { id: work.id, sha256: freemix.observability.support_digest(text), bytes: .Some(owned_bytes(text)), message: "", at_ns: now },
+                    .Err(e) => FinishedBundle { id: work.id, sha256: "", bytes: .None, message: e.message(), at_ns: now },
+                })
+            }
+        }
+        if message is .Some(m) && launch.webhook is .Some(hook) {
+            let seconds = std.num.max<i64>(std.sys.Clock.wall().ns / 1_000_000_000, 0).to_u64()
+            let outcome = AlertSender.send(hook.url, [("X-FreeMix-Delivery", m.id.clone()), ("X-FreeMix-Timestamp", "${seconds}"),
+                ("X-FreeMix-Signature", freemix.observability.sign_alert(hook.secret, seconds, m.body))].to_vec(), m.body)
+            let after = std.sys.Clock.now() / 1_000_000
+            board.with { mut b => b.outbox.settle(outcome, after) }
+        }
+        busy
+    }
+
+    fn close() { board.with { mut b => b.closed = true } }
+}
+
+/// Once a second on a fixed beat. A slow reading skips beats, never doubles.
+pub fn statistics_worker() needs { StatisticsDesk, std.sys.Clock } {
+    let next = std.sys.Clock.now()
+    while !StatisticsDesk.closed() {
+        let now = std.sys.Clock.now()
+        if now >= next {
+            StatisticsDesk.measure()
+            while next <= now { next += 1_000_000_000 }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+pub fn errand_worker() needs { StatisticsDesk, std.sys.Clock } {
+    while !StatisticsDesk.closed() { if !StatisticsDesk.errand() { std.sys.Clock.sleep(std.time.millis(100)) } }
+    // One last try for the alert that may explain why the show ended.
+    let _ = StatisticsDesk.errand()
+}
+
+priv fn owned_bytes(text: str) -> Vec<u8> {
+    let bytes: [u8] = text
+    bytes.to_vec()
+}

@@ -12,7 +12,7 @@ priv struct StingerPictures {
 }
 
 /// The picture at `ordinal`; the last one stays after the end.
-priv fn StingerPictures.index(clip: StingerPictures, ordinal: u32) -> u64 {
+priv fn clip_index(clip: StingerPictures, ordinal: u32) -> u64 {
     if clip.order.is_empty() { return std.num.min(ordinal.to_u64(), clip.frames.len() - 1) }
     clip.order[std.num.min(ordinal.to_u64(), clip.order.len() - 1)].to_u64()
 }
@@ -53,8 +53,10 @@ priv fn store_stinger(mut cache: Cache, input: freemix.types.InputId,
     if input.value == 0 || frames.is_empty() || frames.len() > 3600 { return false }
     let format = frames[0].format
     let size = format.dims
-    if format.pixel != .Rgba8 || !valid_size(size.width, size.height) { return false }
-    let one = size.width * size.height * 4
+    // A linear show also takes deep clips, and is charged what they weigh.
+    if (format.pixel != .Rgba8 && !cache.linear.enabled) || !valid_size(size.width, size.height) ||
+        (try freemix.video.float_check(frames[0])).is_err() { return false }
+    let one = frames[0].data.len()
     let bytes = one * frames.len()
     let occupied = 0u64
     let count = 0u64
@@ -124,13 +126,32 @@ priv fn paint_cached_stinger(cache: Cache, c: Canvas, show: freemix.engine.ShowS
     if !plays_clip(show.inputs[i]) || (show.grading.inputs.any { g => g.input == input }) { return false }
     for clip in cache.stingers {
         if clip.input != input { continue }
-        let index = clip.index(ordinal)
+        let index = clip_index(clip, ordinal)
         let d = clip.frames[index].format.dims
-        if d.width != c.width || d.height != c.height { return false }
+        if d.width != c.width || d.height != c.height || clip.frames[index].format.pixel != .Rgba8 { return false }
         paint_stinger(mut base, clip.frames[index])?
         return true
     }
     false
+}
+
+/// Sample the intro from clip time zero, then fit the reverse outro against
+/// the take's end. Never seek or resume the live title.
+priv fn stinger_playback(c: Canvas, live: freemix.titles.TitlePlayback, ordinal: u32, duration: u32)
+    -> freemix.titles.TitlePlayback fails { VideoError } {
+    if duration > 3600 || c.rate.den > 1_000_000_000 { fail VideoError.InvalidTime }
+    let playback = live
+    let at = ordinal.to_u64() * 1000 * c.rate.den / c.rate.num
+    let total = duration.to_u64() * 1000 * c.rate.den / c.rate.num
+    playback.take_air()
+    let _ = playback.advance(at)
+    let end = total.saturating_mul(playback.speed_permille) / 1000
+    let out = std.num.max(playback.in_duration_ms, end.saturating_sub(playback.out_duration_ms))
+    if playback.out_duration_ms > 0 && playback.scene_time_ms >= out {
+        playback.off_air()
+        playback.phase_elapsed_ms = playback.scene_time_ms - out
+    }
+    playback
 }
 
 priv fn stinger_frame(mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
@@ -143,20 +164,7 @@ priv fn stinger_frame(mut cache: Cache, c: Canvas, show: freemix.engine.ShowStat
     if show.inputs[i].source is .Title {
         visit(mut cache, depth)?
         let .Some(t) = show.title_index(input) else { fail VideoError.ProviderRequired(input.value) }
-        let playback = show.titles[t].runtime.playback
-        // Sample the intro from clip time zero, then fit the reverse outro
-        // against the take's end. Never seek or resume the live title.
-        if duration > 3600 || c.rate.den > 1_000_000_000 { fail VideoError.InvalidTime }
-        let at = ordinal.to_u64() * 1000 * c.rate.den / c.rate.num
-        let total = duration.to_u64() * 1000 * c.rate.den / c.rate.num
-        playback.take_air()
-        let _ = playback.advance(at)
-        let end = total.saturating_mul(playback.speed_permille) / 1000
-        let out = std.num.max(playback.in_duration_ms, end.saturating_sub(playback.out_duration_ms))
-        if playback.out_duration_ms > 0 && playback.scene_time_ms >= out {
-            playback.off_air()
-            playback.phase_elapsed_ms = playback.scene_time_ms - out
-        }
+        let playback = stinger_playback(c, show.titles[t].runtime.playback, ordinal, duration)?
         let frame = live_title_picture(mut cache, c, show, t, playback)?
         if c.shared { return move frame }
         return grade_source(mut cache, show, input, move frame)?
@@ -166,7 +174,7 @@ priv fn stinger_frame(mut cache: Cache, c: Canvas, show: freemix.engine.ShowStat
         let picture: Option<freemix.types.RawVideo> = .None
         for clip in cache.stingers {
             if clip.input != input { continue }
-            picture = .Some(scaled(c, clip.frames[clip.index(ordinal)])?)
+            picture = .Some(clip_codes(c, clip.frames[clip_index(clip, ordinal)])?)
             break
         }
         // Never substitute the ordinary (possibly paused or sought) reader.

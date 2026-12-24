@@ -33,6 +33,14 @@ pub struct GuideLocale {
     pub direction: GuideDirection = .LeftToRight
     /// Decimal comma and grouping point, as in Spain and South America.
     pub comma: bool = false
+    /// Numbers and dates of a language from a file.
+    pub display: Option<freemix.catalog.DisplayLocale> = .None
+}
+
+/// How this locale writes numbers and dates.
+pub fn GuideLocale.shown(l: GuideLocale) -> freemix.catalog.DisplayLocale {
+    if l.display is .Some(own) { return own }
+    freemix.catalog.DisplayLocale { comma: l.comma, ..freemix.catalog.display_locale(if l.language == .Es { "es" } else { "en" }) }
 }
 
 pub fn guide_locale(language: GuideLanguage) -> GuideLocale {
@@ -70,33 +78,13 @@ pub fn guide_locale_from_tag(tag: str) -> Option<GuideLocale> {
 
 /// `value` in units of 10^-places, with every place written.
 pub fn GuideLocale.decimal(l: GuideLocale, value: i64, places: u64) -> str {
-    // Works on digits, so the smallest value needs no positive twin.
-    let digits = "${value}"
-    let below = digits.starts_with("-")
-    if below { digits = digits[1..digits.len()].clone() }
-    while digits.len() <= places { digits = "0${digits}" }
-    let whole = digits[0..digits.len() - places].clone()
-    let out = if below { "-" } else { "" }
-    // Spanish leaves four digits together.
-    let grouped = whole.len() > (if l.language == .Es { 4u64 } else { 3u64 })
-    for i in 0..whole.len() {
-        if grouped && i > 0 && (whole.len() - i) % 3 == 0 { out.push(if l.comma { "." } else { "," }) }
-        out.push(whole[i..i + 1].clone())
-    }
-    if places > 0 {
-        out.push(if l.comma { "," } else { "." })
-        out.push(digits[digits.len() - places..digits.len()].clone())
-    }
-    out
+    l.shown().decimal(value, places)
 }
 
 pub fn GuideLocale.whole(l: GuideLocale, value: i64) -> str { l.decimal(value, 0) }
 
 /// 1250 basis points are 12.5 percent.
-pub fn GuideLocale.percent(l: GuideLocale, basis_points: i64) -> str {
-    let tenths = l.decimal(basis_points / 10, 1)
-    if l.language == .Es { "${tenths}\u{A0}%" } else { "${tenths}%" }
-}
+pub fn GuideLocale.percent(l: GuideLocale, basis_points: i64) -> str { l.shown().percent(basis_points) }
 
 /// Millidecibels, to a tenth.
 pub fn GuideLocale.decibels(l: GuideLocale, millis: i64) -> str { "${l.decimal(millis / 100, 1)}\u{A0}dB" }
@@ -112,10 +100,9 @@ priv fn guide_month(language: GuideLanguage, month: u8) -> str {
 
 /// None for a day that no calendar has.
 pub fn GuideLocale.date(l: GuideLocale, year: u32, month: u8, day: u8) -> Option<str> {
-    if month < 1 || month > 12 { return .None }
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
-    let last: u8 = match month { 2 => if leap { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
-    if day < 1 || day > last { return .None }
+    if !freemix.catalog.valid_day(year, month, day) { return .None }
+    // Month names come in the built-in languages only.
+    if l.display is .Some(own) { return own.date(year, month, day) }
     let name = guide_month(l.language, month)
     .Some(match l.language { .En => "${name} ${day}, ${year}", .Es => "${day} de ${name} de ${year}" })
 }

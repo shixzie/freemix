@@ -7,28 +7,45 @@ namespace freemix.capture_node
 pub const RELAY_HOST_MAX_SOURCES: u64 = 8
 priv const RELAY_HOST_FORMATS: u64 = 32
 
-pub const RELAY_HOST_HELP: str = "Relay commands (macOS, real devices):
+pub const RELAY_HOST_HELP: str = "Relay commands (macOS cameras, screens and windows; Linux screens and windows under X11):
   freemix-capture-node relay-sources [--camera-helper <PATH>] [--screen-helper <PATH>] [--request-permission]
-  freemix-capture-node relay --studio <HOST:PORT> --trust-loopback --node-id <ID> --token-file <PATH> [OPTIONS]
+  freemix-capture-node relay-code --key-dir <DIR> [--new-key]
+  freemix-capture-node relay --studio <IP:PORT> --studio-code <CODE> --key-dir <DIR> --node-id <ID> [OPTIONS]
+  freemix-capture-node relay --studio <HOST:PORT> --trust-loopback --token-file <PATH> --node-id <ID> [OPTIONS]
+
+Across a network the connection is sealed: both ends prove a key and everything
+is encrypted. Get the studio's code with `freemixd relay code`, and give the
+studio this machine's code from `relay-code`, by a way you trust. The studio's
+operator then approves it with `freemixd relay approve`. Codes are not secret.
 
 Relay options:
-  --studio <HOST:PORT>          The studio's relay port, or the near end of a tunnel to it; loopback only
-  --trust-loopback              Required: you trust whatever listens on that port with the token and media
+  --studio <IP:PORT>            The studio's relay port. Names are not looked up
   --node-id <ID>                Name the studio granted (letters, digits, - and _; at most 64)
-  --token-file <PATH>           File with the granted token, readable by its owner only
+  --studio-code <CODE>          Seal the connection and accept only the studio with this code
+  --key-dir <DIR>               Private folder for this machine's key, made on first use
+  --trust-loopback              Instead of a code, on loopback only: you trust whatever listens on that port
+                                with the token and media, which are not encrypted
+  --token-file <PATH>           With --trust-loopback: file with the granted token, readable by its owner only
   --node-name <NAME>            Display name (default: the node id)
   --camera-helper <PATH>        Absolute path of the FreeMix camera helper
   --camera <KEY>                Camera key from relay-sources (repeatable)
   --camera-format <WxH@RATE>    Offer only this camera format
   --microphone <KEY>            Microphone key; its sound travels with the first camera
-  --screen-helper <PATH>        Absolute path of the FreeMix screen helper
+  --screen-helper <PATH>        Absolute path of the FreeMix screen helper (macOS only; Linux needs none)
   --screen <NUMBER>             Screen number from relay-sources (repeatable)
   --window <NUMBER>             Window number from relay-sources (repeatable)
   --screen-fps <RATE>           Screen and window rate, 1 to 60 (default: 30)
   --desktop-sound               Also share the sound of shared screens and windows
+  --pictures <KIND>             auto, raw or compressed (default: auto, which is raw on loopback only)
+  --picture-mbits <NUMBER>      Most megabits a second for one source's compressed pictures (default: 100).
+                                On a slower link the quality falls first, then pictures are left out
 
 Only --request-permission may show a system permission dialog. Nothing is
-captured until the studio opens a source."
+captured until the studio opens a source. relay-code --new-key replaces the key,
+so the studio must approve this machine again."
+
+@derive(Eq, Show)
+pub struct RelayHostSeal { pub studio: RelayCode, pub key_dir: str }
 
 /// No Show: it names a file that holds a secret.
 @derive(Eq)
@@ -36,7 +53,9 @@ pub struct RelayHostOptions {
     pub studio: BrokerEndpoint
     pub node_id: str
     pub node_name: str
-    pub token_file: str
+    /// Without `seal`, on loopback.
+    pub token_file: Option<str> = .None
+    pub seal: Option<RelayHostSeal> = .None
     pub camera_helper: Option<str> = .None
     pub cameras: Vec<str> = []
     pub camera_format: Option<freemix.io.CaptureFormat> = .None
@@ -46,11 +65,15 @@ pub struct RelayHostOptions {
     pub windows: Vec<u64> = []
     pub screen_fps: u64 = 30
     pub desktop_sound: bool = false
+    pub pictures: RelayPictures = .Auto
+    pub picture_mbits: u64 = RELAY_PICTURE_MBITS
 }
 
 @derive(Eq)
 pub enum RelayHostCommand {
     Sources { camera_helper: Option<str>, screen_helper: Option<str>, request: bool }
+    /// Prints this machine's code.
+    Code { key_dir: str, fresh: bool }
     Run { options: RelayHostOptions }
 }
 
@@ -123,32 +146,49 @@ priv fn relay_host_numbers(values: Vec<str>, field: str, most: u64) -> Vec<u64> 
     out
 }
 
-/// None: not a relay command, so the ordinary parser takes it.
-pub fn parse_relay_host(args: Vec<str>) -> Option<RelayHostCommand> fails { ArgsError } {
+/// None: not a relay command, so the ordinary parser takes it. With `desktop`
+/// this system shares screens and windows without a helper.
+pub fn parse_relay_host(args: Vec<str>, desktop: bool = false) -> Option<RelayHostCommand> fails { ArgsError } {
     if args.is_empty() { return .None }
     if args[0] == "relay-sources" {
         let raw = relay_host_raw(args, ["--camera-helper", "--screen-helper"], ["--request-permission"])?
         let camera_helper = relay_host_path(raw.one("--camera-helper"), "--camera-helper")?
         let screen_helper = relay_host_path(raw.one("--screen-helper"), "--screen-helper")?
-        if camera_helper.is_none() && screen_helper.is_none() {
+        if camera_helper.is_none() && screen_helper.is_none() && !desktop {
             fail ArgsError.MissingOption { option: "--camera-helper or --screen-helper" }
         }
         return .Some(RelayHostCommand.Sources { camera_helper, screen_helper, request: raw.one("--request-permission").is_some() })
     }
+    if args[0] == "relay-code" {
+        let raw = relay_host_raw(args, ["--key-dir"], ["--new-key"])?
+        let .Some(key_dir) = relay_host_path(raw.one("--key-dir"), "--key-dir")? else {
+            fail ArgsError.MissingOption { option: "--key-dir" }
+        }
+        return .Some(RelayHostCommand.Code { key_dir, fresh: raw.one("--new-key").is_some() })
+    }
     if args[0] != "relay" { return .None }
     let raw = relay_host_raw(args, [
-        "--studio", "--node-id", "--node-name", "--token-file", "--camera-helper", "--camera", "--camera-format",
-        "--microphone", "--screen-helper", "--screen", "--window", "--screen-fps",
+        "--studio", "--studio-code", "--key-dir", "--node-id", "--node-name", "--token-file", "--camera-helper", "--camera", "--camera-format",
+        "--microphone", "--screen-helper", "--screen", "--window", "--screen-fps", "--pictures", "--picture-mbits",
     ], ["--trust-loopback", "--desktop-sound"])?
-    for name in ["--studio", "--trust-loopback", "--node-id", "--token-file"] {
-        if raw.one(name).is_none() { fail ArgsError.MissingOption { option: name.clone() } }
-    }
+    let sealed = raw.one("--studio-code").is_some()
+    let wanted: Vec<str> = if sealed { ["--studio", "--key-dir", "--node-id"] }
+        else { ["--studio", "--trust-loopback", "--node-id", "--token-file"] }
+    for name in wanted { if raw.one(name).is_none() { fail ArgsError.MissingOption { option: name.clone() } } }
+    let other: Vec<str> = if sealed { ["--trust-loopback", "--token-file"] } else { ["--key-dir"] }
+    for name in other { if raw.one(name).is_some() { fail relay_host_bad(name, "use either --studio-code or --trust-loopback") } }
     let studio = parse_broker_endpoint(raw.one("--studio") ?? "", "--studio") catch {
         _ => fail relay_host_bad("--studio", "expected HOST:PORT")
     }
     let address = relay_address(studio)
-    if !(address is .Some(a) && relay_loopback(a)) {
-        fail relay_host_bad("--studio", "only loopback is supported; open a tunnel such as ssh -L and use its near end")
+    if address.is_none() { fail relay_host_bad("--studio", "expected an IP address and port; names are not looked up") }
+    if !sealed && !(address is .Some(a) && relay_loopback(a)) {
+        fail relay_host_bad("--studio", "without --studio-code only loopback is allowed, because nothing would be encrypted")
+    }
+    let seal: Option<RelayHostSeal> = .None
+    if raw.one("--studio-code") is .Some(text) {
+        let .Some(code) = RelayCode.parse(text) else { fail relay_host_bad("--studio-code", "expected the 64 digits from `freemixd relay code`") }
+        seal = .Some(RelayHostSeal { studio: code, key_dir: relay_host_path(raw.one("--key-dir"), "--key-dir")? ?? "" })
     }
     let node_id = raw.one("--node-id") ?? ""
     if !relay_host_id(node_id) { fail relay_host_bad("--node-id", "expected letters, digits, - and _") }
@@ -163,9 +203,21 @@ pub fn parse_relay_host(args: Vec<str>) -> Option<RelayHostCommand> fails { Args
     }
     let fps: u64 = 30
     if raw.one("--screen-fps") is .Some(text) { fps = parse_bounded_u64(text, "--screen-fps", 1, 60)? }
+    let pictures: RelayPictures = match raw.one("--pictures") ?? "auto" {
+        "auto" => .Auto,
+        "raw" => .Raw,
+        "compressed" => .Compressed,
+        _ => fail relay_host_bad("--pictures", "expected auto, raw or compressed"),
+    }
+    let mbits = RELAY_PICTURE_MBITS
+    if raw.one("--picture-mbits") is .Some(text) {
+        if pictures is .Raw { fail relay_host_bad("--picture-mbits", "raw pictures have no bit rate to set") }
+        mbits = parse_bounded_u64(text, "--picture-mbits", 1, RELAY_MAX_PICTURE_MBITS)?
+    }
     let o = RelayHostOptions {
+        pictures, picture_mbits: mbits,
         studio, node_id, node_name, camera_format, screen_fps: fps,
-        token_file: raw.one("--token-file") ?? "",
+        token_file: raw.one("--token-file"), seal,
         camera_helper: relay_host_path(raw.one("--camera-helper"), "--camera-helper")?,
         cameras: raw.all("--camera"), microphone: raw.one("--microphone"),
         screen_helper: relay_host_path(raw.one("--screen-helper"), "--screen-helper")?,
@@ -185,7 +237,8 @@ pub fn parse_relay_host(args: Vec<str>) -> Option<RelayHostCommand> fails { Args
     if o.cameras.len() + shown == 0 { fail ArgsError.MissingOption { option: "--camera, --screen or --window" } }
     if o.cameras.len() + shown > RELAY_HOST_MAX_SOURCES { fail relay_host_bad("sources", "at most 8 sources") }
     if !o.cameras.is_empty() && o.camera_helper.is_none() { fail ArgsError.MissingOption { option: "--camera-helper" } }
-    if shown > 0 && o.screen_helper.is_none() { fail ArgsError.MissingOption { option: "--screen-helper" } }
+    if desktop && o.screen_helper.is_some() { fail relay_host_bad("--screen-helper", "this system needs no helper") }
+    if shown > 0 && o.screen_helper.is_none() && !desktop { fail ArgsError.MissingOption { option: "--screen-helper" } }
     if o.desktop_sound && shown == 0 { fail ArgsError.MissingOption { option: "--screen or --window (for --desktop-sound)" } }
     .Some(RelayHostCommand.Run { options: o })
 }

@@ -6,12 +6,13 @@ namespace freemixd_main
 
 priv const SOCIAL_PAGE: str = "/social"
 priv const SOCIAL_FORM: str = "/social/action"
+priv const SOCIAL_PICTURE: str = "/social/picture"
 priv const SOCIAL_API: str = "/v1/social/desk"
 priv const SOCIAL_API_ACT: str = "/v1/social/action"
 /// The gateway's name for it; see `freemix.gateway`'s session.blood.
 priv const SOCIAL_COOKIE: str = "__Host-freemix-device"
 priv const SOCIAL_MAX_FORM_BYTES: u64 = 4_096
-priv const SOCIAL_CSP: str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+priv const SOCIAL_CSP: str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 
 priv fn social_guard(move res: http.Response) -> http.Response {
     res.with_header("Cache-Control", "private, no-store")
@@ -100,7 +101,7 @@ priv fn social_article(row: SocialRow, buttons: str) -> str {
     if row.in_rotation { notes.push(" · In rotation") }
     if row.hidden { notes.push(" · Hidden") }
     let handle = if row.handle is .Some(h) { " ${social_esc(h)}" } else { "" }
-    "<article><p><strong>${social_esc(row.author)}</strong>${handle} <small>${social_esc(row.platform)} / ${social_esc(row.source)}${notes}</small></p><p>${social_esc(row.body)}</p>${buttons}</article>"
+    "<article><p><strong>${social_esc(row.author)}</strong>${handle} <small>${social_esc(row.platform)} / ${social_esc(row.source)}${notes}</small></p><p>${social_esc(row.body)}</p>${social_pictures_html(row)}${buttons}</article>"
 }
 
 priv fn social_page(view: SocialView, csrf: str, live: bool) -> str {
@@ -172,6 +173,7 @@ priv fn social_web(req: http.Request, path: str, key: Vec<u8>, tls: bool) -> htt
     let token = social_cookie(req)
     let caller: Option<freemix.ingress.CallerContext> = if token.is_empty() { .None } else { freemix.api.TokenAuthenticator.authenticate(token) }
     let .Some(who) = caller else { return social_problem(401, "Pair this device to moderate messages.") }
+    if path == SOCIAL_PICTURE { return social_picture_reply(who, req) }
     let csrf = social_csrf(key, token, req.header("Host") ?? "")
     if posting {
         if !social_same_secret(csrf, freemix.api.form_field(form, "csrf") ?? "") { return social_problem(403, "This page is out of date. Go back and try again.") }
@@ -238,7 +240,7 @@ priv layer SocialRoutes(tls: bool): http.App needs { http.App, SocialDesk, freem
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
-        for path in [SOCIAL_PAGE, SOCIAL_API] { b.add(.Get, path, b.len().to_u32())? }
+        for path in [SOCIAL_PAGE, SOCIAL_API, SOCIAL_PICTURE] { b.add(.Get, path, b.len().to_u32())? }
         for path in [SOCIAL_FORM, SOCIAL_API_ACT] {
             b.add(.Post, path, b.len().to_u32(), http.RoutePolicy { max_body: .Some(SOCIAL_MAX_FORM_BYTES) })?
         }
@@ -247,7 +249,7 @@ priv layer SocialRoutes(tls: bool): http.App needs { http.App, SocialDesk, freem
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.bytes.to_str(req.path()) ?? ""
         if SocialDesk.enabled() {
-            if path == SOCIAL_PAGE || path == SOCIAL_FORM { return social_web(req, path, key, tls) }
+            if path == SOCIAL_PAGE || path == SOCIAL_FORM || path == SOCIAL_PICTURE { return social_web(req, path, key, tls) }
             if path == SOCIAL_API || path == SOCIAL_API_ACT { return social_api(req, path) }
         }
         http.App.handle(mut req)

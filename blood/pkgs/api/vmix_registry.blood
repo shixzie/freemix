@@ -1,0 +1,201 @@
+namespace freemix.api
+
+// The vocabulary of the vMix function table in `vmix_functions.blood`.
+
+@derive(Copy, Eq, Show)
+pub enum VmixCategory {
+    General, Audio, Transition, Output, Title, Input, Overlay, PlayList, Scripting, Replay, Ndi, Omt, Ptz, Preset, DataSources, Browser
+}
+
+/// The three forms that most vMix switches come in.
+@derive(Copy, Eq, Show)
+pub enum VmixWant { On, Off, Toggle }
+
+pub fn VmixWant.after(want: VmixWant, now: bool) -> bool {
+    match want { .On => true, .Off => false, .Toggle => !now }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VmixOverlayAct { Toggle, In, Out, Off, Last }
+
+@derive(Copy, Eq, Show)
+pub enum VmixMark { In, Out, Reset, ResetIn, ResetOut }
+
+@derive(Copy, Eq, Show)
+pub enum VmixPage { Next, Previous, Select }
+
+@derive(Copy, Eq, Show)
+pub enum VmixListAct { Add, Remove, Shuffle, AutoNext(VmixWant), AutoFirst(VmixWant) }
+
+@derive(Copy, Eq, Show)
+pub enum VmixCountdown { Start, Stop, PauseOrResume, Suspend, SetLength, Change, Adjust }
+
+@derive(Copy, Eq, Show)
+pub enum VmixPlace { PanX, PanY, Zoom, X, Y, Width, Height, Rectangle }
+
+@derive(Copy, Eq, Show)
+pub enum VmixTint { Master, Red, Green, Blue }
+
+@derive(Copy, Eq, Show)
+pub enum VmixGrade { Lift(VmixTint), Gamma(VmixTint), Gain(VmixTint), Saturation }
+
+@derive(Copy, Eq, Show)
+pub enum VmixListRun { Start, Stop, Next, Previous }
+
+@derive(Copy, Eq, Show)
+pub enum VmixScriptAct { Start, Stop, StopAll }
+
+@derive(Copy, Eq, Show)
+pub enum VmixBrowserAct { Navigate, Reload, Back, Forward }
+
+/// Decks count from 1. None is the first deck.
+@derive(Copy, Eq, Show)
+pub enum VmixReplay {
+    MarkIn, MarkOut, CaptureLast, Play, Pause, PlayPause, PlayEvent, PlayLast, Speed, Step, DeleteLast, NameLast
+    Live(VmixWant)
+    Camera(Option<u8>, u8)
+}
+
+/// What a mapped function does. Bus 0 is Master, 1 to 7 are A to G.
+@derive(Copy, Eq, Show)
+pub enum VmixOp {
+    Cut, Fade, CutDirect, ActiveInput, QuickPlay, PreviewInput, FadeToBlack
+    Named(freemix.protocol.AutoTransitionKind)
+    TransitionButton(u8)
+    TransitionEffect(u8)
+    TransitionDuration(u8)
+    Stinger(u8)
+    PreviewStep(bool)
+    Overlay(u8, VmixOverlayAct)
+    OverlayAllOff
+    Play, Pause, PlayPause, Restart, Position, Rate
+    Loop(VmixWant)
+    Mark(VmixMark)
+    Page(VmixPage)
+    List(VmixListAct)
+    PlayList(VmixListRun)
+    InputAudio(VmixWant)
+    InputAudioAuto(VmixWant)
+    InputBus(VmixWant)
+    Solo(VmixWant)
+    SoloAllOff, Volume, Balance
+    /// None takes the bus from Value.
+    BusAudio(Option<u8>, VmixWant)
+    BusVolume(u8)
+    SendVolume(Option<u8>)
+    Record(VmixWant)
+    Stream(VmixWant)
+    MultiCorder(VmixWant)
+    OutputSource(u8)
+    TitleText, TitleColor, TitleImage
+    Countdown(VmixCountdown)
+    AddInput, RemoveInput, MoveInput, RenameInput
+    LayerSource, LayerMove
+    LayerShow(VmixWant)
+    LayerPlace(u8, VmixPlace)
+    Grade(VmixGrade)
+    GradeReset
+    Script(VmixScriptAct)
+    DataRow(VmixPage)
+    Browser(VmixBrowserAct)
+    /// Pan, tilt, zoom and focus, each -1, 0 or 1.
+    PtzDrive(i32, i32, i32, i32)
+    PtzFocus(bool)
+    PtzRecall, PtzStop
+    Replay(VmixReplay)
+    KeyPress, Undo
+    DynamicInput(u8)
+    DynamicValue(u8)
+}
+
+/// Why FreeMix has nothing that the function could act on.
+@derive(Copy, Eq, Show)
+pub enum VmixAbsence { Window, Product, Unsafe, Preset, Secret, External, Deck, Bus, Refresh, PreviewOverlay, Setting }
+
+pub fn VmixAbsence.reason(why: VmixAbsence) -> str {
+    match why {
+        .Window => "FreeMix has no such window to show or hide",
+        .Product => "this belongs to a product or service that FreeMix does not contain",
+        .Unsafe => "FreeMix does not run code or keystrokes sent over this API",
+        .Preset => "projects are not opened or saved over this API",
+        .Secret => "stream destinations and their secrets are not set over this API",
+        .External => "FreeMix has no external renderer output",
+        .Deck => "FreeMix has two replay decks",
+        .Bus => "FreeMix buses have no such switch",
+        .Refresh => "FreeMix has no controller lights of its own to refresh",
+        .PreviewOverlay => "FreeMix does not preview an overlay channel",
+        .Setting => "FreeMix has no such setting",
+    }
+}
+
+/// FreeMix has something close, which this adapter does not reach yet.
+@derive(Copy, Eq, Show)
+pub enum VmixGap {
+    VolumeFade, Fader, Plugin, Crop, DynamicLayer, Fullscreen, DataPlay, Replay, PtzVirtual, Channel, General
+}
+
+pub fn VmixGap.reason(gap: VmixGap) -> str {
+    match gap {
+        .VolumeFade => "timed volume fades are not mapped",
+        .Fader => "the main T-bar has no control command",
+        .Plugin => "audio plugin switches are not mapped",
+        .Crop => "layer crops are not mapped",
+        .DynamicLayer => "animated and dynamic layers are not mapped",
+        .Fullscreen => "display outputs are not mapped",
+        .DataPlay => "data source playback is not mapped",
+        .Replay => "this replay function is not mapped",
+        .PtzVirtual => "PTZ virtual inputs are not mapped",
+        .Channel => "this channel or gain control is not mapped",
+        .General => "this function is not mapped",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VmixSupport {
+    Mapped(VmixOp)
+    NotMapped(VmixGap)
+    NoEquivalent(VmixAbsence)
+}
+
+@derive(Eq, Show)
+pub struct VmixFunction {
+    pub name: str
+    pub category: VmixCategory
+    /// Comma separated, as the reference lists them. Empty for none.
+    pub parameters: str
+    pub support: VmixSupport
+    /// False for the few that vMix has but its reference does not list.
+    pub listed: bool = true
+}
+
+/// Names are case sensitive, as in vMix.
+pub fn vmix_function(name: str) -> Option<VmixFunction> {
+    for row in VMIX_FUNCTIONS { if row.name == name { return .Some(row.clone()) } }
+    .None
+}
+
+/// Mapped, not mapped and without an equivalent, of the documented names.
+pub fn vmix_function_counts() -> (u64, u64, u64) {
+    let mapped: u64 = 0
+    let missing: u64 = 0
+    let absent: u64 = 0
+    for row in VMIX_FUNCTIONS {
+        if !row.listed { continue }
+        match row.support { .Mapped(_) => mapped += 1, .NotMapped(_) => missing += 1, .NoEquivalent(_) => absent += 1 }
+    }
+    (mapped, missing, absent)
+}
+
+/// One line per function: name, category, parameters and what became of it.
+pub fn vmix_function_listing() -> str {
+    let out = std.text.Builder.new()
+    for row in VMIX_FUNCTIONS {
+        let state = match row.support {
+            .Mapped(_) => "implemented",
+            .NotMapped(gap) => "not supported: ${gap.reason()}",
+            .NoEquivalent(why) => "no equivalent: ${why.reason()}",
+        }
+        out.push_str("${row.name} | ${row.category} | ${row.parameters} | ${state}\n")
+    }
+    out.to_str()
+}

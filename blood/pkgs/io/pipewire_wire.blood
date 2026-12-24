@@ -1,0 +1,274 @@
+namespace freemix.io
+
+// PipeWire's native protocol as bytes: message framing with descriptors, and
+// the POD values that messages are made of. No I/O and no library. A peer's
+// sizes, counts and nesting are checked before anything is stored for them.
+
+pub const PIPEWIRE_HEADER: u64 = 16
+/// The largest message accepted. The biggest real ones are registry entries of some KiB.
+pub const PIPEWIRE_MAX_MESSAGE: u64 = 1_048_576
+/// Bytes and descriptors that may wait for a message to become complete.
+pub const PIPEWIRE_MAX_WAITING_FDS: u64 = 64
+pub const PIPEWIRE_MAX_FDS: u64 = 28
+pub const PIPEWIRE_MAX_DEPTH: u64 = 16
+pub const PIPEWIRE_MAX_TEXT: u64 = 65_536
+pub const PIPEWIRE_MAX_ITEMS: u64 = 512
+/// `SPA_ID_INVALID`: "none" in every id field.
+pub const PIPEWIRE_NONE: u64 = 0xffff_ffff
+
+@derive(Copy, Eq, Show)
+pub enum PipewireFault {
+    /// A value ends after the bytes that carry it.
+    Truncated
+    /// A value of another kind than this place has.
+    Unexpected { kind: u64 }
+    TooDeep
+    MessageSize { bytes: u64 }
+    /// More of something than a real server ever sends.
+    TooMany { count: u64 }
+    /// A descriptor that a message names did not come with it.
+    Descriptors
+    Text
+}
+
+/// One message as it came. Whoever takes it owns its descriptors.
+@derive(Eq, Show)
+pub struct PipewireMessage {
+    pub id: u64
+    pub opcode: u64
+    pub sequence: u64
+    pub body: Vec<u8>
+    pub fds: Vec<i32>
+}
+
+/// Bytes of one connection until they are messages.
+pub struct PipewireInbox {
+    pub bytes: Vec<u8> = []
+    pub fds: Vec<i32> = []
+    start: u64 = 0
+}
+
+/// The next complete message. After a fault the stream has no known place any more: close it,
+/// and close what is left in `fds`.
+pub fn PipewireInbox.next(mut b: PipewireInbox) -> Option<PipewireMessage> fails { PipewireFault } {
+    if b.fds.len() > PIPEWIRE_MAX_WAITING_FDS { fail PipewireFault.Descriptors }
+    let have = b.bytes.len() - b.start
+    let whole = PIPEWIRE_HEADER
+    if have >= PIPEWIRE_HEADER {
+        let word = std.bytes.load_u32_le(b.bytes, b.start + 4).to_u64()
+        let size = word & 0xff_ffff
+        if size > PIPEWIRE_MAX_MESSAGE { fail PipewireFault.MessageSize { bytes: size } }
+        whole += size
+        if have >= whole {
+            let count = std.bytes.load_u32_le(b.bytes, b.start + 12).to_u64()
+            // A descriptor arrives no later than the last byte of its message.
+            if count > PIPEWIRE_MAX_FDS || count > b.fds.len() { fail PipewireFault.Descriptors }
+            let message = PipewireMessage {
+                id: std.bytes.load_u32_le(b.bytes, b.start).to_u64(), opcode: word >> 24,
+                sequence: std.bytes.load_u32_le(b.bytes, b.start + 8).to_u64(),
+                body: b.bytes[b.start + PIPEWIRE_HEADER..b.start + whole].to_vec(), fds: b.fds[0..count].to_vec(),
+            }
+            b.fds = b.fds[count..].to_vec()
+            b.start += whole
+            return .Some(move message)
+        }
+    }
+    b.bytes.consume(b.start)
+    b.start = 0
+    .None
+}
+
+pub fn pipewire_frame(id: u64, opcode: u64, sequence: u64, body: [u8], fds: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(id.to_u32())
+    out.push_u32_le((opcode << 24 | body.len()).to_u32())
+    out.push_u32_le(sequence.to_u32())
+    out.push_u32_le(fds.to_u32())
+    out.push_bytes(body)
+    out
+}
+
+// ---- Writing ----
+
+/// Builds PODs. Every value is padded to eight bytes; `end` fills in the size of what it closes.
+pub struct PipewireWriter {
+    pub bytes: Vec<u8> = []
+    open: Vec<u64> = []
+}
+
+priv fn PipewireWriter.head(mut w: PipewireWriter, size: u64, kind: u32) {
+    w.bytes.push_u32_le(size.to_u32())
+    w.bytes.push_u32_le(kind)
+}
+
+priv fn PipewireWriter.pad(mut w: PipewireWriter) { while w.bytes.len() % 8 != 0 { w.bytes.push(0) } }
+
+priv fn PipewireWriter.word(mut w: PipewireWriter, kind: u32, value: u32) {
+    w.head(4, kind)
+    w.bytes.push_u32_le(value)
+    w.bytes.push_u32_le(0)
+}
+
+pub fn PipewireWriter.none(mut w: PipewireWriter) { w.head(0, 1) }
+pub fn PipewireWriter.flag(mut w: PipewireWriter, on: bool) { w.word(2, if on { 1 } else { 0 }) }
+pub fn PipewireWriter.id(mut w: PipewireWriter, value: u64) { w.word(3, value.to_u32()) }
+/// `value` is the 32-bit pattern, so ids and `PIPEWIRE_NONE` fit as well.
+pub fn PipewireWriter.int(mut w: PipewireWriter, value: u64) { w.word(4, value.to_u32()) }
+
+pub fn PipewireWriter.long(mut w: PipewireWriter, value: u64) {
+    w.head(8, 5)
+    w.bytes.push_u64_le(value)
+}
+
+/// The place of a descriptor among those of its message.
+pub fn PipewireWriter.fd(mut w: PipewireWriter, index: u64) {
+    w.head(8, 18)
+    w.bytes.push_u64_le(index)
+}
+
+pub fn PipewireWriter.text(mut w: PipewireWriter, value: str) {
+    w.head(value.len() + 1, 8)
+    w.bytes.push_bytes(std.bytes.of_str(value))
+    w.bytes.push(0)
+    w.pad()
+}
+
+/// A finished POD.
+pub fn PipewireWriter.pod(mut w: PipewireWriter, pod: [u8]) {
+    w.bytes.push_bytes(pod)
+    w.pad()
+}
+
+pub fn PipewireWriter.begin(mut w: PipewireWriter) {
+    w.open.push(w.bytes.len())
+    w.head(0, 14)
+}
+
+pub fn PipewireWriter.end(mut w: PipewireWriter) {
+    let .Ok(at) = (try w.open.pop()) else { return }
+    w.bytes.put_u32_le(at, (w.bytes.len() - at - 8).to_u32())
+}
+
+/// A dictionary: its length, then each key and value.
+pub fn PipewireWriter.pairs(mut w: PipewireWriter, rows: [(str, str)]) {
+    w.begin()
+    w.pairs_flat(rows)
+    w.end()
+}
+
+pub fn PipewireWriter.pairs_flat(mut w: PipewireWriter, rows: [(str, str)]) {
+    w.int(rows.len())
+    for i in 0..rows.len() {
+        w.text(rows[i].0)
+        w.text(rows[i].1)
+    }
+}
+
+// ---- Reading ----
+
+/// Walks one message body. Every step is checked against the end of the struct it is in.
+pub struct PipewireReader {
+    body: Vec<u8>
+    at: u64 = 0
+    end: u64
+    outer: Vec<u64> = []
+}
+
+pub fn pipewire_reader(move body: Vec<u8>) -> PipewireReader {
+    let end = body.len()
+    PipewireReader { body: move body, end }
+}
+
+// The body of the next value: where it starts and its size. Moves past it.
+priv fn PipewireReader.take(mut r: PipewireReader, kind: u64) -> (u64, u64) fails { PipewireFault } {
+    if r.end - r.at < 8 { fail PipewireFault.Truncated }
+    let size = std.bytes.load_u32_le(r.body, r.at).to_u64()
+    let found = std.bytes.load_u32_le(r.body, r.at + 4).to_u64()
+    if kind != 0 && found != kind { fail PipewireFault.Unexpected { kind: found } }
+    if size > r.end - r.at - 8 { fail PipewireFault.Truncated }
+    let start = r.at + 8
+    // The last value of a struct may come without its padding.
+    r.at = std.num.min<u64>(start + (size + 7) / 8 * 8, r.end)
+    (start, size)
+}
+
+priv fn PipewireReader.small(mut r: PipewireReader, kind: u64) -> u64 fails { PipewireFault } {
+    let (at, size) = r.take(kind)?
+    if size < 4 { fail PipewireFault.Truncated }
+    std.bytes.load_u32_le(r.body, at).to_u64()
+}
+
+pub fn PipewireReader.more(r: PipewireReader) -> bool { r.at < r.end }
+pub fn PipewireReader.id(mut r: PipewireReader) -> u64 fails { PipewireFault } { r.small(3)? }
+/// The 32-bit pattern; see `pipewire_signed`.
+pub fn PipewireReader.int(mut r: PipewireReader) -> u64 fails { PipewireFault } { r.small(4)? }
+pub fn PipewireReader.flag(mut r: PipewireReader) -> bool fails { PipewireFault } { r.small(2)? != 0 }
+
+pub fn PipewireReader.long(mut r: PipewireReader) -> u64 fails { PipewireFault } {
+    let (at, size) = r.take(5)?
+    if size < 8 { fail PipewireFault.Truncated }
+    std.bytes.load_u64_le(r.body, at)
+}
+
+/// The descriptor itself, from those of the message. -1 when the sender had none.
+pub fn PipewireReader.fd(mut r: PipewireReader, fds: [i32]) -> i32 fails { PipewireFault } {
+    let (at, size) = r.take(18)?
+    if size < 8 { fail PipewireFault.Truncated }
+    let index = std.bytes.load_u64_le(r.body, at)
+    if index == 0xffff_ffff_ffff_ffff { return -1 }
+    if index >= fds.len() { fail PipewireFault.Descriptors }
+    fds[index]
+}
+
+/// Empty for a null string.
+pub fn PipewireReader.text(mut r: PipewireReader) -> str fails { PipewireFault } {
+    if r.end - r.at >= 8 && std.bytes.load_u32_le(r.body, r.at + 4) == 1 {
+        let _ = r.take(1)?
+        return ""
+    }
+    let (at, size) = r.take(8)?
+    if size == 0 || size > PIPEWIRE_MAX_TEXT || r.body[at + size - 1] != 0 { fail PipewireFault.Text }
+    std.text.from_utf8_lossy(r.body[at..at + size - 1])
+}
+
+/// The next value as it is, header included. None for a null one.
+pub fn PipewireReader.pod(mut r: PipewireReader) -> Option<Vec<u8>> fails { PipewireFault } {
+    let kind = if r.end - r.at >= 8 { std.bytes.load_u32_le(r.body, r.at + 4) } else { 0u32 }
+    let (at, size) = r.take(0)?
+    if kind == 1 { return .None }
+    .Some(r.body[at - 8..at + size].to_vec())
+}
+
+pub fn PipewireReader.enter(mut r: PipewireReader) fails { PipewireFault } {
+    if r.outer.len() >= PIPEWIRE_MAX_DEPTH { fail PipewireFault.TooDeep }
+    let (at, size) = r.take(14)?
+    r.outer.push(r.at)
+    r.outer.push(r.end)
+    r.at = at
+    r.end = at + size
+}
+
+/// Skips what is left of the struct: newer servers add fields at its end.
+pub fn PipewireReader.leave(mut r: PipewireReader) {
+    let n = r.outer.len()
+    if n < 2 { return }
+    r.at = r.outer[n - 2]
+    r.end = r.outer[n - 1]
+    r.outer.truncate(n - 2)
+}
+
+pub fn PipewireReader.pairs(mut r: PipewireReader) -> Vec<(str, str)> fails { PipewireFault } {
+    r.enter()?
+    let count = r.int()?
+    if count > PIPEWIRE_MAX_ITEMS { fail PipewireFault.TooMany { count } }
+    let rows: Vec<(str, str)> = []
+    for _ in 0..count {
+        let key = r.text()?
+        let value = r.text()?
+        rows.push((key, value))
+    }
+    r.leave()
+    rows
+}
+
+pub fn pipewire_signed(word: u64) -> i64 { if word < 0x8000_0000 { word.to_i64() } else { word.to_i64() - 0x1_0000_0000 } }

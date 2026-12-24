@@ -9,6 +9,10 @@ namespace freemix.live_video
 // angle in millidegrees. `scale` has no static field: it is a factor in
 // basis points about the layer's anchor. Values between keys are linear and
 // hold before the first key and after the last.
+//
+// `key_color` is what the layer's chroma key removes. Its keys carry colors
+// and curves; between them the color is mixed as light. Without a chroma key
+// on the layer it does nothing.
 
 priv fn timeline_position(c: Canvas) -> freemix.animation.ClipPosition {
     freemix.animation.Timebase.new(freemix.types.FPS_30).position_at(c.frame, c.rate)
@@ -32,6 +36,30 @@ priv fn track_value(
             keys.push(freemix.animation.Keyframe.new<i64>(k.frame.to_u32(), k.value.to_i64(), .Linear))
         }
         found = freemix.animation.sample<i64>(keys, at)
+    }
+    found
+}
+
+priv fn track_color(
+    scene: freemix.model.Scene, layer: freemix.types.LayerId, at: freemix.animation.ClipPosition,
+) -> Option<freemix.animation.Rgba> fails { VideoError } {
+    let found: Option<freemix.animation.Rgba> = .None
+    for track in scene.animation.tracks {
+        if track.layer != layer || track.property != "key_color" || track.keyframes.is_empty() { continue }
+        if found is .Some(_) { fail VideoError.InvalidLayer(layer.value) }
+        let keys: Vec<freemix.animation.ColorKey> = Vec.with_capacity(track.keyframes.len())
+        for k in track.keyframes {
+            if k.frame > 4_294_967_295 { fail VideoError.InvalidLayer(layer.value) }
+            if keys.len() > 0 && keys[keys.len() - 1].frame.to_u64() >= k.frame { fail VideoError.InvalidLayer(layer.value) }
+            let .Some(color) = k.color else { fail VideoError.InvalidLayer(layer.value) }
+            let curve: freemix.animation.KeyCurve = match k.easing {
+                .None => .Linear,
+                .Some(.Hold) => .Hold,
+                .Some(easing) => freemix.animation.key_curve_saved("${easing}") ?? .Linear,
+            }
+            keys.push(freemix.animation.ColorKey { frame: k.frame.to_u32(), color: freemix.animation.rgba_of(color.rgba), curve })
+        }
+        found = freemix.animation.sample_colors(keys, at)
     }
     found
 }
@@ -85,6 +113,9 @@ priv fn posed_layer(
         let tilt = track_value(scene, id, "tilt", now)? ?? turn
         turn = (track_value(scene, id, "rotation", now)? ?? static_quarter) - static_quarter + tilt
         layer.opacity = clamped(track_value(scene, id, "opacity", now)? ?? layer.opacity.to_i64(), 0, 255).to_u8()
+        if layer.key is .Some(.Chroma(chroma)) && track_color(scene, id, now)? is .Some(color) {
+            layer.key = .Some(.Chroma(freemix.model.ChromaLayerKey { red: color.r, green: color.g, blue: color.b, ..chroma }))
+        }
         let cx = track_value(scene, id, "crop_x", now)?
         let cy = track_value(scene, id, "crop_y", now)?
         let cw = track_value(scene, id, "crop_width", now)?

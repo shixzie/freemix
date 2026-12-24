@@ -37,12 +37,15 @@ test "args: a Studio window opens only for an authenticated interactive connecti
         return
     }
     assert options.window && options.token == .Some("live")
-    assert t_parse_fails(["--window"].to_vec())
+    // The token may still come from the environment, so its absence is found later.
+    let .Run(bare) = parse_args(["--window"].to_vec())? else { return assert false }
+    assert (try with_session_token(bare, .None, .Some(" "))).is_err()
     let shot = parse_args(["--window-snapshot", "a.png", "--token", "live", "--window-size", "900x600"].to_vec())?
     assert shot is .Run(_)
     let picture = match shot { .Run(o) => o, _ => StudioCliOptions.default() }
     assert picture.snapshot == .Some("a.png") && picture.width == 900 && picture.height == 600 && !picture.window
-    assert t_parse_fails(["--window-snapshot", "a.png"].to_vec())
+    let .Run(unsigned) = parse_args(["--window-snapshot", "a.png"].to_vec())? else { return assert false }
+    assert (try with_session_token(unsigned, .None, .None)).is_err()
     assert t_parse_fails(["--window-snapshot", "a.png", "--window", "--token", "live"].to_vec())
     assert t_parse_fails(["--window", "--token", "live", "--window-size", "90x60"].to_vec())
     assert t_parse_fails(["--window-size", "900x600"].to_vec())

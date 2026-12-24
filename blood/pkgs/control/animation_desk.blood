@@ -21,6 +21,11 @@ priv const ANIMATION_EASINGS: [freemix.titles.Easing; 20] = [
     freemix.titles.Easing.ElasticIn, freemix.titles.Easing.ElasticOut, freemix.titles.Easing.ElasticInOut,
 ]
 
+priv fn curve_easing(curve: u32) -> freemix.titles.Easing {
+    if curve == freemix.protocol.ANIMATION_HOLD_CURVE { return .Hold }
+    ANIMATION_EASINGS[curve.to_u64()]
+}
+
 /// A checked save, whole. Commit it as one undoable edit.
 @derive(Eq, Show)
 pub enum AnimationPlan {
@@ -106,6 +111,7 @@ priv fn animation_element_kind(kind: freemix.titles.ElementKind) -> str {
         .Clock { .. } => "Clock",
         .ProductionClock { .. } => "Clock",
         .Ticker { .. } => "Ticker",
+        .Drawing { .. } => "Drawing",
     }
 }
 
@@ -153,7 +159,7 @@ priv fn scene_animation_sheet(show: freemix.engine.ShowState, scene: freemix.mod
             id: layer.id.value, name: animation_label(layer.name, "Layer ${layer.id.value}", []),
             x: g.translation_x, y: g.translation_y, width: g.width, height: g.height,
             rotation: g.rotation.quarter_turns().to_i32() * 90_000, tilt: g.tilt_millidegrees,
-            opacity: layer.opacity, crop,
+            opacity: layer.opacity, crop, colors: layer_colors(layer),
         })
     }
     let tracks: Vec<freemix.protocol.AnimationTrack> = []
@@ -163,7 +169,8 @@ priv fn scene_animation_sheet(show: freemix.engine.ShowState, scene: freemix.mod
         let keys: Vec<freemix.protocol.AnimationKey> = []
         for k in track.keyframes {
             if k.frame > freemix.protocol.MAX_ANIMATION_FRAME.to_u64() { return .None }
-            keys.push(freemix.protocol.AnimationKey { time: k.frame.to_u32(), value: k.value, curve: 0 })
+            keys.push(freemix.protocol.AnimationKey { time: k.frame.to_u32(), value: k.value, curve: scene_curve(k.easing),
+                color: if k.color is .Some(c) { Option.Some(c.rgba) } else { Option.None } })
         }
         tracks.push(freemix.protocol.AnimationTrack { target: track.layer.value, property: track.property.clone(),
             keys: freemix.protocol.pack_animation_keys(keys) })
@@ -181,6 +188,10 @@ priv fn title_property_name(property: freemix.titles.AnimationProperty) -> str {
         .OffsetY => "OffsetY",
         .Scale => "Scale",
         .Rotation => "Rotation",
+        .FillColor => "FillColor",
+        .StrokeColor => "StrokeColor",
+        .ShadowColor => "ShadowColor",
+        .BackgroundColor => "BackgroundColor",
     }
 }
 
@@ -191,14 +202,18 @@ priv fn title_property(name: str) -> Option<freemix.titles.AnimationProperty> {
         "OffsetY" => .Some(.OffsetY),
         "Scale" => .Some(.Scale),
         "Rotation" => .Some(.Rotation),
+        "FillColor" => .Some(.FillColor),
+        "StrokeColor" => .Some(.StrokeColor),
+        "ShadowColor" => .Some(.ShadowColor),
+        "BackgroundColor" => .Some(.BackgroundColor),
         _ => .None,
     }
 }
 
 priv fn title_curve(easing: freemix.titles.Easing) -> u32 {
     for i in 0..20u64 { if ANIMATION_EASINGS[i] == easing { return i.to_u32() } }
-    // Past the last number, so the sheet is refused.
-    freemix.protocol.MAX_ANIMATION_CURVES
+    // Only `Hold` is left. On a track of numbers it refuses the sheet.
+    freemix.protocol.ANIMATION_HOLD_CURVE
 }
 
 priv fn title_animation_sheet(input: freemix.types.InputId, scene: freemix.titles.TitleScene) -> Option<AnimationSheet> {
@@ -213,6 +228,7 @@ priv fn title_animation_sheet(input: freemix.types.InputId, scene: freemix.title
             id: element.id.value,
             name: animation_label(element.name, "${animation_element_kind(element.kind)} ${element.id.value}", private),
             x: b.x, y: b.y, width: b.width, height: b.height, rotation: 0, tilt: 0, opacity: element.opacity, crop: .None,
+            colors: element_colors(scene, element),
         })
     }
     let tracks: Vec<freemix.protocol.AnimationTrack> = []
@@ -222,7 +238,8 @@ priv fn title_animation_sheet(input: freemix.types.InputId, scene: freemix.title
         let keys: Vec<freemix.protocol.AnimationKey> = []
         for k in track.keyframes {
             if k.time_ms > last || k.value > 2_147_483_647 || k.value < -2_147_483_648 { return .None }
-            keys.push(freemix.protocol.AnimationKey { time: k.time_ms.to_u32(), value: k.value.to_i32(), curve: title_curve(k.easing) })
+            keys.push(freemix.protocol.AnimationKey { time: k.time_ms.to_u32(), value: k.value.to_i32(), curve: title_curve(k.easing),
+                color: if k.color is .Some(c) { Option.Some(packed_color(c)) } else { Option.None } })
         }
         tracks.push(freemix.protocol.AnimationTrack { target: track.element.value, property: title_property_name(track.property),
             keys: freemix.protocol.pack_animation_keys(keys) })
@@ -354,6 +371,19 @@ priv fn bad_animation_change(field: str) -> ControlRefusal {
     ControlRefusal.invalid(field, "invalid_animation_change", "the animation change has an invalid ${field}")
 }
 
+/// Whether the target has the color that `property` animates. A track on
+/// anything else would be saved and never seen.
+priv fn target_has_color(target: freemix.protocol.AnimationTarget, property: str) -> bool {
+    let .Some(own) = target.colors else { return false }
+    match property {
+        "key_color" => own.key.is_some(),
+        "FillColor" => own.fill.is_some(),
+        "StrokeColor" => own.stroke.is_some(),
+        "ShadowColor" => own.shadow.is_some(),
+        _ => own.background.is_some(),
+    }
+}
+
 /// The tracks after the change. Values past the limits are taken only where
 /// the replaced track already had them, so retiming an old file still works.
 priv fn merged_animation(sheet: AnimationSheet, change: freemix.protocol.AnimationChange)
@@ -375,6 +405,16 @@ priv fn merged_animation(sheet: AnimationSheet, change: freemix.protocol.Animati
             continue
         }
         let .Ok(points) = (try track.points(change.owner)) else { return .Err(bad_animation_change("keys")) }
+        if freemix.protocol.animation_property_is_color(track.property) {
+            let fits = sheet.targets.any { t => t.id == track.target && target_has_color(t, track.property) }
+            if at.is_none() && !fits {
+                return .Err(ControlRefusal.invalid("tracks", "no_such_color", "${track.target} has no ${track.property} to animate"))
+            }
+            // A chroma key has no alpha.
+            if track.property == "key_color" && (points.any { k => (k.color ?? 0) % 256 != 255 }) {
+                return .Err(ControlRefusal.invalid("keys", "out_of_range", "a key is outside what ${track.property} allows"))
+            }
+        }
         let (low, high) = animation_limits(track.property)
         let known: Option<Vec<freemix.protocol.AnimationKey>> = .None
         for k in points {
@@ -409,7 +449,9 @@ priv fn planned_scene(scene: freemix.model.Scene, owner: freemix.protocol.Animat
         let .Ok(points) = (try track.points(owner)) else { return .Err(bad_animation_change("keys")) }
         made.push(freemix.model.LayerAnimationTrack {
             layer: freemix.types.LayerId { value: track.target }, property: track.property.clone(),
-            keyframes: points.map { k => freemix.model.AnimationKeyframe { frame: k.time.to_u64(), value: k.value } },
+            keyframes: points.map { k => freemix.model.AnimationKeyframe { frame: k.time.to_u64(), value: k.value,
+                color: if k.color is .Some(c) { Option.Some(freemix.model.AnimationColor { rgba: c }) } else { Option.None },
+                easing: scene_easing(k.curve) } },
         })
     }
     let next = scene.clone()
@@ -427,7 +469,8 @@ priv fn planned_title(input: freemix.types.InputId, scene: freemix.titles.TitleS
         made.push(freemix.titles.AnimationTrack {
             element: freemix.titles.ElementId.new(track.target), property,
             keyframes: points.map { k => freemix.titles.Keyframe {
-                time_ms: k.time.to_u64(), value: k.value.to_i64(), easing: ANIMATION_EASINGS[k.curve.to_u64()] } },
+                time_ms: k.time.to_u64(), value: k.value.to_i64(), easing: curve_easing(k.curve),
+                color: if k.color is .Some(c) { Option.Some(unpacked_color(c)) } else { Option.None } } },
         })
     }
     let animation = freemix.titles.TitleAnimation {

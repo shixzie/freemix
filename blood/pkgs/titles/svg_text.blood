@@ -1,0 +1,452 @@
+namespace freemix.titles
+
+// Text in a drawing. It is shaped by the title's own text engine with the
+// title's own fonts and becomes outlines, so it can be filled, stroked,
+// clipped and turned like any other shape. An import turns plain text into a
+// text element instead, which stays editable.
+//
+// Fonts: of the names in `font-family` the first one the title has is used, by
+// family or as a PostScript name such as `Inter-Bold`. If it has none of them,
+// its first font by weight draws the text and a warning names the font.
+// Letters a font lacks come from the others, as in any title.
+
+/// Characters in one `text` element.
+const MAX_SVG_TEXT: u64 = 4_096
+/// Glyphs are flattened as if a line were this many pixels high.
+const SVG_GLYPH_EM: f64 = 256.0
+
+struct SvgFont {
+    family: str
+    size: f64
+    weight: FontWeight
+    spacing: f64
+    /// 0 starts at the position, 0.5 is centred on it and 1 ends there.
+    anchor: f64
+    preserve: bool
+}
+
+fn SvgFont.start() -> SvgFont { SvgFont { family: "", size: 16.0, weight: .Regular, spacing: 0.0, anchor: 0.0, preserve: false } }
+
+/// A length that may count in the font's own size.
+fn SvgFont.length(f: SvgFont, text: str, whole: f64) -> Option<f64> {
+    if text.ends_with("em") && !text.ends_with("rem") {
+        let share = svg_length(text[0..text.len() - 2], 0.0) catch { _ => return .None }
+        return .Some(share * f.size)
+    }
+    let length = svg_length(text, whole) catch { _ => return .None }
+    .Some(length)
+}
+
+/// Sets one property; false if it asks for something that is left out.
+fn SvgFont.property(mut f: SvgFont, name: str, text: str) -> bool {
+    match name {
+        "font-family" => f.family = text.clone()
+        "font-size" => {
+            let .Some(size) = f.length(text, f.size) else { return false }
+            if !(size >= 0.0) || size > 100_000.0 { return false }
+            f.size = size
+        }
+        "font-weight" => match text {
+            "normal" => f.weight = .Regular
+            "bold" | "bolder" => f.weight = .Bold
+            "lighter" => f.weight = .Light
+            _ => {
+                let n = svg_length(text, 0.0) catch { _ => return false }
+                f.weight = if n < 350.0 { .Light } else if n < 450.0 { .Regular } else if n < 600.0 { .Medium } else if n < 800.0 { .Bold } else { .Black }
+            }
+        }
+        "letter-spacing" => {
+            if text == "normal" { f.spacing = 0.0 } else {
+                let .Some(by) = f.length(text, 0.0) else { return false }
+                f.spacing = by
+            }
+        }
+        "text-anchor" => match text { "start" => f.anchor = 0.0, "middle" => f.anchor = 0.5, "end" => f.anchor = 1.0, _ => return false }
+        "white-space" => f.preserve = text is "pre" | "pre-wrap" | "break-spaces"
+        "font" | "textLength" | "rotate" => return false
+        "font-style" | "font-variant" | "font-stretch" | "word-spacing" | "baseline-shift" | "dominant-baseline" | "alignment-baseline" | "text-transform"
+            => return text is "normal" | "none" | "baseline" | "auto" | "alphabetic" | "0" | "0px" | "100%"
+        "text-decoration" | "text-decoration-line" => return text.starts_with("none")
+        "writing-mode" => return text is "lr" | "lr-tb" | "horizontal-tb"
+        "direction" => return text == "ltr"
+        _ => {}
+    }
+    true
+}
+
+fn svg_lower(text: str) -> str {
+    let out: str = std.text.ascii_lower_str(text).clone()
+    out
+}
+
+/// The names in a `font-family` list.
+fn font_names(family: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in family.split(",") {
+        let name = psd_clean_name(part.replace("\"", " ").replace("'", " "))
+        if !name.is_empty() { out.push(name) }
+    }
+    out
+}
+
+fn font_generic(name: str) -> bool {
+    svg_lower(name) is "sans-serif" | "serif" | "monospace" | "cursive" | "fantasy" | "system-ui" | "ui-sans-serif" | "sans" | "math"
+}
+
+/// The style a title would use for this font and, unless the title has none
+/// of the fonts, whether it is one the drawing asks for.
+fn SvgFont.choose(f: SvgFont, fonts: TitleAssets) -> (str, FontWeight, bool) {
+    let names = font_names(f.family)
+    for name in names {
+        for slot in fonts.fonts { if svg_lower(slot.family) == svg_lower(name) { return (slot.family.clone(), f.weight, true) } }
+        // `MyriadPro-Bold` is the family Myriad Pro.
+        let dash = std.text.find(name, "-") catch { _ => name.len() }
+        let front: str = name[0..dash].clone()
+        let bare = svg_lower(front).replace(" ", "")
+        for slot in fonts.fonts {
+            if svg_lower(slot.family).replace(" ", "") != bare { continue }
+            let own = psd_font_weight(name[dash..name.len()], false)
+            return (slot.family.clone(), if own == .Regular { f.weight } else { own }, true)
+        }
+    }
+    let first: Option<str> = .None
+    for name in names { if first.is_none() && !font_generic(name) { first = .Some(name.clone()) } }
+    let order = fonts.face_order(.None, TextStyle { weight: f.weight, ..TextStyle.default() })
+    let family = if order.len() > 1 { fonts.fonts[order[1]].family.clone() } else { first.clone() ?? "Sans" }
+    (family, f.weight, first.is_none() && order.len() > 1)
+}
+
+/// One character with where the file puts it, if it says so.
+@derive(Copy)
+struct SvgChar {
+    ch: u32
+    look: u64
+    x: Option<f64>
+    y: Option<f64>
+    dx: f64
+    dy: f64
+}
+
+/// Position lists of one `text` or `tspan`, counted from its first character.
+struct SvgPlaces {
+    start: u64
+    x: Vec<f64>
+    y: Vec<f64>
+    dx: Vec<f64>
+    dy: Vec<f64>
+}
+
+struct SvgLetters {
+    chars: Vec<SvgChar>
+    looks: Vec<SvgLook>
+}
+
+/// Collects the characters inside `index`, with white space joined as SVG does.
+fn SvgBuild.letters(mut b: SvgBuild, index: u64, look: SvgLook, view: VectorView, mut around: Vec<SvgPlaces>, mut out: SvgLetters) fails { SvgError } {
+    let node = b.nodes[index].clone()
+    b.visits += 1
+    if b.visits > MAX_SVG_VISITS || around.len() > MAX_SVG_USE_DEPTH { fail svg_big("text is nested too deeply") }
+    let places = SvgPlaces { start: out.chars.len(), x: [], y: [], dx: [], dy: [] }
+    for a in node.attrs {
+        if a.space != .Plain || !(a.name is "x" | "y" | "dx" | "dy") { continue }
+        let whole = if a.name is "x" | "dx" { view.width } else { view.height }
+        let list: Vec<f64> = []
+        for part in a.value.replace(",", " ").replace("\n", " ").replace("\t", " ").split(" ") {
+            if part.is_empty() { continue }
+            if list.len() >= MAX_SVG_TEXT { fail svg_big("a text has too many positions") }
+            let .Some(v) = look.font.length(part, whole) else {
+                b.warn(.Property { name: a.name.clone() })
+                break
+            }
+            list.push(v)
+        }
+        match a.name { "x" => places.x = list, "y" => places.y = list, "dx" => places.dx = list, _ => places.dy = list }
+    }
+    around.push(places)
+    out.looks.push(look.clone())
+    let own = out.looks.len() - 1
+    let i = index + 1
+    while i < node.end {
+        let inner = b.nodes[i].clone()
+        let here = i
+        i = inner.end
+        if inner.name.is_empty() {
+            for ch: u32 in inner.text.chars() {
+                let c: u32 = if ch == 10 || ch == 13 || ch == 9 { 32 } else { ch }
+                if c == 32 && !look.font.preserve && (out.chars.is_empty() || out.chars[out.chars.len() - 1].ch == 32) { continue }
+                if out.chars.len() >= MAX_SVG_TEXT { fail svg_big("a text has more than ${MAX_SVG_TEXT} characters") }
+                let at = out.chars.len()
+                let one = SvgChar { ch: c, look: own, x: .None, y: .None, dx: 0.0, dy: 0.0 }
+                // The innermost list that reaches this character counts.
+                for p in around {
+                    let k = at - p.start
+                    if k < p.x.len() { one.x = .Some(p.x[k]) }
+                    if k < p.y.len() { one.y = .Some(p.y[k]) }
+                    if k < p.dx.len() { one.dx = p.dx[k] }
+                    if k < p.dy.len() { one.dy = p.dy[k] }
+                }
+                out.chars.push(one)
+            }
+            continue
+        }
+        if inner.space != .Svg || inner.name is "title" | "desc" { continue }
+        if !(inner.name is "tspan" | "a") {
+            b.warn(.Element { name: psd_clean_name(inner.name) })
+            continue
+        }
+        let next = b.look(inner, look, std.f64.hypot(view.width, view.height) / std.f64.sqrt(2.0))?
+        if !next.shown { continue }
+        if next.clip.is_some() || next.mask.is_some() || !next.filter.is_empty() { b.warn(.Property { name: "clip-path" }) }
+        // Letters do not overlap much, so each fades by itself.
+        next.fill_opacity *= next.opacity
+        next.stroke_opacity *= next.opacity
+        b.letters(here, next, view, mut around, mut out)?
+    }
+    around.truncate(around.len() - 1)
+}
+
+fn SvgBuild.read_letters(mut b: SvgBuild, index: u64, look: SvgLook, view: VectorView) -> SvgLetters fails { SvgError } {
+    let out = SvgLetters { chars: [], looks: [] }
+    let around: Vec<SvgPlaces> = []
+    b.letters(index, look, view, mut around, mut out)?
+    while out.chars.len() > 0 && out.chars[out.chars.len() - 1].ch == 32 && !out.looks[out.chars[out.chars.len() - 1].look].font.preserve {
+        out.chars.truncate(out.chars.len() - 1)
+    }
+    out
+}
+
+/// Outlines of the glyphs in one font, a line 256 pixels high.
+fn TitleFont.outline_segs(font: TitleFont, glyph: u64, scale: f64) -> Vec<PathSeg> {
+    let m = GlyphMatrix { xx: scale, xy: 0.0, yx: 0.0, yy: 0.0 - scale, dx: 0.0, dy: 0.0 }
+    let outline = GlyphOutline { edges: [], points: 0, components: 0 }
+    if font.cff is .Some(cff) { outline.edges = cff.outline(font.data, glyph, m) ?? [] } else { font.collect(glyph, m, 0, mut outline) }
+    let out: Vec<PathSeg> = []
+    let first = VectorPoint { x: 0.0, y: 0.0 }
+    let pen: Option<VectorPoint> = .None
+    for e in outline.edges {
+        let joins = if pen is .Some(p) { p.x == e.x0 && p.y == e.y0 } else { false }
+        if !joins {
+            if pen.is_some() { out.push(.Close) }
+            first = VectorPoint { x: e.x0, y: e.y0 }
+            out.push(.Move { x: e.x0, y: e.y0 })
+        }
+        if e.x1 == first.x && e.y1 == first.y {
+            out.push(.Close)
+            pen = .None
+            continue
+        }
+        out.push(.Line { x: e.x1, y: e.y1 })
+        pen = .Some(VectorPoint { x: e.x1, y: e.y1 })
+    }
+    if pen.is_some() { out.push(.Close) }
+    out
+}
+
+struct SvgGlyph {
+    look: u64
+    face: u64
+    glyph: u64
+    x: f64
+    y: f64
+    /// From a line 256 pixels high to the drawing's units.
+    scale: f64
+}
+
+fn SvgBuild.text(mut b: SvgBuild, fonts: TitleAssets, index: u64, look: SvgLook, t: Affine, view: VectorView) fails { SvgError } {
+    let letters = b.read_letters(index, look, view)?
+    if letters.chars.is_empty() { return }
+    b.art.text = true
+    let glyphs: Vec<SvgGlyph> = []
+    let pen_x: f64 = 0.0
+    let pen_y: f64 = 0.0
+    let line_from: u64 = 0
+    let line_x: f64 = 0.0
+    let anchor: f64 = 0.0
+    let at: u64 = 0
+    while at < letters.chars.len() {
+        let c = letters.chars[at]
+        if at == 0 || c.x.is_some() || c.y.is_some() {
+            anchor_glyphs(mut glyphs, line_from, (pen_x - line_x) * anchor)
+            pen_x = c.x ?? (if at == 0 { 0.0 } else { pen_x })
+            pen_y = c.y ?? (if at == 0 { 0.0 } else { pen_y })
+            line_from = glyphs.len()
+            line_x = pen_x
+            anchor = letters.looks[c.look].font.anchor
+        }
+        pen_x += c.dx
+        pen_y += c.dy
+        let end = at + 1
+        while end < letters.chars.len() {
+            let n = letters.chars[end]
+            if n.look != c.look || n.x.is_some() || n.y.is_some() || n.dx != 0.0 || n.dy != 0.0 { break }
+            end += 1
+        }
+        let run: str = ""
+        for i in at..end { run.push(std.text.from_scalar(letters.chars[i].ch)) }
+        pen_x += b.run_glyphs(fonts, letters.looks[c.look].font, run, c.look, pen_x, pen_y, mut glyphs)
+        at = end
+    }
+    anchor_glyphs(mut glyphs, line_from, (pen_x - line_x) * anchor)
+
+    // Everything in one style is one part; paint is measured over all of it.
+    let known: Map<u64, Vec<PathSeg>> = Map.new()
+    let parts: Vec<Vec<PathSeg>> = []
+    for _ in letters.looks { parts.push([]) }
+    for g in glyphs {
+        let key = g.face * 0x200000 + g.glyph
+        if !known.contains(key) {
+            let face = fonts.fonts[g.face].face
+            known.insert(key, face.outline_segs(g.glyph, SVG_GLYPH_EM / (face.ascent - face.descent).to_f64()))
+        }
+        let segs = known.lookup(key) ?? []
+        b.count(segs.len())?
+        let place = Affine.new(g.scale, 0.0, 0.0, g.scale, g.x, g.y)
+        for s in segs { parts[g.look].push(s.moved(place)) }
+    }
+    let whole: Vec<PathSeg> = []
+    for part in parts {
+        if path_box(part) is .Some(box) {
+            whole.push(.Move { x: box.x, y: box.y })
+            whole.push(.Line { x: box.x + box.width, y: box.y + box.height })
+        }
+    }
+    let box = path_box(whole)
+    for i in 0..parts.len() {
+        let own = letters.looks[i].clone()
+        if parts[i].is_empty() || !own.visible { continue }
+        let fill = b.paint(fonts, own.fill, own.color, box, view)?
+        let stroke = if own.line.width > 0.0 { b.paint(fonts, own.stroke, own.color, box, view)? } else { VectorPaint.None }
+        b.art.ops.push(.Part { part: VectorPart {
+            segs: parts[i].clone(), t, fill, fill_opacity: own.fill_opacity, even_odd: false,
+            stroke, stroke_opacity: own.stroke_opacity, line: own.line.clone(), steady: own.steady,
+        } })
+    }
+}
+
+fn anchor_glyphs(mut glyphs: Vec<SvgGlyph>, from: u64, by: f64) {
+    for i in from..glyphs.len() { glyphs[i].x = glyphs[i].x - by }
+}
+
+/// Places one run and says how far the pen moves.
+fn SvgBuild.run_glyphs(mut b: SvgBuild, fonts: TitleAssets, font: SvgFont, text: str, look: u64, x: f64, y: f64, mut out: Vec<SvgGlyph>) -> f64 {
+    let (family, weight, wanted) = font.choose(fonts)
+    if !wanted {
+        let names = font_names(font.family)
+        b.warn(.Font { family: if names.is_empty() { "sans-serif" } else { names[0].clone() } })
+    }
+    if fonts.fonts.is_empty() || !(font.size > 0.0) { return 0.0 }
+    let style = TextStyle { font_family: family, weight, ..TextStyle.default() }
+    let faces = fonts.face_order(fonts.font_index(style.font_family, weight), style)
+    let first = fonts.fonts[faces[0]].face
+    // One pixel is one unit of the font, so nothing is rounded.
+    let high = (first.ascent - first.descent).to_u32()
+    let unit = font.size / first.units.to_f64()
+    let metrics = TextMetrics { letter_spacing_px: round_i64(std.f64.clamp(font.spacing / unit, -100_000.0, 100_000.0)).to_i32(), ..TextMetrics.new(high) }
+    let lead: u64 = text.len() - text.trim_start().len()
+    let trail: u64 = if lead == text.len() { 0 } else { text.len() - text.trim_end().len() }
+    let space = first.advance_units(first.glyph_index(32)).to_i64() + metrics.letter_spacing_px.to_i64()
+    let pen = space * lead.to_i64()
+    let shaped = shape_text(fonts, faces, text[lead..text.len() - trail], "")
+    let pixels = size_glyphs(fonts, shaped.glyphs, metrics)
+    let laid = layout_shaped(shaped, pixels, metrics, 0, 0)
+    for line in laid.lines {
+        for g in line.glyphs {
+            let s = shaped.glyphs[g.source]
+            if s.kind != .Ink || s.face == BUILTIN_FACE { continue }
+            out.push(SvgGlyph {
+                look, face: s.face, glyph: s.glyph, x: x + (pen + g.x).to_f64() * unit, y: y + pixels[g.source].dy.to_f64() * unit,
+                scale: high.to_f64() * unit / SVG_GLYPH_EM,
+            })
+        }
+        pen += line.width.to_i64()
+    }
+    (pen + space * trail.to_i64()).to_f64() * unit
+}
+
+// ------------------------------- editable text -------------------------------
+
+/// The text as an element an operator can edit, if a title's own text can look
+/// the same: one style, whole lines, a plain color, upright.
+fn svg_text_element(nodes: Vec<XamlNode>, around: [u64], index: u64, view: VectorView, place: Affine, fonts: TitleAssets, id: ElementId, name: str)
+    -> Option<Element> fails { SvgError } {
+    let ids: Map<str, u64> = Map.new()
+    let b = SvgBuild { nodes: nodes.clone(), ids, art: VectorArt.new(view), segments: 0, visits: 0, using: [] }
+    let diagonal = std.f64.hypot(view.width, view.height) / std.f64.sqrt(2.0)
+    let look = b.look(nodes[0], SvgLook.start(), diagonal)?
+    let t = place
+    let opacity: f64 = look.opacity
+    let path = around.to_vec()
+    path.push(index)
+    for i in path {
+        if i == 0 { continue }
+        look = b.look(nodes[i], look, diagonal)?
+        if look.clip.is_some() || look.mask.is_some() || !look.filter.is_empty() || !look.shown { return .None }
+        opacity *= look.opacity
+        if svg_attr(nodes[i], "transform") is .Some(text) { t = t.after(svg_transform(text)?) }
+    }
+    if !t.sane() || !(t.a > 0.0) || std.f64.abs(t.a - t.d) > t.a * 0.001 || std.f64.abs(t.b) + std.f64.abs(t.c) > t.a * 0.0005 { return .None }
+    let letters = b.read_letters(index, look, view)?
+    if letters.chars.is_empty() || !b.art.warnings.is_empty() { return .None }
+    let own = letters.looks[letters.chars[0].look].clone()
+    let paint = b.paint(fonts, if own.fill is .Server { .. } { SvgInk.None } else { own.fill }, own.color, .None, view)?
+    let .Solid { color } = paint else { return .None }
+    if !(own.stroke is .None) || !own.visible { return .None }
+    let lines: Vec<str> = []
+    let places: Vec<(f64, f64)> = []
+    for c in letters.chars {
+        let l = letters.looks[c.look]
+        // `tspan` for each line is common; a change of style is not a line.
+        if l.fill != own.fill || l.stroke != own.stroke || l.color != own.color || l.fill_opacity != own.fill_opacity || !l.visible { return .None }
+        if l.font.family != own.font.family || l.font.size != own.font.size || l.font.weight != own.font.weight ||
+            l.font.spacing != own.font.spacing || l.font.anchor != own.font.anchor { return .None }
+        if lines.is_empty() || c.x.is_some() || c.y.is_some() || c.dy != 0.0 {
+            let before: (f64, f64) = if places.is_empty() { (0.0, 0.0) } else { places[places.len() - 1] }
+            if !lines.is_empty() && c.x.is_none() { return .None }
+            places.push(((c.x ?? 0.0) + c.dx, (c.y ?? before.1) + c.dy))
+            lines.push("")
+        } else if c.dx != 0.0 { return .None }
+        lines[lines.len() - 1].push(std.text.from_scalar(c.ch))
+    }
+    let step: f64 = if places.len() > 1 { (places[1].1 - places[0].1) * t.d } else { 0.0 }
+    for i in 1u64..places.len() {
+        if places[i].0 != places[0].0 || std.f64.abs((places[i].1 - places[i - 1].1) * t.d - step) > 0.25 || !(step >= 1.0) { return .None }
+    }
+    let (family, weight, _) = own.font.choose(fonts)
+    // Without the font, the proportions most fonts have.
+    let tall: f64 = 1.21
+    let up: f64 = 0.97
+    if fonts.font_index(family, weight) is .Some(at) {
+        let face = fonts.fonts[at].face
+        tall = (face.ascent - face.descent).to_f64() / face.units.to_f64()
+        up = face.ascent.to_f64() / face.units.to_f64()
+    }
+    let size = own.font.size * t.d
+    let size_px = std.f64.round(size * tall)
+    if !(size_px >= 1.0) || size_px > MAX_FONT_SIZE_PX.to_f64() { return .None }
+    let first = t.at(VectorPoint { x: places[0].0, y: places[0].1 })
+    let top = std.f64.round(first.y) - std.f64.round(up / tall * size_px)
+    // Text does not wrap, so the box only says where it is aligned.
+    let most: u64 = 0
+    let text: str = ""
+    for line in lines {
+        most = std.num.max(most, line.len())
+        if !text.is_empty() { text.push("\n") }
+        text.push(line.trim_end())
+    }
+    let wide = std.f64.ceil(std.f64.max(size * 0.75 + std.f64.max(own.font.spacing * t.a, 0.0), 1.0) * most.to_f64() + size)
+    let high = std.f64.ceil(size_px * 1.25 + step * (lines.len() - 1).to_f64())
+    if !(wide <= 8_192.0) || !(high <= 8_192.0) || !(std.f64.abs(first.x) <= 100_000.0) || !(std.f64.abs(top) <= 100_000.0) { return .None }
+    let left = std.f64.round(first.x - wide * own.font.anchor)
+    color.a = opacity_byte(color.a.to_f64() / 255.0 * own.fill_opacity)
+    let spacing = round_i64(std.f64.clamp(own.font.spacing * t.a, -10_000.0, 10_000.0)).to_i32()
+    let line_height = if step > 0.0 { std.f64.round(step).to_u32() } else { 0u32 }
+    let align: HorizontalAlignment = if own.font.anchor == 0.5 { .Center } else if own.font.anchor == 1.0 { .End } else { .Start }
+    let style = TextStyle {
+        font_family: family.clone(), weight, size_px: size_px.to_u32(), color, letter_spacing_px: spacing, line_height_px: line_height,
+        alignment: Alignment { horizontal: align, vertical: .Start }, ..TextStyle.default()
+    }
+    let run = TextRun { text, font_family: family, weight, size_px: size_px.to_u32(), color, letter_spacing_px: spacing, line_height_px: line_height }
+    let out = Element.new_text_runs(id, name, Bounds.new(left.to_i32(), top.to_i32(), wide.to_u32(), high.to_u32()), [run], style)
+    out.opacity = opacity_byte(opacity)
+    .Some(out)
+}

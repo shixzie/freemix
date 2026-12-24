@@ -1,0 +1,181 @@
+namespace freemix.capture_node
+
+// Callers who have not proved a key. Anyone on the network can be one, so
+// each stage costs the studio little and nobody can keep the others out:
+//
+//   silent    accepted, and nothing useful heard. It costs a socket and at
+//             most 4 KiB. A new caller always gets a place: the oldest silent
+//             one of the address with the most loses its own.
+//   shaking   its first flight looks like a FreeMix node's, checked without
+//             any cryptography. Only now a handshake starts. Few run at once,
+//             two for an address, and addresses where a paired node proved its
+//             key have places and starts of their own.
+//
+// What somebody on the same network can still do. With one address: nothing
+// to a node at another one. From the node's own address, on the same machine
+// or behind the same router, a steady flood can displace its first flight or
+// hold the two handshakes of that address; the node then needs several tries.
+// With many addresses, hold the six places of unknown ones, three seconds at a
+// time: nodes that connected since the studio started are not affected, new
+// ones wait. Sitting between node and studio, or flooding the network itself:
+// stop everything, but read, change or impersonate nothing.
+
+priv const RELAY_MAX_SILENT: u64 = 40
+priv const RELAY_PLACE_SILENT: u64 = 8
+priv const RELAY_PLACE_SHAKING: u64 = 2
+/// Handshakes at once from addresses that are unknown, and known.
+priv const RELAY_STRANGE_SHAKING: u64 = 6
+priv const RELAY_KNOWN_SHAKING: u64 = 4
+/// A node speaks as soon as it is connected.
+priv const RELAY_SILENT_NS: u64 = 1_000_000_000
+/// From the connection to the proof.
+priv const RELAY_PROVE_NS: u64 = 3_000_000_000
+/// At most twenty handshakes start in a second, for each of the two kinds.
+priv const RELAY_START_NS: u64 = 50_000_000
+priv const RELAY_START_BURST: u64 = 6
+priv const RELAY_MAX_KNOWN: u64 = 64
+priv const RELAY_FIRST_BYTES: u64 = 4_096
+
+/// An address, or for IPv6 the network of one subscriber, since a machine may
+/// take any address in it.
+@derive(Copy, Eq, Show)
+pub struct RelayPlace { six: bool, net: u64 }
+
+priv fn relay_place_of(ip: Option<std.sys.IpAddr>) -> RelayPlace {
+    let .Some(known) = ip else { return RelayPlace { six: true, net: 0 } }
+    match known {
+        .V4(a) => RelayPlace { six: false, net: a.addr.to_u64() },
+        .V6(a) => if a.hi == 0 && a.lo >> 32 == 0xffff { RelayPlace { six: false, net: a.lo & 0xffff_ffff } }
+            else { RelayPlace { six: true, net: a.hi } },
+    }
+}
+
+/// Where a connection comes from. This package may not ask the system, so the
+/// studio's host can provide it. Every `RelaySeal` layer brings one that does
+/// not know; all connections then share the limits of one address.
+pub shareable service RelayPlaces {
+    fn of(_socket: i32) -> Option<std.sys.IpAddr> { .None }
+}
+
+pub struct RelayCaller {
+    id: u64
+    place: RelayPlace
+    since_ns: u64
+    shaking: bool = false
+    first: std.bytes.Bytes
+}
+
+pub struct RelayDoor {
+    callers: Vec<RelayCaller> = []
+    /// Where paired nodes proved their keys, the latest last.
+    known: Vec<RelayPlace> = []
+    /// When the starts so far are paid for, for unknown and known addresses.
+    paid_ns: [u64; 2] = [0, 0]
+    peeked_ns: u64 = 0
+}
+
+pub fn RelayDoor.find(d: RelayDoor, id: u64) -> Option<u64> {
+    for i in 0..d.callers.len() { if d.callers[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn RelayDoor.silent(d: RelayDoor, place: Option<RelayPlace>) -> u64 {
+    let n: u64 = 0
+    for c in d.callers { if !c.shaking && (place.is_none() || place == .Some(c.place)) { n += 1 } }
+    n
+}
+
+pub fn RelayDoor.oldest_silent(d: RelayDoor, place: RelayPlace) -> Option<u64> {
+    for c in d.callers { if !c.shaking && c.place == place { return .Some(c.id) } }
+    .None
+}
+
+/// Lets a caller in. Returns the one to close for it, if any.
+pub fn RelayDoor.arrive(mut d: RelayDoor, id: u64, place: RelayPlace, now_ns: u64) -> Option<u64> {
+    let out: Option<u64> = .None
+    if d.silent(.Some(place)) >= RELAY_PLACE_SILENT { out = d.oldest_silent(place) }
+    else if d.silent(.None) >= RELAY_MAX_SILENT {
+        let worst: Option<RelayPlace> = .None
+        let most: u64 = 0
+        for c in d.callers {
+            let n = d.silent(.Some(c.place))
+            if !c.shaking && n > most {
+                most = n
+                worst = .Some(c.place)
+            }
+        }
+        if worst is .Some(p) { out = d.oldest_silent(p) }
+    }
+    if out is .Some(old) { d.leave(old) }
+    d.callers.push(RelayCaller { id, place, since_ns: now_ns, first: std.bytes.Bytes.new() })
+    out
+}
+
+pub fn RelayDoor.leave(mut d: RelayDoor, id: u64) {
+    if d.find(id) is .Some(i) { let _ = d.callers.try_remove(i) }
+}
+
+/// Whether a caller whose first flight is whole may start a handshake now. If
+/// so it has started.
+pub fn RelayDoor.start(mut d: RelayDoor, id: u64, now_ns: u64) -> bool {
+    let .Some(i) = d.find(id) else { return false }
+    let place = d.callers[i].place
+    let known = d.known.contains(place)
+    let here: u64 = 0
+    let all: u64 = 0
+    for c in d.callers {
+        if !c.shaking { continue }
+        if c.place == place { here += 1 }
+        if d.known.contains(c.place) == known { all += 1 }
+    }
+    let kind: u64 = if known { 1 } else { 0 }
+    if here >= RELAY_PLACE_SHAKING || all >= (if known { RELAY_KNOWN_SHAKING } else { RELAY_STRANGE_SHAKING }) { return false }
+    if d.paid_ns[kind] > now_ns + RELAY_START_NS * (RELAY_START_BURST - 1) { return false }
+    d.paid_ns[kind] = std.num.max<u64>(d.paid_ns[kind], now_ns) + RELAY_START_NS
+    d.callers[i].shaking = true
+    true
+}
+
+pub fn RelayDoor.overdue(d: RelayDoor, now_ns: u64) -> Option<u64> {
+    for c in d.callers {
+        let age = now_ns.saturating_sub(c.since_ns)
+        if age >= RELAY_PROVE_NS || (!c.shaking && !relay_first_whole(c.first.view_of()) && age >= RELAY_SILENT_NS) { return .Some(c.id) }
+    }
+    .None
+}
+
+/// The caller proved a paired key: its address is known from now on.
+pub fn RelayDoor.proved(mut d: RelayDoor, id: u64) {
+    if d.find(id) is .Some(i) {
+        let place = d.callers[i].place
+        d.known.retain { p => p != place }
+        d.known.push(place)
+        if d.known.len() > RELAY_MAX_KNOWN { let _ = d.known.try_remove(0) }
+    }
+    d.leave(id)
+}
+
+/// Not a word that a FreeMix node would begin with. Looks at a TLS record
+/// holding exactly one ClientHello, which names our protocol.
+priv fn relay_first_wrong(b: [u8]) -> bool {
+    let expect: [u8; 2] = [22, 3]
+    for i in 0..std.num.min<u64>(b.len, 2) { if b[i] != expect[i] { return true } }
+    if b.len >= 5 {
+        let size = b[3].to_u64() * 256 + b[4].to_u64()
+        if size < 64 || size + 5 > RELAY_FIRST_BYTES { return true }
+        if b.len >= 9 {
+            if b[5] != 1 || b[6] != 0 || b[7].to_u64() * 256 + b[8].to_u64() + 4 != size { return true }
+        }
+        if b.len >= size + 5 { return !relay_names_protocol(b[5..size + 5]) }
+    }
+    false
+}
+
+priv fn relay_first_whole(b: [u8]) -> bool { b.len >= 5 && b.len >= b[3].to_u64() * 256 + b[4].to_u64() + 5 }
+
+priv fn relay_names_protocol(b: [u8]) -> bool {
+    let name: [u8] = RELAY_TLS_PROTOCOL
+    if b.len < name.len { return false }
+    for i in 0..b.len - name.len + 1 { if b[i] == name[0] && std.bytes.eq(b[i..i + name.len], name) { return true } }
+    false
+}

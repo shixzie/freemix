@@ -30,6 +30,14 @@ priv fn trigger_forbidden() -> ControlRefusal {
 
 // ------------------------------- mapping -------------------------------
 
+priv fn trigger_saved_place(place: freemix.protocol.TriggerEditPlace) -> freemix.model.InputTriggerPlace {
+    match place { .Program => .Program, .Mix { mix } => .Mix { mix }, .Output { output } => .Output { output } }
+}
+
+priv fn trigger_wire_place(place: freemix.model.InputTriggerPlace) -> freemix.protocol.TriggerEditPlace {
+    match place { .Program => .Program, .Mix { mix } => .Mix { mix }, .Output { output } => .Output { output } }
+}
+
 priv fn trigger_saved_event(event: freemix.protocol.TriggerEditEvent) -> freemix.model.InputTriggerEvent {
     match event {
         .TransitionIn => .TransitionIn, .TransitionOut => .TransitionOut, .OverlayIn => .OverlayIn, .OverlayOut => .OverlayOut,
@@ -38,6 +46,9 @@ priv fn trigger_saved_event(event: freemix.protocol.TriggerEditEvent) -> freemix
         .CountdownCompleted { clock } => .CountdownCompleted { clock: clock.clone() },
         .CountdownTime { clock, value_ms } => .CountdownTime { clock: clock.clone(), value_ms },
         .CountdownRemaining { clock, remaining_ms } => .CountdownRemaining { clock: clock.clone(), remaining_ms },
+        .CallConnected => .CallConnected, .CallDisconnected => .CallDisconnected,
+        .SpeakerStarted => .SpeakerStarted, .SpeakerStopped => .SpeakerStopped,
+        .Entered { place } => .Entered { place: trigger_saved_place(place) }, .Left { place } => .Left { place: trigger_saved_place(place) },
     }
 }
 
@@ -49,6 +60,9 @@ priv fn trigger_wire_event(event: freemix.model.InputTriggerEvent) -> freemix.pr
         .CountdownCompleted { clock } => .CountdownCompleted { clock: clock.clone() },
         .CountdownTime { clock, value_ms } => .CountdownTime { clock: clock.clone(), value_ms },
         .CountdownRemaining { clock, remaining_ms } => .CountdownRemaining { clock: clock.clone(), remaining_ms },
+        .CallConnected => .CallConnected, .CallDisconnected => .CallDisconnected,
+        .SpeakerStarted => .SpeakerStarted, .SpeakerStopped => .SpeakerStopped,
+        .Entered { place } => .Entered { place: trigger_wire_place(place) }, .Left { place } => .Left { place: trigger_wire_place(place) },
     }
 }
 
@@ -56,6 +70,7 @@ priv fn trigger_saved_rule(input: freemix.types.InputId, rule: freemix.protocol.
     freemix.model.InputTriggerRule {
         id: rule.rule, input, event: trigger_saved_event(rule.event), shortcut: rule.shortcut, enabled: rule.enabled,
         delay_frames: rule.delay_frames, cooldown_frames: rule.cooldown_frames, while_active: rule.while_active,
+        while_in: if rule.while_in is .Some(place) { .Some(trigger_saved_place(place)) } else { .None },
     }
 }
 
@@ -63,6 +78,7 @@ priv fn trigger_wire_rule(rule: freemix.model.InputTriggerRule) -> freemix.proto
     freemix.protocol.TriggerEditRule {
         rule: rule.id, event: trigger_wire_event(rule.event), shortcut: rule.shortcut, enabled: rule.enabled,
         delay_frames: rule.delay_frames, cooldown_frames: rule.cooldown_frames, while_active: rule.while_active,
+        while_in: if rule.while_in is .Some(place) { .Some(trigger_wire_place(place)) } else { .None },
     }
 }
 

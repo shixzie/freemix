@@ -1,5 +1,8 @@
 Package {
     name: "freemix.devices"
+    deps: [
+        Dep { name: "freemix.io" }
+    ]
     ffi: Ffi {
         symbols: [
             "CGGetActiveDisplayList"
@@ -41,6 +44,9 @@ Package {
             "freemix_producer_on_input", "freemix_producer_on_output",
             "authorizationStatusForMediaType:", "requestAccessForMediaType:completionHandler:",
             "mainBundle", "objectForInfoDictionaryKey:",
+            // PipeWire and the desktop portal (pipewire_sys.blood): descriptors, shared memory and eventfds.
+            "recvmsg", "sendmsg", "mmap", "munmap", "memfd_create", "ftruncate", "fstat", "poll", "read", "write",
+            "eventfd", "close", "memcpy", "syscall",
         ]
         macos: Link { frameworks: ["CoreGraphics", "CoreFoundation", "Foundation", "CoreMedia", "CoreVideo", "Accelerate", "AudioToolbox", "CoreAudio"] }
     }

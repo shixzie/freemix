@@ -19,6 +19,7 @@ priv fn resolve_grade(
     grade.contrast = freemix.color.Contrast.new((v.contrast_milli - 1000).to_i16(), 5000)
     grade.saturation_permille = v.saturation_milli.to_u16()
     grade.exposure_millistops = v.exposure_millistops.to_i16()
+    grade.depth = v.depth
     grade
 }
 
@@ -207,7 +208,7 @@ priv fn graded_layer(
     for item in show.grading.layers {
         if item.target.scene == id && item.target.layer == layer {
             let owner = id.value.wrapping_mul(0x9e37_79b9u64) ^ layer.value
-            return graded(mut cache, GRADE_LAYER, owner, resolve_grade(show.grading, item.source)?, move f)?
+            return graded(mut cache, show.grading, GRADE_LAYER, owner, resolve_grade(show.grading, item.source)?, move f)?
         }
     }
     move f

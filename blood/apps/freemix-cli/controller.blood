@@ -1,0 +1,92 @@
+namespace freemix_cli_main
+
+// Who controls the daemon: the Studio that started it or took it over. A lost
+// controller means that the show runs on alone. No answer names a key, a user
+// or a process, because the daemon tells none.
+
+@derive(Eq, Show, std.Json)
+pub struct ControllerView {
+    /// present, lost, waiting (nobody took control yet) or untracked (the
+    /// daemon was started without --rejoin and cannot tell).
+    pub controller: str
+    /// Unix milliseconds of the daemon's clock.
+    pub since_utc_ms: Option<str> = .None
+    /// The daemon stops after so long without a controller. None: it runs on.
+    pub stop_after_seconds: Option<str> = .None
+}
+
+priv fn controller_view(page: freemix.protocol.DiagnosticsResponse) -> ControllerView {
+    let .Some(c) = page.controller else { return ControllerView { controller: "untracked" } }
+    ControllerView {
+        controller: c.presence.token(), since_utc_ms: .Some("${c.since_utc_ms}"),
+        stop_after_seconds: if c.stop_after_seconds is .Some(n) { .Some("${n}") } else { .None },
+    }
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ`.
+priv fn controller_time(utc_ms: str) -> str {
+    let ms = std.num.parse_u64(utc_ms) ?? 0
+    let secs = ms / 1_000
+    let day = secs % 86_400
+    // Days since 0000-03-01, so that a leap day ends its year.
+    let days = secs / 86_400 + 719_468
+    let era = days / 146_097
+    let doe = days % 146_097
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1u64 } else { 0u64 })
+    "${year}-${controller_two(month)}-${controller_two(doy - (153 * mp + 2) / 5 + 1)}T${controller_two(day / 3_600)}:${controller_two(day / 60 % 60)}:${controller_two(day % 60)}Z"
+}
+
+priv fn controller_two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+pub fn controller_text(view: ControllerView) -> str {
+    let out = "controller=${view.controller}"
+    if view.since_utc_ms is .Some(ms) { out.push(" since=${controller_time(ms)}") }
+    if view.stop_after_seconds is .Some(n) { out.push(" stop_after_seconds=${n}") }
+    out.push("\n")
+    out
+}
+
+priv fn controller_request(id: str) -> freemix.protocol.ClientMessage {
+    .DiagnosticsRequest(freemix.protocol.DiagnosticsRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone() })
+}
+
+/// `freemix-cli remote ADDRESS controller`.
+priv fn controller_status(fd: std.os.Fd, mut w: RemoteWire, json: bool, until: u64) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(controller_request(id)) catch { _ => fail CliFailure.domain("invalid controller query") }
+    remote_write(fd, w, line, until)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        if frame is .Server(.DiagnosticsResponse(page)) && page.request_id == id {
+            if !(w.server is .Some(server) && page.engine.matches_server(server)) { fail CliFailure.domain("the daemon answered for another show") }
+            let view = controller_view(page)
+            return if json { "${std.json.encode(view)}\n" } else { controller_text(view) }
+        }
+        desk_refusal(w, frame, id)?
+    }
+    fail CliFailure.domain("the daemon did not say who controls it in time")
+}
+
+// ---- Agents ----------------------------------------------------------------
+
+priv fn agent_control_specs(mut out: Vec<AgentSpec>) {
+    out.push(agent_spec("control.status", "Who controls the daemon: present, lost (Studio ended and the show runs on alone), waiting or untracked, since when, and whether the daemon stops by itself. Never a key.",
+        .Viewer, "inspect", false))
+}
+
+priv fn agent_control_plan(path: str, id: str) -> AgentPlan fails { AgentError } {
+    if path != "control.status" { fail agent_unsupported() }
+    .Ask(controller_request(id))
+}
+
+priv fn agent_control_reply(id: str, server: freemix.protocol.ServerIdentity, msg: freemix.protocol.ServerMessage)
+    -> Option<AgentReply> fails { AgentError } {
+    let .DiagnosticsResponse(page) = msg else { return .None }
+    if page.request_id != id { return .None }
+    if !page.engine.matches_server(server) { fail agent_foreign() }
+    .Some(AgentReply { revision: page.current_revision, data: agent_value(controller_view(page))? })
+}

@@ -1,0 +1,471 @@
+namespace freemix.titles
+
+// Turns an SVG file into title elements. Each object at the top of the file
+// becomes an element of its own, cut to its own box, so it can be moved,
+// animated, recolored and masked apart from the others. An element keeps only
+// the SVG it draws: notes, ids nobody uses and everything unsupported are gone.
+
+@derive(Copy, Eq, Show)
+pub enum SvgLayering {
+    /// The whole file is one element.
+    One
+    /// One element for each object, bottom to top.
+    PerObject
+}
+
+@derive(Eq, Show)
+pub struct SvgOptions {
+    pub id: TemplateId
+    pub name: str
+    /// Width and height of the title; the drawing's own size without it.
+    pub canvas: Option<(u32, u32)> = .None
+    pub layering: SvgLayering = .PerObject
+    /// Plain text becomes text elements. Otherwise it stays part of the
+    /// drawing, which draws it exactly but keeps it from being edited.
+    pub editable_text: bool = true
+}
+
+@derive(Eq, Show)
+pub struct SvgTitle {
+    pub design: TitleDesign
+    pub warnings: Vec<SvgWarning>
+}
+
+/// Elements for an existing design, and what the file lost on the way.
+@derive(Eq, Show)
+pub struct SvgLayers {
+    pub elements: Vec<Element>
+    pub warnings: Vec<SvgWarning>
+}
+
+/// Reads a whole file as a title. Several elements share one group.
+pub fn import_svg(data: [u8], options: SvgOptions) -> SvgTitle fails { SvgError } { import_svg_with(data, options, TitleAssets.empty())? }
+
+/// `import_svg` for a title that has fonts: text is placed by their measures.
+pub fn import_svg_with(data: [u8], options: SvgOptions, fonts: TitleAssets) -> SvgTitle fails { SvgError } {
+    let nodes = svg_file(data)?
+    let view = svg_view(nodes[0], svg_side(nodes[0], "width")?, svg_side(nodes[0], "height")?)?
+    let most = MAX_DESIGN_SIDE_PX.to_f64()
+    if !(view.natural_width <= most) || !(view.natural_height <= most) {
+        if options.canvas.is_none() { fail svg_big("the drawing is larger than ${MAX_DESIGN_SIDE_PX} pixels; choose a canvas") }
+    }
+    let size = options.canvas ?? (std.num.max(round_dim(view.natural_width), 1), std.num.max(round_dim(view.natural_height), 1))
+    if size.0 == 0 || size.1 == 0 || size.0 > MAX_DESIGN_SIDE_PX || size.1 > MAX_DESIGN_SIDE_PX { fail svg_big("the canvas is out of range") }
+    let layers = layers_of(nodes, view, Bounds.new(0, 0, size.0, size.1), options.layering, ElementId.new(1), 0, MAX_DESIGN_ELEMENTS, fonts, options.editable_text)?
+    let design = TitleDesign.new(TitleTemplate.new(options.id, options.name, size.0, size.1, COLOR_TRANSPARENT))
+    design.template.elements = layers.elements.clone()
+    if layers.elements.len() > 1 {
+        design.groups = [DesignGroup.new(DesignGroupId.new(1), "Drawing", layers.elements.map { e => e.id })]
+    }
+    let issues = design.issues()
+    if !issues.is_empty() {
+        if issues[0] is .TooLarge { .. } { fail svg_big("the drawing is too large for a title") }
+        fail svg_bad("the title's number or name is unusable")
+    }
+    SvgTitle { design, warnings: layers.warnings.clone() }
+}
+
+const MAX_DESIGN_SIDE_PX: u32 = 8_192
+
+/// Edits that add a file to a design inside `box`, on top of what is there.
+/// They are one step, so one undo takes the whole drawing away again.
+pub fn TitleDesign.svg_edits(design: TitleDesign, data: [u8], name: str, box: Bounds, layering: SvgLayering)
+    -> (Vec<DesignEdit>, Vec<SvgWarning>) fails { SvgError } {
+    let nodes = svg_file(data)?
+    let view = svg_view(nodes[0], svg_side(nodes[0], "width")?, svg_side(nodes[0], "height")?)?
+    let first: u64 = 1
+    let z: i32 = 0
+    for e in design.template.elements {
+        first = std.num.max(first, e.id.value.saturating_add(1))
+        z = std.num.max(z, e.z_index)
+    }
+    let layers = layers_of(nodes, view, box, layering, ElementId.new(first), z, MAX_DESIGN_EDITS - 1, TitleAssets.empty(), true)?
+    let edits: Vec<DesignEdit> = layers.elements.map { e => DesignEdit.PutElement { element: e.clone() } }
+    if layers.elements.len() > 1 {
+        edits.push(.PutGroup { group: DesignGroup.new(design.next_group(), name, layers.elements.map { e => e.id }) })
+    }
+    (edits, layers.warnings.clone())
+}
+
+/// The elements of a file in the middle of a canvas: at its own size, or
+/// smaller if it would not fit. Numbers count from 1.
+pub fn svg_centered(data: [u8], width: u32, height: u32, layering: SvgLayering) -> SvgLayers fails { SvgError } {
+    let nodes = svg_file(data)?
+    let view = svg_view(nodes[0], svg_side(nodes[0], "width")?, svg_side(nodes[0], "height")?)?
+    if width == 0 || height == 0 || width > MAX_DESIGN_SIDE_PX || height > MAX_DESIGN_SIDE_PX { fail svg_big("the canvas is out of range") }
+    let scale = std.f64.min(1.0, std.f64.min(width.to_f64() / view.natural_width, height.to_f64() / view.natural_height))
+    let w = std.num.min(std.num.max(round_dim(view.natural_width * scale), 1), width)
+    let h = std.num.min(std.num.max(round_dim(view.natural_height * scale), 1), height)
+    layers_of(nodes, view, Bounds.new(((width - w) / 2).to_i32(), ((height - h) / 2).to_i32(), w, h), layering, ElementId.new(1), 0, MAX_DESIGN_EDITS - 1, TitleAssets.empty(), true)?
+}
+
+fn svg_file(data: [u8]) -> Vec<XamlNode> fails { SvgError } {
+    if data.len() == 0 { fail svg_bad("the file is empty") }
+    if data.len() > MAX_SVG_FILE_BYTES { fail svg_big("the file has more than ${MAX_SVG_FILE_BYTES} bytes") }
+    let nodes = svg_nodes(data) catch { e => fail svg_error(e) }
+    if nodes[0].name != "svg" || nodes[0].space != .Svg { fail svg_bad("the file is not an SVG drawing") }
+    move nodes
+}
+
+/// One object with the groups around it, outermost first.
+struct SvgObject {
+    around: Vec<u64>
+    node: u64
+}
+
+fn svg_draws(node: XamlNode) -> bool {
+    node.space == .Svg && node.name is "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "g" | "a" | "svg" | "use" | "text" | "image"
+}
+
+/// Whether the element's children look the same when it is taken apart.
+fn svg_plain(node: XamlNode) -> bool {
+    if !((svg_attr(node, "opacity") ?? "1") is "1" | "1.0") { return false }
+    for rule in std.text.split(svg_attr(node, "style") ?? "", ";") { if rule.trim().starts_with("opacity") { return false } }
+    // These are measured over everything in the group.
+    for name in ["clip-path", "mask", "filter"] { if (svg_declared(node, name) ?? "none") != "none" { return false } }
+    true
+}
+
+fn svg_inside(nodes: [XamlNode], around: [u64], index: u64) -> Vec<SvgObject> {
+    let out: Vec<SvgObject> = []
+    for i in index + 1..nodes[index].end {
+        if nodes[i].parent == .Some(index) && svg_draws(nodes[i]) { out.push(SvgObject { around: around.to_vec(), node: i }) }
+    }
+    out
+}
+
+fn layers_of(
+    given: Vec<XamlNode>, view: VectorView, box: Bounds, layering: SvgLayering, first: ElementId, z: i32, most: u64, fonts: TitleAssets, editable: bool,
+)
+    -> SvgLayers fails { SvgError } {
+    // The whole file is read first, so nothing unsafe hides in a part that
+    // is left out below.
+    let nodes = given.clone()
+    let sheets = svg_apply_sheets(mut nodes)?
+    let art = build_svg(nodes.clone(), fonts)?
+    let out = SvgLayers { elements: [], warnings: sheets }
+    for w in art.warnings { if !out.warnings.contains(w) { out.warnings.push(w.clone()) } }
+    if box.width == 0 || box.height == 0 { fail svg_bad("the box is empty") }
+    let place = view.fit(box.x.to_f64(), box.y.to_f64(), box.width.to_f64(), box.height.to_f64())
+    let w = SvgWriter { nodes: nodes.clone(), view, wanted: svg_wanted(nodes), refs: [], done: Map.new(), out: std.bytes.Bytes.new() }
+    let queue: Vec<SvgObject> = []
+    if layering == .PerObject && svg_plain(nodes[0]) {
+        queue = svg_inside(nodes, [], 0)
+        // A single group around everything says nothing by itself.
+        while queue.len() == 1 && nodes[queue[0].node].name is "g" | "a" && svg_plain(nodes[queue[0].node]) {
+            queue = w.opened(queue[0])
+        }
+        if queue.len() > most { queue = [] }
+    }
+    if queue.is_empty() { queue = [SvgObject { around: [], node: 0 }] }
+    let at: u64 = 0
+    while at < queue.len() {
+        let node = queue[at].node
+        if editable && nodes[node].name == "text" {
+            let id = ElementId.new(first.value + out.elements.len())
+            if svg_text_element(nodes, queue[at].around, node, view, place, fonts, id, w.name(node))? is .Some(found) {
+                let element = found.clone()
+                element.z_index = z
+                out.elements.push(element)
+                at += 1
+                continue
+            }
+        }
+        let text = w.layer(queue[at], view)
+        let name = w.name(node)
+        let part = check_part(text, fonts) catch { e => {
+            // Too much for one element: take a plain group apart instead.
+            if !(e is .Limit { .. }) || layering == .One || !(nodes[node].name is "g" | "a" | "svg") || !svg_plain(nodes[node]) ||
+                nodes[node].name == "svg" && node != 0 { fail e }
+            let inner = w.opened(queue[at])
+            if inner.is_empty() || queue.len() + inner.len() > most { fail e }
+            let next: Vec<SvgObject> = []
+            for i in 0..queue.len() {
+                if i == at { for o in inner { next.push(SvgObject { around: o.around.clone(), node: o.node }) } }
+                else { next.push(SvgObject { around: queue[i].around.clone(), node: queue[i].node }) }
+            }
+            queue = next
+            continue
+        } }
+        at += 1
+        let page = PixelBox { x0: box.x.to_i64(), y0: box.y.to_i64(), x1: box.x.to_i64() + box.width.to_i64(), y1: box.y.to_i64() + box.height.to_i64() }
+        // Without its font, how far text reaches is not known.
+        let shown = if part.text && fonts.fonts.is_empty() { page } else { part.pixels(place)?.and(page) }
+        if shown.is_empty() {
+            if out.warnings.len() < MAX_SVG_WARNINGS { out.warnings.push(.EmptyObject { name }) }
+            continue
+        }
+        // The same picture, with the view cut to the pixels it covers.
+        let cut = VectorView {
+            x: (shown.x0.to_f64() - place.e) / place.a, y: (shown.y0.to_f64() - place.f) / place.d,
+            width: shown.width().to_f64() / place.a, height: shown.height().to_f64() / place.d, stretch: true, ..view
+        }
+        // As many of the file's own pixels as before.
+        let screen = view.screen()
+        cut.natural_width = cut.width * screen.a
+        cut.natural_height = cut.height * screen.d
+        let svg = w.layer(queue[at - 1], cut)
+        let _ = check_part(svg, fonts)?
+        let element = Element.new_drawing(ElementId.new(first.value + out.elements.len()), name,
+            Bounds.new(shown.x0.to_i32(), shown.y0.to_i32(), shown.width().to_u32(), shown.height().to_u32()), svg)
+        element.z_index = z
+        out.elements.push(element)
+    }
+    if out.elements.is_empty() { fail svg_bad("the file draws nothing") }
+    out
+}
+
+fn check_part(text: str, fonts: TitleAssets) -> VectorArt fails { SvgError } {
+    // Room for the longer numbers of the cut view.
+    if std.json.encode(text).len() + 128 > MAX_SVG_LAYER_BYTES { fail svg_big("one object has too much detail for a title") }
+    read_svg(std.bytes.of_str(text), fonts)?
+}
+
+/// The canvas pixels everything in the drawing can touch.
+fn VectorArt.pixels(art: VectorArt, place: Affine) -> PixelBox fails { SvgError } {
+    let all: Option<PixelBox> = .None
+    let clips: Vec<PixelBox> = []
+    let hidden: u64 = 0
+    for op in art.ops {
+        if op is .Mask { hidden += 1 }
+        if op is .Masked { .. } { hidden -= 1 }
+        if hidden > 0 { continue }
+        if op is .Clip { .. } {
+            let box = edge_box(op.edges(place, art.view.screen(), false) ?? [])
+            clips.push(if clips.is_empty() { box } else { box.and(clips[clips.len() - 1]) })
+        }
+        if op is .Unclip { clips.truncate(clips.len() - 1) }
+        if op is .Close { effect: .Some(i), .. } {
+            // A shadow reaches past what throws it.
+            let box = edge_box(art.effects[i].edges(place))
+            if !clips.is_empty() { box = box.and(clips[clips.len() - 1]) }
+            all = joined(all, box)
+        }
+        let .Part { part } = op else { continue }
+        for stroked in [false, true] {
+            if (if stroked { part.stroke } else { part.fill }) is .None { continue }
+            let box = edge_box(part.edges(place, art.view.screen(), stroked)?)
+            if !clips.is_empty() { box = box.and(clips[clips.len() - 1]) }
+            all = joined(all, box)
+        }
+    }
+    all ?? PixelBox { x0: 0, y0: 0, x1: 0, y1: 0 }
+}
+
+/// The smallest box around both.
+fn joined(all: Option<PixelBox>, box: PixelBox) -> Option<PixelBox> {
+    if box.is_empty() { return all }
+    let .Some(a) = all else { return .Some(box) }
+    .Some(PixelBox { x0: std.num.min(a.x0, box.x0), y0: std.num.min(a.y0, box.y0), x1: std.num.max(a.x1, box.x1), y1: std.num.max(a.y1, box.y1) })
+}
+
+// ------------------------------- writing -------------------------------
+
+/// The ids that something in the file refers to.
+fn svg_wanted(nodes: [XamlNode]) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    for node in nodes {
+        for a in node.attrs {
+            if a.name == "href" && a.value.trim().starts_with("#") { out.insert(a.value.trim()[1..a.value.trim().len()].clone(), true) }
+            for id in svg_urls(a.value) { out.insert(id.clone(), true) }
+        }
+    }
+    out
+}
+
+/// The ids in every `url(#id)`.
+fn svg_urls(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest: str = text.clone()
+    while true {
+        let at = std.text.find(rest, "url(") catch { _ => break }
+        rest = rest[at + 4..rest.len()].clone()
+        let close = std.text.find(rest, ")") catch { _ => break }
+        let part: str = rest[0..close].clone()
+        let bare = part.replace("\"", "")
+        let id = bare.replace("'", "")
+        id = id.trim().clone()
+        if id.starts_with("#") { out.push(id[1..id.len()].clone()) }
+    }
+    out
+}
+
+struct SvgWriter {
+    nodes: Vec<XamlNode>
+    view: VectorView
+    wanted: Map<str, bool>
+    /// Ids the text written so far refers to.
+    refs: Vec<str>
+    done: Map<u64, bool>
+    out: std.bytes.Bytes
+}
+
+fn SvgWriter.opened(w: SvgWriter, object: SvgObject) -> Vec<SvgObject> {
+    let around = object.around.clone()
+    if object.node != 0 { around.push(object.node) }
+    svg_inside(w.nodes, around, object.node)
+}
+
+/// What an operator would call the element, at most 128 bytes.
+fn SvgWriter.name(w: SvgWriter, index: u64) -> str {
+    let node = w.nodes[index]
+    let name: str = ""
+    for a in node.attrs { if a.space == .Foreign && a.name == "label" { name = psd_clean_name(a.value) } }
+    if name.is_empty() && index + 2 < w.nodes.len() && index + 1 < node.end && w.nodes[index + 1].name == "title" { name = psd_clean_name(w.nodes[index + 2].text) }
+    if name.is_empty() { name = psd_clean_name(svg_attr(node, "id") ?? "") }
+    if name.is_empty() { return if index == 0 { "Drawing" } else { "${node.name} ${index}" } }
+    let kept: str = ""
+    for ch: u32 in name.chars() {
+        let next = "${kept}${std.text.from_scalar(ch)}"
+        if next.len() > 120 { break }
+        kept = next
+    }
+    kept
+}
+
+/// A document that draws one object the way the whole file does.
+fn SvgWriter.layer(mut w: SvgWriter, object: SvgObject, view: VectorView) -> str {
+    w.refs = []
+    w.done = Map.new()
+    w.out = std.bytes.Bytes.new()
+    for i in object.around { w.open(i, "g") }
+    if object.node == 0 {
+        for i in svg_inside(w.nodes, [], 0) { w.node(i.node) }
+    } else { w.node(object.node) }
+    for _ in object.around { w.out.push_str("</g>") }
+    let body = std.bytes.Bytes.into_str_lossy(std.mem.replace(mut w.out, std.bytes.Bytes.new()))
+    // What the object refers to, and what that refers to in turn.
+    let at: u64 = 0
+    while at < w.refs.len() {
+        let id = w.refs[at].clone()
+        at += 1
+        for i in 0..w.nodes.len() {
+            if svg_attr(w.nodes[i], "id") != .Some(id.clone()) { continue }
+            if !w.done.contains(i) { w.node(i) }
+            break
+        }
+    }
+    let defs = std.bytes.Bytes.into_str_lossy(std.mem.replace(mut w.out, std.bytes.Bytes.new()))
+    w.head(0)
+    let look = std.bytes.Bytes.into_str_lossy(std.mem.replace(mut w.out, std.bytes.Bytes.new()))
+    let v = w.view
+    let align = svg_align(view)
+    let box = "viewBox='${view.x} ${view.y} ${view.width} ${view.height}' preserveAspectRatio='${align}'"
+    // Strokes that keep their width need to know how large a pixel is.
+    if body.contains("non-scaling-stroke") { box = "width='${view.natural_width}' height='${view.natural_height}' ${box}" }
+    let inner = if defs.is_empty() { body.clone() } else { "<defs>${defs}</defs>${body}" }
+    // Percentages count from the file's own view, which stays as it was.
+    if inner.contains("%") || inner.contains("userSpaceOnUse") {
+        let old = "${v.x} ${v.y} ${v.width} ${v.height}"
+        inner = "<svg x='${v.x}' y='${v.y}' width='${v.width}' height='${v.height}' viewBox='${old}' overflow='visible'>${inner}</svg>"
+    }
+    "<svg xmlns='http://www.w3.org/2000/svg' ${box}${look}>${inner}</svg>"
+}
+
+fn svg_align(v: VectorView) -> str {
+    if v.stretch { return "none" }
+    let x = if v.align_x == 0.0 { "xMin" } else if v.align_x == 1.0 { "xMax" } else { "xMid" }
+    let y = if v.align_y == 0.0 { "YMin" } else if v.align_y == 1.0 { "YMax" } else { "YMid" }
+    "${x}${y} ${if v.slice { "slice" } else { "meet" }}"
+}
+
+fn svg_kept_property(name: str) -> bool {
+    name is "fill" | "stroke" | "color" | "fill-opacity" | "stroke-opacity" | "opacity" | "fill-rule" | "stroke-width" | "stroke-miterlimit"
+        | "stroke-linecap" | "stroke-linejoin" | "stroke-dasharray" | "stroke-dashoffset" | "display" | "visibility" | "stop-color" | "stop-opacity" | "overflow"
+        | "clip-path" | "clip-rule" | "mask" | "mask-type" | "filter" | "vector-effect" | "font-family" | "font-size" | "font-weight" | "letter-spacing"
+        | "text-anchor" | "white-space" | "image-rendering" | "flood-color" | "flood-opacity" | "color-interpolation-filters"
+}
+
+fn svg_kept_geometry(name: str) -> bool {
+    name is "d" | "x" | "y" | "width" | "height" | "rx" | "ry" | "r" | "cx" | "cy" | "x1" | "y1" | "x2" | "y2" | "points" | "transform" | "viewBox"
+        | "preserveAspectRatio" | "fx" | "fy" | "offset" | "gradientUnits" | "gradientTransform" | "spreadMethod"
+        | "clipPathUnits" | "maskUnits" | "maskContentUnits" | "patternUnits" | "patternContentUnits" | "patternTransform" | "filterUnits" | "primitiveUnits"
+        | "dx" | "dy" | "in" | "in2" | "result" | "stdDeviation" | "operator" | "mode" | "type" | "values"
+}
+
+fn SvgWriter.attr(mut w: SvgWriter, name: str, value: str) {
+    w.out.push_str(" ${name}='")
+    w.escaped(value.trim())
+    w.out.push_str("'")
+}
+
+fn SvgWriter.escaped(mut w: SvgWriter, value: str) {
+    for ch: u32 in value.chars() {
+        if ch == '&' { w.out.push_str("&amp;") } else if ch == '<' { w.out.push_str("&lt;") } else if ch == 39 { w.out.push_str("&apos;") }
+        else { let _ = w.out.push_scalar(if ch < 32 { 32 } else { ch }) }
+    }
+}
+
+/// The element's attributes, as far as they are understood. The root's size
+/// and view are written apart.
+fn SvgWriter.head(mut w: SvgWriter, index: u64) {
+    let node = w.nodes[index].clone()
+    for a in node.attrs {
+        if a.name == "href" && a.space is .Plain | .Xlink && a.value.trim().starts_with("#") && node.name != "a" {
+            w.refs.push(a.value.trim()[1..a.value.trim().len()].clone())
+            w.attr("href", a.value)
+            continue
+        }
+        if a.name == "href" && a.space is .Plain | .Xlink && node.name == "image" {
+            w.attr("href", a.value)
+            continue
+        }
+        if a.space == .Xml && a.name == "space" { w.attr("xml:space", a.value) }
+        if a.space != .Plain { continue }
+        if a.name == "id" {
+            if index != 0 && w.wanted.contains(a.value.trim()) { w.attr("id", a.value) }
+        } else if a.name == "style" {
+            let kept: str = ""
+            for rule in std.text.split(a.value, ";") {
+                let colon = std.text.find(rule, ":") catch { _ => continue }
+                if !svg_kept_property(rule[0..colon].trim()) { continue }
+                if !kept.is_empty() { kept.push(";") }
+                kept.push(rule.trim())
+            }
+            if !kept.is_empty() {
+                for id in svg_urls(kept) { w.refs.push(id.clone()) }
+                w.attr("style", kept)
+            }
+        } else if svg_kept_property(a.name) || (index != 0 && svg_kept_geometry(a.name)) {
+            for id in svg_urls(a.value) { w.refs.push(id.clone()) }
+            w.attr(a.name, a.value)
+        }
+    }
+}
+
+fn SvgWriter.open(mut w: SvgWriter, index: u64, name: str) {
+    w.done.insert(index, true)
+    w.out.push_str("<${name}")
+    w.head(index)
+    w.out.push_str(">")
+}
+
+fn SvgWriter.in_text(w: SvgWriter, index: u64) -> bool {
+    let at = index
+    while w.nodes[at].parent is .Some(p) {
+        if w.nodes[p].name == "text" { return true }
+        at = p
+    }
+    false
+}
+
+/// The element and what is inside it. Links become plain groups.
+fn SvgWriter.node(mut w: SvgWriter, index: u64) {
+    let node = w.nodes[index].clone()
+    let kept = svg_draws(node) || (node.space == .Svg && node.name is "defs" | "symbol" | "linearGradient" | "radialGradient" | "stop" | "tspan"
+        | "clipPath" | "mask" | "pattern" | "filter" | "feGaussianBlur" | "feOffset" | "feFlood" | "feMerge" | "feMergeNode" | "feBlend" | "feComposite"
+        | "feColorMatrix" | "feDropShadow")
+    if !kept {
+        // Only letters matter; the rest is how the file is laid out.
+        if node.name.is_empty() && node.parent is .Some(p) && w.nodes[p].space == .Svg && w.nodes[p].name is "text" | "tspan" | "a" { w.escaped(node.text) }
+        return
+    }
+    let name = if node.name == "a" { if w.in_text(index) { "tspan" } else { "g" } } else { node.name.clone() }
+    w.open(index, name)
+    let i = index + 1
+    while i < node.end {
+        w.node(i)
+        i = w.nodes[i].end
+    }
+    w.out.push_str("</${name}>")
+}

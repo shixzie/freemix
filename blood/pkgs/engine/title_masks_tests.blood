@@ -1,0 +1,56 @@
+namespace freemix.engine
+
+test "title masks: masks and drawings survive the project record, and other records keep their bytes" {
+    let design = tde_preset(.LowerThird)
+    let before = std.json.encode(save_title_design(design)?)
+    assert !before.contains("mask")
+    let box = freemix.titles.Bounds.new(-5, 6, 70, 80)
+    let first = design.template.elements[0].id
+    design.template.elements.push(freemix.titles.Element.new_drawing(freemix.titles.ElementId.new(30), "Logo", box, "<svg viewBox='0 0 2 2'><rect width='1' height='1'/></svg>"))
+    let n = design.template.elements.len() - 1
+    design.template.elements[n].masks = [
+        freemix.titles.ElementMask { source: .Shape { shape: .Rectangle { radius_px: 7 }, bounds: box }, invert: true, feather_px: 9, fixed: false },
+        freemix.titles.ElementMask { source: .Shape { shape: .Ellipse, bounds: box }, invert: false, feather_px: 0, fixed: true },
+        freemix.titles.ElementMask { source: .Shape { shape: .Path { d: "M0 0H5V5z", width: 5, height: 6, even_odd: true }, bounds: box }, invert: false, feather_px: 0, fixed: false },
+        freemix.titles.ElementMask.element(first),
+    ]
+    let group = freemix.titles.DesignGroup.new(design.next_group(), "Window", [freemix.titles.ElementId.new(30)])
+    group.mask = .Some(freemix.titles.ElementMask { source: .Shape { shape: .Ellipse, bounds: box }, invert: false, feather_px: 3, fixed: false })
+    design.groups.push(group)
+    assert design.issues().is_empty()
+    let record = save_title_design(design)?
+    record.validate()?
+    let back = std.json.decode<freemix.model.SavedTitleDesign>(std.json.encode(record))?
+    assert back == record && live_title_design(back) == .Some(design)
+}
+
+test "title masks: a saved design refuses masks a title could not draw" {
+    let design = tde_preset(.LowerThird)
+    let base = save_title_design(design)?
+    let id = base.elements[0].id.value
+    let other = base.elements[1].id.value
+    let bad: Vec<freemix.model.SavedDesignMaskSource> = [
+        .Rectangle { x: 0, y: 0, width: 0, height: 5, radius_px: 0 }, .Rectangle { x: 0, y: 0, width: 5, height: 5, radius_px: 3 },
+        .Ellipse { x: 70_000, y: 0, width: 5, height: 5 }, .Path { x: 0, y: 0, width: 5, height: 5, d: "", path_width: 1, path_height: 1, even_odd: false },
+        .Element { id: freemix.model.SavedTitleElement { value: 9_999 } }, .Element { id: freemix.model.SavedTitleElement { value: id } },
+    ]
+    for source in bad {
+        let record = base.clone()
+        record.elements[0].masks = [freemix.model.SavedDesignMask { source: source.clone() }]
+        assert (try record.validate()).is_err()
+    }
+    // Two elements cannot mask each other, and the count is bounded.
+    let record = base.clone()
+    record.elements[0].masks = [freemix.model.SavedDesignMask { source: .Element { id: freemix.model.SavedTitleElement { value: other } } }]
+    record.validate()?
+    record.elements[1].masks = [freemix.model.SavedDesignMask { source: .Element { id: freemix.model.SavedTitleElement { value: id } } }]
+    assert (try record.validate()).is_err()
+    let many = base.clone()
+    for _ in 0..5u64 { many.elements[0].masks.push(freemix.model.SavedDesignMask { source: .Ellipse { x: 0, y: 0, width: 5, height: 5 } }) }
+    assert (try many.validate()).is_err()
+    for svg in ["", std.text.repeat("x", 32_769)] {
+        let drawn = base.clone()
+        drawn.elements[0].kind = .Drawing { svg: svg.clone() }
+        assert (try drawn.validate()).is_err()
+    }
+}

@@ -88,6 +88,9 @@ pub extern service OutputKit {
     priv fn release_on_close(win: Ref, flag: bool);
     @objc("contentView")
     priv fn content(win: Ref) -> Ref;
+    /// 0 is left to right, 1 right to left.
+    @objc("setUserInterfaceLayoutDirection:")
+    priv fn direction(view: Ref, direction: i64);
     @objc("bounds")
     priv fn bounds(view: Ref) -> Box;
     @objc("center")

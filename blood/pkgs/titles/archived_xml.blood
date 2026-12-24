@@ -16,6 +16,8 @@ const MAX_XAML_NAME: u64 = 256
 const XAML_WPF: str = "http://schemas.microsoft.com/winfx/2006/xaml/presentation"
 const XAML_LANGUAGE: str = "http://schemas.microsoft.com/winfx/2006/xaml"
 const XAML_DESIGN: str = "http://schemas.microsoft.com/expression/blend/2008"
+const SVG_SPACE: str = "http://www.w3.org/2000/svg"
+const XLINK_SPACE: str = "http://www.w3.org/1999/xlink"
 const XAML_COMPAT: str = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 
 @derive(Copy, Eq, Show)
@@ -26,6 +28,8 @@ enum XamlSpace {
     Language
     Design
     Compat
+    Svg
+    Xlink
     /// `xml:` attributes.
     Xml
     /// Anything else, including `clr-namespace:` classes.
@@ -62,6 +66,9 @@ struct XamlReader {
     open: Vec<u64>
     names: Vec<str>
     scopes: Vec<XamlScope>
+    /// Reading a drawing: its namespaces have names, and a DOCTYPE without
+    /// declarations, which nothing here would fetch, is passed over.
+    drawing: bool = false
 }
 
 /// Where the document begins, after a UTF-8 byte order mark.
@@ -242,7 +249,8 @@ fn XamlReader.element(mut r: XamlReader, data: [u8]) fails { ArchivedError } {
         if key == "xmlns" || key.starts_with("xmlns:") {
             if r.scopes.len() >= MAX_XAML_SCOPES { fail arch_big("there are too many namespaces") }
             let prefix: str = if key == "xmlns" { "" } else { key[6..key.len()].clone() }
-            r.scopes.push(XamlScope { depth, prefix, space: xaml_known_space(value) })
+            let known = if r.drawing && value == SVG_SPACE { XamlSpace.Svg } else if r.drawing && value == XLINK_SPACE { XamlSpace.Xlink } else { xaml_known_space(value) }
+            r.scopes.push(XamlScope { depth, prefix, space: known })
         }
         raw.push((key, value))
     }
@@ -265,8 +273,19 @@ fn XamlReader.element(mut r: XamlReader, data: [u8]) fails { ArchivedError } {
 /// The document as a flat list: node 0 is the root, parents precede children.
 fn xaml_read(data: [u8]) -> Vec<XamlNode> fails { ArchivedError } {
     if data.len() > MAX_XAML_BYTES { fail arch_big("XAML files may have at most ${MAX_XAML_BYTES} bytes") }
-    let r = XamlReader { at: xaml_start(data), nodes: [], open: [], names: [], scopes: [] }
-    if xaml_at(data, r.at, "<?xml") {
+    xaml_nodes(data, XamlReader { at: xaml_start(data), nodes: [], open: [], names: [], scopes: [] })?
+}
+
+/// The same for an SVG document. Without a namespace it is taken as SVG.
+fn svg_nodes(data: [u8]) -> Vec<XamlNode> fails { ArchivedError } {
+    let plain = XamlScope { depth: 0, prefix: "", space: .Svg }
+    let link = XamlScope { depth: 0, prefix: "xlink", space: .Xlink }
+    xaml_nodes(data, XamlReader { at: xaml_start(data), nodes: [], open: [], names: [], scopes: [plain, link], drawing: true })?
+}
+
+fn xaml_nodes(data: [u8], move from: XamlReader) -> Vec<XamlNode> fails { ArchivedError } {
+    let r = move from
+    if xaml_at(data, r.at, "<?xml") && !xaml_at(data, r.at, "<?xml-") {
         let end = xaml_find(data, r.at, "?>")?
         let head = std.text.ascii_lower_str(xaml_utf8(data[r.at..end])?)
         if head.contains("encoding") && !head.contains("utf-8") && !head.contains("ascii") { fail arch_no("an encoding other than UTF-8") }
@@ -277,8 +296,8 @@ fn xaml_read(data: [u8]) -> Vec<XamlNode> fails { ArchivedError } {
             let from = r.at
             while r.at < data.len() && data[r.at] != 60 { r.at += 1 }
             let text = xaml_decode(data, from, r.at)?
-            if !r.open.is_empty() { let _ = r.add(.Plain, "", text, [])? }
-            else if !text.trim().is_empty() { fail arch_bad("there is text outside the root element") }
+            if !r.open.is_empty() && !(r.drawing && text.trim().is_empty()) { let _ = r.add(.Plain, "", text, [])? }
+            else if r.open.is_empty() && !text.trim().is_empty() { fail arch_bad("there is text outside the root element") }
         } else if xaml_at(data, r.at, "<!--") {
             r.at = xaml_find(data, r.at + 4, "-->")? + 3
         } else if xaml_at(data, r.at, "<![CDATA[") {
@@ -286,6 +305,12 @@ fn xaml_read(data: [u8]) -> Vec<XamlNode> fails { ArchivedError } {
             let end = xaml_find(data, r.at + 9, "]]>")?
             let _ = r.add(.Plain, "", xaml_utf8(data[r.at + 9..end])?, [])?
             r.at = end + 3
+        } else if r.drawing && r.nodes.is_empty() && xaml_at(data, r.at, "<!DOCTYPE") {
+            let end = xaml_find(data, r.at, ">")?
+            for i in r.at..end { if data[i] == 91 { fail arch_no("a document type with its own declarations") } }
+            r.at = end + 1
+        } else if r.drawing && xaml_at(data, r.at, "<?") && !xaml_at(data, r.at, "<?xml-stylesheet") {
+            r.at = xaml_find(data, r.at + 2, "?>")? + 2
         } else if xaml_at(data, r.at, "<!") {
             fail arch_no("a document type declaration")
         } else if xaml_at(data, r.at, "<?") {

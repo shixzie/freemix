@@ -16,6 +16,7 @@ pub fn grade_preview_draft(show: freemix.engine.ShowState, caller: freemix.ingre
     if grade_desk_access(caller).is_err() { return .Err(.Denied) }
     if (try request.validate()).is_err() { return .Err(.Invalid) }
     if grade_desk_known(show, request.target).is_err() { return .Err(.UnknownTarget) }
+    if grade_desk_lut(show, request.values).is_err() { return .Err(.Invalid) }
     if !caller.role.allows_edit() && grade_preview_hides(show, request.target) { return .Err(.Hidden) }
     .Ok(GradePreviewDraft { target: grade_desk_engine_target(request.target), values: grade_desk_model_values(request.values) })
 }

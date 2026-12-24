@@ -106,9 +106,9 @@ priv layer OmtCabled: freemix.network.OmtLink needs { OmtCables } {
 }
 
 test "omt peer: the live layer carries Program back into an input with sound and tally" {
-    provide { OmtCables.Memory, freemix.metal.MetalCompositor.Unavailable } {
+    provide { OmtCables.Memory, OmtWork.Off, freemix.metal.MetalCompositor.Unavailable } {
         provide { OmtCabled, PictureRenderer.Local } {
-            provide { OmtPeers.Live("studio") } {
+            provide { OmtPeers.Live("studio", false) } {
                 let p = iso_project()?
                 let show = freemix.engine.from_project(p)?
                 let id = p.inputs[2].id
@@ -144,7 +144,7 @@ test "omt peer: the live layer carries Program back into an input with sound and
 }
 
 test "omt peer: one refused listener closes the others" {
-    provide { OmtCables.Memory } { provide { OmtCabled } { provide { OmtPeers.Live("studio") } {
+    provide { OmtCables.Memory, OmtWork.Off } { provide { OmtCabled } { provide { OmtPeers.Live("studio", false) } {
         let .Ok(launch) = omt_args(["--omt-output", "1=127.0.0.1:6400", "--omt-output", "2=127.0.0.1:6401"]) else { assert false; return }
         OmtCables.block(6_401)
         assert (try OmtPeers.start(launch)) is .Err(.Listen)
@@ -154,5 +154,69 @@ test "omt peer: one refused listener closes the others" {
         assert OmtPeers.output_health(2).port == 6_401 && OmtCables.open() == (0, 2)
         OmtPeers.close()
         assert OmtCables.open() == (0, 0)
+    } } }
+}
+
+priv fn omt_wide_picture(shade: u8) -> freemix.types.RawVideo {
+    freemix.types.RawVideo {
+        data: Vec.filled(64 * 48 * 4, shade)
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: 64, height: 48 }, rate: freemix.types.FrameRate { num: 30, den: 1 },
+            pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED,
+        }
+        pts_ns: 0, duration_ns: 0,
+    }
+}
+
+/// Sends one flat picture out as `mode` and takes it back in, by a worker.
+priv fn omt_around(mode: str) -> Option<freemix.types.RawVideo>
+    needs { OmtPeers, OmtWork, std.tasks.Tasks } fails { OmtStartError } {
+    let .Ok(launch) = omt_args([
+        "--omt-input", "5=127.0.0.1:6400", "--omt-output", "program=127.0.0.1:6400", "--omt-output-mode", "program=${mode}",
+    ]) else { return .None }
+    OmtPeers.start(launch)?
+    scope {
+        let worker = fork { omt_worker() }
+        let seen: Option<freemix.types.RawVideo> = .None
+        let now: u64 = 0
+        while seen.is_none() && now < 5_000_000 {
+            OmtPeers.pump_once(now)
+            if OmtPeers.wanted(0).0 { let _ = OmtPeers.show(0, omt_wide_picture(90)) }
+            if OmtPeers.picture(5) is .Some(p) { seen = .Some(p.clone()) }
+            now += 1
+        }
+        OmtWork.close()
+        if std.tasks.Task.join(move worker).is_err() { return .None }
+        seen
+    }
+}
+
+test "omt peer: VMX pictures go out and come in through the workers" {
+    provide { OmtCables.Memory, OmtWork.Live, std.tasks.PoolTasks } { provide { OmtCabled } { provide { OmtPeers.Live("studio", true) } {
+        let .Some(p) = omt_around("vmx")? else { assert false; return }
+        assert p.format.dims.width == 64 && p.data.len() == 64 * 48 * 4
+        for i in 0..p.data.len() { assert p.data[i] >= (if i % 4 == 3 { 255u8 } else { 88 }) && (i % 4 == 3 || p.data[i] <= 92) }
+        // Closed workers leave the link itself running.
+        OmtPeers.pump_once(6_000_000)
+        assert OmtPeers.input_health(5).unsupported == 0 && OmtWork.next() is .None
+        OmtPeers.close()
+    } } }
+}
+
+test "omt peer: a 10-bit picture reaches the show with all of its bits" {
+    provide { OmtCables.Memory, OmtWork.Live, std.tasks.PoolTasks } { provide { OmtCabled } { provide { OmtPeers.Live("studio", true) } {
+        let .Some(p) = omt_around("vmx10-alpha")? else { assert false; return }
+        assert p.format.pixel == .Ayuv64 && p.data.len() == 64 * 48 * 8
+        // The rest of the show may still ask for 8 bits.
+        let flat = freemix.live_video.frame_codes(p.clone())?
+        assert flat.format.pixel == .Rgba8 && flat.data.len() == 64 * 48 * 4
+        for i in 0..flat.data.len() { assert flat.data[i] >= 88 && flat.data[i] <= 92 }
+        // And the show's input queue takes it as it is.
+        let show = freemix.engine.from_project(iso_project()?)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let queue = PictureDelay {}
+        deliver_picture(mut queue, mut frames, show.inputs[2], p.clone())?
+        assert frames.len() == 1 && frames[0].frame.format.pixel == .Ayuv64
+        OmtPeers.close()
     } } }
 }

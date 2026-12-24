@@ -1,0 +1,85 @@
+namespace freemix.control
+
+priv fn ogc_streams(ids: [u64]) -> Vec<freemix.protocol.WireOutputRef> {
+    let out: Vec<freemix.protocol.WireOutputRef> = []
+    for id in ids { out.push(.Stream { target: freemix.protocol.WireStreamTargetId { value: id } }) }
+    out
+}
+
+priv fn ogc_recorder() -> freemix.protocol.WireOutputRef { .Recorder { slot: freemix.protocol.WireRecorderSlot { value: 1 } } }
+
+priv fn ogc_group(key: str, action: freemix.protocol.OutputGroupAction, outputs: Vec<freemix.protocol.WireOutputRef>)
+    -> freemix.protocol.CommandMessage {
+    pc_cmd("cmd-${key}", key, .OutputGroup { operation: freemix.protocol.OutputGroupCommand { action, outputs: outputs.clone() } })
+}
+
+/// The compact words of an accepted group, or its refusal code.
+priv fn ogc_words(result: freemix.protocol.CommandResult) -> str {
+    match result {
+        .Accepted { outputs, .. } => std.text.join(outputs.map { row => row.token() }, " "),
+        .Rejected { code, .. } => "refused ${code}",
+    }
+}
+
+/// Arms the outputs as a daemon does at launch: streams 1 to 5 but not 4, and recorder 1.
+priv fn ogc_arm(mut core: ControlCore) {
+    let show = freemix.engine.authority_show(core.engine)
+    show.switcher.streams = []
+    for id in 1..=5 {
+        show.switcher.streams.push(freemix.switcher.StreamState { target: id, name: "S${id}", armed: id != 4, running: false })
+    }
+    show.switcher.recorders[0].armed = true
+    core.engine = freemix.engine.restore_authority(show, core.engine.state_epoch(), core.engine.revision(), core.engine.event_sequence(),
+        freemix.engine.export_receipts(core.engine))
+}
+
+test "output group: five publishers and a recorder are one revision and one receipt, also after a restart" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "group.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.demo(config)
+        ogc_arm(mut core)
+        let _ = save_control_project(mut core)?
+        let all = ogc_streams([1, 2, 3, 4, 5])
+        all.push(ogc_recorder())
+        let start = ogc_group("on", .Start, all)
+        let expected = "stream:1=started stream:2=started stream:3=started stream:4=not_armed stream:5=started recorder:1=started"
+        let first = control_submit_at(mut core, pc_caller(.Operator), start, 1)?
+        assert ogc_words(first) == expected && pc_accepted_revision(first) == 1 && core.revision() == 1
+        // The reply was lost: the same key gets the same answer and starts nothing.
+        let starts = freemix.engine.authority_show_view(core.engine).switcher.streams[0].starts
+        let second = control_submit_at(mut core, pc_caller(.Operator), start, 2)?
+        assert ogc_words(second) == expected && pc_accepted_revision(second) == 1 && core.revision() == 1
+        assert freemix.engine.authority_show_view(core.engine).switcher.streams[0].starts == starts
+        let stop = control_submit_at(mut core, pc_caller(.Operator), ogc_group("off", .Stop, ogc_streams([1, 2, 3, 4, 5])), 3)?
+        assert ogc_words(stop) == "stream:1=stopped stream:2=stopped stream:3=stopped stream:4=already_stopped stream:5=stopped"
+        let show = freemix.engine.authority_show(core.engine)
+        assert show.switcher.recorders[0].running && !(show.switcher.streams.any { s => s.running })
+
+        let back = recover_control_core(config, root)?
+        assert back.revision() == 2
+        let late = control_submit_at(mut back, pc_caller(.Operator), start, 4)?
+        assert ogc_words(late) == expected && pc_accepted_revision(late) == 1 && back.revision() == 2
+        assert !(freemix.engine.authority_show(back.engine).switcher.streams.any { s => s.running })
+    }
+}
+
+test "output group: a caller without the right, a bad list and a stale revision start nothing" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.demo(pc_config("group-no.freemix"))
+        ogc_arm(mut core)
+        for role in [freemix.protocol.Role.Viewer, .Replay] {
+            assert ogc_words(control_submit_at(mut core, pc_caller(role), ogc_group("a", .Start, ogc_streams([1])), 1)?).starts_with("refused")
+        }
+        let mixed = ogc_streams([1])
+        mixed.push(ogc_recorder())
+        assert ogc_words(control_submit_at(mut core, pc_caller(.Viewer), ogc_group("b", .Start, mixed), 1)?).starts_with("refused")
+        for outputs in [ogc_streams([]), ogc_streams([1, 1]), ogc_streams([1, 2, 3, 4, 5, 6, 7, 8])] {
+            assert ogc_words(control_submit_at(mut core, pc_caller(.Operator), ogc_group("c", .Start, outputs), 1)?).starts_with("refused")
+        }
+        let stale = ogc_group("d", .Start, ogc_streams([1]))
+        stale.expected_revision = .Some(9)
+        assert ogc_words(control_submit_at(mut core, pc_caller(.Operator), stale, 1)?).starts_with("refused")
+        assert core.revision() == 0 && !(freemix.engine.authority_show(core.engine).switcher.streams.any { s => s.running })
+    }
+}

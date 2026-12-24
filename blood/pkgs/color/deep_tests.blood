@@ -1,0 +1,48 @@
+namespace freemix.color
+
+test "deep rows equal the exact decoder for every curve, matrix, range and alpha" {
+    for transfer in [freemix.types.TransferFunction.Rec709, .Srgb, .Pq, .Hlg, .Gamma22, .Linear] {
+        for (matrix, primaries) in [(freemix.types.MatrixCoefficients.Bt709, freemix.types.ColorPrimaries.Rec709), (.Bt2020Ncl, .Rec2020)] {
+            for range in [freemix.types.SignalRange.Full, .Limited] {
+                for yuv in [true, false] {
+                    let color = freemix.types.ColorMetadata { primaries, transfer, matrix, range }
+                    let reader = DeepReader.new(color, yuv)
+                    let signal = FloatSignal.new(color, .Straight)
+                    let line: Vec<u8> = []
+                    let want: Vec<f32> = []
+                    let seed = 7u64
+                    for x in 0..512 {
+                        let v: [u32; 4] = [0, 0, 0, 0]
+                        for k in 0..4 {
+                            seed = seed * 48_271 % 2_147_483_647
+                            v[k] = (seed % 65_536).to_u32()
+                        }
+                        // Real chroma stays near the middle.
+                        if yuv { for k in 1..3 { v[k] = 32_768 - 4000 + v[k] % 8000 } }
+                        if x % 5 == 0 { v[3] = 0 } else if x % 2 == 0 { v[3] = 65_535 }
+                        let order: [u64; 4] = if yuv { [3, 0, 1, 2] } else { [0, 1, 2, 3] }
+                        for k in order { line.push((v[k] & 255).to_u8()); line.push((v[k] >> 8).to_u8()) }
+                        for k in 0..3 {
+                            let code = v[k].to_f32()
+                            want.push(if yuv && k > 0 { (code - 32_768.0) / (if range == .Full { 65535.0f32 } else { 57344.0 }) }
+                                else if range == .Full { code / 65535.0 } else { (code - 4096.0) / 56064.0 })
+                        }
+                        want.push(v[3].to_f32() / 65535.0)
+                    }
+                    if yuv { ycbcr_row_to_rgb(mut want, matrix) }
+                    signal.decode_row(mut want)
+                    let row: Vec<f32> = Vec.filled(2048, 9.0f32)
+                    reader.read_row(line, 0, 512, mut row)
+                    for i in 0..2048 {
+                        // 1 part in 5000 of the level, or 1e-5 of white.
+                        assert (row[i] - want[i]).abs() <= std.f32.max(1.0e-5, want[i].abs() * 2.0e-4)
+                    }
+                    // Half width picks whole pixels.
+                    let half: Vec<f32> = Vec.filled(1024, 9.0f32)
+                    reader.read_row(line, 0, 512, mut half)
+                    for x in 0..256 { for k in 0..4 { assert half[x * 4 + k] == row[x * 8 + k] } }
+                }
+            }
+        }
+    }
+}

@@ -1,14 +1,41 @@
 namespace freemix_cli_main
 
 // Keyframes of a scene or a title. A change replaces whole tracks and leaves
-// the rest. A key is [time, value, curve].
+// the rest. A key is [time, value, curve]. Colors are "#RRGGBBAA" values.
+
+/// One place of a key: a whole number, or the text of a color.
+@derive(Eq, Show)
+priv enum GxCell { Number(i64), Color(str) }
+
+impl std.Json for GxCell {
+    fn to_json(cell: Self, mut out: [u8], mut at: u64) {
+        match cell {
+            .Number(n) => std.Json.to_json<i64>(n, mut out, mut at),
+            .Color(text) => std.Json.to_json<str>(text, mut out, mut at),
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<GxCell>(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        while at < bytes.len() && (bytes[at] == 32 || (bytes[at] >= 9 && bytes[at] <= 13)) { at += 1 }
+        if at < bytes.len() && bytes[at] == 34 { return .Color(std.Json.from_json_at<str>(bytes, mut at, depth)?) }
+        .Number(std.Json.from_json_at<i64>(bytes, mut at, depth)?)
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "number or color", found: .Missing }
+    }
+}
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase", deny_unknown_fields: true)
 priv struct GxTrack {
     target: str
     property: str
-    keys: Vec<Vec<i64>>
+    keys: Vec<Vec<GxCell>>
 }
 
 @derive(std.Json)
@@ -47,6 +74,7 @@ priv struct GxTarget {
     tilt: i32
     opacity: u8
     crop: Option<freemix.protocol.AnimationCrop>
+    colors: Option<freemix.protocol.AnimationColors>
 }
 
 @derive(std.Json)
@@ -79,7 +107,7 @@ priv fn gx_animation_specs(mut out: Vec<AgentSpec>) {
         .Graphics, GX_READ, false, targets))
     let set = gx_owner_params()
     set.push(agent_param("tracks", .Array { limit: freemix.protocol.MAX_ANIMATION_TRACKS },
-        "Rows {target: ID, property, keys: [[time, value, curve]]}, times rising. Scenes: x, y, width, height, scale, rotation, tilt, opacity, crop_x, crop_y, crop_width, crop_height, curve 0. Titles: OffsetX, OffsetY, Scale, Rotation, Opacity, curve 0-19."))
+        "Rows {target: ID, property, keys: [[time, value, curve]]}, times rising. Scenes: x, y, width, height, scale, rotation, tilt, opacity, crop_x, crop_y, crop_width, crop_height, curve 0. Titles: OffsetX, OffsetY, Scale, Rotation, Opacity, curve 0-19. Colors, value \"#RRGGBBAA\", curve 0-19 or 20 to hold: key_color (opaque) of a chroma-keyed layer; FillColor, StrokeColor, ShadowColor, BackgroundColor of titles. animation.targets lists the colors each target has."))
     out.push(agent_spec("animation.setTracks", "Replaces the named tracks as one edit and leaves the others.", .Graphics, GX_EDIT, true, set))
     let drop = gx_owner_params()
     drop.push(agent_param("tracks", .Array { limit: freemix.protocol.MAX_ANIMATION_TRACKS }, "Rows {target: ID, property}."))
@@ -112,7 +140,7 @@ priv fn gx_animation_plan(path: str, args: std.json.Value, id: str) -> AgentPlan
             for row in gx_rows<GxTrack>(args, "tracks", freemix.protocol.MAX_ANIMATION_TRACKS)? {
                 if row.keys.is_empty() { fail agent_bad("tracks") }
                 tracks.push(freemix.protocol.AnimationTrack {
-                    target: gx_nested_id(row.target, "tracks")?, property: row.property.clone(), keys: gx_pack_keys(row.keys)?,
+                    target: gx_nested_id(row.target, "tracks")?, property: row.property.clone(), keys: gx_pack_keys(row.property, row.keys)?,
                 })
             }
             freemix.protocol.AnimationChange { owner: gx_owner(args)?, tracks: move tracks }
@@ -151,15 +179,27 @@ priv fn gx_animation_ask(id: str, args: std.json.Value, part: freemix.protocol.A
     .Ask(.AnimationRequest(request))
 }
 
-priv fn gx_pack_keys(keys: Vec<Vec<i64>>) -> str fails { AgentError } {
+priv fn gx_pack_keys(property: str, keys: Vec<Vec<GxCell>>) -> str fails { AgentError } {
     if keys.len() > freemix.protocol.MAX_ANIMATION_TRACK_KEYS { fail agent_bad("tracks") }
+    let colored = freemix.protocol.animation_property_is_color(property)
     let out: Vec<freemix.protocol.AnimationKey> = []
     for k in keys {
         if k.len() != 3 { fail agent_bad("tracks") }
+        let .Number(time) = k[0] else { fail agent_bad("tracks") }
+        let .Number(curve) = k[2] else { fail agent_bad("tracks") }
         // The protocol's own limits are tighter; these only make the casts safe.
-        if k[0] < 0 || k[0] > 4_294_967_295 || k[2] < 0 || k[2] > 4_294_967_295 { fail agent_bad("tracks") }
-        if k[1] < -2_147_483_648 || k[1] > 2_147_483_647 { fail agent_bad("tracks") }
-        out.push(freemix.protocol.AnimationKey { time: k[0].to_u32(), value: k[1].to_i32(), curve: k[2].to_u32() })
+        if time < 0 || time > 4_294_967_295 || curve < 0 || curve > 4_294_967_295 { fail agent_bad("tracks") }
+        match k[1] {
+            .Number(value) => {
+                if colored || value < -2_147_483_648 || value > 2_147_483_647 { fail agent_bad("tracks") }
+                out.push(freemix.protocol.AnimationKey { time: time.to_u32(), value: value.to_i32(), curve: curve.to_u32() })
+            },
+            .Color(text) => {
+                if !colored { fail agent_bad("tracks") }
+                let .Some(color) = freemix.protocol.animation_color_value(text) else { fail agent_bad("tracks") }
+                out.push(freemix.protocol.AnimationKey { time: time.to_u32(), value: 0, curve: curve.to_u32(), color: .Some(color) })
+            },
+        }
     }
     freemix.protocol.pack_animation_keys(out)
 }
@@ -178,10 +218,11 @@ priv fn gx_animation_data(asked: freemix.protocol.AnimationQuery, m: freemix.pro
             if offset != asked.offset { fail gx_mismatch() }
             let rows: Vec<GxTrack> = []
             for t in tracks {
-                let keys: Vec<Vec<i64>> = []
+                let keys: Vec<Vec<GxCell>> = []
                 let points = t.points(m.owner) catch { _ => fail gx_mismatch() }
                 for k in points {
-                    keys.push([k.time.to_i64(), k.value.to_i64(), k.curve.to_i64()])
+                    let value: GxCell = if k.color is .Some(color) { .Color(freemix.protocol.animation_color_text(color)) } else { .Number(k.value.to_i64()) }
+                    keys.push([GxCell.Number(k.time.to_i64()), value, GxCell.Number(k.curve.to_i64())])
                 }
                 rows.push(GxTrack { target: "${t.target}", property: t.property.clone(), keys: move keys })
             }
@@ -196,7 +237,7 @@ priv fn gx_animation_data(asked: freemix.protocol.AnimationQuery, m: freemix.pro
             for t in targets {
                 rows.push(GxTarget {
                     target: "${t.id}", name: t.name.clone(), x: t.x, y: t.y, width: t.width, height: t.height,
-                    rotation: t.rotation, tilt: t.tilt, opacity: t.opacity, crop: t.crop,
+                    rotation: t.rotation, tilt: t.tilt, opacity: t.opacity, crop: t.crop, colors: t.colors.clone(),
                 })
             }
             agent_value(GxTargets {

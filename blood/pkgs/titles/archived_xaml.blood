@@ -108,7 +108,7 @@ fn xaml_scan(nodes: [XamlNode], mut r: ArchivedReport) {
         for a in n.attrs {
             match a.space {
                 .Plain => xaml_scan_value(mut r, part, a)
-                .Foreign => r.find(.Blocked, part, "a property from a program library")
+                .Foreign | .Svg | .Xlink => r.find(.Blocked, part, "a property from a program library")
                 .Language => if a.name == "Class" { r.find(.Blocked, part, "a program class behind the layout") }
                 .Wpf | .Design | .Compat | .Xml => {}
             }

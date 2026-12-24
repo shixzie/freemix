@@ -1,0 +1,178 @@
+namespace freemix.webui
+
+// The served tally page (RC-014): one light, or a board of all inputs. The
+// gateway puts it inside its own page frame at `/tally` and `/tally/<input>`.
+//
+// The page shows a light only while it knows that the light is current. It
+// starts unknown, goes back to unknown on any error, silence or doubt, and
+// never keeps the last color on the screen while it reconnects. It loads
+// nothing: script and style are inline, and the policy names the script.
+
+/// The page gives up on a line that is silent for this long. The gateway sends
+/// something at least every 1.5 s.
+pub const TALLY_PAGE_SILENCE_MS: u64 = 4_000
+
+/// In both languages; the gateway puts in the one of the page.
+priv fn tally_tr(es: bool, english: str, spanish: str) -> str {
+    let _ = es
+    freemix.catalog.catalog_mark(english, spanish)
+}
+
+/// `csrf` is hexadecimal; `all_url` and `plain_url` must already be escaped.
+pub fn tally_page_markup(es: bool, focus: u64, csrf: str, all_url: str, plain_url: str) -> str {
+    let unknown = tally_tr(es, "Connecting", "Conectando")
+    let out = "<style>${tally_page_style()}</style>"
+    out.push("<div id='tally' data-focus='${focus}' data-key='${csrf}' data-link='wait'>")
+    out.push("<div id='lights' aria-live='assertive'><section class='tally lost'><b>${unknown}</b></section></div></div>")
+    out.push("<p id='link' role='status'>${unknown}</p><p class='row'><button type='button' id='full' hidden>${tally_tr(es, "Full screen", "Pantalla completa")}</button>")
+    if focus != 0 { out.push("<a href='${all_url}'>${tally_tr(es, "Show all inputs", "Mostrar todas las entradas")}</a>") }
+    out.push("</p><noscript><p><a href='${plain_url}'>${tally_tr(es, "Without scripts: reload every 3 seconds", "Sin scripts: recargar cada 3 segundos")}</a></p></noscript>")
+    out
+}
+
+pub fn tally_page_style() -> str {
+    let css = "#lights{display:grid;gap:.85rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr))}"
+    css.push(".tally{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;min-height:9rem;padding:1rem;border-radius:.9rem;border:.3rem solid #354760;background:#151f2e;color:#f2f6ff;text-decoration:none}")
+    css.push(".tally b{font-size:1.8rem;line-height:1.1;color:inherit}.tally span{color:inherit;overflow-wrap:anywhere}")
+    css.push(".tally.program{background:#c4001d;border-color:#ff8992;color:white}.tally.preview{background:#00702f;border-color:#6cffc6;color:white}")
+    // Neither red nor green, and striped, so that it cannot pass for a light.
+    css.push(".tally.lost{background:repeating-linear-gradient(45deg,#2a2a2a 0 1.2rem,#454545 1.2rem 2.4rem);border:.3rem dashed #ffdf7e;color:#ffdf7e}")
+    // The light comes first: on a phone on its side the menus alone fill the screen.
+    css.push("body{display:flex;flex-direction:column}main{order:1;display:flex;flex-direction:column}main>.row:first-child{order:9}header{order:2;margin-top:1rem;border-bottom:0;border-top:1px solid #39465d;padding:1rem 0 0}")
+    css.push("#tally:not([data-focus='0']) .tally{min-height:65vh;touch-action:manipulation}#tally:not([data-focus='0']) .tally b{font-size:clamp(2.2rem,13vw,9rem)}#tally:not([data-focus='0']) .tally:is(.lost,.gone) b{font-size:clamp(1.8rem,11vw,7rem)}#tally:not([data-focus='0']) .tally span{font-size:clamp(1.4rem,6vw,3rem)}")
+    css.push("#tally.full{position:fixed;inset:0;z-index:9;background:#05070b;overflow:auto}#tally.full:not([data-focus='0']) .tally{min-height:100vh;min-height:100dvh;border-radius:0}")
+    css
+}
+
+/// Fixed text, so that a policy can name it by its hash.
+pub fn tally_page_script() -> str {
+    let limits = "const FIRST=${TALLY_INITIAL_BACKOFF_MS},MOST=${TALLY_MAX_BACKOFF_MS},SILENCE=${TALLY_PAGE_SILENCE_MS};"
+    "(()=>{'use strict';${limits}${TALLY_PAGE_CODE}})()"
+}
+
+priv const TALLY_PAGE_CODE: str = r##"
+const es=document.documentElement.lang==='es',t=(en,sp)=>es?sp:en,$=id=>document.getElementById(id);
+const root=$('tally'),lights=$('lights'),link=$('link'),full=$('full');
+const focus=Number(root.dataset.focus),key=root.dataset.key,title=document.title;
+const words={program:t('On air','Al aire'),preview:t('Preview','Vista previa'),idle:t('Standby','En espera')};
+let source=null,last='',kept=null,failures=0,retry=0,watch=0,acking=false,owed=0,viewer=0,lock=null;
+
+function card(kind,word,name,href){
+  const c=document.createElement(href?'a':'section'),b=document.createElement('b');
+  c.className='tally '+kind;b.textContent=word;c.append(b);
+  if(href)c.href=href;
+  if(name){const s=document.createElement('span');s.textContent=name;s.dir='auto';c.append(s);}
+  return c;
+}
+function say(state,text){root.dataset.link=state;if(link.textContent!==text)link.textContent=text;}
+// The only way to a color: a frame that is known to be current.
+function show(state){
+  const rows=state.inputs,name=r=>'#'+r.id+' \u00b7 '+r.name;
+  if(focus){
+    const r=rows[0];
+    lights.replaceChildren(r?card(r.light,words[r.light],name(r)):card('idle gone',t('Not in the show','No est\u00e1 en la producci\u00f3n'),'#'+focus));
+    document.title=r?words[r.light]+' '+name(r):title;
+  }else lights.replaceChildren(...rows.map(r=>card(r.light,words[r.light],name(r),'/tally/'+r.id+'?lang='+(es?'es':'en'))));
+  say('live',state.more?t('Live. Not all inputs fit on this page.','En directo. No caben todas las entradas en esta p\u00e1gina.'):t('Live','En directo'));
+}
+function blank(text){
+  document.title=title;
+  lights.replaceChildren(card('lost',t('No connection','Sin conexi\u00f3n'),focus?'#'+focus:''));
+  say('lost',text);
+}
+
+function shut(){clearTimeout(watch);if(source){source.close();source=null;}}
+function lost(text){
+  shut();clearTimeout(retry);
+  blank(text||t('No connection. The light is unknown.','Sin conexi\u00f3n. El estado de la luz se desconoce.'));
+  const wait=Math.min(MOST,FIRST*2**Math.min(failures,8));
+  failures++;
+  retry=setTimeout(again,wait*(.75+Math.random()/2));
+}
+function alive(){clearTimeout(watch);watch=setTimeout(()=>lost(),SILENCE);}
+
+// The gateway sends no more than a few frames ahead of these answers.
+async function seen(n){
+  owed=n;
+  if(acking)return;
+  acking=true;
+  const mine=source;
+  try{
+    while(owed&&source===mine){
+      const body=new URLSearchParams({csrf:key,viewer,n:owed});
+      owed=0;
+      const r=await fetch('/tally/seen',{method:'POST',body,cache:'no-store',credentials:'same-origin',redirect:'error',signal:AbortSignal.timeout(SILENCE)});
+      if(!r.ok&&source===mine){lost();break;}
+    }
+  }catch(e){if(source===mine)lost();}
+  acking=false;
+  if(owed&&source)seen(owed);
+}
+
+function open(){
+  shut();clearTimeout(retry);
+  const q=new URLSearchParams({input:focus});
+  if(last&&kept)q.set('last',last);
+  const s=new EventSource('/tally/events?'+q);
+  source=s;alive();
+  const on=(kind,run)=>s.addEventListener(kind,e=>{
+    if(source!==s)return;
+    try{
+      const m=JSON.parse(e.data);
+      alive();
+      if(m.viewer)viewer=m.viewer;
+      run(m,e);
+      if(source===s&&m.n)seen(m.n);
+    }catch(x){last='';kept=null;lost();}
+  });
+  on('state',(m,e)=>{last=e.lastEventId;kept={inputs:m.inputs,more:m.more};failures=0;show(kept);});
+  on('same',(m,e)=>{if(!kept||e.lastEventId!==last)throw 0;failures=0;show(kept);});
+  on('beat',()=>{});
+  on('unknown',()=>{last='';kept=null;blank(t('The studio does not know the state of this light.','El estudio desconoce el estado de esta luz.'));});
+  on('end',m=>{if(m.why==='signed_out'){blank('');location.reload();shut();}else lost();});
+  s.onerror=()=>{if(source===s)lost();};
+}
+
+// EventSource does not say why it was refused.
+async function again(){
+  let status=0;
+  try{status=(await fetch('/tally/events?check=1',{cache:'no-store',credentials:'same-origin',redirect:'error',signal:AbortSignal.timeout(SILENCE)})).status;}catch(e){}
+  if(source)return;
+  if(status===204)open();
+  else if(status===401||status===403)location.reload();
+  else if(status===503)lost(t('Too many tally pages are open. Trying again\u2026','Hay demasiadas p\u00e1ginas de se\u00f1alizaci\u00f3n abiertas. Reintentando\u2026'));
+  else lost();
+}
+
+async function awake(){
+  if(lock||document.visibilityState!=='visible'||!navigator.wakeLock)return;
+  try{lock=await navigator.wakeLock.request('screen');lock.addEventListener('release',()=>{lock=null;});}catch(e){}
+}
+// Phones without the Fullscreen API get the page's own full window.
+async function toggle(){
+  awake();
+  const on=root.classList.contains('full');
+  root.classList.toggle('full',!on);
+  try{
+    if(on){if(document.fullscreenElement)await document.exitFullscreen();}
+    else if(root.requestFullscreen)await root.requestFullscreen({navigationUI:'hide'});
+  }catch(e){}
+}
+document.addEventListener('fullscreenchange',()=>{if(!document.fullscreenElement)root.classList.remove('full');});
+full.hidden=false;
+full.addEventListener('click',toggle);
+if(focus)lights.addEventListener('click',toggle);
+document.addEventListener('keydown',e=>{if(e.key==='f'&&!e.ctrlKey&&!e.metaKey&&!e.altKey)toggle();});
+// A phone that was asleep must not show what was true before.
+document.addEventListener('visibilitychange',()=>{
+  if(document.visibilityState!=='visible')return;
+  awake();
+  if(!source){failures=0;clearTimeout(retry);again();}
+});
+window.addEventListener('pagehide',()=>{shut();clearTimeout(retry);blank('');});
+window.addEventListener('pageshow',e=>{if(e.persisted){failures=0;open();}});
+window.addEventListener('offline',()=>lost());
+window.addEventListener('online',()=>{if(!source){failures=0;clearTimeout(retry);again();}});
+awake();
+open();
+"##

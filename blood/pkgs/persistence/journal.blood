@@ -33,7 +33,13 @@ pub struct PersistedReceipt {
     pub idempotency_key: str
     pub command_id: str
     pub outcome: PersistedOutcome
+    /// For a grouped output command, one word for each output.
+    @std.Json(omit_empty: true) pub outputs: Vec<str> = []
 }
+
+/// Far more than the outputs that a show has.
+pub const MAX_RECEIPT_OUTPUTS: u64 = 16
+pub const MAX_RECEIPT_OUTPUT_BYTES: u64 = 64
 
 pub fn receipt_accepted(key: str, command_id: str, revision: u64, target_frame: u64) -> PersistedReceipt {
     PersistedReceipt {
@@ -65,6 +71,10 @@ pub fn validate_receipt(receipt: PersistedReceipt) fails { PersistenceError } {
     }
     if receipt.command_id.len() > MAX_COMMAND_ID_BYTES {
         fail PersistenceError.InvalidReceipt { detail: "command id exceeds ${MAX_COMMAND_ID_BYTES} bytes" }
+    }
+    if receipt.outputs.len() > MAX_RECEIPT_OUTPUTS ||
+        (receipt.outputs.any { word => word.is_empty() || word.len() > MAX_RECEIPT_OUTPUT_BYTES }) {
+        fail PersistenceError.InvalidReceipt { detail: "invalid output outcomes" }
     }
     match receipt.outcome {
         .Rejected { code, message, .. } => {
@@ -1015,6 +1025,7 @@ pub fn recover_bundle(root: str, heal: bool = true) -> RecoveredState needs { st
             scan.checkpoint_receipts.view_of(), scan.records.view_of())?
         publish_private(journal_path(root), bytes)?
     }
+    if heal { settle_bundle(root)? }
     RecoveredState {
         project,
         progress,

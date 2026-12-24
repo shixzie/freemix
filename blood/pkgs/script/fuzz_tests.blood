@@ -26,7 +26,7 @@ priv fn ft_check_source(source: str, limits: Limits, salt: u64) needs { ScriptHo
     ScriptHostControl.configure((salt % 5u64).to_u32(), (salt % 4u64).to_u32())
     match parse(source) {
         .Err(failure) => {
-            assert failure.kind is FailureKind.Syntax
+            assert failure.kind is FailureKind.Syntax | FailureKind.Undeclared(_)
             assert failure.at.line >= 1u32
             assert failure.at.column >= 1u32
             assert ScriptHostControl.actions().len() == 0u64
@@ -41,7 +41,7 @@ priv fn ft_check_source(source: str, limits: Limits, salt: u64) needs { ScriptHo
                     assert failure.at.line >= 1u32
                     assert failure.at.column >= 1u32
                     match failure.kind {
-                        .Syntax => assert false,
+                        .Syntax | .Undeclared(_) | .Denied(_) => assert false,
                         .Runtime => {}
                         .Refused => {}
                         .Budget(budget) => {

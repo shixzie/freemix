@@ -76,7 +76,7 @@ priv fn make_bus_audio(p: freemix.model.Project, show: freemix.engine.ShowState,
     for g in 0..mixes.len() {
         let minus = mixes[g].minus
         if program {
-            b.dry.push(make_mix(p, capacity, minus)?)
+            b.dry.push(make_mix(p, show, capacity, minus)?)
             b.held.push(HeldSound { feed: .Program, group: g, minus, samples: zeros(capacity) })
         }
         if preview {
@@ -102,6 +102,7 @@ priv fn make_bus_audio(p: freemix.model.Project, show: freemix.engine.ShowState,
 /// Call only when both mixers have the same frame rate.
 priv fn carry_bus_audio(mut next: BusAudio, channels: [Channel], old: BusAudio, before: [Channel]) {
     next.last_frame = old.last_frame
+    for mix in mut next.dry { for was in old.dry { if was.minus == mix.minus { carry_bus_racks(mut mix, was) } } }
     for held in mut next.held {
         for h in old.held {
             if h.feed == held.feed && h.minus == held.minus && h.samples.len() == held.samples.len() {
@@ -250,6 +251,8 @@ priv fn route_feed(mut b: BusAudio, feed: freemix.model.MixFeed, mut ch: Channel
     let (bl, br) = freemix.audio.balance_coefficients(strip.balance_bp / 10)
     let l = pl * bl * fader
     let r = pr * br * fader
+    let level = ride(ch.level, Level { left: l, right: r })
+    ch.level = if frozen || strip.muted || ch.group_mute { .None } else { .Some(level.to) }
     let selected = strip.soloed || ch.group_solo
     let audible = !solo || selected || !(mode is .InPlace)
     // A frozen feed runs on in every group, so all of them resume together.
@@ -263,9 +266,12 @@ priv fn route_feed(mut b: BusAudio, feed: freemix.model.MixFeed, mut ch: Channel
             delayed(mut ch.alignment, mut block, mut scratch)?
             process(mut ch.processor, mut block, mut scratch)?
             if frozen { continue }
-            for h in mut phones { cue_headphones(mut h, k, block, l, r) }
+            for h in mut phones { cue_headphones(mut h, k, block, level) }
             if selected && mode is .Pfl { freemix.audio.mix_accumulate_simd(block, 1.0, mut monitor) }
-            if selected && mode is .Afl { freemix.audio.mix_accumulate_stereo_simd(block, l, r, mut monitor) }
+            if selected && mode is .Afl {
+                glide_block(block, level, mut scratch)
+                freemix.audio.mix_accumulate_simd(scratch, 1.0, mut monitor)
+            }
         } else {
             let at = 0u64
             while at < b.voices.len() && (b.voices[at].channel != k || b.voices[at].group != g) { at += 1 }
@@ -274,10 +280,7 @@ priv fn route_feed(mut b: BusAudio, feed: freemix.model.MixFeed, mut ch: Channel
             process(mut b.voices[at].processor, mut block, mut scratch)?
         }
         if muted { continue }
-        for f in 0..block.len() / 2 {
-            scratch[2*f] = block[2*f] * l
-            scratch[2*f+1] = block[2*f+1] * r
-        }
+        glide_block(block, level, mut scratch)
         for lane in mut lanes { if lane.minus == minus { accumulate_ramp(scratch, lane.gains[k], mut lane.samples) } }
         for lane in mut b.lanes { if lane.minus == minus { accumulate_ramp(scratch, lane.gains[k], mut lane.samples) } }
         if is_silent(gate) { continue }
@@ -305,7 +308,7 @@ priv fn route_feed(mut b: BusAudio, feed: freemix.model.MixFeed, mut ch: Channel
 /// Finish the Program captures and take this block. Call once per tick, after
 /// every strip. The arguments are those the real mixes were finished with.
 priv fn commit_buses(mut b: BusAudio, show: freemix.engine.ShowState, order: [freemix.audio.MixBus],
-    routes: [freemix.audio.BusReturnRoute], gains: [f32; 8], mut block: [f32], mut scratch: [f32],
+    routes: [freemix.audio.BusReturnRoute], gains: [Ramp; 8], mut block: [f32], mut scratch: [f32],
     cue: Option<ClipCue>, tracks: [StingerSound]) fails { RenderError } {
     if b.held.is_empty() { return }
     for mix in mut b.dry { finish_mix(mut mix, order, routes, gains, mut block, mut scratch, cue, tracks)? }

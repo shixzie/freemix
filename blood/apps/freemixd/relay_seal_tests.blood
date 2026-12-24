@@ -1,0 +1,193 @@
+namespace freemixd_main
+
+// The sealed relay as this daemon mounts it: its file, the operator's command,
+// and a real node over loopback sockets. Keys and lists are real files.
+
+priv bundle RelayDisk = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live }
+
+/// The other end's link, seen from inside this end's scope.
+priv shareable service FarEnd {
+    fn dial(endpoint: freemix.capture_node.BrokerEndpoint) -> u64 fails { freemix.capture_node.RelayLinkError }
+    fn ready(id: u64) -> Option<freemix.capture_node.RelayTrust> fails { freemix.capture_node.RelayLinkError }
+    fn listen(endpoint: freemix.capture_node.BrokerEndpoint) -> u64 fails { freemix.capture_node.RelayLinkError }
+    fn port(listener: u64) -> u16 fails { freemix.capture_node.RelayLinkError }
+    fn accept(listener: u64) -> Option<freemix.capture_node.RelayArrival> fails { freemix.capture_node.RelayLinkError }
+    fn send(id: u64, bytes: [u8]) -> u64 fails { freemix.capture_node.RelayLinkError }
+    fn recv(id: u64, max_bytes: u64) -> freemix.capture_node.RelayRead fails { freemix.capture_node.RelayLinkError }
+    fn close(id: u64)
+}
+
+priv layer FarEndOf: FarEnd needs { freemix.capture_node.RelayLink } {
+    fn dial(endpoint: freemix.capture_node.BrokerEndpoint) -> u64 fails { freemix.capture_node.RelayLinkError } { freemix.capture_node.RelayLink.dial(endpoint)? }
+    fn ready(id: u64) -> Option<freemix.capture_node.RelayTrust> fails { freemix.capture_node.RelayLinkError } { freemix.capture_node.RelayLink.ready(id)? }
+    fn listen(endpoint: freemix.capture_node.BrokerEndpoint) -> u64 fails { freemix.capture_node.RelayLinkError } { freemix.capture_node.RelayLink.listen(endpoint)? }
+    fn port(listener: u64) -> u16 fails { freemix.capture_node.RelayLinkError } { freemix.capture_node.RelayLink.port(listener)? }
+    fn accept(listener: u64) -> Option<freemix.capture_node.RelayArrival> fails { freemix.capture_node.RelayLinkError } { freemix.capture_node.RelayLink.accept(listener)? }
+    fn send(id: u64, bytes: [u8]) -> u64 fails { freemix.capture_node.RelayLinkError } { freemix.capture_node.RelayLink.send(id, bytes)? }
+    fn recv(id: u64, max_bytes: u64) -> freemix.capture_node.RelayRead fails { freemix.capture_node.RelayLinkError } { freemix.capture_node.RelayLink.recv(id, max_bytes)? }
+    fn close(id: u64) { freemix.capture_node.RelayLink.close(id) }
+}
+
+priv layer FarEndLink: freemix.capture_node.RelayLink needs { FarEnd } {
+    fn dial(endpoint: freemix.capture_node.BrokerEndpoint) -> u64 fails { freemix.capture_node.RelayLinkError } { FarEnd.dial(endpoint)? }
+    fn ready(id: u64) -> Option<freemix.capture_node.RelayTrust> fails { freemix.capture_node.RelayLinkError } { FarEnd.ready(id)? }
+    fn listen(endpoint: freemix.capture_node.BrokerEndpoint) -> u64 fails { freemix.capture_node.RelayLinkError } { FarEnd.listen(endpoint)? }
+    fn port(listener: u64) -> u16 fails { freemix.capture_node.RelayLinkError } { FarEnd.port(listener)? }
+    fn accept(listener: u64) -> Option<freemix.capture_node.RelayArrival> fails { freemix.capture_node.RelayLinkError } { FarEnd.accept(listener)? }
+    fn send(id: u64, bytes: [u8]) -> u64 fails { freemix.capture_node.RelayLinkError } { FarEnd.send(id, bytes)? }
+    fn recv(id: u64, max_bytes: u64) -> freemix.capture_node.RelayRead fails { freemix.capture_node.RelayLinkError } { FarEnd.recv(id, max_bytes)? }
+    fn close(id: u64) { FarEnd.close(id) }
+}
+
+priv fn relay_seal_home() -> str needs { std.sys.Env, std.sys.Random, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let tail: str = ""
+    for b in std.sys.Random.bytes(8)? { tail = "${tail}${b}" }
+    let dir = "${std.sys.temp_dir()}/freemixd-relay-${tail}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    // macOS keeps its temporary folder behind a link.
+    std.sys.Fs.resolve(dir)?
+}
+
+priv fn relay_seal_key() -> freemix.capture_node.RelayIdentity { freemix.capture_node.RelayIdentity.from_seed([7; 32]) }
+
+priv fn relay_do(line: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { freemix.daemon_arguments.ArgError, freemix.capture_node.RelayStoreError } {
+    relay_command_run(relay_command_of(line.split(" "))?)?
+}
+
+test "relay seal: the file opens a network address only with a private folder of paired nodes" {
+    let sealed = "{\"version\":1,\"listen\":\"0.0.0.0\",\"port\":9480,\"sealed\":\"/private/relay\"}"
+    let launch = plan_relay(std.bytes.of_str(sealed).view_of(), relay_test_keys(), [])?
+    assert launch.sealed == .Some("/private/relay") && launch.grants.is_empty() && launch.listen.host == "0.0.0.0"
+    for (text, why) in [
+        ("{\"version\":1,\"listen\":\"0.0.0.0\",\"port\":9480}", RelayFileError.NotLoopback),
+        ("{\"version\":1,\"port\":9480,\"sealed\":\"relay\"}", RelayFileError.Sealed),
+        (relay_test_file("suite", RELAY_SECRET, ",\"sealed\":\"/private/relay\""), RelayFileError.Sealed),
+        ("{\"version\":1,\"port\":9480,\"sealed\":\"/a\",\"unsafe\":true}", RelayFileError.Invalid),
+    ] { assert (try plan_relay(std.bytes.of_str(text).view_of(), relay_test_keys(), [])) is .Err(got) && got == why }
+
+    provide { RelayDisk } {
+        let home = relay_seal_home()?
+        let bundle = "${home}/show.freemix"
+        std.sys.Fs.create_dir_mode(bundle, 0o700)?
+        let write = "${home}/relay.json"
+        for (dir, good) in [("${home}/nodes", true), ("${bundle}/nodes", false)] {
+            freemix.persistence.replace_private(write, std.bytes.of_str("{\"version\":1,\"listen\":\"0.0.0.0\",\"port\":9480,\"sealed\":\"${dir}\"}").view_of())?
+            let got = try open_relay(write, bundle, relay_test_keys(), [])
+            if good {
+                assert got is .Ok(l) && l.sealed == .Some(dir.clone())
+                assert std.sys.Fs.lstat(dir)?.mode & 0o777 == 0o700 && std.sys.Fs.lstat("${dir}/relay-key")?.mode & 0o777 == 0o600
+            } else { assert got is .Err(.Sealed) }
+        }
+        // A folder that others can enter is refused.
+        std.sys.Fs.remove_tree("${home}/nodes")?
+        std.sys.Fs.create_dir_mode("${home}/open", 0o755)?
+        std.sys.Fs.symlink("${home}/open", "${home}/nodes")?
+        for dir in ["${home}/open", "${home}/nodes"] {
+            freemix.persistence.replace_private(write, std.bytes.of_str("{\"version\":1,\"port\":9480,\"sealed\":\"${dir}\"}").view_of())?
+            assert (try open_relay(write, bundle, relay_test_keys(), [])) is .Err(.Sealed)
+        }
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "relay seal: the operator's command pairs, lists, revokes and replaces the key" {
+    provide { RelayDisk } {
+        let home = relay_seal_home()?
+        let dir = "${home}/nodes"
+        let node = relay_seal_key().code().text()
+        let own = relay_do("code --dir ${dir}")?
+        assert own.len() == 72 && relay_do("code --dir ${dir}")? == own && relay_do("list --dir ${dir}")? == ""
+        let _ = relay_do("approve --dir ${dir} --node-id suite --code ${node} --sources screen,camera")?
+        assert relay_do("list --dir ${dir}")? == "paired suite ${node} screen,camera\n"
+        let other = freemix.capture_node.RelayIdentity.from_seed([8; 32]).code().text()
+        let taken: Option<str> = try relay_do("approve --dir ${dir} --node-id suite --code ${other} --sources screen")
+        assert taken.is_none()
+        let _ = relay_do("approve --dir ${dir} --node-id suite --code ${other} --sources screen --replace")?
+        assert relay_do("list --dir ${dir}")? == "paired suite ${other} screen\n"
+        assert relay_do("revoke --dir ${dir} --node-id suite")? == "revoked suite\n" && relay_do("list --dir ${dir}")? == ""
+        assert relay_do("new-key --dir ${dir}")? != own
+        for bad in ["code", "code --dir nodes", "code --dir ${dir} --dir ${dir}", "approve --dir ${dir} --node-id a:b --code ${node} --sources screen",
+            "approve --dir ${dir} --node-id a --code 12 --sources screen", "approve --dir ${dir} --node-id a --code ${node} --sources sound",
+            "revoke --dir ${dir} --node-id a --replace", "forget --dir ${dir}"] {
+            assert (try relay_command_of(bad.split(" "))) is .Err(why) && !why.message.contains(node)
+        }
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+/// One show frame, with the node behind its own sealed link.
+priv fn relay_seal_step(mut r: RelayRig)
+    needs { FarEnd, freemix.capture_node.RelayLink, freemix.capture_node.RelayGate, std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(1))
+    r.now_ns += 11_111_111
+    provide { FarEndLink } { r.node.pump(r.now_ns) }
+    relay_poll(mut r.host, r.show.frame_rate, r.now_ns)
+    for event in r.node.take_events() {
+        match event {
+            .Start { stream, .. } => r.stream = stream,
+            .Stop { .. } => r.stream = 0,
+            _ => (),
+        }
+    }
+    if r.stream != 0 { relay_send(mut r, 77, 0.25) }
+    r.blocks.clear()
+    relay_frame(mut r.host, r.show, freemix.model.default_video_format(), 1600, mut r.frames, mut r.blocks)
+}
+
+test "relay seal: a paired node plays in a show over real sockets, and revoking it takes the input down" {
+    provide { RelayDisk, std.sys.Net.Live, std.sys.Poll.Live } {
+        let home = relay_seal_home()?
+        let dir = "${home}/nodes"
+        let .Some(studio) = freemix.capture_node.RelayCode.parse(relay_do("code --dir ${dir}")?.trim()) else { assert false; return }
+        let node = relay_seal_key().code().text()
+        let probe = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let free = try std.sys.Net.local_port(probe)
+        std.sys.Net.close_quiet(move probe)
+        let port = free?
+        let launch = RelayLaunch { listen: freemix.capture_node.BrokerEndpoint { host: "0.0.0.0", port }, grants: [], sealed: .Some(dir.clone()) }
+        provide { freemix.capture_node.RelaySeal.Node(relay_seal_key(), studio) } { provide { freemix.capture_node.RelayLink.Tcp } { provide { FarEndOf } {
+            provide { freemix.capture_node.RelaySeal.Studio(relay_studio(launch)) } { provide { freemix.capture_node.RelayLink.Tcp } {
+                let project = relay_test_project()?
+                let frames: Vec<freemix.render.SourceFrame> = []
+                // The show starts before the node is paired.
+                let host = prepare_relay(.Some(launch.clone()), project, relay_test_grants(), mut frames)?
+                let format = freemix.io.CaptureFormat { width: 16, height: 16, rate: freemix.types.FPS_30, pixel_format: .Bgra, scan: .Progressive }
+                let sender = freemix.capture_node.RelayNode.new(freemix.capture_node.RelayNodeConfig {
+                    studio: freemix.capture_node.BrokerEndpoint { host: "127.0.0.1", port }, node_id: "suite", node_name: "Private Suite",
+                    session_id: "user", token: "",
+                    backoff: freemix.capture_node.BackoffPolicy { initial_ms: 20, maximum_ms: 200 },
+                }, [freemix.capture_node.RelayOffer {
+                    id: 1, source: .Screen, key: "screen:Private", name: "Private Desk", formats: [format],
+                    sound: .Some(freemix.capture_node.RelaySound { sample_rate: 48_000, channels: 2 }),
+                }])?
+                sender.permit(.ScreenRecording, .Granted)
+                sender.permit(.ApplicationAudio, .Granted)
+                sender.start()
+                let r = RelayRig { host: move host, node: move sender, show: freemix.engine.from_project(project)?, frames: move frames }
+                let waited = false
+                for _ in 0..5_000 {
+                    if waited { break }
+                    relay_seal_step(mut r)
+                    if describe_relay(r.host) is .Some(s) { waited = s.fault == .Some("waiting_for_approval") && s.nodes == 0 && s.refused > 0 }
+                }
+                assert waited && r.stream == 0 && relay_test_state(r).state != "playing"
+
+                let _ = relay_do("approve --dir ${dir} --node-id suite --code ${node} --sources screen")?
+                for _ in 0..5_000 { if relay_test_state(r).state != "playing" || relay_blue(r) != 77 { relay_seal_step(mut r) } }
+                assert relay_test_state(r).state == "playing" && relay_blue(r) == 77
+                assert describe_relay(r.host) is .Some(s) && s.nodes == 1 && s.sealed == 1 && s.inputs[0].node == .Sealed && s.inputs[0].live
+                let public = "${std.json.encode(relay_test_state(r))}${std.json.encode(describe_relay(r.host))}"
+                for secret in ["Private", "suite", "screen:", node.clone(), studio.text(), home.clone(), "127.0.0.1"] { assert !public.contains(secret) }
+
+                let _ = relay_do("revoke --dir ${dir} --node-id suite")?
+                for _ in 0..5_000 { if relay_test_state(r).fault != .Some("node_revoked") { relay_seal_step(mut r) } }
+                assert relay_test_state(r).state == "failed" && relay_test_state(r).fault == .Some("node_revoked")
+                assert describe_relay(r.host) is .Some(s) && s.nodes == 0 && s.sealed == 0 && s.inputs[0].node == .Revoked && !s.inputs[0].live
+                provide { FarEndLink } { r.node.stop(r.now_ns) }
+                close_relay(mut r.host)
+            } }
+        } } }
+        std.sys.Fs.remove_tree(home)?
+    }
+}

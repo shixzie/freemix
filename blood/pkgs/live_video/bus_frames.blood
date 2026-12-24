@@ -13,7 +13,7 @@ namespace freemix.live_video
 
 priv struct HeldBus {
     feed: freemix.model.MixFeed
-    picture: freemix.types.RawVideo
+    picture: HeldImage
     /// What the bus drew itself. Feeds and mixes in it are left unresolved, so
     /// a source that left a looping bus cannot keep its own tally lit.
     tally: Vec<freemix.switcher.MixSource>
@@ -42,14 +42,14 @@ priv fn prior_bus(bank: BusPictures, frame: u64) -> [HeldBus] from { bank } {
 
 priv fn bus_picture(bank: BusPictures, c: Canvas, feed: freemix.model.MixFeed) -> freemix.types.RawVideo fails { VideoError } {
     for held in prior_bus(bank, c.frame) {
-        if held.feed == feed { return scaled(c, held.picture)? }
+        if held.feed == feed { return held_codes(c, held.picture)? }
     }
     solid(c, 0, 0, 0, 255)
 }
 
 priv fn bus_bytes(bank: BusPictures) -> u64 {
     let bytes = 0u64
-    for held in bank.current { bytes += held.picture.data.len() }
+    for held in bank.current { bytes += held_bytes(held.picture) }
     bytes
 }
 
@@ -72,6 +72,14 @@ priv fn capture_bus(
     }
     stamp(c, mut out)
     move out
+}
+
+priv fn capture_feed(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], feed: freemix.model.MixFeed, deep: bool,
+) -> HeldImage needs { Raster } fails { VideoError } {
+    if capture_held(mut cache, show, project, sources, .Feed(feed), deep)? is .Some(image) { return move image }
+    .Codes(capture_bus(mut cache, show, project, sources, feed)?)
 }
 
 priv fn bus_tally(c: Canvas, show: freemix.engine.ShowState, feed: freemix.model.MixFeed) -> Vec<freemix.switcher.MixSource> {
@@ -137,11 +145,15 @@ priv fn keep_buses(
     // From here on, reads at this frame see the previous generation only.
     cache.mixes.buses.tick = .Some(tick)
     let d = project.settings.video.dims
-    let bytes = d.width.saturating_mul(d.height).saturating_mul(4)
+    let bytes = d.width.saturating_mul(d.height).saturating_mul(CODE_PIXEL_BYTES)
+    // `keep_mixes` runs next, within the same limit.
+    let waiting = wanted.len() + (if show.switcher.mixes.len() < 2 { 0u64 } else { show.switcher.mixes.len() })
     for feed in wanted {
+        let deep = light_fits(cache, bytes, waiting, HELD_PICTURE_LIMIT.saturating_sub(bus_bytes(cache.mixes.buses)))
+        waiting -= 1
         // Every canvas `begin` accepts fits twice; this only stops bad sizes.
         if bytes > HELD_PICTURE_LIMIT - bus_bytes(cache.mixes.buses) { continue }
-        let .Ok(picture) = (try capture_bus(mut cache, show, project, sources, feed)) else { continue }
+        let .Ok(picture) = (try capture_feed(mut cache, show, project, sources, feed, deep)) else { continue }
         let c = Canvas { width: d.width, height: d.height, design: d, rate: show.frame_rate, frame: tick, tick }
         cache.mixes.buses.current.push(HeldBus { feed, picture: move picture, tally: bus_tally(c, show, feed) })
     }

@@ -280,6 +280,8 @@ pub struct ReplayEventStatus {
     pub out_frame: u64,
     pub angles: Vec<WireInputId>,
     pub complete: bool,
+    /// For an event that plays the files of a recording session.
+    @std.Json(omit_empty: true) pub recorded: Option<RecordedRange> = .None,
 }
 
 /// One server event list as clients see it.
@@ -389,6 +391,9 @@ pub enum ReplayOperation {
     MarkOut
     CaptureMarks { name: Option<str> }
     CaptureLast { seconds: u8 }
+    /// An event in the files of a recording session, which may still be
+    /// written. No inputs means every input whose files have all of it.
+    CaptureRecorded { range: RecordedRange, inputs: Vec<WireInputId>, name: Option<str> }
     RenameEvent { event: u32, name: str }
     DeleteEvent { event: u32 }
     Cue { input: WireInputId, event: u32, angle: Option<WireInputId> }
@@ -412,6 +417,7 @@ pub fn ReplayOperation.token(op: ReplayOperation) -> str {
         .MarkOut => "replay_mark_out",
         .CaptureMarks { .. } => "replay_capture_marks",
         .CaptureLast { .. } => "replay_capture_last",
+        .CaptureRecorded { .. } => "replay_capture_recorded",
         .RenameEvent { .. } => "replay_event_rename",
         .DeleteEvent { .. } => "replay_event_delete",
         .Cue { .. } => "replay_cue",
@@ -436,6 +442,14 @@ pub fn ReplayOperation.is_valid(op: ReplayOperation) -> bool {
         .MarkIn | .MarkOut => true,
         .CaptureMarks { name } => name is .None || (name is .Some(n) && replay_event_name_is_valid(n)),
         .CaptureLast { seconds } => seconds == 5 || seconds == 10 || seconds == 20,
+        .CaptureRecorded { range, inputs, name } => {
+            if inputs.len() > MAX_REPLAY_RECORD_SOURCES || !range.is_valid() { return false }
+            for i in 0..inputs.len() {
+                if inputs[i].value == 0 { return false }
+                for j in 0..i { if inputs[i] == inputs[j] { return false } }
+            }
+            name is .None || (name is .Some(n) && replay_event_name_is_valid(n))
+        },
         .RenameEvent { event, name } => event != 0 && replay_event_name_is_valid(name),
         .DeleteEvent { event } => event != 0,
         .Cue { input, event, angle } => input.value != 0 && event != 0 && !(angle is .Some(a) && a.value == 0),
@@ -576,6 +590,9 @@ pub struct ReelClip {
     pub speed_percent: u8,
     pub reverse: bool,
     pub dissolve_frames: u32,
+    /// Given by the daemon. A new clip has none, and an edit that names none
+    /// at all is matched by position and content.
+    @std.Json(omit_empty: true) pub id: Option<u64> = .None,
 }
 
 /// A highlight reel's music bed.
@@ -656,6 +673,10 @@ pub fn ReelSpec.validate(spec: ReelSpec) -> () fails { WireError } {
         if !clip_dissolve_is_valid(i, clip.dissolve_frames) {
             fail WireError.InvalidField { field: "clips", value: "${i}" }
         }
+        if clip.id is .Some(id) {
+            if id == 0 || id > MAX_REEL_CLIP_ID { fail WireError.InvalidField { field: "clips", value: "${i}" } }
+            for j in 0..i { if spec.clips[j].id == clip.id { fail WireError.InvalidField { field: "clips", value: "${i}" } } }
+        }
         if ReplaySpeed.from_percent(clip.speed_percent) is .None {
             fail WireError.InvalidField { field: "speed_percent", value: "${clip.speed_percent}" }
         }
@@ -669,9 +690,10 @@ pub fn ReelSpec.validate(spec: ReelSpec) -> () fails { WireError } {
     }
 }
 
-/// Changes with anything a status shows of the reel, music included.
+/// Changes with anything a status shows of the reel, music included. Clip IDs
+/// are left out, so that clients which do not know them find the same value.
 pub fn ReelSpec.fingerprint(spec: ReelSpec) -> u64 {
-    let text = std.json.encode(spec)
+    let text = std.json.encode(spec.without_ids())
     let bytes: Vec<u8> = []
     for i in 0..text.len() { bytes.push(std.text.byte(text, i)) }
     std.hash.xxh64(bytes, 0)
@@ -707,6 +729,12 @@ pub enum ReelOperation {
     Set { spec: ReelSpec }
     /// Changes the reel only if it is still the one that was read.
     Edit { edit: ReelEdit }
+    /// Changes one clip, named by its ID or its position.
+    Clip { edit: ReelClipEdit }
+    /// Takes back the last change of any reel, or makes it again. The clips
+    /// keep their IDs. The history lasts as long as the daemon runs.
+    Undo
+    Redo
     Delete { reel: u64 }
     Export { job: u64, reel: u64, destination: str }
     CancelExport { job: u64 }
@@ -717,6 +745,9 @@ pub fn ReelOperation.token(op: ReelOperation) -> str {
     match op {
         .Set { .. } => "reel_set",
         .Edit { .. } => "reel_edit",
+        .Clip { .. } => "reel_clip",
+        .Undo => "reel_undo",
+        .Redo => "reel_redo",
         .Delete { .. } => "reel_delete",
         .Export { .. } => "reel_export",
         .CancelExport { .. } => "reel_export_cancel",
@@ -734,6 +765,8 @@ pub fn ReelOperation.is_valid(op: ReelOperation) -> bool {
     match op {
         .Set { spec } => reel_can_be_set(spec),
         .Edit { edit } => reel_can_be_set(edit.spec()),
+        .Clip { edit } => edit.is_valid(),
+        .Undo | .Redo => true,
         .Delete { reel } => reel != 0,
         .Export { job, reel, destination } => job != 0 && reel != 0 && reel_export_path_is_valid(destination),
         .CancelExport { job } | .ForgetExport { job } => job != 0,

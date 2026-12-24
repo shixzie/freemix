@@ -1,0 +1,222 @@
+namespace freemixd_main
+
+// Production clocks on a daemon that really plays a replay clip and writes a
+// Program recording and an ISO take through FFmpeg (SW-013).
+
+priv fn cks_clock(id: u64, name: str, kind: freemix.model.ProductionClockKind) -> freemix.model.ProductionClock {
+    freemix.model.ProductionClock { id, name: name.clone(), kind }
+}
+
+priv fn cks_project() -> freemix.model.Project fails { BootError } {
+    let p = default_demo_project()?
+    p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 48 }
+    p.settings.frame_rate = freemix.types.FPS_30
+    p.settings.video.rate = p.settings.frame_rate
+    p.inputs[2].kind = .Replay
+    p.inputs[3].kind = .Replay
+    p.replay.sources = [p.inputs[0].id, p.inputs[1].id]
+    let camera = p.inputs[0].clone()
+    camera.id = freemix.types.InputId { value: 77 }
+    camera.name = "Wide"
+    camera.kind = .Device { stable_key: "wide", capture: freemix.model.CaptureConfig {} }
+    p.input_audio_strips.push(freemix.model.InputAudioStrip { input: camera.id })
+    p.inputs.push(move camera)
+    p.production_clocks = [
+        cks_clock(1, "Place", .ReplayDeck { deck: .Some(1) }), cks_clock(2, "Left", .ReplayDeck { deck: .Some(1), remaining: true }),
+        cks_clock(3, "Rec", .Recorder { slot: 1 }), cks_clock(4, "Iso", .IsoTake),
+    ]
+    move p
+}
+
+priv fn cks_read(id: u64) -> (freemix.protocol.ProductionClockState, i64) needs { freemix.server.ProductionHost } {
+    let request = freemix.protocol.ClockDeskRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: "clocks" }
+    let .Some(page) = freemix.server.ProductionHost.clock_desk(request) else { return (.Unavailable, -2) }
+    for row in page.clocks { if row.definition.clock == id { return (row.state, row.value_ms ?? -1) } }
+    (.Unavailable, -3)
+}
+
+/// Runs the daemon at its real rate, as its ticker does.
+priv fn cks_run(mut frame: u64, frames: u64) needs { DaemonMaintenance, std.sys.Clock } {
+    for _ in 0..frames {
+        frame += 1
+        let _ = DaemonMaintenance.service_media(false)
+        let _ = DaemonMaintenance.tick(frame, std.sys.Clock.now() / 1_000_000)
+        std.sys.Clock.sleep(std.time.millis(33))
+    }
+}
+
+priv fn cks_replay(mut frame: u64, id: str, op: freemix.protocol.ReplayOperation) -> bool
+    needs { DaemonMaintenance, freemix.server.ReplayHost, std.sys.Clock } {
+    let caller = freemix.ingress.CallerContext { principal_id: 1, session_id: 12, role: .Operator }
+    let sent = freemix.server.ReplayHost.execute(caller, replay_call(id, op), std.sys.Clock.now() / 1_000_000)
+    if sent is .Answer(answer) { return answer is .Accepted { .. } }
+    for _ in 0..150 {
+        cks_run(mut frame, 1)
+        for reply in freemix.server.ReplayHost.completed(std.sys.Clock.now() / 1_000_000) {
+            return reply.result is .Accepted { .. }
+        }
+    }
+    false
+}
+
+priv fn cks_record(id: str, on: bool) -> bool needs { freemix.ingress.Authority } {
+    let caller = freemix.ingress.CallerContext { principal_id: 1, session_id: 12, role: .Operator }
+    let recorder = freemix.protocol.WireRecorderSlot { value: 1 }
+    let cmd = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
+        expected_revision: .None, deadline_ms: .None,
+        payload: if on { .RecordStart { recorder } } else { .RecordStop { recorder } },
+    }
+    match (try freemix.ingress.Authority.submit(caller, cmd)) { .Ok(answer) => answer is .Accepted { .. }, .Err(_) => false }
+}
+
+priv fn cks_iso(id: str, command: freemix.protocol.IsoCommand) -> bool needs { freemix.server.IsoHost, std.sys.Clock } {
+    let caller = freemix.ingress.CallerContext { principal_id: 1, session_id: 12, role: .Operator }
+    let request = freemix.protocol.IsoControlRequest {
+        request_id: id.clone(), idempotency_key: id.clone(), expected_revision: .None, deadline_ms: .None, command,
+    }
+    freemix.server.IsoHost.control_iso(caller, request, std.sys.Clock.now() / 1_000_000) is .Some(.Accepted { .. })
+}
+
+test "deck clocks: a real deck, recorder and ISO take drive the daemon's clocks through its frame tick" {
+    provide { NativeTestHost, std.tasks.PoolTasks, std.sys.Stdio.Capture,
+        freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let tmp = std.test.TempDir.with_prefix("fmclocksources")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        for name in ["exports", "iso"] { std.sys.Fs.make_dir_all("${dir}/${name}")? }
+        let root = "${dir}/show.freemix"
+        let p = cks_project()?
+        let options = opt_serve(["serve", root.clone(), "--port", "8153", "--native-media", "--allow-replay", "1", "--allow-replay", "2",
+            "--replay-dir", "${dir}/worker", "--replay-export-dir", "${dir}/exports", "--replay-max-mib", "32",
+            "--record-program", "${dir}/show.mp4"])?
+        // An ISO plan is granted for a camera, but this machine has none: a generator stands in for its picture.
+        let cameras = p.clone()
+        let bars: freemix.model.InputKind = .Simulated { video: .Bars, audio: .Silence, video_format: freemix.model.SimulatedVideoFormat {} }
+        p.inputs[4].kind = bars.clone()
+        let core = freemix.control.ControlCore.from_project(control_config_for(options, p), p)?
+        let _ = freemix.control.save_control_project(mut core)?
+        let .Some(c) = replay_config(options, p)? else { assert false; return }
+        let session = freemix.live_replay.ReplaySession.attach(mut core, c)?
+        provide { freemix.process.Processes.Posix, freemix.live_replay.ReplayDesk.Live(c.clone()) } {
+            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
+                freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}) } {
+                if (try freemix.live_sink.Sinks.probe()).is_err() {
+                    assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                    return
+                }
+                let live = prepare_media(mut core, options)?
+                live.replay = .Some(move session)
+                let config = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+                config.capture_inputs = [77]
+                live.iso = IsoDesk { plans: plan_iso(cameras, config, IsoLaunch { grants: [IsoGrant { input: 77, path: "${dir}/iso/wide.mp4" }] }, [], IsoReserved {})?, run: 77 }
+                for plan in mut live.iso.plans { plan.source.kind = bars.clone() }
+                provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected, DaemonControlLayer(core, move live) } {
+                    let end = scope {
+                        let worker = fork { provide { std.sys.Env.Snapshot } { disk_worker()? } }
+                        assert replay_ready()
+                        let frame: u64 = 0
+                        let deck = freemix.protocol.WireInputId { value: p.inputs[2].id.value }
+                        cks_run(mut frame, 2)
+                        assert cks_read(1).0 == .Unavailable && cks_read(3) == (.Idle, 0) && cks_read(4) == (.Idle, 0)
+
+                        // Both recordings run while the replay store fills.
+                        assert cks_record("rec-1", true) && cks_iso("iso-1", .Start { run: 77, after: 0 })
+                        assert cks_replay(mut frame, "in", .MarkIn)
+                        cks_run(mut frame, 45)
+                        assert cks_replay(mut frame, "out", .MarkOut)
+                        let (rec_state, rec) = cks_read(3)
+                        let (iso_state, iso) = cks_read(4)
+                        assert rec_state == .Running && rec >= 500
+                        assert iso_state == .Running && iso >= 1_000
+                        // Thirty written frames are one second of file.
+                        cks_run(mut frame, 30)
+                        assert cks_read(4) == (.Running, iso + 1_000)
+                        assert cks_read(3).1 >= rec + 900
+
+                        // Stopped: both keep the length they reached.
+                        assert cks_record("rec-2", false) && cks_iso("iso-2", .Stop { run: 77, take: 1 })
+                        cks_run(mut frame, 5)
+                        let (held_state, held) = cks_read(3)
+                        let (kept_state, kept) = cks_read(4)
+                        assert held_state == .Stopped && kept_state == .Stopped && kept >= iso + 1_000
+                        cks_run(mut frame, 30)
+                        assert cks_read(3) == (.Stopped, held) && cks_read(4) == (.Stopped, kept)
+
+                        // The clip of about a second and a half plays to its end.
+                        assert cks_replay(mut frame, "capture", .CaptureMarks { name: .Some("Goal") })
+                        assert cks_replay(mut frame, "cue", .Cue { input: deck, event: 1, angle: .None })
+                        cks_run(mut frame, 8)
+                        let (cued, start) = cks_read(1)
+                        let length = cks_read(2).1
+                        assert cued == .Paused && start == 0 && length >= 1_000
+                        assert cks_replay(mut frame, "play", .Play { input: deck, speed: .Full })
+                        let last: i64 = 0
+                        let moves = 0u64
+                        let ended = false
+                        for _ in 0..150 {
+                            cks_run(mut frame, 1)
+                            let (state, at) = cks_read(1)
+                            let left = cks_read(2).1
+                            if state == .Expired {
+                                ended = true
+                                break
+                            }
+                            assert at >= last && at <= length + 1
+                            if state == .Running {
+                                if at > last { moves += 1 }
+                                assert at + left >= length - 2 && at + left <= length + 2
+                            }
+                            last = at
+                        }
+                        // More steps than the ten reports a second.
+                        assert ended && moves > 25
+                        let (done, place) = cks_read(1)
+                        assert done == .Expired && place >= length - 1 && place <= length + 1 && cks_read(2) == (.Expired, 0)
+                        cks_run(mut frame, 15)
+                        assert cks_read(1) == (.Expired, place) && cks_read(2) == (.Expired, 0)
+
+                        // A new take starts again from nothing.
+                        assert cks_record("rec-3", true)
+                        // The encoder may take a moment to open; the old length must not count on meanwhile.
+                        for _ in 0..150 {
+                            if cks_read(3).0 == .Running { break }
+                            assert cks_read(3).1 <= held
+                            cks_run(mut frame, 1)
+                        }
+                        let (again, fresh) = cks_read(3)
+                        assert again == .Running && fresh < held
+                        assert cks_record("rec-4", false)
+                        freemix.live_replay.ReplayDesk.shutdown()
+                        for _ in 0..2000 {
+                            if DaemonMaintenance.service_media(true) { break }
+                            std.sys.Clock.sleep(std.time.millis(5))
+                        }
+                        std.tasks.Task.join(move worker)
+                    }
+                    assert end.is_ok()
+                }
+            }
+        }
+    }
+}
+
+priv fn cks_row(id: u64, kind: str, state: str) -> DestinationStatus {
+    DestinationStatus { kind: kind.clone(), id, output: .None, state: state.clone(), desired: true, elapsed_ms: 4_000 }
+}
+
+test "deck clocks: only a program recorder that has begun its file counts, by its own slot" {
+    let rows = [
+        cks_row(1, "recorder", "recording"), cks_row(2, "recorder", "congested"), cks_row(3, "recorder", "recording"),
+        cks_row(1, "stream", "live"), cks_row(0, "recorder", "recording"),
+    ].to_vec()
+    assert recording_samples(rows, IsoDesk {}) == [
+        freemix.engine.RecordingSample { source: .Recorder(1), elapsed_ms: .Some(4_000) },
+        freemix.engine.RecordingSample { source: .Recorder(2), elapsed_ms: .Some(4_000) },
+    ].to_vec()
+    // Any other state is not a running file, whatever time the status still has.
+    for state in ["off", "starting", "draining", "retrying", "failed", "finished"] {
+        assert recording_samples([cks_row(2, "recorder", state)].to_vec(), IsoDesk {})
+            == [freemix.engine.RecordingSample { source: .Recorder(2) }].to_vec()
+    }
+}

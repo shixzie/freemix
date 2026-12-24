@@ -206,10 +206,10 @@ priv fn begin_headphones(mut h: Headphones, show: freemix.engine.ShowState, chan
     h.base = Ramp { from: h.base.to, to: if any { 0.0 } else { 1.0 } }
 }
 
-/// Take strip `k` after its delay and DSP, before its fader. `l` and `r` are
-/// the gains its fader, group, pan and balance come to.
+/// Take strip `k` after its delay and DSP, before its fader. `level` is
+/// what its fader, group, pan and balance come to.
 @budget(max_heap_allocs: 0)
-priv fn cue_headphones(mut h: Headphones, k: u64, block: [f32], l: f32, r: f32) {
+priv fn cue_headphones(mut h: Headphones, k: u64, block: [f32], level: Ride) {
     if !h.open || k >= 64 { return }
     let g = h.strips[k]
     if is_silent(g.pre) && is_silent(g.post) { return }
@@ -219,6 +219,8 @@ priv fn cue_headphones(mut h: Headphones, k: u64, block: [f32], l: f32, r: f32) 
         let at = (f + 1).to_f32() / frames.to_f32()
         let pre = if last { g.pre.to } else { g.pre.from + (g.pre.to - g.pre.from) * at }
         let post = if last { g.post.to } else { g.post.from + (g.post.to - g.post.from) * at }
+        let l = if last { level.to.left } else { level.from.left + (level.to.left - level.from.left) * at }
+        let r = if last { level.to.right } else { level.from.right + (level.to.right - level.from.right) * at }
         h.samples[2*f] += block[2*f] * (pre + post * l)
         h.samples[2*f+1] += block[2*f+1] * (pre + post * r)
     }

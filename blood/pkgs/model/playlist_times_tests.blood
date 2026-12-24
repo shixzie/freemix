@@ -1,0 +1,62 @@
+namespace freemix.model
+
+priv fn pt_zone(name: str, rule: str) -> freemix.clock.ZoneRules fails { freemix.clock.ZoneError } {
+    let zone = freemix.clock.TimeZone.parse_posix(rule)?
+    freemix.clock.ZoneRules { name: name.clone(), base: zone.resolve_seconds(freemix.clock.ZONE_HISTORY_START), tail: .Some(zone) }
+}
+
+priv fn pt_utc(year: i32, month: u8, day: u8, hour: i64, minute: i64 = 0) -> i64 {
+    (freemix.clock.days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60) * 1000
+}
+
+priv fn pt_row(hour: u8, minute: u8 = 0, days: u8 = 127, date: Option<freemix.clock.WallDate> = .None) -> TimedStart {
+    TimedStart { id: 1, zone: "Z", at: freemix.clock.WallTarget { date, hour, minute }, days }
+}
+
+test "timed starts: a skipped time moves later by the gap and a repeated one means the first" {
+    let york = pt_zone("Z", "EST5EDT,M3.2.0,M11.1.0")?
+    // 14 March 2027: 02:30 does not exist and becomes 03:30 summer time.
+    let gap = pt_row(2, 30)
+    assert gap.next(york, pt_utc(2027, 3, 14, 5)) == .Some(pt_utc(2027, 3, 14, 7, 30))
+    assert gap.last(york, pt_utc(2027, 3, 14, 7, 29)) == .Some(pt_utc(2027, 3, 13, 7, 30))
+    assert gap.last(york, pt_utc(2027, 3, 14, 7, 30)) == .Some(pt_utc(2027, 3, 14, 7, 30))
+    assert gap.next(york, pt_utc(2027, 3, 14, 7, 30)) == .Some(pt_utc(2027, 3, 15, 6, 30))
+    // 7 November 2027: 01:30 comes twice, 05:30 and 06:30 UTC.
+    let twice = pt_row(1, 30)
+    assert twice.next(york, pt_utc(2027, 11, 7, 4)) == .Some(pt_utc(2027, 11, 7, 5, 30))
+    assert twice.next(york, pt_utc(2027, 11, 7, 5, 30)) == .Some(pt_utc(2027, 11, 8, 6, 30))
+}
+
+test "timed starts: weekdays, leap days and new year come round on the zone's own calendar" {
+    let york = pt_zone("Z", "EST5EDT,M3.2.0,M11.1.0")?
+    let kiritimati = pt_zone("Z", "<+14>-14")?
+    // Friday 31 December 2027 to Saturday 1 January 2028.
+    let daily = pt_row(0, 0)
+    assert daily.next(york, pt_utc(2027, 12, 31, 5)) == .Some(pt_utc(2028, 1, 1, 5))
+    assert daily.next(kiritimati, pt_utc(2027, 12, 31, 5)) == .Some(pt_utc(2027, 12, 31, 10))
+    let friday = pt_row(20, 0, 16)
+    assert friday.next(york, pt_utc(2027, 12, 31, 12)) == .Some(pt_utc(2028, 1, 1, 1))
+    assert friday.next(york, pt_utc(2028, 1, 1, 1)) == .Some(pt_utc(2028, 1, 8, 1))
+    assert friday.last(york, pt_utc(2028, 1, 1, 0, 59)) == .Some(pt_utc(2027, 12, 25, 1))
+    let weekend = pt_row(9, 0, 96)
+    assert weekend.next(york, pt_utc(2027, 12, 31, 12)) == .Some(pt_utc(2028, 1, 1, 14))
+    assert weekend.next(york, pt_utc(2028, 1, 1, 14)) == .Some(pt_utc(2028, 1, 2, 14))
+    // The leap day is a day like any other, and a date comes once.
+    assert daily.next(york, pt_utc(2028, 2, 28, 5)) == .Some(pt_utc(2028, 2, 29, 5))
+    assert daily.next(york, pt_utc(2028, 2, 29, 5)) == .Some(pt_utc(2028, 3, 1, 5))
+    let leap = pt_row(12, 0, 127, .Some(freemix.clock.WallDate { year: 2028, month: 2, day: 29 }))
+    assert leap.next(york, pt_utc(2027, 6, 1, 0)) == .Some(pt_utc(2028, 2, 29, 17)) && leap.last(york, pt_utc(2028, 2, 29, 16)).is_none()
+    assert leap.next(york, pt_utc(2028, 2, 29, 17)).is_none() && leap.last(york, pt_utc(2030, 1, 1, 0)) == .Some(pt_utc(2028, 2, 29, 17))
+    let bad = PlaylistTimes { starts: [pt_row(12, 0, 127, .Some(freemix.clock.WallDate { year: 2027, month: 2, day: 29 }))], zones: [york] }
+    assert (try bad.validate([])).is_err()
+}
+
+test "timed starts: a playlist without any is saved with the same bytes as before" {
+    let plain = Playlist { entries: [PlaylistEntry { id: 4 }], next_take: 3, observed_frame: 9 }
+    let text = std.json.encode(plain)
+    assert text.ends_with("\"next_take\":3,\"observed_frame\":9,\"movie\":null}")
+    assert std.json.decode<Playlist>(text)? == plain
+    plain.times = .Some(PlaylistTimes { starts: [pt_row(10)], zones: [pt_zone("Z", "EST5EDT,M3.2.0,M11.1.0")?] })
+    plain.validate()?
+    assert std.json.decode<Playlist>(std.json.encode(plain))? == plain
+}

@@ -1,0 +1,354 @@
+namespace freemix.io
+
+// D-Bus messages as bytes: little-endian only, which is what every desktop
+// FreeMix runs on speaks. No I/O. A peer's sizes, counts and nesting are
+// checked before anything is stored for them.
+
+/// Far less than the 128 MiB the standard allows; portal messages are a few hundred bytes.
+pub const DBUS_MAX_MESSAGE: u64 = 1_048_576
+pub const DBUS_MAX_DEPTH: u64 = 16
+pub const DBUS_MAX_VALUES: u64 = 8192
+pub const DBUS_MAX_FDS: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub enum DbusFault {
+    Truncated
+    /// Not a little-endian message of protocol version 1.
+    Header
+    Size { bytes: u64 }
+    Signature
+    TooDeep
+    TooMany
+    Text
+    Descriptors
+}
+
+@derive(Eq, Show)
+pub enum DbusValue {
+    Byte(u8)
+    Bool(bool)
+    Uint(u32)
+    Int(i32)
+    Long(u64)
+    /// A 64-bit float, as its bits. Nothing here computes with one.
+    Double(u64)
+    /// n or q, as 16 bits.
+    Short(u16)
+    Text(str)
+    Path(str)
+    Signature(str)
+    /// The place among the message's descriptors.
+    Fd(u32)
+    /// `signature` is that of one element.
+    List { signature: str, rows: Vec<DbusValue> }
+    Struct(Vec<DbusValue>)
+    /// Two values: the key and what it maps to.
+    Entry(Vec<DbusValue>)
+    /// One value, with its signature.
+    Variant { signature: str, value: Vec<DbusValue> }
+}
+
+pub fn DbusValue.text(v: DbusValue) -> Option<str> {
+    match v { .Text(s) | .Path(s) => .Some(s.clone()), .Variant { value, .. } if value.len() == 1 => value[0].text(), _ => .None }
+}
+
+pub fn DbusValue.uint(v: DbusValue) -> Option<u32> {
+    match v { .Uint(n) => .Some(n), .Variant { value, .. } if value.len() == 1 => value[0].uint(), _ => .None }
+}
+
+/// The value of `key` in an `a{sv}`, without its variant.
+pub fn DbusValue.entry(v: DbusValue, key: str) -> Option<DbusValue> {
+    let .List { rows, .. } = v else { return .None }
+    for r in rows {
+        if r is .Entry(pair) && pair.len() == 2 && (pair[0].text() ?? "") == key {
+            if pair[1] is .Variant { value, .. } && value.len() == 1 { return .Some(value[0].clone()) }
+            return .Some(pair[1].clone())
+        }
+    }
+    .None
+}
+
+/// Builds an `a{sv}`.
+pub fn dbus_options(rows: Vec<(str, str, DbusValue)>) -> DbusValue {
+    let out: Vec<DbusValue> = []
+    for i in 0..rows.len() {
+        out.push(.Entry([.Text(rows[i].0.clone()), .Variant { signature: rows[i].1.clone(), value: [rows[i].2.clone()] }]))
+    }
+    .List { signature: "{sv}", rows: out }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DbusKind { Call, Return, Error, Signal }
+
+@derive(Eq, Show)
+pub struct DbusMessage {
+    pub kind: DbusKind
+    pub serial: u32
+    pub reply_to: u32 = 0
+    pub path: str = ""
+    pub interface: str = ""
+    pub member: str = ""
+    pub error: str = ""
+    pub destination: str = ""
+    pub sender: str = ""
+    pub signature: str = ""
+    pub body: Vec<DbusValue> = []
+    /// Whoever takes the message owns these.
+    pub fds: Vec<i32> = []
+}
+
+// ---- Writing ----
+
+priv fn dbus_pad(mut out: Vec<u8>, to: u64) { while out.len() % to != 0 { out.push(0) } }
+
+priv fn dbus_put_text(mut out: Vec<u8>, s: str) {
+    dbus_pad(mut out, 4)
+    out.push_u32_le(s.len().to_u32())
+    out.push_bytes(std.bytes.of_str(s))
+    out.push(0)
+}
+
+priv fn dbus_put_signature(mut out: Vec<u8>, s: str) {
+    out.push(s.len().to_u8())
+    out.push_bytes(std.bytes.of_str(s))
+    out.push(0)
+}
+
+priv fn dbus_put(mut out: Vec<u8>, v: DbusValue) {
+    match v {
+        .Byte(b) => out.push(b),
+        .Bool(b) => { dbus_pad(mut out, 4); out.push_u32_le(if b { 1 } else { 0 }) },
+        .Uint(n) | .Fd(n) => { dbus_pad(mut out, 4); out.push_u32_le(n) },
+        .Int(n) => { dbus_pad(mut out, 4); out.push_u32_le(n.to_u32()) },
+        .Long(n) | .Double(n) => { dbus_pad(mut out, 8); out.push_u64_le(n) },
+        .Short(n) => { dbus_pad(mut out, 2); out.push_u16_le(n) },
+        .Text(s) | .Path(s) => dbus_put_text(mut out, s),
+        .Signature(s) => dbus_put_signature(mut out, s),
+        .List { signature, rows } => {
+            dbus_pad(mut out, 4)
+            let at = out.len()
+            out.push_u32_le(0)
+            // The padding before the first element is there even without one, and is not counted.
+            dbus_pad(mut out, dbus_align(signature))
+            let from = out.len()
+            for r in rows { dbus_put(mut out, r) }
+            out.put_u32_le(at, (out.len() - from).to_u32())
+        },
+        .Struct(rows) | .Entry(rows) => {
+            dbus_pad(mut out, 8)
+            for r in rows { dbus_put(mut out, r) }
+        },
+        .Variant { signature, value } => {
+            dbus_put_signature(mut out, signature)
+            for r in value { dbus_put(mut out, r) }
+        },
+    }
+}
+
+priv fn dbus_align(signature: str) -> u64 {
+    if signature.is_empty() { return 1 }
+    match signature.byte(0) {
+        'n' | 'q' => 2,
+        'b' | 'i' | 'u' | 's' | 'o' | 'a' | 'h' => 4,
+        'x' | 't' | 'd' | '(' | '{' => 8,
+        _ => 1,
+    }
+}
+
+/// The body must match the message's signature. Descriptors travel beside the bytes.
+pub fn dbus_encode(m: DbusMessage) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for v in m.body { dbus_put(mut body, v) }
+    let fields: Vec<DbusValue> = []
+    let texts = [(1u8, "o", m.path.clone()), (2u8, "s", m.interface.clone()), (3u8, "s", m.member.clone()),
+        (4u8, "s", m.error.clone()), (6u8, "s", m.destination.clone()), (7u8, "s", m.sender.clone())]
+    for i in 0..6 {
+        let (code, kind, text) = texts[i].clone()
+        if text.is_empty() { continue }
+        let value: DbusValue = if code == 1 { .Path(text) } else { .Text(text) }
+        fields.push(.Struct([.Byte(code), .Variant { signature: kind, value: [value] }]))
+    }
+    if m.reply_to != 0 { fields.push(.Struct([.Byte(5), .Variant { signature: "u", value: [.Uint(m.reply_to)] }])) }
+    if !m.signature.is_empty() { fields.push(.Struct([.Byte(8), .Variant { signature: "g", value: [.Signature(m.signature.clone())] }])) }
+    if m.fds.len() > 0 { fields.push(.Struct([.Byte(9), .Variant { signature: "u", value: [.Uint(m.fds.len().to_u32())] }])) }
+    let out: Vec<u8> = ['l', match m.kind { .Call => 1, .Return => 2, .Error => 3, .Signal => 4 }, 0, 1]
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(m.serial)
+    dbus_put(mut out, .List { signature: "(yv)", rows: fields })
+    dbus_pad(mut out, 8)
+    out.push_bytes(body)
+    out
+}
+
+// ---- Reading ----
+
+priv struct DbusCursor { at: u64, end: u64, values: u64 = 0 }
+
+priv fn dbus_skip(b: [u8], mut c: DbusCursor, to: u64) fails { DbusFault } {
+    while c.at % to != 0 {
+        if c.at >= c.end { fail DbusFault.Truncated }
+        c.at += 1
+    }
+}
+
+priv fn dbus_word(b: [u8], mut c: DbusCursor) -> u32 fails { DbusFault } {
+    dbus_skip(b, mut c, 4)?
+    if c.end - c.at < 4 { fail DbusFault.Truncated }
+    c.at += 4
+    std.bytes.load_u32_le(b, c.at - 4)
+}
+
+priv fn dbus_string(b: [u8], mut c: DbusCursor, size: u64) -> str fails { DbusFault } {
+    if c.end - c.at < size + 1 { fail DbusFault.Truncated }
+    if b[c.at + size] != 0 { fail DbusFault.Text }
+    let text = std.text.from_utf8_slice(b[c.at..c.at + size]) catch { _ => fail DbusFault.Text }
+    c.at += size + 1
+    text
+}
+
+/// Where the first complete type of `s[at..]` ends.
+priv fn dbus_type_end(s: str, at: u64, depth: u64) -> u64 fails { DbusFault } {
+    if depth > DBUS_MAX_DEPTH { fail DbusFault.TooDeep }
+    if at >= s.len() { fail DbusFault.Signature }
+    let c = s.byte(at)
+    if c == 'a' { return dbus_type_end(s, at + 1, depth + 1)? }
+    if c == '(' || c == '{' {
+        let close = if c == '(' { ')' } else { '}' }
+        let next = at + 1
+        while next < s.len() && s.byte(next) != close { next = dbus_type_end(s, next, depth + 1)? }
+        if next >= s.len() || next == at + 1 { fail DbusFault.Signature }
+        return next + 1
+    }
+    if !"ybnqiuxtdsoghv".contains(s[at..at + 1]) { fail DbusFault.Signature }
+    at + 1
+}
+
+priv fn dbus_types(s: str) -> Vec<str> fails { DbusFault } {
+    let out: Vec<str> = []
+    let at = 0u64
+    while at < s.len() {
+        let end = dbus_type_end(s, at, 0)?
+        out.push(s[at..end].clone())
+        at = end
+    }
+    out
+}
+
+priv fn dbus_value(b: [u8], mut c: DbusCursor, kind: str, depth: u64) -> DbusValue fails { DbusFault } {
+    if depth > DBUS_MAX_DEPTH { fail DbusFault.TooDeep }
+    c.values += 1
+    if c.values > DBUS_MAX_VALUES { fail DbusFault.TooMany }
+    dbus_skip(b, mut c, dbus_align(kind))?
+    match kind.byte(0) {
+        'y' => {
+            if c.at >= c.end { fail DbusFault.Truncated }
+            c.at += 1
+            .Byte(b[c.at - 1])
+        },
+        'b' => .Bool(dbus_word(b, mut c)? != 0),
+        'u' => .Uint(dbus_word(b, mut c)?),
+        'i' => .Int(dbus_word(b, mut c)?.to_i32()),
+        'h' => .Fd(dbus_word(b, mut c)?),
+        'n' | 'q' => {
+            if c.end - c.at < 2 { fail DbusFault.Truncated }
+            c.at += 2
+            .Short(b[c.at - 2].to_u16() | b[c.at - 1].to_u16() << 8)
+        },
+        'x' | 't' | 'd' => {
+            if c.end - c.at < 8 { fail DbusFault.Truncated }
+            c.at += 8
+            let word = std.bytes.load_u64_le(b, c.at - 8)
+            if kind == "d" { .Double(word) } else { .Long(word) }
+        },
+        's' | 'o' => {
+            let size = dbus_word(b, mut c)?.to_u64()
+            let text = dbus_string(b, mut c, size)?
+            if kind == "o" { .Path(text) } else { .Text(text) }
+        },
+        'g' => {
+            if c.at >= c.end { fail DbusFault.Truncated }
+            c.at += 1
+            .Signature(dbus_string(b, mut c, b[c.at - 1].to_u64())?)
+        },
+        'v' => {
+            if c.at >= c.end { fail DbusFault.Truncated }
+            c.at += 1
+            let signature = dbus_string(b, mut c, b[c.at - 1].to_u64())?
+            if dbus_types(signature)?.len() != 1 { fail DbusFault.Signature }
+            let value = dbus_value(b, mut c, signature, depth + 1)?
+            .Variant { signature, value: [value] }
+        },
+        'a' => {
+            let size = dbus_word(b, mut c)?.to_u64()
+            let element = kind[1..].clone()
+            dbus_skip(b, mut c, dbus_align(element))?
+            if size > c.end - c.at { fail DbusFault.Truncated }
+            let outer = c.end
+            c.end = c.at + size
+            let rows: Vec<DbusValue> = []
+            while c.at < c.end { rows.push(dbus_value(b, mut c, element, depth + 1)?) }
+            c.end = outer
+            .List { signature: element, rows }
+        },
+        _ => {
+            let rows: Vec<DbusValue> = []
+            for t in dbus_types(kind[1..kind.len() - 1])? { rows.push(dbus_value(b, mut c, t, depth + 1)?) }
+            if kind.byte(0) == '(' { return .Struct(rows) }
+            if rows.len() != 2 { fail DbusFault.Signature }
+            .Entry(rows)
+        },
+    }
+}
+
+/// Bytes of one connection until they are messages.
+pub struct DbusInbox {
+    pub bytes: Vec<u8> = []
+    pub fds: Vec<i32> = []
+}
+
+/// The next complete message. After a fault, close the connection and what is left in `fds`.
+pub fn DbusInbox.next(mut q: DbusInbox) -> Option<DbusMessage> fails { DbusFault } {
+    if q.fds.len() > DBUS_MAX_FDS { fail DbusFault.Descriptors }
+    if q.bytes.len() < 16 { return .None }
+    if q.bytes[0] != 'l' || q.bytes[3] != 1 || q.bytes[1] == 0 || q.bytes[1] > 4 { fail DbusFault.Header }
+    let body = std.bytes.load_u32_le(q.bytes, 4).to_u64()
+    let fields = std.bytes.load_u32_le(q.bytes, 12).to_u64()
+    if body > DBUS_MAX_MESSAGE || fields > DBUS_MAX_MESSAGE { fail DbusFault.Size { bytes: std.num.max<u64>(body, fields) } }
+    let start = (16 + fields + 7) / 8 * 8
+    if q.bytes.len() < start + body { return .None }
+    let m = dbus_decode(q.bytes[0..start + body], start, mut q.fds)?
+    q.bytes.consume(start + body)
+    .Some(move m)
+}
+
+priv fn dbus_decode(b: [u8], start: u64, mut waiting: Vec<i32>) -> DbusMessage fails { DbusFault } {
+    let m = DbusMessage {
+        kind: match b[1] { 1 => .Call, 2 => .Return, 3 => .Error, _ => .Signal }, serial: std.bytes.load_u32_le(b, 8),
+    }
+    let c = DbusCursor { at: 12, end: start }
+    let .List { rows, .. } = dbus_value(b, mut c, "a(yv)", 0)? else { fail DbusFault.Header }
+    let fds = 0u64
+    for r in rows {
+        let .Struct(pair) = r else { continue }
+        let .Byte(code) = pair[0] else { continue }
+        let text = pair[1].text() ?? ""
+        match code {
+            1 => m.path = text,
+            2 => m.interface = text,
+            3 => m.member = text,
+            4 => m.error = text,
+            5 => m.reply_to = pair[1].uint() ?? 0,
+            6 => m.destination = text,
+            7 => m.sender = text,
+            8 => if pair[1] is .Variant { value, .. } && value[0] is .Signature(s) { m.signature = s.clone() },
+            9 => fds = (pair[1].uint() ?? 0).to_u64(),
+            _ => (),
+        }
+    }
+    let d = DbusCursor { at: start, end: b.len() }
+    for t in dbus_types(m.signature)? { m.body.push(dbus_value(b, mut d, t, 0)?) }
+    if fds > waiting.len() { fail DbusFault.Descriptors }
+    m.fds = waiting[0..fds].to_vec()
+    waiting = waiting[fds..].to_vec()
+    move m
+}

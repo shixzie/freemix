@@ -44,6 +44,8 @@ priv const TPL_SNAP: i64 = 2925
 /// While on, a click adds to the selection or takes away.
 priv const TPL_MULTI: i64 = 2926
 priv const TPL_ALL: i64 = 2927
+/// Asks for an SVG file and adds what it draws.
+priv const TPL_SVG: i64 = 2928
 priv const TPL_ALIGN: i64 = 2931
 priv const TPL_NUDGE: i64 = 2941
 priv const TPL_TAB: i64 = 2946
@@ -105,6 +107,8 @@ priv enum TplAnswer {
 priv enum TplRequest {
     Open { title: u64 }
     Send(TplOrder)
+    /// Reads a drawing for a canvas of this size. Nothing is sent.
+    Svg { path: str, width: u32, height: u32 }
 }
 
 /// What the inspector shows.
@@ -140,9 +144,9 @@ priv enum TplRecord {
 priv enum TplList { Elements, Groups, Fields }
 
 @derive(Copy, Eq, Show)
-priv enum TplTab { Place, Letters, Look, Content }
+priv enum TplTab { Place, Letters, Look, Content, Mask }
 
-priv const TPL_TABS: [TplTab; 4] = [.Place, .Letters, .Look, .Content]
+priv const TPL_TABS: [TplTab; 5] = [.Place, .Letters, .Look, .Content, .Mask]
 
 @derive(Eq, Show)
 priv struct TplFlight {
@@ -157,6 +161,8 @@ priv struct TplFlight {
     draft: bool = false
     /// What to choose once it is there.
     choose: TplKey = .Nothing
+    /// What to say then instead of "Done".
+    said: str = ""
 }
 
 priv struct TplState {
@@ -183,9 +189,12 @@ priv struct TplState {
     gone: bool = false
     list: TplList = .Elements
     tab: TplTab = .Place
-    /// The part of a text, and the font of the title, that the fields show.
+    /// The part of a text, the font of the title and the mask that the fields
+    /// show.
     part: u64 = 0
     font: u64 = 0
+    mask: u64 = 0
+    svg: TplSvg = .Idle
     rows_page: u64 = 0
     snap: bool = true
     multi: bool = false
@@ -327,6 +336,7 @@ priv fn tpl_show_record(mut s: TplState, key: TplKey) {
     s.bad = []
     s.part = 0
     s.font = 0
+    s.mask = 0
     s.fill += 1
 }
 
@@ -379,6 +389,7 @@ priv fn tpl_open(mut s: TplState, title: u64) -> bool {
 
 priv fn tpl_turn_to(mut s: TplState, title: u64) {
     s.title = title
+    s.svg = .Idle
     s.asked = false
     s.begun = true
     s.source = .None
@@ -481,12 +492,13 @@ priv fn tpl_refusal(s: TplState, tag: i64) -> str {
         TPL_ROWS_NEXT => if (s.rows_page + 1) * TPL_ROWS < tpl_rows(s).len() { "" } else { last },
         TPL_ALL => if !act.is_empty() { act } else if s.desk is .Some(d) && !d.sheet.elements.is_empty() { "" } else { "The title is empty. / El título está vacío." },
         TPL_ADD_TEXT | TPL_ADD_SHAPE | TPL_ADD_IMAGE | TPL_ADD_CLOCK | TPL_ADD_TICKER | TPL_ADD_FIELD => if act.is_empty() { tpl_add_refusal(s, tag) } else { act },
+        TPL_SVG => if act.is_empty() { tpl_svg_refusal(s) } else { act },
         TPL_UNGROUP => if !act.is_empty() { act } else if s.key is .Group { .. } { "" } else { "Choose a group in the list. / Elige un grupo en la lista." },
         TPL_MEMBERS => if act.is_empty() { tpl_members_refusal(s) } else { act },
         TPL_REMOVE => if act.is_empty() { tpl_remove_refusal(s) } else { act },
         TPL_COPY | TPL_GROUP => if !act.is_empty() { act } else if tpl_picked(s) == 0 { TPL_PICK.clone() } else { tpl_room(s, tag) },
         _ => {
-            if tpl_at(tag, TPL_TAB, 4) is .Some(i) { return if s.key is .Element { .. } { tpl_tab_refusal(s, TPL_TABS[i]) } else { TPL_PICK.clone() } }
+            if tpl_at(tag, TPL_TAB, 5) is .Some(i) { return tpl_tab_refusal(s, TPL_TABS[i]) }
             if tpl_at(tag, TPL_CYCLE, TPL_CELLS) is .Some(i) {
                 let why = tpl_edit_refusal(s)
                 if !why.is_empty() { return why }
@@ -504,8 +516,9 @@ priv fn tpl_refusal(s: TplState, tag: i64) -> str {
 }
 
 priv fn tpl_tab_refusal(s: TplState, tab: TplTab) -> str {
+    if s.mine is .Some(.Group(_)) { return if tab is .Place | .Mask { "" } else { "Choose one of its elements for this. / Elige uno de sus elementos para esto." } }
     let .Some(.Element(e)) = s.mine else { return TPL_PICK.clone() }
-    let pictured = e.kind is .Image { .. } | .Shape { .. }
+    let pictured = e.kind is .Image { .. } | .Shape { .. } | .Drawing { .. }
     if tab == .Letters && pictured { "This element has no text. / Este elemento no tiene texto." } else { "" }
 }
 
@@ -611,7 +624,7 @@ priv fn tpl_take(mut s: TplState, source: TplSource) {
 priv fn tpl_settle(mut s: TplState, source: TplSource, landed: Option<TplFlight>) {
     if landed is .Some(flight) {
         let kept = tpl_holds(source.sheet, flight.edits)
-        s.note = if kept { "Done. / Hecho." } else { "Saved, but the title now reads otherwise. Look at it before going on. / Guardado, pero el título ahora se lee distinto. Compruébalo antes de seguir." }
+        s.note = if kept && !flight.said.is_empty() { flight.said.clone() } else if kept { "Done. / Hecho." } else { "Saved, but the title now reads otherwise. Look at it before going on. / Guardado, pero el título ahora se lee distinto. Compruébalo antes de seguir." }
         if flight.choose != .Nothing {
             let note = s.note.clone()
             tpl_show_record(mut s, .Nothing)
@@ -649,10 +662,12 @@ priv fn tpl_settle(mut s: TplState, source: TplSource, landed: Option<TplFlight>
 priv fn tpl_show_again(mut s: TplState) {
     let part = s.part
     let font = s.font
+    let mask = s.mask
     let key = s.key
     tpl_show_record(mut s, key)
     s.part = part
     s.font = font
+    s.mask = mask
 }
 
 /// Whether a reading shows what the edits asked for. Copies, moves and fits
@@ -730,6 +745,10 @@ priv fn tpl_next(mut s: TplState) -> Option<TplRequest> {
     if !s.asked && !s.foreign {
         s.asked = true
         return .Some(.Open { title: s.title })
+    }
+    if s.svg.clone() is .Ready { path } && s.desk is .Some(d) && d.sheet.overview is .Some(o) {
+        s.svg = .Reading
+        return .Some(.Svg { path, width: o.width, height: o.height })
     }
     let .Some(order) = s.pending.take() else { return .None }
     .Some(.Send(order))
@@ -969,6 +988,7 @@ priv fn tpl_press(mut s: TplState, tag: i64, now: u64) {
         TPL_MULTI => { s.multi = !s.multi }
         TPL_ALL => tpl_pick_all(mut s),
         TPL_ADD_FIELD => tpl_new_field(mut s),
+        TPL_SVG => { s.svg = .Ask }
         TPL_ADD_TEXT | TPL_ADD_SHAPE | TPL_ADD_IMAGE | TPL_ADD_CLOCK | TPL_ADD_TICKER => {
             let made = tpl_added(s, tag)
             let _ = tpl_send(mut s, made.0.clone(), false, .Element { id: made.1 })
@@ -1001,7 +1021,7 @@ priv fn tpl_press_numbered(mut s: TplState, tag: i64) {
         if rows[at].key is .Element { id } { let _ = tpl_pick(mut s, .Some(id)) } else { let _ = tpl_choose(mut s, rows[at].key) }
         return
     }
-    if tpl_at(tag, TPL_TAB, 4) is .Some(i) {
+    if tpl_at(tag, TPL_TAB, 5) is .Some(i) {
         // Text that means nothing would be out of sight.
         if !s.bad.is_empty() { s.note = tpl_slot_help(s.bad[0]) } else {
             s.tab = TPL_TABS[i]

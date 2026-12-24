@@ -1,0 +1,84 @@
+namespace freemix_tele_probe
+
+// What the drawing costs a frame, on this machine and in this build.
+
+priv const BENCH_PEOPLE: u64 = 2
+priv const BENCH_MARKS: u64 = 250
+
+/// A gentle curve of `count` points, somewhere on the picture.
+priv fn bench_curve(n: u64, count: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let x0 = 2_000 + (n * 7_919) % 50_000
+    let y0 = 2_000 + (n * 4_409) % 50_000
+    for i in 0..count {
+        out.push((x0 + i * 400).to_u32())
+        out.push((y0 + (i * i * 37) % 9_000).to_u32())
+    }
+    out
+}
+
+priv fn bench_order(mark: u64, points: Vec<u32>, at: u64, done: bool) -> freemix.telestrator.InkOrder {
+    freemix.telestrator.InkOrder {
+        mark, at, points: points.clone(), pressure: [], done
+        tool: freemix.telestrator.InkTool { kind: .Freehand, color: freemix.telestrator.ink_color(0xff2020), width: 8, brief: false }
+    }
+}
+
+priv fn bench_line(name: str, times: Vec<u64>) -> str {
+    let sorted = times.clone()
+    sorted.sort()
+    let last = sorted.len() - 1
+    "bench ${name}: median ${sorted[sorted.len() / 2] / 1_000} us, worst ${sorted[last] / 1_000} us of ${sorted.len()} frames\n"
+}
+
+priv fn bench() -> Option<str> needs { std.sys.Clock } {
+    let ink = freemix.telestrator.LiveInk.new(1920, 1080, 1)
+    let now: u64 = 1_000
+    let seats: Vec<u64> = []
+    for person in 1..=BENCH_PEOPLE { seats.push((try ink.join(person, 0, now)).ok()?) }
+    for n in 0..BENCH_PEOPLE * BENCH_MARKS {
+        // A slower clock than any limit on speed.
+        now += 1_000
+        let who = n % BENCH_PEOPLE
+        let _ = (try ink.draw(who + 1, seats[who], bench_order(n / BENCH_PEOPLE + 1, bench_curve(n, 24), 0, true), now)).ok()?
+        let _ = ink.advance(now)
+    }
+    let out = "bench 1920x1080, ${ink.marks().len()} strokes of ${BENCH_PEOPLE} people\n"
+    let still: Vec<u64> = []
+    let layer: Vec<u64> = []
+    for _ in 0..200 {
+        now += 16
+        let a = std.sys.Clock.now()
+        let changed = ink.advance(now)
+        still.push(std.sys.Clock.now() - a)
+        if changed { return .None }
+    }
+    out.push(bench_line("nothing new", still))
+    // One stroke that grows by three points in every frame.
+    let growing: Vec<u64> = []
+    let mark = BENCH_MARKS + 1
+    let points = bench_curve(77, 120)
+    for step in 0..40 {
+        now += 100
+        let part = points[step * 6..step * 6 + 6].to_vec()
+        let a = std.sys.Clock.now()
+        let _ = (try ink.draw(1, seats[0], bench_order(mark, part, step * 3, step == 39), now)).ok()?
+        if !ink.advance(now) { return .None }
+        growing.push(std.sys.Clock.now() - a)
+        let b = std.sys.Clock.now()
+        if ink.pixels().is_none() { return .None }
+        layer.push(std.sys.Clock.now() - b)
+    }
+    out.push(bench_line("a stroke grows by 3 points", growing))
+    out.push(bench_line("copying the finished layer out", layer))
+    let undo: Vec<u64> = []
+    for _ in 0..20 {
+        now += 2_000
+        let a = std.sys.Clock.now()
+        if !((try ink.edit(1, seats[0], .Undo, now)).ok()?) { return .None }
+        let _ = ink.advance(now)
+        undo.push(std.sys.Clock.now() - a)
+    }
+    out.push(bench_line("undo repaints one person's ${BENCH_MARKS} strokes", undo))
+    .Some(out)
+}

@@ -12,7 +12,7 @@ priv fn meter_block(n: u64) -> freemix.protocol.ServerMessage {
 
 test "meter delivery: peers get the latest block after handshake with only their own audio privileges" {
     provide { WebRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
-        freemix.server.SessionServer.Memory, SessionIo.Live(Config {}) } {
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config {}) } {
         let _ = freemix.server.SessionServer.mark_ready()?
         let viewer = started("viewer", 0)
         let mixer = started("operator", 0)

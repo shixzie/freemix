@@ -5,12 +5,14 @@ namespace freemix.titles
 /// anchors from GPOS, or `kern` pairs. It never opens a file or looks
 /// up a system font. Every read is bounds-checked and out-of-range reads give
 /// zero. Damaged `glyf` outlines draw wrongly but never trap; a damaged CFF
-/// glyph is not drawn at all. A variable face is drawn at its default instance.
+/// glyph is not drawn at all. A variable face can be put anywhere on its axes.
 pub struct TitleFont {
     data: Vec<u8>
     ascent: i64
     descent: i64
     line_gap: i64
+    /// Units in one em.
+    units: u64
     glyph_count: u64
     metric_count: u64
     long_loca: bool
@@ -23,13 +25,12 @@ pub struct TitleFont {
     /// A symbol face, whose characters live at U+F000..=U+F0FF.
     cmap_symbol: bool
     kern_pairs: Vec<KernPairs>
-    pair_subtables: Vec<LayoutSubtable>
-    mark_base_subtables: Vec<LayoutSubtable>
-    mark_mark_subtables: Vec<LayoutSubtable>
     /// Where the rules for shaping text are.
     layout: LayoutFace
     /// Outlines of an OpenType face, which has no `glyf` or `loca`.
     cff: Option<CffFont>
+    /// Set for a variable face away from its default instance.
+    variation: Option<FontVariation> = .None
 }
 
 const MAX_GLYPH_POINTS: u64 = 65_536
@@ -145,12 +146,13 @@ pub fn TitleFont.parse(move bytes: Vec<u8>) -> TitleFont fails { TitleAssetError
     if chosen_format == 0 {
         fail TitleAssetError.FontUnsupported { reason: "no Unicode format 4, 6, or 12 cmap" }
     }
-    let kern_pairs = kern_tables(bytes, face)
-    let pair_subtables = pair_spacing(bytes, face, kern_pairs.is_empty())
+    let layout = LayoutFace.read(bytes, face, glyph_count)
+    let kern_pairs: Vec<KernPairs> = if layout.places(bytes, layout_tag("kern")) { [] } else { kern_tables(bytes, face) }
     TitleFont {
         ascent,
         descent,
         line_gap: std.num.max(be16s(bytes, hhea + 8), 0),
+        units: std.num.max(be16(bytes, head + 18), 16),
         glyph_count,
         metric_count,
         long_loca,
@@ -162,10 +164,7 @@ pub fn TitleFont.parse(move bytes: Vec<u8>) -> TitleFont fails { TitleAssetError
         cmap_format: chosen_format,
         cmap_symbol: chosen_rank == 1,
         kern_pairs: move kern_pairs,
-        pair_subtables: move pair_subtables,
-        mark_base_subtables: gpos_subtables(bytes, face, 0x6D61726B, 4),
-        mark_mark_subtables: gpos_subtables(bytes, face, 0x6D6B6D6B, 6),
-        layout: LayoutFace.read(bytes, face, glyph_count),
+        layout: move layout,
         cff: move cff,
         data: move bytes,
     }
@@ -216,7 +215,9 @@ pub fn TitleFont.glyph_index(font: TitleFont, scalar: u32) -> u64 {
 }
 
 fn TitleFont.advance_units(font: TitleFont, glyph: u64) -> u64 {
-    be16(font.data, font.hmtx + std.num.min(glyph, font.metric_count - 1) * 4)
+    let width = be16(font.data, font.hmtx + std.num.min(glyph, font.metric_count - 1) * 4)
+    let .Some(varied) = font.variation else { return width }
+    std.num.max(width.to_i64() + font.advance_delta(varied, glyph), 0).to_u64()
 }
 
 /// Pixels per font unit: the font size spans ascent to descent.
@@ -330,6 +331,19 @@ fn TitleFont.outline_at(font: TitleFont, glyph: u64) -> Option<u64> {
 /// Left and right ink edges in font units, from the header of a `glyf` outline.
 fn TitleFont.ink_span(font: TitleFont, glyph: u64) -> Option<(i64, i64)> {
     if font.cff is .Some(cff) { return cff.ink_span(font.data, glyph) }
+    if font.variation is .Some(v) && v.gvar != 0 {
+        let outline = GlyphOutline { edges: [], points: 0, components: 0 }
+        font.collect(glyph, UNIT_MATRIX, 0, mut outline)
+        if outline.edges.is_empty() { return .None }
+        let low = outline.edges[0].x0
+        let high = low
+        for e in outline.edges {
+            low = std.f64.min(low, e.x1)
+            high = std.f64.max(high, e.x1)
+        }
+        let span = (round_i64(low), round_i64(high))
+        return if span.1 > span.0 { .Some(span) } else { .None }
+    }
     let .Some(at) = font.outline_at(glyph) else { return .None }
     let left = be16s(font.data, at + 2)
     let right = be16s(font.data, at + 6)
@@ -341,14 +355,43 @@ fn TitleFont.collect(font: TitleFont, glyph: u64, m: GlyphMatrix, depth: u64, mu
     let .Some(base) = font.outline_at(glyph) else { return }
     let contours = be16s(font.data, base)
     if contours < 0 {
-        font.collect_components(base + 10, m, depth, mut out)
+        font.collect_components(glyph, base + 10, m, depth, mut out)
         return
     }
     if contours == 0 { return }
     let count = contours.to_u64()
-    let point_count = be16(font.data, base + 10 + (count - 1) * 2) + 1
-    out.points += point_count
+    out.points += be16(font.data, base + 10 + (count - 1) * 2) + 1
     if out.points > MAX_GLYPH_POINTS { return }
+    let .Some(plain) = font.simple_points(base, count) else { return }
+    if font.variation is .Some(v) && v.gvar != 0 {
+        let xs = plain.points.map { p => p.x }
+        let ys = plain.points.map { p => p.y }
+        if font.point_deltas(glyph, xs, ys, plain.ends) is .Some(moved) {
+            // The first phantom point is where the pen stands.
+            let origin = moved[xs.len()].0
+            for i in 0..xs.len() {
+                let p = plain.points[i]
+                plain.points[i] = GlyphPoint { x: p.x + moved[i].0 - origin, y: p.y + moved[i].1, on: p.on }
+            }
+        }
+    }
+    let points = plain.points.map { p => m.apply(p.x, p.y, p.on) }
+    let begin: u64 = 0
+    for end in plain.ends {
+        add_contour(mut out.edges, points.view_of()[begin..end])
+        begin = end
+    }
+}
+
+struct SimplePoints {
+    points: Vec<GlyphPoint>
+    ends: Vec<u64>
+}
+
+/// The points of a glyph with `count` contours, in font units, and where each
+/// contour ends. `None` when the contours are out of order.
+fn TitleFont.simple_points(font: TitleFont, base: u64, count: u64) -> Option<SimplePoints> {
+    let point_count = be16(font.data, base + 10 + (count - 1) * 2) + 1
     let at = base + 10 + count * 2
     at += 2 + be16(font.data, at)
     let flags: Vec<u64> = []
@@ -389,21 +432,32 @@ fn TitleFont.collect(font: TitleFont, glyph: u64, m: GlyphMatrix, depth: u64, mu
             value += be16s(font.data, at)
             at += 2
         }
-        points.push(m.apply(xs[index].to_f64(), value.to_f64(), (flag & 1) != 0))
+        points.push(GlyphPoint { x: xs[index].to_f64(), y: value.to_f64(), on: (flag & 1) != 0 })
         index += 1
     }
+    let ends: Vec<u64> = []
     let begin: u64 = 0
     for i in 0..count {
         let end = be16(font.data, base + 10 + i * 2) + 1
-        if end < begin || end > point_count { return }
-        add_contour(mut out.edges, points.view_of()[begin..end])
+        if end < begin || end > point_count { return .None }
+        ends.push(end)
         begin = end
     }
+    .Some(SimplePoints { points, ends })
 }
 
-fn TitleFont.collect_components(font: TitleFont, start: u64, m: GlyphMatrix, depth: u64, mut out: GlyphOutline) {
+/// Bytes of a part's record after its flags and glyph.
+fn component_size(flags: u64) -> u64 {
+    let size: u64 = if (flags & 1) != 0 { 4 } else { 2 }
+    if (flags & 8) != 0 { size + 2 } else if (flags & 64) != 0 { size + 4 } else if (flags & 128) != 0 { size + 8 } else { size }
+}
+
+fn TitleFont.collect_components(font: TitleFont, whole: u64, start: u64, m: GlyphMatrix, depth: u64, mut out: GlyphOutline) {
     let at = start
     let more = true
+    let moved: Option<Vec<(f64, f64)>> = .None
+    if font.variation is .Some(v) && v.gvar != 0 { moved = font.varied_points(whole) }
+    let part: u64 = 0
     while more {
         out.components += 1
         if out.components > MAX_GLYPH_COMPONENTS { return }
@@ -425,6 +479,11 @@ fn TitleFont.collect_components(font: TitleFont, start: u64, m: GlyphMatrix, dep
                 dy = (if by >= 128 { by - 256 } else { by }).to_f64()
             }
         }
+        if moved is .Some(by) && part + 4 < by.len() {
+            dx += by[part].0 - by[by.len() - 4].0
+            dy += by[part].1
+        }
+        part += 1
         at += if wide { 4 } else { 2 }
         let xx: f64 = 1.0
         let yx: f64 = 0.0

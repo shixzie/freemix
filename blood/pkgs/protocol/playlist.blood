@@ -28,6 +28,10 @@ pub struct PlaylistStatus {
     pub loop_mode: PlaylistLoop = .Off
     pub entries: Vec<WirePlaylistEntry> = []
     pub state: PlaylistRunState = .Stopped
+    /// Of the airing: this much of its entry was over when it began, as when
+    /// a timed start joined it late.
+    @std.Json(omit_empty: true) pub joined_frames: Option<u64> = .None
+    @std.Json(omit_empty: true) pub times: Option<PlaylistTimes> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -70,13 +74,14 @@ pub fn PlaylistOperation.validate(op: PlaylistOperation) fails { WireError } {
                 .After { frames } => if frames > MAX_PLAYLIST_FRAME { fail bad_playlist() },
             }
         }
+        .Times { starts } => validate_timed_starts(starts)?,
         .Jump { entry } => if entry == 0 { fail bad_playlist() },
         _ => (),
     }
 }
 
 pub fn PlaylistStatus.announced(p: PlaylistStatus) -> bool {
-    !p.entries.is_empty() || p.loop_mode != .Off || p.state != .Stopped
+    !p.entries.is_empty() || p.loop_mode != .Off || p.state != .Stopped || p.times.is_some()
 }
 
 pub fn PlaylistStatus.entry(p: PlaylistStatus, id: u64) -> Option<WirePlaylistEntry> {
@@ -87,6 +92,8 @@ pub fn PlaylistStatus.entry(p: PlaylistStatus, id: u64) -> Option<WirePlaylistEn
 pub fn PlaylistStatus.validate(p: PlaylistStatus) fails { WireError } {
     validate_playlist_entries(p.entries)?
     if p.frame > MAX_PLAYLIST_FRAME { fail bad_playlist() }
+    if p.times is .Some(times) { times.validate(p.entries)? }
+    if p.joined_frames.is_some() && !(p.state is .Playing { .. } | .Paused { .. }) { fail bad_playlist() }
     let id: Option<u64> = match p.state {
         .Stopped => return,
         .Finished { last } => last,
@@ -112,7 +119,7 @@ pub fn PlaylistStatus.validate(p: PlaylistStatus) fails { WireError } {
         .Paused { elapsed_frames, .. } => elapsed_frames,
         _ => 0u64,
     }
-    if !row.follow_media && elapsed >= row.duration_frames { fail bad_playlist() }
+    if !row.follow_media && elapsed.saturating_add(p.joined_frames ?? 0) >= row.duration_frames { fail bad_playlist() }
 }
 
 pub fn PlaylistStatus.references_exist(p: PlaylistStatus, inputs: [InputStatus]) -> bool {

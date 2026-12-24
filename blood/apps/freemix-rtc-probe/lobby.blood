@@ -1,0 +1,305 @@
+namespace freemix_rtc_probe
+
+// The whole guest path with a real browser: the daemon's own page script, the real lobby and links,
+// and the worker the daemon runs. Only the routes are repeated here, without their checks of where a
+// request came from; `apps/freemixd/guest_rtc_tests.blood` has those.
+//
+// The producer is scripted, from when the guest is connected:
+//   0 s both allowed   5 s neither   8 s both again   13 s the guest is removed
+
+@derive(std.Json)
+priv struct KeyWire { token: str }
+@derive(std.Json)
+priv struct OfferWire { offer: str }
+@derive(std.Json)
+priv struct AnswerWire { answer: str }
+@derive(std.Json)
+priv struct AskWire { cut_sound: bool, cut_picture: bool }
+@derive(std.Json)
+priv struct StateWire { flags: u8, sound_term: u64, picture_term: u64, connected: bool, ended: bool }
+
+priv const PHASES: u64 = 4
+
+priv struct Producer {
+    guest: freemix.guest.GuestId
+    lobby: u64
+    seat: str
+    ticket: str
+    since_ms: Option<u64> = .None
+    phase: u64 = 0
+    /// For each phase: samples louder than silence, and pictures.
+    loud: Vec<u64> = [0, 0, 0, 0]
+    pictures: Vec<u64> = [0, 0, 0, 0]
+    /// Pictures that differ from the one before.
+    changed: u64 = 0
+    last: Vec<u8> = []
+    sounds: u64 = 0
+    screens: u64 = 0
+    listed: bool = false
+    /// From the removal to the last line.
+    gone_ms: Option<u64> = .None
+    requests: u64 = 0
+    pcm: Vec<u8> = []
+    jpegs: Vec<u8> = []
+    played: u64 = 0
+}
+
+priv fn producer_open() -> Producer needs { freemix.guest.GuestLobby } fails { freemix.guest.LobbyRefusal } {
+    let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+    let invite = freemix.guest.GuestLobby.invite(freemix.guest.lobby_admin_grants(), lobby, "Link", .None, 60_000, false)?
+    let seat = freemix.guest.GuestLobby.claim(invite.code, .None, "Ana", "abcdefghijklmnopqrstuvwxyz012345")?
+    let link = freemix.guest.GuestLobby.connect(seat.token)?
+    freemix.guest.GuestLobby.report(link, freemix.guest.LobbyReport {
+        preflight: freemix.guest.LobbyPreflight { camera: .Ready, microphone: .Ready, speaker: .Ready,
+            signal: freemix.guest.LatencyEchoHealth { round_trip_ms: .Some(40), echo_return_loss_db: .None } },
+        audio_on: true, video_on: true,
+    })?
+    let grants = freemix.guest.lobby_operator_grants()
+    freemix.guest.GuestLobby.run(grants, lobby, .Admit { guest: seat.guest, allows: freemix.guest.LobbyAllows { audio: true, video: true } })?
+    freemix.guest.GuestLobby.run(grants, lobby, .Return { guest: seat.guest, video: .Program, audio: .Master })?
+    Producer { guest: seat.guest, lobby, seat: seat.token.clone(), ticket: freemix.guest.GuestLobby.ticket(link)?.token.clone() }
+}
+
+priv fn producer_allow(p: Producer, on: bool) needs { freemix.guest.GuestLobby } {
+    let _ = try freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), p.lobby,
+        .Allow { guest: p.guest, allows: freemix.guest.LobbyAllows { audio: on, video: on } })
+}
+
+/// Every 10 ms or later: what the daemon does with a guest in its tick.
+priv fn producer_step(mut p: Producer, source: Source, now_ms: u64) needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks, freemix.process.Processes } {
+    // The page asks for its link even now and then, so the seat stays taken by hand.
+    let lines = freemix.guest.MediaLinks.lines()
+    let loud: u64 = 0
+    let photo: Option<Vec<u8>> = .None
+    for m in lines {
+        if p.since_ms is .None { p.since_ms = .Some(now_ms) }
+        let voice = freemix.guest.MediaLinks.take_voice(m.guest, m.generation, 480)
+        for v in voice { if v > 0.02 || v < -0.02 { loud += 1 } }
+        photo = freemix.guest.MediaLinks.take_photo(m.guest, m.generation)
+        drain(source.sound, mut p.pcm)
+        let n = p.pcm.len() / 4 * 2
+        if n > 0 {
+            let block: Vec<f32> = Vec.with_capacity(n)
+            for i in 0..n {
+                let raw = std.bytes.load_u16_le(p.pcm.view_of(), 2 * i).to_i32()
+                block.push((if raw >= 32_768 { raw - 65_536 } else { raw }).to_f32() / 32_768.0)
+            }
+            p.pcm.drop_front(n * 2)
+            if freemix.guest.MediaLinks.give_sound(m.guest, m.generation, m.return_audio_term, block) { p.sounds += 1 }
+        }
+        drain(source.picture, mut p.jpegs)
+        // JPEGs one after another: the next begins where an end and a start meet.
+        let at: u64 = 1
+        while at + 4 <= p.jpegs.len() {
+            if p.jpegs[at] == 0xff && p.jpegs[at + 1] == 0xd9 && p.jpegs[at + 2] == 0xff && p.jpegs[at + 3] == 0xd8 {
+                let one = p.jpegs.view_of()[0..at + 2].to_vec()
+                p.jpegs.drop_front(at + 2)
+                at = 0
+                if freemix.guest.MediaLinks.give_screen(m.guest, m.generation, m.return_video_term, .Program, one) { p.screens += 1 }
+            }
+            at += 1
+        }
+    }
+    p.listed = !lines.is_empty()
+    let .Some(since) = p.since_ms else { return }
+    let at = now_ms - since
+    // What the producer changed shows at once, or this counts it against the next phase.
+    p.loud[p.phase] += loud
+    if photo is .Some(jpeg) {
+        p.pictures[p.phase] += 1
+        if jpeg != p.last { p.changed += 1 }
+        p.last = jpeg.clone()
+    }
+    if p.phase == 0 && at >= 5_000 { p.phase = 1; producer_allow(p, false) }
+    else if p.phase == 1 && at >= 8_000 { p.phase = 2; producer_allow(p, true) }
+    else if p.phase == 2 && at >= 13_000 {
+        p.phase = 3
+        let _ = try freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), p.lobby, .Remove { guest: p.guest })
+    }
+    if p.phase == 3 && !p.listed && p.gone_ms is .None { p.gone_ms = .Some(at - 13_000) }
+}
+
+priv fn producer_line(p: Producer) -> str {
+    "{\"loud\":[${p.loud[0]},${p.loud[1]},${p.loud[2]},${p.loud[3]}],\"pictures\":[${p.pictures[0]},${p.pictures[1]},${p.pictures[2]},${p.pictures[3]}],\"changed\":${p.changed},\"sounds\":${p.sounds},\"screens\":${p.screens},\"goneMs\":${p.gone_ms ?? 99999},\"soundRequests\":${p.requests}}"
+}
+
+priv fn header_of(asked: Asked, name: str) -> str {
+    for line in asked.head.split("\r\n") {
+        if std.text.ascii_lower_str(line).starts_with("${name}: ") { return line[name.len() + 2..].clone() }
+    }
+    ""
+}
+
+priv struct Reply { status: str, kind: str, body: Vec<u8> }
+
+priv fn reply_json(body: str) -> Reply { Reply { status: "200 OK", kind: "application/json", body: std.bytes.of_str(body) } }
+
+priv fn lobby_answer(mut p: Producer, asked: Asked) -> Reply
+    needs { freemix.guest.MediaLinks, freemix.guest_media.GuestRtc } fails { freemix.guest.LobbyRefusal } {
+    let bad = freemix.guest.LobbyRefusal.Malformed
+    let key = header_of(asked, "x-freemix-media")
+    let path = asked.line.split(" ")[1].clone()
+    match path {
+        "/v1/guest/media/open" => reply_json(std.json.encode(KeyWire { token: freemix.guest.MediaLinks.open(p.seat, p.ticket)?.token.clone() })),
+        "/v1/guest/media/close" => {
+            freemix.guest.MediaLinks.close(key)
+            reply_json("\"Done\"")
+        }
+        "/v1/guest/media/rtc" => {
+            let wire: Option<OfferWire> = (try std.json.decode<OfferWire>(asked.body)).ok()
+            let .Some(w) = wire else { fail bad }
+            reply_json(std.json.encode(AnswerWire { answer: freemix.guest_media.GuestRtc.offer(key, w.offer)? }))
+        }
+        "/v1/guest/media/rtc/state" => {
+            let wire: Option<AskWire> = (try std.json.decode<AskWire>(asked.body)).ok()
+            let .Some(w) = wire else { fail bad }
+            let v = freemix.guest_media.GuestRtc.view(key, w.cut_sound, w.cut_picture)?
+            reply_json(std.json.encode(StateWire { flags: freemix.guest.media_flags(v.media), sound_term: v.media.audio_term, picture_term: v.media.video_term, connected: v.connected, ended: v.ended }))
+        }
+        "/v1/guest/media/sound" => {
+            p.requests += 1
+            let .Some(stamp) = freemix.guest.media_request(asked.raw.view_of()) else { fail bad }
+            let .Some(samples) = freemix.guest.media_samples(asked.raw.view_of()[freemix.guest.MEDIA_REQUEST_HEAD..]) else { fail bad }
+            Reply { status: "200 OK", kind: "application/octet-stream", body: freemix.guest.media_sound_answer(freemix.guest.MediaLinks.receive_sound(key, stamp, samples)?) }
+        }
+        "/v1/guest/media/picture" => {
+            let .Some(stamp) = freemix.guest.media_request(asked.raw.view_of()) else { fail bad }
+            let jpeg = asked.raw.view_of()[freemix.guest.MEDIA_REQUEST_HEAD..].to_vec()
+            Reply { status: "200 OK", kind: "application/octet-stream", body: freemix.guest.media_picture_answer(freemix.guest.MediaLinks.receive_picture(key, stamp, jpeg)?) }
+        }
+        _ => Reply { status: "404 Not Found", kind: "text/plain", body: [] }
+    }
+}
+
+/// The page around the script: what `guest_page_script` gives it, and then the numbers.
+priv const LOBBY_PAGE: str = """
+    <!doctype html>
+    <meta charset="utf-8">
+    <title>FreeMix lobby probe</title>
+    <video id="return" autoplay playsinline controls hidden></video>
+    <script src="/script.js"></script>
+    <script>
+    const seconds = Number(new URLSearchParams(location.search).get("seconds") || 18);
+    const report = body => fetch("/report", { method: "POST", body: JSON.stringify(body) });
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const errors = [];
+    addEventListener("error", e => errors.push(String(e.message)));
+    // Only to read its numbers; the script makes and drives it.
+    const peers = [], Real = RTCPeerConnection;
+    globalThis.RTCPeerConnection = class extends Real { constructor(...a) { super(...a); peers.push(this); } };
+    async function run() {
+      const view = document.getElementById("return"), stop = new AbortController();
+      const m = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, video: { width: 640, height: 360, frameRate: 25 } });
+      const tracks = { audio: m.getAudioTracks()[0], video: m.getVideoTracks()[0] };
+      const notes = [], seen = { states: [], decoded: [], energy: 0, shown: 0, hidden: 0, changes: 0 };
+      let ended = "", last = null;
+      const session = await FreeMixGuestMedia.start({
+        ticket: "t", generation: 1, language: "en", signal: stop.signal, tracks, view,
+        fetch: (path, init) => fetch(path, init), note: x => notes.push(x),
+        ended: x => { ended = x; stop.abort(); session.close(); },
+      });
+      const canvas = document.createElement("canvas"); canvas.width = canvas.height = 4;
+      for (let i = 0; i < seconds * 4; i++) {
+        await sleep(250);
+        const pc = peers[0];
+        if (pc) {
+          if (seen.states.at(-1) !== pc.connectionState) seen.states.push(pc.connectionState);
+          if (pc.connectionState === "connected") for (const s of (await pc.getStats()).values()) if (s.type === "inbound-rtp") {
+            if (s.kind === "video") seen.decoded.push(s.framesDecoded); else seen.energy = s.totalAudioEnergy;
+          }
+        }
+        if (view.hidden) seen.hidden++; else {
+          seen.shown++;
+          const x = canvas.getContext("2d"); x.drawImage(view, 0, 0, 4, 4);
+          const now = Array.from(x.getImageData(0, 0, 4, 4).data).join();
+          if (last !== null && now !== last) seen.changes++;
+          last = now;
+        }
+        if (i === 12) seen.stats = session.stats();
+        // The guest turns the camera off for a second, and on again.
+        if (i === 10) session.update({ audio: tracks.audio, video: null });
+        if (i === 14) session.update(tracks);
+      }
+      seen.decoded = seen.decoded.length ? Math.max(...seen.decoded) : 0;
+      await report({ agent: navigator.userAgent, seen, notes, ended, errors });
+    }
+    run().catch(e => report({ error: String(e && e.stack || e), errors }));
+    </script>
+    """
+
+/// Runs until the browser reported, or `seconds` passed. `udp` is closed by the worker.
+priv fn lobby_serve(options: Options, mut http: HttpSide, port: u16, ending: std.sync.Atomic<bool>) -> u8
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks, freemix.guest_media.GuestRtc, freemix.process.Processes, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let script = std.sys.Fs.read_text(options.script) catch { _ => { std.sys.Stdio.eprintln("probe: no script"); return 2 } }
+    let worklet = std.sys.Fs.read_text(options.worklet) catch { _ => { std.sys.Stdio.eprintln("probe: no worklet"); return 2 } }
+    let p = producer_open() catch { e => { std.sys.Stdio.eprintln("probe: ${std.text.show(e)}"); return 1 } }
+    let source = lobby_source() catch { _ => return 1 }
+    let started = std.sys.Clock.now()
+    let next: u64 = 0
+    let reported = false
+    loop {
+        let now = (std.sys.Clock.now() - started) / 1_000_000
+        if now > options.seconds * 1000 || (reported && http.conns.is_empty()) { break }
+        for asked in http_step(mut http, now) {
+            if asked.line.starts_with("GET /?") { http_answer(mut http, asked.at, "200 OK", "text/html; charset=utf-8", LOBBY_PAGE); continue }
+            if asked.line.starts_with("GET /script.js") { http_answer(mut http, asked.at, "200 OK", "text/javascript", script); continue }
+            if asked.line.starts_with("GET /guest/audio.js") { http_answer(mut http, asked.at, "200 OK", "text/javascript", worklet); continue }
+            if asked.line.starts_with("POST /report") {
+                print_line("{\"final\":${producer_line(p)}}")
+                print_line("{\"browser\":${asked.body}}")
+                http_answer(mut http, asked.at, "200 OK", "text/plain", "ok")
+                reported = true
+                continue
+            }
+            match (try lobby_answer(mut p, asked)) {
+                .Ok(r) => http_answer_bytes(mut http, asked.at, r.status, r.kind, r.body.view_of()),
+                .Err(e) => {
+                    let name = bare(std.text.show(e).split("(")[0])
+                    http_answer(mut http, asked.at, "409 Conflict", "application/json", "{\"refusal\":\"${name}\"}")
+                }
+            }
+        }
+        if now >= next {
+            next = if next == 0 { now + 10 } else { next + 10 }
+            producer_step(mut p, source, now)
+            if now / 1000 != (now - std.num.min(now, 10)) / 1000 { print_line("{\"status\":${producer_line(p)}}") }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    ending.store(true, .Release)
+    source_close(source)
+    if reported { 0 } else { 3 }
+}
+
+priv fn lobby_source() -> Source needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    Source {
+        picture: source_child(["-re", "-f", "lavfi", "-i", "testsrc2=s=480x270:r=8", "-c:v", "mjpeg", "-q:v", "5", "-pix_fmt", "yuvj420p", "-f", "image2pipe", "-flush_packets", "1", "pipe:1"])?,
+        sound: source_child(["-re", "-f", "lavfi", "-i", "sine=f=440:r=48000:samples_per_frame=480", "-af", "volume=4", "-ac", "2", "-f", "s16le", "-flush_packets", "1", "pipe:1"])?,
+    }
+}
+
+/// The lobby mode: the socket goes to the daemon's worker, on its own thread.
+priv fn lobby_main(options: Options, mut http: HttpSide, move fd: std.os.Fd, port: u16) -> u8
+    needs { std.os.Libc, std.sys.ProcSys, freemix.process.Processes, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let ending = std.sync.Atomic.new(false)
+    let raw = std.os.into_raw(move fd)
+    provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { provide { freemix.guest_media.GuestRtc.Live } {
+        scope {
+            let worker = fork {
+                provide { std.sys.Env.Snapshot } { provide { freemix.process.Processes.Posix } { lobby_worker(raw, port, options.no_rtc, ending) } }
+            }
+            let code = lobby_serve(options, mut http, port, ending)
+            if std.tasks.Task.join(move worker).is_err() { 4 } else { code }
+        }
+    } } }
+}
+
+priv fn lobby_worker(raw: i32, port: u16, off: bool, ending: std.sync.Atomic<bool>)
+    needs { freemix.guest_media.GuestRtc, freemix.guest.MediaLinks, freemix.process.Processes, std.sys.Env, std.sys.Net, std.sys.Clock } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    if off {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    freemix.guest_media.guest_rtc_serve(move fd, freemix.network.WebrtcHostAddress { address: "127.0.0.1", port }, ending)
+}

@@ -1,0 +1,242 @@
+namespace freemixd_main
+
+// What a ride on a controller sounds like. Bytes go through the real surface,
+// authority, engine and mixer while a steady tone plays; the mixer's output
+// is measured, and compared with the same ride at an ideal, continuous gain.
+
+priv const RI_FILE: str = "{\"version\":1,\"devices\":[{\"id\":\"desk\",\"midi\":\"Desk\"}],\"faders\":[{\"device\":\"desk\",\"control\":\"bend.1\",\"target\":\"strip.1\",\"motor\":true},{\"device\":\"desk\",\"control\":\"cc.1.7\",\"target\":\"master\",\"motor\":true}]}"
+priv const RI_TONE_HZ: f64 = 1_000.0
+priv const RI_TONE: f64 = 0.5
+/// Two samples of a 1 kHz tone that are far from its zero.
+priv const RI_LOUD: f64 = 0.2
+/// Windows for the spectrum: 10 Hz apart.
+priv const RI_WINDOW: u64 = 4_800
+/// Everything farther from the tone than this is splatter.
+priv const RI_NEAR_BINS: u64 = 20
+
+priv fn ri_tone(at: u64) -> f64 { RI_TONE * std.f64.sin(6.283185307179586 * RI_TONE_HZ * at.to_f64() / 48_000.0) }
+
+@derive(Copy)
+priv struct RideSound {
+    /// The largest change of gain from one sample to the next, against full scale.
+    step: f64
+    /// The same as a ratio in dB, while the gain is above -40 dB.
+    step_db: f64
+    /// Power away from the tone against the tone at full level, in the worst window.
+    splatter_db: f64
+}
+
+/// Power of one frequency in a Hann window, by Goertzel's recursion.
+priv fn ri_bin(window: [f64], bin: u64) -> f64 {
+    let w = 2.0 * std.f64.cos(6.283185307179586 * bin.to_f64() / window.len.to_f64())
+    let a: f64 = 0.0
+    let b: f64 = 0.0
+    for x in window {
+        let next = x + w * a - b
+        b = a
+        a = next
+    }
+    a * a + b * b - w * a * b
+}
+
+priv fn ri_splatter(sound: [f64]) -> f64 {
+    let worst: f64 = 0.0
+    let window: Vec<f64> = Vec.filled(RI_WINDOW, 0.0)
+    let tone = (RI_TONE_HZ / 10.0).to_u64()
+    let at: u64 = 0
+    while at + RI_WINDOW <= sound.len {
+        let power: f64 = 0.0
+        for i in 0..RI_WINDOW {
+            let hann = 0.5 - 0.5 * std.f64.cos(6.283185307179586 * i.to_f64() / RI_WINDOW.to_f64())
+            window[i] = sound[at + i] * hann
+            power += window[i] * window[i]
+        }
+        let near: f64 = 0.0
+        for bin in tone - RI_NEAR_BINS..tone + RI_NEAR_BINS + 1 { near += ri_bin(window.view_of(), bin) }
+        // By Parseval, the whole spectrum of a real signal is N times its power, half of it at positive frequencies.
+        worst = std.num.max(worst, RI_WINDOW.to_f64() / 2.0 * power - near)
+        at += RI_WINDOW / 2
+    }
+    // The tone at full level: amplitude 0.5 through a Hann window, whose power gain is 3/8.
+    let whole = RI_WINDOW.to_f64() / 2.0 * RI_WINDOW.to_f64() * 0.375 * RI_TONE * RI_TONE / 2.0
+    10.0 * std.f64.log10(std.num.max(worst, 1.0e-30) / whole)
+}
+
+priv fn ri_measure(sound: [f64]) -> RideSound {
+    let step: f64 = 0.0
+    let step_db: f64 = 0.0
+    let before: Option<f64> = .None
+    for i in 0..sound.len {
+        let tone = ri_tone(i)
+        if std.f64.abs(tone) < RI_LOUD {
+            before = .None
+            continue
+        }
+        let gain = sound[i] / tone
+        if before is .Some(last) {
+            step = std.num.max(step, std.f64.abs(gain - last))
+            if gain > 0.01 && last > 0.01 { step_db = std.num.max(step_db, std.f64.abs(20.0 * std.f64.log10(gain / last))) }
+        }
+        before = .Some(gain)
+    }
+    RideSound { step, step_db, splatter_db: ri_splatter(sound) }
+}
+
+priv fn ri_text(name: str, s: RideSound) -> str {
+    "${name}: step ${std.f64.round(s.step * 1.0e6) / 1.0e6} of full scale, ${std.f64.round(s.step_db * 1.0e4) / 1.0e4} dB; splatter ${std.f64.round(s.splatter_db * 10.0) / 10.0} dB"
+}
+
+/// Left samples of the mixer for one frame of the tone.
+priv fn ri_hear(mut sound: Vec<f64>) needs { SuStage } {
+    let frames = SuStage.block_frames()
+    let pcm: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        let v = ri_tone(sound.len() + i).to_f32()
+        pcm.push(v)
+        pcm.push(v)
+    }
+    let out = SuStage.hear(pcm.view_of())
+    assert out.len() == frames * 2
+    for i in 0..frames { sound.push(out[i * 2].to_f64()) }
+}
+
+priv fn ri_config() -> SurfaceConfig fails { freemix.automation.SurfacePlanError } {
+    SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(RI_FILE)?), run: 91 }
+}
+
+priv fn ri_linear(millidb: f64) -> f64 { std.f64.pow(10.0, millidb / 20_000.0) }
+
+/// Both motors are told the level, which the fader must know before a hand can move it.
+priv fn ri_settle(mut frame: u64) needs { SuStage, ControlSurface, SuMidi } {
+    for _ in 0..20 {
+        su_turn(frame)
+        frame += 1
+    }
+    let _ = SuMidi.take()
+}
+
+test "fader ride: a full ride in 100 ms at 1 kHz has no steps in the mixer's sound" {
+    let config = ri_config()?
+    let core = su_core()
+    provide { SuWire, SuCables, std.sys.MemFs, std.sys.SystemStdio, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuAuthority(core) } { provide { SurfaceBook.Off, ControlSurface.Live(config) } {
+            assert ControlSurface.open()? == 1
+            let frame: u64 = 1
+            ri_settle(mut frame)
+            // Start at the bottom, long enough ago to have been heard.
+            SuMidi.play([0xE0u8, 1, 0])
+            ri_settle(mut frame)
+            let sound: Vec<f64> = []
+            let ideal: Vec<f64> = []
+            let start_ms: u64 = 200
+            let from_ms = frame * 33
+            let sent: u64 = 0
+            let begun = frame
+            for _ in 0..18 {
+                let now_ms = (frame - begun) * 33
+                let bytes: Vec<u8> = []
+                while sent <= 100 && start_ms + sent < now_ms {
+                    let raw = std.num.max(1u64, sent * 16_383 / 100)
+                    bytes.push(0xE0)
+                    bytes.push((raw & 127).to_u8())
+                    bytes.push((raw >> 7).to_u8())
+                    sent += 1
+                }
+                if !bytes.is_empty() { SuMidi.play(bytes.view_of()) }
+                su_turn(frame)
+                frame += 1
+                ri_hear(mut sound)
+            }
+            assert sent == 101 && from_ms > 0
+            assert SuStage.view().level(.Strip(freemix.types.InputId { value: 1 })) is .Some(level) && level.gain_millidb == 12_000
+            for i in 0..sound.len() {
+                let part = std.num.max(0.0, std.num.min((i.to_f64() / 48.0 - start_ms.to_f64()) / 100.0, 1.0))
+                ideal.push(ri_tone(i) * ri_linear(-60_000.0 + 72_000.0 * part))
+            }
+            let real = ri_measure(sound.view_of())
+            let best = ri_measure(ideal.view_of())
+            std.sys.Stdio.eprintln(ri_text("MEASURED fast ride", real))
+            std.sys.Stdio.eprintln(ri_text("MEASURED fast ideal", best))
+            // An ideal ride of 72 dB in 100 ms changes 0.015 dB a sample. The mixer has it in 33 ms parts.
+            assert real.step_db < 0.05 && real.step < 0.02
+            assert real.splatter_db < best.splatter_db + 6.0
+        } }
+    }
+}
+
+test "fader ride: a slow ride of a 7-bit fader glides over each of its steps" {
+    let config = ri_config()?
+    let core = su_core()
+    provide { SuWire, SuCables, std.sys.MemFs, std.sys.SystemStdio, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuAuthority(core) } { provide { SurfaceBook.Off, ControlSurface.Live(config) } {
+            assert ControlSurface.open()? == 1
+            let frame: u64 = 1
+            ri_settle(mut frame)
+            SuMidi.play([0xB0u8, 7, 1])
+            ri_settle(mut frame)
+            let sound: Vec<f64> = []
+            let last: u8 = 1
+            for i in 0..606 {
+                let raw = std.num.min(1 + i * 126 / 600, 127u64).to_u8()
+                if raw != last { SuMidi.play([0xB0u8, 7, raw]) }
+                last = raw
+                su_turn(frame)
+                frame += 1
+                ri_hear(mut sound)
+            }
+            assert last == 127 && su_master().gain_millidb == 12_000
+            let ideal: Vec<f64> = []
+            let low = -60_000.0 + 72_000.0 / 127.0
+            for i in 0..sound.len() {
+                let part = std.num.min(i.to_f64() / 48_000.0 / 20.0, 1.0)
+                ideal.push(ri_tone(i) * ri_linear(low + (12_000.0 - low) * part))
+            }
+            let real = ri_measure(sound.view_of())
+            let best = ri_measure(ideal.view_of())
+            std.sys.Stdio.eprintln(ri_text("MEASURED slow ride", real))
+            std.sys.Stdio.eprintln(ri_text("MEASURED slow ideal", best))
+            assert real.step_db < 0.005 && real.step < 0.002
+            // Each step glides over one frame, so what is left are its corners.
+            assert real.splatter_db < -70.0
+        } }
+    }
+}
+
+test "fader ride: another hand's level waits until the ride is over, and then the motor goes there once" {
+    let config = ri_config()?
+    let core = su_core()
+    provide { SuWire, SuCables, std.sys.MemFs, std.sys.SystemStdio, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuAuthority(core) } { provide { SurfaceBook.Off, ControlSurface.Live(config) } {
+            assert ControlSurface.open()? == 1
+            let frame: u64 = 1
+            ri_settle(mut frame)
+            let strip = freemix.automation.SurfaceFader.Strip(freemix.types.InputId { value: 1 })
+            // One second of riding, 33 messages a frame. Someone else sets the level twice.
+            for i in 0..30 {
+                for step in 0..33 { SuMidi.play([0xE0u8, (step & 127).to_u8(), (20 + i * 2).to_u8()]) }
+                if i == 10 || i == 20 {
+                    assert su_admin(.Mixer { operation: .Strip { input: freemix.protocol.WireInputId { value: 1 }, change: .Gain { gain_millidb: -50_000 } } }, "other-${i}")
+                }
+                su_turn(frame)
+                frame += 1
+                // Nothing pulls at the fader, and the hand has the last word in its own frame.
+                assert SuMidi.take().is_empty()
+                assert SuStage.view().level(strip) is .Some(level) && level.gain_millidb == freemix.automation.surface_gain(((20 + i * 2) * 128 + 32).to_u16(), 16_383, -60_000, 12_000)
+            }
+            assert su_admin(.Mixer { operation: .Strip { input: freemix.protocol.WireInputId { value: 1 }, change: .Gain { gain_millidb: -30_000 } } }, "after")
+            let sent: Vec<Vec<u8>> = []
+            let first: u64 = 0
+            for i in 0..30 {
+                su_turn(frame)
+                frame += 1
+                for message in SuMidi.take() {
+                    if sent.is_empty() { first = i }
+                    sent.push(message.clone())
+                }
+            }
+            // 250 ms after the last move, one message with the level the show has.
+            let at = freemix.automation.surface_position(-30_000, 16_383, -60_000, 12_000)
+            assert sent == [[0xE0u8, (at & 127).to_u8(), (at >> 7).to_u8()].to_vec()].to_vec() && first >= 6 && first <= 8
+        } }
+    }
+}

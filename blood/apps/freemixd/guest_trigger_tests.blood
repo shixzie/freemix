@@ -1,0 +1,103 @@
+namespace freemixd_main
+
+// Trigger rules on the whole daemon tick with the real lobby, links, desk and
+// mixer. The clock and the guests' sound are the test's; there is no socket
+// or browser. `gs_*` and `gm_*` come from `guest_mount_tests` and
+// `guest_media_tests`.
+
+/// What `source_tick` does with guests, without any other source.
+priv layer GuestMixDriver: MediaDriver needs { GuestStudio } {
+    fn restart_processor(mut live: MediaState, show: freemix.engine.ShowState, target: freemix.control.PluginRestartTarget) -> bool { false }
+    fn direct_status(live: MediaState) -> Vec<DirectReport> { [] }
+    fn publisher_status(live: MediaState) -> Option<RtmpPublishReport> { .None }
+    fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation> { .None }
+    fn display_change(mut live: MediaState, project: freemix.model.Project) {}
+    fn viewer_change(mut live: MediaState, config: freemix.model.LiveLanConfig, project: freemix.model.Project, now_ms: u64) {}
+    fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64) -> Vec<MediaStep> {
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        let samples = if live.audio is .Some(mixer) { mixer.next_frames() } else { 1920 }
+        GuestStudio.hear(mut live, show, project, now_ms, samples, mut blocks)
+        advance_media(mut live, show, project, blocks.view_of())
+        GuestStudio.send(mut live, show, project, now_ms)
+        []
+    }
+    fn service_io(mut live: MediaState, draining: bool) -> bool { true }
+}
+
+priv fn gtd_rule(id: u64, input: u64, event: freemix.model.InputTriggerEvent, shortcut: u64) -> freemix.model.InputTriggerRule {
+    freemix.model.InputTriggerRule { id, input: freemix.types.InputId { value: input }, event: event.clone(), shortcut }
+}
+
+/// Ticks of 40 ms in which every guest sends 40 ms at their level.
+priv fn gtd_run(mut frame: u64, guests: [StageGuest], levels: [f32], ticks: u64) -> u64
+    needs { DaemonMaintenance, freemix.guest.MediaLinks, std.sys.Clock.TestControl } fails { freemix.guest.LobbyRefusal } {
+    let revision: u64 = 0
+    for _ in 0..ticks {
+        frame += 1
+        for i in 0..guests.len() { let _ = freemix.guest.MediaLinks.sound(guests[i].key, frame, Vec.filled(1920, levels[i]))? }
+        revision = DaemonMaintenance.tick(frame, frame * 40).revision
+        gm_wait(40)
+    }
+    revision
+}
+
+priv fn gtd_program() -> u64 needs { freemix.ingress.Authority } {
+    match (try freemix.ingress.Authority.snapshot()) { .Ok(seen) => seen.desired_program.value, .Err(_) => 0 }
+}
+
+/// Empty when bound, or else the answer.
+priv fn gtd_bind(epoch: u64, who: StageGuest, input: u64) -> str needs { freemix.server.ProductionHost } {
+    let request = freemix.protocol.TalkbackRequest { request_id: "r", action: .Bind { run: 7, authority: epoch, guest: who.guest,
+        input: .Some(freemix.protocol.TalkInput { input: freemix.protocol.WireInputId { value: input }, generation: 0 }) } }
+    let .Some(message) = freemix.server.ProductionHost.talkback(td_caller(9, .Operator), request, 0) else { return "no guests" }
+    if message.answer is .Status(_) { "" } else { std.text.show(message.answer) }
+}
+
+test "guest triggers: Program follows real guests who connect, speak in turn and hang up" {
+    provide { std.sys.Clock.Test, GuestDice, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } {
+            let show = freemix.engine.ShowState.demo()
+            show.frame_rate = freemix.types.FrameRate { num: 25, den: 1 }
+            show.shortcuts.push(freemix.model.Shortcut { id: 8, name: "Me", action: .Actions { actions: [.Take { input: .Selected }] } })
+            show.shortcuts.push(freemix.model.Shortcut { id: 9, name: "Camera 4",
+                action: .Actions { actions: [.Take { input: .Fixed { input: show.inputs[3].id } }] } })
+            let base = default_demo_project()?
+            base.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 36 }
+            let project = freemix.control.project_from_show(base, show)
+            let core = freemix.control.ControlCore.new(show, project, freemix.control.ControlConfig.demo())
+            let live = new_media()
+            live.audio = .Some(freemix.live_audio.LiveAudio.new(project, show)?)
+            live.guests = prepare_guests(GuestLaunch { inputs: [2, 3] }, show, project, core.server.state_epoch, 7)?
+            let epoch = core.server.state_epoch
+            assert core.arm_input_triggers(freemix.model.InputTriggerConfig { rules: [
+                gtd_rule(1, 2, .CallConnected, 8), gtd_rule(2, 2, .SpeakerStarted, 8), gtd_rule(3, 3, .SpeakerStarted, 8),
+                gtd_rule(4, 3, .CallDisconnected, 9),
+            ] }).is_ok()
+            assert live.guests.is_some()
+            // `DetachedWorkers` without its `GuestStudio.Off`.
+            provide { TitlePreviewQueue.Off, GradePreviewQueue.Off, LutQueue.Off, StatisticsDesk.Off, SurfaceBook.Off, DataFeeds.Off, freemix.ptz.PtzDesk.Off, ZoneFiles.Off, freemix.playback.LiveClips.Off,
+                DiscFeeds.Off, SocialDesk.Off, TelestratorDesk.Off, freemix.live_replay.ReplayDesk.Off, GuestStudio.Live, GuestMixDriver, DaemonControlLayer(core, move live) } {
+                let frame: u64 = 0
+                assert gtd_run(mut frame, [], [], 3)? == 0 && gtd_program() == 1
+                let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+                let ana = gs_join(lobby, "Ana")?
+                let bo = gs_join(lobby, "Bo")?
+                let both = [ana.clone(), bo.clone()]
+                // In the lobby with a line, but on no input: no call yet.
+                assert gtd_run(mut frame, both, [0.0, 0.0], 5)? == 0
+                assert gtd_bind(epoch, ana, 2) == ""
+                assert gtd_bind(epoch, bo, 3) == ""
+                assert gtd_run(mut frame, both, [0.0, 0.0], 5)? == 1 && gtd_program() == 2
+                // A cough is no turn, a sentence is.
+                assert gtd_run(mut frame, both, [0.0, 0.3], 2)? == 1
+                assert gtd_run(mut frame, both, [0.0, 0.3], 30)? == 2 && gtd_program() == 3
+                // A pause and an answer that is no louder change nothing.
+                assert gtd_run(mut frame, both, [0.0, 0.0], 10)? == 2
+                assert gtd_run(mut frame, both, [0.3, 0.3], 50)? == 2 && gtd_program() == 3
+                assert gtd_run(mut frame, both, [0.3, 0.0], 75)? == 3 && gtd_program() == 2
+                freemix.guest.MediaLinks.close(bo.key)
+                assert gtd_run(mut frame, [ana.clone()], [0.3], 10)? == 4 && gtd_program() == 4
+            }
+        } } }
+    }
+}

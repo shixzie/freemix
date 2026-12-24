@@ -1,6 +1,6 @@
 namespace freemix.protocol
 
-// The whole processing rack of a strip (AU-005), for native clients with the
+// The whole processing rack of a strip, of Master or of an aux bus (AU-005), for native clients with the
 // audio permission. `MixerDspChange` plays the stage switches live; these
 // commands edit what the project saves, with undo. Each one replaces one part
 // of the rack, so two operators on different parts do not undo each other.
@@ -114,10 +114,42 @@ pub enum DspDeskOperation {
     Rack { rack: DspDeskRack }
 }
 
+/// A bus of the mixer itself, instead of a strip.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DspDeskBus {
+    Master
+    /// 1 through 7 for A to G.
+    Aux { number: u8 }
+}
+
+pub const DSP_DESK_AUX_BUSES: u8 = 7
+
+/// 0 for Master, or the number of the aux bus.
+pub fn DspDeskBus.number(bus: DspDeskBus) -> u8 { match bus { .Master => 0, .Aux { number } => number } }
+
+/// `None` for a bus there is not.
+pub fn dsp_desk_bus(number: u8) -> Option<DspDeskBus> {
+    if number > DSP_DESK_AUX_BUSES { return .None }
+    .Some(if number == 0 { .Master } else { .Aux { number } })
+}
+
+/// A bus is named with `input` 0, which a reader that knows no buses refuses.
+/// Without a bus, every record is as it was before there were any.
+priv fn check_dsp_target(input: WireInputId, bus: Option<DspDeskBus>) fails { WireError } {
+    let .Some(named) = bus else {
+        if input.value == 0 { fail bad_dsp_desk("input") }
+        return
+    }
+    if input.value != 0 { fail bad_dsp_desk("input") }
+    if named is .Aux { number } && (number == 0 || number > DSP_DESK_AUX_BUSES) { fail bad_dsp_desk("bus") }
+}
+
 /// A project edit, which the padlocks refuse and undo takes back.
 @derive(Eq, Show, std.Json)
 pub struct DspDeskCommand {
     pub input: WireInputId
+    @std.Json(omit_empty: true) pub bus: Option<DspDeskBus> = .None
+    /// Of the input. Always 0 for a bus.
     pub generation: u64
     /// Of the rack that was read. It also changes with the live switches.
     pub fingerprint: u32
@@ -127,7 +159,10 @@ pub struct DspDeskCommand {
 /// The durable event. It reaches every role, so it says only whose rack
 /// changed; those with the permission read it again.
 @derive(Copy, Eq, Show, std.Json)
-pub struct DspDeskChange { pub input: WireInputId }
+pub struct DspDeskChange {
+    pub input: WireInputId
+    @std.Json(omit_empty: true) pub bus: Option<DspDeskBus> = .None
+}
 
 priv fn bad_dsp_desk(field: str) -> WireError {
     .InvalidField { field: field.clone(), value: "invalid processing value" }
@@ -276,12 +311,13 @@ pub fn DspDeskRack.validate(rack: DspDeskRack) fails { WireError } {
 }
 
 pub fn DspDeskCommand.validate(command: DspDeskCommand) fails { WireError } {
-    if command.input.value == 0 { fail bad_dsp_desk("input") }
+    check_dsp_target(command.input, command.bus)?
+    if command.bus.is_some() && command.generation != 0 { fail bad_dsp_desk("generation") }
     command.operation.validate()?
 }
 
 pub fn DspDeskChange.validate(change: DspDeskChange) fails { WireError } {
-    if change.input.value == 0 { fail bad_dsp_desk("input") }
+    check_dsp_target(change.input, change.bus)?
 }
 
 // ------------------------------- readback -------------------------------
@@ -289,9 +325,10 @@ pub fn DspDeskChange.validate(change: DspDeskChange) fails { WireError } {
 @derive(Copy, Eq, Show, std.Json)
 pub struct DspDeskQuery {
     pub input: WireInputId
+    @std.Json(omit_empty: true) pub bus: Option<DspDeskBus> = .None
 }
 
-/// Asks for one strip. `MixerQuery.Strips` has the switches of all of them.
+/// Asks for one strip or bus. `MixerQuery.Strips` has the switches of all of them.
 @derive(Eq, Show, std.Json)
 pub struct DspDeskRequest {
     pub request_id: str
@@ -301,6 +338,7 @@ pub struct DspDeskRequest {
 @derive(Eq, Show, std.Json)
 pub struct DspDeskState {
     pub input: WireInputId
+    @std.Json(omit_empty: true) pub bus: Option<DspDeskBus> = .None
     /// For people. It can differ from the saved name.
     pub name: str
     pub generation: u64
@@ -324,12 +362,12 @@ pub struct DspDeskMessage {
 
 pub fn DspDeskRequest.validate(req: DspDeskRequest) fails { WireError } {
     validate_request_id(req.request_id)?
-    if req.query.input.value == 0 { fail bad_dsp_desk("input") }
+    check_dsp_target(req.query.input, req.query.bus)?
 }
 
 pub fn DspDeskMessage.validate(msg: DspDeskMessage) fails { WireError } {
     validate_request_id(msg.request_id)?
-    if msg.state.input.value == 0 { fail bad_dsp_desk("input") }
+    check_dsp_target(msg.state.input, msg.state.bus)?
     if !valid_label(msg.state.name, MAX_MIXER_LABEL_BYTES) { fail bad_dsp_desk("name") }
     if msg.state.rack.bands.len() != DSP_DESK_BANDS { fail bad_dsp_desk("bands") }
 }

@@ -11,23 +11,28 @@ priv fn serve_social(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
     freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
 } {
-    let .Some(path) = options.social_file else {
-        provide { SocialDesk.Off } { return serve_locked(options, delivery) }
+    let on = options.social_file.is_some()
+    let .Some(launch) = no_social() else {
+        std.sys.Stdio.eprintln("freemixd: cannot set up social messages")
+        return 1
     }
-    let taken = DataFeeds.wanted()
-    let launch = load_social(path, options.bundle, options.keys, taken.view_of()) catch {
-        fault => {
-            std.sys.Stdio.eprintln("freemixd: social: ${fault.message()}")
+    let wall: i64 = 0
+    if options.social_file is .Some(path) {
+        let taken = DataFeeds.wanted()
+        launch = load_social(path, options.bundle, options.keys, taken.view_of()) catch {
+            fault => {
+                std.sys.Stdio.eprintln("freemixd: social: ${fault.message()}")
+                return 1
+            }
+        }
+        wall = std.sys.Clock.wall().ns
+        if wall <= 0 {
+            std.sys.Stdio.eprintln("freemixd: social messages require a valid wall clock")
             return 1
         }
     }
-    let wall = std.sys.Clock.wall().ns
-    if wall <= 0 {
-        std.sys.Stdio.eprintln("freemixd: social messages require a valid wall clock")
-        return 1
-    }
-    provide { SocialDesk.Live(launch) } {
-        SocialDesk.open((wall / 1_000_000).to_u64(), social_ms())
+    provide { SocialDesk.Live(launch) } { provide { SocialDeskWhen(on) } {
+        if on { SocialDesk.open((wall / 1_000_000).to_u64(), social_ms()) }
         scope {
             let poll_a = fork { watch_social(launch, 0) }
             let poll_b = fork { watch_social(launch, 1) }
@@ -35,7 +40,9 @@ priv fn serve_social(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
             let chat_b = fork { watch_social(launch, 3) }
             let chat_c = fork { watch_social(launch, 4) }
             let chat_d = fork { watch_social(launch, 5) }
-            let status = serve_locked(options, delivery)
+            let picture_a = fork { watch_social(launch, 6) }
+            let picture_b = fork { watch_social(launch, 7) }
+            let status = serve_surfaces(options, delivery)
             SocialDesk.close()
             // Join every worker even if a prior one failed.
             let ended = std.tasks.Task.join(move poll_a).is_ok()
@@ -44,19 +51,23 @@ priv fn serve_social(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
             if std.tasks.Task.join(move chat_b).is_err() { ended = false }
             if std.tasks.Task.join(move chat_c).is_err() { ended = false }
             if std.tasks.Task.join(move chat_d).is_err() { ended = false }
+            if std.tasks.Task.join(move picture_a).is_err() { ended = false }
+            if std.tasks.Task.join(move picture_b).is_err() { ended = false }
             if !ended {
                 std.sys.Stdio.eprintln("freemixd: a social message worker failed")
                 status = 1
             }
             status
         }
-    }
+    } }
 }
 
 priv fn watch_social(launch: SocialLaunch, lane: u64) needs {
     WorkerWatch, SocialDesk, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
 } {
-    if lane < SOCIAL_POLL_LANES {
+    if lane >= SOCIAL_PICTURE_LANE {
+        if !social_has_pictures(launch) { return }
+    } else if lane < SOCIAL_POLL_LANES {
         if !(launch.sources.any { s => !s.place.is_chat() }) { return }
     } else if social_chat_source(launch, lane - SOCIAL_POLL_LANES).is_none() { return }
     defer WorkerWatch.left(.Social)

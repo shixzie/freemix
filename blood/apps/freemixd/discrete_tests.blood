@@ -15,11 +15,16 @@ priv struct ReelChild {
     open: bool = false
     broken: bool = false
     released: bool = false
+    /// What arrived on standard input, where a network address is.
+    script: Vec<u8> = []
+    told: str = ""
 }
 
 priv service ReelLog {
     fn launched() -> Vec<freemix.process.ProcSpec>
     fn running() -> u64
+    /// What each child has read from its standard input.
+    fn scripts() -> Vec<str>
 }
 
 priv fn reel_option(args: Vec<str>, key: str, last: bool) -> Option<f64> {
@@ -32,12 +37,17 @@ priv fn reel_option(args: Vec<str>, key: str, last: bool) -> Option<f64> {
 
 /// Answers as ffprobe and ffmpeg would for a source named <channels>.<extension>.
 /// Nothing is started. A source of no channels breaks off at once.
-priv fn reel_child(spec: freemix.process.ProcSpec) -> ReelChild {
-    let child = ReelChild { spec: spec.clone() }
+priv fn reel_child(spec: freemix.process.ProcSpec, script: str = "") -> ReelChild {
+    let child = ReelChild { spec: spec.clone(), told: script.clone() }
     let own: u64 = 0
-    for a in spec.args {
-        if !a.starts_with("file:") && !a.starts_with("srt:") { continue }
-        child.open = a.starts_with("srt:")
+    let names = spec.args.clone()
+    for line in script.split("\n") {
+        if line.starts_with("file '") { names.push(std.text.replace(line[6..].clone(), "'", "")) }
+    }
+    for a in names {
+        let network = a.starts_with("srt:") || a.starts_with("rtsp:")
+        if !a.starts_with("file:") && !network { continue }
+        child.open = network
         let parts = a.split("/")
         let name: str = parts[parts.len() - 1].clone()
         let dot = std.text.find(name, ".") ?? 0
@@ -87,6 +97,7 @@ priv fn reel_child(spec: freemix.process.ProcSpec) -> ReelChild {
 priv layer ReelPipes: freemix.process.Processes, ReelLog {
     let children: std.sync.Mutex<Vec<ReelChild>> = std.sync.Mutex.new([])
     fn launched() -> Vec<freemix.process.ProcSpec> { children.with { list => list.map { c => c.spec.clone() } } }
+    fn scripts() -> Vec<str> { children.with { list => list.map { c => c.told.clone() } } }
     fn running() -> u64 {
         children.with { list =>
             let n: u64 = 0
@@ -95,7 +106,8 @@ priv layer ReelPipes: freemix.process.Processes, ReelLog {
         }
     }
     fn start(spec: freemix.process.ProcSpec) -> u64 {
-        let child = reel_child(spec)
+        // FFmpeg opens nothing before the end of its script.
+        let child = if spec.stdin { ReelChild { spec: spec.clone(), open: true } } else { reel_child(spec) }
         children.with { mut list =>
             list.push(child.clone())
             list.len()
@@ -128,16 +140,26 @@ priv layer ReelPipes: freemix.process.Processes, ReelLog {
         }
         freemix.process.ProcStatus { id, pid: 1, phase, stdin_open: false, stdout_open: true, extra_open: true, stderr_bytes: 0 }
     }
-    fn close(id: u64, port: freemix.process.ProcPort) {}
+    fn close(id: u64, port: freemix.process.ProcPort) {
+        children.with { mut list =>
+            if port == .Stdin && list[id - 1].spec.stdin {
+                list[id - 1] = reel_child(list[id - 1].spec, std.text.from_utf8_lossy(list[id - 1].script.view_of()))
+            }
+        }
+    }
     fn stop(id: u64, policy: freemix.process.StopPolicy) {}
     fn release(id: u64) { children.with { mut list => { list[id - 1].released = true } } }
     fn abort(id: u64) { children.with { mut list => { list[id - 1].released = true } } }
     fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady { freemix.process.ProcReady {} }
-    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer { .Closed }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer {
+        let data = bytes.to_vec()
+        children.with { mut list => { list[id - 1].script.push_bytes(data) } }
+        .Moved { bytes: data.len() }
+    }
     fn stderr(id: u64) -> freemix.process.StderrTail { freemix.process.StderrTail { bytes: [], dropped: 0 } }
 }
 
-priv bundle ReelHost = { ReelPipes, std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Empty }
+priv bundle ReelHost = { ReelPipes, std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Empty, freemix.live_source.FileBirths.Unknown }
 
 /// Patches a strip to two channels of a source with `channels`; zero unpatches it.
 priv fn reel_map(mut show: freemix.engine.ShowState, row: u64, channels: u64, left: u64 = 0, right: u64 = 0) fails { freemix.model.ModelError } {

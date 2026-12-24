@@ -1,0 +1,1206 @@
+namespace freemix.wasm
+
+// The interpreter loop. It runs checked code only: `compile.blood` proved every
+// slot, global, function and branch target it names. Memory, the table and
+// division are checked here. No arm allocates except a deeper call and
+// `memory.grow`, and both have a bound.
+
+/// Marks a function the host answers, and the frame an outside call returns to.
+priv const WASM_HOST_ENTRY: u32 = 0xffff_ffff
+
+@derive(Copy, Eq, Show)
+pub struct WasmFrame { pub pc: u32, pub fp: u32 }
+
+/// Why the loop stopped. Everything it needs to go on is in the state.
+@derive(Copy, Eq, Show)
+priv enum WasmExit {
+    /// The fuel is spent. More fuel continues at the same instruction.
+    Fuel
+    Done
+    Host { func: u32, base: u64 }
+    Trap(WasmTrap)
+    /// The next frame needs this many slots. The call has not happened yet.
+    Grow(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub struct WasmRegisters {
+    pub pc: u64 = 0
+    pub fp: u64 = 0
+    pub fuel: u64 = 0
+    pub max_pages: u64 = 0
+    pub max_frames: u64 = 0
+}
+
+/// Every machine gives the same bits for every NaN.
+@inline
+priv fn canon_f32(x: f32) -> u64 { if x != x { 0x7fc0_0000 } else { x.to_bits().to_u64() } }
+@inline
+priv fn canon_f64(x: f64) -> u64 { if x != x { 0x7ff8_0000_0000_0000 } else { x.to_bits() } }
+
+@overflow(wrap)
+priv fn wasm_loop(code: [WasmInstr], funcs: [WasmFuncMeta], table: [u32], mut st: WasmRegisters, mut r: [u64],
+    mut globals: [u64], mut mem: std.bytes.Bytes, mut frames: Vec<WasmFrame>) -> WasmExit {
+    let pc = st.pc
+    let fp = st.fp
+    let fuel = st.fuel
+    let exit: WasmExit = .Fuel
+    while fuel > 0 {
+        fuel -= 1
+        let i = code[pc]
+        pc += 1
+        match i.op {
+            .I32Eqz => {
+                r[fp + i.a.to_u64()] = if r[fp + i.b.to_u64()].to_u32() == 0 { 1 } else { 0 }
+            }
+            .I32Eq => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = r[fp + i.c.to_u64()].to_u32()
+                r[fp + i.a.to_u64()] = if x == y { 1 } else { 0 }
+            }
+            .I32EqI => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = i.imm.to_u32()
+                r[fp + i.a.to_u64()] = if x == y { 1 } else { 0 }
+            }
+            .I32Ne => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = r[fp + i.c.to_u64()].to_u32()
+                r[fp + i.a.to_u64()] = if x != y { 1 } else { 0 }
+            }
+            .I32NeI => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = i.imm.to_u32()
+                r[fp + i.a.to_u64()] = if x != y { 1 } else { 0 }
+            }
+            .I32LtS => {
+                let x = r[fp + i.b.to_u64()].to_u32().to_i32()
+                let y = r[fp + i.c.to_u64()].to_u32().to_i32()
+                r[fp + i.a.to_u64()] = if x < y { 1 } else { 0 }
+            }
+            .I32LtSI => {
+                let x = r[fp + i.b.to_u64()].to_u32().to_i32()
+                let y = i.imm.to_u32().to_i32()
+                r[fp + i.a.to_u64()] = if x < y { 1 } else { 0 }
+            }
+            .I32LtU => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = r[fp + i.c.to_u64()].to_u32()
+                r[fp + i.a.to_u64()] = if x < y { 1 } else { 0 }
+            }
+            .I32LtUI => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = i.imm.to_u32()
+                r[fp + i.a.to_u64()] = if x < y { 1 } else { 0 }
+            }
+            .I32GtS => {
+                let x = r[fp + i.b.to_u64()].to_u32().to_i32()
+                let y = r[fp + i.c.to_u64()].to_u32().to_i32()
+                r[fp + i.a.to_u64()] = if x > y { 1 } else { 0 }
+            }
+            .I32GtSI => {
+                let x = r[fp + i.b.to_u64()].to_u32().to_i32()
+                let y = i.imm.to_u32().to_i32()
+                r[fp + i.a.to_u64()] = if x > y { 1 } else { 0 }
+            }
+            .I32GtU => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = r[fp + i.c.to_u64()].to_u32()
+                r[fp + i.a.to_u64()] = if x > y { 1 } else { 0 }
+            }
+            .I32GtUI => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = i.imm.to_u32()
+                r[fp + i.a.to_u64()] = if x > y { 1 } else { 0 }
+            }
+            .I32LeS => {
+                let x = r[fp + i.b.to_u64()].to_u32().to_i32()
+                let y = r[fp + i.c.to_u64()].to_u32().to_i32()
+                r[fp + i.a.to_u64()] = if x <= y { 1 } else { 0 }
+            }
+            .I32LeSI => {
+                let x = r[fp + i.b.to_u64()].to_u32().to_i32()
+                let y = i.imm.to_u32().to_i32()
+                r[fp + i.a.to_u64()] = if x <= y { 1 } else { 0 }
+            }
+            .I32LeU => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = r[fp + i.c.to_u64()].to_u32()
+                r[fp + i.a.to_u64()] = if x <= y { 1 } else { 0 }
+            }
+            .I32LeUI => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = i.imm.to_u32()
+                r[fp + i.a.to_u64()] = if x <= y { 1 } else { 0 }
+            }
+            .I32GeS => {
+                let x = r[fp + i.b.to_u64()].to_u32().to_i32()
+                let y = r[fp + i.c.to_u64()].to_u32().to_i32()
+                r[fp + i.a.to_u64()] = if x >= y { 1 } else { 0 }
+            }
+            .I32GeSI => {
+                let x = r[fp + i.b.to_u64()].to_u32().to_i32()
+                let y = i.imm.to_u32().to_i32()
+                r[fp + i.a.to_u64()] = if x >= y { 1 } else { 0 }
+            }
+            .I32GeU => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = r[fp + i.c.to_u64()].to_u32()
+                r[fp + i.a.to_u64()] = if x >= y { 1 } else { 0 }
+            }
+            .I32GeUI => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = i.imm.to_u32()
+                r[fp + i.a.to_u64()] = if x >= y { 1 } else { 0 }
+            }
+            .I32Clz => {
+                r[fp + i.a.to_u64()] = (std.u32.leading_zeros(r[fp + i.b.to_u64()].to_u32())).to_u64()
+            }
+            .I32Ctz => {
+                r[fp + i.a.to_u64()] = (std.u32.trailing_zeros(r[fp + i.b.to_u64()].to_u32())).to_u64()
+            }
+            .I32Popcnt => {
+                r[fp + i.a.to_u64()] = (std.u32.popcount(r[fp + i.b.to_u64()].to_u32())).to_u64()
+            }
+            .I32Add => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = r[fp + i.c.to_u64()].to_u32()
+                r[fp + i.a.to_u64()] = (x + y).to_u64()
+            }
+            .I32AddI => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = i.imm.to_u32()
+                r[fp + i.a.to_u64()] = (x + y).to_u64()
+            }
+            .I32Sub => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = r[fp + i.c.to_u64()].to_u32()
+                r[fp + i.a.to_u64()] = (x - y).to_u64()
+            }
+            .I32SubI => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = i.imm.to_u32()
+                r[fp + i.a.to_u64()] = (x - y).to_u64()
+            }
+            .I32Mul => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = r[fp + i.c.to_u64()].to_u32()
+                r[fp + i.a.to_u64()] = (x * y).to_u64()
+            }
+            .I32MulI => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = i.imm.to_u32()
+                r[fp + i.a.to_u64()] = (x * y).to_u64()
+            }
+            .I32DivS => {
+                let x = r[fp + i.b.to_u64()].to_u32().to_i32()
+                let y = r[fp + i.c.to_u64()].to_u32().to_i32()
+                if y == 0 { exit = .Trap(.DivideByZero)
+                    break }
+                if x == std.i32.MIN && y == -1 { exit = .Trap(.IntegerOverflow)
+                    break }
+                r[fp + i.a.to_u64()] = (x / y).to_u32().to_u64()
+            }
+            .I32DivSI => {
+                let x = r[fp + i.b.to_u64()].to_u32().to_i32()
+                let y = i.imm.to_u32().to_i32()
+                if y == 0 { exit = .Trap(.DivideByZero)
+                    break }
+                if x == std.i32.MIN && y == -1 { exit = .Trap(.IntegerOverflow)
+                    break }
+                r[fp + i.a.to_u64()] = (x / y).to_u32().to_u64()
+            }
+            .I32DivU => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = r[fp + i.c.to_u64()].to_u32()
+                if y == 0 { exit = .Trap(.DivideByZero)
+                    break }
+                r[fp + i.a.to_u64()] = (x / y).to_u64()
+            }
+            .I32DivUI => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = i.imm.to_u32()
+                if y == 0 { exit = .Trap(.DivideByZero)
+                    break }
+                r[fp + i.a.to_u64()] = (x / y).to_u64()
+            }
+            .I32RemS => {
+                let x = r[fp + i.b.to_u64()].to_u32().to_i32()
+                let y = r[fp + i.c.to_u64()].to_u32().to_i32()
+                if y == 0 { exit = .Trap(.DivideByZero)
+                    break }
+                r[fp + i.a.to_u64()] = (if y == -1 { 0 } else { x % y }).to_u32().to_u64()
+            }
+            .I32RemSI => {
+                let x = r[fp + i.b.to_u64()].to_u32().to_i32()
+                let y = i.imm.to_u32().to_i32()
+                if y == 0 { exit = .Trap(.DivideByZero)
+                    break }
+                r[fp + i.a.to_u64()] = (if y == -1 { 0 } else { x % y }).to_u32().to_u64()
+            }
+            .I32RemU => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = r[fp + i.c.to_u64()].to_u32()
+                if y == 0 { exit = .Trap(.DivideByZero)
+                    break }
+                r[fp + i.a.to_u64()] = (x % y).to_u64()
+            }
+            .I32RemUI => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = i.imm.to_u32()
+                if y == 0 { exit = .Trap(.DivideByZero)
+                    break }
+                r[fp + i.a.to_u64()] = (x % y).to_u64()
+            }
+            .I32And => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = r[fp + i.c.to_u64()].to_u32()
+                r[fp + i.a.to_u64()] = (x & y).to_u64()
+            }
+            .I32AndI => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = i.imm.to_u32()
+                r[fp + i.a.to_u64()] = (x & y).to_u64()
+            }
+            .I32Or => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = r[fp + i.c.to_u64()].to_u32()
+                r[fp + i.a.to_u64()] = (x | y).to_u64()
+            }
+            .I32OrI => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = i.imm.to_u32()
+                r[fp + i.a.to_u64()] = (x | y).to_u64()
+            }
+            .I32Xor => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = r[fp + i.c.to_u64()].to_u32()
+                r[fp + i.a.to_u64()] = (x ^ y).to_u64()
+            }
+            .I32XorI => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = i.imm.to_u32()
+                r[fp + i.a.to_u64()] = (x ^ y).to_u64()
+            }
+            .I32Shl => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = r[fp + i.c.to_u64()].to_u32()
+                r[fp + i.a.to_u64()] = (x << (y & 31)).to_u64()
+            }
+            .I32ShlI => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = i.imm.to_u32()
+                r[fp + i.a.to_u64()] = (x << (y & 31)).to_u64()
+            }
+            .I32ShrS => {
+                let x = r[fp + i.b.to_u64()].to_u32().to_i32()
+                let y = (r[fp + i.c.to_u64()].to_u32() & 31).to_i32()
+                r[fp + i.a.to_u64()] = (x >> y).to_u32().to_u64()
+            }
+            .I32ShrSI => {
+                let x = r[fp + i.b.to_u64()].to_u32().to_i32()
+                let y = (i.imm.to_u32() & 31).to_i32()
+                r[fp + i.a.to_u64()] = (x >> y).to_u32().to_u64()
+            }
+            .I32ShrU => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = r[fp + i.c.to_u64()].to_u32()
+                r[fp + i.a.to_u64()] = (x >> (y & 31)).to_u64()
+            }
+            .I32ShrUI => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = i.imm.to_u32()
+                r[fp + i.a.to_u64()] = (x >> (y & 31)).to_u64()
+            }
+            .I32Rotl => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = r[fp + i.c.to_u64()].to_u32()
+                r[fp + i.a.to_u64()] = (std.u32.rotate_left(x, y & 31)).to_u64()
+            }
+            .I32RotlI => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = i.imm.to_u32()
+                r[fp + i.a.to_u64()] = (std.u32.rotate_left(x, y & 31)).to_u64()
+            }
+            .I32Rotr => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = r[fp + i.c.to_u64()].to_u32()
+                r[fp + i.a.to_u64()] = (std.u32.rotate_right(x, y & 31)).to_u64()
+            }
+            .I32RotrI => {
+                let x = r[fp + i.b.to_u64()].to_u32()
+                let y = i.imm.to_u32()
+                r[fp + i.a.to_u64()] = (std.u32.rotate_right(x, y & 31)).to_u64()
+            }
+            .I64Eqz => {
+                r[fp + i.a.to_u64()] = if r[fp + i.b.to_u64()] == 0 { 1 } else { 0 }
+            }
+            .I64Eq => {
+                let x = r[fp + i.b.to_u64()]
+                let y = r[fp + i.c.to_u64()]
+                r[fp + i.a.to_u64()] = if x == y { 1 } else { 0 }
+            }
+            .I64EqI => {
+                let x = r[fp + i.b.to_u64()]
+                let y = i.imm
+                r[fp + i.a.to_u64()] = if x == y { 1 } else { 0 }
+            }
+            .I64Ne => {
+                let x = r[fp + i.b.to_u64()]
+                let y = r[fp + i.c.to_u64()]
+                r[fp + i.a.to_u64()] = if x != y { 1 } else { 0 }
+            }
+            .I64NeI => {
+                let x = r[fp + i.b.to_u64()]
+                let y = i.imm
+                r[fp + i.a.to_u64()] = if x != y { 1 } else { 0 }
+            }
+            .I64LtS => {
+                let x = r[fp + i.b.to_u64()].to_i64()
+                let y = r[fp + i.c.to_u64()].to_i64()
+                r[fp + i.a.to_u64()] = if x < y { 1 } else { 0 }
+            }
+            .I64LtSI => {
+                let x = r[fp + i.b.to_u64()].to_i64()
+                let y = i.imm.to_i64()
+                r[fp + i.a.to_u64()] = if x < y { 1 } else { 0 }
+            }
+            .I64LtU => {
+                let x = r[fp + i.b.to_u64()]
+                let y = r[fp + i.c.to_u64()]
+                r[fp + i.a.to_u64()] = if x < y { 1 } else { 0 }
+            }
+            .I64LtUI => {
+                let x = r[fp + i.b.to_u64()]
+                let y = i.imm
+                r[fp + i.a.to_u64()] = if x < y { 1 } else { 0 }
+            }
+            .I64GtS => {
+                let x = r[fp + i.b.to_u64()].to_i64()
+                let y = r[fp + i.c.to_u64()].to_i64()
+                r[fp + i.a.to_u64()] = if x > y { 1 } else { 0 }
+            }
+            .I64GtSI => {
+                let x = r[fp + i.b.to_u64()].to_i64()
+                let y = i.imm.to_i64()
+                r[fp + i.a.to_u64()] = if x > y { 1 } else { 0 }
+            }
+            .I64GtU => {
+                let x = r[fp + i.b.to_u64()]
+                let y = r[fp + i.c.to_u64()]
+                r[fp + i.a.to_u64()] = if x > y { 1 } else { 0 }
+            }
+            .I64GtUI => {
+                let x = r[fp + i.b.to_u64()]
+                let y = i.imm
+                r[fp + i.a.to_u64()] = if x > y { 1 } else { 0 }
+            }
+            .I64LeS => {
+                let x = r[fp + i.b.to_u64()].to_i64()
+                let y = r[fp + i.c.to_u64()].to_i64()
+                r[fp + i.a.to_u64()] = if x <= y { 1 } else { 0 }
+            }
+            .I64LeSI => {
+                let x = r[fp + i.b.to_u64()].to_i64()
+                let y = i.imm.to_i64()
+                r[fp + i.a.to_u64()] = if x <= y { 1 } else { 0 }
+            }
+            .I64LeU => {
+                let x = r[fp + i.b.to_u64()]
+                let y = r[fp + i.c.to_u64()]
+                r[fp + i.a.to_u64()] = if x <= y { 1 } else { 0 }
+            }
+            .I64LeUI => {
+                let x = r[fp + i.b.to_u64()]
+                let y = i.imm
+                r[fp + i.a.to_u64()] = if x <= y { 1 } else { 0 }
+            }
+            .I64GeS => {
+                let x = r[fp + i.b.to_u64()].to_i64()
+                let y = r[fp + i.c.to_u64()].to_i64()
+                r[fp + i.a.to_u64()] = if x >= y { 1 } else { 0 }
+            }
+            .I64GeSI => {
+                let x = r[fp + i.b.to_u64()].to_i64()
+                let y = i.imm.to_i64()
+                r[fp + i.a.to_u64()] = if x >= y { 1 } else { 0 }
+            }
+            .I64GeU => {
+                let x = r[fp + i.b.to_u64()]
+                let y = r[fp + i.c.to_u64()]
+                r[fp + i.a.to_u64()] = if x >= y { 1 } else { 0 }
+            }
+            .I64GeUI => {
+                let x = r[fp + i.b.to_u64()]
+                let y = i.imm
+                r[fp + i.a.to_u64()] = if x >= y { 1 } else { 0 }
+            }
+            .I64Clz => {
+                r[fp + i.a.to_u64()] = (std.u64.leading_zeros(r[fp + i.b.to_u64()]))
+            }
+            .I64Ctz => {
+                r[fp + i.a.to_u64()] = (std.u64.trailing_zeros(r[fp + i.b.to_u64()]))
+            }
+            .I64Popcnt => {
+                r[fp + i.a.to_u64()] = (std.u64.popcount(r[fp + i.b.to_u64()]))
+            }
+            .I64Add => {
+                let x = r[fp + i.b.to_u64()]
+                let y = r[fp + i.c.to_u64()]
+                r[fp + i.a.to_u64()] = (x + y)
+            }
+            .I64AddI => {
+                let x = r[fp + i.b.to_u64()]
+                let y = i.imm
+                r[fp + i.a.to_u64()] = (x + y)
+            }
+            .I64Sub => {
+                let x = r[fp + i.b.to_u64()]
+                let y = r[fp + i.c.to_u64()]
+                r[fp + i.a.to_u64()] = (x - y)
+            }
+            .I64SubI => {
+                let x = r[fp + i.b.to_u64()]
+                let y = i.imm
+                r[fp + i.a.to_u64()] = (x - y)
+            }
+            .I64Mul => {
+                let x = r[fp + i.b.to_u64()]
+                let y = r[fp + i.c.to_u64()]
+                r[fp + i.a.to_u64()] = (x * y)
+            }
+            .I64MulI => {
+                let x = r[fp + i.b.to_u64()]
+                let y = i.imm
+                r[fp + i.a.to_u64()] = (x * y)
+            }
+            .I64DivS => {
+                let x = r[fp + i.b.to_u64()].to_i64()
+                let y = r[fp + i.c.to_u64()].to_i64()
+                if y == 0 { exit = .Trap(.DivideByZero)
+                    break }
+                if x == std.i64.MIN && y == -1 { exit = .Trap(.IntegerOverflow)
+                    break }
+                r[fp + i.a.to_u64()] = (x / y).to_u64()
+            }
+            .I64DivSI => {
+                let x = r[fp + i.b.to_u64()].to_i64()
+                let y = i.imm.to_i64()
+                if y == 0 { exit = .Trap(.DivideByZero)
+                    break }
+                if x == std.i64.MIN && y == -1 { exit = .Trap(.IntegerOverflow)
+                    break }
+                r[fp + i.a.to_u64()] = (x / y).to_u64()
+            }
+            .I64DivU => {
+                let x = r[fp + i.b.to_u64()]
+                let y = r[fp + i.c.to_u64()]
+                if y == 0 { exit = .Trap(.DivideByZero)
+                    break }
+                r[fp + i.a.to_u64()] = (x / y)
+            }
+            .I64DivUI => {
+                let x = r[fp + i.b.to_u64()]
+                let y = i.imm
+                if y == 0 { exit = .Trap(.DivideByZero)
+                    break }
+                r[fp + i.a.to_u64()] = (x / y)
+            }
+            .I64RemS => {
+                let x = r[fp + i.b.to_u64()].to_i64()
+                let y = r[fp + i.c.to_u64()].to_i64()
+                if y == 0 { exit = .Trap(.DivideByZero)
+                    break }
+                r[fp + i.a.to_u64()] = (if y == -1 { 0 } else { x % y }).to_u64()
+            }
+            .I64RemSI => {
+                let x = r[fp + i.b.to_u64()].to_i64()
+                let y = i.imm.to_i64()
+                if y == 0 { exit = .Trap(.DivideByZero)
+                    break }
+                r[fp + i.a.to_u64()] = (if y == -1 { 0 } else { x % y }).to_u64()
+            }
+            .I64RemU => {
+                let x = r[fp + i.b.to_u64()]
+                let y = r[fp + i.c.to_u64()]
+                if y == 0 { exit = .Trap(.DivideByZero)
+                    break }
+                r[fp + i.a.to_u64()] = (x % y)
+            }
+            .I64RemUI => {
+                let x = r[fp + i.b.to_u64()]
+                let y = i.imm
+                if y == 0 { exit = .Trap(.DivideByZero)
+                    break }
+                r[fp + i.a.to_u64()] = (x % y)
+            }
+            .I64And => {
+                let x = r[fp + i.b.to_u64()]
+                let y = r[fp + i.c.to_u64()]
+                r[fp + i.a.to_u64()] = (x & y)
+            }
+            .I64AndI => {
+                let x = r[fp + i.b.to_u64()]
+                let y = i.imm
+                r[fp + i.a.to_u64()] = (x & y)
+            }
+            .I64Or => {
+                let x = r[fp + i.b.to_u64()]
+                let y = r[fp + i.c.to_u64()]
+                r[fp + i.a.to_u64()] = (x | y)
+            }
+            .I64OrI => {
+                let x = r[fp + i.b.to_u64()]
+                let y = i.imm
+                r[fp + i.a.to_u64()] = (x | y)
+            }
+            .I64Xor => {
+                let x = r[fp + i.b.to_u64()]
+                let y = r[fp + i.c.to_u64()]
+                r[fp + i.a.to_u64()] = (x ^ y)
+            }
+            .I64XorI => {
+                let x = r[fp + i.b.to_u64()]
+                let y = i.imm
+                r[fp + i.a.to_u64()] = (x ^ y)
+            }
+            .I64Shl => {
+                let x = r[fp + i.b.to_u64()]
+                let y = r[fp + i.c.to_u64()]
+                r[fp + i.a.to_u64()] = (x << (y & 63))
+            }
+            .I64ShlI => {
+                let x = r[fp + i.b.to_u64()]
+                let y = i.imm
+                r[fp + i.a.to_u64()] = (x << (y & 63))
+            }
+            .I64ShrS => {
+                let x = r[fp + i.b.to_u64()].to_i64()
+                let y = (r[fp + i.c.to_u64()] & 63).to_i64()
+                r[fp + i.a.to_u64()] = (x >> y).to_u64()
+            }
+            .I64ShrSI => {
+                let x = r[fp + i.b.to_u64()].to_i64()
+                let y = (i.imm & 63).to_i64()
+                r[fp + i.a.to_u64()] = (x >> y).to_u64()
+            }
+            .I64ShrU => {
+                let x = r[fp + i.b.to_u64()]
+                let y = r[fp + i.c.to_u64()]
+                r[fp + i.a.to_u64()] = (x >> (y & 63))
+            }
+            .I64ShrUI => {
+                let x = r[fp + i.b.to_u64()]
+                let y = i.imm
+                r[fp + i.a.to_u64()] = (x >> (y & 63))
+            }
+            .I64Rotl => {
+                let x = r[fp + i.b.to_u64()]
+                let y = r[fp + i.c.to_u64()]
+                r[fp + i.a.to_u64()] = (std.u64.rotate_left(x, y & 63))
+            }
+            .I64RotlI => {
+                let x = r[fp + i.b.to_u64()]
+                let y = i.imm
+                r[fp + i.a.to_u64()] = (std.u64.rotate_left(x, y & 63))
+            }
+            .I64Rotr => {
+                let x = r[fp + i.b.to_u64()]
+                let y = r[fp + i.c.to_u64()]
+                r[fp + i.a.to_u64()] = (std.u64.rotate_right(x, y & 63))
+            }
+            .I64RotrI => {
+                let x = r[fp + i.b.to_u64()]
+                let y = i.imm
+                r[fp + i.a.to_u64()] = (std.u64.rotate_right(x, y & 63))
+            }
+            .F32Eq => {
+                let x = std.f32.from_bits(r[fp + i.b.to_u64()].to_u32())
+                let y = std.f32.from_bits(r[fp + i.c.to_u64()].to_u32())
+                r[fp + i.a.to_u64()] = if x == y { 1 } else { 0 }
+            }
+            .F32Ne => {
+                let x = std.f32.from_bits(r[fp + i.b.to_u64()].to_u32())
+                let y = std.f32.from_bits(r[fp + i.c.to_u64()].to_u32())
+                r[fp + i.a.to_u64()] = if x != y { 1 } else { 0 }
+            }
+            .F32Lt => {
+                let x = std.f32.from_bits(r[fp + i.b.to_u64()].to_u32())
+                let y = std.f32.from_bits(r[fp + i.c.to_u64()].to_u32())
+                r[fp + i.a.to_u64()] = if x < y { 1 } else { 0 }
+            }
+            .F32Gt => {
+                let x = std.f32.from_bits(r[fp + i.b.to_u64()].to_u32())
+                let y = std.f32.from_bits(r[fp + i.c.to_u64()].to_u32())
+                r[fp + i.a.to_u64()] = if x > y { 1 } else { 0 }
+            }
+            .F32Le => {
+                let x = std.f32.from_bits(r[fp + i.b.to_u64()].to_u32())
+                let y = std.f32.from_bits(r[fp + i.c.to_u64()].to_u32())
+                r[fp + i.a.to_u64()] = if x <= y { 1 } else { 0 }
+            }
+            .F32Ge => {
+                let x = std.f32.from_bits(r[fp + i.b.to_u64()].to_u32())
+                let y = std.f32.from_bits(r[fp + i.c.to_u64()].to_u32())
+                r[fp + i.a.to_u64()] = if x >= y { 1 } else { 0 }
+            }
+            .F32Abs => {
+                r[fp + i.a.to_u64()] = r[fp + i.b.to_u64()] & 0x7fff_ffff
+            }
+            .F32Neg => {
+                r[fp + i.a.to_u64()] = r[fp + i.b.to_u64()] ^ 0x8000_0000
+            }
+            .F32Ceil => {
+                r[fp + i.a.to_u64()] = canon_f32(std.f32.ceil(std.f32.from_bits(r[fp + i.b.to_u64()].to_u32())))
+            }
+            .F32Floor => {
+                r[fp + i.a.to_u64()] = canon_f32(std.f32.floor(std.f32.from_bits(r[fp + i.b.to_u64()].to_u32())))
+            }
+            .F32Trunc => {
+                r[fp + i.a.to_u64()] = canon_f32(std.f32.trunc(std.f32.from_bits(r[fp + i.b.to_u64()].to_u32())))
+            }
+            .F32Nearest => {
+                r[fp + i.a.to_u64()] = canon_f32(std.f32.round_ties_even(std.f32.from_bits(r[fp + i.b.to_u64()].to_u32())))
+            }
+            .F32Sqrt => {
+                r[fp + i.a.to_u64()] = canon_f32(std.f32.sqrt(std.f32.from_bits(r[fp + i.b.to_u64()].to_u32())))
+            }
+            .F32Add => {
+                let x = std.f32.from_bits(r[fp + i.b.to_u64()].to_u32())
+                let y = std.f32.from_bits(r[fp + i.c.to_u64()].to_u32())
+                r[fp + i.a.to_u64()] = canon_f32(x + y)
+            }
+            .F32Sub => {
+                let x = std.f32.from_bits(r[fp + i.b.to_u64()].to_u32())
+                let y = std.f32.from_bits(r[fp + i.c.to_u64()].to_u32())
+                r[fp + i.a.to_u64()] = canon_f32(x - y)
+            }
+            .F32Mul => {
+                let x = std.f32.from_bits(r[fp + i.b.to_u64()].to_u32())
+                let y = std.f32.from_bits(r[fp + i.c.to_u64()].to_u32())
+                r[fp + i.a.to_u64()] = canon_f32(x * y)
+            }
+            .F32Div => {
+                let x = std.f32.from_bits(r[fp + i.b.to_u64()].to_u32())
+                let y = std.f32.from_bits(r[fp + i.c.to_u64()].to_u32())
+                r[fp + i.a.to_u64()] = canon_f32(x / y)
+            }
+            .F32Min => {
+                let x = std.f32.from_bits(r[fp + i.b.to_u64()].to_u32())
+                let y = std.f32.from_bits(r[fp + i.c.to_u64()].to_u32())
+                r[fp + i.a.to_u64()] = canon_f32(std.f32.minimum(x, y))
+            }
+            .F32Max => {
+                let x = std.f32.from_bits(r[fp + i.b.to_u64()].to_u32())
+                let y = std.f32.from_bits(r[fp + i.c.to_u64()].to_u32())
+                r[fp + i.a.to_u64()] = canon_f32(std.f32.maximum(x, y))
+            }
+            .F32Copysign => {
+                r[fp + i.a.to_u64()] = (r[fp + i.b.to_u64()] & 0x7fff_ffff) | (r[fp + i.c.to_u64()] & 0x8000_0000)
+            }
+            .F64Eq => {
+                let x = std.f64.from_bits(r[fp + i.b.to_u64()])
+                let y = std.f64.from_bits(r[fp + i.c.to_u64()])
+                r[fp + i.a.to_u64()] = if x == y { 1 } else { 0 }
+            }
+            .F64Ne => {
+                let x = std.f64.from_bits(r[fp + i.b.to_u64()])
+                let y = std.f64.from_bits(r[fp + i.c.to_u64()])
+                r[fp + i.a.to_u64()] = if x != y { 1 } else { 0 }
+            }
+            .F64Lt => {
+                let x = std.f64.from_bits(r[fp + i.b.to_u64()])
+                let y = std.f64.from_bits(r[fp + i.c.to_u64()])
+                r[fp + i.a.to_u64()] = if x < y { 1 } else { 0 }
+            }
+            .F64Gt => {
+                let x = std.f64.from_bits(r[fp + i.b.to_u64()])
+                let y = std.f64.from_bits(r[fp + i.c.to_u64()])
+                r[fp + i.a.to_u64()] = if x > y { 1 } else { 0 }
+            }
+            .F64Le => {
+                let x = std.f64.from_bits(r[fp + i.b.to_u64()])
+                let y = std.f64.from_bits(r[fp + i.c.to_u64()])
+                r[fp + i.a.to_u64()] = if x <= y { 1 } else { 0 }
+            }
+            .F64Ge => {
+                let x = std.f64.from_bits(r[fp + i.b.to_u64()])
+                let y = std.f64.from_bits(r[fp + i.c.to_u64()])
+                r[fp + i.a.to_u64()] = if x >= y { 1 } else { 0 }
+            }
+            .F64Abs => {
+                r[fp + i.a.to_u64()] = r[fp + i.b.to_u64()] & 0x7fff_ffff_ffff_ffff
+            }
+            .F64Neg => {
+                r[fp + i.a.to_u64()] = r[fp + i.b.to_u64()] ^ 0x8000_0000_0000_0000
+            }
+            .F64Ceil => {
+                r[fp + i.a.to_u64()] = canon_f64(std.f64.ceil(std.f64.from_bits(r[fp + i.b.to_u64()])))
+            }
+            .F64Floor => {
+                r[fp + i.a.to_u64()] = canon_f64(std.f64.floor(std.f64.from_bits(r[fp + i.b.to_u64()])))
+            }
+            .F64Trunc => {
+                r[fp + i.a.to_u64()] = canon_f64(std.f64.trunc(std.f64.from_bits(r[fp + i.b.to_u64()])))
+            }
+            .F64Nearest => {
+                r[fp + i.a.to_u64()] = canon_f64(std.f64.round_ties_even(std.f64.from_bits(r[fp + i.b.to_u64()])))
+            }
+            .F64Sqrt => {
+                r[fp + i.a.to_u64()] = canon_f64(std.f64.sqrt(std.f64.from_bits(r[fp + i.b.to_u64()])))
+            }
+            .F64Add => {
+                let x = std.f64.from_bits(r[fp + i.b.to_u64()])
+                let y = std.f64.from_bits(r[fp + i.c.to_u64()])
+                r[fp + i.a.to_u64()] = canon_f64(x + y)
+            }
+            .F64Sub => {
+                let x = std.f64.from_bits(r[fp + i.b.to_u64()])
+                let y = std.f64.from_bits(r[fp + i.c.to_u64()])
+                r[fp + i.a.to_u64()] = canon_f64(x - y)
+            }
+            .F64Mul => {
+                let x = std.f64.from_bits(r[fp + i.b.to_u64()])
+                let y = std.f64.from_bits(r[fp + i.c.to_u64()])
+                r[fp + i.a.to_u64()] = canon_f64(x * y)
+            }
+            .F64Div => {
+                let x = std.f64.from_bits(r[fp + i.b.to_u64()])
+                let y = std.f64.from_bits(r[fp + i.c.to_u64()])
+                r[fp + i.a.to_u64()] = canon_f64(x / y)
+            }
+            .F64Min => {
+                let x = std.f64.from_bits(r[fp + i.b.to_u64()])
+                let y = std.f64.from_bits(r[fp + i.c.to_u64()])
+                r[fp + i.a.to_u64()] = canon_f64(std.f64.minimum(x, y))
+            }
+            .F64Max => {
+                let x = std.f64.from_bits(r[fp + i.b.to_u64()])
+                let y = std.f64.from_bits(r[fp + i.c.to_u64()])
+                r[fp + i.a.to_u64()] = canon_f64(std.f64.maximum(x, y))
+            }
+            .F64Copysign => {
+                r[fp + i.a.to_u64()] = (r[fp + i.b.to_u64()] & 0x7fff_ffff_ffff_ffff) | (r[fp + i.c.to_u64()] & 0x8000_0000_0000_0000)
+            }
+            .I32WrapI64 => {
+                r[fp + i.a.to_u64()] = r[fp + i.b.to_u64()] & 0xffff_ffff
+            }
+            .I32TruncF32S => {
+                let x: f64 = std.f32.from_bits(r[fp + i.b.to_u64()].to_u32()).to_f64()
+                if x != x { exit = .Trap(.InvalidConversion)
+                    break }
+                if !(x > -2147483649.0 && x < 2147483648.0) { exit = .Trap(.IntegerOverflow)
+                    break }
+                r[fp + i.a.to_u64()] = x.to_i32().to_u32().to_u64()
+            }
+            .I32TruncSatF32S => {
+                let x: f64 = std.f32.from_bits(r[fp + i.b.to_u64()].to_u32()).to_f64()
+                r[fp + i.a.to_u64()] = x.to_i32().to_u32().to_u64()
+            }
+            .I32TruncF32U => {
+                let x: f64 = std.f32.from_bits(r[fp + i.b.to_u64()].to_u32()).to_f64()
+                if x != x { exit = .Trap(.InvalidConversion)
+                    break }
+                if !(x > -1.0 && x < 4294967296.0) { exit = .Trap(.IntegerOverflow)
+                    break }
+                r[fp + i.a.to_u64()] = x.to_u32().to_u64()
+            }
+            .I32TruncSatF32U => {
+                let x: f64 = std.f32.from_bits(r[fp + i.b.to_u64()].to_u32()).to_f64()
+                r[fp + i.a.to_u64()] = x.to_u32().to_u64()
+            }
+            .I32TruncF64S => {
+                let x: f64 = std.f64.from_bits(r[fp + i.b.to_u64()])
+                if x != x { exit = .Trap(.InvalidConversion)
+                    break }
+                if !(x > -2147483649.0 && x < 2147483648.0) { exit = .Trap(.IntegerOverflow)
+                    break }
+                r[fp + i.a.to_u64()] = x.to_i32().to_u32().to_u64()
+            }
+            .I32TruncSatF64S => {
+                let x: f64 = std.f64.from_bits(r[fp + i.b.to_u64()])
+                r[fp + i.a.to_u64()] = x.to_i32().to_u32().to_u64()
+            }
+            .I32TruncF64U => {
+                let x: f64 = std.f64.from_bits(r[fp + i.b.to_u64()])
+                if x != x { exit = .Trap(.InvalidConversion)
+                    break }
+                if !(x > -1.0 && x < 4294967296.0) { exit = .Trap(.IntegerOverflow)
+                    break }
+                r[fp + i.a.to_u64()] = x.to_u32().to_u64()
+            }
+            .I32TruncSatF64U => {
+                let x: f64 = std.f64.from_bits(r[fp + i.b.to_u64()])
+                r[fp + i.a.to_u64()] = x.to_u32().to_u64()
+            }
+            .I64TruncF32S => {
+                let x: f64 = std.f32.from_bits(r[fp + i.b.to_u64()].to_u32()).to_f64()
+                if x != x { exit = .Trap(.InvalidConversion)
+                    break }
+                if !(x >= -9223372036854775808.0 && x < 9223372036854775808.0) { exit = .Trap(.IntegerOverflow)
+                    break }
+                r[fp + i.a.to_u64()] = x.to_i64().to_u64()
+            }
+            .I64TruncSatF32S => {
+                let x: f64 = std.f32.from_bits(r[fp + i.b.to_u64()].to_u32()).to_f64()
+                r[fp + i.a.to_u64()] = x.to_i64().to_u64()
+            }
+            .I64TruncF32U => {
+                let x: f64 = std.f32.from_bits(r[fp + i.b.to_u64()].to_u32()).to_f64()
+                if x != x { exit = .Trap(.InvalidConversion)
+                    break }
+                if !(x > -1.0 && x < 18446744073709551616.0) { exit = .Trap(.IntegerOverflow)
+                    break }
+                r[fp + i.a.to_u64()] = x.to_u64()
+            }
+            .I64TruncSatF32U => {
+                let x: f64 = std.f32.from_bits(r[fp + i.b.to_u64()].to_u32()).to_f64()
+                r[fp + i.a.to_u64()] = x.to_u64()
+            }
+            .I64TruncF64S => {
+                let x: f64 = std.f64.from_bits(r[fp + i.b.to_u64()])
+                if x != x { exit = .Trap(.InvalidConversion)
+                    break }
+                if !(x >= -9223372036854775808.0 && x < 9223372036854775808.0) { exit = .Trap(.IntegerOverflow)
+                    break }
+                r[fp + i.a.to_u64()] = x.to_i64().to_u64()
+            }
+            .I64TruncSatF64S => {
+                let x: f64 = std.f64.from_bits(r[fp + i.b.to_u64()])
+                r[fp + i.a.to_u64()] = x.to_i64().to_u64()
+            }
+            .I64TruncF64U => {
+                let x: f64 = std.f64.from_bits(r[fp + i.b.to_u64()])
+                if x != x { exit = .Trap(.InvalidConversion)
+                    break }
+                if !(x > -1.0 && x < 18446744073709551616.0) { exit = .Trap(.IntegerOverflow)
+                    break }
+                r[fp + i.a.to_u64()] = x.to_u64()
+            }
+            .I64TruncSatF64U => {
+                let x: f64 = std.f64.from_bits(r[fp + i.b.to_u64()])
+                r[fp + i.a.to_u64()] = x.to_u64()
+            }
+            .I64ExtendI32S => {
+                r[fp + i.a.to_u64()] = r[fp + i.b.to_u64()].to_u32().to_i32().to_i64().to_u64()
+            }
+            .Copy => {
+                r[fp + i.a.to_u64()] = r[fp + i.b.to_u64()]
+            }
+            .F32ConvertI32S => {
+                r[fp + i.a.to_u64()] = r[fp + i.b.to_u64()].to_u32().to_i32().to_f32().to_bits().to_u64()
+            }
+            .F32ConvertI32U => {
+                r[fp + i.a.to_u64()] = r[fp + i.b.to_u64()].to_u32().to_f32().to_bits().to_u64()
+            }
+            .F32ConvertI64S => {
+                r[fp + i.a.to_u64()] = r[fp + i.b.to_u64()].to_i64().to_f32().to_bits().to_u64()
+            }
+            .F32ConvertI64U => {
+                r[fp + i.a.to_u64()] = r[fp + i.b.to_u64()].to_f32().to_bits().to_u64()
+            }
+            .F64ConvertI32S => {
+                r[fp + i.a.to_u64()] = r[fp + i.b.to_u64()].to_u32().to_i32().to_f64().to_bits()
+            }
+            .F64ConvertI32U => {
+                r[fp + i.a.to_u64()] = r[fp + i.b.to_u64()].to_u32().to_f64().to_bits()
+            }
+            .F64ConvertI64S => {
+                r[fp + i.a.to_u64()] = r[fp + i.b.to_u64()].to_i64().to_f64().to_bits()
+            }
+            .F64ConvertI64U => {
+                r[fp + i.a.to_u64()] = r[fp + i.b.to_u64()].to_f64().to_bits()
+            }
+            .F32DemoteF64 => {
+                r[fp + i.a.to_u64()] = canon_f32(std.f64.from_bits(r[fp + i.b.to_u64()]).to_f32())
+            }
+            .F64PromoteF32 => {
+                r[fp + i.a.to_u64()] = canon_f64(std.f32.from_bits(r[fp + i.b.to_u64()].to_u32()).to_f64())
+            }
+            .I32Extend8S => {
+                r[fp + i.a.to_u64()] = r[fp + i.b.to_u64()].to_i8().to_i32().to_u32().to_u64()
+            }
+            .I32Extend16S => {
+                r[fp + i.a.to_u64()] = r[fp + i.b.to_u64()].to_i16().to_i32().to_u32().to_u64()
+            }
+            .I64Extend8S => {
+                r[fp + i.a.to_u64()] = r[fp + i.b.to_u64()].to_i8().to_i64().to_u64()
+            }
+            .I64Extend16S => {
+                r[fp + i.a.to_u64()] = r[fp + i.b.to_u64()].to_i16().to_i64().to_u64()
+            }
+            .Load8U => {
+                let at = r[fp + i.b.to_u64()].to_u32().to_u64() + i.imm
+                if at + 1 > mem.len() { exit = .Trap(.MemoryOutOfBounds)
+                    break }
+                r[fp + i.a.to_u64()] = mem.byte(at).to_u64()
+            }
+            .Load16U => {
+                let at = r[fp + i.b.to_u64()].to_u32().to_u64() + i.imm
+                if at + 2 > mem.len() { exit = .Trap(.MemoryOutOfBounds)
+                    break }
+                r[fp + i.a.to_u64()] = std.bytes.load_u16_le(mem.view_of(), at).to_u64()
+            }
+            .Load32U => {
+                let at = r[fp + i.b.to_u64()].to_u32().to_u64() + i.imm
+                if at + 4 > mem.len() { exit = .Trap(.MemoryOutOfBounds)
+                    break }
+                r[fp + i.a.to_u64()] = std.bytes.load_u32_le(mem.view_of(), at).to_u64()
+            }
+            .Load64 => {
+                let at = r[fp + i.b.to_u64()].to_u32().to_u64() + i.imm
+                if at + 8 > mem.len() { exit = .Trap(.MemoryOutOfBounds)
+                    break }
+                r[fp + i.a.to_u64()] = std.bytes.load_u64_le(mem.view_of(), at)
+            }
+            .Load8S32 => {
+                let at = r[fp + i.b.to_u64()].to_u32().to_u64() + i.imm
+                if at + 1 > mem.len() { exit = .Trap(.MemoryOutOfBounds)
+                    break }
+                r[fp + i.a.to_u64()] = mem.byte(at).to_i8().to_i32().to_u32().to_u64()
+            }
+            .Load16S32 => {
+                let at = r[fp + i.b.to_u64()].to_u32().to_u64() + i.imm
+                if at + 2 > mem.len() { exit = .Trap(.MemoryOutOfBounds)
+                    break }
+                r[fp + i.a.to_u64()] = std.bytes.load_i16_le(mem.view_of(), at).to_i32().to_u32().to_u64()
+            }
+            .Load8S64 => {
+                let at = r[fp + i.b.to_u64()].to_u32().to_u64() + i.imm
+                if at + 1 > mem.len() { exit = .Trap(.MemoryOutOfBounds)
+                    break }
+                r[fp + i.a.to_u64()] = mem.byte(at).to_i8().to_i64().to_u64()
+            }
+            .Load16S64 => {
+                let at = r[fp + i.b.to_u64()].to_u32().to_u64() + i.imm
+                if at + 2 > mem.len() { exit = .Trap(.MemoryOutOfBounds)
+                    break }
+                r[fp + i.a.to_u64()] = std.bytes.load_i16_le(mem.view_of(), at).to_i64().to_u64()
+            }
+            .Load32S64 => {
+                let at = r[fp + i.b.to_u64()].to_u32().to_u64() + i.imm
+                if at + 4 > mem.len() { exit = .Trap(.MemoryOutOfBounds)
+                    break }
+                r[fp + i.a.to_u64()] = std.bytes.load_u32_le(mem.view_of(), at).to_i32().to_i64().to_u64()
+            }
+            .Store8 => {
+                let at = r[fp + i.b.to_u64()].to_u32().to_u64() + i.imm
+                if at + 1 > mem.len() { exit = .Trap(.MemoryOutOfBounds)
+                    break }
+                let v = r[fp + i.c.to_u64()]
+                mem.set(at, v.to_u8())
+            }
+            .Store16 => {
+                let at = r[fp + i.b.to_u64()].to_u32().to_u64() + i.imm
+                if at + 2 > mem.len() { exit = .Trap(.MemoryOutOfBounds)
+                    break }
+                let v = r[fp + i.c.to_u64()]
+                mem.put_u16_le(at, v.to_u16())
+            }
+            .Store32 => {
+                let at = r[fp + i.b.to_u64()].to_u32().to_u64() + i.imm
+                if at + 4 > mem.len() { exit = .Trap(.MemoryOutOfBounds)
+                    break }
+                let v = r[fp + i.c.to_u64()]
+                mem.put_u32_le(at, v.to_u32())
+            }
+            .Store64 => {
+                let at = r[fp + i.b.to_u64()].to_u32().to_u64() + i.imm
+                if at + 8 > mem.len() { exit = .Trap(.MemoryOutOfBounds)
+                    break }
+                let v = r[fp + i.c.to_u64()]
+                mem.put_u64_le(at, v)
+            }
+            .Const => {
+                r[fp + i.a.to_u64()] = i.imm
+            }
+            .Select => {
+                r[fp + i.a.to_u64()] = if r[fp + i.imm].to_u32() != 0 { r[fp + i.b.to_u64()] } else { r[fp + i.c.to_u64()] }
+            }
+            .GlobalGet => {
+                r[fp + i.a.to_u64()] = globals[i.imm]
+            }
+            .GlobalSet => {
+                globals[i.imm] = r[fp + i.b.to_u64()]
+            }
+            .MemorySize => {
+                r[fp + i.a.to_u64()] = mem.len() / WASM_PAGE_BYTES
+            }
+            .MemoryGrow => {
+                let more = r[fp + i.b.to_u64()].to_u32().to_u64()
+                let old = mem.len() / WASM_PAGE_BYTES
+                if old + more > st.max_pages {
+                    r[fp + i.a.to_u64()] = 0xffff_ffff
+                } else {
+                    fuel = fuel.saturating_sub(more * 1_024)
+                    mem.resize((old + more) * WASM_PAGE_BYTES, 0)
+                    r[fp + i.a.to_u64()] = old
+                }
+            }
+            .MemoryCopy => {
+                let to = r[fp + i.a.to_u64()].to_u32().to_u64()
+                let from = r[fp + i.b.to_u64()].to_u32().to_u64()
+                let n = r[fp + i.c.to_u64()].to_u32().to_u64()
+                if to + n > mem.len() || from + n > mem.len() { exit = .Trap(.MemoryOutOfBounds)
+                    break }
+                fuel = fuel.saturating_sub(n / 64)
+                if n > 0 { mem.copy_within(to, from, n) }
+            }
+            .MemoryFill => {
+                let to = r[fp + i.a.to_u64()].to_u32().to_u64()
+                let v = r[fp + i.b.to_u64()].to_u8()
+                let n = r[fp + i.c.to_u64()].to_u32().to_u64()
+                if to + n > mem.len() { exit = .Trap(.MemoryOutOfBounds)
+                    break }
+                fuel = fuel.saturating_sub(n / 64)
+                if n > 0 { std.slice.fill<u8>(mut mem.slice_mut(to, to + n), v) }
+            }
+            .Jump => {
+                pc = i.imm
+            }
+            .BranchIf => {
+                if r[fp + i.b.to_u64()].to_u32() != 0 { pc = i.imm }
+            }
+            .BranchIfNot => {
+                if r[fp + i.b.to_u64()].to_u32() == 0 { pc = i.imm }
+            }
+            .BranchEq => {
+                if r[fp + i.b.to_u64()].to_u32() == r[fp + i.c.to_u64()].to_u32() { pc = i.imm & 0xffff_ffff }
+            }
+            .BranchEqI => {
+                if r[fp + i.b.to_u64()].to_u32() == (i.imm >> 32).to_u32() { pc = i.imm & 0xffff_ffff }
+            }
+            .BranchNe => {
+                if r[fp + i.b.to_u64()].to_u32() != r[fp + i.c.to_u64()].to_u32() { pc = i.imm & 0xffff_ffff }
+            }
+            .BranchNeI => {
+                if r[fp + i.b.to_u64()].to_u32() != (i.imm >> 32).to_u32() { pc = i.imm & 0xffff_ffff }
+            }
+            .BranchLtS => {
+                if r[fp + i.b.to_u64()].to_u32().to_i32() < r[fp + i.c.to_u64()].to_u32().to_i32() { pc = i.imm & 0xffff_ffff }
+            }
+            .BranchLtSI => {
+                if r[fp + i.b.to_u64()].to_u32().to_i32() < (i.imm >> 32).to_u32().to_i32() { pc = i.imm & 0xffff_ffff }
+            }
+            .BranchLtU => {
+                if r[fp + i.b.to_u64()].to_u32() < r[fp + i.c.to_u64()].to_u32() { pc = i.imm & 0xffff_ffff }
+            }
+            .BranchLtUI => {
+                if r[fp + i.b.to_u64()].to_u32() < (i.imm >> 32).to_u32() { pc = i.imm & 0xffff_ffff }
+            }
+            .BranchGtS => {
+                if r[fp + i.b.to_u64()].to_u32().to_i32() > r[fp + i.c.to_u64()].to_u32().to_i32() { pc = i.imm & 0xffff_ffff }
+            }
+            .BranchGtSI => {
+                if r[fp + i.b.to_u64()].to_u32().to_i32() > (i.imm >> 32).to_u32().to_i32() { pc = i.imm & 0xffff_ffff }
+            }
+            .BranchGtU => {
+                if r[fp + i.b.to_u64()].to_u32() > r[fp + i.c.to_u64()].to_u32() { pc = i.imm & 0xffff_ffff }
+            }
+            .BranchGtUI => {
+                if r[fp + i.b.to_u64()].to_u32() > (i.imm >> 32).to_u32() { pc = i.imm & 0xffff_ffff }
+            }
+            .BranchLeS => {
+                if r[fp + i.b.to_u64()].to_u32().to_i32() <= r[fp + i.c.to_u64()].to_u32().to_i32() { pc = i.imm & 0xffff_ffff }
+            }
+            .BranchLeSI => {
+                if r[fp + i.b.to_u64()].to_u32().to_i32() <= (i.imm >> 32).to_u32().to_i32() { pc = i.imm & 0xffff_ffff }
+            }
+            .BranchLeU => {
+                if r[fp + i.b.to_u64()].to_u32() <= r[fp + i.c.to_u64()].to_u32() { pc = i.imm & 0xffff_ffff }
+            }
+            .BranchLeUI => {
+                if r[fp + i.b.to_u64()].to_u32() <= (i.imm >> 32).to_u32() { pc = i.imm & 0xffff_ffff }
+            }
+            .BranchGeS => {
+                if r[fp + i.b.to_u64()].to_u32().to_i32() >= r[fp + i.c.to_u64()].to_u32().to_i32() { pc = i.imm & 0xffff_ffff }
+            }
+            .BranchGeSI => {
+                if r[fp + i.b.to_u64()].to_u32().to_i32() >= (i.imm >> 32).to_u32().to_i32() { pc = i.imm & 0xffff_ffff }
+            }
+            .BranchGeU => {
+                if r[fp + i.b.to_u64()].to_u32() >= r[fp + i.c.to_u64()].to_u32() { pc = i.imm & 0xffff_ffff }
+            }
+            .BranchGeUI => {
+                if r[fp + i.b.to_u64()].to_u32() >= (i.imm >> 32).to_u32() { pc = i.imm & 0xffff_ffff }
+            }
+            .BranchTable => {
+                let at = r[fp + i.b.to_u64()].to_u32().to_u64()
+                pc += if at < i.imm { at } else { i.imm }
+            }
+            .Call => {
+                let f = funcs[i.imm]
+                let next = fp + i.a.to_u64()
+                if frames.len() >= st.max_frames { exit = .Trap(.StackExhausted)
+                    break }
+                if next + f.frame.to_u64() > r.len() { exit = .Grow(next + f.frame.to_u64())
+                    pc -= 1
+                    break }
+                frames.push(WasmFrame { pc: pc.to_u32(), fp: fp.to_u32() })
+                fp = next
+                let zero = fp + f.params.to_u64()
+                let end = zero + f.locals.to_u64()
+                fuel = fuel.saturating_sub(f.locals.to_u64() / 8)
+                while zero < end { r[zero] = 0
+                    zero += 1 }
+                pc = f.entry.to_u64()
+            }
+            .CallHost => {
+                exit = .Host { func: i.imm.to_u32(), base: fp + i.a.to_u64() }
+                break
+            }
+            .CallIndirect => {
+                let at = r[fp + i.b.to_u64()].to_u32().to_u64()
+                if at >= table.len() { exit = .Trap(.TableOutOfBounds)
+                    break }
+                let target = table[at].to_u64()
+                if target == 0 { exit = .Trap(.UninitializedElement)
+                    break }
+                let f = funcs[target - 1]
+                if f.ty.to_u64() != i.imm { exit = .Trap(.IndirectCallMismatch)
+                    break }
+                if f.entry == WASM_HOST_ENTRY { exit = .Host { func: (target - 1).to_u32(), base: fp + i.a.to_u64() }
+                    break }
+                let next = fp + i.a.to_u64()
+                if frames.len() >= st.max_frames { exit = .Trap(.StackExhausted)
+                    break }
+                if next + f.frame.to_u64() > r.len() { exit = .Grow(next + f.frame.to_u64())
+                    pc -= 1
+                    break }
+                frames.push(WasmFrame { pc: pc.to_u32(), fp: fp.to_u32() })
+                fp = next
+                let zero = fp + f.params.to_u64()
+                let end = zero + f.locals.to_u64()
+                fuel = fuel.saturating_sub(f.locals.to_u64() / 8)
+                while zero < end { r[zero] = 0
+                    zero += 1 }
+                pc = f.entry.to_u64()
+            }
+            .Return => {
+                let last = frames[frames.len() - 1]
+                frames.truncate(frames.len() - 1)
+                fp = last.fp.to_u64()
+                pc = last.pc.to_u64()
+                if last.pc == WASM_HOST_ENTRY { exit = .Done
+                    break }
+            }
+            .ReturnOne => {
+                r[fp] = r[fp + i.b.to_u64()]
+                let last = frames[frames.len() - 1]
+                frames.truncate(frames.len() - 1)
+                fp = last.fp.to_u64()
+                pc = last.pc.to_u64()
+                if last.pc == WASM_HOST_ENTRY { exit = .Done
+                    break }
+            }
+            .Unreachable => {
+                exit = .Trap(.Unreachable)
+                break
+            }
+        }
+    }
+    st.pc = pc
+    st.fp = fp
+    st.fuel = fuel
+    exit
+}

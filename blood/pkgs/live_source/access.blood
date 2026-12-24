@@ -1,0 +1,192 @@
+namespace freemix.live_source
+
+// What opens a protected stream. FFmpeg reads all of it from standard input, so none of it is in an
+// argument, a variable, a file or a message.
+
+/// Has no Show: everything here is a secret. Which fields fit depends on the URL's scheme.
+@derive(Eq)
+pub struct Access {
+    /// With `password`, for rtsp (basic or digest), http (basic) and rtmp (Adobe or Limelight).
+    pub user: Option<str> = .None
+    pub password: Option<str> = .None
+    /// http only. FFmpeg sends it with every request of an HLS stream, whichever host that goes to.
+    pub bearer: Option<str> = .None
+    /// `name=value&...` after the address, already encoded; not for srt or udp. An HLS stream sends it
+    /// for the first playlist alone.
+    pub query: Option<str> = .None
+    /// The stream key of an rtmp address that ends in its application.
+    pub key: Option<str> = .None
+    /// srt, 10 to 79 characters.
+    pub passphrase: Option<str> = .None
+    pub stream_id: Option<str> = .None
+    /// Certificates to trust instead of the system's: an absolute path of a PEM file.
+    pub ca_file: Option<str> = .None
+    /// Send the login although `tls_unchecked` holds, so to whoever answers.
+    pub allow_unchecked: bool = false
+}
+
+impl std.Show for Access {
+    fn show(x: Self, mut s: str) { s.push("Access { hidden }") }
+}
+
+priv fn scheme_of(url: str) -> str { url[..std.text.find(url, "://") ?? 0].clone() }
+
+/// Whether FFmpeg's playlist reader opens this, by its name.
+priv fn is_playlist(url: str) -> bool {
+    let path = std.text.ascii_lower_str(url)
+    url.starts_with("http") && (path.ends_with(".m3u8") || path.ends_with(".m3u"))
+}
+
+/// Whether some of the media crosses TLS connections whose certificates FFmpeg does not check.
+///
+/// FFmpeg 7.1's rtsp reader hands no TLS option to its connection (`map_to_opts` in rtsp.c), and its hls
+/// reader hands none to those for further playlists, keys and segments (`ffio_copy_url_options` in
+/// aviobuf.c). Both accept any certificate there.
+pub fn tls_unchecked(url: str) -> bool { url.starts_with("rtsps://") || (url.starts_with("https://") && is_playlist(url)) }
+
+/// Printable, without spaces.
+priv fn visible(s: str, limit: u64) -> bool {
+    if s.len() == 0 || s.len() > limit { return false }
+    for i in 0..s.len() { if s.byte(i) <= ' ' || s.byte(i) == 127 { return false } }
+    true
+}
+
+/// Whether `check_spec` takes this login for this URL.
+pub fn access_fits(url: str, a: Access) -> bool {
+    let scheme = scheme_of(url)
+    let web = scheme == "http" || scheme == "https"
+    let rtmp = scheme == "rtmp" || scheme == "rtmps"
+    let rtsp = scheme == "rtsp" || scheme == "rtsps"
+    if a.user.is_some() != a.password.is_some() || (a.user.is_some() && a.bearer.is_some()) { return false }
+    if a.user is .Some(u) && (!clean(u, 256) || u.contains(":") || !(web || rtmp || rtsp)) { return false }
+    if a.password is .Some(p) && !clean(p, 1024) { return false }
+    if a.bearer is .Some(b) && (!visible(b, 4096) || !web) { return false }
+    if a.query is .Some(q) && (!visible(q, 2048) || q.contains("#") || q.contains("?") || !(web || rtmp || rtsp)) { return false }
+    if a.key is .Some(k) && (!visible(k, 512) || k.contains("#") || k.contains("?") || k.contains("/") || !rtmp) { return false }
+    if a.passphrase is .Some(p) && (!visible(p, 79) || p.len() < 10 || scheme != "srt") { return false }
+    if a.stream_id is .Some(i) && (!visible(i, 512) || scheme != "srt") { return false }
+    if a.ca_file is .Some(f) && (!clean(f, 4096) || !f.starts_with("/") || !(scheme == "https" || scheme == "rtmps")) { return false }
+    let login = a.user.is_some() || a.bearer.is_some() || a.query.is_some()
+    !login || a.allow_unchecked || !tls_unchecked(url)
+}
+
+/// Every byte but letters, digits and `-._~` as `%XX`.
+priv fn percent(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = "".clone()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+        if plain { out.push(s[i..i + 1]) }
+        else {
+            let (high, low) = ((b / 16).to_u64(), (b % 16).to_u64())
+            out.push("%${hex[high..high + 1]}${hex[low..low + 1]}")
+        }
+    }
+    out
+}
+
+/// The address FFmpeg opens.
+priv fn full_url(url: str, access: Option<Access>) -> str {
+    let .Some(a) = access else { return url.clone() }
+    let out = url.clone()
+    if a.user is .Some(user) {
+        let at = (std.text.find(url, "://") ?? 0) + 3
+        out = "${url[..at]}${percent(user)}:${percent(a.password ?? "")}@${url[at..]}"
+    }
+    if a.key is .Some(k) { out.push(if url.ends_with("/") { k.clone() } else { "/${k}" }) }
+    if a.query is .Some(q) { out.push("?${q}") }
+    out
+}
+
+/// Options of FFmpeg's demuxer and protocol for this URL, by name and plain value.
+priv fn url_options(url: str, spec: SourceSpec, allowed: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("protocol_whitelist".clone(), allowed.clone()), ("format_whitelist".clone(), URL_FORMATS.clone())]
+    let secure = url.starts_with("https://") || url.starts_with("rtmps://") || url.starts_with("rtsps://")
+    // Newer FFmpegs know it for rtsps too.
+    if secure { out.push(("tls_verify".clone(), "1".clone())) }
+    match spec.rtsp_transport {
+        .Auto => (),
+        .Tcp => out.push(("rtsp_transport".clone(), "tcp".clone())),
+        .Udp => out.push(("rtsp_transport".clone(), "udp".clone())),
+    }
+    if url.starts_with("srt://") {
+        out.push(("transtype".clone(), "live".clone()))
+        out.push(("mode".clone(), if spec.srt_listener { "listener".clone() } else { "caller".clone() }))
+    }
+    if spec.access is .Some(a) {
+        if a.ca_file is .Some(f) { out.push(("ca_file".clone(), f.clone())) }
+        // FFmpeg ends the header itself. A line break here would end the script's line, quoted or not.
+        if a.bearer is .Some(b) { out.push(("headers".clone(), "Authorization: Bearer ${b}")) }
+        if a.passphrase is .Some(p) {
+            out.push(("enforced_encryption".clone(), "1".clone()))
+            out.push(("passphrase".clone(), p.clone()))
+        }
+        if a.stream_id is .Some(i) { out.push(("srt_streamid".clone(), i.clone())) }
+    }
+    out
+}
+
+/// One word for FFmpeg's script parser.
+priv fn script_word(value: str) -> str {
+    let safe = std.text.replace(value, "'", "'\\''")
+    "'${safe}'"
+}
+
+/// One word for `levels` parsers of a filter graph, each of which removes one layer of backslashes.
+priv fn graph_word(value: str, levels: u64) -> str {
+    let word = value.clone()
+    for _ in 0..levels {
+        let next = std.bytes.Bytes.new()
+        for i in 0..word.len() {
+            let b = word.byte(i)
+            // Continuation bytes of UTF-8 stay with the byte before them.
+            if b <= ' ' || b == '\\' || b == '\'' || b == ':' || b == '=' || b == ',' || b == ';' || b == '[' || b == ']' { next.push_byte('\\') }
+            next.push_byte(b)
+        }
+        word = std.text.from_utf8_lossy(next.view_of())
+    }
+    word
+}
+
+/// What a run reads on standard input: for a URL, a script naming it. A path may be a stream key, so
+/// it goes nowhere else. None for other inputs.
+///
+/// A playlist of several qualities needs the `movie` filter: it opens the chosen streams alone, where
+/// `concat` would download every quality.
+priv fn url_script(spec: SourceSpec) -> Option<str> {
+    let .Url(url) = spec.input else { return .None }
+    let .Some(allowed) = protocols(url) else { return .None }
+    let address = full_url(url, spec.access)
+    let options = url_options(url, spec, allowed)
+    if is_playlist(url) {
+        let list = "".clone()
+        for (name, value) in options { list.push("${if list.len() == 0 { "" } else { ":" }}${name}=${graph_word(value, 1)}") }
+        // The first quality, as FFmpeg chooses by itself.
+        let streams = if spec.video is .None { "a:0" } else if spec.audio { "v:0+a:0" } else { "v:0" }
+        let outs = if spec.video is .Some(_) && spec.audio { "[out0][out1]" } else { "[out0]" }
+        let source = if spec.video is .None { "amovie" } else { "movie" }
+        return .Some("${source}=filename=${graph_word(address, 2)}:streams=${graph_word(streams, 2)}:format_opts=${graph_word(list, 2)}${outs}")
+    }
+    let out = "ffconcat version 1.0\nfile ${script_word(address)}\n"
+    // The stream itself gets neither the pipe nor another script.
+    for (name, value) in options { out.push("option ${name} ${script_word(value)}\n") }
+    .Some(out)
+}
+
+/// The arguments that go with `url_script`. Every user of the machine can read them.
+priv fn url_input(mut args: Vec<str>, url: str, allowed: str) {
+    if is_playlist(url) {
+        pair(mut args, "-protocol_whitelist", "pipe")
+        pair(mut args, "-format_whitelist", "lavfi")
+        pair(mut args, "-f", "lavfi")
+        pair(mut args, "-graph_file", "pipe:0")
+        pair(mut args, "-i", "")
+        return
+    }
+    pair(mut args, "-protocol_whitelist", "pipe,${allowed}")
+    pair(mut args, "-format_whitelist", "concat,${URL_FORMATS}")
+    pair(mut args, "-safe", "0")
+    pair(mut args, "-f", "concat")
+    pair(mut args, "-i", "pipe:0")
+}

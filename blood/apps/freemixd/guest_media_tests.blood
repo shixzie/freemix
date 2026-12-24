@@ -48,9 +48,9 @@ priv fn gm_jpeg(red: u8) -> Vec<u8> fails { image.Error } {
 
 test "guest media: the page gets the host script and one worklet file, over TLS only" {
     assert !GUEST_MEDIA_SCRIPT.contains("</") && !GUEST_MEDIA_SCRIPT.contains("<!--")
-    for never in ["console.", "innerHTML", "eval(", "Storage", "cookie", "getUserMedia", "RTCPeerConnection"] { assert !GUEST_MEDIA_SCRIPT.contains(never) }
+    for never in ["console.", "innerHTML", "eval(", "Storage", "cookie", "getUserMedia", "stun:", "turn:"] { assert !GUEST_MEDIA_SCRIPT.contains(never) }
     provide { GuestInnerApp, GuestMediaHost, freemix.guest.MediaLinks.Off } { provide { GuestPage(true) } {
-        provide { GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
+        provide { freemix.guest_media.GuestRtc.Off, GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             assert server.call(http.TestReq.get("/hello")).status == 200
             let page = server.call(http.TestReq.get("/guest").header("Host", "mix.local:8443"))
@@ -60,7 +60,7 @@ test "guest media: the page gets the host script and one worklet file, over TLS 
             let file = server.call(http.TestReq.get("/guest/audio.js").header("Host", "mix.local:8443"))
             assert file.status == 200 && file.body_text()? == GUEST_AUDIO_SCRIPT
         } }
-        provide { GuestMediaRoutes(false) } { provide { http.Exchange.FromApp } {
+        provide { freemix.guest_media.GuestRtc.Off, GuestMediaRoutes(false) } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             assert server.call(http.TestReq.get("/guest/audio.js")).status == 503
             assert server.call(gm_req("sound", "x", gm_body(1, []))).status == 503
@@ -70,7 +70,7 @@ test "guest media: the page gets the host script and one worklet file, over TLS 
 
 test "guest media: sound and pictures travel only with this guest's key and from our page" {
     provide { std.sys.Clock.Test, GuestDice, GuestInnerApp } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
-        provide { GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
+        provide { freemix.guest_media.GuestRtc.Off, GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
             let (link, seat) = gm_join(lobby, "Ana")?

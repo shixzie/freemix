@@ -31,6 +31,8 @@ priv struct AdTrigger {
     delay_frames: u32
     cooldown_frames: u32
     while_active: bool
+    place: Option<str> = .None
+    place_number: Option<u64> = .None
     /// `disabled`, `held` until an operator arms it, `armed` or `stopped`.
     state: str
     /// Why it cannot be armed.
@@ -66,15 +68,18 @@ priv fn ad_trigger_rule_params() -> Vec<AgentParam> {
         agent_param("event", .Choice([
             "transition_in", "transition_out", "overlay_in", "overlay_out", "completed", "replay_completed", "playback_time",
             "playback_remaining", "countdown_completed", "countdown_time", "countdown_remaining",
-        ]), "What sets it off."),
+            "call_connected", "call_disconnected", "speaker_started", "speaker_stopped", "entered", "left",
+        ]), "What sets it off. The call events are about the guest whose voice the input carries, the speaker events about the one active speaker."),
         agent_param("frames", .Int { low: 1, high: 4_294_967_295 }, "Only and always with playback_time and playback_remaining.", true),
         agent_param("clock", .Text { bytes: freemix.protocol.MAX_TRIGGER_EDIT_CLOCK_BYTES }, "Clock name from clocks.list. Only and always with the countdown events.", true),
         agent_param("valueMs", .Int { low: -far, high: far }, "Only and always with countdown_time, and with countdown_remaining, where it is above 0.", true),
-        agent_param("shortcut", .Id, "ID of the project shortcut it fires. The operator knows these."),
+        agent_param("shortcut", .Id, "ID of the project shortcut it fires. The operator knows these. One that acts on the selected input acts on this rule's own input, also after the input was duplicated."),
         agent_param("enabled", .Flag, "Whether arming the input includes this rule."),
         agent_param("delayFrames", .Int { low: 0, high: most }, "Wait before firing. Default 0.", true),
         agent_param("cooldownFrames", .Int { low: 0, high: most }, "Ignore further events for this long. Default 0.", true),
         agent_param("whileActive", .Flag, "Drop a waiting action when the input leaves. Only with transition_in and overlay_in. Default false.", true),
+        agent_param("place", .Choice(["program", "mix", "output"]), "Where entered and left happen, which need it. With another event the rule only acts while the input is there.", true),
+        agent_param("placeNumber", .Int { low: 1, high: freemix.protocol.MAX_TRIGGER_EDIT_MIX.to_i64() }, "Only and always with place mix, from 2, and place output, from 1 to 4.", true),
     ]
 }
 
@@ -102,6 +107,28 @@ priv fn ad_trigger_specs(mut out: Vec<AgentSpec>) {
 
 priv fn ad_trigger_clock(args: std.json.Value) -> str fails { AgentError } { agent_text(args, "clock")? }
 
+priv fn ad_trigger_place(args: std.json.Value) -> Option<freemix.protocol.TriggerEditPlace> fails { AgentError } {
+    let numbered = agent_has(args, "placeNumber")
+    if !agent_has(args, "place") {
+        if numbered { fail agent_bad("placeNumber") }
+        return .None
+    }
+    let name = agent_text(args, "place")?
+    if numbered != (name == "mix" || name == "output") { fail agent_bad("placeNumber") }
+    let most = freemix.protocol.MAX_TRIGGER_EDIT_MIX.to_i64()
+    match name {
+        "program" => .Some(.Program),
+        "mix" => .Some(.Mix { mix: gx_int(args, "placeNumber", 2, most)?.to_u64() }),
+        "output" => .Some(.Output { output: gx_int(args, "placeNumber", 1, freemix.protocol.MAX_TRIGGER_EDIT_OUTPUT.to_i64())?.to_u64() }),
+        _ => fail agent_bad("place"),
+    }
+}
+
+priv fn ad_trigger_named_place(args: std.json.Value) -> freemix.protocol.TriggerEditPlace fails { AgentError } {
+    let .Some(place) = ad_trigger_place(args)? else { fail agent_bad("place") }
+    place
+}
+
 priv fn ad_trigger_event(args: std.json.Value) -> freemix.protocol.TriggerEditEvent fails { AgentError } {
     let event = agent_text(args, "event")?
     let takes: Vec<str> = match event {
@@ -125,6 +152,12 @@ priv fn ad_trigger_event(args: std.json.Value) -> freemix.protocol.TriggerEditEv
         "countdown_completed" => .CountdownCompleted { clock: ad_trigger_clock(args)? },
         "countdown_time" => .CountdownTime { clock: ad_trigger_clock(args)?, value_ms: gx_int(args, "valueMs", -far, far)? },
         "countdown_remaining" => .CountdownRemaining { clock: ad_trigger_clock(args)?, remaining_ms: gx_int(args, "valueMs", 1, far)? },
+        "call_connected" => .CallConnected,
+        "call_disconnected" => .CallDisconnected,
+        "speaker_started" => .SpeakerStarted,
+        "speaker_stopped" => .SpeakerStopped,
+        "entered" => .Entered { place: ad_trigger_named_place(args)? },
+        "left" => .Left { place: ad_trigger_named_place(args)? },
         _ => fail agent_bad("event"),
     }
 }
@@ -135,8 +168,11 @@ priv fn ad_trigger_frames(args: std.json.Value, name: str) -> u32 fails { AgentE
 }
 
 priv fn ad_trigger_rule(args: std.json.Value) -> freemix.protocol.TriggerEditRule fails { AgentError } {
+    let event = ad_trigger_event(args)?
+    let place = ad_trigger_place(args)?
+    let named = event is .Entered { .. } | .Left { .. }
     freemix.protocol.TriggerEditRule {
-        rule: agent_id(args, "rule")?, event: ad_trigger_event(args)?, shortcut: agent_id(args, "shortcut")?,
+        while_in: if named { .None } else { place }, rule: agent_id(args, "rule")?, event, shortcut: agent_id(args, "shortcut")?,
         enabled: agent_bool(args, "enabled")?, delay_frames: ad_trigger_frames(args, "delayFrames")?,
         cooldown_frames: ad_trigger_frames(args, "cooldownFrames")?, while_active: ad_flag(args, "whileActive")?,
     }
@@ -176,6 +212,7 @@ priv fn ad_trigger_row(row: freemix.protocol.TriggerEditRow) -> AdTrigger {
         cooldown_frames: r.cooldown_frames, while_active: r.while_active, issue: row.issue.clone(),
         state: match row.state { .Disabled => "disabled", .Held => "held", .Armed => "armed", .Stopped => "stopped" },
     }
+    let place = r.while_in
     match r.event {
         .TransitionIn => { out.event = "transition_in" },
         .TransitionOut => { out.event = "transition_out" },
@@ -204,6 +241,30 @@ priv fn ad_trigger_row(row: freemix.protocol.TriggerEditRow) -> AdTrigger {
             out.event = "countdown_remaining"
             out.clock = .Some(clock.clone())
             out.value_ms = .Some(remaining_ms)
+        },
+        .CallConnected => { out.event = "call_connected" },
+        .CallDisconnected => { out.event = "call_disconnected" },
+        .SpeakerStarted => { out.event = "speaker_started" },
+        .SpeakerStopped => { out.event = "speaker_stopped" },
+        .Entered { place: at } => {
+            out.event = "entered"
+            place = .Some(at)
+        },
+        .Left { place: at } => {
+            out.event = "left"
+            place = .Some(at)
+        },
+    }
+    match place {
+        .None => {},
+        .Some(.Program) => { out.place = .Some("program") },
+        .Some(.Mix { mix }) => {
+            out.place = .Some("mix")
+            out.place_number = .Some(mix)
+        },
+        .Some(.Output { output }) => {
+            out.place = .Some("output")
+            out.place_number = .Some(output)
         },
     }
     out

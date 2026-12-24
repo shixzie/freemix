@@ -386,3 +386,43 @@ test "trigger board: every control that is off gives its reason in both language
         assert text.en != text.es && text != tb_reason(secret)
     }
 }
+
+test "guest triggers: the page writes calls, speakers and places, and reads them back" {
+    let every: Vec<freemix.protocol.TriggerEditEvent> = [.CallConnected, .CallDisconnected, .SpeakerStarted, .SpeakerStopped]
+    for i in 0..every.len() {
+        for at in 0..TB_PLACES {
+            let rule = freemix.protocol.TriggerEditRule { event: every[i].clone(), while_in: tb_place_at(at), ..tbt_rule(7) }
+            let form = tb_form(rule)
+            assert form.event == 11 + i && form.place == at && tb_rule(form, 7) == .Ok(rule)
+        }
+    }
+    for at in 1..TB_PLACES {
+        let .Some(place) = tb_place_at(at) else { assert false; return }
+        for event in [freemix.protocol.TriggerEditEvent.Entered { place }, .Left { place }] {
+            let rule = freemix.protocol.TriggerEditRule { event: event.clone(), ..tbt_rule(7) }
+            assert tb_rule(tb_form(rule), 7) == .Ok(rule)
+            assert tb_event_text(event).en != tb_event_text(event).es
+        }
+    }
+    for form in [TbForm { event: 15, shortcut: 3 }, TbForm { event: 16, shortcut: 3 }, TbForm { event: 1, shortcut: 3, place: 1 }] {
+        let .Err(why) = tb_rule(form, 1) else { assert false; return }
+        assert !why.en.is_empty() && why.en != why.es
+    }
+    for at in 0..TB_PLACES { for placed in [true, false] { assert tb_place_title(at, placed).en != tb_place_title(at, placed).es } }
+}
+
+test "guest triggers: a condition does not turn into the place of another kind of event" {
+    let data = tbt_data(.Admin, tbt_sheet([]))
+    let s = tbt_state(data)
+    let _ = tbt_press(mut s, data, TB_NEW)
+    tb_type(mut s, data, TbForm { event: 11, shortcut: 3 })
+    tb_type(mut s, data, TbForm { event: 11, shortcut: 3, place: 1 })
+    tb_type(mut s, data, TbForm { event: 13, shortcut: 3, place: 1 })
+    assert tb_shown(s) is .Some(same) && same.place == 1
+    tb_type(mut s, data, TbForm { event: 15, shortcut: 3, place: 1 })
+    assert tb_shown(s) is .Some(other) && other.place == 0 && !tb_enabled(s, data, TB_SAVE)
+    tb_type(mut s, data, TbForm { event: 15, shortcut: 3, place: 2 })
+    let .Some(command) = tbt_command(tbt_press(mut s, data, TB_SAVE)) else { assert false; return }
+    let rule = freemix.protocol.TriggerEditRule { event: .Entered { place: .Mix { mix: 2 } }, ..tbt_rule(9) }
+    assert command.operation == .Add { rule, index: .None }
+}

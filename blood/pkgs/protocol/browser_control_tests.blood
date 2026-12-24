@@ -1,0 +1,87 @@
+namespace freemix.protocol
+
+priv fn bcw_request(order: BrowserOrder) -> BrowserControlRequest {
+    BrowserControlRequest { request_id: "r", idempotency_key: "k",
+        control: BrowserControl { run: 9, input: WireInputId { value: 3 }, generation: 2, page: .Some(4), order: order.clone() } }
+}
+
+priv fn bcw_ok(order: BrowserOrder) -> bool { (try bcw_request(order).validate()).is_ok() }
+
+test "browser control: orders are checked for places, sizes, keys and text before anything reads them" {
+    let good: Vec<BrowserOrder> = [.Navigate { url: "https://a.example/x" }, .Navigate { url: "http://127.0.0.1:8080/panel" }, .Reload, .Back, .Forward,
+        .Move { x: 0, y: MAX_BROWSER_SIDE - 1 }, .Click { x: 5, y: 6, button: .Right }, .Scroll { dx: 0, dy: -10_000 },
+        .Key { key: "KeyA", shift: true, control: true, alt: true }, .Key { key: "F12", shift: false, control: false, alt: false },
+        .Text { text: "ñ and\ta\nline" }, .Text { text: std.text.repeat("x", MAX_BROWSER_TYPED_BYTES) }, .Zoom { percent: 25 }, .Zoom { percent: 500 },
+        .Mute { muted: true }, .Action { action: .Home }]
+    for order in good {
+        assert bcw_ok(order)
+        let line = encode_client_line(.BrowserControlRequest(bcw_request(order)))?
+        assert decode_client_line(line)? == .BrowserControlRequest(bcw_request(order))
+    }
+    let bad: Vec<BrowserOrder> = [.Move { x: MAX_BROWSER_SIDE, y: 0 }, .Click { x: 0, y: MAX_BROWSER_SIDE, button: .Left }, .Scroll { dx: 0, dy: 0 },
+        .Scroll { dx: 10_001, dy: 0 }, .Scroll { dx: 0, dy: -10_001 }, .Key { key: "", shift: false, control: false, alt: false },
+        .Key { key: "MetaLeft", shift: false, control: false, alt: false }, .Key { key: "keya", shift: false, control: false, alt: false },
+        .Text { text: "" }, .Text { text: std.text.repeat("x", MAX_BROWSER_TYPED_BYTES + 1) }, .Text { text: "a\u{1b}[2J" }, .Zoom { percent: 24 }, .Zoom { percent: 501 }]
+    for order in bad {
+        assert !bcw_ok(order)
+        assert (try encode_client_line(.BrowserControlRequest(bcw_request(order)))).is_err()
+    }
+    // A source that was loaded with the project has generation 0.
+    let loaded = bcw_request(.Reload)
+    loaded.control.generation = 0
+    loaded.validate()?
+    for change in 0..2u32 {
+        let req = bcw_request(.Reload)
+        if change == 0 { req.control.run = 0 } else { req.control.input.value = 0 }
+        assert (try req.validate()).is_err()
+    }
+    assert browser_keys().len() == 87 && BrowserAction.from_token("previous_field") == .Some(.PreviousField) && BrowserAction.from_token("buy").is_none()
+}
+
+test "browser control: only plain http and https addresses are opened or saved" {
+    let input = WireInputId { value: 3 }
+    for url in ["https://overlay.example/live", "http://localhost:8080/", "https://[2001:db8::1]/x"] {
+        assert browser_address_valid(url)
+        let .Inputs { operation } = browser_address_change(input, url)? else { assert false; return }
+        // The existing project command, with its own rules for a source.
+        operation.validate()?
+        assert operation == .Replace { input, source: .Network { endpoint: url.clone() } }
+    }
+    for url in ["", "file:///etc/passwd", "javascript:alert(1)", "data:text/html,x", "about:blank", "rtsp://camera.example/a", "HTTPS://a.example/", "https://",
+        "https:///x", "https://:80/", "https://user:pw@a.example/", "https://a.example/?token=1", "https://a.example/#x", "https://a.example/a b",
+        "https://a.example\\@evil.example/", "https://a.example/\n", "https://a.example/${std.text.repeat("x", 5_000)}"] {
+        assert !browser_address_valid(url) && !bcw_ok(.Navigate { url: url.clone() })
+        assert (try browser_address_change(input, url)).is_err()
+    }
+    assert (try browser_address_change(WireInputId { value: 0 }, "https://a.example/")).is_err()
+}
+
+test "browser control: showing an order never repeats typed text, a key or an address" {
+    let secrets: Vec<BrowserOrder> = [.Text { text: "hunter2" }, .Navigate { url: "https://hunter2.example/" }]
+    for order in secrets {
+        let req = bcw_request(order)
+        assert !std.text.show(req).contains("hunter2") && !std.text.show(ClientMessage.BrowserControlRequest(req)).contains("hunter2")
+        assert !order.token().contains("hunter2")
+    }
+    assert !std.text.show(bcw_request(.Key { key: "KeyQ", shift: false, control: false, alt: false })).contains("KeyQ")
+}
+
+test "browser control: a status is bounded, has one row per input and holds no address" {
+    let server = ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }
+    let row = BrowserPageRow { input: WireInputId { value: 3 }, generation: 1, page: 2, state: .Live, load_failed: false, interactive: true, audio: true,
+        muted: false, zoom: 100, width: 640, height: 360, back: false, forward: false, away: false }
+    let entry = BrowserLogEntry { at_ms: 1, principal: 2, input: row.input, action: "text", outcome: "accepted" }
+    let good = BrowserPagesMessage { request_id: "q", server, revision: 4, run: 9, pages: [row], recent: [entry.clone()] }
+    let line = encode_server_line(.BrowserPages(good.clone()))?
+    assert decode_server_line(line)? == .BrowserPages(good.clone())
+    let twice = good.clone()
+    twice.pages.push(row)
+    let unlaunched = good.clone()
+    unlaunched.run = 0
+    let long = good.clone()
+    for _ in 0..MAX_BROWSER_LOG { long.recent.push(entry.clone()) }
+    for bad in [twice, unlaunched, long] { assert (try bad.validate()).is_err() }
+    for fault in [BrowserFault.Invalid, .NotGranted, .Stale, .NotInteractive, .OutsidePage, .NotRunning, .Busy, .Address, .NoHistory, .NoSound] {
+        assert !fault.message().is_empty() && fault.retryable() == (fault is .Busy | .NotRunning)
+    }
+}

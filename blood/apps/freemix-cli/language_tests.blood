@@ -1,0 +1,95 @@
+namespace freemix_cli_main
+
+priv const LOCALE_HEAD: str = "msgid \"\"\nmsgstr \"\"\n\"Language: de\\n\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n\n"
+
+priv fn cli_run_in(tag: str, args: [str]) -> CliOutcome needs { std.sys.Fs, freemix.catalog.Catalogs } { cli_localized(args, run_cli(args.to_vec()), tag) }
+
+test "catalogs: every sentence of the CLI help is in Spanish" {
+    provide { freemix.catalog.Catalogs.BuiltIn, std.sys.MemFs } {
+        let english = run_cli(["help"].to_vec())
+        assert cli_run_in("en", ["help"]) == english
+        let spanish = cli_run_in("es", ["help"]).stdout
+        assert spanish.starts_with("Línea de órdenes de FreeMix (Blood puro)\n\nUso:\n  freemix-cli new <show.freemix> [--name <name>]\n")
+        assert spanish.contains("  cut      Corta de Previo a Programa.\n")
+        let before = english.stdout.split("\n")
+        let after = spanish.split("\n")
+        assert before.len() == after.len()
+        // A line that stayed the same has only commands and options.
+        let missing = ""
+        for i in 0..before.len() {
+            if before[i] != after[i] { continue }
+            for word in [" the ", " needs ", " and ", " is ", " only ", " a ", " when "] {
+                if before[i].contains(word) {
+                    missing.push("${before[i]}\n")
+                    break
+                }
+            }
+        }
+        assert missing == ""
+    }
+}
+
+test "catalogs: both lists have the same values in both languages" {
+    let seen: Vec<str> = []
+    for list in [cli_error_phrases(), cli_help_phrases()] {
+        for row in list {
+            if !freemix.catalog.catalog_same_slots(row.0, row.1) || row.1.is_empty() { assert row.0 == "" }
+            if seen.contains(row.0) { assert row.0 == "twice" }
+            seen.push(row.0.clone())
+        }
+    }
+    assert seen.len() > 400
+}
+
+test "catalogs: errors in Spanish keep the words of the operator" {
+    provide { freemix.catalog.Catalogs.BuiltIn, std.sys.MemFs } {
+        let wrong = cli_run_in("es", ["stop"])
+        assert wrong.exit_code == 2 && wrong.stderr == "error: orden desconocida `stop`\nejecuta `freemix-cli help` para ver el uso"
+        assert cli_run_in("en", ["stop"]).stderr == "error: unknown command `stop`\nrun `freemix-cli help` for usage"
+        assert cli_translate("error: the show has no input 4; nothing was changed", "es") == "error: el proyecto no tiene la entrada 4; no se cambió nada"
+        assert cli_translate("error: read the script first; nothing was changed", "es") == "error: lee antes el guion; no se cambió nada"
+        for name in ["كاميرا", "מצלמה 2"] {
+            assert cli_translate("error: unknown input `${name}`", "es") == "error: entrada desconocida `\u{2068}${name}\u{2069}`"
+            assert cli_translate("error: unknown input `${name}`", "en") == "error: unknown input `${name}`"
+        }
+        // A sentence that nobody translated is shown, not hidden.
+        assert cli_translate("error: something new", "es") == "error: something new"
+    }
+}
+
+test "catalogs: a language file reaches the CLI" {
+    let id = freemix.catalog.catalog_id("cli", "unknown command `{a}`")
+    let (loaded, bad) = freemix.catalog.catalog_from_po("de.po", "de", "${LOCALE_HEAD}msgctxt \"${id}\"\nmsgid \"unknown command `{a}`\"\nmsgstr \"unbekannter Befehl `{a}`\"\n")
+    assert bad.is_empty()
+    let .Some(file) = loaded else { assert false; return }
+    provide { freemix.catalog.Catalogs.Loaded([move file].to_vec()), std.sys.MemFs } {
+        assert cli_run_in("de-CH", ["stop"]).stderr == "error: unbekannter Befehl `stop`\nrun `freemix-cli help` for usage"
+        assert language_tag(.None, ["", "de_CH.UTF-8", "es"])? == "de-CH"
+    }
+}
+
+test "catalogs: the CLI language comes from the option, then the environment" {
+    provide { freemix.catalog.Catalogs.BuiltIn } {
+        let o = language_options(["--lang", "es", "--locale-dir", "/l", "status", "--lang"])?
+        assert o.wanted == .Some("es") && o.dir == .Some("/l") && o.rest == ["status", "--lang"]
+        assert language_tag(.Some("es_MX"), ["en"])? == "es-MX"
+        assert language_tag(.None, ["", "es_ES.UTF-8", "en"])? == "es-ES"
+        assert language_tag(.None, ["C", "es"])? == "en" && language_tag(.None, ["fr", ""])? == "en" && language_tag(.None, [])? == "en"
+        let .Err(unknown) = (try language_tag(.Some("fr"), [])) else { assert false; return }
+        assert unknown.message == "unknown language `fr`"
+        assert (try language_options(["--lang"])).is_err() && (try language_options(["--lang", "en", "--lang", "es"])).is_err()
+    }
+}
+
+test "catalogs: JSON is the same bytes in every language" {
+    provide { freemix.catalog.Catalogs.BuiltIn, std.sys.MemFs } {
+        assert run_cli(["new", "/s.freemix"].to_vec()).exit_code == 0
+        for args in [["status", "/s.freemix", "--json"], ["status", "/none.freemix", "--json"], ["logical-output-list", "/s.freemix", "--json"]] {
+            let plain = run_cli(args.to_vec())
+            for tag in ["en", "es", "es-MX", freemix.catalog.PSEUDO_TAG] { assert cli_run_in(tag, args) == plain }
+        }
+        // The lines with fields are for scripts too.
+        let status = run_cli(["status", "/s.freemix"].to_vec())
+        assert cli_run_in("es", ["status", "/s.freemix"]) == status
+    }
+}

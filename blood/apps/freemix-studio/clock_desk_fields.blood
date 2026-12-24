@@ -5,7 +5,9 @@ namespace freemix_studio_main
 // makes a definition of it, and says what is wrong in both languages.
 
 @derive(Copy, Eq, Show)
-priv enum ClockFormKind { Up, Down, Day, Media }
+priv enum ClockFormKind { Up, Down, Day, Zone, Until, Since, Media, Replay, Record }
+
+priv const CLOCK_FORM_KINDS: [ClockFormKind; 9] = [.Down, .Up, .Day, .Zone, .Until, .Since, .Media, .Replay, .Record]
 
 @derive(Eq)
 priv struct ClockForm {
@@ -19,6 +21,12 @@ priv struct ClockForm {
     offset: str = "+00:00"
     // The media input, or 0 to follow Program.
     input: u64 = 0
+    zone: str = "UTC"
+    // A time of every day, or with a date.
+    target: str = "20:00"
+    // Replay: 0 for the deck that plays, 1 for A, 2 for B, and 10 more for the
+    // time left. Recording: 1 and 2 for the recorders, 0 for the ISO files.
+    source: u64 = 0
 }
 
 priv fn clock_digits(text: str, most: u64) -> Option<i64> {
@@ -115,7 +123,7 @@ priv fn clock_form_timer(kind: ClockFormKind) -> bool { kind == .Up || kind == .
 
 /// The formats a kind can have, in menu order.
 priv fn clock_form_formats(kind: ClockFormKind) -> Vec<freemix.protocol.ClockDeskFormat> {
-    if kind == .Day { return [freemix.protocol.ClockDeskFormat.HoursMinutesSeconds, .HoursMinutes, .TwelveHour].to_vec() }
+    if kind == .Day || kind == .Zone { return [freemix.protocol.ClockDeskFormat.HoursMinutesSeconds, .HoursMinutes, .TwelveHour].to_vec() }
     [freemix.protocol.ClockDeskFormat.HoursMinutesSeconds, .HoursMinutesSecondsTenths, .MinutesSeconds].to_vec()
 }
 
@@ -123,6 +131,10 @@ priv fn clock_form_formats(kind: ClockFormKind) -> Vec<freemix.protocol.ClockDes
 priv fn clock_form_turned(form: ClockForm, kind: ClockFormKind) -> ClockForm {
     let next = form.clone()
     next.kind = kind
+    // The first choice of the new kind.
+    if kind != form.kind { next.source = if kind == .Record { 1 } else { 0 } }
+    // Going on past a wall time needs a date, so it is chosen anew there.
+    if !clock_form_timer(kind) && kind != form.kind { next.overrun = false }
     if !clock_form_formats(kind).contains(form.format) { next.format = .HoursMinutesSeconds }
     next
 }
@@ -145,6 +157,25 @@ priv fn clock_form_of(d: freemix.protocol.ClockDeskDefinition) -> ClockForm {
             form.kind = .Day
             form.offset = clock_offset_text(utc_offset_minutes)
         }
+        .ZoneTime { zone } => {
+            form.kind = .Zone
+            form.zone = zone.clone()
+        }
+        .ZoneTarget { zone, at, up, overrun } => {
+            form.kind = if up { .Since } else { .Until }
+            form.zone = zone.clone()
+            form.target = at.text().replace("T", " ")
+            form.overrun = overrun
+        }
+        .ReplayDeck { deck, remaining } => {
+            form.kind = .Replay
+            form.source = (deck ?? 0u8).to_u64() + (if remaining { 10u64 } else { 0u64 })
+        }
+        .Recorder { slot } => {
+            form.kind = .Record
+            form.source = slot.to_u64()
+        }
+        .IsoTake => form.kind = .Record,
         .MediaRemaining { input } => {
             form.kind = .Media
             if input is .Some(id) { form.input = id.value }
@@ -182,6 +213,21 @@ priv fn clock_form_read(form: ClockForm, id: u64) -> Result<freemix.protocol.Clo
             }
             .TimeOfDay { utc_offset_minutes }
         }
+        .Zone => .ZoneTime { zone: clock_zone_read(form.zone)? },
+        .Until | .Since => {
+            let zone = clock_zone_read(form.zone)?
+            let .Some(at) = freemix.protocol.ClockDeskWall.from_text(form.target) else {
+                return .Err(freemix.ui.guide_text("Enter a time such as 20:00, or a date and time such as 2027-03-28 20:00.", "Escribe una hora como 20:00, o fecha y hora como 2027-03-28 20:00."))
+            }
+            if form.overrun && at.date.is_none() { return .Err(freemix.ui.guide_text("Counting past the end needs a date.", "Para seguir tras el final hace falta una fecha.")) }
+            .ZoneTarget { zone, at, up: form.kind == .Since, overrun: form.overrun }
+        }
+        .Replay => {
+            let number = form.source % 10
+            let deck: Option<u8> = if number == 0 { .None } else { .Some(number.to_u8()) }
+            .ReplayDeck { deck, remaining: form.source >= 10 }
+        }
+        .Record => if form.source == 0 { .IsoTake } else { .Recorder { slot: form.source.to_u8() } },
         .Media => {
             let input: Option<freemix.protocol.WireInputId> = .None
             if form.input != 0 { input = .Some(input_wire(form.input)) }
@@ -191,6 +237,30 @@ priv fn clock_form_read(form: ClockForm, id: u64) -> Result<freemix.protocol.Clo
     let definition = freemix.protocol.ClockDeskDefinition { clock: id, name, kind, format: form.format }
     if (try definition.validate()).is_err() { return .Err(freemix.ui.guide_text("The server does not take these settings.", "El servidor no admite estos ajustes.")) }
     .Ok(definition)
+}
+
+priv fn clock_zone_read(text: str) -> Result<str, freemix.ui.GuideText> {
+    let zone = text.trim().replace(" ", "_")
+    if !freemix.protocol.clock_zone_fits(zone) {
+        return .Err(freemix.ui.guide_text("Enter a time zone such as Europe/Madrid, UTC or UTC+05:30.", "Escribe una zona horaria como Europe/Madrid, UTC o UTC+05:30."))
+    }
+    .Ok(zone)
+}
+
+/// The decks or recordings to choose from.
+priv fn clock_form_sources(kind: ClockFormKind, lang: freemix.ui.GuideLanguage) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    if kind == .Record {
+        out.push((1, freemix.ui.guide_text("Recorder 1", "Grabador 1").pick(lang)))
+        out.push((2, freemix.ui.guide_text("Recorder 2", "Grabador 2").pick(lang)))
+        out.push((0, freemix.ui.guide_text("ISO recording", "Grabación ISO").pick(lang)))
+        return out
+    }
+    for (id, name) in [(0u64, freemix.ui.guide_text("Playing deck", "Canal en marcha")), (1, freemix.ui.guide_text("Deck A", "Canal A")), (2, freemix.ui.guide_text("Deck B", "Canal B"))] {
+        out.push((id, "${name.pick(lang)}: ${freemix.ui.guide_text("position", "posición").pick(lang)}"))
+        out.push((id + 10, "${name.pick(lang)}: ${freemix.ui.guide_text("time left", "tiempo restante").pick(lang)}"))
+    }
+    out
 }
 
 priv fn clock_time_need() -> freemix.ui.GuideText {

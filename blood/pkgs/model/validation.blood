@@ -602,6 +602,10 @@ priv fn validate_lifecycle_report(project: Project, mut errors: Vec<ValidationEr
     }
     try { validate_production_clock_setups(project.production_clocks, project.production_clock_setups, project.input_ids())? }
     catch { e => errors.push(map_model_error(Option.None, e, "production_clocks")) }
+    try { validate_production_clock_zones(project.production_clocks, project.production_clock_zones)? }
+    catch { e => errors.push(map_model_error(Option.None, e, "production_clock_zones")) }
+    try { validate_production_clock_runs(project.production_clocks, project.production_clock_runs)? }
+    catch { e => errors.push(map_model_error(Option.None, e, "production_clock_runs")) }
 }
 
 priv fn validate_content_report(project: Project, mut errors: Vec<ValidationError>) {
@@ -630,6 +634,7 @@ priv fn validate_content_report(project: Project, mut errors: Vec<ValidationErro
     try { validate_shortcuts(project.shortcuts.clone())? } catch { e => errors.push(map_model_error(Option.None, e, "shortcuts")) }
     try { validate_saved_input_triggers(project.input_triggers, project.input_ids(), project.shortcuts.map { row => row.id })? }
     catch { e => errors.push(map_model_error(Option.None, e, "input_triggers")) }
+    try { validate_draw_boards(project.draw_boards, project.input_ids())? } catch { e => errors.push(map_model_error(Option.None, e, "draw_boards")) }
     if project.media_lists.len() > MAX_MEDIA_LISTS {
         errors.push(ValidationError { entity: Option.None, field: "media_lists", kind: ValidationErrorKind.OutOfRange })
     }

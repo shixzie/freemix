@@ -1,0 +1,154 @@
+namespace freemix.guest_media
+
+// The real lobby and links. The browser is scripted up to its connectivity checks; what follows a
+// finished handshake is shown by `tools/e2e/rtc_chromium.sh` with a real one.
+
+priv const GD_OFFER: str = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:gues\r\na=ice-pwd:abcdefghijklmnopqrstuvwx\r\na=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\na=setup:actpass\r\na=mid:0\r\na=sendrecv\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:gues\r\na=ice-pwd:abcdefghijklmnopqrstuvwx\r\na=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\na=setup:actpass\r\na=mid:1\r\na=sendrecv\r\na=rtcp-mux\r\na=rtpmap:96 VP8/90000\r\n"
+
+priv bundle DeskRig = { std.os.Libc, std.sys.ProcSys, std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemEnv }
+
+priv fn gd_wait(ms: u64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.millis(ms.to_i64())) }
+
+/// An admitted guest who shares both, and the key of their media.
+priv fn gd_join(lobby: u64, name: str) -> (freemix.guest.GuestId, str)
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks } fails { freemix.guest.LobbyRefusal } {
+    let invite = freemix.guest.GuestLobby.invite(freemix.guest.lobby_admin_grants(), lobby, "Link", .None, 60_000, false)?
+    let seat = freemix.guest.GuestLobby.claim(invite.code, .None, name, "abcdefghijklmnopqrstuvwxyz012345")?
+    let link = freemix.guest.GuestLobby.connect(seat.token)?
+    freemix.guest.GuestLobby.report(link, freemix.guest.LobbyReport {
+        preflight: freemix.guest.LobbyPreflight { camera: .Ready, microphone: .Ready, speaker: .Ready,
+            signal: freemix.guest.LatencyEchoHealth { round_trip_ms: .Some(40), echo_return_loss_db: .None } },
+        audio_on: true, video_on: true,
+    })?
+    freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby,
+        .Admit { guest: seat.guest, allows: freemix.guest.LobbyAllows { audio: true, video: true } })?
+    let ticket = freemix.guest.GuestLobby.ticket(link)?
+    (seat.guest, freemix.guest.MediaLinks.open(seat.token, ticket.token)?.token)
+}
+
+priv fn gd_line(answer: str, name: str) -> str {
+    for line in answer.split("\r\n") { if line.starts_with(name) { return line[name.len()..].clone() } }
+    ""
+}
+
+/// A browser's check for the call that `answer` describes.
+priv fn gd_check(ufrag: str, pwd: str, n: u8) -> Vec<u8> fails { freemix.network.StunError } {
+    let id: [u8; 12] = [n; 12]
+    let b = freemix.network.StunBuilder.new(.Request, freemix.network.STUN_METHOD_BINDING, id)
+    b.attribute(freemix.network.STUN_ATTR_USERNAME, std.bytes.of_str("${ufrag}:gues"))?
+    b.attribute(freemix.network.STUN_ATTR_PRIORITY, [0x6e, 0, 0, 0xff])?
+    b.attribute(freemix.network.STUN_ATTR_ICE_CONTROLLING, [1, 2, 3, 4, 5, 6, 7, 8])?
+    b.attribute(freemix.network.STUN_ATTR_USE_CANDIDATE, [])?
+    b.integrity(std.bytes.of_str(pwd))?
+    b.fingerprint()?
+    b.finish()
+}
+
+priv fn gd_refusal(key: str, offer: str) -> Option<freemix.guest.LobbyRefusal> needs { GuestRtc } {
+    match (try GuestRtc.offer(key, offer)) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "guest rtc: only a redeemed ticket gets an answer, and only the configured address is offered" {
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestRtc.Live } {
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (_, key) = gd_join(lobby, "Ana")?
+        // No socket yet.
+        assert gd_refusal(key, GD_OFFER) == .Some(.Unavailable)
+        GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
+        assert gd_refusal("fmm1_0000", GD_OFFER) == .Some(.StaleMedia)
+        assert gd_refusal(key, "v=0\r\n") == .Some(.Malformed)
+        assert GuestRtc.view(key, false, false)?.ended && gd_refusal(key, GD_OFFER) == .Some(.RateLimited)
+        gd_wait(1000)
+        let answer = GuestRtc.offer(key, GD_OFFER)?
+        assert answer.split("a=candidate:").len() == 2 && answer.contains(" 192.0.2.7 5004 typ host")
+        assert !answer.contains("srflx") && !answer.contains("relay")
+        // Each offer costs a key pair and children, so they are spaced.
+        assert gd_refusal(key, GD_OFFER) == .Some(.RateLimited)
+        gd_wait(1000)
+        assert GuestRtc.offer(key, GD_OFFER)? != answer
+        assert GuestRtc.arrivals().len() == 2 && GuestRtc.arrivals().is_empty()
+        GuestRtc.listening(.None)
+        gd_wait(1000)
+        assert gd_refusal(key, GD_OFFER) == .Some(.Unavailable)
+    } } } }
+}
+
+test "guest rtc: checks reach their own call, and strangers get no answer" {
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestRtc.Live } {
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
+        let room = RtcRoom.new()
+        let answers: Vec<str> = []
+        for name in ["Ana", "Bo"] {
+            let (_, key) = gd_join(lobby, name)?
+            answers.push(GuestRtc.offer(key, GD_OFFER)?)
+        }
+        let now = rtc_now()
+        assert room.step(now).is_empty() && room.len() == 2
+        let ana = freemix.network.RtcAddress.v4(198, 51, 100, 1, 4000)
+        let names = answers.map { a => (gd_line(a, "a=ice-ufrag:"), gd_line(a, "a=ice-pwd:")) }
+        // DTLS, RTP and noise from an address that passed no check.
+        for bytes in [[22u8; 100], [128u8; 100], [255u8; 100], [0u8; 100]] { assert room.receive(now, ana, bytes[0..100]).is_empty() }
+        assert room.receive(now, ana, gd_check("nobody12", names[0].1, 1)?.view_of()).is_empty()
+        let good = room.receive(now, ana, gd_check(names[0].0, names[0].1, 2)?.view_of())
+        assert good.len() == 1 && good[0].to == ana && good[0].bytes[0] == 1 && good[0].bytes[1] == 1
+        // One guest's name with another's password is refused, not answered as either.
+        let wrong = room.receive(now, freemix.network.RtcAddress.v4(198, 51, 100, 2, 4000), gd_check(names[1].0, names[0].1, 3)?.view_of())
+        assert wrong.len() == 1 && wrong[0].bytes[0] == 1 && wrong[0].bytes[1] == 0x11
+        // Even one who knows a name is soon not answered any more.
+        let answered: u64 = 0
+        for i in 0..200 {
+            let from = freemix.network.RtcAddress.v4(203, 0, 113, 5, 1000 + i.to_u16())
+            answered += room.receive(now, from, gd_check(names[1].0, "wrongwrongwrongwrongwrong", i.to_u8())?.view_of()).len()
+        }
+        assert answered < STRANGERS_PER_S
+        // The known address is not held up by them.
+        assert room.receive(now, ana, gd_check(names[0].0, names[0].1, 9)?.view_of()).len() == 1
+    } } } }
+}
+
+test "guest rtc: a removed guest's call ends at once, and a new offer replaces the old call" {
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestRtc.Live } {
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
+        let room = RtcRoom.new()
+        let (ana, key) = gd_join(lobby, "Ana")?
+        let (_, other) = gd_join(lobby, "Bo")?
+        let first = GuestRtc.offer(key, GD_OFFER)?
+        let _ = GuestRtc.offer(other, GD_OFFER)?
+        let _ = room.step(rtc_now())
+        gd_wait(1000)
+        let second = GuestRtc.offer(key, GD_OFFER)?
+        let _ = room.step(rtc_now())
+        assert room.len() == 2
+        let from = freemix.network.RtcAddress.v4(198, 51, 100, 1, 4000)
+        assert room.receive(rtc_now(), from, gd_check(gd_line(first, "a=ice-ufrag:"), gd_line(first, "a=ice-pwd:"), 1)?.view_of()).is_empty()
+        assert room.receive(rtc_now(), from, gd_check(gd_line(second, "a=ice-ufrag:"), gd_line(second, "a=ice-pwd:"), 2)?.view_of()).len() == 1
+        // Muted by the producer, then allowed again: another term, and the call stays.
+        let seen = GuestRtc.view(key, false, false)?
+        assert seen.media.audio_in && !seen.connected && !seen.ended
+        // The guest's own switch makes a new term too.
+        let after = GuestRtc.view(key, true, false)?
+        assert after.media.audio_term == seen.media.audio_term + 1 && after.media.video_term == seen.media.video_term
+        gd_wait(40)
+        let _ = room.step(rtc_now())
+        assert room.len() == 2 && room.seats[1].media.audio_term == after.media.audio_term && !room.seats[1].call.hears
+        gd_wait(300)
+        let _ = room.step(rtc_now())
+        assert room.seats[1].call.hears
+        freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby, .Remove { guest: ana })?
+        gd_wait(40)
+        let _ = room.step(rtc_now())
+        assert room.len() == 1 && (try GuestRtc.view(key, false, false)).is_err()
+        assert room.receive(rtc_now(), from, gd_check(gd_line(second, "a=ice-ufrag:"), gd_line(second, "a=ice-pwd:"), 3)?.view_of()).is_empty()
+        let _ = room.close(rtc_now())
+        assert room.len() == 0 && GuestRtc.view(other, false, false)?.ended
+    } } } }
+}
+
+test "guest rtc: only one plain address and port can be listened on" {
+    for good in ["127.0.0.1:5004", "192.168.1.20:40000", "[2001:db8::5]:5004", "[::1]:5004"] { assert rtc_listen_address(good) is .Some(_) }
+    for bad in ["0.0.0.0:5004", "[::]:5004", "192.168.1.20:0", "192.168.1.20", "studio.local:5004", "224.0.0.1:5004", "255.255.255.255:5004", "[ff02::1]:5004", "[fe80::1]:5004", ""] {
+        assert rtc_listen_address(bad) is .None
+    }
+}

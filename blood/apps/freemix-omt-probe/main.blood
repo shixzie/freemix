@@ -1,0 +1,29 @@
+namespace freemix_omt_probe
+
+// Evidence, not product. `bench` times the VMX codec, `streams` prints what it
+// makes for libvmx to read. `send` and `receive` use
+// the hub the daemon uses, on 127.0.0.1 only, against whatever is there.
+
+priv const USAGE: str = "usage: freemix-omt-probe bench | streams | send --port N [--mode vmx|vmx-alpha|vmx10|vmx10-alpha|opaque|alpha|p216|pa16] [--width N --height N] [--name TEXT] [--announce] [--directory PORT] [--seconds N] | receive --port N [--mode alpha] [--quality low|medium|high] [--preview] [--seconds N]"
+
+priv fn print_line(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${text}\n"))
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let args = std.os.args()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        if args.len() == 1 && args[0] == "bench" { return bench() }
+        if args.len() == 1 && args[0] == "streams" { return streams() }
+        if !args.is_empty() && (args[0] == "send" || args[0] == "receive") && read_peer(args) is .Some(options) {
+            provide { freemix.network.OmtPeerName.Unknown, std.os.Libc, std.sys.ProcSys } {
+                provide { freemix.network.OmtLink.Tcp, freemix.process.Processes.Posix } {
+                    if args[0] == "receive" { return receive(options) }
+                    provide { freemix.discovery.Responder.Avahi("avahi-publish-service") } { return send(options) }
+                }
+            }
+        }
+    }
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}

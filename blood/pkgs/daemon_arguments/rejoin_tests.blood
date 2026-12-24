@@ -1,0 +1,40 @@
+namespace freemix.daemon_arguments
+
+priv fn rejoin_refusal(args: [str]) -> str {
+    match (try take_rejoin_options(args.to_vec())) { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+test "studio rejoin: options are taken once, bounded and off by default" {
+    let (same, off) = take_rejoin_options(["serve", "a.freemix"].to_vec())?
+    assert same.len() == 2 && off == RejoinSettings {}
+    let (rest, on) = take_rejoin_options(["serve", "--rejoin", "a.freemix", "--orphan-stop-after", "90"].to_vec())?
+    assert rest == ["serve", "a.freemix"].to_vec() && on == RejoinSettings { enabled: true, stop_after_seconds: 90 }
+    let (_, joined) = take_rejoin_options(["--orphan-stop-after=604800", "--rejoin"].to_vec())?
+    assert joined.stop_after_seconds == 604_800
+    assert rejoin_refusal(["--rejoin", "--rejoin"]).contains("duplicate")
+    assert rejoin_refusal(["--orphan-stop-after", "5"]).contains("requires --rejoin")
+    for bad in ["0", "604801", "x", "-1", ""] { assert rejoin_refusal(["--rejoin", "--orphan-stop-after", bad.clone()]).contains("requires 1 to") }
+    assert rejoin_refusal(["--rejoin", "--orphan-stop-after"]).contains("requires 1 to")
+}
+
+test "studio rejoin: lines round trip and foreign ones are refused" {
+    let ask = RejoinRequest { version: REJOIN_VERSION, ask: "hold", proof: "k" }
+    let line = rejoin_request_line(ask)
+    assert line.ends_with("\n") && (rejoin_request(line.trim()) == .Some(ask))
+    let reply = RejoinReply { ok: true, instance: "i", revision: 7, control_port: 9, admin: "a" }
+    assert (rejoin_reply(rejoin_reply_line(reply).trim()) == .Some(reply))
+    // Another version is read, so that it can be told apart and stopped.
+    assert (rejoin_request("{\"version\":2,\"ask\":\"stop\",\"new\":1}") == .Some(RejoinRequest { version: 2, ask: "stop" }))
+    assert rejoin_request("GET / HTTP/1.1") is .None && rejoin_reply("") is .None
+    let long = "{\"version\":1,\"ask\":\""
+    for _ in 0..REJOIN_LINE_MAX { long.push("a") }
+    long.push("\"}")
+    assert rejoin_request(long) is .None
+}
+
+test "studio rejoin: the socket name follows the lock file and needs a real home" {
+    let a = rejoin_name(std.sys.FileId { dev: 16_777_234, low: 255 })
+    assert a == "1000012-0-ff" && a != rejoin_name(std.sys.FileId { dev: 16_777_234, low: 256 })
+    assert rejoin_dir("/Users/ana") == .Some("/Users/ana/.freemix-run") && rejoin_dir("/home/b/") == .Some("/home/b/.freemix-run")
+    assert rejoin_dir("") is .None && rejoin_dir("home") is .None && rejoin_dir("/") is .None
+}

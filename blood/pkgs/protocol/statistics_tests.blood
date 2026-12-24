@@ -1,0 +1,36 @@
+namespace freemix.protocol
+
+test "alerts: every default rule is valid, has its own token and cannot be turned around" {
+    let seen: Vec<str> = []
+    for rule in HealthAlertRule.all() {
+        let c = default_alert_rule(rule)
+        assert c.rule == rule && c.is_valid() && !seen.contains(rule.token()) && HealthAlertRule.from_token(rule.token()) == .Some(rule)
+        seen.push(rule.token())
+        let turned = AlertRuleConfig { trigger_milli: c.clear_milli, clear_milli: c.trigger_milli, ..c }
+        assert turned == c || !turned.is_valid()
+        assert !AlertRuleConfig { trigger_milli: -1, ..c }.is_valid() && !AlertRuleConfig { hold_ms: MAX_ALERT_HOLD_MS + 1, ..c }.is_valid()
+    }
+    assert seen.len() == HEALTH_ALERT_RULE_COUNT
+}
+
+test "alerts: statistics cross the wire whole and a value never hides a missing counter" {
+    let row = StatisticsRow { metric: "memory.container_used", unit: "bytes", value: .Some(5) }
+    let page = StatisticsPage { at_ms: 1, cost_us: 2, rows: [row.clone(), StatisticsRow { metric: "gpu.busy", unit: "permille", missing: .Some("no_reader") }].to_vec(),
+        extra: ExtraEncodeRow { answer: "unknown", reason: "no_encoder" } }
+    let server = ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }
+    let message = StatisticsMessage { server, request_id: "a", body: .Page(page.clone()) }
+    let line = encode_server_line(.Statistics(message.clone()))?
+    assert decode_server_line(line)? == .Statistics(message.clone())
+    for wrong in [StatisticsRow { missing: .Some("garbled"), ..row.clone() }, StatisticsRow { value: .None, ..row.clone() }, StatisticsRow { metric: "A b", ..row.clone() }] {
+        let bad = StatisticsMessage { body: .Page(StatisticsPage { rows: [wrong.clone()].to_vec(), ..page.clone() }), ..message.clone() }
+        assert (try bad.validate()).is_err()
+    }
+    for action in [StatisticsAction.Read, .Alerts, .SetRule { config: default_alert_rule(.DiskLow) }, .ResetRule { rule: .InputLost }, .TestWebhook,
+        .SupportStart { keep_addresses: true }, .SupportRead { bundle: 1, offset: 9 }] {
+        let request = StatisticsRequest { request_id: "r", action }
+        assert decode_client_line(encode_client_line(.StatisticsRequest(request.clone()))?)? == .StatisticsRequest(request)
+    }
+    assert (try StatisticsRequest { request_id: "r", action: .SupportRead { bundle: 0, offset: 0 } }.validate()).is_err()
+    let part = SupportPart { bundle: 1, state: .Refused { message: "no" }, data: "QQ" }
+    assert (try StatisticsMessage { body: .Support(part), ..message }.validate()).is_err()
+}

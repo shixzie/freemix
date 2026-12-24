@@ -1,0 +1,268 @@
+namespace freemix.daemon_statistics
+
+// How much each encoder has left, from counters it really reports. An encoder
+// that keeps up shows only that: how fast it could go is not visible from
+// outside. So headroom is a number only where something measured supports it.
+
+pub const MAX_ENCODERS: u64 = 64
+
+/// Counters of one running encoder, as its owner reports them.
+@derive(Copy, Eq, Show, std.Json)
+pub struct EncoderCounters {
+    pub id: u64
+    pub recorder: bool
+    /// A new process starts its counters over.
+    pub generation: u64
+    pub accepted: u64
+    pub encoded: u64
+    pub dropped: u64
+    pub queued: u64
+    /// Pixels of one encoded frame, or zero where the format is not known.
+    pub pixels: u64
+    /// Encoded by a chip, which costs almost no processor time.
+    pub hardware: bool
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum EncoderPace {
+    /// Not two samples of the same process yet.
+    Measuring
+    /// As fast as the show, with a steady queue.
+    Keeping
+    /// The queue has grown since the last sample.
+    Slipping
+    /// Slower than the show or losing frames.
+    Behind
+    /// Nothing was offered to it.
+    Idle
+}
+
+pub fn EncoderPace.token(p: EncoderPace) -> str {
+    match p { .Measuring => "measuring", .Keeping => "keeping", .Slipping => "slipping", .Behind => "behind", .Idle => "idle" }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct EncoderCapacity {
+    pub id: u64
+    pub recorder: bool
+    pub hardware: bool
+    pub pace: EncoderPace
+    /// Encoded against offered frames since the last sample, in permille.
+    pub speed_permille: Gauge
+    pub encoded_centi_fps: Gauge
+    pub queued: u64
+    pub queue_growth: i64
+    pub dropped: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CapacityAnswer { Yes, No, Unknown }
+
+pub fn CapacityAnswer.token(a: CapacityAnswer) -> str {
+    match a { .Yes => "yes", .No => "no", .Unknown => "unknown" }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CapacityReason {
+    /// The estimate fits the idle processor time with a quarter to spare.
+    Fits
+    /// An encoder is behind already.
+    EncoderBehind
+    NoEncoder
+    /// A chip's free sessions cannot be read.
+    HardwareEncoder
+    /// The processor time of the encoders, or the idle time, is not known.
+    NotMeasured
+    /// It does not fit. Decoders are in the estimate, so this is no proof.
+    Uncertain
+}
+
+pub fn CapacityReason.token(r: CapacityReason) -> str {
+    match r {
+        .Fits => "fits", .EncoderBehind => "encoder_behind", .NoEncoder => "no_encoder", .HardwareEncoder => "hardware_encoder",
+        .NotMeasured => "not_measured", .Uncertain => "uncertain",
+    }
+}
+
+/// "One more 1080p60 encode?", with the measurements behind the answer.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ExtraEncode {
+    pub answer: CapacityAnswer
+    pub reason: CapacityReason
+    /// Thousandths of one core that it would need, at most.
+    pub cost_permille: Gauge
+    pub idle_permille: Gauge
+    pub encoded_pixels_per_second: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CapacityReport {
+    pub encoders: Vec<EncoderCapacity>
+    pub extra: ExtraEncode
+}
+
+pub struct CapacityMeter {
+    priv last: Vec<EncoderCounters> = []
+    priv at_ns: Option<u64> = .None
+}
+
+pub fn CapacityMeter.new() -> CapacityMeter { CapacityMeter {} }
+
+priv const HD60_PIXELS: u64 = 1_920 * 1_080 * 60
+
+priv fn encoder_capacity(before: Option<EncoderCounters>, now: EncoderCounters, elapsed_ns: u64) -> EncoderCapacity {
+    let out = EncoderCapacity { id: now.id, recorder: now.recorder, hardware: now.hardware, pace: .Measuring,
+        speed_permille: .Unavailable(.FirstSample), encoded_centi_fps: .Unavailable(.FirstSample), queued: now.queued, queue_growth: 0, dropped: 0 }
+    let .Some(old) = before else { return out }
+    if elapsed_ns == 0 || old.generation != now.generation || now.accepted < old.accepted || now.encoded < old.encoded || now.dropped < old.dropped { return out }
+    let offered = now.accepted - old.accepted
+    let encoded = now.encoded - old.encoded
+    out.dropped = now.dropped - old.dropped
+    out.queue_growth = if now.queued >= old.queued { std.num.min<u64>(now.queued - old.queued, 1_000_000).to_i64() }
+        else { -std.num.min<u64>(old.queued - now.queued, 1_000_000).to_i64() }
+    out.encoded_centi_fps = match gauge_rate(.Value(old.encoded.saturating_mul(100)), .Value(now.encoded.saturating_mul(100)), elapsed_ns) {
+        .Value(n) => .Value(n), other => other,
+    }
+    if offered + out.dropped == 0 {
+        out.pace = .Idle
+        return out
+    }
+    let speed = std.f64.round(encoded.to_f64() * 1_000.0 / (offered + out.dropped).to_f64()).to_u64()
+    out.speed_permille = .Value(speed)
+    // FFmpeg reports about twice a second, so a tenth is not yet a trend.
+    out.pace = if out.dropped > 0 || (speed < 900 && out.queue_growth > 0) { .Behind }
+        else if out.queue_growth > 0 && now.queued > 2 { .Slipping } else { .Keeping }
+    out
+}
+
+/// `children` is the processor time of all FFmpeg children and `idle` what the
+/// machine has left, both in thousandths of one core.
+pub fn CapacityMeter.measure(mut m: CapacityMeter, now_ns: u64, rows: [EncoderCounters], children: Gauge, idle: Gauge) -> CapacityReport {
+    let elapsed = if m.at_ns is .Some(at) { now_ns.saturating_sub(at) } else { 0 }
+    let out: Vec<EncoderCapacity> = []
+    let kept: Vec<EncoderCounters> = []
+    let pixels: u64 = 0
+    let behind = false
+    let hardware = false
+    let blind = false
+    for row in rows {
+        if out.len() >= MAX_ENCODERS { break }
+        let before: Option<EncoderCounters> = .None
+        for old in m.last { if old.id == row.id && old.recorder == row.recorder { before = .Some(old) } }
+        let c = encoder_capacity(before, row, elapsed)
+        if c.pace == .Behind { behind = true }
+        if row.hardware { hardware = true }
+        match c.encoded_centi_fps {
+            .Value(fps) => if row.pixels > 0 { pixels = pixels.saturating_add(fps.saturating_mul(row.pixels) / 100) } else { blind = true },
+            _ => blind = true,
+        }
+        out.push(c)
+        kept.push(row)
+    }
+    m.last = kept
+    m.at_ns = .Some(now_ns)
+    let extra = ExtraEncode { answer: .Unknown, reason: .NotMeasured, cost_permille: .Unavailable(.FirstSample), idle_permille: idle, encoded_pixels_per_second: pixels }
+    if out.is_empty() { extra.reason = .NoEncoder }
+    else if behind {
+        extra.answer = .No
+        extra.reason = .EncoderBehind
+    } else if hardware { extra.reason = .HardwareEncoder }
+    else if !blind && pixels > 0 && children is .Value(used) && used > 0 && idle is .Value(left) {
+        let cost = std.f64.ceil(used.to_f64() * HD60_PIXELS.to_f64() / pixels.to_f64())
+        if cost < 1_000_000_000.0 {
+            extra.cost_permille = .Value(cost.to_u64())
+            let fits = cost * 1.25 <= left.to_f64()
+            extra.answer = if fits { .Yes } else { .Unknown }
+            extra.reason = if fits { .Fits } else { .Uncertain }
+        }
+    }
+    CapacityReport { encoders: out, extra }
+}
+
+/// Idle time of the whole machine. Another process may take it at any moment.
+pub fn HostSample.idle_permille(s: HostSample) -> Gauge {
+    match s.system_permille { .Value(busy) => .Value((1_000 - std.num.min<u64>(busy, 1_000)) * s.cores), other => other }
+}
+
+/// The show's own use of its frame time over a sliding window.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ShowPace {
+    pub budget_us: u64
+    /// Time spent on one frame, all stages together.
+    pub work_p50_us: Gauge
+    pub work_p95_us: Gauge
+    pub work_p99_us: Gauge
+    /// The part before the frames: taking in decoded media and feeding encoders.
+    pub io_p99_us: Gauge
+    /// How far the wakes lie from an even beat.
+    pub jitter_p95_us: Gauge
+    pub jitter_p99_us: Gauge
+    pub used_permille: Gauge
+    pub late: u64
+    pub skipped: u64
+}
+
+/// Fixed rings, filled on the show thread and read elsewhere.
+pub struct ShowPacer {
+    priv budget_ns: u64
+    priv work: Vec<u64>
+    priv drift: Vec<u64>
+    priv work_at: u64 = 0
+    priv io: Vec<u64> = []
+    priv io_at: u64 = 0
+    priv drift_at: u64 = 0
+    priv last_ns: Option<u64> = .None
+    priv late: u64 = 0
+    priv skipped: u64 = 0
+}
+
+pub fn ShowPacer.new(budget_ns: u64) -> ShowPacer {
+    ShowPacer { budget_ns: std.num.max<u64>(budget_ns, 1), work: Vec.with_capacity(DEFAULT_FRAME_SAMPLES), drift: Vec.with_capacity(DEFAULT_FRAME_SAMPLES) }
+}
+
+priv fn ring_put(mut ring: Vec<u64>, mut at: u64, value: u64) {
+    if ring.len() < DEFAULT_FRAME_SAMPLES {
+        ring.push(value)
+        return
+    }
+    ring[at] = value
+    at = (at + 1) % DEFAULT_FRAME_SAMPLES
+}
+
+/// One wake that ran `frames` frames, from `began_ns` for `work_ns`.
+pub fn ShowPacer.note(mut p: ShowPacer, began_ns: u64, work_ns: u64, frames: u64, skipped: u64, io_ns: u64 = 0, budget_ns: u64 = 0) {
+    if frames == 0 { return }
+    if budget_ns > 0 { p.budget_ns = budget_ns }
+    ring_put(mut p.io, mut p.io_at, io_ns)
+    ring_put(mut p.work, mut p.work_at, work_ns / frames)
+    if p.last_ns is .Some(last) && began_ns >= last {
+        let even = p.budget_ns.saturating_mul(frames + skipped)
+        let gap = began_ns - last
+        ring_put(mut p.drift, mut p.drift_at, if gap > even { gap - even } else { even - gap })
+    }
+    p.last_ns = .Some(began_ns)
+    p.late = p.late.saturating_add(frames - 1)
+    p.skipped = p.skipped.saturating_add(skipped)
+}
+
+/// A copy to work on without holding up the show.
+pub fn ShowPacer.pace(p: ShowPacer) -> ShowPace {
+    let work = p.work.clone()
+    let drift = p.drift.clone()
+    let io = p.io.clone()
+    io.sort()
+    work.sort()
+    drift.sort()
+    let p99 = rank_us(work, 99)
+    ShowPace {
+        budget_us: p.budget_ns / 1_000, work_p50_us: rank_us(work, 50), work_p95_us: rank_us(work, 95), work_p99_us: p99, io_p99_us: rank_us(io, 99),
+        jitter_p95_us: rank_us(drift, 95), jitter_p99_us: rank_us(drift, 99),
+        used_permille: match p99 { .Value(n) => .Value(n.saturating_mul(1_000_000) / p.budget_ns), other => other },
+        late: p.late, skipped: p.skipped,
+    }
+}
+
+priv fn rank_us(sorted: Vec<u64>, percent: u64) -> Gauge {
+    if sorted.is_empty() { return .Unavailable(.FirstSample) }
+    .Value(sorted[(sorted.len() * percent + 99) / 100 - 1] / 1_000)
+}

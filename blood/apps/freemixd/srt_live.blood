@@ -29,6 +29,11 @@ pub struct SrtInputHealth {
     /// Ticks the show wanted before the stream had them.
     pub underruns: u64 = 0
     pub buffered: u64 = 0
+    /// See `SrtReceiveStats`.
+    pub media_bytes: u64 = 0
+    pub bitrate_kbps: u32 = 0
+    pub damaged: u64 = 0
+    pub latency_ms: u32 = 0
 }
 
 @derive(Eq, Show)
@@ -84,6 +89,7 @@ priv struct SrtReader {
     sound_bytes: u64 = 0
     dropped: u64 = 0
     underruns: u64 = 0
+    stats: freemix.network.SrtReceiveStats = freemix.network.SrtReceiveStats.new()
 }
 
 priv struct SrtTable {
@@ -97,8 +103,10 @@ priv fn srt_stride(p: SrtInputPlan) -> u64 { p.grant.channels * 4 }
 
 /// FFmpeg's complete arguments. The address, passphrase and stream ID are not among them.
 priv fn srt_decode_args(p: SrtInputPlan) -> Vec<str> {
-    let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-filter_threads", "2"]
+    let args: Vec<str> = ["-nostdin", "-hide_banner", "-nostats", "-filter_threads", "2"]
+    for a in freemix.network.srt_receive_stats_args() { args.push(a.clone()) }
     let more = freemix.network.srt_live_receive_args()
+    for a in freemix.network.srt_receive_count_args(p.grant.video) { more.push(a.clone()) }
     let c = p.canvas
     if p.grant.video {
         let size = "${c.width}:${c.height}"
@@ -177,6 +185,7 @@ priv fn srt_launch_child(mut r: SrtReader, now_ms: u64) needs { freemix.process.
         _ => fail freemix.network.SrtLiveFault.Process,
     }
     srt_flush(mut r)
+    r.stats.restart()
     r.child = .Some(id)
     r.moved_ms = now_ms
     r.script = std.bytes.of_str(r.plan.link.receive_script())
@@ -277,10 +286,17 @@ priv fn srt_step(mut r: SrtReader, id: u64, now_ms: u64) -> Option<freemix.netwo
     needs { freemix.process.Processes } fails { freemix.process.ProcError } {
     srt_feed_script(mut r, id)?
     srt_drain(mut r, id, now_ms)?
-    if freemix.process.Processes.poll_once(id)?.phase is .Exited { .. } {
+    let child = freemix.process.Processes.poll_once(id)?
+    let over = child.phase is .Exited { .. }
+    if over || r.stats.unread(child.stderr_bytes) {
         let tail = freemix.process.Processes.stderr(id)?
-        return .Some(freemix.network.srt_live_classify(std.text.from_utf8_lossy(tail.bytes.view_of())))
+        r.stats.read(tail.bytes.view_of(), tail.dropped)
+        if over {
+            return .Some(freemix.network.srt_live_classify(freemix.network.srt_error_text(
+                std.text.from_utf8_lossy(tail.bytes.view_of()))))
+        }
     }
+    if r.life.is_connected() { r.stats.sample(now_ms) }
     if !r.life.is_listening() && now_ms.saturating_sub(r.moved_ms) > r.plan.stall_ms { return .Some(.Stalled) }
     .None
 }
@@ -353,6 +369,7 @@ priv fn srt_health(r: SrtReader, now_ms: u64) -> SrtInputHealth {
         state: r.life.state(), fault: if r.life.fault is .Some(f) { .Some(f.token()) } else { .None },
         generation: r.life.connections, retries: r.life.retries, connected_ms: r.life.connected_ms(now_ms),
         pictures: r.pictures, samples: r.sound_bytes / srt_stride(r.plan), dropped: r.dropped, underruns: r.underruns, buffered: r.frames.len(),
+        media_bytes: r.stats.media_bytes, bitrate_kbps: r.stats.bitrate_kbps, damaged: r.stats.damaged, latency_ms: r.plan.link.latency_ms,
     }
 }
 
@@ -534,9 +551,16 @@ pub struct SrtInputReport {
     pub dropped: u64 = 0
     pub underruns: u64 = 0
     pub buffered: u64 = 0
+    /// Compressed picture bytes that arrived, or sound if only that is taken.
+    pub media_bytes: u64 = 0
+    pub bitrate_kbps: u32 = 0
+    /// Media packets that SRT could not repair in time.
+    pub damaged: u64 = 0
+    pub latency_ms: u32 = 0
 }
 
-/// `transport` is false: FFmpeg does not report SRT's round trip, loss or retransmissions.
+/// `transport` is false: FFmpeg does not report SRT's round trip, lost and
+/// retransmitted packets or buffers. `damaged` counts only what stayed lost.
 @derive(Eq, Show, std.Json)
 pub struct SrtReport {
     pub inputs: Vec<SrtInputReport> = []
@@ -551,7 +575,8 @@ pub fn describe_srt(desk: SrtDesk) -> Option<SrtReport> {
         report.inputs.push(SrtInputReport {
             input: feed.id.value, state: h.state.clone(), fault: feed.fault.clone(), generation: h.generation,
             retries: h.retries, connected_ms: h.connected_ms, pictures: h.pictures, samples: h.samples,
-            dropped: h.dropped, underruns: h.underruns, buffered: h.buffered,
+            dropped: h.dropped, underruns: h.underruns, buffered: h.buffered, media_bytes: h.media_bytes,
+            bitrate_kbps: h.bitrate_kbps, damaged: h.damaged, latency_ms: h.latency_ms,
         })
     }
     .Some(report)

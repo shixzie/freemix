@@ -1,0 +1,215 @@
+namespace freemixd_main
+
+// Pictures named by image cells. A cell holds an address or a file name; a
+// title, a page and the API see only a content key. Addresses pass the rules
+// for chat pictures: HTTPS, granted hosts, no private address, few redirects.
+
+priv const FEED_PICTURE_URI: str = "${freemix.persistence.LIVE_ASSET_PREFIX}feed/"
+priv const MAX_FEED_PICTURES: u64 = 64
+priv const MAX_FEED_PICTURE_BYTES: u64 = 67_108_864
+/// When a picture is read again, in case the logo behind the name changed.
+priv const FEED_PICTURE_AGAIN_MS: u64 = 60_000
+priv const FEED_PICTURE_RETRY_MS: u64 = 15_000
+priv const FEED_PICTURE_IDLE_MS: i64 = 50
+
+priv enum FeedPictureState { Pending, Ready, Failed, Blocked }
+
+priv struct FeedPicture {
+    source: str
+    reference: str
+    state: FeedPictureState = .Pending
+    queued: bool = true
+    reading: bool = false
+    key: str = ""
+    shown: Option<freemix.social.Picture> = .None
+    again_ms: u64 = 0
+    used: u64 = 0
+}
+
+/// Bounded in number and bytes; what a title shows is never dropped.
+priv struct FeedPictures { rows: Vec<FeedPicture> = [], pinned: Vec<str> = [], turn: u64 = 0 }
+
+pub struct FeedPictureJob { source: str, reference: str }
+
+/// The pictures that titles show or are about to show. `fresh` has the pixels
+/// of the names the caller does not hold yet.
+pub struct FeedPins { names: Vec<str>, fresh: Vec<(str, freemix.social.Picture)> = [] }
+
+priv fn feed_picture_uri(key: str) -> str { "${FEED_PICTURE_URI}${if key.is_empty() { "none" } else { key }}" }
+
+priv fn feed_picture_room(mut p: FeedPictures, bytes: u64, rows: u64) -> bool {
+    loop {
+        let held: u64 = bytes
+        for row in p.rows { if row.shown is .Some(picture) { held += picture.rgba.len() } }
+        if p.rows.len() + rows <= MAX_FEED_PICTURES && held <= MAX_FEED_PICTURE_BYTES { return true }
+        let oldest: Option<u64> = .None
+        for i in 0..p.rows.len() {
+            if p.rows[i].reading || p.pinned.contains(feed_picture_uri(p.rows[i].key)) { continue }
+            if oldest is .Some(at) && p.rows[at].used <= p.rows[i].used { continue }
+            oldest = .Some(i)
+        }
+        let .Some(at) = oldest else { return false }
+        let _ = p.rows.try_remove(at)
+    }
+}
+
+/// How one picture stands, asking for it when it is new or old.
+priv fn feed_picture_want(mut p: FeedPictures, source: str, reference: str, now_ms: u64) -> freemix.data.ProviderPicture {
+    p.turn += 1
+    let at = p.rows.len()
+    for i in 0..p.rows.len() { if p.rows[i].source == source && p.rows[i].reference == reference { at = i } }
+    if at == p.rows.len() {
+        if !feed_picture_room(mut p, 0, 1) {
+            return freemix.data.ProviderPicture { reference: reference.clone(), value: feed_picture_uri(""), status: "picture_failed" }
+        }
+        at = p.rows.len()
+        p.rows.push(FeedPicture { source: source.clone(), reference: reference.clone() })
+    }
+    p.rows[at].used = p.turn
+    if !p.rows[at].reading && !p.rows[at].queued && now_ms >= p.rows[at].again_ms { p.rows[at].queued = true }
+    freemix.data.ProviderPicture {
+        reference: reference.clone(), value: feed_picture_uri(p.rows[at].key)
+        status: match p.rows[at].state { .Pending => "picture_pending", .Ready => "picture_ready", .Failed => "picture_failed", .Blocked => "picture_blocked" }
+    }
+}
+
+priv fn feed_picture_claim(mut p: FeedPictures) -> Option<FeedPictureJob> {
+    let best: Option<u64> = .None
+    for i in 0..p.rows.len() {
+        if !p.rows[i].queued || p.rows[i].reading { continue }
+        if best is .Some(at) && p.rows[at].used >= p.rows[i].used { continue }
+        best = .Some(i)
+    }
+    let .Some(at) = best else { return .None }
+    p.rows[at].queued = false
+    p.rows[at].reading = true
+    .Some(FeedPictureJob { source: p.rows[at].source.clone(), reference: p.rows[at].reference.clone() })
+}
+
+/// A picture that was good stays when reading it again fails.
+priv fn feed_picture_finish(mut p: FeedPictures, job: FeedPictureJob, result: Result<freemix.social.Picture, freemix.social.PictureFault>, now_ms: u64) {
+    let found: Option<u64> = .None
+    for i in 0..p.rows.len() { if p.rows[i].source == job.source && p.rows[i].reference == job.reference { found = .Some(i) } }
+    let .Some(first) = found else { return }
+    let at = first
+    p.rows[at].reading = false
+    p.rows[at].again_ms = now_ms.saturating_add(if result.is_ok() { FEED_PICTURE_AGAIN_MS } else { FEED_PICTURE_RETRY_MS })
+    match result {
+        .Ok(picture) => {
+            let key = freemix.social.picture_key(picture)
+            if key == p.rows[at].key { return }
+            // Kept as busy so that making room does not drop the row itself.
+            p.rows[at].reading = true
+            let fits = feed_picture_room(mut p, picture.rgba.len(), 0)
+            for i in 0..p.rows.len() { if p.rows[i].source == job.source && p.rows[i].reference == job.reference { at = i } }
+            p.rows[at].reading = false
+            if fits {
+                p.rows[at].key = key
+                p.rows[at].shown = .Some(picture.clone())
+                p.rows[at].state = .Ready
+            } else if p.rows[at].key.is_empty() { p.rows[at].state = .Failed }
+        }
+        .Err(why) => if p.rows[at].key.is_empty() { p.rows[at].state = if why.is_block() { .Blocked } else { .Failed } }
+    }
+}
+
+/// `None` when the caller already holds exactly what titles show.
+priv fn feed_picture_pins(p: FeedPictures, have: [str]) -> Option<FeedPins> {
+    let names: Vec<str> = []
+    for name in p.pinned { if name != feed_picture_uri("") { names.push(name.clone()) } }
+    if names.len() == have.len() && !(names.any { name => !(have.any { h => h == name }) }) { return .None }
+    let pins = FeedPins { names: [] }
+    for name in names {
+        let held = have.any { h => h == name }
+        for row in p.rows {
+            if held || feed_picture_uri(row.key) != name { continue }
+            if row.shown is .Some(picture) {
+                pins.fresh.push((name.clone(), picture.clone()))
+                held = true
+            }
+        }
+        // A picture that is gone from here cannot be lent.
+        if held { pins.names.push(name.clone()) }
+    }
+    if pins.fresh.is_empty() && pins.names.len() == have.len() { return .None }
+    .Some(pins)
+}
+
+// ---------------------------------------------------------------- reading
+
+priv fn feed_read_picture(launch: FeedLaunch, job: FeedPictureJob) -> freemix.social.Picture
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { freemix.social.PictureFault } {
+    for grant in launch.pictures {
+        if grant.source != job.source { continue }
+        if job.reference.contains("://") {
+            let deadline = freemix.social.picture_deadline()
+            let target = freemix.social.picture_target(job.reference, grant.hosts.view_of())?
+            let bytes = freemix.social.read_picture(target, grant.hosts.view_of(), deadline)?
+            return social_decode(bytes.view_of())?
+        }
+        let .Some(folder) = grant.folder else { fail freemix.social.PictureFault.NotAllowed }
+        // The folder may have become part of a project since the start.
+        if (try inside_project("${folder}/${job.reference}", launch.project)) != .Ok(false) { fail freemix.social.PictureFault.NotAllowed }
+        let bytes = freemix.data.read_provider_picture(folder, job.reference, freemix.social.PICTURE_MAX_BYTES) catch {
+            fault => fail match fault {
+                .NotFound | .Unstable | .Timeout => freemix.social.PictureFault.Damaged
+                .TooLarge => freemix.social.PictureFault.TooLarge
+                _ => freemix.social.PictureFault.NotAllowed
+            }
+        }
+        return social_decode(bytes.view_of())?
+    }
+    fail freemix.social.PictureFault.NotAllowed
+}
+
+priv fn feed_picture_once(launch: FeedLaunch) -> bool needs { DataFeeds, http.Client, std.sys.Clock, std.sys.Fs } {
+    let .Some(job) = DataFeeds.claim_picture() else { return false }
+    let result: Result<freemix.social.Picture, freemix.social.PictureFault> = try feed_read_picture(launch, job)
+    DataFeeds.finish_picture(job, result)
+    true
+}
+
+priv fn feed_picture_lane(launch: FeedLaunch) needs { DataFeeds, http.Client, std.sys.Clock, std.sys.Fs } {
+    if launch.pictures.is_empty() { return }
+    while !DataFeeds.closed() {
+        if !feed_picture_once(launch) { std.sys.Clock.sleep(std.time.millis(FEED_PICTURE_IDLE_MS)) }
+    }
+}
+
+// ------------------------------------------------------------- the renderer
+
+/// Gives the renderer the pictures that mapped titles show and takes back all
+/// others. Call it after `tick_feeds`, before the frame is drawn. Returns 1 if
+/// they did not fit; the elements then stay empty.
+priv fn mount_feed_pictures(mut live: MediaState) -> u64 needs { DataFeeds } {
+    if !DataFeeds.enabled() { return 0 }
+    // Generation 0 of this input is the chat's.
+    let ticket = InputTicket { input: freemix.types.InputId { value: 0 }, generation: 1 }
+    let old = TitleLease { ticket, pictures: [], fonts: [], stamps: [] }
+    for lease in live.roster.titles { if lease.ticket == ticket { old = lease.clone() } }
+    let .Some(pins) = DataFeeds.pins(old.pictures.view_of()) else { return 0 }
+    let set = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
+    for name in pins.names {
+        let size: u64 = 0
+        for i in 0..old.pictures.len() { if old.pictures[i] == name { size = old.sizes[i] } }
+        for (fresh, picture) in pins.fresh {
+            if fresh != name { continue }
+            let rgba = picture.rgba.clone()
+            let shown = freemix.titles.TitleImage.new(picture.width, picture.height, move rgba) catch { _ => continue }
+            if (try set.decoded.add_image(name, move shown)).is_ok() { size = picture.rgba.len() }
+        }
+        set.pictures.push(name.clone())
+        set.sizes.push(size)
+    }
+    live.roster.titles.retain { lease => lease.ticket != ticket }
+    let fits = title_set_fits(live, ticket, set)
+    if !fits { set.sizes = Vec.filled(set.pictures.len(), 0u64) }
+    if !set.pictures.is_empty() {
+        live.roster.titles.push(TitleLease { ticket, pictures: set.pictures.clone(), sizes: set.sizes.clone(), fonts: [], stamps: [] })
+    }
+    retain_leased_assets(mut live)
+    if fits && (try live.video.extend_assets(move set.decoded)).is_err() { fits = false }
+    live.program = .None
+    live.preview = .None
+    if fits { 0 } else { 1 }
+}

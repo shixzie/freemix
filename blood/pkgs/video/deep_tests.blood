@@ -1,0 +1,76 @@
+namespace freemix.video
+
+test "deep video: names of pixel formats give their depth, and 8-bit and float ones none" {
+    let deep: Vec<(str, u32, bool)> = [
+        ("yuv420p10le", 10, false), ("yuv422p10le", 10, false), ("yuv444p12le", 12, false), ("yuva444p10le", 10, false), ("yuv420p9le", 9, false),
+        ("p010le", 10, false), ("p210le", 10, false), ("p416le", 16, false), ("gray10le", 10, false), ("gray16be", 16, false),
+        ("gbrp10le", 10, true), ("gbrap12le", 12, true), ("gbrp16be", 16, true), ("rgb48be", 16, true), ("rgba64le", 16, true),
+        ("x2rgb10le", 10, true), ("y210le", 10, false), ("xv36le", 12, false), ("ayuv64le", 16, false),
+    ]
+    for (name, bits, rgb) in deep { assert deep_pixel(name) == .Some((bits, rgb)) }
+    for name in ["", "unknown", "yuv420p", "yuv410p", "yuvj420p", "yuva420p", "nv12", "nv21", "rgb24", "rgba", "rgb0", "gbrp", "gbrap", "gray",
+        "grayf32le", "gbrpf32le", "gbrapf32le", "rgb565le", "pal8", "videotoolbox_vld", "p10"] { assert deep_pixel(name) is .None }
+}
+
+test "deep video: tags choose the curve, and missing ones are filled in the usual way" {
+    let base = DeepTags { pixel: "yuv420p10le", height: 1080 }
+    assert DeepSignal.of(base) == .Some(DeepSignal { bits: 10, rgb: false, color: freemix.types.BT709_LIMITED })
+    let small = DeepSignal.of(DeepTags { height: 576, ..base.clone() })
+    assert small is .Some(s) && s.color.matrix == .Smpte170M
+    for (name, curve) in [("smpte2084", freemix.types.TransferFunction.Pq), ("arib-std-b67", .Hlg)] {
+        let hdr = DeepSignal.of(DeepTags { transfer: name.clone(), ..base.clone() })
+        assert hdr is .Some(s) && s.color == freemix.types.ColorMetadata { primaries: .Rec2020, transfer: curve, matrix: .Bt2020Ncl, range: .Limited }
+    }
+    let full = DeepSignal.of(DeepTags { range: "pc", ..base.clone() })
+    assert full is .Some(s) && s.color.range == .Full && s.pixel() == .Ayuv64
+    let rgb = DeepSignal.of(DeepTags { pixel: "gbrp12le", space: "gbr", transfer: "iec61966-2-1", primaries: "bt709", height: 1080 })
+    assert rgb is .Some(s) && s.rgb && s.color.range == .Full && s.color.transfer == .Srgb && s.pixel() == .Rgba64
+    // Coded in ways that would be shown in wrong colours: 8 bits, as before.
+    for space in ["bt2020c", "ictcp", "ycgco"] { assert DeepSignal.of(DeepTags { space: space.clone(), ..base.clone() }) is .None }
+    assert DeepSignal.of(DeepTags { pixel: "yuv420p", height: 1080 }) is .None
+}
+
+test "deep video: full range is made exact, and wrong sizes are refused" {
+    for bits in [10u32, 12] {
+        let top = (1u32 << bits) - 1
+        let half = 1u32 << (bits - 1)
+        let data: Vec<u8> = []
+        for v in [65_535u32, top << (16 - bits), half << (16 - bits), 0, 65_535, 0, top << (16 - bits), half << (16 - bits)] {
+            data.push((v & 255).to_u8())
+            data.push((v >> 8).to_u8())
+        }
+        widen_full_range(mut data, bits)
+        let got: Vec<u32> = []
+        for i in 0..8 { got.push(data[i * 2].to_u32() | (data[i * 2 + 1].to_u32() << 8)) }
+        assert got[0] == 65_535 && got[1] == 65_535 && got[2] == 32_768 && got[3] <= 1
+        // The highest chroma code is a little less than half of the range above neutral.
+        let high = (top - half).to_f64() / top.to_f64() * 65_535.0 + 32_768.0
+        assert got[5] == 0 && (got[6].to_f64() - high).abs() <= 1.0 && got[7] == 32_768
+    }
+    let signal = DeepSignal { bits: 10, rgb: false, color: freemix.types.BT709_LIMITED }
+    let dims = freemix.types.VideoDimensions { width: 2, height: 2 }
+    let f = deep_video(Vec.filled(32, 7u8), dims, freemix.types.FPS_25, signal, 5, 6)?
+    assert f.format.pixel == .Ayuv64 && f.format.color == signal.color && f.pts_ns == 5 && f.data == Vec.filled(32, 7u8)
+    assert (try deep_video(Vec.filled(31, 7u8), dims, freemix.types.FPS_25, signal, 5, 6)) is .Err(.BufferLengthMismatch { .. })
+}
+
+test "deep video: packed 16-bit rows are written and read back exactly" {
+    for pixel in [freemix.types.PixelFormat.Rgba64, .Ayuv64] {
+        for range in [freemix.types.SignalRange.Full, .Limited] {
+            let color = freemix.types.BT709_LIMITED
+            color.range = range
+            let format = freemix.types.VideoFormat {
+                dims: freemix.types.VideoDimensions { width: 16, height: 1 }, rate: freemix.types.FPS_25, pixel, scan: .Progressive, color
+            }
+            let line: Vec<f32> = []
+            for x in 0..16 { for k in 0..4 { line.push(if k == 3 { 1.0 } else if k == 0 || pixel == .Rgba64 { x.to_f32() / 15.0 } else { x.to_f32() / 15.0 - 0.5 }) } }
+            let w = FloatWriter.new(format, .Left)?
+            w.push(line)?
+            let f = (move w).finish(0, 1)?
+            assert f.data.len() == 128
+            let back: Vec<f32> = Vec.filled(64, 0.0f32)
+            float_signal_row(f, 0, range, .Left, mut back)?
+            for i in 0..64 { assert (back[i] - line[i]).abs() < 2.0e-5 }
+        }
+    }
+}

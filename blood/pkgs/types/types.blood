@@ -171,8 +171,11 @@ fn pad2(n: u64) -> str {
     if n < 10 { "0$n" } else { "$n" }
 }
 
+/// `Rgba64` and `Ayuv64` are packed little-endian 16-bit samples with straight
+/// alpha, in the order of their names (`Ayuv64` is A, Y', Cb, Cr at 4:4:4).
+/// They carry decoded pictures of more than 8 bits; no project is saved in them.
 @derive(Copy, Eq, Show, std.Json)
-pub enum PixelFormat { Rgba8, Bgra8, Argb8, Gray8, Nv12, I420, P010, Rgba16F, Rgba32F }
+pub enum PixelFormat { Rgba8, Bgra8, Argb8, Gray8, Nv12, I420, P010, Rgba16F, Rgba32F, Rgba64, Ayuv64 }
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum ScanMode { Progressive, InterlacedTff, InterlacedBff }
@@ -218,7 +221,7 @@ pub fn PixelFormat.bytes_per_pixel(p: PixelFormat) -> u64 {
         .Gray8 => 1
         .Nv12 | .I420 => 2
         .P010 => 4
-        .Rgba16F => 8
+        .Rgba16F | .Rgba64 | .Ayuv64 => 8
         .Rgba32F => 16
     }
 }

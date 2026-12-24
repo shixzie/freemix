@@ -1,0 +1,14 @@
+/// `freemix-desktop`: screens, sound and virtual devices of a Linux desktop, one job for each process.
+/// Speaks PipeWire, D-Bus and X11 itself, so it needs none of their libraries.
+Package {
+    name: "freemix-desktop"
+    src: "."
+    entry: "freemix_desktop.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.io" }
+        Dep { name: "freemix.video" }
+        Dep { name: "freemix.devices", allow_ffi: true }
+    ]
+}

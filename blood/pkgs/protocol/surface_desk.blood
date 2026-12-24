@@ -1,0 +1,172 @@
+namespace freemix.protocol
+
+// Control surfaces of the station (RC-005): which controllers there are, what
+// their controls do, and learning a control by moving it. For native sessions
+// of an operator. The rows live in the daemon's control surface file, outside
+// every project, so nothing here moves the project revision. An edit names the
+// version of the file it was made from.
+
+pub const MAX_SURFACE_DESK_ROWS: u64 = 96
+pub const MAX_SURFACE_DESK_PORTS: u64 = 32
+pub const MAX_SURFACE_DESK_DEVICES: u64 = 8
+pub const MAX_SURFACE_DESK_HEARD: u64 = 16
+pub const MAX_SURFACE_DESK_TEXT: u64 = 256
+pub const MAX_SURFACE_DESK_NAME: u64 = 128
+
+/// One binding, in the words of the control surface file.
+@derive(Eq, Show, std.Json)
+pub struct SurfaceDeskRow {
+    pub device: str
+    /// fader, button, lamp, encoder, wheel, pad or screen.
+    pub kind: str
+    pub control: str
+    pub target: str
+    @std.Json(omit_empty: true) pub touch: str = ""
+    pub motor: bool = false
+    @std.Json(omit_empty: true) pub style: str = ""
+    pub on: u8 = 127
+    pub preview: u8 = 0
+    pub off: u8 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub enum SurfaceDeskAction {
+    /// Rows from this one on.
+    List { from: u32 }
+    /// Listens to a device by its MIDI name. Meanwhile it moves nothing.
+    /// Learning ends by itself when nobody has asked for a while.
+    Learn { midi: str }
+    LearnEnd
+    Bind { version: str, row: SurfaceDeskRow }
+    Unbind { version: str, device: str, kind: str, control: str }
+    /// Adds a MIDI device, or changes the one with this id.
+    Device { version: str, id: str, midi: str, role: str }
+    /// Removes a device with all its rows.
+    Remove { version: str, id: str }
+    /// Replaces a device by a ready-made layout. `skip` leaves out the first
+    /// inputs of the show, for a second bank of faders.
+    Profile { version: str, profile: str, id: str, midi: str, operator: bool, skip: u32 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SurfaceDeskRequest { pub request_id: str, pub action: SurfaceDeskAction }
+
+@derive(Eq, Show, std.Json)
+pub struct SurfaceDeskDevice {
+    pub id: str
+    /// Empty for a network display.
+    @std.Json(omit_empty: true) pub midi: str = ""
+    pub role: str
+    pub connected: bool
+}
+
+/// What a control that was moved seems to be.
+@derive(Eq, Show, std.Json)
+pub struct SurfaceDeskHeard {
+    pub control: str
+    /// fader, button or encoder.
+    pub kind: str
+    @std.Json(omit_empty: true) pub touch: str = ""
+    @std.Json(omit_empty: true) pub style: str = ""
+    /// False: move it more, an encoder in both directions.
+    pub sure: bool
+    pub seen: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SurfaceDeskMessage {
+    pub server: ServerIdentity
+    pub request_id: str
+    /// Of the file's contents, for the next edit.
+    pub version: str
+    /// saved, writing, failed, or conflict when the file was changed by hand
+    /// meanwhile and is left alone.
+    pub file: str
+    /// False when the devices of the file could not be opened.
+    pub running: bool
+    pub devices: Vec<SurfaceDeskDevice> = []
+    pub rows: Vec<SurfaceDeskRow> = []
+    pub from: u32 = 0
+    pub total: u32 = 0
+    /// MIDI names that are plugged in. `None` until the daemon has looked.
+    pub ports: Option<Vec<str>> = .None
+    pub profiles: Vec<str> = []
+    pub learning: Option<str> = .None
+    /// The control that moved last comes first.
+    pub heard: Vec<SurfaceDeskHeard> = []
+}
+
+priv fn bad_surfaces(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid control surface" } }
+
+priv fn surface_word(text: str, field: str, most: u64, empty_ok: bool = false) fails { WireError } {
+    if (text.is_empty() && !empty_ok) || !printable(text, most) { fail bad_surfaces(field) }
+}
+
+pub fn SurfaceDeskRow.validate(r: SurfaceDeskRow) fails { WireError } {
+    surface_word(r.device, "device", 64)?
+    surface_word(r.kind, "kind", 16)?
+    surface_word(r.control, "control", 64)?
+    surface_word(r.target, "target", MAX_SURFACE_DESK_TEXT)?
+    surface_word(r.touch, "touch", 32, true)?
+    surface_word(r.style, "style", 32, true)?
+}
+
+pub fn SurfaceDeskRequest.validate(req: SurfaceDeskRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    match req.action {
+        .List { .. } | .LearnEnd => (),
+        .Learn { midi } => surface_word(midi, "midi", MAX_SURFACE_DESK_NAME)?,
+        .Bind { version, row } => {
+            surface_word(version, "version", 16)?
+            row.validate()?
+        },
+        .Unbind { version, device, kind, control } => {
+            surface_word(version, "version", 16)?
+            surface_word(device, "device", 64)?
+            surface_word(kind, "kind", 16)?
+            surface_word(control, "control", 64)?
+        },
+        .Device { version, id, midi, role } => {
+            surface_word(version, "version", 16)?
+            surface_word(id, "id", 64)?
+            surface_word(midi, "midi", MAX_SURFACE_DESK_NAME)?
+            surface_word(role, "role", 16)?
+        },
+        .Remove { version, id } => {
+            surface_word(version, "version", 16)?
+            surface_word(id, "id", 64)?
+        },
+        .Profile { version, profile, id, midi, .. } => {
+            surface_word(version, "version", 16)?
+            surface_word(profile, "profile", 32)?
+            surface_word(id, "id", 64)?
+            surface_word(midi, "midi", MAX_SURFACE_DESK_NAME)?
+        },
+    }
+}
+
+pub fn SurfaceDeskMessage.validate(m: SurfaceDeskMessage) fails { WireError } {
+    validate_request_id(m.request_id)?
+    surface_word(m.version, "version", 16)?
+    if !(m.file is "saved" | "writing" | "failed" | "conflict") { fail bad_surfaces("file") }
+    if m.devices.len() > MAX_SURFACE_DESK_DEVICES || m.rows.len() > MAX_SURFACE_DESK_ROWS || m.heard.len() > MAX_SURFACE_DESK_HEARD ||
+        m.profiles.len() > 32 || m.from.to_u64() + m.rows.len() > m.total.to_u64() && !m.rows.is_empty() { fail bad_surfaces("rows") }
+    for d in m.devices {
+        surface_word(d.id, "id", 64)?
+        surface_word(d.midi, "midi", MAX_SURFACE_DESK_NAME, true)?
+        surface_word(d.role, "role", 16)?
+    }
+    for row in m.rows { row.validate()? }
+    if m.ports is .Some(ports) {
+        if ports.len() > MAX_SURFACE_DESK_PORTS { fail bad_surfaces("ports") }
+        for name in ports { surface_word(name, "ports", MAX_SURFACE_DESK_NAME)? }
+    }
+    for name in m.profiles { surface_word(name, "profiles", 32)? }
+    if m.learning is .Some(name) { surface_word(name, "learning", MAX_SURFACE_DESK_NAME)? }
+    for h in m.heard {
+        surface_word(h.control, "heard", 32)?
+        surface_word(h.kind, "heard", 16)?
+        surface_word(h.touch, "heard", 32, true)?
+        surface_word(h.style, "heard", 32, true)?
+    }
+}

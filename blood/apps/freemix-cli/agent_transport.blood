@@ -126,6 +126,9 @@ priv fn agent_read_page(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.pro
     loop {
         let next = remote_next(fd, mut wire, until) catch { e => fail agent_link_error(e) }
         let .Some(frame) = next else { break }
+        if frame is .CommandResult(.Rejected { id: got, code, current_revision, retryable, reason, .. }) && got == id {
+            fail agent_refusal(code, reason, .Some(current_revision), retryable)
+        }
         let .Server(msg) = frame else { continue }
         if msg is .Error(error) && (error.request_id == .Some(id.clone()) || error.request_id.is_none()) {
             fail agent_refusal(error.error.code, .None, error.current_revision, error.error.retryable)
@@ -134,7 +137,7 @@ priv fn agent_read_page(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.pro
             let page = reply.clone()
             // Replay observations carry no show revision. Retain the earlier
             // handshake revision, never a later one the caller did not see.
-            if agent_family(path) == .Replay { page.revision = basis }
+            if agent_family(path) is .Replay | .Station { page.revision = basis }
             if page.revision < basis { fail agent_error("stale_reply", "The reply predates this session.") }
             return move page
         }
@@ -172,7 +175,7 @@ priv fn agent_change(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protoc
         let next = remote_next(fd, mut wire, until) catch { _ => fail agent_unknown() }
         let .Some(frame) = next else { fail agent_unknown() }
         match frame {
-            .CommandResult(.Accepted { id, revision, scheduled_frame }) => {
+            .CommandResult(.Accepted { id, revision, scheduled_frame, outputs }) => {
                 if id != command.id { fail agent_unknown() }
                 wire.sent = false
                 let receipt = std.json.object()
@@ -181,6 +184,7 @@ priv fn agent_change(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protoc
                 receipt.push("retryKey", agent_string(agent_text(args, "retryKey")?))
                 if scheduled_frame is .Some(frame_no) { receipt.push("scheduledFrame", agent_string("${frame_no}")) }
                 else { receipt.push("scheduledFrame", .Null) }
+                if !outputs.is_empty() { receipt.push("outputs", agent_group_outcomes(outputs)) }
                 return agent_annotate(path, server, revision, receipt.finish())?
             }
             .CommandResult(.Rejected { id, code, message, current_revision, retryable, reason, .. }) => {
@@ -220,6 +224,7 @@ priv fn agent_session(access: AgentAccess, spec: AgentSpec, args: std.json.Value
         },
         .Ask(request) => agent_read_page(fd, mut wire, server, spec.path, args, id, request, snapshot.revision, until)?,
         .Change(payload) => return agent_change(fd, mut wire, server, spec.path, args, payload, snapshot.revision, until)?,
+        .Page(page) => return agent_page(fd, mut wire, server, spec.path, args, id, page, snapshot.revision, until)?,
     }
     if agent_contains_secret(page.data, token) { fail agent_error("withheld", "The answer contained protected data.") }
     agent_annotate(spec.path, server, page.revision, page.data)?

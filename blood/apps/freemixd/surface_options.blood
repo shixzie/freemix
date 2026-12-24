@@ -1,6 +1,6 @@
 namespace freemixd_main
 
-pub const SURFACE_HELP: str = "  --control-surface FILE         use the MIDI devices and local OSC ports named in this file\n                                (an absolute path outside every project)\n"
+pub const SURFACE_HELP: str = "  --control-surface FILE         use the MIDI devices, OSC addresses and tally displays named in\n                                this file (an absolute path outside every project). A missing file is\n                                made; Studio and 'freemix-cli remote ... surface' fill it\n"
 
 priv const SURFACE_OPTION: str = "--control-surface"
 
@@ -12,7 +12,7 @@ pub enum SurfaceFileError {
     InsideProject
     Unreadable
     Unprotected
-    /// An OSC port in the file belongs to this daemon.
+    /// An OSC or tally address in the file belongs to this daemon.
     OwnPort
     /// An OSC address in the file is one that fires shortcuts.
     TriggerAddress
@@ -26,7 +26,7 @@ pub fn SurfaceFileError.message(e: SurfaceFileError) -> str {
         .InsideProject => "the control surface file must not be inside a project"
         .Unreadable => "the control surface file could not be read as a regular file"
         .Unprotected => "the control surface file or its folder can be changed by other users"
-        .OwnPort => "the control surface file sends OSC to a port of this daemon"
+        .OwnPort => "the control surface file sends to a port of this daemon"
         .TriggerAddress => "the control surface file sends OSC to a shortcut address"
         .Config(why) => why.message()
     }
@@ -61,6 +61,22 @@ pub fn take_surface_option(args: Vec<str>) -> (Vec<str>, Option<str>) fails { fr
 
 /// Feedback must not come back in as a command to this daemon. `own` holds
 /// every port it listens on.
+priv fn surface_reaches_daemon(at: std.sys.SocketAddr, own: [u16], machine: Option<Vec<std.sys.Ipv4Addr>>) -> bool {
+    let .V4 { ip, port } = at else { return true }
+    if !(own.any { used => used == port }) { return false }
+    // Without the list of this machine's addresses, any of them could be it.
+    let .Some(mine) = machine else { return true }
+    surface_is_local(at) || freemix.automation.surface_address_is_group(at) || (mine.any { one => one == ip })
+}
+
+pub fn check_surface_addresses(plan: freemix.automation.SurfacePlan, own: [u16], machine: Option<Vec<std.sys.Ipv4Addr>>) fails { SurfaceFileError } {
+    for device in plan.layout.devices {
+        for at in device.link.addresses() { if surface_reaches_daemon(at, own, machine) { fail SurfaceFileError.OwnPort } }
+    }
+    for row in plan.tally { for at in row.to { if surface_reaches_daemon(at, own, machine) { fail SurfaceFileError.OwnPort } } }
+}
+
+/// The part of the check that needs no network.
 pub fn check_surface_ports(layout: freemix.automation.SurfaceLayout, own: [u16]) fails { SurfaceFileError } {
     for device in layout.devices {
         if device.link is .Osc { port } { for used in own { if used == port { fail SurfaceFileError.OwnPort } } }
@@ -72,7 +88,7 @@ pub fn check_surface_ports(layout: freemix.automation.SurfaceLayout, own: [u16])
 
 /// Read once at startup, with the same file rules as `--data-feeds`.
 pub fn load_surface(path: str, bundle: str, own: [u16]) -> freemix.automation.SurfacePlan
-    needs { std.sys.Fs } fails { SurfaceFileError } {
+    needs { std.sys.Fs, std.sys.Net, SurfaceBook } fails { SurfaceFileError } {
     if !feed_absolute(path) { fail SurfaceFileError.NotAbsolute }
     let read: Result<std.bytes.Bytes, FeedManifestError> = try {
         let project = feed_project_root(bundle)?
@@ -86,8 +102,13 @@ pub fn load_surface(path: str, bundle: str, own: [u16]) -> freemix.automation.Su
         .Err(_) => fail SurfaceFileError.Unreadable
         .Ok(bytes) => {
             let text = bytes.to_str() catch { _ => fail SurfaceFileError.Config(.File(.Invalid)) }
-            let plan = freemix.automation.parse_surface_plan(text) catch { why => fail SurfaceFileError.Config(why) }
+            // A file with devices only, or none yet, waits for its first binding.
+            let document = freemix.automation.SurfaceDocument.read(text) catch { why => fail SurfaceFileError.Config(why) }
+            let plan = document.plan() catch { why => fail SurfaceFileError.Config(why) }
             check_surface_ports(plan.layout, own)?
+            let machine: Option<Vec<std.sys.Ipv4Addr>> = try std.sys.Net.local_addrs()
+            check_surface_addresses(plan, own, machine)?
+            SurfaceBook.begin(text, own)
             plan
         }
     }

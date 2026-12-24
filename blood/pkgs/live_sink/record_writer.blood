@@ -18,6 +18,10 @@ priv struct RecordWriter {
     pcm: std.VecDeque<Vec<u8>> = std.VecDeque.new()
     held: u64 = 0
     outputs: Vec<Output> = []
+    /// Timecode of the recording's first frame, in frames since midnight.
+    timecode: Option<u64> = .None
+    /// Of the active part's committed bytes.
+    hash: std.crypto.Sha256 = std.crypto.Sha256.new()
 }
 
 priv fn unavailable_storage() -> SinkError { .Io { operation: "recording", path: "", kind: .Denied } }
@@ -129,7 +133,7 @@ priv fn start_record(spec: SinkSpec, plan: RecordPlan) -> RecordWriter needs { s
     let root = std.path.parent(path) ?? ""
     let name = std.path.file_name_in(.Posix, path) ?? ""
     let w = RecordWriter {
-        minimum: plan.minimum_free,
+        minimum: plan.minimum_free, timecode: spec.timecode,
         book: RecordBook { name, wav: wav is .Some(_), fps_num: spec.fps_num, fps_den: spec.fps_den },
     }
     if (try acquire_roots(mut w, root, plan.fallback)) is .Err(e) {
@@ -154,7 +158,11 @@ priv fn close_part(mut w: RecordWriter) -> bool needs { std.sys.Fs } {
     if part.video_bytes == 0 {
         discard_empty(path, part.video)
         if w.book.wav { discard_empty(wav_path(path), part.audio) }
-    } else if (try index_file(path, part, w.index)).is_err() { return false }
+    } else {
+        if (try index_file(path, part, w.index)).is_err() { return false }
+        w.hash.update(w.index.trailer())
+        w.book.parts[last].sha256 = .Some(freemix.record.hex_encode(w.hash.finish()))
+    }
     w.book.parts[last].closed = true
     true
 }
@@ -185,8 +193,16 @@ priv fn queue_pcm(mut w: RecordWriter, samples: [f32]) -> bool {
     true
 }
 
+/// A file that continues another one starts with its own timecode sample.
+priv fn own_timecode(w: RecordWriter, fragment: freemix.record.Fmp4ParsedFragment, media: [u8]) -> Option<Vec<u8>> {
+    let .Some(number) = w.timecode else { return .None }
+    let day = freemix.record.timecode_day(w.book.fps_num, w.book.fps_den)
+    if day == 0 || w.frames == 0 { return .None }
+    freemix.record.stamp_fragment(media, fragment, w.framer.tracks, (number + w.frames) % day)
+}
+
 priv fn record_fragment(mut w: RecordWriter, fragment: freemix.record.Fmp4ParsedFragment,
-    frames: u64, media: [u8], pcm: [u8]) -> bool needs { std.sys.Fs, Volume } {
+    frames: u64, unit: [u8], pcm: [u8]) -> bool needs { std.sys.Fs, Volume } {
     // Every retry moves to a different authorized root. A disabled volume
     // stays disabled; only space exhaustion is eligible for restoration.
     for _ in 0..w.roots.len() {
@@ -203,6 +219,8 @@ priv fn record_fragment(mut w: RecordWriter, fragment: freemix.record.Fmp4Parsed
         let last = w.book.parts.len() - 1
         let part = w.book.parts[last].clone()
         let path = std.path.join(w.roots[which].path, part_leaf(w.book.name, part.number))
+        let stamped: Option<Vec<u8>> = if part.video_bytes == 0 { own_timecode(w, fragment, unit) } else { .None }
+        let media: Vec<u8> = stamped ?? unit.to_vec()
         let result = try write_pair(path, part, w.init, media, pcm)
         // Retry only transient kernel failures, and only from both commit
         // marks. An identity/length mismatch must never trigger a truncate.
@@ -225,6 +243,11 @@ priv fn record_fragment(mut w: RecordWriter, fragment: freemix.record.Fmp4Parsed
         w.book.parts[last].video_bytes = at + media.len()
         w.book.parts[last].pcm_bytes += pcm.len()
         w.index.note(fragment, at)
+        if part.video_bytes == 0 {
+            w.hash = std.crypto.Sha256.new()
+            w.hash.update(w.init)
+        }
+        w.hash.update(media)
         if !publish_book(mut w.book, mut w.roots) {
             // A directory flush can fail after rename. Never replay a
             // possibly committed unit with an ambiguous durable outcome.

@@ -1,0 +1,571 @@
+namespace freemix.daemon_statistics
+
+// One bounded sample of this process and its machine, from Linux's own files.
+// It belongs on a worker: reading `/proc` takes locks in the kernel.
+
+/// Text files of the kernel. Every read is bounded; `None` is "not there".
+pub shareable service CounterFiles default CounterFiles.Absent {
+    fn read(path: str, most: u64) -> Option<str>
+    /// Entry names, at most `most` of them.
+    fn names(dir: str, most: u64) -> Option<Vec<str>>
+    /// Free and total bytes of the volume that holds `dir`.
+    fn space(dir: str) -> Option<VolumeSpace>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct VolumeSpace { pub free: u64, pub total: u64 }
+
+/// For platforms without these files.
+pub layer CounterFiles.Absent: CounterFiles {
+    fn read(path: str, most: u64) -> Option<str> { .None }
+    fn names(dir: str, most: u64) -> Option<Vec<str>> { .None }
+    fn space(dir: str) -> Option<VolumeSpace> { .None }
+}
+
+priv fn read_counter_file(path: str, most: u64) -> Option<str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return .None }
+    let bytes = std.bytes.Bytes.with_capacity(4_096)
+    let good = true
+    while bytes.len() <= most {
+        let n = std.sys.Fs.read_some(fd, mut bytes) catch { _ => { good = false; 0 } }
+        if n == 0 { break }
+    }
+    std.sys.Fs.close(move fd) catch { _ => good = false }
+    if !good || bytes.len() > most { return .None }
+    .Some(bytes.to_str() catch { _ => return .None })
+}
+
+pub layer CounterFiles.Linux: CounterFiles needs { std.sys.Fs, SpaceSys } {
+    fn read(path: str, most: u64) -> Option<str> { read_counter_file(path, most) }
+    fn names(dir: str, most: u64) -> Option<Vec<str>> {
+        let found = std.sys.Fs.list(dir) catch { _ => return .None }
+        let out: Vec<str> = []
+        for entry in found {
+            if out.len() >= most { break }
+            out.push(entry.name.clone())
+        }
+        .Some(out)
+    }
+    fn space(dir: str) -> Option<VolumeSpace> { volume_space(dir) }
+}
+
+/// Fills the caller's buffer; no state of its own.
+pub shareable extern service SpaceSys {
+    @target(os: "linux")
+    priv fn stats(path: std.ffi.CStr, @ptr mut out: [u64]) -> i32 = "statvfs";
+}
+
+/// Of 64-bit Linux: block size, fragment size, blocks, free, available.
+priv fn space_of(words: [u64]) -> Option<VolumeSpace> {
+    let unit = words[1]
+    if unit == 0 || words[2] > std.u64.MAX / unit || words[4] > words[2] { return .None }
+    .Some(VolumeSpace { free: words[4] * unit, total: words[2] * unit })
+}
+
+priv fn volume_space(dir: str) -> Option<VolumeSpace> needs { SpaceSys } {
+    if dir.is_empty() { return .None }
+    if std.os.target() is .Linux {
+        provide { std.mem.Arena } {
+            let path = std.ffi.CStr.from_str(dir) catch { _ => return .None }
+            let words: [u64; 32] = [0u64; 32]
+            if SpaceSys.stats(path, mut words) == 0 { space_of(words) } else { .None }
+        }
+    } else { .None }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ThreadShare {
+    pub id: u64
+    pub name: str
+    /// Of one core.
+    pub permille: Gauge
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VolumeSample {
+    /// The place of this volume in the caller's list, never its path.
+    pub volume: u64
+    pub free_bytes: Gauge
+    pub total_bytes: Gauge
+    pub read_per_second: Gauge
+    pub written_per_second: Gauge
+    pub busy_permille: Gauge
+    /// At the rate at which free space is really shrinking.
+    pub full_in_seconds: Gauge
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InterfaceSample {
+    pub name: str
+    pub received_bits: Gauge
+    pub sent_bits: Gauge
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HostSample {
+    pub at_ms: u64
+    /// Of all cores together.
+    pub system_permille: Gauge
+    pub process_permille: Gauge
+    pub cores: u64
+    /// Of one core.
+    pub show_thread_permille: Gauge
+    /// The busiest threads, at most eight.
+    pub threads: Vec<ThreadShare>
+    pub thread_count: Gauge
+    /// Running FFmpeg children, and their processor time as thousandths of one
+    /// core. Decoders are among them.
+    pub children: u64
+    pub children_permille: Gauge
+    pub resident_bytes: Gauge
+    /// Memory only this process holds. Refreshed every thirty seconds.
+    pub proportional_bytes: Gauge
+    pub memory_total: Gauge
+    pub memory_available: Gauge
+    pub container_bytes: Gauge
+    /// Unavailable without a limit.
+    pub container_limit: Gauge
+    pub container_unlimited: bool
+    pub out_of_memory_kills: Gauge
+    /// Hundredths of a percent.
+    pub cpu_pressure: Gauge
+    pub memory_pressure: Gauge
+    pub io_pressure: Gauge
+    pub volumes: Vec<VolumeSample>
+    pub interfaces: Vec<InterfaceSample>
+    pub retransmits_per_second: Gauge
+    pub open_files: Gauge
+    pub open_file_limit: Gauge
+    /// The hottest zone, in thousandths of a degree.
+    pub temperature: Gauge
+    /// The slowest core's present clock against its own maximum.
+    pub clock_permille: Gauge
+    pub gpu_permille: Gauge
+}
+
+priv struct VolumeMark { path: str, space: Vec<SpaceMark>, disk: Option<DiskCounters> }
+
+/// The previous reading of every counter that is reported as a rate. All lists
+/// are replaced as a whole, so nothing grows with the length of a show.
+pub struct HostSampler {
+    priv cores: u64
+    priv show_thread: Option<u64> = .None
+    priv at_ns: Option<u64> = .None
+    priv cpu: Option<CpuTimes> = .None
+    priv process: Option<u64> = .None
+    priv threads: Vec<TaskTicks> = []
+    priv children: Vec<TaskTicks> = []
+    priv child_ids: Option<Vec<u64>> = .None
+    priv scanned_ns: Option<u64> = .None
+    priv volumes: Vec<VolumeMark> = []
+    priv interfaces: Vec<NetworkInterfaceStat> = []
+    priv retransmits: Gauge = .Unavailable(.FirstSample)
+    priv proportional: Gauge = .Unavailable(.NotExposed)
+    priv proportional_ns: Option<u64> = .None
+}
+
+pub fn HostSampler.new(cores: u64, show_thread: Option<u64> = .None) -> HostSampler {
+    HostSampler { cores: std.num.max<u64>(cores, 1), show_thread }
+}
+
+/// Which thread runs the show, once that is known.
+pub fn HostSampler.follow(mut s: HostSampler, thread: Option<u64>) { s.show_thread = thread }
+
+/// The caller's own thread. Ask once, on the show thread.
+pub fn current_thread() -> Option<u64> needs { CounterFiles } {
+    let .Some(text) = CounterFiles.read("/proc/thread-self/stat", 4_096) else { return .None }
+    match parse_task(text) { .Some(task) => .Some(task.id), .None => .None }
+}
+
+priv fn counter_text(path: str, most: u64 = 65_536) -> Option<str> needs { CounterFiles } { CounterFiles.read(path, most) }
+
+priv fn read_number(path: str) -> Gauge needs { CounterFiles } {
+    match counter_text(path, 256) { .Some(text) => gauge_of(parse_u64_opt(text.trim())), .None => .Unavailable(.NotExposed) }
+}
+
+priv fn read_pressure(kind: str) -> Gauge needs { CounterFiles } {
+    let .Some(text) = counter_text("/proc/pressure/${kind}", 4_096) else { return .Unavailable(.NotExposed) }
+    match parse_pressure(text) { .Some(p) => .Value(p.some_centi), .None => .Unavailable(.Garbled) }
+}
+
+/// Ticks of `USER_HZ` against wall time, as thousandths of one core.
+priv fn core_share(before: u64, now: u64, elapsed_ns: u64) -> Gauge {
+    if elapsed_ns == 0 || now < before { return .Unavailable(.FirstSample) }
+    let share = (now - before).to_f64() * 1_000_000_000_000.0 / (USER_HZ.to_f64() * elapsed_ns.to_f64())
+    if share >= 1_000_000_000.0 { return .Unavailable(.Garbled) }
+    .Value(std.f64.round(share).to_u64())
+}
+
+priv struct ContainerMemory { used: Gauge, limit: Gauge, unlimited: bool, kills: Gauge }
+
+/// A limit further up binds as well, so the tightest one counts.
+priv fn read_container() -> ContainerMemory needs { CounterFiles } {
+    let out = ContainerMemory { used: .Unavailable(.NotExposed), limit: .Unavailable(.NotExposed), unlimited: false, kills: .Unavailable(.NotExposed) }
+    let .Some(text) = counter_text("/proc/self/cgroup", 16_384) else { return out }
+    let .Some(path) = parse_cgroup_path(text) else { return out }
+    let at = path
+    for _ in 0..16 {
+        let dir = if at == "/" { "/sys/fs/cgroup" } else { "/sys/fs/cgroup${at}" }
+        if !out.used.is_known() { out.used = read_number("${dir}/memory.current") }
+        if !out.kills.is_known() && counter_text("${dir}/memory.events", 4_096) is .Some(events) {
+            out.kills = gauge_of(keyed_number(events, "oom_kill"))
+        }
+        if counter_text("${dir}/memory.max", 256) is .Some(limit) {
+            match parse_memory_limit(limit) {
+                .Some(.Bytes(n)) => {
+                    let tighter = match out.limit { .Value(old) => n < old, _ => true }
+                    if tighter {
+                        out.limit = .Value(n)
+                        out.used = read_number("${dir}/memory.current")
+                    }
+                }
+                .Some(.Unlimited) => out.unlimited = true,
+                .None => if !out.limit.is_known() { out.limit = .Unavailable(.Garbled) },
+            }
+        }
+        if at == "/" { break }
+        let cut: u64 = 0
+        for i in 0..at.len() { if at.byte(i) == '/' { cut = i } }
+        at = if cut == 0 { "/" } else { at[0..cut].clone() }
+    }
+    if out.limit.is_known() { out.unlimited = false }
+    out
+}
+
+priv fn read_threads(mut s: HostSampler, elapsed: u64) -> (Vec<ThreadShare>, Gauge, Gauge) needs { CounterFiles } {
+    let .Some(ids) = CounterFiles.names("/proc/self/task", MAX_THREADS) else {
+        s.threads = []
+        return ([], .Unavailable(.NotExposed), .Unavailable(.NotExposed))
+    }
+    let marks: Vec<TaskTicks> = []
+    let shares: Vec<ThreadShare> = []
+    let show: Gauge = .Unavailable(.NotExposed)
+    for id in ids {
+        if parse_u64_opt(id).is_none() { continue }
+        // Threads end between the listing and the read.
+        let .Some(text) = counter_text("/proc/self/task/${id}/stat", 4_096) else { continue }
+        let .Some(task) = parse_task(text) else { continue }
+        let share: Gauge = .Unavailable(.FirstSample)
+        for old in s.threads { if old.id == task.id { share = core_share(old.ticks, task.ticks, elapsed) } }
+        if s.show_thread == .Some(task.id) { show = share }
+        shares.push(ThreadShare { id: task.id, name: task.name.clone(), permille: share })
+        marks.push(task)
+    }
+    let count = marks.len()
+    s.threads = marks
+    shares.sort_by(|a: ThreadShare, b: ThreadShare| -> std.Ordering {
+        std.Ord.cmp(b.permille.get() ?? 0, a.permille.get() ?? 0)
+    })
+    let top: Vec<ThreadShare> = []
+    for row in shares {
+        if top.len() >= 8 { break }
+        top.push(row.clone())
+    }
+    (top, .Value(count), show)
+}
+
+priv const MAX_CHILDREN: u64 = 64
+priv const MAX_FAMILY: u64 = 256
+priv const MAX_PROCESSES: u64 = 8_192
+priv const CHILD_SCAN_NS: u64 = 5_000_000_000
+
+/// Parent of the process on one `stat` line.
+priv fn parent_of(text: str) -> Option<u64> {
+    let close = std.text.rfind(text, ")") catch { _ => return .None }
+    number_at(words_of(text[close + 1..text.len()].clone()), 1)
+}
+
+priv fn state_of(text: str) -> str {
+    let close = std.text.rfind(text, ")") catch { _ => return "?" }
+    let words = words_of(text[close + 1..text.len()].clone())
+    if !words.is_empty() && words[0].len() == 1 && words[0].byte(0) >= 'A' && words[0].byte(0) <= 'Z' { words[0].clone() } else { "?" }
+}
+
+/// A process below this one. Names are cut to plain letters.
+@derive(Eq, Show, std.Json)
+pub struct ChildState {
+    pub id: u64
+    pub name: str
+    /// The kernel's letter: R, S, D, T or Z among others.
+    pub state: str
+}
+
+/// Every process below this one, for a support bundle.
+pub fn child_states() -> Option<Vec<ChildState>> needs { CounterFiles } {
+    let .Some(text) = counter_text("/proc/self/stat", 4_096) else { return .None }
+    let .Some(own) = parse_task(text) else { return .None }
+    process_family(own.id)
+}
+
+/// FFmpeg processes below this one, through at most `MAX_CPU_DEPTH` others.
+/// Listing every process is the costly part, so it happens now and then.
+priv fn find_children(own: u64) -> Option<Vec<u64>> needs { CounterFiles } {
+    let .Some(family) = process_family(own) else { return .None }
+    let out: Vec<u64> = []
+    for row in family { if row.name == "ffmpeg" && out.len() < MAX_CHILDREN { out.push(row.id) } }
+    .Some(out)
+}
+
+priv fn process_family(own: u64) -> Option<Vec<ChildState>> needs { CounterFiles } {
+    let .Some(names) = CounterFiles.names("/proc", MAX_PROCESSES) else { return .None }
+    let rows: Vec<(u64, ChildState)> = []
+    for name in names {
+        let .Some(id) = parse_u64_opt(name.clone()) else { continue }
+        let .Some(text) = counter_text("/proc/${id}/stat", 4_096) else { continue }
+        let .Some(task) = parse_task(text) else { continue }
+        if parent_of(text) is .Some(parent) { rows.push((parent, ChildState { id, name: task.name, state: state_of(text) })) }
+    }
+    let family: Vec<u64> = [own].to_vec()
+    let from: u64 = 0
+    let out: Vec<ChildState> = []
+    for _ in 0..MAX_CPU_DEPTH {
+        let end = family.len()
+        for row in rows {
+            if family.contains(row.1.id) || out.len() >= MAX_FAMILY { continue }
+            for k in from..end {
+                if family[k] != row.0 { continue }
+                family.push(row.1.id)
+                out.push(row.1.clone())
+                break
+            }
+        }
+        from = end
+    }
+    .Some(out)
+}
+
+/// Only for children that were there last time as well: a new one has no share.
+priv fn read_children(mut s: HostSampler, now_ns: u64, elapsed: u64) -> (u64, Gauge) needs { CounterFiles } {
+    let due = match s.scanned_ns { .Some(at) => now_ns.saturating_sub(at) >= CHILD_SCAN_NS, .None => true }
+    if due {
+        s.scanned_ns = .Some(now_ns)
+        s.child_ids = .None
+        if counter_text("/proc/self/stat", 4_096) is .Some(text) && parse_task(text) is .Some(own) { s.child_ids = find_children(own.id) }
+    }
+    let .Some(ids) = s.child_ids.clone() else {
+        s.children = []
+        return (0, .Unavailable(.NotExposed))
+    }
+    let marks: Vec<TaskTicks> = []
+    let total: u64 = 0
+    let known = false
+    for id in ids {
+        let .Some(text) = counter_text("/proc/${id}/stat", 4_096) else { continue }
+        let .Some(task) = parse_task(text) else { continue }
+        if task.id != id || task.name != "ffmpeg" { continue }
+        for old in s.children {
+            if old.id == id && core_share(old.ticks, task.ticks, elapsed) is .Value(n) {
+                total = total.saturating_add(n)
+                known = true
+            }
+        }
+        marks.push(task)
+    }
+    let count = marks.len()
+    s.children = marks
+    (count, if known || count == 0 { .Value(total) } else { .Unavailable(.FirstSample) })
+}
+
+priv fn read_volumes(mut s: HostSampler, dirs: [str], now_ns: u64, elapsed: u64) -> Vec<VolumeSample> needs { CounterFiles } {
+    let out: Vec<VolumeSample> = []
+    let marks: Vec<VolumeMark> = []
+    if dirs.is_empty() {
+        s.volumes = marks
+        return out
+    }
+    let mounts = counter_text("/proc/self/mountinfo", 262_144)
+    let disks = counter_text("/proc/diskstats", 262_144)
+    for i in 0..dirs.len() {
+        if i >= 16 { break }
+        let dir = dirs[i]
+        let space = CounterFiles.space(dir)
+        let free: Gauge = match space { .Some(v) => .Value(v.free), .None => .Unavailable(.NotExposed) }
+        let device: Option<DeviceId> = if mounts is .Some(text) { parse_mount_device(text, dir) } else { .None }
+        // Overlays, memory and network volumes have no block device of their own.
+        let disk: Option<DiskCounters> = if device is .Some(id) && disks is .Some(text) { parse_disk_counters(text, id) } else { .None }
+        let row = VolumeSample {
+            volume: i, free_bytes: free,
+            total_bytes: match space { .Some(v) => .Value(v.total), .None => .Unavailable(.NotExposed) },
+            read_per_second: .Unavailable(.NotExposed), written_per_second: .Unavailable(.NotExposed),
+            busy_permille: .Unavailable(.NotExposed), full_in_seconds: .Unavailable(.FirstSample),
+        }
+        let space_marks: Vec<SpaceMark> = []
+        for old in s.volumes {
+            if old.path != dir { continue }
+            if disk is .Some(now) && old.disk is .Some(before) {
+                row.read_per_second = gauge_rate(.Value(before.read_bytes), .Value(now.read_bytes), elapsed)
+                row.written_per_second = gauge_rate(.Value(before.written_bytes), .Value(now.written_bytes), elapsed)
+                // Milliseconds a second are thousandths.
+                row.busy_permille = match gauge_rate(.Value(before.busy_ms), .Value(now.busy_ms), elapsed) {
+                    .Value(n) => .Value(std.num.min<u64>(n, 1_000)),
+                    other => other,
+                }
+            }
+            space_marks = old.space.clone()
+        }
+        if disk is .Some(_) && !row.written_per_second.is_known() {
+            row.read_per_second = .Unavailable(.FirstSample)
+            row.written_per_second = .Unavailable(.FirstSample)
+            row.busy_permille = .Unavailable(.FirstSample)
+        }
+        row.full_in_seconds = time_to_full(mut space_marks, free, now_ns)
+        marks.push(VolumeMark { path: dir.clone(), space: space_marks, disk })
+        out.push(row)
+    }
+    s.volumes = marks
+    out
+}
+
+/// Free space at an earlier time. Files reach a disk in bursts, so the rate
+/// is taken over half a minute to a minute, not from one sample to the next.
+@derive(Copy)
+priv struct SpaceMark { free: u64, at_ns: u64 }
+
+priv const SPACE_WINDOW_NS: u64 = 30_000_000_000
+priv const SPACE_LEAST_NS: u64 = 5_000_000_000
+
+/// At the rate at which the space really shrinks.
+priv fn time_to_full(mut marks: Vec<SpaceMark>, free: Gauge, now_ns: u64) -> Gauge {
+    let .Value(left) = free else {
+        marks.clear()
+        return free
+    }
+    let now = SpaceMark { free: left, at_ns: now_ns }
+    // More space than before: something was deleted, so the count starts over.
+    if !marks.is_empty() && left > marks[marks.len() - 1].free { marks.clear() }
+    if marks.is_empty() {
+        marks.push(now)
+        return .Unavailable(.FirstSample)
+    }
+    let first = marks[0]
+    if now_ns.saturating_sub(marks[marks.len() - 1].at_ns) >= SPACE_WINDOW_NS {
+        marks.push(now)
+        if marks.len() > 2 { let _ = marks.try_remove(0) }
+    }
+    let age = now_ns.saturating_sub(first.at_ns)
+    if age < SPACE_LEAST_NS { return .Unavailable(.FirstSample) }
+    match gauge_rate(.Value(left), .Value(first.free), age) {
+        .Value(rate) if rate > 0 => .Value(left / rate),
+        .Value(_) => .Unavailable(.Steady),
+        other => other,
+    }
+}
+
+priv fn read_interfaces(mut s: HostSampler, elapsed: u64) -> Vec<InterfaceSample> needs { CounterFiles } {
+    let out: Vec<InterfaceSample> = []
+    let .Some(text) = counter_text("/proc/net/dev") else {
+        s.interfaces = []
+        return out
+    }
+    let kept: Vec<NetworkInterfaceStat> = []
+    for row in parse_proc_net_dev(text) {
+        if kept.len() >= MAX_INTERFACES { break }
+        let before: (Gauge, Gauge) = (.Unavailable(.FirstSample), .Unavailable(.FirstSample))
+        for old in s.interfaces { if old.name == row.name { before = (.Value(old.counters.rx_bytes), .Value(old.counters.tx_bytes)) } }
+        out.push(InterfaceSample { name: row.name.clone(), received_bits: bits(gauge_rate(before.0, .Value(row.counters.rx_bytes), elapsed)),
+            sent_bits: bits(gauge_rate(before.1, .Value(row.counters.tx_bytes), elapsed)) })
+        kept.push(row.clone())
+    }
+    s.interfaces = kept
+    out
+}
+
+priv fn bits(bytes: Gauge) -> Gauge {
+    match bytes { .Value(n) => .Value(n.saturating_mul(8)), other => other }
+}
+
+priv fn read_temperature() -> Gauge needs { CounterFiles } {
+    let .Some(zones) = CounterFiles.names("/sys/class/thermal", 64) else { return .Unavailable(.NotExposed) }
+    let hottest: Gauge = .Unavailable(.NotExposed)
+    for zone in zones {
+        if !zone.starts_with("thermal_zone") { continue }
+        // Below zero or beyond any chip means that no sensor is connected.
+        if read_number("/sys/class/thermal/${zone}/temp") is .Value(n) && n > 0 && n < 150_000 {
+            hottest = .Value(std.num.max<u64>(n, hottest.get() ?? 0))
+        }
+    }
+    hottest
+}
+
+priv fn read_clock(cores: u64) -> Gauge needs { CounterFiles } {
+    let slowest: Gauge = .Unavailable(.NotExposed)
+    for core in 0..std.num.min<u64>(cores, 16) {
+        let dir = "/sys/devices/system/cpu/cpu${core}/cpufreq"
+        let .Value(now) = read_number("${dir}/scaling_cur_freq") else { return slowest }
+        let .Value(top) = read_number("${dir}/cpuinfo_max_freq") else { return slowest }
+        if top == 0 { return .Unavailable(.Garbled) }
+        slowest = .Value(std.num.min<u64>(share_permille(now, top).to_u64(), slowest.get() ?? 1_000))
+    }
+    slowest
+}
+
+/// `volumes` are directories, in an order the caller keeps. A directory that is
+/// new to the list has no rates yet.
+pub fn HostSampler.sample(mut s: HostSampler, now_ns: u64, volumes: [str]) -> HostSample needs { CounterFiles } {
+    let elapsed = if s.at_ns is .Some(at) { now_ns.saturating_sub(at) } else { 0 }
+    let missing: Gauge = .Unavailable(.NotExposed)
+    let system = missing
+    if counter_text("/proc/stat", 1_048_576) is .Some(text) {
+        let found = parse_proc_stat(text).aggregate
+        system = match (s.cpu, found) {
+            (_, .None) => .Unavailable(.Garbled),
+            (.Some(a), .Some(b)) if b.total > a.total => .Value(cpu_busy_permille_times(a, b).to_u64()),
+            _ => .Unavailable(.FirstSample),
+        }
+        s.cpu = found
+    } else { s.cpu = .None }
+    let process = missing
+    if counter_text("/proc/self/stat", 4_096) is .Some(text) {
+        let ticks = proc_stat_cpu_ticks(text)
+        process = match (s.process, ticks) {
+            (_, .None) => .Unavailable(.Garbled),
+            (.Some(a), .Some(b)) => match core_share(a, b, elapsed) { .Value(n) => .Value(std.num.min<u64>(n / s.cores, 1_000)), other => other },
+            _ => .Unavailable(.FirstSample),
+        }
+        s.process = ticks
+    } else { s.process = .None }
+    let (threads, thread_count, show) = read_threads(mut s, elapsed)
+    let (children, child_share) = read_children(mut s, now_ns, elapsed)
+    let resident = match counter_text("/proc/self/status", 16_384) { .Some(text) => gauge_of(labelled_kib(text, "VmRSS")), .None => missing }
+    // This one walks the page tables, so it is read far less often.
+    let stale = match s.proportional_ns { .Some(at) => now_ns.saturating_sub(at) >= 30_000_000_000, .None => true }
+    if stale {
+        s.proportional = match counter_text("/proc/self/smaps_rollup", 16_384) { .Some(text) => gauge_of(labelled_kib(text, "Pss")), .None => missing }
+        s.proportional_ns = .Some(now_ns)
+    }
+    let (total, available) = (missing, missing)
+    if counter_text("/proc/meminfo", 16_384) is .Some(text) {
+        total = gauge_of(labelled_kib(text, "MemTotal"))
+        available = gauge_of(labelled_kib(text, "MemAvailable"))
+        if total is .Value(t) && available is .Value(a) && a > t { available = .Unavailable(.Garbled) }
+    }
+    let container = read_container()
+    let disks = read_volumes(mut s, volumes, now_ns, elapsed)
+    let interfaces = read_interfaces(mut s, elapsed)
+    let resent = match counter_text("/proc/net/snmp") { .Some(text) => gauge_of(parse_snmp(text, "Tcp", "RetransSegs")), .None => missing }
+    let retransmits = gauge_rate(s.retransmits, resent, elapsed)
+    s.retransmits = resent
+    let open: Gauge = match CounterFiles.names("/proc/self/fd", 1_048_576) { .Some(found) => .Value(found.len()), .None => missing }
+    let limit = match counter_text("/proc/self/limits", 16_384) { .Some(text) => gauge_of(parse_open_file_limit(text)), .None => missing }
+    s.at_ns = .Some(now_ns)
+    HostSample {
+        at_ms: now_ns / 1_000_000, system_permille: system, process_permille: process, cores: s.cores, show_thread_permille: show,
+        threads, thread_count, children, children_permille: child_share, resident_bytes: resident, proportional_bytes: s.proportional, memory_total: total, memory_available: available,
+        container_bytes: container.used, container_limit: container.limit, container_unlimited: container.unlimited,
+        out_of_memory_kills: container.kills, cpu_pressure: read_pressure("cpu"), memory_pressure: read_pressure("memory"),
+        io_pressure: read_pressure("io"), volumes: disks, interfaces, retransmits_per_second: retransmits, open_files: open,
+        open_file_limit: limit, temperature: read_temperature(), clock_permille: read_clock(s.cores),
+        // No vendor interface is bound, and a proxy would not be the GPU's load.
+        gpu_permille: .Unavailable(.NoReader),
+    }
+}
+
+/// The share of the memory this process may use: the container's limit where
+/// there is one, else the machine's.
+pub fn HostSample.memory_permille(s: HostSample) -> Gauge {
+    if s.container_limit is .Value(limit) && s.container_bytes is .Value(used) { return .Value(share_permille(used, limit).to_u64()) }
+    if s.memory_total is .Value(total) && s.memory_available is .Value(left) {
+        return .Value(share_permille(total.saturating_sub(left), total).to_u64())
+    }
+    if !s.memory_total.is_known() { s.memory_total } else { .Unavailable(s.memory_available.reason()) }
+}

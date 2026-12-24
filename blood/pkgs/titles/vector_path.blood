@@ -1,0 +1,830 @@
+namespace freemix.titles
+
+// Outlines for masks and drawings: path grammar, transforms, flattening and
+// strokes. Everything ends as straight edges for `cover_edges`. Curves are
+// flattened to within `VECTOR_TOLERANCE` canvas pixels, and every list is
+// bounded, so a hostile path costs a typed error rather than memory.
+
+/// Why a path or drawing was refused.
+@derive(Eq, Show, std.Json)
+pub enum SvgError {
+    Malformed { detail: str }
+    Unsupported { detail: str }
+    /// Scripts, event handlers and anything outside the document.
+    Unsafe { detail: str }
+    Limit { detail: str }
+}
+
+fn svg_bad(detail: str) -> SvgError { SvgError.Malformed { detail: detail.clone() } }
+
+fn svg_big(detail: str) -> SvgError { SvgError.Limit { detail: detail.clone() } }
+
+const VECTOR_TOLERANCE: f64 = 0.02
+/// Commands one path or drawing may hold.
+const MAX_VECTOR_SEGMENTS: u64 = 65_536
+/// Straight edges one part may flatten to.
+const MAX_VECTOR_EDGES: u64 = 262_144
+const MAX_VECTOR_NUMBER: f64 = 1_000_000_000.0
+
+/// Maps `(x, y)` to `(a x + c y + e, b x + d y + f)`.
+@derive(Copy)
+struct Affine {
+    a: f64
+    b: f64
+    c: f64
+    d: f64
+    e: f64
+    f: f64
+}
+
+fn Affine.new(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> Affine { Affine { a, b, c, d, e, f } }
+
+fn Affine.identity() -> Affine { Affine.new(1.0, 0.0, 0.0, 1.0, 0.0, 0.0) }
+
+/// `t` after `first`.
+fn Affine.after(t: Affine, first: Affine) -> Affine {
+    Affine.new(
+        t.a * first.a + t.c * first.b, t.b * first.a + t.d * first.b,
+        t.a * first.c + t.c * first.d, t.b * first.c + t.d * first.d,
+        t.a * first.e + t.c * first.f + t.e, t.b * first.e + t.d * first.f + t.f,
+    )
+}
+
+fn Affine.sane(t: Affine) -> bool {
+    for v in [t.a, t.b, t.c, t.d, t.e, t.f] { if !(std.f64.abs(v) <= 1.0e12) { return false } }
+    true
+}
+
+fn Affine.at(t: Affine, p: VectorPoint) -> VectorPoint {
+    VectorPoint { x: t.a * p.x + t.c * p.y + t.e, y: t.b * p.x + t.d * p.y + t.f }
+}
+
+fn Affine.inverse(t: Affine) -> Option<Affine> {
+    let det = t.a * t.d - t.b * t.c
+    if !(std.f64.abs(det) > 1.0e-18) { return .None }
+    let a = t.d / det
+    let b = 0.0 - t.b / det
+    let c = 0.0 - t.c / det
+    let d = t.a / det
+    let out = Affine.new(a, b, c, d, 0.0 - (a * t.e + c * t.f), 0.0 - (b * t.e + d * t.f))
+    if out.sane() { .Some(out) } else { .None }
+}
+
+/// The most the transform lengthens any direction.
+fn Affine.stretch(t: Affine) -> f64 {
+    let p = std.f64.hypot(t.a + t.d, t.b - t.c)
+    let q = std.f64.hypot(t.a - t.d, t.b + t.c)
+    std.f64.max((p + q) / 2.0, 1.0e-9)
+}
+
+@derive(Copy)
+struct VectorPoint {
+    x: f64
+    y: f64
+}
+
+@derive(Copy)
+enum PathSeg {
+    Move { x: f64, y: f64 }
+    Line { x: f64, y: f64 }
+    Cubic { x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64 }
+    Close
+}
+
+fn add_seg(mut out: Vec<PathSeg>, seg: PathSeg) fails { SvgError } {
+    if out.len() >= MAX_VECTOR_SEGMENTS { fail svg_big("a path has more than ${MAX_VECTOR_SEGMENTS} segments") }
+    out.push(seg)
+}
+
+/// An elliptical arc from angle `from` through `sweep`, as cubics of at most
+/// an eighth of a turn: off by less than 5 parts in a million of the radius.
+fn add_arc(mut out: Vec<PathSeg>, cx: f64, cy: f64, rx: f64, ry: f64, phi: f64, from: f64, sweep: f64) fails { SvgError } {
+    let parts = std.num.max(std.f64.ceil(std.f64.abs(sweep) / (std.f64.PI / 4.0) - 1.0e-9).to_u64(), 1)
+    let step = sweep / parts.to_f64()
+    let k = 4.0 / 3.0 * std.f64.tan(step / 4.0)
+    let t = Affine.new(std.f64.cos(phi), std.f64.sin(phi), 0.0 - std.f64.sin(phi), std.f64.cos(phi), cx, cy)
+    for i in 0..parts {
+        let a = from + step * i.to_f64()
+        let b = from + step * (i + 1).to_f64()
+        let p1 = t.at(VectorPoint { x: rx * (std.f64.cos(a) - k * std.f64.sin(a)), y: ry * (std.f64.sin(a) + k * std.f64.cos(a)) })
+        let p2 = t.at(VectorPoint { x: rx * (std.f64.cos(b) + k * std.f64.sin(b)), y: ry * (std.f64.sin(b) - k * std.f64.cos(b)) })
+        let p3 = t.at(VectorPoint { x: rx * std.f64.cos(b), y: ry * std.f64.sin(b) })
+        add_seg(mut out, .Cubic { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, x: p3.x, y: p3.y })?
+    }
+}
+
+fn add_ellipse(mut out: Vec<PathSeg>, cx: f64, cy: f64, rx: f64, ry: f64) fails { SvgError } {
+    add_seg(mut out, .Move { x: cx + rx, y: cy })?
+    add_arc(mut out, cx, cy, rx, ry, 0.0, 0.0, std.f64.PI * 2.0)?
+    add_seg(mut out, .Close)?
+}
+
+fn add_rect(mut out: Vec<PathSeg>, x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) fails { SvgError } {
+    let r = x + w
+    let b = y + h
+    if rx <= 0.0 || ry <= 0.0 {
+        add_seg(mut out, .Move { x, y })?
+        add_seg(mut out, .Line { x: r, y })?
+        add_seg(mut out, .Line { x: r, y: b })?
+        add_seg(mut out, .Line { x, y: b })?
+    } else {
+        let q = std.f64.PI / 2.0
+        add_seg(mut out, .Move { x: x + rx, y })?
+        add_seg(mut out, .Line { x: r - rx, y })?
+        add_arc(mut out, r - rx, y + ry, rx, ry, 0.0, 0.0 - q, q)?
+        add_seg(mut out, .Line { x: r, y: b - ry })?
+        add_arc(mut out, r - rx, b - ry, rx, ry, 0.0, 0.0, q)?
+        add_seg(mut out, .Line { x: x + rx, y: b })?
+        add_arc(mut out, x + rx, b - ry, rx, ry, 0.0, q, q)?
+        add_seg(mut out, .Line { x, y: y + ry })?
+        add_arc(mut out, x + rx, y + ry, rx, ry, 0.0, 2.0 * q, q)?
+    }
+    add_seg(mut out, .Close)?
+}
+
+// ------------------------------- reading -------------------------------
+
+/// Numbers separated by spaces and commas, and what stands between them.
+struct NumberReader {
+    data: Vec<u8>
+    at: u64
+}
+
+fn NumberReader.new(text: str) -> NumberReader { NumberReader { data: std.bytes.of_str(text), at: 0 } }
+
+fn NumberReader.space(mut r: NumberReader) {
+    while r.at < r.data.len() && (xaml_space(r.data[r.at]) || r.data[r.at] == 12) { r.at += 1 }
+}
+
+fn NumberReader.done(mut r: NumberReader) -> bool {
+    r.space()
+    r.at >= r.data.len()
+}
+
+/// Skips spaces and at most one comma.
+fn NumberReader.gap(mut r: NumberReader) {
+    r.space()
+    if r.at < r.data.len() && r.data[r.at] == 44 {
+        r.at += 1
+        r.space()
+    }
+}
+
+fn NumberReader.digit(r: NumberReader, at: u64) -> bool { at < r.data.len() && r.data[at] >= 48 && r.data[at] <= 57 }
+
+/// One number, without the separator after it.
+fn NumberReader.bare(mut r: NumberReader) -> f64 fails { SvgError } {
+    r.space()
+    let i = r.at
+    let n = r.data.len()
+    let negative = i < n && r.data[i] == 45
+    if i < n && (r.data[i] == 45 || r.data[i] == 43) { i += 1 }
+    let value: f64 = 0.0
+    let digits: u64 = 0
+    let shift: f64 = 0.0
+    while r.digit(i) {
+        value = value * 10.0 + (r.data[i] - 48).to_f64()
+        digits += 1
+        i += 1
+    }
+    if i < n && r.data[i] == 46 {
+        i += 1
+        while r.digit(i) {
+            // Digits past the precision of a float change nothing.
+            if shift > -17.0 {
+                value = value * 10.0 + (r.data[i] - 48).to_f64()
+                shift -= 1.0
+            }
+            digits += 1
+            i += 1
+        }
+    }
+    if digits == 0 { fail svg_bad("a number is missing or malformed") }
+    if i < n && (r.data[i] == 101 || r.data[i] == 69) {
+        let j = i + 1
+        let down = j < n && r.data[j] == 45
+        if j < n && (r.data[j] == 45 || r.data[j] == 43) { j += 1 }
+        if r.digit(j) {
+            let power: f64 = 0.0
+            while r.digit(j) {
+                power = std.f64.min(power * 10.0 + (r.data[j] - 48).to_f64(), 400.0)
+                j += 1
+            }
+            shift = if down { shift - power } else { shift + power }
+            i = j
+        }
+    }
+    if value != 0.0 && shift < 0.0 { value = value / std.f64.pow(10.0, 0.0 - shift) }
+    if value != 0.0 && shift > 0.0 { value = value * std.f64.pow(10.0, shift) }
+    if !(value <= MAX_VECTOR_NUMBER) { fail svg_big("a number is too large") }
+    r.at = i
+    if negative { 0.0 - value } else { value }
+}
+
+fn NumberReader.next(mut r: NumberReader) -> f64 fails { SvgError } {
+    let value = r.bare()?
+    r.gap()
+    value
+}
+
+/// An arc flag: one digit, which needs no separator after it.
+fn NumberReader.flag(mut r: NumberReader) -> bool fails { SvgError } {
+    r.space()
+    if r.at >= r.data.len() || (r.data[r.at] != 48 && r.data[r.at] != 49) { fail svg_bad("an arc flag must be 0 or 1") }
+    let set = r.data[r.at] == 49
+    r.at += 1
+    r.gap()
+    set
+}
+
+/// The end-point form of an arc, as SVG 1.1 appendix F.6 resolves it.
+fn add_arc_to(mut out: Vec<PathSeg>, from: VectorPoint, radius_x: f64, radius_y: f64, degrees: f64, large: bool, sweep: bool, to: VectorPoint) fails { SvgError } {
+    if from.x == to.x && from.y == to.y { return }
+    let rx = std.f64.abs(radius_x)
+    let ry = std.f64.abs(radius_y)
+    if rx < 1.0e-9 || ry < 1.0e-9 { return add_seg(mut out, .Line { x: to.x, y: to.y })? }
+    let phi = degrees * std.f64.PI / 180.0
+    let cos = std.f64.cos(phi)
+    let sin = std.f64.sin(phi)
+    let hx = (from.x - to.x) / 2.0
+    let hy = (from.y - to.y) / 2.0
+    // Half the chord, on the unit circle.
+    let ux = (cos * hx + sin * hy) / rx
+    let uy = (cos * hy - sin * hx) / ry
+    let span = ux * ux + uy * uy
+    if span > 1.0 {
+        // Radii too short to reach grow until they do.
+        let grow = std.f64.sqrt(span)
+        rx = rx * grow
+        ry = ry * grow
+        ux = ux / grow
+        uy = uy / grow
+        span = 1.0
+    }
+    if span < 1.0e-24 { return add_seg(mut out, .Line { x: to.x, y: to.y })? }
+    let k = std.f64.sqrt((1.0 - span) / span)
+    if large == sweep { k = 0.0 - k }
+    let cx = k * uy
+    let cy = 0.0 - k * ux
+    let start = std.f64.atan2(uy - cy, ux - cx)
+    let turn = std.f64.atan2(0.0 - uy - cy, 0.0 - ux - cx) - start
+    let full = std.f64.PI * 2.0
+    if sweep && turn < 0.0 { turn += full }
+    if !sweep && turn > 0.0 { turn -= full }
+    let ox = (from.x + to.x) / 2.0 + cos * rx * cx - sin * ry * cy
+    let oy = (from.y + to.y) / 2.0 + sin * rx * cx + cos * ry * cy
+    add_arc(mut out, ox, oy, rx, ry, phi, start, turn)?
+    // The next command starts exactly where this one was told to end.
+    if out[out.len() - 1] is .Cubic { x1, y1, x2, y2, .. } {
+        out[out.len() - 1] = .Cubic { x1, y1, x2, y2, x: to.x, y: to.y }
+    }
+}
+
+/// The whole path grammar: absolute and relative commands, implicit repeats,
+/// smooth curves and arcs. An empty path or `none` draws nothing.
+fn parse_path(text: str) -> Vec<PathSeg> fails { SvgError } {
+    let out: Vec<PathSeg> = []
+    let r = NumberReader.new(text)
+    if text.trim() == "none" { return out }
+    let cmd: u8 = 0
+    let at = VectorPoint { x: 0.0, y: 0.0 }
+    let start = at
+    // The last control point, and which kind of curve it belongs to.
+    let control = at
+    let curve: u8 = 0
+    let open = false
+    while !r.done() {
+        let b = r.data[r.at]
+        let letter = std.text.ascii_lower(b)
+        if letter >= 97 && letter <= 122 {
+            cmd = b
+            r.at += 1
+        } else if cmd == 0 || cmd == 122 || cmd == 90 {
+            fail svg_bad("path data must start with a command")
+        }
+        let op = std.text.ascii_lower(cmd)
+        if out.is_empty() && op != 109 { fail svg_bad("a path must start with a move") }
+        let base = if cmd >= 97 { at } else { VectorPoint { x: 0.0, y: 0.0 } }
+        if op == 122 {
+            add_seg(mut out, .Close)?
+            at = start
+            open = false
+            curve = 0
+            continue
+        }
+        if op == 109 {
+            at = VectorPoint { x: base.x + r.next()?, y: base.y + r.next()? }
+            start = at
+            add_seg(mut out, .Move { x: at.x, y: at.y })?
+            open = true
+            curve = 0
+            // Further pairs are lines.
+            cmd = if cmd == 109 { 108 } else { 76 }
+            continue
+        }
+        // After a close, drawing goes on from where the shape began.
+        if !open {
+            add_seg(mut out, .Move { x: at.x, y: at.y })?
+            open = true
+        }
+        match op {
+            // l, h, v
+            108 | 104 | 118 => {
+                if op != 118 { at.x = base.x + r.next()? }
+                if op != 104 { at.y = base.y + r.next()? }
+                add_seg(mut out, .Line { x: at.x, y: at.y })?
+                curve = 0
+            }
+            // c, s
+            99 | 115 => {
+                let first = if curve == 99 { VectorPoint { x: 2.0 * at.x - control.x, y: 2.0 * at.y - control.y } } else { at }
+                if op == 99 { first = VectorPoint { x: base.x + r.next()?, y: base.y + r.next()? } }
+                control = VectorPoint { x: base.x + r.next()?, y: base.y + r.next()? }
+                at = VectorPoint { x: base.x + r.next()?, y: base.y + r.next()? }
+                add_seg(mut out, .Cubic { x1: first.x, y1: first.y, x2: control.x, y2: control.y, x: at.x, y: at.y })?
+                curve = 99
+            }
+            // q, t
+            113 | 116 => {
+                control = if curve == 113 { VectorPoint { x: 2.0 * at.x - control.x, y: 2.0 * at.y - control.y } } else { at }
+                if op == 113 { control = VectorPoint { x: base.x + r.next()?, y: base.y + r.next()? } }
+                let to = VectorPoint { x: base.x + r.next()?, y: base.y + r.next()? }
+                add_seg(mut out, .Cubic {
+                    x1: at.x + (control.x - at.x) * 2.0 / 3.0, y1: at.y + (control.y - at.y) * 2.0 / 3.0,
+                    x2: to.x + (control.x - to.x) * 2.0 / 3.0, y2: to.y + (control.y - to.y) * 2.0 / 3.0, x: to.x, y: to.y,
+                })?
+                at = to
+                curve = 113
+            }
+            // a
+            97 => {
+                let rx = r.next()?
+                let ry = r.next()?
+                let degrees = r.next()?
+                let large = r.flag()?
+                let sweep = r.flag()?
+                let to = VectorPoint { x: base.x + r.next()?, y: base.y + r.next()? }
+                add_arc_to(mut out, at, rx, ry, degrees, large, sweep, to)?
+                at = to
+                curve = 0
+            }
+            _ => fail svg_bad("a path command is unknown")
+        }
+    }
+    out
+}
+
+// ------------------------------- flattening -------------------------------
+
+@derive(Copy)
+struct FlatPoint {
+    x: f64
+    y: f64
+    /// Inside a curve, where strokes always join round.
+    smooth: bool
+}
+
+struct FlatLine {
+    points: Vec<FlatPoint>
+    closed: bool
+}
+
+struct FlatPath {
+    lines: Vec<FlatLine>
+    /// Points in all lines.
+    count: u64
+    tolerance: f64
+}
+
+fn FlatPath.push(mut p: FlatPath, x: f64, y: f64, smooth: bool) fails { SvgError } {
+    if p.count >= MAX_VECTOR_EDGES { fail svg_big("a path has too much detail to draw") }
+    p.count += 1
+    let last = p.lines.len() - 1
+    p.lines[last].points.push(FlatPoint { x, y, smooth })
+}
+
+fn curve_steps(wanted: f64) -> u64 fails { SvgError } {
+    if !(wanted <= MAX_VECTOR_EDGES.to_f64()) { fail svg_big("a path has too much detail to draw") }
+    std.num.max(std.f64.ceil(wanted).to_u64(), 1)
+}
+
+/// Lines in the path's own units, fine enough once stretched by `scale`.
+fn flatten_path(segs: [PathSeg], scale: f64) -> FlatPath fails { SvgError } {
+    let out = FlatPath { lines: [], count: 0, tolerance: VECTOR_TOLERANCE / scale }
+    let at = VectorPoint { x: 0.0, y: 0.0 }
+    for seg in segs {
+        match seg {
+            .Move { x, y } => {
+                out.lines.push(FlatLine { points: [], closed: false })
+                out.push(x, y, false)?
+                at = VectorPoint { x, y }
+            }
+            .Line { x, y } => {
+                out.push(x, y, false)?
+                at = VectorPoint { x, y }
+            }
+            .Cubic { x1, y1, x2, y2, x, y } => {
+                let bend = std.f64.max(std.f64.hypot(at.x - 2.0 * x1 + x2, at.y - 2.0 * y1 + y2),
+                    std.f64.hypot(x1 - 2.0 * x2 + x, y1 - 2.0 * y2 + y))
+                let steps = curve_steps(std.f64.sqrt(0.75 * bend / out.tolerance))?
+                for i in 1..steps {
+                    let t = i.to_f64() / steps.to_f64()
+                    let u = 1.0 - t
+                    let a = u * u * u
+                    let b = 3.0 * u * u * t
+                    let c = 3.0 * u * t * t
+                    let d = t * t * t
+                    out.push(a * at.x + b * x1 + c * x2 + d * x, a * at.y + b * y1 + c * y2 + d * y, true)?
+                }
+                out.push(x, y, false)?
+                at = VectorPoint { x, y }
+            }
+            .Close => {
+                let last = out.lines.len() - 1
+                out.lines[last].closed = true
+            }
+        }
+    }
+    out
+}
+
+/// Collects edges in canvas pixels.
+struct EdgeList {
+    edges: Vec<GlyphEdge>
+}
+
+fn EdgeList.add(mut list: EdgeList, p: VectorPoint, q: VectorPoint) fails { SvgError } {
+    for v in [p.x, p.y, q.x, q.y] { if !(std.f64.abs(v) <= MAX_VECTOR_NUMBER) { fail svg_big("a shape is too large to draw") } }
+    if list.edges.len() >= MAX_VECTOR_EDGES * 4 { fail svg_big("a path has too much detail to draw") }
+    list.edges.push(GlyphEdge { x0: p.x, y0: p.y, x1: q.x, y1: q.y })
+}
+
+fn EdgeList.fill(mut list: EdgeList, path: FlatPath, t: Affine) fails { SvgError } {
+    for line in path.lines {
+        let n = line.points.len()
+        if n < 3 { continue }
+        for i in 0..n {
+            let p = line.points[i]
+            let q = line.points[(i + 1) % n]
+            list.add(t.at(VectorPoint { x: p.x, y: p.y }), t.at(VectorPoint { x: q.x, y: q.y }))?
+        }
+    }
+}
+
+// ------------------------------- strokes -------------------------------
+
+@derive(Copy, Eq)
+enum StrokeCap { Butt, Round, Square }
+
+@derive(Copy, Eq)
+enum StrokeJoin { Miter, Round, Bevel }
+
+struct VectorStroke {
+    width: f64
+    cap: StrokeCap
+    join: StrokeJoin
+    miter: f64
+    /// Lengths on and off in turn; empty for a solid line.
+    dashes: Vec<f64>
+    dash_offset: f64
+}
+
+/// Cuts every line into its dashes. Each dash is a line with two caps.
+fn FlatPath.dashed(path: FlatPath, stroke: VectorStroke) -> FlatPath fails { SvgError } {
+    let total: f64 = 0.0
+    for d in stroke.dashes { total += d }
+    let out = FlatPath { lines: [], count: 0, tolerance: path.tolerance }
+    // An odd pattern runs twice, so what was on is off the second time.
+    let slots: u64 = if stroke.dashes.len() % 2 == 1 { stroke.dashes.len() * 2 } else { stroke.dashes.len() }
+    let round = if stroke.dashes.len() % 2 == 1 { total * 2.0 } else { total }
+    for line in path.lines {
+        let slot: u64 = 0
+        let left = std.f64.rem_euclid(stroke.dash_offset, round)
+        while slot + 1 < slots && left >= stroke.dashes[slot % stroke.dashes.len()] {
+            left -= stroke.dashes[slot % stroke.dashes.len()]
+            slot += 1
+        }
+        let room = stroke.dashes[slot % stroke.dashes.len()] - left
+        let on = slot % 2 == 0
+        let n = line.points.len()
+        if on {
+            out.lines.push(FlatLine { points: [], closed: false })
+            out.push(line.points[0].x, line.points[0].y, false)?
+        }
+        let ends: u64 = if line.closed { n + 1 } else { n }
+        for i in 1..ends {
+            let p = line.points[i - 1]
+            let q = line.points[i % n]
+            let length = std.f64.hypot(q.x - p.x, q.y - p.y)
+            if length == 0.0 { continue }
+            let done: f64 = 0.0
+            while length - done > room {
+                done += room
+                let x = p.x + (q.x - p.x) * done / length
+                let y = p.y + (q.y - p.y) * done / length
+                if !on { out.lines.push(FlatLine { points: [], closed: false }) }
+                out.push(x, y, false)?
+                on = !on
+                slot = (slot + 1) % slots
+                room = stroke.dashes[slot % stroke.dashes.len()]
+            }
+            room -= length - done
+            if on { out.push(q.x, q.y, q.smooth)? }
+        }
+    }
+    out
+}
+
+/// One convex piece of a stroke, always wound the same way, so that filling
+/// all pieces by the nonzero rule gives their union.
+fn EdgeList.piece(mut list: EdgeList, poly: [VectorPoint], t: Affine) fails { SvgError } {
+    let area: f64 = 0.0
+    let n = poly.len()
+    for i in 1..n - 1 {
+        area += (poly[i].x - poly[0].x) * (poly[i + 1].y - poly[0].y) - (poly[i].y - poly[0].y) * (poly[i + 1].x - poly[0].x)
+    }
+    for i in 0..n {
+        let p = t.at(poly[i])
+        let q = t.at(poly[(i + 1) % n])
+        if area >= 0.0 { list.add(p, q)? } else { list.add(q, p)? }
+    }
+}
+
+/// A round wedge about `p`, from offset `from` through `angle` radians.
+fn EdgeList.fan(mut list: EdgeList, p: VectorPoint, from: VectorPoint, angle: f64, tolerance: f64, t: Affine) fails { SvgError } {
+    let radius = std.f64.hypot(from.x, from.y)
+    let step = 2.0 * std.f64.acos(1.0 - std.f64.min(tolerance / radius, 0.29))
+    let steps = if step > 0.0 { curve_steps(std.f64.abs(angle) / step)? } else { fail svg_big("a stroke has too much detail to draw") }
+    let last = VectorPoint { x: p.x + from.x, y: p.y + from.y }
+    for i in 0..steps {
+        let turn = angle * (i + 1).to_f64() / steps.to_f64()
+        let sin = std.f64.sin(turn)
+        let cos = std.f64.cos(turn)
+        let next = VectorPoint { x: p.x + from.x * cos - from.y * sin, y: p.y + from.x * sin + from.y * cos }
+        list.piece([p, last, next], t)?
+        last = next
+    }
+}
+
+/// The end at `p`; `out` points away from the line and is half as long as the
+/// stroke is wide.
+fn EdgeList.cap(mut list: EdgeList, p: VectorPoint, out: VectorPoint, cap: StrokeCap, tolerance: f64, t: Affine) fails { SvgError } {
+    match cap {
+        .Butt => {}
+        .Round => list.fan(p, VectorPoint { x: out.y, y: 0.0 - out.x }, std.f64.PI, tolerance, t)?
+        .Square => list.piece([
+            VectorPoint { x: p.x + out.y, y: p.y - out.x },
+            VectorPoint { x: p.x + out.y + out.x, y: p.y - out.x + out.y },
+            VectorPoint { x: p.x - out.y + out.x, y: p.y + out.x + out.y },
+            VectorPoint { x: p.x - out.y, y: p.y + out.x },
+        ], t)?
+    }
+}
+
+fn EdgeList.stroke_line(mut list: EdgeList, line: FlatLine, stroke: VectorStroke, tolerance: f64, t: Affine) fails { SvgError } {
+    let half = stroke.width / 2.0
+    let points: Vec<FlatPoint> = []
+    for p in line.points {
+        let n = points.len()
+        if n > 0 && points[n - 1].x == p.x && points[n - 1].y == p.y {
+            if !p.smooth { points[n - 1].smooth = false }
+        } else { points.push(p) }
+    }
+    let n = points.len()
+    if line.closed && n > 1 && points[0].x == points[n - 1].x && points[0].y == points[n - 1].y {
+        points.truncate(n - 1)
+        n -= 1
+    }
+    if n == 1 {
+        // Only a line that goes nowhere on purpose leaves a dot.
+        if line.points.len() < 2 && !line.closed { return }
+        let p = VectorPoint { x: points[0].x, y: points[0].y }
+        list.cap(p, VectorPoint { x: half, y: 0.0 }, stroke.cap, tolerance, t)?
+        list.cap(p, VectorPoint { x: 0.0 - half, y: 0.0 }, stroke.cap, tolerance, t)?
+        return
+    }
+    let segments = if line.closed { n } else { n - 1 }
+    // Each direction, as long as half the stroke's width.
+    let ways: Vec<VectorPoint> = []
+    for i in 0..segments {
+        let p = points[i]
+        let q = points[(i + 1) % n]
+        let length = std.f64.hypot(q.x - p.x, q.y - p.y)
+        let dx = (q.x - p.x) / length * half
+        let dy = (q.y - p.y) / length * half
+        ways.push(VectorPoint { x: dx, y: dy })
+        list.piece([
+            VectorPoint { x: p.x - dy, y: p.y + dx }, VectorPoint { x: q.x - dy, y: q.y + dx },
+            VectorPoint { x: q.x + dy, y: q.y - dx }, VectorPoint { x: p.x + dy, y: p.y - dx },
+        ], t)?
+    }
+    for i in 0..segments {
+        if i == 0 && !line.closed { continue }
+        let a = ways[(i + segments - 1) % segments]
+        let b = ways[i]
+        let p = VectorPoint { x: points[i].x, y: points[i].y }
+        let cross = (a.x * b.y - a.y * b.x) / (half * half)
+        let dot = (a.x * b.x + a.y * b.y) / (half * half)
+        if cross == 0.0 && dot > 0.0 { continue }
+        // The outer side of the turn.
+        let side: f64 = if cross > 0.0 { -1.0 } else { 1.0 }
+        let one = VectorPoint { x: 0.0 - a.y * side, y: a.x * side }
+        let two = VectorPoint { x: 0.0 - b.y * side, y: b.x * side }
+        if points[i].smooth || stroke.join == .Round {
+            list.fan(p, one, std.f64.atan2(cross, dot), tolerance, t)?
+            continue
+        }
+        let from = VectorPoint { x: p.x + one.x, y: p.y + one.y }
+        let to = VectorPoint { x: p.x + two.x, y: p.y + two.y }
+        if stroke.join == .Miter && 1.0 + dot > 1.0e-12 && 2.0 / (1.0 + dot) <= stroke.miter * stroke.miter {
+            let tip = VectorPoint { x: p.x + (one.x + two.x) / (1.0 + dot), y: p.y + (one.y + two.y) / (1.0 + dot) }
+            list.piece([p, from, tip, to], t)?
+        } else {
+            list.piece([p, from, to], t)?
+        }
+    }
+    if !line.closed {
+        let a = ways[0]
+        let b = ways[segments - 1]
+        list.cap(VectorPoint { x: points[0].x, y: points[0].y }, VectorPoint { x: 0.0 - a.x, y: 0.0 - a.y }, stroke.cap, tolerance, t)?
+        list.cap(VectorPoint { x: points[n - 1].x, y: points[n - 1].y }, b, stroke.cap, tolerance, t)?
+    }
+}
+
+fn EdgeList.stroke(mut list: EdgeList, path: FlatPath, stroke: VectorStroke, t: Affine) fails { SvgError } {
+    let total: f64 = 0.0
+    for d in stroke.dashes { total += d }
+    if total > 0.0 {
+        for line in path.dashed(stroke)?.lines { list.stroke_line(line, stroke, path.tolerance, t)? }
+    } else {
+        for line in path.lines { list.stroke_line(line, stroke, path.tolerance, t)? }
+    }
+}
+
+// ------------------------------- coverage -------------------------------
+
+/// Whole pixels from `x0, y0` up to but not including `x1, y1`.
+@derive(Copy, Eq, Show)
+struct PixelBox {
+    x0: i64
+    y0: i64
+    x1: i64
+    y1: i64
+}
+
+fn PixelBox.is_empty(b: PixelBox) -> bool { b.x0 >= b.x1 || b.y0 >= b.y1 }
+
+fn PixelBox.width(b: PixelBox) -> u64 { if b.x1 > b.x0 { (b.x1 - b.x0).to_u64() } else { 0 } }
+
+fn PixelBox.height(b: PixelBox) -> u64 { if b.y1 > b.y0 { (b.y1 - b.y0).to_u64() } else { 0 } }
+
+fn PixelBox.area(b: PixelBox) -> u64 { b.width() * b.height() }
+
+fn PixelBox.and(b: PixelBox, o: PixelBox) -> PixelBox {
+    PixelBox { x0: std.num.max(b.x0, o.x0), y0: std.num.max(b.y0, o.y0), x1: std.num.min(b.x1, o.x1), y1: std.num.min(b.y1, o.y1) }
+}
+
+fn PixelBox.grown(b: PixelBox, by: i64) -> PixelBox { PixelBox { x0: b.x0 - by, y0: b.y0 - by, x1: b.x1 + by, y1: b.y1 + by } }
+
+/// The pixels the edges can touch; empty for no edges.
+fn edge_box(edges: [GlyphEdge]) -> PixelBox {
+    if edges.len() == 0 { return PixelBox { x0: 0, y0: 0, x1: 0, y1: 0 } }
+    let x0 = edges[0].x0
+    let y0 = edges[0].y0
+    let x1 = x0
+    let y1 = y0
+    for e in edges {
+        x0 = std.f64.min(x0, std.f64.min(e.x0, e.x1))
+        y0 = std.f64.min(y0, std.f64.min(e.y0, e.y1))
+        x1 = std.f64.max(x1, std.f64.max(e.x0, e.x1))
+        y1 = std.f64.max(y1, std.f64.max(e.y0, e.y1))
+    }
+    PixelBox { x0: std.f64.floor(x0).to_i64(), y0: std.f64.floor(y0).to_i64(), x1: std.f64.ceil(x1).to_i64(), y1: std.f64.ceil(y1).to_i64() }
+}
+
+const COVER_ROWS: u64 = 16
+const NO_EDGE: u64 = 0xffff_ffff
+
+@derive(Copy)
+struct ScanEdge {
+    /// Sample rows `from..to`, inside the box.
+    from: u64
+    to: u64
+    x: f64
+    step: f64
+    down: bool
+    next: u64
+}
+
+@derive(Copy)
+struct Crossing {
+    x: u64
+    down: bool
+    edge: u64
+}
+
+/// How much of each pixel of `box` lies inside the edges, 0 to 255. A pixel row
+/// is sampled on 16 lines, each measured to 1/256 pixel. `work` counts down
+/// and `None` means it ran out.
+fn cover_edges(edges: [GlyphEdge], box: PixelBox, even_odd: bool, mut work: u64) -> Option<Vec<u8>> {
+    let width = box.width()
+    let height = box.height()
+    if work < width * height + edges.len() { return .None }
+    work -= width * height + edges.len()
+    let out: Vec<u8> = Vec.filled(width * height, 0u8)
+    if width == 0 || height == 0 { return .Some(out) }
+    let left = box.x0.to_f64()
+    let top = box.y0.to_f64()
+    let rows = COVER_ROWS.to_f64()
+    let bottom = (height * COVER_ROWS).to_f64()
+    let list: Vec<ScanEdge> = []
+    let heads: Vec<u64> = Vec.filled(height, NO_EDGE)
+    for e in edges {
+        let down = e.y0 < e.y1
+        let hx = if down { e.x0 } else { e.x1 }
+        let hy = (if down { e.y0 } else { e.y1 }) - top
+        let lx = if down { e.x1 } else { e.x0 }
+        let ly = (if down { e.y1 } else { e.y0 }) - top
+        let from = std.f64.clamp(std.f64.ceil(hy * rows - 0.5), 0.0, bottom).to_u64()
+        let to = std.f64.clamp(std.f64.ceil(ly * rows - 0.5), 0.0, bottom).to_u64()
+        if from >= to { continue }
+        let slope = (lx - hx) / (ly - hy)
+        let row = from / COVER_ROWS
+        list.push(ScanEdge {
+            from, to, x: hx - left + ((from.to_f64() + 0.5) / rows - hy) * slope, step: slope / rows, down, next: heads[row],
+        })
+        heads[row] = list.len() - 1
+    }
+    let limit = (width * 256).to_f64()
+    let delta: Vec<i64> = Vec.filled(width + 2, 0i64)
+    let active: Vec<u64> = []
+    let crossed: Vec<Crossing> = []
+    let waiting: Vec<u64> = []
+    for y in 0..height {
+        let link = heads[y]
+        while link != NO_EDGE {
+            active.push(link)
+            link = list[link].next
+        }
+        if active.is_empty() { continue }
+        for k in y * COVER_ROWS..(y + 1) * COVER_ROWS {
+            if work < active.len() + 1 { return .None }
+            work -= active.len() + 1
+            crossed.clear()
+            waiting.clear()
+            for i in 0..active.len() {
+                let edge = active[i]
+                let e = list[edge]
+                if k >= e.to { continue }
+                if k < e.from {
+                    waiting.push(edge)
+                    continue
+                }
+                let x = std.f64.clamp((e.x + (k - e.from).to_f64() * e.step) * 256.0 + 0.5, 0.0, limit).to_u64()
+                let slot = crossed.len()
+                let moved = slot
+                crossed.push(Crossing { x, down: e.down, edge })
+                while slot > 0 && crossed[slot - 1].x > x {
+                    let other = crossed[slot - 1]
+                    crossed[slot] = other
+                    slot -= 1
+                }
+                crossed[slot] = Crossing { x, down: e.down, edge }
+                if work < moved - slot { return .None }
+                work -= moved - slot
+            }
+            // In this order the next row is almost sorted already.
+            active.clear()
+            for c in crossed { active.push(c.edge) }
+            for edge in waiting { active.push(edge) }
+            let winding: i64 = 0
+            for i in 0..crossed.len() {
+                let inside = if even_odd { winding % 2 != 0 } else { winding != 0 }
+                if inside { add_span(mut delta, crossed[i - 1].x, crossed[i].x) }
+                winding += if crossed[i].down { 1 } else { -1 }
+            }
+        }
+        let sum: i64 = 0
+        for x in 0..width {
+            sum += delta[x]
+            delta[x] = 0
+            if sum > 0 { out[y * width + x] = ((sum * 255 + 2_048) / 4_096).to_u8() }
+        }
+        delta[width] = 0
+        delta[width + 1] = 0
+    }
+    .Some(out)
+}
+
+/// Adds the stretch `a..b`, in 1/256 pixels, to the row's differences.
+fn add_span(mut delta: Vec<i64>, a: u64, b: u64) {
+    if a >= b { return }
+    let ia = a / 256
+    let ib = b / 256
+    let fa = (a % 256).to_i64()
+    let fb = (b % 256).to_i64()
+    delta[ia] = delta[ia] + 256 - fa
+    delta[ia + 1] = delta[ia + 1] + fa
+    delta[ib] = delta[ib] + fb - 256
+    delta[ib + 1] = delta[ib + 1] - fb
+}

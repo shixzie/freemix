@@ -1,0 +1,19 @@
+namespace freemixd_main
+
+/// The fixed part of an SRT output's status. Holds no address or secret.
+priv fn srt_stream_status(spec: freemix.live_sink.SinkSpec) -> Option<freemix.protocol.StreamSrtStatus> {
+    let .Srt { mode, latency_ms, passphrase, .. } = spec.target else { return .None }
+    let role: freemix.protocol.StreamSrtRole = match mode {
+        .Caller => .Caller, .Listener => .Listener, .Rendezvous => .Rendezvous,
+    }
+    .Some(freemix.protocol.StreamSrtStatus {
+        role, latency_ms: latency_ms.to_u32(), encrypted: passphrase.is_some(),
+        audio_tracks: if spec.tracks is .Some(t) { (t.tracks.len() + 1).to_u32() } else { 1 },
+    })
+}
+
+priv fn note_srt_queue(mut d: Destination) {
+    let .Some(link) = d.status.srt else { return }
+    link.queued_ms = (d.status.queued * 1000 * d.spec.fps_den / d.spec.fps_num).to_u32()
+    d.status.srt = .Some(link)
+}

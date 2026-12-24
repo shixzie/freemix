@@ -1,0 +1,449 @@
+namespace freemix.devices
+
+// One connection to a real PipeWire server and the node it carries: memory
+// that the server shares, the buffers in it, and the signals of each cycle.
+// The codec and the conversation are in `freemix.io`.
+//
+// The server and its other clients write to the shared memory at any time, so
+// every number read from it is checked at every use. Run this in a process of
+// its own: a server that stalls must not stall the show.
+
+priv const PWT_MAX_MEMORY: u64 = 1024
+priv const PWT_MAX_MIXES: u64 = 64
+priv const PWT_MAX_PEERS: u64 = 256
+/// The largest buffer that is mapped: an 8K picture with four bytes for each pixel.
+pub const PIPEWIRE_MAX_BUFFER: u64 = 8192 * 4320 * 4
+priv const PWT_NONE: u64 = freemix.io.PIPEWIRE_NONE
+
+// struct pw_node_activation, the part that both sides use. Its layout is fixed by the protocol.
+priv const ACT_STATUS: u64 = 0
+priv const ACT_RESULT: u64 = 8
+priv const ACT_PENDING: u64 = 16
+priv const ACT_SIGNALLED: u64 = 32
+priv const ACT_AWAKE: u64 = 40
+priv const ACT_FINISHED: u64 = 48
+priv const ACT_CLIENT_VERSION: u64 = 540
+priv const ACT_SERVER_VERSION: u64 = 544
+priv const ACT_ACTIVE_DRIVER: u64 = 548
+priv const ACT_FLAGS: u64 = 556
+priv const ACT_SIZE: u64 = 560
+
+@derive(Copy, Eq, Show)
+pub enum PipewireTrouble {
+    /// No server at that address, or no permission.
+    NoServer
+    /// The server ended the connection.
+    Closed
+    Protocol(freemix.io.PipewireFault)
+    System(PipewireSysError)
+}
+
+priv struct PwtMemory { id: u64, kind: u64, fd: i32 }
+priv struct PwtSlot { area: PipewireMap, data: PipewireMap, chunk: u64 }
+
+priv struct PwtMix {
+    port: u64
+    mix: u64
+    io: PipewireMap = PipewireMap {}
+    /// The areas for this cycle and the next one take turns.
+    twofold: bool = false
+    slots: Vec<PwtSlot> = []
+}
+
+priv struct PwtPeer { node: u64, signal: i32, activation: PipewireMap }
+
+/// What one link brought in one cycle.
+pub struct PipewireChunk { pub bytes: Vec<u8>, pub stride: u64 }
+
+pub struct PipewireStream {
+    pub client: freemix.io.PipewireClient
+    pub running: bool = false
+    pub cycles: u64 = 0
+    /// Cycles this process was too late for.
+    pub missed: u64 = 0
+    port: PipewirePort
+    sent: u64 = 0
+    wake: i32 = -1
+    answer: i32 = -1
+    activation: PipewireMap = PipewireMap {}
+    clock: PipewireMap = PipewireMap {}
+    memory: Vec<PwtMemory> = []
+    mixes: Vec<PwtMix> = []
+    peers: Vec<PwtPeer> = []
+    /// The buffer each output port writes next.
+    turns: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// Where the server of this session listens.
+pub fn pipewire_address() -> str needs { std.sys.Env } {
+    let name = std.sys.Env.var("PIPEWIRE_REMOTE") ?? "pipewire-0"
+    if name.starts_with("/") { return name }
+    let dir = std.sys.Env.var("PIPEWIRE_RUNTIME_DIR") ?? (std.sys.Env.var("XDG_RUNTIME_DIR") ?? "")
+    if dir.is_empty() { "" } else { "${dir}/${name}" }
+}
+
+/// Speaks PipeWire on a connected socket and takes it over, also when it fails.
+pub fn pipewire_adopt(fd: i32, props: [(str, str)]) -> PipewireStream needs { PipewireSys } fails { PipewireTrouble } {
+    let port = pipewire_port(fd) catch { e => { pipewire_close(fd); fail PipewireTrouble.System(e) } }
+    PipewireStream { client: freemix.io.PipewireClient.open(props), port }
+}
+
+pub fn pipewire_connect(address: str, props: [(str, str)]) -> PipewireStream
+    needs { PipewireSys, std.sys.Unix } fails { PipewireTrouble } {
+    if address.is_empty() { fail PipewireTrouble.NoServer }
+    let fd = std.sys.Unix.connect(address) catch { _ => fail PipewireTrouble.NoServer }
+    let raw = std.os.into_raw(move fd)
+    pipewire_adopt(raw, props)?
+}
+
+pub fn PipewireStream.close(mut s: PipewireStream) needs { PipewireSys } {
+    s.running = false
+    s.drop_node()
+    for m in s.memory { pipewire_close(m.fd) }
+    s.memory = []
+    for fd in s.client.inbox.fds { pipewire_close(fd) }
+    s.client.inbox.fds = []
+    s.port.shut()
+}
+
+priv fn PipewireStream.drop_node(mut s: PipewireStream) needs { PipewireSys } {
+    while s.mixes.len() > 0 { s.drop_mix(s.mixes.len() - 1) }
+    while s.peers.len() > 0 { s.drop_peer(s.peers.len() - 1) }
+    pipewire_close(s.wake)
+    pipewire_close(s.answer)
+    s.wake = -1
+    s.answer = -1
+    s.activation.close()
+    s.clock.close()
+}
+
+priv fn PipewireStream.drop_peer(mut s: PipewireStream, i: u64) needs { PipewireSys } {
+    s.peers[i].activation.close()
+    pipewire_close(s.peers[i].signal)
+    let _ = s.peers.try_remove(i)
+}
+
+priv fn PipewireStream.drop_slots(mut s: PipewireStream, i: u64) needs { PipewireSys } {
+    for slot in mut s.mixes[i].slots {
+        slot.area.close()
+        slot.data.close()
+    }
+    s.mixes[i].slots = []
+}
+
+priv fn PipewireStream.drop_mix(mut s: PipewireStream, i: u64) needs { PipewireSys } {
+    s.drop_slots(i)
+    s.mixes[i].io.close()
+    let _ = s.mixes.try_remove(i)
+}
+
+/// Adds what this connection waits for to `rows`, and answers where that begins.
+pub fn PipewireStream.watch(s: PipewireStream, mut rows: Vec<PipewireWait>) -> u64 {
+    let at = rows.len()
+    rows.push(PipewireWait { fd: s.port.fd, write: !s.client.outbox.is_empty() })
+    rows.push(PipewireWait { fd: s.wake })
+    at
+}
+
+/// After the wait: moves what the socket holds, without waiting. True when a cycle was signalled.
+pub fn PipewireStream.served(mut s: PipewireStream, rows: Vec<PipewireWait>, at: u64) -> bool
+    needs { PipewireSys } fails { PipewireTrouble } {
+    if rows[at].readable || rows[at].closed { s.receive()? }
+    s.flush()?
+    rows[at + 1].readable && rows[at + 1].fd == s.wake
+}
+
+priv fn PipewireStream.receive(mut s: PipewireStream) needs { PipewireSys } fails { PipewireTrouble } {
+    // Never more than the largest message and one read beyond it.
+    if s.client.inbox.bytes.len() > freemix.io.PIPEWIRE_MAX_MESSAGE + freemix.io.PIPEWIRE_HEADER { return }
+    s.port.receive(mut s.client.inbox.bytes, mut s.client.inbox.fds) catch {
+        PipewireSysError.Blocked => return,
+        PipewireSysError.Closed => fail PipewireTrouble.Closed,
+        e => fail PipewireTrouble.System(e),
+    }
+}
+
+pub fn PipewireStream.flush(mut s: PipewireStream) needs { PipewireSys } fails { PipewireTrouble } {
+    while !s.client.outbox.is_empty() {
+        let p = s.client.outbox[0]
+        let fds: Vec<i32> = if s.sent == 0 { p.fds.clone() } else { [] }
+        let n = s.port.send(p.bytes[s.sent..], fds) catch {
+            PipewireSysError.Blocked => {
+                // A server that reads nothing gets nothing more to hold.
+                if s.client.outbox.len() > 4096 { fail PipewireTrouble.Closed }
+                return
+            },
+            PipewireSysError.Closed => fail PipewireTrouble.Closed,
+            e => fail PipewireTrouble.System(e),
+        }
+        s.sent += n
+        if s.sent >= s.client.outbox[0].bytes.len() {
+            let _ = s.client.outbox.try_remove(0)
+            s.sent = 0
+        }
+    }
+}
+
+/// The next event the caller has to know about. Memory and signals are dealt with here.
+pub fn PipewireStream.next(mut s: PipewireStream) -> Option<freemix.io.PipewireEvent> needs { PipewireSys } fails { PipewireTrouble } {
+    loop {
+        let spare: Vec<i32> = []
+        let result = try s.client.next(mut spare)
+        for fd in spare { pipewire_close(fd) }
+        match result {
+            .Err(fault) => fail PipewireTrouble.Protocol(fault),
+            .Ok(.None) => return .None,
+            .Ok(.Some(event)) => if !s.absorb(event)? { return .Some(event.clone()) },
+        }
+        continue
+    }
+}
+
+priv fn PipewireStream.map(s: PipewireStream, area: freemix.io.PipewireArea, write: bool) -> PipewireMap
+    needs { PipewireSys } fails { PipewireTrouble } {
+    if area.size > PIPEWIRE_MAX_BUFFER { fail PipewireTrouble.System(.Memory) }
+    for m in s.memory {
+        // Only plain shared memory: a DMA buffer may not be readable by the processor at all.
+        if m.id == area.memory && m.kind == 2 {
+            return pipewire_map(m.fd, area.offset, area.size, write) catch { e => fail PipewireTrouble.System(e) }
+        }
+    }
+    fail PipewireTrouble.System(.Memory)
+}
+
+priv fn PipewireStream.mix(mut s: PipewireStream, port: u64, mix: u64) -> u64 fails { PipewireTrouble } {
+    for i in 0..s.mixes.len() { if s.mixes[i].port == port && s.mixes[i].mix == mix { return i } }
+    if s.mixes.len() >= PWT_MAX_MIXES { fail PipewireTrouble.Protocol(.TooMany { count: PWT_MAX_MIXES + 1 }) }
+    s.mixes.push(PwtMix { port, mix })
+    s.mixes.len() - 1
+}
+
+/// True when nobody else needs to see the event.
+priv fn PipewireStream.absorb(mut s: PipewireStream, event: freemix.io.PipewireEvent) -> bool
+    needs { PipewireSys } fails { PipewireTrouble } {
+    match event {
+        .Memory { id, kind, fd } => {
+            if s.memory.len() >= PWT_MAX_MEMORY {
+                pipewire_close(fd)
+                fail PipewireTrouble.Protocol(.TooMany { count: PWT_MAX_MEMORY + 1 })
+            }
+            s.forget(id)
+            s.memory.push(PwtMemory { id, kind, fd })
+            true
+        },
+        // What is mapped stays valid until it is unmapped.
+        .Forget { id } => { s.forget(id); true },
+        .Transport { wake, answer, activation } => {
+            s.drop_node()
+            s.wake = wake
+            s.answer = answer
+            if activation.size < ACT_SIZE { fail PipewireTrouble.Protocol(.Truncated) }
+            s.activation = s.map(activation, true)?
+            s.activation.store(ACT_CLIENT_VERSION, 1)
+            s.client.set_active(true)
+            true
+        },
+        .NodeArea { kind, area } => {
+            // The clock, or the position that begins with it.
+            if kind == 3 || kind == 7 {
+                s.clock.close()
+                if !area.is_none() { s.clock = s.map(area, true)? }
+                // The driver leaves this node out until it says whose clock it follows.
+                if kind == 7 { s.activation.store(ACT_ACTIVE_DRIVER, if area.is_none() { 0xffff_ffff } else { s.clock.load(4) }) }
+            }
+            true
+        },
+        .PortArea { port, mix, kind, area } => {
+            if kind != 1 && kind != 10 { return true }
+            let i = s.mix(port, mix)?
+            // Taking one kind away does not end the other.
+            if area.is_none() && s.mixes[i].twofold != (kind == 10) { return true }
+            s.mixes[i].io.close()
+            s.mixes[i].twofold = kind == 10
+            if !area.is_none() { s.mixes[i].io = s.map(area, true)? }
+            true
+        },
+        .Buffers { port, mix, rows } => { s.use_buffers(port, mix, rows)?; true },
+        .Peer { node, signal, activation } => {
+            for i in 0..s.peers.len() {
+                if s.peers[i].node == node { s.drop_peer(i); break }
+            }
+            if activation.is_none() || activation.size < ACT_SIZE || s.peers.len() >= PWT_MAX_PEERS {
+                pipewire_close(signal)
+                return true
+            }
+            let map = try s.map(activation, true)
+            match map {
+                .Ok(m) => s.peers.push(PwtPeer { node, signal, activation: m }),
+                .Err(trouble) => { pipewire_close(signal); fail trouble },
+            }
+            true
+        },
+        .Unmixed { port, mix } => {
+            for i in 0..s.mixes.len() {
+                if s.mixes[i].port == port && s.mixes[i].mix == mix { s.drop_mix(i); break }
+            }
+            true
+        },
+        .Command { id } => {
+            // 2 starts, 0 suspends and 1 pauses.
+            if id == 2 {
+                s.activation.store(ACT_STATUS, 3)
+                s.running = true
+            } else if id < 2 {
+                let owed = s.activation.load(ACT_STATUS) == 1
+                s.activation.store(ACT_STATUS, 4)
+                s.running = false
+                if owed { s.signal_peers(0) }
+            }
+            false
+        },
+        .Format { port, format } => {
+            if format.is_none() {
+                for i in 0..s.mixes.len() { if s.mixes[i].port == port { s.drop_slots(i) } }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn PipewireStream.forget(mut s: PipewireStream, id: u64) needs { PipewireSys } {
+    for i in 0..s.memory.len() {
+        if s.memory[i].id == id {
+            pipewire_close(s.memory[i].fd)
+            let _ = s.memory.try_remove(i)
+            return
+        }
+    }
+}
+
+priv fn PipewireStream.use_buffers(mut s: PipewireStream, port: u64, mix: u64, rows: Vec<freemix.io.PipewireBuffer>)
+    needs { PipewireSys } fails { PipewireTrouble } {
+    let i = s.mix(port, mix)?
+    s.drop_slots(i)
+    let output = if s.client.node is .Some(n) { n.output } else { false }
+    for r in rows {
+        let area = s.map(r.area, true)?
+        match (try s.map(r.data, output)) {
+            .Ok(data) => s.mixes[i].slots.push(PwtSlot { area, data, chunk: r.chunk }),
+            .Err(trouble) => { area.close(); fail trouble },
+        }
+    }
+}
+
+// ---- One cycle ----
+
+/// Call when `wait` said that a cycle was signalled. True when it is this node's turn: move the
+/// data of every port and then call `finish`, whatever happened.
+pub fn PipewireStream.begin(mut s: PipewireStream, now_ns: u64) -> bool needs { PipewireSys } {
+    let count = pipewire_signals(s.wake)
+    if count == 0 { return false }
+    s.missed += count - 1
+    if s.activation.load(ACT_STATUS) != 1 { return false }
+    s.activation.store(ACT_STATUS, 2)
+    s.activation.store_wide(ACT_AWAKE, now_ns)
+    s.cycles += 1
+    true
+}
+
+pub fn PipewireStream.finish(mut s: PipewireStream, now_ns: u64) needs { PipewireSys } {
+    let output = if s.client.node is .Some(n) { n.output } else { false }
+    // Have data, or need data.
+    s.activation.store(ACT_RESULT, if output { 2 } else { 1 })
+    s.activation.store_wide(ACT_FINISHED, now_ns)
+    // The server may have given this node up in the meantime, and its peers with it.
+    if s.activation.load(ACT_STATUS) != 2 { return }
+    s.activation.store(ACT_STATUS, 3)
+    // An asynchronous node is not waited for.
+    if s.activation.load(ACT_FLAGS) & 2 != 0 && s.activation.load(ACT_SERVER_VERSION) >= 1 { return }
+    s.signal_peers(now_ns)
+}
+
+priv fn PipewireStream.signal_peers(s: PipewireStream, now_ns: u64) needs { PipewireSys } {
+    for p in s.peers {
+        if p.activation.take_one(ACT_PENDING) != 0 { continue }
+        // Another node that finished at the same time may have been first.
+        if p.activation.load(ACT_SERVER_VERSION) >= 1 && p.activation.load(ACT_STATUS) != 0 { continue }
+        p.activation.store(ACT_STATUS, 1)
+        p.activation.store_wide(ACT_SIGNALLED, now_ns)
+        pipewire_signal(p.signal)
+    }
+}
+
+/// Samples in this cycle, and their rate. Zero before the server has given a clock.
+pub fn PipewireStream.quantum(s: PipewireStream) -> (u64, u64) needs { PipewireSys } {
+    let count = s.clock.load_wide(96)
+    if count > 65_536 { return (0, 0) }
+    (count, s.clock.load(84).to_u64())
+}
+
+priv fn PipewireStream.io_at(s: PipewireStream, i: u64) -> u64 needs { PipewireSys } {
+    if !s.mixes[i].twofold { return 0 }
+    let output = if s.client.node is .Some(n) { n.output } else { false }
+    ((s.clock.load(148).to_u64() + (if output { 1 } else { 0 })) & 1) * 8
+}
+
+/// What `port` received in this cycle, one block for each link.
+pub fn PipewireStream.take(mut s: PipewireStream, port: u64) -> Vec<PipewireChunk> needs { PipewireSys } {
+    let blocks: Vec<PipewireChunk> = []
+    for i in 0..s.mixes.len() {
+        let m = s.mixes[i]
+        if m.port != port { continue }
+        let at = s.io_at(i)
+        let id = m.io.load(at + 4).to_u64()
+        if m.io.load(at) != 2 { continue }
+        if id < m.slots.len() {
+            let slot = m.slots[id]
+            let whole = slot.data.size
+            let offset = slot.area.load(slot.chunk).to_u64()
+            let size = std.num.min<u64>(slot.area.load(slot.chunk + 4).to_u64(), whole)
+            let stride = slot.area.load(slot.chunk + 8).to_u64()
+            // A producer may mark a picture as broken.
+            if size > 0 && slot.area.load(slot.chunk + 12) & 1 == 0 {
+                offset = offset % whole
+                size = std.num.min<u64>(size, whole - offset)
+                let bytes: Vec<u8> = Vec.zeroed_u8(size)
+                if slot.data.read(offset, mut bytes) { blocks.push(PipewireChunk { bytes: move bytes, stride }) }
+            }
+        }
+        // The buffer number stays, so the producer can use that buffer again.
+        s.mixes[i].io.store(at, 1)
+    }
+    move blocks
+}
+
+// An output port has one set of buffers for all its links, which the server hands out with the port
+// itself or with one of the links.
+priv fn PipewireStream.source(s: PipewireStream, port: u64) -> Option<u64> {
+    for i in 0..s.mixes.len() { if s.mixes[i].port == port && s.mixes[i].slots.len() > 0 { return .Some(i) } }
+    .None
+}
+
+/// Room in one buffer of an output port, or None while nobody listens.
+pub fn PipewireStream.room(s: PipewireStream, port: u64) -> Option<u64> {
+    let i = s.source(port)?
+    for m in s.mixes { if m.port == port && m.io.size > 0 { return .Some(s.mixes[i].slots[0].data.size) } }
+    .None
+}
+
+/// Gives one buffer to every link of an output port. False when it does not fit, or nobody listens.
+pub fn PipewireStream.put(mut s: PipewireStream, port: u64, bytes: [u8], stride: u64) -> bool needs { PipewireSys } {
+    if s.room(port).is_none() { return false }
+    let .Some(from) = s.source(port) else { return false }
+    let id = s.turns[port] % s.mixes[from].slots.len()
+    s.turns[port] = s.turns[port] + 1
+    let slot = s.mixes[from].slots[id]
+    if !slot.data.write(0, bytes) { return false }
+    slot.area.store(slot.chunk, 0)
+    slot.area.store(slot.chunk + 4, bytes.len().to_u32())
+    slot.area.store(slot.chunk + 8, stride.to_u32())
+    slot.area.store(slot.chunk + 12, 0)
+    for i in 0..s.mixes.len() {
+        if s.mixes[i].port != port || s.mixes[i].io.size == 0 { continue }
+        let at = s.io_at(i)
+        s.mixes[i].io.store(at + 4, id.to_u32())
+        s.mixes[i].io.store(at, 2)
+    }
+    true
+}

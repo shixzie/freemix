@@ -1,0 +1,96 @@
+namespace freemix.titles
+
+// Drawings that use what real artwork uses beyond plain outlines: clip paths,
+// masks, style sheets, text, patterns, pictures, filters and exact strokes.
+// `tools/e2e/svg_reference.sh` compares each with librsvg, like those of
+// `svg_editor_tests.blood`.
+
+priv const SE_CLIPS: str = """
+<svg version="1.1" id="Layer_1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 240 160">
+<defs>
+	<clipPath id="ring"><path clip-rule="evenodd" d="M60,10a50,50,0,1,0,.1,0zM60,35a25,25,0,1,1,-.1,0z"/></clipPath>
+	<clipPath id="unit" clipPathUnits="objectBoundingBox"><circle cx=".5" cy=".5" r=".5"/><rect x="0" y=".7" width="1" height=".3"/></clipPath>
+	<clipPath id="lens"><circle cx="190" cy="60" r="40"/></clipPath>
+	<clipPath id="turned"><rect x="150" y="110" width="60" height="30" transform="rotate(10 180 125)"/></clipPath>
+</defs>
+<g clip-path="url(#ring)"><rect width="120" height="120" fill="#e63946"/><rect y="50" width="120" height="25" fill="#1d3557"/></g>
+<rect x="20" y="120" width="90" height="36" fill="#2a9d8f" clip-path="url(#unit)"/>
+<g clip-path="url(#lens)"><rect x="140" y="10" width="100" height="100" fill="#f4a261"/><circle cx="190" cy="60" r="20" fill="#264653"/></g>
+<g clip-path="url(#turned)" opacity=".6"><rect x="140" y="100" width="50" height="60" fill="#6a4c93"/><rect x="170" y="100" width="60" height="60" fill="#8ac926"/></g>
+</svg>
+"""
+
+priv const SE_MASKS: str = """
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="240" height="160" viewBox="0 0 240 160">
+  <defs>
+    <linearGradient id="fadeRight" x1="0" x2="1" y1="0" y2="0"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#000"/></linearGradient>
+    <mask id="soft" maskUnits="objectBoundingBox" maskContentUnits="objectBoundingBox"><rect width="1" height="1" fill="url(#fadeRight)"/></mask>
+    <mask id="holes" maskUnits="userSpaceOnUse" x="0" y="0" width="240" height="160"><rect width="240" height="160" fill="white"/><circle cx="170" cy="45" r="18" fill="black"/><circle cx="205" cy="45" r="12" fill="#808080"/></mask>
+    <mask id="alpha" style="mask-type:alpha" maskUnits="userSpaceOnUse" x="20" y="90" width="80" height="60"><rect x="20" y="90" width="40" height="60" fill="#000" fill-opacity=".5"/><circle cx="80" cy="120" r="18" fill="red"/></mask>
+  </defs>
+  <g mask="url(#soft)"><rect x="10" y="10" width="110" height="60" fill="#0077b6"/><circle cx="65" cy="40" r="22" fill="#ffb703"/></g>
+  <rect x="140" y="10" width="90" height="70" rx="8" fill="#9b2226" mask="url(#holes)"/>
+  <rect x="10" y="85" width="100" height="70" fill="#386641" mask="url(#alpha)"/>
+  <g opacity=".5"><circle cx="160" cy="120" r="28" fill="#ff006e"/><circle cx="190" cy="120" r="28" fill="#3a86ff" stroke="#000" stroke-width="4"/></g>
+</svg>
+"""
+
+priv const SE_SHEET: str = """
+<?xml version="1.0" encoding="UTF-8"?><svg id="Ebene_2" data-name="Ebene 2" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 120"><defs><style>/* exported */ .cls-1, .cls-2{stroke-miterlimit:10;} .cls-1{fill:#ffd166;stroke:#073b4c;stroke-width:3px;} .cls-2{fill:none;stroke:#ef476f;stroke-width:6px;stroke-linecap:round;} path.cls-3{fill:#118ab2;opacity:.8;} .cls-3{fill:#000;} #dot{fill:#06d6a0;} .cls-4{fill:red;}</style></defs><g id="Ebene_1-2" data-name="Ebene 1"><rect class="cls-1" x="10" y="10" width="80" height="50" rx="6"/><path class="cls-2" d="M20,100C60,60,80,110,120,80"/><path class="cls-3" d="M110,10l70,20-50,30Z"/><circle id="dot" class="cls-4" cx="165" cy="90" r="20"/><rect class="cls-4" x="140" y="74" width="8" height="32" style="fill:#7209b7"/></g></svg>
+"""
+
+priv const SE_TEXT: str = """
+<svg width="300" height="180" viewBox="0 0 300 180" version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd">
+  <defs><linearGradient id="gold" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd000"/><stop offset="1" stop-color="#c04000"/></linearGradient></defs>
+  <text xml:space="preserve" style="font-style:normal;font-weight:normal;font-size:28px;font-family:'DejaVu Sans';letter-spacing:0px;fill:#112233;stroke:none" x="12" y="36"><tspan sodipodi:role="line" x="12" y="36">Final AV Score</tspan></text>
+  <text x="288" y="70" text-anchor="end" font-family="DejaVu Sans" font-weight="700" font-size="24" fill="#b00020">Home 3<tspan dx="8" fill="#0050a0" font-size="18">2 Away</tspan></text>
+  <text x="150" y="112" text-anchor="middle" font-family="Unknown Face, 'DejaVu Sans', sans-serif" font-size="34" font-weight="bold" fill="url(#gold)" stroke="#301000" stroke-width="1">CHAMPIONS</text>
+  <text transform="translate(20 165) rotate(-8)" font-family="DejaVu Sans" font-size="20" letter-spacing="3" fill="#006644">Spaced out</text>
+  <text font-family="DejaVu Sans" font-size="20" fill="#663399" x="200" y="150">wa<tspan x="246" y="156">ve</tspan></text>
+</svg>
+"""
+
+priv const SE_TILES: str = """
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="240" height="160" viewBox="0 0 240 160">
+  <defs>
+    <pattern id="stripes" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="#e9ecef"/><rect width="4" height="8" fill="#495057"/></pattern>
+    <pattern id="checks" width=".25" height=".5" viewBox="0 0 10 10" preserveAspectRatio="none"><rect width="5" height="5" fill="#d00000"/><rect x="5" y="5" width="5" height="5" fill="#ffba08"/></pattern>
+    <pattern id="dots" x="5" y="5" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="8" cy="8" r="5" fill="#3f37c9"/></pattern>
+  </defs>
+  <rect x="10" y="10" width="100" height="60" fill="url(#stripes)" stroke="#212529" stroke-width="2"/>
+  <ellipse cx="180" cy="40" rx="50" ry="30" fill="url(#checks)"/>
+  <rect x="5" y="85" width="80" height="64" fill="url(#dots)"/>
+  <image x="100" y="85" width="72" height="64" xlink:href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAQCAYAAAAMJL+VAAAEHUlEQVR42g2TPXPUVhiF/XNcZlxtIYwwRgjjOBfHAaFA0MDGkRlnER/J3AHjbBRnEI4yozCMZstb7qjaQoUqzZYqt9xy/8mTU5zmzHPeU9x7trYHj2+kkeRLoWSkSEqkVMokK02lQqqkmeSkubSQOmkpDdJKWksbaWu7V0F/g1G/i9/fJOx9TH+LqN8j6W+T9vtk/R1sHzDt71L0IVV/j1l/gOvvM+8PWfTf0vVHLPvvGHrDqn/Auj9m03+vglYF7S6j1sdv9wjbfUwbELUhSXtA2h6StUfY1jBtjynaE6r2IbM2wrUx8/YJi/YnujZh2T5naMes2lPWbcqmfamCRgXNTUbNHn5zh7AJMc19ouaIpHlA2pyQNY+wTcy0eUrRJFTNC2bNKa45Y96cs2he0TVvWDa/MTSWVfOBdXPJpvlTBU4Fzmfk9vFdSOgOMc4QuRMSF5G6J2QuwboxU5dSuHMqlzFz73DOMncXLNyUzl2xdAWDK1m5irX7ysbtqqBWQX2LUR3g1/cJa4OpfyCqY5L6GWk9JqvPsPWEaf2WorZU9UdmdY6rPzGvSxb1f3S6s9SdQXdWurPWnY3ubG2XKij3GJUhfnlEWJ5gypioTEjKU9LynKx8gy0t0/KSoryiKq+ZlRVO2bmyC2U7ZZfKDsqulF0ru1F2aztXQX6bUX6Anz8gzCNM/owoPyXJfyXN35HlH7B5zjT/TJFXVPkNZvk+Ltcvyo9Z5I/pcj1y/gtDPmGV/8Y6v2CT/6UCqwK7z8ge4tsTQvsEY8dE9pzEviO1F2T2CmtLpvYrhd2jsgfM7DHO6hfZ5yzsSzqrR7bvGWzOyl6ztl/YWF8FExVM7jCaHOFPHhFOEszkjGjyhmTygXRyRTb5FytuKq4QV4mbiXPi5uIW4jpxS3GDuJW4tbiNuK3tsQrGAaOxwR/HhOMxZjwhGluScU46LsnEWDFTMYWYSsxMjBMzF7MQ04lZihnErMSsxWzEbG3HKojvMoqP8eOnhHGKid8SxZck8WfS+CtZrCXHGlr8I0V8ShW/ZhZf4GL9ovgLi/g2XaxHjh8zxBpa/Ip1/J5N/LcKjApMyMic4JuE0JxjjCUyVySmIjV7ZEZLNhqaOaUwb6jMJTNzjVN2ruxC2U7ZpbKDsitl18pulN3aDlQQ3GMUPMQPXhAGGSb4SBRckwQ3SIMDskBLDjS04DVFcEkV/MMs2MUF+kVBxCL4mS7QIwd/MAQaWnCTdXDIJnisAk8F3gEjL8L3Tgm9dxgvJ/IqEm+f1Dsm87RkT0PzLii8aypvl5l3iPP0i7yUhfc7nadH9r4weBqad8Lae87Gy1Swo4Kd+4x2YvydM8Idi9n5RCQ/kZ/Kz+Rb+VP5hfxK/ky+kz+Xv5DfyV/KH+Sv5K/lb+T/D3i+jHT7fPKXAAAAAElFTkSuQmCC"/>
+  <image x="184" y="85" width="48" height="24" preserveAspectRatio="xMidYMid slice" xlink:href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAQCAYAAAAMJL+VAAAEHUlEQVR42g2TPXPUVhiF/XNcZlxtIYwwRgjjOBfHAaFA0MDGkRlnER/J3AHjbBRnEI4yozCMZstb7qjaQoUqzZYqt9xy/8mTU5zmzHPeU9x7trYHj2+kkeRLoWSkSEqkVMokK02lQqqkmeSkubSQOmkpDdJKWksbaWu7V0F/g1G/i9/fJOx9TH+LqN8j6W+T9vtk/R1sHzDt71L0IVV/j1l/gOvvM+8PWfTf0vVHLPvvGHrDqn/Auj9m03+vglYF7S6j1sdv9wjbfUwbELUhSXtA2h6StUfY1jBtjynaE6r2IbM2wrUx8/YJi/YnujZh2T5naMes2lPWbcqmfamCRgXNTUbNHn5zh7AJMc19ouaIpHlA2pyQNY+wTcy0eUrRJFTNC2bNKa45Y96cs2he0TVvWDa/MTSWVfOBdXPJpvlTBU4Fzmfk9vFdSOgOMc4QuRMSF5G6J2QuwboxU5dSuHMqlzFz73DOMncXLNyUzl2xdAWDK1m5irX7ysbtqqBWQX2LUR3g1/cJa4OpfyCqY5L6GWk9JqvPsPWEaf2WorZU9UdmdY6rPzGvSxb1f3S6s9SdQXdWurPWnY3ubG2XKij3GJUhfnlEWJ5gypioTEjKU9LynKx8gy0t0/KSoryiKq+ZlRVO2bmyC2U7ZZfKDsqulF0ru1F2aztXQX6bUX6Anz8gzCNM/owoPyXJfyXN35HlH7B5zjT/TJFXVPkNZvk+Ltcvyo9Z5I/pcj1y/gtDPmGV/8Y6v2CT/6UCqwK7z8ge4tsTQvsEY8dE9pzEviO1F2T2CmtLpvYrhd2jsgfM7DHO6hfZ5yzsSzqrR7bvGWzOyl6ztl/YWF8FExVM7jCaHOFPHhFOEszkjGjyhmTygXRyRTb5FytuKq4QV4mbiXPi5uIW4jpxS3GDuJW4tbiNuK3tsQrGAaOxwR/HhOMxZjwhGluScU46LsnEWDFTMYWYSsxMjBMzF7MQ04lZihnErMSsxWzEbG3HKojvMoqP8eOnhHGKid8SxZck8WfS+CtZrCXHGlr8I0V8ShW/ZhZf4GL9ovgLi/g2XaxHjh8zxBpa/Ip1/J5N/LcKjApMyMic4JuE0JxjjCUyVySmIjV7ZEZLNhqaOaUwb6jMJTNzjVN2ruxC2U7ZpbKDsitl18pulN3aDlQQ3GMUPMQPXhAGGSb4SBRckwQ3SIMDskBLDjS04DVFcEkV/MMs2MUF+kVBxCL4mS7QIwd/MAQaWnCTdXDIJnisAk8F3gEjL8L3Tgm9dxgvJ/IqEm+f1Dsm87RkT0PzLii8aypvl5l3iPP0i7yUhfc7nadH9r4weBqad8Lae87Gy1Swo4Kd+4x2YvydM8Idi9n5RCQ/kZ/Kz+Rb+VP5hfxK/ky+kz+Xv5DfyV/KH+Sv5K/lb+T/D3i+jHT7fPKXAAAAAElFTkSuQmCC"/>
+  <image x="190" y="118" width="32" height="32" image-rendering="auto" xlink:href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAHElEQVR42mNgIBY805D7j4zxSmIoooMCgo7EBwDEhUVhJ44AnQAAAABJRU5ErkJggg=="/>
+</svg>
+"""
+
+priv const SE_STROKES: str = """
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="160" viewBox="0 0 240 160">
+  <g fill="none" stroke="#14213d" stroke-width="10">
+    <path d="M15 60L35 15 55 60" stroke-linejoin="miter" stroke-miterlimit="4"/>
+    <path d="M75 60L85 15 95 60" stroke-linejoin="miter" stroke-miterlimit="4"/>
+    <path d="M115 60L125 22 135 60" stroke-linejoin="miter" stroke-miterlimit="10"/>
+    <path d="M155 60L170 15 185 60" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M205 60L215 15 225 60" stroke-linejoin="bevel" stroke-linecap="square"/>
+  </g>
+  <g fill="none" stroke="#fca311" stroke-width="6"><path d="M15 85h60" stroke-linecap="butt"/><path d="M15 100h60" stroke-linecap="round"/><path d="M15 115h60" stroke-linecap="square"/><path d="M15 135h60" stroke-dasharray="10 5 2 5" stroke-linecap="round"/><path d="M90 150h0" stroke-linecap="round"/><path d="M100 80C130 80 100 150 130 150S150 80 125 100z"/></g>
+  <g transform="matrix(3 0 .5 .6 150 60)"><rect x="4" y="50" width="20" height="60" fill="#e5e5e5" stroke="#d62828" stroke-width="4" vector-effect="non-scaling-stroke"/><circle cx="14" cy="80" r="6" fill="none" stroke="#003049" stroke-width="2"/></g>
+</svg>
+"""
+
+priv const SE_FILTERS: str = """
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="160" viewBox="0 0 240 160">
+  <defs>
+    <filter id="shadow" x="-20%" y="-20%" width="150%" height="150%"><feDropShadow dx="4" dy="5" stdDeviation="3" flood-color="#000" flood-opacity=".6"/></filter>
+    <filter id="blur"><feGaussianBlur stdDeviation="2.4"/></filter>
+    <filter style="color-interpolation-filters:sRGB" id="inkscape" x="-.2" y="-.2" width="1.5" height="1.5"><feFlood flood-opacity="0.5" flood-color="rgb(0,0,80)" result="flood"/><feComposite in="flood" in2="SourceGraphic" operator="in" result="composite1"/><feGaussianBlur in="composite1" stdDeviation="4" result="blur"/><feOffset dx="6" dy="6" result="offset"/><feComposite in="SourceGraphic" in2="offset" operator="over" result="composite2"/></filter>
+    <filter id="figma" x="130" y="80" width="100" height="75" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feColorMatrix in="SourceAlpha" type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0" result="hardAlpha"/><feOffset dy="4"/><feGaussianBlur stdDeviation="2"/><feColorMatrix type="matrix" values="0 0 0 0 0.6 0 0 0 0 0 0 0 0 0 0.1 0 0 0 0.8 0"/><feBlend mode="normal" in2="BackgroundImageFix" result="effect1"/><feBlend mode="normal" in="SourceGraphic" in2="effect1" result="shape"/></filter>
+  </defs>
+  <rect x="15" y="15" width="80" height="45" rx="6" fill="#ffb703" filter="url(#shadow)"/>
+  <g filter="url(#blur)"><circle cx="165" cy="35" r="24" fill="#219ebc"/><circle cx="195" cy="40" r="18" fill="#fb8500"/></g>
+  <path d="M20 90h70l-20 50h-40z" fill="#8ecae6" filter="url(#inkscape)"/>
+  <g filter="url(#figma)"><rect x="145" y="92" width="70" height="44" rx="10" fill="#fff"/><rect x="155" y="104" width="50" height="8" fill="#023047"/></g>
+</svg>
+"""

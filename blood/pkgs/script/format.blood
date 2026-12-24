@@ -148,6 +148,10 @@ pub fn Statement.format_lines(statement: Statement, indent: u64, mut lines: Vec<
 /// Canonical source text for a whole program, one statement per line.
 pub fn Program.format(program: Program) -> str {
     let lines: Vec<str> = []
+    if program.declaration is .Some(declared) {
+        let words = declared.set.words()
+        lines.push("needs ${if words.is_empty() { "none" } else { std.text.join(words, ", ") }}")
+    }
     for statement in program.statements {
         Statement.format_lines(statement.clone(), 0u64, mut lines)
     }

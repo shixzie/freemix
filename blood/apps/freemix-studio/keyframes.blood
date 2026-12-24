@@ -163,7 +163,7 @@ priv fn keyframes_sync(mut s: KeyframesState, data: KeyframesData) {
         s.target = if s.edit.doc.tracks.is_empty() { if s.edit.targets.is_empty() { 0 } else { s.edit.targets[0].id } } else { s.edit.doc.tracks[0].target }
         if !s.edit.doc.tracks.is_empty() { s.channel = s.edit.doc.tracks[0].channel }
     }
-    if s.channel.saved_name(s.kind).is_none() { s.channel = .X }
+    if !kf_offered(s, s.channel) { s.channel = .X }
     kf_fit(mut s)
 }
 
@@ -218,6 +218,12 @@ priv fn kf_fit(mut s: KeyframesState) {
     s.across = std.num.max(whole / s.zoom, 10)
     s.first = std.num.min(s.head.saturating_sub(s.across / 2), whole.saturating_sub(s.across))
     if s.zoom == 1 { s.first = 0 }
+    // Colors have no height.
+    if s.channel.is_color() {
+        s.low = 0
+        s.high = 1
+        return
+    }
     let now = kf_value(s, s.head.to_f64())
     let low = now
     let high = now
@@ -288,6 +294,7 @@ priv fn kf_handles(s: KeyframesState) -> Option<((f64, f64), (f64, f64))> {
     let .Some(part) = kf_segment(s) else { return .None }
     let (a, next) = part
     let .Some(b) = next else { return .None }
+    if s.channel.is_color() { return .None }
     let .Custom(bezier) = a.curve else { return .None }
     let (x1, y1, x2, y2) = bezier.fractions()
     let span = (b.time - a.time).to_f64()
@@ -337,7 +344,7 @@ priv fn kf_mark_at(s: KeyframesState, target: u64, channel: freemix.animation.Ke
     let best: Option<freemix.animation.KeyMark> = .None
     let reach = KF_REACH + 0.01
     for k in t.keys {
-        if y is .Some(at) && !kf_near(kf_y(s, k.value.to_f64()), at, KF_REACH) { continue }
+        if y is .Some(at) && !kf_near(kf_key_y(s, channel, k.value), at, KF_REACH) { continue }
         let far = (kf_x(s, k.time.to_f64(), width) - x).abs()
         if far < reach {
             reach = far
@@ -514,6 +521,7 @@ priv fn kf_channel_title(channel: freemix.animation.KeyChannel) -> str {
     match channel {
         .X => "Left px", .Y => "Top px", .Width => "Width px", .Height => "Height px", .Scale => "Scale %", .Rotation => "Rotation °",
         .Tilt => "Tilt °", .Opacity => "Opacity 0–255", .CropX => "Crop left", .CropY => "Crop top", .CropWidth => "Crop width", .CropHeight => "Crop height",
+        .KeyColor => "Key color", .Fill => "Fill color", .Stroke => "Outline color", .Shadow => "Shadow color", .Background => "Box color",
     }
 }
 
@@ -554,8 +562,8 @@ priv fn kf_set(mut s: KeyframesState, form: KeyframesForm) {
         s.edit.note = "The time is a whole number from 0."
         return
     }
-    let .Some(value) = designer_parse(form.value.trim(), kf_places(s.channel)) else {
-        s.edit.note = "The value is not a number this property takes."
+    let .Some(value) = kf_read(s.channel, form.value) else {
+        s.edit.note = kf_read_help(s.channel)
         return
     }
     let curve = old.curve
@@ -589,7 +597,8 @@ priv fn keyframes_enabled(s: KeyframesState, tag: i64) -> bool {
         KF_COPY => chosen
         KF_REMOVE => open && chosen
         KF_PASTE => s.edit.can_paste() && s.target != 0
-        KF_ADD | KF_PRESET => open && s.target != 0
+        KF_ADD => open && s.target != 0 && kf_offered(s, s.channel)
+        KF_PRESET => open && s.target != 0
         KF_SET => open && kf_segment(s).is_some()
         KF_RETIME => open && s.edit.doc.span() > 0
         KF_TIMES => open && s.kind == .Title
@@ -676,7 +685,7 @@ priv fn keyframes_header(s: KeyframesState) -> str {
 
 priv fn keyframes_detail(s: KeyframesState) -> str {
     if !keyframes_ready(s) { return "" }
-    let shown = designer_decimal(kf_value(s, s.head.to_f64()), kf_places(s.channel))
+    let shown = kf_text(s.channel, kf_value(s, s.head.to_f64()))
     let count = s.edit.marks.len()
     "At ${kf_unit(s.kind)} ${s.head}: ${shown}. ${if count == 0 { "No key chosen" } else { "${count} chosen" }}"
 }
@@ -690,7 +699,7 @@ priv fn keyframes_hint(s: KeyframesState, data: KeyframesData) -> str {
     if !keyframes_ready(s) { return "Loading the animation. / Cargando la animación." }
     for t in s.edit.doc.tracks {
         for k in t.keys {
-            if !k.curve.is_saved(s.kind) { return "Curves this file cannot name are saved as short straight lines. / Las curvas se guardan como líneas cortas." }
+            if !t.channel.saves_curve(k.curve, s.kind) { return "Curves this file cannot name are saved as short straight lines. / Las curvas se guardan como líneas cortas." }
         }
     }
     "Drag keys to move them, the ends of the bar to retime, the ruler to preview. / Arrastra las claves, la barra o la regla."

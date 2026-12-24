@@ -1,0 +1,287 @@
+namespace freemix.engine
+
+// Playlist starts at a wall time (OR-015). The host samples its clock once a
+// frame into `ShowState.utc_ms`; nothing here reads one. The occurrence that
+// started is saved with the take, so neither a clock set back nor a restart
+// can start it again.
+
+priv const TIMED_DAY_MS: i64 = 86_400_000
+/// A start is on time up to here, however long the frame took.
+priv const TIMED_ON_TIME_MS: i64 = 1_000
+/// A larger step between two frames is a clock that was set.
+priv const TIMED_STEP_MS: i64 = 5_000
+/// A start that is refused, such as for a movie without its decoder, is tried
+/// at least this long.
+priv const TIMED_RETRY_MS: i64 = 60_000
+
+/// `join` when it starts in the middle of what would be on air.
+@derive(Copy, Eq, Show)
+pub struct TimedDue { pub start: u64, pub at_ms: i64, pub join: bool }
+
+@derive(Copy, Eq, Show)
+pub struct TimedWatch {
+    pub last_ms: Option<i64> = .None
+    pub due: Option<TimedDue> = .None
+}
+
+priv fn TimedDue.late_frames(due: TimedDue, show: ShowState) -> u64 {
+    if !due.join || show.frame_rate.den == 0 { return 0 }
+    let late = std.num.max<i64>((show.utc_ms ?? due.at_ms) - due.at_ms, 0).to_u64()
+    late.saturating_mul(show.frame_rate.num) / (show.frame_rate.den * 1000)
+}
+
+/// Whether the entry a row names can go on air at all.
+priv fn timed_target(p: freemix.model.Playlist, row: freemix.model.TimedStart) -> bool { row.enabled && playlist_first(p, row.entry).is_ok() }
+
+/// An occurrence that can still start. A clock that was wrong by more than a
+/// day when it started something cannot block the row until that date.
+priv fn timed_open(row: freemix.model.TimedStart, at_ms: i64, utc_ms: i64) -> bool {
+    at_ms > row.after_ms || row.after_ms > utc_ms + TIMED_DAY_MS
+}
+
+/// Once a frame. Decides which occurrence is due and whether it is on time.
+priv fn observe_timed_starts(mut show: ShowState) {
+    let (.Some(utc), .Some(times)) = (show.utc_ms, show.playlist.times.clone()) else {
+        show.timed_watch = TimedWatch {}
+        return
+    }
+    let last = show.timed_watch.last_ms
+    let best: Option<TimedDue> = .None
+    if show.timed_watch.due is .Some(old) && times.index_of(old.start) is .Some(i) {
+        let row = times.starts[i].clone()
+        let most = std.num.max(row.grace_seconds.to_i64() * 1000, TIMED_RETRY_MS)
+        if timed_target(show.playlist, row) && timed_open(row, old.at_ms, utc) && utc - old.at_ms <= most { best = .Some(old) }
+    }
+    for row in times.starts {
+        if !timed_target(show.playlist, row) { continue }
+        let .Some(rules) = times.rules(row.zone) else { continue }
+        let .Some(at_ms) = row.last(rules, utc) else { continue }
+        if !timed_open(row, at_ms, utc) { continue }
+        let late = utc - at_ms
+        let running = last is .Some(before) && before < at_ms
+        let on_time = late < TIMED_ON_TIME_MS || (last is .Some(before) && before < at_ms && utc - before <= TIMED_STEP_MS)
+        // `Skip` is for a show that was not running, not for a clock that was set.
+        if !on_time && (late > row.grace_seconds.to_i64() * 1000 || (row.late is .Skip && !running)) { continue }
+        let due = TimedDue { start: row.id, at_ms, join: !on_time && row.late is .Join }
+        // The last of several is the one that would be on air now.
+        if best is .Some(b) && (b.at_ms > at_ms || (b.start == row.id && b.at_ms == at_ms)) { continue }
+        if due.join && !timed_still_runs(show.playlist, row, due.late_frames(show)) { continue }
+        best = .Some(due)
+    }
+    show.timed_watch = TimedWatch { last_ms: .Some(utc), due: best }
+}
+
+/// Where the run that began `late` frames ago is now.
+priv fn timed_place(p: freemix.model.Playlist, from: Option<u64>, next_take: u64, late: u64) -> Result<PlaylistCursor, freemix.command.Rejection> {
+    let at = PlaylistCursor { state: .Armed { start_frame: 0, from }, next_take }
+    playlist_elapsed(mut at, p, late, .None)?
+    .Ok(at)
+}
+
+priv fn timed_still_runs(p: freemix.model.Playlist, row: freemix.model.TimedStart, late: u64) -> bool {
+    timed_place(p, row.entry, p.next_take, late) is .Ok(at) && at.state is .Playing { .. }
+}
+
+priv fn join_playlist(mut at: PlaylistCursor, p: freemix.model.Playlist, start: u64, frame: u64, late: u64) -> Result<(), freemix.command.Rejection> {
+    let found: Option<freemix.model.TimedStart> = .None
+    if p.times is .Some(times) && times.index_of(start) is .Some(i) { found = .Some(times.starts[i].clone()) }
+    let .Some(row) = found else { return .Err(reject_not_found("start", "unknown_start", "the playlist has no timed start ${start}")) }
+    let place = timed_place(p, row.entry, p.next_take, late)?
+    let .Playing { entry, take, cycle, started_frame } = place.state else {
+        return .Err(reject_conflict("start", "start_over", "the timed playlist would already have ended"))
+    }
+    let gone = late - started_frame
+    at.state = .Playing { entry, take, cycle, started_frame: frame }
+    at.next_take = place.next_take
+    at.cue = .Some(enabled_index(p, entry)?)
+    at.joined = if gone > 0 { .Some(freemix.model.PlaylistJoin { take, frames: gone }) } else { .None }
+    .Ok(())
+}
+
+priv fn on_air(p: freemix.model.Playlist) -> bool { p.state is .Playing { .. } | .Paused { .. } }
+
+priv fn timed_start_due(show: ShowState, frame: u64) -> Option<PlaylistOperation> {
+    let .Some(times) = show.playlist.times.clone() else { return .None }
+    if show.timed_watch.due is .Some(due) && times.index_of(due.start) is .Some(i) && timed_open(times.starts[i], due.at_ms, show.utc_ms ?? due.at_ms) {
+        if times.starts[i].busy is .Wait && on_air(show.playlist) { return .Some(.TimedWait { start: due.start, at_ms: due.at_ms }) }
+        return .Some(.TimedStart { start: due.start, at_ms: due.at_ms, late_frames: due.late_frames(show) })
+    }
+    let ended = !on_air(show.playlist) || (show.playlist.due_frame() is .Some(end) && frame >= end) ||
+        (show.playlist.state is .Playing { take, .. } && show.playlist_end == .Some(take))
+    if !ended { return .None }
+    for row in times.starts {
+        if row.waiting_ms is .Some(at_ms) && timed_target(show.playlist, row) { return .Some(.TimedStart { start: row.id, at_ms, late_frames: 0 }) }
+    }
+    .None
+}
+
+priv fn timed_cut(show: ShowState, start: u64) -> bool {
+    let .Some(times) = show.playlist.times.clone() else { return false }
+    let .Some(i) = times.index_of(start) else { return false }
+    times.starts[i].busy is .Cut && on_air(show.playlist)
+}
+
+/// Part of the same commit as the take. A start also settles every earlier
+/// occurrence, and Stop is for what was waiting too.
+priv fn mark_timed_start(mut show: ShowState, operation: PlaylistOperation) {
+    if !(operation is .TimedStart { .. } | .TimedWait { .. } | .Stop) { return }
+    let .Some(times) = show.playlist.times.clone() else { return }
+    for row in mut times.starts {
+        match operation {
+            .TimedStart { start, at_ms, .. } => {
+                row.waiting_ms = .None
+                row.after_ms = if row.id == start { at_ms } else { std.num.max(row.after_ms, at_ms) }
+            },
+            .TimedWait { start, at_ms } => {
+                row.waiting_ms = if row.id == start { .Some(at_ms) } else { .None }
+                row.after_ms = if row.id == start { at_ms } else { std.num.max(row.after_ms, at_ms) }
+            },
+            _ => row.waiting_ms = .None,
+        }
+    }
+    show.playlist.times = .Some(move times)
+}
+
+/// Source frames that a movie plays in `frames` of the show.
+priv fn joined_movie_frames(m: freemix.playback.MediaPlayback, frames: u64) -> u64 {
+    if m.output_rate.num == 0 || m.source_rate.den == 0 || m.rate.denominator == 0 { return 0 }
+    let ms = frames.saturating_mul(m.output_rate.den * 1000) / m.output_rate.num
+    ms.saturating_mul(m.source_rate.num) / (m.source_rate.den * 1000) * m.rate.numerator / m.rate.denominator
+}
+
+/// A movie that would be over stops on its last frame and so ends at once.
+priv fn joined_movie_place(m: freemix.playback.MediaPlayback, frame: u64) -> u64 {
+    let end = m.trim_out ?? std.u64.MAX
+    if m.complete { end = std.num.min(end, m.available) }
+    std.num.min(frame, end.saturating_sub(1))
+}
+
+// -------------------------------- edits ---------------------------------
+
+priv fn timed_entries_stay(show: ShowState, entries: [freemix.model.PlaylistEntry]) -> Result<(), freemix.command.Rejection> {
+    let .Some(times) = show.playlist.times.clone() else { return .Ok(()) }
+    for row in times.starts {
+        if row.entry is .Some(id) && !(entries.any { e => e.id == id }) {
+            return .Err(reject_conflict("entries", "timed_entry", "playlist entry ${id} has a timed start; remove that start first"))
+        }
+    }
+    .Ok(())
+}
+
+/// A row that stays as it was keeps what it has started. Any other one, also
+/// one that Undo brings back, can only start after now.
+priv fn set_playlist_times(mut show: ShowState, times: Option<freemix.model.PlaylistTimes>, given_ms: i64, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let now = show.utc_ms ?? given_ms
+    let next: Option<freemix.model.PlaylistTimes> = .None
+    if times is .Some(given) && !given.starts.is_empty() {
+        let made = given.clone()
+        for row in mut made.starts {
+            let kept = false
+            if show.playlist.times is .Some(old) && old.index_of(row.id) is .Some(i) && old.starts[i].same_plan(row) &&
+                old.rules(row.zone) == made_rules(given, row.zone) {
+                row.after_ms = old.starts[i].after_ms
+                row.waiting_ms = old.starts[i].waiting_ms
+                kept = true
+            }
+            if !kept {
+                row.after_ms = now
+                row.waiting_ms = .None
+            }
+        }
+        if (try made.validate(show.playlist.entries)) is .Err(why) {
+            return .Err(match why {
+                .TooMany { .. } => rejection_with(.ResourceExhausted, "starts", "too_many_starts", "the playlist has too many timed starts"),
+                .DuplicateId { .. } => reject_conflict("start", "duplicate_start", "two timed starts have the same ID"),
+                .Invalid { field, .. } if field == "playlist.times.entry" =>
+                    reject_not_found("entry", "unknown_playlist_entry", "a timed start names an entry that is not in the playlist"),
+                .Invalid { .. } => reject_invalid("zone", "invalid_zone", "a timed start's time zone rules are missing or invalid"),
+                _ => reject_invalid("starts", "invalid_start", "a timed start is invalid"),
+            })
+        }
+        next = .Some(move made)
+    }
+    show.playlist.times = move next
+    show.timed_watch.due = .None
+    events.push(.PlaylistChanged)
+    .Ok(())
+}
+
+priv fn made_rules(times: freemix.model.PlaylistTimes, zone: str) -> Option<freemix.clock.ZoneRules> { times.rules(zone) }
+
+// ------------------------------- readings -------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct NextTimedStart { pub start: u64, pub at_ms: i64, pub frame: u64 }
+
+/// The next occurrence of all rows, and the frame it falls on if the clock
+/// keeps running as it does.
+pub fn next_timed_start(show: ShowState) -> Option<NextTimedStart> {
+    let utc = show.utc_ms?
+    let times = show.playlist.times.clone()?
+    let best: Option<NextTimedStart> = .None
+    for row in times.starts {
+        if !timed_target(show.playlist, row) { continue }
+        let .Some(rules) = times.rules(row.zone) else { continue }
+        // An occurrence that has started does not count again after the clock is set back.
+        let from = if row.after_ms <= utc + TIMED_DAY_MS { std.num.max(row.after_ms, utc) } else { utc }
+        let .Some(at_ms) = row.next(rules, from) else { continue }
+        if best is .Some(b) && b.at_ms <= at_ms { continue }
+        let ticks = (at_ms - utc).to_u64().saturating_mul(show.frame_rate.num)
+        let unit = std.num.max<u64>(show.frame_rate.den * 1000, 1)
+        best = .Some(NextTimedStart { start: row.id, at_ms, frame: show.current_frame.saturating_add(ticks.saturating_add(unit - 1) / unit) })
+    }
+    best
+}
+
+/// Rows whose last occurrence came and went in the past day without a start.
+pub fn missed_timed_starts(show: ShowState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let (.Some(utc), .Some(times)) = (show.utc_ms, show.playlist.times.clone()) else { return out }
+    for row in times.starts {
+        let .Some(rules) = times.rules(row.zone) else { continue }
+        if !row.enabled || (show.timed_watch.due is .Some(due) && due.start == row.id) { continue }
+        if row.last(rules, utc) is .Some(at_ms) && timed_open(row, at_ms, utc) && utc - at_ms <= TIMED_DAY_MS { out.push(row.id) }
+    }
+    out
+}
+
+// ------------------------------ zone rules ------------------------------
+
+priv fn set_zone_rules(mut show: ShowState, clocks: [freemix.model.ProductionClockZone], starts: [freemix.clock.ZoneRules], mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    for row in clocks {
+        let .Some(i) = show.saved_clock_index(row.clock) else {
+            return .Err(reject_not_found("clock", "unknown_clock", "the show has no such production clock"))
+        }
+        let same = show.clocks[i].zone is .Some(old) && old.name == row.rules.name
+        if !same || (try row.rules.validate()).is_err() { return .Err(reject_invalid("zone", "invalid_zone", "these rules are not of the clock's time zone")) }
+        show.clocks[i].zone = .Some(row.rules.clone())
+        events.push(.ClockChanged { name: show.clocks[i].name.clone() })
+    }
+    if starts.is_empty() { return .Ok(()) }
+    let .Some(times) = show.playlist.times.clone() else { return .Err(reject_not_found("zone", "unknown_zone", "the playlist has no timed starts")) }
+    for rules in starts {
+        let found = false
+        for i in 0..times.zones.len() {
+            if times.zones[i].name == rules.name {
+                times.zones[i] = rules.clone()
+                found = true
+            }
+        }
+        if !found || (try rules.validate()).is_err() { return .Err(reject_invalid("zone", "invalid_zone", "no timed start uses this time zone")) }
+    }
+    show.playlist.times = .Some(move times)
+    show.timed_watch.due = .None
+    events.push(.PlaylistChanged)
+    .Ok(())
+}
+
+/// The rules the same rows have now.
+priv fn zone_rules_inverse(show: ShowState, clocks: [freemix.model.ProductionClockZone], starts: [freemix.clock.ZoneRules]) -> EngineCommand {
+    let old: Vec<freemix.model.ProductionClockZone> = []
+    for row in saved_production_clock_zones(show) { if (clocks.any { c => c.clock == row.clock }) { old.push(row.clone()) } }
+    let before: Vec<freemix.clock.ZoneRules> = []
+    if show.playlist.times is .Some(times) { for rules in times.zones { if (starts.any { r => r.name == rules.name }) { before.push(rules.clone()) } } }
+    .SetZoneRules { clocks: move old, starts: move before }
+}

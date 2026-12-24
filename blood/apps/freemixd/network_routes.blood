@@ -99,6 +99,7 @@ priv fn srt_statuses(desk: SrtDesk, mut inputs: Vec<FeedStatus>) {
 }
 
 priv fn retire_network(mut live: MediaState, show: freemix.engine.ShowState) needs { OmtPeers, SrtFeeds, RtmpInlets } {
+    if live.omt_status.is_some() { omt_retire_sources(mut live.omt, show) }
     if live.roster.dedicated.is_empty() { return }
     retire_rtmp_publish(mut live.publishers, show, mut live.frames)
     let i: u64 = 0

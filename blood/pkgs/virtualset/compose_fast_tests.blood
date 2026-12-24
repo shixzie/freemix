@@ -12,11 +12,11 @@ priv fn grain(id: u64, w: u64, h: u64) -> SetSource fails { CompositeError } {
 
 // Fractional edges, an external matte, a shadow, a reflection, a projective
 // wall and a mask, seen through a zoomed camera.
-priv fn busy_plan(width: u64, height: u64, seed: u64) -> FramePlan fails { PlanError } {
+priv fn busy_plan(width: u64, height: u64, seed: u64, key: KeyReference = .ExternalMatte(freemix.types.InputId { value: 3 })) -> FramePlan fails { PlanError } {
     let wall = NormalizedPlane.new(NormalizedCorners.new(
         NormalizedPoint.new(0.2, 0.1), NormalizedPoint.new(0.9, 0.3), NormalizedPoint.new(0.8, 0.7), NormalizedPoint.new(0.1, 0.95)))
     let s = seed.to_i64()
-    let talent = StackLayer.new(LayerId.new(2), .Talent { talent_id: TalentId.new(1), key: .ExternalMatte(freemix.types.InputId { value: 3 }) },
+    let talent = StackLayer.new(LayerId.new(2), .Talent { talent_id: TalentId.new(1), key },
         freemix.types.InputId { value: 2 }, 0, SetRect.new(103 + s, 57 + 2 * s, 611 + 3 * s, 803 + s))
         .with_shadow(ShadowHook { offset_x_permille: 31, offset_y_permille: 17, blur_radius_px: 5, opacity_permille: 600 })
         .with_reflection(ReflectionHook { axis_y_permille: 803 + s, opacity_permille: 400, fade_permille: 700 })

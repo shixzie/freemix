@@ -1,0 +1,6 @@
+namespace freemix_data_probe
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    provide { std.os.Libc, std.tasks.PoolTasks } { freemixd_main.data_feeds_probe(args) }
+}

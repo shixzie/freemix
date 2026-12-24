@@ -64,12 +64,19 @@ priv struct Channel {
     alignment: freemix.audio.SampleDelay
     meter: freemix.audio.MeterState
     stereo: StereoPeaks = StereoPeaks {}
+    /// Fader, pan and balance at the end of the last block it was heard in.
+    level: Option<Level> = .None
 }
 
 priv struct Mix {
     minus: Option<Exclusion>
     samples: Vec<f32>
     processors: Vec<Processor>
+    /// What each processor was made from: Master, then A to G.
+    racks: Vec<freemix.model.StripDsp>
+    changes: Vec<Option<RackChange>>
+    /// One block, empty until a rack changes.
+    spare: Vec<f32> = []
     previous: Vec<BankSound> = []
     last_frame: Option<u64> = .None
 }
@@ -86,6 +93,8 @@ priv struct Destination {
     excluded: bool
     faded: Vec<f32>
     using_fade: bool = false
+    /// Its project bus's gain at the end of the last block.
+    level: Option<f32> = .None
 }
 
 /// Audio routes can change without resetting the sample clock, delay lines,
@@ -131,6 +140,8 @@ pub struct LiveAudio {
     automix: Automix
     /// Program's Fade to Black over the last block.
     fade: Ramp
+    /// Master and the aux buses at the end of the last block.
+    levels: Option<[f32; 8]> = .None
     program: Vec<f32>
     order: Vec<freemix.audio.MixBus>
     routes: Vec<freemix.audio.BusReturnRoute>
@@ -157,11 +168,15 @@ priv fn linear(db: i64) -> f32 {
     else { freemix.audio.db_to_linear(db) }
 }
 
-priv fn make_mix(p: freemix.model.Project, n: u64, minus: Option<Exclusion>) -> Mix fails { RenderError } {
+priv fn make_mix(p: freemix.model.Project, show: freemix.engine.ShowState, n: u64, minus: Option<Exclusion>) -> Mix fails { RenderError } {
     let processors: Vec<Processor> = Vec.with_capacity(8)
-    processors.push(prepare(p.master_audio_dsp, p.master_audio_plugins)?)
-    for bus in p.aux_buses.buses { processors.push(prepare(bus.dsp, freemix.model.PluginChain {})?) }
-    Mix { minus, samples: zeros(n * 8), processors }
+    if show.bus_dsp.len() != 8 { fail RenderError.Controls }
+    let changes: Vec<Option<RackChange>> = []
+    for k in 0..show.bus_dsp.len() {
+        processors.push(prepare(show.bus_dsp[k], if k == 0 { p.master_audio_plugins.clone() } else { freemix.model.PluginChain {} })?)
+        changes.push(.None)
+    }
+    Mix { minus, samples: zeros(n * 8), processors, racks: show.bus_dsp.clone(), changes }
 }
 
 // The engine bridge initializes DSP to its default even for saved racks.
@@ -321,14 +336,14 @@ pub fn LiveAudio.new_patched(p: freemix.model.Project, show: freemix.engine.Show
     let graph = freemix.audio.BusReturnGraph.new()
     let .Some(order) = graph.topological_order() else { fail RenderError.Routing }
     let mixes: Vec<Mix> = []
-    mixes.push(make_mix(p, n, .None)?)
+    mixes.push(make_mix(p, show, n, .None)?)
     // Keep one history per excluded input, including during a temporary
     // FollowVideo edit. Reverting to Master must not restart these filters.
     for a in p.output_mix_minus {
         if !(channels.any { ch => ch.id == a.input }) { fail RenderError.Routing }
         let source = exclusion(channels, a.input)
         if !(mixes.any { m => m.minus == .Some(source) }) {
-            mixes.push(make_mix(p, n, .Some(source))?)
+            mixes.push(make_mix(p, show, n, .Some(source))?)
         }
     }
     let (destinations, lanes) = output_plan(p, project, mixes, channels, n)?
@@ -492,6 +507,7 @@ pub fn LiveAudio.rebuild_patched(a: LiveAudio, p: freemix.model.Project, show: f
                 if before.minus != group.minus { continue }
                 group.previous = before.previous.clone()
                 group.last_frame = before.last_frame
+                carry_bus_racks(mut group, before)
                 break
             }
         }

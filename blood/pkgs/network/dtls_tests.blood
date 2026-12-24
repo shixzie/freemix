@@ -1,0 +1,77 @@
+namespace freemix.network
+
+test "dtls: TLS 1.2 PRF SHA-256 vector" {
+    // The P_SHA256 vector circulated on the IETF TLS list (RFC 5246 prints none).
+    let secret = rtc_hex("9bbe436ba940f017b17652849a71db35")
+    let seed = rtc_hex("a0ba9f936cda311827a6f796ffd5198c")
+    assert dtls_prf(secret.view_of(), "test label", seed.view_of(), 100) == rtc_hex("""
+        e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a
+        6b301791e90d35c9c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab
+        4fbc91666e9def9b97fce34f796789baa48082d122ee42c5a72e5a5110fff701
+        87347b66
+        """)
+}
+
+priv fn dtls_t_identity(n: u8) -> DtlsIdentity {
+    let key: [u8; 32] = [n; 32]
+    match move DtlsIdentity.from_key(key, [n; 8], 1_700_000_000, 1_800_000_000) {
+        .Some(d) => d
+        .None => DtlsIdentity { key, certificate: [] }
+    }
+}
+
+test "dtls: the certificate is strict DER, self-signed and names its key" {
+    let d = dtls_t_identity(7)
+    let der = d.certificate()
+    let .Some(point) = dtls_certificate_key(der.view_of()) else { assert false; return }
+    let want = std.bytes.Bytes.new()
+    tls.p256_public([7u8; 32], mut want)
+    assert point == want.view_of().to_vec()
+    let cert = tls.Cert.parse(der.view_of())?
+    assert cert.not_before == 1_700_000_000 && cert.not_after == 1_800_000_000
+    let signed = der.view_of()[cert.tbs.off.to_u64()..cert.tbs.off.to_u64() + cert.tbs.len.to_u64()]
+    let signature = der.view_of()[cert.signature.off.to_u64()..cert.signature.off.to_u64() + cert.signature.len.to_u64()]
+    tls.ecdsa_verify(tls.Curve.P256, point.view_of(), std.crypto.sha256(signed), signature)?
+    assert d.fingerprint()?.format().starts_with("sha-256 ")
+    // Every truncation is refused.
+    for n in 0..der.len() { assert dtls_certificate_key(der.view_of()[0..n]) is .None }
+}
+
+test "dtls: record protection round trips and rejects every flipped bit" {
+    let .Some(c) = DtlsCipher.new([1u8; 16], [2u8; 4]) else { assert false; return }
+    let out = std.bytes.Bytes.new()
+    assert c.seal(DTLS_HANDSHAKE, 1, 5, b"hello", mut out)
+    let wire = out.into_vec()
+    let records = dtls_records(wire.view_of())
+    assert records.len() == 1 && records[0].epoch == 1 && records[0].sequence == 5
+    assert c.open(records[0], wire.view_of()) == .Some(std.bytes.of_str("hello"))
+    for i in 0..wire.len() * 8 {
+        let bad = wire.clone()
+        bad[i / 8] = bad[i / 8] ^ (1u8 << (i % 8).to_u8())
+        for r in dtls_records(bad.view_of()) { assert c.open(r, bad.view_of()) is .None }
+    }
+}
+
+priv fn dtls_t_piece(offset: u64, len: u64) -> DtlsFragment {
+    DtlsFragment { kind: DTLS_CERTIFICATE, total: 10, sequence: 2, offset, at: offset, len }
+}
+
+test "dtls: reassembly takes fragments in any order, overlapping, within bounds" {
+    let whole = dtls_message(DTLS_CERTIFICATE, 2, b"abcdefghij")
+    let body = whole.view_of()[12..22]
+    let r = DtlsReassembly.new()
+    r.add(1, 0, dtls_t_piece(6, 4), body)
+    r.add(1, 0, dtls_t_piece(0, 4), body)
+    assert r.take(2, 0) is .None
+    // The same number in another epoch does not complete it.
+    r.add(1, 1, dtls_t_piece(0, 10), body)
+    assert r.take(2, 0) is .None
+    r.add(1, 0, dtls_t_piece(2, 6), body)
+    let .Some(m) = r.take(2, 0) else { assert false; return }
+    assert m.body == std.bytes.of_str("abcdefghij") && m.sequence == 2
+    // Too far ahead, too long, and out of range.
+    r.add(3, 0, DtlsFragment { kind: 11, total: 10, sequence: 7, offset: 0, at: 0, len: 10 }, body)
+    r.add(3, 0, DtlsFragment { kind: 11, total: 9000, sequence: 3, offset: 0, at: 0, len: 10 }, body)
+    r.add(3, 0, DtlsFragment { kind: 11, total: 10, sequence: 3, offset: 0, at: 5, len: 10 }, body)
+    assert r.partial.len() == 0
+}

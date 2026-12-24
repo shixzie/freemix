@@ -86,3 +86,25 @@ test "trigger edit: the largest answer fits one record and only answers its requ
     assert !tep_message(.Refused { issue: "stale" }).answers(ask)
     assert (try tep_message(.Refused { issue: "Title: SECRET" }).validate()).is_err()
 }
+
+test "guest triggers: new events and places survive the wire, bad places are refused and older rules keep their bytes" {
+    let every: Vec<TriggerEditEvent> = [.CallConnected, .CallDisconnected, .SpeakerStarted, .SpeakerStopped,
+        .Entered { place: .Program }, .Left { place: .Output { output: 4 } }]
+    for event in every {
+        let rule = tep_rule(1, event)
+        if !(event is .Entered { .. } | .Left { .. }) { rule.while_in = .Some(.Mix { mix: 16 }) }
+        let command = tep_command(.Add { rule, index: .None })
+        command.validate()?
+        assert std.json.decode<TriggerEditCommand>(std.json.encode(command))? == command
+    }
+    let bad: Vec<TriggerEditRule> = [
+        tep_rule(1, .Entered { place: .Mix { mix: 1 } }), tep_rule(1, .Left { place: .Output { output: 5 } }),
+        TriggerEditRule { while_in: .Some(.Mix { mix: 17 }), ..tep_rule(1) }, TriggerEditRule { while_in: .Some(.Output { output: 0 }), ..tep_rule(1) },
+        TriggerEditRule { while_in: .Some(.Program), ..tep_rule(1, .TransitionOut) }, TriggerEditRule { while_in: .Some(.Program), ..tep_rule(1, .Left { place: .Program }) },
+    ]
+    for rule in bad { assert (try tep_command(.Replace { rule: rule.clone() }).validate()).is_err() }
+    assert !std.json.encode(tep_rule(1)).contains("while_in")
+    // An edit of only the place is a change to whoever read the rule before.
+    let gated = TriggerEditRule { while_in: .Some(.Program), ..tep_rule(1) }
+    assert trigger_edit_fingerprint([gated]) != trigger_edit_fingerprint([tep_rule(1)])
+}

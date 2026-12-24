@@ -60,6 +60,7 @@ priv enum AuthorEventJson {
     GradeChanged { change: GradeDeskChange, history: EditHistoryStatus }
     DspChanged { change: DspDeskChange, history: EditHistoryStatus }
     TriggerEditChanged { change: TriggerEditChange, history: EditHistoryStatus }
+    DrawDeskChanged { change: DrawDeskChange, history: EditHistoryStatus }
 }
 
 priv fn author_payload(move value: AuthorEventJson) -> EventPayload {
@@ -68,6 +69,7 @@ priv fn author_payload(move value: AuthorEventJson) -> EventPayload {
         .GradeChanged { change, history } => .GradeChanged { change, history },
         .DspChanged { change, history } => .DspChanged { change, history },
         .TriggerEditChanged { change, history } => .TriggerEditChanged { change, history },
+        .DrawDeskChanged { change, history } => .DrawDeskChanged { change, history },
     }
 }
 
@@ -135,6 +137,7 @@ priv fn encode_event(move event: EventPayload, mut out: [u8], mut at: u64) {
         .GradeChanged { change, history } => std.Json.to_json<AuthorEventJson>(.GradeChanged { change, history }, mut out, mut at),
         .DspChanged { change, history } => std.Json.to_json<AuthorEventJson>(.DspChanged { change, history }, mut out, mut at),
         .TriggerEditChanged { change, history } => std.Json.to_json<AuthorEventJson>(.TriggerEditChanged { change, history }, mut out, mut at),
+        .DrawDeskChanged { change, history } => std.Json.to_json<AuthorEventJson>(.DrawDeskChanged { change, history }, mut out, mut at),
         .ShortcutChanged { change, total, history } =>
             std.Json.to_json<EditEventJson>(.ShortcutChanged { change, total, history }, mut out, mut at),
         .InputRenamed { input, name } => std.Json.to_json<EditEventJson>(.InputRenamed { input, name }, mut out, mut at),

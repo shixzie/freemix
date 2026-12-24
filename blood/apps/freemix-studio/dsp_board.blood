@@ -38,6 +38,25 @@ priv const DB_LAST: i64 = 2399
 /// and limiter: the order in which the sound passes.
 priv const DB_STAGES: u64 = 13
 priv const DB_BAND: u64 = 4
+/// Master and the aux buses are chosen in the same list as the strips. Their
+/// numbers there are above those that a show gives its inputs.
+priv const DB_BUS: u64 = 18_446_744_073_709_551_600
+
+priv fn dsp_board_key(input: freemix.protocol.WireInputId, bus: Option<freemix.protocol.DspDeskBus>) -> u64 {
+    if bus is .Some(named) { DB_BUS + named.number().to_u64() } else { input.value }
+}
+
+/// The bus that a number of the list stands for. `None`: a strip.
+priv fn dsp_board_bus(key: u64) -> Option<freemix.protocol.DspDeskBus> {
+    if key < DB_BUS { return .None }
+    freemix.protocol.dsp_desk_bus((key - DB_BUS).to_u8())
+}
+
+priv fn dsp_board_query(key: u64) -> freemix.protocol.DspDeskQuery {
+    let bus = dsp_board_bus(key)
+    freemix.protocol.DspDeskQuery { input: input_wire(if bus.is_some() { 0 } else { key }), bus }
+}
+
 /// Most numbers of one stage.
 priv const DB_FIELDS: u64 = 6
 
@@ -112,6 +131,7 @@ priv struct DspBoardState {
     flight: Option<DspBoardFlight> = .None
     doubt: Option<DspBoardDoubt> = .None
 
+    // A strip, or a bus: see `dsp_board_bus`.
     input: u64 = 0
     stage: u64 = 0
     editor: Option<freemix.ui.DspDeskEditor> = .None
@@ -414,7 +434,7 @@ priv fn dsp_board_sync(mut s: DspBoardState, data: DspBoardData, now_ms: u64) {
         }
     }
     // While offline the last strip stays on screen, and its draft can change.
-    if data.message is .Some(message) && dsp_board_audio(s.role) && message.state.input.value == s.input && s.input != 0 { dsp_board_take(mut s, message) }
+    if data.message is .Some(message) && dsp_board_audio(s.role) && dsp_board_key(message.state.input, message.state.bus) == s.input && s.input != 0 { dsp_board_take(mut s, message) }
 }
 
 // ---- Doubt ---------------------------------------------------------------
@@ -423,11 +443,11 @@ priv fn dsp_board_verdict(s: DspBoardState, data: DspBoardData) -> DspBoardVerdi
     let .Some(doubt) = s.doubt else { return .Reading }
     let command = doubt.operation.command
     if !data.online { return .Reading }
-    if data.gone == command.input.value { return .Gone }
+    if data.gone == dsp_board_key(command.input, command.bus) { return .Gone }
     if !data.current { return .Reading }
     let .Some(message) = data.message else { return .Reading }
     if !dsp_board_home(message.server, doubt.server) { return .Gone }
-    if message.state.input != command.input { return .Reading }
+    if message.state.input != command.input || message.state.bus != command.bus { return .Reading }
     if message.state.generation != command.generation { return .Gone }
     if message.state.fingerprint == command.fingerprint { return .Untouched }
     if message.state.rack.with(command.operation) == message.state.rack { .Looks } else { .Changed }
@@ -454,7 +474,7 @@ priv fn dsp_board_blocked(s: DspBoardState, data: DspBoardData) -> freemix.ui.Gu
     if s.flight.is_some() { return freemix.ui.guide_text("Waiting for the last change.", "Esperando el último cambio.") }
     if s.doubt.is_some() { return freemix.ui.guide_text("Repeat or dismiss the last change first.", "Repite u olvida antes el último cambio.") }
     if !data.problem.en.is_empty() { return data.problem.clone() }
-    if s.input == 0 { return freemix.ui.guide_text("The show has no inputs.", "El proyecto no tiene entradas.") }
+    if s.input == 0 { return freemix.ui.guide_text("The show has no inputs. Choose Master or an aux bus.", "El proyecto no tiene entradas. Elige Máster o un bus auxiliar.") }
     if !data.current || s.editor.is_none() { return freemix.ui.guide_text("Reading the strip.", "Leyendo el canal.") }
     dsp_board_fixed(s)
 }
@@ -622,7 +642,7 @@ priv fn dsp_board_press(mut s: DspBoardState, data: DspBoardData, tag: i64, seen
 // it, and no conflict with it.
 priv fn dsp_board_accept(mut s: DspBoardState, command: freemix.protocol.DspDeskCommand, revision: u64) {
     let .Some(editor) = s.editor.clone() else { return }
-    if editor.state.input != command.input { return }
+    if editor.state.input != command.input || editor.state.bus != command.bus { return }
     editor.state.rack = editor.state.rack.with(command.operation)
     // Older readings are without the edit.
     editor.revision = std.num.max(editor.revision, revision)

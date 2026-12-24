@@ -1,0 +1,147 @@
+namespace freemix.control
+
+// Who may drive a live browser page, and what a repeated order is told.
+//
+// Pages can sign in, post and buy, so only operators and administrators at a
+// desk may touch one. Web sessions may read the status and nothing else,
+// whatever their role: a phone that is left on a table must not hold somebody
+// else's signed-in page. The padlocks protect the project and do not stop
+// live control, as with cameras and media transport.
+//
+// Nothing here is written to the journal and no order moves the revision. The
+// receipts and the log of recent actions live as long as the daemon runs.
+
+pub const MAX_BROWSER_RECEIPTS: u64 = 256
+/// One principal can only push out its own receipts before the table is full.
+pub const MAX_BROWSER_PRINCIPAL_RECEIPTS: u64 = 64
+
+/// `result` carries the fingerprint in place of the request ID. A fingerprint
+/// covers typed text, so it stays in this table.
+priv struct BrowserReceipt { digest: str, principal: u64, result: freemix.protocol.CommandResult }
+
+pub struct BrowserReceipts {
+    priv run: u64
+    priv rows: Vec<BrowserReceipt> = []
+    priv log: Vec<freemix.protocol.BrowserLogEntry> = []
+}
+
+/// `run` is 0 when no page was approved.
+pub fn BrowserReceipts.new(run: u64) -> BrowserReceipts { BrowserReceipts { run } }
+
+pub fn BrowserReceipts.len(r: BrowserReceipts) -> u64 { r.rows.len() }
+
+pub fn BrowserReceipts.recent(r: BrowserReceipts) -> Vec<freemix.protocol.BrowserLogEntry> { r.log.clone() }
+
+/// An order that may go ahead now. Use it before the core is released.
+pub struct BrowserTicket {
+    priv id: str
+    priv digest: str
+    priv fingerprint: str
+    priv principal: u64
+    priv input: freemix.protocol.WireInputId
+    priv action: str
+    /// A pointer move is replaced by the next one and needs no receipt.
+    priv passing: bool
+    priv at_ms: u64
+}
+
+priv fn browser_refusal(core: ControlCore, id: str, fault: freemix.protocol.BrowserFault, retryable: bool) -> freemix.protocol.CommandResult {
+    simple_rejected(id, fault.code().token(), fault.message(), core.revision(), retryable, .Some(fault.code()))
+}
+
+priv fn browser_denied(core: ControlCore, id: str, message: str) -> freemix.protocol.CommandResult {
+    simple_rejected(id, "forbidden", message, core.revision(), false, .Some(.PermissionDenied))
+}
+
+/// Whether this caller may drive pages. The gate cannot widen it.
+pub fn may_drive_browser(caller: freemix.ingress.CallerContext) -> bool needs { freemix.auth.AuthGate } {
+    !caller.web && (caller.role is .Operator | .Admin) && allows_media_transport(caller)
+}
+
+priv fn authorize_browser(core: ControlCore, caller: freemix.ingress.CallerContext, id: str)
+    -> Option<freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    if caller.principal_id == 0 || caller.session_id == 0 { return .Some(browser_denied(core, id, "caller identity is invalid")) }
+    if caller.web { return .Some(browser_denied(core, id, "browser pages cannot be controlled from the web")) }
+    if !may_drive_browser(caller) { return .Some(browser_denied(core, id, "caller role is not authorized for this command")) }
+    .None
+}
+
+/// Whether this session may read the pages' status. Web sessions may.
+pub fn authorize_browser_pages(core: ControlCore, caller: freemix.ingress.CallerContext, request: str)
+    -> Result<(), freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    if caller.principal_id == 0 || caller.session_id == 0 {
+        return .Err(browser_denied(core, request, "caller identity is invalid"))
+    }
+    if authorize_action(caller, .ViewStatus) is .Err(refusal) { return .Err(refused_result(request, refusal, core.revision())) }
+    .Ok(())
+}
+
+/// Needs the permission also to repeat an earlier answer. `Err` is the answer
+/// to send: a refusal, or what this request was told before.
+pub fn check_browser_order(
+    core: ControlCore, receipts: BrowserReceipts, caller: freemix.ingress.CallerContext,
+    req: freemix.protocol.BrowserControlRequest, now_ms: u64,
+) -> Result<BrowserTicket, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    if (try req.validate()).is_err() { return .Err(browser_refusal(core, req.request_id, .Invalid, false)) }
+    if authorize_browser(core, caller, req.request_id) is .Some(refusal) { return .Err(refusal) }
+    let ticket = BrowserTicket {
+        id: req.request_id.clone(),
+        digest: freemix.persistence.sha256_text("${caller.principal_id}:${req.idempotency_key}"),
+        fingerprint: "peer-${freemix.persistence.sha256_text("browser:${std.json.encode(req.control)}")}",
+        principal: caller.principal_id, input: req.control.input, action: req.control.order.token(),
+        passing: req.control.order is .Move { .. }, at_ms: now_ms,
+    }
+    for row in receipts.rows {
+        if row.digest == ticket.digest { return .Err(peer_reply(ticket.id, ticket.fingerprint, row.result, core.revision())) }
+    }
+    if req.deadline_ms is .Some(deadline) && now_ms > deadline {
+        return .Err(simple_rejected(req.request_id, "deadline_exceeded", "command deadline exceeded",
+            core.revision(), true, .Some(.DeadlineExceeded)))
+    }
+    if receipts.run == 0 { return .Err(browser_refusal(core, req.request_id, .NotGranted, false)) }
+    // Its receipt, if there was one, went with the run it names.
+    if req.control.run != receipts.run { return .Err(browser_refusal(core, req.request_id, .Stale, false)) }
+    .Ok(move ticket)
+}
+
+priv fn note_browser(mut receipts: BrowserReceipts, ticket: BrowserTicket, outcome: str) {
+    if ticket.passing { return }
+    if receipts.log.len() >= freemix.protocol.MAX_BROWSER_LOG { let _ = receipts.log.try_remove(0) }
+    receipts.log.push(freemix.protocol.BrowserLogEntry {
+        at_ms: ticket.at_ms, principal: ticket.principal, input: ticket.input, action: ticket.action.clone(), outcome: outcome.clone(),
+    })
+}
+
+/// The oldest receipt of `principal`, or of anybody.
+priv fn drop_browser_receipt(mut receipts: BrowserReceipts, principal: Option<u64>) {
+    for i in 0..receipts.rows.len() {
+        if principal.is_none() || principal == .Some(receipts.rows[i].principal) {
+            let _ = receipts.rows.try_remove(i)
+            return
+        }
+    }
+}
+
+/// What the page answered. An order that did something keeps its receipt, so a
+/// repeat after a lost answer cannot click or type twice. A refused one did
+/// nothing, and its key may be tried again.
+pub fn finish_browser_order(core: ControlCore, mut receipts: BrowserReceipts, ticket: BrowserTicket,
+    fault: Option<freemix.protocol.BrowserFault>) -> freemix.protocol.CommandResult {
+    if fault is .Some(why) {
+        note_browser(mut receipts, ticket, why.code().token())
+        return browser_refusal(core, ticket.id, why, why.retryable())
+    }
+    note_browser(mut receipts, ticket, "accepted")
+    let revision = core.revision()
+    if !ticket.passing {
+        let own: u64 = 0
+        for row in receipts.rows { if row.principal == ticket.principal { own += 1 } }
+        if own >= MAX_BROWSER_PRINCIPAL_RECEIPTS { drop_browser_receipt(mut receipts, .Some(ticket.principal)) }
+        else if receipts.rows.len() >= MAX_BROWSER_RECEIPTS { drop_browser_receipt(mut receipts, .None) }
+        receipts.rows.push(BrowserReceipt {
+            digest: ticket.digest.clone(), principal: ticket.principal,
+            result: .Accepted { id: ticket.fingerprint.clone(), revision, scheduled_frame: .None },
+        })
+    }
+    .Accepted { id: ticket.id.clone(), revision, scheduled_frame: .None }
+}

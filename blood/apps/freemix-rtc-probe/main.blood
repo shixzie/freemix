@@ -1,0 +1,349 @@
+namespace freemix_rtc_probe
+
+// Evidence, not product: one browser on this machine against `freemix.network`'s WebRTC session.
+// Everything binds 127.0.0.1. `echo` sends the guest's own media back. The others run the call the
+// daemon uses: `decode` turns the guest's media into pictures and samples, `source` sends FFmpeg's
+// test pattern and tone, `studio` does both. `lobby` is the whole guest path, see `lobby.blood`.
+
+
+priv const USAGE: str = "usage: freemix-rtc-probe --http PORT [--mode echo|decode|source|studio|lobby] [--codec vp8|h264] [--drop-in PERCENT] [--drop-out PERCENT] [--seconds N] [--show-sdp]"
+
+@derive(Eq)
+priv struct Options {
+    http: u16 = 0
+    mode: str = "echo"
+    codec: str = "vp8"
+    drop_in: u64 = 0
+    drop_out: u64 = 0
+    /// Ends by itself after this long, whatever happens.
+    seconds: u64 = 120
+    show_sdp: bool = false
+    /// The daemon's page scripts, for `lobby`.
+    script: str = ""
+    worklet: str = ""
+    no_rtc: bool = false
+}
+
+priv fn read_options(args: Vec<str>) -> Option<Options> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--show-sdp" {
+            o.show_sdp = true
+            i += 1
+            continue
+        }
+        if args[i] == "--no-rtc" {
+            o.no_rtc = true
+            i += 1
+            continue
+        }
+        if i + 1 >= args.len() { return .None }
+        let value = args[i + 1]
+        let number = (try std.num.parse_u64(value)).ok()
+        match args[i] {
+            "--http" => { o.http = (number ?? 0).to_u16() }
+            "--mode" => { o.mode = value.clone() }
+            "--script" => { o.script = value.clone() }
+            "--worklet" => { o.worklet = value.clone() }
+            "--codec" => { o.codec = value.clone() }
+            "--drop-in" => { o.drop_in = number ?? 100 }
+            "--drop-out" => { o.drop_out = number ?? 100 }
+            "--seconds" => { o.seconds = number ?? 0 }
+            _ => return .None
+        }
+        i += 2
+    }
+    if o.http == 0 || o.drop_in >= 100 || o.drop_out >= 100 || o.seconds == 0 { return .None }
+    if o.mode != "echo" && o.mode != "decode" && o.mode != "source" && o.mode != "studio" && o.mode != "lobby" { return .None }
+    if o.codec != "vp8" && o.codec != "h264" { return .None }
+    .Some(o)
+}
+
+/// Media of one section on its way through.
+priv struct Lane {
+    mid: str
+    video: bool
+    payload_type: u8
+    jitter: freemix.network.RtpJitterBuffer
+}
+
+priv struct Probe {
+    options: Options
+    session: Option<freemix.network.WebrtcSession>
+    /// In every mode but `echo`.
+    call: Option<freemix.guest_media.GuestCall> = .None
+    lanes: Vec<Lane>
+    /// xorshift state for the loss, fixed so that runs differ only by timing.
+    dice: u64 = 0x9e37_79b9_7f4a_7c15
+    lost_in: u64 = 0
+    lost_out: u64 = 0
+    connected: bool = false
+    ended: str = ""
+}
+
+priv fn roll(mut p: Probe, percent: u64) -> bool {
+    if percent == 0 { return false }
+    p.dice = p.dice ^ (p.dice << 13)
+    p.dice = p.dice ^ (p.dice >> 7)
+    p.dice = p.dice ^ (p.dice << 17)
+    (p.dice >> 20) % 100 < percent
+}
+
+priv fn peer_of(a: std.sys.SocketAddr) -> freemix.network.RtcAddress {
+    match a {
+        .V4 { ip, port } => freemix.network.RtcAddress { v6: false, hi: 0, lo: ip.addr.to_u64(), port },
+        .V6 { ip, port, .. } => freemix.network.RtcAddress.v6(ip.hi, ip.lo, port),
+    }
+}
+
+priv fn send_all(mut p: Probe, fd: std.os.Fd, sends: Vec<freemix.network.WebrtcSend>) needs { std.sys.Net } {
+    for x in sends {
+        if roll(mut p, p.options.drop_out) {
+            p.lost_out += 1
+            continue
+        }
+        let to: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr { addr: x.to.lo.to_u32() }, port: x.to.port }
+        let _ = try std.sys.Net.send_to(fd, to, x.bytes.view_of())
+    }
+}
+
+priv fn accept_offer(mut p: Probe, offer: str, port: u16, now_ms: u64) -> str
+    needs { std.sys.Random, std.sys.Clock } fails { freemix.network.WebrtcSdpError } {
+    let bare = freemix.network.WebrtcSdpError.InvalidMediaLine
+    let wall = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+    let made = freemix.network.DtlsIdentity.generate(wall / 1000) catch { _ => fail bare }
+    let .Some(identity) = move made else { fail freemix.network.WebrtcSdpError.InvalidFingerprint }
+    let video = if p.options.codec == "h264" { freemix.network.WebrtcCodecPreference.h264_constrained_baseline() } else { freemix.network.WebrtcCodecPreference.vp8() }
+    let way: freemix.network.WebrtcSdpDirection = match p.options.mode { "decode" => .RecvOnly, "source" => .SendOnly, _ => .SendRecv }
+    let config = freemix.network.WebrtcSessionConfig {
+        addresses: [freemix.network.WebrtcHostAddress { address: "127.0.0.1", port }],
+        audio: [freemix.network.WebrtcCodecPreference.opus()], video: [video],
+        audio_direction: way, video_direction: way, max_video_bitrate_bps: 2_500_000, unix_ms_at_zero: wall - now_ms,
+    }
+    let secrets = freemix.network.WebrtcSessionSecrets.draw() catch { _ => fail bare }
+    let entropy = freemix.network.DtlsEntropy.draw() catch { _ => fail bare }
+    if p.options.mode != "echo" {
+        let media = freemix.guest_media.CallMedia {
+            picture: freemix.guest_media.PictureShape { form: .Rgba, width: WIDTH, height: HEIGHT, rate: 30 },
+            feed: .Rgba { width: WIDTH, height: HEIGHT },
+            quality: freemix.guest_media.PictureQuality { width: WIDTH, height: HEIGHT, bitrate_bps: 800_000 },
+        }
+        let call = freemix.guest_media.GuestCall.accept(offer, config, media, secrets, move identity, move entropy, now_ms)?
+        let answer = call.answer()
+        p.call = .Some(move call)
+        return answer
+    }
+    let session = freemix.network.WebrtcSession.accept(offer, config, secrets, move identity, move entropy, now_ms)?
+    p.lanes = []
+    for s in session.sections() {
+        let video = s.codec != .Opus
+        p.lanes.push(Lane { mid: s.mid.clone(), video, payload_type: s.payload_type, jitter: freemix.network.RtpJitterBuffer.new(512, if video { 250 } else { 60 }) catch { _ => fail bare } })
+    }
+    let answer = session.answer()
+    p.session = .Some(move session)
+    p.connected = false
+    p.ended = ""
+    answer
+}
+
+/// Runs `f` on nothing: takes the session out, so that it can be changed beside the probe.
+priv fn handle(mut p: Probe, mut s: freemix.network.WebrtcSession, fd: std.os.Fd, out: freemix.network.WebrtcSessionOutput, now_ms: u64) needs { std.sys.Net } {
+    send_all(mut p, fd, out.sends)
+    for e in out.events {
+        match e {
+            .Connected { .. } => { p.connected = true }
+            .Ended { reason } => { p.ended = std.text.show(reason) }
+            .KeyframeWanted { mid } => {
+                // The picture is the guest's own, so the wish goes back to it.
+                let ask = s.request_keyframe(now_ms, mid)
+                send_all(mut p, fd, ask.sends)
+            }
+            .Media { mid, packet } => {
+                for i in 0..p.lanes.len() { if p.lanes[i].mid == mid { let _ = p.lanes[i].jitter.push(now_ms, packet.clone()) } }
+            }
+        }
+    }
+}
+
+priv fn echo(mut p: Probe, mut s: freemix.network.WebrtcSession, fd: std.os.Fd, now_ms: u64) needs { std.sys.Net } {
+    for i in 0..p.lanes.len() {
+        loop {
+            match p.lanes[i].jitter.pop(now_ms) {
+                .Wait => break
+                .Lost { .. } => if p.lanes[i].video {
+                    let ask = s.request_keyframe(now_ms, p.lanes[i].mid)
+                    send_all(mut p, fd, ask.sends)
+                }
+                .Packet { packet } => {
+                    if s.send(now_ms, p.lanes[i].mid, packet.payload_type, packet.timestamp, packet.marker, packet.payload.view_of()) is .Some(x) {
+                        send_all(mut p, fd, [x])
+                    }
+                }
+            }
+        }
+        if !p.lanes[i].video { continue }
+        let missing = p.lanes[i].jitter.nacks(now_ms, 40, 64)
+        let ask = s.request_packets(now_ms, p.lanes[i].mid, missing)
+        send_all(mut p, fd, ask.sends)
+    }
+}
+
+/// A variant's name without its type.
+priv fn bare(shown: str) -> str {
+    let parts = shown.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn status_line(p: Probe, ice: freemix.network.IceLiteState, dtls: freemix.network.DtlsState, x: freemix.network.WebrtcSessionStats, now_ms: u64) -> str {
+    let lost: u64 = 0
+    let late: u64 = 0
+    for l in p.lanes {
+        lost += l.jitter.stats().lost
+        late += l.jitter.stats().late
+    }
+    "{\"ms\":${now_ms},\"ice\":\"${bare(std.text.show(ice))}\",\"dtls\":\"${bare(std.text.show(dtls))}\",\"connected\":${p.connected},\"ended\":\"${p.ended}\",\"in\":${x.received},\"out\":${x.sent},\"resent\":${x.resent},\"dropped\":${x.dropped},\"unauthentic\":${x.unauthentic},\"nacksHeard\":${x.nacks_heard},\"nacksSent\":${x.nacks_sent},\"keyframesHeard\":${x.keyframes_heard},\"keyframesSent\":${x.keyframes_sent},\"remoteLoss\":${x.remote_loss},\"remoteJitter\":${x.remote_jitter},\"rttMs\":${x.round_trip_ms ?? 0},\"remb\":${x.bandwidth_bps ?? 0},\"gaveUp\":${lost},\"late\":${late},\"simLostIn\":${p.lost_in},\"simLostOut\":${p.lost_out}}"
+}
+
+/// The session's line with what the FFmpeg children did.
+priv fn call_line(p: Probe, c: freemix.guest_media.GuestCall, h: Heard, now_ms: u64) -> str {
+    let line = status_line(p, c.ice_state(), c.dtls_state(), c.stats(), now_ms)
+    let m = c.media_stats()
+    "${line[..line.len() - 1]},\"pictures\":${h.pictures},\"changed\":${h.changed},\"shown\":${h.shown},\"samples\":${h.samples},\"level\":${(h.level * 1000.0).to_u64()},\"concealed\":${m.concealed},\"picturesOut\":${m.pictures_out},\"keyframesOut\":${m.keyframes_out},\"bitrate\":${m.bitrate_bps},\"restarts\":${m.restarts}}"
+}
+
+priv fn serve(options: Options) -> u8 needs { std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, std.sys.Fs, freemix.process.Processes, std.sys.Env,  std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let listening = std.sys.Net.listen(std.sys.SocketAddr.localhost(options.http), std.sys.ListenOptions {})?
+    let set = try std.sys.Net.set_nonblocking(listening, true)
+    let http = HttpSide { listener: std.os.into_raw(move listening), conns: [] }
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0)) catch { e => { close_http(http); fail e } }
+    let ready = try { set?; std.sys.Net.set_nonblocking(fd, true)?; std.sys.Net.local_port(fd)? }
+    let port = match ready { .Ok(n) => n, .Err(e) => { std.sys.Net.close_quiet(move fd); close_http(http); fail e } }
+    std.sys.Stdio.eprintln("probe: http 127.0.0.1:${options.http} udp 127.0.0.1:${port} mode ${options.mode}")
+    if options.mode == "lobby" {
+        let code = lobby_main(options, mut http, move fd, port)
+        close_http(http)
+        return code
+    }
+    let p = Probe { options: options.clone(), session: .None, lanes: [] }
+    let started = std.sys.Clock.now()
+    let next_status: u64 = 0
+    let heard = Heard {}
+    let source: Option<Source> = .None
+    let reported = false
+    let buffer = std.bytes.Bytes.with_capacity(2048)
+    loop {
+        let now = (std.sys.Clock.now() - started) / 1_000_000
+        if now > p.options.seconds * 1000 { break }
+        let busy = false
+        for asked in http_step(mut http, now) {
+            busy = true
+            if asked.line.starts_with("GET / ") || asked.line.starts_with("GET /?") {
+                http_answer(mut http, asked.at, "200 OK", "text/html; charset=utf-8", PAGE)
+            } else if asked.line.starts_with("POST /offer ") {
+                if p.options.show_sdp { std.sys.Stdio.eprintln("OFFER\n${asked.body}") }
+                let answer: Result<str, str> = try { Result.Ok(accept_offer(mut p, asked.body, port, now)?) } catch { e => Result.Err(std.text.show(e)) }
+                match answer {
+                    .Ok(text) => {
+                        if p.options.show_sdp { std.sys.Stdio.eprintln("ANSWER\n${text}") }
+                        http_answer(mut http, asked.at, "200 OK", "application/sdp", text)
+                    }
+                    .Err(why) => {
+                        std.sys.Stdio.eprintln("probe: offer refused: ${why}")
+                        http_answer(mut http, asked.at, "400 Bad Request", "text/plain", why)
+                    }
+                }
+            } else if asked.line.starts_with("POST /report ") {
+                if p.session is .Some(s) { print_line("{\"final\":${status_line(p, s.ice_state(), s.dtls_state(), s.stats(), now)}}") }
+                if p.call is .Some(c) { print_line("{\"final\":${call_line(p, c, heard, now)}}") }
+                print_line("{\"browser\":${asked.body}}")
+                http_answer(mut http, asked.at, "200 OK", "text/plain", "ok")
+                reported = true
+            } else {
+                http_answer(mut http, asked.at, "404 Not Found", "text/plain", "no")
+            }
+        }
+        // Out of its place while it works, so that the probe itself can be changed too.
+        if p.session.take() is .Some(taken) {
+            let s = move taken
+            for _ in 0..256 {
+                buffer.clear()
+                let got: Option<std.sys.DatagramInfo> = try { Option.Some(std.sys.Net.recv_from(fd, mut buffer, 2048)?) } catch { _ => Option.None }
+                let .Some(info) = got else { break }
+                busy = true
+                if roll(mut p, p.options.drop_in) {
+                    p.lost_in += 1
+                    continue
+                }
+                let out = s.receive(now, peer_of(info.addr), buffer.view_of())
+                handle(mut p, mut s, fd, out, now)
+            }
+            let due = s.tick(now)
+            handle(mut p, mut s, fd, due, now)
+            echo(mut p, mut s, fd, now)
+            if now >= next_status {
+                next_status = now + 1000
+                print_line("{\"status\":${status_line(p, s.ice_state(), s.dtls_state(), s.stats(), now)}}")
+            }
+            p.session = .Some(move s)
+        }
+        if p.call.take() is .Some(taken) {
+            let c = move taken
+            for _ in 0..256 {
+                buffer.clear()
+                let got: Option<std.sys.DatagramInfo> = try { Option.Some(std.sys.Net.recv_from(fd, mut buffer, 2048)?) } catch { _ => Option.None }
+                let .Some(info) = got else { break }
+                busy = true
+                if roll(mut p, p.options.drop_in) {
+                    p.lost_in += 1
+                    continue
+                }
+                send_all(mut p, fd, c.receive(now, peer_of(info.addr), buffer.view_of()))
+            }
+            send_all(mut p, fd, c.step(now))
+            hear(mut heard, mut c)
+            if c.connected() && !p.connected {
+                p.connected = true
+                if p.options.mode != "decode" { source = (try source_open()).ok() }
+            }
+            if c.ended() is .Some(why) { p.ended = std.text.show(why) }
+            if source.take() is .Some(playing) {
+                let s = playing
+                source_step(mut s, mut c, now)
+                source = .Some(s)
+            }
+            if now >= next_status {
+                next_status = now + 1000
+                print_line("{\"status\":${call_line(p, c, heard, now)}}")
+            }
+            p.call = .Some(move c)
+        }
+        if reported && http.conns.is_empty() { break }
+        if !busy { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    if source is .Some(s) { source_close(s) }
+    if p.call.take() is .Some(taken) {
+        let c = move taken
+        send_all(mut p, fd, c.close((std.sys.Clock.now() - started) / 1_000_000))
+    }
+    std.sys.Net.close_quiet(move fd)
+    close_http(http)
+    if reported { 0 } else { 3 }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let .Some(options) = read_options(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try { provide { std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } { provide { freemix.process.Processes.Posix } { serve(options)? } } } catch {
+        e => {
+            std.sys.Stdio.eprintln("probe: ${std.text.show(e)}")
+            1
+        }
+    }
+}
+
+priv fn print_line(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${text}\n"))
+}

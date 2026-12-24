@@ -1,0 +1,37 @@
+namespace freemix.protocol
+
+priv fn zw_ok(kind: ClockDeskKind, format: ClockDeskFormat = .HoursMinutesSeconds) -> bool {
+    (try ClockDeskDefinition { clock: 1, name: "A", kind: kind.clone(), format }.validate()).is_ok()
+}
+
+test "zone clocks: wire kinds are checked, survive the wire and leave the old ones' bytes alone" {
+    let evening = ClockDeskWall { hour: 20, minute: 0 }
+    let dated = ClockDeskWall { date: .Some(ClockDeskDate { year: 2028, month: 2, day: 29 }), ..evening }
+    let good: Vec<ClockDeskKind> = [ClockDeskKind.ZoneTime { zone: "Europe/Madrid" }, .ZoneTarget { zone: "UTC+05:30", at: evening },
+        .ZoneTarget { zone: "UTC", at: dated, overrun: true }, .ZoneTarget { zone: "UTC", at: dated, up: true }, .ReplayDeck {},
+        .ReplayDeck { deck: .Some(2), remaining: true }, .Recorder { slot: 2 }, .IsoTake]
+    for kind in good {
+        assert zw_ok(kind)
+        assert std.json.decode<ClockDeskKind>(std.json.encode(kind))? == kind
+    }
+    assert zw_ok(.ZoneTime { zone: "UTC" }, .TwelveHour) && !zw_ok(.ZoneTime { zone: "UTC" }, .MinutesSeconds) && !zw_ok(.IsoTake, .HoursMinutes)
+    for bad in ["", "../passwd", "/etc", "a//b", "a b", "a.b"] { assert !zw_ok(.ZoneTime { zone: bad.clone() }) && !zw_ok(.ZoneTarget { zone: bad.clone(), at: evening }) }
+    assert !zw_ok(.ZoneTarget { zone: "UTC", at: evening, overrun: true }) && !zw_ok(.ZoneTarget { zone: "UTC", at: dated, up: true, overrun: true })
+    assert !zw_ok(.ZoneTarget { zone: "UTC", at: ClockDeskWall { hour: 24, minute: 0 } })
+    assert std.json.encode(ClockDeskKind.TimeOfDay { utc_offset_minutes: 60 }) == "{\"TimeOfDay\":{\"utc_offset_minutes\":60}}"
+}
+
+test "deck clocks: wire kinds refuse unknown decks and recorders" {
+    for deck in [0u8, 3, 255] { assert !zw_ok(.ReplayDeck { deck: .Some(deck) }) && !zw_ok(.Recorder { slot: deck }) }
+    assert zw_ok(.ReplayDeck { deck: .Some(1) }) && zw_ok(.Recorder { slot: 1 })
+}
+
+test "zone clocks: wall times are read strictly and written back the same" {
+    for text in ["20:00", "00:00:30", "2028-02-29T20:00", "2027-03-28T02:30:15"] {
+        assert ClockDeskWall.from_text(text) is .Some(wall) && wall.text() == text
+        assert ClockDeskWall.from_text(text.replace("T", " ")) == ClockDeskWall.from_text(text)
+    }
+    for bad in ["", "20", "8:00", "24:00", "20:60", "20:00:60", "2027-02-29T20:00", "2027-2-28 20:00", "2019-01-01 20:00", "2200-01-01 20:00", "2027-01-01", "a:bc", "2027-01-01 20:00 x"] {
+        assert ClockDeskWall.from_text(bad).is_none()
+    }
+}

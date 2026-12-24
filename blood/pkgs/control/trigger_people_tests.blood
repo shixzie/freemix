@@ -1,0 +1,207 @@
+namespace freemix.control
+
+// The whole authority: real ticks, submits, journal and arming. Only the
+// calls and the levels are scripted, as the daemon would report them.
+
+priv fn gtc_rule(id: u64, input: u64, event: freemix.model.InputTriggerEvent, shortcut: u64) -> freemix.model.InputTriggerRule {
+    it_rule(id, input, event, shortcut)
+}
+
+/// `it_show` with shortcut 9 to unmute input 1.
+priv fn gtc_core(rules: Vec<freemix.model.InputTriggerRule>) -> ControlCore fails { freemix.model.ModelError } {
+    let show = it_show()
+    it_key(mut show, .AudioMute { input: .Fixed { input: it_in(1) }, muted: false })
+    let core = ControlCore.new(show, pc_new_project()?, ControlConfig.demo())
+    assert core.arm_input_triggers(freemix.model.InputTriggerConfig { rules: rules.clone() }).is_ok()
+    core
+}
+
+/// One daemon tick. `calls` are inputs with a guest, `loud` those who speak.
+priv fn gtc_tick(mut core: ControlCore, frame: u64, calls: [u64], loud: [u64])
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let _ = tick_control(mut core, frame, frame * 33)
+    let lines: Vec<freemix.engine.InputTriggerCall> = []
+    let levels: Vec<freemix.engine.InputTriggerLevel> = []
+    for row in core.show().inputs {
+        let id = row.id.value
+        if (calls.any { c => c == id }) { lines.push(freemix.engine.InputTriggerCall { input: row.id, generation: row.generation, call: id + 100 }) }
+        let on = loud.any { l => l == id }
+        levels.push(freemix.engine.InputTriggerLevel { input: row.id, generation: row.generation, level_millidb: if on { -20_000 } else { -100_000 } })
+    }
+    core.observe_trigger_people(lines.view_of(), .Some(levels))
+}
+
+priv fn gtc_program(core: ControlCore) -> u64 { if core.show().current_program() is .Some(id) { id.value } else { 0 } }
+
+priv fn gtc_last(core: ControlCore) -> Option<InputTriggerOutcome> {
+    let rows = core.input_triggers.reports()
+    if rows.is_empty() { .None } else { .Some(rows[rows.len() - 1].outcome.clone()) }
+}
+
+priv fn gtc_fired(core: ControlCore) -> u64 {
+    core.input_triggers.reports().filter({ row => row.outcome is .Fired { .. } }).len()
+}
+
+test "guest triggers: a call acts in the next tick on the input that carries it, and hanging up acts once" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        // Shortcut 7 takes "the selected input".
+        let core = gtc_core([gtc_rule(1, 3, .CallConnected, 7), gtc_rule(2, 3, .CallDisconnected, 1)])?
+        gtc_tick(mut core, 1, [], [])
+        gtc_tick(mut core, 2, [3], [])
+        assert gtc_program(core) == 1
+        for frame in 3..=6u64 { gtc_tick(mut core, frame, [3], []) }
+        assert gtc_program(core) == 3 && core.revision() == 1
+        for frame in 7..=10u64 { gtc_tick(mut core, frame, [], []) }
+        assert gtc_program(core) == 1 && core.revision() == 2
+    }
+}
+
+test "guest triggers: a copy's self trigger takes the copy and waits for its own arming" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = gtc_core([])?
+        let author = pc_caller(.Admin)
+        let edit = freemix.protocol.TriggerEditCommand { input: 2, generation: 0, fingerprint: freemix.protocol.trigger_edit_fingerprint([]),
+            operation: .Add { rule: freemix.protocol.TriggerEditRule { rule: 1, event: .CallConnected, shortcut: 7 }, index: .None } }
+        let add = pc_cmd("add", "add", .TriggerEdit { operation: edit })
+        add.expected_revision = .Some(0)
+        assert pc_accepted_revision(control_submit_at(mut core, author, add, 1)?) == 1
+        let copy = pc_cmd("copy", "copy", .Inputs { operation: .Duplicate { source: pc_id(2), input: pc_id(5), name: .None } })
+        assert pc_accepted_revision(control_submit_at(mut core, author, copy, 2)?) == 2
+        gtc_tick(mut core, 1, [], [])
+        gtc_tick(mut core, 2, [5], [])
+        gtc_tick(mut core, 3, [], [])
+        assert gtc_program(core) == 1 && core.input_watch.is_off()
+        let request = freemix.protocol.TriggerEditRequest { request_id: "q", action: .Input { input: 5 } }
+        let .Some(freemix.protocol.TriggerEditMessage { reply: .Sheet { sheet }, .. }) = editor_trigger(mut core, author, request) else { assert false; return }
+        assert sheet.rows.len() == 1 && sheet.rows[0].rule.rule == 2 && sheet.rows[0].state == .Held && sheet.rows[0].issue.is_none()
+        let arm = freemix.protocol.TriggerEditRequest { request_id: "q", action: .Arm { input: 5, generation: sheet.generation,
+            fingerprint: sheet.fingerprint, revision: core.revision(), server: core.server.clone() } }
+        assert editor_trigger(mut core, author, arm) is .Some(msg) && msg.reply is .Sheet { .. }
+        // The source has a guest as well, and its rule is not armed.
+        gtc_tick(mut core, 4, [2], [])
+        gtc_tick(mut core, 5, [2], [])
+        assert gtc_program(core) == 1
+        gtc_tick(mut core, 6, [2, 5], [])
+        gtc_tick(mut core, 7, [2, 5], [])
+        assert gtc_program(core) == 5
+    }
+}
+
+test "guest triggers: rules that mute the speaker they react to stop after the chain limit" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        // Speaking mutes input 1, silence unmutes it, and it speaks again.
+        let core = gtc_core([gtc_rule(1, 1, .SpeakerStarted, 5), gtc_rule(2, 1, .SpeakerStopped, 9)])?
+        for frame in 1..=3_000u64 { gtc_tick(mut core, frame, [1], [1]) }
+        assert gtc_fired(core) == 1 + MAX_INPUT_TRIGGER_DEPTH && core.revision() == 1 + MAX_INPUT_TRIGGER_DEPTH
+        assert gtc_last(core) == .Some(.ChainLimit)
+        assert core.input_triggers.pending_len() == 0
+    }
+}
+
+test "guest triggers: cameras follow a long conversation, which is no loop" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = gtc_core([gtc_rule(1, 2, .SpeakerStarted, 7), gtc_rule(2, 3, .SpeakerStarted, 7)])?
+        for round in 0..24u64 {
+            let who = 2 + round % 2
+            for i in 1..=45u64 { gtc_tick(mut core, round * 45 + i, [2, 3], [who]) }
+            assert gtc_program(core) == who && core.revision() == round + 1
+        }
+        assert gtc_fired(core) == 24
+    }
+}
+
+test "guest triggers: rules that send each other to Program stop, and a delayed one ends with its place" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = gtc_core([gtc_rule(1, 1, .Entered { place: .Program }, 2), gtc_rule(2, 1, .Left { place: .Program }, 1)])?
+        gtc_tick(mut core, 1, [], [])
+        let cut = pc_cmd("cut", "cut", .Cut)
+        assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Operator), cut, 34)?) == 1
+        for frame in 2..=60u64 { gtc_tick(mut core, frame, [], []) }
+        assert core.revision() == 2 + MAX_INPUT_TRIGGER_DEPTH
+        assert gtc_last(core) == .Some(.ChainLimit)
+
+        let gated = gtc_rule(1, 2, .CallConnected, 4)
+        gated.while_in = .Some(.Program)
+        gated.delay_frames = 5
+        let held = gtc_core([gated])?
+        gtc_tick(mut held, 1, [], [])
+        gtc_tick(mut held, 2, [2], [])
+        gtc_tick(mut held, 3, [], [])
+        assert held.input_triggers.pending_len() == 0
+        let _ = control_submit_at(mut held, pc_caller(.Operator), cut, 100)?
+        gtc_tick(mut held, 4, [2], [])
+        gtc_tick(mut held, 5, [2], [])
+        assert held.input_triggers.pending_len() == 1
+        let away = pc_cmd("away", "away", .Cut)
+        let _ = control_submit_at(mut held, pc_caller(.Operator), away, 170)?
+        for frame in 6..=20u64 { gtc_tick(mut held, frame, [2], []) }
+        assert held.input_triggers.pending_len() == 0 && gtc_fired(held) == 0 && gtc_program(held) == 1
+    }
+}
+
+priv fn gtc_add(tag: str, id: u64, revision: u64, rules: [freemix.protocol.TriggerEditRule], rule: freemix.protocol.TriggerEditRule)
+    -> freemix.protocol.CommandMessage {
+    let edit = freemix.protocol.TriggerEditCommand { input: 2, generation: 0, fingerprint: freemix.protocol.trigger_edit_fingerprint(rules),
+        operation: .Add { rule: freemix.protocol.TriggerEditRule { rule: id, ..rule.clone() }, index: .None } }
+    let cmd = pc_cmd(tag, tag, .TriggerEdit { operation: edit })
+    cmd.expected_revision = .Some(revision)
+    cmd
+}
+
+test "guest triggers: every kind is saved, undone, redone and reloaded, and guarded like any other edit" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "guests.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let project = pc_new_project()?
+        project.shortcuts = [freemix.model.Shortcut { id: 1, name: "Me", action: .Actions { actions: [.Take { input: .Selected }] } }]
+        let core = ControlCore.from_project(cfg, project)?
+        let _ = save_control_project(mut core)?
+        let author = pc_caller(.Graphics)
+        let base = freemix.protocol.TriggerEditRule { rule: 1, event: .CallConnected, shortcut: 1 }
+        let kinds: Vec<freemix.protocol.TriggerEditRule> = [
+            base.clone(), freemix.protocol.TriggerEditRule { event: .CallDisconnected, while_in: .Some(.Program), ..base.clone() },
+            freemix.protocol.TriggerEditRule { event: .SpeakerStarted, while_in: .Some(.Mix { mix: 2 }), ..base.clone() },
+            freemix.protocol.TriggerEditRule { event: .SpeakerStopped, ..base.clone() },
+            freemix.protocol.TriggerEditRule { event: .Entered { place: .Output { output: 1 } }, ..base.clone() },
+            freemix.protocol.TriggerEditRule { event: .Left { place: .Mix { mix: 3 } }, ..base.clone() },
+        ]
+        let first = gtc_add("r0", 1, 0, [], kinds[0])
+        for role in [freemix.protocol.Role.Viewer, .Operator, .Audio, .Replay] {
+            assert refusal_of(control_submit_at(mut core, pc_caller(role), first, 1)?) == "permission_denied"
+        }
+        let web = pc_caller(.Admin)
+        web.web = true
+        assert control_submit_at(mut core, web, first, 1)? is .Rejected { .. }
+        assert refusal_of(control_submit_at(mut core, author, gtc_add("stale", 1, 9, [], kinds[0]), 1)?) == "revision_conflict"
+        assert core.revision() == 0 && core.show().input_triggers.is_empty()
+
+        let saved: Vec<freemix.protocol.TriggerEditRule> = []
+        for i in 0..kinds.len() {
+            let cmd = gtc_add("r${i}", i + 1, i, saved.view_of(), kinds[i])
+            assert pc_accepted_revision(control_submit_at(mut core, author, cmd, 2 + i)?) == i + 1
+            saved.push(freemix.protocol.TriggerEditRule { rule: i + 1, ..kinds[i].clone() })
+        }
+        let rows = core.show().input_triggers.clone()
+        assert rows.map({ row => trigger_wire_rule(row) }) == saved
+        let undo = pc_cmd("undo", "undo", .Undo { expected_edit: 6 })
+        assert pc_accepted_revision(control_submit_at(mut core, author, undo, 20)?) == 7
+        assert core.show().input_triggers == rows[0..5].to_vec()
+        let redo = pc_cmd("redo", "redo", .Redo { expected_edit: 6 })
+        assert pc_accepted_revision(control_submit_at(mut core, author, redo, 21)?) == 8
+        assert core.show().input_triggers == rows
+
+        // From the journal, and from a checkpoint. Neither arms anything.
+        assert recover_control_core(cfg, root)?.show().input_triggers == rows
+        let _ = save_control_project(mut core)?
+        let back = recover_control_core(cfg, root)?
+        assert back.show().input_triggers == rows && back.input_watch.is_off()
+
+        // A padlock on the project refuses even an administrator.
+        let closed = it_show()
+        closed.project_locked = true
+        let held = ControlCore.new(closed, pc_new_project()?, ControlConfig.demo())
+        assert control_submit_at(mut held, pc_caller(.Admin), gtc_add("late", 1, 0, [], base), 31)? is .Rejected { .. }
+        assert held.revision() == 0 && held.show().input_triggers.is_empty()
+        assert core.show().input_triggers == rows
+    }
+}

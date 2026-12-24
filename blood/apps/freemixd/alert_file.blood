@@ -1,0 +1,162 @@
+namespace freemixd_main
+
+// The station's alert file: thresholds of this machine and the one webhook its
+// operator granted. `--alerts FILE` names it at launch. It lies outside every
+// project, because a project moves between machines and could otherwise bring
+// an address to send to. Edits of rules are written back to it; the webhook
+// itself can only be changed in the file.
+
+priv const MAX_ALERT_FILE_BYTES: u64 = 32 * 1_024
+priv const ALERT_SECRET_PREFIX: str = "FREEMIXD_ALERT_"
+
+@derive(Eq, std.Json)
+priv struct AlertFileRule {
+    rule: str
+    enabled: bool = true
+    severity: Option<str> = .None
+    trigger_milli: Option<i64> = .None
+    clear_milli: Option<i64> = .None
+    hold_ms: Option<u64> = .None
+}
+
+@derive(Eq, std.Json)
+priv struct AlertFileWebhook {
+    url: str
+    /// Names the environment variable; the secret itself never is in here.
+    secret_env: str
+    /// Allows a receiver on this machine or in the local network.
+    allow_private: bool = false
+    /// The least serious alert that is sent.
+    severity: str = "warning"
+}
+
+@derive(Eq, std.Json)
+priv struct AlertFile {
+    version: u64 = 1
+    rules: Vec<AlertFileRule> = []
+    @std.Json(omit_empty: true) webhook: Option<AlertFileWebhook> = .None
+}
+
+/// No `Show`: it holds the secret.
+pub struct AlertWebhook {
+    priv url: str
+    priv secret: str
+    priv allow_private: bool
+    priv severity: freemix.protocol.HealthSeverity
+}
+
+/// `--name` of every option, without what follows it.
+priv fn option_names(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for arg in args {
+        if !arg.starts_with("--") || arg.len() > 48 && !arg.contains("=") { continue }
+        let name = arg.split("=")[0].clone()
+        let plain = name.len() > 2 && name.len() <= 48
+        for b in std.bytes.of_str(name) { if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { plain = false } }
+        if plain && !out.contains(name) && out.len() < 128 { out.push(name) }
+    }
+    out
+}
+
+pub struct AlertLaunch {
+    priv path: Option<str> = .None
+    priv rules: Vec<freemix.protocol.AlertRuleConfig> = []
+    priv webhook: Option<AlertWebhook> = .None
+    /// As the file has it, to write it back.
+    priv saved_webhook: Option<AlertFileWebhook> = .None
+    /// Names of the options this daemon was started with, never their values.
+    pub options: Vec<str> = []
+    /// What the installed FFmpeg was found to do, as JSON, with native media.
+    pub tools: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum AlertFileError { NotAbsolute, InsideProject, Unreadable, Unprotected, TooLarge, Invalid, Rule, Address, Secret }
+
+pub fn AlertFileError.message(e: AlertFileError) -> str {
+    match e {
+        .NotAbsolute => "--alerts needs an absolute file path",
+        .InsideProject => "the alert file must lie outside the project",
+        .Unreadable => "the alert file cannot be read",
+        .Unprotected => "other users can change the alert file or its folder; make both writable by their owner only",
+        .TooLarge => "the alert file is larger than 32 KiB",
+        .Invalid => "the alert file is not valid JSON of version 1",
+        .Rule => "the alert file has an unknown, repeated or impossible rule",
+        .Address => "the webhook needs an https address without a login, key or fragment",
+        .Secret => "the webhook needs secret_env, the name of a FREEMIXD_ALERT_ variable with 16 to 256 visible characters that nothing else uses",
+    }
+}
+
+priv fn alert_rule_of(row: AlertFileRule) -> Option<freemix.protocol.AlertRuleConfig> {
+    let .Some(rule) = freemix.protocol.HealthAlertRule.from_token(row.rule) else { return .None }
+    let base = freemix.protocol.default_alert_rule(rule)
+    let severity = base.severity
+    if row.severity is .Some(word) {
+        let .Some(given) = freemix.protocol.HealthSeverity.from_token(word) else { return .None }
+        severity = given
+    }
+    let out = freemix.protocol.AlertRuleConfig { rule, enabled: row.enabled, severity, trigger_milli: row.trigger_milli ?? base.trigger_milli,
+        clear_milli: row.clear_milli ?? base.clear_milli, hold_ms: row.hold_ms ?? base.hold_ms }
+    if out.is_valid() { .Some(out) } else { .None }
+}
+
+priv fn alert_secret(name: str, keys: StaticDigests) -> str needs { std.sys.Env } fails { AlertFileError } {
+    if !name.starts_with(ALERT_SECRET_PREFIX) || name.len() > 100 { fail AlertFileError.Secret }
+    let .Some(value) = std.sys.Env.var(name) else { fail AlertFileError.Secret }
+    if value.len() < 16 || value.len() > 256 { fail AlertFileError.Secret }
+    for i in 0..value.len() { if value.byte(i) <= ' ' || value.byte(i) >= 127 { fail AlertFileError.Secret } }
+    // A login or another secret would let the receiver act as somebody else.
+    if feed_credentials(keys).logins.contains(freemix.auth.TokenDigest.from_token(value)) { fail AlertFileError.Secret }
+    for (other, held) in std.sys.Env.vars() { if other != name && held == value && other.starts_with("FREEMIX") { fail AlertFileError.Secret } }
+    value
+}
+
+priv fn plan_alerts(path: str, bytes: [u8], keys: StaticDigests) -> AlertLaunch needs { std.sys.Env } fails { AlertFileError } {
+    let raw = std.json.decode_value_bytes(bytes, 8) catch { _ => fail AlertFileError.Invalid }
+    if feed_repeats_name(raw) { fail AlertFileError.Invalid }
+    let file = std.json.decode_bytes<AlertFile>(bytes) catch { _ => fail AlertFileError.Invalid }
+    if file.version != 1 { fail AlertFileError.Invalid }
+    let rules: Vec<freemix.protocol.AlertRuleConfig> = []
+    for row in file.rules {
+        let .Some(config) = alert_rule_of(row) else { fail AlertFileError.Rule }
+        if rules.any({ r => r.rule == config.rule }) { fail AlertFileError.Rule }
+        rules.push(config)
+    }
+    let webhook: Option<AlertWebhook> = .None
+    if file.webhook is .Some(hook) {
+        if !hook.url.starts_with("https://") || hook.url.len() > 2_048 || hook.url.contains("#") || feed_url_has_key(hook.url) { fail AlertFileError.Address }
+        for i in 0..hook.url.len() { if hook.url.byte(i) <= ' ' || hook.url.byte(i) >= 127 { fail AlertFileError.Address } }
+        let .Some(severity) = freemix.protocol.HealthSeverity.from_token(hook.severity) else { fail AlertFileError.Invalid }
+        webhook = .Some(AlertWebhook { url: hook.url.clone(), secret: alert_secret(hook.secret_env, keys)?, allow_private: hook.allow_private, severity })
+    }
+    AlertLaunch { path: .Some(path.clone()), rules, webhook, saved_webhook: file.webhook.clone() }
+}
+
+pub fn load_alerts(path: str, bundle: str, keys: StaticDigests) -> AlertLaunch needs { std.sys.Fs, std.sys.Env } fails { AlertFileError } {
+    if !feed_absolute(path) { fail AlertFileError.NotAbsolute }
+    let bytes = try { read_feed_file(path, feed_project_root(bundle)?, MAX_ALERT_FILE_BYTES)? } catch {
+        FeedManifestError.InsideProject => fail AlertFileError.InsideProject
+        FeedManifestError.Unprotected => fail AlertFileError.Unprotected
+        FeedManifestError.TooLarge => fail AlertFileError.TooLarge
+        _ => fail AlertFileError.Unreadable
+    }
+    plan_alerts(path, bytes.view_of(), keys)?
+}
+
+/// Only what differs from the defaults, so later versions can improve those.
+priv fn alert_file_text(launch: AlertLaunch, rules: [freemix.protocol.AlertRuleConfig]) -> str {
+    let out = AlertFile { webhook: launch.saved_webhook.clone() }
+    for c in rules {
+        if c == freemix.protocol.default_alert_rule(c.rule) { continue }
+        out.rules.push(AlertFileRule { rule: c.rule.token(), enabled: c.enabled, severity: .Some(c.severity.token()),
+            trigger_milli: .Some(c.trigger_milli), clear_milli: .Some(c.clear_milli), hold_ms: .Some(c.hold_ms) })
+    }
+    "${std.json.encode(out)}\n"
+}
+
+/// Replaces the file as a whole; an error leaves the old one.
+priv fn save_alerts(launch: AlertLaunch, rules: [freemix.protocol.AlertRuleConfig]) -> bool needs { std.sys.Fs } {
+    let .Some(path) = launch.path else { return false }
+    let text = alert_file_text(launch, rules)
+    (try std.sys.Fs.write_durable(path, text, .Stable)).is_ok()
+}

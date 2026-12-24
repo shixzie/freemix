@@ -1,0 +1,122 @@
+namespace freemix.social
+
+// Reads one picture's bytes. Wire it over `http.ClientFetch` with
+// `social_https_config()`: that client resolves the name, refuses the request
+// if any answer is a private address, and then connects to one of the very
+// addresses it checked, so a name cannot change in between. It follows no
+// redirect; each one is checked here and becomes a request of its own.
+
+pub const PICTURE_MAX_BYTES: u64 = 5_242_880
+/// For the whole read, redirects included.
+pub const PICTURE_TOTAL_MS: u64 = 10_000
+pub const PICTURE_MAX_REDIRECTS: u64 = 3
+priv const TWITCH_VALIDATE_URL: str = "https://id.twitch.tv/oauth2/validate"
+
+@derive(Copy, Eq, Show)
+pub enum PictureKind { Png, Jpeg, Gif, Webp }
+
+/// What the bytes are, by their signature. The server's word is not asked.
+/// Formats that name other files or run long (SVG, TIFF) are not pictures here.
+pub fn picture_kind(bytes: [u8]) -> Option<PictureKind> {
+    let n = bytes.len()
+    if n >= 8 && bytes[0..8].eq(b"\x89PNG\x0d\x0a\x1a\x0a") { return .Some(.Png) }
+    if n >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff { return .Some(.Jpeg) }
+    if n >= 6 && (bytes[0..6].eq(b"GIF87a") || bytes[0..6].eq(b"GIF89a")) { return .Some(.Gif) }
+    if n >= 12 && bytes[0..4].eq(b"RIFF") && bytes[8..12].eq(b"WEBP") { return .Some(.Webp) }
+    .None
+}
+
+priv fn picture_request_fault(kind: http.RequestError) -> PictureFault {
+    match kind {
+        .Timeout { .. } => .Timeout
+        .Tls { .. } => .Tls
+        .Insecure | .InvalidUrl { .. } => .NotAllowed
+        // Only the label rests on this text. The client has already refused.
+        .Connect { detail } => if detail.starts_with("private address") { .PrivateAddress } else { .Unreachable }
+        _ => .Unreachable
+    }
+}
+
+priv fn picture_ms_left(deadline: u64) -> u64 needs { std.sys.Clock } fails { PictureFault } {
+    let left = deadline.saturating_sub(std.sys.Clock.now()) / 1_000_000
+    if left == 0 { fail PictureFault.Timeout }
+    left
+}
+
+priv fn picture_get(url: str, headers: Vec<(str, str)>, bearer: Option<str>, max: u64, deadline: u64) -> http.ClientResponse
+    needs { http.Client, std.sys.Clock } fails { PictureFault } {
+    let left = picture_ms_left(deadline)?
+    let options = http.RequestOptions {
+        headers: headers.clone(), bearer: bearer.clone()
+        timeout: .Some(http.ClientTimeout {
+            connect_ms: std.num.min(left, SOCIAL_CONNECT_TIMEOUT_MS), headers_ms: std.num.min(left, SOCIAL_IDLE_TIMEOUT_MS)
+            idle_ms: std.num.min(left, SOCIAL_IDLE_TIMEOUT_MS), total_ms: left
+        })
+        max_response_bytes: .Some(max)
+    }
+    try { http.Client.get(url, options)? } catch {
+        http.ClientError.Request { kind, .. } => fail picture_request_fault(kind)
+        http.ClientError.Response { kind, status, .. } => {
+            if kind is .BodyTooLarge { .. } { fail PictureFault.TooLarge }
+            fail PictureFault.Http { status }
+        }
+    }
+}
+
+pub fn picture_deadline() -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_add(PICTURE_TOTAL_MS * 1_000_000) }
+
+/// The bytes at `target`, already known to start like a picture. This blocks,
+/// so call it on a worker and hold no lock. No login or cookie is sent.
+pub fn read_picture(target: PictureTarget, hosts: [str], deadline: u64) -> Vec<u8>
+    needs { http.Client, std.sys.Clock } fails { PictureFault } {
+    let at = target.clone()
+    for _ in 0..=PICTURE_MAX_REDIRECTS {
+        let response = picture_get(at.url, [("Accept", "image/webp,image/png,image/jpeg,image/gif"), ("Accept-Encoding", "identity")],
+            .None, PICTURE_MAX_BYTES, deadline)?
+        if http.is_redirect(response.status) {
+            let .Some(location) = response.header("Location") else { fail PictureFault.Http { status: response.status } }
+            at = at.follow(location, hosts)?
+            continue
+        }
+        if response.status != 200 { fail PictureFault.Http { status: response.status } }
+        if response.body.len() > PICTURE_MAX_BYTES { fail PictureFault.TooLarge }
+        if picture_kind(response.body.view_of()) is .None { fail PictureFault.NotAPicture }
+        return response.body.clone()
+    }
+    fail PictureFault.TooManyRedirects
+}
+
+@derive(std.Json)
+priv struct TwitchClient { client_id: str = "" }
+
+@derive(std.Json)
+priv struct TwitchProfile { id: str = "", profile_image_url: str = "" }
+
+@derive(std.Json)
+priv struct TwitchProfiles { data: Vec<TwitchProfile> = [] }
+
+/// Asks Twitch where a chatter's profile picture is, with the chat token and
+/// the application it belongs to. The token goes to these two fixed hosts
+/// only. `client_id` is kept by the caller between calls.
+pub fn twitch_picture_url(user: str, secret: Option<str>, mut client_id: str, deadline: u64) -> str
+    needs { http.Client, std.sys.Clock } fails { PictureFault } {
+    if !social_digits(user) || user.len() > 20 { fail PictureFault.NotAllowed }
+    let .Some(given) = secret else { fail PictureFault.Denied }
+    let token: str = if given.starts_with("oauth:") { given[6..].clone() } else { given.clone() }
+    if client_id.is_empty() {
+        let found = picture_get(TWITCH_VALIDATE_URL, [("Authorization", "OAuth ${token}")], .None, 65_536, deadline)?
+        if found.status != 200 { fail PictureFault.Denied }
+        let owner = std.json.decode_bytes<TwitchClient>(found.body.view_of()) catch { _ => fail PictureFault.Denied }
+        if !social_word(owner.client_id, 100, "") { fail PictureFault.Denied }
+        client_id = owner.client_id.clone()
+    }
+    let answer = picture_get("https://api.twitch.tv/helix/users?id=${user}", [("Client-Id", client_id.clone())], .Some(token), 65_536, deadline)?
+    if answer.status == 401 {
+        client_id = ""
+        fail PictureFault.Denied
+    }
+    if answer.status != 200 { fail PictureFault.Http { status: answer.status } }
+    let page = std.json.decode_bytes<TwitchProfiles>(answer.body.view_of()) catch { _ => fail PictureFault.Http { status: 200 } }
+    for row in page.data { if row.id == user && !row.profile_image_url.is_empty() { return row.profile_image_url.clone() } }
+    fail PictureFault.Http { status: 404 }
+}

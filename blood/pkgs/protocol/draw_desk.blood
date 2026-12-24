@@ -1,0 +1,234 @@
+namespace freemix.protocol
+
+// Live drawing (GX-007) for desktop clients and agents. Setting up the ten
+// buttons and the pointer is a project edit. Drawing is a live action of the
+// drawing input approved when the daemon was launched: it is never saved and
+// never moves the revision. Browsers draw at `/draw`, over their own address.
+
+pub const MAX_DRAW_ROWS: u64 = 8
+pub const MAX_DRAW_POINTS: u64 = 256
+/// Places run from 0 to this, across and down the picture.
+pub const DRAW_GRID: u32 = 65_535
+pub const MAX_DRAW_TEXT_BYTES: u64 = 200
+/// Thousandths of the picture's shorter side.
+pub const MAX_DRAW_WIDTH: u16 = 200
+pub const MIN_DRAW_TEXT_SIZE: u16 = 20
+pub const MAX_DRAW_TEXT_SIZE: u16 = 300
+pub const MAX_DRAW_PEOPLE: u64 = 8
+
+// ------------------------------- project edits -------------------------------
+
+@derive(Eq, Show, std.Json)
+pub enum DrawDeskOperation {
+    /// Slots are 1 through 10. An empty label shows the shortcut's name.
+    SetButton { slot: u8, label: str, action: DrawAction }
+    RemoveButton { slot: u8 }
+    /// How long a pointer stays after its last move.
+    SetLaser { laser_ms: u32 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DrawAction { Shortcut { shortcut: u64 }, Clear, Toggle }
+
+@derive(Eq, Show, std.Json)
+pub struct DrawDeskCommand {
+    pub input: WireInputId
+    pub operation: DrawDeskOperation
+}
+
+/// Names the input and nothing else, as it reaches every role.
+@derive(Copy, Eq, Show, std.Json)
+pub struct DrawDeskChange { pub input: WireInputId }
+
+priv fn bad_draw(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid drawing value" } }
+
+pub fn DrawDeskCommand.token(cmd: DrawDeskCommand) -> str {
+    match cmd.operation { .SetButton { .. } => "draw_button_set", .RemoveButton { .. } => "draw_button_remove", .SetLaser { .. } => "draw_laser_set" }
+}
+
+pub fn DrawDeskCommand.validate(cmd: DrawDeskCommand) fails { WireError } {
+    if cmd.input.value == 0 { fail bad_draw("input") }
+    match cmd.operation {
+        .SetButton { slot, label, action } => {
+            if slot == 0 || slot > 10 { fail bad_draw("slot") }
+            if !label.is_empty() && !valid_label(label, 32) { fail bad_draw("label") }
+            if action is .Shortcut { shortcut: 0 } { fail bad_draw("shortcut") }
+        }
+        .RemoveButton { slot } => if slot == 0 || slot > 10 { fail bad_draw("slot") },
+        .SetLaser { laser_ms } => if laser_ms < 200 || laser_ms > 30_000 { fail bad_draw("laser_ms") },
+    }
+}
+
+pub fn DrawDeskChange.validate(change: DrawDeskChange) fails { WireError } { if change.input.value == 0 { fail bad_draw("input") } }
+
+// -------------------------------- live orders --------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DrawTool { Pen, Highlighter, Eraser, Line, Arrow, Rectangle, Ellipse }
+
+pub fn DrawTool.token(t: DrawTool) -> str {
+    match t {
+        .Pen => "pen", .Highlighter => "highlighter", .Eraser => "eraser", .Line => "line",
+        .Arrow => "arrow", .Rectangle => "rectangle", .Ellipse => "ellipse",
+    }
+}
+
+pub fn DrawTool.from_token(token: str) -> Option<DrawTool> {
+    for t in [DrawTool.Pen, .Highlighter, .Eraser, .Line, .Arrow, .Rectangle, .Ellipse] { if t.token() == token { return .Some(t) } }
+    .None
+}
+
+/// Undo, redo and clear are for the caller's own marks.
+@derive(Eq, std.Json)
+pub enum DrawOrder {
+    /// One whole mark. `points` are x and y in turn: two places for a shape,
+    /// 1 to 256 for a pen, highlighter or eraser. `pressure` is 0 to 255 for
+    /// each point, or empty.
+    Mark { tool: DrawTool, color: u32, width: u16, brief: bool, points: Vec<u32>, pressure: Vec<u8> }
+    /// `size` is the height of a line in thousandths of the shorter side.
+    Text { text: str, x: u32, y: u32, size: u16, color: u32 }
+    Point { x: u32, y: u32, color: u32 }
+    Undo
+    Redo
+    Clear
+    /// Everybody's marks. This and the next two need an operator.
+    ClearAll
+    Show
+    Hide
+}
+
+/// Never says what was written.
+impl std.Show for DrawOrder { fn show(order: Self, mut out: str) { out.push(order.token()) } }
+
+pub fn DrawOrder.token(order: DrawOrder) -> str {
+    match order {
+        .Mark { .. } => "mark", .Text { .. } => "text", .Point { .. } => "point", .Undo => "undo", .Redo => "redo", .Clear => "clear",
+        .ClearAll => "clear_all", .Show => "show", .Hide => "hide",
+    }
+}
+
+/// Whether it changes what is on air for everybody.
+pub fn DrawOrder.controls(order: DrawOrder) -> bool { order is .ClearAll | .Show | .Hide }
+
+/// A new key is a new request; resend the same one after a lost answer.
+@derive(Eq, Show, std.Json)
+pub struct DrawOrderRequest {
+    pub request_id: str
+    pub idempotency_key: str
+    pub deadline_ms: Option<u64> = .None
+    /// From `DrawBoardsMessage`. It changes with every start of the daemon.
+    pub run: u64
+    pub input: WireInputId
+    pub order: DrawOrder
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DrawBoardsRequest { pub request_id: str }
+
+priv fn check_draw_place(x: u32, y: u32) fails { WireError } { if x > DRAW_GRID || y > DRAW_GRID { fail bad_draw("place") } }
+
+pub fn DrawOrder.validate(order: DrawOrder) fails { WireError } {
+    match order {
+        .Mark { tool, color, width, points, pressure, .. } => {
+            let count = points.len() / 2
+            if points.len() % 2 != 0 || count == 0 || count > MAX_DRAW_POINTS { fail bad_draw("points") }
+            if tool is .Line | .Arrow | .Rectangle | .Ellipse && count != 2 { fail bad_draw("points") }
+            for v in points { if v > DRAW_GRID { fail bad_draw("points") } }
+            if !pressure.is_empty() && pressure.len() != count { fail bad_draw("pressure") }
+            if width == 0 || width > MAX_DRAW_WIDTH { fail bad_draw("width") }
+            if color > 0xffffff { fail bad_draw("color") }
+        }
+        .Text { text, x, y, size, color } => {
+            if !valid_label(text, MAX_DRAW_TEXT_BYTES) { fail bad_draw("text") }
+            check_draw_place(x, y)?
+            if size < MIN_DRAW_TEXT_SIZE || size > MAX_DRAW_TEXT_SIZE { fail bad_draw("size") }
+            if color > 0xffffff { fail bad_draw("color") }
+        }
+        .Point { x, y, color } => {
+            check_draw_place(x, y)?
+            if color > 0xffffff { fail bad_draw("color") }
+        }
+        .Undo | .Redo | .Clear | .ClearAll | .Show | .Hide => (),
+    }
+}
+
+pub fn DrawOrderRequest.validate(req: DrawOrderRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    validate_request_id(req.idempotency_key)?
+    if req.run == 0 { fail bad_draw("run") }
+    if req.input.value == 0 { fail bad_draw("input") }
+    req.order.validate()?
+}
+
+pub fn DrawBoardsRequest.validate(req: DrawBoardsRequest) fails { WireError } { validate_request_id(req.request_id)? }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DrawBoardState {
+    /// Set up in the project, but not approved when the daemon was launched.
+    Off
+    Live
+    Paused
+    /// The input was closed or replaced. Only a new launch brings it back.
+    Closed
+}
+
+pub fn DrawBoardState.token(s: DrawBoardState) -> str {
+    match s { .Off => "off", .Live => "live", .Paused => "paused", .Closed => "closed" }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DrawButtonRow {
+    pub slot: u8
+    /// The shortcut's name if the button has no label of its own.
+    pub label: str
+    pub action: DrawAction
+    /// Whether it can do something: its shortcut exists and is enabled.
+    pub ready: bool
+}
+
+/// Whose marks a board holds.
+@derive(Copy, Eq, Show, std.Json)
+pub struct DrawPerson {
+    pub principal: u64
+    pub drawing: bool
+    pub marks: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DrawBoardRow {
+    pub input: WireInputId
+    pub state: DrawBoardState
+    pub shown: bool
+    pub width: u32
+    pub height: u32
+    pub laser_ms: u32
+    pub buttons: Vec<DrawButtonRow> = []
+    /// Empty for anybody who may not control the drawing.
+    pub people: Vec<DrawPerson> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DrawBoardsMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub revision: u64
+    /// 0 when no drawing input was approved at launch.
+    pub run: u64
+    pub boards: Vec<DrawBoardRow>
+}
+
+pub fn DrawBoardsMessage.validate(m: DrawBoardsMessage) fails { WireError } {
+    validate_request_id(m.request_id)?
+    if m.boards.len() > MAX_DRAW_ROWS + 1 { fail bad_draw("boards") }
+    for i in 0..m.boards.len() {
+        let row = m.boards[i]
+        if row.input.value == 0 || row.buttons.len() > 10 || row.people.len() > MAX_DRAW_PEOPLE { fail bad_draw("boards") }
+        for j in 0..i { if m.boards[j].input == row.input { fail bad_draw("input") } }
+        for b in row.buttons { if b.slot == 0 || b.slot > 10 || b.label.len() > 256 { fail bad_draw("buttons") } }
+    }
+}
+
+/// Any role that may draw or control. Browsers have their own page.
+pub fn draw_order_allowed(role: Role, web: bool, order: DrawOrder) -> bool {
+    !web && (if order.controls() { role.allows_transition() } else { role.allows_edit() })
+}

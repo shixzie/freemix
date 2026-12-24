@@ -104,6 +104,7 @@ priv fn saved_design_kind(kind: freemix.titles.ElementKind) -> freemix.model.Sav
             start_value_ms: spec.start_value_ms, starts_at_ms: spec.starts_at_ms, format: saved_design_format(spec.format) },
         .Ticker { spec } => .Ticker { field: design_field(spec.field), right: spec.direction == .Right,
             speed: spec.pixels_per_second, gap_px: spec.gap_px, starts_at_ms: spec.starts_at_ms },
+        .Drawing { svg } => .Drawing { svg: svg.clone() },
     }
 }
 
@@ -136,6 +137,7 @@ priv fn live_design_kind(kind: freemix.model.SavedDesignKind) -> freemix.titles.
         .Ticker { field, right, speed, gap_px, starts_at_ms } => .Ticker { spec: freemix.titles.TickerSpec {
             field: freemix.titles.FieldId.new(field.value), direction: if right { .Right } else { .Left },
             pixels_per_second: speed, gap_px, starts_at_ms } },
+        .Drawing { svg } => .Drawing { svg: svg.clone() },
     }
 }
 
@@ -146,6 +148,7 @@ priv fn saved_design_element(e: freemix.titles.Element) -> freemix.model.SavedDe
         id: freemix.model.SavedTitleElement { value: e.id.value }, name: e.name.clone(), x: e.bounds.x, y: e.bounds.y,
         width: e.bounds.width, height: e.bounds.height, z_index: e.z_index, visible: e.visible, opacity: e.opacity,
         style: saved_design_style(e.style), color_field: color, kind: saved_design_kind(e.kind),
+        masks: e.masks.map { m => saved_design_mask(m) },
     }
 }
 
@@ -156,6 +159,7 @@ priv fn live_design_element(e: freemix.model.SavedDesignElement) -> freemix.titl
         id: freemix.titles.ElementId.new(e.id.value), name: e.name.clone(),
         bounds: freemix.titles.Bounds.new(e.x, e.y, e.width, e.height), z_index: e.z_index, visible: e.visible,
         opacity: e.opacity, style: live_design_style(e.style), color_field: color, kind: live_design_kind(e.kind),
+        masks: e.masks.map { m => live_design_mask(m) },
     }
 }
 
@@ -169,7 +173,8 @@ pub fn save_title_design(design: freemix.titles.TitleDesign)
         let parent: Option<u64> = .None
         if g.parent is .Some(id) { parent = .Some(id.value) }
         groups.push(freemix.model.SavedDesignGroup { id: g.id.value, name: g.name.clone(), parent,
-            elements: g.elements.map { e => freemix.model.SavedTitleElement { value: e.value } }, visible: g.visible, opacity: g.opacity })
+            elements: g.elements.map { e => freemix.model.SavedTitleElement { value: e.value } }, visible: g.visible, opacity: g.opacity,
+            mask: saved_group_mask(g.mask) })
     }
     let out = freemix.model.SavedTitleDesign {
         id: t.id.value, name: t.name.clone(), width: t.width, height: t.height, background: saved_design_color(t.background),
@@ -193,7 +198,8 @@ pub fn live_title_design(saved: freemix.model.SavedTitleDesign) -> Option<freemi
         let parent: Option<freemix.titles.DesignGroupId> = .None
         if g.parent is .Some(id) { parent = .Some(freemix.titles.DesignGroupId.new(id)) }
         groups.push(freemix.titles.DesignGroup { id: freemix.titles.DesignGroupId.new(g.id), name: g.name.clone(), parent,
-            elements: g.elements.map { e => freemix.titles.ElementId.new(e.value) }, visible: g.visible, opacity: g.opacity })
+            elements: g.elements.map { e => freemix.titles.ElementId.new(e.value) }, visible: g.visible, opacity: g.opacity,
+            mask: live_group_mask(g.mask) })
     }
     let out = freemix.titles.TitleDesign {
         template: freemix.titles.TitleTemplate {

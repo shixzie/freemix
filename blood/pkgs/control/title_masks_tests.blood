@@ -1,0 +1,27 @@
+namespace freemix.control
+
+test "title masks: a client reads masks and a full drawing and puts them back unchanged" {
+    let (show, first) = tdc_show(.LowerThird)
+    let .Some(record) = first else { assert false; return }
+    let shape: freemix.model.SavedDesignMaskSource = .Path { x: 1, y: 2, width: 30, height: 40, d: "M0 0H5V5z", path_width: 5, path_height: 6, even_odd: true }
+    record.elements[0].masks = [freemix.model.SavedDesignMask { source: shape, invert: true, feather_px: 9 },
+        freemix.model.SavedDesignMask { source: .Element { id: record.elements[1].id.clone() } }]
+    // The largest drawing still fits a page.
+    let svg = "<svg viewBox='0 0 2 2'><!--${std.text.repeat("x", 32_600)}--><rect width='1' height='1'/></svg>"
+    record.elements[2].kind = .Drawing { svg }
+    record.groups[0].mask = .Some(freemix.model.SavedDesignMask { source: .Ellipse { x: 0, y: 0, width: 50, height: 60 } })
+    let (sheet, _) = tdc_read(show, .Some(record.clone()))
+    assert sheet.is_complete() && sheet.elements[0].masks.len() == 2 && sheet.groups[0].mask.is_some()
+    for e in sheet.elements {
+        let .Ok(.Put { design, .. }) = title_design_plan(show, tdc_caller(.Graphics, false), 7, .Some(7), tdc_edit([.PutElement { element: e.clone() }]), .Some(record.clone())) else { assert false; return }
+        assert freemix.engine.live_title_design(record) == .Some(design)
+    }
+    let groups: Vec<freemix.protocol.WireDesignEdit> = []
+    for g in sheet.groups { groups.push(.PutGroup { group: g.clone() }) }
+    let .Ok(.Put { design, .. }) = title_design_plan(show, tdc_caller(.Graphics, false), 7, .Some(7), tdc_edit(groups), .Some(record.clone())) else { assert false; return }
+    assert freemix.engine.live_title_design(record) == .Some(design)
+    // A drawing with a script is refused by name.
+    let bad = sheet.elements[2].clone()
+    bad.kind = .Drawing { svg: "<svg><script/></svg>" }
+    assert tdc_issue(title_design_plan(show, tdc_caller(.Graphics, false), 7, .Some(7), tdc_edit([.PutElement { element: bad }]), .Some(record.clone()))) == "invalid_drawing"
+}

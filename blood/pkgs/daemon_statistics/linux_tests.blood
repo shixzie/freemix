@@ -1,0 +1,188 @@
+namespace freemix.daemon_statistics
+
+priv layer ScriptedFiles(files: Vec<(str, str)>, dirs: Vec<(str, Vec<str>)>, room: Option<VolumeSpace>): CounterFiles {
+    fn read(path: str, most: u64) -> Option<str> {
+        for f in files { if f.0 == path && f.1.len() <= most { return .Some(f.1.clone()) } }
+        .None
+    }
+    fn names(dir: str, most: u64) -> Option<Vec<str>> {
+        for d in dirs { if d.0 == dir { return .Some(d.1.clone()) } }
+        .None
+    }
+    fn space(dir: str) -> Option<VolumeSpace> { room }
+}
+
+priv const CT_MOUNTS: str = "41 1 0:24 / / rw - overlay overlay rw\n42 41 254:16 /a /media/rec\\040one rw - ext4 /dev/vdb rw\n43 41 254:17 /b /media rw - ext4 /dev/vdc rw\n"
+priv const CT_DISKS: str = "   7       0 loop0 0 0 0 0 0 0 0 0 0 0 0\n 254      16 vdb 57845 0 1065082 17892 2133022 0 43978720 1377277 0 112015 1395169 0 0 0 0 0 0\n"
+
+test "counters: a thread's name cannot shift the fields behind it" {
+    let line = "417 (a) R 1 (x) S 1 2 3 4 5 6 7 8 9 10 70 30 0 0 20 0 1 0 5\n"
+    let .Some(task) = parse_task(line) else { return assert false }
+    assert task.id == 417 && task.ticks == 100 && task.name == "a__R_1__x"
+    for bad in ["", "417", "417 (x", "417 )x(", "x (a) S 1", "417 (a) S 1 2 3", "417 (a) S 1 2 3 4 5 6 7 8 9 10 -1 30 0"] {
+        assert parse_task(bad).is_none()
+    }
+}
+
+test "counters: devices, disks, network and limits read as the kernel writes them" {
+    assert parse_mount_device(CT_MOUNTS, "/media/rec one/show") == .Some(DeviceId { major: 254, minor: 16 })
+    assert parse_mount_device(CT_MOUNTS, "/media/rec") == .Some(DeviceId { major: 254, minor: 17 })
+    assert parse_mount_device(CT_MOUNTS, "/mediation") == .Some(DeviceId { major: 0, minor: 24 })
+    assert parse_mount_device(CT_MOUNTS, "media").is_none()
+    assert parse_disk_counters(CT_DISKS, DeviceId { major: 254, minor: 16 }) ==
+        .Some(DiskCounters { read_bytes: 545_321_984, written_bytes: 22_517_104_640, busy_ms: 112_015 })
+    assert parse_disk_counters(CT_DISKS, DeviceId { major: 0, minor: 24 }).is_none()
+    let snmp = "Tcp: RtoAlgorithm OutSegs RetransSegs\nTcp: 1 155776 12\n"
+    assert parse_snmp(snmp, "Tcp", "RetransSegs") == .Some(12) && parse_snmp(snmp, "Tcp", "Other").is_none()
+    assert parse_snmp("Tcp: A B\nTcp: 1\n", "Tcp", "B").is_none() && parse_snmp("Tcp: A B\n", "Tcp", "B").is_none()
+    assert parse_open_file_limit("Max open files            1024                 4096                 files     \n") == .Some(1_024)
+    assert parse_pressure("some avg10=12.34 avg60=1.00 avg300=0.00 total=99\nfull avg10=0.50 avg60=0.00 avg300=0.00 total=1\n") ==
+        .Some(Pressure { some_centi: 1_234, full_centi: 50 })
+    assert parse_pressure("some avg10=NaN\n").is_none() && parse_pressure("some avg10=250.0\n").is_none()
+}
+
+test "counters: a container's limit counts wherever it is set and no path leaves the hierarchy" {
+    assert parse_cgroup_path("0::/../../etc\n").is_none() && parse_cgroup_path("4:memory:/old\n").is_none()
+    let kill = "low 0\nhigh 0\nmax 3\noom 2\noom_kill 1\n"
+    let files: Vec<(str, str)> = [("/proc/self/cgroup", "0::/box/app\n"), ("/sys/fs/cgroup/box/app/memory.current", "500\n"),
+        ("/sys/fs/cgroup/box/app/memory.max", "max\n"), ("/sys/fs/cgroup/box/app/memory.events", kill),
+        ("/sys/fs/cgroup/box/memory.current", "900\n"), ("/sys/fs/cgroup/box/memory.max", "1000\n")]
+    provide { ScriptedFiles(files, [], .None) } {
+        let c = read_container()
+        assert c.used == .Value(900) && c.limit == .Value(1_000) && c.kills == .Value(1) && !c.unlimited
+    }
+    provide { ScriptedFiles([("/proc/self/cgroup", "0::/a\n"), ("/sys/fs/cgroup/a/memory.max", "plenty")], [], .None) } {
+        let c = read_container()
+        assert c.used == .Unavailable(.NotExposed) && c.limit == .Unavailable(.Garbled)
+    }
+}
+
+test "counters: rates cover the time between two samples and a reset starts over" {
+    let base: Vec<(str, str)> = [("/proc/self/mountinfo", CT_MOUNTS), ("/proc/net/dev", "h\nh\n eth0: 1000 1 0 0 0 0 0 0 500 1 0 0 0 0 0 0\n"),
+        ("/proc/diskstats", CT_DISKS), ("/proc/self/task/9/stat", "9 (show) S 1 2 3 4 5 6 7 8 9 10 100 0 0"), ("/proc/stat", "cpu 100 0 0 900 0 0 0 0\n")]
+    let next: Vec<(str, str)> = [("/proc/self/mountinfo", CT_MOUNTS), ("/proc/net/dev", "h\nh\n eth0: 3000 1 0 0 0 0 0 0 400 1 0 0 0 0 0 0\n"),
+        ("/proc/diskstats", CT_DISKS.replace("43978720", "43982816").replace("112015", "112515")), ("/proc/self/task/9/stat", "9 (show) S 1 2 3 4 5 6 7 8 9 10 150 30 0"),
+        ("/proc/stat", "cpu 150 0 0 950 0 0 0 0\n")]
+    let tasks: Vec<(str, Vec<str>)> = [("/proc/self/task", ["9", "x"].to_vec())]
+    let s = HostSampler.new(4, .Some(9))
+    provide { ScriptedFiles(base, tasks, .Some(VolumeSpace { free: 10_000, total: 20_000 })) } {
+        let first = s.sample(1_000_000_000, ["/media/rec one"])
+        assert first.system_permille == .Unavailable(.FirstSample) && first.volumes[0].written_per_second == .Unavailable(.FirstSample)
+        assert first.show_thread_permille == .Unavailable(.FirstSample) && first.volumes[0].full_in_seconds == .Unavailable(.FirstSample)
+    }
+    provide { ScriptedFiles(next, tasks, .Some(VolumeSpace { free: 9_000, total: 20_000 })) } {
+        let r = s.sample(3_000_000_000, ["/media/rec one"])
+        assert r.system_permille == .Value(500) && r.show_thread_permille == .Value(400)
+        assert r.interfaces[0].received_bits == .Value(8_000) && r.interfaces[0].sent_bits == .Unavailable(.FirstSample)
+        assert r.volumes[0].written_per_second == .Value(1_048_576) && r.volumes[0].busy_permille == .Value(250)
+        // Two seconds say too little about a disk.
+        assert r.volumes[0].full_in_seconds == .Unavailable(.FirstSample)
+        assert r.gpu_permille == .Unavailable(.NoReader) && r.process_permille == .Unavailable(.NotExposed)
+    }
+}
+
+/// 0..=most, from a fixed sequence.
+priv fn ct_draw(mut state: u64, most: u64) -> u64 {
+    state = (state * 48_271) % 2_147_483_647
+    state % (most + 1)
+}
+
+priv fn ct_children(a: u64, b: u64) -> Vec<(str, str)> {
+    [("/proc/self/stat", "9 (freemixd) S 1 2 3 4 5 6 7 8 9 10 0 0 0"), ("/proc/21/stat", "21 (ffmpeg) S 9 2 3 4 5 6 7 8 9 10 ${a} 0 0"),
+        ("/proc/22/stat", "22 (sh) S 9 2 3 4 5 6 7 8 9 10 ${a} 0 0"), ("/proc/23/stat", "23 (ffmpeg) S 22 2 3 4 5 6 7 8 9 10 0 ${b} 0"),
+        ("/proc/24/stat", "24 (ffmpeg) S 1 2 3 4 5 6 7 8 9 10 ${a} 0 0")]
+}
+
+test "counters: the processor time of this process's FFmpeg descendants is summed and no other's" {
+    let dirs: Vec<(str, Vec<str>)> = [("/proc", ["24", "23", "22", "21", "9", "self"].to_vec())]
+    let s = HostSampler.new(4)
+    provide { ScriptedFiles(ct_children(100, 10), dirs, .None) } { assert s.sample(1_000_000_000, []).children_permille == .Unavailable(.FirstSample) }
+    provide { ScriptedFiles(ct_children(250, 60), dirs, .None) } {
+        let r = s.sample(2_000_000_000, [])
+        assert r.children_permille == .Value(2_000) && r.children == 2
+    }
+    // One ended and its number went to another program.
+    let later = ct_children(300, 80)
+    later[1] = ("/proc/21/stat", "21 (bash) S 1 2 3 4 5 6 7 8 9 10 900 0 0")
+    provide { ScriptedFiles(later, dirs, .None) } {
+        let r = s.sample(3_000_000_000, [])
+        assert r.children_permille == .Value(200) && r.children == 1
+    }
+}
+
+/// 0..=most, from a fixed sequence.
+test "counters: every process below this one is listed with its state, helpers of helpers too" {
+    let stats: Vec<(str, str)> = [("/proc/self/stat", "9 (freemixd) S 1 2 3 4 5 6 7 8 9 10 0 0 0"), ("/proc/21/stat", "21 (chrome) S 9 2 3 4 5 6 7 8 9 10 1 0 0"),
+        ("/proc/22/stat", "22 (a/b c) Z 21 2 3 4 5 6 7 8 9 10 1 0 0"), ("/proc/23/stat", "23 (other) R 1 2 3 4 5 6 7 8 9 10 1 0 0"), ("/proc/24/stat", "24 (bad")].to_vec()
+    provide { ScriptedFiles(stats, [("/proc", ["21", "22", "23", "24", "self"].to_vec())].to_vec(), .None) } {
+        let .Some(rows) = child_states() else { return assert false }
+        assert rows == [ChildState { id: 21, name: "chrome", state: "S" }, ChildState { id: 22, name: "a_b_c", state: "Z" }].to_vec()
+    }
+    provide { ScriptedFiles([], [], .None) } { assert child_states().is_none() }
+}
+
+test "counters: truncated and hostile files are unavailable and never a crash" {
+    let state: u64 = 7
+    let good: Vec<str> = [CT_MOUNTS, CT_DISKS, "417 (a b) S 1 2 3 4 5 6 7 8 9 10 70 30 0 0", "cpu 1 2 3 4 5 6 7 8\ncpu0 1 2 3 4\n",
+        "0::/a/b\n", "some avg10=1.00 avg60=1.00\n", "Tcp: A RetransSegs\nTcp: 1 2\n", "VmRSS: 99999999999999999999 kB\nMemTotal: 18446744073709551615 kB\n",
+        "eth0: 18446744073709551615 1 0 0 0 0 0 0 99999999999999999999 1 0 0 0 0 0 0\n", "18446744073709551616\n"]
+    let paths = ["/proc/self/mountinfo", "/proc/diskstats", "/proc/self/stat", "/proc/stat", "/proc/self/cgroup", "/proc/pressure/cpu", "/proc/net/snmp",
+        "/proc/meminfo", "/proc/self/status", "/proc/net/dev", "/proc/self/task/1/stat", "/proc/self/limits", "/sys/fs/cgroup/a/b/memory.current",
+        "/sys/class/thermal/thermal_zone0/temp", "/proc/self/smaps_rollup"]
+    let s = HostSampler.new(0)
+    for round in 0..2_000 {
+        let files: Vec<(str, str)> = []
+        for path in paths {
+            let bytes: [u8] = good[ct_draw(mut state, good.len() - 1)]
+            let cut = std.bytes.Bytes.new()
+            for i in 0..ct_draw(mut state, bytes.len()) { cut.push_byte(if ct_draw(mut state, 30) == 0 { ct_draw(mut state, 127).to_u8() } else { bytes[i] }) }
+            files.push((path.clone(), cut.to_str()?))
+        }
+        provide { ScriptedFiles(files, [("/proc/self/task", ["1"].to_vec()), ("/sys/class/thermal", ["thermal_zone0"].to_vec())],
+            .Some(VolumeSpace { free: ct_draw(mut state, 9), total: 9 })) } {
+            let r = s.sample(round * ct_draw(mut state, 2_000_000_000), ["/a", ""])
+            for share in [r.system_permille, r.process_permille, r.memory_permille()] { assert (share.get() ?? 0) <= 1_000 }
+        }
+    }
+}
+
+test "counters: this machine's own files are read, container included" {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.os.Libc } { provide { CounterFiles.Linux } {
+            let s = HostSampler.new(std.os.cpu_count(), current_thread())
+            let _ = s.sample(std.sys.Clock.now(), ["/tmp"])
+            let spin: u64 = 1
+            let until = std.sys.Clock.now() + 400_000_000
+            while std.sys.Clock.now() < until { for i in 0..10_000 { spin = (spin * 31 + i) % 1_000_003 } }
+            let began = std.sys.Clock.now()
+            let r = s.sample(began, ["/tmp"])
+            let cost = std.sys.Clock.now() - began
+            std.sys.Stdio.eprintln("COUNTERS cost_us=${cost / 1_000} spin=${spin} ${std.json.encode(r)}")
+            // This very thread was busy for the whole window.
+            assert (r.show_thread_permille.get() ?? 0) > 500 && (r.process_permille.get() ?? 0) > 0 && (r.system_permille.get() ?? 0) > 0
+            assert (r.resident_bytes.get() ?? 0) > 1_000_000 && (r.proportional_bytes.get() ?? 0) > 100_000
+            assert (r.memory_total.get() ?? 0) > (r.memory_available.get() ?? std.u64.MAX)
+            assert (r.container_bytes.get() ?? 0) > 1_000_000 && r.out_of_memory_kills.is_known()
+            assert r.container_limit.is_known() || r.container_unlimited
+            assert (r.open_files.get() ?? 0) > 2 && (r.open_files.get() ?? 0) < (r.open_file_limit.get() ?? 0)
+            assert (r.volumes[0].free_bytes.get() ?? 0) > 0 && (r.volumes[0].total_bytes.get() ?? 0) >= (r.volumes[0].free_bytes.get() ?? 0)
+            assert (r.interfaces.any { i => i.name == "lo" && i.received_bits.is_known() }) && r.retransmits_per_second.is_known()
+            assert r.gpu_permille == .Unavailable(.NoReader)
+            assert r.children == 0 && r.children_permille == .Value(0)
+            assert cost < 100_000_000
+        } }
+    }
+}
+
+test "counters: the time to full follows the real use of space over a window" {
+    let m: Vec<SpaceMark> = []
+    let s: u64 = 1_000_000_000
+    assert time_to_full(mut m, .Value(10_000), 0) == .Unavailable(.FirstSample)
+    assert time_to_full(mut m, .Value(9_900), 4 * s) == .Unavailable(.FirstSample)
+    // A thousand bytes in ten seconds; a burst just before does not count as the rate.
+    assert time_to_full(mut m, .Value(9_000), 10 * s) == .Value(90)
+    for at in 11..200 { let _ = time_to_full(mut m, .Value(9_000), at * s) }
+    assert time_to_full(mut m, .Value(9_000), 200 * s) == .Unavailable(.Steady) && m.len() <= 2
+    assert time_to_full(mut m, .Value(12_000), 201 * s) == .Unavailable(.FirstSample)
+    assert time_to_full(mut m, .Unavailable(.NotExposed), 202 * s) == .Unavailable(.NotExposed)
+}

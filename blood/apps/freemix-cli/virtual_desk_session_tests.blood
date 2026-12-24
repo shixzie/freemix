@@ -54,6 +54,20 @@ priv shareable service VsDesk {
     fn seen() -> VsSeen
 }
 
+/// Time that moves only when somebody looks at it.
+priv layer VsSteps(step: u64): std.sys.Clock {
+    let at: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn now() -> u64 {
+        at.with { mut t =>
+            t += step
+            t
+        }
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { at.with { mut t => t += d.ns.to_u64() } }
+}
+
 /// Scene 5 with three layers, two of them placed, and `presets` presets that
 /// all have a long easing curve. The third input shows it. Scene 6 has no set.
 priv fn vs_show(presets: u32) -> freemix.engine.ShowState {
@@ -414,10 +428,21 @@ test "virtual desk: cli session joins pages of one revision only" {
 
                 // It never holds still: nothing is sent.
                 VsDesk.set(.Restless(true))
-                for line in ["vset off 5", "vset camera 5 1", "vset show 5"] {
-                    let out = dt_run("${line} --timeout-ms 100")?
-                    assert out.exit_code == 1 && out.stderr.contains("nothing was changed") && VsDesk.seen().commands.is_empty()
+                // The time runs out between two pages or while a query is written,
+                // by how far each look at the clock moves it.
+                let between = false
+                let writing = false
+                for step in [1_000_000u64, 1_700_000, 3_300_000, 7_100_000, 9_000_000] {
+                    provide { VsSteps(step) } {
+                        for line in ["vset off 5", "vset camera 5 1", "vset show 5"] {
+                            let out = dt_run("${line} --timeout-ms 100")?
+                            assert out.exit_code == 1 && out.stderr.contains("nothing was changed") && VsDesk.seen().commands.is_empty()
+                            if out.stderr.contains("changing too quickly") { between = true }
+                            if out.stderr.contains("write timed out") { writing = true }
+                        }
+                    }
                 }
+                assert between && writing
                 assert vs_set().enabled && vs_set().camera == 64
             }
         }

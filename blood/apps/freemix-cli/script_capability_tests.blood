@@ -1,0 +1,21 @@
+namespace freemix_cli_main
+
+test "script capabilities: an agent reads them before anyone runs the script" {
+    let row = apt_script_row()
+    row.capabilities = ["switch", "wait"]
+    row.declared = true
+    let list = apt_read("scripts.list", "{}", apt_scripts(.List { rows: [row.clone()] }))
+    assert list.contains("\"capabilities\":[\"switch\",\"wait\"]") && list.contains("\"declared\":true")
+    row.declared = false
+    let detail = freemix.protocol.ScriptDeskDetail { row, ticket: .Some("t"), page: 0, pages: 1, text: .None }
+    let one = apt_read("scripts.get", "{\"script\":\"4\"}", apt_scripts(.Detail { detail }))
+    assert one.contains("\"capabilities\":[\"switch\",\"wait\"]") && one.contains("\"declared\":false")
+}
+
+test "script capabilities: an admin can say so when saving a script that does more than an editor may" {
+    for (line, role) in [("script create 4 Intro text:cut", freemix.protocol.Role.Graphics), ("script create 4 Intro text:cut --as-admin", .Admin),
+        ("script edit 4 text:cut", .Graphics), ("script edit 4 text:cut --as-admin", .Admin)] {
+        assert remote_role(remote_parsed("127.0.0.1:9 ${line}")?.action) == role
+    }
+    for line in ["script remove 4 --as-admin", "scripts --as-admin"] { assert (try remote_parsed("127.0.0.1:9 ${line}")).is_err() }
+}

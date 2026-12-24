@@ -1,0 +1,41 @@
+namespace freemix.preset
+
+/// Writes a settings file under a name that nothing has. False if something
+/// has it, also when another program took it a moment ago: a link never
+/// replaces, unlike a rename.
+pub fn create_settings_text(path: str, text: str) -> bool needs { std.sys.Fs } fails { PresetError } {
+    let staged = std.sys.AtomicFile.create(path, 0o644) catch { e => fail settings_disk(e) }
+    let (stage, fd) = std.sys.AtomicFile.into_parts(move staged)
+    let written = settings_fill(move fd, text)
+    let linked = if written is .Ok(_) { try std.sys.Fs.link_os(stage, std.path.OsPath.from_str(path)) } else { written }
+    let _ = try std.sys.Fs.remove_os(stage)
+    if written is .Err(e) { fail settings_disk(e) }
+    match linked {
+        .Ok(_) => true,
+        .Err(std.sys.IoError { kind: .Exists, .. }) => false,
+        // Some disks have no links. This does not replace either, but others
+        // can see the file before it is complete.
+        .Err(_) => {
+            let own = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o644) catch {
+                std.sys.IoError { kind: .Exists, .. } => return false,
+                e => fail settings_disk(e),
+            }
+            if settings_fill(move own, text) is .Err(e) {
+                let _ = try std.sys.Fs.remove(path)
+                fail settings_disk(e)
+            }
+            true
+        },
+    }
+}
+
+priv fn settings_disk(e: std.sys.IoError) -> PresetError { .Io { detail: std.text.show(e) } }
+
+priv fn settings_fill(move fd: std.os.Fd, text: str) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    let written = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    let closed = try std.sys.Fs.close(move fd)
+    if written is .Err(_) { written } else { closed }
+}

@@ -1,0 +1,230 @@
+namespace freemix.record
+
+priv const SM_START: u64 = 1_798_063_080_000
+
+priv fn sm_iso(input: u64, name: str, path: str) -> SessionOpening {
+    SessionOpening {
+        role: .Iso { input, name: name.clone() }, path: path.clone(),
+        video: .Some(SessionVideo { codec: "h264", width: 1920, height: 1080 }),
+        audio: .Some([SessionSound { name: "Input", codec: "aac", layout: "stereo", channels: 2, sample_rate: 48_000 }]),
+    }
+}
+
+priv fn sm_program(path: str) -> SessionOpening { SessionOpening { role: .Program { recorder: 1 }, path: path.clone() } }
+
+priv fn sm_piece(path: str, frames: u64) -> SessionPiece { SessionPiece { path: path.clone(), frames: .Some(frames), size: .Some(frames * 100) } }
+
+priv fn sm_input(input: u64, name: str) -> SessionSource { .Input { input, name: name.clone() } }
+
+/// Program from frame 0, camera 1 from frame 0 and camera 2 from frame 10.
+/// Camera 1 goes black at 20..25, and the show skips 40..43.
+priv fn sm_log() -> SessionLog fails { RecError } {
+    let log = SessionLog.begin("20261223T215800Z", 1000, SM_START, 0, 30_000, 1001) ?? fail RecError.NotFound { what: "timecode" }
+    let _ = log.open(sm_program("/rec/show.mp4"), 1000)
+    let _ = log.open(sm_iso(1, "Wide", "/rec/wide.mp4"), 1000)
+    for n in 0..100 {
+        if n == 10 { let _ = log.open(sm_iso(2, "Close", "/rec/iso/close.mp4"), 1010) }
+        if n >= 40 && n < 43 { continue }
+        for take in 0..3 {
+            if take == 2 && n < 10 { continue }
+            log.note(take, 1000 + n, take == 1 && n >= 20 && n < 25, take == 2 && n >= 50)
+        }
+        log.watch(1000 + n, if n < 30 { sm_input(1, "Wide") } else if n < 70 { sm_input(2, "Close") } else { sm_input(1, "Wide") },
+            if n >= 60 && n < 70 { .Some("fade") } else { .None })
+    }
+    move log
+}
+
+test "iso timecode: files that start late carry the offset, and every gap is an explicit range" {
+    let log = sm_log()?
+    let m = log.manifest("/rec", false)
+    check_session(m)?
+    assert m.state == .Recording && m.files.len() == 3 && m.drop_frame && m.start_unix_ms == .Some(SM_START)
+    let zero = timecode_number(m.start_timecode, 30_000, 1001) ?? 0
+    assert timecode_number(m.files[0].start_timecode, 30_000, 1001) == .Some(zero)
+    assert timecode_number(m.files[2].start_timecode, 30_000, 1001) == .Some(zero + 10) && m.files[2].start == .Some(10)
+    assert m.files[2].file == "iso/close.mp4" && m.files[1].reel == "WIDE" && m.files[2].reel == "CLOSE"
+    // Nothing has been read back from the disk yet, so sizes and ends are unknown.
+    assert m.files[0].end is .None && m.files[0].frames is .None && m.files[0].size is .None && m.files[0].gaps_known_to == 100
+    let missing = SessionGap { kind: .FramesMissing, start: 40, end: 43 }
+    assert m.files[0].gaps == [missing]
+    assert m.files[1].gaps == [SessionGap { kind: .SourceLost, start: 20, end: 25 }, missing]
+    assert m.files[2].gaps == [missing, SessionGap { kind: .SoundLost, start: 50, end: 100 }]
+    // From its own directory a neighbour is one level up.
+    assert log.manifest("/rec/iso", false).files[0].file == "../show.mp4"
+    assert log.directories() == ["/rec", "/rec/iso"]
+
+    log.found(0, [sm_piece("/rec/show.mp4", 97)], true, true)
+    log.found(2, [sm_piece("/rec/iso/close.mp4", 87)], true, true)
+    log.close(1, "queue_overflow")
+    log.found(1, [sm_piece("/rec/wide.mp4", 60)], true, false)
+    assert log.settled()
+    // The same input records again after a pause, under a new name.
+    let next = log.open(sm_iso(1, "Wide angle", "/rec/wide-002.mp4"), 1120)
+    log.note(next, 1120, false, false)
+    log.found(next, [sm_piece("/rec/wide-002.mp4", 1)], true, true)
+    let done = log.manifest("/rec", true)
+    check_session(done)?
+    assert done.state == .Complete && done.files[0].end == .Some(100) && done.files[0].reason == .Some("stopped")
+    // Sixty stored frames reach offset 63, because three were skipped.
+    assert done.files[1].state == .Incomplete && done.files[1].end == .Some(63) && done.files[1].reason == .Some("queue_overflow")
+    assert done.files[3].gaps == [SessionGap { kind: .Restarted, start: 100, end: 120 }] && done.files[3].reel == "WIDE002"
+    assert decode_session(encode_session(done))? == done
+}
+
+test "iso timecode: a take that moved to another disk is listed part by part" {
+    let log = sm_log()?
+    log.found(1, [sm_piece("/rec/wide.mp4", 30), sm_piece("/spare/wide.mp4", 20), sm_piece("/rec/wide-part002.mp4", 47)], true, true)
+    let m = log.manifest("/rec", false)
+    check_session(m)?
+    let parts = [m.files[1].clone(), m.files[2].clone(), m.files[3].clone()]
+    assert (parts.all { f => f.take == 2 && f.reel == "WIDE" && f.state == .Complete })
+    assert parts[0].start == .Some(0) && parts[0].end == .Some(30) && parts[0].reason == .Some("continued")
+    assert parts[1].start == .Some(30) && parts[1].end == .Some(53) && parts[1].file == "../spare/wide.mp4"
+    // Its own timecode counts stored frames, so it is behind by the skipped ones.
+    assert parts[2].start == .Some(53) && parts[2].behind == .Some(3) && parts[2].end == .Some(100)
+    let zero = timecode_number(m.start_timecode, 30_000, 1001) ?? 0
+    assert timecode_number(parts[2].start_timecode, 30_000, 1001) == .Some(zero + 50)
+    assert parts[1].gaps == [SessionGap { kind: .FramesMissing, start: 40, end: 43 }] && parts[2].gaps.is_empty()
+}
+
+test "iso timecode: a manifest that contradicts itself or another version is refused" {
+    let log = sm_log()?
+    log.found(1, [sm_piece("/rec/wide.mp4", 97)], true, true)
+    let good = log.manifest("/rec", false)
+    let text = encode_session(good)
+    assert text.contains("\"schema\":1") && !text.contains("/rec") && decode_session(text)? == good
+    let next = good.clone()
+    next.schema = 2
+    assert (try decode_session(encode_session(next))) is .Err(.Schema { found: 2 })
+    assert (try decode_session("{}")) is .Err(.Format) && (try decode_session(text[0..text.len() / 2])) is .Err(.Format)
+    for step in 0..8 {
+        let bad = good.clone()
+        match step {
+            0 => bad.files[2].start = .Some(11),
+            1 => bad.files[1].frames = .Some(96),
+            2 => bad.files[1].gaps[0].end = 20,
+            3 => bad.drop_frame = false,
+            4 => bad.files[0].file = "/etc/passwd",
+            5 => bad.switches[1].at = 90,
+            6 => bad.session = "../x",
+            _ => bad.start_timecode = "00:01:00;00",
+        }
+        assert (try decode_session(encode_session(bad))) is .Err(.Invalid { .. })
+    }
+}
+
+test "iso timecode: full gap and switch lists say where knowledge ends" {
+    let log = SessionLog.begin("a", 0, SM_START, 0, 25, 1) ?? { assert false; return }
+    let take = log.open(sm_iso(1, "Cam", "/rec/a.mp4"), 0)
+    for n in 0..MAX_SESSION_GAPS + 50 { log.note(take, n * 2, true, false) }
+    let m = log.manifest("/rec", false)
+    check_session(m)?
+    assert m.files[0].gaps.len() == MAX_SESSION_GAPS && m.files[0].gaps_known_to < log.frames(take) * 2 - 1
+    log.found(take, [sm_piece("/rec/a.mp4", log.frames(take))], true, true)
+    let done = log.manifest("/rec", true)
+    check_session(done)?
+    assert done.files[0].end is .None && done.files[0].frames == .Some(MAX_SESSION_GAPS + 50)
+}
+
+test "iso timecode: recovery uses the frames on disk and leaves the unobserved unknown" {
+    let log = sm_log()?
+    let cut = log.manifest("/rec", false)
+    let found = [
+        // Fewer frames than were handed over: the tail died with the process.
+        SessionTakeFound { take: 1, pieces: [sm_piece("/rec/show.mp4", 38)] },
+        // More than the last manifest saw, and a move to another disk after it.
+        SessionTakeFound { take: 2, pieces: [sm_piece("/rec/wide.mp4", 97), sm_piece("/spare/wide.mp4", 30)] },
+    ]
+    let m = repair_session(cut, found, "/rec")
+    check_session(m)?
+    assert m.state == .Recovered && m.files.len() == 4 && m.switches == cut.switches
+    assert m.files[0].end == .Some(38) && m.files[0].gaps.is_empty() && m.files[0].state == .Incomplete
+    assert m.files[0].reason == .Some("interrupted")
+    assert m.files[1].end == .Some(100) && m.files[1].frames == .Some(97)
+    // Its label is in the file. Its place is not known, because frames may have been skipped before it.
+    assert m.files[2].start is .None && m.files[2].end is .None && m.files[2].frames == .Some(30)
+    let zero = timecode_number(m.start_timecode, 30_000, 1001) ?? 0
+    assert timecode_number(m.files[2].start_timecode, 30_000, 1001) == .Some(zero + 97)
+    // No trace of the third take on disk.
+    assert m.files[3].frames is .None && m.files[3].end is .None && m.files[3].state == .Incomplete
+    assert repair_session(m, found, "/rec") == m
+    assert decode_session(encode_session(m))? == m
+}
+
+test "iso timecode: a lost manifest is rebuilt from the files' own timecode across midnight" {
+    let day = timecode_day(25, 1)
+    let m = rebuild_session("a", [
+        SessionOrphan { number: 50, pieces: [sm_piece("/rec/b.mp4", 10), sm_piece("/rec/b-part002.mp4", 5)] },
+        SessionOrphan { number: day - 100, pieces: [sm_piece("/rec/a.mp4", 400)], complete: true },
+    ], 25, 1, "/rec") ?? { assert false; return }
+    check_session(m)?
+    assert m.state == .Rebuilt && m.start_timecode == "23:59:56:00" && m.start_unix_ms is .None && m.switches.is_empty()
+    assert m.files[0].start == .Some(150) && m.files[0].role == .Unknown && m.files[0].video is .None && m.files[0].end is .None
+    assert m.files[1].start is .None && m.files[1].start_timecode == "00:00:02:10"
+    assert m.files[2].start == .Some(0) && m.files[2].frames == .Some(400) && m.files[2].state == .Complete
+    assert rebuild_session("a", [], 25, 1, "/rec") is .None
+}
+
+test "iso timecode: relative names survive a round trip and never climb by surprise" {
+    for (from, path, want) in [("/rec", "/rec/a.mp4", "a.mp4"), ("/rec/x/y", "/rec/a.mp4", "../../a.mp4"), ("/", "/a.mp4", "a.mp4"),
+        ("/rec", "/rec2/a.mp4", "../rec2/a.mp4"), ("/a", "/a", "../a")] {
+        assert relative_path(from, path) == want && absolute_path(from, want) == .Some(path.clone())
+    }
+    for bad in ["", "/a", "..", "a/../b", "./a", "a//b", "../../../a"] { assert absolute_path("/rec/x", bad) is .None }
+    assert session_of_leaf("freemix-session-20261223T215800Z.json") == .Some("20261223T215800Z")
+    for bad in ["freemix-session-.json", "freemix-session-a.edl", "freemix-session-a b.json", "x.json"] { assert session_of_leaf(bad) is .None }
+}
+
+@derive(Copy, Eq)
+priv enum SmStep { Write, Sync, Rename, Directory }
+
+/// Fails one step of a durable write on top of the in-memory disk.
+priv layer SmDisk(step: SmStep): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if step == .Write {
+            std.sys.Fs.write_all(fd, bytes[0..bytes.len() / 2])?
+            fail std.sys.io(.Denied, "disk")
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if step == .Sync { fail std.sys.io(.Denied, "disk") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if step == .Rename { fail std.sys.io(.Denied, "disk") }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if step == .Directory { fail std.sys.io(.Denied, "disk") }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+test "iso timecode: a failed manifest write leaves the old one whole and no temporary file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/rec")?
+        let log = sm_log()?
+        let old = log.manifest("/rec", false)
+        save_session(old, "/rec")?
+        log.found(0, [sm_piece("/rec/show.mp4", 97)], true, true)
+        let new = log.manifest("/rec", false)
+        for step in [SmStep.Write, SmStep.Sync, SmStep.Rename] {
+            assert provide { SmDisk(step) } { (try save_session(new, "/rec")).is_err() }
+            assert load_session("/rec", old.session) == .Loaded { manifest: old.clone() }
+            assert std.sys.Fs.list("/rec")?.len() == 1
+        }
+        // The rename has happened, so only its durability is in doubt.
+        assert provide { SmDisk(.Directory) } { (try save_session(new, "/rec")).is_err() }
+        assert load_session("/rec", old.session) == .Loaded { manifest: new.clone() }
+        assert list_sessions("/rec") == [new.session.clone()]
+        let path = "/rec/${session_leaf(new.session)}"
+        std.sys.Fs.write_atomic(path, b"{\"schema\":1")?
+        assert load_session("/rec", new.session) == .Damaged && std.sys.Fs.read_text(path)? == "{\"schema\":1"
+        assert load_session("/rec", "b") == .Missing
+        std.sys.Fs.symlink(path, "/rec/${session_leaf("c")}")?
+        assert load_session("/rec", "c") == .Damaged
+    }
+}

@@ -70,7 +70,7 @@ test "browser operator: replay page drives decks and events with escaped names a
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, DeskFixture, freemix.ingress.Editors.Unavailable } {
-        provide { PairedBrowser } {
+        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
                 let jar = extract(authenticate(server, "replayer"), COOKIE)
@@ -114,7 +114,7 @@ test "browser operator: replay actions check forms, CSRF and role before the wor
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, DeskFixture, freemix.ingress.Editors.Unavailable } {
-        provide { PairedBrowser } {
+        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
                 assert server.get("/replay").status == 200
@@ -152,7 +152,7 @@ test "browser operator: hosts without replay say so and the plain browser has no
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, freemix.ingress.Editors.Unavailable } {
-        provide { PairedBrowser } {
+        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
             provide { http.Exchange.FromApp } {
                 let server = http.TestServer.new()?
                 let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)

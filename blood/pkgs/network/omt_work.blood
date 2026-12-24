@@ -1,0 +1,274 @@
+namespace freemix.network
+
+// The heavy half of the hub: turning received frames into pictures, and shown
+// pictures into frames. A caller with workers turns `set_aside` on, moves each
+// `next_job` to a worker, and brings the answer back with `finish_job`. Without
+// workers the hub does the same work inside `picture` and `show`.
+//
+// Every row has at most one job out. A row waiting for its job keeps only the
+// newest picture, so a slow machine drops pictures and never queues them up.
+// An answer from before a new connection, `renew` or `retire` is thrown away.
+
+/// Pictures of one input that wait for the show.
+priv const OMT_READY_PICTURES: u64 = 3
+
+/// What a shown picture becomes. Outputs that want the same share the work.
+@derive(Copy, Eq)
+priv enum OmtMaking {
+    Raw { alpha: bool }
+    Deep { alpha: bool }
+    Vmx { alpha: bool, deep: bool, quality: u8, profile: OmtVmxProfile }
+}
+
+/// Which row asked, and in which of its lives.
+@derive(Copy, Eq)
+priv struct OmtTicket { id: u64, serial: u64, term: u64 }
+
+priv enum OmtTask {
+    Read { ticket: OmtTicket, frame: OmtVideoFrame, whole: bool }
+    Make { tickets: Vec<OmtTicket>, making: OmtMaking, picture: freemix.types.RawVideo }
+}
+
+pub struct OmtJob { priv task: OmtTask }
+
+priv enum OmtAnswer {
+    Read { ticket: OmtTicket, picture: Option<freemix.types.RawVideo> }
+    Made { tickets: Vec<OmtTicket>, making: OmtMaking, frame: Option<OmtVideoFrame> }
+}
+
+pub struct OmtJobDone { priv answer: OmtAnswer }
+
+/// A picture some outputs have not started on, and their terms.
+priv struct OmtWaiting {
+    picture: freemix.types.RawVideo
+    rows: Vec<(u64, u64)>
+}
+
+/// One picture as a VMX1 frame. `Rgba8`, or `Rgba32F` for 10 bits. None when
+/// it does not fit OMT, or not at this quality.
+priv fn omt_vmx_plan(p: freemix.types.RawVideo, alpha: bool, deep: bool, quality: u8, shift: u8) -> Option<OmtVmxPlan> {
+    let d = p.format.dims
+    let rate = p.format.rate
+    if !omt_vmx_fits(d.width, d.height) || rate.num == 0 || rate.den == 0 || rate.num > 1_000_000 || rate.den > 1_000_000 { return .None }
+    let from: OmtVmxFrom = if p.format.pixel == .Rgba8 { .Rgba } else if p.format.pixel == .Rgba32F { .Float } else { return .None }
+    // Ten bits cannot come from eight, but the receiver was promised them.
+    let plan = OmtVmxPlan {
+        from, width: d.width.to_u32(), height: d.height.to_u32(), alpha, quality, dc_shift: shift,
+        interlaced: p.format.scan != .Progressive, sd: OmtColorSpace.for_height(d.height.to_u32()) == .Bt601,
+    }
+    if deep != plan.deep() { return .None }
+    .Some(plan)
+}
+
+priv fn omt_vmx_made(p: freemix.types.RawVideo, plan: OmtVmxPlan, move data: Vec<u8>) -> OmtVideoFrame {
+    let bits = 0u32
+    if plan.alpha { bits |= OmtVideoFlags.alpha().bits }
+    if plan.deep() { bits |= OmtVideoFlags.high_bit_depth().bits }
+    if plan.interlaced { bits |= OmtVideoFlags.interlaced().bits }
+    OmtVideoFrame {
+        timestamp: omt_ticks(p.pts_ns), codec: .Vmx1, width: plan.width, height: plan.height,
+        frame_rate_num: p.format.rate.num.to_u32(), frame_rate_den: p.format.rate.den.to_u32(),
+        aspect_ratio: plan.width.to_f32() / plan.height.to_f32(), flags: OmtVideoFlags { bits },
+        color_space: OmtColorSpace.for_height(plan.height), data: move data, metadata: [],
+    }
+}
+
+/// Eight-bit pictures sent in ten bits, when the show has no float renderer.
+priv fn omt_as_float(p: freemix.types.RawVideo) -> freemix.types.RawVideo {
+    let format = p.format
+    format.pixel = .Rgba32F
+    let steps: Vec<u32> = []
+    for v in 0..256 { steps.push((v.to_f32() / 255.0f32).to_bits()) }
+    let data = Vec.filled(p.data.len() * 4, 0u8)
+    for i in 0..p.data.len() { std.bytes.store_u32_le_slice(mut data, i * 4, steps[p.data[i].to_u64()]) }
+    freemix.types.RawVideo { data: move data, format, pts_ns: p.pts_ns, duration_ns: p.duration_ns, keyframe: p.keyframe }
+}
+
+priv fn omt_make(p: freemix.types.RawVideo, making: OmtMaking) -> Option<OmtVideoFrame> {
+    match making {
+        .Raw { alpha } => (try omt_from_picture(p, alpha)).ok(),
+        .Deep { alpha } => (try omt_from_deep_picture(p, alpha)).ok(),
+        .Vmx { alpha, deep, quality, profile } => {
+            if deep && p.format.pixel == .Rgba8 { return omt_make(omt_as_float(p), making) }
+            let .Some(plan) = omt_vmx_plan(p, alpha, deep, quality, profile.dc_shift) else { return .None }
+            let .Some(data) = omt_encode_vmx(p.data, plan) else { return .None }
+            .Some(omt_vmx_made(p, plan, data))
+        }
+    }
+}
+
+priv fn omt_make_wide(p: freemix.types.RawVideo, making: OmtMaking) -> Option<OmtVideoFrame> needs { std.tasks.Tasks } {
+    let .Vmx { alpha, deep, quality, profile } = making else { return omt_make(p, making) }
+    if deep && p.format.pixel == .Rgba8 { return omt_make_wide(omt_as_float(p), making) }
+    let .Some(plan) = omt_vmx_plan(p, alpha, deep, quality, profile.dc_shift) else { return .None }
+    let .Some(data) = omt_encode_vmx_wide(p.data, plan) else { return .None }
+    .Some(omt_vmx_made(p, plan, data))
+}
+
+/// Does the work, with help from every worker of the pool.
+pub fn OmtJob.run(move job: OmtJob) -> OmtJobDone needs { std.tasks.Tasks } {
+    match move job.task {
+        .Read { ticket, frame, whole } => {
+            let picture: Option<freemix.types.RawVideo> = .None
+            if whole { picture = omt_to_codes_wide(frame) }
+            if picture.is_none() { picture = omt_to_picture_wide(frame) }
+            OmtJobDone { answer: .Read { ticket, picture } }
+        },
+        .Make { tickets, making, picture } => {
+            let frame = omt_make_wide(picture, making)
+            OmtJobDone { answer: .Made { tickets, making, frame } }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the hub's side
+
+/// From now on `next_job` hands out the work.
+pub fn OmtHub.set_aside(mut h: OmtHub) { h.aside = true }
+
+/// With workers, received pictures of more than 8 bits now keep them, as
+/// `Ayuv64`. For a show that takes such sources.
+pub fn OmtHub.keep_bits(mut h: OmtHub) { h.whole = true }
+
+priv fn omt_making(row: OmtHubOutput, height: u64) -> OmtMaking {
+    if !row.vmx { return if row.deep { .Deep { alpha: row.alpha } } else { .Raw { alpha: row.alpha } } }
+    // The best quality any receiver asked for, as libomtnet does.
+    let profile = omt_vmx_profile(height.to_u32(), row.outlet.state.quality())
+    .Vmx { alpha: row.alpha, deep: row.deep, quality: row.quality, profile }
+}
+
+/// Steers the quality by what a frame came to. `size` is None when it could
+/// not be carried at all.
+priv fn omt_steer(mut row: OmtHubOutput, making: OmtMaking, size: Option<u64>) {
+    let .Vmx { quality, profile, .. } = making else { return }
+    row.quality = profile.next_quality(quality, size ?? std.u64.MAX)
+}
+
+/// Frames wait in the intake until their row is free, where the oldest go first.
+priv fn omt_read_job(mut h: OmtHub) -> Option<OmtTask> {
+    let count = h.inputs.len()
+    for n in 0..count {
+        let i = (h.turn + n) % count
+        if h.inputs[i].flying is .Some(_) { continue }
+        let .Some(frame) = h.inputs[i].intake.take_video() else { continue }
+        h.serial += 1
+        h.turn = i + 1
+        h.inputs[i].flying = .Some(h.serial)
+        return .Some(.Read {
+            ticket: OmtTicket { id: h.inputs[i].id, serial: h.serial, term: h.inputs[i].intake.status().generation }, frame, whole: h.whole,
+        })
+    }
+    .None
+}
+
+priv fn omt_output_at(h: OmtHub, id: u64) -> Option<u64> {
+    for i in 0..h.outputs.len() { if h.outputs[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The first picture with a free output, for every free output that makes the
+/// same of it.
+priv fn omt_make_job(mut h: OmtHub) -> Option<OmtTask> {
+    for w in 0..h.waiting.len() {
+        let height = h.waiting[w].picture.format.dims.height
+        let chosen: Option<OmtMaking> = .None
+        let tickets: Vec<OmtTicket> = []
+        let left: Vec<(u64, u64)> = []
+        for (id, term) in h.waiting[w].rows.clone() {
+            let .Some(i) = omt_output_at(h, id) else { continue }
+            let making = omt_making(h.outputs[i], height)
+            if h.outputs[i].flying is .Some(_) || (chosen is .Some(c) && c != making) {
+                left.push((id, term))
+                continue
+            }
+            chosen = .Some(making)
+            h.serial += 1
+            h.outputs[i].flying = .Some(h.serial)
+            tickets.push(OmtTicket { id, serial: h.serial, term })
+        }
+        h.waiting[w].rows = left.clone()
+        let .Some(making) = chosen else { continue }
+        if !left.is_empty() { return .Some(.Make { tickets, making, picture: h.waiting[w].picture.clone() }) }
+        let .Some(done) = h.waiting.try_remove(w) else { return .None }
+        return .Some(.Make { tickets, making, picture: done.picture })
+    }
+    .None
+}
+
+/// The next piece of work, if any row has some and is free.
+pub fn OmtHub.next_job(mut h: OmtHub) -> Option<OmtJob> {
+    if !h.aside { return .None }
+    // Outputs and inputs take turns, so neither starves the other.
+    h.reading = !h.reading
+    let first = if h.reading { omt_read_job(mut h) } else { omt_make_job(mut h) }
+    if first.take() is .Some(task) { return .Some(OmtJob { task }) }
+    let second = if h.reading { omt_make_job(mut h) } else { omt_read_job(mut h) }
+    let .Some(task) = second else { return .None }
+    .Some(OmtJob { task })
+}
+
+priv fn omt_keep_picture(mut row: OmtHubInput, ticket: OmtTicket, move picture: Option<freemix.types.RawVideo>) {
+    if row.flying != .Some(ticket.serial) { return }
+    row.flying = .None
+    if row.intake.status().generation != ticket.term { return }
+    if row.ready_term != ticket.term {
+        row.ready = []
+        row.ready_term = ticket.term
+    }
+    let .Some(p) = picture else {
+        row.unsupported += 1
+        return
+    }
+    if row.ready.len() >= OMT_READY_PICTURES {
+        let _ = row.ready.try_remove(0)
+        row.late += 1
+    }
+    row.ready.push(p)
+}
+
+/// Brings a worker's answer back. Frames go to the receivers from here.
+pub fn OmtHub.finish_job(mut h: OmtHub, move done: OmtJobDone) {
+    match move done.answer {
+        .Read { ticket, picture } => for row in mut h.inputs {
+            if row.id != ticket.id { continue }
+            omt_keep_picture(mut row, ticket, picture)
+            return
+        },
+        .Made { tickets, making, frame } => for ticket in tickets {
+            let .Some(i) = omt_output_at(h, ticket.id) else { continue }
+            if h.outputs[i].flying != .Some(ticket.serial) { continue }
+            h.outputs[i].flying = .None
+            omt_steer(mut h.outputs[i], making, if frame is .Some(f) { .Some(f.data.len()) } else { .None })
+            if h.outputs[i].term != ticket.term { continue }
+            let sent = if frame is .Some(f) { (try h.outputs[i].outlet.publish_video(f)).is_ok() } else { false }
+            h.outputs[i].refused = !sent
+        },
+    }
+}
+
+/// Takes an output off every waiting picture. Says how many it missed.
+priv fn omt_forget(mut h: OmtHub, id: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..h.waiting.len() {
+        let kept: Vec<(u64, u64)> = []
+        for r in h.waiting[i].rows { if r.0 == id { count += 1 } else { kept.push(r) } }
+        h.waiting[i].rows = move kept
+    }
+    h.waiting.retain { w => !w.rows.is_empty() }
+    count
+}
+
+/// Keeps a picture for its output, instead of the one it had not started on.
+/// Outputs shown the very same picture share one copy of it.
+priv fn omt_offer(mut h: OmtHub, i: u64, picture: freemix.types.RawVideo) {
+    let id = h.outputs[i].id
+    let term = h.outputs[i].term
+    h.outputs[i].outlet.counts.dropped += omt_forget(mut h, id)
+    for w in mut h.waiting {
+        if w.picture.pts_ns == picture.pts_ns && w.picture.format == picture.format && w.picture.data == picture.data {
+            w.rows.push((id, term))
+            return
+        }
+    }
+    h.waiting.push(OmtWaiting { picture: picture.clone(), rows: [(id, term)] })
+}

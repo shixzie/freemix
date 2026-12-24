@@ -173,6 +173,17 @@ pub struct NetworkStreamConfig {
     pub stream_key: Option<str> = Option.None
     pub passphrase: Option<str> = Option.None
     pub loss_slate: bool = true
+    /// Names a login that each station keeps outside the project. Never the login itself.
+    @std.Json(omit_empty: true) pub credential: Option<str> = Option.None
+}
+
+pub fn credential_name_is_valid(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_') { return false }
+    }
+    true
 }
 
 pub fn url_scheme(url: str) -> str {
@@ -193,13 +204,13 @@ pub fn NetworkStreamConfig.validate(config: NetworkStreamConfig) -> () fails { M
     }
     let scheme = url_scheme(config.url)
     let supported = match scheme {
-        "rtsp" | "rtmp" | "rtmps" | "srt" | "udp" | "rtp" | "tcp" | "http" | "https" => true,
+        "rtsp" | "rtsps" | "rtmp" | "rtmps" | "srt" | "udp" | "rtp" | "tcp" | "http" | "https" => true,
         _ => false,
     }
     if !supported {
         fail ModelError.FormatMismatch { field: "kind.network_stream.url" }
     }
-    if scheme != "rtsp" && config.transport != .Auto {
+    if scheme != "rtsp" && scheme != "rtsps" && config.transport != .Auto {
         fail ModelError.OutOfRange { field: "kind.network_stream.transport" }
     }
     if config.jitter_ms > 5_000 {
@@ -233,6 +244,9 @@ pub fn NetworkStreamConfig.validate(config: NetworkStreamConfig) -> () fails { M
         if scheme != "srt" || stream_id.is_empty() || stream_id.len() > 512 {
             fail ModelError.OutOfRange { field: "kind.network_stream.stream_id" }
         }
+    }
+    if config.credential is .Some(name) && !credential_name_is_valid(name) {
+        fail ModelError.OutOfRange { field: "kind.network_stream.credential" }
     }
     if config.timeout_ms > 600_000 {
         fail ModelError.OutOfRange { field: "kind.network_stream.timeout_ms" }

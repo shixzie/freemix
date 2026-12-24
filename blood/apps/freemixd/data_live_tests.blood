@@ -1,0 +1,181 @@
+namespace freemixd_main
+
+// GX-004: what a launch file may name beyond files, addresses and pushes, and
+// how a preview and a picture reach the operator and the title. In memory only.
+
+priv fn dlt_plan(source: str, fields: str = "[{\"field\":1,\"column\":\"name\",\"kind\":\"text\"}]") -> Result<FeedLaunch, FeedManifestError> {
+    let text = "{\"version\":1,\"sources\":[{\"id\":\"s\",${source}}],\"titles\":[{\"id\":\"lower\",\"source\":\"s\",\"input\":7,\"template\":\"asset://titles/lower.fmtitle\",\"fields\":${fields},\"row\":0}]}"
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        feed_env()
+        std.sys.Env.Test.set("FREEMIXD_FEED_DB", "pencil-Pw1")
+        std.sys.Fs.make_dir_all("/srv/logos") catch { _ => {} }
+        std.sys.Fs.make_dir_all("/show.freemix/assets") catch { _ => {} }
+        try plan_feeds(std.bytes.of_str(text).view_of(), "/show.freemix", feed_logins())
+    }
+}
+
+priv fn dlt_problem(source: str, fields: str = "[{\"field\":1,\"column\":\"name\",\"kind\":\"text\"}]") -> str {
+    match dlt_plan(source, fields) {
+        .Ok(_) => "ok"
+        .Err(.Source { problem, .. }) => "source ${std.text.show(problem)}"
+        .Err(.Title { problem, .. }) => "title ${std.text.show(problem)}"
+        .Err(e) => "file ${std.text.show(e)}"
+    }
+}
+
+priv const DLT_DB: str = "\"host\":\"db.example.net\",\"user\":\"feed\",\"database\":\"show\",\"secret_env\":\"FREEMIXD_FEED_DB\""
+
+test "data live: a launch file names databases, streams, tables and sheets within limits" {
+    let good = [
+        "\"postgres\":{${DLT_DB},\"query\":\"SELECT name FROM game\"}",
+        "\"postgres\":{\"host\":\"10.0.0.5\",\"user\":\"feed\",\"database\":\"show\",\"secret_env\":\"FREEMIXD_FEED_DB\",\"tls\":false,\"private\":true,\"query\":\"SELECT name FROM game\",\"max_rows\":5}",
+        "\"stream\":{\"kind\":\"irc\",\"host\":\"irc.example.net\",\"port\":6697,\"nick\":\"freemix\",\"channels\":[\"#show\"],\"secret_env\":\"FREEMIXD_FEED_DB\"}",
+        "\"stream\":{\"kind\":\"websocket\",\"host\":\"chat.example.net\",\"port\":443,\"path\":\"/live\"}",
+        "\"stream\":{\"kind\":\"json_lines\",\"host\":\"chat.example.net\",\"port\":7000,\"keep\":5}",
+        "\"file\":{\"root\":\"/srv\",\"path\":\"show.db\"},\"format\":\"sqlite\",\"table\":{\"name\":\"players\",\"columns\":[\"name\"],\"only\":{\"column\":\"team\",\"value\":\"home\"},\"max_rows\":10}",
+        "\"file\":{\"root\":\"/srv\",\"path\":\"teams.xlsx\"},\"format\":\"xlsx\",\"sheet_index\":1",
+        "\"file\":{\"root\":\"/srv\",\"path\":\"teams.ods\"},\"format\":\"ods\",\"sheet_index\":0",
+        "\"https\":{\"url\":\"https://sheets.example.net/x.csv\"},\"format\":\"csv\",\"redirect_host\":\"cdn.example.net\"",
+    ]
+    for source in good { assert dlt_problem(source) == "ok" }
+    let bad = [
+        ("\"postgres\":{${DLT_DB},\"query\":\"DELETE FROM game\"}", "source FeedSourceProblem.Refused"),
+        ("\"postgres\":{${DLT_DB},\"query\":\"SELECT 1; DROP TABLE game\"}", "source FeedSourceProblem.Refused"),
+        ("\"postgres\":{${DLT_DB},\"tls\":false,\"query\":\"SELECT 1\"}", "source FeedSourceProblem.Refused"),
+        ("\"postgres\":{${DLT_DB},\"query\":\"SELECT 1\"},\"format\":\"csv\"", "source FeedSourceProblem.Format"),
+        ("\"postgres\":{${DLT_DB},\"query\":\"SELECT 1\"},\"file\":{\"root\":\"/srv\",\"path\":\"a.csv\"}", "source FeedSourceProblem.Origin"),
+        ("\"postgres\":{\"host\":\"db.example.net\",\"user\":\"feed\",\"database\":\"show\",\"password\":\"x\",\"secret_env\":\"FREEMIXD_FEED_DB\",\"query\":\"SELECT 1\"}", "file FeedManifestError.Invalid"),
+        ("\"postgres\":{\"host\":\"db.example.net\",\"user\":\"feed\",\"database\":\"show\",\"secret_env\":\"HOME\",\"query\":\"SELECT 1\"}", "source FeedSourceProblem.SecretName"),
+        ("\"stream\":{\"kind\":\"lines\",\"host\":\"chat.example.net\",\"port\":7000,\"nick\":\"x\"}", "source FeedSourceProblem.Format"),
+        ("\"stream\":{\"kind\":\"irc\",\"host\":\"irc.example.net\",\"port\":6697}", "source FeedSourceProblem.Format"),
+        ("\"file\":{\"root\":\"/srv\",\"path\":\"show.db\"},\"format\":\"sqlite\"", "source FeedSourceProblem.Format"),
+        ("\"file\":{\"root\":\"/srv\",\"path\":\"a.xlsx\"},\"format\":\"xlsx\",\"sheet\":\"A\",\"sheet_index\":1", "source FeedSourceProblem.Format"),
+    ]
+    for (source, problem) in bad { assert dlt_problem(source) == problem }
+    let .Ok(launch) = dlt_plan(good[0]) else { return assert false }
+    assert !std.text.show(launch.grants.streams().len()).contains("pencil") && launch.secrets.len() == 1
+}
+
+priv const DLT_FACE: str = "[{\"field\":1,\"column\":\"name\",\"kind\":\"text\"},{\"field\":2,\"column\":\"logo\",\"kind\":\"image\"}]"
+
+test "data live: image fields need a picture grant for public hosts or a folder outside the project" {
+    let push = "\"push\":{\"token_env\":\"FREEMIXD_FEED_LIVE\"},\"format\":\"csv\""
+    assert dlt_problem(push, DLT_FACE) == "title FeedTitleProblem.Kind"
+    for pictures in ["{\"hosts\":[\"cdn.example.net\"]}", "{\"folder\":\"/srv/logos\"}", "{\"hosts\":[\"*.example.net\"],\"folder\":\"/srv/logos\"}"] {
+        assert dlt_problem("${push},\"pictures\":${pictures}", DLT_FACE) == "ok"
+    }
+    for pictures in ["{}", "{\"hosts\":[\"127.0.0.1\"]}", "{\"hosts\":[\"localhost\"]}", "{\"hosts\":[\"*\"]}", "{\"folder\":\"logos\"}", "{\"folder\":\"/show.freemix/assets\"}"] {
+        assert dlt_problem("${push},\"pictures\":${pictures}", DLT_FACE) == "source FeedSourceProblem.Pictures"
+    }
+}
+
+priv const DLT_ROWS: str = "name,logo\nAna,https://cdn.example.net/ana\nBo,bo.png\nCy,https://10.0.0.1/x\nDi,\n"
+
+/// Title 7 with a name and a picture that fills a 64 by 32 canvas.
+priv fn dlt_show() -> freemix.engine.ShowState {
+    let show = feed_show(4, 9)
+    let face = freemix.titles.FieldId.new(2)
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Lower", 64, 32, freemix.titles.COLOR_TRANSPARENT)
+    template.fields = [
+        freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(1), "Name", .Text(""))
+        freemix.titles.FieldDefinition.new(face, "Logo", .Image(feed_picture_uri("")))
+    ]
+    template.elements = [freemix.titles.Element.new_image(freemix.titles.ElementId.new(1), "Logo", freemix.titles.Bounds.new(0, 0, 64, 32), face, freemix.titles.COLOR_GREEN)]
+    let runtime = freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(7)) catch { _ => return show }
+    show.titles = [freemix.engine.ShowTitle { input: freemix.types.InputId { value: 7 }, runtime, template_id: 1, on_air_channel: .None }]
+    show
+}
+
+test "data live: a mapped logo reaches the drawn title, follows its row and never comes from a private address" {
+    let .Ok(launch) = dlt_plan("\"push\":{\"token_env\":\"FREEMIXD_FEED_LIVE\"},\"format\":\"csv\",\"pictures\":{\"hosts\":[\"cdn.example.net\"],\"folder\":\"/srv/logos\"}", DLT_FACE) else { return assert false }
+    launch.run = 995
+    provide { DataFeeds.Live(launch), std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_bytes(.Get, .Url { url: "https://cdn.example.net/ana" }, 200, pic_file(8, 203))
+        std.sys.Fs.make_dir_all("/srv/logos")?
+        std.sys.Fs.write_atomic("/srv/logos/bo.png", pic_file(8, 90).view_of())?
+        let desk = FeedDesk {}
+        let core = fd_core(dlt_show())
+        let live = new_media()
+        DataFeeds.open_pushes(0)
+        DataFeeds.bind(feed_targets(DataFeeds.wanted(), core.show()))
+        assert DataFeeds.push("s", 6_000, feed_sign("s", 6_000, DLT_ROWS), std.bytes.of_str(DLT_ROWS).view_of(), 0, 6_000) is .Queued
+        let now: u64 = 0
+        // Row by row: the name is on the title at once, the picture when read.
+        for (row, name, red) in [(0u64, "Ana", 203u8), (1, "Bo", 90), (2, "Cy", 0), (3, "Di", 0), (0, "Ana", 203)] {
+            if now > 0 { assert fd_send(core.show(), .Graphics, fd_order(core.show(), .Row { row })?) is .None }
+            for step in 0..6u64 {
+                now += 100
+                feed_turn_at(mut desk, launch, now)
+                assert tick_feeds(mut core, now) == 0 && mount_feed_pictures(mut live) == 0
+                if step > 2 { let _ = feed_picture_once(launch) }
+            }
+            for _ in 0..3u64 {
+                now += 100
+                feed_turn_at(mut desk, launch, now)
+                assert tick_feeds(mut core, now) == 0 && mount_feed_pictures(mut live) == 0
+            }
+            assert core.show().titles[0].runtime.value(freemix.titles.FieldId.new(1)) == .Some(.Text(name.clone()))
+            assert pic_drawn(mut live, core.show())?.0 == red
+            let uri = pic_field(core, 2)
+            assert uri.starts_with(FEED_PICTURE_URI) && !uri.contains("example") && !uri.contains("bo.png")
+        }
+        // The private address was refused before any connection.
+        assert http.ClientStubCtrl.requests().len() == 1
+    }
+}
+
+test "data live: a preview shows a row beside the title as it is, and leaves the title alone" {
+    let launch = feed_launch("live")?
+    launch.run = 996
+    provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } {
+        let desk = FeedDesk {}
+        let show = feed_show(4, 9)
+        fd_open(mut desk, launch, show)
+        let ask = freemix.protocol.FeedDeskAsk.Preview { mapping: "lower", row: .Some(1) }
+        let .Some(first) = fd_ask(show, fd_caller(.Graphics), ask) else { return assert false }
+        assert first.reply is .Preview { preview } && !preview.ready
+        feed_turn_at(mut desk, launch, 100)
+        let .Some(second) = fd_ask(show, fd_caller(.Graphics), ask) else { return assert false }
+        second.validate()?
+        let .Preview { preview } = second.reply else { return assert false }
+        assert preview.ready && preview.writes && preview.row == .Some(1) && preview.rows == 3 && preview.fields.len() == 2
+        assert preview.fields[0].name == "Name" && preview.fields[0].value == .Some("Bo") && preview.fields[0].shown == .Some("")
+        assert preview.fields[1].name == "Score" && preview.fields[1].status == "mapped" && preview.fields[1].shown == .Some("0")
+        // The mapping is still on its own row.
+        assert fd_row(show)?.1.row == .Some(0)
+        assert DataFeeds.ready() is .Some(batch) && fd_name(batch) == "Ana"
+        // Only a native project editor sees values.
+        for role in [freemix.protocol.Role.Viewer, .Operator, .Audio, .Replay] {
+            assert !(fd_ask(show, fd_caller(role), ask) is .Some(got) && got.reply is .Preview { .. })
+        }
+        let gone = freemix.protocol.FeedDeskAsk.Preview { mapping: "lower", row: .Some(99) }
+        let _ = fd_ask(show, fd_caller(.Graphics), gone)
+        feed_turn_at(mut desk, launch, 200)
+        assert fd_ask(show, fd_caller(.Graphics), gone) is .Some(got) && got.reply is .Preview { preview: none } && none.ready && none.row is .None
+        assert fd_ask(show, fd_caller(.Graphics), .Preview { mapping: "other", row: .None }) is .Some(no) && no.reply is .Refused { .. }
+    }
+}
+
+test "data live: chat rows from a stream reach the title, newest first, and a lost connection is told" {
+    let .Ok(launch) = dlt_plan("\"stream\":{\"kind\":\"lines\",\"host\":\"chat.example.net\",\"port\":7000,\"keep\":3},\"interval_ms\":1000",
+        "[{\"field\":1,\"column\":\"text\",\"kind\":\"text\"}]") else { return assert false }
+    let streams = launch.grants.streams()
+    assert streams.len() == 1 && streams[0].source == "s"
+    provide { DataFeeds.Live(launch), std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        let desk = FeedDesk {}
+        let core = fd_core(feed_show(4, 9))
+        bind_feed_titles(core)
+        feed_turn_at(mut desk, launch, 0)
+        let lines = freemix.data.StreamRows.new(3)
+        for (at, text) in [(100u64, "hello"), (300, "second"), (500, "third")] {
+            DataFeeds.tick(at)
+            let .Some(work) = DataFeeds.next() else { return assert false }
+            lines.add_line(text, at)
+            feed_turn(mut desk, launch, move work, [("s", .Rows(lines.table()))])
+            assert tick_feeds(mut core, at + 60) == 0
+            assert core.show().titles[0].runtime.value(freemix.titles.FieldId.new(1)) == .Some(.Text(text.clone()))
+            feed_turn_at(mut desk, launch, at + 120)
+        }
+    }
+}

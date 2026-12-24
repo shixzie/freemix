@@ -185,7 +185,7 @@ test "virtual device: the launch grant names each camera once and repeats no val
 }
 
 test "virtual device: no grant starts nothing, and only a trusted file is accepted" {
-    provide { std.sys.MemFs, VdPipes, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, VdPipes, std.sys.Clock.Test } {
         let p = vd_project()?
         let none = prepare_virtual(VirtualLaunch {}, p)?
         vd_pumps(mut none, 0, 5)

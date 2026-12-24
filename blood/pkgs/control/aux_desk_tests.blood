@@ -49,8 +49,8 @@ test "aux desk: every answer carries all seven buses and nothing of their device
 test "aux desk: names, faders and mutes survive a save, and the rest of the bus is kept" {
     let template = freemix.model.Project.new(freemix.types.ProjectId { value: 9 }, "Aux")?
     template.aux_buses.buses[1].device = .Some("stage-monitor")
-    template.aux_buses.buses[1].dsp.eq.enabled = true
     let (show, _) = ak_show()
+    show.bus_dsp[2].eq.enabled = true
     let project = std.json.decode<freemix.model.Project>(std.json.encode(project_from_show(template, show)))?
     assert freemix.model.validate_project(project).errors.is_empty()
     let saved = project.aux_buses.buses[1]

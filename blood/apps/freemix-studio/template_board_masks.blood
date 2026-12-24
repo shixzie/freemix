@@ -1,0 +1,209 @@
+namespace freemix_studio_main
+
+// The Mask tab of the Templates page. An element has up to four masks, and all
+// of them must let a pixel through. A group has one. Where a mask stands is
+// counted from the corner of its element, or on the canvas for a group.
+
+/// What a new outline of its own begins as: a diamond.
+priv const TPL_MASK_PATH: str = "M50 0L100 50L50 100L0 50Z"
+
+/// Whether a setting belongs to a mask.
+priv fn tpl_masking(slot: TplSlot) -> bool {
+    slot is .MaskPart | .MaskForm | .MaskX | .MaskY | .MaskWidth | .MaskHeight | .MaskRadius | .MaskPath | .MaskSpace | .MaskRule | .MaskFrom |
+        .MaskInvert | .MaskFeather | .MaskFixed
+}
+
+priv fn tpl_masks(record: TplRecord) -> Vec<freemix.protocol.WireDesignMask> {
+    match record {
+        .Element(e) => e.masks.clone(),
+        .Group(g) => if g.group.mask is .Some(mask) { [mask.clone()] } else { [] },
+        _ => [],
+    }
+}
+
+priv fn tpl_with_masks(record: TplRecord, masks: Vec<freemix.protocol.WireDesignMask>) -> TplRecord {
+    match record {
+        .Element(e) => {
+            let out = e.clone()
+            out.masks = masks.clone()
+            .Element(move out)
+        }
+        .Group(g) => {
+            let out = g.clone()
+            out.group.mask = masks.get_cloned(0)
+            .Group(move out)
+        }
+        _ => record.clone(),
+    }
+}
+
+// The mask that the settings show; a group's only one is always the first.
+priv fn tpl_mask_at(s: TplState) -> u64 { if s.key is .Group { .. } { 0 } else { s.mask } }
+
+priv fn tpl_mask_slots(record: TplRecord, at: u64) -> Vec<TplSlot> {
+    let single = record is .Group(_)
+    let out: Vec<TplSlot> = if single { [.MaskForm] } else { [.MaskPart, .MaskForm] }
+    let .Some(mask) = tpl_masks(record).get_cloned(at) else { return out }
+    let own: Vec<TplSlot> = match mask.source {
+        .Rectangle { .. } => [.MaskX, .MaskY, .MaskWidth, .MaskHeight, .MaskRadius],
+        .Ellipse { .. } => [.MaskX, .MaskY, .MaskWidth, .MaskHeight],
+        .Path { .. } => [.MaskX, .MaskY, .MaskWidth, .MaskHeight, .MaskPath, .MaskSpace, .MaskRule],
+        .Element { .. } => [.MaskFrom],
+    }
+    for slot in own { out.push(slot) }
+    out.push(.MaskInvert)
+    out.push(.MaskFeather)
+    // Another element moves by itself, and a group's mask never moves along.
+    if !single && !(mask.source is .Element { .. }) { out.push(.MaskFixed) }
+    out
+}
+
+/// Left, top, width and height of a mask's shape.
+priv fn tpl_mask_box(source: freemix.protocol.WireDesignMaskSource) -> Option<(i32, i32, u32, u32)> {
+    match source {
+        .Rectangle { x, y, width, height, .. } | .Ellipse { x, y, width, height } | .Path { x, y, width, height, .. } => .Some((x, y, width, height)),
+        .Element { .. } => .None,
+    }
+}
+
+priv fn tpl_mask_text(s: TplState, record: TplRecord, slot: TplSlot) -> str {
+    let masks = tpl_masks(record)
+    let at = tpl_mask_at(s)
+    if slot == .MaskPart { return if at < masks.len() { "${at + 1} · ${masks.len()}" } else { "New mask / Máscara nueva" } }
+    let .Some(mask) = masks.get_cloned(at) else { return if slot == .MaskForm { "None / Ninguna" } else { "" } }
+    let box = tpl_mask_box(mask.source) ?? (0, 0, 0, 0)
+    match slot {
+        .MaskForm => match mask.source { .Rectangle { .. } => "Rectangle / Rectángulo", .Ellipse { .. } => "Ellipse / Elipse", .Path { .. } => "Outline / Trazado", .Element { .. } => "Element / Elemento" },
+        .MaskX => "${box.0}", .MaskY => "${box.1}", .MaskWidth => "${box.2}", .MaskHeight => "${box.3}",
+        .MaskRadius => if mask.source is .Rectangle { radius, .. } { "${radius}" } else { "" },
+        .MaskPath => if mask.source is .Path { d, .. } { d.clone() } else { "" },
+        .MaskSpace => if mask.source is .Path { path_width, path_height, .. } { "${path_width}x${path_height}" } else { "" },
+        .MaskRule => if mask.source is .Path { even_odd: true, .. } { "Holes / Huecos" } else { "Filled / Rellenos" },
+        .MaskFrom => if mask.source is .Element { id } { if s.desk is .Some(d) && tpl_element(d.sheet, id) is .Some(e) { e.name.clone() } else { "${id}" } } else { "" },
+        .MaskInvert => if mask.invert { "Outside / Lo de fuera" } else { "Inside / Lo de dentro" },
+        .MaskFeather => "${mask.feather}",
+        .MaskFixed => if mask.fixed { "Stays / Queda fija" } else { "Moves along / Va con él" },
+        _ => "",
+    }
+}
+
+/// The record with a typed value in mask `at`, or `None` if that is none.
+priv fn tpl_typed_mask(record: TplRecord, slot: TplSlot, text: str, at: u64) -> Option<TplRecord> {
+    let masks = tpl_masks(record)
+    let .Some(old) = masks.get_cloned(at) else { return .None }
+    let next = old.clone()
+    if slot == .MaskFeather { next.feather = tpl_whole(text, 0, 256)?.to_u32() } else { next.source = tpl_typed_source(old.source, slot, text)? }
+    masks[at] = next
+    .Some(tpl_with_masks(record, masks))
+}
+
+priv fn tpl_typed_source(source: freemix.protocol.WireDesignMaskSource, slot: TplSlot, text: str) -> Option<freemix.protocol.WireDesignMaskSource> {
+    let box = tpl_mask_box(source)?
+    match slot {
+        .MaskX => { box.0 = tpl_whole(text, -65_536, 65_536)?.to_i32() }
+        .MaskY => { box.1 = tpl_whole(text, -65_536, 65_536)?.to_i32() }
+        .MaskWidth => { box.2 = tpl_whole(text, 1, 32_768)?.to_u32() }
+        .MaskHeight => { box.3 = tpl_whole(text, 1, 32_768)?.to_u32() }
+        _ => {}
+    }
+    match source {
+        .Rectangle { radius, .. } => .Some(.Rectangle { x: box.0, y: box.1, width: box.2, height: box.3,
+            radius: if slot == .MaskRadius { tpl_whole(text, 0, 16_384)?.to_u32() } else { radius } }),
+        .Ellipse { .. } => .Some(.Ellipse { x: box.0, y: box.1, width: box.2, height: box.3 }),
+        .Path { d, path_width, path_height, even_odd, .. } => {
+            let line = d.clone()
+            let space = (path_width, path_height)
+            if slot == .MaskPath {
+                line = text.trim().clone()
+                if !freemix.titles.mask_path_draws(line) { return .None }
+            }
+            if slot == .MaskSpace {
+                let sides = text.split("x")
+                if sides.len() != 2 { return .None }
+                space = (tpl_whole(sides[0].trim(), 1, 32_768)?.to_u32(), tpl_whole(sides[1].trim(), 1, 32_768)?.to_u32())
+            }
+            .Some(.Path { x: box.0, y: box.1, width: box.2, height: box.3, d: line, path_width: space.0, path_height: space.1, even_odd })
+        }
+        .Element { .. } => .None,
+    }
+}
+
+/// The elements whose opacity this record's masks may use. One that is itself
+/// masked by an element may not be used, so that masks never form a circle.
+priv fn tpl_mask_sources(s: TplState, record: TplRecord) -> Vec<u64> {
+    let .Some(d) = s.desk else { return [] }
+    let own: u64 = if record is .Element(e) { e.id } else { 0 }
+    let out: Vec<u64> = []
+    for e in d.sheet.elements {
+        let uses = e.masks.any { m => m.source is .Element { .. } }
+        if own != 0 && (e.masks.any { m => m.source == (.Element { id: own }) }) { return [] }
+        if e.id != own && !uses { out.push(e.id) }
+    }
+    out
+}
+
+/// The record after a press on a turning setting of its mask.
+priv fn tpl_turned_mask(s: TplState, record: TplRecord, slot: TplSlot) -> Option<TplRecord> {
+    let masks = tpl_masks(record)
+    let at = tpl_mask_at(s)
+    let ids = tpl_mask_sources(s, record)
+    let .Some(old) = masks.get_cloned(at) else {
+        if slot != .MaskForm || masks.len() >= freemix.protocol.MAX_DESIGN_MASKS { return .None }
+        // A new one covers all there is, so that nothing vanishes yet.
+        let box: (i32, i32, u32, u32) = match record {
+            .Element(e) => (0, 0, e.width, e.height),
+            .Group(g) => {
+                let place = g.place?
+                (tpl_reach(place.x, 65_536).to_i32(), tpl_reach(place.y, 65_536).to_i32(), std.num.max(tpl_reach(place.width, 32_768), 1).to_u32(), std.num.max(tpl_reach(place.height, 32_768), 1).to_u32())
+            }
+            _ => return .None,
+        }
+        masks.push(freemix.protocol.WireDesignMask { source: .Rectangle { x: box.0, y: box.1, width: box.2, height: box.3, radius: 0 } })
+        return .Some(tpl_with_masks(record, masks))
+    }
+    let next = old.clone()
+    match slot {
+        .MaskInvert => { next.invert = !old.invert }
+        .MaskFixed => { next.fixed = !old.fixed }
+        .MaskRule => {
+            let .Path { x, y, width, height, d, path_width, path_height, even_odd } = old.source else { return .None }
+            next.source = .Path { x, y, width, height, d: d.clone(), path_width, path_height, even_odd: !even_odd }
+        }
+        .MaskFrom => {
+            let .Element { id } = old.source else { return .None }
+            let to = tpl_next_id(ids, id, false)
+            if to == 0 { return .None }
+            next.source = .Element { id: to }
+        }
+        .MaskForm => {
+            let gone = false
+            match old.source {
+                .Rectangle { x, y, width, height, .. } => { next.source = .Ellipse { x, y, width, height } }
+                .Ellipse { x, y, width, height } => { next.source = .Path { x, y, width, height, d: TPL_MASK_PATH.clone(), path_width: 100, path_height: 100, even_odd: false } }
+                .Path { .. } => if ids.is_empty() { gone = true } else {
+                    next.source = .Element { id: ids[0] }
+                    next.fixed = false
+                }
+                .Element { .. } => { gone = true }
+            }
+            if gone {
+                let kept: Vec<freemix.protocol.WireDesignMask> = []
+                for i in 0..masks.len() { if i != at { kept.push(masks[i].clone()) } }
+                return .Some(tpl_with_masks(record, kept))
+            }
+        }
+        _ => return .None,
+    }
+    masks[at] = next
+    .Some(tpl_with_masks(record, masks))
+}
+
+/// What keeps masks that are right by themselves from being sent, or "".
+priv fn tpl_mask_problem(record: TplRecord) -> str {
+    for mask in tpl_masks(record) {
+        if mask.source is .Rectangle { width, height, radius, .. } && radius > std.num.min(width, height) / 2 {
+            return "The corners of the mask are rounder than it allows. / Las esquinas de la máscara son más redondas de lo que admite."
+        }
+    }
+    ""
+}

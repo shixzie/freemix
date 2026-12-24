@@ -1,0 +1,152 @@
+namespace freemix.model
+
+// Playlist starts at a wall time (OR-015). A row names its zone; the rules
+// that zone had when it was saved are kept beside the rows, so every copy of
+// the show starts at the same moment, whatever zone its machine is in. A time
+// that daylight saving skips moves later by the gap, and one that comes twice
+// means the first, as for production clocks.
+
+pub const MAX_TIMED_STARTS: u64 = 32
+/// Longest that a start may be late and still happen.
+pub const MAX_TIMED_GRACE_SECONDS: u32 = 43_200
+/// Bit 0 is Monday.
+pub const EVERY_DAY: u8 = 127
+
+/// What becomes of a start whose time passed while the show was not running.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TimedLate {
+    /// Within the grace it joins the item that would be on air, at its place.
+    Join
+    Skip
+}
+
+/// What becomes of the item that is on air at the time.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TimedBusy {
+    /// It ends at once and the start takes over with a cut.
+    Cut
+    /// It plays to its end first.
+    Wait
+    /// The start comes in on time with its entry's own transition.
+    Overlap
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TimedStart {
+    pub id: u64
+    /// `None` starts the whole playlist, from its first enabled entry.
+    @std.Json(omit_empty: true) pub entry: Option<u64> = .None
+    pub zone: str
+    pub at: freemix.clock.WallTarget
+    /// Without a date: the weekdays it comes round on.
+    pub days: u8 = 127
+    pub late: TimedLate = TimedLate.Join
+    pub grace_seconds: u32 = 300
+    pub busy: TimedBusy = TimedBusy.Cut
+    pub enabled: bool = true
+    /// Only a later occurrence can start, in Unix milliseconds. Saved with
+    /// the take it started, so no occurrence can start twice.
+    pub after_ms: i64 = 0
+    /// The occurrence that waits for the item on air to end.
+    @std.Json(omit_empty: true) pub waiting_ms: Option<i64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlaylistTimes {
+    pub starts: Vec<TimedStart> = []
+    /// One for every zone that a row names.
+    pub zones: Vec<freemix.clock.ZoneRules> = []
+}
+
+/// The airing that began in the middle: this much of its entry was over
+/// before its first frame here.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PlaylistJoin { pub take: u64, pub frames: u64 }
+
+pub fn PlaylistTimes.index_of(t: PlaylistTimes, id: u64) -> Option<u64> {
+    for i in 0..t.starts.len() { if t.starts[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn PlaylistTimes.rules(t: PlaylistTimes, zone: str) -> Option<freemix.clock.ZoneRules> {
+    for row in t.zones { if row.name == zone { return .Some(row.clone()) } }
+    .None
+}
+
+/// The same start, whatever it has done so far.
+pub fn TimedStart.same_plan(a: TimedStart, b: TimedStart) -> bool {
+    TimedStart { after_ms: 0, waiting_ms: .None, ..a.clone() } == TimedStart { after_ms: 0, waiting_ms: .None, ..b.clone() }
+}
+
+priv const DAY_SECONDS: i64 = 86_400
+
+priv fn TimedStart.on_day(row: TimedStart, rules: freemix.clock.ZoneRules, day: i64) -> Option<i64> {
+    // 1 January 1970, day zero, was a Thursday.
+    let weekday = std.i64.rem_floor(day + 3, 7).to_u64()
+    if row.at.date is .None && (row.days.to_u64() / [1u64, 2, 4, 8, 16, 32, 64][weekday]) % 2 == 0 { return .None }
+    let clock = row.at.hour.to_i64() * 3_600 + row.at.minute.to_i64() * 60 + row.at.second.to_i64()
+    .Some(rules.instant_of(day * DAY_SECONDS + clock).unix_seconds * 1000)
+}
+
+priv fn local_day(rules: freemix.clock.ZoneRules, unix_ms: i64) -> i64 {
+    let now = std.i64.div_floor(unix_ms, 1000)
+    std.i64.div_floor(now + rules.at(now).utc_offset_seconds.to_i64(), DAY_SECONDS)
+}
+
+/// The last occurrence at or before `unix_ms`, in Unix milliseconds.
+pub fn TimedStart.last(row: TimedStart, rules: freemix.clock.ZoneRules, unix_ms: i64) -> Option<i64> {
+    if row.at.date is .Some(d) {
+        let at = row.on_day(rules, freemix.clock.days_from_civil(d.year, d.month, d.day))?
+        return if at <= unix_ms { .Some(at) } else { .None }
+    }
+    let today = local_day(rules, unix_ms)
+    // A skipped time can land on the next day.
+    for back in -1i64..9 {
+        if row.on_day(rules, today - back) is .Some(at) && at <= unix_ms { return .Some(at) }
+    }
+    .None
+}
+
+/// The first occurrence after `unix_ms`.
+pub fn TimedStart.next(row: TimedStart, rules: freemix.clock.ZoneRules, unix_ms: i64) -> Option<i64> {
+    if row.at.date is .Some(d) {
+        let at = row.on_day(rules, freemix.clock.days_from_civil(d.year, d.month, d.day))?
+        return if at > unix_ms { .Some(at) } else { .None }
+    }
+    let today = local_day(rules, unix_ms)
+    for ahead in -1i64..9 {
+        if row.on_day(rules, today + ahead) is .Some(at) && at > unix_ms { return .Some(at) }
+    }
+    .None
+}
+
+pub fn PlaylistTimes.validate(t: PlaylistTimes, entries: [PlaylistEntry]) fails { ModelError } {
+    if t.starts.is_empty() || t.starts.len() > MAX_TIMED_STARTS {
+        fail ModelError.TooMany { what: "playlist.times", count: t.starts.len(), maximum: MAX_TIMED_STARTS }
+    }
+    for i in 0..t.starts.len() {
+        let row = t.starts[i].clone()
+        for j in 0..i { if t.starts[j].id == row.id { fail ModelError.DuplicateId { what: "playlist.times", id: row.id } } }
+        if row.id == 0 || !row.at.fits() || row.days == 0 || row.days > EVERY_DAY ||
+            (row.at.date.is_some() && row.days != EVERY_DAY) || row.grace_seconds > MAX_TIMED_GRACE_SECONDS {
+            fail ModelError.OutOfRange { field: "playlist.times" }
+        }
+        if row.waiting_ms is .Some(at) && at > row.after_ms { fail ModelError.OutOfRange { field: "playlist.times.waiting_ms" } }
+        if row.entry is .Some(id) && !(entries.any { e => e.id == id }) {
+            fail ModelError.Invalid { field: "playlist.times.entry", detail: "no such playlist entry" }
+        }
+        if t.rules(row.zone).is_none() { fail ModelError.Invalid { field: "playlist.times.zone", detail: "a start lacks its time zone" } }
+    }
+    for i in 0..t.zones.len() {
+        let name = t.zones[i].name.clone()
+        for j in 0..i { if t.zones[j].name == name { fail ModelError.Invalid { field: "playlist.times.zones", detail: "a zone is there twice" } } }
+        if (try t.zones[i].validate()).is_err() || !(t.starts.any { row => row.zone == name }) {
+            fail ModelError.Invalid { field: "playlist.times.zones", detail: "time zone rules" }
+        }
+    }
+}
+
+/// Frames of the present airing's entry that were over before `started_frame`.
+pub fn Playlist.joined_frames(p: Playlist, take: u64) -> u64 {
+    if p.joined is .Some(j) && j.take == take { j.frames } else { 0 }
+}

@@ -38,12 +38,19 @@ pub struct Cache {
     /// Set once for the show. Rasters may be exchanged between consumers,
     /// but this choice and these counters stay with the live compositor.
     pub linear: LinearVideoStatus = LinearVideoStatus {}
+    /// In a linear show, keep holds, bus feeds and mixes in the light of
+    /// their HDR sources instead of mapping it to SDR first. Set it when the
+    /// outputs are written in PQ or HLG; SDR pictures of the same show then
+    /// clip the highlights of what was kept.
+    pub hdr_captures: bool = false
     priv titles: freemix.render.TitleRenderCache
     priv assets: freemix.titles.TitleAssets
     priv asset_revision: u64
     priv diagnostics: Vec<freemix.titles.TitleDiagnostic>
     priv shape_warnings: Vec<freemix.titles.TitleShapeWarning> = []
     priv grades: freemix.render.CompiledGradeCache
+    /// Tables of LUTs, and of grades with wheels, curves or a LUT.
+    pub luts: GradeLuts = GradeLuts {}
     priv bars: Option<freemix.types.RawVideo>
     priv remaining: u64
     // Shared across consumers, even when their resolution-specific rasters
@@ -235,7 +242,7 @@ priv fn program_graded(
     mut cache: Cache, show: freemix.engine.ShowState, move out: freemix.types.RawVideo,
 ) -> freemix.types.RawVideo fails { VideoError } {
     let .Some(g) = show.grading.program else { return move out }
-    graded(mut cache, GRADE_PROGRAM, 0, resolve_grade(show.grading, g)?, move out)?
+    graded(mut cache, show.grading, GRADE_PROGRAM, 0, resolve_grade(show.grading, g)?, move out)?
 }
 
 // The scopes and owners of `freemix.render.grade_*_frame`, so both share the
@@ -247,10 +254,14 @@ priv const GRADE_LAYER: u8 = 2
 /// Grade straight RGBA in the buffer it arrived in. An identity grade returns
 /// the frame untouched and compiles nothing.
 priv fn graded(
-    mut cache: Cache, scope: u8, owner: u64, grade: freemix.color.Grade, move f: freemix.types.RawVideo,
+    mut cache: Cache, grading: freemix.model.ProjectGrading, scope: u8, owner: u64, grade: freemix.color.Grade, move f: freemix.types.RawVideo,
 ) -> freemix.types.RawVideo fails { VideoError } {
     let spec = freemix.render.GradeSpec.new(grade, 0)
     if spec.is_identity() { return move f }
+    if spec.grade.depth.is_some() {
+        cache.luts.grade_rgba8(grading, spec.grade, mut f.data)?
+        return move f
+    }
     let key = freemix.render.grade_cache_key(scope, owner, spec)
     let compiled = cache.grades.get_or_compile(key, spec) catch { e => fail VideoError.Render(freemix.render.RenderError.Grade(e)) }
     compiled.apply_rgba8_in_place(mut f.data)
@@ -391,7 +402,7 @@ priv fn source_frame(
         if c.clip_local { local.frame = c.tick }
         bus_picture(cache.mixes.buses, local, feed)?
     } else if provided_index(sources, id)? is .Some(i) {
-        scaled(c, sources[i].frame)?
+        provided_codes(c, sources[i].frame)?
     } else if cache.providers.contains(id) && !(row.source is .Title && show.title_index(id).is_some()) {
         return solid(c, 0, 0, 0, 0)
     } else {
@@ -444,7 +455,7 @@ priv fn grade_source(mut cache: Cache, show: freemix.engine.ShowState, id: freem
     move raw: freemix.types.RawVideo) -> freemix.types.RawVideo fails { VideoError } {
     for item in show.grading.inputs {
         if item.input == id {
-            return graded(mut cache, GRADE_INPUT, id.value, resolve_grade(show.grading, item.source)?, move raw)?
+            return graded(mut cache, show.grading, GRADE_INPUT, id.value, resolve_grade(show.grading, item.source)?, move raw)?
         }
     }
     move raw

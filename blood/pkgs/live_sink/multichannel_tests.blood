@@ -1,0 +1,35 @@
+namespace freemix.live_sink
+
+priv fn mc_srt() -> SinkTarget {
+    .Srt { host: "127.0.0.1", port: 9000, mode: .Caller, latency_ms: 120, stream_id: .None, passphrase: .None }
+}
+
+test "multichannel: SRT carries surround and discrete tracks, and only widths with a layout" {
+    for widths in [[1u64, 2, 3, 4].to_vec(), [5u64, 6, 8].to_vec(), [2u64, 2, 2, 2].to_vec()] {
+        assert rt_ok(rt_tracks(.Aac, widths), mc_srt(), false)
+    }
+    assert rt_ok(rt_tracks(.Ac3, [6, 2]), mc_srt(), false) && !rt_ok(rt_tracks(.Ac3, [8]), mc_srt(), false)
+    assert !rt_ok(rt_tracks(.Aac, [7]), mc_srt(), false) && !rt_ok(rt_tracks(.Aac, [9]), mc_srt(), false)
+    assert !rt_ok(rt_tracks(.Pcm24, [2]), mc_srt(), false) && !rt_ok(rt_tracks(.Ac3, [2]), rt_file(.Mkv), false)
+    assert !rt_ok(rt_tracks(.Aac, [2]), rtmp_to("rtmp://h/app", "k"), false)
+}
+
+test "multichannel: each track names its layout and takes its own channels" {
+    let args: Vec<str> = []
+    add_track_codecs(mut args, rt_tracks(.Aac, [6, 8]), 160)
+    assert has_pair(args, "-filter:a:1", "pan=5.1|c0=c2|c1=c3|c2=c4|c3=c5|c4=c6|c5=c7")
+    assert has_pair(args, "-filter:a:2", "pan=7.1|c0=c8|c1=c9|c2=c10|c3=c11|c4=c12|c5=c13|c6=c14|c7=c15")
+    assert has_pair(args, "-b:a:1", "480k") && has_pair(args, "-b:a:2", "640k")
+    args.clear()
+    add_track_codecs(mut args, rt_tracks(.Ac3, [6]), 160)
+    assert has_pair(args, "-c:a:0", "aac") && has_pair(args, "-c:a:1", "ac3") && has_pair(args, "-b:a:1", "448k")
+    let caps = SinkCaps {
+        version: "", x264: true, videotoolbox: false, aac: true, files: true, segments: true, hls: true
+        rtmp: true, rtmps: true, srt: true, private_options: true, audio_tracks: true
+    }
+    let spec = spec_for(mc_srt())
+    spec.tracks = .Some(rt_tracks(.Ac3, [6]))
+    assert (try caps.require_spec(spec)) is .Err(.Missing { .. })
+    caps.ac3 = true
+    caps.require_spec(spec)?
+}

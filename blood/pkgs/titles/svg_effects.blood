@@ -1,0 +1,706 @@
+namespace freemix.titles
+
+// Clip paths, masks and filters. Each is put around the steps that draw an
+// element, so they nest without the painter knowing where they came from.
+//
+// Filters are the primitives that make shadows, glows and soft edges. A filter
+// with any other primitive is left out as a whole, and listed.
+
+/// Steps in one filter.
+const MAX_EFFECT_STEPS: u64 = 16
+/// The widest blur, in pixels of the drawing as shown.
+const MAX_EFFECT_BLUR: f64 = 256.0
+
+/// Where a step takes its picture from.
+@derive(Copy, Eq)
+enum EffectInput {
+    Source
+    SourceAlpha
+    Step { index: u64 }
+}
+
+@derive(Copy, Eq)
+enum EffectMix { Over, In, Out, Atop, Xor }
+
+enum EffectKind {
+    Blur { x: f64, y: f64 }
+    Offset { x: f64, y: f64 }
+    Flood { color: Color }
+    Merge { inputs: Vec<EffectInput> }
+    Mix { back: EffectInput, mix: EffectMix }
+    Matrix { values: Vec<f64> }
+    /// Its input over a soft, colored copy of its opacity.
+    Shadow { x: f64, y: f64, dx: f64, dy: f64, color: Color }
+}
+
+struct EffectStep {
+    input: EffectInput
+    kind: EffectKind
+    /// Works on light rather than on sRGB numbers, as SVG does by default.
+    linear: bool
+}
+
+struct VectorEffect {
+    steps: Vec<EffectStep>
+    /// Lengths and the region are in these units.
+    t: Affine
+    area: SvgBox
+}
+
+// ------------------------------- reading -------------------------------
+
+/// The box around everything drawn since `start`, in the units of `t`.
+fn SvgBuild.drawn_box(b: SvgBuild, start: u64, t: Affine) -> Option<SvgBox> {
+    let back = t.inverse() ?? Affine.identity()
+    let hidden: u64 = 0
+    let all: Vec<PathSeg> = []
+    for i in start..b.art.ops.len() {
+        match b.art.ops[i] {
+            .Mask => hidden += 1
+            .Masked { .. } => hidden -= 1
+            .Part { part } => {
+                if hidden > 0 { continue }
+                let m = back.after(part.t)
+                if path_box(part.segs.map { s => s.moved(m) }) is .Some(box) {
+                    all.push(.Move { x: box.x, y: box.y })
+                    all.push(.Line { x: box.x + box.width, y: box.y + box.height })
+                }
+            }
+            _ => {}
+        }
+    }
+    path_box(all)
+}
+
+fn PathSeg.moved(s: PathSeg, t: Affine) -> PathSeg {
+    match s {
+        .Move { x, y } => {
+            let p = t.at(VectorPoint { x, y })
+            .Move { x: p.x, y: p.y }
+        }
+        .Line { x, y } => {
+            let p = t.at(VectorPoint { x, y })
+            .Line { x: p.x, y: p.y }
+        }
+        .Cubic { x1, y1, x2, y2, x, y } => {
+            let a = t.at(VectorPoint { x: x1, y: y1 })
+            let c = t.at(VectorPoint { x: x2, y: y2 })
+            let p = t.at(VectorPoint { x, y })
+            .Cubic { x1: a.x, y1: a.y, x2: c.x, y2: c.y, x: p.x, y: p.y }
+        }
+        .Close => .Close
+    }
+}
+
+/// Puts an element's effect, clip path, mask and opacity around what it drew.
+fn SvgBuild.wrap(mut b: SvgBuild, fonts: TitleAssets, start: u64, look: SvgLook, opacity: f64, t: Affine, view: VectorView) fails { SvgError } {
+    if b.art.ops.len() == start { return }
+    if opacity >= 1.0 && look.clip.is_none() && look.mask.is_none() && look.filter.is_empty() { return }
+    let box = b.drawn_box(start, t)
+    let body: Vec<VectorOp> = []
+    while b.art.ops.len() > start { body.push(b.art.ops.pop() catch { _ => return }) }
+    body.reverse()
+    let effect = if look.filter.is_empty() { Option<u64>.None } else { b.filter(look, box, t, view)? }
+    // Clips from outside must not cut what a blur still needs.
+    if effect.is_some() {
+        let around: Vec<VectorOp> = [.Open]
+        for op in move body { around.push(move op) }
+        around.push(.Close { opacity: 1.0, masks: 0, effect })
+        body = move around
+    }
+    let simple: Option<VectorOp> = .None
+    let masks: Vec<VectorOp> = []
+    let count: u64 = 0
+    if look.clip is .Some(id) && b.resource(id, "clipPath") is .Some(at) {
+        let inside = b.clip_steps(fonts, at, box, t, view)?
+        let plain = inside.len() == 1
+        if plain && inside[0] is .Part { part } { simple = .Some(.Clip { segs: part.segs.clone(), t: part.t, even_odd: part.even_odd }) } else {
+            masks.push(.Mask)
+            for op in move inside { masks.push(move op) }
+            masks.push(.Masked { bright: false })
+            count += 1
+        }
+    }
+    if look.mask is .Some(id) && b.resource(id, "mask") is .Some(at) {
+        masks.push(.Mask)
+        for op in move b.mask_steps(fonts, at, box, t, view)? { masks.push(move op) }
+        let kind = svg_declared(b.nodes[at], "mask-type") ?? "luminance"
+        masks.push(.Masked { bright: kind != "alpha" })
+        count += 1
+    }
+    for op in move masks { b.art.ops.push(move op) }
+    let clipped = simple.is_some()
+    if simple is .Some(op) { b.art.ops.push(op.clone()) }
+    let grouped = opacity < 1.0 || count > 0
+    if grouped { b.art.ops.push(.Open) }
+    for op in move body { b.art.ops.push(move op) }
+    if grouped { b.art.ops.push(.Close { opacity, masks: count, effect: .None }) }
+    if clipped { b.art.ops.push(.Unclip) }
+}
+
+/// The element of this kind with this id, or a warning.
+fn SvgBuild.resource(mut b: SvgBuild, id: str, kind: str) -> Option<u64> {
+    let .Some(at) = b.ids.lookup(id) else {
+        b.warn(.MissingReference { id: psd_clean_name(id) })
+        return .None
+    }
+    if b.nodes[at].name == kind { return .Some(at) }
+    b.warn(.Element { name: psd_clean_name(b.nodes[at].name) })
+    .None
+}
+
+/// A property from the attribute or, first, from `style`.
+fn svg_declared(node: XamlNode, name: str) -> Option<str> {
+    let out = svg_attr(node, name)
+    for rule in (svg_attr(node, "style") ?? "").split(";") {
+        let colon = std.text.find(rule, ":") catch { _ => continue }
+        if rule[0..colon].trim() == name { out = .Some(rule[colon + 1..rule.len()].trim().clone()) }
+    }
+    out
+}
+
+/// What `draw` adds to the drawing, taken out of it again.
+fn SvgBuild.enter(mut b: SvgBuild, at: u64) -> Vec<VectorOp> fails { SvgError } {
+    if b.using.contains(at) { fail svg_bad("a clip path, mask or pattern shows itself") }
+    if b.using.len() >= MAX_SVG_USE_DEPTH { fail svg_big("clip paths, masks and patterns are nested too deeply") }
+    b.using.push(at)
+    std.mem.replace(mut b.art.ops, [])
+}
+
+/// What a clip path lets through, as filled outlines.
+fn SvgBuild.clip_steps(mut b: SvgBuild, fonts: TitleAssets, at: u64, box: Option<SvgBox>, t: Affine, view: VectorView) -> Vec<VectorOp> fails { SvgError } {
+    let node = b.nodes[at].clone()
+    let place = t
+    if svg_attr(node, "clipPathUnits") == .Some("objectBoundingBox") {
+        let .Some(unit) = svg_unit_box(box) else { return [] }
+        place = place.after(unit)
+    }
+    if svg_attr(node, "transform") is .Some(text) { place = place.after(svg_transform(text)?) }
+    if !place.sane() { fail svg_big("a transform is too large") }
+    let saved = b.enter(at)?
+    let outside = b.clipping
+    b.clipping = true
+    let look = b.look(node, SvgLook.start(), 0.0)?
+    b.children(fonts, at, look, place, view)?
+    // A clip path can be clipped itself.
+    if look.clip.is_some() { b.wrap(fonts, 0, look, 1.0, t, view)? }
+    b.clipping = outside
+    b.using.truncate(b.using.len() - 1)
+    std.mem.replace(mut b.art.ops, move saved)
+}
+
+/// A box given by `x`, `y`, `width` and `height`, in fractions of `box` or in the drawing's own units.
+fn svg_region(node: XamlNode, units: str, box: Option<SvgBox>, view: VectorView, margin: bool) -> Option<SvgBox> fails { SvgError } {
+    let own = svg_attr(node, units) == .Some("userSpaceOnUse")
+    let low = if margin { "-10%" } else { "0" }
+    let size = if margin { "120%" } else { "0" }
+    let wide: f64 = if own { view.width } else { 1.0 }
+    let high: f64 = if own { view.height } else { 1.0 }
+    let r = SvgBox {
+        x: svg_length(svg_attr(node, "x") ?? low, wide)?, y: svg_length(svg_attr(node, "y") ?? low, high)?,
+        width: svg_length(svg_attr(node, "width") ?? size, wide)?, height: svg_length(svg_attr(node, "height") ?? size, high)?,
+    }
+    if own { return .Some(r) }
+    let .Some(b) = box else { return .None }
+    .Some(SvgBox { x: b.x + r.x * b.width, y: b.y + r.y * b.height, width: r.width * b.width, height: r.height * b.height })
+}
+
+fn SvgBuild.mask_steps(mut b: SvgBuild, fonts: TitleAssets, at: u64, box: Option<SvgBox>, t: Affine, view: VectorView) -> Vec<VectorOp> fails { SvgError } {
+    let node = b.nodes[at].clone()
+    let .Some(area) = svg_region(node, "maskUnits", box, view, true)? else { return [] }
+    if !(area.width > 0.0) || !(area.height > 0.0) { return [] }
+    let place = t
+    if svg_attr(node, "maskContentUnits") == .Some("objectBoundingBox") {
+        let .Some(unit) = svg_unit_box(box) else { return [] }
+        place = place.after(unit)
+    }
+    let edge: Vec<PathSeg> = []
+    add_rect(mut edge, area.x, area.y, area.width, area.height, 0.0, 0.0)?
+    let saved = b.enter(at)?
+    let outside = b.clipping
+    b.clipping = false
+    let look = b.look(node, SvgLook.start(), std.f64.hypot(view.width, view.height) / std.f64.sqrt(2.0))?
+    b.art.ops.push(.Clip { segs: move edge, t, even_odd: false })
+    b.children(fonts, at, look, place, view)?
+    b.art.ops.push(.Unclip)
+    if look.mask.is_some() || look.clip.is_some() { b.wrap(fonts, 0, SvgLook { filter: "", ..look }, 1.0, t, view)? }
+    b.clipping = outside
+    b.using.truncate(b.using.len() - 1)
+    std.mem.replace(mut b.art.ops, move saved)
+}
+
+/// The effect a `filter` property names, or `None` if any of it is left out.
+fn SvgBuild.filter(mut b: SvgBuild, look: SvgLook, box: Option<SvgBox>, t: Affine, view: VectorView) -> Option<u64> fails { SvgError } {
+    let steps: Vec<EffectStep> = []
+    let area = SvgBox { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    if look.filter.starts_with("url(") {
+        let .Some(.Server { id }) = svg_ink(look.filter)? else {
+            b.warn(.Property { name: "filter" })
+            return .None
+        }
+        let .Some(at) = b.resource(id, "filter") else { return .None }
+        let node = b.nodes[at].clone()
+        let .Some(found) = svg_region(node, "filterUnits", box, view, true)? else { return .None }
+        area = found
+        if svg_attr(node, "primitiveUnits") == .Some("objectBoundingBox") {
+            b.warn(.Property { name: "primitiveUnits" })
+            return .None
+        }
+        let .Some(read) = b.filter_steps(at)? else { return .None }
+        steps = read
+    } else {
+        let .Some(read) = svg_filter_functions(look.filter, look.color) else {
+            b.warn(.Property { name: "filter" })
+            return .None
+        }
+        steps = read
+        // These have no region; everything they can reach is kept.
+        let far: f64 = 0.0
+        for s in steps { if s.kind is .Shadow { x, dx, dy, .. } { far += x * 3.0 + std.f64.abs(dx) + std.f64.abs(dy) } else if s.kind is .Blur { x, .. } { far += x * 3.0 } }
+        let .Some(own) = box else { return .None }
+        area = SvgBox { x: own.x - far, y: own.y - far, width: own.width + far * 2.0, height: own.height + far * 2.0 }
+        // The outline's box leaves out how far its stroke reaches.
+        let line = look.line.width * std.f64.max(look.line.miter, 1.0)
+        area = SvgBox { x: area.x - line, y: area.y - line, width: area.width + line * 2.0, height: area.height + line * 2.0 }
+    }
+    if steps.is_empty() || !(area.width > 0.0) || !(area.height > 0.0) { return .None }
+    b.art.effects.push(VectorEffect { steps, t, area })
+    .Some(b.art.effects.len() - 1)
+}
+
+/// `blur()` and `drop-shadow()`, one after another.
+fn svg_filter_functions(text: str, color: Color) -> Option<Vec<EffectStep>> {
+    let out: Vec<EffectStep> = []
+    let rest: str = text.trim().clone()
+    while !rest.is_empty() {
+        let open = std.text.find(rest, "(") catch { _ => return .None }
+        // Colors have parentheses of their own.
+        let depth: u64 = 0
+        let close: u64 = 0
+        let bytes = std.bytes.of_str(rest)
+        for i in open..bytes.len() {
+            if bytes[i] == '(' { depth += 1 }
+            if bytes[i] == ')' {
+                depth -= 1
+                if depth == 0 {
+                    close = i
+                    break
+                }
+            }
+        }
+        if close == 0 || out.len() >= MAX_EFFECT_STEPS { return .None }
+        let name: str = rest[0..open].trim().clone()
+        let inner: str = rest[open + 1..close].trim().clone()
+        rest = rest[close + 1..rest.len()].trim().clone()
+        let input = if out.is_empty() { EffectInput.Source } else { EffectInput.Step { index: out.len() - 1 } }
+        if name == "blur" {
+            let by = if inner.is_empty() { 0.0 } else { svg_length(inner, 0.0) catch { _ => return .None } }
+            if !(by >= 0.0) { return .None }
+            out.push(EffectStep { input, kind: .Blur { x: by, y: by }, linear: false })
+        } else if name == "drop-shadow" {
+            let tint = color
+            let lengths: Vec<f64> = []
+            // The color may stand first or last.
+            let words: str = inner.clone()
+            while !words.is_empty() {
+                let end = if words.contains("(") && !(words[0..1] is "-" | "." | "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") {
+                    (std.text.find(words, ")") catch { _ => return .None }) + 1
+                } else { std.text.find(words, " ") catch { _ => words.len() } }
+                let word: str = words[0..end].trim().clone()
+                words = words[end..words.len()].trim().clone()
+                if (try svg_length(word, 0.0)) is .Ok(length) {
+                    lengths.push(length)
+                    continue
+                }
+                let .Some(found) = svg_color(word) else { return .None }
+                tint = found
+            }
+            if lengths.len() < 2 || lengths.len() > 3 { return .None }
+            let by = if lengths.len() == 3 { lengths[2] } else { 0.0 }
+            if !(by >= 0.0) { return .None }
+            out.push(EffectStep { input, kind: .Shadow { x: by, y: by, dx: lengths[0], dy: lengths[1], color: tint }, linear: false })
+        } else { return .None }
+    }
+    .Some(out)
+}
+
+fn svg_pair(text: str) -> (f64, f64) fails { SvgError } {
+    let v = svg_numbers(text, 2)?
+    if v.is_empty() { return (0.0, 0.0) }
+    (v[0], if v.len() == 2 { v[1] } else { v[0] })
+}
+
+/// The steps of a `filter` element.
+fn SvgBuild.filter_steps(mut b: SvgBuild, at: u64) -> Option<Vec<EffectStep>> fails { SvgError } {
+    let out: Vec<EffectStep> = []
+    let names: Vec<(str, u64)> = []
+    let shared = svg_declared(b.nodes[at], "color-interpolation-filters") ?? "linearRGB"
+    let i = at + 1
+    while i < b.nodes[at].end {
+        let node = b.nodes[i].clone()
+        let here = i
+        i = node.end
+        if node.name.is_empty() || node.space != .Svg { continue }
+        if out.len() >= MAX_EFFECT_STEPS { fail svg_big("a filter has too many steps") }
+        for name in ["x", "y", "width", "height"] {
+            if svg_attr(node, name).is_some() && node.name != "feFlood" {
+                b.warn(.Property { name: "filter" })
+                return .None
+            }
+        }
+        let input = svg_effect_input(svg_attr(node, "in"), names, out.len())
+        let color = svg_color(svg_declared(node, "flood-color") ?? "black") ?? COLOR_BLACK
+        color.a = opacity_byte(color.a.to_f64() / 255.0 * svg_share(svg_declared(node, "flood-opacity") ?? "1")?)
+        let kind: Option<EffectKind> = match node.name {
+            "feGaussianBlur" => {
+                let by = svg_pair(svg_attr(node, "stdDeviation") ?? "0")?
+                if by.0 >= 0.0 && by.1 >= 0.0 { .Some(.Blur { x: by.0, y: by.1 }) } else { .None }
+            }
+            "feOffset" => .Some(.Offset { x: svg_length(svg_attr(node, "dx") ?? "0", 0.0)?, y: svg_length(svg_attr(node, "dy") ?? "0", 0.0)? })
+            "feFlood" => .Some(.Flood { color })
+            "feDropShadow" => {
+                let by = svg_pair(svg_attr(node, "stdDeviation") ?? "2")?
+                if !(by.0 >= 0.0) || !(by.1 >= 0.0) { return .None }
+                .Some(.Shadow { x: by.0, y: by.1, dx: svg_length(svg_attr(node, "dx") ?? "2", 0.0)?, dy: svg_length(svg_attr(node, "dy") ?? "2", 0.0)?, color })
+            }
+            "feMerge" => {
+                let inputs: Vec<EffectInput> = []
+                for k in here + 1..node.end {
+                    if b.nodes[k].name != "feMergeNode" { continue }
+                    if inputs.len() >= MAX_EFFECT_STEPS { fail svg_big("a filter has too many steps") }
+                    inputs.push(svg_effect_input(svg_attr(b.nodes[k], "in"), names, out.len()))
+                }
+                .Some(.Merge { inputs })
+            }
+            "feBlend" | "feComposite" => {
+                let word = svg_attr(node, if node.name == "feBlend" { "mode" } else { "operator" }) ?? "over"
+                let mix: Option<EffectMix> = match word { "normal" | "over" => .Some(.Over), "in" => .Some(.In), "out" => .Some(.Out), "atop" => .Some(.Atop), "xor" => .Some(.Xor), _ => .None }
+                if mix is .Some(m) { .Some(.Mix { back: svg_effect_input(svg_attr(node, "in2"), names, out.len()), mix: m }) } else { .None }
+            }
+            "feColorMatrix" => {
+                let values = svg_numbers(svg_attr(node, "values") ?? "", 20)?
+                let word = svg_attr(node, "type") ?? "matrix"
+                if word == "matrix" && values.len() == 20 { .Some(.Matrix { values }) }
+                else if word == "saturate" && values.len() <= 1 {
+                    let s = if values.is_empty() { 1.0 } else { values[0] }
+                    let full: Vec<f64> = [
+                        0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s, 0.0, 0.0,
+                        0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s, 0.0, 0.0,
+                        0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s, 0.0, 0.0,
+                        0.0, 0.0, 0.0, 1.0, 0.0,
+                    ]
+                    .Some(.Matrix { values: full })
+                } else { .None }
+            }
+            _ => .None
+        }
+        let .Some(found) = kind else {
+            b.warn(.Element { name: psd_clean_name(node.name) })
+            return .None
+        }
+        out.push(EffectStep { input, kind: found, linear: (svg_declared(node, "color-interpolation-filters") ?? shared) != "sRGB" })
+        if svg_attr(node, "result") is .Some(name) { names.push((name, out.len() - 1)) }
+    }
+    .Some(out)
+}
+
+/// The latest result of that name; without one, what the step before made.
+fn svg_effect_input(name: Option<str>, names: [(str, u64)], done: u64) -> EffectInput {
+    let before = if done == 0 { EffectInput.Source } else { EffectInput.Step { index: done - 1 } }
+    let .Some(word) = name else { return before }
+    if word == "SourceGraphic" { return .Source }
+    if word == "SourceAlpha" { return .SourceAlpha }
+    let out = before
+    for n in names { if n.0 == word { out = .Step { index: n.1 } } }
+    out
+}
+
+// ------------------------------- drawing -------------------------------
+
+/// Brightness of 0..=255 as light, in 0..=255, or back.
+fn light_table(back: bool) -> Vec<u8> {
+    Vec.from_fn(256) { i =>
+        let v = i.to_f64() / 255.0
+        opacity_byte(if back {
+            if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }
+        } else {
+            if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+        })
+    }
+}
+
+/// A picture while it is worked on: color multiplied by opacity.
+@derive(Eq)
+struct EffectImage {
+    data: Vec<u8>
+    linear: bool
+}
+
+fn times(a: u8, b: u8) -> u8 { ((a.to_u64() * b.to_u64() + 127) / 255).to_u8() }
+
+fn premultiply(mut data: Vec<u8>) {
+    for i in 0..data.len() / 4 {
+        let a = data[i * 4 + 3]
+        if a == 255 { continue }
+        for c in 0..3u64 { data[i * 4 + c] = times(data[i * 4 + c], a) }
+    }
+}
+
+fn unmultiply(mut data: Vec<u8>) {
+    for i in 0..data.len() / 4 {
+        let a = data[i * 4 + 3].to_u64()
+        if a == 0 || a == 255 { continue }
+        for c in 0..3u64 { data[i * 4 + c] = std.num.min((data[i * 4 + c].to_u64() * 255 + a / 2) / a, 255).to_u8() }
+    }
+}
+
+fn EffectImage.in_light(e: EffectImage, linear: bool, tables: (Vec<u8>, Vec<u8>)) -> EffectImage {
+    let out = e.clone()
+    if e.linear == linear { return out }
+    unmultiply(mut out.data)
+    for i in 0..out.data.len() / 4 {
+        for c in 0..3u64 {
+            let v = out.data[i * 4 + c].to_u64()
+            out.data[i * 4 + c] = if linear { tables.0[v] } else { tables.1[v] }
+        }
+    }
+    premultiply(mut out.data)
+    out.linear = linear
+    out
+}
+
+/// The region's edges in pixels.
+fn VectorEffect.edges(e: VectorEffect, place: Affine) -> Vec<GlyphEdge> {
+    let t = place.after(e.t)
+    let edge: Vec<PathSeg> = []
+    add_rect(mut edge, e.area.x, e.area.y, e.area.width, e.area.height, 0.0, 0.0) catch { _ => return [] }
+    let list = EdgeList { edges: [] }
+    let path = flatten_path(edge, t.stretch()) catch { _ => return [] }
+    list.fill(path, t) catch { _ => return [] }
+    move list.edges
+}
+
+/// Pixels a region of `size` pixels costs, roughly.
+fn VectorEffect.cost(e: VectorEffect, size: u64) -> u64 { size * (4 + e.steps.len() * 8) }
+
+/// Runs the effect over a layer that covers `whole`, in the pixels `place` maps
+/// the drawing to. False, and nothing left of the layer, once `work` runs out.
+fn VectorEffect.apply(e: VectorEffect, mut layer: Vec<u8>, whole: PixelBox, place: Affine, mut work: u64) -> bool {
+    let t = place.after(e.t)
+    let edges = e.edges(place)
+    let box = edge_box(edges).and(whole)
+    let full = std.mem.replace(mut layer, Vec.filled(whole.area() * 4, 0u8))
+    if box.is_empty() { return true }
+    let cost = e.cost(box.area())
+    if work < cost { return false }
+    work -= cost
+    let .Some(area) = cover_edges(edges, box, false, mut work) else { return false }
+    let width = box.width()
+    let height = box.height()
+    let stride = whole.width() * 4
+    let first = (box.y0 - whole.y0).to_u64() * stride + (box.x0 - whole.x0).to_u64() * 4
+    let part: Vec<u8> = Vec.with_capacity<u8>(box.area() * 4)
+    for y in 0..height { part.push_bytes(full.view_of()[first + y * stride..first + y * stride + width * 4]) }
+    let sx = std.f64.hypot(t.a, t.b)
+    let sy = std.f64.hypot(t.c, t.d)
+    let tables = (light_table(false), light_table(true))
+    let source = EffectImage { data: move part, linear: false }
+    premultiply(mut source.data)
+    keep_inside(mut source.data, area)
+    let done: Vec<EffectImage> = []
+    for s in e.steps {
+        let image = effect_image(s.input, source, done).in_light(s.linear, tables)
+        match s.kind {
+            .Blur { x, y } => blur_soft(mut image.data, width, height, x * sx, y * sy)
+            .Offset { x, y } => image.data = shifted(image.data, width, height, t.a * x + t.c * y, t.b * x + t.d * y)
+            .Flood { color } => {
+                fill_effect(mut image.data, color, s.linear, tables.0)
+                keep_inside(mut image.data, area)
+            }
+            .Merge { inputs } => {
+                image.data = Vec.filled(width * height * 4, 0u8)
+                for input in inputs { mix_over(mut image.data, effect_image(input, source, done).in_light(s.linear, tables).data, .Over) }
+            }
+            .Mix { back, mix } => {
+                let under = effect_image(back, source, done).in_light(s.linear, tables)
+                mix_over(mut under.data, image.data, mix)
+                image = under
+            }
+            .Matrix { values } => matrix_effect(mut image.data, values)
+            .Shadow { x, y, dx, dy, color } => {
+                let shade = shifted(image.data, width, height, t.a * dx + t.c * dy, t.b * dx + t.d * dy)
+                blur_soft(mut shade, width, height, x * sx, y * sy)
+                let tint: Vec<u8> = Vec.filled(4, 0u8)
+                fill_effect(mut tint, color, s.linear, tables.0)
+                for i in 0..shade.len() / 4 {
+                    let a = shade[i * 4 + 3]
+                    for c in 0..4u64 { shade[i * 4 + c] = times(tint[c], a) }
+                }
+                mix_over(mut shade, image.data, .Over)
+                image.data = move shade
+            }
+        }
+        keep_inside(mut image.data, area)
+        done.push(image)
+    }
+    // There is always at least one step.
+    let out = done[done.len() - 1].in_light(false, tables)
+    unmultiply(mut out.data)
+    for y in 0..height { for x in 0..width * 4 { layer[first + y * stride + x] = out.data[y * width * 4 + x] } }
+    true
+}
+
+fn effect_image(input: EffectInput, source: EffectImage, done: [EffectImage]) -> EffectImage {
+    match input {
+        .Source => source.clone()
+        .Step { index } => done[index].clone()
+        .SourceAlpha => {
+            let out = source.clone()
+            for i in 0..out.data.len() / 4 { for c in 0..3u64 { out.data[i * 4 + c] = 0 } }
+            out
+        }
+    }
+}
+
+/// Black outside, by the region's own coverage.
+fn keep_inside(mut data: Vec<u8>, cover: [u8]) {
+    for i in 0..cover.len() {
+        if cover[i] == 255 { continue }
+        for c in 0..4u64 { data[i * 4 + c] = times(data[i * 4 + c], cover[i]) }
+    }
+}
+
+fn fill_effect(mut data: Vec<u8>, color: Color, linear: bool, light: [u8]) {
+    let r = if linear { light[color.r.to_u64()] } else { color.r }
+    let g = if linear { light[color.g.to_u64()] } else { color.g }
+    let b = if linear { light[color.b.to_u64()] } else { color.b }
+    let pixel = [times(r, color.a), times(g, color.a), times(b, color.a), color.a]
+    for i in 0..data.len() / 4 { for c in 0..4u64 { data[i * 4 + c] = pixel[c] } }
+}
+
+/// Puts `front` on `back`, both multiplied by opacity.
+fn mix_over(mut back: Vec<u8>, front: [u8], mix: EffectMix) {
+    for i in 0..back.len() / 4 {
+        let fa = front[i * 4 + 3]
+        let ba = back[i * 4 + 3]
+        let (keep_front, keep_back) = match mix {
+            .Over => (255u8, 255 - fa)
+            .In => (ba, 0u8)
+            .Out => (255 - ba, 0u8)
+            .Atop => (ba, 255 - fa)
+            .Xor => (255 - ba, 255 - fa)
+        }
+        for c in 0..4u64 {
+            let sum = (front[i * 4 + c].to_u64() * keep_front.to_u64() + back[i * 4 + c].to_u64() * keep_back.to_u64() + 127) / 255
+            back[i * 4 + c] = std.num.min(sum, 255).to_u8()
+        }
+    }
+}
+
+fn matrix_effect(mut data: Vec<u8>, m: [f64]) {
+    unmultiply(mut data)
+    for i in 0..data.len() / 4 {
+        let v = [data[i * 4].to_f64() / 255.0, data[i * 4 + 1].to_f64() / 255.0, data[i * 4 + 2].to_f64() / 255.0, data[i * 4 + 3].to_f64() / 255.0]
+        for c in 0..4u64 {
+            data[i * 4 + c] = opacity_byte(m[c * 5] * v[0] + m[c * 5 + 1] * v[1] + m[c * 5 + 2] * v[2] + m[c * 5 + 3] * v[3] + m[c * 5 + 4])
+        }
+    }
+    premultiply(mut data)
+}
+
+/// Moved by any distance; what comes in is clear.
+fn shifted(data: [u8], width: u64, height: u64, dx: f64, dy: f64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(data.len(), 0u8)
+    let limit = 1.0e6
+    let x = std.f64.clamp(dx, 0.0 - limit, limit)
+    let y = std.f64.clamp(dy, 0.0 - limit, limit)
+    let ix = std.f64.floor(x + 1.0e-9)
+    let iy = std.f64.floor(y + 1.0e-9)
+    let fx = std.f64.max(x - ix, 0.0)
+    let fy = std.f64.max(y - iy, 0.0)
+    let parts = [(0i64, 0i64, (1.0 - fx) * (1.0 - fy)), (1i64, 0i64, fx * (1.0 - fy)), (0i64, 1i64, (1.0 - fx) * fy), (1i64, 1i64, fx * fy)]
+    let w = width.to_i64()
+    let h = height.to_i64()
+    for row in 0..height {
+        for col in 0..width {
+            for c in 0..4u64 {
+                let sum: f64 = 0.0
+                for p in parts {
+                    if p.2 < 1.0e-6 { continue }
+                    let sx = col.to_i64() - ix.to_i64() - p.0
+                    let sy = row.to_i64() - iy.to_i64() - p.1
+                    if sx < 0 || sy < 0 || sx >= w || sy >= h { continue }
+                    sum += data[(sy.to_u64() * width + sx.to_u64()) * 4 + c].to_f64() * p.2
+                }
+                out[(row * width + col) * 4 + c] = (sum + 0.5).to_u8()
+            }
+        }
+    }
+    out
+}
+
+/// A Gaussian blur: exact while it is narrow, three running averages, as SVG
+/// allows, once it is wide.
+fn blur_soft(mut data: Vec<u8>, width: u64, height: u64, x: f64, y: f64) {
+    if width == 0 || height == 0 { return }
+    for c in 0..4u64 {
+        blur_axis(mut data, c, width, 4, height, width * 4, std.f64.min(x, MAX_EFFECT_BLUR))
+        blur_axis(mut data, c, height, width * 4, width, 4, std.f64.min(y, MAX_EFFECT_BLUR))
+    }
+}
+
+/// `lines` lines of `count` values, `step` apart, the first at `from`.
+fn blur_axis(mut data: Vec<u8>, from: u64, count: u64, step: u64, lines: u64, next: u64, sigma: f64) {
+    if !(sigma > 0.01) { return }
+    let kernel: Vec<f64> = []
+    let boxes: Vec<(u64, u64)> = []
+    if sigma < 2.0 {
+        let reach = std.f64.ceil(sigma * 3.0).to_u64()
+        let sum: f64 = 0.0
+        for i in 0..=reach * 2 {
+            let d = i.to_f64() - reach.to_f64()
+            let v = std.f64.exp(0.0 - d * d / (2.0 * sigma * sigma))
+            kernel.push(v)
+            sum += v
+        }
+        for k in mut kernel { k = k / sum }
+    } else {
+        let d = std.f64.floor(sigma * 3.0 * std.f64.sqrt(2.0 * std.f64.PI) / 4.0 + 0.5).to_u64()
+        // How many values before and after each one its average takes in.
+        boxes = if d % 2 == 1 { [(d / 2, d / 2), (d / 2, d / 2), (d / 2, d / 2)] } else { [(d / 2, d / 2 - 1), (d / 2 - 1, d / 2), (d / 2, d / 2)] }
+    }
+    let line: Vec<u8> = Vec.filled(count, 0u8)
+    for l in 0..lines {
+        let start = from + l * next
+        let any = false
+        for i in 0..count {
+            line[i] = data[start + i * step]
+            if line[i] != 0 { any = true }
+        }
+        if !any { continue }
+        if !kernel.is_empty() {
+            let reach = kernel.len() / 2
+            for i in 0..count {
+                let sum: f64 = 0.0
+                for k in 0..kernel.len() {
+                    let at = i + k
+                    if at < reach || at - reach >= count { continue }
+                    sum += line[at - reach].to_f64() * kernel[k]
+                }
+                data[start + i * step] = std.f64.min(sum + 0.5, 255.0).to_u8()
+            }
+            continue
+        }
+        for b in boxes {
+            let size = b.0 + b.1 + 1
+            let sum: u64 = 0
+            for i in 0..std.num.min(b.1, count) { sum += line[i].to_u64() }
+            for i in 0..count {
+                if i + b.1 < count { sum += line[i + b.1].to_u64() }
+                if i > b.0 { sum -= line[i - b.0 - 1].to_u64() }
+                data[start + i * step] = ((sum + size / 2) / size).to_u8()
+            }
+            for i in 0..count { line[i] = data[start + i * step] }
+        }
+    }
+}

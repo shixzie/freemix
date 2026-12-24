@@ -233,9 +233,14 @@ test "feed desk: refresh uses the one queued read and its limits" {
             let .Some(first) = DataFeeds.next_job() else { assert false; return }
             DataFeeds.finish_job(first.run())
             feed_turn_at(mut desk, launch, 100)
+            feed_turn_at(mut desk, launch, 200)
+            // New content of a file is looked at twice.
+            let .Some(second) = DataFeeds.next_job() else { assert false; return }
+            DataFeeds.finish_job(second.run())
+            feed_turn_at(mut desk, launch, 300)
             // Too soon after the last read.
             assert fd_send(show, .Admin, fd_order(show, .Refresh)?) is .None
-            feed_turn_at(mut desk, launch, 200)
+            feed_turn_at(mut desk, launch, 400)
             let (_, d) = fd_row(show)?
             assert d.last is .Some(early) && early.result == .TooSoon
             assert fd_send(show, .Admin, fd_order(show, .Refresh)?) is .None

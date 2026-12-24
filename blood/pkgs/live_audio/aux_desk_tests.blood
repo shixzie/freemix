@@ -15,7 +15,8 @@ test "aux desk: a live fader and mute reach only their own bus and its output" {
     show.aux_buses[0].gain_millidb = -6_000
     let _ = a.render(show, [constant(1, 0.5)])?
     let quiet = 0.5 * freemix.audio.db_to_linear(-6_000)
-    assert all_near(left(a, 2), [quiet; 4]) && all_near(left(a, 1), [0.5f32; 4])
+    // The fader glides over one block and ends exactly on its level.
+    assert left(a, 2)[0] < 0.5 && left(a, 2)[0] > quiet && near(left(a, 2)[3], quiet) && all_near(left(a, 1), [0.5f32; 4])
     assert a.aux(7) is .Some(g) && near(g[0], 0.5)
     // Aux buses are not behind the Master fader.
     show.master_muted = true

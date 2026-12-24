@@ -1,0 +1,68 @@
+namespace freemix_studio_main
+
+// Explanations in a language from a file, with `--locale-dir` or from the
+// app itself. The window's labels, menus and pages stay in English or Spanish:
+// those texts were measured for their controls. An explanation is never mixed:
+// when one of its texts is missing in the file, all of it stays built-in.
+
+priv struct GuideFiles {
+    files: Vec<freemix.catalog.Catalog> = []
+    at: Option<u64> = .None
+}
+
+/// Uses the file for this tag or its language, if there is one.
+priv fn guide_files_use(mut f: GuideFiles, tag: str) {
+    f.at = .None
+    for i in 0..f.files.len() { if f.files[i].tag == freemix.catalog.catalog_language(tag) { f.at = .Some(i) } }
+    for i in 0..f.files.len() { if f.files[i].tag == tag { f.at = .Some(i) } }
+}
+
+/// The locale for `--lang` with a tag that only a file has.
+priv fn guide_file_locale(f: GuideFiles, wanted: str) -> Option<freemix.ui.GuideLocale> {
+    let tag = freemix.catalog.catalog_tag(wanted)
+    let known = false
+    for c in f.files { if c.tag == tag || c.tag == freemix.catalog.catalog_language(tag) { known = true } }
+    if tag.is_empty() || !known { return .None }
+    let rtl = freemix.catalog.catalog_rtl(tag)
+    .Some(freemix.ui.GuideLocale { direction: if rtl { .RightToLeft } else { .LeftToRight }, display: .Some(freemix.catalog.display_locale(tag)) })
+}
+
+priv fn guide_file_text(c: freemix.catalog.Catalog, text: freemix.ui.GuideText) -> Option<str> { c.find("studio", text.en, text.es) }
+
+priv fn guide_file_lines(c: freemix.catalog.Catalog, e: GuideEntry, locale: freemix.ui.GuideLocale, place: i64, reason: str, key: str) -> Option<Vec<str>> {
+    let number = [("n", locale.whole(place))]
+    let plain = freemix.ui.guide_locale(.En)
+    let name = freemix.ui.guide_text(plain.fill(e.name.en, number), plain.fill(e.name.es, number))
+    let .Some(title) = guide_file_text(c, name) else { return .None }
+    let .Some(what) = guide_file_text(c, e.what) else { return .None }
+    let out = ["${title}. ${what}"].to_vec()
+    if !reason.is_empty() {
+        let .Some(off) = guide_file_text(c, freemix.ui.guide_text("Off now", "Desactivado")) else { return .None }
+        let .Some(why) = guide_file_text(c, guide_say(reason)) else { return .None }
+        out.push("${off}: ${why}")
+    }
+    if !key.is_empty() {
+        let .Some(word) = guide_file_text(c, freemix.ui.guide_text("Key", "Tecla")) else { return .None }
+        out.push("${word}: ${locale.isolate(key)}")
+    }
+    if !guide_roles(e.need, .En).is_empty() {
+        let .Some(word) = guide_file_text(c, freemix.ui.guide_text("Roles", "Roles")) else { return .None }
+        out.push("${word}: ${locale.isolate(guide_roles(e.need, .En))}")
+    }
+    .Some(out)
+}
+
+/// `guide_lines` from the file in use, or the built-in ones.
+priv fn guide_loaded_lines(f: GuideFiles, e: GuideEntry, locale: freemix.ui.GuideLocale, place: i64, reason: str, key: str) -> Vec<str> {
+    if f.at is .Some(at) && guide_file_lines(f.files[at], e, locale, place, reason, key) is .Some(lines) { return lines }
+    guide_lines(e, locale, place, reason, key)
+}
+
+/// Reads the files at start. A file with mistakes is reported and what is
+/// right in it is used.
+priv fn guidance_files(dir: Option<str>) -> GuideFiles needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(path) = freemix.catalog_files.locale_dir(dir, std.sys.Env.var("FREEMIX_LOCALE_DIR")) else { return GuideFiles {} }
+    let (files, problems) = freemix.catalog_files.load_catalogs(path)
+    for problem in problems { std.sys.Stdio.eprintln("freemix-studio: language file ${problem.message()}") }
+    GuideFiles { files: move files }
+}

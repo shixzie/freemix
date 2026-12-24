@@ -16,6 +16,14 @@ pub service ProductionHost default ProductionHost.Unavailable {
         -> Option<Result<freemix.protocol.LiveDelayStatusMessage, freemix.protocol.CommandResult>>
     fn delay_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayRequest, now_ms: u64)
         -> Option<freemix.protocol.CommandResult>
+    fn browser_pages(caller: freemix.ingress.CallerContext, request: freemix.protocol.BrowserPagesRequest)
+        -> Option<Result<freemix.protocol.BrowserPagesMessage, freemix.protocol.CommandResult>>
+    fn browser_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.BrowserControlRequest, now_ms: u64)
+        -> Option<freemix.protocol.CommandResult>
+    fn draw_boards(caller: freemix.ingress.CallerContext, request: freemix.protocol.DrawBoardsRequest)
+        -> Option<Result<freemix.protocol.DrawBoardsMessage, freemix.protocol.CommandResult>>
+    fn draw_order(caller: freemix.ingress.CallerContext, request: freemix.protocol.DrawOrderRequest, now_ms: u64)
+        -> Option<freemix.protocol.CommandResult>
     /// The answer may hold an invitation secret. Never store or log it.
     fn guest_lobby(caller: freemix.ingress.CallerContext, request: freemix.protocol.GuestLobbyRequest)
         -> Option<freemix.protocol.GuestLobbyMessage>
@@ -39,6 +47,10 @@ pub service ProductionHost default ProductionHost.Unavailable {
     /// The answer is the whole health after the change.
     fn health_alert(caller: freemix.ingress.CallerContext, request: freemix.protocol.HealthAlertRequest, now_ms: u64)
         -> Option<Result<freemix.protocol.HealthStatusMessage, freemix.protocol.CommandResult>>
+    fn statistics(caller: freemix.ingress.CallerContext, request: freemix.protocol.StatisticsRequest, now_ms: u64)
+        -> Option<Result<freemix.protocol.StatisticsMessage, freemix.protocol.CommandResult>>
+    fn surface_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.SurfaceDeskRequest, now_ms: u64)
+        -> Option<Result<freemix.protocol.SurfaceDeskMessage, freemix.protocol.CommandResult>>
     fn grade_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradeDeskRequest)
         -> Option<Result<freemix.protocol.GradeDeskMessage, freemix.protocol.CommandResult>>
     fn dsp_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.DspDeskRequest)
@@ -55,6 +67,10 @@ pub service ProductionHost default ProductionHost.Unavailable {
         -> Option<freemix.protocol.TriggerEditMessage>
     fn cue_edit(caller: freemix.ingress.CallerContext, request: freemix.protocol.CueEditRequest)
         -> Option<freemix.protocol.CueEditMessage>
+    fn input_playback() -> Vec<InputPlayback>
+    /// The vMix type name of every input, such as `Video` or `GT`.
+    fn vmix_kinds() -> Vec<(freemix.protocol.WireInputId, str)>
+    fn playlist_running() -> bool
 }
 
 pub layer ProductionHost.Unavailable: ProductionHost {
@@ -70,6 +86,14 @@ pub layer ProductionHost.Unavailable: ProductionHost {
     fn delay_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayStatusRequest)
         -> Option<Result<freemix.protocol.LiveDelayStatusMessage, freemix.protocol.CommandResult>> { .None }
     fn delay_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayRequest, now_ms: u64)
+        -> Option<freemix.protocol.CommandResult> { .None }
+    fn browser_pages(caller: freemix.ingress.CallerContext, request: freemix.protocol.BrowserPagesRequest)
+        -> Option<Result<freemix.protocol.BrowserPagesMessage, freemix.protocol.CommandResult>> { .None }
+    fn browser_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.BrowserControlRequest, now_ms: u64)
+        -> Option<freemix.protocol.CommandResult> { .None }
+    fn draw_boards(caller: freemix.ingress.CallerContext, request: freemix.protocol.DrawBoardsRequest)
+        -> Option<Result<freemix.protocol.DrawBoardsMessage, freemix.protocol.CommandResult>> { .None }
+    fn draw_order(caller: freemix.ingress.CallerContext, request: freemix.protocol.DrawOrderRequest, now_ms: u64)
         -> Option<freemix.protocol.CommandResult> { .None }
     fn guest_lobby(caller: freemix.ingress.CallerContext, request: freemix.protocol.GuestLobbyRequest)
         -> Option<freemix.protocol.GuestLobbyMessage> { .None }
@@ -88,6 +112,10 @@ pub layer ProductionHost.Unavailable: ProductionHost {
         -> Option<Result<freemix.protocol.DiagnosticsResponse, freemix.protocol.CommandResult>> { .None }
     fn health_alert(caller: freemix.ingress.CallerContext, request: freemix.protocol.HealthAlertRequest, now_ms: u64)
         -> Option<Result<freemix.protocol.HealthStatusMessage, freemix.protocol.CommandResult>> { .None }
+    fn statistics(caller: freemix.ingress.CallerContext, request: freemix.protocol.StatisticsRequest, now_ms: u64)
+        -> Option<Result<freemix.protocol.StatisticsMessage, freemix.protocol.CommandResult>> { .None }
+    fn surface_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.SurfaceDeskRequest, now_ms: u64)
+        -> Option<Result<freemix.protocol.SurfaceDeskMessage, freemix.protocol.CommandResult>> { .None }
     fn grade_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.GradeDeskRequest)
         -> Option<Result<freemix.protocol.GradeDeskMessage, freemix.protocol.CommandResult>> { .None }
     fn dsp_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.DspDeskRequest)
@@ -102,6 +130,9 @@ pub layer ProductionHost.Unavailable: ProductionHost {
         -> Option<freemix.protocol.TriggerEditMessage> { .None }
     fn cue_edit(caller: freemix.ingress.CallerContext, request: freemix.protocol.CueEditRequest)
         -> Option<freemix.protocol.CueEditMessage> { .None }
+    fn input_playback() -> Vec<InputPlayback> { [] }
+    fn vmix_kinds() -> Vec<(freemix.protocol.WireInputId, str)> { [] }
+    fn playlist_running() -> bool { false }
 }
 
 priv fn dispatch_mics(mut core: ServerCore, index: u64, session: u64,
@@ -169,6 +200,8 @@ priv fn dispatch_scripts(mut core: ServerCore, index: u64, session: u64,
         .Detail { detail } => request.script == .Some(detail.row.script) &&
             detail.page == std.num.min(request.page, detail.pages.saturating_sub(1)),
         .Unknown { script } => request.script == .Some(script),
+        .Module { module } => request.module is .Some(piece) && piece.sha256 == module.sha256,
+        .Log { .. } => request.log.is_some(),
     }
     if !matches || page.request_id != id || core.sessions[index].server != .Some(page.server.clone()) ||
         !page.safe_for(caller.role, caller.web) ||

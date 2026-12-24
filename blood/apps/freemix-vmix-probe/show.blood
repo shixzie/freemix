@@ -1,0 +1,118 @@
+namespace freemix_vmix_probe
+
+// The show behind the probe: the real control core with one input of each kind
+// that vMix functions act on. Input numbers and identifiers are the same.
+
+priv const CLIP: u64 = 3
+priv const LIST: u64 = 4
+priv const SPARE: u64 = 5
+priv const TITLE: u64 = 6
+priv const LAYERS: u64 = 7
+priv const PAGE: u64 = 8
+priv const DECK: u64 = 9
+
+priv fn vp_id(value: u64) -> freemix.types.InputId { freemix.types.InputId { value } }
+priv fn vp_wire(value: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value } }
+
+@derive(Copy, Eq, Show)
+pub enum ProbeFault { Show }
+
+priv fn vp_input(id: u64, name: str, kind: freemix.model.InputKind) -> freemix.model.Input {
+    freemix.model.Input { id: vp_id(id), name: name.clone(), kind: kind.clone() }
+}
+
+priv fn vp_media(name: str) -> freemix.model.InputKind {
+    .Media { asset_uri: "asset://media/${name}.mp4", playback: freemix.model.MediaPlaybackSettings {} }
+}
+
+priv fn vp_bars() -> freemix.model.InputKind {
+    .Simulated { video: .Bars, audio: .Sine { frequency_hz: 1_000 }, video_format: freemix.model.SimulatedVideoFormat {} }
+}
+
+priv fn vp_project() -> freemix.model.Project fails { freemix.model.ModelError } {
+    let project = freemix.model.Project.new(freemix.types.ProjectId { value: 9 }, "vMix probe")?
+    let scene = freemix.types.SceneId { value: 1 }
+    let bus = freemix.types.BusId { value: 1 }
+    let inputs = [
+        vp_input(1, "Camera 1", vp_bars()), vp_input(2, "Camera 2", vp_bars()), vp_input(CLIP, "Clip", vp_media("clip")),
+        vp_input(LIST, "Rundown", vp_media("one")), vp_input(SPARE, "Spare", vp_bars()), vp_input(TITLE, "Lower third", vp_bars()),
+        vp_input(LAYERS, "Layers", .Scene { scene_id: scene, audio_source: .None }),
+        vp_input(PAGE, "Page", .Browser { browser: freemix.model.BrowserInput {} }), vp_input(DECK, "Replay A", .Replay),
+    ]
+    // Each brings its own mixer strip.
+    for input in inputs { project.add_input(input.clone())? }
+    let layers: Vec<freemix.model.Layer> = []
+    for i in 0..10 {
+        layers.push(freemix.model.Layer { id: freemix.types.LayerId { value: i + 1 }, name: "Layer ${i + 1}", z_order: i.to_i32(),
+            source: .Input { id: vp_id(if i % 2 == 0 { 1 } else { 2 }) } })
+    }
+    project.scenes = [freemix.model.Scene { id: scene, name: "Layers", layers }]
+    project.audio_buses = [freemix.model.AudioBus { id: bus, name: "Master", sends: [] }]
+    for n in 1..5 {
+        let output = freemix.types.OutputId { value: n }
+        project.outputs.push(freemix.model.Output { id: output, name: "Output ${n}", video_source: scene, audio_source: bus, startup: .Stopped,
+            required_capabilities: [] })
+        project.logical_outputs.push(freemix.model.LogicalOutputConfig { slot: freemix.model.LogicalOutputSlot(n), output })
+    }
+    for n in 1..3 {
+        project.stream_targets.push(freemix.model.StreamTarget { id: n, name: "Stream ${n}", endpoint: "127.0.0.1/live${n}", key: .Some("probe"),
+            output: freemix.types.OutputId { value: 1 } })
+    }
+    for n in 1..9 {
+        project.stingers.push(freemix.model.StingerConfig { slot: freemix.model.StingerSlot(n), media_input: vp_id(CLIP) })
+    }
+    project.secondary_mixes = [freemix.model.SecondaryMixConfig { number: freemix.model.MixBankIndex(2), name: "Mix 2",
+        program: .Input { input: vp_id(1) }, preview: .Some(.Input { input: vp_id(2) }) }]
+    project.media_lists = [freemix.model.MediaListEntry { input: vp_id(LIST), list: freemix.model.MediaList { items: [
+        freemix.model.MediaListItem { id: 1, asset_uri: "asset://media/one.mp4" },
+        freemix.model.MediaListItem { id: 2, asset_uri: "asset://media/two.mp4" },
+        freemix.model.MediaListItem { id: 3, asset_uri: "asset://media/three.mp4" },
+    ] } }]
+    project.playlist.entries = [freemix.model.PlaylistEntry { id: 1, input: vp_id(1) }, freemix.model.PlaylistEntry { id: 2, input: vp_id(2) }]
+    project.scripts = [freemix.model.Script { id: 1, name: "Startup", source: "wait 600\ncut" }]
+    project.shortcuts = [freemix.model.Shortcut { id: 1, name: "Cut", key: .Some(freemix.model.ShortcutKey { key: "F5" }),
+        action: .Actions { actions: [.Cut] } }]
+    project
+}
+
+priv fn vp_title() -> freemix.titles.TitleTemplate {
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Lower", 1280u32, 720u32, freemix.titles.COLOR_BLACK)
+    let fields = [
+        freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(1), "Name", .Text("Ana")),
+        freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(2), "Bar", .Color(freemix.titles.COLOR_RED)),
+        freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(3), "Logo", .Image("asset://images/logo.png")),
+    ].to_vec()
+    for field in mut fields { field.exposed = true }
+    template.fields = fields
+    template.elements = [freemix.titles.Element.new_text(freemix.titles.ElementId.new(1), "Name", freemix.titles.Bounds.new(100, 500, 1080, 120),
+        freemix.titles.FieldId.new(1), freemix.titles.TextStyle.new("Sans", 96, freemix.titles.COLOR_WHITE))]
+    template
+}
+
+/// A clip of ten seconds that stands at its start. No decoder reads it, so the
+/// show's own clock moves it on.
+priv fn vp_player() -> freemix.playback.MediaPlayback fails { freemix.playback.MediaControlError } {
+    freemix.playback.MediaPlayback.new(freemix.playback.MediaSourceConfig {
+        source_rate: freemix.types.FPS_30, output_rate: freemix.types.FPS_30, available_frames: 300, complete: true,
+        audio_tracks: [], selected_audio: .None,
+    })?
+}
+
+/// The demo show, ready to be mounted.
+pub fn vp_core() -> freemix.control.ControlCore fails { ProbeFault } {
+    try {
+        let project = vp_project()?
+        let show = freemix.engine.from_project(project)?
+        show.media = [freemix.engine.ShowMedia { input: vp_id(CLIP), playback: vp_player()? }]
+        for list in mut show.media_lists { list.provider = true }
+        for recorder in mut show.switcher.recorders { recorder.armed = true }
+        for stream in mut show.switcher.streams { stream.armed = true }
+        let runtime = freemix.titles.TitleRuntime.load(vp_title(), freemix.titles.TitleId.new(1))?
+        for row in mut show.inputs { if row.id == vp_id(TITLE) {
+            row.source = .Title
+            row.saved_kind = .None
+        } }
+        show.titles.push(freemix.engine.ShowTitle { input: vp_id(TITLE), runtime, template_id: 1, on_air_channel: .None })
+        freemix.control.ControlCore.new(show, project, freemix.control.ControlConfig.demo())
+    } catch { _ => fail ProbeFault.Show }
+}

@@ -230,7 +230,7 @@ test "browser host: a bound page reaches the show, takes operator actions and lo
         assert browser_answer((try browser_action(mut desk, web, show, ticket, .Reload, 40))) == .Some(.Forbidden)
         let stale = InputTicket { input: id, generation: ticket.generation + 1 }
         assert browser_answer((try browser_action(mut desk, operator, show, stale, .Reload, 40))) == .Some(.NotOurs)
-        assert browser_answer((try browser_action(mut desk, operator, show, ticket, .Event(.PointerMove { x: 16, y: 0 }), 40))) == .Some(.Refused)
+        assert browser_answer((try browser_action(mut desk, operator, show, ticket, .Event(.PointerMove { x: 16, y: 0 }), 40))) == .Some(.Refused(.OutsidePage))
         browser_action(mut desk, operator, show, ticket, .Event(.Text("typed")), 40)?
         page_turns(mut desk, 50)
         assert std.text.from_utf8_lossy(PageStage.child(1).heard.view_of()).contains("typed")
@@ -281,7 +281,7 @@ test "browser routing: a private page needs both grants and an exclusive file" {
 test "browser routing: only the helper acquires a page, and its grant ends before another frame" {
     provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, PagePipes, CountedReader,
         std.sys.Process.Test, std.sys.Env.Empty, freemix.devices.Displays, TimedImageQueue.Off,
-        freemix.live_replay.ReplayDesk.Off, OmtPeers.Off, SrtFeeds.Off, DetachedInputFeeds } { provide { PageDisk } {
+        freemix.live_replay.ReplayDesk.Off, OmtPeers.Off, SrtFeeds.Off, DetachedInputFeeds, freemix.live_source.FileBirths.Unknown } { provide { PageDisk } {
         page_files()?
         let p = page_project()?
         p.inputs[0].kind = .Color

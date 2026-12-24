@@ -1,0 +1,341 @@
+namespace freemix.social
+
+// Addresses, reads and the cache. Every server here is scripted, except in
+// the tests whose names say loopback, which use a real socket on this machine.
+
+priv const PIC_URL: str = "https://cdn.bsky.app/img/avatar/plain/did:plc:x/abc@jpeg"
+
+priv fn pic_hosts() -> Vec<str> { ["cdn.bsky.app", "*.fbcdn.net"] }
+
+priv fn pic_refused(url: str) -> bool { (try picture_target(url, pic_hosts().view_of())) is .Err(.NotAllowed) }
+
+priv fn pic_png(extra: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x89PNG\x0d\x0a\x1a\x0a")
+    for _ in 0..extra { out.push_byte(7) }
+    out.view_of().to_vec()
+}
+
+priv fn pic_solid(side: u32, shade: u8) -> Picture {
+    Picture { width: side, height: side, rgba: Vec.filled(side.to_u64() * side.to_u64() * 4, shade) }
+}
+
+priv fn pic_ask(author: str, urgent: bool) -> PictureAsk { PictureAsk { account: "sky", author: author.clone(), hosts: pic_hosts(), urgent } }
+
+priv fn pic_url(n: u64) -> PictureSource { .Url("https://cdn.bsky.app/${n}.png") }
+
+/// Wants, reads and stores picture `n`.
+priv fn pic_load(mut c: PictureCache, n: u64, side: u32, now: u64) -> str needs { std.test.Asserts } {
+    let ask = pic_ask("author-${n}", true)
+    let _ = c.want(pic_url(n), ask, now)
+    let .Some(job) = c.claim() else { assert false; return "" }
+    c.finish(job.id, .Ok(pic_solid(side, (n % 250).to_u8())), now)
+    c.want(pic_url(n), ask, now).key
+}
+
+test "social pictures: only plain HTTPS addresses on allowed hosts pass" {
+    let hosts = pic_hosts()
+    assert picture_target(PIC_URL, hosts.view_of())?.host == "cdn.bsky.app"
+    assert picture_target("https://CDN.bsky.app:443?a=1", hosts.view_of())?.url == "https://cdn.bsky.app/?a=1"
+    assert picture_target("https://scontent.xx.fbcdn.net/a.jpg?_nc=1&oh=2", hosts.view_of())?.host == "scontent.xx.fbcdn.net"
+    for url in ["http://cdn.bsky.app/a", "HTTPS://cdn.bsky.app/a", "//cdn.bsky.app/a", "file:///etc/passwd", "data:image/png,x", "", "too-long",
+        "https://evil.example/a", "https://cdn.bsky.app.evil.example/a", "https://evilcdn.bsky.app/a", "https://fbcdn.net/a", "https://xfbcdn.net/a",
+        "https://.fbcdn.net/a", "https://cdn.bsky.app./a", "https://cdn.bsky.app:8443/a", "https://cdn.bsky.app:/a", "https:///a",
+        "https://cdn.bsky.app@evil.example/a", "https://evil.example@cdn.bsky.app/a", "https://user:pw@cdn.bsky.app/a",
+        "https://evil.example\\@cdn.bsky.app/a", "https://evil.example#@cdn.bsky.app/a", "https://cdn.bsky.app/a#b", "https://cdn%2ebsky.app/a",
+        "https://cdn.bsky.app/a b", "https://cdn.bsky.app/a\r\nHost: x", "https://cdn.bsky.app/\u{e9}", "https://cdn.bsky\u{3002}app/a"] {
+        assert pic_refused(url)
+    }
+    assert pic_refused("https://cdn.bsky.app/${std.text.repeat("a", 1_024)}")
+}
+
+test "social pictures: no spelling of an IP address or local name passes, even if the operator lists it" {
+    for host in ["127.0.0.1", "10.0.0.1", "169.254.169.254", "2130706433", "0x7f000001", "0x7f.0.0.1", "0177.0.0.1", "127.1", "127.0.0.0x1",
+        "[::1]", "[::ffff:127.0.0.1]", "[fd00::1]", "[fe80::1%25en0]", "::1", "localhost", "a.localhost", "printer.local",
+        "metadata.google.internal", "router.lan", "1.0.0.127.in-addr.arpa", "8.8.8.8"] {
+        assert !picture_host_rule(host)
+        let own: Vec<str> = [host.clone()]
+        assert (try picture_target("https://${host}/a", own.view_of())) is .Err(.NotAllowed)
+    }
+    assert !picture_host_rule("*") && !picture_host_rule("*.com") && !picture_host_rule("*.*.com") && !picture_host_rule("CDN.example.org")
+    assert picture_host_rule("*.example.org") && picture_host_rule("xn--bcher-kva.example")
+}
+
+priv layer PicPrivateNames: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        match host {
+            "a.fbcdn.net" => ["127.0.0.1"]
+            "b.fbcdn.net" => ["10.1.2.3"]
+            "c.fbcdn.net" => ["169.254.169.254"]
+            "d.fbcdn.net" => ["::1"]
+            "e.fbcdn.net" => ["::ffff:192.168.0.1"]
+            "f.fbcdn.net" => ["fd00::1"]
+            "g.fbcdn.net" => ["fe80::1"]
+            "h.fbcdn.net" => ["100.64.0.1"]
+            "i.fbcdn.net" => ["0.0.0.0"]
+            "j.fbcdn.net" => ["172.16.0.9"]
+            // One good answer does not excuse a bad one.
+            "k.fbcdn.net" => ["93.184.216.34", "127.0.0.1"]
+            "l.fbcdn.net" => ["64:ff9b::a00:1"]
+            _ => fail http.FetchError.NoAddress { host: host.clone() }
+        }
+    }
+}
+
+test "social pictures: a name that leads to a private address is refused before any connection" {
+    // No layer here can open a socket to a server: a dial would be a different fault.
+    provide { PicPrivateNames, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
+        http.ClientFetch(social_https_config()) } {
+        for letter in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"] {
+            let target = picture_target("https://${letter}.fbcdn.net/a.png", pic_hosts().view_of())?
+            assert (try read_picture(target, pic_hosts().view_of(), picture_deadline())) is .Err(.PrivateAddress)
+        }
+        let lost = picture_target("https://z.fbcdn.net/a.png", pic_hosts().view_of())?
+        assert (try read_picture(lost, pic_hosts().view_of(), picture_deadline())) is .Err(.Unreachable)
+    }
+}
+
+priv fn pic_reply(url: str, status: u16, location: str) needs { http.ClientStubCtrl } {
+    let headers = http.ClientHeaders.new()
+    let _ = try headers.set("Location", location)
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Url { url: url.clone() }, status, move headers, []))
+}
+
+test "social pictures: a redirect obeys the same rules and never leaves the allowed hosts" {
+    let hosts = pic_hosts()
+    let first = picture_target("https://cdn.bsky.app/a", hosts.view_of())?
+    for bad in ["http://cdn.bsky.app/b", "https://127.0.0.1/b", "https://[::1]/b", "https://169.254.169.254/latest/meta-data", "https://evil.example/b",
+        "//evil.example/b", "https://cdn.bsky.app@10.0.0.1/", "b.png", ""] {
+        provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            pic_reply("https://cdn.bsky.app/a", 302, bad)
+            assert (try read_picture(first, hosts.view_of(), picture_deadline())).is_err()
+            assert http.ClientStubCtrl.requests().len() == 1
+        }
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        pic_reply("https://cdn.bsky.app/a", 301, "/b?x=1")
+        pic_reply("https://cdn.bsky.app/b?x=1", 307, "https://s.fbcdn.net/c")
+        http.ClientStubCtrl.on_bytes(.Get, .Url { url: "https://s.fbcdn.net/c" }, 200, pic_png(4))
+        assert read_picture(first, hosts.view_of(), picture_deadline())?.len() == 12
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3 && sent[0].headers.get("Authorization") is .None && sent[2].max_response_bytes == PICTURE_MAX_BYTES
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        pic_reply("https://cdn.bsky.app/a", 302, "/a")
+        assert (try read_picture(first, hosts.view_of(), picture_deadline())) is .Err(.TooManyRedirects)
+        assert http.ClientStubCtrl.requests().len() == PICTURE_MAX_REDIRECTS + 1
+    }
+}
+
+test "social pictures: size, time and signature are enforced whatever the server says" {
+    let hosts = pic_hosts()
+    let target = picture_target("https://cdn.bsky.app/a", hosts.view_of())?
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_bytes(.Get, .Any, 200, pic_png(PICTURE_MAX_BYTES))
+        assert (try read_picture(target, hosts.view_of(), picture_deadline())) is .Err(.TooLarge)
+        // No time is left, so nothing is sent.
+        assert (try read_picture(target, hosts.view_of(), std.sys.Clock.now())) is .Err(.Timeout)
+        assert http.ClientStubCtrl.requests().len() == 1
+    }
+    for text in ["<html>", "<svg xmlns='http://www.w3.org/2000/svg'/>", "", "GIF8", "II*\u{0}aaaa", "BMxxxx"] {
+        provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let headers = http.ClientHeaders.new()
+            headers.set("Content-Type", "image/png")?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Any, 200, move headers, std.bytes.of_str(text)))
+            assert (try read_picture(target, hosts.view_of(), picture_deadline())) is .Err(.NotAPicture)
+        }
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Any, 404, "gone")
+        assert (try read_picture(target, hosts.view_of(), picture_deadline())) is .Err(.Http { status: 404 })
+    }
+    assert picture_kind(b"GIF89a") == .Some(.Gif) && picture_kind(b"\xff\xd8\xff\xe0") == .Some(.Jpeg)
+    assert picture_kind(b"RIFF1234WEBP") == .Some(.Webp) && picture_kind(b"RIFF1234WAVE") is .None
+}
+
+test "social pictures: each platform names its pictures and chat text never does" {
+    let now = Timestamp.new(LIVE_NOW)
+    let sky = SocialPlace.Bluesky { post: "at://did:plc:abc/app.bsky.feed.post/3k" }
+    let read = live_parse(sky, "{\"thread\":{\"post\":{\"uri\":\"at://root\"},\"replies\":[{\"post\":{\"uri\":\"at://r1\",\"author\":{\"did\":\"did:plc:x\",\"handle\":\"bo.test\",\"avatar\":\"https://cdn.bsky.app/me\"},\"record\":{\"text\":\"\"},\"embed\":{\"$$type\":\"app.bsky.embed.images#view\",\"images\":[{\"fullsize\":\"https://cdn.bsky.app/1\"},{\"fullsize\":\"https://cdn.bsky.app/2\"}]}}}]}}", LIVE_NOW)?
+    // A reply that is only a photo is still a message.
+    assert read.messages.len() == 1 && read.messages[0].body.is_empty()
+    assert read.messages[0].pictures.avatar == .Some(.Url("https://cdn.bsky.app/me")) && read.messages[0].pictures.photos.len() == 2
+    let tube = live_parse(SocialPlace.YouTube { live_chat_id: "chat" }, "{\"items\":[{\"id\":\"m\",\"snippet\":{\"type\":\"textMessageEvent\",\"displayMessage\":\"see https://cdn.bsky.app/x\"},\"authorDetails\":{\"channelId\":\"UC1\",\"displayName\":\"Ana\",\"profileImageUrl\":\"https://yt3.ggpht.com/a\"}}]}", LIVE_NOW)?
+    assert tube.messages[0].pictures == SocialPictures { avatar: .Some(.Url("https://yt3.ggpht.com/a")) }
+    let page = live_parse(SocialPlace.Facebook { object: "1", version: "v23.0" }, "{\"data\":[{\"id\":\"c1\",\"message\":\"Hi\",\"from\":{\"id\":\"9\",\"name\":\"Cy\",\"picture\":{\"data\":{\"url\":\"https://platform-lookaside.fbsbx.com/p\"}}},\"attachment\":{\"type\":\"photo\",\"media\":{\"image\":{\"src\":\"https://scontent.xx.fbcdn.net/p.jpg\"}}}}]}", LIVE_NOW)?
+    assert page.messages[0].pictures.avatar.is_some() && page.messages[0].pictures.photos == [PictureSource.Url("https://scontent.xx.fbcdn.net/p.jpg")]
+    let chat = SocialChat.open(SocialPlace.Twitch { channel: "show", login: "bot" }, "main", now).get()?
+    let step = chat.receive("@id=a;user-id=77;emotes=25:0-4,6-10/../x.y:1-2/emotesv2_ab:12-14 :ana!a@a PRIVMSG #show :Kappa https://evil.example/x.png\r\n", now)
+    assert step.read.messages[0].pictures.avatar == .Some(.TwitchUser("77"))
+    assert step.read.messages[0].pictures.photos == [PictureSource.Url("https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/3.0"),
+        .Url("https://static-cdn.jtvnw.net/emoticons/v2/emotesv2_ab/default/dark/3.0")]
+    for photo in step.read.messages[0].pictures.photos {
+        assert photo is .Url(url) && (try picture_target(url, SocialPlace.Twitch { channel: "a", login: "b" }.picture_hosts().view_of())).is_ok()
+    }
+    let long = picture_source(.Some("https://cdn.bsky.app/${std.text.repeat("a", 2_000)}")).get()?
+    let c = PictureCache.new(PictureLimits {})
+    assert c.want(long, pic_ask("a", false), 0).state == .Blocked && c.entry_count() == 0
+}
+
+test "social pictures: the Twitch token goes to Twitch alone and the application is asked for once" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://id.twitch.tv/oauth2/validate" }, 200, "{\"client_id\":\"app1\",\"login\":\"bot\"}")
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://api.twitch.tv/helix/users?id=77" }, 200, "{\"data\":[{\"id\":\"77\",\"profile_image_url\":\"https://static-cdn.jtvnw.net/me.png\"}]}")
+        let client: str = ""
+        for _ in 0..2 {
+            assert twitch_picture_url("77", .Some("oauth:tok"), mut client, picture_deadline())? == "https://static-cdn.jtvnw.net/me.png"
+        }
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3 && client == "app1" && sent[0].headers.get("Authorization") == .Some("OAuth tok")
+        assert sent[1].headers.get("Client-Id") == .Some("app1") && sent[1].headers.get("Authorization") == .Some("Bearer tok")
+        assert (try twitch_picture_url("7&x=1", .Some("tok"), mut client, picture_deadline())) is .Err(.NotAllowed)
+        assert (try twitch_picture_url("77", .None, mut client, picture_deadline())) is .Err(.Denied)
+        assert http.ClientStubCtrl.requests().len() == 3
+    }
+}
+
+test "social pictures: equal pixels are kept once and the least used go first" {
+    let c = PictureCache.new(PictureLimits { max_bytes: 3 * 16 * 16 * 4 })
+    let one = pic_load(mut c, 1, 16, 0)
+    let two = pic_load(mut c, 2, 16, 0)
+    assert one != two && one.len() == 64 && c.bytes() == 2_048
+    // Author 251 has the same shade as author 1.
+    assert pic_load(mut c, 251, 16, 0) == one && c.picture_count() == 2 && c.bytes() == 2_048
+    let three = pic_load(mut c, 3, 16, 0)
+    assert c.want(pic_url(1), pic_ask("author-1", false), 0).key == one
+    let four = pic_load(mut c, 4, 16, 0)
+    assert c.picture(two) is .None && c.picture(one).is_some() && c.picture(three).is_some() && c.picture(four).is_some()
+    assert c.bytes() == 3_072
+    // A page waits for a dropped picture; a message on air does not.
+    assert c.want(pic_url(2), pic_ask("author-2", false), 1).state == .Pending && c.waiting_count() == 0
+    assert c.want(pic_url(2), pic_ask("author-2", true), 1).state == .Pending && c.waiting_count() == 1
+}
+
+test "social pictures: a pinned picture outlives a flood of others until it is let go" {
+    let c = PictureCache.new(PictureLimits { max_bytes: 2 * 16 * 16 * 4 })
+    let held = pic_load(mut c, 1, 16, 0)
+    c.pin([held.clone()])
+    for n in 2..40u64 { let _ = pic_load(mut c, n, 16, n) }
+    assert c.picture(held) == .Some(pic_solid(16, 1)) && c.bytes() <= 2_048
+    // One too large for what is not pinned drops nothing.
+    let count = c.picture_count()
+    assert pic_load(mut c, 60, 20, 50).is_empty() && c.picture_count() == count
+    c.pin([])
+    for n in 40..43u64 { let _ = pic_load(mut c, n, 16, n) }
+    assert c.picture(held) is .None
+}
+
+test "social pictures: failures are remembered, retried later and later, and blocks stay longest" {
+    let c = PictureCache.new(PictureLimits {})
+    let ask = pic_ask("a", false)
+    let now: u64 = 0
+    for wait in [30_000u64, 60_000, 120_000] {
+        assert c.want(pic_url(1), ask, now).state == .Pending
+        let job = c.claim().get()?
+        assert c.want(pic_url(1), ask, now).state == .Pending && c.claim() is .None
+        c.finish(job.id, .Err(.Timeout), now)
+        assert c.want(pic_url(1), ask, now + wait - 1).state == .Failed && c.waiting_count() == 0
+        now += wait
+    }
+    let _ = c.want(pic_url(2), ask, 0)
+    let job = c.claim().get()?
+    c.finish(job.id, .Err(.PrivateAddress), 0)
+    assert c.want(pic_url(2), ask, 899_999).state == .Blocked && c.waiting_count() == 0
+    // Pixels that do not match their size are not kept.
+    let _ = c.want(pic_url(3), ask, 0)
+    c.finish(c.claim().get()?.id, .Ok(Picture { width: 4, height: 4, rgba: [1, 2, 3] }), 0)
+    assert c.want(pic_url(3), ask, 1).state == .Failed && c.bytes() == 0
+}
+
+test "social pictures: a flood is held to its author's share, everybody's share and a short queue" {
+    let c = PictureCache.new(PictureLimits { max_entries: 50, max_waiting: 30, per_author: 10, per_minute: 40 })
+    for n in 0..5_000u64 { assert c.want(pic_url(n), pic_ask("loud", false), 0).state == .Pending }
+    assert c.waiting_count() == 10
+    for n in 5_000..10_000u64 { let _ = c.want(pic_url(n), pic_ask("a-${n}", false), 0) }
+    assert c.waiting_count() == 30 && c.entry_count() <= 50
+    // The message on air passes them all.
+    let _ = c.want(pic_url(99_999), pic_ask("loud", true), 0)
+    assert c.claim().get()?.source == pic_url(99_999)
+    let reads: u64 = 0
+    while c.claim() is .Some(job) {
+        reads += 1
+        c.finish(job.id, .Err(.Timeout), 0)
+        let _ = c.want(pic_url(20_000 + reads), pic_ask("b-${reads}", false), 0)
+    }
+    assert reads == 40 && c.entry_count() <= 50
+    assert c.want(pic_url(7), pic_ask("loud", false), 60_000).state == .Pending && c.waiting_count() == 1
+}
+
+priv fn pic_serve(listener: std.os.Fd, replies: Vec<Vec<u8>>) -> u64 needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000u64
+    let served: u64 = 0
+    while served < replies.len() && std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        if move got is .Ok(peer) {
+            defer std.sys.Net.close_quiet(move peer)
+            let seen = std.bytes.Bytes.new()
+            while std.sys.Clock.now() < deadline && !(seen.view_of().to_str() ?? "").contains("\r\n\r\n") {
+                let _ = try std.sys.Net.recv_upto(peer, mut seen, 1_024)
+                std.tasks.sleep(std.time.millis(1)) ?? ()
+            }
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(replies[served].view_of())
+            let at: u64 = 0
+            while at < out.len() && std.sys.Clock.now() < deadline {
+                let n = std.sys.Net.send_from(peer, out, at) ?? 0u64
+                at += n
+                if n == 0 { std.tasks.sleep(std.time.millis(1)) ?? () }
+            }
+            served += 1
+        } else { std.tasks.sleep(std.time.millis(1)) ?? () }
+    }
+    served
+}
+
+priv fn pic_answer(head: str, body: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${head}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body.view_of())
+    out.view_of().to_vec()
+}
+
+test "social pictures: loopback server: real bytes arrive, a redirect inward and an endless body do not" {
+    // Only this client may use cleartext and a private address. The first
+    // target is built by hand because no allow-list could name it.
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let target = PictureTarget { url: "http://127.0.0.1:${port}/a", host: "127.0.0.1" }
+        let hosts = pic_hosts()
+        let replies: Vec<Vec<u8>> = [pic_answer("200 OK\r\nContent-Type: text/html", pic_png(5_000))
+            pic_answer("302 Found\r\nLocation: http://127.0.0.1:${port}/admin", [])
+            pic_answer("200 OK\r\nContent-Type: image/png", std.bytes.of_str("<html>no</html>"))
+            std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\nConnection: close\r\n\r\n")]
+        scope {
+            let server = fork { pic_serve(listener, replies) }
+            let results: Vec<Result<Vec<u8>, PictureFault>> = []
+            provide { http.DnsLookup, http.ClientFetch(cfg) } {
+                for _ in 0..4 { results.push(try read_picture(target, hosts.view_of(), picture_deadline())) }
+            }
+            let served = server.join_ok()
+            assert served == 4
+            assert results[0] is .Ok(bytes) && bytes == pic_png(5_000)
+            assert results[1] is .Err(.NotAllowed) && results[2] is .Err(.NotAPicture) && results[3] is .Err(.TooLarge)
+        }
+        // The client the daemon uses does not even connect.
+        provide { http.DnsLookup, http.ClientFetch(social_https_config()) } {
+            assert (try read_picture(target, hosts.view_of(), picture_deadline())) is .Err(.NotAllowed)
+            let inward = PictureTarget { url: "https://127.0.0.1:${port}/a", host: "127.0.0.1" }
+            assert (try read_picture(inward, hosts.view_of(), picture_deadline())) is .Err(.PrivateAddress)
+        }
+        let extra = false
+        if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(peer) {
+            std.sys.Net.close_quiet(move peer)
+            extra = true
+        }
+        assert !extra
+    }
+}

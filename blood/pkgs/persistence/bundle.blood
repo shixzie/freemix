@@ -121,7 +121,10 @@ pub fn save_project_at(root: str, project: freemix.model.Project, sequence: u64,
         .None => ensure_dir(root)?,
     }
     ensure_dir(root)?
+    let first = !path_exists(manifest_path(root))?
     publish_private(manifest_path(root), bytes)?
+    // The caller may have just made the bundle's folder.
+    if first { sync_folder(path_parent(root))? }
     clear_autosave_directory(root)?
 }
 

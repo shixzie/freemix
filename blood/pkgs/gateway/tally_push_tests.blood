@@ -1,0 +1,409 @@
+namespace freemix.gateway
+
+// The hub is told the time. The page and its addresses run through the real
+// gateway; `apps/freemixd` tests the stream over a reactor.
+
+priv fn tt_row(input: u64, name: str, program: bool, preview: bool) -> TallyRow {
+    TallyRow { input, name: name.clone(), program, preview }
+}
+
+priv fn tt_join(session: str, focus: u64 = 0, last: str = "") -> TallyJoin {
+    TallyJoin {
+        session: session.clone(), token: "secret+key", caller: freemix.ingress.CallerContext { role: .Viewer, principal_id: 1, session_id: 1 },
+        until_ms: 1_000_000, focus, last: last.clone(),
+    }
+}
+
+priv fn tt_hub() -> TallyHub { TallyHub { run: "r" } }
+
+/// Admits a page and gives it the stream `request`.
+priv fn tt_open(mut hub: TallyHub, join: TallyJoin, request: u64, now_ms: u64) -> bool {
+    tally_offer(mut hub, join, now_ms) && tally_claim(mut hub, request)
+}
+
+/// One turn of the server: what this stream would write.
+priv fn tt_turn(mut hub: TallyHub, request: u64, now_ms: u64) -> (http.PullStep, str) {
+    let out = std.bytes.Bytes.new()
+    let step = tally_step(mut hub, request, now_ms, mut out)
+    (step, std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn tt_text(mut hub: TallyHub, request: u64, now_ms: u64) -> str {
+    let (_, text) = tt_turn(mut hub, request, now_ms)
+    text
+}
+
+test "web tally: a stream starts with the newest state and sends each change once" {
+    let hub = tt_hub()
+    assert tt_open(mut hub, tt_join("a"), 7, 100)
+    // Nothing is claimed before the show was read.
+    assert tt_text(mut hub, 7, 100) == "retry: 1000\n\n"
+    assert tt_text(mut hub, 7, 101) == ""
+    tally_publish(mut hub, .Some([tt_row(1, "Cam \"A\"\n", true, false), tt_row(2, "Cam B", false, true)]), 110)
+    let first = tt_text(mut hub, 7, 110)
+    assert first.contains("event: state\n") && first.contains("id: r-0-${hub.version}\n") && first.ends_with("\n\n")
+    assert first.contains("\"inputs\":[{\"id\":1,\"name\":\"Cam \\\"A\\\"\\n\",\"light\":\"program\"},{\"id\":2,\"name\":\"Cam B\",\"light\":\"preview\"}],\"more\":false")
+    assert tt_text(mut hub, 7, 111) == ""
+    // The same rows again are no change; a cut is.
+    let version = hub.version
+    tally_publish(mut hub, .Some([tt_row(1, "Cam \"A\"\n", true, false), tt_row(2, "Cam B", false, true)]), 120)
+    assert hub.version == version && tt_text(mut hub, 7, 121) == ""
+    tally_publish(mut hub, .Some([tt_row(1, "Cam \"A\"\n", false, true), tt_row(2, "Cam B", true, true)]), 130)
+    let cut = tt_text(mut hub, 7, 130)
+    assert cut.contains("\"light\":\"preview\"},{\"id\":2,\"name\":\"Cam B\",\"light\":\"program\"}") && !cut.contains("retry")
+}
+
+test "web tally: a page of one input hears nothing about the others" {
+    let hub = tt_hub()
+    assert tt_open(mut hub, tt_join("a", 2), 7, 100)
+    tally_publish(mut hub, .Some([tt_row(1, "Secret guest", true, false), tt_row(2, "Cam B", false, false)]), 100)
+    let first = tt_text(mut hub, 7, 100)
+    assert first.contains("\"inputs\":[{\"id\":2,\"name\":\"Cam B\",\"light\":\"idle\"}]") && !first.contains("Secret")
+    tally_publish(mut hub, .Some([tt_row(1, "Secret guest", false, false), tt_row(2, "Cam B", false, false)]), 110)
+    assert tt_text(mut hub, 7, 110) == ""
+    // Removed from the show: known, but not there.
+    tally_publish(mut hub, .Some([tt_row(1, "Secret guest", true, false)]), 120)
+    assert tt_text(mut hub, 7, 120).contains("\"inputs\":[],")
+}
+
+test "web tally: a resumed page is told that its state still holds or gets the newest one" {
+    let hub = tt_hub()
+    assert tt_open(mut hub, tt_join("watcher"), 1, 100)
+    tally_publish(mut hub, .Some([tt_row(1, "A", true, false)]), 100)
+    let id = tally_frame_id("r", 0, hub.version)
+    assert tt_open(mut hub, tt_join("a", 0, id), 2, 110)
+    let same = tt_text(mut hub, 2, 110)
+    assert same.contains("event: same\n") && same.contains("id: ${id}\n") && !same.contains("inputs")
+    for (request, last) in [(3u64, tally_frame_id("r", 0, hub.version - 1)), (4, tally_frame_id("older", 0, hub.version)),
+        (5, tally_frame_id("r", 1, hub.version)), (6, "x")] {
+        assert tt_open(mut hub, tt_join("s${request}", 0, last), request, 110)
+        assert tt_text(mut hub, request, 110).contains("event: state\n")
+    }
+}
+
+test "web tally: a slow reader gets few frames and then only the newest state" {
+    let hub = tt_hub()
+    assert tt_open(mut hub, tt_join("slow"), 1, 100)
+    assert tt_open(mut hub, tt_join("quick"), 2, 100)
+    let quick_id = hub.viewers[1].id
+    let slow: Vec<str> = []
+    let quick: u64 = 0
+    for n in 0..500 {
+        let now = 100 + n
+        tally_publish(mut hub, .Some([tt_row(1, "take ${n}", n % 2 == 0, false)]), now)
+        let text = tt_text(mut hub, 1, now)
+        if !text.is_empty() { slow.push(text) }
+        if !tt_text(mut hub, 2, now).is_empty() { quick += 1 }
+        assert tally_ack(mut hub, "quick", quick_id, hub.viewers[1].sent, now)
+    }
+    // One reader does not hold up the other, and nothing piled up for it.
+    assert quick == 500 && slow.len() == TALLY_WINDOW && slow[3].contains("take 3")
+    let id = hub.viewers[0].id
+    assert tally_ack(mut hub, "slow", id, TALLY_WINDOW, 600)
+    let next = tt_text(mut hub, 1, 600)
+    assert next.contains("take 499") && !next.contains("take 498")
+    assert std.text.split(next, "event: ").len() == 2
+}
+
+test "web tally: a page that confirms nothing is dropped and one that does stays" {
+    let hub = tt_hub()
+    assert tt_open(mut hub, tt_join("dead"), 1, 0)
+    assert tt_open(mut hub, tt_join("alive"), 2, 0)
+    let id = hub.viewers[1].id
+    let ended: u64 = 0
+    let now: u64 = 0
+    while now < 60_000 {
+        now += 100
+        tally_publish(mut hub, .Some([tt_row(1, "A", false, false)]), now)
+        if ended == 0 {
+            let (step, _) = tt_turn(mut hub, 1, now)
+            if step is .Abort { ended = now }
+        }
+        let (step, _) = tt_turn(mut hub, 2, now)
+        assert step is .Wait
+        assert tally_ack(mut hub, "alive", id, hub.viewers[hub.viewers.len() - 1].sent, now)
+    }
+    assert ended >= TALLY_ACK_MS && ended <= TALLY_ACK_MS + 200
+    assert hub.viewers.len() == 1 && hub.viewers[0].id == id
+    // Only its own sign-in confirms, and only what was sent.
+    assert !tally_ack(mut hub, "dead", id, 1, now) && !tally_ack(mut hub, "alive", id, 1_000_000, now) && !tally_ack(mut hub, "alive", 99, 1, now)
+}
+
+test "web tally: pages are capped for one sign-in and for all" {
+    let hub = tt_hub()
+    for n in 1..MAX_TALLY_PAGES + 2 { assert tt_open(mut hub, tt_join("a"), n, 0) }
+    // The oldest page of the same sign-in made room.
+    assert hub.viewers.len() == MAX_TALLY_PAGES && tally_find(hub, 1) is .None && tally_find(hub, 2) is .Some(_)
+    let (gone, _) = tt_turn(mut hub, 1, 1)
+    assert gone is .Done
+    let request: u64 = 100
+    while hub.viewers.len() < MAX_TALLY_VIEWERS {
+        assert tt_open(mut hub, tt_join("s${request}"), request, 0)
+        request += 1
+    }
+    assert !tally_room(hub, "late") && !tt_open(mut hub, tt_join("late"), 999, 0) && hub.viewers.len() == MAX_TALLY_VIEWERS
+    // A full house still lets a signed-in person move from page to page.
+    assert tt_open(mut hub, tt_join("a"), 1_000, 0) && hub.viewers.len() == MAX_TALLY_VIEWERS
+    tally_leave(mut hub, 100)
+    assert tt_open(mut hub, tt_join("late"), 999, 0)
+    // An offer that no stream took holds no place.
+    tally_leave(mut hub, 999)
+    assert tally_offer(mut hub, tt_join("x"), 0) && tt_open(mut hub, tt_join("y"), 1_001, 0)
+    assert hub.viewers.len() == MAX_TALLY_VIEWERS && !(hub.viewers.any { v => v.join.session == "x" })
+}
+
+test "web tally: an unreadable or old show turns every light unknown and comes back in full" {
+    let hub = tt_hub()
+    assert tt_open(mut hub, tt_join("a"), 1, 100)
+    tally_publish(mut hub, .Some([tt_row(1, "A", true, false)]), 100)
+    assert tt_text(mut hub, 1, 100).contains("\"light\":\"program\"")
+    tally_publish(mut hub, .None, 110)
+    let lost = tt_text(mut hub, 1, 110)
+    assert lost.contains("event: unknown\n") && !lost.contains("program") && !lost.contains("\nid:")
+    assert tt_text(mut hub, 1, 111) == ""
+    tally_publish(mut hub, .Some([tt_row(1, "A", true, false)]), 120)
+    assert tt_text(mut hub, 1, 120).contains("\"light\":\"program\"")
+    // The show stops being read at all.
+    assert tt_text(mut hub, 1, 120 + TALLY_FRESH_MS).contains("event: unknown\n")
+    // After an empty house the last board is not passed off as current.
+    tally_leave(mut hub, 1)
+    assert tt_open(mut hub, tt_join("b"), 2, 125)
+    assert !tt_text(mut hub, 2, 125).contains("program")
+}
+
+test "web tally: a quiet stream has a heartbeat well within the page's patience" {
+    let hub = tt_hub()
+    assert tt_open(mut hub, tt_join("a"), 1, 1_000)
+    let id = hub.viewers[0].id
+    let last: u64 = 1_000
+    let beats: u64 = 0
+    for n in 0..1_000 {
+        let now = 1_000 + n * 10
+        tally_publish(mut hub, .Some([tt_row(1, "A", true, false)]), now)
+        let text = tt_text(mut hub, 1, now)
+        if text.is_empty() { continue }
+        assert now - last <= TALLY_BEAT_MS + 10
+        if n > 0 {
+            assert std.text.starts_with(text, ": beat\nevent: beat\n") && !text.contains("inputs")
+            beats += 1
+        }
+        last = now
+        assert tally_ack(mut hub, "a", id, hub.viewers[0].sent, now)
+    }
+    assert beats >= 5 && TALLY_BEAT_MS * 2 < freemix.webui.TALLY_PAGE_SILENCE_MS
+}
+
+test "web tally: sign-out, expiry and shutdown end a stream with a reason" {
+    let hub = tt_hub()
+    for n in 1..4 { assert tt_open(mut hub, tt_join(if n == 3 { "b" } else { "a" }), n, 0) }
+    tally_publish(mut hub, .Some([tt_row(1, "A", true, false)]), 0)
+    tally_sign_out(mut hub, "a")
+    for n in 1..3 {
+        let (step, text) = tt_turn(mut hub, n, 1)
+        assert step is .Done && text.contains("signed_out") && !text.contains("program")
+    }
+    assert tally_check(mut hub, 3, 10) is .None && tally_check(mut hub, 3, TALLY_CHECK_MS) is .Some(_)
+    assert tally_check(mut hub, 3, TALLY_CHECK_MS + 1) is .None
+    assert tally_check(mut hub, 3, 1_000_000) is .None
+    assert tt_text(mut hub, 3, 1_000_000).contains("signed_out") && hub.viewers.is_empty()
+    assert tt_open(mut hub, tt_join("c"), 4, 0)
+    hub.closed = true
+    let (step, text) = tt_turn(mut hub, 4, 1)
+    assert step is .Done && text.contains("stopping") && !tally_room(hub, "c")
+}
+
+test "web tally: one frame stays bounded with many long names" {
+    let long: str = ""
+    for _ in 0..500 { long.push("字") }
+    let rows: Vec<TallyRow> = []
+    for n in 1..2_000 { rows.push(tt_row(n, long, false, false)) }
+    let state = tally_state(rows.view_of(), 0)
+    assert state.len() < TALLY_FRAME_BYTES + 64 && state.ends_with("],\"more\":true")
+    // The page of one input still finds it.
+    assert tally_state(rows.view_of(), 1_999).contains("\"id\":1999") && tally_short_name(long).len() == TALLY_NAME_CHARS * 3
+}
+
+test "web tally: addresses name one input or nothing" {
+    assert tally_path_input("/tally/7") == .Some(7) && tally_path_input("/tally/18446744073709551615") == .Some(std.u64.MAX)
+    for bad in ["/tally", "/tally/", "/tally/0", "/tally/-1", "/tally/7/", "/tally/7a", "/tally/events", "/tally/18446744073709551616",
+        "/tally/000000000000000000007"] { assert tally_path_input(bad) is .None }
+}
+
+priv fn tt_policy(res: http.TestRes) -> str { res.header("Content-Security-Policy") ?? "" }
+
+/// Text of the only script that contains `mark`.
+priv fn tt_script(html: str, mark: str) -> str {
+    for part in std.text.split(html, "<script>") {
+        let text = std.text.split(part, "</script>")[0].clone()
+        if text.contains(mark) && !text.contains("<!doctype") { return text }
+    }
+    ""
+}
+
+test "web tally: the page is self-contained, scripted under its own hash and needs a sign-in" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable,
+        TallyDesk.Live, WebPreviews.Live } {
+        provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let door = server.get("/tally/3")
+            assert door.status == 200 && !door.body_text()?.contains("id='tally'")
+            let login = server.call(post("/login", extract(door, CHALLENGE), "token=read-only&csrf=${csrf_value(door)}&page=%2Ftally&live=1&follow=3"))
+            assert login.header("Location") == .Some("/tally?lang=en&live=1&input=3")
+            let jar = extract(login, COOKIE)
+            for path in ["/tally/3", "/tally?input=3", "/tally", "/tally/3?lang=es"] {
+                let page = server.call(get(path, jar))
+                let html = page.body_text()?
+                assert page.status == 200 && html.contains("data-focus='${if path == "/tally" { "0" } else { "3" }}'")
+                assert !html.contains("http-equiv='refresh'") && !html.contains("http://") && !html.contains("https://") && !html.contains(" src=")
+                // The first paint knows nothing, so it shows no color.
+                assert html.contains("class='tally lost'") && !html.contains("class='tally program'")
+                let script = tt_script(html, "EventSource")
+                assert script == freemix.webui.tally_page_script()
+                let policy = tt_policy(page)
+                assert policy.contains("default-src 'none'") && policy.contains("connect-src 'self'")
+                assert policy.contains("script-src 'sha256-${std.enc.base64_str(std.crypto.sha256(script), .Standard)}'") && !policy.contains("script-src 'unsafe")
+            }
+            let plain = server.call(get("/tally/3?plain=1", jar))
+            assert plain.body_text()?.contains("http-equiv='refresh'") && !plain.body_text()?.contains("EventSource")
+            // Other pages gained no right to run or connect to anything.
+            let other = tt_policy(server.call(get("/operator", jar)))
+            assert !other.contains("script-src") && !other.contains("connect-src")
+        } }
+    }
+}
+
+test "web tally: the stream refuses strangers, other sites, wrong methods and a full house" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable,
+        TallyDesk.Live, WebPreviews.Live } {
+        provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "read-only"), COOKIE)
+            assert server.get("/tally/events").status == 401 && server.call(get("/tally/events", "${COOKIE}=forged")).status == 401
+            for (name, value) in [("Sec-Fetch-Site", "cross-site"), ("Sec-Fetch-Site", "same-site"), ("Origin", "https://evil.test"), ("Host", "evil.test")] {
+                let status = server.call(get("/tally/events", jar).header(name, value)).status
+                assert status == 403 || status == 401
+            }
+            assert TallyDesk.viewers() == 0
+            assert server.call(post("/tally/events", jar, "")).status == 405
+            assert server.call(get("/tally/events?check=1", jar)).status == 204 && TallyDesk.viewers() == 0
+            // Without the stream layer the answer is empty and says nothing.
+            let bare = server.call(get("/tally/events?input=3", jar))
+            assert bare.status == 200 && bare.body_text()? == "" && bare.header("Content-Type") == .Some("text/event-stream")
+            assert TallyDesk.viewers() == 1 && TallyDesk.claim(77) && !TallyDesk.claim(78)
+
+            // Confirmations need the form key of the same sign-in.
+            let key = csrf_value(server.call(get("/operator", jar)))
+            TallyDesk.publish(.Some([tt_row(3, "Cam", true, false)]), 1)
+            let out = std.bytes.Bytes.new()
+            assert TallyDesk.step(77, 1, mut out) is .Wait
+            assert server.call(post("/tally/seen", jar, "csrf=bad&viewer=1&n=1")).status == 403
+            assert server.call(post("/tally/seen", jar, "csrf=${key}&viewer=1&n=1", "https://evil.test")).status == 403
+            assert server.call(post("/tally/seen", jar, "csrf=${key}&viewer=1&n=9")).status == 410
+            assert server.call(post("/tally/seen", jar, "csrf=${key}&viewer=1&n=1")).status == 204
+            let other = extract(authenticate(server, "editor"), COOKIE)
+            let theirs = csrf_value(server.call(get("/operator", other)))
+            assert server.call(post("/tally/seen", other, "csrf=${theirs}&viewer=1&n=1")).status == 410
+
+            for n in 100..100 + MAX_TALLY_VIEWERS { let _ = TallyDesk.offer(tt_join("s${n}"), 1) && TallyDesk.claim(n) }
+            let full = server.call(get("/tally/events", other))
+            assert full.status == 503 && full.header("Retry-After") == .Some("5")
+            assert server.call(get("/tally/events?check=1", other)).status == 503
+
+            // Signing out ends the open stream.
+            assert server.call(post("/logout", jar, "csrf=${key}")).status == 303
+            let last = std.bytes.Bytes.new()
+            assert TallyDesk.step(77, 2, mut last) is .Done
+            assert std.text.from_utf8_lossy(last.view_of()).contains("signed_out")
+        } }
+    }
+}
+
+/// Tokens that can be taken back.
+priv service TokenSwitch { fn revoke() }
+priv layer OneToken: freemix.api.TokenAuthenticator, TokenSwitch {
+    let gone: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn authenticate(token: str) -> Option<freemix.ingress.CallerContext> {
+        if (gone.with { g => g }) || token != "secret+key" { return .None }
+        .Some(tt_join("").caller)
+    }
+    fn revoke() { gone.with { mut g => { g = true } } }
+}
+
+test "web tally: a revoked sign-in loses its open stream within a second" {
+    provide { std.sys.Clock.Test, CountedBytes, OneToken, TallyDesk.Live, MonitorOnly } {
+        provide { http.Exchange.FromApp } { provide { TallyPush } {
+            std.sys.Clock.Test.advance(std.time.seconds(5))
+            assert TallyDesk.offer(tt_join("a"), std.sys.Clock.now() / 1_000_000) && TallyDesk.claim(5)
+            TallyDesk.publish(.Some([tt_row(1, "A", true, false)]), std.sys.Clock.now() / 1_000_000)
+            let meta = http.RequestMeta { request_id: 5 }
+            let out = std.bytes.Bytes.new()
+            assert http.Exchange.pull(meta, http.FlightId.new(5), mut out) is .Wait
+            assert std.text.from_utf8_lossy(out.view_of()).contains("program")
+            TokenSwitch.revoke()
+            std.sys.Clock.Test.advance(std.time.millis(1_001))
+            let last = std.bytes.Bytes.new()
+            assert http.Exchange.pull(meta, http.FlightId.new(5), mut last) is .Done
+            let text = std.text.from_utf8_lossy(last.view_of())
+            assert text.contains("signed_out") && !text.contains("program") && TallyDesk.viewers() == 0
+        } }
+    }
+}
+
+priv layer MonitorOnly: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/x", 0)? }
+    fn handle(mut req: http.Request) -> http.Response { http.Response.status(404) }
+}
+
+test "web tally: the snapshot source lights overlays and Preview like the other pages" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.control.ControlMemoryRig } {
+        provide { TallySource.Snapshot } {
+            let .Some(rows) = TallySource.tally_rows() else { assert false; return }
+            let state = freemix.api.api_status_view(freemix.ingress.Authority.snapshot()?)
+            assert rows.len() == state.inputs.len()
+            for row in rows { assert row.program == on_air(state, row.input) && row.preview == (state.realized_preview == row.input) }
+            assert (rows.any { r => r.program }) && (rows.any { r => r.preview })
+        }
+    }
+}
+
+test "web tally: every page has its icon, and the light comes before the menus" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable,
+        TallyDesk.Live, WebPreviews.Live } {
+        provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            // Browsers ask for it without a sign-in, and log an error if it is missing.
+            let icon = server.get("/favicon.ico")
+            assert icon.status == 200 && icon.header("Content-Type") == .Some("image/svg+xml") && icon.body_text()?.contains("<svg ")
+            let jar = extract(authenticate(server, "read-only"), COOKIE)
+            assert server.call(get("/tally/3", jar)).body_text()?.contains("main{order:1;") && server.call(get("/tally/3", jar)).body_text()?.contains("header{order:2;")
+            assert !server.call(get("/operator", jar)).body_text()?.contains("header{order:2;")
+        } }
+    }
+}
+
+test "web tally: someone whose sign-in was revoked gets the sign-in form where the light was" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
+        OneToken, freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable,
+        TallyDesk.Live, WebPreviews.Live } {
+        provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+            assert server.call(get("/tally/3", jar)).body_text()?.contains("id='tally'")
+            TokenSwitch.revoke()
+            let door = server.call(get("/tally/3?lang=es", jar))
+            let html = door.body_text()?
+            assert door.status == 401 && !html.contains("id='tally'") && html.contains("Esta sesión ha terminado")
+            assert html.contains("name='follow' value='3'") && html.contains("name='page' value='/tally'")
+            // The form works: it has its own challenge, and the old cookie is cleared.
+            assert !extract(door, CHALLENGE).is_empty() && extract(door, COOKIE) == "${COOKIE}="
+            assert server.call(get("/tally/events", jar)).status == 401
+        } }
+    }
+}

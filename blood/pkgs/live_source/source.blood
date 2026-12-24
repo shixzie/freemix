@@ -2,6 +2,7 @@ namespace freemix.live_source
 
 priv const NS_PER_MS: u64 = 1_000_000
 priv const MAX_PROBE: u64 = 65_536
+priv const MAX_FILTERS: u64 = 1_048_576
 /// How long a live input may keep one stream after the other has closed.
 priv const LONE_STREAM_NS: u64 = 1_000_000_000
 
@@ -12,6 +13,8 @@ priv enum Stage {
     /// The next run starts at this monotonic time.
     Waiting { until: u64 }
     Probing
+    /// Asking FFmpeg which deinterlacers it has, before the first interlaced clip.
+    Listing
     Running
 }
 
@@ -21,6 +24,8 @@ priv struct Mark {
     at: u64
     clip: u64
     base_ms: u64
+    /// How this run's pictures are stored, when they are not RGBA8.
+    deep: Option<freemix.video.DeepSignal> = .None
 }
 
 priv struct Source {
@@ -30,14 +35,19 @@ priv struct Source {
     paused: bool
     stage: Stage = .Waiting { until: 0 }
     child: Option<u64> = .None
+    /// What the child has yet to read on standard input. None once that is closed.
+    script: Option<Vec<u8>> = .None
     generation: u64 = 1
     clip: u64 = 0
     base_ms: u64 = 0
     probes: Map<u64, Streams>
     probe: Vec<u8> = []
+    deinterlacer: Option<Deinterlacer> = .None
     watch: Watch = Watch {}
     /// This run reads a growing file only up to its edge.
     partway: bool = false
+    /// Of the pictures the running child sends.
+    deep: Option<freemix.video.DeepSignal> = .None
     video_on: bool = false
     audio_on: bool = false
     video_done: bool = true
@@ -81,6 +91,21 @@ priv fn frame_bytes(spec: SourceSpec) -> u64 {
     if spec.video is .Some(c) { c.width * c.height * 4 } else { 0 }
 }
 
+/// How many deep pictures wait where `spec` asks for `buffer_frames` of RGBA8: the same bytes.
+priv fn deep_places(spec: SourceSpec) -> u64 { std.num.max<u64>(2, spec.buffer_frames / 2) }
+
+/// Bytes of one picture of the current run, and how many of them may wait.
+priv fn run_bytes(s: Source) -> u64 { if s.deep.is_some() { frame_bytes(s.spec) * 2 } else { frame_bytes(s.spec) } }
+priv fn run_places(s: Source) -> u64 { if s.deep.is_some() { deep_places(s.spec) } else { s.spec.buffer_frames } }
+
+/// The most picture bytes a source can hold: its queue, the picture arriving and the last one. A clip's
+/// depth is not known when it is opened.
+priv fn most_bytes(spec: SourceSpec) -> u64 {
+    let plain = frame_bytes(spec) * (spec.buffer_frames + 2)
+    let deep = spec.video is .Some(c) && c.deep && spec.input is .Clips { .. }
+    if deep { std.num.max<u64>(plain, frame_bytes(spec) * 2 * (deep_places(spec) + 2)) } else { plain }
+}
+
 /// The first sample of tick `n`, exact for rational rates.
 priv fn tick_start(s: Source, n: u64) -> u64 { tick_at(s.spec, n) }
 
@@ -117,10 +142,10 @@ priv fn tick_ready(s: Source) -> bool {
 
 priv fn position(s: Source) -> Mark {
     let at = if has_video(s) { tick_start(s, s.frames_out) } else { s.samples_out }
-    let found = Mark { at, clip: s.clip, base_ms: s.base_ms }
+    let found = Mark { at, clip: s.clip, base_ms: s.base_ms, deep: s.deep }
     for m in s.marks { if m.at <= at { found = m } }
     let elapsed = (at - found.at) * s.spec.speed_basis_points.to_u64() / 480_000
-    Mark { at, clip: found.clip, base_ms: found.base_ms + elapsed }
+    Mark { at, clip: found.clip, base_ms: found.base_ms + elapsed, deep: found.deep }
 }
 
 priv fn flush(mut s: Source) {
@@ -148,6 +173,7 @@ priv fn drop_child(mut s: Source, mut dead: Vec<u64>) needs { freemix.process.Pr
         try { freemix.process.Processes.abort(id)? } catch { _ => dead.push(id) }
     }
     s.child = .None
+    s.script = .None
 }
 
 priv fn bury(mut dead: Vec<u64>) needs { freemix.process.Processes } {
@@ -166,7 +192,7 @@ priv fn bury(mut dead: Vec<u64>) needs { freemix.process.Processes } {
 }
 
 priv fn retryable(e: SourceError) -> bool {
-    !(e == .MissingTool || e == .MissingStream || e == .InvalidSpec || e == .Denied)
+    !(e == .MissingTool || e == .MissingStream || e == .InvalidSpec || e == .Denied || e == .Untrusted)
 }
 
 priv fn give_up(mut s: Source, mut dead: Vec<u64>, e: SourceError, now: u64) needs { freemix.process.Processes } {
@@ -189,16 +215,17 @@ priv fn give_up(mut s: Source, mut dead: Vec<u64>, e: SourceError, now: u64) nee
 /// A small fixed environment: no FFREPORT, proxies or loader variables.
 priv fn child_env() -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = ["LC_ALL=C", "AV_LOG_FORCE_NOCOLOR=1"]
-    for name in ["PATH", "HOME", "XDG_RUNTIME_DIR", "XAUTHORITY", "TMPDIR"] {
+    // The last ones are for freemix-desktop: the session bus, and where a permission is kept.
+    for name in ["PATH", "HOME", "XDG_RUNTIME_DIR", "XAUTHORITY", "TMPDIR", "PIPEWIRE_REMOTE", "DBUS_SESSION_BUS_ADDRESS", "XDG_STATE_HOME"] {
         if std.sys.Env.var(name) is .Some(v) { env.push("${name}=${v}") }
     }
     env
 }
 
-priv fn spawn(program: str, args: Vec<str>, stdout: bool, extra: bool) -> u64
+priv fn spawn(program: str, args: Vec<str>, stdout: bool, extra: bool, stdin: bool = false) -> u64
     needs { freemix.process.Processes, std.sys.Env } fails { SourceError } {
     let spec = freemix.process.ProcSpec {
-        program: program.clone(), args: args.clone(), env: .Some(child_env()), stdout,
+        program: program.clone(), args: args.clone(), env: .Some(child_env()), stdin, stdout,
         extra: if extra { .FromChild } else { .Off }
     }
     try { freemix.process.Processes.start(spec)? } catch {
@@ -223,7 +250,7 @@ priv fn release_child(child: u64) needs { freemix.process.Processes } fails { So
 }
 
 /// Starts decoding the current clip or live input, or probing a clip not seen before.
-priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } fails { SourceError } {
+priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sys.Env, std.sys.Fs, FileBirths } fails { SourceError } {
     s.moved_at = now
     s.closed_at = 0
     s.messages = 0
@@ -232,6 +259,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     let channels = bus_width(s.spec)
     let span = whole_span(s.spec, s.clip, s.base_ms)
     s.partway = false
+    let look = Picture {}
     if s.spec.input is .Clips { clips, .. } {
         let .Some(found) = s.probes.lookup(s.clip) else {
             if s.spec.growth is .Some(_) {
@@ -247,6 +275,18 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
         video = video && found.video
         audio = audio && found.audio
         if s.spec.require_video && !video { fail SourceError.MissingStream }
+        if video && s.spec.video is .Some(canvas) {
+            let tool: Deinterlacer = if s.deinterlacer is .Some(t) { t } else {
+                if found.fields != .Whole {
+                    s.probe = []
+                    s.child = .Some(spawn("ffmpeg", ["-hide_banner", "-filters"], true, false)?)
+                    s.stage = .Listing
+                    return
+                }
+                .Missing
+            }
+            look = picture_of(found, canvas, tool)
+        }
         if s.spec.growth is .Some(g) {
             let .Some(next) = growing_span(s, g, clips[0], video || audio) else {
                 s.stage = .Waiting { until: now + EDGE_POLL_NS }
@@ -276,10 +316,13 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
                 channels = bus
             }
         }
-        let _ = check_clip_path(clips[s.clip], s.spec.growth.is_some(), s.watch.identity, s.watch.bytes)?
+        let _ = check_clip_path(clips[s.clip], s.spec.growth.is_some(), s.watch.identity, s.watch.bytes, s.watch.birth)?
     }
-    s.child = .Some(spawn("ffmpeg", decode_args(s.spec, s.clip, span, video, audio, channels)?, video, audio)?)
+    let script = url_script(s.spec)
+    s.child = .Some(spawn("ffmpeg", decode_args(s.spec, s.clip, span, video, audio, channels, look)?, video, audio, script.is_some())?)
+    s.script = if script is .Some(text) { .Some(std.bytes.of_str(text)) } else { .None }
     s.stage = .Running
+    s.deep = look.deep
     s.video_on = video
     s.audio_on = audio
     s.video_done = !video
@@ -297,7 +340,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     let here = if has_video(s) { tick_start(s, s.frames_out) } else { s.samples_out }
     while s.marks.len() > 1 && s.marks[1].at <= here { let _ = s.marks.try_remove(0) }
     if s.marks.len() > 0 && s.marks[s.marks.len() - 1].at == at { let _ = s.marks.try_pop() }
-    s.marks.push(Mark { at, clip: s.clip, base_ms: s.base_ms })
+    s.marks.push(Mark { at, clip: s.clip, base_ms: s.base_ms, deep: s.deep })
 }
 
 /// Discards one tick from both streams, or notes what has yet to arrive, so they stay in step.
@@ -327,8 +370,8 @@ priv fn healthy(mut s: Source, now: u64) {
 priv fn read_video(mut s: Source, child: u64, now: u64) -> bool
     needs { freemix.process.Processes } fails { SourceError } {
     let live = is_live(s)
-    let size = frame_bytes(s.spec)
-    let cap = s.spec.buffer_frames
+    let size = run_bytes(s)
+    let cap = run_places(s)
     let moved = false
     let finished: u64 = 0
     while !s.video_done && finished < cap && (live || s.frames.len() < cap) {
@@ -403,7 +446,7 @@ priv const RESIDUE: u64 = 240
 priv fn align(mut s: Source) -> bool {
     if !has_video(s) || !s.spec.audio { return true }
     if s.video_done {
-        while s.frames.len() < s.spec.buffer_frames && tick_start(s, frames_in(s)) + RESIDUE < samples_in(s) {
+        while s.frames.len() < run_places(s) && tick_start(s, frames_in(s)) + RESIDUE < samples_in(s) {
             s.frames.push(s.last.clone())
         }
     }
@@ -479,6 +522,30 @@ priv fn pump_probe(mut s: Source, child: u64, now: u64) -> bool
     true
 }
 
+/// Reads the list of filters. An FFmpeg that cannot answer has no deinterlacer to offer, and the
+/// clip then plays as it is stored.
+priv fn pump_filters(mut s: Source, child: u64, now: u64) -> bool
+    needs { freemix.process.Processes } fails { SourceError } {
+    let buf: [u8; 16384] = [0u8; 16384]
+    let status = check_child(child)?
+    match read_port(child, .Stdout, mut buf)? {
+        .Blocked => return false,
+        .Moved { bytes } => {
+            s.moved_at = now
+            if s.probe.len() < MAX_FILTERS { s.probe.push_bytes(buf[0..bytes]) }
+            return true
+        }
+        .Closed => (),
+    }
+    let .Exited { .. } = status.phase else { return false }
+    release_child(child)?
+    s.child = .None
+    s.deinterlacer = .Some(deinterlacer_of(std.text.from_utf8_lossy(s.probe.view_of())))
+    s.probe = []
+    s.stage = .Waiting { until: now }
+    true
+}
+
 priv fn pump_run(mut s: Source, child: u64, now: u64) -> bool
     needs { freemix.process.Processes } fails { SourceError } {
     let moved = read_video(mut s, child, now)?
@@ -506,8 +573,28 @@ priv fn pump_run(mut s: Source, child: u64, now: u64) -> bool
     moved
 }
 
+/// Hands over the script, then ends the input: FFmpeg reads all of it before it connects.
+priv fn feed_script(mut s: Source, child: u64) needs { freemix.process.Processes } fails { SourceError } {
+    let .Some(taken) = std.mem.take(mut s.script) else { return }
+    let rest = taken
+    if !rest.is_empty() {
+        let sent = try { freemix.process.Processes.write(child, .Stdin, rest)? } catch { _ => fail SourceError.Process }
+        match sent {
+            .Moved { bytes } => rest.consume(bytes),
+            .Blocked => (),
+            // The child is gone; its exit says why.
+            .Closed => rest = [],
+        }
+        if !rest.is_empty() {
+            s.script = .Some(move rest)
+            return
+        }
+    }
+    try { freemix.process.Processes.close(child, .Stdin)? } catch { _ => fail SourceError.Process }
+}
+
 /// One nonblocking pass. True when something moved.
-priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } {
+priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemix.process.Processes, std.sys.Env, std.sys.Fs, FileBirths } {
     try {
         let watched = pump_watch(mut s, now)?
         match s.stage {
@@ -520,7 +607,9 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
             _ => (),
         }
         let .Some(child) = s.child else { fail SourceError.Process }
-        let moved = if s.stage == .Probing { pump_probe(mut s, child, now)? } else { pump_run(mut s, child, now)? }
+        feed_script(mut s, child)?
+        let moved = if s.stage == .Probing { pump_probe(mut s, child, now)? }
+            else if s.stage == .Listing { pump_filters(mut s, child, now)? } else { pump_run(mut s, child, now)? }
         // Only a starved reader is a stall; a full buffer or a paused source is not.
         if moved || (s.stage == .Running && tick_ready(s)) { s.moved_at = now }
         else if now > s.moved_at + s.spec.stall_ms * NS_PER_MS { fail SourceError.Stalled }
@@ -535,18 +624,18 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
 
 /// Whether waiting inside this poll would serve the reader.
 priv fn hungry(s: Source) -> bool {
-    if s.stage == .Probing { return true }
+    if s.stage == .Probing || s.stage == .Listing { return true }
     if s.watch.child is .Some(_) && s.stage is .Waiting { .. } && !tick_ready(s) { return true }
     if s.stage != .Running { return false }
     if !tick_ready(s) { return true }
     if is_live(s) { return false }
-    if s.video_on { !s.video_done && s.frames.len() < s.spec.buffer_frames }
+    if s.video_on { !s.video_done && s.frames.len() < run_places(s) }
     else { !s.audio_done && held(s) < sample_cap(s.spec) }
 }
 
 /// Whether an open pipe is being left full on purpose, which would make `wait` return at once.
 priv fn backed_up(s: Source) -> bool {
-    !is_live(s) && s.stage == .Running && (!s.video_done && s.frames.len() >= s.spec.buffer_frames ||
+    !is_live(s) && s.stage == .Running && (!s.video_done && s.frames.len() >= run_places(s) ||
         !s.audio_done && held(s) >= sample_cap(s.spec))
 }
 
@@ -561,6 +650,12 @@ priv fn state_of(s: Source) -> SourceState {
 priv fn picture(s: Source, move data: Vec<u8>) -> Option<freemix.types.RawVideo> {
     let .Some(c) = s.spec.video else { return .None }
     let pts = c.rate.pts_ns(s.frames_out)
+    if position(s).deep is .Some(signal) {
+        let length = (c.rate.pts_ns(s.frames_out + 1) - pts).to_u64()
+        let dims = freemix.types.VideoDimensions { width: c.width, height: c.height }
+        let labelled: Option<freemix.types.RawVideo> = try freemix.video.deep_video(move data, dims, c.rate, signal, pts, length)
+        return labelled
+    }
     .Some(freemix.types.RawVideo {
         data: move data
         format: freemix.types.VideoFormat {

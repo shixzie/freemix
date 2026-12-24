@@ -1,0 +1,55 @@
+namespace freemix.devices
+
+/// A shared file of this process, as a server would send one.
+priv fn pwt_memory(bytes: u64) -> i32 needs { PipewireSys, std.mem.Arena } {
+    let name = std.ffi.CStr.from_str("freemix-test") catch { _ => return -1 }
+    let fd = PipewireSys.pws_memfd(name, 1) catch { std.os.Errno { .. } => return -1 }
+    let _ = try PipewireSys.pws_resize(fd, bytes.to_i64())
+    fd
+}
+
+test "pipewire: descriptors and bytes cross a real socket and the shared memory is one memory" {
+    if !std.os.linux() { return }
+    provide { PipewireSys, std.mem.Arena, std.sys.Unix.Live } {
+        let (a, b) = std.sys.Unix.pair_nonblocking()?
+        let (one, two) = (std.os.into_raw(move a), std.os.into_raw(move b))
+        let left = pipewire_port(one)?
+        let right = pipewire_port(two)?
+        defer left.shut()
+        defer right.shut()
+        let bytes: Vec<u8> = []
+        let fds: Vec<i32> = []
+        assert (try right.receive(mut bytes, mut fds)) is .Err(.Blocked)
+        let memory = pwt_memory(131_072)
+        let bell = PipewireSys.pws_event(0, 0x8_0800)?
+        assert left.send([7u8, 8, 9], [memory, bell])? == 3
+        right.receive(mut bytes, mut fds)?
+        assert bytes == [7u8, 8, 9].to_vec() && fds.len() == 2 && fds[0] != memory
+        // Not aligned to a page, and across two of them.
+        let ours = pipewire_map(memory, 65_528, 4096, true)?
+        let theirs = pipewire_map(fds[0], 65_528, 4096, true)?
+        assert ours.write(100, [1u8, 2, 3, 4])
+        let out: [u8; 4] = [0u8; 4]
+        assert theirs.read(100, mut out) && out[3] == 4
+        ours.store(0, 5)
+        theirs.store(0, 6)
+        assert ours.load(0) == 6
+        assert theirs.take_one(0) == 5 && ours.load(0) == 5
+        ours.store_wide(8, 0x1_0000_0001)
+        assert theirs.load_wide(8) == 0x1_0000_0001
+        // Outside the range nothing is read or written.
+        assert !theirs.read(4093, mut out) && !ours.write(4094, [1u8, 2, 3]) && ours.load(4096) == 0 && ours.take_one(4094) == -1
+        assert (try pipewire_map(memory, 131_000, 1000, true)) is .Err(.Memory)
+        pipewire_signal(bell)
+        let rows = [PipewireWait { fd: fds[1] }, PipewireWait { fd: right.fd }].to_vec()
+        pipewire_wait(mut rows, 1000)?
+        assert rows[0].readable && !rows[1].readable && pipewire_signals(fds[1]) == 1 && pipewire_signals(fds[1]) == 0
+        ours.close()
+        theirs.close()
+        for fd in [memory, bell, fds[0], fds[1]] { pipewire_close(fd) }
+        left.shut()
+        bytes.clear()
+        fds.clear()
+        assert (try right.receive(mut bytes, mut fds)) is .Err(.Closed)
+    }
+}

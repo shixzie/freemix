@@ -1,0 +1,97 @@
+namespace freemixd_main
+
+// The sockets that OSC feedback and tally leave through. They are never read,
+// so nothing can be answered or reflected. An address reaches a socket only
+// from the surface file, and only the third socket may send to a group.
+
+@derive(Copy)
+priv struct SurfaceSockets {
+    /// Bound to this machine's loopback address.
+    local: Option<i32> = .None
+    lan: Option<i32> = .None
+    /// Allowed to broadcast.
+    group: Option<i32> = .None
+}
+
+priv fn surface_socket(at: std.sys.SocketAddr, broadcast: bool) -> i32 needs { std.sys.Net, std.os.Libc } fails { SurfaceOpenError } {
+    let fd = std.sys.bind_udp(at) catch { _ => fail SurfaceOpenError.Socket }
+    let bad = (try std.sys.Net.set_nonblocking(fd, true)).is_err()
+    if broadcast && !bad {
+        // Not among the standard library's constants.
+        let name: i32 = if std.os.target() is .Linux { 6 } else { 32 }
+        bad = (try std.os.set_option(fd, std.os.SOL_SOCKET, name, 1)).is_err()
+    }
+    if bad {
+        std.sys.Net.close_quiet(move fd)
+        fail SurfaceOpenError.Socket
+    }
+    std.os.into_raw(move fd)
+}
+
+priv fn surface_close(mut sockets: SurfaceSockets) needs { std.sys.Net } {
+    for socket in [sockets.local, sockets.lan, sockets.group] { if socket is .Some(raw) { std.sys.Net.close_quiet(std.os.from_raw(raw)) } }
+    sockets = SurfaceSockets {}
+}
+
+priv fn surface_is_local(at: std.sys.SocketAddr) -> bool { at is .V4 { ip, .. } && (ip.bits() >> 24) == 127 }
+
+priv fn surface_need(mut sockets: SurfaceSockets, to: [std.sys.SocketAddr]) needs { std.sys.Net, std.os.Libc } fails { SurfaceOpenError } {
+    let any = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: 0 }
+    for at in to {
+        if surface_is_local(at) {
+            if sockets.local.is_none() { sockets.local = .Some(surface_socket(std.sys.SocketAddr.localhost(0), false)?) }
+        } else if freemix.automation.surface_address_is_group(at) {
+            if sockets.group.is_none() { sockets.group = .Some(surface_socket(any, true)?) }
+        } else if sockets.lan.is_none() { sockets.lan = .Some(surface_socket(any, false)?) }
+    }
+}
+
+/// Opens only the sockets the file needs, or none at all.
+priv fn surface_sockets(plan: freemix.automation.SurfacePlan) -> SurfaceSockets needs { std.sys.Net, std.os.Libc } fails { SurfaceOpenError } {
+    let sockets = SurfaceSockets {}
+    let failed = try {
+        for device in plan.layout.devices { surface_need(mut sockets, device.link.addresses())? }
+        for row in plan.tally { surface_need(mut sockets, row.to)? }
+        Option<SurfaceOpenError>.None
+    } catch { why => Option<SurfaceOpenError>.Some(why) }
+    if failed is .Some(why) {
+        surface_close(mut sockets)
+        fail why
+    }
+    sockets
+}
+
+/// One datagram to each address. False when no address took it.
+priv fn surface_datagram(sockets: SurfaceSockets, to: [std.sys.SocketAddr], bytes: [u8]) -> bool needs { std.sys.Net } {
+    let any = false
+    for at in to {
+        let socket = if surface_is_local(at) { sockets.local } else if freemix.automation.surface_address_is_group(at) { sockets.group } else { sockets.lan }
+        let .Some(raw) = socket else { continue }
+        let fd = std.os.from_raw(raw)
+        let sent = try std.sys.Net.send_to(fd, at, bytes)
+        let _ = std.os.into_raw(move fd)
+        if sent is .Ok(count) && count == bytes.len() { any = true }
+    }
+    any
+}
+
+/// What the tally displays are due. Returns how many packets left and did not.
+priv fn surface_send_tally(sockets: SurfaceSockets, mut tallies: freemix.automation.SurfaceTallies, view: freemix.automation.SurfaceView, now_ms: u64)
+    -> (u64, u64) needs { std.sys.Net, SurfaceShow } {
+    let wanted = tallies.wants_names(view)
+    if !wanted.is_empty() { tallies.name(view, SurfaceShow.input_names(wanted)) }
+    let sent: u64 = 0
+    let failed: Vec<u64> = []
+    let packets = tallies.packets(view, now_ms)
+    for packet in packets {
+        if failed.contains(packet.output) { continue }
+        if surface_datagram(sockets, tallies.rows[packet.output].to, packet.bytes.view_of()) { sent += 1 } else { failed.push(packet.output) }
+    }
+    for output in failed { tallies.unsent(output) }
+    (sent, failed.len())
+}
+
+/// Every lamp out, once.
+priv fn surface_dark_tally(sockets: SurfaceSockets, tallies: freemix.automation.SurfaceTallies) needs { std.sys.Net } {
+    for packet in tallies.dark() { let _ = surface_datagram(sockets, tallies.rows[packet.output].to, packet.bytes.view_of()) }
+}

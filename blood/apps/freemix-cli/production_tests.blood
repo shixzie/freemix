@@ -18,6 +18,8 @@ priv struct PtState {
     result: freemix.protocol.FeedDeskResult = .Done
     /// The feed worker never gets to a change.
     slow: bool = false
+    /// Pieces of a module received so far.
+    module: Vec<u8> = []
 }
 
 priv enum PtSet { Hold(freemix.engine.ScriptHeld), Rows(Vec<freemix.protocol.FeedDeskMapping>), Lose, Result(freemix.protocol.FeedDeskResult), Slow(bool) }
@@ -34,8 +36,10 @@ priv fn pt_set(mut p: PtState, edit: PtSet) {
 
 // ---- The daemon ----------------------------------------------------------
 
-priv fn pt_scripts(s: DtState, server: freemix.protocol.ServerIdentity, req: freemix.protocol.ScriptDeskRequest) -> str {
+priv fn pt_scripts(mut s: DtState, server: freemix.protocol.ServerIdentity, req: freemix.protocol.ScriptDeskRequest) -> str {
     let caller = freemix.ingress.CallerContext { principal_id: 3, session_id: 4, role: s.role, web: false }
+    if req.module is .Some(piece) { return pt_module(mut s, server, req.request_id, piece) }
+    if req.log is .Some(after) { return pt_log(s, server, req.request_id, req.script ?? 1, after) }
     match freemix.control.script_desk_reply(s.show, s.prod.held, server, s.revision, caller, req) {
         .Some(msg) => dt_line(.ScriptDesk(msg)), .None => dt_error(req.request_id, "permission_denied"),
     }
@@ -97,6 +101,11 @@ priv fn pt_feeds(mut s: DtState, server: freemix.protocol.ServerIdentity, req: f
             .Mappings { start, total: s.prod.rows.len().to_u32(), rows }
         }
         .Sources { start } => .Sources { start, total: 1, rows: [freemix.protocol.FeedDeskSource { id: "scores", kind: "file", status: "fresh", detail: .None }] },
+        .Preview { mapping, row } => {
+            if !editor { return dt_error(req.request_id, "permission_denied") }
+            .Preview { preview: freemix.protocol.FeedDeskPreview { mapping: mapping.clone(), asked: row, ready: true, row: .Some(row ?? 0), rows: 3, stale: false, writes: true, more_fields: 0,
+                fields: [freemix.protocol.FeedDeskValue { field: 1, name: "Home", status: "mapped", value: .Some("Ana"), shown: .Some("Bo") }] } }
+        }
         .Change { order } => {
             if !editor { return dt_error(req.request_id, "permission_denied") }
             let answer = pt_order(mut s, order)
@@ -125,7 +134,7 @@ priv fn pt_step(mut s: DtState, command: freemix.engine.EngineCommand) -> str {
 
 /// Lets the newest run go on to its first `wait`, as the daemon does.
 priv fn pt_first_wait(mut show: freemix.engine.ShowState, mut grants: freemix.engine.ScriptGrants, run: u64) {
-    grants.capture(show, false)
+    grants.capture(show, false, freemix.script.CapabilitySet.full())
     if freemix.engine.plan_script_part(show, grants, run, show.current_frame, 0) is .Part(part) { freemix.engine.settle_script_run(mut show, part) }
 }
 
@@ -138,6 +147,7 @@ priv fn pt_apply(mut s: DtState, payload: freemix.protocol.CommandPayload) -> st
                 .Err(why) => return why.message.clone(),
                 .Ok(.Operate { name, operation: transport }) => freemix.engine.apply_production_clock(mut show, name, transport, mut events),
                 .Ok(.Edit { edit }) => freemix.engine.edit_production_clock(mut show, edit, mut events),
+                .Ok(.Zones { .. }) => return "zones",
             }
             if done is .Err(why) { return why.message.clone() }
             s.show = move show
@@ -150,7 +160,7 @@ priv fn pt_apply(mut s: DtState, payload: freemix.protocol.CommandPayload) -> st
             if row.ticket != ticket { return "stale" }
             if operation is .Resume { .. } {
                 let grants = s.prod.grants.clone()
-                if freemix.engine.start_held_run(mut show, mut grants, row, show.current_frame, false) is .Err(why) { return why.message.clone() }
+                if freemix.engine.start_held_run(mut show, mut grants, row, show.current_frame, false, freemix.script.CapabilitySet.full()) is .Err(why) { return why.message.clone() }
                 s.prod.grants = move grants
                 s.show = move show
             }
@@ -473,6 +483,17 @@ test "cli production: a feed change is bound to its mapping, sent once and follo
             assert dt_run("feed next m3")?.stderr.contains("still running") && DtDaemon.feed_orders().len() == 6
             DtDaemon.set(.Max(.Operator))
             assert dt_run("feed next m4")?.stderr.contains("needs graphics access")
+        }
+    }
+}
+
+test "data live: the command line previews a row as an editor and changes nothing" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(pt_show()) } {
+        provide { DtNet } {
+            let shown = dt_run("feed preview m0 2")?
+            assert shown.exit_code == 0 && shown.stdout.contains("preview m0 row=2 rows=3") && shown.stdout.contains("\"Ana\" now \"Bo\"")
+            assert DtDaemon.role() == .Graphics && DtDaemon.feed_orders().is_empty()
+            assert std.json.decode<freemix.protocol.FeedDeskPreview>(dt_run("feed preview m0 --json")?.stdout)?.fields.len() == 1
         }
     }
 }

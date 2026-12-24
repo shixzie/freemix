@@ -1,0 +1,232 @@
+namespace freemixd_main
+
+// In memory only. The scripted client stands for the platforms' servers.
+
+priv const PIC_SKY: str = "{\"id\":\"sky\",\"bluesky\":{\"post\":\"at://did:plc:abc/app.bsky.feed.post/3k\"}}"
+priv const PIC_TITLE: str = "{\"input\":7,\"template\":\"asset://titles/lower.fmtitle\",\"fields\":[{\"field\":1,\"source\":\"message\"},{\"field\":2,\"source\":\"avatar\"},{\"field\":3,\"source\":\"photo1\"}]}"
+
+priv fn pic_message(id: str, avatar: str, photo: str) -> freemix.social.IncomingMessage {
+    let pictures = freemix.social.SocialPictures {}
+    if !avatar.is_empty() { pictures.avatar = .Some(.Url("https://cdn.bsky.app/${avatar}")) }
+    if !photo.is_empty() { pictures.photos = [.Url("https://cdn.bsky.app/${photo}")] }
+    freemix.social.IncomingMessage {
+        provider_id: freemix.social.ProviderId.new("bluesky"), account_id: freemix.social.AccountId.new("sky")
+        message_id: freemix.social.MessageId.new(id), author_id: freemix.social.AuthorId.new("a-${id}")
+        author_name: "Ana", author_handle: .None, body: "Text ${id}"
+        created_at: freemix.social.Timestamp.new(1), expires_at: .None, pictures
+    }
+}
+
+priv fn pic_do(op: str, id: str) -> SocialAsk { SocialAsk { op: op.clone(), platform: "bluesky", source: "sky", message: id.clone() } }
+
+priv fn pic_file(side: u32, red: u8) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    for _ in 0..side.to_u64() * side.to_u64() { for byte in [red, 1u8, 1, 255] { pixels.push(byte) } }
+    image.png_encode(image.Image { w: side, h: side, pixels: move pixels }) ?? []
+}
+
+/// Title 7 with the text, profile picture and photo fields. The profile
+/// picture fills the left half of a 64 by 32 canvas and the photo the right.
+priv fn pic_show() -> freemix.engine.ShowState {
+    let show = feed_show(4, 9)
+    let (face, photo) = (freemix.titles.FieldId.new(2), freemix.titles.FieldId.new(3))
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Lower", 64, 32, freemix.titles.COLOR_TRANSPARENT)
+    template.fields = [
+        freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(1), "Text", .Text(""))
+        freemix.titles.FieldDefinition.new(face, "Face", .Image(social_picture_uri("")))
+        freemix.titles.FieldDefinition.new(photo, "Photo", .Image(social_picture_uri("")))
+    ]
+    template.elements = [
+        freemix.titles.Element.new_image(freemix.titles.ElementId.new(1), "Face", freemix.titles.Bounds.new(0, 0, 32, 32), face, freemix.titles.COLOR_GREEN)
+        freemix.titles.Element.new_image(freemix.titles.ElementId.new(2), "Photo", freemix.titles.Bounds.new(32, 0, 32, 32), photo, freemix.titles.COLOR_GREEN)
+    ]
+    let runtime = freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(7)) catch { _ => return show }
+    show.titles = [freemix.engine.ShowTitle { input: freemix.types.InputId { value: 7 }, runtime, template_id: 1, on_air_channel: .None }]
+    show
+}
+
+/// The red of the profile picture's middle and of the photo's, as drawn.
+priv fn pic_drawn(mut live: MediaState, show: freemix.engine.ShowState) -> (u8, u8) fails { freemix.live_video.VideoError } {
+    let p = freemix.control.ControlConfig.demo().project_template.clone()
+    p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+    let drawn = freemix.live_video.render(mut live.video, show, p, live.frames, .Input(freemix.types.InputId { value: 7 }), 64, 32)?
+    (drawn.data[(16 * 64 + 16) * 4], drawn.data[(16 * 64 + 48) * 4])
+}
+
+priv fn pic_field(core: freemix.control.ControlCore, id: u64) -> str {
+    if core.show().titles[0].runtime.value(freemix.titles.FieldId.new(id)) is .Some(.Image(uri)) { uri.clone() } else { "" }
+}
+
+test "social pictures: a title shows the picture of the message on air and nothing from the one before" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { SocialDesk.Live(launch), std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk,
+        http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for (name, red) in [("one", 203u8), ("photo", 90), ("two", 37)] {
+            http.ClientStubCtrl.on_bytes(.Get, .Url { url: "https://cdn.bsky.app/${name}" }, 200, pic_file(8, red))
+        }
+        let core = fd_core(pic_show())
+        let live = new_media()
+        let clients: Map<str, str> = Map.new()
+        let blank = social_picture_uri("")
+        SocialDesk.open(1_900_000_000_000, 0)
+        SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("m1", "one", "photo"), pic_message("m2", "two", ""), pic_message("m3", "", "")] }, 0)
+        // A message alone asks for nothing.
+        assert tick_social(mut core, 100) == 0 && SocialDesk.claim_picture() is .None
+        for id in ["m1", "m2", "m3"] { SocialDesk.act(social_caller(.Operator), pic_do("approve", id), 110)? }
+        SocialDesk.act(social_caller(.Graphics), pic_do("feature", "m1"), 120)?
+        assert tick_social(mut core, 200) == 0 && core.revision() == 1
+        assert mount_social_pictures(mut live) == 0
+        assert pic_field(core, 2) == blank && pic_drawn(mut live, core.show())? == (0, 0)
+
+        // Both arrive, and one write brings them in with their pixels.
+        assert social_picture_once(launch, mut clients) && social_picture_once(launch, mut clients) && !social_picture_once(launch, mut clients)
+        assert tick_social(mut core, 300) == 0 && core.revision() == 2
+        assert mount_social_pictures(mut live) == 0 && pic_drawn(mut live, core.show())? == (203, 90)
+        assert freemix.persistence.is_live_asset(pic_field(core, 2)) && !pic_field(core, 2).contains("bsky")
+        assert tick_social(mut core, 400) == 0 && mount_social_pictures(mut live) == 0 && core.revision() == 2
+
+        // The next one is not ready yet: nothing, not the last face.
+        SocialDesk.act(social_caller(.Graphics), pic_do("feature", "m2"), 410)?
+        assert tick_social(mut core, 500) == 0 && mount_social_pictures(mut live) == 0
+        assert core.show().titles[0].runtime.value(freemix.titles.FieldId.new(1)) == .Some(.Text("Text m2"))
+        assert pic_field(core, 2) == blank && pic_field(core, 3) == blank && pic_drawn(mut live, core.show())? == (0, 0)
+        assert live.roster.titles.is_empty()
+        assert social_picture_once(launch, mut clients) && tick_social(mut core, 600) == 0 && mount_social_pictures(mut live) == 0
+        assert pic_drawn(mut live, core.show())? == (37, 0)
+
+        // One without pictures, one still in memory, then off air.
+        SocialDesk.act(social_caller(.Graphics), pic_do("feature", "m3"), 610)?
+        assert tick_social(mut core, 700) == 0 && mount_social_pictures(mut live) == 0 && pic_drawn(mut live, core.show())? == (0, 0)
+        SocialDesk.act(social_caller(.Graphics), pic_do("feature", "m1"), 710)?
+        assert tick_social(mut core, 800) == 0 && mount_social_pictures(mut live) == 0 && pic_drawn(mut live, core.show())? == (203, 90)
+        SocialDesk.act(social_caller(.Graphics), SocialAsk { op: "clear" }, 810)?
+        assert tick_social(mut core, 900) == 0 && mount_social_pictures(mut live) == 0 && pic_drawn(mut live, core.show())? == (0, 0)
+        assert live.roster.titles.is_empty() && http.ClientStubCtrl.requests().len() == 3
+    }
+}
+
+test "social pictures: an unreadable picture leaves the title's text alone and its element empty" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { SocialDesk.Live(launch), std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk,
+        http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Any, 200, "<html>")
+        let core = fd_core(pic_show())
+        SocialDesk.open(1_900_000_000_000, 0)
+        SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("m1", "one", "")] }, 0)
+        SocialDesk.act(social_caller(.Operator), pic_do("approve", "m1"), 10)?
+        SocialDesk.act(social_caller(.Graphics), pic_do("feature", "m1"), 10)?
+        assert tick_social(mut core, 200) == 0
+        let clients: Map<str, str> = Map.new()
+        assert social_picture_once(launch, mut clients)
+        for now in [300u64, 400, 500] { assert tick_social(mut core, now) == 0 }
+        assert core.revision() == 1 && pic_field(core, 2) == social_picture_uri("")
+        assert SocialDesk.view(social_caller(.Operator), 0, 500)?.approved[0].pictures.avatar is .Some(report) && report.state == "blocked"
+    }
+}
+
+test "social pictures: untrusted bytes are decoded within limits or not at all" {
+    let good = social_decode(pic_file(8, 77).view_of())?
+    assert good.width == 8 && good.height == 8 && good.rgba[0] == 77
+    // Large but allowed: made smaller, in shape.
+    let wide = image.png_encode(image.Image { w: 2_048, h: 512, pixels: Vec.filled(2_048 * 512 * 4, 200u8) })?
+    let kept = social_decode(wide.view_of())?
+    assert kept.width == 1_024 && kept.height == 256 && kept.rgba.len() == 1_024 * 256 * 4
+    // One pixel too wide, though only a few hundred bytes long.
+    let long = image.png_encode(image.Image { w: 4_097, h: 1, pixels: Vec.filled(4_097 * 4, 9u8) })?
+    assert (try social_decode(long.view_of())) is .Err(.TooManyPixels)
+    let cut = pic_file(8, 77)
+    cut.truncate(cut.len() - 20)
+    assert (try social_decode(cut.view_of())) is .Err(.Damaged)
+    for bytes in [std.bytes.of_str("GIF89a"), std.bytes.of_str("RIFF\u{4}\u{0}\u{0}\u{0}WEBP"), [0xffu8, 0xd8, 0xff, 0xe0, 0, 1]] {
+        assert (try social_decode(bytes.view_of())) is .Err(.Damaged)
+    }
+    for text in ["", "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>", "BM", "P6 1 1 255 abc"] {
+        assert (try social_decode(std.bytes.of_str(text).view_of())) is .Err(.NotAPicture)
+    }
+}
+
+priv fn pic_open(path: str, device: str) -> http.TestReq {
+    http.TestReq.get(path).header("Host", "studio.local").header("Cookie", "__Host-freemix-device=${device}")
+}
+
+test "social pictures: states and pixels are for moderators, and no address is shown to anyone" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    let graphics = social_device("g")
+    let viewer = social_device("v")
+    let tokens = [
+        freemix.api.TokenBinding { token: graphics.clone(), caller: social_caller(.Graphics) }
+        freemix.api.TokenBinding { token: viewer.clone(), caller: social_caller(.Viewer) }
+    ].to_vec()
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, SocialDesk.Live(launch), SocialInnerApp, freemix.api.TokenAuthenticator.Memory(tokens),
+        http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_bytes(.Get, .Url { url: "https://cdn.bsky.app/one" }, 200, pic_file(400, 203))
+        SocialDesk.open(1_900_000_000_000, 0)
+        let bad = pic_message("m1", "one", "")
+        bad.pictures.photos = [.Url("https://169.254.169.254/latest"), .Url("http://cdn.bsky.app/x")]
+        SocialDesk.take(0, freemix.social.SocialRead { messages: [bad] }, 0)
+        // A refused role cannot start a read either.
+        assert (try SocialDesk.view(social_caller(.Viewer), 0, 0)) is .Err(.Denied) && SocialDesk.claim_picture() is .None
+        let first = SocialDesk.view(social_caller(.Operator), 0, 0)?.pending[0].pictures
+        assert first.avatar is .Some(face) && face.state == "pending" && face.key is .None
+        assert first.photos.len() == 2 && first.photos[0].state == "blocked" && first.photos[1].state == "blocked"
+        let clients: Map<str, str> = Map.new()
+        assert social_picture_once(launch, mut clients) && !social_picture_once(launch, mut clients)
+        let seen = SocialDesk.view(social_caller(.Operator), 0, 0)?
+        assert !std.json.encode(seen).contains("bsky.app") && !std.json.encode(seen).contains("169.254")
+        let key: str = ""
+        if seen.pending[0].pictures.avatar is .Some(face) && face.key is .Some(ready) { key = ready.clone() }
+        assert key.len() == 64
+        for role in [freemix.protocol.Role.Viewer, .Audio, .Replay] { assert (try SocialDesk.picture(social_caller(role), key)) is .Err(.Denied) }
+        provide { SocialRoutes(true) } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let html = server.call(pic_open("/social", graphics)).body_text()?
+                assert html.contains("<img src='/social/picture?key=${key}'") && html.contains("Photo 1: blocked") && !html.contains("bsky.app")
+                let sent = server.call(pic_open("/social/picture?key=${key}", graphics))
+                assert sent.status == 200 && sent.header("Content-Type") == .Some("image/png")
+                let thumb = image.decode(sent.body.view_of(), image.Caps.default())?
+                assert thumb.w == 160 && thumb.h == 160 && thumb.pixels[0] == 203
+                assert server.call(pic_open("/social/picture?key=${key}", viewer)).status == 403
+                assert server.call(pic_open("/social/picture?key=${std.text.repeat("0", 64)}", graphics)).status == 404
+                assert server.call(pic_open("/social/picture?key=../../etc", graphics)).status == 400
+                assert server.call(http.TestReq.get("/social/picture?key=${key}").header("Host", "studio.local")).status == 401
+            }
+        }
+    }
+}
+
+priv fn pic_hosts(text: str) -> Result<SocialLaunch, SocialManifestError> {
+    try social_plan(social_text(std.text.replace(PIC_SKY, "\"id\":\"sky\"", "\"id\":\"sky\",\"picture_hosts\":${text}"), PIC_TITLE))
+}
+
+test "social pictures: the launch file sets hosts and image fields, and a wrong field type detaches the title" {
+    assert social_plan(social_text(PIC_SKY, PIC_TITLE))?.sources[0].picture_hosts == ["cdn.bsky.app"]
+    assert pic_hosts("[\"img.example.org\",\"*.example.net\"]") is .Ok(own) && own.sources[0].picture_hosts.len() == 2 && social_has_pictures(own)
+    assert pic_hosts("[]") is .Ok(off) && !social_has_pictures(off)
+    for bad in ["[\"127.0.0.1\"]", "[\"*\"]", "[\"*.com\"]", "[\"localhost\"]", "[\"https://a.example.org\"]"] {
+        assert pic_hosts(bad) is .Err(.Source { row: 1, problem: .PictureHosts })
+    }
+    let twice = std.text.replace(PIC_TITLE, "\"field\":3", "\"field\":2")
+    assert (try social_plan(social_text(PIC_SKY, twice))) is .Err(.Title(.Fields))
+    let both = std.text.replace(PIC_TITLE, "\"field\":3", "\"field\":1")
+    assert (try social_plan(social_text(PIC_SKY, both))) is .Err(.Title(.Fields))
+    // Field 2 of this title is a number.
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { SocialDesk.Live(launch) } {
+        SocialDesk.open(1_900_000_000_000, 0)
+        bind_social_title(fd_core(feed_show(4, 9)))
+        assert SocialDesk.view(social_caller(.Graphics), 0, 0)?.title == "detached"
+    }
+}
+
+test "social pictures: a saved title that names a gone picture still opens, without it" {
+    provide { std.sys.MemFs } {
+        let p = dtl_project()?
+        let spec = dtl_spec(dtl_design(5, social_picture_uri(std.text.repeat("a", 64))))?
+        let set = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
+        let title = load_title(mut set, "show", dtl_input(), spec, 1)?
+        assert set.pictures.is_empty() && title.runtime.scene.fields.values.len() == 1
+        p.inputs[2].kind = .Title { title: spec }
+        assert !(freemix.persistence.media_references(p).any { r => freemix.persistence.is_live_asset(r.uri) })
+    }
+}

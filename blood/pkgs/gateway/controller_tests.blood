@@ -1,0 +1,17 @@
+namespace freemix.gateway
+
+test "studio rejoin: the web status says in both languages that Studio is gone, and only then" {
+    let text = "{\"revision\":3,\"show_name\":\"Gala\",\"desired_program\":1,\"desired_preview\":2,\"realized_program\":1,\"realized_preview\":2,\"fade_to_black_active\":false,\"fade_to_black_numerator\":0,\"recording_active\":true,\"streaming_active\":false,\"undo_depth\":0,\"redo_depth\":0,\"frame_rate_num\":30,\"frame_rate_den\":1,\"inputs\":[],\"overlays\":[]}"
+    let state = std.json.decode<freemix.api.ApiStatusView>(text)?
+    let who = freemix.api.ApiWhoAmI { kind: "session", principal_id: 2, session_id: 2, role: "viewer" }
+    // An ordinary daemon's status keeps the bytes it had.
+    assert state.controller_lost is .None && !std.json.encode(state).contains("controller_lost")
+    for es in [false, true] {
+        let ctx = Context { path: "/status", es, live: false, csrf: "c", paired: true, deck: false, focus: 0, offset: 0, done: false }
+        let words = if es { "Studio no está conectado" } else { "Studio is not connected" }
+        assert !mix_text(dashboard(ctx, state, who, .None)).contains(words)
+        let alone = state.clone()
+        alone.controller_lost = .Some(true)
+        assert mix_text(dashboard(ctx, alone, who, .None)).contains(words)
+    }
+}

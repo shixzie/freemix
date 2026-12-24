@@ -1,0 +1,26 @@
+/// `freemix-tele-probe`: serves the real drawing page over loopback for real browsers, and times the renderer. Evidence only.
+Package {
+    name: "freemix-tele-probe"
+    src: "."
+    entry: "freemix_tele_probe.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.protocol" }
+        Dep { name: "freemix.ingress" }
+        Dep { name: "freemix.engine" }
+        Dep { name: "freemix.model" }
+        Dep { name: "freemix.control" }
+        Dep { name: "freemix.persistence" }
+        Dep { name: "freemix.auth" }
+        Dep { name: "freemix.server" }
+        Dep { name: "freemix.render" }
+        Dep { name: "freemix.telestrator" }
+        Dep { name: "freemix.telestrator_web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "freemix.live_video", allow_ffi: true }
+        Dep { name: "freemix.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "freemix.web_access", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "freemix.gateway", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

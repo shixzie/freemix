@@ -291,3 +291,53 @@ test "dsp board: a role without audio is told so, and nothing is asked" {
         assert dsp_board_hint(r.page.state, r.page.data).en.contains("role")
     }
 }
+
+priv fn dlt_bus(bus: freemix.protocol.DspDeskBus, revision: u64, fingerprint: u32, rack: freemix.protocol.DspDeskRack) -> freemix.protocol.DspDeskMessage {
+    let out = dbt_message(revision, fingerprint, rack, 0)
+    out.state.bus = .Some(bus)
+    out.state.name = "Desk"
+    out.state.generation = 0
+    out
+}
+
+test "bus racks: the page reads, edits and saves Master and an aux bus like a strip" {
+    for bus in [freemix.protocol.DspDeskBus.Master, .Aux { number: 7 }] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let r = dlt_open(.Audio)?
+            let key = dsp_board_key(input_wire(0), .Some(bus))
+            assert dsp_board_bus(key) == .Some(bus) && dsp_board_bus(5).is_none()
+            dsp_board_choose(mut r.page.state, key)
+            let reads: u64 = 0
+            for _ in 0..4 {
+                dlt_pass(mut r)?
+                for ask in dlt_sent() {
+                    let .DspDeskRequest(q) = ask else { continue }
+                    assert q.query.input.value == 0 && q.query.bus == .Some(bus)
+                    dlt_reply(q.request_id, dlt_bus(bus, 5, 90, dlt_flat()))?
+                    reads += 1
+                }
+            }
+            assert reads == 1 && r.page.data.current && r.page.state.editor is .Some(editor) && editor.state.bus == .Some(bus)
+            let name = dsp_board_bus_name(bus)
+            assert dsp_board_header(r.page.state, r.page.data).en.contains(name.en) && !name.es.is_empty()
+            dlt_press(mut r, DB_ROW_ON + 12)
+            dlt_press(mut r, DB_SAVE)
+            let sent: Vec<DspWireCommand> = []
+            for ask in dlt_sent() { if ask is .Command(command) { sent.push(command.clone()) } }
+            let saved = dlt_only(sent)?
+            let .Dsp { operation } = saved.payload
+            assert operation.bus == .Some(bus) && operation.input.value == 0 && operation.generation == 0 && operation.fingerprint == 90
+            assert operation.operation is .Limiter { settings } && settings.enabled && saved.expected_revision == .Some(5)
+            assert (try operation.validate()).is_ok()
+        }
+    }
+}
+
+test "bus racks: an event touches only the bus it names" {
+    let master = dsp_board_key(input_wire(0), .Some(.Master))
+    let history = std.json.encode(freemix.protocol.EditHistoryStatus.empty())
+    let named = std.json.encode(freemix.protocol.DspDeskChange { input: input_wire(0), bus: .Some(.Master) })
+    let event = dlt_event("dsp_changed", "{\"DspChanged\":{\"change\":${named},\"history\":${history}}}")
+    assert dsp_wire_changed(event.payload) == master
+    assert dsp_link_touches(event, master) && !dsp_link_touches(event, 5) && !dsp_link_touches(event, master + 1)
+}

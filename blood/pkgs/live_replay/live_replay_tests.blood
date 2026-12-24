@@ -55,7 +55,7 @@ priv fn did(mut w: Worker, action: ReplayAction) -> bool needs { ReplayFeed, std
 priv fn reel_of(event: u64) -> freemix.replay.ReelTimeline fails { freemix.replay.ReelError } {
     let r = freemix.replay.ReelTimeline.new(freemix.replay.ReelFrameRate.new(10, 1)?)
     freemix.replay.ReelTimeline.push(mut r, freemix.replay.ReelClipSpec {
-        id: freemix.replay.HighlightId { value: 1 }, event_id: freemix.replay.EventId { value: event }, angle: cam(1)
+        id: freemix.replay.unnamed_clip(0), event_id: freemix.replay.EventId { value: event }, angle: cam(1)
         trim_in_nanos: 0, trim_out_nanos: 0, speed: freemix.replay.REEL_SPEED_REAL_TIME, reverse: false
         transition_in: .Cut, program_audio: true
     })?

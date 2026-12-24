@@ -1,0 +1,12 @@
+/// `freemix-source-probe`: plays one network address through the real reader and says what an operator would see, for evidence only.
+Package {
+    name: "freemix-source-probe"
+    src: "."
+    entry: "freemix_source_probe.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.live_source", allow_ffi: true }
+        Dep { name: "freemix.process", allow_ffi: true }
+        Dep { name: "freemix.types" }
+    ]
+}

@@ -1,0 +1,399 @@
+/// SRTP and SRTCP (RFC 3711) with AES-128-CM/HMAC-SHA1-80 and AEAD AES-128-GCM (RFC 7714).
+///
+/// One `SrtpContext` protects one direction under one master key. Keys and salts have no `Show`
+/// and errors carry no packet content. Header extensions travel in clear: RFC 6904 is not
+/// implemented, nor are MKI, a key derivation rate, AES-192/256 or the 32-bit tag.
+///
+/// UNAUDITED, like the primitives under it.
+namespace freemix.network
+
+pub const SRTP_REPLAY_PACKETS: u64 = 64
+pub const SRTP_MAX_SOURCES: u64 = 32
+/// RFC 3711 §9.2: SRTCP indices are 31 bits, never reused under one key.
+pub const SRTCP_LAST_INDEX: u32 = 0x7fff_ffff
+
+@derive(Copy, Eq, Show)
+pub enum SrtpProfile { Aes128CmSha1_80, AeadAes128Gcm }
+
+/// DTLS-SRTP protection profile number (RFC 5764 §4.1.2, RFC 7714 §14.2).
+pub fn SrtpProfile.id(p: SrtpProfile) -> u16 {
+    match p { .Aes128CmSha1_80 => 0x0001, .AeadAes128Gcm => 0x0007 }
+}
+
+pub fn SrtpProfile.from_id(id: u16) -> Option<SrtpProfile> {
+    if id == 0x0001 { .Some(.Aes128CmSha1_80) } else if id == 0x0007 { .Some(.AeadAes128Gcm) } else { .None }
+}
+
+pub fn SrtpProfile.salt_len(p: SrtpProfile) -> u64 {
+    match p { .Aes128CmSha1_80 => 14, .AeadAes128Gcm => 12 }
+}
+
+/// Bytes added to an RTP packet.
+pub fn SrtpProfile.tag_len(p: SrtpProfile) -> u64 {
+    match p { .Aes128CmSha1_80 => 10, .AeadAes128Gcm => 16 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SrtpError {
+    BadKeyLength
+    Malformed
+    TooLarge
+    /// The tag did not match. Nothing about the packet may be believed.
+    Unauthentic
+    Replayed
+    /// Older than the replay window, or before the first packet.
+    TooOld
+    /// The sender would encrypt two packets at one index.
+    IndexReused
+    KeyExhausted
+    TooManySources
+    /// The keys were wiped.
+    Closed
+}
+
+/// The label byte of RFC 3711 §4.3.1.
+@derive(Copy, Eq, Show)
+pub enum SrtpKeyLabel { RtpCipher, RtpAuth, RtpSalt, RtcpCipher, RtcpAuth, RtcpSalt }
+
+priv fn srtp_label(l: SrtpKeyLabel) -> u8 {
+    match l { .RtpCipher => 0, .RtpAuth => 1, .RtpSalt => 2, .RtcpCipher => 3, .RtcpAuth => 4, .RtcpSalt => 5 }
+}
+
+/// AES-CM key derivation (RFC 3711 §4.3.3) with a derivation rate of zero. A 12-byte GCM salt is
+/// padded on the right with zeros (RFC 7714 §11).
+pub fn srtp_derive(master: SrtpAes128, salt: [u8], label: SrtpKeyLabel, len: u64) -> Vec<u8>
+    requires salt.len <= 14 && len <= 64 {
+    let iv: [u8; 16] = [0; 16]
+    for i in 0..salt.len { iv[i] = salt[i] }
+    iv[7] = iv[7] ^ srtp_label(label)
+    let out: Vec<u8> = [0u8 for _ in 0..len]
+    master.counter_xor(iv, 0, mut out[0..len])
+    out
+}
+
+/// Session keys for RTP or for RTCP. `profile` says which cipher key is real; the other one is
+/// the expansion of zeros and is never used.
+priv struct SrtpKeys {
+    profile: SrtpProfile
+    counter: SrtpAes128
+    gcm: std.crypto.AesGcmKey
+    auth: Vec<u8>
+    salt: Vec<u8>
+}
+
+priv fn srtp_keys(
+    profile: SrtpProfile, master: SrtpAes128, salt: [u8], c: SrtpKeyLabel, a: SrtpKeyLabel, s: SrtpKeyLabel,
+) -> SrtpKeys fails { SrtpError } {
+    let key = srtp_derive(master, salt, c, 16)
+    let session_salt = srtp_derive(master, salt, s, profile.salt_len())
+    let auth = srtp_derive(master, salt, a, 20)
+    let unused: Vec<u8> = [0u8 for _ in 0..16]
+    let gcm_used = profile == .AeadAes128Gcm
+    let counter = SrtpAes128.new(if gcm_used { unused.view_of() } else { key.view_of() })
+    let gcm = try { std.crypto.AesGcmKey.new(if gcm_used { key.view_of() } else { unused.view_of() })? } catch { _ => fail SrtpError.BadKeyLength }
+    std.crypto.Wipe.wipe_in_place(mut key)
+    SrtpKeys { profile, counter, gcm, auth, salt: session_salt }
+}
+
+/// Highest index seen and which of the 64 below it arrived.
+@derive(Copy, Eq, Show)
+pub struct SrtpWindow {
+    pub started: bool = false
+    pub highest: u64 = 0
+    pub seen: u64 = 0
+}
+
+/// Whether `index` may still be accepted. Changes nothing.
+pub fn SrtpWindow.check(w: SrtpWindow, index: u64) -> () fails { SrtpError } {
+    if !w.started || index > w.highest { return }
+    let back = w.highest - index
+    if back >= SRTP_REPLAY_PACKETS { fail SrtpError.TooOld }
+    if (w.seen >> back) & 1 == 1 { fail SrtpError.Replayed }
+}
+
+/// Records an index that `check` allowed and whose packet proved authentic.
+pub fn SrtpWindow.accept(mut w: SrtpWindow, index: u64) -> () {
+    if !w.started {
+        w.started = true
+        w.highest = index
+        w.seen = 1
+        return
+    }
+    if index > w.highest {
+        let by = index - w.highest
+        w.seen = if by >= SRTP_REPLAY_PACKETS { 1 } else { (w.seen << by) | 1 }
+        w.highest = index
+        return
+    }
+    let back = w.highest - index
+    if back < SRTP_REPLAY_PACKETS { w.seen = w.seen | (1u64 << back) }
+}
+
+/// The 48-bit index of `sequence` nearest the highest one seen (RFC 3711 §3.3.1, Appendix A).
+/// `.None` before index zero or past the last rollover.
+pub fn srtp_estimate_index(w: SrtpWindow, sequence: u16) -> Option<u64> {
+    let s = sequence.to_u64()
+    if !w.started { return .Some(s) }
+    let roc = w.highest >> 16
+    let last = w.highest & 0xffff
+    let guess = roc
+    if last < 32_768 {
+        if s > last + 32_768 {
+            if roc == 0 { return .None }
+            guess = roc - 1
+        }
+    } else if last - 32_768 > s {
+        guess = roc + 1
+    }
+    if guess > 0xffff_ffff { return .None }
+    .Some((guess << 16) | s)
+}
+
+@derive(Copy)
+priv struct SrtpSource {
+    ssrc: u32
+    rtp: SrtpWindow
+    rtcp: SrtpWindow
+    /// Next SRTCP index to send.
+    rtcp_next: u32
+}
+
+/// One direction of one session.
+pub struct SrtpContext {
+    priv profile: SrtpProfile
+    priv rtp: SrtpKeys
+    priv rtcp: SrtpKeys
+    priv sources: Vec<SrtpSource>
+    priv wiped: bool
+}
+
+pub fn SrtpContext.new(profile: SrtpProfile, master_key: [u8], master_salt: [u8]) -> SrtpContext fails { SrtpError } {
+    if master_key.len != 16 || master_salt.len != profile.salt_len() { fail SrtpError.BadKeyLength }
+    let master = SrtpAes128.new(master_key)
+    let rtp = srtp_keys(profile, master, master_salt, .RtpCipher, .RtpAuth, .RtpSalt)?
+    let rtcp = srtp_keys(profile, master, master_salt, .RtcpCipher, .RtcpAuth, .RtcpSalt)?
+    master.wipe()
+    SrtpContext { profile, rtp, rtcp, sources: [], wiped: false }
+}
+
+pub fn SrtpContext.profile(c: SrtpContext) -> SrtpProfile { c.profile }
+
+/// Best effort overwrite of the session keys. Every later call fails with `Closed`.
+pub fn SrtpContext.wipe(mut c: SrtpContext) -> () {
+    srtp_wipe_keys(mut c.rtp)
+    srtp_wipe_keys(mut c.rtcp)
+    c.sources = []
+    c.wiped = true
+}
+
+priv fn srtp_wipe_keys(mut k: SrtpKeys) -> () {
+    k.counter.wipe()
+    k.gcm.wipe()
+    std.crypto.Wipe.wipe_in_place(mut k.auth)
+    std.crypto.Wipe.wipe_in_place(mut k.salt)
+}
+
+priv fn SrtpContext.source(c: SrtpContext, ssrc: u32) -> SrtpSource {
+    for s in c.sources {
+        if s.ssrc == ssrc { return s }
+    }
+    SrtpSource { ssrc, rtp: SrtpWindow {}, rtcp: SrtpWindow {}, rtcp_next: 1 }
+}
+
+/// A new source takes a slot only here, after its packet was authenticated or built by us.
+priv fn SrtpContext.store(mut c: SrtpContext, s: SrtpSource) -> () fails { SrtpError } {
+    let i: u64 = 0
+    while i < c.sources.len() {
+        if c.sources[i].ssrc == s.ssrc {
+            c.sources[i] = s
+            return
+        }
+        i += 1
+    }
+    if c.sources.len() >= SRTP_MAX_SOURCES { fail SrtpError.TooManySources }
+    c.sources.push(s)
+}
+
+/// AES-CM counter block (RFC 3711 §4.1.1): salt, SSRC and index, low 16 bits zero.
+priv fn srtp_counter_iv(salt: [u8], ssrc: u32, index: u64) -> [u8; 16] requires salt.len == 14 {
+    let iv: [u8; 16] = [0; 16]
+    for i in 0..14 { iv[i] = salt[i] }
+    for i in 0..4 { iv[4 + i] = iv[4 + i] ^ ((ssrc >> (24 - 8 * i.to_u32())) & 0xff).to_u8() }
+    for i in 0..6 { iv[8 + i] = iv[8 + i] ^ ((index >> (40 - 8 * i)) & 0xff).to_u8() }
+    iv
+}
+
+/// GCM nonce (RFC 7714 §8.1 and §9.1): zeros, SSRC and the 48-bit index, XOR the salt.
+priv fn srtp_gcm_nonce(salt: [u8], ssrc: u32, index: u64) -> [u8; 12] requires salt.len == 12 {
+    let iv: [u8; 12] = [0; 12]
+    for i in 0..4 { iv[2 + i] = ((ssrc >> (24 - 8 * i.to_u32())) & 0xff).to_u8() }
+    for i in 0..6 { iv[6 + i] = ((index >> (40 - 8 * i)) & 0xff).to_u8() }
+    for i in 0..12 { iv[i] = iv[i] ^ salt[i] }
+    iv
+}
+
+/// HMAC-SHA1-80 of `covered` followed by a 32-bit word (the rollover counter, or E and index).
+priv fn srtp_tag(auth: [u8], covered: [u8], word: u32) -> [u8; 20] {
+    let text = std.bytes.Bytes.with_capacity(covered.len + 4)
+    text.push_bytes(covered)
+    text.push_u32_be(word)
+    std.crypto.hmac_sha1(auth, text.view_of())
+}
+
+/// Encrypts one RTP packet. The packet's own sequence number picks the index; sending one index
+/// twice is refused, because it would reuse a keystream. Resend the protected bytes instead.
+pub fn SrtpContext.protect(mut c: SrtpContext, packet: [u8]) -> Vec<u8> fails { SrtpError } {
+    if c.wiped { fail SrtpError.Closed }
+    let head = try { rtp_header_len(packet)? } catch { _ => fail SrtpError.Malformed }
+    if packet.len > RTP_MAX_PACKET_BYTES { fail SrtpError.TooLarge }
+    let ssrc = std.bytes.load_u32_be(packet, 8)
+    let source = c.source(ssrc)
+    let .Some(index) = srtp_estimate_index(source.rtp, std.bytes.load_u16_be(packet, 2)) else {
+        fail SrtpError.KeyExhausted
+    }
+    try { source.rtp.check(index)? } catch { _ => fail SrtpError.IndexReused }
+    let sealed = srtp_seal_rtp(c.rtp, packet, head, ssrc, index)?
+    source.rtp.accept(index)
+    c.store(source)?
+    sealed
+}
+
+priv fn srtp_seal_rtp(k: SrtpKeys, packet: [u8], head: u64, ssrc: u32, index: u64) -> Vec<u8> fails { SrtpError } {
+    match k.profile {
+        .Aes128CmSha1_80 => {
+            let out = packet.to_vec()
+            let end = out.len()
+            k.counter.counter_xor(srtp_counter_iv(k.salt.view_of(), ssrc, index), 0, mut out[head..end])
+            let tag = srtp_tag(k.auth.view_of(), out.view_of(), (index >> 16).to_u32())
+            for i in 0..10 { out.push(tag[i]) }
+            out
+        }
+        .AeadAes128Gcm => {
+            let out = std.bytes.Bytes.with_capacity(packet.len + 16)
+            out.push_bytes(packet[0..head])
+            let nonce = srtp_gcm_nonce(k.salt.view_of(), ssrc, index)
+            try { k.gcm.seal(nonce, packet[0..head], packet[head..packet.len], mut out)? } catch { _ => fail SrtpError.TooLarge }
+            out.into_vec()
+        }
+    }
+}
+
+/// Authenticates and decrypts one SRTP packet. State changes only after the tag matches.
+pub fn SrtpContext.unprotect(mut c: SrtpContext, packet: [u8]) -> Vec<u8> fails { SrtpError } {
+    if c.wiped { fail SrtpError.Closed }
+    let head = try { rtp_header_len(packet)? } catch { _ => fail SrtpError.Malformed }
+    if packet.len > RTP_MAX_PACKET_BYTES + 16 { fail SrtpError.TooLarge }
+    let tag_len = c.profile.tag_len()
+    if packet.len - head < tag_len { fail SrtpError.Malformed }
+    let ssrc = std.bytes.load_u32_be(packet, 8)
+    let source = c.source(ssrc)
+    let .Some(index) = srtp_estimate_index(source.rtp, std.bytes.load_u16_be(packet, 2)) else { fail SrtpError.TooOld }
+    source.rtp.check(index)?
+    let body = packet.len - tag_len
+    let plain: Vec<u8> = match c.rtp.profile {
+        .Aes128CmSha1_80 => {
+            let want = srtp_tag(c.rtp.auth.view_of(), packet[0..body], (index >> 16).to_u32())
+            if !std.crypto.ct_eq_fixed(want[0..10], packet[body..packet.len]) { fail SrtpError.Unauthentic }
+            let out = packet[0..body].to_vec()
+            c.rtp.counter.counter_xor(srtp_counter_iv(c.rtp.salt.view_of(), ssrc, index), 0, mut out[head..body])
+            out
+        }
+        .AeadAes128Gcm => {
+            let out = std.bytes.Bytes.with_capacity(packet.len)
+            out.push_bytes(packet[0..head])
+            let nonce = srtp_gcm_nonce(c.rtp.salt.view_of(), ssrc, index)
+            try { c.rtp.gcm.open(nonce, packet[0..head], packet[head..packet.len], mut out)? } catch { _ => fail SrtpError.Unauthentic }
+            out.into_vec()
+        }
+    }
+    source.rtp.accept(index)
+    c.store(source)?
+    plain
+}
+
+/// Encrypts one RTCP compound packet, always with the E bit set.
+pub fn SrtpContext.protect_rtcp(mut c: SrtpContext, packet: [u8]) -> Vec<u8> fails { SrtpError } {
+    if c.wiped { fail SrtpError.Closed }
+    if packet.len < 8 || packet[0] >> 6 != 2 { fail SrtpError.Malformed }
+    if packet.len > RTP_MAX_PACKET_BYTES { fail SrtpError.TooLarge }
+    let ssrc = std.bytes.load_u32_be(packet, 4)
+    let source = c.source(ssrc)
+    let index = source.rtcp_next
+    if index > SRTCP_LAST_INDEX { fail SrtpError.KeyExhausted }
+    let sealed = srtp_seal_rtcp(c.rtcp, packet, ssrc, index)?
+    source.rtcp_next = index + 1
+    c.store(source)?
+    sealed
+}
+
+priv fn srtp_seal_rtcp(k: SrtpKeys, packet: [u8], ssrc: u32, index: u32) -> Vec<u8> fails { SrtpError } {
+    let word = 0x8000_0000u32 | index
+    match k.profile {
+        .Aes128CmSha1_80 => {
+            let out = packet.to_vec()
+            let end = out.len()
+            k.counter.counter_xor(srtp_counter_iv(k.salt.view_of(), ssrc, index.to_u64()), 0, mut out[8..end])
+            let tag = srtp_tag(k.auth.view_of(), out.view_of(), word)
+            let tail = std.bytes.Bytes.from_vec(move out)
+            tail.push_u32_be(word)
+            tail.push_bytes(tag[0..10])
+            tail.into_vec()
+        }
+        .AeadAes128Gcm => {
+            let aad = std.bytes.Bytes.with_capacity(12)
+            aad.push_bytes(packet[0..8])
+            aad.push_u32_be(word)
+            let out = std.bytes.Bytes.with_capacity(packet.len + 20)
+            out.push_bytes(packet[0..8])
+            let nonce = srtp_gcm_nonce(k.salt.view_of(), ssrc, index.to_u64())
+            try { k.gcm.seal(nonce, aad.view_of(), packet[8..packet.len], mut out)? } catch { _ => fail SrtpError.TooLarge }
+            out.push_u32_be(word)
+            out.into_vec()
+        }
+    }
+}
+
+/// Authenticates one SRTCP packet and decrypts it when its (authenticated) E bit is set.
+pub fn SrtpContext.unprotect_rtcp(mut c: SrtpContext, packet: [u8]) -> Vec<u8> fails { SrtpError } {
+    if c.wiped { fail SrtpError.Closed }
+    let tag_len = c.profile.tag_len()
+    if packet.len < 8 + 4 + tag_len || packet[0] >> 6 != 2 { fail SrtpError.Malformed }
+    if packet.len > RTP_MAX_PACKET_BYTES + 20 { fail SrtpError.TooLarge }
+    let word_at = match c.profile { .Aes128CmSha1_80 => packet.len - 14, .AeadAes128Gcm => packet.len - 4 }
+    let word = std.bytes.load_u32_be(packet, word_at)
+    let index = word & SRTCP_LAST_INDEX
+    let ssrc = std.bytes.load_u32_be(packet, 4)
+    let source = c.source(ssrc)
+    source.rtcp.check(index.to_u64())?
+    let plain = srtp_open_rtcp(c.rtcp, packet, ssrc, word)?
+    source.rtcp.accept(index.to_u64())
+    c.store(source)?
+    plain
+}
+
+priv fn srtp_open_rtcp(k: SrtpKeys, packet: [u8], ssrc: u32, word: u32) -> Vec<u8> fails { SrtpError } {
+    let index = (word & SRTCP_LAST_INDEX).to_u64()
+    let encrypted = word >> 31 == 1
+    match k.profile {
+        .Aes128CmSha1_80 => {
+            let body = packet.len - 14
+            let want = srtp_tag(k.auth.view_of(), packet[0..body], word)
+            if !std.crypto.ct_eq_fixed(want[0..10], packet[packet.len - 10..packet.len]) { fail SrtpError.Unauthentic }
+            let out = packet[0..body].to_vec()
+            if encrypted { k.counter.counter_xor(srtp_counter_iv(k.salt.view_of(), ssrc, index), 0, mut out[8..body]) }
+            out
+        }
+        .AeadAes128Gcm => {
+            let end = packet.len - 4
+            let clear = if encrypted { 8 } else { end - 16 }
+            let aad = std.bytes.Bytes.with_capacity(clear + 4)
+            aad.push_bytes(packet[0..clear])
+            aad.push_u32_be(word)
+            let out = std.bytes.Bytes.with_capacity(end)
+            out.push_bytes(packet[0..clear])
+            let nonce = srtp_gcm_nonce(k.salt.view_of(), ssrc, index)
+            try { k.gcm.open(nonce, aad.view_of(), packet[clear..end], mut out)? } catch { _ => fail SrtpError.Unauthentic }
+            out.into_vec()
+        }
+    }
+}
