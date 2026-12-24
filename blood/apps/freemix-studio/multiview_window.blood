@@ -11,7 +11,15 @@ priv const CONF_SPOT: (f64, f64, f64, f64) = (680.0, 118.0, 320.0, 180.0)
 priv const TAG_SAVE: i64 = 101
 priv const TAG_LOAD: i64 = 102
 priv const TAG_WIPE: i64 = 103
+priv const WALL_KEEP: i64 = 104
+priv const WALL_SHUT: i64 = 105
+priv const WALL_METERS_ALL: i64 = 106
+priv const WALL_METERS_NONE: i64 = 107
 priv const TAG_CELL: i64 = 200
+// The meter box at one of the 16 places, from 0, and the menu item of one cell
+// of the grid, from 1. Their numbers differ below four columns.
+priv const WALL_BOX: i64 = 300
+priv const WALL_METER: i64 = 400
 // An older picture is not live and is removed.
 priv const STALE_NS: u64 = 2_000_000_000
 
@@ -37,15 +45,21 @@ priv struct WallBoard {
     priv columns: Ref
     priv rows: Ref
     priv cells: Vec<Ref>
+    priv boxes: Vec<Ref>
+    // The spoken name of each box, rewritten only when it changes.
+    priv box_names: Vec<str>
     priv confidence: Ref
     priv display: Ref
     priv labels: Ref
     priv tally: Ref
     priv clocks: Ref
-    priv meters: Ref
+    priv meters: TextLine
+    priv meters_all: Ref
+    priv meters_none: Ref
     priv hint: TextLine
     priv save: Ref
     priv revert: Ref
+    priv keep: Ref
     priv wipe: Ref
     priv undo: Ref
     priv redo: Ref
@@ -59,15 +73,28 @@ priv struct WallBoard {
     priv titles: Vec<str> = []
     priv confidences: Vec<freemix.protocol.WireMultiviewConfidence> = []
     priv confidence_titles: Vec<str> = []
-    priv kept_meters: Vec<freemix.protocol.WireMultiviewSource> = []
+    priv desk: WallMeterDesk
     priv size: Extents = Extents {}
     priv armed_until: u64 = 0
     // A message about a choice that was not sent, until the session's changes.
     priv local: str = ""
     priv local_for: str = ""
+    priv lang: freemix.ui.GuideLanguage = .En
+    // The changed draft of the grid that is not on screen.
+    priv shelf: Vec<WallDraft> = []
+    priv order: Option<WallOrder> = .None
+    // Commands given to the worker, and those it had handled at the last view.
+    priv sent: u64 = 0
+    priv done: u64 = 0
+    // Why the window stayed open. Closing again before then leaves.
+    priv leave: Option<freemix.ui.GuideText> = .None
+    priv leave_until: u64 = 0
 }
 
 priv enum WallJob { Act(freemix.studio_admin.OutputAction), Watch(Vec<freemix.studio_admin.WallTarget>) }
+
+// `done` counts the commands handled before `view` was made.
+priv struct WallNews { priv view: freemix.studio_admin.OutputView, priv done: u64 }
 
 // One decoded picture, as a bitmap file that AppKit can load.
 priv struct WallShot {
@@ -105,7 +132,9 @@ priv fn choices(root: Ref, spoken: str, at: (f64, f64, f64, f64), titles: Vec<st
     view
 }
 
-priv fn build_wall() -> WallBoard needs { OutputKit } fails { OutputsError } {
+priv fn wall_say(lang: freemix.ui.GuideLanguage, en: str, es: str) -> str { freemix.ui.guide_text(en, es).pick(lang) }
+
+priv fn build_wall(lang: freemix.ui.GuideLanguage) -> WallBoard needs { OutputKit } fails { OutputsError } {
     let area = Box { x: 0.0, y: 0.0, w: WALL_W, h: WALL_H }
     let .Some(win) = OutputKit.window(OutputKit.alloc(OutputKit.window_class()), area, 7, 2, false) else {
         fail OutputsError.WindowUnavailable
@@ -121,74 +150,114 @@ priv fn build_wall() -> WallBoard needs { OutputKit } fails { OutputsError } {
     OutputKit.spoken(backdrop.view, false)
     let header = wall_text(root, 20.0, 14.0, 640.0, "", true)
     let link = wall_text(root, 20.0, 34.0, 980.0)
-    let slots = choices(root, "Multiview to show and edit", (17.0, 60.0, 180.0, 26.0), ["Multiview 1", "Multiview 2"].to_vec())
+    let slots = choices(root, wall_say(lang, "Multiview to show and edit", "Multiview que ver y editar"), (17.0, 60.0, 180.0, 26.0),
+        ["Multiview 1", "Multiview 2"].to_vec())
     let tip = wall_text(root, 210.0, 64.0, 790.0)
-    let _ = wall_text(root, 680.0, 96.0, 320.0, "Confidence", true)
-    let panes = [picture_pane(root, "Live multiview picture", GRID_SPOT), picture_pane(root, "Live confidence picture", CONF_SPOT)].to_vec()
-    let _ = wall_text(root, 20.0, 470.0, 200.0, "Saved grid", true)
-    let _ = wall_text(root, 20.0, 498.0, 50.0, "Name")
+    let _ = wall_text(root, 680.0, 96.0, 320.0, wall_say(lang, "Confidence", "Confianza"), true)
+    let panes = [picture_pane(root, wall_say(lang, "Live multiview picture", "Imagen en directo del multiview"), GRID_SPOT),
+        picture_pane(root, wall_say(lang, "Live confidence picture", "Imagen en directo de confianza"), CONF_SPOT)].to_vec()
+    let _ = wall_text(root, 20.0, 470.0, 145.0, wall_say(lang, "Saved grid", "Cuadrícula guardada"), true)
+    let _ = wall_text(root, 170.0, 470.0, 495.0, wall_say(lang, "Check a cell to show its audio meters. ⌥⌘1–9 switches cells 1–9.",
+        "Marca una celda para ver sus medidores de audio. ⌥⌘1–9: celdas 1–9."))
+    let _ = wall_text(root, 20.0, 498.0, 50.0, wall_say(lang, "Name", "Nombre"))
     let name = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.field_class()), spot(72.0, 496.0, 270.0, 22.0, WALL_H)))
-    OutputKit.speak(name, words("Multiview name"))
+    OutputKit.speak(name, words(wall_say(lang, "Multiview name", "Nombre del multiview")))
     OutputKit.add(root, name)
     let sizes = ["1", "2", "3", "4"].to_vec()
-    let _ = wall_text(root, 362.0, 498.0, 65.0, "Columns")
-    let columns = choices(root, "Columns", (425.0, 494.0, 64.0, 26.0), sizes)
-    let _ = wall_text(root, 510.0, 498.0, 45.0, "Rows")
-    let rows = choices(root, "Rows", (553.0, 494.0, 64.0, 26.0), sizes)
+    let across = wall_say(lang, "Columns", "Columnas")
+    let _ = wall_text(root, 362.0, 498.0, 65.0, across)
+    let columns = choices(root, across, (425.0, 494.0, 64.0, 26.0), sizes)
+    let down = wall_say(lang, "Rows", "Filas")
+    let _ = wall_text(root, 510.0, 498.0, 45.0, down)
+    let rows = choices(root, down, (553.0, 494.0, 64.0, 26.0), sizes)
     let cells: Vec<Ref> = []
+    let boxes: Vec<Ref> = []
+    let box_names: Vec<str> = []
     for i in 0..16 {
         let x = 17.0 + 162.0 * (i % 4).to_f64()
-        cells.push(choices(root, "Row ${i / 4 + 1}, column ${i % 4 + 1}", (x, 528.0 + 28.0 * (i / 4).to_f64(), 160.0, 26.0), []))
+        let top = 528.0 + 28.0 * (i / 4).to_f64()
+        let place = wall_say(lang, "Row ${i / 4 + 1}, column ${i % 4 + 1}", "Fila ${i / 4 + 1}, columna ${i % 4 + 1}")
+        cells.push(choices(root, place, (x, top, 138.0, 26.0), []))
+        // Right after its cell, so Tab goes from one to the other.
+        let mark = check_box(root, picks, "", spot(x + 139.0, top + 2.0, 20.0, 22.0, WALL_H))
+        OutputKit.set_tag(mark, WALL_BOX + i.to_i64())
+        boxes.push(mark)
+        box_names.push("")
     }
-    let _ = wall_text(root, 680.0, 470.0, 300.0, "Confidence and overlays", true)
-    let confidence = choices(root, "Confidence view", (677.0, 494.0, 326.0, 26.0), [])
-    let display = choices(root, "Where confidence is shown", (677.0, 524.0, 326.0, 26.0),
-        ["Separate confidence view", "Replace the grid"].to_vec())
-    let labels = check_box(root, picks, "Labels", spot(680.0, 556.0, 100.0, 22.0, WALL_H))
+    let _ = wall_text(root, 680.0, 470.0, 300.0, wall_say(lang, "Confidence and overlays", "Confianza y superposiciones"), true)
+    let confidence = choices(root, wall_say(lang, "Confidence view", "Vista de confianza"), (677.0, 494.0, 326.0, 26.0), [])
+    let display = choices(root, wall_say(lang, "Where confidence is shown", "Dónde se muestra la confianza"), (677.0, 524.0, 326.0, 26.0),
+        [wall_say(lang, "Separate confidence view", "Vista de confianza aparte"), wall_say(lang, "Replace the grid", "En lugar de la cuadrícula")].to_vec())
+    let labels = check_box(root, picks, wall_say(lang, "Labels", "Rótulos"), spot(680.0, 556.0, 100.0, 22.0, WALL_H))
     let tally = check_box(root, picks, "Tally", spot(785.0, 556.0, 100.0, 22.0, WALL_H))
-    let clocks = check_box(root, picks, "Clocks", spot(890.0, 556.0, 100.0, 22.0, WALL_H))
-    let meters = choices(root, "Audio meters", (677.0, 584.0, 326.0, 26.0), [])
+    let clocks = check_box(root, picks, wall_say(lang, "Clocks", "Relojes"), spot(890.0, 556.0, 100.0, 22.0, WALL_H))
+    let meters = wall_text(root, 680.0, 588.0, 150.0)
+    let meters_all = push_button(root, picks, wall_say(lang, "Every Cell", "Todas"), WALL_METERS_ALL, spot(826.0, 583.0, 92.0, 28.0, WALL_H))
+    let meters_none = push_button(root, picks, wall_say(lang, "No Cell", "Ninguna"), WALL_METERS_NONE, spot(914.0, 583.0, 92.0, 28.0, WALL_H))
+    let every = words(wall_say(lang, "Audio meters on every cell (⌥⌘A)", "Medidores de audio en todas las celdas (⌥⌘A)"))
+    OutputKit.speak(meters_all, every)
+    OutputKit.tip(meters_all, every)
+    let nowhere = words(wall_say(lang, "No audio meters (⌥⌘0)", "Sin medidores de audio (⌥⌘0)"))
+    OutputKit.speak(meters_none, nowhere)
+    OutputKit.tip(meters_none, nowhere)
     let hint = wall_text(root, 20.0, 644.0, 980.0)
-    let save = push_button(root, picks, "Save Grid", TAG_SAVE, spot(14.0, 664.0, 130.0, 28.0, WALL_H))
-    let revert = push_button(root, picks, "Revert", TAG_LOAD, spot(146.0, 664.0, 110.0, 28.0, WALL_H))
-    let wipe = push_button(root, picks, "Clear Grid", TAG_WIPE, spot(258.0, 664.0, 140.0, 28.0, WALL_H))
-    let undo = push_button(root, picks, "Undo Show Edit", TAG_UNDO, spot(674.0, 664.0, 160.0, 28.0, WALL_H))
-    let redo = push_button(root, picks, "Redo Show Edit", TAG_REDO, spot(842.0, 664.0, 160.0, 28.0, WALL_H))
+    let save = push_button(root, picks, wall_say(lang, "Save Grid", "Guardar"), TAG_SAVE, spot(14.0, 664.0, 130.0, 28.0, WALL_H))
+    let revert = push_button(root, picks, wall_say(lang, "Revert", "Revertir"), TAG_LOAD, spot(146.0, 664.0, 110.0, 28.0, WALL_H))
+    let wipe = push_button(root, picks, wall_say(lang, "Clear Grid", "Vaciar"), TAG_WIPE, spot(258.0, 664.0, 140.0, 28.0, WALL_H))
+    let keep = push_button(root, picks, wall_say(lang, "Keep My Changes", "Conservar los míos"), WALL_KEEP, spot(400.0, 664.0, 160.0, 28.0, WALL_H))
+    OutputKit.tip(keep, words(wall_say(lang, "Keeps your draft. Saving it then replaces the other session's grid.",
+        "Conserva tu borrador. Al guardarlo sustituirás la cuadrícula de la otra sesión.")))
+    OutputKit.hide(keep, true)
+    let undo = push_button(root, picks, guide_label("Undo Show Edit", lang), TAG_UNDO, spot(674.0, 664.0, 160.0, 28.0, WALL_H))
+    let redo = push_button(root, picks, guide_label("Redo Show Edit", lang), TAG_REDO, spot(842.0, 664.0, 160.0, 28.0, WALL_H))
     let note = wall_text(root, 20.0, 698.0, 980.0)
-    WallBoard { win, picks, header, link, slots, tip, panes, name, columns, rows, cells, confidence, display, labels, tally, clocks,
-        meters, hint, save, revert, wipe, undo, redo, note }
+    WallBoard { win, picks, header, link, slots, tip, panes, name, columns, rows, cells, boxes, box_names, confidence, display, labels, tally, clocks,
+        meters, meters_all, meters_none, hint, save, revert, keep, wipe, undo, redo, note, lang, desk: wall_meter_desk(new_grid(1)) }
 }
 
-priv fn build_wall_menus(picks: Ref) -> Ref needs { OutputKit } {
+priv fn build_wall_menus(picks: Ref, lang: freemix.ui.GuideLanguage) -> Ref needs { OutputKit } {
     let bar = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words("")))
     let command = 0x100000u64
-    for name in ["FreeMix Studio", "Edit", "Multiview"] {
-        let holder = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(name), select_name("addObject:"), words(""))
-        let menu = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words(name)))
+    let option = 0x180000u64
+    for name in ["FreeMix Studio", "Edit", "Multiview", "Meters"] {
+        let title = match name { "Edit" => wall_say(lang, "Edit", "Edición"), "Meters" => wall_say(lang, "Meters", "Medidores"), _ => name.clone() }
+        let holder = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(title), select_name("addObject:"), words(""))
+        let menu = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words(title)))
         OutputKit.submenu(holder, menu)
         OutputKit.add_item(bar, holder)
         OutputKit.release(holder)
         match name {
             "FreeMix Studio" => {
-                item(menu, "Minimize", "addObject:", "m", command, .Some(picks), TAG_MINIMIZE)
-                item(menu, "Quit FreeMix Studio", "addObject:", "q", command, .Some(picks), TAG_QUIT)
+                item(menu, wall_say(lang, "Close Window", "Cerrar ventana"), "addObject:", "w", command, .Some(picks), WALL_SHUT)
+                item(menu, wall_say(lang, "Minimize", "Minimizar"), "addObject:", "m", command, .Some(picks), TAG_MINIMIZE)
+                item(menu, wall_say(lang, "Quit FreeMix Studio", "Salir de FreeMix Studio"), "addObject:", "q", command, .Some(picks), TAG_QUIT)
             }
             "Edit" => {
-                item(menu, "Undo Show Edit", "addObject:", "z", command, .Some(picks), TAG_UNDO)
-                item(menu, "Redo Show Edit", "addObject:", "z", command | 0x20000, .Some(picks), TAG_REDO)
+                item(menu, guide_label("Undo Show Edit", lang), "addObject:", "z", command, .Some(picks), TAG_UNDO)
+                item(menu, guide_label("Redo Show Edit", lang), "addObject:", "z", command | 0x20000, .Some(picks), TAG_REDO)
                 OutputKit.add_item(menu, OutputKit.separator(OutputKit.item_class()))
-                item(menu, "Copy", "copy:", "c", command, .None, 0)
-                item(menu, "Paste", "paste:", "v", command, .None, 0)
-                item(menu, "Select All", "selectAll:", "a", command, .None, 0)
+                item(menu, wall_say(lang, "Copy", "Copiar"), "copy:", "c", command, .None, 0)
+                item(menu, wall_say(lang, "Paste", "Pegar"), "paste:", "v", command, .None, 0)
+                item(menu, wall_say(lang, "Select All", "Seleccionar todo"), "selectAll:", "a", command, .None, 0)
             }
-            _ => {
-                item(menu, "Save Grid", "addObject:", "s", command, .Some(picks), TAG_SAVE)
-                item(menu, "Revert Grid", "addObject:", "r", command, .Some(picks), TAG_LOAD)
+            "Multiview" => {
+                item(menu, wall_say(lang, "Save Grid", "Guardar cuadrícula"), "addObject:", "s", command, .Some(picks), TAG_SAVE)
+                item(menu, wall_say(lang, "Revert Grid", "Revertir cuadrícula"), "addObject:", "r", command, .Some(picks), TAG_LOAD)
+                item(menu, wall_say(lang, "Keep My Changes", "Conservar mis cambios"), "addObject:", "", command, .Some(picks), WALL_KEEP)
                 OutputKit.add_item(menu, OutputKit.separator(OutputKit.item_class()))
                 // The pictures need a pointer. These items do not.
                 for i in 1..=16 {
                     let key = if i < 10 { "${i}" } else { "" }
-                    item(menu, "Send Cell ${i} to Preview", "addObject:", key, command, .Some(picks), TAG_CELL + i.to_i64())
+                    item(menu, wall_say(lang, "Send Cell ${i} to Preview", "Enviar celda ${i} a Previo"), "addObject:", key, command, .Some(picks), TAG_CELL + i.to_i64())
+                }
+            }
+            _ => {
+                item(menu, wall_say(lang, "Meters on Every Cell", "Medidores en todas las celdas"), "addObject:", "a", option, .Some(picks), WALL_METERS_ALL)
+                item(menu, wall_say(lang, "No Audio Meters", "Sin medidores de audio"), "addObject:", "0", option, .Some(picks), WALL_METERS_NONE)
+                OutputKit.add_item(menu, OutputKit.separator(OutputKit.item_class()))
+                for i in 1..=16 {
+                    let key = if i < 10 { "${i}" } else { "" }
+                    item(menu, wall_say(lang, "Switch Meters on Cell ${i}", "Cambiar medidores de la celda ${i}"), "addObject:", key, option, .Some(picks), WALL_METER + i.to_i64())
                 }
             }
         }
@@ -215,8 +284,7 @@ priv fn wall_name(b: WallBoard) -> str needs { OutputKit } {
     match (try text.to_str()) { .Ok(value) => value.clone(), .Err(_) => "" }
 }
 
-/// The grid the controls describe.
-priv fn read_grid(b: WallBoard) -> freemix.protocol.WireMultiviewDefinition needs { OutputKit } {
+priv fn read_cells(b: WallBoard) -> Vec<freemix.protocol.WireMultiviewSource> needs { OutputKit } {
     let columns = picked(b.columns) + 1
     let rows = picked(b.rows) + 1
     let sources: Vec<freemix.protocol.WireMultiviewSource> = []
@@ -226,10 +294,15 @@ priv fn read_grid(b: WallBoard) -> freemix.protocol.WireMultiviewDefinition need
             sources.push(if at < b.sources.len() { b.sources[at] } else { .Program })
         }
     }
-    let audio: Vec<freemix.protocol.WireMultiviewSource> = []
-    let mode = picked(b.meters)
-    if mode == 1 { audio = sources.clone() }
-    if mode == 2 { for source in b.kept_meters { if sources.contains(source) { audio.push(source) } } }
+    sources
+}
+
+/// The grid the controls describe.
+priv fn read_grid(b: WallBoard) -> freemix.protocol.WireMultiviewDefinition needs { OutputKit } {
+    let columns = picked(b.columns) + 1
+    let rows = picked(b.rows) + 1
+    let sources = read_cells(b)
+    let audio = wall_meter_list(b.desk, sources)
     let conf = picked(b.confidence)
     freemix.protocol.WireMultiviewDefinition {
         name: wall_name(b), columns: columns.to_u8(), rows: rows.to_u8(), sources,
@@ -243,21 +316,25 @@ priv fn read_grid(b: WallBoard) -> freemix.protocol.WireMultiviewDefinition need
     }
 }
 
-// Lists the show's sources, and any source of `grid` that the show lost.
-priv fn list_cells(mut b: WallBoard, view: freemix.studio_admin.OutputView, grid: freemix.protocol.WireMultiviewDefinition) -> bool needs { OutputKit } {
+// Lists the show's sources, and any source of `grid` that the show lost. Every
+// cell keeps its choice, also those outside the grid.
+priv fn list_cells(mut b: WallBoard, view: freemix.studio_admin.OutputView, grid: freemix.protocol.WireMultiviewDefinition) needs { OutputKit } {
     let sources: Vec<freemix.protocol.WireMultiviewSource> = [.Program, .Preview]
     for row in view.inputs { sources.push(.Input(freemix.protocol.WireInputId { value: row.id })) }
     for i in 1..=16 { sources.push(.Mix(i.to_u8())) }
     for source in grid.sources { if !sources.contains(source) { sources.push(source) } }
-    let titles = sources.map { source => source_text(view, source) }
-    if titles == b.titles && sources == b.sources { return false }
+    let titles = sources.map { source => wall_title(view, source, b.lang) }
+    if titles == b.titles && sources == b.sources { return }
+    let held: Vec<Option<freemix.protocol.WireMultiviewSource>> = []
     for cell in b.cells {
+        let at = picked(cell)
+        held.push(if at < b.sources.len() { .Some(b.sources[at]) } else { .None })
         OutputKit.clear_choices(cell)
         for title in titles { OutputKit.add_choice(cell, words(title)) }
     }
     b.sources = move sources
     b.titles = move titles
-    true
+    for i in 0..held.len() { if held[i] is .Some(source) { choose_cell(b, i, source) } }
 }
 
 priv fn choose_cell(b: WallBoard, cell: u64, source: freemix.protocol.WireMultiviewSource) needs { OutputKit } {
@@ -271,9 +348,9 @@ priv fn list_confidence(mut b: WallBoard, view: freemix.studio_admin.OutputView,
     // A removed cell stays selected here, and the hint explains the problem.
     if !modes.contains(grid.confidence) { modes.push(grid.confidence) }
     let titles = modes.map { mode => match mode {
-        .None => "No confidence view",
-        .InputsOnly => "Input cells only",
-        .SingleInput(id) => "Only ${source_text(view, .Input(id))}",
+        .None => wall_say(b.lang, "No confidence view", "Sin vista de confianza"),
+        .InputsOnly => wall_say(b.lang, "Input cells only", "Solo celdas de entrada"),
+        .SingleInput(id) => "${wall_say(b.lang, "Only", "Solo")} ${wall_title(view, .Input(id), b.lang)}",
     } }
     if titles == b.confidence_titles && modes == b.confidences { return }
     OutputKit.clear_choices(b.confidence)
@@ -284,12 +361,13 @@ priv fn list_confidence(mut b: WallBoard, view: freemix.studio_admin.OutputView,
 }
 
 priv fn write_grid(mut b: WallBoard, view: freemix.studio_admin.OutputView, grid: freemix.protocol.WireMultiviewDefinition) needs { OutputKit } {
-    let _ = list_cells(mut b, view, grid)
+    list_cells(mut b, view, grid)
     OutputKit.set_text(b.name, words(grid.name))
     let columns = grid.columns.to_u64()
     let rows = grid.rows.to_u64()
     OutputKit.choose(b.columns, columns.to_i64() - 1)
     OutputKit.choose(b.rows, rows.to_i64() - 1)
+    for cell in b.cells { OutputKit.choose(cell, 0) }
     for i in 0..grid.sources.len() { choose_cell(b, i / columns * 4 + i % columns, grid.sources[i]) }
     b.size = Extents { columns, rows }
     b.confidence_titles = []
@@ -298,23 +376,88 @@ priv fn write_grid(mut b: WallBoard, view: freemix.studio_admin.OutputView, grid
     OutputKit.set_state(b.labels, if grid.overlays.labels { 1 } else { 0 })
     OutputKit.set_state(b.tally, if grid.overlays.tally { 1 } else { 0 })
     OutputKit.set_state(b.clocks, if grid.overlays.clocks { 1 } else { 0 })
-    OutputKit.clear_choices(b.meters)
-    OutputKit.add_choice(b.meters, words("No audio meters"))
-    OutputKit.add_choice(b.meters, words("Meters on every cell"))
-    let some = grid.audio_meters.len() > 0 && grid.audio_meters != grid.sources
-    b.kept_meters = if some { grid.audio_meters.clone() } else { [] }
-    if some { OutputKit.add_choice(b.meters, words("Meters on ${grid.audio_meters.len()} cells, as saved")) }
-    OutputKit.choose(b.meters, if some { 2 } else if grid.audio_meters.len() > 0 { 1 } else { 0 })
 }
 
 priv fn load_grid(mut b: WallBoard, view: freemix.studio_admin.OutputView, slot: u8) needs { OutputKit } {
     b.slot = slot
     b.base = view.grid(slot)
     b.armed_until = 0
-    write_grid(mut b, view, b.base ?? new_grid(slot))
+    let grid = b.base.clone() ?? new_grid(slot)
+    b.desk = wall_meter_desk(grid)
+    write_grid(mut b, view, grid)
 }
 
-// A larger grid starts with sources that are not in it yet.
+// Goes on with the draft of this grid, or loads the saved one.
+priv fn open_grid(mut b: WallBoard, view: freemix.studio_admin.OutputView, slot: u8) needs { OutputKit } {
+    let rest: Vec<WallDraft> = []
+    let mine: Option<WallDraft> = .None
+    for draft in b.shelf { if draft.slot == slot { mine = .Some(draft.clone()) } else { rest.push(draft.clone()) } }
+    b.shelf = move rest
+    let .Some(draft) = mine else { return load_grid(mut b, view, slot) }
+    b.slot = slot
+    b.base = draft.base.clone()
+    b.desk = draft.desk.clone()
+    b.armed_until = 0
+    write_grid(mut b, view, draft.grid)
+}
+
+priv fn current_draft(b: WallBoard) -> WallDraft needs { OutputKit } {
+    WallDraft { slot: b.slot, base: b.base.clone(), grid: read_grid(b), desk: b.desk.clone() }
+}
+
+// Drafts of both grids, if they were loaded.
+priv fn wall_drafts(b: WallBoard) -> Vec<WallDraft> needs { OutputKit } {
+    let out = b.shelf.clone()
+    if b.slot > 0 { out.push(current_draft(b)) }
+    out
+}
+
+// Applies what the operator did to the cells since the last pass.
+priv fn follow_cells(mut b: WallBoard) needs { OutputKit } {
+    grow_grid(mut b)
+    let columns = picked(b.columns) + 1
+    let sources = read_cells(b)
+    wall_meter_follow(mut b.desk, columns, sources)
+}
+
+// Takes in a new view of the show: settles the save on its way, loads changed
+// grids where no draft would be lost, then shows the chosen slot.
+priv fn follow_show(mut b: WallBoard, view: freemix.studio_admin.OutputView, slot: u8) needs { OutputKit } {
+    let confirmed: Option<WallOrder> = .None
+    if b.order.clone() is .Some(order) {
+        let end = wall_order_end(order, view, b.done)
+        if end is .Saved { confirmed = .Some(order.clone()) }
+        if !(end is .Open) { b.order = .None }
+    }
+    let shelf: Vec<WallDraft> = []
+    for kept in b.shelf {
+        let draft = kept.clone()
+        let saved = view.grid(draft.slot)
+        if !wall_draft_settle(mut draft, saved, confirmed) && wall_draft_dirty(draft) { shelf.push(move draft) }
+    }
+    b.shelf = move shelf
+    if b.slot > 0 {
+        follow_cells(mut b)
+        let draft = current_draft(b)
+        let saved = view.grid(draft.slot)
+        let load = wall_draft_settle(mut draft, saved, confirmed)
+        if b.slot != slot {
+            if !load && wall_draft_dirty(draft) { b.shelf.push(move draft) }
+        } else if load { load_grid(mut b, view, slot) }
+        else {
+            b.base = draft.base.clone()
+            b.desk = draft.desk.clone()
+        }
+    }
+    if b.slot != slot { open_grid(mut b, view, slot) }
+    // The show's inputs may have changed. Keep the draft.
+    let now = read_grid(b)
+    list_cells(mut b, view, now)
+    list_confidence(mut b, view, now)
+}
+
+// A larger grid starts with sources that are not in it yet. A cell that was in
+// it before keeps its source if no other cell took it.
 priv fn grow_grid(mut b: WallBoard) needs { OutputKit } {
     let columns = picked(b.columns) + 1
     let rows = picked(b.rows) + 1
@@ -327,7 +470,7 @@ priv fn grow_grid(mut b: WallBoard) needs { OutputKit } {
                 let fresh = c >= old.columns || r >= old.rows
                 if fresh != (pass == 1) { continue }
                 let cell = r * 4 + c
-                if fresh {
+                if fresh && used.contains(b.sources[picked(b.cells[cell])]) {
                     for source in b.sources {
                         if !used.contains(source) {
                             choose_cell(b, cell, source)
@@ -342,57 +485,110 @@ priv fn grow_grid(mut b: WallBoard) needs { OutputKit } {
     b.size = Extents { columns, rows }
 }
 
-priv fn wall_reason(view: freemix.studio_admin.OutputView) -> str {
-    if !view.online { return if view.link.len() > 0 { "OFFLINE: ${view.link}" } else { "Connecting" } }
-    let text = "Role ${view.role}, revision ${view.revision}"
-    if view.edit_refusal is .Some(why) { text.push(". Grids are read-only: ${why}") }
+priv fn wall_reason(view: freemix.studio_admin.OutputView, lang: freemix.ui.GuideLanguage) -> str {
+    if !view.online {
+        if view.link.is_empty() { return wall_say(lang, "Connecting", "Conectando") }
+        return "${wall_say(lang, "OFFLINE", "SIN CONEXIÓN")}: ${wall_phrase(view.link, lang)}"
+    }
+    let text = wall_say(lang, "Role ${view.role}, revision ${view.revision}", "Rol ${view.role}, revisión ${view.revision}")
+    if view.edit_refusal is .Some(why) { text.push(". ${wall_locked(why, lang)}") }
     text
 }
 
+priv fn wall_locked(why: str, lang: freemix.ui.GuideLanguage) -> str {
+    "${wall_say(lang, "Grids are read-only", "Las cuadrículas son de solo lectura")}: ${wall_phrase(why, lang)}"
+}
+
+priv fn wall_hint(b: WallBoard, view: freemix.studio_admin.OutputView, draft: freemix.protocol.WireMultiviewDefinition,
+    saved: Option<freemix.protocol.WireMultiviewDefinition>) -> str {
+    let text = ""
+    if b.base != saved {
+        text = wall_say(b.lang, "Another session changed this grid. Revert to load it, or keep your changes.",
+            "Otra sesión cambió esta cuadrícula. Revierte para cargarla o conserva tus cambios.")
+    } else if b.order is .Some(order) && order.slot == b.slot {
+        text = wall_say(b.lang, "Waiting for the daemon to confirm this grid.", "Esperando a que el servidor confirme esta cuadrícula.")
+    } else if wall_unsavable(view, draft) is .Some(why) {
+        text = "${why.pick(b.lang)}."
+    } else if saved is .None {
+        text = wall_say(b.lang, "This multiview is empty. Save a grid to create it.", "Este multiview está vacío. Guarda una cuadrícula para crearlo.")
+    } else if saved != .Some(draft.clone()) {
+        text = wall_say(b.lang, "Not saved yet. The picture shows the saved grid.", "Sin guardar. La imagen muestra la cuadrícula guardada.")
+    }
+    for other in b.shelf {
+        if text.len() > 0 { text.push("  ") }
+        text.push(wall_say(b.lang, "Multiview ${other.slot} also has unsaved changes.", "El multiview ${other.slot} también tiene cambios sin guardar."))
+    }
+    text
+}
+
+// The boxes show the draft. Each is named after its cell and source.
+priv fn paint_meters(mut b: WallBoard, view: freemix.studio_admin.OutputView, draft: freemix.protocol.WireMultiviewDefinition,
+    loaded: bool, editable: bool) needs { OutputKit } {
+    let columns = draft.columns.to_u64()
+    for i in 0..16 {
+        let inside = loaded && i % 4 < columns && i / 4 < draft.rows.to_u64()
+        OutputKit.hide(b.cells[i], !inside)
+        OutputKit.enable(b.cells[i], editable)
+        OutputKit.hide(b.boxes[i], !inside)
+        OutputKit.enable(b.boxes[i], editable)
+        if !inside { continue }
+        let cell = i / 4 * columns + i % 4
+        let source = draft.sources[cell]
+        OutputKit.set_state(b.boxes[i], if wall_meter_on(b.desk, source) { 1 } else { 0 })
+        let title = wall_title(view, source, b.lang)
+        let name = wall_say(b.lang, "Audio meters on cell ${cell + 1}, ${title}", "Medidores de audio en la celda ${cell + 1}, ${title}")
+        if b.box_names[i] == name { continue }
+        b.box_names[i] = name.clone()
+        OutputKit.speak(b.boxes[i], words(name))
+        OutputKit.tip(b.boxes[i], words(if cell < 9 { "${name} (⌥⌘${cell + 1})" } else { name.clone() }))
+    }
+    let lit = draft.audio_meters.len()
+    let cells = draft.sources.len()
+    put(mut b.meters, wall_say(b.lang, "Audio meters: ${lit} of ${cells}", "Medidores: ${lit} de ${cells}"))
+    OutputKit.enable(b.meters_all, editable && !(draft.sources.all { source => draft.audio_meters.contains(source) }))
+    OutputKit.enable(b.meters_none, editable && lit > 0)
+}
+
+// Asked before the window closes. True: it stays this once, and the note says
+// what would be lost. A second try soon after goes through.
+priv fn wall_keep_open(mut b: WallBoard, now: u64) -> bool needs { OutputKit } {
+    if now < b.leave_until { return false }
+    let why = wall_leave_text(wall_drafts(b), b.order)
+    if why is .None { return false }
+    b.leave = why
+    b.leave_until = now.saturating_add(CONFIRM_NS)
+    true
+}
+
 priv fn paint_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit } {
-    put(mut b.header, if view.show.len() > 0 { view.show.clone() } else { "No show" })
-    put(mut b.link, wall_reason(view))
-    put(mut b.tip, if !view.online { "" } else if view.preview_refusal is .Some(why) { "Cells cannot be sent to Preview: ${why}" }
-        else { "Click an input cell to send it to Preview" })
+    let lang = b.lang
+    put(mut b.header, if view.show.len() > 0 { view.show.clone() } else { wall_say(lang, "No show", "Sin proyecto") })
+    put(mut b.link, wall_reason(view, lang))
+    put(mut b.tip, if !view.online { "" }
+        else if view.preview_refusal is .Some(why) { "${wall_say(lang, "Cells cannot be sent to Preview", "No se pueden enviar celdas a Previo")}: ${wall_phrase(why, lang)}" }
+        else { wall_say(lang, "Click an input cell to send it to Preview, or press ⌘ and its number",
+            "Haz clic en una celda de entrada, o pulsa ⌘ y su número, para enviarla a Previo") })
     let slot = (picked(b.slots) + 1).to_u8()
     let saved = view.grid(slot)
-    if view.online {
-        if b.slot != slot { load_grid(mut b, view, slot) }
-        else {
-            grow_grid(mut b)
-            let draft = read_grid(b)
-            let untouched = draft == (b.base ?? new_grid(slot))
-            if b.base != saved && (untouched || saved == .Some(draft.clone())) { load_grid(mut b, view, slot) }
-            else {
-                // The show's inputs may have changed. Keep the draft.
-                if list_cells(mut b, view, draft) { write_grid(mut b, view, draft) }
-                list_confidence(mut b, view, draft)
-            }
-        }
-    }
+    if view.online { follow_show(mut b, view, slot) }
     let draft = read_grid(b)
     let loaded = b.slot == slot
     let editable = view.online && loaded && view.edit_refusal is .None
-    let problem = grid_problem(draft)
+    let ready = wall_unsavable(view, draft) is .None
     let changed = b.base != .Some(draft.clone())
     let conflict = loaded && b.base != saved
-    for control in [b.name, b.columns, b.rows, b.confidence, b.labels, b.tally, b.clocks, b.meters] { OutputKit.enable(control, editable) }
+    let waiting = view.busy || b.order is .Some(_)
+    for control in [b.name, b.columns, b.rows, b.confidence, b.labels, b.tally, b.clocks] { OutputKit.enable(control, editable) }
     OutputKit.enable(b.display, editable && draft.confidence != .None)
-    for i in 0..16 {
-        OutputKit.hide(b.cells[i], !loaded || i % 4 >= draft.columns.to_u64() || i / 4 >= draft.rows.to_u64())
-        OutputKit.enable(b.cells[i], editable)
-    }
-    let hint = if !loaded { "" }
-        else if conflict { "Another session changed this grid. Revert to load it." }
-        else if problem.len() > 0 { problem }
-        else if saved is .None { "This multiview is empty. Save a grid to create it." }
-        else if changed { "Not saved yet. The picture shows the saved grid." } else { "" }
-    put(mut b.hint, hint)
-    OutputKit.enable(b.save, editable && changed && !conflict && problem.len() == 0 && !view.busy)
-    OutputKit.enable(b.revert, loaded && view.online && (conflict || (changed && b.base is .Some(_)) || (b.base is .None && draft != new_grid(slot))))
+    paint_meters(mut b, view, draft, loaded, editable)
+    put(mut b.hint, if loaded && view.online { wall_hint(b, view, draft, saved) } else { "" })
+    OutputKit.enable(b.save, editable && changed && !conflict && ready && !waiting)
+    OutputKit.enable(b.revert, loaded && view.online && (conflict || draft != (b.base.clone() ?? new_grid(slot))))
+    OutputKit.hide(b.keep, !conflict || !view.online)
+    OutputKit.enable(b.keep, editable && !waiting)
     if now >= b.armed_until { b.armed_until = 0 }
-    OutputKit.title(b.wipe, words(if b.armed_until > 0 { "Confirm Clear" } else { "Clear Grid" }))
-    OutputKit.enable(b.wipe, editable && saved is .Some(_) && !view.busy)
+    OutputKit.title(b.wipe, words(if b.armed_until > 0 { wall_say(lang, "Confirm Clear", "Confirmar") } else { wall_say(lang, "Clear Grid", "Vaciar") }))
+    OutputKit.enable(b.wipe, editable && saved is .Some(_) && !conflict && !waiting)
     OutputKit.enable(b.undo, view.online && view.undo_refusal is .None)
     OutputKit.enable(b.redo, view.online && view.redo_refusal is .None)
     // A picture leaves when it is old or shows another grid.
@@ -403,15 +599,17 @@ priv fn paint_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, now:
             b.panes[i].at = 0
             OutputKit.set_image(b.panes[i].view, .None)
         }
-        let why = if keep { "" } else if !view.online { "Offline" }
-            else if saved is .None { "Multiview ${slot} is not configured" }
-            else if missing { "No confidence view in this grid" }
-            else if view.picture_problem.len() > 0 { view.picture_problem.clone() } else { "Waiting for the picture" }
+        let why = if keep { "" } else if !view.online { wall_say(lang, "Offline", "Sin conexión") }
+            else if saved is .None { wall_say(lang, "Multiview ${slot} is not configured", "El multiview ${slot} no está configurado") }
+            else if missing { wall_say(lang, "No confidence view in this grid", "Esta cuadrícula no tiene vista de confianza") }
+            else if view.picture_problem.len() > 0 { wall_phrase(view.picture_problem, lang) } else { wall_say(lang, "Waiting for the picture", "Esperando la imagen") }
         put(mut b.panes[i].text, why)
     }
     if b.local.len() > 0 && b.local_for != view.note { b.local = "" }
-    let tone = if b.local.len() > 0 { freemix.studio_admin.OutputTone.Warn } else { view.tone }
-    put(mut b.note, if b.local.len() > 0 { b.local.clone() } else { view.note.clone() })
+    if now >= b.leave_until { b.leave = .None }
+    let own = if b.leave is .Some(why) { why.pick(lang) } else { b.local.clone() }
+    let tone = if own.len() > 0 { freemix.studio_admin.OutputTone.Warn } else { view.tone }
+    put(mut b.note, if own.len() > 0 { own } else { wall_note(view.note, lang) })
     if b.tone != tone {
         b.tone = tone
         let color = OutputKit.color_class()
@@ -476,14 +674,18 @@ priv fn take_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, now: 
     for i in 0..OutputKit.count(b.picks) { tags.push(OutputKit.tag(OutputKit.object(b.picks, i))) }
     if tags.len() > 0 { OutputKit.remove_all(b.picks) }
     let slot = (picked(b.slots) + 1).to_u8()
+    if tags.len() > 0 {
+        b.local = ""
+        if view.online && b.slot == slot { follow_cells(mut b) }
+    }
     for tag in tags {
-        if tag == TAG_QUIT { out.quit = true }
+        if tag == TAG_QUIT || tag == WALL_SHUT { out.quit = true }
         if tag == TAG_MINIMIZE { OutputKit.minimize(b.win, .None) }
         if !view.online || b.slot != slot { continue }
         if tag == TAG_LOAD { load_grid(mut b, view, slot) }
         if tag == TAG_UNDO && view.undo_refusal is .None { out.actions.push(.Undo) }
         if tag == TAG_REDO && view.redo_refusal is .None { out.actions.push(.Redo) }
-        if tag > TAG_CELL {
+        if tag > TAG_CELL && tag <= TAG_CELL + 16 {
             let why = ""
             if view.grid(slot) is .Some(grid) {
                 match cell_point(grid, (tag - TAG_CELL).to_u64()) {
@@ -492,32 +694,96 @@ priv fn take_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, now: 
                 }
             } else { why = "multiview ${slot} is not configured" }
             if why.len() > 0 {
-                b.local = "Not sent: ${why}"
-                b.local_for = view.note.clone()
+                let text = "${wall_say(b.lang, "Not sent", "No enviado")}: ${wall_phrase(why, b.lang)}"
+                wall_local(mut b, view, text)
             }
         }
-        if view.edit_refusal is .Some(_) || b.base != view.grid(slot) { continue }
-        if tag == TAG_SAVE {
-            let draft = read_grid(b)
-            if grid_problem(draft).len() == 0 && b.base != .Some(draft.clone()) {
-                out.actions.push(.Grid { slot, definition: .Some(draft), base: b.base.clone() })
-            }
-        }
-        if tag == TAG_WIPE && b.base is .Some(_) {
-            // The first press only arms it.
-            if now < b.armed_until {
-                out.actions.push(.Grid { slot, definition: .None, base: b.base.clone() })
-                load_grid(mut b, view, slot)
-            } else { b.armed_until = now + CONFIRM_NS }
-        }
+        if wall_edit_tag(tag) && edit_wall(mut b, view, slot, tag, now) is .Some(action) { out.actions.push(action) }
     }
     out
+}
+
+priv fn wall_local(mut b: WallBoard, view: freemix.studio_admin.OutputView, text: str) {
+    b.local = text.clone()
+    b.local_for = view.note.clone()
+}
+
+priv fn wall_edit_tag(tag: i64) -> bool {
+    tag == TAG_SAVE || tag == TAG_WIPE || tag == WALL_KEEP || tag == WALL_METERS_ALL || tag == WALL_METERS_NONE ||
+        (tag >= WALL_BOX && tag < WALL_BOX + 16) || (tag > WALL_METER && tag <= WALL_METER + 16)
+}
+
+// A menu item works while its button is off, so every refusal says why.
+priv fn edit_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, slot: u8, tag: i64, now: u64)
+    -> Option<freemix.studio_admin.OutputAction> needs { OutputKit } {
+    let lang = b.lang
+    if view.edit_refusal is .Some(why) {
+        wall_local(mut b, view, wall_locked(why, lang))
+        return .None
+    }
+    let draft = read_grid(b)
+    if tag == WALL_METERS_ALL || tag == WALL_METERS_NONE {
+        for source in draft.sources { wall_meter_set(mut b.desk, source, tag == WALL_METERS_ALL) }
+        return .None
+    }
+    if tag >= WALL_BOX {
+        let columns = draft.columns.to_u64()
+        let cell = 0u64
+        if tag > WALL_METER { cell = (tag - WALL_METER).to_u64() }
+        else {
+            let place = (tag - WALL_BOX).to_u64()
+            // A place outside the grid is no cell of it.
+            if place % 4 < columns { cell = place / 4 * columns + place % 4 + 1 }
+        }
+        if !wall_meter_toggle(mut b.desk, draft.sources, cell) {
+            wall_local(mut b, view, wall_say(lang, "This grid has ${draft.sources.len()} cells", "Esta cuadrícula tiene ${draft.sources.len()} celdas"))
+        }
+        return .None
+    }
+    if b.order is .Some(_) || view.busy {
+        wall_local(mut b, view, wall_say(lang, "Wait for the last command to be confirmed", "Espera a que se confirme el último comando"))
+        return .None
+    }
+    let saved = view.grid(slot)
+    if tag == WALL_KEEP {
+        if b.base != saved {
+            let mine = current_draft(b)
+            wall_draft_rebase(mut mine, saved)
+            b.base = mine.base.clone()
+            b.desk = mine.desk.clone()
+        }
+        return .None
+    }
+    if b.base != saved {
+        wall_local(mut b, view, wall_say(lang, "Another session changed this grid. Revert or keep your changes first",
+            "Otra sesión cambió esta cuadrícula. Revierte o conserva antes tus cambios"))
+        return .None
+    }
+    if tag == TAG_SAVE {
+        if wall_unsavable(view, draft) is .Some(why) {
+            wall_local(mut b, view, "${wall_say(lang, "Not saved", "No guardado")}: ${why.pick(lang)}")
+            return .None
+        }
+        if saved == .Some(draft.clone()) {
+            wall_local(mut b, view, wall_say(lang, "There are no changes to save", "No hay cambios que guardar"))
+            return .None
+        }
+        return .Some(.Grid { slot, definition: .Some(draft), base: saved })
+    }
+    if saved is .None { return .None }
+    // The first press only arms it. The draft stays until the daemon confirms.
+    if now < b.armed_until {
+        b.armed_until = 0
+        return .Some(.Grid { slot, definition: .None, base: saved })
+    }
+    b.armed_until = now + CONFIRM_NS
+    .None
 }
 
 // Uses the real controls and a real mouse event value on an offscreen window
 // that has no session.
 priv fn check_wall() -> bool needs { OutputKit } fails { OutputsError } {
-    let b = build_wall()?
+    let b = build_wall(.En)?
     defer {
         OutputKit.close(b.win)
         OutputKit.release(b.win)
@@ -550,6 +816,16 @@ priv fn check_wall() -> bool needs { OutputKit } fails { OutputsError } {
     // Grow to 2x2: the new cells hold unused sources, so the grid stays valid.
     OutputKit.choose(b.rows, 1)
     paint_wall(mut b, view, 4)
+    // The boxes follow their sources, and the new cells have no meters.
+    if OutputKit.state(b.boxes[0]) != 1 || OutputKit.state(b.boxes[1]) != 0 || OutputKit.covered(b.boxes[4]) || !OutputKit.covered(b.boxes[2]) { return false }
+    OutputKit.click(b.boxes[1], .None)
+    if take_wall(mut b, view, 4).actions.len() != 0 { return false }
+    paint_wall(mut b, view, 4)
+    let lit: Vec<freemix.protocol.WireMultiviewSource> = [.Program, .Input(input)]
+    if OutputKit.state(b.boxes[1]) != 1 || read_grid(b).audio_meters != lit { return false }
+    // Closing is held up once.
+    if !wall_keep_open(mut b, 4) || wall_keep_open(mut b, 4) { return false }
+    b.leave_until = 0
     let draft = read_grid(b)
     if draft.sources.len() != 4 || draft.sources[1] != .Input(input) || grid_problem(draft).len() > 0 || !OutputKit.enabled(b.save) { return false }
     OutputKit.click(b.save, .None)
@@ -567,20 +843,22 @@ priv fn check_wall() -> bool needs { OutputKit } fails { OutputsError } {
     let locked = view.clone()
     locked.edit_refusal = .Some("read-only")
     paint_wall(mut b, locked, 9)
-    if OutputKit.enabled(b.save) || OutputKit.enabled(b.wipe) || OutputKit.enabled(b.name) { return false }
+    if OutputKit.enabled(b.save) || OutputKit.enabled(b.wipe) || OutputKit.enabled(b.name) || OutputKit.enabled(b.boxes[0]) { return false }
     // An old picture is removed and cannot be clicked.
     paint_wall(mut b, view, 3 + STALE_NS)
     b.panes[0].at == 0 && wall_click(b, press) is .None
 }
 
 priv fn wall_worker(target: freemix.studio_admin.AdminTarget, nonce: str, jobs: std.sync.Channel<WallJob>,
-    views: std.sync.Channel<freemix.studio_admin.OutputView>, shots: std.sync.Channel<WallShot>)
+    views: std.sync.Channel<WallNews>, shots: std.sync.Channel<WallShot>)
     needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     provide { freemix.client.ClientTransport.Tcp } {
         let s = freemix.studio_admin.OutputSession.new(nonce)
         defer s.close()
         let shown = freemix.studio_admin.OutputView {}
         let tick = 0u64
+        let acts = 0u64
+        let told = 0u64
         loop {
             let now = std.sys.Clock.now() / 1_000_000
             s.step(target, now)
@@ -589,6 +867,7 @@ priv fn wall_worker(target: freemix.studio_admin.AdminTarget, nonce: str, jobs: 
                 .Ok(.Act(action)) => {
                     let _ = s.act(action, now)
                     acted = true
+                    acts += 1
                 }
                 .Ok(.Watch(targets)) => s.watch(targets),
                 .Err(.Closed) => return,
@@ -605,7 +884,10 @@ priv fn wall_worker(target: freemix.studio_admin.AdminTarget, nonce: str, jobs: 
             tick += 1
             if acted || tick % 5 == 0 {
                 let view = s.view()
-                if view != shown && views.try_send(view.clone()) is .Ok(_) { shown = move view }
+                if (view != shown || acts != told) && views.try_send(WallNews { view: view.clone(), done: acts }) is .Ok(_) {
+                    shown = move view
+                    told = acts
+                }
             }
             std.tasks.sleep(std.time.millis(4)) catch { _ => return }
         }
@@ -614,7 +896,7 @@ priv fn wall_worker(target: freemix.studio_admin.AdminTarget, nonce: str, jobs: 
 
 // Returns why the live view was incomplete, or empty text.
 priv fn drive_wall(mut b: WallBoard, app: Ref, offscreen: bool, jobs: std.sync.Channel<WallJob>,
-    views: std.sync.Channel<freemix.studio_admin.OutputView>, shots: std.sync.Channel<WallShot>) -> str needs { OutputKit, std.sys.Clock } {
+    views: std.sync.Channel<WallNews>, shots: std.sync.Channel<WallShot>) -> str needs { OutputKit, std.sys.Clock } {
     let view = freemix.studio_admin.OutputView {}
     let mode = words("kCFRunLoopDefaultMode")
     let started = std.sys.Clock.now()
@@ -637,12 +919,23 @@ priv fn drive_wall(mut b: WallBoard, app: Ref, offscreen: bool, jobs: std.sync.C
         for action in input.actions {
             b.local = ""
             if jobs.try_send(.Act(action.clone())) is .Err(_) {
-                b.local = "Not sent: the session is busy; try again"
-                b.local_for = view.note.clone()
+                let text = wall_say(b.lang, "Not sent: the session is busy; try again", "No enviado: la sesión está ocupada; inténtalo de nuevo")
+                wall_local(mut b, view, text)
+                continue
             }
+            b.sent += 1
+            if action is .Grid { slot, definition, .. } { b.order = .Some(WallOrder { slot, serial: b.sent, definition: definition.clone() }) }
         }
-        if pressed.quit { break }
-        while views.try_recv() is .Ok(next) { view = move next }
+        if pressed.quit {
+            if !wall_keep_open(mut b, now) { break }
+            // Quit also works while nobody could see why the window stays.
+            OutputKit.show(b.win, .None)
+            OutputKit.activate(app, true)
+        }
+        while views.try_recv() is .Ok(next) {
+            view = next.view.clone()
+            b.done = next.done
+        }
         while shots.try_recv() is .Ok(shot) { show_shot(mut b, shot, now) }
         paint_wall(mut b, view, now)
         OutputKit.update(app)
@@ -661,7 +954,11 @@ priv fn drive_wall(mut b: WallBoard, app: Ref, offscreen: bool, jobs: std.sync.C
             if waited > 8_000_000_000 {
                 return if !view.online { view.link.clone() } else if view.picture_problem.len() > 0 { view.picture_problem.clone() } else { "no picture arrived" }
             }
-        } else if !OutputKit.visible(b.win) && !away { break }
+        } else if !OutputKit.visible(b.win) && !away {
+            if !wall_keep_open(mut b, now) { break }
+            // Closed with unsaved work. The window still exists.
+            OutputKit.show(b.win, .None)
+        }
     }
     ""
 }
@@ -669,7 +966,7 @@ priv fn drive_wall(mut b: WallBoard, app: Ref, offscreen: bool, jobs: std.sync.C
 /// Shows the window until it closes. With `picture`, it stays offscreen, checks
 /// its own controls, writes the live view as a PNG and returns. Main thread only.
 pub fn run_wall_window(target: freemix.studio_admin.AdminTarget, picture: Option<str>)
-    needs { OutputKit, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { OutputsError } {
+    needs { OutputKit, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { OutputsError } {
     if std.os.target() is .MacOs {
         if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
         let nonce = std.Uuid.v4() catch { _ => fail OutputsError.WindowUnavailable }
@@ -683,16 +980,17 @@ pub fn run_wall_window(target: freemix.studio_admin.AdminTarget, picture: Option
             let _ = OutputKit.policy(app, 0)
             OutputKit.launch(app)
         }
-        let b = build_wall()?
+        let lang = guidance_start(.None).language
+        let b = build_wall(lang)?
         defer OutputKit.release(b.win)
         if !offscreen {
-            OutputKit.main_menu(app, build_wall_menus(b.picks))
+            OutputKit.main_menu(app, build_wall_menus(b.picks, lang))
             OutputKit.center(b.win)
             OutputKit.show(b.win, .None)
             OutputKit.activate(app, true)
         }
         let jobs = std.sync.Channel.new<WallJob>(4)
-        let views = std.sync.Channel.new<freemix.studio_admin.OutputView>(2)
+        let views = std.sync.Channel.new<WallNews>(2)
         let shots = std.sync.Channel.new<WallShot>(2)
         let saved = true
         let problem = scope {

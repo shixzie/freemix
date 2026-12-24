@@ -1,0 +1,24 @@
+namespace freemix_studio_main
+
+test "freeze state: the roster tells a refused freeze from a held one and gives the reason in both languages" {
+    let view = input_check_view()
+    let row = view.catalogue[3].clone()
+    assert !input_state_text(view, row).contains("FR")
+    view.frozen_inputs = [4]
+    assert input_state_text(view, row).contains("FROZEN (not confirmed)")
+    view.freezes = [freemix.protocol.InputFreezeStatus { input: input_wire(4) }]
+    assert input_state_text(view, row).ends_with("FROZEN") && freeze_refusal_text(input_freeze_state(view, 4)).is_none()
+    let seen: Vec<str> = []
+    for reason in [freemix.protocol.FreezeRefusal.OverBudget, .SourceMissing, .Revoked, .NotHeld] {
+        view.freezes[0].refusal = .Some(reason)
+        let short = input_state_text(view, row)
+        assert short.contains("FREEZE") && !short.contains("FROZEN")
+        let .Some(why) = freeze_refusal_text(input_freeze_state(view, 4)) else { assert false; return }
+        assert !why.en.is_empty() && !why.es.is_empty() && why.en != why.es && !seen.contains(why.en)
+        seen.push(why.en.clone())
+        // The way out stays open: the button now releases the freeze.
+        assert plan_input(view, t_form(4, view), IN_FREEZE) == .Ok(.Freeze { input: input_wire(4), frozen: false })
+    }
+    view.frozen_inputs.clear()
+    assert input_freeze_state(view, 4) == .Live && !input_state_text(view, row).contains("FREEZE")
+}

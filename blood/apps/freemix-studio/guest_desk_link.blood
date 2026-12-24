@@ -364,12 +364,41 @@ priv struct GuestMount {
     data: GuestDeskData = GuestDeskData {}
     // What the worker was told about the page.
     told: bool = false
+    /// What became of the changes. The status queries are none.
+    tally: MediaTally = MediaTally {}
+}
+
+/// Whether a change may have been made that the page no longer waits for. Only
+/// its own receipt ends this: the lobby does not show every change.
+priv fn guest_mount_uncertain(m: GuestMount) -> bool {
+    let flight: Option<u64> = if m.desk.flight is .Some(held) { .Some(held.token) } else { .None }
+    media_loose(m.tally, flight)
+}
+
+// `create`: the page waits for this answer, and it is for an invitation.
+priv fn guest_mount_settle(mut m: GuestMount, token: u64, outcome: GuestDeskOutcome, create: bool) {
+    match outcome {
+        .Lost => {}
+        .Unsent => { let _ = media_settle(mut m.tally, token, true) }
+        .Reply { reply } => match reply {
+            .Refused { .. } => { let _ = media_settle(mut m.tally, token, true) }
+            // Too late, the link was shown to nobody. The invitation is there
+            // and must be revoked, so this stays reported.
+            .Invited { .. } => if create { let _ = media_settle(mut m.tally, token) },
+            .Opened { .. } | .Done => if !create { let _ = media_settle(mut m.tally, token) },
+            .Status { .. } => {}
+        },
+    }
 }
 
 priv fn guest_mount_take(mut m: GuestMount, frame: GuestLinkFrame) {
     // Answers of a connection the page has not seen yet are for nobody.
     if frame.epoch == m.data.epoch {
-        for answer in frame.answers { let _ = guest_desk_answer(mut m.desk, answer.token, answer.outcome) }
+        for answer in frame.answers {
+            let create = m.desk.flight is .Some(held) && held.token == answer.token && held.tag == GD_CREATE
+            let _ = guest_desk_answer(mut m.desk, answer.token, answer.outcome)
+            guest_mount_settle(mut m, answer.token, answer.outcome, create)
+        }
     }
     m.data.online = frame.online
     m.data.epoch = frame.epoch
@@ -391,14 +420,20 @@ priv fn guest_mount_pull(mut m: GuestMount, view: freemix.studio_admin.OutputVie
 priv fn guest_mount_send(mut m: GuestMount, operation: Option<GuestDeskOperation>, jobs: std.sync.Channel<GuestLinkJob>) {
     let .Some(ready) = operation else { return }
     let token = ready.token
+    let change = !(ready.action is .Status { .. })
     if jobs.try_send(.Send { epoch: m.data.epoch, operation: ready.clone() }) is .Err(_) {
         let _ = guest_desk_answer(mut m.desk, token, .Unsent)
-    }
+        if change { media_refuse(mut m.tally) }
+    } else if change { media_sent(mut m.tally, token) }
 }
 
-/// Call after the worker has ended: drops answers nobody took.
+/// Call after the worker has ended. Its last receipts still count, and
+/// `guest_mount_uncertain` then tells whether a change has none.
 priv fn guest_mount_end(mut m: GuestMount, frames: std.sync.Channel<GuestLinkFrame>) {
-    while frames.try_recv() is .Ok(_) {}
+    // The page waits for nothing more, so no link or message enters it now.
+    m.desk.flight = .None
+    m.desk.asked = .None
+    while frames.try_recv() is .Ok(frame) { guest_mount_take(mut m, frame) }
     m.data.online = false
     m.data.role = .None
     guest_desk_forget(mut m.desk)

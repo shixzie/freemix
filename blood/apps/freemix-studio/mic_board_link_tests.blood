@@ -1,0 +1,265 @@
+namespace freemix_studio_main
+
+// The Mic Mix page and its session over the scripted in-memory transport.
+// There is no daemon and no microphone. `td_*` are the daemon's records from
+// the replay session's tests: its handshake is at revision 5.
+
+priv struct MblRig { link: MicLink, page: MicMount, now: u64 = 1_000 }
+
+// One pass of both sides, with frames and jobs handed over directly.
+priv fn mbl_pass(mut r: MblRig) needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError } {
+    r.now += 50
+    mic_link_step(mut r.link, td_target()?, r.now)
+    if r.link.changed {
+        mic_mount_take(mut r.page, mic_link_frame(r.link))
+        r.link.changed = false
+        r.link.answers = []
+    }
+    mic_board_sync(mut r.page.state, r.page.data, r.now)
+}
+
+priv fn mbl_reply(id: str, revision: u64, config: freemix.protocol.MicDeskConfig, live: Option<freemix.protocol.MicDeskStatus> = .None) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    td_inject(.MicDesk(freemix.protocol.MicDeskMessage { request_id: id.clone(), server: td_server(), revision, config: config.clone(), live: live.clone() }))?
+}
+
+// Answers every read as of `revision`. The commands that were sent are returned.
+priv fn mbl_serve(mut r: MblRig, revision: u64, config: freemix.protocol.MicDeskConfig) -> Vec<freemix.protocol.CommandMessage> needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let out: Vec<freemix.protocol.CommandMessage> = []
+    for _ in 0..8 {
+        mbl_pass(mut r)?
+        for message in td_sent()? {
+            match message {
+                .MicDeskRequest(ask) => mbl_reply(ask.request_id, revision, config)?,
+                .Command(command) => out.push(command.clone()),
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+priv fn mbl_new() -> MblRig needs { freemix.client.ClientTransport } {
+    let r = MblRig { link: new_mic_link("run1"), page: MicMount { data: MicBoardData { stage: mbt_stage() } } }
+    r.link.scrub = false
+    mic_link_job(mut r.link, .Show { visible: true }, r.now)
+    r
+}
+
+priv fn mbl_open(role: freemix.protocol.Role) -> MblRig needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = mbl_new()
+    mbl_pass(mut r)?
+    td_hello(role)?
+    let _ = mbl_serve(mut r, 5, mbt_config())?
+    r
+}
+
+priv fn mbl_press(mut r: MblRig, tag: i64) needs { freemix.client.ClientTransport } {
+    if mbt_press(mut r.page.state, r.page.data, tag) is .Some(operation) {
+        mic_link_job(mut r.link, .Send { epoch: r.page.data.epoch, operation: operation.clone() }, r.now)
+    }
+}
+
+// The one command among what was sent.
+priv fn mbl_one(sent: Vec<freemix.protocol.CommandMessage>) -> freemix.protocol.CommandMessage fails { freemix.studio_admin.AdminError } {
+    if sent.len() == 1 { return sent[0].clone() }
+    fail freemix.studio_admin.AdminError { message: "${sent.len()} commands were sent" }
+}
+
+priv fn mbl_reject(id: str, code: str, issue: str) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let fields: Vec<freemix.protocol.FieldIssue> = []
+    if !issue.is_empty() { fields.push(freemix.protocol.FieldIssue.new("mic_automix", issue, "local-secret detail")) }
+    td_answer(.Rejected { id: id.clone(), code: code.clone(), message: "local-secret detail", fields, current_revision: 6, retryable: false, reason: .None })?
+}
+
+priv fn mbl_changed(revision: u64, config: freemix.protocol.MicDeskConfig) -> freemix.protocol.ServerMessage {
+    td_batch(revision, .MicAutomixChanged { change: freemix.protocol.MicDeskChange { fingerprint: config.fingerprint() }, history: freemix.protocol.EditHistoryStatus.empty() })
+}
+
+test "mic board: the session connects for the open page, reads the groups and closes when nobody looks" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let idle = new_mic_link("run0")
+        mic_link_step(mut idle, td_target()?, 1)
+        assert !freemix.client.ClientTransport.is_connected()
+        for role in [freemix.protocol.Role.Audio, .Operator, .Admin] {
+            let r = mbl_open(role)?
+            assert r.page.data.online && r.page.data.current && r.page.state.group == 1 && mic_mount_reported(r.page) && mic_board_enabled(r.page.state, r.page.data, MB_GROUP_ON)
+            mic_link_job(mut r.link, .Show { visible: false }, r.now)
+            mbl_pass(mut r)?
+            let _ = td_sent()?
+            r.now += 10_000
+            mbl_pass(mut r)?
+            assert td_sent()?.is_empty() && r.link.phase == .Live
+            r.now += MIC_LINK_HIDDEN_MS
+            r.link.heard_at = r.now
+            mbl_pass(mut r)?
+            assert r.link.phase == .Idle && !freemix.client.ClientTransport.is_connected()
+        }
+    }
+}
+
+test "mic board: a live session keeps no sent line, so the credential is gone" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let link = new_mic_link("run1")
+        mic_link_job(mut link, .Show { visible: true }, 1)
+        mic_link_step(mut link, td_target()?, 1)
+        assert freemix.client.ClientTransport.is_connected() && freemix.client.ClientTransport.outbound_len() == 0
+    }
+}
+
+test "mic board: an accepted edit is sent once with both guards and then read back" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = mbl_open(.Audio)?
+        mbl_press(mut r, MB_GROUP_ON)
+        let command = mbl_one(mbl_serve(mut r, 5, mbt_config())?)?
+        assert command.idempotency_key == "run1-mic-1" && command.id == command.idempotency_key && command.expected_revision == .Some(5)
+        let .MicAutomix { operation } = command.payload else { assert false; return }
+        assert operation.fingerprint == mbt_config().fingerprint() && operation.operation == .EnableGroup { number: 1, enabled: false }
+        let config = mic_board_after(mbt_config(), operation.operation)
+        td_inject(mbl_changed(6, config))?
+        td_answer(.Accepted { id: command.id, revision: 6, scheduled_frame: .None })?
+        assert mbl_serve(mut r, 6, config)?.is_empty()
+        assert r.page.state.flight.is_none() && r.page.state.doubt.is_none() && !r.page.state.warn && r.page.data.current
+        assert r.page.state.picture is .Some(picture) && picture.revision == 6 && picture.config == config
+        assert r.page.data.stage == mbt_stage()
+    }
+}
+
+test "mic board: other work in the show only moves the revision that the next edit names" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = mbl_open(.Operator)?
+        td_inject(td_program(6, 5))?
+        mbl_pass(mut r)?
+        assert r.page.data.current && r.page.state.picture is .Some(picture) && picture.revision == 6 && picture.touched == 5
+        mbl_press(mut r, MB_GROUP_ON)
+        assert mbl_one(mbl_serve(mut r, 6, mbt_config())?)?.expected_revision == .Some(6)
+    }
+}
+
+test "mic board: a press on groups that have just changed is not sent" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = mbl_open(.Operator)?
+        let .Some(operation) = mbt_press(mut r.page.state, r.page.data, MB_GROUP_ON) else { assert false; return }
+        let config = mic_board_after(mbt_config(), .RemoveGroup { number: 3 })
+        td_inject(mbl_changed(6, config))?
+        mic_link_step(mut r.link, td_target()?, r.now + 1)
+        mic_link_job(mut r.link, .Send { epoch: r.page.data.epoch, operation }, r.now + 1)
+        assert mbl_serve(mut r, 6, config)?.is_empty()
+        assert r.page.state.flight.is_none() && r.page.state.doubt.is_none() && r.page.state.warn
+    }
+}
+
+test "mic board: after a broken connection nothing is sent again until the operator repeats it with the same key" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = mbl_open(.Operator)?
+        mbl_press(mut r, MB_NEW)
+        let first = mbl_one(mbl_serve(mut r, 5, mbt_config())?)?
+        mic_link_lost(mut r.link, r.now)
+        mbl_pass(mut r)?
+        assert !r.page.data.online && r.page.data.epoch == 2 && r.page.state.doubt.is_some() && mic_mount_keep_open(mut r.page)
+        r.now += 2_000
+        mbl_pass(mut r)?
+        td_hello(.Operator)?
+        assert mbl_serve(mut r, 5, mbt_config())?.is_empty()
+        assert r.page.data.online && mic_board_verdict(r.page.state, r.page.data) == .Untouched
+        td_inject(td_program(6, 5))?
+        assert mbl_serve(mut r, 6, mbt_config())?.is_empty()
+        mbl_press(mut r, MB_REPEAT)
+        let second = mbl_one(mbl_serve(mut r, 6, mbt_config())?)?
+        assert second.idempotency_key == first.idempotency_key && second.id != first.id
+        assert second.payload == first.payload && second.expected_revision == first.expected_revision
+        // The answer to the first try is not the answer to this one.
+        td_answer(.Accepted { id: first.id, revision: 6, scheduled_frame: .None })?
+        mbl_pass(mut r)?
+        assert r.page.state.flight.is_some()
+        mbl_reject(second.id, "revision_conflict", "")?
+        assert mbl_serve(mut r, 6, mbt_config())?.is_empty() && r.page.state.flight.is_none() && r.page.state.doubt.is_none()
+    }
+}
+
+test "mic board: silence and unclear refusals leave the outcome unknown" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = mbl_open(.Admin)?
+        mbl_press(mut r, MB_GROUP_ON)
+        let _ = mbl_one(mbl_serve(mut r, 5, mbt_config())?)?
+        r.now += MIC_LINK_COMMAND_MS
+        mbl_pass(mut r)?
+        assert r.page.data.online && r.page.state.flight.is_none() && r.page.state.doubt.is_some()
+        assert mbl_serve(mut r, 5, mbt_config())?.is_empty()
+    }
+    for (code, issue, outcome) in [("internal", "", MicBoardOutcome.Unknown), ("session_invalid", "", MicBoardOutcome.Unknown), ("unavailable", "", MicBoardOutcome.Unknown),
+        ("conflict", "mic_automix_changed", MicBoardOutcome.Stale), ("conflict", "input_locked", MicBoardOutcome.Refused { issue: "input_locked" })] {
+        let fields: Vec<freemix.protocol.FieldIssue> = []
+        if !issue.is_empty() { fields.push(freemix.protocol.FieldIssue.new("mic_automix", issue, "x")) }
+        let answer = freemix.protocol.CommandResult.Rejected { id: "a", code: code.clone(), message: "x", fields, current_revision: 5, retryable: false, reason: .None }
+        assert mic_link_outcome(answer) == outcome
+    }
+}
+
+test "mic board: refusals never show the server's own words" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = mbl_open(.Audio)?
+        mbl_press(mut r, MB_GROUP_ON)
+        let command = mbl_one(mbl_serve(mut r, 5, mbt_config())?)?
+        mbl_reject(command.id, "invalid_argument", "not_a_microphone")?
+        mbl_pass(mut r)?
+        let hint = mic_board_hint(r.page.state, r.page.data)
+        assert hint == mic_board_reason("not_a_microphone") && !hint.en.contains("local-secret")
+    }
+}
+
+test "mic board: a role without audio is told so, and nothing is asked" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = mbl_new()
+        mbl_pass(mut r)?
+        let _ = td_sent()?
+        td_hello(.Viewer)?
+        mbl_pass(mut r)?
+        r.now += 60_000
+        mbl_pass(mut r)?
+        assert td_sent()?.is_empty() && !freemix.client.ClientTransport.is_connected()
+        assert r.page.data.role == .Some(.Viewer) && r.page.state.picture.is_none() && mic_mount_reported(r.page)
+        assert mic_board_hint(r.page.state, r.page.data).en.contains("role")
+    }
+}
+
+test "mic board: levels are read again by themselves and go away when the answers stop" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = mbl_open(.Audio)?
+        r.now += MIC_LINK_POLL_MS
+        mbl_pass(mut r)?
+        let asked = false
+        for message in td_sent()? {
+            if message is .MicDeskRequest(ask) {
+                mbl_reply(ask.request_id, 5, mbt_config(), .Some(mbt_live(mbt_config())))?
+                asked = true
+            }
+        }
+        mbl_pass(mut r)?
+        assert asked && mic_board_live(r.page.state, r.page.data).is_some()
+        r.now += MIC_LINK_FRESH_MS
+        mbl_pass(mut r)?
+        assert mic_board_live(r.page.state, r.page.data).is_none() && r.page.data.current
+        // Undo and removed inputs can change the groups, a new name cannot.
+        assert !mic_link_apart("mic_automix_changed") && !mic_link_apart("undo") && !mic_link_apart("input_lifecycle_changed") && mic_link_apart("title_changed")
+    }
+}
+
+test "mic board: a server without the service says so and is asked again later" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = mbl_new()
+        mbl_pass(mut r)?
+        td_hello(.Audio)?
+        mbl_pass(mut r)?
+        let .Some(ask) = r.link.ask.clone() else { assert false; return }
+        mic_link_error(mut r.link, ask.id, "unavailable", r.now)
+        mbl_pass(mut r)?
+        assert r.page.data.online && !r.page.data.current && mic_board_hint(r.page.state, r.page.data).en.contains("no microphone groups service")
+        let _ = td_sent()?
+        r.now += MIC_LINK_REST_MS
+        assert mbl_serve(mut r, 5, mbt_config())?.is_empty() && r.page.data.current && r.page.data.problem.en.is_empty()
+    }
+}

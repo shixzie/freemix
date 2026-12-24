@@ -1,0 +1,362 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Media Lists page. Main thread only. The host builds it
+// in an empty page that fills the window, and calls `list_board_turn` once per
+// pass, also while another page is shown, and `list_board_pressed` for each tag
+// from LB_FIRST to LB_LAST.
+//
+// Only native controls, in reading order, so the Tab key and VoiceOver reach
+// each one. Every text is in the window's language.
+
+// `said` is the title and spoken text that the control has.
+priv struct LbButton { tag: i64, view: Ref, said: str = "" }
+
+priv struct LbLine { button: Ref, name: TextLine, times: TextLine, said: str = "" }
+
+// A fixed text beside a field. The field carries the name for VoiceOver.
+priv struct LbCaption { line: TextLine, text: freemix.ui.GuideText }
+
+// A text field and what is in it. `id` is that of the window's Help.
+priv struct LbCell { id: str, view: Ref, shown: str = "" }
+
+priv struct ListBoardPane {
+    root: Ref
+    lang: freemix.ui.GuideLanguage = .En
+    // The language of the fixed names. None: not written yet.
+    named: Option<freemix.ui.GuideLanguage> = .None
+    summary: TextLine
+    inputs: Picker<u64>
+    playing: TextLine
+    list: TextLine
+    lines: Vec<LbLine>
+    editor: TextLine
+    kinds: Picker<u64>
+    captions: Vec<LbCaption>
+    cells: Vec<LbCell>
+    buttons: Vec<LbButton>
+    hint: TextLine
+    // What the menus were last painted with. Only a difference from this is
+    // the operator's doing.
+    input_shown: u64 = 0
+    kind_shown: u64 = 0
+    seen: LbSeen = LbSeen {}
+}
+
+priv fn lb_push(mut out: Vec<LbButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+    out.push(LbButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)) })
+}
+
+priv fn lb_check(mut out: Vec<LbButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+    let view = check_box(root, picks, "", spot(x, top, w, 22.0))
+    OutputKit.set_tag(view, tag)
+    out.push(LbButton { tag, view })
+}
+
+priv fn lb_caption(mut out: Vec<LbCaption>, root: Ref, en: str, es: str, x: f64, top: f64, w: f64) needs { OutputKit } {
+    let line = text_line(root, x, top, w)
+    OutputKit.spoken(line.view, false)
+    out.push(LbCaption { line: move line, text: lb_text(en, es) })
+}
+
+priv fn lb_cell(mut out: Vec<LbCell>, root: Ref, id: str, x: f64, top: f64, w: f64, h: f64 = 22.0) needs { OutputKit } {
+    out.push(LbCell { id: id.clone(), view: input_field(root, lb_field_name(id).en, lb_field_help(id).en, x, top, w, h) })
+}
+
+/// Builds the page inside `root`, which must fill the window's content view.
+priv fn build_list_board_pane(root: Ref, picks: Ref) -> ListBoardPane needs { OutputKit } {
+    let b: Vec<LbButton> = []
+    let c: Vec<LbCell> = []
+    let t: Vec<LbCaption> = []
+    let summary = text_line(root, 20.0, 66.0, 640.0, true)
+    let inputs = picker<u64>(root, "Input", "", 16.0, 86.0, 420.0)
+    lb_push(mut b, root, picks, LB_REFRESH, 564.0, 85.0, 100.0)
+    let playing = text_line(root, 20.0, 117.0, 640.0)
+
+    let list = text_line(root, 20.0, 143.0, 262.0)
+    lb_caption(mut t, root, "Search", "Buscar", 286.0, 143.0, 52.0)
+    lb_cell(mut c, root, "list.search", 340.0, 141.0, 136.0)
+    lb_push(mut b, root, picks, LB_BACK, 484.0, 138.0, 46.0)
+    lb_push(mut b, root, picks, LB_NEXT, 528.0, 138.0, 46.0)
+    lb_push(mut b, root, picks, LB_ABOVE, 572.0, 138.0, 46.0)
+    lb_push(mut b, root, picks, LB_BELOW, 616.0, 138.0, 46.0)
+    let lines: Vec<LbLine> = []
+    for i in 0..LB_ROWS {
+        let top = 170.0 + i.to_f64() * 21.0
+        let button = push_button(root, picks, "", LB_ROW + i.to_i64(), spot(15.0, top - 2.0, 56.0, 22.0))
+        lines.push(LbLine { button, name: text_line(root, 76.0, top, 358.0), times: text_line(root, 440.0, top, 220.0) })
+    }
+    lb_push(mut b, root, picks, LB_MARK, 15.0, 340.0, 92.0)
+    lb_push(mut b, root, picks, LB_UNMARK, 103.0, 340.0, 92.0)
+    lb_push(mut b, root, picks, LB_EARLIER, 191.0, 340.0, 80.0)
+    lb_push(mut b, root, picks, LB_LATER, 267.0, 340.0, 80.0)
+    lb_push(mut b, root, picks, LB_PLACE, 343.0, 340.0, 86.0)
+    lb_cell(mut c, root, "list.place", 430.0, 343.0, 44.0)
+    lb_push(mut b, root, picks, LB_REMOVE, 480.0, 340.0, 94.0)
+    // Last, apart from the buttons that edit: this one is live.
+    lb_push(mut b, root, picks, LB_CUE, 570.0, 340.0, 94.0)
+
+    let editor = text_line(root, 20.0, 374.0, 640.0, true)
+    lb_caption(mut t, root, "Title", "Título", 20.0, 399.0, 54.0)
+    lb_cell(mut c, root, "list.title", 76.0, 397.0, 324.0)
+    lb_push(mut b, root, picks, LB_SAVE_TITLE, 405.0, 394.0, 130.0)
+    lb_push(mut b, root, picks, LB_DISCARD, 533.0, 394.0, 130.0)
+    lb_caption(mut t, root, "File", "Archivo", 20.0, 427.0, 54.0)
+    lb_cell(mut c, root, "list.file", 76.0, 425.0, 324.0)
+    lb_push(mut b, root, picks, LB_REPLACE, 405.0, 422.0, 130.0)
+    lb_push(mut b, root, picks, LB_KEEP, 533.0, 422.0, 130.0)
+    lb_caption(mut t, root, "In", "Entrada", 20.0, 455.0, 54.0)
+    lb_cell(mut c, root, "list.in", 76.0, 453.0, 92.0)
+    lb_caption(mut t, root, "Out", "Salida", 178.0, 455.0, 42.0)
+    lb_cell(mut c, root, "list.out", 222.0, 453.0, 92.0)
+    lb_caption(mut t, root, "frames", "fotogramas", 322.0, 455.0, 80.0)
+    lb_push(mut b, root, picks, LB_SAVE_MARKS, 405.0, 450.0, 130.0)
+
+    lb_check(mut b, root, picks, LB_AUTO_NEXT, 20.0, 483.0, 104.0)
+    lb_check(mut b, root, picks, LB_AUTO_FIRST, 126.0, 483.0, 136.0)
+    lb_check(mut b, root, picks, LB_LOOP, 264.0, 483.0, 70.0)
+    lb_check(mut b, root, picks, LB_SHUFFLE, 336.0, 483.0, 94.0)
+    lb_push(mut b, root, picks, LB_RESHUFFLE, 533.0, 478.0, 130.0)
+    lb_caption(mut t, root, "Transition", "Transición", 20.0, 511.0, 70.0)
+    let kinds = picker<u64>(root, "Transition", "", 90.0, 506.0, 160.0)
+    lb_cell(mut c, root, "list.frames", 256.0, 509.0, 58.0)
+    lb_caption(mut t, root, "frames", "fotogramas", 322.0, 511.0, 80.0)
+    lb_push(mut b, root, picks, LB_SAVE_OPTIONS, 405.0, 506.0, 258.0)
+
+    lb_cell(mut c, root, "list.box", 20.0, 540.0, 380.0, 56.0)
+    lb_push(mut b, root, picks, LB_ADD, 405.0, 536.0, 88.0)
+    lb_push(mut b, root, picks, LB_INSERT, 490.0, 536.0, 88.0)
+    lb_push(mut b, root, picks, LB_MAKE, 575.0, 536.0, 88.0)
+    lb_push(mut b, root, picks, LB_IMPORT, 405.0, 564.0, 130.0)
+    lb_push(mut b, root, picks, LB_EXPORT, 533.0, 564.0, 130.0)
+    lb_caption(mut t, root, "Folder of the M3U", "Carpeta de la M3U", 20.0, 603.0, 126.0)
+    lb_cell(mut c, root, "list.folder", 150.0, 601.0, 250.0)
+    lb_push(mut b, root, picks, LB_REPEAT, 405.0, 598.0, 130.0)
+    lb_push(mut b, root, picks, LB_DISMISS, 533.0, 598.0, 130.0)
+    let hint = text_line(root, 20.0, 631.0, 640.0)
+    ListBoardPane { root, summary, inputs, playing, list, lines: move lines, editor, kinds, captions: move t, cells: move c, buttons: move b, hint }
+}
+
+/// Follows the window's language. The next paint rewrites every text.
+priv fn list_board_language(mut p: ListBoardPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+/// What a field holds, or "" while there is nothing to show.
+priv fn lb_cell_text(s: LbState, id: str) -> str {
+    match id {
+        "list.search" => return s.search.clone(),
+        "list.place" => return s.goto.clone(),
+        "list.box" => return s.files.clone(),
+        "list.folder" => return s.folder.clone(),
+        "list.frames" => return if lb_shown_options(s) is .Some(options) { options.frames.clone() } else { "" },
+        _ => {}
+    }
+    let .Some(form) = lb_shown_form(s) else { return "" }
+    match id { "list.title" => form.title.clone(), "list.file" => form.file.clone(), "list.in" => form.first.clone(), _ => form.last.clone() }
+}
+
+/// Takes the text of one field. Whatever the page does not take now keeps its
+/// last value, and painting brings that back.
+priv fn lb_cell_put(mut s: LbState, id: str, text: str) {
+    match id {
+        "list.search" => return lb_type_search(mut s, text),
+        "list.place" => {
+            s.goto = text.clone()
+            return
+        }
+        "list.box" => return lb_type_files(mut s, text),
+        "list.folder" => {
+            if lb_box_off(s).en.is_empty() { s.folder = text.clone() }
+            return
+        }
+        "list.frames" => {
+            let .Some(options) = lb_shown_options(s) else { return }
+            options.frames = text.clone()
+            return lb_type_options(mut s, options)
+        }
+        _ => {}
+    }
+    let .Some(form) = lb_shown_form(s) else { return }
+    match id {
+        "list.title" => { form.title = text.clone() }
+        "list.file" => { form.file = text.clone() }
+        "list.in" => { form.first = text.clone() }
+        _ => { form.last = text.clone() }
+    }
+    lb_type(mut s, form)
+}
+
+/// Whether a field takes typing now.
+priv fn lb_cell_open(s: LbState, data: LbData, id: str) -> bool {
+    match id {
+        "list.search" => s.view.is_some(),
+        "list.place" => lb_edit_off(s, data).en.is_empty(),
+        "list.box" | "list.folder" => lb_box_off(s).en.is_empty(),
+        // The length of a cut is kept for another transition, but not asked for.
+        "list.frames" => lb_typing_off(s).en.is_empty() && lb_shown_options(s) is .Some(options) && options.kind != 0,
+        _ => lb_typing_off(s).en.is_empty() && lb_shown_form(s).is_some(),
+    }
+}
+
+// The box holds a whole playlist; the other fields one line.
+priv fn lb_read_cell(cell: LbCell) -> str needs { OutputKit } { if cell.id == "list.box" { files_text(cell.view) } else { exact_text(cell.view) } }
+
+/// Takes what the operator changed since the last paint, for the item it was
+/// typed for, then follows the menu of inputs.
+priv fn list_board_collect(mut p: ListBoardPane, mut s: LbState) needs { OutputKit } {
+    if p.named.is_none() { return }
+    for i in 0..p.cells.len() {
+        let text = lb_read_cell(p.cells[i])
+        if text == p.cells[i].shown { continue }
+        // Too long to read. Painting brings the last good text back.
+        if text == "\n" { lb_say(mut s, lb_text("This text is too long.", "El texto es demasiado largo.")) } else { lb_cell_put(mut s, p.cells[i].id, text) }
+        p.cells[i].shown = move text
+    }
+    if selected(p.kinds) is .Some(kind) && kind != p.kind_shown {
+        p.kind_shown = kind
+        if lb_shown_options(s) is .Some(options) { lb_type_options(mut s, LbOptions { kind, ..options.clone() }) }
+    }
+    if selected(p.inputs) is .Some(input) && input != p.input_shown {
+        p.input_shown = input
+        lb_choose_input(mut s, input)
+    }
+}
+
+// Names that stay the same until the language changes.
+priv fn paint_lb_names(mut p: ListBoardPane) needs { OutputKit } {
+    if p.named == .Some(p.lang) { return }
+    p.named = .Some(p.lang)
+    for i in 0..p.captions.len() {
+        let text = p.captions[i].text.pick(p.lang)
+        put(mut p.captions[i].line, text)
+    }
+    let views = [("list.input", p.inputs.view), ("list.transition", p.kinds.view)].to_vec()
+    for cell in p.cells { views.push((cell.id.clone(), cell.view)) }
+    for row in views {
+        OutputKit.speak(row.1, words(lb_field_name(row.0).pick(p.lang)))
+        OutputKit.tip(row.1, words(lb_field_help(row.0).pick(p.lang)))
+    }
+}
+
+priv fn paint_lb_lines(mut p: ListBoardPane, s: LbState, data: LbData) needs { OutputKit } {
+    tool_line(mut p.list, lb_list_text(s).pick(p.lang))
+    let items = lb_page_items(s)
+    for i in 0..p.lines.len() {
+        let row: Option<freemix.protocol.ListEditRow> = if i < items.len() { lb_row(s, items[i]) } else { Option.None }
+        let .Some(shown) = row else {
+            OutputKit.hide(p.lines[i].button, true)
+            tool_line(mut p.lines[i].name, "")
+            tool_line(mut p.lines[i].times, "")
+            continue
+        }
+        OutputKit.hide(p.lines[i].button, false)
+        OutputKit.enable(p.lines[i].button, lb_enabled(s, data, LB_ROW + i.to_i64()))
+        let (name, times) = (lb_row_text(s, shown).pick(p.lang), lb_row_times(shown).pick(p.lang))
+        tool_line(mut p.lines[i].name, name)
+        tool_line(mut p.lines[i].times, times)
+        let chosen = shown.item == s.item
+        let title = "${if chosen { "▸ " } else { "" }}${shown.index + 1}"
+        let said = "${title} ${name} ${times} ${p.lang}"
+        if p.lines[i].said == said { continue }
+        p.lines[i].said = said
+        let choice = if chosen { lb_text("Chosen item", "Elemento elegido") } else { lb_text("Choose item", "Elegir elemento") }
+        OutputKit.title(p.lines[i].button, words(title))
+        OutputKit.speak(p.lines[i].button, words("${choice.pick(p.lang)} ${name}. ${times}"))
+    }
+}
+
+priv fn paint_lb_menus(mut p: ListBoardPane, s: LbState, data: LbData) needs { OutputKit } {
+    let inputs: Vec<(u64, str)> = []
+    let listed = s.input == 0
+    for row in data.inputs {
+        if row.0 == s.input { listed = true }
+        inputs.push((row.0, lb_input_text(data, row.0, row.1).pick(p.lang)))
+    }
+    // The open one stays listed after it has left the show.
+    if !listed { inputs.push((s.input, "${s.input}")) }
+    let some = !inputs.is_empty()
+    fill_picker(mut p.inputs, inputs)
+    pick_value(p.inputs, s.input)
+    p.input_shown = selected(p.inputs) ?? 0
+    OutputKit.enable(p.inputs.view, some && !lb_drafted(s) && s.doubt.is_none() && s.flight.is_none())
+
+    let kinds: Vec<(u64, str)> = []
+    for kind in 0..LB_KINDS.len() { kinds.push((kind, lb_kind_title(kind).pick(p.lang))) }
+    fill_picker(mut p.kinds, kinds)
+    let options = lb_shown_options(s)
+    pick_value(p.kinds, if options is .Some(form) { form.kind } else { 0 })
+    p.kind_shown = selected(p.kinds) ?? 0
+    OutputKit.enable(p.kinds.view, options.is_some() && lb_typing_off(s).en.is_empty())
+}
+
+priv fn paint_lb_cells(mut p: ListBoardPane, s: LbState, data: LbData) needs { OutputKit } {
+    for i in 0..p.cells.len() {
+        let text = lb_cell_text(s, p.cells[i].id)
+        // Setting unchanged text would move the insertion point.
+        if lb_read_cell(p.cells[i]) != text { OutputKit.set_text(p.cells[i].view, words(text)) }
+        p.cells[i].shown = lb_read_cell(p.cells[i])
+        OutputKit.enable(p.cells[i].view, lb_cell_open(s, data, p.cells[i].id))
+    }
+}
+
+priv fn paint_lb_buttons(mut p: ListBoardPane, s: LbState, data: LbData) needs { OutputKit } {
+    let form = lb_shown_options(s) ?? LbOptions { auto_next: false }
+    for i in 0..p.buttons.len() {
+        let (tag, view) = (p.buttons[i].tag, p.buttons[i].view)
+        OutputKit.enable(view, lb_enabled(s, data, tag))
+        // A click has already switched the box: put back what is true.
+        if tag >= LB_AUTO_NEXT && tag <= LB_SHUFFLE {
+            let on = match tag { LB_AUTO_NEXT => form.auto_next, LB_AUTO_FIRST => form.auto_first, LB_LOOP => form.loop_list, _ => form.seed.is_some() }
+            OutputKit.set_state(view, if on { 1 } else { 0 })
+        }
+        if tag == LB_REPEAT || tag == LB_DISMISS { OutputKit.hide(view, s.doubt.is_none()) }
+        let title = lb_button_title(s, tag).pick(p.lang)
+        let help = lb_help(tag).pick(p.lang)
+        let said = "${title}. ${help}"
+        if p.buttons[i].said == said { continue }
+        p.buttons[i].said = said.clone()
+        OutputKit.title(view, words(title))
+        OutputKit.tip(view, words(help))
+        OutputKit.speak(view, words(if lb_sign(tag) { help } else { said }))
+    }
+}
+
+priv fn paint_list_board(mut p: ListBoardPane, s: LbState, data: LbData) needs { OutputKit } {
+    paint_lb_names(mut p)
+    tool_line(mut p.summary, lb_header(s, data).pick(p.lang))
+    tool_line(mut p.playing, lb_playing_text(s, data).pick(p.lang))
+    paint_lb_lines(mut p, s, data)
+    tool_line(mut p.editor, lb_editor_text(s).pick(p.lang))
+    paint_lb_menus(mut p, s, data)
+    paint_lb_cells(mut p, s, data)
+    paint_lb_buttons(mut p, s, data)
+    tool_line(mut p.hint, lb_hint(s, data).pick(p.lang))
+    p.seen = lb_seen(s)
+}
+
+/// The whole page, once per pass of the window's loop, also while another page
+/// is shown: an answer still arrives. It reads and paints only when `shown`.
+priv fn list_board_turn(mut p: ListBoardPane, mut port: ListBoardPort, shown: bool, now_ms: u64,
+    jobs: std.sync.Channel<LbJob>, frames: std.sync.Channel<LbFrame>) needs { OutputKit } {
+    if shown { list_board_collect(mut p, mut port.state) }
+    list_board_port_pull(mut port, shown, now_ms, jobs, frames)
+    if shown { paint_list_board(mut p, port.state, port.data) }
+}
+
+/// Handles the tag of a pressed control or menu item from LB_FIRST to LB_LAST,
+/// and sends what it asks for at once. Call only while the page is shown.
+priv fn list_board_pressed(mut p: ListBoardPane, mut port: ListBoardPort, tag: i64, now_ms: u64, jobs: std.sync.Channel<LbJob>) needs { OutputKit } {
+    list_board_collect(mut p, mut port.state)
+    lb_sync(mut port.state, port.data, now_ms)
+    if tag == LB_REFRESH {
+        let _ = jobs.try_send(.Refresh)
+        return
+    }
+    let next = lb_press(mut port.state, port.data, tag, p.seen)
+    list_board_port_send(mut port, next, jobs)
+}
+
+/// The menus and fields with the IDs of LB_FIELD_IDS, for the window's Help.
+priv fn list_board_field_views(p: ListBoardPane) -> Vec<(str, Ref)> {
+    let out = [("list.input", p.inputs.view), ("list.transition", p.kinds.view)].to_vec()
+    for cell in p.cells { out.push((cell.id.clone(), cell.view)) }
+    out
+}

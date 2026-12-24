@@ -72,6 +72,60 @@ test "window finish: a missing worker times out, its late answer cannot end a ne
     std.sync.Channel.release(move jobs)
 }
 
+test "studio pages: closing treats the authoring pages like the others" {
+    let jobs = std.sync.Channel.new<BoardJob>(1)
+    let before = freemix.studio_admin.ChangeProgress { pending: true, lost: 3, refused: 2 }
+    for reason in 0..4 {
+        let c = BoardClose {}
+        let frame = BoardFrame {}
+        closing_begin(mut c, frame, 10, false, before)
+        assert !closing_advance(mut c, frame, false, false, false, 20, jobs, before)
+        assert jobs.try_recv() is .Ok(.Finish(1))
+        frame.finished = 1
+        // The window's own session is done, the page is not.
+        assert !closing_advance(mut c, frame, false, false, false, 30, jobs, before) && c.until != 0
+        let after = before
+        after.pending = false
+        if reason == 1 { after.refused += 1 }
+        if reason >= 2 { after.lost += 1 }
+        if reason == 3 { after.refused += 1 }
+        assert closing_advance(mut c, frame, false, false, false, 40, jobs, after) == (reason == 0)
+        if reason == 1 { assert c.until == 0 && c.notice == .Refused }
+        if reason >= 2 { assert c.until == 0 && c.notice == .Unconfirmed }
+    }
+    std.sync.Channel.release(move jobs)
+}
+
+test "studio pages: a doubt, an import and a refused file reach the closing window" {
+    let n = npt_state()?
+    assert !uncertain_media_changes(n) && !pending_native_changes(n) && media_refusals(n) == 0
+    n.author.unconfirmed = true
+    assert uncertain_media_changes(n)
+    n.settings.waiting = .Some(.Create { path: "/a/k.fmsettings", text: "x" })
+    assert pending_native_changes(n)
+    n.settings.waiting = .Some(.Open { path: "/a/k.fmsettings" })
+    assert !pending_native_changes(n)
+    n.settings.waiting = .None
+    n.settings.flight = .Some(SettingsAsk { id: 4, task: .Create { path: "/a/k.fmsettings", text: "x" } })
+    settings_mount_take(mut n.settings, SettingsDeskData {}, SettingsReply { id: 4, answer: .Wrote(.Refused("the disk is full")) }, 1)
+    assert media_refusals(n) == 1 && !pending_native_changes(n)
+}
+
+test "studio pages: what was agreed to on either kind of page lasts while the other is asked" {
+    let n = npt_state()?
+    let start = 1_000_000_000u64
+    let second = 1_000_000_000u64
+    assert pages_keep_open(mut n, start).is_none()
+    n.settings.waiting = .Some(.Create { path: "/a/k.fmsettings", text: "x" })
+    n.author.cues.state.flight = .Some(CaFlight { order: CaOrder { token: 3, command: .Rename { list: 3, name: "Open" }, revision: 5 }, server: td_server(), at_ms: 1_000 })
+    assert pages_keep_open(mut n, start) == .Some(.Settings)
+    assert pages_keep_open(mut n, start + 3 * second) == .Some(.CueAuthor)
+    // Five seconds after the first question the answer still counts.
+    assert pages_keep_open(mut n, start + 5 * second).is_none()
+    // What has run out is asked again.
+    assert pages_keep_open(mut n, start + 20 * second) == .Some(.Settings)
+}
+
 test "window finish: external reads can be outstanding but native edits and receipt queues must drain" {
     let n = npt_state()?
     assert !pending_native_changes(n) && !pending_media_changes(n)

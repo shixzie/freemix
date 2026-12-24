@@ -161,11 +161,11 @@ priv fn apply_wall_edit(saved: Option<freemix.protocol.WireMultiviewDefinition>,
             .All => next.audio_meters = next.sources.clone(),
             .Cells(cells) => next.audio_meters = cells.clone(),
         }
-    } else {
-        // Meters of removed cells go with them.
-        let kept: Vec<freemix.protocol.WireMultiviewSource> = []
-        for source in next.audio_meters { if next.sources.contains(source) { kept.push(source) } }
-        next.audio_meters = kept
+    } else if saved is .Some(old) {
+        // A replaced cell keeps its choice, and a moved source takes its own along.
+        let desk = wall_meter_desk(old)
+        wall_meter_follow(mut desk, next.columns.to_u64(), next.sources)
+        next.audio_meters = wall_meter_list(desk, next.sources)
     }
     next.overlays.meters = next.audio_meters.len() > 0
     next
@@ -173,18 +173,7 @@ priv fn apply_wall_edit(saved: Option<freemix.protocol.WireMultiviewDefinition>,
 
 /// Why this grid cannot be saved, or empty text.
 priv fn grid_problem(d: freemix.protocol.WireMultiviewDefinition) -> str {
-    let cells = d.columns.to_u64() * d.rows.to_u64()
-    if d.sources.len() != cells { return "This grid needs ${cells} cells, not ${d.sources.len()}" }
-    if d.name.trim().is_empty() { return "Enter a name" }
-    if d.name.len() > 128 { return "The name is too long" }
-    for i in 0..d.sources.len() {
-        for k in 0..i { if d.sources[k] == d.sources[i] { return "Cells ${k + 1} and ${i + 1} show the same source" } }
-    }
-    if d.confidence is .SingleInput(id) && !d.sources.contains(.Input(id)) { return "The confidence input ${id.value} must be one of the cells" }
-    if d.confidence == .InputsOnly && !(d.sources.any { source => source is .Input(_) }) { return "Confidence needs at least one input cell" }
-    for source in d.audio_meters { if !d.sources.contains(source) { return "Meters can only be shown on this grid's cells" } }
-    if !d.is_valid() { return "Check the name and cells" }
-    ""
+    if wall_issue(d) is .Some(why) { why.pick(.En) } else { "" }
 }
 
 priv fn source_text(view: freemix.studio_admin.OutputView, source: freemix.protocol.WireMultiviewSource) -> str {

@@ -41,11 +41,13 @@ test "operator guidance: every list of page fields names real entries" {
     let fields = guide_fields()
     let lists: Vec<Vec<str>> = [GUIDE_WINDOW_FIELDS.to_vec(), GUIDE_LAN_FIELDS.to_vec(), GUIDE_ROUTE_FIELDS.to_vec(), GUIDE_SCREEN_FIELDS.to_vec(),
         GUIDE_MIX_FIELDS.to_vec(), GUIDE_STINGER_FIELDS.to_vec(), GUIDE_PLAYLIST_FIELDS.to_vec(), GUIDE_INPUT_FIELDS.to_vec(), GUIDE_IMAGE_FIELDS.to_vec(), GUIDE_CLIP_FIELDS.to_vec(),
-        GUIDE_KEYMAP_FIELDS.to_vec(), GUIDE_KEYFRAME_FIELDS.to_vec(), GUIDE_GUEST_FIELDS.to_vec(), GUIDE_PRODUCER_FIELDS.to_vec(), GUIDE_SET_MENUS.to_vec(), GUIDE_PLUGIN_FIELDS.to_vec(), CHANNEL_PATCH_FIELDS.to_vec()]
+        GUIDE_KEYMAP_FIELDS.to_vec(), GUIDE_KEYFRAME_FIELDS.to_vec(), GUIDE_GUEST_FIELDS.to_vec(), GUIDE_PRODUCER_FIELDS.to_vec(), GUIDE_SET_MENUS.to_vec(), GUIDE_PLUGIN_FIELDS.to_vec(), CHANNEL_PATCH_FIELDS.to_vec(),
+        GUIDE_MIC_FIELDS.to_vec(), GUIDE_SCORE_FIELDS.to_vec(), GUIDE_SCORE_CELLS.to_vec(), SETTINGS_GUIDE_FIELDS.to_vec(), guide_author_field_ids()]
     let used: Vec<str> = ["mix.target", "layer.scene", "layer.section", "matte.x", "matte.y", "matte.feather", "title.filter", "title.channel", "title.field",
         "audio.bank", "audio.section", "cue.list", "cue.input", "cue.wait"]
     for list in lists { for id in list { used.push(id.clone()) } }
     for field in VS_FIELDS { used.push(guide_set_field(field)) }
+    for field in CK_FIELDS { used.push(clock_page_field_id(field)) }
     for id in used { gt_check("${id}", guide_entry(fields, id).is_some()) }
     for e in fields { gt_check("${e.id} is not used", used.contains(e.id)) }
 }
@@ -257,6 +259,9 @@ test "operator guidance: page tags have a range of their own" {
 test "operator guidance: the ranges of the pages with sessions of their own stay theirs" {
     assert PAGE_TAG_RANGES[0] == (1201, 1249) && PAGE_TAG_RANGES[1] == (1301, 1399) && PAGE_TAG_RANGES[2] == (1401, 1499)
     assert PAGE_TAG_RANGES[3] == (1501, 1599) && PAGE_TAG_RANGES[4] == (1601, 1699) && PAGE_TAG_RANGES[5] == (1701, 1749)
+    assert PAGE_TAG_RANGES[6] == (1801, 1899) && PAGE_TAG_RANGES[7] == (1901, 1999) && PAGE_TAG_RANGES[8] == (2001, 2099)
+    // Settings and the authoring pages have a hundred each.
+    for i in 9..18u64 { assert PAGE_TAG_RANGES[i] == (2101 + 100 * (i - 9).to_i64(), 2199 + 100 * (i - 9).to_i64()) }
     let ranges = PAGE_TAG_RANGES.to_vec()
     ranges.push((TAG_PAGE, TAG_PAGE_LAST))
     for i in 0..ranges.len() {
@@ -295,7 +300,9 @@ test "operator guidance: every button with words has a Spanish title" {
         "keys.row", "canvas.out", "canvas.in", "canvas.keys", "layer.row", "matte.add", "matte.drop", "title.row", "title.take", "title.preview", "field.less", "field.more",
         "audio.mute.chosen", "audio.solo.chosen", "audio.louder", "audio.softer", "audio.row", "audio.fader", "cue.row", "anim.wider", "anim.closer", "anim.previous", "anim.next",
         "anim.back", "anim.ahead", "quad.angle", "devices.row", "guide.language", "guide.here", "guide.next", "guide.back", "clip.save", "clip.keep"].to_vec()
-    for e in actions { gt_check("${e.id}", guide_button_title(rows, e.first, .Es).is_empty() == (other.contains(e.id) || (["guest.", "virtual.", "plugin.", "patch."].any { page => e.id.starts_with(page) }))) }
+    let self_titled = ["guest.", "virtual.", "plugin.", "patch.", "clock.", "mic.", "scoreboard.", "settings.",
+        "grade.", "dsp.", "trigger.", "overlay.", "highlights.", "author.", "medialist.", "template."]
+    for e in actions { gt_check("${e.id}", guide_button_title(rows, e.first, .Es).is_empty() == (other.contains(e.id) || (self_titled.any { page => e.id.starts_with(page) }))) }
 }
 
 test "operator guidance: labels translate numbers and leave names alone" {
@@ -316,4 +323,35 @@ test "operator guidance: labels translate numbers and leave names alone" {
         seen.push(title)
     }
     for section in MIXER_SECTIONS { gt_check("section", !guide_short(mixer_section_title(section)).is_empty()) }
+}
+
+test "studio pages: --lang wins over the saved language, which wins over the environment" {
+    let es = freemix.studio.StudioPreferences { language: .Some(.Es) }
+    // The window starts in the language of the option or the environment, and
+    // changes only to what this returns.
+    let free = LanguageDesk {}
+    assert language_heard(mut free, es) == .Some(.Es) && language_unsaved(mut free).is_none()
+    assert language_heard(mut free, freemix.studio.StudioPreferences {}).is_none()
+    let fixed = LanguageDesk { fixed: true }
+    assert language_heard(mut fixed, es).is_none() && language_unsaved(mut fixed).is_none()
+}
+
+test "studio pages: a language chosen in Help is saved once, over the last preferences" {
+    let d = LanguageDesk { fixed: true }
+    language_chosen(mut d, .Es)
+    // Nothing is known of the file yet, so nothing may be written over it.
+    assert language_unsaved(mut d).is_none()
+    let old = freemix.studio.StudioPreferences { language: .Some(.En), crawl_speed_permille: 2_000 }
+    assert language_heard(mut d, old).is_none()
+    // The Settings page was busy: the same offer comes again.
+    for _ in 0..2 { assert language_unsaved(mut d) is .Some(next) && next.language == .Some(.Es) && next.crawl_speed_permille == 2_000 }
+    d.asked = true
+    assert language_unsaved(mut d).is_none()
+    // Another program wrote first: its values stay, and the language goes again.
+    let theirs = freemix.studio.StudioPreferences { language: .Some(.En), crawl_speed_permille: 3_000 }
+    assert language_heard(mut d, theirs).is_none()
+    assert language_unsaved(mut d) is .Some(again) && again.language == .Some(.Es) && again.crawl_speed_permille == 3_000
+    d.asked = true
+    assert language_heard(mut d, freemix.studio.StudioPreferences { language: .Some(.Es), crawl_speed_permille: 3_000 }).is_none()
+    assert language_unsaved(mut d).is_none() && d.wanted.is_none()
 }

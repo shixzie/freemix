@@ -1,0 +1,307 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Overlays page. Main thread only. The host builds it in
+// an empty page that fills the window, calls `overlay_board_turn` once per pass,
+// also while another page is shown, and `overlay_board_pressed` for each tag
+// from OB_FIRST to OB_LAST.
+//
+// Only native controls, in reading order, so the Tab key and VoiceOver reach
+// each one. Every text is in the window's language.
+
+// `said` is the title and spoken text that the control has.
+priv struct ObButton { tag: i64, view: Ref, said: str = "" }
+
+priv struct ObChannelLine { button: Ref, air: TextLine, source: TextLine, more: TextLine, said: str = "", hue: u64 = 0 }
+
+priv struct ObEntryLine { button: Ref, text: TextLine, said: str = "" }
+
+priv struct OverlayBoardPane {
+    root: Ref
+    lang: freemix.ui.GuideLanguage = .En
+    // The language of the fixed names below. None: not written yet.
+    named: Option<freemix.ui.GuideLanguage> = .None
+    summary: TextLine
+    channels: Vec<ObChannelLine>
+    inputs: Picker<u64>
+    inputs_shown: u64 = 0
+    queue: TextLine
+    entries: Vec<ObEntryLine>
+    editor: TextLine
+    kind: Picker<u64>
+    frames: Ref
+    unit: TextLine
+    position: Picker<u64>
+    border: Picker<u64>
+    outputs: Picker<u64>
+    outputs_shown: u64 = 0
+    // What the fields were last painted with.
+    form: Option<ObForm> = .None
+    saved: TextLine
+    buttons: Vec<ObButton>
+    hint: TextLine
+    seen: ObSeen = ObSeen {}
+}
+
+priv fn ob_button(mut buttons: Vec<ObButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+    buttons.push(ObButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)) })
+}
+
+/// Builds the page inside `root`, which must fill the window's content view.
+priv fn build_overlay_board_pane(root: Ref, picks: Ref) -> OverlayBoardPane needs { OutputKit } {
+    let b: Vec<ObButton> = []
+    let summary = text_line(root, 20.0, 66.0, 530.0, true)
+    ob_button(mut b, root, picks, OB_REFRESH, 564.0, 60.0, 100.0)
+    let channels: Vec<ObChannelLine> = []
+    for i in 0..OB_CHANNELS {
+        let top = 93.0 + i.to_f64() * 24.0
+        let button = push_button(root, picks, "", OB_CHANNEL_ROW + i.to_i64(), spot(15.0, top - 4.0, 56.0, 26.0))
+        channels.push(ObChannelLine { button, air: text_line(root, 76.0, top, 92.0, true), source: text_line(root, 172.0, top, 222.0), more: text_line(root, 398.0, top, 262.0) })
+    }
+    let inputs = picker<u64>(root, "Input", "Input to take or queue. / Entrada para sacar o poner en cola.", 16.0, 292.0, 302.0)
+    ob_button(mut b, root, picks, OB_TAKE, 322.0, 291.0, 88.0)
+    ob_button(mut b, root, picks, OB_CUT, 407.0, 291.0, 88.0)
+    ob_button(mut b, root, picks, OB_UPDATE, 492.0, 291.0, 88.0)
+    ob_button(mut b, root, picks, OB_OFF, 577.0, 291.0, 88.0)
+    ob_button(mut b, root, picks, OB_ADD, 15.0, 321.0, 152.0)
+    ob_button(mut b, root, picks, OB_INSERT, 164.0, 321.0, 154.0)
+    ob_button(mut b, root, picks, OB_NEXT, 322.0, 321.0, 173.0)
+    ob_button(mut b, root, picks, OB_OFF_CUT, 577.0, 321.0, 88.0)
+
+    let queue = text_line(root, 20.0, 360.0, 220.0, true)
+    ob_button(mut b, root, picks, OB_QUEUE_BACK, 244.0, 354.0, 44.0)
+    ob_button(mut b, root, picks, OB_QUEUE_NEXT, 286.0, 354.0, 44.0)
+    let entries: Vec<ObEntryLine> = []
+    for i in 0..OB_QUEUE_ROWS {
+        let top = 385.0 + i.to_f64() * 21.0
+        let button = push_button(root, picks, "", OB_QUEUE_ROW + i.to_i64(), spot(15.0, top - 2.0, 56.0, 22.0))
+        entries.push(ObEntryLine { button, text: text_line(root, 76.0, top, 252.0) })
+    }
+    ob_button(mut b, root, picks, OB_EARLIER, 15.0, 557.0, 82.0)
+    ob_button(mut b, root, picks, OB_LATER, 93.0, 557.0, 82.0)
+    ob_button(mut b, root, picks, OB_REMOVE, 171.0, 557.0, 82.0)
+    ob_button(mut b, root, picks, OB_CLEAR, 249.0, 557.0, 82.0)
+
+    let editor = text_line(root, 350.0, 360.0, 310.0, true)
+    let kind = picker<u64>(root, "Transition", "Transition. / Transición.", 346.0, 382.0, 176.0)
+    let frames = input_field(root, "Frames", "1 to 3600 frames. / De 1 a 3600 fotogramas.", 530.0, 384.0, 60.0)
+    let unit = text_line(root, 596.0, 386.0, 66.0)
+    ob_button(mut b, root, picks, OB_SAVE_MOVE, 345.0, 411.0, 160.0)
+    ob_button(mut b, root, picks, OB_KEEP, 503.0, 411.0, 160.0)
+    let position = picker<u64>(root, "Position", "Position. / Posición.", 346.0, 444.0, 158.0)
+    let border = picker<u64>(root, "Border", "Border. / Borde.", 506.0, 444.0, 158.0)
+    ob_button(mut b, root, picks, OB_SAVE_LOOK, 345.0, 473.0, 160.0)
+    ob_button(mut b, root, picks, OB_DISCARD, 503.0, 473.0, 160.0)
+    let saved = text_line(root, 350.0, 507.0, 310.0)
+    let outputs = picker<u64>(root, "Output", "Output to assign. / Salida para asignar.", 346.0, 528.0, 176.0)
+    ob_button(mut b, root, picks, OB_OUTPUT, 523.0, 527.0, 140.0)
+    ob_button(mut b, root, picks, OB_REPEAT, 345.0, 557.0, 160.0)
+    ob_button(mut b, root, picks, OB_DISMISS, 503.0, 557.0, 160.0)
+    let hint = text_line(root, 20.0, 592.0, 640.0)
+    OverlayBoardPane { root, summary, channels: move channels, inputs, queue, entries: move entries, editor, kind, frames, unit, position, border, outputs, saved, buttons: move b, hint }
+}
+
+/// Follows the window's language. The next paint rewrites every text.
+priv fn overlay_board_language(mut p: OverlayBoardPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+/// The fields, in the order of OB_FIELDS.
+priv fn overlay_board_field_views(p: OverlayBoardPane) -> Vec<Ref> { [p.inputs.view, p.kind.view, p.frames, p.position.view, p.border.view, p.outputs.view].to_vec() }
+
+// The fields as they stand, for the channel they were painted for.
+priv fn ob_read_form(p: OverlayBoardPane, old: ObForm) -> ObForm needs { OutputKit } {
+    let out = old.clone()
+    if selected(p.kind) is .Some(at) { out.kind = OB_KINDS[at] }
+    if selected(p.position) is .Some(at) { out.position = OB_POSITIONS[at] }
+    if selected(p.border) is .Some(at) { out.border = OB_BORDERS[at] }
+    out.frames = exact_text(p.frames)
+    // Too long to read, so it is no number either.
+    if out.frames == "\n" { out.frames = "?" }
+    out
+}
+
+/// Takes what the operator changed since the last pass, for the channel it was
+/// changed on. Call before anything chooses another channel.
+priv fn overlay_board_collect(mut p: OverlayBoardPane, mut s: OverlayBoardState) needs { OutputKit } {
+    if p.named.is_none() { return }
+    if p.form is .Some(old) && p.seen.channel == s.channel {
+        let form = ob_read_form(p, old)
+        if form != old {
+            ob_type(mut s, form)
+            p.form = .Some(form)
+        }
+    }
+    if selected(p.inputs) is .Some(input) && input != p.inputs_shown {
+        p.inputs_shown = input
+        ob_choose_input(mut s, input)
+        // The operator's own choice is what is on screen.
+        p.seen.input = s.input
+    }
+    if selected(p.outputs) is .Some(output) && output != p.outputs_shown {
+        p.outputs_shown = output
+        ob_choose_output(mut s, output)
+        // The button still says what it does to the output shown before.
+        if ob_included(s, p.seen.output) == ob_included(s, s.output) { p.seen.output = s.output }
+    }
+}
+
+// Names that stay the same until the language changes.
+priv fn paint_overlay_names(mut p: OverlayBoardPane) needs { OutputKit } {
+    if p.named == .Some(p.lang) { return }
+    p.named = .Some(p.lang)
+    let fields: Vec<GuideEntry> = []
+    overlay_board_fields(mut fields)
+    let views = overlay_board_field_views(p)
+    for i in 0..views.len() {
+        OutputKit.speak(views[i], words(fields[i].name.pick(p.lang)))
+        OutputKit.tip(views[i], words(fields[i].what.pick(p.lang)))
+    }
+    put(mut p.unit, ob_text("frames", "fotog.").pick(p.lang))
+    let kinds: Vec<(u64, str)> = []
+    for i in 0..OB_KINDS.len() { kinds.push((i, ob_kind_text(OB_KINDS[i]).pick(p.lang))) }
+    fill_picker(mut p.kind, kinds)
+    let positions: Vec<(u64, str)> = []
+    for i in 0..OB_POSITIONS.len() { positions.push((i, ob_position_text(OB_POSITIONS[i]).pick(p.lang))) }
+    fill_picker(mut p.position, positions)
+    let borders: Vec<(u64, str)> = []
+    for i in 0..OB_BORDERS.len() { borders.push((i, ob_border_text(OB_BORDERS[i]).pick(p.lang))) }
+    fill_picker(mut p.border, borders)
+}
+
+priv fn paint_overlay_channels(mut p: OverlayBoardPane, s: OverlayBoardState) needs { OutputKit } {
+    for i in 0..p.channels.len() {
+        let number = (i + 1).to_u8()
+        let (air, source, more) = ("", "", "")
+        // 1 is on air, 2 is moving.
+        let hue: u64 = 0
+        if ob_row_of(s, number) is .Some(row) {
+            air = ob_air_text(row.air).pick(p.lang)
+            source = ob_source_text(row).pick(p.lang)
+            more = ob_more_text(s, row).pick(p.lang)
+            hue = match row.air { .Off => 0, .On => 1, .Entering | .Leaving => 2 }
+        }
+        tool_line(mut p.channels[i].air, air)
+        tool_line(mut p.channels[i].source, source)
+        tool_line(mut p.channels[i].more, more)
+        if p.channels[i].hue != hue {
+            p.channels[i].hue = hue
+            let c = OutputKit.color_class()
+            OutputKit.ink(p.channels[i].air.view, match hue { 1 => OutputKit.red(c), 2 => OutputKit.orange(c), _ => OutputKit.plain_color(c) })
+        }
+        let chosen = number == s.channel
+        let title = "${if chosen { "▸ " } else { "" }}${number}"
+        let said = "${title} ${air} ${source} ${more} ${p.lang}"
+        if p.channels[i].said == said { continue }
+        p.channels[i].said = said
+        let name = if chosen { ob_text("Channel ${number}, chosen", "Canal ${number}, elegido") } else { ob_text("Choose channel ${number}", "Elegir canal ${number}") }
+        OutputKit.title(p.channels[i].button, words(title))
+        OutputKit.speak(p.channels[i].button, words("${name.pick(p.lang)}. ${air}. ${source}. ${more}"))
+    }
+}
+
+priv fn paint_overlay_queue(mut p: OverlayBoardPane, s: OverlayBoardState) needs { OutputKit } {
+    tool_line(mut p.queue, ob_queue_text(s).pick(p.lang))
+    let rows = ob_queue_shown(s)
+    for i in 0..p.entries.len() {
+        let gone = i >= rows.len()
+        OutputKit.hide(p.entries[i].button, gone)
+        if gone {
+            tool_line(mut p.entries[i].text, "")
+            continue
+        }
+        let text = ob_entry_text(rows[i]).pick(p.lang)
+        tool_line(mut p.entries[i].text, text)
+        let at = s.page * OB_QUEUE_ROWS + i
+        let chosen = at == s.place
+        let title = "${if chosen { "▸ " } else { "" }}${at + 1}"
+        let said = "${title} ${text} ${p.lang}"
+        if p.entries[i].said == said { continue }
+        p.entries[i].said = said
+        let name = if chosen { ob_text("Queue entry ${at + 1}, chosen: ${text}", "Entrada ${at + 1} de la cola, elegida: ${text}") }
+            else { ob_text("Choose queue entry ${at + 1}: ${text}", "Elegir entrada ${at + 1} de la cola: ${text}") }
+        OutputKit.title(p.entries[i].button, words(title))
+        OutputKit.speak(p.entries[i].button, words(name.pick(p.lang)))
+    }
+}
+
+priv fn paint_overlay_form(mut p: OverlayBoardPane, s: OverlayBoardState) needs { OutputKit } {
+    tool_line(mut p.editor, ob_editor_text(s).pick(p.lang))
+    tool_line(mut p.saved, ob_saved_text(s).pick(p.lang))
+    let form = ob_shown(s)
+    if form is .Some(now) {
+        for i in 0..OB_KINDS.len() { if OB_KINDS[i] == now.kind && selected(p.kind) != .Some(i) { pick_value(p.kind, i) } }
+        for i in 0..OB_POSITIONS.len() { if OB_POSITIONS[i] == now.position && selected(p.position) != .Some(i) { pick_value(p.position, i) } }
+        for i in 0..OB_BORDERS.len() { if OB_BORDERS[i] == now.border && selected(p.border) != .Some(i) { pick_value(p.border, i) } }
+        put_field(p.frames, now.frames)
+    }
+    p.form = form
+    let on = p.form.is_some() && ob_form_off(s).en.is_empty()
+    for view in [p.kind.view, p.frames, p.position.view, p.border.view] { OutputKit.enable(view, on) }
+}
+
+priv fn paint_overlay_inputs(mut p: OverlayBoardPane, s: OverlayBoardState) needs { OutputKit } {
+    let rows: Vec<(u64, str)> = []
+    // The number keeps titles apart: a menu drops one of two that are equal.
+    if s.rows is .Some(held) { for row in held.sources { rows.push((row.input.value, ob_entry_text(row).pick(p.lang))) } }
+    let some = !rows.is_empty()
+    fill_picker(mut p.inputs, rows)
+    if selected(p.inputs) != .Some(s.input) { pick_value(p.inputs, s.input) }
+    p.inputs_shown = selected(p.inputs) ?? 0
+    OutputKit.enable(p.inputs.view, some)
+}
+
+priv fn paint_overlay_outputs(mut p: OverlayBoardPane, s: OverlayBoardState) needs { OutputKit } {
+    let rows: Vec<(u64, str)> = []
+    for row in ob_outputs(s) { rows.push((row.output.value, ob_output_text(s, row).pick(p.lang))) }
+    let some = !rows.is_empty()
+    fill_picker(mut p.outputs, rows)
+    if selected(p.outputs) != .Some(s.output) { pick_value(p.outputs, s.output) }
+    p.outputs_shown = selected(p.outputs) ?? 0
+    OutputKit.enable(p.outputs.view, some)
+}
+
+priv fn paint_overlay_board(mut p: OverlayBoardPane, s: OverlayBoardState, data: OverlayBoardData) needs { OutputKit } {
+    paint_overlay_names(mut p)
+    tool_line(mut p.summary, ob_header(s, data).pick(p.lang))
+    paint_overlay_channels(mut p, s)
+    paint_overlay_inputs(mut p, s)
+    paint_overlay_queue(mut p, s)
+    paint_overlay_form(mut p, s)
+    paint_overlay_outputs(mut p, s)
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        OutputKit.enable(p.buttons[i].view, ob_enabled(s, data, tag))
+        if tag == OB_REPEAT || tag == OB_DISMISS { OutputKit.hide(p.buttons[i].view, s.doubt.is_none()) }
+        let title = (if s.again == tag { ob_text("Again", "Otra vez") } else if tag == OB_OUTPUT { ob_output_title(s) } else { ob_title(tag) }).pick(p.lang)
+        let help = (if tag == OB_OUTPUT { ob_output_help(s) } else { ob_help(tag) }).pick(p.lang)
+        let said = "${title}. ${help}"
+        if p.buttons[i].said == said { continue }
+        p.buttons[i].said = said.clone()
+        OutputKit.title(p.buttons[i].view, words(title))
+        OutputKit.tip(p.buttons[i].view, words(help))
+        // Signs alone say nothing when read aloud.
+        OutputKit.speak(p.buttons[i].view, words(if tag == OB_QUEUE_BACK || tag == OB_QUEUE_NEXT { help } else { said }))
+    }
+    tool_line(mut p.hint, ob_hint(s, data).pick(p.lang))
+    p.seen = ob_seen(s)
+}
+
+/// The whole page, once per pass of the window's loop, also while another page
+/// is shown: an answer still arrives. It reads and paints only when `shown`.
+priv fn overlay_board_turn(mut p: OverlayBoardPane, mut m: OverlayBoardMount, shown: bool, now_ms: u64,
+    jobs: std.sync.Channel<OverlayBoardJob>, frames: std.sync.Channel<OverlayBoardFrame>) needs { OutputKit } {
+    if shown { overlay_board_collect(mut p, mut m.state) }
+    overlay_board_pull(mut m, shown, now_ms, jobs, frames)
+    if shown { paint_overlay_board(mut p, m.state, m.data) }
+}
+
+/// Handles the tag of a pressed control or menu item from OB_FIRST to OB_LAST,
+/// and sends what it asks for at once. Call only while the page is shown.
+priv fn overlay_board_pressed(mut p: OverlayBoardPane, mut m: OverlayBoardMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<OverlayBoardJob>) needs { OutputKit } {
+    overlay_board_collect(mut p, mut m.state)
+    overlay_board_sync(mut m.state, m.data, now_ms)
+    if tag == OB_REFRESH {
+        let _ = jobs.try_send(.Refresh)
+        return
+    }
+    let next = overlay_board_press(mut m.state, m.data, tag, p.seen)
+    overlay_board_submit(mut m, next, jobs)
+}

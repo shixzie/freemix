@@ -1,0 +1,793 @@
+namespace freemix_studio_main
+
+// The Triggers page without AppKit (IN-027): the saved rules of one input, the
+// rule being edited, and the next request.
+//
+// Saving and arming are apart. Save sends an edit of the show and lets nothing
+// act. Arm is a second, live decision of an operator, asked for twice, and
+// names exactly the rules on screen. The page never arms by itself: not after a
+// save, a reload, an undo or a new connection.
+//
+// An edit whose outcome is unknown is a doubt. The operator repeats it with its
+// first key, or dismisses it. Arming has no key, so it is never offered again:
+// the states are read instead. Disarming waits for nothing but a connection.
+
+priv const TB_FIRST: i64 = 2401
+priv const TB_REFRESH: i64 = 2401
+priv const TB_NEW: i64 = 2402
+priv const TB_SAVE: i64 = 2403
+priv const TB_DISCARD: i64 = 2404
+priv const TB_KEEP: i64 = 2405
+priv const TB_EARLIER: i64 = 2406
+priv const TB_LATER: i64 = 2407
+priv const TB_REMOVE: i64 = 2408
+priv const TB_ARM: i64 = 2409
+priv const TB_DISARM: i64 = 2410
+priv const TB_DISARM_ALL: i64 = 2411
+priv const TB_BACK: i64 = 2412
+priv const TB_NEXT: i64 = 2413
+/// Choose the rule before or after, for the keyboard.
+priv const TB_ABOVE: i64 = 2414
+priv const TB_BELOW: i64 = 2415
+priv const TB_ENABLED: i64 = 2416
+priv const TB_ACTIVE: i64 = 2417
+priv const TB_REPEAT: i64 = 2418
+priv const TB_DISMISS: i64 = 2419
+priv const TB_ROW: i64 = 2431
+priv const TB_ROWS: u64 = 8
+priv const TB_LAST: i64 = 2499
+
+priv const TB_AGAIN_MS: u64 = 4_000
+/// Longer than the session's own limit, so that the page hears it from there.
+priv const TB_WAIT_MS: u64 = 12_000
+
+/// The public part of a shortcut. What it does is not here.
+@derive(Eq)
+priv struct TbShortcut { id: u64, name: str, enabled: bool }
+
+/// What the page knows of its session.
+priv struct TbData {
+    online: bool = false
+    /// Counts broken connections, so that a short break is not missed.
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    /// Why there is no session or no reading.
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    /// False while a change that is known of has not been read yet.
+    current: bool = false
+    /// Another number after anything that may change what a rule is or does.
+    stamp: u64 = 0
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    inputs: Vec<(u64, str)> = []
+    shortcuts: Vec<TbShortcut> = []
+    /// The show has more shortcuts than the server could name.
+    unnamed: bool = false
+    overview: Option<Vec<freemix.protocol.TriggerEditInput>> = .None
+    view: Option<freemix.ui.TriggerDeskView> = .None
+    /// The input that was asked for does not exist.
+    gone: bool = false
+}
+
+@derive(Eq)
+priv enum TbAct {
+    Edit { command: freemix.protocol.TriggerEditCommand, revision: u64 }
+    /// Arm or disarm.
+    Live { action: freemix.protocol.TriggerEditAction }
+}
+
+/// Send it once, now. `again` is the operator's own repeat of an edit.
+@derive(Eq)
+priv struct TbOperation { token: u64, act: TbAct, stamp: u64, again: bool = false }
+
+@derive(Eq, Show)
+priv enum TbOutcome {
+    Accepted
+    /// Nothing was done, because the show or the rules changed first.
+    Stale
+    /// `issue` is the daemon's code. Its message is never shown.
+    Refused { issue: str }
+    /// It never left this Mac.
+    Unsent
+    /// It may have been done.
+    Unknown
+}
+
+priv struct TbFlight { operation: TbOperation, server: freemix.protocol.ServerIdentity, at_ms: u64 }
+
+/// What the rules say about a doubt.
+@derive(Copy, Eq, Show)
+priv enum TbVerdict { Reading, Untouched, Done, Changed, Gone }
+
+/// Between the unsaved rule and the saved ones.
+@derive(Copy, Eq, Show)
+priv enum TbClash { Clear, Changed, Gone }
+
+/// The editor's fields as they stand. Text may not mean anything yet.
+@derive(Eq, Show)
+priv struct TbForm {
+    // Place in `tb_events`.
+    event: u64 = 0
+    // Frames, or seconds of a clock.
+    amount: str = ""
+    clock: str = ""
+    shortcut: u64 = 0
+    delay: str = "0"
+    cooldown: str = "0"
+    active: bool = false
+    enabled: bool = true
+}
+
+/// An unsaved rule of the chosen input. `rule` 0 is one that is not saved yet.
+priv struct TbDraft { rule: u64, base: Option<freemix.protocol.TriggerEditRule>, generation: u64, form: TbForm }
+
+/// What was on screen when a control was pressed.
+@derive(Eq)
+priv struct TbSeen { epoch: u64 = 0, stamp: u64 = 0, input: u64 = 0, rule: u64 = 0, rows: Vec<u64> = [] }
+
+priv struct TbState {
+    online: bool = false
+    epoch: u64 = 0
+    stamp: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    now_ms: u64 = 0
+    // Never starts over: a token names a retry key.
+    tokens: u64 = 0
+    // An edit that is out, and arming or disarming that is out.
+    flight: Option<TbFlight> = .None
+    live: Option<TbFlight> = .None
+    doubt: Option<TbFlight> = .None
+
+    input: u64 = 0
+    rule: u64 = 0
+    page: u64 = 0
+    view: Option<freemix.ui.TriggerDeskView> = .None
+    draft: Option<TbDraft> = .None
+    // A rule that this page removed. That it is gone is no news.
+    removed: u64 = 0
+
+    // A control that was pressed once, what it was for, and until when the
+    // second press counts.
+    again: i64 = 0
+    again_for: TbSeen = TbSeen {}
+    again_until: u64 = 0
+    note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    warn: bool = false
+    // What went wrong with arming or disarming, on a line of its own. Success
+    // has no sentence here: the states say it, and stay true.
+    live_note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+}
+
+priv fn tb_text(en: str, es: str) -> freemix.ui.GuideText { freemix.ui.guide_text(en, es) }
+
+priv fn tb_fine() -> freemix.ui.GuideText { tb_text("", "") }
+
+priv fn tb_say(mut s: TbState, text: freemix.ui.GuideText, warn: bool = true) {
+    s.note = text.clone()
+    s.warn = warn
+}
+
+priv fn tb_calm(mut s: TbState) {
+    s.again = 0
+    s.again_for = TbSeen {}
+    s.again_until = 0
+}
+
+priv fn tb_reader(role: Option<freemix.protocol.Role>) -> bool {
+    if role is .Some(r) { freemix.protocol.TriggerEditAction.Overview.allowed(r, false) } else { false }
+}
+
+priv fn tb_editor(role: Option<freemix.protocol.Role>) -> bool { if role is .Some(r) { freemix.protocol.trigger_edit_allows(r, false) } else { false } }
+
+priv fn tb_operator(role: Option<freemix.protocol.Role>) -> bool { if role is .Some(r) { freemix.protocol.trigger_arm_allows(r, false) } else { false } }
+
+// ---- The editor's fields -------------------------------------------------
+
+priv const TB_EVENTS: u64 = 11
+
+@derive(Copy, Eq, Show)
+priv enum TbUnit { None, Frames, Seconds }
+
+priv fn tb_unit(event: u64) -> TbUnit { match event { 5 | 6 => .Frames, 8 | 9 => .Seconds, _ => .None } }
+
+priv fn tb_clocked(event: u64) -> bool { event >= 7 && event <= 9 }
+
+/// "While it stays" only means something for what goes on air.
+priv fn tb_stays(event: u64) -> bool { event == 0 || event == 2 }
+
+priv fn tb_form(rule: freemix.protocol.TriggerEditRule) -> TbForm {
+    let out = TbForm { shortcut: rule.shortcut, delay: "${rule.delay_frames}", cooldown: "${rule.cooldown_frames}", active: rule.while_active, enabled: rule.enabled }
+    match rule.event {
+        .TransitionIn => out.event = 0, .TransitionOut => out.event = 1, .OverlayIn => out.event = 2, .OverlayOut => out.event = 3,
+        .Completed => out.event = 4, .ReplayCompleted => out.event = 10,
+        .PlaybackTime { frames } => {
+            out.event = 5
+            out.amount = "${frames}"
+        }
+        .PlaybackRemaining { frames } => {
+            out.event = 6
+            out.amount = "${frames}"
+        }
+        .CountdownCompleted { clock } => {
+            out.event = 7
+            out.clock = clock.clone()
+        }
+        .CountdownTime { clock, value_ms } => {
+            out.event = 8
+            out.clock = clock.clone()
+            out.amount = designer_decimal(value_ms, 3)
+        }
+        .CountdownRemaining { clock, remaining_ms } => {
+            out.event = 9
+            out.clock = clock.clone()
+            out.amount = designer_decimal(remaining_ms, 3)
+        }
+    }
+    out
+}
+
+// Whole frames up to `most`.
+priv fn tb_frames(text: str, least: i64, most: i64) -> Option<u32> {
+    let .Some(value) = designer_parse(text, 0) else { return .None }
+    if value < least || value > most { .None } else { .Some(value.to_u32()) }
+}
+
+/// The rule that the fields describe, under the number `id`, or what is wrong.
+priv fn tb_rule(form: TbForm, id: u64) -> Result<freemix.protocol.TriggerEditRule, freemix.ui.GuideText> {
+    if form.shortcut == 0 { return .Err(tb_text("Choose the shortcut to run.", "Elige el atajo que se ejecuta.")) }
+    let frames: u32 = 0
+    if tb_unit(form.event) == .Frames {
+        let .Some(count) = tb_frames(form.amount, 1, 4_294_967_295) else { return .Err(tb_text("Enter the event's frames, 1 or more.", "Escribe los fotogramas del evento, 1 o más.")) }
+        frames = count
+    }
+    let ms: i64 = 0
+    if tb_unit(form.event) == .Seconds {
+        let most = freemix.protocol.MAX_TRIGGER_EDIT_CLOCK_MS
+        let .Some(value) = designer_parse(form.amount, 3) else { return .Err(tb_text("Enter the clock's time in seconds, for example 12.5.", "Escribe el tiempo del reloj en segundos, por ejemplo 12,5.")) }
+        if form.event == 9 && value <= 0 { return .Err(tb_text("The time left must be more than 0 seconds.", "El tiempo restante debe ser mayor que 0 segundos.")) }
+        if value < -most || value > most { return .Err(tb_text("A clock's time goes up to 360000 seconds.", "El tiempo de un reloj llega a 360000 segundos.")) }
+        ms = value
+    }
+    let clock = form.clock.clone()
+    if tb_clocked(form.event) && (clock.trim().is_empty() || clock.len() > freemix.protocol.MAX_TRIGGER_EDIT_CLOCK_BYTES) {
+        return .Err(tb_text("Enter the clock's exact name, up to 64 bytes.", "Escribe el nombre exacto del reloj, hasta 64 bytes."))
+    }
+    let longest = freemix.protocol.MAX_TRIGGER_EDIT_FRAMES.to_i64()
+    let .Some(delay_frames) = tb_frames(form.delay, 0, longest) else { return .Err(tb_text("The delay is 0 to 90000 frames.", "El retardo es de 0 a 90000 fotogramas.")) }
+    let .Some(cooldown_frames) = tb_frames(form.cooldown, 0, longest) else { return .Err(tb_text("The pause is 0 to 90000 frames.", "La pausa es de 0 a 90000 fotogramas.")) }
+    let event: freemix.protocol.TriggerEditEvent = match form.event {
+        0 => .TransitionIn, 1 => .TransitionOut, 2 => .OverlayIn, 3 => .OverlayOut, 4 => .Completed,
+        5 => .PlaybackTime { frames }, 6 => .PlaybackRemaining { frames }, 7 => .CountdownCompleted { clock },
+        8 => .CountdownTime { clock, value_ms: ms }, 9 => .CountdownRemaining { clock, remaining_ms: ms }, _ => .ReplayCompleted,
+    }
+    let rule = freemix.protocol.TriggerEditRule { rule: id, event, shortcut: form.shortcut, enabled: form.enabled, delay_frames, cooldown_frames,
+        while_active: form.active && tb_stays(form.event) }
+    if (try rule.validate()).is_err() { return .Err(tb_text("Check the clock's name and the times.", "Revisa el nombre del reloj y los tiempos.")) }
+    .Ok(rule)
+}
+
+// ---- What is chosen ------------------------------------------------------
+
+priv fn tb_rows(s: TbState) -> Vec<freemix.protocol.TriggerEditRow> { if s.view is .Some(view) { view.sheet.rows.clone() } else { [] } }
+
+priv fn tb_place(s: TbState, rule: u64) -> Option<u64> {
+    let rows = tb_rows(s)
+    for i in 0..rows.len() { if rows[i].rule.rule == rule { return .Some(i) } }
+    .None
+}
+
+priv fn tb_row(s: TbState, rule: u64) -> Option<freemix.protocol.TriggerEditRow> {
+    let .Some(at) = tb_place(s, rule) else { return .None }
+    tb_rows(s).get_cloned(at)
+}
+
+priv fn tb_rows_shown(s: TbState) -> Vec<freemix.protocol.TriggerEditRow> {
+    let out: Vec<freemix.protocol.TriggerEditRow> = []
+    let all = tb_rows(s)
+    for i in 0..all.len() { if i / TB_ROWS == s.page { out.push(all[i].clone()) } }
+    out
+}
+
+priv fn tb_seen(s: TbState) -> TbSeen {
+    TbSeen { epoch: s.epoch, stamp: s.stamp, input: s.input, rule: s.rule, rows: tb_rows_shown(s).map { row => row.rule.rule } }
+}
+
+/// What the fields show: the unsaved rule, or the chosen one.
+priv fn tb_shown(s: TbState) -> Option<TbForm> {
+    if s.draft is .Some(draft) { return .Some(draft.form.clone()) }
+    let .Some(row) = tb_row(s, s.rule) else { return .None }
+    .Some(tb_form(row.rule))
+}
+
+priv fn tb_clash(s: TbState) -> TbClash {
+    let .Some(draft) = s.draft else { return .Clear }
+    let .Some(view) = s.view else { return .Clear }
+    if draft.rule != 0 {
+        let .Some(row) = tb_row(s, draft.rule) else { return .Gone }
+        if draft.base != .Some(row.rule.clone()) { return .Changed }
+    }
+    if draft.generation != view.sheet.generation { .Changed } else { .Clear }
+}
+
+// Chooses a saved rule and turns to its page.
+priv fn tb_pick(mut s: TbState, rule: u64) {
+    s.rule = rule
+    if tb_place(s, rule) is .Some(at) { s.page = at / TB_ROWS }
+    tb_calm(mut s)
+}
+
+priv fn tb_choose_input(mut s: TbState, input: u64) {
+    if input == s.input { return }
+    if s.draft.is_some() { return tb_say(mut s, tb_unsaved_first()) }
+    // The verdict on a doubt is read from its own input.
+    if s.flight.is_some() || s.doubt.is_some() { return tb_say(mut s, tb_text("Settle the last change first.", "Resuelve antes el último cambio.")) }
+    s.live_note = tb_fine()
+    s.input = input
+    s.rule = 0
+    s.page = 0
+    s.view = .None
+    tb_calm(mut s)
+    tb_say(mut s, tb_fine())
+}
+
+/// Takes the fields as they stand now. A form that says what is saved is no
+/// draft, unless somebody else changed the rule meanwhile.
+priv fn tb_type(mut s: TbState, data: TbData, form: TbForm) {
+    let .Some(old) = tb_shown(s) else { return }
+    if form == old || !tb_form_off(s, data).en.is_empty() { return }
+    let next = form.clone()
+    // A number of frames is no number of seconds.
+    if tb_unit(next.event) != tb_unit(old.event) { next.amount = "" }
+    if !tb_clocked(next.event) { next.clock = "" }
+    if !tb_stays(next.event) { next.active = false }
+    if s.draft is .Some(draft) {
+        let saved = if draft.base is .Some(base) { tb_form(base) == next } else { false }
+        if saved && tb_clash(s) == .Clear { s.draft = .None } else { s.draft = .Some(TbDraft { form: next, ..draft.clone() }) }
+        return
+    }
+    let .Some(row) = tb_row(s, s.rule) else { return }
+    let .Some(view) = s.view else { return }
+    s.draft = .Some(TbDraft { rule: s.rule, base: .Some(row.rule.clone()), generation: view.sheet.generation, form: next })
+}
+
+// ---- Following the session -----------------------------------------------
+
+// Everything the server said, and all that was made of it.
+priv fn tb_blank(mut s: TbState) {
+    s.view = .None
+    s.draft = .None
+    s.input = 0
+    s.rule = 0
+    s.page = 0
+    s.removed = 0
+    s.live_note = tb_fine()
+    tb_calm(mut s)
+}
+
+priv fn tb_unsure(mut s: TbState) {
+    if s.live.take() is .Some(lost) { s.live_note = tb_lost_text(lost.operation.act) }
+    if s.flight.take() is .Some(lost) {
+        s.doubt = .Some(lost)
+        tb_say(mut s, tb_fine())
+    }
+}
+
+priv fn tb_follow(mut s: TbState, view: freemix.ui.TriggerDeskView) {
+    let same = s.view is .Some(old) && old.sheet == view.sheet
+    s.view = .Some(view.clone())
+    if same { return }
+    if s.draft is .Some(draft) {
+        // The show already says so: another person's edit, or one of this page
+        // whose answer was lost.
+        if draft.rule == 0 || s.flight.is_some() || draft.generation != view.sheet.generation { return }
+        let .Some(row) = tb_row(s, draft.rule) else { return }
+        if tb_rule(draft.form, draft.rule) != .Ok(row.rule.clone()) { return }
+        s.draft = .None
+    }
+    let rule = s.rule
+    if rule != 0 && tb_place(s, rule).is_none() {
+        if rule != s.removed { tb_say(mut s, tb_text("The chosen rule was removed by somebody else.", "Otra persona quitó la regla elegida.")) }
+        rule = 0
+    }
+    s.removed = 0
+    let rows = tb_rows(s)
+    if rule == 0 && !rows.is_empty() { rule = rows[0].rule.rule }
+    s.page = 0
+    tb_pick(mut s, rule)
+}
+
+/// Follows the session. Call once per pass, before anything else.
+priv fn tb_sync(mut s: TbState, data: TbData, now_ms: u64) {
+    s.now_ms = now_ms
+    if s.epoch != data.epoch || (s.online && !data.online) {
+        tb_unsure(mut s)
+        tb_calm(mut s)
+    }
+    s.online = data.online
+    s.epoch = data.epoch
+    if data.role.is_some() && data.role != s.role {
+        tb_calm(mut s)
+        if !tb_reader(data.role) {
+            // Whoever may not read the rules keeps nothing of them here.
+            tb_blank(mut s)
+            s.flight = .None
+            s.live = .None
+            s.doubt = .None
+            tb_say(mut s, tb_fine())
+        }
+        s.role = data.role
+    }
+    if s.again != 0 && (now_ms >= s.again_until || s.stamp != data.stamp) { tb_calm(mut s) }
+    s.stamp = data.stamp
+    let late = (s.flight is .Some(a) && now_ms.saturating_sub(a.at_ms) >= TB_WAIT_MS) || (s.live is .Some(b) && now_ms.saturating_sub(b.at_ms) >= TB_WAIT_MS)
+    if late { tb_unsure(mut s) }
+    // While offline the last reading stays on screen, but nothing acts on it.
+    if !tb_reader(s.role) { return }
+    let .Some(server) = data.server else { return }
+    if s.server is .Some(old) && !plugin_desk_home(old, server) {
+        // Numbers of another show mean nothing in this one.
+        let lost = s.draft.is_some()
+        tb_blank(mut s)
+        if lost { tb_say(mut s, tb_text("This is another show now, so the unsaved rule was dropped.", "Es otro proyecto, así que se descartó la regla sin guardar.")) }
+    }
+    s.server = .Some(server.clone())
+    if s.input == 0 && data.overview is .Some(rows) {
+        if !rows.is_empty() { s.input = rows[0].input } else if !data.inputs.is_empty() { s.input = data.inputs[0].0 }
+    }
+    if data.view is .Some(view) && view.sheet.input == s.input { tb_follow(mut s, view) }
+    s.page = std.num.min(s.page, title_desk_last_page(tb_rows(s).len(), TB_ROWS))
+}
+
+// ---- Doubt ---------------------------------------------------------------
+
+priv fn tb_verdict(s: TbState, data: TbData) -> TbVerdict {
+    let .Some(doubt) = s.doubt else { return .Reading }
+    let .Edit { command, .. } = doubt.operation.act else { return .Gone }
+    if !data.online || !data.current { return .Reading }
+    if data.server is .Some(server) && !plugin_desk_home(server, doubt.server) { return .Gone }
+    // A doubt keeps the page on its input.
+    if data.gone { return .Gone }
+    let .Some(view) = s.view else { return .Reading }
+    if view.sheet.generation != command.generation { return .Gone }
+    if view.sheet.fingerprint == command.fingerprint { return .Untouched }
+    let place = tb_place(s, command.rule())
+    let row = tb_row(s, command.rule())
+    let done = match command.operation {
+        .Add { rule, .. } | .Replace { rule } => row is .Some(now) && now.rule == rule,
+        .Move { index, .. } => place == .Some(index.to_u64()),
+        .Remove { .. } => row.is_none(),
+    }
+    if done { .Done } else { .Changed }
+}
+
+/// Why the edit in doubt cannot be repeated, or nothing.
+priv fn tb_repeat_off(s: TbState, data: TbData) -> freemix.ui.GuideText {
+    if s.doubt.is_none() { return tb_text("No change is in doubt.", "Ningún cambio está en duda.") }
+    if !tb_editor(s.role) { return tb_needs_editor() }
+    match tb_verdict(s, data) {
+        .Reading => tb_reading(),
+        .Gone => tb_text("The show or the input was replaced. Dismiss this change.", "El proyecto o la entrada se reemplazó. Descarta este cambio."),
+        _ => tb_fine(),
+    }
+}
+
+// ---- Why something is off ------------------------------------------------
+
+/// Why nothing at all can be read or asked, or nothing.
+priv fn tb_offline(s: TbState, data: TbData) -> freemix.ui.GuideText {
+    if data.role.is_some() && !tb_reader(data.role) { return tb_needs_reader() }
+    if data.online { return tb_fine() }
+    if data.problem.en.is_empty() { tb_text("Waiting for the server.", "Esperando al servidor.") } else { data.problem.clone() }
+}
+
+/// Why nothing new can be decided from what is on screen, or nothing.
+priv fn tb_blocked(s: TbState, data: TbData) -> freemix.ui.GuideText {
+    let why = tb_offline(s, data)
+    if !why.en.is_empty() { return why }
+    if s.flight.is_some() || s.live.is_some() { return tb_text("Waiting for the last change.", "Esperando el último cambio.") }
+    if s.doubt.is_some() { return tb_text("Repeat or dismiss the last change first.", "Repite o descarta antes el último cambio.") }
+    if !data.problem.en.is_empty() { return data.problem.clone() }
+    if data.gone { return tb_text("This input is no longer in the show.", "Esta entrada ya no está en el proyecto.") }
+    if data.current && s.input == 0 { return tb_text("The show has no inputs.", "El proyecto no tiene entradas.") }
+    if !data.current || s.view.is_none() { return tb_reading() }
+    tb_fine()
+}
+
+priv fn tb_edit_off(s: TbState, data: TbData) -> freemix.ui.GuideText {
+    let why = tb_blocked(s, data)
+    if !why.en.is_empty() { return why }
+    if !tb_editor(s.role) { return tb_needs_editor() }
+    if s.view is .Some(view) && view.sheet.locked { return tb_text("A padlock holds the rules of this input.", "Un candado protege las reglas de esta entrada.") }
+    tb_fine()
+}
+
+/// Why the fields take no typing, or nothing.
+priv fn tb_form_off(s: TbState, data: TbData) -> freemix.ui.GuideText {
+    let why = tb_edit_off(s, data)
+    if !why.en.is_empty() { return why }
+    if tb_clash(s) != .Clear { return tb_clash_text(tb_clash(s)) }
+    if tb_shown(s).is_none() { return tb_text("Choose a rule, or press New.", "Elige una regla o pulsa Nueva.") }
+    tb_fine()
+}
+
+// For what changes the list or lets it act, while a rule is still unsaved.
+priv fn tb_settled_off(s: TbState, why: freemix.ui.GuideText) -> freemix.ui.GuideText {
+    if why.en.is_empty() && s.draft.is_some() { tb_unsaved_first() } else { why.clone() }
+}
+
+/// The request behind a control, or why it is off.
+priv fn tb_plan(s: TbState, data: TbData, tag: i64) -> Result<TbAct, freemix.ui.GuideText> {
+    // The daemon takes rights and padlocks from its own state. These are the
+    // same rules, so that a control is off before it is refused.
+    if tag == TB_DISARM || tag == TB_DISARM_ALL {
+        let why = tb_offline(s, data)
+        if !why.en.is_empty() { return .Err(why) }
+        if !tb_operator(s.role) { return .Err(tb_needs_operator()) }
+        if tag == TB_DISARM && s.input == 0 { return .Err(tb_text("Choose an input first.", "Elige antes una entrada.")) }
+        let action: freemix.protocol.TriggerEditAction = if tag == TB_DISARM { .Disarm { input: s.input } } else { .DisarmAll }
+        let next: TbAct = .Live { action }
+        if s.live is .Some(out) && out.operation.act == next { return .Err(tb_text("Waiting for the server to disarm.", "Esperando a que el servidor desarme.")) }
+        return .Ok(next)
+    }
+    let why = if tag == TB_ARM { tb_blocked(s, data) } else { tb_edit_off(s, data) }
+    if tag == TB_ARM && why.en.is_empty() && !tb_operator(s.role) { why = tb_needs_operator() }
+    if tag != TB_SAVE { why = tb_settled_off(s, why) }
+    if !why.en.is_empty() { return .Err(why) }
+    let .Some(view) = s.view else { return .Err(tb_reading()) }
+    let .Some(role) = s.role else { return .Err(tb_reading()) }
+    let gate = freemix.ui.ControlGate.new(.Ready, true, freemix.ui.session_permissions_for_role(role))
+    if tag == TB_ARM {
+        let (enabled, armed) = (0u64, 0u64)
+        for row in view.sheet.rows {
+            if row.state is .Disabled { continue }
+            enabled += 1
+            if row.state is .Armed { armed += 1 }
+            if row.issue is .Some(issue) {
+                let reason = tb_reason(issue)
+                return .Err(tb_text("Rule ${row.rule.rule}: ${reason.en}", "Regla ${row.rule.rule}: ${reason.es}"))
+            }
+        }
+        if enabled == 0 { return .Err(tb_reason("nothing_to_arm")) }
+        if armed == enabled { return .Err(tb_text("These rules are armed already.", "Estas reglas ya están armadas.")) }
+        let .Ok(action) = freemix.ui.trigger_arm_action(view, gate) else { return .Err(tb_text("These rules cannot be armed.", "Estas reglas no se pueden armar.")) }
+        return .Ok(.Live { action })
+    }
+    let added: Option<freemix.protocol.TriggerEditRule> = .None
+    let intent: freemix.ui.TriggerDeskIntent = .Remove { rule: s.rule }
+    if tag == TB_SAVE {
+        let .Some(draft) = s.draft else { return .Err(tb_text("There is no unsaved rule.", "No hay ninguna regla sin guardar.")) }
+        if tb_clash(s) != .Clear { return .Err(tb_clash_text(tb_clash(s))) }
+        if draft.rule == 0 && view.sheet.next_rule == 0 { return .Err(tb_full()) }
+        let rule = match tb_rule(draft.form, if draft.rule == 0 { view.sheet.next_rule } else { draft.rule }) { .Ok(made) => made, .Err(bad) => return .Err(bad) }
+        if draft.rule == 0 {
+            intent = .Add { event: rule.event.clone(), shortcut: rule.shortcut }
+            added = .Some(rule)
+        } else { intent = .Save { rule } }
+    } else {
+        let .Some(at) = tb_place(s, s.rule) else { return .Err(tb_text("Choose a rule first.", "Elige antes una regla.")) }
+        if tag == TB_EARLIER {
+            if at == 0 { return .Err(tb_text("This rule runs first already.", "Esta regla ya es la primera.")) }
+            intent = .Move { rule: s.rule, index: (at - 1).to_u32() }
+        }
+        if tag == TB_LATER {
+            if at + 1 >= view.sheet.rows.len() { return .Err(tb_text("This rule runs last already.", "Esta regla ya es la última.")) }
+            intent = .Move { rule: s.rule, index: (at + 1).to_u32() }
+        }
+    }
+    let bad = tb_text("There is nothing to send, or the server does not take it.", "No hay nada que enviar o el servidor no lo admite.")
+    let send = match freemix.ui.trigger_desk_send(view, gate, intent) { .Ok(made) => made, .Err(_) => return .Err(bad) }
+    let command = send.command.clone()
+    // With the delay and the other settings, which the intent has no room for.
+    if added is .Some(rule) { command.operation = .Add { rule: rule.clone(), index: .None } }
+    if (try command.validate()).is_err() { return .Err(bad) }
+    .Ok(.Edit { command, revision: send.revision })
+}
+
+/// Why a control does nothing now, or nothing when it works.
+priv fn tb_off(s: TbState, data: TbData, tag: i64) -> freemix.ui.GuideText {
+    if tag >= TB_ROW && tag < TB_ROW + TB_ROWS.to_i64() {
+        if (tag - TB_ROW).to_u64() >= tb_rows_shown(s).len() { return tb_text("There is no such rule.", "No existe esa regla.") }
+        return tb_settled_off(s, tb_fine())
+    }
+    let last = title_desk_last_page(tb_rows(s).len(), TB_ROWS)
+    let edge = tb_text("There are no more rules that way.", "No hay más reglas en ese sentido.")
+    match tag {
+        TB_REFRESH => if data.role.is_some() && !tb_reader(data.role) && data.online { tb_needs_reader() } else { tb_fine() },
+        TB_BACK => if s.page == 0 { edge } else { tb_fine() },
+        TB_NEXT => if s.page >= last { edge } else { tb_fine() },
+        TB_ABOVE => if (tb_place(s, s.rule) ?? 0) == 0 { edge } else { tb_settled_off(s, tb_fine()) },
+        TB_BELOW => if tb_place(s, s.rule) is .Some(at) && at + 1 < tb_rows(s).len() { tb_settled_off(s, tb_fine()) } else { edge },
+        TB_NEW => {
+            let why = tb_settled_off(s, tb_edit_off(s, data))
+            if why.en.is_empty() && s.view is .Some(view) && view.sheet.next_rule == 0 { tb_full() } else { why }
+        }
+        TB_DISCARD => if s.draft.is_none() { tb_text("There is no unsaved rule.", "No hay ninguna regla sin guardar.") }
+            else if s.flight.is_some() { tb_text("Waiting for the last change.", "Esperando el último cambio.") } else { tb_fine() },
+        TB_KEEP => {
+            let why = tb_edit_off(s, data)
+            if why.en.is_empty() && tb_clash(s) == .Clear { tb_text("Your rule has no conflict.", "Tu regla no tiene ningún conflicto.") } else { why }
+        }
+        TB_ENABLED => tb_form_off(s, data),
+        TB_ACTIVE => {
+            let why = tb_form_off(s, data)
+            let fits = tb_shown(s) is .Some(form) && tb_stays(form.event)
+            if why.en.is_empty() && !fits { tb_text("Only for an input that goes to Program or on an overlay.", "Solo para una entrada que va a Programa o a una superposición.") } else { why }
+        }
+        TB_REPEAT => if s.flight.is_some() { tb_text("Waiting for the last change.", "Esperando el último cambio.") } else { tb_repeat_off(s, data) },
+        TB_DISMISS => if s.doubt.is_none() { tb_text("No change is in doubt.", "Ningún cambio está en duda.") }
+            else if !data.online || !data.current { tb_reading() } else { tb_fine() },
+        TB_SAVE | TB_EARLIER | TB_LATER | TB_REMOVE | TB_ARM | TB_DISARM | TB_DISARM_ALL =>
+            if tb_plan(s, data, tag) is .Err(why) { why.clone() } else { tb_fine() },
+        _ => tb_text("Not available now.", "No disponible ahora."),
+    }
+}
+
+priv fn tb_enabled(s: TbState, data: TbData, tag: i64) -> bool { tb_off(s, data, tag).en.is_empty() }
+
+// ---- Presses -------------------------------------------------------------
+
+/// Removing cannot be seen before it is done, and arming acts on the air.
+priv fn tb_twice(tag: i64) -> bool { tag == TB_ARM || tag == TB_REMOVE }
+
+/// Works whatever has changed since it was painted: it takes something back,
+/// or changes only what is shown here.
+priv fn tb_always(tag: i64) -> bool { match tag { TB_DISARM | TB_DISARM_ALL | TB_DISCARD | TB_DISMISS | TB_REPEAT | TB_BACK | TB_NEXT => true, _ => false } }
+
+priv fn tb_launch(mut s: TbState, operation: TbOperation, server: freemix.protocol.ServerIdentity) -> Option<TbOperation> {
+    let out = TbFlight { operation: operation.clone(), server: server.clone(), at_ms: s.now_ms }
+    if operation.act is .Live { .. } {
+        s.live = .Some(out)
+        s.live_note = tb_fine()
+    } else { s.flight = .Some(out) }
+    tb_say(mut s, tb_fine())
+    .Some(operation.clone())
+}
+
+// Controls that only change what is shown, chosen or typed here.
+priv fn tb_local(mut s: TbState, data: TbData, tag: i64, seen: TbSeen) -> bool {
+    if tag >= TB_ROW && tag < TB_ROW + TB_ROWS.to_i64() {
+        if seen.rows.get_cloned((tag - TB_ROW).to_u64()) is .Some(rule) && tb_place(s, rule).is_some() {
+            tb_pick(mut s, rule)
+            tb_say(mut s, tb_fine())
+        }
+        return true
+    }
+    match tag {
+        TB_BACK => s.page = s.page.saturating_sub(1),
+        TB_NEXT => s.page += 1,
+        TB_ABOVE | TB_BELOW => {
+            let at = tb_place(s, s.rule) ?? 0
+            if tb_rows(s).get_cloned(if tag == TB_ABOVE { at - 1 } else { at + 1 }) is .Some(row) { tb_pick(mut s, row.rule.rule) }
+        }
+        TB_NEW => {
+            let .Some(view) = s.view else { return true }
+            let first: u64 = if data.shortcuts.is_empty() { 0 } else { data.shortcuts[0].id }
+            s.draft = .Some(TbDraft { rule: 0, base: .None, generation: view.sheet.generation, form: TbForm { shortcut: first } })
+            tb_say(mut s, tb_fine())
+        }
+        TB_DISCARD => {
+            s.draft = .None
+            tb_say(mut s, tb_fine())
+            if tb_place(s, s.rule).is_none() {
+                let rows = tb_rows(s)
+                tb_pick(mut s, if rows.is_empty() { 0 } else { rows[0].rule.rule })
+            }
+        }
+        TB_KEEP => {
+            let .Some(view) = s.view else { return true }
+            let generation = view.sheet.generation
+            let .Some(draft) = s.draft.clone() else { return true }
+            let next = TbDraft { generation, ..draft.clone() }
+            if tb_row(s, draft.rule) is .Some(row) { next.base = .Some(row.rule.clone()) } else {
+                next.rule = 0
+                next.base = .None
+            }
+            s.draft = .Some(next)
+            tb_say(mut s, tb_text("Your rule now stands against the saved ones on screen. Save sends it.", "Tu regla se compara ahora con las guardadas en pantalla. Guardar la envía."), false)
+        }
+        TB_ENABLED | TB_ACTIVE => {
+            let .Some(form) = tb_shown(s) else { return true }
+            if tag == TB_ENABLED { form.enabled = !form.enabled } else { form.active = !form.active }
+            tb_type(mut s, data, form)
+        }
+        TB_DISMISS => {
+            // What the fields still hold is in the show already.
+            if tb_verdict(s, data) == .Done { s.draft = .None }
+            s.doubt = .None
+            tb_say(mut s, tb_fine())
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Presses a control of the picture the operator saw. Hand the result over at
+/// once. Refresh is the host's to do.
+priv fn tb_press(mut s: TbState, data: TbData, tag: i64, seen: TbSeen) -> Option<TbOperation> {
+    let (again, again_for) = (s.again, s.again_for.clone())
+    tb_calm(mut s)
+    if tag == TB_REFRESH { return .None }
+    let now = tb_seen(s)
+    if !tb_always(tag) && (seen.epoch != now.epoch || seen.stamp != now.stamp || seen.input != now.input || seen.rule != now.rule) {
+        tb_say(mut s, tb_text("The rules changed. Look again before pressing.", "Las reglas cambiaron. Revisa antes de pulsar."))
+        return .None
+    }
+    let why = tb_off(s, data, tag)
+    if !why.en.is_empty() {
+        tb_say(mut s, why)
+        return .None
+    }
+    if tag == TB_REPEAT {
+        let .Some(doubt) = s.doubt.take() else { return .None }
+        return tb_launch(mut s, TbOperation { again: true, ..doubt.operation.clone() }, doubt.server)
+    }
+    if tb_local(mut s, data, tag, seen) { return .None }
+    let .Ok(act) = tb_plan(s, data, tag) else { return .None }
+    if tb_twice(tag) && (again != tag || again_for != now) {
+        s.again = tag
+        s.again_for = now
+        s.again_until = s.now_ms.saturating_add(TB_AGAIN_MS)
+        return .None
+    }
+    let .Some(server) = s.server.clone() else { return .None }
+    s.tokens += 1
+    let (token, stamp) = (s.tokens, s.stamp)
+    tb_launch(mut s, TbOperation { token, act, stamp }, server)
+}
+
+// ---- Answers -------------------------------------------------------------
+
+/// Reports what became of a request. False: late or unknown.
+priv fn tb_answer(mut s: TbState, token: u64, outcome: TbOutcome) -> bool {
+    if s.live is .Some(out) && out.operation.token == token {
+        let act = out.operation.act.clone()
+        s.live = .None
+        s.live_note = match outcome {
+            .Accepted => tb_fine(),
+            .Refused { issue } => tb_live_refused(act, issue),
+            .Stale => tb_live_refused(act, "revision_conflict"),
+            .Unsent => tb_live_unsent(act),
+            .Unknown => tb_lost_text(act),
+        }
+        return true
+    }
+    let ours = s.flight is .Some(held) && held.operation.token == token
+    if !ours { return false }
+    let .Some(flight) = s.flight.take() else { return false }
+    let again = flight.operation.again
+    match outcome {
+        .Accepted => {
+            if flight.operation.act is .Edit { command, .. } {
+                match command.operation {
+                    .Add { rule, .. } | .Replace { rule } => {
+                        s.draft = .None
+                        s.rule = rule.rule
+                    }
+                    .Remove { rule } => { s.removed = rule }
+                    .Move { .. } => {}
+                }
+            }
+            tb_say(mut s, tb_text("Saved. A new or changed rule does nothing until it is armed.", "Guardado. Una regla nueva o cambiada no hace nada hasta que se arma."), false)
+        }
+        .Stale => tb_say(mut s, if again { tb_text("The server did not make this change: the show has moved on. Look before you make it again.",
+                "El servidor no hizo este cambio: el proyecto avanzó. Revisa antes de volver a hacerlo.") } else { tb_reason("revision_conflict") }),
+        .Refused { issue } => {
+            // Refused at the door, which says nothing about the first time.
+            if again && (issue == "resource_exhausted" || issue == "permission_denied" || issue == "forbidden") { s.doubt = .Some(flight) }
+            let why = tb_reason(issue)
+            tb_say(mut s, tb_text("Not saved: ${why.en}", "Sin guardar: ${why.es}"))
+        }
+        .Unsent => {
+            if again { s.doubt = .Some(flight) }
+            tb_say(mut s, tb_text("NOT SENT. Your rule is still here; try again.", "NO SE ENVIÓ. Tu regla sigue aquí; inténtalo otra vez."))
+        }
+        .Unknown => {
+            s.doubt = .Some(flight)
+            tb_say(mut s, tb_fine())
+        }
+    }
+    true
+}
+
+/// Whether closing the window would lose a rule or an answer.
+priv fn tb_unsaved(s: TbState) -> bool { s.draft.is_some() || s.flight.is_some() || s.doubt.is_some() }

@@ -1,0 +1,308 @@
+namespace freemix_studio_main
+
+// The Grade page's draft, fields, presses and words, without a session.
+
+priv fn gbt_values(exposure: i32 = 0, contrast: u32 = 1_000, temperature: u32 = 6_500) -> freemix.protocol.GradeDeskValues {
+    freemix.protocol.GradeDeskValues { exposure, contrast, saturation: 1_000, temperature, tint: 0 }
+}
+
+priv fn gbt_own(values: freemix.protocol.GradeDeskValues) -> Option<freemix.protocol.GradeDeskState> {
+    .Some(freemix.protocol.GradeDeskState { values: .Some(values) })
+}
+
+priv fn gbt_input(input: u64, state: Option<freemix.protocol.GradeDeskState> = .None, locked: bool = false) -> freemix.protocol.GradeDeskRow {
+    freemix.protocol.GradeDeskRow { target: .Input { input }, name: "Camera ${input}", locked, state }
+}
+
+/// Program without a grade, input 1 with one, input 2 that follows library
+/// grade 4, which is the only one in use, and input 3 under a padlock.
+priv fn gbt_source(stamp: u64, revision: u64) -> GbSource {
+    let program = freemix.protocol.GradeDeskRow { target: .Program, name: "Program", locked: false }
+    let stage = freemix.protocol.GradeDeskGrade { grade: 4, name: "Stage", values: gbt_values(300), uses: 1, locked: false }
+    let night = freemix.protocol.GradeDeskGrade { grade: 9, name: "Night", values: gbt_values(-500, 1_200, 7_203), uses: 0, locked: false }
+    let follows: Option<freemix.protocol.GradeDeskState> = .Some(freemix.protocol.GradeDeskState { library: .Some(4), values: .Some(gbt_values(300)) })
+    GbSource { scene: 0, stamp, revision, rows: [program, gbt_input(1, gbt_own(gbt_values(200))), gbt_input(2, follows), gbt_input(3, .None, true)].to_vec(),
+        grades: [stage, night].to_vec(), luts: [freemix.protocol.GradeDeskLut { lut: 1, name: "Film", cube: true, size: 33 }].to_vec() }
+}
+
+priv fn gbt_data(source: GbSource, role: freemix.protocol.Role = .Admin, project: str = "7") -> GbData {
+    GbData { online: true, server: .Some(vst_server(project)), role, source: .Some(source.clone()) }
+}
+
+priv fn gbt_page(input: u64 = 1) -> GbState {
+    let s = new_grade_board_state(100)
+    gb_sync(mut s, gbt_data(gbt_source(1, 5)))
+    if input != 0 { gb_choose(mut s, .Input { input }) }
+    s
+}
+
+// Presses twice and returns what leaves.
+priv fn gbt_sent(mut s: GbState, tag: i64) -> Option<freemix.protocol.GradeDeskOperation> {
+    s.asked = true
+    gb_press(mut s, tag, 1)
+    if s.confirm == tag { gb_press(mut s, tag, 2) }
+    if gb_next(mut s) is .Some(.Send(order)) { .Some(order.command.operation.clone()) } else { .None }
+}
+
+priv fn gbt_both(text: str) -> bool {
+    freemix.ui.guide_split(text) is .Some(both) && both.en != both.es && !both.en.contains(" / ")
+}
+
+test "grade board: nothing reaches a picture before the second press, which must mean the same" {
+    let s = gbt_page()
+    s.asked = true
+    assert gb_type(mut s, .Exposure, "1,5") && s.values.exposure == 1_500 && s.drafted && gb_next(mut s).is_none()
+    gb_press(mut s, GB_APPLY, 1)
+    assert s.confirm == GB_APPLY && s.flight.is_none() && s.note.contains("on air") && gb_button_title(s, GB_APPLY, "") == "Sure? / ¿Seguro?"
+    // Another value is another question.
+    assert gb_type(mut s, .Exposure, "2")
+    gb_press(mut s, GB_APPLY, 2)
+    assert s.flight.is_none()
+    // Too late is a question again too.
+    gb_press(mut s, GB_APPLY, 3 + CONFIRM_NS)
+    assert s.flight.is_none()
+    gb_press(mut s, GB_APPLY, 4 + CONFIRM_NS)
+    let .Some(.Send(order)) = gb_next(mut s) else { assert false; return }
+    assert order.stamp == 1 && order.token == 101
+    assert order.command.operation == (.Set { target: .Input { input: 1 }, values: gbt_values(2_000) })
+    assert gb_next(mut s).is_none() && !gb_refusal(s, GB_APPLY).is_empty() && !gb_field_open(s, .Exposure)
+    // The program says so by name.
+    let p = gbt_page(0)
+    assert p.editor is .Some(e) && e.target == .Program
+    gb_press(mut p, GB_LOOK + 1, 1)
+    assert p.note.contains("program on air now")
+}
+
+test "grade board: every control sends the operation it names" {
+    let one: freemix.protocol.GradeDeskTarget = .Input { input: 1 }
+    let s = gbt_page()
+    assert gbt_sent(mut s, GB_LOOK + 5) == .Some(.Preset { target: one, preset: .BlackWhite })
+    s = gbt_page()
+    assert gbt_sent(mut s, GB_BYPASS) == .Some(.Clear { target: one })
+    s = gbt_page()
+    gb_press(mut s, GB_GRADE_ROW + 1, 1)
+    assert s.grade == 9 && s.name == "Night" && gbt_sent(mut s, GB_FOLLOW) == .Some(.Use { target: one, grade: 9 })
+    s = gbt_page()
+    gb_press(mut s, GB_GRADE_ROW + 1, 1)
+    assert gbt_sent(mut s, GB_REMOVE) == .Some(.LibraryRemove { grade: 9 })
+    s = gbt_page()
+    gb_press(mut s, GB_GRADE_ROW, 1)
+    assert gb_refusal(s, GB_REMOVE).contains("in use") && gb_refusal(s, GB_RENAME).contains("another name")
+    assert gb_type(mut s, .Name, "Hall") && gbt_sent(mut s, GB_RENAME) == .Some(.LibraryEdit { grade: 4, name: .Some("Hall"), values: .None })
+    s = gbt_page()
+    gb_press(mut s, GB_GRADE_ROW, 1)
+    gb_press(mut s, GB_OVER, 1)
+    assert s.confirm == GB_OVER && s.note.contains("grade: 1.") && s.flight.is_none()
+    assert gbt_sent(mut s, GB_OVER) == .Some(.LibraryEdit { grade: 4, name: .None, values: .Some(gbt_values(200)) })
+    // A new library grade shows nowhere, so nothing is asked.
+    s = gbt_page()
+    s.asked = true
+    assert gb_type(mut s, .Name, "Night") && gb_refusal(s, GB_ADD).contains("that name")
+    assert gb_type(mut s, .Name, " x") && !gb_refusal(s, GB_ADD).is_empty() && gb_type(mut s, .Name, "Dawn")
+    gb_press(mut s, GB_ADD, 1)
+    assert gb_next(mut s) is .Some(.Send(order)) && order.command.operation == (.LibraryAdd { name: "Dawn", values: gbt_values(200) })
+}
+
+test "grade board: A and B compare on the target and undo returns to the draft" {
+    let s = gbt_page()
+    assert !gb_refusal(s, GB_SHOW_A).is_empty()
+    gb_press(mut s, GB_STORE_A, 1)
+    assert gb_type(mut s, .Exposure, "3")
+    gb_press(mut s, GB_STORE_B, 1)
+    // A is what the target has, so only the draft changes.
+    s.asked = true
+    gb_press(mut s, GB_SHOW_A, 1)
+    assert s.flight.is_none() && s.confirm == 0 && s.values.exposure == 200 && !s.drafted
+    gb_press(mut s, GB_SHOW_B, 1)
+    assert s.confirm == GB_SHOW_B && s.values.exposure == 200
+    assert gbt_sent(mut s, GB_SHOW_B) == .Some(.Set { target: .Input { input: 1 }, values: gbt_values(3_000) }) && s.values.exposure == 3_000
+    gb_answer(mut s, .Refused { token: s.next_token, why: "No. / No va." })
+    gb_press(mut s, GB_UNDO, 5)
+    assert s.values.exposure == 200 && s.flight.is_none()
+}
+
+test "grade board: a value typed digit by digit is one undo, and bad text sends nothing" {
+    let s = gbt_page()
+    for text in ["1", "1.", "1.2", "1.25"] { assert gb_type(mut s, .Exposure, text) }
+    assert s.values.exposure == 1_250 && s.editor is .Some(e) && e.document.undo.len() == 1
+    assert gb_type(mut s, .Contrast, "120")
+    gb_press(mut s, GB_UNDO, 1)
+    assert s.values.contrast == 1_000 && s.values.exposure == 1_250
+    gb_press(mut s, GB_UNDO, 1)
+    assert s.values == gbt_values(200) && !s.drafted
+    let wrong: Vec<(GbField, str)> = [(GbField.Exposure, "4.001"), (GbField.Contrast, "-1"), (GbField.Saturation, "301"), (GbField.Temperature, "1999"), (GbField.Tint, "x"),
+        (GbField.Exposure, "\n"), (GbField.Exposure, "9999999999")].to_vec()
+    for row in wrong {
+        assert !gb_type(mut s, row.0, row.1) && gb_unsaved(s) && gb_refusal(s, GB_APPLY) == gb_field_need(s.bad[0].0)
+        s.bad = []
+    }
+    assert s.values == gbt_values(200)
+    // What is sent for a Kelvin between two steps is shown, not hidden.
+    assert gb_type(mut s, .Temperature, "5600") && s.values.temperature > 5_595 && s.values.temperature < 5_606
+    assert grade_board_hint(s, gbt_data(gbt_source(1, 5)), .En).contains("${s.values.temperature} K")
+    gb_press(mut s, GB_ZERO + 3, 1)
+    assert s.values.temperature == 6_500 && !gb_refusal(s, GB_ZERO + 3).is_empty()
+    gb_press(mut s, GB_MORE, 1)
+    gb_press(mut s, GB_LESS + 1, 1)
+    assert s.values.exposure == 300 && s.values.contrast == 950
+}
+
+test "grade board: a library grade is copied into the draft as one step" {
+    let s = gbt_page()
+    gb_press(mut s, GB_GRADE_ROW + 1, 1)
+    gb_press(mut s, GB_LOAD, 1)
+    assert s.values.exposure == -500 && s.values.contrast == 1_200 && s.values.temperature > 7_195 && s.values.temperature < 7_210
+    assert s.editor is .Some(e) && e.document.undo.len() == 1 && s.drafted && gb_refusal(s, GB_FOLLOW).contains("draft first")
+    gb_press(mut s, GB_COPY, 1)
+    gb_press(mut s, GB_ROW + 2, 1)
+    assert s.editor is .Some(same) && same.target == .Input { input: 1 } && s.note.contains("before opening")
+    // The clipboard comes along to another target.
+    gb_press(mut s, GB_UNDO, 1)
+    gb_press(mut s, GB_ROW + 2, 1)
+    assert s.editor is .Some(two) && two.target == .Input { input: 2 }
+    gb_press(mut s, GB_PASTE, 1)
+    assert s.values.exposure == -500
+}
+
+test "grade board: another operator's change under a draft stops it until it is settled" {
+    let s = gbt_page()
+    assert gb_type(mut s, .Exposure, "1")
+    gb_press(mut s, GB_APPLY, 1)
+    let next = gbt_source(2, 6)
+    next.rows[1].state = gbt_own(gbt_values(-900))
+    gb_sync(mut s, gbt_data(next))
+    // The question that was open is void, and the draft is kept.
+    assert s.confirm == 0 && s.values.exposure == 1_000 && gb_refusal(s, GB_APPLY) == GB_CONFLICT && gb_saved_text(s, .Exposure) == "-0.9"
+    let kept = s.clone()
+    gb_press(mut kept, GB_KEEP, 2)
+    assert gbt_sent(mut kept, GB_APPLY) == .Some(.Set { target: .Input { input: 1 }, values: gbt_values(1_000) })
+    gb_press(mut s, GB_RELOAD, 2)
+    assert s.values.exposure == 1_000
+    gb_press(mut s, GB_RELOAD, 3)
+    assert s.values.exposure == -900 && !gb_unsaved(s) && gb_refusal(s, GB_KEEP).contains("Nobody")
+}
+
+test "grade board: a change counts as done only when a reading shows it" {
+    let s = gbt_page()
+    assert gb_type(mut s, .Exposure, "1") && gbt_sent(mut s, GB_APPLY).is_some()
+    gb_answer(mut s, .Done { token: 7, revision: 6 })
+    assert s.flight is .Some(out) && out.done.is_none()
+    gb_answer(mut s, .Done { token: 101, revision: 6 })
+    gb_sync(mut s, gbt_data(gbt_source(1, 5)))
+    assert s.flight.is_some()
+    let next = gbt_source(2, 6)
+    next.rows[1].state = gbt_own(gbt_values(1_000))
+    gb_sync(mut s, gbt_data(next))
+    assert s.flight.is_none() && !gb_unsaved(s) && s.note.starts_with("Done")
+    // The draft's undo outlives the save.
+    gb_press(mut s, GB_UNDO, 9)
+    assert s.values.exposure == 200 && s.drafted
+}
+
+test "grade board: an unknown outcome is said, and the draft meets what the server has" {
+    let s = gbt_page()
+    assert gb_type(mut s, .Exposure, "1") && gbt_sent(mut s, GB_APPLY).is_some()
+    gb_restarted(mut s)
+    assert s.flight.is_none() && s.note.contains("unknown") && s.drafted
+    // The server restarted and counts from one again. The change had arrived.
+    let data = gbt_data(gbt_source(3, 1))
+    if data.server is .Some(server) {
+        let again = server.clone()
+        again.state_epoch = 2
+        data.server = .Some(again)
+    }
+    if data.source is .Some(source) {
+        let now = source.clone()
+        now.rows[1].state = gbt_own(gbt_values(1_000))
+        data.source = .Some(now)
+    }
+    gb_sync(mut s, data)
+    assert !gb_unsaved(s) && s.values.exposure == 1_000 && s.editor is .Some(e) && e.revision == 1
+    assert gb_next(mut s) == .Some(.Open { scene: 0 }) && gb_next(mut s).is_none()
+}
+
+test "grade board: padlocks, lost targets and other shows keep the draft from the wrong place" {
+    let s = gbt_page(3)
+    assert gb_refusal(s, GB_LOOK) == GB_PADLOCK && gb_refusal(s, GB_BYPASS) == GB_PADLOCK
+    assert gb_type(mut s, .Exposure, "1") && gb_refusal(s, GB_APPLY) == GB_PADLOCK && gb_type(mut s, .Name, "Dusk") && gb_refusal(s, GB_ADD).is_empty()
+    let bare = gbt_source(2, 6)
+    bare.rows = [bare.rows[0].clone()].to_vec()
+    gb_sync(mut s, gbt_data(bare))
+    assert s.gone && s.values.exposure == 1_000 && gb_refusal(s, GB_APPLY).contains("left the show")
+    gb_press(mut s, GB_RELOAD, 1)
+    gb_press(mut s, GB_RELOAD, 2)
+    // Nothing takes its place by itself.
+    assert s.editor.is_none() && gb_refusal(s, GB_LOOK) == GB_CHOOSE
+    let other = gbt_page()
+    assert gb_type(mut other, .Exposure, "1")
+    gb_sync(mut other, gbt_data(gbt_source(9, 40), .Admin, "8"))
+    assert other.foreign && other.values.exposure == 1_000 && gb_refusal(other, GB_APPLY).contains("Another show") && !gb_field_open(other, .Exposure)
+    // The project's padlock closes the library.
+    let shut = gbt_source(2, 6)
+    shut.locked = true
+    let closed = gbt_page()
+    gb_sync(mut closed, gbt_data(shut))
+    assert gb_type(mut closed, .Name, "Dusk") && gb_refusal(closed, GB_ADD).contains("padlock")
+}
+
+test "grade board: only native graphics, operator and admin roles change anything" {
+    for role in [freemix.protocol.Role.Graphics, .Operator, .Admin] {
+        let s = gbt_page()
+        gb_sync(mut s, gbt_data(gbt_source(1, 6), role))
+        assert gb_refusal(s, GB_LOOK).is_empty() && gb_refusal(s, GB_BYPASS).is_empty()
+    }
+    for role in [freemix.protocol.Role.Viewer, .Audio, .Replay] {
+        let s = gbt_page()
+        gb_sync(mut s, gbt_data(gbt_source(1, 6), role))
+        for tag in [GB_APPLY, GB_LOOK, GB_BYPASS, GB_ADD, GB_REMOVE] { assert gb_refusal(s, tag).contains("role") }
+    }
+}
+
+test "grade board: a grade that cannot be drawn can be repaired and not used" {
+    let s = gbt_page(0)
+    let next = gbt_source(2, 6)
+    next.rows[0].state = gbt_own(gbt_values(9_000))
+    next.grades[1].values = gbt_values(9_000)
+    gb_sync(mut s, gbt_data(next))
+    gb_press(mut s, GB_GRADE_ROW + 1, 1)
+    assert !s.drafted && gb_refusal(s, GB_FOLLOW) == GB_NO_DRAW && gb_refusal(s, GB_LOAD) == GB_NO_DRAW && gb_saved_text(s, .Exposure) == "9"
+    assert gbt_sent(mut s, GB_APPLY) == .Some(.Set { target: .Program, values: gbt_values(4_000) })
+}
+
+test "grade board: every control has its own tag, an entry and words in both languages" {
+    let entries: Vec<GuideEntry> = []
+    grade_board_entries(mut entries)
+    let fields: Vec<GuideEntry> = []
+    grade_board_fields(mut fields)
+    assert fields.len() == GB_FIELDS.len() + 1 && !(fields.any { e => e.count != 0 })
+    for i in 0..entries.len() {
+        let a = entries[i]
+        assert a.first >= GB_FIRST && a.first + a.count - 1 <= GB_LAST && (a.count > 1) == a.name.en.contains("{n}")
+        for b in entries[i + 1..] { assert a.id != b.id && (a.first + a.count <= b.first || b.first + b.count <= a.first) }
+    }
+    for list in [entries.clone(), fields] {
+        for e in list { assert e.name.en != e.name.es && e.what.en != e.what.es && e.what.en.ends_with(".") && e.what.es.ends_with(".") && !e.what.en.contains(" / ") && !e.what.es.contains(" / ") }
+    }
+    // No other control of the window uses these numbers or names.
+    for e in guide_actions() { assert e.first + e.count <= GB_FIRST || e.first > GB_LAST || e.id.starts_with("grade.") }
+    let menu = grade_board_menu(.En)
+    let twins = grade_board_menu(.Es)
+    for i in 0..menu.len() { assert guide_tagged(entries, menu[i].tag).is_some() && menu[i].title != twins[i].title && menu[i].key.is_empty() }
+    // Whatever is off says why in both languages, in every state.
+    let foreign = gbt_page()
+    assert gb_type(mut foreign, .Exposure, "1")
+    let conflict = foreign.clone()
+    let far = foreign.clone()
+    gb_sync(mut foreign, gbt_data(gbt_source(9, 40), .Admin, "8"))
+    let next = gbt_source(2, 6)
+    next.rows[1].state = .None
+    gb_sync(mut conflict, gbt_data(next))
+    far.online = false
+    for s in [new_grade_board_state(1), gbt_page(), gbt_page(0), gbt_page(3), foreign, conflict, far] {
+        for tag in GB_FIRST..=GB_LAST {
+            let why = gb_refusal(s, tag)
+            assert why.is_empty() || gbt_both(why)
+        }
+    }
+    for field in GB_FIELDS { assert gbt_both(gb_field_need(field)) && gbt_both(gb_field_name(field)) && gbt_both(gb_field_help(field)) }
+}

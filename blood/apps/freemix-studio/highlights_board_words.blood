@@ -1,0 +1,299 @@
+namespace freemix_studio_main
+
+// What the Highlights page says, in every language of the window. Names of
+// reels, events and inputs are the show's own and are not translated. The
+// daemon's messages and the backing track's file are never shown.
+
+/// For a refusal code of the daemon.
+priv fn hb_reason(issue: str, save: bool) -> freemix.ui.GuideText {
+    match issue {
+        "permission_denied" | "forbidden" => freemix.ui.guide_text("Your role may not do this.", "Tu rol no lo permite."),
+        "conflict" | "invalid_command" => if save {
+            freemix.ui.guide_text("The server refused this reel; nothing was saved. It may have changed. Check trims, angles and dissolves.",
+                "El servidor rechazó este resumen; no se guardó nada. Quizá cambió. Revisa recortes, ángulos y fundidos.")
+        } else { freemix.ui.guide_text("The deck cannot do this now.", "El reproductor no puede hacerlo ahora.") },
+        "backing_track" => freemix.ui.guide_text("This reel has a backing track, so it cannot be edited here yet.", "Este resumen tiene pista de fondo, así que aún no se puede editar aquí."),
+        "resource_exhausted" => freemix.ui.guide_text("Too many commands. Wait a moment.", "Demasiadas órdenes. Espera un momento."),
+        "unavailable" => freemix.ui.guide_text("The server cannot do this now.", "El servidor no puede hacerlo ahora."),
+        _ => freemix.ui.guide_text("The server refused this change.", "El servidor rechazó este cambio."),
+    }
+}
+
+priv fn hb_name(names: Vec<(u64, str)>, id: freemix.protocol.WireInputId) -> str {
+    for row in names { if row.0 == id.value { return row.1.clone() } }
+    "${id.value}"
+}
+
+priv fn hb_event_name(s: HbState, id: u32) -> str { if hb_event(s, id) is .Some(event) { event.name.clone() } else { "#${id}" } }
+
+priv fn hb_header(s: HbState, data: HbData) -> freemix.ui.GuideText {
+    if !data.online {
+        return if s.draft.is_none() { freemix.ui.guide_text("Highlights   ·   Offline", "Resúmenes   ·   Sin conexión") }
+            else { freemix.ui.guide_text("Highlights   ·   OFFLINE, last known state", "Resúmenes   ·   SIN CONEXIÓN, último estado conocido") }
+    }
+    if s.picture.is_none() { return freemix.ui.guide_text("Highlights   ·   Loading", "Resúmenes   ·   Cargando") }
+    let .Some(draft) = s.draft else { return freemix.ui.guide_text("Highlights   ·   No reels", "Resúmenes   ·   No hay resúmenes") }
+    let state = if draft.conflict { freemix.ui.guide_text("CHANGED ELSEWHERE", "CAMBIÓ EN OTRO SITIO") }
+        else if highlights_unsaved(s) { freemix.ui.guide_text("NOT SAVED", "SIN GUARDAR") }
+        else { freemix.ui.guide_text("Saved", "Guardado") }
+    let en = "Highlights   ·   ${draft.clips.len()} clips   ·   ${state.en}"
+    let es = "Resúmenes   ·   ${draft.clips.len()} clips   ·   ${state.es}"
+    if draft.base.music.is_some() {
+        en.push("   ·   Backing track, view only")
+        es.push("   ·   Pista de fondo, solo lectura")
+    }
+    freemix.ui.guide_text(en, es)
+}
+
+/// One clip of the list.
+priv fn hb_clip_text(s: HbState, clip: freemix.protocol.ReelClip, names: Vec<(u64, str)>) -> freemix.ui.GuideText {
+    let head = "${hb_event_name(s, clip.event)}   ·   ${hb_name(names, clip.angle)}   ·   ${clip.speed_percent}%"
+    let en = head.clone()
+    let es = head
+    if clip.reverse {
+        en.push(" reverse")
+        es.push(" al revés")
+    }
+    if clip.trim_in_frames != 0 || clip.trim_out_frames != 0 {
+        en.push("   ·   trim ${clip.trim_in_frames}/${clip.trim_out_frames}")
+        es.push("   ·   recorte ${clip.trim_in_frames}/${clip.trim_out_frames}")
+    }
+    if clip.dissolve_frames != 0 {
+        en.push("   ·   dissolve ${clip.dissolve_frames}")
+        es.push("   ·   fundido ${clip.dissolve_frames}")
+    }
+    freemix.ui.guide_text(en, es)
+}
+
+/// The chosen clip, and what is left of its event.
+priv fn hb_detail(s: HbState) -> freemix.ui.GuideText {
+    let .Some(clip) = hb_clip(s) else { return freemix.ui.guide_text("No clip chosen.", "Ningún clip elegido.") }
+    let n = s.clip + 1
+    let .Some(length) = hb_length(s, clip) else { return freemix.ui.guide_text("Clip ${n}   ·   The server does not list its event.", "Clip ${n}   ·   El servidor no muestra su evento.") }
+    let left = length.saturating_sub(clip.trim_in_frames.to_u64()).saturating_sub(clip.trim_out_frames.to_u64())
+    freemix.ui.guide_text("Clip ${n}   ·   ${left} of ${length} frames used", "Clip ${n}   ·   Se usan ${left} de ${length} fotogramas")
+}
+
+priv fn hb_deck_text(s: HbState, names: Vec<(u64, str)>) -> freemix.ui.GuideText {
+    let .Some(p) = hb_player(s) else { return freemix.ui.guide_text("No replay deck", "Sin reproductor de repeticiones") }
+    let letter = if s.deck == 0 { "A" } else { "B" }
+    let en = "Deck ${letter}"
+    let es = "Reproductor ${letter}"
+    if p.live {
+        en.push("   ·   LIVE")
+        es.push("   ·   EN DIRECTO")
+    } else if p.event is .Some(id) {
+        let name = hb_event_name(s, id)
+        en.push("   ·   ${name}")
+        es.push("   ·   ${name}")
+        if p.playing {
+            en.push("   ·   playing ${p.speed.percent()}%")
+            es.push("   ·   reproduciendo ${p.speed.percent()}%")
+        } else {
+            en.push("   ·   paused")
+            es.push("   ·   en pausa")
+        }
+        if hb_event(s, id) is .Some(event) && p.frame is .Some(frame) {
+            let at = frame.saturating_sub(event.in_frame)
+            en.push("   ·   frame ${at}")
+            es.push("   ·   fotograma ${at}")
+        }
+    } else {
+        en.push("   ·   empty")
+        es.push("   ·   vacío")
+    }
+    if p.angle is .Some(angle) {
+        en.push("   ·   ${hb_name(names, angle)}")
+        es.push("   ·   ${hb_name(names, angle)}")
+    }
+    if p.linked.is_some() {
+        en.push("   ·   linked")
+        es.push("   ·   enlazado")
+    }
+    freemix.ui.guide_text(en, es)
+}
+
+priv fn hb_hint(s: HbState, data: HbData) -> freemix.ui.GuideText {
+    if s.doubt is .Some(doubt) && data.online {
+        if doubt.operation.act is .Deck { .. } {
+            return freemix.ui.guide_text("UNKNOWN OUTCOME: deck command. Look at the deck, then dismiss it.", "RESULTADO DESCONOCIDO: orden del reproductor. Míralo y descártala.")
+        }
+        let more = match hb_verdict(s, data) {
+            .Reading => freemix.ui.guide_text("Reading the reel again.", "Leyendo otra vez el resumen."),
+            .Untouched => freemix.ui.guide_text("The reel has not changed. Repeat or dismiss.", "El resumen no ha cambiado. Repite o descarta."),
+            .Looks => freemix.ui.guide_text("The reel is as you wanted it. Dismiss.", "El resumen está como querías. Descarta."),
+            _ => freemix.ui.guide_text("The reel is another one now. Dismiss.", "El resumen ya es otro. Descarta."),
+        }
+        return freemix.ui.guide_text("UNKNOWN OUTCOME: save. ${more.en}", "RESULTADO DESCONOCIDO: guardar. ${more.es}")
+    }
+    if !s.note.en.is_empty() && s.warn { return s.note.clone() }
+    if s.draft is .Some(draft) && draft.conflict { return hb_closed(s) }
+    let why = hb_blocked(s, data)
+    if !why.en.is_empty() && (s.note.en.is_empty() || !data.online) { return why }
+    if !s.note.en.is_empty() { return s.note.clone() }
+    if hb_reel(s) is .Some(row) && row.error.is_some() && !hb_dirty(s) {
+        return freemix.ui.guide_text("The server cannot build this reel. Check trims, angles and dissolves.", "El servidor no puede montar este resumen. Revisa recortes, ángulos y fundidos.")
+    }
+    if highlights_unsaved(s) { return freemix.ui.guide_text("Nothing is sent until you press Save.", "No se envía nada hasta que pulses Guardar.") }
+    freemix.ui.guide_text("Deck buttons act at once. If the deck is on Program, viewers see it.", "El reproductor actúa al instante. Si está en Programa, el público lo ve.")
+}
+
+// ---- Controls ------------------------------------------------------------
+
+/// The title of a button now.
+priv fn hb_title(s: HbState, tag: i64) -> freemix.ui.GuideText {
+    match tag {
+        HB_REFRESH => freemix.ui.guide_text("Refresh", "Leer"),
+        HB_SAVE => freemix.ui.guide_text("Save", "Guardar"),
+        HB_UNDO => freemix.ui.guide_text("Undo", "Deshacer"),
+        HB_REDO => freemix.ui.guide_text("Redo", "Rehacer"),
+        HB_DISCARD => freemix.ui.guide_text("Discard", "Descartar"),
+        HB_KEEP => freemix.ui.guide_text("Keep mine", "Conservar"),
+        HB_EARLIER => freemix.ui.guide_text("Earlier", "Antes"),
+        HB_LATER => freemix.ui.guide_text("Later", "Después"),
+        HB_ANGLE => freemix.ui.guide_text("Next angle", "Otro ángulo"),
+        HB_SLOWER => freemix.ui.guide_text("Slower", "Más lento"),
+        HB_FASTER => freemix.ui.guide_text("Faster", "Más rápido"),
+        HB_REVERSE => freemix.ui.guide_text("Reverse", "Al revés"),
+        HB_START_LESS | HB_END_LESS | HB_MIX_LESS => freemix.ui.guide_text("−", "−"),
+        HB_START_MORE | HB_END_MORE | HB_MIX_MORE => freemix.ui.guide_text("+", "+"),
+        HB_BACK => freemix.ui.guide_text("‹", "‹"),
+        HB_NEXT => freemix.ui.guide_text("›", "›"),
+        HB_ABOVE => freemix.ui.guide_text("Clip above", "Clip anterior"),
+        HB_BELOW => freemix.ui.guide_text("Clip below", "Clip siguiente"),
+        HB_REPEAT => freemix.ui.guide_text("Repeat exactly", "Repetir igual"),
+        HB_DISMISS => freemix.ui.guide_text("Dismiss", "Olvidar"),
+        HB_DECK => if s.deck == 0 { freemix.ui.guide_text("Use deck B", "Usar el B") } else { freemix.ui.guide_text("Use deck A", "Usar el A") },
+        HB_CUE => freemix.ui.guide_text("Cue clip", "Cargar clip"),
+        HB_PLAY => freemix.ui.guide_text("Play ${hb_play_speed(s).percent()}%", "Reproducir ${hb_play_speed(s).percent()}%"),
+        HB_PAUSE => freemix.ui.guide_text("Pause", "Pausa"),
+        HB_STEP_BACK_TEN => freemix.ui.guide_text("−10", "−10"),
+        HB_STEP_BACK => freemix.ui.guide_text("−1", "−1"),
+        HB_STEP => freemix.ui.guide_text("+1", "+1"),
+        HB_STEP_TEN => freemix.ui.guide_text("+10", "+10"),
+        HB_DECK_ANGLE => freemix.ui.guide_text("Deck angle", "Ángulo"),
+        HB_LIVE => if hb_player(s) is .Some(p) && p.live { freemix.ui.guide_text("Back to clip", "Volver al clip") } else { freemix.ui.guide_text("Show live", "Ver directo") },
+        HB_LINK => if hb_player(s) is .Some(p) && p.linked.is_some() { freemix.ui.guide_text("Unlink decks", "Desenlazar") } else { freemix.ui.guide_text("Link decks", "Enlazar") },
+        _ => freemix.ui.guide_text("", ""),
+    }
+}
+
+/// What a control does, for its tooltip and VoiceOver.
+priv fn hb_help(tag: i64) -> freemix.ui.GuideText {
+    match tag {
+        HB_REFRESH => freemix.ui.guide_text("Read reels and decks again.", "Volver a leer resúmenes y reproductores."),
+        HB_SAVE => freemix.ui.guide_text("Save the clips of this reel, if nobody else changed it. Its name stays.", "Guardar los clips de este resumen, si nadie más lo cambió. Su nombre se conserva."),
+        HB_UNDO => freemix.ui.guide_text("Take back the last change of the draft.", "Revertir el último cambio del borrador."),
+        HB_REDO => freemix.ui.guide_text("Make the undone change again.", "Repetir el cambio deshecho."),
+        HB_DISCARD => freemix.ui.guide_text("Drop the draft and show the saved reel.", "Descartar el borrador y mostrar el resumen guardado."),
+        HB_KEEP => freemix.ui.guide_text("Keep your clips for the reel that changed.", "Conservar tus clips para el resumen que cambió."),
+        HB_EARLIER => freemix.ui.guide_text("Move this clip one place earlier.", "Mover este clip un lugar antes."),
+        HB_LATER => freemix.ui.guide_text("Move this clip one place later.", "Mover este clip un lugar después."),
+        HB_ANGLE => freemix.ui.guide_text("Use the event's next angle for this clip.", "Usar el siguiente ángulo del evento en este clip."),
+        HB_SLOWER => freemix.ui.guide_text("Play this clip 25 percent slower.", "Reproducir este clip un 25 por ciento más lento."),
+        HB_FASTER => freemix.ui.guide_text("Play this clip 25 percent faster.", "Reproducir este clip un 25 por ciento más rápido."),
+        HB_REVERSE => freemix.ui.guide_text("Play this clip backwards or forwards.", "Reproducir este clip hacia atrás o hacia delante."),
+        HB_START_LESS => freemix.ui.guide_text("Start this clip 5 frames earlier.", "Empezar este clip 5 fotogramas antes."),
+        HB_START_MORE => freemix.ui.guide_text("Start this clip 5 frames later.", "Empezar este clip 5 fotogramas después."),
+        HB_END_LESS => freemix.ui.guide_text("End this clip 5 frames later.", "Terminar este clip 5 fotogramas después."),
+        HB_END_MORE => freemix.ui.guide_text("End this clip 5 frames earlier.", "Terminar este clip 5 fotogramas antes."),
+        HB_MIX_LESS => freemix.ui.guide_text("Dissolve 5 frames less from the clip before.", "Fundir 5 fotogramas menos desde el clip anterior."),
+        HB_MIX_MORE => freemix.ui.guide_text("Dissolve 5 frames more from the clip before.", "Fundir 5 fotogramas más desde el clip anterior."),
+        HB_BACK => freemix.ui.guide_text("Previous clips.", "Clips anteriores."),
+        HB_NEXT => freemix.ui.guide_text("Next clips.", "Clips siguientes."),
+        HB_ABOVE => freemix.ui.guide_text("Choose the clip above.", "Elegir el clip de arriba."),
+        HB_BELOW => freemix.ui.guide_text("Choose the clip below.", "Elegir el clip de abajo."),
+        HB_REPEAT => freemix.ui.guide_text("Send the same save with its first key. It is done at most once.", "Enviar el mismo guardado con su primera clave. Se hace una vez como máximo."),
+        HB_DISMISS => freemix.ui.guide_text("You have looked. Nothing is sent.", "Ya lo has revisado. No se envía nada."),
+        HB_DECK => freemix.ui.guide_text("Control the other deck.", "Controlar el otro reproductor."),
+        HB_CUE => freemix.ui.guide_text("Load the clip's event and angle on this deck, without its trims.", "Cargar en este reproductor el evento y el ángulo del clip, sin sus recortes."),
+        HB_PLAY => freemix.ui.guide_text("Play the deck at the chosen clip's speed.", "Reproducir a la velocidad del clip elegido."),
+        HB_PAUSE => freemix.ui.guide_text("Pause this deck.", "Pausar este reproductor."),
+        HB_STEP_BACK_TEN => freemix.ui.guide_text("Ten frames back.", "Diez fotogramas atrás."),
+        HB_STEP_BACK => freemix.ui.guide_text("One frame back.", "Un fotograma atrás."),
+        HB_STEP => freemix.ui.guide_text("One frame on.", "Un fotograma adelante."),
+        HB_STEP_TEN => freemix.ui.guide_text("Ten frames on.", "Diez fotogramas adelante."),
+        HB_DECK_ANGLE => freemix.ui.guide_text("Show the event's next angle on this deck.", "Mostrar el siguiente ángulo del evento en este reproductor."),
+        HB_LIVE => freemix.ui.guide_text("Switch this deck between the live camera and its clip.", "Alternar entre la cámara en directo y su clip."),
+        HB_LINK => freemix.ui.guide_text("Make both decks move together, or not.", "Mover juntos ambos reproductores, o no."),
+        _ => freemix.ui.guide_text("", ""),
+    }
+}
+
+priv fn hb_field_name(field: u64) -> freemix.ui.GuideText {
+    match field {
+        HB_START => freemix.ui.guide_text("Trim start", "Recorte inicial"),
+        HB_END => freemix.ui.guide_text("Trim end", "Recorte final"),
+        _ => freemix.ui.guide_text("Dissolve", "Fundido"),
+    }
+}
+
+/// Name and help of a control that has only a sign, or whose title changes.
+priv fn hb_guide_name(tag: i64) -> freemix.ui.GuideText {
+    match tag {
+        HB_START_LESS | HB_START_MORE | HB_END_LESS | HB_END_MORE | HB_MIX_LESS | HB_MIX_MORE => {
+            let name = hb_field_name(((tag - HB_START_LESS) / 2).to_u64())
+            if (tag - HB_START_LESS) % 2 == 1 { freemix.ui.guide_text("${name.en}: more", "${name.es}: más") } else { freemix.ui.guide_text("${name.en}: less", "${name.es}: menos") }
+        }
+        HB_BACK => freemix.ui.guide_text("Previous clips", "Clips anteriores"),
+        HB_NEXT => freemix.ui.guide_text("Next clips", "Clips siguientes"),
+        HB_DECK => freemix.ui.guide_text("Other deck", "Otro reproductor"),
+        HB_PLAY => freemix.ui.guide_text("Play deck", "Reproducir"),
+        HB_STEP_BACK_TEN => freemix.ui.guide_text("Ten frames back", "Diez fotogramas atrás"),
+        HB_STEP_BACK => freemix.ui.guide_text("One frame back", "Un fotograma atrás"),
+        HB_STEP => freemix.ui.guide_text("One frame on", "Un fotograma adelante"),
+        HB_STEP_TEN => freemix.ui.guide_text("Ten frames on", "Diez fotogramas adelante"),
+        HB_LIVE => freemix.ui.guide_text("Live or clip", "Directo o clip"),
+        HB_LINK => freemix.ui.guide_text("Link decks", "Enlazar reproductores"),
+        _ => hb_title(HbState {}, tag),
+    }
+}
+
+/// The page's menu, without key equivalents: the window owns those.
+priv fn highlights_menu(lang: freemix.ui.GuideLanguage) -> Vec<MenuRow> {
+    let out: Vec<MenuRow> = []
+    for tag in HB_TAGS {
+        // Each menu title must be different.
+        out.push(menu_row(hb_guide_name(tag).pick(lang), tag))
+    }
+    out
+}
+
+/// One name for each of HB_TAGS, in the same order.
+priv const HB_IDS: [str; 35] = ["refresh", "save", "undo", "redo", "discard", "keep", "earlier", "later", "angle", "slower", "faster", "reverse",
+    "start_less", "start_more", "end_less", "end_more", "dissolve_less", "dissolve_more", "back", "next", "above", "below", "repeat", "dismiss",
+    "deck", "cue", "play", "pause", "back_ten", "back_one", "on_one", "on_ten", "deck_angle", "live", "link"]
+
+/// For the window's Help. The page itself decides what is on.
+priv fn highlights_guides(mut o: Vec<GuideEntry>) {
+    for i in 0..HB_TAGS.len() {
+        let tag = HB_TAGS[i]
+        let title = hb_guide_name(tag)
+        let help = hb_help(tag)
+        // Edits and saves need the edit right. Deck roles differ from every
+        // `GuideNeed`, so `highlights_off` gives their reason.
+        let need: GuideNeed = if (tag >= HB_SAVE && tag <= HB_REDO) || (tag >= HB_KEEP && tag <= HB_MIX_MORE) || tag == HB_REPEAT { .Edit } else { .Open }
+        guide_add(mut o, "highlights.${HB_IDS[i]}", tag, 1, need, title.en, title.es, help.en, help.es)
+    }
+    guide_add(mut o, "highlights.clip", HB_ROW, HB_ROWS.to_i64(), .Open, "Clip {n}", "Clip {n}", "Chooses this clip.", "Elige este clip.")
+}
+
+/// Why a control of the page is off, for the window's Help.
+priv fn highlights_off(m: HighlightsMount, tag: i64) -> freemix.ui.GuideText {
+    let s = m.state
+    if tag >= HB_ROW { return freemix.ui.guide_text("There is no clip here.", "Aquí no hay ningún clip.") }
+    match tag {
+        HB_SAVE => if hb_plan_save(s, m.data) is .Err(why) { return why.clone() },
+        HB_REPEAT => return hb_unrepeatable(s, m.data),
+        HB_DISMISS => return if s.doubt.is_none() { freemix.ui.guide_text("No change is in doubt.", "Ningún cambio está en duda.") } else { freemix.ui.guide_text("Reading the reel first.", "Antes se lee el resumen.") },
+        HB_UNDO | HB_REDO => return if !hb_edits(s.role) || hb_open(s) { freemix.ui.guide_text("There is nothing to take back or repeat.", "No hay nada que deshacer ni rehacer.") } else { hb_closed(s) },
+        HB_DISCARD => return freemix.ui.guide_text("There is no draft to drop now.", "Ahora no hay borrador que descartar."),
+        HB_KEEP => return if hb_scored(s) { hb_closed(s) } else { freemix.ui.guide_text("There is no changed reel to keep your clips for.", "No hay un resumen cambiado al que aplicar tus clips.") },
+        HB_BACK | HB_NEXT | HB_ABOVE | HB_BELOW => return freemix.ui.guide_text("There are no more clips that way.", "No hay más clips en ese sentido."),
+        HB_DECK => return freemix.ui.guide_text("The show has no second deck.", "El proyecto no tiene un segundo reproductor."),
+        _ => if hb_deck_tag(tag) {
+            if hb_plan_deck(s, m.data, tag) is .Err(why) { return why.clone() }
+        } else if hb_plan(s, tag) is .Err(why) { return why.clone() },
+    }
+    freemix.ui.guide_text("Not available now.", "No disponible ahora.")
+}

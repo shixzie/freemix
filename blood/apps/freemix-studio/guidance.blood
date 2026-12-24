@@ -37,6 +37,60 @@ priv fn guide_first_locale(choice: Option<freemix.ui.GuideLocale>, tags: [str]) 
     freemix.ui.guide_locale(.En)
 }
 
+// ---- The saved language ------------------------------------------------------
+
+/// The language beside the preferences of this console. `--lang` wins over the
+/// saved one, which wins over the environment. A choice in the Help menu wins
+/// over all three, and is saved when the preferences can be written.
+priv struct LanguageDesk {
+    // `--lang` was given.
+    fixed: bool = false
+    // As last loaded or saved.
+    prefs: Option<freemix.studio.StudioPreferences> = .None
+    // Chosen in Help, and not known to be saved.
+    wanted: Option<freemix.ui.GuideLanguage> = .None
+    // The Settings page took it to save.
+    asked: bool = false
+}
+
+priv fn language_saved(prefs: freemix.studio.StudioPreferences) -> Option<freemix.ui.GuideLanguage> {
+    match prefs.language { .Some(.En) => .Some(.En), .Some(.Es) => .Some(.Es), .None => .None }
+}
+
+/// The operator chose this language in the Help menu.
+priv fn language_chosen(mut d: LanguageDesk, language: freemix.ui.GuideLanguage) {
+    d.wanted = .Some(language)
+    d.asked = false
+}
+
+/// Takes preferences that were loaded or saved. The result is the language that
+/// the window should change to.
+priv fn language_heard(mut d: LanguageDesk, prefs: freemix.studio.StudioPreferences) -> Option<freemix.ui.GuideLanguage> {
+    d.prefs = .Some(prefs.clone())
+    let saved = language_saved(prefs)
+    if d.wanted.is_some() {
+        // Another program may have been faster. Then it is saved once more.
+        d.asked = false
+        if saved == d.wanted { d.wanted = .None }
+        return .None
+    }
+    if d.fixed { .None } else { saved }
+}
+
+/// The preferences to save for the operator's choice, if any. Set `asked` once
+/// they were taken.
+priv fn language_unsaved(mut d: LanguageDesk) -> Option<freemix.studio.StudioPreferences> {
+    if d.asked { return .None }
+    let .Some(language) = d.wanted else { return .None }
+    let .Some(next) = d.prefs.clone() else { return .None }
+    if language_saved(next) == .Some(language) {
+        d.wanted = .None
+        return .None
+    }
+    next.language = .Some(match language { .En => freemix.studio.StudioLanguage.En, .Es => freemix.studio.StudioLanguage.Es })
+    .Some(next)
+}
+
 // ---- Lookup --------------------------------------------------------------
 
 priv fn guide_entry(list: [GuideEntry], id: str) -> Option<GuideEntry> {
@@ -139,6 +193,12 @@ priv fn guide_key(rows: [MenuRow], tag: i64) -> str {
 
 /// The title of a menu item. English keeps the menu's own words.
 priv fn guide_menu_title(locale: freemix.ui.GuideLocale, title: str, tag: i64) -> str {
+    if locale.language == .En { return title.clone() }
+    guide_menu_text(locale, title, tag, guide_actions())
+}
+
+/// Menu construction shares the catalogue across all the actions.
+priv fn guide_menu_text(locale: freemix.ui.GuideLocale, title: str, tag: i64, actions: [GuideEntry]) -> str {
     if locale.language == .En || guide_tag_language(tag).is_some() { return title.clone() }
     if tag_page(tag).is_some() {
         for page in WINDOW_PAGES { if page_titles()[page_index(page)] == title { return guide_page_name(page).es } }
@@ -147,12 +207,18 @@ priv fn guide_menu_title(locale: freemix.ui.GuideLocale, title: str, tag: i64) -
     if native_tag_page(tag) == .Some(.VirtualSet) {
         for row in virtual_set_menu(locale.language) { if row.tag == tag { return row.title.clone() } }
     }
-    if tag != 0 && guide_tagged(guide_actions(), tag) is .Some(found) { return guide_name(found.0, locale, found.1) }
+    if native_tag_page(tag) == .Some(.Clocks) {
+        for row in clock_page_menu(locale.language) { if row.tag == tag { return row.title.clone() } }
+    }
+    // Each of these menus has shorter names than the explanations.
+    if author_tag_page(tag).is_some() && guide_author_menu_row(tag, locale.language) is .Some(own) { return own }
+    if tag != 0 && guide_tagged(actions, tag) is .Some(found) { return guide_name(found.0, locale, found.1) }
     match title {
         "Edit" => "Edición", "Inputs" => "Entradas", "T-Bar" => "Palanca", "Shortcuts" => "Atajos", "Layers" => "Capas", "Titles" => "Títulos", "Mixer" => "Mezclador",
-        "Outputs" => "Salidas", "Help" => "Ayuda", "Copy" => "Copiar", "Paste" => "Pegar", "Select All" => "Seleccionar todo", "Cues" => "Cues",
+        "Outputs" => "Salidas", "Actions" => "Acciones", "Help" => "Ayuda", "Copy" => "Copiar", "Paste" => "Pegar", "Select All" => "Seleccionar todo", "Cues" => "Cues",
         "Keyframes" => "Claves", "Guests" => "Invitados", "Replay Angles" => "Ángulos", "Virtual Set" => "Set virtual", "Plugins" => "Plugins", "Devices" => "Dispositivos",
-        _ => title.clone(),
+        "Clocks" => "Relojes", "Mic Mix" => "Mezcla de micrófonos", "Scoreboard" => "Marcador", "Settings" => "Ajustes",
+        _ => guide_author_menu_es(title) ?? title.clone(),
     }
 }
 

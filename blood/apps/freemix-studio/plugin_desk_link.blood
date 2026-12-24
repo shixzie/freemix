@@ -632,12 +632,40 @@ priv struct PluginMount {
     // What the worker was told.
     told: bool = false
     focus: PluginLinkFocus = PluginLinkFocus {}
+    /// What became of the changes. The page itself keeps the one in doubt.
+    tally: MediaTally = MediaTally {}
+}
+
+// The change that the page waits for or doubts.
+priv fn plugin_mount_held(m: PluginMount) -> Option<u64> {
+    if m.state.flight is .Some(flight) { return .Some(flight.operation.token) }
+    if m.state.doubt is .Some(doubt) { return .Some(doubt.operation.token) }
+    .None
+}
+
+/// Whether a change may or may not have been made. The operator ends it by
+/// repeating or dismissing it, where the page still offers that.
+priv fn plugin_mount_uncertain(m: PluginMount) -> bool { m.state.doubt.is_some() || media_loose(m.tally, .None) }
+
+priv fn plugin_mount_follow(mut m: PluginMount, now_ms: u64) {
+    let held = plugin_mount_held(m)
+    plugin_desk_sync(mut m.state, m.data, now_ms)
+    // A role that may not see plugins makes the page forget even a doubt.
+    if held is .Some(token) && plugin_mount_held(m).is_none() { media_sent(mut m.tally, token) }
 }
 
 priv fn plugin_mount_take(mut m: PluginMount, frame: PluginLinkFrame) {
     // Answers of a connection the page has not seen yet are for nobody.
     if frame.data.epoch == m.data.epoch {
-        for answer in frame.answers { let _ = plugin_desk_answer(mut m.state, answer.token, answer.outcome) }
+        for answer in frame.answers {
+            if answer.outcome == .Unknown {
+                let _ = plugin_desk_answer(mut m.state, answer.token, answer.outcome)
+                continue
+            }
+            let refused = !(answer.outcome is .Accepted { .. })
+            let known = plugin_desk_answer(mut m.state, answer.token, answer.outcome) || plugin_desk_late(mut m.state, answer.token, answer.outcome)
+            if known { if refused { media_refuse(mut m.tally) } } else { let _ = media_settle(mut m.tally, answer.token, refused) }
+        }
     }
     m.data = frame.data.clone()
 }
@@ -648,9 +676,9 @@ priv fn plugin_mount_pull(mut m: PluginMount, visible: bool, now_ms: u64, jobs: 
     while frames.try_recv() is .Ok(frame) {
         plugin_mount_take(mut m, frame)
         // One frame at a time, so that no picture between two is skipped.
-        plugin_desk_sync(mut m.state, m.data, now_ms)
+        plugin_mount_follow(mut m, now_ms)
     }
-    plugin_desk_sync(mut m.state, m.data, now_ms)
+    plugin_mount_follow(mut m, now_ms)
     let wanted = visible || m.state.flight.is_some()
     if wanted != m.told && jobs.try_send(.Show { visible: wanted }) is .Ok(_) { m.told = wanted }
     let focus = PluginLinkFocus { input: m.state.input, slot: m.state.slot }
@@ -664,12 +692,15 @@ priv fn plugin_mount_send(mut m: PluginMount, operation: Option<PluginDeskOperat
     let token = ready.token
     if jobs.try_send(.Send { epoch: m.data.epoch, operation: ready.clone() }) is .Err(_) {
         let _ = plugin_desk_answer(mut m.state, token, .Unsent)
+        media_refuse(mut m.tally)
     }
 }
 
-/// Call after the worker has ended: drops frames nobody took.
+/// Call after the worker has ended. Its last receipts still count, and
+/// `plugin_mount_uncertain` then tells whether a change has none.
 priv fn plugin_mount_end(mut m: PluginMount, frames: std.sync.Channel<PluginLinkFrame>) {
-    while frames.try_recv() is .Ok(_) {}
+    while frames.try_recv() is .Ok(frame) { plugin_mount_take(mut m, frame) }
+    plugin_desk_unsure(mut m.state)
     m.data = PluginDeskData {}
     plugin_desk_blank(mut m.state)
 }

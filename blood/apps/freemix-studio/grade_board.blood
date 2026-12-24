@@ -1,0 +1,884 @@
+namespace freemix_studio_main
+
+// The Grade page without AppKit and without a socket (SW-019, SW-007). A page
+// edits the grade of one target as a draft, and the library beside it. The
+// draft, its undo and the two compare slots are `GradeDeskEditor`'s.
+//
+// Nothing here is a test picture: whatever is sent shows at once wherever the
+// target is used. The desk does not say whether that is on air, so every such
+// order is asked about first, and the second press must mean the same order.
+//
+// Sentences for people are written "English. / Español."; the pane shows one
+// half. They never hold a name from the show, which could hold a slash too.
+
+priv const GB_FIRST: i64 = 2201
+priv const GB_APPLY: i64 = 2201
+priv const GB_RELOAD: i64 = 2202
+priv const GB_KEEP: i64 = 2203
+priv const GB_UNDO: i64 = 2204
+priv const GB_REDO: i64 = 2205
+priv const GB_COPY: i64 = 2206
+priv const GB_PASTE: i64 = 2207
+/// Makes the draft neutral.
+priv const GB_NEUTRAL: i64 = 2208
+/// Takes the grade off the target, or puts the last one back.
+priv const GB_BYPASS: i64 = 2209
+priv const GB_STORE_A: i64 = 2210
+priv const GB_STORE_B: i64 = 2211
+priv const GB_SHOW_A: i64 = 2212
+priv const GB_SHOW_B: i64 = 2213
+priv const GB_ROWS_BACK: i64 = 2214
+priv const GB_ROWS_NEXT: i64 = 2215
+priv const GB_GRADES_BACK: i64 = 2216
+priv const GB_GRADES_NEXT: i64 = 2217
+priv const GB_LUTS_BACK: i64 = 2218
+priv const GB_LUTS_NEXT: i64 = 2219
+/// The draft as a new library grade.
+priv const GB_ADD: i64 = 2220
+/// The draft over the chosen library grade.
+priv const GB_OVER: i64 = 2221
+priv const GB_RENAME: i64 = 2222
+/// Ties the target to the chosen library grade.
+priv const GB_FOLLOW: i64 = 2223
+/// Copies the chosen library grade into the draft.
+priv const GB_LOAD: i64 = 2224
+priv const GB_REMOVE: i64 = 2225
+/// Opens the scene whose number was typed.
+priv const GB_SCENE: i64 = 2226
+priv const GB_LESS: i64 = 2231
+priv const GB_MORE: i64 = 2241
+priv const GB_ZERO: i64 = 2246
+priv const GB_LOOK: i64 = 2251
+priv const GB_ROW: i64 = 2261
+priv const GB_GRADE_ROW: i64 = 2271
+priv const GB_LAST: i64 = 2299
+
+priv const GB_ROWS: u64 = 8
+priv const GB_GRADE_ROWS: u64 = 5
+priv const GB_LUT_ROWS: u64 = 2
+priv const GB_PARAMS: u64 = 5
+priv const GB_LOOKS: u64 = 6
+
+/// One consistent reading: the targets of one place, and the library. Its
+/// contents are the same for as long as `stamp` is; `revision` may go on.
+@derive(Eq, Show)
+priv struct GbSource {
+    /// 0 is the program and the inputs. Else the layers of this scene.
+    scene: u64
+    stamp: u64 = 0
+    revision: u64 = 0
+    /// There is no such scene.
+    missing: bool = false
+    /// The project's padlock, which also closes the library.
+    locked: bool = false
+    rows: Vec<freemix.protocol.GradeDeskRow> = []
+    grades: Vec<freemix.protocol.GradeDeskGrade> = []
+    luts: Vec<freemix.protocol.GradeDeskLut> = []
+}
+
+@derive(Eq, Show)
+priv struct GbChoice { scene: u64, name: str }
+
+/// Everything the page is told by its session.
+@derive(Eq, Show)
+priv struct GbData {
+    online: bool = false
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    role: freemix.protocol.Role = .Viewer
+    /// The scenes, for roles that the server lists them to.
+    choices: Vec<GbChoice> = []
+    source: Option<GbSource> = .None
+    /// Why there is no connection.
+    problem: str = ""
+    /// Why nothing can be read.
+    refusal: str = ""
+}
+
+/// One command, planned on the contents that `stamp` names.
+@derive(Eq, Show)
+priv struct GbOrder { token: u64, scene: u64, stamp: u64, command: freemix.protocol.GradeDeskCommand }
+
+@derive(Eq, Show)
+priv enum GbAnswer {
+    Done { token: u64, revision: u64 }
+    /// Certainly not carried out.
+    Refused { token: u64, why: str }
+}
+
+@derive(Eq, Show)
+priv enum GbRequest {
+    Open { scene: u64 }
+    Send(GbOrder)
+}
+
+@derive(Copy, Eq, Show)
+priv enum GbField { Exposure, Contrast, Saturation, Temperature, Tint, Name, Scene }
+
+priv const GB_FIELDS: [GbField; 7] = [.Exposure, .Contrast, .Saturation, .Temperature, .Tint, .Name, .Scene]
+
+@derive(Copy, Eq, Show)
+priv struct GbFlight {
+    token: u64
+    /// The revision the server accepted it at.
+    done: Option<u64> = .None
+}
+
+priv struct GbState {
+    next_token: u64
+    online: bool = false
+    role: freemix.protocol.Role = .Viewer
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    /// The server now has another show open than the draft was made for.
+    foreign: bool = false
+    scene: u64 = 0
+    asked: bool = false
+    source: Option<GbSource> = .None
+    editor: Option<freemix.ui.GradeDeskEditor> = .None
+    /// The editor of the place before, for its clipboard.
+    parked: Option<freemix.ui.GradeDeskEditor> = .None
+    // Both follow from `editor` and are kept by `gb_hold`.
+    values: freemix.protocol.GradeDeskValues
+    drafted: bool = false
+    /// The draft's target left the show.
+    gone: bool = false
+    // Whether the first target of the place has been chosen.
+    begun: bool = false
+    /// The field typed in last and the draft that made, so that one value
+    /// typed digit by digit is one step of undo.
+    typing: Option<(GbField, u64)> = .None
+    /// The chosen library grade.
+    grade: u64 = 0
+    name: str = ""
+    number: str = ""
+    rows_page: u64 = 0
+    grades_page: u64 = 0
+    luts_page: u64 = 0
+    // Fields whose text means nothing yet, and what they need.
+    bad: Vec<(GbField, str)> = []
+    // Counts the times every field must be written again.
+    fill: u64 = 0
+    pending: Option<GbOrder> = .None
+    flight: Option<GbFlight> = .None
+    confirm: i64 = 0
+    confirm_until: u64 = 0
+    /// What the question was about.
+    confirm_on: Option<freemix.protocol.GradeDeskOperation> = .None
+    note: str = ""
+    /// The picture beside the draft. It changes nothing in the show.
+    look: GpLook = GpLook {}
+}
+
+/// `token` must be a fresh number, so that an old answer fits no new command.
+priv fn new_grade_board_state(token: u64) -> GbState {
+    GbState { next_token: token, values: freemix.protocol.GradeDeskValues.neutral() }
+}
+
+// ---- The draft ------------------------------------------------------------
+
+// Every change of the editor goes through here.
+priv fn gb_hold(mut s: GbState, move editor: Option<freemix.ui.GradeDeskEditor>) {
+    s.values = freemix.protocol.GradeDeskValues.neutral()
+    s.drafted = false
+    s.typing = .None
+    if editor is .Some(e) {
+        s.values = e.values()
+        s.drafted = s.values != e.reload().values()
+    }
+    s.editor = move editor
+}
+
+priv fn gb_param(field: GbField) -> Option<freemix.ui.GradeEditorParam> {
+    match field {
+        .Exposure => .Some(.Exposure),
+        .Contrast => .Some(.Contrast),
+        .Saturation => .Some(.Saturation),
+        .Temperature => .Some(.Temperature),
+        .Tint => .Some(.Tint),
+        .Name | .Scene => .None,
+    }
+}
+
+/// The panel's value of one parameter for what a show would hold.
+priv fn gb_param_of(param: freemix.ui.GradeEditorParam, v: freemix.protocol.GradeDeskValues) -> i32 {
+    freemix.ui.grade_param_get(param, freemix.ui.grade_desk_picture(v))
+}
+
+/// How far one press of − or + goes, on the panel's scale.
+priv fn gb_step(field: GbField) -> i32 {
+    match field { .Exposure => 100, .Contrast | .Saturation => 50, .Temperature | .Tint => 20, _ => 0 }
+}
+
+/// Whether leaving would lose something, text that means nothing yet included.
+priv fn gb_unsaved(s: GbState) -> bool {
+    if s.drafted || !s.bad.is_empty() || s.flight.is_some() { return true }
+    s.editor is .Some(e) && e.conflict
+}
+
+priv fn gb_row_of(s: GbState, target: freemix.protocol.GradeDeskTarget) -> Option<freemix.protocol.GradeDeskRow> {
+    let .Some(source) = s.source else { return .None }
+    for row in source.rows { if row.target == target { return .Some(row.clone()) } }
+    .None
+}
+
+priv fn gb_grade_of(s: GbState, id: u64) -> Option<freemix.protocol.GradeDeskGrade> {
+    let .Some(source) = s.source else { return .None }
+    for row in source.grades { if row.grade == id { return .Some(row.clone()) } }
+    .None
+}
+
+// The values of a library grade as one step of the draft.
+priv fn gb_loaded(document: freemix.ui.GradeEditorDocument, v: freemix.protocol.GradeDeskValues)
+    -> Result<freemix.ui.GradeEditorDocument, freemix.ui.GradePanelError> {
+    let next = freemix.ui.grade_begin_gesture(document)?
+    for param in freemix.ui.GRADE_SIMPLE_PARAMS { next = freemix.ui.grade_update_gesture_param(next, param, gb_param_of(param, v))? }
+    freemix.ui.grade_commit_gesture(next)
+}
+
+// ---- What the page may do -------------------------------------------------
+
+priv const GB_READING: str = "The grades have not been read yet. / Los ajustes de color aún no se han leído."
+priv const GB_PADLOCK: str = "A padlock is on this. / Tiene un candado puesto."
+priv const GB_CONFLICT: str = "Somebody else changed this grade too. Keep yours or reload. / Otra persona también cambió este color. Conserva lo tuyo o recarga."
+priv const GB_DRAFT_FIRST: str = "Apply or reload your draft first. / Aplica o recarga antes tu borrador."
+priv const GB_CHOOSE: str = "Choose a target. / Elige un destino."
+priv const GB_CHOOSE_GRADE: str = "Choose a library grade. / Elige un color de la biblioteca."
+priv const GB_NO_DRAW: str = "This grade has values that no picture can be drawn with. / Este color tiene valores con los que no se puede dibujar."
+
+/// Why nothing on the page can be changed now, or "".
+priv fn gb_base_refusal(s: GbState) -> str {
+    if s.foreign { return "Another show is open. Reload drops this draft. / Hay otro proyecto abierto. Recargar descarta este borrador." }
+    let .Some(source) = s.source else { return GB_READING.clone() }
+    if !freemix.protocol.grade_desk_allowed(s.role, false) {
+        return "Grades need the graphics, operator or admin role. / El color requiere el rol de gráficos, operador o administrador."
+    }
+    if source.scene != s.scene { return GB_READING.clone() }
+    if s.flight.is_some() { return "The last change is still out. / El último cambio sigue pendiente." }
+    ""
+}
+
+/// Why the draft cannot be changed now, or "". It can be while there is no
+/// connection, and under a padlock: it may still go to the library.
+priv fn gb_edit_refusal(s: GbState) -> str {
+    let why = gb_base_refusal(s)
+    if !why.is_empty() { return why }
+    if s.gone { return "This target left the show. Reload drops the draft. / Este destino ya no está. Recargar descarta el borrador." }
+    if s.editor.is_none() { return GB_CHOOSE.clone() }
+    ""
+}
+
+priv fn gb_send_refusal(s: GbState) -> str {
+    let why = gb_base_refusal(s)
+    if !why.is_empty() { return why }
+    if !s.online { return "There is no connection. Your draft is kept. / No hay conexión. Tu borrador se conserva." }
+    if !s.bad.is_empty() { return s.bad[0].1.clone() }
+    ""
+}
+
+// For whatever changes the target itself.
+priv fn gb_target_refusal(s: GbState, clean: bool) -> str {
+    let why = gb_send_refusal(s)
+    if why.is_empty() { why = gb_edit_refusal(s) }
+    if !why.is_empty() { return why }
+    let .Some(e) = s.editor else { return GB_CHOOSE.clone() }
+    if e.locked { return GB_PADLOCK.clone() }
+    if e.conflict { return GB_CONFLICT.clone() }
+    if clean && s.drafted { return GB_DRAFT_FIRST.clone() }
+    ""
+}
+
+priv fn gb_library_refusal(s: GbState) -> str {
+    let why = gb_send_refusal(s)
+    if !why.is_empty() { return why }
+    if s.source is .Some(source) && source.locked { return "The project padlock is engaged. / El candado del proyecto está puesto." }
+    ""
+}
+
+/// Why the typed name cannot be saved, or "". `own` is the grade that has it.
+priv fn gb_name_refusal(s: GbState, own: u64) -> str {
+    let command = freemix.protocol.GradeDeskCommand { operation: .LibraryAdd { name: s.name.clone(), values: freemix.protocol.GradeDeskValues.neutral() } }
+    if (try command.validate()).is_err() { return "Type a name of at most 128 bytes, without spaces around it. / Escribe un nombre de 128 bytes como máximo, sin espacios alrededor." }
+    if s.source is .Some(source) && (source.grades.any { row => row.grade != own && row.name == s.name }) {
+        return "Another library grade has that name. / Otro color de la biblioteca tiene ese nombre."
+    }
+    ""
+}
+
+/// Why a control is off, or "" when it works.
+priv fn gb_refusal(s: GbState, tag: i64) -> str {
+    let last = "There is nothing more in this direction. / No hay más en esta dirección."
+    let edit = gb_edit_refusal(s)
+    let count: (u64, u64, u64) = if s.source is .Some(source) { (source.rows.len(), source.grades.len(), source.luts.len()) } else { (0, 0, 0) }
+    match tag {
+        GB_APPLY => {
+            let why = gb_target_refusal(s, false)
+            if !why.is_empty() { return why }
+            if s.editor is .Some(e) && !e.is_dirty() { "There are no unsaved changes. / No hay cambios sin guardar." } else { "" }
+        }
+        GB_RELOAD => if s.flight.is_some() { gb_base_refusal(s) } else if s.foreign || s.gone || gb_unsaved(s) { "" } else { "There are no unsaved changes. / No hay cambios sin guardar." },
+        GB_KEEP => if !edit.is_empty() { edit } else if s.editor is .Some(e) && e.conflict { "" } else { "Nobody else changed this grade. / Nadie más cambió este color." },
+        GB_UNDO => if !edit.is_empty() { edit } else if s.editor is .Some(e) && e.document.can_undo() { "" } else { "There is nothing to undo in the draft. / No hay nada que deshacer en el borrador." },
+        GB_REDO => if !edit.is_empty() { edit } else if s.editor is .Some(e) && e.document.can_redo() { "" } else { "There is nothing to redo in the draft. / No hay nada que rehacer en el borrador." },
+        GB_COPY | GB_STORE_A | GB_STORE_B => edit,
+        GB_PASTE => if !edit.is_empty() { edit } else if s.editor is .Some(e) && e.document.clipboard.is_some() { "" } else { "Copy a grade first. / Copia antes un color." },
+        GB_NEUTRAL => if !edit.is_empty() { edit } else if s.values == freemix.protocol.GradeDeskValues.neutral() { "The draft is neutral already. / El borrador ya es neutro." } else { "" },
+        GB_BYPASS => {
+            let why = gb_target_refusal(s, true)
+            if !why.is_empty() { return why }
+            let .Some(e) = s.editor else { return GB_CHOOSE.clone() }
+            if e.state.is_none() && e.last.is_none() { return "This target has no grade. / Este destino no tiene color." }
+            if e.bypass().is_none() { GB_NO_DRAW.clone() } else { "" }
+        }
+        GB_SHOW_A | GB_SHOW_B => {
+            let why = gb_target_refusal(s, false)
+            if !why.is_empty() { return why }
+            if s.editor is .Some(e) && e.document.slots[(tag - GB_SHOW_A).to_u64()].is_some() { "" } else { "Store a draft there first. / Guarda ahí antes un borrador." }
+        }
+        GB_ADD => {
+            let why = gb_library_refusal(s)
+            if !why.is_empty() { return why }
+            if !edit.is_empty() { return edit }
+            if count.1 >= freemix.protocol.MAX_GRADE_DESK_GRADES { return "The library is full. / La biblioteca está llena." }
+            gb_name_refusal(s, 0)
+        }
+        GB_OVER | GB_RENAME | GB_REMOVE | GB_FOLLOW | GB_LOAD => gb_grade_refusal(s, tag),
+        GB_SCENE => {
+            if s.source.is_none() && !s.foreign { return GB_READING.clone() }
+            if gb_scene_number(s).is_none() { "Type the number of a scene. / Escribe el número de una escena." } else { "" }
+        }
+        GB_ROWS_BACK => if s.rows_page > 0 { "" } else { last },
+        GB_ROWS_NEXT => if (s.rows_page + 1) * GB_ROWS < count.0 { "" } else { last },
+        GB_GRADES_BACK => if s.grades_page > 0 { "" } else { last },
+        GB_GRADES_NEXT => if (s.grades_page + 1) * GB_GRADE_ROWS < count.1 { "" } else { last },
+        GB_LUTS_BACK => if s.luts_page > 0 { "" } else { last },
+        GB_LUTS_NEXT => if (s.luts_page + 1) * GB_LUT_ROWS < count.2 { "" } else { last },
+        _ => {
+            if tag >= GP_OPEN && tag <= GP_AGAIN { return gp_refusal(s, tag) }
+            if gb_at(tag, GB_LOOK, GB_LOOKS).is_some() { return gb_target_refusal(s, true) }
+            if gb_nudge(tag) is .Some(way) {
+                if !edit.is_empty() { return edit }
+                return if gb_nudged(s, way.0, way.1).is_some() { "" } else if way.1 == 0 { "This value is neutral already. / Este valor ya es neutro." } else { last }
+            }
+            ""
+        }
+    }
+}
+
+priv fn gb_grade_refusal(s: GbState, tag: i64) -> str {
+    // Copying into the draft asks nothing of the server.
+    let why = if tag == GB_LOAD { gb_edit_refusal(s) } else if tag == GB_FOLLOW { gb_target_refusal(s, true) } else { gb_library_refusal(s) }
+    if !why.is_empty() { return why }
+    let .Some(row) = gb_grade_of(s, s.grade) else { return GB_CHOOSE_GRADE.clone() }
+    if (tag == GB_LOAD || tag == GB_FOLLOW) && !row.values.drawable() { return GB_NO_DRAW.clone() }
+    if tag == GB_LOAD { return if row.values == s.values { "The draft has these values already. / El borrador ya tiene estos valores." } else { "" } }
+    if tag == GB_FOLLOW {
+        return if s.editor is .Some(e) && e.follow(row).is_some() { "" } else { "The target follows this grade already. / El destino ya sigue este color." }
+    }
+    if row.locked { return GB_PADLOCK.clone() }
+    match tag {
+        GB_REMOVE => if row.uses != 0 { "This grade is in use. Take it off its targets first. / Este color está en uso. Quítalo antes de sus destinos." } else { "" },
+        GB_RENAME => if s.name == row.name { "Type another name first. / Escribe antes otro nombre." } else { gb_name_refusal(s, row.grade) },
+        _ => {
+            let edit = gb_edit_refusal(s)
+            if !edit.is_empty() { edit } else if row.values == s.values { "The library grade has these values already. / El color de la biblioteca ya tiene estos valores." } else { "" }
+        }
+    }
+}
+
+// Which of `count` numbered controls from `first` a tag is.
+priv fn gb_at(tag: i64, first: i64, count: u64) -> Option<u64> {
+    if tag < first || tag >= first + count.to_i64() { return .None }
+    .Some((tag - first).to_u64())
+}
+
+/// The value that −, + or neutral changes, and which way. 0 is neutral.
+priv fn gb_nudge(tag: i64) -> Option<(GbField, i32)> {
+    if gb_at(tag, GB_LESS, GB_PARAMS) is .Some(i) { return .Some((GB_FIELDS[i], -1)) }
+    if gb_at(tag, GB_MORE, GB_PARAMS) is .Some(i) { return .Some((GB_FIELDS[i], 1)) }
+    if gb_at(tag, GB_ZERO, GB_PARAMS) is .Some(i) { return .Some((GB_FIELDS[i], 0)) }
+    .None
+}
+
+// The editor after the press, or `None` if it would change nothing.
+priv fn gb_nudged(s: GbState, field: GbField, way: i32) -> Option<freemix.ui.GradeDeskEditor> {
+    let .Some(e) = s.editor else { return .None }
+    let .Some(param) = gb_param(field) else { return .None }
+    let now = freemix.ui.grade_param_get(param, e.document.draft)
+    let wanted = if way == 0 { freemix.ui.grade_param_default(param) } else { now + way * gb_step(field) }
+    let .Ok(next) = e.take(freemix.ui.grade_set_param(e.document, param, wanted)) else { return .None }
+    if next.document.draft == e.document.draft { .None } else { .Some(next) }
+}
+
+priv fn gb_scene_number(s: GbState) -> Option<u64> {
+    let .Some(value) = designer_parse(s.number, 0) else { return .None }
+    if value > 0 { .Some(value.to_u64()) } else { .None }
+}
+
+// ---- Choosing -------------------------------------------------------------
+
+priv fn gb_may_leave(mut s: GbState) -> bool {
+    if !s.foreign && s.pending.is_none() && !gb_unsaved(s) { return true }
+    s.note = "Apply or reload your draft before opening something else. / Aplica o recarga tu borrador antes de abrir otra cosa."
+    false
+}
+
+/// Opens the program and inputs with 0, or the layers of a scene. False: there
+/// is a draft that this would lose.
+priv fn gb_open(mut s: GbState, scene: u64) -> bool {
+    if scene == s.scene { return true }
+    if !gb_may_leave(mut s) { return false }
+    if s.editor.is_some() { s.parked = s.editor.clone() }
+    gb_hold(mut s, .None)
+    s.scene = scene
+    s.asked = false
+    s.source = .None
+    s.begun = false
+    s.gone = false
+    s.rows_page = 0
+    s.confirm = 0
+    s.fill += 1
+    s.note = ""
+    true
+}
+
+/// Opens another target. The clipboard comes along.
+priv fn gb_choose(mut s: GbState, target: freemix.protocol.GradeDeskTarget) {
+    if s.editor is .Some(e) && e.target == target { return }
+    if !gb_may_leave(mut s) { return }
+    let .Some(row) = gb_row_of(s, target) else { return }
+    let revision: u64 = if s.source is .Some(source) { source.revision } else { 0 }
+    let from: Option<freemix.ui.GradeDeskEditor> = if s.editor.is_some() { s.editor.clone() } else { s.parked.clone() }
+    let next = if from is .Some(e) { e.switch(row, revision) } else { freemix.ui.GradeDeskEditor.open(row, revision) }
+    s.parked = .None
+    s.fill += 1
+    gb_hold(mut s, .Some(move next))
+}
+
+priv fn gb_choose_grade(mut s: GbState, id: u64) {
+    let .Some(row) = gb_grade_of(s, id) else { return }
+    s.grade = id
+    s.name = row.name.clone()
+    s.fill += 1
+}
+
+// ---- Following the server -------------------------------------------------
+
+/// Call once per pass, before `gb_next`.
+priv fn gb_sync(mut s: GbState, data: GbData) {
+    s.online = data.online
+    s.role = data.role
+    if data.server is .Some(server) && s.server != .Some(server.clone()) {
+        if s.server is .Some(known) && !vs_same_show(known, server) {
+            // The same numbers mean other targets there.
+            if gb_unsaved(s) { s.foreign = true } else { gb_forget(mut s) }
+        } else {
+            // The show came back, perhaps counting its revisions anew. What it
+            // holds now is compared with the draft whatever its number is.
+            s.foreign = false
+            s.source = .None
+            if s.editor.clone() is .Some(e) {
+                let again = e.clone()
+                again.revision = 0
+                gb_hold(mut s, .Some(move again))
+            }
+        }
+        if !s.foreign { s.server = .Some(server.clone()) }
+    } else if data.server.is_some() { s.foreign = false }
+    if s.foreign { return }
+    if data.source is .Some(source) && source.scene == s.scene { gb_take(mut s, source) }
+}
+
+priv fn gb_forget(mut s: GbState) {
+    let role = s.role
+    let online = s.online
+    let look = GpLook { open: s.look.open, side: s.look.side, split: s.look.split }
+    s = GbState { online, role, look, fill: s.fill + 1, ..new_grade_board_state(s.next_token) }
+}
+
+priv fn gb_take(mut s: GbState, source: GbSource) {
+    let done: Option<u64> = if s.flight is .Some(flight) { flight.done } else { Option.None }
+    if done is .Some(revision) {
+        // Older than the change: it cannot show the result yet.
+        if source.revision < revision { return }
+        s.flight = .None
+        s.note = "Done. / Hecho."
+    }
+    let same = s.source is .Some(old) && old.stamp == source.stamp
+    if same && s.source is .Some(old) && old.revision == source.revision { return }
+    if !same && s.confirm != 0 {
+        // A question about the grades as they were is no longer asked.
+        s.confirm = 0
+        s.note = ""
+    }
+    s.source = .Some(source.clone())
+    if s.editor.clone() is .Some(e) {
+        if gb_row_of(s, e.target) is .Some(row) {
+            let before = e.document.draft.clone()
+            let next = e.observe(row, source.revision)
+            let moved = next.document.draft != before
+            let typing = s.typing
+            gb_hold(mut s, .Some(move next))
+            if moved { s.fill += 1 } else { s.typing = typing }
+            s.gone = false
+        } else if gb_unsaved(s) { s.gone = true } else {
+            s.parked = .Some(e.clone())
+            gb_hold(mut s, .None)
+            s.fill += 1
+        }
+    }
+    // Only the first time: a target that is gone must not hand its place to
+    // the next one, which could take a press meant for it.
+    if !s.begun {
+        s.begun = true
+        if s.editor.is_none() && !source.rows.is_empty() { gb_choose(mut s, source.rows[0].target) }
+    }
+    if s.grade != 0 && gb_grade_of(s, s.grade).is_none() { s.grade = 0 }
+    while s.rows_page > 0 && s.rows_page * GB_ROWS >= source.rows.len() { s.rows_page -= 1 }
+    while s.grades_page > 0 && s.grades_page * GB_GRADE_ROWS >= source.grades.len() { s.grades_page -= 1 }
+    while s.luts_page > 0 && s.luts_page * GB_LUT_ROWS >= source.luts.len() { s.luts_page -= 1 }
+}
+
+/// Takes the answer to the command that is out. Others are too late.
+priv fn gb_answer(mut s: GbState, answer: GbAnswer) {
+    let .Some(flight) = s.flight else { return }
+    match answer {
+        .Done { token, revision } => if token == flight.token { s.flight = .Some(GbFlight { token, done: .Some(revision) }) }
+        .Refused { token, why } => if token == flight.token {
+            s.flight = .None
+            s.note = why.clone()
+        }
+    }
+}
+
+/// The connection broke. A command that was out may or may not have been
+/// carried out, and only the operator may press again.
+priv fn gb_restarted(mut s: GbState) {
+    s.asked = false
+    s.pending = .None
+    s.confirm = 0
+    let .Some(flight) = s.flight.take() else { return }
+    // An accepted one is certain. The next reading shows it.
+    if flight.done.is_some() { return }
+    s.note = "It is unknown whether the change arrived. The grades are read again; look before pressing again. / No se sabe si el cambio llegó. El color se vuelve a leer; compruébalo antes de repetir."
+}
+
+/// What to ask of the session next.
+priv fn gb_next(mut s: GbState) -> Option<GbRequest> {
+    if !s.online { return .None }
+    if !s.asked && !s.foreign {
+        s.asked = true
+        return .Some(.Open { scene: s.scene })
+    }
+    let .Some(order) = s.pending.take() else { return .None }
+    .Some(.Send(order))
+}
+
+priv fn gb_send(mut s: GbState, operation: freemix.protocol.GradeDeskOperation) {
+    let stamp: u64 = if s.source is .Some(source) { source.stamp } else { return }
+    s.next_token += 1
+    s.flight = .Some(GbFlight { token: s.next_token })
+    s.pending = .Some(GbOrder { token: s.next_token, scene: s.scene, stamp, command: freemix.protocol.GradeDeskCommand { operation: operation.clone() } })
+    s.note = ""
+}
+
+// ---- Presses --------------------------------------------------------------
+
+/// The question before an operation, or "" if it shows nowhere.
+priv fn gb_question(s: GbState, operation: freemix.protocol.GradeDeskOperation) -> str {
+    match operation {
+        .Set { target, .. } | .Preset { target, .. } | .Use { target, .. } | .Clear { target } =>
+            if target is .Program { "This changes the program on air now. Press again to do it. / Esto cambia el programa al aire ahora. Pulsa otra vez para hacerlo." } else {
+                "This shows at once wherever this picture is used, also on air. Press again to do it. / Se verá al momento donde se use esta imagen, también al aire. Pulsa otra vez para hacerlo."
+            },
+        .LibraryEdit { grade, values, .. } => {
+            let uses: u32 = if gb_grade_of(s, grade) is .Some(row) { row.uses } else { 0 }
+            if values.is_none() { return "" }
+            if uses == 0 { "Press again to replace the library grade. / Pulsa otra vez para sustituir el color de la biblioteca." } else {
+                "Targets that follow this grade: ${uses}. They change at once, also on air. Press again. / Destinos que siguen este color: ${uses}. Cambian al momento, también al aire. Pulsa otra vez."
+            }
+        }
+        .LibraryRemove { .. } => "Press again to remove the grade from the library. / Pulsa otra vez para quitar el color de la biblioteca.",
+        .LibraryAdd { .. } => "",
+    }
+}
+
+// The first press asks, the second within a few seconds acts, if it still
+// means the same.
+priv fn gb_confirmed(mut s: GbState, tag: i64, on: Option<freemix.protocol.GradeDeskOperation>, now: u64, question: str) -> bool {
+    if s.confirm == tag && now < s.confirm_until && s.confirm_on == on {
+        s.confirm = 0
+        return true
+    }
+    s.confirm = tag
+    s.confirm_on = on.clone()
+    s.confirm_until = now.saturating_add(CONFIRM_NS)
+    s.note = question.clone()
+    false
+}
+
+/// The command of a tag, and the draft that goes with it.
+priv fn gb_command(s: GbState, tag: i64) -> (Option<freemix.ui.GradeDeskEditor>, Option<freemix.protocol.GradeDeskCommand>) {
+    let .Some(e) = s.editor else { return (.None, gb_library_command(s, tag)) }
+    let command: Option<freemix.protocol.GradeDeskCommand> = match tag {
+        GB_APPLY => e.apply(),
+        GB_BYPASS => e.bypass(),
+        GB_ADD => e.store(.Some(s.name.clone()), .None),
+        GB_OVER => if gb_grade_of(s, s.grade) is .Some(row) { e.store(.None, .Some(row.clone())) } else { .None },
+        GB_FOLLOW => if gb_grade_of(s, s.grade) is .Some(row) { e.follow(row) } else { .None },
+        GB_SHOW_A | GB_SHOW_B => {
+            let .Some(shown) = e.compare((tag - GB_SHOW_A).to_u8()) else { return (.None, .None) }
+            return (.Some(shown.0.clone()), shown.1.clone())
+        }
+        _ => if gb_at(tag, GB_LOOK, GB_LOOKS) is .Some(i) { e.preset(freemix.protocol.GRADE_DESK_PRESETS[i]) } else { gb_library_command(s, tag) },
+    }
+    (.None, command)
+}
+
+// What needs no draft.
+priv fn gb_library_command(s: GbState, tag: i64) -> Option<freemix.protocol.GradeDeskCommand> {
+    match tag {
+        GB_RENAME => .Some(freemix.protocol.GradeDeskCommand { operation: .LibraryEdit { grade: s.grade, name: .Some(s.name.clone()), values: .None } }),
+        GB_REMOVE => .Some(freemix.protocol.GradeDeskCommand { operation: .LibraryRemove { grade: s.grade } }),
+        _ => .None,
+    }
+}
+
+/// Handles a tag from GB_FIRST to GB_LAST. `now` is in nanoseconds.
+priv fn gb_press(mut s: GbState, tag: i64, now: u64) {
+    if tag != s.confirm { s.confirm = 0 }
+    let why = gb_refusal(s, tag)
+    if !why.is_empty() {
+        s.confirm = 0
+        s.note = why
+        return
+    }
+    s.note = ""
+    match tag {
+        GB_RELOAD => if gb_confirmed(mut s, tag, .None, now, "Press again to lose your draft. / Pulsa otra vez para perder tu borrador.") { gb_reload(mut s) }
+        GB_ROWS_BACK => { s.rows_page -= 1 }
+        GB_ROWS_NEXT => { s.rows_page += 1 }
+        GB_GRADES_BACK => { s.grades_page -= 1 }
+        GB_GRADES_NEXT => { s.grades_page += 1 }
+        GB_LUTS_BACK => { s.luts_page -= 1 }
+        GB_LUTS_NEXT => { s.luts_page += 1 }
+        GB_SCENE => if gb_scene_number(s) is .Some(scene) { let _ = gb_open(mut s, scene) }
+        GB_KEEP | GB_UNDO | GB_REDO | GB_COPY | GB_PASTE | GB_NEUTRAL | GB_LOAD | GB_STORE_A | GB_STORE_B => gb_draft_press(mut s, tag),
+        _ => {
+            if tag >= GP_OPEN && tag <= GP_AGAIN { return gp_press(mut s, tag) }
+            if gb_at(tag, GB_ROW, GB_ROWS) is .Some(i) {
+                let at = s.rows_page * GB_ROWS + i
+                let target: Option<freemix.protocol.GradeDeskTarget> = if s.source is .Some(source) && at < source.rows.len() { Option.Some(source.rows[at].target) } else { Option.None }
+                if target is .Some(row) { gb_choose(mut s, row) }
+                return
+            }
+            if gb_at(tag, GB_GRADE_ROW, GB_GRADE_ROWS) is .Some(i) {
+                let at = s.grades_page * GB_GRADE_ROWS + i
+                let id: u64 = if s.source is .Some(source) && at < source.grades.len() { source.grades[at].grade } else { 0 }
+                gb_choose_grade(mut s, id)
+                return
+            }
+            if gb_nudge(tag) is .Some(way) {
+                let next = gb_nudged(s, way.0, way.1)
+                if next.is_none() { return }
+                s.bad.retain { row => row.0 != way.0 }
+                s.fill += 1
+                gb_hold(mut s, move next)
+                return
+            }
+            gb_order(mut s, tag, now)
+        }
+    }
+}
+
+priv fn gb_order(mut s: GbState, tag: i64, now: u64) {
+    let (draft, command) = gb_command(s, tag)
+    if command is .Some(order) {
+        let question = gb_question(s, order.operation)
+        if !question.is_empty() && !gb_confirmed(mut s, tag, .Some(order.operation.clone()), now, question) { return }
+    } else if draft.is_none() {
+        s.note = "This cannot be sent now. / Ahora no se puede enviar."
+        return
+    }
+    if draft.is_some() {
+        s.fill += 1
+        gb_hold(mut s, move draft)
+        s.note = "The target shows this already. / El destino ya muestra esto."
+    }
+    if command is .Some(order) { gb_send(mut s, order.operation) }
+}
+
+priv fn gb_reload(mut s: GbState) {
+    s.note = ""
+    if s.foreign {
+        // The next pass takes the show that is open now.
+        gb_forget(mut s)
+        return
+    }
+    s.bad = []
+    s.fill += 1
+    if s.gone {
+        s.gone = false
+        s.parked = s.editor.clone()
+        gb_hold(mut s, .None)
+        return
+    }
+    let next: Option<freemix.ui.GradeDeskEditor> = if s.editor is .Some(e) { Option.Some(e.reload()) } else { Option.None }
+    gb_hold(mut s, move next)
+}
+
+// Changes of the draft alone.
+priv fn gb_draft_press(mut s: GbState, tag: i64) {
+    let .Some(e) = s.editor.clone() else { return }
+    let document = e.document.clone()
+    let made: Result<freemix.ui.GradeEditorDocument, freemix.ui.GradePanelError> = match tag {
+        GB_KEEP => {
+            gb_hold(mut s, .Some(e.keep()))
+            s.note = "Yours is kept. Apply sends it. / Se conserva lo tuyo. Aplicar lo envía."
+            return
+        }
+        GB_UNDO => freemix.ui.grade_undo(document),
+        GB_REDO => freemix.ui.grade_redo(document),
+        GB_COPY => .Ok(freemix.ui.grade_copy(document)),
+        GB_PASTE => freemix.ui.grade_paste(document),
+        GB_NEUTRAL => freemix.ui.grade_reset_section(document, .All),
+        GB_STORE_A => freemix.ui.grade_save_slot(document, 0),
+        GB_STORE_B => freemix.ui.grade_save_slot(document, 1),
+        _ => if gb_grade_of(s, s.grade) is .Some(row) { gb_loaded(document, row.values) } else { return },
+    }
+    let .Ok(next) = e.take(made) else {
+        s.note = "This draft cannot be saved in a show. / Este borrador no se puede guardar en un proyecto."
+        return
+    }
+    if next.document.draft != document.draft {
+        s.bad = []
+        s.fill += 1
+    }
+    gb_hold(mut s, .Some(move next))
+    s.note = match tag {
+        GB_COPY => "Copied. Choose another target and paste. / Copiado. Elige otro destino y pega.",
+        GB_STORE_A => "The draft is in A. / El borrador está en A.",
+        GB_STORE_B => "The draft is in B. / El borrador está en B.",
+        _ => "",
+    }
+}
+
+// ---- Fields ---------------------------------------------------------------
+
+priv fn gb_value_text(field: GbField, v: freemix.protocol.GradeDeskValues) -> str {
+    match field {
+        .Exposure => designer_decimal(v.exposure.to_i64(), 3),
+        .Contrast => designer_decimal(v.contrast.to_i64(), 1),
+        .Saturation => designer_decimal(v.saturation.to_i64(), 1),
+        .Temperature => "${v.temperature}",
+        .Tint => designer_decimal(v.tint.to_i64(), 1),
+        .Name | .Scene => "",
+    }
+}
+
+/// What the field shows, or "" without a target.
+priv fn gb_field_text(s: GbState, field: GbField) -> str {
+    match field {
+        .Name => s.name.clone(),
+        .Scene => s.number.clone(),
+        _ => if s.editor.is_some() { gb_value_text(field, s.values) } else { "" },
+    }
+}
+
+/// What the server holds for the target, or "–".
+priv fn gb_saved_text(s: GbState, field: GbField) -> str {
+    let .Some(e) = s.editor else { return "" }
+    let .Some(state) = e.state else { return "–" }
+    let .Some(values) = state.values else { return "–" }
+    gb_value_text(field, values)
+}
+
+/// Whether the field can be typed in now.
+priv fn gb_field_open(s: GbState, field: GbField) -> bool {
+    match field {
+        .Name => gb_base_refusal(s).is_empty(),
+        .Scene => s.source.is_some() && !s.foreign,
+        _ => gb_edit_refusal(s).is_empty(),
+    }
+}
+
+/// What a text must be for its field to take it.
+priv fn gb_field_need(field: GbField) -> str {
+    match field {
+        .Exposure => "Exposure is -4 to 4 stops. / La exposición va de -4 a 4 pasos.",
+        .Contrast => "Contrast is 0 to 200 percent. / El contraste va de 0 a 200 por ciento.",
+        .Saturation => "Saturation is 0 to 300 percent. / La saturación va de 0 a 300 por ciento.",
+        .Temperature => "Temperature is 2000 to 12000 kelvin. / La temperatura va de 2000 a 12000 kelvin.",
+        .Tint => "Tint is -100 to 100 percent. / El tinte va de -100 a 100 por ciento.",
+        .Name => "The name is too long. / El nombre es demasiado largo.",
+        .Scene => "Type the number of a scene. / Escribe el número de una escena.",
+    }
+}
+
+// `now` with the typed value, or `None` if it is none or out of range.
+priv fn gb_typed(field: GbField, text: str, now: freemix.protocol.GradeDeskValues) -> Option<freemix.protocol.GradeDeskValues> {
+    let places: u64 = match field { .Exposure => 3, .Temperature => 0, _ => 1 }
+    let value = designer_parse(text, places)?
+    // Far below what any field takes, so the conversions below are safe.
+    if value < -100_000 || value > 100_000 { return .None }
+    let out = now
+    match field {
+        .Exposure => { out.exposure = value.to_i32() }
+        .Contrast => {
+            if value < 0 { return .None }
+            out.contrast = value.to_u32()
+        }
+        .Saturation => {
+            if value < 0 { return .None }
+            out.saturation = value.to_u32()
+        }
+        .Temperature => {
+            if value < 0 { return .None }
+            out.temperature = value.to_u32()
+        }
+        .Tint => { out.tint = value.to_i32() }
+        .Name | .Scene => return .None,
+    }
+    if out.drawable() { .Some(out) } else { .None }
+}
+
+/// Takes what was typed. False: the draft keeps its value, and the page says
+/// what the field needs until it is right.
+priv fn gb_type(mut s: GbState, field: GbField, text: str) -> bool {
+    if !gb_field_open(s, field) {
+        // The text would claim a change that is not there.
+        s.fill += 1
+        return false
+    }
+    // A line break stands for a text too long to read.
+    let long = text == "\n"
+    match field {
+        // Whether it is a good name is said by the buttons that need one.
+        .Name => {
+            s.name = if long { "" } else { text.clone() }
+            return !long
+        }
+        .Scene => {
+            s.number = if long { "" } else { text.clone() }
+            return !long
+        }
+        _ => {},
+    }
+    let ok = !long && gb_type_value(mut s, field, text)
+    s.bad.retain { row => row.0 != field }
+    if !ok { s.bad.push((field, gb_field_need(field))) }
+    ok
+}
+
+priv fn gb_type_value(mut s: GbState, field: GbField, text: str) -> bool {
+    let .Some(param) = gb_param(field) else { return false }
+    let .Some(e) = s.editor.clone() else { return false }
+    let .Some(wanted) = gb_typed(field, text, s.values) else { return false }
+    let document = e.document.clone()
+    if s.typing == .Some((field, document.generation)) {
+        if freemix.ui.grade_undo(document) is .Ok(before) { document = before.clone() }
+    }
+    let .Ok(next) = e.take(freemix.ui.grade_set_param(document, param, gb_param_of(param, wanted))) else { return false }
+    let mark: Option<(GbField, u64)> = if next.document.draft != document.draft { Option.Some((field, next.document.generation)) } else { Option.None }
+    gb_hold(mut s, .Some(move next))
+    s.typing = mark
+    true
+}

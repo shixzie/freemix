@@ -1,0 +1,377 @@
+namespace freemix_studio_main
+
+// The Templates page's canvas, drafts, presses and words, without a session.
+
+priv fn tplt_style() -> freemix.protocol.WireDesignStyle { tpl_plain_style(20) }
+
+priv fn tplt_element(id: u64, x: i32, y: i32, z: i32, kind: freemix.protocol.WireDesignKind) -> freemix.protocol.WireDesignElement {
+    freemix.protocol.WireDesignElement { id, name: "Part ${id}", x, y, width: 400, height: 200, z, visible: true, opacity: 255, style: tplt_style(), kind: kind.clone() }
+}
+
+priv fn tplt_shape() -> freemix.protocol.WireDesignKind {
+    .Shape { shape: .Rectangle, fill: tpl_ink(255, 0, 0), stroke: tpl_ink(255, 255, 255), stroke_width: 0, radius: 0 }
+}
+
+/// A panel (1), a text (2) that shows field 1, and a clock (3). The first two
+/// are in group 1. Field 2 is a color that nothing shows. The canvas is 1900
+/// by 1025, which is a fifth of its size on the picture and begins at (10, 10).
+priv fn tplt_sheet(revision: u64, project: str = "7") -> freemix.protocol.TitleDesignSheet {
+    let sheet = freemix.protocol.TitleDesignSheet.new(vst_server(project), freemix.protocol.WireInputId { value: 5 })
+    sheet.revision = revision
+    sheet.elements = [tplt_element(1, 100, 100, 0, tplt_shape()), tplt_element(2, 200, 200, 5, .Text { field: .Some(1), runs: [] }),
+        tplt_element(3, 1_000, 600, 1, .Clock { production: .None, down: false, start_ms: 0, at_ms: 0, format: .MinutesSeconds })]
+    sheet.fields = [freemix.protocol.WireDesignField { id: 1, name: "Who", exposed: true, value: .Text { text: "Ana" } },
+        freemix.protocol.WireDesignField { id: 2, name: "Tint", exposed: true, value: .Color { red: 1, green: 2, blue: 3, alpha: 255 } }]
+    sheet.groups = [freemix.protocol.WireDesignGroup { id: 1, name: "Lower", elements: [1, 2], visible: true, opacity: 255 }]
+    sheet.overview = .Some(freemix.protocol.TitleDesignOverview { name: "Third", width: 1_900, height: 1_025, background: tpl_ink(0, 0, 0), fonts: [],
+        elements: 3, fields: 2, groups: 1 })
+    sheet
+}
+
+priv fn tplt_recount(mut sheet: freemix.protocol.TitleDesignSheet) {
+    if sheet.overview.clone() is .Some(o) {
+        let next = o.clone()
+        next.elements = sheet.elements.len().to_u32()
+        next.fields = sheet.fields.len().to_u32()
+        next.groups = sheet.groups.len().to_u32()
+        sheet.overview = .Some(move next)
+    }
+}
+
+priv fn tplt_data(stamp: u64, sheet: freemix.protocol.TitleDesignSheet, role: freemix.protocol.Role = .Graphics) -> TplData {
+    TplData { online: true, server: .Some(sheet.server.clone()), role, titles: [TplChoice { title: 5, name: "Third" }], listed: true, free_input: 9,
+        source: .Some(TplSource { stamp, title: 5, sheet: sheet.clone() }) }
+}
+
+priv fn tplt_page() -> TplState {
+    let s = new_template_board_state(100)
+    tpl_sync(mut s, tplt_data(1, tplt_sheet(5)))
+    s.asked = true
+    s
+}
+
+/// The edits that leave, if any.
+priv fn tplt_sent(mut s: TplState) -> Vec<freemix.protocol.WireDesignEdit> {
+    if tpl_next(mut s) is .Some(.Send(order)) && order.command is .Edit { edits, .. } { edits.clone() } else { [] }
+}
+
+/// Accepts what is out at revision 6 and shows `sheet` with it.
+priv fn tplt_land(mut s: TplState, sheet: freemix.protocol.TitleDesignSheet) {
+    tpl_answer(mut s, .Done { token: s.next_token, revision: 6 })
+    let next = sheet.clone()
+    next.revision = 6
+    tpl_sync(mut s, tplt_data(2, next))
+}
+
+priv fn tplt_both(text: str) -> bool {
+    freemix.ui.guide_split(text) is .Some(both) && !both.en.contains(" / ")
+}
+
+test "template board: the canvas selects, drags and resizes with one command" {
+    let s = tplt_page()
+    assert s.title == 5 && s.source.is_some() && s.key == .Nothing
+    // Title pixel (1100, 700) is picture point (230, 150).
+    assert tpl_down(mut s, 230.0, 150.0) && s.key == .Element { id: 3 } && s.grip.is_some()
+    tpl_drag(mut s, 231.0, 151.0)
+    tpl_let_go(mut s)
+    assert s.flight.is_none() && s.pending.is_none()
+    assert tpl_down(mut s, 230.0, 150.0)
+    tpl_drag(mut s, 240.0, 145.0)
+    assert tplt_sent(mut s).is_empty()
+    s.snap = false
+    tpl_let_go(mut s)
+    let edits = tplt_sent(mut s)
+    assert edits.len() == 1 && edits[0] is .PutElement { element } && element.id == 3 && element.x == 1_050 && element.y == 575 && element.width == 400
+    // Nothing else starts while it is out.
+    assert tpl_down(mut s, 50.0, 40.0) && s.grip.is_none() && s.key == .Element { id: 3 } && s.note.contains("still out")
+    let next = tplt_sheet(6)
+    next.elements[2].x = 1_050
+    next.elements[2].y = 575
+    tplt_land(mut s, next)
+    assert s.flight.is_none() && s.note.starts_with("Done") && s.key == .Element { id: 3 } && tpl_slot_text(s, .X) == "1050"
+    // Its lower right corner is at (300, 165).
+    assert tpl_down(mut s, 301.0, 166.0)
+    tpl_drag(mut s, 311.0, 166.0)
+    tpl_let_go(mut s)
+    let wider = tplt_sent(mut s)
+    assert wider.len() == 1 && wider[0] is .PutElement { element: e } && e.x == 1_050 && e.width == 450 && e.height == 200
+}
+
+test "template board: a group moves as one and takes a new selection as its members" {
+    let s = tplt_page()
+    tpl_press(mut s, TPL_GROUPS, 1)
+    tpl_press(mut s, TPL_ROW, 1)
+    assert s.key == .Group { id: 1 } && tpl_picked(s) == 2 && tpl_slot_text(s, .Width) == "500" && !tpl_refusal(s, TPL_MEMBERS).is_empty()
+    tpl_press(mut s, TPL_NUDGE + 1, 1)
+    assert tplt_sent(mut s) == [freemix.protocol.WireDesignEdit.MoveGroup { id: 1, dx: 10, dy: 0 }].to_vec()
+    s = tplt_page()
+    tpl_press(mut s, TPL_GROUPS, 1)
+    tpl_press(mut s, TPL_ROW, 1)
+    assert tpl_type(mut s, .Width, "1000") && tpl_type(mut s, .Name, "Bar")
+    tpl_press(mut s, TPL_APPLY, 1)
+    let edits = tplt_sent(mut s)
+    assert edits.len() == 2 && edits[0] is .PutGroup { group } && group.name == "Bar" && edits[1] == (.FitGroup { id: 1, x: 100, y: 100, width: 1_000, height: 300 })
+    s = tplt_page()
+    tpl_press(mut s, TPL_GROUPS, 1)
+    tpl_press(mut s, TPL_ROW, 1)
+    tpl_press(mut s, TPL_MULTI, 1)
+    assert tpl_down(mut s, 230.0, 150.0) && s.grip.is_none() && s.key == .Group { id: 1 }
+    tpl_press(mut s, TPL_MEMBERS, 1)
+    let members = tplt_sent(mut s)
+    assert members.len() == 1 && members[0] is .PutGroup { group: g } && g.elements == [1u64, 2, 3].to_vec()
+}
+
+test "template board: buttons order, copy, group, add and remove" {
+    let s = tplt_page()
+    let _ = tpl_choose(mut s, .Element { id: 1 })
+    tpl_press(mut s, TPL_FRONT, 1)
+    let front = tplt_sent(mut s)
+    assert front.len() == 1 && front[0] is .PutElement { element } && element.id == 1 && element.z == 6
+    s = tplt_page()
+    let _ = tpl_choose(mut s, .Element { id: 3 })
+    tpl_press(mut s, TPL_COPY, 1)
+    assert tplt_sent(mut s) == [freemix.protocol.WireDesignEdit.CopyElement { id: 3, new_id: 4 }].to_vec()
+    s = tplt_page()
+    let _ = tpl_choose(mut s, .Element { id: 3 })
+    // Removing is asked about, and too late is a question again.
+    tpl_press(mut s, TPL_REMOVE, 1)
+    assert s.flight.is_none() && s.confirm == TPL_REMOVE
+    tpl_press(mut s, TPL_REMOVE, 2 + CONFIRM_NS)
+    assert s.flight.is_none()
+    tpl_press(mut s, TPL_REMOVE, 3 + CONFIRM_NS)
+    assert tplt_sent(mut s) == [freemix.protocol.WireDesignEdit.RemoveElement { id: 3 }].to_vec()
+    let gone = tplt_sheet(6)
+    gone.elements = [gone.elements[0].clone(), gone.elements[1].clone()]
+    tplt_recount(mut gone)
+    tplt_land(mut s, gone)
+    assert s.key == .Nothing && s.mine.is_none() && tpl_picked(s) == 0
+    s = tplt_page()
+    assert tpl_refusal(s, TPL_ADD_IMAGE).contains("picture field")
+    tpl_press(mut s, TPL_ADD_TEXT, 1)
+    let added = tplt_sent(mut s)
+    assert added.len() == 2 && added[0] is .PutField { field } && field.id == 3
+    assert added[1] is .PutElement { element: text } && text.id == 4 && text.z == 6 && text.kind is .Text { field: .Some(3), .. }
+    let more = tplt_sheet(6)
+    for edit in added {
+        if edit is .PutField { field: f } { more.fields.push(f.clone()) }
+        if edit is .PutElement { element: e } { more.elements.push(e.clone()) }
+    }
+    tplt_recount(mut more)
+    tplt_land(mut s, more)
+    assert s.key == .Element { id: 4 } && tpl_picked(s) == 1 && s.note.starts_with("Done")
+}
+
+test "template board: typed settings are one draft and bad text sends nothing" {
+    let s = tplt_page()
+    let _ = tpl_choose(mut s, .Element { id: 2 })
+    for i in 0..TPL_TABS.len() {
+        tpl_press(mut s, TPL_TAB + i.to_i64(), 1)
+        assert tpl_slots(s).len() <= TPL_CELLS && s.tab == TPL_TABS[i]
+    }
+    assert tpl_type(mut s, .Size, "48") && tpl_type(mut s, .Ink, "#FF8000") && tpl_type(mut s, .EdgeInk, "000000") && tpl_type(mut s, .Stretch, "87,5")
+    tpl_turn(mut s, .Weight)
+    tpl_turn(mut s, .ColorField)
+    assert tpl_drafted(s) && tplt_sent(mut s).is_empty() && tpl_refusal(s, TPL_COPY) == TPL_DRAFT_FIRST
+    assert !tpl_choose(mut s, .Element { id: 1 }) && s.key == .Element { id: 2 }
+    let wrong: [(TplSlot, str); 7] = [(.Size, "513"), (.X, "1.5"), (.Opacity, "256"), (.Ink, "red"), (.EdgeWidth, "9"), (.Name, ""), (.Width, "\n")]
+    for row in wrong {
+        assert !tpl_type(mut s, row.0, row.1) && tpl_refusal(s, TPL_APPLY) == tpl_slot_help(row.0)
+        s.bad = []
+    }
+    assert tpl_type(mut s, .FitMin, "60") && tpl_refusal(s, TPL_APPLY).contains("smallest size") && tpl_type(mut s, .FitMin, "12")
+    tpl_press(mut s, TPL_APPLY, 1)
+    let edits = tplt_sent(mut s)
+    assert edits.len() == 1 && edits[0] is .PutElement { element: e } && e.style.size == 48 && e.style.weight == .Medium && e.style.width_permille == 875 &&
+        e.color_field == .Some(2) && e.style.outline is .Some(edge) && edge.width == 2 && tpl_color_text(e.style.color) == "#FF8000"
+    // A turn to fixed text needs one, and its parts are kept in order.
+    s = tplt_page()
+    let _ = tpl_choose(mut s, .Element { id: 2 })
+    tpl_turn(mut s, .Source)
+    assert tpl_refusal(s, TPL_APPLY).contains("fixed text") && tpl_type(mut s, .PartText, "Now ")
+    tpl_turn(mut s, .Part)
+    assert s.part == 1 && !tpl_type(mut s, .PartSize, "30") && tpl_type(mut s, .PartText, "live") && tpl_type(mut s, .PartSize, "30")
+    assert s.mine is .Some(.Element(two)) && two.kind is .Text { field: .None, runs } && runs.len() == 2 && runs[0].size == 20 && runs[1].size == 30
+}
+
+test "template board: shapes, fonts and the canvas keep to the limits of titles" {
+    let s = tplt_page()
+    let _ = tpl_choose(mut s, .Element { id: 1 })
+    assert tpl_type(mut s, .Radius, "101") && tpl_refusal(s, TPL_APPLY).contains("corners")
+    tpl_turn(mut s, .Form)
+    assert tpl_refusal(s, TPL_APPLY).is_empty() && tpl_type(mut s, .StrokeWidth, "401") && tpl_refusal(s, TPL_APPLY).contains("border")
+    s = tplt_page()
+    tpl_press(mut s, TPL_SHEET, 1)
+    assert tpl_type(mut s, .Width, "1280") && tpl_type(mut s, .FontFamily, "House") && tpl_refusal(s, TPL_APPLY).contains("file of every font")
+    assert !tpl_type(mut s, .FontAsset, "/tmp/a.ttf") && tpl_type(mut s, .FontAsset, "fonts/house.ttf")
+    tpl_press(mut s, TPL_APPLY, 1)
+    let edits = tplt_sent(mut s)
+    assert edits.len() == 2 && edits[0] is .Canvas { width: 1_280, height: 1_025, .. } && edits[1] is .Fonts { fonts } && fonts.len() == 1 && fonts[0].asset == "asset://fonts/house.ttf"
+}
+
+test "template board: fields are added as a draft and removed only when unused" {
+    let s = tplt_page()
+    tpl_press(mut s, TPL_ADD_FIELD, 1)
+    assert s.key == .Field { id: 3 } && tplt_sent(mut s).is_empty()
+    for _ in 0..3 { tpl_turn(mut s, .Kind) }
+    assert tpl_refusal(s, TPL_APPLY).contains("picture") && tpl_type(mut s, .Value, "logos/home.png") && tpl_type(mut s, .Name, "Logo")
+    // Somebody else takes the number first.
+    let next = tplt_sheet(6)
+    next.fields.push(freemix.protocol.WireDesignField { id: 3, name: "Other", exposed: true, value: .Number { value: 1 } })
+    tplt_recount(mut next)
+    tpl_sync(mut s, tplt_data(2, next))
+    assert s.key == .Field { id: 4 } && !s.conflict
+    tpl_press(mut s, TPL_APPLY, 1)
+    let edits = tplt_sent(mut s)
+    assert edits.len() == 1 && edits[0] is .PutField { field } && field.id == 4 && field.value == (.Image { asset: .Some("asset://logos/home.png") })
+    s = tplt_page()
+    let _ = tpl_choose(mut s, .Field { id: 1 })
+    assert tpl_refusal(s, TPL_REMOVE).contains("shows this field") && tpl_turned(s, .Kind).is_none()
+    let _ = tpl_choose(mut s, .Field { id: 2 })
+    assert tpl_refusal(s, TPL_REMOVE).is_empty() && tpl_turned(s, .Kind).is_some()
+    tpl_press(mut s, TPL_VALUES, 1)
+    assert s.values == .Some(5)
+}
+
+test "template board: a draft meets another operator's change and what the server kept" {
+    let s = tplt_page()
+    let _ = tpl_choose(mut s, .Element { id: 1 })
+    assert tpl_type(mut s, .X, "7")
+    let next = tplt_sheet(6)
+    next.elements[0].y = 9
+    tpl_sync(mut s, tplt_data(2, next))
+    assert s.conflict && tpl_refusal(s, TPL_APPLY) == TPL_CONFLICT && tpl_slot_text(s, .X) == "7"
+    let kept = s.clone()
+    tpl_press(mut kept, TPL_KEEP, 1)
+    tpl_press(mut kept, TPL_APPLY, 1)
+    assert tplt_sent(mut kept).len() == 1
+    tpl_press(mut s, TPL_RELOAD, 1)
+    assert tpl_slot_text(s, .X) == "7"
+    tpl_press(mut s, TPL_RELOAD, 2)
+    assert tpl_slot_text(s, .X) == "100" && tpl_slot_text(s, .Y) == "9" && !tpl_unsaved(s)
+    // The reading after a save differs from what was sent: that is said, and
+    // the draft is kept beside it.
+    s = tplt_page()
+    let _ = tpl_choose(mut s, .Element { id: 1 })
+    assert tpl_type(mut s, .X, "7")
+    tpl_press(mut s, TPL_APPLY, 1)
+    assert tplt_sent(mut s).len() == 1
+    tpl_answer(mut s, .Done { token: 1, revision: 6 })
+    assert s.flight is .Some(out) && out.done.is_none()
+    let other = tplt_sheet(6)
+    other.elements[0].x = 8
+    tplt_land(mut s, other)
+    assert s.flight.is_none() && s.conflict && s.note.contains("reads otherwise") && tpl_slot_text(s, .X) == "7"
+    // The element leaves the title under a draft.
+    let bare = tplt_sheet(7)
+    bare.elements = [bare.elements[2].clone()]
+    bare.groups = []
+    tplt_recount(mut bare)
+    tpl_sync(mut s, tplt_data(3, bare))
+    assert s.gone && tpl_refusal(s, TPL_APPLY).contains("no longer")
+}
+
+test "template board: an unknown outcome, another show and other roles change nothing" {
+    let s = tplt_page()
+    let _ = tpl_choose(mut s, .Element { id: 1 })
+    assert tpl_type(mut s, .X, "7")
+    tpl_press(mut s, TPL_APPLY, 1)
+    tpl_restarted(mut s)
+    assert s.flight.is_none() && s.pending.is_none() && s.note.contains("unknown") && tpl_drafted(s) && tpl_refusal(s, TPL_APPLY).is_empty()
+    tpl_sync(mut s, tplt_data(1, tplt_sheet(40, "8")))
+    assert s.foreign && tpl_slot_text(s, .X) == "7" && tpl_refusal(s, TPL_APPLY).contains("Another show")
+    for role in [freemix.protocol.Role.Viewer, .Operator, .Audio, .Replay] {
+        let other = tplt_page()
+        tpl_sync(mut other, tplt_data(1, tplt_sheet(5), role))
+        for tag in [TPL_NEW, TPL_ADD_TEXT, TPL_FRONT, TPL_REMOVE] { assert tpl_refusal(other, tag) == TPL_ROLE }
+    }
+    let live = tplt_page()
+    assert tpl_down(mut live, 230.0, 150.0)
+    tpl_drag(mut live, 260.0, 150.0)
+    // Work elsewhere in the show moves the revision and not the drag.
+    tpl_sync(mut live, tplt_data(1, tplt_sheet(9)))
+    assert live.grip.is_some() && live.desk is .Some(d) && d.drag.is_some() && d.sheet.revision == 9
+}
+
+test "template board: a new title is made from a preset and then opened" {
+    let s = tplt_page()
+    tpl_press(mut s, TPL_NEW, 1)
+    assert s.key == .New && tpl_slot_text(s, .Number) == "9" && tpl_refusal(s, TPL_APPLY).contains("Type a name")
+    assert tpl_type(mut s, .Name, "Guest") && tpl_type(mut s, .Logo, "logos/home.png") && !tpl_type(mut s, .Width, "63") && tpl_type(mut s, .Width, "1280")
+    tpl_turn(mut s, .Preset)
+    assert tpl_refusal(s, TPL_APPLY).contains("lower third") && tpl_type(mut s, .Logo, "")
+    tpl_press(mut s, TPL_APPLY, 1)
+    let .Some(.Send(order)) = tpl_next(mut s) else { assert false; return }
+    assert order.stamp == 0 && order.command == (.Create { input: freemix.protocol.WireInputId { value: 9 }, name: "Guest", preset: .Headline, width: 1_280, height: 1_080, logo: .None })
+    tpl_answer(mut s, .Done { token: order.token, revision: 6 })
+    assert s.title == 9 && tpl_next(mut s) == .Some(.Open { title: 9 })
+    let data = tplt_data(2, tplt_sheet(6))
+    if data.source is .Some(old) {
+        let made = old.clone()
+        made.title = 9
+        data.source = .Some(move made)
+    }
+    tpl_sync(mut s, data)
+    assert s.flight.is_none() && s.key == .Sheet && s.note.starts_with("Done")
+}
+
+// The color at a point of the picture, which has two pixels to a point.
+priv fn tplt_dot(p: KfPicture, x: u64, y: u64) -> (u8, u8, u8) {
+    let at = (y * 2 * p.w + x * 2) * 4
+    (p.pixels[at], p.pixels[at + 1], p.pixels[at + 2])
+}
+
+test "template board: the picture shows colors, the selection and the drag" {
+    let s = tplt_page()
+    let plain = template_board_picture(tpl_stage(s))
+    // Panel 1 covers points 30 to 110 across and 30 to 70 down.
+    assert tplt_dot(plain, 40, 35) == (255u8, 0u8, 0u8) && tplt_dot(plain, 350, 20) == (0u8, 0u8, 0u8) && tplt_dot(plain, 2, 2) == KF_BACK_INK
+    let _ = tpl_choose(mut s, .Element { id: 1 })
+    assert tplt_dot(template_board_picture(tpl_stage(s)), 30, 30) == KF_CURVE_INK
+    // A draft is drawn before it is sent.
+    assert tpl_type(mut s, .Fill, "00FF00") && tplt_dot(template_board_picture(tpl_stage(s)), 40, 35) == (0u8, 255u8, 0u8)
+    let hidden = tplt_page()
+    let sheet = tplt_sheet(6)
+    sheet.groups[0].visible = false
+    tpl_sync(mut hidden, tplt_data(2, sheet))
+    assert tpl_stage(hidden).elements.len() == 1 && tpl_rows(hidden)[0].hidden
+}
+
+test "template board: every control has its own tag, an entry and words in both languages" {
+    let entries: Vec<GuideEntry> = []
+    template_board_entries(mut entries)
+    let fields: Vec<GuideEntry> = []
+    template_board_fields(mut fields)
+    assert fields.len() == 3 && !(fields.any { e => e.count != 0 })
+    for i in 0..entries.len() {
+        let a = entries[i]
+        assert a.first >= TPL_FIRST && a.first + a.count - 1 <= TPL_LAST && (a.count > 1) == a.name.en.contains("{n}")
+        for b in entries[i + 1..] { assert a.id != b.id && (a.first + a.count <= b.first || b.first + b.count <= a.first) }
+    }
+    for list in [entries.clone(), fields] {
+        for e in list { assert e.name.en != e.name.es && e.what.en != e.what.es && e.what.en.ends_with(".") && e.what.es.ends_with(".") && !e.what.en.contains(" / ") }
+    }
+    // No other control of the window uses these numbers.
+    for e in guide_actions() { assert e.first + e.count <= TPL_FIRST || e.first > TPL_LAST || e.id.starts_with("template.") }
+    let menu = template_board_menu(.En)
+    let twins = template_board_menu(.Es)
+    for i in 0..menu.len() { assert guide_tagged(entries, menu[i].tag).is_some() && menu[i].title != twins[i].title && menu[i].key.is_empty() }
+    let drafted = tplt_page()
+    let _ = tpl_choose(mut drafted, .Element { id: 2 })
+    assert tpl_type(mut drafted, .X, "3")
+    let far = drafted.clone()
+    far.online = false
+    let making = tplt_page()
+    tpl_press(mut making, TPL_NEW, 1)
+    let grouped = tplt_page()
+    let _ = tpl_choose(mut grouped, .Group { id: 1 })
+    for s in [new_template_board_state(1), tplt_page(), drafted, far, making, grouped] {
+        for tag in TPL_FIRST..=TPL_LAST {
+            let why = tpl_refusal(s, tag)
+            assert why.is_empty() || tplt_both(why)
+        }
+        for slot in tpl_slots(s) {
+            assert tplt_both(tpl_slot_name(slot)) && tplt_both(tpl_slot_help(slot))
+            if tpl_turns(slot) && tpl_own_words(s, slot) { assert !tpl_slot_text(s, slot).is_empty() }
+        }
+    }
+}

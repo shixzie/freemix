@@ -1,0 +1,310 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Mic Mix page. Main thread only. The host builds it in
+// an empty page that fills the window, and calls `mic_board_turn` once per
+// pass, also while another page is shown, and `mic_board_pressed` for each tag
+// from MB_FIRST to MB_LAST.
+//
+// Only native controls, in reading order, so the Tab key and VoiceOver reach
+// each one. Every text is in the window's language.
+
+// `said` is the title and spoken text that the control has.
+priv struct MicBoardButton { tag: i64, view: Ref, said: str = "" }
+
+priv struct MicBoardLine { button: Ref, on: Ref, name: TextLine, text: TextLine, live: TextLine, said: str = "", open: bool = false }
+
+priv struct MicBoardField { label: TextLine, view: Ref, shown: str = "" }
+
+priv struct MicBoardPane {
+    root: Ref
+    lang: freemix.ui.GuideLanguage = .En
+    // The language of the fixed names below. None: not written yet.
+    named: Option<freemix.ui.GuideLanguage> = .None
+    summary: TextLine
+    status: TextLine
+    settings: TextLine
+    list: TextLine
+    editor: TextLine
+    hint: TextLine
+    more: TextLine
+    groups: Vec<MicBoardButton>
+    // Buttons and the two switches of the group.
+    buttons: Vec<MicBoardButton>
+    lines: Vec<MicBoardLine>
+    fields: Vec<MicBoardField>
+    joining: Picker<u64>
+    joining_shown: u64 = 0
+    seen: MicBoardSeen = MicBoardSeen {}
+}
+
+priv fn mic_board_button(mut buttons: Vec<MicBoardButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+    buttons.push(MicBoardButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)) })
+}
+
+priv fn mic_board_check(mut buttons: Vec<MicBoardButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+    let view = check_box(root, picks, "", spot(x, top, w, 22.0))
+    OutputKit.set_tag(view, tag)
+    buttons.push(MicBoardButton { tag, view })
+}
+
+priv fn mic_board_field(mut fields: Vec<MicBoardField>, root: Ref, at: u64, x: f64, label: f64, top: f64, w: f64) needs { OutputKit } {
+    let (name, help) = (mic_board_field_name(at), mic_board_field_help(at))
+    fields.push(MicBoardField { label: text_line(root, x, label, w + 24.0), view: input_field(root, name.en, help.en, x, top, w) })
+}
+
+/// Builds the page inside `root`, which must fill the window's content view.
+priv fn build_mic_board_pane(root: Ref, picks: Ref) -> MicBoardPane needs { OutputKit } {
+    let b: Vec<MicBoardButton> = []
+    let groups: Vec<MicBoardButton> = []
+    let fields: Vec<MicBoardField> = []
+    let summary = text_line(root, 20.0, 66.0, 540.0, true)
+    mic_board_button(mut b, root, picks, MB_REFRESH, 564.0, 60.0, 100.0)
+    for i in 0..MB_GROUPS { mic_board_button(mut groups, root, picks, MB_GROUP + i.to_i64(), 15.0 + i.to_f64() * 81.0, 88.0, 84.0) }
+    mic_board_button(mut b, root, picks, MB_NEW, 15.0, 118.0, 112.0)
+    mic_board_check(mut b, root, picks, MB_GROUP_ON, 136.0, 121.0, 112.0)
+    mic_board_check(mut b, root, picks, MB_HOLD_LAST, 250.0, 121.0, 156.0)
+    mic_board_button(mut b, root, picks, MB_DELETE, 424.0, 118.0, 122.0)
+    mic_board_button(mut b, root, picks, MB_CLEAR, 542.0, 118.0, 122.0)
+    let status = text_line(root, 20.0, 150.0, 640.0)
+    let settings = text_line(root, 20.0, 172.0, 640.0, true)
+    mic_board_field(mut fields, root, 0, 20.0, 192.0, 211.0, 176.0)
+    for i in 1..MIC_BOARD_GROUP_FIELDS { mic_board_field(mut fields, root, i, 214.0 + (i - 1).to_f64() * 114.0, 192.0, 211.0, 88.0) }
+
+    let list = text_line(root, 20.0, 246.0, 540.0, true)
+    mic_board_button(mut b, root, picks, MB_BACK, 578.0, 240.0, 44.0)
+    mic_board_button(mut b, root, picks, MB_NEXT, 620.0, 240.0, 44.0)
+    let lines: Vec<MicBoardLine> = []
+    for i in 0..MB_ROWS {
+        let top = 272.0 + i.to_f64() * 24.0
+        let button = push_button(root, picks, "", MB_ROW + i.to_i64(), spot(15.0, top - 4.0, 50.0, 26.0))
+        let on = check_box(root, picks, "", spot(66.0, top - 2.0, 24.0, 22.0))
+        OutputKit.set_tag(on, MB_ROW_ON + i.to_i64())
+        lines.push(MicBoardLine { button, on, name: text_line(root, 92.0, top, 126.0, true), text: text_line(root, 222.0, top, 148.0), live: text_line(root, 374.0, top, 288.0) })
+    }
+    let joining = picker<u64>(root, "Input to add", "Inputs that are not in this group. / Entradas que no están en este grupo.", 16.0, 468.0, 404.0)
+    mic_board_button(mut b, root, picks, MB_ADD, 424.0, 467.0, 122.0)
+    mic_board_button(mut b, root, picks, MB_REMOVE, 542.0, 467.0, 122.0)
+
+    let editor = text_line(root, 20.0, 502.0, 270.0, true)
+    mic_board_field(mut fields, root, 5, 300.0, 502.0, 521.0, 70.0)
+    mic_board_button(mut b, root, picks, MB_LIGHTER, 371.0, 518.0, 44.0)
+    mic_board_button(mut b, root, picks, MB_HEAVIER, 411.0, 518.0, 44.0)
+    mic_board_field(mut fields, root, 6, 482.0, 502.0, 521.0, 70.0)
+    mic_board_button(mut b, root, picks, MB_LOWER, 553.0, 518.0, 44.0)
+    mic_board_button(mut b, root, picks, MB_HIGHER, 593.0, 518.0, 44.0)
+    mic_board_button(mut b, root, picks, MB_SAVE, 15.0, 546.0, 100.0)
+    mic_board_button(mut b, root, picks, MB_DISCARD, 113.0, 546.0, 110.0)
+    mic_board_button(mut b, root, picks, MB_KEEP, 221.0, 546.0, 116.0)
+    mic_board_button(mut b, root, picks, MB_REPEAT, 375.0, 546.0, 146.0)
+    mic_board_button(mut b, root, picks, MB_DISMISS, 519.0, 546.0, 146.0)
+    let hint = text_line(root, 20.0, 580.0, 640.0)
+    let more = text_line(root, 20.0, 598.0, 640.0)
+    MicBoardPane { root, summary, status, settings, list, editor, hint, more, groups: move groups, buttons: move b, lines: move lines, fields: move fields, joining }
+}
+
+/// Follows the window's language. The next paint rewrites every text.
+priv fn mic_board_language(mut p: MicBoardPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+/// The menu and text fields, in the order of `GUIDE_MIC_FIELDS`.
+priv fn mic_board_views(p: MicBoardPane) -> Vec<Ref> {
+    let out: Vec<Ref> = [p.joining.view].to_vec()
+    for row in p.fields { out.push(row.view) }
+    out
+}
+
+/// Pairs every control of the page with its explanation.
+priv fn mic_board_bind(mut g: GuideDesk, l: GuideLists, page: Option<WindowPage>, p: MicBoardPane) needs { OutputKit } {
+    let views = mic_board_views(p)
+    guide_pair(mut g, l, page, GUIDE_MIC_FIELDS, views[0..views.len()])
+    for row in p.groups { guide_bind(mut g, l, page, [row.view]) }
+    for row in p.lines { guide_bind(mut g, l, page, [row.button, row.on]) }
+    for row in p.buttons { guide_bind(mut g, l, page, [row.view]) }
+}
+
+// Takes what the operator changed since the last pass, for what it was typed
+// for, then follows the menu.
+priv fn mic_board_collect(mut p: MicBoardPane, mut m: MicMount) needs { OutputKit } {
+    if p.named.is_none() { return }
+    for at in 0..p.fields.len() {
+        let text = exact_text(p.fields[at].view)
+        if text == p.fields[at].shown { continue }
+        mic_board_typed(mut m.state, m.data, at, text)
+        p.fields[at].shown = move text
+    }
+    let joining = selected(p.joining) ?? 0
+    if joining != p.joining_shown {
+        p.joining_shown = joining
+        m.state.joining = joining
+    }
+}
+
+/// A sentence on two lines, cut at a space. A line holds about 100 letters.
+priv fn mic_board_lines(text: str) -> (str, str) {
+    if text.len() <= 100 { return (text.clone(), "") }
+    let at: u64 = 0
+    for i in 0..=100u64 { if text.byte(i) == ' ' { at = i } }
+    if at == 0 { return (text.clone(), "") }
+    (text[0..at].clone(), text[at + 1..text.len()].clone())
+}
+
+// Names that stay the same until the language changes.
+priv fn paint_mic_names(mut p: MicBoardPane) needs { OutputKit } {
+    if p.named == .Some(p.lang) { return }
+    p.named = .Some(p.lang)
+    for at in 0..p.fields.len() {
+        let name = mic_board_field_name(at).pick(p.lang)
+        put(mut p.fields[at].label, name)
+        OutputKit.speak(p.fields[at].view, words(name))
+        OutputKit.tip(p.fields[at].view, words(mic_board_field_help(at).pick(p.lang)))
+    }
+    OutputKit.speak(p.joining.view, words(freemix.ui.guide_text("Input to add", "Entrada que añadir").pick(p.lang)))
+    OutputKit.tip(p.joining.view, words(freemix.ui.guide_text("Inputs that are not in this group.", "Entradas que no están en este grupo.").pick(p.lang)))
+}
+
+priv fn paint_mic_groups(mut p: MicBoardPane, s: MicBoardState) needs { OutputKit } {
+    let config = mic_board_config(s)
+    for i in 0..p.groups.len() {
+        let number = i + 1
+        let title = "${number}"
+        let spoken = freemix.ui.guide_text("Group ${number}, empty", "Grupo ${number}, vacío")
+        if config.group(number) is .Some(g) {
+            let chosen = number == s.group
+            title = "${if chosen { "▸ " } else { "" }}${number} ${g.name}"
+            let on = if g.enabled { freemix.ui.guide_text("on", "activo") } else { freemix.ui.guide_text("off", "apagado") }
+            spoken = if chosen { freemix.ui.guide_text("Group ${number}, ${g.name}, shown, ${on.en}", "Grupo ${number}, ${g.name}, en pantalla, ${on.es}") }
+                else { freemix.ui.guide_text("Show group ${number}, ${g.name}, ${on.en}", "Mostrar el grupo ${number}, ${g.name}, ${on.es}") }
+            OutputKit.enable(p.groups[i].view, true)
+        } else {
+            OutputKit.enable(p.groups[i].view, false)
+        }
+        let said = "${title}. ${spoken.pick(p.lang)}"
+        if p.groups[i].said == said { continue }
+        p.groups[i].said = said
+        OutputKit.title(p.groups[i].view, words(title))
+        OutputKit.speak(p.groups[i].view, words(spoken.pick(p.lang)))
+        OutputKit.tip(p.groups[i].view, words(spoken.pick(p.lang)))
+    }
+}
+
+priv fn paint_mic_rows(mut p: MicBoardPane, s: MicBoardState, data: MicBoardData) needs { OutputKit } {
+    let rows = mic_board_rows(s)
+    for i in 0..p.lines.len() {
+        let gone = i >= rows.len()
+        OutputKit.hide(p.lines[i].button, gone)
+        OutputKit.hide(p.lines[i].on, gone)
+        if gone {
+            tool_line(mut p.lines[i].name, "")
+            tool_line(mut p.lines[i].text, "")
+            tool_line(mut p.lines[i].live, "")
+            continue
+        }
+        let row = rows[i]
+        let name = mic_board_name(data.stage, row.input.value).pick(p.lang)
+        let text = mic_board_row_text(row).pick(p.lang)
+        // A click has already switched the box: put back what is true.
+        OutputKit.set_state(p.lines[i].on, if row.enabled { 1 } else { 0 })
+        OutputKit.enable(p.lines[i].on, mic_board_enabled(s, data, MB_ROW_ON + i.to_i64()))
+        tool_line(mut p.lines[i].name, name)
+        tool_line(mut p.lines[i].text, text)
+        tool_line(mut p.lines[i].live, mic_board_row_live(s, data, row).pick(p.lang))
+        let open = mic_board_row_open(s, data, row)
+        if p.lines[i].open != open {
+            p.lines[i].open = open
+            let c = OutputKit.color_class()
+            OutputKit.ink(p.lines[i].live.view, if open { OutputKit.green(c) } else { OutputKit.plain_color(c) })
+        }
+        let chosen = row.input.value == s.input
+        let title = "${if chosen { "▸ " } else { "" }}${s.page * MB_ROWS + i + 1}"
+        // Levels change too often to be part of a spoken name.
+        let said = "${title} ${name} ${text} ${p.lang}"
+        if p.lines[i].said == said { continue }
+        p.lines[i].said = said
+        let choice = if chosen { freemix.ui.guide_text("Microphone ${name}, chosen, ${text}", "Micrófono ${name}, elegido, ${text}") } else { freemix.ui.guide_text("Choose microphone ${name}, ${text}", "Elegir micrófono ${name}, ${text}") }
+        let on = freemix.ui.guide_text("${name} shares gain", "${name} comparte ganancia").pick(p.lang)
+        OutputKit.title(p.lines[i].button, words(title))
+        OutputKit.speak(p.lines[i].button, words(choice.pick(p.lang)))
+        OutputKit.speak(p.lines[i].on, words(on))
+        OutputKit.tip(p.lines[i].on, words(on))
+    }
+}
+
+priv fn paint_mic_joining(mut p: MicBoardPane, s: MicBoardState, data: MicBoardData) needs { OutputKit } {
+    let rows: Vec<(u64, str)> = [(0u64, freemix.ui.guide_text("Choose an input to add", "Elige una entrada que añadir").pick(p.lang).clone())].to_vec()
+    // The number keeps titles apart: a menu drops one of two that are equal.
+    for row in mic_board_joiners(s, data) {
+        let name = mic_board_name(data.stage, row.0).pick(p.lang)
+        let from = if row.1 == 0 { "" } else { freemix.ui.guide_text("   (in group ${row.1})", "   (en el grupo ${row.1})").pick(p.lang).clone() }
+        rows.push((row.0, "${row.0}   ${name}${from}"))
+    }
+    let some = rows.len() > 1
+    fill_picker(mut p.joining, rows)
+    pick_value(p.joining, s.joining)
+    p.joining_shown = selected(p.joining) ?? 0
+    OutputKit.enable(p.joining.view, some && mic_board_blocked(s, data).en.is_empty())
+}
+
+priv fn paint_mic_buttons(mut p: MicBoardPane, s: MicBoardState, data: MicBoardData) needs { OutputKit } {
+    let group = mic_board_group(s)
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        let view = p.buttons[i].view
+        OutputKit.enable(view, mic_board_enabled(s, data, tag))
+        if tag == MB_GROUP_ON { OutputKit.set_state(view, if group is .Some(g) && g.enabled { 1 } else { 0 }) }
+        if tag == MB_HOLD_LAST { OutputKit.set_state(view, if group is .Some(g) && g.hold_last { 1 } else { 0 }) }
+        if tag == MB_REPEAT || tag == MB_DISMISS { OutputKit.hide(view, s.doubt.is_none()) }
+        let title = mic_board_title(s, data, tag).pick(p.lang)
+        let help = mic_board_help(tag).pick(p.lang)
+        let said = "${title}. ${help}"
+        if p.buttons[i].said == said { continue }
+        p.buttons[i].said = said.clone()
+        OutputKit.title(view, words(title))
+        OutputKit.tip(view, words(help))
+        // Signs alone say nothing when read aloud.
+        let sign = tag == MB_LIGHTER || tag == MB_HEAVIER || tag == MB_LOWER || tag == MB_HIGHER || tag == MB_BACK || tag == MB_NEXT
+        OutputKit.speak(view, words(if sign { help } else { said }))
+    }
+}
+
+priv fn paint_mic_board(mut p: MicBoardPane, s: MicBoardState, data: MicBoardData) needs { OutputKit } {
+    paint_mic_names(mut p)
+    tool_line(mut p.summary, mic_board_header(s, data).pick(p.lang))
+    paint_mic_groups(mut p, s)
+    tool_line(mut p.status, mic_board_group_text(s, data).pick(p.lang))
+    tool_line(mut p.settings, mic_board_settings_text(s).pick(p.lang))
+    for at in 0..p.fields.len() {
+        put_field(p.fields[at].view, mic_board_text(s, at))
+        p.fields[at].shown = exact_text(p.fields[at].view)
+        OutputKit.enable(p.fields[at].view, mic_board_editable(s, data, at >= MIC_BOARD_GROUP_FIELDS))
+    }
+    tool_line(mut p.list, mic_board_list_text(s).pick(p.lang))
+    paint_mic_rows(mut p, s, data)
+    paint_mic_joining(mut p, s, data)
+    tool_line(mut p.editor, mic_board_editor_text(s, data).pick(p.lang))
+    paint_mic_buttons(mut p, s, data)
+    let (first, second) = mic_board_lines(mic_board_hint(s, data).pick(p.lang))
+    tool_line(mut p.hint, first)
+    tool_line(mut p.more, second)
+    p.seen = mic_board_seen(s)
+}
+
+/// The whole page, once per pass of the window's loop, also while another page
+/// is shown: an answer still arrives. It reads and paints only when `shown`.
+priv fn mic_board_turn(mut p: MicBoardPane, mut m: MicMount, shown: bool, stage: MicBoardStage, now_ms: u64,
+    jobs: std.sync.Channel<MicLinkJob>, frames: std.sync.Channel<MicLinkFrame>) needs { OutputKit } {
+    if shown { mic_board_collect(mut p, mut m) }
+    mic_mount_pull(mut m, shown, stage, now_ms, jobs, frames)
+    if shown { paint_mic_board(mut p, m.state, m.data) }
+}
+
+/// Handles the tag of a pressed control or menu item from MB_FIRST to MB_LAST,
+/// and sends what it asks for at once. Call only while the page is shown.
+priv fn mic_board_pressed(mut p: MicBoardPane, mut m: MicMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<MicLinkJob>) needs { OutputKit } {
+    mic_board_collect(mut p, mut m)
+    mic_board_sync(mut m.state, m.data, now_ms)
+    if tag == MB_REFRESH {
+        let _ = jobs.try_send(.Refresh)
+        return
+    }
+    let next = mic_board_press(mut m.state, m.data, tag, p.seen)
+    mic_mount_send(mut m, next, jobs)
+}

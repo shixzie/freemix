@@ -1,0 +1,391 @@
+namespace freemix_studio_main
+
+// Between the Overlays page and the control session that the window already
+// has. It opens no connection and writes no line. The session tells it what it
+// heard, as typed records of `freemix.protocol`, and sends what
+// `overlay_board_next` returns. It lives on the session's worker; the page
+// lives on the main thread, with two channels in between.
+//
+// Every operation is handed out at most once. A repeat that the operator asks
+// for carries the first key and the first revision, so the server answers with
+// the first receipt.
+
+/// Shorter than the page's own limit, so that the page hears it from here.
+priv const OB_COMMAND_MS: u64 = 8_000
+/// How long after an accepted command its own change is waited for.
+priv const OB_CATCH_MS: u64 = 2_000
+/// Between two reads.
+priv const OB_GAP_MS: u64 = 50
+priv const OB_JOB_ROOM: u64 = 8
+priv const OB_FRAME_ROOM: u64 = 2
+
+/// What the session sends for the page.
+@derive(Eq)
+priv enum OverlayBoardTell {
+    /// As `ClientMessage.OverlayDeskRequest`.
+    Ask(freemix.protocol.OverlayDeskRequest)
+    /// As `ClientMessage.Command`, with exactly this ID, key and revision and
+    /// the payload `CommandPayload.OverlayDesk { operation }`.
+    Command { id: str, key: str, revision: u64, operation: freemix.protocol.OverlayDeskCommand }
+}
+
+/// From the window to the worker.
+@derive(Eq)
+priv enum OverlayBoardJob {
+    /// Whether the page is on screen or waits for an answer.
+    Show { visible: bool }
+    /// The channel whose queue the page shows.
+    Channel { channel: u8 }
+    Refresh
+    /// `epoch` is that of the picture the operation was made on.
+    Send { epoch: u64, operation: OverlayBoardOperation }
+}
+
+@derive(Eq)
+priv struct OverlayBoardAnswer { token: u64, outcome: OverlayBoardOutcome }
+
+/// From the worker to the window. The answers belong to `data.epoch`.
+priv struct OverlayBoardFrame { data: OverlayBoardData, answers: Vec<OverlayBoardAnswer> = [] }
+
+priv struct ObSent { token: u64, id: str, settings: bool, until_ms: u64 }
+
+priv struct OverlayBoardLink {
+    nonce: str
+    sync: freemix.studio_admin.OverlayDeskSync
+    up: bool = false
+    // The session only renews its snapshot: a break nobody needs to see.
+    refreshing: bool = false
+    epoch: u64 = 1
+    role: Option<freemix.protocol.Role> = .None
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    revision: u64 = 0
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    wanted: bool = false
+    channel: u8 = 1
+    // Checked, but not handed out yet.
+    ready: Option<(OverlayBoardTell, ObSent)> = .None
+    sent: Option<ObSent> = .None
+    last_token: u64 = 0
+    // The revision that the newest command first went out with.
+    first: Option<(u64, u64)> = .None
+    serial: u64 = 0
+    accepted: u64 = 0
+    catch_until: u64 = 0
+    ask_at: u64 = 0
+    // An accepted settings edit changed Undo, which no event says.
+    history: bool = false
+    // Kept until the window took them.
+    answers: Vec<OverlayBoardAnswer> = []
+    changed: bool = true
+    version: u64 = 0
+}
+
+/// `nonce` must be unique per process: it begins every retry key.
+priv fn new_overlay_board_link(nonce: str) -> OverlayBoardLink fails { freemix.protocol.WireError } {
+    OverlayBoardLink { nonce: nonce.clone(), sync: freemix.studio_admin.OverlayDeskSync.new(nonce)? }
+}
+
+priv fn ob_link_report(mut l: OverlayBoardLink, token: u64, outcome: OverlayBoardOutcome) {
+    l.answers.push(OverlayBoardAnswer { token, outcome: outcome.clone() })
+    l.changed = true
+}
+
+priv fn ob_link_settle(mut l: OverlayBoardLink, outcome: OverlayBoardOutcome) {
+    if l.sent.take() is .Some(sent) { ob_link_report(mut l, sent.token, outcome) }
+}
+
+// Reads only for a page that is wanted and a role that may read.
+priv fn ob_link_open(mut l: OverlayBoardLink) {
+    if l.wanted && ob_reader(l.role) { let _ = l.sync.open(l.channel) } else { l.sync.close() }
+    l.changed = true
+}
+
+// ---- What the session heard ----------------------------------------------
+
+/// The session installed a snapshot.
+priv fn overlay_board_connected(mut l: OverlayBoardLink, server: freemix.protocol.ServerIdentity, revision: u64, role: freemix.protocol.Role) {
+    l.up = true
+    l.refreshing = false
+    l.server = .Some(server.clone())
+    l.revision = revision
+    l.role = .Some(role)
+    l.problem = ob_fine()
+    l.accepted = 0
+    l.sync.connect(server, revision)
+    l.sync.read_outputs(role.allows_edit())
+    ob_link_open(mut l)
+}
+
+/// The connection is gone. `refreshing`: the session closed it itself and comes
+/// back at once. `why` is shown, so it must be free of the server's own words.
+priv fn overlay_board_lost(mut l: OverlayBoardLink, refreshing: bool, why: freemix.ui.GuideText) {
+    if l.ready.take() is .Some(held) { ob_link_report(mut l, held.1.token, .Unsent) }
+    if l.sent.is_some() {
+        // Its outcome is uncertain. The new epoch says so.
+        l.sent = .None
+        l.answers = []
+        l.epoch += 1
+    }
+    l.up = false
+    l.refreshing = refreshing
+    l.problem = if refreshing { ob_fine() } else { why.clone() }
+    l.sync.disconnect()
+    l.changed = true
+}
+
+/// One durable batch, once the session has taken it whole.
+priv fn overlay_board_commit(mut l: OverlayBoardLink, batch: freemix.protocol.DurableEventBatch) {
+    if !l.up { return }
+    let out = freemix.studio_admin.OverlayDeskBatch {}
+    for event in batch.events {
+        // The only event that tells the channels as they are now.
+        let payload: Option<freemix.protocol.EventPayload> = .None
+        if event.event_type == "desired_switcher" && (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) is .Ok(read) { payload = .Some(read) }
+        out.note(event.event_type, payload)
+    }
+    if !l.sync.commit(batch.cursor.server, batch.cursor.revision, out) { return }
+    l.revision = batch.cursor.revision
+    l.changed = true
+}
+
+/// For `ServerMessage.OverlayDesk`.
+priv fn overlay_board_receive(mut l: OverlayBoardLink, message: freemix.protocol.OverlayDeskMessage, now_ms: u64) {
+    if !l.up || !ob_reader(l.role) { return }
+    if l.sync.receive(message, now_ms) != .Ignored { l.changed = true }
+}
+
+/// What a result says for certain. Only a refusal that names its reason proves
+/// that nothing was done: the rest can also mean a lost store or reply.
+priv fn ob_link_outcome(result: freemix.protocol.CommandResult) -> OverlayBoardOutcome {
+    match result {
+        .Accepted { revision, .. } => .Accepted { revision },
+        .Rejected { code, message, fields, reason, .. } => {
+            if message.contains("outcome unknown") || code == "internal" || code == "session_invalid" { return .Unknown }
+            if code == "revision_conflict" || reason == .Some(freemix.protocol.RefusalCode.RevisionConflict) { return .Stale }
+            if !fields.is_empty() && !fields[0].code.is_empty() { return .Refused { issue: fields[0].code.clone() } }
+            if code == "unavailable" { return .Unknown }
+            .Refused { issue: code.clone() }
+        }
+    }
+}
+
+/// For a `CommandResult`. False: it answers a command of somebody else.
+priv fn overlay_board_result(mut l: OverlayBoardLink, result: freemix.protocol.CommandResult, now_ms: u64) -> bool {
+    let .Some(sent) = l.sent else { return false }
+    // Late answers to a first try find another ID here, and are dropped.
+    if sent.id != freemix.client.command_result_id(result) { return false }
+    let settings = sent.settings
+    let outcome = ob_link_outcome(result)
+    if outcome is .Accepted { revision } {
+        // The rows are of before this change until its batch comes.
+        l.accepted = revision
+        l.catch_until = now_ms.saturating_add(OB_CATCH_MS)
+        if settings { l.history = true }
+    }
+    ob_link_settle(mut l, outcome)
+    true
+}
+
+/// For `ServerMessage.Error`. False: it is about something else.
+priv fn overlay_board_error(mut l: OverlayBoardLink, id: str, code: str, retryable: bool, now_ms: u64) -> bool {
+    if l.sent is .Some(sent) && sent.id == id {
+        // Only these are answered before the command is looked at.
+        let certain = code == "resource_exhausted" || code == "permission_denied"
+        ob_link_settle(mut l, if certain { OverlayBoardOutcome.Refused { issue: code.clone() } } else { OverlayBoardOutcome.Unknown })
+        return true
+    }
+    if !l.sync.refuse(id, code, retryable, now_ms) { return false }
+    l.changed = true
+    true
+}
+
+// ---- What the session sends ----------------------------------------------
+
+/// Whether a command is out. The session must not renew its snapshot by itself
+/// meanwhile, or the outcome gets lost. This ends after OB_COMMAND_MS at most.
+priv fn overlay_board_busy(l: OverlayBoardLink) -> bool { l.sent.is_some() || l.ready.is_some() }
+
+/// True once after a saved setting: the session's Undo is outdated, and only a
+/// new snapshot has the new one.
+priv fn overlay_board_history(mut l: OverlayBoardLink) -> bool {
+    if !l.history || overlay_board_busy(l) { return false }
+    l.history = false
+    true
+}
+
+/// The next record to send, at once and in this order. Call until `None`. If it
+/// cannot be written, the connection is lost: say so with `overlay_board_lost`.
+priv fn overlay_board_next(mut l: OverlayBoardLink, now_ms: u64) -> Option<OverlayBoardTell> {
+    let late = l.sent is .Some(sent) && now_ms >= sent.until_ms
+    if late { ob_link_settle(mut l, .Unknown) }
+    if l.accepted != 0 && (l.revision >= l.accepted || now_ms >= l.catch_until) {
+        l.accepted = 0
+        l.changed = true
+    }
+    if !l.up { return .None }
+    if l.ready.take() is .Some(held) {
+        let (tell, sent) = held
+        l.sent = .Some(ObSent { until_ms: now_ms.saturating_add(OB_COMMAND_MS), ..sent })
+        return .Some(tell)
+    }
+    if now_ms < l.ask_at { return .None }
+    let .Some(request) = l.sync.next(now_ms) else { return .None }
+    l.ask_at = now_ms.saturating_add(OB_GAP_MS)
+    .Some(.Ask(request))
+}
+
+// ---- What the page asks --------------------------------------------------
+
+priv fn ob_link_send(mut l: OverlayBoardLink, epoch: u64, operation: OverlayBoardOperation) {
+    // Made for a connection that broke. The page has it in doubt.
+    if epoch != l.epoch { return }
+    let (token, command) = (operation.token, operation.command)
+    // Taken already. Only the operator's own repeat may use a token again.
+    if !operation.again && token <= l.last_token { return }
+    l.last_token = std.num.max(l.last_token, token)
+    if !l.up || overlay_board_busy(l) { return ob_link_report(mut l, token, .Unsent) }
+    let allowed = l.role is .Some(role) && command.operation.allowed(role, false)
+    if !allowed { return ob_link_report(mut l, token, .Refused { issue: "permission_denied" }) }
+    let key = "${l.nonce}-overlaydo-${token}"
+    let id = key.clone()
+    let revision: u64 = 0
+    if operation.again {
+        let known = if l.first is .Some(first) && first.0 == token { first.1 } else { 0 }
+        // Another revision would make it another command.
+        if known == 0 { return ob_link_report(mut l, token, .Unsent) }
+        revision = known
+        // Its own ID, so that a late first answer is not taken for this one.
+        l.serial += 1
+        id = "${key}-r${l.serial}"
+    } else {
+        // Other work may have moved the show since the page was painted. The
+        // channel must still be the one that the operator saw.
+        let .Some(rows) = l.sync.rows() else { return ob_link_report(mut l, token, .Unsent) }
+        let same = rows.row(command.channel.number) is .Some(row) && ob_same(row, operation.row)
+        let off = command.operation is .Off { .. }
+        if !same && !off { return ob_link_report(mut l, token, .Stale) }
+        revision = rows.revision
+        l.first = .Some((token, revision))
+    }
+    let sent = ObSent { token, id: id.clone(), settings: !command.operation.is_live(), until_ms: 0 }
+    l.ready = .Some((OverlayBoardTell.Command { id, key, revision, operation: command }, sent))
+}
+
+priv fn overlay_board_job(mut l: OverlayBoardLink, job: OverlayBoardJob) {
+    match job {
+        .Show { visible } => {
+            l.wanted = visible
+            ob_link_open(mut l)
+        }
+        .Channel { channel } => {
+            l.channel = channel
+            ob_link_open(mut l)
+        }
+        .Refresh => {
+            l.sync.retry_now()
+            // Closing forgets the rows, so opening reads them again.
+            if !overlay_board_busy(l) {
+                l.sync.close()
+                ob_link_open(mut l)
+            }
+        }
+        .Send { epoch, operation } => ob_link_send(mut l, epoch, operation),
+    }
+}
+
+priv fn overlay_board_frame(l: OverlayBoardLink) -> OverlayBoardFrame {
+    let rows = l.sync.rows()
+    let problem = if l.up { ob_read_problem(l.sync.problem()) } else { l.problem.clone() }
+    let current = l.up && rows is .Some(held) && held.revision >= l.accepted
+    OverlayBoardFrame {
+        data: OverlayBoardData { online: l.up || l.refreshing, epoch: l.epoch, role: l.role, problem, current, server: l.server.clone(), rows },
+        answers: l.answers.clone(),
+    }
+}
+
+/// The worker's side of the two channels. Call once per turn of the session's
+/// loop, before `overlay_board_next`. It never waits.
+priv fn overlay_board_serve(mut l: OverlayBoardLink, jobs: std.sync.Channel<OverlayBoardJob>, frames: std.sync.Channel<OverlayBoardFrame>) {
+    for _ in 0..OB_JOB_ROOM {
+        match jobs.try_recv() { .Ok(job) => overlay_board_job(mut l, job), .Err(_) => break }
+    }
+    let version = l.sync.version()
+    if version != l.version {
+        l.version = version
+        l.changed = true
+    }
+    // A frame without room is made again, with its answers.
+    if l.changed && frames.try_send(overlay_board_frame(l)) is .Ok(_) {
+        l.changed = false
+        l.answers = []
+    }
+}
+
+// ---- The window's side ---------------------------------------------------
+
+/// The Overlays page and what it knows of its session. Main thread.
+priv struct OverlayBoardMount {
+    state: OverlayBoardState = OverlayBoardState {}
+    data: OverlayBoardData = OverlayBoardData {}
+    // What the worker was told.
+    told: bool = false
+    channel: u8 = 1
+    // Until when closing the window again loses what is unsaved.
+    leave_until: u64 = 0
+}
+
+priv fn overlay_board_take(mut m: OverlayBoardMount, frame: OverlayBoardFrame) {
+    // Answers from after a break are for nobody: the page has a doubt by then.
+    if frame.data.epoch == m.data.epoch || m.data.epoch == 0 {
+        for answer in frame.answers { let _ = overlay_board_answer(mut m.state, answer.token, answer.outcome) }
+    }
+    m.data = frame.data.clone()
+}
+
+/// Call once per pass, also while another page is shown and before any press.
+/// `visible` is whether the Overlays page is on screen.
+priv fn overlay_board_pull(mut m: OverlayBoardMount, visible: bool, now_ms: u64, jobs: std.sync.Channel<OverlayBoardJob>, frames: std.sync.Channel<OverlayBoardFrame>) {
+    while frames.try_recv() is .Ok(frame) {
+        overlay_board_take(mut m, frame)
+        // One frame at a time, so that no picture between two is skipped.
+        overlay_board_sync(mut m.state, m.data, now_ms)
+    }
+    overlay_board_sync(mut m.state, m.data, now_ms)
+    let channel = m.state.channel
+    if channel != m.channel && jobs.try_send(.Channel { channel }) is .Ok(_) { m.channel = channel }
+    let wanted = visible || m.state.flight.is_some()
+    if wanted != m.told && jobs.try_send(.Show { visible: wanted }) is .Ok(_) { m.told = wanted }
+}
+
+/// Hands over what a press returned. What finds no room is reported as not
+/// sent, and never waits for a later picture.
+priv fn overlay_board_submit(mut m: OverlayBoardMount, operation: Option<OverlayBoardOperation>, jobs: std.sync.Channel<OverlayBoardJob>) {
+    let .Some(ready) = operation else { return }
+    let token = ready.token
+    if jobs.try_send(.Send { epoch: m.data.epoch, operation: ready.clone() }) is .Err(_) { let _ = overlay_board_answer(mut m.state, token, .Unsent) }
+}
+
+/// Whether to keep the window open, because closing would lose something and
+/// the operator was not asked yet. Show the page: it says so.
+priv fn overlay_board_keep_open(mut m: OverlayBoardMount, now: u64) -> bool {
+    if !overlay_board_unsaved(m.state) || now < m.leave_until { return false }
+    m.leave_until = now.saturating_add(CONFIRM_NS)
+    ob_say(mut m.state, if m.state.drafts.is_empty() { ob_text("A change is not confirmed. Wait, or close again to leave.", "Hay un cambio sin confirmar. Espera, o cierra otra vez para salir.") }
+        else { ob_text("Unsaved settings. Save them, or close again to lose them.", "Ajustes sin guardar. Guárdalos, o cierra otra vez para perderlos.") })
+    true
+}
+
+/// Whether a snapshot of the page has what it will show.
+priv fn overlay_board_reported(m: OverlayBoardMount) -> bool {
+    if !m.data.problem.en.is_empty() { return true }
+    // A role that may not see them is told so at once.
+    if m.data.role.is_some() && !ob_reader(m.data.role) { return true }
+    m.data.current && m.state.rows is .Some(rows) && rows.channel == m.state.channel
+}
+
+/// Call after the worker has ended: drops frames nobody took.
+priv fn overlay_board_end(mut m: OverlayBoardMount, frames: std.sync.Channel<OverlayBoardFrame>) {
+    while frames.try_recv() is .Ok(_) {}
+    m.data = OverlayBoardData {}
+    ob_blank(mut m.state)
+}

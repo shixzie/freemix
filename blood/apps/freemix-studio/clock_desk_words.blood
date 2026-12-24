@@ -1,0 +1,330 @@
+namespace freemix_studio_main
+
+// What the Clocks page says, in every language of the window. Names of clocks
+// and inputs are the show's own and are not translated. The daemon's messages
+// are never shown, only sentences for its codes.
+
+/// For a refusal code or a field's issue code.
+priv fn clock_page_reason(issue: str) -> freemix.ui.GuideText {
+    match issue {
+        "permission_denied" | "forbidden" => freemix.ui.guide_text("Your role may not do this.", "Tu rol no lo permite."),
+        "project_locked" => freemix.ui.guide_text("The project's padlock is closed.", "El candado del proyecto está cerrado."),
+        "duplicate_clock_name" => freemix.ui.guide_text("Another clock has this name.", "Otro reloj tiene este nombre."),
+        "invalid_clock_name" => freemix.ui.guide_text("The server does not take this name.", "El servidor no admite este nombre."),
+        "invalid_production_clock" | "invalid_clock" | "out_of_range" => freemix.ui.guide_text("The server does not take this value.", "El servidor no admite este valor."),
+        "too_many_clocks" => freemix.ui.guide_text("The show holds no more clocks.", "En el proyecto no caben más relojes."),
+        "unknown_input" => freemix.ui.guide_text("The chosen input is no longer there.", "La entrada elegida ya no está."),
+        "clock_expired" => freemix.ui.guide_text("The timer has run out. Reset or set it first.", "El temporizador terminó. Reinícialo o ajústalo antes."),
+        "clock_not_a_timer" => freemix.ui.guide_text("This clock only shows a time.", "Este reloj solo muestra una hora."),
+        "resource_exhausted" => freemix.ui.guide_text("Too many commands. Wait a moment.", "Demasiadas órdenes. Espera un momento."),
+        "unavailable" => freemix.ui.guide_text("The server cannot do this now.", "El servidor no puede hacerlo ahora."),
+        _ => freemix.ui.guide_text("The server refused this change.", "El servidor rechazó este cambio."),
+    }
+}
+
+priv fn clock_page_kind_text(kind: ClockFormKind) -> freemix.ui.GuideText {
+    match kind {
+        .Up => freemix.ui.guide_text("Count up", "Cuenta adelante"),
+        .Down => freemix.ui.guide_text("Countdown", "Cuenta atrás"),
+        .Day => freemix.ui.guide_text("Time of day", "Hora del día"),
+        .Media => freemix.ui.guide_text("Media time left", "Resto del medio"),
+    }
+}
+
+priv fn clock_page_format_text(format: freemix.protocol.ClockDeskFormat) -> freemix.ui.GuideText {
+    match format {
+        .HoursMinutesSeconds => freemix.ui.guide_text("H:MM:SS", "H:MM:SS"),
+        .HoursMinutesSecondsTenths => freemix.ui.guide_text("H:MM:SS.T", "H:MM:SS.D"),
+        .MinutesSeconds => freemix.ui.guide_text("MM:SS", "MM:SS"),
+        .HoursMinutes => freemix.ui.guide_text("H:MM", "H:MM"),
+        .TwelveHour => freemix.ui.guide_text("12-hour", "12 horas"),
+    }
+}
+
+/// How a clock runs. Words, so that color is never the only sign.
+priv fn clock_page_state_text(row: freemix.protocol.ClockDeskRow) -> freemix.ui.GuideText {
+    if row.expired && row.state is .Running { return freemix.ui.guide_text("OVERTIME", "TIEMPO EXTRA") }
+    match row.state {
+        .Idle => freemix.ui.guide_text("at start", "al inicio"),
+        .Running => if clock_page_timer(row) { freemix.ui.guide_text("running", "en marcha") } else { freemix.ui.guide_text("live", "en directo") },
+        .Paused => freemix.ui.guide_text("paused", "en pausa"),
+        .Expired => freemix.ui.guide_text("TIME IS UP", "TIEMPO AGOTADO"),
+        .Stopped => freemix.ui.guide_text("stopped", "parado"),
+        .Live => freemix.ui.guide_text("live", "en directo"),
+        .Unavailable => freemix.ui.guide_text("nothing to show", "sin dato"),
+    }
+}
+
+priv fn clock_page_alarm(row: freemix.protocol.ClockDeskRow) -> bool { row.expired || row.state is .Expired }
+
+/// The kind and state beside a clock's name.
+priv fn clock_page_line_text(row: freemix.protocol.ClockDeskRow) -> freemix.ui.GuideText {
+    let kind = clock_page_kind_text(clock_form_of(row.definition).kind)
+    let state = clock_page_state_text(row)
+    freemix.ui.guide_text("${kind.en}, ${state.en}", "${kind.es}, ${state.es}")
+}
+
+priv fn clock_page_header(s: ClockPageState, data: ClockPageData) -> freemix.ui.GuideText {
+    if !data.online {
+        return if s.picture.is_none() { freemix.ui.guide_text("Clocks   ·   Offline", "Relojes   ·   Sin conexión") }
+            else { freemix.ui.guide_text("Clocks   ·   OFFLINE, last known values", "Relojes   ·   SIN CONEXIÓN, últimos valores conocidos") }
+    }
+    let .Some(picture) = s.picture else { return freemix.ui.guide_text("Clocks   ·   Loading", "Relojes   ·   Cargando") }
+    let running: u64 = 0
+    let up: u64 = 0
+    for row in picture.rows {
+        if clock_page_running(row) { running += 1 }
+        if clock_page_alarm(row) { up += 1 }
+    }
+    let en = "Clocks   ·   ${picture.rows.len()} in the show   ·   ${running} running"
+    let es = "Relojes   ·   ${picture.rows.len()} en el proyecto   ·   ${running} en marcha"
+    if up > 0 {
+        en.push("   ·   ${up} OUT OF TIME")
+        es.push("   ·   ${up} SIN TIEMPO")
+    }
+    freemix.ui.guide_text(en, es)
+}
+
+priv fn clock_page_pages_text(s: ClockPageState) -> freemix.ui.GuideText {
+    let count = clock_page_rows(s).len()
+    if count == 0 { return if s.picture.is_none() { freemix.ui.guide_text("", "") } else { freemix.ui.guide_text("No clocks yet.", "Aún no hay relojes.") } }
+    let first = s.page * CK_ROWS + 1
+    let last = std.num.min(count, first + CK_ROWS - 1)
+    freemix.ui.guide_text("Clocks ${first} to ${last} of ${count}", "Relojes ${first} a ${last} de ${count}")
+}
+
+/// The chosen clock and its value, above the controls that run it.
+priv fn clock_page_live_text(s: ClockPageState) -> freemix.ui.GuideText {
+    let .Some(row) = clock_page_row(s) else { return freemix.ui.guide_text("No clock chosen.", "Ningún reloj elegido.") }
+    let state = clock_page_state_text(row)
+    freemix.ui.guide_text("${row.definition.name}   ·   ${row.text}   ·   ${state.en}", "${row.definition.name}   ·   ${row.text}   ·   ${state.es}")
+}
+
+/// Above the settings: whose they are, and whether they are saved.
+priv fn clock_page_editor_text(s: ClockPageState) -> freemix.ui.GuideText {
+    if clock_page_drafted(s) is .Some(draft) {
+        if draft.conflict { return freemix.ui.guide_text("Settings   ·   CHANGED ELSEWHERE", "Ajustes   ·   CAMBIARON EN OTRO SITIO") }
+        return if draft.clock == 0 { freemix.ui.guide_text("New clock   ·   not saved", "Reloj nuevo   ·   sin guardar") }
+            else { freemix.ui.guide_text("Settings   ·   not saved", "Ajustes   ·   sin guardar") }
+    }
+    if clock_page_row(s).is_none() { return freemix.ui.guide_text("Settings", "Ajustes") }
+    freemix.ui.guide_text("Settings   ·   saved", "Ajustes   ·   guardados")
+}
+
+/// A command in words, for a doubt. The clock's number is its own.
+priv fn clock_page_command_text(command: freemix.protocol.ClockDeskCommand) -> freemix.ui.GuideText {
+    match command {
+        .Create { definition } => freemix.ui.guide_text("Add ${definition.name}", "Añadir ${definition.name}"),
+        .Replace { definition, .. } => freemix.ui.guide_text("Save ${definition.name}", "Guardar ${definition.name}"),
+        .Remove { clock, .. } => freemix.ui.guide_text("Remove clock ${clock}", "Quitar el reloj ${clock}"),
+        .Operate { clock, operation, .. } => {
+            let what = match operation {
+                .Start => freemix.ui.guide_text("Start", "Iniciar"),
+                .Pause => freemix.ui.guide_text("Pause", "Pausar"),
+                .Reset => freemix.ui.guide_text("Reset", "Reiniciar"),
+                .Set { value_ms } => freemix.ui.guide_text("Set to ${clock_time_text(value_ms)}", "Ajustar a ${clock_time_text(value_ms)}"),
+                .Adjust { delta_ms } => if delta_ms < 0 { freemix.ui.guide_text("Take off ${clock_time_text(-delta_ms)}", "Restar ${clock_time_text(-delta_ms)}") }
+                    else { freemix.ui.guide_text("Add ${clock_time_text(delta_ms)}", "Sumar ${clock_time_text(delta_ms)}") },
+            }
+            freemix.ui.guide_text("${what.en}, clock ${clock}", "${what.es}, reloj ${clock}")
+        }
+    }
+}
+
+priv fn clock_page_doubt_text(s: ClockPageState, data: ClockPageData, doubt: ClockPageDoubt) -> freemix.ui.GuideText {
+    let what = clock_page_command_text(doubt.order.command)
+    let more = match clock_page_verdict(s, data) {
+        .Reading => freemix.ui.guide_text("Reading the clocks again.", "Se leen otra vez los relojes."),
+        .Untouched => freemix.ui.guide_text("The clocks have not changed. Repeat or dismiss it.", "Los relojes no han cambiado. Repítelo u olvídalo."),
+        .Looks => freemix.ui.guide_text("The clocks look as if it was done.", "Los relojes parecen indicar que se hizo."),
+        .Changed => freemix.ui.guide_text("The clock has changed. A repeat is never done twice.", "El reloj ha cambiado. Una repetición nunca se hace dos veces."),
+        .Gone => freemix.ui.guide_text("The show or the clock was replaced. Dismiss it.", "El proyecto o el reloj se reemplazó. Olvídalo."),
+        .Unclear => freemix.ui.guide_text("Check the value, then repeat or dismiss it.", "Mira el valor y luego repítelo u olvídalo."),
+    }
+    freemix.ui.guide_text("OUTCOME UNKNOWN: ${what.en}. ${more.en}", "RESULTADO DESCONOCIDO: ${what.es}. ${more.es}")
+}
+
+/// The one sentence below everything.
+priv fn clock_page_hint(s: ClockPageState, data: ClockPageData) -> freemix.ui.GuideText {
+    if !s.leave.en.is_empty() { return s.leave.clone() }
+    match s.again {
+        0 => {}
+        CK_REMOVE => return freemix.ui.guide_text("Press again to remove this clock.", "Pulsa otra vez para quitar este reloj."),
+        CK_RESET => return freemix.ui.guide_text("The timer is running. Press again to reset it.", "El temporizador está en marcha. Pulsa otra vez para reiniciarlo."),
+        _ => return freemix.ui.guide_text("This returns the timer to its start. Press again to save.", "Esto devuelve el temporizador al inicio. Pulsa otra vez para guardar."),
+    }
+    if s.doubt is .Some(doubt) && data.online { return clock_page_doubt_text(s, data, doubt) }
+    if !s.note.en.is_empty() && s.warn { return s.note.clone() }
+    let why = clock_page_blocked(s, data)
+    // The picture catches up in a moment; the result matters more.
+    if !why.en.is_empty() && (s.note.en.is_empty() || !data.online) { return why }
+    if !s.note.en.is_empty() { return s.note.clone() }
+    if s.draft is .Some(draft) {
+        if clock_page_drafted(s).is_none() {
+            return if draft.clock == 0 { freemix.ui.guide_text("The new clock is not saved. New clock returns to it.", "El reloj nuevo está sin guardar. Nuevo reloj vuelve a él.") }
+                else { freemix.ui.guide_text("Clock ${draft.clock} is not saved. Discard drops it.", "El reloj ${draft.clock} está sin guardar. Descartar lo borra.") }
+        }
+        if clock_page_plan(s, data, CK_SAVE) is .Err(bad) && !bad.en.is_empty() { return bad }
+    }
+    freemix.ui.guide_text("Timers act at once. Settings are sent by Save.", "Los temporizadores actúan al instante. Los ajustes se envían con Guardar.")
+}
+
+// ---- Controls ------------------------------------------------------------
+
+priv const CK_BUTTONS: [i64; 21] = [CK_REFRESH, CK_START, CK_PAUSE, CK_RESET, CK_SET, CK_ADD, CK_TAKE, CK_MINUTE_LESS, CK_TEN_LESS, CK_TEN_MORE,
+    CK_MINUTE_MORE, CK_BACK, CK_NEXT, CK_NEW, CK_SAVE, CK_DISCARD, CK_KEEP, CK_REMOVE, CK_OVERRUN, CK_REPEAT, CK_DISMISS]
+
+/// The title of a button now.
+priv fn clock_page_title(s: ClockPageState, tag: i64) -> freemix.ui.GuideText {
+    if tag != 0 && s.again == tag { return freemix.ui.guide_text("Press again", "Otra vez") }
+    match tag {
+        CK_REFRESH => freemix.ui.guide_text("Refresh", "Leer"),
+        CK_START => freemix.ui.guide_text("Start", "Iniciar"),
+        CK_PAUSE => freemix.ui.guide_text("Pause", "Pausar"),
+        CK_RESET => freemix.ui.guide_text("Reset", "Reiniciar"),
+        CK_SET => freemix.ui.guide_text("Set to", "Ajustar"),
+        CK_ADD => freemix.ui.guide_text("Add", "Sumar"),
+        CK_TAKE => freemix.ui.guide_text("Take off", "Restar"),
+        CK_MINUTE_LESS => freemix.ui.guide_text("−1 min", "−1 min"),
+        CK_TEN_LESS => freemix.ui.guide_text("−10 s", "−10 s"),
+        CK_TEN_MORE => freemix.ui.guide_text("+10 s", "+10 s"),
+        CK_MINUTE_MORE => freemix.ui.guide_text("+1 min", "+1 min"),
+        CK_BACK => freemix.ui.guide_text("‹", "‹"),
+        CK_NEXT => freemix.ui.guide_text("›", "›"),
+        CK_NEW => freemix.ui.guide_text("New clock", "Nuevo reloj"),
+        CK_SAVE => freemix.ui.guide_text("Save", "Guardar"),
+        CK_DISCARD => freemix.ui.guide_text("Discard", "Descartar"),
+        CK_KEEP => freemix.ui.guide_text("Keep mine", "Conservar"),
+        CK_REMOVE => freemix.ui.guide_text("Remove", "Quitar"),
+        CK_OVERRUN => freemix.ui.guide_text("Count past the end", "Seguir tras el final"),
+        CK_REPEAT => freemix.ui.guide_text("Repeat exactly", "Repetir igual"),
+        CK_DISMISS => freemix.ui.guide_text("Dismiss", "Olvidar"),
+        _ => freemix.ui.guide_text("", ""),
+    }
+}
+
+/// What a control does, for its tooltip and VoiceOver.
+priv fn clock_page_help(tag: i64) -> freemix.ui.GuideText {
+    match tag {
+        CK_REFRESH => freemix.ui.guide_text("Read the clocks again.", "Volver a leer los relojes."),
+        CK_START => freemix.ui.guide_text("Run the chosen timer at once.", "Poner en marcha al instante el temporizador elegido."),
+        CK_PAUSE => freemix.ui.guide_text("Hold the chosen timer at its value.", "Detener el temporizador elegido en su valor."),
+        CK_RESET => freemix.ui.guide_text("Return the timer to its start. Press twice while it runs.", "Devolver el temporizador al inicio. Pulsa dos veces si está en marcha."),
+        CK_SET => freemix.ui.guide_text("Set the timer to the typed time.", "Poner el temporizador en el tiempo escrito."),
+        CK_ADD => freemix.ui.guide_text("Add the typed time to the timer.", "Sumar al temporizador el tiempo escrito."),
+        CK_TAKE => freemix.ui.guide_text("Take the typed time off the timer.", "Restar al temporizador el tiempo escrito."),
+        CK_MINUTE_LESS => freemix.ui.guide_text("One minute less on the timer.", "Un minuto menos en el temporizador."),
+        CK_TEN_LESS => freemix.ui.guide_text("Ten seconds less on the timer.", "Diez segundos menos en el temporizador."),
+        CK_TEN_MORE => freemix.ui.guide_text("Ten seconds more on the timer.", "Diez segundos más en el temporizador."),
+        CK_MINUTE_MORE => freemix.ui.guide_text("One minute more on the timer.", "Un minuto más en el temporizador."),
+        CK_BACK => freemix.ui.guide_text("Previous clocks.", "Relojes anteriores."),
+        CK_NEXT => freemix.ui.guide_text("Next clocks.", "Relojes siguientes."),
+        CK_NEW => freemix.ui.guide_text("Fill in a new clock. Save adds it.", "Rellenar un reloj nuevo. Guardar lo añade."),
+        CK_SAVE => freemix.ui.guide_text("Save these settings to the show. Another way of counting resets the timer.", "Guardar estos ajustes en el proyecto. Otra forma de contar reinicia el temporizador."),
+        CK_DISCARD => freemix.ui.guide_text("Drop the unsaved settings.", "Descartar los ajustes sin guardar."),
+        CK_KEEP => freemix.ui.guide_text("Keep your settings over the ones that changed. Save sends them.", "Conservar tus ajustes frente a los que cambiaron. Guardar los envía."),
+        CK_REMOVE => freemix.ui.guide_text("Press twice. Removes the clock from the show.", "Pulsa dos veces. Quita el reloj del proyecto."),
+        CK_OVERRUN => freemix.ui.guide_text("The timer goes on after its end instead of stopping.", "El temporizador sigue tras su final en vez de pararse."),
+        CK_REPEAT => freemix.ui.guide_text("Send the same change with its first key. It is done at most once.", "Enviar el mismo cambio con su primera clave. Se hace una vez como máximo."),
+        CK_DISMISS => freemix.ui.guide_text("You have looked. Nothing is sent.", "Ya lo has revisado. No se envía nada."),
+        _ => freemix.ui.guide_text("", ""),
+    }
+}
+
+/// Control with Command, which no saved shortcut can use. Removing has no key.
+priv fn clock_page_menu(language: freemix.ui.GuideLanguage) -> Vec<MenuRow> {
+    [menu_row(freemix.ui.guide_text("Start Timer", "Iniciar temporizador").pick(language), CK_START, "s", 0x140000),
+        menu_row(freemix.ui.guide_text("Pause Timer", "Pausar temporizador").pick(language), CK_PAUSE, "u", 0x140000),
+        menu_row(freemix.ui.guide_text("Reset Timer", "Reiniciar temporizador").pick(language), CK_RESET, "x", 0x140000),
+        menu_row(freemix.ui.guide_text("Add One Minute", "Sumar un minuto").pick(language), CK_MINUTE_MORE),
+        menu_row(freemix.ui.guide_text("Take Off One Minute", "Restar un minuto").pick(language), CK_MINUTE_LESS),
+        menu_row(freemix.ui.guide_text("New Clock", "Nuevo reloj").pick(language), CK_NEW),
+        menu_row(freemix.ui.guide_text("Save Clock", "Guardar reloj").pick(language), CK_SAVE),
+        menu_row(freemix.ui.guide_text("Refresh Clocks", "Leer relojes").pick(language), CK_REFRESH)].to_vec()
+}
+
+/// For the window's Help. The need is only what to say: the page itself
+/// decides what is on.
+priv fn clock_page_guides(mut o: Vec<GuideEntry>) {
+    for row in [("clock.refresh", CK_REFRESH), ("clock.start", CK_START), ("clock.pause", CK_PAUSE), ("clock.reset", CK_RESET), ("clock.set", CK_SET), ("clock.add", CK_ADD),
+        ("clock.take", CK_TAKE), ("clock.minute.less", CK_MINUTE_LESS), ("clock.ten.less", CK_TEN_LESS), ("clock.ten.more", CK_TEN_MORE), ("clock.minute.more", CK_MINUTE_MORE),
+        ("clock.back", CK_BACK), ("clock.next", CK_NEXT), ("clock.new", CK_NEW), ("clock.save", CK_SAVE), ("clock.discard", CK_DISCARD), ("clock.keep", CK_KEEP),
+        ("clock.remove", CK_REMOVE), ("clock.overrun", CK_OVERRUN), ("clock.repeat", CK_REPEAT), ("clock.dismiss", CK_DISMISS)] {
+        let title = match row.1 {
+            CK_BACK => freemix.ui.guide_text("Previous clocks", "Relojes anteriores"),
+            CK_NEXT => freemix.ui.guide_text("Next clocks", "Relojes siguientes"),
+            _ => clock_page_title(ClockPageState {}, row.1),
+        }
+        let help = clock_page_help(row.1)
+        let need: GuideNeed = if clock_page_operates(row.1) { .Run }
+            else if row.1 == CK_NEW || row.1 == CK_SAVE || row.1 == CK_KEEP || row.1 == CK_REMOVE || row.1 == CK_OVERRUN { .Edit } else { .Open }
+        guide_add(mut o, row.0, row.1, 1, need, title.en, title.es, help.en, help.es)
+    }
+    guide_add(mut o, "clock.row", CK_ROW, CK_ROWS.to_i64(), .Open, "Clock {n}", "Reloj {n}", "Chooses this clock.", "Elige este reloj.")
+    guide_add(mut o, "clock.run", CK_ROW_RUN, CK_ROWS.to_i64(), .Run, "Start or pause clock {n}", "Iniciar o pausar el reloj {n}", "Runs or holds this timer at once.", "Pone en marcha o detiene este temporizador al instante.")
+}
+
+/// The fields and menus of the page.
+@derive(Copy, Eq, Show)
+priv enum ClockPageField { Amount, Name, Kind, Format, Preset, Limit, Offset, Input }
+
+priv const CK_FIELDS: [ClockPageField; 8] = [.Amount, .Name, .Kind, .Format, .Preset, .Limit, .Offset, .Input]
+
+/// The stable name of a field in the window's Help.
+priv fn clock_page_field_id(field: ClockPageField) -> str {
+    match field {
+        .Amount => "clock.amount", .Name => "clock.name", .Kind => "clock.kind", .Format => "clock.format",
+        .Preset => "clock.preset", .Limit => "clock.limit", .Offset => "clock.offset", .Input => "clock.input",
+    }
+}
+
+/// The spoken name of a field, and what to put in it.
+priv fn clock_page_field_text(field: ClockPageField) -> (freemix.ui.GuideText, freemix.ui.GuideText) {
+    match field {
+        .Amount => (freemix.ui.guide_text("Time for Set, Add and Take off", "Tiempo para Ajustar, Sumar y Restar"), freemix.ui.guide_text("A time such as 90, 1:30 or 1:05:00.", "Un tiempo como 90, 1:30 o 1:05:00.")),
+        .Name => (freemix.ui.guide_text("Clock name", "Nombre del reloj"), freemix.ui.guide_text("Titles show the clock by this name. Each name is used once.", "Los títulos muestran el reloj por este nombre. Cada nombre se usa una vez.")),
+        .Kind => (freemix.ui.guide_text("Kind of clock", "Tipo de reloj"), freemix.ui.guide_text("A timer, the time of day or the time left of a medium.", "Un temporizador, la hora del día o lo que queda de un medio.")),
+        .Format => (freemix.ui.guide_text("Clock format", "Formato del reloj"), freemix.ui.guide_text("How the time is written on screen.", "Cómo se escribe el tiempo en pantalla.")),
+        .Preset => (freemix.ui.guide_text("Start time", "Tiempo inicial"), freemix.ui.guide_text("Where the timer starts and Reset returns to.", "Donde empieza el temporizador y adonde vuelve al reiniciarlo.")),
+        .Limit => (freemix.ui.guide_text("End time", "Tiempo final"), freemix.ui.guide_text("Where a timer counting up ends. Empty for no end.", "Donde termina la cuenta adelante. Vacío para no terminar.")),
+        .Offset => (freemix.ui.guide_text("Offset from UTC", "Desfase de UTC"), freemix.ui.guide_text("For example +05:45. Daylight saving is not added.", "Por ejemplo +05:45. No se añade el horario de verano.")),
+        .Input => (freemix.ui.guide_text("Media input", "Entrada del medio"), freemix.ui.guide_text("Whose time left is shown. Program follows what is on air.", "De qué entrada se muestra el resto. Programa sigue lo que está al aire.")),
+    }
+}
+
+/// Whether a field belongs to the kind of clock in the form.
+priv fn clock_page_field_shown(kind: ClockFormKind, field: ClockPageField) -> bool {
+    match field {
+        .Preset => clock_form_timer(kind), .Limit => kind == .Up, .Offset => kind == .Day, .Input => kind == .Media, _ => true,
+    }
+}
+
+/// Why a control of the page is off, for the window's Help.
+priv fn clock_page_off(s: ClockPageState, data: ClockPageData, tag: i64) -> freemix.ui.GuideText {
+    match tag {
+        CK_BACK | CK_NEXT => return freemix.ui.guide_text("There are no more clocks that way.", "No hay más relojes en ese sentido."),
+        CK_REPEAT => return clock_page_unrepeatable(s, data),
+        CK_DISMISS => return if s.doubt.is_none() { freemix.ui.guide_text("No change is in doubt.", "Ningún cambio está en duda.") } else { freemix.ui.guide_text("Reading the clocks first.", "Antes se leen los relojes.") },
+        CK_DISCARD => return freemix.ui.guide_text("There are no unsaved settings.", "No hay ajustes sin guardar."),
+        CK_KEEP => return freemix.ui.guide_text("Your settings have no conflict.", "Tus ajustes no tienen ningún conflicto."),
+        _ => {}
+    }
+    if tag == CK_NEW || tag == CK_OVERRUN {
+        if clock_page_field_off(s, data) is .Some(why) { return why }
+        return if tag == CK_NEW { clock_page_reason("too_many_clocks") } else { freemix.ui.guide_text("Only a timer has an end.", "Solo un temporizador tiene final.") }
+    }
+    if clock_page_plan(s, data, tag) is .Err(bad) && !bad.en.is_empty() { return bad }
+    freemix.ui.guide_text("Not available now.", "No disponible ahora.")
+}
+
+/// Why the settings take no typing, or `None`.
+priv fn clock_page_field_off(s: ClockPageState, data: ClockPageData) -> Option<freemix.ui.GuideText> {
+    let why = clock_page_blocked(s, data)
+    if !why.en.is_empty() { return .Some(why) }
+    if !clock_page_edits(s.role) { return .Some(freemix.ui.guide_text("Only graphics or an administrator can edit clocks.", "Solo gráficos o un administrador puede editar relojes.")) }
+    if clock_page_drafted(s) is .Some(draft) {
+        return if draft.conflict { .Some(freemix.ui.guide_text("This clock changed since you typed. Keep yours or discard it.", "Este reloj cambió desde que escribiste. Conserva el tuyo o descártalo.")) } else { .None }
+    }
+    if s.draft.is_some() { return .Some(freemix.ui.guide_text("Another clock is not saved yet. Save or discard it first.", "Hay otro reloj sin guardar. Guárdalo o descártalo antes.")) }
+    .None
+}

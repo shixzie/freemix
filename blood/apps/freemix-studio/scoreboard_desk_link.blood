@@ -1,0 +1,605 @@
+namespace freemix_studio_main
+
+// The control session of the Scoreboard page: the titles, the fields of the
+// open one and the production clocks. Like the Plugins page it has a
+// connection of its own, whose worker owns the socket.
+//
+// Every command is written at most once. Its key comes from its token, so a
+// repeat that the operator asks for carries the first key and the server
+// answers with the first receipt. Nothing here says or keeps a line, the
+// credential or a message of the server.
+
+priv const SCORE_LINK_GREET_MS: u64 = 5_000
+/// The daemon sends a heartbeat every five seconds.
+priv const SCORE_LINK_SILENCE_MS: u64 = 16_000
+// Shorter than the page's own limit, so that the page hears it from here.
+priv const SCORE_LINK_COMMAND_MS: u64 = 8_000
+priv const SCORE_LINK_ASK_MS: u64 = 2_000
+// A running clock has no events, so it is read.
+priv const SCORE_LINK_POLL_MS: u64 = 500
+/// After an answer that cannot be used.
+priv const SCORE_LINK_REST_MS: u64 = 5_000
+priv const SCORE_LINK_HIDDEN_MS: u64 = 30_000
+priv const SCORE_LINK_ATTEMPTS: u64 = 8
+priv const SCORE_JOB_ROOM: u64 = 8
+priv const SCORE_FRAME_ROOM: u64 = 2
+
+/// From the window to the worker.
+@derive(Eq)
+priv enum ScoreLinkJob {
+    /// Whether the page is on screen or waits for an answer.
+    Show { visible: bool }
+    Open { title: u64 }
+    /// Read everything again, and connect again if that had stopped.
+    Refresh
+    /// `epoch` is that of the picture the order was made on.
+    Send { epoch: u64, order: ScoreOrder }
+}
+
+/// From the worker to the window. The answers belong to `data.epoch`.
+priv struct ScoreLinkFrame { data: ScorePageData, answers: Vec<PluginLinkAnswer> = [] }
+
+@derive(Copy, Eq)
+priv enum ScoreAsked { Titles, Title, Clocks }
+
+priv struct ScoreLinkAsk { id: str, about: ScoreAsked, at_ms: u64 }
+
+priv struct ScoreLinkSent { token: u64, id: str, until_ms: u64 }
+
+priv struct ScoreLink {
+    nonce: str
+    phase: PluginLinkPhase = .Idle
+    data: ScorePageData = ScorePageData { epoch: 1 }
+    wanted: bool = false
+    hidden_at: u64 = 0
+    stopped: bool = false
+    attempts: u64 = 0
+    retry_at: u64 = 0
+    began_at: u64 = 0
+    heard_at: u64 = 0
+    serial: u64 = 0
+    // A revision was missed or could not be read. Only a new connection helps.
+    resync: bool = false
+    input: u64 = 0
+    view: Option<freemix.protocol.TitleDeskView> = .None
+    // Pages read so far.
+    rows: Vec<freemix.protocol.TitleSummary> = []
+    listed: bool = false
+    clock_rows: Vec<freemix.protocol.ClockDeskRow> = []
+    clock_revision: u64 = 0
+    clocks_at: u64 = 0
+    // Nothing is asked before then.
+    rest_until: u64 = 0
+    ask: Option<ScoreLinkAsk> = .None
+    sent: Option<ScoreLinkSent> = .None
+    last_token: u64 = 0
+    // Kept until the window took them.
+    answers: Vec<PluginLinkAnswer> = []
+    changed: bool = true
+    // The transport keeps every sent line. A live session drops them at once,
+    // because the first one is the credential.
+    scrub: bool = true
+}
+
+/// `nonce` must be unique per process: it begins every retry key.
+priv fn new_score_link(nonce: str) -> ScoreLink { ScoreLink { nonce: nonce.clone() } }
+
+priv fn score_link_report(mut s: ScoreLink, token: u64, outcome: PluginDeskOutcome) {
+    s.answers.push(PluginLinkAnswer { token, outcome: outcome.clone() })
+    s.changed = true
+}
+
+// ---- Connection ----------------------------------------------------------
+
+priv fn score_link_write(s: ScoreLink, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+/// `stop`: trying again by itself would not help.
+priv fn score_link_offline(mut s: ScoreLink, en: str, es: str, now_ms: u64, stop: bool = false) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    // The new epoch tells the page that what was out is uncertain.
+    let epoch = if s.phase == .Live { s.data.epoch + 1 } else { s.data.epoch }
+    s.attempts += 1
+    s.stopped = stop || s.attempts >= SCORE_LINK_ATTEMPTS
+    s.retry_at = now_ms.saturating_add(500 * (1u64 << std.num.min(s.attempts, 5).to_u32()))
+    let problem = if s.stopped && !stop { freemix.ui.guide_text("${en} Press Refresh to try again.", "${es} Pulsa Leer para reintentar.") } else { freemix.ui.guide_text(en, es) }
+    s.data = ScorePageData { epoch, problem }
+    s.phase = .Idle
+    s.resync = false
+    s.ask = .None
+    s.sent = .None
+    s.answers = []
+    s.changed = true
+}
+
+priv fn score_link_lost(mut s: ScoreLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    score_link_offline(mut s, "The control connection was lost.", "Se perdió la conexión de control.", now_ms)
+}
+
+priv fn score_link_greet(mut s: ScoreLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.phase = .Greeting
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    // The control protocol is plaintext. Checked again where the credential
+    // leaves, whoever made the target.
+    if (try DeckTarget.open(target.endpoint, target.token)).is_err() {
+        return score_link_offline(mut s, "The scoreboard works only over local control.", "El marcador solo funciona con control local.", now_ms, true)
+    }
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() {
+        return score_link_offline(mut s, "The server's control port is unreachable.", "No se alcanza el puerto de control del servidor.", now_ms)
+    }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0", client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+    })) catch { _ => return score_link_offline(mut s, "Invalid handshake.", "Conexión no válida.", now_ms, true) }
+    if !score_link_write(s, "Bearer ${target.token}\n") || !score_link_write(s, hello) { score_link_lost(mut s, now_ms) }
+}
+
+/// Advances the session without waiting. Call it every few milliseconds.
+priv fn score_link_step(mut s: ScoreLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase == .Idle {
+        if !s.wanted || s.stopped || now_ms < s.retry_at { return }
+        score_link_greet(mut s, target, now_ms)
+    }
+    for _ in 0..PLUGIN_LINK_LINES {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch { _ => return score_link_lost(mut s, now_ms) }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            score_link_accept(mut s, text, now_ms)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            // The daemon closes a session with a bad credential without a reply.
+            if s.phase == .Greeting && s.data.server.is_none() {
+                return score_link_offline(mut s, "The server refused the control credential.", "El servidor rechazó la credencial de control.", now_ms, true)
+            }
+            return score_link_offline(mut s, "The server closed the scoreboard session.", "El servidor cerró la sesión del marcador.", now_ms)
+        }
+        break
+    }
+    if s.phase == .Idle { return }
+    if now_ms.saturating_sub(s.heard_at) >= SCORE_LINK_SILENCE_MS || (s.phase == .Greeting && now_ms.saturating_sub(s.began_at) >= SCORE_LINK_GREET_MS) {
+        return score_link_offline(mut s, "The server stopped responding.", "El servidor no responde.", now_ms)
+    }
+    if s.phase != .Live { return }
+    if s.sent is .Some(sent) && now_ms >= sent.until_ms { score_link_settle(mut s, .Unknown) }
+    if s.sent.is_some() { return }
+    if !s.wanted && now_ms.saturating_sub(s.hidden_at) >= SCORE_LINK_HIDDEN_MS {
+        score_link_offline(mut s, "", "", now_ms)
+        s.attempts = 0
+        s.stopped = false
+        return
+    }
+    if s.resync { return score_link_offline(mut s, "Reading the show again.", "Volviendo a leer el proyecto.", now_ms) }
+    score_link_ask(mut s, now_ms)
+}
+
+/// Ends the session. A command still out may be done.
+priv fn ScoreLink.close(mut s: ScoreLink) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    s.phase = .Idle
+    s.wanted = false
+    s.data = ScorePageData { epoch: s.data.epoch }
+    s.sent = .None
+    s.answers = []
+}
+
+// ---- Reading -------------------------------------------------------------
+
+// Shows the page what the view holds: a whole current title or nothing.
+priv fn score_link_publish(mut s: ScoreLink) {
+    s.data.title = .None
+    s.data.fault = .None
+    if s.view is .Some(view) {
+        s.data.title = view.state.clone()
+        s.data.fault = view.fault
+    }
+    s.changed = true
+}
+
+priv fn score_link_open(mut s: ScoreLink) {
+    s.view = .None
+    if s.ask is .Some(ask) && ask.about == .Title { s.ask = .None }
+    if s.input != 0 && s.data.server is .Some(server) { s.view = .Some(freemix.protocol.TitleDeskView.new(server, input_wire(s.input), s.data.revision)) }
+    score_link_publish(mut s)
+}
+
+priv fn score_link_relist(mut s: ScoreLink) {
+    s.listed = false
+    s.rows = []
+    if s.ask is .Some(ask) && ask.about == .Titles { s.ask = .None }
+}
+
+priv fn score_link_ask(mut s: ScoreLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if !s.wanted || now_ms < s.rest_until { return }
+    if s.ask is .Some(ask) {
+        if now_ms.saturating_sub(ask.at_ms) < SCORE_LINK_ASK_MS { return }
+        s.ask = .None
+    }
+    s.serial += 1
+    let id = "${s.nonce}-score-read-${s.serial}"
+    let about = ScoreAsked.Clocks
+    let message: Option<freemix.protocol.ClientMessage> = .None
+    if s.view is .Some(view) && view.next_query() is .Some(query) {
+        about = .Title
+        message = .Some(.TitleDeskRequest(freemix.protocol.TitleDeskRequest { request_id: id.clone(), query }))
+    } else if !s.listed {
+        about = .Titles
+        message = .Some(.TitleDeskRequest(freemix.protocol.TitleDeskRequest { request_id: id.clone(), query: .Index { offset: s.rows.len().to_u32() } }))
+    } else if now_ms >= s.clocks_at {
+        message = .Some(.ClockDeskRequest(freemix.protocol.ClockDeskRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone(), offset: s.clock_rows.len() }))
+    }
+    let .Some(ready) = message else { return }
+    let line = freemix.protocol.encode_client_line(ready) catch { _ => return }
+    s.ask = .Some(ScoreLinkAsk { id, about, at_ms: now_ms })
+    if !score_link_write(s, line) { score_link_lost(mut s, now_ms) }
+}
+
+// Whether `id` answers the question that is out, which is then settled.
+priv fn score_link_heard(mut s: ScoreLink, id: str) -> Option<ScoreAsked> {
+    if s.phase != .Live { return .None }
+    let .Some(ask) = s.ask.clone() else { return .None }
+    if ask.id != id { return .None }
+    s.ask = .None
+    .Some(ask.about)
+}
+
+priv fn score_link_unreadable(mut s: ScoreLink, now_ms: u64) {
+    s.rows = []
+    s.clock_rows = []
+    s.rest_until = now_ms.saturating_add(SCORE_LINK_REST_MS)
+    s.data.problem = freemix.ui.guide_text("The server's answer cannot be read.", "No se puede leer la respuesta del servidor.")
+    s.changed = true
+}
+
+priv fn score_link_title(mut s: ScoreLink, message: freemix.protocol.TitleDeskMessage, now_ms: u64) {
+    let .Some(about) = score_link_heard(mut s, message.request_id) else { return }
+    if (try message.validate()).is_err() || s.data.server != .Some(message.server.clone()) { return score_link_unreadable(mut s, now_ms) }
+    match message.reply {
+        .Index { offset, total, titles } if about == .Titles => {
+            if offset.to_u64() != s.rows.len() || (titles.is_empty() && s.rows.len() < total.to_u64()) {
+                // The list became shorter between two pages.
+                s.rows = []
+                s.rest_until = now_ms.saturating_add(SCORE_LINK_POLL_MS)
+                return
+            }
+            for row in titles { s.rows.push(row.clone()) }
+            if s.rows.len() < total.to_u64() { return }
+            s.listed = true
+            s.data.titles = .Some(s.rows.clone())
+            s.rows = []
+            s.changed = true
+        }
+        .Title { .. } | .Unavailable { .. } if about == .Title => {
+            let .Some(view) = s.view.clone() else { return }
+            if (try view.install(message)).is_err() { return score_link_unreadable(mut s, now_ms) }
+            // A template that is still loading has no event to wait for.
+            if view.fault is .Some(.NotReady) {
+                let _ = view.invalidate(message.server, message.revision)
+                s.rest_until = now_ms.saturating_add(SCORE_LINK_POLL_MS)
+                s.view = .Some(move view)
+                score_link_publish(mut s)
+                s.data.fault = .Some(.NotReady)
+                return
+            }
+            s.view = .Some(move view)
+            score_link_publish(mut s)
+        }
+        _ => score_link_unreadable(mut s, now_ms),
+    }
+}
+
+priv fn score_link_clocks(mut s: ScoreLink, page: freemix.protocol.ClockDeskResponse, now_ms: u64) {
+    if score_link_heard(mut s, page.request_id) != .Some(.Clocks) { return }
+    if (try page.validate()).is_err() { return score_link_unreadable(mut s, now_ms) }
+    // Halves of two readings must not be joined.
+    if page.offset != s.clock_rows.len() || (page.offset > 0 && page.current_revision != s.clock_revision) {
+        s.clock_rows = []
+        return
+    }
+    s.clock_revision = page.current_revision
+    for row in page.clocks { s.clock_rows.push(row.clone()) }
+    if page.next_offset().is_some() { return }
+    s.clocks_at = now_ms.saturating_add(SCORE_LINK_POLL_MS)
+    let rows: Option<Vec<freemix.protocol.ClockDeskRow>> = .Some(s.clock_rows.clone())
+    s.clock_rows = []
+    if s.data.clocks != rows || !s.data.problem.en.is_empty() { s.changed = true }
+    s.data.clocks = move rows
+    s.data.problem = freemix.ui.guide_text("", "")
+}
+
+/// What an event may have changed. One that is not known here may have
+/// changed anything.
+@derive(Copy, Eq, Show)
+priv enum ScoreTouch { Nothing, Clocks, Fields, All }
+
+priv fn score_link_touch(kind: str) -> ScoreTouch {
+    if kind == "title_changed" { return .Fields }
+    if kind == "clock_changed" || kind.starts_with("production_clock") { return .Clocks }
+    if plugin_link_apart(kind) || kind == "plugin_desk_changed" { return .Nothing }
+    match kind {
+        "switcher_event" | "strip_changed" | "bus_changed" | "master_changed" | "media_state_changed" | "media_list_item_changed" | "cue_fired"
+            | "cue_state_changed" | "cue_budget_exhausted" | "title_taken" | "title_off_air" | "title_playback_changed" | "input_frozen_changed"
+            | "shortcut_fired" | "script_started" | "script_fault" | "script_budget_exhausted" | "script_stopped" | "outcome" | "lock_changed" => .Nothing,
+        _ => .All,
+    }
+}
+
+priv fn score_link_commit(mut s: ScoreLink, batch: freemix.protocol.DurableEventBatch) {
+    if s.phase != .Live { return }
+    let revision = batch.cursor.revision
+    let server = batch.cursor.server
+    if s.data.server != .Some(server.clone()) || (try batch.validate()).is_err() || revision > s.data.revision + 1 {
+        s.resync = true
+        return
+    }
+    if revision <= s.data.revision { return }
+    s.data.revision = revision
+    s.changed = true
+    let view = s.view.clone()
+    let all = false
+    for event in batch.events {
+        match score_link_touch(event.event_type) {
+            .Nothing | .Fields => {}
+            .Clocks => s.clocks_at = 0
+            .All => { all = true }
+        }
+    }
+    if all {
+        s.clocks_at = 0
+        score_link_relist(mut s)
+        if view is .Some(old) {
+            let held = old.clone()
+            let _ = held.invalidate(server, revision)
+            view = .Some(move held)
+        }
+    }
+    // A title's own record comes with its fields and wins over that.
+    for event in batch.events {
+        if score_link_touch(event.event_type) != .Fields { continue }
+        let .Some(old) = view else { continue }
+        let held = old.clone()
+        let .Ok(.TitleChanged { change, .. }) = (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) else {
+            s.resync = true
+            return
+        }
+        if (try held.observe(server, revision, change)).is_err() { let _ = held.invalidate(server, revision) }
+        view = .Some(move held)
+    }
+    s.view = move view
+    score_link_publish(mut s)
+}
+
+// ---- Messages ------------------------------------------------------------
+
+priv fn score_link_accept(mut s: ScoreLink, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => {
+            if s.phase == .Greeting { return score_link_offline(mut s, "The server sent an invalid record.", "El servidor envió datos no válidos.", now_ms) }
+            s.resync = true
+            return
+        }
+    }
+    match move frame {
+        .CommandResult(result) => {
+            // Late answers to a first try find another ID here.
+            if s.sent is .Some(sent) && sent.id == freemix.client.command_result_id(result) { score_link_settle(mut s, plugin_link_outcome(result, false)) }
+        }
+        .Server(message) => match move message {
+            .HandshakeResponse(response) => {
+                if response.outcome is .Rejected { .. } { return score_link_offline(mut s, "The server rejected this Studio version.", "El servidor rechazó esta versión de Studio.", now_ms, true) }
+                if s.phase != .Greeting || s.data.server.is_some() || !(response.outcome is .Snapshot { .. }) { return score_link_offline(mut s, "Unexpected handshake.", "Conexión inesperada.", now_ms) }
+                let role = response.granted_role
+                if !role.allows_edit() && !role.allows_transition() {
+                    score_link_offline(mut s, "The scoreboard needs the graphics, operator or admin role.", "El marcador requiere el rol de gráficos, operador o administrador.", now_ms, true)
+                    s.data.role = .Some(role)
+                    return
+                }
+                s.data.role = .Some(role)
+                s.data.server = .Some(response.server.clone())
+                s.data.revision = response.current_revision
+            }
+            .Snapshot(snapshot) => {
+                if s.phase == .Live { return }
+                let known = s.data.server is .Some(server) && server.engine_identity() == snapshot.engine
+                if !known || s.data.revision != snapshot.revision { return score_link_offline(mut s, "Unexpected show state.", "Estado inesperado del proyecto.", now_ms) }
+                s.phase = .Live
+                s.data.online = true
+                s.data.problem = freemix.ui.guide_text("", "")
+                s.clocks_at = 0
+                s.clock_rows = []
+                s.rest_until = 0
+                score_link_relist(mut s)
+                score_link_open(mut s)
+            }
+            .DurableEventBatch(batch) => score_link_commit(mut s, batch),
+            .DurableGap(_) => { s.resync = true }
+            .Heartbeat(beat) => {
+                if s.data.server != .Some(beat.server.clone()) { return score_link_offline(mut s, "The server changed.", "El servidor cambió.", now_ms) }
+                if s.phase == .Live { s.attempts = 0 }
+                let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(freemix.protocol.HeartbeatAcknowledgementMessage {
+                    server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                })) catch { _ => return }
+                if !score_link_write(s, answer) { score_link_lost(mut s, now_ms) }
+            }
+            .TitleDesk(page) => score_link_title(mut s, page, now_ms),
+            .ClockDesk(page) => score_link_clocks(mut s, page, now_ms),
+            .Error(error) => {
+                if s.phase == .Greeting { return score_link_offline(mut s, "The server refused the scoreboard session.", "El servidor rechazó la sesión del marcador.", now_ms, true) }
+                let .Some(id) = error.request_id else { return }
+                let code = error.error.code
+                if s.sent is .Some(sent) && sent.id == id {
+                    // Only these are answered before the command is looked at.
+                    let certain = code == "resource_exhausted" || code == "permission_denied"
+                    return score_link_settle(mut s, if certain { PluginDeskOutcome.Refused { issue: code.clone() } } else { PluginDeskOutcome.Unknown })
+                }
+                let .Some(about) = score_link_heard(mut s, id) else { return }
+                s.rest_until = now_ms.saturating_add(SCORE_LINK_ASK_MS)
+                if code == "resource_exhausted" { return }
+                // The score can still be kept without the clocks.
+                if about == .Clocks {
+                    s.clocks_at = now_ms.saturating_add(SCORE_LINK_REST_MS)
+                    s.rest_until = 0
+                    s.clock_rows = []
+                    s.data.clocks = .None
+                } else { s.data.problem = freemix.ui.guide_text("The server cannot list its titles.", "El servidor no puede mostrar sus títulos.") }
+                s.changed = true
+            }
+            _ => (),
+        },
+    }
+}
+
+// ---- Work ----------------------------------------------------------------
+
+priv fn score_link_settle(mut s: ScoreLink, outcome: PluginDeskOutcome) {
+    let .Some(sent) = s.sent.take() else { return }
+    // Whatever became of it, the clock is read at once.
+    s.clocks_at = 0
+    score_link_report(mut s, sent.token, outcome)
+}
+
+priv fn score_link_send(mut s: ScoreLink, epoch: u64, order: ScoreOrder, now_ms: u64) needs { freemix.client.ClientTransport } {
+    // Made for a connection that broke. The page has it in doubt.
+    if epoch != s.data.epoch { return }
+    let token = order.token
+    // Sent already. Only the operator's own repeat may use a token again.
+    if !order.again && token <= s.last_token { return }
+    s.last_token = std.num.max(s.last_token, token)
+    if s.phase != .Live || s.sent.is_some() || s.resync { return score_link_report(mut s, token, .Unsent) }
+    let role = s.data.role ?? .Viewer
+    if !(if order.act is .Clock { .. } { role.allows_transition() } else { role.allows_edit() }) { return score_link_report(mut s, token, .Refused { issue: "permission_denied" }) }
+    let key = "${s.nonce}-score-${token}"
+    let id = key.clone()
+    if order.again {
+        // Its own ID, so that a late first answer is not taken for this one.
+        s.serial += 1
+        id = "${key}-r${s.serial}"
+    }
+    // The title's field revision and the clock's fingerprint are the guards.
+    // The show's own revision moves with every cut, which must not cost a point.
+    let message = freemix.protocol.ClientMessage.Command(freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: key, expected_revision: .None, deadline_ms: .None,
+        payload: match order.act { .Title { command } => .Title { operation: command.clone() }, .Clock { command } => .ProductionClock { operation: command.clone() } },
+    })
+    let line = freemix.protocol.encode_client_line(message) catch { _ => return score_link_report(mut s, token, .Unsent) }
+    s.sent = .Some(ScoreLinkSent { token, id, until_ms: now_ms.saturating_add(SCORE_LINK_COMMAND_MS) })
+    // Part of the line may have left.
+    if !score_link_write(s, line) { score_link_lost(mut s, now_ms) }
+}
+
+priv fn score_link_retry(mut s: ScoreLink, now_ms: u64) {
+    s.stopped = false
+    s.attempts = 0
+    s.retry_at = now_ms
+    s.data.problem = freemix.ui.guide_text("", "")
+}
+
+priv fn score_link_job(mut s: ScoreLink, job: ScoreLinkJob, now_ms: u64) needs { freemix.client.ClientTransport } {
+    match job {
+        .Show { visible } => {
+            if s.wanted && !visible { s.hidden_at = now_ms }
+            s.wanted = visible
+            if visible && s.phase == .Idle { score_link_retry(mut s, now_ms) }
+        }
+        .Open { title } => if title != s.input {
+            s.input = title
+            score_link_open(mut s)
+        },
+        .Refresh => if s.phase == .Idle { score_link_retry(mut s, now_ms) } else if s.phase == .Live {
+            s.rest_until = 0
+            s.clocks_at = 0
+            score_link_relist(mut s)
+            score_link_open(mut s)
+        },
+        .Send { epoch, order } => score_link_send(mut s, epoch, order, now_ms),
+    }
+    s.changed = true
+}
+
+/// Owns the session until `jobs` is closed. Run it beside `outputs_worker`.
+/// Nothing that still waits when the window closes is sent.
+priv fn score_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<ScoreLinkJob>, frames: std.sync.Channel<ScoreLinkFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = new_score_link(nonce)
+        defer s.close()
+        loop {
+            if jobs.is_closed() { return }
+            let now = std.sys.Clock.now() / 1_000_000
+            for _ in 0..SCORE_JOB_ROOM {
+                match jobs.try_recv() {
+                    .Ok(job) => score_link_job(mut s, job, now),
+                    .Err(.Closed) => return,
+                    .Err(.Empty) => break,
+                }
+            }
+            score_link_step(mut s, target, now)
+            // A frame without room is made again, with its answers.
+            if s.changed && frames.try_send(ScoreLinkFrame { data: s.data.clone(), answers: s.answers.clone() }) is .Ok(_) {
+                s.changed = false
+                s.answers = []
+            }
+            let rest: i64 = if s.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch { _ => return }
+        }
+    }
+}
+
+// ---- The window's side ---------------------------------------------------
+
+/// The Scoreboard page and what it knows of its session. Main thread.
+priv struct ScoreMount {
+    state: ScorePageState = ScorePageState {}
+    data: ScorePageData = ScorePageData {}
+    // What the worker was told.
+    told: bool = false
+    refused: u64 = 0
+    opened: u64 = 0
+}
+
+priv fn score_mount_take(mut m: ScoreMount, frame: ScoreLinkFrame) {
+    // Answers of a connection the page has not seen yet are for nobody.
+    if frame.data.epoch == m.data.epoch {
+        for answer in frame.answers {
+            if score_page_answer(mut m.state, answer.token, answer.outcome) && answer.outcome is .Refused { .. } | .Unsent | .Stale {
+                m.refused = m.refused.saturating_add(1)
+            }
+        }
+    }
+    m.data = frame.data.clone()
+}
+
+/// Call once per pass, also while another page is shown and before any press.
+priv fn score_mount_pull(mut m: ScoreMount, view: freemix.studio_admin.OutputView, visible: bool, now_ms: u64,
+    jobs: std.sync.Channel<ScoreLinkJob>, frames: std.sync.Channel<ScoreLinkFrame>) {
+    while frames.try_recv() is .Ok(frame) {
+        score_mount_take(mut m, frame)
+        // One frame at a time, so that no break between two is skipped.
+        score_page_sync(mut m.state, m.data, view, now_ms)
+    }
+    score_page_sync(mut m.state, m.data, view, now_ms)
+    let wanted = visible || m.state.flight.is_some()
+    if wanted != m.told && jobs.try_send(.Show { visible: wanted }) is .Ok(_) { m.told = wanted }
+    if m.state.title != m.opened && jobs.try_send(.Open { title: m.state.title }) is .Ok(_) { m.opened = m.state.title }
+}
+
+/// Hands over what a press returned. What finds no room is reported as not
+/// sent, and never waits for a later picture.
+priv fn score_mount_send(mut m: ScoreMount, order: Option<ScoreOrder>, jobs: std.sync.Channel<ScoreLinkJob>) {
+    let .Some(ready) = order else { return }
+    if jobs.try_send(.Send { epoch: m.data.epoch, order: ready.clone() }) is .Err(_) {
+        if score_page_answer(mut m.state, ready.token, .Unsent) { m.refused = m.refused.saturating_add(1) }
+    }
+}
+
+/// Preserve the last receipt before clearing private title text.
+priv fn score_mount_end(mut m: ScoreMount, frames: std.sync.Channel<ScoreLinkFrame>) -> bool {
+    while frames.try_recv() is .Ok(frame) { score_mount_take(mut m, frame) }
+    let left = m.state.flight.is_some() || m.state.doubt.is_some()
+    m = ScoreMount {}
+    left
+}

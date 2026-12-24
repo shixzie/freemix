@@ -1,0 +1,24 @@
+namespace freemix_studio_main
+
+test "project entry: the normal modes do not access project services" {
+    for args in [pc_args("--help"), pc_args("--demo"), pc_args("--project /s/a.freemix --window")] {
+        assert studio_project_request(args)? is .None
+    }
+    assert help_text().contains(project_help())
+    let create = studio_project_request(pc_args("project new /s/show.freemix --name Evening"))?
+    assert create is .Some(command) && command.action is .Run { task: .New { .. } }
+}
+
+test "project entry: invalid launch options are refused before recent projects can change" {
+    for options in ["--outputs --window", "--demo", "--help", "--project /s/b.freemix", "--live", "--url http://example.org"] {
+        assert (try studio_project_request(pc_args("project open /s/a.freemix --recent /u/r.json -- ${options}"))).is_err()
+    }
+    let .Some(call) = studio_project_request(pc_args("project open /s/a.freemix -- --outputs --lang es"))? else { assert false; return }
+    provide { PcDesk(0, true) } {
+        let result = run_project_command(call)
+        assert result.exit_code == 0
+        let .Run(opts) = parse_args(result.launch ?? [])? else { assert false; return }
+        assert opts.outputs && opts.project == .Some("/s/a.freemix") && opts.grants.is_empty()
+        assert opts.language == .Some(freemix.ui.guide_locale(.Es))
+    }
+}

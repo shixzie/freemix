@@ -1,0 +1,246 @@
+namespace freemix_studio_main
+
+// The worker's session and the page's port over the scripted in-memory
+// transport. `td_*` are the daemon's records from the replay session's tests:
+// its handshake is at revision 5 and its inputs go up to 6. The design's own
+// messages travel in lines of this file's making, because the shared unions are
+// not this page's business.
+
+@derive(Eq, std.Json)
+priv struct TpstOrder { id: str, revision: u64, command: freemix.protocol.TitleDesignCommand }
+
+priv layer TemplateWire.Tape: TemplateWire {
+    fn ask(request: freemix.protocol.TitleDesignRequest) -> Option<str> { .Some("TPQ ${std.json.encode(request)}\n") }
+    fn order(id: str, revision: u64, command: freemix.protocol.TitleDesignCommand) -> Option<str> {
+        .Some("TPO ${std.json.encode(TpstOrder { id: id.clone(), revision, command: command.clone() })}\n")
+    }
+    fn answer(line: str) -> Option<freemix.protocol.TitleDesignMessage> {
+        if !line.starts_with("TPA ") { return .None }
+        if (try std.json.decode<freemix.protocol.TitleDesignMessage>(line[4..line.len() - 1])) is .Ok(page) { .Some(page.clone()) } else { .None }
+    }
+}
+
+priv struct TpstRig { s: TplSession, port: TemplateBoardPort, now: u64 = 10_000, reads: u64 = 0 }
+
+// One pass of both sides, with the frames and jobs handed over directly.
+priv fn tpst_pass(mut r: TpstRig) needs { freemix.client.ClientTransport, TemplateWire } fails { freemix.studio_admin.AdminError } {
+    r.now += 50
+    template_board_session_step(mut r.s, td_target()?, r.now)
+    if r.s.changed {
+        template_board_port_take(mut r.port, template_board_session_frame(r.s))
+        r.s.changed = false
+        r.s.answers = []
+    }
+    tpl_sync(mut r.port.state, r.port.data)
+    if tpl_next(mut r.port.state) is .Some(request) { template_board_session_job(mut r.s, template_board_port_job(r.port, request), r.now) }
+}
+
+// One row for each page, so that every reading takes several.
+priv fn tpst_reply(query: freemix.protocol.TitleDesignQuery, sheet: freemix.protocol.TitleDesignSheet) -> freemix.protocol.TitleDesignReply {
+    let at = query.offset.to_u64()
+    let part = if query.at is .Some(revision) && revision != sheet.revision { freemix.protocol.TitleDesignPart.Overview } else { query.part }
+    if query.input.value != 5 { return .NotDesigned }
+    match part {
+        .Overview => if sheet.overview is .Some(o) { .Overview { overview: o.clone() } } else { .UnknownTitle },
+        .Elements => .Elements { offset: query.offset, rows: sheet.elements[at..at + 1].to_vec() },
+        .Fields => .Fields { offset: query.offset, rows: sheet.fields[at..at + 1].to_vec() },
+        .Groups => .Groups { offset: query.offset, rows: sheet.groups[at..at + 1].to_vec() },
+    }
+}
+
+// Answers every read with `sheet`. The orders among what was sent are returned.
+priv fn tpst_serve(mut r: TpstRig, sheet: freemix.protocol.TitleDesignSheet) -> Vec<TpstOrder> needs { freemix.client.ClientTransport, TemplateWire }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let orders: Vec<TpstOrder> = []
+    for _ in 0..16 {
+        tpst_pass(mut r)?
+        while freemix.client.ClientTransport.outbound_take() is .Some(line) {
+            if line.starts_with("Bearer ") { continue }
+            if line.starts_with("TPO ") {
+                if (try std.json.decode<TpstOrder>(line[4..line.len() - 1])) is .Ok(order) { orders.push(order.clone()) }
+                continue
+            }
+            if line.starts_with("TPQ ") {
+                let .Ok(ask) = (try std.json.decode<freemix.protocol.TitleDesignRequest>(line[4..line.len() - 1])) else { continue }
+                ask.validate()?
+                r.reads += 1
+                let page = freemix.protocol.TitleDesignMessage { request_id: ask.request_id.clone(), server: td_server(), input: ask.query.input, revision: sheet.revision,
+                    reply: tpst_reply(ask.query, sheet) }
+                freemix.client.ClientTransport.inject_inbound("TPA ${std.json.encode(page)}\n")?
+                continue
+            }
+            if freemix.protocol.decode_client_line(line)? is .TitleDeskRequest(ask) {
+                let rows = [5u64, 6].to_vec().map { id => freemix.protocol.TitleSummary { input: deck_wire(id), name: "Title ${id}", ready: true, field_revision: 0, fields: 0 } }
+                td_inject(.TitleDesk(freemix.protocol.TitleDeskMessage { request_id: ask.request_id.clone(), server: td_server(), revision: sheet.revision,
+                    reply: .Index { offset: 0, total: 2, titles: rows } }))?
+            }
+        }
+    }
+    orders
+}
+
+priv fn tpst_new() -> TpstRig {
+    let r = TpstRig { s: new_template_board_session("run1"), port: new_template_board_port(1) }
+    r.s.scrub = false
+    template_board_session_job(mut r.s, .Show { visible: true }, r.now)
+    r
+}
+
+priv fn tpst_open(role: freemix.protocol.Role) -> TpstRig needs { freemix.client.ClientTransport, TemplateWire }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = tpst_new()
+    tpst_pass(mut r)?
+    td_hello(role)?
+    let sent = tpst_serve(mut r, tplt_sheet(5))?
+    if !sent.is_empty() || r.port.state.source.is_none() { fail freemix.studio_admin.AdminError { message: "the page did not open quietly: ${template_board_hint(r.port.state, r.port.data, .En)}" } }
+    r
+}
+
+priv fn tpst_event(revision: u64, kind: str) -> freemix.protocol.ServerMessage {
+    .DurableEventBatch(freemix.protocol.DurableEventBatch { cursor: freemix.protocol.ResumeCursor { server: td_server(), revision },
+        events: [freemix.protocol.DurableEvent { sequence: 0, event_type: kind.clone(), payload: "{}" }] })
+}
+
+// Element 1 gets left edge 7. Returns the one order that leaves.
+priv fn tpst_apply(mut r: TpstRig, sheet: freemix.protocol.TitleDesignSheet) -> TpstOrder needs { freemix.client.ClientTransport, TemplateWire }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let _ = tpl_choose(mut r.port.state, .Element { id: 1 })
+    let _ = tpl_type(mut r.port.state, .X, "7")
+    tpl_press(mut r.port.state, TPL_APPLY, r.now)
+    tpl_press(mut r.port.state, TPL_APPLY, r.now)
+    let sent = tpst_serve(mut r, sheet)?
+    if sent.len() != 1 { fail freemix.studio_admin.AdminError { message: "${sent.len()} orders were sent: ${r.port.state.note}" } }
+    sent[0].clone()
+}
+
+test "template board: the session reads a title in pages and sends one order at its revision" {
+    provide { freemix.client.ClientTransport.Memory, TemplateWire.Tape } {
+        let idle = new_template_board_session("run0")
+        template_board_session_step(mut idle, td_target()?, 1)
+        assert !freemix.client.ClientTransport.is_connected()
+        let r = tpst_open(.Graphics)?
+        // The overview, three elements, two fields and a group.
+        assert r.reads == 7 && r.port.state.title == 5 && r.port.data.titles.len() == 2 && r.port.data.free_input == 7
+        assert r.port.state.desk is .Some(d) && d.sheet.elements.len() == 3 && d.can_edit()
+        let order = tpst_apply(mut r, tplt_sheet(5))?
+        assert order.revision == 5 && order.id.starts_with("run1-template-") && order.command.input().value == 5
+        td_answer(.Accepted { id: order.id, revision: 6, scheduled_frame: .None })?
+        tpst_pass(mut r)?
+        assert template_board_unsaved(r.port) && r.port.state.flight.is_some()
+        td_inject(tpst_event(6, "title_design_changed"))?
+        let next = tplt_sheet(6)
+        next.elements[0].x = 7
+        assert tpst_serve(mut r, next)?.is_empty()
+        assert !template_board_unsaved(r.port) && r.port.state.note.starts_with("Done") && tpl_slot_text(r.port.state, .X) == "7"
+        // Other work in the show moves the revision and reads nothing again.
+        let reads = r.reads
+        td_inject(td_program(7, 1))?
+        next.revision = 7
+        assert tpst_serve(mut r, next)?.is_empty() && r.reads == reads && r.port.state.source is .Some(same) && same.sheet.revision == 7
+    }
+}
+
+test "template board: pages of two revisions are never joined" {
+    provide { freemix.client.ClientTransport.Memory, TemplateWire.Tape } {
+        let r = tpst_open(.Admin)?
+        let stamp = r.s.stamp
+        td_inject(tpst_event(6, "title_design_changed"))?
+        // The server has already moved on, which this session has yet to hear.
+        let next = tplt_sheet(7)
+        next.elements[0].x = 70
+        assert tpst_serve(mut r, next)?.is_empty()
+        assert r.s.stamp == stamp && r.port.state.source is .Some(old) && old.sheet.revision == 5
+        td_inject(tpst_event(7, "title_design_changed"))?
+        assert tpst_serve(mut r, next)?.is_empty()
+        assert r.port.state.source is .Some(now) && now.sheet.revision == 7 && now.stamp == stamp + 1 && now.sheet.elements[0].x == 70
+        td_inject(td_program(10, 1))?
+        tpst_pass(mut r)?
+        assert r.s.resync
+    }
+}
+
+test "template board: a lost or uncertain answer is never sent again and the draft stays" {
+    provide { freemix.client.ClientTransport.Memory, TemplateWire.Tape } {
+        let r = tpst_open(.Graphics)?
+        let _ = tpst_apply(mut r, tplt_sheet(5))?
+        let epoch = r.port.epoch
+        assert template_board_keep_open(mut r.port, 10) && r.port.state.note.starts_with("UNCONFIRMED") && !template_board_keep_open(mut r.port, 20)
+        r.now += TPS_SEND_MS
+        tpst_pass(mut r)?
+        assert r.port.epoch == epoch + 1 && !r.port.data.online && tpl_drafted(r.port.state) && r.port.state.note.contains("unknown")
+        r.now += 1_000
+        tpst_pass(mut r)?
+        td_hello(.Graphics)?
+        assert tpst_serve(mut r, tplt_sheet(5))?.is_empty() && tpl_drafted(r.port.state) && tpl_refusal(r.port.state, TPL_APPLY).is_empty()
+        let order = tpst_apply(mut r, tplt_sheet(5))?
+        kst_reject(order.id, "internal", "commit outcome unknown")?
+        tpst_pass(mut r)?
+        assert !r.port.data.online && r.port.state.flight.is_none() && tpl_drafted(r.port.state)
+    }
+}
+
+test "template board: an order planned on another design is refused before it leaves" {
+    provide { freemix.client.ClientTransport.Memory, TemplateWire.Tape } {
+        let r = tpst_open(.Admin)?
+        let _ = tpl_choose(mut r.port.state, .Element { id: 3 })
+        tpl_press(mut r.port.state, TPL_NUDGE, r.now)
+        // The change arrives between the press and the sending.
+        td_inject(tpst_event(6, "title_design_changed"))?
+        let next = tplt_sheet(6)
+        next.elements[0].x = 70
+        assert tpst_serve(mut r, next)?.is_empty()
+        assert r.port.state.flight.is_none() && r.port.state.note.contains("changed first") && r.port.state.desk is .Some(d) && d.can_edit()
+        // One made before the connection broke is dropped.
+        let order = TplOrder { token: 1, title: 5, stamp: r.s.stamp, command: .Edit { input: deck_wire(5), edits: [.RemoveElement { id: 1 }] } }
+        template_board_session_job(mut r.s, .Send { epoch: r.s.epoch - 1, order }, r.now)
+        assert r.s.held.is_none()
+    }
+}
+
+test "template board: refusals are explained in both languages without the server's own words" {
+    provide { freemix.client.ClientTransport.Memory, TemplateWire.Tape } {
+        let r = tpst_open(.Admin)?
+        let order = tpst_apply(mut r, tplt_sheet(5))?
+        td_answer(.Rejected { id: order.id.clone(), code: "conflict", message: "secret /show/film.png", fields: [freemix.protocol.FieldIssue.new("input", "input_locked", "locked")],
+            current_revision: 5, retryable: false, reason: .None })?
+        tpst_pass(mut r)?
+        assert r.port.state.flight.is_none() && tpl_drafted(r.port.state) && r.port.state.note.contains("padlock") && r.port.data.online
+        let again = tpst_apply(mut r, tplt_sheet(5))?
+        assert again.id != order.id
+    }
+    for issue in ["revision_conflict", "permission_denied", "unknown_title", "title_not_loaded", "not_designed", "unsupported_design", "unknown_group", "unknown_element", "unknown_field",
+        "field_in_use", "no_picture_slot", "out_of_range", "design_too_large", "duplicate_input", "invalid_design", "project_locked", "input_locked"] {
+        assert tplt_both(tps_reason("conflict", issue)) && tps_reason("conflict", issue) != tps_reason("conflict", "other")
+    }
+}
+
+test "template board: template files, other roles and other hosts are told apart" {
+    provide { freemix.client.ClientTransport.Memory, TemplateWire.Tape } {
+        let r = tpst_open(.Admin)?
+        assert tpl_open(mut r.port.state, 6)
+        assert tpst_serve(mut r, tplt_sheet(5))?.is_empty()
+        assert r.port.state.desk.is_none() && tpl_refusal(r.port.state, TPL_ADD_TEXT) == TPL_NOT_DESIGNED && tpl_refusal(r.port.state, TPL_VALUES).is_empty() && tpl_refusal(r.port.state, TPL_NEW).is_empty()
+    }
+    provide { freemix.client.ClientTransport.Memory, TemplateWire.Tape } {
+        let r = tpst_new()
+        tpst_pass(mut r)?
+        td_hello(.Operator)?
+        assert tpst_serve(mut r, tplt_sheet(5))?.is_empty() && r.reads == 0 && r.port.data.refusal == TPL_ROLE
+        let far = new_template_board_session("run2")
+        template_board_session_job(mut far, .Show { visible: true }, 1)
+        template_board_session_step(mut far, DeckTarget { endpoint: "192.168.1.5:9100", token: "local-secret" }, 1)
+        assert far.stopped && !freemix.client.ClientTransport.is_connected() && !far.problem.contains("local-secret")
+    }
+}
+
+test "template board: a build without the messages says so and sends nothing" {
+    provide { freemix.client.ClientTransport.Memory } {
+        provide { TemplateWireOff } {
+            let r = tpst_new()
+            tpst_pass(mut r)?
+            td_hello(.Admin)?
+            assert tpst_serve(mut r, tplt_sheet(5))?.is_empty() && r.reads == 0
+            assert r.port.data.online && r.port.data.refusal == TPS_BUILD && template_board_reason(r.port, TPL_ADD_TEXT, "") == TPS_BUILD
+        }
+    }
+}

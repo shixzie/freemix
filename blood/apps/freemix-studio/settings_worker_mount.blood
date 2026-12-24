@@ -1,0 +1,313 @@
+namespace freemix_studio_main
+
+// The Settings page and what it knows of its worker. Main thread, and pure:
+// `settings_worker_pane.blood` has the controls and the channels. At most one
+// job is out. An answer counts only for the job and the choice it was made for.
+
+@derive(Copy, Eq, Show)
+priv enum SettingsLive {
+    /// Studio was started without a preferences file.
+    Absent
+    Unasked
+    Loading
+    Ready
+    Failed
+}
+
+/// The operator was asked about this file. Pressing Export again replaces it.
+@derive(Eq)
+priv struct SettingsConfirm { path: str, stamp: SettingsStamp, until_ms: u64 }
+
+priv const SETTINGS_CONFIRM_MS: u64 = 10_000
+
+priv struct SettingsMount {
+    desk: SettingsDesk = SettingsDesk {}
+    // As of the last pass, for the window's Help.
+    data: SettingsDeskData = SettingsDeskData {}
+    path: Option<str> = .None
+    live: SettingsLive = .Absent
+    prefs: freemix.studio.StudioPreferences = freemix.studio.StudioPreferences {}
+    // Loaded or saved, and not yet given to the window.
+    fresh: Option<freemix.studio.StudioPreferences> = .None
+    waiting: Option<SettingsTask> = .None
+    flight: Option<SettingsAsk> = .None
+    next_id: u64 = 1
+    confirm: Option<SettingsConfirm> = .None
+    epoch: u64 = 0
+    shown: bool = false
+    readonly: bool = false
+    leave_until: u64 = 0
+    /// How many saves and exports were certainly not made. It only grows.
+    refused: u64 = 0
+}
+
+/// `path` is the value of `--preferences`. `readonly` is a snapshot: it asks
+/// the worker for nothing and changes nothing.
+priv fn new_settings_mount(path: Option<str>, readonly: bool) -> SettingsMount {
+    let m = SettingsMount { path: path.clone(), readonly, live: if path.is_some() { .Unasked } else { .Absent } }
+    m.desk.busy = readonly
+    if readonly { m.desk.note = freemix.ui.guide_text("A snapshot changes nothing.", "Una captura no cambia nada.") }
+    m
+}
+
+priv fn settings_mount_idle(m: SettingsMount) -> bool { m.waiting.is_none() && m.flight.is_none() && !m.readonly }
+
+priv fn settings_mount_data(m: SettingsMount, view: freemix.studio_admin.OutputView) -> SettingsDeskData {
+    let d = settings_desk_data(view, m.prefs)
+    d.keeps = m.live == .Ready
+    d
+}
+
+priv fn settings_mount_say(mut m: SettingsMount, en: str, es: str) { m.desk.note = freemix.ui.guide_text(en, es) }
+
+priv fn settings_mount_queue(mut m: SettingsMount, task: SettingsTask) -> bool {
+    if !settings_mount_idle(m) { return false }
+    m.waiting = .Some(task.clone())
+    m.desk.busy = true
+    true
+}
+
+priv fn settings_mount_void(mut m: SettingsMount) {
+    m.desk.plan = .None
+    m.desk.run = .None
+    m.desk.lines = []
+    m.desk.page = 0
+}
+
+priv fn settings_mount_adopt(mut m: SettingsMount, prefs: freemix.studio.StudioPreferences) {
+    m.live = .Ready
+    m.prefs = prefs.clone()
+    m.fresh = .Some(prefs.clone())
+    // A preview was made against the old ones.
+    if m.desk.plan.is_some() && !settings_desk_running(m.desk) {
+        settings_mount_void(mut m)
+        m.desk.note = settings_start_note()
+    }
+}
+
+/// Preferences that were loaded or saved since the last call.
+priv fn settings_mount_fresh(mut m: SettingsMount) -> Option<freemix.studio.StudioPreferences> { m.fresh.take() }
+
+/// Saves preferences that the window itself changed. Start from the last ones
+/// of `settings_mount_fresh`. False: not now, try again on a later pass.
+priv fn settings_mount_remember(mut m: SettingsMount, next: freemix.studio.StudioPreferences) -> bool {
+    if m.live != .Ready || settings_desk_running(m.desk) { return false }
+    let .Some(path) = m.path.clone() else { return false }
+    if next.clamped() == m.prefs { return true }
+    let base = m.prefs.clone()
+    settings_mount_queue(mut m, .Save { path, base, next: next.clone(), imported: false })
+}
+
+// ---- Jobs ----------------------------------------------------------------
+
+/// The job to send now. Call `settings_mount_sent` once the channel took it.
+priv fn settings_mount_ask(m: SettingsMount) -> Option<SettingsAsk> {
+    if m.flight.is_some() || m.readonly { return .None }
+    let .Some(task) = m.waiting.clone() else { return .None }
+    .Some(SettingsAsk { id: m.next_id, task })
+}
+
+priv fn settings_mount_sent(mut m: SettingsMount, ask: SettingsAsk) {
+    m.flight = .Some(ask.clone())
+    m.waiting = .None
+    m.next_id += 1
+}
+
+priv fn settings_mount_work(mut m: SettingsMount, job: SettingsJob, now_ms: u64) {
+    let held = m.confirm.take()
+    let taken = false
+    match job {
+        .Open(path) => {
+            if !settings_absolute(path) {
+                settings_mount_say(mut m, "Give the full path of the file, from the first /.", "Escribe la ruta completa del archivo, desde la primera /.")
+                return
+            }
+            settings_mount_say(mut m, "Reading the file…", "Leyendo el archivo…")
+            taken = settings_mount_queue(mut m, .Open { path: path.clone() })
+        }
+        .Write { path, text, replace } => {
+            if !settings_absolute(path) {
+                settings_desk_refused(mut m.desk, "give the full path of the file")
+                return
+            }
+            let task: SettingsTask = .Create { path: path.clone(), text: text.clone() }
+            if held is .Some(c) && replace && c.path == path && now_ms <= c.until_ms {
+                task = .Replace { path: path.clone(), text: text.clone(), stamp: c.stamp }
+            }
+            taken = settings_mount_queue(mut m, task)
+        }
+        .Keep(prefs) => {
+            if m.path.clone() is .Some(path) && m.live == .Ready {
+                let base = m.prefs.clone()
+                taken = settings_mount_queue(mut m, .Save { path, base, next: prefs.clone(), imported: true })
+            }
+        }
+    }
+    if !taken {
+        settings_mount_miss(mut m)
+        settings_desk_refused(mut m.desk, "other file work is not done; try again")
+    }
+}
+
+priv fn settings_mount_miss(mut m: SettingsMount) { m.refused = m.refused.saturating_add(1) }
+
+/// Takes one answer. Whatever is not for the job that is out is dropped.
+priv fn settings_mount_take(mut m: SettingsMount, d: SettingsDeskData, reply: SettingsReply, now_ms: u64) {
+    let .Some(ask) = m.flight.clone() else { return }
+    if ask.id != reply.id { return }
+    m.flight = .None
+    m.desk.busy = m.readonly
+    let path = m.desk.choice.path.trim().clone()
+    if reply.answer is .Wrote(.Refused(_)) | .Wrote(.Exists(_)) | .Saved(.Refused(_)) | .Saved(.Changed(_)) { settings_mount_miss(mut m) }
+    match reply.answer {
+        .Loaded(.Ok(prefs)) => settings_mount_adopt(mut m, prefs),
+        .Loaded(.Err(why)) => {
+            m.live = .Failed
+            m.desk.note = freemix.ui.guide_text("Console settings are off: ${why}. Shortcuts can still be imported.", "Los ajustes de consola están desactivados: ${why}. Aún se pueden importar atajos.")
+        }
+        .Opened(read) => {
+            if settings_desk_running(m.desk) { return }
+            let same = ask.task is .Open { path: asked } && m.desk.choice.source == "file" && asked == path
+            if !same { settings_mount_say(mut m, "The choice changed while the file was read. Preview again.", "La elección cambió mientras se leía el archivo. Repite la vista previa.") }
+            else if !d.link.online || d.rows.len() != d.count { settings_mount_say(mut m, "The show is not all here. Preview again later.", "Falta parte del programa. Repite la vista previa más tarde.") }
+            else { settings_desk_opened(mut m.desk, d, read) }
+        }
+        .Wrote(.Done) => settings_mount_say(mut m, "Exported this console's settings.", "Ajustes de esta consola exportados."),
+        .Wrote(.Refused(why)) => settings_desk_refused(mut m.desk, why),
+        .Wrote(.Exists(stamp)) => {
+            let asked: str = match ask.task { .Create { path: at, .. } | .Replace { path: at, .. } => at.clone(), _ => "" }
+            if m.desk.choice.replace && asked == path {
+                m.confirm = .Some(SettingsConfirm { path, stamp, until_ms: now_ms.saturating_add(SETTINGS_CONFIRM_MS) })
+                settings_mount_say(mut m, "That file exists. Press Export again to replace it.", "Ese archivo existe. Pulsa Exportar otra vez para reemplazarlo.")
+            } else { settings_mount_say(mut m, "That file exists. Nothing was written. Tick Replace, or choose another name.", "Ese archivo existe. No se ha escrito nada. Marca Reemplazar o elige otro nombre.") }
+        }
+        .Saved(.Done(prefs)) => {
+            settings_mount_adopt(mut m, prefs)
+            if ask.task is .Save { imported: true, .. } { settings_mount_say(mut m, "Done. The console settings are saved.", "Hecho. Los ajustes de consola están guardados.") }
+        }
+        .Saved(.Changed(prefs)) => {
+            settings_mount_adopt(mut m, prefs)
+            settings_mount_say(mut m, "Another program changed the preferences, so the console settings were not saved. Try again.", "Otro programa cambió las preferencias, así que no se han guardado los ajustes de consola. Inténtalo otra vez.")
+        }
+        .Saved(.Refused(why)) => settings_desk_refused(mut m.desk, why),
+    }
+}
+
+// ---- Passes and presses --------------------------------------------------
+
+/// Once per pass on every page, after the answers were taken. The result is
+/// one shortcut edit to queue; without room call `settings_desk_unsent`.
+priv fn settings_mount_step(mut m: SettingsMount, view: freemix.studio_admin.OutputView, epoch: u64, shown: bool, now_ms: u64) -> Option<KeymapRequest> {
+    let entered = shown && !m.shown
+    m.shown = shown
+    m.data = settings_mount_data(m, view)
+    if m.readonly { return .None }
+    if epoch != m.epoch {
+        m.epoch = epoch
+        // Another project or connection: revisions mean nothing any more.
+        if settings_desk_running(m.desk) && m.desk.run.clone() is .Some(run) {
+            settings_mount_void(mut m)
+            m.desk.note = freemix.ui.guide_text("The connection or project changed. ${run.done} of ${run.commands.len()} shortcut edits saved; one more may be. Preview again.",
+                "Cambió la conexión o el proyecto. ${run.done} de ${run.commands.len()} cambios de atajos guardados; puede que uno más. Repite la vista previa.")
+        } else if m.desk.plan.is_some() {
+            settings_mount_void(mut m)
+            m.desk.note = settings_start_note()
+        }
+    }
+    if m.confirm.clone() is .Some(c) {
+        // A second press must be about the same file, seen on this page.
+        if !shown || now_ms > c.until_ms || !m.desk.choice.replace || m.desk.choice.path.trim() != c.path {
+            m.confirm = .None
+            m.desk.note = settings_start_note()
+        }
+    }
+    let running = settings_desk_running(m.desk)
+    if entered && m.live == .Failed && !running { m.live = .Unasked }
+    if m.live == .Unasked && !running && m.path.clone() is .Some(path) && settings_mount_queue(mut m, .Load { path }) { m.live = .Loading }
+    let d = m.data.clone()
+    let (request, job) = settings_desk_turn(mut m.desk, d, now_ms)
+    if job is .Some(work) { settings_mount_work(mut m, work, now_ms) }
+    request
+}
+
+priv fn settings_mount_press(mut m: SettingsMount, view: freemix.studio_admin.OutputView, tag: i64, now_ms: u64) {
+    if m.readonly { return }
+    if tag != SX_EXPORT { m.confirm = .None }
+    let d = settings_mount_data(m, view)
+    if settings_desk_press(mut m.desk, d, tag) is .Some(job) { settings_mount_work(mut m, job, now_ms) }
+}
+
+// ---- Closing -------------------------------------------------------------
+
+priv fn settings_task_writes(task: SettingsTask) -> bool { !(task is .Load { .. } | .Open { .. }) }
+
+/// Work that closing now could leave half done or unknown.
+priv fn settings_mount_pending(m: SettingsMount) -> bool {
+    if settings_desk_running(m.desk) { return true }
+    if m.waiting is .Some(task) && settings_task_writes(task) { return true }
+    m.flight is .Some(ask) && settings_task_writes(ask.task)
+}
+
+/// Like the other pages: true once, with a note, and false when the operator
+/// closes again soon. `now` is in nanoseconds.
+priv fn settings_mount_keep_open(mut m: SettingsMount, now: u64) -> bool {
+    if !settings_mount_pending(m) || now < m.leave_until { return false }
+    m.leave_until = now.saturating_add(CONFIRM_NS)
+    settings_mount_say(mut m, "Still saving. Wait, or close again to stop here.", "Aún se está guardando. Espera, o cierra otra vez para dejarlo aquí.")
+    true
+}
+
+/// Nothing leaves a snapshot waiting: it has no worker.
+priv fn settings_mount_reported(m: SettingsMount) -> bool { m.readonly || settings_mount_idle(m) }
+
+// ---- Help ----------------------------------------------------------------
+
+priv const SETTINGS_GUIDE_FIELDS: [str; 5] = ["settings.source", "settings.merge", "settings.path", "settings.name", "settings.replace"]
+
+priv fn settings_guide_entries(mut o: Vec<GuideEntry>) {
+    for row in [("settings.preview", SX_PREVIEW), ("settings.apply", SX_APPLY), ("settings.export", SX_EXPORT), ("settings.stop", SX_STOP),
+        ("settings.back", SX_BACK), ("settings.next", SX_MORE)] {
+        let title = match row.1 {
+            SX_APPLY => freemix.ui.guide_text("Apply import", "Aplicar importación"),
+            SX_EXPORT => freemix.ui.guide_text("Export console settings", "Exportar ajustes de consola"),
+            SX_STOP => freemix.ui.guide_text("Stop import", "Detener importación"),
+            SX_BACK => freemix.ui.guide_text("Previous report lines", "Líneas anteriores del informe"),
+            SX_MORE => freemix.ui.guide_text("Next report lines", "Líneas siguientes del informe"),
+            _ => settings_desk_title(row.1),
+        }
+        let help = settings_desk_help(row.1)
+        // Applying console settings alone needs no permission of the show.
+        guide_add(mut o, row.0, row.1, 1, .Open, title.en, title.es, help.en, help.es)
+    }
+}
+
+priv fn settings_guide_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "settings.source", .Open, "Import from", "Importar de", "A settings file, or starter shortcuts for this show's inputs.", "Un archivo de ajustes, o atajos iniciales para las entradas de este programa.")
+    guide_field(mut o, "settings.merge", .Open, "Conflicts", "Conflictos", "What happens where the file and yours differ.", "Qué pasa donde el archivo y lo tuyo difieren.")
+    guide_field(mut o, "settings.path", .Open, "Settings file", "Archivo de ajustes", "Full path of the file to import or export.", "Ruta completa del archivo que se importa o exporta.")
+    guide_field(mut o, "settings.name", .Open, "Name in the exported file", "Nombre en el archivo exportado", "Shown to whoever imports it.", "Lo ve quien lo importe.")
+    guide_field(mut o, "settings.replace", .Open, "Replace the file", "Reemplazar el archivo", "Lets Export ask to replace a file that exists.", "Permite que Exportar pregunte si reemplaza un archivo que existe.")
+}
+
+/// Why a control is off. `tag` is 0 for a field.
+priv fn settings_guide_off(m: SettingsMount, tag: i64) -> freemix.ui.GuideText {
+    let s = m.desk
+    if m.readonly { return freemix.ui.guide_text("A snapshot changes nothing.", "Una captura no cambia nada.") }
+    if tag == SX_BACK || tag == SX_MORE { return freemix.ui.guide_text("There are no more lines that way.", "No hay más líneas en ese sentido.") }
+    if tag == SX_STOP { return freemix.ui.guide_text("No import is running.", "No hay ninguna importación en curso.") }
+    if settings_desk_running(s) { return freemix.ui.guide_text("An import is running. Wait, or stop it.", "Hay una importación en curso. Espera o detenla.") }
+    if s.busy { return freemix.ui.guide_text("Waiting for file work.", "Esperando a los archivos.") }
+    if tag == SX_EXPORT && !m.data.keeps {
+        return if m.live == .Absent { freemix.ui.guide_text("Start Studio with --preferences and a full path to use console settings.", "Inicia Studio con --preferences y una ruta completa para usar los ajustes de consola.") }
+            else { freemix.ui.guide_text("The preferences could not be read. Open this page again to retry.", "No se han podido leer las preferencias. Vuelve a abrir esta página para reintentar.") }
+    }
+    if tag == SX_APPLY {
+        return if s.plan is .Some(plan) && !plan.ready { freemix.ui.guide_text("The preview has conflicts. Choose whose settings win.", "La vista previa tiene conflictos. Elige qué ajustes ganan.") }
+            else { freemix.ui.guide_text("Preview an import with changes first.", "Haz antes la vista previa de una importación con cambios.") }
+    }
+    if tag == SX_PREVIEW && !m.data.link.online { return freemix.ui.guide_text("Waiting for the daemon.", "Esperando al servicio.") }
+    if tag == SX_PREVIEW || tag == SX_EXPORT { return freemix.ui.guide_text("Type the full path of the file.", "Escribe la ruta completa del archivo.") }
+    freemix.ui.guide_text("Not available now.", "No disponible ahora.")
+}
+
+priv fn settings_guide_reason(m: SettingsMount, tag: i64) -> str { guide_joined(settings_guide_off(m, tag)) }

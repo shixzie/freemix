@@ -1,0 +1,187 @@
+namespace freemix_studio_main
+
+// The AppKit side of the eight authoring pages: builds them, reads their
+// controls, hands them presses, and runs one pass of each. Main thread only.
+
+priv struct AuthorPanes {
+    grades: GradeBoardPane
+    dsp: DspBoardPane
+    triggers: TriggerBoardPane
+    overlays: OverlayBoardPane
+    highlights: HighlightsPane
+    cues: CaPane
+    lists: ListBoardPane
+    templates: TemplateBoardPane
+    // The page of the last pass.
+    page: WindowPage = .Controls
+}
+
+priv fn author_root(b: Board, page: WindowPage) -> Ref { b.natives[page_index(page) - NATIVE_FIRST] }
+
+/// Fills the empty pages that `build_board` made for these eight.
+priv fn build_author_panes(b: Board) -> AuthorPanes needs { OutputKit } {
+    AuthorPanes {
+        grades: build_grade_board_pane(author_root(b, .Grades), b.picks),
+        dsp: build_dsp_board_pane(author_root(b, .Dsp), b.picks),
+        triggers: build_trigger_board_pane(author_root(b, .Triggers), b.picks),
+        overlays: build_overlay_board_pane(author_root(b, .Overlays), b.picks),
+        highlights: build_highlights_pane(author_root(b, .Highlights), b.picks),
+        cues: build_ca_pane(author_root(b, .CueAuthor), b.picks),
+        lists: build_list_board_pane(author_root(b, .MediaLists), b.picks),
+        templates: build_template_board_pane(author_root(b, .Templates), b.picks),
+    }
+}
+
+/// Follows the window's language. The next paint rewrites every text.
+priv fn author_language(mut p: AuthorPanes, lang: freemix.ui.GuideLanguage) {
+    grade_board_language(mut p.grades, lang)
+    dsp_board_language(mut p.dsp, lang)
+    trigger_board_language(mut p.triggers, lang)
+    overlay_board_language(mut p.overlays, lang)
+    highlights_language(mut p.highlights, lang)
+    ca_language(mut p.cues, lang)
+    list_board_language(mut p.lists, lang)
+    template_board_language(mut p.templates, lang)
+}
+
+/// Takes what was typed on `page` since its last paint. Call it for the page
+/// on screen before `author_keep_open`. Other pages are left alone.
+priv fn author_collect(mut p: AuthorPanes, mut n: AuthorState, page: WindowPage) needs { OutputKit } {
+    match page {
+        .Grades => grade_board_collect(mut p.grades, mut n.grades.state),
+        .Dsp => dsp_board_collect(mut p.dsp, mut n.dsp),
+        .Triggers => trigger_board_collect(mut p.triggers, mut n.triggers.state, n.triggers.data),
+        .Overlays => overlay_board_collect(mut p.overlays, mut n.overlays.state),
+        .Highlights => highlights_collect(mut p.highlights, mut n.highlights.state),
+        .CueAuthor => ca_collect(mut p.cues, mut n.cues.state, n.cues.link.data),
+        .MediaLists => list_board_collect(mut p.lists, mut n.lists.state),
+        .Templates => template_board_collect(mut p.templates, mut n.templates.state),
+        _ => {}
+    }
+}
+
+/// Offers a window event to the page on screen before AppKit. True: it was
+/// used and must not be sent on.
+priv fn author_event(mut p: AuthorPanes, mut n: AuthorState, page: WindowPage, win: Ref, app: Ref, event: Ref) -> bool needs { OutputKit } {
+    if page != .Templates { return false }
+    let used = template_board_event(mut p.templates, mut n.templates.state, win, app, event)
+    author_follow(mut n.template_log, author_template_out(n.templates.state))
+    used
+}
+
+/// Handles the tag of a pressed control or menu item. `page` is the page on
+/// screen: a tag of any other page does nothing here, because a press only
+/// counts for what was painted. `now` is in nanoseconds.
+priv fn author_pressed(mut p: AuthorPanes, mut n: AuthorState, view: freemix.studio_admin.OutputView, page: WindowPage, tag: i64, now: u64, w: AuthorChannels)
+    needs { OutputKit } {
+    if author_tag_page(tag) != .Some(page) { return }
+    let now_ms = now / 1_000_000
+    match page {
+        // These two send with the next pass.
+        .Grades => {
+            grade_board_button(mut p.grades, mut n.grades.state, tag, now)
+            author_follow(mut n.grade_log, author_grade_out(n.grades.state))
+        }
+        .Templates => {
+            template_board_button(mut p.templates, mut n.templates.state, tag, now)
+            author_follow(mut n.template_log, author_template_out(n.templates.state))
+        }
+        .Dsp => {
+            // The page names inputs by what the window knows now.
+            n.dsp.data.stage = dsp_board_stage(view)
+            let old = n.dsp.state.tokens
+            dsp_board_pressed(mut p.dsp, mut n.dsp, tag, now_ms, w.dsp_jobs)
+            author_pushed(mut n.dsp_log, author_made(old, n.dsp.state.tokens), author_dsp_out(n.dsp.state))
+        }
+        .Triggers => {
+            let old = n.triggers.state.tokens
+            trigger_board_pressed(mut p.triggers, mut n.triggers, tag, now_ms, w.trigger_jobs)
+            let made = author_made(old, n.triggers.state.tokens)
+            let (edit, arm) = (author_trigger_out(n.triggers.state), author_arm_out(n.triggers.state))
+            // One number serves both kinds, so only one of the two is new.
+            author_pushed(mut n.trigger_log, if made == arm { 0 } else { made }, edit)
+            author_follow(mut n.arm_log, arm)
+        }
+        .Overlays => {
+            let old = n.overlays.state.tokens
+            overlay_board_pressed(mut p.overlays, mut n.overlays, tag, now_ms, w.overlay_jobs)
+            author_pushed(mut n.overlay_log, author_made(old, n.overlays.state.tokens), author_overlay_out(n.overlays.state))
+        }
+        .Highlights => {
+            let old = n.highlights.state.tokens
+            highlights_pressed(mut p.highlights, mut n.highlights, tag, now_ms, w.highlight_jobs)
+            author_pushed(mut n.highlight_log, author_made(old, n.highlights.state.tokens), author_highlight_out(n.highlights.state))
+        }
+        .CueAuthor => {
+            let old = n.cues.state.tokens
+            let send = ca_pressed(mut p.cues, mut n.cues, tag, now_ms)
+            author_cue_send(mut n.cues, n.cue_port, send, now_ms, w.cue_jobs)
+            if tag == CA_REFRESH { let _ = w.cue_jobs.try_send(.Refresh) }
+            author_pushed(mut n.cue_log, author_made(old, n.cues.state.tokens), author_cue_out(n.cues.state))
+        }
+        .MediaLists => {
+            let old = n.lists.state.tokens
+            list_board_pressed(mut p.lists, mut n.lists, tag, now_ms, w.list_jobs)
+            // Exporting reads. That it was not sent is no lost change.
+            let made = if tag == LB_EXPORT { 0 } else { author_made(old, n.lists.state.tokens) }
+            author_pushed(mut n.list_log, made, author_list_out(n.lists.state))
+        }
+        _ => {}
+    }
+}
+
+/// The token that a press counted up to, or 0 if it made no change.
+priv fn author_made(old: u64, now: u64) -> u64 { if now > old { now } else { 0 } }
+
+/// One pass of all eight, after `native_pass`. A hidden page asks for nothing
+/// new, but a change that is out is followed to its end. `now` is in
+/// nanoseconds.
+priv fn author_pass(mut p: AuthorPanes, mut n: AuthorState, page: WindowPage, view: freemix.studio_admin.OutputView, sight: MediaSight, now: u64, w: AuthorChannels)
+    needs { OutputKit } {
+    let now_ms = now / 1_000_000
+    let seen = sight.seen
+    if p.page != page {
+        // What was typed last is a draft before the page is forgotten.
+        let left = p.page
+        author_collect(mut p, mut n, left)
+        if left == .Templates { template_board_release(mut n.templates.state) }
+        p.page = page
+    }
+
+    author_hear_grades(mut n, w)
+    let grade_waits = n.grades.state.pending.is_some()
+    grade_board_turn(mut p.grades, mut n.grades, seen && page == .Grades, now, w.grade_jobs, w.grade_seen)
+    // It left the page, and the worker had no room for it.
+    if grade_waits && n.grades.state.flight.is_none() { n.grade_log.fate = .Some(.Refused) }
+
+    let stage = if (seen && page == .Dsp) || n.dsp.told { dsp_board_stage(view) } else { n.dsp.data.stage.clone() }
+    author_hear_dsp(mut n, w)
+    dsp_board_turn(mut p.dsp, mut n.dsp, seen && page == .Dsp, stage, now_ms, w.dsp_jobs, w.dsp_seen)
+
+    author_hear_triggers(mut n, w)
+    trigger_board_turn(mut p.triggers, mut n.triggers, seen && page == .Triggers, now_ms, w.trigger_jobs, w.trigger_seen)
+
+    author_hear_overlays(mut n, w)
+    overlay_board_turn(mut p.overlays, mut n.overlays, seen && page == .Overlays, now_ms, w.overlay_jobs, w.overlay_seen)
+
+    let names: Vec<(u64, str)> = if seen && (page == .Highlights || page == .CueAuthor) { media_names(view) } else { [] }
+    author_hear_highlights(mut n, w)
+    highlights_turn(mut p.highlights, mut n.highlights, seen && page == .Highlights, names, now_ms, w.highlight_jobs, w.highlight_seen)
+
+    let editing = seen && page == .CueAuthor
+    // Typed for what was painted, so it is read before the news arrives.
+    if editing { author_collect(mut p, mut n, .CueAuthor) }
+    author_hear_cues(mut n, w, editing, now_ms)
+    let send = ca_turn(mut p.cues, mut n.cues, editing, now_ms, names.view_of())
+    author_cue_send(mut n.cues, n.cue_port, send, now_ms, w.cue_jobs)
+
+    author_hear_lists(mut n, w)
+    list_board_turn(mut p.lists, mut n.lists, seen && page == .MediaLists, now_ms, w.list_jobs, w.list_seen)
+
+    author_hear_templates(mut n, w)
+    let template_waits = n.templates.state.pending.is_some()
+    template_board_turn(mut p.templates, mut n.templates, seen && page == .Templates, now, w.template_jobs, w.template_seen)
+    if template_waits && n.templates.state.flight.is_none() { n.template_log.fate = .Some(.Refused) }
+
+    author_follow_all(mut n)
+}

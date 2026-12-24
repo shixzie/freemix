@@ -1,0 +1,41 @@
+namespace freemix_studio_main
+
+// A freeze is a request. These tell a picture that is held from one that is
+// not, in the roster and in the line under the selected input.
+
+priv fn input_freeze_state(view: freemix.studio_admin.OutputView, input: u64) -> freemix.protocol.InputFreeze {
+    freemix.protocol.input_freeze(view.frozen_inputs.contains(input), view.freezes, input_wire(input))
+}
+
+/// For the roster's state column, beside its other short words. "" when live.
+priv fn freeze_state_text(state: freemix.protocol.InputFreeze) -> str {
+    match state {
+        .Live => "",
+        .Held => "FROZEN",
+        .Requested => "FROZEN (not confirmed)",
+        .Declined(.OverBudget) => "FREEZE FAILED: no memory",
+        .Declined(.SourceMissing) => "FREEZE FAILED: no picture",
+        .Declined(.Revoked) => "FREEZE LOST: guest withdrew",
+        .Declined(.NotHeld) => "FREEZE FAILED",
+    }
+}
+
+/// Why the selected input does not show the picture it was frozen on, and
+/// what the operator can do about it.
+priv fn freeze_refusal_text(state: freemix.protocol.InputFreeze) -> Option<freemix.ui.GuideText> {
+    let .Declined(reason) = state else { return .None }
+    .Some(match reason {
+        .OverBudget => freemix.ui.guide_text(
+            "Not frozen: the held pictures use all their memory. Unfreeze another input to make room. The sound is muted.",
+            "Sin congelar: las imágenes retenidas ocupan toda su memoria. Descongela otra entrada. El sonido está silenciado."),
+        .SourceMissing => freemix.ui.guide_text(
+            "Not frozen: this input has no picture yet. Check its source. The sound is muted.",
+            "Sin congelar: esta entrada aún no tiene imagen. Revisa su fuente. El sonido está silenciado."),
+        .Revoked => freemix.ui.guide_text(
+            "The guest in the frozen picture left or withdrew permission. To hold the current picture, unfreeze and freeze again.",
+            "El invitado de la imagen congelada salió o retiró su permiso. Para fijar la imagen actual, descongela y congela otra vez."),
+        .NotHeld => freemix.ui.guide_text(
+            "Not frozen: FreeMix could not hold this picture. The sound is muted.",
+            "Sin congelar: FreeMix no pudo retener esta imagen. El sonido está silenciado."),
+    })
+}

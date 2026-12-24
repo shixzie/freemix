@@ -1,0 +1,102 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Settings page. Main thread only. The host builds it
+// in an empty page that fills the window.
+
+priv struct SettingsPane {
+    root: Ref
+    lang: freemix.ui.GuideLanguage = .En
+    named: Option<freemix.ui.GuideLanguage> = .None
+    source: Picker<str>
+    merge: Picker<str>
+    path: Ref
+    name: Ref
+    replace: Ref
+    lines: Vec<TextLine>
+    note: TextLine
+    buttons: Vec<(i64, Ref)>
+}
+
+priv fn build_settings_pane(root: Ref, picks: Ref) -> SettingsPane needs { OutputKit } {
+    let source = picker<str>(root, "Import from", "A settings file, or starter shortcuts for this show's inputs.", 16.0, 66.0, 316.0)
+    let merge = picker<str>(root, "Conflicts", "What happens where the file and yours differ.", 340.0, 66.0, 320.0)
+    let path = input_field(root, "Settings file", "Full path of a .fmsettings or .fmshortcuts file.", 20.0, 102.0, 636.0)
+    let name = input_field(root, "Name in the exported file", "Shown to whoever imports it.", 20.0, 134.0, 300.0)
+    let replace = check_box(root, picks, "Replace the file if it exists", spot(340.0, 134.0, 316.0, 22.0))
+    let buttons: Vec<(i64, Ref)> = []
+    let x = 15.0
+    for tag in SX_FIRST..=SX_LAST {
+        let w = if tag == SX_PREVIEW { 140.0 } else { 102.0 }
+        buttons.push((tag, push_button(root, picks, "", tag, spot(x, 166.0, w, 28.0))))
+        x += w
+    }
+    let note = text_line(root, 20.0, 204.0, 640.0, true)
+    let lines: Vec<TextLine> = []
+    for i in 0..SX_LINES { lines.push(text_line(root, 20.0, 232.0 + i.to_f64() * 24.0, 640.0)) }
+    SettingsPane { root, source: move source, merge: move merge, path, name, replace, lines: move lines, note, buttons: move buttons }
+}
+
+priv fn settings_pane_language(mut p: SettingsPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+priv fn settings_pane_names(mut p: SettingsPane, s: SettingsDesk) needs { OutputKit } {
+    if p.named == .Some(p.lang) { return }
+    p.named = .Some(p.lang)
+    let sources: Vec<(str, str)> = [
+        ("file", freemix.ui.guide_text("Settings file", "Archivo de ajustes").pick(p.lang)),
+        ("take", freemix.ui.guide_text("Starter: 1–9 cut to inputs", "Inicial: 1–9 cortan a las entradas").pick(p.lang)),
+        ("fade", freemix.ui.guide_text("Starter: Shift+1–9 fade to inputs", "Inicial: Mayús+1–9 funden a las entradas").pick(p.lang)),
+        ("overlays", freemix.ui.guide_text("Starter: Option+1–8 overlays", "Inicial: Opción+1–8 superposiciones").pick(p.lang)),
+        ("media", freemix.ui.guide_text("Starter: P, O, R media", "Inicial: P, O, R medios").pick(p.lang)),
+    ]
+    let merges: Vec<(str, str)> = [
+        ("stop", freemix.ui.guide_text("Stop on any conflict", "Parar si hay un conflicto").pick(p.lang)),
+        ("mine", freemix.ui.guide_text("Keep mine", "Conservar lo mío").pick(p.lang)),
+        ("file", freemix.ui.guide_text("The file wins", "Gana el archivo").pick(p.lang)),
+    ]
+    fill_picker(mut p.source, sources)
+    pick_value(p.source, s.choice.source)
+    fill_picker(mut p.merge, merges)
+    pick_value(p.merge, s.choice.merge)
+    OutputKit.speak(p.source.view, words(freemix.ui.guide_text("Import from", "Importar de").pick(p.lang)))
+    OutputKit.tip(p.source.view, words(freemix.ui.guide_text("A settings file, or starter shortcuts for this show's inputs.", "Un archivo de ajustes, o atajos iniciales para las entradas de este programa.").pick(p.lang)))
+    OutputKit.speak(p.merge.view, words(freemix.ui.guide_text("Conflicts", "Conflictos").pick(p.lang)))
+    OutputKit.tip(p.merge.view, words(freemix.ui.guide_text("What happens where the file and yours differ.", "Qué pasa donde el archivo y lo tuyo difieren.").pick(p.lang)))
+    OutputKit.speak(p.path, words(freemix.ui.guide_text("Settings file", "Archivo de ajustes").pick(p.lang)))
+    OutputKit.tip(p.path, words(freemix.ui.guide_text("Full path of a .fmsettings or .fmshortcuts file. Export writes .fmsettings.", "Ruta completa de un archivo .fmsettings o .fmshortcuts. Al exportar se escribe .fmsettings.").pick(p.lang)))
+    OutputKit.speak(p.name, words(freemix.ui.guide_text("Name in the exported file", "Nombre en el archivo exportado").pick(p.lang)))
+    OutputKit.tip(p.name, words(freemix.ui.guide_text("Name in the exported file. Shown to whoever imports it.", "Nombre en el archivo exportado. Lo ve quien lo importe.").pick(p.lang)))
+    OutputKit.title(p.replace, words(freemix.ui.guide_text("Replace the file if it exists", "Reemplazar el archivo si existe").pick(p.lang)))
+    for (tag, view) in p.buttons {
+        let title = settings_desk_title(tag).pick(p.lang)
+        let help = settings_desk_help(tag).pick(p.lang)
+        OutputKit.title(view, words(title))
+        OutputKit.tip(view, words(help))
+        OutputKit.speak(view, words("${title}. ${help}"))
+    }
+}
+
+/// Reads the controls. Call before a press and once per pass while shown.
+priv fn settings_pane_collect(p: SettingsPane, mut s: SettingsDesk) needs { OutputKit } {
+    if p.named.is_none() { return }
+    // A line break stands for text that is too long to read.
+    let path = exact_text(p.path)
+    let name = exact_text(p.name)
+    settings_desk_choose(mut s, SettingsChoice {
+        source: selected(p.source) ?? s.choice.source, merge: selected(p.merge) ?? s.choice.merge,
+        path: if path == "\n" { "" } else { path }, name: if name == "\n" { s.choice.name.clone() } else { name }, replace: OutputKit.state(p.replace) == 1,
+    })
+}
+
+priv fn paint_settings_pane(mut p: SettingsPane, s: SettingsDesk, d: SettingsDeskData) needs { OutputKit } {
+    if p.named.is_none() { put_field(p.name, s.choice.name) }
+    settings_pane_names(mut p, s)
+    let free = !settings_desk_running(s)
+    OutputKit.enable(p.source.view, free)
+    OutputKit.enable(p.merge.view, free)
+    OutputKit.enable(p.path, free)
+    OutputKit.enable(p.name, free)
+    OutputKit.enable(p.replace, free)
+    for (tag, view) in p.buttons { OutputKit.enable(view, settings_desk_enabled(s, d, tag)) }
+    tool_line(mut p.note, s.note.pick(p.lang))
+    for i in 0..p.lines.len() { tool_line(mut p.lines[i], settings_desk_line(s, i)) }
+}

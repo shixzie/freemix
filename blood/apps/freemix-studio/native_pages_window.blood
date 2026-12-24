@@ -10,6 +10,8 @@ priv struct NativePanes {
     cues: CueBoardPane
     preview: NativePreview
     media: MediaPanes
+    settings: SettingsPane
+    author: AuthorPanes
     // The page of the last pass.
     page: WindowPage = .Controls
 }
@@ -78,13 +80,15 @@ priv fn build_native_panes(b: Board) -> NativePanes needs { OutputKit, freemix.d
         keymap: build_keymap_page(b.natives[0], b.picks, []), designer: move designer, titles: move titles,
         preview: build_native_preview(b.natives[2], b.picks),
         mixer: build_mixer_desk_pane(b.natives[3], b.picks), cues: build_cue_board_pane(b.natives[4], b.picks),
-        media: build_media_panes(b),
+        media: build_media_panes(b), settings: build_settings_pane(b.natives[page_index(.Settings) - NATIVE_FIRST], b.picks), author: build_author_panes(b),
     }
 }
 
-priv fn new_native_state() -> NativeState needs { std.sys.Random } fails { OutputsError } {
+/// `preferences` is the file of `--preferences`. A snapshot leaves it alone.
+priv fn new_native_state(preferences: Option<str>, snapshot: bool) -> NativeState needs { std.sys.Random } fails { OutputsError } {
     let designer = new_designer_state(native_token()?) catch { _ => fail OutputsError.WindowUnavailable }
-    NativeState { designer: move designer, keys: new_keyframes_port(native_token()?), virtual: new_virtual_set_port(native_token()?) }
+    NativeState { designer: move designer, keys: new_keyframes_port(native_token()?), virtual: new_virtual_set_port(native_token()?),
+        settings: new_settings_mount(preferences, snapshot), author: new_author_state(native_token()?) }
 }
 
 // Seven bytes, so that counting on from it cannot overflow.
@@ -101,10 +105,14 @@ priv fn native_menus() -> Vec<(str, Vec<MenuRow>)> {
     titles.push(menu_row("Show or Hide Draft Preview", NP_PREVIEW, "p", 0x140000))
     let mixer = mixer_desk_menu()
     for row in channel_patch_menu() { mixer.push(row.clone()) }
-    [("Shortcuts", keymap_menu()), ("Layers", designer_menu()), ("Titles", titles), ("Mixer", mixer), ("Cues", cue_board_menu()),
+    let out = [("Shortcuts", keymap_menu()), ("Layers", designer_menu()), ("Titles", titles), ("Mixer", mixer), ("Cues", cue_board_menu()),
         ("Keyframes", keyframes_menu()), ("Guests", guest_desk_menu()), ("Replay Angles", quad_menu()),
         // `guide_menu_title` has the Spanish rows, as for every menu.
-        ("Virtual Set", virtual_set_menu(.En)), ("Plugins", plugin_desk_menu()), ("Devices", devices_menu())].to_vec()
+        ("Virtual Set", virtual_set_menu(.En)), ("Plugins", plugin_desk_menu()), ("Devices", devices_menu()),
+        ("Clocks", clock_page_menu(.En)), ("Mic Mix", mic_board_menu()), ("Scoreboard", score_page_menu()),
+        ("Settings", settings_desk_menu())].to_vec()
+    for group in guide_author_menus() { out.push(group.clone()) }
+    out
 }
 
 /// Offers an event to the page on screen before AppKit and before shortcuts.
@@ -170,24 +178,26 @@ priv fn native_press(mut p: NativePanes, mut n: NativeState, view: freemix.studi
 
 /// Reads what was typed since the last pass. Call before `media_keep_open`, so
 /// that the question is about what is in the fields.
-priv fn native_collect(mut p: NativePanes, mut n: NativeState, page: WindowPage) needs { OutputKit } {
+priv fn native_collect(mut p: NativePanes, mut n: NativeState) needs { OutputKit } {
     // The page of the last pass, also when the same pass chose another one.
     if p.page == .Designer { designer_collect(mut p.designer, mut n.designer) }
     if p.page == .Titles { title_desk_collect(mut p.titles, mut n.titles) }
     if p.page == .Shortcuts { read_keymap(mut p.keymap) }
     if p.page == .Mixer { mixer_desk_collect(mut p.mixer, mut n.mixer) }
     if p.page == .Guests { guest_desk_collect(mut p.media.guests, mut n.guests.desk) }
-    media_collect(mut p.media, mut n, page)
+    media_collect(mut p.media, mut n, p.page)
+    author_collect(mut p.author, mut n.author, p.page)
 }
 
 /// Whether a pointer drag of these pages is still held.
-priv fn native_held(p: NativePanes, n: NativeState) -> bool { p.designer.held || n.mixer.drag.is_some() || n.keys.state.drag.is_some() }
+priv fn native_held(p: NativePanes, n: NativeState) -> bool { p.designer.held || n.mixer.drag.is_some() || n.keys.state.drag.is_some() || author_held(n.author) }
 
 /// Ends a drag whose release was lost.
 priv fn native_let_go(mut p: NativePanes, mut n: NativeState) {
     if p.designer.held { designer_release(mut p.designer, mut n.designer) }
     mixer_desk_let_go(mut n.mixer)
     if n.keys.state.drag.is_some() { keyframes_let_go(mut n.keys.state) }
+    author_let_go(mut n.author)
 }
 
 /// One pass: leaves the old page, lets hidden pages finish and paints the one
@@ -195,6 +205,7 @@ priv fn native_let_go(mut p: NativePanes, mut n: NativeState) {
 priv fn native_pass(mut p: NativePanes, mut n: NativeState, page: WindowPage, view: freemix.studio_admin.OutputView, chosen: u64, now: u64)
     needs { OutputKit, freemix.desktop.AppKit } {
     if p.page != page {
+        media_collect(mut p.media, mut n, p.page)
         if p.page == .Designer {
             designer_release(mut p.designer, mut n.designer)
             p.designer.focus = false

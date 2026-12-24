@@ -1,0 +1,202 @@
+namespace freemix_studio_main
+
+// What is typed on the Clocks page (SW-013): times, offsets and the form of a
+// clock's definition. The form keeps the text as typed. Only `clock_form_read`
+// makes a definition of it, and says what is wrong in both languages.
+
+@derive(Copy, Eq, Show)
+priv enum ClockFormKind { Up, Down, Day, Media }
+
+@derive(Eq)
+priv struct ClockForm {
+    name: str = ""
+    kind: ClockFormKind = ClockFormKind.Down
+    format: freemix.protocol.ClockDeskFormat = freemix.protocol.ClockDeskFormat.HoursMinutesSeconds
+    preset: str = "5:00"
+    // Where a timer counting up ends, or "" for never.
+    limit: str = ""
+    overrun: bool = false
+    offset: str = "+00:00"
+    // The media input, or 0 to follow Program.
+    input: u64 = 0
+}
+
+priv fn clock_digits(text: str, most: u64) -> Option<i64> {
+    if text.is_empty() || text.len() > most { return .None }
+    let value: i64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        value = value * 10 + (c - '0').to_i64()
+    }
+    .Some(value)
+}
+
+// The text without its sign, and whether it was a minus.
+priv fn clock_signed(text: str) -> (str, bool) {
+    let body = text.trim().clone()
+    let below = body.starts_with("-")
+    if below || body.starts_with("+") { body = body[1..body.len()].clone() }
+    (body, below)
+}
+
+/// `90`, `1:30`, `1:01:30.5` or a negative one of these, in milliseconds. A
+/// comma may divide the decimals.
+priv fn clock_time_parse(text: str) -> Option<i64> {
+    let (raw, below) = clock_signed(text)
+    let body = raw.replace(",", ".")
+    let halves = body.split(".")
+    if halves.len() > 2 { return .None }
+    let parts = halves[0].split(":")
+    if parts.len() > 3 { return .None }
+    let seconds: i64 = 0
+    for i in 0..parts.len() {
+        // Only the first part may be more than an hour's or a minute's worth.
+        let .Some(n) = clock_digits(parts[i], if i == 0 { 6 } else { 2 }) else { return .None }
+        if i > 0 && n > 59 { return .None }
+        seconds = seconds * 60 + n
+    }
+    let ms = seconds * 1_000
+    if halves.len() == 2 {
+        let .Some(part) = clock_digits(halves[1], 3) else { return .None }
+        for _ in halves[1].len()..3 { part *= 10 }
+        ms += part
+    }
+    if ms > freemix.protocol.MAX_CLOCK_DESK_MS { return .None }
+    .Some(if below { -ms } else { ms })
+}
+
+priv fn clock_two(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// The shortest text that `clock_time_parse` reads back as `ms`.
+priv fn clock_time_text(ms: i64) -> str {
+    let size = if ms < 0 { -ms } else { ms }
+    let seconds = size / 1_000
+    let out = if ms < 0 { "-" } else { "" }
+    if seconds >= 3_600 { out.push("${seconds / 3_600}:${clock_two(seconds / 60 % 60)}") } else { out.push("${seconds / 60}") }
+    out.push(":${clock_two(seconds % 60)}")
+    let rest = size % 1_000
+    if rest != 0 {
+        let digits = "${1_000 + rest}"
+        let end = digits.len()
+        while digits.byte(end - 1) == '0' { end -= 1 }
+        out.push(".${digits[1..end]}")
+    }
+    out
+}
+
+/// `+05:45`, `-3` or `0`, in minutes east of UTC.
+priv fn clock_offset_parse(text: str) -> Option<i32> {
+    let (body, below) = clock_signed(text)
+    let parts = body.split(":")
+    if parts.len() > 2 { return .None }
+    let .Some(minutes) = clock_digits(parts[0], 2) else { return .None }
+    minutes *= 60
+    if parts.len() == 2 {
+        if parts[1].len() != 2 { return .None }
+        let .Some(rest) = clock_digits(parts[1], 2) else { return .None }
+        if rest > 59 { return .None }
+        minutes += rest
+    }
+    if below { minutes = -minutes }
+    if minutes < -720 || minutes > 840 { return .None }
+    .Some(minutes.to_i32())
+}
+
+priv fn clock_offset_text(minutes: i32) -> str {
+    let whole = minutes.to_i64()
+    let size = if whole < 0 { -whole } else { whole }
+    "${if whole < 0 { "-" } else { "+" }}${clock_two(size / 60)}:${clock_two(size % 60)}"
+}
+
+// ---- The form ------------------------------------------------------------
+
+priv fn clock_form_timer(kind: ClockFormKind) -> bool { kind == .Up || kind == .Down }
+
+/// The formats a kind can have, in menu order.
+priv fn clock_form_formats(kind: ClockFormKind) -> Vec<freemix.protocol.ClockDeskFormat> {
+    if kind == .Day { return [freemix.protocol.ClockDeskFormat.HoursMinutesSeconds, .HoursMinutes, .TwelveHour].to_vec() }
+    [freemix.protocol.ClockDeskFormat.HoursMinutesSeconds, .HoursMinutesSecondsTenths, .MinutesSeconds].to_vec()
+}
+
+/// The form with another kind. A format that does not fit it is reset.
+priv fn clock_form_turned(form: ClockForm, kind: ClockFormKind) -> ClockForm {
+    let next = form.clone()
+    next.kind = kind
+    if !clock_form_formats(kind).contains(form.format) { next.format = .HoursMinutesSeconds }
+    next
+}
+
+priv fn clock_form_of(d: freemix.protocol.ClockDeskDefinition) -> ClockForm {
+    let form = ClockForm { name: d.name.clone(), format: d.format }
+    match d.kind {
+        .CountUp { preset_ms, limit_ms, overrun } => {
+            form.kind = .Up
+            form.preset = clock_time_text(preset_ms)
+            if limit_ms is .Some(limit) { form.limit = clock_time_text(limit) }
+            form.overrun = overrun
+        }
+        .CountDown { preset_ms, overrun } => {
+            form.kind = .Down
+            form.preset = clock_time_text(preset_ms)
+            form.overrun = overrun
+        }
+        .TimeOfDay { utc_offset_minutes } => {
+            form.kind = .Day
+            form.offset = clock_offset_text(utc_offset_minutes)
+        }
+        .MediaRemaining { input } => {
+            form.kind = .Media
+            if input is .Some(id) { form.input = id.value }
+        }
+    }
+    form
+}
+
+/// The definition that the form means for clock `id`, or what it lacks.
+priv fn clock_form_read(form: ClockForm, id: u64) -> Result<freemix.protocol.ClockDeskDefinition, freemix.ui.GuideText> {
+    let name = form.name.trim().clone()
+    if name.is_empty() { return .Err(freemix.ui.guide_text("Give the clock a name.", "Da un nombre al reloj.")) }
+    if name.len() > freemix.protocol.MAX_CLOCK_DESK_NAME_BYTES { return .Err(freemix.ui.guide_text("The name is longer than 64 bytes.", "El nombre supera los 64 bytes.")) }
+    let kind: freemix.protocol.ClockDeskKind = match form.kind {
+        .Up => {
+            let .Some(preset_ms) = clock_time_parse(form.preset) else { return .Err(clock_time_need()) }
+            if preset_ms < 0 { return .Err(freemix.ui.guide_text("A timer cannot start below zero.", "Un temporizador no puede empezar por debajo de cero.")) }
+            let limit_ms: Option<i64> = .None
+            if !form.limit.trim().is_empty() {
+                let .Some(limit) = clock_time_parse(form.limit) else { return .Err(clock_time_need()) }
+                if limit <= preset_ms { return .Err(freemix.ui.guide_text("The end must be later than the start.", "El final debe ser posterior al inicio.")) }
+                limit_ms = .Some(limit)
+            }
+            if form.overrun && limit_ms.is_none() { return .Err(freemix.ui.guide_text("Counting past the end needs an end.", "Para seguir tras el final hace falta un final.")) }
+            .CountUp { preset_ms, limit_ms, overrun: form.overrun }
+        }
+        .Down => {
+            let .Some(preset_ms) = clock_time_parse(form.preset) else { return .Err(clock_time_need()) }
+            if preset_ms <= 0 { return .Err(freemix.ui.guide_text("A countdown must start above zero.", "Una cuenta atrás debe empezar por encima de cero.")) }
+            .CountDown { preset_ms, overrun: form.overrun }
+        }
+        .Day => {
+            let .Some(utc_offset_minutes) = clock_offset_parse(form.offset) else {
+                return .Err(freemix.ui.guide_text("Enter an offset from -12:00 to +14:00, for example +05:45.", "Escribe un desfase de -12:00 a +14:00, por ejemplo +05:45."))
+            }
+            .TimeOfDay { utc_offset_minutes }
+        }
+        .Media => {
+            let input: Option<freemix.protocol.WireInputId> = .None
+            if form.input != 0 { input = .Some(input_wire(form.input)) }
+            .MediaRemaining { input }
+        }
+    }
+    let definition = freemix.protocol.ClockDeskDefinition { clock: id, name, kind, format: form.format }
+    if (try definition.validate()).is_err() { return .Err(freemix.ui.guide_text("The server does not take these settings.", "El servidor no admite estos ajustes.")) }
+    .Ok(definition)
+}
+
+priv fn clock_time_need() -> freemix.ui.GuideText {
+    freemix.ui.guide_text("Enter a time such as 90, 1:30 or 1:05:00, up to 100 hours.", "Escribe un tiempo como 90, 1:30 o 1:05:00, hasta 100 horas.")
+}
+
+/// Whether replacing `a` by `b` leaves a timer's value as it is. Any other
+/// change returns it to its preset.
+priv fn clock_counts_like(a: freemix.protocol.ClockDeskKind, b: freemix.protocol.ClockDeskKind) -> bool { a == b }

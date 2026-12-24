@@ -1,0 +1,259 @@
+namespace freemix_studio_main
+
+// What an operator is editing in the Multiview window, without its controls:
+// which cells show audio meters, drafts of both grids, the save that is on its
+// way, and what closing the window would lose.
+
+@derive(Copy, Eq)
+priv struct WallMeterPick { source: freemix.protocol.WireMultiviewSource, on: bool }
+
+/// Meter choices of one draft. A choice belongs to the source, so it moves with
+/// it to another cell. A source new to the draft takes the choice of the cell
+/// it replaces. A source that left keeps its choice in case it comes back.
+@derive(Eq)
+priv struct WallMeterDesk {
+    // The source at each of the 16 places, four to a row. None: not in the grid.
+    cells: Vec<Option<freemix.protocol.WireMultiviewSource>>
+    picks: Vec<WallMeterPick>
+    // The saved order. Rewriting it would make an untouched grid look edited.
+    order: Vec<freemix.protocol.WireMultiviewSource>
+}
+
+priv fn wall_no_cells() -> Vec<Option<freemix.protocol.WireMultiviewSource>> {
+    let out: Vec<Option<freemix.protocol.WireMultiviewSource>> = []
+    for _ in 0..16 { out.push(.None) }
+    out
+}
+
+priv fn wall_meter_desk(d: freemix.protocol.WireMultiviewDefinition) -> WallMeterDesk {
+    let desk = WallMeterDesk { cells: wall_no_cells(), picks: [], order: d.audio_meters.clone() }
+    for source in d.sources { wall_meter_set(mut desk, source, d.audio_meters.contains(source)) }
+    wall_meter_follow(mut desk, d.columns.to_u64(), d.sources)
+    desk
+}
+
+priv fn wall_meter_pick(desk: WallMeterDesk, source: freemix.protocol.WireMultiviewSource) -> Option<bool> {
+    for pick in desk.picks { if pick.source == source { return .Some(pick.on) } }
+    .None
+}
+
+priv fn wall_meter_on(desk: WallMeterDesk, source: freemix.protocol.WireMultiviewSource) -> bool {
+    wall_meter_pick(desk, source) ?? false
+}
+
+priv fn wall_meter_set(mut desk: WallMeterDesk, source: freemix.protocol.WireMultiviewSource, on: bool) {
+    for i in 0..desk.picks.len() {
+        if desk.picks[i].source == source {
+            desk.picks[i].on = on
+            return
+        }
+    }
+    desk.picks.push(WallMeterPick { source, on })
+}
+
+/// Call after any cell or the size changed. `sources` are the cells of the
+/// grid, row by row. Added cells have meters only if every cell had them.
+priv fn wall_meter_follow(mut desk: WallMeterDesk, columns: u64, sources: Vec<freemix.protocol.WireMultiviewSource>) {
+    let before = desk.cells.clone()
+    let filled: u64 = 0
+    let lit: u64 = 0
+    for old in before {
+        if old is .Some(source) {
+            filled += 1
+            if wall_meter_on(desk, source) { lit += 1 }
+        }
+    }
+    let next = wall_no_cells()
+    for i in 0..sources.len() {
+        let at = i / columns * 4 + i % columns
+        // A typed list may be too long for its grid. It cannot be saved.
+        if at >= 16 { break }
+        next[at] = .Some(sources[i])
+        if wall_meter_pick(desk, sources[i]).is_some() { continue }
+        let on = if before[at] is .Some(old) { wall_meter_on(desk, old) } else { filled > 0 && lit == filled }
+        wall_meter_set(mut desk, sources[i], on)
+    }
+    desk.cells = move next
+}
+
+/// Switches the meters of one cell, counted from 1. False: there is no such cell.
+priv fn wall_meter_toggle(mut desk: WallMeterDesk, sources: Vec<freemix.protocol.WireMultiviewSource>, cell: u64) -> bool {
+    if cell < 1 || cell > sources.len() { return false }
+    let source = sources[cell - 1]
+    wall_meter_set(mut desk, source, !wall_meter_on(desk, source))
+    true
+}
+
+/// The sources with meters, as the daemon stores them: each once, all of them cells.
+priv fn wall_meter_list(desk: WallMeterDesk, sources: Vec<freemix.protocol.WireMultiviewSource>) -> Vec<freemix.protocol.WireMultiviewSource> {
+    let out: Vec<freemix.protocol.WireMultiviewSource> = []
+    for source in desk.order { if sources.contains(source) && wall_meter_on(desk, source) && !out.contains(source) { out.push(source) } }
+    for source in sources { if wall_meter_on(desk, source) && !out.contains(source) { out.push(source) } }
+    out
+}
+
+// ---- Drafts and saves ----------------------------------------------------
+
+/// One grid being edited, and the saved grid that it started from.
+@derive(Eq)
+priv struct WallDraft {
+    slot: u8
+    base: Option<freemix.protocol.WireMultiviewDefinition>
+    grid: freemix.protocol.WireMultiviewDefinition
+    desk: WallMeterDesk
+}
+
+/// A save, or with None a clear, that the daemon has not confirmed. `serial`
+/// counts the commands given to the worker.
+@derive(Eq)
+priv struct WallOrder { slot: u8, serial: u64, definition: Option<freemix.protocol.WireMultiviewDefinition> }
+
+priv enum WallOrderEnd { Open, Saved, Settled }
+
+priv fn wall_draft_dirty(d: WallDraft) -> bool { d.grid != (d.base.clone() ?? new_grid(d.slot)) }
+
+/// `done` is how many commands the worker had handled when it made `view`.
+/// Without a connection the outcome stays open until the show is read again.
+priv fn wall_order_end(order: WallOrder, view: freemix.studio_admin.OutputView, done: u64) -> WallOrderEnd {
+    if !view.online || done < order.serial { return .Open }
+    if view.grid(order.slot) == order.definition { return .Saved }
+    // An accepted grid arrives with its own revision, a moment after the answer.
+    if view.busy || view.revision < view.accepted_revision { return .Open }
+    .Settled
+}
+
+/// Compares a draft with the grid that is saved now. True: nothing would be
+/// lost, load the saved grid. A draft edited further while its own save was on
+/// the way goes on from what was saved.
+priv fn wall_draft_settle(mut d: WallDraft, saved: Option<freemix.protocol.WireMultiviewDefinition>, confirmed: Option<WallOrder>) -> bool {
+    if d.base == saved { return false }
+    if !wall_draft_dirty(d) || saved == .Some(d.grid.clone()) { return true }
+    if confirmed is .Some(order) && order.slot == d.slot && order.definition == saved {
+        if saved is .None { return true }
+        wall_draft_rebase(mut d, saved)
+    }
+    false
+}
+
+/// Keeps the draft and takes `saved` as the grid that it replaces.
+priv fn wall_draft_rebase(mut d: WallDraft, saved: Option<freemix.protocol.WireMultiviewDefinition>) {
+    d.base = saved.clone()
+    d.desk.order = if saved is .Some(grid) { grid.audio_meters.clone() } else { [] }
+}
+
+/// What closing now would lose or leave unknown.
+priv fn wall_leave_text(drafts: Vec<WallDraft>, order: Option<WallOrder>) -> Option<freemix.ui.GuideText> {
+    let en = ""
+    let es = ""
+    if order is .Some(sent) {
+        let clear = sent.definition is .None
+        en = "UNCONFIRMED: ${if clear { "clearing" } else { "saving" }} multiview ${sent.slot}. "
+        es = "SIN CONFIRMAR: ${if clear { "vaciar" } else { "guardar" }} el multiview ${sent.slot}. "
+    }
+    for d in drafts {
+        if !wall_draft_dirty(d) { continue }
+        // This one is on its way.
+        if order is .Some(sent) && sent.slot == d.slot && sent.definition == .Some(d.grid.clone()) { continue }
+        en.push("Multiview ${d.slot} has unsaved changes. ")
+        es.push("El multiview ${d.slot} tiene cambios sin guardar. ")
+    }
+    if en.is_empty() { return .None }
+    en.push("Close again to leave anyway.")
+    es.push("Cierra otra vez para salir igualmente.")
+    .Some(freemix.ui.guide_text(en, es))
+}
+
+// ---- Words ---------------------------------------------------------------
+
+/// Why this grid cannot be saved in this show, or None.
+priv fn wall_issue(d: freemix.protocol.WireMultiviewDefinition) -> Option<freemix.ui.GuideText> {
+    let cells = d.columns.to_u64() * d.rows.to_u64()
+    if d.sources.len() != cells {
+        return .Some(freemix.ui.guide_text("This grid needs ${cells} cells, not ${d.sources.len()}", "Esta cuadrícula necesita ${cells} celdas, no ${d.sources.len()}"))
+    }
+    if d.name.trim().is_empty() { return .Some(freemix.ui.guide_text("Enter a name", "Escribe un nombre")) }
+    if d.name.len() > 128 { return .Some(freemix.ui.guide_text("The name is too long", "El nombre es demasiado largo")) }
+    for i in 0..d.sources.len() {
+        for k in 0..i {
+            if d.sources[k] == d.sources[i] {
+                return .Some(freemix.ui.guide_text("Cells ${k + 1} and ${i + 1} show the same source", "Las celdas ${k + 1} y ${i + 1} muestran la misma fuente"))
+            }
+        }
+    }
+    if d.confidence is .SingleInput(id) && !d.sources.contains(.Input(id)) {
+        return .Some(freemix.ui.guide_text("The confidence input ${id.value} must be one of the cells", "La entrada de confianza ${id.value} debe ser una de las celdas"))
+    }
+    if d.confidence == .InputsOnly && !(d.sources.any { source => source is .Input(_) }) {
+        return .Some(freemix.ui.guide_text("Confidence needs at least one input cell", "La vista de confianza necesita al menos una celda de entrada"))
+    }
+    for i in 0..d.audio_meters.len() {
+        if !d.sources.contains(d.audio_meters[i]) {
+            return .Some(freemix.ui.guide_text("Meters can only be shown on this grid's cells", "Solo las celdas de esta cuadrícula pueden mostrar medidores"))
+        }
+        for k in 0..i {
+            if d.audio_meters[k] == d.audio_meters[i] {
+                return .Some(freemix.ui.guide_text("The meter list names a cell twice", "La lista de medidores repite una celda"))
+            }
+        }
+    }
+    if !d.is_valid() { return .Some(freemix.ui.guide_text("Check the name and cells", "Revisa el nombre y las celdas")) }
+    .None
+}
+
+/// A cell whose input was removed from the show stays in the draft, but the
+/// daemon would refuse it.
+priv fn wall_missing(view: freemix.studio_admin.OutputView, d: freemix.protocol.WireMultiviewDefinition) -> Option<freemix.ui.GuideText> {
+    for i in 0..d.sources.len() {
+        if d.sources[i] is .Input(id) && !(view.inputs.any { row => row.id == id.value }) {
+            return .Some(freemix.ui.guide_text("Cell ${i + 1} shows input ${id.value}, which is not in this show. Choose another source",
+                "La celda ${i + 1} muestra la entrada ${id.value}, que no está en el proyecto. Elige otra fuente"))
+        }
+    }
+    .None
+}
+
+priv fn wall_unsavable(view: freemix.studio_admin.OutputView, d: freemix.protocol.WireMultiviewDefinition) -> Option<freemix.ui.GuideText> {
+    if wall_issue(d) is .Some(why) { return .Some(why) }
+    wall_missing(view, d)
+}
+
+priv fn wall_title(view: freemix.studio_admin.OutputView, source: freemix.protocol.WireMultiviewSource, lang: freemix.ui.GuideLanguage) -> str {
+    let en = source_text(view, source)
+    if lang == .En { return en }
+    match source {
+        .Program => "Programa",
+        .Preview => "Previo",
+        .Mix(1) => "Mezcla principal",
+        .Mix(number) => "Mezcla ${number}",
+        .Input(id) => if (view.inputs.any { row => row.id == id.value }) { en } else { "${id.value}: falta la entrada" },
+    }
+}
+
+/// A sentence of the session. One that nobody translated says so.
+priv fn wall_phrase(raw: str, lang: freemix.ui.GuideLanguage) -> str {
+    if raw.is_empty() || lang == .En { raw.clone() } else { guide_say(raw).pick(.Es) }
+}
+
+/// The session's note about a multiview command: a label, then what became of it.
+priv fn wall_note(raw: str, lang: freemix.ui.GuideLanguage) -> str {
+    if raw.is_empty() || lang == .En { return raw.clone() }
+    let .Ok(at) = (try std.text.find(raw, ": ")) else { return wall_phrase(raw, lang) }
+    let label = raw[0..at].clone()
+    let rest = raw[at + 2..raw.len()].clone()
+    let known = false
+    for row in [("Save multiview ", "Guardar multiview "), ("Clear multiview ", "Vaciar multiview "), ("Preview from multiview ", "Previo desde multiview "),
+        ("Undo", "Deshacer"), ("Redo", "Rehacer")] {
+        if !known && label.starts_with(row.0) {
+            label = "${row.1}${label[row.0.len()..label.len()].clone()}"
+            known = true
+        }
+    }
+    if !known { return wall_phrase(raw, lang) }
+    if rest == "sending" { return "${label}: enviando" }
+    for row in [("accepted at revision ", "aceptado en la revisión "), ("not sent, ", "no enviado, "), ("refused, ", "rechazado, ")] {
+        if !rest.starts_with(row.0) { continue }
+        let tail = rest[row.0.len()..rest.len()].clone()
+        return "${label}: ${row.1}${if row.0.starts_with("accepted") { tail } else { wall_phrase(tail, lang) }}"
+    }
+    "${label}: ${wall_phrase(rest, lang)}"
+}

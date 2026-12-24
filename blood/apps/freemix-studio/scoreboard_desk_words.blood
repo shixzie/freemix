@@ -1,0 +1,173 @@
+namespace freemix_studio_main
+
+// What the Scoreboard page says, in every language of the window. Names in
+// the show are not translated. The daemon's messages are never shown, only
+// sentences for its codes.
+
+priv fn score_page_reason(issue: str) -> freemix.ui.GuideText {
+    match issue {
+        "title_revision_conflict" => freemix.ui.guide_text("Another operator changed this first, so nothing was done. Look again.", "Otro operador lo cambió antes, así que no se hizo nada. Revísalo."),
+        "repeat_refused" => freemix.ui.guide_text("The server refused the repeat. The first try may have been made, so look at the title and the clock.",
+            "El servidor rechazó la repetición. El primer intento pudo hacerse, así que mira el título y el reloj."),
+        "title_on_air" | "title_not_on_air" => freemix.ui.guide_text("The title just went on or off air. Press again.", "El título acaba de entrar o salir del aire. Pulsa otra vez."),
+        "title_on_program" => freemix.ui.guide_text("The title is on the Program bus. Show it on an overlay instead.", "El título está en Programa. Muéstralo en un canal superpuesto."),
+        "title_on_several_channels" => freemix.ui.guide_text("The title is on several overlays. Turn the extra ones off.", "El título está en varios canales. Apaga los que sobran."),
+        "title_not_ready" => freemix.ui.guide_text("The title's template is not loaded.", "La plantilla del título no está cargada."),
+        "unknown_title" | "unknown_field" | "type_mismatch" => freemix.ui.guide_text("The title's template changed. Look again.", "La plantilla del título cambió. Revísala."),
+        "content_too_large" => freemix.ui.guide_text("The title would hold too much text.", "El título tendría demasiado texto."),
+        "title_not_saveable" => freemix.ui.guide_text("The show cannot save these fields.", "El proyecto no puede guardar estos campos."),
+        "revision_exhausted" => freemix.ui.guide_text("This title cannot be edited any more.", "Este título ya no se puede editar."),
+        "unknown_clock" | "clock_changed" => freemix.ui.guide_text("The clock's settings changed first, so nothing was done. Look again.", "Los ajustes del reloj cambiaron antes, así que no se hizo nada. Revísalos."),
+        "clock_expired" => freemix.ui.guide_text("The clock has run out. Reset or set it first.", "El reloj terminó. Reinícialo o ajústalo antes."),
+        "clock_not_a_timer" => freemix.ui.guide_text("This clock only shows a time. Choose a timer.", "Este reloj solo muestra una hora. Elige un temporizador."),
+        "out_of_range" => freemix.ui.guide_text("The clock cannot show this time.", "El reloj no puede mostrar este tiempo."),
+        "project_locked" | "input_locked" => freemix.ui.guide_text("The show or this title is locked.", "El proyecto o este título está bloqueado."),
+        "permission_denied" | "forbidden" => freemix.ui.guide_text("Your role may not do this.", "Tu rol no lo permite."),
+        "resource_exhausted" => freemix.ui.guide_text("Too many commands. Wait a moment.", "Demasiadas órdenes. Espera un momento."),
+        _ => freemix.ui.guide_text("The server refused this change.", "El servidor rechazó este cambio."),
+    }
+}
+
+priv fn score_page_header(s: ScorePageState) -> freemix.ui.GuideText {
+    if !s.data.online { return freemix.ui.guide_text("Scoreboard   ·   Offline", "Marcador   ·   Sin conexión") }
+    if s.data.titles.is_none() { return freemix.ui.guide_text("Scoreboard   ·   Loading", "Marcador   ·   Cargando") }
+    if s.title == 0 { return freemix.ui.guide_text("Scoreboard   ·   This show has no titles", "Marcador   ·   Este proyecto no tiene títulos") }
+    if !s.show.online { return freemix.ui.guide_text("Scoreboard   ·   Reading where the title is shown", "Marcador   ·   Leyendo dónde está el título") }
+    if s.show.air.program || s.show.air.channels > 0 { freemix.ui.guide_text("Scoreboard   ·   ON AIR: every press changes the picture", "Marcador   ·   AL AIRE: cada pulsación cambia la imagen") }
+    else { freemix.ui.guide_text("Scoreboard   ·   Off air", "Marcador   ·   Fuera del aire") }
+}
+
+/// The name beside a field, and what is wrong with it.
+priv fn score_page_label(s: ScorePageState, part: freemix.titles.ScoreboardPart) -> freemix.ui.GuideText {
+    let name = freemix.ui.scoreboard_part_name(part)
+    if score_page_draft(s, part) is .Some(i) {
+        return if s.drafts[i].conflict { freemix.ui.guide_text("${name.en}: CONFLICT", "${name.es}: CONFLICTO") } else { freemix.ui.guide_text("${name.en}: not saved", "${name.es}: sin guardar") }
+    }
+    if score_page_fields(s).is_some() && score_page_saved(s, part).is_none() { return freemix.ui.guide_text("${name.en}: no field", "${name.es}: sin campo") }
+    name
+}
+
+priv fn score_page_clock_text(s: ScorePageState) -> freemix.ui.GuideText {
+    let .Some(row) = score_page_clock(s) else { return freemix.ui.guide_text("No game clock chosen", "Ningún reloj elegido") }
+    let state = match row.state {
+        .Running => freemix.ui.guide_text("running", "en marcha"), .Paused => freemix.ui.guide_text("paused", "en pausa"), .Idle => freemix.ui.guide_text("at its start", "al inicio"),
+        .Expired => freemix.ui.guide_text("RUN OUT", "TERMINADO"), _ => freemix.ui.guide_text("not available", "no disponible"),
+    }
+    let late = if s.data.online { "" } else { "?" }
+    freemix.ui.guide_text("${row.text}${late}   ·   ${state.en}", "${row.text}${late}   ·   ${state.es}")
+}
+
+/// Labels of controls. A second press is asked for on the control itself.
+priv fn score_page_title(s: ScorePageState, tag: i64) -> freemix.ui.GuideText {
+    if tag != 0 && s.again == tag { return freemix.ui.guide_text("Press again", "Pulsa otra vez") }
+    match tag {
+        SB_REFRESH => freemix.ui.guide_text("Refresh", "Leer"),
+        SB_HOME_LESS | SB_AWAY_LESS | SB_PERIOD_LESS => freemix.ui.guide_text("−1", "−1"),
+        SB_HOME_ONE | SB_AWAY_ONE | SB_PERIOD_MORE => freemix.ui.guide_text("+1", "+1"),
+        SB_HOME_TWO | SB_AWAY_TWO => freemix.ui.guide_text("+2", "+2"),
+        SB_HOME_THREE | SB_AWAY_THREE => freemix.ui.guide_text("+3", "+3"),
+        SB_ZERO => freemix.ui.guide_text("Scores to 0", "Marcador a 0"),
+        SB_SAVE => freemix.ui.guide_text("Save typed changes", "Guardar lo escrito"),
+        SB_DISCARD => freemix.ui.guide_text("Discard", "Descartar"),
+        SB_START => freemix.ui.guide_text("Start", "Iniciar"),
+        SB_PAUSE => freemix.ui.guide_text("Pause", "Pausar"),
+        SB_RESET => freemix.ui.guide_text("Reset", "Reiniciar"),
+        SB_MINUTE_LESS => freemix.ui.guide_text("−1 min", "−1 min"),
+        SB_SECOND_LESS => freemix.ui.guide_text("−1 s", "−1 s"),
+        SB_SECOND_MORE => freemix.ui.guide_text("+1 s", "+1 s"),
+        SB_MINUTE_MORE => freemix.ui.guide_text("+1 min", "+1 min"),
+        SB_SET => freemix.ui.guide_text("Set time", "Fijar tiempo"),
+        SB_BIND => freemix.ui.guide_text("Note in title", "Anotar en título"),
+        SB_REPEAT => freemix.ui.guide_text("Repeat exactly", "Repetir igual"),
+        SB_DISMISS => freemix.ui.guide_text("Dismiss", "Olvidar"),
+        _ => freemix.ui.guide_text("", ""),
+    }
+}
+
+/// What a control does, for its tooltip, VoiceOver and the window's Help.
+priv fn score_page_help(tag: i64) -> freemix.ui.GuideText {
+    if score_page_step(tag) is .Some(step) {
+        let home = step.0 is .Home
+        let en = if home { "home" } else { "away" }
+        let es = if home { "local" } else { "visitante" }
+        if step.1 < 0 { return freemix.ui.guide_text("Takes one point from the ${en} team.", "Quita un punto al equipo ${es}.") }
+        return if step.1 == 1 { freemix.ui.guide_text("Adds 1 point for the ${en} team.", "Suma 1 punto al equipo ${es}.") }
+            else { freemix.ui.guide_text("Adds ${step.1} points for the ${en} team.", "Suma ${step.1} puntos al equipo ${es}.") }
+    }
+    match tag {
+        SB_REFRESH => freemix.ui.guide_text("Reads the title and the clocks again.", "Vuelve a leer el título y los relojes."),
+        SB_ZERO => freemix.ui.guide_text("Press twice. Sets both scores to 0.", "Pulsa dos veces. Pone ambos marcadores a 0."),
+        SB_PERIOD_LESS => freemix.ui.guide_text("Goes back one period. The clock is not changed.", "Vuelve un periodo atrás. El reloj no cambia."),
+        SB_PERIOD_MORE => freemix.ui.guide_text("Goes on to the next period. The clock is not changed.", "Pasa al periodo siguiente. El reloj no cambia."),
+        SB_SAVE => freemix.ui.guide_text("Saves every typed field together. On air it shows at once.", "Guarda juntos todos los campos escritos. Al aire se ve al instante."),
+        SB_DISCARD => freemix.ui.guide_text("Drops the typed text and shows what is saved.", "Descarta lo escrito y muestra lo guardado."),
+        SB_START => freemix.ui.guide_text("Starts the game clock.", "Inicia el reloj del partido."),
+        SB_PAUSE => freemix.ui.guide_text("Stops the game clock where it is.", "Detiene el reloj del partido donde está."),
+        SB_RESET => freemix.ui.guide_text("Returns the game clock to its start. Press twice while it runs.", "Devuelve el reloj del partido al inicio. Pulsa dos veces si está en marcha."),
+        SB_MINUTE_LESS => freemix.ui.guide_text("Takes one minute off the clock.", "Quita un minuto al reloj."),
+        SB_SECOND_LESS => freemix.ui.guide_text("Takes one second off the clock.", "Quita un segundo al reloj."),
+        SB_SECOND_MORE => freemix.ui.guide_text("Adds one second to the clock.", "Suma un segundo al reloj."),
+        SB_MINUTE_MORE => freemix.ui.guide_text("Adds one minute to the clock.", "Suma un minuto al reloj."),
+        SB_SET => freemix.ui.guide_text("Sets the clock to the typed time.", "Pone el reloj en el tiempo escrito."),
+        SB_BIND => freemix.ui.guide_text("Saves the chosen clock's name in the title's Clock field, for every operator of this page.", "Guarda el nombre del reloj elegido en el campo Reloj del título, para todos los operadores de esta página."),
+        SB_REPEAT => freemix.ui.guide_text("Sends the same change with its first key. It is done at most once.", "Envía el mismo cambio con su primera clave. Se hace una vez como máximo."),
+        SB_DISMISS => freemix.ui.guide_text("You have looked. Nothing is sent.", "Ya lo has revisado. No se envía nada."),
+        _ => freemix.ui.guide_text("", ""),
+    }
+}
+
+priv fn score_page_hint(s: ScorePageState) -> freemix.ui.GuideText {
+    if s.warn && !s.note.en.is_empty() { return s.note.clone() }
+    if s.doubt.is_some() { return freemix.ui.guide_text("OUTCOME UNKNOWN: the last change may have been made. Look, then repeat or dismiss it.", "RESULTADO DESCONOCIDO: el último cambio puede haberse hecho. Mira y luego repítelo u olvídalo.") }
+    let blocked = score_page_blocked(s)
+    if !blocked.en.is_empty() { return blocked }
+    if !s.drafts.is_empty() {
+        if score_page_plan(s, SB_SAVE) is .Err(why) { return why }
+        return freemix.ui.guide_text("Save sends every typed field together.", "Guardar envía juntos todos los campos escritos.")
+    }
+    let why = score_page_uneditable(s)
+    if !why.en.is_empty() { return why }
+    if !s.note.en.is_empty() { return s.note.clone() }
+    freemix.ui.guide_text("The picture shows the clock that its template names. Choose the same one here.", "La imagen muestra el reloj que nombra su plantilla. Elige aquí el mismo.")
+}
+
+/// Why a control is off, for the window's Help.
+priv fn score_page_off(s: ScorePageState, tag: i64) -> freemix.ui.GuideText {
+    if tag == SB_DISCARD { return freemix.ui.guide_text("There are no typed changes.", "No hay cambios escritos.") }
+    if tag == SB_REPEAT { return score_page_unrepeatable(s) }
+    if tag == SB_DISMISS { return if s.doubt.is_none() { freemix.ui.guide_text("No change is in doubt.", "Ningún cambio está en duda.") } else { freemix.ui.guide_text("Waiting for the server.", "Esperando al servidor.") } }
+    if score_page_plan(s, tag) is .Err(why) && !why.en.is_empty() { return why }
+    freemix.ui.guide_text("Not available now.", "No disponible ahora.")
+}
+
+/// A control's name for menus and Help, where a sign alone says too little.
+priv fn score_page_name(tag: i64) -> freemix.ui.GuideText {
+    if score_page_step(tag) is .Some(step) {
+        let sign = if step.1 < 0 { "${step.1}" } else { "+${step.1}" }
+        return if step.0 is .Home { freemix.ui.guide_text("Home ${sign}", "Local ${sign}") } else { freemix.ui.guide_text("Away ${sign}", "Visitante ${sign}") }
+    }
+    match tag {
+        SB_REFRESH => freemix.ui.guide_text("Refresh Scoreboard", "Volver a leer el marcador"),
+        SB_PERIOD_LESS => freemix.ui.guide_text("Previous Period", "Periodo anterior"), SB_PERIOD_MORE => freemix.ui.guide_text("Next Period", "Periodo siguiente"),
+        SB_START => freemix.ui.guide_text("Start Game Clock", "Iniciar reloj del partido"), SB_PAUSE => freemix.ui.guide_text("Pause Game Clock", "Pausar reloj del partido"),
+        SB_RESET => freemix.ui.guide_text("Reset Game Clock", "Reiniciar reloj del partido"),
+        SB_MINUTE_LESS => freemix.ui.guide_text("Game Clock −1 min", "Reloj del partido −1 min"), SB_SECOND_LESS => freemix.ui.guide_text("Game Clock −1 s", "Reloj del partido −1 s"),
+        SB_SECOND_MORE => freemix.ui.guide_text("Game Clock +1 s", "Reloj del partido +1 s"), SB_MINUTE_MORE => freemix.ui.guide_text("Game Clock +1 min", "Reloj del partido +1 min"),
+        SB_SAVE => freemix.ui.guide_text("Save Scoreboard Text", "Guardar textos del marcador"), SB_DISCARD => freemix.ui.guide_text("Discard Scoreboard Text", "Descartar textos del marcador"),
+        SB_BIND => freemix.ui.guide_text("Note Game Clock in Title", "Anotar el reloj en el título"),
+        SB_REPEAT => freemix.ui.guide_text("Repeat Scoreboard Change", "Repetir cambio del marcador"), SB_DISMISS => freemix.ui.guide_text("Dismiss Scoreboard Change", "Olvidar cambio del marcador"),
+        _ => score_page_title(ScorePageState {}, tag),
+    }
+}
+
+/// Control-Command shortcuts are the window's to give: these rows have none.
+priv fn score_page_menu() -> Vec<MenuRow> { SCORE_TAGS.to_vec().map { tag => menu_row(score_page_name(tag).en, tag) } }
+
+/// For the window's Help. The page itself decides what is on.
+priv fn score_page_guides(mut o: Vec<GuideEntry>) {
+    for tag in SCORE_TAGS {
+        let need: GuideNeed = if tag == SB_REFRESH || tag == SB_DISCARD || tag == SB_DISMISS || tag == SB_REPEAT { .Open } else if tag >= SB_START && tag <= SB_SET { .Run } else { .Edit }
+        let (name, help) = (score_page_name(tag), score_page_help(tag))
+        guide_add(mut o, "scoreboard.${tag - SB_FIRST + 1}", tag, 1, need, name.en, name.es, help.en, help.es)
+    }
+}

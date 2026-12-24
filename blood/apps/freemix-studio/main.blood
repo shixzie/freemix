@@ -5,6 +5,32 @@ namespace freemix_studio_main
 /// 2 usage error.
 pub fn main() -> u8 needs { std.sys.Host } {
     let args: Vec<str> = std.os.args()
+    let bundled = false
+    if std.os.target() is .MacOs && finder_launch(args) {
+        bundled = studio_bundle_path(std.sys.Process.self_path() ?? "")
+    }
+    let picker = studio_picker_request(args, bundled) catch { error => return refuse(error.message) }
+    if picker is .Some(request) {
+        let picked = provide { OutputKit, ProjectPanelKit, std.tasks.PoolTasks } {
+            try run_project_picker(request.recent)
+        }
+        match picked {
+            .Ok(.None) => return 0u8,
+            .Ok(.Some(launch)) => args = launch.clone(),
+            .Err(error) => {
+                std.sys.Stdio.eprintln("freemix-studio: project picker failed: ${error}")
+                return 1u8
+            },
+        }
+    }
+    let project_request = studio_project_request(args) catch { error => return refuse(error.message) }
+    if project_request is .Some(command) {
+        let result = run_project_disk(command)
+        if !result.stderr.is_empty() { std.sys.Stdio.eprintln(result.stderr) }
+        if !result.stdout.is_empty() && !studio_write_stdout(result.stdout) { return 1u8 }
+        let .Some(launch) = result.launch else { return result.exit_code }
+        args = launch.clone()
+    }
     let parsed = try parse_args(args)
     match parsed {
         .Err(error) => {
@@ -69,6 +95,18 @@ pub fn main() -> u8 needs { std.sys.Host } {
             },
         },
     }
+}
+
+// Validate the requested Studio mode before opening the project or updating
+// the recent list. A trailing help flag must not make an offline change.
+priv fn studio_project_request(args: Vec<str>) -> Option<ProjectCommand> fails { StudioUsageError } {
+    let command = parse_project_command(args)?
+    if command is .Some(c) && c.action is .Launch { project, options, .. } {
+        let launch: Vec<str> = ["--project", project.clone()]
+        for option in options { launch.push(option.clone()) }
+        if !(parse_args(launch)? is .Run(_)) { fail StudioUsageError { message: "project open needs Studio session options after --" } }
+    }
+    move command
 }
 
 priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
@@ -168,7 +206,8 @@ priv fn run_outputs(opts: StudioCliOptions, target: freemix.studio_admin.AdminTa
     provide { http.DnsLookup, http.ClientFetch(cfg) } {
         provide { GuestClipboard.Mac } {
             provide { freemix.devices.ProducerAudio.Mac } {
-                match (try run_outputs_window(target, deck, quad, opts.outputs_snapshot, guidance_start(opts.language), opts.page)) {
+                match (try run_outputs_window(target, deck, quad, opts.outputs_snapshot, guidance_start(opts.language), opts.page,
+                    opts.preferences, opts.language.is_some())) {
                     .Ok(()) => 0u8,
                     .Err(error) => {
                         std.sys.Stdio.eprintln("freemix-studio: outputs window failed: ${error}")

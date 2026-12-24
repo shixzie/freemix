@@ -748,6 +748,8 @@ priv struct VirtualSetPort {
     told: bool = false
     // Until then, closing the window again loses the draft.
     leave_until: u64 = 0
+    /// What became of the commands.
+    tally: MediaTally = MediaTally {}
 }
 
 /// `token` must be a fresh random number.
@@ -756,13 +758,57 @@ priv fn new_virtual_set_port(token: u64) -> VirtualSetPort { VirtualSetPort { st
 /// Whether closing the window would lose a draft.
 priv fn virtual_set_unsaved(port: VirtualSetPort) -> bool { vs_unsaved(port.state) || port.state.conflict }
 
+/// Whether a command may have been carried out that the page no longer waits
+/// for. A lost edit ends this when a fresh reading leaves nothing unsaved. The
+/// camera and a removal need their own receipt.
+priv fn virtual_set_port_uncertain(port: VirtualSetPort) -> bool {
+    let flight: Option<u64> = if port.state.flight is .Some(held) { .Some(held.token) } else { .None }
+    media_loose(port.tally, flight)
+}
+
 priv fn virtual_set_port_take(mut port: VirtualSetPort, frame: VsFrame) {
     if frame.epoch != port.epoch {
+        // This one never left, and the page now drops it.
+        if port.state.pending.is_some() { media_refuse(mut port.tally) }
         port.epoch = frame.epoch
         vs_restarted(mut port.state)
     }
-    for answer in frame.answers { vs_answer(mut port.state, answer) }
+    for answer in frame.answers {
+        vs_answer(mut port.state, answer)
+        match answer {
+            .Done { token, .. } => { let _ = media_settle(mut port.tally, token) }
+            .Refused { token, .. } => { let _ = media_settle(mut port.tally, token, true) }
+        }
+    }
     port.data = frame.data.clone()
+}
+
+/// Follows what was read. Call once per pass, after the frames.
+priv fn virtual_set_port_sync(mut port: VirtualSetPort) {
+    let before = port.state.server.clone()
+    vs_sync(mut port.state, port.data)
+    let moved = before is .Some(old) && port.state.server is .Some(new) && !vs_same_show(old, new)
+    if moved || port.state.foreign { return media_unreadable(mut port.tally) }
+    if !port.data.online || port.state.flight.is_some() || port.state.conflict || vs_unsaved(port.state) { return }
+    if port.data.source is .Some(source) && source.full && source.scene == port.state.scene { media_read(mut port.tally, MediaPlace { owner: source.scene }) }
+}
+
+/// The worker took the job.
+priv fn virtual_set_port_handed(mut port: VirtualSetPort, job: VsJob) {
+    let .Send { order, .. } = job else { return }
+    let place: Option<MediaPlace> = .None
+    if order.operation is .Create { .. } | .Edit { .. } { place = .Some(MediaPlace { owner: order.scene }) }
+    media_sent(mut port.tally, order.token, place)
+}
+
+/// Call after the worker has ended. Its last receipts still count, and
+/// `virtual_set_port_uncertain` then tells whether a command has none.
+priv fn virtual_set_port_end(mut port: VirtualSetPort, frames: std.sync.Channel<VsFrame>) {
+    while frames.try_recv() is .Ok(frame) { virtual_set_port_take(mut port, frame) }
+    if port.state.pending.is_some() { media_refuse(mut port.tally) }
+    port.state.pending = .None
+    port.state.flight = .None
+    port.data = VsData {}
 }
 
 priv fn virtual_set_port_job(port: VirtualSetPort, request: VsRequest) -> VsJob {
@@ -777,8 +823,11 @@ priv fn virtual_set_port_unsent(mut port: VirtualSetPort, job: VsJob) {
     match job {
         .Show { .. } => {}
         .Open { .. } => { port.state.asked = false }
-        .Send { order, .. } => vs_answer(mut port.state, .Refused { token: order.token,
-            why: "The session is busy. Nothing was sent; try again. / La sesión está ocupada. No se envió nada; repite." })
+        .Send { order, .. } => {
+            media_refuse(mut port.tally)
+            vs_answer(mut port.state, .Refused { token: order.token,
+                why: "The session is busy. Nothing was sent; try again. / La sesión está ocupada. No se envió nada; repite." })
+        }
     }
 }
 
@@ -789,11 +838,11 @@ priv fn virtual_set_turn(mut pane: VirtualSetPane, mut port: VirtualSetPort, sho
     jobs: std.sync.Channel<VsJob>, frames: std.sync.Channel<VsFrame>) needs { OutputKit } {
     while frames.try_recv() is .Ok(frame) { virtual_set_port_take(mut port, frame) }
     if shown { virtual_set_collect(mut pane, mut port.state) }
-    vs_sync(mut port.state, port.data)
+    virtual_set_port_sync(mut port)
     if shown { paint_virtual_set(mut pane, mut port.state, port.data, now) }
     let visible = shown || port.state.flight.is_some()
     if visible != port.told && jobs.try_send(.Show { visible }) is .Ok(_) { port.told = visible }
     let .Some(made) = vs_next(mut port.state) else { return }
     let job = virtual_set_port_job(port, made)
-    if jobs.try_send(job.clone()) is .Err(_) { virtual_set_port_unsent(mut port, job) }
+    if jobs.try_send(job.clone()) is .Err(_) { virtual_set_port_unsent(mut port, job) } else { virtual_set_port_handed(mut port, job) }
 }

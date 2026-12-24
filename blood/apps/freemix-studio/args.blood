@@ -19,13 +19,15 @@ pub enum StudioCliCommand {
 }
 
 @derive(Copy, Eq, Show)
-pub enum OutputPage { Controls, Routing, Mixes, Stingers, Playlist, Inputs, Shortcuts, Designer, Titles, Mixer, Cues, Keyframes, Guests, Quad, VirtualSet, Plugins, Devices }
+pub enum OutputPage { Controls, Routing, Mixes, Stingers, Playlist, Inputs, Shortcuts, Designer, Titles, Mixer, Cues, Keyframes, Guests, Quad, VirtualSet, Plugins, Devices,
+    Clocks, Mics, Scoreboard, Settings, Grades, Dsp, Triggers, Overlays, Highlights, CueAuthor, MediaLists, Templates }
 
 // Each also has a `-snapshot` form with a PNG path. The Devices page is
 // `--pairing`, because `--devices` opens the panel of the switcher window.
-priv const OUTPUT_PAGE_FLAGS: [str; 17] = ["--outputs", "--routing", "--mixes", "--stingers", "--playlist", "--inputs",
+priv const OUTPUT_PAGE_FLAGS: [str; 29] = ["--outputs", "--routing", "--mixes", "--stingers", "--playlist", "--inputs",
     "--shortcuts", "--designer", "--titles", "--mixer", "--cues", "--keyframes", "--guests", "--quad",
-    "--virtual-set", "--plugins", "--pairing"]
+    "--virtual-set", "--plugins", "--pairing", "--clocks", "--mics", "--scoreboard",
+    "--settings", "--grades", "--dsp", "--triggers", "--overlays", "--highlights", "--cue-author", "--media-lists", "--templates"]
 
 priv fn output_flag(arg: str) -> bool { OUTPUT_PAGE_FLAGS.any { flag => flag == arg } }
 
@@ -49,6 +51,18 @@ priv fn output_page(arg: str) -> OutputPage {
         "--virtual-set" | "--virtual-set-snapshot" => .VirtualSet,
         "--plugins" | "--plugins-snapshot" => .Plugins,
         "--pairing" | "--pairing-snapshot" => .Devices,
+        "--clocks" | "--clocks-snapshot" => .Clocks,
+        "--mics" | "--mics-snapshot" => .Mics,
+        "--scoreboard" | "--scoreboard-snapshot" => .Scoreboard,
+        "--settings" | "--settings-snapshot" => .Settings,
+        "--grades" | "--grades-snapshot" => .Grades,
+        "--dsp" | "--dsp-snapshot" => .Dsp,
+        "--triggers" | "--triggers-snapshot" => .Triggers,
+        "--overlays" | "--overlays-snapshot" => .Overlays,
+        "--highlights" | "--highlights-snapshot" => .Highlights,
+        "--cue-author" | "--cue-author-snapshot" => .CueAuthor,
+        "--media-lists" | "--media-lists-snapshot" => .MediaLists,
+        "--templates" | "--templates-snapshot" => .Templates,
         _ => .Controls,
     }
 }
@@ -77,6 +91,8 @@ pub struct StudioCliOptions {
     pub page: OutputPage = OutputPage.Controls,
     /// Language of the Outputs window. Without one, the environment decides.
     pub language: Option<freemix.ui.GuideLocale> = .None,
+    /// The preferences file of this console, for the Outputs window.
+    pub preferences: Option<str> = .None,
     /// The Multiview window, over the same control session.
     pub multiview: bool = false,
     pub multiview_snapshot: Option<str> = .None,
@@ -268,6 +284,9 @@ priv fn check_replay_grants(grants: freemix.studio.StudioDaemonGrants) fails { S
     if dirs[0] == dirs[1] { fail StudioUsageError { message: "--replay-dir and --replay-export-dir must be different directories" } }
 }
 
+// Names no path: it may say more about this computer than a log should.
+priv const PREFERENCES_USAGE: str = "--preferences requires an absolute path to a file outside project folders"
+
 pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError } {
     let url: str = DEFAULT_STUDIO_URL.clone()
     let token: Option<str> = .None
@@ -283,6 +302,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     let outputs_snapshot: Option<str> = .None
     let page = OutputPage.Controls
     let language: Option<freemix.ui.GuideLocale> = .None
+    let preferences: Option<str> = .None
     let multiview = false
     let multiview_snapshot: Option<str> = .None
     let replay = false
@@ -379,6 +399,12 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             if parsed.is_none() { fail StudioUsageError { message: "unknown language `${args[at + 1]}`: expected en or es, such as es-MX" } }
             language = parsed
             at += 2
+        } else if arg == "--preferences" {
+            if at + 1 >= args.len() { fail StudioUsageError { message: "missing value for --preferences" } }
+            if preferences.is_some() { fail StudioUsageError { message: "option --preferences was provided more than once" } }
+            if !freemix.persistence.is_operator_file(args[at + 1]) { fail StudioUsageError { message: PREFERENCES_USAGE.clone() } }
+            preferences = .Some(args[at + 1].clone())
+            at += 2
         } else if arg == "--multiview" {
             multiview = true
             at += 1
@@ -451,6 +477,9 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     if language.is_some() && !outputs && outputs_snapshot is .None {
         fail StudioUsageError { message: "--lang requires an Outputs page, such as --outputs or --mixes" }
     }
+    if preferences.is_some() && !outputs && outputs_snapshot is .None {
+        fail StudioUsageError { message: "--preferences requires an Outputs page, such as --outputs or --settings" }
+    }
     if project is .Some(path) {
         if demo || remote || token is .Some(_) || control is .Some(_) || admin_control is .Some(_) {
             fail StudioUsageError { message: "--project starts its own daemon and cannot be combined with --demo, --url, --token, --control or --admin-control" }
@@ -480,7 +509,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     }
     let (width, height) = size ?? (1180, 760)
     StudioCliCommand.Run(StudioCliOptions { url, token, demo, once, role, window, snapshot, width, height, admin_control, devices,
-        control, outputs, outputs_snapshot, page, language, multiview, multiview_snapshot, replay, replay_snapshot, project, daemon, grants })
+        control, outputs, outputs_snapshot, page, language, preferences, multiview, multiview_snapshot, replay, replay_snapshot, project, daemon, grants })
 }
 
 pub fn version_text() -> str {
@@ -497,6 +526,7 @@ pub fn help_text() -> str {
     out.push("  freemix-studio --demo [--token <token>]\n")
     out.push("  freemix-studio --help\n")
     out.push("  freemix-studio --version\n\n")
+    out.push(project_help())
     out.push("Connection options:\n")
     out.push("  --url <base>       freemixd HTTP base URL [default: ${DEFAULT_STUDIO_URL}]\n")
     out.push("  --token <token>    Bearer token sent as `Authorization: Bearer <token>`\n")
@@ -517,6 +547,10 @@ pub fn help_text() -> str {
     out.push("  --lang <en|es>     Language of the Outputs window, such as es-MX. Without it,\n")
     out.push("                     FREEMIX_STUDIO_LANG, LC_ALL, LC_MESSAGES or LANG decides. The\n")
     out.push("                     window's Help menu changes it while running\n")
+    out.push("  --preferences </absolute/path>\n")
+    out.push("                     Settings of this console, for the Outputs window. The file must\n")
+    out.push("                     be outside project folders. Its language is used unless --lang\n")
+    out.push("                     is given, and a language chosen in Help is saved there\n")
     out.push("  --routing          Open Outputs on the logical routes and fullscreen displays page\n")
     out.push("  --mixes            Switch secondary mixes, ride a T-bar and key group overlays\n")
     out.push("  --stingers         Inspect, configure and fire eight Stinger slots on selected mixes\n")
@@ -539,13 +573,31 @@ pub fn help_text() -> str {
     out.push("  --pairing          Pair phones and tablets with a QR code and revoke them, in the\n")
     out.push("                     Outputs window. Needs an administrator key. --devices is the\n")
     out.push("                     panel of the switcher window\n")
+    out.push("  --clocks           Run timers and edit timer, time-of-day and media clocks\n")
+    out.push("  --mics             Set up microphone groups and monitor gain sharing\n")
+    out.push("  --scoreboard       Update the score and period on a title and run the game clock\n")
+    out.push("  --settings         Import and export console settings and shortcuts\n")
+    out.push("  --grades           Grade the color of inputs and scenes, compare A and B and keep\n")
+    out.push("                     a library of grades\n")
+    out.push("  --dsp              Set up the gate, equalizer and dynamics of input strips\n")
+    out.push("  --triggers         Edit the rules that fire shortcuts from media, and arm them\n")
+    out.push("  --overlays         Run overlay channels, their queues, transitions and looks\n")
+    out.push("  --highlights       Trim, order and play the clips of highlight reels\n")
+    out.push("  --cue-author       Write cue lists, their cues and steps. --cues runs them\n")
+    out.push("  --media-lists      Edit the items of media list inputs and cue them\n")
+    out.push("  --templates        Design title templates and their fields\n")
     out.push("  --shortcuts-snapshot <png> | --designer-snapshot <png> | --titles-snapshot <png>\n")
     out.push("  --mixer-snapshot <png> | --cues-snapshot <png>\n")
     out.push("  --keyframes-snapshot <png> | --guests-snapshot <png> | --quad-snapshot <png>\n")
     out.push("  --virtual-set-snapshot <png> | --plugins-snapshot <png> | --pairing-snapshot <png>\n")
+    out.push("  --clocks-snapshot <png> | --mics-snapshot <png> | --scoreboard-snapshot <png>\n")
+    out.push("  --settings-snapshot <png> | --grades-snapshot <png> | --dsp-snapshot <png>\n")
+    out.push("  --triggers-snapshot <png> | --overlays-snapshot <png> | --highlights-snapshot <png>\n")
+    out.push("  --cue-author-snapshot <png> | --media-lists-snapshot <png> | --templates-snapshot <png>\n")
     out.push("                     Titles screenshots include the title text. A Guests screenshot\n")
     out.push("                     stays offline and shows no guest. A Devices screenshot asks for\n")
-    out.push("                     nothing and shows no code, address or device\n")
+    out.push("                     nothing and shows no code, address or device. A Settings\n")
+    out.push("                     screenshot reads and writes no preferences\n")
     out.push("  --playlist-snapshot <png> | --inputs-snapshot <png>\n")
     out.push("  --mixes-snapshot <png> | --stingers-snapshot <png>\n")
     out.push("                     Save the chosen live page offscreen without sending commands\n")

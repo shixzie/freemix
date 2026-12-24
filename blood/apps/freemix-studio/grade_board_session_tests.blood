@@ -1,0 +1,278 @@
+namespace freemix_studio_main
+
+// The worker's session and the page's port over the scripted in-memory
+// transport. `td_*` are the daemon's records from the replay session's tests:
+// its handshake is at revision 5. The desk's own messages travel in lines of
+// this file's making, because the shared unions are not this page's business.
+
+@derive(Eq, std.Json)
+priv struct GbtOrder { id: str, revision: u64, command: freemix.protocol.GradeDeskCommand }
+
+priv layer GradeWireTape: GradeWire {
+    // A session named "mute" is one whose build lacks the messages.
+    fn ask(request: freemix.protocol.GradeDeskRequest) -> Option<str> {
+        if request.request_id.starts_with("mute-") { return .None }
+        .Some("GDQ ${std.json.encode(request)}\n")
+    }
+    fn order(id: str, revision: u64, command: freemix.protocol.GradeDeskCommand) -> Option<str> {
+        .Some("GDO ${std.json.encode(GbtOrder { id: id.clone(), revision, command: command.clone() })}\n")
+    }
+    fn answer(line: str) -> Option<freemix.protocol.GradeDeskMessage> {
+        if !line.starts_with("GDA ") { return .None }
+        if (try std.json.decode<freemix.protocol.GradeDeskMessage>(line[4..line.len() - 1])) is .Ok(page) { .Some(page.clone()) } else { .None }
+    }
+    fn look(request: freemix.protocol.GradePreviewRequest) -> Option<str> { .Some("GDL ${std.json.encode(request)}\n") }
+    fn part(line: str) -> Option<freemix.protocol.GradePreviewPart> {
+        if !line.starts_with("GDP ") { return .None }
+        if (try std.json.decode<freemix.protocol.GradePreviewPart>(line[4..line.len() - 1])) is .Ok(part) { .Some(part.clone()) } else { .None }
+    }
+}
+
+priv struct GbtRig { s: GbSession, port: GradeBoardPort, now: u64 = 10_000 }
+
+// One pass of both sides, with the frames and jobs handed over directly.
+priv fn gbst_pass(mut r: GbtRig) needs { freemix.client.ClientTransport, GradeWire } fails { freemix.studio_admin.AdminError } {
+    r.now += 50
+    grade_board_session_step(mut r.s, td_target()?, r.now)
+    if r.s.changed {
+        grade_board_port_take(mut r.port, grade_board_session_frame(r.s))
+        r.s.changed = false
+        r.s.answers = []
+    }
+    gb_sync(mut r.port.state, r.port.data)
+    if gb_next(mut r.port.state) is .Some(request) { grade_board_session_job(mut r.s, grade_board_port_job(r.port, request), r.now) }
+}
+
+priv fn gbst_reply(part: freemix.protocol.GradeDeskPart, source: GbSource) -> freemix.protocol.GradeDeskReply {
+    match part {
+        .Targets => .Targets { offset: 0, total: source.rows.len().to_u32(), rows: source.rows.clone() },
+        .Library => .Library { offset: 0, total: source.grades.len().to_u32(), grades: source.grades.clone() },
+        .Luts => .Luts { offset: 0, total: source.luts.len().to_u32(), luts: source.luts.clone() },
+        .Layers { scene } => {
+            if scene != 7 { return .UnknownScene { scene } }
+            let row = freemix.protocol.GradeDeskRow { target: .Layer { scene, layer: 2 }, name: "Logo", locked: false }
+            .Layers { scene, offset: 0, total: 1, rows: [row].to_vec() }
+        }
+    }
+}
+
+// Answers every read with `source`. The orders among what was sent are
+// returned. Asking for the list of scenes is counted in `scenes`.
+priv fn gbst_serve(mut r: GbtRig, source: GbSource, mut scenes: u64) -> Vec<GbtOrder> needs { freemix.client.ClientTransport, GradeWire }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let orders: Vec<GbtOrder> = []
+    for _ in 0..12 {
+        gbst_pass(mut r)?
+        while freemix.client.ClientTransport.outbound_take() is .Some(line) {
+            if line.starts_with("Bearer ") { continue }
+            if line.starts_with("GDO ") {
+                if (try std.json.decode<GbtOrder>(line[4..line.len() - 1])) is .Ok(order) { orders.push(order.clone()) }
+                continue
+            }
+            if line.starts_with("GDQ ") {
+                let .Ok(ask) = (try std.json.decode<freemix.protocol.GradeDeskRequest>(line[4..line.len() - 1])) else { continue }
+                ask.validate()?
+                let page = freemix.protocol.GradeDeskMessage { request_id: ask.request_id.clone(), server: td_server(), revision: source.revision, reply: gbst_reply(ask.query.part, source) }
+                freemix.client.ClientTransport.inject_inbound("GDA ${std.json.encode(page)}\n")?
+                continue
+            }
+            if freemix.protocol.decode_client_line(line)? is .SceneLayoutRequest(ask) {
+                scenes += 1
+                let row = freemix.protocol.SceneSummary { scene: freemix.protocol.WireSceneId { value: 7 }, name: "Studio", layers: 1, inputs: [] }
+                td_inject(.SceneLayout(freemix.protocol.SceneLayoutMessage { request_id: ask.request_id.clone(), server: td_server(), revision: source.revision,
+                    reply: .Index { offset: 0, total: 1, scenes: [row].to_vec() } }))?
+            }
+        }
+    }
+    orders
+}
+
+priv fn gbst_new(nonce: str = "run1") -> GbtRig {
+    let r = GbtRig { s: new_grade_board_session(nonce), port: new_grade_board_port(1) }
+    r.s.scrub = false
+    grade_board_session_job(mut r.s, .Show { visible: true }, r.now)
+    r
+}
+
+priv fn gbst_open(role: freemix.protocol.Role) -> GbtRig needs { freemix.client.ClientTransport, GradeWire }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = gbst_new()
+    gbst_pass(mut r)?
+    td_hello(role)?
+    let scenes: u64 = 0
+    let sent = gbst_serve(mut r, gbt_source(0, 5), mut scenes)?
+    if !sent.is_empty() || r.port.state.source.is_none() || (scenes != 0) != role.allows_edit() { fail freemix.studio_admin.AdminError { message: "the page did not open quietly" } }
+    gb_choose(mut r.port.state, .Input { input: 1 })
+    r
+}
+
+// A change of input 1's grade as every session hears of it.
+priv fn gbst_event(revision: u64) -> freemix.protocol.ServerMessage {
+    td_batch(revision, .GradeChanged { change: freemix.protocol.GradeDeskChange { target: .Input { input: 1 } }, history: freemix.protocol.EditHistoryStatus.empty() })
+}
+
+// Exposure 1 on input 1, pressed twice. Returns the one order that leaves.
+priv fn gbst_apply(mut r: GbtRig, source: GbSource) -> GbtOrder needs { freemix.client.ClientTransport, GradeWire }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let _ = gb_type(mut r.port.state, .Exposure, "1")
+    gb_press(mut r.port.state, GB_APPLY, r.now)
+    gb_press(mut r.port.state, GB_APPLY, r.now)
+    let scenes: u64 = 0
+    let sent = gbst_serve(mut r, source, mut scenes)?
+    if sent.len() != 1 { fail freemix.studio_admin.AdminError { message: "${sent.len()} orders were sent: ${r.port.state.note}" } }
+    sent[0].clone()
+}
+
+test "grade board: the session reads the desk whole and sends one order at its revision" {
+    provide { freemix.client.ClientTransport.Memory, GradeWireTape } {
+        let idle = new_grade_board_session("run0")
+        grade_board_session_step(mut idle, td_target()?, 1)
+        assert !freemix.client.ClientTransport.is_connected()
+        let r = gbst_open(.Graphics)?
+        assert r.port.data.choices.len() == 1 && r.port.state.source is .Some(read) && read.rows.len() == 4 && read.grades.len() == 2 && read.luts.len() == 1
+        let order = gbst_apply(mut r, gbt_source(0, 5))?
+        assert order.revision == 5 && order.id.starts_with("run1-grade-") && order.command.operation == (.Set { target: .Input { input: 1 }, values: gbt_values(1_000) })
+        let next = gbt_source(0, 6)
+        next.rows[1].state = gbt_own(gbt_values(1_000))
+        td_answer(.Accepted { id: order.id, revision: 6, scheduled_frame: .None })?
+        td_inject(gbst_event(6))?
+        let scenes: u64 = 0
+        assert gbst_serve(mut r, next, mut scenes)?.is_empty() && scenes == 0
+        assert !grade_board_unsaved(r.port) && r.port.state.note.starts_with("Done") && gb_saved_text(r.port.state, .Exposure) == "1"
+    }
+}
+
+test "grade board: an operator opens a scene by its number" {
+    provide { freemix.client.ClientTransport.Memory, GradeWireTape } {
+        let r = gbst_open(.Operator)?
+        let scenes: u64 = 0
+        assert gb_type(mut r.port.state, .Scene, "7")
+        gb_press(mut r.port.state, GB_SCENE, 1)
+        assert gbst_serve(mut r, gbt_source(0, 5), mut scenes)?.is_empty()
+        assert r.port.state.editor is .Some(e) && e.target == .Layer { scene: 7, layer: 2 } && scenes == 0
+        gb_press(mut r.port.state, GB_LOOK + 1, r.now)
+        gb_press(mut r.port.state, GB_LOOK + 1, r.now)
+        let sent = gbst_serve(mut r, gbt_source(0, 5), mut scenes)?
+        assert sent.len() == 1 && sent[0].command.operation == (.Preset { target: .Layer { scene: 7, layer: 2 }, preset: .Warm })
+        kst_reject(sent[0].id, "conflict", "x")?
+        gbst_pass(mut r)?
+        assert gb_type(mut r.port.state, .Scene, "8")
+        gb_press(mut r.port.state, GB_SCENE, 1)
+        assert gbst_serve(mut r, gbt_source(0, 5), mut scenes)?.is_empty()
+        assert r.port.state.source is .Some(none) && none.missing && r.port.state.editor.is_none()
+        assert grade_board_hint(r.port.state, r.port.data, .En).contains("no such scene")
+    }
+}
+
+test "grade board: parts from both sides of a change are never joined" {
+    provide { freemix.client.ClientTransport.Memory, GradeWireTape } {
+        let r = gbst_open(.Admin)?
+        let stamp = r.s.stamp
+        let scenes: u64 = 0
+        let next = gbt_source(0, 7)
+        next.rows[1].state = .None
+        td_inject(gbst_event(6))?
+        // The server has already moved on, which this session has yet to hear.
+        assert gbst_serve(mut r, next, mut scenes)?.is_empty()
+        assert r.s.stamp == stamp && r.port.state.source is .Some(old) && old.revision == 5
+        td_inject(gbst_event(7))?
+        assert gbst_serve(mut r, next, mut scenes)?.is_empty()
+        assert r.port.state.source is .Some(now) && now.revision == 7 && now.stamp == stamp + 1 && gb_saved_text(r.port.state, .Exposure) == "–"
+        // Other work in the show moves the revision and reads nothing again.
+        td_inject(td_program(8, 1))?
+        gbst_pass(mut r)?
+        assert r.s.parts.is_empty() && r.s.source is .Some(same) && same.revision == 8 && same.stamp == stamp + 1
+        // A gap reads everything again over a new handshake.
+        td_inject(td_program(10, 1))?
+        gbst_pass(mut r)?
+        assert r.s.resync
+    }
+}
+
+test "grade board: a lost or uncertain answer is never sent again and the draft stays" {
+    provide { freemix.client.ClientTransport.Memory, GradeWireTape } {
+        let r = gbst_open(.Operator)?
+        let _ = gbst_apply(mut r, gbt_source(0, 5))?
+        let epoch = r.port.epoch
+        assert grade_board_keep_open(mut r.port, 10) && r.port.state.note.starts_with("UNCONFIRMED") && !grade_board_keep_open(mut r.port, 20)
+        r.now += GBS_SEND_MS
+        gbst_pass(mut r)?
+        assert r.port.epoch == epoch + 1 && !r.port.data.online && r.port.state.drafted && r.port.state.note.contains("unknown")
+        r.now += 1_000
+        gbst_pass(mut r)?
+        td_hello(.Operator)?
+        let scenes: u64 = 0
+        assert gbst_serve(mut r, gbt_source(0, 5), mut scenes)?.is_empty()
+        assert r.port.state.drafted && gb_refusal(r.port.state, GB_APPLY).is_empty()
+    }
+    provide { freemix.client.ClientTransport.Memory, GradeWireTape } {
+        let r = gbst_open(.Admin)?
+        let order = gbst_apply(mut r, gbt_source(0, 5))?
+        kst_reject(order.id, "internal", "commit outcome unknown")?
+        gbst_pass(mut r)?
+        assert !r.port.data.online && r.port.state.flight.is_none() && r.port.state.note.contains("unknown") && r.port.state.drafted
+    }
+}
+
+test "grade board: an order planned on other grades is refused before it leaves" {
+    provide { freemix.client.ClientTransport.Memory, GradeWireTape } {
+        let r = gbst_open(.Admin)?
+        gb_press(mut r.port.state, GB_LOOK + 1, r.now)
+        gb_press(mut r.port.state, GB_LOOK + 1, r.now)
+        // The change arrives between the press and the sending.
+        td_inject(gbst_event(6))?
+        let next = gbt_source(0, 6)
+        next.rows[1].state = .None
+        let scenes: u64 = 0
+        assert gbst_serve(mut r, next, mut scenes)?.is_empty()
+        assert r.port.state.flight.is_none() && r.port.state.note.contains("changed first")
+        // One made before the connection broke is dropped.
+        let order = GbOrder { token: 1, scene: 0, stamp: r.s.stamp, command: freemix.protocol.GradeDeskCommand { operation: .Clear { target: .Program } } }
+        grade_board_session_job(mut r.s, .Send { epoch: r.s.epoch - 1, order }, r.now)
+        assert r.s.held.is_none()
+    }
+}
+
+test "grade board: refusals are explained in both languages without the server's own words" {
+    provide { freemix.client.ClientTransport.Memory, GradeWireTape } {
+        let r = gbst_open(.Admin)?
+        let order = gbst_apply(mut r, gbt_source(0, 5))?
+        td_answer(.Rejected { id: order.id.clone(), code: "conflict", message: "secret /show/film.cube", fields: [freemix.protocol.FieldIssue.new("input", "input_locked", "locked")],
+            current_revision: 5, retryable: false, reason: .None })?
+        gbst_pass(mut r)?
+        assert r.port.state.flight.is_none() && r.port.state.drafted && r.port.state.note.contains("padlocked") && r.port.data.online
+        let again = gbst_apply(mut r, gbt_source(0, 5))?
+        assert again.id != order.id
+    }
+    for issue in ["revision_conflict", "missing_revision", "permission_denied", "unknown_input", "unknown_scene", "unknown_layer", "unknown_grade", "no_grade", "grade_unchanged",
+        "grade_in_use", "grade_not_drawable", "grade_limit", "duplicate_grade_name", "path_like_name", "invalid_grade", "invalid_grade_desk_command", "project_locked", "input_locked"] {
+        assert gbt_both(gbs_reason("conflict", issue)) && gbs_reason("conflict", issue) != gbs_reason("conflict", "other")
+    }
+    assert gbt_both(gbs_reason("x", "other")) && gbs_reason("revision_conflict", "") == gbs_reason("conflict", "revision_conflict")
+}
+
+test "grade board: other roles and other hosts ask nothing" {
+    provide { freemix.client.ClientTransport.Memory, GradeWireTape } {
+        let r = gbst_new()
+        gbst_pass(mut r)?
+        td_hello(.Audio)?
+        let scenes: u64 = 0
+        assert gbst_serve(mut r, gbt_source(0, 5), mut scenes)?.is_empty()
+        assert r.port.data.refusal == GBS_ROLE && r.port.data.source.is_none() && r.s.parts.is_empty() && scenes == 0
+        let far = new_grade_board_session("run2")
+        grade_board_session_job(mut far, .Show { visible: true }, 1)
+        grade_board_session_step(mut far, DeckTarget { endpoint: "192.168.1.5:9100", token: "local-secret" }, 1)
+        assert far.stopped && !freemix.client.ClientTransport.is_connected() && !far.problem.contains("local-secret")
+    }
+}
+
+test "grade board: a build without the shared messages says so and sends no order" {
+    provide { freemix.client.ClientTransport.Memory, GradeWireTape } {
+        let r = gbst_new("mute")
+        gbst_pass(mut r)?
+        td_hello(.Admin)?
+        for _ in 0..4 { gbst_pass(mut r)? }
+        assert r.port.data.online && r.port.data.refusal == GBS_BUILD && r.port.data.source.is_none()
+        assert grade_board_reason(r.port, GB_APPLY, "") == GBS_BUILD
+    }
+}

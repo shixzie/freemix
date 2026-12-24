@@ -1,0 +1,98 @@
+namespace freemix_studio_main
+
+priv layer PcDesk(missing: u64, clean: bool): freemix.studio.ProjectDesk {
+    fn run(task: freemix.studio.LauncherTask) -> freemix.studio.LauncherDone fails { freemix.studio.LauncherFault } {
+        let show = freemix.studio.LauncherProject { path: "/s/a.freemix", name: "Fri\u{1b}[2Jday ñ", inputs: 4, revision: 2 }
+        for _ in 0..missing { show.missing.push(freemix.studio.LauncherMedia { uri: "asset://a.png", input: 3, state: .Linked }) }
+        match task {
+            .Open { .. } => .Checked { project: show },
+            .SaveAs { .. } => .Created { project: show, copy: freemix.studio.LauncherCopy { files: 2, bytes: 9, private_settings: 1 } },
+            _ => fail freemix.studio.LauncherFault { kind: .Failed, message: "disk\nfull", clean },
+        }
+    }
+}
+
+priv fn pc_args(line: str) -> Vec<str> { line.split(" ") }
+
+priv fn pc_parse(line: str) -> ProjectCommand fails { StudioUsageError } {
+    parse_project_command(pc_args(line))? ?? fail project_fail("not a project command")
+}
+
+priv fn pc_error(line: str) -> str {
+    match (try pc_parse(line)) { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+test "project workflow: the command line names every path and option once" {
+    assert parse_project_command([])? is .None
+    assert parse_project_command(pc_args("--project /s/a.freemix"))? is .None
+    let new = pc_parse("project new /s/a.freemix/ --name Friday --max-mib 5 --recent /u/r.json")?
+    assert new.max_mib == 5 && new.recent == .Some("/u/r.json")
+    assert new.action is .Run { task } && task == .New { destination: "/s/a.freemix", name: "Friday" }
+    let from = pc_parse("project new /s/a.freemix --template /t/x.freemix")?
+    assert from.action is .Run { task } && task == .NewFromTemplate { template: "/t/x.freemix", destination: "/s/a.freemix", name: .None }
+    let relink = pc_parse("project relink /s/a.freemix --from asset://a.png --file /m/b.png")?
+    assert relink.action is .Run { task } && task == .RelinkFile { project: "/s/a.freemix", from: "asset://a.png", file: "/m/b.png" }
+    assert relink.recent.is_none()
+    assert pc_error("project").contains("needs an operation")
+    assert pc_error("project erase /s/a.freemix").contains("unknown project operation")
+    assert pc_error("project open a.freemix").contains("absolute")
+    assert pc_error("project open /s/a").contains(".freemix")
+    assert pc_error("project save-as /s/a.freemix").contains("needs 2 paths")
+    assert pc_error("project new /s/a.freemix").contains("--name or --template")
+    assert pc_error("project new /s/a.freemix --name A --name B").contains("more than once")
+    assert pc_error("project check /s/a.freemix --name A").contains("does not apply")
+    assert pc_error("project check /s/a.freemix -- --outputs").contains("project open")
+    assert pc_error("project relink /s/a.freemix --from asset://a.png --file /b --asset asset://b").contains("either")
+    assert pc_error("project recent").contains("--recent")
+    assert pc_error("project recent --recent r.json").contains("absolute")
+    assert pc_error("project new /s/a.freemix --name A --max-mib 0").contains("--max-mib")
+    assert pc_error("project open /s/a.freemix -- --project /s/b.freemix").contains("already names")
+}
+
+test "project workflow: open hands a checked project to the usual launch" {
+    let command = pc_parse("project open /s/a.freemix -- --outputs --native-media")?
+    provide { PcDesk(0, true) } {
+        let r = run_project_command(command)
+        assert r.exit_code == 0 && r.launch == .Some(pc_args("--project /s/a.freemix --outputs --native-media"))
+        // An escape from the file never reaches the terminal; letters do.
+        assert r.stdout.contains("name=Fri [2Jday ñ") && !r.stdout.contains("\u{1b}")
+        assert parse_args(r.launch ?? [])? is .Run(options) && options.project == .Some("/s/a.freemix")
+    }
+    provide { PcDesk(1, true) } {
+        let r = run_project_command(command)
+        assert r.exit_code == 1 && r.launch.is_none() && r.stderr.contains("--allow-missing")
+        assert r.stdout.contains("media\tasset://a.png\tinput=3\tsymbolic link")
+        let accepted = run_project_command(pc_parse("project open /s/a.freemix --allow-missing")?)
+        assert accepted.exit_code == 0 && accepted.launch == .Some(pc_args("--project /s/a.freemix"))
+    }
+}
+
+test "project workflow: outcomes state copied credentials and leftover files" {
+    provide { PcDesk(0, false) } {
+        let copy = run_project_command(pc_parse("project save-as /s/a.freemix /s/b.freemix")?)
+        assert copy.exit_code == 0 && copy.launch.is_none()
+        assert copy.stdout.contains("files=2\tbytes=9") && copy.stdout.contains("may hold credentials")
+        let failed = run_project_command(pc_parse("project new /s/b.freemix --name B")?)
+        assert failed.exit_code == 1 && failed.stdout.is_empty()
+        assert failed.stderr == "error: disk full; files of the failed operation may remain"
+    }
+}
+
+priv fn pc_kind(fault: freemix.persistence.WorkflowFault) -> freemix.studio.LauncherFaultKind { project_fault(fault, true).kind }
+
+test "project workflow: disk results keep their meaning on the way to the launcher" {
+    assert pc_kind(.Busy) == .Busy && pc_kind(.Import { fault: .Busy }) == .Busy
+    assert pc_kind(.Cancelled) == .Cancelled && pc_kind(.Import { fault: .Cancelled }) == .Cancelled
+    assert pc_kind(.Storage) == .Failed && pc_kind(.DestinationExists) == .Refused && pc_kind(.Linked) == .Refused
+    assert !project_fault(.Storage, false).clean
+    let view = project_view(freemix.persistence.ProjectCheck {
+        root: "/s/a.freemix", name: "A", project_id: 1, revision: 3, inputs: 2, interrupted: true,
+        missing: [freemix.persistence.MissingMedia {
+            reference: freemix.persistence.MediaReference { uri: "asset://a.png", used: .Picture, input: 2 }, state: .WrongKind,
+        }].to_vec(),
+    })
+    assert view.path == "/s/a.freemix" && view.revision == 3 && view.interrupted
+    assert view.missing == [freemix.studio.LauncherMedia { uri: "asset://a.png", input: 2, state: .WrongKind }].to_vec()
+    assert project_private(freemix.persistence.TemplateReport { streams: 2, browser_inputs: 1, live_lan_pin: true }) == 4
+    assert (try project_recent_file(.None)) is .Err(_)
+}

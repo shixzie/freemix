@@ -1,0 +1,335 @@
+namespace freemix_studio_main
+
+// The Mic Mix page without a session, a window or a microphone. `mbt_*` are
+// also used by the tests of its session.
+
+priv fn mbt_member(input: u64, weight_milli: u64 = 1_000, priority: u64 = 0, enabled: bool = true) -> freemix.protocol.MicDeskMember {
+    freemix.protocol.MicDeskMember { input: input_wire(input), weight_milli, priority, enabled }
+}
+
+// Group 1 with inputs 1 and 2, and group 3 with input 5. Input 6 is in none.
+priv fn mbt_config() -> freemix.protocol.MicDeskConfig {
+    freemix.protocol.MicDeskConfig { groups: [
+        freemix.protocol.MicDeskGroup { number: 1, name: "Panel", members: [mbt_member(1), mbt_member(2, 1_500, 2)].to_vec() },
+        freemix.protocol.MicDeskGroup { number: 3, name: "Hosts", members: [mbt_member(5)].to_vec() },
+    ].to_vec() }
+}
+
+priv fn mbt_live(config: freemix.protocol.MicDeskConfig) -> freemix.protocol.MicDeskStatus {
+    freemix.protocol.MicDeskStatus { fingerprint: config.fingerprint(), frame: 9, groups: [freemix.protocol.MicDeskGroupStatus { number: 1, eligible: 2, open: 1, held: false }].to_vec(),
+        strips: [freemix.protocol.MicDeskStripStatus { input: input_wire(1), number: 1, level_millionths: 100_000, eligible: true, open: true, ducked: false, share_millionths: 750_000, gain_millionths: 1_000_000 },
+            freemix.protocol.MicDeskStripStatus { input: input_wire(2), number: 1, level_millionths: 0, eligible: true, open: false, ducked: true, share_millionths: 250_000, gain_millionths: 100_000 }].to_vec() }
+}
+
+priv fn mbt_stage() -> MicBoardStage {
+    MicBoardStage { inputs: [(1u64, "Ana"), (2u64, "Luis"), (5u64, "Host"), (6u64, "Guest")].to_vec().map { row => (row.0, row.1.clone()) } }
+}
+
+priv fn mbt_data(role: freemix.protocol.Role, config: freemix.protocol.MicDeskConfig, revision: u64 = 5) -> MicBoardData {
+    MicBoardData { online: true, epoch: 1, role: .Some(role), current: true, stage: mbt_stage(),
+        picture: .Some(MicBoardPicture { server: td_server(), revision, touched: revision, config: config.clone() }) }
+}
+
+priv fn mbt_state(data: MicBoardData) -> MicBoardState {
+    let s = MicBoardState {}
+    mic_board_sync(mut s, data, 1_000)
+    s
+}
+
+// Presses what is on screen now.
+priv fn mbt_press(mut s: MicBoardState, data: MicBoardData, tag: i64) -> Option<MicBoardOperation> {
+    let seen = mic_board_seen(s)
+    mic_board_press(mut s, data, tag, seen)
+}
+
+priv fn mbt_wish(operation: Option<MicBoardOperation>) -> Option<freemix.protocol.MicDeskOperation> {
+    if operation is .Some(ready) { .Some(ready.command.operation.clone()) } else { .None }
+}
+
+test "mic board: tags are unique, in range, and every control has words in both languages" {
+    let tags: Vec<i64> = []
+    for tag in MB_REFRESH..=MB_NEXT {
+        let help = mic_board_help(tag)
+        assert !help.en.is_empty() && !help.es.is_empty() && help.en != help.es
+        let title = mic_board_title(MicBoardState {}, MicBoardData {}, tag)
+        assert !title.en.is_empty() && !title.es.is_empty()
+        tags.push(tag)
+    }
+    for i in 0..MB_ROWS.to_i64() {
+        tags.push(MB_ROW + i)
+        tags.push(MB_ROW_ON + i)
+        tags.push(MB_GROUP + i)
+    }
+    let guides: Vec<GuideEntry> = []
+    mic_board_guides(mut guides)
+    for i in 0..tags.len() {
+        assert tags[i] >= MB_FIRST && tags[i] <= MB_LAST
+        for j in i + 1..tags.len() { assert tags[i] != tags[j] }
+        assert guides.any({ g => tags[i] >= g.first && tags[i] < g.first + g.count })
+    }
+    for row in mic_board_menu() { assert row.key.is_empty() && tags.contains(row.tag) && mic_board_menu_es(row.title).is_some() }
+    let fields: Vec<GuideEntry> = []
+    mic_board_field_guides(mut fields)
+    assert fields.len() == GUIDE_MIC_FIELDS.len() && MIC_BOARD_FIELDS + 1 == fields.len()
+    for i in 0..fields.len() { assert fields[i].id == GUIDE_MIC_FIELDS[i] && !fields[i].name.es.is_empty() && !fields[i].what.es.is_empty() }
+}
+
+test "mic board: switches name the groups on screen and go out one at a time" {
+    let config = mbt_config()
+    let data = mbt_data(.Audio, config)
+    let s = mbt_state(data)
+    assert s.group == 1 && s.input == 0
+    let .Some(first) = mbt_press(mut s, data, MB_ROW_ON + 1) else { assert false; return }
+    assert first.token == 1 && !first.again && first.revision == 5 && first.command.fingerprint == config.fingerprint()
+    assert first.command.operation == .SetMember { number: 1, member: mbt_member(2, 1_500, 2, false) }
+    assert mbt_press(mut s, data, MB_GROUP_ON).is_none() && !mic_board_enabled(s, data, MB_NEW)
+    assert !mic_board_answer(mut s, 9, .Accepted { revision: 6 }) && s.flight.is_some()
+    assert mic_board_answer(mut s, 1, .Accepted { revision: 6 }) && s.flight.is_none() && !s.warn
+    assert mbt_wish(mbt_press(mut s, data, MB_GROUP_ON)) == .Some(.EnableGroup { number: 1, enabled: false })
+}
+
+test "mic board: a new group takes the first free number and is shown when it arrives" {
+    let data = mbt_data(.Operator, mbt_config())
+    let s = mbt_state(data)
+    let .Some(.SetGroup { group }) = mbt_wish(mbt_press(mut s, data, MB_NEW)) else { assert false; return }
+    assert group.number == 2 && group.members.is_empty()
+    assert mic_board_answer(mut s, 1, .Accepted { revision: 6 })
+    let config = mic_board_after(mbt_config(), .SetGroup { group })
+    let next = mbt_data(.Operator, config, 6)
+    mic_board_sync(mut s, next, 1_100)
+    assert s.group == 2 && !s.warn && s.own.is_none()
+    for number in 1..=8u64 { if config.group(number).is_none() { config.groups.push(freemix.protocol.MicDeskGroup { number }) } }
+    let full = mbt_data(.Operator, config, 7)
+    let t = mbt_state(full)
+    assert mic_board_plan(t, full, MB_NEW) is .Err(why) && why.en.contains("8 groups")
+}
+
+test "mic board: an input joins a group, and one of another group moves with its settings" {
+    let config = mbt_config()
+    config.groups[1].members[0].weight_milli = 2_000
+    let data = mbt_data(.Audio, config)
+    let s = mbt_state(data)
+    assert mic_board_joiners(s, data) == [(5u64, 3u64), (6u64, 0u64)].to_vec() && !mic_board_enabled(s, data, MB_ADD)
+    s.joining = 6
+    assert mic_board_title(s, data, MB_ADD).en == "Add"
+    s.joining = 5
+    assert mic_board_title(s, data, MB_ADD).en == "Move here"
+    let .Some(wish) = mbt_wish(mbt_press(mut s, data, MB_ADD)) else { assert false; return }
+    assert wish == .SetMember { number: 1, member: mbt_member(5, 2_000) }
+    assert mic_board_answer(mut s, 1, .Accepted { revision: 6 })
+    let after = mic_board_after(config, wish)
+    assert after.member(input_wire(5)) == .Some((1, mbt_member(5, 2_000))) && after.groups[1].members.is_empty()
+    let next = mbt_data(.Audio, after, 6)
+    mic_board_sync(mut s, next, 1_100)
+    assert s.input == 5 && s.joining == 0
+    assert mbt_wish(mbt_press(mut s, next, MB_REMOVE)) == .Some(.RemoveMember { input: input_wire(5) })
+}
+
+test "mic board: typed group settings are checked and saved together with the members of now" {
+    let data = mbt_data(.Audio, mbt_config())
+    let s = mbt_state(data)
+    assert mic_board_text(s, 0) == "Panel" && mic_board_text(s, 1) == "30" && mic_board_text(s, 2) == "300" && mic_board_text(s, 3) == "-50" && mic_board_text(s, 4) == "-20"
+    for (at, bad) in [(0u64, " "), (0u64, "123456789012345678901234567890123"), (1u64, "0.5"), (1u64, "2001"), (2u64, "-1"), (3u64, "1"), (4u64, "-96.1"), (3u64, "x")] {
+        let t = s.clone()
+        mic_board_typed(mut t, data, at, bad)
+        assert mbt_press(mut t, data, MB_SAVE).is_none() && t.flight.is_none() && t.warn && mic_board_unsaved(t)
+    }
+    mic_board_typed(mut s, data, 1, "40.5")
+    mic_board_typed(mut s, data, 4, "-12,5")
+    // Settings of a microphone wait until these are saved.
+    let _ = mbt_press(mut s, data, MB_ROW)
+    mic_board_typed(mut s, data, 5, "2")
+    assert mic_board_text(s, 5) == "1" && s.warn
+    // Another person's new member is no conflict, and is kept.
+    let config = mic_board_after(mbt_config(), .SetMember { number: 1, member: mbt_member(6) })
+    let next = mbt_data(.Audio, config, 6)
+    mic_board_sync(mut s, next, 1_100)
+    let .Some(.SetGroup { group }) = mbt_wish(mbt_press(mut s, next, MB_SAVE)) else { assert false; return }
+    assert group.response_us == 40_500 && group.priority_duck_millidb == -12_500 && group.name == "Panel" && group.members.len() == 3
+    // A refusal keeps what was typed.
+    assert mic_board_answer(mut s, 1, .Refused { issue: "input_locked" }) && mic_board_text(s, 1) == "40.5" && s.warn
+    let _ = mbt_press(mut s, next, MB_SAVE)
+    assert mic_board_answer(mut s, 2, .Accepted { revision: 7 }) && !mic_board_unsaved(s)
+}
+
+test "mic board: weight and priority are typed or stepped within their limits" {
+    let data = mbt_data(.Audio, mbt_config())
+    let s = mbt_state(data)
+    assert !mic_board_editable(s, data, true) && !mic_board_enabled(s, data, MB_HEAVIER)
+    let _ = mbt_press(mut s, data, MB_ROW + 1)
+    assert s.input == 2 && mic_board_text(s, 5) == "1.5" && mic_board_text(s, 6) == "2"
+    let _ = mbt_press(mut s, data, MB_HEAVIER)
+    assert mic_board_text(s, 5) == "1.6"
+    // Back at what is saved there is nothing to save.
+    let _ = mbt_press(mut s, data, MB_LIGHTER)
+    assert s.draft.is_none() && !mic_board_enabled(s, data, MB_SAVE)
+    for _ in 0..4 { let _ = mbt_press(mut s, data, MB_LOWER) }
+    assert mic_board_text(s, 6) == "0"
+    for (at, bad) in [(5u64, "0"), (5u64, "16.001"), (6u64, "256"), (6u64, "1.5"), (6u64, "")] {
+        let t = s.clone()
+        mic_board_typed(mut t, data, at, bad)
+        assert mbt_press(mut t, data, MB_SAVE).is_none() && t.flight.is_none() && t.warn
+    }
+    mic_board_typed(mut s, data, 5, "16")
+    assert mbt_wish(mbt_press(mut s, data, MB_SAVE)) == .Some(.SetMember { number: 1, member: mbt_member(2, 16_000, 0) })
+}
+
+test "mic board: settings changed elsewhere conflict until yours are kept or dropped" {
+    let data = mbt_data(.Audio, mbt_config())
+    let s = mbt_state(data)
+    mic_board_typed(mut s, data, 3, "-40")
+    let config = mbt_config()
+    config.groups[0].name = "Table"
+    let next = mbt_data(.Audio, config, 6)
+    mic_board_sync(mut s, next, 1_100)
+    assert mic_board_text(s, 3) == "-40" && !mic_board_enabled(s, next, MB_SAVE) && mic_board_enabled(s, next, MB_KEEP) && !mic_board_editable(s, next, false)
+    let kept = s.clone()
+    let _ = mbt_press(mut kept, next, MB_KEEP)
+    let .Some(.SetGroup { group }) = mbt_wish(mbt_press(mut kept, next, MB_SAVE)) else { assert false; return }
+    assert group.threshold_millidb == -40_000 && group.name == "Panel"
+    let _ = mbt_press(mut s, next, MB_DISCARD)
+    assert mic_board_text(s, 0) == "Table" && !mic_board_unsaved(s)
+    // The group goes away under the typing.
+    mic_board_typed(mut s, next, 3, "-41")
+    let gone = mbt_data(.Audio, mic_board_after(config, .RemoveGroup { number: 1 }), 7)
+    mic_board_sync(mut s, gone, 1_200)
+    assert s.draft.is_none() && s.group == 3 && s.warn
+}
+
+test "mic board: a press on groups that have changed since they were painted sends nothing" {
+    let data = mbt_data(.Admin, mbt_config())
+    let s = mbt_state(data)
+    let seen = mic_board_seen(s)
+    let next = mbt_data(.Admin, mic_board_after(mbt_config(), .EnableGroup { number: 1, enabled: false }), 6)
+    mic_board_sync(mut s, next, 1_050)
+    assert mic_board_press(mut s, next, MB_GROUP_ON, seen).is_none() && s.flight.is_none() && s.warn
+    assert mbt_wish(mbt_press(mut s, next, MB_GROUP_ON)) == .Some(.EnableGroup { number: 1, enabled: true })
+}
+
+test "mic board: deleting takes a second press in time and for the same group" {
+    let data = mbt_data(.Audio, mbt_config())
+    let s = mbt_state(data)
+    for tag in [MB_DELETE, MB_CLEAR] {
+        assert mbt_press(mut s, data, tag).is_none() && s.flight.is_none() && s.again == tag
+        mic_board_sync(mut s, data, s.now_ms + MIC_BOARD_AGAIN_MS)
+        assert mbt_press(mut s, data, tag).is_none() && s.flight.is_none()
+    }
+    let _ = mbt_press(mut s, data, MB_DELETE)
+    let _ = mbt_press(mut s, data, MB_GROUP + 2)
+    assert s.group == 3 && mbt_press(mut s, data, MB_DELETE).is_none()
+    assert mbt_wish(mbt_press(mut s, data, MB_DELETE)) == .Some(.RemoveGroup { number: 3 })
+}
+
+test "mic board: a closed padlock holds what changes how its input shares, and passes a new name" {
+    let data = mbt_data(.Admin, mbt_config())
+    data.stage.locked = [2u64].to_vec()
+    let s = mbt_state(data)
+    for tag in [MB_GROUP_ON, MB_HOLD_LAST, MB_ROW_ON, MB_ROW_ON + 1, MB_DELETE, MB_CLEAR] {
+        assert mic_board_plan(s, data, tag) is .Err(why) && why.en.contains("Luis") && why.es.contains("Luis")
+        assert mic_board_off(s, data, tag).en.contains("padlock")
+    }
+    mic_board_typed(mut s, data, 0, "Debate")
+    assert mic_board_enabled(s, data, MB_SAVE)
+    mic_board_typed(mut s, data, 1, "31")
+    assert !mic_board_enabled(s, data, MB_SAVE)
+    // The other group is free.
+    let _ = mbt_press(mut s, data, MB_GROUP + 2)
+    assert mic_board_enabled(s, data, MB_GROUP_ON)
+    s.joining = 2
+    assert !mic_board_enabled(s, data, MB_ADD)
+    data.stage.project_locked = true
+    assert mic_board_plan(s, data, MB_GROUP_ON) == .Err(mic_board_reason("project_locked"))
+}
+
+test "mic board: an edit in doubt blocks the page and repeats only with its first token" {
+    let data = mbt_data(.Operator, mbt_config())
+    let s = mbt_state(data)
+    let .Some(first) = mbt_press(mut s, data, MB_GROUP_ON) else { assert false; return }
+    let broken = MicBoardData { epoch: 2, stage: mbt_stage() }
+    mic_board_sync(mut s, broken, 1_100)
+    assert s.doubt.is_some() && s.flight.is_none() && mic_board_unsettled(s)
+    assert !mic_board_enabled(s, broken, MB_REPEAT) && !mic_board_enabled(s, broken, MB_DISMISS)
+    let again = mbt_data(.Operator, mbt_config())
+    again.epoch = 2
+    mic_board_sync(mut s, again, 1_200)
+    assert mic_board_verdict(s, again) == .Untouched && mbt_press(mut s, again, MB_NEW).is_none() && !mic_board_editable(s, again, false)
+    let done = s.clone()
+    let made = mbt_data(.Operator, mic_board_after(mbt_config(), first.command.operation), 6)
+    made.epoch = 2
+    mic_board_sync(mut done, made, 1_250)
+    assert mic_board_verdict(done, made) == .Looks
+    let _ = mbt_press(mut done, made, MB_DISMISS)
+    assert done.doubt.is_none() && done.flight.is_none() && mic_board_enabled(done, made, MB_GROUP_ON)
+    let .Some(second) = mbt_press(mut s, again, MB_REPEAT) else { assert false; return }
+    assert second.again && second.token == first.token && second.command == first.command && second.revision == first.revision
+    // The door was shut, which says nothing about the first try.
+    assert mic_board_answer(mut s, first.token, .Refused { issue: "resource_exhausted" }) && s.doubt.is_some()
+    let other = again.clone()
+    let .Some(picture) = other.picture.clone() else { assert false; return }
+    picture.server.log_id = "restored"
+    other.picture = .Some(picture)
+    mic_board_sync(mut s, other, 1_300)
+    assert mic_board_verdict(s, other) == .Gone && mbt_press(mut s, other, MB_REPEAT).is_none() && s.flight.is_none()
+}
+
+test "mic board: a role without audio sees no group and can press nothing" {
+    let data = mbt_data(.Audio, mbt_config())
+    let s = mbt_state(data)
+    mic_board_typed(mut s, data, 0, "Debate")
+    for role in [freemix.protocol.Role.Viewer] {
+        let denied = mbt_data(role, mbt_config())
+        mic_board_sync(mut s, denied, 1_100)
+        assert s.picture.is_none() && s.draft.is_none() && s.group == 0
+        for tag in MB_FIRST..=MB_LAST { assert !mic_board_enabled(s, denied, tag) && mbt_press(mut s, denied, tag).is_none() }
+        for text in [mic_board_header(s, denied), mic_board_group_text(s, denied), mic_board_list_text(s), mic_board_hint(s, denied)] { assert !text.en.contains("Panel") && !text.en.contains("Ana") }
+        assert mic_board_hint(s, denied).en.contains("role")
+    }
+}
+
+test "mic board: levels, shares and ducking are shown only while they are live" {
+    let config = mbt_config()
+    let data = mbt_data(.Audio, config)
+    let s = mbt_state(data)
+    assert mic_board_group_text(s, data).en.contains("does not report") && mic_board_row_live(s, data, config.groups[0].members[0]).en == "no live report"
+    let .Some(picture) = data.picture.clone() else { assert false; return }
+    picture.live = .Some(mbt_live(config))
+    data.picture = .Some(picture)
+    mic_board_sync(mut s, data, 1_100)
+    assert !s.warn && mic_board_group_text(s, data).en.contains("1 open")
+    let (ana, luis) = (config.groups[0].members[0], config.groups[0].members[1])
+    let text = mic_board_row_live(s, data, ana)
+    assert text.en.contains("OPEN") && text.en.contains("-20 dB") && text.en.contains("75%") && text.en.contains("gain 0 dB") && mic_board_row_open(s, data, ana)
+    let down = mic_board_row_live(s, data, luis)
+    assert down.es.contains("ATENUADO") && down.en.contains("-∞ dB") && down.en.contains("gain -20 dB") && !mic_board_row_open(s, data, luis)
+    let off = data.clone()
+    off.online = false
+    mic_board_sync(mut s, off, 1_200)
+    assert !mic_board_row_live(s, off, ana).en.contains("dB") && !mic_board_row_open(s, off, ana) && mic_board_header(s, off).en.contains("OFFLINE")
+}
+
+test "mic board: long hints break at a space and unknown codes become fixed sentences" {
+    assert mic_board_lines("short") == ("short", "")
+    let (first, second) = mic_board_lines(mic_board_hint(mbt_state(mbt_data(.Audio, mbt_config())), mbt_data(.Audio, mbt_config())).es)
+    assert first.len() <= 100 && !second.is_empty() && !second.starts_with(" ")
+    let secret = "/Users/someone/key"
+    assert mic_board_reason(secret) == freemix.ui.guide_text("The server refused this change.", "El servidor rechazó este cambio.")
+    for issue in ["mic_automix_changed", "unknown_mic_group", "not_a_member", "already_a_member", "too_many_microphones", "not_a_microphone", "invalid_mic_automix",
+        "out_of_range", "duplicate_microphone", "project_locked", "input_locked", "unknown_input", "permission_denied", "resource_exhausted", "unavailable"] {
+        assert mic_board_reason(issue) != mic_board_reason(secret) && !mic_board_reason(issue).es.is_empty()
+    }
+}
+
+test "mic board: nine microphones take two pages" {
+    let config = freemix.protocol.MicDeskConfig { groups: [freemix.protocol.MicDeskGroup {}].to_vec() }
+    for id in 1..=9u64 { config.groups[0].members.push(mbt_member(id)) }
+    let data = mbt_data(.Audio, config)
+    let s = mbt_state(data)
+    assert mic_board_rows(s).len() == 8 && !mic_board_enabled(s, data, MB_BACK)
+    let _ = mbt_press(mut s, data, MB_NEXT)
+    assert mic_board_rows(s).len() == 1 && !mic_board_enabled(s, data, MB_NEXT) && mic_board_list_text(s).en == "Microphones 9 to 9 of 9"
+    let _ = mbt_press(mut s, data, MB_ROW)
+    assert s.input == 9 && mic_board_editor_text(s, data).es.contains("Entrada 9")
+    let next = mbt_data(.Audio, mic_board_after(config, .RemoveMember { input: input_wire(9) }), 6)
+    mic_board_sync(mut s, next, 1_100)
+    assert s.page == 0 && s.input == 0
+}

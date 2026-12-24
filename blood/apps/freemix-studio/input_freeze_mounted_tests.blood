@@ -1,0 +1,28 @@
+namespace freemix_studio_main
+
+// Needs `OutputView.frozen_inputs`.
+test "input freeze: the Inputs page plans live control despite edit refusals, locks and unsaved fields" {
+    let view = input_check_view()
+    let form = t_form(4, view)
+    form.conflict = true
+    view.edit_refusal = .Some("this session lacks the edit_project permission")
+    view.locked_inputs = [4]
+    assert plan_input(view, form, IN_FREEZE) == .Ok(.Freeze { input: input_wire(4), frozen: true })
+    assert plan_input(view, form, IN_PAUSE).is_err()
+    view.frozen_inputs = [4]
+    assert plan_input(view, form, IN_FREEZE) == .Ok(.Freeze { input: input_wire(4), frozen: false })
+    assert input_state_text(view, view.catalogue[3]).contains("FROZEN") && !input_state_text(view, view.catalogue[0]).contains("FROZEN")
+    for block in 0..4 {
+        let shut = view.clone()
+        let target = form.chosen
+        if block == 0 { shut.online = false }
+        if block == 1 { shut.run_refusal = .Some("viewer") }
+        if block == 2 { shut.busy = true }
+        if block == 3 { target = 77 }
+        assert plan_input(shut, t_form(target, shut), IN_FREEZE).is_err()
+    }
+    view.frozen_inputs = []
+    view.catalogue[3].lifecycle.closed = true
+    assert t_why(view, form, IN_FREEZE).contains("Reopen")
+    assert IN_FREEZE == IN_LAST && IN_FREEZE >= IN_ROW + IN_ROWS.to_i64()
+}

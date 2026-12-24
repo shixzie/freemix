@@ -1,0 +1,414 @@
+namespace freemix_studio_main
+
+// The project picker as a pure state machine around `freemix.studio.Launcher`.
+// It decides which file panel to show, what the disk worker does and which
+// arguments Studio starts with. It opens no file and no window.
+
+/// Largest copy, in bytes. The same as the default of `freemix-studio project`.
+priv const PICK_MAX_BYTES: u64 = 68_719_476_736
+
+@derive(Copy, Eq, Show)
+priv enum ProjectPickerSurface { Switcher, Outputs, Multiview }
+
+@derive(Copy, Eq, Show)
+priv enum ProjectPickerPress {
+    New, FromTemplate, Open, OpenRecent, Forget, Prune, SaveAs, SaveTemplate, Recheck, Relink, Accept, Native, Launch, Cancel, Minimize, Quit
+}
+
+// A control's tag is PICK_FIRST and its place in this list.
+priv const PICK_FIRST: i64 = 2101
+priv const PICK_PRESSES: [ProjectPickerPress; 16] = [.New, .FromTemplate, .Open, .OpenRecent, .Forget, .Prune, .SaveAs, .SaveTemplate, .Recheck,
+    .Relink, .Accept, .Native, .Launch, .Cancel, .Minimize, .Quit]
+
+priv fn picker_press_tag(press: ProjectPickerPress) -> i64 {
+    for i in 0..PICK_PRESSES.len() { if PICK_PRESSES[i] == press { return PICK_FIRST + i.to_i64() } }
+    0
+}
+
+priv fn picker_tag_press(tag: i64) -> Option<ProjectPickerPress> {
+    for i in 0..PICK_PRESSES.len() { if PICK_FIRST + i.to_i64() == tag { return .Some(PICK_PRESSES[i]) } }
+    .None
+}
+
+/// What an open file panel is for. It keeps the project it was opened for.
+@derive(Eq, Show)
+priv enum ProjectPickerAsk {
+    NewAt
+    TemplateFrom
+    TemplateTo { template: str }
+    OpenAt
+    SaveAsTo { project: str }
+    SaveTemplateTo { project: str }
+    RelinkWith { project: str, uri: str }
+}
+
+/// What the operator typed or selected, read from the window on every pass.
+@derive(Eq, Show)
+priv struct ProjectPickerForm {
+    name: str = ""
+    recent: str = ""
+    missing: str = ""
+    surface: ProjectPickerSurface = ProjectPickerSurface.Switcher
+    lang: freemix.ui.GuideLanguage = freemix.ui.GuideLanguage.En
+}
+
+@derive(Eq, Show)
+priv struct ProjectPicker {
+    launcher: freemix.studio.Launcher
+    form: ProjectPickerForm = ProjectPickerForm {}
+    // Both are off for every newly chosen project.
+    native_media: bool = false
+    accept_missing: bool = false
+    ask: Option<ProjectPickerAsk> = .None
+    /// The last operation on a project, which a notice may refer to.
+    last: Option<freemix.studio.LauncherTask> = .None
+    /// Replaces the launcher's notice until the next press.
+    note: Option<freemix.ui.GuideText> = .None
+    quitting: bool = false
+}
+
+priv fn new_project_picker(recent_list: bool, lang: freemix.ui.GuideLanguage) -> ProjectPicker {
+    ProjectPicker { launcher: freemix.studio.Launcher.new(recent_list), form: ProjectPickerForm { lang } }
+}
+
+@derive(Eq, Show)
+priv enum ProjectPickerEvent {
+    /// Once, before anything else.
+    Begin
+    Press { press: ProjectPickerPress }
+    Panel { answer: ProjectPanelAnswer }
+    Answer { ticket: u64, result: Result<freemix.studio.LauncherDone, freemix.studio.LauncherFault> }
+}
+
+@derive(Eq, Show)
+priv enum ProjectPickerEffect {
+    Panel { request: ProjectPanelRequest }
+    Run { ticket: u64, task: freemix.studio.LauncherTask }
+    /// Cancel the running copy.
+    Stop
+    /// Close the window. Without arguments the operator quit.
+    Finish { launch: Option<Vec<str>> }
+}
+
+// ---- Paths and arguments ---------------------------------------------------
+
+priv fn picker_leaf(path: str) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    path[at..path.len()].clone()
+}
+
+priv fn picker_stem(path: str) -> str {
+    let leaf = picker_leaf(path)
+    if leaf.ends_with(".freemix") { leaf[0..leaf.len() - 8].clone() } else { leaf }
+}
+
+/// A chosen folder, if its name says that it is a project.
+priv fn picker_bundle(path: str) -> Option<str> {
+    let clean = bundle_path(path)
+    if !clean.starts_with("/") || !clean.ends_with(".freemix") || picker_stem(clean).is_empty() { return .None }
+    .Some(clean)
+}
+
+/// Where a new project goes. The disk refuses a path that already exists, so
+/// adding the extension can never overwrite anything.
+priv fn picker_destination(path: str) -> Option<str> {
+    let clean = bundle_path(path)
+    picker_bundle(if clean.ends_with(".freemix") { clean } else { "${clean}.freemix" })
+}
+
+/// A file name for the save panel, made from a show name.
+priv fn picker_file_name(name: str) -> str {
+    let plain = project_plain(name).replace("/", "-").replace(":", "-").trim().clone()
+    let base = if plain.is_empty() || plain.starts_with(".") { "Untitled" } else { plain }
+    if base.ends_with(".freemix") { base } else { "${base}.freemix" }
+}
+
+/// For `parse_args`. Native media is the only grant that the picker can give.
+/// Devices, recordings, streams and displays need options of their own.
+priv fn picker_arguments(project: str, surface: ProjectPickerSurface, native_media: bool, lang: freemix.ui.GuideLanguage) -> Vec<str> {
+    let args: Vec<str> = ["--project", project.clone()].to_vec()
+    match surface {
+        .Switcher => args.push("--window"),
+        .Multiview => args.push("--multiview"),
+        .Outputs => {
+            args.push("--outputs")
+            args.push("--lang")
+            args.push(match lang { .En => "en", .Es => "es" })
+        },
+    }
+    if native_media { args.push("--native-media") }
+    args
+}
+
+// ---- Missing media ---------------------------------------------------------
+
+/// One missing file with every input that uses it. Input 0 is the whole show.
+@derive(Eq, Show)
+priv struct ProjectPickerMissing { uri: str, state: freemix.studio.LauncherMediaState, inputs: Vec<u64> }
+
+priv fn picker_missing(state: ProjectPicker) -> Vec<ProjectPickerMissing> {
+    let rows: Vec<ProjectPickerMissing> = []
+    let .Some(project) = state.launcher.chosen else { return rows }
+    for item in project.missing {
+        let known = false
+        for i in 0..rows.len() {
+            if rows[i].uri != item.uri { continue }
+            known = true
+            if !rows[i].inputs.contains(item.input) { rows[i].inputs.push(item.input) }
+        }
+        if !known { rows.push(ProjectPickerMissing { uri: item.uri.clone(), state: item.state, inputs: [item.input].to_vec() }) }
+    }
+    rows
+}
+
+priv fn picker_selected_missing(state: ProjectPicker) -> Option<ProjectPickerMissing> {
+    for row in picker_missing(state) { if row.uri == state.form.missing { return .Some(row.clone()) } }
+    .None
+}
+
+// ---- Rules -----------------------------------------------------------------
+
+priv fn picker_working(state: ProjectPicker) -> bool { state.launcher.phase is .Working { .. } }
+
+/// Why a control is off, or None when it may be pressed.
+priv fn picker_refusal(state: ProjectPicker, press: ProjectPickerPress) -> Option<freemix.ui.GuideText> {
+    if press == .Quit || press == .Minimize { return .None }
+    if state.quitting { return .Some(freemix.ui.guide_text("The window is closing.", "La ventana se está cerrando.")) }
+    if press == .Cancel {
+        if state.launcher.phase is .Working { cancelling, .. } && !cancelling { return .None }
+        return .Some(freemix.ui.guide_text("There is nothing to cancel.", "No hay nada que cancelar."))
+    }
+    if picker_working(state) || state.ask.is_some() { return .Some(picker_launcher_refusal(.Working)) }
+    match press {
+        .OpenRecent | .Forget => {
+            if !state.launcher.recent_list { return .Some(picker_launcher_refusal(.NoRecentList)) }
+            if !(state.launcher.recent.any { row => row.path == state.form.recent }) {
+                return .Some(freemix.ui.guide_text("Choose a recent project first.", "Elige antes un proyecto reciente."))
+            }
+        },
+        .Prune => {
+            if !state.launcher.recent_list { return .Some(picker_launcher_refusal(.NoRecentList)) }
+            if (state.launcher.recent.all { row => row.presence == .Available }) {
+                return .Some(freemix.ui.guide_text("Every recent project is there.", "Todos los proyectos recientes están disponibles."))
+            }
+        },
+        .SaveAs | .SaveTemplate | .Recheck | .Native => if state.launcher.chosen.is_none() { return .Some(picker_launcher_refusal(.NothingChosen)) },
+        .Relink => if picker_selected_missing(state).is_none() { return .Some(freemix.ui.guide_text("No missing file is selected.", "No hay un archivo ausente seleccionado.")) },
+        .Accept => if picker_missing(state).is_empty() { return .Some(freemix.ui.guide_text("No media is missing.", "No falta ningún archivo.")) },
+        .Launch => {
+            if state.launcher.chosen.is_none() { return .Some(picker_launcher_refusal(.NothingChosen)) }
+            if !state.accept_missing && !picker_missing(state).is_empty() { return .Some(picker_launcher_refusal(.MediaMissing)) }
+        },
+        .New | .FromTemplate | .Open | .Cancel | .Minimize | .Quit => (),
+    }
+    .None
+}
+
+/// Takes what the window shows. Nothing changes once the window is closing.
+priv fn picker_collect(mut state: ProjectPicker, form: ProjectPickerForm) {
+    if !state.quitting { state.form = form.clone() }
+}
+
+// ---- Steps -----------------------------------------------------------------
+
+priv fn picker_chosen_path(state: ProjectPicker) -> str {
+    if state.launcher.chosen is .Some(project) { project.path.clone() } else { "" }
+}
+
+// Every change of the launcher goes through here, so that no consent given for
+// one project is ever used for another.
+priv fn picker_advance(move state: ProjectPicker, event: freemix.studio.LauncherEvent) -> (ProjectPicker, Vec<ProjectPickerEffect>) {
+    let path = picker_chosen_path(state)
+    let missing = picker_missing(state)
+    let (next, effects) = freemix.studio.launcher_step(state.launcher, event)
+    state.launcher = next
+    if picker_chosen_path(state) != path {
+        state.native_media = false
+        state.accept_missing = false
+    }
+    if picker_missing(state) != missing { state.accept_missing = false }
+    let out: Vec<ProjectPickerEffect> = []
+    for effect in effects {
+        match effect {
+            .Run { ticket, task } => {
+                if !(task is .Remember { .. } | .ListRecent | .Forget { .. } | .PruneRecent) { state.last = .Some(task.clone()) }
+                out.push(.Run { ticket, task: task.clone() })
+            },
+            .Cancel { .. } => out.push(.Stop),
+            .Launch { project } => out.push(.Finish {
+                launch: .Some(picker_arguments(project, state.form.surface, state.native_media, state.form.lang)),
+            }),
+        }
+    }
+    // Quit waits for the disk, including the entry in the recent list.
+    if state.quitting && !picker_working(state) { out.push(.Finish { launch: .None }) }
+    (state, out)
+}
+
+priv fn picker_task(move state: ProjectPicker, task: freemix.studio.LauncherTask) -> (ProjectPicker, Vec<ProjectPickerEffect>) {
+    picker_advance(move state, .Ask { task: task.clone() })
+}
+
+priv fn picker_show(move state: ProjectPicker, ask: ProjectPickerAsk) -> (ProjectPicker, Vec<ProjectPickerEffect>) {
+    let request = picker_panel(state, ask)
+    state.ask = .Some(ask.clone())
+    (state, [ProjectPickerEffect.Panel { request }].to_vec())
+}
+
+priv fn picker_panel(state: ProjectPicker, ask: ProjectPickerAsk) -> ProjectPanelRequest {
+    let typed = state.form.name.trim().clone()
+    let shown = if !typed.is_empty() { typed } else if state.launcher.chosen is .Some(project) { project.name.clone() } else { "" }
+    let (kind, suggested): (ProjectPanelKind, str) = match ask {
+        .NewAt | .TemplateTo { .. } => (.SaveProject, picker_file_name(state.form.name)),
+        .SaveAsTo { .. } => (.SaveProject, picker_file_name(shown)),
+        .SaveTemplateTo { .. } => (.SaveProject, picker_file_name("${shown} template")),
+        .TemplateFrom | .OpenAt => (.OpenProject, ""),
+        .RelinkWith { .. } => (.OpenMedia, ""),
+    }
+    let (message, button) = picker_panel_words(ask)
+    ProjectPanelRequest { kind, message: message.pick(state.form.lang), button: button.pick(state.form.lang), suggested }
+}
+
+priv fn picker_press(move state: ProjectPicker, press: ProjectPickerPress) -> (ProjectPicker, Vec<ProjectPickerEffect>) {
+    if picker_refusal(state, press) is .Some(why) {
+        // While the window closes, its own message stays.
+        if !state.quitting { state.note = .Some(why) }
+        return (state, [])
+    }
+    if press != .Minimize && press != .Quit { state.note = .None }
+    let project = picker_chosen_path(state)
+    let recent = state.form.recent.clone()
+    match press {
+        .New => picker_show(move state, .NewAt),
+        .FromTemplate => picker_show(move state, .TemplateFrom),
+        .Open => picker_show(move state, .OpenAt),
+        .SaveAs => picker_show(move state, .SaveAsTo { project }),
+        .SaveTemplate => picker_show(move state, .SaveTemplateTo { project }),
+        .Relink => {
+            let uri = state.form.missing.clone()
+            picker_show(move state, .RelinkWith { project, uri })
+        },
+        .OpenRecent => picker_task(move state, .Open { project: recent }),
+        .Recheck => picker_task(move state, .Open { project }),
+        .Forget => picker_task(move state, .Forget { project: recent }),
+        .Prune => picker_task(move state, .PruneRecent),
+        .Accept => {
+            state.accept_missing = !state.accept_missing
+            (state, [])
+        },
+        .Native => {
+            state.native_media = !state.native_media
+            (state, [])
+        },
+        .Launch => {
+            let accept_missing = state.accept_missing
+            picker_advance(move state, .Launch { accept_missing })
+        },
+        .Cancel => picker_advance(move state, .Cancel),
+        .Minimize => (state, []),
+        .Quit => {
+            if state.quitting { return (state, []) }
+            state.quitting = true
+            // Without a running operation this only finishes.
+            picker_advance(move state, .Cancel)
+        },
+    }
+}
+
+priv fn picker_answered(move state: ProjectPicker, answer: ProjectPanelAnswer) -> (ProjectPicker, Vec<ProjectPickerEffect>) {
+    let .Some(ask) = state.ask.clone() else { return (state, []) }
+    state.ask = .None
+    let path = match answer {
+        .Chosen { path } => path.clone(),
+        .Cancelled => return (state, []),
+        .Failed => {
+            state.note = .Some(freemix.ui.guide_text("The file panel gave no usable path.", "El panel de archivos no dio una ruta utilizable."))
+            return (state, [])
+        },
+    }
+    if ask is .RelinkWith { project, uri } { return picker_task(move state, .RelinkFile { project: project.clone(), from: uri.clone(), file: path }) }
+    let opens = ask is .OpenAt | .TemplateFrom
+    let .Some(bundle) = (if opens { picker_bundle(path) } else { picker_destination(path) }) else {
+        state.note = .Some(freemix.ui.guide_text("Choose a project folder whose name ends in .freemix.", "Elige una carpeta de proyecto cuyo nombre termine en .freemix."))
+        return (state, [])
+    }
+    let typed = state.form.name.trim().clone()
+    // A copy keeps the name of its show unless another one was typed. A new
+    // show takes the name of its file.
+    let copied: Option<str> = if typed.is_empty() { .None } else { .Some(typed.clone()) }
+    let fresh = if typed.is_empty() { picker_stem(bundle) } else { typed }
+    match ask {
+        .TemplateFrom => picker_show(move state, .TemplateTo { template: bundle }),
+        .OpenAt => picker_task(move state, .Open { project: bundle }),
+        .NewAt => picker_task(move state, .New { destination: bundle, name: fresh }),
+        .TemplateTo { template } => picker_task(move state, .NewFromTemplate { template: template.clone(), destination: bundle, name: .Some(fresh) }),
+        .SaveAsTo { project } => picker_task(move state, .SaveAs { project: project.clone(), destination: bundle, name: copied }),
+        .SaveTemplateTo { project } => picker_task(move state, .SaveTemplate { project: project.clone(), destination: bundle, name: copied }),
+        .RelinkWith { .. } => (state, []),
+    }
+}
+
+priv fn picker_step(state: ProjectPicker, event: ProjectPickerEvent) -> (ProjectPicker, Vec<ProjectPickerEffect>) {
+    let next = state.clone()
+    match event {
+        .Begin => if state.launcher.recent_list { picker_task(move next, .ListRecent) } else { (next, []) },
+        .Press { press } => picker_press(move next, press),
+        .Panel { answer } => picker_answered(move next, answer),
+        .Answer { ticket, result } => {
+            // A name that was used must not end up on the next project too.
+            if result is .Ok(.Created { .. }) && state.launcher.phase is .Working { ticket: open, .. } && open == ticket { next.form.name = "" }
+            picker_advance(move next, .Finished { ticket, result: result.clone() })
+        },
+    }
+}
+
+// ---- Driving ---------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct ProjectPickerOrder { ticket: u64, task: freemix.studio.LauncherTask }
+
+priv struct ProjectPickerAnswer { ticket: u64, result: Result<freemix.studio.LauncherDone, freemix.studio.LauncherFault> }
+
+@derive(Eq, Show)
+priv struct ProjectPickerEnd { launch: Option<Vec<str>> }
+
+/// The state and what is still to be done for it outside.
+priv struct ProjectPickerDrive {
+    state: ProjectPicker
+    /// For the worker. The launcher never has two operations at once.
+    order: Option<ProjectPickerOrder> = .None
+    /// The running operation must stop. Its answer still comes.
+    stop: bool = false
+    end: Option<ProjectPickerEnd> = .None
+}
+
+/// One event and all that follows from it, file panels included.
+priv fn picker_apply(mut d: ProjectPickerDrive, event: ProjectPickerEvent) needs { ProjectPanels } {
+    let queue: Vec<ProjectPickerEvent> = [event.clone()].to_vec()
+    let at = 0u64
+    while at < queue.len() {
+        let (next, effects) = picker_step(d.state, queue[at])
+        at += 1
+        d.state = next
+        for effect in effects {
+            match effect {
+                .Panel { request } => queue.push(.Panel { answer: ProjectPanels.choose(request) }),
+                .Run { ticket, task } => d.order = .Some(ProjectPickerOrder { ticket, task: task.clone() }),
+                .Stop => d.stop = true,
+                .Finish { launch } => d.end = .Some(ProjectPickerEnd { launch: launch.clone() }),
+            }
+        }
+    }
+}
+
+/// The disk side. It ends when `orders` is closed. Each order gets one answer,
+/// and there is only one at a time, so `answers` always has room.
+priv fn picker_worker(orders: std.sync.Channel<ProjectPickerOrder>, answers: std.sync.Channel<ProjectPickerAnswer>)
+    needs { freemix.studio.ProjectDesk } {
+    loop {
+        let order = orders.recv() catch { _ => return }
+        let result = try freemix.studio.ProjectDesk.run(order.task)
+        if answers.try_send(ProjectPickerAnswer { ticket: order.ticket, result }) is .Err(_) { return }
+    }
+}

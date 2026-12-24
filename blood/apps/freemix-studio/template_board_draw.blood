@@ -1,0 +1,116 @@
+namespace freemix_studio_main
+
+// The canvas of the Templates page as plain pixels: the boxes and colors of a
+// title, what is selected, and where a drag would leave it. It draws no letters
+// and no pictures; the Titles page shows the title as it plays.
+
+priv const TPL_CANVAS_W: f64 = 400.0
+priv const TPL_CANVAS_H: f64 = 225.0
+/// Room around the title, so that its edge can be seen and held.
+priv const TPL_EDGE: f64 = 10.0
+/// How far from a corner a press still holds it, in points.
+priv const TPL_GRIP: f64 = 6.0
+// Filling more boxes than this would only slow the page.
+priv const TPL_FILLS: u64 = 96
+
+/// Everything the picture depends on. Equal ones need no new picture.
+@derive(Eq)
+priv struct TplStage {
+    elements: Vec<freemix.protocol.WireDesignElement> = []
+    overview: Option<freemix.protocol.TitleDesignOverview> = .None
+    selected: Vec<u64> = []
+    /// Where the selection is, or would be left by the drag.
+    frame: Option<freemix.ui.DesignerBox> = .None
+    dragging: bool = false
+}
+
+/// The title with the draft in its place, back to front, shown ones only.
+priv fn tpl_stage(s: TplState) -> TplStage {
+    let .Some(d) = s.desk else { return TplStage {} }
+    let now = d.clone()
+    if s.mine is .Some(.Element(row)) {
+        for i in 0..now.sheet.elements.len() { if now.sheet.elements[i].id == row.id { now.sheet.elements[i] = row.clone() } }
+    }
+    if s.mine is .Some(.Sheet(o)) && d.sheet.overview is .Some(old) {
+        let next = old.clone()
+        next.width = o.width
+        next.height = o.height
+        next.background = o.background
+        now.sheet.overview = .Some(move next)
+    }
+    let elements = now.sheet.elements.filter { e => tpl_shown(now.sheet, e) }
+    elements.sort_by_key { e => e.z }
+    TplStage { elements, overview: now.sheet.overview.clone(), selected: now.selected.clone(), frame: now.dragged(s.snap), dragging: s.grip.is_some() }
+}
+
+// A color over the black behind the canvas.
+priv fn tpl_over(c: freemix.protocol.WireDesignColor, opacity: u8) -> (u8, u8, u8) {
+    let a = c.alpha.to_u64() * opacity.to_u64()
+    ((c.red.to_u64() * a / 65_025).to_u8(), (c.green.to_u64() * a / 65_025).to_u8(), (c.blue.to_u64() * a / 65_025).to_u8())
+}
+
+priv fn tpl_corners(x: f64, y: f64, w: f64, h: f64) -> Vec<(f64, f64)> { [(x, y), (x + w, y), (x + w, y + h), (x, y + h)] }
+
+priv fn tpl_draw_ellipse(mut p: KfPicture, x: f64, y: f64, w: f64, h: f64, ink: (u8, u8, u8)) {
+    // Rows outside the picture are not worth a step.
+    let first = std.f64.max(y, 0.0)
+    let last = std.f64.min(y + h, TPL_CANVAS_H)
+    let at = first
+    while at < last {
+        let up = (at - y - h / 2.0) / (h / 2.0)
+        let half = std.f64.sqrt(std.f64.max(1.0 - up * up, 0.0)) * w / 2.0
+        kf_fill(mut p, x + w / 2.0 - half, at, half * 2.0, 1.0 / KF_DOTS, ink)
+        at += 1.0 / KF_DOTS
+    }
+}
+
+priv fn tpl_draw_element(mut p: KfPicture, e: freemix.protocol.WireDesignElement, x: f64, y: f64, w: f64, h: f64, filled: bool) {
+    match e.kind {
+        .Shape { shape, fill, stroke, stroke_width, .. } => {
+            if filled && fill.alpha > 0 {
+                let ink = tpl_over(fill, e.opacity)
+                if shape == .Ellipse { tpl_draw_ellipse(mut p, x, y, w, h, ink) } else { kf_fill(mut p, x, y, w, h, ink) }
+            }
+            if stroke_width > 0 && shape == .Rectangle { kf_box(mut p, tpl_corners(x, y, w, h), tpl_over(stroke, e.opacity), 1.0) }
+        }
+        .Image { placeholder, .. } => {
+            if filled && placeholder.alpha > 0 { kf_fill(mut p, x, y, w, h, tpl_over(placeholder, e.opacity)) }
+            kf_line(mut p, (x, y), (x + w, y + h), 0.5, KF_LINE_INK)
+            kf_line(mut p, (x + w, y), (x, y + h), 0.5, KF_LINE_INK)
+        }
+        _ => {
+            if filled && e.style.background is .Some(c) && c.alpha > 0 { kf_fill(mut p, x, y, w, h, tpl_over(c, e.opacity)) }
+            // A bar of the text's color where its line stands.
+            let long = w * 0.6
+            let left = match e.style.horizontal { .Start => x, .Center => x + (w - long) / 2.0, .End => x + w - long }
+            let tall = std.f64.min(h * 0.4, 8.0)
+            let top = match e.style.vertical { .Start => y + h * 0.1, .Center => y + (h - tall) / 2.0, .End => y + h * 0.9 - tall }
+            kf_fill(mut p, left, top, long, tall, tpl_over(e.style.color, e.opacity))
+        }
+    }
+    kf_box(mut p, tpl_corners(x, y, w, h), KF_LINE_INK, 0.5)
+}
+
+/// The boxes of the title; orange frames are selected, blue is their frame
+/// with its four corners.
+priv fn template_board_picture(v: TplStage) -> KfPicture {
+    let p = kf_blank(TPL_CANVAS_W, TPL_CANVAS_H)
+    let .Some(o) = v.overview else { return p }
+    let at = tpl_view(o, TPL_CANVAS_W, TPL_CANVAS_H)
+    kf_fill(mut p, at.0, at.1, o.width.to_f64() * at.2, o.height.to_f64() * at.2, tpl_over(o.background, 255))
+    let drawn: u64 = 0
+    for e in v.elements {
+        drawn += 1
+        tpl_draw_element(mut p, e, at.0 + e.x.to_f64() * at.2, at.1 + e.y.to_f64() * at.2, e.width.to_f64() * at.2, e.height.to_f64() * at.2, drawn <= TPL_FILLS)
+    }
+    for e in v.elements {
+        if !v.selected.contains(e.id) { continue }
+        kf_box(mut p, tpl_corners(at.0 + e.x.to_f64() * at.2, at.1 + e.y.to_f64() * at.2, e.width.to_f64() * at.2, e.height.to_f64() * at.2), KF_PICK_INK, 1.0)
+    }
+    if v.frame is .Some(f) {
+        let corners = tpl_corners(at.0 + f.x.to_f64() * at.2, at.1 + f.y.to_f64() * at.2, f.width.to_f64() * at.2, f.height.to_f64() * at.2)
+        kf_box(mut p, corners, KF_CURVE_INK, if v.dragging { 1.5 } else { 0.5 })
+        for c in corners { kf_fill(mut p, c.0 - 3.0, c.1 - 3.0, 6.0, 6.0, KF_CURVE_INK) }
+    }
+    p
+}

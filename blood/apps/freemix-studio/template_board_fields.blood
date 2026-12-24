@@ -1,0 +1,668 @@
+namespace freemix_studio_main
+
+// The settings of the Templates page. The inspector has twelve places, and what
+// is chosen decides which settings stand there. A setting is typed, or turned
+// by a button through a short list. The limits are those of the titles package.
+
+@derive(Copy, Eq, Show)
+priv enum TplSlot {
+    Name, X, Y, Width, Height, Layer, Opacity, Visible
+    Family, Weight, Size, Ink, Spacing, LineHeight, Across, Down, FitMin, Stretch, MaxLines, Ellipsis
+    Backing, EdgeInk, EdgeWidth, ShadeInk, ShadeX, ShadeY, ColorField
+    Source, Part, PartText, PartFamily, PartWeight, PartSize, PartInk, PartSpacing, PartLine
+    Fit, Holder, Form, Fill, Stroke, StrokeWidth, Radius
+    ClockName, ClockDown, ClockStart, ClockAt, ClockFormat
+    Toward, Speed, Gap, TickerAt
+    Exposed, Kind, Value, Parent
+    Backdrop, Font, FontFamily, FontWeight, FontAsset
+    Number, Preset, Logo
+}
+
+priv const TPL_WEIGHTS: [freemix.protocol.WireDesignWeight; 5] = [.Light, .Regular, .Medium, .Bold, .Black]
+priv const TPL_SIDES: [freemix.protocol.WireDesignAlign; 3] = [.Start, .Center, .End]
+priv const TPL_FITS: [freemix.protocol.WireDesignFit; 4] = [.Stretch, .Contain, .Cover, .None]
+priv const TPL_FORMATS: [freemix.protocol.WireDesignClockFormat; 3] = [.MinutesSeconds, .MinutesSecondsTenths, .MinutesSecondsCompact]
+priv const TPL_PRESETS: [freemix.protocol.WireTitlePreset; 6] = [.Blank, .LowerThird, .Headline, .NewsTicker, .ScoreBug, .Countdown]
+
+/// The settings on show, at most TPL_CELLS.
+priv fn tpl_slots(s: TplState) -> Vec<TplSlot> {
+    let .Some(mine) = s.mine else { return [] }
+    match mine {
+        .New(_) => [.Number, .Name, .Preset, .Width, .Height, .Logo],
+        .Sheet(_) => [.Name, .Width, .Height, .Backdrop, .Font, .FontFamily, .FontWeight, .FontAsset],
+        .Field(_) => [.Name, .Exposed, .Kind, .Value],
+        .Group(_) => [.Name, .X, .Y, .Width, .Height, .Opacity, .Visible, .Parent],
+        .Element(e) => match tpl_tab(s, e) {
+            .Place => [.Name, .X, .Y, .Width, .Height, .Layer, .Opacity, .Visible],
+            .Letters => [.Family, .Weight, .Size, .Ink, .Spacing, .LineHeight, .Across, .Down, .FitMin, .Stretch, .MaxLines, .Ellipsis],
+            .Look => if e.kind is .Image { .. } { [.Holder, .Fit] } else if e.kind is .Shape { .. } { [.Form, .Fill, .Stroke, .StrokeWidth, .Radius, .ColorField] } else {
+                [.Ink, .Backing, .EdgeInk, .EdgeWidth, .ShadeInk, .ShadeX, .ShadeY, .ColorField]
+            },
+            .Content => match e.kind {
+                .Text { field: .Some(_), .. } => [.Source],
+                .Text { .. } => [.Source, .Part, .PartText, .PartFamily, .PartWeight, .PartSize, .PartInk, .PartSpacing, .PartLine],
+                .Image { .. } => [.Source, .Fit, .Holder],
+                .Shape { .. } => [.Form, .Fill, .Stroke, .StrokeWidth, .Radius],
+                .Clock { .. } => [.ClockName, .ClockDown, .ClockStart, .ClockAt, .ClockFormat],
+                .Ticker { .. } => [.Source, .Toward, .Speed, .Gap, .TickerAt],
+            },
+        },
+    }
+}
+
+/// The open tab, or the first for an element that does not have it.
+priv fn tpl_tab(s: TplState, e: freemix.protocol.WireDesignElement) -> TplTab {
+    if s.tab == .Letters && e.kind is .Image { .. } | .Shape { .. } { .Place } else { s.tab }
+}
+
+/// Whether a button turns this setting. The others are typed.
+priv fn tpl_turns(slot: TplSlot) -> bool {
+    slot is .Visible | .Weight | .Across | .Down | .ColorField | .Source | .Part | .PartWeight | .Fit | .Form | .ClockDown | .ClockFormat | .Toward |
+        .Exposed | .Kind | .Parent | .Font | .FontWeight | .Preset
+}
+
+// ---- Text of values -------------------------------------------------------
+
+priv fn tpl_color_text(c: freemix.protocol.WireDesignColor) -> str {
+    title_desk_text(.Color { red: c.red, green: c.green, blue: c.blue, alpha: c.alpha })
+}
+
+priv fn tpl_color(text: str) -> Option<freemix.protocol.WireDesignColor> {
+    let .Ok(.Color { red, green, blue, alpha }) = title_desk_parse(.Color { red: 0, green: 0, blue: 0, alpha: 0 }, text) else { return .None }
+    .Some(freemix.protocol.WireDesignColor { red, green, blue, alpha })
+}
+
+priv fn tpl_whole(text: str, low: i64, high: i64) -> Option<i64> {
+    let .Some(value) = designer_parse(text, 0) else { return .None }
+    if value < low || value > high { .None } else { .Some(value) }
+}
+
+/// Seconds as milliseconds, up to 100 hours.
+priv fn tpl_time(text: str) -> Option<u64> {
+    let .Some(value) = designer_parse(text, 3) else { return .None }
+    if value < 0 || value > 360_000_000 { .None } else { .Some(value.to_u64()) }
+}
+
+priv fn tpl_label(text: str) -> bool {
+    if text.trim().is_empty() || text.len() > freemix.protocol.MAX_DESIGN_NAME_BYTES { return false }
+    for c in text.chars() { if c < 32 || c == 127 { return false } }
+    true
+}
+
+priv fn tpl_yes(on: bool) -> str { if on { "Yes / Sí" } else { "No / No, oculto" } }
+
+priv fn tpl_weight_text(w: freemix.protocol.WireDesignWeight) -> str {
+    match w { .Light => "Light / Fina", .Regular => "Regular / Normal", .Medium => "Medium / Media", .Bold => "Bold / Negrita", .Black => "Black / Extra negra" }
+}
+
+priv fn tpl_side_text(a: freemix.protocol.WireDesignAlign, down: bool) -> str {
+    match a {
+        .Start => if down { "Top / Arriba" } else { "Start / Inicio" },
+        .Center => "Centre / Centro",
+        .End => if down { "Bottom / Abajo" } else { "End / Final" },
+    }
+}
+
+priv fn tpl_fit_text(f: freemix.protocol.WireDesignFit) -> str {
+    match f { .Stretch => "Stretch / Estirar", .Contain => "Whole picture / Imagen entera", .Cover => "Fill and crop / Llenar y recortar", .None => "Own size / Tamaño propio" }
+}
+
+priv fn tpl_format_text(f: freemix.protocol.WireDesignClockFormat) -> str {
+    match f { .MinutesSeconds => "05:09 / 05:09 min", .MinutesSecondsTenths => "05:09.3 / 05:09,3 min", .MinutesSecondsCompact => "5:09 / 5:09 min" }
+}
+
+priv fn tpl_preset_text(p: freemix.protocol.WireTitlePreset) -> str {
+    match p {
+        .Blank => "Blank / Vacío", .LowerThird => "Lower third / Tercio inferior", .Headline => "Headline / Titular", .NewsTicker => "News ticker / Teletipo",
+        .ScoreBug => "Score bug / Marcador", .Countdown => "Countdown / Cuenta atrás",
+    }
+}
+
+priv fn tpl_kind_text(v: freemix.protocol.WireTitleValue) -> str {
+    match v { .Text { .. } => "Text / Texto", .Number { .. } => "Number / Número", .Color { .. } => "Colour / Color", .Image { .. } => "Picture / Imagen" }
+}
+
+// The name of a field of the title, for a button that chooses it.
+priv fn tpl_field_name(s: TplState, id: u64) -> str {
+    if s.desk is .Some(d) && tpl_field(d.sheet, id) is .Some(row) { return row.name.clone() }
+    "${id}"
+}
+
+/// What a setting shows. A button's text may be "English / Español"; names
+/// from the show are returned as they are and `tpl_own_words` is false.
+priv fn tpl_slot_text(s: TplState, slot: TplSlot) -> str {
+    let .Some(mine) = s.mine else { return "" }
+    match mine {
+        .New(n) => match slot {
+            .Number => "${n.input}", .Name => n.name.clone(), .Preset => tpl_preset_text(n.preset), .Width => "${n.width}", .Height => "${n.height}",
+            .Logo => n.logo.clone(), _ => "",
+        },
+        .Sheet(o) => {
+            let font: Option<freemix.protocol.WireDesignFont> = o.fonts.get_cloned(s.font)
+            match slot {
+                .Name => o.name.clone(), .Width => "${o.width}", .Height => "${o.height}", .Backdrop => tpl_color_text(o.background),
+                .Font => if s.font < o.fonts.len() { "${s.font + 1} · ${o.fonts.len()}" } else { "New font / Fuente nueva" },
+                .FontFamily => if font is .Some(f) { f.family.clone() } else { "" },
+                .FontWeight => if font is .Some(f) { tpl_weight_text(f.weight) } else { tpl_weight_text(.Regular) },
+                .FontAsset => if font is .Some(f) { f.asset.clone() } else { "" },
+                _ => "",
+            }
+        }
+        .Field(f) => match slot {
+            .Name => f.name.clone(), .Exposed => if f.exposed { "On the Titles page / En Títulos" } else { "Hidden / Oculto" }, .Kind => tpl_kind_text(f.value), .Value => title_desk_text(f.value), _ => "",
+        },
+        .Group(g) => {
+            if slot is .X | .Y | .Width | .Height {
+                let .Some(box) = g.place else { return "" }
+                return match slot { .X => "${box.x}", .Y => "${box.y}", .Width => "${box.width}", _ => "${box.height}" }
+            }
+            match slot {
+                .Name => g.group.name.clone(), .Opacity => "${g.group.opacity}", .Visible => tpl_yes(g.group.visible),
+                .Parent => if g.group.parent is .Some(id) && s.desk is .Some(d) && tpl_group(d.sheet, id) is .Some(row) { row.name.clone() } else { "None / Ninguno" },
+                _ => "",
+            }
+        }
+        .Element(e) => tpl_element_text(s, e, slot),
+    }
+}
+
+/// Whether the text of a button is ours, and so in two languages.
+priv fn tpl_own_words(s: TplState, slot: TplSlot) -> bool {
+    match slot {
+        .Source => s.mine is .Some(.Element(e)) && e.kind is .Text { field: .None, .. },
+        .ColorField => s.mine is .Some(.Element(e)) && e.color_field.is_none(),
+        .Parent => s.mine is .Some(.Group(g)) && g.group.parent.is_none(),
+        _ => true,
+    }
+}
+
+priv fn tpl_element_text(s: TplState, e: freemix.protocol.WireDesignElement, slot: TplSlot) -> str {
+    let t = e.style
+    match slot {
+        .Name => e.name.clone(), .X => "${e.x}", .Y => "${e.y}", .Width => "${e.width}", .Height => "${e.height}", .Layer => "${e.z}",
+        .Opacity => "${e.opacity}", .Visible => tpl_yes(e.visible),
+        .Family => t.family.clone(), .Weight => tpl_weight_text(t.weight), .Size => "${t.size}", .Ink => tpl_color_text(t.color), .Spacing => "${t.spacing}",
+        .LineHeight => "${t.line_height}", .Across => tpl_side_text(t.horizontal, false), .Down => tpl_side_text(t.vertical, true), .FitMin => "${t.fit_min}",
+        .Stretch => designer_decimal(t.width_permille.to_i64(), 1), .MaxLines => "${t.max_lines}", .Ellipsis => t.ellipsis.clone(),
+        .Backing => if t.background is .Some(c) { tpl_color_text(c) } else { "" },
+        .EdgeInk => if t.outline is .Some(o) { tpl_color_text(o.color) } else { "" },
+        .EdgeWidth => if t.outline is .Some(o) { "${o.width}" } else { "0" },
+        .ShadeInk => if t.shadow is .Some(d) { tpl_color_text(d.color) } else { "" },
+        .ShadeX => if t.shadow is .Some(d) { "${d.x}" } else { "0" },
+        .ShadeY => if t.shadow is .Some(d) { "${d.y}" } else { "0" },
+        .ColorField => if e.color_field is .Some(id) { tpl_field_name(s, id) } else { "None / Ninguno" },
+        _ => tpl_kind_slot_text(s, e.kind, slot),
+    }
+}
+
+priv fn tpl_kind_slot_text(s: TplState, kind: freemix.protocol.WireDesignKind, slot: TplSlot) -> str {
+    match kind {
+        .Text { field, runs } => {
+            if slot == .Source { return if field is .Some(id) { tpl_field_name(s, id) } else { "Fixed text / Texto fijo" } }
+            if slot == .Part { return if s.part < runs.len() { "${s.part + 1} · ${runs.len()}" } else { "New part / Parte nueva" } }
+            let .Some(r) = runs.get_cloned(s.part) else { return if slot == .PartWeight { tpl_weight_text(.Regular) } else { "" } }
+            match slot {
+                .PartText => r.text.clone(), .PartFamily => r.family.clone(), .PartWeight => tpl_weight_text(r.weight), .PartSize => "${r.size}",
+                .PartInk => tpl_color_text(r.color), .PartSpacing => "${r.spacing}", .PartLine => "${r.line_height}", _ => "",
+            }
+        }
+        .Image { field, fit, placeholder } => match slot { .Source => tpl_field_name(s, field), .Fit => tpl_fit_text(fit), .Holder => tpl_color_text(placeholder), _ => "" },
+        .Shape { shape, fill, stroke, stroke_width, radius } => match slot {
+            .Form => if shape == .Ellipse { "Ellipse / Elipse" } else { "Rectangle / Rectángulo" }, .Fill => tpl_color_text(fill), .Stroke => tpl_color_text(stroke),
+            .StrokeWidth => "${stroke_width}", .Radius => "${radius}", _ => "",
+        },
+        .Clock { production, down, start_ms, at_ms, format } => match slot {
+            .ClockName => production.clone() ?? "", .ClockDown => if down { "Down / Hacia atrás" } else { "Up / Hacia delante" },
+            .ClockStart => designer_decimal(start_ms.to_i64(), 3), .ClockAt => designer_decimal(at_ms.to_i64(), 3), .ClockFormat => tpl_format_text(format), _ => "",
+        },
+        .Ticker { field, right, speed, gap, at_ms } => match slot {
+            .Source => tpl_field_name(s, field), .Toward => if right { "To the right / A la derecha" } else { "To the left / A la izquierda" }, .Speed => "${speed}",
+            .Gap => "${gap}", .TickerAt => designer_decimal(at_ms.to_i64(), 3), _ => "",
+        },
+    }
+}
+
+// ---- Typing ---------------------------------------------------------------
+
+/// Whether a setting can be changed now.
+priv fn tpl_slot_open(s: TplState, slot: TplSlot) -> bool {
+    if !tpl_edit_refusal(s).is_empty() { return false }
+    // An empty group has no box. One picture setting cannot stand alone.
+    if s.mine is .Some(.Group(g)) && slot is .X | .Y | .Width | .Height { return g.place.is_some() }
+    if s.mine is .Some(.Element(e)) {
+        if slot == .EdgeWidth { return e.style.outline.is_some() }
+        if slot is .ShadeX | .ShadeY { return e.style.shadow.is_some() }
+        // A new part begins with its text, and a new font with its family.
+        if slot is .PartFamily | .PartWeight | .PartSize | .PartInk | .PartSpacing | .PartLine { return e.kind is .Text { runs, .. } && s.part < runs.len() }
+    }
+    if s.mine is .Some(.Sheet(o)) && slot is .FontWeight | .FontAsset { return s.font < o.fonts.len() }
+    true
+}
+
+/// Takes what was typed. False: the draft keeps its value, and the page says
+/// what the setting needs until it is right.
+priv fn tpl_type(mut s: TplState, slot: TplSlot, text: str) -> bool {
+    let .Some(mine) = s.mine.clone() else { return false }
+    if !tpl_slot_open(s, slot) || tpl_turns(slot) {
+        // The text would claim a change that is not there.
+        s.fill += 1
+        return false
+    }
+    // A line break stands for a text too long to read.
+    let next: Option<TplRecord> = if text == "\n" { Option.None } else { tpl_typed(mine, slot, text, s.part, s.font) }
+    s.bad.retain { row => row != slot }
+    let .Some(record) = next else {
+        s.bad.push(slot)
+        return false
+    }
+    s.mine = .Some(move record)
+    true
+}
+
+/// The record with a typed value, or `None` if that is none or out of range.
+priv fn tpl_typed(record: TplRecord, slot: TplSlot, text: str, part: u64, font: u64) -> Option<TplRecord> {
+    match record {
+        .Element(e) => if tpl_typed_element(e, slot, text, part) is .Some(next) { .Some(.Element(next.clone())) } else { .None },
+        .Field(f) => {
+            let next = f.clone()
+            if slot == .Name {
+                if !tpl_label(text) { return .None }
+                next.name = text.clone()
+            } else {
+                let .Ok(value) = title_desk_parse(f.value, text) else { return .None }
+                next.value = value.clone()
+            }
+            .Some(.Field(move next))
+        }
+        .Group(g) => {
+            let next = g.clone()
+            match slot {
+                .Name => {
+                    if !tpl_label(text) { return .None }
+                    next.group.name = text.clone()
+                }
+                .Opacity => { next.group.opacity = tpl_whole(text, 0, 255)?.to_u8() }
+                _ => {
+                    let .Some(old) = g.place else { return .None }
+                    let box = old
+                    let side = slot is .Width | .Height
+                    let value = tpl_whole(text, if side { 1 } else { -32_768 }, 32_768)?
+                    match slot { .X => { box.x = value }, .Y => { box.y = value }, .Width => { box.width = value }, _ => { box.height = value } }
+                    next.place = .Some(box)
+                }
+            }
+            .Some(.Group(move next))
+        }
+        .Sheet(o) => {
+            let next = o.clone()
+            match slot {
+                .Name => {
+                    if !tpl_label(text) { return .None }
+                    next.name = text.clone()
+                }
+                .Width => { next.width = tpl_whole(text, 1, freemix.protocol.MAX_DESIGN_SIDE.to_i64())?.to_u32() }
+                .Height => { next.height = tpl_whole(text, 1, freemix.protocol.MAX_DESIGN_SIDE.to_i64())?.to_u32() }
+                .Backdrop => { next.background = tpl_color(text)? }
+                _ => { next.fonts = tpl_typed_font(o.fonts, slot, text, font)? }
+            }
+            .Some(.Sheet(move next))
+        }
+        .New(n) => {
+            let next = n.clone()
+            match slot {
+                .Number => { next.input = tpl_whole(text, 1, 4_294_967_295)?.to_u64() }
+                .Name => {
+                    // Whether there is one is said by Create.
+                    if !text.is_empty() && !tpl_label(text) { return .None }
+                    next.name = text.clone()
+                }
+                .Width => { next.width = tpl_whole(text, 64, freemix.protocol.MAX_DESIGN_SIDE.to_i64())?.to_u32() }
+                .Height => { next.height = tpl_whole(text, 64, freemix.protocol.MAX_DESIGN_SIDE.to_i64())?.to_u32() }
+                _ => {
+                    let uri = if text.trim().is_empty() { "" } else { asset_text(text.trim()) }
+                    if !uri.is_empty() && !freemix.protocol.valid_title_asset(uri) { return .None }
+                    next.logo = move uri
+                }
+            }
+            .Some(.New(move next))
+        }
+    }
+}
+
+// Clearing the family takes the font out of the title.
+priv fn tpl_typed_font(fonts: Vec<freemix.protocol.WireDesignFont>, slot: TplSlot, text: str, at: u64) -> Option<Vec<freemix.protocol.WireDesignFont>> {
+    let out = fonts.clone()
+    if slot == .FontFamily {
+        if text.is_empty() {
+            if at >= fonts.len() { return .Some(out) }
+            let kept: Vec<freemix.protocol.WireDesignFont> = []
+            for i in 0..fonts.len() { if i != at { kept.push(fonts[i].clone()) } }
+            return .Some(kept)
+        }
+        if !tpl_label(text) { return .None }
+        if at < out.len() { out[at].family = text.clone() } else {
+            if out.len() >= freemix.protocol.MAX_DESIGN_FONTS { return .None }
+            out.push(freemix.protocol.WireDesignFont { family: text.clone(), weight: .Regular, asset: "" })
+        }
+        return .Some(out)
+    }
+    let uri = asset_text(text.trim())
+    if at >= out.len() || !freemix.protocol.valid_title_asset(uri) { return .None }
+    out[at].asset = move uri
+    .Some(out)
+}
+
+priv fn tpl_typed_element(e: freemix.protocol.WireDesignElement, slot: TplSlot, text: str, part: u64) -> Option<freemix.protocol.WireDesignElement> {
+    let out = e.clone()
+    match slot {
+        .Name => {
+            if !tpl_label(text) { return .None }
+            out.name = text.clone()
+        }
+        .X => { out.x = tpl_whole(text, -32_768, 32_768)?.to_i32() }
+        .Y => { out.y = tpl_whole(text, -32_768, 32_768)?.to_i32() }
+        .Width => { out.width = tpl_whole(text, 1, 32_768)?.to_u32() }
+        .Height => { out.height = tpl_whole(text, 1, 32_768)?.to_u32() }
+        .Layer => { out.z = tpl_whole(text, -2_147_483_648, 2_147_483_647)?.to_i32() }
+        .Opacity => { out.opacity = tpl_whole(text, 0, 255)?.to_u8() }
+        .Family => {
+            if !tpl_label(text) { return .None }
+            out.style.family = text.clone()
+        }
+        .Size => { out.style.size = tpl_whole(text, 1, 512)?.to_u32() }
+        .Ink => { out.style.color = tpl_color(text)? }
+        .Spacing => { out.style.spacing = tpl_whole(text, -512, 512)?.to_i32() }
+        .LineHeight => { out.style.line_height = tpl_whole(text, 0, 2_048)?.to_u32() }
+        .FitMin => { out.style.fit_min = tpl_whole(text, 0, 512)?.to_u32() }
+        .Stretch => {
+            let value = designer_parse(text, 1)?
+            if value < 1 || value > 4_000 { return .None }
+            out.style.width_permille = value.to_u32()
+        }
+        .MaxLines => { out.style.max_lines = tpl_whole(text, 0, 4_096)?.to_u32() }
+        .Ellipsis => {
+            if text.len() > 32 { return .None }
+            out.style.ellipsis = text.clone()
+        }
+        .Backing => {
+            if text.trim().is_empty() { out.style.background = .None } else { out.style.background = .Some(tpl_color(text)?) }
+        }
+        .EdgeInk => {
+            if text.trim().is_empty() { out.style.outline = .None } else {
+                let width: u32 = if e.style.outline is .Some(o) { o.width } else { 2 }
+                out.style.outline = .Some(freemix.protocol.WireDesignOutline { color: tpl_color(text)?, width })
+            }
+        }
+        .EdgeWidth => {
+            let .Some(o) = e.style.outline else { return .None }
+            out.style.outline = .Some(freemix.protocol.WireDesignOutline { color: o.color, width: tpl_whole(text, 1, 8)?.to_u32() })
+        }
+        .ShadeInk => {
+            if text.trim().is_empty() { out.style.shadow = .None } else {
+                let at: (i32, i32) = if e.style.shadow is .Some(d) { (d.x, d.y) } else { (4, 4) }
+                out.style.shadow = .Some(freemix.protocol.WireDesignShadow { color: tpl_color(text)?, x: at.0, y: at.1 })
+            }
+        }
+        .ShadeX | .ShadeY => {
+            let .Some(old) = e.style.shadow else { return .None }
+            let value = tpl_whole(text, -512, 512)?.to_i32()
+            out.style.shadow = .Some(freemix.protocol.WireDesignShadow { color: old.color, x: if slot == .ShadeX { value } else { old.x }, y: if slot == .ShadeY { value } else { old.y } })
+        }
+        _ => { out.kind = tpl_typed_kind(e, slot, text, part)? }
+    }
+    .Some(out)
+}
+
+priv fn tpl_typed_kind(e: freemix.protocol.WireDesignElement, slot: TplSlot, text: str, part: u64) -> Option<freemix.protocol.WireDesignKind> {
+    match e.kind {
+        .Text { field, runs } => .Some(.Text { field, runs: tpl_typed_runs(e.style, runs, slot, text, part)? }),
+        .Image { field, fit, .. } => .Some(.Image { field, fit, placeholder: tpl_color(text)? }),
+        .Shape { shape, fill, stroke, stroke_width, radius } => match slot {
+            .Fill => .Some(.Shape { shape, fill: tpl_color(text)?, stroke, stroke_width, radius }),
+            .Stroke => .Some(.Shape { shape, fill, stroke: tpl_color(text)?, stroke_width, radius }),
+            .StrokeWidth => .Some(.Shape { shape, fill, stroke, stroke_width: tpl_whole(text, 0, 32_768)?.to_u32(), radius }),
+            .Radius => .Some(.Shape { shape, fill, stroke, stroke_width, radius: tpl_whole(text, 0, 16_384)?.to_u32() }),
+            _ => .None,
+        },
+        .Clock { production, down, start_ms, at_ms, format } => {
+            let name = production.clone()
+            let start = start_ms
+            let at = at_ms
+            match slot {
+                .ClockName => {
+                    if !text.is_empty() && !tpl_label(text) { return .None }
+                    name = if text.is_empty() { .None } else { .Some(text.clone()) }
+                }
+                .ClockStart => { start = tpl_time(text)? }
+                _ => { at = tpl_time(text)? }
+            }
+            .Some(.Clock { production: name, down, start_ms: start, at_ms: at, format })
+        }
+        .Ticker { field, right, speed, gap, at_ms } => match slot {
+            .Speed => .Some(.Ticker { field, right, speed: tpl_whole(text, 1, 100_000)?.to_u32(), gap, at_ms }),
+            .Gap => .Some(.Ticker { field, right, speed, gap: tpl_whole(text, 0, 4_096)?.to_u32(), at_ms }),
+            .TickerAt => .Some(.Ticker { field, right, speed, gap, at_ms: tpl_time(text)? }),
+            _ => .None,
+        },
+    }
+}
+
+// Clearing the text of a part takes it away. A new one begins in the style of
+// the element.
+priv fn tpl_typed_runs(style: freemix.protocol.WireDesignStyle, runs: Vec<freemix.protocol.WireDesignRun>, slot: TplSlot, text: str, at: u64) -> Option<Vec<freemix.protocol.WireDesignRun>> {
+    let out = runs.clone()
+    if slot == .PartText {
+        if text.is_empty() {
+            let kept: Vec<freemix.protocol.WireDesignRun> = []
+            for i in 0..runs.len() { if i != at { kept.push(runs[i].clone()) } }
+            return .Some(kept)
+        }
+        let chars: u64 = 0
+        for _ in text.chars() { chars += 1 }
+        if chars > freemix.protocol.MAX_TITLE_FIELD_CHARS { return .None }
+        if at < out.len() { out[at].text = text.clone() } else {
+            if out.len() >= freemix.protocol.MAX_DESIGN_RUNS { return .None }
+            out.push(freemix.protocol.WireDesignRun { text: text.clone(), family: style.family.clone(), weight: style.weight, size: style.size, color: style.color,
+                spacing: style.spacing, line_height: style.line_height })
+        }
+        return .Some(out)
+    }
+    if at >= out.len() { return .None }
+    match slot {
+        .PartFamily => {
+            if !tpl_label(text) { return .None }
+            out[at].family = text.clone()
+        }
+        .PartSize => { out[at].size = tpl_whole(text, 1, 512)?.to_u32() }
+        .PartInk => { out[at].color = tpl_color(text)? }
+        .PartSpacing => { out[at].spacing = tpl_whole(text, -512, 512)?.to_i32() }
+        .PartLine => { out[at].line_height = tpl_whole(text, 0, 2_048)?.to_u32() }
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+// ---- Turning --------------------------------------------------------------
+
+// The number after `at` among `count`, from the start again.
+priv fn tpl_after(at: Option<u64>, count: u64) -> u64 { if at is .Some(i) && i + 1 < count { i + 1 } else { 0 } }
+
+priv fn tpl_next_weight(w: freemix.protocol.WireDesignWeight) -> freemix.protocol.WireDesignWeight {
+    let at: Option<u64> = .None
+    for i in 0..TPL_WEIGHTS.len() { if TPL_WEIGHTS[i] == w { at = .Some(i) } }
+    TPL_WEIGHTS[tpl_after(at, TPL_WEIGHTS.len())]
+}
+
+priv fn tpl_next_side(a: freemix.protocol.WireDesignAlign) -> freemix.protocol.WireDesignAlign {
+    match a { .Start => .Center, .Center => .End, .End => .Start }
+}
+
+// The next number in `ids`; with `none`, 0 stands after the last.
+priv fn tpl_next_id(ids: Vec<u64>, now: u64, none: bool) -> u64 {
+    if ids.is_empty() { return 0 }
+    for i in 0..ids.len() { if ids[i] == now { return if i + 1 < ids.len() { ids[i + 1] } else if none { 0 } else { ids[0] } } }
+    ids[0]
+}
+
+priv fn tpl_some_id(id: u64) -> Option<u64> { if id == 0 { .None } else { .Some(id) } }
+
+/// The draft after a press on a turning setting, or `None` when there is
+/// nothing else to choose. The part and the font only change what is shown.
+priv fn tpl_turned(s: TplState, slot: TplSlot) -> Option<TplRecord> {
+    let .Some(mine) = s.mine.clone() else { return .None }
+    if !tpl_turns(slot) || !tpl_slot_open(s, slot) { return .None }
+    let next: TplRecord = match mine {
+        .New(n) => {
+            let out = n.clone()
+            let at: Option<u64> = .None
+            for i in 0..TPL_PRESETS.len() { if TPL_PRESETS[i] == n.preset { at = .Some(i) } }
+            out.preset = TPL_PRESETS[tpl_after(at, TPL_PRESETS.len())]
+            .New(move out)
+        }
+        .Sheet(o) => {
+            if slot == .Font { return if o.fonts.is_empty() { .None } else { .Some(.Sheet(o.clone())) } }
+            let out = o.clone()
+            out.fonts[s.font].weight = tpl_next_weight(o.fonts[s.font].weight)
+            .Sheet(move out)
+        }
+        .Field(f) => {
+            let out = f.clone()
+            if slot == .Exposed { out.exposed = !f.exposed } else {
+                // Elements that show it need a value of their kind.
+                if s.desk is .Some(d) && tpl_uses(d.sheet, f.id) > 0 { return .None }
+                out.value = match f.value {
+                    .Text { .. } => .Number { value: 0 },
+                    .Number { .. } => .Color { red: 255, green: 255, blue: 255, alpha: 255 },
+                    .Color { .. } => .Image { asset: .None },
+                    .Image { .. } => .Text { text: "" },
+                }
+            }
+            .Field(move out)
+        }
+        .Group(g) => {
+            let out = g.clone()
+            if slot == .Visible { out.group.visible = !g.group.visible } else {
+                let .Some(d) = s.desk else { return .None }
+                // A group inside itself would be a circle.
+                let own = tpl_family(d.sheet, g.group.id)
+                let ids: Vec<u64> = []
+                for row in d.sheet.groups { if !own.contains(row.id) { ids.push(row.id) } }
+                out.group.parent = tpl_some_id(tpl_next_id(ids, g.group.parent ?? 0, true))
+            }
+            .Group(move out)
+        }
+        .Element(e) => {
+            if slot == .Part { return if e.kind is .Text { runs, .. } && !runs.is_empty() { .Some(.Element(e.clone())) } else { .None } }
+            let .Some(out) = tpl_turned_element(s, e, slot) else { return .None }
+            .Element(out)
+        }
+    }
+    if s.mine == .Some(next.clone()) { .None } else { .Some(move next) }
+}
+
+// The numbers of the title's fields that hold one of some kinds of value.
+priv fn tpl_fields_of(s: TplState, want: TplSlot) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(d) = s.desk else { return out }
+    for row in d.sheet.fields {
+        let fits = match want { .ColorField => row.value is .Color { .. }, .Fit => row.value is .Image { .. }, _ => row.value is .Text { .. } | .Number { .. } }
+        if fits { out.push(row.id) }
+    }
+    out
+}
+
+priv fn tpl_turned_element(s: TplState, e: freemix.protocol.WireDesignElement, slot: TplSlot) -> Option<freemix.protocol.WireDesignElement> {
+    let out = e.clone()
+    match slot {
+        .Visible => { out.visible = !e.visible }
+        .Weight => { out.style.weight = tpl_next_weight(e.style.weight) }
+        .Across => { out.style.horizontal = tpl_next_side(e.style.horizontal) }
+        .Down => { out.style.vertical = tpl_next_side(e.style.vertical) }
+        .ColorField => { out.color_field = tpl_some_id(tpl_next_id(tpl_fields_of(s, .ColorField), e.color_field ?? 0, true)) }
+        _ => match e.kind {
+            .Text { field, runs } => if slot == .Source {
+                out.kind = .Text { field: tpl_some_id(tpl_next_id(tpl_fields_of(s, .Source), field ?? 0, true)), runs: runs.clone() }
+            } else {
+                let next = runs.clone()
+                next[s.part].weight = tpl_next_weight(runs[s.part].weight)
+                out.kind = .Text { field, runs: next }
+            }
+            .Image { field, fit, placeholder } => if slot == .Source {
+                out.kind = .Image { field: tpl_next_id(tpl_fields_of(s, .Fit), field, false), fit, placeholder }
+            } else {
+                let at: Option<u64> = .None
+                for i in 0..TPL_FITS.len() { if TPL_FITS[i] == fit { at = .Some(i) } }
+                out.kind = .Image { field, fit: TPL_FITS[tpl_after(at, TPL_FITS.len())], placeholder }
+            }
+            .Shape { shape, fill, stroke, stroke_width, radius } => {
+                out.kind = .Shape { shape: if shape == .Ellipse { .Rectangle } else { .Ellipse }, fill, stroke, stroke_width, radius }
+            }
+            .Clock { production, down, start_ms, at_ms, format } => if slot == .ClockDown {
+                out.kind = .Clock { production: production.clone(), down: !down, start_ms, at_ms, format }
+            } else {
+                let at: Option<u64> = .None
+                for i in 0..TPL_FORMATS.len() { if TPL_FORMATS[i] == format { at = .Some(i) } }
+                out.kind = .Clock { production: production.clone(), down, start_ms, at_ms, format: TPL_FORMATS[tpl_after(at, TPL_FORMATS.len())] }
+            }
+            .Ticker { field, right, speed, gap, at_ms } => if slot == .Source {
+                out.kind = .Ticker { field: tpl_next_id(tpl_fields_of(s, .Source), field, false), right, speed, gap, at_ms }
+            } else {
+                out.kind = .Ticker { field, right: !right, speed, gap, at_ms }
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn tpl_turn(mut s: TplState, slot: TplSlot) {
+    let .Some(next) = tpl_turned(s, slot) else { return }
+    if slot is .Part | .Font {
+        if !s.bad.is_empty() {
+            s.note = tpl_slot_help(s.bad[0])
+            return
+        }
+        // One past the last is a new one.
+        if slot == .Font && next is .Sheet(o) { s.font = if s.font < o.fonts.len() { s.font + 1 } else { 0 } }
+        if slot == .Part && next is .Element(e) && e.kind is .Text { runs, .. } { s.part = if s.part < runs.len() { s.part + 1 } else { 0 } }
+        s.fill += 1
+        return
+    }
+    // The old text of a default means nothing to the new kind.
+    if slot == .Kind { s.bad.retain { row => row != .Value } }
+    s.mine = .Some(move next)
+    s.fill += 1
+}
+
+// ---- Whole records --------------------------------------------------------
+
+/// What still keeps the draft from being sent, though every setting is right
+/// by itself, or "".
+priv fn tpl_problem(record: TplRecord) -> str {
+    match record {
+        .New(n) => {
+            if n.name.is_empty() { return "Type a name for the new title. / Escribe un nombre para el título nuevo." }
+            if !n.logo.is_empty() && n.preset != .LowerThird { return "Only the lower third has a place for a logo. / Solo el tercio inferior tiene lugar para un logotipo." }
+            ""
+        }
+        .Sheet(o) => {
+            for i in 0..o.fonts.len() {
+                if o.fonts[i].asset.is_empty() { return "Name the file of every font. / Indica el archivo de cada fuente." }
+                for j in 0..i { if o.fonts[i].family == o.fonts[j].family && o.fonts[i].weight == o.fonts[j].weight { return "Two fonts have the same family and weight. / Dos fuentes tienen la misma familia y grosor." } }
+            }
+            ""
+        }
+        .Field(f) => if f.value is .Image { asset: .None } { "Name a picture of the show as its default. / Indica una imagen del proyecto como valor inicial." } else { "" },
+        .Group(_) => "",
+        .Element(e) => {
+            if e.style.fit_min > e.style.size { return "The smallest size cannot be above the size. / El tamaño mínimo no puede superar el tamaño." }
+            match e.kind {
+                .Text { field: .None, runs } => if runs.is_empty() { "Choose a field, or type a fixed text. / Elige un campo o escribe un texto fijo." } else { "" },
+                .Shape { shape, stroke_width, radius, .. } => {
+                    if stroke_width > std.num.max(e.width, e.height) { return "The border is wider than the shape. / El borde es más ancho que la forma." }
+                    if shape == .Rectangle && radius > std.num.min(e.width, e.height) / 2 { "The corners are rounder than the shape allows. / Las esquinas son más redondas de lo que admite la forma." } else { "" }
+                }
+                _ => "",
+            }
+        }
+    }
+}

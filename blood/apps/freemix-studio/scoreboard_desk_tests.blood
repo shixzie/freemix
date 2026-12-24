@@ -1,0 +1,280 @@
+namespace freemix_studio_main
+
+// The Scoreboard page and its session over the scripted in-memory transport.
+// There is no daemon, window or disk. `td_*` are the daemon's records from the
+// replay session's tests: its handshake is at revision 5.
+
+priv struct SbtRig { link: ScoreLink, page: ScoreMount, view: freemix.studio_admin.OutputView, now: u64 = 1_000, state: freemix.protocol.TitleState, clock: freemix.protocol.ClockDeskRow }
+
+priv fn sbt_state(home: i64, revision: u64) -> freemix.protocol.TitleState {
+    let out = freemix.protocol.TitleState { input: input_wire(2), name: "Score", field_revision: revision, offset: 0, total: 5, fields: [] }
+    let rows: [(str, freemix.protocol.WireTitleValue); 5] = [("Home score", .Number { value: home }), ("Away score", .Number { value: 3 }),
+        ("Home name", .Text { text: "Hawks" }), ("Period", .Text { text: "Q1" }), ("Clock", .Text { text: "" })]
+    for i in 0..rows.len() {
+        out.fields.push(freemix.protocol.TitleFieldState { field: freemix.protocol.WireTitleFieldId { value: i + 1 }, name: rows[i].0.clone(), exposed: true,
+            revision: if i == 0 { revision } else { 0 }, value: rows[i].1.clone() })
+    }
+    out
+}
+
+priv fn sbt_clock(state: freemix.protocol.ProductionClockState) -> freemix.protocol.ClockDeskRow {
+    let definition = freemix.protocol.ClockDeskDefinition { clock: 3, name: "Game", kind: .CountDown { preset_ms: 600_000 } }
+    freemix.protocol.ClockDeskRow { fingerprint: definition.fingerprint(), definition, state, value_ms: .Some(600_000), text: "00:10:00" }
+}
+
+// One pass of both sides, with frames and jobs handed over directly.
+priv fn sbt_pass(mut r: SbtRig) needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError } {
+    r.now += 50
+    score_link_step(mut r.link, td_target()?, r.now)
+    if r.link.changed {
+        score_mount_take(mut r.page, ScoreLinkFrame { data: r.link.data.clone(), answers: r.link.answers.clone() })
+        r.link.changed = false
+        r.link.answers = []
+    }
+    score_page_sync(mut r.page.state, r.page.data, r.view, r.now)
+    if r.page.state.title != r.page.opened {
+        r.page.opened = r.page.state.title
+        score_link_job(mut r.link, .Open { title: r.page.opened }, r.now)
+    }
+}
+
+// Answers every read from the rig. Commands are returned.
+priv fn sbt_serve(mut r: SbtRig, revision: u64) -> Vec<freemix.protocol.CommandMessage> needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let out: Vec<freemix.protocol.CommandMessage> = []
+    for _ in 0..14 {
+        sbt_pass(mut r)?
+        for message in td_sent()? {
+            match message {
+                .TitleDeskRequest(ask) => {
+                    let reply: freemix.protocol.TitleReply = match ask.query {
+                        .Index { .. } => .Index { offset: 0, total: 1, titles: [freemix.protocol.TitleSummary { input: input_wire(2), name: "Score", ready: true, field_revision: r.state.field_revision, fields: 5 }] },
+                        .Title { .. } => .Title { state: r.state.clone() },
+                    }
+                    td_inject(.TitleDesk(freemix.protocol.TitleDeskMessage { request_id: ask.request_id.clone(), server: td_server(), revision, reply }))?
+                }
+                .ClockDeskRequest(ask) => td_inject(.ClockDesk(freemix.protocol.ClockDeskResponse { protocol: ask.protocol, request_id: ask.request_id.clone(),
+                    current_revision: revision, frame: 1, offset: 0, total: 1, clocks: [r.clock.clone()] }))?,
+                .Command(command) => out.push(command.clone()),
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+priv fn sbt_new() -> SbtRig needs { freemix.client.ClientTransport } {
+    let view = input_check_view()
+    view.overlays = freemix.protocol.OverlayStatus.empty_channels()
+    let r = SbtRig { link: new_score_link("run1"), page: ScoreMount {}, view, state: sbt_state(10, 4), clock: sbt_clock(.Idle) }
+    r.link.scrub = false
+    score_link_job(mut r.link, .Show { visible: true }, r.now)
+    r
+}
+
+priv fn sbt_open(role: freemix.protocol.Role) -> SbtRig needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = sbt_new()
+    sbt_pass(mut r)?
+    td_hello(role)?
+    let _ = sbt_serve(mut r, 5)?
+    r
+}
+
+priv fn sbt_press(mut r: SbtRig, tag: i64) needs { freemix.client.ClientTransport } {
+    let seen = score_page_seen(r.page.state)
+    if score_page_press(mut r.page.state, tag, seen) is .Some(order) { score_link_job(mut r.link, .Send { epoch: r.page.data.epoch, order }, r.now) }
+}
+
+priv fn sbt_changed(revision: u64, state: freemix.protocol.TitleState) -> freemix.protocol.ServerMessage {
+    td_batch(revision, .TitleChanged { change: freemix.protocol.TitleChange { input: state.input, field_revision: state.field_revision, state: .Some(state.clone()) },
+        history: freemix.protocol.EditHistoryStatus.empty() })
+}
+
+priv fn sbt_reject(id: str, code: str, issue: str) needs { freemix.client.ClientTransport } fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    td_answer(.Rejected { id: id.clone(), code: code.clone(), message: "local-secret detail", fields: [freemix.protocol.FieldIssue.new("fields", issue, "local-secret detail")],
+        current_revision: 6, retryable: false, reason: .None })?
+}
+
+test "scoreboard desk: tags are in range, and every control has its words, help and guide in both languages" {
+    let guides: Vec<GuideEntry> = []
+    score_page_guides(mut guides)
+    let menu = score_page_menu()
+    assert guides.len() == SCORE_TAGS.len() && menu.len() == SCORE_TAGS.len()
+    for i in 0..SCORE_TAGS.len() {
+        let tag = SCORE_TAGS[i]
+        assert tag == SB_FIRST + i.to_i64() && tag <= SB_LAST && menu[i].tag == tag && guides[i].first == tag
+        let help = score_page_help(tag)
+        let name = score_page_name(tag)
+        assert !help.en.is_empty() && help.en != help.es && !name.en.is_empty() && name.en != name.es
+        assert !score_page_title(ScorePageState {}, tag).en.is_empty() && !score_page_off(ScorePageState {}, tag).es.is_empty()
+        for j in 0..i { assert score_page_name(SCORE_TAGS[j]).en != name.en }
+    }
+    assert SB_DISMISS == SCORE_TAGS[SCORE_TAGS.len() - 1]
+}
+
+test "scoreboard desk: points go out once with the title's revision, and the next press counts on from the result" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = sbt_open(.Graphics)?
+        assert r.page.data.online && r.page.state.title == 2 && score_page_text(r.page.state, .HomeScore) == "10"
+        r.view.overlays[0].source = .Some(input_wire(2))
+        r.view.overlays[0].active = true
+        sbt_pass(mut r)?
+        sbt_press(mut r, SB_HOME_THREE)
+        // One at a time.
+        sbt_press(mut r, SB_AWAY_ONE)
+        let sent = sbt_serve(mut r, 5)?
+        assert sent.len() == 1 && sent[0].idempotency_key == "run1-score-1" && sent[0].expected_revision.is_none()
+        let .Title { operation: .Fields { input, base_revision, require, fields } } = sent[0].payload else { return assert false }
+        assert input.value == 2 && base_revision == 4 && require == .OnAir && fields.len() == 1 && fields[0].value == .Number { value: 13 }
+        r.state = sbt_state(13, 5)
+        // The receipt alone does not free the page: the new score must be here.
+        td_answer(.Accepted { id: sent[0].id.clone(), revision: 6, scheduled_frame: .None })?
+        sbt_pass(mut r)?
+        assert r.page.state.flight.is_none() && !score_page_enabled(r.page.state, SB_HOME_ONE)
+        td_inject(sbt_changed(6, r.state))?
+        sbt_pass(mut r)?
+        sbt_press(mut r, SB_HOME_ONE)
+        let next = sbt_serve(mut r, 6)?
+        assert next.len() == 1 && next[0].payload is .Title { operation: .Fields { base_revision: 5, fields: more, .. } } && more[0].value == .Number { value: 14 }
+    }
+}
+
+test "scoreboard desk: a typed form is one edit, and another operator's change of the same field stops it" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = sbt_open(.Admin)?
+        score_page_typed(mut r.page.state, .HomeName, "Owls")
+        score_page_typed(mut r.page.state, .HomeScore, "20")
+        assert !score_page_enabled(r.page.state, SB_AWAY_ONE) && score_page_enabled(r.page.state, SB_SAVE)
+        r.state = sbt_state(12, 5)
+        td_inject(sbt_changed(6, r.state))?
+        sbt_pass(mut r)?
+        assert !score_page_enabled(r.page.state, SB_SAVE) && score_page_hint(r.page.state).es.contains("otro operador")
+        assert score_page_label(r.page.state, .HomeScore).en.contains("CONFLICT") && score_page_text(r.page.state, .HomeScore) == "20"
+        sbt_press(mut r, SB_DISCARD)
+        assert score_page_text(r.page.state, .HomeScore) == "12"
+        score_page_typed(mut r.page.state, .HomeName, "Owls")
+        score_page_typed(mut r.page.state, .Period, "2")
+        sbt_press(mut r, SB_SAVE)
+        let sent = sbt_serve(mut r, 6)?
+        assert sent.len() == 1 && sent[0].payload is .Title { operation: .Fields { base_revision: 5, fields, .. } } && fields.len() == 2
+            && fields[0].value == .Text { text: "Owls" } && fields[1].value == .Text { text: "Q2" }
+        sbt_reject(sent[0].id, "conflict", "title_revision_conflict")?
+        sbt_pass(mut r)?
+        // Refused, so what was typed is still there, and no server text shows.
+        assert r.page.state.drafts.len() == 2 && score_page_hint(r.page.state) == score_page_reason("title_revision_conflict")
+    }
+}
+
+test "scoreboard desk: roles, locks and the Program bus each say why a control is off" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = sbt_open(.Operator)?
+        assert score_page_enabled(r.page.state, SB_START) && !score_page_enabled(r.page.state, SB_HOME_ONE)
+        assert score_page_off(r.page.state, SB_HOME_ONE).en.contains("graphics")
+        sbt_press(mut r, SB_HOME_ONE)
+        assert sbt_serve(mut r, 5)?.is_empty() && r.page.state.warn
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = sbt_open(.Graphics)?
+        assert !score_page_enabled(r.page.state, SB_START) && score_page_enabled(r.page.state, SB_HOME_ONE)
+        r.view.locked_inputs = [2]
+        sbt_pass(mut r)?
+        assert score_page_off(r.page.state, SB_HOME_ONE) == score_page_reason("project_locked")
+        r.view.locked_inputs = []
+        r.view.program = 2
+        sbt_pass(mut r)?
+        assert score_page_off(r.page.state, SB_HOME_ONE).en.contains("Program")
+        r.view.program = 1
+        r.state.fields[1].name = "Something"
+        td_inject(sbt_changed(6, r.state))?
+        sbt_pass(mut r)?
+        assert score_page_off(r.page.state, SB_HOME_ONE).es.contains("Puntos visitante")
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = sbt_new()
+        sbt_pass(mut r)?
+        let _ = td_sent()?
+        td_hello(.Viewer)?
+        sbt_pass(mut r)?
+        assert td_sent()?.is_empty() && !freemix.client.ClientTransport.is_connected() && score_page_hint(r.page.state).en.contains("role")
+    }
+}
+
+test "scoreboard desk: the clock runs live with its fingerprint, and a running one is reset only by a second press" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = sbt_open(.Operator)?
+        let old = score_page_seen(r.page.state)
+        sbt_press(mut r, SB_START)
+        let sent = sbt_serve(mut r, 5)?
+        assert sent.len() == 1 && sent[0].payload == .ProductionClock { operation: .Operate { clock: 3, fingerprint: r.clock.fingerprint, operation: .Start } }
+        r.clock = sbt_clock(.Running)
+        td_answer(.Accepted { id: sent[0].id.clone(), revision: 5, scheduled_frame: .None })?
+        assert sbt_serve(mut r, 5)?.is_empty() && score_page_clock_text(r.page.state).es.contains("en marcha")
+        // A press on the picture from before is not sent.
+        assert score_page_press(mut r.page.state, SB_PAUSE, old).is_none() && r.page.state.warn
+        sbt_press(mut r, SB_RESET)
+        assert sbt_serve(mut r, 5)?.is_empty() && score_page_title(r.page.state, SB_RESET).en == "Press again"
+        sbt_press(mut r, SB_RESET)
+        assert sbt_serve(mut r, 5)?.len() == 1
+    }
+}
+
+test "scoreboard desk: after a broken connection a point is repeated only by hand and with its first key" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = sbt_open(.Admin)?
+        sbt_press(mut r, SB_AWAY_TWO)
+        let first = sbt_serve(mut r, 5)?
+        assert first.len() == 1
+        score_link_lost(mut r.link, r.now)
+        sbt_pass(mut r)?
+        assert r.page.state.doubt.is_some() && !score_page_enabled(r.page.state, SB_REPEAT)
+        r.now += 2_000
+        sbt_pass(mut r)?
+        td_hello(.Admin)?
+        assert sbt_serve(mut r, 5)?.is_empty() && !score_page_enabled(r.page.state, SB_AWAY_ONE)
+        assert score_page_hint(r.page.state).en.contains("UNKNOWN") && score_page_keep_open(mut r.page.state, r.now) && !score_page_keep_open(mut r.page.state, r.now)
+        sbt_press(mut r, SB_REPEAT)
+        let second = sbt_serve(mut r, 5)?
+        assert second.len() == 1 && second[0].idempotency_key == first[0].idempotency_key && second[0].id != first[0].id && second[0].payload == first[0].payload
+        // A late answer to the first try is not the answer to this one.
+        td_answer(.Accepted { id: first[0].id.clone(), revision: 5, scheduled_frame: .None })?
+        sbt_pass(mut r)?
+        assert r.page.state.flight.is_some()
+        td_answer(.Accepted { id: second[0].id.clone(), revision: 5, scheduled_frame: .None })?
+        sbt_pass(mut r)?
+        assert r.page.state.flight.is_none() && r.page.state.doubt.is_none()
+    }
+}
+
+test "scoreboard desk: the chosen clock is noted in the title, and a noted clock that is gone is not guessed" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = sbt_open(.Admin)?
+        sbt_press(mut r, SB_BIND)
+        let sent = sbt_serve(mut r, 5)?
+        assert sent.len() == 1 && sent[0].payload is .Title { operation: .Fields { fields, .. } } && fields[0].field.value == 5 && fields[0].value == .Text { text: "Game" }
+        sbt_reject(sent[0].id, "invalid_argument", "local-secret")?
+        sbt_pass(mut r)?
+        assert !score_page_hint(r.page.state).en.contains("local-secret")
+        r.state.fields[4].value = .Text { text: "Other clock" }
+        td_inject(sbt_changed(6, r.state))?
+        sbt_pass(mut r)?
+        assert score_page_clock(r.page.state).is_none() && score_page_off(r.page.state, SB_START).en.contains("Choose")
+        r.page.state.clock = 3
+        assert score_page_enabled(r.page.state, SB_START)
+    }
+}
+
+test "scoreboard desk: an unknown event drops what was read, and other work in the show does not" {
+    for kind in ["overlay_changed", "desired_switcher", "cue_fired", "plugin_desk_changed"] { assert score_link_touch(kind) == .Nothing }
+    assert score_link_touch("clock_changed") == .Clocks && score_link_touch("title_changed") == .Fields && score_link_touch("undo") == .All && score_link_touch("new_thing") == .All
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = sbt_open(.Admin)?
+        td_inject(td_program(6, 5))?
+        sbt_pass(mut r)?
+        assert r.page.data.title.is_some() && r.page.data.revision == 6
+        td_inject(td_batch(7, .InputRenamed { input: input_wire(2), name: "Final" }))?
+        sbt_pass(mut r)?
+        assert r.page.data.title.is_none() && !score_page_enabled(r.page.state, SB_HOME_ONE)
+        assert sbt_serve(mut r, 7)?.is_empty() && r.page.data.title.is_some() && score_page_enabled(r.page.state, SB_HOME_ONE)
+    }
+}

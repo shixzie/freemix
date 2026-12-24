@@ -9,6 +9,7 @@ Package {
         Dep { name: "freemix.ui" }
         Dep { name: "freemix.animation" }
         Dep { name: "freemix.studio" }
+        Dep { name: "freemix.persistence" }
         Dep { name: "freemix.client" }
         Dep { name: "freemix.transport", caps: [.Clock, .Net, .Scheduler] }
         Dep { name: "freemix.process", allow_ffi: true }
@@ -26,6 +27,9 @@ Package {
         symbols: [
             "pthread_main_np", "readpassphrase", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop",
             "NSView", "setToolTip:",
+            "NSSavePanel", "NSOpenPanel", "savePanel", "openPanel", "setMessage:", "setPrompt:",
+            "setNameFieldStringValue:", "setCanCreateDirectories:", "setCanChooseFiles:", "setCanChooseDirectories:",
+            "setAllowsMultipleSelection:", "setTreatsFilePackagesAsDirectories:", "runModal", "URL", "path",
             "NSText", "NSControl", "isKindOfClass:", "isKeyWindow", "firstResponder", "makeFirstResponder:",
             "modifierFlags", "keyCode", "isARepeat", "characters", "charactersIgnoringModifiers", "buttonNumber",
             "objc_release", "sel_registerName", "NSApplication", "NSWindow", "NSString", "NSTextField",

@@ -1,0 +1,125 @@
+namespace freemix_studio_main
+
+// The only part of the project launcher that opens files. Each task is one
+// explicit request of the operator; nothing here runs in the background.
+
+/// `recent` is the list the operator named, if any. Closing `stop` cancels a
+/// copy at its next MiB. The caller releases the channel after the last task.
+pub layer ProjectDisk(recent: Option<str>, max_bytes: u64, stop: std.sync.Channel<bool>): freemix.studio.ProjectDesk
+    needs { std.sys.Fs, std.sys.Clock } {
+    fn run(task: freemix.studio.LauncherTask) -> freemix.studio.LauncherDone fails { freemix.studio.LauncherFault } {
+        match task {
+            .New { destination, name } => project_create(destination, .Some(name.clone()), .Starter, max_bytes, stop)?,
+            .NewFromTemplate { template, destination, name } => project_create(destination, name, .Template { source: template.clone() }, max_bytes, stop)?,
+            .SaveAs { project, destination, name } => project_create(destination, name, .Copy { source: project.clone() }, max_bytes, stop)?,
+            .SaveTemplate { project, destination, name } => project_create(destination, name, .Template { source: project.clone() }, max_bytes, stop)?,
+            .Open { project } => .Checked { project: project_checked(project)? },
+            .RelinkFile { project, from, file } => project_relink(project, from, .File { path: file.clone() }, max_bytes, stop)?,
+            .RelinkAsset { project, from, to } => project_relink(project, from, .Asset { uri: to.clone() }, max_bytes, stop)?,
+            .ListRecent => {
+                let file = project_recent_file(recent)?
+                let entries = freemix.persistence.read_recent(file) catch { fault => fail project_fault(fault, true) }
+                .Recent { entries: project_recent(entries) }
+            },
+            .Remember { project, name } => project_change_recent(recent, .Opened { path: project.clone(), name: name.clone(), at_unix_ms: project_now_ms() })?,
+            .Forget { project } => project_change_recent(recent, .Forget { path: project.clone() })?,
+            .PruneRecent => project_change_recent(recent, .Prune)?,
+        }
+    }
+}
+
+priv fn project_now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns > 0 { (ns / 1_000_000).to_u64() } else { 0 }
+}
+
+priv fn project_fault(fault: freemix.persistence.WorkflowFault, clean: bool) -> freemix.studio.LauncherFault {
+    let kind: freemix.studio.LauncherFaultKind = match fault {
+        .Busy | .Import { fault: .Busy } => .Busy,
+        .Cancelled | .Import { fault: .Cancelled } => .Cancelled,
+        .Storage | .Changed | .Project { .. } | .Import { fault: .Storage } | .Import { fault: .PublishFailed } => .Failed,
+        _ => .Refused,
+    }
+    freemix.studio.LauncherFault { kind, message: fault.message(), clean }
+}
+
+priv fn project_recent_file(recent: Option<str>) -> str fails { freemix.studio.LauncherFault } {
+    match recent {
+        .Some(file) => file.clone(),
+        .None => fail freemix.studio.LauncherFault { kind: .Refused, message: freemix.studio.LauncherRefusal.NoRecentList.message() },
+    }
+}
+
+priv fn project_change_recent(recent: Option<str>, change: freemix.persistence.RecentChange) -> freemix.studio.LauncherDone
+    needs { std.sys.Fs } fails { freemix.studio.LauncherFault } {
+    let file = project_recent_file(recent)?
+    let entries = freemix.persistence.change_recent(file, change) catch { fault => fail project_fault(fault, true) }
+    .Recent { entries: project_recent(entries) }
+}
+
+priv fn project_recent(entries: Vec<freemix.persistence.RecentStatus>) -> Vec<freemix.studio.LauncherRecent> {
+    let out: Vec<freemix.studio.LauncherRecent> = []
+    for entry in entries {
+        out.push(freemix.studio.LauncherRecent {
+            path: entry.project.path.clone(), name: entry.project.name.clone(), opened_at_unix_ms: entry.project.opened_at_unix_ms,
+            presence: match entry.status { .Available => .Available, .Missing => .Missing, .NotABundle => .NotAProject },
+        })
+    }
+    out
+}
+
+priv fn project_view(check: freemix.persistence.ProjectCheck) -> freemix.studio.LauncherProject {
+    let missing: Vec<freemix.studio.LauncherMedia> = []
+    for item in check.missing {
+        missing.push(freemix.studio.LauncherMedia {
+            uri: item.reference.uri.clone(), input: item.reference.input,
+            state: match item.state { .Linked => .Linked, .WrongKind => .WrongKind, .Missing | .Present => .Missing },
+        })
+    }
+    freemix.studio.LauncherProject {
+        path: check.root.clone(), name: check.name.clone(), inputs: check.inputs, revision: check.revision,
+        interrupted: check.interrupted, missing,
+    }
+}
+
+priv fn project_checked(path: str) -> freemix.studio.LauncherProject needs { std.sys.Fs } fails { freemix.studio.LauncherFault } {
+    project_view(freemix.persistence.check_project(path) catch { fault => fail project_fault(fault, true) })
+}
+
+priv fn project_private(report: freemix.persistence.TemplateReport) -> u64 {
+    report.streams + report.network_inputs + report.browser_inputs + report.capture_tokens + (if report.live_lan_pin { 1u64 } else { 0u64 })
+}
+
+// The finished project exists even if it cannot be read back, for example
+// because another program opened it at once. The fault then says so.
+priv fn project_after(path: str, what: str) -> freemix.studio.LauncherProject needs { std.sys.Fs } fails { freemix.studio.LauncherFault } {
+    project_checked(path) catch {
+        fault => fail freemix.studio.LauncherFault { kind: fault.kind, message: "${what}, but it could not be checked: ${fault.message}" }
+    }
+}
+
+priv fn project_create(destination: str, name: Option<str>, origin: freemix.persistence.CreateOrigin, max_bytes: u64,
+    stop: std.sync.Channel<bool>) -> freemix.studio.LauncherDone needs { std.sys.Fs } fails { freemix.studio.LauncherFault } {
+    let request = freemix.persistence.CreateRequest { destination: destination.clone(), name: name.clone(), origin: origin.clone(), max_bytes }
+    let made = freemix.persistence.create_project(request, |_bytes| !stop.is_closed()) catch { e => fail project_fault(e.fault, e.clean) }
+    let copy = freemix.studio.LauncherCopy {
+        files: made.files, bytes: made.bytes, left_out: made.left_out, private_settings: project_private(made.private_settings),
+    }
+    .Created { project: project_after(made.root, "the project was created")?, copy }
+}
+
+priv fn project_relink(project: str, from: str, source: freemix.persistence.RelinkSource, max_bytes: u64,
+    stop: std.sync.Channel<bool>) -> freemix.studio.LauncherDone needs { std.sys.Fs } fails { freemix.studio.LauncherFault } {
+    let done = freemix.persistence.relink_media(project, from, source, max_bytes, |_bytes| !stop.is_closed()) catch {
+        e => fail project_fault(e.fault, e.clean)
+    }
+    .Relinked { project: project_after(done.root, "the media was relinked")?, uri: done.uri.clone(), replaced: done.replaced }
+}
+
+/// Runs a parsed `project` command against the disk.
+pub fn run_project_disk(command: ProjectCommand) -> ProjectOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let stop = std.sync.Channel.new<bool>(1)
+    let outcome = provide { ProjectDisk(command.recent.clone(), command.max_mib * 1024 * 1024, stop) } { run_project_command(command) }
+    std.sync.Channel.release(move stop)
+    outcome
+}

@@ -1,0 +1,379 @@
+namespace freemix_studio_main
+
+// What the Triggers page says, in every language of the window. Names of
+// inputs, shortcuts and clocks are the show's own and are not translated. The
+// daemon's messages are never shown, only sentences for its codes. The page
+// does not know what a shortcut does, and says where to look.
+
+priv fn tb_reading() -> freemix.ui.GuideText { tb_text("Reading the rules.", "Leyendo las reglas.") }
+
+priv fn tb_full() -> freemix.ui.GuideText { tb_text("The show already has 64 rules.", "El proyecto ya tiene 64 reglas.") }
+
+priv fn tb_needs_reader() -> freemix.ui.GuideText { tb_text("Triggers need the graphics, operator or admin role.", "Los disparadores requieren el rol de gráficos, operador o administrador.") }
+
+priv fn tb_needs_editor() -> freemix.ui.GuideText { tb_text("Only graphics or an administrator can edit rules.", "Solo gráficos o un administrador puede editar reglas.") }
+
+priv fn tb_needs_operator() -> freemix.ui.GuideText { tb_text("Only an operator or administrator can arm and disarm.", "Solo un operador o administrador puede armar y desarmar.") }
+
+priv fn tb_unsaved_first() -> freemix.ui.GuideText { tb_text("Save or discard the unsaved rule first.", "Guarda o descarta antes la regla sin guardar.") }
+
+/// For a refusal code, a field's issue or why a rule cannot be armed.
+priv fn tb_reason(issue: str) -> freemix.ui.GuideText {
+    match issue {
+        "permission_denied" | "forbidden" => tb_text("Your role may not do this.", "Tu rol no lo permite."),
+        "project_locked" => tb_text("The project's padlock is closed.", "El candado del proyecto está cerrado."),
+        "input_locked" => tb_text("This input's padlock is closed.", "El candado de esta entrada está cerrado."),
+        "revision_conflict" | "missing_revision" | "input_changed" | "triggers_changed" =>
+            tb_text("The show changed first, so nothing was done. Look again.", "El proyecto cambió antes, así que no se hizo nada. Revísalo."),
+        "unknown_input" => tb_text("The input is no longer there.", "La entrada ya no está."),
+        "unknown_rule" => tb_text("The rule is no longer there.", "La regla ya no está."),
+        "unknown_shortcut" => tb_text("its shortcut does not exist.", "su atajo no existe."),
+        "shortcut_disabled" => tb_text("its shortcut is disabled.", "su atajo está desactivado."),
+        "shortcut_forbidden" => tb_text("its shortcut does something that triggers may not do.", "su atajo hace algo que los disparadores no pueden hacer."),
+        "shortcut_blocked" => tb_text("its shortcut cannot run now.", "su atajo no se puede ejecutar ahora."),
+        "wrong_input" => tb_text("this input has no such event.", "esta entrada no tiene ese evento."),
+        "wrong_clock" => tb_text("its clock is not a timer.", "su reloj no es un temporizador."),
+        "input_closed" => tb_text("the input is closed. Reopen it first.", "la entrada está cerrada. Ábrela antes."),
+        "id_in_use" => tb_text("another rule or a trigger file already uses this number.", "otra regla o un archivo de disparadores ya usa este número."),
+        "nothing_to_arm" => tb_text("No rule of this input is switched on.", "Ninguna regla de esta entrada está activada."),
+        "too_many" => tb_full(),
+        "invalid_trigger" | "invalid_trigger_edit" | "out_of_range" | "invalid_id" => tb_text("The server does not take this value.", "El servidor no admite este valor."),
+        "resource_exhausted" => tb_text("Too many commands. Wait a moment.", "Demasiadas órdenes. Espera un momento."),
+        "unavailable" => tb_text("The server cannot do this now.", "El servidor no puede hacerlo ahora."),
+        _ => tb_text("The server refused this.", "El servidor lo rechazó."),
+    }
+}
+
+// ---- Arming --------------------------------------------------------------
+
+priv fn tb_arms(act: TbAct) -> bool { act is .Live { action } && action is .Arm { .. } }
+
+// Whoever wanted to stop the rules must not think that they are stopped.
+priv fn tb_live_refused(act: TbAct, issue: str) -> freemix.ui.GuideText {
+    let why = tb_reason(issue)
+    if tb_arms(act) { tb_text("Not armed: ${why.en}", "Sin armar: ${why.es}") } else { tb_text("NOT DISARMED: ${why.en}", "SIN DESARMAR: ${why.es}") }
+}
+
+priv fn tb_live_unsent(act: TbAct) -> freemix.ui.GuideText {
+    if tb_arms(act) { tb_text("Not sent, so nothing was armed. Try again.", "No se envió, así que no se armó nada. Inténtalo otra vez.") }
+        else { tb_text("NOT SENT. The rules may still act. Press Disarm again.", "NO SE ENVIÓ. Las reglas pueden seguir actuando. Pulsa Desarmar otra vez.") }
+}
+
+/// The answer never came. It is not sent again by itself.
+priv fn tb_lost_text(act: TbAct) -> freemix.ui.GuideText {
+    if tb_arms(act) { tb_text("The answer was lost. The rules may be ARMED: look at each state.", "Se perdió la respuesta. Las reglas pueden estar ARMADAS: mira cada estado.") }
+        else { tb_text("The answer was lost. The rules may still act. Look, and press Disarm again.", "Se perdió la respuesta. Las reglas pueden seguir actuando. Mira y pulsa Desarmar otra vez.") }
+}
+
+// ---- Rules ---------------------------------------------------------------
+
+/// The menu of events, in the order of `TbForm.event`.
+priv fn tb_event_title(event: u64) -> freemix.ui.GuideText {
+    match event {
+        0 => tb_text("Goes to Program", "Va a Programa"), 1 => tb_text("Leaves Program", "Sale de Programa"),
+        2 => tb_text("Goes on an overlay", "Va a una superposición"), 3 => tb_text("Leaves an overlay", "Sale de una superposición"),
+        4 => tb_text("Plays to its end", "Llega a su final"), 5 => tb_text("Frames after its start", "Fotogramas desde el inicio"),
+        6 => tb_text("Frames before its end", "Fotogramas antes del final"), 7 => tb_text("Clock completes", "El reloj termina"),
+        8 => tb_text("Clock reaches a time", "El reloj llega a un tiempo"), 9 => tb_text("Clock has time left", "Al reloj le queda un tiempo"),
+        _ => tb_text("Replay ends", "Termina la repetición"),
+    }
+}
+
+priv fn tb_event_text(event: freemix.protocol.TriggerEditEvent) -> freemix.ui.GuideText {
+    match event {
+        .TransitionIn => tb_event_title(0), .TransitionOut => tb_event_title(1), .OverlayIn => tb_event_title(2), .OverlayOut => tb_event_title(3),
+        .Completed => tb_event_title(4), .ReplayCompleted => tb_event_title(10),
+        .PlaybackTime { frames } => tb_text("${frames} frames after its start", "${frames} fotogramas desde el inicio"),
+        .PlaybackRemaining { frames } => tb_text("${frames} frames before its end", "${frames} fotogramas antes del final"),
+        .CountdownCompleted { clock } => tb_text("${clock} completes", "${clock} termina"),
+        .CountdownTime { clock, value_ms } => tb_text("${clock} reaches ${designer_decimal(value_ms, 3)} s", "${clock} llega a ${designer_decimal(value_ms, 3)} s"),
+        .CountdownRemaining { clock, remaining_ms } => tb_text("${clock} has ${designer_decimal(remaining_ms, 3)} s left", "A ${clock} le quedan ${designer_decimal(remaining_ms, 3)} s"),
+    }
+}
+
+/// When a rule runs, beside its number.
+priv fn tb_rule_text(rule: freemix.protocol.TriggerEditRule) -> freemix.ui.GuideText {
+    let when = tb_event_text(rule.event)
+    if rule.delay_frames == 0 { when } else { tb_text("${when.en}, +${rule.delay_frames} frames", "${when.es}, +${rule.delay_frames} fotogramas") }
+}
+
+priv fn tb_shortcut_name(data: TbData, shortcut: u64) -> freemix.ui.GuideText {
+    for row in data.shortcuts { if row.id == shortcut { return tb_text(row.name, row.name) } }
+    tb_text("Shortcut ${shortcut}", "Atajo ${shortcut}")
+}
+
+priv fn tb_state_text(state: freemix.protocol.TriggerEditState) -> freemix.ui.GuideText {
+    match state {
+        .Disabled => tb_text("off", "desactivada"), .Held => tb_text("not armed", "sin armar"),
+        .Armed => tb_text("ARMED", "ARMADA"), .Stopped => tb_text("STOPPED, fired too often", "DETENIDA, se disparó demasiado"),
+    }
+}
+
+/// What a rule runs, and whether it acts.
+priv fn tb_run_text(data: TbData, row: freemix.protocol.TriggerEditRow) -> freemix.ui.GuideText {
+    let name = tb_shortcut_name(data, row.rule.shortcut)
+    let state = tb_state_text(row.state)
+    let out = tb_text("${state.en}   ·   ${name.en}", "${state.es}   ·   ${name.es}")
+    if row.issue.is_some() && !(row.state is .Disabled) { tb_text("${out.en}   ·   CANNOT BE ARMED", "${out.es}   ·   NO SE PUEDE ARMAR") } else { out }
+}
+
+/// Whether the row needs a look. Red on screen, and said in words too.
+priv fn tb_alarm(row: freemix.protocol.TriggerEditRow) -> bool { row.state is .Stopped || (row.issue.is_some() && !(row.state is .Disabled)) }
+
+// ---- Lines ---------------------------------------------------------------
+
+priv fn tb_header(s: TbState, data: TbData) -> freemix.ui.GuideText {
+    if data.role.is_some() && !tb_reader(data.role) { return tb_text("Triggers   ·   No access", "Disparadores   ·   Sin acceso") }
+    if !data.online { return if s.view.is_none() { tb_text("Triggers   ·   Offline", "Disparadores   ·   Sin conexión") }
+        else { tb_text("Triggers   ·   OFFLINE, last known state. Armed rules may still act.", "Disparadores   ·   SIN CONEXIÓN, último estado conocido. Las reglas armadas pueden seguir actuando.") } }
+    let .Some(rows) = data.overview else { return tb_text("Triggers   ·   Loading", "Disparadores   ·   Cargando") }
+    let (rules, armed, inputs) = (0u32, 0u32, 0u64)
+    for row in rows {
+        rules += row.rules
+        armed += row.armed
+        if row.armed != 0 { inputs += 1 }
+    }
+    let en = "Triggers   ·   ${rules} saved rules"
+    let es = "Disparadores   ·   ${rules} reglas guardadas"
+    if armed == 0 { return tb_text("${en}   ·   none armed", "${es}   ·   ninguna armada") }
+    tb_text("${en}   ·   ${armed} ARMED on ${inputs} inputs", "${es}   ·   ${armed} ARMADAS en ${inputs} entradas")
+}
+
+/// An input in the menu. The number keeps equal names apart.
+priv fn tb_input_text(data: TbData, input: u64, name: str) -> freemix.ui.GuideText {
+    let title = "${input}   ${name}"
+    if data.overview is .Some(rows) {
+        for row in rows {
+            if row.input != input { continue }
+            if row.armed != 0 { return tb_text("● ${title}   (${row.rules}, ${row.armed} armed)", "● ${title}   (${row.rules}, ${row.armed} armadas)") }
+            return tb_text("${title}   (${row.rules})", "${title}   (${row.rules})")
+        }
+    }
+    tb_text(title, title)
+}
+
+/// Above the rules.
+priv fn tb_list_text(s: TbState, data: TbData) -> freemix.ui.GuideText {
+    if s.view.is_none() { return if data.online && !data.gone && s.input != 0 { tb_reading() } else { tb_fine() } }
+    let count = tb_rows(s).len()
+    if count == 0 { return tb_text("This input has no rules.", "Esta entrada no tiene reglas.") }
+    let first = s.page * TB_ROWS + 1
+    tb_text("Rules ${first} to ${std.num.min(count, first + TB_ROWS - 1)} of ${count}, in the order they run", "Reglas ${first} a ${std.num.min(count, first + TB_ROWS - 1)} de ${count}, en el orden en que se ejecutan")
+}
+
+/// Above the fields: what they edit, and whether it is saved.
+priv fn tb_editor_text(s: TbState) -> freemix.ui.GuideText {
+    if s.draft is .Some(draft) {
+        let name = if draft.rule == 0 { tb_text("New rule", "Regla nueva") } else { tb_text("Rule ${draft.rule}", "Regla ${draft.rule}") }
+        return match tb_clash(s) {
+            .Clear => tb_text("${name.en}   ·   NOT SAVED", "${name.es}   ·   SIN GUARDAR"),
+            .Changed => tb_text("${name.en}   ·   CHANGED ELSEWHERE", "${name.es}   ·   CAMBIÓ EN OTRO SITIO"),
+            .Gone => tb_text("${name.en}   ·   REMOVED ELSEWHERE", "${name.es}   ·   QUITADA EN OTRO SITIO"),
+        }
+    }
+    if tb_row(s, s.rule).is_none() { return tb_text("No rule chosen.", "Ninguna regla elegida.") }
+    tb_text("Rule ${s.rule}   ·   saved", "Regla ${s.rule}   ·   guardada")
+}
+
+priv fn tb_clash_text(clash: TbClash) -> freemix.ui.GuideText {
+    match clash {
+        .Clear => tb_fine(),
+        .Changed => tb_text("Somebody changed this rule or reopened the input. Keep yours or discard it.", "Alguien cambió esta regla o reabrió la entrada. Conserva la tuya o descártala."),
+        .Gone => tb_text("Somebody removed this rule. Keep yours as a new rule or discard it.", "Alguien quitó esta regla. Conserva la tuya como nueva o descártala."),
+    }
+}
+
+/// Under the arm buttons: what went wrong, what holds the input's rules, or
+/// what arming means.
+priv fn tb_arm_text(s: TbState) -> freemix.ui.GuideText {
+    if !s.live_note.en.is_empty() { return s.live_note.clone() }
+    if s.view.is_none() || tb_rows(s).is_empty() { return tb_fine() }
+    let armed: u64 = 0
+    for row in tb_rows(s) {
+        if row.state is .Armed { armed += 1 }
+        if row.state is .Disabled { continue }
+        if row.issue is .Some(issue) {
+            let why = tb_reason(issue)
+            return tb_text("Rule ${row.rule.rule} cannot be armed: ${why.en}", "La regla ${row.rule.rule} no se puede armar: ${why.es}")
+        }
+    }
+    if armed != 0 {
+        return if s.online { tb_text("${armed} ARMED on this input: they run by themselves. Disarm stops them at once.", "${armed} ARMADAS en esta entrada: actúan por sí solas. Desarmar las para al instante.") }
+            else { tb_text("${armed} were armed on this input when the connection ended.", "${armed} estaban armadas en esta entrada al perderse la conexión.") }
+    }
+    tb_text("Saving arms nothing. An edit, a restart or a reopened input disarms its rules.", "Guardar no arma nada. Una edición, un reinicio o reabrir la entrada desarma sus reglas.")
+}
+
+priv fn tb_unit_text(event: u64) -> freemix.ui.GuideText {
+    match tb_unit(event) { .Frames => tb_text("frames", "fotogramas"), .Seconds => tb_text("seconds", "segundos"), .None => tb_fine() }
+}
+
+priv fn tb_doubt_text(s: TbState, data: TbData, doubt: TbFlight) -> freemix.ui.GuideText {
+    let .Edit { command, .. } = doubt.operation.act else { return tb_fine() }
+    let what = match command.operation {
+        .Add { .. } => tb_text("new rule", "regla nueva"), .Replace { .. } => tb_text("save rule ${command.rule()}", "guardar la regla ${command.rule()}"),
+        .Move { .. } => tb_text("move rule ${command.rule()}", "mover la regla ${command.rule()}"), .Remove { .. } => tb_text("remove rule ${command.rule()}", "quitar la regla ${command.rule()}"),
+    }
+    let more = match tb_verdict(s, data) {
+        .Reading => tb_text("Waiting to read the rules again.", "Se espera a leer otra vez las reglas."),
+        .Untouched => tb_text("The rules have not changed. Repeat it or dismiss it.", "Las reglas no han cambiado. Repítelo o descártalo."),
+        .Done => tb_text("The rules look as if it was done. Dismiss it.", "Las reglas parecen indicar que se hizo. Descártalo."),
+        .Changed => tb_text("The rules have changed. Repeating cannot do it twice.", "Las reglas han cambiado. Repetirlo no lo hace dos veces."),
+        .Gone => tb_text("The show or the input was replaced. Dismiss it.", "El proyecto o la entrada se reemplazó. Descártalo."),
+    }
+    tb_text("UNKNOWN OUTCOME: ${what.en}. ${more.en}", "RESULTADO DESCONOCIDO: ${what.es}. ${more.es}")
+}
+
+priv fn tb_hint(s: TbState, data: TbData) -> freemix.ui.GuideText {
+    if s.again == TB_ARM { return tb_text("Press again to ARM. The enabled rules then run their shortcuts live, without asking.", "Pulsa otra vez para ARMAR. Las reglas activadas ejecutarán sus atajos en vivo, sin preguntar.") }
+    if s.again == TB_REMOVE { return tb_text("Press again to remove rule ${s.rule}. Undo brings it back, not armed.", "Pulsa otra vez para quitar la regla ${s.rule}. Deshacer la recupera, sin armar.") }
+    if s.doubt is .Some(doubt) && data.online { return tb_doubt_text(s, data, doubt) }
+    if s.warn && !s.note.en.is_empty() { return s.note.clone() }
+    let why = tb_blocked(s, data)
+    // The reading catches up in a moment; the result matters more.
+    if !why.en.is_empty() && (s.note.en.is_empty() || !data.online) { return why }
+    if tb_clash(s) != .Clear { return tb_clash_text(tb_clash(s)) }
+    if !s.note.en.is_empty() { return s.note.clone() }
+    if s.draft is .Some(draft) {
+        if tb_rule(draft.form, 1) is .Err(bad) { return bad.clone() }
+        return tb_text("Nothing is sent until you press Save. Saving arms nothing.", "No se envía nada hasta que pulses Guardar. Guardar no arma nada.")
+    }
+    if s.view is .Some(view) && view.sheet.locked && tb_editor(s.role) { return tb_text("A padlock holds the rules of this input.", "Un candado protege las reglas de esta entrada.") }
+    if data.unnamed { return tb_text("The show has too many shortcuts to name here. See the Shortcuts page for their numbers.", "El proyecto tiene demasiados atajos para nombrarlos aquí. Mira sus números en la página Atajos.") }
+    tb_text("Check on the Shortcuts page what a shortcut does before you arm its rule.", "Mira en la página Atajos qué hace un atajo antes de armar su regla.")
+}
+
+// ---- Controls ------------------------------------------------------------
+
+/// The title of a button now.
+priv fn tb_title(s: TbState, tag: i64) -> freemix.ui.GuideText {
+    if s.again == tag && tb_twice(tag) { return tb_text("Press again", "Otra vez") }
+    match tag {
+        TB_REFRESH => tb_text("Refresh", "Leer"), TB_NEW => tb_text("New", "Nueva"), TB_SAVE => tb_text("Save", "Guardar"),
+        TB_DISCARD => tb_text("Discard", "Descartar"), TB_KEEP => tb_text("Keep mine", "Conservar"), TB_EARLIER => tb_text("Earlier", "Antes"),
+        TB_LATER => tb_text("Later", "Después"), TB_REMOVE => tb_text("Remove", "Quitar"), TB_ARM => tb_text("Arm input", "Armar entrada"),
+        TB_DISARM => tb_text("Disarm input", "Desarmar entrada"), TB_DISARM_ALL => tb_text("Disarm all", "Desarmar todo"),
+        TB_BACK => tb_text("‹", "‹"), TB_NEXT => tb_text("›", "›"), TB_ABOVE => tb_text("↑", "↑"), TB_BELOW => tb_text("↓", "↓"),
+        TB_ENABLED => tb_text("Rule on", "Regla activa"), TB_ACTIVE => tb_text("Only while it stays", "Solo mientras siga"),
+        TB_REPEAT => tb_text("Repeat exactly", "Repetir igual"), TB_DISMISS => tb_text("Dismiss", "Olvidar"),
+        _ => tb_fine(),
+    }
+}
+
+/// Signs alone say nothing when read aloud.
+priv fn tb_sign(tag: i64) -> bool { tag >= TB_BACK && tag <= TB_BELOW }
+
+/// What a control does, for its tooltip and VoiceOver.
+priv fn tb_help(tag: i64) -> freemix.ui.GuideText {
+    match tag {
+        TB_REFRESH => tb_text("Read the rules again.", "Volver a leer las reglas."),
+        TB_NEW => tb_text("Start a new rule for this input. Save sends it.", "Empezar una regla nueva en esta entrada. Guardar la envía."),
+        TB_SAVE => tb_text("Save this rule to the show. It is not armed by this.", "Guardar esta regla en el proyecto. Esto no la arma."),
+        TB_DISCARD => tb_text("Drop the unsaved rule.", "Descartar la regla sin guardar."),
+        TB_KEEP => tb_text("Keep your rule although the saved one changed. Then save.", "Conservar tu regla aunque la guardada cambiara. Luego guarda."),
+        TB_EARLIER => tb_text("Run this rule one place earlier.", "Ejecutar esta regla un lugar antes."),
+        TB_LATER => tb_text("Run this rule one place later.", "Ejecutar esta regla un lugar después."),
+        TB_REMOVE => tb_text("Press twice. Removes the chosen rule from the show.", "Pulsa dos veces. Quita del proyecto la regla elegida."),
+        TB_ARM => tb_text("Live. Press twice. The enabled rules of this input then act by themselves. Operators only.", "En vivo. Pulsa dos veces. Las reglas activadas de esta entrada actúan por sí solas. Solo operadores."),
+        TB_DISARM => tb_text("Live, at once. The saved rules of this input stop acting. Those of a trigger file go on.", "En vivo, al instante. Las reglas guardadas de esta entrada dejan de actuar. Las de un archivo siguen."),
+        TB_DISARM_ALL => tb_text("Live, at once. No saved rule of any input acts any more. Those of a trigger file go on.", "En vivo, al instante. Ninguna regla guardada actúa ya. Las de un archivo siguen."),
+        TB_BACK => tb_text("Previous page of rules.", "Página anterior de reglas."),
+        TB_NEXT => tb_text("Next page of rules.", "Página siguiente de reglas."),
+        TB_ABOVE => tb_text("Choose the rule before.", "Elegir la regla anterior."),
+        TB_BELOW => tb_text("Choose the rule after.", "Elegir la regla siguiente."),
+        TB_ENABLED => tb_text("Whether arming includes this rule. Save sends it.", "Si al armar se incluye esta regla. Guardar lo envía."),
+        TB_ACTIVE => tb_text("After the delay, run only if the input is still on air there. Save sends it.", "Tras el retardo, ejecutar solo si la entrada sigue ahí en el aire. Guardar lo envía."),
+        TB_REPEAT => tb_text("Send the same edit with its first key. It is done at most once.", "Enviar la misma edición con su primera clave. Se hace una vez como máximo."),
+        TB_DISMISS => tb_text("You have looked. Nothing is sent.", "Ya lo has revisado. No se envía nada."),
+        _ => tb_fine(),
+    }
+}
+
+/// The page's menu, for the keyboard. It has no shortcuts of its own, because
+/// the window owns those and most of these change the show.
+priv fn trigger_board_menu(lang: freemix.ui.GuideLanguage) -> Vec<MenuRow> {
+    let out: Vec<MenuRow> = []
+    for tag in [TB_REFRESH, TB_ABOVE, TB_BELOW, TB_NEW, TB_SAVE, TB_DISCARD, TB_KEEP, TB_EARLIER, TB_LATER, TB_REMOVE, TB_ARM, TB_DISARM, TB_DISARM_ALL] {
+        out.push(menu_row(tb_menu_title(tag).pick(lang), tag))
+    }
+    out
+}
+
+priv fn tb_menu_title(tag: i64) -> freemix.ui.GuideText {
+    match tag {
+        TB_REFRESH => tb_text("Refresh Triggers", "Leer disparadores"), TB_ABOVE => tb_text("Previous Trigger Rule", "Regla anterior"),
+        TB_BELOW => tb_text("Next Trigger Rule", "Regla siguiente"), TB_NEW => tb_text("New Trigger Rule", "Regla nueva"),
+        TB_SAVE => tb_text("Save Trigger Rule", "Guardar regla"), TB_DISCARD => tb_text("Discard Unsaved Rule", "Descartar regla sin guardar"),
+        TB_KEEP => tb_text("Keep My Rule", "Conservar mi regla"), TB_EARLIER => tb_text("Run Rule Earlier", "Ejecutar regla antes"),
+        TB_LATER => tb_text("Run Rule Later", "Ejecutar regla después"), TB_REMOVE => tb_text("Remove Trigger Rule…", "Quitar regla…"),
+        TB_ARM => tb_text("Arm Triggers of Input…", "Armar disparadores de la entrada…"), TB_DISARM => tb_text("Disarm Triggers of Input", "Desarmar disparadores de la entrada"),
+        TB_DISARM_ALL => tb_text("Disarm All Triggers", "Desarmar todos los disparadores"), TB_BACK => tb_text("Previous Trigger Rules", "Página anterior de reglas"),
+        TB_NEXT => tb_text("Next Trigger Rules", "Página siguiente de reglas"), TB_ENABLED => tb_text("Trigger Rule On or Off", "Activar o desactivar regla"),
+        TB_ACTIVE => tb_text("Only While It Stays on Air", "Solo mientras siga en el aire"), TB_REPEAT => tb_text("Repeat Trigger Edit", "Repetir edición"),
+        TB_DISMISS => tb_text("Dismiss Trigger Edit", "Olvidar edición"),
+        _ => tb_fine(),
+    }
+}
+
+/// The page's menus and text fields, for the window's Help.
+priv const TB_FIELD_IDS: [str; 7] = ["trigger.input", "trigger.event", "trigger.amount", "trigger.shortcut", "trigger.clock", "trigger.delay", "trigger.pause"]
+
+priv fn tb_field_name(id: str) -> freemix.ui.GuideText {
+    match id {
+        "trigger.input" => tb_text("Input whose rules are shown", "Entrada cuyas reglas se muestran"), "trigger.event" => tb_text("When the rule runs", "Cuándo se ejecuta la regla"),
+        "trigger.amount" => tb_text("Frames or seconds of the event", "Fotogramas o segundos del evento"), "trigger.shortcut" => tb_text("Shortcut to run", "Atajo que se ejecuta"),
+        "trigger.clock" => tb_text("Name of the clock", "Nombre del reloj"), "trigger.delay" => tb_text("Delay, frames", "Retardo, fotogramas"),
+        "trigger.pause" => tb_text("Pause after running, frames", "Pausa tras ejecutar, fotogramas"),
+        _ => tb_fine(),
+    }
+}
+
+priv fn tb_field_help(id: str) -> freemix.ui.GuideText {
+    match id {
+        "trigger.input" => tb_text("Its number of rules is in brackets. A dot marks inputs with armed rules.", "Entre paréntesis, su número de reglas. Un punto marca las entradas con reglas armadas."),
+        "trigger.event" => tb_text("What has to happen to this input.", "Lo que tiene que pasar con esta entrada."),
+        "trigger.amount" => tb_text("Frames for a clip, seconds for a clock, for example 12.5.", "Fotogramas para un clip, segundos para un reloj, por ejemplo 12,5."),
+        "trigger.shortcut" => tb_text("A shortcut of the show. The Shortcuts page says what it does.", "Un atajo del proyecto. La página Atajos dice qué hace."),
+        "trigger.clock" => tb_text("The exact name of a timer of this title.", "El nombre exacto de un temporizador de este título."),
+        "trigger.delay" => tb_text("Frames between the event and the shortcut, 0 to 90000.", "Fotogramas entre el evento y el atajo, de 0 a 90000."),
+        "trigger.pause" => tb_text("After running, ignore the event for this many frames, 0 to 90000.", "Tras ejecutar, ignorar el evento durante estos fotogramas, de 0 a 90000."),
+        _ => tb_fine(),
+    }
+}
+
+/// For the window's Help. The page itself decides what is on.
+priv fn trigger_board_guides(mut o: Vec<GuideEntry>) {
+    for row in [("trigger.refresh", TB_REFRESH), ("trigger.new", TB_NEW), ("trigger.save", TB_SAVE), ("trigger.discard", TB_DISCARD), ("trigger.keep", TB_KEEP),
+        ("trigger.earlier", TB_EARLIER), ("trigger.later", TB_LATER), ("trigger.remove", TB_REMOVE), ("trigger.arm", TB_ARM), ("trigger.disarm", TB_DISARM),
+        ("trigger.disarm.all", TB_DISARM_ALL), ("trigger.back", TB_BACK), ("trigger.next", TB_NEXT), ("trigger.above", TB_ABOVE), ("trigger.below", TB_BELOW),
+        ("trigger.enabled", TB_ENABLED), ("trigger.active", TB_ACTIVE), ("trigger.repeat", TB_REPEAT), ("trigger.dismiss", TB_DISMISS)] {
+        let need: GuideNeed = match row.1 {
+            TB_NEW | TB_SAVE | TB_KEEP | TB_EARLIER | TB_LATER | TB_REMOVE | TB_ENABLED | TB_ACTIVE | TB_REPEAT => .Edit,
+            TB_ARM | TB_DISARM | TB_DISARM_ALL => .Take,
+            _ => .Open,
+        }
+        let (title, help) = (tb_menu_title(row.1), tb_help(row.1))
+        guide_add(mut o, row.0, row.1, 1, need, title.en, title.es, help.en, help.es)
+    }
+    guide_add(mut o, "trigger.rule", TB_ROW, TB_ROWS.to_i64(), .Open, "Trigger rule {n}", "Regla {n}", "Chooses this rule. Nothing is sent.", "Elige esta regla. No se envía nada.")
+    for id in TB_FIELD_IDS {
+        let (name, help) = (tb_field_name(id), tb_field_help(id))
+        guide_field(mut o, id, if id == "trigger.input" { GuideNeed.Open } else { GuideNeed.Edit }, name.en, name.es, help.en, help.es)
+    }
+}
+
+/// Why a control of the page is off, as every page tells the window's Help.
+/// `id` names a menu or field, whose tag is 0.
+priv fn trigger_board_reason(port: TriggerBoardPort, tag: i64, id: str) -> str {
+    let s = port.state
+    if tag != 0 { return guide_joined(tb_off(s, port.data, tag)) }
+    if id == "trigger.input" {
+        let why = tb_offline(s, port.data)
+        if !why.en.is_empty() { return guide_joined(why) }
+        return guide_joined(if s.draft.is_some() { tb_unsaved_first() } else { tb_text("The show has no inputs.", "El proyecto no tiene entradas.") })
+    }
+    let why = tb_form_off(s, port.data)
+    if why.en.is_empty() && id == "trigger.amount" { why = tb_text("This event has no number.", "Este evento no lleva número.") }
+    if why.en.is_empty() && id == "trigger.clock" { why = tb_text("Only for the events of a clock.", "Solo para los eventos de un reloj.") }
+    guide_joined(why)
+}

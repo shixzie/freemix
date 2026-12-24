@@ -1,0 +1,793 @@
+namespace freemix_studio_main
+
+// The control session of the Triggers page. It has a connection of its own,
+// like Plugins: the other sessions do not carry rules. The worker owns the
+// socket and what was read; the main thread owns the page.
+//
+// Every request is written at most once. An edit's key comes from its token, so
+// a repeat that the operator asks for carries the first key and the server
+// answers with the first receipt. Arming has no key and is never repeated here,
+// and nothing but an operator's press ever asks for it. Nothing here says or
+// keeps a line, the credential or a message of the server.
+
+/// Shorter than the page's own limit, so that the page hears it from here.
+priv const TBL_SEND_MS: u64 = 8_000
+/// An unanswered or failed read is asked again after this long.
+priv const TBL_ASK_MS: u64 = 2_000
+// Other sessions arm, and a rule can stop, without an event. So it is read.
+priv const TBL_POLL_MS: u64 = 1_000
+/// After the server said that it has no triggers.
+priv const TBL_REST_MS: u64 = 5_000
+/// Connecting stops after this many failures, until Refresh.
+priv const TBL_ATTEMPTS: u64 = 8
+/// Room in the channels between the page and its worker.
+priv const TRIGGER_BOARD_JOB_ROOM: u64 = 8
+priv const TRIGGER_BOARD_FRAME_ROOM: u64 = 2
+
+/// The three places where the page meets the messages that all desks share.
+/// Nothing else here names them.
+priv service TriggerWire default TriggerWire.Off {
+    /// The line that asks this, or `None` if this build cannot.
+    fn ask(request: freemix.protocol.TriggerEditRequest) -> Option<str>
+    /// The line of an edit that names `revision`.
+    fn order(id: str, key: str, revision: u64, command: freemix.protocol.TriggerEditCommand) -> Option<str>
+    /// The answer in a line of the server. `None`: the line is something else.
+    fn answer(line: str) -> Option<freemix.protocol.TriggerEditMessage>
+}
+
+/// Sends nothing. The page then says that this build has no triggers.
+priv layer TriggerWire.Off: TriggerWire {
+    fn ask(_request: freemix.protocol.TriggerEditRequest) -> Option<str> { .None }
+    fn order(_id: str, _key: str, _revision: u64, _command: freemix.protocol.TriggerEditCommand) -> Option<str> { .None }
+    fn answer(_line: str) -> Option<freemix.protocol.TriggerEditMessage> { .None }
+}
+
+/// From the window to the worker.
+@derive(Eq)
+priv enum TbJob {
+    /// Whether the page is on screen or waits for an answer. Only then is a
+    /// connection made.
+    Show { visible: bool }
+    /// The input whose rules the page shows.
+    Focus { input: u64 }
+    /// Read everything again, and connect again if that had stopped.
+    Refresh
+    /// `epoch` is that of the picture the request was made on.
+    Send { epoch: u64, operation: TbOperation }
+}
+
+@derive(Eq)
+priv struct TbReply { token: u64, outcome: TbOutcome }
+
+/// From the worker to the window. The answers belong to `data.epoch`.
+priv struct TbFrame { data: TbData, answers: Vec<TbReply> = [] }
+
+priv struct TblSent { token: u64, id: str, until_ms: u64 }
+
+// Arming or disarming that is out.
+priv struct TblDeed { token: u64, request: freemix.protocol.TriggerEditRequest, until_ms: u64 }
+
+priv struct TblAsk { request: freemix.protocol.TriggerEditRequest, at_ms: u64 }
+
+priv struct TbLink {
+    nonce: str
+    phase: KsPhase = .Idle
+    // Counts the connections that were live and broke.
+    epoch: u64 = 1
+    role: Option<freemix.protocol.Role> = .None
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    wanted: bool = false
+    hidden_at: u64 = 0
+    stopped: bool = false
+    attempts: u64 = 0
+    retry_at: u64 = 0
+    began_at: u64 = 0
+    heard_at: u64 = 0
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    // The one that the readings are from.
+    known: Option<freemix.protocol.ServerIdentity> = .None
+    revision: u64 = 0
+    serial: u64 = 0
+    // Names changed, or a change was missed. Only a new handshake helps.
+    resync: bool = false
+    synced_at: u64 = 0
+    inputs: Vec<(u64, str)> = []
+    // As the snapshot has them, to apply their events to.
+    entries: Vec<freemix.protocol.ShortcutEntry> = []
+    entry_count: u16 = 0
+
+    // Readings older than this no longer hold.
+    due: u64 = 0
+    stamp: u64 = 0
+    stale: bool = true
+    focus: u64 = 0
+    overview: Option<Vec<freemix.protocol.TriggerEditInput>> = .None
+    overview_at: u64 = 0
+    view: Option<freemix.ui.TriggerDeskView> = .None
+    gone: bool = false
+    view_at: u64 = 0
+    ask: Option<TblAsk> = .None
+    // A reading of a revision whose events are still on their way.
+    ahead: Option<freemix.protocol.TriggerEditMessage> = .None
+
+    sent: Option<TblSent> = .None
+    deed: Option<TblDeed> = .None
+    last_token: u64 = 0
+    // Kept until the window took them.
+    answers: Vec<TbReply> = []
+    changed: bool = true
+    // The transport keeps every sent line for inspection. A live session drops
+    // them at once, because the first one is the credential.
+    scrub: bool = true
+}
+
+/// `nonce` must be unique per process: it begins every retry key.
+priv fn new_trigger_board_link(nonce: str) -> TbLink { TbLink { nonce: nonce.clone() } }
+
+priv fn tbl_report(mut s: TbLink, token: u64, outcome: TbOutcome) {
+    s.answers.push(TbReply { token, outcome: outcome.clone() })
+    s.changed = true
+}
+
+// ---- Connection ----------------------------------------------------------
+
+priv fn tbl_write(s: TbLink, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+// Nothing that was read may be shown as the present any more.
+priv fn tbl_unread(mut s: TbLink) {
+    s.overview = .None
+    s.view = .None
+    s.gone = false
+    s.ask = .None
+    s.ahead = .None
+    s.due = 0
+    tbl_stale(mut s, 0)
+}
+
+/// `stop`: trying again by itself would not help.
+priv fn tbl_offline(mut s: TbLink, why: freemix.ui.GuideText, now_ms: u64, stop: bool = false) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    // The new epoch tells the page that what was out is uncertain. A resync
+    // that fails counts too: `server` is only cleared here.
+    if s.phase == .Live || s.synced_at != 0 { s.epoch += 1 }
+    s.phase = .Idle
+    s.synced_at = 0
+    s.role = .None
+    s.server = .None
+    s.known = .None
+    s.resync = false
+    s.sent = .None
+    s.deed = .None
+    s.answers = []
+    tbl_unread(mut s)
+    s.attempts += 1
+    s.stopped = stop || s.attempts >= TBL_ATTEMPTS
+    s.retry_at = now_ms.saturating_add(500 * (1u64 << std.num.min(s.attempts, 5).to_u32()))
+    s.problem = if s.stopped && !stop { tb_text("${why.en} Press Refresh to try again.", "${why.es} Pulsa Leer para reintentar.") } else { why.clone() }
+    s.changed = true
+}
+
+priv fn tbl_lost(mut s: TbLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    tbl_offline(mut s, tb_text("The control connection was lost.", "Se perdió la conexión de control."), now_ms)
+}
+
+priv fn tbl_greet(mut s: TbLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.phase = .Greeting
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    s.server = .None
+    // The control protocol is plaintext. Checked again where the credential
+    // leaves, whoever made the target.
+    if (try DeckTarget.open(target.endpoint, target.token)).is_err() {
+        return tbl_offline(mut s, tb_text("Triggers work only over local control.", "Los disparadores solo funcionan con control local."), now_ms, true)
+    }
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() {
+        return tbl_offline(mut s, tb_text("The server's control port is unreachable.", "No se alcanza el puerto de control del servidor."), now_ms)
+    }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+    })) catch { _ => return tbl_offline(mut s, tb_text("Invalid handshake.", "Conexión no válida."), now_ms, true) }
+    if !tbl_write(s, "Bearer ${target.token}\n") || !tbl_write(s, hello) { tbl_lost(mut s, now_ms) }
+}
+
+/// Advances the session without waiting for answers. Call it every few
+/// milliseconds.
+priv fn trigger_board_link_step(mut s: TbLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport, TriggerWire } {
+    if s.phase == .Idle {
+        if !s.wanted || s.stopped || now_ms < s.retry_at { return }
+        tbl_greet(mut s, target, now_ms)
+    }
+    for _ in 0..KS_LINES {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch { _ => return tbl_lost(mut s, now_ms) }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            tbl_accept(mut s, text, now_ms)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            // The daemon closes a session with a bad credential without a reply.
+            if s.phase == .Greeting && s.server.is_none() && s.synced_at == 0 {
+                return tbl_offline(mut s, tb_text("The server refused the control credential.", "El servidor rechazó la credencial de control."), now_ms, true)
+            }
+            return tbl_offline(mut s, tb_text("The server closed the trigger session.", "El servidor cerró la sesión de disparadores."), now_ms)
+        }
+        break
+    }
+    if s.phase == .Idle { return }
+    if now_ms.saturating_sub(s.heard_at) >= KS_SILENCE_MS || (s.phase == .Greeting && now_ms.saturating_sub(s.began_at) >= KS_GREET_MS) {
+        return tbl_offline(mut s, tb_text("The server stopped responding.", "El servidor no responde."), now_ms)
+    }
+    if s.phase != .Live { return }
+    let late = s.sent is .Some(sent) && now_ms >= sent.until_ms
+    if late { tbl_settle(mut s, .Unknown) }
+    let overdue = s.deed is .Some(deed) && now_ms >= deed.until_ms
+    if overdue { tbl_deed_done(mut s, .Unknown) }
+    if s.sent.is_some() || s.deed.is_some() { return }
+    if !s.wanted && now_ms.saturating_sub(s.hidden_at) >= KS_HIDDEN_MS {
+        tbl_offline(mut s, tb_fine(), now_ms)
+        s.attempts = 0
+        s.stopped = false
+        return
+    }
+    if s.resync {
+        if now_ms.saturating_sub(s.synced_at) < KS_RESYNC_MS { return }
+        freemix.client.ClientTransport.reset()
+        return tbl_greet(mut s, target, now_ms)
+    }
+    tbl_ask(mut s, now_ms)
+}
+
+/// Ends the session. A request still out may be done. Armed rules stay armed:
+/// they belong to the show's operators, not to this window.
+priv fn TbLink.close(mut s: TbLink) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    s.phase = .Idle
+    s.wanted = false
+    s.role = .None
+    s.server = .None
+    s.sent = .None
+    s.deed = .None
+    s.answers = []
+    tbl_unread(mut s)
+}
+
+// ---- Reading -------------------------------------------------------------
+
+// What was read may no longer be true. `revision` is 0 when it is not known.
+priv fn tbl_stale(mut s: TbLink, revision: u64) {
+    s.due = std.num.max(s.due, revision)
+    s.stamp += 1
+    s.stale = true
+    s.ask = .None
+    s.view_at = 0
+    s.overview_at = 0
+    s.changed = true
+}
+
+priv fn tbl_ask(mut s: TbLink, now_ms: u64) needs { freemix.client.ClientTransport, TriggerWire } {
+    if !s.wanted || !tb_reader(s.role) { return }
+    if s.ask is .Some(ask) {
+        if now_ms.saturating_sub(ask.at_ms) < TBL_ASK_MS { return }
+        s.ask = .None
+        // The events that a reading waits for did not come either.
+        if s.ahead.is_some() {
+            s.resync = true
+            return
+        }
+    }
+    if s.ahead.is_some() { return }
+    let action: freemix.protocol.TriggerEditAction = .Overview
+    if s.focus != 0 && now_ms >= s.view_at { action = .Input { input: s.focus } }
+    else if now_ms < s.overview_at { return }
+    s.serial += 1
+    let request = freemix.protocol.TriggerEditRequest { request_id: "${s.nonce}-trigger-read-${s.serial}", action }
+    let .Some(line) = TriggerWire.ask(request) else {
+        s.problem = tb_text("This build of Studio cannot reach the triggers.", "Esta versión de Studio no puede acceder a los disparadores.")
+        tbl_rest(mut s, now_ms.saturating_add(TBL_REST_MS))
+        return
+    }
+    s.ask = .Some(TblAsk { request, at_ms: now_ms })
+    if !tbl_write(s, line) { tbl_lost(mut s, now_ms) }
+}
+
+priv fn tbl_rest(mut s: TbLink, until_ms: u64) {
+    s.view_at = until_ms
+    s.overview_at = until_ms
+    s.changed = true
+}
+
+priv fn tbl_good(s: TbLink, msg: freemix.protocol.TriggerEditMessage, request: freemix.protocol.TriggerEditRequest) -> bool {
+    let .Some(role) = s.role else { return false }
+    (try msg.validate()).is_ok() && s.server == .Some(msg.server.clone()) && msg.answers(request) && msg.safe_for(role, false)
+}
+
+/// Takes one answer. Whatever nobody asked for is dropped.
+priv fn tbl_take(mut s: TbLink, msg: freemix.protocol.TriggerEditMessage, now_ms: u64) {
+    if s.phase != .Live { return }
+    let deed = s.deed.clone()
+    if deed is .Some(out) && out.request.request_id == msg.request_id {
+        if !tbl_good(s, msg, out.request) { return tbl_deed_done(mut s, .Unknown) }
+        let outcome: TbOutcome = match msg.reply {
+            .Refused { issue } => if issue == "revision_conflict" || issue == "input_changed" || issue == "triggers_changed" { .Stale } else { .Refused { issue: issue.clone() } },
+            .UnknownInput { .. } => .Refused { issue: "unknown_input" },
+            _ => .Accepted,
+        }
+        tbl_deed_done(mut s, outcome)
+        tbl_install(mut s, msg, now_ms)
+        return
+    }
+    let asked = s.ask.clone()
+    let .Some(ask) = asked else { return }
+    if ask.request.request_id != msg.request_id { return }
+    if !tbl_good(s, msg, ask.request) {
+        s.ask = .None
+        s.problem = tb_text("The server's report of the rules cannot be read.", "No se puede leer el informe de reglas del servidor.")
+        return tbl_rest(mut s, now_ms.saturating_add(TBL_REST_MS))
+    }
+    if msg.revision > s.revision {
+        // Its events are not here yet, and may change more than the rules.
+        s.ahead = .Some(msg.clone())
+        return
+    }
+    s.ask = .None
+    tbl_install(mut s, msg, now_ms)
+}
+
+// Uses a reading that holds at the revision this session has followed.
+priv fn tbl_install(mut s: TbLink, msg: freemix.protocol.TriggerEditMessage, now_ms: u64) {
+    // A reading that is out of step is asked for again.
+    if msg.revision < s.due || msg.revision > s.revision { return }
+    match msg.reply {
+        .Overview { inputs } => {
+            if s.overview != .Some(inputs.clone()) { s.changed = true }
+            s.overview = .Some(inputs.clone())
+            s.overview_at = now_ms.saturating_add(TBL_POLL_MS)
+        }
+        .Sheet { sheet } => {
+            if sheet.input != s.focus { return }
+            let next = freemix.ui.TriggerDeskView.from_message(msg)
+            let same = s.view is .Some(old) && next is .Some(new) && old.sheet == new.sheet
+            if !same || s.stale { s.changed = true }
+            s.view = next
+            s.gone = false
+            s.stale = false
+            s.view_at = now_ms.saturating_add(TBL_POLL_MS)
+        }
+        .UnknownInput { input } => {
+            if input != s.focus { return }
+            s.view = .None
+            s.gone = true
+            s.stale = false
+            s.view_at = now_ms.saturating_add(TBL_POLL_MS)
+            s.changed = true
+        }
+        .Refused { .. } => return,
+    }
+    if !s.problem.en.is_empty() { s.changed = true }
+    s.problem = tb_fine()
+}
+
+@derive(Copy, Eq, Show)
+priv enum TblTouch {
+    Nothing
+    /// The rules, or what they lead to, are read again.
+    Read
+    /// The names are of the snapshot, so a new one is needed.
+    Names
+}
+
+// An event that is not known here may change anything, also undo and redo.
+priv fn tbl_touch(mut s: TbLink, event: freemix.protocol.DurableEvent) -> TblTouch {
+    match event.event_type {
+        "desired_switcher" | "overlay_changed" | "audio_mixer_changed" | "mixer_changed" | "mic_automix_changed" | "plugin_desk_changed" | "grade_changed"
+            | "dsp_changed" | "virtual_set_changed" | "animation_changed" | "scene_layout_changed" | "output_renamed" | "recording_changed" | "stream_changed"
+            | "live_lan_changed" | "multiview_changed" | "secondary_mix_changed" | "secondary_mix_live" | "stinger_slots_changed" | "playlist_changed"
+            | "logical_output_changed" | "display_output_changed" | "replay_changed" | "reel_changed" | "reel_removed" | "paged_changed" | "media_changed"
+            | "script_run_changed" => .Nothing,
+        "trigger_edit_changed" | "cue_changed" | "script_changed" | "script_removed" | "title_changed" | "input_lifecycle_changed" => .Read,
+        "shortcut_changed" => {
+            let .Ok(.ShortcutChanged { change, total, .. }) = (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) else { return .Names }
+            // Every fire is an event, also those of an armed rule.
+            if change is .Fired { .. } { return .Nothing }
+            if (try change.apply(total, mut s.entries, mut s.entry_count)).is_err() { return .Names }
+            .Read
+        }
+        _ => .Names,
+    }
+}
+
+priv fn tbl_commit(mut s: TbLink, batch: freemix.protocol.DurableEventBatch, now_ms: u64) {
+    if s.phase != .Live { return }
+    let revision = batch.cursor.revision
+    if s.server != .Some(batch.cursor.server.clone()) || (try batch.validate()).is_err() || revision > s.revision + 1 {
+        s.resync = true
+        return tbl_stale(mut s, revision)
+    }
+    if revision <= s.revision { return }
+    s.revision = revision
+    let touched = false
+    for event in batch.events {
+        match tbl_touch(mut s, event) {
+            .Nothing => {}
+            .Read => { touched = true }
+            .Names => {
+                touched = true
+                s.resync = true
+            }
+        }
+    }
+    // Kept over the stale mark: it may be as new as this change.
+    let ahead = s.ahead.take()
+    let ask = s.ask.clone()
+    if touched { tbl_stale(mut s, revision) }
+    s.changed = true
+    let .Some(msg) = ahead else { return }
+    if msg.revision > s.revision {
+        s.ahead = .Some(msg)
+        s.ask = ask
+        return
+    }
+    s.ask = .None
+    tbl_install(mut s, msg, now_ms)
+}
+
+// ---- Messages ------------------------------------------------------------
+
+priv fn tbl_accept(mut s: TbLink, line: str, now_ms: u64) needs { freemix.client.ClientTransport, TriggerWire } {
+    if s.phase == .Live && TriggerWire.answer(line) is .Some(msg) { return tbl_take(mut s, msg, now_ms) }
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => {
+            if s.phase == .Greeting { return tbl_offline(mut s, tb_text("The server sent an invalid record.", "El servidor envió datos no válidos."), now_ms) }
+            // A change or an answer that is lost this way must not go unnoticed.
+            s.resync = true
+            return tbl_stale(mut s, 0)
+        }
+    }
+    match move frame {
+        .CommandResult(result) => tbl_result(mut s, result, now_ms),
+        .Server(message) => match move message {
+            .HandshakeResponse(response) => {
+                if response.outcome is .Rejected { .. } {
+                    return tbl_offline(mut s, tb_text("The server rejected this Studio version.", "El servidor rechazó esta versión de Studio."), now_ms, true)
+                }
+                if s.phase != .Greeting || s.server.is_some() || !(response.outcome is .Snapshot { .. }) {
+                    return tbl_offline(mut s, tb_text("Unexpected handshake.", "Conexión inesperada."), now_ms)
+                }
+                let role = response.granted_role
+                if !tb_reader(.Some(role)) {
+                    tbl_offline(mut s, tb_needs_reader(), now_ms, true)
+                    // The page then drops what an earlier role let it show.
+                    s.role = .Some(role)
+                    return
+                }
+                s.role = .Some(role)
+                s.server = .Some(response.server.clone())
+                s.revision = response.current_revision
+            }
+            .Snapshot(snapshot) => {
+                // The show itself is the other session's business.
+                if s.phase == .Live { return }
+                let known = s.server is .Some(server) && server.engine_identity() == snapshot.engine
+                if !known || s.revision != snapshot.revision { return tbl_offline(mut s, tb_text("Unexpected show state.", "Estado inesperado del proyecto."), now_ms) }
+                s.inputs = snapshot.inputs.map { row => (row.input.value, row.name.clone()) }
+                s.entries = snapshot.shortcuts.clone()
+                s.entry_count = snapshot.shortcut_count
+                s.phase = .Live
+                s.resync = false
+                s.synced_at = std.num.max(now_ms, 1)
+                s.problem = tb_fine()
+                // Another show, or the same one opened again, has revisions and
+                // rules of its own.
+                if s.known.is_some() && s.known != s.server {
+                    s.epoch += 1
+                    s.overview = .None
+                    s.view = .None
+                }
+                s.known = s.server.clone()
+                s.ahead = .None
+                s.due = 0
+                tbl_stale(mut s, snapshot.revision)
+            }
+            .DurableEventBatch(batch) => tbl_commit(mut s, batch, now_ms),
+            .DurableGap(_) => {
+                s.resync = true
+                tbl_stale(mut s, 0)
+            }
+            .Heartbeat(beat) => {
+                if s.server != .Some(beat.server.clone()) { return tbl_offline(mut s, tb_text("The server changed.", "El servidor cambió."), now_ms) }
+                // A connection that lasted this long starts counting again.
+                if s.phase == .Live { s.attempts = 0 }
+                let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+                    freemix.protocol.HeartbeatAcknowledgementMessage {
+                        server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                    })) catch { _ => return }
+                if !tbl_write(s, answer) { tbl_lost(mut s, now_ms) }
+            }
+            .Error(error) => {
+                if s.phase == .Greeting {
+                    return tbl_offline(mut s, tb_text("The server refused the trigger session.", "El servidor rechazó la sesión de disparadores."), now_ms, true)
+                }
+                if error.request_id is .Some(id) { tbl_error(mut s, id, error.error.code, now_ms) }
+            }
+            _ => (),
+        },
+    }
+}
+
+/// What a result says for certain. Only a refusal that names its reason proves
+/// that an edit was not made: the rest can also mean a lost store or reply.
+priv fn tbl_outcome(result: freemix.protocol.CommandResult) -> TbOutcome {
+    match result {
+        .Accepted { .. } => .Accepted,
+        .Rejected { code, message, fields, reason, .. } => {
+            if message.contains("outcome unknown") || code == "internal" || code == "session_invalid" { return .Unknown }
+            if code == "revision_conflict" || reason == .Some(freemix.protocol.RefusalCode.RevisionConflict) { return .Stale }
+            if !fields.is_empty() {
+                let issue = fields[0].code.clone()
+                return if issue == "input_changed" || issue == "triggers_changed" { .Stale } else { .Refused { issue } }
+            }
+            if code == "unavailable" { return .Unknown }
+            .Refused { issue: code.clone() }
+        }
+    }
+}
+
+priv fn tbl_settle(mut s: TbLink, outcome: TbOutcome, revision: u64 = 0) {
+    let .Some(sent) = s.sent.take() else { return }
+    // Whatever became of it, the page goes on from what the server holds.
+    if !(outcome is .Refused { .. }) { tbl_stale(mut s, revision) }
+    tbl_report(mut s, sent.token, outcome)
+}
+
+// Only this kind of answer is certain. Without one the states are read again.
+priv fn tbl_deed_done(mut s: TbLink, outcome: TbOutcome) {
+    let .Some(deed) = s.deed.take() else { return }
+    s.view_at = 0
+    s.overview_at = 0
+    if outcome == .Unknown || outcome == .Stale { tbl_stale(mut s, 0) }
+    tbl_report(mut s, deed.token, outcome)
+}
+
+priv fn tbl_result(mut s: TbLink, result: freemix.protocol.CommandResult, now_ms: u64) {
+    let id = freemix.client.command_result_id(result)
+    // Late answers to a first try find another ID here, and are dropped.
+    if s.sent is .Some(sent) && sent.id == id {
+        let revision: u64 = if result is .Accepted { revision: at, .. } { at } else { 0 }
+        return tbl_settle(mut s, tbl_outcome(result), revision)
+    }
+    // A private request can be refused this way too.
+    if result is .Rejected { code, .. } { tbl_private_error(mut s, id, code, now_ms) }
+}
+
+priv fn tbl_error(mut s: TbLink, id: str, code: str, now_ms: u64) {
+    if s.phase != .Live { return }
+    if s.sent is .Some(sent) && sent.id == id {
+        // Only these are answered before the command is looked at.
+        let certain = code == "resource_exhausted" || code == "permission_denied"
+        return tbl_settle(mut s, if certain { TbOutcome.Refused { issue: code.clone() } } else { TbOutcome.Unknown })
+    }
+    tbl_private_error(mut s, id, code, now_ms)
+}
+
+priv fn tbl_private_error(mut s: TbLink, id: str, code: str, now_ms: u64) {
+    if s.deed is .Some(deed) && deed.request.request_id == id {
+        // The host refuses these before anything is armed or disarmed.
+        let certain = code == "resource_exhausted" || code == "permission_denied" || code == "unavailable"
+        return tbl_deed_done(mut s, if certain { TbOutcome.Refused { issue: code.clone() } } else { TbOutcome.Unknown })
+    }
+    let ours = s.ask is .Some(ask) && ask.request.request_id == id
+    if !ours { return }
+    s.ask = .None
+    if code == "resource_exhausted" { return tbl_rest(mut s, now_ms.saturating_add(TBL_ASK_MS)) }
+    s.problem = if code == "permission_denied" { tb_reason(code) } else { tb_text("The server has no trigger service.", "El servidor no ofrece disparadores.") }
+    s.view = .None
+    s.overview = .None
+    s.stale = true
+    tbl_rest(mut s, now_ms.saturating_add(TBL_REST_MS))
+}
+
+// ---- Work ----------------------------------------------------------------
+
+priv fn tbl_send(mut s: TbLink, epoch: u64, operation: TbOperation, now_ms: u64) needs { freemix.client.ClientTransport, TriggerWire } {
+    // Made for a connection that broke. The page has given it up.
+    if epoch != s.epoch { return }
+    let token = operation.token
+    // Sent already. Only the operator's own repeat may use a token again.
+    if !operation.again && token <= s.last_token { return }
+    s.last_token = std.num.max(s.last_token, token)
+    let .Some(server) = s.server.clone() else { return tbl_report(mut s, token, .Unsent) }
+    if s.phase != .Live { return tbl_report(mut s, token, .Unsent) }
+    // Other work may have moved the show since the page was painted, but
+    // nothing that a rule is or leads to.
+    let fresh = !s.stale && !s.resync && operation.stamp == s.stamp
+    match operation.act {
+        .Live { action } => {
+            if operation.again || !tb_operator(s.role) { return tbl_report(mut s, token, .Refused { issue: "permission_denied" }) }
+            let next = action.clone()
+            if action is .Arm { input, generation, fingerprint, .. } {
+                if !fresh { return tbl_report(mut s, token, .Stale) }
+                if s.deed.is_some() { return tbl_report(mut s, token, .Unsent) }
+                next = .Arm { input, generation, fingerprint, revision: s.revision, server }
+            }
+            // Disarming does not wait for an arming that is still out: the
+            // server takes them in order, so it has the last word.
+            s.serial += 1
+            let request = freemix.protocol.TriggerEditRequest { request_id: "${s.nonce}-trigger-live-${s.serial}", action: next }
+            let .Some(line) = TriggerWire.ask(request) else { return tbl_report(mut s, token, .Unsent) }
+            s.ask = .None
+            s.ahead = .None
+            s.deed = .Some(TblDeed { token, request, until_ms: now_ms.saturating_add(TBL_SEND_MS) })
+            if !tbl_write(s, line) { tbl_lost(mut s, now_ms) }
+        }
+        .Edit { command, revision } => {
+            if !tb_editor(s.role) { return tbl_report(mut s, token, .Refused { issue: "permission_denied" }) }
+            if s.sent.is_some() { return tbl_report(mut s, token, .Unsent) }
+            let key = "${s.nonce}-trigger-${token}"
+            let id = key.clone()
+            // A repeat is the same command to the byte, except for its own ID:
+            // a late first answer must not be taken for this one. So the
+            // revision is always the one that the page keeps.
+            if operation.again {
+                s.serial += 1
+                id = "${key}-r${s.serial}"
+            } else if !fresh { return tbl_report(mut s, token, .Stale) }
+            let .Some(line) = TriggerWire.order(id, key, revision, command) else { return tbl_report(mut s, token, .Unsent) }
+            s.sent = .Some(TblSent { token, id, until_ms: now_ms.saturating_add(TBL_SEND_MS) })
+            // Part of the line may have left.
+            if !tbl_write(s, line) { tbl_lost(mut s, now_ms) }
+        }
+    }
+}
+
+priv fn tbl_retry(mut s: TbLink, now_ms: u64) {
+    s.stopped = false
+    s.attempts = 0
+    s.retry_at = now_ms
+    s.problem = tb_fine()
+}
+
+priv fn trigger_board_link_job(mut s: TbLink, job: TbJob, now_ms: u64) needs { freemix.client.ClientTransport, TriggerWire } {
+    match job {
+        .Show { visible } => {
+            if s.wanted && !visible { s.hidden_at = now_ms }
+            s.wanted = visible
+            if visible && s.phase == .Idle { tbl_retry(mut s, now_ms) }
+        }
+        .Focus { input } => {
+            if s.focus == input { return }
+            s.focus = input
+            s.view = .None
+            s.gone = false
+            s.ahead = .None
+            tbl_stale(mut s, 0)
+        }
+        .Refresh => if s.phase == .Idle { tbl_retry(mut s, now_ms) } else if s.phase == .Live {
+            s.problem = tb_fine()
+            tbl_stale(mut s, 0)
+        },
+        .Send { epoch, operation } => tbl_send(mut s, epoch, operation, now_ms),
+    }
+    s.changed = true
+}
+
+priv fn trigger_board_link_frame(s: TbLink) -> TbFrame {
+    let live = s.phase == .Live || s.synced_at != 0
+    let shortcuts: Vec<TbShortcut> = s.entries.map { row => TbShortcut { id: row.id, name: row.name.clone(), enabled: row.enabled } }
+    let view = s.view.clone()
+    // The next request must name the newest revision, which changed nothing here.
+    if !s.stale && view is .Some(read) { view = .Some(freemix.ui.TriggerDeskView { revision: s.revision, ..read.clone() }) }
+    TbFrame {
+        data: TbData { online: live, epoch: s.epoch, role: if s.phase == .Greeting && !live { .None } else { s.role }, problem: s.problem.clone(),
+            current: s.phase == .Live && !s.resync && !s.stale, stamp: s.stamp, server: s.server.clone(), inputs: s.inputs.clone(), shortcuts,
+            unnamed: s.entries.is_empty() && s.entry_count != 0, overview: s.overview.clone(), view, gone: s.gone },
+        answers: s.answers.clone(),
+    }
+}
+
+/// Owns the session until `jobs` is closed. Run it beside `outputs_worker`.
+/// Nothing that still waits when the window closes is sent.
+priv fn trigger_board_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<TbJob>, frames: std.sync.Channel<TbFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, TriggerWire } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = new_trigger_board_link(nonce)
+        defer s.close()
+        loop {
+            if jobs.is_closed() { return }
+            let now = std.sys.Clock.now() / 1_000_000
+            for _ in 0..TRIGGER_BOARD_JOB_ROOM {
+                match jobs.try_recv() {
+                    .Ok(job) => trigger_board_link_job(mut s, job, now),
+                    .Err(.Closed) => return,
+                    .Err(.Empty) => break,
+                }
+            }
+            trigger_board_link_step(mut s, target, now)
+            // A frame without room is made again, with its answers.
+            if s.changed && frames.try_send(trigger_board_link_frame(s)) is .Ok(_) {
+                s.changed = false
+                s.answers = []
+            }
+            let rest: i64 = if s.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch { _ => return }
+        }
+    }
+}
+
+// ---- The window's side ---------------------------------------------------
+
+/// The Triggers page and what it knows of its session. Main thread.
+priv struct TriggerBoardPort {
+    state: TbState = TbState {}
+    data: TbData = TbData {}
+    // What the worker was told.
+    told: bool = false
+    focus: u64 = 0
+    // Until then, closing the window again loses the unsaved rule.
+    leave_until: u64 = 0
+}
+
+priv fn trigger_board_port_take(mut port: TriggerBoardPort, frame: TbFrame) {
+    // Answers of a connection the page has not seen yet are for nobody.
+    if frame.data.epoch == port.data.epoch {
+        for answer in frame.answers { let _ = tb_answer(mut port.state, answer.token, answer.outcome) }
+    }
+    port.data = frame.data.clone()
+}
+
+/// Call once per pass, also while another page is shown and before any press.
+/// `visible` is whether the Triggers page is on screen.
+priv fn trigger_board_port_pull(mut port: TriggerBoardPort, visible: bool, now_ms: u64, jobs: std.sync.Channel<TbJob>, frames: std.sync.Channel<TbFrame>) {
+    while frames.try_recv() is .Ok(frame) {
+        trigger_board_port_take(mut port, frame)
+        // One frame at a time, so that no reading between two is skipped.
+        tb_sync(mut port.state, port.data, now_ms)
+    }
+    tb_sync(mut port.state, port.data, now_ms)
+    let wanted = visible || port.state.flight.is_some() || port.state.live.is_some()
+    if wanted != port.told && jobs.try_send(.Show { visible: wanted }) is .Ok(_) { port.told = wanted }
+    let input = port.state.input
+    if input != port.focus && jobs.try_send(.Focus { input }) is .Ok(_) { port.focus = input }
+}
+
+/// Hands over what a press returned. What finds no room is reported as not
+/// sent, and never waits for a later picture.
+priv fn trigger_board_port_send(mut port: TriggerBoardPort, operation: Option<TbOperation>, jobs: std.sync.Channel<TbJob>) {
+    let .Some(ready) = operation else { return }
+    let token = ready.token
+    if jobs.try_send(.Send { epoch: port.data.epoch, operation: ready.clone() }) is .Err(_) {
+        let _ = tb_answer(mut port.state, token, .Unsent)
+    }
+}
+
+/// Call after the worker has ended: drops frames nobody took.
+priv fn trigger_board_port_end(mut port: TriggerBoardPort, frames: std.sync.Channel<TbFrame>) {
+    while frames.try_recv() is .Ok(_) {}
+    port.data = TbData {}
+    tb_blank(mut port.state)
+}
+
+priv fn trigger_board_unsaved(port: TriggerBoardPort) -> bool { tb_unsaved(port.state) }
+
+/// Asked before the window closes. True: keep it open this once. The page then
+/// says why, and a second try within a few seconds is let through. `now` is in
+/// nanoseconds.
+priv fn trigger_board_keep_open(mut port: TriggerBoardPort, now: u64) -> bool {
+    if !trigger_board_unsaved(port) || now < port.leave_until { return false }
+    port.leave_until = now.saturating_add(CONFIRM_NS)
+    tb_say(mut port.state, if port.state.draft.is_some() { tb_text("Unsaved rule. Save it, or close again to lose it.", "Regla sin guardar. Guárdala, o cierra otra vez para perderla.") }
+        else { tb_text("UNCONFIRMED change. Wait for the server, or close again to leave.", "Cambio SIN CONFIRMAR. Espera al servidor, o cierra otra vez para salir.") })
+    true
+}
+
+/// Whether a snapshot of the page has what it will show.
+priv fn trigger_board_reported(port: TriggerBoardPort) -> bool {
+    let d = port.data
+    if !d.problem.en.is_empty() || (d.role.is_some() && !tb_reader(d.role)) { return true }
+    d.current && (port.state.view.is_some() || d.gone || (d.overview.is_some() && d.inputs.is_empty()))
+}

@@ -1,0 +1,1183 @@
+namespace freemix_studio_main
+
+// The Templates page without AppKit and without a socket (GX-001, GX-002). It
+// designs one title: its elements, groups, editable fields and canvas. The
+// canvas and its gestures are `freemix.ui.TitleDesigner`'s.
+//
+// Gestures and buttons send one command at once. Typed values are a draft of
+// one record until Apply. Only one command is out at a time, and a change
+// counts as done when a new reading shows it. Values of a title on air belong
+// to the Titles page; this page edits their defaults.
+//
+// Sentences for people are written "English. / Español."; the pane shows one
+// half. They never hold a name from the show, which could hold a slash too.
+
+priv const TPL_FIRST: i64 = 2901
+priv const TPL_APPLY: i64 = 2901
+priv const TPL_RELOAD: i64 = 2902
+priv const TPL_KEEP: i64 = 2903
+/// Opens this title on the Titles page.
+priv const TPL_VALUES: i64 = 2904
+priv const TPL_NEW: i64 = 2905
+/// The title's own settings: name, canvas and fonts.
+priv const TPL_SHEET: i64 = 2906
+priv const TPL_ELEMENTS: i64 = 2907
+priv const TPL_GROUPS: i64 = 2908
+priv const TPL_FIELDS: i64 = 2909
+priv const TPL_ROWS_BACK: i64 = 2910
+priv const TPL_ROWS_NEXT: i64 = 2911
+priv const TPL_ADD_TEXT: i64 = 2912
+priv const TPL_ADD_SHAPE: i64 = 2913
+priv const TPL_ADD_IMAGE: i64 = 2914
+priv const TPL_ADD_CLOCK: i64 = 2915
+priv const TPL_ADD_TICKER: i64 = 2916
+priv const TPL_ADD_FIELD: i64 = 2917
+priv const TPL_COPY: i64 = 2918
+priv const TPL_REMOVE: i64 = 2919
+priv const TPL_GROUP: i64 = 2920
+priv const TPL_UNGROUP: i64 = 2921
+/// Makes the selection the members of the chosen group.
+priv const TPL_MEMBERS: i64 = 2922
+priv const TPL_FRONT: i64 = 2923
+priv const TPL_BACK: i64 = 2924
+priv const TPL_SNAP: i64 = 2925
+/// While on, a click adds to the selection or takes away.
+priv const TPL_MULTI: i64 = 2926
+priv const TPL_ALL: i64 = 2927
+priv const TPL_ALIGN: i64 = 2931
+priv const TPL_NUDGE: i64 = 2941
+priv const TPL_TAB: i64 = 2946
+priv const TPL_CYCLE: i64 = 2951
+priv const TPL_ROW: i64 = 2971
+priv const TPL_LAST: i64 = 2999
+
+priv const TPL_ROWS: u64 = 8
+priv const TPL_CELLS: u64 = 12
+priv const TPL_ALIGNS: [freemix.ui.DesignerAlign; 6] = [.Left, .Center, .Right, .Top, .Middle, .Bottom]
+priv const TPL_STEPS: [(i64, i64); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+/// Pixels of the title that one press moves.
+priv const TPL_NUDGE_PX: i64 = 10
+
+/// One complete reading. Its contents are the same for as long as `stamp` is;
+/// the sheet's revision may go on.
+@derive(Eq, Show)
+priv struct TplSource {
+    stamp: u64
+    title: u64
+    /// Why there is no design to edit, or "".
+    refusal: str = ""
+    sheet: freemix.protocol.TitleDesignSheet
+}
+
+@derive(Eq, Show)
+priv struct TplChoice { title: u64, name: str }
+
+/// Everything the page is told by its session.
+@derive(Eq, Show)
+priv struct TplData {
+    online: bool = false
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    role: freemix.protocol.Role = .Viewer
+    titles: Vec<TplChoice> = []
+    /// Whether `titles` is a complete list.
+    listed: bool = false
+    /// A number that no input had when the session last looked.
+    free_input: u64 = 0
+    source: Option<TplSource> = .None
+    /// Why there is no connection.
+    problem: str = ""
+    /// Why nothing can be read.
+    refusal: str = ""
+}
+
+/// One command. `stamp` names the reading it was planned on, 0 for a new title.
+@derive(Eq, Show)
+priv struct TplOrder { token: u64, title: u64, stamp: u64, command: freemix.protocol.TitleDesignCommand }
+
+@derive(Eq, Show)
+priv enum TplAnswer {
+    Done { token: u64, revision: u64 }
+    /// Certainly not carried out.
+    Refused { token: u64, why: str }
+}
+
+@derive(Eq, Show)
+priv enum TplRequest {
+    Open { title: u64 }
+    Send(TplOrder)
+}
+
+/// What the inspector shows.
+@derive(Copy, Eq, Show)
+priv enum TplKey { Nothing, Sheet, New, Element { id: u64 }, Field { id: u64 }, Group { id: u64 } }
+
+@derive(Eq, Show)
+priv struct TplSheet {
+    name: str
+    width: u32
+    height: u32
+    background: freemix.protocol.WireDesignColor
+    fonts: Vec<freemix.protocol.WireDesignFont>
+}
+
+@derive(Eq, Show)
+priv struct TplNew { input: u64, name: str, preset: freemix.protocol.WireTitlePreset, width: u32, height: u32, logo: str }
+
+/// `place` is the box around all it holds; `None` when it holds nothing.
+@derive(Eq, Show)
+priv struct TplGroup { group: freemix.protocol.WireDesignGroup, place: Option<freemix.ui.DesignerBox> }
+
+@derive(Eq, Show)
+priv enum TplRecord {
+    Sheet(TplSheet)
+    New(TplNew)
+    Element(freemix.protocol.WireDesignElement)
+    Field(freemix.protocol.WireDesignField)
+    Group(TplGroup)
+}
+
+@derive(Copy, Eq, Show)
+priv enum TplList { Elements, Groups, Fields }
+
+@derive(Copy, Eq, Show)
+priv enum TplTab { Place, Letters, Look, Content }
+
+priv const TPL_TABS: [TplTab; 4] = [.Place, .Letters, .Look, .Content]
+
+@derive(Eq, Show)
+priv struct TplFlight {
+    token: u64
+    /// The revision the server accepted it at.
+    done: Option<u64> = .None
+    /// What a later reading must show.
+    edits: Vec<freemix.protocol.WireDesignEdit> = []
+    /// The number of the title that is being made, or 0.
+    made: u64 = 0
+    /// Whether the draft was sent.
+    draft: bool = false
+    /// What to choose once it is there.
+    choose: TplKey = .Nothing
+}
+
+priv struct TplState {
+    next_token: u64
+    online: bool = false
+    role: freemix.protocol.Role = .Viewer
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    /// The server now has another show open than the draft was made for.
+    foreign: bool = false
+    title: u64 = 0
+    asked: bool = false
+    // Whether the first title has been opened by itself.
+    begun: bool = false
+    free_input: u64 = 1
+    source: Option<TplSource> = .None
+    desk: Option<freemix.ui.TitleDesigner> = .None
+    key: TplKey = .Nothing
+    // The chosen record as the server holds it, `None` for a field not yet
+    // saved, and as the operator wants it.
+    base: Option<TplRecord> = .None
+    mine: Option<TplRecord> = .None
+    conflict: bool = false
+    /// The draft's record is no longer in the title.
+    gone: bool = false
+    list: TplList = .Elements
+    tab: TplTab = .Place
+    /// The part of a text, and the font of the title, that the fields show.
+    part: u64 = 0
+    font: u64 = 0
+    rows_page: u64 = 0
+    snap: bool = true
+    multi: bool = false
+    /// Where on the picture the drag began, in points.
+    grip: Option<(f64, f64)> = .None
+    // Fields whose text means nothing yet.
+    bad: Vec<TplSlot> = []
+    // Counts the times every field must be written again.
+    fill: u64 = 0
+    pending: Option<TplOrder> = .None
+    flight: Option<TplFlight> = .None
+    confirm: i64 = 0
+    confirm_until: u64 = 0
+    note: str = ""
+    /// The title that the host is to open on the Titles page.
+    values: Option<u64> = .None
+}
+
+/// `token` must be a fresh number, so that an old answer fits no new command.
+priv fn new_template_board_state(token: u64) -> TplState { TplState { next_token: token } }
+
+// ---- Reading a design -----------------------------------------------------
+
+priv fn tpl_element(sheet: freemix.protocol.TitleDesignSheet, id: u64) -> Option<freemix.protocol.WireDesignElement> {
+    for row in sheet.elements { if row.id == id { return .Some(row.clone()) } }
+    .None
+}
+
+priv fn tpl_field(sheet: freemix.protocol.TitleDesignSheet, id: u64) -> Option<freemix.protocol.WireDesignField> {
+    for row in sheet.fields { if row.id == id { return .Some(row.clone()) } }
+    .None
+}
+
+priv fn tpl_group(sheet: freemix.protocol.TitleDesignSheet, id: u64) -> Option<freemix.protocol.WireDesignGroup> {
+    for row in sheet.groups { if row.id == id { return .Some(row.clone()) } }
+    .None
+}
+
+/// `id` and every group inside it. Bounded even for a circle.
+priv fn tpl_family(sheet: freemix.protocol.TitleDesignSheet, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = [id]
+    let at: u64 = 0
+    while at < out.len() {
+        let parent = out[at]
+        for row in sheet.groups { if row.parent == .Some(parent) && !out.contains(row.id) { out.push(row.id) } }
+        at += 1
+    }
+    out
+}
+
+/// Every element in the group and in the groups inside it.
+priv fn tpl_members(sheet: freemix.protocol.TitleDesignSheet, id: u64) -> Vec<u64> {
+    let family = tpl_family(sheet, id)
+    let out: Vec<u64> = []
+    for row in sheet.groups {
+        if !family.contains(row.id) { continue }
+        for element in row.elements { out.push(element) }
+    }
+    out
+}
+
+/// Whether the element and all of its groups are shown.
+priv fn tpl_shown(sheet: freemix.protocol.TitleDesignSheet, element: freemix.protocol.WireDesignElement) -> bool {
+    if !element.visible { return false }
+    let at: Option<u64> = .None
+    for row in sheet.groups { if row.elements.contains(element.id) { at = .Some(row.id) } }
+    for _ in 0..sheet.groups.len() {
+        let .Some(id) = at else { return true }
+        let .Some(row) = tpl_group(sheet, id) else { return true }
+        if !row.visible { return false }
+        at = row.parent
+    }
+    true
+}
+
+priv fn tpl_place(sheet: freemix.protocol.TitleDesignSheet, id: u64) -> Option<freemix.ui.DesignerBox> {
+    let d = freemix.ui.TitleDesigner.new(sheet)
+    d.selected = tpl_members(sheet, id)
+    d.frame()
+}
+
+/// The record of a key as this reading has it.
+priv fn tpl_record(sheet: freemix.protocol.TitleDesignSheet, key: TplKey) -> Option<TplRecord> {
+    match key {
+        .Nothing | .New => .None,
+        .Sheet => {
+            let .Some(o) = sheet.overview else { return .None }
+            .Some(.Sheet(TplSheet { name: o.name.clone(), width: o.width, height: o.height, background: o.background, fonts: o.fonts.clone() }))
+        }
+        .Element { id } => if tpl_element(sheet, id) is .Some(row) { .Some(.Element(row.clone())) } else { .None },
+        .Field { id } => if tpl_field(sheet, id) is .Some(row) { .Some(.Field(row.clone())) } else { .None },
+        .Group { id } => if tpl_group(sheet, id) is .Some(row) { .Some(.Group(TplGroup { group: row.clone(), place: tpl_place(sheet, id) })) } else { .None },
+    }
+}
+
+/// The elements that show a field.
+priv fn tpl_uses(sheet: freemix.protocol.TitleDesignSheet, field: u64) -> u64 {
+    let out: u64 = 0
+    for e in sheet.elements {
+        let shown = match e.kind {
+            .Text { field: .Some(id), .. } => id == field,
+            .Image { field: id, .. } => id == field,
+            .Ticker { field: id, .. } => id == field,
+            _ => false,
+        }
+        if shown || e.color_field == .Some(field) { out += 1 }
+    }
+    out
+}
+
+priv fn tpl_free(used: Vec<u64>) -> u64 {
+    let id: u64 = 1
+    while used.contains(id) { id += 1 }
+    id
+}
+
+// ---- The draft ------------------------------------------------------------
+
+/// Whether the inspector holds something the server does not.
+priv fn tpl_drafted(s: TplState) -> bool { s.mine.is_some() && s.mine != s.base }
+
+/// Whether leaving would lose something, text that means nothing yet included.
+priv fn tpl_unsaved(s: TplState) -> bool { tpl_drafted(s) || !s.bad.is_empty() || s.flight.is_some() || s.conflict }
+
+priv fn tpl_may_leave(mut s: TplState) -> bool {
+    if !s.foreign && s.pending.is_none() && !tpl_unsaved(s) { return true }
+    s.note = "Apply or reload your changes first. / Aplica o recarga antes tus cambios."
+    false
+}
+
+/// Shows a record as the server holds it, without a draft.
+priv fn tpl_show_record(mut s: TplState, key: TplKey) {
+    let held: Option<TplRecord> = if s.source is .Some(source) { tpl_record(source.sheet, key) } else { Option.None }
+    s.key = if held.is_some() { key } else { .Nothing }
+    s.base = held.clone()
+    s.mine = move held
+    s.conflict = false
+    s.gone = false
+    s.bad = []
+    s.part = 0
+    s.font = 0
+    s.fill += 1
+}
+
+/// Chooses a record. The canvas follows. False: there is a draft to lose.
+priv fn tpl_choose(mut s: TplState, key: TplKey) -> bool {
+    if key == s.key { return true }
+    if !tpl_may_leave(mut s) { return false }
+    tpl_show_record(mut s, key)
+    let picked: Vec<u64> = match s.key {
+        .Element { id } => [id],
+        .Group { id } => if s.source is .Some(source) { tpl_members(source.sheet, id) } else { [] },
+        _ => [],
+    }
+    if s.desk.clone() is .Some(d) {
+        let next = d.clone()
+        next.selected = picked
+        next.drag = .None
+        s.desk = .Some(move next)
+    }
+    s.grip = .None
+    s.note = ""
+    true
+}
+
+/// Picks an element on the canvas, or with `multi` adds it or takes it away.
+/// A chosen group stays chosen then, so that it can take the selection.
+priv fn tpl_pick(mut s: TplState, id: Option<u64>) -> bool {
+    let .Some(d) = s.desk.clone() else { return false }
+    let next = d.clone()
+    next.pick(id, s.multi)
+    if next.selected == d.selected { return true }
+    let grouped = s.multi && s.key is .Group { .. }
+    let key: TplKey = if grouped { s.key } else if next.selected.is_empty() { .Nothing } else { .Element { id: next.selected[next.selected.len() - 1] } }
+    if key != s.key {
+        if !tpl_may_leave(mut s) { return false }
+        tpl_show_record(mut s, key)
+    }
+    s.desk = .Some(move next)
+    s.note = ""
+    true
+}
+
+/// Opens another title. False: there is a draft that this would lose.
+priv fn tpl_open(mut s: TplState, title: u64) -> bool {
+    if title == s.title { return true }
+    if !tpl_may_leave(mut s) { return false }
+    tpl_turn_to(mut s, title)
+    true
+}
+
+priv fn tpl_turn_to(mut s: TplState, title: u64) {
+    s.title = title
+    s.asked = false
+    s.begun = true
+    s.source = .None
+    s.desk = .None
+    s.grip = .None
+    s.confirm = 0
+    s.rows_page = 0
+    s.note = ""
+    tpl_show_record(mut s, .Nothing)
+}
+
+// ---- What the page may do -------------------------------------------------
+
+priv const TPL_READING: str = "The title has not been read yet. / El título aún no se ha leído."
+priv const TPL_CHOOSE: str = "Choose something on the canvas or in the list. / Elige algo en el lienzo o en la lista."
+priv const TPL_PICK: str = "Select an element first. / Selecciona antes un elemento."
+priv const TPL_DRAFT_FIRST: str = "Apply or reload your changes first. / Aplica o recarga antes tus cambios."
+priv const TPL_CONFLICT: str = "Somebody else changed this too. Keep yours or reload. / Otra persona también lo cambió. Conserva lo tuyo o recarga."
+priv const TPL_ROLE: str = "Designing titles needs the graphics or admin role. / Diseñar títulos requiere el rol de gráficos o administrador."
+priv const TPL_NO_CHANGE: str = "There are no unsaved changes. / No hay cambios sin guardar."
+priv const TPL_FULL: str = "The title has no room for more of these. / El título no admite más de estos."
+
+/// Why nothing on the page can be changed now, or "".
+priv fn tpl_base_refusal(s: TplState) -> str {
+    if s.foreign { return "Another show is open. Reload drops this draft. / Hay otro proyecto abierto. Recargar descarta este borrador." }
+    if s.server.is_some() && !s.role.allows_edit() { return TPL_ROLE.clone() }
+    if s.flight.is_some() { return "The last change is still out. / El último cambio sigue pendiente." }
+    ""
+}
+
+/// Why the open title cannot be designed now, or "".
+priv fn tpl_design_refusal(s: TplState) -> str {
+    let why = tpl_base_refusal(s)
+    if !why.is_empty() { return why }
+    if s.title == 0 { return "Choose a title, or press New. / Elige un título o pulsa Nuevo." }
+    let .Some(source) = s.source else { return TPL_READING.clone() }
+    if !source.refusal.is_empty() { return source.refusal.clone() }
+    if source.title != s.title || s.desk.is_none() { return TPL_READING.clone() }
+    ""
+}
+
+/// Why the fields cannot be typed in now, or "". They can offline.
+priv fn tpl_edit_refusal(s: TplState) -> str {
+    let why = if s.key == .New { tpl_base_refusal(s) } else { tpl_design_refusal(s) }
+    if !why.is_empty() { return why }
+    if s.gone { return "This is no longer in the title. Reload drops the draft. / Esto ya no está en el título. Recargar descarta el borrador." }
+    if s.mine.is_none() { return TPL_CHOOSE.clone() }
+    ""
+}
+
+priv fn tpl_offline(s: TplState) -> str {
+    if s.online { "" } else { "There is no connection. Your draft is kept. / No hay conexión. Tu borrador se conserva." }
+}
+
+/// Why no gesture or button may change the title now, or "".
+priv fn tpl_act_refusal(s: TplState) -> str {
+    let why = tpl_design_refusal(s)
+    if why.is_empty() { why = tpl_offline(s) }
+    if !why.is_empty() { return why }
+    if s.conflict { return TPL_CONFLICT.clone() }
+    if tpl_drafted(s) || !s.bad.is_empty() { return TPL_DRAFT_FIRST.clone() }
+    ""
+}
+
+priv fn tpl_apply_refusal(s: TplState) -> str {
+    let why = tpl_edit_refusal(s)
+    if why.is_empty() { why = tpl_offline(s) }
+    if !why.is_empty() { return why }
+    if s.conflict { return TPL_CONFLICT.clone() }
+    if !s.bad.is_empty() { return tpl_slot_help(s.bad[0]) }
+    let .Some(mine) = s.mine else { return TPL_CHOOSE.clone() }
+    if s.key != .New && !tpl_drafted(s) { return TPL_NO_CHANGE.clone() }
+    tpl_problem(mine)
+}
+
+// Which of `count` numbered controls from `first` a tag is.
+priv fn tpl_at(tag: i64, first: i64, count: u64) -> Option<u64> {
+    if tag < first || tag >= first + count.to_i64() { return .None }
+    .Some((tag - first).to_u64())
+}
+
+priv fn tpl_picked(s: TplState) -> u64 { if s.desk is .Some(d) { d.selected.len() } else { 0 } }
+
+/// Why a control is off, or "" when it works.
+priv fn tpl_refusal(s: TplState, tag: i64) -> str {
+    let last = "There is nothing more in this direction. / No hay más en esta dirección."
+    let act = tpl_act_refusal(s)
+    match tag {
+        TPL_APPLY => tpl_apply_refusal(s),
+        TPL_RELOAD => if s.flight.is_some() { tpl_base_refusal(s) } else if s.foreign || s.gone || tpl_unsaved(s) { "" } else { TPL_NO_CHANGE.clone() },
+        TPL_KEEP => if s.conflict && !s.gone && !s.foreign { "" } else { "Nobody else changed this. / Nadie más cambió esto." },
+        TPL_VALUES => if s.title == 0 { "Choose a title. / Elige un título." } else if s.source is .Some(source) && !source.refusal.is_empty() && source.refusal != TPL_NOT_DESIGNED { source.refusal.clone() } else { "" },
+        TPL_NEW => {
+            let why = tpl_base_refusal(s)
+            if !why.is_empty() { why } else if s.server.is_none() { tpl_offline(s) } else if s.key != .New && tpl_unsaved(s) { TPL_DRAFT_FIRST.clone() } else { "" }
+        }
+        TPL_ELEMENTS | TPL_GROUPS | TPL_FIELDS | TPL_SNAP | TPL_MULTI => "",
+        TPL_SHEET => tpl_design_refusal(s),
+        TPL_ROWS_BACK => if s.rows_page > 0 { "" } else { last },
+        TPL_ROWS_NEXT => if (s.rows_page + 1) * TPL_ROWS < tpl_rows(s).len() { "" } else { last },
+        TPL_ALL => if !act.is_empty() { act } else if s.desk is .Some(d) && !d.sheet.elements.is_empty() { "" } else { "The title is empty. / El título está vacío." },
+        TPL_ADD_TEXT | TPL_ADD_SHAPE | TPL_ADD_IMAGE | TPL_ADD_CLOCK | TPL_ADD_TICKER | TPL_ADD_FIELD => if act.is_empty() { tpl_add_refusal(s, tag) } else { act },
+        TPL_UNGROUP => if !act.is_empty() { act } else if s.key is .Group { .. } { "" } else { "Choose a group in the list. / Elige un grupo en la lista." },
+        TPL_MEMBERS => if act.is_empty() { tpl_members_refusal(s) } else { act },
+        TPL_REMOVE => if act.is_empty() { tpl_remove_refusal(s) } else { act },
+        TPL_COPY | TPL_GROUP => if !act.is_empty() { act } else if tpl_picked(s) == 0 { TPL_PICK.clone() } else { tpl_room(s, tag) },
+        _ => {
+            if tpl_at(tag, TPL_TAB, 4) is .Some(i) { return if s.key is .Element { .. } { tpl_tab_refusal(s, TPL_TABS[i]) } else { TPL_PICK.clone() } }
+            if tpl_at(tag, TPL_CYCLE, TPL_CELLS) is .Some(i) {
+                let why = tpl_edit_refusal(s)
+                if !why.is_empty() { return why }
+                let slots = tpl_slots(s)
+                return if i < slots.len() && tpl_turned(s, slots[i]).is_some() { "" } else { "There is nothing else to choose. / No hay otra opción." }
+            }
+            if tag == TPL_FRONT || tag == TPL_BACK || tpl_at(tag, TPL_ALIGN, 6).is_some() || tpl_at(tag, TPL_NUDGE, 4).is_some() {
+                if !act.is_empty() { return act }
+                if tpl_picked(s) == 0 { return TPL_PICK.clone() }
+                return if tpl_edits(s, tag).is_empty() { "It is there already. / Ya está ahí." } else { "" }
+            }
+            ""
+        }
+    }
+}
+
+priv fn tpl_tab_refusal(s: TplState, tab: TplTab) -> str {
+    let .Some(.Element(e)) = s.mine else { return TPL_PICK.clone() }
+    let pictured = e.kind is .Image { .. } | .Shape { .. }
+    if tab == .Letters && pictured { "This element has no text. / Este elemento no tiene texto." } else { "" }
+}
+
+priv fn tpl_room(s: TplState, tag: i64) -> str {
+    let .Some(d) = s.desk else { return TPL_READING.clone() }
+    let full = if tag == TPL_GROUP { d.sheet.groups.len() >= freemix.protocol.MAX_DESIGN_GROUPS } else { d.sheet.elements.len() + d.selected.len() > freemix.protocol.MAX_DESIGN_ELEMENTS }
+    if full { TPL_FULL.clone() } else { "" }
+}
+
+priv fn tpl_add_refusal(s: TplState, tag: i64) -> str {
+    let .Some(d) = s.desk else { return TPL_READING.clone() }
+    let field = d.sheet.fields.len() >= freemix.protocol.MAX_TITLE_FIELDS
+    if tag == TPL_ADD_FIELD { return if field { TPL_FULL.clone() } else { "" } }
+    if d.sheet.elements.len() >= freemix.protocol.MAX_DESIGN_ELEMENTS { return TPL_FULL.clone() }
+    if tag == TPL_ADD_IMAGE && tpl_source_field(s, true) == 0 { return "Add a picture field first. / Añade antes un campo de imagen." }
+    if (tag == TPL_ADD_TEXT || (tag == TPL_ADD_TICKER && tpl_source_field(s, false) == 0)) && field { return TPL_FULL.clone() }
+    ""
+}
+
+priv fn tpl_members_refusal(s: TplState) -> str {
+    let .Some(d) = s.desk else { return TPL_READING.clone() }
+    let .Group { id } = s.key else { return "Choose a group in the list. / Elige un grupo en la lista." }
+    if tpl_family(d.sheet, id).len() > 1 { return "This group holds other groups. Choose one of those. / Este grupo contiene otros grupos. Elige uno de ellos." }
+    if tpl_group(d.sheet, id) is .Some(row) && row.elements == d.selected {
+        return "Press Multi, then click elements to add or take away. / Pulsa Varios y haz clic en elementos para añadir o quitar."
+    }
+    ""
+}
+
+priv fn tpl_remove_refusal(s: TplState) -> str {
+    let .Some(d) = s.desk else { return TPL_READING.clone() }
+    match s.key {
+        .Field { id } => if tpl_uses(d.sheet, id) > 0 { "An element shows this field. Change that first. / Un elemento muestra este campo. Cámbialo antes." } else { "" },
+        .Group { .. } => "",
+        _ => if d.selected.is_empty() { TPL_PICK.clone() } else { "" },
+    }
+}
+
+// ---- Following the server -------------------------------------------------
+
+/// Call once per pass, before `tpl_next`.
+priv fn tpl_sync(mut s: TplState, data: TplData) {
+    s.online = data.online
+    s.role = data.role
+    if data.free_input != 0 { s.free_input = data.free_input }
+    if data.server is .Some(server) && s.server != .Some(server.clone()) {
+        if s.server is .Some(known) && !vs_same_show(known, server) {
+            // The same numbers mean other titles there.
+            if tpl_unsaved(s) { s.foreign = true } else { tpl_forget(mut s) }
+        } else {
+            // The show came back, perhaps counting its revisions anew. What it
+            // holds now is compared with the draft whatever its number is.
+            s.foreign = false
+            s.source = .None
+        }
+        if !s.foreign { s.server = .Some(server.clone()) }
+    } else if data.server.is_some() { s.foreign = false }
+    if s.foreign { return }
+    if !s.begun && data.listed && !data.titles.is_empty() && s.key == .Nothing { let _ = tpl_open(mut s, data.titles[0].title) }
+    if data.source is .Some(source) && source.title == s.title && s.title != 0 { tpl_take(mut s, source) }
+}
+
+priv fn tpl_forget(mut s: TplState) {
+    s = TplState { online: s.online, role: s.role, fill: s.fill + 1, free_input: s.free_input, list: s.list, snap: s.snap,
+        ..new_template_board_state(s.next_token) }
+}
+
+priv fn tpl_take(mut s: TplState, source: TplSource) {
+    let landed: Option<TplFlight> = .None
+    if s.flight is .Some(flight) && flight.done is .Some(revision) {
+        // Older than the change: it cannot show the result yet.
+        if source.sheet.revision < revision { return }
+        landed = .Some(flight.clone())
+    }
+    let same = s.source is .Some(old) && old.stamp == source.stamp
+    if same && landed.is_none() {
+        // Only the revision went on. A drag goes on too.
+        s.source = .Some(source.clone())
+        if s.desk.clone() is .Some(d) {
+            let next = d.clone()
+            next.sheet.revision = source.sheet.revision
+            s.desk = .Some(move next)
+        }
+        return
+    }
+    if s.confirm != 0 {
+        // A question about the title as it was is no longer asked.
+        s.confirm = 0
+        s.note = ""
+    }
+    s.source = .Some(source.clone())
+    s.grip = .None
+    if landed.is_some() { s.flight = .None }
+    let d = if s.desk.clone() is .Some(old) { old.clone() } else { freemix.ui.TitleDesigner.new(source.sheet) }
+    d.show_sheet(source.sheet)
+    d.waiting = s.flight.is_some()
+    s.desk = if source.refusal.is_empty() { .Some(move d) } else { .None }
+    tpl_settle(mut s, source, landed)
+    while s.rows_page > 0 && s.rows_page * TPL_ROWS >= tpl_rows(s).len() { s.rows_page -= 1 }
+}
+
+// Compares the draft with a new reading, and the reading with what was sent.
+priv fn tpl_settle(mut s: TplState, source: TplSource, landed: Option<TplFlight>) {
+    if landed is .Some(flight) {
+        let kept = tpl_holds(source.sheet, flight.edits)
+        s.note = if kept { "Done. / Hecho." } else { "Saved, but the title now reads otherwise. Look at it before going on. / Guardado, pero el título ahora se lee distinto. Compruébalo antes de seguir." }
+        if flight.choose != .Nothing {
+            let note = s.note.clone()
+            tpl_show_record(mut s, .Nothing)
+            let _ = tpl_choose(mut s, flight.choose)
+            s.note = note
+            return
+        }
+        if flight.draft && kept { return tpl_show_again(mut s) }
+    }
+    if s.mine.is_none() || s.key == .New { return }
+    let held = tpl_record(source.sheet, s.key)
+    if held.is_none() && s.base.is_none() { return }
+    let .Some(now) = held else {
+        if tpl_unsaved(s) { s.gone = true } else { tpl_show_record(mut s, .Nothing) }
+        return
+    }
+    s.gone = false
+    if s.base.is_none() && landed.is_none() {
+        // Somebody else took the number of a field that is still a draft.
+        if s.mine.clone() is .Some(.Field(row)) {
+            let next = row.clone()
+            next.id = tpl_free(source.sheet.fields.map { f => f.id })
+            s.key = .Field { id: next.id }
+            s.mine = .Some(.Field(move next))
+        }
+        return
+    }
+    if s.base == .Some(now.clone()) { return }
+    if !tpl_drafted(s) && s.bad.is_empty() { return tpl_show_again(mut s) }
+    s.conflict = s.mine != .Some(now.clone())
+    s.base = .Some(move now)
+}
+
+// The same record and place in it, as the server holds it now.
+priv fn tpl_show_again(mut s: TplState) {
+    let part = s.part
+    let font = s.font
+    let key = s.key
+    tpl_show_record(mut s, key)
+    s.part = part
+    s.font = font
+}
+
+/// Whether a reading shows what the edits asked for. Copies, moves and fits
+/// are the server's to work out, so only their presence is looked at.
+priv fn tpl_holds(sheet: freemix.protocol.TitleDesignSheet, edits: [freemix.protocol.WireDesignEdit]) -> bool {
+    let .Some(o) = sheet.overview else { return false }
+    for edit in edits {
+        let ok = match edit {
+            .Rename { name } => o.name == name,
+            .Canvas { width, height, background } => o.width == width && o.height == height && o.background == background,
+            .Fonts { fonts } => o.fonts == fonts,
+            .PutElement { element } => tpl_element(sheet, element.id) == .Some(element.clone()),
+            .RemoveElement { id } => tpl_element(sheet, id).is_none(),
+            .CopyElement { new_id, .. } => tpl_element(sheet, new_id).is_some(),
+            .PutField { field } => tpl_field(sheet, field.id) == .Some(field.clone()),
+            .RemoveField { id } => tpl_field(sheet, id).is_none(),
+            .PutGroup { group } => tpl_group(sheet, group.id) == .Some(group.clone()),
+            .RemoveGroup { id, .. } => tpl_group(sheet, id).is_none(),
+            .MoveGroup { id, .. } => tpl_group(sheet, id).is_some(),
+            .FitGroup { id, .. } => tpl_group(sheet, id).is_some(),
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Takes the answer to the command that is out. Others are too late.
+priv fn tpl_answer(mut s: TplState, answer: TplAnswer) {
+    let .Some(flight) = s.flight.clone() else { return }
+    match answer {
+        .Done { token, revision } => if token == flight.token {
+            let next = flight.clone()
+            next.done = .Some(revision)
+            if next.made != 0 {
+                // The new title is opened and read like any other.
+                let title = next.made
+                tpl_turn_to(mut s, title)
+                next.choose = .Sheet
+            }
+            s.flight = .Some(move next)
+        }
+        .Refused { token, why } => if token == flight.token {
+            s.flight = .None
+            tpl_unwait(mut s)
+            s.note = why.clone()
+        }
+    }
+}
+
+priv fn tpl_unwait(mut s: TplState) {
+    if s.desk.clone() is .Some(d) {
+        let next = d.clone()
+        next.refused()
+        s.desk = .Some(move next)
+    }
+}
+
+/// The connection broke. A command that was out may or may not have been
+/// carried out, and only the operator may press again.
+priv fn tpl_restarted(mut s: TplState) {
+    s.asked = false
+    s.pending = .None
+    s.confirm = 0
+    let .Some(flight) = s.flight.clone() else { return }
+    // An accepted one is certain. The next reading shows it.
+    if flight.done.is_some() { return }
+    s.flight = .None
+    tpl_unwait(mut s)
+    s.note = "It is unknown whether the change arrived. The title is read again; look before pressing again. / No se sabe si el cambio llegó. El título se vuelve a leer; compruébalo antes de repetir."
+}
+
+/// What to ask of the session next.
+priv fn tpl_next(mut s: TplState) -> Option<TplRequest> {
+    if !s.online { return .None }
+    if !s.asked && !s.foreign {
+        s.asked = true
+        return .Some(.Open { title: s.title })
+    }
+    let .Some(order) = s.pending.take() else { return .None }
+    .Some(.Send(order))
+}
+
+// ---- Sending --------------------------------------------------------------
+
+priv fn tpl_out(mut s: TplState, command: freemix.protocol.TitleDesignCommand, stamp: u64, flight: TplFlight) {
+    s.next_token += 1
+    let out = flight.clone()
+    out.token = s.next_token
+    s.pending = .Some(TplOrder { token: s.next_token, title: command.input().value, stamp, command: command.clone() })
+    s.flight = .Some(move out)
+    s.note = ""
+}
+
+/// Sends edits of the open title. False: they do not fit one command.
+priv fn tpl_send(mut s: TplState, edits: Vec<freemix.protocol.WireDesignEdit>, draft: bool = false, choose: TplKey = .Nothing) -> bool {
+    let .Some(d) = s.desk.clone() else { return false }
+    let stamp: u64 = if s.source is .Some(source) { source.stamp } else { return false }
+    let next = d.clone()
+    let .Some(command) = next.send(edits) else {
+        s.note = if edits.len() > freemix.protocol.MAX_DESIGN_EDITS { "This changes too much at once. Select fewer, or make a group. / Son demasiados cambios a la vez. Selecciona menos o crea un grupo." } else {
+            "This cannot be sent. / Esto no se puede enviar."
+        }
+        return false
+    }
+    s.desk = .Some(move next)
+    tpl_out(mut s, command, stamp, TplFlight { token: 0, edits: edits.clone(), draft, choose })
+    true
+}
+
+/// The edits that turn the server's record into the draft.
+priv fn tpl_draft_edits(s: TplState) -> Vec<freemix.protocol.WireDesignEdit> {
+    let .Some(mine) = s.mine else { return [] }
+    let out: Vec<freemix.protocol.WireDesignEdit> = []
+    match mine {
+        .New(_) => {},
+        .Element(row) => out.push(.PutElement { element: row.clone() }),
+        .Field(row) => out.push(.PutField { field: row.clone() }),
+        .Sheet(row) => {
+            let .Some(.Sheet(old)) = s.base else { return [] }
+            if row.name != old.name { out.push(.Rename { name: row.name.clone() }) }
+            if row.width != old.width || row.height != old.height || row.background != old.background {
+                out.push(.Canvas { width: row.width, height: row.height, background: row.background })
+            }
+            if row.fonts != old.fonts { out.push(.Fonts { fonts: row.fonts.clone() }) }
+        }
+        .Group(row) => {
+            let .Some(.Group(old)) = s.base else { return [] }
+            let id = row.group.id
+            if row.group != old.group { out.push(.PutGroup { group: row.group.clone() }) }
+            if row.place is .Some(to) && old.place is .Some(from) && to != from { out.push(tpl_group_edit(id, from, to)) }
+        }
+    }
+    out
+}
+
+/// Moves a group, or stretches it when its size changes too.
+priv fn tpl_group_edit(id: u64, from: freemix.ui.DesignerBox, to: freemix.ui.DesignerBox) -> freemix.protocol.WireDesignEdit {
+    if to.width == from.width && to.height == from.height {
+        return .MoveGroup { id, dx: tpl_reach(to.x - from.x, 65_536).to_i32(), dy: tpl_reach(to.y - from.y, 65_536).to_i32() }
+    }
+    .FitGroup { id, x: tpl_reach(to.x, 32_768).to_i32(), y: tpl_reach(to.y, 32_768).to_i32(),
+        width: std.num.max(tpl_reach(to.width, 32_768), 1).to_u32(), height: std.num.max(tpl_reach(to.height, 32_768), 1).to_u32() }
+}
+
+priv fn tpl_reach(value: i64, most: i64) -> i64 { std.num.max(std.num.min(value, most), -most) }
+
+/// The edits of a button that needs no draft.
+priv fn tpl_edits(s: TplState, tag: i64) -> Vec<freemix.protocol.WireDesignEdit> {
+    let .Some(d) = s.desk else { return [] }
+    match tag {
+        TPL_FRONT => d.restack(true),
+        TPL_BACK => d.restack(false),
+        TPL_COPY => d.duplicate_selected(),
+        TPL_GROUP => d.group_selected("Group ${tpl_free(d.sheet.groups.map { g => g.id })}"),
+        TPL_UNGROUP => if s.key is .Group { id } { [.RemoveGroup { id, with_contents: false }] } else { [] },
+        TPL_REMOVE => match s.key {
+            .Group { id } => [.RemoveGroup { id, with_contents: true }],
+            .Field { id } => [.RemoveField { id }],
+            _ => d.delete_selected(),
+        },
+        TPL_MEMBERS => {
+            let .Group { id } = s.key else { return [] }
+            let .Some(row) = tpl_group(d.sheet, id) else { return [] }
+            let next = row.clone()
+            next.elements = d.selected.clone()
+            [.PutGroup { group: next }]
+        }
+        _ => {
+            if tpl_at(tag, TPL_ALIGN, 6) is .Some(i) { return d.align(TPL_ALIGNS[i]) }
+            if tpl_at(tag, TPL_NUDGE, 4) is .Some(i) {
+                let moved = d.clone()
+                moved.drag = .Some(freemix.ui.DesignerDrag { handle: .Move, dx: TPL_STEPS[i].0 * TPL_NUDGE_PX, dy: TPL_STEPS[i].1 * TPL_NUDGE_PX })
+                return tpl_dropped(s.key, mut moved, false)
+            }
+            []
+        }
+    }
+}
+
+/// Ends the drag. A chosen group moves as one, however much it holds.
+priv fn tpl_dropped(key: TplKey, mut d: freemix.ui.TitleDesigner, snap: bool) -> Vec<freemix.protocol.WireDesignEdit> {
+    if key is .Group { id } && d.selected == tpl_members(d.sheet, id) {
+        let from = d.frame()
+        let to = d.dragged(snap)
+        d.drag = .None
+        if from is .Some(a) && to is .Some(b) && a != b && d.can_edit() { return [tpl_group_edit(id, a, b)] }
+        return []
+    }
+    d.drop_drag(snap)
+}
+
+// ---- New elements and fields ----------------------------------------------
+
+/// The field a new element shows: the chosen one if it fits, or the first
+/// that does. 0: there is none.
+priv fn tpl_source_field(s: TplState, picture: bool) -> u64 {
+    let .Some(d) = s.desk else { return 0 }
+    let first: u64 = 0
+    for row in d.sheet.fields {
+        let fits = if picture { row.value is .Image { .. } } else { row.value is .Text { .. } | .Number { .. } }
+        if !fits { continue }
+        if s.key == (.Field { id: row.id }) { return row.id }
+        if first == 0 { first = row.id }
+    }
+    first
+}
+
+priv fn tpl_plain_style(size: u32) -> freemix.protocol.WireDesignStyle {
+    freemix.protocol.WireDesignStyle { family: "Sans", weight: .Regular, size, color: tpl_ink(255, 255, 255), spacing: 0, line_height: 0,
+        horizontal: .Start, vertical: .Center, fit_min: 0, width_permille: 1_000, max_lines: 0, ellipsis: "…" }
+}
+
+priv fn tpl_ink(red: u8, green: u8, blue: u8) -> freemix.protocol.WireDesignColor { freemix.protocol.WireDesignColor { red, green, blue, alpha: 255 } }
+
+/// The edits that add one element in the middle of the canvas, above the rest.
+priv fn tpl_added(s: TplState, tag: i64) -> (Vec<freemix.protocol.WireDesignEdit>, u64) {
+    let none: Vec<freemix.protocol.WireDesignEdit> = []
+    let .Some(d) = s.desk else { return (none, 0) }
+    let .Some(o) = d.sheet.overview else { return (none, 0) }
+    let id = tpl_free(d.sheet.elements.map { e => e.id })
+    let z: i32 = 0
+    for e in d.sheet.elements { z = std.num.max(z, e.z) }
+    if z < 2_147_483_647 { z += 1 }
+    let across = std.num.max(o.width * 2 / 5, 1)
+    let down = std.num.max(if tag == TPL_ADD_SHAPE || tag == TPL_ADD_IMAGE { o.height / 4 } else { o.height / 10 }, 1)
+    let out: Vec<freemix.protocol.WireDesignEdit> = []
+    let field: u64 = 0
+    if tag == TPL_ADD_IMAGE { field = tpl_source_field(s, true) }
+    if tag == TPL_ADD_TICKER { field = tpl_source_field(s, false) }
+    if tag == TPL_ADD_TEXT || (tag == TPL_ADD_TICKER && field == 0) {
+        field = tpl_free(d.sheet.fields.map { f => f.id })
+        out.push(.PutField { field: freemix.protocol.WireDesignField { id: field, name: "Text ${field}", exposed: true, value: .Text { text: "Text" } } })
+    }
+    let made: (str, freemix.protocol.WireDesignKind) = match tag {
+        TPL_ADD_TEXT => ("Text ${id}", .Text { field: .Some(field), runs: [] }),
+        TPL_ADD_IMAGE => ("Picture ${id}", .Image { field, fit: .Contain, placeholder: freemix.protocol.WireDesignColor { red: 0, green: 0, blue: 0, alpha: 0 } }),
+        TPL_ADD_CLOCK => ("Clock ${id}", .Clock { production: .None, down: false, start_ms: 0, at_ms: 0, format: .MinutesSeconds }),
+        TPL_ADD_TICKER => ("Ticker ${id}", .Ticker { field, right: false, speed: 120, gap: 80, at_ms: 0 }),
+        _ => ("Shape ${id}", .Shape { shape: .Rectangle, fill: tpl_ink(0, 132, 255), stroke: tpl_ink(255, 255, 255), stroke_width: 0, radius: 0 }),
+    }
+    let size = std.num.max(std.num.min(down * 3 / 5, 512), 1)
+    out.push(.PutElement { element: freemix.protocol.WireDesignElement { id, name: made.0.clone(), x: ((o.width - across) / 2).to_i32(), y: ((o.height - down) / 2).to_i32(),
+        width: across, height: down, z, visible: true, opacity: 255, style: tpl_plain_style(size), kind: made.1.clone() } })
+    (out, id)
+}
+
+// A new field is a draft: its kind and default come before it is sent.
+priv fn tpl_new_field(mut s: TplState) {
+    let .Some(d) = s.desk.clone() else { return }
+    let id = tpl_free(d.sheet.fields.map { f => f.id })
+    if !tpl_choose(mut s, .Nothing) { return }
+    s.list = .Fields
+    s.rows_page = 0
+    s.key = .Field { id }
+    s.base = .None
+    s.mine = .Some(.Field(freemix.protocol.WireDesignField { id, name: "Text ${id}", exposed: true, value: .Text { text: "" } }))
+    s.fill += 1
+    s.note = "Choose what it holds and its default, then Apply. / Elige qué contiene y su valor inicial, y pulsa Aplicar."
+}
+
+priv fn tpl_new_title(mut s: TplState) {
+    if s.key == .New || !tpl_choose(mut s, .Nothing) { return }
+    let form: TplRecord = .New(TplNew { input: std.num.max(s.free_input, 1), name: "", preset: .LowerThird, width: 1_920, height: 1_080, logo: "" })
+    s.key = .New
+    s.begun = true
+    s.base = .Some(form.clone())
+    s.mine = .Some(move form)
+    s.fill += 1
+    s.note = "Type a name, choose a preset and press Create. / Escribe un nombre, elige un modelo y pulsa Crear."
+}
+
+// ---- Presses --------------------------------------------------------------
+
+// The first press asks, the second within a few seconds acts.
+priv fn tpl_confirmed(mut s: TplState, tag: i64, now: u64, question: str) -> bool {
+    if s.confirm == tag && now < s.confirm_until {
+        s.confirm = 0
+        return true
+    }
+    s.confirm = tag
+    s.confirm_until = now.saturating_add(CONFIRM_NS)
+    s.note = question.clone()
+    false
+}
+
+/// Handles a tag from TPL_FIRST to TPL_LAST. `now` is in nanoseconds.
+priv fn tpl_press(mut s: TplState, tag: i64, now: u64) {
+    if tag != s.confirm { s.confirm = 0 }
+    let why = tpl_refusal(s, tag)
+    if !why.is_empty() {
+        s.confirm = 0
+        s.note = why
+        return
+    }
+    s.note = ""
+    // A button ends a drag whose release was lost, without moving anything.
+    if s.grip.is_some() { tpl_cancel_drag(mut s) }
+    match tag {
+        TPL_APPLY => tpl_apply(mut s),
+        TPL_RELOAD => if tpl_confirmed(mut s, tag, now, "Press again to lose your draft. / Pulsa otra vez para perder tu borrador.") { tpl_reload(mut s) }
+        TPL_KEEP => {
+            s.conflict = false
+            s.note = "Yours is kept. Apply sends it. / Se conserva lo tuyo. Aplicar lo envía."
+        }
+        TPL_VALUES => { s.values = .Some(s.title) }
+        TPL_NEW => tpl_new_title(mut s),
+        TPL_SHEET => { let _ = tpl_choose(mut s, .Sheet) }
+        TPL_ELEMENTS => tpl_turn_list(mut s, .Elements),
+        TPL_GROUPS => tpl_turn_list(mut s, .Groups),
+        TPL_FIELDS => tpl_turn_list(mut s, .Fields),
+        TPL_ROWS_BACK => { s.rows_page -= 1 }
+        TPL_ROWS_NEXT => { s.rows_page += 1 }
+        TPL_SNAP => { s.snap = !s.snap }
+        TPL_MULTI => { s.multi = !s.multi }
+        TPL_ALL => tpl_pick_all(mut s),
+        TPL_ADD_FIELD => tpl_new_field(mut s),
+        TPL_ADD_TEXT | TPL_ADD_SHAPE | TPL_ADD_IMAGE | TPL_ADD_CLOCK | TPL_ADD_TICKER => {
+            let made = tpl_added(s, tag)
+            let _ = tpl_send(mut s, made.0.clone(), false, .Element { id: made.1 })
+        }
+        TPL_REMOVE => {
+            let question = match s.key {
+                .Group { .. } => "Press again to remove the group and all it holds. / Pulsa otra vez para quitar el grupo y todo lo que contiene.",
+                .Field { .. } => "Press again to remove the field. / Pulsa otra vez para quitar el campo.",
+                _ => "Press again to remove what is selected. / Pulsa otra vez para quitar lo seleccionado.",
+            }
+            if tpl_confirmed(mut s, tag, now, question) {
+                let edits = tpl_edits(s, tag)
+                let _ = tpl_send(mut s, edits)
+            }
+        }
+        TPL_GROUP => {
+            let edits = tpl_edits(s, tag)
+            let made: TplKey = if edits.len() == 1 && edits[0] is .PutGroup { group } { .Group { id: group.id } } else { .Nothing }
+            if tpl_send(mut s, edits, false, made) { tpl_turn_list(mut s, .Groups) }
+        }
+        _ => tpl_press_numbered(mut s, tag),
+    }
+}
+
+priv fn tpl_press_numbered(mut s: TplState, tag: i64) {
+    if tpl_at(tag, TPL_ROW, TPL_ROWS) is .Some(i) {
+        let rows = tpl_rows(s)
+        let at = s.rows_page * TPL_ROWS + i
+        if at >= rows.len() { return }
+        if rows[at].key is .Element { id } { let _ = tpl_pick(mut s, .Some(id)) } else { let _ = tpl_choose(mut s, rows[at].key) }
+        return
+    }
+    if tpl_at(tag, TPL_TAB, 4) is .Some(i) {
+        // Text that means nothing would be out of sight.
+        if !s.bad.is_empty() { s.note = tpl_slot_help(s.bad[0]) } else {
+            s.tab = TPL_TABS[i]
+            s.fill += 1
+        }
+        return
+    }
+    if tpl_at(tag, TPL_CYCLE, TPL_CELLS) is .Some(i) {
+        let slots = tpl_slots(s)
+        if i < slots.len() { tpl_turn(mut s, slots[i]) }
+        return
+    }
+    let edits = tpl_edits(s, tag)
+    if !edits.is_empty() { let _ = tpl_send(mut s, edits) }
+}
+
+priv fn tpl_turn_list(mut s: TplState, list: TplList) {
+    s.list = list
+    s.rows_page = 0
+}
+
+priv fn tpl_pick_all(mut s: TplState) {
+    let .Some(d) = s.desk.clone() else { return }
+    let next = d.clone()
+    next.selected = d.sheet.elements.map { e => e.id }
+    let grouped = s.multi && s.key is .Group { .. }
+    if !grouped { tpl_show_record(mut s, .Element { id: next.selected[next.selected.len() - 1] }) }
+    s.desk = .Some(move next)
+}
+
+priv fn tpl_apply(mut s: TplState) {
+    let .Some(mine) = s.mine.clone() else { return }
+    if mine is .New(form) {
+        let command = tpl_create(form)
+        if (try command.validate()).is_err() {
+            s.note = "This title cannot be made. / Este título no se puede crear."
+            return
+        }
+        tpl_out(mut s, command, 0, TplFlight { token: 0, made: form.input })
+        return
+    }
+    let edits = tpl_draft_edits(s)
+    let choose: TplKey = if s.base.is_none() { s.key } else { .Nothing }
+    let _ = tpl_send(mut s, edits, true, choose)
+}
+
+priv fn tpl_create(form: TplNew) -> freemix.protocol.TitleDesignCommand {
+    let logo: Option<str> = if form.logo.is_empty() { Option.None } else { Option.Some(form.logo.clone()) }
+    .Create { input: freemix.protocol.WireInputId { value: form.input }, name: form.name.clone(), preset: form.preset, width: form.width, height: form.height, logo }
+}
+
+priv fn tpl_reload(mut s: TplState) {
+    s.note = ""
+    if s.foreign {
+        // The next pass takes the show that is open now.
+        tpl_forget(mut s)
+        return
+    }
+    if s.key == .New || s.gone { tpl_show_record(mut s, .Nothing) } else { tpl_show_again(mut s) }
+}
+
+// ---- The canvas -----------------------------------------------------------
+
+/// Where the title lies on a picture of `w` by `h` points: left, top, scale.
+priv fn tpl_view(o: freemix.protocol.TitleDesignOverview, w: f64, h: f64) -> (f64, f64, f64) {
+    let wide = std.num.max(o.width, 1).to_f64()
+    let tall = std.num.max(o.height, 1).to_f64()
+    let scale = std.f64.min((w - TPL_EDGE * 2.0) / wide, (h - TPL_EDGE * 2.0) / tall)
+    ((w - wide * scale) / 2.0, (h - tall * scale) / 2.0, scale)
+}
+
+/// The corner of the selection's frame under a point, if any.
+priv fn tpl_grip_at(d: freemix.ui.TitleDesigner, x: f64, y: f64) -> Option<freemix.ui.DesignerHandle> {
+    let .Some(o) = d.sheet.overview else { return .None }
+    let .Some(f) = d.frame() else { return .None }
+    let v = tpl_view(o, TPL_CANVAS_W, TPL_CANVAS_H)
+    let left = v.0 + f.x.to_f64() * v.2
+    let top = v.1 + f.y.to_f64() * v.2
+    let right = left + f.width.to_f64() * v.2
+    let bottom = top + f.height.to_f64() * v.2
+    // The nearest wins, so that a tiny frame still has four corners.
+    let best: Option<(f64, freemix.ui.DesignerHandle)> = .None
+    let corners: [(f64, f64, freemix.ui.DesignerHandle); 4] = [(right, bottom, .BottomRight), (left, top, .TopLeft), (right, top, .TopRight), (left, bottom, .BottomLeft)]
+    for c in corners {
+        let away = std.f64.max((x - c.0).abs(), (y - c.1).abs())
+        if away > TPL_GRIP { continue }
+        if best is .Some(b) && b.0 <= away { continue }
+        best = .Some((away, c.2))
+    }
+    let .Some(found) = best else { return .None }
+    .Some(found.1)
+}
+
+/// A press at a point of the picture. True: the canvas took it.
+priv fn tpl_down(mut s: TplState, x: f64, y: f64) -> bool {
+    if s.grip.is_some() { tpl_cancel_drag(mut s) }
+    s.confirm = 0
+    let why = tpl_act_refusal(s)
+    if !why.is_empty() {
+        s.note = why
+        return true
+    }
+    let .Some(d) = s.desk.clone() else { return false }
+    let .Some(o) = d.sheet.overview else { return false }
+    let handle: Option<freemix.ui.DesignerHandle> = if s.multi { Option.None } else { tpl_grip_at(d, x, y) }
+    if handle.is_none() {
+        let v = tpl_view(o, TPL_CANVAS_W, TPL_CANVAS_H)
+        let hit = d.hit(std.f64.floor((x - v.0) / v.2).to_i64(), std.f64.floor((y - v.1) / v.2).to_i64())
+        // A press on what is selected drags all of it.
+        let held = hit is .Some(id) && d.selected.contains(id)
+        if s.multi || !held { let _ = tpl_pick(mut s, hit) }
+        if s.multi || hit.is_none() { return true }
+    }
+    let .Some(now) = s.desk.clone() else { return true }
+    let next = now.clone()
+    next.drag = .Some(freemix.ui.DesignerDrag { handle: handle ?? .Move, dx: 0, dy: 0 })
+    s.desk = .Some(move next)
+    s.grip = .Some((x, y))
+    true
+}
+
+priv fn tpl_drag(mut s: TplState, x: f64, y: f64) {
+    let .Some(from) = s.grip else { return }
+    let .Some(d) = s.desk.clone() else { return }
+    let .Some(o) = d.sheet.overview else { return }
+    let .Some(drag) = d.drag else { return }
+    let v = tpl_view(o, TPL_CANVAS_W, TPL_CANVAS_H)
+    let next = d.clone()
+    // Three points of play, so that a click never moves anything.
+    let still = (x - from.0).abs() < 3.0 && (y - from.1).abs() < 3.0 && drag.dx == 0 && drag.dy == 0
+    if still { return }
+    next.drag = .Some(freemix.ui.DesignerDrag { handle: drag.handle, dx: std.f64.round((x - from.0) / v.2).to_i64(), dy: std.f64.round((y - from.1) / v.2).to_i64() })
+    s.desk = .Some(move next)
+}
+
+/// Ends the drag and sends what it did.
+priv fn tpl_let_go(mut s: TplState) {
+    if s.grip.is_none() { return }
+    s.grip = .None
+    let .Some(d) = s.desk.clone() else { return }
+    let next = d.clone()
+    let key = s.key
+    let moved = next.drag is .Some(drag) && (drag.dx != 0 || drag.dy != 0)
+    let edits: Vec<freemix.protocol.WireDesignEdit> = if moved { tpl_dropped(key, mut next, s.snap) } else { [] }
+    next.drag = .None
+    s.desk = .Some(move next)
+    if edits.is_empty() { return }
+    let why = tpl_act_refusal(s)
+    if !why.is_empty() { s.note = why } else { let _ = tpl_send(mut s, edits) }
+}
+
+priv fn tpl_cancel_drag(mut s: TplState) {
+    s.grip = .None
+    if s.desk.clone() is .Some(d) {
+        let next = d.clone()
+        next.drag = .None
+        s.desk = .Some(move next)
+    }
+}
+
+// ---- Lists ----------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct TplRow { key: TplKey, name: str, hidden: bool = false, picked: bool = false }
+
+/// The rows of the open list. Elements are front to back, as on the canvas.
+priv fn tpl_rows(s: TplState) -> Vec<TplRow> {
+    let .Some(d) = s.desk else { return [] }
+    match s.list {
+        .Elements => {
+            let rows = d.sheet.elements.clone()
+            rows.sort_by_key { e => e.z }
+            rows.reverse()
+            rows.map { e => TplRow { key: .Element { id: e.id }, name: e.name.clone(), hidden: !tpl_shown(d.sheet, e), picked: d.selected.contains(e.id) } }
+        }
+        .Groups => d.sheet.groups.map { g => TplRow { key: .Group { id: g.id }, name: g.name.clone(), hidden: !g.visible, picked: s.key == (.Group { id: g.id }) } },
+        .Fields => d.sheet.fields.map { f => TplRow { key: .Field { id: f.id }, name: f.name.clone(), hidden: !f.exposed, picked: s.key == (.Field { id: f.id }) } },
+    }
+}

@@ -1,0 +1,504 @@
+namespace freemix_studio_main
+
+// The Scoreboard page without AppKit (GX-003): which title and clock it runs,
+// what was typed, and the next command. One command is out at a time. A title
+// edit names the field revision the operator saw, a clock operation the
+// fingerprint of the clock's definition.
+//
+// Only `score_page_press` makes a command. One whose outcome is unknown is a
+// doubt: nothing else is sent until the operator repeats it, with its first
+// key, or dismisses it.
+
+priv const SB_FIRST: i64 = 2001
+priv const SB_REFRESH: i64 = 2001
+priv const SB_HOME_LESS: i64 = 2002
+priv const SB_HOME_ONE: i64 = 2003
+priv const SB_HOME_TWO: i64 = 2004
+priv const SB_HOME_THREE: i64 = 2005
+priv const SB_AWAY_LESS: i64 = 2006
+priv const SB_AWAY_ONE: i64 = 2007
+priv const SB_AWAY_TWO: i64 = 2008
+priv const SB_AWAY_THREE: i64 = 2009
+priv const SB_ZERO: i64 = 2010
+priv const SB_PERIOD_LESS: i64 = 2011
+priv const SB_PERIOD_MORE: i64 = 2012
+priv const SB_SAVE: i64 = 2013
+priv const SB_DISCARD: i64 = 2014
+priv const SB_START: i64 = 2015
+priv const SB_PAUSE: i64 = 2016
+priv const SB_RESET: i64 = 2017
+priv const SB_MINUTE_LESS: i64 = 2018
+priv const SB_SECOND_LESS: i64 = 2019
+priv const SB_SECOND_MORE: i64 = 2020
+priv const SB_MINUTE_MORE: i64 = 2021
+priv const SB_SET: i64 = 2022
+priv const SB_BIND: i64 = 2023
+priv const SB_REPEAT: i64 = 2024
+priv const SB_DISMISS: i64 = 2025
+priv const SB_LAST: i64 = 2099
+
+priv const SCORE_TAGS: [i64; 25] = [2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010, 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018, 2019,
+    2020, 2021, 2022, 2023, 2024, 2025]
+/// The parts with a text field on the page, in Tab order.
+priv const SCORE_TYPED: [freemix.titles.ScoreboardPart; 7] = [.HomeName, .HomeShort, .HomeScore, .AwayName, .AwayShort, .AwayScore, .Period]
+priv const SCORE_AGAIN_MS: u64 = 4_000
+/// Longer than the session's own limit, so that the page hears it from there.
+priv const SCORE_WAIT_MS: u64 = 12_000
+
+/// What the page's own session knows. Not Show: titles can be private.
+@derive(Eq)
+priv struct ScorePageData {
+    online: bool = false
+    /// Counts broken connections, so that a short break is not missed.
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    /// The last durable revision that the rest includes.
+    revision: u64 = 0
+    /// None until the whole list was read.
+    titles: Option<Vec<freemix.protocol.TitleSummary>> = .None
+    /// The title the page follows, only while it is known to be current.
+    title: Option<freemix.protocol.TitleState> = .None
+    fault: Option<freemix.protocol.TitleFault> = .None
+    clocks: Option<Vec<freemix.protocol.ClockDeskRow>> = .None
+}
+
+/// What the window's shared session says about the same show.
+priv struct ScorePageShow { online: bool = false, air: freemix.ui.ScoreboardAir = freemix.ui.ScoreboardAir {}, locked: bool = false }
+
+priv fn score_page_show(view: freemix.studio_admin.OutputView, title: u64) -> ScorePageShow {
+    let channels: u64 = 0
+    for row in view.overlays { if row.active && row.source is .Some(id) && id.value == title { channels += 1 } }
+    ScorePageShow { online: view.online, air: freemix.ui.ScoreboardAir { program: view.program == title, channels },
+        locked: view.edit_refusal.is_some() || view.locked_inputs.contains(title) }
+}
+
+@derive(Eq)
+priv enum ScoreAct { Title { command: freemix.protocol.TitleCommand }, Clock { command: freemix.protocol.ClockDeskCommand } }
+
+/// Send it once, now. `again` is the operator's own repeat: its token is that
+/// of the first time, and so is its key.
+@derive(Eq)
+priv struct ScoreOrder { token: u64, act: ScoreAct, again: bool = false }
+
+/// Text typed over a field that last changed at `revision`.
+@derive(Eq)
+priv struct ScoreDraft { part: freemix.titles.ScoreboardPart, revision: u64, text: str, conflict: bool = false }
+
+priv struct ScoreFlight { order: ScoreOrder, server: freemix.protocol.ServerIdentity, form: Vec<ScoreDraft>, at_ms: u64 }
+
+/// What was on screen when a control was pressed.
+@derive(Copy, Eq)
+priv struct ScoreSeen { title: u64 = 0, clock: u64 = 0, fingerprint: u32 = 0, running: bool = false }
+
+priv struct ScorePageState {
+    data: ScorePageData = ScorePageData {}
+    show: ScorePageShow = ScorePageShow {}
+    now_ms: u64 = 0
+    // Never starts over: a token names a retry key.
+    tokens: u64 = 0
+    flight: Option<ScoreFlight> = .None
+    doubt: Option<ScoreFlight> = .None
+    // The revision of the last accepted edit. The next one waits until its
+    // result is on screen.
+    landed: u64 = 0
+    title: u64 = 0
+    // Chosen here, or None for what the title suggests.
+    preset: Option<freemix.titles.ScoreboardPreset> = .None
+    clock: u64 = 0
+    drafts: Vec<ScoreDraft> = []
+    time: str = ""
+    again: i64 = 0
+    again_until: u64 = 0
+    leave_until: u64 = 0
+    note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    warn: bool = false
+}
+
+priv fn score_page_say(mut s: ScorePageState, text: freemix.ui.GuideText, warn: bool = true) {
+    s.note = text.clone()
+    s.warn = warn
+}
+
+priv fn score_page_hush(mut s: ScorePageState) { score_page_say(mut s, freemix.ui.guide_text("", ""), false) }
+
+priv fn score_page_runs(s: ScorePageState) -> bool { s.data.role is .Some(r) && r.allows_transition() }
+
+priv fn score_page_edits(s: ScorePageState) -> bool { s.data.role is .Some(r) && r.allows_edit() }
+
+// ---- What is on screen ---------------------------------------------------
+
+/// The fields of the chosen title, while they are current.
+priv fn score_page_fields(s: ScorePageState) -> Option<freemix.titles.TitleFieldSet> {
+    let .Some(state) = s.data.title else { return .None }
+    if state.input.value != s.title { return .None }
+    freemix.ui.scoreboard_desk_fields(state)
+}
+
+/// What a part's field holds, and the revision that last changed it.
+priv fn score_page_saved(s: ScorePageState, part: freemix.titles.ScoreboardPart) -> Option<(str, u64)> {
+    let fields = score_page_fields(s)?
+    let id = freemix.titles.scoreboard_desk_field(fields, part)?
+    .Some((fields.value_text(id) ?? "", fields.field_revision(id) ?? 0))
+}
+
+priv fn score_page_draft(s: ScorePageState, part: freemix.titles.ScoreboardPart) -> Option<u64> {
+    for i in 0..s.drafts.len() { if s.drafts[i].part == part { return .Some(i) } }
+    .None
+}
+
+/// The text of a part: typed over saved.
+priv fn score_page_text(s: ScorePageState, part: freemix.titles.ScoreboardPart) -> str {
+    if score_page_draft(s, part) is .Some(i) { return s.drafts[i].text.clone() }
+    if score_page_saved(s, part) is .Some(saved) { saved.0 } else { "" }
+}
+
+priv fn score_page_preset(s: ScorePageState) -> freemix.titles.ScoreboardPreset {
+    if s.preset is .Some(preset) { return preset }
+    if score_page_fields(s) is .Some(fields) { freemix.titles.scoreboard_desk_preset(fields) } else { .Basketball }
+}
+
+/// The game clock: the one chosen here, else the one the title notes, else
+/// the show's only timer.
+priv fn score_page_clock(s: ScorePageState) -> Option<freemix.protocol.ClockDeskRow> {
+    let .Some(rows) = s.data.clocks else { return .None }
+    let noted = if score_page_saved(s, .Clock) is .Some(saved) { saved.0 } else { "" }
+    for row in rows { if s.clock != 0 && row.definition.clock == s.clock { return .Some(row.clone()) } }
+    for row in rows { if !noted.is_empty() && row.definition.name == noted { return .Some(row.clone()) } }
+    // A noted clock that is gone is not replaced by a guess.
+    if !noted.is_empty() { return .None }
+    let timers = rows.filter { row => freemix.ui.scoreboard_clock_fits(row) }
+    if timers.len() == 1 { .Some(timers[0].clone()) } else { .None }
+}
+
+priv fn score_page_seen(s: ScorePageState) -> ScoreSeen {
+    let seen = ScoreSeen { title: s.title }
+    if score_page_clock(s) is .Some(row) {
+        seen.clock = row.definition.clock
+        seen.fingerprint = row.fingerprint
+        seen.running = row.state is .Running
+    }
+    seen
+}
+
+priv fn score_page_unsaved(s: ScorePageState) -> bool { !s.drafts.is_empty() }
+
+// ---- Typing and choosing -------------------------------------------------
+
+priv fn score_page_choose(mut s: ScorePageState, title: u64) {
+    if title == s.title { return }
+    s.again = 0
+    if score_page_unsaved(s) { return score_page_say(mut s, freemix.ui.guide_text("Save or discard the typed changes first.", "Guarda o descarta antes los cambios escritos.")) }
+    s.title = title
+    s.preset = .None
+    s.clock = 0
+    score_page_hush(mut s)
+}
+
+/// Records what a field now reads. Sends nothing.
+priv fn score_page_typed(mut s: ScorePageState, part: freemix.titles.ScoreboardPart, text: str) {
+    let .Some(saved) = score_page_saved(s, part) else { return }
+    if score_page_draft(s, part) is .Some(i) {
+        s.drafts[i].text = text.clone()
+        if text == saved.0 { let _ = s.drafts.try_remove(i) }
+    } else if text != saved.0 { s.drafts.push(ScoreDraft { part, revision: saved.1, text: text.clone() }) }
+}
+
+// ---- Following the session -----------------------------------------------
+
+priv fn score_page_unsure(mut s: ScorePageState) {
+    let .Some(flight) = s.flight.take() else { return }
+    s.doubt = .Some(move flight)
+    score_page_hush(mut s)
+}
+
+priv fn score_page_home(a: freemix.protocol.ServerIdentity, b: freemix.protocol.ServerIdentity) -> bool {
+    a.engine_id == b.engine_id && a.project_id == b.project_id && a.log_id == b.log_id
+}
+
+// A draft follows a field nobody else changed. If somebody did, it conflicts.
+priv fn score_page_rebase(mut s: ScorePageState) {
+    if score_page_fields(s).is_none() { return }
+    let kept: Vec<ScoreDraft> = []
+    for d in s.drafts {
+        let .Some(saved) = score_page_saved(s, d.part) else {
+            score_page_say(mut s, freemix.ui.guide_text("A field with typed text was removed.", "Se quitó un campo con texto escrito."))
+            continue
+        }
+        if saved.0 == d.text { continue }
+        let next = d.clone()
+        next.conflict = saved.1 != d.revision
+        kept.push(move next)
+    }
+    s.drafts = move kept
+}
+
+/// Follows both sessions. Call once per pass, before anything else.
+priv fn score_page_sync(mut s: ScorePageState, data: ScorePageData, view: freemix.studio_admin.OutputView, now_ms: u64) {
+    s.now_ms = now_ms
+    if s.data.epoch != data.epoch || (s.data.online && !data.online) {
+        score_page_unsure(mut s)
+        s.again = 0
+        s.landed = 0
+    }
+    if s.data.server is .Some(old) && data.server is .Some(new) && !score_page_home(old, new) {
+        // Numbers of another show mean nothing in this one.
+        let lost = score_page_unsaved(s)
+        s.drafts = []
+        s.title = 0
+        s.clock = 0
+        s.preset = .None
+        if lost { score_page_say(mut s, freemix.ui.guide_text("This is another show now, so the typed changes were dropped.", "Es otro proyecto, así que se descartaron los cambios escritos.")) }
+    }
+    if s.data != data {
+        let server = s.data.server.clone()
+        s.data = data.clone()
+        // Kept while offline, to know whether the same show comes back.
+        if s.data.server.is_none() { s.data.server = server }
+        score_page_rebase(mut s)
+    }
+    if s.data.titles is .Some(titles) {
+        let title = s.title
+        if !(titles.any { row => row.input.value == title }) {
+            if s.title != 0 && score_page_unsaved(s) { score_page_say(mut s, freemix.ui.guide_text("The title was removed, and the typed changes with it.", "Se quitó el título, y con él los cambios escritos.")) }
+            s.drafts = []
+            s.clock = 0
+            s.preset = .None
+            s.title = if titles.is_empty() { 0 } else { titles[0].input.value }
+        }
+    }
+    s.show = score_page_show(view, s.title)
+    if s.again != 0 && now_ms >= s.again_until { s.again = 0 }
+    if s.flight is .Some(flight) && now_ms.saturating_sub(flight.at_ms) >= SCORE_WAIT_MS { score_page_unsure(mut s) }
+}
+
+// ---- Planning ------------------------------------------------------------
+
+/// Why no command can be sent now, or "".
+priv fn score_page_blocked(s: ScorePageState) -> freemix.ui.GuideText {
+    if !s.data.online { return if s.data.problem.en.is_empty() { freemix.ui.guide_text("Waiting for the server.", "Esperando al servidor.") } else { s.data.problem.clone() } }
+    if s.flight.is_some() { return freemix.ui.guide_text("Waiting for the last change.", "Esperando el último cambio.") }
+    if s.doubt.is_some() { return freemix.ui.guide_text("Repeat or dismiss the last change first.", "Repite u olvida antes el último cambio.") }
+    if s.data.revision < s.landed { return freemix.ui.guide_text("Waiting for the last change.", "Esperando el último cambio.") }
+    freemix.ui.guide_text("", "")
+}
+
+/// Why the title's fields cannot be edited now, or "".
+priv fn score_page_uneditable(s: ScorePageState) -> freemix.ui.GuideText {
+    let why = score_page_blocked(s)
+    if !why.en.is_empty() { return why }
+    if !score_page_edits(s) { return freemix.ui.guide_text("Only graphics or an administrator can change the score. An operator runs the clock.", "Solo gráficos o un administrador puede cambiar el marcador. Un operador maneja el reloj.") }
+    // Where the title is shown comes from the window's own session.
+    if !s.show.online { return freemix.ui.guide_text("Waiting for the server.", "Esperando al servidor.") }
+    if s.show.locked { return score_page_reason("project_locked") }
+    if s.title == 0 { return freemix.ui.guide_text("This show has no titles.", "Este proyecto no tiene títulos.") }
+    if s.data.fault is .Some(fault) { return score_page_reason(if fault is .NotReady { "title_not_ready" } else { "unknown_title" }) }
+    let .Some(fields) = score_page_fields(s) else { return freemix.ui.guide_text("Loading the title.", "Cargando el título.") }
+    if !freemix.titles.is_scoreboard_title(fields) {
+        return freemix.ui.guide_text("This title is not a scoreboard. Its template needs one field \"Home score\" and one \"Away score\".",
+            "Este título no es un marcador. Su plantilla necesita un campo \"Puntos local\" y uno \"Puntos visitante\".")
+    }
+    freemix.ui.scoreboard_air_refusal(s.show.air) ?? freemix.ui.guide_text("", "")
+}
+
+priv fn score_page_step(tag: i64) -> Option<(freemix.titles.TeamSide, i64)> {
+    match tag {
+        SB_HOME_LESS => .Some((.Home, -1)), SB_HOME_ONE => .Some((.Home, 1)), SB_HOME_TWO => .Some((.Home, 2)), SB_HOME_THREE => .Some((.Home, 3)),
+        SB_AWAY_LESS => .Some((.Away, -1)), SB_AWAY_ONE => .Some((.Away, 1)), SB_AWAY_TWO => .Some((.Away, 2)), SB_AWAY_THREE => .Some((.Away, 3)),
+        _ => .None,
+    }
+}
+
+// The typed fields as scoreboard actions.
+priv fn score_page_form(s: ScorePageState) -> Result<Vec<freemix.titles.ScoreboardAction>, freemix.ui.GuideText> {
+    let out: Vec<freemix.titles.ScoreboardAction> = []
+    for d in s.drafts {
+        let name = freemix.ui.scoreboard_part_name(d.part)
+        if d.conflict {
+            return .Err(freemix.ui.guide_text("${name.en}: another operator changed it. Discard your text and look again.", "${name.es}: otro operador lo cambió. Descarta tu texto y revisa."))
+        }
+        let typed = d.text.trim().clone()
+        let number = freemix.ui.scoreboard_digits(typed, 4)
+        let home = d.part is .HomeName | .HomeShort | .HomeScore
+        let side: freemix.titles.TeamSide = if home { .Home } else { .Away }
+        match d.part {
+            .HomeName | .AwayName => out.push(.SetTeamName { side, name: typed }),
+            .HomeShort | .AwayShort => out.push(.SetAbbreviation { side, abbreviation: typed }),
+            .HomeScore | .AwayScore => {
+                let .Some(score) = number else { return .Err(freemix.ui.guide_text("${name.en}: enter a whole number.", "${name.es}: escribe un número entero.")) }
+                out.push(.SetScore { side, score: score.to_u32() })
+            }
+            .Period => {
+                let period: Option<u16> = freemix.titles.scoreboard_desk_period(.Text(typed))
+                let .Some(n) = period else { return .Err(freemix.ui.guide_text("Enter the period's number.", "Escribe el número del periodo.")) }
+                out.push(.SetPeriod { period: n })
+            }
+            .Clock => {},
+        }
+    }
+    if out.is_empty() { return .Err(freemix.ui.guide_text("There are no typed changes.", "No hay cambios escritos.")) }
+    .Ok(move out)
+}
+
+priv fn score_page_clock_plan(s: ScorePageState, tag: i64) -> Result<ScoreAct, freemix.ui.GuideText> {
+    if !score_page_runs(s) { return .Err(freemix.ui.guide_text("Only an operator or administrator can run the clock.", "Solo un operador o administrador puede manejar el reloj.")) }
+    let .Some(row) = score_page_clock(s) else {
+        return .Err(if s.data.clocks.is_none() { freemix.ui.guide_text("Reading the clocks.", "Leyendo los relojes.") } else { freemix.ui.guide_text("Choose the game clock first.", "Elige antes el reloj del partido.") })
+    }
+    let operation: freemix.protocol.ClockDeskOperation = match tag {
+        SB_START => .Start, SB_PAUSE => .Pause, SB_RESET => .Reset,
+        SB_MINUTE_LESS => .Adjust { delta_ms: -60_000 }, SB_SECOND_LESS => .Adjust { delta_ms: -1_000 },
+        SB_SECOND_MORE => .Adjust { delta_ms: 1_000 }, SB_MINUTE_MORE => .Adjust { delta_ms: 60_000 },
+        _ => {
+            let .Some(value_ms) = freemix.ui.scoreboard_time(s.time) else {
+                return .Err(freemix.ui.guide_text("Enter a time such as 90, 12:30 or 0:09.5.", "Escribe un tiempo como 90, 12:30 o 0:09,5."))
+            }
+            .Set { value_ms }
+        }
+    }
+    match freemix.ui.scoreboard_clock_command(row, operation) { .Ok(command) => .Ok(.Clock { command }), .Err(why) => .Err(why) }
+}
+
+/// The command behind a control, or why it is off.
+priv fn score_page_plan(s: ScorePageState, tag: i64) -> Result<ScoreAct, freemix.ui.GuideText> {
+    let why = score_page_blocked(s)
+    if !why.en.is_empty() { return .Err(why) }
+    if tag >= SB_START && tag <= SB_SET { return score_page_clock_plan(s, tag) }
+    why = score_page_uneditable(s)
+    if !why.en.is_empty() { return .Err(why) }
+    let .Some(state) = s.data.title else { return .Err(freemix.ui.guide_text("Loading the title.", "Cargando el título.")) }
+    if tag == SB_BIND {
+        let .Some(row) = score_page_clock(s) else { return .Err(freemix.ui.guide_text("Choose the game clock first.", "Elige antes el reloj del partido.")) }
+        return match freemix.ui.scoreboard_desk_bind(state, s.show.air, row.definition.name) { .Ok(command) => .Ok(.Title { command }), .Err(off) => .Err(off) }
+    }
+    let actions: Vec<freemix.titles.ScoreboardAction> = []
+    if tag == SB_SAVE { actions = score_page_form(s)? }
+    else if !s.drafts.is_empty() {
+        // A step under typed text would leave the operator two scores to read.
+        return .Err(freemix.ui.guide_text("Save or discard the typed changes first.", "Guarda o descarta antes los cambios escritos."))
+    } else if score_page_step(tag) is .Some(step) { actions.push(.AdjustScore { side: step.0, delta: step.1 }) }
+    else {
+        match tag {
+            SB_ZERO => actions.push(.ResetScores),
+            SB_PERIOD_LESS => actions.push(.AdjustPeriod { delta: -1 }),
+            SB_PERIOD_MORE => actions.push(.NextPeriod),
+            _ => return .Err(freemix.ui.guide_text("", "")),
+        }
+    }
+    match freemix.ui.scoreboard_desk_command(state, s.show.air, score_page_preset(s), actions) { .Ok(command) => .Ok(.Title { command }), .Err(off) => .Err(off) }
+}
+
+/// Why the change in doubt cannot be repeated, or "".
+priv fn score_page_unrepeatable(s: ScorePageState) -> freemix.ui.GuideText {
+    let .Some(doubt) = s.doubt else { return freemix.ui.guide_text("No change is in doubt.", "Ningún cambio está en duda.") }
+    if !s.data.online { return freemix.ui.guide_text("Waiting for the server.", "Esperando al servidor.") }
+    if !(s.data.server is .Some(now) && score_page_home(now, doubt.server)) { return freemix.ui.guide_text("The show was replaced. Dismiss this change.", "El proyecto se reemplazó. Olvida este cambio.") }
+    if !(if doubt.order.act is .Clock { .. } { score_page_runs(s) } else { score_page_edits(s) }) { return score_page_reason("permission_denied") }
+    freemix.ui.guide_text("", "")
+}
+
+/// Whether a control does something now.
+priv fn score_page_enabled(s: ScorePageState, tag: i64) -> bool {
+    match tag {
+        SB_REFRESH => true,
+        SB_DISCARD => !s.drafts.is_empty() && s.flight.is_none(),
+        SB_REPEAT => score_page_unrepeatable(s).en.is_empty(),
+        SB_DISMISS => s.doubt.is_some() && s.data.online,
+        _ => score_page_plan(s, tag).is_ok(),
+    }
+}
+
+// ---- Presses and answers -------------------------------------------------
+
+/// Presses a control of the picture the operator saw. If the title or the
+/// clock is now another one, nothing is sent. Refresh is the host's to do.
+priv fn score_page_press(mut s: ScorePageState, tag: i64, seen: ScoreSeen) -> Option<ScoreOrder> {
+    let again = s.again
+    s.again = 0
+    match tag {
+        SB_REFRESH => return .None,
+        SB_REPEAT => {
+            if !score_page_enabled(s, tag) { return .None }
+            let .Some(doubt) = s.doubt.take() else { return .None }
+            score_page_hush(mut s)
+            let order = ScoreOrder { again: true, ..doubt.order.clone() }
+            s.flight = .Some(ScoreFlight { order: order.clone(), at_ms: s.now_ms, ..doubt })
+            return .Some(order)
+        }
+        SB_DISMISS | SB_DISCARD => {
+            if !score_page_enabled(s, tag) { return .None }
+            if tag == SB_DISMISS { s.doubt = .None } else { s.drafts = [] }
+            score_page_hush(mut s)
+            return .None
+        }
+        _ => {}
+    }
+    let now = score_page_seen(s)
+    // Start and Pause are about the state that was on screen.
+    let same = if tag >= SB_START && tag <= SB_BIND { seen == now } else { seen.title == now.title }
+    if !same {
+        score_page_say(mut s, freemix.ui.guide_text("The scoreboard changed. Look again before pressing.", "El marcador cambió. Revisa antes de pulsar."))
+        return .None
+    }
+    let act = match score_page_plan(s, tag) {
+        .Ok(act) => act,
+        .Err(why) => {
+            if !why.en.is_empty() { score_page_say(mut s, why) }
+            return .None
+        }
+    }
+    // One press more for what one press more cannot bring back.
+    if (tag == SB_ZERO || (tag == SB_RESET && now.running)) && again != tag {
+        s.again = tag
+        s.again_until = s.now_ms.saturating_add(SCORE_AGAIN_MS)
+        return .None
+    }
+    let .Some(server) = s.data.server.clone() else { return .None }
+    score_page_hush(mut s)
+    s.tokens += 1
+    let order = ScoreOrder { token: s.tokens, act }
+    s.flight = .Some(ScoreFlight { order: order.clone(), server, form: if tag == SB_SAVE { s.drafts.clone() } else { [] }, at_ms: s.now_ms })
+    .Some(order)
+}
+
+/// Reports what became of an order. False: late or unknown.
+priv fn score_page_answer(mut s: ScorePageState, token: u64, outcome: PluginDeskOutcome) -> bool {
+    if !(s.flight is .Some(held) && held.order.token == token) { return false }
+    if outcome == .Unknown {
+        score_page_unsure(mut s)
+        return true
+    }
+    let .Some(flight) = s.flight.take() else { return false }
+    match outcome {
+        .Accepted { revision } => {
+            s.landed = std.num.max(s.landed, revision)
+            // What was typed since then stays.
+            s.drafts = s.drafts.filter { d => !flight.form.any({ sent => sent.part == d.part && sent.text == d.text }) }
+            score_page_say(mut s, freemix.ui.guide_text("Done.", "Hecho."), false)
+        }
+        .Stale => score_page_say(mut s, score_page_reason("title_revision_conflict")),
+        .Refused { issue } => {
+            // Refused at the door, which says nothing about the first time.
+            let door = issue == "resource_exhausted" || issue == "permission_denied" || issue == "forbidden"
+            score_page_say(mut s, if flight.order.again && !door { score_page_reason("repeat_refused") } else { score_page_reason(issue) })
+            if flight.order.again && door { s.doubt = .Some(move flight) }
+        }
+        .Unsent => {
+            score_page_say(mut s, freemix.ui.guide_text("Not sent. Try again.", "No se envió. Inténtalo otra vez."))
+            if flight.order.again { s.doubt = .Some(move flight) }
+        }
+        .Unknown => {}
+    }
+    true
+}
+
+/// Asked before the window closes. True: keep it open this once.
+priv fn score_page_keep_open(mut s: ScorePageState, now_ms: u64) -> bool {
+    let open = s.flight.is_some() || s.doubt.is_some()
+    if (!open && !score_page_unsaved(s)) || now_ms < s.leave_until { return false }
+    s.leave_until = now_ms.saturating_add(SCORE_AGAIN_MS)
+    score_page_say(mut s, if open { freemix.ui.guide_text("The last change may or may not have been made. Close again to leave.", "El último cambio puede haberse hecho o no. Cierra otra vez para salir.") }
+        else { freemix.ui.guide_text("Typed changes are not saved. Close again to lose them.", "Hay cambios escritos sin guardar. Cierra otra vez para perderlos.") })
+    true
+}

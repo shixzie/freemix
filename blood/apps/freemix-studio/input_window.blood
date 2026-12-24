@@ -42,6 +42,7 @@ priv struct InputPage {
     clip: ClipPanel
     // In tag order from IN_FIRST to IN_IMPORT.
     buttons: Vec<Ref>
+    freeze: Ref
     feedback: TextLine
     hint: TextLine
     shown: Vec<u64> = []
@@ -86,7 +87,8 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit }
             name: text_line(root, 76.0, y, 234.0), group: text_line(root, 316.0, y, 104.0),
             color: text_line(root, 426.0, y, 70.0), state: text_line(root, 500.0, y, 160.0) })
     }
-    let detail = text_line(root, 20.0, 271.0, 640.0, true)
+    let detail = text_line(root, 20.0, 271.0, 520.0, true)
+    let freeze = push_button(root, picks, "Freeze", IN_FREEZE, spot(543.0, 265.0, 121.0, 28.0))
     let name = input_field(root, "Input name", "Name shown to every operator. / Nombre visible para todos.", 20.0, 295.0, 228.0)
     made.push((IN_RENAME, push_button(root, picks, "Rename", IN_RENAME, spot(250.0, 292.0, 90.0, 28.0))))
     let category = picker<u64>(root, "Input category", "Category for this input. / Categoría de esta entrada.", 340.0, 293.0, 210.0)
@@ -110,7 +112,7 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit }
     fill_picker(mut kind, [("bars", "Color bars"), ("solid", "Solid color"), ("media", "Movie or audio"), ("image", "Still image"),
         ("device", "Capture device"), ("system-audio", "System audio"), ("network", "Network stream"), ("replay", "Replay deck"),
         ("sequence", "Image sequence"), ("slideshow", "Slideshow: folder"), ("slides", "Slideshow: images"),
-        ("program-feed", "Program feed"), ("preview-feed", "Preview feed")].to_vec())
+        ("program-feed", "Program feed"), ("preview-feed", "Preview feed"), ("scene", "Scene")].to_vec())
     let source = input_field(lower, "Source value", "File, folder, device key, stream address, color or tone. / Archivo, carpeta, dispositivo, dirección, color o tono.",
         198.0, 443.0, 461.0)
     let new_name = input_field(lower, "New input name", "Required to add. Optional for a duplicate. / Obligatorio al añadir.", 20.0, 474.0, 208.0)
@@ -145,7 +147,7 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit }
     OutputKit.speak(replace, words("Replace source of selected input"))
     OutputKit.speak(buttons[(IN_GROUP_REMOVE - IN_FIRST).to_u64()], words("Remove category"))
     InputPage { faces, root, summary, filter, selection, lines, detail, name, category, color, group, group_name, kind, source,
-        new_name, new_id, files, images, lower, views, clip, buttons, feedback, hint }
+        new_name, new_id, files, images, lower, views, clip, buttons, freeze, feedback, hint }
 }
 
 // Text too long for the buffer becomes a line break, which no setting accepts.
@@ -446,6 +448,9 @@ priv fn paint_inputs(mut p: InputPage, view: freemix.studio_admin.OutputView, no
         OutputKit.title(p.buttons[(IN_PAUSE - IN_FIRST).to_u64()], words(guide_label(if input.lifecycle.paused { "Resume" } else { "Pause" }, p.lang)))
         OutputKit.title(p.buttons[(IN_CLOSE - IN_FIRST).to_u64()], words(guide_label(if input.lifecycle.closed { "Reopen" } else { "Close" }, p.lang)))
     } else { tool_line(mut p.detail, if view.catalogue.is_empty() { "This show has no inputs" } else { "No input selected" }) }
+    let frozen = view.frozen_inputs.contains(p.loaded)
+    OutputKit.title(p.freeze, words(guide_label(if frozen { "Unfreeze" } else { "Freeze" }, p.lang)))
+    OutputKit.enable(p.freeze, current && plan_input(view, form, IN_FREEZE).is_ok())
     OutputKit.title(p.buttons[(IN_REMOVE - IN_FIRST).to_u64()], words(guide_label(if p.confirm > 0 && !replacing { "Confirm" } else { "Remove" }, p.lang)))
     OutputKit.title(p.buttons[(IN_REPLACE - IN_FIRST).to_u64()], words(guide_label(if replacing { "Confirm" } else { "Replace" }, p.lang)))
     OutputKit.title(p.buttons[(IN_GROUP_SAVE - IN_FIRST).to_u64()], words(guide_label(if form.group == 0 { "Add category" } else { "Rename" }, p.lang)))
@@ -488,7 +493,11 @@ priv fn neighbor_inputs(view: freemix.studio_admin.OutputView, filter: InputFilt
 
 priv fn input_hint(p: InputPage, view: freemix.studio_admin.OutputView, form: InputForm, dirty: bool) -> str needs { OutputKit } {
     if !view.online { return "Waiting for the daemon." }
-    if view.edit_refusal is .Some(reason) { return "Read-only: ${reason}" }
+    // An operator cannot edit, but can freeze: say first why that failed.
+    let refused = freeze_refusal_text(input_freeze_state(view, p.loaded))
+    if view.edit_refusal is .Some(reason) {
+        return if refused is .Some(why) { why.pick(p.lang) } else { "Read-only: ${reason}" }
+    }
     if p.confirm > 0 { return confirm_hint(p.confirm_for) }
     if p.conflict { return "Another operator changed or removed this input. Reload to see its saved settings." }
     if !p.local.is_empty() { return p.local.clone() }
@@ -496,6 +505,7 @@ priv fn input_hint(p: InputPage, view: freemix.studio_admin.OutputView, form: In
         if form.draft.name != p.base.name && plan_input(view, form, IN_RENAME) is .Err(why) { return why }
         return "Rename, Set category and Set color each save one change. Reload discards them."
     }
+    if refused is .Some(why) { return why.pick(p.lang) }
     if selected(p.views) == .Some(true) { return clip_hint(p.clip, view, p.loaded) }
     if form.group_conflict { return "This category changed. Reload before editing it." }
     if form.group_name != p.group_base && plan_input(view, form, IN_GROUP_SAVE) is .Err(why) { return why }
@@ -513,7 +523,7 @@ priv fn input_button(mut p: InputPage, view: freemix.studio_admin.OutputView, ta
     let armed = p.confirm_for.take()
     p.confirm = 0
     // Selection is applied by the next sync, which protects unsaved changes.
-    if tag >= IN_ROW {
+    if tag >= IN_ROW && tag != IN_FREEZE {
         if p.shown.get_cloned((tag - IN_ROW).to_u64()) is .Some(id) { pick_value(p.selection, id) }
         return .None
     }

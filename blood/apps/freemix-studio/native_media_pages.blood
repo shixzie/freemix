@@ -1,10 +1,9 @@
 namespace freemix_studio_main
 
-// The Keyframes, Guests, Replay Angles, Virtual Set, Plugins and Devices pages
-// in the Outputs window, without AppKit. Each has a connection of its own beside the window's session, so
-// each has its own worker and two channels.
+// Pages with independent sessions in the Outputs window. A worker owns
+// each connection. The main thread never waits for room in a channel.
 
-/// The channels of the seven workers, all owned by `run_outputs_window`.
+/// The channels owned by `run_outputs_window`.
 priv struct MediaWires {
     key_jobs: std.sync.Channel<KeyframesJob>
     key_frames: std.sync.Channel<KeyframesFrame>
@@ -20,6 +19,14 @@ priv struct MediaWires {
     plugin_frames: std.sync.Channel<PluginLinkFrame>
     device_jobs: std.sync.Channel<DevicesAsk>
     device_replies: std.sync.Channel<DevicesReply>
+    clock_jobs: std.sync.Channel<ClockLinkJob>
+    clock_frames: std.sync.Channel<ClockLinkFrame>
+    mic_jobs: std.sync.Channel<MicLinkJob>
+    mic_frames: std.sync.Channel<MicLinkFrame>
+    score_jobs: std.sync.Channel<ScoreLinkJob>
+    score_frames: std.sync.Channel<ScoreLinkFrame>
+    settings: SettingsWires
+    author: AuthorChannels
 }
 
 priv fn new_media_wires() -> MediaWires {
@@ -31,6 +38,10 @@ priv fn new_media_wires() -> MediaWires {
         virtual_jobs: std.sync.Channel.new<VsJob>(VIRTUAL_SET_JOB_ROOM), virtual_frames: std.sync.Channel.new<VsFrame>(VIRTUAL_SET_FRAME_ROOM),
         plugin_jobs: std.sync.Channel.new<PluginLinkJob>(PLUGIN_JOB_ROOM), plugin_frames: std.sync.Channel.new<PluginLinkFrame>(PLUGIN_FRAME_ROOM),
         device_jobs: std.sync.Channel.new<DevicesAsk>(DP_ROOM), device_replies: std.sync.Channel.new<DevicesReply>(DP_ROOM),
+        clock_jobs: std.sync.Channel.new<ClockLinkJob>(CLOCK_JOB_ROOM), clock_frames: std.sync.Channel.new<ClockLinkFrame>(CLOCK_FRAME_ROOM),
+        mic_jobs: std.sync.Channel.new<MicLinkJob>(MIC_JOB_ROOM), mic_frames: std.sync.Channel.new<MicLinkFrame>(MIC_FRAME_ROOM),
+        score_jobs: std.sync.Channel.new<ScoreLinkJob>(SCORE_JOB_ROOM), score_frames: std.sync.Channel.new<ScoreLinkFrame>(SCORE_FRAME_ROOM),
+        settings: new_settings_wires(), author: new_author_channels(),
     }
 }
 
@@ -49,22 +60,34 @@ priv fn media_hang_up(w: MediaWires) {
     w.virtual_jobs.close()
     w.plugin_jobs.close()
     w.device_jobs.close()
+    w.clock_jobs.close()
+    w.mic_jobs.close()
+    w.score_jobs.close()
+    settings_hang_up(w.settings)
+    author_hang_up(w.author)
 }
 
-/// Call after the workers have ended: drops the frames of the Virtual Set and
-/// Plugins pages that nobody took, and what the plugins said. The last answers
-/// of the Devices page still count: see `devices_unsettled`.
+/// Call after joining the workers. A last receipt can still settle a change.
+/// The authoring pages have `author_desks_end`.
 priv fn media_desks_end(mut n: NativeState, w: MediaWires) {
-    while w.virtual_frames.try_recv() is .Ok(_) {}
+    keyframes_port_end(mut n.keys, w.key_frames)
+    virtual_set_port_end(mut n.virtual, w.virtual_frames)
     plugin_mount_end(mut n.plugins, w.plugin_frames)
     devices_end(mut n.devices, w.device_replies)
+    // Always drain all of these, even if an earlier change was lost.
+    let clock = clock_mount_end(mut n.clocks, w.clock_frames)
+    let mic = mic_mount_end(mut n.mics, w.mic_frames)
+    let score = score_mount_end(mut n.scoreboard, w.score_frames)
+    let settings = settings_mount_end(mut n.settings, w.settings)
+    n.unconfirmed = n.unconfirmed || media_changes_uncertain(n) || clock.is_some() || mic || score || settings
 }
 
 /// Call after the workers have ended, and `guest_mount_end` and
-/// `media_desks_end` took what was left.
+/// `media_desks_end` and `author_desks_end` took what was left.
 priv fn media_release(move w: MediaWires) {
     let MediaWires { key_jobs, key_frames, guest_jobs, guest_frames, quad_orders, quad_events, voice_jobs, voice_frames,
-        virtual_jobs, virtual_frames, plugin_jobs, plugin_frames, device_jobs, device_replies } = move w
+        virtual_jobs, virtual_frames, plugin_jobs, plugin_frames, device_jobs, device_replies,
+        clock_jobs, clock_frames, mic_jobs, mic_frames, score_jobs, score_frames, settings, author } = move w
     std.sync.Channel.release(move key_jobs)
     std.sync.Channel.release(move key_frames)
     std.sync.Channel.release(move guest_jobs)
@@ -79,6 +102,14 @@ priv fn media_release(move w: MediaWires) {
     std.sync.Channel.release(move plugin_frames)
     std.sync.Channel.release(move device_jobs)
     std.sync.Channel.release(move device_replies)
+    std.sync.Channel.release(move clock_jobs)
+    std.sync.Channel.release(move clock_frames)
+    std.sync.Channel.release(move mic_jobs)
+    std.sync.Channel.release(move mic_frames)
+    std.sync.Channel.release(move score_jobs)
+    std.sync.Channel.release(move score_frames)
+    settings_wires_release(move settings)
+    author_release(move author)
 }
 
 // ---- Replay Angles -------------------------------------------------------
@@ -147,16 +178,32 @@ priv fn media_names(view: freemix.studio_admin.OutputView) -> Vec<(u64, str)> { 
 /// Show it: it says so. The next try counts for a few seconds, and then asks
 /// about the next page, so nothing is lost that was not on screen.
 priv fn media_keep_open(mut n: NativeState, now: u64) -> Option<WindowPage> {
+    let now_ms = now / 1_000_000
     let asked: WindowPage = if mixer_desk_keep_open(mut n.mixer, now) { .Mixer } else if media_keep_keys(mut n, now) { .Keyframes } else if virtual_set_keep_open(mut n.virtual, now) { .VirtualSet }
-        else if media_keep_plugins(mut n, now) { .Plugins } else if media_keep_devices(mut n, now) { .Devices } else { return .None }
+        else if media_keep_plugins(mut n, now) { .Plugins } else if media_keep_devices(mut n, now) { .Devices }
+        else if clock_page_keep_open(mut n.clocks.state, now_ms) { .Clocks }
+        else if now >= n.mics_until && mic_mount_keep_open(mut n.mics) { n.mics_until = now.saturating_add(CONFIRM_NS); .Mics }
+        else if score_page_keep_open(mut n.scoreboard.state, now_ms) { .Scoreboard }
+        else if settings_mount_keep_open(mut n.settings, now) { .Settings }
+        else { return .None }
     // Whoever agreed for one page still agrees when the others are done.
-    let until = now.saturating_add(CONFIRM_NS)
+    media_extend(mut n, now, now.saturating_add(CONFIRM_NS))
+    .Some(asked)
+}
+
+/// Keeps what was agreed to for these pages until `until`, while the window
+/// asks about another page. What has run out is asked again.
+priv fn media_extend(mut n: NativeState, now: u64, until: u64) {
+    let now_ms = now / 1_000_000
     if now < n.mixer.patch.leave_until { n.mixer.patch.leave_until = until }
     if now < n.leave_until { n.leave_until = until }
     if now < n.virtual.leave_until { n.virtual.leave_until = until }
     if now < n.plugins_until { n.plugins_until = until }
     if now < n.devices_until { n.devices_until = until }
-    .Some(asked)
+    if now < n.mics_until { n.mics_until = until }
+    if now_ms < n.clocks.state.leave_until { n.clocks.state.leave_until = until / 1_000_000 }
+    if now_ms < n.scoreboard.state.leave_until { n.scoreboard.state.leave_until = until / 1_000_000 }
+    if now < n.settings.leave_until { n.settings.leave_until = until }
 }
 
 priv fn media_keep_plugins(mut n: NativeState, now: u64) -> bool {
@@ -189,7 +236,15 @@ priv fn media_reported(n: NativeState, page: WindowPage) -> bool {
         .Quad => n.quad.picture.is_some() || n.quad.status.is_some() || !n.quad.why.is_empty(),
         .VirtualSet => virtual_set_reported(n.virtual),
         .Plugins => media_plugins_reported(n.plugins),
-        _ => true,
+        .Clocks => clock_mount_reported(n.clocks),
+        .Mics => mic_mount_reported(n.mics),
+        .Scoreboard => {
+            let data = n.scoreboard.data
+            !data.problem.en.is_empty() || (data.online && data.titles.is_some() && data.clocks.is_some() &&
+                (n.scoreboard.state.title == 0 || data.title.is_some() || data.fault.is_some()))
+        },
+        .Settings => settings_mount_reported(n.settings),
+        _ => author_reported(n.author, page),
     }
 }
 

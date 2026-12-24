@@ -1,0 +1,242 @@
+namespace freemix_studio_main
+
+// What the project picker says, in every shipped language.
+
+priv fn picker_launcher_refusal(refusal: freemix.studio.LauncherRefusal) -> freemix.ui.GuideText {
+    freemix.ui.guide_text(match refusal {
+        .Working => "Another project operation is running.",
+        .ProjectLive => "This project is live. Stop it first.",
+        .AnotherLive => "A project is live. Stop it first.",
+        .NothingChosen => "Open or create a project first.",
+        .MediaMissing => "Media files are missing. Relink them, or accept that below the list.",
+        .NoRecentList => "Studio was started without a recent list.",
+        .SameProject => "The destination is the project itself.",
+    }, match refusal {
+        .Working => "Hay otra operación de proyecto en curso.",
+        .ProjectLive => "Este proyecto está en directo. Detenlo antes.",
+        .AnotherLive => "Hay un proyecto en directo. Detenlo antes.",
+        .NothingChosen => "Abre o crea antes un proyecto.",
+        .MediaMissing => "Faltan archivos. Vuelve a enlazarlos o acéptalo debajo de la lista.",
+        .NoRecentList => "Studio se inició sin una lista de recientes.",
+        .SameProject => "El destino es el propio proyecto.",
+    })
+}
+
+/// The message and the button of a file panel.
+priv fn picker_panel_words(ask: ProjectPickerAsk) -> (freemix.ui.GuideText, freemix.ui.GuideText) {
+    let create = freemix.ui.guide_text("Create", "Crear")
+    match ask {
+        .NewAt => (freemix.ui.guide_text("Where to create the new project", "Dónde crear el proyecto nuevo"), create),
+        .TemplateFrom => (freemix.ui.guide_text("Choose the .freemix folder to use as a template", "Elige la carpeta .freemix que servirá de plantilla"),
+            freemix.ui.guide_text("Use as Template", "Usar como plantilla")),
+        .TemplateTo { .. } => (freemix.ui.guide_text("Where to create the project from this template", "Dónde crear el proyecto a partir de esta plantilla"), create),
+        .OpenAt => (freemix.ui.guide_text("Choose a .freemix project folder", "Elige una carpeta de proyecto .freemix"), freemix.ui.guide_text("Open", "Abrir")),
+        .SaveAsTo { .. } => (freemix.ui.guide_text("Copy the project and its media, stream keys and addresses included", "Copia el proyecto y sus archivos, con claves de emisión y direcciones"),
+            freemix.ui.guide_text("Save Copy", "Guardar copia")),
+        .SaveTemplateTo { .. } => (freemix.ui.guide_text("Copy the project without stream keys, addresses and run state", "Copia el proyecto sin claves de emisión, direcciones ni estado"),
+            freemix.ui.guide_text("Save Template", "Guardar plantilla")),
+        .RelinkWith { uri, .. } => (freemix.ui.guide_text("Choose the file that replaces ${project_plain(uri)}. It is copied into the project.",
+            "Elige el archivo que sustituye a ${project_plain(uri)}. Se copia en el proyecto."), freemix.ui.guide_text("Relink", "Enlazar")),
+    }
+}
+
+/// The title and the hint of a control.
+priv fn picker_press_words(press: ProjectPickerPress) -> (freemix.ui.GuideText, freemix.ui.GuideText) {
+    match press {
+        .New => (freemix.ui.guide_text("New…", "Nuevo…"),
+            freemix.ui.guide_text("Create a project with four simulated inputs.", "Crea un proyecto con cuatro entradas simuladas.")),
+        .FromTemplate => (freemix.ui.guide_text("New from Template…", "Nuevo desde plantilla…"),
+            freemix.ui.guide_text("Create a project from another one, without its private settings.", "Crea un proyecto a partir de otro, sin sus ajustes privados.")),
+        .Open => (freemix.ui.guide_text("Open…", "Abrir…"),
+            freemix.ui.guide_text("Check a project. Nothing starts yet.", "Comprueba un proyecto. Todavía no se inicia nada.")),
+        .OpenRecent => (freemix.ui.guide_text("Open Recent", "Abrir reciente"),
+            freemix.ui.guide_text("Check the selected recent project.", "Comprueba el proyecto reciente seleccionado.")),
+        .Forget => (freemix.ui.guide_text("Remove from List", "Quitar de la lista"),
+            freemix.ui.guide_text("Forget the selected entry. The project itself stays.", "Olvida la línea seleccionada. El proyecto se conserva.")),
+        .Prune => (freemix.ui.guide_text("Remove Unavailable", "Quitar ausentes"),
+            freemix.ui.guide_text("Forget projects that are gone, also those on a disk that is not connected.", "Olvida los proyectos que ya no están, también los de un disco no conectado.")),
+        .SaveAs => (freemix.ui.guide_text("Save As…", "Guardar como…"),
+            freemix.ui.guide_text("Copy the project and its media, and go on with the copy.", "Copia el proyecto y sus archivos, y continúa con la copia.")),
+        .SaveTemplate => (freemix.ui.guide_text("Save as Template…", "Guardar plantilla…"),
+            freemix.ui.guide_text("Copy the project without private settings, and stay with this one.", "Copia el proyecto sin ajustes privados y sigue con este.")),
+        .Recheck => (freemix.ui.guide_text("Check Again", "Comprobar otra vez"),
+            freemix.ui.guide_text("Read the project and look for its media again.", "Vuelve a leer el proyecto y a buscar sus archivos.")),
+        .Relink => (freemix.ui.guide_text("Relink to File…", "Enlazar con archivo…"),
+            freemix.ui.guide_text("Replace every use of the selected file.", "Sustituye todos los usos del archivo seleccionado.")),
+        .Accept => (freemix.ui.guide_text("Start even though media is missing", "Iniciar aunque falten archivos"),
+            freemix.ui.guide_text("Inputs without their file cannot play it.", "Las entradas sin su archivo no podrán reproducirlo.")),
+        .Native => (freemix.ui.guide_text("Allow native media", "Permitir medios nativos"),
+            freemix.ui.guide_text("Adds --native-media. Cameras, displays, recording and streams stay off.", "Añade --native-media. Cámaras, pantallas, grabación y emisión siguen desactivadas.")),
+        .Launch => (freemix.ui.guide_text("Start Project", "Iniciar proyecto"),
+            freemix.ui.guide_text("Start a local daemon on this project and open the chosen window.", "Inicia un servidor local con este proyecto y abre la ventana elegida.")),
+        .Cancel => (freemix.ui.guide_text("Cancel Operation", "Cancelar operación"),
+            freemix.ui.guide_text("Stop the running copy.", "Detiene la copia en curso.")),
+        .Minimize => (freemix.ui.guide_text("Minimize", "Minimizar"), freemix.ui.guide_text("", "")),
+        .Quit => (freemix.ui.guide_text("Quit FreeMix Studio", "Salir de FreeMix Studio"),
+            freemix.ui.guide_text("Close without starting a project.", "Cierra sin iniciar un proyecto.")),
+    }
+}
+
+priv fn picker_surface_words(surface: ProjectPickerSurface) -> freemix.ui.GuideText {
+    match surface {
+        .Switcher => freemix.ui.guide_text("Switcher", "Mezclador de video"),
+        .Outputs => freemix.ui.guide_text("Outputs and control pages", "Salidas y páginas de control"),
+        .Multiview => freemix.ui.guide_text("Multiview", "Multiview"),
+    }
+}
+
+priv fn picker_surfaces() -> [ProjectPickerSurface; 3] { [.Switcher, .Outputs, .Multiview] }
+
+// Pop-up items need unique titles, so every row starts with its number.
+priv fn picker_recent_rows(state: ProjectPicker) -> Vec<(str, str)> {
+    let rows: Vec<(str, str)> = []
+    let lang = state.form.lang
+    for i in 0..state.launcher.recent.len() {
+        let entry = state.launcher.recent[i].clone()
+        let presence = match entry.presence {
+            .Available => freemix.ui.guide_text("", ""),
+            .Missing => freemix.ui.guide_text(" (not found)", " (no encontrado)"),
+            .NotAProject => freemix.ui.guide_text(" (not a project)", " (no es un proyecto)"),
+        }
+        rows.push((entry.path.clone(), "${i + 1}. ${project_plain(entry.name)}${presence.pick(lang)} — ${project_plain(entry.path)}"))
+    }
+    rows
+}
+
+priv fn picker_missing_rows(state: ProjectPicker) -> Vec<(str, str)> {
+    let rows: Vec<(str, str)> = []
+    let all = picker_missing(state)
+    for i in 0..all.len() { rows.push((all[i].uri.clone(), "${i + 1}. ${project_plain(all[i].uri)}")) }
+    rows
+}
+
+priv const PICK_INPUTS_SHOWN: u64 = 8
+
+priv fn picker_missing_text(state: ProjectPicker) -> freemix.ui.GuideText {
+    if state.launcher.chosen.is_none() { return freemix.ui.guide_text("Open a project to review its media.", "Abre un proyecto para revisar sus archivos.") }
+    let total = picker_missing(state).len()
+    if total == 0 { return freemix.ui.guide_text("Every media file is there.", "Están todos los archivos.") }
+    let .Some(row) = picker_selected_missing(state) else { return freemix.ui.guide_text("${total} missing.", "Faltan ${total}.") }
+    let why = match row.state {
+        .Missing => freemix.ui.guide_text("not found", "no encontrado"),
+        .Linked => freemix.ui.guide_text("a symbolic link, which is not followed", "un enlace simbólico, que no se sigue"),
+        .WrongKind => freemix.ui.guide_text("not the expected kind of file", "no es del tipo esperado"),
+    }
+    let ids: Vec<str> = []
+    let show = false
+    for id in row.inputs { if id == 0 { show = true } else { ids.push("${id}") } }
+    let more = ids.len() > PICK_INPUTS_SHOWN
+    let list = std.text.join(if more { ids[0..PICK_INPUTS_SHOWN].to_vec() } else { ids.clone() }, ", ")
+    let tail = if more { "…" } else { "" }
+    let en = "${total} missing. This one is ${why.en}."
+    let es = "Faltan ${total}. Este: ${why.es}."
+    if !ids.is_empty() {
+        en.push(" Used by input ${list}${tail}.")
+        es.push(" Lo usa la entrada ${list}${tail}.")
+    }
+    if show {
+        en.push(" Used by the whole show.")
+        es.push(" Lo usa todo el programa.")
+    }
+    freemix.ui.guide_text(en, es)
+}
+
+/// The lines that describe the chosen project.
+priv fn picker_project_text(state: ProjectPicker) -> (freemix.ui.GuideText, str) {
+    let .Some(project) = state.launcher.chosen else { return (freemix.ui.guide_text("No project is open.", "No hay un proyecto abierto."), "") }
+    let name = project_plain(project.name)
+    let en = "${name}: ${project.inputs} inputs, revision ${project.revision}"
+    let es = "${name}: ${project.inputs} entradas, revisión ${project.revision}"
+    if project.interrupted {
+        en.push(". The last write was interrupted; starting drops it")
+        es.push(". La última escritura se interrumpió; al iniciar se descarta")
+    }
+    (freemix.ui.guide_text(en, es), project_plain(project.path))
+}
+
+priv fn picker_copy_text(copy: freemix.studio.LauncherCopy) -> freemix.ui.GuideText {
+    let mib = (copy.bytes + 1_048_575) / 1_048_576
+    let en = "${copy.files} files, ${mib} MiB."
+    let es = "${copy.files} archivos, ${mib} MiB."
+    if copy.left_out > 0 {
+        en.push(" ${copy.left_out} unknown entries were not copied.")
+        es.push(" No se copiaron ${copy.left_out} elementos desconocidos.")
+    }
+    freemix.ui.guide_text(en, es)
+}
+
+// The disk words its faults in English. These are the ones an operator meets.
+priv fn picker_fault_spanish(message: str) -> str {
+    let known: Vec<(freemix.persistence.WorkflowFault, str)> = [
+        (freemix.persistence.WorkflowFault.InvalidPath, "usa una ruta absoluta que termine en <nombre>.freemix"),
+        (freemix.persistence.WorkflowFault.InvalidName, "el nombre del proyecto no es válido o es demasiado largo"),
+        (freemix.persistence.WorkflowFault.NotFound, "el proyecto o la carpeta de destino no existe"),
+        (freemix.persistence.WorkflowFault.NotABundle, "esto no es un proyecto .freemix"),
+        (freemix.persistence.WorkflowFault.Linked, "el proyecto contiene un enlace simbólico, que no se sigue"),
+        (freemix.persistence.WorkflowFault.UnsupportedEntry, "el proyecto contiene un elemento que no se puede copiar"),
+        (freemix.persistence.WorkflowFault.DestinationExists, "el destino ya existe y no se ha cambiado"),
+        (freemix.persistence.WorkflowFault.DestinationInBundle, "el destino está dentro de otro proyecto"),
+        (freemix.persistence.WorkflowFault.Busy, "el proyecto está abierto en otro programa"),
+        (freemix.persistence.WorkflowFault.Changed, "un archivo cambió durante la operación; inténtalo de nuevo"),
+        (freemix.persistence.WorkflowFault.Cancelled, "cancelado"),
+        (freemix.persistence.WorkflowFault.Storage, "el disco rechazó una lectura o escritura; revisa el espacio y los permisos"),
+        (freemix.persistence.WorkflowFault.ProjectLocked, "el proyecto está bloqueado contra cambios"),
+        (freemix.persistence.WorkflowFault.NotReferenced, "el proyecto no usa este archivo"),
+    ].to_vec()
+    for row in known { if row.0.message() == message { return row.1.clone() } }
+    message.clone()
+}
+
+priv fn picker_fault_text(fault: freemix.studio.LauncherFault) -> freemix.ui.GuideText {
+    let en = if fault.kind == .Cancelled { "Cancelled." } else { "Failed: ${project_plain(fault.message)}." }
+    let es = if fault.kind == .Cancelled { "Cancelado." } else { "Error: ${project_plain(picker_fault_spanish(fault.message))}." }
+    if !fault.clean {
+        en.push(" Files of this operation may remain at the destination.")
+        es.push(" Pueden quedar archivos de esta operación en el destino.")
+    }
+    freemix.ui.guide_text(en, es)
+}
+
+priv fn picker_notice_text(state: ProjectPicker) -> freemix.ui.GuideText {
+    if state.note is .Some(note) { return note.clone() }
+    let .Some(notice) = state.launcher.notice else { return freemix.ui.guide_text("", "") }
+    match notice {
+        .Failed { fault } => picker_fault_text(fault),
+        .NotRemembered { fault } => {
+            let why = picker_fault_text(fault)
+            freemix.ui.guide_text("The project is ready, but the recent list was not changed. ${why.en}", "El proyecto está listo, pero la lista de recientes no cambió. ${why.es}")
+        },
+        .Refused { refusal } => picker_launcher_refusal(refusal),
+        .MediaMissing { .. } => freemix.ui.guide_text("The project opened, but media is missing. Review it below.", "El proyecto se abrió, pero faltan archivos. Revísalos abajo."),
+        .Relinked { uri, replaced } => freemix.ui.guide_text("Relinked ${replaced} uses to ${project_plain(uri)}.", "${replaced} usos enlazados con ${project_plain(uri)}."),
+        .TemplateSaved { path, copy } => {
+            let size = picker_copy_text(copy)
+            freemix.ui.guide_text("Template saved: ${project_plain(picker_leaf(path))}. ${size.en} ${copy.private_settings} private settings were left out.",
+                "Plantilla guardada: ${project_plain(picker_leaf(path))}. ${size.es} Se omitieron ${copy.private_settings} ajustes privados.")
+        },
+        .Created { copy } => {
+            let size = picker_copy_text(copy)
+            if copy.private_settings == 0 { return freemix.ui.guide_text("Project created. ${size.en}", "Proyecto creado. ${size.es}") }
+            if state.last is .Some(.SaveAs { .. }) {
+                return freemix.ui.guide_text("Copy created. ${size.en} It has ${copy.private_settings} stream, network or browser settings, which may hold passwords.",
+                    "Copia creada. ${size.es} Tiene ${copy.private_settings} ajustes de emisión, red o navegador que pueden contener contraseñas.")
+            }
+            freemix.ui.guide_text("Project created. ${size.en} Enter ${copy.private_settings} private settings again.",
+                "Proyecto creado. ${size.es} Vuelve a introducir ${copy.private_settings} ajustes privados.")
+        },
+    }
+}
+
+/// What the disk is doing now, or "".
+priv fn picker_activity_text(state: ProjectPicker) -> freemix.ui.GuideText {
+    let .Working { task, cancelling, .. } = state.launcher.phase else { return freemix.ui.guide_text("", "") }
+    if state.quitting { return freemix.ui.guide_text("Closing once the disk operation has stopped…", "Se cerrará cuando se detenga la operación de disco…") }
+    if cancelling { return freemix.ui.guide_text("Cancelling…", "Cancelando…") }
+    match task {
+        .Open { .. } => freemix.ui.guide_text("Checking the project…", "Comprobando el proyecto…"),
+        .New { .. } | .NewFromTemplate { .. } => freemix.ui.guide_text("Creating the project…", "Creando el proyecto…"),
+        .SaveAs { .. } | .SaveTemplate { .. } => freemix.ui.guide_text("Copying the project and its media…", "Copiando el proyecto y sus archivos…"),
+        .RelinkFile { .. } | .RelinkAsset { .. } => freemix.ui.guide_text("Copying and relinking the file…", "Copiando y enlazando el archivo…"),
+        .ListRecent | .Remember { .. } | .Forget { .. } | .PruneRecent => freemix.ui.guide_text("Updating the recent list…", "Actualizando la lista de recientes…"),
+    }
+}

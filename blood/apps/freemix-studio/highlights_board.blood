@@ -1,0 +1,755 @@
+namespace freemix_studio_main
+
+// The Highlights page without AppKit: one reel at a time as a draft, and the
+// two replay decks to look at its clips.
+//
+// A draft changes nothing until Save. Save is a guarded edit: it names the
+// fingerprint of the reel the draft was begun on, and the daemon refuses it if
+// the reel is another one by then. The session also reads the reel again right
+// before it sends: see `hb_link_ready`. An edit has no backing track, so none
+// can be passed or dropped. The daemon cannot edit a reel that has one yet, so
+// such a reel is only shown. The page never shows the track's file.
+//
+// A change whose outcome is unknown is a doubt. A save can be repeated with its
+// first key. A deck command cannot, because the deck has moved on.
+
+priv const HB_FIRST: i64 = 2601
+priv const HB_REFRESH: i64 = 2601
+priv const HB_SAVE: i64 = 2602
+priv const HB_UNDO: i64 = 2603
+priv const HB_REDO: i64 = 2604
+priv const HB_DISCARD: i64 = 2605
+priv const HB_KEEP: i64 = 2606
+priv const HB_EARLIER: i64 = 2607
+priv const HB_LATER: i64 = 2608
+priv const HB_ANGLE: i64 = 2609
+priv const HB_SLOWER: i64 = 2610
+priv const HB_FASTER: i64 = 2611
+priv const HB_REVERSE: i64 = 2612
+priv const HB_START_LESS: i64 = 2613
+priv const HB_START_MORE: i64 = 2614
+priv const HB_END_LESS: i64 = 2615
+priv const HB_END_MORE: i64 = 2616
+priv const HB_MIX_LESS: i64 = 2617
+priv const HB_MIX_MORE: i64 = 2618
+priv const HB_BACK: i64 = 2619
+priv const HB_NEXT: i64 = 2620
+/// Choose the clip before or after, for the keyboard.
+priv const HB_ABOVE: i64 = 2621
+priv const HB_BELOW: i64 = 2622
+priv const HB_REPEAT: i64 = 2623
+priv const HB_DISMISS: i64 = 2624
+priv const HB_DECK: i64 = 2631
+priv const HB_CUE: i64 = 2632
+priv const HB_PLAY: i64 = 2633
+priv const HB_PAUSE: i64 = 2634
+priv const HB_STEP_BACK_TEN: i64 = 2635
+priv const HB_STEP_BACK: i64 = 2636
+priv const HB_STEP: i64 = 2637
+priv const HB_STEP_TEN: i64 = 2638
+priv const HB_DECK_ANGLE: i64 = 2639
+priv const HB_LIVE: i64 = 2640
+priv const HB_LINK: i64 = 2641
+priv const HB_ROW: i64 = 2651
+priv const HB_ROWS: u64 = 8
+priv const HB_LAST: i64 = 2699
+
+priv const HB_TAGS: [i64; 35] = [HB_REFRESH, HB_SAVE, HB_UNDO, HB_REDO, HB_DISCARD, HB_KEEP, HB_EARLIER, HB_LATER, HB_ANGLE, HB_SLOWER, HB_FASTER, HB_REVERSE,
+    HB_START_LESS, HB_START_MORE, HB_END_LESS, HB_END_MORE, HB_MIX_LESS, HB_MIX_MORE, HB_BACK, HB_NEXT, HB_ABOVE, HB_BELOW, HB_REPEAT, HB_DISMISS,
+    HB_DECK, HB_CUE, HB_PLAY, HB_PAUSE, HB_STEP_BACK_TEN, HB_STEP_BACK, HB_STEP, HB_STEP_TEN, HB_DECK_ANGLE, HB_LIVE, HB_LINK]
+
+/// Longer than the session's own limits, so that the page hears it from there.
+priv const HB_WAIT_MS: u64 = 16_000
+priv const HB_UNDO_ROOM: u64 = 100
+/// Frames that one press of a trim or dissolve button changes.
+priv const HB_NUDGE: i64 = 5
+
+priv const HB_START: u64 = 0
+priv const HB_END: u64 = 1
+priv const HB_MIX: u64 = 2
+
+/// What the daemon said, without exports, paths of the store or other lists.
+@derive(Eq)
+priv struct HbPicture {
+    server: freemix.protocol.ServerIdentity
+    reels: Vec<freemix.protocol.ReelStatus>
+    events: Vec<freemix.protocol.ReplayEventStatus>
+    /// Deck A first.
+    decks: Vec<freemix.protocol.ReplayPlayerStatus>
+}
+
+/// What the page knows of its session.
+priv struct HbData {
+    online: bool = false
+    /// Counts broken connections, so that a short break is not missed.
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    /// Why there is no session or no picture.
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    /// False while a change that is known of has not been read yet.
+    current: bool = false
+    picture: Option<HbPicture> = .None
+}
+
+@derive(Eq)
+priv enum HbAct {
+    /// Edit `base` into `spec`, only if the daemon still has `base`.
+    Save { base: freemix.protocol.ReelSpec, spec: freemix.protocol.ReelSpec }
+    Deck { operation: freemix.protocol.ReplayOperation }
+}
+
+/// Send it once, now. `again` is the operator's own repeat of a save.
+@derive(Eq)
+priv struct HbOperation { token: u64, act: HbAct, again: bool = false }
+
+@derive(Eq, Show)
+priv enum HbOutcome {
+    Accepted
+    /// Nothing was done, because the reel or the show changed first.
+    Stale
+    /// `issue` is the daemon's code. Its message is never shown.
+    Refused { issue: str }
+    /// It never left this Mac.
+    Unsent
+    /// It may have been done.
+    Unknown
+}
+
+priv struct HbFlight { operation: HbOperation, server: freemix.protocol.ServerIdentity, at_ms: u64 }
+
+priv struct HbDoubt { operation: HbOperation, server: freemix.protocol.ServerIdentity }
+
+/// What the reel says about a save in doubt.
+@derive(Copy, Eq, Show)
+priv enum HbVerdict { Reading, Untouched, Looks, Changed, Gone, Deck }
+
+/// The chosen reel. `base` is what the daemon has, `clips` what is on screen.
+priv struct HbDraft {
+    base: freemix.protocol.ReelSpec
+    clips: Vec<freemix.protocol.ReelClip>
+    past: Vec<Vec<freemix.protocol.ReelClip>> = []
+    future: Vec<Vec<freemix.protocol.ReelClip>> = []
+    /// The reel changed elsewhere since the draft was begun, or is gone.
+    conflict: bool = false
+}
+
+/// What was on screen when a control was pressed.
+@derive(Copy, Eq)
+priv struct HbSeen { stamp: u64 = 0, clip: u64 = 0, first: u64 = 0, deck: u64 = 0, event: Option<u32> = .None }
+
+priv struct HbState {
+    online: bool = false
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    now_ms: u64 = 0
+    // Never starts over: a token names a retry key.
+    tokens: u64 = 0
+    flight: Option<HbFlight> = .None
+    doubt: Option<HbDoubt> = .None
+    picture: Option<HbPicture> = .None
+    draft: Option<HbDraft> = .None
+    // Another number whenever the reel on screen becomes another one.
+    stamp: u64 = 0
+    clip: u64 = 0
+    // Deck A or B.
+    deck: u64 = 0
+    // Typed numbers that mean nothing yet: start, end and dissolve.
+    bad: Vec<Option<str>> = [.None, .None, .None]
+    // The field that is being typed in, so that one number is one undo step.
+    typing: Option<u64> = .None
+    note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    warn: bool = false
+}
+
+priv fn hb_say(mut s: HbState, en: str, es: str, warn: bool = true) {
+    s.note = freemix.ui.guide_text(en, es)
+    s.warn = warn
+}
+
+priv fn hb_edits(role: Option<freemix.protocol.Role>) -> bool { if role is .Some(r) { r.allows_edit() } else { false } }
+
+priv fn hb_plays(role: Option<freemix.protocol.Role>) -> bool { if role is .Some(r) { r.allows_replay() } else { false } }
+
+/// The guarded edit of a save. It has no place for a backing track.
+priv fn hb_reel_edit(base: freemix.protocol.ReelSpec, spec: freemix.protocol.ReelSpec) -> freemix.protocol.ReelOperation {
+    .Edit { edit: freemix.protocol.ReelEdit { reel: base.id, base: .Read { fingerprint: base.fingerprint() }, name: spec.name.clone(), clips: spec.clips.clone() } }
+}
+
+// ---- What is chosen ------------------------------------------------------
+
+priv fn hb_reel_in(picture: HbPicture, id: u64) -> Option<freemix.protocol.ReelStatus> {
+    for row in picture.reels { if row.id == id { return .Some(row.clone()) } }
+    .None
+}
+
+priv fn hb_reel(s: HbState) -> Option<freemix.protocol.ReelStatus> {
+    let .Some(draft) = s.draft else { return .None }
+    let .Some(picture) = s.picture else { return .None }
+    hb_reel_in(picture, draft.base.id)
+}
+
+priv fn hb_clip(s: HbState) -> Option<freemix.protocol.ReelClip> {
+    let .Some(draft) = s.draft else { return .None }
+    draft.clips.get_cloned(s.clip)
+}
+
+priv fn hb_event(s: HbState, id: u32) -> Option<freemix.protocol.ReplayEventStatus> {
+    let .Some(picture) = s.picture else { return .None }
+    for row in picture.events { if row.id == id { return .Some(row.clone()) } }
+    .None
+}
+
+priv fn hb_player(s: HbState) -> Option<freemix.protocol.ReplayPlayerStatus> {
+    let .Some(picture) = s.picture else { return .None }
+    picture.decks.get_cloned(s.deck)
+}
+
+priv fn hb_dirty(s: HbState) -> bool { if s.draft is .Some(draft) { draft.clips != draft.base.clips } else { false } }
+
+priv fn hb_typed_bad(s: HbState) -> bool { s.bad.any { text => text.is_some() } }
+
+/// Whether closing the window would lose work.
+priv fn highlights_unsaved(s: HbState) -> bool { hb_dirty(s) || hb_typed_bad(s) }
+
+priv fn hb_first(s: HbState) -> u64 { s.clip / HB_ROWS * HB_ROWS }
+
+priv fn hb_seen(s: HbState) -> HbSeen {
+    let seen = HbSeen { stamp: s.stamp, clip: s.clip, first: hb_first(s) }
+    if hb_player(s) is .Some(p) {
+        seen.deck = p.input.value
+        seen.event = p.event
+    }
+    seen
+}
+
+priv fn hb_calm(mut s: HbState) {
+    s.bad = [.None, .None, .None]
+    s.typing = .None
+}
+
+priv fn hb_choose_clip(mut s: HbState, at: u64) {
+    let count = if s.draft is .Some(draft) { draft.clips.len() } else { 0 }
+    s.clip = std.num.min(at, count.saturating_sub(1))
+    hb_calm(mut s)
+}
+
+// Begins again from what the daemon has. Undo does not reach behind this.
+priv fn hb_begin(mut s: HbState, reel: Option<freemix.protocol.ReelSpec>) {
+    let same = false
+    if s.draft is .Some(old) && reel is .Some(new) { same = old.base.id == new.id }
+    s.stamp += 1
+    s.draft = .None
+    if reel is .Some(spec) { s.draft = .Some(HbDraft { base: spec.clone(), clips: spec.clips.clone() }) }
+    hb_choose_clip(mut s, if same { s.clip } else { 0 })
+}
+
+/// Follows the reel menu. A draft is never left behind by it.
+priv fn hb_choose_reel(mut s: HbState, id: u64) {
+    if s.draft is .Some(draft) && draft.base.id == id { return }
+    let .Some(picture) = s.picture else { return }
+    let .Some(row) = hb_reel_in(picture, id) else { return }
+    if highlights_unsaved(s) || s.flight.is_some() || s.doubt.is_some() {
+        return hb_say(mut s, "This reel is not settled yet. Save or discard it first.", "Este resumen aún está pendiente. Guárdalo o descártalo antes.")
+    }
+    hb_say(mut s, "", "")
+    hb_begin(mut s, .Some(row.spec))
+}
+
+// ---- Editing the draft ---------------------------------------------------
+
+/// Puts `clips` on screen as one undo step. `typing` names the field when the
+/// change comes from typing; more typing there belongs to the same step.
+priv fn hb_edit(mut s: HbState, clips: Vec<freemix.protocol.ReelClip>, typing: Option<u64> = .None) {
+    let .Some(draft) = s.draft.take() else { return }
+    if clips != draft.clips {
+        if typing.is_none() || s.typing != typing {
+            draft.past.push(draft.clips.clone())
+            if draft.past.len() > HB_UNDO_ROOM { let _ = draft.past.try_remove(0) }
+        }
+        draft.future = []
+        draft.clips = clips.clone()
+        s.typing = typing
+    }
+    s.draft = .Some(draft)
+}
+
+priv fn hb_change(mut s: HbState, clip: freemix.protocol.ReelClip, typing: Option<u64> = .None) {
+    let .Some(draft) = s.draft else { return }
+    let clips = draft.clips.clone()
+    if s.clip >= clips.len() { return }
+    clips[s.clip] = clip
+    hb_edit(mut s, clips, typing)
+}
+
+/// Frames of the show that the event of a clip lasts, if the daemon lists it.
+priv fn hb_length(s: HbState, clip: freemix.protocol.ReelClip) -> Option<u64> {
+    let .Some(event) = hb_event(s, clip.event) else { return .None }
+    .Some(event.out_frame.saturating_sub(event.in_frame))
+}
+
+priv fn hb_number(clip: freemix.protocol.ReelClip, field: u64) -> u32 {
+    match field { HB_START => clip.trim_in_frames, HB_END => clip.trim_out_frames, _ => clip.dissolve_frames }
+}
+
+/// The highest number a field takes now.
+priv fn hb_most(s: HbState, clip: freemix.protocol.ReelClip, field: u64) -> i64 {
+    if field == HB_MIX { return if s.clip == 0 { 0 } else { freemix.protocol.MAX_REEL_DISSOLVE_FRAMES.to_i64() } }
+    let most = freemix.protocol.MAX_REEL_TRIM_FRAMES.to_i64()
+    let .Some(length) = hb_length(s, clip) else { return most }
+    let other = if field == HB_START { clip.trim_out_frames } else { clip.trim_in_frames }
+    // At least one frame stays.
+    let left = length.saturating_sub(other.to_u64()).saturating_sub(1)
+    std.num.min<u64>(left, most.to_u64()).to_i64()
+}
+
+priv fn hb_with(clip: freemix.protocol.ReelClip, field: u64, value: u32) -> freemix.protocol.ReelClip {
+    let next = clip
+    match field {
+        HB_START => { next.trim_in_frames = value }
+        HB_END => { next.trim_out_frames = value }
+        _ => { next.dissolve_frames = value }
+    }
+    next
+}
+
+priv fn hb_field_text(s: HbState, field: u64) -> str {
+    if s.bad[field] is .Some(text) { return text.clone() }
+    let .Some(clip) = hb_clip(s) else { return "" }
+    "${hb_number(clip, field)}"
+}
+
+/// Whether the reel has a backing track, in the draft's base or by now.
+priv fn hb_scored(s: HbState) -> bool {
+    if s.draft is .Some(draft) && draft.base.music.is_some() { return true }
+    if hb_reel(s) is .Some(row) { row.spec.music.is_some() } else { false }
+}
+
+/// Whether the draft takes changes. Without a picture nobody can judge them.
+priv fn hb_open(s: HbState) -> bool {
+    hb_edits(s.role) && s.online && s.flight.is_none() && s.doubt.is_none() && !hb_scored(s) && s.draft is .Some(draft) && !draft.conflict
+}
+
+/// Takes what was typed in a field for the chosen clip.
+priv fn hb_typed(mut s: HbState, field: u64, text: str) {
+    let .Some(clip) = hb_clip(s) else { return }
+    if !hb_open(s) || text == hb_field_text(s, field) { return }
+    let most = hb_most(s, clip, field)
+    // Longer than any number that fits.
+    let value: Option<u64> = if text.trim().len() > 9 { .None } else { try { .Some(std.num.parse_u64(text.trim().clone())?) } catch { _ => .None } }
+    if value is .Some(n) && n <= most.to_u64() {
+        s.bad[field] = .None
+        if s.warn { hb_say(mut s, "", "") }
+        return hb_change(mut s, hb_with(clip, field, n.to_u32()), .Some(field))
+    }
+    s.bad[field] = .Some(text.clone())
+    hb_say(mut s, "Enter whole frames from 0 to ${most}.", "Escribe fotogramas enteros de 0 a ${most}.")
+}
+
+priv fn hb_speed(percent: u8, faster: bool) -> Option<u8> {
+    let next = if faster { percent.to_u64() + 25 } else { percent.to_u64().saturating_sub(25) }
+    if next < 25 || next > 100 { .None } else { .Some(next.to_u8()) }
+}
+
+priv fn hb_next_angle(angles: Vec<freemix.protocol.WireInputId>, now: Option<freemix.protocol.WireInputId>) -> Option<freemix.protocol.WireInputId> {
+    if angles.is_empty() { return .None }
+    for i in 0..angles.len() {
+        if now == .Some(angles[i]) {
+            return if angles.len() == 1 { .None } else { .Some(angles[(i + 1) % angles.len()]) }
+        }
+    }
+    .Some(angles[0])
+}
+
+/// The clips after a press on an editing control, or why it does nothing.
+priv fn hb_plan(s: HbState, tag: i64) -> Result<Vec<freemix.protocol.ReelClip>, freemix.ui.GuideText> {
+    if !hb_edits(s.role) { return .Err(freemix.ui.guide_text("Editing reels needs the graphics or admin role.", "Editar resúmenes requiere el rol de gráficos o administrador.")) }
+    if !hb_open(s) { return .Err(hb_closed(s)) }
+    let .Some(draft) = s.draft else { return .Err(hb_closed(s)) }
+    let .Some(clip) = hb_clip(s) else { return .Err(hb_closed(s)) }
+    let clips = draft.clips.clone()
+    match tag {
+        HB_EARLIER | HB_LATER => {
+            if tag == HB_EARLIER && s.clip == 0 { return .Err(freemix.ui.guide_text("This clip is the first one already.", "Este clip ya es el primero.")) }
+            if tag == HB_LATER && s.clip + 1 >= clips.len() { return .Err(freemix.ui.guide_text("This clip is the last one already.", "Este clip ya es el último.")) }
+            clips.swap(s.clip, if tag == HB_EARLIER { s.clip - 1 } else { s.clip + 1 })
+            // Nothing comes before the first clip.
+            clips[0].dissolve_frames = 0
+        }
+        HB_ANGLE => {
+            let .Some(event) = hb_event(s, clip.event) else { return .Err(freemix.ui.guide_text("The server does not list this clip's event.", "El servidor no muestra el evento de este clip.")) }
+            let .Some(angle) = hb_next_angle(event.angles, .Some(clip.angle)) else { return .Err(freemix.ui.guide_text("This event has one angle.", "Este evento tiene un solo ángulo.")) }
+            clips[s.clip].angle = angle
+        }
+        HB_SLOWER | HB_FASTER => {
+            let .Some(speed) = hb_speed(clip.speed_percent, tag == HB_FASTER) else { return .Err(freemix.ui.guide_text("Speeds go from 25 to 100 percent.", "La velocidad va del 25 al 100 por ciento.")) }
+            clips[s.clip].speed_percent = speed
+        }
+        HB_REVERSE => { clips[s.clip].reverse = !clip.reverse }
+        HB_START_LESS | HB_START_MORE | HB_END_LESS | HB_END_MORE | HB_MIX_LESS | HB_MIX_MORE => {
+            let field = ((tag - HB_START_LESS) / 2).to_u64()
+            let more = (tag - HB_START_LESS) % 2 == 1
+            let old = hb_number(clip, field).to_i64()
+            let next = if more { std.num.min<i64>(old + HB_NUDGE, hb_most(s, clip, field)) } else { std.num.max<i64>(old - HB_NUDGE, 0) }
+            if next == old || (more && next < old) {
+                if field == HB_MIX && s.clip == 0 { return .Err(freemix.ui.guide_text("The first clip has nothing to dissolve from.", "El primer clip no tiene de dónde fundir.")) }
+                return .Err(freemix.ui.guide_text("This is the limit.", "Este es el límite."))
+            }
+            clips[s.clip] = hb_with(clip, field, next.to_u32())
+        }
+        _ => return .Err(freemix.ui.guide_text("Not available now.", "No disponible ahora.")),
+    }
+    .Ok(clips)
+}
+
+/// Why the draft takes no change now.
+priv fn hb_closed(s: HbState) -> freemix.ui.GuideText {
+    if hb_scored(s) { return hb_reason("backing_track", true) }
+    if s.draft is .Some(draft) && draft.conflict { return freemix.ui.guide_text("The reel changed elsewhere. Keep yours or discard it.", "El resumen cambió en otro sitio. Conserva el tuyo o descártalo.") }
+    if s.flight.is_some() { return freemix.ui.guide_text("Waiting for the last change.", "Esperando el último cambio.") }
+    if s.doubt.is_some() { return freemix.ui.guide_text("Settle the last change first.", "Resuelve antes el último cambio.") }
+    if !s.online { return freemix.ui.guide_text("Waiting for the server.", "Esperando al servidor.") }
+    freemix.ui.guide_text("The show has no highlight reel.", "El proyecto no tiene ningún resumen.")
+}
+
+priv fn hb_travel(mut s: HbState, back: bool) {
+    let .Some(draft) = s.draft.take() else { return }
+    let step = if back { draft.past.try_pop() } else { draft.future.try_pop() }
+    if step is .Some(clips) {
+        if back { draft.future.push(draft.clips.clone()) } else { draft.past.push(draft.clips.clone()) }
+        draft.clips = clips
+    }
+    s.draft = .Some(draft)
+    hb_choose_clip(mut s, s.clip)
+}
+
+// ---- Following the session -----------------------------------------------
+
+priv fn hb_blank(mut s: HbState) {
+    s.picture = .None
+    hb_begin(mut s, .None)
+}
+
+priv fn hb_unsure(mut s: HbState) {
+    let .Some(flight) = s.flight.take() else { return }
+    s.doubt = .Some(HbDoubt { operation: flight.operation.clone(), server: flight.server.clone() })
+    hb_say(mut s, "", "")
+}
+
+priv fn hb_follow(mut s: HbState, next: HbPicture) {
+    if s.picture is .Some(old) && !plugin_desk_home(old.server, next.server) {
+        let lost = highlights_unsaved(s)
+        hb_blank(mut s)
+        if lost { hb_say(mut s, "This is another show now, so the unsaved reel was dropped.", "Es otro proyecto, así que se descartó el resumen sin guardar.") }
+    }
+    s.picture = .Some(next.clone())
+    s.deck = std.num.min(s.deck, next.decks.len().saturating_sub(1))
+    let first: Option<freemix.protocol.ReelSpec> = if next.reels.is_empty() { .None } else { .Some(next.reels[0].spec.clone()) }
+    let .Some(draft) = s.draft.clone() else {
+        if first.is_some() { hb_begin(mut s, first) }
+        return
+    }
+    let now: Option<freemix.protocol.ReelSpec> = .None
+    if hb_reel_in(next, draft.base.id) is .Some(row) { now = .Some(row.spec.clone()) }
+    if now == .Some(draft.base.clone()) {
+        // It is back to what the draft was begun on.
+        if draft.conflict {
+            draft.conflict = false
+            s.draft = .Some(draft)
+        }
+        return
+    }
+    // The change in doubt turned out to be done: the draft is this reel.
+    if s.doubt is .Some(doubt) && doubt.operation.act is .Save { spec, .. } && now == .Some(spec.clone()) {
+        draft.base = spec.clone()
+        draft.conflict = false
+        s.draft = .Some(draft)
+        return
+    }
+    if !highlights_unsaved(s) {
+        hb_begin(mut s, if now.is_some() { now } else { first })
+        return hb_say(mut s, "The reel changed elsewhere. This is the new one.", "El resumen cambió en otro sitio. Este es el nuevo.")
+    }
+    if !draft.conflict {
+        s.stamp += 1
+        hb_calm(mut s)
+        draft.conflict = true
+        s.draft = .Some(draft)
+    }
+}
+
+/// Follows the session. Call once per pass, before anything else.
+priv fn hb_sync(mut s: HbState, data: HbData, now_ms: u64) {
+    s.now_ms = now_ms
+    if s.epoch != data.epoch || (s.online && !data.online) { hb_unsure(mut s) }
+    s.online = data.online
+    s.epoch = data.epoch
+    if data.role.is_some() { s.role = data.role }
+    if s.flight is .Some(flight) && now_ms.saturating_sub(flight.at_ms) >= HB_WAIT_MS { hb_unsure(mut s) }
+    // An outdated picture could look like somebody else's change.
+    if !data.current { return }
+    let .Some(next) = data.picture else { return }
+    let same = s.picture is .Some(old) && old == next
+    if !same { hb_follow(mut s, next) }
+}
+
+// ---- Doubt ---------------------------------------------------------------
+
+priv fn hb_verdict(s: HbState, data: HbData) -> HbVerdict {
+    let .Some(doubt) = s.doubt else { return .Reading }
+    if !data.online || !data.current { return .Reading }
+    let .Some(picture) = s.picture else { return .Reading }
+    if !plugin_desk_home(picture.server, doubt.server) { return .Gone }
+    let .Save { base, spec } = doubt.operation.act else { return .Deck }
+    let .Some(row) = hb_reel_in(picture, base.id) else { return .Gone }
+    if row.spec == spec { .Looks } else if row.spec == base { .Untouched } else { .Changed }
+}
+
+/// Why the change in doubt cannot be repeated, or "".
+priv fn hb_unrepeatable(s: HbState, data: HbData) -> freemix.ui.GuideText {
+    if s.doubt.is_none() { return freemix.ui.guide_text("There is nothing to repeat.", "No hay nada que repetir.") }
+    if !hb_edits(s.role) { return freemix.ui.guide_text("Your role may not do this.", "Tu rol no lo permite.") }
+    match hb_verdict(s, data) {
+        .Reading => freemix.ui.guide_text("Reading the reel first.", "Antes se lee el resumen."),
+        .Deck => freemix.ui.guide_text("A deck command is not repeated. Look at the deck, then dismiss.", "Una orden del reproductor no se repite. Míralo y descártala."),
+        .Changed | .Gone => freemix.ui.guide_text("The reel is another one now. Dismiss this change.", "El resumen ya es otro. Descarta este cambio."),
+        .Untouched | .Looks => freemix.ui.guide_text("", ""),
+    }
+}
+
+// ---- Commands ------------------------------------------------------------
+
+/// Why no command can be sent now, or "".
+priv fn hb_blocked(s: HbState, data: HbData) -> freemix.ui.GuideText {
+    if !data.online { return if data.problem.en.is_empty() { freemix.ui.guide_text("Waiting for the server.", "Esperando al servidor.") } else { data.problem.clone() } }
+    if s.flight.is_some() { return freemix.ui.guide_text("Waiting for the last change.", "Esperando el último cambio.") }
+    if s.doubt.is_some() { return freemix.ui.guide_text("Repeat or dismiss the last change first.", "Repite o descarta antes el último cambio.") }
+    if !data.problem.en.is_empty() { return data.problem.clone() }
+    if s.picture.is_none() || !data.current { return freemix.ui.guide_text("Reading the reels.", "Leyendo los resúmenes.") }
+    freemix.ui.guide_text("", "")
+}
+
+priv fn hb_plan_save(s: HbState, data: HbData) -> Result<HbAct, freemix.ui.GuideText> {
+    if !hb_edits(s.role) { return .Err(freemix.ui.guide_text("Editing reels needs the graphics or admin role.", "Editar resúmenes requiere el rol de gráficos o administrador.")) }
+    let why = hb_blocked(s, data)
+    if !why.en.is_empty() { return .Err(why) }
+    let .Some(draft) = s.draft else { return .Err(hb_closed(s)) }
+    if draft.conflict || hb_scored(s) { return .Err(hb_closed(s)) }
+    if hb_typed_bad(s) { return .Err(freemix.ui.guide_text("A typed number does not fit. Correct it first.", "Un número escrito no sirve. Corrígelo antes.")) }
+    if !hb_dirty(s) { return .Err(freemix.ui.guide_text("Everything is saved.", "Todo está guardado.")) }
+    let spec = freemix.protocol.ReelSpec { clips: draft.clips.clone(), ..draft.base.clone() }
+    let operation = hb_reel_edit(draft.base, spec)
+    if !operation.is_valid() { return .Err(freemix.ui.guide_text("The server does not take this reel.", "El servidor no admite este resumen.")) }
+    .Ok(.Save { base: draft.base.clone(), spec })
+}
+
+priv fn hb_plan_deck(s: HbState, data: HbData, tag: i64) -> Result<HbAct, freemix.ui.GuideText> {
+    if !hb_plays(s.role) { return .Err(freemix.ui.guide_text("The decks need the replay, operator or admin role.", "Los reproductores requieren el rol de repetición, operador o administrador.")) }
+    let why = hb_blocked(s, data)
+    if !why.en.is_empty() { return .Err(why) }
+    let .Some(deck) = hb_player(s) else { return .Err(freemix.ui.guide_text("The show has no replay deck.", "El proyecto no tiene reproductor de repeticiones.")) }
+    let input = deck.input
+    let empty = freemix.ui.guide_text("Cue a clip on this deck first.", "Carga antes un clip en este reproductor.")
+    let operation: freemix.protocol.ReplayOperation = match tag {
+        HB_CUE => {
+            let .Some(clip) = hb_clip(s) else { return .Err(freemix.ui.guide_text("Choose a clip first.", "Elige antes un clip.")) }
+            .Cue { input, event: clip.event, angle: .Some(clip.angle) }
+        }
+        HB_PLAY => {
+            if deck.event.is_none() { return .Err(empty) }
+            .Play { input, speed: hb_play_speed(s) }
+        }
+        HB_PAUSE => {
+            if deck.event.is_none() || deck.live { return .Err(empty) }
+            .Pause { input }
+        }
+        HB_STEP_BACK_TEN | HB_STEP_BACK | HB_STEP | HB_STEP_TEN => {
+            if deck.event.is_none() { return .Err(empty) }
+            let frames: i32 = match tag { HB_STEP_BACK_TEN => -10, HB_STEP_BACK => -1, HB_STEP => 1, _ => 10 }
+            .Step { input, frames }
+        }
+        HB_DECK_ANGLE => {
+            let .Some(id) = deck.event else { return .Err(empty) }
+            let .Some(event) = hb_event(s, id) else { return .Err(empty) }
+            let .Some(angle) = hb_next_angle(event.angles, deck.angle) else { return .Err(freemix.ui.guide_text("This event has one angle.", "Este evento tiene un solo ángulo.")) }
+            .Angle { input, angle }
+        }
+        HB_LIVE => .Live { input, live: !deck.live },
+        HB_LINK => {
+            let linked: Option<freemix.protocol.WireInputId> = .None
+            if deck.linked.is_none() {
+                if s.picture is .Some(picture) { for other in picture.decks { if other.input != input { linked = .Some(other.input) } } }
+                if linked.is_none() { return .Err(freemix.ui.guide_text("The show has one replay deck.", "El proyecto tiene un solo reproductor.")) }
+            }
+            .Link { input, linked }
+        }
+        _ => return .Err(freemix.ui.guide_text("Not available now.", "No disponible ahora.")),
+    }
+    if !operation.is_valid() { return .Err(freemix.ui.guide_text("Not available now.", "No disponible ahora.")) }
+    .Ok(.Deck { operation })
+}
+
+/// The speed of the chosen clip, so that a deck shows what the reel will.
+priv fn hb_play_speed(s: HbState) -> freemix.protocol.ReplaySpeed {
+    let .Some(clip) = hb_clip(s) else { return .Full }
+    freemix.protocol.ReplaySpeed.from_percent(clip.speed_percent) ?? .Full
+}
+
+priv fn hb_deck_tag(tag: i64) -> bool { tag > HB_DECK && tag <= HB_LINK }
+
+priv fn hb_launch(mut s: HbState, operation: HbOperation, server: freemix.protocol.ServerIdentity) -> Option<HbOperation> {
+    s.typing = .None
+    s.flight = .Some(HbFlight { operation: operation.clone(), server: server.clone(), at_ms: s.now_ms })
+    .Some(operation.clone())
+}
+
+// Controls that only change what is shown or typed here.
+priv fn hb_local(mut s: HbState, data: HbData, tag: i64, seen: HbSeen) -> bool {
+    let count = if s.draft is .Some(draft) { draft.clips.len() } else { 0 }
+    if tag >= HB_ROW && tag < HB_ROW + HB_ROWS.to_i64() {
+        let at = seen.first + (tag - HB_ROW).to_u64()
+        if at < count { hb_choose_clip(mut s, at) }
+        return true
+    }
+    if !hb_enabled(s, data, tag) { return tag == HB_DISCARD || tag == HB_KEEP || tag == HB_DISMISS || tag == HB_UNDO || tag == HB_REDO || tag == HB_DECK || (tag >= HB_BACK && tag <= HB_BELOW) }
+    match tag {
+        HB_BACK => hb_choose_clip(mut s, hb_first(s).saturating_sub(HB_ROWS)),
+        HB_NEXT => hb_choose_clip(mut s, hb_first(s) + HB_ROWS),
+        HB_ABOVE => hb_choose_clip(mut s, s.clip - 1),
+        HB_BELOW => hb_choose_clip(mut s, s.clip + 1),
+        HB_DECK => { s.deck = 1 - s.deck }
+        HB_UNDO => hb_travel(mut s, true),
+        HB_REDO => hb_travel(mut s, false),
+        HB_DISCARD => {
+            let now: Option<freemix.protocol.ReelSpec> = .None
+            if hb_reel(s) is .Some(row) { now = .Some(row.spec.clone()) }
+            else if s.picture is .Some(picture) && !picture.reels.is_empty() { now = .Some(picture.reels[0].spec.clone()) }
+            hb_begin(mut s, now)
+        }
+        HB_KEEP => {
+            let .Some(row) = hb_reel(s) else { return true }
+            let .Some(draft) = s.draft.take() else { return true }
+            // The other side's name stays.
+            draft.base = row.spec.clone()
+            draft.conflict = false
+            s.draft = .Some(draft)
+            s.stamp += 1
+            hb_say(mut s, "Your clips now replace those of the changed reel. Save sends them.", "Tus clips sustituirán a los del resumen cambiado. Guardar los envía.", false)
+            return true
+        }
+        HB_DISMISS => { s.doubt = .None }
+        _ => return false,
+    }
+    hb_say(mut s, "", "")
+    true
+}
+
+/// Presses a control of the picture the operator saw. Perform the result at
+/// once. Refresh is the host's to do.
+priv fn hb_press(mut s: HbState, data: HbData, tag: i64, seen: HbSeen) -> Option<HbOperation> {
+    if tag == HB_REFRESH { return .None }
+    if tag == HB_REPEAT {
+        if !hb_unrepeatable(s, data).en.is_empty() || s.flight.is_some() { return .None }
+        let .Some(doubt) = s.doubt.take() else { return .None }
+        hb_say(mut s, "", "")
+        return hb_launch(mut s, HbOperation { again: true, ..doubt.operation.clone() }, doubt.server)
+    }
+    let now = hb_seen(s)
+    // Pausing is right whatever the deck shows by now.
+    let moved = if hb_deck_tag(tag) { now.deck != seen.deck || (tag != HB_PAUSE && (now.event != seen.event || now.stamp != seen.stamp || now.clip != seen.clip)) }
+        else { now.stamp != seen.stamp || now.clip != seen.clip }
+    if moved && tag != HB_DISMISS {
+        hb_say(mut s, "This changed meanwhile. Look again before pressing.", "Esto cambió mientras tanto. Revisa antes de pulsar.")
+        return .None
+    }
+    if hb_local(mut s, data, tag, seen) { return .None }
+    if tag >= HB_EARLIER && tag <= HB_MIX_MORE {
+        match hb_plan(s, tag) {
+            .Ok(clips) => {
+                hb_calm(mut s)
+                hb_edit(mut s, clips)
+                if tag == HB_EARLIER { s.clip -= 1 }
+                if tag == HB_LATER { s.clip += 1 }
+                hb_say(mut s, "", "")
+            }
+            .Err(why) => hb_say(mut s, why.en, why.es),
+        }
+        return .None
+    }
+    let plan = if tag == HB_SAVE { hb_plan_save(s, data) } else { hb_plan_deck(s, data, tag) }
+    match plan {
+        .Ok(act) => {
+            let .Some(picture) = s.picture.clone() else { return .None }
+            hb_say(mut s, "", "")
+            s.tokens += 1
+            let token = s.tokens
+            hb_launch(mut s, HbOperation { token, act }, picture.server)
+        }
+        .Err(why) => {
+            hb_say(mut s, why.en, why.es)
+            .None
+        }
+    }
+}
+
+/// Whether a control does something now.
+priv fn hb_enabled(s: HbState, data: HbData, tag: i64) -> bool {
+    let count = if s.draft is .Some(draft) { draft.clips.len() } else { 0 }
+    let settled = s.flight.is_none() && s.doubt.is_none()
+    if tag >= HB_ROW && tag < HB_ROW + HB_ROWS.to_i64() { return hb_first(s) + (tag - HB_ROW).to_u64() < count }
+    match tag {
+        HB_REFRESH => true,
+        HB_SAVE => hb_plan_save(s, data).is_ok(),
+        HB_UNDO => hb_open(s) && s.draft is .Some(draft) && !draft.past.is_empty(),
+        HB_REDO => hb_open(s) && s.draft is .Some(draft) && !draft.future.is_empty(),
+        HB_DISCARD => settled && (highlights_unsaved(s) || (s.draft is .Some(draft) && draft.conflict)),
+        HB_KEEP => settled && data.current && s.draft is .Some(draft) && draft.conflict && hb_reel(s).is_some() && !hb_scored(s),
+        HB_BACK => hb_first(s) > 0,
+        HB_NEXT => hb_first(s) + HB_ROWS < count,
+        HB_ABOVE => s.clip > 0,
+        HB_BELOW => s.clip + 1 < count,
+        HB_REPEAT => s.flight.is_none() && hb_unrepeatable(s, data).en.is_empty(),
+        HB_DISMISS => s.doubt.is_some() && data.online && data.current,
+        HB_DECK => s.picture is .Some(picture) && picture.decks.len() > 1,
+        _ => if hb_deck_tag(tag) { hb_plan_deck(s, data, tag).is_ok() } else { hb_plan(s, tag).is_ok() },
+    }
+}
+
+// ---- Answers -------------------------------------------------------------
+
+/// Reports what became of an operation. False: late or unknown.
+priv fn hb_answer(mut s: HbState, token: u64, outcome: HbOutcome) -> bool {
+    let .Some(held) = s.flight else { return false }
+    if held.operation.token != token { return false }
+    if outcome == .Unknown {
+        hb_unsure(mut s)
+        return true
+    }
+    let .Some(flight) = s.flight.take() else { return false }
+    let again = flight.operation.again
+    match outcome {
+        .Accepted => {
+            let .Save { spec, .. } = flight.operation.act else {
+                hb_say(mut s, "Done.", "Hecho.", false)
+                return true
+            }
+            if s.draft is .Some(draft) && draft.base.id == spec.id {
+                // Undo still reaches the clips from before, as a new draft.
+                s.draft = .Some(HbDraft { base: spec.clone(), conflict: false, ..draft.clone() })
+            }
+            hb_say(mut s, "Saved. Undo brings the earlier clips back as a new draft.", "Guardado. Deshacer recupera los clips anteriores como borrador nuevo.", false)
+        }
+        .Stale => hb_say(mut s, "The reel or the show changed first, so nothing was saved. Look again.", "El resumen o el proyecto cambió antes, así que no se guardó nada. Revísalo."),
+        .Refused { issue } => {
+            // Refused at the door, which says nothing about the first time.
+            if again && issue != "conflict" { s.doubt = .Some(HbDoubt { operation: flight.operation.clone(), server: flight.server.clone() }) }
+            let why = hb_reason(issue, flight.operation.act is .Save { .. })
+            hb_say(mut s, why.en, why.es)
+        }
+        .Unsent => {
+            if again { s.doubt = .Some(HbDoubt { operation: flight.operation.clone(), server: flight.server.clone() }) }
+            hb_say(mut s, "Not sent. Try again.", "No se envió. Inténtalo otra vez.")
+        }
+        .Unknown => {}
+    }
+    true
+}

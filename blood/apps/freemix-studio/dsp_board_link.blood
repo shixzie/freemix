@@ -1,0 +1,634 @@
+namespace freemix_studio_main
+
+// The control session of the Strip DSP page. It has a connection of its own,
+// like Plugins: the other sessions do not carry racks. The worker owns the
+// socket and reads; the main thread owns the page.
+//
+// Every edit is written at most once. Its key comes from its token, so a repeat
+// that the operator asks for carries the first key and the server answers with
+// the first receipt. Nothing here says or keeps a line, a path, the credential
+// or a message of the server.
+
+priv const DSP_LINK_GREET_MS: u64 = 5_000
+/// The daemon sends a heartbeat every five seconds.
+priv const DSP_LINK_SILENCE_MS: u64 = 16_000
+// Shorter than the page's own limit, so that the page hears it from here.
+priv const DSP_LINK_COMMAND_MS: u64 = 8_000
+/// An unanswered or failed read is asked again after this long.
+priv const DSP_LINK_ASK_MS: u64 = 2_000
+/// Between two reads, however fast a fader of the strip moves.
+priv const DSP_LINK_GAP_MS: u64 = 100
+// Changes have events. This only finds a padlock that had none.
+priv const DSP_LINK_POLL_MS: u64 = 5_000
+/// After the server said that it has no processing service.
+priv const DSP_LINK_REST_MS: u64 = 5_000
+/// A session nobody looks at is closed after this long.
+priv const DSP_LINK_HIDDEN_MS: u64 = 30_000
+/// Connecting stops after this many failures, until Refresh.
+priv const DSP_LINK_ATTEMPTS: u64 = 8
+priv const DSP_LINK_LINES: u64 = 256
+/// Room in the channels between the page and its worker.
+priv const DSP_JOB_ROOM: u64 = 8
+priv const DSP_FRAME_ROOM: u64 = 2
+
+/// From the window to the worker.
+@derive(Eq)
+priv enum DspLinkJob {
+    /// Whether the page is on screen or waits for an answer. Only then is a
+    /// connection made.
+    Show { visible: bool }
+    /// The strip that the page shows.
+    Focus { input: u64 }
+    /// Read the strip again, and connect again if that had stopped.
+    Refresh
+    /// `epoch` is that of the strip the edit was made on.
+    Send { epoch: u64, operation: DspBoardOperation }
+}
+
+@derive(Eq)
+priv struct DspLinkAnswer { token: u64, outcome: DspBoardOutcome }
+
+/// From the worker to the window. The answers belong to `data.epoch`.
+priv struct DspLinkFrame { data: DspBoardData, answers: Vec<DspLinkAnswer> = [] }
+
+@derive(Copy, Eq, Show)
+priv enum DspLinkPhase { Idle, Greeting, Live }
+
+priv struct DspLinkSent { token: u64, id: str, until_ms: u64 }
+
+priv struct DspLinkAsk { id: str, input: u64, at_ms: u64 }
+
+priv struct DspLink {
+    nonce: str
+    phase: DspLinkPhase = .Idle
+    // Counts the connections that were live and broke.
+    epoch: u64 = 1
+    role: Option<freemix.protocol.Role> = .None
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    wanted: bool = false
+    hidden_at: u64 = 0
+    stopped: bool = false
+    attempts: u64 = 0
+    retry_at: u64 = 0
+    began_at: u64 = 0
+    heard_at: u64 = 0
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    revision: u64 = 0
+    serial: u64 = 0
+    // A revision was missed or could not be read. Only a new connection helps.
+    resync: bool = false
+    // The last revision that may have changed the strip.
+    due: u64 = 0
+    stale: bool = true
+    focus: u64 = 0
+    message: Option<freemix.protocol.DspDeskMessage> = .None
+    gone: u64 = 0
+    ask: Option<DspLinkAsk> = .None
+    asked_at: u64 = 0
+    poll_at: u64 = 0
+    sent: Option<DspLinkSent> = .None
+    last_token: u64 = 0
+    // Kept until the window took them.
+    answers: Vec<DspLinkAnswer> = []
+    changed: bool = true
+    // The transport keeps every sent line for inspection. A live session drops
+    // them at once, because the first one is the credential.
+    scrub: bool = true
+}
+
+/// `nonce` must be unique per process: it begins every retry key.
+priv fn new_dsp_link(nonce: str) -> DspLink { DspLink { nonce: nonce.clone() } }
+
+priv fn dsp_link_report(mut s: DspLink, token: u64, outcome: DspBoardOutcome) {
+    s.answers.push(DspLinkAnswer { token, outcome: outcome.clone() })
+    s.changed = true
+}
+
+// ---- Connection ----------------------------------------------------------
+
+priv fn dsp_link_write(s: DspLink, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+/// `stop`: trying again by itself would not help.
+priv fn dsp_link_offline(mut s: DspLink, en: str, es: str, now_ms: u64, stop: bool = false) needs { freemix.client.ClientTransport } {
+    // Unlike `close`, this also drops lines in its buffers.
+    freemix.client.ClientTransport.reset()
+    // The new epoch tells the page that what was out is uncertain.
+    if s.phase == .Live { s.epoch += 1 }
+    s.phase = .Idle
+    s.role = .None
+    s.server = .None
+    s.resync = false
+    s.stale = true
+    s.due = 0
+    s.message = .None
+    s.gone = 0
+    s.ask = .None
+    s.sent = .None
+    s.answers = []
+    s.attempts += 1
+    s.stopped = stop || s.attempts >= DSP_LINK_ATTEMPTS
+    s.retry_at = now_ms.saturating_add(500 * (1u64 << std.num.min(s.attempts, 5).to_u32()))
+    s.problem = if s.stopped && !stop { freemix.ui.guide_text("${en} Press Refresh to try again.", "${es} Pulsa Leer para reintentar.") } else { freemix.ui.guide_text(en, es) }
+    s.changed = true
+}
+
+priv fn dsp_link_lost(mut s: DspLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    dsp_link_offline(mut s, "The control connection was lost.", "Se perdió la conexión de control.", now_ms)
+}
+
+priv fn dsp_link_greet(mut s: DspLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.phase = .Greeting
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    s.server = .None
+    // The control protocol is plaintext. Checked again where the credential
+    // leaves, whoever made the target.
+    if (try DeckTarget.open(target.endpoint, target.token)).is_err() {
+        return dsp_link_offline(mut s, "Strip processing works only over local control.", "El procesado solo funciona con control local.", now_ms, true)
+    }
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() {
+        return dsp_link_offline(mut s, "The server's control port is unreachable.", "No se alcanza el puerto de control del servidor.", now_ms)
+    }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+    })) catch { _ => return dsp_link_offline(mut s, "Invalid handshake.", "Conexión no válida.", now_ms, true) }
+    if !dsp_link_write(s, "Bearer ${target.token}\n") || !dsp_link_write(s, hello) { dsp_link_lost(mut s, now_ms) }
+}
+
+/// Advances the session without waiting for answers. Call it every few
+/// milliseconds.
+priv fn dsp_link_step(mut s: DspLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase == .Idle {
+        if !s.wanted || s.stopped || now_ms < s.retry_at { return }
+        dsp_link_greet(mut s, target, now_ms)
+    }
+    for _ in 0..DSP_LINK_LINES {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch { _ => return dsp_link_lost(mut s, now_ms) }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            dsp_link_accept(mut s, text, now_ms)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            // The daemon closes a session with a bad credential without a reply.
+            if s.phase == .Greeting && s.server.is_none() {
+                return dsp_link_offline(mut s, "The server refused the control credential.", "El servidor rechazó la credencial de control.", now_ms, true)
+            }
+            return dsp_link_offline(mut s, "The server closed the processing session.", "El servidor cerró la sesión de procesado.", now_ms)
+        }
+        break
+    }
+    if s.phase == .Idle { return }
+    if now_ms.saturating_sub(s.heard_at) >= DSP_LINK_SILENCE_MS || (s.phase == .Greeting && now_ms.saturating_sub(s.began_at) >= DSP_LINK_GREET_MS) {
+        return dsp_link_offline(mut s, "The server stopped responding.", "El servidor no responde.", now_ms)
+    }
+    if s.phase != .Live { return }
+    let late = if s.sent is .Some(sent) { now_ms >= sent.until_ms } else { false }
+    if late { dsp_link_settle(mut s, .Unknown) }
+    if s.sent.is_some() { return }
+    if !s.wanted && now_ms.saturating_sub(s.hidden_at) >= DSP_LINK_HIDDEN_MS {
+        dsp_link_offline(mut s, "", "", now_ms)
+        s.attempts = 0
+        s.stopped = false
+        return
+    }
+    if s.resync { return dsp_link_offline(mut s, "Reading the show again.", "Volviendo a leer el proyecto.", now_ms) }
+    dsp_link_ask(mut s, now_ms)
+}
+
+/// Ends the session. An operation still out may be done.
+priv fn DspLink.close(mut s: DspLink) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    s.phase = .Idle
+    s.wanted = false
+    s.role = .None
+    s.server = .None
+    s.message = .None
+    s.sent = .None
+    s.answers = []
+}
+
+// ---- Reading -------------------------------------------------------------
+
+// The strip may have changed. `revision` is 0 when it is not known. A read
+// that is under way stays: its answer is dropped if it is too old.
+priv fn dsp_link_stale(mut s: DspLink, revision: u64) {
+    s.due = std.num.max(s.due, revision)
+    s.stale = true
+    s.poll_at = 0
+    s.changed = true
+}
+
+priv fn dsp_link_ask(mut s: DspLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if !s.wanted || !dsp_board_audio(s.role) || s.focus == 0 || s.gone == s.focus { return }
+    if s.ask is .Some(ask) {
+        if now_ms.saturating_sub(ask.at_ms) < DSP_LINK_ASK_MS { return }
+        s.ask = .None
+    }
+    if now_ms < s.poll_at || now_ms.saturating_sub(s.asked_at) < DSP_LINK_GAP_MS { return }
+    s.serial += 1
+    let id = "${s.nonce}-dsp-read-${s.serial}"
+    let .Some(line) = dsp_wire_ask(freemix.protocol.DspDeskRequest { request_id: id.clone(), query: freemix.protocol.DspDeskQuery { input: input_wire(s.focus) } }) else { return }
+    s.ask = .Some(DspLinkAsk { id, input: s.focus, at_ms: now_ms })
+    s.asked_at = now_ms
+    if !dsp_link_write(s, line) { dsp_link_lost(mut s, now_ms) }
+}
+
+/// Takes one answer. Whatever does not fit the question is dropped.
+priv fn dsp_link_take(mut s: DspLink, message: freemix.protocol.DspDeskMessage, now_ms: u64) {
+    let .Some(ask) = s.ask.clone() else { return }
+    if ask.id != message.request_id || s.phase != .Live || !dsp_board_audio(s.role) { return }
+    s.ask = .None
+    if s.server != .Some(message.server.clone()) || message.state.input.value != ask.input {
+        s.stale = true
+        s.poll_at = now_ms.saturating_add(DSP_LINK_REST_MS)
+        s.problem = freemix.ui.guide_text("The server's processing report cannot be read.", "No se puede leer el informe de procesado del servidor.")
+        s.changed = true
+        return
+    }
+    // Of a strip that was left, or older than a change that is known of.
+    if ask.input != s.focus || message.revision < s.due { return }
+    // The read can be ahead of the events, or behind events of other things.
+    let next = freemix.protocol.DspDeskMessage { request_id: "", revision: std.num.max(message.revision, s.revision), ..message.clone() }
+    if s.message != .Some(next.clone()) || s.stale || !s.problem.en.is_empty() { s.changed = true }
+    s.message = .Some(next)
+    s.stale = false
+    s.problem = freemix.ui.guide_text("", "")
+    s.poll_at = now_ms.saturating_add(DSP_LINK_POLL_MS)
+}
+
+/// Whether a durable event may have changed the strip, its padlock or its
+/// name. One that is not known here may.
+priv fn dsp_link_touches(event: freemix.protocol.DurableEvent, input: u64) -> bool {
+    match event.event_type {
+        "dsp_changed" => {
+            let named = dsp_wire_changed(event.payload)
+            named == 0 || named == input
+        }
+        // The mixer's live switches of a strip come this way too.
+        "mixer_changed" => {
+            let .Ok(.MixerChanged { change, .. }) = (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) else { return true }
+            match change {
+                .Strip { state } => state.input.value == input,
+                .Stale => true,
+                _ => false,
+            }
+        }
+        "plugin_desk_changed" | "grade_changed" => false,
+        // What leaves an input's plugins alone leaves its rack alone.
+        kind => !plugin_link_apart(kind),
+    }
+}
+
+priv fn dsp_link_commit(mut s: DspLink, batch: freemix.protocol.DurableEventBatch) {
+    if s.phase != .Live { return }
+    let revision = batch.cursor.revision
+    if s.server != .Some(batch.cursor.server.clone()) || (try batch.validate()).is_err() || revision > s.revision + 1 {
+        s.resync = true
+        return
+    }
+    if revision <= s.revision { return }
+    s.revision = revision
+    let touched = false
+    for event in batch.events { if dsp_link_touches(event, s.focus) { touched = true } }
+    let .Some(held) = s.message.clone() else {
+        if touched { s.due = std.num.max(s.due, revision) }
+        return
+    }
+    if touched {
+        // A read that was ahead of the events has this change already.
+        if !s.stale && held.revision >= revision { s.due = std.num.max(s.due, revision) } else { dsp_link_stale(mut s, revision) }
+        return
+    }
+    // Nothing to read, but the next edit must name the newest revision.
+    if !s.stale && revision > held.revision {
+        s.message = .Some(freemix.protocol.DspDeskMessage { revision, ..held })
+        s.changed = true
+    }
+}
+
+// ---- Messages ------------------------------------------------------------
+
+priv fn dsp_link_accept(mut s: DspLink, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if dsp_wire_answer(line) is .Some(message) { return dsp_link_take(mut s, message, now_ms) }
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => {
+            if s.phase == .Greeting { return dsp_link_offline(mut s, "The server sent an invalid record.", "El servidor envió datos no válidos.", now_ms) }
+            // A change or an answer that is lost this way must not go unnoticed.
+            s.resync = true
+            return
+        }
+    }
+    match move frame {
+        .CommandResult(result) => dsp_link_result(mut s, result, now_ms),
+        .Server(message) => match move message {
+            .HandshakeResponse(response) => {
+                if response.outcome is .Rejected { .. } {
+                    return dsp_link_offline(mut s, "The server rejected this Studio version.", "El servidor rechazó esta versión de Studio.", now_ms, true)
+                }
+                if s.phase != .Greeting || s.server.is_some() || !(response.outcome is .Snapshot { .. }) {
+                    return dsp_link_offline(mut s, "Unexpected handshake.", "Conexión inesperada.", now_ms)
+                }
+                let role = response.granted_role
+                if !role.allows_audio() {
+                    dsp_link_offline(mut s, "Strip processing needs the audio, operator or admin role.", "El procesado requiere el rol de audio, operador o administrador.", now_ms, true)
+                    // The page then drops what an earlier role let it show.
+                    s.role = .Some(role)
+                    return
+                }
+                s.role = .Some(role)
+                s.server = .Some(response.server.clone())
+                s.revision = response.current_revision
+            }
+            .Snapshot(snapshot) => {
+                // The show itself is the other session's business.
+                if s.phase == .Live { return }
+                let known = s.server is .Some(server) && server.engine_identity() == snapshot.engine
+                if !known || s.revision != snapshot.revision { return dsp_link_offline(mut s, "Unexpected show state.", "Estado inesperado del proyecto.", now_ms) }
+                s.phase = .Live
+                s.problem = freemix.ui.guide_text("", "")
+                dsp_link_stale(mut s, snapshot.revision)
+            }
+            .DurableEventBatch(batch) => dsp_link_commit(mut s, batch),
+            .DurableGap(_) => { s.resync = true }
+            .Heartbeat(beat) => {
+                if s.server != .Some(beat.server.clone()) { return dsp_link_offline(mut s, "The server changed.", "El servidor cambió.", now_ms) }
+                // A connection that lasted this long starts counting again.
+                if s.phase == .Live { s.attempts = 0 }
+                let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+                    freemix.protocol.HeartbeatAcknowledgementMessage {
+                        server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                    })) catch { _ => return }
+                if !dsp_link_write(s, answer) { dsp_link_lost(mut s, now_ms) }
+            }
+            .Error(error) => {
+                if s.phase == .Greeting {
+                    return dsp_link_offline(mut s, "The server refused the processing session.", "El servidor rechazó la sesión de procesado.", now_ms, true)
+                }
+                if error.request_id is .Some(id) { dsp_link_error(mut s, id, error.error.code, now_ms) }
+            }
+            _ => (),
+        },
+    }
+}
+
+/// What a result says for certain. Only a refusal that names its reason proves
+/// that an edit was not made: the rest can also mean a lost store or reply.
+priv fn dsp_link_outcome(result: freemix.protocol.CommandResult) -> DspBoardOutcome {
+    match result {
+        .Accepted { revision, .. } => .Accepted { revision },
+        .Rejected { code, message, fields, reason, .. } => {
+            if message.contains("outcome unknown") || code == "internal" || code == "session_invalid" { return .Unknown }
+            if code == "revision_conflict" || reason == .Some(freemix.protocol.RefusalCode.RevisionConflict) { return .Stale }
+            if !fields.is_empty() {
+                let issue = fields[0].code.clone()
+                return if issue == "input_changed" || issue == "dsp_changed" { .Stale } else { .Refused { issue } }
+            }
+            if code == "unavailable" { return .Unknown }
+            .Refused { issue: code.clone() }
+        }
+    }
+}
+
+priv fn dsp_link_settle(mut s: DspLink, outcome: DspBoardOutcome) {
+    let .Some(sent) = s.sent.take() else { return }
+    // Whatever became of it, the page goes on from what the server holds now.
+    s.ask = .None
+    let revision: u64 = if outcome is .Accepted { revision } { revision } else { 0 }
+    if !(outcome is .Refused { .. }) { dsp_link_stale(mut s, revision) }
+    dsp_link_report(mut s, sent.token, outcome)
+}
+
+// A read that is refused comes back as a result too.
+priv fn dsp_link_result(mut s: DspLink, result: freemix.protocol.CommandResult, now_ms: u64) {
+    let id = freemix.client.command_result_id(result)
+    // Late answers to a first try find another ID here, and are dropped.
+    if s.sent is .Some(sent) && sent.id == id { return dsp_link_settle(mut s, dsp_link_outcome(result)) }
+    if result is .Rejected { code, fields, .. } {
+        dsp_link_unread(mut s, id, code, if fields.is_empty() { "" } else { fields[0].code.clone() }, now_ms)
+    }
+}
+
+// The read `id` was refused.
+priv fn dsp_link_unread(mut s: DspLink, id: str, code: str, issue: str, now_ms: u64) {
+    let .Some(ask) = s.ask.clone() else { return }
+    if ask.id != id || s.phase != .Live { return }
+    s.ask = .None
+    s.changed = true
+    if issue == "unknown_input" || code == "not_found" {
+        if ask.input == s.focus {
+            s.gone = ask.input
+            s.message = .None
+            s.stale = true
+        }
+        return
+    }
+    if code == "resource_exhausted" {
+        s.poll_at = now_ms.saturating_add(DSP_LINK_ASK_MS)
+        return
+    }
+    s.poll_at = now_ms.saturating_add(DSP_LINK_REST_MS)
+    s.stale = true
+    if code == "permission_denied" {
+        s.message = .None
+        s.problem = dsp_board_reason(code)
+        return
+    }
+    s.problem = freemix.ui.guide_text("The server has no strip processing service.", "El servidor no ofrece el procesado de canales.")
+}
+
+priv fn dsp_link_error(mut s: DspLink, id: str, code: str, now_ms: u64) {
+    if s.phase != .Live { return }
+    if s.sent is .Some(sent) && sent.id == id {
+        // Only these are answered before the command is looked at.
+        let certain = code == "resource_exhausted" || code == "permission_denied"
+        return dsp_link_settle(mut s, if certain { DspBoardOutcome.Refused { issue: code.clone() } } else { DspBoardOutcome.Unknown })
+    }
+    dsp_link_unread(mut s, id, code, "", now_ms)
+}
+
+// ---- Work ----------------------------------------------------------------
+
+priv fn dsp_link_send(mut s: DspLink, epoch: u64, operation: DspBoardOperation, now_ms: u64) needs { freemix.client.ClientTransport } {
+    // Made for a connection that broke. The page has it in doubt.
+    if epoch != s.epoch { return }
+    let token = operation.token
+    // Sent already. Only the operator's own repeat may use a token again.
+    if !operation.again && token <= s.last_token { return }
+    s.last_token = std.num.max(s.last_token, token)
+    if s.phase != .Live || s.sent.is_some() || s.resync { return dsp_link_report(mut s, token, .Unsent) }
+    if !dsp_board_audio(s.role) { return dsp_link_report(mut s, token, .Refused { issue: "permission_denied" }) }
+    let key = "${s.nonce}-dsp-${token}"
+    let id = key.clone()
+    let expected = operation.revision
+    if operation.again {
+        // Its own ID, so that a late first answer is not taken for this one.
+        s.serial += 1
+        id = "${key}-r${s.serial}"
+    } else {
+        // Other work may have moved the show since the page was painted. The
+        // guards are still those of the strip the operator saw.
+        let same: Option<u64> = .None
+        let c = operation.command
+        if !s.stale && s.message is .Some(held) && held.state.input == c.input && held.state.generation == c.generation
+            && held.state.fingerprint == c.fingerprint { same = .Some(held.revision) }
+        let .Some(now) = same else { return dsp_link_report(mut s, token, .Stale) }
+        expected = now
+    }
+    let .Some(line) = dsp_wire_edit(id, key, expected, operation.command) else { return dsp_link_report(mut s, token, .Unsent) }
+    s.sent = .Some(DspLinkSent { token, id, until_ms: now_ms.saturating_add(DSP_LINK_COMMAND_MS) })
+    // Part of the line may have left.
+    if !dsp_link_write(s, line) { dsp_link_lost(mut s, now_ms) }
+}
+
+priv fn dsp_link_job(mut s: DspLink, job: DspLinkJob, now_ms: u64) needs { freemix.client.ClientTransport } {
+    match job {
+        .Show { visible } => {
+            if s.wanted && !visible { s.hidden_at = now_ms }
+            s.wanted = visible
+            if visible && s.phase == .Idle { dsp_link_retry(mut s, now_ms) }
+        }
+        .Focus { input } => {
+            if s.focus == input { return }
+            s.focus = input
+            s.message = .None
+            s.gone = 0
+            s.ask = .None
+            s.asked_at = 0
+            dsp_link_stale(mut s, 0)
+        }
+        .Refresh => {
+            s.gone = 0
+            if s.phase == .Idle { dsp_link_retry(mut s, now_ms) } else if s.phase == .Live { dsp_link_stale(mut s, 0) }
+        }
+        .Send { epoch, operation } => dsp_link_send(mut s, epoch, operation, now_ms),
+    }
+    s.changed = true
+}
+
+priv fn dsp_link_retry(mut s: DspLink, now_ms: u64) {
+    s.stopped = false
+    s.attempts = 0
+    s.retry_at = now_ms
+    s.problem = freemix.ui.guide_text("", "")
+}
+
+priv fn dsp_link_frame(s: DspLink) -> DspLinkFrame {
+    DspLinkFrame {
+        data: DspBoardData { online: s.phase == .Live, epoch: s.epoch, role: if s.phase == .Greeting { .None } else { s.role }, problem: s.problem.clone(),
+            current: s.phase == .Live && !s.stale, message: s.message.clone(), gone: s.gone },
+        answers: s.answers.clone(),
+    }
+}
+
+/// Owns the session until `jobs` is closed. Run it beside `outputs_worker`.
+/// Nothing that still waits when the window closes is sent.
+priv fn dsp_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<DspLinkJob>, frames: std.sync.Channel<DspLinkFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = new_dsp_link(nonce)
+        defer s.close()
+        loop {
+            if jobs.is_closed() { return }
+            let now = std.sys.Clock.now() / 1_000_000
+            for _ in 0..DSP_JOB_ROOM {
+                match jobs.try_recv() {
+                    .Ok(job) => dsp_link_job(mut s, job, now),
+                    .Err(.Closed) => return,
+                    .Err(.Empty) => break,
+                }
+            }
+            dsp_link_step(mut s, target, now)
+            // A frame without room is made again, with its answers.
+            if s.changed && frames.try_send(dsp_link_frame(s)) is .Ok(_) {
+                s.changed = false
+                s.answers = []
+            }
+            let rest: i64 = if s.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch { _ => return }
+        }
+    }
+}
+
+// ---- The window's side ---------------------------------------------------
+
+/// The Strip DSP page and what it knows of its session. Main thread.
+priv struct DspMount {
+    state: DspBoardState = DspBoardState {}
+    data: DspBoardData = DspBoardData {}
+    // What the worker was told.
+    told: bool = false
+    focus: u64 = 0
+}
+
+priv fn dsp_mount_take(mut m: DspMount, frame: DspLinkFrame) {
+    // Answers of a connection the page has not seen yet are for nobody.
+    if frame.data.epoch == m.data.epoch {
+        for answer in frame.answers { let _ = dsp_board_answer(mut m.state, answer.token, answer.outcome) }
+    }
+    // The names are the window's own.
+    let stage = m.data.stage.clone()
+    m.data = DspBoardData { stage, ..frame.data.clone() }
+}
+
+/// Call once per pass, also while another page is shown and before any press.
+/// `visible` is whether the Strip DSP page is on screen.
+priv fn dsp_mount_pull(mut m: DspMount, visible: bool, stage: DspBoardStage, now_ms: u64, jobs: std.sync.Channel<DspLinkJob>, frames: std.sync.Channel<DspLinkFrame>) {
+    if m.data.stage != stage { m.data.stage = stage.clone() }
+    while frames.try_recv() is .Ok(frame) {
+        dsp_mount_take(mut m, frame)
+        // One frame at a time, so that no reading between two is skipped.
+        dsp_board_sync(mut m.state, m.data, now_ms)
+    }
+    dsp_board_sync(mut m.state, m.data, now_ms)
+    let wanted = visible || m.state.flight.is_some()
+    if wanted != m.told && jobs.try_send(.Show { visible: wanted }) is .Ok(_) { m.told = wanted }
+    let input = m.state.input
+    if input != m.focus && jobs.try_send(.Focus { input }) is .Ok(_) { m.focus = input }
+}
+
+/// Hands over what a press returned. What finds no room is reported as not
+/// sent, and never waits for a later reading.
+priv fn dsp_mount_send(mut m: DspMount, operation: Option<DspBoardOperation>, jobs: std.sync.Channel<DspLinkJob>) {
+    let .Some(ready) = operation else { return }
+    let token = ready.token
+    if jobs.try_send(.Send { epoch: m.data.epoch, operation: ready.clone() }) is .Err(_) {
+        let _ = dsp_board_answer(mut m.state, token, .Unsent)
+    }
+}
+
+/// Call after the worker has ended: drops frames nobody took.
+priv fn dsp_mount_end(mut m: DspMount, frames: std.sync.Channel<DspLinkFrame>) {
+    while frames.try_recv() is .Ok(_) {}
+    m.data = DspBoardData {}
+    dsp_board_blank(mut m.state)
+}
+
+/// Whether a snapshot of the page has what it will show.
+priv fn dsp_mount_reported(m: DspMount) -> bool {
+    if !m.data.problem.en.is_empty() { return true }
+    // A role that may not see them is told so at once.
+    if m.data.role.is_some() && !dsp_board_audio(m.data.role) { return true }
+    if m.data.online && m.data.stage.inputs.is_empty() { return true }
+    m.data.current && m.state.editor.is_some()
+}
+
+/// Whether closing must wait for the operator. It says why on the page. Call
+/// it once per attempt, unless the operator was just asked.
+priv fn dsp_mount_keep_open(mut m: DspMount) -> bool {
+    if dsp_board_unsaved(m.state) {
+        dsp_board_say(mut m.state, "Unsaved changes. Save them, or close again to lose them.", "Cambios sin guardar. Guárdalos, o cierra otra vez para perderlos.")
+        return true
+    }
+    if dsp_board_unsettled(m.state) {
+        dsp_board_say(mut m.state, "The outcome of the last Save is not known yet. Close again to leave anyway.", "Aún no se sabe el resultado del último Guardar. Cierra otra vez para salir igualmente.")
+        return true
+    }
+    false
+}

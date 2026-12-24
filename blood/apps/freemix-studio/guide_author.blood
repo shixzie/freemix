@@ -1,0 +1,239 @@
+namespace freemix_studio_main
+
+// The explanations of the eight authoring pages, for the window's Help: what
+// each control is, why it is off, and its Spanish name. The pages own nearly
+// all of the words; this file collects them and fills what they leave out.
+//
+// Only `guide_author_bind`, `guide_author_language` and `guide_author_reason`
+// know the fields of AuthorPanes and AuthorState.
+
+/// The reel menu and the numbers of a clip, in the order of the pane's cells.
+priv const GUIDE_REEL_FIELDS: [str; 4] = ["highlights.reel", "highlights.start", "highlights.end", "highlights.dissolve"]
+priv const GUIDE_TEMPLATE_FIELDS: [str; 3] = ["template.title", "template.setting", "template.canvas"]
+
+// ---- Entries -------------------------------------------------------------
+
+/// The Playlist page has "list.next", "list.remove" and "list.input" already.
+/// The Media Lists page knows its own as "list." and the window as "medialist.".
+priv fn guide_author_list_id(id: str) -> str { if id.starts_with("list.") { "media${id}" } else { id.clone() } }
+
+priv fn guide_author_list_own(id: str) -> str { if id.starts_with("medialist.") { "${id[5..id.len()]}" } else { id.clone() } }
+
+priv fn guide_author_reel_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, GUIDE_REEL_FIELDS[0], .Open, "Reel to edit", "Resumen que se edita", "Shows the clips of this reel. Save or discard your draft first.",
+        "Muestra los clips de este resumen. Guarda o descarta antes tu borrador.")
+    guide_field(mut o, GUIDE_REEL_FIELDS[1], .Edit, "Trim start, frames", "Recorte inicial, fotogramas", "Whole frames left out at the start of the clip. Save sends it.",
+        "Fotogramas enteros que se quitan al inicio del clip. Guardar lo envía.")
+    guide_field(mut o, GUIDE_REEL_FIELDS[2], .Edit, "Trim end, frames", "Recorte final, fotogramas", "Whole frames left out at the end of the clip. Save sends it.",
+        "Fotogramas enteros que se quitan al final del clip. Guardar lo envía.")
+    guide_field(mut o, GUIDE_REEL_FIELDS[3], .Edit, "Dissolve, frames", "Fundido, fotogramas", "Whole frames of dissolve from the clip before. Save sends it.",
+        "Fotogramas enteros de fundido desde el clip anterior. Guardar lo envía.")
+}
+
+priv fn guide_author_cue_fields(mut o: Vec<GuideEntry>) {
+    for field in CA_FIELDS {
+        let (name, help) = ca_field_text(field)
+        guide_field(mut o, ca_field_id(field), if field == .List { GuideNeed.Open } else { GuideNeed.Edit }, name.en, name.es, help.en, help.es)
+    }
+}
+
+// Actions and fields together: two of the pages give both in one list.
+priv fn guide_author_all() -> Vec<GuideEntry> {
+    let out: Vec<GuideEntry> = []
+    grade_board_entries(mut out)
+    grade_board_fields(mut out)
+    dsp_board_guides(mut out)
+    dsp_board_field_guides(mut out)
+    trigger_board_guides(mut out)
+    overlay_board_guides(mut out)
+    overlay_board_fields(mut out)
+    highlights_guides(mut out)
+    guide_author_reel_fields(mut out)
+    ca_guides(mut out)
+    guide_author_cue_fields(mut out)
+    let lists: Vec<GuideEntry> = []
+    list_board_guides(mut lists)
+    for e in lists { out.push(GuideEntry { id: guide_author_list_id(e.id), ..e.clone() }) }
+    template_board_entries(mut out)
+    template_board_fields(mut out)
+    out
+}
+
+/// Every action of the eight pages. For `guide_actions`.
+priv fn guide_author_entries(mut o: Vec<GuideEntry>) {
+    for e in guide_author_all() { if e.count > 0 { o.push(e.clone()) } }
+}
+
+/// Every menu and text field of the eight pages. For `guide_fields`.
+priv fn guide_author_fields(mut o: Vec<GuideEntry>) {
+    for e in guide_author_all() { if e.count == 0 { o.push(e.clone()) } }
+}
+
+/// The names that the controls ask for, from the pages' own lists.
+priv fn guide_author_field_ids() -> Vec<str> {
+    let out: Vec<str> = ["grade.place"].to_vec()
+    for field in GB_FIELDS { out.push(grade_board_field_id(field)) }
+    for id in GUIDE_DSP_FIELDS { out.push(id.clone()) }
+    for id in TB_FIELD_IDS { out.push(id.clone()) }
+    for id in OB_FIELDS { out.push(id.clone()) }
+    for id in GUIDE_REEL_FIELDS { out.push(id.clone()) }
+    for field in CA_FIELDS { out.push(ca_field_id(field)) }
+    for id in LB_FIELD_IDS { out.push(guide_author_list_id(id)) }
+    for id in GUIDE_TEMPLATE_FIELDS { out.push(id.clone()) }
+    out
+}
+
+// ---- Menus ---------------------------------------------------------------
+
+// The menu titles, in page order.
+priv fn guide_author_menu_names() -> Vec<freemix.ui.GuideText> {
+    [freemix.ui.guide_text("Grades", "Color"), freemix.ui.guide_text("Strip DSP", "Procesado"), freemix.ui.guide_text("Triggers", "Disparadores"),
+        freemix.ui.guide_text("Overlays", "Superposiciones"), freemix.ui.guide_text("Highlights", "Resúmenes"), freemix.ui.guide_text("Cue Editor", "Editor de cues"),
+        freemix.ui.guide_text("Media Lists", "Listas de medios"), freemix.ui.guide_text("Templates", "Plantillas")].to_vec()
+}
+
+priv fn guide_author_menus_in(language: freemix.ui.GuideLanguage) -> Vec<(str, Vec<MenuRow>)> {
+    let strip = dsp_board_menu()
+    if language == .Es { for i in 0..strip.len() { strip[i].title = dsp_board_menu_es(strip[i].title) ?? strip[i].title.clone() } }
+    let names = guide_author_menu_names()
+    [(names[0].pick(language), grade_board_menu(language)), (names[1].pick(language), strip), (names[2].pick(language), trigger_board_menu(language)),
+        (names[3].pick(language), overlay_board_menu(language)), (names[4].pick(language), highlights_menu(language)), (names[5].pick(language), ca_menu(language)),
+        (names[6].pick(language), list_board_menu(language)), (names[7].pick(language), template_board_menu(language))].to_vec()
+}
+
+/// The menus of the eight pages in English, in page order. For `native_menus`.
+priv fn guide_author_menus() -> Vec<(str, Vec<MenuRow>)> { guide_author_menus_in(.En) }
+
+/// The Spanish of a menu's title or of a row. Ask only for these menus: other
+/// pages may use the same English words.
+priv fn guide_author_menu_es(title: str) -> Option<str> {
+    for name in guide_author_menu_names() { if name.en == title { return .Some(name.es.clone()) } }
+    let english = guide_author_menus_in(.En)
+    let spanish = guide_author_menus_in(.Es)
+    for i in 0..english.len() {
+        for j in 0..english[i].1.len() { if english[i].1[j].title == title { return .Some(spanish[i].1[j].title.clone()) } }
+    }
+    .None
+}
+
+/// A row's own words by its tag, which is never ambiguous.
+priv fn guide_author_menu_row(tag: i64, language: freemix.ui.GuideLanguage) -> Option<str> {
+    for menu in guide_author_menus_in(language) {
+        for row in menu.1 { if row.tag == tag { return .Some(row.title.clone()) } }
+    }
+    .None
+}
+
+// ---- Reasons -------------------------------------------------------------
+
+/// Why a control of the Highlights page is off. `id` names a field.
+priv fn guide_author_reel_reason(m: HighlightsMount, tag: i64, id: str) -> str {
+    let s = m.state
+    // Before the first session the page knows no role, and would blame that.
+    if s.role.is_none() {
+        let why = hb_blocked(s, m.data)
+        if !why.en.is_empty() { return guide_joined(why) }
+    }
+    if tag != 0 { return guide_joined(highlights_off(m, tag)) }
+    let known = s.picture.is_some()
+    if id == GUIDE_REEL_FIELDS[0] {
+        return guide_joined(if known { freemix.ui.guide_text("The show has no highlight reel.", "El proyecto no tiene ningún resumen.") } else { hb_blocked(s, m.data) })
+    }
+    if !hb_edits(s.role) { return "Editing reels needs the graphics or admin role. / Editar resúmenes requiere el rol de gráficos o administrador." }
+    if !hb_open(s) { return guide_joined(hb_closed(s)) }
+    if hb_clip(s).is_none() { return "This reel has no clip. / Este resumen no tiene ningún clip." }
+    if id == GUIDE_REEL_FIELDS[3] && s.clip == 0 { return "Nothing comes before the first clip. / No hay nada antes del primer clip." }
+    GUIDE_NOT_NOW.clone()
+}
+
+/// Why a control of the Cue Editor is off. `id` names a field.
+priv fn guide_author_cue_reason(s: CaState, data: CaData, tag: i64, id: str) -> str {
+    if tag != 0 { return guide_joined(ca_off(s, data, tag)) }
+    for field in CA_FIELDS { if ca_field_id(field) == id { return guide_joined(ca_field_off(s, data, field)) } }
+    GUIDE_NOT_NOW.clone()
+}
+
+/// Why a control of the Media Lists page is off, by the window's name for it.
+priv fn guide_author_list_reason(port: ListBoardPort, tag: i64, id: str) -> str { list_board_reason(port, tag, guide_author_list_own(id)) }
+
+/// Why a control of these pages is off, or None on another page. As for
+/// `guide_media_reason`, ask before the window's own session is looked at.
+priv fn guide_author_reason(s: AuthorState, page: WindowPage, c: GuideControl) -> Option<str> {
+    let id = c.entry.id
+    match page {
+        .Grades => .Some(grade_board_reason(s.grades, c.tag, id)),
+        .Dsp => .Some(guide_joined(dsp_board_why(s.dsp.state, s.dsp.data, c.tag, id))),
+        .Triggers => .Some(trigger_board_reason(s.triggers, c.tag, id)),
+        .Overlays => .Some(overlay_board_reason(s.overlays, c.tag, id)),
+        .Highlights => .Some(guide_author_reel_reason(s.highlights, c.tag, id)),
+        .CueAuthor => .Some(guide_author_cue_reason(s.cues.state, s.cues.link.data, c.tag, id)),
+        .MediaLists => .Some(guide_author_list_reason(s.lists, c.tag, id)),
+        .Templates => .Some(template_board_reason(s.templates, c.tag, id)),
+        _ => .None,
+    }
+}
+
+// ---- Controls ------------------------------------------------------------
+
+priv fn guide_author_bind_triggers(mut g: GuideDesk, l: GuideLists, page: Option<WindowPage>, p: TriggerBoardPane) needs { OutputKit } {
+    guide_pair(mut g, l, page, ["trigger.input", "trigger.event", "trigger.shortcut"], [p.inputs.view, p.events.view, p.shortcuts.view])
+    for cell in p.cells { guide_put(mut g, page, cell.view, guide_entry(l.fields, cell.id)) }
+    for row in p.lines { guide_bind(mut g, l, page, [row.button]) }
+    for row in p.buttons { guide_bind(mut g, l, page, [row.view]) }
+}
+
+priv fn guide_author_bind_overlays(mut g: GuideDesk, l: GuideLists, page: Option<WindowPage>, p: OverlayBoardPane) needs { OutputKit } {
+    let views = overlay_board_field_views(p)
+    guide_pair(mut g, l, page, OB_FIELDS, views[0..views.len()])
+    for row in p.channels { guide_bind(mut g, l, page, [row.button]) }
+    for row in p.entries { guide_bind(mut g, l, page, [row.button]) }
+    for row in p.buttons { guide_bind(mut g, l, page, [row.view]) }
+}
+
+priv fn guide_author_bind_reels(mut g: GuideDesk, l: GuideLists, page: Option<WindowPage>, p: HighlightsPane) needs { OutputKit } {
+    let views: Vec<Ref> = [p.reels.view].to_vec()
+    for cell in p.cells { views.push(cell.view) }
+    guide_pair(mut g, l, page, GUIDE_REEL_FIELDS, views[0..views.len()])
+    for row in p.rows { guide_bind(mut g, l, page, [row.button]) }
+    for row in p.buttons { guide_bind(mut g, l, page, [row.view]) }
+}
+
+priv fn guide_author_bind_cues(mut g: GuideDesk, l: GuideLists, page: Option<WindowPage>, p: CaPane) needs { OutputKit } {
+    for field in CA_FIELDS { guide_put(mut g, page, ca_view(p, field), guide_entry(l.fields, ca_field_id(field))) }
+    for row in p.cues { guide_bind(mut g, l, page, [row.pick]) }
+    for row in p.steps { guide_bind(mut g, l, page, [row.pick]) }
+    for row in p.boxes { guide_bind(mut g, l, page, [row.view]) }
+    for row in p.buttons { guide_bind(mut g, l, page, [row.view]) }
+}
+
+priv fn guide_author_bind_lists(mut g: GuideDesk, l: GuideLists, page: Option<WindowPage>, p: ListBoardPane) needs { OutputKit } {
+    for row in list_board_field_views(p) { guide_put(mut g, page, row.1, guide_entry(l.fields, guide_author_list_id(row.0))) }
+    for row in p.lines { guide_bind(mut g, l, page, [row.button]) }
+    for row in p.buttons { guide_bind(mut g, l, page, [row.view]) }
+}
+
+/// Ties every control of the eight pages to its entry. `l` must already hold
+/// `guide_author_entries`, `guide_author_fields` and `guide_author_menus`.
+priv fn guide_author_bind(mut g: GuideDesk, l: GuideLists, p: AuthorPanes) needs { OutputKit } {
+    guide_bind_grades(mut g, l, .Some(.Grades), p.grades)
+    dsp_board_bind(mut g, l, .Some(.Dsp), p.dsp)
+    guide_author_bind_triggers(mut g, l, .Some(.Triggers), p.triggers)
+    guide_author_bind_overlays(mut g, l, .Some(.Overlays), p.overlays)
+    guide_author_bind_reels(mut g, l, .Some(.Highlights), p.highlights)
+    guide_author_bind_cues(mut g, l, .Some(.CueAuthor), p.cues)
+    guide_author_bind_lists(mut g, l, .Some(.MediaLists), p.lists)
+    guide_bind_templates(mut g, l, .Some(.Templates), p.templates)
+}
+
+/// Changes the language of the eight pages. Each one writes its own words, and
+/// does so when it is painted next.
+priv fn guide_author_language(mut p: AuthorPanes, language: freemix.ui.GuideLanguage) {
+    grade_board_language(mut p.grades, language)
+    dsp_board_language(mut p.dsp, language)
+    trigger_board_language(mut p.triggers, language)
+    overlay_board_language(mut p.overlays, language)
+    highlights_language(mut p.highlights, language)
+    ca_language(mut p.cues, language)
+    list_board_language(mut p.lists, language)
+    template_board_language(mut p.templates, language)
+}

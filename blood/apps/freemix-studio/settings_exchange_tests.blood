@@ -1,0 +1,61 @@
+namespace freemix_studio_main
+
+priv fn sxd_data() -> SettingsDeskData {
+    SettingsDeskData { link: freemix.studio.SettingsLink { online: true, revision: 9, changed_at: 5 }, inputs: [1, 2],
+        rows: [freemix.protocol.ShortcutEntry { id: 1, name: "Mine", key: freemix.protocol.parse_shortcut_key("F1"), run: .Script { script: 1 } }], count: 1 }
+}
+
+test "settings exchange: the page previews, sends one edit at a time and then keeps the console settings" {
+    let s = SettingsDesk {}
+    let d = sxd_data()
+    assert !settings_desk_enabled(s, d, SX_APPLY) && !settings_desk_enabled(s, d, SX_PREVIEW)
+    settings_desk_choose(mut s, SettingsChoice { path: "/a/k.fmsettings" })
+    assert settings_desk_press(mut s, d, SX_PREVIEW) == .Some(.Open("/a/k.fmsettings"))
+    let console = freemix.studio.StudioPreferences { crawl_speed_permille: 2_000 }
+    let .Ok((text, _)) = freemix.studio.settings_export_lines("A", .Some(console), [
+        ("One", .Some(freemix.protocol.ShortcutSpec { name: "One", enabled: true, key: freemix.protocol.parse_shortcut_key("F2"), osc: .None, action: .Script { script: 3 } }), ""),
+        ("Two", .Some(freemix.protocol.ShortcutSpec { name: "Two", enabled: true, key: .None, osc: .None, action: .Script { script: 4 } }), ""),
+    ]) else { assert false; return }
+    settings_desk_opened(mut s, d, freemix.studio.settings_parse(text))
+    assert settings_desk_enabled(s, d, SX_APPLY) && settings_desk_press(mut s, d, SX_APPLY).is_none()
+    let first = settings_desk_turn(mut s, d, 0)
+    assert first.0 is .Some(one) && one.revision == 9 && one.command is .Create { shortcut: 2, .. } && first.1.is_none()
+    settings_desk_unsent(mut s)
+    assert settings_desk_turn(mut s, d, 1).0.is_some() && settings_desk_turn(mut s, d, 2).0.is_none()
+    d.link = freemix.studio.SettingsLink { online: true, revision: 10, changed_at: 10, accepted: 10 }
+    assert settings_desk_turn(mut s, d, 3).0 is .Some(two) && two.revision == 10
+    d.link = freemix.studio.SettingsLink { online: true, revision: 11, changed_at: 11, accepted: 11 }
+    let last = settings_desk_turn(mut s, d, 4)
+    assert last.0.is_none() && last.1 is .Some(.Keep(prefs)) && prefs.crawl_speed_permille == 2_000
+    assert settings_desk_turn(mut s, d, 5).1.is_none() && !settings_desk_enabled(s, d, SX_APPLY)
+}
+
+test "settings exchange: the page voids an old preview, and refuses what it cannot check" {
+    let s = SettingsDesk {}
+    let d = sxd_data()
+    settings_desk_choose(mut s, SettingsChoice { source: "take" })
+    assert settings_desk_press(mut s, d, SX_PREVIEW).is_none() && settings_desk_enabled(s, d, SX_APPLY)
+    settings_desk_choose(mut s, SettingsChoice { source: "take", merge: "file" })
+    assert s.plan.is_none() && s.lines.is_empty()
+    let _ = settings_desk_press(mut s, d, SX_PREVIEW)
+    d.link.changed_at = 7
+    assert settings_desk_press(mut s, d, SX_APPLY).is_none() && s.run.is_none() && s.plan.is_none()
+    let _ = settings_desk_press(mut s, d, SX_PREVIEW)
+    d.edit_refusal = .Some("locked")
+    assert settings_desk_press(mut s, d, SX_APPLY).is_none() && s.run.is_none() && s.note.en.contains("locked")
+    let partial = SettingsDesk {}
+    settings_desk_choose(mut partial, SettingsChoice { source: "take" })
+    d.count = 2
+    assert settings_desk_press(mut partial, d, SX_PREVIEW).is_none() && partial.plan.is_none()
+}
+
+test "settings exchange: the page exports only this console's settings and says what is missing" {
+    let s = SettingsDesk {}
+    let d = sxd_data()
+    settings_desk_choose(mut s, SettingsChoice { path: "/a/k.fmsettings", name: "Desk" })
+    // A console at its defaults has nothing to export.
+    assert settings_desk_press(mut s, d, SX_EXPORT).is_none() && s.note.en.starts_with("Not exported")
+    d.prefs = freemix.studio.StudioPreferences { crawl_speed_permille: 2_000, last_server_url: .Some("10.0.0.9") }
+    assert settings_desk_press(mut s, d, SX_EXPORT) is .Some(.Write { path, text, replace: false }) && path == "/a/k.fmsettings" && !text.contains("10.0.0.9")
+    assert s.lines.len() == 1 && s.lines[0].contains("Mine")
+}

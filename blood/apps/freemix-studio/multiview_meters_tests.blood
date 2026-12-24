@@ -1,0 +1,154 @@
+namespace freemix_studio_main
+
+priv fn wmt_input(id: u64) -> freemix.protocol.WireMultiviewSource { .Input(freemix.protocol.WireInputId { value: id }) }
+
+// Inputs 1, 2, ... in one row, with meters on some of them.
+priv fn wmt_grid(ids: [u64], metered: [u64]) -> freemix.protocol.WireMultiviewDefinition {
+    let grid = new_grid(1)
+    grid.columns = ids.len().to_u8()
+    grid.sources = []
+    for id in ids { grid.sources.push(wmt_input(id)) }
+    for id in metered { grid.audio_meters.push(wmt_input(id)) }
+    grid.overlays.meters = metered.len() > 0
+    grid
+}
+
+priv fn wmt_draft(base: freemix.protocol.WireMultiviewDefinition, grid: freemix.protocol.WireMultiviewDefinition) -> WallDraft {
+    WallDraft { slot: 1, base: .Some(base.clone()), grid: grid.clone(), desk: wall_meter_desk(base) }
+}
+
+priv fn wmt_view(grid: Option<freemix.protocol.WireMultiviewDefinition>) -> freemix.studio_admin.OutputView {
+    let view = freemix.studio_admin.OutputView { online: true, revision: 5 }
+    if grid is .Some(d) { view.multiviews = [freemix.protocol.WireMultiviewSlot { slot: 1, definition: d.clone() }].to_vec() }
+    view
+}
+
+test "wall meters: one cell switches alone and a source outside the grid is never listed" {
+    let desk = wall_meter_desk(wmt_grid([1u64, 2, 3], [3u64, 1]))
+    let cells = [wmt_input(1), wmt_input(2), wmt_input(3)].to_vec()
+    // An untouched grid keeps the saved order, so it does not look edited.
+    assert wall_meter_list(desk, cells) == [wmt_input(3), wmt_input(1)].to_vec()
+    assert wall_meter_toggle(mut desk, cells, 2) && wall_meter_toggle(mut desk, cells, 3)
+    assert wall_meter_list(desk, cells) == [wmt_input(1), wmt_input(2)].to_vec()
+    assert !wall_meter_toggle(mut desk, cells, 0) && !wall_meter_toggle(mut desk, cells, 4)
+    assert wall_meter_list(desk, [wmt_input(2)].to_vec()) == [wmt_input(2)].to_vec()
+}
+
+test "wall meters: swapped sources take their choices along through the duplicate in between" {
+    let desk = wall_meter_desk(wmt_grid([1u64, 2], [1u64]))
+    let between = [wmt_input(2), wmt_input(2)].to_vec()
+    wall_meter_follow(mut desk, 2, between)
+    assert wall_meter_list(desk, between).is_empty()
+    let swapped = [wmt_input(2), wmt_input(1)].to_vec()
+    wall_meter_follow(mut desk, 2, swapped)
+    assert wall_meter_list(desk, swapped) == [wmt_input(1)].to_vec()
+}
+
+test "wall meters: a new source takes the choice of the cell it replaces" {
+    let desk = wall_meter_desk(wmt_grid([1u64, 2], [1u64]))
+    let next = [wmt_input(8), wmt_input(9)].to_vec()
+    wall_meter_follow(mut desk, 2, next)
+    assert wall_meter_list(desk, next) == [wmt_input(8)].to_vec()
+    // The source that left comes back as it was.
+    assert wall_meter_toggle(mut desk, next, 1)
+    let back = [wmt_input(1), wmt_input(9)].to_vec()
+    wall_meter_follow(mut desk, 2, back)
+    assert wall_meter_list(desk, back) == [wmt_input(1)].to_vec()
+}
+
+test "wall meters: added cells have meters only when every cell had them" {
+    let grown = [wmt_input(1), wmt_input(2), wmt_input(3), wmt_input(4)].to_vec()
+    let every = wall_meter_desk(wmt_grid([1u64, 2], [1u64, 2]))
+    wall_meter_follow(mut every, 2, grown)
+    assert wall_meter_list(every, grown) == grown
+    let some = wall_meter_desk(wmt_grid([1u64, 2], [2u64]))
+    wall_meter_follow(mut some, 2, grown)
+    assert wall_meter_list(some, grown) == [wmt_input(2)].to_vec()
+    // Shrinking and growing again loses no choice.
+    assert wall_meter_toggle(mut some, grown, 4)
+    wall_meter_follow(mut some, 1, [wmt_input(1)].to_vec())
+    wall_meter_follow(mut some, 2, grown)
+    assert wall_meter_list(some, grown) == [wmt_input(2), wmt_input(4)].to_vec()
+}
+
+test "wall meters: a set line without meters keeps the choices of its cells" {
+    let saved = wmt_grid([1u64, 2], [2u64])
+    let .Some(.Set { slot, edit }) = parse_wall_line("multiview set 1 2x1 2,7") else { assert false; return }
+    let next = apply_wall_edit(.Some(saved.clone()), slot, edit)
+    // Input 7 replaced input 2, which had meters and moved to the first cell.
+    assert next.audio_meters == [wmt_input(2), wmt_input(7)].to_vec() && next.overlays.meters && grid_problem(next) == ""
+    let .Some(.Set { slot: again, edit: long }) = parse_wall_line("multiview set 1 1x1 1,2,3,4,5,6") else { assert false; return }
+    assert grid_problem(apply_wall_edit(.Some(saved), again, long)).contains("needs 1 cells")
+}
+
+test "wall meters: repeated and missing cells are named in both languages" {
+    let view = wmt_view(.None)
+    view.inputs = [freemix.studio_admin.OutputChoice { id: 1, name: "Desk" }].to_vec()
+    let .Some(twice) = wall_issue(wmt_grid([1u64, 1], [])) else { assert false; return }
+    assert twice.en.contains("Cells 1 and 2") && twice.es.contains("celdas 1 y 2")
+    let .Some(meters) = wall_issue(wmt_grid([1u64, 2], [2u64, 2])) else { assert false; return }
+    assert meters.en.contains("twice")
+    let gone = wmt_grid([1u64, 2], [2u64])
+    assert wall_issue(gone).is_none()
+    let .Some(missing) = wall_unsavable(view, gone) else { assert false; return }
+    assert missing.en.contains("Cell 2 shows input 2") && missing.es.contains("celda 2")
+    assert wall_missing(view, wmt_grid([1u64], [])).is_none()
+}
+
+test "wall meters: a save stays open until the show has it or the daemon answered" {
+    let old = wmt_grid([1u64, 2], [])
+    let new = wmt_grid([1u64, 2], [1u64])
+    let order = WallOrder { slot: 1, serial: 3, definition: .Some(new.clone()) }
+    let view = wmt_view(.Some(old))
+    // The worker has not handled it yet.
+    assert wall_order_end(order, view, 2) is .Open
+    view.busy = true
+    assert wall_order_end(order, view, 3) is .Open
+    // Accepted, but its event is still to come.
+    view.busy = false
+    view.accepted_revision = 6
+    assert wall_order_end(order, view, 3) is .Open
+    view.online = false
+    view.accepted_revision = 0
+    assert wall_order_end(order, view, 3) is .Open
+    view.online = true
+    assert wall_order_end(order, view, 3) is .Settled
+    assert wall_order_end(order, wmt_view(.Some(new)), 3) is .Saved
+    let clear = WallOrder { slot: 1, serial: 3, definition: .None }
+    assert wall_order_end(clear, wmt_view(.None), 3) is .Saved
+}
+
+test "wall meters: a draft survives other sessions and its own save" {
+    let old = wmt_grid([1u64, 2], [])
+    let sent = wmt_grid([1u64, 2], [1u64])
+    let later = wmt_grid([1u64, 2], [1u64, 2])
+    let order = WallOrder { slot: 1, serial: 1, definition: .Some(sent.clone()) }
+    // Nothing to lose: load what is saved now.
+    let clean = wmt_draft(old, old)
+    assert wall_draft_settle(mut clean, .Some(sent.clone()), .None)
+    // Another session changed the grid. The draft and its base stay.
+    let mine = wmt_draft(old, later)
+    assert !wall_draft_settle(mut mine, .Some(sent.clone()), .None) && mine.base == .Some(old.clone()) && mine.grid == later
+    // The same grid from this session's own save is the new base.
+    assert !wall_draft_settle(mut mine, .Some(sent.clone()), .Some(order.clone())) && mine.base == .Some(sent.clone()) && wall_draft_dirty(mine)
+    let done = wmt_draft(old, sent)
+    assert wall_draft_settle(mut done, .Some(sent), .Some(order))
+}
+
+test "wall meters: closing names unsaved drafts and an unconfirmed save" {
+    let old = wmt_grid([1u64, 2], [])
+    let new = wmt_grid([1u64, 2], [1u64])
+    assert wall_leave_text([wmt_draft(old, old)].to_vec(), .None).is_none()
+    let dirty = [wmt_draft(old, new)].to_vec()
+    let .Some(unsaved) = wall_leave_text(dirty, .None) else { assert false; return }
+    assert unsaved.en.contains("Multiview 1 has unsaved changes") && unsaved.es.contains("cambios sin guardar")
+    let order = WallOrder { slot: 1, serial: 1, definition: .Some(new) }
+    let .Some(unknown) = wall_leave_text(dirty, .Some(order)) else { assert false; return }
+    assert unknown.en.contains("UNCONFIRMED: saving multiview 1") && !unknown.en.contains("unsaved changes") && unknown.es.contains("SIN CONFIRMAR")
+}
+
+test "wall meters: session notes read in Spanish and keep their reason" {
+    assert wall_note("Save multiview 2: accepted at revision 9", .Es) == "Guardar multiview 2: aceptado en la revisión 9"
+    assert wall_note("Save multiview 2: refused, the project is locked against edits", .Es) == "Guardar multiview 2: rechazado, el proyecto está bloqueado"
+    assert wall_note("Save multiview 2: sending", .En) == "Save multiview 2: sending"
+}

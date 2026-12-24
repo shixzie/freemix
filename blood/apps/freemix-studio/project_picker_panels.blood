@@ -1,0 +1,121 @@
+namespace freemix_studio_main
+
+// The Mac's own open and save panels, behind a service so that the picker can
+// be tested without them. Main thread only, like `OutputKit`. A panel returns a
+// path; it neither reads nor writes the chosen file.
+//
+// Needs these symbols in the package's `ffi`: NSSavePanel, NSOpenPanel,
+// savePanel, openPanel, setMessage:, setPrompt:, setNameFieldStringValue:,
+// setCanCreateDirectories:, setCanChooseFiles:, setCanChooseDirectories:,
+// setAllowsMultipleSelection:, setTreatsFilePackagesAsDirectories:, runModal,
+// URL, path.
+
+@derive(Copy, Eq, Show)
+pub enum ProjectPanelKind {
+    /// A name and place for a new project folder.
+    SaveProject
+    /// An existing project folder.
+    OpenProject
+    /// One media file.
+    OpenMedia
+}
+
+@derive(Eq, Show)
+pub struct ProjectPanelRequest {
+    pub kind: ProjectPanelKind
+    pub message: str
+    pub button: str
+    /// The file name a save panel starts with.
+    pub suggested: str = ""
+}
+
+@derive(Eq, Show)
+pub enum ProjectPanelAnswer {
+    Chosen { path: str }
+    Cancelled
+    /// There is no panel here, or its path is not a local one we can use.
+    Failed
+}
+
+pub service ProjectPanels {
+    /// Returns once the operator has answered.
+    fn choose(request: ProjectPanelRequest) -> ProjectPanelAnswer
+}
+
+@target(os: "macos")
+pub extern service ProjectPanelKit {
+    @objc_class("NSSavePanel")
+    priv fn save_class() -> Ref;
+    @objc_class("NSOpenPanel")
+    priv fn open_class() -> Ref;
+    @objc("savePanel")
+    priv fn save_panel(cls: Ref) -> Ref;
+    @objc("openPanel")
+    priv fn open_panel(cls: Ref) -> Ref;
+    @objc("setMessage:")
+    priv fn message(panel: Ref, text: Ref);
+    @objc("setPrompt:")
+    priv fn prompt(panel: Ref, text: Ref);
+    @objc("setNameFieldStringValue:")
+    priv fn file_name(panel: Ref, text: Ref);
+    @objc("setCanCreateDirectories:")
+    priv fn new_folders(panel: Ref, flag: bool);
+    @objc("setCanChooseFiles:")
+    priv fn files(panel: Ref, flag: bool);
+    @objc("setCanChooseDirectories:")
+    priv fn folders(panel: Ref, flag: bool);
+    @objc("setAllowsMultipleSelection:")
+    priv fn many(panel: Ref, flag: bool);
+    @objc("setTreatsFilePackagesAsDirectories:")
+    priv fn packages(panel: Ref, flag: bool);
+    /// Runs the event loop of the panel. 1 means that a file was chosen.
+    @objc("runModal")
+    priv fn run(panel: Ref) -> i64;
+    @objc("URL")
+    priv fn url(panel: Ref) -> Option<Ref>;
+    @objc("path")
+    priv fn path(url: Ref) -> Option<Ref>;
+}
+
+priv fn panel_path(text: Ref) -> Option<str> needs { OutputKit } {
+    // Longer paths do not open on a Mac either.
+    let buffer: [u8; 4096] = [0; 4096]
+    if !OutputKit.copy_text(text, mut buffer, 4096, 4) { return .None }
+    let out = std.bytes.Bytes.new()
+    for c in buffer {
+        if c == 0 { break }
+        out.push_byte(c)
+    }
+    match (try out.to_str()) { .Ok(value) => if value.is_empty() { .None } else { .Some(value.clone()) }, .Err(_) => .None }
+}
+
+pub layer ProjectPanels.Mac: ProjectPanels needs { OutputKit, ProjectPanelKit } {
+    fn choose(request: ProjectPanelRequest) -> ProjectPanelAnswer {
+        if std.os.target() is .MacOs {
+            if OutputKit.main_thread() == 0 { return .Failed }
+            let pool = OutputKit.pool()
+            defer OutputKit.drain(pool)
+            let saving = request.kind == .SaveProject
+            let panel = if saving { ProjectPanelKit.save_panel(ProjectPanelKit.save_class()) } else { ProjectPanelKit.open_panel(ProjectPanelKit.open_class()) }
+            ProjectPanelKit.message(panel, words(request.message))
+            ProjectPanelKit.prompt(panel, words(request.button))
+            ProjectPanelKit.new_folders(panel, saving)
+            if saving {
+                ProjectPanelKit.file_name(panel, words(request.suggested))
+            } else {
+                let project = request.kind == .OpenProject
+                ProjectPanelKit.files(panel, !project)
+                ProjectPanelKit.folders(panel, project)
+                ProjectPanelKit.many(panel, false)
+                // A project is a folder, also where some application has
+                // declared .freemix as a package.
+                ProjectPanelKit.packages(panel, project)
+            }
+            if ProjectPanelKit.run(panel) != 1 { return .Cancelled }
+            let .Some(url) = ProjectPanelKit.url(panel) else { return .Failed }
+            let .Some(text) = ProjectPanelKit.path(url) else { return .Failed }
+            let .Some(path) = panel_path(text) else { return .Failed }
+            .Chosen { path }
+        } else { .Failed }
+    }
+}

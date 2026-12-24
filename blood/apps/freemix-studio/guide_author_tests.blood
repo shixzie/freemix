@@ -1,0 +1,160 @@
+namespace freemix_studio_main
+
+// The help of the authoring pages without a window or a session.
+
+priv fn gat_actions() -> Vec<GuideEntry> {
+    let out: Vec<GuideEntry> = []
+    guide_author_entries(mut out)
+    out
+}
+
+priv fn gat_fields() -> Vec<GuideEntry> {
+    let out: Vec<GuideEntry> = []
+    guide_author_fields(mut out)
+    out
+}
+
+// The first and last tag of each page, in page order.
+priv fn gat_ranges() -> Vec<(i64, i64)> {
+    [(GB_FIRST, GB_LAST), (DB_FIRST, DB_LAST), (TB_FIRST, TB_LAST), (OB_FIRST, OB_LAST), (HB_FIRST, HB_LAST), (CA_FIRST, CA_LAST), (LB_FIRST, LB_LAST),
+        (TPL_FIRST, TPL_LAST)].to_vec()
+}
+
+// A whole sentence in each language, which the window need not mark as English.
+priv fn gat_known(label: str, why: str) needs { std.test.Asserts } { gt_check("${label}: ${why}", gt_known(why)) }
+
+test "author guides: every action and field has one complete entry in both languages" {
+    let ids: Vec<str> = []
+    for list in [gat_actions(), gat_fields()] {
+        for e in list {
+            gt_check("${e.id} twice", !ids.contains(e.id))
+            ids.push(e.id.clone())
+            for text in [e.name.clone(), e.what.clone()] {
+                gt_check("${e.id}", !text.en.trim().is_empty() && !text.es.trim().is_empty() && gt_same_names(text.en, text.es))
+                gt_check("${e.id}", !text.en.contains(" / ") && !text.es.contains(" / "))
+            }
+            gt_check("${e.id}", e.what.en != e.what.es && e.what.en.ends_with(".") && e.what.es.ends_with("."))
+        }
+    }
+    let actions = gat_actions()
+    let ranges = gat_ranges()
+    for i in 0..actions.len() {
+        let a = actions[i]
+        gt_check("${a.id} count", a.count > 0 && (a.count > 1) == a.name.en.contains("{n}"))
+        gt_check("${a.id} page", (ranges.filter { r => a.first >= r.0 && a.first + a.count - 1 <= r.1 }).len() == 1)
+        for b in actions[i + 1..] { gt_check("${a.id} and ${b.id}", a.first + a.count <= b.first || b.first + b.count <= a.first) }
+    }
+    for e in gat_fields() { gt_check("${e.id} count", e.count == 0) }
+}
+
+test "author guides: the controls ask for exactly the fields that are explained" {
+    let fields = gat_fields()
+    let used = guide_author_field_ids()
+    for id in used { gt_check("${id}", guide_entry(fields, id).is_some()) }
+    for e in fields { gt_check("${e.id} is not used", used.contains(e.id)) }
+    assert fields.len() == used.len()
+}
+
+test "author guides: media lists keep apart from the playlist and find their own names again" {
+    let theirs: Vec<GuideEntry> = []
+    guide_playlist_entries(mut theirs)
+    guide_list_fields(mut theirs)
+    for list in [gat_actions(), gat_fields()] {
+        for e in list {
+            gt_check("${e.id}", !e.id.starts_with("list.") && guide_entry(theirs, e.id).is_none())
+            gt_check("${e.id} back", guide_author_list_id(guide_author_list_own(e.id)) == e.id)
+        }
+    }
+    assert guide_author_list_id("list.next") == "medialist.next" && guide_author_list_own("medialist.next") == "list.next"
+    for id in ["", "list", "trigger.input"] { assert guide_author_list_id(id) == id && guide_author_list_own(id) == id }
+    // The page answers by its own name.
+    let port = ListBoardPort {}
+    assert guide_author_list_reason(port, 0, "medialist.box") == list_board_reason(port, 0, "list.box")
+}
+
+test "author guides: every menu row is explained on its own page and has a Spanish title" {
+    let actions = gat_actions()
+    let ranges = gat_ranges()
+    let menus = guide_author_menus()
+    let spanish = guide_author_menus_in(.Es)
+    assert menus.len() == ranges.len() && spanish.len() == ranges.len()
+    for i in 0..menus.len() {
+        gt_check("${menus[i].0}", guide_author_menu_es(menus[i].0) == .Some(spanish[i].0.clone()) && menus[i].0 != spanish[i].0)
+        assert !menus[i].1.is_empty() && menus[i].1.len() == spanish[i].1.len()
+        for j in 0..menus[i].1.len() {
+            let row = menus[i].1[j].clone()
+            let twin = spanish[i].1[j].clone()
+            gt_check("${row.title}", row.tag >= ranges[i].0 && row.tag <= ranges[i].1 && guide_tagged(actions, row.tag).is_some())
+            gt_check("${row.title} Spanish", row.tag == twin.tag && row.key == twin.key && row.title != twin.title && !twin.title.is_empty())
+            // Equal words on two pages must mean the same.
+            gt_check("${row.title} by title", guide_author_menu_es(row.title) == .Some(twin.title.clone()))
+            gt_check("${row.title} by tag", guide_author_menu_row(row.tag, .Es) == .Some(twin.title.clone()) && guide_author_menu_row(row.tag, .En) == .Some(row.title.clone()))
+        }
+    }
+    assert guide_author_menu_es("Not a menu").is_none() && guide_author_menu_row(0, .Es).is_none()
+}
+
+test "author guides: before a session every reason is a whole sentence in both languages" {
+    let grades = new_grade_board_port(1)
+    let templates = new_template_board_port(1)
+    let cues = new_ca_mount("n")
+    for e in gat_actions() {
+        let tag = e.first
+        let why = if tag <= GB_LAST { grade_board_reason(grades, tag, e.id) }
+            else if tag <= DB_LAST { guide_joined(dsp_board_why(DspBoardState {}, DspBoardData {}, tag, e.id)) }
+            else if tag <= TB_LAST { trigger_board_reason(TriggerBoardPort {}, tag, e.id) }
+            else if tag <= OB_LAST { overlay_board_reason(OverlayBoardMount {}, tag, e.id) }
+            else if tag <= HB_LAST { guide_author_reel_reason(HighlightsMount {}, tag, e.id) }
+            else if tag <= CA_LAST { guide_author_cue_reason(cues.state, cues.link.data, tag, e.id) }
+            else if tag <= LB_LAST { guide_author_list_reason(ListBoardPort {}, tag, e.id) }
+            else { template_board_reason(templates, tag, e.id) }
+        gat_known(e.id, why)
+    }
+    for id in guide_author_field_ids() {
+        let why = if id.starts_with("grade.") { grade_board_reason(grades, 0, id) }
+            else if id.starts_with("dsp.") { guide_joined(dsp_board_why(DspBoardState {}, DspBoardData {}, 0, id)) }
+            else if id.starts_with("trigger.") { trigger_board_reason(TriggerBoardPort {}, 0, id) }
+            else if id.starts_with("overlay.") { overlay_board_reason(OverlayBoardMount {}, 0, id) }
+            else if id.starts_with("highlights.") { guide_author_reel_reason(HighlightsMount {}, 0, id) }
+            else if id.starts_with("author.") { guide_author_cue_reason(cues.state, cues.link.data, 0, id) }
+            else if id.starts_with("medialist.") { guide_author_list_reason(ListBoardPort {}, 0, id) }
+            else { template_board_reason(templates, 0, id) }
+        gat_known(id, why)
+    }
+}
+
+test "author guides: highlight reasons name the connection, the role or the clip, and nothing private" {
+    // Not the role, which nobody knows yet.
+    let waiting = HighlightsMount {}
+    assert guide_author_reel_reason(waiting, HB_SAVE, "") == "Waiting for the server. / Esperando al servidor."
+    assert guide_author_reel_reason(waiting, 0, "highlights.start") == "Waiting for the server. / Esperando al servidor."
+
+    let data = hbt_data(.Graphics, hbt_spec())
+    let m = HighlightsMount { state: hbt_state(data), data }
+    assert guide_author_reel_reason(m, 0, "highlights.dissolve").starts_with("Nothing comes before the first clip.")
+
+    let seen = hbt_data(.Replay, hbt_spec())
+    let guest = HighlightsMount { state: hbt_state(seen), data: seen }
+    for id in ["highlights.start", "highlights.end", "highlights.dissolve"] {
+        assert guide_author_reel_reason(guest, 0, id).starts_with("Editing reels needs the graphics or admin role.")
+    }
+    for port in [m, guest] {
+        for tag in HB_TAGS {
+            let why = guide_author_reel_reason(port, tag, "")
+            gat_known("${tag}", why)
+            assert !why.contains("/private")
+        }
+    }
+}
+
+test "author guides: roles follow the page's own rules" {
+    let actions = gat_actions()
+    let needs = [("trigger.save", GuideNeed.Edit), ("trigger.arm", .Take), ("overlay.take", .Take), ("overlay.save.look", .Edit), ("dsp.save", .Audio),
+        ("author.save", .Edit), ("medialist.cue", .Take), ("medialist.add", .Edit), ("highlights.save", .Edit),
+        // These rules fit no `GuideNeed`: the page itself says who may.
+        ("grade.apply", .Open), ("highlights.play", .Open), ("template.apply", .Open)].to_vec()
+    for row in needs {
+        let .Some(e) = guide_entry(actions, row.0) else { assert false; return }
+        gt_check("${row.0}", e.need == row.1)
+    }
+}

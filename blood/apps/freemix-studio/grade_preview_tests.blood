@@ -1,0 +1,183 @@
+namespace freemix_studio_main
+
+// Synthetic pixels and the scripted in-memory transport. `gbt_*` and `gbst_*`
+// are of the Grade page's own tests.
+
+/// Two 8 by 2 pictures: 40 everywhere before, 200 after.
+priv fn gpt_picture(request: freemix.protocol.GradePreviewRequest) -> freemix.protocol.GradePreviewPicture {
+    let pixels: Vec<u8> = []
+    for i in 0..32u64 {
+        for _ in 0..3 { pixels.push(if i < 16 { 40u8 } else { 200u8 }) }
+        pixels.push(255)
+    }
+    let png: Vec<u8> = image.png_encode(image.Image { w: 8, h: 4, pixels: move pixels }) catch { _ => [] }
+    let levels = freemix.protocol.GradePreviewLevels { low: 50, high: 50, mean: 50, samples: 16 }
+    let after = freemix.protocol.GradePreviewLevels { low: 188, high: 188, mean: 188, clipped: 25, samples: 16 }
+    freemix.protocol.GradePreviewPicture {
+        head: freemix.protocol.GradePreviewHead { target: request.target, values: request.values, revision: 5, width: 8, height: 2, graded: true, approximate: false,
+            before: levels, after, png_bytes: png.len().to_u32() },
+        png: move png, scopes: Vec.filled(2 * freemix.protocol.GRADE_PREVIEW_SCOPE_BYTES, 0u8),
+    }
+}
+
+priv fn gpt_wish(exposure: i32 = 0, input: u64 = 1) -> GpWish { GpWish { target: .Input { input }, values: gbt_values(exposure), stamp: 1 } }
+
+priv fn gpt_answer(mut d: GpDesk, request: freemix.protocol.GradePreviewRequest, now: u64) fails { freemix.protocol.WireError } {
+    for part in gpt_picture(request).parts(td_server(), request.request_id)? { gp_take(mut d, part, now) }
+}
+
+test "grade preview: one question at a time, again after a change and every two seconds" {
+    let d = GpDesk {}
+    assert gp_next(mut d, td_server(), "a", 0).is_none()
+    gp_want(mut d, .Some(gpt_wish()))
+    let .Some(first) = gp_next(mut d, td_server(), "a", 0) else { assert false; return }
+    // Many changes while one is out are one question, about the last.
+    for exposure in [100i32, 200, 300] { gp_want(mut d, .Some(gpt_wish(exposure))) }
+    assert gp_next(mut d, td_server(), "b", 1_000).is_none()
+    gpt_answer(mut d, first, 1_000)?
+    assert d.sheet.head is .Some(head) && head.values == gbt_values() && !d.sheet.picture.is_empty() && !d.sheet.scopes.is_empty()
+    let .Some(second) = gp_next(mut d, td_server(), "b", 1_001) else { assert false; return }
+    assert second.values == gbt_values(300)
+    gpt_answer(mut d, second, 1_100)?
+    assert gp_next(mut d, td_server(), "c", 3_099).is_none() && gp_next(mut d, td_server(), "c", 3_100).is_some()
+    // Hidden: nothing is asked and nothing is kept.
+    gp_want(mut d, .None)
+    assert gp_next(mut d, td_server(), "d", 9_000).is_none() && d.pixels.is_empty() && d.sheet.picture.is_empty() && d.sheet.scopes.is_empty()
+}
+
+test "grade preview: the view and the split change on this Mac without asking" {
+    let d = GpDesk {}
+    gp_want(mut d, .Some(gpt_wish()))
+    let .Some(ask) = gp_next(mut d, td_server(), "a", 0) else { assert false; return }
+    gpt_answer(mut d, ask, 10)?
+    let serial = d.sheet.serial
+    for side in [GpSide.Before, .After] {
+        let next = gpt_wish()
+        next.side = side
+        gp_want(mut d, .Some(next))
+        assert gp_next(mut d, td_server(), "b", 500).is_none() && d.sheet.serial > serial
+        let shown = gp_compose(d.pixels, 8, 2, side, 500)
+        assert shown.len() == 64 && shown[0] == (if side == .Before { 40u8 } else { 200u8 }) && shown[60] == shown[0]
+    }
+    let split = gp_compose(d.pixels, 8, 2, .Split, 500)
+    assert split[0] == 40 && split[16] == 255 && split[28] == 200
+    assert gp_compose(d.pixels, 8, 2, .Split, 0)[4] == 200 && gp_compose(d.pixels, 8, 2, .Split, 1_000)[0] == 40
+}
+
+test "grade preview: refusals, damage and silence never leave a wrong picture" {
+    let d = GpDesk {}
+    gp_want(mut d, .Some(gpt_wish()))
+    let .Some(ask) = gp_next(mut d, td_server(), "a", 0) else { assert false; return }
+    assert !gp_refused(mut d, "other", "not_found", false, 1)
+    // Busy keeps what is shown and tries again soon.
+    gpt_answer(mut d, ask, 10)?
+    gp_want(mut d, .Some(gpt_wish(100)))
+    assert gp_next(mut d, td_server(), "b", 300).is_some() && gp_refused(mut d, "b", "resource_exhausted", true, 300)
+    assert d.sheet.head.is_some() && d.sheet.problem.is_empty() && gp_next(mut d, td_server(), "c", 799).is_none()
+    assert gp_next(mut d, td_server(), "c", 800).is_some()
+    // For good: until the draft, the target or the operator asks anew.
+    assert gp_refused(mut d, "c", "permission_denied", false, 801) && d.stopped && d.sheet.head.is_none() && gbt_both(d.sheet.problem)
+    assert gp_next(mut d, td_server(), "d", 60_000).is_none()
+    let again = gpt_wish(100)
+    again.again = 1
+    gp_want(mut d, .Some(again))
+    let .Some(next) = gp_next(mut d, td_server(), "d", 60_000) else { assert false; return }
+    // A picture of the target before is not shown for the next one.
+    gp_want(mut d, .Some(gpt_wish(0, 3)))
+    gpt_answer(mut d, next, 60_001)?
+    assert d.sheet.head.is_none()
+    let .Some(late) = gp_next(mut d, td_server(), "e", 61_000) else { assert false; return }
+    let parts = gpt_picture(late).parts(td_server(), "e")?
+    let bad = parts[0].clone()
+    bad.data.raw[0] = 0
+    gp_take(mut d, bad, 61_001)
+    assert d.sheet.head.is_none() && gbt_both(d.sheet.problem)
+    assert gp_next(mut d, td_server(), "f", 62_000).is_some() && gp_next(mut d, td_server(), "g", 67_000).is_none() && gbt_both(d.sheet.problem)
+    assert gp_next(mut d, td_server(), "g", 67_500).is_some()
+    for code in ["permission_denied", "not_found", "invalid_command", "resource_exhausted", "unavailable", "internal"] { assert gbt_both(gp_reason(code)) }
+}
+
+test "grade preview: traces and lines stand at their BT.709 codes" {
+    let half = freemix.protocol.GRADE_PREVIEW_SCOPE_BYTES
+    let scopes: Vec<u8> = Vec.filled(2 * half, 0u8)
+    let blank = gp_scopes_pixels(scopes)
+    // White of video on both waveforms, at row 255 - 235.
+    for x in [0u64, GP_AFTER_X] { assert blank[(20 * GP_SCOPES_W + x) * 4] == KF_LINE_INK.0 && blank[(40 * GP_SCOPES_W + x) * 4] == 0 }
+    // The draft at the top level of the last column, and neutral colour.
+    scopes[half + 63 * 128 + 127] = 255
+    scopes[half + 128 * 64 + 32 * 64 + 32] = 255
+    let drawn = gp_scopes_pixels(scopes)
+    assert drawn[(GP_AFTER_X + GP_WAVE_W - 1) * 4 + 2] == KF_CURVE_INK.2 && drawn[(GP_WAVE_W - 1) * 4 + 2] == 0
+    let middle = (125 * GP_SCOPES_W + GP_CHROMA_X + 130) * 4
+    assert blank[middle + 2] == 0 && drawn[middle + 2] == KF_CURVE_INK.2
+    // 75 percent red is at U 109 and V 212 in BT.709 video.
+    let red = gp_chroma_code(0.75, 0.0, 0.0)
+    assert std.f64.round(red.0) == 109.0 && std.f64.round(red.1) == 212.0
+    assert gp_scopes_pixels([1u8]).is_empty() && !gp_scopes_bitmap(scopes).is_empty()
+}
+
+test "grade preview: the page shows only the chosen target and sends no order for it" {
+    let s = gbt_page()
+    s.asked = true
+    assert gp_wish(s, true).is_none() && !gb_refusal(s, GP_SIDE).is_empty()
+    gb_press(mut s, GP_OPEN, 1)
+    let .Some(wish) = gp_wish(s, true) else { assert false; return }
+    assert wish.target == .Input { input: 1 } && gp_wish(s, false).is_none() && gb_refusal(s, GP_AGAIN).is_empty()
+    assert gb_type(mut s, .Exposure, "1") && gp_wish(s, true) is .Some(next) && next.values.exposure == 1_000
+    for _ in 0..5 { gb_press(mut s, GP_LESS, 1) }
+    assert s.look.split == 0 && gbt_both(gb_refusal(s, GP_LESS))
+    gb_press(mut s, GP_SIDE, 1)
+    assert s.look.side == .Before && gbt_both(gb_refusal(s, GP_MORE))
+    gb_press(mut s, GP_AGAIN, 1)
+    assert gp_wish(s, true) is .Some(last) && last.again == 1
+    assert gb_next(mut s).is_none() && s.flight.is_none() && s.drafted
+    let request = freemix.protocol.GradePreviewRequest { request_id: "a", target: .Input { input: 1 }, values: s.values, size: freemix.protocol.GradePreviewBox { width: 480, height: 270 } }
+    s.look.sheet.head = .Some(gpt_picture(request).head)
+    assert gp_shown(s).is_some() && gp_numbers(s, .En).contains("50–50 → 188–188") && gp_numbers(s, .En) != gp_numbers(s, .Es)
+    assert gb_type(mut s, .Exposure, "2") && gp_status(s, .En).contains("Drawing") && gp_status(s, .En) != gp_status(s, .Es)
+    s.look.sheet.head = .Some(gpt_picture(freemix.protocol.GradePreviewRequest { target: .Program, ..request }).head)
+    assert gp_shown(s).is_none() && gp_numbers(s, .En).is_empty()
+    s.online = false
+    assert gp_wish(s, true).is_none()
+    for text in [GP_PICTURE_NAME, GP_SCOPES_NAME, gp_side_title(.Split), gp_side_title(.Before), gp_side_title(.After)] { assert gbt_both(text) }
+}
+
+test "grade preview: the picture travels over the grade session and goes with it" {
+    provide { freemix.client.ClientTransport.Memory, GradeWireTape } {
+        let r = gbst_open(.Operator)?
+        gb_press(mut r.port.state, GP_OPEN, r.now)
+        let asked: u64 = 0
+        for _ in 0..12 {
+            grade_board_session_job(mut r.s, .Look { wish: gp_wish(r.port.state, true) }, r.now)
+            gbst_pass(mut r)?
+            r.s.look.changed = false
+            while freemix.client.ClientTransport.outbound_take() is .Some(line) {
+                assert !line.starts_with("GDO ")
+                if !line.starts_with("GDL ") { continue }
+                asked += 1
+                let request = std.json.decode<freemix.protocol.GradePreviewRequest>(line[4..line.len() - 1])?
+                for part in gpt_picture(request).parts(td_server(), request.request_id)? {
+                    freemix.client.ClientTransport.inject_inbound("GDP ${std.json.encode(part)}\n")?
+                }
+            }
+        }
+        assert asked == 1 && gp_shown(r.port.state).is_some() && !r.port.state.look.sheet.picture.is_empty() && r.port.state.flight.is_none()
+        gbs_lost(mut r.s, r.now)
+        grade_board_port_take(mut r.port, grade_board_session_frame(r.s))
+        assert gp_shown(r.port.state).is_none() && r.port.state.look.sheet.picture.is_empty()
+    }
+}
+
+test "grade preview: the live wire uses the shared codec both ways" {
+    provide { GradeWireLive } {
+        let request = freemix.protocol.GradePreviewRequest { request_id: "run1-grade-4", target: .Input { input: 1 }, values: gbt_values(100),
+            size: freemix.protocol.GradePreviewBox { width: GP_WIDTH, height: GP_HEIGHT } }
+        let .Some(line) = GradeWire.look(request) else { assert false; return }
+        assert freemix.protocol.decode_client_line(line)? == .GradePreviewRequest(request.clone()) && GradeWire.part(line).is_none()
+        let part = gpt_picture(request).parts(td_server(), request.request_id)?[0]
+        let heard = freemix.protocol.encode_server_line(.GradePreviewPart(part.clone()))?
+        assert GradeWire.part(heard) == .Some(part.clone()) && GradeWire.answer(heard).is_none()
+        request.size.width = 481
+        assert GradeWire.look(request).is_none()
+    }
+}

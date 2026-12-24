@@ -1,0 +1,500 @@
+namespace freemix_studio_main
+
+// The eight authoring pages of the Outputs window, without AppKit: Grades,
+// Strip DSP, Triggers, Overlays, Highlights, Cue Editor, Media Lists and
+// Templates. Each has a session of its own on a worker, and two channels to it.
+//
+// The pages forget an answer once they have shown it, but closing the window
+// must know of every one. So the frames of a worker pass through here first:
+// the answers are noted, and then the page takes the same frames from `*_seen`,
+// which only the main thread uses.
+
+/// The channels owned by `run_outputs_window`.
+priv struct AuthorChannels {
+    grade_jobs: std.sync.Channel<GbJob>
+    grade_frames: std.sync.Channel<GbFrame>
+    grade_seen: std.sync.Channel<GbFrame>
+    dsp_jobs: std.sync.Channel<DspLinkJob>
+    dsp_frames: std.sync.Channel<DspLinkFrame>
+    dsp_seen: std.sync.Channel<DspLinkFrame>
+    trigger_jobs: std.sync.Channel<TbJob>
+    trigger_frames: std.sync.Channel<TbFrame>
+    trigger_seen: std.sync.Channel<TbFrame>
+    overlay_jobs: std.sync.Channel<OverlayBoardJob>
+    overlay_frames: std.sync.Channel<OverlayBoardFrame>
+    overlay_seen: std.sync.Channel<OverlayBoardFrame>
+    highlight_jobs: std.sync.Channel<HighlightsJob>
+    highlight_frames: std.sync.Channel<HighlightsFrame>
+    highlight_seen: std.sync.Channel<HighlightsFrame>
+    // The page takes its events one by one, so it needs no second channel.
+    cue_jobs: std.sync.Channel<AuthorCueJob>
+    cue_frames: std.sync.Channel<AuthorCueNews>
+    list_jobs: std.sync.Channel<LbJob>
+    list_frames: std.sync.Channel<LbFrame>
+    list_seen: std.sync.Channel<LbFrame>
+    template_jobs: std.sync.Channel<TplJob>
+    template_frames: std.sync.Channel<TplFrame>
+    template_seen: std.sync.Channel<TplFrame>
+}
+
+priv fn new_author_channels() -> AuthorChannels {
+    AuthorChannels {
+        grade_jobs: std.sync.Channel.new<GbJob>(GRADE_BOARD_JOB_ROOM), grade_frames: std.sync.Channel.new<GbFrame>(GRADE_BOARD_FRAME_ROOM),
+        grade_seen: std.sync.Channel.new<GbFrame>(GRADE_BOARD_FRAME_ROOM),
+        dsp_jobs: std.sync.Channel.new<DspLinkJob>(DSP_JOB_ROOM), dsp_frames: std.sync.Channel.new<DspLinkFrame>(DSP_FRAME_ROOM),
+        dsp_seen: std.sync.Channel.new<DspLinkFrame>(DSP_FRAME_ROOM),
+        trigger_jobs: std.sync.Channel.new<TbJob>(TRIGGER_BOARD_JOB_ROOM), trigger_frames: std.sync.Channel.new<TbFrame>(TRIGGER_BOARD_FRAME_ROOM),
+        trigger_seen: std.sync.Channel.new<TbFrame>(TRIGGER_BOARD_FRAME_ROOM),
+        overlay_jobs: std.sync.Channel.new<OverlayBoardJob>(OB_JOB_ROOM), overlay_frames: std.sync.Channel.new<OverlayBoardFrame>(OB_FRAME_ROOM),
+        overlay_seen: std.sync.Channel.new<OverlayBoardFrame>(OB_FRAME_ROOM),
+        highlight_jobs: std.sync.Channel.new<HighlightsJob>(HIGHLIGHTS_JOB_ROOM), highlight_frames: std.sync.Channel.new<HighlightsFrame>(HIGHLIGHTS_FRAME_ROOM),
+        highlight_seen: std.sync.Channel.new<HighlightsFrame>(HIGHLIGHTS_FRAME_ROOM),
+        cue_jobs: std.sync.Channel.new<AuthorCueJob>(AC_JOB_ROOM), cue_frames: std.sync.Channel.new<AuthorCueNews>(AC_FRAME_ROOM),
+        list_jobs: std.sync.Channel.new<LbJob>(LIST_BOARD_JOB_ROOM), list_frames: std.sync.Channel.new<LbFrame>(LIST_BOARD_FRAME_ROOM),
+        list_seen: std.sync.Channel.new<LbFrame>(LIST_BOARD_FRAME_ROOM),
+        template_jobs: std.sync.Channel.new<TplJob>(TEMPLATE_BOARD_JOB_ROOM), template_frames: std.sync.Channel.new<TplFrame>(TEMPLATE_BOARD_FRAME_ROOM),
+        template_seen: std.sync.Channel.new<TplFrame>(TEMPLATE_BOARD_FRAME_ROOM),
+    }
+}
+
+/// Ends the workers. What still waits is not sent. Join them afterwards.
+priv fn author_hang_up(w: AuthorChannels) {
+    w.grade_jobs.close()
+    w.dsp_jobs.close()
+    w.trigger_jobs.close()
+    w.overlay_jobs.close()
+    w.highlight_jobs.close()
+    w.cue_jobs.close()
+    w.list_jobs.close()
+    w.template_jobs.close()
+}
+
+/// Call after the workers have ended and `author_desks_end` took what was left.
+priv fn author_release(move w: AuthorChannels) {
+    let AuthorChannels { grade_jobs, grade_frames, grade_seen, dsp_jobs, dsp_frames, dsp_seen, trigger_jobs, trigger_frames, trigger_seen,
+        overlay_jobs, overlay_frames, overlay_seen, highlight_jobs, highlight_frames, highlight_seen, cue_jobs, cue_frames,
+        list_jobs, list_frames, list_seen, template_jobs, template_frames, template_seen } = move w
+    std.sync.Channel.release(move grade_jobs)
+    std.sync.Channel.release(move grade_frames)
+    std.sync.Channel.release(move grade_seen)
+    std.sync.Channel.release(move dsp_jobs)
+    std.sync.Channel.release(move dsp_frames)
+    std.sync.Channel.release(move dsp_seen)
+    std.sync.Channel.release(move trigger_jobs)
+    std.sync.Channel.release(move trigger_frames)
+    std.sync.Channel.release(move trigger_seen)
+    std.sync.Channel.release(move overlay_jobs)
+    std.sync.Channel.release(move overlay_frames)
+    std.sync.Channel.release(move overlay_seen)
+    std.sync.Channel.release(move highlight_jobs)
+    std.sync.Channel.release(move highlight_frames)
+    std.sync.Channel.release(move highlight_seen)
+    std.sync.Channel.release(move cue_jobs)
+    std.sync.Channel.release(move cue_frames)
+    std.sync.Channel.release(move list_jobs)
+    std.sync.Channel.release(move list_frames)
+    std.sync.Channel.release(move list_seen)
+    std.sync.Channel.release(move template_jobs)
+    std.sync.Channel.release(move template_frames)
+    std.sync.Channel.release(move template_seen)
+}
+
+// ---- Workers -------------------------------------------------------------
+
+// These three write through a wire layer. Without it two of them would only
+// say that this build cannot, so it is provided here and not by the window.
+
+priv fn author_grade_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<GbJob>, frames: std.sync.Channel<GbFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { GradeWireLive } { grade_board_worker(target, nonce, jobs, frames) }
+}
+
+priv fn author_trigger_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<TbJob>, frames: std.sync.Channel<TbFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { TriggerWireLive } { trigger_board_worker(target, nonce, jobs, frames) }
+}
+
+priv fn author_template_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<TplJob>, frames: std.sync.Channel<TplFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { TemplateWireLive } { template_board_worker(target, nonce, jobs, frames) }
+}
+
+// ---- What became of each change ------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum AuthorFate {
+    Done
+    /// Certainly not done: refused, too late, or never sent.
+    Refused
+    Unsure
+}
+
+/// Follows the one change that a page can have out. Tokens begin at 1. The
+/// counts only grow, so whoever closes the window compares them.
+@derive(Copy, Eq, Show)
+priv struct AuthorLog { token: u64 = 0, fate: Option<AuthorFate> = .None, lost: u64 = 0, refused: u64 = 0 }
+
+/// An answer that the page is about to take.
+priv fn author_note(mut log: AuthorLog, token: u64, fate: AuthorFate) {
+    if token != 0 && log.token == token { log.fate = .Some(fate) }
+}
+
+/// Call after every step of the page. `out` is the token it now has out, or 0.
+/// One that ended without an answer may have been done.
+priv fn author_follow(mut log: AuthorLog, out: u64) {
+    if log.token == out { return }
+    if log.token != 0 {
+        match log.fate {
+            .Some(.Done) => {}
+            .Some(.Refused) => log.refused += 1,
+            .Some(.Unsure) | .None => log.lost += 1,
+        }
+    }
+    log.token = out
+    log.fate = .None
+}
+
+/// After a press. `made` is the token of a new change, or 0. If it is not out
+/// by now, it found no room and was never sent.
+priv fn author_pushed(mut log: AuthorLog, made: u64, out: u64) {
+    if made != 0 && made != out { log.refused += 1 }
+    author_follow(mut log, out)
+}
+
+priv struct AuthorState {
+    grades: GradeBoardPort
+    dsp: DspMount = DspMount {}
+    triggers: TriggerBoardPort = TriggerBoardPort {}
+    overlays: OverlayBoardMount = OverlayBoardMount {}
+    highlights: HighlightsMount = HighlightsMount {}
+    cues: CaMount
+    cue_port: AuthorCuePort = AuthorCuePort {}
+    lists: ListBoardPort = ListBoardPort {}
+    templates: TemplateBoardPort
+    // The DSP page has no such field of its own: until when closing the window
+    // again loses its draft.
+    dsp_until: u64 = 0
+    /// Retained after `author_desks_end` erased the pages: a change may or may
+    /// not have been done.
+    unconfirmed: bool = false
+    grade_log: AuthorLog = AuthorLog {}
+    dsp_log: AuthorLog = AuthorLog {}
+    trigger_log: AuthorLog = AuthorLog {}
+    // Arming and disarming, which goes on beside an edit.
+    arm_log: AuthorLog = AuthorLog {}
+    overlay_log: AuthorLog = AuthorLog {}
+    highlight_log: AuthorLog = AuthorLog {}
+    cue_log: AuthorLog = AuthorLog {}
+    list_log: AuthorLog = AuthorLog {}
+    template_log: AuthorLog = AuthorLog {}
+}
+
+/// `nonce` must be fresh and random, such as `native_token` makes: it begins
+/// the retry keys of the Cue Editor.
+priv fn new_author_state(nonce: u64) -> AuthorState {
+    // Counting on from a token must not overflow.
+    let token = nonce % (1u64 << 60)
+    AuthorState { grades: new_grade_board_port(token), cues: new_ca_mount("author${nonce}"), templates: new_template_board_port(token) }
+}
+
+// ---- What is out ---------------------------------------------------------
+
+priv fn author_grade_out(s: GbState) -> u64 { if s.flight is .Some(f) { f.token } else { 0 } }
+priv fn author_dsp_out(s: DspBoardState) -> u64 { if s.flight is .Some(f) { f.operation.token } else { 0 } }
+priv fn author_trigger_out(s: TbState) -> u64 { if s.flight is .Some(f) { f.operation.token } else { 0 } }
+priv fn author_arm_out(s: TbState) -> u64 { if s.live is .Some(f) { f.operation.token } else { 0 } }
+priv fn author_overlay_out(s: OverlayBoardState) -> u64 { if s.flight is .Some(f) { f.operation.token } else { 0 } }
+priv fn author_highlight_out(s: HbState) -> u64 { if s.flight is .Some(f) { f.operation.token } else { 0 } }
+priv fn author_cue_out(s: CaState) -> u64 { if s.flight is .Some(f) { f.order.token } else { 0 } }
+priv fn author_template_out(s: TplState) -> u64 { if s.flight is .Some(f) { f.token } else { 0 } }
+
+// Reading a list as a playlist changes nothing.
+priv fn author_list_out(s: LbState) -> u64 { if s.flight is .Some(f) && f.operation.act is .Edit { .. } { f.operation.token } else { 0 } }
+
+// ---- Hearing the workers -------------------------------------------------
+
+// Each hands on as many frames as the second channel has room for. The page
+// empties it in the same pass. Answers of a connection that the page has not
+// seen yet are dropped there, so they do not count here.
+
+priv fn author_hear_grades(mut n: AuthorState, w: AuthorChannels) {
+    for _ in 0..GRADE_BOARD_FRAME_ROOM {
+        let .Ok(frame) = w.grade_frames.try_recv() else { return }
+        for answer in frame.answers {
+            match answer {
+                .Done { token, .. } => author_note(mut n.grade_log, token, .Done),
+                .Refused { token, .. } => author_note(mut n.grade_log, token, .Refused),
+            }
+        }
+        let _ = w.grade_seen.try_send(frame)
+    }
+}
+
+priv fn author_hear_templates(mut n: AuthorState, w: AuthorChannels) {
+    for _ in 0..TEMPLATE_BOARD_FRAME_ROOM {
+        let .Ok(frame) = w.template_frames.try_recv() else { return }
+        for answer in frame.answers {
+            match answer {
+                .Done { token, .. } => author_note(mut n.template_log, token, .Done),
+                .Refused { token, .. } => author_note(mut n.template_log, token, .Refused),
+            }
+        }
+        let _ = w.template_seen.try_send(frame)
+    }
+}
+
+// Accepted already; only the reading is missing.
+priv fn author_grade_done(s: GbState) -> bool { s.flight is .Some(f) && f.done.is_some() }
+priv fn author_template_done(s: TplState) -> bool { s.flight is .Some(f) && f.done.is_some() }
+
+priv fn author_hear_dsp(mut n: AuthorState, w: AuthorChannels) {
+    let epoch = n.dsp.data.epoch
+    for _ in 0..DSP_FRAME_ROOM {
+        let .Ok(frame) = w.dsp_frames.try_recv() else { return }
+        if frame.data.epoch == epoch {
+            for row in frame.answers {
+                let fate: AuthorFate = match row.outcome { .Accepted { .. } => .Done, .Unknown => .Unsure, .Stale | .Refused { .. } | .Unsent => .Refused }
+                author_note(mut n.dsp_log, row.token, fate)
+            }
+        }
+        epoch = frame.data.epoch
+        let _ = w.dsp_seen.try_send(frame)
+    }
+}
+
+priv fn author_hear_triggers(mut n: AuthorState, w: AuthorChannels) {
+    let epoch = n.triggers.data.epoch
+    for _ in 0..TRIGGER_BOARD_FRAME_ROOM {
+        let .Ok(frame) = w.trigger_frames.try_recv() else { return }
+        if frame.data.epoch == epoch {
+            for row in frame.answers {
+                let fate: AuthorFate = match row.outcome { .Accepted => .Done, .Unknown => .Unsure, .Stale | .Refused { .. } | .Unsent => .Refused }
+                author_note(mut n.trigger_log, row.token, fate)
+                author_note(mut n.arm_log, row.token, fate)
+            }
+        }
+        epoch = frame.data.epoch
+        let _ = w.trigger_seen.try_send(frame)
+    }
+}
+
+priv fn author_hear_overlays(mut n: AuthorState, w: AuthorChannels) {
+    let epoch = n.overlays.data.epoch
+    for _ in 0..OB_FRAME_ROOM {
+        let .Ok(frame) = w.overlay_frames.try_recv() else { return }
+        if frame.data.epoch == epoch || epoch == 0 {
+            for row in frame.answers {
+                let fate: AuthorFate = match row.outcome { .Accepted { .. } => .Done, .Unknown => .Unsure, .Stale | .Refused { .. } | .Unsent => .Refused }
+                author_note(mut n.overlay_log, row.token, fate)
+            }
+        }
+        epoch = frame.data.epoch
+        let _ = w.overlay_seen.try_send(frame)
+    }
+}
+
+priv fn author_hear_highlights(mut n: AuthorState, w: AuthorChannels) {
+    let epoch = n.highlights.data.epoch
+    for _ in 0..HIGHLIGHTS_FRAME_ROOM {
+        let .Ok(frame) = w.highlight_frames.try_recv() else { return }
+        if frame.data.epoch == epoch {
+            for row in frame.answers {
+                let fate: AuthorFate = match row.outcome { .Accepted => .Done, .Unknown => .Unsure, .Stale | .Refused { .. } | .Unsent => .Refused }
+                author_note(mut n.highlight_log, row.token, fate)
+            }
+        }
+        epoch = frame.data.epoch
+        let _ = w.highlight_seen.try_send(frame)
+    }
+}
+
+priv fn author_hear_lists(mut n: AuthorState, w: AuthorChannels) {
+    let epoch = n.lists.data.epoch
+    for _ in 0..LIST_BOARD_FRAME_ROOM {
+        let .Ok(frame) = w.list_frames.try_recv() else { return }
+        if frame.data.epoch == epoch {
+            for row in frame.answers {
+                let fate: AuthorFate = match row.outcome { .Accepted | .Text { .. } => .Done, .Unknown => .Unsure, .Stale | .Refused { .. } | .Unsent => .Refused }
+                author_note(mut n.list_log, row.token, fate)
+            }
+        }
+        epoch = frame.data.epoch
+        let _ = w.list_seen.try_send(frame)
+    }
+}
+
+/// `author_cue_pull` with each outcome noted on its way to the page.
+priv fn author_hear_cues(mut n: AuthorState, w: AuthorChannels, visible: bool, now_ms: u64) {
+    while w.cue_frames.try_recv() is .Ok(news) {
+        n.cue_port.link = news.link
+        if ca_link_take(mut n.cues.link, news.event, now_ms) is .Some(answer) {
+            let (token, outcome) = answer
+            let fate: AuthorFate = match outcome { .Accepted { .. } => .Done, .Unknown => .Unsure, .Stale | .Refused { .. } | .Unsent => .Refused }
+            author_note(mut n.cue_log, token, fate)
+            let _ = ca_answer(mut n.cues.state, token, outcome)
+        }
+        ca_sync(mut n.cues.state, n.cues.link.data, now_ms)
+    }
+    let wanted = visible || n.cues.state.flight.is_some() || n.cues.state.own.is_some()
+    if wanted != n.cue_port.told && w.cue_jobs.try_send(.Show { visible: wanted }) is .Ok(_) { n.cue_port.told = wanted }
+}
+
+/// After every page had its turn.
+priv fn author_follow_all(mut n: AuthorState) {
+    author_follow(mut n.grade_log, author_grade_out(n.grades.state))
+    author_follow(mut n.dsp_log, author_dsp_out(n.dsp.state))
+    author_follow(mut n.trigger_log, author_trigger_out(n.triggers.state))
+    author_follow(mut n.arm_log, author_arm_out(n.triggers.state))
+    author_follow(mut n.overlay_log, author_overlay_out(n.overlays.state))
+    author_follow(mut n.highlight_log, author_highlight_out(n.highlights.state))
+    author_follow(mut n.cue_log, author_cue_out(n.cues.state))
+    author_follow(mut n.list_log, author_list_out(n.lists.state))
+    author_follow(mut n.template_log, author_template_out(n.templates.state))
+}
+
+// ---- Closing the window --------------------------------------------------
+
+/// Whether a change can still get its answer, and how many ended without one
+/// or were not done. The counts never fall, also not when a page is erased.
+priv fn author_progress(n: AuthorState) -> freemix.studio_admin.ChangeProgress {
+    let grade = n.grades.state.flight.is_some() && !author_grade_done(n.grades.state)
+    let template = n.templates.state.flight.is_some() && !author_template_done(n.templates.state)
+    let pending = grade || template || author_dsp_out(n.dsp.state) != 0 || author_trigger_out(n.triggers.state) != 0 || author_arm_out(n.triggers.state) != 0
+        || author_overlay_out(n.overlays.state) != 0 || author_highlight_out(n.highlights.state) != 0 || author_cue_out(n.cues.state) != 0 || author_list_out(n.lists.state) != 0
+    let lost: u64 = 0
+    let refused: u64 = 0
+    for log in [n.grade_log, n.dsp_log, n.trigger_log, n.arm_log, n.overlay_log, n.highlight_log, n.cue_log, n.list_log, n.template_log] {
+        lost = lost.saturating_add(log.lost)
+        refused = refused.saturating_add(log.refused)
+    }
+    freemix.studio_admin.ChangeProgress { pending, lost, refused }
+}
+
+/// Whether a page still has a change in doubt that nobody has looked into.
+/// Grades and Templates keep none: they read again and only count it as lost.
+priv fn author_uncertain(n: AuthorState) -> bool {
+    n.unconfirmed || n.dsp.state.doubt.is_some() || n.triggers.state.doubt.is_some() || n.overlays.state.doubt.is_some() ||
+        n.highlights.state.doubt.is_some() || n.cues.state.doubt.is_some() || n.lists.state.doubt.is_some()
+}
+
+/// The first page whose unsaved or unconfirmed work closing would lose, if it
+/// was not asked about yet. Show it: it says so. Collect the page on screen
+/// before. `now` is in nanoseconds.
+priv fn author_keep_open(mut n: AuthorState, now: u64) -> Option<WindowPage> {
+    let asked: WindowPage = if grade_board_keep_open(mut n.grades, now) { .Grades }
+        else if now >= n.dsp_until && dsp_mount_keep_open(mut n.dsp) { n.dsp_until = now.saturating_add(CONFIRM_NS); .Dsp }
+        else if trigger_board_keep_open(mut n.triggers, now) { .Triggers }
+        else if overlay_board_keep_open(mut n.overlays, now) { .Overlays }
+        else if highlights_keep_open(mut n.highlights, now) { .Highlights }
+        else if ca_keep_open(mut n.cues.state, now / 1_000_000) { .CueAuthor }
+        else if list_board_keep_open(mut n.lists, now) { .MediaLists }
+        else if template_board_keep_open(mut n.templates, now) { .Templates }
+        else { return .None }
+    // Whoever agreed for one page still agrees when the others are done.
+    author_extend(mut n, now, now.saturating_add(CONFIRM_NS))
+    .Some(asked)
+}
+
+/// Keeps what was agreed to for these pages until `until`, while the window
+/// asks about another page. What has run out is asked again.
+priv fn author_extend(mut n: AuthorState, now: u64, until: u64) {
+    if now < n.grades.leave_until { n.grades.leave_until = until }
+    if now < n.dsp_until { n.dsp_until = until }
+    if now < n.triggers.leave_until { n.triggers.leave_until = until }
+    if now < n.overlays.leave_until { n.overlays.leave_until = until }
+    if now < n.highlights.leave_until { n.highlights.leave_until = until }
+    if now / 1_000_000 < n.cues.state.leave_until { n.cues.state.leave_until = until / 1_000_000 }
+    if now < n.lists.leave_until { n.lists.leave_until = until }
+    if now < n.templates.leave_until { n.templates.leave_until = until }
+}
+
+/// Call after the workers have ended: takes their last answers, records in
+/// `unconfirmed` whether a change stayed open, and erases the pages. The counts
+/// of `author_progress` stay. `now` is in nanoseconds.
+priv fn author_desks_end(mut n: AuthorState, w: AuthorChannels, now: u64) {
+    let now_ms = now / 1_000_000
+    let before = author_progress(n)
+    // A press that no pass has sent yet did certainly nothing.
+    if n.grades.state.pending.is_some() { n.grade_log.fate = .Some(.Refused) }
+    if n.templates.state.pending.is_some() { n.template_log.fate = .Some(.Refused) }
+    author_hear_grades(mut n, w)
+    while w.grade_seen.try_recv() is .Ok(frame) { grade_board_port_take(mut n.grades, frame) }
+    author_hear_templates(mut n, w)
+    while w.template_seen.try_recv() is .Ok(frame) { template_board_port_take(mut n.templates, frame) }
+    // Their jobs are closed, so these only listen.
+    author_hear_dsp(mut n, w)
+    let stage = n.dsp.data.stage.clone()
+    dsp_mount_pull(mut n.dsp, false, stage, now_ms, w.dsp_jobs, w.dsp_seen)
+    author_hear_triggers(mut n, w)
+    trigger_board_port_pull(mut n.triggers, false, now_ms, w.trigger_jobs, w.trigger_seen)
+    author_hear_overlays(mut n, w)
+    overlay_board_pull(mut n.overlays, false, now_ms, w.overlay_jobs, w.overlay_seen)
+    author_hear_highlights(mut n, w)
+    highlights_pull(mut n.highlights, false, now_ms, w.highlight_jobs, w.highlight_seen)
+    author_hear_cues(mut n, w, false, now_ms)
+    author_hear_lists(mut n, w)
+    list_board_port_pull(mut n.lists, false, now_ms, w.list_jobs, w.list_seen)
+    author_follow_all(mut n)
+
+    // Grades and Templates may have lost one just now, without a doubt to show.
+    let doubt = author_uncertain(n)
+    n.grades = new_grade_board_port(0)
+    n.dsp = DspMount {}
+    n.triggers = TriggerBoardPort {}
+    n.overlays = OverlayBoardMount {}
+    n.highlights = HighlightsMount {}
+    n.cues = new_ca_mount("closed")
+    n.cue_port = AuthorCuePort {}
+    n.lists = ListBoardPort {}
+    n.templates = new_template_board_port(0)
+    // Whatever was still out gets no answer any more.
+    author_follow_all(mut n)
+    n.unconfirmed = doubt || author_progress(n).lost != before.lost
+}
+
+// ---- For the window ------------------------------------------------------
+
+/// Whether a snapshot of the page has what it will show.
+priv fn author_reported(n: AuthorState, page: WindowPage) -> bool {
+    match page {
+        .Grades => grade_board_reported(n.grades),
+        .Dsp => dsp_mount_reported(n.dsp),
+        .Triggers => trigger_board_reported(n.triggers),
+        .Overlays => overlay_board_reported(n.overlays),
+        .Highlights => highlights_reported(n.highlights),
+        .CueAuthor => {
+            let data = n.cues.link.data
+            !data.problem.en.is_empty() || data.current || (data.role.is_some() && !ca_editor(data.role))
+        }
+        .MediaLists => list_board_reported(n.lists),
+        .Templates => template_board_reported(n.templates),
+        _ => true,
+    }
+}
+
+/// The page whose control or menu item has this tag, if it is one of these.
+priv fn author_tag_page(tag: i64) -> Option<WindowPage> {
+    if tag >= GB_FIRST && tag <= GB_LAST { return .Some(.Grades) }
+    if tag >= DB_FIRST && tag <= DB_LAST { return .Some(.Dsp) }
+    if tag >= TB_FIRST && tag <= TB_LAST { return .Some(.Triggers) }
+    if tag >= OB_FIRST && tag <= OB_LAST { return .Some(.Overlays) }
+    if tag >= HB_FIRST && tag <= HB_LAST { return .Some(.Highlights) }
+    if tag >= CA_FIRST && tag <= CA_LAST { return .Some(.CueAuthor) }
+    if tag >= LB_FIRST && tag <= LB_LAST { return .Some(.MediaLists) }
+    if tag >= TPL_FIRST && tag <= TPL_LAST { return .Some(.Templates) }
+    .None
+}
+
+/// The title whose values the operator wants to edit, once. Open the Titles
+/// page and call `title_desk_choose` with it.
+priv fn author_title(mut n: AuthorState) -> Option<u64> { template_board_values(mut n.templates) }
+
+/// Whether an element of a template is being dragged.
+priv fn author_held(n: AuthorState) -> bool { n.templates.state.grip.is_some() }
+
+/// Ends a drag whose release was lost, as if it had come. Call it also before
+/// the window waits for the last answers, because this can send a move.
+priv fn author_let_go(mut n: AuthorState) {
+    tpl_let_go(mut n.templates.state)
+    author_follow(mut n.template_log, author_template_out(n.templates.state))
+}

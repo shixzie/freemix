@@ -1,0 +1,700 @@
+namespace freemix_studio_main
+
+// The control session of the Templates page. The worker owns the socket and
+// what was read; the main thread owns the page and its draft. Only jobs and
+// frames pass between them, over channels with little room.
+//
+// A title is read in pages of one revision. A command is sent at most once,
+// names the revision it was planned on, and is never sent again by itself. When
+// its outcome is unknown the epoch changes and everything is read anew.
+
+priv const TPS_SEND_MS: u64 = 5_000
+/// How long a command may wait for a reading that is under way.
+priv const TPS_HOLD_MS: u64 = 2_000
+priv const TPS_ASK_MS: u64 = 1_000
+priv const TEMPLATE_BOARD_JOB_ROOM: u64 = 8
+priv const TEMPLATE_BOARD_FRAME_ROOM: u64 = 2
+
+/// The three places where the page meets the messages that all desks share.
+/// Nothing else here names them.
+priv service TemplateWire default TemplateWireOff {
+    /// The line that asks this, or `None` if this build cannot.
+    fn ask(request: freemix.protocol.TitleDesignRequest) -> Option<str>
+    /// The line of a command that names `revision`. `id` is its key too.
+    fn order(id: str, revision: u64, command: freemix.protocol.TitleDesignCommand) -> Option<str>
+    /// The answer in a line of the server. `None`: the line is something else.
+    fn answer(line: str) -> Option<freemix.protocol.TitleDesignMessage>
+}
+
+/// Sends nothing. The page then says that this build cannot design titles.
+priv layer TemplateWireOff: TemplateWire {
+    fn ask(_request: freemix.protocol.TitleDesignRequest) -> Option<str> { .None }
+    fn order(_id: str, _revision: u64, _command: freemix.protocol.TitleDesignCommand) -> Option<str> { .None }
+    fn answer(_line: str) -> Option<freemix.protocol.TitleDesignMessage> { .None }
+}
+
+/// From the page to the worker.
+@derive(Eq, Show)
+priv enum TplJob {
+    /// Whether the page is on screen or waits for an answer.
+    Show { visible: bool }
+    /// 0 opens none.
+    Open { title: u64 }
+    /// `epoch` is that of the frame the command was made on.
+    Send { epoch: u64, order: TplOrder }
+}
+
+/// From the worker to the page. The answers belong to `epoch`.
+priv struct TplFrame {
+    epoch: u64 = 0
+    data: TplData = TplData {}
+    answers: Vec<TplAnswer> = []
+}
+
+priv struct TplSent { id: str, token: u64, until_ms: u64 }
+
+priv struct TplSession {
+    nonce: str
+    phase: KsPhase = .Idle
+    // Counts the connections that were live and broke.
+    epoch: u64 = 1
+    serial: u64 = 0
+    wanted: bool = false
+    stopped: bool = false
+    hidden_at: u64 = 0
+    attempts: u64 = 0
+    retry_at: u64 = 0
+    began_at: u64 = 0
+    heard_at: u64 = 0
+    synced_at: u64 = 0
+    ask_at: u64 = 0
+    resync: bool = false
+    // The server of the connection, and the one that was last read from.
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    known: Option<freemix.protocol.ServerIdentity> = .None
+    revision: u64 = 0
+    role: freemix.protocol.Role = .Viewer
+    pending_sheet: Option<freemix.protocol.SnapshotMessage> = .None
+    titles: KsList = KsList { kind: .Title }
+    // The highest input number heard of, for the number of a new title.
+    top_input: u64 = 0
+    title: u64 = 0
+    // The open title as far as it was read, and the last complete reading.
+    view: Option<freemix.protocol.TitleDesignSheet> = .None
+    lacks: str = ""
+    ask: Option<freemix.protocol.TitleDesignRequest> = .None
+    asked_at: Option<u64> = .None
+    source: Option<TplSource> = .None
+    stamp: u64 = 0
+    held: Option<TplOrder> = .None
+    held_until: u64 = 0
+    sent: Option<TplSent> = .None
+    answers: Vec<TplAnswer> = []
+    problem: str = ""
+    refusal: str = ""
+    changed: bool = true
+    // The transport keeps every sent line for inspection. A live session drops
+    // them at once, because the first one is the credential.
+    scrub: bool = true
+}
+
+/// `nonce` must be unique per process: the daemon answers a repeated
+/// idempotency key with the earlier receipt and does not run the command.
+priv fn new_template_board_session(nonce: str) -> TplSession { TplSession { nonce: nonce.clone() } }
+
+priv const TPS_BUILD: str = "This build of Studio cannot design titles. / Esta versión de Studio no puede diseñar títulos."
+priv const TPS_STATE: str = "Unexpected show state. / Estado inesperado."
+priv const TPL_NOT_DESIGNED: str = "This title plays a template file, which cannot be edited here. Its values are on the Titles page. / Este título usa un archivo de plantilla, que no se edita aquí. Sus valores están en la página Títulos."
+priv const TPL_NO_TITLE: str = "This title is no longer in the show. / Este título ya no está en el proyecto."
+
+// ---- Connection -----------------------------------------------------------
+
+priv fn tps_write(s: TplSession, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+/// `stop`: trying again by itself would not help.
+priv fn tps_offline(mut s: TplSession, problem: str, now_ms: u64, stop: bool = false) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    // The new epoch tells the page that a command still out is uncertain.
+    if s.known.is_some() { s.epoch += 1 }
+    s.known = .None
+    s.phase = .Idle
+    s.server = .None
+    s.pending_sheet = .None
+    s.resync = false
+    s.sent = .None
+    s.held = .None
+    s.answers = []
+    ks_list_reset(mut s.titles)
+    tps_unread(mut s)
+    s.problem = problem.clone()
+    s.stopped = stop
+    s.attempts += 1
+    s.retry_at = now_ms.saturating_add(if s.attempts > 4 { 5_000 } else { 250 * (1u64 << s.attempts.to_u32()) })
+    s.changed = true
+}
+
+// Nothing that was read of the title may be used to plan a command any more.
+priv fn tps_unread(mut s: TplSession) {
+    s.view = .None
+    s.lacks = ""
+    s.ask = .None
+    s.asked_at = .None
+    s.source = .None
+    s.refusal = ""
+}
+
+priv fn tps_lost(mut s: TplSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    tps_offline(mut s, "The control connection was lost. / Se perdió la conexión.", now_ms)
+}
+
+priv fn tps_unsure(mut s: TplSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    tps_offline(mut s, "The server could not confirm the command. / El servidor no pudo confirmar la orden.", now_ms)
+}
+
+priv fn tps_greet(mut s: TplSession, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.phase = .Greeting
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    s.server = .None
+    s.pending_sheet = .None
+    // The control protocol is plaintext. Checked again where the credential
+    // leaves, whoever made the target.
+    if (try DeckTarget.open(target.endpoint, target.token)).is_err() {
+        return tps_offline(mut s, "Titles are designed only over local control. / Los títulos solo se diseñan con control local.", now_ms, true)
+    }
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() {
+        return tps_offline(mut s, "The server's control port is unreachable. / No se alcanza el servidor.", now_ms)
+    }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+    })) catch { _ => return tps_offline(mut s, "Invalid handshake. / Conexión no válida.", now_ms, true) }
+    if !tps_write(s, "Bearer ${target.token}\n") || !tps_write(s, hello) { tps_lost(mut s, now_ms) }
+}
+
+/// Advances the session without waiting for answers. Call it every few
+/// milliseconds.
+priv fn template_board_session_step(mut s: TplSession, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport, TemplateWire } {
+    if s.phase == .Idle {
+        if !s.wanted || s.stopped || now_ms < s.retry_at { return }
+        tps_greet(mut s, target, now_ms)
+    }
+    for _ in 0..KS_LINES {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch { _ => return tps_lost(mut s, now_ms) }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            tps_accept(mut s, text, now_ms)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            // The daemon closes a session with a bad credential without a reply.
+            if s.phase == .Greeting && s.server.is_none() {
+                return tps_offline(mut s, "The server refused the control credential. / El servidor rechazó la credencial.", now_ms, true)
+            }
+            return tps_offline(mut s, "The server closed the template session. / El servidor cerró la sesión.", now_ms)
+        }
+        break
+    }
+    if s.phase == .Idle { return }
+    let late = s.sent is .Some(sent) && now_ms >= sent.until_ms
+    if late { return tps_offline(mut s, "The server did not answer the command. / El servidor no respondió.", now_ms) }
+    if now_ms.saturating_sub(s.heard_at) >= KS_SILENCE_MS || (s.phase == .Greeting && now_ms.saturating_sub(s.began_at) >= KS_GREET_MS) {
+        return tps_offline(mut s, "The server stopped responding. / El servidor no responde.", now_ms)
+    }
+    if s.phase != .Live { return }
+    if !s.wanted && s.sent.is_none() && s.held.is_none() && now_ms.saturating_sub(s.hidden_at) >= KS_HIDDEN_MS {
+        tps_offline(mut s, "", now_ms)
+        s.attempts = 0
+        return
+    }
+    if s.resync && s.sent.is_none() {
+        // Only a new handshake returns the present revision.
+        if now_ms.saturating_sub(s.synced_at) < KS_RESYNC_MS { return }
+        freemix.client.ClientTransport.reset()
+        return tps_greet(mut s, target, now_ms)
+    }
+    tps_send(mut s, now_ms)
+    if s.phase == .Live { tps_ask(mut s, now_ms) }
+}
+
+/// Ends the session. A command still out may have been carried out.
+priv fn TplSession.close(mut s: TplSession) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    s.phase = .Idle
+    s.wanted = false
+    s.sent = .None
+    s.held = .None
+    s.answers = []
+}
+
+// ---- Reading --------------------------------------------------------------
+
+// Sends one read if one is due.
+priv fn tps_ask(mut s: TplSession, now_ms: u64) needs { freemix.client.ClientTransport, TemplateWire } {
+    if !s.wanted || now_ms < s.ask_at || !s.role.allows_edit() { return }
+    let .Some(server) = s.server.clone() else { return }
+    let id = "${s.nonce}-template-${s.serial + 1}"
+    let line: Option<str> = .None
+    let rested = !(s.asked_at is .Some(at) && now_ms.saturating_sub(at) < TPS_ASK_MS)
+    if s.title != 0 && s.refusal.is_empty() && rested {
+        if s.view.is_none() { s.view = .Some(freemix.protocol.TitleDesignSheet.new(server, freemix.protocol.WireInputId { value: s.title })) }
+        if s.view is .Some(view) && view.next() is .Some(query) {
+            let request = freemix.protocol.TitleDesignRequest { request_id: id.clone(), query }
+            line = TemplateWire.ask(request)
+            if line.is_none() {
+                s.refusal = TPS_BUILD.clone()
+                s.changed = true
+                return
+            }
+            s.ask = .Some(request)
+            s.asked_at = .Some(now_ms)
+        }
+    }
+    if line.is_none() && ks_list_due(mut s.titles, now_ms) {
+        s.titles.id = id.clone()
+        let ask: freemix.protocol.ClientMessage = .TitleDeskRequest(freemix.protocol.TitleDeskRequest { request_id: id.clone(), query: .Index { offset: s.titles.offset } })
+        let index = freemix.protocol.encode_client_line(ask) catch { _ => return }
+        line = .Some(index)
+    }
+    let .Some(text) = line else { return }
+    s.serial += 1
+    s.ask_at = now_ms + KS_ASK_GAP_MS
+    if !tps_write(s, text) { tps_lost(mut s, now_ms) }
+}
+
+priv fn tps_take(mut s: TplSession, msg: freemix.protocol.TitleDesignMessage, now_ms: u64) {
+    let ours = s.ask is .Some(ask) && ask.request_id == msg.request_id && ask.query.input == msg.input
+    if !ours || s.server != .Some(msg.server.clone()) { return }
+    s.ask = .None
+    s.asked_at = .None
+    let .Some(old) = s.view.clone() else { return }
+    let view = old.clone()
+    let used = view.install(msg) catch { _ => false }
+    // A page that cannot be used is asked for again, but not at once.
+    if !used { s.asked_at = .Some(now_ms) }
+    s.lacks = match msg.reply { .UnknownTitle => TPL_NO_TITLE.clone(), .NotDesigned => TPL_NOT_DESIGNED.clone(), _ => "" }
+    s.view = .Some(move view)
+    tps_compose(mut s)
+}
+
+/// Makes a complete reading the present one, once this session has followed
+/// the show to its revision.
+priv fn tps_compose(mut s: TplSession) {
+    let .Some(view) = s.view.clone() else { return }
+    if s.resync || (!view.is_complete() && !view.refused) || view.revision > s.revision { return }
+    let source = TplSource { stamp: s.stamp, title: s.title, refusal: if view.refused { s.lacks.clone() } else { "" }, sheet: view.clone() }
+    // Another revision alone is not another reading.
+    let same = false
+    if s.source is .Some(before) {
+        if before == source { return }
+        let now = source.clone()
+        now.sheet.revision = before.sheet.revision
+        same = before == now
+    }
+    if !same {
+        s.stamp += 1
+        source.stamp = s.stamp
+    }
+    s.source = .Some(move source)
+    s.changed = true
+}
+
+// ---- Commands -------------------------------------------------------------
+
+priv fn tps_refuse(mut s: TplSession, token: u64, why: str) {
+    s.answers.push(.Refused { token, why: why.clone() })
+    s.changed = true
+}
+
+// Whether the present reading holds at the revision the session is at.
+priv fn tps_current(s: TplSession) -> bool {
+    s.source is .Some(source) && s.view is .Some(view) && (view.is_complete() || view.refused) && view.revision == s.revision && source.sheet.revision == s.revision
+}
+
+// Sends the command that waits, once what it was planned on is known to hold.
+priv fn tps_send(mut s: TplSession, now_ms: u64) needs { freemix.client.ClientTransport, TemplateWire } {
+    if s.sent.is_some() || s.held.is_none() || s.resync { return }
+    // A new title rests on nothing that was read.
+    let fresh = s.held is .Some(waiting) && waiting.command is .Create { .. }
+    let ready = fresh || tps_current(s)
+    if !ready && now_ms < s.held_until { return }
+    let .Some(order) = s.held.take() else { return }
+    if !s.role.allows_edit() { return tps_refuse(mut s, order.token, TPL_ROLE) }
+    if !ready { return tps_refuse(mut s, order.token, "The show is changing. Nothing was sent; try again. / El proyecto está cambiando. No se envió nada; repite.") }
+    let same = fresh || (s.source is .Some(source) && source.title == order.title && source.stamp == order.stamp)
+    if !same { return tps_refuse(mut s, order.token, "The title changed first. Nothing was sent; look again. / El título cambió antes. No se envió nada; revísalo.") }
+    if (try order.command.validate()).is_err() { return tps_refuse(mut s, order.token, "This cannot be sent. / Esto no se puede enviar.") }
+    s.serial += 1
+    let id = "${s.nonce}-template-${s.serial}"
+    let .Some(line) = TemplateWire.order(id, s.revision, order.command) else { return tps_refuse(mut s, order.token, TPS_BUILD) }
+    s.sent = .Some(TplSent { id, token: order.token, until_ms: now_ms.saturating_add(TPS_SEND_MS) })
+    // Part of the line may have left.
+    if !tps_write(s, line) { tps_lost(mut s, now_ms) }
+}
+
+/// What a refusal means to the operator. The server's own words are for logs
+/// and may name what the page does not show, so they are left out.
+priv fn tps_reason(code: str, issue: str) -> str {
+    let which = if code == "revision_conflict" { code.clone() } else { issue.clone() }
+    match which {
+        "revision_conflict" | "missing_revision" => "The show changed first. Nothing was done; try again. / El proyecto cambió antes. No se hizo nada; repite.",
+        "permission_denied" => TPL_ROLE.clone(),
+        "unknown_input" | "unknown_title" => TPL_NO_TITLE.clone(),
+        "title_not_loaded" => "The title is not open yet. Try again in a moment. / El título aún no está abierto. Repite en un momento.",
+        "not_designed" => TPL_NOT_DESIGNED.clone(),
+        "unsupported_design" => "This design is from a newer version and cannot be edited. / Este diseño es de una versión más nueva y no se puede editar.",
+        "unknown_group" | "empty_group" => "This group is gone or empty. / Este grupo ya no está o está vacío.",
+        "unknown_element" | "duplicate_element" => "The elements changed first. Look again. / Los elementos cambiaron antes. Revísalo.",
+        "unknown_field" => "This field is gone. / Este campo ya no está.",
+        "field_in_use" => "An element still shows this field. Change that first. / Un elemento aún muestra este campo. Cámbialo antes.",
+        "no_picture_slot" => "This preset has no place for a logo. / Este modelo no tiene lugar para un logotipo.",
+        "out_of_range" => "A size or position is out of range. / Un tamaño o una posición está fuera de rango.",
+        "design_too_large" | "content_too_large" => "The title would be too large. / El título sería demasiado grande.",
+        "duplicate_input" => "Another input has this number. Type a free one. / Otra entrada tiene este número. Escribe uno libre.",
+        "invalid_design" | "invalid_design_command" => "The title would not be valid like this. / El título no sería válido así.",
+        "project_locked" => "The project padlock is engaged. / El candado del proyecto está puesto.",
+        "input_locked" => "This title's padlock is engaged. / El candado de este título está puesto.",
+        _ => "The server refused this. Nothing was done. / El servidor lo rechazó. No se hizo nada.",
+    }
+}
+
+priv fn tps_result(mut s: TplSession, result: freemix.protocol.CommandResult, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let id = freemix.client.command_result_id(result)
+    let ours = s.sent is .Some(sent) && sent.id == id
+    if !ours {
+        // A read can be refused this way too.
+        if result is .Rejected { code, retryable, .. } { tps_read_refused(mut s, id, code, retryable) }
+        return
+    }
+    let .Some(sent) = s.sent.take() else { return }
+    match result {
+        .Accepted { revision, .. } => {
+            // A new title is in no list yet.
+            s.titles.due = true
+            s.answers.push(.Done { token: sent.token, revision })
+            s.changed = true
+        }
+        .Rejected { code, message, fields, .. } => {
+            // The daemon says so when its store may or may not have acted.
+            if message.contains("outcome unknown") { return tps_unsure(mut s, now_ms) }
+            let issue: str = if fields.is_empty() { "" } else { fields[0].code.clone() }
+            tps_refuse(mut s, sent.token, tps_reason(code, issue))
+        }
+    }
+}
+
+// Without an answer a question is asked again by itself, so one that may
+// succeed later needs nothing here.
+priv fn tps_read_refused(mut s: TplSession, id: str, code: str, retryable: bool) {
+    if s.phase != .Live || id.is_empty() { return }
+    if id == s.titles.id {
+        if !retryable { ks_list_finish(mut s.titles) }
+        s.changed = true
+        return
+    }
+    if retryable || !(s.ask is .Some(ask) && ask.request_id == id) { return }
+    s.refusal = if code == "permission_denied" { TPL_ROLE.clone() } else { "The server cannot show this title's design. / El servidor no puede mostrar el diseño de este título." }
+    s.changed = true
+}
+
+priv fn tps_error(mut s: TplSession, id: str, code: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let limited = code == "resource_exhausted"
+    let ours = s.sent is .Some(sent) && sent.id == id
+    if !ours { return tps_read_refused(mut s, id, code, limited) }
+    // Only the rate limit is certain to be checked before the command.
+    if !limited { return tps_unsure(mut s, now_ms) }
+    let .Some(sent) = s.sent.take() else { return }
+    tps_refuse(mut s, sent.token, "Too many commands. Nothing was done; try again. / Demasiadas órdenes. No se hizo nada; repite.")
+}
+
+// ---- Messages -------------------------------------------------------------
+
+priv fn tps_accept(mut s: TplSession, line: str, now_ms: u64) needs { freemix.client.ClientTransport, TemplateWire } {
+    if s.phase == .Live && TemplateWire.answer(line) is .Some(page) { return tps_take(mut s, page, now_ms) }
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => {
+            if s.phase == .Greeting { return tps_offline(mut s, "The server sent an invalid record. / El servidor envió datos no válidos.", now_ms) }
+            // A change that is lost this way must not go unnoticed.
+            s.resync = true
+            return
+        }
+    }
+    if s.pending_sheet.is_some() && !(frame is .Server(.PlaylistState(_))) { return tps_offline(mut s, TPS_STATE, now_ms) }
+    match move frame {
+        .CommandResult(result) => tps_result(mut s, result, now_ms),
+        .Server(message) => match move message {
+            .HandshakeResponse(response) => {
+                if response.outcome is .Rejected { .. } {
+                    return tps_offline(mut s, "The server rejected this Studio version. / El servidor rechazó esta versión.", now_ms, true)
+                }
+                if s.phase != .Greeting || s.server.is_some() || !(response.outcome is .Snapshot { .. }) {
+                    return tps_offline(mut s, "Unexpected handshake. / Conexión inesperada.", now_ms)
+                }
+                s.server = .Some(response.server.clone())
+                s.revision = response.current_revision
+                s.role = response.granted_role
+            }
+            .Snapshot(snapshot) => {
+                if s.phase != .Greeting || s.server.is_none() || s.revision != snapshot.revision { return tps_offline(mut s, TPS_STATE, now_ms) }
+                if snapshot.playlist_follows { s.pending_sheet = .Some(move snapshot) } else { tps_install(mut s, snapshot, now_ms) }
+            }
+            .PlaylistState(message) => {
+                // Live playlist reports are the other session's business.
+                let .Some(snapshot) = s.pending_sheet.take() else { return }
+                if !message.matches(snapshot) { return tps_offline(mut s, TPS_STATE, now_ms) }
+                tps_install(mut s, snapshot, now_ms)
+            }
+            .DurableEventBatch(batch) => {
+                tps_commit(mut s, batch)
+                // A reading may only have waited for this.
+                tps_compose(mut s)
+            }
+            .DurableGap(_) => { s.resync = true }
+            .Heartbeat(beat) => {
+                if s.server != .Some(beat.server.clone()) { return tps_offline(mut s, "The server changed. / El servidor cambió.", now_ms) }
+                // A connection that lasted this long starts counting again.
+                if s.phase == .Live { s.attempts = 0 }
+                let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+                    freemix.protocol.HeartbeatAcknowledgementMessage {
+                        server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                    })) catch { _ => return }
+                if !tps_write(s, answer) { tps_lost(mut s, now_ms) }
+            }
+            .TitleDesk(page) => {
+                if s.phase != .Live || s.server != .Some(page.server.clone()) { return }
+                if page.reply is .Index { offset, total, titles } {
+                    let rows: Vec<(u64, str)> = []
+                    for row in titles {
+                        s.top_input = std.num.max(s.top_input, row.input.value)
+                        rows.push((row.input.value, row.name.clone()))
+                    }
+                    ks_list_take(mut s.titles, page.request_id, offset, total, rows)
+                    s.changed = true
+                }
+            }
+            .Error(error) => {
+                if s.phase == .Greeting {
+                    return tps_offline(mut s, "The server refused the template session. / El servidor rechazó la sesión.", now_ms, true)
+                }
+                if error.request_id is .Some(id) { tps_error(mut s, id, error.error.code, now_ms) }
+            }
+            _ => (),
+        },
+    }
+}
+
+priv fn tps_install(mut s: TplSession, snapshot: freemix.protocol.SnapshotMessage, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let .Some(server) = s.server.clone() else { return tps_offline(mut s, TPS_STATE, now_ms) }
+    if server.engine_identity() != snapshot.engine { return tps_offline(mut s, TPS_STATE, now_ms) }
+    let other = s.known is .Some(known) && known != server
+    if other {
+        s.epoch += 1
+        s.held = .None
+        s.answers = []
+        // Its titles are not those of the show before.
+        s.titles = KsList { kind: .Title }
+    }
+    s.top_input = 0
+    for row in snapshot.inputs { s.top_input = std.num.max(s.top_input, row.input.value) }
+    // After a gap anything may have changed, so nothing read before is used.
+    // The page keeps its draft and compares it with what is read next.
+    ks_list_reset(mut s.titles)
+    tps_unread(mut s)
+    s.known = .Some(server)
+    s.phase = .Live
+    s.resync = false
+    s.synced_at = now_ms
+    s.problem = ""
+    s.changed = true
+}
+
+/// Whether an event leaves every title's design as it was. Title changes, undo,
+/// another show, or an event newer than this Studio may change it.
+priv fn tps_idle_event(kind: str) -> bool {
+    match kind {
+        "outcome" | "switcher_event" | "desired_switcher" | "overlay_changed" | "strip_changed" | "bus_changed" | "master_changed" | "audio_mixer_changed"
+            | "mixer_changed" | "mic_automix_changed" | "plugin_desk_changed" | "media_changed" | "media_state_changed" | "media_list_item_changed"
+            | "media_configured" | "media_settings_changed" | "clock_changed" | "cue_changed" | "cue_fired" | "cue_state_changed" | "cue_budget_exhausted"
+            | "cue_list_set" | "title_taken" | "title_off_air" | "title_playback_changed" | "input_frozen_changed" | "input_video_delay_changed"
+            | "shortcut_changed" | "shortcut_fired" | "script_changed" | "script_removed" | "script_run_changed" | "script_started" | "script_fault"
+            | "script_budget_exhausted" | "script_stopped" | "animation_changed" | "virtual_set_changed" | "scene_layout_changed" | "grade_changed"
+            | "recording_changed" | "stream_changed" | "live_lan_changed" | "multiview_changed" | "secondary_mix_changed" | "secondary_mix_live"
+            | "stinger_slots_changed" | "playlist_changed" | "output_renamed" | "logical_output_changed" | "display_output_changed" | "replay_changed"
+            | "reel_changed" | "reel_removed" | "paged_changed" | "show_renamed" => true,
+        _ => false,
+    }
+}
+
+priv fn tps_commit(mut s: TplSession, batch: freemix.protocol.DurableEventBatch) {
+    if s.phase != .Live { return }
+    let revision = batch.cursor.revision
+    if s.server != .Some(batch.cursor.server.clone()) || (try batch.validate()).is_err() {
+        s.resync = true
+        return
+    }
+    if revision <= s.revision { return }
+    if revision != s.revision + 1 {
+        s.resync = true
+        return
+    }
+    let before = s.revision
+    s.revision = revision
+    let touched = false
+    for event in batch.events {
+        if tps_idle_event(event.event_type) { continue }
+        touched = true
+        // The list holds names only, which a value does not change.
+        if event.event_type != "title_changed" && event.event_type != "title_fields_updated" { s.titles.due = true }
+    }
+    if s.view.clone() is .Some(old) && old.revision < revision {
+        let view = old.clone()
+        if touched {
+            // What was refused may be answered now.
+            if s.refusal != TPS_BUILD { s.refusal = "" }
+            view.invalidate(revision)
+            // An answer on its way is of the show before.
+            s.ask = .None
+            s.asked_at = .None
+        } else if old.revision == before { view.revision = revision }
+        s.view = .Some(move view)
+    } else if touched && s.refusal != TPS_BUILD { s.refusal = "" }
+    s.changed = true
+}
+
+// ---- Work -----------------------------------------------------------------
+
+priv fn template_board_session_job(mut s: TplSession, job: TplJob, now_ms: u64) {
+    match job {
+        .Show { visible } => {
+            if s.wanted && !visible { s.hidden_at = now_ms }
+            if visible && !s.wanted { s.refusal = "" }
+            s.wanted = visible
+            if visible && s.phase == .Idle {
+                s.stopped = false
+                s.attempts = 0
+                s.retry_at = now_ms
+                s.problem = ""
+            }
+        }
+        .Open { title } => if title != s.title {
+            s.title = title
+            tps_unread(mut s)
+        }
+        // An order of an older epoch: the page has given it up.
+        .Send { epoch, order } => if epoch == s.epoch && s.phase != .Idle {
+            if s.held.is_some() || s.sent.is_some() { tps_refuse(mut s, order.token, "The last change is still out. / El último cambio sigue pendiente.") } else {
+                s.held = .Some(order.clone())
+                s.held_until = now_ms.saturating_add(TPS_HOLD_MS)
+            }
+        }
+    }
+    s.changed = true
+}
+
+priv fn template_board_session_frame(s: TplSession) -> TplFrame {
+    let online = s.known.is_some()
+    let data = TplData { online, server: s.known.clone(), role: s.role, listed: s.titles.ready, free_input: s.top_input + 1, source: s.source.clone(),
+        problem: s.problem.clone(), refusal: s.refusal.clone() }
+    if online && !s.role.allows_edit() { data.refusal = TPL_ROLE.clone() }
+    for row in s.titles.rows { data.titles.push(TplChoice { title: row.owner, name: row.name.clone() }) }
+    TplFrame { epoch: s.epoch, data, answers: s.answers.clone() }
+}
+
+/// Owns the session until `jobs` is closed. Run it beside `outputs_worker`.
+/// Nothing that still waits when the window closes is sent.
+priv fn template_board_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<TplJob>, frames: std.sync.Channel<TplFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, TemplateWire } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = new_template_board_session(nonce)
+        defer s.close()
+        loop {
+            if jobs.is_closed() { return }
+            let now = std.sys.Clock.now() / 1_000_000
+            for _ in 0..KS_JOBS {
+                match jobs.try_recv() {
+                    .Ok(job) => template_board_session_job(mut s, job, now),
+                    .Err(.Closed) => return,
+                    .Err(.Empty) => break,
+                }
+            }
+            template_board_session_step(mut s, target, now)
+            // A frame without room is made again, with its answers.
+            if s.changed && frames.try_send(template_board_session_frame(s)) is .Ok(_) {
+                s.changed = false
+                s.answers = []
+            }
+            let rest: i64 = if s.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch { _ => return }
+        }
+    }
+}
+
+// ---- The window's side ----------------------------------------------------
+
+/// The Templates page and what it knows of its session. Main thread.
+priv struct TemplateBoardPort {
+    state: TplState
+    data: TplData = TplData {}
+    epoch: u64 = 0
+    // What the worker was told about the page.
+    told: bool = false
+    // Until then, closing the window again loses the draft.
+    leave_until: u64 = 0
+}
+
+/// `token` must be a fresh random number.
+priv fn new_template_board_port(token: u64) -> TemplateBoardPort { TemplateBoardPort { state: new_template_board_state(token) } }
+
+/// Whether closing the window would lose a draft or an answer.
+priv fn template_board_unsaved(port: TemplateBoardPort) -> bool { tpl_unsaved(port.state) }
+
+priv fn template_board_port_take(mut port: TemplateBoardPort, frame: TplFrame) {
+    if frame.epoch != port.epoch {
+        port.epoch = frame.epoch
+        tpl_restarted(mut port.state)
+    }
+    for answer in frame.answers { tpl_answer(mut port.state, answer) }
+    port.data = frame.data.clone()
+}
+
+priv fn template_board_port_job(port: TemplateBoardPort, request: TplRequest) -> TplJob {
+    match request {
+        .Open { title } => .Open { title }
+        .Send(order) => .Send { epoch: port.epoch, order: order.clone() }
+    }
+}
+
+/// The worker had no room for the job, so it was not sent.
+priv fn template_board_port_unsent(mut port: TemplateBoardPort, job: TplJob) {
+    match job {
+        .Show { .. } => {}
+        .Open { .. } => { port.state.asked = false }
+        .Send { order, .. } => tpl_answer(mut port.state, .Refused { token: order.token,
+            why: "The session is busy. Nothing was sent; try again. / La sesión está ocupada. No se envió nada; repite." })
+    }
+}
+
+/// The title whose values the operator wants to edit, once. The host opens the
+/// Titles page and calls `title_desk_choose` with it.
+priv fn template_board_values(mut port: TemplateBoardPort) -> Option<u64> { port.state.values.take() }
+
+/// Asked before the window closes. True: keep it open this once. The page then
+/// says why, and a second try within a few seconds is let through.
+priv fn template_board_keep_open(mut port: TemplateBoardPort, now: u64) -> bool {
+    if !template_board_unsaved(port) || now < port.leave_until { return false }
+    port.leave_until = now.saturating_add(CONFIRM_NS)
+    port.state.note = if port.state.flight.is_some() { "UNCONFIRMED change. Wait for the server, or close again to leave. / Cambio sin confirmar. Espera, o cierra otra vez para salir." } else {
+        "Unsaved template. Apply it, or close again to lose it. / Plantilla sin guardar. Aplícala, o cierra otra vez para perderla."
+    }
+    true
+}
+
+/// Whether a snapshot of the page has what it will show.
+priv fn template_board_reported(port: TemplateBoardPort) -> bool {
+    port.state.source.is_some() || (port.data.listed && port.data.titles.is_empty()) || !port.data.problem.is_empty() || !port.data.refusal.is_empty()
+}

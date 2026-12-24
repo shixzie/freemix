@@ -1,0 +1,391 @@
+namespace freemix_studio_main
+
+// What the Media Lists page says, in every language of the window. Names of
+// inputs and titles are the show's own and are not translated. The daemon's
+// messages are never shown, only sentences for its codes.
+
+priv fn lb_reading() -> freemix.ui.GuideText { lb_text("Reading the media lists.", "Leyendo las listas de medios.") }
+
+priv fn lb_choose() -> freemix.ui.GuideText { lb_text("Choose an item first.", "Elige antes un elemento.") }
+
+priv fn lb_plain() -> freemix.ui.GuideText { lb_text("This input is not a media list. Enter files in the box and press Make list.", "Esta entrada no es una lista de medios. Escribe archivos en el cuadro y pulsa Crear lista.") }
+
+priv fn lb_padlock() -> freemix.ui.GuideText { lb_text("A padlock holds this list.", "Un candado protege esta lista.") }
+
+priv fn lb_needs_reader() -> freemix.ui.GuideText { lb_text("Media lists need the graphics, operator or admin role.", "Las listas de medios requieren el rol de gráficos, operador o administrador.") }
+
+priv fn lb_needs_editor() -> freemix.ui.GuideText { lb_text("Only graphics or an administrator can edit media lists.", "Solo gráficos o un administrador puede editar listas de medios.") }
+
+priv fn lb_needs_operator() -> freemix.ui.GuideText { lb_text("Only an operator or administrator can cue an item.", "Solo un operador o administrador puede preparar un elemento.") }
+
+priv fn lb_unsaved_first() -> freemix.ui.GuideText { lb_text("Save or discard your changes first.", "Guarda o descarta antes tus cambios.") }
+
+/// For a refusal code or a field's issue.
+priv fn lb_reason(issue: str) -> freemix.ui.GuideText {
+    match issue {
+        "permission_denied" | "forbidden" => lb_text("Your role may not do this.", "Tu rol no lo permite."),
+        "project_locked" => lb_text("The project's padlock is closed.", "El candado del proyecto está cerrado."),
+        "input_locked" => lb_text("This input's padlock is closed.", "El candado de esta entrada está cerrado."),
+        "revision_conflict" | "missing_revision" => lb_text("The show changed first, so nothing was done. Look again.", "El proyecto cambió antes, así que no se hizo nada. Revísalo."),
+        "unknown_input" => lb_text("The input is no longer there.", "La entrada ya no está."),
+        "unknown_item" => lb_text("The item is no longer there.", "El elemento ya no está."),
+        "not_a_list" => lb_text("The input is no longer a media list.", "La entrada ya no es una lista de medios."),
+        "already_a_list" => lb_text("This input is a media list already.", "Esta entrada ya es una lista de medios."),
+        "not_media" => lb_text("Only a movie input can become a media list.", "Solo una entrada de vídeo puede ser una lista de medios."),
+        "item_on_air" => lb_text("This would interrupt the item on air. Cue another item or take the input off air first.", "Interrumpiría el elemento en el aire. Prepara otro o saca antes la entrada del aire."),
+        "input_in_use" => lb_text("Take the input off air first.", "Saca antes la entrada del aire."),
+        "playlist_reference" => lb_text("The playlist waits for the end of this movie. Change that entry first.", "La lista de emisión espera el final de este vídeo. Cambia antes esa entrada."),
+        "stinger_reference" => lb_text("A Stinger plays this movie.", "Un Stinger usa este vídeo."),
+        "empty_list" => lb_text("A media list keeps at least one item.", "Una lista de medios conserva al menos un elemento."),
+        "too_many" => lb_text("A media list holds at most 256 items.", "Una lista de medios admite 256 elementos como máximo."),
+        "list_too_large" => lb_text("The titles and addresses are too long for one list.", "Los títulos y direcciones son demasiado largos para una lista."),
+        "unapproved_source" => lb_text("A file is outside the show. Import it first.", "Un archivo está fuera del proyecto. Impórtalo antes."),
+        "invalid_source" => lb_text("A file's address is not valid.", "La dirección de un archivo no es válida."),
+        "unsupported_type" => lb_text("A media list plays only audio and video files.", "Una lista de medios solo reproduce archivos de audio y vídeo."),
+        "invalid_title" => lb_text("A title is not valid.", "Un título no es válido."),
+        "invalid_marks" => lb_text("The Out mark must come after the In mark.", "La marca de salida debe ir después de la de entrada."),
+        "invalid_playlist" => lb_text("The box does not hold an M3U playlist.", "El cuadro no contiene una lista M3U."),
+        "empty_edit" => lb_text("The playlist names no files.", "La lista no nombra ningún archivo."),
+        "resource_exhausted" => lb_text("Too many commands. Wait a moment.", "Demasiadas órdenes. Espera un momento."),
+        "unavailable" => lb_text("The server cannot do this now.", "El servidor no puede hacerlo ahora."),
+        "duplicate_id" | "incomplete_order" | "out_of_range" | "invalid_list_edit" => lb_text("The server does not take this value.", "El servidor no admite este valor."),
+        _ => lb_text("The server refused this.", "El servidor lo rechazó."),
+    }
+}
+
+// ---- Lines ---------------------------------------------------------------
+
+priv fn lb_time(ms: Option<u64>) -> str { if ms is .Some(known) { freemix.ui.list_time_label(known) } else { "--:--" } }
+
+priv fn lb_header(s: LbState, data: LbData) -> freemix.ui.GuideText {
+    if data.role.is_some() && !lb_reader(data.role) { return lb_text("Media lists   ·   No access", "Listas de medios   ·   Sin acceso") }
+    if !data.online {
+        return if s.view.is_none() { lb_text("Media lists   ·   Offline", "Listas de medios   ·   Sin conexión") }
+            else { lb_text("Media lists   ·   OFFLINE, last known state", "Listas de medios   ·   SIN CONEXIÓN, último estado conocido") }
+    }
+    let .Some(lists) = data.lists else { return lb_text("Media lists   ·   Loading", "Listas de medios   ·   Cargando") }
+    let out = lb_text("Media lists: ${lists.len()}", "Listas de medios: ${lists.len()}")
+    if lb_on_air(s) { out = lb_text("${out.en}   ·   THIS LIST IS ON AIR", "${out.es}   ·   ESTA LISTA ESTÁ EN EL AIRE") }
+    if lb_sheet_locked(s) { out = lb_text("${out.en}   ·   padlocked", "${out.es}   ·   con candado") }
+    out
+}
+
+/// An input in the menu. The number keeps equal names apart.
+priv fn lb_input_text(data: LbData, input: u64, name: str) -> freemix.ui.GuideText {
+    if data.lists is .Some(lists) {
+        for row in lists { if row.input == input { return lb_text("≡ ${input}   ${name}   (${row.items} items)", "≡ ${input}   ${name}   (${row.items} elementos)") } }
+    }
+    lb_text("${input}   ${name}", "${input}   ${name}")
+}
+
+/// Where the list plays, and how far.
+priv fn lb_playing_text(s: LbState, data: LbData) -> freemix.ui.GuideText {
+    if s.view.is_none() { return if data.plain { lb_plain() } else if data.online && s.input != 0 { lb_reading() } else { lb_fine() } }
+    let .Some(row) = lb_row(s, lb_active(s)) else { return lb_fine() }
+    let .Some(view) = s.view else { return lb_fine() }
+    let .Some(sheet) = view.sheet else { return lb_fine() }
+    let state = if !sheet.ready { lb_text("Active, not open", "Activo, sin abrir") } else if sheet.ended { lb_text("Ended", "Terminado") }
+        else if sheet.playing { lb_text("Playing", "Reproduciendo") } else { lb_text("Cued", "Preparado") }
+    let clock: str = ""
+    // The reader's own length is the better one.
+    if sheet.clock is .Some(at) {
+        let length = if at.duration_ms.is_some() { at.duration_ms } else { row.played_ms }
+        clock = "   ·   ${freemix.ui.list_time_label(at.position_ms)}/${lb_time(length)}"
+    }
+    let place = row.index + 1
+    lb_text("${state.en}: ${place}. ${row.label}${clock}   ·   whole list ${view.total_label()}", "${state.es}: ${place}. ${row.label}${clock}   ·   toda la lista ${view.total_label()}")
+}
+
+/// Above the rows.
+priv fn lb_list_text(s: LbState) -> freemix.ui.GuideText {
+    if s.view.is_none() { return lb_fine() }
+    let (count, all) = (s.shown.len(), lb_count(s))
+    if count == 0 { return lb_text("No item matches the search.", "Ningún elemento coincide con la búsqueda.") }
+    let first = s.page * LB_ROWS + 1
+    let last = std.num.min(count, first + LB_ROWS - 1)
+    let marked = s.marked.len()
+    let out = if count == all { lb_text("Items ${first} to ${last} of ${all}", "Elementos ${first} a ${last} de ${all}") } else { lb_text("Matches ${first} to ${last} of ${count}", "Coincidencias ${first} a ${last} de ${count}") }
+    if marked == 0 { out } else { lb_text("${out.en}   ·   ${marked} marked", "${out.es}   ·   ${marked} marcados") }
+}
+
+/// A row's name, beside its button.
+priv fn lb_row_text(s: LbState, row: freemix.protocol.ListEditRow) -> freemix.ui.GuideText {
+    let name = "${row.index + 1}. ${row.label}"
+    let out = lb_text(name, name)
+    if row.item == lb_active(s) { out = lb_text("${out.en}   ·   active", "${out.es}   ·   activo") }
+    if s.marked.contains(row.item) { out = lb_text("${out.en}   ·   marked", "${out.es}   ·   marcado") }
+    out
+}
+
+/// Its playing time, and where it is cut.
+priv fn lb_row_times(row: freemix.protocol.ListEditRow) -> freemix.ui.GuideText {
+    let time = lb_time(row.played_ms)
+    if row.mark_in == 0 && row.mark_out.is_none() { return lb_text(time, time) }
+    let en = if row.mark_out is .Some(out) { "${out}" } else { "end" }
+    let es = if row.mark_out is .Some(out) { "${out}" } else { "final" }
+    lb_text("${time}   ·   frames ${row.mark_in} to ${en}", "${time}   ·   fotogramas ${row.mark_in} a ${es}")
+}
+
+/// Above the item's fields: what they edit, and whether it is saved.
+priv fn lb_editor_text(s: LbState) -> freemix.ui.GuideText {
+    if s.draft is .Some(draft) {
+        let name = if lb_at(s, draft.item) is .Some(at) { lb_text("Item ${at + 1}", "Elemento ${at + 1}") } else { lb_text("Item", "Elemento") }
+        return match lb_clash(s) {
+            .Clear => lb_text("${name.en}   ·   NOT SAVED", "${name.es}   ·   SIN GUARDAR"),
+            .Changed => lb_text("${name.en}   ·   CHANGED ELSEWHERE", "${name.es}   ·   CAMBIÓ EN OTRO SITIO"),
+            .Gone => lb_text("${name.en}   ·   REMOVED ELSEWHERE", "${name.es}   ·   QUITADO EN OTRO SITIO"),
+        }
+    }
+    let .Some(row) = lb_row(s, s.item) else { return lb_text("No item chosen.", "Ningún elemento elegido.") }
+    let place = row.index + 1
+    let .Some(length) = row.length else { return lb_text("Item ${place}   ·   length not measured yet", "Elemento ${place}   ·   duración sin medir") }
+    let rate = length.rate.fps()
+    // Three digits tell 29.97 from 30.
+    let speed = designer_decimal((rate * 1000.0 + 0.5).to_i64(), 3)
+    lb_text("Item ${place}   ·   file of ${length.frames} frames at ${speed} a second", "Elemento ${place}   ·   archivo de ${length.frames} fotogramas a ${speed} por segundo")
+}
+
+priv fn lb_clash_text(clash: LbClash) -> freemix.ui.GuideText {
+    match clash {
+        .Clear => lb_fine(),
+        .Changed => lb_text("Somebody changed the same thing. Keep yours or discard it.", "Alguien cambió lo mismo. Conserva lo tuyo o descártalo."),
+        .Gone => lb_text("Somebody removed this item. Copy what you need, then discard your changes.", "Alguien quitó este elemento. Copia lo que necesites y descarta tus cambios."),
+    }
+}
+
+/// What an edit in doubt was, without what was typed.
+priv fn lb_what(operation: freemix.protocol.ListEditOperation) -> freemix.ui.GuideText {
+    match operation {
+        .Create { .. } => lb_text("make the list", "crear la lista"), .Insert { items, .. } => lb_text("add ${items.len()} files", "añadir ${items.len()} archivos"),
+        .ImportM3u { .. } => lb_text("import a playlist", "importar una lista"), .Remove { items } => lb_text("remove ${items.len()} items", "quitar ${items.len()} elementos"),
+        .Reorder { .. } => lb_text("move an item", "mover un elemento"), .Replace { .. } => lb_text("replace a file", "reemplazar un archivo"),
+        .Trim { .. } => lb_text("save marks", "guardar marcas"), .Rename { .. } => lb_text("save a title", "guardar un título"),
+        .Options { .. } => lb_text("save the options", "guardar las opciones"), .Select { .. } => lb_text("cue an item", "preparar un elemento"),
+    }
+}
+
+priv fn lb_doubt_text(s: LbState, data: LbData, doubt: LbFlight) -> freemix.ui.GuideText {
+    let .Edit { command } = doubt.operation.act else { return lb_fine() }
+    let what = lb_what(command.operation)
+    let more = match lb_verdict(s, data) {
+        .Reading => lb_text("Waiting to read the list again.", "Se espera a leer otra vez la lista."),
+        .NotDone => lb_text("The list does not show it. Repeating cannot do it twice.", "La lista no lo muestra. Repetirlo no lo hace dos veces."),
+        .Done => lb_text("The list looks as if it was done. Dismiss it.", "La lista parece indicar que se hizo. Descártalo."),
+        .Gone => lb_text("The show or the list was replaced. Dismiss it.", "El proyecto o la lista se reemplazó. Descártalo."),
+    }
+    lb_text("UNKNOWN OUTCOME: ${what.en}. ${more.en}", "RESULTADO DESCONOCIDO: ${what.es}. ${more.es}")
+}
+
+// What is wrong with the typed text, before a Save is tried.
+priv fn lb_typed_problem(s: LbState) -> freemix.ui.GuideText {
+    if s.draft is .Some(draft) {
+        let length: Option<freemix.protocol.MediaListItemLength> = .None
+        if !lb_touched(s, .File) && lb_row(s, draft.item) is .Some(row) { length = row.length.clone() }
+        if lb_touched(s, .Title) && lb_title(draft.form.title) is .Err(why) { return why.clone() }
+        if lb_touched(s, .File) && lb_address(draft.form.file) is .Err(why) { return why.clone() }
+        if lb_touched(s, .Marks) && lb_marks(draft.form, length) is .Err(why) { return why.clone() }
+    }
+    if s.options is .Some(draft) && lb_spec(draft.form) is .Err(why) { return why.clone() }
+    lb_fine()
+}
+
+priv fn lb_hint(s: LbState, data: LbData) -> freemix.ui.GuideText {
+    if s.again == LB_CUE { return lb_text("ON AIR: press again to cut to this item now.", "EN EL AIRE: pulsa otra vez para pasar ya a este elemento.") }
+    if s.again == LB_REMOVE {
+        let count = std.num.max(s.marked.len(), 1)
+        return lb_text("Press again to remove from the list: ${count}. The files stay, and Undo brings the items back.", "Pulsa otra vez para quitar de la lista: ${count}. Los archivos se quedan, y Deshacer recupera los elementos.")
+    }
+    if s.doubt is .Some(doubt) && data.online { return lb_doubt_text(s, data, doubt) }
+    if s.warn && !s.note.en.is_empty() { return s.note.clone() }
+    let why = lb_blocked(s, data)
+    // The reading catches up in a moment; the result matters more.
+    if !why.en.is_empty() && (s.note.en.is_empty() || !data.online) { return why }
+    if lb_clash(s) != .Clear { return lb_clash_text(lb_clash(s)) }
+    if lb_options_clash(s) { return lb_clash_text(.Changed) }
+    if !s.note.en.is_empty() { return s.note.clone() }
+    if lb_drafted(s) {
+        let bad = lb_typed_problem(s)
+        return if bad.en.is_empty() { lb_text("Nothing is sent until you press Save.", "No se envía nada hasta que pulses Guardar.") } else { bad }
+    }
+    if lb_editor(s.role) && lb_sheet_locked(s) { return lb_padlock() }
+    if data.plain { return lb_plain() }
+    lb_text("Files are named by their address in the show, for example asset://clips/a.mp4.", "Los archivos se nombran por su dirección en el proyecto, por ejemplo asset://clips/a.mp4.")
+}
+
+// ---- Controls ------------------------------------------------------------
+
+/// The title of a button now.
+priv fn lb_button_title(s: LbState, tag: i64) -> freemix.ui.GuideText {
+    if s.again == tag && tag != 0 { return lb_text("Press again", "Otra vez") }
+    match tag {
+        LB_REFRESH => lb_text("Refresh", "Leer"), LB_ABOVE => lb_text("↑", "↑"), LB_BELOW => lb_text("↓", "↓"), LB_BACK => lb_text("‹", "‹"), LB_NEXT => lb_text("›", "›"),
+        LB_MARK => if s.marked.contains(s.item) { lb_text("Unmark", "Desmarcar") } else { lb_text("Mark", "Marcar") },
+        LB_UNMARK => lb_text("Unmark all", "Ninguno"), LB_EARLIER => lb_text("Earlier", "Antes"), LB_LATER => lb_text("Later", "Después"),
+        LB_PLACE => lb_text("Move to", "Mover a"), LB_REMOVE => lb_text("Remove", "Quitar"), LB_CUE => lb_text("Cue", "Preparar"),
+        LB_SAVE_TITLE => lb_text("Save title", "Guardar título"), LB_SAVE_MARKS => lb_text("Save marks", "Guardar marcas"), LB_REPLACE => lb_text("Replace file", "Cambiar archivo"),
+        LB_DISCARD => lb_text("Discard", "Descartar"), LB_KEEP => lb_text("Keep mine", "Conservar"), LB_ADD => lb_text("Add", "Añadir"),
+        LB_INSERT => lb_text("Insert", "Insertar"), LB_IMPORT => lb_text("Import M3U", "Importar M3U"), LB_MAKE => lb_text("Make list", "Crear lista"),
+        LB_EXPORT => lb_text("Show as M3U", "Ver como M3U"), LB_AUTO_NEXT => lb_text("Auto next", "Seguir solo"), LB_AUTO_FIRST => lb_text("Back to first", "Volver al primero"),
+        LB_LOOP => lb_text("Loop", "Bucle"), LB_SHUFFLE => lb_text("Shuffle", "Aleatorio"), LB_RESHUFFLE => lb_text("Shuffle again", "Otro orden"),
+        LB_SAVE_OPTIONS => lb_text("Save options", "Guardar opciones"), LB_REPEAT => lb_text("Repeat exactly", "Repetir igual"), LB_DISMISS => lb_text("Dismiss", "Olvidar"),
+        _ => lb_fine(),
+    }
+}
+
+/// Signs alone say nothing when read aloud.
+priv fn lb_sign(tag: i64) -> bool { tag >= LB_ABOVE && tag <= LB_NEXT }
+
+/// What a control does, for its tooltip and VoiceOver.
+priv fn lb_help(tag: i64) -> freemix.ui.GuideText {
+    match tag {
+        LB_REFRESH => lb_text("Read the media lists again.", "Volver a leer las listas de medios."),
+        LB_ABOVE => lb_text("Choose the item before.", "Elegir el elemento anterior."),
+        LB_BELOW => lb_text("Choose the item after.", "Elegir el elemento siguiente."),
+        LB_BACK => lb_text("Previous page of items.", "Página anterior de elementos."),
+        LB_NEXT => lb_text("Next page of items.", "Página siguiente de elementos."),
+        LB_MARK => lb_text("Mark the chosen item, or take its mark off. Remove takes all marked items.", "Marcar el elemento elegido, o desmarcarlo. Quitar afecta a todos los marcados."),
+        LB_UNMARK => lb_text("Take the mark off every item.", "Desmarcar todos los elementos."),
+        LB_EARLIER => lb_text("Move the chosen item one place earlier.", "Mover el elemento elegido un lugar antes."),
+        LB_LATER => lb_text("Move the chosen item one place later.", "Mover el elemento elegido un lugar después."),
+        LB_PLACE => lb_text("Move the chosen item to the place in the field.", "Mover el elemento elegido al lugar del campo."),
+        LB_REMOVE => lb_text("Press twice. Removes the marked items, or else the chosen one. Their files stay.", "Pulsa dos veces. Quita los elementos marcados o, si no hay, el elegido. Sus archivos se quedan."),
+        LB_CUE => lb_text("Live. Makes the chosen item the active one, from its start. On air, press twice. Operators only.", "En vivo. Activa el elemento elegido, desde su inicio. En el aire, pulsa dos veces. Solo operadores."),
+        LB_SAVE_TITLE => lb_text("Save the title. Empty uses the file's name.", "Guardar el título. Vacío usa el nombre del archivo."),
+        LB_SAVE_MARKS => lb_text("Save where the item starts and ends.", "Guardar dónde empieza y termina el elemento."),
+        LB_REPLACE => lb_text("Give this item another file of the show, with the title shown. Its saved marks are cleared.", "Dar a este elemento otro archivo del proyecto, con el título mostrado. Se borran sus marcas guardadas."),
+        LB_DISCARD => lb_text("Drop the unsaved changes of the item and of the options.", "Descartar los cambios sin guardar del elemento y de las opciones."),
+        LB_KEEP => lb_text("Keep your changes although the saved ones changed. Then save.", "Conservar tus cambios aunque los guardados cambiaran. Luego guarda."),
+        LB_ADD => lb_text("Add the files in the box at the end of the list.", "Añadir los archivos del cuadro al final de la lista."),
+        LB_INSERT => lb_text("Add the files in the box before the chosen item.", "Añadir los archivos del cuadro antes del elemento elegido."),
+        LB_IMPORT => lb_text("Add what the M3U playlist in the box names, at the end of the list.", "Añadir al final de la lista lo que nombra la lista M3U del cuadro."),
+        LB_MAKE => lb_text("Turn this movie input into a media list of the files in the box.", "Convertir esta entrada de vídeo en una lista con los archivos del cuadro."),
+        LB_EXPORT => lb_text("Write the list into the box as an M3U playlist, to copy it. Marks are left out.", "Escribir la lista en el cuadro como lista M3U, para copiarla. Las marcas no se incluyen."),
+        LB_AUTO_NEXT => lb_text("Whether the next item plays when one ends. Save options sends it.", "Si al terminar un elemento sigue el próximo. Guardar opciones lo envía."),
+        LB_AUTO_FIRST => lb_text("Whether the first item is cued, and waits, after the last one. Save options sends it.", "Si tras el último se prepara el primero, en espera. Guardar opciones lo envía."),
+        LB_LOOP => lb_text("Whether the list starts over after its last item. Save options sends it.", "Si la lista vuelve a empezar tras el último. Guardar opciones lo envía."),
+        LB_SHUFFLE => lb_text("Whether the list plays in a random order. The saved order stays. Save options sends it.", "Si la lista se reproduce en orden aleatorio. El orden guardado no cambia. Guardar opciones lo envía."),
+        LB_RESHUFFLE => lb_text("Choose another random order. Save options sends it.", "Elegir otro orden aleatorio. Guardar opciones lo envía."),
+        LB_SAVE_OPTIONS => lb_text("Save how the list goes on and its transition.", "Guardar cómo sigue la lista y su transición."),
+        LB_REPEAT => lb_text("Send the same edit with its first key. It is done at most once.", "Enviar la misma edición con su primera clave. Se hace una vez como máximo."),
+        LB_DISMISS => lb_text("You have looked. Nothing is sent.", "Ya lo has revisado. No se envía nada."),
+        _ => lb_fine(),
+    }
+}
+
+/// The page's menu, for the keyboard. It has no shortcuts of its own, because
+/// the window owns those and most of these change the show.
+priv fn list_board_menu(lang: freemix.ui.GuideLanguage) -> Vec<MenuRow> {
+    let out: Vec<MenuRow> = []
+    for tag in [LB_REFRESH, LB_ABOVE, LB_BELOW, LB_MARK, LB_UNMARK, LB_EARLIER, LB_LATER, LB_PLACE, LB_REMOVE, LB_CUE, LB_SAVE_TITLE, LB_SAVE_MARKS, LB_REPLACE,
+        LB_SAVE_OPTIONS, LB_DISCARD, LB_KEEP, LB_ADD, LB_INSERT, LB_IMPORT, LB_EXPORT, LB_MAKE] {
+        out.push(menu_row(lb_menu_title(tag).pick(lang), tag))
+    }
+    out
+}
+
+priv fn lb_menu_title(tag: i64) -> freemix.ui.GuideText {
+    match tag {
+        LB_REFRESH => lb_text("Refresh Media Lists", "Leer listas de medios"), LB_ABOVE => lb_text("Previous List Item", "Elemento anterior"),
+        LB_BELOW => lb_text("Next List Item", "Elemento siguiente"), LB_BACK => lb_text("Previous List Items", "Página anterior de elementos"),
+        LB_NEXT => lb_text("Next List Items", "Página siguiente de elementos"), LB_MARK => lb_text("Mark or Unmark Item", "Marcar o desmarcar elemento"),
+        LB_UNMARK => lb_text("Unmark All Items", "Desmarcar todos los elementos"), LB_EARLIER => lb_text("Move Item Earlier", "Mover elemento antes"),
+        LB_LATER => lb_text("Move Item Later", "Mover elemento después"), LB_PLACE => lb_text("Move Item to Place", "Mover elemento a un lugar"),
+        LB_REMOVE => lb_text("Remove List Items…", "Quitar elementos…"), LB_CUE => lb_text("Cue List Item", "Preparar elemento"),
+        LB_SAVE_TITLE => lb_text("Save Item Title", "Guardar título del elemento"), LB_SAVE_MARKS => lb_text("Save Item Marks", "Guardar marcas del elemento"),
+        LB_REPLACE => lb_text("Replace Item File", "Cambiar archivo del elemento"), LB_DISCARD => lb_text("Discard List Changes", "Descartar cambios de la lista"),
+        LB_KEEP => lb_text("Keep My List Changes", "Conservar mis cambios de la lista"), LB_ADD => lb_text("Add Files to List", "Añadir archivos a la lista"),
+        LB_INSERT => lb_text("Insert Files Before Item", "Insertar archivos antes del elemento"), LB_IMPORT => lb_text("Import M3U Playlist", "Importar lista M3U"),
+        LB_MAKE => lb_text("Make Media List", "Crear lista de medios"), LB_EXPORT => lb_text("Show List as M3U", "Ver la lista como M3U"),
+        LB_AUTO_NEXT => lb_text("Play Next Item by Itself", "Seguir solo con el próximo"), LB_AUTO_FIRST => lb_text("Cue First Item at the End", "Preparar el primero al final"),
+        LB_LOOP => lb_text("Loop List", "Lista en bucle"), LB_SHUFFLE => lb_text("Shuffle List", "Lista en orden aleatorio"),
+        LB_RESHUFFLE => lb_text("Shuffle List Again", "Otro orden aleatorio"), LB_SAVE_OPTIONS => lb_text("Save List Options", "Guardar opciones de la lista"),
+        LB_REPEAT => lb_text("Repeat List Edit", "Repetir edición de la lista"), LB_DISMISS => lb_text("Dismiss List Edit", "Olvidar edición de la lista"),
+        _ => lb_fine(),
+    }
+}
+
+/// The titles of the transition menu, in the order of LB_KINDS.
+priv fn lb_kind_title(kind: u64) -> freemix.ui.GuideText {
+    match kind { 0 => lb_text("Cut", "Corte"), 1 => lb_text("Fade", "Fundido"), 2 => lb_text("Dip to black", "Fundido a negro"), _ => lb_text("Wipe", "Cortinilla") }
+}
+
+/// The page's menus and text fields, for the window's Help and VoiceOver.
+priv const LB_FIELD_IDS: [str; 11] = ["list.input", "list.search", "list.place", "list.title", "list.file", "list.in", "list.out", "list.transition", "list.frames", "list.box", "list.folder"]
+
+priv fn lb_field_name(id: str) -> freemix.ui.GuideText {
+    match id {
+        "list.input" => lb_text("Input whose list is shown", "Entrada cuya lista se muestra"), "list.search" => lb_text("Search the list", "Buscar en la lista"),
+        "list.place" => lb_text("Place to move the item to", "Lugar al que mover el elemento"), "list.title" => lb_text("Title of the item", "Título del elemento"),
+        "list.file" => lb_text("File of the item", "Archivo del elemento"), "list.in" => lb_text("In mark, frames", "Marca de entrada, fotogramas"),
+        "list.out" => lb_text("Out mark, frames", "Marca de salida, fotogramas"), "list.transition" => lb_text("Transition between items", "Transición entre elementos"),
+        "list.frames" => lb_text("Length of the transition, frames", "Duración de la transición, fotogramas"), "list.box" => lb_text("Files to add, or a playlist", "Archivos que añadir, o una lista"),
+        "list.folder" => lb_text("Folder of the playlist", "Carpeta de la lista"),
+        _ => lb_fine(),
+    }
+}
+
+priv fn lb_field_help(id: str) -> freemix.ui.GuideText {
+    match id {
+        "list.input" => lb_text("Media lists have a sign and their number of items. Choose a movie to make it a list.", "Las listas llevan un signo y su número de elementos. Elige un vídeo para convertirlo en lista."),
+        "list.search" => lb_text("Shows only items whose number, title or address has every word.", "Muestra solo los elementos cuyo número, título o dirección tiene todas las palabras."),
+        "list.place" => lb_text("1 is the first item of the list.", "1 es el primer elemento de la lista."),
+        "list.title" => lb_text("Up to 128 bytes. Empty uses the file's name.", "Hasta 128 bytes. Vacío usa el nombre del archivo."),
+        "list.file" => lb_text("An address in the show, for example asset://clips/a.mp4. Files outside it must be imported first.", "Una dirección del proyecto, por ejemplo asset://clips/a.mp4. Los archivos de fuera se importan antes."),
+        "list.in" => lb_text("The first frame that plays. 0 is the start of the file.", "El primer fotograma que se reproduce. 0 es el inicio del archivo."),
+        "list.out" => lb_text("Playing stops before this frame. Empty plays to the end.", "La reproducción para antes de este fotograma. Vacío llega al final."),
+        "list.transition" => lb_text("How one item gives way to the next.", "Cómo un elemento da paso al siguiente."),
+        "list.frames" => lb_text("1 to 600 frames. A cut has no length.", "De 1 a 600 fotogramas. Un corte no tiene duración."),
+        "list.box" => lb_text("One address in each line, then \" | \" and a title if you like. Or the text of an M3U playlist. Option-Return starts a line.", "Una dirección por línea y, si quieres, \" | \" y un título. O el texto de una lista M3U. Opción-Intro empieza otra línea."),
+        "list.folder" => lb_text("Where in the show the playlist's paths start. Empty is the top.", "Dónde empiezan en el proyecto las rutas de la lista. Vacío es la raíz."),
+        _ => lb_fine(),
+    }
+}
+
+/// For the window's Help. The page itself decides what is on.
+priv fn list_board_guides(mut o: Vec<GuideEntry>) {
+    let names = [("list.refresh", LB_REFRESH), ("list.above", LB_ABOVE), ("list.below", LB_BELOW), ("list.back", LB_BACK), ("list.next", LB_NEXT), ("list.mark", LB_MARK),
+        ("list.unmark", LB_UNMARK), ("list.earlier", LB_EARLIER), ("list.later", LB_LATER), ("list.move", LB_PLACE), ("list.remove", LB_REMOVE), ("list.cue", LB_CUE),
+        ("list.title.save", LB_SAVE_TITLE), ("list.marks.save", LB_SAVE_MARKS), ("list.replace", LB_REPLACE), ("list.discard", LB_DISCARD), ("list.keep", LB_KEEP),
+        ("list.add", LB_ADD), ("list.insert", LB_INSERT), ("list.import", LB_IMPORT), ("list.make", LB_MAKE), ("list.export", LB_EXPORT), ("list.auto.next", LB_AUTO_NEXT),
+        ("list.auto.first", LB_AUTO_FIRST), ("list.loop", LB_LOOP), ("list.shuffle", LB_SHUFFLE), ("list.reshuffle", LB_RESHUFFLE), ("list.options.save", LB_SAVE_OPTIONS),
+        ("list.repeat", LB_REPEAT), ("list.dismiss", LB_DISMISS)]
+    for row in names {
+        let need: GuideNeed = match row.1 {
+            LB_REFRESH | LB_ABOVE | LB_BELOW | LB_BACK | LB_NEXT | LB_UNMARK | LB_DISCARD | LB_DISMISS => .Open,
+            LB_CUE => .Take,
+            _ => .Edit,
+        }
+        let (title, help) = (lb_menu_title(row.1), lb_help(row.1))
+        guide_add(mut o, row.0, row.1, 1, need, title.en, title.es, help.en, help.es)
+    }
+    guide_add(mut o, "list.item", LB_ROW, LB_ROWS.to_i64(), .Open, "List item {n}", "Elemento {n} de la lista", "Chooses this item. Nothing is sent.", "Elige este elemento. No se envía nada.")
+    for id in LB_FIELD_IDS {
+        let (name, help) = (lb_field_name(id), lb_field_help(id))
+        guide_field(mut o, id, if id == "list.input" || id == "list.search" { GuideNeed.Open } else { GuideNeed.Edit }, name.en, name.es, help.en, help.es)
+    }
+}
+
+/// Why a control of the page is off, as every page tells the window's Help.
+/// `id` names a menu or field, whose tag is 0.
+priv fn list_board_reason(port: ListBoardPort, tag: i64, id: str) -> str {
+    let s = port.state
+    if tag != 0 { return guide_joined(lb_off(s, port.data, tag)) }
+    let offline = lb_offline(port.data)
+    match id {
+        "list.input" => {
+            if !offline.en.is_empty() { return guide_joined(offline) }
+            if lb_drafted(s) { return guide_joined(lb_unsaved_first()) }
+            let busy = lb_busy(s)
+            guide_joined(if busy.en.is_empty() { lb_text("The show has no inputs.", "El proyecto no tiene entradas.") } else { busy })
+        }
+        "list.search" => guide_joined(if offline.en.is_empty() { lb_text("Choose a media list first.", "Elige antes una lista de medios.") } else { offline }),
+        "list.box" | "list.folder" => guide_joined(if s.role.is_none() { offline } else { lb_box_off(s) }),
+        "list.place" => guide_joined(lb_edit_off(s, port.data)),
+        _ => {
+            let why = lb_typing_off(s)
+            if why.en.is_empty() { why = offline }
+            if why.en.is_empty() && id == "list.frames" { why = lb_text("A cut has no length.", "Un corte no tiene duración.") }
+            guide_joined(why)
+        }
+    }
+}

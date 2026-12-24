@@ -1,0 +1,83 @@
+namespace freemix_studio_main
+
+// The explanations of the Grade page: what each control is and why it is off.
+// Every need is Open, because the page has a session of its own and says itself
+// which roles it takes: Graphics may not take, and Operator may not edit.
+
+priv fn grade_board_entries(mut o: Vec<GuideEntry>) {
+    guide_add(mut o, "grade.apply", GB_APPLY, 1, .Open, "Apply grade", "Aplicar color", "Live. Press twice. Gives the target your draft.", "En vivo. Pulsa dos veces. Da tu borrador al destino.")
+    guide_add(mut o, "grade.reload", GB_RELOAD, 1, .Open, "Reload grade", "Recargar color", "Press twice. Drops your draft.", "Pulsa dos veces. Descarta tu borrador.")
+    guide_add(mut o, "grade.keep", GB_KEEP, 1, .Open, "Keep my grade", "Conservar mi color", "Keeps your draft over another operator's grade. Then apply.", "Conserva tu borrador frente al color de otro operador. Luego aplica.")
+    guide_add(mut o, "grade.undo", GB_UNDO, 1, .Open, "Undo in draft", "Deshacer en el borrador", "Takes back the last change of the draft, not of the show.", "Revierte el último cambio del borrador, no del proyecto.")
+    guide_add(mut o, "grade.redo", GB_REDO, 1, .Open, "Redo in draft", "Rehacer en el borrador", "Makes the change that was last undone again.", "Repite el último cambio deshecho.")
+    guide_add(mut o, "grade.copy", GB_COPY, 1, .Open, "Copy grade", "Copiar color", "Copies the draft for another target.", "Copia el borrador para otro destino.")
+    guide_add(mut o, "grade.paste", GB_PASTE, 1, .Open, "Paste grade", "Pegar color", "Puts the copied grade in the draft.", "Pone en el borrador el color copiado.")
+    guide_add(mut o, "grade.neutral", GB_NEUTRAL, 1, .Open, "Neutral draft", "Borrador neutro", "Makes every value of the draft neutral.", "Deja neutros todos los valores del borrador.")
+    guide_add(mut o, "grade.bypass", GB_BYPASS, 1, .Open, "Grade on or off", "Poner o quitar color", "Live. Press twice. Takes the grade off, or puts the last one back.", "En vivo. Pulsa dos veces. Quita el color, o pone el último.")
+    guide_add(mut o, "grade.store.a", GB_STORE_A, 1, .Open, "Store draft in A", "Guardar borrador en A", "Keeps the draft on this Mac to compare.", "Guarda el borrador en este Mac para comparar.")
+    guide_add(mut o, "grade.store.b", GB_STORE_B, 1, .Open, "Store draft in B", "Guardar borrador en B", "Keeps the draft on this Mac to compare.", "Guarda el borrador en este Mac para comparar.")
+    guide_add(mut o, "grade.show.a", GB_SHOW_A, 1, .Open, "Show A", "Ver A", "Live. Press twice. Gives the target what is in A.", "En vivo. Pulsa dos veces. Da al destino lo que hay en A.")
+    guide_add(mut o, "grade.show.b", GB_SHOW_B, 1, .Open, "Show B", "Ver B", "Live. Press twice. Gives the target what is in B.", "En vivo. Pulsa dos veces. Da al destino lo que hay en B.")
+    guide_add(mut o, "grade.rows.back", GB_ROWS_BACK, 1, .Open, "Previous grade targets", "Destinos anteriores", "Shows the targets before.", "Muestra los destinos anteriores.")
+    guide_add(mut o, "grade.rows.next", GB_ROWS_NEXT, 1, .Open, "Next grade targets", "Destinos siguientes", "Shows the next targets.", "Muestra los destinos siguientes.")
+    guide_add(mut o, "grade.library.back", GB_GRADES_BACK, 1, .Open, "Previous library grades", "Colores anteriores", "Shows the library grades before.", "Muestra los colores anteriores.")
+    guide_add(mut o, "grade.library.next", GB_GRADES_NEXT, 1, .Open, "Next library grades", "Colores siguientes", "Shows the next library grades.", "Muestra los colores siguientes.")
+    guide_add(mut o, "grade.luts.back", GB_LUTS_BACK, 1, .Open, "Previous LUTs", "LUT anteriores", "Shows the LUTs before. They can only be listed.", "Muestra las LUT anteriores. Solo se pueden listar.")
+    guide_add(mut o, "grade.luts.next", GB_LUTS_NEXT, 1, .Open, "Next LUTs", "LUT siguientes", "Shows the next LUTs. They can only be listed.", "Muestra las LUT siguientes. Solo se pueden listar.")
+    guide_add(mut o, "grade.library.add", GB_ADD, 1, .Open, "Add draft to library", "Añadir borrador a la biblioteca", "Saves the draft as a new library grade with the typed name.", "Guarda el borrador como color nuevo con el nombre escrito.")
+    guide_add(mut o, "grade.library.replace", GB_OVER, 1, .Open, "Replace library grade", "Sustituir color de la biblioteca", "Press twice. Every target that follows it changes at once.", "Pulsa dos veces. Todos los destinos que lo siguen cambian al momento.")
+    guide_add(mut o, "grade.library.rename", GB_RENAME, 1, .Open, "Rename library grade", "Renombrar color de la biblioteca", "Gives the chosen library grade the typed name.", "Da al color elegido el nombre escrito.")
+    guide_add(mut o, "grade.library.use", GB_FOLLOW, 1, .Open, "Use library grade", "Usar color de la biblioteca", "Live. Press twice. The target then follows the chosen library grade.", "En vivo. Pulsa dos veces. El destino sigue entonces el color elegido.")
+    guide_add(mut o, "grade.library.load", GB_LOAD, 1, .Open, "Library grade to draft", "Color de la biblioteca al borrador", "Copies the values of the chosen library grade into the draft.", "Copia al borrador los valores del color elegido.")
+    guide_add(mut o, "grade.library.remove", GB_REMOVE, 1, .Open, "Remove library grade", "Quitar color de la biblioteca", "Press twice. Only works for a grade that is not in use.", "Pulsa dos veces. Solo funciona con un color que no esté en uso.")
+    guide_add(mut o, "grade.scene.open", GB_SCENE, 1, .Open, "Open scene by number", "Abrir escena por número", "Shows the layers of the scene with the typed number.", "Muestra las capas de la escena con el número escrito.")
+    guide_add(mut o, "grade.less", GB_LESS, GB_PARAMS.to_i64(), .Open, "Lower grade value {n}", "Bajar valor {n} del color", "Lowers the value one step in the draft.", "Baja el valor un paso en el borrador.")
+    guide_add(mut o, "grade.more", GB_MORE, GB_PARAMS.to_i64(), .Open, "Raise grade value {n}", "Subir valor {n} del color", "Raises the value one step in the draft.", "Sube el valor un paso en el borrador.")
+    guide_add(mut o, "grade.zero", GB_ZERO, GB_PARAMS.to_i64(), .Open, "Neutral grade value {n}", "Valor {n} del color neutro", "Makes this value of the draft neutral.", "Deja neutro este valor del borrador.")
+    guide_add(mut o, "grade.look", GB_LOOK, GB_LOOKS.to_i64(), .Open, "Look {n}", "Aspecto {n}", "Live. Press twice. Gives the target this look.", "En vivo. Pulsa dos veces. Da este aspecto al destino.")
+    guide_add(mut o, "grade.row", GB_ROW, GB_ROWS.to_i64(), .Open, "Grade target {n}", "Destino {n} del color", "Chooses this target. Nothing changes in the picture.", "Elige este destino. La imagen no cambia.")
+    guide_add(mut o, "grade.library.row", GB_GRADE_ROW, GB_GRADE_ROWS.to_i64(), .Open, "Library grade {n}", "Color {n} de la biblioteca", "Chooses this library grade. Nothing changes in the picture.", "Elige este color. La imagen no cambia.")
+    guide_add(mut o, "grade.picture", GP_OPEN, 1, .Open, "Grade picture or lists", "Imagen del color o listas", "Shows a still of the target with its saved grade and with your draft. Nothing changes on air.", "Muestra una imagen fija del destino con su color guardado y con tu borrador. Nada cambia al aire.")
+    guide_add(mut o, "grade.picture.side", GP_SIDE, 1, .Open, "Next grade view", "Vista siguiente del color", "Goes from the split picture to the saved grade, then to the draft.", "Pasa de la imagen partida al color guardado y luego al borrador.")
+    guide_add(mut o, "grade.picture.left", GP_LESS, 1, .Open, "Split left", "División a la izquierda", "Shows more of the draft.", "Muestra más del borrador.")
+    guide_add(mut o, "grade.picture.right", GP_MORE, 1, .Open, "Split right", "División a la derecha", "Shows more of the saved grade.", "Muestra más del color guardado.")
+    guide_add(mut o, "grade.picture.again", GP_AGAIN, 1, .Open, "Take grade picture again", "Tomar otra vez la imagen", "Takes a new still. An open picture also renews itself every two seconds.", "Toma otra imagen fija. La imagen abierta también se renueva cada dos segundos.")
+}
+
+/// The entry of a text field on the page.
+priv fn grade_board_field_id(field: GbField) -> str {
+    match field {
+        .Exposure => "grade.exposure", .Contrast => "grade.contrast", .Saturation => "grade.saturation", .Temperature => "grade.temperature", .Tint => "grade.tint",
+        .Name => "grade.name", .Scene => "grade.scene",
+    }
+}
+
+priv fn grade_board_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "grade.place", .Open, "Place of the grades", "Lugar de los colores", "The program and inputs, or the layers of a scene.", "El programa y las entradas, o las capas de una escena.")
+    for field in GB_FIELDS {
+        let name = gb_field_name(field)
+        let help = gb_field_help(field)
+        guide_field(mut o, grade_board_field_id(field), .Open, vs_say(name, .En), vs_say(name, .Es), vs_say(help, .En), vs_say(help, .Es))
+    }
+}
+
+/// Why a control of the page is off. `id` names a field.
+priv fn grade_board_reason(port: GradeBoardPort, tag: i64, id: str) -> str {
+    let s = port.state
+    if s.source.is_none() && !s.foreign {
+        if !port.data.problem.is_empty() { return port.data.problem.clone() }
+        if !port.data.refusal.is_empty() { return port.data.refusal.clone() }
+        return if port.data.online { GB_READING.clone() } else { "Waiting for the daemon. / Esperando al servidor." }
+    }
+    let why = if tag != 0 { gb_refusal(s, tag) } else if id == "grade.name" || id == "grade.place" || id == "grade.scene" { gb_base_refusal(s) } else { gb_edit_refusal(s) }
+    if why.is_empty() { GUIDE_NOT_NOW.clone() } else { why }
+}
+
+/// Ties the controls to their entries. `page` is the page they are mounted on.
+priv fn guide_bind_grades(mut g: GuideDesk, l: GuideLists, page: Option<WindowPage>, p: GradeBoardPane) needs { OutputKit } {
+    guide_put(mut g, page, p.places.view, guide_entry(l.fields, "grade.place"))
+    for cell in p.cells { guide_put(mut g, page, cell.view, guide_entry(l.fields, grade_board_field_id(cell.field))) }
+    for row in p.buttons { guide_bind(mut g, l, page, [row.view]) }
+    for row in p.rows { guide_bind(mut g, l, page, [row.button]) }
+    for row in p.grades { guide_bind(mut g, l, page, [row.button]) }
+}

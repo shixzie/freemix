@@ -1,0 +1,482 @@
+namespace freemix_studio_main
+
+// The Highlights page and its session over the scripted in-memory transport.
+// Every status is made here: there is no daemon, store, media or window.
+// `td_*` are the daemon's records of the replay session's tests, at revision 5.
+
+priv fn hbt_clip(event: u32, dissolve: u32 = 0) -> freemix.protocol.ReelClip {
+    freemix.protocol.ReelClip { event, angle: input_wire(1), trim_in_frames: 0, trim_out_frames: 0, speed_percent: 100, reverse: false, dissolve_frames: dissolve }
+}
+
+priv fn hbt_music() -> freemix.protocol.ReelMusic { freemix.protocol.ReelMusic { path: "/private/bed.wav", level_percent: 60, duck_percent: 20 } }
+
+priv fn hbt_spec(id: u64 = 3) -> freemix.protocol.ReelSpec {
+    freemix.protocol.ReelSpec { id, name: "Best", clips: [hbt_clip(11), hbt_clip(12, 10), hbt_clip(13)], music: .None }
+}
+
+// The same reel over a backing track.
+priv fn hbt_scored() -> freemix.protocol.ReelSpec { freemix.protocol.ReelSpec { music: .Some(hbt_music()), ..hbt_spec() } }
+
+priv fn hbt_edit(payload: freemix.protocol.CommandPayload) -> freemix.protocol.ReelEdit fails { freemix.studio_admin.AdminError } {
+    if payload is .Reel { operation } && operation is .Edit { edit } { return edit.clone() }
+    fail freemix.studio_admin.AdminError { message: "not a guarded edit" }
+}
+
+priv fn hbt_row(spec: freemix.protocol.ReelSpec) -> freemix.protocol.ReelStatus {
+    freemix.protocol.ReelStatus { id: spec.id, spec: spec.clone(), total_frames: .Some(300), error: .None }
+}
+
+priv fn hbt_events() -> Vec<freemix.protocol.ReplayEventStatus> {
+    [11u32, 12, 13].to_vec().map { id => freemix.protocol.ReplayEventStatus {
+        id, name: "Goal ${id}", in_frame: 1_000, out_frame: 1_100, angles: [input_wire(1), input_wire(2)], complete: true } }
+}
+
+priv fn hbt_deck(input: u64, event: Option<u32>) -> freemix.protocol.ReplayPlayerStatus {
+    freemix.protocol.ReplayPlayerStatus { input: input_wire(input), event, angle: .Some(input_wire(1)), speed: .Full, rate_milli: 0, shuttling: false,
+        playing: false, frame: .None, playlist: [], playlist_index: .None, linked: .None, live: false }
+}
+
+priv fn hbt_picture(spec: freemix.protocol.ReelSpec) -> HbPicture {
+    HbPicture { server: td_server(), reels: [hbt_row(spec), hbt_row(hbt_spec(4))], events: hbt_events(), decks: [hbt_deck(5, .Some(11)), hbt_deck(6, .None)] }
+}
+
+priv fn hbt_data(role: freemix.protocol.Role, spec: freemix.protocol.ReelSpec) -> HbData {
+    HbData { online: true, epoch: 1, role: .Some(role), current: true, picture: .Some(hbt_picture(spec)) }
+}
+
+priv fn hbt_state(data: HbData) -> HbState {
+    let s = HbState {}
+    hb_sync(mut s, data, 1_000)
+    s
+}
+
+// Presses what is on screen now.
+priv fn hbt_press(mut s: HbState, data: HbData, tag: i64) -> Option<HbOperation> {
+    let seen = hb_seen(s)
+    hb_press(mut s, data, tag, seen)
+}
+
+priv fn hbt_clips(s: HbState) -> Vec<freemix.protocol.ReelClip> { if s.draft is .Some(draft) { draft.clips.clone() } else { [] } }
+
+priv fn hbt_deck_op(operation: Option<HbOperation>) -> Option<freemix.protocol.ReplayOperation> {
+    if operation is .Some(ready) && ready.act is .Deck { operation: deck } { .Some(deck.clone()) } else { .None }
+}
+
+test "highlights board: tags are unique, in range, and have words in both languages" {
+    let tags = HB_TAGS.to_vec()
+    for tag in tags {
+        let help = hb_help(tag)
+        assert !help.en.is_empty() && !help.es.is_empty() && help.en != help.es
+        assert !hb_title(HbState {}, tag).en.is_empty() && !hb_title(HbState {}, tag).es.is_empty()
+    }
+    for i in 0..HB_ROWS.to_i64() { tags.push(HB_ROW + i) }
+    for i in 0..tags.len() {
+        assert tags[i] >= HB_FIRST && tags[i] <= HB_LAST
+        for j in i + 1..tags.len() { assert tags[i] != tags[j] }
+    }
+    let guides: Vec<GuideEntry> = []
+    highlights_guides(mut guides)
+    for tag in tags { assert guides.any({ g => tag >= g.first && tag < g.first + g.count }) }
+    for lang in [freemix.ui.GuideLanguage.En, freemix.ui.GuideLanguage.Es] {
+        let titles: Vec<str> = []
+        for row in highlights_menu(lang) {
+            assert row.key.is_empty() && !titles.contains(row.title)
+            titles.push(row.title.clone())
+        }
+    }
+}
+
+test "highlights board: edits stay a draft that undo and redo walk through" {
+    let data = hbt_data(.Graphics, hbt_spec())
+    let s = hbt_state(data)
+    assert !highlights_unsaved(s) && !hb_enabled(s, data, HB_SAVE) && hb_header(s, data).en.contains("Saved")
+    for tag in [HB_ANGLE, HB_SLOWER, HB_REVERSE, HB_START_MORE, HB_END_MORE] { assert hbt_press(mut s, data, tag).is_none() }
+    let clip = hbt_clips(s)[0]
+    assert clip.angle.value == 2 && clip.speed_percent == 75 && clip.reverse && clip.trim_in_frames == 5 && clip.trim_out_frames == 5
+    assert highlights_unsaved(s) && hb_header(s, data).en.contains("NOT SAVED") && hb_header(s, data).es.contains("SIN GUARDAR")
+    // One number is one step, however many keys it took.
+    hb_typed(mut s, HB_START, "1")
+    hb_typed(mut s, HB_START, "12")
+    assert hbt_clips(s)[0].trim_in_frames == 12
+    let _ = hbt_press(mut s, data, HB_UNDO)
+    assert hbt_clips(s)[0].trim_in_frames == 5
+    let _ = hbt_press(mut s, data, HB_REDO)
+    assert hbt_clips(s)[0].trim_in_frames == 12
+    for _ in 0..6 { let _ = hbt_press(mut s, data, HB_UNDO) }
+    assert !highlights_unsaved(s) && !hb_enabled(s, data, HB_UNDO) && hb_enabled(s, data, HB_REDO)
+}
+
+test "highlights board: numbers stop at the event and a bad one blocks saving" {
+    let data = hbt_data(.Admin, hbt_spec())
+    let s = hbt_state(data)
+    hb_typed(mut s, HB_END, "40")
+    hb_typed(mut s, HB_START, "60")
+    assert hbt_clips(s)[0].trim_in_frames == 0 && hb_field_text(s, HB_START) == "60" && s.warn
+    assert !hb_enabled(s, data, HB_SAVE) && hbt_press(mut s, data, HB_SAVE).is_none()
+    hb_typed(mut s, HB_START, "59")
+    assert hbt_clips(s)[0].trim_in_frames == 59 && !hb_enabled(s, data, HB_START_MORE) && hb_enabled(s, data, HB_SAVE)
+    for bad in ["", "-1", "x", "99999999999999999999"] {
+        hb_typed(mut s, HB_START, bad)
+        assert hbt_clips(s)[0].trim_in_frames == 59 && highlights_unsaved(s)
+    }
+    // The first clip has nothing to dissolve from.
+    assert !hb_enabled(s, data, HB_MIX_MORE)
+    let _ = hbt_press(mut s, data, HB_BELOW)
+    hb_typed(mut s, HB_MIX, "600")
+    assert hbt_clips(s)[1].dissolve_frames == 600 && !hb_enabled(s, data, HB_MIX_MORE)
+}
+
+test "highlights board: order moves the choice and clears a dissolve that comes first" {
+    let data = hbt_data(.Graphics, hbt_spec())
+    let s = hbt_state(data)
+    assert !hb_enabled(s, data, HB_EARLIER)
+    let _ = hbt_press(mut s, data, HB_ROW + 1)
+    let _ = hbt_press(mut s, data, HB_EARLIER)
+    let clips = hbt_clips(s)
+    assert s.clip == 0 && clips[0].event == 12 && clips[0].dissolve_frames == 0 && clips[1].event == 11
+    let _ = hbt_press(mut s, data, HB_UNDO)
+    assert hbt_clips(s) == hbt_spec().clips
+}
+
+test "highlights board: a save keeps the name, and undo after it is a new draft" {
+    let data = hbt_data(.Graphics, hbt_spec())
+    let s = hbt_state(data)
+    let _ = hbt_press(mut s, data, HB_SLOWER)
+    let .Some(sent) = hbt_press(mut s, data, HB_SAVE) else { assert false; return }
+    let .Save { base, spec } = sent.act else { assert false; return }
+    assert base == hbt_spec() && spec.music.is_none() && spec.name == "Best" && spec.clips[0].speed_percent == 75
+    // One at a time, and the draft waits.
+    assert hbt_press(mut s, data, HB_SAVE).is_none() && !hb_enabled(s, data, HB_SLOWER)
+    assert !hb_answer(mut s, 9, .Accepted) && hb_answer(mut s, 1, .Accepted)
+    let next = hbt_data(.Graphics, spec)
+    hb_sync(mut s, next, 1_100)
+    assert !highlights_unsaved(s) && !s.warn
+    let _ = hbt_press(mut s, next, HB_UNDO)
+    assert highlights_unsaved(s) && hbt_clips(s) == hbt_spec().clips
+}
+
+test "highlights board: a reel changed elsewhere is never overwritten without a decision" {
+    let data = hbt_data(.Graphics, hbt_spec())
+    let s = hbt_state(data)
+    let theirs = hbt_spec()
+    theirs.name = "Renamed"
+    let next = hbt_data(.Graphics, theirs)
+    // Without a draft the page just follows.
+    let calm = hbt_state(data)
+    hb_sync(mut calm, next, 1_050)
+    assert !highlights_unsaved(calm) && calm.draft is .Some(draft) && draft.base == theirs
+    let _ = hbt_press(mut s, data, HB_REVERSE)
+    let seen = hb_seen(s)
+    hb_sync(mut s, next, 1_100)
+    assert hb_header(s, next).en.contains("CHANGED ELSEWHERE") && !hb_enabled(s, next, HB_SAVE) && !hb_enabled(s, next, HB_SLOWER)
+    // A press on what was painted before does nothing.
+    assert hb_press(mut s, next, HB_KEEP, seen).is_none() && s.draft is .Some(held) && held.conflict
+    let _ = hbt_press(mut s, next, HB_KEEP)
+    let .Some(sent) = hbt_press(mut s, next, HB_SAVE) else { assert false; return }
+    assert sent.act is .Save { base, spec } && base == theirs && spec.name == "Renamed" && spec.clips[0].reverse
+}
+
+test "highlights board: a reel with a backing track is shown but never edited" {
+    let data = hbt_data(.Admin, hbt_scored())
+    let s = hbt_state(data)
+    assert hb_header(s, data).en.contains("view only") && hb_header(s, data).es.contains("solo lectura")
+    for tag in HB_TAGS {
+        if (tag >= HB_SAVE && tag <= HB_REDO) || (tag >= HB_KEEP && tag <= HB_MIX_MORE) { assert !hb_enabled(s, data, tag) && hbt_press(mut s, data, tag).is_none() }
+    }
+    hb_typed(mut s, HB_START, "9")
+    assert !highlights_unsaved(s) && hbt_clips(s) == hbt_spec().clips && s.flight.is_none()
+    assert highlights_off(HighlightsMount { state: s.clone(), data: data.clone() }, HB_SLOWER).en.contains("backing track")
+    // The decks still show its clips.
+    assert hb_enabled(s, data, HB_CUE)
+    // A track that comes while there is a draft leaves only discarding.
+    let plain = hbt_data(.Admin, hbt_spec())
+    let late = hbt_state(plain)
+    let _ = hbt_press(mut late, plain, HB_REVERSE)
+    hb_sync(mut late, data, 1_100)
+    assert highlights_unsaved(late) && !hb_enabled(late, data, HB_KEEP) && !hb_enabled(late, data, HB_SAVE) && hb_enabled(late, data, HB_DISCARD)
+    assert hb_hint(late, data).en.contains("backing track")
+}
+
+test "highlights board: an unsaved reel is not left by the menu, a role or another picture" {
+    let data = hbt_data(.Graphics, hbt_spec())
+    let s = hbt_state(data)
+    let _ = hbt_press(mut s, data, HB_REVERSE)
+    hb_choose_reel(mut s, 4)
+    assert s.draft is .Some(draft) && draft.base.id == 3 && s.warn
+    // Old pictures and a broken connection keep it too.
+    hb_sync(mut s, HbData { current: false, ..hbt_data(.Graphics, hbt_spec(4)) }, 1_050)
+    hb_sync(mut s, HbData { epoch: 2 }, 1_100)
+    assert highlights_unsaved(s)
+    hb_sync(mut s, HbData { epoch: 2, ..data.clone() }, 1_150)
+    let _ = hbt_press(mut s, data, HB_DISCARD)
+    assert !highlights_unsaved(s)
+    hb_choose_reel(mut s, 4)
+    assert s.draft is .Some(other) && other.base.id == 4
+    let m = HighlightsMount { state: s.clone(), data: data.clone() }
+    assert !highlights_keep_open(mut m, 10)
+    let _ = hbt_press(mut m.state, data, HB_REVERSE)
+    assert highlights_keep_open(mut m, 10) && !highlights_keep_open(mut m, 11)
+}
+
+test "highlights board: roles split editing and the decks" {
+    let graphics = hbt_data(.Graphics, hbt_spec())
+    let replay = hbt_data(.Replay, hbt_spec())
+    let viewer = hbt_data(.Viewer, hbt_spec())
+    let (g, r, v) = (hbt_state(graphics), hbt_state(replay), hbt_state(viewer))
+    assert hb_enabled(g, graphics, HB_SLOWER) && !hb_enabled(g, graphics, HB_CUE)
+    assert !hb_enabled(r, replay, HB_SLOWER) && hb_enabled(r, replay, HB_CUE)
+    assert !hb_enabled(v, viewer, HB_SLOWER) && !hb_enabled(v, viewer, HB_CUE)
+    let off = highlights_off(HighlightsMount { state: v.clone(), data: viewer.clone() }, HB_CUE)
+    assert off.en.contains("role") && off.es.contains("rol")
+    let admin = hbt_data(.Admin, hbt_spec())
+    let m = HighlightsMount { state: hbt_state(admin), data: admin.clone() }
+    for tag in HB_TAGS { assert hb_enabled(m.state, m.data, tag) || !highlights_off(m, tag).en.is_empty() }
+}
+
+test "highlights board: deck buttons are typed commands for the deck on screen" {
+    let data = hbt_data(.Replay, hbt_spec())
+    let s = hbt_state(data)
+    let input = input_wire(5)
+    let wanted: Vec<(i64, freemix.protocol.ReplayOperation)> = [(HB_CUE, .Cue { input, event: 11, angle: .Some(input_wire(1)) }), (HB_PLAY, .Play { input, speed: .Full }),
+        (HB_PAUSE, .Pause { input }), (HB_STEP_BACK_TEN, .Step { input, frames: -10 }), (HB_STEP, .Step { input, frames: 1 }),
+        (HB_DECK_ANGLE, .Angle { input, angle: input_wire(2) }), (HB_LIVE, .Live { input, live: true }), (HB_LINK, .Link { input, linked: .Some(input_wire(6)) })]
+    for i in 0..wanted.len() {
+        assert hbt_deck_op(hbt_press(mut s, data, wanted[i].0)) == .Some(wanted[i].1.clone())
+        assert hb_answer(mut s, i + 1, .Accepted)
+    }
+    // Deck B is empty.
+    let _ = hbt_press(mut s, data, HB_DECK)
+    assert s.deck == 1 && !hb_enabled(s, data, HB_PLAY) && hb_enabled(s, data, HB_CUE)
+    // Another event was cued meanwhile: a step is not sent, a pause is.
+    let _ = hbt_press(mut s, data, HB_DECK)
+    let seen = hb_seen(s)
+    let next = hbt_data(.Replay, hbt_spec())
+    if next.picture is .Some(picture) { next.picture = .Some(HbPicture { decks: [hbt_deck(5, .Some(12)), hbt_deck(6, .None)], ..picture.clone() }) }
+    hb_sync(mut s, next, 1_100)
+    assert hb_press(mut s, next, HB_STEP, seen).is_none() && s.flight.is_none()
+    assert hbt_deck_op(hb_press(mut s, next, HB_PAUSE, seen)) == .Some(.Pause { input })
+}
+
+test "highlights board: nothing shows a file or the server's own words" {
+    let data = hbt_data(.Admin, hbt_scored())
+    let s = hbt_state(data)
+    for text in [hb_header(s, data), hb_hint(s, data), hb_detail(s), hb_deck_text(s, []), hb_clip_text(s, hbt_clip(11), [])] {
+        assert !text.en.contains("private") && !text.es.contains("private")
+    }
+    assert hb_reason("conflict", true).en.contains("nothing was saved") && !hb_reason("odd", true).en.contains("odd")
+}
+
+// ---- The session ---------------------------------------------------------
+
+priv struct HbtRig { link: HbLink, page: HighlightsMount, spec: freemix.protocol.ReelSpec, now: u64 = 1_000 }
+
+// One pass of both sides, with frames handed over directly.
+priv fn hbt_pass(mut r: HbtRig) needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError } {
+    r.now += 50
+    hb_link_step(mut r.link, td_target()?, r.now)
+    if r.link.changed {
+        highlights_take(mut r.page, hb_link_frame(r.link))
+        r.link.changed = false
+        r.link.answers = []
+    }
+    hb_sync(mut r.page.state, r.page.data, r.now)
+}
+
+// Answers every read with `r.spec`. Returns the commands that were sent.
+priv fn hbt_serve(mut r: HbtRig) -> Vec<freemix.protocol.CommandMessage> needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let out: Vec<freemix.protocol.CommandMessage> = []
+    for _ in 0..8 {
+        hbt_pass(mut r)?
+        for message in td_sent()? {
+            match message {
+                .ReelStatusRequest(ask) => td_inject(.ReelStatus(freemix.protocol.ReelStatusMessage {
+                    server: td_server(), sequence: 1, request_id: .Some(ask.request_id.clone()), reels: [hbt_row(r.spec)], exports: [] }))?,
+                .ReplayStatusRequest(ask) => td_inject(.ReplayStatus(freemix.protocol.ReplayStatusMessage {
+                    server: td_server(), sequence: 1, request_id: .Some(ask.request_id.clone()), feed: .Recorded, settings: freemix.protocol.ReplaySettings.default(),
+                    root: "replay", live_frame: .None, mark_in: .None, mark_out: .None, recorded: [], events: hbt_events(), lists: [],
+                    players: [hbt_deck(5, .Some(11)), hbt_deck(6, .None)], storage: .None }))?,
+                .Command(command) => out.push(command.clone()),
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+priv fn hbt_open(role: freemix.protocol.Role) -> HbtRig needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = HbtRig { link: new_highlights_link("run1"), page: HighlightsMount {}, spec: hbt_spec() }
+    r.link.scrub = false
+    hb_link_job(mut r.link, .Show { visible: true }, r.now)
+    hbt_pass(mut r)?
+    td_hello(role)?
+    let _ = hbt_serve(mut r)?
+    r
+}
+
+priv fn hbt_push(mut r: HbtRig, tag: i64) needs { freemix.client.ClientTransport } {
+    if hbt_press(mut r.page.state, r.page.data, tag) is .Some(operation) {
+        hb_link_job(mut r.link, .Send { epoch: r.page.data.epoch, operation: operation.clone() }, r.now)
+    }
+}
+
+priv fn hbt_one(sent: Vec<freemix.protocol.CommandMessage>) -> freemix.protocol.CommandMessage fails { freemix.studio_admin.AdminError } {
+    if sent.len() == 1 { return sent[0].clone() }
+    fail freemix.studio_admin.AdminError { message: "${sent.len()} commands were sent" }
+}
+
+priv fn hbt_refuse(id: str, code: str, message: str) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    td_answer(.Rejected { id: id.clone(), code: code.clone(), message: message.clone(), fields: [], current_revision: 5, retryable: false, reason: .None })?
+}
+
+test "highlights board: a save is read back first, sent once with its guards, and settles" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = hbt_open(.Graphics)?
+        assert r.page.data.current && r.page.state.draft.is_some()
+        hbt_push(mut r, HB_SLOWER)
+        hbt_push(mut r, HB_SAVE)
+        // Nothing but the question goes out before the reel was read again.
+        let first = td_sent()?
+        assert first.len() == 1
+        let .ReelStatusRequest(ask) = first[0] else { assert false; return }
+        td_inject(.ReelStatus(freemix.protocol.ReelStatusMessage { server: td_server(), sequence: 2, request_id: .Some(ask.request_id.clone()), reels: [hbt_row(r.spec)], exports: [] }))?
+        let command = hbt_one(hbt_serve(mut r)?)?
+        assert command.idempotency_key == "run1-highlights-1" && command.id == command.idempotency_key && command.expected_revision == .Some(5)
+        let edit = hbt_edit(command.payload)?
+        assert edit.reel == 3 && edit.base == .Read { fingerprint: hbt_spec().fingerprint() } && edit.name == "Best" && edit.clips[0].speed_percent == 75
+        r.spec.clips = edit.clips.clone()
+        td_answer(.Accepted { id: command.id, revision: 5, scheduled_frame: .None })?
+        assert hbt_serve(mut r)?.is_empty()
+        assert r.page.data.current && !highlights_unsaved(r.page.state) && r.page.state.flight.is_none() && !r.page.state.warn
+    }
+}
+
+test "highlights board: a reel that changed unseen stops the save" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = hbt_open(.Admin)?
+        hbt_push(mut r, HB_REVERSE)
+        r.spec.music = .Some(hbt_music())
+        hbt_push(mut r, HB_SAVE)
+        assert hbt_serve(mut r)?.is_empty()
+        assert r.page.state.flight.is_none() && r.page.state.doubt.is_none() && r.page.state.draft is .Some(draft) && draft.conflict && highlights_unsaved(r.page.state)
+    }
+}
+
+test "highlights board: after an interruption only the operator repeats a save, with the same key" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = hbt_open(.Graphics)?
+        hbt_push(mut r, HB_REVERSE)
+        hbt_push(mut r, HB_SAVE)
+        let first = hbt_one(hbt_serve(mut r)?)?
+        hb_link_lost(mut r.link, r.now)
+        hbt_pass(mut r)?
+        assert !r.page.data.online && r.page.state.doubt.is_some() && highlights_unsaved(r.page.state)
+        r.now += 2_000
+        hbt_pass(mut r)?
+        td_hello(.Graphics)?
+        assert hbt_serve(mut r)?.is_empty() && hb_verdict(r.page.state, r.page.data) == .Untouched
+        hbt_push(mut r, HB_REPEAT)
+        let second = hbt_one(hbt_serve(mut r)?)?
+        assert second.idempotency_key == first.idempotency_key && second.id != first.id && second.payload == first.payload && second.expected_revision == first.expected_revision
+        // The daemon still does not know: the doubt stays until someone looks.
+        hbt_refuse(second.id, "unavailable", "replay outcome unknown; inspect status before issuing another command")?
+        r.spec.clips = hbt_edit(first.payload)?.clips.clone()
+        assert hbt_serve(mut r)?.is_empty() && hb_verdict(r.page.state, r.page.data) == .Looks
+        hbt_push(mut r, HB_DISMISS)
+        assert r.page.state.doubt.is_none() && !highlights_unsaved(r.page.state)
+    }
+}
+
+test "highlights board: a repeat never overwrites a later change" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = hbt_open(.Graphics)?
+        hbt_push(mut r, HB_REVERSE)
+        hbt_push(mut r, HB_SAVE)
+        let _ = hbt_one(hbt_serve(mut r)?)?
+        r.now += HB_LINK_COMMAND_MS
+        hbt_pass(mut r)?
+        assert r.page.state.doubt.is_some()
+        let _ = hbt_serve(mut r)?
+        let .Some(operation) = hbt_press(mut r.page.state, r.page.data, HB_REPEAT) else { assert false; return }
+        r.spec.name = "Theirs"
+        hb_link_job(mut r.link, .Send { epoch: r.page.data.epoch, operation }, r.now)
+        assert hbt_serve(mut r)?.is_empty() && r.page.state.flight.is_none() && r.page.state.draft is .Some(draft) && draft.conflict
+    }
+}
+
+test "highlights board: a repeat that finds its first try done sends nothing" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = hbt_open(.Graphics)?
+        hbt_push(mut r, HB_REVERSE)
+        hbt_push(mut r, HB_SAVE)
+        let first = hbt_edit(hbt_one(hbt_serve(mut r)?)?.payload)?
+        r.now += HB_LINK_COMMAND_MS
+        hbt_pass(mut r)?
+        assert r.page.state.doubt.is_some()
+        let _ = hbt_serve(mut r)?
+        hbt_push(mut r, HB_REPEAT)
+        r.spec.clips = first.clips.clone()
+        assert hbt_serve(mut r)?.is_empty()
+        assert r.page.state.flight.is_none() && r.page.state.doubt.is_none() && !highlights_unsaved(r.page.state) && !r.page.state.warn
+    }
+}
+
+test "highlights board: a change that only the daemon sees refuses the save and keeps the draft" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = hbt_open(.Graphics)?
+        hbt_push(mut r, HB_REVERSE)
+        hbt_push(mut r, HB_SAVE)
+        let command = hbt_one(hbt_serve(mut r)?)?
+        r.spec.name = "Theirs"
+        hbt_refuse(command.id, "conflict", "reel 3 was changed; read it again")?
+        assert hbt_serve(mut r)?.is_empty()
+        assert highlights_unsaved(r.page.state) && r.page.state.doubt.is_none() && r.page.state.draft is .Some(draft) && draft.conflict
+        assert hb_enabled(r.page.state, r.page.data, HB_KEEP) && !hb_enabled(r.page.state, r.page.data, HB_SAVE)
+    }
+}
+
+test "highlights board: a deck command goes out once without a revision and is never repeated" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = hbt_open(.Replay)?
+        hbt_push(mut r, HB_CUE)
+        let command = hbt_one(hbt_serve(mut r)?)?
+        assert command.expected_revision.is_none() && command.payload == .Replay { operation: .Cue { input: input_wire(5), event: 11, angle: .Some(input_wire(1)) } }
+        hbt_refuse(command.id, "conflict", "local-secret detail")?
+        assert hbt_serve(mut r)?.is_empty()
+        assert r.page.state.doubt.is_none() && r.page.state.warn && !hb_hint(r.page.state, r.page.data).en.contains("secret")
+        hbt_push(mut r, HB_PLAY)
+        let _ = hbt_one(hbt_serve(mut r)?)?
+        r.now += HB_LINK_COMMAND_MS
+        assert hbt_serve(mut r)?.is_empty() && r.page.state.doubt.is_some() && !hb_enabled(r.page.state, r.page.data, HB_REPEAT)
+        hbt_push(mut r, HB_REPEAT)
+        assert hbt_serve(mut r)?.is_empty()
+        hbt_push(mut r, HB_DISMISS)
+        assert r.page.state.doubt.is_none() && hb_enabled(r.page.state, r.page.data, HB_PLAY)
+    }
+}
+
+test "highlights board: a live session keeps no sent line, and says when replay is off" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let link = new_highlights_link("run2")
+        hb_link_job(mut link, .Show { visible: true }, 1)
+        hb_link_step(mut link, td_target()?, 1)
+        assert freemix.client.ClientTransport.is_connected() && freemix.client.ClientTransport.outbound_len() == 0
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = HbtRig { link: new_highlights_link("run1"), page: HighlightsMount {}, spec: hbt_spec() }
+        r.link.scrub = false
+        hb_link_job(mut r.link, .Show { visible: true }, r.now)
+        hbt_pass(mut r)?
+        td_hello(.Admin)?
+        hbt_pass(mut r)?
+        for message in td_sent()? {
+            let .ReelStatusRequest(ask) = message else { continue }
+            td_inject(.Error(freemix.protocol.ErrorMessage { request_id: .Some(ask.request_id.clone()), current_revision: .Some(5),
+                error: freemix.protocol.StructuredError.new("unavailable", "local-secret", false) }))?
+        }
+        hbt_pass(mut r)?
+        assert hb_hint(r.page.state, r.page.data).en.contains("not running") && highlights_reported(r.page) && !hb_enabled(r.page.state, r.page.data, HB_CUE)
+    }
+}

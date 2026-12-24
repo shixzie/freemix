@@ -1,0 +1,393 @@
+namespace freemix_studio_main
+
+// What the Cue Editor page says, in every language of the window. Names of
+// lists, cues and inputs are the show's own and are not translated. Title text
+// is shown only in its own field. The daemon's messages are never shown.
+
+priv fn ca_reading() -> freemix.ui.GuideText { ca_text("Reading the cue lists.", "Leyendo las listas de cues.") }
+
+priv fn ca_waiting() -> freemix.ui.GuideText { ca_text("Waiting for the last change.", "Esperando el último cambio.") }
+
+priv fn ca_needs_editor() -> freemix.ui.GuideText { ca_text("Only graphics or an administrator can read and edit cue lists here.", "Solo gráficos o un administrador puede leer y editar aquí las listas de cues.") }
+
+priv fn ca_unsaved_first() -> freemix.ui.GuideText { ca_text("Something is not saved yet. Save or discard it first.", "Hay algo sin guardar. Guárdalo o descártalo antes.") }
+
+priv fn ca_full() -> freemix.ui.GuideText { ca_text("A list holds up to 64 cues.", "Una lista admite hasta 64 cues.") }
+
+priv fn ca_clash_text(clash: CaClash) -> freemix.ui.GuideText {
+    match clash {
+        .Clear => ca_fine(),
+        .Changed => ca_text("CONFLICT: this was changed by somebody else since you typed. Keep yours or discard it.", "CONFLICTO: otra persona cambió esto desde que escribiste. Conserva lo tuyo o descártalo."),
+        .CueGone => ca_text("CONFLICT: somebody removed this cue. Keep makes yours a new cue.", "CONFLICTO: alguien quitó este cue. Conservar convierte el tuyo en uno nuevo."),
+        .ListGone => ca_text("CONFLICT: somebody removed this list. Discard to go on.", "CONFLICTO: alguien quitó esta lista. Descarta para continuar."),
+    }
+}
+
+/// For a refusal code or a field's issue code.
+priv fn ca_reason(issue: str) -> freemix.ui.GuideText {
+    match issue {
+        "permission_denied" | "forbidden" => ca_text("Your role may not do this.", "Tu rol no lo permite."),
+        "project_locked" => ca_text("The project's padlock is closed.", "El candado del proyecto está cerrado."),
+        "cue_running" => ca_text("A running cue list can still reach this one. Stop it on the Cues page first.", "Una lista en marcha aún puede llegar a esta. Detenla antes en la página Cues."),
+        "cue_reference" => ca_text("Another cue or a shortcut still fires this.", "Otro cue o un atajo todavía dispara esto."),
+        "cue_loop" => ca_text("These cues would fire each other forever.", "Estos cues se dispararían entre sí sin fin."),
+        "missing_cue" | "unknown_cue" => ca_text("The cue no longer exists.", "El cue ya no existe."),
+        "unknown_cue_list" => ca_text("The cue list no longer exists.", "La lista de cues ya no existe."),
+        "unsaved_list" => ca_text("This list is not saved in the project, so it cannot be edited.", "Esta lista no está guardada en el proyecto, así que no se puede editar."),
+        "id_in_use" => ca_text("Somebody used this number first. Try again.", "Alguien usó antes este número. Inténtalo otra vez."),
+        "unknown_stream" | "missing_stream" => ca_text("There is no stream with this number.", "No hay ninguna emisión con este número."),
+        "unknown_input" | "missing_input" => ca_text("A chosen input is no longer there.", "Una entrada elegida ya no está."),
+        "unknown_field" => ca_text("The title has no field with this number.", "El título no tiene ningún campo con este número."),
+        "not_a_title" => ca_text("A title step needs a title input.", "Un paso de título necesita una entrada de título."),
+        "not_media" => ca_text("A media step needs a media file.", "Un paso de medio necesita un archivo de medios."),
+        "script_unsupported" => ca_text("A cue cannot run a script.", "Un cue no puede ejecutar un script."),
+        "page_unsupported" => ca_text("A cue cannot turn pages.", "Un cue no puede pasar páginas."),
+        "invalid_delay" => ca_text("The pause does not fit the show's frame rate.", "La pausa no encaja con la velocidad del proyecto."),
+        "too_many" => ca_text("No more fit here.", "Aquí no caben más."),
+        "invalid_name" => ca_text("The server does not take this name.", "El servidor no admite este nombre."),
+        "out_of_range" | "invalid_cue_edit" => ca_text("The server does not take these values.", "El servidor no admite estos valores."),
+        "invalid_cursor" => ca_text("Its place was lost. Reset it on the Cues page.", "Se perdió su posición. Reiníciala en la página Cues."),
+        "resource_exhausted" => ca_text("Too many commands. Wait a moment.", "Demasiadas órdenes. Espera un momento."),
+        "unavailable" => ca_text("The server cannot do this now.", "El servidor no puede hacerlo ahora."),
+        _ => ca_text("The server refused this change.", "El servidor rechazó este cambio."),
+    }
+}
+
+/// A command in words, for a doubt. Numbers only: names may be private still.
+priv fn ca_command_text(command: freemix.protocol.CueEditCommand) -> freemix.ui.GuideText {
+    match command {
+        .Create { definition, .. } => ca_text("Add cue list ${definition.list}", "Añadir la lista ${definition.list}"),
+        .Rename { list, .. } => ca_text("Rename cue list ${list}", "Renombrar la lista ${list}"),
+        .Replace { definition } => ca_text("Save cue list ${definition.list}", "Guardar la lista ${definition.list}"),
+        .AddCue { list, cue, .. } => ca_text("Add cue ${cue.id} to list ${list}", "Añadir el cue ${cue.id} a la lista ${list}"),
+        .ReplaceCue { list, cue } => ca_text("Save cue ${cue.id} of list ${list}", "Guardar el cue ${cue.id} de la lista ${list}"),
+        .MoveCue { list, cue, .. } => ca_text("Move cue ${cue} of list ${list}", "Mover el cue ${cue} de la lista ${list}"),
+        .RemoveCue { list, cue } => ca_text("Remove cue ${cue} of list ${list}", "Quitar el cue ${cue} de la lista ${list}"),
+        .Remove { list } => ca_text("Remove cue list ${list}", "Quitar la lista ${list}"),
+        .Reorder { .. } => ca_text("Reorder the cue lists", "Reordenar las listas de cues"),
+    }
+}
+
+// ---- Steps ---------------------------------------------------------------
+
+priv fn ca_kind_text(kind: CaKind) -> freemix.ui.GuideText {
+    match kind {
+        .Take => ca_text("Take", "Tomar"), .Cut => ca_text("Cut", "Corte"), .Fade => ca_text("Fade", "Fundido"),
+        .TitleOn => ca_text("Title on", "Mostrar título"), .TitleOff => ca_text("Title off", "Ocultar título"),
+        .TitleText => ca_text("Title text", "Texto de título"), .TitleSet => ca_text("Title number, set", "Número de título, fijar"),
+        .TitleAdd => ca_text("Title number, add", "Número de título, sumar"), .Media => ca_text("Media", "Medio"),
+        .Stream => ca_text("Stream", "Emisión"), .Overlay => ca_text("Overlay", "Superposición"), .Mute => ca_text("Mute", "Silenciar"),
+        .Gain => ca_text("Gain", "Ganancia"), .Wait => ca_text("Wait, frames", "Esperar, fotogramas"), .Delay => ca_text("Pause, seconds", "Pausa, segundos"),
+        .Cue => ca_text("Fire a cue", "Disparar un cue"), .Kept => ca_text("Cannot run from a cue", "No funciona en un cue"),
+    }
+}
+
+priv fn ca_play_text(play: CaPlay) -> freemix.ui.GuideText {
+    match play {
+        .Play => ca_text("Play", "Reproducir"), .Pause => ca_text("Pause", "Pausar"), .Stop => ca_text("Stop", "Detener"),
+        .Restart => ca_text("Restart", "Desde el inicio"), .Next => ca_text("Next item", "Elemento siguiente"),
+        .Previous => ca_text("Previous item", "Elemento anterior"), .Seek => ca_text("Go to frame", "Ir al fotograma"),
+    }
+}
+
+priv fn ca_input_name(names: [(u64, str)], id: u64, lang: freemix.ui.GuideLanguage) -> str {
+    for name in names { if name.0 == id { return "${id}   ${name.1}" } }
+    "${id}   ${ca_text("Missing input", "Entrada ausente").pick(lang)}"
+}
+
+priv fn ca_target_text(target: freemix.protocol.WireInputTarget, names: [(u64, str)], lang: freemix.ui.GuideLanguage) -> str {
+    match target {
+        .Input(id) => ca_input_name(names, id.value, lang),
+        .Preview => ca_text("Preview", "Previo").pick(lang),
+        .Program => ca_text("Program", "Programa").pick(lang),
+        .Selected => ca_text("Selected input", "Entrada seleccionada").pick(lang),
+    }
+}
+
+/// What a step can act on. A saved input that is gone stays listed.
+priv fn ca_targets(names: [(u64, str)], chosen: freemix.protocol.WireInputTarget, lang: freemix.ui.GuideLanguage) -> Vec<(freemix.protocol.WireInputTarget, str)> {
+    let rows: Vec<(freemix.protocol.WireInputTarget, str)> = []
+    for target in [freemix.protocol.WireInputTarget.Preview, .Program, .Selected] { rows.push((target, ca_target_text(target, names, lang))) }
+    for name in names { rows.push((.Input(input_wire(name.0)), ca_input_name(names, name.0, lang))) }
+    if !(rows.any { row => row.0 == chosen }) { rows.push((chosen, ca_target_text(chosen, names, lang))) }
+    rows
+}
+
+/// A step in its row. Title text is only named, not repeated.
+priv fn ca_step_text(step: CaStep, names: [(u64, str)], lang: freemix.ui.GuideLanguage) -> str {
+    if step.kept is .Some(kept) {
+        return match kept {
+            .Script { script } => ca_text("Script ${script}, cannot run from a cue", "Script ${script}, no funciona en un cue").pick(lang),
+            _ => ca_text("Page, cannot run from a cue", "Página, no funciona en un cue").pick(lang),
+        }
+    }
+    let out = ca_kind_text(step.kind).pick(lang)
+    if step.kind == .Media { out.push(", ${ca_play_text(step.play).pick(lang)}") }
+    if ca_switched(step.kind) { out.push(", ${(if step.on { ca_text("on", "sí") } else { ca_text("off", "no") }).pick(lang)}") }
+    if ca_seconded(step.kind) && step.kind != .Cue { out.push(", ${ca_text("field", "campo").pick(lang)} ${step.second}") }
+    if step.kind == .Cue { out.push(" ${step.first}.${step.second}") } else if ca_firsted(step) && step.kind != .TitleText { out.push(" ${step.first}") }
+    if ca_targeted(step.kind) { out.push("  ·  ${ca_target_text(step.target, names, lang)}") }
+    out
+}
+
+// ---- Lines ---------------------------------------------------------------
+
+priv fn ca_header(s: CaState, data: CaData) -> freemix.ui.GuideText {
+    if data.role.is_some() && !ca_editor(data.role) { return ca_text("Cue Editor", "Editor de cues") }
+    if !data.online {
+        return if s.sheet.is_none() { ca_text("Cue Editor   ·   Offline", "Editor de cues   ·   Sin conexión") }
+            else { ca_text("Cue Editor   ·   OFFLINE, last known cues", "Editor de cues   ·   SIN CONEXIÓN, últimos cues conocidos") }
+    }
+    let .Some(sheet) = s.sheet else { return if s.lists.is_empty() && data.current { ca_text("Cue Editor   ·   No cue lists yet", "Editor de cues   ·   Aún no hay listas") } else { ca_text("Cue Editor   ·   Loading", "Editor de cues   ·   Cargando") } }
+    let en = "Cue Editor   ·   List ${sheet.list}   ·   ${sheet.cues.len()} cues"
+    let es = "Editor de cues   ·   Lista ${sheet.list}   ·   ${sheet.cues.len()} cues"
+    if sheet.busy.is_some() {
+        en.push("   ·   RUNNING, locked")
+        es.push("   ·   EN MARCHA, bloqueada")
+    } else if sheet.unavailable.is_some() {
+        en.push("   ·   CANNOT RUN")
+        es.push("   ·   NO PUEDE EJECUTARSE")
+    }
+    ca_text(en, es)
+}
+
+priv fn ca_pages_text(s: CaState) -> freemix.ui.GuideText {
+    let count = ca_cues(s).len()
+    if count == 0 { return if s.sheet.is_none() { ca_fine() } else { ca_text("No cues yet.", "Aún no hay cues.") } }
+    let first = s.page * CA_ROWS + 1
+    ca_text("Cues ${first} to ${std.num.min(count, first + CA_ROWS - 1)} of ${count}", "Cues ${first} a ${std.num.min(count, first + CA_ROWS - 1)} de ${count}")
+}
+
+priv fn ca_steps_text(s: CaState) -> freemix.ui.GuideText {
+    let count = ca_steps(s).len()
+    if ca_shown(s).is_none() { return ca_fine() }
+    if count == 0 { return ca_text("No steps yet.", "Aún no hay pasos.") }
+    ca_text("Step ${s.step + 1} of ${count}", "Paso ${s.step + 1} de ${count}")
+}
+
+/// A cue in its row: what runs after it and whether it is switched off.
+priv fn ca_cue_text(cue: freemix.protocol.CueEditCue, off: bool) -> freemix.ui.GuideText {
+    let en = "${cue.name}   ·   ${cue.steps.len()} steps"
+    let es = "${cue.name}   ·   ${cue.steps.len()} pasos"
+    if cue.auto_follow {
+        en.push(", follows on")
+        es.push(", continúa")
+    }
+    if off {
+        en.push(", OFF")
+        es.push(", DESACTIVADO")
+    }
+    ca_text(en, es)
+}
+
+/// Above the fields: whose they are, and whether they are saved.
+priv fn ca_editor_text(s: CaState) -> freemix.ui.GuideText {
+    if ca_clash(s) != .Clear { return ca_text("CHANGED ELSEWHERE", "CAMBIÓ EN OTRO SITIO") }
+    if s.draft is .Some(draft) { return if draft.cue == 0 { ca_text("New cue   ·   not saved", "Cue nuevo   ·   sin guardar") } else { ca_text("Cue ${draft.cue}   ·   not saved", "Cue ${draft.cue}   ·   sin guardar") } }
+    if ca_cue(s, s.cue).is_none() { return ca_text("No cue chosen", "Ningún cue elegido") }
+    ca_text("Cue ${s.cue}   ·   saved", "Cue ${s.cue}   ·   guardado")
+}
+
+priv fn ca_doubt_text(s: CaState, data: CaData, doubt: CaFlight) -> freemix.ui.GuideText {
+    let what = ca_command_text(doubt.order.command)
+    let more = match ca_verdict(s, data) {
+        .Reading => ca_text("Reading the cue lists again.", "Se leen otra vez las listas."),
+        .Done => ca_text("The lists look as if it was done. Dismiss it.", "Las listas parecen indicar que se hizo. Olvídalo."),
+        .Open => ca_text("It is not in the lists. Repeat or dismiss it.", "No está en las listas. Repítelo u olvídalo."),
+        .Gone => ca_text("The show or the list was replaced. Dismiss it.", "El proyecto o la lista se reemplazó. Olvídalo."),
+    }
+    ca_text("OUTCOME UNKNOWN: ${what.en}. ${more.en}", "RESULTADO DESCONOCIDO: ${what.es}. ${more.es}")
+}
+
+/// The one sentence below everything.
+priv fn ca_hint(s: CaState, data: CaData) -> freemix.ui.GuideText {
+    if !s.leave.en.is_empty() { return s.leave.clone() }
+    if s.again == CA_REMOVE { return ca_text("Press again to remove this cue.", "Pulsa otra vez para quitar este cue.") }
+    if s.again == CA_LIST_REMOVE { return ca_text("Press again to remove this list with all its cues.", "Pulsa otra vez para quitar esta lista con todos sus cues.") }
+    if s.doubt is .Some(doubt) && data.online { return ca_doubt_text(s, data, doubt) }
+    if !s.note.en.is_empty() && s.warn { return s.note.clone() }
+    let why = ca_blocked(s, data)
+    // The picture catches up in a moment; the result matters more.
+    if !why.en.is_empty() && (s.note.en.is_empty() || !data.online) { return why }
+    if ca_clash(s) != .Clear { return ca_clash_text(ca_clash(s)) }
+    if !s.note.en.is_empty() { return s.note.clone() }
+    if s.draft.is_some() && ca_plan(s, data, CA_SAVE) is .Err(bad) { return bad.clone() }
+    if s.draft.is_none() && s.name.is_none() {
+        let off = ca_sheet_off(s)
+        if !off.en.is_empty() { return off }
+        if s.sheet is .Some(sheet) && sheet.unavailable is .Some(issue) { return ca_reason(issue) }
+    }
+    ca_text("Nothing is sent or fired until you press Save. Run cues on the Cues page.", "Nada se envía ni se dispara hasta que pulses Guardar. Ejecuta los cues en la página Cues.")
+}
+
+// ---- Controls ------------------------------------------------------------
+
+priv const CA_BUTTONS: [i64; 27] = [CA_REFRESH, CA_LIST_NEW, CA_LIST_RENAME, CA_LIST_EARLIER, CA_LIST_LATER, CA_LIST_REMOVE, CA_NEW, CA_EARLIER, CA_LATER, CA_REMOVE,
+    CA_SAVE, CA_DISCARD, CA_KEEP, CA_STEP_ADD, CA_STEP_REMOVE, CA_STEP_EARLIER, CA_STEP_LATER, CA_BACK, CA_NEXT, CA_ABOVE, CA_BELOW, CA_STEP_ABOVE, CA_STEP_BELOW,
+    CA_FOLLOW, CA_ON, CA_REPEAT, CA_DISMISS]
+
+/// The title of a button now. `CA_ABOVE` to `CA_STEP_BELOW` are menu items.
+priv fn ca_title(s: CaState, tag: i64) -> freemix.ui.GuideText {
+    if tag != 0 && s.again == tag { return ca_text("Press again", "Otra vez") }
+    match tag {
+        CA_REFRESH => ca_text("Refresh", "Leer"),
+        CA_LIST_NEW => ca_text("New list", "Nueva lista"),
+        CA_LIST_RENAME => ca_text("Rename", "Renombrar"),
+        CA_LIST_EARLIER => ca_text("List up", "Subir lista"),
+        CA_LIST_LATER => ca_text("List down", "Bajar lista"),
+        CA_LIST_REMOVE => ca_text("Remove list", "Quitar lista"),
+        CA_NEW => ca_text("New cue", "Nuevo cue"),
+        CA_EARLIER | CA_STEP_EARLIER => ca_text("Up", "Subir"),
+        CA_LATER | CA_STEP_LATER => ca_text("Down", "Bajar"),
+        CA_REMOVE | CA_STEP_REMOVE => ca_text("Remove", "Quitar"),
+        CA_SAVE => ca_text("Save cue", "Guardar cue"),
+        CA_DISCARD => ca_text("Discard", "Descartar"),
+        CA_KEEP => ca_text("Keep mine", "Conservar"),
+        CA_STEP_ADD => ca_text("Add step", "Añadir"),
+        CA_BACK => ca_text("‹", "‹"),
+        CA_NEXT => ca_text("›", "›"),
+        CA_ABOVE => ca_text("Previous Cue to Edit", "Cue anterior para editar"),
+        CA_BELOW => ca_text("Next Cue to Edit", "Cue siguiente para editar"),
+        CA_STEP_ABOVE => ca_text("Previous Step", "Paso anterior"),
+        CA_STEP_BELOW => ca_text("Next Step", "Paso siguiente"),
+        CA_FOLLOW => ca_text("Follow on into the next cue", "Continuar con el cue siguiente"),
+        CA_ON => if ca_step(s) is .Some(step) && step.kind == .Mute { ca_text("Muted", "Silenciado") } else { ca_text("On", "Activada") },
+        CA_REPEAT => ca_text("Repeat exactly", "Repetir igual"),
+        CA_DISMISS => ca_text("Dismiss", "Olvidar"),
+        _ => ca_fine(),
+    }
+}
+
+/// What a control does, for its tooltip and VoiceOver.
+priv fn ca_help(tag: i64) -> freemix.ui.GuideText {
+    match tag {
+        CA_REFRESH => ca_text("Read the cue lists again. Unsaved text stays.", "Volver a leer las listas de cues. Lo no guardado se queda."),
+        CA_LIST_NEW => ca_text("Add an empty list with the typed name.", "Añadir una lista vacía con el nombre escrito."),
+        CA_LIST_RENAME => ca_text("Give the open list the typed name.", "Dar a la lista abierta el nombre escrito."),
+        CA_LIST_EARLIER => ca_text("Move the open list one place up.", "Subir un puesto la lista abierta."),
+        CA_LIST_LATER => ca_text("Move the open list one place down.", "Bajar un puesto la lista abierta."),
+        CA_LIST_REMOVE => ca_text("Press twice. Removes the open list with all its cues.", "Pulsa dos veces. Quita la lista abierta con todos sus cues."),
+        CA_NEW => ca_text("Fill in a new cue behind the chosen one. Save adds it.", "Rellenar un cue nuevo detrás del elegido. Guardar lo añade."),
+        CA_EARLIER => ca_text("Move the chosen cue one place up.", "Subir un puesto el cue elegido."),
+        CA_LATER => ca_text("Move the chosen cue one place down.", "Bajar un puesto el cue elegido."),
+        CA_REMOVE => ca_text("Press twice. Removes the chosen cue.", "Pulsa dos veces. Quita el cue elegido."),
+        CA_SAVE => ca_text("Save the cue with all its steps to the show. It is not fired.", "Guardar en el proyecto el cue con todos sus pasos. No se dispara."),
+        CA_DISCARD => ca_text("Drop the unsaved cue and list name.", "Descartar el cue y el nombre de lista sin guardar."),
+        CA_KEEP => ca_text("Keep your changes over the ones saved by somebody else. Save sends them.", "Conservar tus cambios frente a los que guardó otra persona. Guardar los envía."),
+        CA_STEP_ADD => ca_text("Add a step behind the chosen one. Save sends it.", "Añadir un paso detrás del elegido. Guardar lo envía."),
+        CA_STEP_REMOVE => ca_text("Take the chosen step out. Save sends it.", "Quitar el paso elegido. Guardar lo envía."),
+        CA_STEP_EARLIER => ca_text("Run the chosen step one place earlier.", "Ejecutar el paso elegido un puesto antes."),
+        CA_STEP_LATER => ca_text("Run the chosen step one place later.", "Ejecutar el paso elegido un puesto después."),
+        CA_BACK => ca_text("Previous cues.", "Cues anteriores."),
+        CA_NEXT => ca_text("Next cues.", "Cues siguientes."),
+        CA_ABOVE => ca_text("Choose the cue before this one.", "Elegir el cue anterior a este."),
+        CA_BELOW => ca_text("Choose the cue after this one.", "Elegir el cue siguiente a este."),
+        CA_STEP_ABOVE => ca_text("Choose the step before this one.", "Elegir el paso anterior a este."),
+        CA_STEP_BELOW => ca_text("Choose the step after this one.", "Elegir el paso siguiente a este."),
+        CA_FOLLOW => ca_text("When this cue is done, the next one fires by itself.", "Al terminar este cue, el siguiente se dispara solo."),
+        CA_ON => ca_text("Whether the step starts or stops the stream, or mutes or opens the sound.", "Si el paso inicia o detiene la emisión, o silencia o abre el sonido."),
+        CA_REPEAT => ca_text("Send the same change with its first key. It is done at most once.", "Enviar el mismo cambio con su primera clave. Se hace una vez como máximo."),
+        CA_DISMISS => ca_text("You have looked. Nothing is sent.", "Ya lo has revisado. No se envía nada."),
+        _ => ca_fine(),
+    }
+}
+
+/// Control with Command, which no saved shortcut can use. Removing has no key.
+priv fn ca_menu(language: freemix.ui.GuideLanguage) -> Vec<MenuRow> {
+    [menu_row(ca_title(CaState {}, CA_ABOVE).pick(language), CA_ABOVE, "i", 0x140000),
+        menu_row(ca_title(CaState {}, CA_BELOW).pick(language), CA_BELOW, "o", 0x140000),
+        menu_row(ca_title(CaState {}, CA_STEP_ABOVE).pick(language), CA_STEP_ABOVE, ",", 0x140000),
+        menu_row(ca_title(CaState {}, CA_STEP_BELOW).pick(language), CA_STEP_BELOW, ".", 0x140000),
+        menu_row(ca_text("Add Step", "Añadir paso").pick(language), CA_STEP_ADD, "l", 0x140000),
+        menu_row(ca_text("Move Step Up", "Subir paso").pick(language), CA_STEP_EARLIER),
+        menu_row(ca_text("Move Step Down", "Bajar paso").pick(language), CA_STEP_LATER),
+        menu_row(ca_text("New Cue", "Nuevo cue").pick(language), CA_NEW),
+        menu_row(ca_text("Move Cue Up", "Subir cue").pick(language), CA_EARLIER),
+        menu_row(ca_text("Move Cue Down", "Bajar cue").pick(language), CA_LATER),
+        menu_row(ca_text("Save Cue", "Guardar cue").pick(language), CA_SAVE, "w", 0x140000),
+        menu_row(ca_text("Discard Cue Changes", "Descartar cambios del cue").pick(language), CA_DISCARD),
+        menu_row(ca_text("Refresh Cue Lists", "Leer listas de cues").pick(language), CA_REFRESH)].to_vec()
+}
+
+/// The stable name of a control in the window's Help.
+priv fn ca_guide_id(tag: i64) -> str {
+    match tag {
+        CA_REFRESH => "author.refresh", CA_LIST_NEW => "author.list.new", CA_LIST_RENAME => "author.list.rename", CA_LIST_EARLIER => "author.list.up",
+        CA_LIST_LATER => "author.list.down", CA_LIST_REMOVE => "author.list.remove", CA_NEW => "author.new", CA_EARLIER => "author.up", CA_LATER => "author.down",
+        CA_REMOVE => "author.remove", CA_SAVE => "author.save", CA_DISCARD => "author.discard", CA_KEEP => "author.keep", CA_STEP_ADD => "author.step.add",
+        CA_STEP_REMOVE => "author.step.remove", CA_STEP_EARLIER => "author.step.up", CA_STEP_LATER => "author.step.down", CA_BACK => "author.back",
+        CA_NEXT => "author.next", CA_ABOVE => "author.above", CA_BELOW => "author.below", CA_STEP_ABOVE => "author.step.above", CA_STEP_BELOW => "author.step.below",
+        CA_FOLLOW => "author.follow", CA_ON => "author.on", CA_REPEAT => "author.repeat", CA_DISMISS => "author.dismiss", _ => "",
+    }
+}
+
+/// For the window's Help. The need is only what to say: the page itself
+/// decides what is on.
+priv fn ca_guides(mut o: Vec<GuideEntry>) {
+    for tag in CA_BUTTONS {
+        let title = match tag {
+            CA_BACK => ca_text("Previous cues", "Cues anteriores"), CA_NEXT => ca_text("Next cues", "Cues siguientes"),
+            CA_EARLIER => ca_text("Move cue up", "Subir cue"), CA_LATER => ca_text("Move cue down", "Bajar cue"), CA_REMOVE => ca_text("Remove cue", "Quitar cue"),
+            CA_STEP_EARLIER => ca_text("Move step up", "Subir paso"), CA_STEP_LATER => ca_text("Move step down", "Bajar paso"), CA_STEP_REMOVE => ca_text("Remove step", "Quitar paso"),
+            CA_ON => ca_text("Stream on, or muted", "Emisión activada, o silencio"),
+            _ => ca_title(CaState {}, tag),
+        }
+        let open = tag == CA_REFRESH || tag == CA_DISCARD || tag == CA_DISMISS || (tag >= CA_BACK && tag <= CA_STEP_BELOW)
+        let help = ca_help(tag)
+        guide_add(mut o, ca_guide_id(tag), tag, 1, if open { .Open } else { .Edit }, title.en, title.es, help.en, help.es)
+    }
+    guide_add(mut o, "author.cue", CA_ROW, CA_ROWS.to_i64(), .Open, "Cue {n}", "Cue {n}", "Chooses this cue for editing. It is not fired.", "Elige este cue para editarlo. No se dispara.")
+    guide_add(mut o, "author.step", CA_STEP_ROW, CA_ROWS.to_i64(), .Open, "Step {n}", "Paso {n}", "Chooses this step for editing.", "Elige este paso para editarlo.")
+}
+
+/// The fields and menus of the page.
+@derive(Copy, Eq, Show)
+priv enum CaField { List, ListName, Name, Kind, Target, Play, First, Second }
+
+priv const CA_FIELDS: [CaField; 8] = [.List, .ListName, .Name, .Kind, .Target, .Play, .First, .Second]
+
+/// The stable name of a field in the window's Help.
+priv fn ca_field_id(field: CaField) -> str {
+    match field {
+        .List => "author.list", .ListName => "author.list.name", .Name => "author.name", .Kind => "author.kind",
+        .Target => "author.target", .Play => "author.play", .First => "author.value", .Second => "author.field",
+    }
+}
+
+/// The spoken name of a field, and what to put in it.
+priv fn ca_field_text(field: CaField) -> (freemix.ui.GuideText, freemix.ui.GuideText) {
+    match field {
+        .List => (ca_text("Cue list to edit", "Lista de cues para editar"), ca_text("Opens another list of the show.", "Abre otra lista del proyecto.")),
+        .ListName => (ca_text("Name of the list", "Nombre de la lista"), ca_text("Then press Rename or New list.", "Luego pulsa Renombrar o Nueva lista.")),
+        .Name => (ca_text("Name of the cue", "Nombre del cue"), ca_text("Up to 64 bytes. Save sends it.", "Hasta 64 bytes. Guardar lo envía.")),
+        .Kind => (ca_text("What the step does", "Qué hace el paso"), ca_text("Another kind drops the step's values.", "Otro tipo borra los valores del paso.")),
+        .Target => (ca_text("Input of the step", "Entrada del paso"), ca_text("One input, or whatever is on Preview, on Program or selected when the cue fires.", "Una entrada, o la que esté en Previo, en Programa o seleccionada al dispararse el cue.")),
+        .Play => (ca_text("What the media does", "Qué hace el medio"), ca_text("Go to frame needs the frame beside it.", "Ir al fotograma necesita el fotograma al lado.")),
+        .First => (ca_text("Value of the step", "Valor del paso"), ca_text("Frames, seconds, decibels, text or a number, as its label says.", "Fotogramas, segundos, decibelios, texto o un número, según su etiqueta.")),
+        .Second => (ca_text("Title field or cue number", "Campo del título o número de cue"), ca_text("The number of the title's field, or of the cue to fire.", "El número del campo del título o del cue que se dispara.")),
+    }
+}
+
+/// The label before the value of a step.
+priv fn ca_first_text(kind: CaKind) -> freemix.ui.GuideText {
+    match kind {
+        .Fade | .Wait => ca_text("Frames", "Fotogramas"), .Delay => ca_text("Seconds", "Segundos"), .Gain => ca_text("dB", "dB"),
+        .TitleText => ca_text("Text", "Texto"), .TitleSet | .TitleAdd => ca_text("Number", "Número"), .Media => ca_text("Frame", "Fotograma"),
+        .Stream => ca_text("Stream", "Emisión"), .Overlay => ca_text("Channel", "Canal"), .Cue => ca_text("List", "Lista"), _ => ca_fine(),
+    }
+}
+
+/// Why a field takes no typing, or nothing. For the window's Help.
+priv fn ca_field_off(s: CaState, data: CaData, field: CaField) -> freemix.ui.GuideText {
+    match field {
+        .List => if s.lists.is_empty() { ca_sheet_off(s) } else if ca_unsaved(s) { ca_unsaved_first() } else { ca_held(s, data) },
+        .ListName => ca_name_off(s, data),
+        .Name => ca_form_off(s, data),
+        _ => {
+            let why = ca_form_off(s, data)
+            if !why.en.is_empty() { return why }
+            let .Some(step) = ca_step(s) else { return ca_text("Choose a step first.", "Elige antes un paso.") }
+            if step.kind == .Kept { ca_text("This step can only be moved or removed.", "Este paso solo se puede mover o quitar.") } else { ca_fine() }
+        }
+    }
+}

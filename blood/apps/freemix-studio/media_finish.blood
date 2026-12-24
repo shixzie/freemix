@@ -1,0 +1,76 @@
+namespace freemix_studio_main
+
+// What became of the private changes of the Guests, Keyframes, Virtual Set,
+// Plugins and Devices pages, each of which has a worker of its own. A page may
+// stop waiting, for example when its connection breaks. The change is then not
+// forgotten: its number stays here until something certain is known of it.
+//
+// Only numbers are kept, never a text, a name or a code. Nothing here sends or
+// repeats a change.
+
+/// A scene (false) or a title (true).
+@derive(Copy, Eq, Show)
+priv struct MediaPlace { owner: u64, title: bool = false }
+
+/// `place`: where a fresh reading shows what became of the change. None: only
+/// its own receipt can tell.
+@derive(Copy, Eq, Show)
+priv struct MediaOut { token: u64, place: Option<MediaPlace> = .None }
+
+priv struct MediaTally {
+    /// Changes that were certainly not made: refused, overtaken or never sent.
+    refused: u64 = 0
+    // Handed to the worker, and nothing certain has been heard.
+    out: Vec<MediaOut> = []
+}
+
+priv fn media_refuse(mut t: MediaTally) { t.refused = t.refused.saturating_add(1) }
+
+/// The worker took it. An operator's own repeat keeps the first number.
+priv fn media_sent(mut t: MediaTally, token: u64, place: Option<MediaPlace> = .None) {
+    for row in t.out { if row.token == token { return } }
+    t.out.push(MediaOut { token, place })
+}
+
+/// A receipt, in time or late. False: no change here waits for it.
+priv fn media_settle(mut t: MediaTally, token: u64, refused: bool = false) -> bool {
+    let before = t.out.len()
+    t.out.retain { row => row.token != token }
+    if t.out.len() == before { return false }
+    if refused { media_refuse(mut t) }
+    true
+}
+
+/// Whether a change is out that the page no longer waits for. `flight` is the
+/// one it does wait for.
+priv fn media_loose(t: MediaTally, flight: Option<u64>) -> bool {
+    for row in t.out { if flight != .Some(row.token) { return true } }
+    false
+}
+
+/// A fresh reading of `place` left nothing of the draft unsaved.
+priv fn media_read(mut t: MediaTally, place: MediaPlace) {
+    t.out.retain { row => row.place != .Some(place) }
+}
+
+/// Another show or server run: the same numbers name other things there.
+priv fn media_unreadable(mut t: MediaTally) {
+    let rows: Vec<MediaOut> = []
+    for row in t.out { rows.push(MediaOut { token: row.token }) }
+    t.out = move rows
+}
+
+// ---- For the window ------------------------------------------------------
+
+/// Whether a private change may or may not have been made. Valid in every pass,
+/// and after the workers have ended and their pages took what was left.
+priv fn media_changes_uncertain(n: NativeState) -> bool {
+    guest_mount_uncertain(n.guests) || keyframes_port_uncertain(n.keys) || virtual_set_port_uncertain(n.virtual) ||
+        plugin_mount_uncertain(n.plugins) || n.devices.doubt.is_some()
+}
+
+/// It only grows. Compare it with an earlier count.
+priv fn media_changes_refused(n: NativeState) -> u64 {
+    n.guests.tally.refused.saturating_add(n.keys.tally.refused).saturating_add(n.virtual.tally.refused)
+        .saturating_add(n.plugins.tally.refused).saturating_add(n.devices.refused)
+}

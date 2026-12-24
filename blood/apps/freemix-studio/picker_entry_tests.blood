@@ -1,0 +1,27 @@
+namespace freemix_studio_main
+
+test "project picker: only a plain bundle launch or an explicit request opens the picker" {
+    assert studio_bundle_path("/Applications/FreeMix Studio.app/Contents/MacOS/freemix-studio")
+    for path in ["/usr/local/bin/freemix-studio", "/Applications/My FreeMix Studio.app/Contents/MacOS/freemix-studio", ""] {
+        assert !studio_bundle_path(path)
+    }
+    assert studio_picker_request([], false)? is .None && studio_picker_request([], true)? is .Some(r) && r.recent.is_none()
+    assert studio_picker_request(["-psn_0_258"], true)? is .Some(_)
+    for cmd in ["--help", "--window", "--demo", "--project /a.freemix", "project recent", "-psn_0_anything"] {
+        assert studio_picker_request(pc_args(cmd), true)? is .None
+    }
+    assert studio_picker_request(["--projects"], false)? is .Some(r) && r.recent.is_none()
+    assert studio_picker_request(["--projects", "--recent", "/home/Operator One/list.json"], false)? is .Some(r) &&
+        r.recent == .Some("/home/Operator One/list.json")
+}
+
+test "project picker: no implicit grants or ambiguous locations for recent files" {
+    for cmd in ["--projects --native-media", "--projects --recent", "--projects --help", "--projects --recent /a --recent /b"] {
+        assert (try studio_picker_request(pc_args(cmd), false)).is_err()
+    }
+    for path in ["", "/", "r.json", "~/r.json", "/a/../r", "/a//b", "/a/./r", "/a.freEmix/r.json", "/a.freemix", "/a/\nr"] {
+        assert (try studio_picker_request(["--projects", "--recent", path.clone()], false)).is_err()
+        assert (try studio_project_request(["project", "recent", "--recent", path.clone()])).is_err()
+    }
+    assert help_text().contains("--projects [--recent")
+}

@@ -1,7 +1,7 @@
 namespace freemix_studio_main
 
 priv fn npt_state() -> NativeState fails { freemix.desktop.CanvasError } {
-    NativeState { designer: new_designer_state(1_000)?, keys: new_keyframes_port(1), virtual: new_virtual_set_port(1) }
+    NativeState { designer: new_designer_state(1_000)?, keys: new_keyframes_port(1), virtual: new_virtual_set_port(1), author: new_author_state(7) }
 }
 
 priv fn npt_scenes(data: DesignerData) -> NativeFeed {
@@ -27,7 +27,16 @@ test "native pages: every page has its own tags, menu keys and shortcut scope" {
     for i in 0..WINDOW_PAGES.len() { assert !bar_tag(TAG_PAGE + i.to_i64()) && native_tag_page(TAG_PAGE + i.to_i64()).is_none() }
     let menus = native_menus()
     let used: Vec<(str, u64)> = []
-    for i in 0..WINDOW_PAGES.len() { used.push(page_key(i)) }
+    assert menus.len() + NATIVE_FIRST == WINDOW_PAGES.len()
+    for i in 0..WINDOW_PAGES.len() {
+        assert !used.contains(page_key(i))
+        used.push(page_key(i))
+    }
+    for row in guidance_menu() {
+        if row.key.is_empty() { continue }
+        assert !used.contains((row.key.clone(), row.flags))
+        used.push((row.key.clone(), row.flags))
+    }
     for row in input_menu() { if !row.key.is_empty() { used.push((row.key.clone(), row.flags)) } }
     for row in bar_menu() { used.push((row.key.clone(), row.flags)) }
     for i in 0..menus.len() {
@@ -320,4 +329,56 @@ test "native pages: a session without a connection answers a command at once and
         assert feed.answers == l.answers && feed.scenes.is_empty() && feed.cue_index.is_none() && feed.mixer.is_none()
         assert feed.edit_denied.is_some() && feed.audio_denied.is_some() && feed.problem.contains("cannot be read")
     }
+}
+
+test "studio pages: Settings and the authoring pages own their range, one menu and one key, and no scope" {
+    let pages: [WindowPage; 9] = [.Settings, .Grades, .Dsp, .Triggers, .Overlays, .Highlights, .CueAuthor, .MediaLists, .Templates]
+    let menus = native_menus()
+    let keys: Vec<(str, u64)> = []
+    for i in 0..WINDOW_PAGES.len() { keys.push(page_key(i)) }
+    // A page key must not be the key of any command either.
+    for menu in menus { for row in menu.1 { assert row.key.is_empty() || !keys.contains((row.key.clone(), row.flags)) } }
+    for i in 0..pages.len() {
+        let page = pages[i]
+        assert page_index(page) == 20 + i && native_page(page) && native_scope(page).is_none()
+        let first = 2101 + 100 * i.to_i64()
+        for tag in first..=first + 98 { assert native_tag_page(tag) == .Some(page) && tag_page(tag).is_none() }
+        assert native_tag_page(first - 1) != .Some(page) && native_tag_page(first + 99) != .Some(page)
+        let rows = menus[page_index(page) - NATIVE_FIRST].1
+        assert !rows.is_empty() && !(rows.any { row => row.tag < first || row.tag > first + 98 })
+        let key = page_key(page_index(page))
+        assert key.1 == 0x1C0000 && (keys.filter { other => other == key }).len() == 1
+        let name = guide_page_name(page)
+        assert !name.es.is_empty() && name.es != name.en
+    }
+    assert native_tag_page(TPL_LAST + 1).is_none()
+}
+
+test "studio pages: a page and a snapshot exclude each other and every second one" {
+    for i in 20..WINDOW_PAGES.len() {
+        let flag = OUTPUT_PAGE_FLAGS[i]
+        assert t_parse_fails(["--project", "a.freemix", flag.clone(), "${flag}-snapshot", "a.png"].to_vec())
+        assert t_parse_fails(["--project", "a.freemix", flag.clone(), "--outputs"].to_vec())
+        assert t_parse_fails(["--project", "a.freemix", "${flag}-snapshot", "a.png", "--outputs-snapshot", "b.png"].to_vec())
+        assert t_parse_fails([flag.clone()].to_vec())
+    }
+}
+
+test "studio pages: preferences are a full path outside projects, and a refusal never repeats it" {
+    let open = t_options(["--project", "a.freemix", "--settings", "--preferences", "/console/prefs.json"].to_vec())?
+    assert open.preferences == .Some("/console/prefs.json") && open.page == .Settings
+    assert t_options(["--project", "a.freemix", "--settings"].to_vec())?.preferences.is_none()
+    for path in ["private-name.json", "./private-name.json", "/shows/private-name.freemix/prefs.json", "/shows/Private-Name.FREEMIX/prefs.json",
+        "/shows/private-name\nprefs.json", "/shows/../private-name.json", "", "--private-name"] {
+        match (try parse_args(["--project", "a.freemix", "--outputs", "--preferences", path.clone()].to_vec())) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message == PREFERENCES_USAGE,
+        }
+    }
+    // Once, with a value, and only for the Outputs window.
+    assert t_parse_fails(["--project", "a.freemix", "--outputs", "--preferences"].to_vec())
+    assert t_parse_fails(["--project", "a.freemix", "--outputs", "--preferences", "/a.json", "--preferences", "/a.json"].to_vec())
+    assert t_parse_fails(["--project", "a.freemix", "--multiview", "--preferences", "/a.json"].to_vec())
+    assert t_parse_fails(["--demo", "--preferences", "/a.json"].to_vec())
+    assert help_text().contains("  --preferences </absolute/path>")
 }

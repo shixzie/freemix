@@ -1,0 +1,868 @@
+namespace freemix_studio_main
+
+// The Cue Editor page without AppKit (RC-010, RC-017): the saved cue lists, the
+// cue being edited, and the next command. It edits the project and fires
+// nothing: running cues is the Cues page's work.
+//
+// What is typed stays in this window until Save. No sentence of this page
+// repeats it. A draft remembers the cue it was begun on. If that cue changes,
+// Save is off until the operator keeps the draft or discards it. A command
+// whose outcome is unknown is a doubt: only the operator repeats it, with its
+// first key and revision, so that the server does it at most once.
+
+priv const CA_FIRST: i64 = 2701
+priv const CA_REFRESH: i64 = 2701
+priv const CA_LIST_NEW: i64 = 2702
+priv const CA_LIST_RENAME: i64 = 2703
+priv const CA_LIST_EARLIER: i64 = 2704
+priv const CA_LIST_LATER: i64 = 2705
+priv const CA_LIST_REMOVE: i64 = 2706
+priv const CA_NEW: i64 = 2707
+priv const CA_EARLIER: i64 = 2708
+priv const CA_LATER: i64 = 2709
+priv const CA_REMOVE: i64 = 2710
+priv const CA_SAVE: i64 = 2711
+priv const CA_DISCARD: i64 = 2712
+priv const CA_KEEP: i64 = 2713
+priv const CA_STEP_ADD: i64 = 2714
+priv const CA_STEP_REMOVE: i64 = 2715
+priv const CA_STEP_EARLIER: i64 = 2716
+priv const CA_STEP_LATER: i64 = 2717
+priv const CA_BACK: i64 = 2718
+priv const CA_NEXT: i64 = 2719
+/// Choose the cue or step before or after, for the keyboard.
+priv const CA_ABOVE: i64 = 2720
+priv const CA_BELOW: i64 = 2721
+priv const CA_STEP_ABOVE: i64 = 2722
+priv const CA_STEP_BELOW: i64 = 2723
+priv const CA_FOLLOW: i64 = 2724
+priv const CA_ON: i64 = 2725
+priv const CA_REPEAT: i64 = 2726
+priv const CA_DISMISS: i64 = 2727
+priv const CA_ROW: i64 = 2731
+priv const CA_STEP_ROW: i64 = 2751
+priv const CA_ROWS: u64 = 8
+priv const CA_LAST: i64 = 2799
+
+priv const CA_AGAIN_MS: u64 = 4_000
+/// Longer than the bridge's own limit, so that the page hears it from there.
+priv const CA_WAIT_MS: u64 = 12_000
+
+/// A list of the show. `saved` is false for one that the project lacks.
+@derive(Eq)
+priv struct CaList { list: u64, name: str, cues: u64, saved: bool }
+
+/// One whole definition.
+@derive(Eq)
+priv struct CaSheet { list: u64, name: str, cues: Vec<freemix.protocol.CueEditCue>, unavailable: Option<str> = .None, busy: Option<u64> = .None }
+
+/// What the page knows of the server.
+priv struct CaData {
+    online: bool = false
+    /// Counts broken connections, so that a short break is not missed.
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    /// Why there is no session or no reading.
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    /// False while a change that is known of has not been read yet.
+    current: bool = false
+    /// The newest revision that changed nothing of what is here.
+    revision: u64 = 0
+    lists: Vec<CaList> = []
+    sheet: Option<CaSheet> = .None
+    /// Cues that are switched off for running. Nothing here can change that.
+    off: Vec<u64> = []
+}
+
+/// Send it once, now. `again` is the operator's own repeat of a command.
+@derive(Eq)
+priv struct CaOrder { token: u64, command: freemix.protocol.CueEditCommand, revision: u64, again: bool = false }
+
+@derive(Eq, Show)
+priv enum CaOutcome {
+    Accepted { revision: u64 }
+    /// Nothing was done, because the show changed first.
+    Stale
+    /// `issue` is the daemon's code. Its message is never shown.
+    Refused { issue: str }
+    /// It never left this Mac.
+    Unsent
+    /// It may have been done.
+    Unknown
+}
+
+priv struct CaFlight { order: CaOrder, server: freemix.protocol.ServerIdentity, at_ms: u64 }
+
+/// What the lists say about a doubt.
+@derive(Copy, Eq, Show)
+priv enum CaVerdict { Reading, Done, Open, Gone }
+
+/// Between the draft and what is saved now.
+@derive(Copy, Eq, Show)
+priv enum CaClash { Clear, Changed, CueGone, ListGone }
+
+/// An unsaved cue. `cue` is 0 for a new one, which goes behind `after`.
+priv struct CaDraft { cue: u64, base: Option<freemix.protocol.CueEditCue>, after: u64, form: CaForm }
+
+/// A list name that was typed, and the saved one it was typed over.
+@derive(Eq)
+priv struct CaName { text: str, base: str }
+
+/// What was on screen when a control was pressed.
+@derive(Eq)
+priv struct CaSeen { epoch: u64 = 0, stamp: u64 = 0, list: u64 = 0, cue: u64 = 0, step: u64 = 0, rows: Vec<u64> = [] }
+
+// An accepted command, until the lists show it.
+priv struct CaOwn { revision: u64, command: freemix.protocol.CueEditCommand }
+
+priv struct CaState {
+    online: bool = false
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    now_ms: u64 = 0
+    // Never starts over: a token names a retry key.
+    tokens: u64 = 0
+    flight: Option<CaFlight> = .None
+    doubt: Option<CaFlight> = .None
+    own: Option<CaOwn> = .None
+
+    lists: Vec<CaList> = []
+    sheet: Option<CaSheet> = .None
+    // Another number whenever a definition on screen changed.
+    stamp: u64 = 0
+    list: u64 = 0
+    cue: u64 = 0
+    page: u64 = 0
+    step: u64 = 0
+    draft: Option<CaDraft> = .None
+    name: Option<CaName> = .None
+
+    // A control that was pressed once, what it was for, and until when the
+    // second press counts.
+    again: i64 = 0
+    again_for: CaSeen = CaSeen {}
+    again_until: u64 = 0
+    // Until then, closing the window again goes through.
+    leave_until: u64 = 0
+    leave: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    warn: bool = false
+}
+
+priv fn ca_text(en: str, es: str) -> freemix.ui.GuideText { freemix.ui.guide_text(en, es) }
+
+priv fn ca_fine() -> freemix.ui.GuideText { ca_text("", "") }
+
+priv fn ca_say(mut s: CaState, text: freemix.ui.GuideText, warn: bool = true) {
+    s.note = text.clone()
+    s.warn = warn
+}
+
+priv fn ca_calm(mut s: CaState) {
+    s.again = 0
+    s.again_for = CaSeen {}
+    s.again_until = 0
+}
+
+priv fn ca_editor(role: Option<freemix.protocol.Role>) -> bool { if role is .Some(r) { freemix.protocol.cue_edit_allows(r, false) } else { false } }
+
+// ---- What is chosen ------------------------------------------------------
+
+priv fn ca_cues(s: CaState) -> Vec<freemix.protocol.CueEditCue> { if s.sheet is .Some(sheet) { sheet.cues.clone() } else { [] } }
+
+priv fn ca_place(s: CaState, cue: u64) -> Option<u64> {
+    let .Some(sheet) = s.sheet else { return .None }
+    for i in 0..sheet.cues.len() { if sheet.cues[i].id == cue { return .Some(i) } }
+    .None
+}
+
+priv fn ca_cue(s: CaState, cue: u64) -> Option<freemix.protocol.CueEditCue> {
+    let .Some(at) = ca_place(s, cue) else { return .None }
+    ca_cues(s).get_cloned(at)
+}
+
+priv fn ca_list_place(lists: Vec<CaList>, list: u64) -> Option<u64> {
+    for i in 0..lists.len() { if lists[i].list == list { return .Some(i) } }
+    .None
+}
+
+priv fn ca_rows(s: CaState) -> Vec<freemix.protocol.CueEditCue> {
+    let out: Vec<freemix.protocol.CueEditCue> = []
+    let all = ca_cues(s)
+    for i in 0..all.len() { if i / CA_ROWS == s.page { out.push(all[i].clone()) } }
+    out
+}
+
+priv fn ca_last_page(s: CaState) -> u64 { title_desk_last_page(ca_cues(s).len(), CA_ROWS) }
+
+/// What the fields show: the unsaved cue, or the chosen one.
+priv fn ca_shown(s: CaState) -> Option<CaForm> {
+    if s.draft is .Some(draft) { return .Some(draft.form.clone()) }
+    let .Some(cue) = ca_cue(s, s.cue) else { return .None }
+    .Some(ca_form(cue))
+}
+
+priv fn ca_steps(s: CaState) -> Vec<CaStep> { if ca_shown(s) is .Some(form) { form.steps.clone() } else { [] } }
+
+priv fn ca_step(s: CaState) -> Option<CaStep> { ca_steps(s).get_cloned(s.step) }
+
+priv fn ca_list_name(s: CaState) -> str {
+    if s.name is .Some(typed) { return typed.text.clone() }
+    if s.sheet is .Some(sheet) { sheet.name.clone() } else { "" }
+}
+
+priv fn ca_seen(s: CaState) -> CaSeen {
+    CaSeen { epoch: s.epoch, stamp: s.stamp, list: s.list, cue: s.cue, step: s.step, rows: ca_rows(s).map { cue => cue.id } }
+}
+
+priv fn ca_list_gone(s: CaState) -> bool { s.list != 0 && ca_list_place(s.lists, s.list).is_none() }
+
+priv fn ca_clash(s: CaState) -> CaClash {
+    if s.own.is_some() { return .Clear }
+    if (s.draft.is_some() || s.name.is_some()) && ca_list_gone(s) { return .ListGone }
+    let .Some(sheet) = s.sheet else { return .Clear }
+    if s.name is .Some(typed) && typed.base != sheet.name { return .Changed }
+    let .Some(draft) = s.draft else { return .Clear }
+    if draft.cue == 0 { return .Clear }
+    let .Some(cue) = ca_cue(s, draft.cue) else { return .CueGone }
+    if draft.base == .Some(cue) { .Clear } else { .Changed }
+}
+
+// Chooses a saved cue and turns to its page.
+priv fn ca_pick(mut s: CaState, cue: u64) {
+    if s.cue != cue { s.step = 0 }
+    s.cue = cue
+    if ca_place(s, cue) is .Some(at) { s.page = at / CA_ROWS }
+    ca_calm(mut s)
+}
+
+priv fn ca_pick_first(mut s: CaState) {
+    let cues = ca_cues(s)
+    ca_pick(mut s, if cues.is_empty() { 0 } else { cues[0].id })
+}
+
+// Leaves the list for another one, which has yet to be read.
+priv fn ca_open(mut s: CaState, list: u64) {
+    s.list = list
+    s.sheet = .None
+    s.cue = 0
+    s.page = 0
+    s.step = 0
+    s.stamp += 1
+    ca_calm(mut s)
+}
+
+priv fn ca_choose_list(mut s: CaState, list: u64) {
+    if list == s.list || ca_list_place(s.lists, list).is_none() { return }
+    if s.draft.is_some() || s.name.is_some() { return ca_say(mut s, ca_unsaved_first()) }
+    // What is out or in doubt is settled on its own list.
+    if s.flight.is_some() || s.own.is_some() || s.doubt.is_some() { return ca_say(mut s, ca_text("Settle the last change first.", "Resuelve antes el último cambio.")) }
+    ca_open(mut s, list)
+    ca_say(mut s, ca_fine())
+}
+
+// ---- Typing --------------------------------------------------------------
+
+/// Takes the cue's fields as they stand. Sends nothing.
+priv fn ca_type(mut s: CaState, data: CaData, form: CaForm) {
+    let .Some(old) = ca_shown(s) else { return }
+    if form == old || !ca_form_off(s, data).en.is_empty() { return }
+    // The second press was for what was there before.
+    ca_calm(mut s)
+    if s.draft.clone() is .Some(draft) {
+        let same = draft.base is .Some(base) && ca_form(base) == form
+        if same { s.draft = .None } else { s.draft = .Some(CaDraft { form: form.clone(), ..draft }) }
+        return
+    }
+    let .Some(cue) = ca_cue(s, s.cue) else { return }
+    s.draft = .Some(CaDraft { cue: s.cue, base: .Some(cue), after: 0, form: form.clone() })
+}
+
+/// Takes the chosen step's fields as they stand.
+priv fn ca_type_step(mut s: CaState, data: CaData, step: CaStep) {
+    let .Some(form) = ca_shown(s) else { return }
+    if s.step >= form.steps.len() { return }
+    form.steps[s.step] = step.clone()
+    ca_type(mut s, data, form)
+}
+
+priv fn ca_type_name(mut s: CaState, data: CaData, text: str) {
+    if text == ca_list_name(s) || !ca_name_off(s, data).en.is_empty() { return }
+    ca_calm(mut s)
+    let base = if s.sheet is .Some(sheet) { sheet.name.clone() } else { "" }
+    if s.name is .Some(typed) { base = typed.base.clone() }
+    s.name = if text == base { .None } else { .Some(CaName { text: text.clone(), base }) }
+}
+
+/// Whether leaving would lose what was typed.
+priv fn ca_unsaved(s: CaState) -> bool { s.draft.is_some() || s.name.is_some() }
+
+// ---- Following the server ------------------------------------------------
+
+// Everything the server said, and all that was made of it.
+priv fn ca_blank(mut s: CaState) {
+    s.lists = []
+    s.own = .None
+    s.draft = .None
+    s.name = .None
+    ca_open(mut s, 0)
+}
+
+priv fn ca_unsure(mut s: CaState) {
+    let .Some(flight) = s.flight.take() else { return }
+    s.doubt = .Some(flight)
+    ca_say(mut s, ca_fine())
+}
+
+// What an accepted command did is on screen now, so its draft may go.
+priv fn ca_settle(mut s: CaState, command: freemix.protocol.CueEditCommand) {
+    match command {
+        .AddCue { cue, .. } | .ReplaceCue { cue, .. } => {
+            s.draft = .None
+            ca_pick(mut s, cue.id)
+        }
+        .Create { .. } | .Rename { .. } => s.name = .None,
+        _ => {}
+    }
+}
+
+priv fn ca_follow_sheet(mut s: CaState, sheet: CaSheet) {
+    let same = s.sheet is .Some(old) && old.name == sheet.name && old.cues == sheet.cues
+    let at = ca_place(s, s.cue)
+    s.sheet = .Some(sheet.clone())
+    if same { return }
+    s.stamp += 1
+    ca_calm(mut s)
+    if s.draft.clone() is .Some(draft) && draft.cue != 0 && ca_cue(s, draft.cue) is .Some(now) && ca_form(now) == draft.form { s.draft = .None }
+    if s.name is .Some(typed) && typed.text == sheet.name { s.name = .None }
+    if s.draft.is_some() { return }
+    if ca_place(s, s.cue).is_some() {
+        let cue = s.cue
+        ca_pick(mut s, cue)
+    } else if at is .Some(gone) && !sheet.cues.is_empty() {
+        // The neighbour of a cue that was removed.
+        ca_pick(mut s, sheet.cues[std.num.min(gone, sheet.cues.len() - 1)].id)
+    } else { ca_pick_first(mut s) }
+    s.step = std.num.min(s.step, ca_steps(s).len().saturating_sub(1))
+}
+
+priv fn ca_follow(mut s: CaState, data: CaData) {
+    if s.own is .Some(own) && data.current && data.revision < own.revision { return }
+    if s.lists != data.lists {
+        s.lists = data.lists.clone()
+        ca_calm(mut s)
+    }
+    let mine: Option<freemix.protocol.CueEditCommand> = .None
+    if data.current && s.own.take() is .Some(own) { mine = .Some(own.command.clone()) }
+    if mine is .Some(command) && command is .Create { .. } | .Remove { .. } { ca_settle(mut s, command) }
+    if ca_list_gone(s) || (s.list == 0 && !s.lists.is_empty()) {
+        // An own new list is on its way, and a draft stays with its list.
+        if s.own.is_some() || ca_unsaved(s) || s.doubt.is_some() { return }
+        let removed = mine is .Some(command) && command is .Remove { .. }
+        if s.list != 0 && !removed { ca_say(mut s, ca_text("Somebody removed the list that was open.", "Alguien quitó la lista que estaba abierta.")) }
+        ca_open(mut s, if s.lists.is_empty() { 0 } else { s.lists[0].list })
+    }
+    if data.sheet is .Some(sheet) && sheet.list == s.list {
+        let missing = s.cue != 0 && mine.is_none() && s.draft.is_none() && s.sheet.is_some()
+        let cue = s.cue
+        ca_follow_sheet(mut s, sheet)
+        if missing && ca_place(s, cue).is_none() { ca_say(mut s, ca_text("Somebody removed the chosen cue.", "Alguien quitó el cue elegido.")) }
+    }
+    if mine is .Some(command) { ca_settle(mut s, command) }
+}
+
+/// Follows the server. Call once per pass, before anything else. It never
+/// makes a command.
+priv fn ca_sync(mut s: CaState, data: CaData, now_ms: u64) {
+    s.now_ms = now_ms
+    if s.epoch != data.epoch || (s.online && !data.online) {
+        ca_unsure(mut s)
+        ca_calm(mut s)
+    }
+    s.online = data.online
+    s.epoch = data.epoch
+    if data.role.is_some() && data.role != s.role {
+        ca_calm(mut s)
+        if !ca_editor(data.role) {
+            // Whoever may not read definitions keeps nothing of them here.
+            let lost = ca_unsaved(s)
+            ca_blank(mut s)
+            s.flight = .None
+            s.doubt = .None
+            ca_say(mut s, if lost { ca_text("Your role may not edit cues now, so the unsaved text was dropped.", "Tu rol ya no puede editar cues, así que se descartó lo que estaba sin guardar.") } else { ca_fine() })
+        }
+        s.role = data.role
+    }
+    if s.again != 0 && now_ms >= s.again_until { ca_calm(mut s) }
+    if s.leave_until != 0 && now_ms >= s.leave_until {
+        s.leave_until = 0
+        s.leave = ca_fine()
+    }
+    let late = s.flight is .Some(flight) && now_ms.saturating_sub(flight.at_ms) >= CA_WAIT_MS
+    if late { ca_unsure(mut s) }
+    // While offline the last reading stays on screen, but nothing acts on it.
+    if !data.online || !ca_editor(s.role) { return }
+    let .Some(server) = data.server else { return }
+    if s.server is .Some(old) && !plugin_desk_home(old, server) {
+        // Numbers of another show mean nothing in this one.
+        let lost = ca_unsaved(s)
+        ca_blank(mut s)
+        if lost { ca_say(mut s, ca_text("This is another show now, so the unsaved text was dropped.", "Es otro proyecto, así que se descartó lo que estaba sin guardar.")) }
+    }
+    s.server = .Some(server.clone())
+    // Before the first reading an empty list of lists says nothing.
+    if data.current || !data.lists.is_empty() { ca_follow(mut s, data) }
+    s.page = std.num.min(s.page, ca_last_page(s))
+}
+
+// ---- Doubt ---------------------------------------------------------------
+
+priv fn ca_done(s: CaState, command: freemix.protocol.CueEditCommand) -> bool {
+    match command {
+        .Create { definition, .. } => ca_list_place(s.lists, definition.list) is .Some(at) && s.lists[at].name == definition.name,
+        .Rename { name, .. } => s.sheet is .Some(sheet) && sheet.name == name,
+        .Replace { definition } => s.sheet is .Some(sheet) && sheet.name == definition.name && sheet.cues == definition.cues,
+        .AddCue { cue, .. } | .ReplaceCue { cue, .. } => ca_cue(s, cue.id) == .Some(cue.clone()),
+        .MoveCue { cue, index, .. } => ca_place(s, cue) == .Some(index.to_u64()),
+        .RemoveCue { cue, .. } => ca_place(s, cue).is_none(),
+        .Remove { list } => ca_list_place(s.lists, list).is_none(),
+        .Reorder { lists } => (s.lists.map { row => row.list }) == lists,
+    }
+}
+
+priv fn ca_verdict(s: CaState, data: CaData) -> CaVerdict {
+    let .Some(doubt) = s.doubt else { return .Reading }
+    if !data.online || !data.current { return .Reading }
+    if data.server is .Some(server) && !plugin_desk_home(server, doubt.server) { return .Gone }
+    let command = doubt.order.command
+    let inside = !(command is .Create { .. } | .Remove { .. } | .Reorder { .. })
+    if inside && ca_list_gone(s) { return .Gone }
+    if inside && s.sheet.is_none() { return .Reading }
+    if ca_done(s, command) { .Done } else { .Open }
+}
+
+/// Why the command in doubt cannot be repeated, or nothing.
+priv fn ca_repeat_off(s: CaState, data: CaData) -> freemix.ui.GuideText {
+    if s.flight.is_some() { return ca_waiting() }
+    if s.doubt.is_none() { return ca_text("No change is in doubt.", "Ningún cambio está en duda.") }
+    if !ca_editor(s.role) { return ca_needs_editor() }
+    match ca_verdict(s, data) {
+        .Reading => ca_reading(),
+        .Gone => ca_text("The show or the list was replaced. Dismiss this change.", "El proyecto o la lista se reemplazó. Olvida este cambio."),
+        _ => ca_fine(),
+    }
+}
+
+// ---- Why something is off ------------------------------------------------
+
+/// Why nothing can be typed or decided now, or nothing. A reading under way
+/// does not count: it must not take the cursor out of a field.
+priv fn ca_held(s: CaState, data: CaData) -> freemix.ui.GuideText {
+    if data.role.is_some() && !ca_editor(data.role) { return ca_needs_editor() }
+    if !data.online { return if data.problem.en.is_empty() { ca_text("Waiting for the server.", "Esperando al servidor.") } else { data.problem.clone() } }
+    if s.flight.is_some() { return ca_waiting() }
+    if s.doubt.is_some() { return ca_text("Repeat or dismiss the last change first.", "Repite u olvida antes el último cambio.") }
+    if s.own.is_some() { return ca_reading() }
+    ca_fine()
+}
+
+/// Why no command can be made from what is on screen, or nothing.
+priv fn ca_blocked(s: CaState, data: CaData) -> freemix.ui.GuideText {
+    let why = ca_held(s, data)
+    if !why.en.is_empty() { return why }
+    if !data.problem.en.is_empty() { return data.problem.clone() }
+    if !data.current { return ca_reading() }
+    ca_fine()
+}
+
+/// Why the list's name takes no typing, or nothing.
+priv fn ca_name_off(s: CaState, data: CaData) -> freemix.ui.GuideText {
+    let why = ca_held(s, data)
+    if why.en.is_empty() && ca_clash(s) != .Clear { ca_clash_text(ca_clash(s)) } else { why }
+}
+
+/// Why the cue's fields take no typing, or nothing.
+priv fn ca_form_off(s: CaState, data: CaData) -> freemix.ui.GuideText {
+    let why = ca_name_off(s, data)
+    if !why.en.is_empty() { return why }
+    if ca_shown(s).is_none() { return ca_text("Choose a cue, or press New cue.", "Elige un cue o pulsa Nuevo cue.") }
+    ca_fine()
+}
+
+// Why the open list takes no new, moved or changed cues, or nothing.
+priv fn ca_sheet_off(s: CaState) -> freemix.ui.GuideText {
+    let .Some(sheet) = s.sheet else {
+        if ca_list_place(s.lists, s.list) is .Some(at) && !s.lists[at].saved { return ca_reason("unsaved_list") }
+        return if s.lists.is_empty() { ca_text("There is no cue list. Type a name and press New list.", "No hay listas de cues. Escribe un nombre y pulsa Nueva lista.") } else { ca_reading() }
+    }
+    if sheet.busy is .Some(list) { return ca_text("Cue list ${list} is running. Stop it on the Cues page first.", "La lista de cues ${list} está en marcha. Detenla antes en la página Cues.") }
+    ca_fine()
+}
+
+priv fn ca_free_list(lists: Vec<CaList>) -> Option<u64> {
+    if lists.len() >= freemix.protocol.MAX_CUE_LISTS { return .None }
+    let id: u64 = 1
+    while ca_list_place(lists, id).is_some() { id += 1 }
+    .Some(id)
+}
+
+priv fn ca_free_cue(s: CaState) -> Option<u64> {
+    if ca_cues(s).len() >= freemix.protocol.MAX_CUES { return .None }
+    let id: u64 = 1
+    while ca_place(s, id).is_some() { id += 1 }
+    .Some(id)
+}
+
+priv fn ca_err(why: freemix.ui.GuideText) -> Result<freemix.protocol.CueEditCommand, freemix.ui.GuideText> { .Err(why.clone()) }
+
+// The commands about whole lists.
+priv fn ca_plan_list(s: CaState, tag: i64) -> Result<freemix.protocol.CueEditCommand, freemix.ui.GuideText> {
+    if s.draft.is_some() { return ca_err(ca_unsaved_first()) }
+    if tag == CA_LIST_NEW || tag == CA_LIST_RENAME {
+        let .Some(typed) = s.name else { return ca_err(ca_text("Type the list's new name first.", "Escribe antes el nombre nuevo de la lista.")) }
+        let name = match ca_name_read(typed.text) { .Ok(text) => text.clone(), .Err(why) => return .Err(why.clone()) }
+        if tag == CA_LIST_NEW {
+            let .Some(list) = ca_free_list(s.lists) else { return ca_err(ca_text("The show holds no more than 8 cue lists.", "El proyecto admite 8 listas de cues como máximo.")) }
+            return .Ok(.Create { definition: freemix.protocol.CueEditList { list, name, cues: [] }, index: .None })
+        }
+        if ca_clash(s) != .Clear { return ca_err(ca_clash_text(ca_clash(s))) }
+        let .Some(sheet) = s.sheet else { return ca_err(ca_sheet_off(s)) }
+        if sheet.name == name { return ca_err(ca_text("The list has this name already.", "La lista ya tiene este nombre.")) }
+        return .Ok(.Rename { list: s.list, name })
+    }
+    if s.name.is_some() { return ca_err(ca_unsaved_first()) }
+    let .Some(at) = ca_list_place(s.lists, s.list) else { return ca_err(ca_text("Choose a list first.", "Elige antes una lista.")) }
+    if tag == CA_LIST_REMOVE {
+        let why = ca_sheet_off(s)
+        return if why.en.is_empty() { .Ok(.Remove { list: s.list }) } else { ca_err(why) }
+    }
+    let lists = s.lists.map { row => row.list }
+    let to = if tag == CA_LIST_EARLIER { at.saturating_sub(1) } else { std.num.min(at + 1, lists.len() - 1) }
+    if to == at { return ca_err(ca_text("The list is at the end already.", "La lista ya está en el extremo.")) }
+    lists[at] = lists[to]
+    lists[to] = s.list
+    .Ok(.Reorder { lists })
+}
+
+/// The command behind a control, or why it is off.
+priv fn ca_plan(s: CaState, data: CaData, tag: i64) -> Result<freemix.protocol.CueEditCommand, freemix.ui.GuideText> {
+    let why = ca_blocked(s, data)
+    if !why.en.is_empty() { return ca_err(why) }
+    if tag >= CA_LIST_NEW && tag <= CA_LIST_REMOVE { return ca_plan_list(s, tag) }
+    if tag != CA_SAVE && s.draft.is_some() { return ca_err(ca_unsaved_first()) }
+    if tag == CA_SAVE && s.draft.is_none() { return ca_err(ca_text("There is no unsaved cue.", "No hay ningún cue sin guardar.")) }
+    if ca_clash(s) != .Clear { return ca_err(ca_clash_text(ca_clash(s))) }
+    why = ca_sheet_off(s)
+    if !why.en.is_empty() { return ca_err(why) }
+    let list = s.list
+    if tag == CA_SAVE {
+        let .Some(draft) = s.draft else { return ca_err(ca_fine()) }
+        let id = draft.cue
+        if id == 0 {
+            let .Some(free) = ca_free_cue(s) else { return ca_err(ca_full()) }
+            id = free
+        }
+        let cue = match ca_cue_read(draft.form, id) { .Ok(made) => made.clone(), .Err(bad) => return .Err(bad.clone()) }
+        if draft.cue != 0 {
+            if draft.base == .Some(cue.clone()) { return ca_err(ca_text("This cue is saved already.", "Este cue ya está guardado.")) }
+            return .Ok(.ReplaceCue { list, cue })
+        }
+        let index: Option<u32> = .None
+        if ca_place(s, draft.after) is .Some(at) { index = .Some((at + 1).to_u32()) }
+        return .Ok(.AddCue { list, cue, index })
+    }
+    let .Some(at) = ca_place(s, s.cue) else { return ca_err(ca_text("Choose a cue first.", "Elige antes un cue.")) }
+    match tag {
+        CA_REMOVE => .Ok(.RemoveCue { list, cue: s.cue }),
+        CA_EARLIER => if at == 0 { ca_err(ca_text("This cue is the first already.", "Este cue ya es el primero.")) } else { .Ok(.MoveCue { list, cue: s.cue, index: (at - 1).to_u32() }) },
+        CA_LATER => if at + 1 >= ca_cues(s).len() { ca_err(ca_text("This cue is the last already.", "Este cue ya es el último.")) } else { .Ok(.MoveCue { list, cue: s.cue, index: (at + 1).to_u32() }) },
+        _ => ca_err(ca_text("Not available now.", "No disponible ahora.")),
+    }
+}
+
+/// Why a control does nothing now, or nothing when it works.
+priv fn ca_off(s: CaState, data: CaData, tag: i64) -> freemix.ui.GuideText {
+    let edge = ca_text("There is nothing more that way.", "No hay nada más en ese sentido.")
+    let steps = ca_steps(s).len()
+    if tag >= CA_ROW && tag < CA_ROW + CA_ROWS.to_i64() {
+        if (tag - CA_ROW).to_u64() >= ca_rows(s).len() { return ca_text("There is no such cue.", "No existe ese cue.") }
+        return if s.draft.is_some() { ca_unsaved_first() } else { ca_fine() }
+    }
+    if tag >= CA_STEP_ROW && tag < CA_STEP_ROW + CA_ROWS.to_i64() {
+        return if ca_step_at(s, tag) < steps { ca_fine() } else { ca_text("There is no such step.", "No existe ese paso.") }
+    }
+    match tag {
+        CA_REFRESH => ca_fine(),
+        CA_BACK => if s.page == 0 { edge } else { ca_fine() },
+        CA_NEXT => if s.page >= ca_last_page(s) { edge } else { ca_fine() },
+        CA_ABOVE | CA_BELOW => {
+            if s.draft.is_some() { return ca_unsaved_first() }
+            let .Some(at) = ca_place(s, s.cue) else { return edge }
+            let more = if tag == CA_ABOVE { at > 0 } else { at + 1 < ca_cues(s).len() }
+            if more { ca_fine() } else { edge }
+        }
+        CA_STEP_ABOVE => if s.step == 0 || steps == 0 { edge } else { ca_fine() },
+        CA_STEP_BELOW => if s.step + 1 >= steps { edge } else { ca_fine() },
+        CA_NEW => {
+            let why = ca_held(s, data)
+            if why.en.is_empty() && s.draft.is_some() { why = ca_unsaved_first() }
+            if why.en.is_empty() && s.sheet.is_none() { why = ca_sheet_off(s) }
+            if why.en.is_empty() && ca_free_cue(s).is_none() { ca_full() } else { why }
+        }
+        CA_DISCARD => if !ca_unsaved(s) { ca_text("Nothing is unsaved.", "No hay nada sin guardar.") } else if s.flight.is_some() || s.own.is_some() { ca_waiting() } else { ca_fine() },
+        CA_KEEP => {
+            let why = ca_blocked(s, data)
+            if !why.en.is_empty() { return why }
+            match ca_clash(s) {
+                .Clear => ca_text("Your changes have no conflict.", "Tus cambios no tienen ningún conflicto."),
+                .ListGone => ca_clash_text(.ListGone),
+                _ => ca_fine(),
+            }
+        }
+        CA_FOLLOW => ca_form_off(s, data),
+        CA_STEP_ADD => {
+            let why = ca_form_off(s, data)
+            if why.en.is_empty() && steps >= freemix.protocol.MAX_CUE_ACTIONS { ca_text("A cue holds up to 16 steps.", "Un cue admite hasta 16 pasos.") } else { why }
+        }
+        CA_STEP_REMOVE | CA_STEP_EARLIER | CA_STEP_LATER | CA_ON => {
+            let why = ca_form_off(s, data)
+            if !why.en.is_empty() { return why }
+            let .Some(step) = ca_step(s) else { return ca_text("Choose a step first.", "Elige antes un paso.") }
+            if tag == CA_STEP_EARLIER && s.step == 0 { return edge }
+            if tag == CA_STEP_LATER && s.step + 1 >= steps { return edge }
+            if tag == CA_ON && !ca_switched(step.kind) { return ca_text("This step has no switch.", "Este paso no tiene interruptor.") }
+            ca_fine()
+        }
+        CA_REPEAT => ca_repeat_off(s, data),
+        CA_DISMISS => if s.doubt.is_none() { ca_text("No change is in doubt.", "Ningún cambio está en duda.") } else if ca_verdict(s, data) == .Reading { ca_reading() } else { ca_fine() },
+        _ => if ca_plan(s, data, tag) is .Err(why) { why.clone() } else { ca_fine() },
+    }
+}
+
+priv fn ca_enabled(s: CaState, data: CaData, tag: i64) -> bool { ca_off(s, data, tag).en.is_empty() }
+
+// ---- Presses -------------------------------------------------------------
+
+/// The step of a row. The rows follow the chosen step from page to page.
+priv fn ca_step_at(s: CaState, tag: i64) -> u64 { s.step / CA_ROWS * CA_ROWS + (tag - CA_STEP_ROW).to_u64() }
+
+/// Works whatever has changed since it was painted: it takes something back,
+/// or changes only what is shown here.
+priv fn ca_always(tag: i64) -> bool { tag == CA_DISCARD || tag == CA_DISMISS || tag == CA_REPEAT || tag == CA_BACK || tag == CA_NEXT }
+
+// Changes the steps of the draft. Sends nothing.
+priv fn ca_step_edit(mut s: CaState, data: CaData, tag: i64) {
+    let .Some(form) = ca_shown(s) else { return }
+    let to = s.step
+    match tag {
+        CA_STEP_ADD => {
+            // Behind the chosen one.
+            to = if form.steps.is_empty() { 0 } else { s.step + 1 }
+            let next: Vec<CaStep> = []
+            for i in 0..form.steps.len() {
+                if i == to { next.push(CaStep {}) }
+                next.push(form.steps[i].clone())
+            }
+            if to >= form.steps.len() { next.push(CaStep {}) }
+            form.steps = next
+        }
+        CA_STEP_REMOVE => {
+            let next: Vec<CaStep> = []
+            for i in 0..form.steps.len() { if i != s.step { next.push(form.steps[i].clone()) } }
+            form.steps = next
+            to = std.num.min(s.step, form.steps.len().saturating_sub(1))
+        }
+        _ => {
+            to = if tag == CA_STEP_EARLIER { s.step - 1 } else { s.step + 1 }
+            let moved = form.steps[s.step].clone()
+            form.steps[s.step] = form.steps[to].clone()
+            form.steps[to] = moved
+        }
+    }
+    ca_type(mut s, data, form)
+    s.step = to
+}
+
+// The draft now stands against what is saved.
+priv fn ca_keep(mut s: CaState) {
+    if s.draft.clone() is .Some(draft) {
+        if ca_cue(s, draft.cue) is .Some(cue) { draft.base = .Some(cue) } else {
+            // Its cue is gone, so it becomes a new one.
+            draft.cue = 0
+            draft.base = .None
+        }
+        s.draft = .Some(draft)
+    }
+    if s.name.clone() is .Some(typed) && s.sheet is .Some(sheet) { s.name = .Some(CaName { text: typed.text, base: sheet.name.clone() }) }
+    ca_say(mut s, ca_text("Your changes are kept over the ones that were saved meanwhile. Save sends them.", "Tus cambios se conservan frente a los guardados entretanto. Guardar los envía."), false)
+}
+
+// Controls that only change what is shown, chosen or typed here.
+priv fn ca_local(mut s: CaState, data: CaData, tag: i64, seen: CaSeen) -> bool {
+    if tag >= CA_ROW && tag < CA_ROW + CA_ROWS.to_i64() {
+        if seen.rows.get_cloned((tag - CA_ROW).to_u64()) is .Some(cue) { ca_pick(mut s, cue) }
+        ca_say(mut s, ca_fine())
+        return true
+    }
+    if tag >= CA_STEP_ROW && tag < CA_STEP_ROW + CA_ROWS.to_i64() {
+        s.step = ca_step_at(s, tag)
+        return true
+    }
+    match tag {
+        CA_BACK => s.page = s.page.saturating_sub(1),
+        CA_NEXT => s.page += 1,
+        CA_ABOVE | CA_BELOW => {
+            let at = ca_place(s, s.cue) ?? 0
+            if ca_cues(s).get_cloned(if tag == CA_ABOVE { at - 1 } else { at + 1 }) is .Some(cue) { ca_pick(mut s, cue.id) }
+        }
+        CA_STEP_ABOVE => s.step = s.step.saturating_sub(1),
+        CA_STEP_BELOW => s.step += 1,
+        CA_NEW => {
+            s.draft = .Some(CaDraft { cue: 0, base: .None, after: s.cue, form: CaForm { steps: [CaStep {}] } })
+            s.step = 0
+            ca_say(mut s, ca_fine())
+        }
+        CA_DISCARD => {
+            s.draft = .None
+            s.name = .None
+            ca_say(mut s, ca_fine())
+            if ca_place(s, s.cue).is_none() { ca_pick_first(mut s) }
+            s.step = std.num.min(s.step, ca_steps(s).len().saturating_sub(1))
+        }
+        CA_KEEP => ca_keep(mut s),
+        CA_FOLLOW => {
+            let .Some(form) = ca_shown(s) else { return true }
+            form.follow = !form.follow
+            ca_type(mut s, data, form)
+        }
+        CA_ON => {
+            let .Some(step) = ca_step(s) else { return true }
+            step.on = !step.on
+            ca_type_step(mut s, data, step)
+        }
+        CA_STEP_ADD | CA_STEP_REMOVE | CA_STEP_EARLIER | CA_STEP_LATER => ca_step_edit(mut s, data, tag),
+        CA_DISMISS => {
+            let done = ca_verdict(s, data) == .Done
+            if s.doubt.take() is .Some(doubt) && done { ca_settle(mut s, doubt.order.command) }
+            ca_say(mut s, ca_fine())
+        }
+        _ => return false,
+    }
+    true
+}
+
+priv fn ca_launch(mut s: CaState, order: CaOrder, server: freemix.protocol.ServerIdentity) -> Option<CaOrder> {
+    s.flight = .Some(CaFlight { order: order.clone(), server: server.clone(), at_ms: s.now_ms })
+    ca_say(mut s, ca_fine())
+    .Some(order.clone())
+}
+
+/// Presses a control of the picture the operator saw. Hand the result over at
+/// once. Refresh is the host's to do.
+priv fn ca_press(mut s: CaState, data: CaData, tag: i64, seen: CaSeen) -> Option<CaOrder> {
+    let (again, again_for) = (s.again, s.again_for.clone())
+    ca_calm(mut s)
+    if tag == CA_REFRESH { return .None }
+    let now = ca_seen(s)
+    if !ca_always(tag) && (seen.epoch != now.epoch || seen.stamp != now.stamp || seen.list != now.list || seen.cue != now.cue) {
+        ca_say(mut s, ca_text("The cues changed. Look again before pressing.", "Los cues cambiaron. Revisa antes de pulsar."))
+        return .None
+    }
+    let why = ca_off(s, data, tag)
+    if !why.en.is_empty() {
+        ca_say(mut s, why)
+        return .None
+    }
+    if tag == CA_REPEAT {
+        let .Some(doubt) = s.doubt.take() else { return .None }
+        return ca_launch(mut s, CaOrder { again: true, ..doubt.order.clone() }, doubt.server)
+    }
+    if ca_local(mut s, data, tag, seen) { return .None }
+    let .Ok(command) = ca_plan(s, data, tag) else { return .None }
+    if (try command.validate()).is_err() {
+        ca_say(mut s, ca_text("This is too much for one change.", "Esto es demasiado para un solo cambio."))
+        return .None
+    }
+    // Removing takes a second press for exactly the same thing.
+    if (tag == CA_REMOVE || tag == CA_LIST_REMOVE) && (again != tag || again_for != now) {
+        s.again = tag
+        s.again_for = now
+        s.again_until = s.now_ms.saturating_add(CA_AGAIN_MS)
+        ca_say(mut s, ca_fine())
+        return .None
+    }
+    let .Some(server) = s.server.clone() else { return .None }
+    s.tokens += 1
+    let token = s.tokens
+    ca_launch(mut s, CaOrder { token, command, revision: data.revision }, server)
+}
+
+// ---- Answers -------------------------------------------------------------
+
+/// Reports what became of an order. False: late or unknown.
+priv fn ca_answer(mut s: CaState, token: u64, outcome: CaOutcome) -> bool {
+    let ours = s.flight is .Some(held) && held.order.token == token
+    if !ours { return false }
+    let .Some(flight) = s.flight.take() else { return false }
+    let again = flight.order.again
+    match outcome {
+        .Accepted { revision } => {
+            let command = flight.order.command.clone()
+            s.own = .Some(CaOwn { revision, command: command.clone() })
+            // The new list is read next.
+            if command is .Create { definition, .. } {
+                s.name = .None
+                ca_open(mut s, definition.list)
+            }
+            ca_say(mut s, if command is .Remove { .. } | .RemoveCue { .. } { ca_text("Removed. Undo Show Edit brings it back.", "Se quitó. Deshacer edición lo recupera.") } else { ca_text("Saved.", "Guardado.") }, false)
+        }
+        .Stale => ca_say(mut s, if again {
+            ca_text("The server did not make this change: the show has moved on. Look before you make it again.", "El servidor no hizo este cambio: el proyecto avanzó. Revisa antes de volver a hacerlo.")
+        } else { ca_text("REVISION CONFLICT: the show changed first, so nothing was saved. Your text is still here.", "CONFLICTO DE REVISIÓN: el proyecto cambió antes, así que no se guardó nada. Tu texto sigue aquí.") }),
+        .Refused { issue } => {
+            // Refused at the door, which says nothing about the first time.
+            if again && (issue == "resource_exhausted" || issue == "permission_denied" || issue == "forbidden") { s.doubt = .Some(flight) }
+            let why = ca_reason(issue)
+            ca_say(mut s, ca_text("Not saved: ${why.en}", "Sin guardar: ${why.es}"))
+        }
+        .Unsent => {
+            if again { s.doubt = .Some(flight) }
+            ca_say(mut s, ca_text("NOT SENT. Your text is still here; try again.", "NO SE ENVIÓ. Tu texto sigue aquí; inténtalo otra vez."))
+        }
+        .Unknown => {
+            s.doubt = .Some(flight)
+            ca_say(mut s, ca_fine())
+        }
+    }
+    true
+}
+
+// ---- Closing the window --------------------------------------------------
+
+/// The command that may or may not have been done, if there is one.
+priv fn ca_open_order(s: CaState) -> Option<CaOrder> {
+    if s.flight is .Some(flight) { return .Some(flight.order.clone()) }
+    if s.doubt is .Some(doubt) { return .Some(doubt.order.clone()) }
+    .None
+}
+
+/// Asked before the window closes. True: keep it open this once. A second try
+/// soon is let through.
+priv fn ca_keep_open(mut s: CaState, now_ms: u64) -> bool {
+    let open = ca_open_order(s)
+    let unsaved = ca_unsaved(s) && s.own.is_none()
+    if (open.is_none() && !unsaved) || now_ms < s.leave_until { return false }
+    s.leave_until = now_ms.saturating_add(CA_AGAIN_MS)
+    let en = ""
+    let es = ""
+    if open is .Some(order) {
+        let what = ca_command_text(order.command)
+        en = "OUTCOME UNKNOWN: ${what.en}. It may have been done. "
+        es = "RESULTADO DESCONOCIDO: ${what.es}. Puede haberse hecho. "
+    }
+    s.leave = if unsaved { ca_text("${en}A cue or list name is not saved. Close again to lose it.", "${es}Hay un cue o un nombre de lista sin guardar. Cierra otra vez para perderlo.") }
+        else { ca_text("${en}Close again to leave without knowing.", "${es}Cierra otra vez para salir sin saberlo.") }
+    true
+}

@@ -1,0 +1,296 @@
+namespace freemix_studio_main
+
+// What the Strip DSP page says, in every language of the window. Names of
+// inputs are the show's own and are not translated. The daemon's messages are
+// never shown, only sentences for its codes.
+
+/// For a refusal code or a field's issue code.
+priv fn dsp_board_reason(issue: str) -> freemix.ui.GuideText {
+    match issue {
+        "permission_denied" | "forbidden" | "dsp_forbidden" => freemix.ui.guide_text("Your role may not do this.", "Tu rol no lo permite."),
+        "project_locked" => freemix.ui.guide_text("The project's padlock is closed.", "El candado del proyecto está cerrado."),
+        "input_locked" => freemix.ui.guide_text("A closed padlock holds this strip.", "Un candado cerrado protege este canal."),
+        "unknown_input" => freemix.ui.guide_text("This input is no longer in the show.", "Esta entrada ya no está en el proyecto."),
+        "out_of_range" | "invalid_dsp_command" => freemix.ui.guide_text("The server does not take these values.", "El servidor no admite estos valores."),
+        "live_dsp_unsupported" => freemix.ui.guide_text("A stage of this strip holds a value that cannot be saved. Press Repair.", "Una etapa de este canal tiene un valor que no se puede guardar. Pulsa Reparar."),
+        "resource_exhausted" => freemix.ui.guide_text("Too many commands. Wait a moment.", "Demasiadas órdenes. Espera un momento."),
+        "unavailable" => freemix.ui.guide_text("The server cannot do this now.", "El servidor no puede hacerlo ahora."),
+        _ => freemix.ui.guide_text("The server refused this change.", "El servidor rechazó este cambio."),
+    }
+}
+
+priv fn dsp_board_stage_name(stage: u64) -> freemix.ui.GuideText {
+    match stage {
+        0 => freemix.ui.guide_text("Delay", "Retardo"),
+        1 => freemix.ui.guide_text("Invert polarity", "Invertir polaridad"),
+        2 => freemix.ui.guide_text("High-pass", "Pasa altos"),
+        3 => freemix.ui.guide_text("Equalizer", "Ecualizador"),
+        9 => freemix.ui.guide_text("Gate", "Puerta"),
+        10 => freemix.ui.guide_text("Expander", "Expansor"),
+        11 => freemix.ui.guide_text("Compressor", "Compresor"),
+        12 => freemix.ui.guide_text("Limiter", "Limitador"),
+        _ => freemix.ui.guide_text("EQ band ${stage - DB_BAND + 1}", "Banda EQ ${stage - DB_BAND + 1}"),
+    }
+}
+
+/// What the stage does to the sound.
+priv fn dsp_board_stage_help(stage: u64) -> freemix.ui.GuideText {
+    match stage {
+        0 => freemix.ui.guide_text("Holds the sound back, to match the picture.", "Retrasa el sonido para que coincida con la imagen."),
+        1 => freemix.ui.guide_text("Turns the wave over, for two microphones that cancel each other.", "Da la vuelta a la onda, para dos micrófonos que se anulan."),
+        2 => freemix.ui.guide_text("Takes away rumble below the frequency.", "Quita los ruidos graves por debajo de la frecuencia."),
+        3 => freemix.ui.guide_text("The switch of all five bands.", "El interruptor de las cinco bandas."),
+        9 => freemix.ui.guide_text("Turns the sound down while it is below the threshold.", "Baja el sonido mientras está por debajo del umbral."),
+        10 => freemix.ui.guide_text("Makes quiet sound quieter, more gently than a gate.", "Baja lo que suena flojo, con más suavidad que una puerta."),
+        11 => freemix.ui.guide_text("Evens out sound above the threshold.", "Iguala el sonido por encima del umbral."),
+        12 => freemix.ui.guide_text("Lets nothing pass above the ceiling.", "No deja pasar nada por encima del techo."),
+        _ => freemix.ui.guide_text("Raises or lowers one range. The Equalizer must be on too.", "Sube o baja una zona. El ecualizador también debe estar activo."),
+    }
+}
+
+priv fn dsp_board_shape_name(kind: freemix.protocol.DspDeskBandKind) -> freemix.ui.GuideText {
+    match kind {
+        .LowShelf => freemix.ui.guide_text("Low shelf", "Graves"),
+        .Peak => freemix.ui.guide_text("Peak", "Campana"),
+        .HighShelf => freemix.ui.guide_text("High shelf", "Agudos"),
+    }
+}
+
+priv fn dsp_board_unit_name(field: freemix.ui.DspDeskField) -> str {
+    match dsp_board_unit(field) { .Level => "dB", .Time => "ms", .Hertz => "Hz", .Ratio => ":1", .Quality => "" }
+}
+
+priv fn dsp_board_field_name(field: freemix.ui.DspDeskField) -> freemix.ui.GuideText {
+    match field {
+        .DelayTime => freemix.ui.guide_text("Time", "Tiempo"),
+        .HighPassFrequency | .BandFrequency { .. } => freemix.ui.guide_text("Frequency", "Frecuencia"),
+        .BandGain { .. } => freemix.ui.guide_text("Gain", "Ganancia"),
+        .BandQ { .. } => freemix.ui.guide_text("Q (narrowness)", "Q (estrechez)"),
+        .GateThreshold | .ExpanderThreshold | .CompressorThreshold => freemix.ui.guide_text("Threshold", "Umbral"),
+        .GateRange | .ExpanderRange => freemix.ui.guide_text("Most reduction", "Reducción máxima"),
+        .GateAttack | .ExpanderAttack | .CompressorAttack => freemix.ui.guide_text("Attack", "Ataque"),
+        .GateHold => freemix.ui.guide_text("Hold", "Retención"),
+        .GateRelease | .ExpanderRelease | .CompressorRelease | .LimiterRelease => freemix.ui.guide_text("Release", "Relajación"),
+        .ExpanderRatio | .CompressorRatio => freemix.ui.guide_text("Ratio", "Relación"),
+        .CompressorKnee => freemix.ui.guide_text("Knee", "Codo"),
+        .CompressorMakeup => freemix.ui.guide_text("Make-up gain", "Ganancia de compensación"),
+        .LimiterCeiling => freemix.ui.guide_text("Ceiling", "Techo"),
+    }
+}
+
+priv fn dsp_board_range_text(field: freemix.ui.DspDeskField) -> freemix.ui.GuideText {
+    let range = field.range()
+    let (low, high, unit) = (dsp_board_number(field, range.0), dsp_board_number(field, range.1), dsp_board_unit_name(field))
+    let end = if unit.is_empty() || unit == ":1" { unit.clone() } else { " ${unit}" }
+    freemix.ui.guide_text("${low} to ${high}${end}", "${low} a ${high}${end}")
+}
+
+/// What to type instead of a text that is no value.
+priv fn dsp_board_limits(field: freemix.ui.DspDeskField) -> freemix.ui.GuideText {
+    let stage: u64 = 0
+    for at in 0..DB_STAGES { if dsp_board_fields(at).contains(field) { stage = at } }
+    let (where_, name, range) = (dsp_board_stage_name(stage), dsp_board_field_name(field), dsp_board_range_text(field))
+    freemix.ui.guide_text("${where_.en}, ${name.en}: enter a number from ${range.en}.", "${where_.es}, ${name.es}: escribe un número de ${range.es}.")
+}
+
+priv fn dsp_board_input_name(s: DspBoardState, data: DspBoardData) -> str {
+    if s.editor is .Some(editor) { return editor.state.name.clone() }
+    for row in data.stage.inputs { if row.0 == s.input { return row.1.clone() } }
+    ""
+}
+
+/// Parts of the rack that are not saved.
+priv fn dsp_board_count(s: DspBoardState) -> u64 {
+    let count: u64 = 0
+    for part in 0..freemix.protocol.DSP_DESK_PARTS { if dsp_board_changed(s, part) { count += 1 } }
+    count
+}
+
+priv fn dsp_board_header(s: DspBoardState, data: DspBoardData) -> freemix.ui.GuideText {
+    let (en, es) = ("Strip processing", "Procesado del canal")
+    if data.role.is_some() && !dsp_board_audio(data.role) { return freemix.ui.guide_text("${en}   ·   No access", "${es}   ·   Sin acceso") }
+    if s.editor.is_none() {
+        return if !data.online { freemix.ui.guide_text("${en}   ·   Offline", "${es}   ·   Sin conexión") }
+            else { freemix.ui.guide_text("${en}   ·   Loading", "${es}   ·   Cargando") }
+    }
+    if !data.online {
+        en.push("   ·   OFFLINE, last known values")
+        es.push("   ·   SIN CONEXIÓN, últimos valores")
+    }
+    let count = dsp_board_count(s)
+    if s.editor is .Some(editor) && editor.conflict { return freemix.ui.guide_text("${en}   ·   CHANGED ELSEWHERE", "${es}   ·   CAMBIÓ EN OTRO SITIO") }
+    if dsp_board_unsaved(s) { return freemix.ui.guide_text("${en}   ·   NOT SAVED, ${count} changed", "${es}   ·   SIN GUARDAR, ${count} con cambios") }
+    if s.editor is .Some(editor) && editor.state.locked { return freemix.ui.guide_text("${en}   ·   locked", "${es}   ·   con candado") }
+    freemix.ui.guide_text(en, es)
+}
+
+/// The values of a stage beside its name.
+priv fn dsp_board_row_text(rack: freemix.protocol.DspDeskRack, stage: u64) -> freemix.ui.GuideText {
+    let parts: str = ""
+    // The two that say most. A band also has its shape.
+    let fields = dsp_board_fields(stage)
+    for i in 0..std.num.min(2u64, fields.len()) {
+        let .Some(value) = fields[i].read(rack) else { continue }
+        let unit = dsp_board_unit_name(fields[i])
+        let gap = if unit == ":1" || unit.is_empty() { "" } else { " " }
+        if i > 0 { parts.push(", ") }
+        parts.push("${dsp_board_number(fields[i], value)}${gap}${unit}")
+    }
+    let on = dsp_board_on(rack, stage)
+    if parts.is_empty() { return if on { freemix.ui.guide_text("on", "activo") } else { freemix.ui.guide_text("off", "apagado") } }
+    if on { freemix.ui.guide_text(parts, parts) } else { freemix.ui.guide_text("off   ·   ${parts}", "apagado   ·   ${parts}") }
+}
+
+/// Above the fields: what they edit, and whether it is saved.
+priv fn dsp_board_editor_text(s: DspBoardState) -> freemix.ui.GuideText {
+    if s.editor.is_none() { return freemix.ui.guide_text("", "") }
+    let name = dsp_board_stage_name(s.stage)
+    if dsp_board_changed(s, dsp_board_part(s.stage)) { freemix.ui.guide_text("${name.en}   ·   not saved", "${name.es}   ·   sin guardar") } else { name }
+}
+
+/// What else there is to know about the strip.
+priv fn dsp_board_status(s: DspBoardState) -> freemix.ui.GuideText {
+    let .Some(editor) = s.editor else { return freemix.ui.guide_text("", "") }
+    if editor.draft.bypass { return freemix.ui.guide_text("Processing is off: the sound passes unchanged, whatever the stages say.", "El procesado está apagado: el sonido pasa sin cambios, digan lo que digan las etapas.") }
+    if editor.state.switched_live { return freemix.ui.guide_text("The mixer switched stages live. Your next Save keeps them in the project.", "El mezclador cambió etapas en directo. Tu próximo Guardar las deja en el proyecto.") }
+    let band = s.stage >= DB_BAND && s.stage < DB_BAND + freemix.protocol.DSP_DESK_BANDS
+    if band && !editor.draft.eq_enabled { return freemix.ui.guide_text("The Equalizer is off, so this band is not heard.", "El ecualizador está apagado, así que esta banda no se oye.") }
+    dsp_board_stage_help(s.stage)
+}
+
+priv fn dsp_board_doubt_text(s: DspBoardState, data: DspBoardData) -> freemix.ui.GuideText {
+    let more = match dsp_board_verdict(s, data) {
+        .Reading => freemix.ui.guide_text("Waiting to read the strip again.", "Se espera a leer otra vez el canal."),
+        .Untouched => freemix.ui.guide_text("The strip has not changed. Repeat it or dismiss it.", "El canal no ha cambiado. Repítelo u olvídalo."),
+        .Looks => freemix.ui.guide_text("The strip looks as if it was saved.", "El canal parece indicar que se guardó."),
+        .Changed => freemix.ui.guide_text("The strip has changed. Repeating cannot save it twice.", "El canal ha cambiado. Repetirlo no lo guarda dos veces."),
+        .Gone => freemix.ui.guide_text("The show or the input was replaced. Dismiss it.", "El proyecto o la entrada se reemplazó. Olvídalo."),
+    }
+    freemix.ui.guide_text("UNKNOWN OUTCOME of the last Save. ${more.en}", "RESULTADO DESCONOCIDO del último Guardar. ${more.es}")
+}
+
+priv fn dsp_board_hint(s: DspBoardState, data: DspBoardData) -> freemix.ui.GuideText {
+    if s.doubt.is_some() && data.online { return dsp_board_doubt_text(s, data) }
+    if !data.online {
+        let why = dsp_board_blocked(s, data)
+        return if dsp_board_unsaved(s) { freemix.ui.guide_text("${why.en} Your changes are kept here.", "${why.es} Tus cambios se conservan aquí.") } else { why }
+    }
+    if !s.note.en.is_empty() && s.warn { return s.note.clone() }
+    if dsp_board_bad(s) is .Some(field) { return dsp_board_limits(field) }
+    if !s.note.en.is_empty() { return s.note.clone() }
+    // A reading that follows every change would only flicker here.
+    let why = if s.editor.is_some() && !data.current && data.problem.en.is_empty() { dsp_board_fixed(s) } else { dsp_board_blocked(s, data) }
+    if !why.en.is_empty() { return why }
+    freemix.ui.guide_text("The sound runs from top to bottom. Nothing is heard until you press Save, which is one undo step.",
+        "El sonido pasa de arriba abajo. No se oye nada hasta que pulsas Guardar, que se deshace de una vez.")
+}
+
+// ---- Controls ------------------------------------------------------------
+
+/// The title of a button.
+priv fn dsp_board_title(tag: i64) -> freemix.ui.GuideText {
+    if dsp_board_in(tag, DB_LESS, DB_FIELDS) { return freemix.ui.guide_text("−", "−") }
+    if dsp_board_in(tag, DB_MORE, DB_FIELDS) { return freemix.ui.guide_text("+", "+") }
+    match tag {
+        DB_REFRESH => freemix.ui.guide_text("Refresh", "Leer"),
+        DB_RACK_ON => freemix.ui.guide_text("Processing on", "Procesado activo"),
+        DB_SAVE => freemix.ui.guide_text("Save", "Guardar"),
+        DB_DISCARD => freemix.ui.guide_text("Discard", "Descartar"),
+        DB_KEEP => freemix.ui.guide_text("Keep mine", "Conservar"),
+        DB_REPAIR => freemix.ui.guide_text("Repair", "Reparar"),
+        DB_FLAT => freemix.ui.guide_text("Reset all", "Restablecer"),
+        DB_COPY => freemix.ui.guide_text("Copy", "Copiar"),
+        DB_PASTE => freemix.ui.guide_text("Paste", "Pegar"),
+        DB_REPEAT => freemix.ui.guide_text("Repeat exactly", "Repetir igual"),
+        DB_DISMISS => freemix.ui.guide_text("Dismiss", "Olvidar"),
+        DB_STAGE_BACK => freemix.ui.guide_text("Previous stage", "Etapa anterior"),
+        DB_STAGE_NEXT => freemix.ui.guide_text("Next stage", "Etapa siguiente"),
+        DB_STAGE_SWITCH => freemix.ui.guide_text("Switch the stage", "Activar o apagar la etapa"),
+        _ => freemix.ui.guide_text("", ""),
+    }
+}
+
+/// What a control does, for its tooltip and VoiceOver.
+priv fn dsp_board_help(tag: i64) -> freemix.ui.GuideText {
+    if dsp_board_in(tag, DB_LESS, DB_FIELDS) { return freemix.ui.guide_text("A little less. Save sends it.", "Un poco menos. Guardar lo envía.") }
+    if dsp_board_in(tag, DB_MORE, DB_FIELDS) { return freemix.ui.guide_text("A little more. Save sends it.", "Un poco más. Guardar lo envía.") }
+    match tag {
+        DB_REFRESH => freemix.ui.guide_text("Read the strip again. Your changes stay.", "Volver a leer el canal. Tus cambios se quedan."),
+        DB_RACK_ON => freemix.ui.guide_text("Off lets the sound pass every stage unchanged. Save sends it.", "Apagado, el sonido pasa sin cambios por todas las etapas. Guardar lo envía."),
+        DB_SAVE => freemix.ui.guide_text("Save all changes of this strip to the show. They are heard at once.", "Guardar en el proyecto todos los cambios del canal. Se oyen al instante."),
+        DB_DISCARD => freemix.ui.guide_text("Drop the unsaved changes of this strip.", "Descartar los cambios sin guardar de este canal."),
+        DB_KEEP => freemix.ui.guide_text("Keep your changes although others changed the strip meanwhile.", "Conservar tus cambios aunque alguien haya cambiado el canal."),
+        DB_REPAIR => freemix.ui.guide_text("Move values that cannot be saved to the nearest one that can. Save sends them.", "Llevar los valores que no se pueden guardar al más cercano. Guardar los envía."),
+        DB_FLAT => freemix.ui.guide_text("Switch every stage off, with the usual values. Save sends it.", "Apagar todas las etapas, con los valores habituales. Guardar lo envía."),
+        DB_COPY => freemix.ui.guide_text("Copy all stages as shown, for another strip.", "Copiar todas las etapas tal como se ven, para otro canal."),
+        DB_PASTE => freemix.ui.guide_text("Replace all stages with the copied ones. Save sends it.", "Reemplazar todas las etapas por las copiadas. Guardar lo envía."),
+        DB_REPEAT => freemix.ui.guide_text("Send the same change with its first key. It is done at most once.", "Enviar el mismo cambio con su primera clave. Se hace una vez como máximo."),
+        DB_DISMISS => freemix.ui.guide_text("You have looked. Nothing is sent.", "Ya lo has revisado. No se envía nada."),
+        DB_STAGE_BACK => freemix.ui.guide_text("Show the stage before.", "Mostrar la etapa anterior."),
+        DB_STAGE_NEXT => freemix.ui.guide_text("Show the stage after.", "Mostrar la etapa siguiente."),
+        DB_STAGE_SWITCH => freemix.ui.guide_text("Switch the chosen stage on or off. Save sends it.", "Activar o apagar la etapa elegida. Guardar lo envía."),
+        _ => freemix.ui.guide_text("", ""),
+    }
+}
+
+// No shortcuts, as on the other sound pages.
+priv fn dsp_board_menu() -> Vec<MenuRow> {
+    [menu_row("Refresh Strip Processing", DB_REFRESH), menu_row("Previous DSP Stage", DB_STAGE_BACK), menu_row("Next DSP Stage", DB_STAGE_NEXT),
+        menu_row("Switch DSP Stage", DB_STAGE_SWITCH), menu_row("Switch Strip Processing", DB_RACK_ON), menu_row("Copy Strip Processing", DB_COPY),
+        menu_row("Paste Strip Processing", DB_PASTE), menu_row("Discard DSP Changes", DB_DISCARD), menu_row("Save Strip Processing", DB_SAVE)].to_vec()
+}
+
+/// The menu's titles in Spanish, for the window's own table.
+priv fn dsp_board_menu_es(title: str) -> Option<str> {
+    match title {
+        "Strip DSP" => .Some("Procesado"),
+        "Refresh Strip Processing" => .Some("Leer el procesado"),
+        "Previous DSP Stage" => .Some("Etapa anterior"),
+        "Next DSP Stage" => .Some("Etapa siguiente"),
+        "Switch DSP Stage" => .Some("Activar o apagar la etapa"),
+        "Switch Strip Processing" => .Some("Activar o apagar el procesado"),
+        "Copy Strip Processing" => .Some("Copiar el procesado"),
+        "Paste Strip Processing" => .Some("Pegar el procesado"),
+        "Discard DSP Changes" => .Some("Descartar los cambios"),
+        "Save Strip Processing" => .Some("Guardar el procesado"),
+        _ => .None,
+    }
+}
+
+/// For the window's Help. `.Audio` is only what to say: the page itself
+/// decides what is on.
+priv fn dsp_board_guides(mut o: Vec<GuideEntry>) {
+    for row in [("dsp.refresh", DB_REFRESH), ("dsp.on", DB_RACK_ON), ("dsp.save", DB_SAVE), ("dsp.discard", DB_DISCARD), ("dsp.keep", DB_KEEP), ("dsp.repair", DB_REPAIR),
+        ("dsp.flat", DB_FLAT), ("dsp.copy", DB_COPY), ("dsp.paste", DB_PASTE), ("dsp.repeat", DB_REPEAT), ("dsp.dismiss", DB_DISMISS),
+        ("dsp.back", DB_STAGE_BACK), ("dsp.next", DB_STAGE_NEXT), ("dsp.switch", DB_STAGE_SWITCH)] {
+        let (title, help) = (dsp_board_title(row.1), dsp_board_help(row.1))
+        let open = row.1 == DB_REFRESH || row.1 == DB_DISCARD || row.1 == DB_DISMISS || row.1 == DB_STAGE_BACK || row.1 == DB_STAGE_NEXT || row.1 == DB_COPY
+        let need: GuideNeed = if open { .Open } else { .Audio }
+        guide_add(mut o, row.0, row.1, 1, need, title.en, title.es, help.en, help.es)
+    }
+    guide_add(mut o, "dsp.row", DB_ROW, DB_STAGES.to_i64(), .Open, "DSP stage {n}", "Etapa {n}", "Shows the values of this stage.", "Muestra los valores de esta etapa.")
+    guide_add(mut o, "dsp.row.on", DB_ROW_ON, DB_STAGES.to_i64(), .Audio, "DSP stage {n} on", "Etapa {n} activa", "Switches this stage on or off. Save sends it.", "Activa o apaga esta etapa. Guardar lo envía.")
+    let (less, more) = (dsp_board_help(DB_LESS), dsp_board_help(DB_MORE))
+    guide_add(mut o, "dsp.less", DB_LESS, DB_FIELDS.to_i64(), .Audio, "Lower value {n}", "Bajar el valor {n}", less.en, less.es)
+    guide_add(mut o, "dsp.more", DB_MORE, DB_FIELDS.to_i64(), .Audio, "Raise value {n}", "Subir el valor {n}", more.en, more.es)
+}
+
+/// The IDs of the menus and the text fields, in the order of `dsp_board_views`.
+priv const GUIDE_DSP_FIELDS: [str; 8] = ["dsp.input", "dsp.shape", "dsp.value.1", "dsp.value.2", "dsp.value.3", "dsp.value.4", "dsp.value.5", "dsp.value.6"]
+
+priv fn dsp_board_field_guides(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, GUIDE_DSP_FIELDS[0], .Open, "Strip to edit", "Canal que se edita", "The input whose processing is shown.", "La entrada cuyo procesado se muestra.")
+    guide_field(mut o, GUIDE_DSP_FIELDS[1], .Audio, "Shape of the EQ band", "Forma de la banda EQ", "A shelf changes everything beyond its frequency, a peak only around it.", "Graves y agudos cambian todo a partir de su frecuencia; la campana, solo alrededor.")
+    for n in 1..=DB_FIELDS {
+        guide_field(mut o, GUIDE_DSP_FIELDS[n + 1], .Audio, "Value ${n} of the stage", "Valor ${n} de la etapa", "Its name and range are beside it. Save sends it.", "Su nombre y su rango están al lado. Guardar lo envía.")
+    }
+}
+
+/// Why a control of the page is off, for the window's Help. `tag` is 0 for a
+/// menu or field, which `id` names.
+priv fn dsp_board_why(s: DspBoardState, data: DspBoardData, tag: i64, id: str = "") -> freemix.ui.GuideText {
+    let why = if tag != 0 { dsp_board_off(s, data, tag) }
+        else if id == GUIDE_DSP_FIELDS[0] && data.stage.inputs.is_empty() { freemix.ui.guide_text("The show has no inputs.", "El proyecto no tiene entradas.") }
+        else { dsp_board_fixed(s) }
+    if why.en.is_empty() { freemix.ui.guide_text("Not available now.", "No disponible ahora.") } else { why }
+}

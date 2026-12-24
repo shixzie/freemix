@@ -113,6 +113,7 @@ priv fn guide_bind_board(mut g: GuideDesk, l: GuideLists, b: Board) needs { Outp
     guide_pair(mut g, l, page, GUIDE_INPUT_FIELDS, [i.filter.view, i.selection.view, i.name, i.category.view, i.color.view, i.group.view, i.group_name, i.kind.view,
         i.source, i.new_name, i.new_id, i.files])
     guide_bind(mut g, l, page, i.buttons)
+    guide_bind(mut g, l, page, [i.freeze])
     for row in i.lines { guide_bind(mut g, l, page, [row.button]) }
     let clip = i.clip
     guide_pair(mut g, l, page, GUIDE_CLIP_FIELDS, [i.views.view, clip.trim_in, clip.out.view, clip.out_frame, clip.start, clip.end.view,
@@ -202,6 +203,8 @@ priv fn guide_bind_natives(mut g: GuideDesk, l: GuideLists, p: NativePanes) need
     for row in c.buttons { guide_bind(mut g, l, page, [row.1]) }
 
     guide_bind_media(mut g, l, p.media)
+    settings_guide_bind(mut g, l, .Some(.Settings), p.settings)
+    guide_author_bind(mut g, l, p.author)
 }
 
 // ---- Reasons -------------------------------------------------------------
@@ -271,6 +274,8 @@ priv fn guide_board_reason(b: Board, view: freemix.studio_admin.OutputView, page
 
 priv fn guide_native_reason(b: Board, p: NativePanes, n: NativeState, view: freemix.studio_admin.OutputView, page: WindowPage, c: GuideControl) -> str needs { OutputKit } {
     if guide_media_reason(n, page, c) is .Some(why) { return why }
+    if page == .Settings { return settings_guide_reason(n.settings, c.tag) }
+    if guide_author_reason(n.author, page, c) is .Some(why) { return why }
     if !view.online { return "Waiting for the daemon." }
     match page {
         .Shortcuts => guide_keymap_reason(native_keys(view, n.feed, b.roster.loaded), p.keymap.form, p.keymap.menus, c.tag),
@@ -411,6 +416,8 @@ priv fn guide_label_natives(mut p: NativePanes, l: freemix.ui.GuideLanguage, but
     guide_relist(mut p.mixer.bank, l)
     guide_relist(mut p.mixer.section, l)
     guide_label_media(mut p.media, l, buttons)
+    settings_pane_language(mut p.settings, l)
+    guide_author_language(mut p.author, l)
 }
 
 priv fn guide_relabel(mut g: GuideDesk, mut b: Board, mut p: NativePanes) needs { OutputKit } {
@@ -504,16 +511,19 @@ priv fn guide_find(g: GuideDesk, raw: u64, page: WindowPage) -> Option<u64> {
     .None
 }
 
+/// Changes the language of the window. True: build the menus again.
+priv fn guidance_language(mut g: GuideDesk, mut b: Board, mut p: NativePanes, language: freemix.ui.GuideLanguage) -> bool needs { OutputKit } {
+    if language == g.locale.language { return false }
+    g.locale = freemix.ui.guide_locale(language)
+    guide_relabel(mut g, mut b, mut p)
+    true
+}
+
 /// Handles a tag for which `guide_tag` is true. True when the language
 /// changed: build the menus again with `guide_menu_title`.
 priv fn guidance_press(mut g: GuideDesk, mut b: Board, mut p: NativePanes, tag: i64) -> bool needs { OutputKit, KeyKit } {
     g.due = 0
-    if guide_tag_language(tag) is .Some(language) {
-        if language == g.locale.language { return false }
-        g.locale = freemix.ui.guide_locale(language)
-        guide_relabel(mut g, mut b, mut p)
-        return true
-    }
+    if guide_tag_language(tag) is .Some(language) { return guidance_language(mut g, mut b, mut p, language) }
     if tag == GUIDE_HERE {
         let focus = if KeyKit.responder(b.win) is .Some(who) { who.raw } else { 0 }
         if guide_find(g, focus, b.page) is .Some(i) { g.at = .Some(i) }

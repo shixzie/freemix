@@ -96,6 +96,9 @@ priv fn guide_input_entries(mut o: Vec<GuideEntry>) {
     guide_add(mut o, "input.category", IN_CATEGORY, 1, .Edit, "Set category", "Fijar categoría", "Saves the category of this input.", "Guarda la categoría de esta entrada.")
     guide_add(mut o, "input.color", IN_COLOR, 1, .Edit, "Set color", "Fijar color", "Saves the color label of this input.", "Guarda la etiqueta de color de esta entrada.")
     guide_add(mut o, "input.pause", IN_PAUSE, 1, .Edit, "Pause or resume input", "Pausar o reanudar entrada", "Holds this input's picture, or lets it run again.", "Congela la imagen de esta entrada o la reanuda.")
+    guide_add(mut o, "input.freeze", IN_FREEZE, 1, .Run, "Freeze or unfreeze input", "Congelar o descongelar entrada",
+        "Holds the live picture or releases it. This can change Program. If it cannot be held, the input line says why.",
+        "Congela o libera la imagen en directo. Puede cambiar Programa. Si no se puede, la línea de la entrada dice por qué.")
     guide_add(mut o, "input.close", IN_CLOSE, 1, .Edit, "Close or reopen input", "Cerrar o reabrir entrada", "Releases the source but keeps the input, or opens it again.", "Libera la fuente sin quitar la entrada, o la abre de nuevo.")
     guide_add(mut o, "input.up", IN_UP, 1, .Edit, "Move input up", "Subir entrada", "Moves this input one place up for everyone.", "Sube esta entrada un puesto para todos.")
     guide_add(mut o, "input.down", IN_DOWN, 1, .Edit, "Move input down", "Bajar entrada", "Moves this input one place down for everyone.", "Baja esta entrada un puesto para todos.")
@@ -226,6 +229,11 @@ priv fn guide_actions() -> Vec<GuideEntry> {
     guide_set_entries(mut out)
     plugin_desk_guides(mut out)
     guide_device_entries(mut out)
+    clock_page_guides(mut out)
+    mic_board_guides(mut out)
+    score_page_guides(mut out)
+    settings_guide_entries(mut out)
+    guide_author_entries(mut out)
     guide_add(mut out, "guide.language", GUIDE_LANGUAGE, freemix.ui.GUIDE_LANGUAGES.len().to_i64(), .Open, "Language of the explanations", "Idioma de las explicaciones",
         "Changes this window only, at once.", "Cambia solo esta ventana, al instante.")
     guide_add(mut out, "guide.here", GUIDE_HERE, 1, .Open, "Explain this control", "Explicar este control", "Explains the control that has the keyboard.", "Explica el control que tiene el teclado.")
@@ -242,5 +250,8 @@ priv fn guide_page_name(page: WindowPage) -> freemix.ui.GuideText {
         .Playlist => "Lista de reproducción", .Inputs => "Entradas", .Shortcuts => "Atajos", .Designer => "Diseño de capas", .Titles => "Títulos",
         .Mixer => "Mezclador de audio", .Cues => "Cues", .Keyframes => "Fotogramas clave", .Guests => "Invitados", .Quad => "Ángulos de repetición",
         .VirtualSet => "Set virtual", .Plugins => "Plugins de audio", .Devices => "Dispositivos",
+        .Clocks => "Relojes", .Mics => "Mezcla de micrófonos", .Scoreboard => "Marcador",
+        .Settings => "Ajustes", .Grades => "Color", .Dsp => "Procesado", .Triggers => "Disparadores", .Overlays => "Superposiciones",
+        .Highlights => "Resúmenes", .CueAuthor => "Editor de cues", .MediaLists => "Listas de medios", .Templates => "Plantillas",
     })
 }

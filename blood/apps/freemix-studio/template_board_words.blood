@@ -1,0 +1,248 @@
+namespace freemix_studio_main
+
+// What the Templates page says: names and explanations of its settings and
+// controls, its menu, and why a control is off. Every fixed text is written
+// "English / Español". Names from the show are not translated.
+
+priv fn tpl_slot_name(slot: TplSlot) -> str {
+    match slot {
+        .Name => "Name / Nombre", .X => "Left / Izquierda", .Y => "Top / Arriba", .Width => "Width / Ancho", .Height => "Height / Alto",
+        .Layer => "Layer / Capa", .Opacity => "Opacity / Opacidad", .Visible => "Shown / Visible",
+        .Family => "Font / Fuente", .Weight => "Weight / Grosor", .Size => "Size / Tamaño", .Ink => "Text colour / Color texto", .Spacing => "Spacing / Espaciado",
+        .LineHeight => "Line height / Interlineado", .Across => "Align / Alinear", .Down => "Vertical / En vertical", .FitMin => "Shrink to / Reducir a",
+        .Stretch => "Letters % / Letras %", .MaxLines => "Max. lines / Máx. líneas", .Ellipsis => "Cut mark / Corte",
+        .Backing => "Backing / Fondo", .EdgeInk => "Outline / Contorno", .EdgeWidth => "Outline px / Contorno px", .ShadeInk => "Shadow / Sombra",
+        .ShadeX => "Shadow right / Sombra dcha.", .ShadeY => "Shadow down / Sombra abajo", .ColorField => "Colour from / Color de",
+        .Source => "Shows / Muestra", .Part => "Part / Parte", .PartText => "Its text / Su texto", .PartFamily => "Its font / Su fuente", .PartWeight => "Its weight / Su grosor",
+        .PartSize => "Its size / Su tamaño", .PartInk => "Its colour / Su color", .PartSpacing => "Its spacing / Su espaciado", .PartLine => "Its line / Su línea",
+        .Fit => "Picture mask / Máscara", .Holder => "If missing / Si falta", .Form => "Shape / Forma", .Fill => "Fill / Relleno", .Stroke => "Border / Borde",
+        .StrokeWidth => "Border px / Borde px", .Radius => "Corners px / Esquinas px",
+        .ClockName => "Show clock / Reloj", .ClockDown => "Counts / Cuenta", .ClockStart => "From s / Desde s", .ClockAt => "Starts at s / Empieza s", .ClockFormat => "Format / Formato",
+        .Toward => "Moves / Se mueve", .Speed => "Speed px/s / Velocidad px/s", .Gap => "Gap px / Hueco px", .TickerAt => "Begins at s / Inicio s",
+        .Exposed => "Operators / Operadores", .Kind => "Holds / Contiene", .Value => "Default / Valor inicial", .Parent => "Inside / Dentro de",
+        .Backdrop => "Background / Color de fondo", .Font => "Font file / Archivo n.º", .FontFamily => "Family / Familia", .FontWeight => "File weight / Grosor arch.", .FontAsset => "File / Archivo",
+        .Number => "Input no. / Entrada n.º", .Preset => "Start from / Partir de", .Logo => "Logo / Logotipo",
+    }
+}
+
+/// What a setting does and takes. Also said when its text means nothing.
+priv fn tpl_slot_help(slot: TplSlot) -> str {
+    let color = "A colour as RRGGBB, or RRGGBBAA with opacity. / Un color como RRGGBB, o RRGGBBAA con opacidad."
+    match slot {
+        .Name => "A name of at most 128 bytes. / Un nombre de 128 bytes como máximo.",
+        .X => "Pixels from the left edge, -32768 to 32768. / Píxeles desde el borde izquierdo, de -32768 a 32768.",
+        .Y => "Pixels from the top edge, -32768 to 32768. / Píxeles desde el borde superior, de -32768 a 32768.",
+        .Width => "Pixels across, a whole number from 1; a new title needs 64 to 8192. / Píxeles de ancho, un entero desde 1; un título nuevo necesita de 64 a 8192.",
+        .Height => "Pixels down, a whole number from 1; a new title needs 64 to 8192. / Píxeles de alto, un entero desde 1; un título nuevo necesita de 64 a 8192.",
+        .Layer => "A whole number. Higher lies on top. / Un entero. El mayor queda encima.",
+        .Opacity => "0 is clear and 255 is solid. / 0 es transparente y 255 es opaco.",
+        .Visible => "Whether it is drawn. / Si se dibuja.",
+        .Family | .PartFamily => "The name of a font family. / El nombre de una familia de fuentes.",
+        .Weight | .PartWeight => "How heavy the letters are. / Lo gruesas que son las letras.",
+        .Size | .PartSize => "Letter size, 1 to 512 pixels. / Tamaño de letra, de 1 a 512 píxeles.",
+        .Ink | .PartInk | .Fill | .Stroke | .Holder | .Backdrop => color,
+        .Spacing | .PartSpacing => "Extra room between letters, -512 to 512 pixels. / Espacio extra entre letras, de -512 a 512 píxeles.",
+        .LineHeight | .PartLine => "0 to 2048 pixels; 0 uses the font's own. / De 0 a 2048 píxeles; 0 usa el de la fuente.",
+        .Across => "Where the lines begin in the box. / Dónde empiezan las líneas en la caja.",
+        .Down => "Where the text stands in the box. / Dónde queda el texto en la caja.",
+        .FitMin => "Long text shrinks to this size, 0 to 512; 0 never shrinks. / El texto largo se reduce hasta este tamaño, de 0 a 512; 0 no lo reduce.",
+        .Stretch => "Width of the letters, 0.1 to 400 percent. / Ancho de las letras, de 0,1 a 400 por ciento.",
+        .MaxLines => "0 to 4096 lines; 0 has no limit. / De 0 a 4096 líneas; 0 no tiene límite.",
+        .Ellipsis => "Ends a text that is cut, at most 32 bytes. / Termina un texto cortado, 32 bytes como máximo.",
+        .Backing => "Colour behind the text, RRGGBB or RRGGBBAA. Empty for none. / Color detrás del texto, RRGGBB o RRGGBBAA. Vacío para ninguno.",
+        .EdgeInk => "Outline of the letters, RRGGBB or RRGGBBAA. Empty for none. / Contorno de las letras, RRGGBB o RRGGBBAA. Vacío para ninguno.",
+        .EdgeWidth => "1 to 8 pixels. / De 1 a 8 píxeles.",
+        .ShadeInk => "Shadow of the letters, RRGGBB or RRGGBBAA. Empty for none. / Sombra de las letras, RRGGBB o RRGGBBAA. Vacío para ninguna.",
+        .ShadeX => "Pixels to the right, -512 to 512. / Píxeles a la derecha, de -512 a 512.",
+        .ShadeY => "Pixels down, -512 to 512. / Píxeles hacia abajo, de -512 a 512.",
+        .ColorField => "A colour field that replaces the text colour or the fill. / Un campo de color que sustituye al del texto o al relleno.",
+        .Source => "The field whose value it shows. / El campo cuyo valor muestra.",
+        .Part => "Which part of the fixed text the settings beside it change. / Qué parte del texto fijo cambian los ajustes de al lado.",
+        .PartText => "At most 4096 characters. Empty removes the part. / 4096 caracteres como máximo. Vacío quita la parte.",
+        .Fit => "How the box masks the picture. / Cómo recorta la caja la imagen.",
+        .Form => "The outline that masks the fill. / El contorno que recorta el relleno.",
+        .StrokeWidth => "A whole number of pixels from 0, no wider than the shape. / Un número entero de píxeles desde 0, no mayor que la forma.",
+        .Radius => "A whole number of pixels from 0, at most half the shorter side. / Un número entero de píxeles desde 0, como mucho la mitad del lado corto.",
+        .ClockName => "The name of a clock of the show. Empty counts the title's own time. / El nombre de un reloj del proyecto. Vacío cuenta el tiempo del título.",
+        .ClockDown => "Which way it counts. / Hacia dónde cuenta.",
+        .ClockStart => "The first value, 0 to 360000 seconds. / El primer valor, de 0 a 360000 segundos.",
+        .ClockAt | .TickerAt => "When it starts in the title, 0 to 360000 seconds. / Cuándo empieza en el título, de 0 a 360000 segundos.",
+        .ClockFormat => "How the time is written. / Cómo se escribe el tiempo.",
+        .Toward => "Which way the text runs. / Hacia dónde corre el texto.",
+        .Speed => "1 to 100000 pixels a second. / De 1 a 100000 píxeles por segundo.",
+        .Gap => "Between two rounds, 0 to 4096 pixels. / Entre dos vueltas, de 0 a 4096 píxeles.",
+        .Exposed => "Whether browsers may see and edit it too. / Si los navegadores también pueden verlo y editarlo.",
+        .Kind => "Text, number, colour or picture. Fixed while an element shows it. / Texto, número, color o imagen. Fijo mientras un elemento lo muestre.",
+        .Value => "The value of a new title. The Titles page edits the live one. / El valor de un título nuevo. La página Títulos edita el actual.",
+        .Parent => "The group that this one moves, hides and fades with. / El grupo con el que este se mueve, se oculta y se funde.",
+        .Font => "Which font file the settings beside it change. / Qué archivo de fuente cambian los ajustes de al lado.",
+        .FontFamily => "The family that this file brings. Empty removes it. / La familia que aporta este archivo. Vacío lo quita.",
+        .FontWeight => "The weight that this file brings. / El grosor que aporta este archivo.",
+        .FontAsset => "A font file in the show, such as fonts/house.ttf. / Un archivo de fuente del proyecto, como fonts/casa.ttf.",
+        .Number => "A free input number for the new title. / Un número de entrada libre para el título nuevo.",
+        .Preset => "The ready design to begin with. / El diseño con el que empezar.",
+        .Logo => "A picture in the show, such as logos/home.png, or nothing. / Una imagen del proyecto, como logos/casa.png, o nada.",
+    }
+}
+
+// ---- Lines ----------------------------------------------------------------
+
+priv fn template_board_header(s: TplState, lang: freemix.ui.GuideLanguage) -> str {
+    let state = if !s.online { "Offline / Sin conexión" } else if s.foreign { "Another show is open / Hay otro proyecto abierto" }
+        else if s.flight.is_some() { "Waiting for the server… / Esperando al servidor…" } else if s.conflict { "Changed by somebody else too / Cambiado también por otra persona" }
+        else if tpl_unsaved(s) { "Draft, not in the title / Borrador, no está en el título" } else if s.title == 0 { "No title open / Ningún título abierto" }
+        else if s.source.is_none() { "Reading… / Leyendo…" } else { "Up to date / Al día" }
+    "${vs_say("Title templates / Plantillas de título", lang)} · ${vs_say(state, lang)}"
+}
+
+/// What the page needs from the operator, or why it does not work.
+priv fn template_board_hint(s: TplState, data: TplData, lang: freemix.ui.GuideLanguage) -> str {
+    if !data.online {
+        let why = if data.problem.is_empty() { "Connecting. / Conectando." } else { data.problem.clone() }
+        return vs_say(why, lang)
+    }
+    if !data.refusal.is_empty() { return vs_say(data.refusal, lang) }
+    if s.foreign || s.gone { return vs_say(tpl_edit_refusal(s), lang) }
+    if s.conflict { return vs_say(TPL_CONFLICT, lang) }
+    if !s.bad.is_empty() { return vs_say(tpl_slot_help(s.bad[0]), lang) }
+    if s.key == .New {
+        let why = tpl_apply_refusal(s)
+        return vs_say(if why.is_empty() { "Create adds the title as a new input. / Crear añade el título como entrada nueva." } else { why }, lang)
+    }
+    let why = tpl_design_refusal(s)
+    if !why.is_empty() && s.flight.is_none() { return vs_say(why, lang) }
+    if tpl_drafted(s) {
+        let stop = tpl_apply_refusal(s)
+        return vs_say(if stop.is_empty() { "Apply sends your changes together. / Aplicar envía tus cambios juntos." } else { stop }, lang)
+    }
+    vs_say("Changes show at once wherever this title is on air. The canvas shows places and colours, not letters. / Los cambios se ven al momento donde el título esté al aire. El lienzo muestra lugares y colores, no letras.", lang)
+}
+
+/// The line above the settings.
+priv fn template_board_chosen(s: TplState, lang: freemix.ui.GuideLanguage) -> str {
+    let count = tpl_picked(s)
+    let picked = "${count} ${vs_say("selected / seleccionados", lang)}"
+    let more = if count > 1 { " · ${picked}" } else { "" }
+    let .Some(mine) = s.mine else { return if count > 0 { picked } else { vs_say("Nothing chosen / Nada elegido", lang) } }
+    match mine {
+        .New(_) => vs_say("New title / Título nuevo", lang),
+        .Sheet(o) => "${vs_say("Title / Título", lang)} · ${o.name}",
+        .Field(f) => "${vs_say("Field / Campo", lang)} · ${f.name}",
+        .Group(g) => "${vs_say("Group / Grupo", lang)} · ${g.group.name}${more}",
+        .Element(e) => "${vs_say(tpl_element_word(e), lang)} · ${e.name}${more}",
+    }
+}
+
+priv fn tpl_element_word(e: freemix.protocol.WireDesignElement) -> str {
+    match e.kind { .Text { .. } => "Text / Texto", .Image { .. } => "Picture / Imagen", .Shape { .. } => "Shape / Forma", .Clock { .. } => "Clock / Reloj", .Ticker { .. } => "Ticker / Teletipo" }
+}
+
+priv fn tpl_row_text(s: TplState, row: TplRow, lang: freemix.ui.GuideLanguage) -> str {
+    let .Some(d) = s.desk else { return "" }
+    let what = match row.key {
+        .Element { id } => if tpl_element(d.sheet, id) is .Some(e) { vs_say(tpl_element_word(e), lang) } else { "" },
+        .Field { id } => if tpl_field(d.sheet, id) is .Some(f) { vs_say(tpl_kind_text(f.value), lang) } else { "" },
+        .Group { id } => "${tpl_members(d.sheet, id).len()} ${vs_say("inside / dentro", lang)}",
+        _ => "",
+    }
+    if row.hidden { "${what} · ${vs_say("hidden / oculto", lang)}" } else { what }
+}
+
+/// The title a button has now.
+priv fn tpl_button_title(s: TplState, tag: i64, title: str) -> str {
+    if s.confirm == tag && tag != 0 { return "Sure? / ¿Seguro?" }
+    match tag {
+        TPL_APPLY => if s.key == .New { "Create / Crear" } else { title.clone() },
+        TPL_SNAP => if s.snap { "Snap ● / Imán ●" } else { title.clone() },
+        TPL_MULTI => if s.multi { "Multi ● / Varios ●" } else { title.clone() },
+        TPL_ELEMENTS => if s.list == .Elements { "▸ Elements / ▸ Elementos" } else { title.clone() },
+        TPL_GROUPS => if s.list == .Groups { "▸ Groups / ▸ Grupos" } else { title.clone() },
+        TPL_FIELDS => if s.list == .Fields { "▸ Fields / ▸ Campos" } else { title.clone() },
+        _ => {
+            if tpl_at(tag, TPL_TAB, 4) is .Some(i) && s.mine is .Some(.Element(e)) && tpl_tab(s, e) == TPL_TABS[i] {
+                return if vs_say(title, .En) == title { title.clone() } else { "▸ ${vs_say(title, .En)} / ▸ ${vs_say(title, .Es)}" }
+            }
+            title.clone()
+        }
+    }
+}
+
+// ---- Entries --------------------------------------------------------------
+
+/// Everything a control of the page does. The guide shows it, and the pane
+/// uses the same sentences for its tooltips.
+priv fn template_board_entries(mut o: Vec<GuideEntry>) {
+    guide_add(mut o, "template.apply", TPL_APPLY, 1, .Open, "Apply changes or create", "Aplicar cambios o crear", "Sends what you typed, or makes the new title.", "Envía lo que escribiste, o crea el título nuevo.")
+    guide_add(mut o, "template.reload", TPL_RELOAD, 1, .Open, "Reload template", "Recargar plantilla", "Press twice. Drops what you typed.", "Pulsa dos veces. Descarta lo que escribiste.")
+    guide_add(mut o, "template.keep", TPL_KEEP, 1, .Open, "Keep my template changes", "Conservar mis cambios", "Keeps yours over another operator's. Then apply.", "Conserva lo tuyo frente a lo de otro operador. Luego aplica.")
+    guide_add(mut o, "template.values", TPL_VALUES, 1, .Open, "Edit live values", "Editar valores actuales", "Opens this title on the Titles page.", "Abre este título en la página Títulos.")
+    guide_add(mut o, "template.new", TPL_NEW, 1, .Open, "New title", "Título nuevo", "Starts a title from a ready design.", "Empieza un título a partir de un diseño.")
+    guide_add(mut o, "template.sheet", TPL_SHEET, 1, .Open, "Title settings", "Ajustes del título", "Shows the name, canvas and fonts of the title.", "Muestra el nombre, el lienzo y las fuentes del título.")
+    guide_add(mut o, "template.elements", TPL_ELEMENTS, 1, .Open, "List elements", "Listar elementos", "Lists the elements, front to back.", "Lista los elementos, de delante atrás.")
+    guide_add(mut o, "template.groups", TPL_GROUPS, 1, .Open, "List groups", "Listar grupos", "Lists the groups.", "Lista los grupos.")
+    guide_add(mut o, "template.fields", TPL_FIELDS, 1, .Open, "List fields", "Listar campos", "Lists the editable fields.", "Lista los campos editables.")
+    guide_add(mut o, "template.back", TPL_ROWS_BACK, 1, .Open, "Previous template rows", "Filas anteriores", "Shows the rows before.", "Muestra las filas anteriores.")
+    guide_add(mut o, "template.next", TPL_ROWS_NEXT, 1, .Open, "Next template rows", "Filas siguientes", "Shows the next rows.", "Muestra las filas siguientes.")
+    guide_add(mut o, "template.add.text", TPL_ADD_TEXT, 1, .Open, "Add text", "Añadir texto", "Adds a text with a field of its own.", "Añade un texto con su propio campo.")
+    guide_add(mut o, "template.add.shape", TPL_ADD_SHAPE, 1, .Open, "Add shape", "Añadir forma", "Adds a rectangle, which can become an ellipse.", "Añade un rectángulo, que puede ser una elipse.")
+    guide_add(mut o, "template.add.picture", TPL_ADD_IMAGE, 1, .Open, "Add picture", "Añadir imagen", "Adds a picture that shows a picture field.", "Añade una imagen que muestra un campo de imagen.")
+    guide_add(mut o, "template.add.clock", TPL_ADD_CLOCK, 1, .Open, "Add clock", "Añadir reloj", "Adds a clock that counts the title's time.", "Añade un reloj que cuenta el tiempo del título.")
+    guide_add(mut o, "template.add.ticker", TPL_ADD_TICKER, 1, .Open, "Add ticker", "Añadir teletipo", "Adds a line of running text.", "Añade una línea de texto en movimiento.")
+    guide_add(mut o, "template.add.field", TPL_ADD_FIELD, 1, .Open, "Add field", "Añadir campo", "Starts a new field. Apply sends it.", "Empieza un campo nuevo. Aplicar lo envía.")
+    guide_add(mut o, "template.copy", TPL_COPY, 1, .Open, "Copy selection", "Duplicar selección", "Adds a copy of every selected element.", "Añade una copia de cada elemento seleccionado.")
+    guide_add(mut o, "template.remove", TPL_REMOVE, 1, .Open, "Remove from template", "Quitar de la plantilla", "Press twice. Removes the selection, group or field.", "Pulsa dos veces. Quita la selección, el grupo o el campo.")
+    guide_add(mut o, "template.group", TPL_GROUP, 1, .Open, "Group selection", "Agrupar selección", "Makes a group that moves, hides and fades as one.", "Crea un grupo que se mueve, se oculta y se funde como uno.")
+    guide_add(mut o, "template.ungroup", TPL_UNGROUP, 1, .Open, "Ungroup", "Desagrupar", "Removes the group and leaves its elements.", "Quita el grupo y deja sus elementos.")
+    guide_add(mut o, "template.members", TPL_MEMBERS, 1, .Open, "Set group members", "Fijar miembros del grupo", "Makes the selection the contents of the group.", "Hace de la selección el contenido del grupo.")
+    guide_add(mut o, "template.front", TPL_FRONT, 1, .Open, "Bring to front", "Traer al frente", "Puts the selection above everything else.", "Pone la selección encima de todo.")
+    guide_add(mut o, "template.behind", TPL_BACK, 1, .Open, "Send to back", "Enviar al fondo", "Puts the selection below everything else.", "Pone la selección debajo de todo.")
+    guide_add(mut o, "template.snap", TPL_SNAP, 1, .Open, "Snap to canvas", "Imán del lienzo", "Dragged edges hold to the canvas and its middle.", "Los bordes arrastrados se pegan al lienzo y a su centro.")
+    guide_add(mut o, "template.multi", TPL_MULTI, 1, .Open, "Select several", "Seleccionar varios", "While on, each click adds an element or takes it away.", "Activado, cada clic añade o quita un elemento.")
+    guide_add(mut o, "template.all", TPL_ALL, 1, .Open, "Select all elements", "Seleccionar todo", "Selects every element.", "Selecciona todos los elementos.")
+    let sides: [(str, str, str, str, str); 6] = [("left", "Align left", "Alinear a la izquierda", "left edges", "los bordes izquierdos"), ("center", "Align centre", "Centrar en horizontal", "centres across", "los centros en horizontal"),
+        ("right", "Align right", "Alinear a la derecha", "right edges", "los bordes derechos"), ("top", "Align top", "Alinear arriba", "top edges", "los bordes superiores"),
+        ("middle", "Align middle", "Centrar en vertical", "centres down", "los centros en vertical"), ("bottom", "Align bottom", "Alinear abajo", "bottom edges", "los bordes inferiores")]
+    for i in 0..sides.len() {
+        let row = sides[i]
+        guide_add(mut o, "template.align.${row.0}", TPL_ALIGN + i.to_i64(), 1, .Open, row.1, row.2, "Lines up the ${row.3}. One element uses the canvas.", "Alinea ${row.4}. Un solo elemento usa el lienzo.")
+    }
+    let ways: [(str, str, str); 4] = [("left", "left", "a la izquierda"), ("right", "right", "a la derecha"), ("up", "up", "arriba"), ("down", "down", "abajo")]
+    for i in 0..ways.len() {
+        let row = ways[i]
+        guide_add(mut o, "template.move.${row.0}", TPL_NUDGE + i.to_i64(), 1, .Open, "Move ${row.1}", "Mover ${row.2}", "Moves the selection 10 pixels ${row.1}.", "Mueve la selección 10 píxeles ${row.2}.")
+    }
+    let tabs: [(str, str, str, str, str); 4] = [("place", "Place settings", "Ajustes de lugar", "Shows name, position, size, layer and opacity.", "Muestra nombre, posición, tamaño, capa y opacidad."),
+        ("letters", "Letter settings", "Ajustes de letra", "Shows font, size, spacing and alignment.", "Muestra fuente, tamaño, espaciado y alineación."),
+        ("look", "Colour settings", "Ajustes de color", "Shows colours, outline, shadow and masks.", "Muestra colores, contorno, sombra y máscaras."),
+        ("content", "Content settings", "Ajustes de contenido", "Shows what the element displays.", "Muestra lo que enseña el elemento.")]
+    for i in 0..tabs.len() { guide_add(mut o, "template.tab.${tabs[i].0}", TPL_TAB + i.to_i64(), 1, .Open, tabs[i].1, tabs[i].2, tabs[i].3, tabs[i].4) }
+    guide_add(mut o, "template.choice", TPL_CYCLE, TPL_CELLS.to_i64(), .Open, "Template choice {n}", "Opción {n} de la plantilla", "Turns this setting to its next choice. Apply sends it.", "Pasa este ajuste a su siguiente opción. Aplicar lo envía.")
+    guide_add(mut o, "template.row", TPL_ROW, TPL_ROWS.to_i64(), .Open, "Template row {n}", "Fila {n} de la plantilla", "Chooses this element, group or field.", "Elige este elemento, grupo o campo.")
+}
+
+priv fn template_board_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "template.title", .Open, "Title to design", "Título que se diseña", "Only titles with a design of their own can be edited.", "Solo se pueden editar los títulos con diseño propio.")
+    guide_field(mut o, "template.setting", .Open, "Template setting", "Ajuste de la plantilla", "A value of what is chosen. Nothing is sent until you press Apply.", "Un valor de lo elegido. No se envía nada hasta que pulses Aplicar.")
+    guide_field(mut o, "template.canvas", .Open, "Title canvas", "Lienzo del título", "Click to select, drag to move, drag a corner to resize. The lists and buttons do the same.", "Haz clic para seleccionar, arrastra para mover y arrastra una esquina para cambiar el tamaño. Las listas y los botones hacen lo mismo.")
+}
+
+/// Why a control of the page is off. `id` names a field.
+priv fn template_board_reason(port: TemplateBoardPort, tag: i64, id: str) -> str {
+    let s = port.state
+    if s.server.is_none() || (s.title != 0 && s.source.is_none() && !s.foreign) {
+        if !port.data.problem.is_empty() { return port.data.problem.clone() }
+        if !port.data.refusal.is_empty() { return port.data.refusal.clone() }
+        if !port.data.online { return "Waiting for the daemon. / Esperando al servidor." }
+    }
+    let why = if tag != 0 { tpl_refusal(s, tag) } else if id == "template.title" { tpl_base_refusal(s) } else { tpl_edit_refusal(s) }
+    if why.is_empty() { GUIDE_NOT_NOW.clone() } else { why }
+}
+
+/// The menu of the page, without key equivalents: the window owns those.
+priv fn template_board_menu(lang: freemix.ui.GuideLanguage) -> Vec<MenuRow> {
+    let entries: Vec<GuideEntry> = []
+    template_board_entries(mut entries)
+    let out: Vec<MenuRow> = []
+    for e in entries { if e.count == 1 { out.push(menu_row(e.name.pick(lang), e.first)) } }
+    out
+}

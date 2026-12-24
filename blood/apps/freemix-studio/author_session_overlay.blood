@@ -1,0 +1,142 @@
+namespace freemix_studio_main
+
+// The worker of the Overlays page: `overlay_board_link` on a connection of its
+// own. A command is written at most once. If the connection breaks while one is
+// out, the page has it in doubt, and only the operator repeats it.
+
+priv struct AuthorOverlay { net: AuthorSession, link: OverlayBoardLink }
+
+/// `nonce` must be unique per process: it begins every retry key.
+priv fn new_author_overlay(nonce: str) -> AuthorOverlay fails { freemix.protocol.WireError } {
+    AuthorOverlay { net: new_author_session(.Overlays), link: new_overlay_board_link(nonce)? }
+}
+
+priv fn author_overlay_up(mut w: AuthorOverlay, server: freemix.protocol.ServerIdentity, revision: u64, role: freemix.protocol.Role) {
+    let moved = w.link.server is .Some(old) && !ob_home(old, server)
+    if moved {
+        // What the page still asks was meant for the other show, also a repeat.
+        w.link.first = .None
+        w.link.answers = []
+        w.link.epoch += 1
+    }
+    overlay_board_connected(mut w.link, server, revision, role)
+}
+
+priv fn author_overlay_hear(mut w: AuthorOverlay, news: Vec<AuthorNews>, now_ms: u64) {
+    for item in news {
+        match item {
+            .Up { server, revision, role } => author_overlay_up(mut w, server, revision, role),
+            .Denied { server, revision, role, why } => {
+                // The page then drops what an earlier role let it show.
+                author_overlay_up(mut w, server, revision, role)
+                overlay_board_lost(mut w.link, false, why)
+            }
+            .Down { why, renewing } => overlay_board_lost(mut w.link, renewing, why),
+            .Frame(frame) => { let _ = author_overlay_heard(mut w.link, frame, now_ms) }
+        }
+    }
+}
+
+// Writes what is due: at most a command and a read.
+priv fn author_overlay_write(mut w: AuthorOverlay, now_ms: u64) needs { freemix.client.ClientTransport } {
+    for _ in 0..4 {
+        let .Some(tell) = overlay_board_next(mut w.link, now_ms) else { return }
+        let line: Option<str> = .None
+        if w.net.phase == .Live && w.net.role is .Some(role) { line = author_overlay_line(tell, role) }
+        let .Some(ready) = line else {
+            author_overlay_unsent(mut w.link, tell, now_ms)
+            continue
+        }
+        if author_session_write(w.net, ready) { continue }
+        // Part of the line may have left, so a command is in doubt.
+        let news: Vec<AuthorNews> = []
+        author_session_lost(mut w.net, now_ms, mut news)
+        return author_overlay_hear(mut w, news, now_ms)
+    }
+}
+
+/// One turn, without waiting for answers. Call it every few milliseconds.
+priv fn author_overlay_turn(mut w: AuthorOverlay, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let news: Vec<AuthorNews> = []
+    author_session_step(mut w.net, target, now_ms, mut news)
+    author_overlay_hear(mut w, news, now_ms)
+    // The Undo history is not on this page, so it needs no new snapshot.
+    let _ = overlay_board_history(mut w.link)
+    // A command that was only checked is not out. The end reports it unsent.
+    let after: Vec<AuthorNews> = []
+    author_session_tend(mut w.net, w.link.sent.is_some(), now_ms, mut after)
+    author_overlay_hear(mut w, after, now_ms)
+    author_overlay_write(mut w, now_ms)
+}
+
+/// Takes what the page asks. False: the window is closing.
+priv fn author_overlay_serve(mut w: AuthorOverlay, jobs: std.sync.Channel<OverlayBoardJob>, now_ms: u64) -> bool {
+    if jobs.is_closed() { return false }
+    for _ in 0..OB_JOB_ROOM {
+        match jobs.try_recv() {
+            .Ok(job) => {
+                match job {
+                    .Show { visible } => author_session_want(mut w.net, visible, now_ms),
+                    .Refresh => if w.net.phase == .Idle { author_session_retry(mut w.net, now_ms) },
+                    _ => {},
+                }
+                overlay_board_job(mut w.link, job)
+            }
+            .Err(.Closed) => return false,
+            .Err(.Empty) => break,
+        }
+    }
+    true
+}
+
+/// A frame without room is made again, with its answers.
+priv fn author_overlay_publish(mut w: AuthorOverlay, frames: std.sync.Channel<OverlayBoardFrame>) {
+    let version = w.link.sync.version()
+    if version != w.link.version {
+        w.link.version = version
+        w.link.changed = true
+    }
+    if w.link.changed && frames.try_send(overlay_board_frame(w.link)) is .Ok(_) {
+        w.link.changed = false
+        w.link.answers = []
+    }
+}
+
+/// Whether to go on waiting for the command that is out. It asks nothing more
+/// and never connects again.
+priv fn author_overlay_drain(mut w: AuthorOverlay, target: DeckTarget, until_ms: u64, now_ms: u64) -> bool needs { freemix.client.ClientTransport } {
+    if w.link.sent.is_none() || w.net.phase != .Live || now_ms >= until_ms { return false }
+    let news: Vec<AuthorNews> = []
+    author_session_step(mut w.net, target, now_ms, mut news)
+    author_overlay_hear(mut w, news, now_ms)
+    w.link.sent.is_some() && w.net.phase == .Live
+}
+
+priv fn AuthorOverlay.close(mut w: AuthorOverlay) needs { freemix.client.ClientTransport } { author_session_close(mut w.net) }
+
+/// Owns the session until `jobs` is closed. Run it beside `outputs_worker`.
+/// Nothing that still waits when the window closes is sent.
+priv fn author_overlay_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<OverlayBoardJob>, frames: std.sync.Channel<OverlayBoardFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let w = new_author_overlay(nonce) catch {
+            _ => {
+                let _ = frames.try_send(OverlayBoardFrame { data: OverlayBoardData { problem: ob_text("The overlay session could not start.", "No se pudo iniciar la sesión de superposiciones.") } })
+                return
+            }
+        }
+        defer w.close()
+        loop {
+            let now = std.sys.Clock.now() / 1_000_000
+            if !author_overlay_serve(mut w, jobs, now) { break }
+            author_overlay_turn(mut w, target, now)
+            author_overlay_publish(mut w, frames)
+            let rest: i64 = if w.net.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch { _ => return }
+        }
+        let until = std.sys.Clock.now() / 1_000_000 + AS_DRAIN_MS
+        while author_overlay_drain(mut w, target, until, std.sys.Clock.now() / 1_000_000) {
+            std.tasks.sleep(std.time.millis(4)) catch { _ => return }
+        }
+    }
+}

@@ -1,0 +1,1081 @@
+namespace freemix_studio_main
+
+// The Media Lists page without AppKit (IN-006): the items of one list input,
+// what is typed about them, and the next request.
+//
+// Each Save is one edit of the show and one step of its undo: a title, the
+// marks, the file and the options are saved apart. What is typed stays here
+// until it is saved or discarded, also when the server refuses it or is gone.
+// A part that somebody else changed meanwhile is a conflict, and Save is off
+// until the operator decides. Parts that were not touched just follow the show.
+//
+// Files are named by their address in the show. The page opens no file and
+// knows no path of this Mac.
+//
+// An edit whose outcome is unknown is a doubt: only the operator repeats it,
+// with its first key, or dismisses it. Cueing is live and is never offered again
+// by itself: the active item is on screen.
+
+priv const LB_FIRST: i64 = 2801
+priv const LB_REFRESH: i64 = 2801
+/// Choose the item before or after, for the keyboard.
+priv const LB_ABOVE: i64 = 2802
+priv const LB_BELOW: i64 = 2803
+priv const LB_BACK: i64 = 2804
+priv const LB_NEXT: i64 = 2805
+priv const LB_MARK: i64 = 2806
+priv const LB_UNMARK: i64 = 2807
+priv const LB_EARLIER: i64 = 2808
+priv const LB_LATER: i64 = 2809
+priv const LB_PLACE: i64 = 2810
+priv const LB_REMOVE: i64 = 2811
+priv const LB_CUE: i64 = 2812
+priv const LB_SAVE_TITLE: i64 = 2813
+priv const LB_SAVE_MARKS: i64 = 2814
+priv const LB_REPLACE: i64 = 2815
+priv const LB_DISCARD: i64 = 2816
+priv const LB_KEEP: i64 = 2817
+priv const LB_ADD: i64 = 2818
+priv const LB_INSERT: i64 = 2819
+priv const LB_IMPORT: i64 = 2820
+priv const LB_MAKE: i64 = 2821
+priv const LB_EXPORT: i64 = 2822
+priv const LB_AUTO_NEXT: i64 = 2823
+priv const LB_AUTO_FIRST: i64 = 2824
+priv const LB_LOOP: i64 = 2825
+priv const LB_SHUFFLE: i64 = 2826
+priv const LB_RESHUFFLE: i64 = 2827
+priv const LB_SAVE_OPTIONS: i64 = 2828
+priv const LB_REPEAT: i64 = 2829
+priv const LB_DISMISS: i64 = 2830
+priv const LB_ROW: i64 = 2841
+priv const LB_ROWS: u64 = 8
+priv const LB_LAST: i64 = 2899
+
+priv const LB_AGAIN_MS: u64 = 4_000
+/// Longer than the session's own limit, so that the page hears it from there.
+priv const LB_WAIT_MS: u64 = 12_000
+
+/// What the page knows of its session.
+priv struct LbData {
+    online: bool = false
+    /// Counts broken connections, so that a short break is not missed.
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    /// Why there is no session or no reading.
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    /// False while a change that is known of has not been read yet.
+    current: bool = false
+    /// Another number after anything that may have changed a list.
+    stamp: u64 = 0
+    /// Every input of the show, and those that are lists.
+    inputs: Vec<(u64, str)> = []
+    lists: Option<Vec<freemix.protocol.ListEditSummary>> = .None
+    /// The input that `view` and `plain` are about.
+    focus: u64 = 0
+    /// All items of that list, never a part of them.
+    view: Option<freemix.ui.ListEditDesk> = .None
+    /// The input is not a list.
+    plain: bool = false
+}
+
+@derive(Eq)
+priv enum LbAct {
+    Edit { command: freemix.protocol.ListEditCommand }
+    /// Reads the list as a playlist.
+    Export { input: u64 }
+}
+
+/// Send it once, now. `again` is the operator's own repeat of an edit. `total`
+/// is how many items the list had.
+@derive(Eq)
+priv struct LbOperation { token: u64, act: LbAct, stamp: u64, total: u64 = 0, again: bool = false }
+
+@derive(Eq, Show)
+priv enum LbOutcome {
+    Accepted
+    /// The answer to `Export`.
+    Text { text: str }
+    /// Nothing was done, because the show changed first.
+    Stale
+    /// `issue` is the daemon's code. Its message is never shown.
+    Refused { issue: str }
+    /// It never left this Mac.
+    Unsent
+    /// It may have been done.
+    Unknown
+}
+
+priv struct LbFlight { operation: LbOperation, server: freemix.protocol.ServerIdentity, at_ms: u64 }
+
+/// What the list says about a doubt.
+@derive(Copy, Eq, Show)
+priv enum LbVerdict { Reading, NotDone, Done, Gone }
+
+/// Between what is typed and what is saved.
+@derive(Copy, Eq, Show)
+priv enum LbClash { Clear, Changed, Gone }
+
+/// One item as its fields show it. Text may not mean anything yet.
+@derive(Eq, Show)
+priv struct LbForm { title: str = "", file: str = "", first: str = "", last: str = "" }
+
+/// `base` is what was saved when the operator began, part by part.
+priv struct LbDraft { item: u32, base: LbForm, form: LbForm }
+
+@derive(Eq, Show)
+priv struct LbOptions {
+    auto_next: bool = true
+    auto_first: bool = false
+    loop_list: bool = false
+    seed: Option<u64> = .None
+    // Place in LB_KINDS.
+    kind: u64 = 0
+    frames: str = "15"
+}
+
+priv struct LbOptionsDraft { base: LbOptions, form: LbOptions }
+
+priv const LB_KINDS: [freemix.protocol.MediaListTransitionKind; 4] = [.Cut, .Fade, .Dip, .Wipe]
+
+/// What was on screen when a control was pressed.
+@derive(Eq)
+priv struct LbSeen { epoch: u64 = 0, stamp: u64 = 0, input: u64 = 0, item: u32 = 0, marked: Vec<u32> = [], rows: Vec<u32> = [] }
+
+priv struct LbState {
+    online: bool = false
+    epoch: u64 = 0
+    stamp: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    now_ms: u64 = 0
+    // Never starts over: a token names a retry key.
+    tokens: u64 = 0
+    flight: Option<LbFlight> = .None
+    doubt: Option<LbFlight> = .None
+
+    input: u64 = 0
+    item: u32 = 0
+    // Where the item was, so that its neighbour follows when it is removed.
+    place: u64 = 0
+    page: u64 = 0
+    // For Remove, in the order they were marked.
+    marked: Vec<u32> = []
+    // Items that this page removed. That they are gone is no news.
+    removed: Vec<u32> = []
+    search: str = ""
+    // The items that match `search`, in the saved order.
+    shown: Vec<u32> = []
+    view: Option<freemix.ui.ListEditDesk> = .None
+    draft: Option<LbDraft> = .None
+    options: Option<LbOptionsDraft> = .None
+    // The text box: files to add, or a playlist. `exported` is one that the
+    // server wrote and nobody has changed.
+    files: str = ""
+    exported: bool = false
+    folder: str = ""
+    goto: str = ""
+
+    // A control that was pressed once, what it was for, and until when the
+    // second press counts.
+    again: i64 = 0
+    again_for: LbSeen = LbSeen {}
+    again_until: u64 = 0
+    note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    warn: bool = false
+}
+
+priv fn lb_text(en: str, es: str) -> freemix.ui.GuideText { freemix.ui.guide_text(en, es) }
+
+priv fn lb_fine() -> freemix.ui.GuideText { lb_text("", "") }
+
+priv fn lb_say(mut s: LbState, text: freemix.ui.GuideText, warn: bool = true) {
+    s.note = text.clone()
+    s.warn = warn
+}
+
+priv fn lb_calm(mut s: LbState) {
+    s.again = 0
+    s.again_for = LbSeen {}
+    s.again_until = 0
+}
+
+priv fn lb_reader(role: Option<freemix.protocol.Role>) -> bool {
+    if role is .Some(r) { freemix.protocol.ListEditPart.Lists.allowed(r, false) } else { false }
+}
+
+priv fn lb_editor(role: Option<freemix.protocol.Role>) -> bool {
+    if role is .Some(r) { freemix.protocol.list_edit_allows(r, false) } else { false }
+}
+
+priv fn lb_operator(role: Option<freemix.protocol.Role>) -> bool {
+    let .Some(r) = role else { return false }
+    freemix.protocol.ListEditCommand { input: 1, operation: .Select { item: 1 } }.allowed(r, false)
+}
+
+// ---- What the texts mean -------------------------------------------------
+
+priv fn lb_form(row: freemix.protocol.ListEditRow) -> LbForm {
+    LbForm { title: row.title.clone() ?? "", file: row.uri.clone() ?? "", first: "${row.mark_in}",
+        last: if row.mark_out is .Some(out) { "${out}" } else { "" } }
+}
+
+priv fn lb_options(saved: freemix.protocol.MediaListOptionsSpec) -> LbOptions {
+    let kind: u64 = 0
+    for i in 0..LB_KINDS.len() { if LB_KINDS[i] == saved.transition.kind { kind = i } }
+    LbOptions { auto_next: saved.auto_next, auto_first: saved.auto_first, loop_list: saved.loop_list, seed: saved.shuffle_seed, kind,
+        frames: "${saved.transition.duration_frames}" }
+}
+
+/// A place in the show's files, as people type it: with or without `asset://`.
+/// Paths of this Mac and network addresses are not one.
+priv fn lb_place_in_show(text: str) -> Option<str> {
+    let key = text.trim().clone()
+    if key.starts_with("asset://") { key = "${key[8..key.len()]}" }
+    if key.is_empty() || key.len() > 1_016 || key.starts_with("~") { return .None }
+    // Not `#`, `%`, `:`, `?` or a backslash: addresses have no escapes.
+    for c in key.chars() { if c < 32 || c == 127 || c == 35 || c == 37 || c == 58 || c == 63 || c == 92 { return .None } }
+    // An empty step also stands for a slash at either end.
+    for step in std.text.split(key, "/") { if step.is_empty() || step == "." || step == ".." { return .None } }
+    .Some(key)
+}
+
+priv fn lb_address(text: str) -> Result<str, freemix.ui.GuideText> {
+    if text.trim().is_empty() { return .Err(lb_text("Enter the file's address in the show.", "Escribe la dirección del archivo en el proyecto.")) }
+    if lb_place_in_show(text) is .Some(key) { return .Ok("asset://${key}") }
+    .Err(lb_text("Only files of the show can be added, for example asset://clips/a.mp4. Import other files first.",
+        "Solo se pueden añadir archivos del proyecto, por ejemplo asset://clips/a.mp4. Importa antes los demás."))
+}
+
+priv fn lb_title(text: str) -> Result<Option<str>, freemix.ui.GuideText> {
+    let title = text.trim().clone()
+    if title.is_empty() { return .Ok(.None) }
+    let bad = title.len() > freemix.protocol.MAX_MEDIA_LIST_TITLE_BYTES
+    for c in title.chars() { if c < 32 || c == 127 { bad = true } }
+    if bad { .Err(lb_text("A title has at most 128 bytes, on one line.", "Un título tiene como máximo 128 bytes, en una línea.")) } else { .Ok(.Some(title)) }
+}
+
+// Whole frames, or nothing for text that is no number of them.
+priv fn lb_frame(text: str) -> Option<u64> {
+    let .Some(value) = designer_parse(text, 0) else { return .None }
+    if value < 0 || value.to_u64() > freemix.protocol.MAX_MEDIA_FRAME { .None } else { .Some(value.to_u64()) }
+}
+
+priv fn lb_marks(form: LbForm, length: Option<freemix.protocol.MediaListItemLength>) -> Result<(u64, Option<u64>), freemix.ui.GuideText> {
+    // An empty In is the start, as an empty Out is the end.
+    let first: u64 = 0
+    if !form.first.trim().is_empty() {
+        let .Some(at) = lb_frame(form.first) else { return .Err(lb_text("In is a whole number of frames, from 0.", "Entrada es un número entero de fotogramas, desde 0.")) }
+        first = at
+    }
+    // Whether the marks still fit a file is only known once it is measured.
+    if length is .Some(file) && first >= file.frames {
+        return .Err(lb_text("In is past the end: the file has ${file.frames} frames.", "Entrada está más allá del final: el archivo tiene ${file.frames} fotogramas."))
+    }
+    if form.last.trim().is_empty() { return .Ok((first, .None)) }
+    let .Some(last) = lb_frame(form.last) else { return .Err(lb_text("Out is a whole number of frames, or empty for the end.", "Salida es un número entero de fotogramas, o vacío para el final.")) }
+    if last <= first { return .Err(lb_text("Out must come after In.", "Salida debe ir después de Entrada.")) }
+    .Ok((first, .Some(last)))
+}
+
+/// The files in the text box: one address in each line, and after " | " a title.
+priv fn lb_files(text: str) -> Result<Vec<freemix.protocol.ListEditItem>, freemix.ui.GuideText> {
+    let out: Vec<freemix.protocol.ListEditItem> = []
+    let lines = std.text.split(text, "\n")
+    for i in 0..lines.len() {
+        if lines[i].trim().is_empty() { continue }
+        let parts = std.text.split(lines[i], " | ")
+        let title: Option<str> = .None
+        if parts.len() > 2 { return .Err(lb_text("Line ${i + 1}: write one address, then \" | \" and one title.", "Línea ${i + 1}: escribe una dirección, luego \" | \" y un título.")) }
+        if parts.len() == 2 {
+            match lb_title(parts[1]) {
+                .Ok(name) => title = name.clone(),
+                .Err(why) => return .Err(lb_text("Line ${i + 1}: ${why.en}", "Línea ${i + 1}: ${why.es}")),
+            }
+        }
+        match lb_address(parts[0]) {
+            .Ok(uri) => out.push(freemix.protocol.ListEditItem { uri: uri.clone(), title }),
+            .Err(why) => return .Err(lb_text("Line ${i + 1}: ${why.en}", "Línea ${i + 1}: ${why.es}")),
+        }
+    }
+    if out.is_empty() { return .Err(lb_text("Enter files in the box first, one address in each line.", "Escribe antes archivos en el cuadro, una dirección por línea.")) }
+    .Ok(out)
+}
+
+priv fn lb_spec(form: LbOptions) -> Result<freemix.protocol.MediaListOptionsSpec, freemix.ui.GuideText> {
+    let most = freemix.protocol.MAX_MEDIA_LIST_TRANSITION_FRAMES
+    let frames = lb_frame(form.frames) ?? 0
+    if frames < 1 || frames > most.to_u64() { return .Err(lb_text("A transition lasts 1 to ${most} frames.", "Una transición dura de 1 a ${most} fotogramas.")) }
+    .Ok(freemix.protocol.MediaListOptionsSpec { auto_next: form.auto_next, auto_first: form.auto_first, loop_list: form.loop_list, shuffle_seed: form.seed,
+        transition: freemix.protocol.MediaListTransitionSpec { kind: LB_KINDS[form.kind], duration_frames: frames.to_u32() } })
+}
+
+// ---- What is chosen ------------------------------------------------------
+
+priv fn lb_count(s: LbState) -> u64 { if s.view is .Some(view) { view.rows.len() } else { 0 } }
+
+/// The place of an item in the saved order.
+priv fn lb_at(s: LbState, item: u32) -> Option<u64> {
+    let .Some(view) = s.view else { return .None }
+    for i in 0..view.rows.len() { if view.rows[i].item == item { return .Some(i) } }
+    .None
+}
+
+priv fn lb_row(s: LbState, item: u32) -> Option<freemix.protocol.ListEditRow> {
+    let .Some(at) = lb_at(s, item) else { return .None }
+    if s.view is .Some(view) { view.rows.get_cloned(at) } else { .None }
+}
+
+// Among the items that match the search.
+priv fn lb_shown_at(s: LbState) -> Option<u64> {
+    for i in 0..s.shown.len() { if s.shown[i] == s.item { return .Some(i) } }
+    .None
+}
+
+priv fn lb_page_items(s: LbState) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..s.shown.len() { if i / LB_ROWS == s.page { out.push(s.shown[i]) } }
+    out
+}
+
+priv fn lb_seen(s: LbState) -> LbSeen {
+    LbSeen { epoch: s.epoch, stamp: s.stamp, input: s.input, item: s.item, marked: s.marked.clone(), rows: lb_page_items(s) }
+}
+
+priv fn lb_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+// Every word must be somewhere in the number, title or address.
+priv fn lb_filter(mut s: LbState) {
+    let words = std.text.split(lb_lower(s.search), " ")
+    let out: Vec<u32> = []
+    if s.view is .Some(view) {
+        for row in view.rows {
+            let text = if s.search.is_empty() { "" } else { lb_lower("${row.item} ${row.label} ${row.title ?? ""} ${row.uri ?? ""}") }
+            let fits = true
+            for word in words { if !text.contains(word) { fits = false } }
+            if fits { out.push(row.item) }
+        }
+    }
+    s.shown = out
+    s.page = std.num.min(s.page, title_desk_last_page(s.shown.len(), LB_ROWS))
+}
+
+priv fn lb_pick(mut s: LbState, item: u32) {
+    s.item = item
+    if lb_at(s, item) is .Some(at) { s.place = at }
+    if lb_shown_at(s) is .Some(at) { s.page = at / LB_ROWS }
+    lb_calm(mut s)
+}
+
+/// What the item's fields show: what was typed, or what is saved.
+priv fn lb_shown_form(s: LbState) -> Option<LbForm> {
+    if s.draft is .Some(draft) { return .Some(draft.form.clone()) }
+    let .Some(row) = lb_row(s, s.item) else { return .None }
+    .Some(lb_form(row))
+}
+
+priv fn lb_shown_options(s: LbState) -> Option<LbOptions> {
+    if s.options is .Some(draft) { return .Some(draft.form.clone()) }
+    let .Some(view) = s.view else { return .None }
+    let .Some(sheet) = view.sheet else { return .None }
+    .Some(lb_options(sheet.options))
+}
+
+priv fn lb_sheet_locked(s: LbState) -> bool { s.view is .Some(view) && view.sheet is .Some(sheet) && sheet.locked }
+
+priv fn lb_on_air(s: LbState) -> bool { s.view is .Some(view) && view.sheet is .Some(sheet) && sheet.on_air }
+
+/// The item that plays or is cued, or 0.
+priv fn lb_active(s: LbState) -> u32 { if s.view is .Some(view) && view.sheet is .Some(sheet) { sheet.active } else { 0 } }
+
+// ---- Drafts --------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum LbPart { Title, File, Marks }
+
+priv const LB_PARTS: [LbPart; 3] = [.Title, .File, .Marks]
+
+priv fn lb_same(a: LbForm, b: LbForm, part: LbPart) -> bool {
+    match part { .Title => a.title == b.title, .File => a.file == b.file, .Marks => a.first == b.first && a.last == b.last }
+}
+
+priv fn lb_take_part(mut into: LbForm, from: LbForm, part: LbPart) {
+    match part {
+        .Title => { into.title = from.title.clone() }
+        .File => { into.file = from.file.clone() }
+        .Marks => {
+            into.first = from.first.clone()
+            into.last = from.last.clone()
+        }
+    }
+}
+
+priv fn lb_touched(s: LbState, part: LbPart) -> bool { s.draft is .Some(draft) && !lb_same(draft.form, draft.base, part) }
+
+priv fn lb_clash(s: LbState) -> LbClash {
+    let .Some(draft) = s.draft else { return .Clear }
+    if s.view.is_none() { return .Clear }
+    let .Some(row) = lb_row(s, draft.item) else { return .Gone }
+    let now = lb_form(row)
+    for part in LB_PARTS { if !lb_same(draft.form, draft.base, part) && !lb_same(draft.base, now, part) { return .Changed } }
+    .Clear
+}
+
+priv fn lb_options_clash(s: LbState) -> bool {
+    let .Some(draft) = s.options else { return false }
+    s.view is .Some(view) && view.sheet is .Some(sheet) && lb_options(sheet.options) != draft.base
+}
+
+// Parts that nobody typed in, or that the show already has as they were typed,
+// follow the show. The rest stays, and is compared by `lb_clash`.
+priv fn lb_merge(mut s: LbState) {
+    if s.draft.clone() is .Some(held) && lb_row(s, held.item) is .Some(row) {
+        let now = lb_form(row)
+        let (base, form) = (held.base.clone(), held.form.clone())
+        for part in LB_PARTS {
+            if lb_same(form, base, part) || lb_same(form, now, part) {
+                lb_take_part(mut base, now, part)
+                lb_take_part(mut form, now, part)
+            }
+        }
+        s.draft = if form == base { Option.None } else { Option.Some(LbDraft { item: held.item, base, form }) }
+    }
+    if s.options.clone() is .Some(held) && s.view is .Some(view) && view.sheet is .Some(sheet) {
+        if lb_options(sheet.options) == held.form { s.options = .None }
+    }
+}
+
+/// Takes the fields as they stand now. What says the same as the show is no
+/// draft.
+priv fn lb_type(mut s: LbState, form: LbForm) {
+    let .Some(old) = lb_shown_form(s) else { return }
+    if form == old || !lb_typing_off(s).en.is_empty() { return }
+    if s.draft.clone() is .Some(draft) {
+        s.draft = .Some(LbDraft { form: form.clone(), ..draft })
+    } else { s.draft = .Some(LbDraft { item: s.item, base: old, form: form.clone() }) }
+    lb_merge(mut s)
+}
+
+priv fn lb_type_options(mut s: LbState, form: LbOptions) {
+    let .Some(old) = lb_shown_options(s) else { return }
+    if form == old || !lb_typing_off(s).en.is_empty() { return }
+    if s.options.clone() is .Some(draft) {
+        s.options = .Some(LbOptionsDraft { form: form.clone(), ..draft })
+    } else { s.options = .Some(LbOptionsDraft { base: old, form: form.clone() }) }
+    lb_merge(mut s)
+}
+
+priv fn lb_type_files(mut s: LbState, text: str) {
+    if text == s.files || !lb_box_off(s).en.is_empty() { return }
+    s.files = text.clone()
+    s.exported = false
+}
+
+priv fn lb_type_search(mut s: LbState, text: str) {
+    if text == s.search { return }
+    s.search = text.clone()
+    s.page = 0
+    lb_filter(mut s)
+    if lb_shown_at(s) is .Some(at) { s.page = at / LB_ROWS }
+}
+
+priv fn lb_drafted(s: LbState) -> bool { s.draft.is_some() || s.options.is_some() }
+
+/// Whether closing the window would lose something typed or an answer.
+priv fn lb_unsaved(s: LbState) -> bool {
+    lb_drafted(s) || s.doubt.is_some() || (!s.files.trim().is_empty() && !s.exported) || (s.flight is .Some(out) && out.operation.act is .Edit { .. })
+}
+
+priv fn lb_choose_input(mut s: LbState, input: u64) {
+    if input == s.input { return }
+    if lb_drafted(s) { return lb_say(mut s, lb_unsaved_first()) }
+    // The verdict on a doubt is read from its own list.
+    if s.flight.is_some() || s.doubt.is_some() { return lb_say(mut s, lb_text("Settle the last change first.", "Resuelve antes el último cambio.")) }
+    lb_close_list(mut s)
+    s.input = input
+    lb_say(mut s, lb_fine())
+}
+
+// ---- Following the session -----------------------------------------------
+
+priv fn lb_close_list(mut s: LbState) {
+    s.view = .None
+    s.item = 0
+    s.place = 0
+    s.page = 0
+    s.marked = []
+    s.removed = []
+    s.shown = []
+    s.search = ""
+    s.goto = ""
+    lb_calm(mut s)
+}
+
+// Everything the server said, and all that was made of it.
+priv fn lb_blank(mut s: LbState) {
+    lb_close_list(mut s)
+    s.input = 0
+    s.draft = .None
+    s.options = .None
+    s.files = ""
+    s.exported = false
+    s.folder = ""
+}
+
+priv fn lb_unsure(mut s: LbState) {
+    let .Some(lost) = s.flight.take() else { return }
+    match lb_lost_kind(lost.operation.act) {
+        .Read => lb_say(mut s, lb_text("The playlist did not arrive. Ask again.", "La lista no llegó. Pídela otra vez.")),
+        .Live => lb_say(mut s, lb_text("The answer was lost. Look at the active item before you cue again.", "Se perdió la respuesta. Mira el elemento activo antes de preparar otra vez.")),
+        .Saved => {
+            s.doubt = .Some(lost)
+            lb_say(mut s, lb_fine())
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum LbKind { Read, Live, Saved }
+
+priv fn lb_lost_kind(act: LbAct) -> LbKind {
+    match act { .Export { .. } => .Read, .Edit { command } => if command.operation.is_live() { .Live } else { .Saved } }
+}
+
+priv fn lb_follow(mut s: LbState, view: freemix.ui.ListEditDesk) {
+    let same = s.view is .Some(old) && old == view
+    if same { return }
+    let visible = lb_shown_at(s) is .Some(old) && old / LB_ROWS == s.page
+    s.view = .Some(view.clone())
+    lb_filter(mut s)
+    lb_merge(mut s)
+    s.marked.retain { id => view.rows.any { row => row.item == id } }
+    if lb_at(s, s.item) is .Some(at) {
+        s.place = at
+        // It stays in sight when it moves.
+        if visible && lb_shown_at(s) is .Some(now) { s.page = now / LB_ROWS }
+        return
+    }
+    // The operator decides what becomes of text about an item that is gone.
+    if s.draft.is_some() || view.rows.is_empty() { return }
+    if s.item != 0 && !s.removed.contains(s.item) { lb_say(mut s, lb_text("The chosen item was removed by somebody else.", "Otra persona quitó el elemento elegido.")) }
+    s.removed = []
+    lb_pick(mut s, view.rows[std.num.min(s.place, view.rows.len() - 1)].item)
+}
+
+/// Follows the session. Call once per pass, before anything else.
+priv fn lb_sync(mut s: LbState, data: LbData, now_ms: u64) {
+    s.now_ms = now_ms
+    if s.epoch != data.epoch || (s.online && !data.online) {
+        lb_unsure(mut s)
+        lb_calm(mut s)
+    }
+    s.online = data.online
+    s.epoch = data.epoch
+    if data.role.is_some() && data.role != s.role {
+        lb_calm(mut s)
+        // Whoever may not read the lists keeps nothing of them here, and
+        // whoever may not see addresses keeps none.
+        if !lb_reader(data.role) || (lb_editor(s.role) && !lb_editor(data.role)) {
+            lb_blank(mut s)
+            s.flight = .None
+            s.doubt = .None
+            lb_say(mut s, lb_fine())
+        }
+        s.role = data.role
+    }
+    if s.again != 0 && (now_ms >= s.again_until || s.stamp != data.stamp) { lb_calm(mut s) }
+    s.stamp = data.stamp
+    let late = s.flight is .Some(out) && now_ms.saturating_sub(out.at_ms) >= LB_WAIT_MS
+    if late { lb_unsure(mut s) }
+    // While offline the last reading stays on screen, but nothing acts on it.
+    if !lb_reader(s.role) { return }
+    let .Some(server) = data.server else { return }
+    if s.server is .Some(old) && !plugin_desk_home(old, server) {
+        // Numbers and files of another show mean nothing in this one.
+        let lost = lb_unsaved(s)
+        lb_blank(mut s)
+        s.doubt = .None
+        s.flight = .None
+        if lost { lb_say(mut s, lb_text("This is another show now, so what was not saved was dropped.", "Es otro proyecto, así que se descartó lo que no estaba guardado.")) }
+    }
+    s.server = .Some(server.clone())
+    if s.input == 0 && data.lists is .Some(lists) {
+        if !lists.is_empty() { s.input = lists[0].input } else if !data.inputs.is_empty() { s.input = data.inputs[0].0 }
+    }
+    if data.view is .Some(view) && view.input == s.input { return lb_follow(mut s, view) }
+    // The list was taken back. A draft still shows what it was about.
+    if data.current && data.plain && s.view.is_some() && !lb_drafted(s) { lb_close_list(mut s) }
+}
+
+// ---- Doubt ---------------------------------------------------------------
+
+priv fn lb_verdict(s: LbState, data: LbData) -> LbVerdict {
+    let .Some(doubt) = s.doubt else { return .Reading }
+    let .Edit { command } = doubt.operation.act else { return .Gone }
+    if !data.online || !data.current { return .Reading }
+    if data.server is .Some(server) && !plugin_desk_home(server, doubt.server) { return .Gone }
+    if command.operation is .Create { .. } { return if data.plain { .NotDone } else { .Done } }
+    if data.plain { return .Gone }
+    let .Some(view) = data.view else { return .Reading }
+    let .Some(sheet) = view.sheet else { return .Reading }
+    let (now, before) = (view.rows.len(), doubt.operation.total)
+    let done = match command.operation {
+        .Create { .. } => true,
+        .Insert { items, .. } => now >= before + items.len(),
+        .ImportM3u { .. } => now > before,
+        .Remove { items } => !(view.rows.any { row => items.contains(row.item) }),
+        .Reorder { items } => view.rows.map { row => row.item } == items,
+        .Replace { item, uri, title } => view.rows.any { row => row.item == item && row.uri == .Some(uri.clone()) && row.title == title },
+        .Trim { item, mark_in, mark_out } => view.rows.any { row => row.item == item && row.mark_in == mark_in && row.mark_out == mark_out },
+        .Rename { item, title } => view.rows.any { row => row.item == item && row.title == title },
+        .Options { options } => sheet.options == options,
+        .Select { item } => sheet.active == item,
+    }
+    if done { .Done } else { .NotDone }
+}
+
+/// Why the edit in doubt cannot be repeated, or nothing.
+priv fn lb_repeat_off(s: LbState, data: LbData) -> freemix.ui.GuideText {
+    if s.doubt.is_none() { return lb_text("No change is in doubt.", "Ningún cambio está en duda.") }
+    if !lb_editor(s.role) { return lb_needs_editor() }
+    match lb_verdict(s, data) {
+        .Reading => lb_reading(),
+        .Gone => lb_text("The show or the list was replaced. Dismiss this change.", "El proyecto o la lista se reemplazó. Descarta este cambio."),
+        _ => lb_fine(),
+    }
+}
+
+// ---- Why something is off ------------------------------------------------
+
+/// Why nothing at all can be read or asked, or nothing.
+priv fn lb_offline(data: LbData) -> freemix.ui.GuideText {
+    if data.role.is_some() && !lb_reader(data.role) { return lb_needs_reader() }
+    if data.online { return lb_fine() }
+    if data.problem.en.is_empty() { lb_text("Waiting for the server.", "Esperando al servidor.") } else { data.problem.clone() }
+}
+
+priv fn lb_busy(s: LbState) -> freemix.ui.GuideText {
+    if s.flight.is_some() { return lb_text("Waiting for the last change.", "Esperando el último cambio.") }
+    if s.doubt.is_some() { return lb_text("Repeat or dismiss the last change first.", "Repite o descarta antes el último cambio.") }
+    lb_fine()
+}
+
+/// Why nothing new can be decided from what is on screen, or nothing.
+priv fn lb_blocked(s: LbState, data: LbData) -> freemix.ui.GuideText {
+    let why = lb_offline(data)
+    if why.en.is_empty() { why = lb_busy(s) }
+    if !why.en.is_empty() { return why }
+    if !data.problem.en.is_empty() { return data.problem.clone() }
+    if !data.current { return lb_reading() }
+    if s.input == 0 { return lb_text("The show has no inputs.", "El proyecto no tiene entradas.") }
+    if !(data.inputs.any { row => row.0 == s.input }) { return lb_text("This input is no longer in the show.", "Esta entrada ya no está en el proyecto.") }
+    if !data.plain && s.view.is_none() { return lb_reading() }
+    lb_fine()
+}
+
+/// Why this list cannot be edited, or nothing.
+priv fn lb_edit_off(s: LbState, data: LbData) -> freemix.ui.GuideText {
+    let why = lb_blocked(s, data)
+    if !why.en.is_empty() { return why }
+    if !lb_editor(s.role) { return lb_needs_editor() }
+    if data.plain { return lb_plain() }
+    if lb_sheet_locked(s) { return lb_padlock() }
+    lb_fine()
+}
+
+/// Why the fields of an item and the options take no typing, or nothing. They
+/// do while there is no connection: what is typed is compared later.
+priv fn lb_typing_off(s: LbState) -> freemix.ui.GuideText {
+    if s.role.is_some() && !lb_editor(s.role) { return lb_needs_editor() }
+    if s.view.is_none() { return lb_text("Choose a media list first.", "Elige antes una lista de medios.") }
+    let why = lb_busy(s)
+    if !why.en.is_empty() { return why }
+    if lb_sheet_locked(s) { return lb_padlock() }
+    if lb_clash(s) == .Gone { return lb_clash_text(.Gone) }
+    lb_fine()
+}
+
+/// Why the text box takes no typing, or nothing.
+priv fn lb_box_off(s: LbState) -> freemix.ui.GuideText {
+    if !lb_editor(s.role) { lb_needs_editor() } else { lb_busy(s) }
+}
+
+/// The edit behind a control, checked, or why it is off.
+priv fn lb_edit(s: LbState, data: LbData, tag: i64) -> Result<freemix.protocol.ListEditOperation, freemix.ui.GuideText> {
+    let why = lb_edit_off(s, data)
+    if !why.en.is_empty() { return .Err(why) }
+    let count = lb_count(s)
+    match tag {
+        LB_ADD | LB_INSERT => {
+            let items = lb_files(s.files)?
+            if count + items.len() > freemix.protocol.MAX_MEDIA_LIST_ITEMS { return .Err(lb_reason("too_many")) }
+            if tag == LB_ADD { return .Ok(.Insert { items, index: .None }) }
+            let .Some(at) = lb_at(s, s.item) else { return .Err(lb_choose()) }
+            return .Ok(.Insert { items, index: .Some(at.to_u32()) })
+        }
+        LB_IMPORT => {
+            if s.files.trim().is_empty() { return .Err(lb_text("Paste the text of an M3U playlist into the box first.", "Pega antes en el cuadro el texto de una lista M3U.")) }
+            let folder: str = ""
+            if !s.folder.trim().is_empty() {
+                let .Some(key) = lb_place_in_show(s.folder) else { return .Err(lb_text("The folder is one of the show's, for example clips/day1.", "La carpeta es una del proyecto, por ejemplo clips/dia1.")) }
+                folder = key
+            }
+            return .Ok(.ImportM3u { text: s.files.clone(), folder, index: .None })
+        }
+        LB_SAVE_OPTIONS => {
+            let .Some(draft) = s.options else { return .Err(lb_text("The options have no unsaved changes.", "Las opciones no tienen cambios sin guardar.")) }
+            if lb_options_clash(s) { return .Err(lb_clash_text(.Changed)) }
+            return .Ok(.Options { options: lb_spec(draft.form)? })
+        }
+        LB_REMOVE => {
+            if s.draft.is_some() { return .Err(lb_unsaved_first()) }
+            let items = if s.marked.is_empty() { [s.item].to_vec() } else { s.marked.clone() }
+            if s.marked.is_empty() && lb_at(s, s.item).is_none() { return .Err(lb_choose()) }
+            if items.len() >= count { return .Err(lb_reason("empty_list")) }
+            if lb_on_air(s) && items.contains(lb_active(s)) { return .Err(lb_reason("item_on_air")) }
+            return .Ok(.Remove { items })
+        }
+        _ => {}
+    }
+    let .Some(row) = lb_row(s, s.item) else { return .Err(if s.draft.is_some() { lb_clash_text(.Gone) } else { lb_choose() }) }
+    let clash = lb_clash(s)
+    if clash != .Clear { return .Err(lb_clash_text(clash)) }
+    let .Some(form) = lb_shown_form(s) else { return .Err(lb_choose()) }
+    let playing = lb_on_air(s) && row.item == lb_active(s)
+    match tag {
+        LB_SAVE_TITLE => {
+            if !lb_touched(s, .Title) { return .Err(lb_text("The title has no unsaved change.", "El título no tiene cambios sin guardar.")) }
+            .Ok(.Rename { item: row.item, title: lb_title(form.title)? })
+        }
+        LB_SAVE_MARKS => {
+            if !lb_touched(s, .Marks) { return .Err(lb_text("The marks have no unsaved change.", "Las marcas no tienen cambios sin guardar.")) }
+            if lb_touched(s, .File) { return .Err(lb_text("Replace or restore the file first: a new file starts without marks.", "Reemplaza o recupera antes el archivo: uno nuevo empieza sin marcas.")) }
+            let (mark_in, mark_out) = lb_marks(form, row.length)?
+            if playing { return .Err(lb_reason("item_on_air")) }
+            .Ok(.Trim { item: row.item, mark_in, mark_out })
+        }
+        LB_REPLACE => {
+            if !lb_touched(s, .File) { return .Err(lb_text("Enter another file's address first.", "Escribe antes la dirección de otro archivo.")) }
+            let uri = lb_address(form.file)?
+            let title = lb_title(form.title)?
+            if playing { return .Err(lb_reason("item_on_air")) }
+            .Ok(.Replace { item: row.item, uri, title })
+        }
+        _ => .Err(lb_text("Not available now.", "No disponible ahora.")),
+    }
+}
+
+// Where Earlier, Later and Move would put the chosen item.
+priv fn lb_target(s: LbState, tag: i64) -> Result<u64, freemix.ui.GuideText> {
+    let .Some(at) = lb_at(s, s.item) else { return .Err(lb_choose()) }
+    let count = lb_count(s)
+    if tag == LB_EARLIER { return if at == 0 { .Err(lb_text("This item is the first already.", "Este elemento ya es el primero.")) } else { .Ok(at - 1) } }
+    if tag == LB_LATER { return if at + 1 >= count { .Err(lb_text("This item is the last already.", "Este elemento ya es el último.")) } else { .Ok(at + 1) } }
+    let to = lb_frame(s.goto) ?? 0
+    if to < 1 || to > count { return .Err(lb_text("Enter a place from 1 to ${count}.", "Escribe un lugar de 1 a ${count}.")) }
+    if to == at + 1 { return .Err(lb_text("The item is there already.", "El elemento ya está ahí.")) }
+    .Ok(to - 1)
+}
+
+/// The request behind a control, or why it is off.
+priv fn lb_plan(s: LbState, data: LbData, tag: i64) -> Result<LbAct, freemix.ui.GuideText> {
+    // The daemon takes rights, padlocks and the air from its own state. These
+    // are the same rules, so that a control is off before it is refused.
+    let bad = lb_text("The server does not take this, or it is too much at once.", "El servidor no lo admite, o es demasiado a la vez.")
+    if tag == LB_MAKE || tag == LB_EXPORT || tag == LB_CUE {
+        let why = lb_blocked(s, data)
+        if !why.en.is_empty() { return .Err(why) }
+    }
+    if tag == LB_MAKE {
+        if !lb_editor(s.role) { return .Err(lb_needs_editor()) }
+        if !data.plain { return .Err(lb_reason("already_a_list")) }
+        let command = freemix.protocol.ListEditCommand { input: s.input, operation: .Create { items: lb_files(s.files)?, options: lb_spec(LbOptions {})? } }
+        return if (try command.validate()).is_err() { .Err(bad) } else { .Ok(.Edit { command }) }
+    }
+    if tag == LB_EXPORT {
+        if !lb_editor(s.role) { return .Err(lb_needs_editor()) }
+        if data.plain { return .Err(lb_plain()) }
+        if !s.files.trim().is_empty() && !s.exported { return .Err(lb_text("Empty the box first: the playlist appears there.", "Vacía antes el cuadro: la lista aparece ahí.")) }
+        return .Ok(.Export { input: s.input })
+    }
+    let made: Option<(u64, freemix.protocol.ListEditCommand)> = .None
+    if tag == LB_CUE {
+        if !lb_operator(s.role) { return .Err(lb_needs_operator()) }
+        if data.plain { return .Err(lb_plain()) }
+        if lb_at(s, s.item).is_none() { return .Err(lb_choose()) }
+        if s.view is .Some(view) { made = view.edit(.Select { item: s.item }) }
+    } else if tag == LB_EARLIER || tag == LB_LATER || tag == LB_PLACE {
+        let why = lb_edit_off(s, data)
+        if !why.en.is_empty() { return .Err(why) }
+        let to = lb_target(s, tag)?
+        if s.view is .Some(view) { made = view.move_to(s.item, to) }
+    } else {
+        let operation = lb_edit(s, data, tag)?
+        if s.view is .Some(view) { made = view.edit(operation) }
+    }
+    if made is .Some(ready) { .Ok(.Edit { command: ready.1.clone() }) } else { .Err(bad) }
+}
+
+/// Why a control does nothing now, or nothing when it works.
+priv fn lb_off(s: LbState, data: LbData, tag: i64) -> freemix.ui.GuideText {
+    let settled = if s.draft.is_some() { lb_unsaved_first() } else { lb_fine() }
+    if tag >= LB_ROW && tag < LB_ROW + LB_ROWS.to_i64() {
+        return if (tag - LB_ROW).to_u64() >= lb_page_items(s).len() { lb_text("There is no such item.", "No existe ese elemento.") } else { settled }
+    }
+    let edge = lb_text("There are no more items that way.", "No hay más elementos en ese sentido.")
+    match tag {
+        LB_REFRESH => if data.online { lb_offline(data) } else { lb_fine() },
+        LB_BACK => if s.page == 0 { edge } else { lb_fine() },
+        LB_NEXT => if s.page >= title_desk_last_page(s.shown.len(), LB_ROWS) { edge } else { lb_fine() },
+        LB_ABOVE => if (lb_shown_at(s) ?? 0) == 0 { edge } else { settled },
+        LB_BELOW => {
+            let next = if lb_shown_at(s) is .Some(at) { at + 1 } else { 0 }
+            if next < s.shown.len() { settled } else { edge }
+        }
+        LB_MARK => if !lb_editor(s.role) { lb_needs_editor() } else if lb_at(s, s.item).is_none() { lb_choose() } else { lb_fine() },
+        LB_UNMARK => if s.marked.is_empty() { lb_text("No item is marked.", "Ningún elemento está marcado.") } else { lb_fine() },
+        LB_DISCARD => if !lb_drafted(s) { lb_text("There is nothing unsaved.", "No hay nada sin guardar.") }
+            else if s.flight.is_some() { lb_busy(s) } else { lb_fine() },
+        LB_KEEP => {
+            let why = lb_edit_off(s, data)
+            if !why.en.is_empty() { return why }
+            if lb_clash(s) == .Gone { return lb_clash_text(.Gone) }
+            if lb_clash(s) == .Clear && !lb_options_clash(s) { lb_text("Your changes have no conflict.", "Tus cambios no tienen ningún conflicto.") } else { lb_fine() }
+        }
+        LB_AUTO_NEXT | LB_AUTO_FIRST | LB_LOOP | LB_SHUFFLE => lb_typing_off(s),
+        LB_RESHUFFLE => {
+            let why = lb_typing_off(s)
+            let on = lb_shown_options(s) is .Some(form) && form.seed.is_some()
+            if why.en.is_empty() && !on { lb_text("Switch on Shuffle first.", "Activa antes el orden aleatorio.") } else { why }
+        }
+        LB_REPEAT => if s.flight.is_some() { lb_busy(s) } else { lb_repeat_off(s, data) },
+        LB_DISMISS => if s.doubt.is_none() { lb_text("No change is in doubt.", "Ningún cambio está en duda.") }
+            else if !data.online || !data.current { lb_reading() } else { lb_fine() },
+        _ => if tag >= LB_FIRST && tag <= LB_DISMISS {
+            if lb_plan(s, data, tag) is .Err(why) { why.clone() } else { lb_fine() }
+        } else { lb_text("Not available now.", "No disponible ahora.") },
+    }
+}
+
+priv fn lb_enabled(s: LbState, data: LbData, tag: i64) -> bool { lb_off(s, data, tag).en.is_empty() }
+
+// ---- Presses -------------------------------------------------------------
+
+/// Removing cannot be seen before it is done, and cueing on air shows at once.
+priv fn lb_twice(s: LbState, tag: i64) -> bool { tag == LB_REMOVE || (tag == LB_CUE && lb_on_air(s)) }
+
+/// Works whatever has changed since it was painted: it takes something back,
+/// or changes only what is shown or typed here.
+priv fn lb_always(tag: i64) -> bool {
+    match tag { LB_BACK | LB_NEXT | LB_UNMARK | LB_DISCARD | LB_REPEAT | LB_DISMISS | LB_AUTO_NEXT | LB_AUTO_FIRST | LB_LOOP | LB_SHUFFLE | LB_RESHUFFLE => true, _ => false }
+}
+
+// Any number does. It is the server that shuffles, and the seed shows nowhere.
+priv fn lb_seed(s: LbState) -> u64 { s.now_ms % 1_000_000_007 + s.tokens + 1 }
+
+priv fn lb_toggle(mut s: LbState, tag: i64) {
+    let .Some(form) = lb_shown_options(s) else { return }
+    let saved: Option<u64> = if s.options is .Some(draft) { draft.base.seed } else { form.seed }
+    match tag {
+        LB_AUTO_NEXT => { form.auto_next = !form.auto_next }
+        LB_AUTO_FIRST => { form.auto_first = !form.auto_first }
+        LB_LOOP => { form.loop_list = !form.loop_list }
+        // Off and on again is the saved order, not another one.
+        LB_SHUFFLE => { form.seed = if form.seed.is_some() { Option.None } else { Option.Some(saved ?? lb_seed(s)) } }
+        _ => {
+            let next = lb_seed(s)
+            if form.seed == .Some(next) { next += 1 }
+            form.seed = .Some(next)
+        }
+    }
+    lb_type_options(mut s, form)
+}
+
+// Controls that only change what is shown, chosen or typed here.
+priv fn lb_local(mut s: LbState, data: LbData, tag: i64, seen: LbSeen) -> bool {
+    if tag >= LB_ROW && tag < LB_ROW + LB_ROWS.to_i64() {
+        if seen.rows.get_cloned((tag - LB_ROW).to_u64()) is .Some(item) && lb_at(s, item).is_some() {
+            lb_pick(mut s, item)
+            lb_say(mut s, lb_fine())
+        }
+        return true
+    }
+    match tag {
+        LB_BACK => { s.page = s.page.saturating_sub(1) }
+        LB_NEXT => { s.page += 1 }
+        LB_ABOVE | LB_BELOW => {
+            let to: u64 = 0
+            if lb_shown_at(s) is .Some(at) { to = if tag == LB_ABOVE { at - 1 } else { at + 1 } }
+            if s.shown.get_cloned(to) is .Some(item) { lb_pick(mut s, item) }
+        }
+        LB_MARK => {
+            let item = s.item
+            if s.marked.contains(item) { s.marked.retain { id => id != item } } else { s.marked.push(item) }
+        }
+        LB_UNMARK => { s.marked = [] }
+        LB_AUTO_NEXT | LB_AUTO_FIRST | LB_LOOP | LB_SHUFFLE | LB_RESHUFFLE => lb_toggle(mut s, tag),
+        LB_DISCARD => {
+            s.draft = .None
+            s.options = .None
+            lb_say(mut s, lb_fine())
+            if s.view is .Some(view) && lb_at(s, s.item).is_none() && !view.rows.is_empty() {
+                let next = view.rows[std.num.min(s.place, view.rows.len() - 1)].item
+                lb_pick(mut s, next)
+            }
+        }
+        LB_KEEP => {
+            if s.draft.clone() is .Some(draft) && lb_row(s, draft.item) is .Some(row) { s.draft = .Some(LbDraft { base: lb_form(row), ..draft }) }
+            if s.options.clone() is .Some(draft) && s.view is .Some(view) && view.sheet is .Some(sheet) {
+                s.options = .Some(LbOptionsDraft { base: lb_options(sheet.options), form: draft.form.clone() })
+            }
+            lb_say(mut s, lb_text("Your changes now stand against the saved ones. Save sends them.", "Tus cambios se comparan ahora con los guardados. Guardar los envía."), false)
+        }
+        LB_DISMISS => {
+            let done = lb_verdict(s, data) == .Done
+            let .Some(doubt) = s.doubt.take() else { return true }
+            // What the box still holds is in the list already.
+            if done { lb_settle(mut s, doubt.operation.act) }
+            lb_say(mut s, lb_fine())
+        }
+        _ => return false,
+    }
+    true
+}
+
+priv fn lb_launch(mut s: LbState, operation: LbOperation, server: freemix.protocol.ServerIdentity) -> Option<LbOperation> {
+    s.flight = .Some(LbFlight { operation: operation.clone(), server: server.clone(), at_ms: s.now_ms })
+    lb_say(mut s, lb_fine())
+    .Some(operation.clone())
+}
+
+/// Presses a control of the picture the operator saw. Hand the result over at
+/// once. Refresh is the host's to do.
+priv fn lb_press(mut s: LbState, data: LbData, tag: i64, seen: LbSeen) -> Option<LbOperation> {
+    let (again, again_for) = (s.again, s.again_for.clone())
+    lb_calm(mut s)
+    if tag == LB_REFRESH { return .None }
+    let now = lb_seen(s)
+    if !lb_always(tag) && (seen.epoch != now.epoch || seen.stamp != now.stamp || seen.input != now.input || seen.item != now.item) {
+        lb_say(mut s, lb_text("The list changed. Look again before pressing.", "La lista cambió. Revisa antes de pulsar."))
+        return .None
+    }
+    let why = lb_off(s, data, tag)
+    if !why.en.is_empty() {
+        lb_say(mut s, why)
+        return .None
+    }
+    if tag == LB_REPEAT {
+        let .Some(doubt) = s.doubt.take() else { return .None }
+        return lb_launch(mut s, LbOperation { again: true, ..doubt.operation.clone() }, doubt.server)
+    }
+    if lb_local(mut s, data, tag, seen) { return .None }
+    let .Ok(act) = lb_plan(s, data, tag) else { return .None }
+    if lb_twice(s, tag) && (again != tag || again_for != now) {
+        s.again = tag
+        s.again_for = now
+        s.again_until = s.now_ms.saturating_add(LB_AGAIN_MS)
+        return .None
+    }
+    let .Some(server) = s.server.clone() else { return .None }
+    s.tokens += 1
+    let (token, stamp, total) = (s.tokens, s.stamp, lb_count(s))
+    lb_launch(mut s, LbOperation { token, act, stamp, total }, server)
+}
+
+// ---- Answers -------------------------------------------------------------
+
+// An edit that is in the show leaves nothing unsaved of what it carried.
+priv fn lb_settle(mut s: LbState, act: LbAct) {
+    let .Edit { command } = act else { return }
+    let saved = LbForm {}
+    let parts: Vec<LbPart> = []
+    match command.operation {
+        .Create { .. } | .Insert { .. } | .ImportM3u { .. } => {
+            s.files = ""
+            s.exported = false
+        }
+        .Options { .. } => { s.options = .None }
+        .Remove { items } => {
+            s.removed = items.clone()
+            s.marked = []
+        }
+        .Reorder { .. } => { s.goto = "" }
+        .Rename { title, .. } => {
+            saved.title = title.clone() ?? ""
+            parts = [LbPart.Title].to_vec()
+        }
+        .Trim { mark_in, mark_out, .. } => {
+            saved.first = "${mark_in}"
+            saved.last = if mark_out is .Some(out) { "${out}" } else { "" }
+            parts = [LbPart.Marks].to_vec()
+        }
+        .Replace { uri, title, .. } => {
+            saved = LbForm { title: title.clone() ?? "", file: uri.clone(), first: "0", last: "" }
+            parts = [LbPart.Title, .File].to_vec()
+            // Marks that were typed for the new file are still to be saved.
+            if !lb_touched(s, .Marks) { parts.push(.Marks) }
+        }
+        .Select { .. } => {}
+    }
+    let .Some(held) = s.draft.clone() else { return }
+    let (base, form) = (held.base.clone(), held.form.clone())
+    for part in parts {
+        lb_take_part(mut base, saved, part)
+        lb_take_part(mut form, saved, part)
+    }
+    if command.operation is .Replace { .. } { lb_take_part(mut base, saved, .Marks) }
+    s.draft = if form == base { Option.None } else { Option.Some(LbDraft { item: held.item, base, form }) }
+}
+
+priv fn lb_done_text(act: LbAct) -> freemix.ui.GuideText {
+    if lb_lost_kind(act) == .Live { lb_text("Cued.", "Preparado.") } else { lb_text("Saved. Undo takes it back.", "Guardado. Deshacer lo revierte.") }
+}
+
+/// Reports what became of a request. False: late or unknown.
+priv fn lb_answer(mut s: LbState, token: u64, outcome: LbOutcome) -> bool {
+    let ours = s.flight is .Some(held) && held.operation.token == token
+    if !ours { return false }
+    let .Some(flight) = s.flight.take() else { return false }
+    let again = flight.operation.again
+    match outcome {
+        .Accepted => {
+            lb_settle(mut s, flight.operation.act)
+            lb_say(mut s, lb_done_text(flight.operation.act), false)
+        }
+        .Text { text } => {
+            if text.len() >= freemix.protocol.MAX_LIST_EDIT_TEXT_BYTES {
+                lb_say(mut s, lb_text("The playlist is too long for the box.", "La lista es demasiado larga para el cuadro."))
+                return true
+            }
+            // The field would drop these, and then never hold what was put in.
+            s.files = std.text.replace(text, "\r", "")
+            s.exported = true
+            lb_say(mut s, lb_text("The list is in the box as an M3U playlist, without marks. Copy it from there.", "La lista está en el cuadro como lista M3U, sin marcas. Cópiala de ahí."), false)
+        }
+        .Stale => lb_say(mut s, if again { lb_text("The server did not make this change: the show has moved on. Look before you make it again.",
+                "El servidor no hizo este cambio: el proyecto avanzó. Revisa antes de volver a hacerlo.") } else { lb_reason("revision_conflict") }),
+        .Refused { issue } => {
+            // Refused at the door, which says nothing about the first time.
+            if again && (issue == "resource_exhausted" || issue == "permission_denied") { s.doubt = .Some(flight) }
+            let why = lb_reason(issue)
+            lb_say(mut s, lb_text("Not done: ${why.en}", "Sin hacer: ${why.es}"))
+        }
+        .Unsent => {
+            if again { s.doubt = .Some(flight) }
+            lb_say(mut s, lb_text("NOT SENT. What you typed is still here; try again.", "NO SE ENVIÓ. Lo que escribiste sigue aquí; inténtalo otra vez."))
+        }
+        .Unknown => {
+            s.flight = .Some(flight)
+            lb_unsure(mut s)
+        }
+    }
+    true
+}

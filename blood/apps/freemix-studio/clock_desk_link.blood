@@ -1,0 +1,610 @@
+namespace freemix_studio_main
+
+// The control session of the Clocks page (SW-013). It has a connection of its
+// own, like Plugins: the other sessions do not carry the clock desk. The
+// worker owns the socket and reads; the main thread owns the page.
+//
+// Every command is written at most once. Its key comes from its token, so a
+// repeat that the operator asks for carries the first key and the server
+// answers with the first receipt. Nothing here says or keeps a line, the
+// credential or a message of the server.
+
+priv const CLOCK_LINK_GREET_MS: u64 = 5_000
+/// The daemon sends a heartbeat every five seconds.
+priv const CLOCK_LINK_SILENCE_MS: u64 = 16_000
+// Shorter than the page's own limit, so that the page hears it from here.
+priv const CLOCK_LINK_COMMAND_MS: u64 = 8_000
+/// An unanswered or failed read is asked again after this long.
+priv const CLOCK_LINK_ASK_MS: u64 = 2_000
+// A running value has no event, so it is read.
+priv const CLOCK_LINK_POLL_MS: u64 = 250
+/// After the server said that it has no clock service.
+priv const CLOCK_LINK_REST_MS: u64 = 5_000
+/// A session nobody looks at is closed after this long.
+priv const CLOCK_LINK_HIDDEN_MS: u64 = 30_000
+/// Connecting stops after this many failures, until Refresh.
+priv const CLOCK_LINK_ATTEMPTS: u64 = 8
+priv const CLOCK_LINK_LINES: u64 = 256
+/// Room in the channels between the page and its worker.
+priv const CLOCK_JOB_ROOM: u64 = 8
+priv const CLOCK_FRAME_ROOM: u64 = 2
+
+/// From the window to the worker.
+@derive(Eq)
+priv enum ClockLinkJob {
+    /// Whether the page is on screen or waits for an answer. Only then is a
+    /// connection made.
+    Show { visible: bool }
+    /// Read everything again, and connect again if that had stopped.
+    Refresh
+    /// `epoch` is that of the picture the command was made on.
+    Send { epoch: u64, order: ClockPageOrder }
+}
+
+@derive(Eq)
+priv struct ClockLinkAnswer { token: u64, outcome: ClockPageOutcome }
+
+/// From the worker to the window. The answers belong to `data.epoch`.
+priv struct ClockLinkFrame { data: ClockPageData, answers: Vec<ClockLinkAnswer> = [] }
+
+@derive(Copy, Eq, Show)
+priv enum ClockLinkPhase { Idle, Greeting, Live }
+
+priv struct ClockLinkSent { token: u64, id: str, until_ms: u64 }
+
+priv struct ClockLinkAsk { id: str, offset: u64, at_ms: u64 }
+
+// Pages of one revision, until all are here.
+priv struct ClockLinkPages { revision: u64, total: u64, rows: Vec<freemix.protocol.ClockDeskRow> = [] }
+
+/// The revision that the first try of the last command named.
+@derive(Copy)
+priv struct ClockLinkNamed { token: u64 = 0, revision: u64 = 0 }
+
+priv struct ClockLink {
+    nonce: str
+    phase: ClockLinkPhase = .Idle
+    // Counts the connections that were live and broke.
+    epoch: u64 = 1
+    role: Option<freemix.protocol.Role> = .None
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    wanted: bool = false
+    hidden_at: u64 = 0
+    stopped: bool = false
+    attempts: u64 = 0
+    retry_at: u64 = 0
+    began_at: u64 = 0
+    heard_at: u64 = 0
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    revision: u64 = 0
+    serial: u64 = 0
+    // A revision was missed or could not be read. Only a new connection helps.
+    resync: bool = false
+    // The last revision that may have changed a clock.
+    due: u64 = 0
+    stale: bool = true
+    picture: Option<ClockPagePicture> = .None
+    pages: Option<ClockLinkPages> = .None
+    ask: Option<ClockLinkAsk> = .None
+    poll_at: u64 = 0
+    sent: Option<ClockLinkSent> = .None
+    last_token: u64 = 0
+    named: ClockLinkNamed = ClockLinkNamed {}
+    // Kept until the window took them.
+    answers: Vec<ClockLinkAnswer> = []
+    changed: bool = true
+    // The transport keeps every sent line for inspection. A live session drops
+    // them at once, because the first one is the credential.
+    scrub: bool = true
+}
+
+/// `nonce` must be unique per process: it begins every retry key.
+priv fn new_clock_link(nonce: str) -> ClockLink { ClockLink { nonce: nonce.clone() } }
+
+priv fn clock_link_report(mut s: ClockLink, token: u64, outcome: ClockPageOutcome) {
+    s.answers.push(ClockLinkAnswer { token, outcome: outcome.clone() })
+    s.changed = true
+}
+
+// ---- Connection ----------------------------------------------------------
+
+priv fn clock_link_write(s: ClockLink, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+/// `stop`: trying again by itself would not help.
+priv fn clock_link_offline(mut s: ClockLink, en: str, es: str, now_ms: u64, stop: bool = false) needs { freemix.client.ClientTransport } {
+    // Unlike `close`, this also drops lines in its buffers.
+    freemix.client.ClientTransport.reset()
+    // The new epoch tells the page that what was out is uncertain.
+    if s.phase == .Live { s.epoch += 1 }
+    s.phase = .Idle
+    s.role = .None
+    s.server = .None
+    s.resync = false
+    s.stale = true
+    s.due = 0
+    s.picture = .None
+    s.pages = .None
+    s.ask = .None
+    s.sent = .None
+    s.answers = []
+    s.attempts += 1
+    s.stopped = stop || s.attempts >= CLOCK_LINK_ATTEMPTS
+    s.retry_at = now_ms.saturating_add(500 * (1u64 << std.num.min(s.attempts, 5).to_u32()))
+    s.problem = if s.stopped && !stop { freemix.ui.guide_text("${en} Press Refresh to try again.", "${es} Pulsa Leer para reintentar.") } else { freemix.ui.guide_text(en, es) }
+    s.changed = true
+}
+
+priv fn clock_link_lost(mut s: ClockLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    clock_link_offline(mut s, "The control connection was lost.", "Se perdió la conexión de control.", now_ms)
+}
+
+priv fn clock_link_greet(mut s: ClockLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.phase = .Greeting
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    s.server = .None
+    // The control protocol is plaintext. Checked again where the credential
+    // leaves, whoever made the target.
+    if (try DeckTarget.open(target.endpoint, target.token)).is_err() {
+        return clock_link_offline(mut s, "Clocks work only over local control.", "Los relojes solo funcionan con control local.", now_ms, true)
+    }
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() {
+        return clock_link_offline(mut s, "The server's control port is unreachable.", "No se alcanza el puerto de control del servidor.", now_ms)
+    }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+    })) catch { _ => return clock_link_offline(mut s, "Invalid handshake.", "Conexión no válida.", now_ms, true) }
+    if !clock_link_write(s, "Bearer ${target.token}\n") || !clock_link_write(s, hello) { clock_link_lost(mut s, now_ms) }
+}
+
+/// Advances the session without waiting for answers. Call it every few
+/// milliseconds.
+priv fn clock_link_step(mut s: ClockLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase == .Idle {
+        if !s.wanted || s.stopped || now_ms < s.retry_at { return }
+        clock_link_greet(mut s, target, now_ms)
+    }
+    for _ in 0..CLOCK_LINK_LINES {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch { _ => return clock_link_lost(mut s, now_ms) }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            clock_link_accept(mut s, text, now_ms)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            // The daemon closes a session with a bad credential without a reply.
+            if s.phase == .Greeting && s.server.is_none() {
+                return clock_link_offline(mut s, "The server refused the control credential.", "El servidor rechazó la credencial de control.", now_ms, true)
+            }
+            return clock_link_offline(mut s, "The server closed the clock session.", "El servidor cerró la sesión de relojes.", now_ms)
+        }
+        break
+    }
+    if s.phase == .Idle { return }
+    if now_ms.saturating_sub(s.heard_at) >= CLOCK_LINK_SILENCE_MS || (s.phase == .Greeting && now_ms.saturating_sub(s.began_at) >= CLOCK_LINK_GREET_MS) {
+        return clock_link_offline(mut s, "The server stopped responding.", "El servidor no responde.", now_ms)
+    }
+    if s.phase != .Live { return }
+    let late = if s.sent is .Some(sent) { now_ms >= sent.until_ms } else { false }
+    if late { clock_link_settle(mut s, .Unknown) }
+    if s.sent.is_some() { return }
+    if !s.wanted && now_ms.saturating_sub(s.hidden_at) >= CLOCK_LINK_HIDDEN_MS {
+        clock_link_offline(mut s, "", "", now_ms)
+        s.attempts = 0
+        s.stopped = false
+        return
+    }
+    if s.resync { return clock_link_offline(mut s, "Reading the show again.", "Volviendo a leer el proyecto.", now_ms) }
+    clock_link_ask(mut s, now_ms)
+}
+
+/// Ends the session. A command still out may be done.
+priv fn ClockLink.close(mut s: ClockLink) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    s.phase = .Idle
+    s.wanted = false
+    s.role = .None
+    s.server = .None
+    s.picture = .None
+    s.pages = .None
+    s.sent = .None
+    s.answers = []
+}
+
+// ---- Reading -------------------------------------------------------------
+
+// What was read may no longer be true. `revision` is 0 when it is not known.
+priv fn clock_link_stale(mut s: ClockLink, revision: u64) {
+    s.due = std.num.max(s.due, revision)
+    s.stale = true
+    s.pages = .None
+    s.ask = .None
+    s.poll_at = 0
+    s.changed = true
+}
+
+priv fn clock_link_ask(mut s: ClockLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if !s.wanted { return }
+    if s.ask is .Some(ask) {
+        if now_ms.saturating_sub(ask.at_ms) < CLOCK_LINK_ASK_MS { return }
+        s.ask = .None
+        s.pages = .None
+    }
+    let offset: u64 = 0
+    if s.pages is .Some(pages) { offset = pages.rows.len() } else if now_ms < s.poll_at { return }
+    s.serial += 1
+    let id = "${s.nonce}-clock-read-${s.serial}"
+    let line = freemix.protocol.encode_client_line(.ClockDeskRequest(freemix.protocol.ClockDeskRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone(), offset,
+    })) catch { _ => return }
+    s.ask = .Some(ClockLinkAsk { id, offset, at_ms: now_ms })
+    if !clock_link_write(s, line) { clock_link_lost(mut s, now_ms) }
+}
+
+/// Takes one answer. Whatever does not fit the question is dropped.
+priv fn clock_link_take(mut s: ClockLink, page: freemix.protocol.ClockDeskResponse, now_ms: u64) {
+    let .Some(ask) = s.ask.clone() else { return }
+    if ask.id != page.request_id || s.phase != .Live { return }
+    s.ask = .None
+    if (try page.validate()).is_err() || page.offset != ask.offset { return clock_link_unreadable(mut s, now_ms) }
+    let pages = ClockLinkPages { revision: page.current_revision, total: page.total }
+    if s.pages is .Some(held) { pages = ClockLinkPages { revision: held.revision, total: held.total, rows: held.rows.clone() } }
+    // Halves of two states must not be joined.
+    if pages.revision != page.current_revision || pages.total != page.total || page.offset != pages.rows.len() {
+        s.pages = .None
+        s.poll_at = now_ms
+        return
+    }
+    for row in page.clocks {
+        if pages.rows.any({ old => old.definition.clock == row.definition.clock }) { return clock_link_unreadable(mut s, now_ms) }
+        pages.rows.push(row.clone())
+    }
+    if pages.rows.len() < pages.total {
+        s.pages = .Some(pages)
+        return
+    }
+    s.pages = .None
+    // Older than a change that is known of.
+    if pages.revision < s.due {
+        s.poll_at = now_ms
+        return
+    }
+    clock_link_finish(mut s, pages, now_ms)
+}
+
+priv fn clock_link_unreadable(mut s: ClockLink, now_ms: u64) {
+    s.pages = .None
+    s.stale = true
+    s.poll_at = now_ms.saturating_add(CLOCK_LINK_REST_MS)
+    s.problem = freemix.ui.guide_text("The server's clocks cannot be read.", "No se pueden leer los relojes del servidor.")
+    s.changed = true
+}
+
+priv fn clock_link_finish(mut s: ClockLink, pages: ClockLinkPages, now_ms: u64) {
+    // The answer has no identity of its own: it is that of the connection.
+    let .Some(server) = s.server.clone() else { return }
+    let next = ClockPagePicture { server, revision: std.num.max(pages.revision, s.revision), rows: pages.rows.clone() }
+    let same = s.picture is .Some(old) && old == next
+    if !same || s.stale || !s.problem.en.is_empty() { s.changed = true }
+    s.picture = .Some(next)
+    s.stale = false
+    s.problem = freemix.ui.guide_text("", "")
+    s.poll_at = now_ms.saturating_add(CLOCK_LINK_POLL_MS)
+}
+
+priv fn clock_link_commit(mut s: ClockLink, batch: freemix.protocol.DurableEventBatch) {
+    if s.phase != .Live { return }
+    let revision = batch.cursor.revision
+    if s.server != .Some(batch.cursor.server.clone()) || (try batch.validate()).is_err() || revision > s.revision + 1 {
+        s.resync = true
+        return
+    }
+    if revision <= s.revision { return }
+    s.revision = revision
+    let apart = true
+    // What leaves the plugin chains and inputs alone leaves the clocks alone:
+    // `clock_changed` and unknown events are not on that list.
+    for event in batch.events { if !plugin_link_apart(event.event_type) { apart = false } }
+    if !apart {
+        // A read that was ahead of the events has this change already.
+        if s.picture is .Some(held) && !s.stale && held.revision >= revision { s.due = std.num.max(s.due, revision) }
+        else { clock_link_stale(mut s, revision) }
+        return
+    }
+    // Nothing to read, but the next command must name the newest revision.
+    if !s.stale && s.picture is .Some(held) && revision > held.revision {
+        s.picture = .Some(ClockPagePicture { revision, ..held.clone() })
+        s.changed = true
+    }
+}
+
+// ---- Messages ------------------------------------------------------------
+
+priv fn clock_link_accept(mut s: ClockLink, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => {
+            if s.phase == .Greeting { return clock_link_offline(mut s, "The server sent an invalid record.", "El servidor envió datos no válidos.", now_ms) }
+            // A change or an answer that is lost this way must not go unnoticed.
+            s.resync = true
+            return
+        }
+    }
+    match move frame {
+        .CommandResult(result) => clock_link_result(mut s, result),
+        .Server(message) => match move message {
+            .HandshakeResponse(response) => {
+                if response.outcome is .Rejected { .. } {
+                    return clock_link_offline(mut s, "The server rejected this Studio version.", "El servidor rechazó esta versión de Studio.", now_ms, true)
+                }
+                if s.phase != .Greeting || s.server.is_some() || !(response.outcome is .Snapshot { .. }) {
+                    return clock_link_offline(mut s, "Unexpected handshake.", "Conexión inesperada.", now_ms)
+                }
+                // Every role may read the clocks.
+                s.role = .Some(response.granted_role)
+                s.server = .Some(response.server.clone())
+                s.revision = response.current_revision
+            }
+            .Snapshot(snapshot) => {
+                // The show itself is the other session's business.
+                if s.phase == .Live { return }
+                let known = s.server is .Some(server) && server.engine_identity() == snapshot.engine
+                if !known || s.revision != snapshot.revision { return clock_link_offline(mut s, "Unexpected show state.", "Estado inesperado del proyecto.", now_ms) }
+                s.phase = .Live
+                s.problem = freemix.ui.guide_text("", "")
+                clock_link_stale(mut s, snapshot.revision)
+            }
+            .DurableEventBatch(batch) => clock_link_commit(mut s, batch),
+            .DurableGap(_) => { s.resync = true }
+            .Heartbeat(beat) => {
+                if s.server != .Some(beat.server.clone()) { return clock_link_offline(mut s, "The server changed.", "El servidor cambió.", now_ms) }
+                // A connection that lasted this long starts counting again.
+                if s.phase == .Live { s.attempts = 0 }
+                let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+                    freemix.protocol.HeartbeatAcknowledgementMessage {
+                        server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                    })) catch { _ => return }
+                if !clock_link_write(s, answer) { clock_link_lost(mut s, now_ms) }
+            }
+            .ClockDesk(page) => clock_link_take(mut s, page, now_ms),
+            .Error(error) => {
+                if s.phase == .Greeting {
+                    return clock_link_offline(mut s, "The server refused the clock session.", "El servidor rechazó la sesión de relojes.", now_ms, true)
+                }
+                if error.request_id is .Some(id) { clock_link_error(mut s, id, error.error.code, now_ms) }
+            }
+            _ => (),
+        },
+    }
+}
+
+/// What a result says for certain. Only a refusal that names its reason proves
+/// that nothing was done: the rest can also mean a lost store or reply.
+priv fn clock_link_outcome(result: freemix.protocol.CommandResult) -> ClockPageOutcome {
+    match result {
+        .Accepted { revision, .. } => .Accepted { revision },
+        .Rejected { code, message, fields, reason, .. } => {
+            if message.contains("outcome unknown") || code == "internal" || code == "session_invalid" { return .Unknown }
+            if code == "revision_conflict" || reason == .Some(freemix.protocol.RefusalCode.RevisionConflict) { return .Stale }
+            if !fields.is_empty() {
+                let issue = fields[0].code.clone()
+                return if issue == "clock_changed" || issue == "unknown_clock" || issue == "clock_exists" { .Stale } else { .Refused { issue } }
+            }
+            if code == "unavailable" { return .Unknown }
+            .Refused { issue: code.clone() }
+        }
+    }
+}
+
+priv fn clock_link_settle(mut s: ClockLink, outcome: ClockPageOutcome) {
+    let .Some(sent) = s.sent.take() else { return }
+    // Whatever became of it, the page goes on from what the server holds.
+    let revision: u64 = if outcome is .Accepted { revision } { revision } else { 0 }
+    if !(outcome is .Refused { .. }) { clock_link_stale(mut s, revision) }
+    clock_link_report(mut s, sent.token, outcome)
+}
+
+priv fn clock_link_result(mut s: ClockLink, result: freemix.protocol.CommandResult) {
+    let .Some(sent) = s.sent.clone() else { return }
+    // Late answers to a first try find another ID here, and are dropped.
+    if sent.id != freemix.client.command_result_id(result) { return }
+    let outcome = clock_link_outcome(result)
+    clock_link_settle(mut s, outcome)
+}
+
+priv fn clock_link_error(mut s: ClockLink, id: str, code: str, now_ms: u64) {
+    if s.phase != .Live { return }
+    if s.sent is .Some(sent) && sent.id == id {
+        // Only these are answered before the command is looked at.
+        let certain = code == "resource_exhausted" || code == "permission_denied"
+        return clock_link_settle(mut s, if certain { ClockPageOutcome.Refused { issue: code.clone() } } else { ClockPageOutcome.Unknown })
+    }
+    let .Some(ask) = s.ask.clone() else { return }
+    if ask.id != id { return }
+    s.ask = .None
+    s.pages = .None
+    s.changed = true
+    s.poll_at = now_ms.saturating_add(if code == "resource_exhausted" { CLOCK_LINK_ASK_MS } else { CLOCK_LINK_REST_MS })
+    if code == "resource_exhausted" { return }
+    s.stale = true
+    s.problem = freemix.ui.guide_text("The server has no production clocks.", "El servidor no ofrece relojes de producción.")
+}
+
+// ---- Work ----------------------------------------------------------------
+
+/// The key a command has from its first try on.
+priv fn clock_link_key(s: ClockLink, token: u64) -> str { "${s.nonce}-clock-${token}" }
+
+// The revision a first try may name: the newest one, if the clock is still as
+// the operator saw it. A new clock needs a number that is still free.
+priv fn clock_link_basis(s: ClockLink, command: freemix.protocol.ClockDeskCommand) -> Option<u64> {
+    if s.stale { return .None }
+    let .Some(picture) = s.picture else { return .None }
+    let clock = clock_page_named(command)
+    let seen: Option<u32> = match command {
+        .Create { .. } => .None,
+        .Operate { fingerprint, .. } | .Replace { fingerprint, .. } | .Remove { fingerprint, .. } => .Some(fingerprint),
+    }
+    let now: Option<u32> = .None
+    for row in picture.rows { if row.definition.clock == clock { now = .Some(row.fingerprint) } }
+    if now == seen { .Some(picture.revision) } else { .None }
+}
+
+priv fn clock_link_send(mut s: ClockLink, epoch: u64, order: ClockPageOrder, now_ms: u64) needs { freemix.client.ClientTransport } {
+    // Made for a connection that broke. The page has it in doubt.
+    if epoch != s.epoch { return }
+    let token = order.token
+    // Sent already. Only the operator's own repeat may use a token again.
+    if !order.again && token <= s.last_token { return }
+    s.last_token = std.num.max(s.last_token, token)
+    if s.phase != .Live || s.sent.is_some() || s.resync { return clock_link_report(mut s, token, .Unsent) }
+    if !clock_page_may(s.role, order.command) { return clock_link_report(mut s, token, .Refused { issue: "permission_denied" }) }
+    let key = clock_link_key(s, token)
+    let id = key.clone()
+    let expected = order.revision
+    if order.again {
+        // Its own ID, so that a late first answer is not taken for this one.
+        s.serial += 1
+        id = "${key}-r${s.serial}"
+        // The server knows a repeat by its whole content.
+        if s.named.token == token { expected = s.named.revision }
+    } else {
+        // Other work may have moved the show since the page was painted.
+        let .Some(now) = clock_link_basis(s, order.command) else { return clock_link_report(mut s, token, .Stale) }
+        expected = now
+        s.named = ClockLinkNamed { token, revision: now }
+    }
+    let line = freemix.protocol.encode_client_line(.Command(freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: key,
+        expected_revision: .Some(expected), deadline_ms: .None, payload: .ProductionClock { operation: order.command.clone() },
+    })) catch { _ => return clock_link_report(mut s, token, .Unsent) }
+    s.sent = .Some(ClockLinkSent { token, id, until_ms: now_ms.saturating_add(CLOCK_LINK_COMMAND_MS) })
+    // Part of the line may have left.
+    if !clock_link_write(s, line) { clock_link_lost(mut s, now_ms) }
+}
+
+priv fn clock_link_job(mut s: ClockLink, job: ClockLinkJob, now_ms: u64) needs { freemix.client.ClientTransport } {
+    match job {
+        .Show { visible } => {
+            if s.wanted && !visible { s.hidden_at = now_ms }
+            s.wanted = visible
+            if visible && s.phase == .Idle { clock_link_retry(mut s, now_ms) }
+        }
+        .Refresh => if s.phase == .Idle { clock_link_retry(mut s, now_ms) } else if s.phase == .Live { clock_link_stale(mut s, 0) },
+        .Send { epoch, order } => clock_link_send(mut s, epoch, order, now_ms),
+    }
+    s.changed = true
+}
+
+priv fn clock_link_retry(mut s: ClockLink, now_ms: u64) {
+    s.stopped = false
+    s.attempts = 0
+    s.retry_at = now_ms
+    s.problem = freemix.ui.guide_text("", "")
+}
+
+priv fn clock_link_frame(s: ClockLink) -> ClockLinkFrame {
+    ClockLinkFrame {
+        data: ClockPageData { online: s.phase == .Live, epoch: s.epoch, role: if s.phase == .Greeting { .None } else { s.role }, problem: s.problem.clone(),
+            current: s.phase == .Live && !s.stale, picture: s.picture.clone() },
+        answers: s.answers.clone(),
+    }
+}
+
+/// Owns the session until `jobs` is closed. Run it beside `outputs_worker`.
+/// Nothing that still waits when the window closes is sent.
+priv fn clock_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<ClockLinkJob>, frames: std.sync.Channel<ClockLinkFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = new_clock_link(nonce)
+        defer s.close()
+        loop {
+            if jobs.is_closed() { return }
+            let now = std.sys.Clock.now() / 1_000_000
+            for _ in 0..CLOCK_JOB_ROOM {
+                match jobs.try_recv() {
+                    .Ok(job) => clock_link_job(mut s, job, now),
+                    .Err(.Closed) => return,
+                    .Err(.Empty) => break,
+                }
+            }
+            clock_link_step(mut s, target, now)
+            // A frame without room is made again, with its answers.
+            if s.changed && frames.try_send(clock_link_frame(s)) is .Ok(_) {
+                s.changed = false
+                s.answers = []
+            }
+            let rest: i64 = if s.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch { _ => return }
+        }
+    }
+}
+
+// ---- The window's side ---------------------------------------------------
+
+/// The Clocks page and what it knows of its session. Main thread.
+priv struct ClockMount {
+    state: ClockPageState = ClockPageState {}
+    data: ClockPageData = ClockPageData {}
+    // What the worker was told.
+    told: bool = false
+    refused: u64 = 0
+}
+
+priv fn clock_mount_take(mut m: ClockMount, frame: ClockLinkFrame) {
+    // Answers of a connection the page has not seen yet are for nobody.
+    if frame.data.epoch == m.data.epoch {
+        for answer in frame.answers {
+            if clock_page_answer(mut m.state, answer.token, answer.outcome) && answer.outcome is .Refused { .. } | .Unsent | .Stale {
+                m.refused = m.refused.saturating_add(1)
+            }
+        }
+    }
+    m.data = frame.data.clone()
+}
+
+/// Call once per pass, also while another page is shown and before any press.
+/// `visible` is whether the Clocks page is on screen.
+priv fn clock_mount_pull(mut m: ClockMount, visible: bool, now_ms: u64, jobs: std.sync.Channel<ClockLinkJob>, frames: std.sync.Channel<ClockLinkFrame>) {
+    while frames.try_recv() is .Ok(frame) {
+        clock_mount_take(mut m, frame)
+        // One frame at a time, so that no picture between two is skipped.
+        clock_page_sync(mut m.state, m.data, now_ms)
+    }
+    clock_page_sync(mut m.state, m.data, now_ms)
+    let wanted = visible || m.state.flight.is_some()
+    if wanted != m.told && jobs.try_send(.Show { visible: wanted }) is .Ok(_) { m.told = wanted }
+}
+
+/// Hands over what a press returned. What finds no room is reported as not
+/// sent, and never waits for a later picture.
+priv fn clock_mount_send(mut m: ClockMount, order: Option<ClockPageOrder>, jobs: std.sync.Channel<ClockLinkJob>) {
+    let .Some(ready) = order else { return }
+    let token = ready.token
+    if jobs.try_send(.Send { epoch: m.data.epoch, order: ready.clone() }) is .Err(_) {
+        if clock_page_answer(mut m.state, token, .Unsent) { m.refused = m.refused.saturating_add(1) }
+    }
+}
+
+/// Whether a snapshot of the page has what it will show.
+priv fn clock_mount_reported(m: ClockMount) -> bool {
+    !m.data.problem.en.is_empty() || (m.data.current && m.state.picture.is_some())
+}
+
+/// Call after the worker has ended. Its last answers still count. Returns the
+/// command that may or may not have been done, for the operator to be told.
+priv fn clock_mount_end(mut m: ClockMount, frames: std.sync.Channel<ClockLinkFrame>) -> Option<freemix.ui.GuideText> {
+    while frames.try_recv() is .Ok(frame) { clock_mount_take(mut m, frame) }
+    let left: Option<freemix.ui.GuideText> = .None
+    if clock_page_open_order(m.state) is .Some(order) {
+        let what = clock_page_command_text(order.command)
+        left = .Some(freemix.ui.guide_text("OUTCOME UNKNOWN: ${what.en}. It may have been done.", "RESULTADO DESCONOCIDO: ${what.es}. Puede haberse hecho."))
+    }
+    m = ClockMount {}
+    left
+}

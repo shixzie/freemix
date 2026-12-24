@@ -1,0 +1,789 @@
+namespace freemix_studio_main
+
+// The Overlays page without AppKit (SW-005): the eight channels of Main, the
+// queue of the chosen one, its unsaved settings, and the next command. One
+// command is out at a time, and each names the revision of the picture it was
+// made on.
+//
+// Playing is live and acts at once. Settings are drafts until Save, one draft
+// for each channel, so an unsaved draft never holds up a take or an off.
+//
+// A command whose outcome is unknown is a doubt. The operator repeats it with
+// its first key, so the server does it at most once, or dismisses it. Only
+// taking a channel off goes on meanwhile.
+
+priv const OB_FIRST: i64 = 2501
+priv const OB_REFRESH: i64 = 2501
+priv const OB_TAKE: i64 = 2502
+priv const OB_CUT: i64 = 2503
+/// Another picture in a channel that is on, without a transition.
+priv const OB_UPDATE: i64 = 2504
+priv const OB_OFF: i64 = 2505
+priv const OB_OFF_CUT: i64 = 2506
+priv const OB_NEXT: i64 = 2507
+priv const OB_ADD: i64 = 2508
+/// Before the chosen place of the queue.
+priv const OB_INSERT: i64 = 2509
+priv const OB_REMOVE: i64 = 2510
+priv const OB_EARLIER: i64 = 2511
+priv const OB_LATER: i64 = 2512
+priv const OB_CLEAR: i64 = 2513
+priv const OB_QUEUE_BACK: i64 = 2514
+priv const OB_QUEUE_NEXT: i64 = 2515
+priv const OB_SAVE_MOVE: i64 = 2516
+priv const OB_SAVE_LOOK: i64 = 2517
+priv const OB_DISCARD: i64 = 2518
+priv const OB_KEEP: i64 = 2519
+priv const OB_REPEAT: i64 = 2520
+priv const OB_DISMISS: i64 = 2521
+/// Choose the place or the channel before or after, for the keyboard.
+priv const OB_ABOVE: i64 = 2522
+priv const OB_BELOW: i64 = 2523
+priv const OB_CHANNEL_BACK: i64 = 2524
+priv const OB_CHANNEL_NEXT: i64 = 2525
+/// Assigns the chosen output to the channel, or takes it back.
+priv const OB_OUTPUT: i64 = 2526
+priv const OB_CHANNEL_ROW: i64 = 2531
+priv const OB_CHANNELS: u64 = 8
+priv const OB_QUEUE_ROW: i64 = 2541
+priv const OB_QUEUE_ROWS: u64 = 8
+priv const OB_LAST: i64 = 2599
+
+priv const OB_AGAIN_MS: u64 = 4_000
+/// Longer than the link's own limit, so that the page hears it from there.
+priv const OB_WAIT_MS: u64 = 12_000
+
+/// What the page knows of its session.
+@derive(Eq)
+priv struct OverlayBoardData {
+    online: bool = false
+    /// Counts the breaks that a command was out in.
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    /// Why there is no session or no reading.
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    /// False while a change that is known of has not been read yet.
+    current: bool = false
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    rows: Option<freemix.ui.OverlayDeskRows> = .None
+}
+
+/// Send it once, now. `row` is the channel as it was on screen. `again` is the
+/// operator's own repeat, with the token and so the key of the first time.
+@derive(Eq)
+priv struct OverlayBoardOperation {
+    token: u64
+    command: freemix.protocol.OverlayDeskCommand
+    revision: u64
+    row: freemix.protocol.OverlayDeskChannel
+    again: bool = false
+}
+
+@derive(Eq, Show)
+priv enum OverlayBoardOutcome {
+    Accepted { revision: u64 }
+    /// Nothing was done, because the show changed first.
+    Stale
+    /// `issue` is the daemon's code. Its message is never shown.
+    Refused { issue: str }
+    /// It never left this Mac.
+    Unsent
+    /// It may have been done.
+    Unknown
+}
+
+priv struct ObFlight { operation: OverlayBoardOperation, server: freemix.protocol.ServerIdentity, at_ms: u64 }
+
+/// What the channels say about a doubt.
+@derive(Copy, Eq, Show)
+priv enum ObVerdict { Reading, Untouched, Looks, Changed, Gone }
+
+/// The saved settings of a channel.
+@derive(Copy, Eq, Show)
+priv struct ObSettings {
+    kind: freemix.protocol.OverlayTransitionKind
+    frames: u32
+    position: freemix.protocol.OverlayPositionPreset
+    border: freemix.protocol.OverlayBorderPreset
+}
+
+/// The fields as they stand. The text may not be a number yet.
+@derive(Eq, Show)
+priv struct ObForm {
+    kind: freemix.protocol.OverlayTransitionKind
+    frames: str
+    position: freemix.protocol.OverlayPositionPreset
+    border: freemix.protocol.OverlayBorderPreset
+}
+
+/// Unsaved settings of one channel, and the saved ones they were made from.
+@derive(Eq)
+priv struct ObDraft { channel: u8, base: ObSettings, form: ObForm }
+
+/// What was on screen when a control was pressed.
+@derive(Eq)
+priv struct ObSeen {
+    epoch: u64 = 0
+    channel: u8 = 0
+    row: Option<freemix.protocol.OverlayDeskChannel> = .None
+    input: u64 = 0
+    place: u64 = 0
+    queue: Vec<u64> = []
+    output: u64 = 0
+}
+
+priv struct OverlayBoardState {
+    online: bool = false
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    now_ms: u64 = 0
+    // Never starts over: a token names a retry key.
+    tokens: u64 = 0
+    flight: Option<ObFlight> = .None
+    doubt: Option<ObFlight> = .None
+    rows: Option<freemix.ui.OverlayDeskRows> = .None
+
+    channel: u8 = 1
+    // The input to take or to queue, or 0.
+    input: u64 = 0
+    // The output to assign or to take back, or 0.
+    output: u64 = 0
+    // The chosen place of the queue, from 0, and the input that was there.
+    place: u64 = 0
+    placed: u64 = 0
+    page: u64 = 0
+    drafts: Vec<ObDraft> = []
+
+    // A control that was pressed once, what it was for, and until when the
+    // second press counts.
+    again: i64 = 0
+    again_for: ObSeen = ObSeen {}
+    again_until: u64 = 0
+    note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    warn: bool = false
+}
+
+priv fn ob_text(en: str, es: str) -> freemix.ui.GuideText { freemix.ui.guide_text(en, es) }
+
+priv fn ob_fine() -> freemix.ui.GuideText { ob_text("", "") }
+
+priv fn ob_say(mut s: OverlayBoardState, text: freemix.ui.GuideText, warn: bool = true) {
+    s.note = text.clone()
+    s.warn = warn
+}
+
+priv fn ob_calm(mut s: OverlayBoardState) {
+    s.again = 0
+    s.again_for = ObSeen {}
+    s.again_until = 0
+}
+
+priv fn ob_reader(role: Option<freemix.protocol.Role>) -> bool { if role is .Some(r) { freemix.protocol.overlay_desk_readable(r, false) } else { false } }
+
+priv fn ob_player(role: Option<freemix.protocol.Role>) -> bool { if role is .Some(r) { r.allows_transition() } else { false } }
+
+priv fn ob_editor(role: Option<freemix.protocol.Role>) -> bool { if role is .Some(r) { r.allows_edit() } else { false } }
+
+// ---- What is chosen ------------------------------------------------------
+
+priv fn ob_row_of(s: OverlayBoardState, channel: u8) -> Option<freemix.protocol.OverlayDeskChannel> {
+    if s.rows is .Some(rows) { rows.row(channel) } else { .None }
+}
+
+priv fn ob_row(s: OverlayBoardState) -> Option<freemix.protocol.OverlayDeskChannel> { ob_row_of(s, s.channel) }
+
+/// The queue of the chosen channel, or none while another one is read.
+priv fn ob_queue(s: OverlayBoardState) -> Vec<freemix.protocol.OverlayDeskInput> {
+    if s.rows is .Some(rows) && rows.channel == s.channel { rows.queue.clone() } else { [] }
+}
+
+priv fn ob_queue_shown(s: OverlayBoardState) -> Vec<freemix.protocol.OverlayDeskInput> {
+    let out: Vec<freemix.protocol.OverlayDeskInput> = []
+    let all = ob_queue(s)
+    for i in 0..all.len() { if i / OB_QUEUE_ROWS == s.page { out.push(all[i].clone()) } }
+    out
+}
+
+priv fn ob_wanted(air: freemix.protocol.OverlayDeskAir) -> bool { air is .Entering | .On }
+
+/// Whether two readings of a channel mean the same to an operator. A transition
+/// that ends in between is no change.
+priv fn ob_same(a: freemix.protocol.OverlayDeskChannel, b: freemix.protocol.OverlayDeskChannel) -> bool {
+    if ob_wanted(a.air) != ob_wanted(b.air) { return false }
+    let other = b.clone()
+    other.air = a.air
+    a == other
+}
+
+priv fn ob_seen(s: OverlayBoardState) -> ObSeen {
+    ObSeen { epoch: s.epoch, channel: s.channel, row: ob_row(s), input: s.input, place: s.place, queue: ob_queue(s).map { row => row.input.value }, output: s.output }
+}
+
+priv fn ob_choose_place(mut s: OverlayBoardState, place: u64) {
+    let queue = ob_queue(s)
+    if place >= queue.len() { return }
+    s.place = place
+    s.placed = queue[place].input.value
+    s.page = place / OB_QUEUE_ROWS
+    ob_calm(mut s)
+}
+
+priv fn ob_choose_channel(mut s: OverlayBoardState, channel: u8) {
+    if channel < 1 || channel.to_u64() > OB_CHANNELS || channel == s.channel { return }
+    s.channel = channel
+    s.place = 0
+    s.placed = 0
+    s.page = 0
+    ob_calm(mut s)
+    ob_choose_place(mut s, 0)
+}
+
+priv fn ob_choose_input(mut s: OverlayBoardState, input: u64) {
+    let known = s.rows is .Some(rows) && rows.sources.any({ row => row.input.value == input })
+    if known { s.input = input }
+}
+
+/// The project's outputs, or none while they are read.
+priv fn ob_outputs(s: OverlayBoardState) -> Vec<freemix.protocol.OverlayDeskOutput> {
+    if s.rows is .Some(rows) && rows.outputs is .Some(outputs) { outputs.clone() } else { [] }
+}
+
+priv fn ob_choose_output(mut s: OverlayBoardState, output: u64) {
+    let known = ob_outputs(s).any { row => row.output.value == output }
+    if known { s.output = output }
+}
+
+/// Whether the chosen channel is assigned to the output.
+priv fn ob_included(s: OverlayBoardState, output: u64) -> bool {
+    ob_row(s) is .Some(row) && row.outputs.any({ id => id.value == output })
+}
+
+// ---- Settings ------------------------------------------------------------
+
+priv fn ob_settings(row: freemix.protocol.OverlayDeskChannel) -> ObSettings {
+    ObSettings { kind: row.transition, frames: row.duration_frames, position: row.position, border: row.border }
+}
+
+priv fn ob_form(saved: ObSettings) -> ObForm {
+    ObForm { kind: saved.kind, frames: "${saved.frames}", position: saved.position, border: saved.border }
+}
+
+priv fn ob_frames(text: str) -> Option<u32> {
+    let .Some(value) = designer_parse(text, 0) else { return .None }
+    if value < 1 || value > freemix.protocol.MAX_OVERLAY_DESK_FRAMES.to_i64() { .None } else { .Some(value.to_u32()) }
+}
+
+// The transition and the look are saved apart, so they are compared apart.
+priv fn ob_move_is(form: ObForm, saved: ObSettings) -> bool { form.kind == saved.kind && ob_frames(form.frames) == .Some(saved.frames) }
+
+priv fn ob_look_is(form: ObForm, saved: ObSettings) -> bool { form.position == saved.position && form.border == saved.border }
+
+priv fn ob_move_base(a: ObSettings, b: ObSettings) -> bool { a.kind == b.kind && a.frames == b.frames }
+
+priv fn ob_look_base(a: ObSettings, b: ObSettings) -> bool { a.position == b.position && a.border == b.border }
+
+priv fn ob_draft(s: OverlayBoardState, channel: u8) -> Option<ObDraft> {
+    for draft in s.drafts { if draft.channel == channel { return .Some(draft.clone()) } }
+    .None
+}
+
+priv fn ob_put_draft(mut s: OverlayBoardState, channel: u8, draft: Option<ObDraft>) {
+    let kept: Vec<ObDraft> = []
+    for old in s.drafts { if old.channel != channel { kept.push(old.clone()) } }
+    if draft is .Some(next) { kept.push(next.clone()) }
+    s.drafts = kept
+}
+
+/// Which halves of a channel's settings are unsaved: transition, look.
+priv fn ob_dirty(s: OverlayBoardState, channel: u8) -> (bool, bool) {
+    let .Some(draft) = ob_draft(s, channel) else { return (false, false) }
+    (!ob_move_is(draft.form, draft.base), !ob_look_is(draft.form, draft.base))
+}
+
+/// Which unsaved halves somebody else changed in the show meanwhile.
+priv fn ob_clash(s: OverlayBoardState, channel: u8) -> (bool, bool) {
+    let (.Some(draft), .Some(row)) = (ob_draft(s, channel), ob_row_of(s, channel)) else { return (false, false) }
+    let (saved, dirty) = (ob_settings(row), ob_dirty(s, channel))
+    (dirty.0 && !ob_move_base(draft.base, saved) && !ob_move_is(draft.form, saved),
+        dirty.1 && !ob_look_base(draft.base, saved) && !ob_look_is(draft.form, saved))
+}
+
+/// Follows the saved settings with every half that the operator left alone, or
+/// that the show has already. None: nothing is unsaved.
+priv fn ob_settle(draft: ObDraft, saved: ObSettings) -> Option<ObDraft> {
+    let out = draft.clone()
+    let moved = !ob_move_is(draft.form, draft.base) && !ob_move_is(draft.form, saved)
+    let looks = !ob_look_is(draft.form, draft.base) && !ob_look_is(draft.form, saved)
+    if !moved {
+        out.base.kind = saved.kind
+        out.base.frames = saved.frames
+        out.form.kind = saved.kind
+        out.form.frames = "${saved.frames}"
+    }
+    if !looks {
+        out.base.position = saved.position
+        out.base.border = saved.border
+        out.form.position = saved.position
+        out.form.border = saved.border
+    }
+    if moved || looks { .Some(out) } else { .None }
+}
+
+/// What the fields show: the unsaved settings, or the saved ones.
+priv fn ob_shown(s: OverlayBoardState) -> Option<ObForm> {
+    if ob_draft(s, s.channel) is .Some(draft) { return .Some(draft.form.clone()) }
+    let .Some(row) = ob_row(s) else { return .None }
+    .Some(ob_form(ob_settings(row)))
+}
+
+/// Takes the fields of the chosen channel as they stand now.
+priv fn ob_type(mut s: OverlayBoardState, form: ObForm) {
+    let .Some(old) = ob_shown(s) else { return }
+    if form == old || !ob_form_off(s).en.is_empty() { return }
+    let (channel, row) = (s.channel, ob_row(s))
+    if ob_draft(s, channel) is .Some(draft) {
+        let next = ObDraft { form: form.clone(), ..draft }
+        // Typed back to what it was made from.
+        if ob_move_is(form, next.base) && ob_look_is(form, next.base) { ob_put_draft(mut s, channel, .None) } else { ob_put_draft(mut s, channel, .Some(next)) }
+        return
+    }
+    let .Some(from) = row else { return }
+    ob_put_draft(mut s, channel, .Some(ObDraft { channel, base: ob_settings(from), form: form.clone() }))
+}
+
+// ---- Following the session -----------------------------------------------
+
+priv fn ob_home(a: freemix.protocol.ServerIdentity, b: freemix.protocol.ServerIdentity) -> bool {
+    a.engine_id == b.engine_id && a.project_id == b.project_id && a.log_id == b.log_id
+}
+
+// Everything the server said, and all that was made of it.
+priv fn ob_blank(mut s: OverlayBoardState) {
+    s.rows = .None
+    s.drafts = []
+    s.input = 0
+    s.output = 0
+    s.place = 0
+    s.placed = 0
+    s.page = 0
+    ob_calm(mut s)
+}
+
+priv fn ob_unsure(mut s: OverlayBoardState) {
+    let .Some(flight) = s.flight.take() else { return }
+    s.doubt = .Some(flight)
+    ob_say(mut s, ob_fine())
+}
+
+// Keeps the chosen entry of the queue chosen, wherever it went.
+priv fn ob_follow_queue(mut s: OverlayBoardState) {
+    let queue = ob_queue(s)
+    if queue.is_empty() {
+        s.place = 0
+        s.placed = 0
+        s.page = 0
+        return
+    }
+    let at = std.num.min(s.place, queue.len() - 1)
+    if s.placed != 0 && queue[at].input.value != s.placed {
+        for i in 0..queue.len() {
+            if queue[i].input.value == s.placed {
+                at = i
+                break
+            }
+        }
+    }
+    if at != s.place || queue[at].input.value != s.placed {
+        s.place = at
+        s.placed = queue[at].input.value
+        s.page = at / OB_QUEUE_ROWS
+    }
+    s.page = std.num.min(s.page, title_desk_last_page(queue.len(), OB_QUEUE_ROWS))
+}
+
+priv fn ob_follow(mut s: OverlayBoardState, rows: freemix.ui.OverlayDeskRows) {
+    s.rows = .Some(rows.clone())
+    if rows.channel == s.channel { ob_follow_queue(mut s) }
+    if !rows.sources.any({ row => row.input.value == s.input }) {
+        // The new choice is on screen before a press can count.
+        s.input = 0
+        for row in rows.sources { if !row.closed && s.input == 0 { s.input = row.input.value } }
+    }
+    if rows.outputs is .Some(outputs) && !outputs.any({ row => row.output.value == s.output }) {
+        s.output = if outputs.is_empty() { 0 } else { outputs[0].output.value }
+    }
+    for draft in s.drafts.clone() {
+        if ob_row_of(s, draft.channel) is .Some(row) { ob_put_draft(mut s, draft.channel, ob_settle(draft, ob_settings(row))) }
+    }
+}
+
+/// Follows the session. Call once per pass, before anything else.
+priv fn overlay_board_sync(mut s: OverlayBoardState, data: OverlayBoardData, now_ms: u64) {
+    s.now_ms = now_ms
+    if s.epoch != data.epoch || (s.online && !data.online) {
+        ob_unsure(mut s)
+        ob_calm(mut s)
+    }
+    s.online = data.online
+    s.epoch = data.epoch
+    if data.role.is_some() && data.role != s.role {
+        ob_calm(mut s)
+        if !ob_reader(data.role) {
+            // Whoever may not read the channels keeps nothing of them here.
+            ob_blank(mut s)
+            s.flight = .None
+            s.doubt = .None
+            ob_say(mut s, ob_fine())
+        }
+        s.role = data.role
+    }
+    if s.again != 0 && now_ms >= s.again_until { ob_calm(mut s) }
+    if s.flight is .Some(flight) && now_ms.saturating_sub(flight.at_ms) >= OB_WAIT_MS { ob_unsure(mut s) }
+    // While offline the last reading stays on screen, but nothing acts on it.
+    if !ob_reader(s.role) { return }
+    let .Some(server) = data.server else { return }
+    if s.server is .Some(old) && !ob_home(old, server) {
+        // Numbers of another show mean nothing in this one.
+        let lost = !s.drafts.is_empty()
+        ob_blank(mut s)
+        if lost { ob_say(mut s, ob_text("This is another show now, so the unsaved settings were dropped.", "Es otro proyecto, así que se descartaron los ajustes sin guardar.")) }
+    }
+    s.server = .Some(server.clone())
+    if data.rows is .Some(rows) {
+        let same = s.rows is .Some(old) && old == rows
+        if !same { ob_follow(mut s, rows) }
+    }
+}
+
+// ---- Doubt ---------------------------------------------------------------
+
+priv fn ob_verdict(s: OverlayBoardState, data: OverlayBoardData) -> ObVerdict {
+    let .Some(doubt) = s.doubt else { return .Reading }
+    if !data.online || !data.current { return .Reading }
+    if data.server is .Some(server) && !ob_home(server, doubt.server) { return .Gone }
+    let .Some(rows) = data.rows else { return .Reading }
+    let command = doubt.operation.command
+    if rows.revision <= doubt.operation.revision { return .Untouched }
+    let .Some(row) = rows.row(command.channel.number) else { return .Reading }
+    let shown: u64 = if row.source is .Some(source) { source.input.value } else { 0 }
+    let looks = match command.operation {
+        .Take { source, .. } | .Update { source } => ob_wanted(row.air) && shown == source.input.value,
+        .Off { .. } => !ob_wanted(row.air),
+        .Next { input } => ob_wanted(row.air) && shown == input.value,
+        .ClearQueue => row.queued == 0,
+        .Transition { kind, duration_frames } => row.transition == kind && row.duration_frames == duration_frames,
+        .Appearance { position, border } => row.position == position && row.border == border,
+        .Output { output, included } => row.outputs.any({ id => id == output }) == included,
+        .Enqueue { .. } | .Dequeue { .. } | .Move { .. } => false,
+    }
+    if looks { .Looks } else { .Changed }
+}
+
+/// Why the command in doubt cannot be repeated, or nothing.
+priv fn ob_repeat_off(s: OverlayBoardState, data: OverlayBoardData) -> freemix.ui.GuideText {
+    let .Some(doubt) = s.doubt else { return ob_text("No change is in doubt.", "Ningún cambio está en duda.") }
+    if s.flight.is_some() { return ob_waiting() }
+    let why = if doubt.operation.command.operation.is_live() { ob_player_off(s) } else { ob_editor_off(s) }
+    if !why.en.is_empty() { return why }
+    match ob_verdict(s, data) {
+        .Reading => ob_reading(),
+        .Gone => ob_text("The show was replaced. Dismiss this change.", "El proyecto se reemplazó. Olvida este cambio."),
+        _ => ob_fine(),
+    }
+}
+
+// ---- Why something is off ------------------------------------------------
+
+priv fn ob_player_off(s: OverlayBoardState) -> freemix.ui.GuideText { if ob_player(s.role) { ob_fine() } else { ob_needs_player() } }
+
+priv fn ob_editor_off(s: OverlayBoardState) -> freemix.ui.GuideText { if ob_editor(s.role) { ob_fine() } else { ob_needs_editor() } }
+
+/// Why nothing can be decided from what is on screen, or nothing.
+priv fn ob_blocked(s: OverlayBoardState, data: OverlayBoardData, off: bool = false) -> freemix.ui.GuideText {
+    if data.role.is_some() && !ob_reader(data.role) { return ob_needs_reader() }
+    if !data.online { return if data.problem.en.is_empty() { ob_text("Waiting for the server.", "Esperando al servidor.") } else { data.problem.clone() } }
+    if s.flight.is_some() { return ob_waiting() }
+    if s.doubt.is_some() && !off { return ob_text("Repeat or dismiss the last change first.", "Repite u olvida antes el último cambio.") }
+    if !data.current && !data.problem.en.is_empty() { return data.problem.clone() }
+    if !data.current || !(s.rows is .Some(rows) && rows.channel == s.channel) { return ob_reading() }
+    ob_fine()
+}
+
+/// Why the fields take no typing, or nothing. Neither a command that is out nor
+/// a short break takes the keyboard away from whoever is typing.
+priv fn ob_form_off(s: OverlayBoardState) -> freemix.ui.GuideText {
+    let why = ob_editor_off(s)
+    if !why.en.is_empty() { return why }
+    let .Some(row) = ob_row(s) else { return ob_reading() }
+    if row.locked { ob_padlocked() } else { ob_fine() }
+}
+
+priv fn ob_acts(tag: i64) -> bool { (tag >= OB_TAKE && tag <= OB_CLEAR) || tag == OB_SAVE_MOVE || tag == OB_SAVE_LOOK || tag == OB_OUTPUT }
+
+/// The command behind a control, or why it is off. The channel's own rules are
+/// those of `freemix.ui.overlay_desk_send`.
+priv fn ob_plan(s: OverlayBoardState, data: OverlayBoardData, tag: i64) -> Result<freemix.ui.OverlayDeskSend, freemix.ui.GuideText> {
+    let settings = tag == OB_SAVE_MOVE || tag == OB_SAVE_LOOK || tag == OB_OUTPUT
+    let why = ob_blocked(s, data, tag == OB_OFF || tag == OB_OFF_CUT)
+    if why.en.is_empty() { why = if settings { ob_editor_off(s) } else { ob_player_off(s) } }
+    if !why.en.is_empty() { return .Err(why) }
+    let (.Some(rows), .Some(role), .Some(form)) = (s.rows.clone(), s.role, ob_shown(s)) else { return .Err(ob_reading()) }
+    let picks = tag == OB_TAKE || tag == OB_CUT || tag == OB_UPDATE || tag == OB_ADD || tag == OB_INSERT
+    if picks && s.input == 0 { return .Err(ob_text("Choose an input first.", "Elige antes una entrada.")) }
+    let places = tag == OB_INSERT || tag == OB_REMOVE || tag == OB_EARLIER || tag == OB_LATER
+    if places && rows.queue.is_empty() { return .Err(ob_text("The queue of this channel is empty.", "La cola de este canal está vacía.")) }
+    let input = freemix.types.InputId { value: s.input }
+    let at = s.place.to_u32()
+    let intent: freemix.ui.OverlayDeskIntent = match tag {
+        OB_TAKE => .Take { input, cut: false },
+        OB_CUT => .Take { input, cut: true },
+        OB_UPDATE => .Update { input },
+        OB_OFF => .Off { cut: false },
+        OB_OFF_CUT => .Off { cut: true },
+        OB_NEXT => .Next,
+        OB_ADD => .Enqueue { input, at: .None },
+        OB_INSERT => .Enqueue { input, at: .Some(at) },
+        OB_REMOVE => .Dequeue { at },
+        OB_EARLIER => {
+            if at == 0 { return .Err(ob_text("This entry is the first one already.", "Esta entrada ya es la primera.")) }
+            .Move { at, to: at - 1 }
+        }
+        OB_LATER => {
+            if s.place + 1 >= rows.queue.len() { return .Err(ob_text("This entry is the last one already.", "Esta entrada ya es la última.")) }
+            .Move { at, to: at + 1 }
+        }
+        OB_CLEAR => .ClearQueue,
+        OB_SAVE_MOVE => {
+            if ob_clash(s, s.channel).0 { return .Err(ob_clash_text()) }
+            if !ob_dirty(s, s.channel).0 { return .Err(ob_text("The transition has no unsaved change.", "La transición no tiene cambios sin guardar.")) }
+            let .Some(duration_frames) = ob_frames(form.frames) else { return .Err(ob_text("Enter 1 to 3600 frames.", "Escribe de 1 a 3600 fotogramas.")) }
+            .Transition { kind: form.kind, duration_frames }
+        }
+        OB_SAVE_LOOK => {
+            if ob_clash(s, s.channel).1 { return .Err(ob_clash_text()) }
+            if !ob_dirty(s, s.channel).1 { return .Err(ob_text("The position and border have no unsaved change.", "La posición y el borde no tienen cambios sin guardar.")) }
+            .Position { position: form.position }
+        }
+        OB_OUTPUT => {
+            if rows.outputs is .Some(outputs) && outputs.is_empty() { return .Err(ob_no_outputs()) }
+            .Output { output: freemix.types.OutputId { value: s.output }, included: !ob_included(s, s.output) }
+        }
+        _ => return .Err(ob_not_now()),
+    }
+    let gate = freemix.ui.ControlGate.new(.Ready, true, freemix.ui.session_permissions_for_role(role))
+    match freemix.ui.overlay_desk_send(rows, gate, s.channel, intent) {
+        .Ok(send) => {
+            let made = send
+            // Both halves of the look, which one intent has no room for.
+            if tag == OB_SAVE_LOOK { made.command.operation = .Appearance { position: form.position, border: form.border } }
+            .Ok(made)
+        }
+        .Err(text) => .Err(ob_desk_reason(text)),
+    }
+}
+
+/// Why a control does nothing now, or nothing when it works.
+priv fn ob_off(s: OverlayBoardState, data: OverlayBoardData, tag: i64) -> freemix.ui.GuideText {
+    if tag >= OB_CHANNEL_ROW && tag < OB_CHANNEL_ROW + OB_CHANNELS.to_i64() { return ob_fine() }
+    if tag >= OB_QUEUE_ROW && tag < OB_QUEUE_ROW + OB_QUEUE_ROWS.to_i64() {
+        return if (tag - OB_QUEUE_ROW).to_u64() < ob_queue_shown(s).len() { ob_fine() } else { ob_text("There is no such entry.", "No existe esa entrada.") }
+    }
+    if ob_acts(tag) { return if ob_plan(s, data, tag) is .Err(why) { why.clone() } else { ob_fine() } }
+    let edge = ob_text("There is nothing more that way.", "No hay nada más en ese sentido.")
+    let count = ob_queue(s).len()
+    let works = match tag {
+        OB_REFRESH => {
+            if data.online && data.role.is_some() && !ob_reader(data.role) { return ob_needs_reader() }
+            true
+        }
+        OB_QUEUE_BACK => s.page > 0,
+        OB_QUEUE_NEXT => s.page < title_desk_last_page(count, OB_QUEUE_ROWS),
+        OB_ABOVE => s.place > 0,
+        OB_BELOW => s.place + 1 < count,
+        OB_CHANNEL_BACK => s.channel > 1,
+        OB_CHANNEL_NEXT => s.channel.to_u64() < OB_CHANNELS,
+        OB_DISCARD => return if ob_draft(s, s.channel).is_none() { ob_text("This channel has no unsaved settings.", "Este canal no tiene ajustes sin guardar.") } else { ob_fine() },
+        OB_KEEP => return if ob_clash(s, s.channel) == (false, false) { ob_text("Your settings have no conflict.", "Tus ajustes no tienen ningún conflicto.") } else { ob_form_off(s) },
+        OB_REPEAT => return ob_repeat_off(s, data),
+        OB_DISMISS => {
+            if s.doubt.is_none() { return ob_text("No change is in doubt.", "Ningún cambio está en duda.") }
+            return if ob_verdict(s, data) == .Reading { ob_reading() } else { ob_fine() }
+        }
+        _ => return ob_not_now(),
+    }
+    if works { ob_fine() } else { edge }
+}
+
+priv fn ob_enabled(s: OverlayBoardState, data: OverlayBoardData, tag: i64) -> bool { ob_off(s, data, tag).en.is_empty() }
+
+// ---- Presses -------------------------------------------------------------
+
+/// There is no undo for a queue.
+priv fn ob_twice(tag: i64) -> bool { tag == OB_CLEAR }
+
+priv fn ob_queued_tag(tag: i64) -> bool { tag == OB_NEXT || tag == OB_CLEAR || (tag >= OB_INSERT && tag <= OB_LATER) }
+
+/// Whether what was painted is still what this control is about.
+priv fn ob_fits(tag: i64, seen: ObSeen, now: ObSeen) -> bool {
+    if seen.channel != now.channel || seen.epoch != now.epoch { return false }
+    // An operator who wants a channel off wants it off whatever it shows.
+    if tag == OB_OFF || tag == OB_OFF_CUT { return true }
+    let (.Some(a), .Some(b)) = (seen.row.clone(), now.row.clone()) else { return false }
+    if !ob_same(a, b) || seen.input != now.input { return false }
+    // The button says what it does to the output that was shown.
+    if tag == OB_OUTPUT && seen.output != now.output { return false }
+    !ob_queued_tag(tag) || (seen.queue == now.queue && seen.place == now.place)
+}
+
+// Controls that only change what is shown, chosen or typed here.
+priv fn ob_local(mut s: OverlayBoardState, tag: i64, seen: ObSeen) -> bool {
+    if tag >= OB_CHANNEL_ROW && tag < OB_CHANNEL_ROW + OB_CHANNELS.to_i64() {
+        ob_choose_channel(mut s, (tag - OB_CHANNEL_ROW + 1).to_u8())
+        ob_say(mut s, ob_fine())
+        return true
+    }
+    if tag >= OB_QUEUE_ROW && tag < OB_QUEUE_ROW + OB_QUEUE_ROWS.to_i64() {
+        let at = s.page * OB_QUEUE_ROWS + (tag - OB_QUEUE_ROW).to_u64()
+        if seen.channel == s.channel && seen.queue == ob_seen(s).queue {
+            ob_choose_place(mut s, at)
+            ob_say(mut s, ob_fine())
+        } else { ob_say(mut s, ob_moved_on()) }
+        return true
+    }
+    match tag {
+        OB_QUEUE_BACK => s.page -= 1,
+        OB_QUEUE_NEXT => s.page += 1,
+        OB_ABOVE | OB_BELOW => {
+            let at = if tag == OB_ABOVE { s.place - 1 } else { s.place + 1 }
+            ob_choose_place(mut s, at)
+        }
+        OB_CHANNEL_BACK | OB_CHANNEL_NEXT => {
+            let to = if tag == OB_CHANNEL_BACK { s.channel - 1 } else { s.channel + 1 }
+            ob_choose_channel(mut s, to)
+            ob_say(mut s, ob_fine())
+        }
+        OB_DISCARD => {
+            let channel = s.channel
+            ob_put_draft(mut s, channel, .None)
+            ob_say(mut s, ob_fine())
+        }
+        OB_KEEP => {
+            let channel = s.channel
+            if ob_draft(s, channel) is .Some(draft) && ob_row(s) is .Some(row) {
+                ob_put_draft(mut s, channel, .Some(ObDraft { base: ob_settings(row), ..draft }))
+                ob_say(mut s, ob_text("Your settings now stand against the saved ones. Save sends them.", "Tus ajustes se comparan ahora con los guardados. Guardar los envía."), false)
+            }
+        }
+        OB_DISMISS => {
+            s.doubt = .None
+            ob_say(mut s, ob_fine())
+        }
+        _ => return false,
+    }
+    true
+}
+
+priv fn ob_launch(mut s: OverlayBoardState, operation: OverlayBoardOperation, server: freemix.protocol.ServerIdentity) -> Option<OverlayBoardOperation> {
+    s.flight = .Some(ObFlight { operation: operation.clone(), server: server.clone(), at_ms: s.now_ms })
+    ob_say(mut s, ob_fine())
+    .Some(operation.clone())
+}
+
+/// Presses a control of the picture the operator saw. Hand the result over at
+/// once. Refresh is the host's to do.
+priv fn overlay_board_press(mut s: OverlayBoardState, data: OverlayBoardData, tag: i64, seen: ObSeen) -> Option<OverlayBoardOperation> {
+    let (again, again_for) = (s.again, s.again_for.clone())
+    ob_calm(mut s)
+    if tag == OB_REFRESH { return .None }
+    let now = ob_seen(s)
+    if ob_acts(tag) && !ob_fits(tag, seen, now) {
+        ob_say(mut s, ob_moved_on())
+        return .None
+    }
+    let why = ob_off(s, data, tag)
+    if !why.en.is_empty() {
+        ob_say(mut s, why)
+        return .None
+    }
+    if tag == OB_REPEAT {
+        let .Some(doubt) = s.doubt.take() else { return .None }
+        return ob_launch(mut s, OverlayBoardOperation { again: true, ..doubt.operation.clone() }, doubt.server)
+    }
+    if ob_local(mut s, tag, seen) { return .None }
+    let .Ok(send) = ob_plan(s, data, tag) else { return .None }
+    if ob_twice(tag) && (again != tag || again_for != now) {
+        s.again = tag
+        s.again_for = now
+        s.again_until = s.now_ms.saturating_add(OB_AGAIN_MS)
+        return .None
+    }
+    let (.Some(server), .Some(row)) = (s.server.clone(), ob_row(s)) else { return .None }
+    s.tokens += 1
+    let token = s.tokens
+    ob_launch(mut s, OverlayBoardOperation { token, command: send.command, revision: send.revision, row }, server)
+}
+
+// ---- Answers -------------------------------------------------------------
+
+// What was saved is what the draft now stands on. Later typing stays unsaved.
+priv fn ob_saved(mut s: OverlayBoardState, command: freemix.protocol.OverlayDeskCommand) {
+    let channel = command.channel.number
+    if ob_draft(s, channel) is .Some(draft) {
+        let next = draft
+        match command.operation {
+            .Transition { kind, duration_frames } => {
+                next.base.kind = kind
+                next.base.frames = duration_frames
+            }
+            .Appearance { position, border } => {
+                next.base.position = position
+                next.base.border = border
+            }
+            _ => return,
+        }
+        let clean = ob_move_is(next.form, next.base) && ob_look_is(next.form, next.base)
+        // Until the new reading, the fields must not jump back to the old one.
+        let read = ob_row_of(s, channel) is .Some(row) && ob_settings(row) == next.base
+        ob_put_draft(mut s, channel, if clean && read { .None } else { .Some(next) })
+    }
+}
+
+/// Reports what became of an operation. False: late or unknown.
+priv fn overlay_board_answer(mut s: OverlayBoardState, token: u64, outcome: OverlayBoardOutcome) -> bool {
+    let ours = s.flight is .Some(held) && held.operation.token == token
+    if !ours { return false }
+    if outcome == .Unknown {
+        ob_unsure(mut s)
+        return true
+    }
+    let .Some(flight) = s.flight.take() else { return false }
+    let command = flight.operation.command
+    let again = flight.operation.again
+    match outcome {
+        .Accepted { .. } => {
+            ob_saved(mut s, command)
+            if command.operation is .Move { place, to } && command.channel.number == s.channel && place.input.value == s.placed {
+                s.place = to.to_u64()
+                s.page = s.place / OB_QUEUE_ROWS
+            }
+            ob_say(mut s, ob_done(command), false)
+        }
+        .Stale => ob_say(mut s, if again { ob_text("The server did not make this change: the show has moved on. Look before you make it again.",
+                "El servidor no hizo este cambio: el proyecto avanzó. Revisa antes de volver a hacerlo.") } else { ob_reason("revision_conflict") }),
+        .Refused { issue } => {
+            // Refused at the door, which says nothing about the first time.
+            if again && (issue == "resource_exhausted" || issue == "permission_denied" || issue == "forbidden") { s.doubt = .Some(flight) }
+            ob_say(mut s, ob_reason(issue))
+        }
+        .Unsent => {
+            if again { s.doubt = .Some(flight) }
+            ob_say(mut s, ob_text("NOT SENT. Try again.", "NO SE ENVIÓ. Inténtalo otra vez."))
+        }
+        .Unknown => {}
+    }
+    true
+}
+
+/// Whether closing the window would lose settings or an answer.
+priv fn overlay_board_unsaved(s: OverlayBoardState) -> bool { !s.drafts.is_empty() || s.flight.is_some() || s.doubt.is_some() }

@@ -1,0 +1,486 @@
+namespace freemix_studio_main
+
+// The workers of Overlays and the Cue Editor over the scripted in-memory
+// transport, with the real pages at the other end of real channels. There is no
+// socket, daemon, clock or window. `td_*`, `obl_*` and `cat_*` are the records
+// of the other tests of these pages.
+
+priv struct AsnServer {
+    server: freemix.protocol.ServerIdentity
+    role: freemix.protocol.Role
+    hellos: u64 = 0
+    asks: u64 = 0
+    beats: u64 = 0
+}
+
+// No rig holds a channel: a channel must be released, also when an `assert`
+// fails. What waits between two steps is kept here, and each step puts it into
+// a real channel of the real size and takes out what is left.
+priv struct AsnOverlay { w: AuthorOverlay, desk: OblRig, host: AsnServer, jobs: Vec<OverlayBoardJob> = [], frames: Vec<OverlayBoardFrame> = [] }
+
+priv struct AsnCue {
+    w: AuthorCue
+    page: CaMount
+    port: AuthorCuePort = AuthorCuePort {}
+    jobs: Vec<AuthorCueJob> = []
+    frames: Vec<AuthorCueNews> = []
+    now: u64 = 1_000
+    show: CatShow
+    host: AsnServer
+}
+
+priv fn asn_hello(host: AsnServer, revision: u64) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    td_inject(.HandshakeResponse(freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, granted_role: host.role, permissions: [],
+        capabilities: freemix.protocol.CapabilityReportSummary { digest: "test", total: 0, available: 0, degraded: 0, unavailable: 0 },
+        server: host.server.clone(), current_revision: revision, outcome: .Snapshot { reason: .NoCursor },
+    }))?
+    let ftb = freemix.protocol.FadeToBlackState { target_active: false, position: freemix.protocol.FadeToBlackPosition.live() }
+    td_inject(.Snapshot(freemix.protocol.SnapshotMessage {
+        engine: host.server.engine_identity(), revision, show_name: "Match", outputs: [],
+        inputs: [1u64, 2].to_vec().map { id => freemix.protocol.InputStatus { input: deck_wire(id), name: "Input ${id}", lifecycle: freemix.protocol.InputLifecycleStatus {
+            category: "", color_label: "none", paused: false, closed: false, offline: .None } } },
+        desired_program: deck_wire(2), desired_preview: deck_wire(1), realized_program: deck_wire(2), realized_preview: deck_wire(1),
+        desired_manual_transition: .Inactive, realized_manual_transition: .Inactive, desired_fade_to_black: ftb, realized_fade_to_black: ftb,
+        streams: [], recordings: [], edit_locks: freemix.protocol.EditLockStatus { project: false, inputs: [] },
+        edit_history: freemix.protocol.EditHistoryStatus.empty(), input_video_delays: [], frame_rate: freemix.types.FPS_25,
+        playlist_follows: false, media_states: 0, paged_states: 0, frozen_inputs: [],
+    }))?
+}
+
+priv fn asn_beat(server: freemix.protocol.ServerIdentity) -> freemix.protocol.ServerMessage {
+    .Heartbeat(freemix.protocol.HeartbeatMessage { server: server.clone(), sequence: 7, sent_at_ms: 1, last_applied: .None })
+}
+
+priv fn asn_accept(id: str, revision: u64) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    td_answer(.Accepted { id: id.clone(), revision, scheduled_frame: .None })?
+}
+
+priv fn asn_open<T>(move held: Vec<T>, room: u64) -> std.sync.Channel<T> {
+    let channel = std.sync.Channel.new<T>(room)
+    for item in move held { let _ = channel.try_send(move item) }
+    channel
+}
+
+priv fn asn_shut<T: std.Clone>(move channel: std.sync.Channel<T>) -> Vec<T> {
+    let held: Vec<T> = []
+    while channel.try_recv() is .Ok(item) { held.push(item.clone()) }
+    std.sync.Channel.release(move channel)
+    held
+}
+
+priv fn asn_overlay_pull(mut r: AsnOverlay) {
+    let jobs = asn_open(r.jobs.clone(), OB_JOB_ROOM)
+    let frames = asn_open(r.frames.clone(), OB_FRAME_ROOM)
+    overlay_board_pull(mut r.desk.page, true, r.desk.now, jobs, frames)
+    r.jobs = asn_shut(move jobs)
+    r.frames = asn_shut(move frames)
+}
+
+priv fn asn_overlay_serve(mut r: AsnOverlay, closed: bool = false) -> bool {
+    let jobs = asn_open(r.jobs.clone(), OB_JOB_ROOM)
+    if closed { jobs.close() }
+    let open = author_overlay_serve(mut r.w, jobs, r.desk.now)
+    r.jobs = asn_shut(move jobs)
+    open
+}
+
+priv fn asn_overlay_publish(mut r: AsnOverlay) {
+    let frames = asn_open(r.frames.clone(), OB_FRAME_ROOM)
+    author_overlay_publish(mut r.w, frames)
+    r.frames = asn_shut(move frames)
+}
+
+priv fn asn_overlay_press(mut r: AsnOverlay, tag: i64) {
+    let jobs = asn_open(r.jobs.clone(), OB_JOB_ROOM)
+    let next = obt_press(mut r.desk.page.state, r.desk.page.data, tag)
+    overlay_board_submit(mut r.desk.page, next, jobs)
+    r.jobs = asn_shut(move jobs)
+}
+
+// Turns of both sides. The server greets and answers reads; commands return.
+priv fn asn_overlay_run(mut r: AsnOverlay) -> Vec<freemix.protocol.CommandMessage> needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let out: Vec<freemix.protocol.CommandMessage> = []
+    for _ in 0..30 {
+        r.desk.now += 50
+        asn_overlay_pull(mut r)
+        assert asn_overlay_serve(mut r)
+        author_overlay_turn(mut r.w, td_target()?, r.desk.now)
+        asn_overlay_publish(mut r)
+        for message in td_sent()? {
+            match message {
+                .Handshake(_) => {
+                    r.host.hellos += 1
+                    asn_hello(r.host, r.desk.revision)?
+                }
+                .OverlayDeskRequest(ask) => {
+                    r.host.asks += 1
+                    let page = obl_reply(r.desk, ask)
+                    page.server = r.host.server.clone()
+                    td_inject(.OverlayDesk(page))?
+                }
+                .HeartbeatAcknowledgement(_) => r.host.beats += 1,
+                .Command(command) => out.push(command.clone()),
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+priv fn asn_overlay_new(role: freemix.protocol.Role) -> AsnOverlay fails { freemix.protocol.WireError } {
+    let r = AsnOverlay { w: new_author_overlay("run1")?, desk: obl_new()?, host: AsnServer { server: td_server(), role } }
+    // So that the tests can see what is sent.
+    r.w.net.scrub = false
+    r
+}
+
+priv fn asn_cue_pull(mut r: AsnCue) {
+    let jobs = asn_open(r.jobs.clone(), AC_JOB_ROOM)
+    let frames = asn_open(r.frames.clone(), AC_FRAME_ROOM)
+    author_cue_pull(mut r.page, mut r.port, true, r.now, jobs, frames)
+    r.jobs = asn_shut(move jobs)
+    r.frames = asn_shut(move frames)
+}
+
+priv fn asn_cue_send(mut r: AsnCue, send: Option<CaSend>) {
+    let jobs = asn_open(r.jobs.clone(), AC_JOB_ROOM)
+    author_cue_send(mut r.page, r.port, send, r.now, jobs)
+    r.jobs = asn_shut(move jobs)
+}
+
+priv fn asn_cue_serve(mut r: AsnCue) -> bool needs { freemix.client.ClientTransport } {
+    let jobs = asn_open(r.jobs.clone(), AC_JOB_ROOM)
+    let open = author_cue_serve(mut r.w, jobs, r.now)
+    r.jobs = asn_shut(move jobs)
+    open
+}
+
+priv fn asn_cue_publish(mut r: AsnCue) {
+    let frames = asn_open(r.frames.clone(), AC_FRAME_ROOM)
+    author_cue_publish(mut r.w, frames)
+    r.frames = asn_shut(move frames)
+}
+
+priv fn asn_cue_run(mut r: AsnCue) -> Vec<freemix.protocol.CommandMessage> needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let out: Vec<freemix.protocol.CommandMessage> = []
+    for _ in 0..30 {
+        r.now += 50
+        asn_cue_pull(mut r)
+        let send = ca_mount_poll(mut r.page, true, r.now)
+        asn_cue_send(mut r, send)
+        assert asn_cue_serve(mut r)
+        author_cue_turn(mut r.w, td_target()?, r.now)
+        asn_cue_publish(mut r)
+        for message in td_sent()? {
+            match message {
+                .Handshake(_) => {
+                    r.host.hellos += 1
+                    asn_hello(r.host, r.show.revision)?
+                }
+                .CueDeskRequest(ask) => {
+                    r.host.asks += 1
+                    td_inject(.CueDesk(cat_desk(r.show, ask)))?
+                }
+                .CueEditRequest(ask) => {
+                    r.host.asks += 1
+                    td_inject(.CueEdit(cat_sheet(r.show, ask)))?
+                }
+                .Command(command) => out.push(command.clone()),
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+priv fn asn_cue_new(role: freemix.protocol.Role) -> AsnCue {
+    let r = AsnCue { w: new_author_cue(), page: new_ca_mount("run1"), show: cat_show(), host: AsnServer { server: td_server(), role } }
+    r.w.net.scrub = false
+    r
+}
+
+priv fn asn_cue_press(mut r: AsnCue, tag: i64) {
+    let send = cat_press(mut r.page, tag, r.now)
+    asn_cue_send(mut r, send)
+}
+
+priv fn asn_cue_changed(revision: u64) -> freemix.protocol.ServerMessage { td_batch(revision, .CueChanged { status: .None, frame: 100 }) }
+
+test "author session: the overlay worker connects for the open page, reads, and confirms a command once" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let idle = new_author_overlay("run0")?
+        author_overlay_turn(mut idle, td_target()?, 1)
+        assert !freemix.client.ClientTransport.is_connected()
+        let r = asn_overlay_new(.Operator)?
+        assert asn_overlay_run(mut r)?.is_empty() && r.host.hellos == 1 && r.host.asks == 3
+        assert r.desk.page.data.online && r.desk.page.data.current && r.desk.page.state.rows is .Some(rows) && rows.revision == 5
+        asn_overlay_press(mut r, OB_OFF)
+        let sent = asn_overlay_run(mut r)?
+        assert sent.len() == 1 && sent[0].id == "run1-overlaydo-1" && sent[0].idempotency_key == sent[0].id && sent[0].expected_revision == .Some(5)
+        r.desk.revision = 6
+        r.desk.rows.channels[0].air = .Off
+        td_inject(td_program(6, 2))?
+        asn_accept(sent[0].id, 6)?
+        assert asn_overlay_run(mut r)?.is_empty() && r.host.hellos == 1
+        assert r.desk.page.state.flight.is_none() && r.desk.page.state.doubt.is_none() && r.desk.page.data.current
+        assert ob_row(r.desk.page.state) is .Some(row) && row.air == .Off
+    }
+}
+
+test "author session: a line that may have left in part is a doubt, repeated only by hand with its first key and revision" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = asn_overlay_new(.Operator)?
+        let _ = asn_overlay_run(mut r)?
+        asn_overlay_press(mut r, OB_NEXT)
+        assert asn_overlay_serve(mut r) && overlay_board_busy(r.w.link)
+        freemix.client.ClientTransport.close()
+        author_overlay_write(mut r.w, r.desk.now)
+        assert r.w.net.phase == .Idle && r.w.link.epoch == 2 && r.w.link.sent.is_none()
+        r.desk.revision = 6
+        // It connects again by itself, but sends nothing again.
+        assert asn_overlay_run(mut r)?.is_empty() && r.host.hellos == 2 && r.desk.page.data.current && r.desk.page.state.doubt.is_some()
+        asn_overlay_press(mut r, OB_REPEAT)
+        let again = asn_overlay_run(mut r)?
+        assert again.len() == 1 && again[0].idempotency_key == "run1-overlaydo-1" && again[0].id != again[0].idempotency_key && again[0].expected_revision == .Some(5)
+        asn_accept(again[0].id, 6)?
+        assert asn_overlay_run(mut r)?.is_empty() && r.desk.page.state.doubt.is_none() && r.desk.page.state.flight.is_none()
+    }
+}
+
+test "author session: a command that never left before a break is reported unsent" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = asn_overlay_new(.Operator)?
+        let _ = asn_overlay_run(mut r)?
+        asn_overlay_press(mut r, OB_NEXT)
+        assert asn_overlay_serve(mut r)
+        freemix.client.ClientTransport.close()
+        // The turn finds the break before it writes.
+        author_overlay_turn(mut r.w, td_target()?, r.desk.now)
+        assert r.w.link.epoch == 1 && r.w.link.answers.any { row => row.token == 1 && row.outcome == .Unsent }
+    }
+}
+
+test "author session: another show never gets what was asked on the last one" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = asn_overlay_new(.Operator)?
+        let _ = asn_overlay_run(mut r)?
+        asn_overlay_press(mut r, OB_NEXT)
+        assert asn_overlay_run(mut r)?.len() == 1
+        freemix.client.ClientTransport.close()
+        author_overlay_turn(mut r.w, td_target()?, r.desk.now)
+        asn_overlay_publish(mut r)
+        asn_overlay_pull(mut r)
+        let .Some(doubt) = r.desk.page.state.doubt else { assert false; return }
+        let operation = doubt.operation.clone()
+        operation.again = true
+        let epoch = r.w.link.epoch
+        r.host.server.project_id = "8"
+        r.host.server.log_id = "other"
+        assert asn_overlay_run(mut r)?.is_empty() && r.w.net.phase == .Live && r.w.link.epoch == epoch + 1
+        // Neither with the old number nor with the new one.
+        r.jobs.push(.Send { epoch, operation: operation.clone() })
+        r.jobs.push(.Send { epoch: epoch + 1, operation })
+        assert asn_overlay_run(mut r)?.is_empty()
+    }
+}
+
+test "author session: a missed revision waits for the command that is out, then the snapshot is renewed quietly" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = asn_overlay_new(.Operator)?
+        let _ = asn_overlay_run(mut r)?
+        asn_overlay_press(mut r, OB_OFF)
+        let sent = asn_overlay_run(mut r)?
+        assert sent.len() == 1
+        td_inject(td_program(8, 2))?
+        assert asn_overlay_run(mut r)?.is_empty() && r.w.net.resync && r.w.net.phase == .Live && r.w.net.revision == 5 && r.host.hellos == 1
+        r.desk.revision = 8
+        r.desk.rows.channels[0].air = .Off
+        asn_accept(sent[0].id, 6)?
+        assert asn_overlay_run(mut r)?.is_empty() && r.host.hellos == 2 && !r.w.net.resync && r.w.net.revision == 8
+        assert r.desk.page.data.epoch == 1 && r.desk.page.state.doubt.is_none() && r.desk.page.data.current
+        // A record that cannot be read may have been a change, too.
+        freemix.client.ClientTransport.inject_inbound("{\"kind\":\"nothing\"}\n")?
+        assert asn_overlay_run(mut r)?.is_empty() && r.host.hellos == 3 && r.desk.page.data.current
+        // One that was heard before is no change.
+        td_inject(td_program(8, 2))?
+        assert asn_overlay_run(mut r)?.is_empty() && r.host.hellos == 3
+    }
+}
+
+test "author session: heartbeats are answered, and silence or another server ends the connection" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = asn_overlay_new(.Operator)?
+        let _ = asn_overlay_run(mut r)?
+        td_inject(asn_beat(td_server()))?
+        let _ = asn_overlay_run(mut r)?
+        assert r.host.beats == 1 && r.host.hellos == 1 && r.w.net.attempts == 0
+        let other = td_server()
+        other.state_epoch += 1
+        td_inject(asn_beat(other))?
+        author_overlay_turn(mut r.w, td_target()?, r.desk.now)
+        assert r.w.net.phase == .Idle && r.w.link.problem.en.contains("server changed")
+        let _ = asn_overlay_run(mut r)?
+        assert r.w.net.phase == .Live && r.host.hellos == 2
+        author_overlay_turn(mut r.w, td_target()?, r.desk.now + AS_SILENCE_MS)
+        assert r.w.net.phase == .Idle && !freemix.client.ClientTransport.is_connected() && r.w.link.problem.en.contains("stopped responding")
+    }
+}
+
+test "author session: failed tries end, and Refresh begins again" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = new_author_session(.Cues)
+        author_session_want(mut s, true, 0)
+        let news: Vec<AuthorNews> = []
+        let now: u64 = 0
+        for _ in 0..40 {
+            now += 20_000
+            author_session_step(mut s, td_target()?, now, mut news)
+            // It never answers.
+            author_session_step(mut s, td_target()?, now + AS_GREET_MS, mut news)
+        }
+        assert s.stopped && s.phase == .Idle && news.len() == AS_ATTEMPTS && !freemix.client.ClientTransport.is_connected()
+        assert news[AS_ATTEMPTS - 1] is .Down { why, .. } && why.en.contains("Press Refresh")
+        author_session_retry(mut s, now)
+        author_session_step(mut s, td_target()?, now, mut news)
+        assert s.phase == .Greeting
+        // A connection that closes without a word refused the credential.
+        freemix.client.ClientTransport.close()
+        author_session_step(mut s, td_target()?, now + 1, mut news)
+        assert s.stopped && news[news.len() - 1] is .Down { why, .. } && why.en.contains("credential") && !why.en.contains("local-secret")
+    }
+}
+
+test "author session: a role that may not see a page reads nothing, and no credential is kept" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = asn_overlay_new(.Audio)?
+        assert asn_overlay_run(mut r)?.is_empty() && r.host.hellos == 1 && r.host.asks == 0
+        assert r.w.net.phase == .Idle && r.w.net.stopped && !freemix.client.ClientTransport.is_connected()
+        assert r.desk.page.data.role == .Some(.Audio) && !r.desk.page.data.online && r.desk.page.state.rows.is_none()
+        let quiet = new_author_overlay("run2")?
+        author_session_want(mut quiet.net, true, 1)
+        author_overlay_turn(mut quiet, td_target()?, 1)
+        assert freemix.client.ClientTransport.is_connected() && freemix.client.ClientTransport.outbound_len() == 0
+        author_session_close(mut quiet.net)
+        assert !freemix.client.ClientTransport.is_connected()
+        let cue = asn_cue_new(.Operator)
+        assert asn_cue_run(mut cue)?.is_empty() && cue.host.hellos == 1 && cue.host.asks == 0
+        assert !cue.page.link.data.online && cue.page.state.role == .Some(.Operator) && cue.page.state.lists.is_empty()
+    }
+}
+
+test "author session: a hidden page is let go after a while, but not with a command out" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = asn_overlay_new(.Operator)?
+        let _ = asn_overlay_run(mut r)?
+        author_session_want(mut r.w.net, false, 10_000)
+        let news: Vec<AuthorNews> = []
+        author_session_tend(mut r.w.net, false, 10_000 + AS_HIDDEN_MS - 1, mut news)
+        author_session_tend(mut r.w.net, true, 10_000 + AS_HIDDEN_MS, mut news)
+        assert news.is_empty() && r.w.net.phase == .Live
+        author_session_tend(mut r.w.net, false, 10_000 + AS_HIDDEN_MS, mut news)
+        assert news.len() == 1 && r.w.net.phase == .Idle && !r.w.net.stopped && !freemix.client.ClientTransport.is_connected()
+    }
+}
+
+test "author session: closing sends nothing that waits, and waits only shortly for what is out" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = asn_overlay_new(.Operator)?
+        let _ = asn_overlay_run(mut r)?
+        assert !author_overlay_drain(mut r.w, td_target()?, r.desk.now + AS_DRAIN_MS, r.desk.now)
+        asn_overlay_press(mut r, OB_OFF)
+        let sent = asn_overlay_run(mut r)?
+        assert sent.len() == 1
+        r.jobs.push(.Refresh)
+        assert !asn_overlay_serve(mut r, true)
+        let until = r.desk.now + AS_DRAIN_MS
+        assert author_overlay_drain(mut r.w, td_target()?, until, r.desk.now) && !author_overlay_drain(mut r.w, td_target()?, until, until)
+        asn_accept(sent[0].id, 6)?
+        assert !author_overlay_drain(mut r.w, td_target()?, until, until - 1) && r.w.link.answers.any { row => row.outcome is .Accepted { .. } }
+        assert td_sent()?.is_empty()
+    }
+}
+
+test "author session: the cue worker reads for the page and confirms an edit once" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = asn_cue_new(.Graphics)
+        assert asn_cue_run(mut r)?.is_empty() && r.host.hellos == 1 && r.port.link == 1
+        assert r.page.link.data.online && r.page.link.data.current && r.page.state.lists.len() == 2 && ca_cue(r.page.state, 4).is_some()
+        asn_cue_press(mut r, CA_LATER)
+        let sent = asn_cue_run(mut r)?
+        assert sent.len() == 1 && sent[0].id == "run1-cue-edit-1" && sent[0].idempotency_key == sent[0].id && sent[0].expected_revision == .Some(5)
+        // Of somebody else.
+        asn_accept("run1-other", 6)?
+        assert asn_cue_run(mut r)?.is_empty() && r.page.state.flight.is_some()
+        r.show.revision = 6
+        r.show.lists[0].cues = [cat_cue(2, "Titles"), cat_cue(1, "Cold open"), cat_cue(4, "Host")].to_vec()
+        td_inject(asn_cue_changed(6))?
+        asn_accept(sent[0].id, 6)?
+        assert asn_cue_run(mut r)?.is_empty() && r.w.edit.is_none()
+        assert r.page.state.flight.is_none() && r.page.state.doubt.is_none() && r.page.link.data.current && r.page.link.data.revision == 6
+    }
+}
+
+test "author session: a broken cue edit is a doubt, and an old connection's messages are never written" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = asn_cue_new(.Admin)
+        let _ = asn_cue_run(mut r)?
+        let send = cat_press(mut r.page, CA_LATER, r.now)
+        asn_cue_send(mut r, send)
+        freemix.client.ClientTransport.close()
+        assert asn_cue_serve(mut r) && r.w.net.phase == .Idle && r.w.edit.is_none()
+        assert asn_cue_run(mut r)?.is_empty() && r.host.hellos == 2 && r.port.link == 2 && r.page.state.doubt.is_some()
+        // The same message once more, as if it had waited in the channel.
+        let .Some(late) = send else { assert false; return }
+        r.jobs.push(.Send { link: 1, send: late })
+        assert asn_cue_run(mut r)?.is_empty() && r.page.state.doubt.is_some()
+        asn_cue_press(mut r, CA_REPEAT)
+        let again = asn_cue_run(mut r)?
+        assert again.len() == 1 && again[0].idempotency_key == "run1-cue-edit-1" && again[0].id != again[0].idempotency_key && again[0].expected_revision == .Some(5)
+    }
+}
+
+test "author session: the cue page reads again after a gap without seeing a break" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = asn_cue_new(.Graphics)
+        let _ = asn_cue_run(mut r)?
+        cat_rename_cue(mut r.page, "Mine")
+        r.show.revision = 8
+        td_inject(asn_cue_changed(8))?
+        author_cue_turn(mut r.w, td_target()?, r.now)
+        assert r.w.net.phase == .Idle && r.w.waiting.is_empty()
+        // Nothing is changed in between.
+        let command: freemix.protocol.CueEditCommand = .Rename { list: 1, name: "Open" }
+        author_cue_write(mut r.w, 1, .Edit { id: "run1-cue-edit-9", key: "run1-cue-edit-9", revision: 5, command }, r.now)
+        assert r.w.waiting.len() == 1 && r.w.waiting[0].event is .Unsent { id } && id == "run1-cue-edit-9"
+        assert asn_cue_run(mut r)?.is_empty() && r.host.hellos == 2 && r.page.link.data.current && r.page.link.data.revision == 8
+        assert ca_shown(r.page.state) is .Some(form) && form.name == "Mine"
+    }
+}
+
+test "author session: what waits for a cue page that does not look stays small" {
+    let w = new_author_cue()
+    author_cue_up(mut w, td_server(), 5, .Graphics)
+    for revision in 6..200u64 { author_cue_say(mut w, .Changed { revision, kinds: ["desired_switcher"].to_vec() }) }
+    assert w.waiting.len() == 2 && w.waiting[1].event is .Changed { revision, kinds } && revision == 199 && kinds.is_empty()
+    for _ in 0..100 {
+        author_cue_up(mut w, td_server(), 5, .Graphics)
+        author_cue_say(mut w, .Offline { problem: ca_fine() })
+    }
+    assert w.waiting.len() <= AC_HELD && w.link == 101
+    // What the page then takes is the newest connection.
+    assert w.waiting[w.waiting.len() - 1].link == 101
+}
+
+test "author session: every reason for no session has words in both languages" {
+    for desk in [AuthorDesk.Overlays, .Cues] {
+        let why = author_session_denied(desk)
+        assert !why.en.is_empty() && !why.es.is_empty() && why.en != why.es
+        assert author_session_reads(desk, .Admin) && author_session_reads(desk, .Graphics) && !author_session_reads(desk, .Viewer) && !author_session_reads(desk, .Audio)
+    }
+    assert author_session_reads(.Overlays, .Operator) && !author_session_reads(.Cues, .Operator)
+}

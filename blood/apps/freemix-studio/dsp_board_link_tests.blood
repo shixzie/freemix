@@ -1,0 +1,293 @@
+namespace freemix_studio_main
+
+// The Strip DSP page and its session over the scripted in-memory transport.
+// `td_*` are the daemon's records from the replay session's tests: its
+// handshake is at revision 5.
+
+priv struct DltRig { link: DspLink, page: DspMount, now: u64 = 1_000 }
+
+// One pass of both sides, with frames and jobs handed over directly.
+priv fn dlt_pass(mut r: DltRig) needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError } {
+    r.now += 150
+    dsp_link_step(mut r.link, td_target()?, r.now)
+    if r.link.changed {
+        dsp_mount_take(mut r.page, dsp_link_frame(r.link))
+        r.link.changed = false
+        r.link.answers = []
+    }
+    dsp_board_sync(mut r.page.state, r.page.data, r.now)
+    if r.page.state.input != r.page.focus {
+        r.page.focus = r.page.state.input
+        dsp_link_job(mut r.link, .Focus { input: r.page.focus }, r.now)
+    }
+}
+
+// What was sent since the last call, without the greeting.
+priv fn dlt_sent() -> Vec<DspWireAsk> needs { freemix.client.ClientTransport } {
+    let out: Vec<DspWireAsk> = []
+    while freemix.client.ClientTransport.outbound_take() is .Some(line) {
+        let .Ok(read) = (try std.json.decode<DspWireOut>("${line.trim()}")) else { continue }
+        let .Client(ask) = read
+        out.push(ask.clone())
+    }
+    out
+}
+
+priv fn dlt_reply(id: str, message: freemix.protocol.DspDeskMessage) needs { freemix.client.ClientTransport } fails { freemix.client.ClientTransportError } {
+    let full = freemix.protocol.DspDeskMessage { request_id: id.clone(), ..message.clone() }
+    freemix.client.ClientTransport.inject_inbound("${std.json.encode<DspWireIn>(.Server(.DspDesk(full)))}\n")?
+}
+
+// Answers every read as of `revision`, and returns the commands.
+priv fn dlt_serve(mut r: DltRig, revision: u64, fingerprint: u32, rack: freemix.protocol.DspDeskRack) -> Vec<DspWireCommand> needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.client.ClientTransportError } {
+    let out: Vec<DspWireCommand> = []
+    for _ in 0..6 {
+        dlt_pass(mut r)?
+        for ask in dlt_sent() {
+            match ask {
+                .DspDeskRequest(q) => dlt_reply(q.request_id, dbt_message(revision, fingerprint, rack, q.query.input.value))?,
+                .Command(command) => out.push(command.clone()),
+            }
+        }
+    }
+    dlt_pass(mut r)?
+    out
+}
+
+priv fn dlt_flat() -> freemix.protocol.DspDeskRack { freemix.protocol.DspDeskRack.neutral() }
+
+priv fn dlt_new() -> DltRig needs { freemix.client.ClientTransport } {
+    let r = DltRig { link: new_dsp_link("run1"), page: DspMount { data: DspBoardData { stage: dbt_stage() } } }
+    r.link.scrub = false
+    dsp_link_job(mut r.link, .Show { visible: true }, r.now)
+    r
+}
+
+priv fn dlt_open(role: freemix.protocol.Role) -> DltRig needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = dlt_new()
+    dlt_pass(mut r)?
+    td_hello(role)?
+    let _ = dlt_serve(mut r, 5, 70, dlt_flat())?
+    r
+}
+
+priv fn dlt_press(mut r: DltRig, tag: i64) needs { freemix.client.ClientTransport } {
+    if dbt_press(mut r.page.state, r.page.data, tag) is .Some(operation) {
+        dsp_link_job(mut r.link, .Send { epoch: r.page.data.epoch, operation: operation.clone() }, r.now)
+    }
+}
+
+// The one command among what was sent.
+priv fn dlt_only(sent: Vec<DspWireCommand>) -> DspWireCommand fails { freemix.studio_admin.AdminError } {
+    if sent.len() == 1 { return sent[0].clone() }
+    fail freemix.studio_admin.AdminError { message: "${sent.len()} commands were sent" }
+}
+
+priv fn dlt_reject(id: str, code: str, issue: str) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let fields: Vec<freemix.protocol.FieldIssue> = []
+    if !issue.is_empty() { fields.push(freemix.protocol.FieldIssue.new("input", issue, "local-secret detail")) }
+    td_answer(.Rejected { id: id.clone(), code: code.clone(), message: "local-secret detail", fields, current_revision: 5, retryable: false, reason: .None })?
+}
+
+priv fn dlt_event(kind: str, payload: str) -> freemix.protocol.DurableEvent {
+    freemix.protocol.DurableEvent { sequence: 0, event_type: kind.clone(), payload: payload.clone() }
+}
+
+test "dsp board: the page's lines have the envelope of the shared protocol" {
+    let command = freemix.protocol.DspDeskCommand { input: input_wire(5), generation: 3, fingerprint: 70, operation: .Bypass { bypass: true } }
+    let .Some(mine) = dsp_wire_edit("a", "k", 5, command) else { assert false; return }
+    let shared = freemix.protocol.encode_client_line(.Command(freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: "a", idempotency_key: "k", expected_revision: .Some(5), deadline_ms: .None,
+        payload: .Undo { expected_edit: 7 },
+    }))?
+    let at = shared.len()
+    let mark = "\"payload\":"
+    for i in 0..shared.len() - mark.len() { if at == shared.len() && "${shared[i..i + mark.len()]}" == mark { at = i + mark.len() } }
+    assert at < shared.len() && mine.starts_with("${shared[0..at]}") && mine.ends_with("\n")
+    assert "${mine[at..mine.len()]}".starts_with("{\"Dsp\":{\"operation\":{")
+    // Both directions wrap a record in the same way.
+    let beat = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(freemix.protocol.HeartbeatAcknowledgementMessage {
+        server: td_server(), heartbeat_sequence: 1, received_at_ms: 1 }))?
+    assert beat.starts_with("{\"Client\":{\"0\":{\"HeartbeatAcknowledgement\":{\"0\":{")
+    let .Some(ask) = dsp_wire_ask(freemix.protocol.DspDeskRequest { request_id: "r", query: freemix.protocol.DspDeskQuery { input: input_wire(5) } }) else { assert false; return }
+    assert ask == "{\"Client\":{\"0\":{\"DspDeskRequest\":{\"0\":{\"request_id\":\"r\",\"query\":{\"input\":5}}}}}}\n"
+    // Nothing that is not valid leaves or enters.
+    assert dsp_wire_ask(freemix.protocol.DspDeskRequest { request_id: "", query: freemix.protocol.DspDeskQuery { input: input_wire(5) } }).is_none()
+    assert dsp_wire_edit("a", "k", 5, freemix.protocol.DspDeskCommand { operation: .Delay { enabled: true, delay_us: 500_001 }, ..command }).is_none()
+    let answer = "${std.json.encode<DspWireIn>(.Server(.DspDesk(freemix.protocol.DspDeskMessage { request_id: "r", ..dbt_message(5, 70, dlt_flat()) })))}\n"
+    assert dsp_wire_answer(answer) is .Some(read) && read.state.fingerprint == 70
+    assert dsp_wire_answer("${answer.trim()}").is_none() && dsp_wire_answer(shared).is_none() && dsp_wire_answer("").is_none()
+}
+
+test "dsp board: the session reads the shown strip, follows the choice and closes when hidden" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = dlt_open(.Audio)?
+        assert r.page.data.online && r.page.data.current && r.page.state.editor is .Some(editor) && editor.state.input.value == 5
+        assert dsp_mount_reported(r.page) && !dsp_mount_keep_open(mut r.page)
+        dsp_board_choose(mut r.page.state, 6)
+        let _ = dlt_serve(mut r, 5, 80, dlt_flat())?
+        assert r.page.state.editor is .Some(editor) && editor.state.input.value == 6 && editor.state.fingerprint == 80
+        dsp_link_job(mut r.link, .Show { visible: false }, r.now)
+        r.now += 10_000
+        dlt_pass(mut r)?
+        assert dlt_sent().is_empty() && r.link.phase == .Live
+        r.link.heard_at = r.now + DSP_LINK_HIDDEN_MS
+        r.now += DSP_LINK_HIDDEN_MS
+        dlt_pass(mut r)?
+        assert r.link.phase == .Idle && !freemix.client.ClientTransport.is_connected()
+    }
+}
+
+test "dsp board: a live session keeps no sent line, so the credential is gone" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let link = new_dsp_link("run1")
+        dsp_link_job(mut link, .Show { visible: true }, 1)
+        dsp_link_step(mut link, td_target()?, 1)
+        assert freemix.client.ClientTransport.is_connected() && freemix.client.ClientTransport.outbound_len() == 0
+    }
+}
+
+test "dsp board: a saved draft goes out once with all guards and is read back" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = dlt_open(.Audio)?
+        dlt_press(mut r, DB_ROW_ON + 12)
+        assert dlt_serve(mut r, 5, 70, dlt_flat())?.is_empty()
+        dlt_press(mut r, DB_SAVE)
+        let command = dlt_only(dlt_serve(mut r, 5, 70, dlt_flat())?)?
+        assert command.id == "run1-dsp-1" && command.idempotency_key == command.id && command.expected_revision == .Some(5)
+        let .Dsp { operation } = command.payload
+        assert operation.fingerprint == 70 && operation.generation == 3 && operation.operation is .Limiter { settings } && settings.enabled
+        td_answer(.Accepted { id: command.id, revision: 6, scheduled_frame: .None })?
+        // An answer that is too old is not taken for the result.
+        assert dlt_serve(mut r, 5, 70, dlt_flat())?.is_empty() && !r.page.data.current
+        assert dlt_serve(mut r, 6, 71, dlt_flat().with(operation.operation))?.is_empty()
+        assert r.page.data.current && !dsp_board_unsaved(r.page.state) && r.page.state.flight.is_none() && !r.page.state.warn
+        assert r.page.state.editor is .Some(editor) && editor.revision == 6 && editor.state.fingerprint == 71
+    }
+}
+
+test "dsp board: other work only moves the revision, and a change of the strip is read again" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = dlt_open(.Operator)?
+        td_inject(td_program(6, 5))?
+        dlt_pass(mut r)?
+        assert r.page.data.current && r.page.data.message is .Some(message) && message.revision == 6 && message.state.fingerprint == 70
+        dlt_press(mut r, DB_ROW_ON)
+        dlt_press(mut r, DB_SAVE)
+        assert dlt_only(dlt_serve(mut r, 6, 70, dlt_flat())?)?.expected_revision == .Some(6)
+    }
+    let history = freemix.protocol.EditHistoryStatus.empty()
+    let mine = std.json.encode<DspWireEvent>(.DspChanged { change: freemix.protocol.DspDeskChange { input: input_wire(5) }, history })
+    assert dsp_link_touches(dlt_event("dsp_changed", mine), 5) && !dsp_link_touches(dlt_event("dsp_changed", mine), 6)
+    assert dsp_link_touches(dlt_event("dsp_changed", "{}"), 6) && dsp_link_touches(dlt_event("mixer_changed", "{}"), 6)
+    let stale = std.json.encode<freemix.protocol.EventPayload>(.MixerChanged { change: .Stale, history: freemix.protocol.EditHistoryStatus.empty() })
+    assert dsp_link_touches(dlt_event("mixer_changed", stale), 5)
+    for kind in ["input_lifecycle_changed", "input_renamed", "input_removed", "something_new"] { assert dsp_link_touches(dlt_event(kind, "{}"), 5) }
+    for kind in ["desired_switcher", "audio_mixer_changed", "plugin_desk_changed", "title_changed"] { assert !dsp_link_touches(dlt_event(kind, "{}"), 5) }
+}
+
+test "dsp board: a Save on a strip that has just changed is not sent and keeps the draft" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = dlt_open(.Operator)?
+        dlt_press(mut r, DB_ROW_ON + 9)
+        let .Some(operation) = dbt_press(mut r.page.state, r.page.data, DB_SAVE) else { assert false; return }
+        td_inject(td_batch(6, .MixerChanged { change: .Stale, history: freemix.protocol.EditHistoryStatus.empty() }))?
+        dsp_link_step(mut r.link, td_target()?, r.now + 1)
+        dsp_link_job(mut r.link, .Send { epoch: r.page.data.epoch, operation }, r.now + 1)
+        assert dlt_serve(mut r, 6, 71, dlt_flat())?.is_empty()
+        assert r.page.state.flight.is_none() && r.page.state.doubt.is_none() && r.page.state.warn && dsp_board_unsaved(r.page.state)
+        assert dsp_board_enabled(r.page.state, r.page.data, DB_SAVE)
+    }
+}
+
+test "dsp board: after a broken connection nothing is sent until the operator repeats it with the same key" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = dlt_open(.Operator)?
+        dlt_press(mut r, DB_ROW_ON + 9)
+        dlt_press(mut r, DB_SAVE)
+        let first = dlt_only(dlt_serve(mut r, 5, 70, dlt_flat())?)?
+        dsp_link_lost(mut r.link, r.now)
+        dlt_pass(mut r)?
+        assert !r.page.data.online && r.page.data.epoch == 2 && r.page.state.doubt.is_some() && dsp_mount_keep_open(mut r.page)
+        r.now += 2_000
+        dlt_pass(mut r)?
+        td_hello(.Operator)?
+        assert dlt_serve(mut r, 5, 70, dlt_flat())?.is_empty()
+        assert dsp_board_verdict(r.page.state, r.page.data) == .Untouched
+        dlt_press(mut r, DB_REPEAT)
+        let second = dlt_only(dlt_serve(mut r, 5, 70, dlt_flat())?)?
+        assert second.idempotency_key == first.idempotency_key && second.id != first.id && second.expected_revision == first.expected_revision
+        let .Dsp { operation: a } = first.payload
+        let .Dsp { operation: b } = second.payload
+        assert a == b
+        // The answer to the first try is not the answer to this one.
+        td_answer(.Accepted { id: first.id, revision: 6, scheduled_frame: .None })?
+        dlt_pass(mut r)?
+        assert r.page.state.flight.is_some()
+        dlt_reject(second.id, "revision_conflict", "")?
+        assert dlt_serve(mut r, 5, 70, dlt_flat())?.is_empty() && r.page.state.flight.is_none() && r.page.state.doubt.is_none()
+        assert dsp_board_unsaved(r.page.state)
+    }
+}
+
+test "dsp board: silence is an unknown outcome, and refusals show only the page's own words" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = dlt_open(.Admin)?
+        dlt_press(mut r, DB_ROW_ON + 9)
+        dlt_press(mut r, DB_SAVE)
+        let command = dlt_only(dlt_serve(mut r, 5, 70, dlt_flat())?)?
+        dlt_reject(command.id, "invalid_argument", "input_locked")?
+        dlt_pass(mut r)?
+        assert r.page.state.note == dsp_board_reason("input_locked") && !dsp_board_hint(r.page.state, r.page.data).en.contains("local-secret")
+        dlt_press(mut r, DB_SAVE)
+        let _ = dlt_only(dlt_serve(mut r, 5, 70, dlt_flat())?)?
+        r.link.heard_at = r.now + DSP_LINK_COMMAND_MS
+        r.now += DSP_LINK_COMMAND_MS
+        dlt_pass(mut r)?
+        assert r.page.data.online && r.page.state.flight.is_none() && r.page.state.doubt.is_some()
+    }
+    for (code, clear) in [("internal", false), ("session_invalid", false), ("unavailable", false), ("invalid_argument", true)] {
+        let answer = freemix.protocol.CommandResult.Rejected { id: "a", code: code.clone(), message: "x", fields: [], current_revision: 5, retryable: false, reason: .None }
+        assert (dsp_link_outcome(answer) == .Unknown) != clear
+    }
+}
+
+test "dsp board: a strip that is not in the show is left for the next one" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = dlt_new()
+        dlt_pass(mut r)?
+        td_hello(.Audio)?
+        let refused = false
+        for _ in 0..6 {
+            dlt_pass(mut r)?
+            for ask in dlt_sent() {
+                let .DspDeskRequest(q) = ask else { continue }
+                if q.query.input.value == 5 {
+                    dlt_reject(q.request_id, "not_found", "unknown_input")?
+                    refused = true
+                }
+                else { dlt_reply(q.request_id, dbt_message(5, 70, dlt_flat(), q.query.input.value))? }
+            }
+        }
+        dlt_pass(mut r)?
+        assert refused && r.page.state.input == 6 && r.page.data.current && r.page.data.gone == 0
+        assert r.page.state.editor is .Some(editor) && editor.state.input.value == 6
+    }
+}
+
+test "dsp board: a role without audio is told so, and nothing is asked" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = dlt_new()
+        dlt_pass(mut r)?
+        td_hello(.Viewer)?
+        dlt_pass(mut r)?
+        r.now += 60_000
+        dlt_pass(mut r)?
+        assert dlt_sent().is_empty() && !freemix.client.ClientTransport.is_connected()
+        assert r.page.data.role == .Some(.Viewer) && r.page.state.editor.is_none() && dsp_mount_reported(r.page)
+        assert dsp_board_hint(r.page.state, r.page.data).en.contains("role")
+    }
+}

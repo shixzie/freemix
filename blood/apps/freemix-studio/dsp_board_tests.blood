@@ -1,0 +1,361 @@
+namespace freemix_studio_main
+
+// The Strip DSP page without a session, a window or a sound. `dbt_*` are also
+// used by the tests of its session.
+
+priv fn dbt_message(revision: u64, fingerprint: u32, rack: freemix.protocol.DspDeskRack, input: u64 = 5) -> freemix.protocol.DspDeskMessage {
+    freemix.protocol.DspDeskMessage { request_id: "", server: td_server(), revision, state: freemix.protocol.DspDeskState {
+        input: input_wire(input), name: "Input ${input}", generation: 3, fingerprint, locked: false, switched_live: false, rack: rack.clone() } }
+}
+
+priv fn dbt_stage() -> DspBoardStage {
+    DspBoardStage { inputs: [(5u64, "Host"), (6u64, "Guest")].to_vec().map { row => (row.0, row.1.clone()) } }
+}
+
+priv fn dbt_data(role: freemix.protocol.Role) -> DspBoardData {
+    DspBoardData { online: true, epoch: 1, role: .Some(role), current: true, stage: dbt_stage(),
+        message: .Some(dbt_message(5, 70, freemix.protocol.DspDeskRack.neutral())) }
+}
+
+priv fn dbt_with(revision: u64, fingerprint: u32, rack: freemix.protocol.DspDeskRack) -> DspBoardData {
+    DspBoardData { message: .Some(dbt_message(revision, fingerprint, rack)), ..dbt_data(.Audio) }
+}
+
+priv fn dbt_state(data: DspBoardData) -> DspBoardState {
+    let s = DspBoardState {}
+    dsp_board_sync(mut s, data, 1_000)
+    s
+}
+
+// Presses what is on screen now.
+priv fn dbt_press(mut s: DspBoardState, data: DspBoardData, tag: i64) -> Option<DspBoardOperation> {
+    let seen = dsp_board_seen(s)
+    dsp_board_press(mut s, data, tag, seen)
+}
+
+priv fn dbt_draft(s: DspBoardState) -> freemix.protocol.DspDeskRack {
+    if s.editor is .Some(editor) { editor.draft.clone() } else { freemix.protocol.DspDeskRack.neutral() }
+}
+
+priv fn dbt_tags() -> Vec<i64> {
+    let tags: Vec<i64> = [DB_REFRESH, DB_RACK_ON, DB_SAVE, DB_DISCARD, DB_KEEP, DB_REPAIR, DB_FLAT, DB_COPY, DB_PASTE, DB_REPEAT, DB_DISMISS,
+        DB_STAGE_BACK, DB_STAGE_NEXT, DB_STAGE_SWITCH].to_vec()
+    for i in 0..DB_FIELDS.to_i64() {
+        tags.push(DB_LESS + i)
+        tags.push(DB_MORE + i)
+    }
+    for i in 0..DB_STAGES.to_i64() {
+        tags.push(DB_ROW + i)
+        tags.push(DB_ROW_ON + i)
+    }
+    tags
+}
+
+test "dsp board: tags are unique, in range and explained in both languages" {
+    let tags = dbt_tags()
+    let guides: Vec<GuideEntry> = []
+    dsp_board_guides(mut guides)
+    for i in 0..tags.len() {
+        assert tags[i] >= DB_FIRST && tags[i] <= DB_LAST
+        for j in i + 1..tags.len() { assert tags[i] != tags[j] }
+        assert guides.any({ g => tags[i] >= g.first && tags[i] < g.first + g.count })
+        if dsp_board_in(tags[i], DB_ROW, DB_STAGES) || dsp_board_in(tags[i], DB_ROW_ON, DB_STAGES) { continue }
+        let (title, help) = (dsp_board_title(tags[i]), dsp_board_help(tags[i]))
+        assert !title.en.is_empty() && !title.es.is_empty() && !help.en.is_empty() && !help.es.is_empty() && help.en != help.es
+    }
+    for row in dsp_board_menu() { assert row.key.is_empty() && tags.contains(row.tag) && dsp_board_menu_es(row.title).is_some() }
+    let fields: Vec<GuideEntry> = []
+    dsp_board_field_guides(mut fields)
+    assert fields.len() == GUIDE_DSP_FIELDS.len()
+    for i in 0..fields.len() { assert fields[i].id == GUIDE_DSP_FIELDS[i] }
+}
+
+test "dsp board: every part of the rack has one stage with its values and words" {
+    let parts: Vec<u64> = []
+    let numbers: Vec<freemix.ui.DspDeskField> = []
+    let rack = freemix.protocol.DspDeskRack.neutral()
+    for stage in 0..DB_STAGES {
+        let part = dsp_board_part(stage)
+        assert !parts.contains(part) && part > 0 && part < freemix.protocol.DSP_DESK_PARTS
+        parts.push(part)
+        let (name, help) = (dsp_board_stage_name(stage), dsp_board_stage_help(stage))
+        assert !name.en.is_empty() && !name.es.is_empty() && help.en != help.es
+        // The switch changes this part and nothing else.
+        let .Some(operation) = dsp_board_switch(rack, stage) else { assert false; return }
+        let next = rack.with(operation)
+        assert dsp_board_on(next, stage) != dsp_board_on(rack, stage) && rack.part(part) != next.part(part)
+        for other in 0..freemix.protocol.DSP_DESK_PARTS { if other != part { assert rack.part(other) == next.part(other) } }
+        let fields = dsp_board_fields(stage)
+        assert fields.len() <= DB_FIELDS
+        for field in fields {
+            assert !numbers.contains(field) && field.read(rack).is_some()
+            numbers.push(field)
+            let label = dsp_board_field_name(field)
+            assert !label.en.is_empty() && !label.es.is_empty()
+            assert dsp_board_limits(field).en.starts_with("${name.en}, ${label.en}")
+            // Both ends of the range can be typed, and nothing beyond.
+            let range = field.range()
+            assert dsp_board_parse(field, dsp_board_number(field, range.0)) == .Some(range.0)
+            assert dsp_board_parse(field, dsp_board_number(field, range.1)) == .Some(range.1)
+            assert dsp_board_parse(field, dsp_board_number(field, range.0 - 1)).is_none()
+            assert dsp_board_parse(field, dsp_board_number(field, range.1 + 1)).is_none()
+        }
+    }
+    assert numbers.len() == 35
+}
+
+test "dsp board: values are typed and stepped in a draft, and one Save sends them once with every guard" {
+    let data = dbt_data(.Audio)
+    let s = dbt_state(data)
+    assert s.input == 5 && !dsp_board_enabled(s, data, DB_SAVE) && !dsp_board_unsaved(s)
+    assert dbt_press(mut s, data, DB_ROW + 11).is_none() && s.stage == 11
+    assert dsp_board_text(s, .CompressorThreshold) == "-18" && dsp_board_text(s, .CompressorAttack) == "10"
+    dsp_board_type(mut s, .CompressorThreshold, "-20.50")
+    // What was typed is not rewritten under the insertion point.
+    assert dsp_board_text(s, .CompressorThreshold) == "-20.50" && dbt_draft(s).compressor.threshold_millidb == -20_500
+    assert dbt_press(mut s, data, DB_MORE).is_none() && dsp_board_text(s, .CompressorThreshold) == "-20"
+    assert dbt_press(mut s, data, DB_LESS + 4).is_none() && dbt_draft(s).compressor.attack_us == 9_000
+    assert dbt_press(mut s, data, DB_ROW_ON + 11).is_none() && dbt_draft(s).compressor.enabled
+    assert dsp_board_header(s, data).en.contains("NOT SAVED, 1 changed") && dsp_board_editor_text(s).es.contains("sin guardar")
+    let .Some(sent) = dbt_press(mut s, data, DB_SAVE) else { assert false; return }
+    assert sent.token == 1 && !sent.again && sent.revision == 5
+    assert sent.command.input.value == 5 && sent.command.generation == 3 && sent.command.fingerprint == 70
+    assert sent.command.operation == .Compressor { settings: dbt_draft(s).compressor }
+    // One at a time, while the draft can go on.
+    assert dbt_press(mut s, data, DB_SAVE).is_none() && !dsp_board_enabled(s, data, DB_DISCARD)
+    let _ = dbt_press(mut s, data, DB_ROW_ON + 11)
+    assert !dsp_board_answer(mut s, 9, .Accepted { revision: 6 }) && dsp_board_answer(mut s, 1, .Accepted { revision: 6 })
+    // The old reading is still there and takes nothing back.
+    dsp_board_sync(mut s, data, 1_050)
+    let rack = freemix.protocol.DspDeskRack.neutral().with(sent.command.operation)
+    let next = dbt_with(6, 71, rack)
+    dsp_board_sync(mut s, next, 1_100)
+    assert !dbt_draft(s).compressor.enabled && dsp_board_unsaved(s)
+    let .Some(second) = dbt_press(mut s, next, DB_SAVE) else { assert false; return }
+    assert second.token == 2 && second.command.fingerprint == 71 && second.revision == 6
+}
+
+test "dsp board: a text that is no value blocks Save, names its range and is dropped with Discard" {
+    let data = dbt_data(.Audio)
+    let s = dbt_state(data)
+    let _ = dbt_press(mut s, data, DB_ROW + 2)
+    for bad in ["", "abc", "80.5", "-1", "999999"] {
+        dsp_board_type(mut s, .HighPassFrequency, bad)
+        assert dsp_board_text(s, .HighPassFrequency) == bad && dsp_board_unsaved(s)
+        assert dbt_press(mut s, data, DB_SAVE).is_none() && s.flight.is_none() && s.note.en.contains("High-pass, Frequency")
+        assert !dsp_board_enabled(s, data, DB_COPY)
+    }
+    // Another stage may be looked at; the text waits.
+    let _ = dbt_press(mut s, data, DB_STAGE_NEXT)
+    assert s.stage == 3 && !dsp_board_enabled(s, data, DB_SAVE)
+    let _ = dbt_press(mut s, data, DB_DISCARD)
+    assert dsp_board_text(s, .HighPassFrequency) == "80" && !dsp_board_unsaved(s)
+    dsp_board_type(mut s, .HighPassFrequency, "120")
+    dsp_board_type(mut s, .HighPassFrequency, "80")
+    assert !dsp_board_unsaved(s)
+}
+
+test "dsp board: steps stay in range and fit the size of the value" {
+    for stage in 0..DB_STAGES {
+        for field in dsp_board_fields(stage) {
+            let range = field.range()
+            let value = range.0
+            let count: u64 = 0
+            while value < range.1 {
+                let step = dsp_board_step(field, value)
+                assert step > 0
+                value += step
+                count += 1
+            }
+            assert count < 400
+        }
+    }
+    let data = dbt_data(.Audio)
+    let s = dbt_state(data)
+    assert dbt_press(mut s, data, DB_LESS).is_none() && dbt_draft(s).delay_us == 0
+    // This stage has one number.
+    assert !dsp_board_enabled(s, data, DB_MORE + 1) && dbt_press(mut s, data, DB_MORE + 1).is_none() && !dsp_board_unsaved(s)
+}
+
+test "dsp board: another stage changed elsewhere is taken in, the same one is a conflict until kept or dropped" {
+    let data = dbt_data(.Audio)
+    let s = dbt_state(data)
+    let _ = dbt_press(mut s, data, DB_ROW_ON + 12)
+    let theirs = freemix.protocol.DspDeskRack.neutral()
+    theirs.eq_enabled = true
+    let merged = dbt_with(6, 71, theirs)
+    let seen = dsp_board_seen(s)
+    dsp_board_sync(mut s, merged, 1_100)
+    assert dbt_draft(s).eq_enabled && dbt_draft(s).limiter.enabled && !s.warn && !s.note.es.is_empty()
+    // A press on what was painted before does nothing.
+    assert dsp_board_press(mut s, merged, DB_SAVE, seen).is_none() && s.flight.is_none() && s.warn
+    theirs.limiter.ceiling_millidb = -9_000
+    let clash = dbt_with(7, 72, theirs)
+    dsp_board_sync(mut s, clash, 1_200)
+    assert dsp_board_header(s, clash).en.contains("CHANGED ELSEWHERE") && s.warn
+    assert dbt_press(mut s, clash, DB_SAVE).is_none() && s.flight.is_none() && dsp_board_enabled(s, clash, DB_KEEP)
+    let kept = s.clone()
+    let _ = dbt_press(mut kept, clash, DB_KEEP)
+    dsp_board_sync(mut kept, clash, 1_250)
+    assert dbt_press(mut kept, clash, DB_SAVE) is .Some(o) && o.command.fingerprint == 72 && o.command.operation is .Limiter { .. }
+    let _ = dbt_press(mut s, clash, DB_DISCARD)
+    assert dbt_draft(s) == theirs && !dsp_board_unsaved(s)
+}
+
+test "dsp board: a replaced input needs a decision, and one that left the show drops its draft" {
+    let data = dbt_data(.Audio)
+    let s = dbt_state(data)
+    let _ = dbt_press(mut s, data, DB_ROW_ON + 1)
+    let message = dbt_message(6, 70, freemix.protocol.DspDeskRack.neutral())
+    message.state.generation = 4
+    let next = DspBoardData { message: .Some(message), ..data.clone() }
+    dsp_board_sync(mut s, next, 1_100)
+    assert !dsp_board_enabled(s, next, DB_SAVE) && dsp_board_hint(s, next).en.contains("replaced")
+    let _ = dbt_press(mut s, next, DB_KEEP)
+    assert dsp_board_enabled(s, next, DB_SAVE)
+    let gone = DspBoardData { message: .None, gone: 5, current: false, ..data.clone() }
+    dsp_board_sync(mut s, gone, 1_200)
+    assert s.editor.is_none() && s.input == 6 && s.warn && s.note.es.contains("descartaron")
+}
+
+test "dsp board: another strip waits for unsaved changes, and a copied rack goes to it" {
+    let data = dbt_data(.Audio)
+    let s = dbt_state(data)
+    let _ = dbt_press(mut s, data, DB_ROW_ON + 9)
+    dsp_board_choose(mut s, 6)
+    assert s.input == 5 && s.warn
+    assert !dsp_board_enabled(s, data, DB_PASTE)
+    let _ = dbt_press(mut s, data, DB_COPY)
+    let _ = dbt_press(mut s, data, DB_DISCARD)
+    dsp_board_choose(mut s, 6)
+    assert s.input == 6 && s.editor.is_none()
+    // The strip that was left is not taken for this one.
+    dsp_board_sync(mut s, data, 1_100)
+    assert s.editor.is_none() && !dsp_board_enabled(s, data, DB_ROW)
+    let other = freemix.protocol.DspDeskRack.neutral()
+    other.bypass = true
+    let next = DspBoardData { message: .Some(dbt_message(5, 90, other, 6)), ..data.clone() }
+    dsp_board_sync(mut s, next, 1_200)
+    let _ = dbt_press(mut s, next, DB_PASTE)
+    // The bypass and the gate differ, so it is one whole rack.
+    let .Some(sent) = dbt_press(mut s, next, DB_SAVE) else { assert false; return }
+    assert sent.command.input.value == 6 && sent.command.fingerprint == 90
+    assert sent.command.operation is .Rack { rack } && rack.gate.enabled && !rack.bypass
+}
+
+test "dsp board: values that cannot be saved wait for Repair, also in a stage nobody touched" {
+    let rack = freemix.protocol.DspDeskRack.neutral()
+    rack.bands[0].frequency_hz = 5
+    let data = dbt_with(5, 70, rack)
+    let s = dbt_state(data)
+    let _ = dbt_press(mut s, data, DB_ROW_ON + 12)
+    assert dbt_press(mut s, data, DB_SAVE).is_none() && s.note == dsp_board_reason("live_dsp_unsupported")
+    // Its own switch is refused with a reason too.
+    let _ = dbt_press(mut s, data, DB_ROW_ON + DB_BAND.to_i64())
+    assert s.note.en.contains("Repair") && dbt_draft(s).bands[0].enabled
+    let _ = dbt_press(mut s, data, DB_REPAIR)
+    assert dbt_draft(s).bands[0].frequency_hz == freemix.protocol.MIN_DSP_DESK_BAND_HZ && !dsp_board_enabled(s, data, DB_REPAIR)
+    assert dbt_press(mut s, data, DB_SAVE) is .Some(o) && o.command.operation is .Rack { .. }
+}
+
+test "dsp board: the shape of a band is drafted, and a padlock holds every edit" {
+    let data = dbt_data(.Operator)
+    let s = dbt_state(data)
+    dsp_board_shape(mut s, .Peak)
+    assert !dsp_board_unsaved(s)
+    let _ = dbt_press(mut s, data, DB_ROW + 5)
+    dsp_board_shape(mut s, .HighShelf)
+    assert dbt_draft(s).bands[1].kind == .HighShelf && dsp_board_changed(s, 10) && dsp_board_count(s) == 1
+    assert dsp_board_status(s).en.contains("Equalizer is off")
+
+    let message = dbt_message(6, 70, freemix.protocol.DspDeskRack.neutral())
+    message.state.locked = true
+    let locked = DspBoardData { message: .Some(message), ..data.clone() }
+    dsp_board_sync(mut s, locked, 1_100)
+    let before = dbt_draft(s)
+    dsp_board_type(mut s, .BandGain { band: 1 }, "3")
+    dsp_board_shape(mut s, .Peak)
+    for tag in [DB_SAVE, DB_FLAT, DB_RACK_ON, DB_ROW_ON, DB_MORE, DB_PASTE] {
+        assert dbt_press(mut s, locked, tag).is_none() && s.flight.is_none() && s.note == dsp_board_reason("input_locked")
+    }
+    assert dbt_draft(s) == before && dsp_board_enabled(s, locked, DB_DISCARD) && dsp_board_enabled(s, locked, DB_ROW + 3)
+}
+
+test "dsp board: an unknown outcome blocks Save and is repeated only with its first token" {
+    let data = dbt_data(.Operator)
+    let s = dbt_state(data)
+    let _ = dbt_press(mut s, data, DB_ROW_ON)
+    let .Some(first) = dbt_press(mut s, data, DB_SAVE) else { assert false; return }
+    let broken = DspBoardData { epoch: 2, stage: dbt_stage() }
+    dsp_board_sync(mut s, broken, 1_100)
+    assert s.doubt.is_some() && s.flight.is_none() && dbt_draft(s).delay_enabled
+    assert !dsp_board_enabled(s, broken, DB_REPEAT) && !dsp_board_enabled(s, broken, DB_DISMISS)
+    assert dsp_board_header(s, broken).es.contains("SIN CONEXIÓN") || dsp_board_header(s, broken).es.contains("SIN GUARDAR")
+    let again = DspBoardData { epoch: 2, ..dbt_data(.Operator) }
+    dsp_board_sync(mut s, again, 1_200)
+    assert dsp_board_verdict(s, again) == .Untouched && dbt_press(mut s, again, DB_SAVE).is_none() && s.flight.is_none()
+    // It was done after all: the draft is what the strip has.
+    let done = s.clone()
+    let there = DspBoardData { epoch: 2, ..dbt_with(6, 71, freemix.protocol.DspDeskRack.neutral().with(first.command.operation)) }
+    dsp_board_sync(mut done, there, 1_300)
+    assert dsp_board_verdict(done, there) == .Looks && !dsp_board_unsaved(done)
+    let _ = dbt_press(mut done, there, DB_DISMISS)
+    assert done.doubt.is_none() && done.flight.is_none()
+
+    let .Some(second) = dbt_press(mut s, again, DB_REPEAT) else { assert false; return }
+    assert second.again && second.token == first.token && second.command == first.command && second.revision == first.revision
+    // The door was shut, which says nothing about the first try.
+    assert dsp_board_answer(mut s, first.token, .Refused { issue: "resource_exhausted" }) && s.doubt.is_some()
+}
+
+test "dsp board: a draft survives a lost connection and a restarted server, but not another show" {
+    let data = dbt_data(.Audio)
+    let s = dbt_state(data)
+    let _ = dbt_press(mut s, data, DB_ROW_ON + 10)
+    let broken = DspBoardData { epoch: 2, stage: dbt_stage() }
+    dsp_board_sync(mut s, broken, 1_100)
+    assert s.doubt.is_none() && dsp_board_unsaved(s) && dsp_board_hint(s, broken).en.contains("kept here")
+    // It can go on, and nothing is sent.
+    dsp_board_type(mut s, .ExpanderRatio, "3")
+    assert dbt_press(mut s, broken, DB_SAVE).is_none() && s.flight.is_none()
+    let message = dbt_message(5, 70, freemix.protocol.DspDeskRack.neutral())
+    message.server.state_epoch = 2
+    let restarted = DspBoardData { epoch: 2, message: .Some(message.clone()), ..data.clone() }
+    dsp_board_sync(mut s, restarted, 1_200)
+    assert dbt_draft(s).expander.enabled && dbt_draft(s).expander.ratio_milli == 3_000 && dsp_board_enabled(s, restarted, DB_SAVE)
+    message.server.log_id = "other"
+    let other = DspBoardData { epoch: 3, message: .Some(message), ..data.clone() }
+    dsp_board_sync(mut s, other, 1_300)
+    assert s.editor.is_none() && s.warn && s.note.en.contains("another show")
+    dsp_board_sync(mut s, other, 1_350)
+    assert s.input == 5 && !dsp_board_unsaved(s)
+}
+
+test "dsp board: a role without audio keeps nothing and can press nothing" {
+    let data = dbt_data(.Operator)
+    let s = dbt_state(data)
+    let _ = dbt_press(mut s, data, DB_ROW_ON)
+    let _ = dbt_press(mut s, data, DB_COPY)
+    let denied = DspBoardData { role: .Some(.Viewer), ..data.clone() }
+    dsp_board_sync(mut s, denied, 1_100)
+    assert s.editor.is_none() && s.clip.is_none() && s.input == 0
+    for tag in dbt_tags() { assert !dsp_board_enabled(s, denied, tag) && dbt_press(mut s, denied, tag).is_none() }
+    for text in [dsp_board_header(s, denied), dsp_board_editor_text(s), dsp_board_status(s), dsp_board_hint(s, denied)] { assert !text.en.contains("Input 5") }
+    assert dsp_board_reason("/Users/someone/key") == freemix.ui.guide_text("The server refused this change.", "El servidor rechazó este cambio.")
+}
+
+test "dsp board: snapshot of the stage list in both languages" {
+    let rack = freemix.protocol.DspDeskRack.neutral()
+    rack.compressor.enabled = true
+    rack.invert_polarity = true
+    let en: Vec<str> = []
+    let es: Vec<str> = []
+    for stage in [0u64, 1, 2, 3, 4, 9, 11, 12] {
+        let (name, text) = (dsp_board_stage_name(stage), dsp_board_row_text(rack, stage))
+        en.push("${name.en}: ${text.en}")
+        es.push("${name.es}: ${text.es}")
+    }
+    assert en == ["Delay: off   ·   0 ms", "Invert polarity: on", "High-pass: off   ·   80 Hz", "Equalizer: off", "EQ band 1: 100 Hz, 0 dB",
+        "Gate: off   ·   -50 dB, 40 dB", "Compressor: -18 dB, 3:1", "Limiter: off   ·   -1 dB, 50 ms"].to_vec()
+    assert es[0] == "Retardo: apagado   ·   0 ms" && es[1] == "Invertir polaridad: activo" && es[6] == "Compresor: -18 dB, 3:1"
+}

@@ -1,0 +1,478 @@
+namespace freemix_studio_main
+
+// The Overlays page without a session or a window. `obt_*` are also used by
+// the tests of its session.
+
+priv fn obt_input(id: u64) -> freemix.protocol.OverlayDeskInput {
+    freemix.protocol.OverlayDeskInput { input: input_wire(id), generation: 10 + id, name: "Input ${id}", closed: id == 3 }
+}
+
+// Channel 1 shows input 1. The others are off. Channel 1 has a queue.
+priv fn obt_channels(queued: u64) -> Vec<freemix.protocol.OverlayDeskChannel> {
+    let out: Vec<freemix.protocol.OverlayDeskChannel> = []
+    for n in 1..=8u8 {
+        out.push(freemix.protocol.OverlayDeskChannel { channel: freemix.protocol.WireOverlayChannelId { number: n },
+            source: if n == 1 { .Some(obt_input(1)) } else { .None }, air: if n == 1 { .On } else { .Off },
+            transition: .Fade, duration_frames: 10, position: .FullFrame, border: .None, queued: if n == 1 { queued.to_u32() } else { 0 }, locked: false })
+    }
+    out
+}
+
+// Output 4 follows the channels. Output 6 does not.
+priv fn obt_outputs() -> Vec<freemix.protocol.OverlayDeskOutput> {
+    [freemix.protocol.OverlayDeskOutput { output: freemix.protocol.WireOutputId { value: 4 }, name: "Venue", routed: true },
+        freemix.protocol.OverlayDeskOutput { output: freemix.protocol.WireOutputId { value: 6 }, name: "Stream", routed: false }]
+}
+
+priv fn obt_rows(revision: u64, queue: Vec<u64>) -> freemix.ui.OverlayDeskRows {
+    let sources: Vec<freemix.protocol.OverlayDeskInput> = []
+    for id in 1..=4u64 { sources.push(obt_input(id)) }
+    freemix.ui.OverlayDeskRows { revision, channels: obt_channels(queue.len()), sources, channel: 1, queue: queue.map { id => obt_input(id) }, outputs: .Some(obt_outputs()) }
+}
+
+priv fn obt_data(role: freemix.protocol.Role) -> OverlayBoardData {
+    OverlayBoardData { online: true, epoch: 1, role: .Some(role), current: true, server: .Some(td_server()), rows: .Some(obt_rows(5, [2, 4, 2])) }
+}
+
+priv fn obt_state(data: OverlayBoardData) -> OverlayBoardState {
+    let s = OverlayBoardState {}
+    overlay_board_sync(mut s, data, 1_000)
+    s
+}
+
+// Changes the row of one channel, at a newer revision.
+priv fn obt_row(mut data: OverlayBoardData, revision: u64, row: freemix.protocol.OverlayDeskChannel) {
+    let .Some(rows) = data.rows else { return }
+    let next = rows.clone()
+    next.revision = revision
+    next.channels[row.channel.number.to_u64() - 1] = row.clone()
+    data.rows = .Some(next)
+}
+
+priv fn obt_first(data: OverlayBoardData) -> freemix.protocol.OverlayDeskChannel {
+    if data.rows is .Some(rows) { rows.channels[0].clone() } else { obt_channels(0)[0].clone() }
+}
+
+// Presses what is on screen now.
+priv fn obt_press(mut s: OverlayBoardState, data: OverlayBoardData, tag: i64) -> Option<OverlayBoardOperation> {
+    let seen = ob_seen(s)
+    overlay_board_press(mut s, data, tag, seen)
+}
+
+priv fn obt_does(role: freemix.protocol.Role, tag: i64, input: u64 = 2) -> Option<freemix.protocol.OverlayDeskOperation> {
+    let data = obt_data(role)
+    let s = obt_state(data)
+    ob_choose_input(mut s, input)
+    if obt_press(mut s, data, tag) is .Some(sent) { .Some(sent.command.operation) } else { .None }
+}
+
+priv fn obt_type(mut s: OverlayBoardState, frames: str) {
+    if ob_shown(s) is .Some(form) { ob_type(mut s, ObForm { frames: frames.clone(), ..form }) }
+}
+
+priv fn obt_place(at: u32, id: u64) -> freemix.protocol.OverlayDeskPlace { freemix.protocol.OverlayDeskPlace { at, input: input_wire(id) } }
+
+priv fn obt_source(id: u64) -> freemix.protocol.OverlayDeskSource { freemix.protocol.OverlayDeskSource { input: input_wire(id), generation: 10 + id } }
+
+test "overlay board: tags are unique, in range, and every control has words in both languages" {
+    let tags: Vec<i64> = OB_BUTTONS.to_vec()
+    for tag in tags {
+        for text in [ob_help(tag), ob_long_title(tag)] { assert !text.en.is_empty() && !text.es.is_empty() && text.en != text.es }
+        assert !ob_title(tag).en.is_empty() && !ob_title(tag).es.is_empty()
+    }
+    for i in 0..OB_CHANNELS.to_i64() { tags.push(OB_CHANNEL_ROW + i) }
+    for i in 0..OB_QUEUE_ROWS.to_i64() { tags.push(OB_QUEUE_ROW + i) }
+    for i in 0..tags.len() {
+        assert tags[i] >= OB_FIRST && tags[i] <= OB_LAST
+        for j in i + 1..tags.len() { assert tags[i] != tags[j] }
+    }
+    let guides: Vec<GuideEntry> = []
+    overlay_board_guides(mut guides)
+    for tag in tags { assert guides.any({ g => tag >= g.first && tag < g.first + g.count }) }
+    let fields: Vec<GuideEntry> = []
+    overlay_board_fields(mut fields)
+    assert fields.len() == OB_FIELDS.len()
+    for i in 0..fields.len() {
+        assert fields[i].id == OB_FIELDS[i] && !fields[i].name.es.is_empty() && !fields[i].what.es.is_empty()
+        guides.push(fields[i].clone())
+    }
+    for i in 0..guides.len() { for j in i + 1..guides.len() { assert guides[i].id != guides[j].id } }
+}
+
+test "overlay board: menu keys are unique, need three modifiers, and exist in both languages" {
+    let (en, es) = (overlay_board_menu(), overlay_board_menu(.Es))
+    assert en.len() == es.len()
+    for i in 0..en.len() {
+        assert en[i].tag == es[i].tag && en[i].key == es[i].key && en[i].title != es[i].title && !es[i].title.is_empty()
+        assert OB_BUTTONS.to_vec().contains(en[i].tag)
+        if !en[i].key.is_empty() { assert en[i].flags == OB_KEYS }
+        for j in i + 1..en.len() {
+            assert en[i].title != en[j].title && es[i].title != es[j].title
+            assert en[i].key.is_empty() || en[i].key != en[j].key
+        }
+    }
+    // The queue is emptied only by its button or a deliberate menu choice.
+    for row in en { if row.tag == OB_CLEAR || row.tag == OB_REMOVE { assert row.key.is_empty() } }
+}
+
+test "overlay board: each control makes exactly its command with the generation on screen" {
+    assert obt_does(.Operator, OB_TAKE) == .Some(.Take { source: obt_source(2), cut: false })
+    assert obt_does(.Operator, OB_CUT) == .Some(.Take { source: obt_source(2), cut: true })
+    assert obt_does(.Operator, OB_UPDATE) == .Some(.Update { source: obt_source(2) })
+    assert obt_does(.Operator, OB_OFF) == .Some(.Off { cut: false })
+    assert obt_does(.Operator, OB_OFF_CUT) == .Some(.Off { cut: true })
+    assert obt_does(.Operator, OB_NEXT) == .Some(.Next { input: input_wire(2) })
+    assert obt_does(.Operator, OB_ADD) == .Some(.Enqueue { source: obt_source(2), at: .None })
+    assert obt_does(.Operator, OB_INSERT) == .Some(.Enqueue { source: obt_source(2), at: .Some(0) })
+    assert obt_does(.Operator, OB_REMOVE) == .Some(.Dequeue { place: obt_place(0, 2) })
+    assert obt_does(.Operator, OB_LATER) == .Some(.Move { place: obt_place(0, 2), to: 1 })
+    // The first entry goes no earlier, a closed input nowhere, and input 1 is on.
+    assert obt_does(.Operator, OB_EARLIER).is_none() && obt_does(.Operator, OB_TAKE, 3).is_none() && obt_does(.Operator, OB_ADD, 3).is_none()
+    assert obt_does(.Operator, OB_TAKE, 1).is_none() && obt_does(.Operator, OB_UPDATE, 1).is_none()
+}
+
+test "overlay board: one command is out at a time and names the revision and the row" {
+    let data = obt_data(.Operator)
+    let s = obt_state(data)
+    let .Some(sent) = obt_press(mut s, data, OB_OFF) else { assert false; return }
+    assert sent.token == 1 && sent.revision == 5 && !sent.again && sent.row == obt_first(data) && sent.command.channel.number == 1
+    assert obt_press(mut s, data, OB_OFF_CUT).is_none() && !ob_enabled(s, data, OB_NEXT)
+    assert !overlay_board_answer(mut s, 9, .Accepted { revision: 6 }) && s.flight.is_some()
+    assert overlay_board_answer(mut s, 1, .Accepted { revision: 6 }) && s.flight.is_none() && !s.warn
+    let .Some(next) = obt_press(mut s, data, OB_NEXT) else { assert false; return }
+    assert next.token == 2
+}
+
+test "overlay board: a press on an outdated picture sends nothing, except to take a channel off" {
+    let data = obt_data(.Admin)
+    let s = obt_state(data)
+    ob_choose_input(mut s, 2)
+    let seen = ob_seen(s)
+    let other = obt_first(data)
+    other.source = .Some(obt_input(4))
+    obt_row(mut data, 6, other)
+    overlay_board_sync(mut s, data, 1_050)
+    assert overlay_board_press(mut s, data, OB_TAKE, seen).is_none() && s.warn && s.flight.is_none()
+    assert overlay_board_press(mut s, data, OB_OFF, seen).is_some()
+    // A queue that moved under the finger.
+    let queue = obt_data(.Admin)
+    let q = obt_state(queue)
+    let before = ob_seen(q)
+    queue.rows = .Some(obt_rows(6, [4, 2, 2]))
+    overlay_board_sync(mut q, queue, 1_050)
+    for tag in [OB_NEXT, OB_REMOVE, OB_LATER, OB_CLEAR] { assert overlay_board_press(mut q, queue, tag, before).is_none() && q.warn }
+}
+
+test "overlay board: the end of a transition is no change to an operator" {
+    let row = obt_channels(0)[0].clone()
+    let coming = row.clone()
+    coming.air = .Entering
+    let going = row.clone()
+    going.air = .Leaving
+    assert ob_same(row, coming) && !ob_same(row, going) && !ob_same(coming, going)
+    let off = going.clone()
+    off.air = .Off
+    assert ob_same(going, off)
+}
+
+test "overlay board: the chosen entry follows its input and a moved one stays chosen" {
+    let data = obt_data(.Operator)
+    let s = obt_state(data)
+    let _ = obt_press(mut s, data, OB_BELOW)
+    assert s.place == 1 && s.placed == 4
+    let .Some(sent) = obt_press(mut s, data, OB_EARLIER) else { assert false; return }
+    assert sent.command.operation == .Move { place: obt_place(1, 4), to: 0 }
+    assert overlay_board_answer(mut s, sent.token, .Accepted { revision: 6 }) && s.place == 0
+    data.rows = .Some(obt_rows(6, [4, 2, 2]))
+    overlay_board_sync(mut s, data, 1_100)
+    assert s.place == 0 && s.placed == 4
+    data.rows = .Some(obt_rows(7, [2, 2, 4]))
+    overlay_board_sync(mut s, data, 1_150)
+    assert s.place == 2 && s.placed == 4 && !ob_enabled(s, data, OB_LATER)
+    data.rows = .Some(obt_rows(8, []))
+    overlay_board_sync(mut s, data, 1_200)
+    assert s.place == 0 && s.placed == 0 && !ob_enabled(s, data, OB_NEXT) && !ob_enabled(s, data, OB_CLEAR)
+}
+
+test "overlay board: a full queue has pages and takes no more" {
+    let data = obt_data(.Operator)
+    let many: Vec<u64> = []
+    for i in 0..64u64 { many.push(if i % 2 == 0 { 2 } else { 4 }) }
+    data.rows = .Some(obt_rows(5, many))
+    let s = obt_state(data)
+    assert ob_queue_shown(s).len() == 8 && !ob_enabled(s, data, OB_QUEUE_BACK) && !ob_enabled(s, data, OB_ADD)
+    for _ in 0..9 { let _ = obt_press(mut s, data, OB_QUEUE_NEXT) }
+    assert s.page == 7 && !ob_enabled(s, data, OB_QUEUE_NEXT)
+    let _ = obt_press(mut s, data, OB_QUEUE_ROW + 7)
+    assert s.place == 63 && ob_queue_text(s).en == "Queue 1: 57 to 64 of 64"
+}
+
+test "overlay board: clearing a queue takes a second press in time for the same queue" {
+    let data = obt_data(.Operator)
+    let s = obt_state(data)
+    assert obt_press(mut s, data, OB_CLEAR).is_none() && s.again == OB_CLEAR && s.flight.is_none()
+    overlay_board_sync(mut s, data, 1_000 + OB_AGAIN_MS)
+    assert s.again == 0 && obt_press(mut s, data, OB_CLEAR).is_none()
+    data.rows = .Some(obt_rows(6, [2]))
+    overlay_board_sync(mut s, data, 1_050 + OB_AGAIN_MS)
+    assert obt_press(mut s, data, OB_CLEAR).is_none()
+    let .Some(sent) = obt_press(mut s, data, OB_CLEAR) else { assert false; return }
+    assert sent.command.operation == .ClearQueue && sent.revision == 6
+}
+
+test "overlay board: settings wait for Save, each half is saved apart, and playing goes on" {
+    let data = obt_data(.Admin)
+    let s = obt_state(data)
+    obt_type(mut s, "25")
+    let .Some(form) = ob_shown(s) else { assert false; return }
+    ob_type(mut s, ObForm { position: .TopLeft, border: .ThinWhite, ..form })
+    assert ob_dirty(s, 1) == (true, true) && overlay_board_unsaved(s) && ob_enabled(s, data, OB_OFF)
+    let .Some(sent) = obt_press(mut s, data, OB_SAVE_LOOK) else { assert false; return }
+    assert sent.command.operation == .Appearance { position: .TopLeft, border: .ThinWhite }
+    assert overlay_board_answer(mut s, sent.token, .Accepted { revision: 6 }) && ob_dirty(s, 1) == (true, false)
+    let row = obt_first(data)
+    row.position = .TopLeft
+    row.border = .ThinWhite
+    obt_row(mut data, 6, row)
+    overlay_board_sync(mut s, data, 1_100)
+    assert ob_clash(s, 1) == (false, false)
+    let .Some(move_sent) = obt_press(mut s, data, OB_SAVE_MOVE) else { assert false; return }
+    assert move_sent.command.operation == .Transition { kind: .Fade, duration_frames: 25 }
+    assert overlay_board_answer(mut s, move_sent.token, .Accepted { revision: 7 })
+    // The fields keep the new value until it was read.
+    assert ob_shown(s) is .Some(shown) && shown.frames == "25"
+    row.duration_frames = 25
+    obt_row(mut data, 7, row)
+    overlay_board_sync(mut s, data, 1_150)
+    assert s.drafts.is_empty() && !overlay_board_unsaved(s)
+}
+
+test "overlay board: frames outside 1 to 3600 stay typed but are never sent" {
+    let data = obt_data(.Graphics)
+    let s = obt_state(data)
+    for text in ["", "0", "3601", "-4", "1.5", "ten", "99999999999999999999"] {
+        obt_type(mut s, text)
+        assert obt_press(mut s, data, OB_SAVE_MOVE).is_none() && s.flight.is_none()
+        assert ob_shown(s) is .Some(form) && form.frames == text
+    }
+    obt_type(mut s, "3600")
+    assert ob_enabled(s, data, OB_SAVE_MOVE)
+    // Typed back to the saved value, nothing is unsaved.
+    obt_type(mut s, "10")
+    assert s.drafts.is_empty()
+}
+
+test "overlay board: each channel keeps its own unsaved settings" {
+    let data = obt_data(.Graphics)
+    let s = obt_state(data)
+    obt_type(mut s, "20")
+    let _ = obt_press(mut s, data, OB_CHANNEL_ROW + 2)
+    assert s.channel == 3 && ob_shown(s) is .Some(form) && form.frames == "10"
+    // Its queue is not read yet, but its settings are.
+    obt_type(mut s, "30")
+    assert s.drafts.len() == 2 && !ob_enabled(s, data, OB_SAVE_MOVE)
+    let _ = obt_press(mut s, data, OB_CHANNEL_ROW)
+    assert ob_shown(s) is .Some(first) && first.frames == "20"
+    let _ = obt_press(mut s, data, OB_DISCARD)
+    assert s.drafts.len() == 1 && ob_shown(s) is .Some(clean) && clean.frames == "10"
+}
+
+test "overlay board: another person's change is a conflict only for the half that is unsaved" {
+    let data = obt_data(.Graphics)
+    let s = obt_state(data)
+    obt_type(mut s, "20")
+    let row = obt_first(data)
+    row.position = .BottomRight
+    obt_row(mut data, 6, row)
+    overlay_board_sync(mut s, data, 1_050)
+    assert ob_clash(s, 1) == (false, false) && ob_shown(s) is .Some(form) && form.position == .BottomRight && form.frames == "20"
+    row.duration_frames = 50
+    obt_row(mut data, 7, row)
+    overlay_board_sync(mut s, data, 1_100)
+    assert ob_clash(s, 1) == (true, false) && !ob_enabled(s, data, OB_SAVE_MOVE) && ob_hint(s, data).en == ob_clash_text().en
+    let kept = obt_press(mut s, data, OB_KEEP)
+    assert kept.is_none() && ob_clash(s, 1) == (false, false) && ob_enabled(s, data, OB_SAVE_MOVE)
+    // The same value from somebody else ends the draft.
+    row.duration_frames = 20
+    obt_row(mut data, 8, row)
+    overlay_board_sync(mut s, data, 1_150)
+    assert s.drafts.is_empty()
+}
+
+test "overlay board: graphics edits, an operator plays, and others see nothing" {
+    let graphics = obt_data(.Graphics)
+    let g = obt_state(graphics)
+    obt_type(mut g, "20")
+    assert ob_enabled(g, graphics, OB_SAVE_MOVE) && !ob_enabled(g, graphics, OB_OFF) && !ob_enabled(g, graphics, OB_ADD)
+    let operator = obt_data(.Operator)
+    let o = obt_state(operator)
+    obt_type(mut o, "20")
+    assert o.drafts.is_empty() && ob_enabled(o, operator, OB_OFF) && !ob_enabled(o, operator, OB_SAVE_MOVE)
+    let audio = obt_data(.Audio)
+    let a = obt_state(audio)
+    assert a.rows.is_none() && ob_header(a, audio).en.contains("No access")
+    for tag in OB_BUTTONS { assert obt_press(mut a, audio, tag).is_none() && a.flight.is_none() }
+    // Losing the role forgets all that was read and typed.
+    let lost = obt_data(.Viewer)
+    overlay_board_sync(mut g, lost, 1_100)
+    assert g.rows.is_none() && g.drafts.is_empty()
+}
+
+test "overlay board: a padlock holds the settings but not the channel" {
+    let data = obt_data(.Admin)
+    let row = obt_first(data)
+    row.locked = true
+    obt_row(mut data, 5, row)
+    let s = obt_state(data)
+    obt_type(mut s, "20")
+    assert s.drafts.is_empty() && ob_form_off(s).en == ob_padlocked().en && ob_enabled(s, data, OB_OFF)
+}
+
+test "overlay board: a change in doubt repeats with its first token, and off still works" {
+    let data = obt_data(.Operator)
+    let s = obt_state(data)
+    ob_choose_input(mut s, 2)
+    let .Some(first) = obt_press(mut s, data, OB_TAKE) else { assert false; return }
+    data.online = false
+    data.epoch = 2
+    overlay_board_sync(mut s, data, 1_050)
+    assert s.flight.is_none() && s.doubt.is_some() && ob_verdict(s, data) == .Reading && !ob_enabled(s, data, OB_REPEAT) && !ob_enabled(s, data, OB_DISMISS)
+    data.online = true
+    overlay_board_sync(mut s, data, 1_100)
+    assert ob_verdict(s, data) == .Untouched && !ob_enabled(s, data, OB_NEXT) && ob_enabled(s, data, OB_OFF)
+    let row = obt_first(data)
+    row.source = .Some(obt_input(2))
+    obt_row(mut data, 6, row)
+    overlay_board_sync(mut s, data, 1_150)
+    assert ob_verdict(s, data) == .Looks
+    let .Some(repeat) = obt_press(mut s, data, OB_REPEAT) else { assert false; return }
+    assert repeat.again && repeat.token == first.token && repeat.command == first.command && repeat.revision == first.revision
+    // Refused at the door says nothing about the first time.
+    assert overlay_board_answer(mut s, repeat.token, .Refused { issue: "resource_exhausted" }) && s.doubt.is_some()
+    assert obt_press(mut s, data, OB_DISMISS).is_none() && s.doubt.is_none() && ob_enabled(s, data, OB_NEXT)
+}
+
+test "overlay board: another show ends drafts and never gets the change in doubt" {
+    let data = obt_data(.Admin)
+    let s = obt_state(data)
+    obt_type(mut s, "20")
+    let .Some(sent) = obt_press(mut s, data, OB_OFF) else { assert false; return }
+    assert overlay_board_answer(mut s, sent.token, .Unknown) && s.doubt.is_some()
+    let server = td_server()
+    server.project_id = "8"
+    data.server = .Some(server)
+    overlay_board_sync(mut s, data, 1_100)
+    assert s.drafts.is_empty() && s.warn && ob_verdict(s, data) == .Gone && !ob_enabled(s, data, OB_REPEAT) && ob_enabled(s, data, OB_DISMISS)
+}
+
+test "overlay board: an answer that never comes becomes a doubt" {
+    let data = obt_data(.Operator)
+    let s = obt_state(data)
+    assert obt_press(mut s, data, OB_OFF).is_some()
+    overlay_board_sync(mut s, data, 1_000 + OB_WAIT_MS - 1)
+    assert s.flight.is_some()
+    overlay_board_sync(mut s, data, 1_000 + OB_WAIT_MS)
+    assert s.flight.is_none() && s.doubt.is_some() && ob_hint(s, data).en.starts_with("UNKNOWN OUTCOME")
+}
+
+test "overlay board: refusals have their own words and never the server's" {
+    let other = ob_reason("?")
+    for code in ["permission_denied", "project_locked", "input_locked", "revision_conflict", "missing_revision", "input_changed", "queue_changed", "title_on_air",
+        "already_on_air", "overlay_off", "overlay_queue_empty", "overlay_queue_full", "out_of_range", "invalid_channel", "invalid_overlay_desk_command",
+        "unknown_input", "unknown_output", "input_closed", "resource_exhausted", "unavailable"] {
+        let text = ob_reason(code)
+        assert text.en != other.en && !text.es.is_empty() && text.es != text.en
+    }
+    for text in ["the input is closed; reopen it first", "the input no longer exists", "the queue of this channel is not open", "the queue has no such place",
+        "a padlock holds the settings of this channel", "the channel already shows this input", "the channel is off; take the input instead",
+        "this overlay channel is already off", "this overlay queue is empty", "the next input is closed; reopen it first", "the overlay queue is full",
+        "the outputs are not read yet", "the output no longer exists", "the output already has this setting"] {
+        assert ob_desk_reason(text).en != ob_not_now().en
+    }
+}
+
+test "overlay board: what the desk itself refuses is worded for every control" {
+    // Channel 1 on, off, with a full, a closed and an empty queue.
+    let full: Vec<u64> = []
+    for _ in 0..64 { full.push(2) }
+    let queues: Vec<Vec<u64>> = [[2, 4], [3], [], full]
+    for queue in queues {
+        for air in [freemix.protocol.OverlayDeskAir.On, .Off, .Leaving] {
+            let data = obt_data(.Admin)
+            data.rows = .Some(obt_rows(5, queue))
+            let row = obt_first(data)
+            row.air = air
+            obt_row(mut data, 5, row)
+            let s = obt_state(data)
+            for input in 1..=4u64 {
+                ob_choose_input(mut s, input)
+                for tag in OB_TAKE..=OB_CLEAR { assert ob_off(s, data, tag).en != ob_not_now().en }
+            }
+        }
+    }
+}
+
+test "overlay board: an output is assigned and taken back, and one without effect is marked" {
+    let data = obt_data(.Graphics)
+    let s = obt_state(data)
+    let four = freemix.protocol.WireOutputId { value: 4 }
+    assert s.output == 4 && ob_output_title(s).en == "Show on output" && ob_output_help(s).en == ob_help(OB_OUTPUT).en
+    let .Some(sent) = obt_press(mut s, data, OB_OUTPUT) else { assert false; return }
+    assert sent.command.operation == .Output { output: four, included: true } && sent.revision == 5 && sent.command.channel.number == 1
+    assert overlay_board_answer(mut s, sent.token, .Accepted { revision: 6 }) && s.note.en == "Done: Show on output 4, channel 1."
+    let row = obt_first(data)
+    row.outputs = [four]
+    obt_row(mut data, 6, row)
+    overlay_board_sync(mut s, data, 1_100)
+    assert ob_output_text(s, obt_outputs()[0]).en == "✓ 4  Venue" && ob_output_title(s).en == "Take off output"
+    let .Some(back) = obt_press(mut s, data, OB_OUTPUT) else { assert false; return }
+    assert back.command.operation == .Output { output: four, included: false }
+    // The other output does not follow the channels, but may be assigned already.
+    assert overlay_board_answer(mut s, back.token, .Refused { issue: "unknown_output" }) && s.note.en == ob_reason("unknown_output").en
+    ob_choose_output(mut s, 9)
+    assert s.output == 4
+    ob_choose_output(mut s, 6)
+    let text = ob_output_text(s, obt_outputs()[1])
+    assert text.en == "6  Stream, no effect yet" && text.es != text.en && ob_output_help(s).en.contains("No effect yet") && ob_enabled(s, data, OB_OUTPUT)
+}
+
+test "overlay board: assigning needs an editor, an open padlock, read outputs and the output on screen" {
+    let data = obt_data(.Graphics)
+    let s = obt_state(data)
+    let seen = ob_seen(s)
+    ob_choose_output(mut s, 6)
+    assert overlay_board_press(mut s, data, OB_OUTPUT, seen).is_none() && s.warn && s.flight.is_none()
+    let operator = obt_data(.Operator)
+    let o = obt_state(operator)
+    assert !ob_enabled(o, operator, OB_OUTPUT) && ob_off(o, operator, OB_OUTPUT).en == ob_needs_editor().en
+    let locked = obt_first(data)
+    locked.locked = true
+    obt_row(mut data, 5, locked)
+    assert ob_off(obt_state(data), data, OB_OUTPUT).en == ob_padlocked().en
+    // Playing does not wait for the outputs, and assigning says that it does.
+    let admin = obt_data(.Admin)
+    let rows = obt_rows(5, [2])
+    rows.outputs = .None
+    admin.rows = .Some(rows.clone())
+    let a = obt_state(admin)
+    assert ob_enabled(a, admin, OB_OFF) && ob_off(a, admin, OB_OUTPUT).en == "Reading the outputs."
+    rows.outputs = .Some([])
+    admin.rows = .Some(rows)
+    assert ob_off(obt_state(admin), admin, OB_OUTPUT).en == ob_no_outputs().en
+}
+
+test "overlay board: an assignment in doubt is told from the channel's outputs" {
+    let data = obt_data(.Admin)
+    let s = obt_state(data)
+    let .Some(sent) = obt_press(mut s, data, OB_OUTPUT) else { assert false; return }
+    assert overlay_board_answer(mut s, sent.token, .Unknown) && ob_verdict(s, data) == .Untouched
+    let row = obt_first(data)
+    row.duration_frames = 11
+    obt_row(mut data, 6, row)
+    overlay_board_sync(mut s, data, 1_100)
+    assert ob_verdict(s, data) == .Changed
+    row.outputs = [freemix.protocol.WireOutputId { value: 4 }]
+    obt_row(mut data, 7, row)
+    overlay_board_sync(mut s, data, 1_150)
+    assert ob_verdict(s, data) == .Looks && ob_hint(s, data).en.contains("Show on output 4")
+}

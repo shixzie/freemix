@@ -1,0 +1,298 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Strip DSP page. Main thread only. The host builds it
+// in an empty page that fills the window, and calls `dsp_board_turn` once per
+// pass, also while another page is shown, and `dsp_board_pressed` for each tag
+// from DB_FIRST to DB_LAST.
+//
+// Only native controls, in reading order, so the Tab key and VoiceOver reach
+// each one. Every text is in the window's language.
+
+// `said` is the title and spoken text that the control has.
+priv struct DspBoardButton { tag: i64, view: Ref, said: str = "" }
+
+priv struct DspBoardLine { button: Ref, on: Ref, name: TextLine, text: TextLine, said: str = "" }
+
+priv struct DspBoardCell { label: TextLine, view: Ref, less: DspBoardButton, more: DspBoardButton, range: TextLine, shown: str = "", said: str = "" }
+
+priv struct DspBoardPane {
+    root: Ref
+    lang: freemix.ui.GuideLanguage = .En
+    // The language of the fixed names below. None: not written yet.
+    named: Option<freemix.ui.GuideLanguage> = .None
+    summary: TextLine
+    inputs: Picker<u64>
+    inputs_shown: u64 = 0
+    lines: Vec<DspBoardLine>
+    editor: TextLine
+    shapes: Picker<freemix.protocol.DspDeskBandKind>
+    shape_shown: Option<freemix.protocol.DspDeskBandKind> = .None
+    cells: Vec<DspBoardCell>
+    // The numbers that the cells had when they were painted.
+    fields: Vec<freemix.ui.DspDeskField> = []
+    buttons: Vec<DspBoardButton>
+    status: TextLine
+    hint: TextLine
+    more: TextLine
+    seen: DspBoardSeen = DspBoardSeen {}
+}
+
+priv fn dsp_board_button(root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) -> DspBoardButton needs { OutputKit } {
+    DspBoardButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)) }
+}
+
+/// Builds the page inside `root`, which must fill the window's content view.
+priv fn build_dsp_board_pane(root: Ref, picks: Ref) -> DspBoardPane needs { OutputKit } {
+    let b: Vec<DspBoardButton> = []
+    let summary = text_line(root, 20.0, 66.0, 540.0, true)
+    b.push(dsp_board_button(root, picks, DB_REFRESH, 564.0, 60.0, 100.0))
+    let inputs = picker<u64>(root, "Strip", "Input whose processing is shown. / Entrada cuyo procesado se muestra.", 16.0, 90.0, 420.0)
+    let rack = check_box(root, picks, "", spot(450.0, 92.0, 210.0, 22.0))
+    OutputKit.set_tag(rack, DB_RACK_ON)
+    b.push(DspBoardButton { tag: DB_RACK_ON, view: rack })
+
+    let lines: Vec<DspBoardLine> = []
+    for i in 0..DB_STAGES {
+        let top = 128.0 + i.to_f64() * 25.0
+        let button = push_button(root, picks, "", DB_ROW + i.to_i64(), spot(15.0, top - 4.0, 50.0, 26.0))
+        let on = check_box(root, picks, "", spot(66.0, top - 2.0, 24.0, 22.0))
+        OutputKit.set_tag(on, DB_ROW_ON + i.to_i64())
+        lines.push(DspBoardLine { button, on, name: text_line(root, 92.0, top, 112.0, true), text: text_line(root, 206.0, top, 140.0) })
+    }
+
+    let editor = text_line(root, 360.0, 128.0, 300.0, true)
+    let shapes = picker<freemix.protocol.DspDeskBandKind>(root, "Shape", "Shape of the EQ band. / Forma de la banda EQ.", 356.0, 148.0, 200.0)
+    let cells: Vec<DspBoardCell> = []
+    for i in 0..DB_FIELDS {
+        let top = 182.0 + i.to_f64() * 45.0
+        let label = text_line(root, 360.0, top, 300.0)
+        let view = input_field(root, "Value", "Value of the stage. / Valor de la etapa.", 360.0, top + 18.0, 90.0)
+        let less = dsp_board_button(root, picks, DB_LESS + i.to_i64(), 451.0, top + 15.0, 44.0)
+        let more = dsp_board_button(root, picks, DB_MORE + i.to_i64(), 491.0, top + 15.0, 44.0)
+        cells.push(DspBoardCell { label, view, less, more, range: text_line(root, 538.0, top + 20.0, 126.0) })
+    }
+
+    let status = text_line(root, 20.0, 460.0, 640.0)
+    b.push(dsp_board_button(root, picks, DB_SAVE, 15.0, 486.0, 110.0))
+    b.push(dsp_board_button(root, picks, DB_DISCARD, 123.0, 486.0, 110.0))
+    b.push(dsp_board_button(root, picks, DB_KEEP, 231.0, 486.0, 110.0))
+    b.push(dsp_board_button(root, picks, DB_REPAIR, 339.0, 486.0, 110.0))
+    b.push(dsp_board_button(root, picks, DB_COPY, 15.0, 516.0, 110.0))
+    b.push(dsp_board_button(root, picks, DB_PASTE, 123.0, 516.0, 110.0))
+    b.push(dsp_board_button(root, picks, DB_FLAT, 231.0, 516.0, 110.0))
+    b.push(dsp_board_button(root, picks, DB_REPEAT, 375.0, 516.0, 146.0))
+    b.push(dsp_board_button(root, picks, DB_DISMISS, 519.0, 516.0, 146.0))
+    let hint = text_line(root, 20.0, 556.0, 640.0)
+    let more = text_line(root, 20.0, 574.0, 640.0)
+    DspBoardPane { root, summary, inputs, lines: move lines, editor, shapes, cells: move cells, buttons: move b, status, hint, more }
+}
+
+/// Follows the window's language. The next paint rewrites every text.
+priv fn dsp_board_language(mut p: DspBoardPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+/// The menus and text fields, in the order of `GUIDE_DSP_FIELDS`.
+priv fn dsp_board_views(p: DspBoardPane) -> Vec<Ref> {
+    let out: Vec<Ref> = [p.inputs.view, p.shapes.view].to_vec()
+    for cell in p.cells { out.push(cell.view) }
+    out
+}
+
+/// Pairs every control of the page with its explanation.
+priv fn dsp_board_bind(mut g: GuideDesk, l: GuideLists, page: Option<WindowPage>, p: DspBoardPane) needs { OutputKit } {
+    let views = dsp_board_views(p)
+    guide_pair(mut g, l, page, GUIDE_DSP_FIELDS, views[0..views.len()])
+    for row in p.lines { guide_bind(mut g, l, page, [row.button, row.on]) }
+    for cell in p.cells { guide_bind(mut g, l, page, [cell.less.view, cell.more.view]) }
+    for row in p.buttons { guide_bind(mut g, l, page, [row.view]) }
+}
+
+// Takes what the operator changed since the last pass, for what it was painted
+// for, then follows the menus.
+priv fn dsp_board_collect(mut p: DspBoardPane, mut m: DspMount) needs { OutputKit } {
+    if p.named.is_none() { return }
+    for i in 0..std.num.min(p.fields.len(), p.cells.len()) {
+        let text = exact_text(p.cells[i].view)
+        if text == p.cells[i].shown { continue }
+        dsp_board_type(mut m.state, p.fields[i], text)
+        p.cells[i].shown = move text
+    }
+    let shape = selected(p.shapes)
+    if shape != p.shape_shown {
+        p.shape_shown = shape
+        if shape is .Some(kind) { dsp_board_shape(mut m.state, kind) }
+    }
+    if selected(p.inputs) is .Some(input) && input != p.inputs_shown {
+        p.inputs_shown = input
+        dsp_board_choose(mut m.state, input)
+    }
+}
+
+// Names that stay the same until the language changes.
+priv fn paint_dsp_names(mut p: DspBoardPane) needs { OutputKit } {
+    if p.named == .Some(p.lang) { return }
+    p.named = .Some(p.lang)
+    let input = freemix.ui.guide_text("Input whose processing is shown", "Entrada cuyo procesado se muestra").pick(p.lang)
+    OutputKit.speak(p.inputs.view, words(input))
+    OutputKit.tip(p.inputs.view, words(input))
+    let shape = freemix.ui.guide_text("Shape of the EQ band", "Forma de la banda EQ").pick(p.lang)
+    OutputKit.speak(p.shapes.view, words(shape))
+    OutputKit.tip(p.shapes.view, words(shape))
+}
+
+// Writes the title and the spoken text of a button when they change.
+priv fn paint_dsp_button(mut b: DspBoardButton, title: str, spoken: str, help: str, on: bool) needs { OutputKit } {
+    OutputKit.enable(b.view, on)
+    let said = "${title}. ${spoken}. ${help}"
+    if b.said == said { return }
+    b.said = said
+    OutputKit.title(b.view, words(title))
+    OutputKit.speak(b.view, words(spoken))
+    OutputKit.tip(b.view, words(help))
+}
+
+priv fn paint_dsp_rows(mut p: DspBoardPane, s: DspBoardState, data: DspBoardData) needs { OutputKit } {
+    let lang = p.lang
+    for i in 0..p.lines.len() {
+        let gone = s.editor.is_none()
+        OutputKit.hide(p.lines[i].button, gone)
+        OutputKit.hide(p.lines[i].on, gone)
+        let .Some(editor) = s.editor else {
+            tool_line(mut p.lines[i].name, "")
+            tool_line(mut p.lines[i].text, "")
+            continue
+        }
+        let name = dsp_board_stage_name(i).pick(lang)
+        let text = dsp_board_row_text(editor.draft, i).pick(lang)
+        let changed = dsp_board_changed(s, dsp_board_part(i))
+        // A click has already switched the box: put back what is drafted.
+        OutputKit.set_state(p.lines[i].on, if dsp_board_on(editor.draft, i) { 1 } else { 0 })
+        OutputKit.enable(p.lines[i].on, dsp_board_enabled(s, data, DB_ROW_ON + i.to_i64()))
+        tool_line(mut p.lines[i].name, "${name}${if changed { " *" } else { "" }}")
+        tool_line(mut p.lines[i].text, text)
+        let chosen = i == s.stage
+        let title = "${if chosen { "▸ " } else { "" }}${i + 1}"
+        let said = "${title} ${name} ${text} ${changed} ${lang}"
+        if p.lines[i].said == said { continue }
+        p.lines[i].said = said
+        let choice = if chosen { freemix.ui.guide_text("Stage ${name}, chosen, ${text}", "Etapa ${name}, elegida, ${text}") } else { freemix.ui.guide_text("Choose stage ${name}, ${text}", "Elegir etapa ${name}, ${text}") }
+        let unsaved = if changed { freemix.ui.guide_text(", not saved", ", sin guardar").pick(lang) } else { "" }
+        OutputKit.title(p.lines[i].button, words(title))
+        OutputKit.speak(p.lines[i].button, words("${choice.pick(lang)}${unsaved}"))
+        OutputKit.tip(p.lines[i].button, words(dsp_board_stage_help(i).pick(lang)))
+        let on = freemix.ui.guide_text("${name}, on", "${name}, activo").pick(lang)
+        OutputKit.speak(p.lines[i].on, words(on))
+        OutputKit.tip(p.lines[i].on, words(on))
+    }
+}
+
+priv fn paint_dsp_cells(mut p: DspBoardPane, s: DspBoardState, data: DspBoardData) needs { OutputKit } {
+    let lang = p.lang
+    p.fields = if s.editor.is_some() { dsp_board_fields(s.stage) } else { [] }
+    let editable = dsp_board_fixed(s).en.is_empty()
+    for i in 0..p.cells.len() {
+        let gone = i >= p.fields.len()
+        OutputKit.hide(p.cells[i].view, gone)
+        OutputKit.hide(p.cells[i].less.view, gone)
+        OutputKit.hide(p.cells[i].more.view, gone)
+        if gone {
+            tool_line(mut p.cells[i].label, "")
+            tool_line(mut p.cells[i].range, "")
+            put_field(p.cells[i].view, "")
+            p.cells[i].shown = ""
+            continue
+        }
+        let field = p.fields[i]
+        let name = dsp_board_field_name(field).pick(lang)
+        let unit = dsp_board_unit_name(field)
+        let range = dsp_board_range_text(field).pick(lang)
+        let label = if unit.is_empty() { name.clone() } else { "${name}, ${unit}" }
+        tool_line(mut p.cells[i].label, label)
+        tool_line(mut p.cells[i].range, range)
+        put_field(p.cells[i].view, dsp_board_text(s, field))
+        p.cells[i].shown = exact_text(p.cells[i].view)
+        OutputKit.enable(p.cells[i].view, editable)
+        let said = "${label}. ${range}"
+        if p.cells[i].said != said {
+            p.cells[i].said = said.clone()
+            OutputKit.speak(p.cells[i].view, words(said))
+            OutputKit.tip(p.cells[i].view, words(said))
+        }
+        let (less, more) = (DB_LESS + i.to_i64(), DB_MORE + i.to_i64())
+        // Signs alone say nothing when read aloud.
+        paint_dsp_button(mut p.cells[i].less, dsp_board_title(less).pick(lang), freemix.ui.guide_text("Lower ${name}", "Bajar ${name}").pick(lang), dsp_board_help(less).pick(lang), dsp_board_enabled(s, data, less))
+        paint_dsp_button(mut p.cells[i].more, dsp_board_title(more).pick(lang), freemix.ui.guide_text("Raise ${name}", "Subir ${name}").pick(lang), dsp_board_help(more).pick(lang), dsp_board_enabled(s, data, more))
+    }
+    let band: Option<freemix.protocol.DspDeskBand> = if s.editor is .Some(editor) { dsp_board_band(editor.draft, s.stage) } else { Option.None }
+    OutputKit.hide(p.shapes.view, band.is_none())
+    let rows: Vec<(freemix.protocol.DspDeskBandKind, str)> = []
+    for kind in [freemix.protocol.DspDeskBandKind.LowShelf, .Peak, .HighShelf] { rows.push((kind, dsp_board_shape_name(kind).pick(lang))) }
+    fill_picker(mut p.shapes, rows)
+    if band is .Some(b) { pick_value(p.shapes, b.kind) }
+    p.shape_shown = selected(p.shapes)
+    OutputKit.enable(p.shapes.view, editable)
+}
+
+priv fn paint_dsp_inputs(mut p: DspBoardPane, s: DspBoardState, data: DspBoardData) needs { OutputKit } {
+    let rows: Vec<(u64, str)> = []
+    // The number keeps titles apart: a menu drops one of two that are equal.
+    for row in data.stage.inputs { rows.push((row.0, "${row.0}   ${row.1}")) }
+    let some = !rows.is_empty() && dsp_board_audio(s.role)
+    fill_picker(mut p.inputs, rows)
+    pick_value(p.inputs, s.input)
+    p.inputs_shown = selected(p.inputs) ?? 0
+    OutputKit.enable(p.inputs.view, some)
+}
+
+priv fn paint_dsp_board(mut p: DspBoardPane, s: DspBoardState, data: DspBoardData) needs { OutputKit } {
+    let lang = p.lang
+    paint_dsp_names(mut p)
+    tool_line(mut p.summary, dsp_board_header(s, data).pick(lang))
+    paint_dsp_inputs(mut p, s, data)
+    paint_dsp_rows(mut p, s, data)
+    tool_line(mut p.editor, dsp_board_editor_text(s).pick(lang))
+    paint_dsp_cells(mut p, s, data)
+    tool_line(mut p.status, dsp_board_status(s).pick(lang))
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        if tag == DB_RACK_ON { OutputKit.set_state(p.buttons[i].view, if s.editor is .Some(editor) && !editor.draft.bypass { 1 } else { 0 }) }
+        if tag == DB_REPEAT || tag == DB_DISMISS { OutputKit.hide(p.buttons[i].view, s.doubt.is_none()) }
+        let title = dsp_board_title(tag).pick(lang)
+        let help = dsp_board_help(tag).pick(lang)
+        paint_dsp_button(mut p.buttons[i], title, "${title}. ${help}", help, dsp_board_enabled(s, data, tag))
+    }
+    let (first, second) = dsp_board_lines(dsp_board_hint(s, data).pick(lang))
+    tool_line(mut p.hint, first)
+    tool_line(mut p.more, second)
+    p.seen = dsp_board_seen(s)
+}
+
+/// A sentence on two lines, cut at a space. A line holds about 100 letters.
+priv fn dsp_board_lines(text: str) -> (str, str) {
+    if text.len() <= 100 { return (text.clone(), "") }
+    let at: u64 = 0
+    for i in 0..=100u64 { if text.byte(i) == ' ' { at = i } }
+    if at == 0 { return (text.clone(), "") }
+    ("${text[0..at]}", "${text[at + 1..text.len()]}")
+}
+
+/// The whole page, once per pass of the window's loop, also while another page
+/// is shown: an answer still arrives. It reads and paints only when `shown`.
+priv fn dsp_board_turn(mut p: DspBoardPane, mut m: DspMount, shown: bool, stage: DspBoardStage, now_ms: u64,
+    jobs: std.sync.Channel<DspLinkJob>, frames: std.sync.Channel<DspLinkFrame>) needs { OutputKit } {
+    if shown { dsp_board_collect(mut p, mut m) }
+    dsp_mount_pull(mut m, shown, stage, now_ms, jobs, frames)
+    if shown { paint_dsp_board(mut p, m.state, m.data) }
+}
+
+/// Handles the tag of a pressed control or menu item from DB_FIRST to DB_LAST,
+/// and sends what it asks for at once. Call only while the page is shown.
+priv fn dsp_board_pressed(mut p: DspBoardPane, mut m: DspMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<DspLinkJob>) needs { OutputKit } {
+    dsp_board_collect(mut p, mut m)
+    dsp_board_sync(mut m.state, m.data, now_ms)
+    if tag == DB_REFRESH {
+        let _ = jobs.try_send(.Refresh)
+        return
+    }
+    let next = dsp_board_press(mut m.state, m.data, tag, p.seen)
+    dsp_mount_send(mut m, next, jobs)
+}

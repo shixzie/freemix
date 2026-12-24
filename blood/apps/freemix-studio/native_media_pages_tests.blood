@@ -29,21 +29,26 @@ priv fn mpt_keys() -> KeyframesPort {
 
 test "native media pages: each page owns its whole range, its menu, a key and a scope" {
     let rows = [(WindowPage.Keyframes, KF_FIRST, KF_LAST), (WindowPage.Guests, GD_FIRST, GD_LAST), (WindowPage.Quad, QV_FIRST, QV_LAST),
-        (WindowPage.VirtualSet, VS_FIRST, VS_LAST), (WindowPage.Plugins, PD_FIRST, PD_LAST), (WindowPage.Devices, DP_FIRST, DP_LAST)]
+        (WindowPage.VirtualSet, VS_FIRST, VS_LAST), (WindowPage.Plugins, PD_FIRST, PD_LAST), (WindowPage.Devices, DP_FIRST, DP_LAST),
+        (WindowPage.Clocks, CK_FIRST, CK_LAST), (WindowPage.Mics, MB_FIRST, MB_LAST), (WindowPage.Scoreboard, SB_FIRST, SB_LAST),
+        (WindowPage.Settings, SX_FIRST, SX_PAGE_LAST), (WindowPage.Grades, GB_FIRST, GB_LAST), (WindowPage.Dsp, DB_FIRST, DB_LAST),
+        (WindowPage.Triggers, TB_FIRST, TB_LAST), (WindowPage.Overlays, OB_FIRST, OB_LAST), (WindowPage.Highlights, HB_FIRST, HB_LAST),
+        (WindowPage.CueAuthor, CA_FIRST, CA_LAST), (WindowPage.MediaLists, LB_FIRST, LB_LAST), (WindowPage.Templates, TPL_FIRST, TPL_LAST)]
+    let keys = ["6", "7", "8", "9", "a", "c", "t", "m", "g", "1", "2", "3", "4", "5", "6", "7", "9", "0"]
     assert rows.len() == PAGE_TAG_RANGES.len()
     for i in 0..rows.len() {
         assert (rows[i].1, rows[i].2) == PAGE_TAG_RANGES[i] && native_page(rows[i].0)
         for tag in rows[i].1..=rows[i].2 { assert native_tag_page(tag) == .Some(rows[i].0) }
         for tag in [rows[i].1 - 1, rows[i].2 + 1] { assert native_tag_page(tag) != .Some(rows[i].0) }
-        let key = if rows[i].0 == .Plugins { "a" } else if rows[i].0 == .Devices { "c" } else { "${6 + i}" }
-        assert page_key(page_index(rows[i].0)) == (key, 0x140000u64)
+        assert page_key(page_index(rows[i].0)) == (keys[i].clone(), if i < 9 { 0x140000u64 } else { 0x1C0000 })
         assert tag_page(TAG_PAGE + page_index(rows[i].0).to_i64()) == .Some(rows[i].0)
     }
     assert native_scope(.Keyframes) == .Some("animation") && native_scope(.Quad) == .Some("replay") && native_scope(.Guests).is_none()
     assert native_scope(.VirtualSet).is_none() && native_scope(.Plugins).is_none() && native_scope(.Devices).is_none()
     for page in [WindowPage.Keyframes, .Quad] { if native_scope(page) is .Some(scope) { assert freemix.protocol.shortcut_scope_is_valid(scope) } }
     let es = freemix.ui.guide_locale(.Es)
-    for name in ["Keyframes", "Guests", "Replay Angles", "Virtual Set", "Devices"] { assert guide_menu_title(es, name, 0) != name }
+    for name in ["Keyframes", "Guests", "Replay Angles", "Virtual Set", "Devices", "Clocks", "Mic Mix", "Scoreboard",
+        "Settings", "Grades", "Strip DSP", "Triggers", "Overlays", "Highlights", "Cue Editor", "Media Lists", "Templates"] { assert guide_menu_title(es, name, 0) != name }
 }
 
 test "native media pages: a guest request goes out once and its answer comes back to the page" {
@@ -252,5 +257,18 @@ test "native media pages: the titles that the Guests page writes have Spanish tw
         let title = guide_label(kf_preset_title(freemix.animation.AnimationPreset.ALL[i]), .Es)
         assert !seen.contains(title)
         seen.push(title)
+    }
+}
+
+test "studio pages: a snapshot never asks the settings worker, a window does" {
+    let view = cbt_view()
+    for snapshot in [true, false] {
+        let n = npt_state()?
+        n.settings = new_settings_mount(.Some("/console/prefs.json"), snapshot)
+        for i in 0..3u64 { assert settings_mount_step(mut n.settings, view, 0, true, i).is_none() }
+        for tag in SX_FIRST..=SX_LAST { settings_mount_press(mut n.settings, view, tag, 5) }
+        assert settings_mount_ask(n.settings).is_none() == snapshot
+        assert !settings_mount_remember(mut n.settings, freemix.studio.StudioPreferences {}) && settings_mount_fresh(mut n.settings).is_none()
+        assert media_reported(n, .Settings) == snapshot
     }
 }

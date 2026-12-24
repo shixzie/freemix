@@ -510,6 +510,8 @@ priv fn ks_touch(owner: Option<freemix.protocol.AnimationOwner>, event: freemix.
         .AnimationChanged { owner: changed, .. } => KsTouch { keys: owner == .Some(changed) }
         .VirtualSetChanged { change, .. } => KsTouch { keys: owner == .Some(.Scene { scene: change.scene }) }
         .SceneLayoutChanged { change, .. } => KsTouch { keys: owner == .Some(.Scene { scene: change.scene.value }) }
+        // A removed scene must leave the list, and its open animation with it.
+        .SceneLifecycleChanged { change, .. } => KsTouch { keys: owner == .Some(.Scene { scene: change.scene.value }), scenes: true }
         .TitleChanged { change, .. } => KsTouch { keys: change.state.is_none() && owner == .Some(.Title { input: change.input.value }) }
         .InputLifecycleChanged { change, .. } => match change {
             .Categories { .. } => KsTouch {}
@@ -624,6 +626,10 @@ priv struct KeyframesPort {
     epoch: u64 = 0
     // What the worker was told about the page.
     told: bool = false
+    // The save that the page waits for, once the worker took it.
+    saving: Option<u64> = .None
+    /// What became of the saves.
+    tally: MediaTally = MediaTally {}
 }
 
 /// `token` must be a fresh random number.
@@ -632,13 +638,74 @@ priv fn new_keyframes_port(token: u64) -> KeyframesPort { KeyframesPort { state:
 /// Whether closing the window would lose keys.
 priv fn keyframes_unsaved(port: KeyframesPort) -> bool { !port.state.edit.can_leave() }
 
+/// Whether a save may have been made that the page no longer waits for. A fresh
+/// reading that leaves nothing unsaved ends this.
+priv fn keyframes_port_uncertain(port: KeyframesPort) -> bool {
+    media_loose(port.tally, if port.state.edit.is_saving() { port.saving } else { .None })
+}
+
+priv fn keyframes_port_place(port: KeyframesPort) -> MediaPlace { MediaPlace { owner: port.state.owner, title: port.state.kind == .Title } }
+
+// The page gives up what it was saving. One that was accepted but not read back
+// counts as open too, because a later press may have been waiting behind it.
+priv fn keyframes_port_drop(mut port: KeyframesPort) {
+    let place = keyframes_port_place(port)
+    if port.saving is .Some(token) { media_sent(mut port.tally, token, .Some(place)) } else { media_refuse(mut port.tally) }
+    port.saving = .None
+}
+
 priv fn keyframes_port_take(mut port: KeyframesPort, frame: KeyframesFrame) {
     if frame.epoch != port.epoch {
         port.epoch = frame.epoch
+        if port.state.edit.is_saving() { keyframes_port_drop(mut port) }
         keyframes_restarted(mut port.state)
     }
-    for answer in frame.answers { port.state.edit.answer(answer) }
+    for answer in frame.answers {
+        port.state.edit.answer(answer)
+        match answer {
+            .Accepted { token, .. } => { let _ = media_settle(mut port.tally, token) }
+            // The page may save again by itself on the newer revision.
+            .Stale { token } => if media_settle(mut port.tally, token) {
+                port.saving = .None
+                if !port.state.edit.is_saving() { media_refuse(mut port.tally) }
+            },
+            .Refused { token, .. } => if media_settle(mut port.tally, token, true) { port.saving = .None },
+        }
+    }
     port.data = frame.data.clone()
+}
+
+/// Call after the page followed what was read. `run` and `busy` are the
+/// editor's `epoch` and `is_saving()` before that.
+priv fn keyframes_port_follow(mut port: KeyframesPort, run: str, busy: bool) {
+    if !run.is_empty() && port.state.edit.epoch != run {
+        // Another show or server run: the editor dropped the save with its draft.
+        if busy { keyframes_port_drop(mut port) }
+        media_unreadable(mut port.tally)
+    }
+    if port.state.edit.is_saving() { return }
+    port.saving = .None
+    if !port.data.online || !port.state.edit.loaded || port.state.edit.conflict || port.state.edit.is_dirty() { return }
+    let place = keyframes_port_place(port)
+    if port.data.source is .Some(source) && source.owner == port.state.owner && source.saved.kind() == port.state.kind { media_read(mut port.tally, place) }
+}
+
+/// The worker took the job.
+priv fn keyframes_port_handed(mut port: KeyframesPort, job: KeyframesJob) {
+    let .Save { save, .. } = job else { return }
+    port.saving = .Some(save.token)
+    media_sent(mut port.tally, save.token, .Some(MediaPlace { owner: save.owner, title: save.saved.kind() == .Title }))
+}
+
+/// Call after the worker has ended. Its last receipts still count, and
+/// `keyframes_port_uncertain` then tells whether a save has none.
+priv fn keyframes_port_end(mut port: KeyframesPort, frames: std.sync.Channel<KeyframesFrame>) {
+    while frames.try_recv() is .Ok(frame) { keyframes_port_take(mut port, frame) }
+    // Asked for, but never handed over.
+    if port.state.edit.is_saving() && port.saving.is_none() { media_refuse(mut port.tally) }
+    port.saving = .None
+    keyframes_restarted(mut port.state)
+    port.data = KeyframesData {}
 }
 
 /// The job for a request the page made.
@@ -654,7 +721,10 @@ priv fn keyframes_port_unsent(mut port: KeyframesPort, job: KeyframesJob) {
     match job {
         .Show { .. } => {}
         .Open { .. } => { port.state.asked = false }
-        .Save { save, .. } => port.state.edit.answer(.Refused { token: save.token, reason: "The session is busy. Save again." })
+        .Save { save, .. } => {
+            media_refuse(mut port.tally)
+            port.state.edit.answer(.Refused { token: save.token, reason: "The session is busy. Save again." })
+        }
     }
 }
 
@@ -665,14 +735,17 @@ priv fn keyframes_turn(mut pane: KeyframesPane, mut port: KeyframesPort, shown: 
     while frames.try_recv() is .Ok(frame) { keyframes_port_take(mut port, frame) }
     // A release outside the page never arrives here.
     if !shown && port.state.drag.is_some() { keyframes_let_go(mut port.state) }
+    let run = port.state.edit.epoch.clone()
+    let busy = port.state.edit.is_saving()
     let request: Option<KeyframesRequest> = .None
     if shown { request = keyframes_frame(mut pane, mut port.state, port.data) } else {
         keyframes_sync(mut port.state, port.data)
         request = keyframes_next(mut port.state, port.data)
     }
+    keyframes_port_follow(mut port, run, busy)
     let visible = shown || port.state.edit.is_saving()
     if visible != port.told && jobs.try_send(.Show { visible }) is .Ok(_) { port.told = visible }
     let .Some(made) = request else { return }
     let job = keyframes_port_job(port, made)
-    if jobs.try_send(job.clone()) is .Err(_) { keyframes_port_unsent(mut port, job) }
+    if jobs.try_send(job.clone()) is .Err(_) { keyframes_port_unsent(mut port, job) } else { keyframes_port_handed(mut port, job) }
 }

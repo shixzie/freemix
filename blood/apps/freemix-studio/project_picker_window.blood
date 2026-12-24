@@ -1,0 +1,309 @@
+namespace freemix_studio_main
+
+// The first window of Studio: choose a project and what to open on it. The main
+// thread owns every AppKit object. A worker does all file work and exchanges
+// plain values with it over bounded channels.
+
+priv struct ProjectPickerWindow {
+    win: Ref
+    picks: Ref
+    faces: Vec<Face>
+    language: Picker<freemix.ui.GuideLanguage>
+    name: Ref
+    recent: Picker<str>
+    missing: Picker<str>
+    surface: Picker<ProjectPickerSurface>
+    project: TextLine
+    place: TextLine
+    detail: TextLine
+    hint: TextLine
+    activity: TextLine
+    note: TextLine
+    buttons: Vec<(ProjectPickerPress, Ref)>
+    /// The language that the fixed words are in.
+    named: Option<freemix.ui.GuideLanguage> = .None
+}
+
+priv fn picker_face(root: Ref, mut faces: Vec<Face>, x: f64, top: f64, w: f64, bold: bool, en: str, es: str) needs { OutputKit } {
+    let line = text_line(root, x, top, w, bold)
+    faces.push(Face { view: line.view, text: freemix.ui.guide_text(en, es) })
+}
+
+priv fn picker_button(root: Ref, picks: Ref, mut buttons: Vec<(ProjectPickerPress, Ref)>, press: ProjectPickerPress, x: f64, top: f64, w: f64) needs { OutputKit } {
+    buttons.push((press, push_button(root, picks, "", picker_press_tag(press), spot(x, top, w, 28.0))))
+}
+
+priv fn picker_check(root: Ref, picks: Ref, mut buttons: Vec<(ProjectPickerPress, Ref)>, press: ProjectPickerPress, x: f64, top: f64, w: f64) needs { OutputKit } {
+    let view = check_box(root, picks, "", spot(x, top, w, 22.0))
+    OutputKit.set_tag(view, picker_press_tag(press))
+    buttons.push((press, view))
+}
+
+// Views join the window in reading order, which is also the Tab order.
+priv fn build_project_picker() -> ProjectPickerWindow needs { OutputKit } fails { OutputsError } {
+    let area = Box { x: 0.0, y: 0.0, w: OUT_W, h: OUT_H }
+    let .Some(win) = OutputKit.window(OutputKit.alloc(OutputKit.window_class()), area, 7, 2, false) else {
+        fail OutputsError.WindowUnavailable
+    }
+    OutputKit.release_on_close(win, false)
+    OutputKit.title(win, words("FreeMix Studio"))
+    let root = OutputKit.content(win)
+    let picks = OutputKit.array(OutputKit.array_class())
+    let faces: Vec<Face> = []
+    let buttons: Vec<(ProjectPickerPress, Ref)> = []
+    picker_face(root, mut faces, 20.0, 14.0, 480.0, true, "Choose a project", "Elige un proyecto")
+    let language = picker<freemix.ui.GuideLanguage>(root, "Language / Idioma", "Language / Idioma", 520.0, 8.0, 146.0)
+    for lang in freemix.ui.GUIDE_LANGUAGES {
+        OutputKit.add_choice(language.view, words(freemix.ui.guide_language_name(lang)))
+        language.values.push(lang)
+        language.titles.push(freemix.ui.guide_language_name(lang))
+    }
+    picker_face(root, mut faces, 20.0, 50.0, 110.0, false, "Show name", "Nombre")
+    let name = input_field(root, "Show name", "", 132.0, 48.0, 528.0)
+    picker_button(root, picks, mut buttons, .New, 14.0, 80.0, 150.0)
+    picker_button(root, picks, mut buttons, .FromTemplate, 164.0, 80.0, 220.0)
+    picker_button(root, picks, mut buttons, .Open, 384.0, 80.0, 150.0)
+    picker_face(root, mut faces, 20.0, 124.0, 400.0, true, "Recent projects", "Proyectos recientes")
+    let recent = picker<str>(root, "Recent projects", "", 17.0, 146.0, 646.0)
+    picker_button(root, picks, mut buttons, .OpenRecent, 14.0, 178.0, 150.0)
+    picker_button(root, picks, mut buttons, .Forget, 164.0, 178.0, 220.0)
+    picker_button(root, picks, mut buttons, .Prune, 384.0, 178.0, 220.0)
+    picker_face(root, mut faces, 20.0, 222.0, 400.0, true, "Open project", "Proyecto abierto")
+    let project = text_line(root, 20.0, 244.0, 640.0)
+    let place = text_line(root, 20.0, 266.0, 640.0)
+    OutputKit.selectable(place.view, true)
+    picker_button(root, picks, mut buttons, .SaveAs, 14.0, 290.0, 150.0)
+    picker_button(root, picks, mut buttons, .SaveTemplate, 164.0, 290.0, 220.0)
+    picker_button(root, picks, mut buttons, .Recheck, 384.0, 290.0, 180.0)
+    picker_face(root, mut faces, 20.0, 334.0, 400.0, true, "Missing media", "Archivos ausentes")
+    let missing = picker<str>(root, "Missing media", "", 17.0, 356.0, 646.0)
+    let detail = text_line(root, 20.0, 386.0, 640.0)
+    picker_button(root, picks, mut buttons, .Relink, 14.0, 410.0, 200.0)
+    picker_check(root, picks, mut buttons, .Accept, 224.0, 413.0, 436.0)
+    picker_face(root, mut faces, 20.0, 456.0, 400.0, true, "Start", "Inicio")
+    picker_face(root, mut faces, 20.0, 482.0, 110.0, false, "Window", "Ventana")
+    let surface = picker<ProjectPickerSurface>(root, "Window", "", 129.0, 478.0, 320.0)
+    picker_check(root, picks, mut buttons, .Native, 130.0, 510.0, 530.0)
+    let hint = text_line(root, 132.0, 534.0, 528.0)
+    picker_button(root, picks, mut buttons, .Launch, 14.0, 564.0, 190.0)
+    picker_button(root, picks, mut buttons, .Cancel, 204.0, 564.0, 190.0)
+    picker_button(root, picks, mut buttons, .Quit, 444.0, 564.0, 222.0)
+    let activity = text_line(root, 20.0, 612.0, 640.0, true)
+    let note = text_line(root, 20.0, 638.0, 640.0)
+    ProjectPickerWindow { win, picks, faces: move faces, language: move language, name, recent: move recent, missing: move missing,
+        surface: move surface, project, place, detail, hint, activity, note, buttons: move buttons }
+}
+
+/// Menu rows: the title of the menu, then its presses with their keys.
+priv fn picker_menus(lang: freemix.ui.GuideLanguage, picks: Ref) -> Ref needs { OutputKit } {
+    let command = 0x100000u64
+    let shift = 0x20000u64
+    let bar = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words("")))
+    let files: [(ProjectPickerPress, str, u64); 9] = [
+        (.New, "n", command), (.FromTemplate, "n", command | shift), (.Open, "o", command), (.SaveAs, "s", command | shift), (.SaveTemplate, "", 0),
+        (.Recheck, "r", command | shift), (.Relink, "l", command), (.Launch, "r", command), (.Cancel, ".", command),
+    ]
+    for at in 0..3 {
+        let title = match at {
+            0 => freemix.ui.guide_text("FreeMix Studio", "FreeMix Studio"),
+            1 => freemix.ui.guide_text("File", "Archivo"),
+            _ => freemix.ui.guide_text("Edit", "Edición"),
+        }
+        let holder = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(title.pick(lang)), select_name("addObject:"), words(""))
+        let menu = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words(title.pick(lang))))
+        OutputKit.submenu(holder, menu)
+        OutputKit.add_item(bar, holder)
+        OutputKit.release(holder)
+        match at {
+            0 => {
+                item(menu, picker_press_words(.Minimize).0.pick(lang), "addObject:", "m", command, .Some(picks), picker_press_tag(.Minimize))
+                item(menu, picker_press_words(.Quit).0.pick(lang), "addObject:", "q", command, .Some(picks), picker_press_tag(.Quit))
+            },
+            1 => {
+                for row in files { item(menu, picker_press_words(row.0).0.pick(lang), "addObject:", row.1, row.2, .Some(picks), picker_press_tag(row.0)) }
+            },
+            _ => {
+                // The focused text field, also one in a file panel, answers.
+                item(menu, freemix.ui.guide_text("Cut", "Cortar").pick(lang), "cut:", "x", command, .None, 0)
+                item(menu, freemix.ui.guide_text("Copy", "Copiar").pick(lang), "copy:", "c", command, .None, 0)
+                item(menu, freemix.ui.guide_text("Paste", "Pegar").pick(lang), "paste:", "v", command, .None, 0)
+                item(menu, freemix.ui.guide_text("Select All", "Seleccionar todo").pick(lang), "selectAll:", "a", command, .None, 0)
+            },
+        }
+    }
+    bar
+}
+
+priv fn picker_describe(view: Ref, spoken: freemix.ui.GuideText, hint: freemix.ui.GuideText, lang: freemix.ui.GuideLanguage) needs { OutputKit } {
+    OutputKit.speak(view, words(spoken.pick(lang)))
+    OutputKit.tip(view, words(hint.pick(lang)))
+}
+
+// Fixed words, only when the language changes.
+priv fn picker_name_controls(mut w: ProjectPickerWindow, app: Ref, lang: freemix.ui.GuideLanguage) needs { OutputKit } {
+    if w.named == .Some(lang) { return }
+    w.named = .Some(lang)
+    for face in w.faces { OutputKit.set_text(face.view, words(face.text.pick(lang))) }
+    for row in w.buttons {
+        let (title, hint) = picker_press_words(row.0)
+        OutputKit.title(row.1, words(title.pick(lang)))
+        OutputKit.tip(row.1, words(hint.pick(lang)))
+    }
+    picker_describe(w.name, freemix.ui.guide_text("Show name", "Nombre del programa"),
+        freemix.ui.guide_text("For the next new project or copy. Empty: a new project takes the name of its file, a copy keeps its name.",
+            "Para el próximo proyecto o copia. Vacío: un proyecto nuevo toma el nombre del archivo y una copia conserva el suyo."), lang)
+    picker_describe(w.recent.view, freemix.ui.guide_text("Recent projects", "Proyectos recientes"),
+        freemix.ui.guide_text("Projects opened before, newest first.", "Proyectos abiertos antes, primero el más reciente."), lang)
+    picker_describe(w.missing.view, freemix.ui.guide_text("Missing media", "Archivos ausentes"),
+        freemix.ui.guide_text("Media that the project uses and does not have.", "Archivos que el proyecto usa y no tiene."), lang)
+    picker_describe(w.surface.view, freemix.ui.guide_text("Window to open", "Ventana que se abre"),
+        freemix.ui.guide_text("Studio opens one window on the project.", "Studio abre una ventana con el proyecto."), lang)
+    OutputKit.main_menu(app, picker_menus(lang, w.picks))
+}
+
+priv fn paint_project_picker(mut w: ProjectPickerWindow, app: Ref, state: ProjectPicker) needs { OutputKit } {
+    let lang = state.form.lang
+    picker_name_controls(mut w, app, lang)
+    pick_value(w.language, lang)
+    fill_picker(mut w.recent, picker_recent_rows(state))
+    fill_picker(mut w.missing, picker_missing_rows(state))
+    let surfaces: Vec<(ProjectPickerSurface, str)> = []
+    for surface in picker_surfaces() { surfaces.push((surface, picker_surface_words(surface).pick(lang))) }
+    fill_picker(mut w.surface, surfaces)
+    let free = !picker_working(state) && !state.quitting
+    OutputKit.enable(w.name, free)
+    OutputKit.enable(w.recent.view, free && !w.recent.values.is_empty())
+    OutputKit.enable(w.missing.view, free && !w.missing.values.is_empty())
+    put_field(w.name, state.form.name)
+    for row in w.buttons {
+        OutputKit.enable(row.1, picker_refusal(state, row.0).is_none())
+        // The state decides. A click that was refused must not stay visible.
+        if row.0 == .Accept { OutputKit.set_state(row.1, if state.accept_missing { 1 } else { 0 }) }
+        if row.0 == .Native { OutputKit.set_state(row.1, if state.native_media { 1 } else { 0 }) }
+    }
+    let (project, place) = picker_project_text(state)
+    tool_line(mut w.project, project.pick(lang))
+    tool_line(mut w.place, place)
+    tool_line(mut w.detail, picker_missing_text(state).pick(lang))
+    let hint = if state.native_media { freemix.ui.guide_text("Native media is on. No camera, display, recording or stream is allowed.", "Medios nativos activados. No se permite cámara, pantalla, grabación ni emisión.") }
+        else { freemix.ui.guide_text("The daemon simulates the show, without native media.", "El servidor simula el programa, sin medios nativos.") }
+    tool_line(mut w.hint, hint.pick(lang))
+    put(mut w.activity, picker_activity_text(state).pick(lang))
+    tool_line(mut w.note, picker_notice_text(state).pick(lang))
+}
+
+priv fn read_project_picker(w: ProjectPickerWindow, before: ProjectPickerForm) -> ProjectPickerForm needs { OutputKit } {
+    ProjectPickerForm {
+        name: exact_text(w.name), recent: selected(w.recent) ?? "", missing: selected(w.missing) ?? "",
+        surface: selected(w.surface) ?? before.surface, lang: selected(w.language) ?? before.lang,
+    }
+}
+
+priv fn picker_presses(w: ProjectPickerWindow) -> Vec<ProjectPickerPress> needs { OutputKit } {
+    let out: Vec<ProjectPickerPress> = []
+    for i in 0..OutputKit.count(w.picks) {
+        if picker_tag_press(OutputKit.tag(OutputKit.object(w.picks, i))) is .Some(press) { out.push(press) }
+    }
+    if OutputKit.count(w.picks) > 0 { OutputKit.remove_all(w.picks) }
+    out
+}
+
+priv fn picker_pump(app: Ref, first_wait: f64) needs { OutputKit } {
+    let mode = words("kCFRunLoopDefaultMode")
+    let wait = first_wait
+    for _ in 0..32 {
+        let until = OutputKit.until(OutputKit.date_class(), wait)
+        let .Some(event) = OutputKit.next_event(app, std.u64.MAX, until, mode, true) else { break }
+        wait = 0.0
+        OutputKit.send(app, event)
+    }
+}
+
+/// Runs the window until it ends, or until a cancelled operation has answered.
+/// Closing a channel is final, so the next operation then needs a new `stop`.
+priv fn drive_project_picker(mut d: ProjectPickerDrive, mut w: ProjectPickerWindow, app: Ref, orders: std.sync.Channel<ProjectPickerOrder>,
+    answers: std.sync.Channel<ProjectPickerAnswer>, stop: std.sync.Channel<bool>) needs { OutputKit, ProjectPanels } {
+    loop {
+        let pool = OutputKit.pool()
+        defer OutputKit.drain(pool)
+        picker_pump(app, 0.05)
+        // Before the first paint the window has nothing to read.
+        if w.named.is_some() { picker_collect(mut d.state, read_project_picker(w, d.state.form)) }
+        for press in picker_presses(w) {
+            if d.end.is_some() { break }
+            if press == .Minimize { OutputKit.minimize(w.win, .None) } else { picker_apply(mut d, .Press { press }) }
+        }
+        let closed = !OutputKit.visible(w.win) && !OutputKit.minimized(w.win) && !OutputKit.hidden(app)
+        if closed && d.end.is_none() && !d.state.quitting {
+            picker_apply(mut d, .Press { press: .Quit })
+            // The window says what it waits for.
+            if d.end.is_none() { OutputKit.show(w.win, .None) }
+        }
+        let answered = false
+        if answers.try_recv() is .Ok(answer) {
+            answered = true
+            picker_apply(mut d, .Answer { ticket: answer.ticket, result: answer.result.clone() })
+        }
+        if d.stop && !stop.is_closed() { stop.close() }
+        paint_project_picker(mut w, app, d.state)
+        OutputKit.update(app)
+        if d.end.is_some() { return }
+        if d.stop && answered {
+            d.stop = false
+            return
+        }
+        if d.order.clone() is .Some(order) && orders.try_send(order) is .Ok(_) { d.order = .None }
+    }
+}
+
+/// Shows the project picker and returns the arguments for `parse_args`, or None
+/// when the operator quit. `recent` is the file of the recent list; without one
+/// nothing is remembered. When this returns, no project is locked, no file work
+/// runs and the window is closed. Main thread only.
+priv fn run_project_picker(recent: Option<str>) -> Option<Vec<str>>
+    needs { OutputKit, ProjectPanelKit, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { OutputsError } {
+    if std.os.target() is .MacOs {
+        if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
+        let pool = OutputKit.pool()
+        defer OutputKit.drain(pool)
+        let app = OutputKit.shared(OutputKit.app_class())
+        let _ = OutputKit.policy(app, 0)
+        OutputKit.launch(app)
+        let w = build_project_picker()?
+        defer OutputKit.release(w.win)
+        let d = ProjectPickerDrive { state: new_project_picker(recent.is_some(), guidance_start(.None).language) }
+        provide { ProjectPanels.Mac } {
+            picker_apply(mut d, .Begin)
+            paint_project_picker(mut w, app, d.state)
+            OutputKit.center(w.win)
+            OutputKit.show(w.win, .None)
+            OutputKit.activate(app, true)
+            while d.end.is_none() {
+                let orders = std.sync.Channel.new<ProjectPickerOrder>(1)
+                let answers = std.sync.Channel.new<ProjectPickerAnswer>(1)
+                let stop = std.sync.Channel.new<bool>(1)
+                scope {
+                    let work = fork {
+                        provide { ProjectDisk(recent.clone(), PICK_MAX_BYTES, stop) } { picker_worker(orders, answers) }
+                    }
+                    drive_project_picker(mut d, mut w, app, orders, answers, stop)
+                    // The worker is idle here, so this does not wait for a disk.
+                    orders.close()
+                    work.join_ok()
+                }
+                std.sync.Channel.release(move orders)
+                std.sync.Channel.release(move answers)
+                std.sync.Channel.release(move stop)
+            }
+        }
+        OutputKit.close(w.win)
+        // Menu items do not keep their target. The next window brings its own
+        // menus; until then none may point at the array released here.
+        OutputKit.main_menu(app, OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words(""))))
+        // Lets the closed window leave the screen while the daemon starts.
+        picker_pump(app, 0.0)
+        if d.end is .Some(end) { end.launch.clone() } else { .None }
+    } else {
+        fail OutputsError.Unsupported
+    }
+}

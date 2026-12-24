@@ -1,0 +1,349 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Cue Editor page. Main thread only. The host builds it
+// in an empty page that fills the window, and calls `ca_turn` once per pass,
+// also while another page is shown, and `ca_pressed` for each tag from CA_FIRST
+// to CA_LAST. It writes what both return.
+//
+// Only native controls, in reading order, so the Tab key and VoiceOver reach
+// each one. Every text is in the window's language.
+
+// `said` is the title and spoken text that the control has.
+priv struct CaButton { tag: i64, view: Ref, said: str = "" }
+
+priv struct CaLine { pick: Ref, text: TextLine, said: str = "" }
+
+// `shown` is the text that was painted, or read since.
+priv struct CaEntry { field: CaField, view: Ref, caption: TextLine, shown: str = "" }
+
+priv struct CaPane {
+    root: Ref
+    lang: freemix.ui.GuideLanguage = .En
+    // The language of the fixed names below. None: not written yet.
+    named: Option<freemix.ui.GuideLanguage> = .None
+    summary: TextLine
+    lists: Picker<u64>
+    list_shown: u64 = 0
+    cues: Vec<CaLine>
+    steps: Vec<CaLine>
+    pages: TextLine
+    steps_at: TextLine
+    editor: TextLine
+    // List name, cue name, value and title field.
+    entries: Vec<CaEntry>
+    kind: Picker<CaKind>
+    kind_shown: CaKind = .Take
+    target: Picker<freemix.protocol.WireInputTarget>
+    target_shown: freemix.protocol.WireInputTarget = .Preview
+    play: Picker<CaPlay>
+    play_shown: CaPlay = .Play
+    // Follow on and On.
+    boxes: Vec<CaButton>
+    buttons: Vec<CaButton>
+    hint: TextLine
+    seen: CaSeen = CaSeen {}
+}
+
+priv fn ca_button(mut buttons: Vec<CaButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+    buttons.push(CaButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)) })
+}
+
+priv fn ca_entry(mut entries: Vec<CaEntry>, root: Ref, field: CaField, x: f64, top: f64, caption: f64, w: f64) needs { OutputKit } {
+    let label = text_line(root, x, top + 2.0, caption)
+    entries.push(CaEntry { field, view: input_field(root, "", "", x + caption, top, w), caption: label })
+}
+
+priv fn ca_lines(root: Ref, picks: Ref, first: i64, x: f64, w: f64) -> Vec<CaLine> needs { OutputKit } {
+    let lines: Vec<CaLine> = []
+    for i in 0..CA_ROWS {
+        let top = 154.0 + i.to_f64() * 25.0
+        let pick = push_button(root, picks, "", first + i.to_i64(), spot(x, top - 4.0, 56.0, 26.0))
+        lines.push(CaLine { pick, text: text_line(root, x + 58.0, top, w) })
+    }
+    lines
+}
+
+/// Builds the page inside `root`, which must fill the window's content view.
+priv fn build_ca_pane(root: Ref, picks: Ref) -> CaPane needs { OutputKit } {
+    let b: Vec<CaButton> = []
+    let boxes: Vec<CaButton> = []
+    let entries: Vec<CaEntry> = []
+    let summary = text_line(root, 20.0, 66.0, 530.0, true)
+    ca_button(mut b, root, picks, CA_REFRESH, 564.0, 60.0, 100.0)
+    let lists = picker<u64>(root, "", "", 16.0, 90.0, 210.0)
+    ca_entry(mut entries, root, .ListName, 234.0, 92.0, 56.0, 160.0)
+    ca_button(mut b, root, picks, CA_LIST_RENAME, 454.0, 88.0, 104.0)
+    ca_button(mut b, root, picks, CA_LIST_NEW, 556.0, 88.0, 108.0)
+    ca_button(mut b, root, picks, CA_LIST_EARLIER, 15.0, 118.0, 100.0)
+    ca_button(mut b, root, picks, CA_LIST_LATER, 113.0, 118.0, 100.0)
+    ca_button(mut b, root, picks, CA_LIST_REMOVE, 211.0, 118.0, 116.0)
+
+    let cues = ca_lines(root, picks, CA_ROW, 15.0, 260.0)
+    let pages = text_line(root, 20.0, 360.0, 200.0)
+    ca_button(mut b, root, picks, CA_BACK, 246.0, 354.0, 44.0)
+    ca_button(mut b, root, picks, CA_NEXT, 288.0, 354.0, 44.0)
+    ca_button(mut b, root, picks, CA_NEW, 15.0, 382.0, 96.0)
+    ca_button(mut b, root, picks, CA_EARLIER, 109.0, 382.0, 70.0)
+    ca_button(mut b, root, picks, CA_LATER, 177.0, 382.0, 70.0)
+    ca_button(mut b, root, picks, CA_REMOVE, 245.0, 382.0, 88.0)
+
+    let editor = text_line(root, 20.0, 420.0, 300.0, true)
+    ca_entry(mut entries, root, .Name, 20.0, 444.0, 60.0, 250.0)
+    let follow = check_box(root, picks, "", spot(350.0, 445.0, 310.0, 22.0))
+    OutputKit.set_tag(follow, CA_FOLLOW)
+    boxes.push(CaButton { tag: CA_FOLLOW, view: follow })
+
+    let steps = ca_lines(root, picks, CA_STEP_ROW, 340.0, 264.0)
+    let steps_at = text_line(root, 346.0, 360.0, 300.0)
+    ca_button(mut b, root, picks, CA_STEP_ADD, 340.0, 382.0, 96.0)
+    ca_button(mut b, root, picks, CA_STEP_EARLIER, 434.0, 382.0, 70.0)
+    ca_button(mut b, root, picks, CA_STEP_LATER, 502.0, 382.0, 70.0)
+    ca_button(mut b, root, picks, CA_STEP_REMOVE, 570.0, 382.0, 94.0)
+
+    let kind = picker<CaKind>(root, "", "", 16.0, 476.0, 200.0)
+    let target = picker<freemix.protocol.WireInputTarget>(root, "", "", 220.0, 476.0, 290.0)
+    let on = check_box(root, picks, "", spot(520.0, 479.0, 144.0, 22.0))
+    OutputKit.set_tag(on, CA_ON)
+    boxes.push(CaButton { tag: CA_ON, view: on })
+    let play = picker<CaPlay>(root, "", "", 16.0, 508.0, 200.0)
+    // A media step has its menu on the left, so the value is on the right.
+    ca_entry(mut entries, root, .First, 224.0, 510.0, 78.0, 208.0)
+    ca_entry(mut entries, root, .Second, 520.0, 510.0, 54.0, 88.0)
+
+    ca_button(mut b, root, picks, CA_SAVE, 15.0, 546.0, 110.0)
+    ca_button(mut b, root, picks, CA_DISCARD, 123.0, 546.0, 104.0)
+    ca_button(mut b, root, picks, CA_KEEP, 225.0, 546.0, 108.0)
+    ca_button(mut b, root, picks, CA_REPEAT, 433.0, 546.0, 130.0)
+    ca_button(mut b, root, picks, CA_DISMISS, 561.0, 546.0, 103.0)
+    let hint = text_line(root, 20.0, 588.0, 640.0)
+    CaPane { root, summary, lists, cues: move cues, steps: move steps, pages, steps_at, editor, entries: move entries, kind, target, play,
+        boxes: move boxes, buttons: move b, hint }
+}
+
+/// Follows the window's language. The next paint rewrites every text.
+priv fn ca_language(mut p: CaPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+/// The view of a field, for the window's Help.
+priv fn ca_view(p: CaPane, field: CaField) -> Ref {
+    for entry in p.entries { if entry.field == field { return entry.view } }
+    match field { .Kind => p.kind.view, .Target => p.target.view, .Play => p.play.view, _ => p.lists.view }
+}
+
+priv fn ca_entry_text(s: CaState, field: CaField) -> str {
+    match field {
+        .ListName => ca_list_name(s),
+        .Name => if ca_shown(s) is .Some(form) { form.name.clone() } else { "" },
+        .First => if ca_step(s) is .Some(step) { step.first.clone() } else { "" },
+        .Second => if ca_step(s) is .Some(step) { step.second.clone() } else { "" },
+        _ => "",
+    }
+}
+
+// Takes what the operator changed since the last pass, for what was painted.
+priv fn ca_collect(mut p: CaPane, mut s: CaState, data: CaData) needs { OutputKit } {
+    if p.named.is_none() { return }
+    for i in 0..p.entries.len() {
+        let text = exact_text(p.entries[i].view)
+        if text == p.entries[i].shown { continue }
+        p.entries[i].shown = text.clone()
+        // Too long to read. Painting brings the last good text back.
+        if text == "\n" { continue }
+        match p.entries[i].field {
+            .ListName => ca_type_name(mut s, data, text),
+            .Name => if ca_shown(s) is .Some(form) {
+                form.name = text.clone()
+                ca_type(mut s, data, form)
+            },
+            .First => if ca_step(s) is .Some(step) {
+                step.first = text.clone()
+                ca_type_step(mut s, data, step)
+            },
+            .Second => if ca_step(s) is .Some(step) {
+                step.second = text.clone()
+                ca_type_step(mut s, data, step)
+            },
+            _ => {}
+        }
+    }
+    if ca_step(s) is .Some(step) {
+        let next = step.clone()
+        if selected(p.kind) is .Some(kind) && kind != p.kind_shown {
+            p.kind_shown = kind
+            next = ca_turned(next, kind)
+        }
+        if selected(p.target) is .Some(target) && target != p.target_shown {
+            p.target_shown = target
+            next.target = target
+        }
+        if selected(p.play) is .Some(play) && play != p.play_shown {
+            p.play_shown = play
+            next.play = play
+        }
+        if next != step { ca_type_step(mut s, data, next) }
+    }
+    if selected(p.lists) is .Some(list) && list != p.list_shown {
+        p.list_shown = list
+        ca_choose_list(mut s, list)
+    }
+}
+
+priv fn paint_ca_field(view: Ref, field: CaField, lang: freemix.ui.GuideLanguage) needs { OutputKit } {
+    let (name, help) = ca_field_text(field)
+    OutputKit.speak(view, words(name.pick(lang)))
+    OutputKit.tip(view, words(help.pick(lang)))
+}
+
+priv fn paint_ca_lines(mut lines: Vec<CaLine>, rows: Vec<(str, str)>, chosen: Option<u64>, live: bool) needs { OutputKit } {
+    for i in 0..lines.len() {
+        let gone = i >= rows.len()
+        OutputKit.hide(lines[i].pick, gone)
+        if gone {
+            tool_line(mut lines[i].text, "")
+            continue
+        }
+        OutputKit.enable(lines[i].pick, live)
+        tool_line(mut lines[i].text, rows[i].1)
+        let title = if chosen == .Some(i) { "▸ ${rows[i].0}" } else { rows[i].0.clone() }
+        let said = "${title}. ${rows[i].1}"
+        if lines[i].said == said { continue }
+        lines[i].said = said.clone()
+        OutputKit.title(lines[i].pick, words(title))
+        OutputKit.speak(lines[i].pick, words(said))
+    }
+}
+
+priv fn paint_ca_rows(mut p: CaPane, s: CaState, data: CaData, names: [(u64, str)]) needs { OutputKit } {
+    let rows: Vec<(str, str)> = []
+    let chosen: Option<u64> = .None
+    let cues = ca_rows(s)
+    for i in 0..cues.len() {
+        if cues[i].id == s.cue && !(s.draft is .Some(draft) && draft.cue == 0) { chosen = .Some(i) }
+        rows.push(("${cues[i].id}", ca_cue_text(cues[i], data.off.contains(cues[i].id)).pick(p.lang)))
+    }
+    paint_ca_lines(mut p.cues, rows, chosen, s.draft.is_none())
+    let steps = ca_steps(s)
+    let first = s.step / CA_ROWS * CA_ROWS
+    rows = []
+    for i in first..std.num.min(steps.len(), first + CA_ROWS) { rows.push(("${i + 1}", ca_step_text(steps[i], names, p.lang))) }
+    paint_ca_lines(mut p.steps, rows, .Some(s.step - first), true)
+}
+
+priv fn paint_ca_step(mut p: CaPane, s: CaState, data: CaData, names: [(u64, str)]) needs { OutputKit } {
+    let some = ca_step(s).is_some()
+    let step = ca_step(s) ?? CaStep {}
+    let live = ca_field_off(s, data, .Kind).en.is_empty()
+    let kinds: Vec<(CaKind, str)> = []
+    for kind in CA_KINDS { kinds.push((kind, ca_kind_text(kind).pick(p.lang))) }
+    if step.kind == .Kept { kinds.push((.Kept, ca_kind_text(.Kept).pick(p.lang))) }
+    fill_picker(mut p.kind, kinds)
+    pick_value(p.kind, step.kind)
+    p.kind_shown = step.kind
+    fill_picker(mut p.target, ca_targets(names, step.target, p.lang))
+    pick_value(p.target, step.target)
+    p.target_shown = step.target
+    let plays: Vec<(CaPlay, str)> = []
+    for play in CA_PLAYS { plays.push((play, ca_play_text(play).pick(p.lang))) }
+    fill_picker(mut p.play, plays)
+    pick_value(p.play, step.play)
+    p.play_shown = step.play
+    OutputKit.hide(p.kind.view, !some)
+    OutputKit.hide(p.target.view, !some || !ca_targeted(step.kind))
+    OutputKit.hide(p.play.view, !some || step.kind != .Media)
+    OutputKit.enable(p.kind.view, live)
+    OutputKit.enable(p.target.view, live)
+    OutputKit.enable(p.play.view, live)
+}
+
+priv fn paint_ca_entries(mut p: CaPane, s: CaState, data: CaData) needs { OutputKit } {
+    for i in 0..p.entries.len() {
+        let field = p.entries[i].field
+        let caption = ca_text("Name", "Nombre")
+        let shown = true
+        if field == .Name { shown = ca_shown(s).is_some() }
+        if field == .First || field == .Second {
+            let step = ca_step(s) ?? CaStep {}
+            shown = if field == .First { ca_firsted(step) } else { ca_seconded(step.kind) }
+            caption = if field == .First { ca_first_text(step.kind) } else if step.kind == .Cue { ca_text("Cue", "Cue") } else { ca_text("Field", "Campo") }
+        }
+        let view = p.entries[i].view
+        OutputKit.hide(view, !shown)
+        OutputKit.enable(view, ca_field_off(s, data, field).en.is_empty())
+        put_field(view, ca_entry_text(s, field))
+        p.entries[i].shown = exact_text(view)
+        put(mut p.entries[i].caption, if shown { caption.pick(p.lang) } else { "" })
+    }
+}
+
+priv fn paint_ca_buttons(mut p: CaPane, s: CaState, data: CaData) needs { OutputKit } {
+    let form = ca_shown(s) ?? CaForm {}
+    let step = ca_step(s) ?? CaStep { kind: .Cut }
+    for i in 0..p.boxes.len() {
+        let tag = p.boxes[i].tag
+        let view = p.boxes[i].view
+        // A click has already switched the box: put back what is true.
+        OutputKit.set_state(view, if (if tag == CA_FOLLOW { form.follow } else { step.on }) { 1 } else { 0 })
+        OutputKit.hide(view, if tag == CA_FOLLOW { ca_shown(s).is_none() } else { !ca_switched(step.kind) })
+        OutputKit.enable(view, ca_enabled(s, data, tag))
+        let title = ca_title(s, tag).pick(p.lang)
+        if p.boxes[i].said == title { continue }
+        p.boxes[i].said = title.clone()
+        OutputKit.title(view, words(title))
+        OutputKit.tip(view, words(ca_help(tag).pick(p.lang)))
+    }
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        let view = p.buttons[i].view
+        OutputKit.enable(view, ca_enabled(s, data, tag))
+        if tag == CA_REPEAT || tag == CA_DISMISS { OutputKit.hide(view, s.doubt.is_none()) }
+        let title = ca_title(s, tag).pick(p.lang)
+        let help = ca_help(tag).pick(p.lang)
+        let said = "${title}. ${help}"
+        if p.buttons[i].said == said { continue }
+        p.buttons[i].said = said.clone()
+        OutputKit.title(view, words(title))
+        OutputKit.tip(view, words(help))
+        // Signs alone say nothing when read aloud.
+        OutputKit.speak(view, words(if tag == CA_BACK || tag == CA_NEXT { help } else { said }))
+    }
+}
+
+priv fn paint_ca(mut p: CaPane, s: CaState, data: CaData, names: [(u64, str)]) needs { OutputKit } {
+    if p.named != .Some(p.lang) {
+        p.named = .Some(p.lang)
+        for field in CA_FIELDS { paint_ca_field(ca_view(p, field), field, p.lang) }
+    }
+    tool_line(mut p.summary, ca_header(s, data).pick(p.lang))
+    let lists: Vec<(u64, str)> = []
+    for row in s.lists { lists.push((row.list, "${row.list}   ${row.name}")) }
+    fill_picker(mut p.lists, lists)
+    pick_value(p.lists, s.list)
+    // What the menu shows, which is another list while the open one is gone.
+    p.list_shown = selected(p.lists) ?? s.list
+    OutputKit.enable(p.lists.view, ca_field_off(s, data, .List).en.is_empty())
+    paint_ca_rows(mut p, s, data, names)
+    put(mut p.pages, ca_pages_text(s).pick(p.lang))
+    put(mut p.steps_at, ca_steps_text(s).pick(p.lang))
+    put(mut p.editor, ca_editor_text(s).pick(p.lang))
+    paint_ca_step(mut p, s, data, names)
+    paint_ca_entries(mut p, s, data)
+    paint_ca_buttons(mut p, s, data)
+    tool_line(mut p.hint, ca_hint(s, data).pick(p.lang))
+    p.seen = ca_seen(s)
+}
+
+/// The whole page, once per pass of the window's loop, after the events that
+/// were heard went to `ca_mount_take`. It reads and paints only when `shown`.
+/// `names` are the show's inputs. Write what it returns, once.
+priv fn ca_turn(mut p: CaPane, mut m: CaMount, shown: bool, now_ms: u64, names: [(u64, str)]) -> Option<CaSend> needs { OutputKit } {
+    if shown { ca_collect(mut p, mut m.state, m.link.data) }
+    let send = ca_mount_poll(mut m, shown, now_ms)
+    if shown { paint_ca(mut p, m.state, m.link.data, names) }
+    send
+}
+
+/// Handles the tag of a pressed control or menu item from CA_FIRST to CA_LAST.
+/// Call only while the page is shown. Write what it returns, once and at once.
+priv fn ca_pressed(mut p: CaPane, mut m: CaMount, tag: i64, now_ms: u64) -> Option<CaSend> needs { OutputKit } {
+    ca_collect(mut p, mut m.state, m.link.data)
+    ca_mount_press(mut m, tag, p.seen, now_ms)
+}

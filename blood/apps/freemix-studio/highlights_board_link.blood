@@ -1,0 +1,609 @@
+namespace freemix_studio_main
+
+// The control session of the Highlights page, a connection of its own like
+// that of the Plugins page. The worker owns the socket; the main thread owns
+// the page. Nothing here says or keeps a line, a path, the credential or a
+// message of the server.
+//
+// Reels and decks live beside the show: their changes neither move its revision
+// nor have an event. So both are read again and again, and a save first reads
+// the reels once more and is sent only if its reel is still the one that the
+// draft was begun on. The daemon checks the same again when it makes the edit.
+// Every command is written at most once.
+
+priv const HB_LINK_GREET_MS: u64 = 5_000
+/// The daemon sends a heartbeat every five seconds.
+priv const HB_LINK_SILENCE_MS: u64 = 16_000
+priv const HB_LINK_COMMAND_MS: u64 = 8_000
+/// How long a save waits for its fresh reading.
+priv const HB_LINK_CHECK_MS: u64 = 4_000
+priv const HB_LINK_ASK_MS: u64 = 2_000
+priv const HB_LINK_DECKS_MS: u64 = 1_000
+priv const HB_LINK_REELS_MS: u64 = 3_000
+/// After the server said that replay is off.
+priv const HB_LINK_REST_MS: u64 = 5_000
+priv const HB_LINK_HIDDEN_MS: u64 = 30_000
+priv const HB_LINK_ATTEMPTS: u64 = 8
+priv const HB_LINK_LINES: u64 = 256
+priv const HIGHLIGHTS_JOB_ROOM: u64 = 8
+priv const HIGHLIGHTS_FRAME_ROOM: u64 = 2
+
+/// From the window to the worker.
+@derive(Eq)
+priv enum HighlightsJob {
+    /// Whether the page is on screen or waits for an answer.
+    Show { visible: bool }
+    /// Read everything again, and connect again if that had stopped.
+    Refresh
+    /// `epoch` is that of the picture the operation was made on.
+    Send { epoch: u64, operation: HbOperation }
+}
+
+@derive(Eq)
+priv struct HbLinkAnswer { token: u64, outcome: HbOutcome }
+
+/// From the worker to the window. The answers belong to `data.epoch`.
+priv struct HighlightsFrame { data: HbData, answers: Vec<HbLinkAnswer> = [] }
+
+@derive(Copy, Eq, Show)
+priv enum HbLinkPhase { Idle, Greeting, Live }
+
+priv struct HbLinkSent { token: u64, id: str, until_ms: u64 }
+
+priv struct HbLinkAsk { id: str, reels: bool, at_ms: u64 }
+
+// A save until the reels were read again. Nothing of it has been sent.
+priv struct HbLinkWait { operation: HbOperation, until_ms: u64 }
+
+priv struct HbLink {
+    nonce: str
+    phase: HbLinkPhase = .Idle
+    // Counts the connections that were live and broke.
+    epoch: u64 = 1
+    role: Option<freemix.protocol.Role> = .None
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    wanted: bool = false
+    hidden_at: u64 = 0
+    stopped: bool = false
+    attempts: u64 = 0
+    retry_at: u64 = 0
+    began_at: u64 = 0
+    heard_at: u64 = 0
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    revision: u64 = 0
+    serial: u64 = 0
+    // A revision was missed. Only a new connection helps.
+    resync: bool = false
+    reels: Option<Vec<freemix.protocol.ReelStatus>> = .None
+    replay: Option<freemix.protocol.ReplayStatusMessage> = .None
+    // Whether they were read after the last change that is known of.
+    reels_fresh: bool = false
+    replay_fresh: bool = false
+    reels_at: u64 = 0
+    replay_at: u64 = 0
+    ask: Option<HbLinkAsk> = .None
+    wait: Option<HbLinkWait> = .None
+    sent: Option<HbLinkSent> = .None
+    last_token: u64 = 0
+    // Token and expected revision of the last save, for an exact repeat.
+    saved: Option<(u64, u64)> = .None
+    // Kept until the window took them.
+    answers: Vec<HbLinkAnswer> = []
+    changed: bool = true
+    // A live session drops sent lines at once: the first is the credential.
+    scrub: bool = true
+}
+
+/// `nonce` must be unique per process: it begins every retry key.
+priv fn new_highlights_link(nonce: str) -> HbLink { HbLink { nonce: nonce.clone() } }
+
+priv fn hb_link_report(mut s: HbLink, token: u64, outcome: HbOutcome) {
+    s.answers.push(HbLinkAnswer { token, outcome: outcome.clone() })
+    s.changed = true
+}
+
+// ---- Connection ----------------------------------------------------------
+
+priv fn hb_link_write(s: HbLink, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+/// `stop`: trying again by itself would not help.
+priv fn hb_link_offline(mut s: HbLink, en: str, es: str, now_ms: u64, stop: bool = false) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    // The new epoch tells the page that what was out is uncertain.
+    if s.phase == .Live { s.epoch += 1 }
+    s.phase = .Idle
+    s.role = .None
+    s.server = .None
+    s.resync = false
+    s.reels = .None
+    s.replay = .None
+    s.reels_fresh = false
+    s.replay_fresh = false
+    s.ask = .None
+    s.wait = .None
+    s.sent = .None
+    s.answers = []
+    s.attempts += 1
+    s.stopped = stop || s.attempts >= HB_LINK_ATTEMPTS
+    s.retry_at = now_ms.saturating_add(500 * (1u64 << std.num.min(s.attempts, 5).to_u32()))
+    s.problem = if s.stopped && !stop { freemix.ui.guide_text("${en} Press Refresh to try again.", "${es} Pulsa Leer para reintentar.") } else { freemix.ui.guide_text(en, es) }
+    s.changed = true
+}
+
+priv fn hb_link_lost(mut s: HbLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    hb_link_offline(mut s, "The control connection was lost.", "Se perdió la conexión de control.", now_ms)
+}
+
+priv fn hb_link_greet(mut s: HbLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.phase = .Greeting
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    s.server = .None
+    // The control protocol is plaintext. Checked again where the credential
+    // leaves, whoever made the target.
+    if (try DeckTarget.open(target.endpoint, target.token)).is_err() {
+        return hb_link_offline(mut s, "Highlights work only over local control.", "Los resúmenes solo funcionan con control local.", now_ms, true)
+    }
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() {
+        return hb_link_offline(mut s, "The server's control port is unreachable.", "No se alcanza el puerto de control del servidor.", now_ms)
+    }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+    })) catch { _ => return hb_link_offline(mut s, "Invalid handshake.", "Conexión no válida.", now_ms, true) }
+    if !hb_link_write(s, "Bearer ${target.token}\n") || !hb_link_write(s, hello) { hb_link_lost(mut s, now_ms) }
+}
+
+/// Advances the session without waiting for answers.
+priv fn hb_link_step(mut s: HbLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase == .Idle {
+        if !s.wanted || s.stopped || now_ms < s.retry_at { return }
+        hb_link_greet(mut s, target, now_ms)
+    }
+    for _ in 0..HB_LINK_LINES {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch { _ => return hb_link_lost(mut s, now_ms) }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            hb_link_accept(mut s, text, now_ms)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            // The daemon closes a session with a bad credential without a reply.
+            if s.phase == .Greeting && s.server.is_none() {
+                return hb_link_offline(mut s, "The server refused the control credential.", "El servidor rechazó la credencial de control.", now_ms, true)
+            }
+            return hb_link_offline(mut s, "The server closed the highlights session.", "El servidor cerró la sesión de resúmenes.", now_ms)
+        }
+        break
+    }
+    if s.phase == .Idle { return }
+    if now_ms.saturating_sub(s.heard_at) >= HB_LINK_SILENCE_MS || (s.phase == .Greeting && now_ms.saturating_sub(s.began_at) >= HB_LINK_GREET_MS) {
+        return hb_link_offline(mut s, "The server stopped responding.", "El servidor no responde.", now_ms)
+    }
+    if s.phase != .Live { return }
+    if s.sent is .Some(sent) && now_ms >= sent.until_ms { hb_link_settle(mut s, .Unknown) }
+    if s.wait is .Some(wait) && now_ms >= wait.until_ms {
+        let token = wait.operation.token
+        s.wait = .None
+        hb_link_report(mut s, token, .Unsent)
+    }
+    if s.sent.is_some() { return }
+    if !s.wanted && s.wait.is_none() && now_ms.saturating_sub(s.hidden_at) >= HB_LINK_HIDDEN_MS {
+        hb_link_offline(mut s, "", "", now_ms)
+        s.attempts = 0
+        s.stopped = false
+        return
+    }
+    if s.resync { return hb_link_offline(mut s, "Reading the show again.", "Volviendo a leer el proyecto.", now_ms) }
+    hb_link_poll(mut s, now_ms)
+}
+
+/// Ends the session. A command still out may be done.
+priv fn HbLink.close(mut s: HbLink) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    s.phase = .Idle
+    s.wanted = false
+    s.role = .None
+    s.server = .None
+    s.reels = .None
+    s.replay = .None
+    s.wait = .None
+    s.sent = .None
+    s.answers = []
+}
+
+// ---- Reading -------------------------------------------------------------
+
+// What was read may no longer be true.
+priv fn hb_link_stale(mut s: HbLink) {
+    s.reels_fresh = false
+    s.replay_fresh = false
+    s.reels_at = 0
+    s.replay_at = 0
+    s.ask = .None
+    s.changed = true
+}
+
+priv fn hb_link_poll(mut s: HbLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if !s.wanted && s.wait.is_none() { return }
+    if s.ask is .Some(ask) {
+        if now_ms.saturating_sub(ask.at_ms) < HB_LINK_ASK_MS { return }
+        s.ask = .None
+    }
+    if now_ms >= s.reels_at { hb_link_read(mut s, true, now_ms) } else if now_ms >= s.replay_at { hb_link_read(mut s, false, now_ms) }
+}
+
+priv fn hb_link_read(mut s: HbLink, reels: bool, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.serial += 1
+    let id = "${s.nonce}-highlights-read-${s.serial}"
+    let message: freemix.protocol.ClientMessage = if reels { .ReelStatusRequest(freemix.protocol.ReelStatusRequest { request_id: id.clone() }) }
+        else { .ReplayStatusRequest(freemix.protocol.ReplayStatusRequest { request_id: id.clone() }) }
+    let line = freemix.protocol.encode_client_line(message) catch { _ => return }
+    s.ask = .Some(HbLinkAsk { id, reels, at_ms: now_ms })
+    if !hb_link_write(s, line) { hb_link_lost(mut s, now_ms) }
+}
+
+priv fn hb_link_unreadable(mut s: HbLink, now_ms: u64) {
+    hb_link_stale(mut s)
+    s.reels_at = now_ms.saturating_add(HB_LINK_REST_MS)
+    s.replay_at = s.reels_at
+    s.problem = freemix.ui.guide_text("The server's replay report cannot be read.", "No se puede leer el informe de repeticiones del servidor.")
+}
+
+// Whether this is the answer to the question that is out.
+priv fn hb_link_asked(mut s: HbLink, id: Option<str>, reels: bool) -> bool {
+    if s.phase != .Live { return false }
+    let .Some(ask) = s.ask else { return false }
+    if id != .Some(ask.id.clone()) || ask.reels != reels { return false }
+    s.ask = .None
+    true
+}
+
+priv fn hb_link_take_reels(mut s: HbLink, m: freemix.protocol.ReelStatusMessage, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if !hb_link_asked(mut s, m.request_id, true) { return }
+    let good = s.server == .Some(m.server.clone()) && (try m.validate()).is_ok()
+    for row in m.reels { if row.id == 0 || row.id != row.spec.id { good = false } }
+    if !good { return hb_link_unreadable(mut s, now_ms) }
+    let same = s.reels_fresh && s.reels is .Some(old) && old == m.reels
+    s.reels = .Some(m.reels.clone())
+    s.reels_fresh = true
+    s.reels_at = now_ms.saturating_add(HB_LINK_REELS_MS)
+    if !same || !s.problem.en.is_empty() { s.changed = true }
+    s.problem = freemix.ui.guide_text("", "")
+    if s.wait.is_some() { hb_link_ready(mut s, now_ms) }
+}
+
+priv fn hb_link_take_replay(mut s: HbLink, m: freemix.protocol.ReplayStatusMessage, now_ms: u64) {
+    if !hb_link_asked(mut s, m.request_id, false) { return }
+    if s.server != .Some(m.server.clone()) || (try m.validate()).is_err() { return hb_link_unreadable(mut s, now_ms) }
+    let same = s.replay_fresh && s.replay is .Some(old) && old.events == m.events && old.players == m.players
+    s.replay = .Some(m.clone())
+    s.replay_fresh = true
+    s.replay_at = now_ms.saturating_add(HB_LINK_DECKS_MS)
+    if !same || !s.problem.en.is_empty() { s.changed = true }
+    s.problem = freemix.ui.guide_text("", "")
+}
+
+priv fn hb_link_commit(mut s: HbLink, batch: freemix.protocol.DurableEventBatch) {
+    if s.phase != .Live { return }
+    let revision = batch.cursor.revision
+    if s.server != .Some(batch.cursor.server.clone()) || (try batch.validate()).is_err() || revision > s.revision + 1 {
+        s.resync = true
+        return
+    }
+    if revision <= s.revision { return }
+    s.revision = revision
+    // Decks can come and go with inputs, so anything unknown is a reason too.
+    for event in batch.events { if event.event_type == "replay_changed" || event.event_type == "reel_changed" || event.event_type == "reel_removed" || !plugin_link_apart(event.event_type) {
+        // A save that waits keeps its own reading.
+        s.replay_fresh = false
+        s.replay_at = 0
+        if s.wait.is_none() {
+            s.reels_fresh = false
+            s.reels_at = 0
+        }
+        s.changed = true
+    } }
+}
+
+// ---- Messages ------------------------------------------------------------
+
+priv fn hb_link_accept(mut s: HbLink, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => {
+            if s.phase == .Greeting { return hb_link_offline(mut s, "The server sent an invalid record.", "El servidor envió datos no válidos.", now_ms) }
+            // A change or an answer that is lost this way must not go unnoticed.
+            s.resync = true
+            return
+        }
+    }
+    match move frame {
+        .CommandResult(result) => {
+            let .Some(sent) = s.sent else { return }
+            // Late answers to a first try find another ID here.
+            if sent.id == freemix.client.command_result_id(result) { hb_link_settle(mut s, hb_link_outcome(result)) }
+        }
+        .Server(message) => match move message {
+            .HandshakeResponse(response) => {
+                if response.outcome is .Rejected { .. } {
+                    return hb_link_offline(mut s, "The server rejected this Studio version.", "El servidor rechazó esta versión de Studio.", now_ms, true)
+                }
+                if s.phase != .Greeting || s.server.is_some() || !(response.outcome is .Snapshot { .. }) {
+                    return hb_link_offline(mut s, "Unexpected handshake.", "Conexión inesperada.", now_ms)
+                }
+                s.role = .Some(response.granted_role)
+                s.server = .Some(response.server.clone())
+                s.revision = response.current_revision
+            }
+            .Snapshot(snapshot) => {
+                if s.phase == .Live { return }
+                let known = s.server is .Some(server) && server.engine_identity() == snapshot.engine
+                if !known || s.revision != snapshot.revision { return hb_link_offline(mut s, "Unexpected show state.", "Estado inesperado del proyecto.", now_ms) }
+                s.phase = .Live
+                s.problem = freemix.ui.guide_text("", "")
+                hb_link_stale(mut s)
+            }
+            .DurableEventBatch(batch) => hb_link_commit(mut s, batch),
+            .DurableGap(_) => { s.resync = true }
+            .Heartbeat(beat) => {
+                if s.server != .Some(beat.server.clone()) { return hb_link_offline(mut s, "The server changed.", "El servidor cambió.", now_ms) }
+                // A connection that lasted this long starts counting again.
+                if s.phase == .Live { s.attempts = 0 }
+                let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+                    freemix.protocol.HeartbeatAcknowledgementMessage {
+                        server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                    })) catch { _ => return }
+                if !hb_link_write(s, answer) { hb_link_lost(mut s, now_ms) }
+            }
+            .ReelStatus(m) => hb_link_take_reels(mut s, m, now_ms),
+            .ReplayStatus(m) => hb_link_take_replay(mut s, m, now_ms),
+            .Error(error) => {
+                if s.phase == .Greeting {
+                    return hb_link_offline(mut s, "The server refused the highlights session.", "El servidor rechazó la sesión de resúmenes.", now_ms, true)
+                }
+                if error.request_id is .Some(id) { hb_link_error(mut s, id, error.error.code, now_ms) }
+            }
+            _ => (),
+        },
+    }
+}
+
+/// What a result says for certain. The daemon answers "unavailable" either
+/// before it hands a replay command to its worker, or with "outcome unknown".
+priv fn hb_link_outcome(result: freemix.protocol.CommandResult) -> HbOutcome {
+    match result {
+        .Accepted { .. } => .Accepted,
+        .Rejected { code, message, reason, .. } => {
+            if message.contains("outcome unknown") || code == "internal" || code == "session_invalid" { return .Unknown }
+            if code == "revision_conflict" || reason == .Some(freemix.protocol.RefusalCode.RevisionConflict) { return .Stale }
+            .Refused { issue: code.clone() }
+        }
+    }
+}
+
+priv fn hb_link_settle(mut s: HbLink, outcome: HbOutcome) {
+    let .Some(sent) = s.sent.take() else { return }
+    // Whatever became of it, the page goes on from what the server holds.
+    hb_link_stale(mut s)
+    hb_link_report(mut s, sent.token, outcome)
+}
+
+priv fn hb_link_error(mut s: HbLink, id: str, code: str, now_ms: u64) {
+    if s.phase != .Live { return }
+    if s.sent is .Some(sent) && sent.id == id {
+        // Only these are answered before the command is looked at.
+        let certain = code == "resource_exhausted" || code == "permission_denied"
+        return hb_link_settle(mut s, if certain { HbOutcome.Refused { issue: code.clone() } } else { HbOutcome.Unknown })
+    }
+    let .Some(ask) = s.ask.clone() else { return }
+    if ask.id != id { return }
+    s.ask = .None
+    if s.wait is .Some(wait) && ask.reels {
+        let token = wait.operation.token
+        s.wait = .None
+        hb_link_report(mut s, token, .Unsent)
+    }
+    let rest = if code == "resource_exhausted" { HB_LINK_ASK_MS } else { HB_LINK_REST_MS }
+    s.reels_at = now_ms.saturating_add(rest)
+    s.replay_at = s.reels_at
+    s.changed = true
+    if code == "resource_exhausted" { return }
+    s.reels_fresh = false
+    s.replay_fresh = false
+    s.problem = if code == "permission_denied" { hb_reason(code, true) } else { freemix.ui.guide_text("Replay is not running on the server.", "La repetición no está activa en el servidor.") }
+}
+
+// ---- Work ----------------------------------------------------------------
+
+/// The key a command has from its first try on.
+priv fn hb_link_key(s: HbLink, token: u64) -> str { "${s.nonce}-highlights-${token}" }
+
+priv fn hb_link_send(mut s: HbLink, epoch: u64, operation: HbOperation, now_ms: u64) needs { freemix.client.ClientTransport } {
+    // Made for a connection that broke. The page has it in doubt.
+    if epoch != s.epoch { return }
+    let token = operation.token
+    // Sent already. Only the operator's own repeat may use a token again.
+    if !operation.again && token <= s.last_token { return }
+    s.last_token = std.num.max(s.last_token, token)
+    if s.phase != .Live || s.sent.is_some() || s.wait.is_some() || s.resync { return hb_link_report(mut s, token, .Unsent) }
+    match operation.act {
+        .Save { .. } => {
+            if !hb_edits(s.role) { return hb_link_report(mut s, token, .Refused { issue: "permission_denied" }) }
+            s.wait = .Some(HbLinkWait { operation: operation.clone(), until_ms: now_ms.saturating_add(HB_LINK_CHECK_MS) })
+            // An answer that is under way may be older than this press.
+            hb_link_read(mut s, true, now_ms)
+        }
+        .Deck { operation: deck } => {
+            // Looked at afterwards, never repeated.
+            if operation.again { return hb_link_report(mut s, token, .Unsent) }
+            if !hb_plays(s.role) { return hb_link_report(mut s, token, .Refused { issue: "permission_denied" }) }
+            // The show's revision says nothing about a deck. Other work must
+            // not hold up a pause.
+            hb_link_command(mut s, token, false, .Replay { operation: deck.clone() }, .None, now_ms)
+        }
+    }
+}
+
+// The reels were read after Save was pressed: sends it, or says why not.
+priv fn hb_link_ready(mut s: HbLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let .Some(wait) = s.wait.take() else { return }
+    let token = wait.operation.token
+    let .Save { base, spec } = wait.operation.act else { return }
+    let now: Option<freemix.protocol.ReelSpec> = .None
+    if s.reels is .Some(rows) { for row in rows { if row.id == base.id { now = .Some(row.spec.clone()) } } }
+    // The first try was done after all. The daemon would refuse it as outdated.
+    if wait.operation.again && now == .Some(spec.clone()) { return hb_link_report(mut s, token, .Accepted) }
+    if now != .Some(base.clone()) { return hb_link_report(mut s, token, .Stale) }
+    if base.music.is_some() || spec.music.is_some() { return hb_link_report(mut s, token, .Refused { issue: "backing_track" }) }
+    let expected = s.revision
+    if s.saved is .Some(old) && old.0 == token { expected = old.1 }
+    s.saved = .Some((token, expected))
+    hb_link_command(mut s, token, wait.operation.again, .Reel { operation: hb_reel_edit(base, spec) }, .Some(expected), now_ms)
+}
+
+priv fn hb_link_command(mut s: HbLink, token: u64, again: bool, payload: freemix.protocol.CommandPayload, expected_revision: Option<u64>, now_ms: u64)
+    needs { freemix.client.ClientTransport } {
+    let key = hb_link_key(s, token)
+    let id = key.clone()
+    if again {
+        // Its own ID, so that a late first answer is not taken for this one.
+        s.serial += 1
+        id = "${key}-r${s.serial}"
+    }
+    let line = freemix.protocol.encode_client_line(.Command(freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: key,
+        expected_revision, deadline_ms: .None, payload: payload.clone(),
+    })) catch { _ => return hb_link_report(mut s, token, .Unsent) }
+    s.sent = .Some(HbLinkSent { token, id, until_ms: now_ms.saturating_add(HB_LINK_COMMAND_MS) })
+    // Part of the line may have left.
+    if !hb_link_write(s, line) { hb_link_lost(mut s, now_ms) }
+}
+
+priv fn hb_link_job(mut s: HbLink, job: HighlightsJob, now_ms: u64) needs { freemix.client.ClientTransport } {
+    match job {
+        .Show { visible } => {
+            if s.wanted && !visible { s.hidden_at = now_ms }
+            s.wanted = visible
+            if visible && s.phase == .Idle { hb_link_retry(mut s, now_ms) }
+        }
+        .Refresh => if s.phase == .Idle { hb_link_retry(mut s, now_ms) } else if s.phase == .Live && s.wait.is_none() { hb_link_stale(mut s) },
+        .Send { epoch, operation } => hb_link_send(mut s, epoch, operation, now_ms),
+    }
+    s.changed = true
+}
+
+priv fn hb_link_retry(mut s: HbLink, now_ms: u64) {
+    s.stopped = false
+    s.attempts = 0
+    s.retry_at = now_ms
+    s.problem = freemix.ui.guide_text("", "")
+}
+
+priv fn hb_link_frame(s: HbLink) -> HighlightsFrame {
+    let picture: Option<HbPicture> = .None
+    if s.reels is .Some(reels) && s.replay is .Some(replay) && s.server is .Some(server) {
+        picture = .Some(HbPicture { server: server.clone(), reels: reels.clone(), events: replay.events.clone(), decks: replay.players.clone() })
+    }
+    HighlightsFrame {
+        data: HbData { online: s.phase == .Live, epoch: s.epoch, role: if s.phase == .Greeting { .None } else { s.role }, problem: s.problem.clone(),
+            current: s.phase == .Live && s.reels_fresh && s.replay_fresh, picture },
+        answers: s.answers.clone(),
+    }
+}
+
+/// Owns the session until `jobs` is closed. Run it beside `plugin_worker`.
+/// Nothing that still waits when the window closes is sent.
+priv fn highlights_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<HighlightsJob>, frames: std.sync.Channel<HighlightsFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = new_highlights_link(nonce)
+        defer s.close()
+        loop {
+            if jobs.is_closed() { return }
+            let now = std.sys.Clock.now() / 1_000_000
+            for _ in 0..HIGHLIGHTS_JOB_ROOM {
+                match jobs.try_recv() {
+                    .Ok(job) => hb_link_job(mut s, job, now),
+                    .Err(.Closed) => return,
+                    .Err(.Empty) => break,
+                }
+            }
+            hb_link_step(mut s, target, now)
+            // A frame without room is made again, with its answers.
+            if s.changed && frames.try_send(hb_link_frame(s)) is .Ok(_) {
+                s.changed = false
+                s.answers = []
+            }
+            let rest: i64 = if s.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch { _ => return }
+        }
+    }
+}
+
+// ---- The window's side ---------------------------------------------------
+
+/// The Highlights page and what it knows of its session. Main thread.
+priv struct HighlightsMount {
+    state: HbState = HbState {}
+    data: HbData = HbData {}
+    // What the worker was told.
+    told: bool = false
+    // Until then, closing the window again loses the draft.
+    leave_until: u64 = 0
+}
+
+priv fn highlights_take(mut m: HighlightsMount, frame: HighlightsFrame) {
+    // Answers of a connection the page has not seen yet are for nobody.
+    if frame.data.epoch == m.data.epoch {
+        for answer in frame.answers { let _ = hb_answer(mut m.state, answer.token, answer.outcome) }
+    }
+    m.data = frame.data.clone()
+}
+
+/// Call once per pass, also while another page is shown and before any press.
+priv fn highlights_pull(mut m: HighlightsMount, visible: bool, now_ms: u64, jobs: std.sync.Channel<HighlightsJob>, frames: std.sync.Channel<HighlightsFrame>) {
+    while frames.try_recv() is .Ok(frame) {
+        highlights_take(mut m, frame)
+        // One frame at a time, so that no picture between two is skipped.
+        hb_sync(mut m.state, m.data, now_ms)
+    }
+    hb_sync(mut m.state, m.data, now_ms)
+    let wanted = visible || m.state.flight.is_some()
+    if wanted != m.told && jobs.try_send(.Show { visible: wanted }) is .Ok(_) { m.told = wanted }
+}
+
+/// Hands over what a press returned. What finds no room is reported as not
+/// sent, and never waits for a later picture.
+priv fn highlights_send(mut m: HighlightsMount, operation: Option<HbOperation>, jobs: std.sync.Channel<HighlightsJob>) {
+    let .Some(ready) = operation else { return }
+    let token = ready.token
+    if jobs.try_send(.Send { epoch: m.data.epoch, operation: ready.clone() }) is .Err(_) {
+        let _ = hb_answer(mut m.state, token, .Unsent)
+    }
+}
+
+/// Asked before the window closes, with `now` in nanoseconds. True: keep it
+/// open this once and show the page, which says why.
+priv fn highlights_keep_open(mut m: HighlightsMount, now: u64) -> bool {
+    let out = m.state.flight.is_some() || m.state.doubt.is_some()
+    if !(out || highlights_unsaved(m.state)) || now < m.leave_until { return false }
+    m.leave_until = now.saturating_add(CONFIRM_NS)
+    if out { hb_say(mut m.state, "The last change is not confirmed. Wait, or close again to leave.", "El último cambio no está confirmado. Espera, o cierra otra vez para salir.") }
+    else { hb_say(mut m.state, "Unsaved reel. Save it, or close again to lose it.", "Resumen sin guardar. Guárdalo, o cierra otra vez para perderlo.") }
+    true
+}
+
+/// Whether a snapshot of the page has what it will show.
+priv fn highlights_reported(m: HighlightsMount) -> bool { !m.data.problem.en.is_empty() || (m.data.current && m.state.picture.is_some()) }
+
+/// Call after the worker has ended: drops frames nobody took.
+priv fn highlights_end(mut m: HighlightsMount, frames: std.sync.Channel<HighlightsFrame>) {
+    while frames.try_recv() is .Ok(_) {}
+    m.data = HbData {}
+    hb_blank(mut m.state)
+}

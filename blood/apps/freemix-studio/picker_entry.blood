@@ -1,0 +1,29 @@
+namespace freemix_studio_main
+
+priv struct PickerRequest { recent: Option<str> = .None }
+
+// A command-line launch of the standalone binary keeps its console. Older
+// Launch Services versions put a process serial number in the argument list.
+priv fn finder_launch(args: Vec<str>) -> bool {
+    if args.is_empty() { return true }
+    if args.len() != 1 || !args[0].starts_with("-psn_") { return false }
+    let parts = args[0].split("_")
+    if parts.len() != 3 { return false }
+    let high: Option<u64> = try std.num.parse_u64(parts[1])
+    let low: Option<u64> = try std.num.parse_u64(parts[2])
+    high.is_some() && low.is_some()
+}
+
+priv fn studio_bundle_path(path: str) -> bool {
+    path.starts_with("/") && path.ends_with("/FreeMix Studio.app/Contents/MacOS/freemix-studio")
+}
+
+priv fn studio_picker_request(args: Vec<str>, bundled: bool) -> Option<PickerRequest> fails { StudioUsageError } {
+    if bundled && finder_launch(args) { return .Some(PickerRequest {}) }
+    if args.is_empty() || args[0] != "--projects" { return .None }
+    if args.len() == 1 { return .Some(PickerRequest {}) }
+    if args.len() == 3 && args[1] == "--recent" && freemix.persistence.is_operator_file(args[2]) {
+        return .Some(PickerRequest { recent: .Some(args[2].clone()) })
+    }
+    fail StudioUsageError { message: "use --projects [--recent /full/path.json] with a file outside project folders" }
+}

@@ -1,0 +1,221 @@
+namespace freemix_studio_main
+
+// File work of the Settings page (RC-013), away from the AppKit thread. The
+// page sends one job and waits for its answer before the next, so each channel
+// needs room for one. No answer holds a path.
+
+/// Tells one state of a file from another.
+@derive(Copy, Eq, Show)
+priv struct SettingsStamp { len: u64, modified: i64, changed: i64, dev: u64, inode: u64, inode_high: u64 }
+
+// Not Show: these hold paths and preferences.
+@derive(Eq)
+priv enum SettingsTask {
+    Load { path: str }
+    Open { path: str }
+    /// Never touches a file that exists.
+    Create { path: str, text: str }
+    /// Only over the file the operator was asked about.
+    Replace { path: str, text: str, stamp: SettingsStamp }
+    /// Only over the preferences that `base` was read from. `imported`: they
+    /// come from a settings file.
+    Save { path: str, base: freemix.studio.StudioPreferences, next: freemix.studio.StudioPreferences, imported: bool }
+}
+
+@derive(Eq)
+priv enum SettingsWrote { Done, Exists(SettingsStamp), Refused(str) }
+
+@derive(Eq)
+priv enum SettingsSaved { Done(freemix.studio.StudioPreferences), Changed(freemix.studio.StudioPreferences), Refused(str) }
+
+@derive(Eq)
+priv enum SettingsAnswer {
+    Loaded(Result<freemix.studio.StudioPreferences, str>)
+    Opened(Result<freemix.studio.SettingsSource, str>)
+    Wrote(SettingsWrote)
+    Saved(SettingsSaved)
+}
+
+@derive(Eq)
+priv struct SettingsAsk { id: u64, task: SettingsTask }
+
+@derive(Eq)
+priv struct SettingsReply { id: u64, answer: SettingsAnswer }
+
+/// Both channels of the worker. The window owns them.
+priv struct SettingsWires { jobs: std.sync.Channel<SettingsAsk>, replies: std.sync.Channel<SettingsReply> }
+
+priv fn new_settings_wires() -> SettingsWires {
+    SettingsWires { jobs: std.sync.Channel.new<SettingsAsk>(1), replies: std.sync.Channel.new<SettingsReply>(1) }
+}
+
+/// Lets the worker end after the job it is at. Join it afterwards.
+priv fn settings_hang_up(w: SettingsWires) { w.jobs.close() }
+
+/// Call after `settings_mount_end`.
+priv fn settings_wires_release(move w: SettingsWires) {
+    let SettingsWires { jobs, replies } = move w
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move replies)
+}
+
+/// Answers jobs until `jobs` closes. Never fork it for a snapshot.
+priv fn settings_worker(jobs: std.sync.Channel<SettingsAsk>, replies: std.sync.Channel<SettingsReply>) needs { std.sys.Fs } {
+    while (try jobs.recv()) is .Ok(ask) {
+        if replies.try_send(SettingsReply { id: ask.id, answer: settings_io(ask.task) }) is .Err(_) { return }
+    }
+}
+
+priv fn settings_io(task: SettingsTask) -> SettingsAnswer needs { std.sys.Fs } {
+    match task {
+        .Load { path } => .Loaded(settings_io_load(path)),
+        .Open { path } => .Opened(freemix.studio.settings_open(path)),
+        .Create { path, text } => match settings_io_place(path) {
+            .Ok(target) => .Wrote(settings_io_create(target, text)),
+            .Err(why) => .Wrote(.Refused(why)),
+        },
+        .Replace { path, text, stamp } => match settings_io_place(path) {
+            .Ok(target) => .Wrote(settings_io_replace(target, text, stamp)),
+            .Err(why) => .Wrote(.Refused(why)),
+        },
+        .Save { path, base, next, .. } => .Saved(settings_io_save(path, base, next)),
+    }
+}
+
+// ---- Paths ---------------------------------------------------------------
+
+/// Whether a path can be used here: absolute, and not a folder by its spelling.
+priv fn settings_absolute(path: str) -> bool { path.starts_with("/") && !path.ends_with("/") && !path.contains("\n") }
+
+/// The folder and the name of an absolute path.
+priv fn settings_split(path: str) -> (str, str) {
+    let at: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { at = i } }
+    let folder: str = if at == 0 { "/" } else { path[0..at].clone() }
+    let leaf: str = path[at + 1..].clone()
+    (folder, leaf)
+}
+
+/// Whether a resolved folder is a project or inside one, by its name.
+priv fn settings_project_folder(folder: str) -> bool {
+    folder.split("/").any { part => lower_text(part).ends_with(".freemix") }
+}
+
+/// A folder and everything above it.
+priv fn settings_folders_up(folder: str) -> Vec<str> {
+    let out: Vec<str> = ["/"]
+    let at = ""
+    for part in folder.split("/") {
+        if part.is_empty() { continue }
+        at.push("/")
+        at.push(part)
+        out.push(at.clone())
+    }
+    out
+}
+
+// The real place of an export. Links in the folder are followed first, so
+// none can lead into a project.
+priv fn settings_io_place(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !settings_absolute(path) { return .Err("give the full path of the file") }
+    if !freemix.studio.settings_path_is_valid(path) { return .Err("the file name must end in .fmsettings") }
+    let (parent, leaf) = settings_split(path)
+    let folder = std.sys.Fs.resolve(parent) catch { _ => return .Err("the folder cannot be used") }
+    if settings_project_folder(folder) { return .Err("a settings file cannot go inside a project") }
+    for above in settings_folders_up(folder) {
+        let held = std.sys.Fs.exists(std.path.join(above, "project.json")) catch { _ => return .Err("the folder cannot be checked") }
+        if held { return .Err("a settings file cannot go inside a project") }
+    }
+    .Ok(std.path.join(folder, leaf))
+}
+
+// ---- Files ---------------------------------------------------------------
+
+priv fn settings_stamp(info: std.sys.Stat) -> SettingsStamp {
+    SettingsStamp { len: info.len, modified: info.modified.ns, changed: info.changed.ns, dev: info.dev, inode: info.inode, inode_high: info.inode_hi }
+}
+
+// What stands at the place of a new file.
+priv fn settings_io_taken(target: str) -> SettingsWrote needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(target) catch { _ => return .Refused("the folder changed; try again") }
+    if !(info.kind is .File) { return .Refused("something that is not an ordinary file has that name") }
+    .Exists(settings_stamp(info))
+}
+
+// Writes the whole text beside its place and then links it there. Making a
+// link fails if the name is taken, so no file can be lost to a race.
+priv fn settings_io_create(target: str, text: str) -> SettingsWrote needs { std.sys.Fs } {
+    if (try std.sys.Fs.exists(target)) == .Ok(true) { return settings_io_taken(target) }
+    let staged = std.sys.AtomicFile.create(target, 0o644) catch { _ => return .Refused("the folder cannot be written") }
+    let whole = (try std.sys.AtomicFile.write_all(staged, std.bytes.of_str(text))).is_ok()
+    let (part, fd) = std.sys.AtomicFile.into_parts(move staged)
+    let safe = whole && (try std.sys.Fs.sync(fd, .Ordered)).is_ok()
+    std.sys.Fs.close_quiet(move fd)
+    if !safe {
+        let _ = try std.sys.Fs.remove_os(part)
+        return .Refused("the disk did not take the file")
+    }
+    let linked = try std.sys.Fs.link_os(part, std.path.OsPath.from_str(target))
+    let _ = try std.sys.Fs.remove_os(part)
+    match linked {
+        .Ok(_) => .Done,
+        .Err(std.sys.IoError { kind: .Exists, .. }) => settings_io_taken(target),
+        // Some disks have no links.
+        .Err(_) => settings_io_exclusive(target, text),
+    }
+}
+
+// Also never opens a file that exists, but another program may see this one
+// before it is complete. The reader refuses such a file.
+priv fn settings_io_exclusive(target: str, text: str) -> SettingsWrote needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target), .CreateNew, 0o644) catch {
+        std.sys.IoError { kind: .Exists, .. } => return settings_io_taken(target),
+        _ => return .Refused("the folder cannot be written"),
+    }
+    let safe = (try std.sys.Fs.write_all(fd, std.bytes.of_str(text))).is_ok() && (try std.sys.Fs.sync(fd, .Ordered)).is_ok()
+    std.sys.Fs.close_quiet(move fd)
+    if safe { return .Done }
+    let _ = try std.sys.Fs.remove(target)
+    .Refused("the disk did not take the file")
+}
+
+priv fn settings_io_replace(target: str, text: str, stamp: SettingsStamp) -> SettingsWrote needs { std.sys.Fs } {
+    if (try std.sys.Fs.exists(target)) == .Ok(false) { return settings_io_create(target, text) }
+    let now = settings_io_taken(target)
+    if now != .Exists(stamp) { return now }
+    match freemix.studio.settings_write(target, text, true) { .Ok(_) => .Done, .Err(why) => .Refused(why) }
+}
+
+// ---- Preferences ---------------------------------------------------------
+
+// A link to the file stays a link: what it leads to is read and replaced.
+priv fn settings_io_real(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !settings_absolute(path) { return .Err("--preferences needs a full path") }
+    let real = std.sys.Fs.resolve(path) catch { _ => return .Err("the preferences cannot be found") }
+    let there = std.sys.Fs.exists(real) catch { _ => return .Err("the preferences cannot be checked") }
+    if !there { return .Ok(real) }
+    let info = std.sys.Fs.stat(real) catch { _ => return .Err("the preferences cannot be checked") }
+    if !(info.kind is .File) { return .Err("the preferences are not an ordinary file") }
+    if info.len > 1_048_576 { return .Err("the preferences file is too large") }
+    .Ok(real)
+}
+
+priv fn settings_io_read(real: str) -> Result<freemix.studio.StudioPreferences, str> needs { std.sys.Fs } {
+    match (try freemix.studio.studio_load_preferences(real)) {
+        .Ok(prefs) => .Ok(prefs.clone()),
+        .Err(.Corrupt { .. }) => .Err("the preferences file is damaged; it was left as it is"),
+        .Err(_) => .Err("the preferences cannot be read"),
+    }
+}
+
+priv fn settings_io_load(path: str) -> Result<freemix.studio.StudioPreferences, str> needs { std.sys.Fs } {
+    match settings_io_real(path) { .Ok(real) => settings_io_read(real), .Err(why) => .Err(why) }
+}
+
+priv fn settings_io_save(path: str, base: freemix.studio.StudioPreferences, next: freemix.studio.StudioPreferences) -> SettingsSaved needs { std.sys.Fs } {
+    let real = match settings_io_real(path) { .Ok(found) => found, .Err(why) => return .Refused(why) }
+    let now = match settings_io_read(real) { .Ok(found) => found, .Err(why) => return .Refused(why) }
+    if now != base.clamped() { return .Changed(now) }
+    if (try freemix.studio.studio_save_preferences(real, next)).is_err() { return .Refused("the preferences cannot be written") }
+    .Done(next.clamped())
+}

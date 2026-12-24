@@ -1,0 +1,290 @@
+namespace freemix_studio_main
+
+// No disk, panel or window: the panels and the desk are scripted.
+
+priv service PickAsked {
+    fn note(request: ProjectPanelRequest)
+    fn all() -> Vec<ProjectPanelRequest>
+}
+
+priv layer PickLog: PickAsked {
+    let seen: std.sync.Mutex<Vec<ProjectPanelRequest>> = std.sync.Mutex.new([])
+    fn note(request: ProjectPanelRequest) { seen.with { mut s => s.push(request.clone()) } }
+    fn all() -> Vec<ProjectPanelRequest> { seen.with { mut s => s.clone() } }
+}
+
+priv layer PickPanels(replies: Vec<ProjectPanelAnswer>): ProjectPanels needs { PickAsked } {
+    let next: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn choose(request: ProjectPanelRequest) -> ProjectPanelAnswer {
+        PickAsked.note(request)
+        let at = next.with { mut n =>
+            n += 1
+            n - 1
+        }
+        replies.get_cloned(at) ?? .Cancelled
+    }
+}
+
+priv layer PickDesk: freemix.studio.ProjectDesk {
+    fn run(task: freemix.studio.LauncherTask) -> freemix.studio.LauncherDone fails { freemix.studio.LauncherFault } {
+        match task {
+            .Open { project } => .Checked { project: pick_project(project, 0) },
+            _ => fail freemix.studio.LauncherFault { kind: .Busy, message: "busy" },
+        }
+    }
+}
+
+priv fn pick_project(path: str, missing: u64) -> freemix.studio.LauncherProject {
+    let show = freemix.studio.LauncherProject { path: path.clone(), name: "Friday", inputs: 4, revision: 2 }
+    // Two inputs share each file.
+    for i in 0..missing * 2 {
+        show.missing.push(freemix.studio.LauncherMedia { uri: "asset://${i / 2}.png", input: i + 1, state: .Missing })
+    }
+    show
+}
+
+priv fn pick_panel(path: str) -> ProjectPanelAnswer { .Chosen { path: path.clone() } }
+
+/// One event with scripted panels. Returns what the panels were asked.
+priv fn pick_do(mut d: ProjectPickerDrive, event: ProjectPickerEvent, replies: Vec<ProjectPanelAnswer> = []) -> Vec<ProjectPanelRequest> {
+    provide { PickLog } {
+        provide { PickPanels(replies.clone()) } { picker_apply(mut d, event) }
+        PickAsked.all()
+    }
+}
+
+priv fn pick_press(mut d: ProjectPickerDrive, press: ProjectPickerPress, replies: Vec<ProjectPanelAnswer> = []) -> Vec<ProjectPanelRequest> {
+    pick_do(mut d, .Press { press }, replies)
+}
+
+/// Answers the order that waits.
+priv fn pick_answer(mut d: ProjectPickerDrive, result: Result<freemix.studio.LauncherDone, freemix.studio.LauncherFault>) {
+    let ticket = if d.order is .Some(order) { order.ticket } else { 0 }
+    d.order = .None
+    let _ = pick_do(mut d, .Answer { ticket, result: result.clone() })
+}
+
+priv fn pick_drive(recent: bool = false) -> ProjectPickerDrive { ProjectPickerDrive { state: new_project_picker(recent, .En) } }
+
+priv fn pick_opened(path: str, missing: u64) -> ProjectPickerDrive {
+    let d = pick_drive()
+    let _ = pick_press(mut d, .Open, [pick_panel(path)].to_vec())
+    pick_answer(mut d, .Ok(.Checked { project: pick_project(path, missing) }))
+    d
+}
+
+priv fn pick_task_is(d: ProjectPickerDrive, task: freemix.studio.LauncherTask) -> bool { d.order is .Some(order) && order.task == task }
+
+priv fn pick_line(text: str) -> Vec<str> { text.split(" ") }
+
+test "project picker: chosen paths become project paths or are refused" {
+    assert picker_bundle("/s/a.freemix/") == .Some("/s/a.freemix")
+    assert picker_bundle("/s/a").is_none() && picker_bundle("s/a.freemix").is_none() && picker_bundle("/s/.freemix").is_none()
+    assert picker_destination("/s/Friday") == .Some("/s/Friday.freemix")
+    assert picker_destination("/s/Friday.freemix") == .Some("/s/Friday.freemix")
+    assert picker_destination("/").is_none()
+    assert picker_stem("/s/Friday night.freemix") == "Friday night"
+    assert picker_file_name("  ") == "Untitled.freemix" && picker_file_name(".x") == "Untitled.freemix"
+    assert picker_file_name("9/8: live") == "9-8- live.freemix" && picker_file_name("a.freemix") == "a.freemix"
+}
+
+test "project picker: every control has its own tag" {
+    let seen: Vec<i64> = []
+    for press in PICK_PRESSES {
+        let tag = picker_press_tag(press)
+        assert !seen.contains(tag) && picker_tag_press(tag) == .Some(press)
+        seen.push(tag)
+    }
+    assert picker_tag_press(0).is_none() && picker_tag_press(PICK_FIRST + 16).is_none()
+}
+
+test "project picker: the arguments are accepted and grant nothing by themselves" {
+    for surface in picker_surfaces() {
+        for native in [false, true] {
+            let args = picker_arguments("/s/a b.freemix", surface, native, .Es)
+            let .Run(options) = parse_args(args)? else {
+                assert false
+                return
+            }
+            assert options.project == .Some("/s/a b.freemix")
+            assert options.window == (surface == .Switcher) && options.outputs == (surface == .Outputs) && options.multiview == (surface == .Multiview)
+            assert options.language.is_some() == (surface == .Outputs)
+            assert options.grants.is_empty() == !native && args.contains("--native-media") == native
+        }
+    }
+}
+
+test "project picker: a new project takes its typed name or that of its file" {
+    let d = pick_drive()
+    let asked = pick_press(mut d, .New, [pick_panel("/s/Friday")].to_vec())
+    assert asked.len() == 1 && asked[0].kind == .SaveProject && asked[0].suggested == "Untitled.freemix"
+    assert pick_task_is(d, .New { destination: "/s/Friday.freemix", name: "Friday" })
+    let typed = pick_drive()
+    typed.state.form.name = " Big show "
+    let _ = pick_press(mut typed, .New, [pick_panel("/s/x.freemix")].to_vec())
+    assert pick_task_is(typed, .New { destination: "/s/x.freemix", name: "Big show" })
+    pick_answer(mut typed, .Ok(.Created { project: pick_project("/s/x.freemix", 0), copy: freemix.studio.LauncherCopy {} }))
+    // The name is used up, so the next project cannot get it by accident.
+    assert typed.state.form.name.is_empty() && picker_chosen_path(typed.state) == "/s/x.freemix"
+}
+
+test "project picker: a template asks for the source and then for the destination" {
+    let d = pick_drive()
+    let asked = pick_press(mut d, .FromTemplate, [pick_panel("/t/base.freemix"), pick_panel("/s/new")].to_vec())
+    assert asked.len() == 2 && asked[0].kind == .OpenProject && asked[1].kind == .SaveProject
+    assert pick_task_is(d, .NewFromTemplate { template: "/t/base.freemix", destination: "/s/new.freemix", name: .Some("new") })
+    let half = pick_drive()
+    let _ = pick_press(mut half, .FromTemplate, [pick_panel("/t/base.freemix"), ProjectPanelAnswer.Cancelled].to_vec())
+    assert half.order.is_none() && half.state.ask.is_none() && !picker_working(half.state)
+}
+
+test "project picker: cancelled, broken and wrong panels start nothing" {
+    for answer in [ProjectPanelAnswer.Cancelled, .Failed, pick_panel("/s/folder")] {
+        let d = pick_drive()
+        let _ = pick_press(mut d, .Open, [answer.clone()].to_vec())
+        assert d.order.is_none() && d.state.ask.is_none() && d.end.is_none()
+        assert d.state.note.is_some() == (answer != .Cancelled)
+    }
+}
+
+test "project picker: copies and templates name the open project" {
+    let d = pick_opened("/s/a.freemix", 0)
+    let asked = pick_press(mut d, .SaveAs, [pick_panel("/s/b")].to_vec())
+    assert asked[0].suggested == "Friday.freemix"
+    assert pick_task_is(d, .SaveAs { project: "/s/a.freemix", destination: "/s/b.freemix", name: .None })
+    pick_answer(mut d, .Ok(.Created { project: pick_project("/s/b.freemix", 0), copy: freemix.studio.LauncherCopy { files: 2, private_settings: 3 } }))
+    assert picker_chosen_path(d.state) == "/s/b.freemix" && picker_notice_text(d.state).en.contains("passwords")
+    let _ = pick_press(mut d, .SaveTemplate, [pick_panel("/t/b")].to_vec())
+    pick_answer(mut d, .Ok(.Created { project: pick_project("/t/b.freemix", 0), copy: freemix.studio.LauncherCopy { private_settings: 3 } }))
+    // The operator stays with the show.
+    assert picker_chosen_path(d.state) == "/s/b.freemix" && picker_notice_text(d.state).en.contains("left out")
+}
+
+test "project picker: missing media is reviewed by file and holds back the start" {
+    let d = pick_opened("/s/a.freemix", 2)
+    let rows = picker_missing(d.state)
+    assert rows.len() == 2 && rows[0].inputs == [1u64, 2].to_vec()
+    let _ = pick_press(mut d, .Launch)
+    assert d.end.is_none() && d.state.note == .Some(picker_launcher_refusal(.MediaMissing))
+    d.state.form.missing = "asset://1.png"
+    assert picker_missing_text(d.state).en.contains("input 3, 4")
+    let _ = pick_press(mut d, .Accept)
+    assert d.state.accept_missing
+    let asked = pick_press(mut d, .Relink, [pick_panel("/m/b.png")].to_vec())
+    assert asked[0].kind == .OpenMedia && asked[0].message.contains("asset://1.png")
+    assert pick_task_is(d, .RelinkFile { project: "/s/a.freemix", from: "asset://1.png", file: "/m/b.png" })
+    pick_answer(mut d, .Ok(.Relinked { project: pick_project("/s/a.freemix", 1), uri: "asset://n.png", replaced: 2 }))
+    // What was accepted is no longer what is missing.
+    assert !d.state.accept_missing && picker_selected_missing(d.state).is_none()
+    let _ = pick_press(mut d, .Accept)
+    let _ = pick_press(mut d, .Launch)
+    assert d.end == .Some(ProjectPickerEnd { launch: .Some(pick_line("--project /s/a.freemix --window")) })
+}
+
+test "project picker: consent to native media ends with the project it was given for" {
+    let d = pick_opened("/s/a.freemix", 0)
+    assert !d.state.native_media
+    let _ = pick_press(mut d, .Native)
+    assert d.state.native_media
+    // Checking the same project keeps it.
+    let _ = pick_press(mut d, .Recheck)
+    pick_answer(mut d, .Ok(.Checked { project: pick_project("/s/a.freemix", 0) }))
+    assert d.state.native_media
+    let _ = pick_press(mut d, .Open, [pick_panel("/s/b.freemix")].to_vec())
+    pick_answer(mut d, .Ok(.Checked { project: pick_project("/s/b.freemix", 0) }))
+    assert !d.state.native_media
+    d.state.form.surface = .Multiview
+    let _ = pick_press(mut d, .Launch)
+    assert d.end == .Some(ProjectPickerEnd { launch: .Some(pick_line("--project /s/b.freemix --multiview")) })
+}
+
+test "project picker: one operation at a time, and only it can be cancelled" {
+    let d = pick_drive()
+    let _ = pick_press(mut d, .Cancel)
+    assert !d.stop && d.state.note.is_some()
+    let _ = pick_press(mut d, .Open, [pick_panel("/s/a.freemix")].to_vec())
+    let asked = pick_press(mut d, .New, [pick_panel("/s/b.freemix")].to_vec())
+    assert asked.is_empty() && pick_task_is(d, .Open { project: "/s/a.freemix" })
+    let _ = pick_press(mut d, .Cancel)
+    assert d.stop && d.end.is_none() && picker_working(d.state)
+    pick_answer(mut d, .Err(freemix.studio.LauncherFault { kind: .Cancelled, message: "cancelled", clean: false }))
+    assert !picker_working(d.state) && picker_notice_text(d.state).en.contains("may remain")
+}
+
+test "project picker: quit waits for the disk and its recent entry" {
+    let idle = pick_drive()
+    let _ = pick_press(mut idle, .Quit)
+    assert idle.end == .Some(ProjectPickerEnd { launch: .None }) && !idle.stop
+    let d = pick_drive(true)
+    let _ = pick_do(mut d, .Begin)
+    assert pick_task_is(d, .ListRecent)
+    pick_answer(mut d, .Ok(.Recent { entries: [] }))
+    let _ = pick_press(mut d, .New, [pick_panel("/s/a.freemix")].to_vec())
+    let _ = pick_press(mut d, .Quit)
+    let _ = pick_press(mut d, .Quit)
+    assert d.stop && d.end.is_none() && !picker_activity_text(d.state).en.is_empty()
+    // The project was finished before the cancellation reached the disk.
+    pick_answer(mut d, .Ok(.Created { project: pick_project("/s/a.freemix", 0), copy: freemix.studio.LauncherCopy {} }))
+    assert d.end.is_none() && pick_task_is(d, .Remember { project: "/s/a.freemix", name: "Friday" })
+    let _ = pick_press(mut d, .Launch)
+    assert d.end.is_none()
+    pick_answer(mut d, .Ok(.Recent { entries: [] }))
+    assert d.end == .Some(ProjectPickerEnd { launch: .None })
+}
+
+test "project picker: recent projects are listed, opened and forgotten by path" {
+    let d = pick_drive(true)
+    let _ = pick_do(mut d, .Begin)
+    let entries = [
+        freemix.studio.LauncherRecent { path: "/s/a.freemix", name: "Show", opened_at_unix_ms: 2, presence: .Available },
+        freemix.studio.LauncherRecent { path: "/x/a.freemix", name: "Show", opened_at_unix_ms: 1, presence: .Missing },
+    ].to_vec()
+    pick_answer(mut d, .Ok(.Recent { entries: entries.clone() }))
+    let rows = picker_recent_rows(d.state)
+    assert rows.len() == 2 && rows[1].0 == "/x/a.freemix" && rows[1].1.contains("not found") && rows[0].1 != rows[1].1
+    assert picker_refusal(d.state, .OpenRecent).is_some() && picker_refusal(d.state, .Prune).is_none()
+    d.state.form.recent = "/x/a.freemix"
+    let _ = pick_press(mut d, .Forget)
+    assert pick_task_is(d, .Forget { project: "/x/a.freemix" })
+    pick_answer(mut d, .Ok(.Recent { entries: [entries[0].clone()].to_vec() }))
+    d.state.form.recent = "/s/a.freemix"
+    let _ = pick_press(mut d, .OpenRecent)
+    assert pick_task_is(d, .Open { project: "/s/a.freemix" })
+    assert picker_refusal(pick_drive().state, .Prune) == .Some(picker_launcher_refusal(.NoRecentList))
+}
+
+test "project picker: a late answer changes nothing" {
+    let d = pick_opened("/s/a.freemix", 0)
+    let before = d.state.clone()
+    let _ = pick_do(mut d, .Answer { ticket: 1, result: .Ok(.Checked { project: pick_project("/s/z.freemix", 0) }) })
+    assert d.state == before && d.order.is_none()
+}
+
+test "project picker: the worker answers each order and ends with its channel" {
+    let orders = std.sync.Channel.new<ProjectPickerOrder>(2)
+    let answers = std.sync.Channel.new<ProjectPickerAnswer>(2)
+    let sent = orders.try_send(ProjectPickerOrder { ticket: 7, task: .Open { project: "/s/a.freemix" } }).is_ok()
+        && orders.try_send(ProjectPickerOrder { ticket: 8, task: .PruneRecent }).is_ok()
+    orders.close()
+    provide { PickDesk } { picker_worker(orders, answers) }
+    let first = answers.try_recv() is .Ok(answer) && answer.ticket == 7 && answer.result.is_ok()
+    let second = answers.try_recv() is .Ok(answer) && answer.ticket == 8 && answer.result.is_err()
+    // Released before the first `assert`, which may end the test.
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move answers)
+    assert sent
+    assert first
+    assert second
+}
+
+test "project picker: every control and fault speaks both languages" {
+    for press in PICK_PRESSES {
+        let (title, _) = picker_press_words(press)
+        assert !title.en.is_empty() && !title.es.is_empty()
+    }
+    let fault = picker_fault_text(freemix.studio.LauncherFault { kind: .Refused, message: freemix.persistence.WorkflowFault.DestinationExists.message() })
+    assert fault.en.contains("already exists") && fault.es.contains("ya existe")
+    // Text from a file cannot add lines or turn the sentence around.
+    let odd = picker_fault_text(freemix.studio.LauncherFault { kind: .Failed, message: "a\nb\u{202e}c" })
+    assert odd.en == "Failed: a b c." && odd.es == "Error: a b c."
+}

@@ -1,0 +1,289 @@
+namespace freemix_studio_main
+
+// The Clocks page and its session over the scripted in-memory transport. There
+// is no daemon. `td_*` are the daemon's records from the replay session's
+// tests: its handshake is at revision 5.
+
+priv struct CklRig { link: ClockLink, page: ClockMount, now: u64 = 1_000 }
+
+// One pass of both sides, with frames and jobs handed over directly.
+priv fn ckl_pass(mut r: CklRig) needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError } {
+    r.now += 50
+    clock_link_step(mut r.link, td_target()?, r.now)
+    if r.link.changed {
+        clock_mount_take(mut r.page, clock_link_frame(r.link))
+        r.link.changed = false
+        r.link.answers = []
+    }
+    clock_page_sync(mut r.page.state, r.page.data, r.now)
+}
+
+priv fn ckl_reply(id: str, revision: u64, offset: u64, total: u64, rows: Vec<freemix.protocol.ClockDeskRow>) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    td_inject(.ClockDesk(freemix.protocol.ClockDeskResponse { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone(),
+        current_revision: revision, frame: 100, offset, total, clocks: rows.clone() }))?
+}
+
+// Answers every read as of `revision`. The commands that were sent are returned.
+priv fn ckl_serve(mut r: CklRig, revision: u64, rows: Vec<freemix.protocol.ClockDeskRow> = []) -> Vec<freemix.protocol.CommandMessage> needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let out: Vec<freemix.protocol.CommandMessage> = []
+    let held = if rows.is_empty() { ckt_rows() } else { rows.clone() }
+    for _ in 0..8 {
+        ckl_pass(mut r)?
+        for message in td_sent()? {
+            match message {
+                .ClockDeskRequest(ask) => ckl_reply(ask.request_id, revision, 0, held.len(), held)?,
+                .Command(command) => out.push(command.clone()),
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+priv fn ckl_new() -> CklRig needs { freemix.client.ClientTransport } {
+    let r = CklRig { link: new_clock_link("run1"), page: ClockMount {} }
+    r.link.scrub = false
+    clock_link_job(mut r.link, .Show { visible: true }, r.now)
+    r
+}
+
+priv fn ckl_open(role: freemix.protocol.Role) -> CklRig needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = ckl_new()
+    ckl_pass(mut r)?
+    td_hello(role)?
+    let _ = ckl_serve(mut r, 5)?
+    r
+}
+
+priv fn ckl_press(mut r: CklRig, tag: i64) needs { freemix.client.ClientTransport } {
+    if ckt_press(mut r.page.state, r.page.data, tag) is .Some(order) {
+        clock_link_job(mut r.link, .Send { epoch: r.page.data.epoch, order: order.clone() }, r.now)
+    }
+}
+
+// The one command among what was sent.
+priv fn ckl_command(sent: Vec<freemix.protocol.CommandMessage>) -> freemix.protocol.CommandMessage fails { freemix.studio_admin.AdminError } {
+    if sent.len() != 1 { fail freemix.studio_admin.AdminError { message: "${sent.len()} commands were sent" } }
+    sent[0].clone()
+}
+
+priv fn ckl_rejected(id: str, code: str, issue: str) -> freemix.protocol.CommandResult {
+    let fields: Vec<freemix.protocol.FieldIssue> = []
+    if !issue.is_empty() { fields.push(freemix.protocol.FieldIssue.new("clock", issue, "local-secret detail")) }
+    .Rejected { id: id.clone(), code: code.clone(), message: "local-secret detail", fields, current_revision: 6, retryable: false, reason: .None }
+}
+
+// The event that every edit, start, stop and expiry of a clock has.
+priv fn ckl_changed(revision: u64) -> freemix.protocol.ServerMessage {
+    .DurableEventBatch(freemix.protocol.DurableEventBatch {
+        cursor: freemix.protocol.ResumeCursor { server: td_server(), revision },
+        events: [freemix.protocol.DurableEvent { sequence: 0, event_type: "clock_changed", payload: "{}" }].to_vec(),
+    })
+}
+
+test "clock studio: the session connects only for the open page, for every role, and closes when hidden" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let idle = new_clock_link("run0")
+        clock_link_step(mut idle, td_target()?, 1)
+        assert !freemix.client.ClientTransport.is_connected()
+        let r = ckl_open(.Viewer)?
+        assert r.page.data.online && r.page.data.current && r.page.state.chosen == 1 && clock_mount_reported(r.page)
+        clock_link_job(mut r.link, .Show { visible: false }, r.now)
+        ckl_pass(mut r)?
+        let _ = td_sent()?
+        r.now += 10_000
+        ckl_pass(mut r)?
+        assert td_sent()?.is_empty() && r.link.phase == .Live
+        r.now += CLOCK_LINK_HIDDEN_MS
+        r.link.heard_at = r.now
+        ckl_pass(mut r)?
+        assert r.link.phase == .Idle && !freemix.client.ClientTransport.is_connected()
+    }
+}
+
+test "clock studio: a live session keeps no sent line, so the credential is gone" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let link = new_clock_link("run1")
+        clock_link_job(mut link, .Show { visible: true }, 1)
+        clock_link_step(mut link, td_target()?, 1)
+        assert freemix.client.ClientTransport.is_connected() && freemix.client.ClientTransport.outbound_len() == 0
+    }
+}
+
+test "clock studio: running values are read again and again without any command" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = ckl_open(.Admin)?
+        for i in 0..5 { assert ckl_serve(mut r, 5, ckt_rows(.Running, 290_000 - i.to_i64() * 1_000))?.is_empty() }
+        assert clock_page_row(r.page.state) is .Some(row) && row.value_ms == .Some(286_000)
+        assert r.page.data.current && r.page.state.tokens == 0 && r.page.state.draft.is_none()
+    }
+}
+
+test "clock studio: an accepted command goes out once with its guards and is then read back" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = ckl_open(.Operator)?
+        ckl_press(mut r, CK_START)
+        let command = ckl_command(ckl_serve(mut r, 5)?)?
+        assert command.idempotency_key == "run1-clock-1" && command.id == command.idempotency_key && command.expected_revision == .Some(5)
+        assert command.payload == .ProductionClock { operation: .Operate { clock: 1, fingerprint: ckt_rows()[0].fingerprint, operation: .Start } }
+        td_inject(ckl_changed(6))?
+        td_answer(.Accepted { id: command.id, revision: 6, scheduled_frame: .None })?
+        // An answer from before the start does not count as the new state.
+        assert ckl_serve(mut r, 5)?.is_empty() && !r.page.data.current
+        assert ckl_serve(mut r, 6, ckt_rows(.Running, 299_000))?.is_empty()
+        assert r.page.data.current && r.page.state.flight.is_none() && r.page.state.doubt.is_none() && !r.page.state.warn
+        assert clock_page_enabled(r.page.state, r.page.data, CK_PAUSE)
+    }
+}
+
+test "clock studio: other work only moves the revision, and a changed clock is not acted on" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = ckl_open(.Operator)?
+        td_inject(td_program(6, 5))?
+        clock_link_step(mut r.link, td_target()?, r.now + 1)
+        // Pressed on revision 5.
+        ckl_press(mut r, CK_START)
+        let command = ckl_command(ckl_serve(mut r, 6)?)?
+        assert command.expected_revision == .Some(6)
+        td_answer(.Accepted { id: command.id, revision: 6, scheduled_frame: .None })?
+        let _ = ckl_serve(mut r, 6)?
+        let .Some(order) = ckt_press(mut r.page.state, r.page.data, CK_START) else { assert false; return }
+        td_inject(ckl_changed(7))?
+        clock_link_step(mut r.link, td_target()?, r.now + 1)
+        clock_link_job(mut r.link, .Send { epoch: r.page.data.epoch, order }, r.now + 1)
+        assert ckl_serve(mut r, 7)?.is_empty()
+        assert r.page.state.flight.is_none() && r.page.state.doubt.is_none() && r.page.state.warn
+    }
+}
+
+test "clock studio: only the operator repeats an uncertain command, with the same key and content" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = ckl_open(.Operator)?
+        // The worker knows of revision 6 before the page does.
+        td_inject(td_program(6, 5))?
+        clock_link_step(mut r.link, td_target()?, r.now + 1)
+        ckl_press(mut r, CK_MINUTE_MORE)
+        let first = ckl_command(ckl_serve(mut r, 6)?)?
+        clock_link_lost(mut r.link, r.now)
+        ckl_pass(mut r)?
+        assert !r.page.data.online && r.page.data.epoch == 2 && r.page.state.doubt.is_some()
+        r.now += 2_000
+        ckl_pass(mut r)?
+        td_hello(.Operator)?
+        assert ckl_serve(mut r, 6)?.is_empty() && r.page.data.online
+        ckl_press(mut r, CK_REPEAT)
+        let second = ckl_command(ckl_serve(mut r, 6)?)?
+        assert second.idempotency_key == first.idempotency_key && second.id != first.id
+        assert second.payload == first.payload && second.expected_revision == first.expected_revision && first.expected_revision == .Some(6)
+        // The answer to the first try is not the answer to this one.
+        td_answer(.Accepted { id: first.id, revision: 6, scheduled_frame: .None })?
+        ckl_pass(mut r)?
+        assert r.page.state.flight.is_some()
+        td_answer(.Accepted { id: second.id, revision: 6, scheduled_frame: .None })?
+        assert ckl_serve(mut r, 6)?.is_empty() && r.page.state.flight.is_none() && r.page.state.doubt.is_none()
+    }
+}
+
+test "clock studio: silence is a doubt, and only a named refusal is certain" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = ckl_open(.Admin)?
+        ckl_press(mut r, CK_START)
+        let _ = ckl_command(ckl_serve(mut r, 5)?)?
+        r.now += CLOCK_LINK_COMMAND_MS
+        ckl_pass(mut r)?
+        assert r.page.data.online && r.page.state.flight.is_none() && r.page.state.doubt.is_some()
+        assert ckl_serve(mut r, 5)?.is_empty()
+    }
+    for (code, issue, wanted) in [("internal", "", ClockPageOutcome.Unknown), ("session_invalid", "", .Unknown), ("unavailable", "", .Unknown), ("revision_conflict", "", .Stale),
+        ("conflict", "clock_changed", .Stale), ("not_found", "unknown_clock", .Stale), ("conflict", "clock_exists", .Stale),
+        ("invalid_argument", "project_locked", .Refused { issue: "project_locked" }), ("permission_denied", "", .Refused { issue: "permission_denied" })] {
+        assert clock_link_outcome(ckl_rejected("a", code, issue)) == wanted
+    }
+}
+
+test "clock studio: a refusal never shows the server's own words" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = ckl_open(.Admin)?
+        ckl_press(mut r, CK_NEW)
+        clock_page_typed(mut r.page.state, ClockForm { name: "Kick-off" })
+        ckl_press(mut r, CK_SAVE)
+        let command = ckl_command(ckl_serve(mut r, 5)?)?
+        assert command.payload is .ProductionClock { operation } && operation is .Create { definition } && definition.clock == 3
+        td_answer(ckl_rejected(command.id, "invalid_argument", "project_locked"))?
+        ckl_pass(mut r)?
+        let hint = clock_page_hint(r.page.state, r.page.data)
+        assert hint == clock_page_reason("project_locked") && clock_page_unsaved(r.page.state)
+    }
+}
+
+test "clock studio: long shows are read in pages of one revision" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = ckl_new()
+        ckl_pass(mut r)?
+        td_hello(.Viewer)?
+        let all: Vec<freemix.protocol.ClockDeskRow> = []
+        for i in 0..70u64 { all.push(ckt_row(ckt_def(i + 1, "Clock ${i + 1}", .CountDown { preset_ms: 1_000 }), .Idle, 1_000)) }
+        let offsets: Vec<u64> = []
+        for _ in 0..8 {
+            ckl_pass(mut r)?
+            for message in td_sent()? {
+                let .ClockDeskRequest(ask) = message else { continue }
+                offsets.push(ask.offset)
+                // The show changes between the first two pages.
+                let revision: u64 = if offsets.len() == 1 { 5 } else { 6 }
+                let part: Vec<freemix.protocol.ClockDeskRow> = []
+                for i in ask.offset..std.num.min(ask.offset + 64, all.len()) { part.push(all[i].clone()) }
+                ckl_reply(ask.request_id, revision, ask.offset, all.len(), part)?
+            }
+            if offsets.len() == 2 { assert r.page.state.picture.is_none() }
+        }
+        assert offsets.len() >= 4 && offsets[0] == 0 && offsets[1] == 64 && offsets[2] == 0 && offsets[3] == 64
+        assert clock_page_rows(r.page.state).len() == 70
+    }
+}
+
+test "clock studio: a server without clocks and an unreadable answer say so" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = ckl_new()
+        ckl_pass(mut r)?
+        td_hello(.Admin)?
+        ckl_pass(mut r)?
+        for message in td_sent()? {
+            let .ClockDeskRequest(ask) = message else { continue }
+            clock_link_error(mut r.link, ask.request_id, "unavailable", r.now)
+        }
+        ckl_pass(mut r)?
+        assert r.page.data.problem.en.contains("no production clocks") && !r.page.data.problem.es.is_empty() && !clock_page_enabled(r.page.state, r.page.data, CK_NEW)
+        clock_link_unreadable(mut r.link, r.now)
+        ckl_pass(mut r)?
+        assert clock_page_hint(r.page.state, r.page.data).en.contains("cannot be read")
+        // It is asked again by itself and recovers.
+        r.now += CLOCK_LINK_REST_MS
+        assert ckl_serve(mut r, 5)?.is_empty() && r.page.data.problem.en.is_empty() && r.page.data.current
+    }
+}
+
+test "clock studio: the end of the page counts the last answers and names what stays unknown" {
+    let frames = std.sync.Channel.new<ClockLinkFrame>(CLOCK_FRAME_ROOM)
+    let jobs = std.sync.Channel.new<ClockLinkJob>(1)
+    let data = ckt_data(.Operator)
+    let m = ClockMount { state: ckt_state(data), data: data.clone() }
+    let m_order = ckt_press(mut m.state, data, CK_START)
+    clock_mount_send(mut m, m_order, jobs)
+    assert m.state.flight.is_some()
+    let _ = frames.try_send(ClockLinkFrame { data: data.clone(), answers: [ClockLinkAnswer { token: 1, outcome: .Accepted { revision: 6 } }].to_vec() })
+    assert clock_mount_end(mut m, frames) is .None
+
+    let n = ClockMount { state: ckt_state(data), data: data.clone() }
+    // The channel still holds the first job, so this one never leaves.
+    let n_order = ckt_press(mut n.state, data, CK_START)
+    clock_mount_send(mut n, n_order, jobs)
+    assert n.state.flight.is_none() && n.state.doubt.is_none() && n.state.warn
+    assert ckt_press(mut n.state, data, CK_START).is_some()
+    assert clock_mount_end(mut n, frames) is .Some(left) && left.en.contains("OUTCOME UNKNOWN: Start, clock 1") && left.es.contains("RESULTADO DESCONOCIDO")
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move frames)
+}

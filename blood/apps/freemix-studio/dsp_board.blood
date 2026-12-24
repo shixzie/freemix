@@ -1,0 +1,670 @@
+namespace freemix_studio_main
+
+// The Strip DSP page without AppKit (AU-005): the processing rack of one
+// strip, the draft of it, and the next command. Nothing is heard before Save.
+// The draft and its merging with other operators' edits are
+// `freemix.ui.DspDeskEditor`; here are the typed texts, the session and what a
+// control may do.
+//
+// A command whose outcome is unknown is a doubt. Nothing else is sent until
+// the operator settles it, and only the operator sends it again, with its
+// first key, so the server applies it at most once.
+
+priv const DB_FIRST: i64 = 2301
+priv const DB_REFRESH: i64 = 2301
+/// The whole rack in or out of the signal.
+priv const DB_RACK_ON: i64 = 2302
+priv const DB_SAVE: i64 = 2303
+priv const DB_DISCARD: i64 = 2304
+priv const DB_KEEP: i64 = 2305
+/// Moves values that cannot be saved into their range.
+priv const DB_REPAIR: i64 = 2306
+priv const DB_FLAT: i64 = 2307
+priv const DB_COPY: i64 = 2308
+priv const DB_PASTE: i64 = 2309
+priv const DB_REPEAT: i64 = 2310
+priv const DB_DISMISS: i64 = 2311
+/// For the menu, as is the switch of the chosen stage.
+priv const DB_STAGE_BACK: i64 = 2312
+priv const DB_STAGE_NEXT: i64 = 2313
+priv const DB_STAGE_SWITCH: i64 = 2314
+priv const DB_ROW: i64 = 2321
+priv const DB_ROW_ON: i64 = 2341
+priv const DB_LESS: i64 = 2361
+priv const DB_MORE: i64 = 2371
+priv const DB_LAST: i64 = 2399
+
+/// Delay, polarity, high-pass, EQ, its five bands, gate, expander, compressor
+/// and limiter: the order in which the sound passes.
+priv const DB_STAGES: u64 = 13
+priv const DB_BAND: u64 = 4
+/// Most numbers of one stage.
+priv const DB_FIELDS: u64 = 6
+
+/// Longer than the session's own limit, so that the page hears it from there.
+priv const DSP_BOARD_WAIT_MS: u64 = 12_000
+
+/// What the window's own session knows of the inputs.
+@derive(Eq)
+priv struct DspBoardStage { inputs: Vec<(u64, str)> = [] }
+
+priv fn dsp_board_stage(view: freemix.studio_admin.OutputView) -> DspBoardStage {
+    DspBoardStage { inputs: view.catalogue.map { row => (row.input.value, row.name.clone()) } }
+}
+
+/// What the page knows of its session.
+priv struct DspBoardData {
+    online: bool = false
+    /// Counts broken connections, so that a short break is not missed.
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    /// Why there is no session or no strip.
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    /// False while a change that is known of has not been read yet.
+    current: bool = false
+    /// The strip, at the newest revision that left it as it is.
+    message: Option<freemix.protocol.DspDeskMessage> = .None
+    /// An input that was asked for and is not in the show, or 0.
+    gone: u64 = 0
+    stage: DspBoardStage = DspBoardStage {}
+}
+
+/// Send it once, now. `again` is the operator's own repeat of an edit whose
+/// outcome is unknown: the token is that of the first time, and so is the key.
+@derive(Eq)
+priv struct DspBoardOperation { token: u64, command: freemix.protocol.DspDeskCommand, revision: u64, again: bool = false }
+
+@derive(Eq, Show)
+priv enum DspBoardOutcome {
+    Accepted { revision: u64 }
+    /// Nothing was done, because the show or the strip changed first.
+    Stale
+    /// `issue` is the daemon's code. Its message is never shown.
+    Refused { issue: str }
+    /// It never left this Mac.
+    Unsent
+    /// It may have been done.
+    Unknown
+}
+
+priv struct DspBoardFlight { operation: DspBoardOperation, server: freemix.protocol.ServerIdentity, at_ms: u64 }
+
+priv struct DspBoardDoubt { operation: DspBoardOperation, server: freemix.protocol.ServerIdentity }
+
+/// What the strip says about a doubt.
+@derive(Copy, Eq, Show)
+priv enum DspBoardVerdict { Reading, Untouched, Looks, Changed, Gone }
+
+/// A field as it was typed. The draft has the value once it is one.
+priv struct DspBoardTyped { field: freemix.ui.DspDeskField, text: str }
+
+/// What was on screen when a control was pressed.
+@derive(Copy, Eq)
+priv struct DspBoardSeen { input: u64 = 0, generation: u64 = 0, fingerprint: u32 = 0, stage: u64 = 0 }
+
+priv struct DspBoardState {
+    online: bool = false
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    now_ms: u64 = 0
+    // Never starts over: a token names a retry key.
+    tokens: u64 = 0
+    flight: Option<DspBoardFlight> = .None
+    doubt: Option<DspBoardDoubt> = .None
+
+    input: u64 = 0
+    stage: u64 = 0
+    editor: Option<freemix.ui.DspDeskEditor> = .None
+    typed: Vec<DspBoardTyped> = []
+    // A copied rack, for other strips of the same show.
+    clip: Option<freemix.protocol.DspDeskRack> = .None
+    note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    warn: bool = false
+}
+
+priv fn dsp_board_say(mut s: DspBoardState, en: str, es: str, warn: bool = true) {
+    s.note = freemix.ui.guide_text(en, es)
+    s.warn = warn
+}
+
+priv fn dsp_board_audio(role: Option<freemix.protocol.Role>) -> bool { if role is .Some(r) { r.allows_audio() } else { false } }
+
+// ---- Stages --------------------------------------------------------------
+
+/// The part of the rack that a stage is: see `DspDeskRack.part`.
+priv fn dsp_board_part(stage: u64) -> u64 {
+    match stage { 0 => 1, 1 => 2, 2 => 3, 3 => 4, 9 => 5, 10 => 6, 11 => 7, 12 => 8, _ => stage - DB_BAND + 9 }
+}
+
+priv fn dsp_board_fields(stage: u64) -> Vec<freemix.ui.DspDeskField> {
+    match stage {
+        0 => [freemix.ui.DspDeskField.DelayTime].to_vec(),
+        1 | 3 => [],
+        2 => [freemix.ui.DspDeskField.HighPassFrequency].to_vec(),
+        9 => [freemix.ui.DspDeskField.GateThreshold, .GateRange, .GateAttack, .GateHold, .GateRelease].to_vec(),
+        10 => [freemix.ui.DspDeskField.ExpanderThreshold, .ExpanderRatio, .ExpanderRange, .ExpanderAttack, .ExpanderRelease].to_vec(),
+        11 => [freemix.ui.DspDeskField.CompressorThreshold, .CompressorRatio, .CompressorKnee, .CompressorMakeup, .CompressorAttack, .CompressorRelease].to_vec(),
+        12 => [freemix.ui.DspDeskField.LimiterCeiling, .LimiterRelease].to_vec(),
+        _ => {
+            let band = stage - DB_BAND
+            [freemix.ui.DspDeskField.BandFrequency { band }, .BandGain { band }, .BandQ { band }].to_vec()
+        },
+    }
+}
+
+priv fn dsp_board_band(rack: freemix.protocol.DspDeskRack, stage: u64) -> Option<freemix.protocol.DspDeskBand> {
+    if stage < DB_BAND { return .None }
+    rack.bands.get_cloned(stage - DB_BAND)
+}
+
+/// Whether the stage's own switch is on. For polarity: whether it is inverted.
+priv fn dsp_board_on(rack: freemix.protocol.DspDeskRack, stage: u64) -> bool {
+    match stage {
+        0 => rack.delay_enabled, 1 => rack.invert_polarity, 2 => rack.high_pass_enabled, 3 => rack.eq_enabled,
+        9 => rack.gate.enabled, 10 => rack.expander.enabled, 11 => rack.compressor.enabled, 12 => rack.limiter.enabled,
+        _ => dsp_board_band(rack, stage) is .Some(b) && b.enabled,
+    }
+}
+
+/// The operation that turns the switch of a stage over.
+priv fn dsp_board_switch(rack: freemix.protocol.DspDeskRack, stage: u64) -> Option<freemix.protocol.DspDeskOperation> {
+    let on = !dsp_board_on(rack, stage)
+    let operation: freemix.protocol.DspDeskOperation = match stage {
+        0 => .Delay { enabled: on, delay_us: rack.delay_us },
+        1 => .Polarity { inverted: on },
+        2 => .HighPass { enabled: on, frequency_hz: rack.high_pass_hz },
+        3 => .Eq { enabled: on },
+        9 => .Gate { settings: freemix.protocol.DspDeskGate { enabled: on, ..rack.gate } },
+        10 => .Expander { settings: freemix.protocol.DspDeskExpander { enabled: on, ..rack.expander } },
+        11 => .Compressor { settings: freemix.protocol.DspDeskCompressor { enabled: on, ..rack.compressor } },
+        12 => .Limiter { settings: freemix.protocol.DspDeskLimiter { enabled: on, ..rack.limiter } },
+        _ => {
+            let .Some(band) = dsp_board_band(rack, stage) else { return .None }
+            .Band { band: (stage - DB_BAND).to_u32(), settings: freemix.protocol.DspDeskBand { enabled: on, ..band } }
+        },
+    }
+    .Some(operation)
+}
+
+// ---- Numbers -------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum DspBoardUnit { Level, Time, Hertz, Ratio, Quality }
+
+priv fn dsp_board_unit(field: freemix.ui.DspDeskField) -> DspBoardUnit {
+    match field {
+        .HighPassFrequency | .BandFrequency { .. } => .Hertz,
+        .BandQ { .. } => .Quality,
+        .ExpanderRatio | .CompressorRatio => .Ratio,
+        .BandGain { .. } | .GateThreshold | .GateRange | .ExpanderThreshold | .ExpanderRange | .CompressorThreshold | .CompressorKnee
+            | .CompressorMakeup | .LimiterCeiling => .Level,
+        _ => .Time,
+    }
+}
+
+/// Everything but hertz is kept in thousandths of what is shown.
+priv fn dsp_board_places(field: freemix.ui.DspDeskField) -> u64 { if dsp_board_unit(field) == .Hertz { 0 } else { 3 } }
+
+priv fn dsp_board_number(field: freemix.ui.DspDeskField, value: i64) -> str { designer_decimal(value, dsp_board_places(field)) }
+
+/// The value of a text, if it is one that the field can have.
+priv fn dsp_board_parse(field: freemix.ui.DspDeskField, text: str) -> Option<i64> {
+    let value = designer_parse(text, dsp_board_places(field))?
+    let range = field.range()
+    if value < range.0 || value > range.1 { .None } else { .Some(value) }
+}
+
+/// Half a decibel, or about a tenth of the value for what is heard in ratios.
+priv fn dsp_board_step(field: freemix.ui.DspDeskField, value: i64) -> i64 {
+    let least: i64 = match dsp_board_unit(field) { .Level => return 500, .Time | .Ratio => 100, .Hertz => 1, .Quality => 10 }
+    let step: i64 = 1
+    while step * 100 <= value { step *= 10 }
+    std.num.max(least, step)
+}
+
+priv fn dsp_board_typed_at(s: DspBoardState, field: freemix.ui.DspDeskField) -> Option<str> {
+    for t in s.typed { if t.field == field { return .Some(t.text.clone()) } }
+    .None
+}
+
+/// What the field of a number holds.
+priv fn dsp_board_text(s: DspBoardState, field: freemix.ui.DspDeskField) -> str {
+    let .Some(editor) = s.editor else { return "" }
+    let .Some(value) = field.read(editor.draft) else { return "" }
+    if dsp_board_typed_at(s, field) is .Some(text) {
+        let typed = dsp_board_parse(field, text)
+        // What was typed stays as it is while it says the same, or nothing.
+        if typed.is_none() || typed == .Some(value) { return text }
+    }
+    dsp_board_number(field, value)
+}
+
+/// The first typed text that is no value of its field.
+priv fn dsp_board_bad(s: DspBoardState) -> Option<freemix.ui.DspDeskField> {
+    for t in s.typed { if dsp_board_parse(t.field, t.text).is_none() { return .Some(t.field) } }
+    .None
+}
+
+priv fn dsp_board_untype(mut s: DspBoardState, field: freemix.ui.DspDeskField) { s.typed = s.typed.filter { t => t.field != field } }
+
+// ---- The draft -----------------------------------------------------------
+
+/// Why the draft cannot be changed, or "". It can be while a command is out
+/// and while there is no connection.
+priv fn dsp_board_fixed(s: DspBoardState) -> freemix.ui.GuideText {
+    if s.role.is_some() && !dsp_board_audio(s.role) { return dsp_board_reason("permission_denied") }
+    let .Some(editor) = s.editor else { return freemix.ui.guide_text("Reading the strip.", "Leyendo el canal.") }
+    if editor.state.locked { return dsp_board_reason("input_locked") }
+    freemix.ui.guide_text("", "")
+}
+
+priv fn dsp_board_put(mut s: DspBoardState, next: Result<freemix.ui.DspDeskEditor, freemix.ui.DspDeskFault>) -> bool {
+    match next {
+        .Ok(editor) => {
+            s.editor = .Some(editor.clone())
+            return true
+        }
+        .Err(.Locked) => {
+            let why = dsp_board_reason("input_locked")
+            dsp_board_say(mut s, why.en, why.es)
+        }
+        .Err(.Invalid) => dsp_board_say(mut s, "This stage holds a value that cannot be saved. Press Repair first.", "Esta etapa tiene un valor que no se puede guardar. Pulsa antes Reparar."),
+    }
+    false
+}
+
+/// Takes what was typed for a number.
+priv fn dsp_board_type(mut s: DspBoardState, field: freemix.ui.DspDeskField, text: str) {
+    if text == dsp_board_text(s, field) { return }
+    if text == "\n" { return dsp_board_say(mut s, "This text is too long.", "El texto es demasiado largo.") }
+    if !dsp_board_fixed(s).en.is_empty() { return }
+    let .Some(editor) = s.editor.clone() else { return }
+    dsp_board_untype(mut s, field)
+    s.typed.push(DspBoardTyped { field, text: text.clone() })
+    if dsp_board_parse(field, text) is .Some(value) { let _ = dsp_board_put(mut s, editor.set(field, value)) }
+}
+
+/// Gives the chosen EQ band another shape.
+priv fn dsp_board_shape(mut s: DspBoardState, kind: freemix.protocol.DspDeskBandKind) {
+    if !dsp_board_fixed(s).en.is_empty() { return }
+    let .Some(editor) = s.editor.clone() else { return }
+    let .Some(band) = dsp_board_band(editor.draft, s.stage) else { return }
+    if band.kind == kind { return }
+    let settings = freemix.protocol.DspDeskBand { kind, ..band }
+    let _ = dsp_board_put(mut s, editor.edit(.Band { band: (s.stage - DB_BAND).to_u32(), settings }))
+}
+
+/// Whether closing the window or leaving the strip would lose something.
+priv fn dsp_board_unsaved(s: DspBoardState) -> bool {
+    s.editor is .Some(editor) && (editor.is_dirty() || dsp_board_bad(s).is_some())
+}
+
+/// Whether the outcome of a change is not known yet.
+priv fn dsp_board_unsettled(s: DspBoardState) -> bool { s.flight.is_some() || s.doubt.is_some() }
+
+/// Whether the draft of a part, by its number in the rack, is not saved.
+priv fn dsp_board_changed(s: DspBoardState, part: u64) -> bool {
+    s.editor is .Some(editor) && editor.draft.part(part) != editor.state.rack.part(part)
+}
+
+/// Shows another strip. Refused while this one has something to settle.
+priv fn dsp_board_choose(mut s: DspBoardState, input: u64) {
+    if input == s.input || input == 0 { return }
+    if dsp_board_unsettled(s) { return dsp_board_say(mut s, "The last change of this strip is not settled yet.", "El último cambio de este canal aún no está resuelto.") }
+    if dsp_board_unsaved(s) { return dsp_board_say(mut s, "This strip has unsaved changes. Save or discard them first.", "Este canal tiene cambios sin guardar. Guárdalos o descártalos antes.") }
+    s.input = input
+    s.editor = .None
+    s.typed.clear()
+    dsp_board_say(mut s, "", "")
+}
+
+priv fn dsp_board_seen(s: DspBoardState) -> DspBoardSeen {
+    let .Some(editor) = s.editor else { return DspBoardSeen { input: s.input, stage: s.stage } }
+    DspBoardSeen { input: s.input, generation: editor.state.generation, fingerprint: editor.state.fingerprint, stage: s.stage }
+}
+
+// ---- Following the session -----------------------------------------------
+
+priv fn dsp_board_home(a: freemix.protocol.ServerIdentity, b: freemix.protocol.ServerIdentity) -> bool {
+    a.engine_id == b.engine_id && a.project_id == b.project_id && a.log_id == b.log_id
+}
+
+// Everything the server said, and all that was made of it.
+priv fn dsp_board_blank(mut s: DspBoardState) {
+    s.input = 0
+    s.editor = .None
+    s.typed.clear()
+    s.clip = .None
+}
+
+priv fn dsp_board_unsure(mut s: DspBoardState) {
+    let .Some(flight) = s.flight.take() else { return }
+    s.doubt = .Some(DspBoardDoubt { operation: flight.operation.clone(), server: flight.server.clone() })
+    dsp_board_say(mut s, "", "")
+}
+
+// Takes a reading of the chosen strip. Taking it twice changes nothing.
+priv fn dsp_board_take(mut s: DspBoardState, message: freemix.protocol.DspDeskMessage) {
+    let .Some(editor) = s.editor.clone() else {
+        s.editor = .Some(freemix.ui.DspDeskEditor.open(message))
+        return
+    }
+    if editor.server != message.server {
+        if !dsp_board_home(editor.server, message.server) {
+            // Numbers of another show mean nothing in this one.
+            let lost = dsp_board_unsaved(s)
+            dsp_board_blank(mut s)
+            if lost { dsp_board_say(mut s, "This is another show now, so the unsaved changes were dropped.", "Es otro proyecto, así que se descartaron los cambios sin guardar.") }
+            return
+        }
+        // The same show after a restart.
+        editor.server = message.server.clone()
+        editor.revision = std.num.min(editor.revision, message.revision)
+    }
+    let next = editor.observe(message)
+    if next.conflict && !editor.conflict {
+        if next.state.generation != editor.state.generation {
+            dsp_board_say(mut s, "This input was replaced. Keep your changes for the new one, or discard them.", "Esta entrada se reemplazó. Conserva tus cambios para la nueva o descártalos.")
+        } else {
+            dsp_board_say(mut s, "Someone changed the same stage. Keep yours or discard it.", "Alguien cambió la misma etapa. Conserva la tuya o descártala.")
+        }
+    } else if next.state.rack != editor.state.rack {
+        dsp_board_say(mut s, "Someone changed this strip. The new values are shown.", "Alguien cambió este canal. Se muestran los valores nuevos.", false)
+    }
+    s.editor = .Some(next)
+}
+
+// The strip is not in the show any more.
+priv fn dsp_board_lose(mut s: DspBoardState) {
+    let lost = dsp_board_unsaved(s)
+    s.editor = .None
+    s.typed.clear()
+    // A doubt is told what became of the strip first.
+    if dsp_board_unsettled(s) { return }
+    s.input = 0
+    if lost { dsp_board_say(mut s, "This input left the show, so its unsaved changes were dropped.", "Esta entrada ya no está en el proyecto; se descartaron sus cambios sin guardar.") }
+    else { dsp_board_say(mut s, "This input is no longer in the show.", "Esta entrada ya no está en el proyecto.") }
+}
+
+/// Follows the session. Call once per pass, before anything else.
+priv fn dsp_board_sync(mut s: DspBoardState, data: DspBoardData, now_ms: u64) {
+    s.now_ms = now_ms
+    if s.epoch != data.epoch || (s.online && !data.online) { dsp_board_unsure(mut s) }
+    s.online = data.online
+    s.epoch = data.epoch
+    if data.role.is_some() && data.role != s.role {
+        s.role = data.role
+        if !dsp_board_audio(data.role) {
+            // Whoever may not read the racks keeps nothing of them here.
+            dsp_board_blank(mut s)
+            s.flight = .None
+            s.doubt = .None
+            dsp_board_say(mut s, "", "")
+        }
+    }
+    if s.flight is .Some(flight) && now_ms.saturating_sub(flight.at_ms) >= DSP_BOARD_WAIT_MS { dsp_board_unsure(mut s) }
+    if s.role.is_some() && !dsp_board_audio(s.role) { return }
+    if s.input != 0 && data.gone == s.input { dsp_board_lose(mut s) }
+    if s.input == 0 {
+        for row in data.stage.inputs {
+            if row.0 != data.gone {
+                s.input = row.0
+                break
+            }
+        }
+    }
+    // While offline the last strip stays on screen, and its draft can change.
+    if data.message is .Some(message) && dsp_board_audio(s.role) && message.state.input.value == s.input && s.input != 0 { dsp_board_take(mut s, message) }
+}
+
+// ---- Doubt ---------------------------------------------------------------
+
+priv fn dsp_board_verdict(s: DspBoardState, data: DspBoardData) -> DspBoardVerdict {
+    let .Some(doubt) = s.doubt else { return .Reading }
+    let command = doubt.operation.command
+    if !data.online { return .Reading }
+    if data.gone == command.input.value { return .Gone }
+    if !data.current { return .Reading }
+    let .Some(message) = data.message else { return .Reading }
+    if !dsp_board_home(message.server, doubt.server) { return .Gone }
+    if message.state.input != command.input { return .Reading }
+    if message.state.generation != command.generation { return .Gone }
+    if message.state.fingerprint == command.fingerprint { return .Untouched }
+    if message.state.rack.with(command.operation) == message.state.rack { .Looks } else { .Changed }
+}
+
+/// Why the edit in doubt cannot be repeated, or "".
+priv fn dsp_board_unrepeatable(s: DspBoardState, data: DspBoardData) -> freemix.ui.GuideText {
+    if s.doubt.is_none() { return freemix.ui.guide_text("There is nothing to repeat.", "No hay nada que repetir.") }
+    match dsp_board_verdict(s, data) {
+        .Reading => freemix.ui.guide_text("Reading the strip first.", "Antes se lee el canal."),
+        .Gone => freemix.ui.guide_text("The show or the input was replaced. Dismiss this change.", "El proyecto o la entrada se reemplazó. Olvida este cambio."),
+        _ => freemix.ui.guide_text("", ""),
+    }
+}
+
+// ---- Commands ------------------------------------------------------------
+
+/// Why no command can be sent now, or "".
+priv fn dsp_board_blocked(s: DspBoardState, data: DspBoardData) -> freemix.ui.GuideText {
+    if data.role.is_some() && !dsp_board_audio(data.role) { return freemix.ui.guide_text("Strip processing needs the audio, operator or admin role.", "El procesado requiere el rol de audio, operador o administrador.") }
+    if !data.online {
+        return if data.problem.en.is_empty() { freemix.ui.guide_text("Waiting for the server.", "Esperando al servidor.") } else { data.problem.clone() }
+    }
+    if s.flight.is_some() { return freemix.ui.guide_text("Waiting for the last change.", "Esperando el último cambio.") }
+    if s.doubt.is_some() { return freemix.ui.guide_text("Repeat or dismiss the last change first.", "Repite u olvida antes el último cambio.") }
+    if !data.problem.en.is_empty() { return data.problem.clone() }
+    if s.input == 0 { return freemix.ui.guide_text("The show has no inputs.", "El proyecto no tiene entradas.") }
+    if !data.current || s.editor.is_none() { return freemix.ui.guide_text("Reading the strip.", "Leyendo el canal.") }
+    dsp_board_fixed(s)
+}
+
+/// The one command that saves the draft, or why there is none.
+priv fn dsp_board_plan(s: DspBoardState, data: DspBoardData) -> Result<freemix.protocol.DspDeskCommand, freemix.ui.GuideText> {
+    let why = dsp_board_blocked(s, data)
+    if !why.en.is_empty() { return .Err(why) }
+    let .Some(editor) = s.editor else { return .Err(why) }
+    if dsp_board_bad(s) is .Some(field) { return .Err(dsp_board_limits(field)) }
+    if !editor.is_dirty() { return .Err(freemix.ui.guide_text("There are no unsaved changes.", "No hay cambios sin guardar.")) }
+    if editor.conflict { return .Err(freemix.ui.guide_text("The strip changed since you began. Keep yours or discard it.", "El canal cambió desde que empezaste. Conserva lo tuyo o descártalo.")) }
+    // Also a stage that nobody touched: the server refuses the rack for it.
+    if (try editor.draft.validate()).is_err() { return .Err(dsp_board_reason("live_dsp_unsupported")) }
+    let .Some(command) = editor.command() else { return .Err(dsp_board_reason("out_of_range")) }
+    .Ok(command)
+}
+
+/// The number that a step button moves, if the chosen stage has it.
+priv fn dsp_board_stepped(s: DspBoardState, tag: i64) -> Option<freemix.ui.DspDeskField> {
+    let at: i64 = if tag >= DB_MORE { tag - DB_MORE } else { tag - DB_LESS }
+    if at < 0 || at >= DB_FIELDS.to_i64() { return .None }
+    dsp_board_fields(s.stage).get_cloned(at.to_u64())
+}
+
+priv fn dsp_board_in(tag: i64, first: i64, count: u64) -> bool { tag >= first && tag < first + count.to_i64() }
+
+/// Why a control does nothing now, or "" while it does.
+priv fn dsp_board_off(s: DspBoardState, data: DspBoardData, tag: i64) -> freemix.ui.GuideText {
+    let on = freemix.ui.guide_text("", "")
+    if tag == DB_REFRESH { return if s.role.is_some() && !dsp_board_audio(s.role) && data.online { dsp_board_reason("permission_denied") } else { on } }
+    if tag == DB_REPEAT { return if s.flight.is_some() { dsp_board_blocked(s, data) } else { dsp_board_unrepeatable(s, data) } }
+    if tag == DB_DISMISS {
+        if s.doubt.is_none() { return freemix.ui.guide_text("No change is in doubt.", "Ningún cambio está en duda.") }
+        return if dsp_board_verdict(s, data) == .Reading { freemix.ui.guide_text("Reading the strip first.", "Antes se lee el canal.") } else { on }
+    }
+    let .Some(editor) = s.editor else {
+        let why = dsp_board_blocked(s, data)
+        return if why.en.is_empty() { freemix.ui.guide_text("Reading the strip.", "Leyendo el canal.") } else { why }
+    }
+    if dsp_board_in(tag, DB_ROW, DB_STAGES) { return on }
+    match tag {
+        DB_STAGE_BACK => return if s.stage > 0 { on } else { freemix.ui.guide_text("This is the first stage.", "Esta es la primera etapa.") },
+        DB_STAGE_NEXT => return if s.stage + 1 < DB_STAGES { on } else { freemix.ui.guide_text("This is the last stage.", "Esta es la última etapa.") },
+        DB_SAVE => return if dsp_board_plan(s, data) is .Err(why) { why.clone() } else { on },
+        DB_DISCARD => {
+            // A command that is out was made of this draft.
+            if s.flight.is_some() { return freemix.ui.guide_text("Waiting for the last change.", "Esperando el último cambio.") }
+            return if dsp_board_unsaved(s) { on } else { freemix.ui.guide_text("There are no unsaved changes.", "No hay cambios sin guardar.") }
+        }
+        DB_KEEP => {
+            if !editor.conflict { return freemix.ui.guide_text("Your changes have no conflict.", "Tus cambios no tienen ningún conflicto.") }
+            return if data.current { on } else { freemix.ui.guide_text("Reading the strip first.", "Antes se lee el canal.") }
+        }
+        DB_COPY => return if dsp_board_bad(s) is .Some(field) { dsp_board_limits(field) }
+            else if (try editor.draft.validate()).is_err() { dsp_board_reason("live_dsp_unsupported") } else { on },
+        _ => {}
+    }
+    let why = dsp_board_fixed(s)
+    if !why.en.is_empty() { return why }
+    match tag {
+        DB_REPAIR => return if (try editor.draft.validate()).is_err() { on } else { freemix.ui.guide_text("Every value is in range.", "Todos los valores están en su rango.") },
+        DB_PASTE => return if s.clip.is_some() { on } else { freemix.ui.guide_text("Copy the processing of a strip first.", "Copia antes el procesado de un canal.") },
+        DB_RACK_ON | DB_FLAT | DB_STAGE_SWITCH => return on,
+        _ => {}
+    }
+    if dsp_board_in(tag, DB_ROW_ON, DB_STAGES) { return on }
+    if (dsp_board_in(tag, DB_LESS, DB_FIELDS) || dsp_board_in(tag, DB_MORE, DB_FIELDS)) && dsp_board_stepped(s, tag).is_some() { return on }
+    freemix.ui.guide_text("This stage has no such value.", "Esta etapa no tiene ese valor.")
+}
+
+/// Whether a control does something now.
+priv fn dsp_board_enabled(s: DspBoardState, data: DspBoardData, tag: i64) -> bool { dsp_board_off(s, data, tag).en.is_empty() }
+
+priv fn dsp_board_launch(mut s: DspBoardState, operation: DspBoardOperation, server: freemix.protocol.ServerIdentity) -> Option<DspBoardOperation> {
+    s.flight = .Some(DspBoardFlight { operation: operation.clone(), server: server.clone(), at_ms: s.now_ms })
+    .Some(operation.clone())
+}
+
+// Texts that are values say nothing more than the draft. Others stay, so that
+// Save goes on naming them.
+priv fn dsp_board_tidy(mut s: DspBoardState) { s.typed = s.typed.filter { t => dsp_board_parse(t.field, t.text).is_none() } }
+
+// Controls that only change what is shown or drafted here.
+priv fn dsp_board_local(mut s: DspBoardState, editor: freemix.ui.DspDeskEditor, tag: i64) {
+    if dsp_board_in(tag, DB_ROW, DB_STAGES) || tag == DB_STAGE_BACK || tag == DB_STAGE_NEXT {
+        s.stage = if tag == DB_STAGE_BACK { s.stage - 1 } else if tag == DB_STAGE_NEXT { s.stage + 1 } else { (tag - DB_ROW).to_u64() }
+        dsp_board_tidy(mut s)
+        return
+    }
+    if dsp_board_in(tag, DB_ROW_ON, DB_STAGES) || tag == DB_STAGE_SWITCH {
+        let stage = if tag == DB_STAGE_SWITCH { s.stage } else { (tag - DB_ROW_ON).to_u64() }
+        if dsp_board_switch(editor.draft, stage) is .Some(operation) { let _ = dsp_board_put(mut s, editor.edit(operation)) }
+        return
+    }
+    if dsp_board_in(tag, DB_LESS, DB_FIELDS) || dsp_board_in(tag, DB_MORE, DB_FIELDS) {
+        let .Some(field) = dsp_board_stepped(s, tag) else { return }
+        let .Some(value) = field.read(editor.draft) else { return }
+        let step = dsp_board_step(field, value)
+        dsp_board_untype(mut s, field)
+        let _ = dsp_board_put(mut s, editor.set(field, if tag >= DB_MORE { value + step } else { value - step }))
+        return
+    }
+    match tag {
+        DB_RACK_ON => { let _ = dsp_board_put(mut s, editor.edit(.Bypass { bypass: !editor.draft.bypass })) }
+        DB_DISCARD => {
+            s.typed.clear()
+            s.editor = .Some(editor.reload())
+        }
+        DB_KEEP => {
+            s.editor = .Some(editor.keep())
+            dsp_board_say(mut s, "Your changes now replace those on the server. Save sends them.", "Tus cambios reemplazarán los del servidor. Guardar los envía.", false)
+        }
+        DB_REPAIR => if dsp_board_put(mut s, editor.repair()) {
+            dsp_board_say(mut s, "Values out of range were moved to the nearest one. Save sends them.", "Los valores fuera de rango pasaron al más cercano. Guardar los envía.", false)
+        },
+        DB_FLAT => if dsp_board_put(mut s, editor.edit(.Rack { rack: freemix.protocol.DspDeskRack.neutral() })) { s.typed.clear() },
+        DB_COPY => {
+            s.clip = .Some(editor.draft.clone())
+            dsp_board_say(mut s, "Copied. Choose another strip and press Paste.", "Copiado. Elige otro canal y pulsa Pegar.", false)
+        }
+        DB_PASTE => if s.clip.clone() is .Some(rack) && dsp_board_put(mut s, editor.edit(.Rack { rack })) { s.typed.clear() },
+        _ => {}
+    }
+}
+
+/// Presses a control of the picture the operator saw. If the strip is now
+/// another one, nothing is done. Perform the result at once. Refresh is the
+/// host's to do.
+priv fn dsp_board_press(mut s: DspBoardState, data: DspBoardData, tag: i64, seen: DspBoardSeen) -> Option<DspBoardOperation> {
+    if tag == DB_REFRESH { return .None }
+    if tag != DB_REPEAT && tag != DB_DISMISS && tag != DB_DISCARD && seen != dsp_board_seen(s) {
+        dsp_board_say(mut s, "The strip changed. Look again before pressing.", "El canal cambió. Revisa antes de pulsar.")
+        return .None
+    }
+    let why = dsp_board_off(s, data, tag)
+    if !why.en.is_empty() {
+        dsp_board_say(mut s, why.en, why.es)
+        return .None
+    }
+    dsp_board_say(mut s, "", "")
+    if tag == DB_REPEAT {
+        let .Some(doubt) = s.doubt.take() else { return .None }
+        return dsp_board_launch(mut s, DspBoardOperation { again: true, ..doubt.operation.clone() }, doubt.server)
+    }
+    if tag == DB_DISMISS {
+        s.doubt = .None
+        return .None
+    }
+    let .Some(editor) = s.editor.clone() else { return .None }
+    if tag != DB_SAVE {
+        dsp_board_local(mut s, editor, tag)
+        return .None
+    }
+    let .Ok(command) = dsp_board_plan(s, data) else { return .None }
+    dsp_board_tidy(mut s)
+    s.tokens += 1
+    let token = s.tokens
+    dsp_board_launch(mut s, DspBoardOperation { token, command, revision: editor.revision }, editor.server)
+}
+
+// ---- Answers -------------------------------------------------------------
+
+// The strip has the edit now. What was drafted since then is still a draft of
+// it, and no conflict with it.
+priv fn dsp_board_accept(mut s: DspBoardState, command: freemix.protocol.DspDeskCommand, revision: u64) {
+    let .Some(editor) = s.editor.clone() else { return }
+    if editor.state.input != command.input { return }
+    editor.state.rack = editor.state.rack.with(command.operation)
+    // Older readings are without the edit.
+    editor.revision = std.num.max(editor.revision, revision)
+    s.editor = .Some(editor)
+}
+
+/// Reports what became of an operation. False: late or unknown.
+priv fn dsp_board_answer(mut s: DspBoardState, token: u64, outcome: DspBoardOutcome) -> bool {
+    let .Some(held) = s.flight else { return false }
+    if held.operation.token != token { return false }
+    if outcome == .Unknown {
+        dsp_board_unsure(mut s)
+        return true
+    }
+    let .Some(flight) = s.flight.take() else { return false }
+    let again = flight.operation.again
+    match outcome {
+        .Accepted { revision } => {
+            // The receipt of a repeat is that of the first time, and others may
+            // have changed the strip since. The next reading tells.
+            if !again { dsp_board_accept(mut s, flight.operation.command, revision) }
+            dsp_board_say(mut s, "Saved. Undo takes it back.", "Guardado. Deshacer lo revierte.", false)
+        }
+        .Stale => if again {
+            dsp_board_say(mut s, "The server did not make this change: the show has moved on. Look before you save again.",
+                "El servidor no hizo este cambio: el proyecto avanzó. Revisa antes de volver a guardar.")
+        } else {
+            dsp_board_say(mut s, "The strip changed first, so nothing was saved. Look again.", "El canal cambió antes, así que no se guardó nada. Revísalo.")
+        },
+        .Refused { issue } => {
+            // Refused at the door, which says nothing about the first time.
+            if again && (issue == "resource_exhausted" || issue == "permission_denied" || issue == "forbidden") {
+                s.doubt = .Some(DspBoardDoubt { operation: flight.operation.clone(), server: flight.server.clone() })
+            }
+            let why = dsp_board_reason(issue)
+            dsp_board_say(mut s, why.en, why.es)
+        }
+        .Unsent => {
+            if again { s.doubt = .Some(DspBoardDoubt { operation: flight.operation.clone(), server: flight.server.clone() }) }
+            dsp_board_say(mut s, "Not sent. Your changes are still here. Try again.", "No se envió. Tus cambios siguen aquí. Inténtalo otra vez.")
+        }
+        .Unknown => {}
+    }
+    true
+}

@@ -257,7 +257,8 @@ pub fn run_output_command(command: OutputCommand, control: Option<freemix.studio
         .Routing(.Displays) => return StudioRunResult { exit_code: 0, stdout: "Revision ${view.revision}\n${freemix.routing.displays_text(view.displays, view.signals)}", stderr: "" },
         .Routing(.Routes) => return StudioRunResult { exit_code: 0, stdout: route_choices(view), stderr: "" },
         .Routing(.Catalogue) => {
-            let text = freemix.routing.catalogue_text(view.catalogue, view.input_categories)
+            let text = freemix.routing.catalogue_text(view.catalogue, view.input_categories, view.frozen_inputs.map { id => input_wire(id) },
+                view.freezes.clone())
             return StudioRunResult { exit_code: 0, stdout: "Revision ${view.revision}\n${text}", stderr: "" }
         }
         .Routing(.Shortcuts) => return StudioRunResult {

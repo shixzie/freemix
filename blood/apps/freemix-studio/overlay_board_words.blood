@@ -1,0 +1,458 @@
+namespace freemix_studio_main
+
+// What the Overlays page says, in every language of the window. Names of inputs
+// are the show's own and are not translated. The daemon's messages are never
+// shown, only sentences for its codes.
+
+priv fn ob_reading() -> freemix.ui.GuideText { ob_text("Reading the overlay channels.", "Leyendo los canales de superposición.") }
+
+priv fn ob_waiting() -> freemix.ui.GuideText { ob_text("Waiting for the last change.", "Esperando el último cambio.") }
+
+priv fn ob_not_now() -> freemix.ui.GuideText { ob_text("Not available now.", "No disponible ahora.") }
+
+priv fn ob_padlocked() -> freemix.ui.GuideText { ob_text("A padlock holds the settings of this channel.", "Un candado protege los ajustes de este canal.") }
+
+priv fn ob_needs_reader() -> freemix.ui.GuideText { ob_text("Overlays need the graphics, operator or admin role.", "Las superposiciones requieren el rol de gráficos, operador o administrador.") }
+
+priv fn ob_needs_player() -> freemix.ui.GuideText { ob_text("Only an operator or administrator can play overlays.", "Solo un operador o administrador puede sacar superposiciones.") }
+
+priv fn ob_needs_editor() -> freemix.ui.GuideText { ob_text("Only graphics or an administrator can change these settings.", "Solo gráficos o un administrador puede cambiar estos ajustes.") }
+
+priv fn ob_clash_text() -> freemix.ui.GuideText { ob_text("Somebody else changed these settings. Keep yours or discard them.", "Otra persona cambió estos ajustes. Conserva los tuyos o descártalos.") }
+
+priv fn ob_moved_on() -> freemix.ui.GuideText { ob_text("The channel changed. Look again before pressing.", "El canal cambió. Revisa antes de pulsar.") }
+
+priv fn ob_no_outputs() -> freemix.ui.GuideText { ob_text("The show has no outputs.", "El proyecto no tiene salidas.") }
+
+/// For a refusal code or a field's issue code.
+priv fn ob_reason(issue: str) -> freemix.ui.GuideText {
+    match issue {
+        "permission_denied" | "forbidden" => ob_text("Your role may not do this.", "Tu rol no lo permite."),
+        "project_locked" => ob_text("The project's padlock is closed.", "El candado del proyecto está cerrado."),
+        "input_locked" => ob_text("The padlock of the input on this channel is closed.", "El candado de la entrada de este canal está cerrado."),
+        "revision_conflict" | "missing_revision" => ob_text("The show changed first, so nothing was done. Look again.", "El proyecto cambió antes, así que no se hizo nada. Revísalo."),
+        "input_changed" => ob_text("The input was replaced or reopened first. Look again.", "La entrada se reemplazó o reabrió antes. Revísala."),
+        "queue_changed" => ob_text("The queue changed first, so nothing was done. Look again.", "La cola cambió antes, así que no se hizo nada. Revísala."),
+        "unknown_input" => ob_text("The input is no longer there.", "La entrada ya no está."),
+        "unknown_output" => ob_text("The output is no longer there.", "La salida ya no está."),
+        "input_closed" => ob_text("The input is closed. Reopen it first.", "La entrada está cerrada. Ábrela antes."),
+        "already_on_air" => ob_text("The channel already shows this input.", "El canal ya muestra esta entrada."),
+        "title_on_air" => ob_text("This title is on another overlay channel. Take it off there first.", "Este título está en otro canal. Quítalo antes de allí."),
+        "overlay_off" => ob_text("This channel is off.", "Este canal está apagado."),
+        "overlay_queue_empty" => ob_text("The queue of this channel is empty.", "La cola de este canal está vacía."),
+        "overlay_queue_full" => ob_text("The queue is full. It holds 64 entries.", "La cola está llena. Admite 64 entradas."),
+        "out_of_range" | "invalid_channel" | "invalid_overlay_desk_command" => ob_text("The server does not take this value.", "El servidor no admite este valor."),
+        "resource_exhausted" => ob_text("Too many commands. Wait a moment.", "Demasiadas órdenes. Espera un momento."),
+        "unavailable" => ob_text("The server cannot do this now.", "El servidor no puede hacerlo ahora."),
+        _ => ob_text("The server refused this change.", "El servidor rechazó este cambio."),
+    }
+}
+
+/// For the sentences of `freemix.ui.overlay_desk_send`.
+priv fn ob_desk_reason(text: str) -> freemix.ui.GuideText {
+    match text {
+        "the input is closed; reopen it first" => ob_reason("input_closed"),
+        "the input no longer exists" => ob_reason("unknown_input"),
+        "the queue of this channel is not open" => ob_reading(),
+        "the queue has no such place" => ob_text("The queue has no such place.", "La cola no tiene ese lugar."),
+        "a padlock holds the settings of this channel" => ob_padlocked(),
+        "the channel already shows this input" => ob_reason("already_on_air"),
+        "the channel is off; take the input instead" => ob_text("This channel is off. Take the input instead.", "Este canal está apagado. Saca la entrada al aire."),
+        "this overlay channel is already off" => ob_text("This channel is already off.", "Este canal ya está apagado."),
+        "this overlay queue is empty" => ob_reason("overlay_queue_empty"),
+        "the next input is closed; reopen it first" => ob_text("The next input is closed. Reopen it or remove it from the queue.", "La siguiente entrada está cerrada. Ábrela o quítala de la cola."),
+        "the outputs are not read yet" => ob_text("Reading the outputs.", "Leyendo las salidas."),
+        "the output no longer exists" => ob_reason("unknown_output"),
+        "the output already has this setting" => ob_text("The output already has this setting.", "La salida ya tiene este ajuste."),
+        "the overlay queue is full" => ob_reason("overlay_queue_full"),
+        _ => ob_not_now(),
+    }
+}
+
+/// For why the channels cannot be read: a sentence of `OverlayDeskSync`, or the
+/// daemon's code.
+priv fn ob_read_problem(text: str) -> freemix.ui.GuideText {
+    match text {
+        "" => ob_fine(),
+        "The daemon did not answer the overlay request in time." => ob_text("The server did not answer in time. Trying again.", "El servidor no respondió a tiempo. Reintentando."),
+        "The overlays are ahead of the show." => ob_text("The show is behind its overlays. Trying again.", "El proyecto va por detrás de sus superposiciones. Reintentando."),
+        "The daemon sent overlays Studio cannot use." => ob_text("The server's overlay report cannot be read. Trying again.", "No se puede leer el informe del servidor. Reintentando."),
+        "permission_denied" => ob_needs_reader(),
+        "resource_exhausted" => ob_reason("resource_exhausted"),
+        _ => ob_text("The server cannot report its overlays.", "El servidor no puede informar de sus superposiciones."),
+    }
+}
+
+// ---- Fixed words ---------------------------------------------------------
+
+priv const OB_KINDS: [freemix.protocol.OverlayTransitionKind; 13] = [.Cut, .Fade, .Wipe, .VerticalWipe, .Slide, .VerticalSlide, .Zoom, .Fly, .FlyRotate,
+    .Cube, .CubeZoom, .CrossZoom, .Merge]
+priv const OB_POSITIONS: [freemix.protocol.OverlayPositionPreset; 5] = [.FullFrame, .TopLeft, .TopRight, .BottomLeft, .BottomRight]
+priv const OB_BORDERS: [freemix.protocol.OverlayBorderPreset; 3] = [.None, .ThinWhite, .ThickWhite]
+
+priv fn ob_kind_text(kind: freemix.protocol.OverlayTransitionKind) -> freemix.ui.GuideText {
+    match kind {
+        .Cut => ob_text("Cut", "Corte"),
+        .Fade => ob_text("Fade", "Fundido"),
+        .Wipe => ob_text("Wipe", "Cortinilla"),
+        .VerticalWipe => ob_text("Vertical wipe", "Cortinilla vertical"),
+        .Slide => ob_text("Slide", "Deslizar"),
+        .VerticalSlide => ob_text("Vertical slide", "Deslizar vertical"),
+        .Zoom => ob_text("Zoom", "Acercar"),
+        .Fly => ob_text("Fly", "Vuelo"),
+        .FlyRotate => ob_text("Fly and rotate", "Vuelo con giro"),
+        .Cube => ob_text("Cube", "Cubo"),
+        .CubeZoom => ob_text("Cube zoom", "Cubo con zoom"),
+        .CrossZoom => ob_text("Cross zoom", "Zoom cruzado"),
+        .Merge => ob_text("Merge", "Fusión"),
+    }
+}
+
+priv fn ob_position_text(position: freemix.protocol.OverlayPositionPreset) -> freemix.ui.GuideText {
+    match position {
+        .FullFrame => ob_text("Full frame", "Cuadro lleno"),
+        .TopLeft => ob_text("Top left", "Arriba izquierda"),
+        .TopRight => ob_text("Top right", "Arriba derecha"),
+        .BottomLeft => ob_text("Bottom left", "Abajo izquierda"),
+        .BottomRight => ob_text("Bottom right", "Abajo derecha"),
+    }
+}
+
+priv fn ob_border_text(border: freemix.protocol.OverlayBorderPreset) -> freemix.ui.GuideText {
+    match border {
+        .None => ob_text("No border", "Sin borde"),
+        .ThinWhite => ob_text("Thin white", "Blanco fino"),
+        .ThickWhite => ob_text("Thick white", "Blanco grueso"),
+    }
+}
+
+priv fn ob_air_text(air: freemix.protocol.OverlayDeskAir) -> freemix.ui.GuideText {
+    match air {
+        .Off => ob_text("off", "apagado"),
+        .Entering => ob_text("COMING ON", "ENTRANDO"),
+        .On => ob_text("ON AIR", "AL AIRE"),
+        .Leaving => ob_text("GOING OFF", "SALIENDO"),
+    }
+}
+
+// ---- Lines ---------------------------------------------------------------
+
+/// The page's name in the window's menus.
+priv fn overlay_board_name() -> freemix.ui.GuideText { ob_text("Overlays", "Superposiciones") }
+
+priv fn ob_header(s: OverlayBoardState, data: OverlayBoardData) -> freemix.ui.GuideText {
+    let name = overlay_board_name()
+    let tail = ob_text("Loading", "Cargando")
+    if data.role.is_some() && !ob_reader(data.role) { tail = ob_text("No access", "Sin acceso") }
+    else if !data.online { tail = if s.rows.is_none() { ob_text("Offline", "Sin conexión") } else { ob_text("OFFLINE, last known state", "SIN CONEXIÓN, último estado conocido") } }
+    else if s.rows is .Some(rows) {
+        let on: u64 = 0
+        for row in rows.channels { if row.air != .Off { on += 1 } }
+        tail = ob_text("${on} of 8 on air", "${on} de 8 al aire")
+        if !s.drafts.is_empty() { tail = ob_text("${tail.en}   ·   ${s.drafts.len()} NOT SAVED", "${tail.es}   ·   ${s.drafts.len()} SIN GUARDAR") }
+        if !data.current { tail = ob_text("${tail.en}   ·   reading", "${tail.es}   ·   leyendo") }
+    }
+    ob_text("${name.en}   ·   ${tail.en}", "${name.es}   ·   ${tail.es}")
+}
+
+/// The input of a channel, for its line. An idle channel remembers the last.
+priv fn ob_source_text(row: freemix.protocol.OverlayDeskChannel) -> freemix.ui.GuideText {
+    let .Some(source) = row.source else { return ob_text("nothing yet", "nada todavía") }
+    let name = "${source.input.value}  ${source.name}"
+    if row.air == .Off { ob_text("last: ${name}", "último: ${name}") } else { ob_text(name, name) }
+}
+
+/// The rest of a channel's line: queue, settings, and what needs attention.
+priv fn ob_more_text(s: OverlayBoardState, row: freemix.protocol.OverlayDeskChannel) -> freemix.ui.GuideText {
+    let kind = ob_kind_text(row.transition)
+    let en = "${kind.en} ${row.duration_frames}"
+    let es = "${kind.es} ${row.duration_frames}"
+    if row.queued > 0 {
+        en.push("   ·   ${row.queued} queued")
+        es.push("   ·   ${row.queued} en cola")
+    }
+    if row.locked {
+        en.push("   ·   locked")
+        es.push("   ·   con candado")
+    }
+    let channel = row.channel.number
+    if ob_clash(s, channel) != (false, false) {
+        en.push("   ·   CONFLICT")
+        es.push("   ·   CONFLICTO")
+    } else if ob_dirty(s, channel) != (false, false) {
+        en.push("   ·   NOT SAVED")
+        es.push("   ·   SIN GUARDAR")
+    }
+    ob_text(en, es)
+}
+
+priv fn ob_queue_text(s: OverlayBoardState) -> freemix.ui.GuideText {
+    if !(s.rows is .Some(rows) && rows.channel == s.channel) { return ob_text("Queue ${s.channel}: reading", "Cola ${s.channel}: leyendo") }
+    let count = ob_queue(s).len()
+    if count == 0 { return ob_text("Queue ${s.channel}: empty", "Cola ${s.channel}: vacía") }
+    let first = s.page * OB_QUEUE_ROWS + 1
+    let last = std.num.min(count, first + OB_QUEUE_ROWS - 1)
+    ob_text("Queue ${s.channel}: ${first} to ${last} of ${count}", "Cola ${s.channel}: ${first} a ${last} de ${count}")
+}
+
+priv fn ob_entry_text(entry: freemix.protocol.OverlayDeskInput) -> freemix.ui.GuideText {
+    let name = "${entry.input.value}  ${entry.name}"
+    if entry.closed { ob_text("${name}, CLOSED", "${name}, CERRADA") } else { ob_text(name, name) }
+}
+
+/// Above the fields: whose settings these are, and whether they are saved.
+priv fn ob_editor_text(s: OverlayBoardState) -> freemix.ui.GuideText {
+    let en = "Settings of channel ${s.channel}"
+    let es = "Ajustes del canal ${s.channel}"
+    if ob_clash(s, s.channel) != (false, false) { return ob_text("${en}   ·   CHANGED ELSEWHERE", "${es}   ·   CAMBIÓ EN OTRO SITIO") }
+    let dirty = ob_dirty(s, s.channel)
+    if dirty.0 || dirty.1 { return ob_text("${en}   ·   not saved", "${es}   ·   sin guardar") }
+    if ob_row(s) is .Some(row) && row.locked { return ob_text("${en}   ·   locked", "${es}   ·   con candado") }
+    ob_text(en, es)
+}
+
+/// Below the fields: what is saved, when that is not what they show.
+priv fn ob_saved_text(s: OverlayBoardState) -> freemix.ui.GuideText {
+    let .Some(row) = ob_row(s) else { return ob_fine() }
+    let dirty = ob_dirty(s, s.channel)
+    let en: Vec<str> = []
+    let es: Vec<str> = []
+    if dirty.0 {
+        let kind = ob_kind_text(row.transition)
+        en.push("${kind.en}, ${row.duration_frames} frames")
+        es.push("${kind.es}, ${row.duration_frames} fotogramas")
+    }
+    if dirty.1 {
+        let (position, border) = (ob_position_text(row.position), ob_border_text(row.border))
+        en.push("${position.en}, ${border.en}")
+        es.push("${position.es}, ${border.es}")
+    }
+    if en.is_empty() { return ob_fine() }
+    ob_text("Saved: ${std.text.join(en, "; ")}", "Guardado: ${std.text.join(es, "; ")}")
+}
+
+/// An output in the list. A tick: it is assigned to the chosen channel.
+priv fn ob_output_text(s: OverlayBoardState, row: freemix.protocol.OverlayDeskOutput) -> freemix.ui.GuideText {
+    let name = "${if ob_included(s, row.output.value) { "✓ " } else { "" }}${row.output.value}  ${row.name}"
+    if row.routed { ob_text(name, name) } else { ob_text("${name}, no effect yet", "${name}, aún sin efecto") }
+}
+
+/// What the button does to the chosen output.
+priv fn ob_output_title(s: OverlayBoardState) -> freemix.ui.GuideText {
+    if ob_included(s, s.output) { ob_text("Take off output", "Quitar de salida") } else { ob_text("Show on output", "Ver en la salida") }
+}
+
+/// Its help, and why an assignment would not be seen now.
+priv fn ob_output_help(s: OverlayBoardState) -> freemix.ui.GuideText {
+    let help = ob_help(OB_OUTPUT)
+    let waits = ob_outputs(s).any { row => row.output.value == s.output && !row.routed }
+    if !waits { return help }
+    ob_text("${help.en} No effect yet: this output does not take its overlays from the channels.",
+        "${help.es} Aún sin efecto: esta salida no toma sus superposiciones de los canales.")
+}
+
+priv fn ob_command_text(command: freemix.protocol.OverlayDeskCommand) -> freemix.ui.GuideText {
+    let what = match command.operation {
+        .Take { .. } => ob_text("Take", "Sacar"),
+        .Update { .. } => ob_text("Swap picture", "Cambiar imagen"),
+        .Off { .. } => ob_text("Off", "Quitar"),
+        .Next { .. } => ob_text("Next", "Siguiente"),
+        .Enqueue { .. } => ob_text("Add to queue", "Añadir a la cola"),
+        .Dequeue { .. } => ob_text("Remove from queue", "Quitar de la cola"),
+        .Move { .. } => ob_text("Change of order", "Cambio de orden"),
+        .ClearQueue => ob_text("Clear queue", "Vaciar la cola"),
+        .Transition { .. } => ob_text("Save transition", "Guardar transición"),
+        .Appearance { .. } => ob_text("Save look", "Guardar aspecto"),
+        .Output { output, included } => if included { ob_text("Show on output ${output.value}", "Ver en la salida ${output.value}") }
+            else { ob_text("Take off output ${output.value}", "Quitar de la salida ${output.value}") },
+    }
+    ob_text("${what.en}, channel ${command.channel.number}", "${what.es}, canal ${command.channel.number}")
+}
+
+priv fn ob_done(command: freemix.protocol.OverlayDeskCommand) -> freemix.ui.GuideText {
+    let what = ob_command_text(command)
+    ob_text("Done: ${what.en}.", "Hecho: ${what.es}.")
+}
+
+priv fn ob_doubt_text(s: OverlayBoardState, data: OverlayBoardData, doubt: ObFlight) -> freemix.ui.GuideText {
+    let what = ob_command_text(doubt.operation.command)
+    let more = match ob_verdict(s, data) {
+        .Reading => ob_text("Waiting to read the channels again.", "Se espera a leer otra vez los canales."),
+        .Untouched => ob_text("The show has not changed. Repeat it or dismiss it.", "El proyecto no ha cambiado. Repítelo u olvídalo."),
+        .Looks => ob_text("The channel looks as if it was done.", "El canal parece indicar que se hizo."),
+        .Changed => ob_text("The show has changed. Repeating cannot do it twice.", "El proyecto ha cambiado. Repetirlo no lo hace dos veces."),
+        .Gone => ob_text("The show was replaced. Dismiss it.", "El proyecto se reemplazó. Olvídalo."),
+    }
+    ob_text("UNKNOWN OUTCOME: ${what.en}. ${more.en}", "RESULTADO DESCONOCIDO: ${what.es}. ${more.es}")
+}
+
+priv fn ob_hint(s: OverlayBoardState, data: OverlayBoardData) -> freemix.ui.GuideText {
+    if s.again == OB_CLEAR { return ob_text("Press again to empty this queue. It cannot be undone.", "Pulsa otra vez para vaciar esta cola. No se puede deshacer.") }
+    if s.doubt is .Some(doubt) && data.online && !(s.warn && !s.note.en.is_empty()) { return ob_doubt_text(s, data, doubt) }
+    if !s.note.en.is_empty() && s.warn { return s.note.clone() }
+    let why = ob_blocked(s, data)
+    // The picture catches up in a moment; the result matters more.
+    if !why.en.is_empty() && (s.note.en.is_empty() || !data.online) { return why }
+    if ob_clash(s, s.channel) != (false, false) { return ob_clash_text() }
+    if !s.note.en.is_empty() { return s.note.clone() }
+    ob_text("Take, Off and Next act on air at once. Settings wait for Save.", "Sacar, Quitar y Siguiente actúan al aire al instante. Los ajustes esperan a Guardar.")
+}
+
+// ---- Controls ------------------------------------------------------------
+
+/// The title of a button.
+priv fn ob_title(tag: i64) -> freemix.ui.GuideText {
+    match tag {
+        OB_REFRESH => ob_text("Refresh", "Leer"),
+        OB_TAKE => ob_text("Take", "Sacar"),
+        OB_CUT => ob_text("Cut in", "Al corte"),
+        OB_UPDATE => ob_text("Swap", "Cambiar"),
+        OB_OFF => ob_text("Off", "Quitar"),
+        OB_OFF_CUT => ob_text("Cut off", "Cortar"),
+        OB_NEXT => ob_text("Next in queue", "Siguiente en cola"),
+        OB_ADD => ob_text("Add to queue", "A la cola"),
+        OB_INSERT => ob_text("Insert before", "Insertar antes"),
+        OB_REMOVE => ob_text("Remove", "Eliminar"),
+        OB_EARLIER => ob_text("Earlier", "Antes"),
+        OB_LATER => ob_text("Later", "Después"),
+        OB_CLEAR => ob_text("Clear", "Vaciar"),
+        OB_QUEUE_BACK => ob_text("‹", "‹"),
+        OB_QUEUE_NEXT => ob_text("›", "›"),
+        OB_SAVE_MOVE => ob_text("Save transition", "Guardar transición"),
+        OB_SAVE_LOOK => ob_text("Save look", "Guardar aspecto"),
+        OB_DISCARD => ob_text("Discard", "Descartar"),
+        OB_KEEP => ob_text("Keep mine", "Conservar"),
+        OB_REPEAT => ob_text("Repeat exactly", "Repetir igual"),
+        OB_DISMISS => ob_text("Dismiss", "Olvidar"),
+        OB_OUTPUT => ob_text("Show on output", "Ver en la salida"),
+        OB_ABOVE => ob_text("Previous entry", "Entrada anterior"),
+        OB_BELOW => ob_text("Next entry", "Entrada siguiente"),
+        OB_CHANNEL_BACK => ob_text("Previous channel", "Canal anterior"),
+        OB_CHANNEL_NEXT => ob_text("Next channel", "Canal siguiente"),
+        _ => ob_fine(),
+    }
+}
+
+/// What a control does, for its tooltip and VoiceOver.
+priv fn ob_help(tag: i64) -> freemix.ui.GuideText {
+    match tag {
+        OB_REFRESH => ob_text("Read the channels again.", "Volver a leer los canales."),
+        OB_TAKE => ob_text("Live. Shows the chosen input with the channel's transition.", "En vivo. Muestra la entrada elegida con la transición del canal."),
+        OB_CUT => ob_text("Live. Shows the chosen input at once.", "En vivo. Muestra la entrada elegida al instante."),
+        OB_UPDATE => ob_text("Live. Changes the picture of a channel that is on, without a transition.", "En vivo. Cambia la imagen de un canal encendido, sin transición."),
+        OB_OFF => ob_text("Live. Takes the channel off with its transition.", "En vivo. Quita el canal con su transición."),
+        OB_OFF_CUT => ob_text("Live. Takes the channel off at once, also in the middle of a transition.", "En vivo. Quita el canal al instante, también en plena transición."),
+        OB_NEXT => ob_text("Live. Shows the first input of the queue and removes it from there.", "En vivo. Muestra la primera entrada de la cola y la saca de ella."),
+        OB_ADD => ob_text("Puts the chosen input at the end of the queue.", "Pone la entrada elegida al final de la cola."),
+        OB_INSERT => ob_text("Puts the chosen input before the chosen entry of the queue.", "Pone la entrada elegida antes de la seleccionada en la cola."),
+        OB_REMOVE => ob_text("Removes the chosen entry from the queue.", "Quita de la cola la entrada seleccionada."),
+        OB_EARLIER => ob_text("Moves the chosen entry one place forward.", "Adelanta un lugar la entrada seleccionada."),
+        OB_LATER => ob_text("Moves the chosen entry one place back.", "Retrasa un lugar la entrada seleccionada."),
+        OB_CLEAR => ob_text("Press twice. Empties the queue of this channel.", "Pulsa dos veces. Vacía la cola de este canal."),
+        OB_QUEUE_BACK => ob_text("Shows the queue entries before.", "Muestra las entradas anteriores de la cola."),
+        OB_QUEUE_NEXT => ob_text("Shows the next queue entries.", "Muestra las entradas siguientes de la cola."),
+        OB_SAVE_MOVE => ob_text("Saves the transition and its length for this channel. The next take uses it.", "Guarda la transición y su duración en este canal. La próxima salida la usa."),
+        OB_SAVE_LOOK => ob_text("Saves position and border. A channel that is on changes at once.", "Guarda posición y borde. Un canal encendido cambia al instante."),
+        OB_DISCARD => ob_text("Drops the unsaved settings of this channel.", "Descarta los ajustes sin guardar de este canal."),
+        OB_KEEP => ob_text("Keeps your settings over the other person's. Then save.", "Conserva tus ajustes frente a los de la otra persona. Luego guarda."),
+        OB_REPEAT => ob_text("Sends the same change with its first key. It is done at most once.", "Envía el mismo cambio con su primera clave. Se hace una vez como máximo."),
+        OB_DISMISS => ob_text("You have looked. Nothing is sent.", "Ya lo has revisado. No se envía nada."),
+        OB_OUTPUT => ob_text("Assigns this channel to the chosen output, or takes it back. An output that follows the channels changes at once.",
+            "Asigna este canal a la salida elegida, o lo quita. Una salida que sigue los canales cambia al instante."),
+        OB_ABOVE => ob_text("Chooses the queue entry before.", "Elige la entrada anterior de la cola."),
+        OB_BELOW => ob_text("Chooses the next queue entry.", "Elige la entrada siguiente de la cola."),
+        OB_CHANNEL_BACK => ob_text("Chooses the overlay channel before.", "Elige el canal anterior."),
+        OB_CHANNEL_NEXT => ob_text("Chooses the next overlay channel.", "Elige el canal siguiente."),
+        _ => ob_fine(),
+    }
+}
+
+/// Longer than the title where the title alone is a sign or could be any page's.
+priv fn ob_long_title(tag: i64) -> freemix.ui.GuideText {
+    match tag {
+        OB_REFRESH => ob_text("Refresh Overlays", "Leer superposiciones"),
+        OB_TAKE => ob_text("Take on Overlay Channel", "Sacar en el canal"),
+        OB_CUT => ob_text("Cut in on Overlay Channel", "Sacar al corte en el canal"),
+        OB_UPDATE => ob_text("Swap Overlay Picture", "Cambiar imagen del canal"),
+        OB_OFF => ob_text("Overlay Channel Off", "Quitar el canal"),
+        OB_OFF_CUT => ob_text("Cut Overlay Channel Off", "Cortar el canal"),
+        OB_NEXT => ob_text("Next in Overlay Queue", "Siguiente de la cola"),
+        OB_ADD => ob_text("Add Input to Overlay Queue", "Añadir entrada a la cola"),
+        OB_INSERT => ob_text("Insert Before Queue Entry", "Insertar antes en la cola"),
+        OB_REMOVE => ob_text("Remove Queue Entry", "Quitar entrada de la cola"),
+        OB_EARLIER => ob_text("Move Queue Entry Earlier", "Adelantar entrada de la cola"),
+        OB_LATER => ob_text("Move Queue Entry Later", "Retrasar entrada de la cola"),
+        OB_CLEAR => ob_text("Clear Overlay Queue…", "Vaciar la cola…"),
+        OB_QUEUE_BACK => ob_text("Queue Entries Before", "Entradas anteriores de la cola"),
+        OB_QUEUE_NEXT => ob_text("More Queue Entries", "Más entradas de la cola"),
+        OB_SAVE_MOVE => ob_text("Save Overlay Transition", "Guardar transición del canal"),
+        OB_SAVE_LOOK => ob_text("Save Overlay Look", "Guardar aspecto del canal"),
+        OB_DISCARD => ob_text("Discard Overlay Settings", "Descartar ajustes del canal"),
+        OB_KEEP => ob_text("Keep My Overlay Settings", "Conservar mis ajustes del canal"),
+        OB_REPEAT => ob_text("Repeat Overlay Change", "Repetir cambio del canal"),
+        OB_DISMISS => ob_text("Dismiss Overlay Change", "Olvidar cambio del canal"),
+        OB_OUTPUT => ob_text("Assign or Remove Overlay Output", "Asignar o quitar salida del canal"),
+        OB_ABOVE => ob_text("Previous Queue Entry", "Entrada anterior de la cola"),
+        OB_BELOW => ob_text("Next Queue Entry", "Entrada siguiente de la cola"),
+        OB_CHANNEL_BACK => ob_text("Previous Overlay Channel", "Canal de superposición anterior"),
+        OB_CHANNEL_NEXT => ob_text("Next Overlay Channel", "Canal de superposición siguiente"),
+        _ => ob_fine(),
+    }
+}
+
+// Control, Option and Command. No other menu of the window uses the three
+// together, and saved shortcuts cannot name the Control key.
+priv const OB_KEYS: u64 = 0x1C0000
+
+/// The page's menu. As for every page, from elsewhere an item only opens it.
+priv fn overlay_board_menu(language: freemix.ui.GuideLanguage = .En) -> Vec<MenuRow> {
+    let rows: Vec<MenuRow> = []
+    for item in [(OB_TAKE, "t"), (OB_CUT, "x"), (OB_UPDATE, "u"), (OB_OFF, "o"), (OB_OFF_CUT, "k"), (OB_NEXT, "n"), (OB_CHANNEL_BACK, "\u{F700}"), (OB_CHANNEL_NEXT, "\u{F701}"),
+        (OB_ADD, "a"), (OB_INSERT, "i"), (OB_ABOVE, "["), (OB_BELOW, "]"), (OB_EARLIER, "\u{F702}"), (OB_LATER, "\u{F703}"), (OB_REMOVE, ""), (OB_CLEAR, ""),
+        (OB_SAVE_MOVE, "s"), (OB_SAVE_LOOK, "l"), (OB_OUTPUT, ""), (OB_DISCARD, ""), (OB_REFRESH, "r")] {
+        rows.push(menu_row(ob_long_title(item.0).pick(language), item.0, item.1, if item.1.is_empty() { 0x100000 } else { OB_KEYS }))
+    }
+    rows
+}
+
+priv const OB_BUTTONS: [i64; 26] = [2501, 2502, 2503, 2504, 2505, 2506, 2507, 2508, 2509, 2510, 2511, 2512, 2513, 2514, 2515, 2516, 2517, 2518, 2519, 2520, 2521,
+    2522, 2523, 2524, 2525, 2526]
+
+/// For the window's Help. Here `.Take` and `.Edit` are only what to say: the
+/// page itself decides what is on.
+priv fn overlay_board_guides(mut o: Vec<GuideEntry>) {
+    let ids = ["refresh", "take", "cut", "swap", "off", "off.cut", "next", "add", "insert", "remove", "earlier", "later", "clear", "queue.back", "queue.next",
+        "save.transition", "save.look", "discard", "keep", "repeat", "dismiss", "entry.back", "entry.next", "channel.back", "channel.next", "output.assign"]
+    for i in 0..OB_BUTTONS.len() {
+        let tag = OB_BUTTONS[i]
+        let (name, help) = (ob_long_title(tag), ob_help(tag))
+        let need: GuideNeed = if tag == OB_SAVE_MOVE || tag == OB_SAVE_LOOK || tag == OB_KEEP || tag == OB_OUTPUT { .Edit } else if tag >= OB_TAKE && tag <= OB_CLEAR { .Take } else { .Open }
+        guide_add(mut o, "overlay.${ids[i]}", tag, 1, need, name.en, name.es, help.en, help.es)
+    }
+    guide_add(mut o, "overlay.channel", OB_CHANNEL_ROW, OB_CHANNELS.to_i64(), .Open, "Overlay channel {n}", "Canal de superposición {n}", "Chooses this channel. Nothing goes on air.", "Elige este canal. Nada sale al aire.")
+    guide_add(mut o, "overlay.entry", OB_QUEUE_ROW, OB_QUEUE_ROWS.to_i64(), .Open, "Queue entry {n}", "Entrada {n} de la cola", "Chooses this entry of the queue.", "Elige esta entrada de la cola.")
+}
+
+/// The fields of the page, in the order of `overlay_board_field_views`.
+priv const OB_FIELDS: [str; 6] = ["overlay.input", "overlay.kind", "overlay.frames", "overlay.position", "overlay.border", "overlay.output"]
+
+priv fn overlay_board_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "overlay.input", .Open, "Input to take or queue", "Entrada para sacar o poner en cola", "Choosing it sends nothing.", "Elegirla no envía nada.")
+    guide_field(mut o, "overlay.kind", .Edit, "Transition of the channel", "Transición del canal", "How the channel comes on and goes off. Save sends it.", "Cómo entra y sale el canal. Guardar la envía.")
+    guide_field(mut o, "overlay.frames", .Edit, "Length of the transition, frames", "Duración de la transición, fotogramas", "1 to 3600. Save sends it.", "De 1 a 3600. Guardar la envía.")
+    guide_field(mut o, "overlay.position", .Edit, "Position of the channel", "Posición del canal", "Where the picture sits on Main. Save sends it.", "Dónde va la imagen en la principal. Guardar la envía.")
+    guide_field(mut o, "overlay.border", .Edit, "Border of the channel", "Borde del canal", "The line around the picture. Save sends it.", "La línea alrededor de la imagen. Guardar la envía.")
+    guide_field(mut o, "overlay.output", .Edit, "Output to assign", "Salida para asignar", "A tick marks the outputs of this channel. Choosing one sends nothing.", "Una marca señala las salidas de este canal. Elegir una no envía nada.")
+}
+
+/// Why a control of the page is off, in the window's form. `id` names a field.
+priv fn overlay_board_reason(m: OverlayBoardMount, tag: i64, id: str) -> str {
+    if tag != 0 { return guide_joined(ob_off(m.state, m.data, tag)) }
+    if id != "overlay.input" && id != "overlay.output" { return guide_joined(ob_form_off(m.state)) }
+    let why = ob_blocked(m.state, m.data)
+    if why.en.is_empty() && id == "overlay.output" { why = ob_editor_off(m.state) }
+    if !why.en.is_empty() { return guide_joined(why) }
+    if id == "overlay.input" { return guide_joined(ob_text("The show has no inputs.", "El proyecto no tiene entradas.")) }
+    let reading = m.state.rows is .Some(rows) && rows.outputs.is_none()
+    guide_joined(if reading { ob_desk_reason("the outputs are not read yet") } else { ob_no_outputs() })
+}

@@ -740,5 +740,17 @@ priv fn plugin_desk_answer(mut s: PluginDeskState, token: u64, outcome: PluginDe
     true
 }
 
+/// The receipt of the change in doubt, after the page had stopped waiting. It
+/// is as good as one in time. False: it is for something else.
+priv fn plugin_desk_late(mut s: PluginDeskState, token: u64, outcome: PluginDeskOutcome) -> bool {
+    if s.flight.is_some() || outcome == .Unknown { return false }
+    let .Some(doubt) = s.doubt.clone() else { return false }
+    if doubt.operation.token != token { return false }
+    s.doubt = .None
+    // Without the typed text, a draft stays until the operator has seen it.
+    s.flight = .Some(PluginDeskFlight { operation: doubt.operation.clone(), server: doubt.server.clone(), text: "", at_ms: s.now_ms })
+    plugin_desk_answer(mut s, token, outcome)
+}
+
 /// Whether closing the window would lose a typed value.
 priv fn plugin_desk_unsaved(s: PluginDeskState) -> bool { s.draft.is_some() }

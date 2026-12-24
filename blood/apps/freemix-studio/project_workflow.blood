@@ -1,0 +1,254 @@
+namespace freemix_studio_main
+
+// `freemix-studio project ...`: offline project operations before a daemon
+// starts. The rules are in freemix.studio; this file reads the command and
+// prints the outcome. Only the ProjectDesk layer opens files.
+
+pub enum ProjectAction {
+    Run { task: freemix.studio.LauncherTask }
+    /// Check the project, then start Studio on it with these options.
+    Launch { project: str, accept_missing: bool, options: Vec<str> }
+}
+
+pub struct ProjectCommand {
+    pub action: ProjectAction
+    /// The recent list, only as named on the command line.
+    pub recent: Option<str> = .None
+    pub max_mib: u64 = 65_536
+}
+
+pub struct ProjectOutcome {
+    pub exit_code: u8
+    pub stdout: str = ""
+    pub stderr: str = ""
+    /// Arguments for `parse_args`, once the project is ready to launch.
+    pub launch: Option<Vec<str>> = .None
+}
+
+priv const PROJECT_MAX_MIB: u64 = 16_777_216
+
+priv fn project_fail(message: str) -> StudioUsageError { StudioUsageError { message: message.clone() } }
+
+priv struct ProjectWords {
+    paths: Vec<str> = []
+    /// Options in the order given, each once.
+    options: Vec<(str, str)> = []
+    accept_missing: bool = false
+    rest: Vec<str> = []
+}
+
+priv fn ProjectWords.take(mut words: ProjectWords, name: str) -> Option<str> {
+    for i in 0..words.options.len() {
+        if words.options[i].0 != name { continue }
+        let value = words.options[i].1.clone()
+        let _ = try std.Vec.remove(mut words.options, i)
+        return .Some(value)
+    }
+    .None
+}
+
+priv fn project_words(args: Vec<str>) -> ProjectWords fails { StudioUsageError } {
+    let words = ProjectWords {}
+    let at = 2u64
+    while at < args.len() {
+        let arg = args[at].clone()
+        at += 1
+        match arg {
+            // What follows belongs to Studio, not to this command.
+            "--" => {
+                words.rest = args[at..].to_vec()
+                break
+            },
+            "--allow-missing" => words.accept_missing = true,
+            "--name" | "--template" | "--from" | "--file" | "--asset" | "--recent" | "--max-mib" => {
+                if at >= args.len() || args[at].starts_with("--") || args[at].trim().is_empty() { fail project_fail("missing value for ${arg}") }
+                if (words.options.any { o => o.0 == arg }) { fail project_fail("option ${arg} was provided more than once") }
+                words.options.push((arg.clone(), args[at].clone()))
+                at += 1
+            },
+            _ => {
+                if arg.starts_with("-") || arg.trim().is_empty() { fail project_fail("unexpected argument `${arg}` for project") }
+                words.paths.push(bundle_path(arg))
+            },
+        }
+    }
+    move words
+}
+
+priv fn project_paths(words: ProjectWords, verb: str, count: u64) fails { StudioUsageError } {
+    if words.paths.len() != count {
+        fail project_fail("project ${verb} needs ${count} path${if count == 1 { "" } else { "s" }}")
+    }
+    for path in words.paths {
+        if !path.starts_with("/") { fail project_fail("project paths must be absolute: ${path}") }
+        if !path.ends_with(".freemix") { fail project_fail("a project path must end in .freemix: ${path}") }
+    }
+}
+
+/// None when the arguments are not a `project` command.
+pub fn parse_project_command(args: Vec<str>) -> Option<ProjectCommand> fails { StudioUsageError } {
+    if args.is_empty() || args[0] != "project" { return .None }
+    if args.len() < 2 { fail project_fail("project needs an operation: new, open, check, save-as, save-template, relink, recent, forget or prune") }
+    let verb = args[1].clone()
+    let words = project_words(args)?
+    let recent = words.take("--recent")
+    if recent is .Some(path) && !freemix.persistence.is_operator_file(path) {
+        fail project_fail("--recent requires an absolute path outside project folders")
+    }
+    let max_mib = 65_536u64
+    if words.take("--max-mib") is .Some(text) {
+        max_mib = std.num.parse_u64(text) ?? 0
+        if max_mib == 0 || max_mib > PROJECT_MAX_MIB { fail project_fail("--max-mib requires a number from 1 to ${PROJECT_MAX_MIB}") }
+    }
+    let count = match verb {
+        "recent" | "prune" => 0u64,
+        "new" | "open" | "check" | "relink" | "forget" => 1,
+        "save-as" | "save-template" => 2,
+        _ => fail project_fail("unknown project operation `${project_plain(verb)}`"),
+    }
+    project_paths(words, verb, count)?
+    let task: freemix.studio.LauncherTask = match verb {
+        "new" => {
+            let name = words.take("--name")
+            let destination = words.paths[0].clone()
+            match words.take("--template") {
+                .Some(path) => .NewFromTemplate { template: bundle_path(path), destination, name },
+                .None => .New { destination, name: name ?? fail project_fail("project new requires --name or --template") },
+            }
+        },
+        "open" | "check" => .Open { project: words.paths[0].clone() },
+        "save-as" => .SaveAs { project: words.paths[0].clone(), destination: words.paths[1].clone(), name: words.take("--name") },
+        "save-template" => .SaveTemplate { project: words.paths[0].clone(), destination: words.paths[1].clone(), name: words.take("--name") },
+        "relink" => {
+            let project = words.paths[0].clone()
+            let from = words.take("--from") ?? fail project_fail("project relink requires --from asset://FILE")
+            match (words.take("--file"), words.take("--asset")) {
+                (.Some(file), .None) => {
+                    if !file.starts_with("/") { fail project_fail("--file requires an absolute path") }
+                    .RelinkFile { project, from, file }
+                },
+                (.None, .Some(to)) => .RelinkAsset { project, from, to },
+                _ => fail project_fail("project relink requires either --file /PATH or --asset asset://FILE"),
+            }
+        },
+        "recent" => .ListRecent,
+        "forget" => .Forget { project: words.paths[0].clone() },
+        _ => .PruneRecent,
+    }
+    if !words.options.is_empty() { fail project_fail("${words.options[0].0} does not apply to project ${verb}") }
+    if verb != "open" && (words.accept_missing || !words.rest.is_empty()) {
+        fail project_fail("--allow-missing and Studio options after `--` require project open")
+    }
+    if (verb == "recent" || verb == "forget" || verb == "prune") && recent is .None { fail project_fail("project ${verb} requires --recent /FILE") }
+    for option in words.rest { if option == "--project" { fail project_fail("project open already names the project") } }
+    let action = if verb == "open" {
+        ProjectAction.Launch { project: words.paths[0].clone(), accept_missing: words.accept_missing, options: words.rest.clone() }
+    } else { ProjectAction.Run { task } }
+    .Some(ProjectCommand { action, recent, max_mib })
+}
+
+// Names come from files. Control and direction characters could rewrite the
+// terminal line.
+priv fn project_plain(text: str) -> str {
+    let out = std.text.Builder.new()
+    for ch in text.chars() {
+        let unsafe_char = ch < 32 || (ch >= 127 && ch < 160) || (ch >= 0x2028 && ch <= 0x202e) || (ch >= 0x2066 && ch <= 0x2069) ||
+            ch == 0x200e || ch == 0x200f || ch == 0x61c
+        if unsafe_char { out.push_byte(' ') } else { out.push_str(std.text.from_scalar(ch)) }
+    }
+    out.to_str()
+}
+
+priv fn project_text(project: freemix.studio.LauncherProject) -> str {
+    let out = "project\t${project_plain(project.path)}\tname=${project_plain(project.name)}\tinputs=${project.inputs}\trevision=${project.revision}\n"
+    if project.interrupted { out.push("note\tthe last write was interrupted; the next start drops it\n") }
+    for item in project.missing {
+        let how = match item.state { .Missing => "missing", .Linked => "symbolic link", .WrongKind => "wrong kind" }
+        out.push("media\t${project_plain(item.uri)}\tinput=${item.input}\t${how}\n")
+    }
+    out
+}
+
+priv fn project_copy_text(copy: freemix.studio.LauncherCopy) -> str {
+    let out = "copied\tfiles=${copy.files}\tbytes=${copy.bytes}\n"
+    if copy.left_out > 0 { out.push("note\t${copy.left_out} unknown entries were not copied\n") }
+    out
+}
+
+priv fn project_recent_text(entries: Vec<freemix.studio.LauncherRecent>) -> str {
+    let out = ""
+    for entry in entries {
+        let state = match entry.presence { .Available => "available", .Missing => "missing", .NotAProject => "not a project" }
+        out.push("recent\t${project_plain(entry.path)}\tname=${project_plain(entry.name)}\t${state}\n")
+    }
+    out
+}
+
+priv fn project_fault_text(fault: freemix.studio.LauncherFault) -> str {
+    let out = "error: ${project_plain(fault.message)}"
+    if !fault.clean { out.push("; files of the failed operation may remain") }
+    out
+}
+
+/// Runs the command and says what happened. Launching stays with the caller.
+pub fn run_project_command(command: ProjectCommand) -> ProjectOutcome needs { freemix.studio.ProjectDesk } {
+    let state = freemix.studio.Launcher.new(command.recent.is_some())
+    let task = match command.action {
+        .Run { task } => task.clone(),
+        .Launch { project, .. } => freemix.studio.LauncherTask.Open { project: project.clone() },
+    }
+    let _ = freemix.studio.launcher_drive(mut state, .Ask { task: task.clone() })
+    let out = ""
+    let warning = ""
+    if state.notice is .Some(notice) {
+        match notice {
+            .Failed { fault } => return ProjectOutcome { exit_code: 1, stderr: project_fault_text(fault) },
+            .Refused { refusal } => return ProjectOutcome { exit_code: 1, stderr: "error: ${refusal.message()}" },
+            .NotRemembered { fault } => warning = "warning: the recent list was not changed: ${project_plain(fault.message)}",
+            .Created { copy } => {
+                out.push(project_copy_text(copy))
+                if copy.private_settings > 0 {
+                    out.push(if task is .SaveAs { .. } { "note\tthe copy contains ${copy.private_settings} stream, network or browser settings, which may hold credentials\n" }
+                        else { "note\t${copy.private_settings} private settings must be entered again\n" })
+                }
+            },
+            .TemplateSaved { path, copy } => {
+                out.push("template\t${project_plain(path)}\n")
+                out.push(project_copy_text(copy))
+                if copy.private_settings > 0 { out.push("note\t${copy.private_settings} private settings were left out\n") }
+            },
+            .Relinked { uri, replaced } => out.push("relinked\t${project_plain(uri)}\tuses=${replaced}\n"),
+            .MediaMissing { .. } => (),
+        }
+    }
+    if state.chosen is .Some(project) { out.push(project_text(project)) }
+    if task is .ListRecent || task is .Forget { .. } || task is .PruneRecent { out.push(project_recent_text(state.recent)) }
+    let .Launch { accept_missing, options, .. } = command.action else { return ProjectOutcome { exit_code: 0, stdout: out, stderr: warning } }
+    let .Some(project) = freemix.studio.launcher_drive(mut state, .Launch { accept_missing }) else {
+        let why = if state.notice is .Some(.Refused { refusal }) { refusal.message() } else { "the project cannot be launched" }
+        return ProjectOutcome { exit_code: 1, stdout: out, stderr: "error: ${why}; --allow-missing accepts missing media" }
+    }
+    let launch: Vec<str> = ["--project", project].to_vec()
+    for option in options { launch.push(option.clone()) }
+    ProjectOutcome { exit_code: 0, stdout: out, stderr: warning, launch: .Some(launch) }
+}
+
+pub fn project_help() -> str {
+    let out = "Project files (offline; paths are absolute and nothing is overwritten):\n"
+    out.push("  --projects [--recent /path/list.json]\n")
+    out.push("                     Open the macOS project picker. The app bundle opens it by default.\n")
+    out.push("  project new <new.freemix> --name <name>\n")
+    out.push("  project new <new.freemix> --template <show.freemix> [--name <name>]\n")
+    out.push("  project open <show.freemix> [--allow-missing] [-- STUDIO OPTIONS]\n")
+    out.push("                     Check the project, then start it like --project\n")
+    out.push("  project check <show.freemix>\n")
+    out.push("  project save-as <show.freemix> <new.freemix> [--name <name>]\n")
+    out.push("                     Copy the show and its media, credentials included\n")
+    out.push("  project save-template <show.freemix> <new.freemix> [--name <name>]\n")
+    out.push("                     The same without credentials, addresses and run state\n")
+    out.push("  project relink <show.freemix> --from asset://FILE --file </path> | --asset asset://FILE\n")
+    out.push("  project recent | prune | forget <show.freemix>, with --recent </file.json>\n")
+    out.push("  --recent </file.json> also remembers an opened or created project\n")
+    out.push("  --max-mib <n>      Largest copy [default: 65536]\n\n")
+    out
+}

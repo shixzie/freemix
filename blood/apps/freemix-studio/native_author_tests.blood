@@ -1,0 +1,239 @@
+namespace freemix_studio_main
+
+// The eight authoring pages at the window's side of their channels, without a
+// window, a worker or a server. The changes that are out are put on the pages
+// by hand, all with token 3.
+
+priv const NAT_NOW: u64 = 1_000_000_000
+
+priv fn nat_dsp() -> DspBoardFlight {
+    let command = freemix.protocol.DspDeskCommand { input: input_wire(5), generation: 3, fingerprint: 70, operation: .Bypass { bypass: true } }
+    DspBoardFlight { operation: DspBoardOperation { token: 3, command, revision: 5 }, server: td_server(), at_ms: 1_000 }
+}
+
+priv fn nat_trigger(token: u64 = 3) -> TbFlight {
+    let command = freemix.protocol.TriggerEditCommand { input: 2, generation: 4, fingerprint: 9, operation: .Add { rule: tbt_rule(3), index: .None } }
+    TbFlight { operation: TbOperation { token, act: .Edit { command, revision: 5 }, stamp: 0 }, server: td_server(), at_ms: 1_000 }
+}
+
+priv fn nat_highlight() -> HbFlight { HbFlight { operation: HbOperation { token: 3, act: .Deck { operation: .MarkIn } }, server: td_server(), at_ms: 1_000 } }
+
+priv fn nat_list(act: LbAct) -> LbFlight { LbFlight { operation: LbOperation { token: 3, act: act.clone(), stamp: 0 }, server: td_server(), at_ms: 1_000 } }
+
+priv fn nat_select() -> LbAct { .Edit { command: freemix.protocol.ListEditCommand { input: 4, operation: .Select { item: 1 } } } }
+
+priv fn nat_cue(mut n: AuthorState) {
+    n.cues.state.flight = .Some(CaFlight { order: CaOrder { token: 3, command: .Rename { list: 3, name: "Open" }, revision: 5 }, server: td_server(), at_ms: 1_000 })
+    n.cues.link.sent = .Some(CaSent { token: 3, id: "a", until_ms: 9_000 })
+}
+
+// One change out on six pages.
+priv fn nat_busy() -> AuthorState {
+    let n = new_author_state(7)
+    n.grades.state.flight = .Some(GbFlight { token: 3 })
+    n.dsp.state.flight = .Some(nat_dsp())
+    n.triggers.state.flight = .Some(nat_trigger())
+    n.highlights.state.flight = .Some(nat_highlight())
+    n.lists.state.flight = .Some(nat_list(nat_select()))
+    nat_cue(mut n)
+    author_follow_all(mut n)
+    n
+}
+
+test "author pages: every channel is closed for its worker and released" {
+    let w = new_author_channels()
+    let _ = w.grade_jobs.try_send(.Show { visible: true })
+    author_hang_up(w)
+    assert w.grade_jobs.is_closed() && w.dsp_jobs.is_closed() && w.trigger_jobs.is_closed() && w.overlay_jobs.is_closed()
+    assert w.highlight_jobs.is_closed() && w.cue_jobs.is_closed() && w.list_jobs.is_closed() && w.template_jobs.is_closed()
+    author_release(move w)
+}
+
+test "author pages: a change ends as done, refused or lost, and is counted once" {
+    let log = AuthorLog {}
+    author_follow(mut log, 1)
+    // Of somebody else, or late.
+    author_note(mut log, 2, .Refused)
+    author_note(mut log, 1, .Done)
+    author_follow(mut log, 1)
+    author_follow(mut log, 0)
+    assert log == AuthorLog {}
+    author_pushed(mut log, 2, 2)
+    author_note(mut log, 2, .Refused)
+    author_follow(mut log, 0)
+    author_follow(mut log, 0)
+    assert log.refused == 1 && log.lost == 0
+    // Without an answer, and then repeated by hand under the same number.
+    author_pushed(mut log, 3, 3)
+    author_follow(mut log, 0)
+    author_pushed(mut log, 0, 3)
+    author_note(mut log, 3, .Done)
+    author_follow(mut log, 0)
+    assert log.refused == 1 && log.lost == 1
+    // No room for it.
+    author_pushed(mut log, 4, 0)
+    assert log.refused == 2 && log.lost == 1 && log.token == 0
+    assert author_made(3, 4) == 4 && author_made(4, 4) == 0
+}
+
+test "author pages: the last answers count before the pages are erased" {
+    let n = nat_busy()
+    assert author_progress(n) == freemix.studio_admin.ChangeProgress { pending: true }
+    let w = new_author_channels()
+    let _ = w.grade_frames.try_send(GbFrame { answers: [GbAnswer.Done { token: 3, revision: 6 }].to_vec() })
+    let _ = w.dsp_frames.try_send(DspLinkFrame { data: DspBoardData {}, answers: [DspLinkAnswer { token: 3, outcome: .Accepted { revision: 6 } }].to_vec() })
+    let _ = w.trigger_frames.try_send(TbFrame { data: TbData {}, answers: [TbReply { token: 3, outcome: .Accepted }].to_vec() })
+    let _ = w.highlight_frames.try_send(HighlightsFrame { data: HbData {}, answers: [HbLinkAnswer { token: 3, outcome: .Refused { issue: "conflict" } }].to_vec() })
+    let _ = w.list_frames.try_send(LbFrame { data: LbData {}, answers: [LbReply { token: 3, outcome: .Accepted }].to_vec() })
+    let _ = w.cue_frames.try_send(AuthorCueNews { link: 4, event: .Result(.Accepted { id: "a", revision: 6, scheduled_frame: .None }) })
+    author_hang_up(w)
+    author_desks_end(mut n, w, NAT_NOW)
+    assert !n.unconfirmed && !author_uncertain(n) && author_progress(n) == freemix.studio_admin.ChangeProgress { refused: 1 }
+    assert n.highlights.state.flight.is_none() && n.cues.state.own.is_none() && n.cue_port.link == 0
+    author_release(move w)
+}
+
+test "author pages: a change without an answer leaves the window unconfirmed" {
+    let n = nat_busy()
+    let w = new_author_channels()
+    // The answers of one page came, and one of them is unknown to the server.
+    let _ = w.highlight_frames.try_send(HighlightsFrame { data: HbData {}, answers: [HbLinkAnswer { token: 3, outcome: .Unknown }].to_vec() })
+    let _ = w.list_frames.try_send(LbFrame { data: LbData {}, answers: [LbReply { token: 3, outcome: .Accepted }].to_vec() })
+    author_hang_up(w)
+    author_desks_end(mut n, w, NAT_NOW)
+    let end = author_progress(n)
+    assert n.unconfirmed && !end.pending && end.lost == 5 && end.refused == 0
+    author_release(move w)
+}
+
+test "author pages: a grade that was pressed but never sent is no doubt" {
+    let n = new_author_state(7)
+    n.grades.state.flight = .Some(GbFlight { token: 3 })
+    n.grades.state.pending = .Some(GbOrder { token: 3, scene: 0, stamp: 1, command: freemix.protocol.GradeDeskCommand { operation: .Use { target: .Program, grade: 7 } } })
+    author_follow_all(mut n)
+    let w = new_author_channels()
+    author_hang_up(w)
+    author_desks_end(mut n, w, NAT_NOW)
+    assert !n.unconfirmed && author_progress(n) == freemix.studio_admin.ChangeProgress { refused: 1 }
+    author_release(move w)
+}
+
+test "author pages: an accepted grade is not waited for, though its reading is" {
+    let n = new_author_state(7)
+    n.grades.state.flight = .Some(GbFlight { token: 3 })
+    author_follow_all(mut n)
+    assert author_progress(n).pending
+    let w = new_author_channels()
+    let _ = w.grade_frames.try_send(GbFrame { answers: [GbAnswer.Done { token: 3, revision: 6 }].to_vec() })
+    author_hear_grades(mut n, w)
+    let .Ok(frame) = w.grade_seen.try_recv() else { assert false; return }
+    grade_board_port_take(mut n.grades, frame)
+    author_follow_all(mut n)
+    assert n.grades.state.flight.is_some() && author_progress(n) == freemix.studio_admin.ChangeProgress {}
+    // A break after that changes nothing about it.
+    grade_board_port_take(mut n.grades, GbFrame { epoch: 1 })
+    author_follow_all(mut n)
+    assert n.grades.state.flight.is_none() && author_progress(n) == freemix.studio_admin.ChangeProgress {}
+    author_release(move w)
+}
+
+test "author pages: a break counts as lost once, and an answer from after it does not help" {
+    let n = new_author_state(7)
+    n.highlights.state.flight = .Some(nat_highlight())
+    author_follow_all(mut n)
+    let w = new_author_channels()
+    let _ = w.highlight_frames.try_send(HighlightsFrame { data: HbData { epoch: 1 }, answers: [HbLinkAnswer { token: 3, outcome: .Accepted }].to_vec() })
+    for _ in 0..3 {
+        author_hear_highlights(mut n, w)
+        highlights_pull(mut n.highlights, false, 1_100, w.highlight_jobs, w.highlight_seen)
+        author_follow_all(mut n)
+    }
+    assert n.highlights.state.doubt.is_some() && author_uncertain(n)
+    assert author_progress(n) == freemix.studio_admin.ChangeProgress { lost: 1 }
+    author_release(move w)
+}
+
+test "author pages: an edit and arming are followed side by side, and a playlist that is read is no change" {
+    let n = new_author_state(7)
+    n.triggers.state.flight = .Some(nat_trigger(3))
+    n.triggers.state.live = .Some(nat_trigger(4))
+    n.lists.state.flight = .Some(nat_list(.Export { input: 4 }))
+    author_follow_all(mut n)
+    assert author_list_out(n.lists.state) == 0
+    let w = new_author_channels()
+    let _ = w.trigger_frames.try_send(TbFrame { data: TbData {}, answers: [TbReply { token: 4, outcome: .Unsent }].to_vec() })
+    author_hear_triggers(mut n, w)
+    trigger_board_port_pull(mut n.triggers, false, 1_100, w.trigger_jobs, w.trigger_seen)
+    author_follow_all(mut n)
+    assert n.triggers.state.live.is_none() && author_progress(n) == freemix.studio_admin.ChangeProgress { pending: true, refused: 1 }
+    n.triggers.state.flight = .None
+    n.trigger_log.fate = .Some(.Done)
+    n.lists.state.flight = .None
+    author_follow_all(mut n)
+    assert author_progress(n) == freemix.studio_admin.ChangeProgress { refused: 1 }
+    author_release(move w)
+}
+
+test "author pages: cue news reaches the page in order with its connection" {
+    let n = new_author_state(7)
+    let w = new_author_channels()
+    author_hear_cues(mut n, w, true, 1_000)
+    let .Ok(.Show { visible }) = w.cue_jobs.try_recv() else { assert false; return }
+    assert visible && n.cue_port.told
+    let _ = w.cue_frames.try_send(AuthorCueNews { link: 1, event: .Online { server: td_server(), role: .Graphics, revision: 5 } })
+    author_hear_cues(mut n, w, true, 1_000)
+    assert n.cue_port.link == 1 && n.cues.link.data.online && n.cues.state.online
+    nat_cue(mut n)
+    author_follow_all(mut n)
+    let _ = w.cue_frames.try_send(AuthorCueNews { link: 1, event: .Offline { problem: ca_fine() } })
+    // Hidden, but the change is still being asked about.
+    author_hear_cues(mut n, w, false, 1_100)
+    author_follow_all(mut n)
+    assert n.cues.state.doubt.is_some() && author_progress(n) == freemix.studio_admin.ChangeProgress { lost: 1 }
+    author_release(move w)
+}
+
+test "author pages: closing asks about each page once, and what was agreed to lasts" {
+    let n = new_author_state(7)
+    assert author_keep_open(mut n, NAT_NOW).is_none()
+    n.dsp.state.flight = .Some(nat_dsp())
+    n.highlights.state.flight = .Some(nat_highlight())
+    nat_cue(mut n)
+    let second: u64 = 1_000_000_000
+    assert author_keep_open(mut n, NAT_NOW) == .Some(.Dsp)
+    assert author_keep_open(mut n, NAT_NOW + 3 * second) == .Some(.Highlights)
+    // Five seconds after the first question it still counts.
+    assert author_keep_open(mut n, NAT_NOW + 5 * second) == .Some(.CueAuthor)
+    assert author_keep_open(mut n, NAT_NOW + 6 * second).is_none()
+    // While the window asks about a page of its own.
+    author_extend(mut n, NAT_NOW + 8 * second, NAT_NOW + 12 * second)
+    assert author_keep_open(mut n, NAT_NOW + 11 * second).is_none()
+    // What has run out is not brought back.
+    author_extend(mut n, NAT_NOW + 13 * second, NAT_NOW + 20 * second)
+    assert author_keep_open(mut n, NAT_NOW + 14 * second) == .Some(.Dsp)
+}
+
+test "author pages: a tag belongs to one page, and a page without news is not reported" {
+    let pages: Vec<(i64, i64, WindowPage)> = [(GB_FIRST, GB_LAST, WindowPage.Grades), (DB_FIRST, DB_LAST, WindowPage.Dsp), (TB_FIRST, TB_LAST, WindowPage.Triggers), (OB_FIRST, OB_LAST, WindowPage.Overlays),
+        (HB_FIRST, HB_LAST, WindowPage.Highlights), (CA_FIRST, CA_LAST, WindowPage.CueAuthor), (LB_FIRST, LB_LAST, WindowPage.MediaLists), (TPL_FIRST, TPL_LAST, WindowPage.Templates)].to_vec()
+    let n = new_author_state(7)
+    let end: i64 = 0
+    for row in pages {
+        assert row.0 > end && row.1 >= row.0
+        end = row.1
+        assert author_tag_page(row.0) == .Some(row.2) && author_tag_page(row.1) == .Some(row.2) && native_tag_page(row.0) != .Some(.Controls)
+        assert !author_reported(n, row.2)
+    }
+    assert author_tag_page(GB_FIRST - 1).is_none() && author_tag_page(TPL_LAST + 1).is_none() && author_reported(n, .Controls)
+    n.cues.link.data.problem = ca_text("Offline.", "Sin conexión.")
+    n.grades.data.problem = "Offline."
+    assert author_reported(n, .CueAuthor) && author_reported(n, .Grades)
+}
+
+test "author pages: tokens can be counted on from any nonce" {
+    for nonce in [0u64, 1, std.u64.MAX] {
+        let n = new_author_state(nonce)
+        assert n.grades.state.next_token < std.u64.MAX / 2 && n.templates.state.next_token < std.u64.MAX / 2
+        assert n.cues.link.nonce == "author${nonce}" && !author_held(n) && !author_uncertain(n) && author_title(mut n).is_none()
+    }
+}

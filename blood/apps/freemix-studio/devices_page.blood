@@ -85,6 +85,8 @@ priv struct DevicesState {
     // A change that went out and whose answer was lost. The next good answer
     // shows how things are, and ends the doubt.
     doubt: Option<freemix.protocol.WebAccessAction> = .None
+    /// Changes that were certainly not made: refused or never sent.
+    refused: u64 = 0
     due_ms: u64 = 0
     // The credential was refused. Only Refresh asks again.
     denied: bool = false
@@ -176,6 +178,12 @@ priv fn devices_adopt(mut s: DevicesState, secret: DevicesSecret) {
 
 // ---- Answers -------------------------------------------------------------
 
+// Forgets the change that waits. It was never sent.
+priv fn devices_drop(mut s: DevicesState) {
+    if s.next.is_some() { s.refused = s.refused.saturating_add(1) }
+    s.next = .None
+}
+
 priv fn devices_named(gateway: freemix.protocol.WebGatewayStatus, id: str) -> Option<freemix.protocol.WebDeviceEntry> {
     for device in gateway.devices { if device.id == id { return .Some(device.clone()) } }
     .None
@@ -250,7 +258,7 @@ priv fn devices_failed(mut s: DevicesState, ask: DevicesAsk, error: freemix.stud
     if refused {
         s.denied = true
         s.reveal = false
-        s.next = .None
+        devices_drop(mut s)
     }
     if refused || error.refusal.is_none() || error.refusal == .Some(.Unavailable) {
         s.gateway = .None
@@ -260,7 +268,7 @@ priv fn devices_failed(mut s: DevicesState, ask: DevicesAsk, error: freemix.stud
     }
     let status = ask.action is .Status
     let doubt = !status && error.sent && error.refusal.is_none()
-    if doubt { s.doubt = .Some(ask.action.clone()) }
+    if doubt { s.doubt = .Some(ask.action.clone()) } else if !status { s.refused = s.refused.saturating_add(1) }
     // A failed refresh must not cover the outcome of a change.
     if status && !s.note.is_empty() && !s.lost && !refused { return }
     s.note = if doubt { "UNCONFIRMED. Look before you repeat it. / Sin confirmar. ${error.message}" } else { error.message.clone() }
@@ -269,7 +277,12 @@ priv fn devices_failed(mut s: DevicesState, ask: DevicesAsk, error: freemix.stud
 
 /// Takes one answer. Call for every one.
 priv fn devices_take(mut s: DevicesState, reply: DevicesReply, now_ms: u64) {
-    if reply.ask.turn != s.turn { return }
+    if reply.ask.turn != s.turn {
+        // Of an earlier connection: a reading of this one ends the doubt. A
+        // refusal still counts.
+        if !(reply.ask.action is .Status) && reply.result is .Err(error) && (!error.sent || error.refusal.is_some()) { s.refused = s.refused.saturating_add(1) }
+        return
+    }
     s.busy = .None
     match reply.result {
         .Ok(seen) => devices_seen(mut s, reply.ask, seen, reply.sent_ms, reply.wall_ms, now_ms),
@@ -293,7 +306,7 @@ priv fn devices_reset(mut s: DevicesState) {
     s.offer = .None
     s.reveal = false
     s.busy = .None
-    s.next = .None
+    devices_drop(mut s)
     s.denied = false
     s.device = ""
     s.armed_until = 0
@@ -310,7 +323,7 @@ priv fn devices_leave(mut s: DevicesState) {
     s.armed_until = 0
     devices_forget(mut s)
     // A withdrawal or revocation still goes out. A new code would be unseen.
-    if s.next is .Some(ask) && ask.action is .Pair { .. } { s.next = .None }
+    if s.next is .Some(ask) && ask.action is .Pair { .. } { devices_drop(mut s) }
 }
 
 /// Follows the page and the clock. `visible` is false on another page, while

@@ -1,0 +1,46 @@
+namespace freemix_studio_main
+
+// Ties the Settings page to its worker. Main thread only. Nothing here opens a
+// file or waits.
+
+/// Once per pass on every page. `shown`: the page is on screen and the window
+/// can be seen. `epoch` is `NativeFeed.epoch`.
+priv fn settings_mount_turn(mut p: SettingsPane, mut m: SettingsMount, view: freemix.studio_admin.OutputView, epoch: u64, shown: bool, now_ms: u64,
+    w: SettingsWires, board: std.sync.Channel<BoardJob>) needs { OutputKit } {
+    if shown && !m.readonly { settings_pane_collect(p, mut m.desk) }
+    while w.replies.try_recv() is .Ok(reply) {
+        let d = settings_mount_data(m, view)
+        settings_mount_take(mut m, d, reply, now_ms)
+    }
+    if settings_mount_step(mut m, view, epoch, shown, now_ms) is .Some(request) {
+        if board.try_send(.Act { epoch, action: native_shortcut(request) }) is .Err(_) { settings_desk_unsent(mut m.desk) }
+    }
+    settings_mount_flush(mut m, w)
+    if shown { paint_settings_pane(mut p, m.desk, m.data) }
+}
+
+/// Handles a tag from SX_FIRST to SX_LAST. Call only while the page is shown.
+priv fn settings_mount_pressed(p: SettingsPane, mut m: SettingsMount, view: freemix.studio_admin.OutputView, tag: i64, now_ms: u64, w: SettingsWires) needs { OutputKit } {
+    if m.readonly { return }
+    settings_pane_collect(p, mut m.desk)
+    settings_mount_press(mut m, view, tag, now_ms)
+    settings_mount_flush(mut m, w)
+}
+
+// A job without room stays and is offered again on the next pass.
+priv fn settings_mount_flush(mut m: SettingsMount, w: SettingsWires) {
+    if settings_mount_ask(m) is .Some(ask) && w.jobs.try_send(ask.clone()) is .Ok(_) { settings_mount_sent(mut m, ask) }
+}
+
+/// Call after the worker was joined. True: an import or a write has no known
+/// end, so the window must not report a clean close.
+priv fn settings_mount_end(mut m: SettingsMount, w: SettingsWires) -> bool {
+    while w.replies.try_recv() is .Ok(reply) { settings_mount_take(mut m, SettingsDeskData {}, reply, 0) }
+    while w.jobs.try_recv() is .Ok(_) {}
+    settings_mount_pending(m)
+}
+
+priv fn settings_guide_bind(mut g: GuideDesk, l: GuideLists, page: Option<WindowPage>, p: SettingsPane) needs { OutputKit } {
+    guide_pair(mut g, l, page, SETTINGS_GUIDE_FIELDS, [p.source.view, p.merge.view, p.path, p.name, p.replace])
+    for (_, view) in p.buttons { guide_bind(mut g, l, page, [view]) }
+}

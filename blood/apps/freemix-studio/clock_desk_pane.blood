@@ -1,0 +1,342 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Clocks page. Main thread only. The host builds it in
+// an empty page that fills the window, and calls `clock_page_turn` once per
+// pass, also while another page is shown, and `clock_page_pressed` for each
+// tag from CK_FIRST to CK_LAST.
+//
+// Only native controls, in reading order, so the Tab key and VoiceOver reach
+// each one. Every text is in the window's language.
+
+// `said` is the title and spoken text that the control has.
+priv struct ClockPageButton { tag: i64, view: Ref, said: str = "" }
+
+priv struct ClockPageLine { pick: Ref, run: Ref, name: TextLine, value: TextLine, text: TextLine, said: str = "", alarm: bool = false }
+
+// `shown` is the text that was painted, or read since.
+priv struct ClockPageEntry { field: ClockPageField, view: Ref, caption: Option<TextLine>, shown: str = "" }
+
+priv struct ClockPagePane {
+    root: Ref
+    lang: freemix.ui.GuideLanguage = .En
+    // The language of the fixed names below. None: not written yet.
+    named: Option<freemix.ui.GuideLanguage> = .None
+    summary: TextLine
+    lines: Vec<ClockPageLine>
+    pages: TextLine
+    live: TextLine
+    editor: TextLine
+    // Amount, name, start, end and offset.
+    entries: Vec<ClockPageEntry>
+    kind: Picker<ClockFormKind>
+    kind_shown: ClockFormKind = .Down
+    format: Picker<freemix.protocol.ClockDeskFormat>
+    format_shown: freemix.protocol.ClockDeskFormat = .HoursMinutesSeconds
+    input: Picker<u64>
+    input_shown: u64 = 0
+    overrun: Ref
+    overrun_said: str = ""
+    buttons: Vec<ClockPageButton>
+    hint: TextLine
+    seen: ClockPageSeen = ClockPageSeen {}
+}
+
+priv fn clock_page_button(mut buttons: Vec<ClockPageButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+    buttons.push(ClockPageButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)) })
+}
+
+priv fn clock_page_entry(mut entries: Vec<ClockPageEntry>, root: Ref, field: ClockPageField, x: f64, top: f64, caption: f64, w: f64) needs { OutputKit } {
+    let label: Option<TextLine> = .None
+    if caption > 0.0 { label = .Some(text_line(root, x, top + 2.0, caption)) }
+    entries.push(ClockPageEntry { field, view: input_field(root, "", "", x + caption, top, w), caption: label })
+}
+
+/// Builds the page inside `root`, which must fill the window's content view.
+priv fn build_clock_page_pane(root: Ref, picks: Ref) -> ClockPagePane needs { OutputKit } {
+    let b: Vec<ClockPageButton> = []
+    let entries: Vec<ClockPageEntry> = []
+    let summary = text_line(root, 20.0, 66.0, 530.0, true)
+    clock_page_button(mut b, root, picks, CK_REFRESH, 564.0, 60.0, 100.0)
+    let lines: Vec<ClockPageLine> = []
+    for i in 0..CK_ROWS {
+        let top = 96.0 + i.to_f64() * 25.0
+        let pick = push_button(root, picks, "", CK_ROW + i.to_i64(), spot(15.0, top - 4.0, 60.0, 26.0))
+        let name = text_line(root, 80.0, top, 180.0)
+        let value = text_line(root, 266.0, top, 96.0, true)
+        let text = text_line(root, 368.0, top, 186.0)
+        let run = push_button(root, picks, "", CK_ROW_RUN + i.to_i64(), spot(560.0, top - 4.0, 104.0, 26.0))
+        lines.push(ClockPageLine { pick, run, name, value, text })
+    }
+    let pages = text_line(root, 20.0, 354.0, 220.0)
+    clock_page_button(mut b, root, picks, CK_BACK, 244.0, 348.0, 44.0)
+    clock_page_button(mut b, root, picks, CK_NEXT, 286.0, 348.0, 44.0)
+    clock_page_button(mut b, root, picks, CK_NEW, 534.0, 348.0, 130.0)
+
+    let live = text_line(root, 20.0, 386.0, 640.0, true)
+    clock_page_button(mut b, root, picks, CK_START, 15.0, 406.0, 96.0)
+    clock_page_button(mut b, root, picks, CK_PAUSE, 109.0, 406.0, 96.0)
+    clock_page_button(mut b, root, picks, CK_RESET, 203.0, 406.0, 110.0)
+    clock_page_button(mut b, root, picks, CK_MINUTE_LESS, 339.0, 406.0, 83.0)
+    clock_page_button(mut b, root, picks, CK_TEN_LESS, 420.0, 406.0, 83.0)
+    clock_page_button(mut b, root, picks, CK_TEN_MORE, 501.0, 406.0, 83.0)
+    clock_page_button(mut b, root, picks, CK_MINUTE_MORE, 582.0, 406.0, 83.0)
+    clock_page_entry(mut entries, root, .Amount, 20.0, 439.0, 60.0, 110.0)
+    clock_page_button(mut b, root, picks, CK_SET, 200.0, 436.0, 96.0)
+    clock_page_button(mut b, root, picks, CK_ADD, 294.0, 436.0, 96.0)
+    clock_page_button(mut b, root, picks, CK_TAKE, 388.0, 436.0, 96.0)
+
+    let editor = text_line(root, 20.0, 472.0, 640.0, true)
+    clock_page_entry(mut entries, root, .Name, 20.0, 496.0, 60.0, 200.0)
+    let kind = picker<ClockFormKind>(root, "", "", 292.0, 494.0, 196.0)
+    let format = picker<freemix.protocol.ClockDeskFormat>(root, "", "", 490.0, 494.0, 174.0)
+    // The fields of the other kinds are hidden, so these share one row.
+    clock_page_entry(mut entries, root, .Preset, 20.0, 526.0, 60.0, 110.0)
+    clock_page_entry(mut entries, root, .Limit, 208.0, 526.0, 50.0, 110.0)
+    clock_page_entry(mut entries, root, .Offset, 20.0, 526.0, 60.0, 110.0)
+    let input = picker<u64>(root, "", "", 76.0, 524.0, 410.0)
+    let overrun = check_box(root, picks, "", spot(390.0, 527.0, 270.0, 22.0))
+    OutputKit.set_tag(overrun, CK_OVERRUN)
+    clock_page_button(mut b, root, picks, CK_SAVE, 15.0, 554.0, 96.0)
+    clock_page_button(mut b, root, picks, CK_DISCARD, 109.0, 554.0, 106.0)
+    clock_page_button(mut b, root, picks, CK_KEEP, 213.0, 554.0, 110.0)
+    clock_page_button(mut b, root, picks, CK_REMOVE, 321.0, 554.0, 106.0)
+    clock_page_button(mut b, root, picks, CK_REPEAT, 433.0, 554.0, 130.0)
+    clock_page_button(mut b, root, picks, CK_DISMISS, 561.0, 554.0, 103.0)
+    let hint = text_line(root, 20.0, 592.0, 640.0)
+    ClockPagePane { root, summary, lines: move lines, pages, live, editor, entries: move entries, kind, format, input, overrun, buttons: move b, hint }
+}
+
+/// Follows the window's language. The next paint rewrites every text.
+priv fn clock_page_language(mut p: ClockPagePane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+/// The view of a field, for the window's Help. In the order of CK_FIELDS.
+priv fn clock_page_view(p: ClockPagePane, field: ClockPageField) -> Ref {
+    for entry in p.entries { if entry.field == field { return entry.view } }
+    match field { .Kind => p.kind.view, .Format => p.format.view, _ => p.input.view }
+}
+
+// The text that a field shows.
+priv fn clock_page_entry_text(s: ClockPageState, form: ClockForm, field: ClockPageField) -> str {
+    match field {
+        .Amount => s.amount.clone(), .Name => form.name.clone(), .Preset => form.preset.clone(),
+        .Limit => form.limit.clone(), .Offset => form.offset.clone(), _ => "",
+    }
+}
+
+/// The form with what was typed into one field.
+priv fn clock_page_entered(form: ClockForm, field: ClockPageField, text: str) -> ClockForm {
+    let next = form.clone()
+    match field {
+        .Name => next.name = text.clone(),
+        .Preset => next.preset = text.clone(),
+        .Limit => next.limit = text.clone(),
+        .Offset => next.offset = text.clone(),
+        _ => {}
+    }
+    next
+}
+
+// Takes what the operator changed since the last pass, for the clock it was
+// typed for.
+priv fn clock_page_collect(mut p: ClockPagePane, mut s: ClockPageState) needs { OutputKit } {
+    if p.named.is_none() { return }
+    let form = clock_page_form(s)
+    for i in 0..p.entries.len() {
+        let text = exact_text(p.entries[i].view)
+        if text == p.entries[i].shown { continue }
+        p.entries[i].shown = text.clone()
+        // Too long to read. Painting brings the last good text back.
+        if text == "\n" { continue }
+        if p.entries[i].field == .Amount { s.amount = move text } else { form = clock_page_entered(form, p.entries[i].field, text) }
+    }
+    if selected(p.kind) is .Some(kind) && kind != p.kind_shown {
+        p.kind_shown = kind
+        form = clock_form_turned(form, kind)
+    }
+    if selected(p.format) is .Some(format) && format != p.format_shown {
+        p.format_shown = format
+        form.format = format
+    }
+    if selected(p.input) is .Some(input) && input != p.input_shown {
+        p.input_shown = input
+        form.input = input
+    }
+    clock_page_typed(mut s, form)
+}
+
+priv fn paint_clock_field(view: Ref, field: ClockPageField, lang: freemix.ui.GuideLanguage) needs { OutputKit } {
+    let (name, help) = clock_page_field_text(field)
+    OutputKit.speak(view, words(name.pick(lang)))
+    OutputKit.tip(view, words(help.pick(lang)))
+}
+
+priv fn clock_page_caption(field: ClockPageField) -> freemix.ui.GuideText {
+    match field {
+        .Amount => freemix.ui.guide_text("Time", "Tiempo"), .Name => freemix.ui.guide_text("Name", "Nombre"),
+        .Preset => freemix.ui.guide_text("Start", "Inicio"), .Limit => freemix.ui.guide_text("End", "Final"),
+        .Offset => freemix.ui.guide_text("UTC", "UTC"), _ => freemix.ui.guide_text("", ""),
+    }
+}
+
+// Names that stay the same until the language changes.
+priv fn paint_clock_names(mut p: ClockPagePane) needs { OutputKit } {
+    if p.named == .Some(p.lang) { return }
+    p.named = .Some(p.lang)
+    for entry in p.entries { paint_clock_field(entry.view, entry.field, p.lang) }
+    paint_clock_field(p.kind.view, .Kind, p.lang)
+    paint_clock_field(p.format.view, .Format, p.lang)
+    paint_clock_field(p.input.view, .Input, p.lang)
+}
+
+priv fn paint_clock_lines(mut p: ClockPagePane, s: ClockPageState, data: ClockPageData) needs { OutputKit } {
+    let rows = clock_page_shown(s)
+    for i in 0..p.lines.len() {
+        let gone = i >= rows.len()
+        OutputKit.hide(p.lines[i].pick, gone)
+        OutputKit.hide(p.lines[i].run, gone || !clock_page_timer(rows[i]))
+        if gone {
+            tool_line(mut p.lines[i].name, "")
+            put(mut p.lines[i].value, "")
+            tool_line(mut p.lines[i].text, "")
+            continue
+        }
+        let row = rows[i]
+        let name = row.definition.name
+        let chosen = row.definition.clock == s.chosen
+        let text = clock_page_line_text(row).pick(p.lang)
+        let running = clock_page_running(row)
+        tool_line(mut p.lines[i].name, name)
+        put(mut p.lines[i].value, row.text)
+        tool_line(mut p.lines[i].text, text)
+        OutputKit.enable(p.lines[i].run, clock_page_enabled(s, data, CK_ROW_RUN + i.to_i64()))
+        let alarm = clock_page_alarm(row)
+        if p.lines[i].alarm != alarm {
+            p.lines[i].alarm = alarm
+            let c = OutputKit.color_class()
+            OutputKit.ink(p.lines[i].text.view, if alarm { OutputKit.red(c) } else { OutputKit.plain_color(c) })
+        }
+        // Without the value: a name that changed every second would never be
+        // read to its end.
+        let title = "${if chosen { "▸ " } else { "" }}${s.page * CK_ROWS + i + 1}"
+        let said = "${title} ${name} ${text} ${p.lang}"
+        if p.lines[i].said == said { continue }
+        p.lines[i].said = said
+        let choice = if chosen { freemix.ui.guide_text("Clock ${name}, chosen, ${text}", "Reloj ${name}, elegido, ${text}") } else { freemix.ui.guide_text("Choose clock ${name}, ${text}", "Elegir reloj ${name}, ${text}") }
+        let act = clock_page_title(ClockPageState {}, if running { CK_PAUSE } else { CK_START }).pick(p.lang)
+        OutputKit.title(p.lines[i].pick, words(title))
+        OutputKit.speak(p.lines[i].pick, words(choice.pick(p.lang)))
+        OutputKit.title(p.lines[i].run, words(act))
+        OutputKit.speak(p.lines[i].run, words("${act}, ${name}"))
+    }
+}
+
+/// The media inputs to choose from. A saved input that is gone stays listed.
+priv fn clock_page_inputs(names: [(u64, str)], chosen: u64, lang: freemix.ui.GuideLanguage) -> Vec<(u64, str)> {
+    // The number keeps titles apart: a menu drops one of two that are equal.
+    let rows: Vec<(u64, str)> = [(0u64, freemix.ui.guide_text("Program", "Programa").pick(lang))].to_vec()
+    for name in names { rows.push((name.0, "${name.0}   ${name.1}")) }
+    if !(rows.any { row => row.0 == chosen }) { rows.push((chosen, "${chosen}   ${freemix.ui.guide_text("Missing input", "Entrada ausente").pick(lang)}")) }
+    rows
+}
+
+priv fn paint_clock_form(mut p: ClockPagePane, s: ClockPageState, data: ClockPageData, names: [(u64, str)]) needs { OutputKit } {
+    let form = clock_page_form(s)
+    let editable = clock_page_editable(s, data)
+    let some = clock_page_row(s).is_some() || clock_page_drafted(s).is_some()
+    let timer = clock_page_row(s) is .Some(row) && clock_page_timer(row)
+    tool_line(mut p.editor, clock_page_editor_text(s).pick(p.lang))
+    for i in 0..p.entries.len() {
+        let field = p.entries[i].field
+        let live = field == .Amount
+        let shown = live || (some && clock_page_field_shown(form.kind, field))
+        let view = p.entries[i].view
+        OutputKit.hide(view, !shown)
+        OutputKit.enable(view, if live { timer && clock_page_runs(s.role) } else { editable })
+        put_field(view, clock_page_entry_text(s, form, field))
+        p.entries[i].shown = exact_text(view)
+        let caption = if shown { clock_page_caption(field).pick(p.lang) } else { "" }
+        if p.entries[i].caption.is_some() {
+            let .Some(line) = p.entries[i].caption.take() else { continue }
+            put(mut line, caption)
+            p.entries[i].caption = .Some(move line)
+        }
+    }
+    let kinds: Vec<(ClockFormKind, str)> = []
+    for kind in [ClockFormKind.Down, .Up, .Day, .Media] { kinds.push((kind, clock_page_kind_text(kind).pick(p.lang))) }
+    fill_picker(mut p.kind, kinds)
+    pick_value(p.kind, form.kind)
+    p.kind_shown = form.kind
+    let formats: Vec<(freemix.protocol.ClockDeskFormat, str)> = []
+    for format in clock_form_formats(form.kind) { formats.push((format, clock_page_format_text(format).pick(p.lang))) }
+    fill_picker(mut p.format, formats)
+    pick_value(p.format, form.format)
+    p.format_shown = selected(p.format) ?? form.format
+    fill_picker(mut p.input, clock_page_inputs(names, form.input, p.lang))
+    pick_value(p.input, form.input)
+    p.input_shown = form.input
+    OutputKit.hide(p.kind.view, !some)
+    OutputKit.hide(p.format.view, !some)
+    OutputKit.hide(p.input.view, !some || form.kind != .Media)
+    OutputKit.enable(p.kind.view, editable)
+    OutputKit.enable(p.format.view, editable)
+    OutputKit.enable(p.input.view, editable)
+
+    // A click has already switched the box: put back what is true.
+    OutputKit.set_state(p.overrun, if form.overrun { 1 } else { 0 })
+    OutputKit.hide(p.overrun, !some || !clock_form_timer(form.kind))
+    OutputKit.enable(p.overrun, editable)
+    let title = clock_page_title(ClockPageState {}, CK_OVERRUN).pick(p.lang)
+    if p.overrun_said != title {
+        p.overrun_said = title.clone()
+        OutputKit.title(p.overrun, words(title))
+        OutputKit.tip(p.overrun, words(clock_page_help(CK_OVERRUN).pick(p.lang)))
+    }
+}
+
+priv fn paint_clock_page(mut p: ClockPagePane, s: ClockPageState, data: ClockPageData, names: [(u64, str)]) needs { OutputKit } {
+    paint_clock_names(mut p)
+    tool_line(mut p.summary, clock_page_header(s, data).pick(p.lang))
+    paint_clock_lines(mut p, s, data)
+    put(mut p.pages, clock_page_pages_text(s).pick(p.lang))
+    put(mut p.live, clock_page_live_text(s).pick(p.lang))
+    paint_clock_form(mut p, s, data, names)
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        OutputKit.enable(p.buttons[i].view, clock_page_enabled(s, data, tag))
+        if tag == CK_REPEAT || tag == CK_DISMISS { OutputKit.hide(p.buttons[i].view, s.doubt.is_none()) }
+        let title = clock_page_title(s, tag).pick(p.lang)
+        let help = clock_page_help(tag).pick(p.lang)
+        let said = "${title}. ${help}"
+        if p.buttons[i].said == said { continue }
+        p.buttons[i].said = said.clone()
+        OutputKit.title(p.buttons[i].view, words(title))
+        OutputKit.tip(p.buttons[i].view, words(help))
+        // Signs alone say nothing when read aloud.
+        OutputKit.speak(p.buttons[i].view, words(if tag == CK_BACK || tag == CK_NEXT || clock_page_step(tag) != 0 { help } else { said }))
+    }
+    tool_line(mut p.hint, clock_page_hint(s, data).pick(p.lang))
+    p.seen = clock_page_seen(s)
+}
+
+/// The whole page, once per pass of the window's loop, also while another page
+/// is shown: an answer still arrives. It reads and paints only when `shown`.
+/// `names` are the show's inputs, for the media menu.
+priv fn clock_page_turn(mut p: ClockPagePane, mut m: ClockMount, shown: bool, now_ms: u64, names: [(u64, str)],
+    jobs: std.sync.Channel<ClockLinkJob>, frames: std.sync.Channel<ClockLinkFrame>) needs { OutputKit } {
+    if shown { clock_page_collect(mut p, mut m.state) }
+    clock_mount_pull(mut m, shown, now_ms, jobs, frames)
+    if shown { paint_clock_page(mut p, m.state, m.data, names) }
+}
+
+/// Handles the tag of a pressed control or menu item from CK_FIRST to CK_LAST,
+/// and sends what it asks for at once. Call only while the page is shown.
+priv fn clock_page_pressed(mut p: ClockPagePane, mut m: ClockMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<ClockLinkJob>) needs { OutputKit } {
+    clock_page_collect(mut p, mut m.state)
+    clock_page_sync(mut m.state, m.data, now_ms)
+    if tag == CK_REFRESH {
+        let _ = jobs.try_send(.Refresh)
+        return
+    }
+    let next = clock_page_press(mut m.state, m.data, tag, p.seen)
+    clock_mount_send(mut m, next, jobs)
+}

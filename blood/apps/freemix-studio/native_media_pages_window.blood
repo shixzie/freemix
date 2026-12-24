@@ -12,6 +12,9 @@ priv struct MediaPanes {
     virtual: VirtualSetPane
     plugins: PluginDeskPane
     devices: DevicesPane
+    clocks: ClockPagePane
+    mics: MicBoardPane
+    scoreboard: ScorePane
     // Whether the last pass had the Guests page on screen.
     guests_shown: bool = false
     lang: freemix.ui.GuideLanguage = .En
@@ -32,6 +35,9 @@ priv fn build_media_panes(b: Board) -> MediaPanes needs { OutputKit } {
         virtual: build_virtual_set_pane(b.natives[first + 3], b.picks),
         plugins: build_plugin_desk_pane(b.natives[first + 4], b.picks),
         devices: build_devices_pane(b.natives[first + 5], b.picks),
+        clocks: build_clock_page_pane(b.natives[page_index(.Clocks) - NATIVE_FIRST], b.picks),
+        mics: build_mic_board_pane(b.natives[page_index(.Mics) - NATIVE_FIRST], b.picks),
+        scoreboard: build_score_pane(b.natives[page_index(.Scoreboard) - NATIVE_FIRST], b.picks),
     }
 }
 
@@ -39,6 +45,9 @@ priv fn build_media_panes(b: Board) -> MediaPanes needs { OutputKit } {
 priv fn media_collect(mut p: MediaPanes, mut n: NativeState, page: WindowPage) needs { OutputKit } {
     if page == .VirtualSet { virtual_set_collect(mut p.virtual, mut n.virtual.state) }
     if page == .Plugins { plugin_desk_collect(mut p.plugins, mut n.plugins.state) }
+    if page == .Clocks { clock_page_collect(mut p.clocks, mut n.clocks.state) }
+    if page == .Mics { mic_board_collect(mut p.mics, mut n.mics) }
+    if page == .Scoreboard { score_desk_collect(mut p.scoreboard, mut n.scoreboard.state) }
 }
 
 /// Whether anyone can see the window. A snapshot counts.
@@ -47,7 +56,8 @@ priv fn media_window_seen(b: Board, app: Ref, offscreen: bool) -> bool needs { O
 }
 
 /// Handles one tag of these pages. False: it belongs to another page.
-priv fn media_press(mut p: MediaPanes, mut n: NativeState, tag: i64, now: u64, w: MediaWires) -> bool needs { OutputKit, GuestClipboard } {
+priv fn media_press(mut p: MediaPanes, mut n: NativeState, view: freemix.studio_admin.OutputView, tag: i64, now: u64, w: MediaWires)
+    -> bool needs { OutputKit, GuestClipboard } {
     let .Some(page) = native_tag_page(tag) else { return false }
     match page {
         .Keyframes => keyframes_button(p.keys, mut n.keys.state, tag),
@@ -64,6 +74,9 @@ priv fn media_press(mut p: MediaPanes, mut n: NativeState, tag: i64, now: u64, w
         .VirtualSet => virtual_set_button(mut p.virtual, mut n.virtual.state, tag, now),
         .Plugins => plugin_desk_pressed(mut p.plugins, mut n.plugins, tag, now / 1_000_000, w.plugin_jobs),
         .Devices => devices_press(mut n.devices, tag, now / 1_000_000),
+        .Clocks => clock_page_pressed(mut p.clocks, mut n.clocks, tag, now / 1_000_000, w.clock_jobs),
+        .Mics => mic_board_pressed(mut p.mics, mut n.mics, tag, now / 1_000_000, w.mic_jobs),
+        .Scoreboard => score_desk_pressed(mut p.scoreboard, mut n.scoreboard, view, tag, now / 1_000_000, w.score_jobs),
         _ => return false,
     }
     true
@@ -102,6 +115,11 @@ priv fn media_pass(mut p: MediaPanes, mut n: NativeState, page: WindowPage, view
 
     media_devices_follow(mut n)
     devices_frame(mut p.devices, mut n.devices, seen && page == .Devices, sight.offscreen, now_ms, w.device_jobs, w.device_replies)
+    let clock_names: Vec<(u64, str)> = if seen && page == .Clocks { media_names(view) } else { [] }
+    clock_page_turn(mut p.clocks, mut n.clocks, seen && page == .Clocks, now_ms, clock_names.view_of(), w.clock_jobs, w.clock_frames)
+    let stage = if (seen && page == .Mics) || n.mics.told { mic_board_stage(view) } else { MicBoardStage {} }
+    mic_board_turn(mut p.mics, mut n.mics, seen && page == .Mics, stage, now_ms, w.mic_jobs, w.mic_frames)
+    score_desk_turn(mut p.scoreboard, mut n.scoreboard, view, seen && page == .Scoreboard, now_ms, w.score_jobs, w.score_frames)
 }
 
 /// Puts the titles that the Guests page wrote into the window's language, on

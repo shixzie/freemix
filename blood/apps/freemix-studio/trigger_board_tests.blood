@@ -1,0 +1,388 @@
+namespace freemix_studio_main
+
+// The Triggers page without a session or a window. `tbt_*` are also used by the
+// tests of its session.
+
+priv fn tbt_rule(id: u64, shortcut: u64 = 3, delay: u32 = 0) -> freemix.protocol.TriggerEditRule {
+    freemix.protocol.TriggerEditRule { rule: id, event: .TransitionIn, shortcut, delay_frames: delay }
+}
+
+priv fn tbt_sheet(rules: Vec<freemix.protocol.TriggerEditRule>, armed: bool = false, generation: u64 = 4) -> freemix.protocol.TriggerEditSheet {
+    let rows = rules.map { rule =>
+        let state: freemix.protocol.TriggerEditState = if !rule.enabled { .Disabled } else if armed { .Armed } else { .Held }
+        freemix.protocol.TriggerEditRow { rule: rule.clone(), state }
+    }
+    freemix.protocol.TriggerEditSheet { input: 2, generation, fingerprint: freemix.protocol.trigger_edit_fingerprint(rules.view_of()), locked: false, next_rule: 9, rows }
+}
+
+priv fn tbt_data(role: freemix.protocol.Role, sheet: freemix.protocol.TriggerEditSheet, revision: u64 = 5) -> TbData {
+    let rules = sheet.rows.len().to_u32()
+    let overview: Vec<freemix.protocol.TriggerEditInput> = if rules == 0 { [] } else { [freemix.protocol.TriggerEditInput { input: 2, rules, armed: 0 }].to_vec() }
+    TbData { online: true, epoch: 1, role: .Some(role), current: true, stamp: revision, server: .Some(td_server()), inputs: [(2u64, "Host"), (5u64, "Clip")].to_vec(),
+        shortcuts: [TbShortcut { id: 3, name: "Lower third", enabled: true }, TbShortcut { id: 4, name: "Sting", enabled: false }].to_vec(),
+        overview: .Some(overview), view: .Some(freemix.ui.TriggerDeskView { server: td_server(), revision, sheet: sheet.clone() }) }
+}
+
+priv fn tbt_state(data: TbData) -> TbState {
+    let s = TbState {}
+    tb_sync(mut s, data, 1_000)
+    s
+}
+
+// Presses what is on screen now.
+priv fn tbt_press(mut s: TbState, data: TbData, tag: i64) -> Option<TbOperation> {
+    let seen = tb_seen(s)
+    tb_press(mut s, data, tag, seen)
+}
+
+priv fn tbt_command(operation: Option<TbOperation>) -> Option<freemix.protocol.TriggerEditCommand> {
+    if operation is .Some(ready) && ready.act is .Edit { command, .. } { .Some(command.clone()) } else { .None }
+}
+
+priv fn tbt_action(operation: Option<TbOperation>) -> Option<freemix.protocol.TriggerEditAction> {
+    if operation is .Some(ready) && ready.act is .Live { action } { .Some(action.clone()) } else { .None }
+}
+
+priv fn tbt_delay(mut s: TbState, data: TbData, delay: str) {
+    let .Some(form) = tb_shown(s) else { return }
+    form.delay = delay.clone()
+    tb_type(mut s, data, form)
+}
+
+priv fn tbt_tags() -> Vec<i64> {
+    let out: Vec<i64> = []
+    for tag in TB_REFRESH..=TB_DISMISS { out.push(tag) }
+    for i in 0..TB_ROWS.to_i64() { out.push(TB_ROW + i) }
+    out
+}
+
+test "trigger board: every control has its own tag, words in both languages and an entry in Help" {
+    let guides: Vec<GuideEntry> = []
+    trigger_board_guides(mut guides)
+    let tags = tbt_tags()
+    for i in 0..tags.len() {
+        assert tags[i] >= TB_FIRST && tags[i] <= TB_LAST
+        for j in i + 1..tags.len() { assert tags[i] != tags[j] }
+        assert (guides.filter { g => tags[i] >= g.first && tags[i] < g.first + g.count }).len() == 1
+    }
+    for tag in TB_REFRESH..=TB_DISMISS {
+        let (help, menu, title) = (tb_help(tag), tb_menu_title(tag), tb_title(TbState {}, tag))
+        assert !help.en.is_empty() && help.en != help.es && !menu.en.is_empty() && menu.en != menu.es && !title.es.is_empty()
+    }
+    for id in TB_FIELD_IDS { assert tb_field_name(id).en != tb_field_name(id).es && tb_field_help(id).en != tb_field_help(id).es }
+    for event in 0..TB_EVENTS { assert tb_event_title(event).en != tb_event_title(event).es }
+    let (en, es) = (trigger_board_menu(.En), trigger_board_menu(.Es))
+    for i in 0..en.len() { assert en[i].tag == es[i].tag && en[i].title != es[i].title && en[i].key.is_empty() && tags.contains(en[i].tag) }
+}
+
+test "trigger board: every saved rule can be shown and read back, and bad text is explained" {
+    let every: Vec<freemix.protocol.TriggerEditEvent> = [
+        .TransitionIn, .TransitionOut, .OverlayIn, .OverlayOut, .Completed, .PlaybackTime { frames: 1 }, .PlaybackRemaining { frames: 4_294_967_295 },
+        .CountdownCompleted { clock: "Main" }, .CountdownTime { clock: "Main", value_ms: -1_250 }, .CountdownRemaining { clock: " Main", remaining_ms: 1 }, .ReplayCompleted,
+    ]
+    for i in 0..every.len() {
+        let rule = freemix.protocol.TriggerEditRule { event: every[i].clone(), enabled: false, cooldown_frames: 90_000, while_active: i == 0 || i == 2, ..tbt_rule(7, 3, 12) }
+        let form = tb_form(rule)
+        assert form.event == i && tb_rule(form, 7) == .Ok(rule)
+    }
+    let bad: Vec<TbForm> = [
+        TbForm {}, TbForm { event: 5, shortcut: 3, amount: "0" }, TbForm { event: 6, shortcut: 3, amount: "1.5" }, TbForm { event: 7, shortcut: 3, clock: " " },
+        TbForm { event: 8, shortcut: 3, clock: "Main", amount: "x" }, TbForm { event: 9, shortcut: 3, clock: "Main", amount: "0" },
+        TbForm { event: 8, shortcut: 3, clock: "Main", amount: "360000.001" }, TbForm { shortcut: 3, delay: "90001" }, TbForm { shortcut: 3, cooldown: "-1" },
+    ]
+    for form in bad {
+        let .Err(why) = tb_rule(form, 1) else { assert false; return }
+        assert !why.en.is_empty() && why.en != why.es
+    }
+}
+
+test "trigger board: a typed change is a draft until Save, which names all that was read" {
+    let data = tbt_data(.Graphics, tbt_sheet([tbt_rule(1), tbt_rule(2)]))
+    let s = tbt_state(data)
+    assert s.input == 2 && s.rule == 1 && !tb_unsaved(s) && !tb_enabled(s, data, TB_SAVE)
+    tbt_delay(mut s, data, "x")
+    assert tb_unsaved(s) && !tb_enabled(s, data, TB_SAVE) && tb_hint(s, data).en.contains("delay")
+    tbt_delay(mut s, data, "0")
+    assert !tb_unsaved(s)
+    tbt_delay(mut s, data, "10")
+    // The page stays with what is not saved.
+    tb_choose_input(mut s, 5)
+    assert s.input == 2 && tbt_press(mut s, data, TB_ROW + 1).is_none() && s.rule == 1 && !tb_enabled(s, data, TB_REMOVE)
+    let sent = tbt_press(mut s, data, TB_SAVE)
+    let .Some(TbOperation { act: .Edit { command, revision }, token, .. }) = sent else { assert false; return }
+    assert revision == 5 && command.input == 2 && command.generation == 4 && command.operation == .Replace { rule: tbt_rule(1, 3, 10) }
+    assert data.view is .Some(view) && command.fingerprint == view.sheet.fingerprint
+    // One at a time, and nothing is typed meanwhile.
+    assert tbt_press(mut s, data, TB_SAVE).is_none()
+    tbt_delay(mut s, data, "99")
+    assert s.draft is .Some(held) && held.form.delay == "10" && !tb_answer(mut s, token + 1, .Accepted)
+    for (outcome, word) in [(TbOutcome.Refused { issue: "unknown_shortcut" }, "Not saved"), (TbOutcome.Unsent, "NOT SENT"), (TbOutcome.Stale, "nothing was done")] {
+        let left = s.clone()
+        assert tb_answer(mut left, token, outcome) && left.draft.is_some() && left.flight.is_none() && tb_hint(left, data).en.contains(word)
+    }
+    assert tb_answer(mut s, token, .Accepted) && !tb_unsaved(s) && s.live.is_none()
+}
+
+test "trigger board: a new rule takes the server's number and keeps every setting" {
+    let data = tbt_data(.Admin, tbt_sheet([]))
+    let s = tbt_state(data)
+    assert s.input == 2 && s.rule == 0 && tb_shown(s).is_none()
+    assert tbt_press(mut s, data, TB_NEW).is_none() && s.flight.is_none() && tb_unsaved(s)
+    tb_type(mut s, data, TbForm { event: 0, shortcut: 4, delay: "5", cooldown: "50", active: true, enabled: true })
+    let .Some(command) = tbt_command(tbt_press(mut s, data, TB_SAVE)) else { assert false; return }
+    let rule = freemix.protocol.TriggerEditRule { cooldown_frames: 50, while_active: true, ..tbt_rule(9, 4, 5) }
+    assert command.operation == .Add { rule, index: .None }
+    let full = tbt_sheet([])
+    full.next_rule = 0
+    let none = tbt_data(.Admin, full)
+    assert !tb_enabled(tbt_state(none), none, TB_NEW)
+    // Another kind of event drops what no longer applies.
+    let other = tbt_state(data)
+    let _ = tbt_press(mut other, data, TB_NEW)
+    tb_type(mut other, data, TbForm { event: 5, shortcut: 3, amount: "", active: true })
+    tb_type(mut other, data, TbForm { event: 5, shortcut: 3, amount: "250" })
+    tb_type(mut other, data, TbForm { event: 8, shortcut: 3, amount: "250", clock: "Main" })
+    assert tb_shown(other) is .Some(form) && form.amount.is_empty() && !form.active
+}
+
+test "trigger board: another person's change is a conflict only when it touches the unsaved rule" {
+    let data = tbt_data(.Graphics, tbt_sheet([tbt_rule(1), tbt_rule(2)]))
+    let s = tbt_state(data)
+    tbt_delay(mut s, data, "10")
+    let beside = tbt_data(.Graphics, tbt_sheet([tbt_rule(1), tbt_rule(2, 4)]), 6)
+    tb_sync(mut s, beside, 1_100)
+    assert tb_clash(s) == .Clear && tb_enabled(s, beside, TB_SAVE) && !tb_enabled(s, beside, TB_KEEP)
+
+    let changed = tbt_data(.Graphics, tbt_sheet([tbt_rule(1, 4), tbt_rule(2, 4)]), 7)
+    tb_sync(mut s, changed, 1_200)
+    assert tb_clash(s) == .Changed && !tb_enabled(s, changed, TB_SAVE) && tbt_press(mut s, changed, TB_SAVE).is_none() && s.flight.is_none()
+    tbt_delay(mut s, changed, "11")
+    assert s.draft is .Some(same) && same.form.delay == "10"
+    let dropped = s.clone()
+    let _ = tbt_press(mut dropped, changed, TB_DISCARD)
+    assert !tb_unsaved(dropped) && tb_shown(dropped) is .Some(form) && form.shortcut == 4
+    let _ = tbt_press(mut s, changed, TB_KEEP)
+    let kept = s.clone()
+    assert tbt_command(tbt_press(mut kept, changed, TB_SAVE)) is .Some(command) && command.operation == .Replace { rule: tbt_rule(1, 3, 10) }
+
+    let removed = tbt_data(.Graphics, tbt_sheet([tbt_rule(2, 4)]), 8)
+    tb_sync(mut s, removed, 1_300)
+    assert tb_clash(s) == .Gone && !tb_enabled(s, removed, TB_SAVE)
+    let _ = tbt_press(mut s, removed, TB_KEEP)
+    assert tbt_command(tbt_press(mut s, removed, TB_SAVE)) is .Some(again) && again.operation == .Add { rule: tbt_rule(9, 3, 10), index: .None }
+}
+
+test "trigger board: a reopened input is a conflict and an edit that is already so is no draft" {
+    let data = tbt_data(.Admin, tbt_sheet([tbt_rule(1)]))
+    let s = tbt_state(data)
+    tbt_delay(mut s, data, "10")
+    let same = s.clone()
+    let reopened = tbt_data(.Admin, tbt_sheet([tbt_rule(1)], false, 5), 6)
+    tb_sync(mut s, reopened, 1_100)
+    assert tb_clash(s) == .Changed && !tb_enabled(s, reopened, TB_SAVE)
+    let done = tbt_data(.Admin, tbt_sheet([tbt_rule(1, 3, 10)]), 6)
+    tb_sync(mut same, done, 1_100)
+    assert !tb_unsaved(same) && same.rule == 1
+}
+
+test "trigger board: arming asks twice, names what was read, and needs an operator and a saved rule" {
+    let sheet = tbt_sheet([tbt_rule(1), freemix.protocol.TriggerEditRule { enabled: false, ..tbt_rule(2) }])
+    sheet.rows[1].issue = .Some("unknown_shortcut")
+    for role in [freemix.protocol.Role.Graphics, .Operator, .Admin] {
+        let data = tbt_data(role, sheet)
+        let s = tbt_state(data)
+        assert tb_enabled(s, data, TB_ARM) == (role != .Graphics) && tb_enabled(s, data, TB_DISARM) == (role != .Graphics)
+        assert tb_enabled(s, data, TB_NEW) == (role != .Operator)
+        assert tbt_press(mut s, data, TB_ARM).is_none() && s.live.is_none()
+        if role == .Graphics { continue }
+        assert tb_hint(s, data).en.contains("ARM") && tb_title(s, TB_ARM).en == "Press again"
+        // Too late, and the question starts over.
+        tb_sync(mut s, data, 1_000 + TB_AGAIN_MS)
+        assert tbt_press(mut s, data, TB_ARM).is_none()
+        let .Some(.Arm { input, generation, fingerprint, revision, .. }) = tbt_action(tbt_press(mut s, data, TB_ARM)) else { assert false; return }
+        assert input == 2 && generation == 4 && fingerprint == sheet.fingerprint && revision == 5
+    }
+    let data = tbt_data(.Admin, sheet)
+    let s = tbt_state(data)
+    let _ = tbt_press(mut s, data, TB_ARM)
+    // Something behind a shortcut changed between the two presses.
+    data.stamp = 6
+    tb_sync(mut s, data, 1_100)
+    assert tbt_press(mut s, data, TB_ARM).is_none() && s.live.is_none()
+    let _ = tbt_press(mut s, data, TB_NEW)
+    assert !tb_enabled(s, data, TB_ARM)
+}
+
+test "trigger board: what cannot be armed says why and saving or reading never arms" {
+    let sheet = tbt_sheet([tbt_rule(1), tbt_rule(2)])
+    sheet.rows[1].issue = .Some("shortcut_forbidden")
+    let data = tbt_data(.Admin, sheet)
+    let s = tbt_state(data)
+    assert !tb_enabled(s, data, TB_ARM) && tb_off(s, data, TB_ARM).en.starts_with("Rule 2:") && tb_arm_text(s).es.contains("regla 2") && tb_alarm(sheet.rows[1])
+    let ready = tbt_data(.Admin, tbt_sheet([tbt_rule(1)]))
+    s = tbt_state(ready)
+    // Every control but Arm itself, pressed twice.
+    for tag in tbt_tags() {
+        if tag == TB_ARM { continue }
+        for _ in 0..2 {
+            let sent = tbt_press(mut s, ready, tag)
+            assert !(tbt_action(sent) is .Some(.Arm { .. }))
+            if sent is .Some(operation) { assert tb_answer(mut s, operation.token, .Accepted) }
+        }
+        tb_sync(mut s, ready, 1_050)
+    }
+    let armed = tbt_data(.Admin, tbt_sheet([tbt_rule(1)], true))
+    s = tbt_state(armed)
+    assert !tb_enabled(s, armed, TB_ARM) && tb_arm_text(s).en.contains("1 ARMED") && tb_enabled(s, armed, TB_DISARM)
+}
+
+test "trigger board: disarming waits for no draft, doubt, padlock or reading" {
+    let sheet = tbt_sheet([tbt_rule(1)], true)
+    sheet.locked = true
+    let data = tbt_data(.Admin, tbt_sheet([tbt_rule(1)], true))
+    let s = tbt_state(data)
+    tbt_delay(mut s, data, "10")
+    let .Some(save) = tbt_press(mut s, data, TB_SAVE) else { assert false; return }
+    assert tb_answer(mut s, save.token, .Unknown) && s.doubt.is_some()
+    data.current = false
+    data.view = .Some(freemix.ui.TriggerDeskView { server: td_server(), revision: 5, sheet })
+    data.stamp = 9
+    let seen = tb_seen(s)
+    tb_sync(mut s, data, 1_100)
+    let first = tb_press(mut s, data, TB_DISARM, seen)
+    assert tbt_action(first) == .Some(.Disarm { input: 2 }) && s.doubt.is_some() && s.draft.is_some()
+    // The same again only waits, but all of them can still be stopped.
+    assert tbt_press(mut s, data, TB_DISARM).is_none()
+    let .Some(all) = tbt_press(mut s, data, TB_DISARM_ALL) else { assert false; return }
+    assert all.act == .Live { action: .DisarmAll }
+    assert tb_answer(mut s, all.token, .Unsent) && tb_arm_text(s).en.contains("NOT SENT") && tb_hint(s, data).en.starts_with("UNKNOWN OUTCOME")
+    data.online = false
+    tb_sync(mut s, data, 1_200)
+    assert !tb_enabled(s, data, TB_DISARM) && tb_header(s, data).en.contains("may still act")
+}
+
+test "trigger board: a lost answer about arming is said and is never sent again" {
+    let data = tbt_data(.Operator, tbt_sheet([tbt_rule(1)]))
+    for (tag, word) in [(TB_ARM, "may be ARMED"), (TB_DISARM, "may still act")] {
+        let s = tbt_state(data)
+        let sent = tbt_press(mut s, data, tag)
+        if tag == TB_ARM { sent = tbt_press(mut s, data, tag) }
+        assert sent.is_some() && s.live.is_some()
+        let broken = TbData { epoch: 2 }
+        tb_sync(mut s, broken, 1_100)
+        assert s.live.is_none() && s.doubt.is_none() && tb_arm_text(s).en.contains(word) && !tb_enabled(s, broken, TB_REPEAT)
+        let back = tbt_data(.Operator, tbt_sheet([tbt_rule(1)]), 5)
+        back.epoch = 2
+        tb_sync(mut s, back, 1_200)
+        assert s.live.is_none() && s.again == 0 && tb_arm_text(s).en.contains(word) && tb_enabled(s, back, tag)
+    }
+}
+
+test "trigger board: an edit in doubt repeats only with its first token, and Dismiss drops what was saved" {
+    let data = tbt_data(.Graphics, tbt_sheet([tbt_rule(1)]))
+    let s = tbt_state(data)
+    tbt_delay(mut s, data, "10")
+    let .Some(first) = tbt_press(mut s, data, TB_SAVE) else { assert false; return }
+    let broken = TbData { epoch: 2 }
+    tb_sync(mut s, broken, 1_100)
+    assert s.doubt.is_some() && s.draft.is_some() && !tb_enabled(s, broken, TB_REPEAT) && !tb_enabled(s, broken, TB_DISMISS)
+    let back = tbt_data(.Graphics, tbt_sheet([tbt_rule(1)]))
+    back.epoch = 2
+    tb_sync(mut s, back, 1_200)
+    assert tb_verdict(s, back) == .Untouched && !tb_enabled(s, back, TB_SAVE) && !tb_enabled(s, back, TB_NEW)
+    let again = s.clone()
+    let .Some(second) = tbt_press(mut again, back, TB_REPEAT) else { assert false; return }
+    assert second.again && second.token == first.token && second.act == first.act
+    // The door was shut, which says nothing about the first try.
+    assert tb_answer(mut again, first.token, .Refused { issue: "resource_exhausted" }) && again.doubt.is_some()
+    let _ = tbt_press(mut s, back, TB_DISMISS)
+    assert s.doubt.is_none() && s.flight.is_none() && s.draft.is_some() && tb_enabled(s, back, TB_SAVE)
+
+    // A new rule whose answer was lost, and that is there after all.
+    let empty = tbt_data(.Graphics, tbt_sheet([]))
+    let n = tbt_state(empty)
+    let _ = tbt_press(mut n, empty, TB_NEW)
+    let .Some(added) = tbt_press(mut n, empty, TB_SAVE) else { assert false; return }
+    assert tb_answer(mut n, added.token, .Unknown)
+    let there = tbt_data(.Graphics, tbt_sheet([tbt_rule(9)]), 6)
+    tb_sync(mut n, there, 1_100)
+    assert tb_verdict(n, there) == .Done
+    let _ = tbt_press(mut n, there, TB_DISMISS)
+    assert !tb_unsaved(n)
+}
+
+test "trigger board: a press on another picture than the painted one does nothing" {
+    let data = tbt_data(.Admin, tbt_sheet([tbt_rule(1), tbt_rule(2)]))
+    let s = tbt_state(data)
+    let seen = tb_seen(s)
+    let next = tbt_data(.Admin, tbt_sheet([tbt_rule(2)]), 6)
+    tb_sync(mut s, next, 1_050)
+    assert s.rule == 2 && tb_press(mut s, next, TB_REMOVE, seen).is_none() && s.again == 0 && s.warn
+    // Remove asks as well, and its undo is no surprise.
+    assert tbt_press(mut s, next, TB_REMOVE).is_none() && s.again == TB_REMOVE
+    let .Some(command) = tbt_command(tbt_press(mut s, next, TB_REMOVE)) else { assert false; return }
+    assert command.operation == .Remove { rule: 2 }
+}
+
+test "trigger board: order and choice stop at both ends and follow the rule to its page" {
+    let rules: Vec<freemix.protocol.TriggerEditRule> = []
+    for id in 11..=20u64 { rules.push(tbt_rule(id)) }
+    let data = tbt_data(.Admin, tbt_sheet(rules))
+    let s = tbt_state(data)
+    assert s.rule == 11 && !tb_enabled(s, data, TB_EARLIER) && !tb_enabled(s, data, TB_ABOVE) && !tb_enabled(s, data, TB_BACK)
+    for _ in 0..8 { let _ = tbt_press(mut s, data, TB_BELOW) }
+    assert s.rule == 19 && s.page == 1 && tb_rows_shown(s).len() == 2 && !tb_enabled(s, data, TB_NEXT)
+    let .Some(command) = tbt_command(tbt_press(mut s, data, TB_EARLIER)) else { assert false; return }
+    assert command.operation == .Move { rule: 19, index: 7 }
+    assert tb_answer(mut s, s.tokens, .Accepted)
+    let moved = rules.clone()
+    moved[7] = tbt_rule(19)
+    moved[8] = tbt_rule(18)
+    let next = tbt_data(.Admin, tbt_sheet(moved), 6)
+    tb_sync(mut s, next, 1_100)
+    assert s.rule == 19 && s.page == 0
+}
+
+test "trigger board: roles that may not read, and another show, keep nothing on the page" {
+    let data = tbt_data(.Admin, tbt_sheet([tbt_rule(1)]))
+    for role in [freemix.protocol.Role.Viewer, .Audio, .Replay] {
+        let s = tbt_state(data)
+        tbt_delay(mut s, data, "10")
+        let denied = tbt_data(role, tbt_sheet([tbt_rule(1)]))
+        tb_sync(mut s, denied, 1_100)
+        assert s.view.is_none() && s.draft.is_none() && s.input == 0
+        for tag in tbt_tags() { assert !tb_enabled(s, denied, tag) && tbt_press(mut s, denied, tag).is_none() }
+        for text in [tb_header(s, denied), tb_list_text(s, denied), tb_editor_text(s), tb_arm_text(s), tb_hint(s, denied)] {
+            assert !text.en.contains("Lower third") && !text.en.contains("Program")
+        }
+    }
+    let s = tbt_state(data)
+    tbt_delay(mut s, data, "10")
+    let other = tbt_data(.Admin, tbt_sheet([tbt_rule(1)]))
+    other.server = .Some(freemix.protocol.ServerIdentity { log_id: "restored", ..td_server() })
+    tb_sync(mut s, other, 1_100)
+    assert !tb_unsaved(s) && s.warn && s.note.en.contains("another show")
+}
+
+test "trigger board: every control that is off gives its reason in both languages and no secret" {
+    let gone = tbt_data(.Admin, tbt_sheet([tbt_rule(1)]))
+    gone.gone = true
+    let locked = tbt_sheet([tbt_rule(1)])
+    locked.locked = true
+    let reading = tbt_data(.Admin, tbt_sheet([]))
+    reading.current = false
+    let cases: Vec<TbData> = [TbData {}, gone, reading, tbt_data(.Admin, locked), tbt_data(.Admin, tbt_sheet([])), tbt_data(.Operator, tbt_sheet([tbt_rule(1)])),
+        tbt_data(.Graphics, tbt_sheet([tbt_rule(1)])), tbt_data(.Viewer, tbt_sheet([]))]
+    for data in cases {
+        let port = TriggerBoardPort { state: tbt_state(data), data: data.clone() }
+        for tag in tbt_tags() { if !tb_enabled(port.state, data, tag) { mpt_known("tag ${tag}", trigger_board_reason(port, tag, "")) } }
+        for id in TB_FIELD_IDS { mpt_known(id, trigger_board_reason(port, 0, id)) }
+    }
+    let secret = "/Users/someone/key"
+    assert tb_reason(secret) == tb_text("The server refused this.", "El servidor lo rechazó.")
+    for issue in ["permission_denied", "project_locked", "input_locked", "triggers_changed", "unknown_input", "unknown_rule", "unknown_shortcut", "shortcut_disabled", "shortcut_forbidden",
+        "shortcut_blocked", "wrong_input", "wrong_clock", "input_closed", "id_in_use", "nothing_to_arm", "too_many", "invalid_trigger", "resource_exhausted", "unavailable"] {
+        let text = tb_reason(issue)
+        assert text.en != text.es && text != tb_reason(secret)
+    }
+}

@@ -1,0 +1,291 @@
+namespace freemix_studio_main
+
+// What is typed for one cue on the Cue Editor page (RC-010). A form keeps the
+// text as typed, so a half-written step is never lost. Only `ca_cue_read` makes
+// a cue of it, and says what is wrong without repeating what was typed.
+
+@derive(Copy, Eq, Show)
+priv enum CaKind {
+    Take, Cut, Fade, TitleOn, TitleOff, TitleText, TitleSet, TitleAdd, Media, Stream, Overlay, Mute, Gain, Wait, Delay, Cue
+    /// A script or page step from the project. It stays as it is.
+    Kept
+}
+
+/// The kinds that can be added, in menu order.
+priv const CA_KINDS: [CaKind; 16] = [.Take, .Cut, .Fade, .Overlay, .Media, .Wait, .Delay, .TitleOn, .TitleOff, .TitleText, .TitleSet, .TitleAdd, .Mute, .Gain, .Stream, .Cue]
+
+@derive(Copy, Eq, Show)
+priv enum CaPlay { Play, Pause, Stop, Restart, Next, Previous, Seek }
+
+priv const CA_PLAYS: [CaPlay; 7] = [.Play, .Pause, .Stop, .Restart, .Next, .Previous, .Seek]
+
+@derive(Eq)
+priv struct CaStep {
+    kind: CaKind = CaKind.Take
+    target: freemix.protocol.WireInputTarget = freemix.protocol.WireInputTarget.Preview
+    // The value of the step, and the title field or the cue of another list.
+    first: str = ""
+    second: str = ""
+    on: bool = true
+    play: CaPlay = CaPlay.Play
+    kept: Option<freemix.protocol.CueEditStep> = .None
+}
+
+@derive(Eq)
+priv struct CaForm { name: str = "", follow: bool = false, steps: Vec<CaStep> = [] }
+
+// ---- Numbers -------------------------------------------------------------
+
+/// A decimal number in units of 10^-places. A comma may divide the decimals.
+priv fn ca_decimal(text: str, places: u64) -> Option<i64> {
+    let body = text.trim().replace(",", ".")
+    let below = body.starts_with("-")
+    if below || body.starts_with("+") { body = body[1..body.len()].clone() }
+    let halves = body.split(".")
+    if halves.len() > 2 || halves[0].is_empty() || halves[0].len() > 13 { return .None }
+    let digits = halves[0].clone()
+    let part: u64 = 0
+    if halves.len() == 2 {
+        part = halves[1].len()
+        if part == 0 || part > places { return .None }
+        digits.push(halves[1])
+    }
+    let value: i64 = 0
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        if c < '0' || c > '9' { return .None }
+        value = value * 10 + (c - '0').to_i64()
+    }
+    for _ in part..places { value *= 10 }
+    .Some(if below { -value } else { value })
+}
+
+/// An ID or a position: digits only.
+priv fn ca_count(text: str) -> Option<u64> {
+    let body = text.trim()
+    if body.is_empty() || body.len() > 20 { return .None }
+    for i in 0..body.len() { if body.byte(i) < '0' || body.byte(i) > '9' { return .None } }
+    let n: Option<u64> = try std.num.parse_u64(body)
+    n
+}
+
+// ---- Fields --------------------------------------------------------------
+
+priv fn ca_targeted(kind: CaKind) -> bool { !(kind is .Cut | .Stream | .Wait | .Delay | .Cue | .Kept) }
+
+priv fn ca_firsted(step: CaStep) -> bool {
+    match step.kind {
+        .Fade | .TitleText | .TitleSet | .TitleAdd | .Stream | .Overlay | .Gain | .Wait | .Delay | .Cue => true,
+        .Media => step.play == .Seek,
+        _ => false,
+    }
+}
+
+priv fn ca_seconded(kind: CaKind) -> bool { kind is .TitleText | .TitleSet | .TitleAdd | .Cue }
+
+priv fn ca_switched(kind: CaKind) -> bool { kind is .Stream | .Mute }
+
+/// The step as another kind. A value means something else there, so it goes.
+priv fn ca_turned(step: CaStep, kind: CaKind) -> CaStep {
+    if kind == step.kind || kind == .Kept { return step.clone() }
+    let next = CaStep { kind, target: step.target }
+    match kind {
+        .Fade | .Wait => next.first = "30",
+        .Delay => next.first = "1",
+        .Overlay => next.first = "1",
+        .Gain => next.first = "0",
+        _ => {}
+    }
+    next
+}
+
+priv fn ca_step_form(step: freemix.protocol.CueEditStep) -> CaStep {
+    let out = CaStep {}
+    if step.target() is .Some(target) { out.target = target }
+    match step {
+        .Take { .. } => {}
+        .Cut => out.kind = .Cut,
+        .Fade { duration_frames, .. } => {
+            out.kind = .Fade
+            out.first = "${duration_frames}"
+        }
+        .TitleOn { .. } => out.kind = .TitleOn,
+        .TitleOff { .. } => out.kind = .TitleOff,
+        .TitleText { field, text, .. } => {
+            out.kind = .TitleText
+            out.first = text.clone()
+            out.second = "${field}"
+        }
+        .TitleNumber { field, update, .. } => {
+            out.second = "${field}"
+            match update {
+                .Set { value } => {
+                    out.kind = .TitleSet
+                    out.first = "${value}"
+                }
+                .Add { delta } => {
+                    out.kind = .TitleAdd
+                    out.first = "${delta}"
+                }
+            }
+        }
+        .Media { operation, .. } => {
+            out.kind = .Media
+            match operation {
+                .Play => out.play = .Play, .Pause => out.play = .Pause, .Stop => out.play = .Stop, .Restart => out.play = .Restart,
+                .Next => out.play = .Next, .Previous => out.play = .Previous,
+                .Seek { frame } => {
+                    out.play = .Seek
+                    out.first = "${frame}"
+                }
+            }
+        }
+        .Stream { target, on } => {
+            out.kind = .Stream
+            out.first = "${target}"
+            out.on = on
+        }
+        .Overlay { channel, .. } => {
+            out.kind = .Overlay
+            out.first = "${channel.number}"
+        }
+        .AudioMute { muted, .. } => {
+            out.kind = .Mute
+            out.on = muted
+        }
+        .AudioGain { gain_millidb, .. } => {
+            out.kind = .Gain
+            out.first = designer_decimal(gain_millidb, 3)
+        }
+        .Wait { frames } => {
+            out.kind = .Wait
+            out.first = "${frames}"
+        }
+        .Delay { millis } => {
+            out.kind = .Delay
+            out.first = designer_decimal(millis.to_i64(), 3)
+        }
+        .Cue { list, cue } => {
+            out.kind = .Cue
+            out.first = "${list}"
+            out.second = "${cue}"
+        }
+        .Script { .. } | .Page { .. } => {
+            out.kind = .Kept
+            out.kept = .Some(step.clone())
+        }
+    }
+    out
+}
+
+priv fn ca_form(cue: freemix.protocol.CueEditCue) -> CaForm {
+    CaForm { name: cue.name.clone(), follow: cue.auto_follow, steps: cue.steps.map { step => ca_step_form(step) } }
+}
+
+// ---- Reading the form ----------------------------------------------------
+
+priv fn ca_need(en: str, es: str) -> Result<freemix.protocol.CueEditStep, freemix.ui.GuideText> { .Err(freemix.ui.guide_text(en, es)) }
+
+priv fn ca_step_read(step: CaStep) -> Result<freemix.protocol.CueEditStep, freemix.ui.GuideText> {
+    let input = step.target
+    let field: u64 = 0
+    if ca_seconded(step.kind) && step.kind != .Cue {
+        let .Some(id) = ca_count(step.second) else { return ca_need("Enter the number of the title field.", "Escribe el número del campo del título.") }
+        field = id
+    }
+    let made: freemix.protocol.CueEditStep = match step.kind {
+        .Take => .Take { input },
+        .Cut => .Cut,
+        .TitleOn => .TitleOn { input },
+        .TitleOff => .TitleOff { input },
+        .Mute => .AudioMute { input, muted: step.on },
+        .Kept => {
+            let .Some(kept) = step.kept else { return ca_need("Choose what the step does.", "Elige qué hace el paso.") }
+            kept.clone()
+        }
+        .Fade => {
+            let frames = ca_count(step.first) ?? 0
+            if frames < 1 || frames > 3_600 { return ca_need("A fade takes 1 to 3600 frames.", "Un fundido dura de 1 a 3600 fotogramas.") }
+            .Fade { input, duration_frames: frames.to_u32() }
+        }
+        .TitleText => {
+            if step.first.len() > freemix.protocol.MAX_CUE_EDIT_TEXT_BYTES { return ca_need("Title text holds up to 128 bytes.", "El texto del título admite hasta 128 bytes.") }
+            .TitleText { input, field, text: step.first.clone() }
+        }
+        .TitleSet | .TitleAdd => {
+            let most: i64 = 999_999_999_999
+            let value = ca_decimal(step.first, 0) ?? most + 1
+            if value < -most || value > most { return ca_need("Enter a whole number of up to 12 digits.", "Escribe un número entero de hasta 12 cifras.") }
+            .TitleNumber { input, field, update: if step.kind == .TitleSet { freemix.protocol.CueEditNumber.Set { value } } else { freemix.protocol.CueEditNumber.Add { delta: value } } }
+        }
+        .Media => {
+            let operation: freemix.protocol.CueEditMedia = match step.play {
+                .Play => .Play, .Pause => .Pause, .Stop => .Stop, .Restart => .Restart, .Next => .Next, .Previous => .Previous,
+                .Seek => {
+                    let .Some(frame) = ca_count(step.first) else { return ca_need("Enter the frame to go to.", "Escribe el fotograma de destino.") }
+                    .Seek { frame }
+                }
+            }
+            .Media { input, operation }
+        }
+        .Stream => {
+            let target = ca_count(step.first) ?? 0
+            if target == 0 { return ca_need("Enter the number of the stream.", "Escribe el número de la emisión.") }
+            .Stream { target, on: step.on }
+        }
+        .Overlay => {
+            let number = ca_count(step.first) ?? 0
+            if number < 1 || number > 8 { return ca_need("The overlay channel is 1 to 8.", "El canal de superposición es de 1 a 8.") }
+            .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: number.to_u8() }, input }
+        }
+        .Gain => {
+            let gain_millidb = ca_decimal(step.first, 3) ?? 99_999
+            if gain_millidb < -96_000 || gain_millidb > 12_000 { return ca_need("The gain is -96 to 12 dB.", "La ganancia es de -96 a 12 dB.") }
+            .AudioGain { input, gain_millidb }
+        }
+        .Wait => {
+            let frames = ca_count(step.first) ?? 0
+            if frames < 1 || frames > freemix.protocol.MAX_CUE_WAIT_FRAMES.to_u64() { return ca_need("A wait is 1 to 216000 frames.", "Una espera es de 1 a 216000 fotogramas.") }
+            .Wait { frames: frames.to_u32() }
+        }
+        .Delay => {
+            let millis = ca_decimal(step.first, 3) ?? -1
+            if millis < 0 || millis > freemix.protocol.MAX_CUE_DELAY_MS.to_i64() { return ca_need("A pause is 0 to 3600 seconds.", "Una pausa es de 0 a 3600 segundos.") }
+            .Delay { millis: millis.to_u32() }
+        }
+        .Cue => {
+            let list = ca_count(step.first) ?? 0
+            let cue = ca_count(step.second) ?? 0
+            if list == 0 || cue == 0 { return ca_need("Enter the list and the cue to fire.", "Escribe la lista y el cue que se disparan.") }
+            .Cue { list, cue }
+        }
+    }
+    if !made.is_valid() { return ca_need("The server does not take these values.", "El servidor no admite estos valores.") }
+    .Ok(made)
+}
+
+/// The name without the spaces around it, or what is wrong with it.
+priv fn ca_name_read(text: str) -> Result<str, freemix.ui.GuideText> {
+    let name = text.trim()
+    if name.is_empty() { return .Err(freemix.ui.guide_text("Enter a name.", "Escribe un nombre.")) }
+    if name.len() > freemix.protocol.MAX_CUE_NAME_BYTES { return .Err(freemix.ui.guide_text("The name is longer than 64 bytes.", "El nombre supera los 64 bytes.")) }
+    for i in 0..name.len() {
+        if name.byte(i) < 32 || name.byte(i) == 127 { return .Err(freemix.ui.guide_text("The name has hidden characters.", "El nombre tiene caracteres ocultos.")) }
+    }
+    .Ok(name)
+}
+
+/// The cue that the form describes, under the number `id`.
+priv fn ca_cue_read(form: CaForm, id: u64) -> Result<freemix.protocol.CueEditCue, freemix.ui.GuideText> {
+    let name = match ca_name_read(form.name) { .Ok(text) => text.clone(), .Err(why) => return .Err(why.clone()) }
+    let steps: Vec<freemix.protocol.CueEditStep> = []
+    for i in 0..form.steps.len() {
+        match ca_step_read(form.steps[i]) {
+            .Ok(step) => steps.push(step.clone()),
+            .Err(why) => return .Err(freemix.ui.guide_text("Step ${i + 1}: ${why.en}", "Paso ${i + 1}: ${why.es}")),
+        }
+    }
+    let cue = freemix.protocol.CueEditCue { id, name, auto_follow: form.follow, steps }
+    if (try cue.validate()).is_err() { return .Err(freemix.ui.guide_text("The server does not take this cue.", "El servidor no admite este cue.")) }
+    .Ok(cue)
+}

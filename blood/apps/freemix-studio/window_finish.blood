@@ -19,6 +19,8 @@ priv struct BoardClose {
     serial: u64 = 0
     sent: bool = false
     baseline: freemix.studio_admin.ChangeProgress = freemix.studio_admin.ChangeProgress {}
+    // The same of the authoring pages, whose changes other sessions carry.
+    author: freemix.studio_admin.ChangeProgress = freemix.studio_admin.ChangeProgress {}
     epoch: u64 = 0
     refused: bool = false
     uncertain: bool = false
@@ -75,9 +77,25 @@ priv fn window_drafts(b: Board, p: NativePanes, n: NativeState) -> Vec<WindowPag
     move pages
 }
 
-priv fn request_close(mut b: Board, mut p: NativePanes, mut n: NativeState, frame: BoardFrame, now: u64, missed: bool)
+/// The first page of either kind that closing must still ask about. What was
+/// agreed to for the others lasts while this one is asked.
+priv fn pages_keep_open(mut n: NativeState, now: u64) -> Option<WindowPage> {
+    let until = now.saturating_add(CONFIRM_NS)
+    if media_keep_open(mut n, now) is .Some(page) {
+        author_extend(mut n.author, now, until)
+        return .Some(page)
+    }
+    if author_keep_open(mut n.author, now) is .Some(page) {
+        media_extend(mut n, now, until)
+        return .Some(page)
+    }
+    .None
+}
+
+/// `author` is `author_progress` from before the presses of this pass.
+priv fn request_close(mut b: Board, mut p: NativePanes, mut n: NativeState, frame: BoardFrame, now: u64, missed: bool, author: freemix.studio_admin.ChangeProgress)
     -> bool needs { OutputKit } {
-    native_collect(mut p, mut n, b.page)
+    native_collect(mut p, mut n)
     if now < b.closing.notice_until && (b.closing.notice == .Unconfirmed || b.closing.notice == .Refused) {
         b.closing.forced = true
         return true
@@ -85,10 +103,13 @@ priv fn request_close(mut b: Board, mut p: NativePanes, mut n: NativeState, fram
     let pages = window_drafts(b, p, n)
     if closing_review(mut b.closing, pages, now) is .Some(unsaved) {
         if unsaved == .Inputs && (clip_dirty(b.roster.clip) || b.roster.clip.sent.is_some()) { pick_value(b.roster.views, true) }
+        let until = now.saturating_add(CONFIRM_NS)
+        media_extend(mut n, now, until)
+        author_extend(mut n.author, now, until)
         set_page(mut b, unsaved)
         return false
     }
-    if media_keep_open(mut n, now) is .Some(page) {
+    if pages_keep_open(mut n, now) is .Some(page) {
         b.closing.review_until = now.saturating_add(CONFIRM_NS)
         b.closing.notice = .None
         set_page(mut b, page)
@@ -96,17 +117,19 @@ priv fn request_close(mut b: Board, mut p: NativePanes, mut n: NativeState, fram
     }
     let_go(mut b.mixes.hand)
     native_let_go(mut p, mut n)
-    closing_begin(mut b.closing, frame, now, missed)
+    closing_begin(mut b.closing, frame, now, missed, author)
     false
 }
 
-priv fn closing_begin(mut c: BoardClose, frame: BoardFrame, now: u64, missed: bool) {
+priv fn closing_begin(mut c: BoardClose, frame: BoardFrame, now: u64, missed: bool,
+    author: freemix.studio_admin.ChangeProgress = freemix.studio_admin.ChangeProgress {}) {
     c.serial += 1
     c.sent = false
     c.until = now.saturating_add(BOARD_DRAIN_NS)
     c.notice = .Waiting
     c.notice_until = c.until
     c.baseline = frame.changes
+    c.author = author
     c.epoch = frame.native.epoch
     c.uncertain = false
     c.refused = missed
@@ -115,17 +138,31 @@ priv fn closing_begin(mut c: BoardClose, frame: BoardFrame, now: u64, missed: bo
 /// Includes work that may produce another command once an earlier one lands.
 priv fn pending_native_changes(n: NativeState) -> bool {
     !n.out.is_empty() || !designer_settled(n.designer) || n.titles.flight.is_some() || native_mixing(n.mixer) ||
-        n.mixer.patch.send.is_some() || n.cues.flight.is_some()
+        n.mixer.patch.send.is_some() || n.cues.flight.is_some() ||
+        // An import sends its shortcuts one by one through the same queue.
+        settings_mount_pending(n.settings)
 }
 
 priv fn pending_media_changes(n: NativeState) -> bool {
     n.keys.state.edit.is_saving() || n.guests.desk.flight.is_some() || n.virtual.state.pending.is_some() ||
-        n.virtual.state.flight.is_some() || n.plugins.state.flight.is_some() || devices_changing(n.devices)
+        n.virtual.state.flight.is_some() || n.plugins.state.flight.is_some() || devices_changing(n.devices) ||
+        n.clocks.state.flight.is_some() || n.mics.state.flight.is_some() || n.scoreboard.state.flight.is_some()
+}
+
+priv fn uncertain_media_changes(n: NativeState) -> bool {
+    n.unconfirmed || media_changes_uncertain(n) || author_uncertain(n.author) ||
+        n.clocks.state.doubt.is_some() || n.mics.state.doubt.is_some() || n.scoreboard.state.doubt.is_some()
+}
+
+priv fn media_refusals(n: NativeState) -> u64 {
+    n.clocks.refused.saturating_add(n.mics.refused).saturating_add(n.scoreboard.refused).saturating_add(media_changes_refused(n)).saturating_add(n.settings.refused)
 }
 
 priv fn closing_advance(mut c: BoardClose, frame: BoardFrame, local: bool, media: bool, uncertain: bool, now: u64,
-    jobs: std.sync.Channel<BoardJob>) -> bool {
+    jobs: std.sync.Channel<BoardJob>, author: freemix.studio_admin.ChangeProgress = freemix.studio_admin.ChangeProgress {}) -> bool {
     if c.until == 0 { return false }
+    if author.lost != c.author.lost { c.uncertain = true }
+    if author.refused != c.author.refused { c.refused = true }
     if frame.changes.lost != c.baseline.lost || frame.native.epoch != c.epoch || uncertain { c.uncertain = true }
     if frame.changes.refused != c.baseline.refused { c.refused = true }
     if local && c.sent {
@@ -135,7 +172,7 @@ priv fn closing_advance(mut c: BoardClose, frame: BoardFrame, local: bool, media
         c.sent = false
     }
     if !local && !c.sent && now < c.until && jobs.try_send(.Finish(c.serial)) is .Ok(_) { c.sent = true }
-    let done = !local && !media && c.sent && frame.finished == c.serial && !frame.changes.pending
+    let done = !local && !media && !author.pending && c.sent && frame.finished == c.serial && !frame.changes.pending
     if done && !c.uncertain && !c.refused { return true }
     if done || now >= c.until {
         c.until = 0

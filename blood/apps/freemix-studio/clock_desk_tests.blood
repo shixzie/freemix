@@ -1,0 +1,344 @@
+namespace freemix_studio_main
+
+// The Clocks page without a session or a window. `ckt_*` are also used by the
+// tests of its session.
+
+priv fn ckt_def(id: u64, name: str, kind: freemix.protocol.ClockDeskKind) -> freemix.protocol.ClockDeskDefinition {
+    freemix.protocol.ClockDeskDefinition { clock: id, name: name.clone(), kind }
+}
+
+priv fn ckt_row(d: freemix.protocol.ClockDeskDefinition, state: freemix.protocol.ProductionClockState, value: i64) -> freemix.protocol.ClockDeskRow {
+    freemix.protocol.ClockDeskRow { definition: d.clone(), fingerprint: d.fingerprint(), state, value_ms: .Some(value), text: clock_time_text(value) }
+}
+
+// A countdown, the time of day and a timer counting up.
+priv fn ckt_rows(state: freemix.protocol.ProductionClockState = .Idle, value: i64 = 300_000, preset: i64 = 300_000) -> Vec<freemix.protocol.ClockDeskRow> {
+    [ckt_row(ckt_def(1, "Break", .CountDown { preset_ms: preset }), state, value),
+        ckt_row(ckt_def(2, "Local", .TimeOfDay { utc_offset_minutes: 60 }), .Running, 3_600_000),
+        ckt_row(ckt_def(4, "Show", .CountUp { preset_ms: 0, limit_ms: .Some(60_000) }), .Paused, 5_000)].to_vec()
+}
+
+// Without rows it has those of `ckt_rows`.
+priv fn ckt_data(role: freemix.protocol.Role, revision: u64 = 5, rows: Vec<freemix.protocol.ClockDeskRow> = []) -> ClockPageData {
+    let held = if rows.is_empty() { ckt_rows() } else { rows.clone() }
+    ClockPageData { online: true, epoch: 1, role: .Some(role), current: true, picture: .Some(ClockPagePicture { server: td_server(), revision, rows: held }) }
+}
+
+priv fn ckt_state(data: ClockPageData) -> ClockPageState {
+    let s = ClockPageState {}
+    clock_page_sync(mut s, data, 1_000)
+    s
+}
+
+// Presses what is on screen now.
+priv fn ckt_press(mut s: ClockPageState, data: ClockPageData, tag: i64) -> Option<ClockPageOrder> {
+    let seen = clock_page_seen(s)
+    clock_page_press(mut s, data, tag, seen)
+}
+
+priv fn ckt_operation(order: Option<ClockPageOrder>) -> Option<freemix.protocol.ClockDeskOperation> {
+    let .Some(ready) = order else { return .None }
+    if ready.command is .Operate { operation, .. } { .Some(operation) } else { .None }
+}
+
+test "clock studio: times and offsets are read strictly and written back the same" {
+    for (text, ms) in [("90", 90_000i64), ("1:30", 90_000), ("1:01:30.5", 3_690_500), ("0:00,25", 250), ("-1:30", -90_000), ("+10", 10_000), ("100:00:00", 360_000_000), ("75:00", 4_500_000)] {
+        assert clock_time_parse(text) == .Some(ms)
+    }
+    for bad in ["", ":", "1:", "1:60", "1:5:99", "1:2:3:4", "1.2345", "1.", "a", "--1", "100:00:01", "9999999", "1 2"] { assert clock_time_parse(bad) is .None }
+    for ms in [0i64, 1, 250, 59_999, 60_000, 3_599_900, 3_600_000, 360_000_000, -90_500] { assert clock_time_parse(clock_time_text(ms)) == .Some(ms) }
+    assert clock_time_text(300_000) == "5:00" && clock_time_text(3_690_500) == "1:01:30.5"
+    for (text, minutes) in [("+05:45", 345i32), ("-3", -180), ("0", 0), ("+14:00", 840), ("-12:00", -720)] { assert clock_offset_parse(text) == .Some(minutes) }
+    for bad in ["", "+14:01", "-12:01", "1:5", "1:60", "100", "1:00:00", "x"] { assert clock_offset_parse(bad) is .None }
+    for minutes in [345i32, -180, 0, 840, -720, -30] { assert clock_offset_parse(clock_offset_text(minutes)) == .Some(minutes) }
+}
+
+test "clock studio: every kind of clock survives the form, and the form names what is wrong" {
+    let kinds: Vec<freemix.protocol.ClockDeskKind> = [freemix.protocol.ClockDeskKind.CountUp { preset_ms: 5_000, limit_ms: .Some(90_000), overrun: true }, .CountUp { preset_ms: 0 },
+        .CountDown { preset_ms: 1_500, overrun: true }, .TimeOfDay { utc_offset_minutes: -210 }, .MediaRemaining {}, .MediaRemaining { input: .Some(input_wire(7)) }].to_vec()
+    for kind in kinds {
+        let d = ckt_def(3, "A", kind)
+        assert clock_form_read(clock_form_of(d), 3) is .Ok(back) && back == d
+    }
+    for form in [ClockForm {}, ClockForm { name: "A", preset: "0" }, ClockForm { name: "A", preset: "x" }, ClockForm { name: "A", kind: .Up, preset: "10", limit: "10" },
+        ClockForm { name: "A", kind: .Up, preset: "0", overrun: true }, ClockForm { name: "A", kind: .Up, preset: "-1" }, ClockForm { name: "A", kind: .Day, offset: "15" },
+        ClockForm { name: "A", kind: .Day, format: .MinutesSeconds }] {
+        let .Err(why) = clock_form_read(form, 3) else { assert false; return }
+        assert !why.en.is_empty() && !why.es.is_empty() && why.en != why.es
+    }
+    // Another kind drops a format that it cannot have.
+    let day = clock_form_turned(ClockForm { name: "A", format: .MinutesSeconds }, .Day)
+    assert day.format == .HoursMinutesSeconds && clock_form_read(day, 1).is_ok()
+}
+
+test "clock studio: tags are unique, in range, and everything has words in both languages" {
+    let tags = CK_BUTTONS.to_vec()
+    for tag in tags {
+        let help = clock_page_help(tag)
+        let title = clock_page_title(ClockPageState {}, tag)
+        assert !help.en.is_empty() && !help.es.is_empty() && help.en != help.es && !title.en.is_empty() && !title.es.is_empty()
+    }
+    for i in 0..CK_ROWS.to_i64() {
+        tags.push(CK_ROW + i)
+        tags.push(CK_ROW_RUN + i)
+    }
+    for i in 0..tags.len() {
+        assert tags[i] >= CK_FIRST && tags[i] <= CK_LAST
+        for j in i + 1..tags.len() { assert tags[i] != tags[j] }
+    }
+    let guides: Vec<GuideEntry> = []
+    clock_page_guides(mut guides)
+    for tag in tags { assert guides.any({ g => tag >= g.first && tag < g.first + g.count }) }
+    for field in CK_FIELDS {
+        let (name, help) = clock_page_field_text(field)
+        assert clock_page_field_id(field).starts_with("clock.") && name.en != name.es && help.en != help.es
+        assert !guides.any({ g => g.id == clock_page_field_id(field) })
+    }
+    let (en, es) = (clock_page_menu(.En), clock_page_menu(.Es))
+    assert en.len() == es.len()
+    for i in 0..en.len() {
+        assert en[i].tag == es[i].tag && en[i].title != es[i].title && en[i].key == es[i].key && tags.contains(en[i].tag)
+        assert en[i].key.is_empty() || en[i].flags == 0x140000
+        for j in i + 1..en.len() { assert en[i].key.is_empty() || en[i].key != en[j].key }
+    }
+}
+
+test "clock studio: readings alone never make a command or a draft" {
+    let s = ckt_state(ckt_data(.Admin))
+    for i in 0..50u64 {
+        let state: freemix.protocol.ProductionClockState = if i % 2 == 0 { .Running } else { .Expired }
+        clock_page_sync(mut s, ckt_data(.Admin, 5 + i, ckt_rows(state, 300_000 - i.to_i64() * 250)), 1_000 + i * 250)
+        clock_page_typed(mut s, clock_page_form(s))
+        assert s.flight.is_none() && s.draft.is_none() && s.doubt.is_none() && s.tokens == 0
+    }
+}
+
+test "clock studio: a timer command names the clock, its definition and the revision, one at a time" {
+    let data = ckt_data(.Operator)
+    let s = ckt_state(data)
+    assert s.chosen == 1
+    let .Some(first) = ckt_press(mut s, data, CK_START) else { assert false; return }
+    assert first == ClockPageOrder { token: 1, command: .Operate { clock: 1, fingerprint: ckt_rows()[0].fingerprint, operation: .Start }, revision: 5 }
+    assert ckt_press(mut s, data, CK_START).is_none() && ckt_press(mut s, data, CK_ROW_RUN + 2).is_none()
+    assert !clock_page_answer(mut s, 9, .Accepted { revision: 6 }) && s.flight.is_some()
+    assert clock_page_answer(mut s, 1, .Accepted { revision: 6 }) && s.flight.is_none() && !s.warn
+    // The row's own button runs that row and leaves the choice alone.
+    let .Some(other) = ckt_press(mut s, data, CK_ROW_RUN + 2) else { assert false; return }
+    assert other.token == 2 && other.command is .Operate { clock: 4, operation: .Start, .. } && s.chosen == 1
+    // The time of day cannot be run.
+    let t = ckt_state(data)
+    let _ = ckt_press(mut t, data, CK_ROW + 1)
+    assert t.chosen == 2 && !clock_page_enabled(t, data, CK_START) && ckt_press(mut t, data, CK_ROW_RUN + 1).is_none()
+}
+
+test "clock studio: set, add and take off use the typed time and respect the end" {
+    let data = ckt_data(.Operator, 5, ckt_rows(.Running, 200_000))
+    for (tag, text, wanted) in [(CK_SET, "1:30", freemix.protocol.ClockDeskOperation.Set { value_ms: 90_000 }), (CK_ADD, "15", .Adjust { delta_ms: 15_000 }),
+        (CK_TAKE, "15", .Adjust { delta_ms: -15_000 }), (CK_MINUTE_LESS, "", .Adjust { delta_ms: -60_000 }), (CK_TEN_LESS, "", .Adjust { delta_ms: -10_000 }),
+        (CK_TEN_MORE, "", .Adjust { delta_ms: 10_000 }), (CK_MINUTE_MORE, "", .Adjust { delta_ms: 60_000 }), (CK_PAUSE, "", .Pause)] {
+        let s = ckt_state(data)
+        s.amount = text.clone()
+        assert ckt_operation(ckt_press(mut s, data, tag)) == .Some(wanted)
+    }
+    for (tag, text) in [(CK_SET, ""), (CK_SET, "x"), (CK_SET, "-1"), (CK_ADD, "0"), (CK_TAKE, "-5"), (CK_ADD, "100:00:00"), (CK_START, "")] {
+        let s = ckt_state(data)
+        s.amount = text.clone()
+        assert ckt_press(mut s, data, tag).is_none() && s.warn && !s.note.es.is_empty() && s.flight.is_none()
+    }
+    let done = ckt_data(.Operator, 5, ckt_rows(.Expired, 0))
+    let s = ckt_state(done)
+    assert !clock_page_enabled(s, done, CK_START) && clock_page_enabled(s, done, CK_RESET)
+}
+
+test "clock studio: resetting a running timer and removing a clock take two presses in time" {
+    let data = ckt_data(.Admin, 5, ckt_rows(.Running, 200_000))
+    for tag in [CK_RESET, CK_REMOVE] {
+        let s = ckt_state(data)
+        assert ckt_press(mut s, data, tag).is_none() && s.again == tag && clock_page_title(s, tag).en == "Press again"
+        // Running on does not take the first press back; time does.
+        clock_page_sync(mut s, ckt_data(.Admin, 5, ckt_rows(.Running, 199_000)), 2_000)
+        assert s.again == tag
+        clock_page_sync(mut s, data, 1_000 + CLOCK_PAGE_AGAIN_MS)
+        assert s.again == 0 && ckt_press(mut s, data, tag).is_none()
+        // Another choice in between calls it off.
+        let _ = ckt_press(mut s, data, CK_ROW + 2)
+        let _ = ckt_press(mut s, data, CK_ROW)
+        assert ckt_press(mut s, data, tag).is_none() && ckt_press(mut s, data, tag).is_some()
+    }
+    let paused = ckt_data(.Admin, 5, ckt_rows(.Paused, 200_000))
+    let s = ckt_state(paused)
+    assert ckt_operation(ckt_press(mut s, paused, CK_RESET)) == .Some(.Reset)
+}
+
+test "clock studio: operators run timers, graphics edit them, and viewers only look" {
+    for (role, runs, edits) in [(freemix.protocol.Role.Viewer, false, false), (.Graphics, false, true), (.Audio, false, false), (.Replay, false, false), (.Operator, true, false), (.Admin, true, true)] {
+        let data = ckt_data(role)
+        let s = ckt_state(data)
+        assert clock_page_enabled(s, data, CK_START) == runs && clock_page_enabled(s, data, CK_NEW) == edits && clock_page_enabled(s, data, CK_REMOVE) == edits
+        assert clock_page_editable(s, data) == edits && clock_page_enabled(s, data, CK_ROW + 1)
+        assert ckt_press(mut s, data, CK_START).is_some() == runs
+        if !edits { assert ckt_press(mut s, data, CK_REMOVE).is_none() && s.again == 0 && s.draft.is_none() }
+    }
+    // A role that is taken away takes the unsaved clock with it, and says so.
+    let data = ckt_data(.Admin)
+    let s = ckt_state(data)
+    clock_page_typed(mut s, ClockForm { name: "Later", ..clock_page_form(s) })
+    clock_page_sync(mut s, ckt_data(.Operator), 1_100)
+    assert s.draft.is_none() && s.warn && s.note.en.contains("dropped")
+}
+
+test "clock studio: a new clock takes the lowest free number and is chosen once it is read" {
+    let data = ckt_data(.Graphics)
+    let s = ckt_state(data)
+    assert ckt_press(mut s, data, CK_NEW).is_none() && s.chosen == 0 && !clock_page_unsaved(s)
+    // Without a name there is nothing to send.
+    assert ckt_press(mut s, data, CK_SAVE).is_none() && s.flight.is_none()
+    clock_page_typed(mut s, ClockForm { name: "Break", preset: "10:00" })
+    assert ckt_press(mut s, data, CK_SAVE).is_none() && s.note == clock_page_reason("duplicate_clock_name")
+    clock_page_typed(mut s, ClockForm { name: " Kick-off ", preset: "10:00" })
+    let .Some(order) = ckt_press(mut s, data, CK_SAVE) else { assert false; return }
+    let made = ckt_def(3, "Kick-off", .CountDown { preset_ms: 600_000 })
+    assert order.command == .Create { definition: made.clone() } && order.revision == 5
+    assert clock_page_answer(mut s, order.token, .Accepted { revision: 6 }) && s.draft.is_none() && s.chosen == 3
+    // A reading from before the change does not drop the choice.
+    clock_page_sync(mut s, ckt_data(.Graphics, 5, ckt_rows(.Running, 1_000)), 1_100)
+    assert s.chosen == 3
+    let rows = ckt_rows()
+    rows.push(ckt_row(made, .Idle, 600_000))
+    clock_page_sync(mut s, ckt_data(.Graphics, 6, rows), 1_200)
+    assert s.chosen == 3 && !s.warn && clock_page_form(s).preset == "10:00"
+}
+
+test "clock studio: another way of counting warns before it resets a used timer" {
+    let data = ckt_data(.Admin, 5, ckt_rows(.Running, 200_000))
+    let s = ckt_state(data)
+    clock_page_typed(mut s, ClockForm { name: "Pause", ..clock_page_form(s) })
+    // A name alone leaves it running, so one press is enough.
+    let .Some(order) = ckt_press(mut s, data, CK_SAVE) else { assert false; return }
+    assert order.command == .Replace { fingerprint: ckt_rows()[0].fingerprint, definition: ckt_def(1, "Pause", .CountDown { preset_ms: 300_000 }) }
+    // A refusal keeps what was typed.
+    assert clock_page_answer(mut s, order.token, .Refused { issue: "project_locked" })
+    assert s.note == clock_page_reason("project_locked") && clock_page_form(s).name == "Pause"
+    clock_page_typed(mut s, ClockForm { preset: "9:00", ..clock_page_form(s) })
+    assert ckt_press(mut s, data, CK_SAVE).is_none() && s.again == CK_SAVE
+    // Typing on calls the first press off.
+    clock_page_typed(mut s, ClockForm { preset: "8:00", ..clock_page_form(s) })
+    assert s.again == 0 && ckt_press(mut s, data, CK_SAVE).is_none() && ckt_press(mut s, data, CK_SAVE).is_some()
+}
+
+test "clock studio: a definition that changed elsewhere stops the draft until it is kept or dropped" {
+    let data = ckt_data(.Admin)
+    let s = ckt_state(data)
+    clock_page_typed(mut s, ClockForm { name: "Mine", ..clock_page_form(s) })
+    let seen = clock_page_seen(s)
+    let next = ckt_data(.Admin, 6, ckt_rows(.Idle, 120_000, 120_000))
+    clock_page_sync(mut s, next, 1_100)
+    // Pressed on the old picture.
+    assert clock_page_press(mut s, next, CK_SAVE, seen).is_none() && s.warn
+    assert ckt_press(mut s, next, CK_SAVE).is_none() && clock_page_form(s).name == "Mine" && !clock_page_editable(s, next)
+    assert ckt_press(mut s, next, CK_KEEP).is_none()
+    let .Some(order) = ckt_press(mut s, next, CK_SAVE) else { assert false; return }
+    assert order.revision == 6 && order.command is .Replace { fingerprint, .. } && fingerprint == ckt_rows(.Idle, 120_000, 120_000)[0].fingerprint
+
+    // The clock was removed: keeping makes a new one of it.
+    let t = ckt_state(data)
+    clock_page_typed(mut t, ClockForm { name: "Mine", ..clock_page_form(t) })
+    let rest = ckt_rows()
+    let _ = rest.remove(0)?
+    let without = ckt_data(.Admin, 6, rest)
+    clock_page_sync(mut t, without, 1_100)
+    assert t.chosen == 0 && ckt_press(mut t, without, CK_SAVE).is_none() && ckt_press(mut t, without, CK_KEEP).is_none()
+    assert ckt_press(mut t, without, CK_SAVE) is .Some(again) && again.command is .Create { definition } && definition.clock == 1 && definition.name == "Mine"
+}
+
+test "clock studio: a doubt stops everything until the operator repeats it with its token or dismisses it" {
+    let data = ckt_data(.Operator)
+    let s = ckt_state(data)
+    s.amount = "15"
+    let .Some(first) = ckt_press(mut s, data, CK_ADD) else { assert false; return }
+    let gone = ckt_data(.Operator)
+    gone.online = false
+    gone.current = false
+    gone.epoch = 2
+    clock_page_sync(mut s, gone, 1_100)
+    assert s.doubt.is_some() && s.flight.is_none() && ckt_press(mut s, gone, CK_REPEAT).is_none() && s.doubt.is_some()
+    let back = ckt_data(.Operator, 7, ckt_rows(.Idle, 315_000))
+    back.epoch = 2
+    clock_page_sync(mut s, back, 1_200)
+    // A value does not tell who set it.
+    assert clock_page_verdict(s, back) == .Unclear && clock_page_hint(s, back).en.starts_with("OUTCOME UNKNOWN")
+    assert ckt_press(mut s, back, CK_START).is_none() && s.doubt.is_some()
+    let .Some(second) = ckt_press(mut s, back, CK_REPEAT) else { assert false; return }
+    assert second.again && second.token == first.token && second.command == first.command && second.revision == first.revision
+    // Refused at the door says nothing about the first try.
+    assert clock_page_answer(mut s, second.token, .Refused { issue: "resource_exhausted" }) && s.doubt.is_some()
+    assert ckt_press(mut s, back, CK_DISMISS).is_none() && s.doubt.is_none()
+    assert ckt_press(mut s, back, CK_START) is .Some(next) && next.token == 2
+
+    // An answer that never comes is a doubt, too.
+    clock_page_sync(mut s, back, 1_200 + CLOCK_PAGE_WAIT_MS)
+    assert s.flight.is_none() && s.doubt.is_some()
+}
+
+test "clock studio: another show keeps no number, draft or repeat of the last one" {
+    let data = ckt_data(.Admin)
+    let s = ckt_state(data)
+    let _ = ckt_press(mut s, data, CK_ROW + 2)
+    assert ckt_press(mut s, data, CK_START).is_some()
+    clock_page_typed(mut s, ClockForm { name: "Mine", ..clock_page_form(s) })
+    let other = td_server()
+    other.project_id = "8"
+    let next = ckt_data(.Admin, 1)
+    next.epoch = 2
+    next.picture = .Some(ClockPagePicture { server: other, revision: 1, rows: ckt_rows() })
+    clock_page_sync(mut s, next, 1_100)
+    assert s.chosen == 1 && s.draft.is_none() && clock_page_verdict(s, next) == .Gone && !clock_page_enabled(s, next, CK_REPEAT)
+    assert ckt_press(mut s, next, CK_DISMISS).is_none() && s.doubt.is_none()
+}
+
+test "clock studio: offline values stay on screen but nothing acts on them" {
+    let data = ckt_data(.Admin)
+    let s = ckt_state(data)
+    let gone = ClockPageData { epoch: 2, problem: freemix.ui.guide_text("Lost.", "Perdido.") }
+    clock_page_sync(mut s, gone, 1_100)
+    assert clock_page_rows(s).len() == 3 && clock_page_header(s, gone).en.contains("OFFLINE") && clock_page_hint(s, gone).es == "Perdido."
+    for tag in [CK_START, CK_RESET, CK_NEW, CK_SAVE, CK_REMOVE, CK_ROW_RUN] {
+        assert !clock_page_enabled(s, gone, tag) && ckt_press(mut s, gone, tag).is_none() && s.flight.is_none() && s.draft.is_none()
+    }
+}
+
+test "clock studio: closing says what is unknown or unsaved and goes through the second time" {
+    let data = ckt_data(.Admin)
+    let s = ckt_state(data)
+    assert !clock_page_keep_open(mut s, 1_000)
+    assert ckt_press(mut s, data, CK_START).is_some()
+    assert clock_page_keep_open(mut s, 1_000) && clock_page_hint(s, data).en.contains("OUTCOME UNKNOWN: Start, clock 1") && clock_page_hint(s, data).es.contains("Iniciar, reloj 1")
+    assert !clock_page_keep_open(mut s, 2_000)
+    // Asked again later, it asks again.
+    clock_page_sync(mut s, data, 1_000 + CLOCK_PAGE_AGAIN_MS)
+    assert s.leave.en.is_empty() && clock_page_keep_open(mut s, 9_000)
+    assert clock_page_answer(mut s, 1, .Accepted { revision: 6 }) && !clock_page_keep_open(mut s, 20_000)
+    clock_page_typed(mut s, ClockForm { name: "Mine", ..clock_page_form(s) })
+    assert clock_page_keep_open(mut s, 20_000) && s.leave.en.contains("not saved") && !s.leave.en.contains("UNKNOWN")
+}
+
+test "clock studio: long lists turn pages, and a full show takes no more" {
+    let rows: Vec<freemix.protocol.ClockDeskRow> = []
+    for i in 0..freemix.protocol.MAX_CLOCK_DESK_CLOCKS { rows.push(ckt_row(ckt_def(i + 1, "Clock ${i + 1}", .CountDown { preset_ms: 1_000 }), .Idle, 1_000)) }
+    let data = ckt_data(.Admin, 5, rows)
+    let s = ckt_state(data)
+    assert !clock_page_enabled(s, data, CK_BACK) && clock_page_last(s) == 25 && clock_page_pages_text(s).en == "Clocks 1 to 10 of 256"
+    for _ in 0..30 { let _ = ckt_press(mut s, data, CK_NEXT) }
+    assert s.page == 25 && clock_page_shown(s).len() == 6 && !clock_page_enabled(s, data, CK_NEXT) && !clock_page_enabled(s, data, CK_ROW + 6)
+    let _ = ckt_press(mut s, data, CK_ROW + 5)
+    assert s.chosen == 256 && !clock_page_enabled(s, data, CK_NEW) && clock_page_off(s, data, CK_NEW) == clock_page_reason("too_many_clocks")
+    clock_page_sync(mut s, ckt_data(.Admin, 6), 1_100)
+    assert s.page == 0 && s.chosen == 1 && s.warn
+}
+
+test "clock studio: the media menu follows Program, keeps a missing input and never repeats a title" {
+    let names = [(1u64, "Clip"), (2, "Clip")].to_vec()
+    assert clock_page_inputs(names, 0, .Es) == [(0u64, "Programa"), (1, "1   Clip"), (2, "2   Clip")].to_vec()
+    let rows = clock_page_inputs(names, 9, .En)
+    assert rows.len() == 4 && rows[3].0 == 9 && rows[3].1.contains("Missing")
+}

@@ -1,0 +1,791 @@
+namespace freemix_studio_main
+
+// The Clocks page without AppKit (SW-013): the show's production clocks, what
+// the operator chose and typed, and the next command. One command is out at a
+// time. Each names the fingerprint of the definition the operator saw and the
+// revision of the reading it was made on.
+//
+// Only `clock_page_press` makes a command. A reading never does. A command
+// whose outcome is unknown is a doubt: nothing else is sent until the operator
+// settles it. Only the operator repeats it, with its first key, so that the
+// server does it at most once.
+
+priv const CK_FIRST: i64 = 1801
+priv const CK_REFRESH: i64 = 1801
+priv const CK_START: i64 = 1802
+priv const CK_PAUSE: i64 = 1803
+priv const CK_RESET: i64 = 1804
+/// Sets the timer to the typed time, adds that time or takes it off.
+priv const CK_SET: i64 = 1805
+priv const CK_ADD: i64 = 1806
+priv const CK_TAKE: i64 = 1807
+/// Fixed steps: a minute and ten seconds, less and more.
+priv const CK_MINUTE_LESS: i64 = 1808
+priv const CK_TEN_LESS: i64 = 1809
+priv const CK_TEN_MORE: i64 = 1810
+priv const CK_MINUTE_MORE: i64 = 1811
+priv const CK_BACK: i64 = 1812
+priv const CK_NEXT: i64 = 1813
+priv const CK_NEW: i64 = 1814
+priv const CK_SAVE: i64 = 1815
+priv const CK_DISCARD: i64 = 1816
+priv const CK_KEEP: i64 = 1817
+priv const CK_REMOVE: i64 = 1818
+priv const CK_OVERRUN: i64 = 1819
+priv const CK_REPEAT: i64 = 1820
+priv const CK_DISMISS: i64 = 1821
+priv const CK_ROW: i64 = 1831
+/// Starts or pauses the timer of a row.
+priv const CK_ROW_RUN: i64 = 1851
+priv const CK_ROWS: u64 = 10
+priv const CK_LAST: i64 = 1899
+
+priv const CLOCK_PAGE_AGAIN_MS: u64 = 4_000
+/// Longer than the session's own limit, so that the page hears it from there.
+priv const CLOCK_PAGE_WAIT_MS: u64 = 12_000
+
+/// Every clock, read whole at one revision.
+@derive(Eq)
+priv struct ClockPagePicture {
+    server: freemix.protocol.ServerIdentity
+    /// The newest revision that changed no definition in it.
+    revision: u64
+    rows: Vec<freemix.protocol.ClockDeskRow>
+}
+
+/// What the page knows of its session.
+priv struct ClockPageData {
+    online: bool = false
+    /// Counts broken connections, so that a short break is not missed.
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    /// Why there is no session or no picture.
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    /// False while a change that is known of has not been read yet.
+    current: bool = false
+    picture: Option<ClockPagePicture> = .None
+}
+
+/// Send it once, now. `again` is the operator's own repeat of a command whose
+/// outcome is unknown: its token is that of the first time, and so is its key.
+@derive(Eq)
+priv struct ClockPageOrder { token: u64, command: freemix.protocol.ClockDeskCommand, revision: u64, again: bool = false }
+
+@derive(Eq, Show)
+priv enum ClockPageOutcome {
+    Accepted { revision: u64 }
+    /// Nothing was done, because the show or the clock changed first.
+    Stale
+    /// `issue` is the daemon's code. Its message is never shown.
+    Refused { issue: str }
+    /// It never left this Mac.
+    Unsent
+    /// It may have been done.
+    Unknown
+}
+
+// `form` is what was typed when a definition was sent.
+priv struct ClockPageFlight { order: ClockPageOrder, server: freemix.protocol.ServerIdentity, form: Option<ClockForm>, at_ms: u64 }
+
+priv struct ClockPageDoubt { order: ClockPageOrder, server: freemix.protocol.ServerIdentity, form: Option<ClockForm> }
+
+/// What the clocks say about a doubt.
+@derive(Copy, Eq, Show)
+priv enum ClockPageVerdict { Reading, Untouched, Looks, Changed, Gone, Unclear }
+
+// The last accepted edit of this page, until its result is on screen.
+@derive(Copy)
+priv struct ClockPageOwn { revision: u64, clock: u64, removed: bool }
+
+/// Settings that are not saved. `clock` is 0 for a new clock.
+priv struct ClockPageDraft { clock: u64, fingerprint: u32 = 0, form: ClockForm, conflict: bool = false }
+
+/// A clock as it was painted.
+@derive(Copy, Eq)
+priv struct ClockPageSpot { clock: u64, fingerprint: u32, running: bool }
+
+/// What was on screen when a control was pressed.
+priv struct ClockPageSeen { chosen: Option<ClockPageSpot> = .None, rows: Vec<ClockPageSpot> = [] }
+
+priv struct ClockPageState {
+    online: bool = false
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    now_ms: u64 = 0
+    // Never starts over: a token names a retry key.
+    tokens: u64 = 0
+    flight: Option<ClockPageFlight> = .None
+    doubt: Option<ClockPageDoubt> = .None
+    own: Option<ClockPageOwn> = .None
+    picture: Option<ClockPagePicture> = .None
+
+    // The chosen clock, or 0 for the new one or none.
+    chosen: u64 = 0
+    page: u64 = 0
+    draft: Option<ClockPageDraft> = .None
+    // The time typed for Set, Add and Take off.
+    amount: str = ""
+
+    // A control that was pressed once, what it was for, and until when the
+    // second press counts.
+    again: i64 = 0
+    again_for: Option<ClockPageSpot> = .None
+    again_until: u64 = 0
+    // Until then, closing the window again goes through.
+    leave_until: u64 = 0
+    leave: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    warn: bool = false
+}
+
+priv fn clock_page_say(mut s: ClockPageState, en: str, es: str, warn: bool = true) {
+    s.note = freemix.ui.guide_text(en, es)
+    s.warn = warn
+}
+
+priv fn clock_page_calm(mut s: ClockPageState) {
+    s.again = 0
+    s.again_for = .None
+    s.again_until = 0
+}
+
+priv fn clock_page_runs(role: Option<freemix.protocol.Role>) -> bool { if role is .Some(r) { r.allows_transition() } else { false } }
+
+priv fn clock_page_edits(role: Option<freemix.protocol.Role>) -> bool { if role is .Some(r) { r.allows_edit() } else { false } }
+
+// ---- What is chosen ------------------------------------------------------
+
+priv fn clock_page_rows(s: ClockPageState) -> Vec<freemix.protocol.ClockDeskRow> {
+    if s.picture is .Some(picture) { picture.rows.clone() } else { [] }
+}
+
+priv fn clock_page_row_of(s: ClockPageState, clock: u64) -> Option<freemix.protocol.ClockDeskRow> {
+    let .Some(picture) = s.picture else { return .None }
+    for row in picture.rows { if row.definition.clock == clock { return .Some(row.clone()) } }
+    .None
+}
+
+priv fn clock_page_row(s: ClockPageState) -> Option<freemix.protocol.ClockDeskRow> { clock_page_row_of(s, s.chosen) }
+
+priv fn clock_page_timer(row: freemix.protocol.ClockDeskRow) -> bool { row.definition.kind is .CountUp { .. } | .CountDown { .. } }
+
+priv fn clock_page_running(row: freemix.protocol.ClockDeskRow) -> bool { clock_page_timer(row) && row.state is .Running }
+
+priv fn clock_page_spot(row: freemix.protocol.ClockDeskRow) -> ClockPageSpot {
+    ClockPageSpot { clock: row.definition.clock, fingerprint: row.fingerprint, running: clock_page_running(row) }
+}
+
+priv fn clock_page_shown(s: ClockPageState) -> Vec<freemix.protocol.ClockDeskRow> {
+    let out: Vec<freemix.protocol.ClockDeskRow> = []
+    let .Some(picture) = s.picture else { return out }
+    for i in 0..picture.rows.len() { if i / CK_ROWS == s.page { out.push(picture.rows[i].clone()) } }
+    out
+}
+
+priv fn clock_page_last(s: ClockPageState) -> u64 {
+    if s.picture is .Some(picture) { title_desk_last_page(picture.rows.len(), CK_ROWS) } else { 0 }
+}
+
+priv fn clock_page_seen(s: ClockPageState) -> ClockPageSeen {
+    let chosen: Option<ClockPageSpot> = .None
+    if clock_page_row(s) is .Some(row) { chosen = .Some(clock_page_spot(row)) }
+    ClockPageSeen { chosen, rows: clock_page_shown(s).map { row => clock_page_spot(row) } }
+}
+
+// Whether the definition on screen is still the one that was painted. A timer
+// that ran out meanwhile is still the same clock.
+priv fn clock_page_same(a: Option<ClockPageSpot>, b: Option<ClockPageSpot>) -> bool {
+    match a {
+        .None => b.is_none(),
+        .Some(x) => if b is .Some(y) { x.clock == y.clock && x.fingerprint == y.fingerprint } else { false },
+    }
+}
+
+priv fn clock_page_choose(mut s: ClockPageState, clock: u64) {
+    if clock == s.chosen || clock_page_row_of(s, clock).is_none() { return }
+    s.chosen = clock
+    clock_page_calm(mut s)
+    clock_page_say(mut s, "", "")
+}
+
+// Shows the part of the list with the chosen clock.
+priv fn clock_page_reveal(mut s: ClockPageState) {
+    let rows = clock_page_rows(s)
+    for i in 0..rows.len() { if rows[i].definition.clock == s.chosen { s.page = i / CK_ROWS } }
+}
+
+priv fn clock_page_first(mut s: ClockPageState) {
+    let rows = clock_page_rows(s)
+    s.chosen = if rows.is_empty() { 0 } else { rows[0].definition.clock }
+    clock_page_calm(mut s)
+}
+
+// ---- Settings ------------------------------------------------------------
+
+/// The draft of the clock on screen, if there is one.
+priv fn clock_page_drafted(s: ClockPageState) -> Option<ClockPageDraft> {
+    if s.draft is .Some(draft) && draft.clock == s.chosen { .Some(draft.clone()) } else { .None }
+}
+
+/// What the fields hold.
+priv fn clock_page_form(s: ClockPageState) -> ClockForm {
+    if clock_page_drafted(s) is .Some(draft) { return draft.form.clone() }
+    if clock_page_row(s) is .Some(row) { clock_form_of(row.definition) } else { ClockForm {} }
+}
+
+/// Whether the fields take typing.
+priv fn clock_page_editable(s: ClockPageState, data: ClockPageData) -> bool {
+    if !clock_page_blocked(s, data).en.is_empty() || !clock_page_edits(s.role) { return false }
+    if s.draft.is_none() { return clock_page_row(s).is_some() }
+    clock_page_drafted(s) is .Some(draft) && !draft.conflict
+}
+
+/// Takes what was typed or chosen for the clock on screen. Sends nothing.
+priv fn clock_page_typed(mut s: ClockPageState, form: ClockForm) {
+    if form == clock_page_form(s) { return }
+    // The second press was for the settings before.
+    clock_page_calm(mut s)
+    let row = clock_page_row(s)
+    if clock_page_drafted(s) is .Some(draft) {
+        if !draft.conflict && row is .Some(saved) && form == clock_form_of(saved.definition) {
+            // Typed back to what is saved.
+            s.draft = .None
+            return
+        }
+        // It stays a draft of the definition it was begun on.
+        s.draft = .Some(ClockPageDraft { form: form.clone(), ..draft })
+        return
+    }
+    if s.draft.is_some() {
+        return clock_page_say(mut s, "Another clock is not saved yet. Save or discard it first.", "Hay otro reloj sin guardar. Guárdalo o descártalo antes.")
+    }
+    let .Some(saved) = row else { return }
+    s.draft = .Some(ClockPageDraft { clock: s.chosen, fingerprint: saved.fingerprint, form: form.clone() })
+}
+
+/// Whether closing the window would lose typed settings.
+priv fn clock_page_unsaved(s: ClockPageState) -> bool {
+    let .Some(draft) = s.draft else { return false }
+    draft.clock != 0 || draft.conflict || draft.form != ClockForm {}
+}
+
+// ---- Following the session -----------------------------------------------
+
+priv fn clock_page_home(a: freemix.protocol.ServerIdentity, b: freemix.protocol.ServerIdentity) -> bool {
+    a.engine_id == b.engine_id && a.project_id == b.project_id && a.log_id == b.log_id
+}
+
+// Everything the server said, and all that was made of it.
+priv fn clock_page_blank(mut s: ClockPageState) {
+    s.picture = .None
+    s.own = .None
+    s.draft = .None
+    s.chosen = 0
+    s.page = 0
+    clock_page_calm(mut s)
+}
+
+priv fn clock_page_unsure(mut s: ClockPageState) {
+    let .Some(flight) = s.flight.take() else { return }
+    s.doubt = .Some(ClockPageDoubt { order: flight.order.clone(), server: flight.server.clone(), form: flight.form.clone() })
+    clock_page_say(mut s, "", "")
+}
+
+// Follows the chosen clock and the draft to the next reading.
+priv fn clock_page_follow(mut s: ClockPageState, next: ClockPagePicture) {
+    if s.picture is .Some(old) && !clock_page_home(old.server, next.server) {
+        // Numbers of another show mean nothing in this one.
+        let lost = clock_page_unsaved(s)
+        clock_page_blank(mut s)
+        if lost { clock_page_say(mut s, "This is another show now, so the unsaved clock was dropped.", "Es otro proyecto, así que se descartó el reloj sin guardar.") }
+    }
+    let before = clock_page_row(s)
+    let mine: Option<ClockPageOwn> = .None
+    let held = s.own
+    if held is .Some(own) {
+        // Read before this page's own edit: it says nothing about it.
+        if next.revision < own.revision {
+            s.picture = .Some(next.clone())
+            return
+        }
+        mine = .Some(own)
+        s.own = .None
+    }
+    s.picture = .Some(next.clone())
+
+    if s.draft.clone() is .Some(draft) && draft.clock != 0 {
+        let now = clock_page_row_of(s, draft.clock)
+        if now is .Some(row) {
+            if row.fingerprint != draft.fingerprint && !draft.conflict {
+                draft.conflict = true
+                s.draft = .Some(move draft)
+                clock_page_calm(mut s)
+            }
+        } else {
+            if s.chosen == draft.clock { s.chosen = 0 }
+            draft.clock = 0
+            draft.conflict = true
+            s.draft = .Some(move draft)
+            clock_page_calm(mut s)
+            clock_page_say(mut s, "Somebody removed the clock you were editing. Keep makes it a new one.", "Alguien quitó el reloj que editabas. Conservar lo convierte en uno nuevo.")
+        }
+    }
+    let fresh = s.chosen == 0 && s.draft is .Some(draft) && draft.clock == 0
+    if clock_page_row(s).is_none() && !fresh {
+        let own = mine is .Some(edit) && edit.removed && edit.clock == s.chosen
+        if s.chosen != 0 && !own { clock_page_say(mut s, "The chosen clock is no longer in the show.", "El reloj elegido ya no está en el proyecto.") }
+        clock_page_first(mut s)
+        clock_page_reveal(mut s)
+    }
+    if mine.is_some() { clock_page_reveal(mut s) }
+    if before is .Some(old) && clock_page_row(s) is .Some(new) && old.definition.clock == new.definition.clock && old.fingerprint != new.fingerprint {
+        clock_page_calm(mut s)
+        let own = mine is .Some(edit) && edit.clock == new.definition.clock
+        if !own && s.draft.is_none() { clock_page_say(mut s, "Somebody changed this clock's settings. Look again.", "Alguien cambió los ajustes de este reloj. Revísalos.") }
+    }
+}
+
+/// Follows the session. Call once per pass, before anything else. It never
+/// makes a command.
+priv fn clock_page_sync(mut s: ClockPageState, data: ClockPageData, now_ms: u64) {
+    s.now_ms = now_ms
+    if s.epoch != data.epoch || (s.online && !data.online) {
+        clock_page_unsure(mut s)
+        clock_page_calm(mut s)
+    }
+    s.online = data.online
+    s.epoch = data.epoch
+    if data.role.is_some() && data.role != s.role {
+        clock_page_calm(mut s)
+        s.role = data.role
+        if !clock_page_edits(s.role) && s.draft.is_some() {
+            let lost = clock_page_unsaved(s)
+            s.draft = .None
+            if lost { clock_page_say(mut s, "Your role may not edit clocks now, so the unsaved one was dropped.", "Tu rol ya no puede editar relojes, así que se descartó el que estaba sin guardar.") }
+        }
+    }
+    if s.again != 0 && now_ms >= s.again_until { clock_page_calm(mut s) }
+    if s.leave_until != 0 && now_ms >= s.leave_until {
+        s.leave_until = 0
+        s.leave = freemix.ui.guide_text("", "")
+    }
+    if s.flight is .Some(flight) && now_ms.saturating_sub(flight.at_ms) >= CLOCK_PAGE_WAIT_MS { clock_page_unsure(mut s) }
+    // While offline the last picture stays on screen, but nothing acts on it.
+    if data.picture is .Some(next) {
+        let same = s.picture is .Some(old) && old == next
+        if !same { clock_page_follow(mut s, next) }
+    }
+    s.page = std.num.min(s.page, clock_page_last(s))
+}
+
+// ---- Doubt ---------------------------------------------------------------
+
+priv fn clock_page_named(command: freemix.protocol.ClockDeskCommand) -> u64 {
+    match command {
+        .Operate { clock, .. } | .Remove { clock, .. } => clock,
+        .Create { definition } | .Replace { definition, .. } => definition.clock,
+    }
+}
+
+priv fn clock_page_verdict(s: ClockPageState, data: ClockPageData) -> ClockPageVerdict {
+    let .Some(doubt) = s.doubt else { return .Reading }
+    if !data.online || !data.current { return .Reading }
+    let .Some(picture) = s.picture else { return .Reading }
+    if !clock_page_home(picture.server, doubt.server) { return .Gone }
+    let row = clock_page_row_of(s, clock_page_named(doubt.order.command))
+    match doubt.order.command {
+        .Create { definition } => {
+            let .Some(now) = row else { return .Untouched }
+            if now.definition == definition { .Looks } else { .Changed }
+        }
+        .Replace { fingerprint, definition } => {
+            let .Some(now) = row else { return .Gone }
+            if now.definition == definition { .Looks } else if now.fingerprint == fingerprint { .Untouched } else { .Changed }
+        }
+        .Remove { fingerprint, .. } => {
+            let .Some(now) = row else { return .Looks }
+            if now.fingerprint == fingerprint { .Untouched } else { .Changed }
+        }
+        .Operate { fingerprint, operation, .. } => {
+            let .Some(now) = row else { return .Gone }
+            if now.fingerprint != fingerprint { return .Changed }
+            // A value alone does not tell who set it, or how often.
+            let looks = match operation {
+                .Start => clock_page_running(now),
+                .Pause => !clock_page_running(now),
+                .Reset => now.state is .Idle,
+                _ => false,
+            }
+            if looks { .Looks } else { .Unclear }
+        }
+    }
+}
+
+priv fn clock_page_may(role: Option<freemix.protocol.Role>, command: freemix.protocol.ClockDeskCommand) -> bool {
+    if command is .Operate { .. } { clock_page_runs(role) } else { clock_page_edits(role) }
+}
+
+/// Why the command in doubt cannot be repeated, or "".
+priv fn clock_page_unrepeatable(s: ClockPageState, data: ClockPageData) -> freemix.ui.GuideText {
+    let .Some(doubt) = s.doubt else { return freemix.ui.guide_text("There is nothing to repeat.", "No hay nada que repetir.") }
+    if !clock_page_may(s.role, doubt.order.command) { return clock_page_reason("permission_denied") }
+    match clock_page_verdict(s, data) {
+        .Reading => freemix.ui.guide_text("Reading the clocks first.", "Antes se leen los relojes."),
+        .Gone => freemix.ui.guide_text("The show or the clock was replaced. Dismiss this change.", "El proyecto o el reloj se reemplazó. Olvida este cambio."),
+        _ => freemix.ui.guide_text("", ""),
+    }
+}
+
+// ---- Commands ------------------------------------------------------------
+
+/// Why no command can be sent now, or "".
+priv fn clock_page_blocked(s: ClockPageState, data: ClockPageData) -> freemix.ui.GuideText {
+    if !data.online {
+        return if data.problem.en.is_empty() { freemix.ui.guide_text("Waiting for the server.", "Esperando al servidor.") } else { data.problem.clone() }
+    }
+    if s.flight.is_some() { return freemix.ui.guide_text("Waiting for the last change.", "Esperando el último cambio.") }
+    if s.doubt.is_some() { return freemix.ui.guide_text("Repeat or dismiss the last change first.", "Repite u olvida antes el último cambio.") }
+    if !data.problem.en.is_empty() { return data.problem.clone() }
+    if s.picture.is_none() || !data.current { return freemix.ui.guide_text("Reading the clocks.", "Leyendo los relojes.") }
+    freemix.ui.guide_text("", "")
+}
+
+// Where a timer ends, and whether `value` lies past that.
+priv fn clock_page_past(kind: freemix.protocol.ClockDeskKind, value: i64) -> bool {
+    match kind {
+        .CountDown { overrun, .. } => !overrun && value < 0,
+        .CountUp { limit_ms: .Some(limit), overrun, .. } => !overrun && value > limit,
+        _ => false,
+    }
+}
+
+priv fn clock_page_step(tag: i64) -> i64 {
+    match tag { CK_MINUTE_LESS => -60_000, CK_TEN_LESS => -10_000, CK_TEN_MORE => 10_000, CK_MINUTE_MORE => 60_000, _ => 0 }
+}
+
+/// The live operation behind a control, or why the timer does not take it.
+priv fn clock_page_operation(s: ClockPageState, row: freemix.protocol.ClockDeskRow, tag: i64) -> Result<freemix.protocol.ClockDeskOperation, freemix.ui.GuideText> {
+    if !clock_page_timer(row) { return .Err(freemix.ui.guide_text("This clock only shows a time.", "Este reloj solo muestra una hora.")) }
+    let value = row.value_ms ?? 0
+    let kind = row.definition.kind
+    let most = freemix.protocol.MAX_CLOCK_DESK_MS
+    let far = freemix.ui.guide_text("That is past the end of this timer.", "Eso supera el final de este temporizador.")
+    match tag {
+        CK_START => {
+            if clock_page_running(row) { return .Err(freemix.ui.guide_text("The timer is running already.", "El temporizador ya está en marcha.")) }
+            if row.state is .Expired { return .Err(freemix.ui.guide_text("The timer has run out. Reset or set it first.", "El temporizador terminó. Reinícialo o ajústalo antes.")) }
+            .Ok(.Start)
+        }
+        CK_PAUSE => if clock_page_running(row) { .Ok(.Pause) } else { .Err(freemix.ui.guide_text("The timer is not running.", "El temporizador no está en marcha.")) },
+        CK_RESET => if row.state is .Idle { .Err(freemix.ui.guide_text("The timer is at its start already.", "El temporizador ya está al inicio.")) } else { .Ok(.Reset) },
+        CK_SET => {
+            let .Some(value_ms) = clock_time_parse(s.amount) else { return .Err(clock_time_need()) }
+            if clock_page_past(kind, value_ms) { return .Err(far) }
+            .Ok(.Set { value_ms })
+        }
+        _ => {
+            let delta_ms = clock_page_step(tag)
+            if tag == CK_ADD || tag == CK_TAKE {
+                let .Some(typed) = clock_time_parse(s.amount) else { return .Err(clock_time_need()) }
+                if typed <= 0 { return .Err(freemix.ui.guide_text("Enter a time above zero.", "Escribe un tiempo mayor que cero.")) }
+                delta_ms = if tag == CK_ADD { typed } else { -typed }
+            }
+            if delta_ms == 0 { return .Err(freemix.ui.guide_text("", "")) }
+            if value + delta_ms < -most || value + delta_ms > most { return .Err(freemix.ui.guide_text("A timer holds at most 100 hours.", "Un temporizador admite 100 horas como máximo.")) }
+            .Ok(.Adjust { delta_ms })
+        }
+    }
+}
+
+// The lowest free number, or `None` when the show is full.
+priv fn clock_page_free(rows: [freemix.protocol.ClockDeskRow]) -> Option<u64> {
+    if rows.len() >= freemix.protocol.MAX_CLOCK_DESK_CLOCKS { return .None }
+    let id: u64 = 1
+    while (rows.any { row => row.definition.clock == id }) { id += 1 }
+    .Some(id)
+}
+
+priv fn clock_page_operates(tag: i64) -> bool { (tag >= CK_START && tag <= CK_MINUTE_MORE) || (tag >= CK_ROW_RUN && tag < CK_ROW_RUN + CK_ROWS.to_i64()) }
+
+/// The command behind a control, or why it is off.
+priv fn clock_page_plan(s: ClockPageState, data: ClockPageData, tag: i64) -> Result<freemix.protocol.ClockDeskCommand, freemix.ui.GuideText> {
+    let why = clock_page_blocked(s, data)
+    if !why.en.is_empty() { return .Err(why) }
+    if clock_page_operates(tag) {
+        if !clock_page_runs(s.role) { return .Err(freemix.ui.guide_text("Only an operator or administrator can run timers.", "Solo un operador o administrador puede manejar temporizadores.")) }
+        let target = clock_page_row(s)
+        let act = tag
+        if tag >= CK_ROW_RUN {
+            target = clock_page_shown(s).get_cloned((tag - CK_ROW_RUN).to_u64())
+            if target is .Some(row) { act = if clock_page_running(row) { CK_PAUSE } else { CK_START } }
+        }
+        let .Some(row) = target else { return .Err(freemix.ui.guide_text("Choose a clock first.", "Elige antes un reloj.")) }
+        return match clock_page_operation(s, row, act) {
+            .Ok(operation) => .Ok(.Operate { clock: row.definition.clock, fingerprint: row.fingerprint, operation }),
+            .Err(off) => .Err(off),
+        }
+    }
+    if tag != CK_SAVE && tag != CK_REMOVE { return .Err(why) }
+    if !clock_page_edits(s.role) { return .Err(freemix.ui.guide_text("Only graphics or an administrator can edit clocks.", "Solo gráficos o un administrador puede editar relojes.")) }
+    if tag == CK_REMOVE {
+        let .Some(row) = clock_page_row(s) else { return .Err(freemix.ui.guide_text("Choose a clock first.", "Elige antes un reloj.")) }
+        return .Ok(.Remove { clock: row.definition.clock, fingerprint: row.fingerprint })
+    }
+    let .Some(draft) = clock_page_drafted(s) else { return .Err(freemix.ui.guide_text("There are no unsaved settings here.", "Aquí no hay ajustes sin guardar.")) }
+    if draft.conflict { return .Err(freemix.ui.guide_text("This clock changed since you typed. Keep yours or discard it.", "Este reloj cambió desde que escribiste. Conserva el tuyo o descártalo.")) }
+    let rows = clock_page_rows(s)
+    let id = draft.clock
+    if id == 0 {
+        let .Some(free) = clock_page_free(rows) else { return .Err(clock_page_reason("too_many_clocks")) }
+        id = free
+    }
+    let definition = match clock_form_read(draft.form, id) { .Ok(made) => made, .Err(bad) => return .Err(bad) }
+    for row in rows { if row.definition.clock != id && row.definition.name == definition.name { return .Err(clock_page_reason("duplicate_clock_name")) } }
+    if draft.clock == 0 { return .Ok(.Create { definition }) }
+    // The draft must not be ahead of the clock on screen.
+    let .Some(row) = clock_page_row(s) else { return .Err(freemix.ui.guide_text("Reading the clocks.", "Leyendo los relojes.")) }
+    if row.fingerprint != draft.fingerprint { return .Err(freemix.ui.guide_text("Reading the clocks.", "Leyendo los relojes.")) }
+    if row.definition == definition { return .Err(freemix.ui.guide_text("These settings are saved already.", "Estos ajustes ya están guardados.")) }
+    .Ok(.Replace { fingerprint: draft.fingerprint, definition })
+}
+
+/// Whether a command loses what cannot be brought back with one more press.
+priv fn clock_page_twice(s: ClockPageState, command: freemix.protocol.ClockDeskCommand) -> bool {
+    match command {
+        .Remove { .. } => true,
+        .Create { .. } => false,
+        .Operate { operation, .. } => operation is .Reset && clock_page_row(s) is .Some(row) && clock_page_running(row),
+        // Another way of counting returns the timer to its start.
+        .Replace { definition, .. } => clock_page_row(s) is .Some(row) && clock_page_timer(row) && !(row.state is .Idle) && !clock_counts_like(row.definition.kind, definition.kind),
+    }
+}
+
+priv fn clock_page_launch(mut s: ClockPageState, order: ClockPageOrder, server: freemix.protocol.ServerIdentity, form: Option<ClockForm>) -> Option<ClockPageOrder> {
+    s.flight = .Some(ClockPageFlight { order: order.clone(), server: server.clone(), form: form.clone(), at_ms: s.now_ms })
+    .Some(order.clone())
+}
+
+// Controls that only change what is shown, chosen or typed here.
+priv fn clock_page_local(mut s: ClockPageState, data: ClockPageData, tag: i64) -> bool {
+    match tag {
+        CK_BACK => s.page = s.page.saturating_sub(1),
+        CK_NEXT => s.page = std.num.min(s.page + 1, clock_page_last(s)),
+        CK_NEW => {
+            if s.draft is .Some(draft) && draft.clock != 0 {
+                clock_page_say(mut s, "Another clock is not saved yet. Save or discard it first.", "Hay otro reloj sin guardar. Guárdalo o descártalo antes.")
+            } else if clock_page_enabled(s, data, CK_NEW) {
+                if s.draft.is_none() { s.draft = .Some(ClockPageDraft { clock: 0, form: ClockForm {} }) }
+                s.chosen = 0
+                clock_page_say(mut s, "", "")
+            }
+        }
+        // Also drops a draft of another clock, which would block typing here.
+        CK_DISCARD => if s.flight.is_none() {
+            s.draft = .None
+            if s.chosen == 0 {
+                clock_page_first(mut s)
+                clock_page_reveal(mut s)
+            }
+            clock_page_say(mut s, "", "")
+        },
+        CK_KEEP => {
+            if clock_page_enabled(s, data, CK_KEEP) && clock_page_drafted(s) is .Some(draft) {
+                let fingerprint: u32 = if clock_page_row(s) is .Some(row) { row.fingerprint } else { 0 }
+                s.draft = .Some(ClockPageDraft { fingerprint, conflict: false, ..draft })
+                clock_page_say(mut s, "Your settings are kept. Save sends them.", "Se conservan tus ajustes. Guardar los envía.", false)
+            }
+        }
+        CK_OVERRUN => {
+            let form = clock_page_form(s)
+            if clock_page_editable(s, data) && clock_form_timer(form.kind) {
+                form.overrun = !form.overrun
+                clock_page_typed(mut s, form)
+            }
+        }
+        CK_DISMISS => {
+            if clock_page_enabled(s, data, CK_DISMISS) {
+                s.doubt = .None
+                clock_page_say(mut s, "", "")
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Presses a control of the picture the operator saw. If the clock is now
+/// another one, nothing is sent. Perform the result at once. Refresh is the
+/// host's to do.
+priv fn clock_page_press(mut s: ClockPageState, data: ClockPageData, tag: i64, seen: ClockPageSeen) -> Option<ClockPageOrder> {
+    let (again, again_for) = (s.again, s.again_for)
+    clock_page_calm(mut s)
+    if tag == CK_REFRESH { return .None }
+    if tag == CK_REPEAT {
+        if !clock_page_unrepeatable(s, data).en.is_empty() || s.flight.is_some() { return .None }
+        let .Some(doubt) = s.doubt.take() else { return .None }
+        clock_page_say(mut s, "", "")
+        return clock_page_launch(mut s, ClockPageOrder { again: true, ..doubt.order.clone() }, doubt.server, doubt.form)
+    }
+    if tag >= CK_ROW && tag < CK_ROW + CK_ROWS.to_i64() {
+        if seen.rows.get_cloned((tag - CK_ROW).to_u64()) is .Some(spot) { clock_page_choose(mut s, spot.clock) }
+        return .None
+    }
+    let moved = false
+    if tag >= CK_ROW_RUN && tag < CK_ROW_RUN + CK_ROWS.to_i64() {
+        // The button said Start or Pause, so the timer must still be there and so.
+        let at = (tag - CK_ROW_RUN).to_u64()
+        let now = clock_page_seen(s)
+        moved = seen.rows.get_cloned(at) != now.rows.get_cloned(at)
+    } else if tag != CK_DISMISS && tag != CK_DISCARD && tag != CK_BACK && tag != CK_NEXT && tag != CK_NEW {
+        moved = !clock_page_same(seen.chosen, clock_page_seen(s).chosen)
+    }
+    if moved {
+        clock_page_say(mut s, "The clocks changed. Look again before pressing.", "Los relojes cambiaron. Revisa antes de pulsar.")
+        return .None
+    }
+    if clock_page_local(mut s, data, tag) { return .None }
+    let command = match clock_page_plan(s, data, tag) {
+        .Ok(made) => made,
+        .Err(why) => {
+            if !why.en.is_empty() { clock_page_say(mut s, why.en, why.es) }
+            return .None
+        }
+    }
+    if clock_page_twice(s, command) && (again != tag || !clock_page_same(again_for, seen.chosen)) {
+        s.again = tag
+        s.again_for = seen.chosen
+        s.again_until = s.now_ms.saturating_add(CLOCK_PAGE_AGAIN_MS)
+        return .None
+    }
+    let .Some(picture) = s.picture.clone() else { return .None }
+    clock_page_say(mut s, "", "")
+    let form: Option<ClockForm> = .None
+    if tag == CK_SAVE { form = .Some(clock_page_form(s)) }
+    s.tokens += 1
+    let token = s.tokens
+    clock_page_launch(mut s, ClockPageOrder { token, command, revision: picture.revision }, picture.server, form)
+}
+
+/// Whether a control does something now.
+priv fn clock_page_enabled(s: ClockPageState, data: ClockPageData, tag: i64) -> bool {
+    if tag >= CK_ROW && tag < CK_ROW + CK_ROWS.to_i64() { return (tag - CK_ROW).to_u64() < clock_page_shown(s).len() }
+    match tag {
+        CK_REFRESH => true,
+        CK_BACK => s.page > 0,
+        CK_NEXT => s.page < clock_page_last(s),
+        CK_NEW => clock_page_blocked(s, data).en.is_empty() && clock_page_edits(s.role) && !(s.draft is .Some(draft) && draft.clock != 0)
+            && clock_page_free(clock_page_rows(s)).is_some(),
+        CK_DISCARD => s.draft.is_some() && s.flight.is_none(),
+        CK_KEEP => data.online && data.current && s.flight.is_none() && clock_page_drafted(s) is .Some(draft) && draft.conflict,
+        CK_OVERRUN => clock_page_editable(s, data) && clock_form_timer(clock_page_form(s).kind),
+        CK_REPEAT => s.doubt.is_some() && s.flight.is_none() && clock_page_unrepeatable(s, data).en.is_empty(),
+        CK_DISMISS => s.doubt.is_some() && data.online && data.current,
+        _ => clock_page_plan(s, data, tag).is_ok(),
+    }
+}
+
+// ---- Answers -------------------------------------------------------------
+
+// What was typed for `definition` is saved now. What was typed since then
+// stays a draft, of the saved clock.
+priv fn clock_page_saved(mut s: ClockPageState, was: u64, definition: freemix.protocol.ClockDeskDefinition, form: Option<ClockForm>) {
+    let .Some(draft) = s.draft.clone() else { return }
+    if draft.clock != was { return }
+    if form == .Some(draft.form.clone()) {
+        s.draft = .None
+    } else if !draft.conflict {
+        s.draft = .Some(ClockPageDraft { clock: definition.clock, fingerprint: definition.fingerprint(), ..draft })
+    }
+}
+
+/// Reports what became of an order. False: late or unknown.
+priv fn clock_page_answer(mut s: ClockPageState, token: u64, outcome: ClockPageOutcome) -> bool {
+    let .Some(held) = s.flight else { return false }
+    if held.order.token != token { return false }
+    if outcome == .Unknown {
+        clock_page_unsure(mut s)
+        return true
+    }
+    let .Some(flight) = s.flight.take() else { return false }
+    let again = flight.order.again
+    match outcome {
+        .Accepted { revision } => {
+            let done = freemix.ui.guide_text("Done.", "Hecho.")
+            match flight.order.command {
+                .Operate { .. } => {}
+                .Create { definition } => {
+                    s.own = .Some(ClockPageOwn { revision, clock: definition.clock, removed: false })
+                    clock_page_saved(mut s, 0, definition, flight.form)
+                    // Whoever went on to another clock stays there.
+                    if s.chosen == 0 { s.chosen = definition.clock }
+                    done = freemix.ui.guide_text("The clock was added.", "Se añadió el reloj.")
+                }
+                .Replace { definition, .. } => {
+                    s.own = .Some(ClockPageOwn { revision, clock: definition.clock, removed: false })
+                    clock_page_saved(mut s, definition.clock, definition, flight.form)
+                    done = freemix.ui.guide_text("Saved.", "Guardado.")
+                }
+                .Remove { clock, .. } => {
+                    s.own = .Some(ClockPageOwn { revision, clock, removed: true })
+                    if s.draft is .Some(draft) && draft.clock == clock { s.draft = .None }
+                    done = freemix.ui.guide_text("Removed. Undo Show Edit brings it back.", "Se quitó. Deshacer edición lo recupera.")
+                }
+            }
+            clock_page_say(mut s, done.en, done.es, false)
+        }
+        .Stale => if again {
+            clock_page_say(mut s, "The server refused the repeat: the show has moved on. The first try may still have been done, so look at the clock.",
+                "El servidor rechazó la repetición: el proyecto avanzó. El primer intento pudo hacerse, así que mira el reloj.")
+        } else {
+            clock_page_say(mut s, "The show changed first, so nothing was done. Look again.", "El proyecto cambió antes, así que no se hizo nada. Revísalo.")
+        },
+        .Refused { issue } => {
+            // Refused at the door, which says nothing about the first time.
+            if again && (issue == "resource_exhausted" || issue == "permission_denied" || issue == "forbidden") {
+                s.doubt = .Some(ClockPageDoubt { order: flight.order.clone(), server: flight.server.clone(), form: flight.form.clone() })
+            }
+            let why = clock_page_reason(issue)
+            clock_page_say(mut s, why.en, why.es)
+        }
+        .Unsent => {
+            if again { s.doubt = .Some(ClockPageDoubt { order: flight.order.clone(), server: flight.server.clone(), form: flight.form.clone() }) }
+            clock_page_say(mut s, "Not sent. Try again.", "No se envió. Inténtalo otra vez.")
+        }
+        .Unknown => {}
+    }
+    true
+}
+
+// ---- Closing the window --------------------------------------------------
+
+/// The command that may or may not have been done, if there is one.
+priv fn clock_page_open_order(s: ClockPageState) -> Option<ClockPageOrder> {
+    if s.flight is .Some(flight) { return .Some(flight.order.clone()) }
+    if s.doubt is .Some(doubt) { return .Some(doubt.order.clone()) }
+    .None
+}
+
+/// Asked before the window closes. True: keep it open this once. The page then
+/// says what would be lost or stay unknown, and a second try soon is let through.
+priv fn clock_page_keep_open(mut s: ClockPageState, now_ms: u64) -> bool {
+    let open = clock_page_open_order(s)
+    let unsaved = clock_page_unsaved(s)
+    if (open.is_none() && !unsaved) || now_ms < s.leave_until { return false }
+    s.leave_until = now_ms.saturating_add(CLOCK_PAGE_AGAIN_MS)
+    let en = ""
+    let es = ""
+    if open is .Some(order) {
+        let what = clock_page_command_text(order.command)
+        en = "OUTCOME UNKNOWN: ${what.en}. It may have been done. "
+        es = "RESULTADO DESCONOCIDO: ${what.es}. Puede haberse hecho. "
+    }
+    if unsaved {
+        en.push("A clock is not saved. Close again to lose it.")
+        es.push("Hay un reloj sin guardar. Cierra otra vez para perderlo.")
+    } else {
+        en.push("Close again to leave without knowing.")
+        es.push("Cierra otra vez para salir sin saberlo.")
+    }
+    s.leave = freemix.ui.guide_text(en, es)
+    true
+}

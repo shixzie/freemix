@@ -1,0 +1,344 @@
+namespace freemix_studio_main
+
+// What the Mic Mix page says, in every language of the window. Names of inputs
+// and groups are the show's own and are not translated. The daemon's messages
+// are never shown, only sentences for its codes.
+
+/// For a refusal code or a field's issue code.
+priv fn mic_board_reason(issue: str) -> freemix.ui.GuideText {
+    match issue {
+        "permission_denied" | "forbidden" => freemix.ui.guide_text("Your role may not do this.", "Tu rol no lo permite."),
+        "project_locked" => freemix.ui.guide_text("The project's padlock is closed.", "El candado del proyecto está cerrado."),
+        "input_locked" => freemix.ui.guide_text("A closed padlock holds an input that this would change.", "Un candado cerrado protege una entrada que esto cambiaría."),
+        "mic_automix_changed" => freemix.ui.guide_text("The groups changed first, so nothing was done. Look again.", "Los grupos cambiaron antes, así que no se hizo nada. Revísalos."),
+        "unknown_mic_group" => freemix.ui.guide_text("This group is no longer there.", "Este grupo ya no está."),
+        "unknown_input" => freemix.ui.guide_text("This input is no longer in the show.", "Esta entrada ya no está en el proyecto."),
+        "not_a_member" => freemix.ui.guide_text("This microphone is in no group any more.", "Este micrófono ya no está en ningún grupo."),
+        "not_a_microphone" => freemix.ui.guide_text("A Program or Preview feed cannot share gain.", "Una señal de Programa o Previo no puede compartir ganancia."),
+        "too_many_microphones" => freemix.ui.guide_text("A show has at most 8 groups and 64 microphones in them.", "Un proyecto tiene como máximo 8 grupos y 64 micrófonos en ellos."),
+        "already_a_member" | "duplicate_microphone" => freemix.ui.guide_text("The microphone is in another group.", "El micrófono está en otro grupo."),
+        "invalid_mic_automix" | "out_of_range" => freemix.ui.guide_text("The server does not take these settings.", "El servidor no admite estos ajustes."),
+        "resource_exhausted" => freemix.ui.guide_text("Too many commands. Wait a moment.", "Demasiadas órdenes. Espera un momento."),
+        "unavailable" => freemix.ui.guide_text("The server cannot do this now.", "El servidor no puede hacerlo ahora."),
+        _ => freemix.ui.guide_text("The server refused this change.", "El servidor rechazó este cambio."),
+    }
+}
+
+priv fn mic_board_name(stage: MicBoardStage, input: u64) -> freemix.ui.GuideText {
+    for row in stage.inputs { if row.0 == input { return freemix.ui.guide_text(row.1, row.1) } }
+    freemix.ui.guide_text("Input ${input}", "Entrada ${input}")
+}
+
+priv fn mic_board_header(s: MicBoardState, data: MicBoardData) -> freemix.ui.GuideText {
+    if data.role.is_some() && !mic_board_audio(data.role) { return freemix.ui.guide_text("Microphone gain sharing   ·   No access", "Micrófonos con ganancia compartida   ·   Sin acceso") }
+    if !data.online { return if s.picture.is_none() { freemix.ui.guide_text("Microphone gain sharing   ·   Offline", "Micrófonos con ganancia compartida   ·   Sin conexión") }
+        else { freemix.ui.guide_text("Microphone gain sharing   ·   OFFLINE, last known settings", "Micrófonos con ganancia compartida   ·   SIN CONEXIÓN, últimos ajustes") } }
+    let .Some(picture) = s.picture else { return freemix.ui.guide_text("Microphone gain sharing   ·   Loading", "Micrófonos con ganancia compartida   ·   Cargando") }
+    let count: u64 = 0
+    for g in picture.config.groups { count += g.members.len() }
+    freemix.ui.guide_text("Microphone gain sharing   ·   ${picture.config.groups.len()} of 8 groups   ·   ${count} of 64 microphones",
+        "Micrófonos con ganancia compartida   ·   ${picture.config.groups.len()} de 8 grupos   ·   ${count} de 64 micrófonos")
+}
+
+/// The live report, only while it can be true.
+priv fn mic_board_live(s: MicBoardState, data: MicBoardData) -> Option<freemix.protocol.MicDeskStatus> {
+    if !data.online { return .None }
+    if s.picture is .Some(picture) { picture.live.clone() } else { .None }
+}
+
+/// What the mixer does with the shown group.
+priv fn mic_board_group_text(s: MicBoardState, data: MicBoardData) -> freemix.ui.GuideText {
+    let .Some(group) = mic_board_group(s) else {
+        return if s.picture.is_none() { freemix.ui.guide_text("", "") } else { freemix.ui.guide_text("No groups: every microphone plays at its own fader.", "Sin grupos: cada micrófono suena con su propio fader.") }
+    }
+    if !group.enabled { return freemix.ui.guide_text("Off: its microphones play at their own faders.", "Apagado: sus micrófonos suenan con su propio fader.") }
+    if !data.online { return freemix.ui.guide_text("No live report while offline.", "Sin informe en directo mientras no haya conexión.") }
+    let .Some(live) = mic_board_live(s, data) else { return freemix.ui.guide_text("The mixer does not report on these groups yet.", "El mezclador aún no informa sobre estos grupos.") }
+    for row in live.groups {
+        if row.number != group.number { continue }
+        if row.held { return freemix.ui.guide_text("Live   ·   ${row.eligible} can be heard   ·   nobody speaks, last shares kept", "En directo   ·   se pueden oír ${row.eligible}   ·   nadie habla, se mantiene el último reparto") }
+        return freemix.ui.guide_text("Live   ·   ${row.eligible} can be heard   ·   ${row.open} open", "En directo   ·   se pueden oír ${row.eligible}   ·   ${row.open} abiertos")
+    }
+    freemix.ui.guide_text("The mixer does not run this group.", "El mezclador no usa este grupo.")
+}
+
+/// Millionths of full scale as decibels, to a tenth.
+priv fn mic_board_db(millionths: u32) -> str {
+    let level = freemix.ui.millionths_to_mdb(millionths)
+    if millionths == 0 || level <= -96_000 { return "-∞ dB" }
+    "${designer_decimal(std.f64.round(level.to_f64() / 100.0).to_i64(), 1)} dB"
+}
+
+/// The saved settings of one microphone, beside its name.
+priv fn mic_board_row_text(m: freemix.protocol.MicDeskMember) -> freemix.ui.GuideText {
+    let weight = designer_decimal(m.weight_milli.to_i64(), 3)
+    freemix.ui.guide_text("weight ${weight}, priority ${m.priority}", "peso ${weight}, prioridad ${m.priority}")
+}
+
+/// What the mixer does with one microphone now.
+priv fn mic_board_row_live(s: MicBoardState, data: MicBoardData, m: freemix.protocol.MicDeskMember) -> freemix.ui.GuideText {
+    if !m.enabled { return freemix.ui.guide_text("plays at its own fader", "suena con su propio fader") }
+    let .Some(live) = mic_board_live(s, data) else { return freemix.ui.guide_text("no live report", "sin informe en directo") }
+    for row in live.strips {
+        if row.input != m.input { continue }
+        let level = mic_board_db(row.level_millionths)
+        if !row.eligible { return freemix.ui.guide_text("${level}   ·   not heard on Master", "${level}   ·   no se oye en Master") }
+        let state = if row.ducked { freemix.ui.guide_text("DUCKED", "ATENUADO") } else if row.open { freemix.ui.guide_text("OPEN", "ABIERTO") } else { freemix.ui.guide_text("quiet", "en silencio") }
+        let share = (row.share_millionths + 5_000) / 10_000
+        let gain = mic_board_db(row.gain_millionths)
+        return freemix.ui.guide_text("${state.en}   ·   ${level}   ·   share ${share}%   ·   gain ${gain}", "${state.es}   ·   ${level}   ·   parte ${share}%   ·   ganancia ${gain}")
+    }
+    freemix.ui.guide_text("not in the mixer", "no está en el mezclador")
+}
+
+/// Whether the row stands out: this microphone is open and not ducked.
+priv fn mic_board_row_open(s: MicBoardState, data: MicBoardData, m: freemix.protocol.MicDeskMember) -> bool {
+    let .Some(live) = mic_board_live(s, data) else { return false }
+    m.enabled && live.strips.any({ row => row.input == m.input && row.open && !row.ducked })
+}
+
+/// Above the list of microphones.
+priv fn mic_board_list_text(s: MicBoardState) -> freemix.ui.GuideText {
+    let .Some(group) = mic_board_group(s) else { return freemix.ui.guide_text("", "") }
+    let count = group.members.len()
+    if count == 0 { return freemix.ui.guide_text("No microphones yet. Choose an input below and press Add.", "Aún no hay micrófonos. Elige una entrada abajo y pulsa Añadir.") }
+    let first = s.page * MB_ROWS + 1
+    let last = std.num.min(count, first + MB_ROWS - 1)
+    freemix.ui.guide_text("Microphones ${first} to ${last} of ${count}", "Micrófonos ${first} a ${last} de ${count}")
+}
+
+/// Above the weight and priority fields.
+priv fn mic_board_editor_text(s: MicBoardState, data: MicBoardData) -> freemix.ui.GuideText {
+    if mic_board_group(s).is_none() { return freemix.ui.guide_text("", "") }
+    if mic_board_member(s).is_none() { return freemix.ui.guide_text("Choose a microphone in the list to edit it.", "Elige un micrófono de la lista para editarlo.") }
+    let name = mic_board_name(data.stage, s.input)
+    if mic_board_drafted(s, true) is .Some(draft) {
+        return if draft.conflict { freemix.ui.guide_text("${name.en}   ·   CHANGED ELSEWHERE", "${name.es}   ·   CAMBIÓ EN OTRO SITIO") }
+            else { freemix.ui.guide_text("${name.en}   ·   not saved", "${name.es}   ·   sin guardar") }
+    }
+    freemix.ui.guide_text("${name.en}   ·   weight and priority", "${name.es}   ·   peso y prioridad")
+}
+
+/// Whether the settings of the group are saved.
+priv fn mic_board_settings_text(s: MicBoardState) -> freemix.ui.GuideText {
+    let .Some(group) = mic_board_group(s) else { return freemix.ui.guide_text("", "") }
+    if mic_board_drafted(s, false) is .Some(draft) {
+        return if draft.conflict { freemix.ui.guide_text("Group ${group.number}   ·   CHANGED ELSEWHERE", "Grupo ${group.number}   ·   CAMBIÓ EN OTRO SITIO") }
+            else { freemix.ui.guide_text("Group ${group.number}   ·   settings not saved", "Grupo ${group.number}   ·   ajustes sin guardar") }
+    }
+    freemix.ui.guide_text("Group ${group.number}   ·   settings", "Grupo ${group.number}   ·   ajustes")
+}
+
+/// The change whose outcome is unknown.
+priv fn mic_board_act_text(data: MicBoardData, operation: freemix.protocol.MicDeskOperation) -> freemix.ui.GuideText {
+    match operation {
+        .SetGroup { group } => freemix.ui.guide_text("Settings of group ${group.number}", "Ajustes del grupo ${group.number}"),
+        .EnableGroup { number, enabled } => if enabled { freemix.ui.guide_text("Group ${number} on", "Grupo ${number} activo") } else { freemix.ui.guide_text("Group ${number} off", "Grupo ${number} apagado") },
+        .RemoveGroup { number } => freemix.ui.guide_text("Delete group ${number}", "Borrar el grupo ${number}"),
+        .SetMember { number, member } => {
+            let name = mic_board_name(data.stage, member.input.value)
+            freemix.ui.guide_text("${name.en} in group ${number}", "${name.es} en el grupo ${number}")
+        }
+        .RemoveMember { input } => {
+            let name = mic_board_name(data.stage, input.value)
+            freemix.ui.guide_text("Take ${name.en} out", "Quitar ${name.es}")
+        }
+        .Clear => freemix.ui.guide_text("Delete all groups", "Borrar todos los grupos"),
+    }
+}
+
+priv fn mic_board_doubt_text(s: MicBoardState, data: MicBoardData, doubt: MicBoardDoubt) -> freemix.ui.GuideText {
+    let what = mic_board_act_text(data, doubt.operation.command.operation)
+    let more = match mic_board_verdict(s, data) {
+        .Reading => freemix.ui.guide_text("Waiting to read the groups again.", "Se espera a leer otra vez los grupos."),
+        .Untouched => freemix.ui.guide_text("The groups have not changed. Repeat it or dismiss it.", "Los grupos no han cambiado. Repítelo o descártalo."),
+        .Looks => freemix.ui.guide_text("The groups look as if it was done.", "Los grupos parecen indicar que se hizo."),
+        .Changed => freemix.ui.guide_text("The groups have changed. Repeating cannot do it twice.", "Los grupos han cambiado. Repetirlo no lo hace dos veces."),
+        .Gone => freemix.ui.guide_text("The show was replaced. Dismiss it.", "El proyecto se reemplazó. Descártalo."),
+    }
+    freemix.ui.guide_text("UNKNOWN OUTCOME: ${what.en}. ${more.en}", "RESULTADO DESCONOCIDO: ${what.es}. ${more.es}")
+}
+
+priv fn mic_board_hint(s: MicBoardState, data: MicBoardData) -> freemix.ui.GuideText {
+    if s.again == MB_DELETE { return freemix.ui.guide_text("Press again to delete the group. Its microphones then play at their own faders.", "Pulsa otra vez para borrar el grupo. Sus micrófonos sonarán con su propio fader.") }
+    if s.again == MB_CLEAR { return freemix.ui.guide_text("Press again to delete every group. All microphones then play at their own faders.", "Pulsa otra vez para borrar todos los grupos. Todos los micrófonos sonarán con su propio fader.") }
+    if s.doubt is .Some(doubt) && data.online { return mic_board_doubt_text(s, data, doubt) }
+    if !s.note.en.is_empty() && s.warn { return s.note.clone() }
+    let why = mic_board_blocked(s, data)
+    // The picture catches up in a moment; the result matters more.
+    if !why.en.is_empty() && (s.note.en.is_empty() || !data.online) { return why }
+    if !s.note.en.is_empty() { return s.note.clone() }
+    if s.draft is .Some(draft) && mic_board_draft_shown(s).is_none() {
+        let whose = if draft.input == 0 { freemix.ui.guide_text("group ${draft.group}", "grupo ${draft.group}") } else { mic_board_name(data.stage, draft.input) }
+        return freemix.ui.guide_text("Settings of ${whose.en} are not saved. Discard drops them.", "Hay ajustes sin guardar de ${whose.es}. Descartar los borra.")
+    }
+    freemix.ui.guide_text("Open microphones share the gain of one. Switches act at once; typed settings wait for Save.", "Los micrófonos abiertos comparten la ganancia de uno. Los interruptores actúan al instante; lo escrito espera a Guardar.")
+}
+
+// ---- Controls ------------------------------------------------------------
+
+/// The title of a button now.
+priv fn mic_board_title(s: MicBoardState, data: MicBoardData, tag: i64) -> freemix.ui.GuideText {
+    if s.again == tag && mic_board_twice(tag) { return freemix.ui.guide_text("Press again", "Otra vez") }
+    match tag {
+        MB_REFRESH => freemix.ui.guide_text("Refresh", "Leer"),
+        MB_NEW => freemix.ui.guide_text("New group", "Grupo nuevo"),
+        MB_GROUP_ON => freemix.ui.guide_text("Group on", "Grupo activo"),
+        MB_HOLD_LAST => freemix.ui.guide_text("Keep last shares", "Mantener reparto"),
+        MB_DELETE => freemix.ui.guide_text("Delete group", "Borrar grupo"),
+        MB_CLEAR => freemix.ui.guide_text("Delete all", "Borrar todos"),
+        MB_SAVE => freemix.ui.guide_text("Save", "Guardar"),
+        MB_DISCARD => freemix.ui.guide_text("Discard", "Descartar"),
+        MB_KEEP => freemix.ui.guide_text("Keep mine", "Conservar"),
+        MB_REPEAT => freemix.ui.guide_text("Repeat exactly", "Repetir igual"),
+        MB_DISMISS => freemix.ui.guide_text("Dismiss", "Olvidar"),
+        MB_ADD => if mic_board_joiners(s, data).any({ row => row.0 == s.joining && row.1 != 0 }) { freemix.ui.guide_text("Move here", "Mover aquí") } else { freemix.ui.guide_text("Add", "Añadir") },
+        MB_REMOVE => freemix.ui.guide_text("Take out", "Quitar"),
+        MB_SWITCH => freemix.ui.guide_text("Switch microphone", "Activar micrófono"),
+        MB_LIGHTER | MB_LOWER => freemix.ui.guide_text("−", "−"),
+        MB_HEAVIER | MB_HIGHER => freemix.ui.guide_text("+", "+"),
+        MB_BACK => freemix.ui.guide_text("‹", "‹"),
+        MB_NEXT => freemix.ui.guide_text("›", "›"),
+        _ => freemix.ui.guide_text("", ""),
+    }
+}
+
+/// What a control does, for its tooltip and VoiceOver.
+priv fn mic_board_help(tag: i64) -> freemix.ui.GuideText {
+    match tag {
+        MB_REFRESH => freemix.ui.guide_text("Read the groups again.", "Volver a leer los grupos."),
+        MB_NEW => freemix.ui.guide_text("Make an empty group with the usual settings.", "Crear un grupo vacío con los ajustes habituales."),
+        MB_GROUP_ON => freemix.ui.guide_text("Switch gain sharing of this group on or off at once.", "Activar o apagar al instante la ganancia compartida de este grupo."),
+        MB_HOLD_LAST => freemix.ui.guide_text("While nobody speaks, keep the last shares instead of sharing evenly. Acts at once.", "Mientras nadie habla, mantener el último reparto en vez de repartir por igual. Actúa al instante."),
+        MB_DELETE => freemix.ui.guide_text("Press twice. Deletes this group; the inputs stay.", "Pulsa dos veces. Borra este grupo; las entradas se quedan."),
+        MB_CLEAR => freemix.ui.guide_text("Press twice. Deletes every group; the inputs stay.", "Pulsa dos veces. Borra todos los grupos; las entradas se quedan."),
+        MB_SAVE => freemix.ui.guide_text("Save the typed settings to the show. They are heard at once.", "Guardar en el proyecto los ajustes escritos. Se oyen al instante."),
+        MB_DISCARD => freemix.ui.guide_text("Drop the unsaved settings.", "Descartar los ajustes sin guardar."),
+        MB_KEEP => freemix.ui.guide_text("Keep your settings although others changed them meanwhile.", "Conservar tus ajustes aunque alguien los haya cambiado."),
+        MB_REPEAT => freemix.ui.guide_text("Send the same change with its first key. It is done at most once.", "Enviar el mismo cambio con su primera clave. Se hace una vez como máximo."),
+        MB_DISMISS => freemix.ui.guide_text("You have looked. Nothing is sent.", "Ya lo has revisado. No se envía nada."),
+        MB_ADD => freemix.ui.guide_text("The chosen input shares gain in this group. From another group it moves here.", "La entrada elegida comparte ganancia en este grupo. Si está en otro, se mueve aquí."),
+        MB_REMOVE => freemix.ui.guide_text("Take the chosen microphone out of the group. It then plays at its own fader.", "Quitar del grupo el micrófono elegido. Sonará con su propio fader."),
+        MB_SWITCH => freemix.ui.guide_text("Switch gain sharing of the chosen microphone on or off at once.", "Activar o apagar al instante la ganancia compartida del micrófono elegido."),
+        MB_LIGHTER => freemix.ui.guide_text("A tenth less weight. Save sends it.", "Una décima menos de peso. Guardar lo envía."),
+        MB_HEAVIER => freemix.ui.guide_text("A tenth more weight. Save sends it.", "Una décima más de peso. Guardar lo envía."),
+        MB_LOWER => freemix.ui.guide_text("One priority lower. Save sends it.", "Una prioridad menos. Guardar lo envía."),
+        MB_HIGHER => freemix.ui.guide_text("One priority higher. Save sends it.", "Una prioridad más. Guardar lo envía."),
+        MB_BACK => freemix.ui.guide_text("Previous microphones.", "Micrófonos anteriores."),
+        MB_NEXT => freemix.ui.guide_text("Next microphones.", "Micrófonos siguientes."),
+        _ => freemix.ui.guide_text("", ""),
+    }
+}
+
+/// The name of field `at`, above it.
+priv fn mic_board_field_name(at: u64) -> freemix.ui.GuideText {
+    match at {
+        0 => freemix.ui.guide_text("Group name", "Nombre del grupo"),
+        1 => freemix.ui.guide_text("Response, ms", "Respuesta, ms"),
+        2 => freemix.ui.guide_text("Hold, ms", "Retención, ms"),
+        3 => freemix.ui.guide_text("Threshold, dB", "Umbral, dB"),
+        4 => freemix.ui.guide_text("Priority duck, dB", "Atenuación, dB"),
+        5 => freemix.ui.guide_text("Weight", "Peso"),
+        _ => freemix.ui.guide_text("Priority", "Prioridad"),
+    }
+}
+
+priv fn mic_board_field_help(at: u64) -> freemix.ui.GuideText {
+    match at {
+        0 => freemix.ui.guide_text("Up to 32 bytes. Save sends it.", "Hasta 32 bytes. Guardar lo envía."),
+        1 => freemix.ui.guide_text("How fast the shares move, 1 to 2000 ms. Save sends it.", "Lo rápido que cambia el reparto, de 1 a 2000 ms. Guardar lo envía."),
+        2 => freemix.ui.guide_text("How long a microphone stays open after speech, 0 to 5000 ms. Save sends it.", "Cuánto sigue abierto un micrófono después de hablar, de 0 a 5000 ms. Guardar lo envía."),
+        3 => freemix.ui.guide_text("The level that opens a microphone, -96 to 0 dB. Save sends it.", "El nivel que abre un micrófono, de -96 a 0 dB. Guardar lo envía."),
+        4 => freemix.ui.guide_text("How far lower priorities go down while a higher one is open, -96 to 0 dB. Save sends it.", "Cuánto bajan las prioridades menores mientras una mayor está abierta, de -96 a 0 dB. Guardar lo envía."),
+        5 => freemix.ui.guide_text("A larger weight takes more of the gain, 0.001 to 16. 1 is neutral. Save sends it.", "Un peso mayor recibe más ganancia, de 0.001 a 16. 1 es neutro. Guardar lo envía."),
+        _ => freemix.ui.guide_text("While a higher priority is open, lower ones go down, 0 to 255. Save sends it.", "Mientras una prioridad mayor está abierta, las menores bajan, de 0 a 255. Guardar lo envía."),
+    }
+}
+
+// No shortcuts: each of these changes the sound.
+priv fn mic_board_menu() -> Vec<MenuRow> {
+    [menu_row("Refresh Microphone Groups", MB_REFRESH), menu_row("New Microphone Group", MB_NEW), menu_row("Switch Microphone Group", MB_GROUP_ON),
+        menu_row("Switch Chosen Microphone", MB_SWITCH), menu_row("Add Input to Group", MB_ADD), menu_row("Take Microphone Out", MB_REMOVE),
+        menu_row("Save Microphone Settings", MB_SAVE)].to_vec()
+}
+
+/// The menu's titles in Spanish, for the window's own table.
+priv fn mic_board_menu_es(title: str) -> Option<str> {
+    match title {
+        "Mic Mix" => .Some("Micrófonos"),
+        "Refresh Microphone Groups" => .Some("Leer grupos de micrófonos"),
+        "New Microphone Group" => .Some("Grupo de micrófonos nuevo"),
+        "Switch Microphone Group" => .Some("Activar o apagar el grupo"),
+        "Switch Chosen Microphone" => .Some("Activar o apagar el micrófono"),
+        "Add Input to Group" => .Some("Añadir la entrada al grupo"),
+        "Take Microphone Out" => .Some("Quitar el micrófono"),
+        "Save Microphone Settings" => .Some("Guardar los ajustes de micrófonos"),
+        _ => .None,
+    }
+}
+
+/// For the window's Help. `.Audio` is only what to say: the page itself
+/// decides what is on.
+priv fn mic_board_guides(mut o: Vec<GuideEntry>) {
+    let none = MicBoardState {}
+    let empty = MicBoardData {}
+    for row in [("mic.refresh", MB_REFRESH), ("mic.new", MB_NEW), ("mic.group.on", MB_GROUP_ON), ("mic.hold", MB_HOLD_LAST), ("mic.delete", MB_DELETE),
+        ("mic.clear", MB_CLEAR), ("mic.save", MB_SAVE), ("mic.discard", MB_DISCARD), ("mic.keep", MB_KEEP), ("mic.repeat", MB_REPEAT), ("mic.dismiss", MB_DISMISS),
+        ("mic.add", MB_ADD), ("mic.remove", MB_REMOVE), ("mic.switch", MB_SWITCH), ("mic.lighter", MB_LIGHTER), ("mic.heavier", MB_HEAVIER),
+        ("mic.lower", MB_LOWER), ("mic.higher", MB_HIGHER), ("mic.back", MB_BACK), ("mic.next", MB_NEXT)] {
+        let title = match row.1 {
+            MB_ADD => freemix.ui.guide_text("Add or move microphone", "Añadir o mover micrófono"),
+            MB_LIGHTER => freemix.ui.guide_text("Less weight", "Menos peso"),
+            MB_HEAVIER => freemix.ui.guide_text("More weight", "Más peso"),
+            MB_LOWER => freemix.ui.guide_text("Lower priority", "Menos prioridad"),
+            MB_HIGHER => freemix.ui.guide_text("Higher priority", "Más prioridad"),
+            MB_BACK => freemix.ui.guide_text("Previous microphones", "Micrófonos anteriores"),
+            MB_NEXT => freemix.ui.guide_text("Next microphones", "Micrófonos siguientes"),
+            _ => mic_board_title(none, empty, row.1),
+        }
+        let help = mic_board_help(row.1)
+        let open = row.1 == MB_REFRESH || row.1 == MB_DISCARD || row.1 == MB_DISMISS || row.1 == MB_BACK || row.1 == MB_NEXT
+        let need: GuideNeed = if open { .Open } else { .Audio }
+        guide_add(mut o, row.0, row.1, 1, need, title.en, title.es, help.en, help.es)
+    }
+    guide_add(mut o, "mic.row", MB_ROW, MB_ROWS.to_i64(), .Open, "Microphone {n}", "Micrófono {n}", "Chooses this microphone to edit.", "Elige este micrófono para editarlo.")
+    guide_add(mut o, "mic.row.on", MB_ROW_ON, MB_ROWS.to_i64(), .Audio, "Microphone {n} on", "Micrófono {n} activo", "Switches gain sharing of this microphone on or off at once.", "Activa o apaga al instante la ganancia compartida de este micrófono.")
+    guide_add(mut o, "mic.group", MB_GROUP, MB_GROUPS.to_i64(), .Open, "Group {n}", "Grupo {n}", "Shows this group of microphones.", "Muestra este grupo de micrófonos.")
+}
+
+/// The IDs of the menu and the text fields, in the order of `mic_board_views`.
+priv const GUIDE_MIC_FIELDS: [str; 8] = ["mic.input", "mic.name", "mic.response", "mic.holding", "mic.threshold", "mic.duck", "mic.weight", "mic.priority"]
+
+priv fn mic_board_field_guides(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, GUIDE_MIC_FIELDS[0], .Audio, "Input to add", "Entrada que añadir", "Inputs that are not in this group. Add puts the chosen one here.", "Entradas que no están en este grupo. Añadir pone aquí la elegida.")
+    for at in 0..MIC_BOARD_FIELDS {
+        let (name, help) = (mic_board_field_name(at), mic_board_field_help(at))
+        guide_field(mut o, GUIDE_MIC_FIELDS[at + 1], .Audio, name.en, name.es, help.en, help.es)
+    }
+}
+
+/// Why a control of the page is off, for the window's Help. `tag` is 0 for a
+/// field, which `id` names.
+priv fn mic_board_off(s: MicBoardState, data: MicBoardData, tag: i64, id: str = "") -> freemix.ui.GuideText {
+    if tag == MB_BACK || tag == MB_NEXT { return freemix.ui.guide_text("There are no more microphones that way.", "No hay más micrófonos en ese sentido.") }
+    if tag == MB_REPEAT { return mic_board_unrepeatable(s, data) }
+    if tag == MB_DISMISS { return if s.doubt.is_none() { freemix.ui.guide_text("No change is in doubt.", "Ningún cambio está en duda.") } else { freemix.ui.guide_text("Reading the groups first.", "Antes se leen los grupos.") } }
+    if tag == MB_DISCARD { return freemix.ui.guide_text("There are no unsaved settings.", "No hay ajustes sin guardar.") }
+    if tag == MB_KEEP { return freemix.ui.guide_text("Your settings have no conflict.", "Tus ajustes no tienen ningún conflicto.") }
+    let why = mic_board_blocked(s, data)
+    if !why.en.is_empty() { return why }
+    if tag >= MB_GROUP && tag < MB_GROUP + MB_GROUPS.to_i64() { return freemix.ui.guide_text("This group does not exist yet. New group makes the next one.", "Este grupo aún no existe. Grupo nuevo crea el siguiente.") }
+    let step = tag == MB_LIGHTER || tag == MB_HEAVIER || tag == MB_LOWER || tag == MB_HIGHER
+    if tag == 0 || step {
+        if mic_board_group(s).is_none() { return freemix.ui.guide_text("There is no group yet. Press New group.", "Aún no hay ningún grupo. Pulsa Grupo nuevo.") }
+        if id == GUIDE_MIC_FIELDS[0] { return freemix.ui.guide_text("Every input is in this group.", "Todas las entradas están en este grupo.") }
+        let member = step || id == GUIDE_MIC_FIELDS[6] || id == GUIDE_MIC_FIELDS[7]
+        if member && mic_board_member(s).is_none() { return freemix.ui.guide_text("Choose a microphone first.", "Elige antes un micrófono.") }
+        if mic_board_drafted(s, member) is .Some(draft) && draft.conflict {
+            return freemix.ui.guide_text("These settings changed since you typed. Keep yours or discard them.", "Estos ajustes cambiaron desde que escribiste. Conserva los tuyos o descártalos.")
+        }
+        if s.draft.is_some() { return freemix.ui.guide_text("Other settings are not saved yet. Save or discard them first.", "Hay otros ajustes sin guardar. Guárdalos o descártalos antes.") }
+    }
+    if mic_board_plan(s, data, tag) is .Err(bad) && !bad.en.is_empty() { return bad }
+    freemix.ui.guide_text("Not available now.", "No disponible ahora.")
+}

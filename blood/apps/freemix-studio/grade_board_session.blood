@@ -1,0 +1,759 @@
+namespace freemix_studio_main
+
+// The control session of the Grade page. The worker owns the socket and what
+// was read; the main thread owns the page and its draft. Only jobs and frames
+// pass between them, over channels with little room.
+//
+// The desk is read in parts that answer for themselves, so they are joined only
+// when no change came between them. A command is sent at most once, names the
+// revision it was planned on, and is never sent again by itself. When its
+// outcome is unknown the epoch changes and everything is read anew.
+
+priv const GBS_SEND_MS: u64 = 5_000
+/// How long a command may wait for a reading that is under way.
+priv const GBS_HOLD_MS: u64 = 2_000
+priv const GBS_ASK_MS: u64 = 1_000
+priv const GRADE_BOARD_JOB_ROOM: u64 = 8
+priv const GRADE_BOARD_FRAME_ROOM: u64 = 2
+
+/// The places where the grade desk meets the messages that all desks
+/// share. The page and its session know nothing else of them.
+priv service GradeWire {
+    /// The line that asks this, or `None` if this build cannot.
+    fn ask(request: freemix.protocol.GradeDeskRequest) -> Option<str>
+    /// The line of a command that names `revision`. `id` is its key too.
+    fn order(id: str, revision: u64, command: freemix.protocol.GradeDeskCommand) -> Option<str>
+    /// The answer in a line of the server. `None`: the line is something else.
+    fn answer(line: str) -> Option<freemix.protocol.GradeDeskMessage>
+    /// The line that asks for a picture, or `None` if this build cannot.
+    fn look(request: freemix.protocol.GradePreviewRequest) -> Option<str>
+    /// The part of a picture in a line of the server.
+    fn part(line: str) -> Option<freemix.protocol.GradePreviewPart>
+}
+
+/// From the page to the worker.
+@derive(Eq, Show)
+priv enum GbJob {
+    /// Whether the page is on screen or waits for an answer.
+    Show { visible: bool }
+    Open { scene: u64 }
+    /// `epoch` is that of the frame the command was made on.
+    Send { epoch: u64, order: GbOrder }
+    /// The picture that the page shows, if it does.
+    Look { wish: Option<GpWish> }
+}
+
+/// From the worker to the page. The answers belong to `epoch`.
+priv struct GbFrame {
+    epoch: u64 = 0
+    data: GbData = GbData {}
+    answers: Vec<GbAnswer> = []
+    /// Only when the picture is another one.
+    look: Option<GpSheet> = .None
+}
+
+// One part, read in pages.
+priv struct GbReader {
+    view: freemix.protocol.GradeDeskView
+    ask: Option<freemix.protocol.GradeDeskRequest> = .None
+    asked_at: Option<u64> = .None
+}
+
+priv struct GbSent { id: str, token: u64, until_ms: u64 }
+
+priv struct GbSession {
+    nonce: str
+    phase: KsPhase = .Idle
+    // Counts the connections that were live and broke.
+    epoch: u64 = 1
+    serial: u64 = 0
+    wanted: bool = false
+    stopped: bool = false
+    hidden_at: u64 = 0
+    attempts: u64 = 0
+    retry_at: u64 = 0
+    began_at: u64 = 0
+    heard_at: u64 = 0
+    synced_at: u64 = 0
+    ask_at: u64 = 0
+    resync: bool = false
+    // The server of the connection, and the one that was last read from.
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    known: Option<freemix.protocol.ServerIdentity> = .None
+    revision: u64 = 0
+    role: freemix.protocol.Role = .Viewer
+    pending_sheet: Option<freemix.protocol.SnapshotMessage> = .None
+    // Only for whoever may edit. Others type the number of a scene.
+    scenes: KsList = KsList { kind: .Scene }
+    scene: u64 = 0
+    // Readings older than this no longer hold.
+    touched: u64 = 0
+    parts: Vec<GbReader> = []
+    source: Option<GbSource> = .None
+    stamp: u64 = 0
+    held: Option<GbOrder> = .None
+    held_until: u64 = 0
+    sent: Option<GbSent> = .None
+    answers: Vec<GbAnswer> = []
+    look: GpDesk = GpDesk {}
+    problem: str = ""
+    refusal: str = ""
+    changed: bool = true
+    // The transport keeps every sent line for inspection. A live session drops
+    // them at once, because the first one is the credential.
+    scrub: bool = true
+}
+
+/// `nonce` must be unique per process: the daemon answers a repeated
+/// idempotency key with the earlier receipt and does not run the command.
+priv fn new_grade_board_session(nonce: str) -> GbSession { GbSession { nonce: nonce.clone() } }
+
+priv const GBS_ROLE: str = "Grades need the graphics, operator or admin role. / El color requiere el rol de gráficos, operador o administrador."
+priv const GBS_BUILD: str = "This build of Studio cannot reach the grades. / Esta versión de Studio no puede acceder al color."
+priv const GBS_STATE: str = "Unexpected show state. / Estado inesperado."
+
+// ---- Connection -----------------------------------------------------------
+
+priv fn gbs_write(s: GbSession, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+/// `stop`: trying again by itself would not help.
+priv fn gbs_offline(mut s: GbSession, problem: str, now_ms: u64, stop: bool = false) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    // The new epoch tells the page that a command still out is uncertain.
+    if s.known.is_some() { s.epoch += 1 }
+    s.known = .None
+    s.phase = .Idle
+    s.server = .None
+    s.pending_sheet = .None
+    s.resync = false
+    s.sent = .None
+    s.held = .None
+    s.answers = []
+    gbs_unread(mut s)
+    gp_offline(mut s.look)
+    s.problem = problem.clone()
+    s.stopped = stop
+    s.attempts += 1
+    s.retry_at = now_ms.saturating_add(if s.attempts > 4 { 5_000 } else { 250 * (1u64 << s.attempts.to_u32()) })
+    s.changed = true
+}
+
+// Nothing that was read may be used to plan a command any more.
+priv fn gbs_unread(mut s: GbSession) {
+    s.parts = []
+    s.source = .None
+    s.refusal = ""
+    ks_list_reset(mut s.scenes)
+}
+
+priv fn gbs_lost(mut s: GbSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    gbs_offline(mut s, "The control connection was lost. / Se perdió la conexión.", now_ms)
+}
+
+priv fn gbs_unsure(mut s: GbSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    gbs_offline(mut s, "The server could not confirm the command. / El servidor no pudo confirmar la orden.", now_ms)
+}
+
+priv fn gbs_greet(mut s: GbSession, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.phase = .Greeting
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    s.server = .None
+    s.pending_sheet = .None
+    // The control protocol is plaintext. Checked again where the credential
+    // leaves, whoever made the target.
+    if (try DeckTarget.open(target.endpoint, target.token)).is_err() {
+        return gbs_offline(mut s, "Grades work only over local control. / El color solo funciona con control local.", now_ms, true)
+    }
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() {
+        return gbs_offline(mut s, "The server's control port is unreachable. / No se alcanza el servidor.", now_ms)
+    }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+    })) catch { _ => return gbs_offline(mut s, "Invalid handshake. / Conexión no válida.", now_ms, true) }
+    if !gbs_write(s, "Bearer ${target.token}\n") || !gbs_write(s, hello) { gbs_lost(mut s, now_ms) }
+}
+
+/// Advances the session without waiting for answers. Call it every few
+/// milliseconds.
+priv fn grade_board_session_step(mut s: GbSession, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport, GradeWire } {
+    if s.phase == .Idle {
+        if !s.wanted || s.stopped || now_ms < s.retry_at { return }
+        gbs_greet(mut s, target, now_ms)
+    }
+    for _ in 0..KS_LINES {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch { _ => return gbs_lost(mut s, now_ms) }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            gbs_accept(mut s, text, now_ms)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            // The daemon closes a session with a bad credential without a reply.
+            if s.phase == .Greeting && s.server.is_none() {
+                return gbs_offline(mut s, "The server refused the control credential. / El servidor rechazó la credencial.", now_ms, true)
+            }
+            return gbs_offline(mut s, "The server closed the grade session. / El servidor cerró la sesión.", now_ms)
+        }
+        break
+    }
+    if s.phase == .Idle { return }
+    let late = s.sent is .Some(sent) && now_ms >= sent.until_ms
+    if late { return gbs_offline(mut s, "The server did not answer the command. / El servidor no respondió.", now_ms) }
+    if now_ms.saturating_sub(s.heard_at) >= KS_SILENCE_MS || (s.phase == .Greeting && now_ms.saturating_sub(s.began_at) >= KS_GREET_MS) {
+        return gbs_offline(mut s, "The server stopped responding. / El servidor no responde.", now_ms)
+    }
+    if s.phase != .Live { return }
+    if !s.wanted && s.sent.is_none() && s.held.is_none() && now_ms.saturating_sub(s.hidden_at) >= KS_HIDDEN_MS {
+        gbs_offline(mut s, "", now_ms)
+        s.attempts = 0
+        return
+    }
+    if s.resync && s.sent.is_none() {
+        // Only a new handshake returns the present revision.
+        if now_ms.saturating_sub(s.synced_at) < KS_RESYNC_MS { return }
+        freemix.client.ClientTransport.reset()
+        return gbs_greet(mut s, target, now_ms)
+    }
+    gbs_send(mut s, now_ms)
+    if s.phase == .Live { gbs_ask(mut s, now_ms) }
+    if s.phase == .Live { gbs_look(mut s, now_ms) }
+    if s.look.changed { s.changed = true }
+}
+
+// Asks for the picture. Reads and commands go first.
+priv fn gbs_look(mut s: GbSession, now_ms: u64) needs { freemix.client.ClientTransport, GradeWire } {
+    if !s.wanted || now_ms < s.ask_at || s.held.is_some() || s.sent.is_some() || s.source.is_none() { return }
+    if !freemix.protocol.grade_desk_allowed(s.role, false) { return }
+    let .Some(server) = s.server.clone() else { return }
+    let .Some(request) = gp_next(mut s.look, server, "${s.nonce}-grade-${s.serial + 1}", now_ms) else { return }
+    let .Some(line) = GradeWire.look(request) else { return gp_stop(mut s.look, GBS_BUILD) }
+    s.serial += 1
+    s.ask_at = now_ms + KS_ASK_GAP_MS
+    if !gbs_write(s, line) { gbs_lost(mut s, now_ms) }
+}
+
+/// Ends the session. A command still out may have been carried out.
+priv fn GbSession.close(mut s: GbSession) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    s.phase = .Idle
+    s.wanted = false
+    s.sent = .None
+    s.held = .None
+    s.answers = []
+}
+
+// ---- Reading --------------------------------------------------------------
+
+priv fn gbs_reader(server: freemix.protocol.ServerIdentity, part: freemix.protocol.GradeDeskPart) -> GbReader {
+    GbReader { view: freemix.protocol.GradeDeskView.new(server, part) }
+}
+
+/// Whether a reading at `revision` still holds.
+priv fn gbs_holds(s: GbSession, revision: Option<u64>) -> bool { revision is .Some(at) && at >= s.touched }
+
+// The next page of a part, unless its last question is still fresh.
+priv fn gbs_reader_due(mut r: GbReader, id: str, now_ms: u64) -> Option<freemix.protocol.GradeDeskRequest> {
+    if r.asked_at is .Some(at) && now_ms.saturating_sub(at) < GBS_ASK_MS { return .None }
+    let .Some(query) = r.view.next_query() else { return .None }
+    let request = freemix.protocol.GradeDeskRequest { request_id: id.clone(), query }
+    r.ask = .Some(request.clone())
+    r.asked_at = .Some(now_ms)
+    .Some(request)
+}
+
+// Sends one read if one is due.
+priv fn gbs_ask(mut s: GbSession, now_ms: u64) needs { freemix.client.ClientTransport, GradeWire } {
+    if !s.wanted || now_ms < s.ask_at || !s.refusal.is_empty() { return }
+    let .Some(server) = s.server.clone() else { return }
+    if !freemix.protocol.grade_desk_allowed(s.role, false) { return }
+    if s.parts.is_empty() && !(s.source is .Some(source) && source.revision >= s.touched) {
+        s.parts.push(gbs_reader(server, .Targets))
+        if s.scene != 0 { s.parts.push(gbs_reader(server, .Layers { scene: s.scene })) }
+        s.parts.push(gbs_reader(server, .Library))
+        s.parts.push(gbs_reader(server, .Luts))
+    }
+    let id = "${s.nonce}-grade-${s.serial + 1}"
+    let line: Option<str> = .None
+    for i in 0..s.parts.len() {
+        if gbs_reader_due(mut s.parts[i], id, now_ms) is .Some(request) {
+            line = GradeWire.ask(request)
+            if line.is_none() {
+                s.refusal = GBS_BUILD.clone()
+                s.changed = true
+                return
+            }
+            break
+        }
+    }
+    if line.is_none() && s.role.allows_edit() && ks_list_due(mut s.scenes, now_ms) {
+        s.scenes.id = id.clone()
+        let ask: freemix.protocol.ClientMessage = .SceneLayoutRequest(freemix.protocol.SceneLayoutRequest { request_id: id.clone(), query: .Index { offset: s.scenes.offset } })
+        let index = freemix.protocol.encode_client_line(ask) catch { _ => return }
+        line = .Some(index)
+    }
+    let .Some(text) = line else { return }
+    s.serial += 1
+    s.ask_at = now_ms + KS_ASK_GAP_MS
+    if !gbs_write(s, text) { gbs_lost(mut s, now_ms) }
+}
+
+priv fn gbs_take(mut s: GbSession, msg: freemix.protocol.GradeDeskMessage, now_ms: u64) {
+    if s.server != .Some(msg.server.clone()) || !msg.safe_for(s.role, false) { return }
+    for i in 0..s.parts.len() {
+        let ours = s.parts[i].ask is .Some(ask) && msg.answers(ask)
+        if !ours { continue }
+        s.parts[i].ask = .None
+        s.parts[i].asked_at = .None
+        let used = s.parts[i].view.install(msg) catch { _ => false }
+        // A page that cannot be used is asked for again, but not at once.
+        if !used { s.parts[i].asked_at = .Some(now_ms) }
+        break
+    }
+    gbs_compose(mut s)
+}
+
+/// Joins the parts into one reading once all of them hold at the revision
+/// this session has followed the show to.
+priv fn gbs_compose(mut s: GbSession) {
+    let .Some(server) = s.server.clone() else { return }
+    if s.resync || s.parts.is_empty() { return }
+    let top: u64 = 0
+    for part in s.parts {
+        if !part.view.is_complete() { return }
+        top = std.num.max(top, part.view.revision ?? 0)
+    }
+    // Something may have changed that this session has not heard of yet.
+    if top > s.revision { return }
+    let old = false
+    for i in 0..s.parts.len() {
+        if gbs_holds(s, s.parts[i].view.revision) { continue }
+        s.parts[i] = gbs_reader(server, s.parts[i].view.part)
+        old = true
+    }
+    if old { return }
+    let source = GbSource { scene: s.scene, stamp: s.stamp, revision: s.revision }
+    for part in s.parts {
+        let view = part.view
+        match view.part {
+            .Targets => {
+                for row in view.rows { if row.target is .Program { source.locked = row.locked } }
+                if s.scene == 0 { source.rows = view.rows.clone() }
+            }
+            .Layers { .. } => {
+                source.missing = view.missing
+                source.rows = view.rows.clone()
+            }
+            .Library => { source.grades = view.grades.clone() }
+            .Luts => { source.luts = view.luts.clone() }
+        }
+    }
+    s.parts = []
+    // Another revision alone is not another reading.
+    let same = false
+    if s.source is .Some(before) {
+        let now = source.clone()
+        now.revision = before.revision
+        same = before == now
+    }
+    if !same {
+        s.stamp += 1
+        source.stamp = s.stamp
+    }
+    s.source = .Some(move source)
+    s.changed = true
+}
+
+// ---- Commands -------------------------------------------------------------
+
+priv fn gbs_refuse(mut s: GbSession, token: u64, why: str) {
+    s.answers.push(.Refused { token, why: why.clone() })
+    s.changed = true
+}
+
+// Sends the command that waits, once what it was planned on is known to hold.
+priv fn gbs_send(mut s: GbSession, now_ms: u64) needs { freemix.client.ClientTransport, GradeWire } {
+    if s.sent.is_some() || s.held.is_none() || s.resync { return }
+    let ready = s.source is .Some(source) && source.revision == s.revision && source.revision >= s.touched
+    if !ready && now_ms < s.held_until { return }
+    let .Some(order) = s.held.take() else { return }
+    if !freemix.protocol.grade_desk_allowed(s.role, false) { return gbs_refuse(mut s, order.token, "Your role does not allow this. / Tu rol no lo permite.") }
+    if !ready { return gbs_refuse(mut s, order.token, "The show is changing. Nothing was sent; try again. / El proyecto está cambiando. No se envió nada; repite.") }
+    let same = s.source is .Some(source) && source.scene == order.scene && source.stamp == order.stamp
+    if !same { return gbs_refuse(mut s, order.token, "The grades changed first. Nothing was sent; look again. / El color cambió antes. No se envió nada; revísalo.") }
+    if (try order.command.validate()).is_err() { return gbs_refuse(mut s, order.token, "This grade cannot be sent. / Este color no se puede enviar.") }
+    s.serial += 1
+    let id = "${s.nonce}-grade-${s.serial}"
+    let .Some(line) = GradeWire.order(id, s.revision, order.command) else { return gbs_refuse(mut s, order.token, GBS_BUILD) }
+    s.sent = .Some(GbSent { id, token: order.token, until_ms: now_ms.saturating_add(GBS_SEND_MS) })
+    // Part of the line may have left.
+    if !gbs_write(s, line) { gbs_lost(mut s, now_ms) }
+}
+
+/// What a refusal means to the operator. The server's own words are for logs
+/// and may name what the page does not show, so they are left out.
+priv fn gbs_reason(code: str, issue: str) -> str {
+    let which = if code == "revision_conflict" { code.clone() } else { issue.clone() }
+    match which {
+        "revision_conflict" | "missing_revision" => "The show changed first. Nothing was done; try again. / El proyecto cambió antes. No se hizo nada; repite.",
+        "permission_denied" => "Your role does not allow this. / Tu rol no lo permite.",
+        "unknown_input" => "This input is gone. / Esta entrada ya no existe.",
+        "unknown_scene" => "This scene is gone. / Esta escena ya no existe.",
+        "unknown_layer" => "This layer is gone from the scene. / Esta capa ya no está en la escena.",
+        "unknown_grade" => "This library grade is gone. / Este color ya no está en la biblioteca.",
+        "no_grade" => "The target has no grade any more. / El destino ya no tiene color.",
+        "grade_unchanged" => "The grade is already so. / El color ya está así.",
+        "grade_in_use" => "This grade is in use. Take it off its targets first. / Este color está en uso. Quítalo antes de sus destinos.",
+        "grade_not_drawable" => GB_NO_DRAW.clone(),
+        "grade_limit" => "The show has no room for another grade. / El proyecto no admite más colores.",
+        "duplicate_grade_name" => "Another library grade has that name. / Otro color de la biblioteca tiene ese nombre.",
+        "path_like_name" => "A grade name cannot look like a file path. / El nombre no puede parecer una ruta de archivo.",
+        "invalid_grade" | "invalid_grade_desk_command" => "A value or the name is not allowed. / Un valor o el nombre no se admite.",
+        "project_locked" => "The project padlock is engaged. / El candado del proyecto está puesto.",
+        "input_locked" => "An input that shows this is padlocked. / Una entrada que muestra esto tiene el candado puesto.",
+        _ => "The server refused this. Nothing was done. / El servidor lo rechazó. No se hizo nada.",
+    }
+}
+
+priv fn gbs_result(mut s: GbSession, result: freemix.protocol.CommandResult, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let id = freemix.client.command_result_id(result)
+    let ours = s.sent is .Some(sent) && sent.id == id
+    if !ours {
+        // A read can be refused this way too.
+        if result is .Rejected { code, retryable, .. } { gbs_read_refused(mut s, id, code, retryable) }
+        return
+    }
+    let .Some(sent) = s.sent.take() else { return }
+    match result {
+        .Accepted { revision, .. } => {
+            s.answers.push(.Done { token: sent.token, revision })
+            s.changed = true
+        }
+        .Rejected { code, message, fields, .. } => {
+            // The daemon says so when its store may or may not have acted.
+            if message.contains("outcome unknown") { return gbs_unsure(mut s, now_ms) }
+            let issue: str = if fields.is_empty() { "" } else { fields[0].code.clone() }
+            gbs_refuse(mut s, sent.token, gbs_reason(code, issue))
+        }
+    }
+}
+
+// Without an answer a question is asked again by itself, so one that may
+// succeed later needs nothing here.
+priv fn gbs_read_refused(mut s: GbSession, id: str, code: str, retryable: bool) {
+    if s.phase != .Live || id.is_empty() { return }
+    if id == s.scenes.id {
+        if !retryable { ks_list_finish(mut s.scenes) }
+        s.changed = true
+        return
+    }
+    if retryable || !(s.parts.any { part => part.ask is .Some(ask) && ask.request_id == id }) { return }
+    s.refusal = if code == "permission_denied" { GBS_ROLE.clone() } else { "The server cannot show its grades. / El servidor no puede mostrar el color." }
+    s.changed = true
+}
+
+priv fn gbs_error(mut s: GbSession, id: str, code: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let limited = code == "resource_exhausted"
+    let ours = s.sent is .Some(sent) && sent.id == id
+    if !ours { return gbs_read_refused(mut s, id, code, limited) }
+    // Only the rate limit is certain to be checked before the command.
+    if !limited { return gbs_unsure(mut s, now_ms) }
+    let .Some(sent) = s.sent.take() else { return }
+    gbs_refuse(mut s, sent.token, "Too many commands. Nothing was done; try again. / Demasiadas órdenes. No se hizo nada; repite.")
+}
+
+// ---- Messages -------------------------------------------------------------
+
+priv fn gbs_accept(mut s: GbSession, line: str, now_ms: u64) needs { freemix.client.ClientTransport, GradeWire } {
+    if s.phase == .Live && GradeWire.answer(line) is .Some(page) { return gbs_take(mut s, page, now_ms) }
+    if s.phase == .Live && GradeWire.part(line) is .Some(part) {
+        if part.safe_for(s.role, false) { gp_take(mut s.look, part, now_ms) }
+        return
+    }
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => {
+            if s.phase == .Greeting { return gbs_offline(mut s, "The server sent an invalid record. / El servidor envió datos no válidos.", now_ms) }
+            // A change that is lost this way must not go unnoticed.
+            s.resync = true
+            return
+        }
+    }
+    if s.pending_sheet.is_some() && !(frame is .Server(.PlaylistState(_))) { return gbs_offline(mut s, GBS_STATE, now_ms) }
+    match move frame {
+        .CommandResult(result) => gbs_result(mut s, result, now_ms),
+        .Server(message) => match move message {
+            .HandshakeResponse(response) => {
+                if response.outcome is .Rejected { .. } {
+                    return gbs_offline(mut s, "The server rejected this Studio version. / El servidor rechazó esta versión.", now_ms, true)
+                }
+                if s.phase != .Greeting || s.server.is_some() || !(response.outcome is .Snapshot { .. }) {
+                    return gbs_offline(mut s, "Unexpected handshake. / Conexión inesperada.", now_ms)
+                }
+                s.server = .Some(response.server.clone())
+                s.revision = response.current_revision
+                s.role = response.granted_role
+            }
+            .Snapshot(snapshot) => {
+                if s.phase != .Greeting || s.server.is_none() || s.revision != snapshot.revision { return gbs_offline(mut s, GBS_STATE, now_ms) }
+                if snapshot.playlist_follows { s.pending_sheet = .Some(move snapshot) } else { gbs_install(mut s, snapshot, now_ms) }
+            }
+            .PlaylistState(message) => {
+                // Live playlist reports are the other session's business.
+                let .Some(snapshot) = s.pending_sheet.take() else { return }
+                if !message.matches(snapshot) { return gbs_offline(mut s, GBS_STATE, now_ms) }
+                gbs_install(mut s, snapshot, now_ms)
+            }
+            .DurableEventBatch(batch) => {
+                gbs_commit(mut s, batch)
+                // The parts may only have waited for this.
+                gbs_compose(mut s)
+            }
+            .DurableGap(_) => { s.resync = true }
+            .Heartbeat(beat) => {
+                if s.server != .Some(beat.server.clone()) { return gbs_offline(mut s, "The server changed. / El servidor cambió.", now_ms) }
+                // A connection that lasted this long starts counting again.
+                if s.phase == .Live { s.attempts = 0 }
+                let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+                    freemix.protocol.HeartbeatAcknowledgementMessage {
+                        server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                    })) catch { _ => return }
+                if !gbs_write(s, answer) { gbs_lost(mut s, now_ms) }
+            }
+            .SceneLayout(page) => {
+                if s.phase != .Live || s.server != .Some(page.server.clone()) { return }
+                if page.reply is .Index { offset, total, scenes } {
+                    let rows: Vec<(u64, str)> = []
+                    for row in scenes { rows.push((row.scene.value, row.name.clone())) }
+                    ks_list_take(mut s.scenes, page.request_id, offset, total, rows)
+                    s.changed = true
+                }
+            }
+            .Error(error) => {
+                if s.phase == .Greeting {
+                    return gbs_offline(mut s, "The server refused the grade session. / El servidor rechazó la sesión.", now_ms, true)
+                }
+                if error.request_id is .Some(id) && !gp_refused(mut s.look, id, error.error.code, error.error.retryable, now_ms) {
+                    gbs_error(mut s, id, error.error.code, now_ms)
+                }
+            }
+            _ => (),
+        },
+    }
+}
+
+priv fn gbs_install(mut s: GbSession, snapshot: freemix.protocol.SnapshotMessage, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let .Some(server) = s.server.clone() else { return gbs_offline(mut s, GBS_STATE, now_ms) }
+    if server.engine_identity() != snapshot.engine { return gbs_offline(mut s, GBS_STATE, now_ms) }
+    let other = s.known is .Some(known) && known != server
+    if other {
+        s.epoch += 1
+        s.held = .None
+        s.answers = []
+        // Its scenes are not those of the show before.
+        s.scenes = KsList { kind: .Scene }
+    }
+    // After a gap anything may have changed, so nothing read before is used.
+    // The page keeps its draft and compares it with what is read next.
+    gbs_unread(mut s)
+    s.known = .Some(server)
+    s.touched = s.revision
+    s.phase = .Live
+    s.resync = false
+    s.synced_at = now_ms
+    s.problem = ""
+    s.changed = true
+}
+
+/// Whether an event leaves every grade, target, name and padlock as it was.
+/// Undo, another show, or an event newer than this Studio may change all.
+priv fn gbs_idle_event(kind: str) -> bool {
+    match kind {
+        "outcome" | "switcher_event" | "desired_switcher" | "overlay_changed" | "strip_changed" | "bus_changed" | "master_changed" | "audio_mixer_changed"
+            | "mixer_changed" | "mic_automix_changed" | "plugin_desk_changed" | "media_changed" | "media_state_changed" | "media_list_item_changed"
+            | "media_configured" | "media_settings_changed" | "clock_changed" | "cue_changed" | "cue_fired" | "cue_state_changed" | "cue_budget_exhausted"
+            | "cue_list_set" | "title_taken" | "title_off_air" | "title_playback_changed" | "title_fields_updated" | "input_frozen_changed"
+            | "input_video_delay_changed" | "shortcut_changed" | "shortcut_fired" | "script_changed" | "script_removed" | "script_run_changed"
+            | "script_started" | "script_fault" | "script_budget_exhausted" | "script_stopped" | "animation_changed" | "virtual_set_changed"
+            | "recording_changed" | "stream_changed" | "live_lan_changed" | "multiview_changed" | "secondary_mix_changed" | "secondary_mix_live"
+            | "stinger_slots_changed" | "playlist_changed" | "output_renamed" | "logical_output_changed" | "display_output_changed" | "replay_changed"
+            | "reel_changed" | "reel_removed" | "paged_changed" | "show_renamed" => true,
+        _ => false,
+    }
+}
+
+priv fn gbs_commit(mut s: GbSession, batch: freemix.protocol.DurableEventBatch) {
+    if s.phase != .Live { return }
+    let revision = batch.cursor.revision
+    if s.server != .Some(batch.cursor.server.clone()) || (try batch.validate()).is_err() {
+        s.resync = true
+        return
+    }
+    if revision <= s.revision { return }
+    if revision != s.revision + 1 {
+        s.resync = true
+        return
+    }
+    let before = s.revision
+    s.revision = revision
+    let touched = false
+    for event in batch.events {
+        if gbs_idle_event(event.event_type) { continue }
+        touched = true
+        if event.event_type != "grade_changed" && event.event_type != "lock_changed" { s.scenes.due = true }
+    }
+    if touched {
+        s.touched = revision
+        // What was refused may be answered now.
+        if s.refusal != GBS_BUILD { s.refusal = "" }
+    } else if s.source is .Some(source) && source.revision == before && before >= s.touched {
+        let next = source.clone()
+        next.revision = revision
+        s.source = .Some(move next)
+    }
+    s.changed = true
+}
+
+// ---- Work -----------------------------------------------------------------
+
+priv fn grade_board_session_job(mut s: GbSession, job: GbJob, now_ms: u64) {
+    match job {
+        .Show { visible } => {
+            if s.wanted && !visible { s.hidden_at = now_ms }
+            if visible && !s.wanted { s.refusal = "" }
+            s.wanted = visible
+            if visible && s.phase == .Idle {
+                s.stopped = false
+                s.attempts = 0
+                s.retry_at = now_ms
+                s.problem = ""
+            }
+        }
+        .Open { scene } => if scene != s.scene {
+            s.scene = scene
+            s.parts = []
+            s.source = .None
+            s.refusal = ""
+        }
+        // An order of an older epoch: the page has given it up.
+        .Send { epoch, order } => if epoch == s.epoch && s.phase != .Idle {
+            if s.held.is_some() || s.sent.is_some() { gbs_refuse(mut s, order.token, "The last change is still out. / El último cambio sigue pendiente.") } else {
+                s.held = .Some(order.clone())
+                s.held_until = now_ms.saturating_add(GBS_HOLD_MS)
+            }
+        }
+        .Look { wish } => gp_want(mut s.look, wish)
+    }
+    s.changed = true
+}
+
+priv fn grade_board_session_frame(s: GbSession) -> GbFrame {
+    let online = s.known.is_some()
+    let data = GbData { online, server: s.known.clone(), role: s.role, source: s.source.clone(), problem: s.problem.clone(), refusal: s.refusal.clone() }
+    if online && !freemix.protocol.grade_desk_allowed(s.role, false) { data.refusal = GBS_ROLE.clone() }
+    for row in s.scenes.rows { data.choices.push(GbChoice { scene: row.owner, name: row.name.clone() }) }
+    GbFrame { epoch: s.epoch, data, answers: s.answers.clone(), look: if s.look.changed { .Some(s.look.sheet.clone()) } else { .None } }
+}
+
+/// The page has the last frame. One without room is made again, whole.
+priv fn grade_board_session_told(mut s: GbSession) {
+    s.changed = false
+    s.answers = []
+    s.look.changed = false
+}
+
+/// Owns the session until `jobs` is closed. Run it beside `outputs_worker`.
+/// Nothing that still waits when the window closes is sent.
+priv fn grade_board_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<GbJob>, frames: std.sync.Channel<GbFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, GradeWire } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = new_grade_board_session(nonce)
+        defer s.close()
+        loop {
+            if jobs.is_closed() { return }
+            let now = std.sys.Clock.now() / 1_000_000
+            for _ in 0..KS_JOBS {
+                match jobs.try_recv() {
+                    .Ok(job) => grade_board_session_job(mut s, job, now),
+                    .Err(.Closed) => return,
+                    .Err(.Empty) => break,
+                }
+            }
+            grade_board_session_step(mut s, target, now)
+            if s.changed && frames.try_send(grade_board_session_frame(s)) is .Ok(_) { grade_board_session_told(mut s) }
+            let rest: i64 = if s.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch { _ => return }
+        }
+    }
+}
+
+// ---- The window's side ----------------------------------------------------
+
+/// The Grade page and what it knows of its session. Main thread.
+priv struct GradeBoardPort {
+    state: GbState
+    data: GbData = GbData {}
+    epoch: u64 = 0
+    // What the worker was told about the page.
+    told: bool = false
+    // The picture it was told to show.
+    looked: Option<GpWish> = .None
+    // Until then, closing the window again loses the draft.
+    leave_until: u64 = 0
+}
+
+/// `token` must be a fresh random number.
+priv fn new_grade_board_port(token: u64) -> GradeBoardPort { GradeBoardPort { state: new_grade_board_state(token) } }
+
+/// Whether closing the window would lose a draft or an answer.
+priv fn grade_board_unsaved(port: GradeBoardPort) -> bool { gb_unsaved(port.state) }
+
+priv fn grade_board_port_take(mut port: GradeBoardPort, frame: GbFrame) {
+    if frame.epoch != port.epoch {
+        port.epoch = frame.epoch
+        gb_restarted(mut port.state)
+    }
+    for answer in frame.answers { gb_answer(mut port.state, answer) }
+    port.data = frame.data.clone()
+    if frame.look is .Some(sheet) { port.state.look.sheet = sheet.clone() }
+}
+
+priv fn grade_board_port_job(port: GradeBoardPort, request: GbRequest) -> GbJob {
+    match request {
+        .Open { scene } => .Open { scene }
+        .Send(order) => .Send { epoch: port.epoch, order: order.clone() }
+    }
+}
+
+/// The worker had no room for the job, so it was not sent.
+priv fn grade_board_port_unsent(mut port: GradeBoardPort, job: GbJob) {
+    match job {
+        .Show { .. } => {}
+        .Open { .. } => { port.state.asked = false }
+        // Told again with the next pass.
+        .Look { .. } => {}
+        .Send { order, .. } => gb_answer(mut port.state, .Refused { token: order.token,
+            why: "The session is busy. Nothing was sent; try again. / La sesión está ocupada. No se envió nada; repite." })
+    }
+}
+
+/// Asked before the window closes. True: keep it open this once. The page then
+/// says why, and a second try within a few seconds is let through.
+priv fn grade_board_keep_open(mut port: GradeBoardPort, now: u64) -> bool {
+    if !grade_board_unsaved(port) || now < port.leave_until { return false }
+    port.leave_until = now.saturating_add(CONFIRM_NS)
+    port.state.note = if port.state.flight.is_some() { "UNCONFIRMED change. Wait for the server, or close again to leave. / Cambio sin confirmar. Espera, o cierra otra vez para salir." } else {
+        "Unsaved grade. Apply it, or close again to lose it. / Color sin guardar. Aplícalo, o cierra otra vez para perderlo."
+    }
+    true
+}
+
+/// Whether a snapshot of the page has what it will show.
+priv fn grade_board_reported(port: GradeBoardPort) -> bool {
+    port.state.source.is_some() || !port.data.problem.is_empty() || !port.data.refusal.is_empty()
+}

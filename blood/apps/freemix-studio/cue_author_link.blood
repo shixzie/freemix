@@ -1,0 +1,378 @@
+namespace freemix_studio_main
+
+// Between the Cue Editor page and whoever owns its control session. Typed
+// messages in, typed messages out: no line, no socket and no credential here.
+// The host turns each `CaSend` into one message, writes it once, and hands back
+// what it hears as a `CaEvent`. All on the main thread.
+//
+// A reading is the index of lists, one definition in pages, and the run state
+// of its cues. Its parts may have different revisions as long as no event tells
+// of a cue change between them, so a busy show does not stop the page.
+
+/// Shorter than the page's own limit, so that the page hears it from here.
+priv const CA_SEND_MS: u64 = 8_000
+/// An unanswered read is asked again after this long.
+priv const CA_ASK_MS: u64 = 2_000
+/// Readings keep this far apart.
+priv const CA_PACE_MS: u64 = 200
+/// After the server said that it cannot answer.
+priv const CA_REST_MS: u64 = 5_000
+
+/// One message to write, once.
+@derive(Eq)
+priv enum CaSend {
+    Desk(freemix.protocol.CueDeskRequest)
+    Sheet(freemix.protocol.CueEditRequest)
+    /// A `CommandMessage` with this ID, key, expected revision and no deadline.
+    Edit { id: str, key: str, revision: u64, command: freemix.protocol.CueEditCommand }
+}
+
+/// What the host heard.
+priv enum CaEvent {
+    /// The handshake is done and the snapshot was taken at `revision`.
+    Online { server: freemix.protocol.ServerIdentity, role: freemix.protocol.Role, revision: u64 }
+    /// The connection is gone. `problem` may be empty.
+    Offline { problem: freemix.ui.GuideText }
+    /// One durable batch, with the type of each of its events.
+    Changed { revision: u64, kinds: Vec<str> }
+    Desk(freemix.protocol.CueDeskMessage)
+    Sheet(freemix.protocol.CueEditMessage)
+    Result(freemix.protocol.CommandResult)
+    /// The server's error record for a request.
+    Error { id: str, code: str }
+    /// Nothing of the message with this ID was written.
+    Unsent { id: str }
+}
+
+@derive(Copy, Eq, Show)
+priv enum CaPart { Index, Sheet, Off, Wait }
+
+priv struct CaAsk { id: str, at_ms: u64 }
+
+priv struct CaSent { token: u64, id: str, until_ms: u64 }
+
+priv struct CaLink {
+    nonce: str
+    data: CaData = CaData { epoch: 1 }
+    known: u64 = 0
+    serial: u64 = 0
+    // Readings older than this do not count.
+    due: u64 = 0
+    focus: u64 = 0
+    part: CaPart = .Index
+    // Lowest and highest revision among the parts that were read.
+    low: u64 = 18_446_744_073_709_551_615
+    high: u64 = 0
+    pages: Option<CaSheet> = .None
+    off: Vec<u64> = []
+    ask: Option<CaAsk> = .None
+    next_at: u64 = 0
+    waits_from: u64 = 0
+    sent: Option<CaSent> = .None
+}
+
+/// `nonce` must be unique per process: it begins every retry key.
+priv fn new_ca_link(nonce: str) -> CaLink { CaLink { nonce: nonce.clone() } }
+
+// Begins the reading again. What the page shows stays until the next one.
+priv fn ca_link_restart(mut l: CaLink) {
+    l.data.current = false
+    l.part = .Index
+    l.low = 18_446_744_073_709_551_615
+    l.high = 0
+    l.pages = .None
+    l.off = []
+    l.ask = .None
+}
+
+priv fn ca_link_id(mut l: CaLink, what: str) -> str {
+    l.serial += 1
+    "${l.nonce}-cue-${what}-${l.serial}"
+}
+
+/// Whether events of this type leave every cue list as it was.
+priv fn ca_link_apart(kind: str) -> bool { kind != "cue_changed" && plugin_link_apart(kind) }
+
+// ---- Reading -------------------------------------------------------------
+
+priv fn ca_link_focus(mut l: CaLink, list: u64) {
+    if l.focus == list { return }
+    l.focus = list
+    l.data.sheet = .None
+    l.data.off = []
+    if l.data.current || l.part == .Index { return ca_link_restart(mut l) }
+    // The index was just read and still holds.
+    l.part = .Sheet
+    l.pages = .None
+    l.off = []
+    l.ask = .None
+}
+
+/// The next read, if one is due.
+priv fn ca_link_read(mut l: CaLink, now_ms: u64) -> Option<CaSend> {
+    if l.data.current || now_ms < l.next_at { return .None }
+    if l.ask is .Some(ask) {
+        if now_ms.saturating_sub(ask.at_ms) < CA_ASK_MS { return .None }
+        ca_link_restart(mut l)
+    }
+    if l.part == .Wait {
+        // The events of a reading that was ahead should have come by now.
+        if now_ms.saturating_sub(l.waits_from) < CA_ASK_MS { return .None }
+        ca_link_restart(mut l)
+    }
+    if l.part == .Sheet && l.focus == 0 { return .None }
+    let id = ca_link_id(mut l, "read")
+    l.ask = .Some(CaAsk { id: id.clone(), at_ms: now_ms })
+    .Some(match l.part {
+        .Sheet => CaSend.Sheet(freemix.protocol.CueEditRequest {
+            request_id: id, list: l.focus, first: if l.pages is .Some(sheet) { sheet.cues.len().to_u32() } else { 0 },
+        }),
+        .Off => CaSend.Desk(freemix.protocol.CueDeskRequest { request_id: id, query: .List { list: l.focus } }),
+        _ => CaSend.Desk(freemix.protocol.CueDeskRequest { request_id: id, query: .Index }),
+    })
+}
+
+priv fn ca_link_unreadable(mut l: CaLink, now_ms: u64) {
+    ca_link_restart(mut l)
+    l.next_at = now_ms.saturating_add(CA_REST_MS)
+    l.data.problem = ca_text("The server's cue lists cannot be read.", "No se pueden leer las listas de cues del servidor.")
+}
+
+// Whether an answer is the awaited one and new enough.
+priv fn ca_link_fits(mut l: CaLink, id: str, server: freemix.protocol.ServerIdentity, revision: u64, valid: bool, now_ms: u64) -> bool {
+    let ours = l.ask is .Some(ask) && ask.id == id
+    if !ours { return false }
+    l.ask = .None
+    if !valid || l.data.server != .Some(server.clone()) {
+        ca_link_unreadable(mut l, now_ms)
+        return false
+    }
+    if revision < l.due {
+        ca_link_restart(mut l)
+        l.next_at = now_ms.saturating_add(CA_PACE_MS)
+        return false
+    }
+    l.low = std.num.min(l.low, revision)
+    l.high = std.num.max(l.high, revision)
+    true
+}
+
+priv fn ca_link_finish(mut l: CaLink, now_ms: u64) {
+    if l.part != .Wait || l.data.current || l.known < l.high { return }
+    l.data.current = true
+    l.data.revision = l.known
+    l.data.sheet = l.pages.clone()
+    l.data.off = l.off.clone()
+    l.data.problem = ca_fine()
+    l.pages = .None
+    l.next_at = now_ms.saturating_add(CA_PACE_MS)
+}
+
+priv fn ca_link_wait(mut l: CaLink, now_ms: u64) {
+    l.part = .Wait
+    l.waits_from = now_ms
+    ca_link_finish(mut l, now_ms)
+}
+
+priv fn ca_link_desk(mut l: CaLink, msg: freemix.protocol.CueDeskMessage, now_ms: u64) {
+    if !ca_link_fits(mut l, msg.request_id, msg.server, msg.revision, (try msg.validate()).is_ok(), now_ms) { return }
+    match msg.reply {
+        .Index { lists } => {
+            if l.part != .Index { return ca_link_unreadable(mut l, now_ms) }
+            l.data.lists = lists.map { row => CaList {
+                list: row.list, name: row.name.clone(), cues: row.cues.to_u64(), saved: row.unavailable != .Some("unsaved_list"),
+            } }
+            l.part = .Sheet
+            if lists.is_empty() { ca_link_wait(mut l, now_ms) }
+        }
+        .List { status, cues } => {
+            if l.part != .Off || status.list != l.focus { return ca_link_unreadable(mut l, now_ms) }
+            for cue in cues { if !cue.enabled { l.off.push(cue.id) } }
+            ca_link_wait(mut l, now_ms)
+        }
+        // Removed since its definition was read. The event is on its way.
+        .UnknownList { .. } => {
+            ca_link_restart(mut l)
+            l.next_at = now_ms.saturating_add(CA_PACE_MS)
+        }
+    }
+}
+
+priv fn ca_link_sheet(mut l: CaLink, msg: freemix.protocol.CueEditMessage, now_ms: u64) {
+    if !ca_link_fits(mut l, msg.request_id, msg.server, msg.revision, (try msg.validate()).is_ok(), now_ms) { return }
+    let sheet = match msg.reply {
+        // Gone, or not one of the project's lists. The index tells which.
+        .Unknown { list } => {
+            if l.part != .Sheet || list != l.focus { return ca_link_unreadable(mut l, now_ms) }
+            l.pages = .None
+            return ca_link_wait(mut l, now_ms)
+        }
+        .Sheet { sheet } => sheet.clone(),
+    }
+    let held = CaSheet { list: sheet.list, name: sheet.name.clone(), cues: [], unavailable: sheet.unavailable.clone(), busy: sheet.busy }
+    let begun = l.pages is .Some(_)
+    if l.pages.clone() is .Some(pages) { held = pages }
+    if l.part != .Sheet || sheet.list != l.focus || (!begun && sheet.first != 0) { return ca_link_unreadable(mut l, now_ms) }
+    if held.name != sheet.name || held.cues.len() != sheet.first.to_u64() || (sheet.cues.any { cue => held.cues.any { old => old.id == cue.id } }) {
+        // Halves of two states must not be joined.
+        ca_link_restart(mut l)
+        l.next_at = now_ms.saturating_add(CA_PACE_MS)
+        return
+    }
+    for cue in sheet.cues { held.cues.push(cue.clone()) }
+    held.busy = sheet.busy
+    if msg.next_first().is_none() { l.part = .Off }
+    l.pages = .Some(held)
+}
+
+priv fn ca_link_changed(mut l: CaLink, revision: u64, kinds: Vec<str>, now_ms: u64) {
+    if !l.data.online || revision <= l.known { return }
+    // A batch that was missed may have been about anything.
+    let apart = revision == l.known + 1
+    l.known = revision
+    for kind in kinds { if !ca_link_apart(kind) { apart = false } }
+    if !apart && revision > l.low {
+        ca_link_restart(mut l)
+        l.due = revision
+    } else if !apart && l.low == 18_446_744_073_709_551_615 { l.due = revision }
+    if l.data.current { l.data.revision = revision }
+    ca_link_finish(mut l, now_ms)
+}
+
+// ---- Commands ------------------------------------------------------------
+
+/// What to write for an order, or why it cannot go out.
+priv fn ca_link_send(mut l: CaLink, order: CaOrder, now_ms: u64) -> Result<CaSend, CaOutcome> {
+    if !l.data.online || l.sent.is_some() || (try order.command.validate()).is_err() { return .Err(.Unsent) }
+    if !order.again && (!l.data.current || order.revision != l.data.revision) { return .Err(.Stale) }
+    let key = "${l.nonce}-cue-edit-${order.token}"
+    // A repeat has its own ID, so that a late first answer is not taken for its
+    // own. Key, revision and content stay: the server knows it by all three.
+    let id = if order.again { ca_link_id(mut l, "repeat") } else { key.clone() }
+    l.sent = .Some(CaSent { token: order.token, id: id.clone(), until_ms: now_ms.saturating_add(CA_SEND_MS) })
+    .Ok(.Edit { id, key, revision: order.revision, command: order.command.clone() })
+}
+
+/// What a result says for certain. Only a refusal that names its reason proves
+/// that nothing was done.
+priv fn ca_link_outcome(result: freemix.protocol.CommandResult) -> CaOutcome {
+    match result {
+        .Accepted { revision, .. } => .Accepted { revision },
+        .Rejected { code, message, fields, reason, .. } => {
+            if message.contains("outcome unknown") || code == "internal" || code == "session_invalid" { return .Unknown }
+            if code == "revision_conflict" || reason == .Some(freemix.protocol.RefusalCode.RevisionConflict) { return .Stale }
+            if !fields.is_empty() { return .Refused { issue: fields[0].code.clone() } }
+            if code == "unavailable" { .Unknown } else { .Refused { issue: code.clone() } }
+        }
+    }
+}
+
+// Ends the command that is out. The page goes on from what the server holds.
+priv fn ca_link_settle(mut l: CaLink, outcome: CaOutcome) -> Option<(u64, CaOutcome)> {
+    let .Some(sent) = l.sent.take() else { return .None }
+    if outcome is .Accepted { revision } {
+        // A reading that is ahead of the events may have it already.
+        if l.low < revision { ca_link_restart(mut l) }
+        l.due = std.num.max(l.due, revision)
+    } else if outcome is .Unknown | .Stale { ca_link_restart(mut l) }
+    .Some((sent.token, outcome.clone()))
+}
+
+priv fn ca_link_error(mut l: CaLink, id: str, code: str, now_ms: u64) -> Option<(u64, CaOutcome)> {
+    if l.sent is .Some(sent) && sent.id == id {
+        // Only these are answered before the command is looked at.
+        let certain = code == "resource_exhausted" || code == "permission_denied"
+        return ca_link_settle(mut l, if certain { CaOutcome.Refused { issue: code.clone() } } else { CaOutcome.Unknown })
+    }
+    let ours = l.ask is .Some(ask) && ask.id == id
+    if !ours { return .None }
+    ca_link_restart(mut l)
+    l.next_at = now_ms.saturating_add(if code == "resource_exhausted" { CA_ASK_MS } else { CA_REST_MS })
+    if code != "resource_exhausted" { l.data.problem = ca_text("The server cannot edit cue lists.", "El servidor no puede editar listas de cues.") }
+    .None
+}
+
+/// Takes one event. The answer to a command is returned for the page.
+priv fn ca_link_take(mut l: CaLink, event: CaEvent, now_ms: u64) -> Option<(u64, CaOutcome)> {
+    match event {
+        .Online { server, role, revision } => {
+            // A session that was not reported lost was lost all the same.
+            let epoch = if l.data.online { l.data.epoch + 1 } else { l.data.epoch }
+            l.data = CaData { online: true, epoch, role: .Some(role), server: .Some(server.clone()) }
+            l.known = revision
+            l.due = revision
+            l.next_at = 0
+            l.sent = .None
+            ca_link_restart(mut l)
+        }
+        .Offline { problem } => {
+            // The new epoch tells the page that what was out is uncertain.
+            let epoch = if l.data.online { l.data.epoch + 1 } else { l.data.epoch }
+            l.data = CaData { epoch, problem: problem.clone() }
+            l.sent = .None
+            ca_link_restart(mut l)
+        }
+        .Changed { revision, kinds } => ca_link_changed(mut l, revision, kinds, now_ms),
+        .Desk(msg) => ca_link_desk(mut l, msg, now_ms),
+        .Sheet(msg) => ca_link_sheet(mut l, msg, now_ms),
+        .Result(result) => {
+            // Late answers to a first try find another ID here, and are dropped.
+            let ours = l.sent is .Some(sent) && sent.id == freemix.client.command_result_id(result)
+            if ours { return ca_link_settle(mut l, ca_link_outcome(result)) }
+        }
+        .Error { id, code } => return ca_link_error(mut l, id, code, now_ms),
+        .Unsent { id } => {
+            if l.sent is .Some(sent) && sent.id == id { return ca_link_settle(mut l, .Unsent) }
+            if l.ask is .Some(ask) && ask.id == id {
+                ca_link_restart(mut l)
+                l.next_at = now_ms.saturating_add(CA_ASK_MS)
+            }
+        }
+    }
+    .None
+}
+
+// ---- The page and its bridge ---------------------------------------------
+
+priv struct CaMount { state: CaState = CaState {}, link: CaLink }
+
+/// `nonce` must be unique per process.
+priv fn new_ca_mount(nonce: str) -> CaMount { CaMount { link: new_ca_link(nonce) } }
+
+/// Hands over what the host heard, in the order it was heard.
+priv fn ca_mount_take(mut m: CaMount, event: CaEvent, now_ms: u64) {
+    if ca_link_take(mut m.link, event, now_ms) is .Some(answer) { let _ = ca_answer(mut m.state, answer.0, answer.1) }
+    ca_sync(mut m.state, m.link.data, now_ms)
+}
+
+/// Call once per pass, also while another page is shown. The host writes what
+/// it returns. It reads only for the open page, or to settle a command.
+priv fn ca_mount_poll(mut m: CaMount, visible: bool, now_ms: u64) -> Option<CaSend> {
+    let late = m.link.sent is .Some(sent) && now_ms >= sent.until_ms
+    if late && ca_link_settle(mut m.link, .Unknown) is .Some(answer) { let _ = ca_answer(mut m.state, answer.0, answer.1) }
+    ca_sync(mut m.state, m.link.data, now_ms)
+    if !m.link.data.online || !ca_editor(m.link.data.role) || m.link.sent.is_some() { return .None }
+    if !visible && m.state.own.is_none() { return .None }
+    ca_link_focus(mut m.link, m.state.list)
+    ca_link_read(mut m.link, now_ms)
+}
+
+/// Presses a control and returns the message it asks for. Write it at once, or
+/// report `Unsent`.
+priv fn ca_mount_press(mut m: CaMount, tag: i64, seen: CaSeen, now_ms: u64) -> Option<CaSend> {
+    ca_sync(mut m.state, m.link.data, now_ms)
+    if tag == CA_REFRESH {
+        m.link.next_at = 0
+        m.link.data.problem = if m.link.data.online { ca_fine() } else { m.link.data.problem.clone() }
+        ca_link_restart(mut m.link)
+        return .None
+    }
+    let .Some(order) = ca_press(mut m.state, m.link.data, tag, seen) else { return .None }
+    match ca_link_send(mut m.link, order, now_ms) {
+        .Ok(send) => .Some(send.clone()),
+        .Err(why) => {
+            let _ = ca_answer(mut m.state, order.token, why)
+            .None
+        }
+    }
+}

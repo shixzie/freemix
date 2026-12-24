@@ -17,9 +17,11 @@ priv const TAG_MINIMIZE: i64 = 6
 // One for each page, in menu order, with room for later pages.
 priv const TAG_PAGE: i64 = 3001
 priv const TAG_PAGE_LAST: i64 = 3039
-// Tags that belong to one page each: Keyframes, Guests, Replay Quad, Virtual
-// Set, Plugins and Devices.
-priv const PAGE_TAG_RANGES: [(i64, i64); 6] = [(1201, 1249), (1301, 1399), (1401, 1499), (1501, 1599), (1601, 1699), (1701, 1749)]
+// Closed intervals in page order for the independently connected desks.
+priv const PAGE_TAG_RANGES: [(i64, i64); 18] = [(KF_FIRST, KF_LAST), (GD_FIRST, GD_LAST), (QV_FIRST, QV_LAST),
+    (VS_FIRST, VS_LAST), (PD_FIRST, PD_LAST), (DP_FIRST, DP_LAST), (CK_FIRST, CK_LAST), (MB_FIRST, MB_LAST), (SB_FIRST, SB_LAST),
+    (SX_FIRST, SX_PAGE_LAST), (GB_FIRST, GB_LAST), (DB_FIRST, DB_LAST), (TB_FIRST, TB_LAST), (OB_FIRST, OB_LAST),
+    (HB_FIRST, HB_LAST), (CA_FIRST, CA_LAST), (LB_FIRST, LB_LAST), (TPL_FIRST, TPL_LAST)]
 priv const TAG_RECORD: i64 = 10
 priv const TAG_STREAM: i64 = 20
 // A stop must be pressed again within this time.
@@ -263,20 +265,27 @@ priv fn item(menu: Ref, title: str, action: str, key: str, flags: u64, target: O
     OutputKit.release(entry)
 }
 
+priv fn board_submenu(parent: Ref, title: str) -> Ref needs { OutputKit } {
+    let holder = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(title), select_name("addObject:"), words(""))
+    let menu = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words(title)))
+    OutputKit.submenu(holder, menu)
+    OutputKit.add_item(parent, holder)
+    OutputKit.release(holder)
+    menu
+}
+
+priv fn board_menu_rows(menu: Ref, picks: Ref, locale: freemix.ui.GuideLocale, actions: [GuideEntry], rows: [MenuRow]) needs { OutputKit } {
+    for row in rows { item(menu, guide_menu_text(locale, row.title, row.tag, actions), "addObject:", row.key, row.flags, .Some(picks), row.tag) }
+}
+
 priv fn build_menus(picks: Ref, locale: freemix.ui.GuideLocale) -> Ref needs { OutputKit } {
     let bar = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words("")))
     let command = 0x100000u64
-    let natives = native_menus()
-    let names = ["FreeMix Studio", "Edit", "Inputs", "T-Bar"].to_vec()
-    for row in natives { names.push(row.0.clone()) }
-    names.push("Outputs")
-    names.push("Help")
-    for name in names {
-        let holder = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(guide_menu_title(locale, name, 0)), select_name("addObject:"), words(""))
-        let menu = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words(guide_menu_title(locale, name, 0))))
-        OutputKit.submenu(holder, menu)
-        OutputKit.add_item(bar, holder)
-        OutputKit.release(holder)
+    let actions = guide_actions()
+    // A constant number of top-level menus keeps the pages accessible on a
+    // laptop screen, including in languages with longer page names.
+    for name in ["FreeMix Studio", "Edit", "Inputs", "T-Bar", "Outputs", "Actions", "Help"] {
+        let menu = board_submenu(bar, guide_menu_text(locale, name, 0, actions))
         match name {
             "FreeMix Studio" => {
                 item(menu, guide_menu_title(locale, "Minimize", TAG_MINIMIZE), "addObject:", "m", command, .Some(picks), TAG_MINIMIZE)
@@ -290,17 +299,13 @@ priv fn build_menus(picks: Ref, locale: freemix.ui.GuideLocale) -> Ref needs { O
                 item(menu, guide_menu_title(locale, "Paste", 0), "paste:", "v", command, .None, 0)
                 item(menu, guide_menu_title(locale, "Select All", 0), "selectAll:", "a", command, .None, 0)
             }
-            "Inputs" => {
-                for row in input_menu() { item(menu, guide_menu_title(locale, row.title, row.tag), "addObject:", row.key, row.flags, .Some(picks), row.tag) }
-            }
-            "T-Bar" => {
-                for row in bar_menu() { item(menu, guide_menu_title(locale, row.title, row.tag), "addObject:", row.key, row.flags, .Some(picks), row.tag) }
-            }
+            "Inputs" => board_menu_rows(menu, picks, locale, actions, input_menu()),
+            "T-Bar" => board_menu_rows(menu, picks, locale, actions, bar_menu()),
             "Outputs" => {
                 let titles = page_titles()
                 for i in 0..titles.len() {
                     let (key, flags) = page_key(i)
-                    item(menu, guide_menu_title(locale, titles[i], TAG_PAGE + i.to_i64()), "addObject:", key, flags, .Some(picks), TAG_PAGE + i.to_i64())
+                    item(menu, guide_page_name(page_at(i)).pick(locale.language), "addObject:", key, flags, .Some(picks), TAG_PAGE + i.to_i64())
                 }
                 OutputKit.add_item(menu, OutputKit.separator(OutputKit.item_class()))
                 item(menu, guide_menu_title(locale, "Apply LiveLAN Settings", TAG_APPLY), "addObject:", "s", command, .Some(picks), TAG_APPLY)
@@ -309,15 +314,14 @@ priv fn build_menus(picks: Ref, locale: freemix.ui.GuideLocale) -> Ref needs { O
                     item(menu, guide_menu_title(locale, "Start or Stop Recorder ${i + 1}", TAG_RECORD + i.to_i64()), "addObject:", "${i + 1}", command, .Some(picks), TAG_RECORD + i.to_i64())
                 }
             }
-            "Help" => {
-                for row in guidance_menu() { item(menu, guide_menu_title(locale, row.title, row.tag), "addObject:", row.key, row.flags, .Some(picks), row.tag) }
-            }
-            _ => {
-                for group in natives {
-                    if group.0 != name { continue }
-                    for row in group.1 { item(menu, guide_menu_title(locale, row.title, row.tag), "addObject:", row.key, row.flags, .Some(picks), row.tag) }
+            "Help" => board_menu_rows(menu, picks, locale, actions, guidance_menu()),
+            "Actions" => {
+                for group in native_menus() {
+                    let sub = board_submenu(menu, guide_menu_text(locale, group.0, 0, actions))
+                    board_menu_rows(sub, picks, locale, actions, group.1)
                 }
             }
+            _ => {}
         }
     }
     bar
@@ -806,7 +810,7 @@ priv fn capture_window(win: Ref, path: str) -> bool needs { OutputKit } {
     OutputKit.save(data, words(path), true)
 }
 
-priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeState, mut guide: GuideDesk, app: Ref, offscreen: bool, jobs: std.sync.Channel<BoardJob>,
+priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeState, mut guide: GuideDesk, mut tongue: LanguageDesk, app: Ref, offscreen: bool, jobs: std.sync.Channel<BoardJob>,
     views: std.sync.Channel<BoardFrame>, wires: MediaWires) -> freemix.studio_admin.OutputView
     needs { OutputKit, KeyKit, GuestClipboard, freemix.desktop.AppKit, std.sys.Clock } {
     let frame = BoardFrame {}
@@ -818,6 +822,7 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
         let pool = OutputKit.pool()
         defer OutputKit.drain(pool)
         let draining = b.closing.until != 0
+        let author_before = author_progress(native.author)
         let wait = if draining { 0.01 } else { 0.05 }
         let quiet = false
         // What saved shortcuts ask for, and why one did not fire.
@@ -836,6 +841,7 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
             if !offscreen && b.page == .Mixes && bar_event(mut b.mixes, b.win, app, frame.view, event) { continue }
             if !offscreen {
                 if native_event(mut panes, mut native, b.page, frame.view, b.win, app, event) { continue }
+                if author_event(mut panes.author, mut native.author, b.page, b.win, app, event) { continue }
                 match native_key(mut panes, native, b.page, frame.view, b.roster.loaded, b.win, event, std.sys.Clock.now()) {
                     .Pass => {}
                     .Used => continue,
@@ -869,15 +875,31 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
             missed = true
         }
         let seen = !draining && media_window_seen(b, app, offscreen)
+        let refused_before = media_refusals(native)
         let sight = MediaSight { seen, focused: !draining && !offscreen && producer_window_focused(app, b.win), offscreen }
         media_voice_turn(mut native, b.page, sight, now / 1_000_000, wires)
         guest_mount_pull(mut native.guests, frame.view, seen && !offscreen && b.page == .Guests, wires.guest_jobs, wires.guest_frames)
         for tag in input.natives {
-            if media_press(mut panes.media, mut native, tag, now, wires) { continue }
+            if author_tag_page(tag).is_some() {
+                author_pressed(mut panes.author, mut native.author, frame.view, b.page, tag, now, wires.author)
+                continue
+            }
+            if native_tag_page(tag) == .Some(.Settings) {
+                if b.page == .Settings && tag <= SX_LAST { settings_mount_pressed(panes.settings, mut native.settings, frame.view, tag, now / 1_000_000, wires.settings) }
+                continue
+            }
+            if media_press(mut panes.media, mut native, frame.view, tag, now, wires) { continue }
             if native_press(mut panes, mut native, frame.view, b.roster.loaded, b.win, tag, now) is .Some(action) { input.actions.push(action) }
         }
+        if author_title(mut native.author) is .Some(title) {
+            set_page(mut b, .Titles)
+            title_desk_choose(mut native.titles, title)
+        }
         for tag in input.guides {
-            if guidance_press(mut guide, mut b, mut panes, tag) && !offscreen { OutputKit.main_menu(app, build_menus(b.picks, guide.locale)) }
+            if guidance_press(mut guide, mut b, mut panes, tag) {
+                language_chosen(mut tongue, guide.locale.language)
+                if !offscreen { OutputKit.main_menu(app, build_menus(b.picks, guide.locale)) }
+            }
         }
         for action in fired { input.actions.push(action.clone()) }
         // The pointer never waits for the worker. What does not fit is
@@ -891,7 +913,7 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
         }
         let closed = !offscreen && !OutputKit.visible(b.win) && !OutputKit.minimized(b.win) && !OutputKit.hidden(app)
         if !draining && (input.quit || closed) {
-            if request_close(mut b, mut panes, mut native, frame, now, missed) { break }
+            if request_close(mut b, mut panes, mut native, frame, now, missed, author_before) { break }
             if b.closing.until == 0 {
                 // Show the warning even for Quit from a hidden window.
                 OutputKit.show(b.win, .None)
@@ -918,12 +940,20 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
         paint_board(mut b, view, now, frame.inventory, if native_page(b.page) { frame.native.problem } else { frame.problem })
         native_pass(mut panes, mut native, b.page, view, b.roster.loaded, now)
         media_pass(mut panes.media, mut native, b.page, view, b.win, sight, now, wires)
+        author_pass(mut panes.author, mut native.author, b.page, view, sight, now, wires.author)
+        // Before the turn, which sends it in the same pass.
+        if language_unsaved(mut tongue) is .Some(next) && settings_mount_remember(mut native.settings, next) { tongue.asked = true }
+        settings_mount_turn(mut panes.settings, mut native.settings, view, native.feed.epoch, seen && b.page == .Settings, now / 1_000_000, wires.settings, jobs)
+        if settings_mount_fresh(mut native.settings) is .Some(saved) && language_heard(mut tongue, saved) is .Some(language) {
+            if guidance_language(mut guide, mut b, mut panes, language) && !offscreen { OutputKit.main_menu(app, build_menus(b.picks, guide.locale)) }
+        }
         paint_guidance(mut guide, b, panes, native, view, now)
         native_flush(mut native, b.page, jobs)
         if b.closing.until != 0 {
             let local = pending_native_changes(native) || b.roster.clip.sent.is_some() || bar_request(b.mixes.hand).is_some()
-            let uncertain = native.plugins.state.doubt.is_some() || native.devices.doubt.is_some()
-            if closing_advance(mut b.closing, frame, local, pending_media_changes(native), uncertain, now, jobs) { break }
+            let uncertain = uncertain_media_changes(native)
+            if media_refusals(native) != refused_before { b.closing.refused = true }
+            if closing_advance(mut b.closing, frame, local, pending_media_changes(native), uncertain, now, jobs, author_progress(native.author)) { break }
             if b.closing.until == 0 {
                 OutputKit.show(b.win, .None)
                 OutputKit.activate(app, true)
@@ -949,10 +979,12 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
 /// Shows the window until it closes. With `picture`, it stays offscreen, checks
 /// its own controls, writes the live view as a PNG and returns. Main thread only.
 /// `deck` is where the pages with sessions of their own and the producer's voice connect, and `quad` where the
-/// angles come from, or why there are none.
+/// angles come from, or why there are none. `preferences` is the file of this
+/// console, and `chosen` whether `--lang` gave `locale`: then the language saved
+/// in that file does not replace it.
 priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Option<DeckTarget>, quad: Result<QuadTarget, str>, picture: Option<str>,
-    locale: freemix.ui.GuideLocale, page: OutputPage = OutputPage.Controls)
-    needs { OutputKit, KeyKit, GuestClipboard, freemix.devices.ProducerAudio, http.Client, freemix.desktop.AppKit, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { OutputsError } {
+    locale: freemix.ui.GuideLocale, page: OutputPage = OutputPage.Controls, preferences: Option<str> = .None, chosen: bool = false)
+    needs { OutputKit, KeyKit, GuestClipboard, freemix.devices.ProducerAudio, http.Client, freemix.desktop.AppKit, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { OutputsError } {
     if std.os.target() is .MacOs {
         if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
         let nonce = std.Uuid.v4() catch { _ => fail OutputsError.WindowUnavailable }
@@ -972,7 +1004,7 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
         let b = build_board()?
         defer OutputKit.release(b.win)
         let panes = build_native_panes(b)?
-        let native = new_native_state()?
+        let native = new_native_state(preferences, offscreen)?
         if quad is .Err(why) { native.quad_problem = why.clone() }
         // The daemon decides whether this key is an administrator's.
         native.devices.enabled = !offscreen
@@ -988,6 +1020,7 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
         let jobs = std.sync.Channel.new<BoardJob>(4)
         let views = std.sync.Channel.new<BoardFrame>(2)
         let wires = new_media_wires()
+        let tongue = LanguageDesk { fixed: chosen }
         let saved = true
         let last = scope {
             let work = fork { outputs_worker(target, nonce.text(), jobs, views) }
@@ -995,12 +1028,25 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
             let guests = fork { if deck is .Some(to) { guest_worker(to, nonce.text(), wires.guest_jobs, wires.guest_frames) } }
             let sets = fork { if deck is .Some(to) { virtual_set_worker(to, nonce.text(), wires.virtual_jobs, wires.virtual_frames) } }
             let plugins = fork { if deck is .Some(to) { plugin_worker(to, nonce.text(), wires.plugin_jobs, wires.plugin_frames) } }
+            let clocks = fork { if deck is .Some(to) { clock_worker(to, nonce.text(), wires.clock_jobs, wires.clock_frames) } }
+            let mics = fork { if deck is .Some(to) { mic_worker(to, nonce.text(), wires.mic_jobs, wires.mic_frames) } }
+            let score = fork { if deck is .Some(to) { score_worker(to, nonce.text(), wires.score_jobs, wires.score_frames) } }
+            let grades = fork { if deck is .Some(to) { author_grade_worker(to, nonce.text(), wires.author.grade_jobs, wires.author.grade_frames) } }
+            let strips = fork { if deck is .Some(to) { dsp_worker(to, nonce.text(), wires.author.dsp_jobs, wires.author.dsp_frames) } }
+            let triggers = fork { if deck is .Some(to) { author_trigger_worker(to, nonce.text(), wires.author.trigger_jobs, wires.author.trigger_frames) } }
+            let overlays = fork { if deck is .Some(to) { author_overlay_worker(to, nonce.text(), wires.author.overlay_jobs, wires.author.overlay_frames) } }
+            let reels = fork { if deck is .Some(to) { highlights_worker(to, nonce.text(), wires.author.highlight_jobs, wires.author.highlight_frames) } }
+            let lists = fork { if deck is .Some(to) { list_board_worker(to, nonce.text(), wires.author.list_jobs, wires.author.list_frames) } }
+            let templates = fork { if deck is .Some(to) { author_template_worker(to, nonce.text(), wires.author.template_jobs, wires.author.template_frames) } }
+            let writing = fork { if deck is .Some(to) { author_cue_worker(to, wires.author.cue_jobs, wires.author.cue_frames) } }
+            // Nor can a snapshot read or write a file of this console.
+            let files = fork { if !offscreen { settings_worker(wires.settings.jobs, wires.settings.replies) } }
             let angles = fork { if quad is .Ok(from) { quad_worker(from, wires.quad_orders, wires.quad_events) } }
             // Without this worker no microphone or loudspeaker can be opened.
             let voice = fork { if !offscreen && deck is .Some(to) { producer_worker(to, nonce.text(), wires.voice_jobs, wires.voice_frames) } }
             // A snapshot has no worker, so nothing can ask for a code or a name.
             let devices = fork { if !offscreen { devices_link(target, wires.device_jobs, wires.device_replies) } }
-            let view = drive_board(mut b, mut panes, mut native, mut guide, app, offscreen, jobs, views, wires)
+            let view = drive_board(mut b, mut panes, mut native, mut guide, mut tongue, app, offscreen, jobs, views, wires)
             // No code may be in the picture or outlast the window.
             devices_closing(mut panes.media.devices, mut native.devices, 0)
             if picture is .Some(path) { saved = capture_window(b.win, path) }
@@ -1018,19 +1064,32 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
             angles.join_ok()
             sets.join_ok()
             plugins.join_ok()
+            clocks.join_ok()
+            mics.join_ok()
+            score.join_ok()
             devices.join_ok()
+            grades.join_ok()
+            strips.join_ok()
+            triggers.join_ok()
+            overlays.join_ok()
+            reels.join_ok()
+            lists.join_ok()
+            templates.join_ok()
+            writing.join_ok()
+            files.join_ok()
             view
         }
         guest_mount_end(mut native.guests, wires.guest_frames)
         producer_panel_end(mut native.voice, wires.voice_jobs, wires.voice_frames)
         // From here `devices_unsettled` tells whether a change stayed open.
         media_desks_end(mut native, wires)
+        author_desks_end(mut native.author, wires.author, std.sys.Clock.now())
         media_release(move wires)
         std.sync.Channel.release(move jobs)
         std.sync.Channel.release(move views)
         if !saved { fail OutputsError.SnapshotFailed }
         if offscreen && !last.online { fail OutputsError.NotLive(last.link) }
-        if !offscreen && (b.closing.forced || devices_unsettled(native.devices).is_some()) { fail OutputsError.UnconfirmedChanges }
+        if !offscreen && (b.closing.forced || native.unconfirmed || native.author.unconfirmed || devices_unsettled(native.devices).is_some()) { fail OutputsError.UnconfirmedChanges }
     } else {
         fail OutputsError.Unsupported
     }

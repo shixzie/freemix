@@ -1,0 +1,232 @@
+namespace freemix_studio_main
+
+// The worker of the Cue Editor. Its bridge, `CaMount`, lives on the main thread
+// with the page, so messages and events cross two channels. Every connection has
+// a number: a message that was made on an earlier one is never written.
+//
+// Definitions can hold title text. They pass through here and are not kept.
+
+priv const AC_JOB_ROOM: u64 = 8
+priv const AC_FRAME_ROOM: u64 = 8
+/// Events that wait for the page before a new connection drops them.
+priv const AC_HELD: u64 = 16
+
+/// From the window to the worker.
+priv enum AuthorCueJob {
+    /// Whether the page is on screen or waits for an answer.
+    Show { visible: bool }
+    /// Connect again if that had stopped. The page reads again by itself.
+    Refresh
+    /// Write it once. `link` is the connection that the page knew.
+    Send { link: u64, send: CaSend }
+}
+
+/// From the worker to the window, in the order it was heard.
+priv struct AuthorCueNews { link: u64, event: CaEvent }
+
+priv struct AuthorCueOut { id: str, until_ms: u64 }
+
+priv struct AuthorCue {
+    net: AuthorSession
+    // Counts the connections. 0 is none yet.
+    link: u64 = 0
+    read: str = ""
+    edit: Option<AuthorCueOut> = .None
+    waiting: Vec<AuthorCueNews> = []
+}
+
+priv fn new_author_cue() -> AuthorCue { AuthorCue { net: new_author_session(.Cues) } }
+
+// What waits stays small while the page is not looking: each answer was asked
+// for, neighbouring changes become one, and a new connection begins again.
+priv fn author_cue_say(mut w: AuthorCue, event: CaEvent) {
+    let held = w.waiting.len()
+    match event {
+        // Without its earlier events the page has everything in doubt.
+        .Online { .. } | .Offline { .. } => if held >= AC_HELD { w.waiting = [] },
+        .Changed { revision, .. } => if held > 0 && w.waiting[held - 1].event is .Changed { .. } {
+            // The page takes a jump in revisions for a change of anything.
+            w.waiting[held - 1] = AuthorCueNews { link: w.link, event: .Changed { revision, kinds: [] } }
+            return
+        },
+        _ => {},
+    }
+    w.waiting.push(AuthorCueNews { link: w.link, event: event.clone() })
+}
+
+priv fn author_cue_up(mut w: AuthorCue, server: freemix.protocol.ServerIdentity, revision: u64, role: freemix.protocol.Role) {
+    w.link += 1
+    w.read = ""
+    w.edit = .None
+    author_cue_say(mut w, .Online { server: server.clone(), role, revision })
+}
+
+// Only answers to what is out go to the page.
+priv fn author_cue_frame(mut w: AuthorCue, frame: freemix.client.InboundFrame) {
+    let .Some(server) = w.net.server.clone() else { return }
+    let .Some(role) = w.net.role else { return }
+    let .Some(event) = author_cue_event(frame, server, role) else { return }
+    let id = match event {
+        .Changed { .. } => return author_cue_say(mut w, event),
+        .Desk(page) => page.request_id.clone(),
+        .Sheet(page) => page.request_id.clone(),
+        .Result(result) => freemix.client.command_result_id(result),
+        .Error { id, .. } => id.clone(),
+        _ => return,
+    }
+    let edit = w.edit is .Some(out) && out.id == id
+    let page = event is .Desk(_) | .Sheet(_)
+    if edit && !page { w.edit = .None }
+    else if !w.read.is_empty() && w.read == id && !(event is .Result(_)) { w.read = "" }
+    else { return }
+    author_cue_say(mut w, event)
+}
+
+priv fn author_cue_hear(mut w: AuthorCue, news: Vec<AuthorNews>) {
+    for item in news {
+        match item {
+            .Up { server, revision, role } => author_cue_up(mut w, server, revision, role),
+            .Denied { server, revision, role, why } => {
+                // The page then drops what an earlier role let it show.
+                author_cue_up(mut w, server, revision, role)
+                author_cue_say(mut w, .Offline { problem: why.clone() })
+            }
+            .Down { why, renewing } => {
+                w.read = ""
+                w.edit = .None
+                // A renewal is no break to see. Its `Online` begins again.
+                if !renewing { author_cue_say(mut w, .Offline { problem: why.clone() }) }
+            }
+            .Frame(frame) => author_cue_frame(mut w, frame),
+        }
+    }
+}
+
+priv fn author_cue_write(mut w: AuthorCue, link: u64, send: CaSend, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let id = author_cue_id(send)
+    let edit = send is .Edit { .. }
+    let line: Option<str> = .None
+    // After a missed revision nothing is changed until all is read again.
+    let ready = w.net.phase == .Live && link == w.link && !(edit && (w.net.resync || w.edit.is_some()))
+    if ready && w.net.role is .Some(role) { line = author_cue_line(send, role) }
+    let .Some(text) = line else { return author_cue_say(mut w, .Unsent { id }) }
+    if edit { w.edit = .Some(AuthorCueOut { id, until_ms: now_ms.saturating_add(CA_SEND_MS) }) } else { w.read = id }
+    if author_session_write(w.net, text) { return }
+    // Part of the line may have left, so an edit is in doubt.
+    let news: Vec<AuthorNews> = []
+    author_session_lost(mut w.net, now_ms, mut news)
+    author_cue_hear(mut w, news)
+}
+
+/// One turn, without waiting for answers. Call it every few milliseconds.
+priv fn author_cue_turn(mut w: AuthorCue, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let news: Vec<AuthorNews> = []
+    author_session_step(mut w.net, target, now_ms, mut news)
+    author_cue_hear(mut w, news)
+    // The page gives up by then, too, and has it in doubt.
+    let late = w.edit is .Some(out) && now_ms >= out.until_ms
+    if late { w.edit = .None }
+    let after: Vec<AuthorNews> = []
+    author_session_tend(mut w.net, w.edit.is_some(), now_ms, mut after)
+    author_cue_hear(mut w, after)
+}
+
+/// Takes what the page asks. False: the window is closing.
+priv fn author_cue_serve(mut w: AuthorCue, jobs: std.sync.Channel<AuthorCueJob>, now_ms: u64) -> bool needs { freemix.client.ClientTransport } {
+    if jobs.is_closed() { return false }
+    for _ in 0..AC_JOB_ROOM {
+        match jobs.try_recv() {
+            .Ok(job) => match job {
+                .Show { visible } => author_session_want(mut w.net, visible, now_ms),
+                .Refresh => if w.net.phase == .Idle { author_session_retry(mut w.net, now_ms) },
+                .Send { link, send } => author_cue_write(mut w, link, send, now_ms),
+            },
+            .Err(.Closed) => return false,
+            .Err(.Empty) => break,
+        }
+    }
+    true
+}
+
+/// Hands over what has room, in order. The rest waits.
+priv fn author_cue_publish(mut w: AuthorCue, frames: std.sync.Channel<AuthorCueNews>) {
+    while !w.waiting.is_empty() {
+        if frames.try_send(w.waiting[0].clone()) is .Err(_) { return }
+        w.waiting.drop_front(1)
+    }
+}
+
+/// Whether to go on waiting for the edit that is out. It asks nothing more and
+/// never connects again.
+priv fn author_cue_drain(mut w: AuthorCue, target: DeckTarget, until_ms: u64, now_ms: u64) -> bool needs { freemix.client.ClientTransport } {
+    if w.edit.is_none() || w.net.phase != .Live || now_ms >= until_ms { return false }
+    let news: Vec<AuthorNews> = []
+    author_session_step(mut w.net, target, now_ms, mut news)
+    author_cue_hear(mut w, news)
+    w.edit.is_some() && w.net.phase == .Live
+}
+
+priv fn AuthorCue.close(mut w: AuthorCue) needs { freemix.client.ClientTransport } {
+    author_session_close(mut w.net)
+    w.waiting = []
+}
+
+/// Owns the session until `jobs` is closed. Run it beside `outputs_worker`.
+/// Nothing that still waits when the window closes is sent.
+priv fn author_cue_worker(target: DeckTarget, jobs: std.sync.Channel<AuthorCueJob>, frames: std.sync.Channel<AuthorCueNews>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let w = new_author_cue()
+        defer w.close()
+        loop {
+            let now = std.sys.Clock.now() / 1_000_000
+            if !author_cue_serve(mut w, jobs, now) { break }
+            author_cue_turn(mut w, target, now)
+            author_cue_publish(mut w, frames)
+            let rest: i64 = if w.net.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch { _ => return }
+        }
+        let until = std.sys.Clock.now() / 1_000_000 + AS_DRAIN_MS
+        while author_cue_drain(mut w, target, until, std.sys.Clock.now() / 1_000_000) {
+            std.tasks.sleep(std.time.millis(4)) catch { _ => return }
+        }
+    }
+}
+
+// ---- The window's side ---------------------------------------------------
+
+/// What the window knows of the worker, beside its `CaMount`. Main thread.
+priv struct AuthorCuePort {
+    // The connection of the last event the page took.
+    link: u64 = 0
+    // What the worker was told.
+    told: bool = false
+}
+
+/// Call once per pass and before any press, also while another page is shown.
+/// `visible` is whether the Cue Editor is on screen.
+priv fn author_cue_pull(mut m: CaMount, mut port: AuthorCuePort, visible: bool, now_ms: u64, jobs: std.sync.Channel<AuthorCueJob>, frames: std.sync.Channel<AuthorCueNews>) {
+    while frames.try_recv() is .Ok(news) {
+        port.link = news.link
+        ca_mount_take(mut m, news.event, now_ms)
+    }
+    let wanted = visible || m.state.flight.is_some() || m.state.own.is_some()
+    if wanted != port.told && jobs.try_send(.Show { visible: wanted }) is .Ok(_) { port.told = wanted }
+}
+
+/// Hands over what `ca_turn` or `ca_pressed` returned. What finds no room is
+/// reported as not sent, and never waits.
+priv fn author_cue_send(mut m: CaMount, port: AuthorCuePort, send: Option<CaSend>, now_ms: u64, jobs: std.sync.Channel<AuthorCueJob>) {
+    let .Some(ready) = send else { return }
+    let id = author_cue_id(ready)
+    if jobs.try_send(.Send { link: port.link.clone(), send: ready.clone() }) is .Err(_) { ca_mount_take(mut m, .Unsent { id }, now_ms) }
+}
+
+/// Call after the worker has ended: drops events nobody took, and the page.
+priv fn author_cue_end(mut m: CaMount, mut port: AuthorCuePort, frames: std.sync.Channel<AuthorCueNews>, now_ms: u64) {
+    while frames.try_recv() is .Ok(_) {}
+    ca_mount_take(mut m, .Offline { problem: ca_fine() }, now_ms)
+    ca_blank(mut m.state)
+    port.link = 0
+    port.told = false
+}

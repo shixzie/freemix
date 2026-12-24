@@ -1,0 +1,481 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Grade page. Main thread only. The host builds it in an
+// empty page that fills the window, calls `grade_board_turn` once per pass and
+// gives it the tags from GB_FIRST to GB_LAST.
+//
+// Every fixed text is written "English / Español" and shown in one language.
+
+// A field, what it was last given, and the text in it when last looked at.
+priv struct GbCell { field: GbField, view: Ref, name: str, help: str, shown: str = "", typed: str = "" }
+
+priv struct GbButton { tag: i64, view: Ref, title: str, help: str, shown: str = "" }
+
+priv struct GradeBoardPane {
+    lang: freemix.ui.GuideLanguage = .En
+    summary: TextLine
+    places: Picker<u64>
+    buttons: Vec<GbButton>
+    cells: Vec<GbCell>
+    captions: Vec<VsCaption>
+    rows_range: TextLine
+    rows: Vec<VsLine>
+    // What the server holds for each value.
+    saved: Vec<TextLine>
+    target: TextLine
+    grades_range: TextLine
+    grades: Vec<VsLine>
+    luts_range: TextLine
+    luts: Vec<TextLine>
+    note: TextLine
+    hint: TextLine
+    // The picture and its scopes, in the place of the two lists.
+    picture: Ref
+    scopes: Ref
+    numbers: TextLine
+    status: TextLine
+    drawn: Option<u64> = .None
+    // What the menu was last painted with. Only a difference from this is the
+    // operator's doing.
+    place_shown: u64 = 0
+    fill: u64 = 0
+    spoken_in: Option<freemix.ui.GuideLanguage> = .None
+    painted: bool = false
+}
+
+priv const GB_PLACES_HELP: str = "Program and inputs, or the layers of a scene. / Programa y entradas, o las capas de una escena."
+
+/// The server's looks, in the order of `GRADE_DESK_PRESETS`.
+priv const GB_LOOK_NAMES: [str; 6] = ["Neutral / Neutro", "Warm / Cálido", "Cool / Frío", "Punchy / Intenso", "Faded / Apagado", "Black and white / Blanco y negro"]
+
+priv fn gb_field_name(field: GbField) -> str {
+    match field {
+        .Exposure => "Exposure, stops / Exposición, pasos",
+        .Contrast => "Contrast, percent / Contraste, por ciento",
+        .Saturation => "Saturation, percent / Saturación, por ciento",
+        .Temperature => "Temperature, kelvin / Temperatura, kelvin",
+        .Tint => "Tint, percent / Tinte, por ciento",
+        .Name => "Name of the library grade / Nombre en la biblioteca",
+        .Scene => "Number of a scene / Número de una escena",
+    }
+}
+
+priv fn gb_field_help(field: GbField) -> str {
+    match field {
+        .Exposure => "-4 to 4. Nothing is sent until you press Apply. / De -4 a 4. No se envía nada hasta que pulses Aplicar.",
+        .Contrast => "0 to 200, where 100 leaves the picture alone. / De 0 a 200; con 100 la imagen no cambia.",
+        .Saturation => "0 to 300, where 0 is black and white. / De 0 a 300; con 0 queda en blanco y negro.",
+        .Temperature => "2000 to 12000, where 6500 is neutral. Steps are about 5 kelvin; the last line shows what is sent. / De 2000 a 12000; 6500 es neutro. Va en pasos de unos 5 kelvin; la última línea muestra lo que se envía.",
+        .Tint => "-100 to 100, where 0 is neutral. / De -100 a 100; 0 es neutro.",
+        .Name => "For a new library grade, or to rename the chosen one. / Para un color nuevo, o para renombrar el elegido.",
+        .Scene => "Opens the layers of a scene that the menu does not list. / Abre las capas de una escena que el menú no muestra.",
+    }
+}
+
+priv fn gb_button(root: Ref, picks: Ref, mut out: Vec<GbButton>, title: str, help: str, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+    out.push(GbButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)), title: title.clone(), help: help.clone() })
+}
+
+priv fn gb_cell(root: Ref, mut out: Vec<GbCell>, field: GbField, x: f64, top: f64, w: f64) needs { OutputKit } {
+    out.push(GbCell { field, view: input_field(root, gb_field_name(field), gb_field_help(field), x, top, w), name: gb_field_name(field), help: gb_field_help(field) })
+}
+
+/// Builds the page inside `root`, which must fill the content view.
+priv fn build_grade_board_pane(root: Ref, picks: Ref) -> GradeBoardPane needs { OutputKit } {
+    let b: Vec<GbButton> = []
+    let c: Vec<GbCell> = []
+    let t: Vec<VsCaption> = []
+    let summary = text_line(root, 20.0, 66.0, 640.0, true)
+    let places = picker<u64>(root, "Place", "", 16.0, 88.0, 194.0)
+    gb_button(root, picks, mut b, "Apply / Aplicar", "Live. Press twice. Gives the target your draft. / En vivo. Pulsa dos veces. Da tu borrador al destino.", GB_APPLY, 210.0, 87.0, 92.0)
+    gb_button(root, picks, mut b, "Reload / Recargar", "Press twice. Drops your draft. / Pulsa dos veces. Descarta tu borrador.", GB_RELOAD, 298.0, 87.0, 92.0)
+    gb_button(root, picks, mut b, "Keep mine / Lo mío", "Keep your draft over another operator's grade. / Conservar tu borrador frente al color de otro.", GB_KEEP, 386.0, 87.0, 104.0)
+    vs_caption(root, mut t, "Scene no. / Escena n.º", 494.0, 92.0, 62.0)
+    gb_cell(root, mut c, .Scene, 558.0, 90.0, 50.0)
+    gb_button(root, picks, mut b, "Open / Abrir", "Open the scene with this number. / Abrir la escena con este número.", GB_SCENE, 608.0, 87.0, 58.0)
+
+    let rows_range = text_line(root, 20.0, 124.0, 150.0, true)
+    gb_button(root, picks, mut b, "Picture / Imagen", "Show the saved grade beside your draft, or the lists. Nothing changes on air. / Ver el color guardado junto a tu borrador, o las listas. Nada cambia al aire.", GP_OPEN, 172.0, 119.0, 102.0)
+    gb_button(root, picks, mut b, "Split / Partida", "Next view: split, saved, draft. / Vista siguiente: partida, guardado, borrador.", GP_SIDE, 15.0, 119.0, 130.0)
+    gb_button(root, picks, mut b, "◂", "Move the split to the left. / Mover la división a la izquierda.", GP_LESS, 272.0, 119.0, 40.0)
+    gb_button(root, picks, mut b, "▸", "Move the split to the right. / Mover la división a la derecha.", GP_MORE, 308.0, 119.0, 40.0)
+    let picture = kf_picture_view(root, GP_PICTURE_NAME, 20.0, 148.0, 288.0, 162.0)
+    let numbers = text_line(root, 20.0, 314.0, 326.0)
+    gb_button(root, picks, mut b, "‹", "Previous targets. / Destinos anteriores.", GB_ROWS_BACK, 272.0, 119.0, 40.0)
+    gb_button(root, picks, mut b, "›", "Next targets. / Destinos siguientes.", GB_ROWS_NEXT, 308.0, 119.0, 40.0)
+    let rows = vs_lines(root, picks, GB_ROW, GB_ROWS, 150.0)
+
+    let target = text_line(root, 356.0, 124.0, 308.0, true)
+    let captions: [str; 5] = ["Exposure / Exposición", "Contrast % / Contraste %", "Saturation % / Saturación %", "Temp. K / Temp. K", "Tint % / Tinte %"]
+    let saved: Vec<TextLine> = []
+    for i in 0..GB_PARAMS {
+        let y = 148.0 + i.to_f64() * 26.0
+        let name = gb_field_name(GB_FIELDS[i])
+        vs_caption(root, mut t, captions[i], 356.0, y + 2.0, 82.0)
+        gb_button(root, picks, mut b, "−", gb_both("Less: / Menos:", name), GB_LESS + i.to_i64(), 436.0, y - 3.0, 38.0)
+        gb_cell(root, mut c, GB_FIELDS[i], 474.0, y, 62.0)
+        gb_button(root, picks, mut b, "+", gb_both("More: / Más:", name), GB_MORE + i.to_i64(), 536.0, y - 3.0, 38.0)
+        gb_button(root, picks, mut b, "0", gb_both("Neutral: / Neutro:", name), GB_ZERO + i.to_i64(), 570.0, y - 3.0, 38.0)
+        saved.push(text_line(root, 612.0, y + 2.0, 54.0))
+    }
+    gb_button(root, picks, mut b, "Undo / Deshacer", "Undo the last change of the draft. / Deshacer el último cambio del borrador.", GB_UNDO, 352.0, 280.0, 106.0)
+    gb_button(root, picks, mut b, "Redo / Rehacer", "Make that change again. / Rehacer ese cambio.", GB_REDO, 456.0, 280.0, 106.0)
+    gb_button(root, picks, mut b, "Neutral / Neutro", "Make the draft neutral. / Dejar el borrador neutro.", GB_NEUTRAL, 560.0, 280.0, 106.0)
+    gb_button(root, picks, mut b, "Copy / Copiar", "Copy the draft for another target. / Copiar el borrador para otro destino.", GB_COPY, 352.0, 306.0, 106.0)
+    gb_button(root, picks, mut b, "Paste / Pegar", "Paste a copied grade into the draft. / Pegar en el borrador un color copiado.", GB_PASTE, 456.0, 306.0, 106.0)
+    gb_button(root, picks, mut b, "Grade off / Sin color", "Live. Press twice. Takes the grade off, or puts the last one back. / En vivo. Pulsa dos veces. Quita el color, o pone el último.", GB_BYPASS, 560.0, 306.0, 106.0)
+
+    gb_button(root, picks, mut b, "Store A / Guardar A", "Keep the draft in A, on this Mac. / Guardar el borrador en A, en este Mac.", GB_STORE_A, 15.0, 336.0, 110.0)
+    gb_button(root, picks, mut b, "Show A / Ver A", "Live. Press twice. Gives the target what is in A. / En vivo. Pulsa dos veces. Da al destino lo que hay en A.", GB_SHOW_A, 123.0, 336.0, 100.0)
+    gb_button(root, picks, mut b, "Store B / Guardar B", "Keep the draft in B, on this Mac. / Guardar el borrador en B, en este Mac.", GB_STORE_B, 236.0, 336.0, 110.0)
+    gb_button(root, picks, mut b, "Show B / Ver B", "Live. Press twice. Gives the target what is in B. / En vivo. Pulsa dos veces. Da al destino lo que hay en B.", GB_SHOW_B, 344.0, 336.0, 100.0)
+    for i in 0..GB_LOOKS {
+        gb_button(root, picks, mut b, GB_LOOK_NAMES[i], "Live. Press twice. Gives the target this look. / En vivo. Pulsa dos veces. Da este aspecto al destino.", GB_LOOK + i.to_i64(), 15.0 + i.to_f64() * 109.0, 366.0, 108.0)
+    }
+
+    let grades_range = text_line(root, 20.0, 404.0, 246.0, true)
+    let status = text_line(root, 20.0, 404.0, 240.0, true)
+    gb_button(root, picks, mut b, "Again / Otra vez", "Take the picture again. / Tomar la imagen otra vez.", GP_AGAIN, 258.0, 399.0, 92.0)
+    let scopes = kf_picture_view(root, GP_SCOPES_NAME, 20.0, 430.0, 320.0, 128.0)
+    gb_button(root, picks, mut b, "‹", "Previous library grades. / Colores anteriores.", GB_GRADES_BACK, 272.0, 399.0, 40.0)
+    gb_button(root, picks, mut b, "›", "Next library grades. / Colores siguientes.", GB_GRADES_NEXT, 308.0, 399.0, 40.0)
+    let grades = vs_lines(root, picks, GB_GRADE_ROW, GB_GRADE_ROWS, 430.0)
+    vs_caption(root, mut t, "Name / Nombre", 356.0, 404.0, 56.0)
+    gb_cell(root, mut c, .Name, 414.0, 402.0, 246.0)
+    gb_button(root, picks, mut b, "Add / Añadir", "Save the draft as a new library grade with this name. / Guardar el borrador en la biblioteca con este nombre.", GB_ADD, 352.0, 428.0, 106.0)
+    gb_button(root, picks, mut b, "Replace / Sustituir", "Press twice. Live where it is in use. Puts the draft in the chosen library grade. / Pulsa dos veces. En vivo donde se use. Pone el borrador en el color elegido.", GB_OVER, 456.0, 428.0, 106.0)
+    gb_button(root, picks, mut b, "Rename / Renombrar", "Give the chosen library grade this name. / Dar este nombre al color elegido.", GB_RENAME, 560.0, 428.0, 106.0)
+    gb_button(root, picks, mut b, "Use / Usar", "Live. Press twice. The target follows the chosen library grade. / En vivo. Pulsa dos veces. El destino sigue el color elegido.", GB_FOLLOW, 352.0, 454.0, 106.0)
+    gb_button(root, picks, mut b, "To draft / Al borrador", "Copy the chosen library grade into the draft. / Copiar al borrador el color elegido.", GB_LOAD, 456.0, 454.0, 106.0)
+    gb_button(root, picks, mut b, "Remove / Quitar", "Press twice. Only a grade that is not in use. / Pulsa dos veces. Solo un color que no esté en uso.", GB_REMOVE, 560.0, 454.0, 106.0)
+    let luts_range = text_line(root, 356.0, 490.0, 224.0, true)
+    gb_button(root, picks, mut b, "‹", "Previous LUTs. / LUT anteriores.", GB_LUTS_BACK, 590.0, 485.0, 40.0)
+    gb_button(root, picks, mut b, "›", "Next LUTs. / LUT siguientes.", GB_LUTS_NEXT, 626.0, 485.0, 40.0)
+    let luts: Vec<TextLine> = []
+    for i in 0..GB_LUT_ROWS { luts.push(text_line(root, 356.0, 514.0 + i.to_f64() * 20.0, 304.0)) }
+    let note = text_line(root, 20.0, 566.0, 640.0, true)
+    let hint = text_line(root, 20.0, 590.0, 640.0)
+    GradeBoardPane { summary, places, buttons: move b, cells: move c, captions: move t, rows_range, rows: move rows, saved: move saved, target,
+        grades_range, grades: move grades, luts_range, luts: move luts, note, hint, picture, scopes, numbers, status }
+}
+
+// Joins two texts language by language.
+priv fn gb_both(first: str, second: str) -> str { "${vs_say(first, .En)} ${vs_say(second, .En)} / ${vs_say(first, .Es)} ${vs_say(second, .Es)}" }
+
+// ---- Reading the controls --------------------------------------------------
+
+/// Takes what was typed and chosen since the last paint, so that the draft and
+/// the question about unsaved changes are never behind.
+priv fn grade_board_collect(mut p: GradeBoardPane, mut s: GbState) needs { OutputKit } {
+    if !p.painted { return }
+    // Fields first: they belong to the target that was painted.
+    for i in 0..p.cells.len() {
+        let text = exact_text(p.cells[i].view)
+        if text == p.cells[i].typed { continue }
+        let field = p.cells[i].field
+        // The text stays as it was typed, also "1.50" for 1.5.
+        if gb_type(mut s, field, text) { p.cells[i].shown = gb_field_text(s, field) }
+        p.cells[i].typed = move text
+    }
+    if selected(p.places) is .Some(scene) && scene != p.place_shown {
+        p.place_shown = scene
+        let _ = gb_open(mut s, scene)
+    }
+}
+
+/// Handles the tag of a pressed control or menu item from GB_FIRST to GB_LAST.
+/// `now` is in nanoseconds.
+priv fn grade_board_button(mut p: GradeBoardPane, mut s: GbState, tag: i64, now: u64) needs { OutputKit } {
+    grade_board_collect(mut p, mut s)
+    gb_press(mut s, tag, now)
+}
+
+// ---- Words ----------------------------------------------------------------
+
+priv fn grade_board_header(s: GbState, lang: freemix.ui.GuideLanguage) -> str {
+    let conflict = s.editor is .Some(e) && e.conflict
+    let state = if !s.online { "Offline / Sin conexión" } else if s.foreign { "Another show is open / Hay otro proyecto abierto" }
+        else if s.flight.is_some() { "Waiting for the server… / Esperando al servidor…" } else if conflict { "Changed by somebody else too / Cambiado también por otra persona" }
+        else if s.source.is_none() { "Reading… / Leyendo…" } else if gb_unsaved(s) { "Draft, not on the target / Borrador, no está en el destino" } else { "Up to date / Al día" }
+    "${vs_say("Grade / Color", lang)} · ${vs_say(state, lang)}"
+}
+
+/// What the page needs from the operator, or why it does not work.
+priv fn grade_board_hint(s: GbState, data: GbData, lang: freemix.ui.GuideLanguage) -> str {
+    if !data.online {
+        let why = if data.problem.is_empty() { "Connecting. / Conectando." } else { data.problem.clone() }
+        return vs_say(why, lang)
+    }
+    if !data.refusal.is_empty() { return vs_say(data.refusal, lang) }
+    if s.source is .Some(source) && source.missing { return vs_say("There is no such scene. Choose another place. / Esa escena no existe. Elige otro lugar.", lang) }
+    if s.foreign || s.gone || !s.bad.is_empty() || (s.editor is .Some(e) && (e.conflict || e.locked)) { return vs_say(gb_refusal(s, GB_APPLY), lang) }
+    if s.drafted { return "${vs_say("Draft, sent by Apply: / Borrador, lo envía Aplicar:", lang)} ${gb_draft_text(s.values, lang)}" }
+    if s.editor is .Some(e) && e.is_dirty() {
+        return vs_say("The saved grade cannot be drawn. Apply repairs it with the nearest values. / El color guardado no se puede dibujar. Aplicar lo repara con los valores más cercanos.", lang)
+    }
+    vs_say("Picture compares your draft without changing the show. / Imagen compara tu borrador sin cambiar el proyecto.", lang)
+}
+
+/// The values exactly as they would be sent.
+priv fn gb_draft_text(v: freemix.protocol.GradeDeskValues, lang: freemix.ui.GuideLanguage) -> str {
+    "${gb_value_text(.Exposure, v)} ${vs_say("stops / pasos", lang)} · ${vs_say("contrast / contraste", lang)} ${gb_value_text(.Contrast, v)} % · ${vs_say("saturation / saturación", lang)} ${gb_value_text(.Saturation, v)} % · ${gb_value_text(.Temperature, v)} K · ${vs_say("tint / tinte", lang)} ${gb_value_text(.Tint, v)} %"
+}
+
+/// What a target has now.
+priv fn gb_row_text(s: GbState, row: freemix.protocol.GradeDeskRow, lang: freemix.ui.GuideLanguage) -> str {
+    let out = if row.state is .Some(state) {
+        if state.library is .Some(id) {
+            if gb_grade_of(s, id) is .Some(grade) { "→ ${grade.name}" } else { vs_say("library grade missing / falta en la biblioteca", lang) }
+        } else { vs_say("own grade / color propio", lang) }
+    } else { vs_say("no grade / sin color", lang) }
+    if row.locked { "${vs_say("padlock / candado", lang)} · ${out}" } else { out }
+}
+
+priv fn gb_row_name(row: freemix.protocol.GradeDeskRow, lang: freemix.ui.GuideLanguage) -> str {
+    match row.target {
+        .Program => vs_say("Program / Programa", lang),
+        .Input { input } => "${input} · ${row.name}",
+        .Layer { .. } => row.name.clone(),
+    }
+}
+
+priv fn gb_grade_text(row: freemix.protocol.GradeDeskGrade, lang: freemix.ui.GuideLanguage) -> str {
+    let uses = if row.uses == 0 { vs_say("not in use / sin uso", lang) } else { "${vs_say("in use: / en uso:", lang)} ${row.uses}" }
+    let out = if row.values.drawable() { uses } else { "${vs_say("cannot be drawn / no se puede dibujar", lang)} · ${uses}" }
+    if row.locked { "${vs_say("padlock / candado", lang)} · ${out}" } else { out }
+}
+
+priv fn gb_lut_text(row: freemix.protocol.GradeDeskLut, lang: freemix.ui.GuideLanguage) -> str {
+    let kind = if row.cube { "${row.size}×${row.size}×${row.size}" } else { "${row.size} ${vs_say("per channel / por canal", lang)}" }
+    "${row.name} · ${kind}"
+}
+
+/// The title a button has now.
+priv fn gb_button_title(s: GbState, tag: i64, title: str) -> str {
+    if s.confirm == tag && tag != 0 { return "Sure? / ¿Seguro?" }
+    let stored: [bool; 2] = if s.editor is .Some(e) { [e.document.slots[0].is_some(), e.document.slots[1].is_some()] } else { [false, false] }
+    match tag {
+        GP_OPEN => if s.look.open { "Lists / Listas" } else { title.clone() },
+        GP_SIDE => gp_side_title(s.look.side),
+        GB_BYPASS => if s.editor is .Some(e) && e.is_bypassed() { "Grade on / Con color" } else { title.clone() },
+        GB_STORE_A => if stored[0] { "Store A ● / Guardar A ●" } else { title.clone() },
+        GB_STORE_B => if stored[1] { "Store B ● / Guardar B ●" } else { title.clone() },
+        _ => title.clone(),
+    }
+}
+
+// ---- Painting --------------------------------------------------------------
+
+/// The language of the page. It shows with the next pass.
+priv fn grade_board_language(mut p: GradeBoardPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+// Names and explanations that change only with the language.
+priv fn paint_grade_board_words(mut p: GradeBoardPane) needs { OutputKit } {
+    if p.spoken_in == .Some(p.lang) { return }
+    p.spoken_in = .Some(p.lang)
+    let lang = p.lang
+    for i in 0..p.captions.len() {
+        let text = vs_say(p.captions[i].text, lang)
+        put(mut p.captions[i].line, text)
+    }
+    for cell in p.cells {
+        OutputKit.speak(cell.view, words(vs_say(cell.name, lang)))
+        OutputKit.tip(cell.view, words(vs_say(cell.help, lang)))
+    }
+    for i in 0..p.buttons.len() {
+        OutputKit.tip(p.buttons[i].view, words(vs_say(p.buttons[i].help, lang)))
+        // Written with the title.
+        p.buttons[i].shown = ""
+    }
+    OutputKit.speak(p.picture, words(vs_say(GP_PICTURE_NAME, lang)))
+    OutputKit.speak(p.scopes, words(vs_say(GP_SCOPES_NAME, lang)))
+    OutputKit.tip(p.scopes, words(vs_say(GP_SCOPES_NAME, lang)))
+    OutputKit.speak(p.places.view, words(vs_say("Place / Lugar", lang)))
+    OutputKit.tip(p.places.view, words(vs_say(GB_PLACES_HELP, lang)))
+}
+
+priv fn paint_grade_board_buttons(mut p: GradeBoardPane, s: GbState) needs { OutputKit } {
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        let title = vs_say(gb_button_title(s, tag, p.buttons[i].title), p.lang)
+        let view = p.buttons[i].view
+        if p.buttons[i].shown != title {
+            OutputKit.title(view, words(title))
+            let help = vs_say(p.buttons[i].help, p.lang)
+            // A sign alone says nothing when read aloud.
+            let sign = (tag >= GB_ROWS_BACK && tag <= GB_LUTS_NEXT) || (tag >= GB_LESS && tag < GB_LOOK) || tag == GP_LESS || tag == GP_MORE
+            OutputKit.speak(view, words(if sign { help.clone() } else { "${title}. ${help}" }))
+            p.buttons[i].shown = move title
+        }
+        OutputKit.enable(view, gb_refusal(s, tag).is_empty())
+    }
+}
+
+priv fn paint_grade_board_rows(mut p: GradeBoardPane, s: GbState) needs { OutputKit } {
+    let lang = p.lang
+    let source = GbSource { scene: s.scene }
+    if s.source is .Some(read) { source = read.clone() }
+    let choose = vs_say("Choose / Elegir", lang)
+    let target: Option<freemix.protocol.GradeDeskTarget> = if s.editor is .Some(e) { Option.Some(e.target) } else { Option.None }
+    let chosen = vs_say(if s.gone { "This target left the show / Este destino ya no está" } else { "No target chosen / Ningún destino elegido" }, lang)
+    for row in source.rows { if target == .Some(row.target) { chosen = gb_row_name(row, lang) } }
+    tool_line(mut p.target, if s.editor.is_some() { "${chosen} · ${vs_say("saved at the right / guardado a la derecha", lang)}" } else { chosen })
+    // The picture stands where the lists are.
+    let open = s.look.open
+    put(mut p.rows_range, if open { "" } else { vs_range("Targets / Destinos", s.rows_page, GB_ROWS, source.rows.len(), lang) })
+    for i in 0..p.rows.len() {
+        let at = s.rows_page * GB_ROWS + i
+        if open || at >= source.rows.len() {
+            paint_vs_line(mut p.rows[i], "", "", "", "")
+            continue
+        }
+        let row = source.rows[at].clone()
+        let name = gb_row_name(row, lang)
+        let text = gb_row_text(s, row, lang)
+        paint_vs_line(mut p.rows[i], "${if target == .Some(row.target) { "▸ " } else { "" }}${at + 1}", "${choose} ${name}, ${text}", name, text)
+    }
+    put(mut p.grades_range, if open { "" } else { vs_range("Library / Biblioteca", s.grades_page, GB_GRADE_ROWS, source.grades.len(), lang) })
+    for i in 0..p.grades.len() {
+        let at = s.grades_page * GB_GRADE_ROWS + i
+        if open || at >= source.grades.len() {
+            paint_vs_line(mut p.grades[i], "", "", "", "")
+            continue
+        }
+        let row = source.grades[at].clone()
+        let text = gb_grade_text(row, lang)
+        paint_vs_line(mut p.grades[i], "${if row.grade == s.grade { "▸ " } else { "" }}${at + 1}", "${choose} ${row.name}, ${text}", row.name, text)
+    }
+    put(mut p.luts_range, vs_range("LUTs, list only / LUT, solo lista", s.luts_page, GB_LUT_ROWS, source.luts.len(), lang))
+    for i in 0..p.luts.len() {
+        let at = s.luts_page * GB_LUT_ROWS + i
+        tool_line(mut p.luts[i], if at < source.luts.len() { gb_lut_text(source.luts[at], lang) } else { "" })
+    }
+    for i in 0..p.saved.len() { tool_line(mut p.saved[i], gb_saved_text(s, GB_FIELDS[i])) }
+}
+
+priv fn paint_grade_board_places(mut p: GradeBoardPane, s: GbState, data: GbData) needs { OutputKit } {
+    let lang = p.lang
+    let rows: Vec<(u64, str)> = [(0u64, vs_say("Program and inputs / Programa y entradas", lang))].to_vec()
+    let listed = s.scene == 0
+    for row in data.choices {
+        if row.scene == s.scene { listed = true }
+        rows.push((row.scene, "${row.name}  (${row.scene})"))
+    }
+    // The open one stays listed while its row is missing.
+    if !listed { rows.push((s.scene, "${vs_say("Scene / Escena", lang)} ${s.scene}")) }
+    fill_picker(mut p.places, rows)
+    pick_value(p.places, s.scene)
+    p.place_shown = s.scene
+    OutputKit.enable(p.places.view, data.online && !s.foreign)
+}
+
+priv fn paint_grade_board_fields(mut p: GradeBoardPane, s: GbState) needs { OutputKit } {
+    let force = p.fill != s.fill
+    p.fill = s.fill
+    for i in 0..p.cells.len() {
+        let field = p.cells[i].field
+        OutputKit.enable(p.cells[i].view, gb_field_open(s, field))
+        // Text that means nothing yet is the operator's to finish.
+        if (s.bad.any { row => row.0 == field }) { continue }
+        let text = gb_field_text(s, field)
+        if !force && text == p.cells[i].shown { continue }
+        put_field(p.cells[i].view, text)
+        p.cells[i].typed = text.clone()
+        p.cells[i].shown = move text
+    }
+}
+
+// Hands a finished bitmap to AppKit, or takes the last one away.
+priv fn put_grade_picture(view: Ref, bitmap: [u8]) needs { OutputKit } {
+    let made: Option<Ref> = .None
+    if !bitmap.is_empty() {
+        let data = OutputKit.data(OutputKit.data_class(), bitmap, bitmap.len())
+        made = OutputKit.decode(OutputKit.alloc(OutputKit.image_class()), data)
+    }
+    OutputKit.set_image(view, made)
+    if made is .Some(one) { OutputKit.release(one) }
+}
+
+/// `shown` is false once the page is left: no picture stays behind it.
+priv fn paint_grade_picture(mut p: GradeBoardPane, s: GbState, shown: bool) needs { OutputKit } {
+    let open = shown && s.look.open
+    let serial: Option<u64> = if open && gp_shown(s).is_some() { Option.Some(s.look.sheet.serial) } else { Option.None }
+    if p.drawn != serial {
+        p.drawn = serial
+        if serial.is_some() {
+            put_grade_picture(p.picture, s.look.sheet.picture)
+            put_grade_picture(p.scopes, s.look.sheet.scopes)
+        } else {
+            OutputKit.set_image(p.picture, .None)
+            OutputKit.set_image(p.scopes, .None)
+        }
+    }
+    if !shown { return }
+    OutputKit.hide(p.picture, !open)
+    OutputKit.hide(p.scopes, !open)
+    for row in p.buttons {
+        match row.tag {
+            GB_ROWS_BACK | GB_ROWS_NEXT | GB_GRADES_BACK | GB_GRADES_NEXT => OutputKit.hide(row.view, open),
+            GP_SIDE | GP_LESS | GP_MORE | GP_AGAIN => OutputKit.hide(row.view, !open),
+            _ => {},
+        }
+    }
+    tool_line(mut p.numbers, gp_numbers(s, p.lang))
+    tool_line(mut p.status, gp_status(s, p.lang))
+}
+
+/// Paints the page. `now` is in nanoseconds.
+priv fn paint_grade_board(mut p: GradeBoardPane, mut s: GbState, data: GbData, now: u64) needs { OutputKit } {
+    if s.confirm != 0 && now >= s.confirm_until {
+        // The question is over, and so is the sentence that asked it.
+        s.confirm = 0
+        s.note = ""
+    }
+    paint_grade_board_words(mut p)
+    tool_line(mut p.summary, grade_board_header(s, p.lang))
+    paint_grade_board_places(mut p, s, data)
+    paint_grade_board_rows(mut p, s)
+    paint_grade_board_fields(mut p, s)
+    paint_grade_board_buttons(mut p, s)
+    paint_grade_picture(mut p, s, true)
+    tool_line(mut p.note, vs_say(s.note, p.lang))
+    tool_line(mut p.hint, grade_board_hint(s, data, p.lang))
+    p.painted = true
+}
+
+// ---- For the window --------------------------------------------------------
+
+/// The whole page, once per pass of the window's loop, also while another page
+/// is shown: a command that is out is followed to its end. `now` is in
+/// nanoseconds. It reads and paints controls only when `shown`.
+priv fn grade_board_turn(mut pane: GradeBoardPane, mut port: GradeBoardPort, shown: bool, now: u64,
+    jobs: std.sync.Channel<GbJob>, frames: std.sync.Channel<GbFrame>) needs { OutputKit } {
+    while frames.try_recv() is .Ok(frame) { grade_board_port_take(mut port, frame) }
+    if shown { grade_board_collect(mut pane, mut port.state) }
+    gb_sync(mut port.state, port.data)
+    if shown { paint_grade_board(mut pane, mut port.state, port.data, now) } else if pane.drawn.is_some() { paint_grade_picture(mut pane, port.state, false) }
+    let visible = shown || port.state.flight.is_some()
+    if visible != port.told && jobs.try_send(.Show { visible }) is .Ok(_) { port.told = visible }
+    let wish = gp_wish(port.state, shown)
+    if wish != port.looked && jobs.try_send(.Look { wish }) is .Ok(_) { port.looked = wish }
+    let .Some(made) = gb_next(mut port.state) else { return }
+    let job = grade_board_port_job(port, made)
+    if jobs.try_send(job.clone()) is .Err(_) { grade_board_port_unsent(mut port, job) }
+}
+
+/// The menu of the page, without key equivalents: the window owns those.
+priv fn grade_board_menu(lang: freemix.ui.GuideLanguage) -> Vec<MenuRow> {
+    let rows: [(str, i64); 24] = [("Apply Grade… / Aplicar color…", GB_APPLY), ("Reload Grade… / Recargar color…", GB_RELOAD), ("Keep My Grade / Conservar mi color", GB_KEEP),
+        ("Undo in Draft / Deshacer en el borrador", GB_UNDO), ("Redo in Draft / Rehacer en el borrador", GB_REDO), ("Neutral Draft / Borrador neutro", GB_NEUTRAL),
+        ("Copy Grade / Copiar color", GB_COPY), ("Paste Grade / Pegar color", GB_PASTE), ("Grade On or Off… / Poner o quitar color…", GB_BYPASS),
+        ("Store Draft in A / Guardar borrador en A", GB_STORE_A), ("Store Draft in B / Guardar borrador en B", GB_STORE_B),
+        ("Show A… / Ver A…", GB_SHOW_A), ("Show B… / Ver B…", GB_SHOW_B), ("Add Draft to Library / Añadir borrador a la biblioteca", GB_ADD),
+        ("Replace Library Grade… / Sustituir color de la biblioteca…", GB_OVER), ("Rename Library Grade / Renombrar color de la biblioteca", GB_RENAME),
+        ("Use Library Grade… / Usar color de la biblioteca…", GB_FOLLOW), ("Library Grade to Draft / Color de la biblioteca al borrador", GB_LOAD),
+        ("Remove Library Grade… / Quitar color de la biblioteca…", GB_REMOVE), ("Grade Picture or Lists / Imagen del color o listas", GP_OPEN),
+        ("Next Grade View / Vista siguiente del color", GP_SIDE), ("Split Left / División a la izquierda", GP_LESS), ("Split Right / División a la derecha", GP_MORE),
+        ("Take Grade Picture Again / Tomar otra vez la imagen", GP_AGAIN)]
+    let out: Vec<MenuRow> = []
+    for row in rows { out.push(menu_row(vs_say(row.0, lang), row.1)) }
+    out
+}

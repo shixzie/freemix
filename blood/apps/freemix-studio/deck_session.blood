@@ -441,6 +441,7 @@ priv fn deck_label(action: DeckAction) -> str {
         },
         .Reel(op) => match op {
             .Set { spec } => "Save reel ${spec.id}",
+            .Edit { edit } => "Edit reel ${edit.reel}",
             .Delete { reel } => "Delete reel ${reel}",
             .Export { job, reel, .. } => "Queue export ${job} of reel ${reel}",
             .CancelExport { job } => "Cancel export ${job}",

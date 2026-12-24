@@ -1,0 +1,76 @@
+namespace freemix_studio_main
+
+// What the authoring pages say on the wire, by the shared codec alone. That
+// codec checks the version, the size, the IDs, the content, and that a command
+// names a revision.
+//
+// `None` never says why: a codec error can repeat what was typed, such as
+// title text. Roles are not on the wire. The sessions of Grade, Triggers and
+// Templates check the role and the revision just before they ask for a line.
+
+/// The line of one client message, or `None` if the codec refuses it.
+priv fn author_line(message: freemix.protocol.ClientMessage) -> Option<str> {
+    let line = freemix.protocol.encode_client_line(message) catch { _ => return .None }
+    .Some(line)
+}
+
+/// The line of a command. `id` returns in its result, and `key` is what the
+/// server knows a repeat by.
+priv fn author_order(id: str, key: str, revision: u64, payload: freemix.protocol.CommandPayload) -> Option<str> {
+    author_line(.Command(freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: key.clone(),
+        expected_revision: .Some(revision), deadline_ms: .None, payload: payload.clone(),
+    }))
+}
+
+/// The valid server message in a line that has `tag` somewhere. The session
+/// decodes every other line itself, so snapshots are not decoded twice. The
+/// tag can also stand in someone's text, so look at the variant as well.
+priv fn author_heard(line: str, tag: str) -> Option<freemix.protocol.ServerMessage> {
+    if !line.contains("\"${tag}\"") { return .None }
+    let message = freemix.protocol.decode_server_line(line) catch { _ => return .None }
+    .Some(message)
+}
+
+priv layer GradeWireLive: GradeWire {
+    fn ask(request: freemix.protocol.GradeDeskRequest) -> Option<str> { author_line(.GradeDeskRequest(request.clone())) }
+    fn order(id: str, revision: u64, command: freemix.protocol.GradeDeskCommand) -> Option<str> {
+        author_order(id, id, revision, .Grade { operation: command.clone() })
+    }
+    fn answer(line: str) -> Option<freemix.protocol.GradeDeskMessage> {
+        let .Some(message) = author_heard(line, "GradeDesk") else { return .None }
+        if message is .GradeDesk(page) { .Some(page.clone()) } else { .None }
+    }
+    fn look(request: freemix.protocol.GradePreviewRequest) -> Option<str> { author_line(.GradePreviewRequest(request.clone())) }
+    fn part(line: str) -> Option<freemix.protocol.GradePreviewPart> {
+        let .Some(message) = author_heard(line, "GradePreviewPart") else { return .None }
+        if message is .GradePreviewPart(part) { .Some(part.clone()) } else { .None }
+    }
+}
+
+/// Arming is an `ask`. It names the revision and the server itself.
+priv layer TriggerWireLive: TriggerWire {
+    fn ask(request: freemix.protocol.TriggerEditRequest) -> Option<str> { author_line(.TriggerEditRequest(request.clone())) }
+    fn order(id: str, key: str, revision: u64, command: freemix.protocol.TriggerEditCommand) -> Option<str> {
+        author_order(id, key, revision, .TriggerEdit { operation: command.clone() })
+    }
+    fn answer(line: str) -> Option<freemix.protocol.TriggerEditMessage> {
+        let .Some(message) = author_heard(line, "TriggerEdit") else { return .None }
+        if message is .TriggerEdit(page) { .Some(page.clone()) } else { .None }
+    }
+}
+
+priv layer TemplateWireLive: TemplateWire {
+    fn ask(request: freemix.protocol.TitleDesignRequest) -> Option<str> { author_line(.TitleDesignRequest(request.clone())) }
+    fn order(id: str, revision: u64, command: freemix.protocol.TitleDesignCommand) -> Option<str> {
+        author_order(id, id, revision, .TitleDesign { operation: command.clone() })
+    }
+    fn answer(line: str) -> Option<freemix.protocol.TitleDesignMessage> {
+        let .Some(message) = author_heard(line, "TitleDesign") else { return .None }
+        if message is .TitleDesign(page) { .Some(page.clone()) } else { .None }
+    }
+}
+
+/// All that the three workers need besides the host's services. Without it
+/// Triggers and Templates fall back to layers that send nothing.
+priv bundle AuthorWires = { GradeWireLive, TriggerWireLive, TemplateWireLive }

@@ -1,0 +1,429 @@
+namespace freemix_studio_main
+
+// The picture of the Grade page: the chosen target with its saved grade and
+// with the draft, and the scopes of both. The server draws a still of its own;
+// asking for one changes nothing in the show.
+//
+// `GpDesk` belongs to the session's worker, which assembles, decodes and paints
+// everything. The page gets finished bitmaps and only hands them to AppKit.
+
+/// Lists or picture in the left half of the page.
+priv const GP_OPEN: i64 = 2281
+/// Split, before or after.
+priv const GP_SIDE: i64 = 2282
+/// Move the split.
+priv const GP_LESS: i64 = 2283
+priv const GP_MORE: i64 = 2284
+priv const GP_AGAIN: i64 = 2285
+
+// Two pixels to a point, as Studio's Macs have.
+priv const GP_WIDTH: u16 = 480
+priv const GP_HEIGHT: u16 = 270
+priv const GP_SCOPES_W: u64 = 640
+priv const GP_SCOPES_H: u64 = 256
+priv const GP_WAVE_W: u64 = 184
+/// Where the waveform of the draft and the vectorscope begin.
+priv const GP_AFTER_X: u64 = 190
+priv const GP_CHROMA_X: u64 = 384
+
+/// Least time between two questions, and the time after which a picture that
+/// is still right is taken again, because the target moves.
+priv const GP_GAP_MS: u64 = 250
+priv const GP_REFRESH_MS: u64 = 2_000
+priv const GP_WAIT_MS: u64 = 5_000
+priv const GP_RETRY_MS: u64 = 500
+priv const GP_STEP: u32 = 100
+
+@derive(Copy, Eq, Show)
+priv enum GpSide { Split, Before, After }
+
+/// What the page wants to see.
+@derive(Copy, Eq, Show)
+priv struct GpWish {
+    target: freemix.protocol.GradeDeskTarget
+    values: freemix.protocol.GradeDeskValues
+    /// The reading that the page shows. Another one can hold another grade.
+    stamp: u64
+    /// Counts the presses of Again.
+    again: u64 = 0
+    side: GpSide = .Split
+    /// Thousandths of the width that show the saved grade.
+    split: u32 = 500
+}
+
+/// What the page shows. Bitmaps are empty when there is no picture.
+@derive(Eq, Show)
+priv struct GpSheet {
+    /// Changes with every bitmap.
+    serial: u64 = 0
+    head: Option<freemix.protocol.GradePreviewHead> = .None
+    picture: Vec<u8> = []
+    scopes: Vec<u8> = []
+    /// Why there is no picture, or none of the draft as it is now.
+    problem: str = ""
+}
+
+/// The page's own part.
+@derive(Eq, Show)
+priv struct GpLook {
+    open: bool = false
+    side: GpSide = .Split
+    split: u32 = 500
+    again: u64 = 0
+    sheet: GpSheet = GpSheet {}
+}
+
+priv struct GpAsk { id: str, wish: GpWish, at: u64, join: freemix.protocol.GradePreviewAssembly }
+
+/// The worker's part.
+priv struct GpDesk {
+    wish: Option<GpWish> = .None
+    ask: Option<GpAsk> = .None
+    due: bool = false
+    /// The server refused for good; only another wish asks again.
+    stopped: bool = false
+    not_before: u64 = 0
+    refresh_at: u64 = 0
+    // Both pictures, decoded, one above the other.
+    pixels: Vec<u8> = []
+    sheet: GpSheet = GpSheet {}
+    changed: bool = false
+}
+
+// ---- The worker ------------------------------------------------------------
+
+priv fn gp_same_question(a: GpWish, b: GpWish) -> bool {
+    a.target == b.target && a.values == b.values && a.stamp == b.stamp && a.again == b.again
+}
+
+// The serial goes on, so that the page never keeps a bitmap that is gone.
+priv fn gp_drop(mut d: GpDesk) {
+    d.pixels = []
+    if d.sheet.head.is_none() && d.sheet.problem.is_empty() { return }
+    d.sheet = GpSheet { serial: d.sheet.serial + 1 }
+    d.changed = true
+}
+
+/// Follows the page. `None` while the picture is not on screen: then nothing is
+/// asked and nothing is kept.
+priv fn gp_want(mut d: GpDesk, wish: Option<GpWish>) {
+    if d.wish == wish { return }
+    let .Some(next) = wish else {
+        d.wish = .None
+        d.ask = .None
+        d.due = false
+        gp_drop(mut d)
+        return
+    }
+    let other = true
+    let fresh = true
+    if d.wish is .Some(old) {
+        other = old.target != next.target
+        fresh = !gp_same_question(old, next)
+    }
+    d.wish = .Some(next)
+    if other {
+        // An answer about the target before is not waited for.
+        d.ask = .None
+        gp_drop(mut d)
+    }
+    if !fresh { return gp_paint(mut d) }
+    d.due = true
+    d.stopped = false
+    if !d.sheet.problem.is_empty() {
+        d.sheet.problem = ""
+        d.changed = true
+    }
+}
+
+/// The connection is gone, and with it whatever was out.
+priv fn gp_offline(mut d: GpDesk) {
+    d.ask = .None
+    d.due = d.wish.is_some()
+    d.stopped = false
+    gp_drop(mut d)
+}
+
+/// The next question, if one is due. One is out at a time.
+priv fn gp_next(mut d: GpDesk, server: freemix.protocol.ServerIdentity, id: str, now_ms: u64) -> Option<freemix.protocol.GradePreviewRequest> {
+    let .Some(wish) = d.wish else { return .None }
+    let late = d.ask is .Some(ask) && now_ms.saturating_sub(ask.at) >= GP_WAIT_MS
+    if late {
+        d.ask = .None
+        d.due = true
+        d.not_before = now_ms.saturating_add(GP_RETRY_MS)
+        gp_problem(mut d, "The server did not send the picture. / El servidor no envió la imagen.")
+    }
+    if d.stopped || d.ask.is_some() || now_ms < d.not_before || (!d.due && now_ms < d.refresh_at) { return .None }
+    let request = freemix.protocol.GradePreviewRequest {
+        request_id: id.clone(), target: wish.target, values: wish.values, size: freemix.protocol.GradePreviewBox { width: GP_WIDTH, height: GP_HEIGHT },
+    }
+    d.ask = .Some(GpAsk { id: id.clone(), wish, at: now_ms, join: freemix.protocol.GradePreviewAssembly.new(request, server) })
+    d.due = false
+    d.not_before = now_ms.saturating_add(GP_GAP_MS)
+    .Some(request)
+}
+
+priv fn gp_problem(mut d: GpDesk, why: str) {
+    if d.sheet.problem == why { return }
+    d.sheet.problem = why.clone()
+    d.changed = true
+}
+
+/// Asking again would not help.
+priv fn gp_stop(mut d: GpDesk, why: str) {
+    d.ask = .None
+    d.stopped = true
+    gp_drop(mut d)
+    gp_problem(mut d, why)
+}
+
+priv fn gp_take(mut d: GpDesk, part: freemix.protocol.GradePreviewPart, now_ms: u64) {
+    let .Some(found) = d.ask.take() else { return }
+    let ask = move found
+    if !ask.join.expects(part) {
+        d.ask = .Some(move ask)
+        return
+    }
+    let added = try ask.join.add(part)
+    let whole: Option<freemix.protocol.GradePreviewPicture> = .None
+    match move added {
+        .Ok(.None) => {
+            d.ask = .Some(move ask)
+            return
+        }
+        .Ok(.Some(picture)) => { whole = .Some(move picture) }
+        .Err(_) => {}
+    }
+    if whole is .Some(picture) && gp_decode(picture) is .Some(pixels) {
+        d.refresh_at = now_ms.saturating_add(GP_REFRESH_MS)
+        d.pixels = move pixels
+        d.sheet.head = .Some(picture.head)
+        d.sheet.scopes = gp_scopes_bitmap(picture.scopes)
+        d.sheet.problem = ""
+        return gp_paint(mut d)
+    }
+    d.due = true
+    d.not_before = now_ms.saturating_add(GP_RETRY_MS)
+    gp_problem(mut d, "The picture arrived damaged. / La imagen llegó dañada.")
+}
+
+/// What a refusal means. The server's own words are for logs.
+priv fn gp_reason(code: str) -> str {
+    match code {
+        "permission_denied" => "This picture can show title fields that your role may not see. / Esta imagen puede mostrar campos de títulos que tu rol no puede ver.",
+        "not_found" => "This target left the show. / Este destino ya no está en el proyecto.",
+        "invalid_command" => "The saved grade cannot be drawn. / El color guardado no se puede dibujar.",
+        "resource_exhausted" => "This target is too complex for a picture here. / Este destino es demasiado complejo para verlo aquí.",
+        "unavailable" => "This server cannot draw grade pictures. / Este servidor no puede dibujar el color.",
+        _ => "The picture could not be drawn. / No se pudo dibujar la imagen.",
+    }
+}
+
+/// False: the refusal is about something else.
+priv fn gp_refused(mut d: GpDesk, id: str, code: str, retryable: bool, now_ms: u64) -> bool {
+    let ours = d.ask is .Some(ask) && ask.id == id
+    if !ours { return false }
+    if !retryable {
+        gp_stop(mut d, gp_reason(code))
+        return true
+    }
+    d.ask = .None
+    d.due = true
+    d.not_before = now_ms.saturating_add(GP_RETRY_MS)
+    // Being busy passes by itself. A target without a picture may not, and its
+    // last one says nothing about now.
+    if code == "unavailable" {
+        gp_drop(mut d)
+        gp_problem(mut d, "This target has no picture now. / Este destino no tiene imagen ahora.")
+    } else if code == "revision_conflict" { gp_drop(mut d) }
+    true
+}
+
+// ---- Pixels, on the worker --------------------------------------------------
+
+priv fn gp_decode(picture: freemix.protocol.GradePreviewPicture) -> Option<Vec<u8>> {
+    let w = picture.head.width.to_u64()
+    let h = picture.head.height.to_u64() * 2
+    let pixels = image.decode(picture.png, image.Caps { max_pixels: w * h }) catch { _ => return .None }
+    if pixels.w.to_u64() != w || pixels.h.to_u64() != h || pixels.pixels.len() != w * h * 4 { return .None }
+    .Some(move pixels.pixels)
+}
+
+/// The saved grade left of the cut and the draft right of it, with a line.
+priv fn gp_compose(both: [u8], w: u64, h: u64, side: GpSide, split: u32) -> Vec<u8> {
+    let cut = match side { .Before => w, .After => 0, .Split => w * std.num.min(split, 1_000).to_u64() / 1_000 }
+    let below = w * h * 4
+    let out: Vec<u8> = Vec.with_capacity<u8>(below)
+    for y in 0..h {
+        for x in 0..w {
+            if side == .Split && x + 1 >= cut && x <= cut {
+                for _ in 0..4 { out.push(255) }
+                continue
+            }
+            let at = (y * w + x) * 4 + (if x < cut { 0u64 } else { below })
+            for n in 0..3 { out.push(both[at + n]) }
+            out.push(255)
+        }
+    }
+    out
+}
+
+priv fn gp_bitmap(move pixels: Vec<u8>, w: u64, h: u64) -> Vec<u8> {
+    let made = image.bmp_encode(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move pixels }) catch { _ => return [] }
+    made
+}
+
+priv fn gp_paint(mut d: GpDesk) {
+    let .Some(head) = d.sheet.head else { return }
+    let .Some(wish) = d.wish else { return }
+    let w = head.width.to_u64()
+    let h = head.height.to_u64()
+    d.sheet.picture = gp_bitmap(gp_compose(d.pixels, w, h, wish.side, wish.split), w, h)
+    d.sheet.serial += 1
+    d.changed = true
+}
+
+/// U and V codes of a colour in BT.709 video, as the server's scope has them.
+priv fn gp_chroma_code(r: f64, g: f64, b: f64) -> (f64, f64) {
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    (128.0 + 224.0 * (b - y) / 1.8556, 128.0 + 224.0 * (r - y) / 1.5748)
+}
+
+priv fn gp_dot(mut pixels: Vec<u8>, x: u64, y: u64, ink: (u8, u8, u8)) {
+    if x >= GP_SCOPES_W || y >= GP_SCOPES_H { return }
+    let at = (y * GP_SCOPES_W + x) * 4
+    pixels[at] = std.num.max(pixels[at], ink.0)
+    pixels[at + 1] = std.num.max(pixels[at + 1], ink.1)
+    pixels[at + 2] = std.num.max(pixels[at + 2], ink.2)
+}
+
+priv fn gp_dim(ink: (u8, u8, u8), level: u8) -> (u8, u8, u8) {
+    let by = level.to_u64()
+    ((ink.0.to_u64() * by / 255).to_u8(), (ink.1.to_u64() * by / 255).to_u8(), (ink.2.to_u64() * by / 255).to_u8())
+}
+
+/// Waveform before, waveform after, and both on one vectorscope. One row or
+/// column is one 8-bit code, so the lines stand exactly where the codes are.
+priv fn gp_scopes_pixels(scopes: [u8]) -> Vec<u8> {
+    let half = freemix.protocol.GRADE_PREVIEW_SCOPE_BYTES
+    if scopes.len() != half * 2 { return [] }
+    let columns = freemix.protocol.GRADE_PREVIEW_COLUMNS
+    let levels = freemix.protocol.GRADE_PREVIEW_LEVELS
+    let side = freemix.protocol.GRADE_PREVIEW_CHROMA
+    let pixels: Vec<u8> = Vec.filled(GP_SCOPES_W * GP_SCOPES_H * 4, 0u8)
+    for i in 0..GP_SCOPES_W * GP_SCOPES_H { pixels[i * 4 + 3] = 255 }
+    let inks: [(u8, u8, u8); 2] = [KF_KEY_INK, KF_CURVE_INK]
+    let lefts: [u64; 2] = [0, GP_AFTER_X]
+    for n in 0..2 {
+        // Black, middle and white of video luma.
+        for code in [16u64, 126, 235] { for x in 0..GP_WAVE_W { gp_dot(mut pixels, lefts[n] + x, 255 - code, KF_LINE_INK) } }
+        for y in 0..GP_SCOPES_H {
+            let level = (255 - y) * levels / 256
+            for x in 0..GP_WAVE_W {
+                let bright = scopes[n * half + level * columns + x * columns / GP_WAVE_W]
+                if bright > 0 { gp_dot(mut pixels, lefts[n] + x, y, gp_dim(inks[n], bright)) }
+            }
+        }
+        let from = n * half + columns * levels
+        for y in 0..256u64 {
+            for x in 0..256u64 {
+                let bright = scopes[from + (255 - y) * side / 256 * side + x * side / 256]
+                if bright > 0 { gp_dot(mut pixels, GP_CHROMA_X + x, y, gp_dim(inks[n], bright)) }
+            }
+        }
+    }
+    // No colour in the middle, and boxes where 75 percent colour bars stand.
+    for i in 0..13u64 {
+        gp_dot(mut pixels, GP_CHROMA_X + 122 + i, 127, KF_PICK_INK)
+        gp_dot(mut pixels, GP_CHROMA_X + 128, 121 + i, KF_PICK_INK)
+    }
+    let bars: [(f64, f64, f64); 6] = [(0.75, 0.0, 0.0), (0.75, 0.75, 0.0), (0.0, 0.75, 0.0), (0.0, 0.75, 0.75), (0.0, 0.0, 0.75), (0.75, 0.0, 0.75)]
+    for bar in bars {
+        let code = gp_chroma_code(bar.0, bar.1, bar.2)
+        let x = std.f64.round(code.0).to_u64()
+        let y = 255 - std.f64.round(code.1).to_u64()
+        for i in 0..9u64 {
+            gp_dot(mut pixels, GP_CHROMA_X + x + i - 4, y - 4, KF_PICK_INK)
+            gp_dot(mut pixels, GP_CHROMA_X + x + i - 4, y + 4, KF_PICK_INK)
+            gp_dot(mut pixels, GP_CHROMA_X + x - 4, y + i - 4, KF_PICK_INK)
+            gp_dot(mut pixels, GP_CHROMA_X + x + 4, y + i - 4, KF_PICK_INK)
+        }
+    }
+    pixels
+}
+
+priv fn gp_scopes_bitmap(scopes: [u8]) -> Vec<u8> {
+    let pixels = gp_scopes_pixels(scopes)
+    if pixels.is_empty() { return [] }
+    gp_bitmap(move pixels, GP_SCOPES_W, GP_SCOPES_H)
+}
+
+// ---- The page ---------------------------------------------------------------
+
+/// What the session should show now. `shown`: the page is on screen.
+priv fn gp_wish(s: GbState, shown: bool) -> Option<GpWish> {
+    if !shown || !s.look.open || !s.online || s.foreign || s.gone { return .None }
+    let .Some(e) = s.editor else { return .None }
+    let .Some(source) = s.source else { return .None }
+    .Some(GpWish { target: e.target, values: s.values, stamp: source.stamp, again: s.look.again, side: s.look.side, split: s.look.split })
+}
+
+/// Why a control of the picture is off, or "".
+priv fn gp_refusal(s: GbState, tag: i64) -> str {
+    if tag == GP_OPEN { return "" }
+    if !s.look.open { return "Show the picture first. / Muestra antes la imagen." }
+    let last = "The split is at the edge. / La división está en el borde."
+    match tag {
+        GP_LESS | GP_MORE if s.look.side != .Split => "Choose the split picture first. / Elige antes la imagen dividida.",
+        GP_LESS => if s.look.split == 0 { last } else { "" },
+        GP_MORE => if s.look.split >= 1_000 { last } else { "" },
+        _ => "",
+    }
+}
+
+/// Only what is shown on this Mac changes. `gb_press` has asked `gp_refusal`.
+priv fn gp_press(mut s: GbState, tag: i64) {
+    match tag {
+        GP_OPEN => { s.look.open = !s.look.open }
+        GP_SIDE => { s.look.side = match s.look.side { .Split => .Before, .Before => .After, .After => .Split } }
+        GP_LESS => { s.look.split = s.look.split.saturating_sub(GP_STEP) }
+        GP_MORE => { s.look.split = std.num.min(s.look.split + GP_STEP, 1_000) }
+        _ => { s.look.again += 1 }
+    }
+}
+
+/// The picture of the chosen target, or `None` if there is none to show.
+priv fn gp_shown(s: GbState) -> Option<freemix.protocol.GradePreviewHead> {
+    if !s.look.open { return .None }
+    let .Some(head) = s.look.sheet.head else { return .None }
+    let ours = s.editor is .Some(e) && e.target == head.target
+    if ours { .Some(head) } else { .None }
+}
+
+priv fn gp_side_title(side: GpSide) -> str {
+    match side { .Split => "Split / Partida", .Before => "Saved / Guardado", .After => "Draft / Borrador" }
+}
+
+/// One line over the scopes: what the picture is, or why there is none.
+priv fn gp_status(s: GbState, lang: freemix.ui.GuideLanguage) -> str {
+    if !s.look.open { return "" }
+    if !s.look.sheet.problem.is_empty() { return vs_say(s.look.sheet.problem, lang) }
+    if s.editor.is_none() { return vs_say(GB_CHOOSE, lang) }
+    let .Some(head) = gp_shown(s) else { return vs_say("Drawing… / Dibujando…", lang) }
+    if head.values != s.values { return vs_say("Drawing the draft… / Dibujando el borrador…", lang) }
+    if head.approximate { return vs_say("Close: the show uses linear light / Aproximada: luz lineal", lang) }
+    vs_say(if head.graded { "Saved | draft, still / Guardado | borrador, fija" } else { "No grade | draft, still / Sin color | borrador, fija" }, lang)
+}
+
+/// The numbers of the scopes: lowest and highest luma code, and what clips.
+priv fn gp_numbers(s: GbState, lang: freemix.ui.GuideLanguage) -> str {
+    let .Some(head) = gp_shown(s) else { return "" }
+    let a = head.before
+    let b = head.after
+    if a.samples == 0 || b.samples == 0 { return vs_say("Nothing visible to measure / Nada visible que medir", lang) }
+    "Y ${a.low}–${a.high} → ${b.low}–${b.high} · ${vs_say("clip / satura", lang)} ${designer_decimal(a.clipped.to_i64(), 1)} → ${designer_decimal(b.clipped.to_i64(), 1)} %"
+}
+
+priv const GP_PICTURE_NAME: str = "Saved grade at the left, draft at the right / Color guardado a la izquierda, borrador a la derecha"
+priv const GP_SCOPES_NAME: str = "Waveform of the saved grade, waveform of the draft, and vectorscope. BT.709 video: lines at codes 16, 126 and 235, boxes at 75 percent bars. The saved grade is white, the draft is blue. / Forma de onda del color guardado, la del borrador y vectorscopio. Vídeo BT.709: líneas en los códigos 16, 126 y 235, cuadros en las barras del 75 por ciento. El color guardado es blanco, el borrador es azul."

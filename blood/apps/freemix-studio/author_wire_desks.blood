@@ -1,0 +1,112 @@
+namespace freemix_studio_main
+
+// Overlays and the Cue Editor make typed records and leave the lines to the
+// session that carries them. This is the way between the two, for whoever owns
+// that session. `role` is the one its present handshake granted, so a record
+// made under an earlier role does not leave.
+//
+// The session's own duties stay with it: the handshake, heartbeats, and a new
+// snapshot after a `DurableGap`, a missed revision or another server.
+
+// ---- Overlays ------------------------------------------------------------
+
+/// The line to write, once. `None`: report `author_overlay_unsent`.
+priv fn author_overlay_line(tell: OverlayBoardTell, role: freemix.protocol.Role) -> Option<str> {
+    match tell {
+        .Ask(request) => {
+            if !freemix.protocol.overlay_desk_readable(role, false) { return .None }
+            author_line(.OverlayDeskRequest(request.clone()))
+        }
+        .Command { id, key, revision, operation } => {
+            if !operation.operation.allowed(role, false) { return .None }
+            author_order(id, key, revision, .OverlayDesk { operation })
+        }
+    }
+}
+
+/// Nothing of this record was written. A line that broke off is another case:
+/// then the connection is lost, and `overlay_board_lost` says so.
+priv fn author_overlay_unsent(mut link: OverlayBoardLink, tell: OverlayBoardTell, now_ms: u64) {
+    match tell {
+        .Ask(request) => { let _ = overlay_board_error(mut link, request.request_id, "permission_denied", false, now_ms) }
+        .Command { id, .. } => {
+            let ours = link.sent is .Some(sent) && sent.id == id
+            if ours { ob_link_settle(mut link, .Unsent) }
+        }
+    }
+}
+
+/// Hands over what the session heard. True: it was for this page alone. Call
+/// it for a durable batch only after the session took the batch whole.
+priv fn author_overlay_heard(mut link: OverlayBoardLink, frame: freemix.client.InboundFrame, now_ms: u64) -> bool {
+    match frame {
+        .CommandResult(result) => {
+            if overlay_board_result(mut link, result, now_ms) { return true }
+            // The host refuses a read with a result, too.
+            if result is .Rejected { id, code, retryable, .. } { return overlay_board_error(mut link, id, code, retryable, now_ms) }
+            false
+        }
+        .Server(message) => match message {
+            .OverlayDesk(page) => {
+                overlay_board_receive(mut link, page, now_ms)
+                true
+            }
+            .DurableEventBatch(batch) => {
+                overlay_board_commit(mut link, batch)
+                false
+            }
+            .Error(error) => {
+                let .Some(id) = error.request_id.clone() else { return false }
+                overlay_board_error(mut link, id, error.error.code, error.error.retryable, now_ms)
+            }
+            _ => false,
+        },
+    }
+}
+
+// ---- Cue Editor ----------------------------------------------------------
+
+/// The line to write, once. `None`: report `CaEvent.Unsent` with
+/// `author_cue_id`. Only editors get past this, also with the public rows.
+priv fn author_cue_line(send: CaSend, role: freemix.protocol.Role) -> Option<str> {
+    if !freemix.protocol.cue_edit_allows(role, false) { return .None }
+    match send {
+        .Desk(request) => author_line(.CueDeskRequest(request.clone())),
+        .Sheet(request) => author_line(.CueEditRequest(request.clone())),
+        .Edit { id, key, revision, command } => author_order(id, key, revision, .CueEdit { operation: command.clone() }),
+    }
+}
+
+/// The ID that the answer to this message will have.
+priv fn author_cue_id(send: CaSend) -> str {
+    match send {
+        .Desk(request) => request.request_id.clone(),
+        .Sheet(request) => request.request_id.clone(),
+        .Edit { id, .. } => id.clone(),
+    }
+}
+
+/// What the page is told of a record, if anything. It drops answers to others
+/// by their ID. A batch counts only from `server`, the one of the handshake.
+priv fn author_cue_event(frame: freemix.client.InboundFrame, server: freemix.protocol.ServerIdentity, role: freemix.protocol.Role) -> Option<CaEvent> {
+    match frame {
+        .CommandResult(result) => {
+            // The page takes a result for an edit's. `ca_link_id` names reads so.
+            if result is .Rejected { id, code, .. } && id.contains("-cue-read-") { return .Some(.Error { id: id.clone(), code: code.clone() }) }
+            .Some(.Result(result.clone()))
+        }
+        .Server(message) => match message {
+            .CueDesk(page) => .Some(.Desk(page.clone())),
+            .CueEdit(page) => if page.safe_for(role, false) { .Some(.Sheet(page.clone())) } else { .None },
+            .DurableEventBatch(batch) => {
+                if batch.cursor.server != server { return .None }
+                .Some(.Changed { revision: batch.cursor.revision, kinds: batch.events.map { event => event.event_type.clone() } })
+            }
+            .Error(error) => {
+                let .Some(id) = error.request_id.clone() else { return .None }
+                .Some(.Error { id, code: error.error.code.clone() })
+            }
+            _ => .None,
+        },
+    }
+}

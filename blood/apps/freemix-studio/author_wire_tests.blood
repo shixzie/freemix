@@ -1,0 +1,204 @@
+namespace freemix_studio_main
+
+// The authoring lines against the codec that the daemon reads and writes with.
+// No transport, session or window.
+
+priv fn awst_command(line: str) -> freemix.protocol.CommandMessage fails { freemix.protocol.WireError } {
+    match freemix.protocol.decode_client_line(line)? {
+        .Command(command) => command,
+        _ => fail freemix.protocol.WireError.InvalidStructure { detail: "not a command" },
+    }
+}
+
+/// The command that must be in a line made with these.
+priv fn awst_order(id: str, key: str, revision: u64, payload: freemix.protocol.CommandPayload) -> freemix.protocol.CommandMessage {
+    freemix.protocol.CommandMessage { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: key.clone(),
+        expected_revision: .Some(revision), deadline_ms: .None, payload: payload.clone() }
+}
+
+priv fn awst_line(message: freemix.protocol.ServerMessage) -> str fails { freemix.protocol.WireError } { freemix.protocol.encode_server_line(message)? }
+
+priv fn awst_grade(id: str = "run1-grade-2") -> freemix.protocol.GradeDeskMessage {
+    freemix.protocol.GradeDeskMessage { request_id: id.clone(), server: td_server(), revision: 5, reply: .UnknownScene { scene: 4 } }
+}
+
+priv fn awst_trigger() -> freemix.protocol.TriggerEditMessage {
+    freemix.protocol.TriggerEditMessage { request_id: "run1-trigger-read-1", server: td_server(), revision: 5, reply: .Sheet { sheet: tbt_sheet([tbt_rule(1), tbt_rule(2)]) } }
+}
+
+priv fn awst_design() -> freemix.protocol.TitleDesignMessage {
+    freemix.protocol.TitleDesignMessage { request_id: "run1-template-1", server: td_server(), input: input_wire(5), revision: 5,
+        reply: .Elements { offset: 0, rows: [tplt_element(1, 0, 0, 0, tplt_shape())] } }
+}
+
+priv fn awst_overlay(operation: freemix.protocol.OverlayDeskOperation) -> OverlayBoardTell {
+    let channel = freemix.protocol.WireOverlayChannelId { number: 2 }
+    .Command { id: "a-r3", key: "a", revision: 6, operation: freemix.protocol.OverlayDeskCommand { channel, operation } }
+}
+
+priv fn awst_refused(id: str) -> freemix.protocol.CommandResult {
+    .Rejected { id: id.clone(), code: "conflict", message: "local-secret detail", fields: [], current_revision: 5, retryable: false, reason: .None }
+}
+
+test "author wire studio: grades travel by the shared codec with one ID and their revision" {
+    provide { AuthorWires } {
+        let request = freemix.protocol.GradeDeskRequest { request_id: "run1-grade-2", query: freemix.protocol.GradeDeskQuery { part: .Layers { scene: 4 }, offset: 0 } }
+        let .Some(ask) = GradeWire.ask(request) else { assert false; return }
+        assert freemix.protocol.decode_client_line(ask)? == .GradeDeskRequest(request.clone())
+        let command = freemix.protocol.GradeDeskCommand { operation: .Use { target: .Input { input: 2 }, grade: 7 } }
+        let .Some(order) = GradeWire.order("run1-grade-3", 41, command) else { assert false; return }
+        assert awst_command(order)? == awst_order("run1-grade-3", "run1-grade-3", 41, .Grade { operation: command.clone() })
+        assert GradeWire.answer(awst_line(.GradeDesk(awst_grade()))?) == .Some(awst_grade())
+        // What the desk refuses has no line.
+        request.query.part = .Layers { scene: 0 }
+        assert GradeWire.ask(request).is_none()
+        assert GradeWire.order("run1-grade-4", 41, freemix.protocol.GradeDeskCommand { operation: .Use { target: .Program, grade: 0 } }).is_none()
+        assert GradeWire.order("two words", 41, command).is_none() && GradeWire.order("", 41, command).is_none()
+    }
+}
+
+test "author wire studio: a repeated trigger edit keeps its key, and arming names all that was read" {
+    provide { AuthorWires } {
+        let arm = freemix.protocol.TriggerEditRequest { request_id: "run1-trigger-live-1",
+            action: .Arm { input: 2, generation: 4, fingerprint: 9, revision: 5, server: td_server() } }
+        let .Some(ask) = TriggerWire.ask(arm) else { assert false; return }
+        assert freemix.protocol.decode_client_line(ask)? == .TriggerEditRequest(arm.clone())
+        let command = freemix.protocol.TriggerEditCommand { input: 2, generation: 4, fingerprint: 9, operation: .Add { rule: tbt_rule(3), index: .None } }
+        let .Some(first) = TriggerWire.order("run1-trigger-1", "run1-trigger-1", 5, command) else { assert false; return }
+        let .Some(again) = TriggerWire.order("run1-trigger-1-r8", "run1-trigger-1", 5, command) else { assert false; return }
+        assert awst_command(first)? == awst_order("run1-trigger-1", "run1-trigger-1", 5, .TriggerEdit { operation: command.clone() })
+        assert awst_command(again)? == awst_order("run1-trigger-1-r8", "run1-trigger-1", 5, .TriggerEdit { operation: command.clone() })
+        assert TriggerWire.order("run1-trigger-2", "", 5, command).is_none()
+        command.input = 0
+        assert TriggerWire.order("run1-trigger-2", "run1-trigger-2", 5, command).is_none()
+        let line = awst_line(.TriggerEdit(awst_trigger()))?
+        assert TriggerWire.answer(line) == .Some(awst_trigger())
+        // Rules that are not those of the fingerprint.
+        assert line.contains("\"shortcut\":3") && TriggerWire.answer(line.replace("\"shortcut\":3", "\"shortcut\":4")).is_none()
+    }
+}
+
+test "author wire studio: title designs travel by the shared codec with one ID and their revision" {
+    provide { AuthorWires } {
+        let request = freemix.protocol.TitleDesignRequest { request_id: "run1-template-1",
+            query: freemix.protocol.TitleDesignQuery { input: input_wire(5), part: .Elements, offset: 2, at: .Some(5) } }
+        let .Some(ask) = TemplateWire.ask(request) else { assert false; return }
+        assert freemix.protocol.decode_client_line(ask)? == .TitleDesignRequest(request.clone())
+        request.query.at = .None
+        assert TemplateWire.ask(request).is_none()
+        let command: freemix.protocol.TitleDesignCommand = .Edit { input: input_wire(5), edits: [.Rename { name: "Größe \"A\"" }] }
+        let .Some(order) = TemplateWire.order("run1-template-2", 5, command) else { assert false; return }
+        assert awst_command(order)? == awst_order("run1-template-2", "run1-template-2", 5, .TitleDesign { operation: command.clone() })
+        assert TemplateWire.order("run1-template-3", 5, .Edit { input: input_wire(5), edits: [] }).is_none()
+        assert TemplateWire.answer(awst_line(.TitleDesign(awst_design()))?) == .Some(awst_design())
+    }
+}
+
+test "author wire studio: only a whole and valid answer of the page's own desk is taken" {
+    provide { AuthorWires } {
+        let grade = awst_line(.GradeDesk(awst_grade()))?
+        let trigger = awst_line(.TriggerEdit(awst_trigger()))?
+        let design = awst_line(.TitleDesign(awst_design()))?
+        assert GradeWire.answer(trigger).is_none() && GradeWire.answer(design).is_none()
+        assert TriggerWire.answer(grade).is_none() && TriggerWire.answer(design).is_none()
+        assert TemplateWire.answer(grade).is_none() && TemplateWire.answer(trigger).is_none()
+        // The tag as somebody's text.
+        let told = freemix.protocol.StructuredError.new("internal", "GradeDesk", false)
+        let error = awst_line(.Error(freemix.protocol.ErrorMessage { request_id: .Some("GradeDesk"), current_revision: .Some(5), error: told }))?
+        assert error.contains("\"GradeDesk\"") && GradeWire.answer(error).is_none()
+        let asked = freemix.protocol.GradeDeskRequest { request_id: "GradeDesk", query: freemix.protocol.GradeDeskQuery { part: .Library, offset: 0 } }
+        let .Some(own) = GradeWire.ask(asked) else { assert false; return }
+        assert GradeWire.answer(own).is_none()
+        assert GradeWire.answer("${std.json.encode(awst_grade())}\n").is_none() && GradeWire.answer("").is_none()
+        assert GradeWire.answer("${grade[0..grade.len() - 1]}").is_none() && GradeWire.answer("${grade}${grade}").is_none()
+        assert GradeWire.answer(grade.replace("\"scene\":4", "\"scene\":0")).is_none()
+        assert GradeWire.answer(grade.replace("run1-grade-2", "")).is_none()
+        // The ID comes back as it is. Whose it is, the session decides.
+        assert GradeWire.answer(awst_line(.GradeDesk(awst_grade("other")))?) == .Some(awst_grade("other"))
+    }
+}
+
+test "author wire studio: the lines that DSP and Media Lists make are the shared ones" {
+    let strip = freemix.protocol.DspDeskRequest { request_id: "a", query: freemix.protocol.DspDeskQuery { input: input_wire(5) } }
+    assert dsp_wire_ask(strip) == author_line(.DspDeskRequest(strip.clone())) && dsp_wire_ask(strip).is_some()
+    let bypass = freemix.protocol.DspDeskCommand { input: input_wire(5), generation: 3, fingerprint: 70, operation: .Bypass { bypass: true } }
+    assert dsp_wire_edit("a-r1", "a", 5, bypass) == author_order("a-r1", "a", 5, .Dsp { operation: bypass.clone() }) && dsp_wire_edit("a-r1", "a", 5, bypass).is_some()
+    let rack = freemix.protocol.DspDeskState { input: input_wire(5), name: "Desk", generation: 3, fingerprint: 70, locked: false, switched_live: false,
+        rack: freemix.protocol.DspDeskRack.neutral() }
+    let heard = freemix.protocol.DspDeskMessage { request_id: "a", server: td_server(), revision: 5, state: rack }
+    assert dsp_wire_answer(awst_line(.DspDesk(heard.clone()))?) == .Some(heard.clone())
+    let items = freemix.protocol.ListEditRequest { request_id: "a", part: .Items { input: 4, search: "opening \"night\"" }, offset: 16, at: .Some(5) }
+    assert lb_wire_ask(items) == author_line(.ListEditRequest(items.clone())) && lb_wire_ask(items).is_some()
+    let select = freemix.protocol.ListEditCommand { input: 4, operation: .Select { item: 1 } }
+    assert lb_wire_edit("a-r1", "a", 5, select) == author_order("a-r1", "a", 5, .ListEdit { operation: select.clone() }) && lb_wire_edit("a-r1", "a", 5, select).is_some()
+    let none = freemix.protocol.ListEditMessage { request_id: "a", server: td_server(), revision: 5, reply: .NoList { input: 4 } }
+    assert lb_wire_answer(awst_line(.ListEdit(none.clone()))?) == .Some(none.clone())
+}
+
+test "author wire studio: overlay records leave only under a role that may send them" {
+    let request = freemix.protocol.OverlayDeskRequest { request_id: "a", query: freemix.protocol.OverlayDeskQuery { part: .Channels, offset: 0 } }
+    let .Some(ask) = author_overlay_line(.Ask(request.clone()), .Graphics) else { assert false; return }
+    assert freemix.protocol.decode_client_line(ask)? == .OverlayDeskRequest(request.clone())
+    assert author_overlay_line(.Ask(request.clone()), .Viewer).is_none() && author_overlay_line(.Ask(request.clone()), .Audio).is_none()
+    let off = awst_overlay(.Off { cut: true })
+    let operation = freemix.protocol.OverlayDeskCommand { channel: freemix.protocol.WireOverlayChannelId { number: 2 }, operation: .Off { cut: true } }
+    let .Some(line) = author_overlay_line(off, .Operator) else { assert false; return }
+    assert awst_command(line)? == awst_order("a-r3", "a", 6, .OverlayDesk { operation })
+    let slow = awst_overlay(.Transition { kind: .Fade, duration_frames: 25 })
+    // Playing is the operator's, and settings are the editor's.
+    assert author_overlay_line(off, .Graphics).is_none() && author_overlay_line(slow, .Operator).is_none()
+    assert author_overlay_line(slow, .Graphics).is_some() && author_overlay_line(slow, .Admin).is_some()
+    assert author_overlay_line(awst_overlay(.Transition { kind: .Fade, duration_frames: 0 }), .Admin).is_none()
+}
+
+test "author wire studio: the overlay page hears of its own records, and what was not written is not in doubt" {
+    let link = new_overlay_board_link("run1")?
+    overlay_board_job(mut link, .Show { visible: true })
+    overlay_board_connected(mut link, td_server(), 5, .Operator)
+    let .Some(.Ask(request)) = overlay_board_next(mut link, 1_000) else { assert false; return }
+    // A refused read comes back as an error or as a result.
+    assert !author_overlay_heard(mut link, .CommandResult(awst_refused("other")), 1_010) && link.sync.problem().is_empty()
+    assert author_overlay_heard(mut link, .CommandResult(awst_refused(request.request_id)), 1_020) && !link.sync.problem().is_empty()
+    assert !ob_read_problem(link.sync.problem()).en.contains("local-secret")
+    let off = awst_overlay(.Off { cut: true })
+    let sent = ObSent { token: 9, id: "a-r3", settings: false, until_ms: 9_000 }
+    link.sent = .Some(sent)
+    author_overlay_unsent(mut link, off, 1_030)
+    assert !overlay_board_busy(link) && link.answers.any { row => row.token == 9 && row.outcome == .Unsent }
+    // Everybody else needs the batch as well.
+    assert !author_overlay_heard(mut link, .Server(td_program(6, 2)), 1_040) && link.revision == 6
+}
+
+test "author wire studio: cue records keep ID, key and revision, for editors only" {
+    let index: CaSend = .Desk(freemix.protocol.CueDeskRequest { request_id: "run1-cue-read-1", query: .Index })
+    let sheet: CaSend = .Sheet(freemix.protocol.CueEditRequest { request_id: "run1-cue-read-2", list: 3, first: 4 })
+    let command: freemix.protocol.CueEditCommand = .Rename { list: 3, name: "Open" }
+    let edit: CaSend = .Edit { id: "run1-cue-repeat-3", key: "run1-cue-edit-1", revision: 5, command: command.clone() }
+    let .Some(first) = author_cue_line(index, .Graphics) else { assert false; return }
+    let .Some(second) = author_cue_line(sheet, .Admin) else { assert false; return }
+    let .Some(third) = author_cue_line(edit, .Graphics) else { assert false; return }
+    assert freemix.protocol.decode_client_line(first)? == .CueDeskRequest(freemix.protocol.CueDeskRequest { request_id: author_cue_id(index), query: .Index })
+    assert freemix.protocol.decode_client_line(second)? == .CueEditRequest(freemix.protocol.CueEditRequest { request_id: author_cue_id(sheet), list: 3, first: 4 })
+    assert awst_command(third)? == awst_order(author_cue_id(edit), "run1-cue-edit-1", 5, .CueEdit { operation: command.clone() })
+    for role in [freemix.protocol.Role.Viewer, .Audio, .Replay, .Operator] {
+        assert author_cue_line(index, role).is_none() && author_cue_line(sheet, role).is_none() && author_cue_line(edit, role).is_none()
+    }
+    assert author_cue_line(.Edit { id: "a", key: "a", revision: 5, command: .Remove { list: 0 } }, .Admin).is_none()
+}
+
+test "author wire studio: the cue page hears typed events of its own server" {
+    let page = freemix.protocol.CueEditMessage { request_id: "run1-cue-read-2", server: td_server(), revision: 5, reply: .Unknown { list: 3 } }
+    let frame = freemix.client.decode_inbound_line(awst_line(.CueEdit(page.clone()))?)?
+    assert author_cue_event(frame, td_server(), .Graphics) is .Some(.Sheet(heard)) && heard == page
+    assert author_cue_event(frame, td_server(), .Operator).is_none()
+    let batch = freemix.client.decode_inbound_line(awst_line(td_program(6, 2))?)?
+    assert author_cue_event(batch, td_server(), .Admin) is .Some(.Changed { revision, kinds }) && revision == 6 && kinds.len() == 1 && kinds[0] == "desired_switcher"
+    let other = td_server()
+    other.state_epoch += 1
+    assert author_cue_event(batch, other, .Admin).is_none()
+    // An edit's refusal stays a result, and a read's is an error.
+    let edit = freemix.client.decode_inbound_line(freemix.client.encode_command_result_line(awst_refused("run1-cue-edit-1"))?)?
+    assert author_cue_event(edit, td_server(), .Admin) is .Some(.Result(result)) && result == awst_refused("run1-cue-edit-1")
+    let read = freemix.client.decode_inbound_line(freemix.client.encode_command_result_line(awst_refused("run1-cue-read-2"))?)?
+    assert author_cue_event(read, td_server(), .Admin) is .Some(.Error { id, code }) && id == "run1-cue-read-2" && code == "conflict"
+}

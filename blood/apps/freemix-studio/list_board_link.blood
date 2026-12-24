@@ -1,0 +1,832 @@
+namespace freemix_studio_main
+
+// The control session of the Media Lists page. It has a connection of its own,
+// like Plugins: the other sessions do not carry addresses of files. The worker
+// owns the socket and what was read; the main thread owns the page.
+//
+// Every request is written at most once. An edit's key comes from its token,
+// so a repeat that the operator asks for carries the first key and revision,
+// and the server answers with the first receipt. Nothing here says or keeps a
+// line, the credential or a message of the server.
+
+/// Shorter than the page's own limit, so that the page hears it from here.
+priv const LBL_SEND_MS: u64 = 8_000
+/// An unanswered or failed read is asked again after this long.
+priv const LBL_ASK_MS: u64 = 2_000
+// Playing has no event, and neither has a file that was measured.
+priv const LBL_POLL_MS: u64 = 500
+/// After the server said that it has no media lists.
+priv const LBL_REST_MS: u64 = 5_000
+/// Connecting stops after this many failures, until Refresh.
+priv const LBL_ATTEMPTS: u64 = 8
+/// Room in the channels between the page and its worker.
+priv const LIST_BOARD_JOB_ROOM: u64 = 8
+priv const LIST_BOARD_FRAME_ROOM: u64 = 2
+
+// A search that finds nothing: the answer has the clock without the rows.
+priv const LBL_NO_ROWS: str = "|clock| |only|"
+
+/// From the window to the worker.
+@derive(Eq)
+priv enum LbJob {
+    /// Whether the page is on screen or waits for an answer. Only then is a
+    /// connection made.
+    Show { visible: bool }
+    /// The input that the page shows.
+    Focus { input: u64 }
+    /// Read everything again, and connect again if that had stopped.
+    Refresh
+    /// `epoch` is that of the picture the request was made on.
+    Send { epoch: u64, operation: LbOperation }
+}
+
+@derive(Eq)
+priv struct LbReply { token: u64, outcome: LbOutcome }
+
+/// From the worker to the window. The answers belong to `data.epoch`.
+priv struct LbFrame { data: LbData, answers: Vec<LbReply> = [] }
+
+priv struct LblSent { token: u64, id: str, until_ms: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum LblWhat { Lists, Items, Clock }
+
+priv struct LblAsk { id: str, what: LblWhat, at_ms: u64 }
+
+// The index of lists, read in pages of one revision.
+priv struct LblIndex { revision: Option<u64> = .None, rows: Vec<freemix.protocol.ListEditSummary> = [], whole: bool = false }
+
+priv struct LbLink {
+    nonce: str
+    phase: KsPhase = .Idle
+    // Counts the connections that were live and broke.
+    epoch: u64 = 1
+    role: Option<freemix.protocol.Role> = .None
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    wanted: bool = false
+    hidden_at: u64 = 0
+    stopped: bool = false
+    attempts: u64 = 0
+    retry_at: u64 = 0
+    began_at: u64 = 0
+    heard_at: u64 = 0
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    // The one that the readings are from.
+    known: Option<freemix.protocol.ServerIdentity> = .None
+    revision: u64 = 0
+    serial: u64 = 0
+    // Names changed, or a change was missed. Only a new handshake helps.
+    resync: bool = false
+    synced_at: u64 = 0
+    inputs: Vec<(u64, str)> = []
+
+    // Readings older than this no longer hold.
+    due: u64 = 0
+    stamp: u64 = 0
+    // What must be read before anything is current.
+    lists_old: bool = true
+    items_old: bool = true
+    // The rows still hold, but something in them can be told better.
+    refresh: bool = false
+    focus: u64 = 0
+    lists: Option<Vec<freemix.protocol.ListEditSummary>> = .None
+    view: Option<freemix.ui.ListEditDesk> = .None
+    plain: bool = false
+    // Readings under way.
+    index: LblIndex = LblIndex {}
+    desk: Option<freemix.ui.ListEditDesk> = .None
+    ask: Option<LblAsk> = .None
+    ask_at: u64 = 0
+    poll_at: u64 = 0
+    // Since when a whole reading waits for the events before it.
+    ahead_at: Option<u64> = .None
+
+    // An edit, and the one read that the page asks for itself.
+    sent: Option<LblSent> = .None
+    export: Option<LblSent> = .None
+    last_token: u64 = 0
+    // The revision that the edit with `last_token` named, for its repeat.
+    last_revision: u64 = 0
+    // Kept until the window took them.
+    answers: Vec<LbReply> = []
+    changed: bool = true
+    // The transport keeps every sent line for inspection. A live session drops
+    // them at once, because the first one is the credential.
+    scrub: bool = true
+}
+
+/// `nonce` must be unique per process: it begins every retry key.
+priv fn new_list_board_link(nonce: str) -> LbLink { LbLink { nonce: nonce.clone() } }
+
+priv fn lbl_report(mut s: LbLink, token: u64, outcome: LbOutcome) {
+    s.answers.push(LbReply { token, outcome: outcome.clone() })
+    s.changed = true
+}
+
+// ---- Connection ----------------------------------------------------------
+
+priv fn lbl_write(s: LbLink, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+// What was read may no longer be true. `revision` is 0 when it is not known.
+priv fn lbl_stale(mut s: LbLink, revision: u64) {
+    s.due = std.num.max(s.due, revision)
+    s.stamp += 1
+    s.lists_old = true
+    s.items_old = true
+    lbl_restart(mut s)
+    s.changed = true
+}
+
+priv fn lbl_restart(mut s: LbLink) {
+    s.index = LblIndex {}
+    s.desk = .None
+    s.ask = .None
+    s.ask_at = 0
+    s.ahead_at = .None
+}
+
+/// `stop`: trying again by itself would not help.
+priv fn lbl_offline(mut s: LbLink, why: freemix.ui.GuideText, now_ms: u64, stop: bool = false) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    // The new epoch tells the page that what was out is uncertain. A resync
+    // that fails counts too: `synced_at` is only cleared here.
+    if s.phase == .Live || s.synced_at != 0 { s.epoch += 1 }
+    s.phase = .Idle
+    s.synced_at = 0
+    s.role = .None
+    s.server = .None
+    s.known = .None
+    s.resync = false
+    s.sent = .None
+    s.export = .None
+    s.answers = []
+    s.lists = .None
+    s.view = .None
+    s.plain = false
+    s.due = 0
+    lbl_stale(mut s, 0)
+    s.attempts += 1
+    s.stopped = stop || s.attempts >= LBL_ATTEMPTS
+    s.retry_at = now_ms.saturating_add(500 * (1u64 << std.num.min(s.attempts, 5).to_u32()))
+    s.problem = if s.stopped && !stop { lb_text("${why.en} Press Refresh to try again.", "${why.es} Pulsa Leer para reintentar.") } else { why.clone() }
+}
+
+priv fn lbl_lost(mut s: LbLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    lbl_offline(mut s, lb_text("The control connection was lost.", "Se perdió la conexión de control."), now_ms)
+}
+
+priv fn lbl_greet(mut s: LbLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.phase = .Greeting
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    s.server = .None
+    // The control protocol is plaintext. Checked again where the credential
+    // leaves, whoever made the target.
+    if (try DeckTarget.open(target.endpoint, target.token)).is_err() {
+        return lbl_offline(mut s, lb_text("Media lists work only over local control.", "Las listas de medios solo funcionan con control local."), now_ms, true)
+    }
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() {
+        return lbl_offline(mut s, lb_text("The server's control port is unreachable.", "No se alcanza el puerto de control del servidor."), now_ms)
+    }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+    })) catch { _ => return lbl_offline(mut s, lb_text("Invalid handshake.", "Conexión no válida."), now_ms, true) }
+    if !lbl_write(s, "Bearer ${target.token}\n") || !lbl_write(s, hello) { lbl_lost(mut s, now_ms) }
+}
+
+/// Advances the session without waiting for answers. Call it every few
+/// milliseconds.
+priv fn list_board_link_step(mut s: LbLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase == .Idle {
+        if !s.wanted || s.stopped || now_ms < s.retry_at { return }
+        lbl_greet(mut s, target, now_ms)
+    }
+    for _ in 0..KS_LINES {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch { _ => return lbl_lost(mut s, now_ms) }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            lbl_accept(mut s, text, now_ms)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            // The daemon closes a session with a bad credential without a reply.
+            if s.phase == .Greeting && s.server.is_none() && s.synced_at == 0 {
+                return lbl_offline(mut s, lb_text("The server refused the control credential.", "El servidor rechazó la credencial de control."), now_ms, true)
+            }
+            return lbl_offline(mut s, lb_text("The server closed the media list session.", "El servidor cerró la sesión de listas de medios."), now_ms)
+        }
+        break
+    }
+    if s.phase == .Idle { return }
+    if now_ms.saturating_sub(s.heard_at) >= KS_SILENCE_MS || (s.phase == .Greeting && now_ms.saturating_sub(s.began_at) >= KS_GREET_MS) {
+        return lbl_offline(mut s, lb_text("The server stopped responding.", "El servidor no responde."), now_ms)
+    }
+    if s.phase != .Live { return }
+    let late = s.sent is .Some(sent) && now_ms >= sent.until_ms
+    if late { lbl_settle(mut s, .Unknown) }
+    let overdue = s.export is .Some(asked) && now_ms >= asked.until_ms
+    if overdue { lbl_exported(mut s, .Unknown) }
+    if s.sent.is_some() || s.export.is_some() { return }
+    if !s.wanted && now_ms.saturating_sub(s.hidden_at) >= KS_HIDDEN_MS {
+        lbl_offline(mut s, lb_fine(), now_ms)
+        s.attempts = 0
+        s.stopped = false
+        return
+    }
+    if s.resync {
+        if now_ms.saturating_sub(s.synced_at) < KS_RESYNC_MS { return }
+        freemix.client.ClientTransport.reset()
+        return lbl_greet(mut s, target, now_ms)
+    }
+    lbl_ask(mut s, now_ms)
+}
+
+/// Ends the session. A request still out may be done.
+priv fn LbLink.close(mut s: LbLink) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    s.phase = .Idle
+    s.wanted = false
+    s.role = .None
+    s.server = .None
+    s.sent = .None
+    s.export = .None
+    s.answers = []
+    s.lists = .None
+    s.view = .None
+}
+
+// ---- Reading -------------------------------------------------------------
+
+/// The next page to ask for, if one is due.
+priv fn lbl_due(s: LbLink, id: str, now_ms: u64) -> Option<(LblWhat, freemix.protocol.ListEditRequest)> {
+    if s.lists_old && !s.index.whole {
+        return .Some((.Lists, freemix.protocol.ListEditRequest { request_id: id.clone(), part: .Lists, offset: s.index.rows.len().to_u32(), at: s.index.revision }))
+    }
+    if s.focus == 0 { return .None }
+    if s.items_old || s.refresh {
+        let desk = s.desk.clone() ?? freemix.ui.ListEditDesk.open(s.focus)
+        if desk.request(id) is .Some(request) { return .Some((.Items, request.clone())) }
+        return .None
+    }
+    if s.view.is_none() || now_ms < s.poll_at { return .None }
+    .Some((.Clock, freemix.protocol.ListEditRequest { request_id: id.clone(), part: .Items { input: s.focus, search: LBL_NO_ROWS } }))
+}
+
+priv fn lbl_ask(mut s: LbLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if !s.wanted || !lb_reader(s.role) { return }
+    if s.ahead_at is .Some(since) && now_ms.saturating_sub(since) >= LBL_ASK_MS {
+        // The events that a reading waits for did not come.
+        s.resync = true
+        return
+    }
+    if s.ask is .Some(ask) {
+        if now_ms.saturating_sub(ask.at_ms) < LBL_ASK_MS { return }
+        s.ask = .None
+    }
+    if now_ms < s.ask_at { return }
+    let id = "${s.nonce}-list-read-${s.serial + 1}"
+    let .Some(next) = lbl_due(s, id, now_ms) else { return }
+    let .Some(line) = lb_wire_ask(next.1) else { return }
+    s.serial += 1
+    s.ask = .Some(LblAsk { id, what: next.0, at_ms: now_ms })
+    if !lbl_write(s, line) { lbl_lost(mut s, now_ms) }
+}
+
+// The server has no such thing to tell, so the page says so for a while.
+priv fn lbl_rest(mut s: LbLink, why: freemix.ui.GuideText, now_ms: u64) {
+    lbl_restart(mut s)
+    s.ask_at = now_ms.saturating_add(LBL_REST_MS)
+    s.problem = why.clone()
+    s.changed = true
+}
+
+/// Takes one answer. Whatever nobody asked for is dropped.
+priv fn lbl_take(mut s: LbLink, msg: freemix.protocol.ListEditMessage, now_ms: u64) {
+    if s.phase != .Live { return }
+    let .Some(role) = s.role else { return }
+    let good = s.server == .Some(msg.server.clone()) && msg.safe_for(role, false)
+    let wanted = s.export is .Some(asked) && asked.id == msg.request_id
+    if wanted {
+        let outcome: LbOutcome = match msg.reply { .M3u { text, .. } => .Text { text: text.clone() }, .NoList { .. } => .Refused { issue: "not_a_list" }, _ => .Unknown }
+        return lbl_exported(mut s, if good { outcome } else { LbOutcome.Unknown })
+    }
+    let what: LblWhat = if s.ask is .Some(ask) && ask.id == msg.request_id { ask.what } else { return }
+    s.ask = .None
+    if !good { return lbl_rest(mut s, lb_text("The server's media lists cannot be read.", "No se pueden leer las listas de medios del servidor."), now_ms) }
+    if !s.problem.en.is_empty() { lbl_fresh(mut s) }
+    match what {
+        .Lists => lbl_take_index(mut s, msg),
+        .Items => lbl_take_items(mut s, msg, now_ms),
+        .Clock => return lbl_take_clock(mut s, msg, now_ms),
+    }
+    lbl_compose(mut s, now_ms)
+}
+
+priv fn lbl_take_index(mut s: LbLink, msg: freemix.protocol.ListEditMessage) {
+    let .Lists { offset, lists, .. } = msg.reply else { return }
+    // Of a newer revision: the server begins again, and so do we.
+    if offset == 0 || s.index.revision != .Some(msg.revision) { s.index = LblIndex { revision: .Some(msg.revision) } }
+    if offset.to_u64() != s.index.rows.len() {
+        s.index = LblIndex {}
+        return
+    }
+    for row in lists { s.index.rows.push(row.clone()) }
+    s.index.whole = msg.next_offset().is_none()
+}
+
+priv fn lbl_take_items(mut s: LbLink, msg: freemix.protocol.ListEditMessage, now_ms: u64) {
+    if msg.reply is .NoList { input } {
+        // Not of the revision this session follows: asked again in a moment.
+        if input != s.focus || msg.revision < s.due || msg.revision > s.revision {
+            s.ask_at = now_ms.saturating_add(LBL_POLL_MS)
+            return
+        }
+        if !s.plain || s.items_old || s.view.is_some() { s.changed = true }
+        s.plain = true
+        s.view = .None
+        s.items_old = false
+        s.refresh = false
+        s.desk = .None
+        return
+    }
+    let desk = s.desk.clone() ?? freemix.ui.ListEditDesk.open(s.focus)
+    s.desk = if desk.receive(msg) { Option.Some(desk) } else { Option.None }
+}
+
+// Uses the readings that are whole and hold at the revision this session has
+// followed the show to.
+priv fn lbl_compose(mut s: LbLink, now_ms: u64) {
+    if s.resync { return }
+    let wait = false
+    if s.index.whole {
+        let at = s.index.revision ?? 0
+        if at > s.revision { wait = true } else {
+            if at >= s.due {
+                s.lists = .Some(s.index.rows.clone())
+                s.lists_old = false
+                lbl_fresh(mut s)
+            }
+            s.index = LblIndex {}
+        }
+    }
+    if s.desk.clone() is .Some(desk) && desk.complete() {
+        let at = desk.revision ?? 0
+        if at > s.revision { wait = true } else {
+            if at >= s.due && desk.input == s.focus {
+                s.view = .Some(desk)
+                s.plain = false
+                s.items_old = false
+                s.refresh = false
+                s.poll_at = now_ms.saturating_add(LBL_POLL_MS)
+                lbl_fresh(mut s)
+            }
+            s.desk = .None
+        }
+    }
+    if !wait { s.ahead_at = .None } else if s.ahead_at.is_none() { s.ahead_at = .Some(now_ms) }
+}
+
+priv fn lbl_fresh(mut s: LbLink) {
+    s.problem = lb_fine()
+    s.changed = true
+}
+
+// Only what moves by itself is taken from here. Anything else that differs
+// means that the rows can be told better.
+priv fn lbl_take_clock(mut s: LbLink, msg: freemix.protocol.ListEditMessage, now_ms: u64) {
+    s.poll_at = now_ms.saturating_add(LBL_POLL_MS)
+    if s.items_old || msg.revision != s.revision { return }
+    let .Items { sheet } = msg.reply else {
+        s.refresh = true
+        return
+    }
+    let .Some(view) = s.view.clone() else { return }
+    let .Some(old) = view.sheet.clone() else { return }
+    if sheet.input != view.input { return }
+    if sheet.total != old.total || sheet.options != old.options || sheet.known_ms != old.known_ms || sheet.unknown != old.unknown || sheet.cycle != old.cycle || sheet.name != old.name {
+        s.refresh = true
+    }
+    let next = old.clone()
+    next.active = sheet.active
+    next.playing = sheet.playing
+    next.ended = sheet.ended
+    next.ready = sheet.ready
+    next.on_air = sheet.on_air
+    next.locked = sheet.locked
+    next.clock = sheet.clock
+    if next == old { return }
+    view.sheet = .Some(next)
+    s.view = .Some(view)
+    s.changed = true
+}
+
+@derive(Copy, Eq, Show)
+priv enum LblTouch {
+    Nothing
+    /// Only what a list plays, or whether it is on air.
+    Clock
+    /// The lists are read again.
+    Read
+    /// The names are of the snapshot, so a new one is needed.
+    Names
+}
+
+// An event that is not known here may change anything, also undo and redo.
+priv fn lbl_touch(kind: str) -> LblTouch {
+    match kind {
+        "media_list_item_changed" | "media_state_changed" | "media_changed" | "desired_switcher" | "overlay_changed" | "scene_layout_changed"
+            | "playlist_changed" | "stinger_slots_changed" => .Clock,
+        "grade_changed" | "dsp_changed" | "trigger_edit_changed" | "plugin_desk_changed" => .Nothing,
+        "input_lifecycle_changed" | "lock_changed" | "media_list_changed" | "media_configured" | "media_settings_changed" => .Read,
+        _ => if plugin_link_apart(kind) { .Nothing } else { .Names },
+    }
+}
+
+priv fn lbl_commit(mut s: LbLink, batch: freemix.protocol.DurableEventBatch, now_ms: u64) {
+    if s.phase != .Live { return }
+    let revision = batch.cursor.revision
+    if s.server != .Some(batch.cursor.server.clone()) || (try batch.validate()).is_err() || revision > s.revision + 1 {
+        s.resync = true
+        return lbl_stale(mut s, revision)
+    }
+    if revision <= s.revision { return }
+    s.revision = revision
+    let touched = false
+    for event in batch.events {
+        match lbl_touch(event.event_type) {
+            .Nothing => {}
+            .Clock => { s.poll_at = 0 }
+            .Read => { touched = true }
+            .Names => {
+                touched = true
+                s.resync = true
+            }
+        }
+    }
+    if touched {
+        // Kept over the stale mark: a reading may be as new as this change.
+        let (index, desk, ask, ahead) = (s.index.clone(), s.desk.clone(), s.ask.clone(), s.ahead_at)
+        lbl_stale(mut s, revision)
+        if index.revision is .Some(at) && at >= revision { s.index = index }
+        if desk is .Some(read) && (read.revision ?? 0) >= revision { s.desk = desk }
+        if ahead.is_some() {
+            s.ask = ask
+            s.ahead_at = ahead
+        }
+    }
+    lbl_compose(mut s, now_ms)
+}
+
+// ---- Messages ------------------------------------------------------------
+
+priv fn lbl_accept(mut s: LbLink, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase == .Live && lb_wire_answer(line) is .Some(msg) { return lbl_take(mut s, msg, now_ms) }
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => {
+            if s.phase == .Greeting { return lbl_offline(mut s, lb_text("The server sent an invalid record.", "El servidor envió datos no válidos."), now_ms) }
+            // A change or an answer that is lost this way must not go unnoticed.
+            s.resync = true
+            return lbl_stale(mut s, 0)
+        }
+    }
+    match move frame {
+        .CommandResult(result) => lbl_result(mut s, result, now_ms),
+        .Server(message) => match move message {
+            .HandshakeResponse(response) => {
+                if response.outcome is .Rejected { .. } {
+                    return lbl_offline(mut s, lb_text("The server rejected this Studio version.", "El servidor rechazó esta versión de Studio."), now_ms, true)
+                }
+                if s.phase != .Greeting || s.server.is_some() || !(response.outcome is .Snapshot { .. }) {
+                    return lbl_offline(mut s, lb_text("Unexpected handshake.", "Conexión inesperada."), now_ms)
+                }
+                let role = response.granted_role
+                if !lb_reader(.Some(role)) {
+                    lbl_offline(mut s, lb_needs_reader(), now_ms, true)
+                    // The page then drops what an earlier role let it show.
+                    s.role = .Some(role)
+                    return
+                }
+                s.role = .Some(role)
+                s.server = .Some(response.server.clone())
+                s.revision = response.current_revision
+            }
+            .Snapshot(snapshot) => {
+                // The show itself is the other session's business.
+                if s.phase == .Live { return }
+                let known = s.server is .Some(server) && server.engine_identity() == snapshot.engine
+                if !known || s.revision != snapshot.revision { return lbl_offline(mut s, lb_text("Unexpected show state.", "Estado inesperado del proyecto."), now_ms) }
+                s.inputs = snapshot.inputs.map { row => (row.input.value, row.name.clone()) }
+                s.phase = .Live
+                s.resync = false
+                s.synced_at = std.num.max(now_ms, 1)
+                s.problem = lb_fine()
+                // Another show, or the same one opened again, has revisions and
+                // lists of its own.
+                if s.known.is_some() && s.known != s.server {
+                    s.epoch += 1
+                    s.lists = .None
+                    s.view = .None
+                    s.plain = false
+                }
+                s.known = s.server.clone()
+                s.due = 0
+                lbl_stale(mut s, snapshot.revision)
+            }
+            .DurableEventBatch(batch) => lbl_commit(mut s, batch, now_ms),
+            .DurableGap(_) => {
+                s.resync = true
+                lbl_stale(mut s, 0)
+            }
+            .Heartbeat(beat) => {
+                if s.server != .Some(beat.server.clone()) { return lbl_offline(mut s, lb_text("The server changed.", "El servidor cambió."), now_ms) }
+                // A connection that lasted this long starts counting again.
+                if s.phase == .Live { s.attempts = 0 }
+                let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+                    freemix.protocol.HeartbeatAcknowledgementMessage {
+                        server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                    })) catch { _ => return }
+                if !lbl_write(s, answer) { lbl_lost(mut s, now_ms) }
+            }
+            .Error(error) => {
+                if s.phase == .Greeting {
+                    return lbl_offline(mut s, lb_text("The server refused the media list session.", "El servidor rechazó la sesión de listas de medios."), now_ms, true)
+                }
+                if error.request_id is .Some(id) { lbl_error(mut s, id, error.error.code, now_ms) }
+            }
+            _ => (),
+        },
+    }
+}
+
+/// What a result says for certain. Only a refusal that names its reason proves
+/// that an edit was not made: the rest can also mean a lost store or reply.
+priv fn lbl_outcome(result: freemix.protocol.CommandResult) -> LbOutcome {
+    match result {
+        .Accepted { .. } => .Accepted,
+        .Rejected { code, message, fields, reason, .. } => {
+            if message.contains("outcome unknown") || code == "internal" || code == "session_invalid" { return .Unknown }
+            if code == "revision_conflict" || reason == .Some(freemix.protocol.RefusalCode.RevisionConflict) { return .Stale }
+            if !fields.is_empty() { return .Refused { issue: fields[0].code.clone() } }
+            if code == "unavailable" { return .Unknown }
+            .Refused { issue: code.clone() }
+        }
+    }
+}
+
+priv fn lbl_settle(mut s: LbLink, outcome: LbOutcome, revision: u64 = 0) {
+    let .Some(sent) = s.sent.take() else { return }
+    // Whatever became of it, the page goes on from what the server holds. An
+    // edit whose events came first was read, or is being read, already.
+    let heard = revision != 0 && s.due >= revision
+    if !heard && !(outcome is .Refused { .. }) { lbl_stale(mut s, revision) }
+    lbl_report(mut s, sent.token, outcome)
+}
+
+priv fn lbl_exported(mut s: LbLink, outcome: LbOutcome) {
+    let .Some(asked) = s.export.take() else { return }
+    lbl_report(mut s, asked.token, outcome)
+}
+
+priv fn lbl_result(mut s: LbLink, result: freemix.protocol.CommandResult, now_ms: u64) {
+    let id = freemix.client.command_result_id(result)
+    // Late answers to a first try find another ID here, and are dropped.
+    if s.sent is .Some(sent) && sent.id == id {
+        let revision: u64 = if result is .Accepted { revision: at, .. } { at } else { 0 }
+        return lbl_settle(mut s, lbl_outcome(result), revision)
+    }
+    // A read can be refused this way too.
+    if result is .Rejected { code, .. } { lbl_read_error(mut s, id, code, now_ms) }
+}
+
+priv fn lbl_error(mut s: LbLink, id: str, code: str, now_ms: u64) {
+    if s.phase != .Live { return }
+    if s.sent is .Some(sent) && sent.id == id {
+        // Only these are answered before the command is looked at.
+        let certain = code == "resource_exhausted" || code == "permission_denied"
+        return lbl_settle(mut s, if certain { LbOutcome.Refused { issue: code.clone() } } else { LbOutcome.Unknown })
+    }
+    lbl_read_error(mut s, id, code, now_ms)
+}
+
+priv fn lbl_read_error(mut s: LbLink, id: str, code: str, now_ms: u64) {
+    if s.export is .Some(asked) && asked.id == id { return lbl_exported(mut s, .Refused { issue: code.clone() }) }
+    let ours = s.ask is .Some(ask) && ask.id == id
+    if !ours { return }
+    if code == "resource_exhausted" {
+        s.ask = .None
+        s.ask_at = now_ms.saturating_add(LBL_ASK_MS)
+        return
+    }
+    lbl_rest(mut s, if code == "permission_denied" { lb_reason(code) } else { lb_text("The server cannot show its media lists.", "El servidor no puede mostrar sus listas de medios.") }, now_ms)
+}
+
+// ---- Work ----------------------------------------------------------------
+
+priv fn lbl_current(s: LbLink) -> bool { s.phase == .Live && !s.resync && !s.lists_old && (s.focus == 0 || !s.items_old) }
+
+priv fn lbl_send(mut s: LbLink, epoch: u64, operation: LbOperation, now_ms: u64) needs { freemix.client.ClientTransport } {
+    // Made for a connection that broke. The page has given it up.
+    if epoch != s.epoch { return }
+    let token = operation.token
+    // Sent already. Only the operator's own repeat may use a token again.
+    if !operation.again && token <= s.last_token { return }
+    if s.phase != .Live || s.sent.is_some() || s.export.is_some() { return lbl_report(mut s, token, .Unsent) }
+    let .Some(role) = s.role else { return lbl_report(mut s, token, .Unsent) }
+    let until_ms = now_ms.saturating_add(LBL_SEND_MS)
+    let command = match operation.act {
+        .Export { input } => {
+            if !lb_editor(s.role) { return lbl_report(mut s, token, .Refused { issue: "permission_denied" }) }
+            s.last_token = std.num.max(s.last_token, token)
+            s.serial += 1
+            let id = "${s.nonce}-list-text-${s.serial}"
+            let .Some(line) = lb_wire_ask(freemix.protocol.ListEditRequest { request_id: id.clone(), part: .M3u { input } }) else { return lbl_report(mut s, token, .Unsent) }
+            s.export = .Some(LblSent { token, id, until_ms })
+            if !lbl_write(s, line) { lbl_lost(mut s, now_ms) }
+            return
+        }
+        .Edit { command } => command.clone(),
+    }
+    if !command.allowed(role, false) { return lbl_report(mut s, token, .Refused { issue: "permission_denied" }) }
+    // The page's picture may be a few revisions old, as long as none of them
+    // touched a list. The server takes only the newest one.
+    let revision = s.revision
+    let key = "${s.nonce}-list-${token}"
+    let id = key.clone()
+    if operation.again {
+        // The same command to the byte, except for its own ID: a late first
+        // answer must not be taken for this one.
+        if token != s.last_token { return lbl_report(mut s, token, .Unsent) }
+        revision = s.last_revision
+        s.serial += 1
+        id = "${key}-r${s.serial}"
+    } else if !lbl_current(s) || operation.stamp != s.stamp { return lbl_report(mut s, token, .Stale) }
+    let .Some(line) = lb_wire_edit(id, key, revision, command) else { return lbl_report(mut s, token, .Unsent) }
+    s.last_token = token
+    s.last_revision = revision
+    s.sent = .Some(LblSent { token, id, until_ms })
+    // Part of the line may have left.
+    if !lbl_write(s, line) { lbl_lost(mut s, now_ms) }
+}
+
+priv fn lbl_retry(mut s: LbLink, now_ms: u64) {
+    s.stopped = false
+    s.attempts = 0
+    s.retry_at = now_ms
+    s.problem = lb_fine()
+}
+
+priv fn list_board_link_job(mut s: LbLink, job: LbJob, now_ms: u64) needs { freemix.client.ClientTransport } {
+    match job {
+        .Show { visible } => {
+            if s.wanted && !visible { s.hidden_at = now_ms }
+            s.wanted = visible
+            if visible && s.phase == .Idle { lbl_retry(mut s, now_ms) }
+        }
+        .Focus { input } => {
+            if s.focus == input { return }
+            s.focus = input
+            s.view = .None
+            s.plain = false
+            s.items_old = true
+            s.refresh = false
+            s.desk = .None
+            if s.ask is .Some(ask) && ask.what != .Lists { s.ask = .None }
+        }
+        .Refresh => if s.phase == .Idle { lbl_retry(mut s, now_ms) } else if s.phase == .Live {
+            s.problem = lb_fine()
+            lbl_stale(mut s, 0)
+        },
+        .Send { epoch, operation } => lbl_send(mut s, epoch, operation, now_ms),
+    }
+    s.changed = true
+}
+
+priv fn list_board_link_frame(s: LbLink) -> LbFrame {
+    let live = s.phase == .Live || s.synced_at != 0
+    LbFrame {
+        data: LbData { online: live, epoch: s.epoch, role: if s.phase == .Greeting && !live { .None } else { s.role }, server: s.known.clone(), problem: s.problem.clone(),
+            current: lbl_current(s), stamp: s.stamp, inputs: s.inputs.clone(), lists: s.lists.clone(), focus: s.focus, view: s.view.clone(), plain: s.plain },
+        answers: s.answers.clone(),
+    }
+}
+
+/// Owns the session until `jobs` is closed. Run it beside `outputs_worker`.
+/// Nothing that still waits when the window closes is sent.
+priv fn list_board_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<LbJob>, frames: std.sync.Channel<LbFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = new_list_board_link(nonce)
+        defer s.close()
+        loop {
+            if jobs.is_closed() { return }
+            let now = std.sys.Clock.now() / 1_000_000
+            for _ in 0..LIST_BOARD_JOB_ROOM {
+                match jobs.try_recv() {
+                    .Ok(job) => list_board_link_job(mut s, job, now),
+                    .Err(.Closed) => return,
+                    .Err(.Empty) => break,
+                }
+            }
+            list_board_link_step(mut s, target, now)
+            // A frame without room is made again, with its answers.
+            if s.changed && frames.try_send(list_board_link_frame(s)) is .Ok(_) {
+                s.changed = false
+                s.answers = []
+            }
+            let rest: i64 = if s.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch { _ => return }
+        }
+    }
+}
+
+// ---- The window's side ---------------------------------------------------
+
+/// The Media Lists page and what it knows of its session. Main thread.
+priv struct ListBoardPort {
+    state: LbState = LbState {}
+    data: LbData = LbData {}
+    // What the worker was told.
+    told: bool = false
+    focus: u64 = 0
+    // Until then, closing the window again loses what is not saved.
+    leave_until: u64 = 0
+}
+
+priv fn list_board_port_take(mut port: ListBoardPort, frame: LbFrame) {
+    // Answers of a connection the page has not seen yet are for nobody.
+    if frame.data.epoch == port.data.epoch {
+        for answer in frame.answers { let _ = lb_answer(mut port.state, answer.token, answer.outcome) }
+    }
+    port.data = frame.data.clone()
+    // It still tells of the input before. Nothing is read of the new one yet.
+    if port.data.focus != port.state.input { list_board_port_unread(mut port) }
+}
+
+/// Call once per pass, also while another page is shown and before any press.
+/// `visible` is whether the Media Lists page is on screen.
+priv fn list_board_port_pull(mut port: ListBoardPort, visible: bool, now_ms: u64, jobs: std.sync.Channel<LbJob>, frames: std.sync.Channel<LbFrame>) {
+    while frames.try_recv() is .Ok(frame) {
+        list_board_port_take(mut port, frame)
+        // One frame at a time, so that no reading between two is skipped.
+        lb_sync(mut port.state, port.data, now_ms)
+    }
+    lb_sync(mut port.state, port.data, now_ms)
+    let wanted = visible || port.state.flight.is_some()
+    if wanted != port.told && jobs.try_send(.Show { visible: wanted }) is .Ok(_) { port.told = wanted }
+    if port.state.input != port.focus && jobs.try_send(.Focus { input: port.state.input }) is .Ok(_) {
+        port.focus = port.state.input
+        list_board_port_unread(mut port)
+    }
+}
+
+priv fn list_board_port_unread(mut port: ListBoardPort) {
+    port.data.current = false
+    port.data.plain = false
+    port.data.view = .None
+}
+
+/// Hands over what a press returned. What finds no room is reported as not
+/// sent, and never waits for a later picture.
+priv fn list_board_port_send(mut port: ListBoardPort, operation: Option<LbOperation>, jobs: std.sync.Channel<LbJob>) {
+    let .Some(ready) = operation else { return }
+    let token = ready.token
+    if jobs.try_send(.Send { epoch: port.data.epoch, operation: ready.clone() }) is .Err(_) {
+        let _ = lb_answer(mut port.state, token, .Unsent)
+    }
+}
+
+/// Call after the worker has ended: drops frames nobody took.
+priv fn list_board_port_end(mut port: ListBoardPort, frames: std.sync.Channel<LbFrame>) {
+    while frames.try_recv() is .Ok(_) {}
+    port.data = LbData {}
+    port.state.flight = .None
+    port.state.doubt = .None
+    lb_blank(mut port.state)
+}
+
+priv fn list_board_unsaved(port: ListBoardPort) -> bool { lb_unsaved(port.state) }
+
+/// Asked before the window closes. True: keep it open this once. The page then
+/// says why, and a second try within a few seconds is let through. `now` is in
+/// nanoseconds.
+priv fn list_board_keep_open(mut port: ListBoardPort, now: u64) -> bool {
+    if !list_board_unsaved(port) || now < port.leave_until { return false }
+    port.leave_until = now.saturating_add(CONFIRM_NS)
+    let waits = port.state.flight.is_some() || port.state.doubt.is_some()
+    lb_say(mut port.state, if waits { lb_text("UNCONFIRMED change. Wait for the server, or close again to leave.", "Cambio SIN CONFIRMAR. Espera al servidor, o cierra otra vez para salir.") }
+        else { lb_text("Unsaved media list work. Save it, or close again to lose it.", "Hay trabajo sin guardar en la lista. Guárdalo, o cierra otra vez para perderlo.") })
+    true
+}
+
+/// Whether a snapshot of the page has what it will show.
+priv fn list_board_reported(port: ListBoardPort) -> bool {
+    let d = port.data
+    if !d.problem.en.is_empty() || (d.role.is_some() && !lb_reader(d.role)) { return true }
+    d.current && (port.state.view.is_some() || d.plain || (d.lists.is_some() && d.inputs.is_empty()))
+}

@@ -1,0 +1,394 @@
+namespace freemix_studio_main
+
+// What stays known of a private change when its page stops waiting for it.
+// Pages without AppKit and channels in memory: no window, socket or daemon.
+
+priv fn mft_status() -> freemix.protocol.GuestLobbyStatus {
+    let status = gdt_status(9)
+    status.invites = []
+    status
+}
+
+/// A Guests page on connection 1 with guest 2 chosen.
+priv fn mft_guests(role: freemix.protocol.Role = .Operator) -> GuestMount {
+    let m = GuestMount {}
+    m.data = gdt_data(role)
+    gdt_read(mut m.desk, m.data, 10_000, mft_status())
+    guest_desk_choose(mut m.desk, 2)
+    m
+}
+
+priv fn mft_guest_frame(epoch: u64, token: u64, outcome: GuestDeskOutcome) -> GuestLinkFrame {
+    GuestLinkFrame { online: true, epoch, role: .Some(.Operator), answers: [GuestLinkAnswer { token, outcome: outcome.clone(), at_ms: 1 }].to_vec() }
+}
+
+/// Presses the microphone control and hands it over. Returns its token.
+priv fn mft_guest_out(mut m: GuestMount, jobs: std.sync.Channel<GuestLinkJob>) -> u64 {
+    let press = gdt_press(mut m.desk, m.data, GD_MIC)
+    let token: u64 = if press is .Some(op) { op.token } else { 0 }
+    assert token != 0
+    guest_mount_send(mut m, press, jobs)
+    token
+}
+
+/// A Keyframes page with an unsaved key, and the request to save it.
+priv fn mft_key_save(mut port: KeyframesPort) -> KeyframesJob {
+    if !port.state.edit.is_dirty() { assert port.state.edit.set_key(1, .X, freemix.animation.KeyPoint { time: 30, value: 500 }) }
+    port.state.edit.save()
+    for _ in 0..2 {
+        if keyframes_next(mut port.state, port.data) is .Some(made) && made is .Save(_) { return keyframes_port_job(port, made) }
+    }
+    assert false
+    KeyframesJob.Show { visible: false }
+}
+
+priv fn mft_key_token(job: KeyframesJob) -> u64 { if job is .Save { save, .. } { save.token } else { 0 } }
+
+/// What `keyframes_turn` does around the page.
+priv fn mft_key_pass(mut port: KeyframesPort) {
+    let run = port.state.edit.epoch.clone()
+    let busy = port.state.edit.is_saving()
+    keyframes_sync(mut port.state, port.data)
+    keyframes_port_follow(mut port, run, busy)
+}
+
+/// The next command of a Virtual Set page, as a job.
+priv fn mft_set_job(mut port: VirtualSetPort) -> VsJob {
+    for _ in 0..2 {
+        if vs_next(mut port.state) is .Some(made) && made is .Send(_) { return virtual_set_port_job(port, made) }
+    }
+    assert false
+    VsJob.Show { visible: false }
+}
+
+priv fn mft_set_token(job: VsJob) -> u64 { if job is .Send { order, .. } { order.token } else { 0 } }
+
+test "media finish: only the receipt or the right reading settles a change" {
+    let t = MediaTally {}
+    let here = MediaPlace { owner: 7 }
+    media_sent(mut t, 1)
+    media_sent(mut t, 2, .Some(here))
+    media_sent(mut t, 2, .Some(here))
+    assert t.out.len() == 2 && media_loose(t, .Some(1)) && media_loose(t, .None)
+    // A title with the same number is another place.
+    media_read(mut t, MediaPlace { owner: 7, title: true })
+    assert t.out.len() == 2
+    media_read(mut t, here)
+    assert t.out.len() == 1 && !media_loose(t, .Some(1))
+    assert !media_settle(mut t, 9, true) && t.refused == 0
+    assert media_settle(mut t, 1, true) && t.refused == 1 && !media_settle(mut t, 1, true) && t.refused == 1
+    // Readings of another show prove nothing.
+    media_sent(mut t, 3, .Some(here))
+    media_unreadable(mut t)
+    media_read(mut t, here)
+    assert media_loose(t, .None)
+}
+
+test "media finish: a guest change without room is refused, and a lost one waits for its receipt" {
+    let jobs = std.sync.Channel.new<GuestLinkJob>(1)
+    let full = mft_guests()
+    assert jobs.try_send(.Show { visible: true }) is .Ok(_)
+    let _ = mft_guest_out(mut full, jobs)
+    assert full.desk.flight.is_none() && full.tally.refused == 1 && !guest_mount_uncertain(full)
+    let _ = jobs.try_recv()
+
+    // The page gives up. The same connection still brings the receipt.
+    for refused in [false, true] {
+        let m = mft_guests()
+        let token = mft_guest_out(mut m, jobs)
+        assert m.desk.flight.is_some() && !guest_mount_uncertain(m)
+        guest_desk_sync(mut m.desk, m.data, 10_000 + GUEST_DESK_COMMAND_MS)
+        assert m.desk.flight.is_none() && guest_mount_uncertain(m) && jobs.len() == 1
+        let reply: freemix.protocol.GuestLobbyReply = .Done
+        if refused { reply = .Refused { refusal: .NotAllowed } }
+        guest_mount_take(mut m, mft_guest_frame(1, token, gdt_reply(reply)))
+        assert !guest_mount_uncertain(m) && m.tally.refused == (if refused { 1u64 } else { 0u64 })
+        let _ = jobs.try_recv()
+    }
+    std.sync.Channel.release(move jobs)
+}
+
+test "media finish: a guest change stays uncertain through a new connection and is not repeated" {
+    let jobs = std.sync.Channel.new<GuestLinkJob>(4)
+    let m = mft_guests()
+    let token = mft_guest_out(mut m, jobs)
+    assert jobs.try_recv().is_ok()
+    guest_mount_take(mut m, GuestLinkFrame { epoch: 2 })
+    // The page has not noticed yet, so it still waits and holds the window.
+    assert m.desk.flight.is_some() && !guest_mount_uncertain(m)
+    guest_desk_sync(mut m.desk, m.data, 10_100)
+    assert m.desk.flight.is_none() && guest_mount_uncertain(m)
+    guest_mount_take(mut m, GuestLinkFrame { online: true, epoch: 2, role: .Some(.Operator) })
+    gdt_read(mut m.desk, m.data, 10_200, mft_status())
+    assert guest_mount_uncertain(m) && m.tally.refused == 0 && jobs.len() == 0
+    // `Lost` says nothing. An answer of another connection is for nobody.
+    guest_mount_take(mut m, mft_guest_frame(2, token, .Lost))
+    assert guest_mount_uncertain(m)
+    guest_mount_take(mut m, mft_guest_frame(3, token, gdt_reply(.Done)))
+    assert guest_mount_uncertain(m)
+    std.sync.Channel.release(move jobs)
+}
+
+test "media finish: the end of the guest page takes late receipts, but never a late link" {
+    for case in 0..3 {
+        let jobs = std.sync.Channel.new<GuestLinkJob>(4)
+        let frames = std.sync.Channel.new<GuestLinkFrame>(2)
+        // Only an administrator invites.
+        let m = mft_guests(if case == 2 { .Admin } else { .Operator })
+        let token: u64 = 0
+        if case == 2 {
+            m.desk.label = "Ana"
+            let press = gdt_press(mut m.desk, m.data, GD_CREATE)
+            if press is .Some(op) { token = op.token }
+            guest_mount_send(mut m, press, jobs)
+        } else { token = mft_guest_out(mut m, jobs) }
+        assert token != 0 && !guest_mount_uncertain(m)
+        if case == 1 { assert frames.try_send(mft_guest_frame(1, token, gdt_reply(.Done))) is .Ok(_) }
+        if case == 2 {
+            let secret = freemix.protocol.GuestInviteSecret { invite: 8, code: GDT_CODE, pin: .None, expires_in_ms: 3_600_000 }
+            assert frames.try_send(mft_guest_frame(1, token, gdt_reply(.Invited { secret }))) is .Ok(_)
+        }
+        guest_mount_end(mut m, frames)
+        // The invitation was made, but nobody has its link: it must be revoked.
+        assert guest_mount_uncertain(m) == (case != 1) && m.desk.secret.is_none() && frames.len() == 0 && !m.data.online
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move frames)
+    }
+}
+
+test "media finish: a lost keyframe save is open until a reading shows it" {
+    let port = mpt_keys()
+    let job = mft_key_save(mut port)
+    keyframes_port_handed(mut port, job)
+    assert port.state.edit.is_saving() && !keyframes_port_uncertain(port)
+    keyframes_port_take(mut port, KeyframesFrame { epoch: 2 })
+    mft_key_pass(mut port)
+    assert !port.state.edit.is_saving() && keyframes_port_uncertain(port)
+    // The reading does not have it: the draft stays, and nothing is sent.
+    keyframes_port_take(mut port, KeyframesFrame { epoch: 2, data: kft_data(3) })
+    mft_key_pass(mut port)
+    assert port.state.edit.is_dirty() && keyframes_port_uncertain(port) && port.tally.refused == 0
+    assert !(keyframes_next(mut port.state, port.data) is .Some(.Save(_))) && !(keyframes_next(mut port.state, port.data) is .Some(.Save(_)))
+    // The operator gives the draft up while looking at that reading.
+    port.state.edit.reload()
+    assert !port.state.edit.is_dirty()
+    mft_key_pass(mut port)
+    assert !keyframes_port_uncertain(port)
+}
+
+test "media finish: a keyframe save that another server run replaces is never proven by its reading" {
+    let port = mpt_keys()
+    let job = mft_key_save(mut port)
+    keyframes_port_handed(mut port, job)
+    let data = kft_data(3)
+    let .Some(other) = data.source.clone() else { assert false; return }
+    other.epoch = "b"
+    data.source = .Some(other)
+    keyframes_port_take(mut port, KeyframesFrame { epoch: 1, data })
+    mft_key_pass(mut port)
+    assert !port.state.edit.is_saving() && !port.state.edit.is_dirty() && keyframes_port_uncertain(port)
+    mft_key_pass(mut port)
+    assert keyframes_port_uncertain(port)
+}
+
+test "media finish: keyframe saves that never left or were refused are counted" {
+    // No room.
+    let full = mpt_keys()
+    let unsent = mft_key_save(mut full)
+    keyframes_port_unsent(mut full, unsent)
+    assert full.tally.refused == 1 && !keyframes_port_uncertain(full) && full.state.edit.is_dirty()
+    // Refused by the server.
+    let job = mft_key_save(mut full)
+    keyframes_port_handed(mut full, job)
+    keyframes_port_take(mut full, KeyframesFrame { epoch: 1, data: kft_data(3), answers: [freemix.animation.KeySaveAnswer.Refused { token: mft_key_token(job), reason: "No." }].to_vec() })
+    assert full.tally.refused == 2 && !keyframes_port_uncertain(full)
+    // Overtaken: the page itself saves again, so nothing is lost yet.
+    let next = mft_key_save(mut full)
+    keyframes_port_handed(mut full, next)
+    keyframes_port_take(mut full, KeyframesFrame { epoch: 1, data: kft_data(3), answers: [freemix.animation.KeySaveAnswer.Stale { token: mft_key_token(next) }].to_vec() })
+    assert full.state.edit.is_saving() && full.tally.refused == 2 && !keyframes_port_uncertain(full)
+    // The connection breaks before that second try leaves.
+    keyframes_port_take(mut full, KeyframesFrame { epoch: 2 })
+    assert !full.state.edit.is_saving() && full.tally.refused == 3 && !keyframes_port_uncertain(full)
+}
+
+test "media finish: the end of the keyframe page takes the last receipt" {
+    for answered in [true, false] {
+        let frames = std.sync.Channel.new<KeyframesFrame>(2)
+        let port = mpt_keys()
+        let job = mft_key_save(mut port)
+        keyframes_port_handed(mut port, job)
+        if answered {
+            let answers = [freemix.animation.KeySaveAnswer.Accepted { token: mft_key_token(job), revision: 4 }].to_vec()
+            assert frames.try_send(KeyframesFrame { epoch: 1, data: kft_data(3), answers }) is .Ok(_)
+        }
+        keyframes_port_end(mut port, frames)
+        assert keyframes_port_uncertain(port) != answered && port.tally.refused == 0 && frames.len() == 0 && !port.data.online
+        std.sync.Channel.release(move frames)
+    }
+}
+
+test "media finish: a lost set edit is settled by a reading, and a camera move is not" {
+    let port = dpt_set(.Admin)
+    vs_choose_layer(mut port.state, 2)
+    assert vs_type(mut port.state, .Parallax, "50")
+    vs_press(mut port.state, VS_SAVE, 1)
+    let job = mft_set_job(mut port)
+    virtual_set_port_handed(mut port, job)
+    assert !virtual_set_port_uncertain(port)
+    virtual_set_port_take(mut port, VsFrame { epoch: 2 })
+    virtual_set_port_sync(mut port)
+    assert port.state.flight.is_none() && virtual_set_port_uncertain(port)
+    virtual_set_port_take(mut port, VsFrame { epoch: 2, data: vst_data(vst_source(2, 5)) })
+    virtual_set_port_sync(mut port)
+    assert vs_dirty(port.state) && virtual_set_port_uncertain(port) && port.state.pending.is_none()
+    // It had arrived after all.
+    let there = vst_source(3, 6)
+    there.body = port.state.mine.clone()
+    vst_list(mut there)
+    virtual_set_port_take(mut port, VsFrame { epoch: 2, data: vst_data(there) })
+    virtual_set_port_sync(mut port)
+    assert !vs_dirty(port.state) && !virtual_set_port_uncertain(port)
+
+    let camera = dpt_set(.Admin)
+    vs_send(mut camera.state, .Hold)
+    let move_job = mft_set_job(mut camera)
+    virtual_set_port_handed(mut camera, move_job)
+    virtual_set_port_take(mut camera, VsFrame { epoch: 2, data: vst_data(vst_source(2, 5)) })
+    virtual_set_port_sync(mut camera)
+    assert !vs_unsaved(camera.state) && virtual_set_port_uncertain(camera)
+    // Only its own receipt tells.
+    virtual_set_port_take(mut camera, VsFrame { epoch: 2, data: vst_data(vst_source(2, 5)), answers: [VsAnswer.Done { token: mft_set_token(move_job), revision: 0 }].to_vec() })
+    assert !virtual_set_port_uncertain(camera) && camera.tally.refused == 0
+}
+
+test "media finish: set commands that never left are refused, also at the end" {
+    let full = dpt_set(.Admin)
+    vs_send(mut full.state, .Hold)
+    let job = mft_set_job(mut full)
+    virtual_set_port_unsent(mut full, job)
+    assert full.tally.refused == 1 && full.state.flight.is_none() && !virtual_set_port_uncertain(full)
+    // It waits in the page when the connection breaks.
+    vs_send(mut full.state, .Hold)
+    virtual_set_port_take(mut full, VsFrame { epoch: 2 })
+    assert full.tally.refused == 2 && full.state.pending.is_none() && !virtual_set_port_uncertain(full)
+
+    for case in 0..3 {
+        let frames = std.sync.Channel.new<VsFrame>(2)
+        let port = dpt_set(.Admin)
+        vs_send(mut port.state, .Hold)
+        let sent = mft_set_job(mut port)
+        virtual_set_port_handed(mut port, sent)
+        let answers: Vec<VsAnswer> = []
+        if case == 1 { answers.push(.Done { token: mft_set_token(sent), revision: 0 }) }
+        if case == 2 { answers.push(.Refused { token: mft_set_token(sent), why: "No." }) }
+        assert frames.try_send(VsFrame { epoch: 1, answers }) is .Ok(_)
+        virtual_set_port_end(mut port, frames)
+        assert virtual_set_port_uncertain(port) == (case == 0) && port.tally.refused == (if case == 2 { 1u64 } else { 0u64 }) && frames.len() == 0
+        std.sync.Channel.release(move frames)
+    }
+}
+
+test "media finish: a late plugin receipt ends the doubt, and a repeat stays the operator's" {
+    let outcomes = [PluginDeskOutcome.Accepted { revision: 6 }, .Refused { issue: "forbidden" }, .Stale]
+    for i in 0..outcomes.len() {
+        let jobs = std.sync.Channel.new<PluginLinkJob>(8)
+        let frames = std.sync.Channel.new<PluginLinkFrame>(2)
+        let m = dpt_plugins(pdt_data(.Admin))
+        let press = pdt_press(mut m.state, m.data, PD_SWITCH)
+        let token: u64 = if press is .Some(op) { op.token } else { 0 }
+        assert token != 0
+        plugin_mount_send(mut m, press, jobs)
+        assert jobs.try_recv() is .Ok(.Send { .. }) && !plugin_mount_uncertain(m)
+        plugin_mount_pull(mut m, false, 1_000 + PLUGIN_DESK_WAIT_MS, jobs, frames)
+        assert m.state.flight.is_none() && plugin_mount_uncertain(m)
+        // Nothing but page news goes out by itself.
+        while jobs.try_recv() is .Ok(job) { assert !(job is .Send { .. }) }
+        plugin_mount_take(mut m, PluginLinkFrame { data: pdt_data(.Admin), answers: [PluginLinkAnswer { token, outcome: outcomes[i].clone() }].to_vec() })
+        assert m.state.doubt.is_none() && m.state.flight.is_none() && !plugin_mount_uncertain(m)
+        assert m.tally.refused == (if i == 0 { 0u64 } else { 1u64 })
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move frames)
+    }
+}
+
+test "media finish: a plugin change survives a lost role and the end, and one without room is refused" {
+    let jobs = std.sync.Channel.new<PluginLinkJob>(1)
+    let frames = std.sync.Channel.new<PluginLinkFrame>(2)
+    let full = dpt_plugins(pdt_data(.Admin))
+    assert jobs.try_send(.Show { visible: true }) is .Ok(_)
+    let unsent = pdt_press(mut full.state, full.data, PD_SWITCH)
+    plugin_mount_send(mut full, unsent, jobs)
+    assert full.tally.refused == 1 && full.state.flight.is_none() && !plugin_mount_uncertain(full)
+    let _ = jobs.try_recv()
+
+    let m = dpt_plugins(pdt_data(.Admin))
+    let press = pdt_press(mut m.state, m.data, PD_SWITCH)
+    plugin_mount_send(mut m, press, jobs)
+    let left = m.clone()
+    m.data = pdt_data(.Viewer)
+    plugin_mount_follow(mut m, 1_100)
+    assert m.state.flight.is_none() && m.state.doubt.is_none() && plugin_mount_uncertain(m)
+
+    // No receipt came before the worker ended.
+    assert left.state.flight.is_some() && !plugin_mount_uncertain(left)
+    plugin_mount_end(mut left, frames)
+    assert plugin_mount_uncertain(left) && left.state.picture.is_none() && !left.data.online
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move frames)
+}
+
+test "media finish: device changes that were refused or never sent are counted, a lost one is in doubt" {
+    let seen = DvtDesk { devices: [dvt_device("dev-1", "Phone")] }
+    let s = DevicesState { enabled: true }
+    let _ = dvt_step(mut s, seen, 1_000)
+    s.next = .Some(DevicesAsk { turn: s.turn, action: .Revoke { device: "dev-1" }, reveal: false })
+    let before = s.clone()
+    let refusing = seen.clone()
+    refusing.refusal = .Some(.PermissionDenied)
+    let _ = dvt_step(mut s, refusing, 1_100)
+    assert s.refused == 1 && s.doubt.is_none() && !devices_changing(s)
+
+    // It waited when the connection changed.
+    let waiting = before.clone()
+    devices_reset(mut waiting)
+    assert waiting.refused == 1 && waiting.doubt.is_none() && waiting.next.is_none()
+
+    // It was out. A late refusal counts, and a reading ends the doubt.
+    let out = before.clone()
+    let .Some(ask) = devices_next(out, 1_100) else { assert false; return }
+    devices_sent(mut out, ask)
+    devices_reset(mut out)
+    assert out.doubt.is_some() && out.refused == 0
+    let error = freemix.studio_admin.AdminError { message: "refused", sent: true, refusal: .Some(.PermissionDenied) }
+    devices_take(mut out, DevicesReply { ask: ask.clone(), result: .Err(error), sent_ms: 1_100, wall_ms: 0 }, 1_200)
+    assert out.doubt.is_some() && out.refused == 1 && !out.denied
+    let _ = dvt_step(mut out, seen, 1_300)
+    assert out.doubt.is_none() && out.refused == 1
+
+    // A new code that waits is dropped when the page is left.
+    let code = before.clone()
+    code.next = .Some(DevicesAsk { turn: code.turn, action: .Pair { role: .Audio }, reveal: true })
+    devices_leave(mut code)
+    assert code.next.is_none() && code.refused == 1
+    // A failed reading is no lost change.
+    let quiet = DevicesState { enabled: true }
+    let _ = dvt_step(mut quiet, DvtDesk { down: true }, 1_000)
+    assert quiet.refused == 0 && quiet.doubt.is_none()
+}
+
+test "media finish: the window hears of all five pages" {
+    let n = npt_state()?
+    assert !media_changes_uncertain(n) && media_changes_refused(n) == 0
+    media_sent(mut n.guests.tally, 1)
+    assert media_changes_uncertain(n) && media_settle(mut n.guests.tally, 1, true) && !media_changes_uncertain(n)
+    media_sent(mut n.keys.tally, 1)
+    assert media_changes_uncertain(n) && media_settle(mut n.keys.tally, 1, true) && !media_changes_uncertain(n)
+    media_sent(mut n.virtual.tally, 1)
+    assert media_changes_uncertain(n) && media_settle(mut n.virtual.tally, 1, true) && !media_changes_uncertain(n)
+    media_sent(mut n.plugins.tally, 1)
+    assert media_changes_uncertain(n) && media_settle(mut n.plugins.tally, 1, true) && !media_changes_uncertain(n)
+    n.devices.doubt = .Some(.CancelPairing)
+    n.devices.refused = 1
+    assert media_changes_uncertain(n) && media_changes_refused(n) == 5
+}

@@ -1,0 +1,408 @@
+namespace freemix_studio_main
+
+// The Triggers page and its session over the scripted in-memory transport.
+// There is no daemon. `td_*` are the daemon's records from the replay session's
+// tests: its handshake is at revision 5. The rules' own messages travel in
+// lines of this file's making, because the shared unions are not this page's
+// business.
+
+@derive(Eq, std.Json)
+priv struct TbltOrder { id: str, key: str, revision: u64, command: freemix.protocol.TriggerEditCommand }
+
+priv layer TriggerWire.Tape: TriggerWire {
+    fn ask(request: freemix.protocol.TriggerEditRequest) -> Option<str> { .Some("TBQ ${std.json.encode(request)}\n") }
+    fn order(id: str, key: str, revision: u64, command: freemix.protocol.TriggerEditCommand) -> Option<str> {
+        .Some("TBO ${std.json.encode(TbltOrder { id: id.clone(), key: key.clone(), revision, command: command.clone() })}\n")
+    }
+    fn answer(line: str) -> Option<freemix.protocol.TriggerEditMessage> {
+        if !line.starts_with("TBA ") { return .None }
+        if (try std.json.decode<freemix.protocol.TriggerEditMessage>(line[4..line.len() - 1])) is .Ok(msg) { .Some(msg.clone()) } else { .None }
+    }
+}
+
+/// A build that cannot say any of these messages, like `TriggerWire.Off`.
+priv layer TriggerWire.Mute: TriggerWire {
+    fn ask(_request: freemix.protocol.TriggerEditRequest) -> Option<str> { .None }
+    fn order(_id: str, _key: str, _revision: u64, _command: freemix.protocol.TriggerEditCommand) -> Option<str> { .None }
+    fn answer(_line: str) -> Option<freemix.protocol.TriggerEditMessage> { .None }
+}
+
+priv struct TbltRig {
+    link: TbLink
+    port: TriggerBoardPort = TriggerBoardPort {}
+    now: u64 = 10_000
+    // What the scripted server holds.
+    revision: u64 = 5
+    sheet: freemix.protocol.TriggerEditSheet
+}
+
+/// What was sent besides reads.
+priv struct TbltSent { orders: Vec<TbltOrder> = [], live: Vec<freemix.protocol.TriggerEditRequest> = [] }
+
+// One pass of both sides, with frames and jobs handed over directly.
+priv fn tblt_pass(mut r: TbltRig) needs { freemix.client.ClientTransport, TriggerWire } fails { freemix.studio_admin.AdminError } {
+    r.now += 50
+    trigger_board_link_step(mut r.link, td_target()?, r.now)
+    if r.link.changed {
+        trigger_board_port_take(mut r.port, trigger_board_link_frame(r.link))
+        r.link.changed = false
+        r.link.answers = []
+    }
+    tb_sync(mut r.port.state, r.port.data, r.now)
+    let input = r.port.state.input
+    if input != r.port.focus {
+        r.port.focus = input
+        trigger_board_link_job(mut r.link, .Focus { input }, r.now)
+    }
+}
+
+priv fn tblt_answer(r: TbltRig, request: freemix.protocol.TriggerEditRequest, reply: freemix.protocol.TriggerEditReply) needs { freemix.client.ClientTransport }
+    fails { freemix.client.ClientTransportError } {
+    let msg = freemix.protocol.TriggerEditMessage { request_id: request.request_id.clone(), server: td_server(), revision: r.revision, reply: reply.clone() }
+    freemix.client.ClientTransport.inject_inbound("TBA ${std.json.encode(msg)}\n")?
+}
+
+priv fn tblt_overview(r: TbltRig) -> freemix.protocol.TriggerEditReply {
+    let armed: u32 = 0
+    for row in r.sheet.rows { if row.state is .Armed { armed += 1 } }
+    if r.sheet.rows.is_empty() { return .Overview { inputs: [] } }
+    .Overview { inputs: [freemix.protocol.TriggerEditInput { input: 2, rules: r.sheet.rows.len().to_u32(), armed }].to_vec() }
+}
+
+// Answers every read from what the server holds, and returns the rest.
+priv fn tblt_serve(mut r: TbltRig, passes: u64 = 8) -> TbltSent needs { freemix.client.ClientTransport, TriggerWire }
+    fails { freemix.studio_admin.AdminError, freemix.client.ClientTransportError } {
+    let out = TbltSent {}
+    for _ in 0..passes {
+        tblt_pass(mut r)?
+        while freemix.client.ClientTransport.outbound_take() is .Some(line) {
+            if line.starts_with("TBO ") && (try std.json.decode<TbltOrder>(line[4..line.len() - 1])) is .Ok(order) { out.orders.push(order.clone()) }
+            if !line.starts_with("TBQ ") { continue }
+            let .Ok(ask) = (try std.json.decode<freemix.protocol.TriggerEditRequest>(line[4..line.len() - 1])) else { continue }
+            match ask.action {
+                .Overview => tblt_answer(r, ask, tblt_overview(r))?,
+                .Input { input } => tblt_answer(r, ask, if input == 2 { .Sheet { sheet: r.sheet.clone() } } else { .UnknownInput { input } })?,
+                _ => out.live.push(ask.clone()),
+            }
+        }
+    }
+    out
+}
+
+priv fn tblt_new(rules: Vec<freemix.protocol.TriggerEditRule>) -> TbltRig needs { freemix.client.ClientTransport, TriggerWire } {
+    let r = TbltRig { link: new_trigger_board_link("run1"), sheet: tbt_sheet(rules) }
+    r.link.scrub = false
+    trigger_board_link_job(mut r.link, .Show { visible: true }, r.now)
+    r
+}
+
+priv fn tblt_open(role: freemix.protocol.Role) -> TbltRig needs { freemix.client.ClientTransport, TriggerWire }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = tblt_new([tbt_rule(1), tbt_rule(2)])
+    tblt_pass(mut r)?
+    td_hello(role)?
+    let sent = tblt_serve(mut r)?
+    if !sent.orders.is_empty() || !sent.live.is_empty() || !r.port.data.current || r.port.state.view.is_none() {
+        fail freemix.studio_admin.AdminError { message: "the page did not open quietly: ${tb_hint(r.port.state, r.port.data).en}" }
+    }
+    r
+}
+
+priv fn tblt_press(mut r: TbltRig, tag: i64) needs { freemix.client.ClientTransport, TriggerWire } {
+    if tbt_press(mut r.port.state, r.port.data, tag) is .Some(operation) {
+        trigger_board_link_job(mut r.link, .Send { epoch: r.port.data.epoch, operation: operation.clone() }, r.now)
+    }
+}
+
+// A change of the rules as every session hears of it. The payload is that of
+// the shared event, so the record stays valid once that exists.
+priv fn tblt_changed(revision: u64) -> freemix.protocol.ServerMessage {
+    let history = std.json.encode(freemix.protocol.EditHistoryStatus.empty())
+    .DurableEventBatch(freemix.protocol.DurableEventBatch { cursor: freemix.protocol.ResumeCursor { server: td_server(), revision },
+        events: [freemix.protocol.DurableEvent { sequence: 0, event_type: "trigger_edit_changed", payload: "{\"TriggerEditChanged\":{\"change\":{\"input\":2},\"history\":${history}}}" }] })
+}
+
+priv fn tblt_shortcut(revision: u64, change: freemix.protocol.ShortcutChange) -> freemix.protocol.ServerMessage {
+    td_batch(revision, .ShortcutChanged { change: change.clone(), total: 1, history: freemix.protocol.EditHistoryStatus.empty() })
+}
+
+// The connection breaks, and a new one is made.
+priv fn tblt_break(mut r: TbltRig, role: freemix.protocol.Role) -> TbltSent needs { freemix.client.ClientTransport, TriggerWire }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    tbl_lost(mut r.link, r.now)
+    tblt_pass(mut r)?
+    assert !r.port.data.online && r.port.data.epoch == 2
+    r.now += 2_000
+    tblt_pass(mut r)?
+    td_hello(role)?
+    tblt_serve(mut r)?
+}
+
+test "trigger board: the session connects for the open page, reads names and rules, and leaves when hidden" {
+    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+        let idle = new_trigger_board_link("run0")
+        trigger_board_link_step(mut idle, td_target()?, 1)
+        assert !freemix.client.ClientTransport.is_connected()
+        let r = tblt_open(.Operator)?
+        assert r.port.state.input == 2 && r.port.state.rule == 1 && r.port.data.inputs.len() == 4 && r.port.data.inputs[1].1 == "Input 2"
+        // What other sessions arm has no event, so it is read.
+        r.sheet = tbt_sheet([tbt_rule(1), tbt_rule(2)], true)
+        r.now += TBL_POLL_MS
+        assert tblt_serve(mut r)?.live.is_empty() && tb_arm_text(r.port.state).en.contains("2 ARMED") && tb_header(r.port.state, r.port.data).en.contains("2 ARMED on 1")
+        trigger_board_link_job(mut r.link, .Show { visible: false }, r.now)
+        r.link.heard_at = r.now + KS_HIDDEN_MS
+        r.now += KS_HIDDEN_MS
+        tblt_pass(mut r)?
+        assert r.link.phase == .Idle && !freemix.client.ClientTransport.is_connected()
+        let live = new_trigger_board_link("run2")
+        trigger_board_link_job(mut live, .Show { visible: true }, 1)
+        trigger_board_link_step(mut live, td_target()?, 1)
+        // The credential was sent and is not kept.
+        assert freemix.client.ClientTransport.is_connected() && freemix.client.ClientTransport.outbound_len() == 0
+    }
+}
+
+test "trigger board: a saved rule goes out once with all guards, is read back and arms nothing" {
+    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+        let r = tblt_open(.Admin)?
+        tbt_delay(mut r.port.state, r.port.data, "10")
+        tblt_press(mut r, TB_SAVE)
+        let sent = tblt_serve(mut r)?
+        assert sent.orders.len() == 1 && sent.live.is_empty()
+        let order = sent.orders[0]
+        assert order.key == "run1-trigger-1" && order.id == order.key && order.revision == 5
+        assert order.command.input == 2 && order.command.generation == 4 && order.command.fingerprint == r.sheet.fingerprint && order.command.operation == .Replace { rule: tbt_rule(1, 3, 10) }
+        r.revision = 6
+        r.sheet = tbt_sheet([tbt_rule(1, 3, 10), tbt_rule(2)])
+        td_inject(tblt_changed(6))?
+        td_answer(.Accepted { id: order.id, revision: 6, scheduled_frame: .None })?
+        let after = tblt_serve(mut r)?
+        assert after.orders.is_empty() && after.live.is_empty() && !trigger_board_unsaved(r.port) && r.port.data.current && !r.port.state.warn
+        assert r.port.state.view is .Some(view) && view.revision == 6 && view.sheet == r.sheet && tb_enabled(r.port.state, r.port.data, TB_ARM)
+    }
+}
+
+test "trigger board: arming names the newest revision and only follows two presses" {
+    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+        let r = tblt_open(.Operator)?
+        // Other work in the show moves the revision and reads nothing again.
+        td_inject(td_program(6, 5))?
+        r.revision = 6
+        tblt_pass(mut r)?
+        assert r.port.data.current && r.port.data.view is .Some(read) && read.revision == 6
+        tblt_press(mut r, TB_ARM)
+        assert tblt_serve(mut r, 2)?.live.is_empty()
+        tblt_press(mut r, TB_ARM)
+        let sent = tblt_serve(mut r, 2)?
+        assert sent.live.len() == 1 && sent.orders.is_empty()
+        assert sent.live[0].action == .Arm { input: 2, generation: 4, fingerprint: r.sheet.fingerprint, revision: 6, server: td_server() }
+        r.sheet = tbt_sheet([tbt_rule(1), tbt_rule(2)], true)
+        tblt_answer(r, sent.live[0], .Sheet { sheet: r.sheet.clone() })?
+        assert tblt_serve(mut r)?.live.is_empty() && r.port.state.live.is_none() && tb_arm_text(r.port.state).en.contains("2 ARMED")
+    }
+}
+
+test "trigger board: a refusal to arm shows our own words and a changed show arms nothing" {
+    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+        for (issue, word) in [("shortcut_forbidden", "may not do"), ("revision_conflict", "changed first"), ("some_new_code", "refused")] {
+            let r = tblt_open(.Admin)?
+            tblt_press(mut r, TB_ARM)
+            tblt_press(mut r, TB_ARM)
+            let sent = tblt_serve(mut r, 2)?
+            assert sent.live.len() == 1
+            tblt_answer(r, sent.live[0], .Refused { issue: issue.clone() })?
+            assert tblt_serve(mut r)?.live.is_empty()
+            let text = tb_arm_text(r.port.state)
+            assert text.en.starts_with("Not armed:") && text.en.contains(word) && !text.en.contains(issue) && r.port.data.current
+            freemix.client.ClientTransport.reset()
+        }
+        // The change arrives between the picture and the press.
+        let r = tblt_open(.Admin)?
+        let _ = tbt_press(mut r.port.state, r.port.data, TB_ARM)
+        let .Some(operation) = tbt_press(mut r.port.state, r.port.data, TB_ARM) else { assert false; return }
+        td_inject(tblt_changed(6))?
+        r.revision = 6
+        trigger_board_link_step(mut r.link, td_target()?, r.now + 1)
+        trigger_board_link_job(mut r.link, .Send { epoch: r.port.data.epoch, operation }, r.now + 1)
+        assert tblt_serve(mut r)?.live.is_empty() && r.port.state.live.is_none() && tb_arm_text(r.port.state).en.contains("Not armed")
+    }
+}
+
+test "trigger board: a broken connection repeats nothing by itself, and Repeat sends the first edit again" {
+    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+        let r = tblt_open(.Admin)?
+        tbt_delay(mut r.port.state, r.port.data, "10")
+        tblt_press(mut r, TB_SAVE)
+        let first = tblt_serve(mut r, 2)?
+        assert first.orders.len() == 1
+        let quiet = tblt_break(mut r, .Admin)?
+        assert quiet.orders.is_empty() && quiet.live.is_empty() && r.port.state.draft.is_some() && tb_verdict(r.port.state, r.port.data) == .Untouched
+        td_inject(td_program(6, 5))?
+        r.revision = 6
+        let _ = tblt_serve(mut r, 2)?
+        tblt_press(mut r, TB_REPEAT)
+        let second = tblt_serve(mut r, 2)?
+        assert second.orders.len() == 1
+        let (a, b) = (first.orders[0].clone(), second.orders[0].clone())
+        assert b.key == a.key && b.id != a.id && b.revision == a.revision && b.command == a.command
+        // The answer to the first try is not the answer to this one.
+        td_answer(.Accepted { id: a.id, revision: 6, scheduled_frame: .None })?
+        tblt_pass(mut r)?
+        assert r.port.state.flight.is_some()
+        kst_reject(b.id, "revision_conflict", "")?
+        assert tblt_serve(mut r)?.orders.is_empty() && r.port.state.flight.is_none() && r.port.state.doubt.is_none() && r.port.state.draft.is_some()
+    }
+}
+
+test "trigger board: arming whose answer was lost is not sent again after a new connection" {
+    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+        let r = tblt_open(.Operator)?
+        tblt_press(mut r, TB_ARM)
+        tblt_press(mut r, TB_ARM)
+        assert tblt_serve(mut r, 2)?.live.len() == 1
+        let quiet = tblt_break(mut r, .Operator)?
+        assert quiet.live.is_empty() && quiet.orders.is_empty() && r.port.data.current && r.port.state.doubt.is_none()
+        assert tb_arm_text(r.port.state).en.contains("may be ARMED") && tb_enabled(r.port.state, r.port.data, TB_ARM)
+        // The same without a broken connection: silence is not a refusal.
+        tblt_press(mut r, TB_DISARM)
+        assert tblt_serve(mut r, 2)?.live.len() == 1
+        r.link.heard_at = r.now + TBL_SEND_MS
+        r.now += TBL_SEND_MS
+        assert tblt_serve(mut r)?.live.is_empty() && tb_arm_text(r.port.state).en.contains("may still act")
+    }
+}
+
+test "trigger board: Disarm overtakes an arming that is still out and has the last word" {
+    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+        let r = tblt_open(.Admin)?
+        tblt_press(mut r, TB_ARM)
+        tblt_press(mut r, TB_ARM)
+        let arm = tblt_serve(mut r, 2)?
+        tblt_press(mut r, TB_DISARM)
+        let stop = tblt_serve(mut r, 2)?
+        assert arm.live.len() == 1 && stop.live.len() == 1 && stop.live[0].action == .Disarm { input: 2 }
+        tblt_answer(r, arm.live[0], .Sheet { sheet: tbt_sheet([tbt_rule(1), tbt_rule(2)], true) })?
+        tblt_pass(mut r)?
+        assert r.port.state.live.is_some()
+        tblt_answer(r, stop.live[0], .Sheet { sheet: r.sheet.clone() })?
+        assert tblt_serve(mut r)?.live.is_empty() && r.port.state.live.is_none() && !tb_arm_text(r.port.state).en.contains("ARMED")
+        tblt_press(mut r, TB_DISARM_ALL)
+        let all = tblt_serve(mut r, 2)?
+        assert all.live.len() == 1 && all.live[0].action == .DisarmAll
+        tblt_answer(r, all.live[0], tblt_overview(r))?
+        let _ = tblt_serve(mut r)?
+        assert r.port.state.live.is_none() && r.port.state.live_note.en.is_empty()
+    }
+}
+
+test "trigger board: shortcut names follow their events, fires read nothing and unknown events start over" {
+    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+        let r = tblt_open(.Admin)?
+        assert tb_run_text(r.port.data, r.sheet.rows[0]).en.contains("Shortcut 3")
+        let row = freemix.protocol.ShortcutEntry { id: 3, name: "Lower third", run: .Script { script: 1 } }
+        td_inject(tblt_shortcut(6, .Set { row }))?
+        r.revision = 6
+        let stamp = r.port.data.stamp
+        let _ = tblt_serve(mut r)?
+        assert r.port.data.current && r.port.data.stamp != stamp && tb_run_text(r.port.data, r.sheet.rows[0]).en.contains("Lower third")
+        td_inject(tblt_shortcut(7, .Fired { shortcut: 3, frame: 9 }))?
+        r.revision = 7
+        stamp = r.port.data.stamp
+        tblt_pass(mut r)?
+        assert r.port.data.current && r.port.data.stamp == stamp && r.port.data.view is .Some(view) && view.revision == 7
+        // Undo or something newer than this Studio: all names may be others.
+        td_inject(.DurableEventBatch(freemix.protocol.DurableEventBatch { cursor: freemix.protocol.ResumeCursor { server: td_server(), revision: 8 },
+            events: [freemix.protocol.DurableEvent { sequence: 0, event_type: "something_new", payload: "{}" }] }))?
+        tblt_pass(mut r)?
+        assert r.port.data.online && !r.port.data.current && r.link.resync
+        r.now += KS_RESYNC_MS
+        tblt_pass(mut r)?
+        assert r.link.phase == .Greeting && r.port.data.online && r.port.data.epoch == 1
+        r.revision = 5
+        td_hello(.Admin)?
+        let sent = tblt_serve(mut r)?
+        assert r.port.data.current && r.port.data.epoch == 1 && sent.live.is_empty() && sent.orders.is_empty()
+    }
+}
+
+test "trigger board: a reading that is ahead of the events waits for them" {
+    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+        let r = tblt_open(.Graphics)?
+        r.revision = 6
+        r.sheet = tbt_sheet([tbt_rule(1, 4), tbt_rule(2)])
+        r.now += TBL_POLL_MS
+        let _ = tblt_serve(mut r)?
+        assert r.port.state.view is .Some(old) && old.revision == 5 && old.sheet != r.sheet
+        td_inject(tblt_changed(6))?
+        let _ = tblt_serve(mut r)?
+        assert r.port.data.current && r.port.state.view is .Some(new) && new.revision == 6 && new.sheet == r.sheet
+    }
+}
+
+test "trigger board: other roles are told so and nothing is asked" {
+    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+        for role in [freemix.protocol.Role.Viewer, .Audio, .Replay] {
+            let r = tblt_new([])
+            tblt_pass(mut r)?
+            td_hello(role)?
+            tblt_pass(mut r)?
+            while freemix.client.ClientTransport.outbound_take() is .Some(line) { assert !line.starts_with("TBQ ") }
+            r.now += 60_000
+            tblt_pass(mut r)?
+            assert !freemix.client.ClientTransport.is_connected() && r.port.data.role == .Some(role) && tb_hint(r.port.state, r.port.data) == tb_needs_reader()
+        }
+    }
+}
+
+test "trigger board: a build without the messages says so" {
+    provide { freemix.client.ClientTransport.Memory, TriggerWire.Mute } {
+        let r = tblt_new([])
+        tblt_pass(mut r)?
+        td_hello(.Admin)?
+        for _ in 0..4 { tblt_pass(mut r)? }
+        assert r.port.data.online && !r.port.data.current && r.port.data.problem.en.contains("This build") && !tb_enabled(r.port.state, r.port.data, TB_NEW)
+    }
+}
+
+test "trigger board: refusals never show the server's words, and unclear ones leave the outcome unknown" {
+    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+        let r = tblt_open(.Graphics)?
+        tbt_delay(mut r.port.state, r.port.data, "10")
+        tblt_press(mut r, TB_SAVE)
+        let sent = tblt_serve(mut r, 2)?
+        td_answer(.Rejected { id: sent.orders[0].id.clone(), code: "conflict", message: "input 2's padlock is engaged",
+            fields: [freemix.protocol.FieldIssue.new("input", "input_locked", "input 2's padlock is engaged")].to_vec(), current_revision: 5, retryable: false, reason: .None })?
+        let _ = tblt_serve(mut r)?
+        assert tb_hint(r.port.state, r.port.data) == tb_text("Not saved: This input's padlock is closed.", "Sin guardar: El candado de esta entrada está cerrado.") && r.port.state.draft.is_some()
+    }
+    for (code, issue, want) in [("internal", "", TbOutcome.Unknown), ("session_invalid", "", .Unknown), ("unavailable", "", .Unknown), ("revision_conflict", "", .Stale),
+        ("conflict", "triggers_changed", .Stale), ("conflict", "input_changed", .Stale), ("invalid_argument", "", .Refused { issue: "invalid_argument" })] {
+        let fields: Vec<freemix.protocol.FieldIssue> = []
+        if !issue.is_empty() { fields.push(freemix.protocol.FieldIssue.new("rule", issue, "x")) }
+        assert tbl_outcome(.Rejected { id: "a", code: code.clone(), message: "x", fields, current_revision: 5, retryable: false, reason: .None }) == want
+    }
+}
+
+test "trigger board: a full channel is reported as not sent and closing asks once" {
+    let jobs = std.sync.Channel.new<TbJob>(1)
+    let frames = std.sync.Channel.new<TbFrame>(TRIGGER_BOARD_FRAME_ROOM)
+    let port = TriggerBoardPort {}
+    assert !trigger_board_reported(port) && !trigger_board_keep_open(mut port, 1)
+    assert frames.try_send(TbFrame { data: tbt_data(.Admin, tbt_sheet([tbt_rule(1)], true)) }) is .Ok(_)
+    // The first job takes the only place.
+    trigger_board_port_pull(mut port, true, 1_000, jobs, frames)
+    assert port.told && port.focus == 0 && port.state.input == 2 && trigger_board_reported(port)
+    let stop = tbt_press(mut port.state, port.data, TB_DISARM)
+    trigger_board_port_send(mut port, stop, jobs)
+    assert port.state.live.is_none() && tb_arm_text(port.state).en.contains("NOT SENT")
+    tbt_delay(mut port.state, port.data, "10")
+    assert trigger_board_keep_open(mut port, 1_000) && port.state.note.en.starts_with("Unsaved rule") && !trigger_board_keep_open(mut port, 2_000)
+    assert trigger_board_keep_open(mut port, 1_000 + CONFIRM_NS)
+    assert jobs.try_recv() is .Ok(.Show { visible: true }) && jobs.try_recv() is .Err(.Empty)
+    trigger_board_port_pull(mut port, false, 1_100, jobs, frames)
+    assert !port.told
+    trigger_board_port_end(mut port, frames)
+    assert port.state.view.is_none() && !trigger_board_unsaved(port)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move frames)
+}

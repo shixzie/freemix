@@ -1,0 +1,59 @@
+namespace freemix_studio_main
+
+// The scoreboard's seven editable cells follow SCORE_TYPED in reading order.
+priv const GUIDE_SCORE_FIELDS: [str; 4] = ["scoreboard.title", "scoreboard.sport", "scoreboard.clock", "scoreboard.time"]
+priv const GUIDE_SCORE_CELLS: [str; 7] = ["scoreboard.home", "scoreboard.home.short", "scoreboard.home.points",
+    "scoreboard.away", "scoreboard.away.short", "scoreboard.away.points", "scoreboard.period"]
+
+priv fn guide_production_fields(mut o: Vec<GuideEntry>) {
+    for field in CK_FIELDS {
+        let (name, help) = clock_page_field_text(field)
+        let need: GuideNeed = if field == .Amount { .Run } else { .Edit }
+        guide_field(mut o, clock_page_field_id(field), need, name.en, name.es, help.en, help.es)
+    }
+    mic_board_field_guides(mut o)
+    guide_field(mut o, GUIDE_SCORE_FIELDS[0], .Open, "Scoreboard title", "Título del marcador",
+        "Choose a title that has both teams’ scores.", "Elige un título con los puntos de los dos equipos.")
+    guide_field(mut o, GUIDE_SCORE_FIELDS[1], .Open, "Sport", "Deporte",
+        "Sets the limits for points and periods on this page.", "Fija los límites de puntos y periodos en esta página.")
+    guide_field(mut o, GUIDE_SCORE_FIELDS[2], .Open, "Game clock", "Reloj del partido",
+        "Chooses which clock the controls below operate.", "Elige el reloj que manejan los controles de abajo.")
+    guide_field(mut o, GUIDE_SCORE_FIELDS[3], .Run, "Time to set", "Tiempo para ajustar",
+        "Enter a time such as 12:30, then press Set.", "Escribe un tiempo como 12:30 y pulsa Ajustar.")
+    for i in 0..SCORE_TYPED.len() {
+        let name = freemix.ui.scoreboard_part_name(SCORE_TYPED[i])
+        guide_field(mut o, GUIDE_SCORE_CELLS[i], .Edit, name.en, name.es,
+            "Save applies all typed fields to this title together.", "Guardar aplica a la vez todos los campos escritos en este título.")
+    }
+}
+
+priv fn guide_score_reason(s: ScorePageState, tag: i64, id: str) -> str {
+    if tag != 0 { return guide_joined(score_page_off(s, tag)) }
+    if id == GUIDE_SCORE_FIELDS[3] { return guide_joined(score_page_off(s, SB_SET)) }
+    if (GUIDE_SCORE_CELLS.any { cell => cell == id }) {
+        let why = score_page_uneditable(s)
+        if !why.en.is_empty() { return guide_joined(why) }
+        return "This template has no such field. / Esta plantilla no tiene ese campo."
+    }
+    guide_joined(score_page_blocked(s))
+}
+
+priv fn guide_bind_production(mut g: GuideDesk, l: GuideLists, p: MediaPanes) needs { OutputKit } {
+    let page: Option<WindowPage> = .Some(.Clocks)
+    let k = p.clocks
+    for row in k.lines { guide_bind(mut g, l, page, [row.pick, row.run]) }
+    for button in k.buttons { guide_bind(mut g, l, page, [button.view]) }
+    guide_bind(mut g, l, page, [k.overrun])
+    for e in k.entries { guide_put(mut g, page, e.view, guide_entry(l.fields, clock_page_field_id(e.field))) }
+    guide_pair(mut g, l, page, [clock_page_field_id(.Kind), clock_page_field_id(.Format), clock_page_field_id(.Input)],
+        [k.kind.view, k.format.view, k.input.view])
+    mic_board_bind(mut g, l, .Some(.Mics), p.mics)
+    page = .Some(.Scoreboard)
+    let s = p.scoreboard
+    guide_pair(mut g, l, page, GUIDE_SCORE_FIELDS, [s.titles.view, s.sports.view, s.clocks.view, s.time])
+    for i in 0..s.cells.len() {
+        // The spoken label also carries the current draft or conflict state.
+        guide_put(mut g, page, s.cells[i].view, guide_entry(l.fields, GUIDE_SCORE_CELLS[i]), 0, false)
+    }
+    for button in s.buttons { guide_bind(mut g, l, page, [button.view]) }
+}

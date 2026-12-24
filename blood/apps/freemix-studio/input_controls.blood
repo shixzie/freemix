@@ -23,7 +23,9 @@ priv const IN_REPLACE: i64 = 216
 priv const IN_IMPORT: i64 = 217
 priv const IN_ROW: i64 = 220
 priv const IN_ROWS: u64 = 7
-priv const IN_LAST: i64 = 226
+// Follows the rows, so a press must be handled before `tag >= IN_ROW`.
+priv const IN_FREEZE: i64 = 227
+priv const IN_LAST: i64 = 227
 
 @derive(Copy, Eq, Show)
 priv enum InputFilter { All, Ungrouped, Group(u64) }
@@ -128,6 +130,8 @@ priv fn input_state_text(view: freemix.studio_admin.OutputView, row: freemix.pro
     else if s.offline is .Some(reason) { parts.push("OFFLINE: ${offline_text(reason)}") }
     else if s.preparing { parts.push("Preparing") }
     if s.paused { parts.push("Paused") }
+    let freeze = freeze_state_text(input_freeze_state(view, row.input.value))
+    if !freeze.is_empty() { parts.push(freeze) }
     if view.locked_inputs.contains(row.input.value) { parts.push("Locked") }
     if parts.is_empty() { "Ready" } else { std.text.join(parts, ", ") }
 }
@@ -171,6 +175,7 @@ priv fn source_help(kind: str) -> str {
         "device" | "system-audio" => "Enter the device key reported by this computer.",
         "network" => "Enter a stream address without a user name, password, ? or #.",
         "program-feed" | "preview-feed" => "Previous frame of the selected bus. No value needed. / Fotograma anterior del bus. Sin valor.",
+        "scene" => "Enter the number of a scene of this show, and add it as a new input. / Escribe el número de una escena y añádela como entrada nueva.",
         "sequence" | "slideshow" | "slides" => image_help(kind),
         _ => "A Replay deck needs no value.",
     }
@@ -373,6 +378,7 @@ priv fn planned_edit(view: freemix.studio_admin.OutputView, form: InputForm, tag
             if on_air { return .Err("Take this input off Program before replacing its source.") }
             if form.source_stale { return .Err("The inputs changed while you entered this source. Reload, check the input, then replace it.") }
             if form.kind == "replay" { return .Err("Add a Replay deck as a new input.") }
+            if form.kind == "scene" { return .Err("Add a scene as a new input. / Añade la escena como entrada nueva.") }
             let source = form_source(form)?
             .Ok(.Replace { input, source })
         }
@@ -380,9 +386,21 @@ priv fn planned_edit(view: freemix.studio_admin.OutputView, form: InputForm, tag
     }
 }
 
+/// Live control: it needs the switching role, and neither padlocks nor an
+/// unsaved form stop it.
+priv fn planned_freeze(view: freemix.studio_admin.OutputView, form: InputForm) -> Result<freemix.protocol.InputCommand, str> {
+    if view.run_refusal is .Some(reason) { return .Err("Read-only: ${reason}") }
+    if view.busy { return .Err("Waiting for the last command.") }
+    let .Some(row) = catalogue_row(view, form.chosen) else { return .Err("Choose an input. If it was removed, reload.") }
+    let frozen = !view.frozen_inputs.contains(form.chosen)
+    if frozen && row.lifecycle.closed { return .Err("Reopen this input before freezing it.") }
+    .Ok(.Freeze { input: row.input, frozen })
+}
+
 /// The command behind a control, or a safe explanation of why it is off.
 priv fn plan_input(view: freemix.studio_admin.OutputView, form: InputForm, tag: i64) -> Result<freemix.protocol.InputCommand, str> {
     if !view.online { return .Err("Waiting for the daemon.") }
+    if tag == IN_FREEZE { return planned_freeze(view, form) }
     if view.edit_refusal is .Some(reason) { return .Err("Read-only: ${reason}") }
     if view.busy { return .Err("Waiting for the last command.") }
     let operation = planned_edit(view, form, tag)?

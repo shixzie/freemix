@@ -1,0 +1,73 @@
+namespace freemix_studio_main
+
+// The lines of the DSP page, typed on their own: the page needs only these
+// three records of the shared unions, so it does not wait for them. The bytes
+// are those of `freemix.protocol.encode_client_line` and its server side.
+
+@derive(std.Json)
+priv enum DspWirePayload { Dsp { operation: freemix.protocol.DspDeskCommand } }
+
+// The fields of `freemix.protocol.CommandMessage`, in its order.
+@derive(std.Json)
+priv struct DspWireCommand {
+    protocol: freemix.protocol.ProtocolVersion
+    id: str
+    idempotency_key: str
+    expected_revision: Option<u64>
+    deadline_ms: Option<u64>
+    payload: DspWirePayload
+}
+
+@derive(std.Json)
+priv enum DspWireAsk {
+    DspDeskRequest(freemix.protocol.DspDeskRequest)
+    Command(DspWireCommand)
+}
+
+@derive(std.Json)
+priv enum DspWireOut { Client(DspWireAsk) }
+
+@derive(std.Json)
+priv enum DspWireReply { DspDesk(freemix.protocol.DspDeskMessage) }
+
+@derive(std.Json)
+priv enum DspWireIn { Server(DspWireReply) }
+
+@derive(std.Json)
+priv enum DspWireEvent { DspChanged { change: freemix.protocol.DspDeskChange, history: freemix.protocol.EditHistoryStatus } }
+
+priv fn dsp_wire_line(message: DspWireOut) -> Option<str> {
+    let json = std.json.encode<DspWireOut>(message)
+    if json.len() + 1 > freemix.protocol.MAX_LINE_BYTES { .None } else { .Some("${json}\n") }
+}
+
+/// The line that asks for one strip. `None` if the request is not valid.
+priv fn dsp_wire_ask(request: freemix.protocol.DspDeskRequest) -> Option<str> {
+    if (try request.validate()).is_err() { return .None }
+    dsp_wire_line(.Client(.DspDeskRequest(request.clone())))
+}
+
+/// The line of an edit that names `revision`. A repeat has the first `key`.
+priv fn dsp_wire_edit(id: str, key: str, revision: u64, command: freemix.protocol.DspDeskCommand) -> Option<str> {
+    if (try command.validate()).is_err() || (try freemix.protocol.validate_request_id(id)).is_err()
+        || (try freemix.protocol.validate_request_id(key)).is_err() { return .None }
+    dsp_wire_line(.Client(.Command(DspWireCommand {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: key.clone(),
+        expected_revision: .Some(revision), deadline_ms: .None, payload: .Dsp { operation: command.clone() },
+    })))
+}
+
+/// The strip in a line of the server. `None`: the line is something else.
+priv fn dsp_wire_answer(line: str) -> Option<freemix.protocol.DspDeskMessage> {
+    if line.len() < 2 || line.len() > freemix.protocol.MAX_LINE_BYTES || line.byte(line.len() - 1) != '\n' { return .None }
+    let .Ok(read) = (try std.json.decode<DspWireIn>("${line[0..line.len() - 1]}")) else { return .None }
+    let .Server(.DspDesk(message)) = read
+    if (try message.validate()).is_err() { .None } else { .Some(message.clone()) }
+}
+
+/// The input that a `dsp_changed` event names, or 0 if it cannot be read.
+priv fn dsp_wire_changed(payload: str) -> u64 {
+    let .Ok(read) = (try std.json.decode<DspWireEvent>(payload)) else { return 0 }
+    let .DspChanged { change, .. } = read
+    change.input.value
+}

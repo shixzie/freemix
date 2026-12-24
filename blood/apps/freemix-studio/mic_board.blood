@@ -1,0 +1,799 @@
+namespace freemix_studio_main
+
+// The Mic Mix page without AppKit (AU-007): the gain-sharing groups, what the
+// operator chose and typed, and the next command. One command is out at a time,
+// and each names the fingerprint of the groups it was made from.
+//
+// A command whose outcome is unknown is a doubt. Nothing else is sent until
+// the operator settles it, and only the operator sends it again, with its
+// first key, so the server applies it at most once.
+
+priv const MB_FIRST: i64 = 1901
+priv const MB_REFRESH: i64 = 1901
+priv const MB_NEW: i64 = 1902
+/// The shown group on or off.
+priv const MB_GROUP_ON: i64 = 1903
+priv const MB_HOLD_LAST: i64 = 1904
+priv const MB_DELETE: i64 = 1905
+priv const MB_CLEAR: i64 = 1906
+priv const MB_SAVE: i64 = 1907
+priv const MB_DISCARD: i64 = 1908
+priv const MB_KEEP: i64 = 1909
+priv const MB_REPEAT: i64 = 1910
+priv const MB_DISMISS: i64 = 1911
+/// The input of the menu joins this group, from another one if need be.
+priv const MB_ADD: i64 = 1912
+priv const MB_REMOVE: i64 = 1913
+/// The chosen microphone on or off, for the menu.
+priv const MB_SWITCH: i64 = 1914
+priv const MB_LIGHTER: i64 = 1915
+priv const MB_HEAVIER: i64 = 1916
+priv const MB_LOWER: i64 = 1917
+priv const MB_HIGHER: i64 = 1918
+priv const MB_BACK: i64 = 1919
+priv const MB_NEXT: i64 = 1920
+priv const MB_ROW: i64 = 1921
+priv const MB_ROW_ON: i64 = 1931
+priv const MB_ROWS: u64 = 8
+priv const MB_GROUP: i64 = 1941
+priv const MB_GROUPS: u64 = 8
+priv const MB_LAST: i64 = 1999
+
+priv const MIC_BOARD_AGAIN_MS: u64 = 4_000
+/// Longer than the session's own limit, so that the page hears it from there.
+priv const MIC_BOARD_WAIT_MS: u64 = 12_000
+
+/// The text fields, in reading order. The first five belong to the group and
+/// the others to the chosen microphone.
+priv const MIC_BOARD_FIELDS: u64 = 7
+priv const MIC_BOARD_GROUP_FIELDS: u64 = 5
+priv const MIC_BOARD_WEIGHT: u64 = 5
+
+/// What the window's own session knows of the inputs. The padlocks here only
+/// explain; the server decides.
+@derive(Eq)
+priv struct MicBoardStage {
+    inputs: Vec<(u64, str)> = []
+    locked: Vec<u64> = []
+    project_locked: bool = false
+}
+
+priv fn mic_board_stage(view: freemix.studio_admin.OutputView) -> MicBoardStage {
+    let out = MicBoardStage { inputs: view.catalogue.map { row => (row.input.value, row.name.clone()) } }
+    if view.online {
+        out.locked = view.locked_inputs.clone()
+        out.project_locked = view.edit_refusal == .Some(freemix.ui.PROJECT_LOCKED_REASON.clone())
+    }
+    out
+}
+
+/// The groups at one revision, with what the mixer last did.
+@derive(Eq)
+priv struct MicBoardPicture {
+    server: freemix.protocol.ServerIdentity
+    /// The newest revision that changed nothing in the groups.
+    revision: u64
+    /// The last revision that may have changed something in them.
+    touched: u64
+    config: freemix.protocol.MicDeskConfig
+    live: Option<freemix.protocol.MicDeskStatus> = .None
+}
+
+/// What the page knows of its session.
+priv struct MicBoardData {
+    online: bool = false
+    /// Counts broken connections, so that a short break is not missed.
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    /// Why there is no session or no picture.
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    /// False while a change that is known of has not been read yet.
+    current: bool = false
+    picture: Option<MicBoardPicture> = .None
+    stage: MicBoardStage = MicBoardStage {}
+}
+
+/// Send it once, now. `again` is the operator's own repeat of an edit whose
+/// outcome is unknown: the token is that of the first time, and so is the key.
+@derive(Eq)
+priv struct MicBoardOperation { token: u64, command: freemix.protocol.MicDeskCommand, revision: u64, again: bool = false }
+
+@derive(Eq, Show)
+priv enum MicBoardOutcome {
+    Accepted { revision: u64 }
+    /// Nothing was done, because the show or the groups changed first.
+    Stale
+    /// `issue` is the daemon's code. Its message is never shown.
+    Refused { issue: str }
+    /// It never left this Mac.
+    Unsent
+    /// It may have been done.
+    Unknown
+}
+
+priv struct MicBoardFlight { operation: MicBoardOperation, server: freemix.protocol.ServerIdentity, at_ms: u64 }
+
+priv struct MicBoardDoubt { operation: MicBoardOperation, server: freemix.protocol.ServerIdentity }
+
+/// What the groups say about a doubt.
+@derive(Copy, Eq, Show)
+priv enum MicBoardVerdict { Reading, Untouched, Looks, Changed, Gone }
+
+// The last accepted edit of this page, until its result is on screen. A group
+// or input that is not 0 is chosen then.
+@derive(Copy)
+priv struct MicBoardOwn { revision: u64, group: u64, input: u64 }
+
+/// Typed settings that are not saved: of a group, or of a microphone in it if
+/// `input` is not 0. `base` is what was saved when the typing began.
+priv struct MicBoardDraft { group: u64, input: u64, base: Vec<str>, texts: Vec<str>, conflict: bool = false }
+
+/// What was on screen when a control was pressed.
+@derive(Eq)
+priv struct MicBoardSeen { show: u64 = 0, fingerprint: Option<u32> = .None, group: u64 = 0, input: u64 = 0, page: u64 = 0 }
+
+priv struct MicBoardState {
+    online: bool = false
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    now_ms: u64 = 0
+    // Never starts over: a token names a retry key.
+    tokens: u64 = 0
+    // Counts the shows, whose numbers mean different things.
+    shows: u64 = 0
+    flight: Option<MicBoardFlight> = .None
+    doubt: Option<MicBoardDoubt> = .None
+    own: Option<MicBoardOwn> = .None
+    picture: Option<MicBoardPicture> = .None
+
+    // The shown group and the chosen microphone in it, or 0.
+    group: u64 = 0
+    input: u64 = 0
+    page: u64 = 0
+    // The input that Add takes, or 0.
+    joining: u64 = 0
+    draft: Option<MicBoardDraft> = .None
+
+    // A control that was pressed once, what it was for, and until when the
+    // second press counts.
+    again: i64 = 0
+    again_for: MicBoardSeen = MicBoardSeen {}
+    again_until: u64 = 0
+    note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    warn: bool = false
+}
+
+priv fn mic_board_say(mut s: MicBoardState, en: str, es: str, warn: bool = true) {
+    s.note = freemix.ui.guide_text(en, es)
+    s.warn = warn
+}
+
+priv fn mic_board_calm(mut s: MicBoardState) {
+    s.again = 0
+    s.again_until = 0
+}
+
+priv fn mic_board_audio(role: Option<freemix.protocol.Role>) -> bool { if role is .Some(r) { r.allows_audio() } else { false } }
+
+// ---- What is chosen ------------------------------------------------------
+
+priv fn mic_board_config(s: MicBoardState) -> freemix.protocol.MicDeskConfig {
+    if s.picture is .Some(picture) { picture.config.clone() } else { freemix.protocol.MicDeskConfig {} }
+}
+
+priv fn mic_board_group(s: MicBoardState) -> Option<freemix.protocol.MicDeskGroup> { mic_board_config(s).group(s.group) }
+
+/// The chosen microphone, if it is in the shown group.
+priv fn mic_board_member(s: MicBoardState) -> Option<freemix.protocol.MicDeskMember> {
+    let .Some(group) = mic_board_group(s) else { return .None }
+    for m in group.members { if m.input.value == s.input { return .Some(m) } }
+    .None
+}
+
+/// The microphones on the shown page of the list.
+priv fn mic_board_rows(s: MicBoardState) -> Vec<freemix.protocol.MicDeskMember> {
+    let out: Vec<freemix.protocol.MicDeskMember> = []
+    let .Some(group) = mic_board_group(s) else { return out }
+    for i in 0..group.members.len() { if i / MB_ROWS == s.page { out.push(group.members[i]) } }
+    out
+}
+
+priv fn mic_board_last_page(s: MicBoardState) -> u64 {
+    if mic_board_group(s) is .Some(group) { title_desk_last_page(group.members.len(), MB_ROWS) } else { 0 }
+}
+
+/// Every input that is not in the shown group, and the group it is in or 0.
+priv fn mic_board_joiners(s: MicBoardState, data: MicBoardData) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if mic_board_group(s).is_none() { return out }
+    let config = mic_board_config(s)
+    for row in data.stage.inputs {
+        let at: u64 = if config.member(input_wire(row.0)) is .Some((number, _)) { number } else { 0 }
+        if at != s.group { out.push((row.0, at)) }
+    }
+    out
+}
+
+priv fn mic_board_seen(s: MicBoardState) -> MicBoardSeen {
+    MicBoardSeen { show: s.shows, group: s.group, input: s.input, page: s.page,
+        fingerprint: if s.picture is .Some(picture) { Option.Some(picture.config.fingerprint()) } else { Option.None } }
+}
+
+priv fn mic_board_choose_group(mut s: MicBoardState, number: u64) {
+    if number == s.group { return }
+    s.group = number
+    s.input = 0
+    s.page = 0
+    s.joining = 0
+    mic_board_calm(mut s)
+}
+
+/// Chooses a microphone of the shown group and turns to its page.
+priv fn mic_board_choose_input(mut s: MicBoardState, input: u64) {
+    let .Some(group) = mic_board_group(s) else { return }
+    for i in 0..group.members.len() {
+        if group.members[i].input.value == input {
+            s.input = input
+            s.page = i / MB_ROWS
+        }
+    }
+}
+
+// ---- Typed settings ------------------------------------------------------
+
+/// The saved settings as the fields show them: of a group, or of a microphone
+/// in it if `input` is not 0. `None` if there is no such thing.
+priv fn mic_board_saved(s: MicBoardState, number: u64, input: u64) -> Option<Vec<str>> {
+    let .Some(group) = mic_board_config(s).group(number) else { return .None }
+    if input == 0 {
+        return .Some([group.name.clone(), designer_decimal(group.response_us.to_i64(), 3), designer_decimal(group.hold_us.to_i64(), 3),
+            designer_decimal(group.threshold_millidb, 3), designer_decimal(group.priority_duck_millidb, 3)].to_vec())
+    }
+    for m in group.members {
+        if m.input.value == input { return .Some([designer_decimal(m.weight_milli.to_i64(), 3), "${m.priority}"].to_vec()) }
+    }
+    .None
+}
+
+/// The unsaved settings of what is on screen.
+priv fn mic_board_drafted(s: MicBoardState, member: bool) -> Option<MicBoardDraft> {
+    let .Some(draft) = s.draft else { return .None }
+    let fits = draft.group == s.group && draft.input == (if member { s.input } else { 0 }) && !(member && s.input == 0)
+    if fits { .Some(draft.clone()) } else { .None }
+}
+
+/// The unsaved settings on screen, whichever they are.
+priv fn mic_board_draft_shown(s: MicBoardState) -> Option<MicBoardDraft> {
+    if mic_board_drafted(s, false) is .Some(draft) { return .Some(draft) }
+    mic_board_drafted(s, true)
+}
+
+/// What field `at` holds.
+priv fn mic_board_text(s: MicBoardState, at: u64) -> str {
+    let member = at >= MIC_BOARD_GROUP_FIELDS
+    if member && s.input == 0 { return "" }
+    let i = if member { at - MIC_BOARD_GROUP_FIELDS } else { at }
+    if mic_board_drafted(s, member) is .Some(draft) { return draft.texts.get_cloned(i) ?? "" }
+    let .Some(texts) = mic_board_saved(s, s.group, if member { s.input } else { 0 }) else { return "" }
+    texts.get_cloned(i) ?? ""
+}
+
+/// Whether the fields of the group, or of the chosen microphone, take typing.
+priv fn mic_board_editable(s: MicBoardState, data: MicBoardData, member: bool) -> bool {
+    if !mic_board_blocked(s, data).en.is_empty() || mic_board_group(s).is_none() || (member && mic_board_member(s).is_none()) { return false }
+    if s.draft.is_none() { return true }
+    mic_board_drafted(s, member) is .Some(draft) && !draft.conflict
+}
+
+/// Takes what was typed into field `at`.
+priv fn mic_board_typed(mut s: MicBoardState, data: MicBoardData, at: u64, text: str) {
+    if text == mic_board_text(s, at) { return }
+    let member = at >= MIC_BOARD_GROUP_FIELDS
+    if text == "\n" { return mic_board_say(mut s, "This text is too long.", "El texto es demasiado largo.") }
+    if s.draft.is_some() && mic_board_drafted(s, member).is_none() {
+        return mic_board_say(mut s, "Other settings are not saved yet. Save or discard them first.", "Hay otros ajustes sin guardar. Guárdalos o descártalos antes.")
+    }
+    if !mic_board_editable(s, data, member) { return }
+    let input = if member { s.input } else { 0 }
+    let i = if member { at - MIC_BOARD_GROUP_FIELDS } else { at }
+    let .Some(saved) = mic_board_saved(s, s.group, input) else { return }
+    let draft = mic_board_drafted(s, member) ?? MicBoardDraft { group: s.group, input, base: saved.clone(), texts: saved.clone() }
+    if i >= draft.texts.len() { return }
+    draft.texts[i] = text.clone()
+    // Typed back to what is saved.
+    if draft.texts == saved { s.draft = .None } else { s.draft = .Some(draft) }
+}
+
+priv fn mic_board_number(text: str, places: u64, low: i64, high: i64) -> Option<i64> {
+    let value = designer_parse(text, places)?
+    if value < low || value > high { .None } else { .Some(value) }
+}
+
+/// The group as typed, with the switches and members it has now.
+priv fn mic_board_typed_group(group: freemix.protocol.MicDeskGroup, texts: Vec<str>) -> Result<freemix.protocol.MicDeskGroup, freemix.ui.GuideText> {
+    let next = group.clone()
+    next.name = texts[0].trim().clone()
+    if next.name.is_empty() || next.name.len() > freemix.protocol.MAX_MIC_DESK_NAME_BYTES {
+        return .Err(freemix.ui.guide_text("Enter a group name of up to 32 bytes.", "Escribe un nombre de grupo de hasta 32 bytes."))
+    }
+    let .Some(response) = mic_board_number(texts[1], 3, 1_000, 2_000_000) else { return .Err(freemix.ui.guide_text("Response goes from 1 to 2000 ms.", "La respuesta va de 1 a 2000 ms.")) }
+    let .Some(hold) = mic_board_number(texts[2], 3, 0, 5_000_000) else { return .Err(freemix.ui.guide_text("Hold goes from 0 to 5000 ms.", "La retención va de 0 a 5000 ms.")) }
+    let .Some(threshold) = mic_board_number(texts[3], 3, freemix.protocol.MIN_MIC_DESK_MILLIDB, 0) else { return .Err(freemix.ui.guide_text("The threshold goes from -96 to 0 dB.", "El umbral va de -96 a 0 dB.")) }
+    let .Some(duck) = mic_board_number(texts[4], 3, freemix.protocol.MIN_MIC_DESK_MILLIDB, 0) else { return .Err(freemix.ui.guide_text("The priority duck goes from -96 to 0 dB.", "La atenuación por prioridad va de -96 a 0 dB.")) }
+    next.response_us = response.to_u64()
+    next.hold_us = hold.to_u64()
+    next.threshold_millidb = threshold
+    next.priority_duck_millidb = duck
+    .Ok(next)
+}
+
+priv fn mic_board_typed_member(member: freemix.protocol.MicDeskMember, texts: Vec<str>) -> Result<freemix.protocol.MicDeskMember, freemix.ui.GuideText> {
+    let .Some(weight) = mic_board_number(texts[0], 3, 1, 16_000) else { return .Err(freemix.ui.guide_text("The weight goes from 0.001 to 16. 1 is neutral.", "El peso va de 0.001 a 16. 1 es neutro.")) }
+    let .Some(priority) = mic_board_number(texts[1], 0, 0, 255) else { return .Err(freemix.ui.guide_text("The priority is a whole number from 0 to 255.", "La prioridad es un número entero de 0 a 255.")) }
+    .Ok(freemix.protocol.MicDeskMember { weight_milli: weight.to_u64(), priority: priority.to_u64(), ..member })
+}
+
+// ---- Following the session -----------------------------------------------
+
+priv fn mic_board_home(a: freemix.protocol.ServerIdentity, b: freemix.protocol.ServerIdentity) -> bool {
+    a.engine_id == b.engine_id && a.project_id == b.project_id && a.log_id == b.log_id
+}
+
+// Everything the server said, and all that was made of it.
+priv fn mic_board_blank(mut s: MicBoardState) {
+    s.picture = .None
+    s.own = .None
+    s.draft = .None
+    s.shows += 1
+    mic_board_choose_group(mut s, 0)
+    mic_board_calm(mut s)
+}
+
+priv fn mic_board_unsure(mut s: MicBoardState) {
+    let .Some(flight) = s.flight.take() else { return }
+    s.doubt = .Some(MicBoardDoubt { operation: flight.operation.clone(), server: flight.server.clone() })
+    mic_board_say(mut s, "", "")
+}
+
+// Follows the choice and the draft from the old picture to `next`.
+priv fn mic_board_follow(mut s: MicBoardState, next: MicBoardPicture) {
+    let had = false
+    if s.picture is .Some(old) {
+        if mic_board_home(old.server, next.server) { had = true }
+        else {
+            // Numbers of another show mean nothing in this one.
+            let lost = s.draft.is_some()
+            mic_board_blank(mut s)
+            if lost { mic_board_say(mut s, "This is another show now, so the unsaved settings were dropped.", "Es otro proyecto, así que se descartaron los ajustes sin guardar.") }
+        }
+    }
+    let before = mic_board_seen(s).fingerprint
+    s.picture = .Some(next.clone())
+    let changed = before != mic_board_seen(s).fingerprint
+    // Only this page's edit lies between the two pictures.
+    let ours = false
+    if s.own is .Some(own) && next.revision >= own.revision {
+        ours = next.touched == own.revision
+        s.own = .None
+        if own.group != 0 && next.config.group(own.group).is_some() { mic_board_choose_group(mut s, own.group) }
+        if own.input != 0 { mic_board_choose_input(mut s, own.input) }
+    }
+    let elsewhere = had && changed && !ours
+    if changed { mic_board_calm(mut s) }
+    if elsewhere { mic_board_say(mut s, "The microphone groups changed. Look again.", "Los grupos de micrófonos cambiaron. Revísalos.") }
+    if mic_board_group(s).is_none() {
+        let first: u64 = 0
+        for g in next.config.groups { if first == 0 || g.number < first { first = g.number } }
+        mic_board_choose_group(mut s, first)
+    }
+    if mic_board_member(s).is_none() { s.input = 0 }
+    s.page = std.num.min(s.page, mic_board_last_page(s))
+    if !changed { return }
+    let .Some(draft) = s.draft.clone() else { return }
+    let .Some(saved) = mic_board_saved(s, draft.group, draft.input) else {
+        s.draft = .None
+        if elsewhere { mic_board_say(mut s, "The unsaved settings were dropped: their group or microphone is gone.", "Se descartaron los ajustes sin guardar: su grupo o micrófono ya no está.") }
+        return
+    }
+    if saved == draft.texts {
+        s.draft = .None
+        return
+    }
+    // Members and switches are not part of the typed settings.
+    draft.conflict = saved != draft.base
+    s.draft = .Some(draft)
+}
+
+/// Follows the session. Call once per pass, before anything else.
+priv fn mic_board_sync(mut s: MicBoardState, data: MicBoardData, now_ms: u64) {
+    s.now_ms = now_ms
+    if s.epoch != data.epoch || (s.online && !data.online) {
+        mic_board_unsure(mut s)
+        mic_board_calm(mut s)
+    }
+    s.online = data.online
+    s.epoch = data.epoch
+    if data.role.is_some() && data.role != s.role {
+        mic_board_calm(mut s)
+        if !mic_board_audio(data.role) {
+            // Whoever may not read the groups keeps nothing of them here.
+            mic_board_blank(mut s)
+            s.flight = .None
+            s.doubt = .None
+            mic_board_say(mut s, "", "")
+        }
+        s.role = data.role
+    }
+    if s.again != 0 && now_ms >= s.again_until { mic_board_calm(mut s) }
+    if s.flight is .Some(flight) && now_ms.saturating_sub(flight.at_ms) >= MIC_BOARD_WAIT_MS { mic_board_unsure(mut s) }
+    // While offline the last groups stay on screen, but nothing acts on them.
+    if data.picture is .Some(next) && mic_board_audio(s.role) {
+        let same = s.picture is .Some(old) && old == next
+        if !same { mic_board_follow(mut s, next) }
+    }
+    if s.joining != 0 && !(mic_board_joiners(s, data).any { row => row.0 == s.joining }) { s.joining = 0 }
+}
+
+// ---- Doubt ---------------------------------------------------------------
+
+priv fn mic_board_verdict(s: MicBoardState, data: MicBoardData) -> MicBoardVerdict {
+    let .Some(doubt) = s.doubt else { return .Reading }
+    if !data.online || !data.current { return .Reading }
+    let .Some(picture) = s.picture else { return .Reading }
+    if !mic_board_home(picture.server, doubt.server) { return .Gone }
+    let command = doubt.operation.command
+    if picture.config.fingerprint() == command.fingerprint { return .Untouched }
+    let looks = match command.operation {
+        .SetGroup { group } => picture.config.group(group.number) == .Some(group.clone()),
+        .EnableGroup { number, enabled } => picture.config.group(number) is .Some(g) && g.enabled == enabled,
+        .RemoveGroup { number } => picture.config.group(number).is_none(),
+        .SetMember { number, member } => picture.config.member(member.input) == .Some((number, member)),
+        .RemoveMember { input } => picture.config.member(input).is_none(),
+        .Clear => picture.config.groups.is_empty(),
+    }
+    if looks { .Looks } else { .Changed }
+}
+
+/// Why the edit in doubt cannot be repeated, or "".
+priv fn mic_board_unrepeatable(s: MicBoardState, data: MicBoardData) -> freemix.ui.GuideText {
+    if s.doubt.is_none() { return freemix.ui.guide_text("There is nothing to repeat.", "No hay nada que repetir.") }
+    match mic_board_verdict(s, data) {
+        .Reading => freemix.ui.guide_text("Reading the groups first.", "Antes se leen los grupos."),
+        .Gone => freemix.ui.guide_text("The show was replaced. Dismiss this change.", "El proyecto se reemplazó. Descarta este cambio."),
+        _ => freemix.ui.guide_text("", ""),
+    }
+}
+
+// ---- Commands ------------------------------------------------------------
+
+/// Why no command can be sent now, or "".
+priv fn mic_board_blocked(s: MicBoardState, data: MicBoardData) -> freemix.ui.GuideText {
+    if data.role.is_some() && !mic_board_audio(data.role) { return freemix.ui.guide_text("Microphone groups need the audio, operator or admin role.", "Los grupos de micrófonos requieren el rol de audio, operador o administrador.") }
+    if !data.online {
+        return if data.problem.en.is_empty() { freemix.ui.guide_text("Waiting for the server.", "Esperando al servidor.") } else { data.problem.clone() }
+    }
+    if s.flight.is_some() { return freemix.ui.guide_text("Waiting for the last change.", "Esperando el último cambio.") }
+    if s.doubt.is_some() { return freemix.ui.guide_text("Repeat or dismiss the last change first.", "Repite o descarta antes el último cambio.") }
+    if !data.problem.en.is_empty() { return data.problem.clone() }
+    if s.picture.is_none() || !data.current { return freemix.ui.guide_text("Reading the groups.", "Leyendo los grupos.") }
+    if data.stage.project_locked { return mic_board_reason("project_locked") }
+    freemix.ui.guide_text("", "")
+}
+
+/// The groups after an operation, as the server makes them.
+priv fn mic_board_after(config: freemix.protocol.MicDeskConfig, operation: freemix.protocol.MicDeskOperation) -> freemix.protocol.MicDeskConfig {
+    let next = config.clone()
+    match operation {
+        .SetGroup { group } => {
+            let found = false
+            for g in mut next.groups {
+                if g.number == group.number {
+                    g = group.clone()
+                    found = true
+                }
+            }
+            if !found { next.groups.push(group.clone()) }
+        }
+        .EnableGroup { number, enabled } => for g in mut next.groups { if g.number == number { g.enabled = enabled } },
+        .RemoveGroup { number } => next.groups = config.groups.filter { g => g.number != number },
+        .SetMember { number, member } => {
+            for i in 0..next.groups.len() {
+                let kept: Vec<freemix.protocol.MicDeskMember> = []
+                let found = false
+                for m in next.groups[i].members {
+                    if m.input != member.input { kept.push(m) }
+                    else if next.groups[i].number == number {
+                        kept.push(member)
+                        found = true
+                    }
+                }
+                if next.groups[i].number == number && !found { kept.push(member) }
+                next.groups[i].members = move kept
+            }
+        }
+        .RemoveMember { input } => {
+            for i in 0..next.groups.len() {
+                let kept = next.groups[i].members.filter { m => m.input != input }
+                next.groups[i].members = move kept
+            }
+        }
+        .Clear => next.groups.clear(),
+    }
+    next
+}
+
+/// Everything that decides how an input shares, or `None` if it does not.
+priv fn mic_board_sharing(config: freemix.protocol.MicDeskConfig, input: freemix.protocol.WireInputId) -> Option<freemix.protocol.MicDeskGroup> {
+    for g in config.groups {
+        if !g.enabled || !(g.members.any { m => m.input == input && m.enabled }) { continue }
+        let group = g.clone()
+        group.name = ""
+        group.members = g.members.filter { m => m.enabled }
+        return .Some(group)
+    }
+    .None
+}
+
+/// The closed padlock that holds this edit, or 0. An input's padlock holds
+/// every edit that changes how that input shares, so also one of another
+/// microphone in its group. A new group name passes.
+priv fn mic_board_padlock(stage: MicBoardStage, old: freemix.protocol.MicDeskConfig, new: freemix.protocol.MicDeskConfig) -> u64 {
+    for id in stage.locked {
+        let input = input_wire(id)
+        if old.member(input) != new.member(input) || mic_board_sharing(old, input) != mic_board_sharing(new, input) { return id }
+    }
+    0
+}
+
+/// What a control asks for, before the padlocks and limits.
+priv fn mic_board_wish(s: MicBoardState, config: freemix.protocol.MicDeskConfig, tag: i64) -> Result<freemix.protocol.MicDeskOperation, freemix.ui.GuideText> {
+    if tag == MB_NEW {
+        for number in 1..=freemix.protocol.MAX_MIC_DESK_GROUPS {
+            if config.group(number).is_none() { return .Ok(.SetGroup { group: freemix.protocol.MicDeskGroup { number, name: "Microphones ${number}" } }) }
+        }
+        return .Err(freemix.ui.guide_text("A show has at most 8 groups.", "Un proyecto tiene como máximo 8 grupos."))
+    }
+    if config.groups.is_empty() { return .Err(freemix.ui.guide_text("There is no group yet. Press New group.", "Aún no hay ningún grupo. Pulsa Grupo nuevo.")) }
+    if tag == MB_CLEAR { return .Ok(.Clear) }
+    let .Some(group) = config.group(s.group) else { return .Err(freemix.ui.guide_text("Choose a group first.", "Elige antes un grupo.")) }
+    match tag {
+        MB_GROUP_ON => return .Ok(.EnableGroup { number: group.number, enabled: !group.enabled }),
+        MB_HOLD_LAST => {
+            group.hold_last = !group.hold_last
+            return .Ok(.SetGroup { group })
+        }
+        MB_DELETE => return .Ok(.RemoveGroup { number: group.number }),
+        MB_ADD => {
+            if s.joining == 0 { return .Err(freemix.ui.guide_text("Choose an input to add first.", "Elige antes la entrada que quieres añadir.")) }
+            // A microphone that moves keeps its weight and priority.
+            let input = input_wire(s.joining)
+            let member = if config.member(input) is .Some((_, old)) { old } else { freemix.protocol.MicDeskMember { input } }
+            return .Ok(.SetMember { number: group.number, member })
+        }
+        MB_SAVE => {
+            let .Some(draft) = mic_board_draft_shown(s) else { return .Err(freemix.ui.guide_text("There are no unsaved settings here.", "Aquí no hay ajustes sin guardar.")) }
+            if draft.conflict { return .Err(freemix.ui.guide_text("These settings changed since you typed. Keep yours or discard them.", "Estos ajustes cambiaron desde que escribiste. Conserva los tuyos o descártalos.")) }
+            if draft.input == 0 {
+                return match mic_board_typed_group(group, draft.texts) { .Ok(next) => .Ok(.SetGroup { group: next }), .Err(why) => .Err(why) }
+            }
+            let .Some(member) = mic_board_member(s) else { return .Err(freemix.ui.guide_text("Choose a microphone first.", "Elige antes un micrófono.")) }
+            return match mic_board_typed_member(member, draft.texts) { .Ok(next) => .Ok(.SetMember { number: group.number, member: next }), .Err(why) => .Err(why) }
+        }
+        _ => {}
+    }
+    if tag >= MB_ROW_ON && tag < MB_ROW_ON + MB_ROWS.to_i64() {
+        let .Some(row) = mic_board_rows(s).get_cloned((tag - MB_ROW_ON).to_u64()) else { return .Err(freemix.ui.guide_text("There is no microphone here.", "Aquí no hay ningún micrófono.")) }
+        return .Ok(.SetMember { number: group.number, member: freemix.protocol.MicDeskMember { enabled: !row.enabled, ..row } })
+    }
+    let .Some(member) = mic_board_member(s) else { return .Err(freemix.ui.guide_text("Choose a microphone first.", "Elige antes un micrófono.")) }
+    match tag {
+        MB_REMOVE => .Ok(.RemoveMember { input: member.input }),
+        MB_SWITCH => .Ok(.SetMember { number: group.number, member: freemix.protocol.MicDeskMember { enabled: !member.enabled, ..member } }),
+        _ => .Err(freemix.ui.guide_text("", "")),
+    }
+}
+
+/// The command behind a control, or why it is off.
+priv fn mic_board_plan(s: MicBoardState, data: MicBoardData, tag: i64) -> Result<freemix.protocol.MicDeskCommand, freemix.ui.GuideText> {
+    let why = mic_board_blocked(s, data)
+    if !why.en.is_empty() { return .Err(why) }
+    let config = mic_board_config(s)
+    let operation = match mic_board_wish(s, config, tag) { .Ok(operation) => operation, .Err(why) => return .Err(why) }
+    let next = mic_board_after(config, operation)
+    let locked = mic_board_padlock(data.stage, config, next)
+    if locked != 0 {
+        let name = mic_board_name(data.stage, locked)
+        return .Err(freemix.ui.guide_text("The padlock of ${name.en} is closed, and this would change how it shares.", "El candado de ${name.es} está cerrado y esto cambiaría cómo comparte."))
+    }
+    let count: u64 = 0
+    for g in next.groups { count += g.members.len() }
+    if count > freemix.protocol.MAX_MIC_DESK_MEMBERS { return .Err(mic_board_reason("too_many_microphones")) }
+    let command = freemix.protocol.MicDeskCommand { fingerprint: config.fingerprint(), operation }
+    if (try command.validate()).is_err() || (try next.validate()).is_err() { return .Err(mic_board_reason("invalid_mic_automix")) }
+    .Ok(command)
+}
+
+// Drops settings that would have to be typed again.
+priv fn mic_board_twice(tag: i64) -> bool { tag == MB_DELETE || tag == MB_CLEAR }
+
+priv fn mic_board_launch(mut s: MicBoardState, operation: MicBoardOperation, server: freemix.protocol.ServerIdentity) -> Option<MicBoardOperation> {
+    s.flight = .Some(MicBoardFlight { operation: operation.clone(), server: server.clone(), at_ms: s.now_ms })
+    .Some(operation.clone())
+}
+
+// A step of the weight in tenths, or of the priority.
+priv fn mic_board_nudge(mut s: MicBoardState, data: MicBoardData, tag: i64) {
+    let .Some(member) = mic_board_member(s) else { return }
+    if tag == MB_LIGHTER || tag == MB_HEAVIER {
+        let now = designer_parse(mic_board_text(s, MIC_BOARD_WEIGHT), 3) ?? member.weight_milli.to_i64()
+        let next = if tag == MB_LIGHTER { now - 100 } else { now + 100 }
+        return mic_board_typed(mut s, data, MIC_BOARD_WEIGHT, designer_decimal(std.num.max(1, std.num.min(16_000, next)), 3))
+    }
+    let now = designer_parse(mic_board_text(s, MIC_BOARD_WEIGHT + 1), 0) ?? member.priority.to_i64()
+    let next = if tag == MB_LOWER { now - 1 } else { now + 1 }
+    let level: i64 = std.num.max(0i64, std.num.min(255i64, next))
+    mic_board_typed(mut s, data, MIC_BOARD_WEIGHT + 1, "${level}")
+}
+
+// Controls that only change what is shown, chosen or typed here.
+priv fn mic_board_local(mut s: MicBoardState, data: MicBoardData, tag: i64) -> bool {
+    match tag {
+        MB_BACK => s.page = s.page.saturating_sub(1),
+        MB_NEXT => s.page = std.num.min(s.page + 1, mic_board_last_page(s)),
+        MB_LIGHTER | MB_HEAVIER | MB_LOWER | MB_HIGHER => mic_board_nudge(mut s, data, tag),
+        // Also drops settings of another place, which would block typing here.
+        MB_DISCARD => if s.flight.is_none() {
+            s.draft = .None
+            mic_board_say(mut s, "", "")
+        },
+        MB_KEEP => if data.current && mic_board_draft_shown(s) is .Some(draft) && draft.conflict && mic_board_saved(s, draft.group, draft.input) is .Some(saved) {
+            s.draft = .Some(MicBoardDraft { base: saved, conflict: false, ..draft })
+            mic_board_say(mut s, "Your settings now replace those on the server. Save sends them.", "Tus ajustes reemplazarán los del servidor. Guardar los envía.", false)
+        },
+        MB_DISMISS => if s.doubt.is_some() && data.online && data.current {
+            s.doubt = .None
+            mic_board_say(mut s, "", "")
+        },
+        _ => {
+            if tag >= MB_ROW && tag < MB_ROW + MB_ROWS.to_i64() {
+                if mic_board_rows(s).get_cloned((tag - MB_ROW).to_u64()) is .Some(row) {
+                    s.input = row.input.value
+                    mic_board_say(mut s, "", "")
+                }
+                return true
+            }
+            if tag >= MB_GROUP && tag < MB_GROUP + MB_GROUPS.to_i64() {
+                let number = (tag - MB_GROUP).to_u64() + 1
+                if mic_board_config(s).group(number).is_some() {
+                    mic_board_choose_group(mut s, number)
+                    mic_board_say(mut s, "", "")
+                }
+                return true
+            }
+            return false
+        }
+    }
+    true
+}
+
+/// Presses a control of the picture the operator saw. If the groups are now
+/// others, nothing is sent. Perform the result at once. Refresh is the host's
+/// to do.
+priv fn mic_board_press(mut s: MicBoardState, data: MicBoardData, tag: i64, seen: MicBoardSeen) -> Option<MicBoardOperation> {
+    let (again, again_for) = (s.again, s.again_for.clone())
+    mic_board_calm(mut s)
+    if tag == MB_REFRESH { return .None }
+    if tag == MB_REPEAT {
+        if !mic_board_unrepeatable(s, data).en.is_empty() || s.flight.is_some() || !mic_board_audio(s.role) { return .None }
+        let .Some(doubt) = s.doubt.take() else { return .None }
+        mic_board_say(mut s, "", "")
+        return mic_board_launch(mut s, MicBoardOperation { again: true, ..doubt.operation.clone() }, doubt.server)
+    }
+    if tag != MB_DISMISS && tag != MB_DISCARD && seen != mic_board_seen(s) {
+        mic_board_say(mut s, "The groups changed. Look again before pressing.", "Los grupos cambiaron. Revisa antes de pulsar.")
+        return .None
+    }
+    if mic_board_local(mut s, data, tag) { return .None }
+    let command = match mic_board_plan(s, data, tag) {
+        .Ok(command) => command,
+        .Err(why) => {
+            if !why.en.is_empty() { mic_board_say(mut s, why.en, why.es) }
+            return .None
+        }
+    }
+    if mic_board_twice(tag) && (again != tag || again_for != seen) {
+        s.again = tag
+        s.again_for = seen.clone()
+        s.again_until = s.now_ms.saturating_add(MIC_BOARD_AGAIN_MS)
+        return .None
+    }
+    let .Some(picture) = s.picture.clone() else { return .None }
+    mic_board_say(mut s, "", "")
+    s.tokens += 1
+    let token = s.tokens
+    mic_board_launch(mut s, MicBoardOperation { token, command, revision: picture.revision }, picture.server)
+}
+
+/// Whether a control does something now.
+priv fn mic_board_enabled(s: MicBoardState, data: MicBoardData, tag: i64) -> bool {
+    match tag {
+        MB_REFRESH => mic_board_audio(s.role) || !data.online,
+        MB_BACK => s.page > 0,
+        MB_NEXT => s.page < mic_board_last_page(s),
+        MB_LIGHTER | MB_HEAVIER | MB_LOWER | MB_HIGHER => mic_board_editable(s, data, true),
+        MB_DISCARD => s.draft.is_some() && s.flight.is_none(),
+        MB_KEEP => data.current && mic_board_draft_shown(s) is .Some(draft) && draft.conflict,
+        MB_REPEAT => s.flight.is_none() && mic_board_unrepeatable(s, data).en.is_empty(),
+        MB_DISMISS => s.doubt.is_some() && data.online && data.current,
+        _ => {
+            if tag >= MB_ROW && tag < MB_ROW + MB_ROWS.to_i64() { return (tag - MB_ROW).to_u64() < mic_board_rows(s).len() }
+            if tag >= MB_GROUP && tag < MB_GROUP + MB_GROUPS.to_i64() { return mic_board_config(s).group((tag - MB_GROUP).to_u64() + 1).is_some() }
+            mic_board_plan(s, data, tag).is_ok()
+        }
+    }
+}
+
+// ---- Answers -------------------------------------------------------------
+
+// What to choose once the result is on screen, and whether the draft is saved.
+priv fn mic_board_accept(mut s: MicBoardState, operation: MicBoardOperation, revision: u64) {
+    let own = MicBoardOwn { revision, group: 0, input: 0 }
+    match operation.command.operation {
+        .SetGroup { group } => {
+            own.group = group.number
+            if s.draft is .Some(draft) && draft.group == group.number && draft.input == 0
+                && mic_board_typed_group(group, draft.texts) == .Ok(group.clone()) { s.draft = .None }
+        }
+        .SetMember { number, member } => {
+            own.group = number
+            own.input = member.input.value
+            if s.draft is .Some(draft) && draft.input == member.input.value && mic_board_typed_member(member, draft.texts) == .Ok(member) { s.draft = .None }
+        }
+        _ => {}
+    }
+    s.own = .Some(own)
+}
+
+/// Reports what became of an operation. False: late or unknown.
+priv fn mic_board_answer(mut s: MicBoardState, token: u64, outcome: MicBoardOutcome) -> bool {
+    let .Some(held) = s.flight else { return false }
+    if held.operation.token != token { return false }
+    if outcome == .Unknown {
+        mic_board_unsure(mut s)
+        return true
+    }
+    let .Some(flight) = s.flight.take() else { return false }
+    let again = flight.operation.again
+    match outcome {
+        .Accepted { revision } => {
+            mic_board_accept(mut s, flight.operation, revision)
+            mic_board_say(mut s, "Done. Undo takes it back.", "Hecho. Deshacer lo revierte.", false)
+        }
+        .Stale => if again {
+            mic_board_say(mut s, "The server did not make this change: the show has moved on. Look before you make it again.",
+                "El servidor no hizo este cambio: el proyecto avanzó. Revisa antes de volver a hacerlo.")
+        } else {
+            mic_board_say(mut s, "The show changed first, so nothing was done. Look again.", "El proyecto cambió antes, así que no se hizo nada. Revísalo.")
+        },
+        .Refused { issue } => {
+            // Refused at the door, which says nothing about the first time.
+            if again && (issue == "resource_exhausted" || issue == "permission_denied" || issue == "forbidden") {
+                s.doubt = .Some(MicBoardDoubt { operation: flight.operation.clone(), server: flight.server.clone() })
+            }
+            let why = mic_board_reason(issue)
+            mic_board_say(mut s, why.en, why.es)
+        }
+        .Unsent => {
+            if again { s.doubt = .Some(MicBoardDoubt { operation: flight.operation.clone(), server: flight.server.clone() }) }
+            mic_board_say(mut s, "Not sent. Try again.", "No se envió. Inténtalo otra vez.")
+        }
+        .Unknown => {}
+    }
+    true
+}
+
+/// Whether closing the window would lose typed settings.
+priv fn mic_board_unsaved(s: MicBoardState) -> bool { s.draft.is_some() }
+
+/// Whether closing the window would lose sight of a change whose outcome is not known.
+priv fn mic_board_unsettled(s: MicBoardState) -> bool { s.flight.is_some() || s.doubt.is_some() }

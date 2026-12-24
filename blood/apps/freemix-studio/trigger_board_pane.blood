@@ -1,0 +1,324 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Triggers page. Main thread only. The host builds it in
+// an empty page that fills the window, and calls `trigger_board_turn` once per
+// pass, also while another page is shown, and `trigger_board_pressed` for each
+// tag from TB_FIRST to TB_LAST.
+//
+// Only native controls, in reading order, so the Tab key and VoiceOver reach
+// each one. Every text is in the window's language.
+
+// `said` is the title and spoken text that the control has.
+priv struct TbButton { tag: i64, view: Ref, said: str = "" }
+
+priv struct TbLine { button: Ref, when: TextLine, run: TextLine, said: str = "", alarm: bool = false }
+
+// A fixed text beside a field. The field carries the name for VoiceOver.
+priv struct TbCaption { line: TextLine, text: freemix.ui.GuideText }
+
+// A text field and what is in it. `id` is that of the window's Help.
+priv struct TbCell { id: str, view: Ref, shown: str = "" }
+
+priv struct TriggerBoardPane {
+    root: Ref
+    lang: freemix.ui.GuideLanguage = .En
+    // The language of the fixed names. None: not written yet.
+    named: Option<freemix.ui.GuideLanguage> = .None
+    summary: TextLine
+    inputs: Picker<u64>
+    list: TextLine
+    lines: Vec<TbLine>
+    arming: TextLine
+    editor: TextLine
+    events: Picker<u64>
+    shortcuts: Picker<u64>
+    captions: Vec<TbCaption>
+    unit: TextLine
+    // Amount, clock, delay and pause, in the order of `tb_cell_text`.
+    cells: Vec<TbCell>
+    buttons: Vec<TbButton>
+    hint: TextLine
+    // What the menus were last painted with. Only a difference from this is
+    // the operator's doing.
+    input_shown: u64 = 0
+    event_shown: u64 = 0
+    shortcut_shown: u64 = 0
+    seen: TbSeen = TbSeen {}
+}
+
+priv fn tb_button(mut out: Vec<TbButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+    out.push(TbButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)) })
+}
+
+priv fn tb_check(mut out: Vec<TbButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+    let view = check_box(root, picks, "", spot(x, top, w, 22.0))
+    OutputKit.set_tag(view, tag)
+    out.push(TbButton { tag, view })
+}
+
+priv fn tb_caption(mut out: Vec<TbCaption>, root: Ref, en: str, es: str, x: f64, top: f64, w: f64) needs { OutputKit } {
+    let line = text_line(root, x, top, w)
+    OutputKit.spoken(line.view, false)
+    out.push(TbCaption { line: move line, text: tb_text(en, es) })
+}
+
+priv fn tb_cell(mut out: Vec<TbCell>, root: Ref, id: str, x: f64, top: f64, w: f64) needs { OutputKit } {
+    out.push(TbCell { id: id.clone(), view: input_field(root, tb_field_name(id).en, tb_field_help(id).en, x, top, w) })
+}
+
+/// Builds the page inside `root`, which must fill the window's content view.
+priv fn build_trigger_board_pane(root: Ref, picks: Ref) -> TriggerBoardPane needs { OutputKit } {
+    let b: Vec<TbButton> = []
+    let c: Vec<TbCell> = []
+    let t: Vec<TbCaption> = []
+    let summary = text_line(root, 20.0, 66.0, 640.0, true)
+    let inputs = picker<u64>(root, "Input", "", 16.0, 88.0, 420.0)
+    tb_button(mut b, root, picks, TB_REFRESH, 564.0, 87.0, 100.0)
+
+    let list = text_line(root, 20.0, 124.0, 440.0)
+    tb_button(mut b, root, picks, TB_BACK, 484.0, 118.0, 46.0)
+    tb_button(mut b, root, picks, TB_NEXT, 528.0, 118.0, 46.0)
+    tb_button(mut b, root, picks, TB_ABOVE, 572.0, 118.0, 46.0)
+    tb_button(mut b, root, picks, TB_BELOW, 616.0, 118.0, 46.0)
+    let lines: Vec<TbLine> = []
+    for i in 0..TB_ROWS {
+        let top = 152.0 + i.to_f64() * 22.0
+        let button = push_button(root, picks, "", TB_ROW + i.to_i64(), spot(15.0, top - 2.0, 56.0, 22.0))
+        lines.push(TbLine { button, when: text_line(root, 76.0, top, 270.0, true), run: text_line(root, 352.0, top, 308.0) })
+    }
+    tb_button(mut b, root, picks, TB_NEW, 15.0, 334.0, 88.0)
+    tb_button(mut b, root, picks, TB_EARLIER, 101.0, 334.0, 88.0)
+    tb_button(mut b, root, picks, TB_LATER, 187.0, 334.0, 88.0)
+    tb_button(mut b, root, picks, TB_REMOVE, 273.0, 334.0, 104.0)
+    // Apart from the buttons that edit: these act on the air.
+    tb_button(mut b, root, picks, TB_ARM, 15.0, 370.0, 150.0)
+    tb_button(mut b, root, picks, TB_DISARM, 163.0, 370.0, 170.0)
+    tb_button(mut b, root, picks, TB_DISARM_ALL, 331.0, 370.0, 150.0)
+    let arming = text_line(root, 20.0, 404.0, 640.0)
+
+    let editor = text_line(root, 20.0, 436.0, 640.0, true)
+    tb_caption(mut t, root, "When", "Cuándo", 20.0, 464.0, 66.0)
+    let events = picker<u64>(root, "Event", "", 86.0, 460.0, 254.0)
+    tb_cell(mut c, root, "trigger.amount", 352.0, 462.0, 90.0)
+    let unit = text_line(root, 448.0, 464.0, 80.0)
+    tb_caption(mut t, root, "Clock", "Reloj", 20.0, 494.0, 66.0)
+    tb_cell(mut c, root, "trigger.clock", 90.0, 492.0, 246.0)
+    tb_caption(mut t, root, "Run", "Ejecutar", 352.0, 494.0, 58.0)
+    let shortcuts = picker<u64>(root, "Shortcut", "", 410.0, 490.0, 254.0)
+    tb_caption(mut t, root, "Delay", "Retardo", 20.0, 524.0, 66.0)
+    tb_cell(mut c, root, "trigger.delay", 90.0, 522.0, 70.0)
+    tb_caption(mut t, root, "Pause", "Pausa", 176.0, 524.0, 50.0)
+    tb_cell(mut c, root, "trigger.pause", 228.0, 522.0, 70.0)
+    tb_check(mut b, root, picks, TB_ENABLED, 352.0, 522.0, 116.0)
+    tb_check(mut b, root, picks, TB_ACTIVE, 470.0, 522.0, 194.0)
+    tb_button(mut b, root, picks, TB_SAVE, 15.0, 556.0, 96.0)
+    tb_button(mut b, root, picks, TB_DISCARD, 109.0, 556.0, 106.0)
+    tb_button(mut b, root, picks, TB_KEEP, 213.0, 556.0, 120.0)
+    tb_button(mut b, root, picks, TB_REPEAT, 345.0, 556.0, 160.0)
+    tb_button(mut b, root, picks, TB_DISMISS, 503.0, 556.0, 160.0)
+    let hint = text_line(root, 20.0, 594.0, 640.0)
+    TriggerBoardPane { root, summary, inputs, list, lines: move lines, arming, editor, events, shortcuts, captions: move t, unit, cells: move c, buttons: move b, hint }
+}
+
+/// Follows the window's language. The next paint rewrites every text.
+priv fn trigger_board_language(mut p: TriggerBoardPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+/// The text of one cell of the form.
+priv fn tb_cell_text(form: TbForm, id: str) -> str {
+    match id { "trigger.amount" => form.amount.clone(), "trigger.clock" => form.clock.clone(), "trigger.delay" => form.delay.clone(), _ => form.cooldown.clone() }
+}
+
+priv fn tb_cell_put(mut form: TbForm, id: str, text: str) {
+    match id {
+        "trigger.amount" => form.amount = text.clone(),
+        "trigger.clock" => form.clock = text.clone(),
+        "trigger.delay" => form.delay = text.clone(),
+        _ => form.cooldown = text.clone(),
+    }
+}
+
+// Whether the event uses the cell.
+priv fn tb_cell_used(form: TbForm, id: str) -> bool {
+    if id == "trigger.amount" { tb_unit(form.event) != .None } else { id != "trigger.clock" || tb_clocked(form.event) }
+}
+
+/// Takes what the operator changed since the last paint, for the rule it was
+/// typed for, then follows the menu of inputs.
+priv fn trigger_board_collect(mut p: TriggerBoardPane, mut s: TbState, data: TbData) needs { OutputKit } {
+    if p.named.is_none() { return }
+    if tb_shown(s) is .Some(form) {
+        for i in 0..p.cells.len() {
+            let text = exact_text(p.cells[i].view)
+            if text == p.cells[i].shown { continue }
+            // Too long to read. Painting brings the last good text back.
+            if text == "\n" { tb_say(mut s, tb_text("This text is too long.", "El texto es demasiado largo.")) } else { tb_cell_put(mut form, p.cells[i].id, text) }
+            p.cells[i].shown = move text
+        }
+        if selected(p.shortcuts) is .Some(shortcut) && shortcut != p.shortcut_shown {
+            p.shortcut_shown = shortcut
+            form.shortcut = shortcut
+        }
+        if selected(p.events) is .Some(event) && event != p.event_shown {
+            p.event_shown = event
+            form.event = event
+        }
+        tb_type(mut s, data, form)
+    }
+    if selected(p.inputs) is .Some(input) && input != p.input_shown {
+        p.input_shown = input
+        tb_choose_input(mut s, input)
+    }
+}
+
+// Names that stay the same until the language changes.
+priv fn paint_tb_names(mut p: TriggerBoardPane) needs { OutputKit } {
+    if p.named == .Some(p.lang) { return }
+    p.named = .Some(p.lang)
+    for i in 0..p.captions.len() {
+        let text = p.captions[i].text.pick(p.lang)
+        put(mut p.captions[i].line, text)
+    }
+    let views = [("trigger.input", p.inputs.view), ("trigger.event", p.events.view), ("trigger.shortcut", p.shortcuts.view)].to_vec()
+    for cell in p.cells { views.push((cell.id.clone(), cell.view)) }
+    for row in views {
+        OutputKit.speak(row.1, words(tb_field_name(row.0).pick(p.lang)))
+        OutputKit.tip(row.1, words(tb_field_help(row.0).pick(p.lang)))
+    }
+}
+
+priv fn paint_tb_lines(mut p: TriggerBoardPane, s: TbState, data: TbData) needs { OutputKit } {
+    tool_line(mut p.list, tb_list_text(s, data).pick(p.lang))
+    let rows = tb_rows_shown(s)
+    for i in 0..p.lines.len() {
+        let gone = i >= rows.len()
+        OutputKit.hide(p.lines[i].button, gone)
+        if gone {
+            tool_line(mut p.lines[i].when, "")
+            tool_line(mut p.lines[i].run, "")
+            continue
+        }
+        let row = rows[i]
+        OutputKit.enable(p.lines[i].button, tb_enabled(s, data, TB_ROW + i.to_i64()))
+        let (when, run) = (tb_rule_text(row.rule).pick(p.lang), tb_run_text(data, row).pick(p.lang))
+        tool_line(mut p.lines[i].when, when)
+        tool_line(mut p.lines[i].run, run)
+        let alarm = tb_alarm(row)
+        if p.lines[i].alarm != alarm {
+            p.lines[i].alarm = alarm
+            let c = OutputKit.color_class()
+            OutputKit.ink(p.lines[i].run.view, if alarm { OutputKit.red(c) } else { OutputKit.plain_color(c) })
+        }
+        let title = "${if row.rule.rule == s.rule { "▸ " } else { "" }}${row.rule.rule}"
+        let said = "${title} ${when} ${run} ${p.lang}"
+        if p.lines[i].said == said { continue }
+        p.lines[i].said = said
+        let choice = if row.rule.rule == s.rule { tb_text("Rule ${row.rule.rule}, chosen", "Regla ${row.rule.rule}, elegida") } else { tb_text("Choose rule ${row.rule.rule}", "Elegir regla ${row.rule.rule}") }
+        OutputKit.title(p.lines[i].button, words(title))
+        OutputKit.speak(p.lines[i].button, words("${choice.pick(p.lang)}. ${when}. ${run}"))
+    }
+}
+
+priv fn paint_tb_menus(mut p: TriggerBoardPane, s: TbState, data: TbData, form: TbForm, open: bool) needs { OutputKit } {
+    let inputs: Vec<(u64, str)> = []
+    let listed = s.input == 0
+    for row in data.inputs {
+        if row.0 == s.input { listed = true }
+        inputs.push((row.0, tb_input_text(data, row.0, row.1).pick(p.lang)))
+    }
+    // The open one stays listed after it has left the show.
+    if !listed { inputs.push((s.input, "${s.input}")) }
+    let some = !inputs.is_empty()
+    fill_picker(mut p.inputs, inputs)
+    pick_value(p.inputs, s.input)
+    p.input_shown = selected(p.inputs) ?? 0
+    OutputKit.enable(p.inputs.view, some && s.draft.is_none() && s.doubt.is_none() && s.flight.is_none())
+
+    let events: Vec<(u64, str)> = []
+    for event in 0..TB_EVENTS { events.push((event, tb_event_title(event).pick(p.lang))) }
+    fill_picker(mut p.events, events)
+    pick_value(p.events, form.event)
+    p.event_shown = selected(p.events) ?? 0
+    OutputKit.enable(p.events.view, open)
+
+    let shortcuts: Vec<(u64, str)> = []
+    // The number keeps titles apart: a menu drops one of two that are equal.
+    let known = false
+    for row in data.shortcuts {
+        if row.id == form.shortcut { known = true }
+        let off = if row.enabled { tb_fine() } else { tb_text(" (disabled)", " (desactivado)") }
+        shortcuts.push((row.id, "${row.id}   ${row.name}${off.pick(p.lang)}"))
+    }
+    if !known { shortcuts.push((form.shortcut, if form.shortcut == 0 { "–" } else { tb_shortcut_name(data, form.shortcut).pick(p.lang) })) }
+    fill_picker(mut p.shortcuts, shortcuts)
+    pick_value(p.shortcuts, form.shortcut)
+    p.shortcut_shown = selected(p.shortcuts) ?? 0
+    OutputKit.enable(p.shortcuts.view, open)
+}
+
+priv fn paint_tb_editor(mut p: TriggerBoardPane, s: TbState, data: TbData) needs { OutputKit } {
+    tool_line(mut p.editor, tb_editor_text(s).pick(p.lang))
+    let shown = tb_shown(s)
+    let form = shown ?? TbForm {}
+    let open = tb_form_off(s, data).en.is_empty()
+    paint_tb_menus(mut p, s, data, form, open)
+    put(mut p.unit, tb_unit_text(form.event).pick(p.lang))
+    for i in 0..p.cells.len() {
+        let used = shown.is_some() && tb_cell_used(form, p.cells[i].id)
+        put_field(p.cells[i].view, if used { tb_cell_text(form, p.cells[i].id) } else { "" })
+        p.cells[i].shown = exact_text(p.cells[i].view)
+        OutputKit.enable(p.cells[i].view, open && used)
+    }
+}
+
+priv fn paint_tb_buttons(mut p: TriggerBoardPane, s: TbState, data: TbData) needs { OutputKit } {
+    let form = tb_shown(s) ?? TbForm { enabled: false }
+    for i in 0..p.buttons.len() {
+        let (tag, view) = (p.buttons[i].tag, p.buttons[i].view)
+        OutputKit.enable(view, tb_enabled(s, data, tag))
+        // A click has already switched the box: put back what is true.
+        if tag == TB_ENABLED { OutputKit.set_state(view, if form.enabled { 1 } else { 0 }) }
+        if tag == TB_ACTIVE { OutputKit.set_state(view, if form.active { 1 } else { 0 }) }
+        if tag == TB_REPEAT || tag == TB_DISMISS { OutputKit.hide(view, s.doubt.is_none()) }
+        let title = tb_title(s, tag).pick(p.lang)
+        let help = tb_help(tag).pick(p.lang)
+        let said = "${title}. ${help}"
+        if p.buttons[i].said == said { continue }
+        p.buttons[i].said = said.clone()
+        OutputKit.title(view, words(title))
+        OutputKit.tip(view, words(help))
+        OutputKit.speak(view, words(if tb_sign(tag) { help } else { said }))
+    }
+}
+
+priv fn paint_trigger_board(mut p: TriggerBoardPane, s: TbState, data: TbData) needs { OutputKit } {
+    paint_tb_names(mut p)
+    tool_line(mut p.summary, tb_header(s, data).pick(p.lang))
+    paint_tb_lines(mut p, s, data)
+    tool_line(mut p.arming, tb_arm_text(s).pick(p.lang))
+    paint_tb_editor(mut p, s, data)
+    paint_tb_buttons(mut p, s, data)
+    tool_line(mut p.hint, tb_hint(s, data).pick(p.lang))
+    p.seen = tb_seen(s)
+}
+
+/// The whole page, once per pass of the window's loop, also while another page
+/// is shown: an answer still arrives. It reads and paints only when `shown`.
+priv fn trigger_board_turn(mut p: TriggerBoardPane, mut port: TriggerBoardPort, shown: bool, now_ms: u64,
+    jobs: std.sync.Channel<TbJob>, frames: std.sync.Channel<TbFrame>) needs { OutputKit } {
+    if shown { trigger_board_collect(mut p, mut port.state, port.data) }
+    trigger_board_port_pull(mut port, shown, now_ms, jobs, frames)
+    if shown { paint_trigger_board(mut p, port.state, port.data) }
+}
+
+/// Handles the tag of a pressed control or menu item from TB_FIRST to TB_LAST,
+/// and sends what it asks for at once. Call only while the page is shown.
+priv fn trigger_board_pressed(mut p: TriggerBoardPane, mut port: TriggerBoardPort, tag: i64, now_ms: u64, jobs: std.sync.Channel<TbJob>) needs { OutputKit } {
+    trigger_board_collect(mut p, mut port.state, port.data)
+    tb_sync(mut port.state, port.data, now_ms)
+    if tag == TB_REFRESH {
+        let _ = jobs.try_send(.Refresh)
+        return
+    }
+    let next = tb_press(mut port.state, port.data, tag, p.seen)
+    trigger_board_port_send(mut port, next, jobs)
+}

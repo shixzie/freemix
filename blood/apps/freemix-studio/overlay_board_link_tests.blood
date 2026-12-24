@@ -1,0 +1,274 @@
+namespace freemix_studio_main
+
+// The Overlays page and its bridge, with typed records in between. There is no
+// transport, daemon or clock.
+
+priv struct OblRig {
+    link: OverlayBoardLink
+    page: OverlayBoardMount = OverlayBoardMount {}
+    now: u64 = 1_000
+    // What the daemon answers reads with.
+    revision: u64 = 5
+    rows: freemix.ui.OverlayDeskRows
+}
+
+priv fn obl_reply(r: OblRig, request: freemix.protocol.OverlayDeskRequest) -> freemix.protocol.OverlayDeskMessage {
+    let reply: freemix.protocol.OverlayDeskReply = match request.query.part {
+        .Channels => .Channels { offset: 0, total: 8, channels: r.rows.channels.clone() },
+        .Queue { channel } => {
+            let inputs: Vec<freemix.protocol.OverlayDeskInput> = if channel.number == 1 { r.rows.queue.clone() } else { [] }
+            .Queue { channel, offset: 0, total: inputs.len().to_u32(), inputs }
+        }
+        .Sources => .Sources { offset: 0, total: r.rows.sources.len().to_u32(), inputs: r.rows.sources.clone() },
+        .Outputs => {
+            let outputs = r.rows.outputs ?? []
+            .Outputs { offset: 0, total: outputs.len().to_u32(), outputs: outputs.clone() }
+        }
+    }
+    freemix.protocol.OverlayDeskMessage { request_id: request.request_id.clone(), server: td_server(), revision: r.revision, reply }
+}
+
+// Some turns of both sides over two channels. Reads are answered; commands are
+// returned. Nothing is left in the channels.
+priv fn obl_run(mut r: OblRig, visible: bool = true) -> Vec<OverlayBoardTell> {
+    let jobs = std.sync.Channel.new<OverlayBoardJob>(OB_JOB_ROOM)
+    let frames = std.sync.Channel.new<OverlayBoardFrame>(OB_FRAME_ROOM)
+    let out: Vec<OverlayBoardTell> = []
+    let valid = true
+    for _ in 0..8 {
+        r.now += OB_GAP_MS
+        overlay_board_pull(mut r.page, visible, r.now, jobs, frames)
+        overlay_board_serve(mut r.link, jobs, frames)
+        while overlay_board_next(mut r.link, r.now) is .Some(tell) {
+            if tell is .Ask(request) {
+                if (try request.validate()).is_err() { valid = false }
+                overlay_board_receive(mut r.link, obl_reply(r, request), r.now)
+            } else { out.push(tell.clone()) }
+        }
+    }
+    overlay_board_pull(mut r.page, visible, r.now, jobs, frames)
+    while jobs.try_recv() is .Ok(job) { overlay_board_job(mut r.link, job) }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move frames)
+    assert valid
+    out
+}
+
+priv fn obl_new() -> OblRig fails { freemix.protocol.WireError } {
+    OblRig { link: new_overlay_board_link("run1")?, rows: obt_rows(5, [2, 4, 2]) }
+}
+
+priv fn obl_open(role: freemix.protocol.Role) -> OblRig fails { freemix.protocol.WireError } {
+    let r = obl_new()?
+    overlay_board_connected(mut r.link, td_server(), 5, role)
+    assert obl_run(mut r).is_empty()
+    r
+}
+
+priv fn obl_press(mut r: OblRig, tag: i64) {
+    if obt_press(mut r.page.state, r.page.data, tag) is .Some(operation) {
+        overlay_board_job(mut r.link, .Send { epoch: r.page.data.epoch, operation: operation.clone() })
+    }
+}
+
+// The one command among what was sent: ID, key and revision.
+priv fn obl_command(sent: Vec<OverlayBoardTell>) -> (str, str, u64) {
+    if sent.len() == 1 && sent[0] is .Command { id, key, revision, .. } { return (id.clone(), key.clone(), revision) }
+    ("", "", 0)
+}
+
+priv fn obl_batch(revision: u64, kind: str) -> freemix.protocol.DurableEventBatch {
+    freemix.protocol.DurableEventBatch { cursor: freemix.protocol.ResumeCursor { server: td_server(), revision },
+        events: [freemix.protocol.DurableEvent { sequence: 0, event_type: kind.clone(), payload: "{}" }] }
+}
+
+priv fn obl_accept(mut r: OblRig, id: str, revision: u64) -> bool {
+    overlay_board_result(mut r.link, .Accepted { id: id.clone(), revision, scheduled_frame: .None }, r.now)
+}
+
+priv fn obl_rejected(id: str, code: str, issue: str, message: str = "local-secret detail") -> freemix.protocol.CommandResult {
+    let fields: Vec<freemix.protocol.FieldIssue> = []
+    if !issue.is_empty() { fields.push(freemix.protocol.FieldIssue.new("overlay", issue, "local-secret detail")) }
+    .Rejected { id: id.clone(), code: code.clone(), message: message.clone(), fields, current_revision: 6, retryable: false, reason: .None }
+}
+
+test "overlay board: the bridge reads for an open page and a role that may, and never otherwise" {
+    let r = obl_open(.Operator)?
+    assert r.page.data.online && r.page.data.current && r.page.state.rows is .Some(rows) && rows.revision == 5 && rows.queue.len() == 3
+    assert overlay_board_reported(r.page)
+    let hidden = obl_new()?
+    overlay_board_connected(mut hidden.link, td_server(), 5, .Operator)
+    let _ = obl_run(mut hidden, false)
+    assert hidden.link.serial == 0 && hidden.page.state.rows.is_none() && hidden.link.sync.rows().is_none()
+    let audio = obl_open(.Audio)?
+    assert audio.page.state.rows.is_none() && audio.link.sync.rows().is_none() && overlay_board_reported(audio.page)
+}
+
+test "overlay board: another channel brings its own queue" {
+    let r = obl_open(.Operator)?
+    obl_press(mut r, OB_CHANNEL_NEXT)
+    assert !ob_enabled(r.page.state, r.page.data, OB_ADD) && obl_run(mut r).is_empty()
+    assert r.page.state.channel == 2 && r.page.state.rows is .Some(rows) && rows.channel == 2 && rows.queue.is_empty()
+    assert ob_enabled(r.page.state, r.page.data, OB_ADD)
+}
+
+test "overlay board: an accepted command goes out once and is then read back" {
+    let r = obl_open(.Operator)?
+    obl_press(mut r, OB_OFF)
+    let sent = obl_run(mut r)
+    let (id, key, revision) = obl_command(sent)
+    assert id == "run1-overlaydo-1" && key == id && revision == 5 && overlay_board_busy(r.link)
+    assert !obl_accept(mut r, "run1-somebody", 6) && obl_accept(mut r, id, 6)
+    // Before its own change arrives, the old rows are not current.
+    assert !overlay_board_busy(r.link) && !overlay_board_frame(r.link).data.current
+    r.revision = 6
+    r.rows.channels[0].air = .Off
+    overlay_board_commit(mut r.link, obl_batch(6, "overlay_changed"))
+    assert obl_run(mut r).is_empty()
+    assert r.page.state.flight.is_none() && r.page.state.doubt.is_none() && r.page.data.current && !r.page.state.warn
+    assert ob_row(r.page.state) is .Some(row) && row.air == .Off
+    // Playing is not in Undo.
+    assert !overlay_board_history(mut r.link)
+}
+
+test "overlay board: a saved setting asks once for a new Undo history" {
+    let r = obl_open(.Graphics)?
+    obt_type(mut r.page.state, "20")
+    obl_press(mut r, OB_SAVE_MOVE)
+    let (id, _, _) = obl_command(obl_run(mut r))
+    assert !overlay_board_history(mut r.link) && obl_accept(mut r, id, 6)
+    assert overlay_board_history(mut r.link) && !overlay_board_history(mut r.link)
+}
+
+test "overlay board: other work only moves the revision, but a changed channel is stale" {
+    let r = obl_open(.Operator)?
+    // The worker is ahead of the picture that is pressed.
+    overlay_board_commit(mut r.link, obl_batch(6, "mixer_changed"))
+    r.revision = 6
+    obl_press(mut r, OB_NEXT)
+    let (id, _, revision) = obl_command(obl_run(mut r))
+    assert revision == 6 && obl_accept(mut r, id, 7)
+
+    let s = obl_open(.Operator)?
+    let .Some(operation) = obt_press(mut s.page.state, s.page.data, OB_NEXT) else { assert false; return }
+    s.revision = 6
+    s.rows.channels[0].source = .Some(obt_input(4))
+    overlay_board_commit(mut s.link, obl_batch(6, "overlay_changed"))
+    for _ in 0..4 {
+        s.now += OB_GAP_MS
+        while overlay_board_next(mut s.link, s.now) is .Some(.Ask(request)) { overlay_board_receive(mut s.link, obl_reply(s, request), s.now) }
+    }
+    overlay_board_job(mut s.link, .Send { epoch: s.page.data.epoch, operation: operation.clone() })
+    assert obl_run(mut s).is_empty() && s.page.state.flight.is_none() && s.page.state.warn && s.page.state.note.en == ob_reason("revision_conflict").en
+}
+
+test "overlay board: a break leaves a doubt that repeats with the first key and revision" {
+    let r = obl_open(.Operator)?
+    obl_press(mut r, OB_NEXT)
+    let (id, key, revision) = obl_command(obl_run(mut r))
+    overlay_board_lost(mut r.link, false, ob_text("Offline.", "Sin conexión."))
+    assert obl_run(mut r).is_empty() && !r.page.data.online && r.page.state.doubt.is_some()
+    // Nothing goes out by itself after the return.
+    overlay_board_connected(mut r.link, td_server(), 6, .Operator)
+    r.revision = 6
+    assert obl_run(mut r).is_empty() && r.page.data.current && r.page.state.doubt.is_some()
+    obl_press(mut r, OB_REPEAT)
+    let again = obl_command(obl_run(mut r))
+    assert again.0 != id && again.1 == key && again.2 == revision
+    // A late first answer is not this one's.
+    assert !obl_accept(mut r, id, 6) && obl_accept(mut r, again.0, 6)
+    assert obl_run(mut r).is_empty() && r.page.state.doubt.is_none() && r.page.state.flight.is_none()
+}
+
+test "overlay board: no answer in time is unknown and nothing is sent twice" {
+    let r = obl_open(.Operator)?
+    obl_press(mut r, OB_OFF)
+    let (id, _, _) = obl_command(obl_run(mut r))
+    r.now += OB_COMMAND_MS
+    assert obl_run(mut r).is_empty() && r.page.state.doubt.is_some() && !overlay_board_busy(r.link)
+    assert !obl_accept(mut r, id, 6)
+    // The same job once more is dropped.
+    let .Some(doubt) = r.page.state.doubt else { assert false; return }
+    overlay_board_job(mut r.link, .Send { epoch: r.page.data.epoch, operation: doubt.operation.clone() })
+    assert obl_run(mut r).is_empty()
+}
+
+test "overlay board: a renewed snapshot is no break to see" {
+    let r = obl_open(.Operator)?
+    overlay_board_lost(mut r.link, true, ob_text("Offline.", "Sin conexión."))
+    assert obl_run(mut r).is_empty() && r.page.data.online && !r.page.data.current && r.page.data.epoch == 1
+    overlay_board_connected(mut r.link, td_server(), 6, .Operator)
+    r.revision = 6
+    assert obl_run(mut r).is_empty() && r.page.data.current
+}
+
+test "overlay board: only a refusal with a reason proves that nothing was done" {
+    assert ob_link_outcome(obl_rejected("a", "conflict", "queue_changed")) == .Refused { issue: "queue_changed" }
+    assert ob_link_outcome(obl_rejected("a", "revision_conflict", "")) == .Stale
+    assert ob_link_outcome(obl_rejected("a", "project_locked", "")) == .Refused { issue: "project_locked" }
+    for code in ["internal", "session_invalid", "unavailable"] { assert ob_link_outcome(obl_rejected("a", code, "")) == .Unknown }
+    assert ob_link_outcome(obl_rejected("a", "conflict", "queue_changed", "outcome unknown")) == .Unknown
+
+    let r = obl_open(.Operator)?
+    obl_press(mut r, OB_OFF)
+    let (id, _, _) = obl_command(obl_run(mut r))
+    assert overlay_board_result(mut r.link, obl_rejected(id, "conflict", "input_changed"), r.now) && obl_run(mut r).is_empty()
+    assert r.page.state.doubt.is_none() && r.page.state.note.en == ob_reason("input_changed").en && !r.page.state.note.en.contains("secret")
+    obl_press(mut r, OB_OFF)
+    let (next, _, _) = obl_command(obl_run(mut r))
+    assert !overlay_board_error(mut r.link, "run1-other", "forbidden", false, r.now) && overlay_board_error(mut r.link, next, "resource_exhausted", true, r.now)
+    assert obl_run(mut r).is_empty() && r.page.state.doubt.is_none() && r.page.state.warn
+}
+
+test "overlay board: a refused read is explained and shows no old rows as current" {
+    let r = obl_new()?
+    overlay_board_connected(mut r.link, td_server(), 5, .Operator)
+    overlay_board_job(mut r.link, .Show { visible: true })
+    let .Some(.Ask(request)) = overlay_board_next(mut r.link, r.now) else { assert false; return }
+    assert overlay_board_error(mut r.link, request.request_id, "unavailable", true, r.now)
+    let frame = overlay_board_frame(r.link)
+    assert !frame.data.current && frame.data.rows.is_none() && !frame.data.problem.en.is_empty() && !frame.data.problem.es.is_empty()
+}
+
+test "overlay board: closing the window asks once about unsaved settings" {
+    let r = obl_open(.Graphics)?
+    assert !overlay_board_keep_open(mut r.page, 1)
+    obt_type(mut r.page.state, "20")
+    assert overlay_board_keep_open(mut r.page, 1) && r.page.state.warn && !overlay_board_keep_open(mut r.page, 2)
+    assert overlay_board_keep_open(mut r.page, 1 + CONFIRM_NS)
+    let frames = std.sync.Channel.new<OverlayBoardFrame>(OB_FRAME_ROOM)
+    let _ = frames.try_send(overlay_board_frame(r.link))
+    overlay_board_end(mut r.page, frames)
+    std.sync.Channel.release(move frames)
+    assert r.page.state.rows.is_none() && !overlay_board_unsaved(r.page.state)
+}
+
+test "overlay board: a press that finds no room is not sent and leaves no doubt" {
+    let r = obl_open(.Operator)?
+    let next = obt_press(mut r.page.state, r.page.data, OB_OFF)
+    assert next.is_some() && r.page.state.flight.is_some()
+    let jobs = std.sync.Channel.new<OverlayBoardJob>(1)
+    let _ = jobs.try_send(.Refresh)
+    overlay_board_submit(mut r.page, next, jobs)
+    while jobs.try_recv() is .Ok(_) {}
+    std.sync.Channel.release(move jobs)
+    assert r.page.state.flight.is_none() && r.page.state.doubt.is_none() && r.page.state.warn
+}
+
+test "overlay board: an assigned output goes out once, renews Undo and is read back" {
+    let r = obl_open(.Graphics)?
+    obl_press(mut r, OB_OUTPUT)
+    let sent = obl_run(mut r)
+    let (id, _, revision) = obl_command(sent)
+    let four = freemix.protocol.WireOutputId { value: 4 }
+    assert revision == 5 && sent[0] is .Command { operation, .. } && operation.operation == .Output { output: four, included: true }
+    assert obl_accept(mut r, id, 6) && overlay_board_history(mut r.link)
+    r.revision = 6
+    r.rows.channels[0].outputs = [four]
+    overlay_board_commit(mut r.link, obl_batch(6, "desired_overlay"))
+    assert obl_run(mut r).is_empty() && ob_included(r.page.state, 4) && ob_output_title(r.page.state).en == "Take off output"
+    // An operator cannot assign, so the outputs are not even read.
+    let o = obl_open(.Operator)?
+    assert o.page.data.current && ob_outputs(o.page.state).is_empty()
+    assert overlay_board_reason(o.page, 0, "overlay.output") == guide_joined(ob_needs_editor())
+}

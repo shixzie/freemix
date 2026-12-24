@@ -1,0 +1,320 @@
+namespace freemix_studio_main
+
+// The control connection that the Overlays page and the Cue Editor each have.
+// The other sessions of the window do not carry their records. This part knows
+// the handshake, heartbeats, durable revisions and reconnecting. What a page
+// reads and changes is the business of its worker.
+//
+// It writes no command and repeats none. Nothing here says or keeps a line, the
+// credential or a word of the server.
+
+priv const AS_GREET_MS: u64 = 5_000
+/// The daemon sends a heartbeat every five seconds.
+priv const AS_SILENCE_MS: u64 = 16_000
+/// A session nobody looks at is closed after this long.
+priv const AS_HIDDEN_MS: u64 = 30_000
+/// Connecting stops after this many failures, until Refresh.
+priv const AS_ATTEMPTS: u64 = 8
+/// Records taken in one turn.
+priv const AS_LINES: u64 = 64
+/// How long the end of the window waits for the answer to a change that is out.
+/// Meanwhile the rest of a line that was sent in part can still leave.
+priv const AS_DRAIN_MS: u64 = 500
+
+@derive(Copy, Eq, Show)
+priv enum AuthorDesk { Overlays, Cues }
+
+@derive(Copy, Eq, Show)
+priv enum AuthorPhase { Idle, Greeting, Live }
+
+/// What follows the end of a connection.
+@derive(Copy, Eq, Show)
+priv enum AuthorNext {
+    Retry
+    /// Trying again by itself would not help.
+    Stop
+    /// The session ends it itself, for a new snapshot.
+    Renew
+    /// Nobody looks at the page.
+    Rest
+}
+
+/// What a page is told, in this order.
+priv enum AuthorNews {
+    /// The handshake is done and the snapshot was taken at `revision`.
+    Up { server: freemix.protocol.ServerIdentity, revision: u64, role: freemix.protocol.Role }
+    /// The role may not see this page. The connection is closed already.
+    Denied { server: freemix.protocol.ServerIdentity, revision: u64, role: freemix.protocol.Role, why: freemix.ui.GuideText }
+    /// What was out is uncertain. `renewing`: it comes back at once.
+    Down { why: freemix.ui.GuideText, renewing: bool }
+    /// A result, an error, an answer, or the batch right after the last one.
+    Frame(freemix.client.InboundFrame)
+}
+
+priv struct AuthorSession {
+    desk: AuthorDesk
+    phase: AuthorPhase = .Idle
+    role: Option<freemix.protocol.Role> = .None
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    revision: u64 = 0
+    wanted: bool = false
+    hidden_at: u64 = 0
+    stopped: bool = false
+    attempts: u64 = 0
+    retry_at: u64 = 0
+    began_at: u64 = 0
+    heard_at: u64 = 0
+    // A revision or a record was missed. Only a new snapshot helps.
+    resync: bool = false
+    // The transport keeps every sent line for inspection. A live session drops
+    // them at once, because the first one is the credential.
+    scrub: bool = true
+}
+
+priv fn new_author_session(desk: AuthorDesk) -> AuthorSession { AuthorSession { desk } }
+
+priv fn author_session_reads(desk: AuthorDesk, role: freemix.protocol.Role) -> bool {
+    match desk {
+        .Overlays => freemix.protocol.overlay_desk_readable(role, false),
+        .Cues => freemix.protocol.cue_edit_allows(role, false),
+    }
+}
+
+priv fn author_session_denied(desk: AuthorDesk) -> freemix.ui.GuideText {
+    match desk {
+        .Overlays => freemix.ui.guide_text("Overlays need the graphics, operator or admin role.", "Las superposiciones requieren el rol de gráficos, operador o administrador."),
+        .Cues => freemix.ui.guide_text("Editing cues needs the graphics or admin role.", "Editar cues requiere el rol de gráficos o administrador."),
+    }
+}
+
+priv fn author_session_write(s: AuthorSession, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+priv fn author_session_end(mut s: AuthorSession, why: freemix.ui.GuideText, next: AuthorNext, now_ms: u64, mut news: Vec<AuthorNews>)
+    needs { freemix.client.ClientTransport } {
+    // Unlike `close`, this also drops lines in its buffers.
+    freemix.client.ClientTransport.reset()
+    s.phase = .Idle
+    s.role = .None
+    s.server = .None
+    s.resync = false
+    if next == .Rest {
+        author_session_retry(mut s, now_ms)
+        news.push(.Down { why: why.clone(), renewing: false })
+        return
+    }
+    s.attempts += 1
+    s.stopped = next == .Stop || s.attempts >= AS_ATTEMPTS
+    s.retry_at = now_ms.saturating_add(500 * (1u64 << std.num.min(s.attempts - 1, 5).to_u32()))
+    let text = why.clone()
+    if s.stopped && next != .Stop {
+        text = freemix.ui.guide_text("${why.en} Press Refresh to try again.", "${why.es} Pulsa Leer para reintentar.")
+    }
+    news.push(.Down { why: text, renewing: next == .Renew && !s.stopped })
+}
+
+/// The transport failed. Part of a line may have left.
+priv fn author_session_lost(mut s: AuthorSession, now_ms: u64, mut news: Vec<AuthorNews>) needs { freemix.client.ClientTransport } {
+    author_session_end(mut s, freemix.ui.guide_text("The control connection was lost.", "Se perdió la conexión de control."), .Retry, now_ms, mut news)
+}
+
+// The numbers of one server mean nothing on another.
+priv fn author_session_swapped(mut s: AuthorSession, now_ms: u64, mut news: Vec<AuthorNews>) needs { freemix.client.ClientTransport } {
+    author_session_end(mut s, freemix.ui.guide_text("The server changed.", "El servidor cambió."), .Retry, now_ms, mut news)
+}
+
+/// Ends a pause between tries, for Refresh and for a page that is opened.
+priv fn author_session_retry(mut s: AuthorSession, now_ms: u64) {
+    s.stopped = false
+    s.attempts = 0
+    s.retry_at = now_ms
+}
+
+/// Whether the page is on screen or waits for an answer. Only then is a
+/// connection made.
+priv fn author_session_want(mut s: AuthorSession, wanted: bool, now_ms: u64) {
+    if s.wanted && !wanted { s.hidden_at = now_ms }
+    s.wanted = wanted
+    if wanted && s.phase == .Idle { author_session_retry(mut s, now_ms) }
+}
+
+priv fn author_session_greet(mut s: AuthorSession, target: DeckTarget, now_ms: u64, mut news: Vec<AuthorNews>) needs { freemix.client.ClientTransport } {
+    s.phase = .Greeting
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    s.server = .None
+    // The control protocol is plaintext. Checked again where the credential
+    // leaves, whoever made the target.
+    if (try DeckTarget.open(target.endpoint, target.token)).is_err() {
+        return author_session_end(mut s, freemix.ui.guide_text("This page works only over local control.", "Esta página solo funciona con control local."), .Stop, now_ms, mut news)
+    }
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() {
+        return author_session_end(mut s, freemix.ui.guide_text("The server's control port is unreachable.", "No se alcanza el puerto de control del servidor."), .Retry, now_ms, mut news)
+    }
+    let hello = author_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+    }))
+    let .Some(line) = hello else {
+        return author_session_end(mut s, freemix.ui.guide_text("Invalid handshake.", "Conexión no válida."), .Stop, now_ms, mut news)
+    }
+    if !author_session_write(s, "Bearer ${target.token}\n") || !author_session_write(s, line) { author_session_lost(mut s, now_ms, mut news) }
+}
+
+/// Advances the connection without waiting for the server's answers. Call it
+/// every few milliseconds, and hand over all of `news` before writing anything.
+priv fn author_session_step(mut s: AuthorSession, target: DeckTarget, now_ms: u64, mut news: Vec<AuthorNews>) needs { freemix.client.ClientTransport } {
+    if s.phase == .Idle {
+        if !s.wanted || s.stopped || now_ms < s.retry_at { return }
+        author_session_greet(mut s, target, now_ms, mut news)
+    }
+    for _ in 0..AS_LINES {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch { _ => return author_session_lost(mut s, now_ms, mut news) }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            author_session_accept(mut s, text, now_ms, mut news)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            // The daemon closes a session with a bad credential without a reply.
+            if s.phase == .Greeting && s.server.is_none() {
+                return author_session_end(mut s, freemix.ui.guide_text("The server refused the control credential.", "El servidor rechazó la credencial de control."), .Stop, now_ms, mut news)
+            }
+            return author_session_end(mut s, freemix.ui.guide_text("The server closed the session.", "El servidor cerró la sesión."), .Retry, now_ms, mut news)
+        }
+        break
+    }
+    if s.phase == .Idle { return }
+    if now_ms.saturating_sub(s.heard_at) >= AS_SILENCE_MS || (s.phase == .Greeting && now_ms.saturating_sub(s.began_at) >= AS_GREET_MS) {
+        author_session_end(mut s, freemix.ui.guide_text("The server stopped responding.", "El servidor no responde."), .Retry, now_ms, mut news)
+    }
+}
+
+/// Call after the news of `author_session_step` was handed over. `busy`: a
+/// command is out, whose answer a new connection would lose.
+priv fn author_session_tend(mut s: AuthorSession, busy: bool, now_ms: u64, mut news: Vec<AuthorNews>) needs { freemix.client.ClientTransport } {
+    if s.phase != .Live || busy { return }
+    if !s.wanted && now_ms.saturating_sub(s.hidden_at) >= AS_HIDDEN_MS {
+        return author_session_end(mut s, freemix.ui.guide_text("", ""), .Rest, now_ms, mut news)
+    }
+    if s.resync { author_session_end(mut s, freemix.ui.guide_text("Reading the show again.", "Volviendo a leer el proyecto."), .Renew, now_ms, mut news) }
+}
+
+/// Ends the connection for good.
+priv fn author_session_close(mut s: AuthorSession) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    s.phase = .Idle
+    s.wanted = false
+    s.role = .None
+    s.server = .None
+}
+
+// ---- Messages ------------------------------------------------------------
+
+priv fn author_session_batch(mut s: AuthorSession, batch: freemix.protocol.DurableEventBatch, now_ms: u64, mut news: Vec<AuthorNews>)
+    needs { freemix.client.ClientTransport } {
+    if s.server != .Some(batch.cursor.server.clone()) { return author_session_swapped(mut s, now_ms, mut news) }
+    let revision = batch.cursor.revision
+    // The snapshot may not have this one.
+    if s.phase != .Live {
+        s.resync = true
+        return
+    }
+    if s.resync || revision <= s.revision { return }
+    if revision != s.revision + 1 || (try batch.validate()).is_err() {
+        s.resync = true
+        return
+    }
+    s.revision = revision
+    news.push(.Frame(.Server(.DurableEventBatch(batch.clone()))))
+}
+
+// An answer for a page. Its worker decides whether it was asked for.
+priv fn author_session_page(mut s: AuthorSession, frame: freemix.client.InboundFrame, server: freemix.protocol.ServerIdentity, now_ms: u64, mut news: Vec<AuthorNews>)
+    needs { freemix.client.ClientTransport } {
+    if s.phase != .Live { return }
+    if s.server != .Some(server.clone()) { return author_session_swapped(mut s, now_ms, mut news) }
+    news.push(.Frame(frame.clone()))
+}
+
+priv fn author_session_hello(mut s: AuthorSession, response: freemix.protocol.HandshakeResponse, now_ms: u64, mut news: Vec<AuthorNews>)
+    needs { freemix.client.ClientTransport } {
+    if response.outcome is .Rejected { .. } {
+        return author_session_end(mut s, freemix.ui.guide_text("The server rejected this Studio version.", "El servidor rechazó esta versión de Studio."), .Stop, now_ms, mut news)
+    }
+    if s.phase != .Greeting || s.server.is_some() || !(response.outcome is .Snapshot { .. }) {
+        return author_session_end(mut s, freemix.ui.guide_text("Unexpected handshake.", "Conexión inesperada."), .Retry, now_ms, mut news)
+    }
+    let role = response.granted_role
+    if !author_session_reads(s.desk, role) {
+        // Leave before the snapshot, and ask again only for the operator.
+        freemix.client.ClientTransport.reset()
+        s.phase = .Idle
+        s.resync = false
+        s.stopped = true
+        news.push(.Denied { server: response.server.clone(), revision: response.current_revision, role, why: author_session_denied(s.desk) })
+        return
+    }
+    s.role = .Some(role)
+    s.server = .Some(response.server.clone())
+    s.revision = response.current_revision
+}
+
+priv fn author_session_accept(mut s: AuthorSession, line: str, now_ms: u64, mut news: Vec<AuthorNews>) needs { freemix.client.ClientTransport } {
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => {
+            if s.phase == .Greeting {
+                return author_session_end(mut s, freemix.ui.guide_text("The server sent an invalid record.", "El servidor envió datos no válidos."), .Retry, now_ms, mut news)
+            }
+            // A change or an answer that is lost this way must not go unnoticed.
+            s.resync = true
+            return
+        }
+    }
+    match frame {
+        .CommandResult(_) => if s.phase == .Live { news.push(.Frame(frame.clone())) },
+        .Server(message) => match message {
+            .HandshakeResponse(response) => author_session_hello(mut s, response, now_ms, mut news),
+            .Snapshot(snapshot) => {
+                // The show itself is the other session's business.
+                if s.phase == .Live { return }
+                let .Some(server) = s.server.clone() else {
+                    return author_session_end(mut s, freemix.ui.guide_text("Unexpected show state.", "Estado inesperado del proyecto."), .Retry, now_ms, mut news)
+                }
+                let .Some(role) = s.role else { return }
+                if server.engine_identity() != snapshot.engine || s.revision != snapshot.revision {
+                    return author_session_end(mut s, freemix.ui.guide_text("Unexpected show state.", "Estado inesperado del proyecto."), .Retry, now_ms, mut news)
+                }
+                s.phase = .Live
+                news.push(.Up { server, revision: snapshot.revision, role })
+            }
+            .DurableEventBatch(batch) => author_session_batch(mut s, batch, now_ms, mut news),
+            .DurableGap(_) => { s.resync = true }
+            .Heartbeat(beat) => {
+                if s.server != .Some(beat.server.clone()) { return author_session_swapped(mut s, now_ms, mut news) }
+                // A connection that lasted this long starts counting again.
+                if s.phase == .Live && !s.resync { s.attempts = 0 }
+                let answer = author_line(.HeartbeatAcknowledgement(freemix.protocol.HeartbeatAcknowledgementMessage {
+                    server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                }))
+                let .Some(ready) = answer else { return }
+                if !author_session_write(s, ready) { author_session_lost(mut s, now_ms, mut news) }
+            }
+            .OverlayDesk(page) => author_session_page(mut s, frame, page.server, now_ms, mut news),
+            .CueDesk(page) => author_session_page(mut s, frame, page.server, now_ms, mut news),
+            .CueEdit(page) => author_session_page(mut s, frame, page.server, now_ms, mut news),
+            .Error(_) => {
+                if s.phase == .Live {
+                    news.push(.Frame(frame.clone()))
+                    return
+                }
+                author_session_end(mut s, freemix.ui.guide_text("The server refused the session.", "El servidor rechazó la sesión."), .Stop, now_ms, mut news)
+            }
+            _ => (),
+        },
+    }
+}

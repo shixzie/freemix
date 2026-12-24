@@ -1,0 +1,424 @@
+namespace freemix_studio_main
+
+// The Cue Editor page and its bridge against a made-up server. No window, no
+// session and no file: `CatShow` is only values.
+
+priv struct CatShow {
+    revision: u64 = 5
+    lists: Vec<freemix.protocol.CueEditList>
+    off: Vec<u64> = []
+    busy: Option<u64> = .None
+    // Cues per page.
+    page: u64 = 2
+}
+
+priv fn cat_take(id: u64) -> freemix.protocol.CueEditStep { .Take { input: .Input(input_wire(id)) } }
+
+priv fn cat_cue(id: u64, name: str, steps: Vec<freemix.protocol.CueEditStep> = []) -> freemix.protocol.CueEditCue {
+    freemix.protocol.CueEditCue { id, name: name.clone(), auto_follow: false, steps: if steps.is_empty() { [cat_take(1)].to_vec() } else { steps.clone() } }
+}
+
+priv fn cat_show() -> CatShow {
+    let first = freemix.protocol.CueEditList { list: 1, name: "Opening", cues: [cat_cue(1, "Cold open"), cat_cue(2, "Titles"), cat_cue(4, "Host")].to_vec() }
+    let second = freemix.protocol.CueEditList { list: 3, name: "Closing", cues: [cat_cue(1, "Bye")].to_vec() }
+    CatShow { lists: [first, second].to_vec() }
+}
+
+priv fn cat_status(list: freemix.protocol.CueEditList) -> freemix.protocol.CueDeskStatus {
+    freemix.protocol.CueDeskStatus {
+        list: list.list, name: list.name.clone(), cues: list.cues.len().to_u32(), unavailable: .None, standby: .None, live: .None, played: [],
+        waiting: .None, armed: .None, targets: .None, armed_targets: .None, fault: .None, confirm: .None,
+    }
+}
+
+priv fn cat_find(show: CatShow, list: u64) -> Option<freemix.protocol.CueEditList> {
+    for row in show.lists { if row.list == list { return .Some(row.clone()) } }
+    .None
+}
+
+priv fn cat_desk(show: CatShow, req: freemix.protocol.CueDeskRequest) -> freemix.protocol.CueDeskMessage {
+    let reply: freemix.protocol.CueDeskReply = match req.query {
+        .Index => .Index { lists: show.lists.map { row => cat_status(row) } },
+        .List { list } => if cat_find(show, list) is .Some(row) {
+            let cues: Vec<freemix.protocol.CueDeskCue> = []
+            for cue in row.cues {
+                cues.push(freemix.protocol.CueDeskCue { id: cue.id, name: cue.name.clone(), auto_follow: cue.auto_follow, enabled: !show.off.contains(cue.id), steps: [], needs: freemix.protocol.CueDeskNeeds {} })
+            }
+            freemix.protocol.CueDeskReply.List { status: cat_status(row), cues }
+        } else { freemix.protocol.CueDeskReply.UnknownList { list } },
+    }
+    freemix.protocol.CueDeskMessage { request_id: req.request_id.clone(), server: td_server(), revision: show.revision, frame: 100, reply }
+}
+
+priv fn cat_sheet(show: CatShow, req: freemix.protocol.CueEditRequest) -> freemix.protocol.CueEditMessage {
+    let reply: freemix.protocol.CueEditReply = .Unknown { list: req.list }
+    if cat_find(show, req.list) is .Some(row) {
+        let cues: Vec<freemix.protocol.CueEditCue> = []
+        let first = req.first.to_u64()
+        for i in first..std.num.min(row.cues.len(), first + show.page) { cues.push(row.cues[i].clone()) }
+        reply = .Sheet { sheet: freemix.protocol.CueEditSheet { list: row.list, name: row.name.clone(), total: row.cues.len().to_u32(), first: req.first, cues, unavailable: .None, busy: show.busy } }
+    }
+    freemix.protocol.CueEditMessage { request_id: req.request_id.clone(), server: td_server(), revision: show.revision, reply }
+}
+
+priv fn cat_reply(show: CatShow, send: CaSend) -> CaEvent {
+    match send {
+        .Desk(req) => {
+            assert (try req.validate()).is_ok()
+            CaEvent.Desk(cat_desk(show, req))
+        }
+        .Sheet(req) => {
+            assert (try req.validate()).is_ok()
+            CaEvent.Sheet(cat_sheet(show, req))
+        }
+        .Edit { id, .. } => CaEvent.Unsent { id: id.clone() },
+    }
+}
+
+// Answers every read until the page needs none.
+priv fn cat_read(mut m: CaMount, show: CatShow, now: u64) {
+    for _ in 0..80 {
+        let .Some(send) = ca_mount_poll(mut m, true, now) else { return }
+        ca_mount_take(mut m, cat_reply(show, send), now)
+    }
+    assert false
+}
+
+priv fn cat_open(show: CatShow, role: freemix.protocol.Role = .Graphics) -> CaMount {
+    let m = new_ca_mount("n1")
+    ca_mount_take(mut m, .Online { server: td_server(), role, revision: show.revision }, 1_000)
+    cat_read(mut m, show, 1_000)
+    m
+}
+
+// Somebody's change arrives and is read.
+priv fn cat_changed(mut m: CaMount, show: CatShow, now: u64) {
+    ca_mount_take(mut m, .Changed { revision: show.revision, kinds: ["cue_changed"].to_vec() }, now)
+    cat_read(mut m, show, now)
+}
+
+priv fn cat_press(mut m: CaMount, tag: i64, now: u64) -> Option<CaSend> {
+    let seen = ca_seen(m.state)
+    ca_mount_press(mut m, tag, seen, now)
+}
+
+priv fn cat_command(send: Option<CaSend>) -> Option<freemix.protocol.CueEditCommand> {
+    if send is .Some(out) && out is .Edit { command, .. } { .Some(command.clone()) } else { .None }
+}
+
+priv fn cat_id(send: Option<CaSend>) -> str { if send is .Some(out) && out is .Edit { id, .. } { id.clone() } else { "" } }
+
+priv fn cat_key(send: Option<CaSend>) -> str { if send is .Some(out) && out is .Edit { key, .. } { key.clone() } else { "" } }
+
+priv fn cat_named(send: Option<CaSend>) -> u64 { if send is .Some(out) && out is .Edit { revision, .. } { revision } else { 0 } }
+
+priv fn cat_accept(id: str, revision: u64) -> CaEvent { .Result(.Accepted { id: id.clone(), revision, scheduled_frame: .None }) }
+
+priv fn cat_refuse(id: str, code: str, issue: str = "") -> CaEvent {
+    let fields: Vec<freemix.protocol.FieldIssue> = []
+    if !issue.is_empty() { fields.push(freemix.protocol.FieldIssue.new("cue", issue, "daemon words")) }
+    .Result(.Rejected { id: id.clone(), code: code.clone(), message: "daemon words", fields, current_revision: 9, retryable: false, reason: .None })
+}
+
+priv fn cat_rename_cue(mut m: CaMount, name: str) {
+    let .Some(form) = ca_shown(m.state) else { assert false; return }
+    form.name = name.clone()
+    ca_type(mut m.state, m.link.data, form)
+}
+
+test "cue author desk: lists and paged cues are read, with the switched-off ones" {
+    let show = cat_show()
+    show.off = [2u64].to_vec()
+    let m = cat_open(show)
+    assert m.link.data.current && m.link.data.revision == 5 && m.link.data.problem.en.is_empty()
+    assert (m.state.lists.map { row => row.list }) == [1u64, 3].to_vec()
+    assert m.state.list == 1 && m.state.cue == 1 && ca_cues(m.state) == show.lists[0].cues
+    assert m.link.data.off == [2u64].to_vec()
+    assert ca_cue_text(show.lists[0].cues[1], true).en.contains("OFF") && !ca_cue_text(show.lists[0].cues[1], false).en.contains("OFF")
+    // Nothing more is asked while nothing changes.
+    assert ca_mount_poll(mut m, true, 60_000).is_none()
+    ca_choose_list(mut m.state, 3)
+    cat_read(mut m, show, 61_000)
+    assert m.state.list == 3 && ca_list_name(m.state) == "Closing" && ca_cues(m.state).len() == 1
+}
+
+test "cue author desk: every step kind survives its form" {
+    let input = freemix.protocol.WireInputTarget.Program
+    let steps: Vec<freemix.protocol.CueEditStep> = [
+        cat_take(7), .Cut, .Fade { input, duration_frames: 45 }, .TitleOn { input }, .TitleOff { input }, .TitleText { input, field: 3, text: "Ana, live" },
+        .TitleNumber { input, field: 4, update: .Set { value: -12 } }, .TitleNumber { input, field: 4, update: .Add { delta: 3 } },
+        .Media { input, operation: .Seek { frame: 900 } }, .Media { input, operation: .Next }, .Stream { target: 2, on: false },
+        .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: 3 }, input: .Selected }, .AudioMute { input, muted: true },
+        .AudioGain { input, gain_millidb: -6_500 }, .Wait { frames: 60 }, .Delay { millis: 1_250 }].to_vec()
+    let cue = cat_cue(9, "All", steps)
+    cue.auto_follow = true
+    assert ca_cue_read(ca_form(cue), 9) == .Ok(cue)
+    let kept = cat_cue(9, "Kept", [freemix.protocol.CueEditStep.Script { script: 4 }, freemix.protocol.CueEditStep.Page { input, page: 2 }, freemix.protocol.CueEditStep.Cue { list: 1, cue: 4 }].to_vec())
+    assert ca_cue_read(ca_form(kept), 9) == .Ok(kept)
+}
+
+test "cue author desk: wrong values are named by step and never sent" {
+    assert ca_step_read(CaStep { kind: .Wait, first: "0" }).is_err() && ca_step_read(CaStep { kind: .Wait, first: "216001" }).is_err()
+    assert ca_step_read(CaStep { kind: .Wait, first: "216000" }) == .Ok(.Wait { frames: 216_000 })
+    assert ca_step_read(CaStep { kind: .Delay, first: "1,5" }) == .Ok(.Delay { millis: 1_500 })
+    assert ca_step_read(CaStep { kind: .Delay, first: "3600.001" }).is_err() && ca_step_read(CaStep { kind: .Delay, first: "-1" }).is_err()
+    assert ca_step_read(CaStep { kind: .Gain, first: "12.001" }).is_err() && ca_step_read(CaStep { kind: .Gain, first: "" }).is_err()
+    assert ca_step_read(CaStep { kind: .Overlay, first: "9" }).is_err() && ca_step_read(CaStep { kind: .Cue, first: "1" }).is_err()
+    assert ca_step_read(CaStep { kind: .TitleText, first: "a", second: "x" }).is_err()
+    assert ca_name_read("  ").is_err() && ca_name_read(" Host ") == .Ok("Host")
+    let m = cat_open(cat_show())
+    let _ = cat_press(mut m, CA_STEP_ADD, 1_100)
+    ca_type_step(mut m.state, m.link.data, CaStep { kind: .TitleText, first: "secret words", second: "nope" })
+    assert cat_press(mut m, CA_SAVE, 1_200).is_none() && m.state.flight.is_none()
+    assert m.state.note.en.starts_with("Step 2: ") && m.state.note.es.starts_with("Paso 2: ")
+    assert !m.state.note.en.contains("secret") && !m.state.note.en.contains("nope")
+}
+
+test "cue author desk: a cue is edited privately and saved once" {
+    let show = cat_show()
+    let m = cat_open(show)
+    cat_rename_cue(mut m, "Cold start")
+    let _ = cat_press(mut m, CA_FOLLOW, 1_100)
+    let _ = cat_press(mut m, CA_STEP_ADD, 1_100)
+    assert m.state.step == 1
+    ca_type_step(mut m.state, m.link.data, CaStep { kind: .Wait, first: "30" })
+    let _ = cat_press(mut m, CA_STEP_ADD, 1_100)
+    ca_type_step(mut m.state, m.link.data, CaStep { kind: .Media, target: .Preview })
+    let _ = cat_press(mut m, CA_STEP_EARLIER, 1_100)
+    // All of it is only here until Save.
+    assert m.state.flight.is_none() && ca_cue(m.state, 1) == .Some(show.lists[0].cues[0].clone())
+    assert ca_mount_poll(mut m, true, 1_150).is_none()
+    let made = cat_cue(1, "Cold start", [cat_take(1), freemix.protocol.CueEditStep.Media { input: .Preview, operation: .Play }, freemix.protocol.CueEditStep.Wait { frames: 30 }].to_vec())
+    made.auto_follow = true
+    let send = cat_press(mut m, CA_SAVE, 1_200)
+    assert cat_command(send) == .Some(.ReplaceCue { list: 1, cue: made.clone() }) && cat_named(send) == 5 && cat_key(send) == "n1-cue-edit-1"
+    // Nothing else goes out meanwhile, and nothing can be typed.
+    assert cat_press(mut m, CA_SAVE, 1_210).is_none()
+    cat_rename_cue(mut m, "Late")
+    assert m.state.draft is .Some(draft) && draft.form.name == "Cold start"
+    ca_mount_take(mut m, cat_accept(cat_id(send), 6), 1_300)
+    assert m.state.draft.is_some()
+    show.revision = 6
+    show.lists[0].cues[0] = made.clone()
+    cat_changed(mut m, show, 1_400)
+    assert m.state.draft.is_none() && m.state.own.is_none() && ca_cue(m.state, 1) == .Some(made) && m.state.cue == 1
+    assert ca_off(m.state, m.link.data, CA_SAVE).en.contains("no unsaved")
+}
+
+test "cue author desk: a new cue goes behind the chosen one under a free number" {
+    let show = cat_show()
+    let m = cat_open(show)
+    let _ = cat_press(mut m, CA_ROW + 1, 1_100)
+    assert m.state.cue == 2
+    let _ = cat_press(mut m, CA_NEW, 1_100)
+    assert !ca_enabled(m.state, m.link.data, CA_ROW) && !ca_enabled(m.state, m.link.data, CA_REMOVE)
+    assert cat_press(mut m, CA_SAVE, 1_100).is_none() && m.state.note.en.contains("name")
+    cat_rename_cue(mut m, "Weather")
+    let made = cat_cue(3, "Weather", [freemix.protocol.CueEditStep.Take { input: .Preview }].to_vec())
+    let send = cat_press(mut m, CA_SAVE, 1_200)
+    assert cat_command(send) == .Some(.AddCue { list: 1, cue: made.clone(), index: .Some(2) })
+    ca_mount_take(mut m, cat_accept(cat_id(send), 6), 1_300)
+    show.revision = 6
+    show.lists[0].cues = [cat_cue(1, "Cold open"), cat_cue(2, "Titles"), made, cat_cue(4, "Host")].to_vec()
+    cat_changed(mut m, show, 1_400)
+    assert m.state.cue == 3 && m.state.draft.is_none()
+}
+
+test "cue author desk: cues and lists move, and removing takes two presses" {
+    let show = cat_show()
+    let m = cat_open(show)
+    assert cat_press(mut m, CA_EARLIER, 1_100).is_none() && m.state.note.en.contains("first already")
+    let send = cat_press(mut m, CA_LATER, 1_100)
+    assert cat_command(send) == .Some(.MoveCue { list: 1, cue: 1, index: 1 })
+    ca_mount_take(mut m, .Unsent { id: cat_id(send) }, 1_110)
+    send = cat_press(mut m, CA_LIST_LATER, 1_200)
+    assert cat_command(send) == .Some(.Reorder { lists: [3u64, 1].to_vec() })
+    ca_mount_take(mut m, .Unsent { id: cat_id(send) }, 1_210)
+    // Another cue, or a late second press, begins again.
+    assert cat_press(mut m, CA_REMOVE, 2_000).is_none() && m.state.again == CA_REMOVE
+    let _ = cat_press(mut m, CA_ROW + 1, 2_100)
+    assert cat_press(mut m, CA_REMOVE, 2_200).is_none()
+    assert cat_press(mut m, CA_REMOVE, 6_300).is_none()
+    send = cat_press(mut m, CA_REMOVE, 6_400)
+    assert cat_command(send) == .Some(.RemoveCue { list: 1, cue: 2 })
+    ca_mount_take(mut m, cat_accept(cat_id(send), 6), 6_500)
+    show.revision = 6
+    show.lists[0].cues = [cat_cue(1, "Cold open"), cat_cue(4, "Host")].to_vec()
+    cat_changed(mut m, show, 6_600)
+    assert m.state.cue == 4 && m.state.note.en.starts_with("Removed")
+    assert cat_press(mut m, CA_LIST_REMOVE, 7_000).is_none()
+    send = cat_press(mut m, CA_LIST_REMOVE, 7_100)
+    assert cat_command(send) == .Some(.Remove { list: 1 })
+    ca_mount_take(mut m, cat_accept(cat_id(send), 7), 7_200)
+    show.revision = 7
+    show.lists = [show.lists[1].clone()].to_vec()
+    cat_changed(mut m, show, 7_300)
+    // The list that is open now is read after the usual pause.
+    assert m.state.list == 3 && m.state.sheet.is_none()
+    cat_read(mut m, show, 7_300 + CA_PACE_MS)
+    assert m.state.list == 3 && ca_cues(m.state).len() == 1 && m.state.note.en.starts_with("Removed")
+}
+
+test "cue author desk: a list is added and renamed from the typed name" {
+    let show = cat_show()
+    let m = cat_open(show)
+    assert !ca_enabled(m.state, m.link.data, CA_LIST_NEW)
+    ca_type_name(mut m.state, m.link.data, "Interviews")
+    let send = cat_press(mut m, CA_LIST_NEW, 1_100)
+    let made = freemix.protocol.CueEditList { list: 2, name: "Interviews", cues: [] }
+    assert cat_command(send) == .Some(.Create { definition: made.clone(), index: .None })
+    ca_mount_take(mut m, cat_accept(cat_id(send), 6), 1_200)
+    show.revision = 6
+    show.lists.push(made)
+    cat_changed(mut m, show, 1_300)
+    assert m.state.list == 2 && m.state.name.is_none() && m.state.sheet.is_some() && ca_cues(m.state).is_empty()
+    assert ca_enabled(m.state, m.link.data, CA_NEW)
+    ca_type_name(mut m.state, m.link.data, "Guests")
+    // Another list would lose the name, so it stays shut.
+    ca_choose_list(mut m.state, 1)
+    assert m.state.list == 2
+    assert cat_command(cat_press(mut m, CA_LIST_RENAME, 1_400)) == .Some(.Rename { list: 2, name: "Guests" })
+}
+
+test "cue author desk: a change from elsewhere stops Save until it is decided" {
+    let show = cat_show()
+    let m = cat_open(show)
+    cat_rename_cue(mut m, "Mine")
+    show.revision = 6
+    show.lists[0].cues[0] = cat_cue(1, "Theirs")
+    cat_changed(mut m, show, 2_000)
+    assert ca_clash(m.state) == .Changed && ca_editor_text(m.state).en == "CHANGED ELSEWHERE"
+    assert cat_press(mut m, CA_SAVE, 2_100).is_none() && m.state.draft is .Some(draft) && draft.form.name == "Mine"
+    let _ = cat_press(mut m, CA_KEEP, 2_200)
+    assert ca_clash(m.state) == .Clear
+    let send = cat_press(mut m, CA_SAVE, 2_300)
+    assert cat_command(send) == .Some(.ReplaceCue { list: 1, cue: cat_cue(1, "Mine") }) && cat_named(send) == 6
+    // The server's own word for the same thing keeps the text as well.
+    ca_mount_take(mut m, cat_refuse(cat_id(send), "revision_conflict"), 2_400)
+    assert m.state.note.en.starts_with("REVISION CONFLICT") && m.state.draft.is_some() && m.state.doubt.is_none()
+    // Kept after its cue was removed, it becomes a new one.
+    show.revision = 7
+    show.lists[0].cues = [cat_cue(2, "Titles"), cat_cue(4, "Host")].to_vec()
+    cat_changed(mut m, show, 3_000)
+    assert ca_clash(m.state) == .CueGone
+    let _ = cat_press(mut m, CA_KEEP, 3_100)
+    assert cat_command(cat_press(mut m, CA_SAVE, 3_200)) == .Some(.AddCue { list: 1, cue: cat_cue(1, "Mine"), index: .None })
+}
+
+test "cue author desk: a removed list keeps the draft until it is discarded" {
+    let show = cat_show()
+    let m = cat_open(show)
+    cat_rename_cue(mut m, "Mine")
+    show.revision = 6
+    show.lists = [show.lists[1].clone()].to_vec()
+    cat_changed(mut m, show, 2_000)
+    assert ca_clash(m.state) == .ListGone && m.state.draft.is_some() && !ca_enabled(m.state, m.link.data, CA_KEEP)
+    let _ = cat_press(mut m, CA_DISCARD, 2_100)
+    cat_read(mut m, show, 5_000)
+    assert m.state.list == 3 && m.state.draft.is_none() && ca_cues(m.state).len() == 1
+}
+
+test "cue author desk: an unknown outcome is repeated only by hand, with its key" {
+    let show = cat_show()
+    let m = cat_open(show)
+    let send = cat_press(mut m, CA_LATER, 1_100)
+    assert ca_mount_poll(mut m, true, 9_000).is_none()
+    // The limit has passed: it may have been done.
+    cat_read(mut m, show, 9_200)
+    assert m.state.doubt.is_some() && ca_verdict(m.state, m.link.data) == .Open && !ca_enabled(m.state, m.link.data, CA_LATER)
+    assert ca_hint(m.state, m.link.data).en.starts_with("OUTCOME UNKNOWN: Move cue 1 of list 1")
+    let again = cat_press(mut m, CA_REPEAT, 9_300)
+    assert cat_command(again) == cat_command(send) && cat_key(again) == cat_key(send) && cat_named(again) == 5 && cat_id(again) != cat_id(send)
+    // The first answer is late and does not count.
+    ca_mount_take(mut m, cat_accept(cat_id(send), 6), 9_400)
+    assert m.state.flight.is_some()
+    ca_mount_take(mut m, .Offline { problem: ca_fine() }, 9_500)
+    assert m.state.flight.is_none() && m.state.doubt.is_some() && ca_keep_open(mut m.state, 9_500) && !ca_keep_open(mut m.state, 9_600)
+    show.revision = 6
+    show.lists[0].cues = [cat_cue(2, "Titles"), cat_cue(1, "Cold open"), cat_cue(4, "Host")].to_vec()
+    ca_mount_take(mut m, .Online { server: td_server(), role: .Graphics, revision: 6 }, 10_000)
+    cat_read(mut m, show, 10_000)
+    assert ca_verdict(m.state, m.link.data) == .Done
+    let _ = cat_press(mut m, CA_DISMISS, 10_100)
+    assert m.state.doubt.is_none() && ca_enabled(m.state, m.link.data, CA_LATER)
+}
+
+test "cue author desk: refusals are explained in both languages without the server's words" {
+    let m = cat_open(cat_show())
+    let send = cat_press(mut m, CA_LATER, 1_100)
+    ca_mount_take(mut m, cat_refuse(cat_id(send), "conflict", "cue_reference"), 1_200)
+    assert m.state.note.en.contains("still fires this") && m.state.note.es.contains("atajo") && !m.state.note.en.contains("daemon")
+    assert ca_link_outcome(.Rejected { id: "a", code: "unavailable", message: "", fields: [], current_revision: 1, retryable: true, reason: .None }) == .Unknown
+    let show = cat_show()
+    show.busy = .Some(3)
+    let locked = cat_open(show)
+    assert cat_press(mut locked, CA_LATER, 1_100).is_none() && locked.state.note.en.contains("Cue list 3 is running")
+    ca_type_name(mut locked.state, locked.link.data, "Renamed")
+    assert cat_command(cat_press(mut locked, CA_LIST_RENAME, 1_200)) == .Some(.Rename { list: 1, name: "Renamed" })
+}
+
+test "cue author desk: only editors read, and a lost role or show drops the draft" {
+    let viewer = new_ca_mount("n2")
+    ca_mount_take(mut viewer, .Online { server: td_server(), role: .Viewer, revision: 5 }, 1_000)
+    assert ca_mount_poll(mut viewer, true, 1_000).is_none() && ca_hint(viewer.state, viewer.link.data).en.starts_with("Only graphics")
+    let show = cat_show()
+    let m = cat_open(show)
+    cat_rename_cue(mut m, "Mine")
+    ca_mount_take(mut m, .Offline { problem: ca_fine() }, 2_000)
+    assert ca_shown(m.state) is .Some(form) && form.name == "Mine" && ca_header(m.state, m.link.data).en.contains("OFFLINE")
+    ca_mount_take(mut m, .Online { server: td_server(), role: .Graphics, revision: 5 }, 3_000)
+    cat_read(mut m, show, 3_000)
+    assert m.state.draft.is_some() && ca_clash(m.state) == .Clear
+    ca_mount_take(mut m, .Online { server: td_server(), role: .Viewer, revision: 5 }, 4_000)
+    assert m.state.draft.is_none() && m.state.sheet.is_none() && m.state.lists.is_empty()
+}
+
+test "cue author desk: pages of two states are not joined and other events cost no reading" {
+    let show = cat_show()
+    let m = new_ca_mount("n3")
+    ca_mount_take(mut m, .Online { server: td_server(), role: .Admin, revision: 5 }, 1_000)
+    for _ in 0..2 {
+        let .Some(send) = ca_mount_poll(mut m, true, 1_000) else { assert false; return }
+        ca_mount_take(mut m, cat_reply(show, send), 1_000)
+    }
+    assert m.link.pages is .Some(half) && half.cues.len() == 2
+    show.revision = 6
+    show.lists[0].cues[0] = cat_cue(1, "Newer")
+    ca_mount_take(mut m, .Changed { revision: 6, kinds: ["cue_changed"].to_vec() }, 1_100)
+    assert m.link.pages.is_none() && m.link.part == .Index
+    cat_read(mut m, show, 1_200)
+    assert ca_cues(m.state) == show.lists[0].cues
+    ca_mount_take(mut m, .Changed { revision: 7, kinds: ["audio_mixer_changed"].to_vec() }, 1_300)
+    assert m.link.data.current && m.link.data.revision == 7 && ca_mount_poll(mut m, true, 2_000).is_none()
+    // A press for a picture that is gone does nothing.
+    let old = ca_seen(m.state)
+    show.revision = 8
+    show.lists[0].cues[0] = cat_cue(1, "Newest")
+    cat_changed(mut m, show, 3_000)
+    assert ca_mount_press(mut m, CA_LATER, old, 3_100).is_none() && m.state.note.en.starts_with("The cues changed")
+}
+
+test "cue author desk: words, tags and keys are whole in both languages" {
+    let entries: Vec<GuideEntry> = []
+    ca_guides(mut entries)
+    assert entries.len() == CA_BUTTONS.len() + 2
+    for i in 0..entries.len() {
+        let e = entries[i]
+        assert !e.id.is_empty() && !e.name.en.is_empty() && !e.name.es.is_empty() && !e.what.en.is_empty() && !e.what.es.is_empty()
+        assert e.first >= CA_FIRST && e.first + e.count - 1 <= CA_LAST
+        for j in 0..i { assert entries[j].id != e.id && (entries[j].first + entries[j].count <= e.first || e.first + e.count <= entries[j].first) }
+    }
+    for tag in CA_BUTTONS { assert !ca_title(CaState {}, tag).es.is_empty() }
+    for field in CA_FIELDS {
+        let (name, help) = ca_field_text(field)
+        assert !name.es.is_empty() && !help.es.is_empty() && !ca_field_id(field).is_empty()
+    }
+    for kind in CA_KINDS {
+        assert !ca_kind_text(kind).es.is_empty()
+        assert ca_turned(CaStep {}, kind).kind == kind
+    }
+    assert ca_menu(.En).len() == 13 && ca_menu(.Es).len() == 13
+    // Title text stays in its field.
+    assert !ca_step_text(CaStep { kind: .TitleText, first: "secret", second: "2" }, [], .En).contains("secret")
+    assert ca_step_text(ca_step_form(cat_take(7)), [(7, "Camera")], .En).contains("Camera")
+}

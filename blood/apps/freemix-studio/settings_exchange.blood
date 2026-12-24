@@ -1,0 +1,267 @@
+namespace freemix_studio_main
+
+// The Settings page without AppKit (RC-013, RC-004): import, export and
+// starter shortcuts. Nothing is sent before a preview, and the preview is
+// void as soon as a choice, the file or the show's shortcuts change.
+
+priv const SX_FIRST: i64 = 2101
+priv const SX_PREVIEW: i64 = 2101
+priv const SX_APPLY: i64 = 2102
+priv const SX_EXPORT: i64 = 2103
+priv const SX_STOP: i64 = 2104
+priv const SX_BACK: i64 = 2105
+priv const SX_MORE: i64 = 2106
+priv const SX_LAST: i64 = 2106
+priv const SX_LINES: u64 = 14
+
+/// Everything the page needs from the session and this console.
+priv struct SettingsDeskData {
+    link: freemix.studio.SettingsLink = freemix.studio.SettingsLink {}
+    rows: Vec<freemix.protocol.ShortcutEntry> = []
+    count: u64 = 0
+    inputs: Vec<u64> = []
+    edit_refusal: Option<str> = .None
+    prefs: freemix.studio.StudioPreferences = freemix.studio.StudioPreferences {}
+    // False: no preferences file was read, so console settings stay out.
+    keeps: bool = true
+}
+
+/// What the operator chose. `source` is `file` or a starter set.
+@derive(Eq, Show)
+priv struct SettingsChoice { source: str = "file", path: str = "", merge: str = "stop", name: str = "Settings", replace: bool = false }
+
+/// File work for the settings worker. See `settings_worker.blood`.
+@derive(Eq)
+priv enum SettingsJob { Open(str), Write { path: str, text: str, replace: bool }, Keep(freemix.studio.StudioPreferences) }
+
+priv struct SettingsDesk {
+    choice: SettingsChoice = SettingsChoice {}
+    plan: Option<freemix.studio.SettingsImport> = .None
+    // The shortcut revision the plan was made at.
+    planned_at: u64 = 0
+    run: Option<freemix.studio.SettingsRun> = .None
+    lines: Vec<str> = []
+    page: u64 = 0
+    // File work is out, or the page is a snapshot. Nothing new may start.
+    busy: bool = false
+    note: freemix.ui.GuideText = settings_start_note()
+}
+
+priv fn settings_start_note() -> freemix.ui.GuideText {
+    freemix.ui.guide_text("Preview first. Nothing changes until you apply.", "Primero, la vista previa. Nada cambia hasta que apliques.")
+}
+
+/// The part of the page's data that comes from the session.
+priv fn settings_desk_data(view: freemix.studio_admin.OutputView, prefs: freemix.studio.StudioPreferences) -> SettingsDeskData {
+    SettingsDeskData {
+        link: freemix.studio.SettingsLink { online: view.online, busy: view.busy, revision: view.revision, changed_at: view.shortcut_revision, accepted: view.accepted_revision },
+        rows: view.shortcuts.clone(), count: view.shortcut_count.to_u64(), inputs: view.inputs.map { input => input.id },
+        edit_refusal: view.edit_refusal.clone(), prefs: prefs.clone(),
+    }
+}
+
+priv fn settings_desk_running(s: SettingsDesk) -> bool { s.run is .Some(run) && run.state == .Running }
+
+/// Takes the controls. A different choice voids the preview.
+priv fn settings_desk_choose(mut s: SettingsDesk, choice: SettingsChoice) {
+    if s.choice == choice || settings_desk_running(s) { return }
+    let same = s.choice.source == choice.source && s.choice.path == choice.path && s.choice.merge == choice.merge
+    s.choice = choice.clone()
+    if same { return }
+    s.run = .None
+    if s.plan.is_some() {
+        s.plan = .None
+        s.lines = []
+        s.page = 0
+        s.note = settings_start_note()
+    }
+}
+
+priv fn settings_desk_show(mut s: SettingsDesk, text: str) {
+    s.lines = text.split("\n").filter({ line => !line.is_empty() })
+    s.page = 0
+}
+
+/// A file was read, or not.
+priv fn settings_desk_opened(mut s: SettingsDesk, d: SettingsDeskData, read: Result<freemix.studio.SettingsSource, str>) {
+    s.plan = .None
+    s.run = .None
+    s.lines = []
+    let found = match read {
+        .Ok(source) => source,
+        .Err(why) => {
+            s.note = freemix.ui.guide_text("Not read: ${why}", "No se ha leído: ${why}")
+            return
+        }
+    }
+    // The daemon never sends what a saved shortcut does.
+    let rows: Vec<(freemix.protocol.ShortcutEntry, Option<freemix.protocol.ShortcutSpec>)> = []
+    for row in d.rows { rows.push((row.clone(), .None)) }
+    let prefs: Option<freemix.studio.StudioPreferences> = if d.keeps { .Some(d.prefs.clone()) } else { .None }
+    match found.plan(s.choice.merge, rows, prefs, d.inputs) {
+        .Err(why) => s.note = freemix.ui.guide_text("Not planned: ${why}", "Sin plan: ${why}"),
+        .Ok(plan) => {
+            settings_desk_show(mut s, plan.text())
+            let left = found.file.console.len()
+            if !d.keeps && left > 0 { s.lines.push("  note ${left} console settings are left out: this Studio has no preferences file open") }
+            s.note = if !plan.ready { freemix.ui.guide_text("There are conflicts. Choose whose settings win, then preview again.", "Hay conflictos. Elige qué ajustes ganan y vuelve a la vista previa.") }
+                else if plan.changes() == 0 { freemix.ui.guide_text("Nothing to change.", "Nada que cambiar.") }
+                else { freemix.ui.guide_text("Ready: ${plan.changes()} changes. Read them, then apply.", "Listo: ${plan.changes()} cambios. Léelos y aplica.") }
+            s.plan = .Some(plan)
+            s.planned_at = d.link.changed_at
+        }
+    }
+}
+
+/// A file or the preferences could not be written.
+priv fn settings_desk_refused(mut s: SettingsDesk, why: str) {
+    s.note = freemix.ui.guide_text("Not saved: ${why}", "No se ha guardado: ${why}")
+}
+
+priv fn settings_desk_can_edit(d: SettingsDeskData) -> Option<freemix.ui.GuideText> {
+    if !d.link.online { return .Some(freemix.ui.guide_text("Waiting for the daemon.", "Esperando al servicio.")) }
+    if d.rows.len() != d.count { return .Some(freemix.ui.guide_text("The show's shortcuts are not all here, so nothing can be checked.", "Faltan atajos del programa, así que no se puede comprobar nada.")) }
+    if d.edit_refusal is .Some(why) { return .Some(freemix.ui.guide_text("Not allowed: ${why}", "No permitido: ${why}")) }
+    .None
+}
+
+priv fn settings_desk_enabled(s: SettingsDesk, d: SettingsDeskData, tag: i64) -> bool {
+    let running = settings_desk_running(s)
+    match tag {
+        SX_PREVIEW => !running && !s.busy && d.link.online && (s.choice.source != "file" || !s.choice.path.trim().is_empty()),
+        SX_APPLY => !running && !s.busy && s.plan is .Some(plan) && plan.ready && plan.changes() > 0,
+        SX_EXPORT => !running && !s.busy && d.keeps && !s.choice.path.trim().is_empty(),
+        SX_STOP => running,
+        SX_BACK => s.page > 0,
+        SX_MORE => (s.page + 1) * SX_LINES < s.lines.len(),
+        _ => false,
+    }
+}
+
+/// A pressed control. The answer is file work for the host.
+priv fn settings_desk_press(mut s: SettingsDesk, d: SettingsDeskData, tag: i64) -> Option<SettingsJob> {
+    if !settings_desk_enabled(s, d, tag) { return .None }
+    match tag {
+        SX_BACK => s.page -= 1,
+        SX_MORE => s.page += 1,
+        SX_STOP => {
+            if s.run is .Some(run) {
+                s.note = freemix.ui.guide_text("Stopped. ${run.done} of ${run.commands.len()} shortcut edits saved; one more may be on its way.",
+                    "Detenido. ${run.done} de ${run.commands.len()} cambios de atajos guardados; puede llegar uno más.")
+            }
+            s.run = .None
+            s.plan = .None
+        }
+        SX_PREVIEW => {
+            if d.rows.len() != d.count {
+                if settings_desk_can_edit(d) is .Some(why) { s.note = why }
+                return .None
+            }
+            if s.choice.source == "file" { return .Some(.Open(s.choice.path.trim().clone())) }
+            settings_desk_opened(mut s, d, freemix.studio.settings_starter(s.choice.source, d.inputs))
+        }
+        SX_EXPORT => {
+            let rows: Vec<(str, Option<freemix.protocol.ShortcutSpec>, str)> = []
+            for row in d.rows { rows.push((row.name.clone(), .None, "the daemon does not send what a shortcut does; export it from the closed project")) }
+            s.plan = .None
+            match freemix.studio.settings_export_lines(s.choice.name, .Some(d.prefs.clone()), rows) {
+                .Err(why) => s.note = freemix.ui.guide_text("Not exported: ${why}", "No se ha exportado: ${why}"),
+                .Ok((text, left)) => {
+                    settings_desk_show(mut s, std.text.join(left, "\n"))
+                    s.note = freemix.ui.guide_text("Writing the file…", "Escribiendo el archivo…")
+                    return .Some(.Write { path: s.choice.path.trim().clone(), text, replace: s.choice.replace })
+                }
+            }
+        }
+        SX_APPLY => {
+            let .Some(plan) = s.plan.clone() else { return .None }
+            if !plan.commands.is_empty() {
+                if settings_desk_can_edit(d) is .Some(why) {
+                    s.note = why
+                    return .None
+                }
+                if d.link.changed_at != s.planned_at {
+                    s.plan = .None
+                    s.note = freemix.ui.guide_text("The show's shortcuts changed. Preview again.", "Los atajos del programa han cambiado. Repite la vista previa.")
+                    return .None
+                }
+            }
+            s.run = .Some(freemix.studio.SettingsRun.new(plan.commands, s.planned_at))
+            if plan.commands.is_empty() { return settings_desk_finish(mut s, d) }
+        }
+        _ => {},
+    }
+    .None
+}
+
+// The console's own settings follow once every shortcut is saved.
+priv fn settings_desk_finish(mut s: SettingsDesk, d: SettingsDeskData) -> Option<SettingsJob> {
+    let .Some(plan) = s.plan.take() else { return .None }
+    if plan.console.is_empty() {
+        s.note = freemix.ui.guide_text("Done. ${plan.commands.len()} shortcut edits saved.", "Hecho. ${plan.commands.len()} cambios de atajos guardados.")
+        return .None
+    }
+    s.note = freemix.ui.guide_text("${plan.commands.len()} shortcut edits saved. Saving ${plan.console.len()} console settings…",
+        "${plan.commands.len()} cambios de atajos guardados. Guardando ${plan.console.len()} ajustes de consola…")
+    .Some(.Keep(plan.preferences(d.prefs)))
+}
+
+/// Once per pass, also while another page is shown. The first answer is an
+/// edit to queue now; if the queue is full, call `settings_desk_unsent`.
+priv fn settings_desk_turn(mut s: SettingsDesk, d: SettingsDeskData, now_ms: u64) -> (Option<KeymapRequest>, Option<SettingsJob>) {
+    if !settings_desk_running(s) { return (.None, .None) }
+    let .Some(run) = s.run.clone() else { return (.None, .None) }
+    let next = run.next(d.link, now_ms)
+    s.run = .Some(run.clone())
+    let part = freemix.ui.guide_text("${run.done} of ${run.commands.len()} shortcut edits saved.", "${run.done} de ${run.commands.len()} cambios de atajos guardados.")
+    match run.state {
+        .Running => s.note = part,
+        .Done => return (.None, settings_desk_finish(mut s, d)),
+        .Refused => s.note = freemix.ui.guide_text("The show refused an edit. ${part.en} Preview again to see what is left.", "El programa ha rechazado un cambio. ${part.es} Repite la vista previa para ver lo que falta."),
+        .Changed => s.note = freemix.ui.guide_text("Someone else edited the shortcuts. ${part.en} Preview again to see what is left.", "Otra persona ha editado los atajos. ${part.es} Repite la vista previa para ver lo que falta."),
+        .Lost => s.note = freemix.ui.guide_text("No answer from the daemon. ${part.en} The next one may be saved too. Preview again.", "El servicio no responde. ${part.es} Puede que el siguiente también. Repite la vista previa."),
+    }
+    if run.state != .Running { s.plan = .None }
+    let request: Option<KeymapRequest> = if next is .Some((command, revision)) { .Some(KeymapRequest { command, revision }) } else { .None }
+    (request, .None)
+}
+
+priv fn settings_desk_unsent(mut s: SettingsDesk) {
+    if s.run is .Some(run) {
+        let back = run.clone()
+        back.unsent()
+        s.run = .Some(back)
+    }
+}
+
+priv fn settings_desk_line(s: SettingsDesk, i: u64) -> str {
+    let at = s.page * SX_LINES + i
+    if at < s.lines.len() { s.lines[at].clone() } else { "" }
+}
+
+priv fn settings_desk_title(tag: i64) -> freemix.ui.GuideText {
+    match tag {
+        SX_PREVIEW => freemix.ui.guide_text("Preview Import", "Vista previa"),
+        SX_APPLY => freemix.ui.guide_text("Apply", "Aplicar"),
+        SX_EXPORT => freemix.ui.guide_text("Export", "Exportar"),
+        SX_STOP => freemix.ui.guide_text("Stop", "Detener"),
+        SX_BACK => freemix.ui.guide_text("Previous", "Anterior"),
+        _ => freemix.ui.guide_text("Next", "Siguiente"),
+    }
+}
+
+priv fn settings_desk_help(tag: i64) -> freemix.ui.GuideText {
+    match tag {
+        SX_PREVIEW => freemix.ui.guide_text("Reads the file or starter set and lists every change. Changes nothing.", "Lee el archivo o el conjunto inicial y muestra cada cambio. No cambia nada."),
+        SX_APPLY => freemix.ui.guide_text("Saves the changes of the preview, one at a time.", "Guarda los cambios de la vista previa, uno a uno."),
+        SX_EXPORT => freemix.ui.guide_text("Writes this console's settings to the file. Asks before it replaces one.", "Escribe los ajustes de esta consola en el archivo. Pregunta antes de reemplazar uno."),
+        SX_STOP => freemix.ui.guide_text("Stops the import. What is saved stays.", "Detiene la importación. Lo guardado se queda."),
+        SX_BACK => freemix.ui.guide_text("Shows the lines before these.", "Muestra las líneas anteriores."),
+        _ => freemix.ui.guide_text("Shows the lines after these.", "Muestra las líneas siguientes."),
+    }
+}
+
+priv fn settings_desk_menu() -> Vec<MenuRow> {
+    [menu_row("Preview Import", SX_PREVIEW, "", 0), menu_row("Apply Import", SX_APPLY, "", 0), menu_row("Export Console Settings", SX_EXPORT, "", 0),
+        menu_row("Stop Import", SX_STOP, "", 0)].to_vec()
+}

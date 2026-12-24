@@ -1,0 +1,203 @@
+namespace freemix_studio_main
+
+priv fn swt_view() -> freemix.studio_admin.OutputView {
+    let v = freemix.studio_admin.OutputView {}
+    v.online = true
+    v.revision = 9
+    v.shortcut_revision = 5
+    v.edit_refusal = .None
+    v.inputs = [freemix.studio_admin.OutputChoice { id: 1, name: "One" }]
+    v
+}
+
+priv fn swt_stamp(len: u64) -> SettingsStamp { SettingsStamp { len, modified: 1, changed: 1, dev: 1, inode: 7, inode_high: 0 } }
+
+// Sends what waits and gives its number.
+priv fn swt_send(mut m: SettingsMount) -> u64 {
+    let .Some(ask) = settings_mount_ask(m) else { return 0 }
+    settings_mount_sent(mut m, ask)
+    ask.id
+}
+
+priv fn swt_answer(mut m: SettingsMount, id: u64, answer: SettingsAnswer, now_ms: u64) {
+    let d = settings_mount_data(m, swt_view())
+    settings_mount_take(mut m, d, SettingsReply { id, answer: answer.clone() }, now_ms)
+}
+
+// A page whose preferences are loaded and differ from a new console's.
+priv fn swt_ready() -> SettingsMount {
+    let m = new_settings_mount(.Some("/p/prefs.json"), false)
+    let _ = settings_mount_step(mut m, swt_view(), 0, true, 0)
+    let id = swt_send(mut m)
+    swt_answer(mut m, id, .Loaded(.Ok(freemix.studio.StudioPreferences { crawl_speed_permille: 2_000 })), 0)
+    m
+}
+
+// What the worker answers after reading a good file.
+priv fn swt_file(console: bool) -> Result<freemix.studio.SettingsSource, str> {
+    let prefs: Option<freemix.studio.StudioPreferences> = if console { .Some(freemix.studio.StudioPreferences { title_safe_guides: false, crawl_speed_permille: 2_000 }) } else { .None }
+    let spec = freemix.protocol.ShortcutSpec { name: "Go", enabled: true, key: freemix.protocol.parse_shortcut_key("F2"), osc: .None, action: .Script { script: 3 } }
+    let text: str = match freemix.studio.settings_export_lines("A", prefs, [("Go", .Some(spec), "")]) { .Ok(made) => made.0.clone(), .Err(why) => why.clone() }
+    freemix.studio.settings_parse(text)
+}
+
+test "settings worker: preferences load once, and nothing starts while a job is out" {
+    let m = new_settings_mount(.Some("/p/prefs.json"), false)
+    let _ = settings_mount_step(mut m, swt_view(), 0, false, 0)
+    assert settings_mount_ask(m) is .Some(ask) && ask.task == .Load { path: "/p/prefs.json" }
+    let id = swt_send(mut m)
+    settings_desk_choose(mut m.desk, SettingsChoice { path: "/a/k.fmsettings" })
+    settings_mount_press(mut m, swt_view(), SX_PREVIEW, 1)
+    assert m.waiting.is_none() && settings_mount_ask(m).is_none() && !settings_mount_pending(m)
+    // An answer to another job is dropped.
+    swt_answer(mut m, id + 1, .Loaded(.Err("x")), 1)
+    assert m.flight.is_some() && m.live == .Loading
+    swt_answer(mut m, id, .Loaded(.Ok(freemix.studio.StudioPreferences { crawl_speed_permille: 2_000 })), 1)
+    assert m.live == .Ready && settings_mount_fresh(mut m) is .Some(p) && p.crawl_speed_permille == 2_000 && settings_mount_fresh(mut m).is_none()
+    let _ = settings_mount_step(mut m, swt_view(), 0, true, 2)
+    assert settings_mount_ask(m).is_none()
+}
+
+test "settings worker: without preferences only shortcuts are imported, and a failed load can be tried again" {
+    let m = new_settings_mount(.None, false)
+    let _ = settings_mount_step(mut m, swt_view(), 0, true, 0)
+    settings_desk_choose(mut m.desk, SettingsChoice { path: "/a/k.fmsettings" })
+    assert !settings_desk_enabled(m.desk, settings_mount_data(m, swt_view()), SX_EXPORT) && settings_guide_off(m, SX_EXPORT).en.contains("--preferences")
+    settings_mount_press(mut m, swt_view(), SX_PREVIEW, 0)
+    let id = swt_send(mut m)
+    swt_answer(mut m, id, .Opened(swt_file(true)), 0)
+    assert m.desk.plan is .Some(plan) && plan.console.is_empty() && plan.commands.len() == 1
+    assert m.desk.lines.any { line => line.contains("console settings are left out") }
+
+    let bad = new_settings_mount(.Some("/p/prefs.json"), false)
+    let _ = settings_mount_step(mut bad, swt_view(), 0, true, 0)
+    let first = swt_send(mut bad)
+    swt_answer(mut bad, first, .Loaded(.Err("damaged")), 0)
+    let _ = settings_mount_step(mut bad, swt_view(), 0, true, 1)
+    assert bad.live == .Failed && settings_mount_ask(bad).is_none()
+    let _ = settings_mount_step(mut bad, swt_view(), 0, false, 2)
+    let _ = settings_mount_step(mut bad, swt_view(), 0, true, 3)
+    assert bad.live == .Loading && settings_mount_ask(bad).is_some()
+}
+
+test "settings worker: a file read for an older choice is not used" {
+    let m = swt_ready()
+    settings_desk_choose(mut m.desk, SettingsChoice { path: "/a/one.fmsettings" })
+    settings_mount_press(mut m, swt_view(), SX_PREVIEW, 0)
+    let id = swt_send(mut m)
+    settings_desk_choose(mut m.desk, SettingsChoice { path: "/a/two.fmsettings" })
+    swt_answer(mut m, id, .Opened(swt_file(false)), 0)
+    assert m.desk.plan.is_none() && m.desk.note.en.contains("choice changed")
+    settings_desk_choose(mut m.desk, SettingsChoice { path: "relative.fmsettings" })
+    settings_mount_press(mut m, swt_view(), SX_PREVIEW, 0)
+    assert settings_mount_ask(m).is_none() && m.desk.note.en.contains("full path")
+}
+
+test "settings worker: an existing file is replaced only after a second press for the same file" {
+    let m = swt_ready()
+    settings_desk_choose(mut m.desk, SettingsChoice { path: "/a/k.fmsettings" })
+    settings_mount_press(mut m, swt_view(), SX_EXPORT, 0)
+    let id = swt_send(mut m)
+    swt_answer(mut m, id, .Wrote(.Exists(swt_stamp(4))), 0)
+    assert m.confirm.is_none() && m.desk.note.en.contains("Nothing was written")
+
+    settings_desk_choose(mut m.desk, SettingsChoice { path: "/a/k.fmsettings", replace: true })
+    settings_mount_press(mut m, swt_view(), SX_EXPORT, 0)
+    assert settings_mount_ask(m) is .Some(ask) && ask.task is .Create { .. }
+    id = swt_send(mut m)
+    swt_answer(mut m, id, .Wrote(.Exists(swt_stamp(4))), 100)
+    let late = m.confirm.clone()
+    let _ = settings_mount_step(mut m, swt_view(), 0, true, 200)
+    settings_mount_press(mut m, swt_view(), SX_EXPORT, 300)
+    assert settings_mount_ask(m) is .Some(ask) && ask.task is .Replace { stamp, .. } && stamp == swt_stamp(4)
+    assert settings_mount_pending(m)
+    id = swt_send(mut m)
+    swt_answer(mut m, id, .Wrote(.Done), 400)
+    assert !settings_mount_pending(m) && m.desk.note.en.starts_with("Exported")
+
+    // Too late, on another page or for another file, the question is void.
+    m.confirm = late.clone()
+    let _ = settings_mount_step(mut m, swt_view(), 0, true, 101 + SETTINGS_CONFIRM_MS)
+    assert m.confirm.is_none()
+    m.confirm = late.clone()
+    let _ = settings_mount_step(mut m, swt_view(), 0, false, 200)
+    assert m.confirm.is_none()
+    m.confirm = late
+    settings_desk_choose(mut m.desk, SettingsChoice { path: "/a/other.fmsettings", replace: true })
+    settings_mount_press(mut m, swt_view(), SX_EXPORT, 200)
+    assert settings_mount_ask(m) is .Some(ask) && ask.task is .Create { .. }
+}
+
+test "settings worker: an import sends its edits, then saves the console settings over the ones it read" {
+    let m = swt_ready()
+    settings_desk_choose(mut m.desk, SettingsChoice { path: "/a/k.fmsettings" })
+    settings_mount_press(mut m, swt_view(), SX_PREVIEW, 0)
+    let id = swt_send(mut m)
+    swt_answer(mut m, id, .Opened(swt_file(true)), 0)
+    settings_mount_press(mut m, swt_view(), SX_APPLY, 0)
+    assert settings_mount_pending(m) && !settings_mount_remember(mut m, freemix.studio.StudioPreferences {})
+    assert settings_mount_step(mut m, swt_view(), 0, true, 1) is .Some(one) && one.revision == 9
+    // The board had no room: the same edit comes again.
+    settings_desk_unsent(mut m.desk)
+    // Another page is shown, and the import goes on.
+    assert settings_mount_step(mut m, swt_view(), 0, false, 2).is_some()
+    assert settings_mount_keep_open(mut m, 1) && !settings_mount_keep_open(mut m, 2)
+    let after = swt_view()
+    after.revision = 10
+    after.shortcut_revision = 10
+    after.accepted_revision = 10
+    assert settings_mount_step(mut m, after, 0, false, 3).is_none()
+    assert settings_mount_ask(m) is .Some(ask) && ask.task is .Save { base, next, imported: true, .. } && base == m.prefs && !next.title_safe_guides
+    id = swt_send(mut m)
+    let theirs = freemix.studio.StudioPreferences { crawl_speed_permille: 3_000 }
+    swt_answer(mut m, id, .Saved(.Changed(theirs)), 4)
+    assert m.prefs.crawl_speed_permille == 3_000 && m.desk.note.en.contains("not saved") && !settings_mount_pending(m)
+}
+
+test "settings worker: a new connection ends an import, and new preferences void a preview" {
+    let m = swt_ready()
+    settings_desk_choose(mut m.desk, SettingsChoice { source: "take" })
+    settings_mount_press(mut m, swt_view(), SX_PREVIEW, 0)
+    assert m.desk.plan.is_some()
+    let next = m.prefs.clone()
+    next.high_contrast = .Some(true)
+    assert settings_mount_remember(mut m, next)
+    let id = swt_send(mut m)
+    swt_answer(mut m, id, .Saved(.Done(next)), 0)
+    assert m.desk.plan.is_none() && m.prefs.high_contrast == .Some(true)
+
+    settings_mount_press(mut m, swt_view(), SX_PREVIEW, 0)
+    settings_mount_press(mut m, swt_view(), SX_APPLY, 0)
+    assert settings_desk_running(m.desk) && settings_mount_step(mut m, swt_view(), 1, true, 1).is_none()
+    assert !settings_desk_running(m.desk) && m.desk.note.en.contains("0 of 1")
+}
+
+test "settings worker: a snapshot asks for nothing" {
+    let m = new_settings_mount(.Some("/p/prefs.json"), true)
+    assert settings_mount_step(mut m, swt_view(), 0, true, 0).is_none()
+    settings_desk_choose(mut m.desk, SettingsChoice { source: "take" })
+    settings_mount_press(mut m, swt_view(), SX_PREVIEW, 0)
+    assert m.desk.plan.is_none() && settings_mount_ask(m).is_none() && settings_mount_reported(m) && !settings_mount_pending(m)
+    for tag in SX_FIRST..=SX_LAST { assert !settings_desk_enabled(m.desk, settings_mount_data(m, swt_view()), tag) }
+}
+
+test "settings worker: only full paths outside a project are places for a file" {
+    for path in ["/a/k.fmsettings", "/k"] { assert settings_absolute(path) }
+    for path in ["", "k", "~/k", "/a/", "/a\n"] { assert !settings_absolute(path) }
+    assert settings_split("/a/b/k") == ("/a/b", "k") && settings_split("/k") == ("/", "k")
+    for folder in ["/a/show.freemix", "/a/Show.FreeMix/media"] { assert settings_project_folder(folder) }
+    for folder in ["/", "/a/freemix", "/a/show.freemix.old"] { assert !settings_project_folder(folder) }
+    assert settings_folders_up("/a/b") == ["/", "/a", "/a/b"].to_vec()
+}
+
+test "settings worker: every control has a guide in both languages and a reason" {
+    let actions: Vec<GuideEntry> = []
+    settings_guide_entries(mut actions)
+    let fields: Vec<GuideEntry> = []
+    settings_guide_fields(mut fields)
+    assert fields.len() == SETTINGS_GUIDE_FIELDS.len()
+    for tag in SX_FIRST..=SX_LAST {
+        assert actions.any { row => row.first == tag && !row.name.es.is_empty() && !row.what.es.is_empty() }
+        assert !settings_guide_reason(new_settings_mount(.None, false), tag).is_empty()
+    }
+}

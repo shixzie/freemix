@@ -1,0 +1,357 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Templates page. Main thread only. The host builds it
+// in an empty page that fills the window, calls `template_board_turn` once per
+// pass, gives it the tags from TPL_FIRST to TPL_LAST, and offers it the
+// window's events while it is showing.
+
+priv const TPL_CANVAS_X: f64 = 20.0
+priv const TPL_CANVAS_TOP: f64 = 120.0
+
+// One place of the inspector: a field and a button, of which one shows.
+priv struct TplCell {
+    caption: TextLine
+    field: Ref
+    button: Ref
+    slot: Option<TplSlot> = .None
+    /// What the field was last given, and the text in it when last looked at.
+    shown: str = ""
+    typed: str = ""
+    title: str = ""
+}
+
+priv struct TemplateBoardPane {
+    lang: freemix.ui.GuideLanguage = .En
+    summary: TextLine
+    titles: Picker<u64>
+    buttons: Vec<VsButton>
+    canvas: Ref
+    rows_range: TextLine
+    rows: Vec<VsLine>
+    chosen: TextLine
+    cells: Vec<TplCell>
+    note: TextLine
+    hint: TextLine
+    // What the menu was last painted with. Only a difference from this is the
+    // operator's doing.
+    title_shown: u64 = 0
+    // The record whose settings the fields hold.
+    key: TplKey = .Nothing
+    fill: u64 = 0
+    drawn: Option<TplStage> = .None
+    spoken_in: Option<freemix.ui.GuideLanguage> = .None
+    painted: bool = false
+}
+
+// The explanation of a button is that of its guide entry.
+priv fn tpl_button(root: Ref, picks: Ref, entries: [GuideEntry], mut out: Vec<VsButton>, title: str, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+    let help = if guide_tagged(entries, tag) is .Some(found) { "${found.0.name.en}. ${found.0.what.en} / ${found.0.name.es}. ${found.0.what.es}" } else { "" }
+    out.push(VsButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)), title: title.clone(), help })
+}
+
+/// Builds the page inside `root`, which must fill the content view.
+priv fn build_template_board_pane(root: Ref, picks: Ref) -> TemplateBoardPane needs { OutputKit } {
+    let e: Vec<GuideEntry> = []
+    template_board_entries(mut e)
+    let b: Vec<VsButton> = []
+    let summary = text_line(root, 20.0, 66.0, 640.0, true)
+    let titles = picker<u64>(root, "Title", "", 16.0, 88.0, 196.0)
+    let top: [(str, i64, f64); 6] = [("New / Nuevo", TPL_NEW, 66.0), ("Title / Título", TPL_SHEET, 70.0), ("Values / Valores", TPL_VALUES, 80.0), ("Apply / Aplicar", TPL_APPLY, 82.0),
+        ("Reload / Recargar", TPL_RELOAD, 86.0), ("Keep mine / Lo mío", TPL_KEEP, 94.0)]
+    let x = 212.0
+    for row in top {
+        tpl_button(root, picks, e, mut b, row.0, row.1, x, 87.0, row.2)
+        x += row.2 - 4.0
+    }
+    let canvas = kf_picture_view(root, "", TPL_CANVAS_X, TPL_CANVAS_TOP, TPL_CANVAS_W, TPL_CANVAS_H)
+    tpl_button(root, picks, e, mut b, "Elements / Elementos", TPL_ELEMENTS, 424.0, 117.0, 90.0)
+    tpl_button(root, picks, e, mut b, "Groups / Grupos", TPL_GROUPS, 508.0, 117.0, 80.0)
+    tpl_button(root, picks, e, mut b, "Fields / Campos", TPL_FIELDS, 582.0, 117.0, 82.0)
+    let rows: Vec<VsLine> = []
+    for i in 0..TPL_ROWS {
+        let y = 150.0 + i.to_f64() * 21.0
+        rows.push(VsLine { button: push_button(root, picks, "", TPL_ROW + i.to_i64(), spot(425.0, y - 2.0, 52.0, 22.0)), name: text_line(root, 480.0, y, 96.0),
+            text: text_line(root, 580.0, y, 82.0) })
+    }
+    let rows_range = text_line(root, 430.0, 326.0, 154.0)
+    tpl_button(root, picks, e, mut b, "‹", TPL_ROWS_BACK, 590.0, 321.0, 40.0)
+    tpl_button(root, picks, e, mut b, "›", TPL_ROWS_NEXT, 626.0, 321.0, 40.0)
+    let adds: [(str, i64); 6] = [("+ Text / + Texto", TPL_ADD_TEXT), ("+ Shape / + Forma", TPL_ADD_SHAPE), ("+ Picture / + Imagen", TPL_ADD_IMAGE), ("+ Clock / + Reloj", TPL_ADD_CLOCK),
+        ("+ Ticker / + Teletipo", TPL_ADD_TICKER), ("+ Field / + Campo", TPL_ADD_FIELD)]
+    for i in 0..adds.len() { tpl_button(root, picks, e, mut b, adds[i].0, adds[i].1, 15.0 + i.to_f64() * 109.0, 350.0, 108.0) }
+    let acts: [(str, i64); 10] = [("Copy / Copiar", TPL_COPY), ("Remove / Quitar", TPL_REMOVE), ("Group / Grupo", TPL_GROUP), ("Split / Soltar", TPL_UNGROUP), ("Members / Miembros", TPL_MEMBERS),
+        ("Front / Frente", TPL_FRONT), ("Back / Fondo", TPL_BACK), ("Snap / Imán", TPL_SNAP), ("Multi / Varios", TPL_MULTI), ("All / Todo", TPL_ALL)]
+    for i in 0..acts.len() { tpl_button(root, picks, e, mut b, acts[i].0, acts[i].1, 15.0 + i.to_f64() * 65.0, 377.0, 68.0) }
+    let moves: [(str, i64); 10] = [("⇤", TPL_ALIGN), ("↔", TPL_ALIGN + 1), ("⇥", TPL_ALIGN + 2), ("⤒", TPL_ALIGN + 3), ("↕", TPL_ALIGN + 4), ("⤓", TPL_ALIGN + 5), ("←", TPL_NUDGE),
+        ("→", TPL_NUDGE + 1), ("↑", TPL_NUDGE + 2), ("↓", TPL_NUDGE + 3)]
+    for i in 0..moves.len() { tpl_button(root, picks, e, mut b, moves[i].0, moves[i].1, 15.0 + i.to_f64() * 65.0, 404.0, 68.0) }
+    let chosen = text_line(root, 20.0, 441.0, 300.0, true)
+    let tabs: [str; 4] = ["Place / Lugar", "Letters / Letras", "Colours / Colores", "Content / Contenido"]
+    for i in 0..tabs.len() { tpl_button(root, picks, e, mut b, tabs[i], TPL_TAB + i.to_i64(), 324.0 + i.to_f64() * 85.0, 436.0, 88.0) }
+    let cells: Vec<TplCell> = []
+    for i in 0..TPL_CELLS {
+        let left = 20.0 + (i % 3).to_f64() * 216.0
+        let y = 470.0 + (i / 3).to_f64() * 26.0
+        let caption = text_line(root, left, y + 2.0, 84.0)
+        // The control beside it carries the name.
+        OutputKit.spoken(caption.view, false)
+        let field = input_field(root, "", "", left + 86.0, y, 120.0)
+        let button = push_button(root, picks, "", TPL_CYCLE + i.to_i64(), spot(left + 81.0, y - 3.0, 130.0, 28.0))
+        OutputKit.hide(field, true)
+        OutputKit.hide(button, true)
+        cells.push(TplCell { caption, field, button })
+    }
+    let note = text_line(root, 20.0, 576.0, 640.0, true)
+    let hint = text_line(root, 20.0, 598.0, 640.0)
+    TemplateBoardPane { summary, titles, buttons: move b, canvas, rows_range, rows: move rows, chosen, cells: move cells, note, hint }
+}
+
+// ---- Reading the controls --------------------------------------------------
+
+/// Takes what was typed and chosen since the last paint, so that the draft and
+/// the question about unsaved changes are never behind.
+priv fn template_board_collect(mut p: TemplateBoardPane, mut s: TplState) needs { OutputKit } {
+    if !p.painted { return }
+    // Fields first: they belong to the record that was painted.
+    if p.key == s.key {
+        for i in 0..p.cells.len() {
+            let .Some(slot) = p.cells[i].slot else { continue }
+            if tpl_turns(slot) { continue }
+            let text = if slot is .Value | .PartText { files_text(p.cells[i].field) } else { exact_text(p.cells[i].field) }
+            if text == p.cells[i].typed { continue }
+            // The text stays as it was typed, also "010" for 10.
+            if tpl_type(mut s, slot, text) { p.cells[i].shown = tpl_slot_text(s, slot) }
+            p.cells[i].typed = move text
+        }
+    }
+    if selected(p.titles) is .Some(title) && title != p.title_shown {
+        p.title_shown = title
+        if title != 0 { let _ = tpl_open(mut s, title) }
+    }
+}
+
+/// Handles the tag of a pressed control or menu item from TPL_FIRST to
+/// TPL_LAST. `now` is in nanoseconds.
+priv fn template_board_button(mut p: TemplateBoardPane, mut s: TplState, tag: i64, now: u64) needs { OutputKit } {
+    template_board_collect(mut p, mut s)
+    // A turned setting is the one that was painted there.
+    if tpl_at(tag, TPL_CYCLE, TPL_CELLS) is .Some(i) {
+        let slots = tpl_slots(s)
+        if p.key != s.key || i >= slots.len() || p.cells[i].slot != .Some(slots[i]) { return }
+    }
+    tpl_press(mut s, tag, now)
+}
+
+/// Offers a window event before AppKit sees it. True: it was used and must
+/// not be sent on. Call only while this page is showing.
+priv fn template_board_event(mut p: TemplateBoardPane, mut s: TplState, win: Ref, app: Ref, event: Ref) -> bool needs { OutputKit } {
+    let kind = OutputKit.kind(event)
+    // Left button down, up and dragged.
+    if kind != 1 && kind != 2 && kind != 6 { return false }
+    let ours = OutputKit.owner(event) is .Some(owner) && owner.raw == win.raw
+    let at = OutputKit.point(event)
+    let x = at.x - TPL_CANVAS_X
+    let y = OUT_H - at.y - TPL_CANVAS_TOP
+    if kind != 1 {
+        if s.grip.is_none() { return false }
+        if ours { tpl_drag(mut s, x, y) }
+        if kind == 2 { tpl_let_go(mut s) }
+        return true
+    }
+    if !ours || x < 0.0 || y < 0.0 || x > TPL_CANVAS_W || y > TPL_CANVAS_H { return false }
+    template_board_collect(mut p, mut s)
+    if !tpl_down(mut s, x, y) { return false }
+    OutputKit.show(win, .None)
+    OutputKit.activate(app, true)
+    true
+}
+
+/// The page is no longer shown: a drag ends without moving anything.
+priv fn template_board_release(mut s: TplState) { if s.grip.is_some() { tpl_cancel_drag(mut s) } }
+
+// ---- Painting --------------------------------------------------------------
+
+/// The language of the page. It shows with the next pass.
+priv fn template_board_language(mut p: TemplateBoardPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+// Names and explanations that change only with the language.
+priv fn paint_template_board_words(mut p: TemplateBoardPane) needs { OutputKit } {
+    if p.spoken_in == .Some(p.lang) { return }
+    p.spoken_in = .Some(p.lang)
+    let lang = p.lang
+    for i in 0..p.buttons.len() {
+        OutputKit.tip(p.buttons[i].view, words(vs_say(p.buttons[i].help, lang)))
+        // Written with the title.
+        p.buttons[i].shown = ""
+    }
+    for i in 0..p.cells.len() { p.cells[i].slot = .None }
+    let fields: Vec<GuideEntry> = []
+    template_board_fields(mut fields)
+    for row in fields {
+        let view = if row.id == "template.canvas" { p.canvas } else if row.id == "template.title" { p.titles.view } else { continue }
+        OutputKit.speak(view, words("${row.name.pick(lang)}. ${row.what.pick(lang)}"))
+        OutputKit.tip(view, words(row.what.pick(lang)))
+    }
+}
+
+priv fn paint_template_board_buttons(mut p: TemplateBoardPane, s: TplState) needs { OutputKit } {
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        let title = vs_say(tpl_button_title(s, tag, p.buttons[i].title), p.lang)
+        let view = p.buttons[i].view
+        if p.buttons[i].shown != title {
+            OutputKit.title(view, words(title))
+            let help = vs_say(p.buttons[i].help, p.lang)
+            // A sign alone says nothing when read aloud.
+            let sign = tag == TPL_ROWS_BACK || tag == TPL_ROWS_NEXT || (tag >= TPL_ALIGN && tag < TPL_TAB)
+            OutputKit.speak(view, words(if sign { help.clone() } else { "${title}. ${help}" }))
+            p.buttons[i].shown = move title
+        }
+        if tpl_at(tag, TPL_TAB, 4).is_some() { OutputKit.hide(view, !(s.key is .Element { .. })) }
+        OutputKit.enable(view, tpl_refusal(s, tag).is_empty())
+    }
+}
+
+priv fn paint_template_board_rows(mut p: TemplateBoardPane, s: TplState) needs { OutputKit } {
+    let lang = p.lang
+    let rows = tpl_rows(s)
+    let what = match s.list { .Elements => "Elements / Elementos", .Groups => "Groups / Grupos", .Fields => "Fields / Campos" }
+    put(mut p.rows_range, vs_range(what, s.rows_page, TPL_ROWS, rows.len(), lang))
+    for i in 0..p.rows.len() {
+        let at = s.rows_page * TPL_ROWS + i
+        if at >= rows.len() {
+            paint_vs_line(mut p.rows[i], "", "", "", "")
+            continue
+        }
+        let row = rows[at].clone()
+        let text = tpl_row_text(s, row, lang)
+        let state = if row.picked { ", ${vs_say("selected / seleccionado", lang)}" } else { "" }
+        paint_vs_line(mut p.rows[i], "${if row.picked { "▸ " } else { "" }}${at + 1}", "${vs_say("Choose / Elegir", lang)} ${row.name}, ${text}${state}", row.name, text)
+    }
+}
+
+priv fn paint_template_board_titles(mut p: TemplateBoardPane, s: TplState, data: TplData) needs { OutputKit } {
+    let rows: Vec<(u64, str)> = []
+    let listed = false
+    for row in data.titles {
+        if row.title == s.title { listed = true }
+        rows.push((row.title, "${row.name}  (${row.title})"))
+    }
+    // The open one stays listed while its row is missing.
+    if !listed { rows.push((s.title, if s.title == 0 { vs_say("Title / Título", p.lang) } else { "${vs_say("Title / Título", p.lang)} ${s.title}" })) }
+    fill_picker(mut p.titles, rows)
+    pick_value(p.titles, s.title)
+    p.title_shown = s.title
+    OutputKit.enable(p.titles.view, data.online && !s.foreign && !data.titles.is_empty())
+}
+
+priv fn paint_template_board_cells(mut p: TemplateBoardPane, s: TplState) needs { OutputKit } {
+    let force = p.fill != s.fill || p.key != s.key
+    p.fill = s.fill
+    p.key = s.key
+    let slots = tpl_slots(s)
+    for i in 0..p.cells.len() {
+        let field = p.cells[i].field
+        let button = p.cells[i].button
+        if i >= slots.len() {
+            if p.cells[i].slot.is_some() || !p.painted {
+                p.cells[i].slot = .None
+                put(mut p.cells[i].caption, "")
+            }
+            OutputKit.hide(field, true)
+            OutputKit.hide(button, true)
+            continue
+        }
+        let slot = slots[i]
+        let turns = tpl_turns(slot)
+        let fresh = p.cells[i].slot != .Some(slot)
+        let name = vs_say(tpl_slot_name(slot), p.lang)
+        let help = vs_say(tpl_slot_help(slot), p.lang)
+        if fresh {
+            p.cells[i].slot = .Some(slot)
+            p.cells[i].title = ""
+            tool_line(mut p.cells[i].caption, name)
+            if turns { OutputKit.tip(button, words(help)) } else {
+                OutputKit.speak(field, words(name))
+                OutputKit.tip(field, words(help))
+            }
+        }
+        OutputKit.hide(field, turns)
+        OutputKit.hide(button, !turns)
+        let text = tpl_slot_text(s, slot)
+        if turns {
+            let title = if tpl_own_words(s, slot) { vs_say(text, p.lang) } else { text }
+            if p.cells[i].title != title {
+                OutputKit.title(button, words(title))
+                OutputKit.speak(button, words("${name}: ${title}. ${help}"))
+                p.cells[i].title = move title
+            }
+            OutputKit.enable(button, tpl_turned(s, slot).is_some())
+            continue
+        }
+        OutputKit.enable(field, tpl_slot_open(s, slot))
+        // Text that means nothing yet is the operator's to finish.
+        if s.bad.contains(slot) { continue }
+        if !force && !fresh && text == p.cells[i].shown { continue }
+        // Long texts do not fit the buffer of `put_field`.
+        if fresh || p.cells[i].typed != text { OutputKit.set_text(field, words(text)) }
+        p.cells[i].typed = text.clone()
+        p.cells[i].shown = move text
+    }
+}
+
+/// Paints the page. `now` is in nanoseconds.
+priv fn paint_template_board(mut p: TemplateBoardPane, mut s: TplState, data: TplData, now: u64) needs { OutputKit } {
+    if s.confirm != 0 && now >= s.confirm_until {
+        // The question is over, and so is the sentence that asked it.
+        s.confirm = 0
+        s.note = ""
+    }
+    paint_template_board_words(mut p)
+    tool_line(mut p.summary, template_board_header(s, p.lang))
+    paint_template_board_titles(mut p, s, data)
+    paint_template_board_rows(mut p, s)
+    tool_line(mut p.chosen, template_board_chosen(s, p.lang))
+    paint_template_board_cells(mut p, s)
+    paint_template_board_buttons(mut p, s)
+    tool_line(mut p.note, vs_say(s.note, p.lang))
+    tool_line(mut p.hint, template_board_hint(s, data, p.lang))
+    let stage = tpl_stage(s)
+    let same = p.drawn is .Some(old) && old == stage
+    if !same {
+        kf_show(p.canvas, template_board_picture(stage))
+        p.drawn = .Some(move stage)
+    }
+    p.painted = true
+}
+
+// ---- For the window --------------------------------------------------------
+
+/// The whole page, once per pass of the window's loop, also while another page
+/// is shown: a command that is out is followed to its end. `now` is in
+/// nanoseconds. It reads and paints controls only when `shown`.
+priv fn template_board_turn(mut pane: TemplateBoardPane, mut port: TemplateBoardPort, shown: bool, now: u64,
+    jobs: std.sync.Channel<TplJob>, frames: std.sync.Channel<TplFrame>) needs { OutputKit } {
+    while frames.try_recv() is .Ok(frame) { template_board_port_take(mut port, frame) }
+    if shown { template_board_collect(mut pane, mut port.state) } else { template_board_release(mut port.state) }
+    tpl_sync(mut port.state, port.data)
+    if shown { paint_template_board(mut pane, mut port.state, port.data, now) }
+    let visible = shown || port.state.flight.is_some()
+    if visible != port.told && jobs.try_send(.Show { visible }) is .Ok(_) { port.told = visible }
+    let .Some(made) = tpl_next(mut port.state) else { return }
+    let job = template_board_port_job(port, made)
+    if jobs.try_send(job.clone()) is .Err(_) { template_board_port_unsent(mut port, job) }
+}
+
+/// Ties the controls to their entries. `page` is the page they are mounted on.
+/// The page writes its own tooltips, because its settings change places.
+priv fn guide_bind_templates(mut g: GuideDesk, l: GuideLists, page: Option<WindowPage>, p: TemplateBoardPane) needs { OutputKit } {
+    guide_put(mut g, page, p.titles.view, guide_entry(l.fields, "template.title"), 0, false)
+    guide_put(mut g, page, p.canvas, guide_entry(l.fields, "template.canvas"), 0, false)
+    for i in 0..p.cells.len() {
+        guide_put(mut g, page, p.cells[i].field, guide_entry(l.fields, "template.setting"), 0, false)
+        guide_put(mut g, page, p.cells[i].button, guide_entry(l.actions, "template.choice"), i.to_i64() + 1, false)
+    }
+    for row in p.buttons { guide_bind(mut g, l, page, [row.view]) }
+    for row in p.rows { guide_bind(mut g, l, page, [row.button]) }
+}

@@ -1,0 +1,194 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Highlights page. Main thread only. The host builds it
+// in an empty page that fills the window, calls `highlights_turn` once per
+// pass, also while another page is shown, and `highlights_pressed` for each tag
+// from HB_FIRST to HB_LAST. Only native controls, in reading order.
+
+// `said` is the title and spoken text that the control has.
+priv struct HbButton { tag: i64, view: Ref, said: str = "" }
+
+priv struct HbRow { button: Ref, text: TextLine, said: str = "" }
+
+priv struct HbCell { name: TextLine, view: Ref, shown: str = "" }
+
+priv struct HighlightsPane {
+    root: Ref
+    lang: freemix.ui.GuideLanguage = .En
+    // The language of the fixed names below. None: not written yet.
+    named: Option<freemix.ui.GuideLanguage> = .None
+    summary: TextLine
+    reels: Picker<u64>
+    reels_shown: u64 = 0
+    rows: Vec<HbRow>
+    detail: TextLine
+    cells: Vec<HbCell>
+    deck: TextLine
+    buttons: Vec<HbButton>
+    hint: TextLine
+    seen: HbSeen = HbSeen {}
+}
+
+priv fn hb_button(mut out: Vec<HbButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit } {
+    out.push(HbButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)) })
+}
+
+/// Builds the page inside `root`, which must fill the window's content view.
+priv fn build_highlights_pane(root: Ref, picks: Ref) -> HighlightsPane needs { OutputKit } {
+    let b: Vec<HbButton> = []
+    let summary = text_line(root, 20.0, 66.0, 640.0, true)
+    let reels = picker<u64>(root, "Reel", "Reel to edit. / Resumen que se edita.", 16.0, 88.0, 420.0)
+    hb_button(mut b, root, picks, HB_REFRESH, 564.0, 87.0, 100.0)
+    let rows: Vec<HbRow> = []
+    for i in 0..HB_ROWS {
+        let top = 124.0 + i.to_f64() * 24.0
+        let button = push_button(root, picks, "", HB_ROW + i.to_i64(), spot(15.0, top - 4.0, 60.0, 26.0))
+        rows.push(HbRow { button, text: text_line(root, 80.0, top, 580.0) })
+    }
+    let line1: Vec<(i64, f64, f64)> = [(HB_BACK, 15.0, 44.0), (HB_NEXT, 57.0, 44.0), (HB_ABOVE, 109.0, 110.0), (HB_BELOW, 217.0, 110.0), (HB_EARLIER, 335.0, 90.0),
+        (HB_LATER, 423.0, 90.0)]
+    for (tag, x, w) in line1 { hb_button(mut b, root, picks, tag, x, 318.0, w) }
+    let detail = text_line(root, 20.0, 354.0, 640.0, true)
+    let cells: Vec<HbCell> = []
+    for field in 0..3u64 {
+        let x = 20.0 + field.to_f64() * 216.0
+        let name = text_line(root, x, 378.0, 200.0)
+        let view = input_field(root, "", "", x, 400.0, 80.0)
+        cells.push(HbCell { name, view })
+        let tag = HB_START_LESS + field.to_i64() * 2
+        hb_button(mut b, root, picks, tag, x + 84.0, 397.0, 48.0)
+        hb_button(mut b, root, picks, tag + 1, x + 130.0, 397.0, 48.0)
+    }
+    let line2: Vec<(i64, f64, f64)> = [(HB_ANGLE, 15.0, 130.0), (HB_SLOWER, 143.0, 110.0), (HB_FASTER, 251.0, 110.0), (HB_REVERSE, 359.0, 110.0)]
+    for (tag, x, w) in line2 { hb_button(mut b, root, picks, tag, x, 430.0, w) }
+    let line3: Vec<(i64, f64, f64)> = [(HB_SAVE, 15.0, 100.0), (HB_UNDO, 113.0, 96.0), (HB_REDO, 207.0, 96.0), (HB_DISCARD, 301.0, 104.0), (HB_KEEP, 403.0, 110.0)]
+    for (tag, x, w) in line3 { hb_button(mut b, root, picks, tag, x, 462.0, w) }
+    let deck = text_line(root, 20.0, 504.0, 640.0, true)
+    let line4: Vec<(i64, f64, f64)> = [(HB_DECK, 15.0, 110.0), (HB_CUE, 123.0, 110.0), (HB_PLAY, 231.0, 140.0), (HB_PAUSE, 369.0, 90.0), (HB_DECK_ANGLE, 457.0, 110.0)]
+    for (tag, x, w) in line4 { hb_button(mut b, root, picks, tag, x, 526.0, w) }
+    let line5: Vec<(i64, f64, f64)> = [(HB_STEP_BACK_TEN, 15.0, 56.0), (HB_STEP_BACK, 69.0, 50.0), (HB_STEP, 117.0, 50.0), (HB_STEP_TEN, 165.0, 56.0), (HB_LIVE, 231.0, 140.0),
+        (HB_LINK, 369.0, 130.0)]
+    for (tag, x, w) in line5 { hb_button(mut b, root, picks, tag, x, 558.0, w) }
+    hb_button(mut b, root, picks, HB_REPEAT, 345.0, 590.0, 160.0)
+    hb_button(mut b, root, picks, HB_DISMISS, 503.0, 590.0, 160.0)
+    let hint = text_line(root, 20.0, 626.0, 640.0)
+    HighlightsPane { root, summary, reels, rows: move rows, detail, cells: move cells, deck, buttons: move b, hint }
+}
+
+/// Follows the window's language. The next paint rewrites every text.
+priv fn highlights_language(mut p: HighlightsPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+// Takes what the operator typed for the clip on screen, then follows the menu.
+priv fn highlights_collect(mut p: HighlightsPane, mut s: HbState) needs { OutputKit } {
+    if p.named.is_none() { return }
+    // Typed for another clip than the one that is chosen by now.
+    let same = p.seen.stamp == s.stamp && p.seen.clip == s.clip
+    for field in 0..p.cells.len() {
+        let text = exact_text(p.cells[field].view)
+        if text == p.cells[field].shown { continue }
+        if same { hb_typed(mut s, field, text) }
+        p.cells[field].shown = move text
+    }
+    if selected(p.reels) is .Some(id) && id != p.reels_shown {
+        p.reels_shown = id
+        hb_choose_reel(mut s, id)
+    }
+}
+
+priv fn paint_highlights_names(mut p: HighlightsPane) needs { OutputKit } {
+    if p.named == .Some(p.lang) { return }
+    p.named = .Some(p.lang)
+    let reel = freemix.ui.guide_text("Reel to edit", "Resumen que se edita").pick(p.lang)
+    OutputKit.speak(p.reels.view, words(reel))
+    OutputKit.tip(p.reels.view, words(reel))
+    let frames = freemix.ui.guide_text("frames", "fotogramas").pick(p.lang)
+    for i in 0..p.cells.len() {
+        let name = "${hb_field_name(i).pick(p.lang)}, ${frames}"
+        put(mut p.cells[i].name, name)
+        OutputKit.speak(p.cells[i].view, words(name))
+        OutputKit.tip(p.cells[i].view, words(freemix.ui.guide_text("Changes the draft. Save sends it.", "Cambia el borrador. Guardar lo envía.").pick(p.lang)))
+    }
+}
+
+priv fn paint_highlights_rows(mut p: HighlightsPane, s: HbState, names: Vec<(u64, str)>) needs { OutputKit } {
+    let clips: Vec<freemix.protocol.ReelClip> = if s.draft is .Some(draft) { draft.clips.clone() } else { [] }
+    let first = hb_first(s)
+    for i in 0..p.rows.len() {
+        let at = first + i
+        OutputKit.hide(p.rows[i].button, at >= clips.len())
+        if at >= clips.len() {
+            tool_line(mut p.rows[i].text, "")
+            continue
+        }
+        let chosen = at == s.clip
+        let text = hb_clip_text(s, clips[at], names).pick(p.lang)
+        tool_line(mut p.rows[i].text, text)
+        let title = "${if chosen { "▸ " } else { "" }}${at + 1}"
+        let choice = if chosen { freemix.ui.guide_text("Clip ${at + 1}, chosen, ${text}", "Clip ${at + 1}, elegido, ${text}") } else { freemix.ui.guide_text("Choose clip ${at + 1}, ${text}", "Elegir clip ${at + 1}, ${text}") }
+        let said = choice.pick(p.lang)
+        if p.rows[i].said == said { continue }
+        p.rows[i].said = said.clone()
+        OutputKit.title(p.rows[i].button, words(title))
+        OutputKit.speak(p.rows[i].button, words(said))
+    }
+}
+
+priv fn paint_highlights(mut p: HighlightsPane, s: HbState, data: HbData, names: Vec<(u64, str)>) needs { OutputKit } {
+    paint_highlights_names(mut p)
+    tool_line(mut p.summary, hb_header(s, data).pick(p.lang))
+    let reels: Vec<(u64, str)> = []
+    // The number keeps titles apart: a menu drops one of two that are equal.
+    if s.picture is .Some(picture) { for row in picture.reels { reels.push((row.id, "${row.id}   ${row.spec.name}")) } }
+    let some = !reels.is_empty()
+    fill_picker(mut p.reels, reels)
+    // Puts the draft's reel back after a choice that was refused.
+    if s.draft is .Some(draft) { pick_value(p.reels, draft.base.id) }
+    p.reels_shown = selected(p.reels) ?? 0
+    OutputKit.enable(p.reels.view, some)
+    paint_highlights_rows(mut p, s, names)
+    tool_line(mut p.detail, hb_detail(s).pick(p.lang))
+    let open = hb_open(s) && hb_clip(s).is_some()
+    for i in 0..p.cells.len() {
+        put_field(p.cells[i].view, hb_field_text(s, i))
+        p.cells[i].shown = exact_text(p.cells[i].view)
+        OutputKit.enable(p.cells[i].view, open && (i != HB_MIX || s.clip > 0))
+    }
+    tool_line(mut p.deck, hb_deck_text(s, names).pick(p.lang))
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        OutputKit.enable(p.buttons[i].view, hb_enabled(s, data, tag))
+        if tag == HB_REPEAT || tag == HB_DISMISS { OutputKit.hide(p.buttons[i].view, s.doubt.is_none()) }
+        let title = hb_title(s, tag).pick(p.lang)
+        let help = hb_help(tag).pick(p.lang)
+        let said = "${title}. ${help}"
+        if p.buttons[i].said == said { continue }
+        p.buttons[i].said = said.clone()
+        OutputKit.title(p.buttons[i].view, words(title))
+        OutputKit.tip(p.buttons[i].view, words(help))
+        OutputKit.speak(p.buttons[i].view, words(said))
+    }
+    tool_line(mut p.hint, hb_hint(s, data).pick(p.lang))
+    p.seen = hb_seen(s)
+}
+
+/// The whole page, once per pass of the window's loop, also while another page
+/// is shown: an answer still arrives. `names` are the show's inputs.
+priv fn highlights_turn(mut p: HighlightsPane, mut m: HighlightsMount, shown: bool, names: Vec<(u64, str)>, now_ms: u64,
+    jobs: std.sync.Channel<HighlightsJob>, frames: std.sync.Channel<HighlightsFrame>) needs { OutputKit } {
+    if shown { highlights_collect(mut p, mut m.state) }
+    highlights_pull(mut m, shown, now_ms, jobs, frames)
+    if shown { paint_highlights(mut p, m.state, m.data, names) }
+}
+
+/// Handles the tag of a pressed control or menu item from HB_FIRST to HB_LAST,
+/// and sends what it asks for at once. Call only while the page is shown.
+priv fn highlights_pressed(mut p: HighlightsPane, mut m: HighlightsMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<HighlightsJob>) needs { OutputKit } {
+    highlights_collect(mut p, mut m.state)
+    hb_sync(mut m.state, m.data, now_ms)
+    if tag == HB_REFRESH {
+        let _ = jobs.try_send(.Refresh)
+        return
+    }
+    let next = hb_press(mut m.state, m.data, tag, p.seen)
+    highlights_send(mut m, next, jobs)
+}

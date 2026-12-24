@@ -241,6 +241,14 @@ priv fn guide_media_reason(n: NativeState, page: WindowPage, c: GuideControl) ->
         .VirtualSet => .Some(guide_set_reason(n.virtual, c.tag, c.entry.id)),
         .Plugins => .Some(guide_plugin_reason(n.plugins, c.tag, c.entry.id)),
         .Devices => .Some(guide_devices_reason(n.devices, c.tag)),
+        .Clocks => {
+            if c.tag == 0 && c.entry.id != "clock.amount" && clock_page_field_off(n.clocks.state, n.clocks.data) is .Some(why) {
+                return .Some(guide_joined(why))
+            }
+            .Some(guide_joined(clock_page_off(n.clocks.state, n.clocks.data, if c.tag == 0 { CK_SET } else { c.tag })))
+        },
+        .Mics => .Some(guide_joined(mic_board_off(n.mics.state, n.mics.data, c.tag, c.entry.id))),
+        .Scoreboard => .Some(guide_score_reason(n.scoreboard.state, c.tag, c.entry.id)),
         _ => .None,
     }
 }
@@ -340,6 +348,7 @@ priv fn guide_bind_media(mut g: GuideDesk, l: GuideLists, p: MediaPanes) needs {
     for row in p.quad.buttons { guide_bind(mut g, l, page, [row.view]) }
     guide_bind_desks(mut g, l, p)
     guide_bind_devices(mut g, l, p.devices)
+    guide_bind_production(mut g, l, p)
 }
 
 priv fn guide_label_media(mut p: MediaPanes, l: freemix.ui.GuideLanguage, buttons: [(i64, i64, str)]) needs { OutputKit } {
@@ -362,4 +371,7 @@ priv fn guide_label_media(mut p: MediaPanes, l: freemix.ui.GuideLanguage, button
     virtual_set_language(mut p.virtual, l)
     plugin_desk_language(mut p.plugins, l)
     devices_language(mut p.devices, l)
+    clock_page_language(mut p.clocks, l)
+    mic_board_language(mut p.mics, l)
+    score_desk_language(mut p.scoreboard, l)
 }
