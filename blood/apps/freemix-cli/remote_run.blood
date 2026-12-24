@@ -127,6 +127,8 @@ priv fn remote_role(action: RemoteAction) -> freemix.protocol.Role {
         .Statistics { action } => action.role(),
         .Relay { .. } => .Admin,
         .Routes { .. } => .Audio,
+        .Phones { call } => call.role(),
+        .Lut { .. } => .Graphics,
         .Record { .. } | .Stream { .. } | .Group { .. } => .Operator,
         // The least role that may edit the project; admin tokens cover it.
         .LiveLanSet { .. } | .History { .. } | .ReplaySet { .. } => .Graphics,
@@ -169,6 +171,7 @@ priv fn remote_other_role(action: RemoteAction) -> Option<freemix.protocol.Role>
         .VirtualDesk { action: .List, .. } => .Some(.Operator),
         // Whoever edits inputs may see which sources there are.
         .Source { call: .List } => .Some(.Graphics),
+        .Lut { .. } => .Some(.Operator),
         _ => .None,
     }
 }
@@ -210,18 +213,10 @@ priv fn remote_session_as(call: RemoteInvocation, role: freemix.protocol.Role) -
     let pin = remote_pin(call.action)?
     let secrets: Vec<str> = [token.clone()].to_vec()
     if pin is .Some(digits) { secrets.push(digits.clone()) }
-    let until = remote_now() + call.timeout_ms
-    let limit = std.os.Timespec {
-        sec: (call.timeout_ms / 1000).to_i64(), nsec: (call.timeout_ms % 1000 * 1_000_000).to_i64(),
-    }
-    let fd = std.sys.Net.connect(addr, .Some(limit)) catch {
-        _ => fail CliFailure.domain("cannot reach the daemon; check the address and its --control-listen")
-    }
+    let (raw, w, snapshot) = remote_open(addr, call.timeout_ms, token, role, secrets)?
+    let fd = std.os.from_raw(raw)
     defer std.sys.Net.close_quiet(move fd)
-    let w = RemoteWire {
-        rx: freemix.transport.TcpLineSplitter.new(), lines: [], server: .None, sent: false, secrets,
-    }
-    let snapshot = remote_hello(fd, mut w, token, role, until)?
+    let until = remote_now() + call.timeout_ms
     if call.retry_key.is_none() && call.expect_revision is .Some(expected) && snapshot.revision != expected {
         fail CliFailure.domain("the show is at revision ${snapshot.revision}, not ${expected}; nothing was changed")
     }
@@ -259,6 +254,8 @@ priv fn remote_session_as(call: RemoteInvocation, role: freemix.protocol.Role) -
         .Statistics { action } => statistics_session(fd, mut w, call, action, until)?,
         .Relay { action } => relay_session(fd, mut w, call, action, until)?,
         .Routes { call: action } => routes_session(fd, mut w, call, action, until)?,
+        .Phones { call: ask } => phones_session(fd, mut w, call, ask, until)?,
+        .Lut { call: action } => lut_session(fd, mut w, call, action, snapshot, until)?,
         .ReplayStatus => deck_status(fd, mut w, snapshot, false, call.json, until)?,
         .ReplayFind { filter } => deck_status(fd, mut w, snapshot, false, call.json, until, .Some(filter.clone()))?,
         .ReelStatus => deck_status(fd, mut w, snapshot, true, call.json, until)?,

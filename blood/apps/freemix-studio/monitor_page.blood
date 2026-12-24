@@ -1,0 +1,226 @@
+namespace freemix_studio_main
+
+// The Headphones page: what the server's headphone output plays, how loud, and
+// which inputs are cued (AU-008). It has the session of the Intercom page. All
+// of it is live: no revision, no undo, and no padlock holds it. What a control
+// means and why it is off is decided here, without AppKit.
+
+priv const HP_FIRST: i64 = 4101
+priv const HP_REFRESH: i64 = 4101
+priv const HP_SOURCE: i64 = 4102
+priv const HP_LEVEL: i64 = 4103
+priv const HP_SOFTER: i64 = 4104
+priv const HP_LOUDER: i64 = 4105
+priv const HP_DIM: i64 = 4106
+priv const HP_MUTE: i64 = 4107
+priv const HP_TAP: i64 = 4108
+priv const HP_CUE: i64 = 4109
+priv const HP_UNCUE: i64 = 4110
+priv const HP_CLEAR: i64 = 4111
+priv const HP_LAST: i64 = 4149
+/// One press of Softer or Louder.
+priv const HP_STEP: i32 = 3_000
+
+priv struct HpState {
+    /// What is chosen, not what plays.
+    source: freemix.protocol.MonitorSource = .Program
+    source_seen: Option<freemix.protocol.MonitorSource> = .None
+    level: str = "0"
+    level_seen: Option<i32> = .None
+    input: u64 = 0
+}
+
+priv fn hp_tag(tag: i64) -> bool { tag >= HP_FIRST && tag <= HP_LAST }
+
+priv fn hp_cued(m: freemix.protocol.MonitorDesk, input: u64) -> bool { m.cues.any({ id => id.value == input }) }
+
+/// Follows another operator, unless something else is being typed.
+priv fn hp_sync(mut s: HpState, d: IrData) {
+    let .Some(m) = d.monitor else { return }
+    if m.source != s.source_seen {
+        s.source_seen = m.source
+        if m.source is .Some(source) { s.source = source }
+    }
+    if m.gain_millidb != s.level_seen {
+        let typed = ir_gain(s.level) != .Some(s.level_seen ?? 0)
+        s.level_seen = m.gain_millidb
+        if !typed { s.level = ir_gain_text(m.gain_millidb ?? 0) }
+    }
+}
+
+/// Why a control is off. Connection, role and an order that is out were looked at before.
+priv fn hp_off(s: IrState, d: IrData, tag: i64) -> freemix.ui.GuideText {
+    let .Some(m) = d.monitor else { return ir_text("This server has no headphone controls.", "Este servidor no tiene controles de auriculares.") }
+    match tag {
+        HP_SOURCE => if m.source == .Some(s.phones.source) { return ir_text("This is what plays already.", "Esto ya es lo que suena.") },
+        HP_LEVEL => {
+            let .Some(gain) = ir_gain(s.phones.level) else { return ir_text("Type a level from -96 to 12 dB.", "Escribe un nivel de -96 a 12 dB.") }
+            if m.gain_millidb == .Some(gain) { return ir_text("The level is this already.", "El nivel ya es este.") }
+        }
+        HP_SOFTER => if (m.gain_millidb ?? 0) <= -96_000 { return ir_text("It is as soft as it goes.", "Ya está al mínimo.") },
+        HP_LOUDER => if (m.gain_millidb ?? 0) >= 12_000 { return ir_text("It is as loud as it goes.", "Ya está al máximo.") },
+        HP_CUE => {
+            if s.phones.input == 0 { return ir_text("Choose an input first.", "Elige antes una entrada.") }
+            if hp_cued(m, s.phones.input) { return ir_text("This input is cued already.", "Esta entrada ya está en escucha.") }
+        }
+        HP_UNCUE => if !hp_cued(m, s.phones.input) { return ir_text("This input is not cued.", "Esta entrada no está en escucha.") },
+        HP_CLEAR => if m.cues.is_empty() { return ir_text("Nothing is cued.", "No hay nada en escucha.") },
+        _ => {}
+    }
+    ir_none()
+}
+
+/// The absolute value is sent, so a press on an old picture never turns a
+/// switch the wrong way.
+priv fn hp_edit(s: IrState, d: IrData, tag: i64) -> Option<freemix.protocol.MonitorEdit> {
+    let .Some(m) = d.monitor else { return .None }
+    let input = freemix.protocol.WireInputId { value: s.phones.input }
+    let now = m.gain_millidb ?? 0
+    match tag {
+        HP_SOURCE => .Some(.Source { source: s.phones.source }),
+        HP_LEVEL => if ir_gain(s.phones.level) is .Some(gain_millidb) { .Some(.Level { gain_millidb }) } else { .None },
+        HP_SOFTER => .Some(.Level { gain_millidb: std.num.max<i32>(now - HP_STEP, -96_000) }),
+        HP_LOUDER => .Some(.Level { gain_millidb: std.num.min<i32>(now + HP_STEP, 12_000) }),
+        HP_DIM => .Some(.Dim { on: !(m.dimmed ?? false) }),
+        HP_MUTE => .Some(.Mute { on: !(m.muted ?? false) }),
+        HP_TAP => .Some(.AfterFader { on: !m.after_fader }),
+        HP_CUE => .Some(.Cue { input, on: true }),
+        HP_UNCUE => .Some(.Cue { input, on: false }),
+        HP_CLEAR => .Some(.ClearCues),
+        _ => .None,
+    }
+}
+
+// ---- Words ---------------------------------------------------------------
+
+priv fn hp_source_words(source: freemix.protocol.MonitorSource, outputs: Vec<(u64, str)>) -> freemix.ui.GuideText {
+    match source {
+        .Program => ir_text("Program", "Programa"),
+        .Master => ir_text("Master, before Fade to Black", "Máster, antes del fundido a negro"),
+        .Aux { number } => ir_text("Aux ${number}", "Auxiliar ${number}"),
+        .Mix { number } => ir_text("Mix ${number}", "Mezcla ${number}"),
+        .Output { output } => {
+            let name = ir_name(outputs, output.value)
+            ir_text("Output ${name}", "Salida ${name}")
+        }
+    }
+}
+
+/// Every source there is. The chosen one is always in the list.
+priv fn hp_source_rows(s: IrState, lang: freemix.ui.GuideLanguage) -> Vec<(freemix.protocol.MonitorSource, str)> {
+    let all: Vec<freemix.protocol.MonitorSource> = [.Program, .Master]
+    for n in 1..=freemix.protocol.DSP_DESK_AUX_BUSES { all.push(.Aux { number: n }) }
+    for n in 2..=16u8 { all.push(.Mix { number: n }) }
+    for row in s.outputs { all.push(.Output { output: freemix.protocol.WireOutputId { value: row.0 } }) }
+    if !all.contains(s.phones.source) { all.push(s.phones.source) }
+    all.map { source => (source, hp_source_words(source, s.outputs).pick(lang).clone()) }
+}
+
+/// Whether anybody hears it, before anything else.
+priv fn hp_device_line(d: IrData) -> freemix.ui.GuideText {
+    let why = ir_blocked(d)
+    if !why.en.is_empty() { return why }
+    let .Some(m) = d.monitor else { return if d.current { ir_text("This server has no headphone controls.", "Este servidor no tiene controles de auriculares.") } else { ir_text("Reading the headphones.", "Leyendo los auriculares.") } }
+    let state = match m.device ?? "" {
+        "" => ir_text("The server was started without headphones, so nobody hears this.", "El servidor se inició sin auriculares: nadie oye esto."),
+        "off" => ir_text("The headphones are off.", "Los auriculares están apagados."),
+        "waiting" => ir_text("The headphones are not there. Trying again.", "Los auriculares no están. Reintentando."),
+        "opening" => ir_text("Opening the headphones.", "Abriendo los auriculares."),
+        _ => ir_text("The headphones are playing.", "Los auriculares están sonando."),
+    }
+    let .Some(fault) = m.fault else { return state }
+    let word = match fault {
+        "unplugged" => ir_text("unplugged", "desconectados"),
+        "ambiguous_device" => ir_text("two devices have this name", "dos dispositivos tienen este nombre"),
+        "device_moved" => ir_text("the sound went to another device", "el sonido pasó a otro dispositivo"),
+        "not_granted" => ir_text("not allowed at launch", "no permitido al iniciar"),
+        _ => ir_text(scripts_page_plain(fault), scripts_page_plain(fault)),
+    }
+    ir_text("${state.en} Last fault: ${word.en}.", "${state.es} Último fallo: ${word.es}.")
+}
+
+priv fn hp_play_line(s: IrState, d: IrData) -> freemix.ui.GuideText {
+    let .Some(m) = d.monitor else { return ir_none() }
+    if !d.online { return ir_none() }
+    let en: Vec<str> = []
+    let es: Vec<str> = []
+    if m.cues.is_empty() {
+        let what = if m.source is .Some(source) { hp_source_words(source, s.outputs) } else { ir_text("what the server was started with", "lo indicado al iniciar el servidor") }
+        en.push("Plays: ${what.en}")
+        es.push("Suena: ${what.es}")
+    } else {
+        let names: Vec<str> = []
+        for i in 0..std.num.min<u64>(m.cues.len(), 4) { names.push(ir_name(s.inputs, m.cues[i].value)) }
+        let more = if m.cues.len() > 4 { " +${m.cues.len() - 4}" } else { "" }
+        let tap = if m.after_fader { "AFL" } else { "PFL" }
+        en.push("CUE ${tap}: ${std.text.join(names, ", ")}${more}")
+        es.push("ESCUCHA ${tap}: ${std.text.join(names, ", ")}${more}")
+    }
+    if m.gain_millidb is .Some(gain) {
+        en.push("${ir_gain_text(gain)} dB")
+        es.push("${ir_gain_text(gain)} dB")
+    }
+    if m.dimmed == .Some(true) {
+        en.push("dimmed")
+        es.push("atenuado")
+    }
+    if m.muted == .Some(true) {
+        en.push("MUTED")
+        es.push("SILENCIADO")
+    }
+    ir_text(std.text.join(en, "   ·   "), std.text.join(es, "   ·   "))
+}
+
+/// What the button does now.
+priv fn hp_title(d: IrData, tag: i64) -> freemix.ui.GuideText {
+    if d.monitor is .Some(m) {
+        if tag == HP_DIM && m.dimmed == .Some(true) { return ir_text("End dim", "Quitar atenuación") }
+        if tag == HP_MUTE && m.muted == .Some(true) { return ir_text("Unmute", "Quitar silencio") }
+        if tag == HP_TAP && m.after_fader { return ir_text("Cue before fader", "Antes del fader") }
+    }
+    hp_button(tag).0
+}
+
+/// Title and explanation of a button.
+priv fn hp_button(tag: i64) -> (freemix.ui.GuideText, freemix.ui.GuideText) {
+    match tag {
+        HP_SOURCE => (ir_text("Listen to it", "Escucharlo"), ir_text("The headphones play the chosen bus, mix or output. Nothing on air changes.", "Los auriculares llevan el bus, la mezcla o la salida elegida. Nada cambia en el aire.")),
+        HP_LEVEL => (ir_text("Set level", "Fijar nivel"), ir_text("Sets the level of the headphones only.", "Fija solo el nivel de los auriculares.")),
+        HP_SOFTER => (ir_text("Softer", "Más bajo"), ir_text("Lowers the headphones by 3 dB.", "Baja los auriculares 3 dB.")),
+        HP_LOUDER => (ir_text("Louder", "Más alto"), ir_text("Raises the headphones by 3 dB.", "Sube los auriculares 3 dB.")),
+        HP_DIM => (ir_text("Dim", "Atenuar"), ir_text("Lowers the headphones for a moment. Press again to end it.", "Baja un momento los auriculares. Pulsa otra vez para terminar.")),
+        HP_MUTE => (ir_text("Mute", "Silenciar"), ir_text("Silences the headphones only. Press again to end it.", "Silencia solo los auriculares. Pulsa otra vez para terminar.")),
+        HP_TAP => (ir_text("Cue after fader", "Tras el fader"), ir_text("Hears cues before the fader (PFL) or after it (AFL).", "Oye la escucha antes del fader (PFL) o después (AFL).")),
+        HP_CUE => (ir_text("Cue input", "Escuchar entrada"), ir_text("While any input is cued, the headphones play the cued inputs instead.", "Mientras haya entradas en escucha, los auriculares llevan esas entradas.")),
+        HP_UNCUE => (ir_text("End cue", "Quitar escucha"), ir_text("This input is no longer cued.", "Esta entrada deja de estar en escucha.")),
+        HP_CLEAR => (ir_text("Clear all cues", "Quitar todas"), ir_text("The headphones go back to the source.", "Los auriculares vuelven a la fuente.")),
+        _ => (ir_text("Refresh headphones", "Leer auriculares"), ir_text("Asks the server for the headphones again.", "Vuelve a pedir los auriculares al servidor.")),
+    }
+}
+
+priv const MONITOR_PAGE_IDS: [(str, i64); 11] = [("monitor.refresh", HP_REFRESH), ("monitor.source", HP_SOURCE), ("monitor.level", HP_LEVEL), ("monitor.softer", HP_SOFTER), ("monitor.louder", HP_LOUDER),
+    ("monitor.dim", HP_DIM), ("monitor.mute", HP_MUTE), ("monitor.tap", HP_TAP), ("monitor.cue", HP_CUE), ("monitor.uncue", HP_UNCUE), ("monitor.clear", HP_CLEAR)]
+priv const GUIDE_MONITOR_FIELDS: [str; 3] = ["monitor.choose", "monitor.db", "monitor.input"]
+
+priv fn monitor_page_guides(mut o: Vec<GuideEntry>) {
+    for row in MONITOR_PAGE_IDS {
+        let (title, help) = hp_button(row.1)
+        guide_add(mut o, row.0, row.1, 1, if row.1 == HP_REFRESH { .Open } else { .Audio }, title.en, title.es, help.en, help.es)
+    }
+}
+
+priv fn monitor_page_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "monitor.choose", .Audio, "What the headphones play", "Qué suena en los auriculares", "Press Listen to it after choosing.", "Pulsa Escucharlo después de elegir.")
+    guide_field(mut o, "monitor.db", .Audio, "Level of the headphones", "Nivel de los auriculares", "In dB, -96 to 12.", "En dB, de -96 a 12.")
+    guide_field(mut o, "monitor.input", .Audio, "Input to cue", "Entrada para escuchar", "Only the headphones hear a cue.", "Solo los auriculares llevan la escucha.")
+}
+
+priv fn monitor_page_menu() -> Vec<MenuRow> {
+    [menu_row("Refresh Headphones", HP_REFRESH), menu_row("Listen to Source", HP_SOURCE), menu_row("Set Headphone Level", HP_LEVEL), menu_row("Headphones Softer", HP_SOFTER),
+        menu_row("Headphones Louder", HP_LOUDER), menu_row("Dim Headphones", HP_DIM), menu_row("Mute Headphones", HP_MUTE), menu_row("Cue Before or After Fader", HP_TAP),
+        menu_row("Cue Input", HP_CUE), menu_row("End Cue", HP_UNCUE), menu_row("Clear All Cues", HP_CLEAR)].to_vec()
+}
+
+priv fn guide_monitor_reason(m: IrMount, tag: i64) -> str {
+    guide_joined(if tag == 0 { ir_blocked(m.data) } else { ir_off(m.state, m.data, tag) })
+}

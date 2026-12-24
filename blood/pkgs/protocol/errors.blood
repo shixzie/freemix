@@ -67,6 +67,9 @@ pub enum WireError {
     MissingNewline
     MultipleLines
     MalformedJson { detail: str }
+    /// A whole record of a kind that this version does not have. `kind` is
+    /// empty when it is no plain word of at most 64 bytes.
+    UnsupportedMessage { kind: str, request_id: Option<str> }
     UnsupportedVersion { requested: ProtocolVersion, expected: ProtocolVersion }
     FieldTooLong { field: str, bytes: u64, maximum: u64 }
     FieldValueTooLong { field: str, bytes: u64, maximum: u64 }
@@ -84,6 +87,7 @@ pub fn WireError.code(e: WireError) -> str {
         .MissingNewline => "missing_newline",
         .MultipleLines => "multiple_lines",
         .MalformedJson { .. } => "malformed_json",
+        .UnsupportedMessage { .. } => "unsupported_message",
         .UnsupportedVersion { .. } => "unsupported_protocol_version",
         .FieldTooLong { .. } => "field_too_long",
         .FieldValueTooLong { .. } => "field_value_too_long",
@@ -111,6 +115,7 @@ pub fn WireError.to_structured(e: WireError) -> StructuredError {
         .MissingNewline => "protocol record must end with newline",
         .MultipleLines => "decode_line accepts exactly one record",
         .MalformedJson { detail } => "protocol record is malformed JSON: ${detail}",
+        .UnsupportedMessage { kind, .. } => if kind.is_empty() { "this kind of message is not known here" } else { "message kind ${kind} is not known here" },
         .UnsupportedVersion { requested, expected } => "protocol version ${requested.text()} is not supported; expected ${expected.text()}",
         .FieldTooLong { field, bytes, maximum } => "field ${field} name is ${bytes} bytes; maximum is ${maximum}",
         .FieldValueTooLong { field, bytes, maximum } => "field ${field} value is ${bytes} bytes; maximum is ${maximum}",

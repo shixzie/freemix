@@ -50,6 +50,17 @@ pub fn ModerationDesk.approved_page(desk: ModerationDesk, limit: u64) -> Vec<Des
     out
 }
 
+/// As `approved_page`, without the hidden ones: what may be on air at all.
+pub fn ModerationDesk.shown_page(desk: ModerationDesk, limit: u64) -> Vec<DeskRow> {
+    let out: Vec<DeskRow> = []
+    let at = desk.social.message_order.len()
+    while at > 0 && out.len() < limit {
+        at -= 1
+        if desk_row(desk, desk.social.message_order[at]) is .Some(row) && row.message.moderation is .Approved && !row.hidden { out.push(row.clone()) }
+    }
+    out
+}
+
 /// One blocked author. `name` is the id when no name is known.
 pub struct BlockedRow {
     pub author: BlockedAuthor

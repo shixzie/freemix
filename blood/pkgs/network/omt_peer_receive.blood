@@ -6,8 +6,22 @@ namespace freemix.network
 pub struct OmtApproval {
     pub ip: std.sys.IpAddr
     pub port: Option<u16>
-    /// The advertised name, needed when `port` is open.
+    /// The advertised name, needed when `port` is open. With both the approval
+    /// is a pin: only this name at this very address and port.
     pub name: Option<str> = .None
+}
+
+fn OmtApproval.pinned(a: OmtApproval) -> bool { a.port.is_some() && a.name.is_some() }
+
+priv fn omt_listed_at(row: OmtAddress, ip: std.sys.IpAddr) -> bool {
+    row.addresses.any { text => (try std.sys.IpAddr.parse(text)) is .Ok(at) && omt_plain_ip(at) == ip }
+}
+
+/// Whether the directory has a pinned name somewhere else. OMT has no sender
+/// identity beyond name, address and port, so that is another sender.
+pub fn OmtApproval.elsewhere(a: OmtApproval, listed: Vec<OmtAddress>) -> bool {
+    a.pinned() && (listed.any { row => a.name == .Some(row.name.clone()) && !row.removed && row.port != 0 &&
+        (a.port != .Some(row.port) || !omt_listed_at(row, a.ip)) })
 }
 
 /// libomtnet lists an IPv4 address in its IPv6 form, ::ffff:10.0.0.4.
@@ -19,6 +33,13 @@ priv fn omt_plain_ip(ip: std.sys.IpAddr) -> std.sys.IpAddr {
 /// The approved endpoint, if it is known. A listing under the approved name at
 /// any other address does not count.
 pub fn OmtApproval.resolve(a: OmtApproval, listed: Vec<OmtAddress>) -> Option<std.sys.SocketAddr> {
+    if a.pinned() {
+        // Whoever took the port over after the sender left has another name.
+        for row in listed {
+            if a.name == .Some(row.name.clone()) && !row.removed && a.port == .Some(row.port) && omt_listed_at(row, a.ip) { return .Some(std.sys.SocketAddr.from_ip(a.ip, row.port)) }
+        }
+        return .None
+    }
     if a.port is .Some(port) { return if port == 0 { .None } else { .Some(std.sys.SocketAddr.from_ip(a.ip, port)) } }
     let .Some(name) = a.name else { return .None }
     for row in listed {
@@ -64,6 +85,8 @@ pub struct OmtIntakeStatus {
     /// Media the caller was too slow to take.
     pub dropped: u64
     pub last_media_ms: Option<u64>
+    /// Another sender announces the pinned name. It is not followed.
+    pub elsewhere: bool = false
 }
 
 /// The largest sound block kept, over all its channels. A real one is far smaller.
@@ -107,6 +130,7 @@ pub fn OmtIntake.new(approval: OmtApproval, config: OmtIntakeConfig) -> OmtIntak
 /// Looks the approved name up again. A live connection is left alone.
 pub fn OmtIntake.locate(mut r: OmtIntake, listed: Vec<OmtAddress>) {
     if r.wire.phase == .Waiting { r.wire.address = r.approval.resolve(listed) }
+    r.counts.elsewhere = r.approval.elsewhere(listed)
 }
 
 priv fn omt_intake_greet(mut r: OmtIntake, now_ms: u64) {
@@ -272,8 +296,15 @@ pub fn OmtDirectory.withdraw(mut d: OmtDirectory, name: str) {
     d.ours.retain { old => old.name != name }
 }
 
+priv fn omt_same_machine(a: OmtAddress, b: OmtAddress) -> bool {
+    if a.addresses.is_empty() || b.addresses.is_empty() { return true }
+    a.addresses.any { text => (try std.sys.IpAddr.parse(text)) is .Ok(ip) && omt_listed_at(b, omt_plain_ip(ip)) }
+}
+
 priv fn omt_directory_note(mut d: OmtDirectory, entry: OmtAddress) {
-    d.listed.retain { old => old.name != entry.name }
+    // A second sender may use the name of one that is still there, or leave
+    // before it. Only a new place of the same machine replaces the old one.
+    d.listed.retain { old => old.name != entry.name || !(entry.port == 0 || (omt_same_machine(old, entry) && (!entry.removed || old.port == entry.port))) }
     if entry.removed || entry.port == 0 || entry.addresses.len() > 16 { return }
     if d.listed.len() < OMT_MAX_LISTED { d.listed.push(entry.clone()) }
 }

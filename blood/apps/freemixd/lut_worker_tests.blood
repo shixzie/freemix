@@ -81,3 +81,47 @@ test "grade depth: the show asks for each table once and hears of a damaged file
         assert !lut_step(LUT_SHOW)
     }
 }
+
+/// `tools/e2e/grade_daemon.py` refuses the same files on a real disk.
+priv fn lut_bad_files() -> Vec<(str, Vec<u8>, str)> {
+    let short: str = "LUT_3D_SIZE 17\n"
+    for _ in 0..17 * 17 * 17 - 1u64 { short.push("0 0 0\n") }
+    let binary: Vec<u8> = []
+    for i in 0..2_048u64 { binary.push((i % 256).to_u8()) }
+    let rows: Vec<(str, Vec<u8>, str)> = []
+    for (name, text, word) in [("short", short, "lut_truncated"), ("long", "LUT_1D_SIZE 4\n${"0 0 0\n".repeat(5)}", "lut_extra_values"),
+        ("one-row", "LUT_1D_SIZE 1\n0 0 0\n", "lut_size"), ("too-big", "LUT_3D_SIZE 66\n0 0 0\n", "lut_grid"),
+        ("not-a-number", "LUT_1D_SIZE 2\n0 0 0\nnan 1 1\n", "lut_not_finite"), ("words", "LUT_1D_SIZE 2\n0 0 0\none 1 1\n", "lut_row"),
+        ("domain", "LUT_1D_SIZE 2\nDOMAIN_MIN 1 1 1\nDOMAIN_MAX 0 0 0\n0 0 0\n1 1 1\n", "lut_domain"), ("empty", "", "lut_no_size")] {
+        rows.push((name.clone(), std.bytes.of_str(text), word.clone()))
+    }
+    rows.push(("binary", move binary, "lut_unknown_format"))
+    move rows
+}
+
+test "grade depth: each of the eleven refused files says why by its own word" {
+    provide { Vetting.Off, LutRig } {
+        let looks = "${LUT_SHOW}/assets/looks"
+        std.sys.Fs.make_dir_all(looks)?
+        let wanted: Vec<(str, str)> = [("missing", "unknown_asset"), ("link", "lut_link")].to_vec()
+        for (name, bytes, word) in lut_bad_files() {
+            std.sys.Fs.write_atomic("${looks}/${name}.cube", bytes)?
+            wanted.push((name.clone(), word.clone()))
+        }
+        std.sys.Fs.write_atomic("${LUT_SHOW}/outside.cube", std.bytes.of_str(LUT_TEXT))?
+        std.sys.Fs.symlink("${LUT_SHOW}/outside.cube", "${looks}/link.cube")?
+        let p = default_demo_project()?
+        let core = freemix.control.ControlCore.from_project(control_config_for(bun_options(LUT_SHOW)?, p).with_checkpoint_cadence(0, 0), p)?
+        let _ = freemix.control.save_control_project(mut core)?
+        let admin = import_admin()
+        assert wanted.len() == 11
+        provide { DetachedWorkers } { provide { LutQueue.Live } { provide { DaemonControlLayer(core, new_media()), ImportDesk([]) } {
+            for (name, word) in wanted {
+                assert freemix.server.ImportHost.begin_import(admin, lut_import_command(name, 0, name), 0).is_none() && lut_step(LUT_SHOW)
+                let .Some(.Rejected { fields, message, .. }) = freemix.server.ImportHost.finish_import(true, 1) else { assert name == "accepted"; return }
+                std.test.assert_eq(name, fields[0].code, word)
+                assert fields[0].field == "asset" && !message.contains(LUT_SHOW) && DaemonMaintenance.revision() == 0
+            }
+        } } }
+    }
+}

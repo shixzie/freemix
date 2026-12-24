@@ -214,6 +214,24 @@ priv fn deck_page(live: MediaState, input: u64, saved: freemix.model.SlideshowCo
     .None
 }
 
+/// The bytes travel as a list of numbers in a line of at most 64 KiB.
+priv const PAGE_PICTURE_BYTES: u64 = 14_000
+
+/// A page that is decoded already, which the one on air and usually the next one are. A picture with
+/// too much in it for its line is sent at half the size.
+priv fn page_thumbnail(images: TimedImages, input: freemix.types.InputId, page: u32) -> freemix.protocol.PagedPageContent {
+    let .Some(k) = page_reel(images, input) else { return .Unavailable }
+    for part in [1u32, 2] {
+        let .Some(small) = images.inputs[k].reel.thumbnail(page.to_u64(), freemix.protocol.MAX_PAGED_THUMBNAIL_WIDTH.to_u32() / part,
+            freemix.protocol.MAX_PAGED_THUMBNAIL_HEIGHT.to_u32() / part) else { return .Unavailable }
+        let (width, height) = (small.width.to_u16(), small.height.to_u16())
+        let freemix.video.FrameBuffer { pixels, .. } = move small
+        let data = image.qoi_encode(image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }) catch { _ => return .Unavailable }
+        if data.len() <= PAGE_PICTURE_BYTES { return .Thumbnail { width, height, data } }
+    }
+    .Unavailable
+}
+
 priv fn answer_page(live: MediaState, core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext,
     request: freemix.protocol.PagedPageRequest) -> Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
     let revision = core.revision()
@@ -239,6 +257,7 @@ priv fn answer_page(live: MediaState, core: freemix.control.ControlCore, caller:
         if deck_page(live, input.value, saved, page.to_u64() + 1) is .Some(p) { slide.next = presenter_words(p.title, freemix.protocol.MAX_PAGED_TITLE_BYTES, false) }
         for deck in live.decks { if deck.input == input.value { slide.notice = presenter_words(deck.notice, freemix.protocol.MAX_PAGED_MESSAGE_BYTES, false) } }
         content = .Slide(slide)
-    } else if !request.thumbnail && found.is_some() { content = .Notes(notes) }
+    } else if request.thumbnail { content = page_thumbnail(live.images, input, page) }
+    else if found.is_some() { content = .Notes(notes) }
     .Ok(freemix.protocol.PagedPageMessage { request_id: id.clone(), input: request.input, page, content })
 }

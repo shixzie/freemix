@@ -40,6 +40,7 @@ impl std.Json for ClientMessage {
             .SurfaceDeskRequest(m) => server_json("SurfaceDeskRequest", m, mut out, mut at),
             .AdmissionRequest(m) => server_json("AdmissionRequest", m, mut out, mut at),
             .RelayDeskRequest(m) => server_json("RelayDeskRequest", m, mut out, mut at),
+            .PhoneRequest(m) => server_json("PhoneRequest", m, mut out, mut at),
             .GuestLobby(m) => server_json("GuestLobby", m, mut out, mut at),
             .Talkback(m) => server_json("Talkback", m, mut out, mut at),
             .AnimationRequest(m) => server_json("AnimationRequest", m, mut out, mut at),
@@ -114,6 +115,7 @@ impl std.Json for ClientMessage {
             "SurfaceDeskRequest" => .SurfaceDeskRequest(server_item<SurfaceDeskRequest>(bytes, mut at, inner)?),
             "AdmissionRequest" => .AdmissionRequest(server_item<AdmissionRequest>(bytes, mut at, inner)?),
             "RelayDeskRequest" => .RelayDeskRequest(server_item<RelayDeskRequest>(bytes, mut at, inner)?),
+            "PhoneRequest" => .PhoneRequest(server_item<PhoneRequest>(bytes, mut at, inner)?),
             "GuestLobby" => .GuestLobby(server_item<GuestLobbyRequest>(bytes, mut at, inner)?),
             "Talkback" => .Talkback(server_item<TalkbackRequest>(bytes, mut at, inner)?),
             "AnimationRequest" => .AnimationRequest(server_item<AnimationRequest>(bytes, mut at, inner)?),
@@ -138,7 +140,7 @@ impl std.Json for ClientMessage {
             "PtzDeskRequest" => .PtzDeskRequest(server_item<PtzDeskRequest>(bytes, mut at, inner)?),
             "PtzControlRequest" => .PtzControlRequest(server_item<PtzControlRequest>(bytes, mut at, inner)?),
             "SnapshotRequest" => .SnapshotRequest(server_item<SnapshotRequest>(bytes, mut at, inner)?),
-            _ => fail std.json.Bad { at, field: .None, expected: "client message tag", found: .Str },
+            _ => fail std.json.Bad { at, field: .None, expected: CLIENT_TAG, found: .Str },
         }
         server_delimiter(bytes, mut at, '}')?
         move message

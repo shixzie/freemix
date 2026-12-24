@@ -1,0 +1,531 @@
+namespace freemix_studio_main
+
+// The Presenter page's session and its mount. The session has a connection of
+// its own, like Capture Nodes. One question is out at a time; a turn is sent at
+// most once and goes before every question.
+
+priv const PRESENTER_JOB_ROOM: u64 = 8
+priv const PRESENTER_FRAME_ROOM: u64 = 2
+priv const PRESENTER_TURN_MS: u64 = 5_000
+priv const PRESENTER_POLL_MS: u64 = 400
+/// A deck replaced on disk can change a picture without changing its page.
+priv const PRESENTER_SHOT_MS: u64 = 3_000
+/// Between two inputs asked whether they are a presentation.
+priv const PRESENTER_SEARCH_MS: u64 = 60
+
+priv enum PresenterJob {
+    /// `inputs` are the show's, in its order. `input` is the chosen deck, or 0.
+    Show { visible: bool, input: u64, inputs: Vec<u64> }
+    Refresh
+    /// `epoch` is that of the slide the turn was made on.
+    Send { epoch: u64, order: PresenterOrder }
+}
+
+priv struct PresenterAnswer { token: u64, outcome: PresenterOutcome }
+
+priv struct PresenterFrame { data: PresenterData, answers: Vec<PresenterAnswer> = [] }
+
+@derive(Copy, Eq, Show)
+priv enum PresenterAskKind { Search, Slide, Now, After }
+
+priv struct PresenterAsk { id: str, kind: PresenterAskKind, input: u64, page: u32 = 0, at_ms: u64 }
+
+priv struct PresenterSent { token: u64, id: str, until_ms: u64 }
+
+priv struct PresenterLink {
+    nonce: str
+    phase: PluginLinkPhase = .Idle
+    epoch: u64 = 1
+    role: Option<freemix.protocol.Role> = .None
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    wanted: bool = false
+    hidden_at: u64 = 0
+    stopped: bool = false
+    attempts: u64 = 0
+    retry_at: u64 = 0
+    began_at: u64 = 0
+    heard_at: u64 = 0
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    serial: u64 = 0
+    inputs: Vec<u64> = []
+    /// Those not asked yet.
+    search: Vec<u64> = []
+    decks: Vec<u64> = []
+    input: u64 = 0
+    slide: Option<freemix.protocol.PagedSlide> = .None
+    fault: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    now: Option<PresenterShot> = .None
+    after: Option<PresenterShot> = .None
+    /// When each picture was last asked for.
+    now_at: Option<u64> = .None
+    after_at: Option<u64> = .None
+    ask: Option<PresenterAsk> = .None
+    poll_at: u64 = 0
+    search_at: u64 = 0
+    sent: Option<PresenterSent> = .None
+    last_token: u64 = 0
+    answers: Vec<PresenterAnswer> = []
+    changed: bool = true
+    // The transport keeps every sent line. A live session drops them at once:
+    // one is the credential.
+    scrub: bool = true
+}
+
+/// `nonce` must be unique per process: it begins every request's name.
+priv fn new_presenter_link(nonce: str) -> PresenterLink { PresenterLink { nonce: nonce.clone() } }
+
+priv fn presenter_link_write(s: PresenterLink, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+priv fn presenter_link_forget(mut s: PresenterLink) {
+    s.slide = .None
+    s.fault = freemix.ui.guide_text("", "")
+    s.now = .None
+    s.after = .None
+    s.now_at = .None
+    s.after_at = .None
+    s.ask = .None
+    s.poll_at = 0
+    s.changed = true
+}
+
+/// `stop`: trying again by itself would not help.
+priv fn presenter_link_offline(mut s: PresenterLink, en: str, es: str, now_ms: u64, stop: bool = false) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.reset()
+    // The new epoch tells the page that what was out is uncertain.
+    if s.phase == .Live { s.epoch += 1 }
+    s.phase = .Idle
+    s.role = .None
+    s.server = .None
+    presenter_link_forget(mut s)
+    s.decks = []
+    s.search = s.inputs.clone()
+    s.sent = .None
+    s.answers = []
+    s.attempts += 1
+    s.stopped = stop || s.attempts >= PLUGIN_LINK_ATTEMPTS
+    s.retry_at = now_ms.saturating_add(500 * (1u64 << std.num.min(s.attempts, 5).to_u32()))
+    s.problem = freemix.ui.guide_text(en, es)
+}
+
+priv fn presenter_link_lost(mut s: PresenterLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    presenter_link_offline(mut s, "The control connection was lost.", "Se perdió la conexión de control.", now_ms)
+}
+
+priv fn presenter_link_greet(mut s: PresenterLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.phase = .Greeting
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    s.server = .None
+    // The control protocol is plaintext, so it stays on this computer.
+    if (try DeckTarget.open(target.endpoint, target.token)).is_err() {
+        return presenter_link_offline(mut s, "The presenter page works only over local control.", "La página del presentador solo funciona con control local.", now_ms, true)
+    }
+    if (try freemix.client.ClientTransport.connect(target.endpoint)).is_err() {
+        return presenter_link_offline(mut s, "The server's control port is unreachable.", "No se alcanza el puerto de control del servidor.", now_ms)
+    }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Operator, resume_cursor: .None,
+    })) catch { _ => return presenter_link_offline(mut s, "Invalid handshake.", "Conexión no válida.", now_ms, true) }
+    if !presenter_link_write(s, "Bearer ${target.token}\n") || !presenter_link_write(s, hello) { presenter_link_lost(mut s, now_ms) }
+}
+
+/// Advances the session without waiting. Call it every few milliseconds.
+priv fn presenter_link_step(mut s: PresenterLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase == .Idle {
+        if !s.wanted || s.stopped || now_ms < s.retry_at { return }
+        presenter_link_greet(mut s, target, now_ms)
+    }
+    for _ in 0..PLUGIN_LINK_LINES {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch { _ => return presenter_link_lost(mut s, now_ms) }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            presenter_link_accept(mut s, text, now_ms)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            if s.phase == .Greeting && s.server.is_none() {
+                return presenter_link_offline(mut s, "The server refused the control credential.", "El servidor rechazó la credencial de control.", now_ms, true)
+            }
+            return presenter_link_lost(mut s, now_ms)
+        }
+        break
+    }
+    if s.phase == .Idle { return }
+    if now_ms.saturating_sub(s.heard_at) >= PLUGIN_LINK_SILENCE_MS || (s.phase == .Greeting && now_ms.saturating_sub(s.began_at) >= PLUGIN_LINK_GREET_MS) {
+        return presenter_link_offline(mut s, "The server stopped responding.", "El servidor no responde.", now_ms)
+    }
+    if s.phase != .Live { return }
+    if s.sent is .Some(sent) && now_ms >= sent.until_ms { presenter_link_settle(mut s, .Unknown) }
+    if s.sent.is_some() { return }
+    if !s.wanted {
+        if now_ms.saturating_sub(s.hidden_at) >= PLUGIN_LINK_HIDDEN_MS {
+            presenter_link_offline(mut s, "", "", now_ms)
+            s.attempts = 0
+            s.stopped = false
+        }
+        return
+    }
+    // The server tells notes only to those who may turn the pages.
+    if s.role != .Some(.Admin) && s.role != .Some(.Operator) { return }
+    if s.ask is .Some(ask) && now_ms.saturating_sub(ask.at_ms) < PLUGIN_LINK_ASK_MS { return }
+    presenter_link_wonder(mut s, now_ms)
+}
+
+priv fn presenter_link_due(at: Option<u64>, now_ms: u64) -> bool { if at is .Some(t) { now_ms.saturating_sub(t) >= PRESENTER_SHOT_MS } else { true } }
+
+/// Asks the one thing that is missing most.
+priv fn presenter_link_wonder(mut s: PresenterLink, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.ask = .None
+    if s.input != 0 && now_ms >= s.poll_at { return presenter_link_ask(mut s, .Slide, s.input, 0, now_ms) }
+    if s.slide is .Some(slide) {
+        if presenter_link_due(s.now_at, now_ms) {
+            s.now_at = .Some(now_ms)
+            return presenter_link_ask(mut s, .Now, s.input, slide.current, now_ms)
+        }
+        if slide.current + 1 < slide.count && presenter_link_due(s.after_at, now_ms) {
+            s.after_at = .Some(now_ms)
+            return presenter_link_ask(mut s, .After, s.input, slide.current + 1, now_ms)
+        }
+    }
+    if s.search.is_empty() || now_ms < s.search_at { return }
+    let .Some(input) = s.search.try_remove(0) else { return }
+    presenter_link_ask(mut s, .Search, input, 0, now_ms)
+}
+
+priv fn presenter_link_ask(mut s: PresenterLink, kind: PresenterAskKind, input: u64, page: u32, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.serial += 1
+    let id = "${s.nonce}-presenter-read-${s.serial}"
+    let picture = kind == .Now || kind == .After
+    if kind == .Slide { s.poll_at = now_ms.saturating_add(PRESENTER_POLL_MS) }
+    let line = freemix.protocol.encode_client_line(.PagedPageRequest(freemix.protocol.PagedPageRequest {
+        request_id: id.clone(), input: deck_wire(input), page, thumbnail: picture, slide: if picture { .None } else { .Some(.Current) }
+    })) catch { _ => return }
+    s.ask = .Some(PresenterAsk { id, kind, input, page, at_ms: now_ms })
+    if !presenter_link_write(s, line) { presenter_link_lost(mut s, now_ms) }
+}
+
+priv fn presenter_link_accept(mut s: PresenterLink, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => return presenter_link_offline(mut s, "The server sent an invalid record.", "El servidor envió datos no válidos.", now_ms)
+    }
+    if frame is .CommandResult(result) {
+        match result {
+            .Accepted { id, .. } => if s.sent is .Some(sent) && sent.id == id {
+                // What the last answer said is from before the turn.
+                s.ask = .None
+                s.poll_at = now_ms
+                presenter_link_settle(mut s, .Done)
+            }
+            .Rejected { id, code, .. } => presenter_link_refused(mut s, id, code, now_ms)
+        }
+        return
+    }
+    let .Server(message) = move frame else { return }
+    match move message {
+        .HandshakeResponse(response) => {
+            if response.outcome is .Rejected { .. } {
+                return presenter_link_offline(mut s, "The server rejected this Studio version.", "El servidor rechazó esta versión de Studio.", now_ms, true)
+            }
+            if s.phase != .Greeting || s.server.is_some() { return presenter_link_offline(mut s, "Unexpected handshake.", "Conexión inesperada.", now_ms) }
+            s.role = .Some(response.granted_role)
+            s.server = .Some(response.server.clone())
+        }
+        .Snapshot(_) => {
+            if s.phase == .Live { return }
+            if s.server.is_none() { return presenter_link_offline(mut s, "Unexpected show state.", "Estado inesperado del proyecto.", now_ms) }
+            s.phase = .Live
+            s.problem = freemix.ui.guide_text("", "")
+            s.changed = true
+            s.poll_at = 0
+        }
+        .Heartbeat(beat) => {
+            if s.server != .Some(beat.server.clone()) { return presenter_link_offline(mut s, "The server changed.", "El servidor cambió.", now_ms) }
+            if s.phase == .Live { s.attempts = 0 }
+            let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+                freemix.protocol.HeartbeatAcknowledgementMessage {
+                    server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                })) catch { _ => return }
+            if !presenter_link_write(s, answer) { presenter_link_lost(mut s, now_ms) }
+        }
+        .PagedPage(page) => {
+            let .Some(ask) = s.ask else { return }
+            if ask.id != page.request_id || page.input.value != ask.input || (try page.validate()).is_err() { return }
+            let (kind, input) = (ask.kind, ask.input)
+            s.ask = .None
+            presenter_link_read(mut s, kind, input, page.page, page.content, now_ms)
+        }
+        .Error(error) => {
+            if s.phase == .Greeting {
+                return presenter_link_offline(mut s, "The server refused the session.", "El servidor rechazó la sesión.", now_ms, true)
+            }
+            if error.request_id is .Some(id) { presenter_link_refused(mut s, id, error.error.code, now_ms) }
+        }
+        _ => (),
+    }
+}
+
+priv fn presenter_link_found(mut s: PresenterLink, input: u64) {
+    if s.decks.contains(input) { return }
+    // The page lists them in the show's order.
+    let found = s.decks.clone()
+    found.push(input)
+    s.decks = s.inputs.filter { id => found.contains(id) }
+    s.changed = true
+}
+
+priv fn presenter_link_read(mut s: PresenterLink, kind: PresenterAskKind, input: u64, page: u32, content: freemix.protocol.PagedPageContent, now_ms: u64) {
+    if content is .Slide(slide) {
+        presenter_link_found(mut s, input)
+        if kind == .Search { s.search_at = now_ms.saturating_add(PRESENTER_SEARCH_MS) }
+        if kind != .Slide || input != s.input || s.slide == .Some(slide.clone()) { return }
+        // Another page, or other pages: neither picture is of it.
+        if s.slide is .Some(old) && (old.current != slide.current || old.count != slide.count || old.title != slide.title || old.next != slide.next) {
+            // The next slide's picture is this slide's now.
+            s.now = if old.count == slide.count && s.after is .Some(shot) && shot.page == slide.current { s.after.take() } else { .None }
+            s.after = .None
+            s.now_at = .None
+            s.after_at = .None
+        }
+        s.slide = .Some(slide.clone())
+        s.fault = freemix.ui.guide_text("", "")
+        s.changed = true
+        return
+    }
+    if kind != .Now && kind != .After { return }
+    if input != s.input { return }
+    let .Some(slide) = s.slide else { return }
+    // The page turned while the picture was on its way.
+    if page != (if kind == .Now { slide.current } else { slide.current + 1 }) { return }
+    let shot = presenter_link_picture(page, content)
+    shot.serial = s.serial
+    let empty = shot.bitmap.is_empty()
+    // One that is not decoded yet comes soon; until then an old picture of the same page is right.
+    if kind == .Now {
+        if empty { s.now_at = .Some(now_ms.saturating_sub(PRESENTER_SHOT_MS - PRESENTER_POLL_MS)) }
+        if !empty || s.now.is_none() { s.now = .Some(move shot) }
+    } else {
+        if empty { s.after_at = .Some(now_ms.saturating_sub(PRESENTER_SHOT_MS - PRESENTER_POLL_MS)) }
+        if !empty || s.after.is_none() { s.after = .Some(move shot) }
+    }
+    s.changed = true
+}
+
+/// Checks a picture before anything shows it.
+priv fn presenter_link_picture(page: u32, content: freemix.protocol.PagedPageContent) -> PresenterShot {
+    let none = PresenterShot { page }
+    let .Thumbnail { width, height, data } = content else { return move none }
+    if data.len() < 22 || data[0] != 'q' || data[1] != 'o' || data[2] != 'i' || data[3] != 'f' { return move none }
+    let most = freemix.protocol.MAX_PAGED_THUMBNAIL_WIDTH.to_u64() * freemix.protocol.MAX_PAGED_THUMBNAIL_HEIGHT.to_u64()
+    let picture = image.decode(data, image.Caps { max_pixels: most }) catch { _ => return move none }
+    if picture.w != width.to_u32() || picture.h != height.to_u32() { return move none }
+    let bitmap = image.bmp_encode(picture) catch { _ => return move none }
+    PresenterShot { page, bitmap }
+}
+
+/// The server answered with a code.
+priv fn presenter_link_refused(mut s: PresenterLink, id: str, code: str, now_ms: u64) {
+    if s.sent is .Some(sent) && sent.id == id {
+        s.ask = .None
+        s.poll_at = now_ms
+        return presenter_link_settle(mut s, if code == "internal" { .Unknown } else { .Refused { code: code.clone() } })
+    }
+    let .Some(ask) = s.ask else { return }
+    if ask.id != id { return }
+    let (kind, input) = (ask.kind, ask.input)
+    s.ask = .None
+    if code == "resource_exhausted" {
+        if kind == .Search { s.search.push(input) }
+        s.poll_at = now_ms.saturating_add(1_000)
+        s.search_at = s.poll_at
+        return
+    }
+    // It is a presentation whose pages are not there yet.
+    if code == "unavailable" { presenter_link_found(mut s, input) }
+    if kind == .Search {
+        s.search_at = now_ms.saturating_add(PRESENTER_SEARCH_MS)
+        if s.search.is_empty() { s.changed = true }
+        return
+    }
+    if kind != .Slide || input != s.input { return }
+    if code == "invalid_command" { s.decks = s.decks.filter { deck => deck != input } }
+    presenter_link_forget(mut s)
+    s.poll_at = now_ms.saturating_add(1_000)
+    s.fault = presenter_refusal(code)
+}
+
+priv fn presenter_link_settle(mut s: PresenterLink, outcome: PresenterOutcome) {
+    let .Some(sent) = s.sent.take() else { return }
+    s.answers.push(PresenterAnswer { token: sent.token, outcome: outcome.clone() })
+    s.changed = true
+}
+
+priv fn presenter_link_send(mut s: PresenterLink, epoch: u64, order: PresenterOrder, now_ms: u64) needs { freemix.client.ClientTransport } {
+    // Made for a connection that broke, or sent already.
+    if epoch != s.epoch || order.token <= s.last_token { return }
+    s.last_token = order.token
+    let id = "${s.nonce}-presenter-${order.token}"
+    let line = freemix.protocol.encode_client_line(.Command(freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone()
+        expected_revision: .None, deadline_ms: .None, payload: .PageNavigate { input: deck_wire(order.input), navigation: order.navigation }
+    })) catch { _ => "" }
+    if s.phase != .Live || s.sent.is_some() || line.is_empty() {
+        s.answers.push(PresenterAnswer { token: order.token, outcome: .Unsent })
+        s.changed = true
+        return
+    }
+    s.sent = .Some(PresenterSent { token: order.token, id, until_ms: now_ms.saturating_add(PRESENTER_TURN_MS) })
+    // Part of the line may have left.
+    if !presenter_link_write(s, line) { presenter_link_lost(mut s, now_ms) }
+}
+
+priv fn presenter_link_job(mut s: PresenterLink, job: PresenterJob, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let retry = false
+    match job {
+        .Show { visible, input, inputs } => {
+            if s.wanted && !visible { s.hidden_at = now_ms }
+            retry = visible && !s.wanted
+            s.wanted = visible
+            if inputs != s.inputs {
+                // Any input may have become a presentation, or stopped being one.
+                s.inputs = inputs.clone()
+                s.search = inputs.clone()
+                s.decks = s.decks.filter { deck => inputs.contains(deck) }
+            }
+            if input != s.input {
+                s.input = input
+                presenter_link_forget(mut s)
+            }
+        }
+        .Refresh => {
+            retry = true
+            s.search = s.inputs.clone()
+            s.poll_at = now_ms
+        }
+        .Send { epoch, order } => presenter_link_send(mut s, epoch, order, now_ms),
+    }
+    if retry && s.phase == .Idle {
+        s.stopped = false
+        s.attempts = 0
+        s.retry_at = now_ms
+        s.problem = freemix.ui.guide_text("", "")
+    }
+    s.changed = true
+}
+
+priv fn presenter_shot_copy(shot: Option<PresenterShot>) -> Option<PresenterShot> {
+    if shot is .Some(one) { .Some(PresenterShot { page: one.page, bitmap: one.bitmap.clone(), serial: one.serial }) } else { .None }
+}
+
+priv fn presenter_link_frame(s: PresenterLink) -> PresenterFrame {
+    let answers: Vec<PresenterAnswer> = []
+    for a in s.answers { answers.push(PresenterAnswer { token: a.token, outcome: a.outcome.clone() }) }
+    let searching = s.search.len() > 0 || (s.ask is .Some(ask) && ask.kind == .Search)
+    PresenterFrame { data: PresenterData {
+        online: s.phase == .Live, epoch: s.epoch, role: s.role, problem: s.problem.clone(), decks: s.decks.clone(), searched: !s.inputs.is_empty() && !searching
+        input: s.input, slide: s.slide.clone(), fault: s.fault.clone(), now: presenter_shot_copy(s.now), after: presenter_shot_copy(s.after)
+    }, answers }
+}
+
+/// Owns the session until `jobs` is closed. Nothing that still waits then is sent.
+priv fn presenter_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<PresenterJob>, frames: std.sync.Channel<PresenterFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = new_presenter_link(nonce)
+        loop {
+            let now = std.sys.Clock.now() / 1_000_000
+            for _ in 0..PRESENTER_JOB_ROOM {
+                match jobs.try_recv() {
+                    .Ok(job) => presenter_link_job(mut s, job, now),
+                    .Err(.Closed) => {
+                        freemix.client.ClientTransport.reset()
+                        return
+                    }
+                    .Err(.Empty) => break,
+                }
+            }
+            presenter_link_step(mut s, target, now)
+            // A frame without room is made again, with its answers.
+            if s.changed && frames.try_send(presenter_link_frame(s)) is .Ok(_) {
+                s.changed = false
+                s.answers = []
+            }
+            let rest: i64 = if s.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch {
+                _ => {
+                    freemix.client.ClientTransport.reset()
+                    return
+                }
+            }
+        }
+    }
+}
+
+// ---- The window's side ---------------------------------------------------
+
+/// The page and what it knows of its session. Main thread.
+priv struct PresenterMount {
+    state: PresenterState = PresenterState {}
+    data: PresenterData = PresenterData {}
+    names: Vec<(u64, str)> = []
+    told: bool = false
+    told_input: u64 = 0
+    told_inputs: Vec<u64> = []
+}
+
+priv fn presenter_mount_take(mut m: PresenterMount, move frame: PresenterFrame, now_ms: u64) {
+    // Answers of a connection the page has not seen yet are for nobody.
+    if frame.data.epoch == m.data.epoch || m.data.epoch == 0 {
+        for answer in frame.answers { presenter_answer(mut m.state, answer.token, answer.outcome) }
+    }
+    let PresenterFrame { data, .. } = move frame
+    m.data = move data
+    presenter_sync(mut m.state, m.data, now_ms)
+}
+
+/// Call once per pass, also while another page is shown and before any press. `names` are the
+/// show's inputs; pass them while the page is on screen.
+priv fn presenter_mount_pull(mut m: PresenterMount, visible: bool, names: Vec<(u64, str)>, now_ms: u64, jobs: std.sync.Channel<PresenterJob>, frames: std.sync.Channel<PresenterFrame>) {
+    while frames.try_recv() is .Ok(frame) { presenter_mount_take(mut m, move frame, now_ms) }
+    presenter_sync(mut m.state, m.data, now_ms)
+    if visible { m.names = names.clone() }
+    let wanted = visible || m.state.out.is_some()
+    let inputs = m.names.map { row => row.0 }
+    if wanted == m.told && m.state.input == m.told_input && inputs == m.told_inputs { return }
+    if jobs.try_send(.Show { visible: wanted, input: m.state.input, inputs: inputs.clone() }) is .Err(_) { return }
+    m.told = wanted
+    m.told_input = m.state.input
+    m.told_inputs = move inputs
+}
+
+priv fn presenter_mount_press(mut m: PresenterMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<PresenterJob>) {
+    if tag == SV_REFRESH {
+        let _ = jobs.try_send(.Refresh)
+        return
+    }
+    let .Some(order) = presenter_press(mut m.state, m.data, tag, now_ms) else { return }
+    let token = order.token
+    if jobs.try_send(.Send { epoch: m.data.epoch, order: move order }) is .Err(_) { presenter_answer(mut m.state, token, .Unsent) }
+}
+
+/// Call after the worker has ended. Nothing here is saved, so nothing is lost.
+priv fn presenter_mount_end(mut m: PresenterMount, frames: std.sync.Channel<PresenterFrame>) {
+    while frames.try_recv() is .Ok(_) {}
+    m.state = PresenterState {}
+    m.data = PresenterData {}
+    m.names = []
+}
+
+priv fn presenter_mount_reported(m: PresenterMount) -> bool {
+    let d = m.data
+    if !d.problem.en.is_empty() { return true }
+    if !d.online { return false }
+    if d.role != .Some(.Admin) && d.role != .Some(.Operator) { return true }
+    if d.decks.is_empty() { return d.searched }
+    (presenter_slide(m.state, d).is_some() && d.now.is_some()) || !d.fault.en.is_empty()
+}

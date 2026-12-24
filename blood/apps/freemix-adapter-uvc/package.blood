@@ -1,0 +1,14 @@
+/// `freemix-adapter-uvc`: USB cameras and other V4L2 capture devices as an adapter of the device bridge (IN-002).
+Package {
+    name: "freemix-adapter-uvc"
+    src: "."
+    entry: "freemix_adapter_uvc.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.io" }
+        Dep { name: "freemix.video" }
+        Dep { name: "freemix.adapter" }
+        Dep { name: "freemix.devices", allow_ffi: true }
+    ]
+}

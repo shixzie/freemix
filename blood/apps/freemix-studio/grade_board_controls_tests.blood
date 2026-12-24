@@ -1,0 +1,170 @@
+namespace freemix_studio_main
+
+// Every control of the Grade page, one by one: what it needs, and the one
+// command it sends or that it sends none.
+
+/// A program, twelve inputs, seven library grades and five LUTs, so that every
+/// list has a second page. Input 1 has a grade of its own.
+priv fn gct_source() -> GbSource {
+    let out = gbt_source(1, 5)
+    for i in 4..=12u64 { out.rows.push(gbt_input(i)) }
+    for i in 0..5u64 { out.grades.push(freemix.protocol.GradeDeskGrade { grade: 20 + i, name: "Look ${i}", values: gbt_values(-400), uses: 0, locked: false }) }
+    for i in 2..=5u64 { out.luts.push(freemix.protocol.GradeDeskLut { lut: i, name: "LUT ${i}", cube: false, size: 256 }) }
+    out
+}
+
+/// The page on input 1, made so that `tag` works.
+priv fn gct_ready(tag: i64) -> GbState {
+    let s = new_grade_board_state(100)
+    gb_sync(mut s, gbt_data(gct_source()))
+    gb_choose(mut s, .Input { input: 1 })
+    s.asked = true
+    // Any row then is another target.
+    if gb_at(tag, GB_ROW, GB_ROWS).is_some() { gb_choose(mut s, .Input { input: 12 }) }
+    match tag {
+        GB_APPLY | GB_RELOAD | GB_UNDO => { let _ = gb_type(mut s, .Exposure, "1") }
+        GB_KEEP => {
+            let _ = gb_type(mut s, .Exposure, "1")
+            let next = gct_source()
+            next.stamp = 2
+            next.revision = 6
+            next.rows[1].state = gbt_own(gbt_values(-900))
+            gb_sync(mut s, gbt_data(next))
+        }
+        GB_REDO => {
+            let _ = gb_type(mut s, .Exposure, "1")
+            gb_press(mut s, GB_UNDO, 1)
+        }
+        GB_PASTE => gb_press(mut s, GB_COPY, 1),
+        GB_SHOW_A | GB_SHOW_B => {
+            let _ = gb_type(mut s, .Exposure, "3")
+            gb_press(mut s, if tag == GB_SHOW_A { GB_STORE_A } else { GB_STORE_B }, 1)
+        }
+        GB_ROWS_BACK => gb_press(mut s, GB_ROWS_NEXT, 1),
+        GB_GRADES_BACK => gb_press(mut s, GB_GRADES_NEXT, 1),
+        GB_LUTS_BACK => gb_press(mut s, GB_LUTS_NEXT, 1),
+        GB_ADD => { let _ = gb_type(mut s, .Name, "Dawn") }
+        GB_OVER => gb_press(mut s, GB_GRADE_ROW, 1),
+        GB_RENAME => {
+            gb_press(mut s, GB_GRADE_ROW, 1)
+            let _ = gb_type(mut s, .Name, "Hall")
+        }
+        GB_FOLLOW | GB_LOAD | GB_REMOVE => gb_press(mut s, GB_GRADE_ROW + 1, 1),
+        GB_SCENE => { let _ = gb_type(mut s, .Scene, "7") }
+        GB_HUES => gb_press(mut s, GB_DEEP, 1),
+        GB_DEEP_CLEAR | GB_CDL_SAVE => { let _ = gb_type(mut s, .Wheel(12), "0.1") }
+        GB_LUT_USE | GB_LUT_REMOVE => gb_press(mut s, GB_LUT_ROW, 1),
+        GB_LUT_NONE => {
+            gb_press(mut s, GB_LUT_ROW, 1)
+            gb_press(mut s, GB_LUT_USE, 1)
+        }
+        GB_LUT_IMPORT => {
+            let _ = gb_type(mut s, .LutAsset, "asset://looks/night.cube")
+            let _ = gb_type(mut s, .LutName, "Night")
+        }
+        GP_SIDE | GP_LESS | GP_MORE | GP_AGAIN | GP_METER => gb_press(mut s, GP_OPEN, 1),
+        _ => if gb_at(tag, GB_ZERO, GB_PARAMS).is_some() {
+            for (field, text) in [(GbField.Exposure, "1"), (GbField.Contrast, "120"), (GbField.Saturation, "120"), (GbField.Temperature, "5000"), (GbField.Tint, "10")] { let _ = gb_type(mut s, field, text) }
+        }
+    }
+    s
+}
+
+/// The command a control sends, or "" for one that only changes the draft or the page.
+priv fn gct_command(tag: i64) -> str {
+    match tag {
+        GB_APPLY | GB_SHOW_A | GB_SHOW_B => "grade_set",
+        GB_BYPASS => "grade_clear",
+        GB_FOLLOW => "grade_use",
+        GB_ADD => "grade_library_add",
+        GB_OVER | GB_RENAME => "grade_library_edit",
+        GB_REMOVE => "grade_library_remove",
+        GB_LUT_IMPORT => "grade_lut_import",
+        GB_LUT_REMOVE => "grade_lut_remove",
+        _ => if gb_at(tag, GB_LOOK, GB_LOOKS).is_some() { "grade_preset" } else { "" },
+    }
+}
+
+priv fn gct_target(s: GbState) -> str { if s.editor is .Some(e) { std.json.encode(e.target) } else { "" } }
+
+/// What a person sees of the page.
+priv fn gct_seen(s: GbState) -> str {
+    "${std.json.encode(s.values)} ${s.drafted} ${s.scene} ${s.grade} ${s.name} ${s.number} ${s.rows_page} ${s.grades_page} ${s.luts_page} ${s.fill} ${s.deep} ${s.hues} ${s.cdl != .Idle} ${s.lut} ${s.lut_name} ${s.note} ${gct_target(s)} ${s.look.open} ${s.look.side} ${s.look.split} ${s.look.parade} ${s.look.again}"
+}
+
+test "grade page: every control works in its state, and sends its one command or none" {
+    let entries: Vec<GuideEntry> = []
+    grade_board_entries(mut entries)
+    let tried: u64 = 0
+    let sent: u64 = 0
+    for e in entries {
+        for tag in e.first..e.first + e.count {
+            let s = gct_ready(tag)
+            std.test.assert_eq("${e.id} is off", gb_refusal(s, tag), "")
+            let before = s.clone()
+            gb_press(mut s, tag, 1)
+            // What shows at once is asked about first, and nothing is out until the second press.
+            if s.confirm == tag {
+                assert s.flight.is_none() && s.pending.is_none() && gbt_both(s.note) && gb_button_title(s, tag, "x") == "Sure? / ¿Seguro?"
+                gb_press(mut s, tag, 2)
+            }
+            let word: str = ""
+            let count: u64 = 0
+            while gb_next(mut s) is .Some(request) {
+                if request is .Send(order) {
+                    word = order.command.token()
+                    order.command.validate()?
+                    count += 1
+                } else { assert tag == GB_SCENE && request == .Open { scene: 7 } }
+            }
+            std.test.assert_eq(e.id, word, gct_command(tag))
+            assert count == (if word.is_empty() { 0u64 } else { 1u64 }) && s.flight.is_some() == (count == 1)
+            // A control that sends nothing still does something.
+            if count == 0 && gct_seen(s) == gct_seen(before) { std.test.assert_eq("${e.id} ${tag}", "does nothing", "") }
+            tried += 1
+            sent += count
+        }
+    }
+    assert tried == 77 && sent == 17
+}
+
+test "grade page: a refusal stands on the page in both languages, and the draft stays" {
+    for word in ["lut_grid", "lut_truncated", "lut_domain", "lut_not_finite", "lut_unknown_format", "lut_link", "unknown_asset", "checker_failed", "input_locked", "grade_in_use"] {
+        let s = gct_ready(GB_LUT_IMPORT)
+        assert gb_type(mut s, .Exposure, "2")
+        gb_press(mut s, GB_LUT_IMPORT, 1)
+        let .Some(.Send(order)) = gb_next(mut s) else { assert false; return }
+        gb_answer(mut s, .Refused { token: order.token + 1, why: "late" })
+        assert s.flight.is_some() && s.note.is_empty()
+        gb_answer(mut s, .Refused { token: order.token, why: gbs_reason("invalid_command", word) })
+        assert s.flight.is_none() && gbt_both(s.note) && s.note == gbs_reason("invalid_command", word) && s.note != gbs_reason("invalid_command", "other")
+        // What was typed is still there for another try.
+        assert s.drafted && s.values.exposure == 2_000 && gb_refusal(s, GB_LUT_IMPORT).is_empty()
+    }
+}
+
+test "grade page: with the picture open, what keys move shows its value at the playhead" {
+    let s = gbt_page()
+    gb_press(mut s, GP_OPEN, 1)
+    let layer: freemix.protocol.GradeDeskTarget = .Layer { scene: 7, layer: 1 }
+    let source = GbSource { scene: 0, stamp: 2, revision: 6, rows: [freemix.protocol.GradeDeskRow { target: layer, name: "Camera", locked: false, state: gbt_own(gbt_values(200, 1_100)) }].to_vec() }
+    s = new_grade_board_state(1)
+    gb_sync(mut s, gbt_data(source))
+    gb_press(mut s, GP_OPEN, 1)
+    assert gb_saved_text(s, .Exposure) == "0.2" && gb_saved_text(s, .Contrast) == "110"
+    let request = freemix.protocol.GradePreviewRequest { request_id: "a", target: layer, values: s.values, size: freemix.protocol.GradePreviewBox { width: 480, height: 270 } }
+    let head = gpt_picture(request).head
+    s.look.sheet.head = .Some(head)
+    assert gb_saved_text(s, .Exposure) == "0.2" && !gp_status(s, .En).contains("◆")
+    // Two stills at two times. Contrast has no keys.
+    for (exposure, shown) in [(-500i32, "◆-0.5"), (700i32, "◆0.7")] {
+        head.keyed = .Some(gbt_values(exposure, 1_100))
+        s.look.sheet.head = .Some(head)
+        assert gb_saved_text(s, .Exposure) == shown && gb_saved_text(s, .Contrast) == "110"
+        assert gp_status(s, .En).contains("◆") && gp_status(s, .En) != gp_status(s, .Es)
+        // The draft is what was typed, not what the keys make.
+        assert s.values == gbt_values(200, 1_100) && !s.drafted
+    }
+    gb_press(mut s, GP_OPEN, 1)
+    assert gb_saved_text(s, .Exposure) == "0.2"
+}

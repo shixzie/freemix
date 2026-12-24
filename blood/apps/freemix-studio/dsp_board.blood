@@ -41,14 +41,18 @@ priv const DB_BAND: u64 = 4
 /// Master and the aux buses are chosen in the same list as the strips. Their
 /// numbers there are above those that a show gives its inputs.
 priv const DB_BUS: u64 = 18_446_744_073_709_551_600
+/// The project's own buses, by ID, below those. An ID as large as this is not offered.
+priv const DB_OWN_BUS: u64 = 9_223_372_036_854_775_808
 
 priv fn dsp_board_key(input: freemix.protocol.WireInputId, bus: Option<freemix.protocol.DspDeskBus>) -> u64 {
+    if bus is .Some(.Project { bus: id }) { return if id.value < DB_OWN_BUS - 16 { DB_OWN_BUS + id.value } else { 0 } }
     if bus is .Some(named) { DB_BUS + named.number().to_u64() } else { input.value }
 }
 
 /// The bus that a number of the list stands for. `None`: a strip.
 priv fn dsp_board_bus(key: u64) -> Option<freemix.protocol.DspDeskBus> {
-    if key < DB_BUS { return .None }
+    if key < DB_OWN_BUS { return .None }
+    if key < DB_BUS { return .Some(.Project { bus: freemix.protocol.WireBusId { value: key - DB_OWN_BUS } }) }
     freemix.protocol.dsp_desk_bus((key - DB_BUS).to_u8())
 }
 
@@ -65,10 +69,10 @@ priv const DSP_BOARD_WAIT_MS: u64 = 12_000
 
 /// What the window's own session knows of the inputs.
 @derive(Eq)
-priv struct DspBoardStage { inputs: Vec<(u64, str)> = [] }
+priv struct DspBoardStage { inputs: Vec<(u64, str)> = [], buses: Vec<(u64, str)> = [] }
 
 priv fn dsp_board_stage(view: freemix.studio_admin.OutputView) -> DspBoardStage {
-    DspBoardStage { inputs: view.catalogue.map { row => (row.input.value, row.name.clone()) } }
+    DspBoardStage { inputs: view.catalogue.map { row => (row.input.value, row.name.clone()) }, buses: view.audio_buses.map { row => (row.id, row.name.clone()) } }
 }
 
 /// What the page knows of its session.

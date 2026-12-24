@@ -150,6 +150,7 @@ priv layer OmtPeersWhen(on: bool): OmtPeers needs { OmtPeers } {
     fn sound(input: u64) -> Option<freemix.types.RawAudio> { if on { OmtPeers.sound(input) } else { .None } }
     fn tally(input: u64, preview: bool, program: bool) { if on { OmtPeers.tally(input, preview, program) } }
     fn admit(grant: OmtInputGrant) -> bool { on && OmtPeers.admit(grant) }
+    fn place(name: str) -> freemix.network.OmtPlace { if on { OmtPeers.place(name) } else { .NoServer } }
     fn revoke(input: u64) { if on { OmtPeers.revoke(input) } }
     fn wanted(output: u64) -> (bool, bool) { if on { OmtPeers.wanted(output) } else { (false, false) } }
     fn retire(output: u64) { if on { OmtPeers.retire(output) } }
@@ -181,6 +182,9 @@ priv layer DataFeedsWhen(on: bool): DataFeeds needs { DataFeeds } {
     fn push(source: str, stamp: u64, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> FeedPushAnswer {
         if on { DataFeeds.push(source, stamp, signature, body, now_ms, wall_ms) } else { .Unauthorized }
     }
+    fn wants_local() -> u64 { if on { DataFeeds.wants_local() } else { 0 } }
+    fn keep_local(move rows: Option<Vec<u8>>) { if on { DataFeeds.keep_local(move rows) } }
+    fn local_rows() -> Option<Vec<u8>> { if on { DataFeeds.local_rows() } else { .None } }
     fn report() -> FeedReport { if on { DataFeeds.report() } else { FeedReport { mappings: [], provider: .None } } }
     fn next() -> Option<FeedWork> { if on { DataFeeds.next() } else { .None } }
     fn send_job(move job: freemix.data.ProviderJob) -> bool { if on { DataFeeds.send_job(move job) } else { false } }

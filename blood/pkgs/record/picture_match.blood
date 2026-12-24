@@ -1,0 +1,100 @@
+namespace freemix.record
+
+// How much later or earlier a direct recording's pictures lie than those that
+// the show had of the same input. No clock tells that: the way through the
+// show's own decoder and buffers takes time too, and only pictures on both
+// sides show what came out at the same moment. So both are made very small and
+// laid over each other until they agree. A picture that hardly moves, or one
+// that repeats itself, agrees everywhere; then nothing is said.
+
+pub const PRINT_COLUMNS: u64 = 16
+pub const PRINT_ROWS: u64 = 9
+pub const PRINT_BYTES: u64 = PRINT_COLUMNS * PRINT_ROWS
+
+/// Mean change of a cell, in 255ths, below which a picture stands still.
+priv const MATCH_MOTION: u64 = 2
+/// The show may have been this many ms earlier or later than the packets.
+pub const MATCH_EARLY_MS: u64 = 1_000
+pub const MATCH_LATE_MS: u64 = 4_000
+/// Offsets that fit nearly as well as the best may lie this many frames beside it at most.
+priv const MATCH_WIDE: u64 = 6
+
+@derive(Copy, Eq, Show)
+pub struct PictureMatch {
+    /// Show frames from where the packets' arrival puts a picture to where the show had it.
+    pub lag: i64
+    /// Every offset that fits nearly as well is at most this far from it.
+    pub within: u64
+}
+
+/// The mean brightness of 16 by 9 cells of a tightly packed RGBA8 picture, or nothing for another size.
+pub fn picture_print(rgba: [u8], width: u64, height: u64) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || rgba.len() != width * height * 4 { return .None }
+    let out: Vec<u8> = Vec.with_capacity(PRINT_BYTES)
+    for row in 0..PRINT_ROWS {
+        for column in 0..PRINT_COLUMNS {
+            let sum = 0u64
+            for y in 0..8 {
+                let line = (row * 8 + y) * height / (PRINT_ROWS * 8) * width
+                for x in 0..8 {
+                    let at = (line + (column * 8 + x) * width / (PRINT_COLUMNS * 8)) * 4
+                    sum += rgba[at].to_u64() * 77 + rgba[at + 1].to_u64() * 150 + rgba[at + 2].to_u64() * 29
+                }
+            }
+            out.push((sum / 64 / 256).to_u8())
+        }
+    }
+    .Some(out)
+}
+
+/// The mean of each cell over some prints.
+priv fn print_means(prints: [u8]) -> Vec<i64> {
+    let sums: Vec<i64> = []
+    let n = prints.len() / PRINT_BYTES
+    for c in 0..PRINT_BYTES {
+        let sum = 0i64
+        for i in 0..n { sum += prints[i * PRINT_BYTES + c].to_i64() }
+        sums.push(sum / n.to_i64())
+    }
+    sums
+}
+
+priv fn magnitude(v: i64) -> u64 { (if v < 0 { -v } else { v }).to_u64() }
+
+/// Where `file` fits into `shown`. Both hold one print for each show frame; `shown` begins at show frame `first`,
+/// and the packets' arrival puts the first print of `file` at show frame `at`. Nothing if no offset between
+/// `-early` and `late` is clearly the right one.
+pub fn match_pictures(shown: [u8], first: i64, file: [u8], at: i64, early: u64, late: u64) -> Option<PictureMatch> {
+    let count = file.len() / PRINT_BYTES
+    let have = shown.len() / PRINT_BYTES
+    if count < 8 || have < count { return .None }
+    let theirs = print_means(file)
+    let motion = 0u64
+    for i in 0..count { for c in 0..PRINT_BYTES { motion += magnitude(file[i * PRINT_BYTES + c].to_i64() - theirs[c]) } }
+    if motion < MATCH_MOTION * count * PRINT_BYTES { return .None }
+    let costs: Vec<(i64, u64)> = []
+    for step in 0..=early + late {
+        let lag = step.to_i64() - early.to_i64()
+        let from = at + lag - first
+        if from < 0 || from.to_u64() + count > have { continue }
+        let part = shown[from.to_u64() * PRINT_BYTES..(from.to_u64() + count) * PRINT_BYTES]
+        let ours = print_means(part)
+        let cost = 0u64
+        for i in 0..count {
+            for c in 0..PRINT_BYTES {
+                let n = i * PRINT_BYTES + c
+                cost += magnitude((file[n].to_i64() - theirs[c]) - (part[n].to_i64() - ours[c]))
+            }
+        }
+        costs.push((lag, cost))
+    }
+    // An end of the range that was never looked at might fit better.
+    if costs.len() < (early + late + 1) / 2 { return .None }
+    let best = costs[0]
+    for c in costs { if c.1 < best.1 { best = c } }
+    if best.1 * 5 > motion * 2 || best.0 == costs[0].0 || best.0 == costs[costs.len() - 1].0 { return .None }
+    let within = 0u64
+    for c in costs { if c.1 <= best.1 + motion / 8 { within = std.num.max<u64>(within, magnitude(c.0 - best.0)) } }
+    if within > MATCH_WIDE { return .None }
+    .Some(PictureMatch { lag: best.0, within })
+}

@@ -126,9 +126,10 @@ priv fn kf_desk(p: freemix.model.Project, launch: KeyFillLaunch) -> KeyFillDesk 
 }
 
 priv fn kf_run(mut desk: KeyFillDesk, mut show: freemix.engine.ShowState, p: freemix.model.Project,
-    frames: [freemix.render.SourceFrame], now_ms: u64) needs { freemix.live_sink.Sinks, KeyFillPictures } {
+    frames: [freemix.render.SourceFrame], now_ms: u64) needs { freemix.live_sink.Sinks, KeyFillPictures, PictureRenderer } {
     show.current_frame += 1
-    feed_key_fill(mut desk, mut freemix.live_video.Cache.new(), show, p, frames, [], now_ms)
+    let lent = frames.to_vec()
+    feed_key_fill(mut desk, mut freemix.live_video.Cache.new(), show, p, mut lent, [], now_ms)
     let _ = poll_key_fill(mut desk, now_ms)
 }
 
@@ -251,19 +252,19 @@ test "key fill: preparing resolves places in memory, refuses existing files and 
 }
 
 test "key fill: a live transparent input reaches both encoders as one pair, and loss sends an empty key" {
-    provide { KfCalls(KfTrouble {}), KeyFillPictures.Cpu } {
+    provide { KfCalls(KfTrouble {}), KeyFillPictures.Cpu, freemix.metal.MetalCompositor.Unavailable, PictureRenderer.Local } {
         let p = kf_project()?
         let show = kf_show(p)?
         let launch = kf_files(p)
         launch.color = .Some(.Premultiplied)
         let desk = kf_desk(p, launch)?
         let id = p.inputs[0].id.value
-        let frames = [kf_picture(id, 200, 128)]
+        let frames = [kf_picture(id, 200, 128)].to_vec()
         let video = freemix.live_video.Cache.new()
         let sound: Vec<f32> = Vec.filled(3200, 0.5f32)
-        feed_key_fill(mut desk, mut video, show, p, frames, sound, 0)
+        feed_key_fill(mut desk, mut video, show, p, mut frames, sound, 0)
         // The same frame again is not another tick.
-        feed_key_fill(mut desk, mut video, show, p, frames, sound, 0)
+        feed_key_fill(mut desk, mut video, show, p, mut frames, sound, 0)
         assert poll_key_fill(mut desk, 0) && key_fill_pump_us(desk) > 0
         assert kf_report(desk).state == "live" && kf_report(desk).pairs == 1
         request_key_fill(mut desk, false, 0)
@@ -295,7 +296,7 @@ test "key fill: a live transparent input reaches both encoders as one pair, and 
 }
 
 test "key fill: a replaced input ends the take, only the same source opens the next and a lost matte empties the key" {
-    provide { KfCalls(KfTrouble {}), KeyFillPictures.Cpu } {
+    provide { KfCalls(KfTrouble {}), KeyFillPictures.Cpu, freemix.metal.MetalCompositor.Unavailable, PictureRenderer.Local } {
         let p = kf_project()?
         let show = kf_show(p)?
         let (a, b) = (p.inputs[0].id, p.inputs[1].id)
@@ -337,7 +338,7 @@ test "key fill: title text and trim edits keep a source, another template or fil
 }
 
 test "key fill: one lost connection reopens both, and a file output fails for good" {
-    provide { KfCalls(KfTrouble { dying: 2 }), KeyFillPictures.Cpu } {
+    provide { KfCalls(KfTrouble { dying: 2 }), KeyFillPictures.Cpu, freemix.metal.MetalCompositor.Unavailable, PictureRenderer.Local } {
         let p = kf_project()?
         let show = kf_show(p)?
         let frames = [kf_picture(p.inputs[0].id.value, 200, 255)]
@@ -351,7 +352,7 @@ test "key fill: one lost connection reopens both, and a file output fails for go
         kf_run(mut desk, mut show, p, frames, 1200)
         assert desk.take == 2 && key_fill_ok(desk) && kf_report(desk).state == "live" && desk.attempts == 0
     }
-    provide { KfCalls(KfTrouble { dying: 1 }), KeyFillPictures.Cpu } {
+    provide { KfCalls(KfTrouble { dying: 1 }), KeyFillPictures.Cpu, freemix.metal.MetalCompositor.Unavailable, PictureRenderer.Local } {
         let p = kf_project()?
         let show = kf_show(p)?
         let frames = [kf_picture(p.inputs[0].id.value, 200, 255)]
@@ -367,7 +368,7 @@ test "key fill: one lost connection reopens both, and a file output fails for go
 }
 
 test "key fill: a full plane drops the pair and a stuck stop is killed at its deadline" {
-    provide { KfCalls(KfTrouble { full: 2, stuck: true }), KeyFillPictures.Cpu } {
+    provide { KfCalls(KfTrouble { full: 2, stuck: true }), KeyFillPictures.Cpu, freemix.metal.MetalCompositor.Unavailable, PictureRenderer.Local } {
         let p = kf_project()?
         let show = kf_show(p)?
         let frames = [kf_picture(p.inputs[0].id.value, 200, 255)]
@@ -379,5 +380,29 @@ test "key fill: a full plane drops the pair and a stuck stop is killed at its de
         assert poll_key_fill(mut desk, 1000 + KEY_FILL_STOP_MS - 1) && kf_report(desk).state == "draining"
         assert !poll_key_fill(mut desk, 1000 + KEY_FILL_STOP_MS) && !key_fill_ok(desk)
         assert kf_report(desk).state == "failed" && kf_report(desk).reason == .Some("incomplete")
+    }
+}
+
+test "deep: a 10-bit pair is planned for linear shows only, and only where 10 bits can go" {
+    let p = kf_project()?
+    let c = kf_config(p)
+    let ten = kf_files(p)
+    assert kf_flag("--key-fill-depth", "8") && !kf_flag("--key-fill-depth", "12")
+    key_fill_option(mut ten, "--key-fill-depth", "10")?
+    let native = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+    check_key_fill_launch(ten, .Some(native.clone()), true)?
+    assert (try check_key_fill_launch(ten, .Some(native.clone()), false)).is_err()
+    let .Some(plan) = plan_key_fill(p, c, ten, [], [], IsoReserved {})? else { assert false; return }
+    assert plan.fill.deep == .Some(.Sdr) && plan.key.deep == .Some(.Sdr)
+    let sent = kf_streams(p)
+    sent.depth = .Some(10)
+    assert plan_key_fill(p, c, sent, [], [], IsoReserved {})? is .Some(_)
+    for t in mut p.stream_targets {
+        t.protocol = .Rtmp
+        t.endpoint = "rtmp://192.0.2.1/app"
+    }
+    match (try plan_key_fill(p, c, sent, [], [], IsoReserved {})) {
+        .Err(e) => assert e.message.contains("RTMP"),
+        .Ok(_) => assert false,
     }
 }

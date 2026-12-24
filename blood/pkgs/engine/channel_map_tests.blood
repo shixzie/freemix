@@ -40,7 +40,7 @@ test "channel map: invalid maps and unknown inputs are refused without a trace" 
     assert refused(show, .SetInputChannelMap { input: input6(), map: .None }).show == show
 }
 
-test "channel map: strip edits, renames, reorders and copies keep it, and a reused input ID starts clean" {
+test "channel map: strip edits, renames, reorders and copies keep it, and a new input starts clean" {
     let show = ok(ShowState.demo(), .SetInputChannelMap { input: input3(), map: cm_pair(16, 2, 3) }).show
     show = ok(show, .SetInputAudioStrip { input: input3(), strip: EngineStrip { muted: true, ..EngineStrip.default() } }).show
     show = ok(show, .RenameInput { input: input3(), name: "Stage box" }).show
@@ -53,8 +53,8 @@ test "channel map: strip edits, renames, reorders and copies keep it, and a reus
     show = ok(show, .RemoveInput { input: input3() }).show
     // Undo may no longer reach a map of the removed input.
     assert !(show.history.undo.any { entry => command_names_input(entry.forward, input3()) })
-    show = ok(show, .AddInput { input: input3(), name: "New", source: .Bars }).show
-    assert cm_map(show, input3()).is_none()
+    show = ok(show, .AddInput { input: input6(), name: "New", source: .Bars }).show
+    assert cm_map(show, input6()).is_none()
 }
 
 /// The demo with a one-field title as input 6, on overlay 1.

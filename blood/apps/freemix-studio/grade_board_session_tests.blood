@@ -245,7 +245,8 @@ test "grade board: refusals are explained in both languages without the server's
         assert again.id != order.id
     }
     for issue in ["revision_conflict", "missing_revision", "permission_denied", "unknown_input", "unknown_scene", "unknown_layer", "unknown_grade", "no_grade", "grade_unchanged",
-        "grade_in_use", "grade_not_drawable", "grade_limit", "duplicate_grade_name", "path_like_name", "invalid_grade", "invalid_grade_desk_command", "project_locked", "input_locked"] {
+        "grade_in_use", "grade_not_drawable", "grade_limit", "duplicate_grade_name", "path_like_name", "invalid_grade", "invalid_grade_desk_command", "project_locked", "input_locked",
+        "lut_no_size", "lut_size", "lut_grid", "lut_truncated", "lut_extra_values", "lut_domain", "lut_not_finite", "lut_row", "lut_unknown_format", "lut_keywords", "lut_title", "lut_too_large", "lut_link", "lut_memory", "lut_limit", "lut_not_stored", "lut_in_use", "unknown_lut", "duplicate_lut_name", "unknown_asset", "checker_failed", "checker_too_slow", "checker_missing", "checker_busy"] {
         assert gbt_both(gbs_reason("conflict", issue)) && gbs_reason("conflict", issue) != gbs_reason("conflict", "other")
     }
     assert gbt_both(gbs_reason("x", "other")) && gbs_reason("revision_conflict", "") == gbs_reason("conflict", "revision_conflict")

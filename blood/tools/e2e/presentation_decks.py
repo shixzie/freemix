@@ -80,9 +80,9 @@ def make_bomb(path, good):
 class Office:
     """LibreOffice as anybody would run it, for references and for decks of its own."""
 
-    def __init__(self, home):
-        self.home = home; os.makedirs(home, exist_ok=True)
-        self.child = subprocess.Popen(["soffice", "-env:UserInstallation=file://" + home + "/profile", "--headless", "--norestore", "--nologo", "--accept=pipe,name=fmref%d;urp;" % os.getpid()],
+    def __init__(self, home, profile=None):
+        self.home = home; profile = profile or "file://" + home + "/profile"; os.makedirs(home, exist_ok=True)
+        self.child = subprocess.Popen(["soffice", "-env:UserInstallation=" + profile, "--headless", "--norestore", "--nologo", "--accept=pipe,name=fmref%d;urp;" % os.getpid()],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(os.environ, HOME=home), start_new_session=True)
         local = uno.getComponentContext(); resolver = local.ServiceManager.createInstanceWithContext("com.sun.star.bridge.UnoUrlResolver", local)
         end = time.monotonic() + 60

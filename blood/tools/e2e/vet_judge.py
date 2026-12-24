@@ -252,7 +252,7 @@ def protocol():
     text = "".join(open("pkgs/protocol/" + f).read() for f in sorted(os.listdir("pkgs/protocol")) if f.endswith(".blood") and "test" not in f)
     major = re.search(r"PROTOCOL_MAJOR: \w+ = (\d+)", text)
     minor = re.search(r"PROTOCOL_MINOR: \w+ = (\d+)", text)
-    return {"major": int(major.group(1)) if major else 2, "minor": int(minor.group(1)) if minor else 197}
+    return {"major": int(major.group(1)), "minor": int(minor.group(1))}
 
 
 VERSION = protocol()
@@ -419,6 +419,24 @@ def commands():
     answer = json.dumps(send_module(c, module("fine")))
     check('"problem": null' in answer and '"source": "' in answer, "a module: taken: %s" % answer[:300])
 
+    script = lambda n, source: {"SetScript": {"script": n, "spec": {"name": "S%d" % n, "source": source}, "position": None}}
+    refused("a script", c.ask(script(7, "# %s\ncut\n" % text), now()))
+    accepted("a script", c.ask(script(7, "cut\n"), now()))
+    # A module that came in as an ordinary file and is first read when a script names it.
+    for name, good in (("fresh", True), (text, False)):
+        data = module(name)
+        digest = hashlib.sha256(data).hexdigest()
+        place = show + "/assets/" + digest[:2]
+        os.makedirs(place, exist_ok=True)
+        with open(place + "/" + digest, "wb") as f: f.write(data)
+        source = "# freemix-wasm 1 sha256=%s bytes=%d\nneeds none\nstop\n" % (digest, len(data))
+        answer = c.ask(script(8, source), now())
+        if good: accepted("a script with a harmless module on the disk", answer)
+        else:
+            refused("a script with a trapping module on the disk", answer)
+            # The word traps the reader of any file that is packed at a start. A real start reads only modules that a script names.
+            os.remove(place + "/" + digest)
+
     # Files that a worker reads: only the input that uses one goes without it.
     for name, mark in (("good", ""), ("bad", text)):
         with open(show + "/assets/%s.png" % name, "wb") as f: f.write(png(mark))
@@ -428,7 +446,7 @@ def commands():
     accepted("a title", c.ask(create(45, "Bad font"), now()))
     accepted("a title with a trapping font", c.ask(edit(45, [{"Fonts": {"fonts": [{"family": "Bad", "weight": "Regular", "asset": "asset://bad.ttf"}]}}]), now()))
     end = time.monotonic() + 10
-    while time.monotonic() < end and d.said().count("made its checker fail") < 9: time.sleep(0.05)
+    while time.monotonic() < end and not all("a %s made its checker fail" % kind in d.said() for kind in ("picture", "font")): time.sleep(0.05)
     said = d.said()
     for kind in ("picture", "font"): check("a %s made its checker fail" % kind in said, "the log names the %s" % kind)
     time.sleep(0.5)

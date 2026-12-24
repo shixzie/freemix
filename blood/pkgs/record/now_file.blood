@@ -1,0 +1,50 @@
+namespace freemix.record
+
+// Replay plays a moment that a recorder has encoded but not yet given to its
+// file. The recorder keeps a small movie of its last second for that. These
+// are the names that both sides use.
+
+/// The newest movie of a recording's last second, as its writer names it.
+@derive(Eq, Show)
+pub struct NowFile {
+    pub path: str
+    /// Frames of the recording's file before its first one.
+    pub first: u64
+}
+
+/// How the names begin that belong to the recording file at `path`. It is known by its identity, because
+/// a path has many spellings.
+pub fn now_prefix(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return .None }
+    let .Some(id) = st.file_id() else { return .None }
+    .Some("now-${id.dev}.${id.high}.${id.low}-")
+}
+
+/// Finds the newest movie that belongs to the recording file at `path`.
+pub fn now_file(dir: str, path: str) -> Option<NowFile> needs { std.sys.Fs } {
+    let .Some(prefix) = now_prefix(path) else { return .None }
+    let best: Option<(u64, NowFile)> = .None
+    let .Ok(names) = (try std.sys.Fs.list(dir)) else { return .None }
+    for n in names {
+        if !n.name.starts_with(prefix) || !n.name.ends_with(".mp4") { continue }
+        let rest = n.name[prefix.len()..n.name.len() - 4].clone()
+        let parts = std.text.split(rest, "-")
+        if parts.len() != 2 { continue }
+        let serial: Option<u64> = try std.num.parse_u64(parts[0])
+        let first: Option<u64> = try std.num.parse_u64(parts[1])
+        if serial is .Some(s) && first is .Some(f) && !(best is .Some(b) && b.0 >= s) {
+            best = .Some((s, NowFile { path: std.path.join(dir, n.name), first: f }))
+        }
+    }
+    let .Some((_, found)) = best else { return .None }
+    .Some(found)
+}
+
+/// Makes `dir` and removes what an earlier run left in it.
+pub fn clear_now_files(dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let .Ok(names) = (try std.sys.Fs.list(dir)) else { return }
+    for n in names {
+        if n.name.starts_with("now-") && n.name.ends_with(".mp4") { let _ = try std.sys.Fs.remove(std.path.join(dir, n.name)) }
+    }
+}

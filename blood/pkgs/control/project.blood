@@ -272,7 +272,9 @@ pub fn project_from_show(
 
     let buses: Vec<freemix.model.AudioBus> = Vec.new()
     for bus in show.buses {
-        buses.push(template_bus(template, bus.bus, bus.name))
+        let row = template_bus(template, bus.bus, bus.name)
+        row.dsp = bus.dsp.clone()
+        buses.push(move row)
     }
     project.audio_buses = buses
 

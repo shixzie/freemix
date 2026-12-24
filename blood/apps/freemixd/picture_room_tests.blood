@@ -143,3 +143,31 @@ test "picture room: a slow picture leaves the show's thread its turns" {
         }
     }
 }
+
+priv fn pair_rounds(show: freemix.engine.ShowState, project: freemix.model.Project, id: freemix.types.InputId, want: freemix.live_video.KeyFillPair)
+    needs { PictureRoom, PictureRenderer, std.tasks.Tasks } fails { BootError, freemix.live_video.VideoError } {
+    while !PictureRoom.open() { let _ = try std.tasks.sleep(std.time.millis(1)) }
+    let (cache, _, _, frames) = room_show(true)?
+    let deep = freemix.live_video.deep_options(freemix.types.BT709_LIMITED)
+    for _ in 0..3 { assert PictureRenderer.key_fill(mut cache, show, project, mut frames, id, freemix.live_video.KeyFillLook {}, deep)? == want }
+    let gone = freemix.types.InputId { value: 999 }
+    assert (try PictureRenderer.key_fill(mut cache, show, project, mut frames, gone, freemix.live_video.KeyFillLook {}, deep)).is_err()
+}
+
+test "deep: a 10-bit key and fill are drawn in the room, with the bytes of one thread" {
+    provide { std.tasks.PoolTasks, freemix.metal.MetalCompositor.Unavailable, PictureRoom.Live, PictureSpare.Off, PictureRenderer.Room } {
+        let (alone, show, project, none) = room_show(true)?
+        let id = show.inputs[0].id
+        assert !PictureRoom.open()
+        let deep = freemix.live_video.deep_options(freemix.types.BT709_LIMITED)
+        let want = PictureRenderer.key_fill(mut alone, show, project, mut none, id, freemix.live_video.KeyFillLook {}, deep)?
+        assert want.fill.format.pixel == .P010
+        scope {
+            let room = fork { picture_room() }
+            let seen: Option<()> = try pair_rounds(show, project, id, want)
+            PictureRoom.close()
+            std.tasks.Task.join_ok(move room)
+            assert seen.is_some()
+        }
+    }
+}

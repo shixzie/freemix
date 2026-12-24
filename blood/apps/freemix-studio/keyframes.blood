@@ -514,7 +514,7 @@ priv fn discard_keyframes(mut s: KeyframesState) {
 
 /// Decimals of the values an operator reads and types.
 priv fn kf_places(channel: freemix.animation.KeyChannel) -> u64 {
-    match channel { .Scale => 2, .Rotation | .Tilt => 3, .Grade(n) => if n == 3 { 0 } else if n == 0 { 3 } else if n < 5 || n == 22 { 1 } else { 4 }, _ => 0 }
+    match channel { .Scale => 2, .Rotation | .Tilt => 3, .Grade(n) => if freemix.color.grade_key_point(n.to_u64()) is .Some(at) { if at.0 < 4 { 2 } else { 1 } } else if n == 3 { 0 } else if n == 0 { 3 } else if n < 5 || n == 22 { 1 } else { 4 }, _ => 0 }
 }
 
 priv fn kf_channel_title(channel: freemix.animation.KeyChannel) -> str {
@@ -522,7 +522,7 @@ priv fn kf_channel_title(channel: freemix.animation.KeyChannel) -> str {
         .X => "Left px", .Y => "Top px", .Width => "Width px", .Height => "Height px", .Scale => "Scale %", .Rotation => "Rotation °",
         .Tilt => "Tilt °", .Opacity => "Opacity 0–255", .CropX => "Crop left", .CropY => "Crop top", .CropWidth => "Crop width", .CropHeight => "Crop height",
         .KeyColor => "Key color", .Fill => "Fill color", .Stroke => "Outline color", .Shadow => "Shadow color", .Background => "Box color",
-        .Grade(n) => KF_GRADE_TITLES[n.to_u64()].clone(),
+        .Grade(n) => if freemix.color.grade_key_point(n.to_u64()) is .Some(at) { "${KF_CURVE_TITLES[at.0]}, point ${at.1 + 1}" } else { KF_GRADE_TITLES[n.to_u64()].clone() },
     }
 }
 
@@ -533,6 +533,8 @@ priv const KF_GRADE_TITLES: [str; 23] = [
     "Gain %", "Gain red %", "Gain green %", "Gain blue %", "Offset %", "Offset red %", "Offset green %", "Offset blue %",
     "Wheel saturation %", "LUT mix %",
 ]
+
+priv const KF_CURVE_TITLES: [str; 7] = ["Curve all %", "Curve red %", "Curve green %", "Curve blue %", "Hue by hue °", "Saturation by hue %", "Saturation by luma %"]
 
 priv fn kf_whole(text: str) -> Option<u32> {
     let .Some(n) = designer_parse(text.trim(), 0) else { return .None }

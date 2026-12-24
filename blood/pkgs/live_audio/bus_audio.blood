@@ -305,7 +305,7 @@ priv fn route_feed(mut b: BusAudio, feed: freemix.model.MixFeed, mut ch: Channel
             run_voice(mut b.voices[at], mut block, mut scratch)?
         }
         if muted { continue }
-        apply_ramp(mut block, fade)
+        apply_cut(mut block, fade)
         glide_block(block, level, mut scratch)
         for lane in mut lanes { if lane.minus == minus { accumulate_ramp(scratch, lane.gains[k], mut lane.samples) } }
         for lane in mut b.lanes { if lane.minus == minus { accumulate_ramp(scratch, lane.gains[k], mut lane.samples) } }
@@ -323,8 +323,8 @@ priv fn route_feed(mut b: BusAudio, feed: freemix.model.MixFeed, mut ch: Channel
             let s = strip.aux_sends[j]
             if is_silent(sends[j]) { continue }
             let base = (j + 1) * block.len()
-            if s.pre_fader { accumulate_ramp(block, sends[j], mut mixes[g].samples[base..base + block.len()]) }
-            else { accumulate_ramp(scratch, sends[j], mut mixes[g].samples[base..base + block.len()]) }
+            if s.pre_fader { accumulate_cut(block, sends[j], mut mixes[g].samples[base..base + block.len()]) }
+            else { accumulate_cut(scratch, sends[j], mut mixes[g].samples[base..base + block.len()]) }
         }
     }
     if muted || is_silent(gate) || !audible { ch.meter = ch.meter.observed(0.0, 0.0, 0.9, 15) }

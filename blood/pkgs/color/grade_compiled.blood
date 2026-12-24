@@ -13,6 +13,8 @@ pub struct CompiledGrade {
     priv primary_neutral: bool
     priv gains_active: bool
     priv gains: [f32; 3]
+    /// Each to the power of 1 / 2.4.
+    priv roots: [f32; 3]
     priv wheels_active: bool
     priv wheel_coeffs: WheelCoeffs
     priv contrast_active: bool
@@ -149,6 +151,7 @@ priv fn compiled_build(grade: Grade, lut: Option<CubeLut>) -> CompiledGrade {
         primary_neutral
         gains_active
         gains
+        roots: [gain_root(gains[0]), gain_root(gains[1]), gain_root(gains[2])]
         wheels_active
         wheel_coeffs
         contrast_active
@@ -310,3 +313,5 @@ pub fn CompiledGrade.bake_lut(g: CompiledGrade, edge: u64) -> CubeLut fails { Cu
     )?
     lut
 }
+
+priv fn gain_root(gain: f32) -> f32 { if gain > 0.0 { std.f64.pow(gain.to_f64(), 1.0 / 2.4).to_f32() } else { 0.0 } }

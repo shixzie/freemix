@@ -416,8 +416,15 @@ test "bus racks: an agent edits Master and the aux buses with the methods of a s
         let command = freemix.protocol.DspDeskCommand { input: aut_input(0), bus: .Some(row.1), generation: 0, fingerprint: 4_294_967_295, operation: .Eq { enabled: true } }
         assert aut_change("dsp.setEq", "{'bus':'${row.0}',${guard},'enabled':true}") == .Some(.Dsp { operation: command })
     }
+    let own = freemix.protocol.DspDeskCommand { input: aut_input(0), bus: .Some(.Project { bus: freemix.protocol.WireBusId { value: 5_000_000_000 } }), generation: 0, fingerprint: 4_294_967_295, operation: .Eq { enabled: true } }
+    assert aut_change("dsp.setEq", "{'audioBus':'5000000000',${guard},'enabled':true}") == .Some(.Dsp { operation: own.clone() })
+    let .DspDesk(mine) = aut_dsp(rack, 0) else { assert false; return }
+    mine.state.bus = own.bus
+    mine.state.generation = 0
+    let shown = aut_args(aut_reply("dsp.get", "{'audioBus':'5000000000'}", .DspDesk(mine)))
+    assert agent_text(shown, "audioBus")? == "5000000000" && !agent_has(shown, "bus") && !agent_has(shown, "input")
     // One target, never two or none, and a bus has no generation.
-    for target in ["'bus':'aux0',${guard}", "'bus':'aux8',${guard}", "'bus':'master','input':'4',${guard}", guard] {
+    for target in ["'bus':'aux0',${guard}", "'bus':'aux8',${guard}", "'bus':'master','input':'4',${guard}", "'bus':'master','audioBus':'4',${guard}", "'audioBus':'0',${guard}", guard] {
         assert aut_refusal("dsp.setEq", "{${target},'enabled':true}") == "invalid_argument"
     }
     assert aut_refusal("dsp.setEq", "{'bus':'master','generation':'3','fingerprint':'1','enabled':true}") != ""

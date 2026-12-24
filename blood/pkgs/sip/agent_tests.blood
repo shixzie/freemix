@@ -65,14 +65,51 @@ test "sip: addresses, networks and lists are read exactly" {
 
 test "sip: sound is agreed in either law, with digits, and other sections are declined" {
     let s = SipSound.parse("v=0\r\nc=IN IP4 10.0.0.2\r\nm=video 7000 RTP/AVP 96\r\nm=audio 6000 RTP/AVP 111 8 0 97\r\na=rtpmap:97 telephone-event/8000\r\na=sendonly\r\n")?
-    assert s.codecs == [freemix.network.PhoneCodec.Pcma, .Pcmu].to_vec() && s.digits == .Some(97) && s.sends && !s.hears
-    assert s.choose([freemix.network.PhoneCodec.Pcmu][..]) == .Some(.Pcmu)
+    assert s.codecs == [SipCodec.Pcma, .Pcmu].to_vec() && s.digits == .Some(97) && s.sends && !s.hears
+    assert s.choose([SipCodec.Pcmu][..]) == .Some(.Pcmu)
     let a = s.answer("10.0.0.1", 4_000, 5, 1, .Pcma, true)
     assert a.contains("m=video 0 RTP/AVP 96\r\nm=audio 4000 RTP/AVP 8 97\r\n") && a.ends_with("a=recvonly\r\n")
     assert SipSound.parse("c=IN IP4 0.0.0.0\r\nm=audio 6000 RTP/AVP 0\r\n")?.hears == false
     for bad in ["", "m=audio 1 RTP/AVP 0\r\n", "c=IN IP4 10.0.0.2\r\nm=audio 6000 RTP/SAVP 0\r\n", "c=IN IP4 pbx\r\nm=audio 6000 RTP/AVP 0\r\n", "c=IN IP4 10.0.0.2\r\nm=audio 6000 RTP/AVP 18\r\n", "m=audio\r\n"] {
         assert (try SipSound.parse(bad)).is_err()
     }
+}
+
+test "sip: opus is offered and taken only when there is a codec for it, with its own digits" {
+    let theirs = "c=IN IP4 10.0.0.2\r\nm=audio 6000 RTP/AVP 96 0 97 98\r\na=rtpmap:96 OPUS/48000/2\r\na=rtpmap:97 telephone-event/8000\r\na=rtpmap:98 telephone-event/48000\r\n"
+    let s = SipSound.parse(theirs)?
+    assert s.codecs == [SipCodec.Opus, .Pcmu].to_vec() && s.choose([SipCodec.Pcmu, .Pcma][..]) == .Some(.Pcmu) && s.choose([SipCodec.Opus, .Pcmu][..]) == .Some(.Opus)
+    let m = s.media(.Opus, tk_at(1))
+    assert m.kind == 96 && m.digits == .Some(98) && s.media(.Pcmu, tk_at(1)).digits == .Some(97)
+    assert s.answer("10.0.0.1", 4_000, 5, 1, .Opus, true).contains("m=audio 4000 RTP/AVP 96 98\r\na=rtpmap:96 opus/48000/2\r\n")
+    let ours = sip_offer("10.0.0.1", 4_000, 5, 1, [SipCodec.Opus, .Pcmu][..], true)
+    assert ours.contains("RTP/AVP 107 0 102 101\r\n") && SipSound.parse(ours)?.codecs == [SipCodec.Opus, .Pcmu].to_vec()
+    assert !sip_offer("10.0.0.1", 4_000, 5, 1, [SipCodec.Pcmu][..], true).contains("opus")
+}
+
+test "sip: opus frames pass through whole, in order of arrival and at the pace they are given" {
+    let media = SipMedia { codec: .Opus, kind: 96, at: tk_at(1).with_port(6_000), digits: .Some(98), sends: true, hears: true }
+    let l = SipLine.new(media, tk_at(1), [5u8; 32][..], 0)
+    for n in 0..100u64 {
+        let packet = freemix.network.RtpPacket { marker: false, payload_type: if n == 50 { 0 } else { 96 }, sequence: n.to_u16(), timestamp: (n * 960).to_u32(), ssrc: 1, csrc: [], extension: .None, payload: [n.to_u8(), 7u8].to_vec() }
+        l.packet(n * 20, media.at, packet.build()?.view_of())
+    }
+    // Bounded, the latest kept, and G.711 in between is not taken for a frame.
+    let got = l.take_frames()
+    assert got.len() == 64 && got[63].sequence == 99 && got[63].payload == [99u8, 7].to_vec() && l.take_frames().is_empty()
+    assert l.sends(10).is_empty()
+    l.press("5")
+    for n in 0..20u64 { l.give_frame(960, [1u8, 2, 3][..]) }
+    l.give_frame(960, Vec.filled(2_000, 1u8).view_of())
+    let kinds: Vec<u8> = []
+    let stamps: Vec<u32> = []
+    for d in l.sends(20) {
+        if d.rtcp { continue }
+        let p = freemix.network.RtpPacket.parse(d.bytes.view_of())?
+        kinds.push(p.payload_type)
+        stamps.push(p.timestamp)
+    }
+    assert kinds.len() == 20 && kinds[0] == 98 && kinds[7] == 98 && kinds[8] == 96 && stamps[7] == stamps[0] && stamps[19] - stamps[8] == 11 * 960
 }
 
 test "sip: a stream is cut into messages wherever its pieces end" {
@@ -160,7 +197,7 @@ test "sip: an INVITE without an offer gets ours, and the ACK brings the answer" 
     let at = std.text.find(ok[0], ";tag=")?
     let tail = ok[0][at + 5..].clone()
     // `To` comes after `From`, whose tag is ours to them.
-    let to = freemix.network.sip_param(sip_read(sip_raw(ok[0]).view_of())?.header("to") ?? "", "tag") ?? ""
+    let to = sip_param(sip_read(sip_raw(ok[0]).view_of())?.header("to") ?? "", "tag") ?? ""
     assert !tail.is_empty() && !to.is_empty()
     sq_hear(mut u, 20, sq_message("ACK", 1, "a", ";tag=${to}", SQ_SDP))
     assert u.calls()[0].state == .Talking && u.calls()[0].media is .Some(m) && m.codec == .Pcma && m.at.port() == 6_000
@@ -293,7 +330,7 @@ test "sip: fuzz: no bytes trap the readers, and nothing malformed gets more than
 
 priv fn sq_tag(text: str) -> str {
     let m = sip_read(sip_raw(text).view_of()) catch { _ => return "" }
-    freemix.network.sip_param(m.header("to") ?? "", "tag") ?? ""
+    sip_param(m.header("to") ?? "", "tag") ?? ""
 }
 
 priv fn sq_reply_plain() -> str { "SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bKx\r\nFrom: <sip:a@b>;tag=1\r\nTo: <sip:c@d>;tag=2\r\nCall-ID: x\r\nCSeq: 1 INVITE\r\nContact: <sip:c@10.0.0.2>\r\nContent-Length: 0\r\n\r\n" }
@@ -347,7 +384,7 @@ test "sip: fuzz: any order of messages, answers and commands keeps the agent bou
 
 test "sip: fuzz: no packet traps a line, and it always gives as much sound as is asked for" {
     verify.property(.{ seed: 37, trials: 120 }) { mut t =>
-        let media = SipMedia { codec: .Pcmu, at: tk_at(1).with_port(6_000), digits: .Some(101), sends: true, hears: true }
+        let media = SipMedia { codec: .Pcmu, kind: 0, at: tk_at(1).with_port(6_000), digits: .Some(101), sends: true, hears: true }
         let l = SipLine.new(media, tk_at(1), [5u8; 32][..], 0)
         let now: u64 = 0
         let good = true
@@ -362,5 +399,37 @@ test "sip: fuzz: no packet traps a line, and it always gives as much sound as is
         }
         for v in l.hear(4_800) { if !(v > -4.0 && v < 4.0) { good = false } }
         good
+    }
+}
+
+test "sip: a message is read with its short names and folded lines, and wrong ones are refused" {
+    let raw = "INVITE sip:12@10.0.0.5:5060 SIP/2.0\r\nv: SIP/2.0/UDP 10.1.1.1:5070;rport;branch=z9hG4bKx\r\nVia: SIP/2.0/UDP far\r\nf: \"Ana Roe\" <sip:ana@home>;tag=one\r\nt: <sip:12@10.0.0.5>\r\ni: call-1\r\nCSeq: 1 INVITE\r\nm: <sip:ana@10.1.1.1:5070>\r\nSubject: a\r\n folded\r\n"
+    let m = SipMessage.parse(sip_raw("${raw}l: 0\r\n\r\n").view_of())?
+    assert m.method == "INVITE" && sip_user(m.uri) == "12" && m.header("subject") == .Some("a folded") && m.every("via").len() == 2
+    assert sip_display_name(m.header("from") ?? "") == "Ana Roe" && sip_display_name("<sip:bo@home>;tag=2") == "bo" && sip_param(m.header("from") ?? "", "tag") == .Some("one")
+    // A length that ends inside a character.
+    assert SipMessage.parse(sip_raw("${raw}l: 4\r\n\r\nañejo").view_of())?.body == "añe" && (try SipMessage.parse(sip_raw("${raw}l: 2\r\n\r\nañejo").view_of())).is_err()
+    for bad in ["", "INVITE sip:a SIP/2.0\r\n\r\n", "HELLO\r\n\r\n", "${raw}l: 9\r\n\r\nshort", "A b SIP/2.0\r\n folded first\r\n\r\n"] {
+        assert (try SipMessage.parse(sip_raw(bad).view_of())).is_err()
+    }
+    assert (try SipMessage.parse(Vec.filled(SIP_MAX_BYTES + 1, 65u8).view_of())) == .Err(SipError.TooLarge)
+}
+
+test "sip: G.711 is that of the standard and loses little" {
+    assert pcmu_encode(0) == 0xff && pcma_encode(0) == 0xd5 && pcmu_encode(32_767) == 0x80 && pcmu_encode(-32_768) == 0x00 && pcma_encode(32_767) == 0xaa && pcma_encode(-32_768) == 0x2a
+    assert pcmu_decode(0x80) == 32_124 && pcmu_decode(0x00) == -32_124 && pcma_decode(0xaa) == 32_256 && pcma_decode(0xd5) == 8
+    for b in 0..256 {
+        // Minus nothing is the one value with two codes.
+        assert b == 0x7f || pcmu_encode(pcmu_decode(b.to_u8())) == b.to_u8()
+        assert pcma_encode(pcma_decode(b.to_u8())) == b.to_u8()
+    }
+    let at: i32 = -32_000
+    while at <= 32_000 {
+        for back in [pcmu_decode(pcmu_encode(at)), pcma_decode(pcma_encode(at))] {
+            let off = if back > at { back - at } else { at - back }
+            let size = if at < 0 { -at } else { at }
+            assert off <= size / 30 + 20
+        }
+        at += 37
     }
 }

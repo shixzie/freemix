@@ -1,5 +1,6 @@
 """One run of presentation_input.sh. Every page is judged against LibreOffice's own PNG export of its slide."""
-import glob, http.server, json, os, secrets, shutil, subprocess, sys, tempfile, threading, time, types
+import glob, http.server, io, json, os, secrets, shutil, socket, subprocess, sys, tempfile, threading, time, types
+import hostile_wire
 
 import numpy
 from PIL import Image
@@ -94,6 +95,44 @@ def refused(name, path, wanted, limit, extra=()):
 def page(d, number, *more): return json.loads(d.feed("page", str(number), "show", *more, "--json", key="operator"))
 
 
+def small(d, number, at, key="operator"):
+    """The picture of one page as Studio's Presenter page asks for it, over the control port itself. None if there is none."""
+    say = lambda kind, body: json.dumps({"Client": {"0": {kind: {"0": body}}}}).encode() + b"\n"
+    def find(node, name):
+        if isinstance(node, dict):
+            if name in node: return node[name]
+            node = list(node.values())
+        for one in node if isinstance(node, list) else ():
+            if (got := find(one, name)) is not None: return got
+    with socket.create_connection(("127.0.0.1", d.control), timeout=10) as link, link.makefile("rb") as lines:
+        link.sendall(b"Bearer " + p.keys[key].encode() + b"\n" + say("Handshake", {"protocol": hostile_wire.version(), "build": "x", "client_type": "Studio", "desired_role": key.capitalize(), "resume_cursor": None}))
+        asked = False
+        while line := lines.readline():
+            if not asked and b'"Snapshot"' in line[:200]:
+                asked = True; link.sendall(say("PagedPageRequest", {"request_id": "small", "input": number, "page": at, "thumbnail": True}))
+            elif asked and b'"small"' in line:
+                if len(line) > 65536: d.bad("a page's picture is a line of %d bytes" % len(line))
+                got = find(json.loads(line), "Thumbnail")
+                if not got: return None
+                picture = Image.open(io.BytesIO(bytes(got["data"]))); picture.load()
+                if picture.size != (got["width"], got["height"]) or picture.format != "QOI": d.bad("the picture is %s %s" % (picture.format, picture.size))
+                return numpy.asarray(picture.convert("RGB"), dtype=numpy.int16)
+    d.bad("no answer about the picture of page %d" % at)
+
+
+def small_pages(d, wanted):
+    """On air and next, as a presenter sees them, must each be nearest to the right slide."""
+    end = time.monotonic() + 5; refs = {}
+    for at, right in wanted:
+        while (got := small(d, 40, at)) is None:
+            if time.monotonic() > end: d.bad("page %d has no picture" % (at + 1))
+            time.sleep(0.2)
+        far = [float(numpy.abs(got - gray(x, got.shape[1], got.shape[0])).mean()) for x in right[1]]
+        if far.index(min(far)) != right[0] or min(far) > 6: d.bad("the small picture of page %d is off: %r" % (at + 1, far))
+        refs[at + 1] = round(min(far), 2)
+    return refs
+
+
 def show():
     began = time.monotonic(); office = decks.Office(RUN + "/office")
     try:
@@ -139,6 +178,9 @@ def show():
     if (got.get("title"), got.get("next")) != (decks.SLIDES[2][0], decks.SLIDES[3][0]): d.bad("the agent reads %r" % got)
     passed("notes: titles and presenter notes, Arabic ones too, follow the page on air in the CLI and for an agent, and a viewer gets none")
     d.feed("page", "40", "2", key="operator"); time.sleep(0.8)
+    near = small_pages(d, [(1, (1, refs[40])), (2, (2, refs[40]))])
+    if small(d, 40, 1, key="viewer") is not None: d.bad("a viewer gets the picture of a page")
+    passed("the pictures of the page on air and the next one, for a presenter: mean difference from LibreOffice's export %r of 255, and a viewer gets none" % near)
 
     began = time.monotonic(); shutil.copy(RUN + "/new.pptx", deck + "~"); os.replace(deck + "~", deck); before = began + 0.2; end = began + 60; seen = {x for x in saved(bundle, 40)}
     while True:

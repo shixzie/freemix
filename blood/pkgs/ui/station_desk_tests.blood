@@ -86,6 +86,8 @@ test "counters: Studio says unavailable and why, never zero" {
     row = freemix.protocol.StatisticsRow { metric: "disk.free", unit: "bytes", subject: "project", value: .Some(5_905_580_032) }
     assert station_row_text(row).es == "Espacio libre project: 5.5 GiB"
     assert station_row_text(freemix.protocol.StatisticsRow { metric: "show.work_p99", unit: "microseconds", value: .Some(1_250) }).en == "Frame work, 99 of 100: 1.2 ms"
+    let late = freemix.protocol.StatisticsRow { metric: "input.ticks_without_picture_rate", unit: "permille", subject: "13", value: .Some(98) }
+    assert station_row_text(late).en == "Without a new picture in the last 10 s, input 13: 9.8 %" && station_row_text(late).es == "Sin imagen nueva en los últimos 10 s, entrada 13: 9.8 %"
     assert station_row_text(freemix.protocol.StatisticsRow { metric: "new.thing", unit: "count", value: .Some(3) }).en == "new.thing: 3"
     let s = StationState {}
     let data = sdt_data()

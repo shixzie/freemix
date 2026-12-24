@@ -1,0 +1,39 @@
+namespace freemix.daemon_statistics
+
+priv fn ip_look(input: u64, without: u64) -> InputLook { InputLook { input, without } }
+
+test "input pace: the rate covers ten seconds and the total the whole run" {
+    let m = InputMeter {}
+    m.look(1_000, 30, [ip_look(7, 4)])
+    assert m.paces() == [InputPace { input: 7, without: 4, share_permille: .Unavailable(.FirstSample) }] && worst_input_share(m.paces()).is_none()
+    m.look(2_000, 30, [ip_look(7, 7)])
+    assert m.paces()[0] == InputPace { input: 7, without: 7, share_permille: .Value(100) }
+    // Nothing more goes wrong: the rate falls to zero once ten seconds have passed, and the total stays.
+    for i in 3..12u64 { m.look(i * 1_000, 30, [ip_look(7, 7)]) }
+    assert m.paces()[0].share_permille == .Value(10)
+    m.look(12_000, 30, [ip_look(7, 7)])
+    assert m.paces()[0] == InputPace { input: 7, without: 7, share_permille: .Value(0) }
+}
+
+test "input pace: a reader opened again adds up, a lost one is forgotten and a show at rest has no rate" {
+    let m = InputMeter {}
+    m.look(1_000, 30, [ip_look(1, 5), ip_look(2, 0), ip_look(2, 9)])
+    m.look(2_000, 30, [ip_look(1, 2), ip_look(2, 30)])
+    assert m.paces() == [InputPace { input: 1, without: 7, share_permille: .Value(67) }, InputPace { input: 2, without: 30, share_permille: .Value(1_000) }]
+    assert worst_input_share(m.paces()) == .Some(1_000)
+    m.look(3_000, 0, [ip_look(1, 2)])
+    assert m.paces().len() == 1
+    m.look(4_000, 0, [ip_look(3, 0)])
+    m.look(5_000, 0, [ip_look(3, 0)])
+    assert m.paces() == [InputPace { input: 3, without: 0, share_permille: .Unavailable(.FirstSample) }]
+    m.look(6_000, 30, [])
+    assert m.paces().is_empty()
+}
+
+test "input pace: without room for all, the worst are shown in their order" {
+    let all: Vec<InputPace> = []
+    for i in 0..6u64 { all.push(InputPace { input: i, without: 0, share_permille: .Value([0u64, 9, 0, 40, 9, 1][i]) }) }
+    assert shown_inputs(all, 6).len() == 6 && shown_inputs(all, 0).is_empty()
+    assert (shown_inputs(all, 3).map { p => p.input }) == [1, 3, 4] && (shown_inputs(all, 2).map { p => p.input }) == [1, 3]
+    assert (shown_inputs(all, 5).map { p => p.input }) == [0, 1, 3, 4, 5]
+}

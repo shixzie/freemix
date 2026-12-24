@@ -224,7 +224,7 @@ priv fn bench_choice(key: str) -> freemix.capture_node.RelayChoice {
 
 /// Ten milliseconds a turn. Returns the time after.
 priv fn bench_run(mut h: RelayHost, mut d: freemix.capture_node.RelayDesk, from: u64, turns: u64) -> u64
-    needs { std.sys.Fs, std.sys.Stdio, freemix.process.Processes, ScreenAccess, Desktop, std.sys.Clock, std.tasks.Tasks, freemix.capture_node.RelayLink,
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, freemix.process.Processes, ScreenAccess, Desktop, std.sys.Clock, std.tasks.Tasks, freemix.capture_node.RelayLink,
         freemix.capture_node.RelayGate } {
     for i in 0..turns {
         let now = (from + i * 10) * 1_000_000
@@ -265,8 +265,54 @@ test "relay app: options name every source and never repeat a value" {
     assert freemix.capture_node.relay_screen_list(b"S\t0\t1\t0\t0\t16\t16\tDisplay 1\n").is_none()
 }
 
+test "relay app: a speaker needs Linux, an exact sink and its player" {
+    let words: Vec<str> = ["relay", "--studio", "127.0.0.1:9480", "--trust-loopback", "--node-id=edit", "--token-file", "token", "--screen", "1"]
+    let with = words.clone()
+    with.push("--speaker")
+    with.push("pulse:usb-Head_set.analog-stereo")
+    assert (try freemix.capture_node.parse_relay_host(with, true)) is .Err(.MissingOption { option }) && option == "--speaker-player"
+    with.push("--speaker-player")
+    with.push("/usr/bin/pacat")
+    let .Some(.Run { options }) = freemix.capture_node.parse_relay_host(with, true)? else { assert false; return }
+    assert options.speaker == .Some("usb-Head_set.analog-stereo") && options.speaker_player == .Some("/usr/bin/pacat")
+    for bad in ["pulse:", "pulse:3", "pulse:default", "pulse:@DEFAULT_SINK@", "pulse:-x", "pulse:a b", "alsa:hw", "speaker"] {
+        let wrong = words.clone()
+        wrong.push("--speaker")
+        wrong.push(bad.clone())
+        wrong.push("--speaker-player")
+        wrong.push("/usr/bin/pacat")
+        assert (try freemix.capture_node.parse_relay_host(wrong, true)).is_err()
+    }
+    with = bench_args()
+    for w in ["--speaker", "pulse:head", "--speaker-player", "/usr/bin/afplay"] { with.push(w.clone()) }
+    assert (try freemix.capture_node.parse_relay_host(with)).is_err()
+}
+
+test "relay app: the speaker's queue plays blocks in order, clipped, and silence when none come" {
+  provide { std.sys.MemFs } {
+    std.sys.Fs.write_atomic("pacat", b"fixture")?
+    let s = Speaker { sink: "head", program: HostProgram { path: "pacat", stamp: std.sys.Fs.lstat("pacat")? }, child: .Some(1) }
+    speaker_pull(mut s)
+    assert s.pending.len() == SPEAKER_STEP * 8 && s.pending.all { b => b == 0 }
+    let block: Vec<f32> = []
+    for _ in 0..1_920 { block.push(0.5); block.push(-3.0) }
+    // As the studio sends: a block of 40 ms, of which the device takes 10 ms at a time.
+    let loud = 0u64
+    for turn in 0..32u64 {
+        if turn % 4 == 0 { speaker_push(mut s, block) }
+        speaker_pull(mut s)
+        let l = std.f32.from_bits(std.bytes.load_u32_le(s.pending.view_of(), s.pending.len() - 8))
+        let r = std.f32.from_bits(std.bytes.load_u32_le(s.pending.view_of(), s.pending.len() - 4))
+        if std.f32.abs(l - 0.5) < 0.01 && std.f32.abs(r + 1.0) < 0.01 { loud += 1 }
+    }
+    assert loud >= 20
+    for _ in 0..40 { speaker_pull(mut s) }
+    assert std.f32.from_bits(std.bytes.load_u32_le(s.pending.view_of(), s.pending.len() - 8)) == 0.0
+  }
+}
+
 test "relay app: the studio opens a camera and a screen and gets their pictures and sound" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
         freemix.capture_node.RelayGate.Table(bench_grants()) } {
         let h = bench_host()?
         let d = bench_desk()?
@@ -322,7 +368,7 @@ test "relay app: the studio opens a camera and a screen and gets their pictures 
 }
 
 test "relay app: nothing is listed or captured without the system's permission" {
-    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(false), DesktopNone, std.tasks.Tasks.Deterministic, BenchLink,
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sim.SimClockStore(), std.sim.SimClock, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(false), DesktopNone, std.tasks.Tasks.Deterministic, BenchLink,
         freemix.capture_node.RelayGate.Table(bench_grants()) } {
         ToolBench.permission(.PromptRequired)
         let h = bench_host()?
@@ -340,7 +386,7 @@ test "relay app: nothing is listed or captured without the system's permission" 
 }
 
 test "relay app: a stopped helper is replaced and a changed one is not run" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
         freemix.capture_node.RelayGate.Table(bench_grants()) } {
         let h = bench_host()?
         let d = bench_desk()?
@@ -426,7 +472,7 @@ test "relay pictures: a Linux desktop shares its screen and a window without a h
     assert (try freemix.capture_node.parse_relay_host(linux)) is .Err(.MissingOption { .. })
     let .Some(.Run { options }) = freemix.capture_node.parse_relay_host(linux, true)? else { assert false; return }
     assert options.pictures == .Compressed && options.picture_mbits == 20 && options.desktop_sound
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(false), DesktopFake, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(false), DesktopFake, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
         freemix.capture_node.RelayGate.Table(bench_grants()) } {
         let h = relay_host_new(options, BENCH_TOKEN)?
         h.node.start()

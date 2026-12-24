@@ -121,3 +121,16 @@ test "grade scopes: a wipe and the detail are asked for, checked and sent, and o
     request.wipe = .Some(1_001)
     assert (try request.validate()).is_err()
 }
+
+test "grade preview: keyed values travel only for a graded layer, and an answer without them stays as it was" {
+    let head = gpw_picture(100).head
+    assert head.keyed.is_none() && !std.json.encode(head).contains("keyed")
+    let keyed = head
+    keyed.keyed = .Some(head.values)
+    assert (try keyed.validate()).is_err()
+    keyed.target = .Layer { scene: 7, layer: 1 }
+    keyed.validate()?
+    assert std.json.decode<GradePreviewHead>(std.json.encode(keyed))? == keyed
+    keyed.graded = false
+    assert (try keyed.validate()).is_err()
+}

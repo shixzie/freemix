@@ -17,7 +17,7 @@ Agents:
   it has the same rights, but the show then records everything it does as done by an agent.
   Options: --timeout-ms 50..10000 (per call), --project ID, --grant NAME[,NAME...].
   Grant names: graphics-read, switch, edit, media, audio, plugins, clocks, automation,
-  record, stream, replay, history, station, pairing. Every write grant needs --project.
+  record, stream, replay, history, station, pairing, calls. Every write grant needs --project.
   script:ID lets the session run and stop that one script, which it may not replace then.
   --keymap /FILE lets it read this console's keys, and change them with the automation grant.
 "#

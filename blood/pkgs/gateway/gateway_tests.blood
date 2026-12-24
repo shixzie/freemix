@@ -119,11 +119,11 @@ test "gateway: capacity, expiry and rotation" {
         for i in 0..LIMIT {
             let key = nonce() ?? ""
             assert key.len() == 64
-            assert install(mut sessions, Session { key, csrf: "", host: "localhost", token: "", issued: i }, "")
+            assert install(mut sessions, Session { key, csrf: "", host: "localhost", token: "t${i}", issued: i }, "")
         }
         let key = sessions[0].key.clone()
         let new_key = nonce() ?? ""
-        let more = Session { key: new_key.clone(), csrf: "", host: "localhost", token: "", issued: LIMIT }
+        let more = Session { key: new_key.clone(), csrf: "", host: "localhost", token: "new", issued: LIMIT }
         assert !install(mut sessions, more, "")
         assert install(mut sessions, more, key)
         assert find_session(sessions, key, "localhost") is .None

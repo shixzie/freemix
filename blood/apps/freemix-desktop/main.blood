@@ -8,6 +8,7 @@ priv const USAGE: str = "usage: freemix-desktop nodes
        freemix-desktop sound (SINK|default)
        freemix-desktop screen (node NAME | portal SLOT) WxH FPS (cursor|bare) [X,Y,W,H]
        freemix-desktop x11 DISPLAY (root|WINDOW) WxH FPS (cursor|bare) X,Y,W,H
+       freemix-desktop keys (x11 DISPLAY | portal) KEY[=MEANING]...
        freemix-desktop freemix-device-bridge VERSION
        freemix-desktop --version"
 
@@ -165,6 +166,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
             let .Some(job) = picture_job(args[3..].to_vec()) else { std.sys.Stdio.eprintln(USAGE); return 2 }
             open_pipe(1)
             result = try show_x11(args[1], args[2], job)
+        } else if args.len() >= 4 && args[0] == "keys" && args[1] == "x11" && wanted_keys(args[3..]) is .Some(keys) {
+            result = try keys_x11(args[2], keys)
+        } else if args.len() >= 3 && args[0] == "keys" && args[1] == "portal" && wanted_keys(args[2..]) is .Some(keys) {
+            result = try keys_portal(keys, key_meanings(args[2..]))
         } else if args.len() == 2 && args[0] == "freemix-device-bridge" {
             open_pipe(1)
             open_pipe(0)

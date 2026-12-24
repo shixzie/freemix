@@ -149,6 +149,8 @@ pub shareable service SocialDesk default SocialDesk.Off {
     fn settle(batch: u64, outcome: FeedOutcome) -> bool
     fn act(caller: freemix.ingress.CallerContext, ask: SocialAsk, now_ms: u64) fails { SocialRefusal }
     fn view(caller: freemix.ingress.CallerContext, offset: u64, now_ms: u64) -> SocialView fails { SocialRefusal }
+    /// Approved messages that nobody has taken back, newest first, for a data feed. `None` once closed.
+    fn approved_rows(max: u64) -> Option<Vec<freemix.social.DeskRow>>
     /// Pictures: a read to run, its result, and what the renderer should hold.
     fn claim_picture() -> Option<freemix.social.PictureJob>
     fn finish_picture(id: str, result: Result<freemix.social.Picture, freemix.social.PictureFault>, now_ms: u64)
@@ -183,6 +185,7 @@ pub layer SocialDesk.Off: SocialDesk {
     fn view(caller: freemix.ingress.CallerContext, offset: u64, now_ms: u64) -> SocialView fails { SocialRefusal } {
         fail SocialRefusal.Unavailable
     }
+    fn approved_rows(max: u64) -> Option<Vec<freemix.social.DeskRow>> { .None }
     fn claim_picture() -> Option<freemix.social.PictureJob> { .None }
     fn finish_picture(id: str, result: Result<freemix.social.Picture, freemix.social.PictureFault>, now_ms: u64) {}
     fn pins(have: [str]) -> Option<SocialPins> { .None }
@@ -562,6 +565,10 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
             }
         }
         if refused is .Some(why) { fail why }
+    }
+
+    fn approved_rows(max: u64) -> Option<Vec<freemix.social.DeskRow>> {
+        state.with { m => if m.closed { Option<Vec<freemix.social.DeskRow>>.None } else { .Some(m.desk.shown_page(max)) } }
     }
 
     fn view(caller: freemix.ingress.CallerContext, offset: u64, now_ms: u64) -> SocialView fails { SocialRefusal } {

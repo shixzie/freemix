@@ -354,6 +354,7 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
             if snapshot.inputs.len() >= freemix.protocol.MAX_LIST_ITEMS {
                 fail ClientError.InvalidEvent { reason: "input_add exceeds the input limit" }
             }
+            snapshot.top_input = std.num.max<u64>(snapshot.top_input, input.value)
             snapshot.inputs.push(freemix.protocol.InputStatus {
                 input,
                 name: name.clone(),

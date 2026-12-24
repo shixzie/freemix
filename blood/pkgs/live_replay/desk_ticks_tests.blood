@@ -1,0 +1,128 @@
+namespace freemix.live_replay
+
+/// Frames that the show has on each of its ticks while a deck plays one second of thirty at `permille`, until the
+/// deck has ended. `pattern` says how many worker ticks fall before each show tick, `late` that the worker makes
+/// them in one turn. Whether the sound was whole comes with it.
+priv fn shown_frames(mut w: Worker, mut tick: u64, permille: i64, pattern: [u64], late: bool) -> Option<(Vec<u64>, bool)>
+    needs { ReplayDesk, ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    let rate = TickRate { num: 30, den: 1 }
+    let out: Vec<u64> = []
+    let whole = true
+    if !did(mut w, .Cue { deck: .A, event: freemix.replay.EventId { value: 1 } }) || !did(mut w, if permille > 1000 { .Shuttle { deck: .A, permille } } else { .Play { deck: .A, permille } }) { return .None }
+    let shown: Option<u64> = .None
+    for n in 0u64..200 {
+        for i in 0u64..pattern[n % pattern.len()] {
+            tick += 1
+            if !late || i + 1 == pattern[n % pattern.len()] { play_decks(mut w, tick_ns(rate, tick)) }
+        }
+        let pair = ReplayDesk.playout()
+        let still = false
+        if pair.a is .Some(o) {
+            still = !o.moving
+            if o.moving && (o.audio.len() != 3200 || o.lost_samples != 0) { whole = false }
+            if o.picture is .Some(p) { shown = .Some(p.frame.observation.source_frame) }
+        }
+        if shown is .Some(f) { out.push(f) }
+        // The end comes with the last picture, never before it. A shuttle only stands still.
+        if pair.state.a.ended || (permille > 1000 && still) { return .Some((out, whole)) }
+    }
+    .None
+}
+
+test "a deck's pictures stay whole when the worker's ticks bunch up between the show's" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/bunch")
+        c.fps_num = 30
+        let rate = TickRate { num: 30, den: 1 }
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            for n in 0u64..30 {
+                let one = picture(1, n, tick_ns(rate, n))
+                one.duration_ns = tick_ns(rate, n + 1) - tick_ns(rate, n)
+                one.audio.truncate(3200)
+                ReplayFeed.captured(cam(1), record_frame(mut w, one))
+            }
+            assert did(mut w, .SaveLast { seconds: 1, name: "part", angles: [cam(1)] })
+            let tick = 0u64
+            // Never, now and then, always, and after a stall of three ticks.
+            let even: Vec<u64> = [1]
+            let once: Vec<u64> = [1, 1, 1, 0, 2, 1]
+            let always: Vec<u64> = [1, 0, 2]
+            let first: Vec<u64> = [2, 0]
+            let stalled: Vec<u64> = [1, 1, 1, 0, 2, 1, 1, 1, 1]
+            for pattern in [even, once, always, first, stalled] {
+                for late in [false, true] {
+                    for (permille, times, step) in [(1000i64, 1u64, 1u64), (500, 2, 1), (2000, 1, 2)] {
+                        let want: Vec<u64> = []
+                        for f in 0u64..30 { if f % step == 0 { for _ in 0..times { want.push(f) } } }
+                        let .Some((got, whole)) = shown_frames(mut w, mut tick, permille, pattern.view_of(), late) else { assert false; return }
+                        // The deck stops on its last frame, and that may come once more.
+                        while got.len() > want.len() && got[got.len() - 1] >= 29 { got.truncate(got.len() - 1) }
+                        assert "${permille} ${late} ${pattern} ${whole} ${got}" == "${permille} ${late} ${pattern} true ${want}"
+                    }
+                }
+            }
+            stop_worker(mut w)?
+        }
+    }
+}
+
+test "a show that stalls gets the newest pictures and as much sound, and the loss is counted" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/stall")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            feed(mut w, 0, 10)
+            assert did(mut w, .SaveLast { seconds: 1, name: "part", angles: [] })
+            assert did(mut w, .Cue { deck: .A, event: freemix.replay.EventId { value: 1 } })
+            assert did(mut w, .Play { deck: .A, permille: 1000 })
+            for n in 1..=8 { play_decks(mut w, n * FRAME) }
+            // Eight ticks came. Three are kept, and what the oldest one lost is told once.
+            for (frame, lost) in [(5u8, true), (6, false), (7, false)] {
+                let .Some(o) = ReplayDesk.playout().a else { assert false; return }
+                assert o.picture is .Some(p) && p.rgba[1] == frame
+                assert o.audio.len() == 9600 && (o.lost_samples > 0) == lost
+            }
+            assert ReplayDesk.playout().a is .None
+            // A seek drops what was still waiting.
+            play_decks(mut w, 9 * FRAME)
+            assert did(mut w, .Seek { deck: .A, offset_ns: 2 * FRAME })
+            assert ReplayDesk.playout().a is .None
+            stop_worker(mut w)?
+        }
+    }
+}
+
+test "a shuttle steps by whole frames, forwards and backwards" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/wheel")
+        c.fps_num = 30
+        let rate = TickRate { num: 30, den: 1 }
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            for n in 0u64..60 {
+                let one = picture(1, n, tick_ns(rate, n))
+                one.duration_ns = tick_ns(rate, n + 1) - tick_ns(rate, n)
+                one.audio.truncate(3200)
+                ReplayFeed.captured(cam(1), record_frame(mut w, one))
+            }
+            assert did(mut w, .SaveLast { seconds: 2, name: "part", angles: [cam(1)] })
+            let tick = 0u64
+            for (from, permille, step) in [(0u64, 2000i64, 2i64), (59, -1000, -1), (59, -2000, -2), (0, 4000, 4)] {
+                assert did(mut w, .Cue { deck: .A, event: freemix.replay.EventId { value: 1 } })
+                if from > 0 { assert did(mut w, .Jog { deck: .A, frames: from.to_i64() }) }
+                assert did(mut w, .Shuttle { deck: .A, permille })
+                let got: Vec<i64> = []
+                let want: Vec<i64> = []
+                for k in 0i64..14 {
+                    tick += 1
+                    play_decks(mut w, tick_ns(rate, tick))
+                    want.push(from.to_i64() + k * step)
+                    if ReplayDesk.take(.A) is .Some(o) && o.picture is .Some(p) { got.push(p.frame.observation.source_frame.to_i64()) }
+                }
+                assert "${permille} ${got}" == "${permille} ${want}"
+            }
+            stop_worker(mut w)?
+        }
+    }
+}

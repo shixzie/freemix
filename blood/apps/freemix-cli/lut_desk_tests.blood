@@ -1,0 +1,45 @@
+namespace freemix_cli_main
+
+priv fn lud_call(line: str) -> RemoteInvocation fails { CliUsageError } {
+    let args: Vec<str> = ["127.0.0.1:9000"]
+    for word in line.split(" ") { args.push(word.clone()) }
+    parse_remote(args)?
+}
+
+test "lut: the words name one command each, and need the right access" {
+    assert lud_call("lut")?.action == .Lut { call: .List } && lud_call("lut list --json")?.json
+    let import = lud_call("lut import Film asset://looks/film.cube --expect 4 --key k1")?
+    assert import.action == .Lut { call: .Import { name: "Film", asset: "asset://looks/film.cube" } } && import.expect_revision == .Some(4)
+    assert remote_role(import.action) == .Graphics && remote_other_role(import.action) == .Some(.Operator)
+    assert lud_call("lut remove 3")?.action == .Lut { call: .Remove { lut: 3 } }
+    for bad in ["lut import Film", "lut import Film /tmp/film.cube", "lut import Film asset://../film.cube", "lut remove 0", "lut remove", "lut show", "lut --expect 3", "lut list 2"] {
+        assert (try lud_call(bad)).is_err()
+    }
+    assert lut_rows_text(LutRows { revision: 7, luts: [LutRow { lut: 3, name: "Film", kind: "cube", size: 33 }] }) == "revision=7\nlut=3 name=\"Film\" kind=cube size=33\n"
+    assert lut_rows_text(LutRows { revision: 7, luts: [] }) == "revision=7\nNo LUTs\n"
+}
+
+test "lut: every reason a file is refused for is told in Spanish, and agents can look it up" {
+    let w = RemoteWire { rx: freemix.transport.TcpLineSplitter.new(), lines: [], server: .None, sent: false, secrets: [] }
+    let faults: [freemix.color.CubeError; 16] = [.InputTooLarge { bytes: 9 }, .MissingSize, .InvalidSize { line: 2 }, .InvalidGrid { line: 2 }, .DuplicateKeyword { line: 2 },
+        .ConflictingSize { line: 2 }, .KeywordAfterData { line: 2 }, .DataBeforeSize { line: 2 }, .UnknownKeyword { line: 2 }, .MalformedRow { line: 2 }, .InvalidTitle { line: 2 },
+        .NonFiniteValue { line: 2 }, .TooManyEntries { line: 2, expected: 8 }, .SizeMismatch { expected: 8, actual: 7 }, .InvalidDomain, .MalformedDomain { line: 2 }]
+    let rows: Vec<(str, str)> = [("lut_unknown_format", "the LUT file is not text"), ("lut_too_large", "the LUT file is larger than 16 MiB"),
+        ("lut_link", "the LUT file is a link; put the file itself among the project's assets"), ("lut_not_stored", "the project could not keep a copy of the LUT"),
+        ("lut_memory", "the show's LUTs would take more than 128 MiB of memory"), ("checker_failed", "this file made the checker fail; it was not loaded"),
+        ("checker_too_slow", "this file took the checker too long; it was not loaded"), ("checker_busy", "too many files are being checked; try again shortly"),
+        ("checker_missing", "the checker could not be started; the file was not loaded")].to_vec()
+    for f in faults { rows.push((f.word(), f.message())) }
+    provide { freemix.catalog.Catalogs.BuiltIn } {
+        for (word, sentence) in rows {
+            let .Some(told) = lut_refusal(w, [freemix.protocol.FieldIssue.new("asset", word, sentence)]) else { assert word == "told"; return }
+            assert told.message == "the LUT file was refused (${word}): ${sentence}"
+            let spanish = cli_translate("error: ${told.message}", "es")
+            assert spanish.starts_with("error: se rechazó el archivo LUT (") && spanish.contains(word) && !spanish.contains(sentence)
+            assert mcp_errors_text().contains("`${word}`")
+            let agent = agent_reasoned(agent_refusal("invalid_command", .None, .Some(4), false), w, [freemix.protocol.FieldIssue.new("asset", word, sentence)].to_vec())
+            assert agent.reason == .Some(word.clone()) && (!word.starts_with("lut_") || agent.message.contains(sentence))
+        }
+    }
+    assert lut_refusal(w, [freemix.protocol.FieldIssue.new("name", "lut_limit", "x")]).is_none() && lut_refusal(w, []).is_none()
+}

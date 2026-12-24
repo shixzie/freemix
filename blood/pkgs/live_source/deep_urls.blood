@@ -1,0 +1,77 @@
+namespace freemix.live_source
+
+// Live addresses in a linear show (SW-009). A clip is probed before it plays,
+// but a stream can be asked only once: a second connection would take a
+// listener's only place, or cost a viewer. So every deep run of a URL hands
+// over 16-bit Y'CbCr, whatever the stream turns out to be, and what its codes
+// mean is read from what FFmpeg's `showinfo` writes about the first picture
+// decoded. (The line about the stream itself is not enough: an HLS playlist is
+// read through the `movie` filter, and that loses the transfer curve there.)
+// No picture is taken from the pipe before that has been read.
+
+/// Before `deep_label`: describes the first picture. `range=tv` keeps FFmpeg from converting, see `deep_label`.
+priv const DESCRIBE_FIRST: str = "split[seen][shown];[seen]trim=end_frame=1,showinfo=checksum=0,nullsink;[shown]setparams=range=tv,"
+
+/// How a stream is read until its line has been seen.
+priv fn url_signal(height: u64) -> freemix.video.DeepSignal {
+    url_tags("yuv420p10le", "", "", "", "", height)
+}
+
+/// An unknown or odd coding is read as plain BT.709, as FFmpeg does in 8 bits.
+priv fn url_tags(pixel: str, range: str, space: str, primaries: str, transfer: str, height: u64) -> freemix.video.DeepSignal {
+    let tags = freemix.video.DeepTags { pixel: pixel.clone(), range: range.clone(), space: space.clone(), transfer: transfer.clone(), primaries: primaries.clone(), height }
+    if freemix.video.DeepSignal.of(tags) is .Some(signal) { return signal }
+    freemix.video.DeepSignal { bits: 10, rgb: false, color: freemix.types.BT709_LIMITED }
+}
+
+/// The word after `name` in a line of `name:word` pairs.
+priv fn shown_word(line: str, name: str) -> str {
+    for word in line.split(" ") { if word.starts_with(name) { return word[name.len()..].clone() } }
+    "".clone()
+}
+
+/// The first picture as `showinfo` describes it, in two lines that matter:
+/// `[Parsed_showinfo_2 @ 0x7f] n:   0 pts: .. fmt:yuv420p10le cl:left sar:1/1 s:1920x1080 i:P ..` and
+/// `[Parsed_showinfo_2 @ 0x7f] color_range:tv color_space:bt2020nc color_primaries:bt2020 color_trc:arib-std-b67`.
+/// None until both are there whole.
+priv fn described_signal(log: str) -> Option<freemix.video.DeepSignal> {
+    let lines = std.text.split(log, "\n")
+    if lines.is_empty() { return .None }
+    let picture: Option<(str, u64)> = .None
+    for line in lines[..lines.len() - 1] {
+        if !line.starts_with("[Parsed_showinfo_") { continue }
+        let pixel = shown_word(line, "fmt:")
+        if pixel.len() > 0 {
+            let size = std.text.split(shown_word(line, "s:"), "x")
+            picture = .Some((pixel, if size.len() == 2 { std.num.parse_u64(size[1]) ?? 1080 } else { 1080 }))
+        }
+        let range = shown_word(line, "color_range:")
+        if range.len() == 0 { continue }
+        let .Some((pixel, height)) = picture.clone() else { continue }
+        return .Some(shown_signal(pixel, height, range, shown_word(line, "color_space:"), shown_word(line, "color_primaries:"), shown_word(line, "color_trc:")))
+    }
+    .None
+}
+
+priv fn shown_signal(pixel: str, height: u64, range: str, space: str, primaries: str, transfer: str) -> freemix.video.DeepSignal {
+    // FFmpeg makes Y'CbCr of RGB, by its own default matrix.
+    if pixel.contains("rgb") || pixel.contains("bgr") || pixel.contains("gbr") || pixel == "pal8" {
+        return url_tags("yuv420p10le", "tv", "smpte170m", primaries, transfer, height)
+    }
+    let ten = freemix.video.deep_pixel(pixel) is .Some(_)
+    // The `yuvj` formats are full range by name, and arrive converted.
+    let s = url_tags(if ten { pixel.clone() } else { "yuv420p10le" }, if pixel.starts_with("yuvj") { "tv" } else { range.clone() }, space, primaries, transfer, height)
+    if !ten { s.bits = 8 }
+    s
+}
+
+/// Reads the description once. Until then no picture of this run is taken from its pipe.
+priv fn learn_signal(mut s: Source, child: u64) needs { freemix.process.Processes } {
+    if !s.unread_line { return }
+    let tail = try freemix.process.Processes.stderr(child)
+    let .Ok(said) = tail else { return }
+    let .Some(signal) = described_signal(std.text.from_utf8_lossy(said.bytes.view_of())) else { return }
+    s.unread_line = false
+    s.deep = .Some(signal)
+    if s.marks.len() > 0 { s.marks[s.marks.len() - 1].deep = .Some(signal) }
+}

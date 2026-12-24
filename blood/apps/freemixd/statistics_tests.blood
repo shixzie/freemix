@@ -298,3 +298,18 @@ test "alerts: an operator's edit applies at once, is saved to the station file a
         std.sys.Fs.remove(path)?
     }
 }
+
+test "statistics: inputs are named by number, and an overfull page keeps those that do worst" {
+    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent } {
+        let sampler = freemix.daemon_statistics.HostSampler.new(1)
+        let host = sampler.sample(1, [])
+        let pace = freemix.daemon_statistics.ShowPacer.new(1).pace()
+        let inputs: Vec<freemix.daemon_statistics.InputPace> = []
+        for i in 1..201u64 { inputs.push(freemix.daemon_statistics.InputPace { input: i, without: i, share_permille: .Value(if i == 200 { 140 } else { 0 }) }) }
+        let rows = statistics_rows(host, pace, inputs)
+        assert rows.len() + 8 <= freemix.protocol.MAX_STATISTICS_ROWS
+        assert (rows.any { r => r.metric == "input.ticks_without_picture" && r.subject == "200" && r.value == .Some(200) && r.unit == "count" })
+        assert (rows.any { r => r.metric == "input.ticks_without_picture_rate" && r.subject == "200" && r.value == .Some(140) && r.unit == "permille" })
+        assert (rows.any { r => r.subject == "1" }) && !(rows.any { r => r.subject == "199" })
+    }
+}

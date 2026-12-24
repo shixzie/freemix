@@ -1,0 +1,47 @@
+namespace freemix.live_video
+
+// The 8-bit side of bands.blood: work on whole rows of packed RGBA8. One
+// variant for each stage, whose rows are drawn by a pure function of
+// `freemix.compositor` or `freemix.virtualset` that takes the first row and a
+// band, so that any split gives the same bytes.
+
+/// What is done to the rows of a picture in codes.
+priv enum RgbaWork {
+    /// Rows of another picture of the same size.
+    Copy(view Vec<u8>)
+}
+
+priv fn band_pixels(work: RgbaWork, width: u64, row: u64, mut band: [u8]) -> bool {
+    match work {
+        .Copy(from) => {
+            let at = row * width * 4
+            if at + band.len() > from.len() { return false }
+            let _ = std.slice.copy_bytes(mut band, from[at..at + band.len()])
+        }
+    }
+    true
+}
+
+// The store of byte buffers, as `spare_take` and `spare_give` keep those of light.
+priv fn spare_bytes_take(spare: std.sync.Mutex<Vec<Vec<u8>>>, count: u64) -> Option<Vec<u8>> {
+    if count < SPARE_LEAST { return .None }
+    spare.with { mut rows =>
+        let found: Option<u64> = .None
+        for i in 0..rows.len() { if rows[i].len() == count { found = .Some(i) } }
+        if found is .Some(i) { rows.try_remove(i) } else { .None }
+    }
+}
+
+priv fn spare_bytes_give(spare: std.sync.Mutex<Vec<Vec<u8>>>, move bytes: Vec<u8>) {
+    if bytes.len() < SPARE_LEAST { return }
+    let given: Option<Vec<u8>> = .Some(move bytes)
+    spare.with { mut rows =>
+        if given.take() is .Some(v) { rows.push(move v) }
+        loop {
+            let held: u64 = 0
+            for row in rows { held += row.len() }
+            if rows.len() <= SPARE_PICTURES && held <= SPARE_SAMPLES { break }
+            let _ = rows.try_remove(0)
+        }
+    }
+}

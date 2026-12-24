@@ -218,6 +218,7 @@ priv fn dispatch_scripts(mut core: ServerCore, index: u64, session: u64,
             detail.page == std.num.min(request.page, detail.pages.saturating_sub(1)),
         .Unknown { script } => request.script == .Some(script),
         .Module { module } => request.module is .Some(piece) && piece.sha256 == module.sha256,
+        .Bytes { piece } => request.read == .Some(piece.offset),
         .Log { .. } => request.log.is_some(),
     }
     if !matches || page.request_id != id || core.sessions[index].server != .Some(page.server.clone()) ||

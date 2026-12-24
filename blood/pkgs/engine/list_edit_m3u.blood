@@ -29,14 +29,14 @@ priv fn m3u_refusal(why: freemix.playback.M3uError) -> freemix.command.Rejection
 
 /// The entries of a playlist as items with IDs that `list` does not use. All
 /// of them, or the reason why one of them cannot be added.
-pub fn list_items_from_m3u(list: freemix.model.MediaList, text: str, folder: str)
+pub fn list_items_from_m3u(list: freemix.model.MediaList, text: str, folder: str, top: u32 = 0)
     -> Result<Vec<freemix.model.MediaListItem>, freemix.command.Rejection> {
     if text.len() > MAX_LIST_M3U_BYTES { return .Err(m3u_refusal(.TooLarge { bytes: text.len() })) }
     let entries = match (try freemix.playback.parse_m3u(text)) {
         .Ok(rows) => rows,
         .Err(why) => return .Err(m3u_refusal(why)),
     }
-    let ids = free_list_items(list, entries.len())
+    let ids = free_list_items(list, entries.len(), top)
     if ids.len() != entries.len() { return .Err(m3u_refusal(.TooManyEntries { count: entries.len() })) }
     let out: Vec<freemix.model.MediaListItem> = []
     for i in 0..entries.len() {

@@ -45,11 +45,11 @@ priv fn production_submit(
 // ---- Scripts -------------------------------------------------------------
 
 priv fn script_ask(fd: std.os.Fd, mut w: RemoteWire, script: Option<u64>, page: u32, until: u64,
-    module: Option<freemix.protocol.ScriptModulePiece> = .None, log: Option<u64> = .None) -> freemix.protocol.ScriptDeskMessage
+    module: Option<freemix.protocol.ScriptModulePiece> = .None, log: Option<u64> = .None, read: Option<u64> = .None) -> freemix.protocol.ScriptDeskMessage
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
     let id = remote_id()?
     let line = freemix.protocol.encode_client_line(.ScriptDeskRequest(freemix.protocol.ScriptDeskRequest {
-        request_id: id.clone(), script, page, module: module.clone(), log })) catch {
+        request_id: id.clone(), script, page, module: module.clone(), read, log })) catch {
         _ => fail CliFailure.domain("invalid script query")
     }
     remote_write(fd, w, line, until)?
@@ -60,6 +60,7 @@ priv fn script_ask(fd: std.os.Fd, mut w: RemoteWire, script: Option<u64>, page: 
                 .Detail { detail } => script == .Some(detail.row.script),
                 .Unknown { script: other } => script == .Some(other),
                 .Module { module: state } => module is .Some(piece) && piece.sha256 == state.sha256,
+                .Bytes { piece } => read == .Some(piece.offset),
                 .Log { .. } => log.is_some(),
             }
             if !fits || w.server != .Some(msg.server.clone()) { fail CliFailure.domain("the daemon answered another script query") }
@@ -107,6 +108,35 @@ priv fn script_send_module(fd: std.os.Fd, mut w: RemoteWire, packed: str, until:
     fail CliFailure.domain("the daemon did not take the whole module; the show was not changed")
 }
 
+@derive(std.Json)
+priv struct ProductionWat { script: str, wat: str }
+
+priv fn script_wat(bytes: Vec<u8>) -> str fails { CliFailure } {
+    let raw: [u8] = bytes
+    freemix.wasm.wasm_to_wat(raw, freemix.script.wasm_script_limits()) catch { _ => fail CliFailure.domain("the daemon sent a damaged module") }
+}
+
+/// The module that a script runs, checked against its digest.
+priv fn script_fetch_module(fd: std.os.Fd, mut w: RemoteWire, script: u64, until: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let whole: Vec<u8> = []
+    let sha256 = ""
+    for _ in 0..64 {
+        let msg = script_ask(fd, mut w, .Some(script), 0, until, .None, .None, .Some(whole.len()))?
+        if msg.reply is .Unknown { .. } { fail CliFailure.domain("script ${script} runs no WebAssembly module") }
+        let .Bytes { piece } = msg.reply else { fail CliFailure.domain("the daemon answered another script query") }
+        if sha256.is_empty() { sha256 = piece.sha256.clone() }
+        let part = std.enc.base64_decode_vec(piece.data, .Standard) catch { _ => fail CliFailure.domain("the daemon sent a damaged module") }
+        if part.is_empty() || piece.sha256 != sha256 { fail CliFailure.domain("the script changed while its module was read; read it again") }
+        for b in part { whole.push(b) }
+        if whole.len() < piece.bytes { continue }
+        let raw: [u8] = whole
+        if std.enc.hex_32(std.crypto.sha256(raw)) != sha256 { fail CliFailure.domain("the daemon sent a damaged module") }
+        return whole
+    }
+    fail CliFailure.domain("the daemon did not send the whole module")
+}
+
 /// What the daemon would refuse, said before a run is started or given up.
 priv fn script_check(msg: freemix.protocol.ScriptDeskMessage, action: freemix.routing.ScriptBoardAction, role: freemix.protocol.Role)
     fails { CliFailure } {
@@ -137,6 +167,10 @@ priv fn script_session(
         let msg = script_read(fd, mut w, script, until)?
         if msg.reply is .Unknown { .. } { fail CliFailure.domain("the show has no script ${script}") }
         return production_script_out(msg, call.json)
+    }
+    if action is .Wat { script } {
+        let text = script_wat(script_fetch_module(fd, mut w, script, until)?)?
+        return if call.json { "${std.json.encode(ProductionWat { script: "${script}", wat: text })}\n" } else { text }
     }
     let target: Option<u64> = if action is .Recover(op) { .Some(op.script()) } else { action.reads() }
     let expected = revision

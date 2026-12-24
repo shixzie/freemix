@@ -145,6 +145,9 @@ priv layer TitleFixture(mode: str): freemix.ingress.Editors, freemix.ingress.Aut
         -> Option<freemix.protocol.MixerDeskMessage> { .None }
     fn cue_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.CueDeskRequest)
         -> Option<freemix.protocol.CueDeskMessage> { .None }
+    fn web_desk(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage, now_ms: u64) -> freemix.ingress.WebDeskAnswer { .Missing }
+    fn page_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.PagedPageRequest)
+        -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>> { .None }
 
     fn title_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDeskRequest)
         -> Option<freemix.protocol.TitleDeskMessage> {

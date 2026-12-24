@@ -1,0 +1,229 @@
+namespace freemix.engine
+
+// Numbers that clients pick. A late command, a retry or a saved reference that
+// names a removed input, layer or rule must not reach a new one, so a number
+// that was used and is gone is refused. Undo and redo bring back the thing
+// itself and may use its number.
+
+/// Beyond this, the two spans with the smallest gap become one. Numbers in the
+/// gap then count as used although they never were; the other way never happens.
+priv const MAX_ID_SPANS: u64 = 256
+/// Scenes and lists that are gone are remembered for undo, up to this many in all.
+priv const MAX_ID_OWNERS: u64 = 4_096
+
+priv fn spans_have(spans: Vec<freemix.model.IdSpan>, id: u64) -> bool { spans.any { s => s.from <= id && id <= s.to } }
+
+priv fn spans_top(spans: Vec<freemix.model.IdSpan>) -> u64 { if spans.is_empty() { 0 } else { spans[spans.len() - 1].to } }
+
+/// `spans` is sorted, and no two of them touch.
+priv fn spans_add(mut spans: Vec<freemix.model.IdSpan>, id: u64) {
+    if id == 0 || spans_have(spans, id) { return }
+    let at: u64 = 0
+    while at < spans.len() && spans[at].to < id { at += 1 }
+    let left = at > 0 && spans[at - 1].to == id - 1
+    let right = at < spans.len() && spans[at].from - 1 == id
+    if left && right {
+        spans[at - 1].to = spans[at].to
+        let _ = spans.try_remove(at)
+    } else if left { spans[at - 1].to = id } else if right { spans[at].from = id } else {
+        let _ = try spans.insert(at, freemix.model.IdSpan { from: id, to: id })
+    }
+    if spans.len() <= MAX_ID_SPANS { return }
+    let best: u64 = 1
+    for i in 1..spans.len() { if spans[i].from - spans[i - 1].to < spans[best].from - spans[best - 1].to { best = i } }
+    spans[best - 1].to = spans[best].to
+    let _ = spans.try_remove(best)
+}
+
+/// Saved spans that are out of order, overlap or are too many are not used.
+priv fn spans_sound(spans: Vec<freemix.model.IdSpan>) -> bool {
+    if spans.len() > MAX_ID_SPANS { return false }
+    for i in 0..spans.len() {
+        if spans[i].from == 0 || spans[i].from > spans[i].to { return false }
+        if i > 0 && (spans[i].from <= spans[i - 1].to || spans[i].from - spans[i - 1].to < 2) { return false }
+    }
+    true
+}
+
+priv fn spans_of(ids: Vec<u64>) -> Vec<freemix.model.IdSpan> {
+    let out: Vec<freemix.model.IdSpan> = []
+    for id in ids { spans_add(mut out, id) }
+    out
+}
+
+/// What a show holds now.
+@derive(Eq)
+priv struct PickedIds {
+    inputs: Vec<u64> = []
+    rules: Vec<u64> = []
+    /// Scene and layer.
+    layers: Vec<(u64, u64)> = []
+    /// Input and highest item.
+    items: Vec<(u64, u64)> = []
+}
+
+priv fn picked_ids(show: ShowState) -> PickedIds {
+    let out = PickedIds {}
+    for row in show.inputs { out.inputs.push(row.id.value) }
+    for row in show.input_triggers { out.rules.push(row.id) }
+    for scene in show.scenes { for layer in scene.layers { out.layers.push((scene.id.value, layer.id.value)) } }
+    for row in show.media_lists {
+        let top: u64 = 0
+        for item in row.list.items { top = std.num.max<u64>(top, item.id.to_u64()) }
+        out.items.push((row.input.value, top))
+    }
+    out
+}
+
+priv fn layer_owner(marks: freemix.model.IdMarks, scene: u64) -> Option<u64> {
+    for i in 0..marks.layers.len() { if marks.layers[i].owner == scene { return .Some(i) } }
+    .None
+}
+
+priv fn layers_used(marks: freemix.model.IdMarks, scene: u64) -> Vec<freemix.model.IdSpan> {
+    if layer_owner(marks, scene) is .Some(i) { marks.layers[i].used.clone() } else { [] }
+}
+
+priv fn note_picked(mut show: ShowState, now: PickedIds) {
+    for id in now.inputs { spans_add(mut show.id_marks.inputs, id) }
+    for id in now.rules { spans_add(mut show.id_marks.rules, id) }
+    // The layers of a scene stand together.
+    let at: Option<u64> = .None
+    let of: u64 = 0
+    for (scene, layer) in now.layers {
+        if at.is_none() || of != scene {
+            of = scene
+            at = layer_owner(show.id_marks, scene)
+            if at.is_none() {
+                at = .Some(show.id_marks.layers.len())
+                show.id_marks.layers.push(freemix.model.OwnedIds { owner: scene })
+            }
+        }
+        if at is .Some(i) { spans_add(mut show.id_marks.layers[i].used, layer) }
+    }
+    for (input, top) in now.items {
+        let known = false
+        for row in mut show.id_marks.items {
+            if row.owner == input { known = true; row.top = std.num.max<u64>(row.top, top) }
+        }
+        if !known { show.id_marks.items.push(freemix.model.OwnedTop { owner: input, top }) }
+    }
+    if show.id_marks.layers.len() > MAX_ID_OWNERS || show.id_marks.items.len() > MAX_ID_OWNERS { drop_gone_owners(mut show) }
+}
+
+/// Neither a scene's nor an input's number comes back, except by undo.
+priv fn drop_gone_owners(mut show: ShowState) {
+    let marks = show.id_marks.clone()
+    marks.layers.retain { row => show.scenes.any { scene => scene.id.value == row.owner } }
+    marks.items.retain { row => show.inputs.any { input => input.id.value == row.owner } }
+    show.id_marks = marks
+}
+
+/// The first of `now` that is not in `was` although it was used before.
+priv fn used_again(was: Vec<u64>, now: Vec<u64>, used: Vec<freemix.model.IdSpan>) -> Option<u64> {
+    let next: u64 = 0
+    for id in now {
+        if next < was.len() && was[next] == id { next += 1; continue }
+        let there: Option<u64> = .None
+        for i in 0..was.len() { if was[i] == id { there = .Some(i) } }
+        if there is .Some(i) { next = i + 1 } else if spans_have(used, id) { return .Some(id) }
+    }
+    .None
+}
+
+priv fn reject_used_again(field: str, issue: str, what: str, id: u64, used: Vec<freemix.model.IdSpan>) -> freemix.command.Rejection {
+    let top = spans_top(used)
+    let hint = if top < std.u32.MAX.to_u64() { "; ${top + 1} is free" } else { "" }
+    reject_conflict(field, issue, "${what} ${id} was removed and its number is not used again${hint}")
+}
+
+/// Once around every command. `history`: undo and redo.
+priv fn settle_picked_ids(mut show: ShowState, was: PickedIds, history: bool) -> Result<(), freemix.command.Rejection> {
+    let now = picked_ids(show)
+    if now == was { return .Ok(()) }
+    note_picked(mut show, was)
+    if !history {
+        if used_again(was.inputs, now.inputs, show.id_marks.inputs) is .Some(id) {
+            return .Err(reject_used_again("input", "duplicate_input", "input", id, show.id_marks.inputs))
+        }
+        if used_again(was.rules, now.rules, show.id_marks.rules) is .Some(id) {
+            return .Err(reject_used_again("rule", "id_in_use", "trigger rule", id, show.id_marks.rules))
+        }
+        if now.layers != was.layers {
+            for scene in show.scenes {
+                let old = layers_in(was, scene.id.value)
+                let new = layers_in(now, scene.id.value)
+                if old == new { continue }
+                let used = layers_used(show.id_marks, scene.id.value)
+                if used_again(old, new, used) is .Some(id) { return .Err(reject_used_again("layer", "duplicate_layer", "layer", id, used)) }
+            }
+        }
+    }
+    note_picked(mut show, now)
+    .Ok(())
+}
+
+priv fn layers_in(ids: PickedIds, scene: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for (owner, layer) in ids.layers { if owner == scene { out.push(layer) } }
+    out
+}
+
+/// The highest input number this show ever used.
+pub fn top_input_number(show: ShowState) -> u64 {
+    let top = spans_top(show.id_marks.inputs)
+    for row in show.inputs { top = std.num.max<u64>(top, row.id.value) }
+    top
+}
+
+pub fn rule_number_used(show: ShowState, rule: u64) -> bool { spans_have(show.id_marks.rules, rule) }
+
+/// The highest layer number this scene ever used.
+pub fn top_layer_number(show: ShowState, scene: freemix.types.SceneId) -> u64 {
+    let top = spans_top(layers_used(show.id_marks, scene.value))
+    if show.scene_index(scene) is .Some(i) { for layer in show.scenes[i].layers { top = std.num.max<u64>(top, layer.id.value) } }
+    top
+}
+
+/// The highest item number that the list of `input` ever used, also before it was dissolved.
+pub fn top_item_number(show: ShowState, input: freemix.types.InputId) -> u32 {
+    for row in show.id_marks.items {
+        if row.owner == input.value { return std.num.min<u64>(row.top, freemix.model.MAX_MEDIA_LIST_ITEM_ID.to_u64()).to_u32() }
+    }
+    0
+}
+
+priv fn load_picked_ids(mut show: ShowState) {
+    if !spans_sound(show.id_marks.inputs) { show.id_marks.inputs = [] }
+    if !spans_sound(show.id_marks.rules) { show.id_marks.rules = [] }
+    show.id_marks.layers.retain { row => spans_sound(row.used) }
+    drop_gone_owners(mut show)
+    note_picked(mut show, picked_ids(show))
+}
+
+/// Only what the contents of the project do not tell.
+priv fn save_picked_ids(show: ShowState, mut out: freemix.model.IdMarks) {
+    let now = picked_ids(show)
+    let whole = show.clone_marks()
+    if whole.inputs != spans_of(now.inputs) { out.inputs = whole.inputs.clone() }
+    if whole.rules != spans_of(now.rules) { out.rules = whole.rules.clone() }
+    for row in whole.layers {
+        if !(show.scenes.any { scene => scene.id.value == row.owner }) { continue }
+        if row.used != spans_of(layers_in(now, row.owner)) { out.layers.push(row.clone()) }
+    }
+    for row in whole.items {
+        if !(show.inputs.any { input => input.id.value == row.owner }) { continue }
+        if !(now.items.any { one => one.0 == row.owner && one.1 >= row.top }) { out.items.push(row) }
+    }
+}
+
+/// The marks with what is there now, also if no command put it there.
+priv fn ShowState.clone_marks(show: ShowState) -> freemix.model.IdMarks {
+    let now = picked_ids(show)
+    let copy = ShowMarks { marks: show.id_marks.clone() }
+    for id in now.inputs { spans_add(mut copy.marks.inputs, id) }
+    for id in now.rules { spans_add(mut copy.marks.rules, id) }
+    copy.marks
+}
+
+priv struct ShowMarks { marks: freemix.model.IdMarks }

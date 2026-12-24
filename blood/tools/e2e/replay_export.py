@@ -7,6 +7,7 @@ from url_lib import server
 
 BIN, WORK = os.environ["FM_BIN"], os.environ["FM_WORK"]
 W, H, FPS, CELLS, CELL = 320, 180, 30, 20, 16
+RATE = (30, 1)
 CAMS = {101: 440, 102: 660, 103: 880}  # input: tone in Hz
 MUSIC, MUSIC_PEAK, TONE_PEAK = 2500, 0.5, 0.2
 TOKEN, OPERATOR = secrets.token_hex(32), secrets.token_hex(32)
@@ -38,7 +39,7 @@ def picture(cam, n):
     bits = [(n >> (CELLS - 1 - i)) & 1 for i in range(CELLS)]
     row = b"".join(bytes([235 if b else 16]) * CELL for b in bits)
     check4 = (n ^ n >> 4 ^ n >> 8 ^ n >> 12 ^ n >> 16) & 15
-    marks = [(check4 >> (3 - i)) & 1 for i in range(4)] + [1 if cam == c else 0 for c in CAMS] + [0] * (CELLS - 7)
+    marks = [(check4 >> (3 - i)) & 1 for i in range(4)] + [1 if cam == c else 0 for c in CAMS] + [0] * (CELLS - 4 - len(CAMS))
     low = b"".join(bytes([235 if b else 16]) * CELL for b in marks)
     return row * 90 + low * 90
 
@@ -48,11 +49,11 @@ def read_picture(raw):
         r = raw[y * W:(y + 1) * W]
         return [sum(r[i * CELL + 5:i * CELL + 11]) / 6 for i in range(CELLS)]
     a, b = cells(45), cells(135)
-    if any(70 < v < 185 for v in a + b[:7]):
+    if any(70 < v < 185 for v in a + b[:4 + len(CAMS)]):
         return None
     n = int("".join("1" if v > 128 else "0" for v in a), 2)
     c = int("".join("1" if v > 128 else "0" for v in b[:4]), 2)
-    cam = [k for k, v in zip(CAMS, b[4:7]) if v > 128]
+    cam = [k for k, v in zip(CAMS, b[4:4 + len(CAMS)]) if v > 128]
     return (cam[0], n) if len(cam) == 1 and c == (n ^ n >> 4 ^ n >> 8 ^ n >> 12 ^ n >> 16) & 15 else None
 
 
@@ -68,7 +69,7 @@ class Camera(threading.Thread):
     def __init__(self, cam):
         super().__init__(daemon=True)
         self.cam, self.off = cam, False
-        self.p = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "pipe:0",
+        self.p = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{W}x{H}", "-r", "%d/%d" % RATE, "-i", "pipe:0",
                                    "-re", "-f", "lavfi", "-i", f"aevalsrc={TONE_PEAK}*sin(2*PI*{CAMS[cam]}*t)|{TONE_PEAK}*sin(2*PI*{CAMS[cam]}*t):s=48000",
                                    "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "16", "-g", "15", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
                                    "-f", "flv", f"rtmp://127.0.0.1:1935/cam{cam}"], stdin=subprocess.PIPE, stderr=open(f"{WORK}/cam{cam}.log", "w"))
@@ -110,7 +111,7 @@ def build_show(bundle):
     subprocess.run([BIN + "/freemix-cli", "new", bundle], check=True, stdout=subprocess.DEVNULL)
     whole = json.load(open(bundle + "/project.json"))
     p = whole["project"]
-    rate = {"num": FPS, "den": 1}
+    rate = {"num": RATE[0], "den": RATE[1]}
     p["settings"]["frame_rate"] = rate
     p["settings"]["video"].update(dims={"width": W, "height": H}, rate=rate)
     row0 = next(i for i in p["inputs"] if i["id"]["value"] == 1)
@@ -397,13 +398,10 @@ def judge_records(d, m, ids, place, shown):
             again.append(nums[r["source"][0] - zero + int(k * r["speed"] / 100)])
     same = sum(a == b for a, b in zip(again, shown))
     check("the list and the files alone give the same reel, picture for picture", len(again) == len(shown) and same == len(shown), f"{same} of {len(shown)}")
-    try:
-        import opentimelineio as otio
-        t = otio.adapters.read_from_file(path + ".edl", "cmx_3600", rate=FPS) if os.path.exists(path + ".edl") else None
-        cut = [c for c in t.find_clips()]
-        check("OpenTimelineIO reads the list", [int(c.trimmed_range_in_parent().start_time.value) for c in cut] == [0, 60, 120], [c.name for c in cut])
-    except ImportError:
-        print("  opentimelineio is not installed: only the reader of this script judged the list")
+    import opentimelineio as otio
+    timeline = otio.adapters.read_from_file(path + ".edl", "cmx_3600", rate=FPS)
+    cut = list(timeline.find_clips())
+    check("OpenTimelineIO reads the list", [int(c.range_in_parent().start_time.value) for c in cut] == [0, 60, 120] and [len(c.markers) for c in cut] == [1, 1, 1], [c.name for c in cut])
 
 
 def read_edl(text):
@@ -518,8 +516,13 @@ def main():
         m = b.session()
         time.sleep(15)
         ids, place, reel = reel_case(b, m)
-        r = capture(b, m, 240, 60, [101, 103])
-        check("without a stated delay a direct recording is refused", r.returncode != 0 and "--direct-delay" in r.stderr, r.stderr.strip()[-160:])
+        # replay_direct.sh has the cases that stay refused.
+        own = compare(b, m, 240, None, "own")
+        loose = next(e for e in b.status()["events"] if e["name"] == "own").get("loose") or [{"frames": 0}]
+        # Its place is where the show had camera 103, and the show may have two cameras some frames apart.
+        # replay_direct.sh compares each input with itself, within the stated bound.
+        most = loose[0]["frames"] + 3
+        check("without a stated delay the daemon finds a direct recording's place by itself", own and loose[0]["frames"] and max(map(abs, own)) <= most, f"{min(own, default='-')}..{max(own, default='-')} frames from camera 101, at most {most}")
         agent_refusals(b)
         # What an operator does with a clap: show one moment from both cameras, and count the frames between them.
         late = waits(b, m)

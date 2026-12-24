@@ -247,6 +247,23 @@ priv fn admits(s: LoopState, kind: Kind, config: Config) -> bool {
     open < std.num.max(config.max_connections / 2, 1u64)
 }
 
+/// How long a client may keep a connection that others wait for before it has
+/// said who it is. Programs on this machine send their token at once.
+priv const NAMELESS_MS: u64 = 250
+
+/// The connection that has gone longest without a session, if long enough. A
+/// vMix client never has a name; those are bounded by `admits`.
+priv fn oldest_nameless(s: LoopState, now: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.peers.len() {
+        if s.peers[i].kind == .Vmix || link_session(s.peers[i].link) is .Some(_) { continue }
+        if now.saturating_sub(s.peers[i].started) < NAMELESS_MS { continue }
+        let older = match found { .Some(j) => s.peers[i].started < s.peers[j].started, .None => true }
+        if older { found = .Some(i) }
+    }
+    found
+}
+
 priv fn open_all(mut s: LoopState, config: Config) -> Ports needs { std.sys.Net } fails { OpenError } {
     if s.listeners.len() > 0 { return s.ports }
     let p = config.ports
@@ -286,10 +303,16 @@ priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
     if s.listeners.len() == 0 && s.webs.len() == 0 { return 0 }
     for listener in s.listeners {
         for _ in 0..4 {
-            // A control client waits in the queue of the listener until a
-            // connection is free: hung up on, it could not tell why.
-            if listener.kind == .Control && !admits(s, listener.kind, config) { break }
+            // A client waits in the queue of the listener, which is short, unread
+            // and unanswered, until a connection is free. Hung up on, a control
+            // client could not tell why, and Companion's vMix module would lose
+            // the answer to its first `XML`, without which it never asks again.
+            // Its turn comes at once if a control client holds one without a name.
+            let full = listener.kind is .Control | .Vmix && !admits(s, listener.kind, config)
+            let nameless: Option<u64> = if full && listener.kind == .Control { oldest_nameless(s, now) } else { .None }
+            if full && nameless is .None { break }
             let .Some(raw) = accept_socket(listener.raw) else { break }
+            if nameless is .Some(i) && s.peers.try_remove(i) is .Some(peer) { release(peer, peer.reason) }
             if admits(s, listener.kind, config) {
                 s.peers.push(new_peer(raw, listener.kind, config.max_pending_bytes, now))
             } else {

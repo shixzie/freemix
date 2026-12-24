@@ -43,7 +43,7 @@ def run(browser, held):
     # A refused sign-in is a page as well.
     door.sign_in_wrong(probe.url + "/operator?lang=en")
     look(door, "refused sign-in")
-    paths = ["/room", "/operator", "/titles", "/titles?input=%d" % probe.title, "/mixer", "/mixer/buses", "/inputs", "/status", "/whoami", "/tally", "/tally/1", "/tally/2", "/tally/1?plain=1", "/replay"]
+    paths = ["/room", "/operator", "/titles", "/titles?input=%d" % probe.title, "/mixer", "/mixer/buses", "/inputs", "/status", "/whoami", "/tally", "/tally/1", "/tally/2", "/tally/1?plain=1", "/replay", "/presenter", "/listen"]
     for role in ("viewer", "graphics", "operator"):
         page = browser.page(browser.context(), *((390, 844) if role != "operator" else (1280, 900)), role != "operator")
         probe.enter(page, probe.url + "/whoami?lang=en", role)

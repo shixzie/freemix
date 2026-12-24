@@ -602,6 +602,7 @@ priv fn helper_environment(mut s: Isolate, settings: BrowserSettings) -> Vec<str
     if !settings.space.is_empty() { env.push("${BROWSER_ENV_SPACE}=${settings.space}") }
     if settings.engine is .Some(path) { env.push("${BROWSER_ENV_ENGINE}=${path}") }
     if settings.bare { env.push("${BROWSER_ENV_SANDBOX}=off") }
+    env.push("${BROWSER_ENV_HOSTS}=${lookup_hosts_text(s.grant)}")
     if s.grant.keep { env.push("${BROWSER_ENV_PROFILE}=${if s.wipe { "renew" } else { "keep" }}") }
     s.wipe = false
     env

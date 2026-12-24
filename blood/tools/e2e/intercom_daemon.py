@@ -59,6 +59,7 @@ class Operator(threading.Thread):
         self.f = self.s.makefile("rb")
         self.n, self.lease, self.key, self.frame, self.level = 0, None, 0, 0, 0.0
         self.on, self.sent, self.first, self.lock, self.why = True, 0, None, threading.Lock(), None
+        self.slow = []   # when each block was with the daemon, and how late
         self.s.sendall(("Bearer %s\n" % studio.keys["OPERATOR"]).encode())
         self.say({"Handshake": {"0": {"protocol": VERSION, "build": "0.1.0", "client_type": "Studio", "desired_role": "Operator", "resume_cursor": None}}})
         status = self.ask("Status")["Status"]["0"]
@@ -89,6 +90,9 @@ class Operator(threading.Thread):
                         raise Failed("refused: %s for %s" % (answer["answer"], str(action)[:200]))
                     return answer["answer"]
 
+    def lateness(self, since):
+        return "the operator's blocks were %.0f ms late at most" % max((1000 * late for now, late in list(self.slow) if now >= since), default=-1)
+
     def talk(self, channel, on):
         status = self.ask({"TalkChannel": {"lease": self.lease, "channel": channel, "on": on}})["Status"]["0"]
         self.key = status["key"]
@@ -108,6 +112,7 @@ class Operator(threading.Thread):
                 self.ask({"Exchange": {"lease": self.lease, "key": self.key, "sound": {"first_frame": self.frame, "pcm": base64.urlsafe_b64encode(pcm).decode().rstrip("=")}}})
                 self.frame += 960
                 blocks += 1
+                self.slow.append((time.time(), time.monotonic() - begin - (blocks - 1) * 0.02))
         except (Failed, OSError, ValueError) as e:
             self.why = str(e)
 
@@ -155,6 +160,12 @@ class Listener(threading.Thread):
     def level(self, hz):
         return tone(self.last(0.2), hz)
 
+    def steady(self):
+        """The level of a steady tone in the newest 25 packets, and how many are not at it."""
+        levels = [loud([v / 32768 for v in p]) for _, _, p in self.packets[-25:]]
+        usual = sorted(levels)[len(levels) // 2]
+        return usual, sum(abs(v - usual) > usual * 0.05 for v in levels)
+
     def loud(self):
         """The amplitude of the only tone there is, from its power: a gap shows, and the correction of the microphone's
         clock, which moves the tone by a hertz or two, does not matter."""
@@ -168,6 +179,67 @@ class Listener(threading.Thread):
                     if abs(v) > 1500:
                         return now, i
         return None
+
+
+class Loudspeaker(threading.Thread):
+    """A sound device of its own, and what comes out of it. Each part has the time at which it was heard."""
+    def __init__(self, name):
+        super().__init__(daemon=True)
+        self.name_, self.on, self.parts = name, True, []
+        subprocess.run(["pactl", "load-module", "module-null-sink", "sink_name=" + name, "rate=48000", "channels=2"], check=True, stdout=subprocess.DEVNULL)
+        self.child = subprocess.Popen(["parec", "--raw", "--format=s16le", "--rate=48000", "--channels=1", "--latency-msec=10", "--device=%s.monitor" % name], stdout=subprocess.PIPE)
+        self.start()
+
+    def run(self):
+        while self.on:
+            got = self.child.stdout.read(960)
+            if len(got) < 960:
+                return
+            self.parts.append((time.time(), struct.unpack("<480h", got)))
+
+    def last(self, seconds):
+        return [v / 32768 for _, p in self.parts[-int(seconds * 100):] for v in p]
+
+    def level(self, hz):
+        return tone(self.last(0.3), hz) if len(self.parts) > 60 else 0.0
+
+    def quiet(self, seconds=0.5):
+        """Only sound that was recorded can be quiet."""
+        rows = self.last(seconds)
+        return len(rows) >= int(seconds * 48000) and max(map(abs, rows)) < 0.001
+
+    def onset(self, since):
+        return next((now for now, p in self.parts if now >= since and max(map(abs, p)) > 1500), None)
+
+    def dropouts(self, start, end):
+        """Tenths of a second, of a steady tone, that are not at the level of the others."""
+        rows = [v / 32768 for now, p in self.parts if start <= now <= end for v in p]
+        levels = [loud(rows[i:i + 4800]) for i in range(0, len(rows) - 4800, 4800)]
+        usual = sorted(levels)[len(levels) // 2]
+        return usual, sum(abs(v - usual) > usual * 0.05 for v in levels), len(levels)
+
+    def close(self):
+        self.on = False
+        self.child.kill()
+        self.child.wait()
+
+
+class Browsing:
+    """Somebody with a viewer's key and the listening page in a Chromium with a loudspeaker of its own."""
+    def __init__(self, studio, held):
+        self.ear = Loudspeaker("fm_page")
+        held.append(self.ear.close)
+        os.environ["PULSE_SINK"] = "fm_page"
+        # As for a visitor: sound only after a press.
+        self.browser = web_cdp.Browser("listener", studio.ca)
+        del os.environ["PULSE_SINK"]
+        held.append(self.browser.close)
+        self.page = self.browser.page(self.browser.context())
+        self.page.sign_in("https://%s:%d/listen" % (HOST, studio.web), studio.keys["VIEWER"])
+
+    def says(self):
+        return self.page.run("[document.getElementById('listen').dataset.link,document.getElementById('say').textContent,"
+                             "[...document.getElementById('channel').options].map(o=>o.textContent).join('|')]")
 
 
 def http_link(studio):
@@ -258,6 +330,18 @@ def show(held):
     private.head = {}
     check("and nothing does without a key", private.get("/api/monitor/intercom")[0] == 401 and private.get("/api/monitor/intercom?channel=1")[0] == 401)
     listener.start()
+    reader = Browsing(studio, held)
+    check("the listening page offers the marked channel only", reader.says() == ["off", "", "1 \u00b7 Cameras"], reader.says())
+    ic("talk", 1, 5)
+    wait("Ana talks", 5, lambda: listener.level(ANA) > 0.02, 0.05)
+    time.sleep(1)
+    wait("its loudspeaker is recorded", 10, lambda: len(reader.ear.parts) >= 100, 0.05)
+    time.sleep(1)
+    check("the page is silent until somebody presses Listen", reader.ear.quiet(1))
+    reader.page.press("#start")
+    wait("then Ana is heard from its loudspeaker", 5, lambda: reader.ear.level(ANA) > 0.02, 0.05)
+    ic("end", 1, 5)
+    wait("and no longer when her key goes up", 3, reader.ear.quiet, 0.05)
 
     for g in guests:
         only(g, (), "nobody talks: %s hears nothing" % g.name)
@@ -306,22 +390,46 @@ def show(held):
     only(cy, (), "and Cy does not")
     came = listener.onset(since)
     check("the page has the operator's voice within 250 ms", came and 0 < came[0] - desk.first < 0.25, "%.0f ms from the microphone's first sample to the page" % ((came[0] - desk.first) * 1000) if came else "never")
-    full = listener.loud()
-    check("at its own level", abs(20 * math.log10(full / 0.25)) < 0.2, "%.4f for 0.25" % full)
+    heard = reader.ear.onset(since)
+    check("and it comes out of the listening page's loudspeaker within 400 ms", heard and 0 < heard - desk.first < 0.4, "%.0f ms from the microphone's first sample" % ((heard - desk.first) * 1000) if heard else "never")
+    time.sleep(3)
+    usual, holes, parts = reader.ear.dropouts(time.time() - 3, time.time())
+    check("at the same level and without holes", abs(20 * math.log10(usual / 0.25)) < 0.3 and holes <= 1, "%.4f for 0.25, %d of %d tenths differ" % (usual, holes, parts))
+    since = time.time() - 1
+    full, holes = listener.steady()
+    check("at its own level", abs(20 * math.log10(full / 0.25)) < 0.1 and holes <= 1, "%.4f for 0.25, %d packets differ, %s" % (full, holes, desk.lateness(since)))
     ic("set", 1, "talk-db=-6")
     time.sleep(1)
-    low = listener.loud()
-    check("6 dB down when the channel says so", abs(20 * math.log10(low / full) + 6) < 0.1, "%.2f dB" % (20 * math.log10(low / full)))
+    low, holes = listener.steady()
+    check("6 dB down when the channel says so", abs(20 * math.log10(low / full) + 6) < 0.1 and holes <= 1, "%.2f dB, %d packets differ, %s" % (20 * math.log10(low / full), holes, desk.lateness(since)))
     alone = now()
     time.sleep(3)
     alone = alone, now()
     check("the page lost no packet", listener.lost == 0 and listener.why is None and len(listener.packets) > 500, "%d packets, %s" % (len(listener.packets), listener.why))
 
+    # The operator goes over to the channel that is not for pages, and is heard there by the guest on it.
+    ic("hear", 2, 7)
+    desk.talk(1, False)
+    desk.talk(2, True)
+    only(cy, ("the operator",), "the operator talks on the unmarked channel: Cy, on it, hears it")
+    time.sleep(1)
+    check("the listening page does not", reader.ear.quiet(1) and reader.says()[0] == "live" and reader.says()[2] == "1 \u00b7 Cameras", reader.says())
+    check("nor can it ask for that channel", reader.page.run("fetch('/listen/sound?channel=2&after=0').then(r=>r.status)") == 404)
+    desk.talk(2, False)
+    ic("unhear", 2, 7)
+    desk.talk(1, True)
+    wait("back on the marked channel the page hears it again", 4, lambda: reader.ear.level(OPERATOR) > 0.02, 0.05)
+
     # The mark is taken away while a page listens.
     ic("set", 1, "page=off")
+    wait("the listening page falls silent and says why", 4, lambda: reader.ear.quiet(0.3) and reader.says()[0] == "lost" and "No channel" in reader.says()[1], 0.05)
     wait("the page is shut out at once", 1, lambda: listener.status == 404, 0.02)
     ic("set", 1, "page=on")
     wait("and let in again", 1, lambda: listener.status in (200, 204), 0.02)
+    wait("the listening page goes on by itself", 6, lambda: reader.ear.level(OPERATOR) > 0.02, 0.05)
+    reader.page.press("#start")
+    wait("until Stop is pressed", 2, reader.ear.quiet, 0.05)
+    reader.page.clean("the listening page", faults=True)
     # A session that is gone holds no key down.
     desk.on = False
     desk.join(3)

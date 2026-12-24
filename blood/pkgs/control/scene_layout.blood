@@ -74,13 +74,17 @@ priv fn saved_scene_effects(effects: Vec<freemix.protocol.WireLayerEffect>) -> V
     effects.map { e => freemix.model.LayerEffect { name: e.name.clone(), parameters: e.parameters.clone() } }
 }
 
+priv fn saved_scene_source(source: freemix.protocol.WireLayerSource) -> freemix.model.SourceRef {
+    match source {
+        .Input { input } => .Input { id: freemix.types.InputId { value: input.value } },
+        .Scene { scene } => .Scene { id: saved_scene_id(scene) },
+    }
+}
+
 priv fn saved_scene_layer(l: freemix.protocol.WireSceneLayer) -> freemix.model.Layer {
     freemix.model.Layer {
         id: saved_scene_layer_id(l.id), name: l.name.clone(), enabled: l.enabled, opacity: l.opacity, z_order: l.z_order,
-        source: match l.source {
-            .Input { input } => .Input { id: freemix.types.InputId { value: input.value } },
-            .Scene { scene } => .Scene { id: saved_scene_id(scene) },
-        },
+        source: saved_scene_source(l.source),
         geometry: saved_scene_geometry(l.geometry), crop: saved_scene_crop(l.crop), mask: saved_scene_mask(l.mask), key: saved_scene_key(l.key),
         matte: saved_scene_matte(l.matte),
         effects: saved_scene_effects(l.effects),
@@ -110,6 +114,7 @@ pub fn scene_plan(edit: freemix.protocol.SceneEdit) -> Result<ControlCommandPlan
                 .Key { key } => .Key { key: saved_scene_key(key) },
                 .Matte { matte } => .Matte { matte: saved_scene_matte(matte) },
                 .Effects { effects } => .Effects { effects: saved_scene_effects(effects) },
+                .Source { source } => .Source { source: saved_scene_source(source) },
             }
             .EditSceneLayer { edit: freemix.engine.SceneLayerEdit { scene, layer: saved_scene_layer_id(layer), change, continues, gesture } }
         },
@@ -188,6 +193,13 @@ priv fn public_scene_effects(effects: Vec<freemix.model.LayerEffect>) -> Vec<fre
     effects.map { e => freemix.protocol.WireLayerEffect { name: e.name.clone(), parameters: e.parameters.clone() } }
 }
 
+priv fn public_scene_source(source: freemix.model.SourceRef) -> freemix.protocol.WireLayerSource {
+    match source {
+        .Input { id } => .Input { input: snapshot_wire_input(id) },
+        .Scene { id } => .Scene { scene: public_scene_id(id) },
+    }
+}
+
 priv fn public_scene_layer(l: freemix.model.Layer) -> Option<freemix.protocol.WireSceneLayer> {
     let id = public_scene_layer_id(l.id)?
     let geometry = public_scene_geometry(l.geometry)?
@@ -195,10 +207,7 @@ priv fn public_scene_layer(l: freemix.model.Layer) -> Option<freemix.protocol.Wi
     if l.matte is .Some(m) { matte = .Some(public_scene_matte(m)?) }
     .Some(freemix.protocol.WireSceneLayer {
         id, name: public_scene_name(l.name, "Layer"), enabled: l.enabled, opacity: l.opacity, z_order: l.z_order,
-        source: match l.source {
-            .Input { id: input } => .Input { input: snapshot_wire_input(input) },
-            .Scene { id: scene } => .Scene { scene: public_scene_id(scene) },
-        },
+        source: public_scene_source(l.source),
         geometry, crop: public_scene_crop(l.crop), mask: public_scene_mask(l.mask), key: public_scene_key(l.key),
         matte: move matte, effects: public_scene_effects(l.effects),
     })
@@ -216,8 +225,10 @@ pub fn scene_layout_from_engine(scene: freemix.types.SceneId, layout: freemix.en
     let layers: Vec<freemix.protocol.WireSceneLayer> = []
     for layer in layout.layers { layers.push(public_scene_layer(layer)?) }
     try {
-        .Some(freemix.protocol.SceneLayout.pack(public_scene_id(scene), layout.width.to_u32(), layout.height.to_u32(),
-            public_scene_flatten(layout.flatten), layers)?)
+        let out = freemix.protocol.SceneLayout.pack(public_scene_id(scene), layout.width.to_u32(), layout.height.to_u32(),
+            public_scene_flatten(layout.flatten), layers)?
+        out.top_layer = std.num.min<u64>(layout.top_layer, std.u32.MAX.to_u64()).to_u32()
+        .Some(out)
     } catch { _ => .None }
 }
 
@@ -243,6 +254,7 @@ pub fn scene_edit_from_engine(edit: freemix.engine.SceneLayerEdit) -> Option<fre
         .Matte { matte: .Some(m) } => .Matte { matte: .Some(public_scene_matte(m)?) },
         .Matte { matte: .None } => .Matte { matte: .None },
         .Effects { effects } => .Effects { effects: public_scene_effects(effects) },
+        .Source { source } => .Source { source: public_scene_source(source) },
     }
     let out = freemix.protocol.SceneEdit { scene: public_scene_id(edit.scene),
         operation: .Layer { layer, change, continues: edit.continues, gesture: edit.gesture } }

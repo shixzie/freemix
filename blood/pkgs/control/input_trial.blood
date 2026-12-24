@@ -1,6 +1,6 @@
 namespace freemix.control
 
-// Commands whose contents are read while the core is locked: edits of a title design, playlists and
+// Commands whose contents are read while the core is locked: edits of a title design, playlists, scripts and
 // WebAssembly modules. A host may have a child process read them first, since a parser that traps ends the
 // whole daemon. This names what there is to read, and refuses the command if that reading went wrong.
 
@@ -10,6 +10,9 @@ pub enum TrialInput {
     TitleEdit { text: str }
     Playlist { text: str }
     Module { bytes: Vec<u8> }
+    /// The text of a script. `module` is the file it stands for, if saving the script would read that file:
+    /// any import can have put it into the project.
+    Script { source: str, module: Vec<u8> }
 }
 
 @derive(Eq)
@@ -42,16 +45,21 @@ pub fn ControlCore.offer_input_fault(mut core: ControlCore, fault: Option<InputF
 /// None for a command that reads nothing of the sort, or that is answered before anything is read: it
 /// lacks the right or the revision, or has its answer already.
 pub fn ControlCore.input_trial(core: ControlCore, caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage)
-    -> Option<InputTrial> {
+    -> Option<InputTrial> needs { freemix.persistence.ProjectPersistence } {
     match message {
         .Command(cmd) => {
-            if cmd.expected_revision != .Some(core.revision()) { return .None }
+            // The text of a script is read before its revision is looked at.
+            if cmd.expected_revision != .Some(core.revision()) && !(cmd.payload is .SetScript { .. }) { return .None }
             let input = match cmd.payload {
                 .TitleDesign { operation } if design_access(caller).is_ok() => title_edit_trial(core, operation)?,
                 .ListEdit { operation } if operation.allowed(caller.role, caller.web) => {
                     let .ImportM3u { text, .. } = operation.operation else { return .None }
                     if text.len() > freemix.engine.MAX_LIST_M3U_BYTES { return .None }
                     TrialInput.Playlist { text: text.clone() }
+                },
+                .SetScript { spec, .. } if freemix.protocol.script_desk_reads_text(caller.role, caller.web) => {
+                    if !freemix.script.script_source_is_valid(spec.source) { return .None }
+                    TrialInput.Script { source: spec.source.clone(), module: unread_module(core, spec.source) }
                 },
                 _ => return .None,
             }

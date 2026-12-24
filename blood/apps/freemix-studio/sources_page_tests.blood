@@ -1,0 +1,243 @@
+namespace freemix_studio_main
+
+// The Admitted Sources page over the scripted in-memory transport. There is no
+// daemon, device or window. `td_*` are the daemon's records.
+
+priv struct AmRig { link: SourcesLink, page: SourcesMount = SourcesMount {}, status: freemix.protocol.AdmissionMessage, now: u64 = 1_000 }
+
+priv fn amt_row(id: u64, state: str, reason: str = "") -> freemix.protocol.AdmissionRow {
+    freemix.protocol.AdmissionRow { id, name: "Truck ${id}", kind: "network", state: state.clone(), reason: reason.clone(),
+        source: .Some(.Network { endpoint: "srt://10.0.0.${id}:9000", login: "", listener: false, retries: 0 }) }
+}
+
+priv fn amt_rows(r: AmRig) -> Vec<freemix.protocol.AdmissionRow> { if r.page.data.status is .Some(status) { status.rows.clone() } else { [] } }
+
+priv fn amt_form(kind: str, target: str, extra: str, second: str, options: u64) -> Result<freemix.protocol.AdmissionSource, freemix.ui.GuideText> {
+    sources_form(SourcesPageState { kind: kind.clone(), name: "A", target: target.clone(), extra: extra.clone(), second: second.clone(), options })
+}
+
+priv fn amt_pass(mut r: AmRig) needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError } {
+    r.now += 250
+    sources_link_step(mut r.link, td_target()?, r.now)
+    if r.link.changed {
+        sources_mount_take(mut r.page, sources_link_frame(r.link))
+        r.link.changed = false
+        r.link.answers = []
+    }
+    sources_sync(mut r.page.state, r.page.data, r.now)
+}
+
+priv fn amt_reply(r: AmRig, id: str, from: u32, changed: Option<u64> = .None) needs { freemix.client.ClientTransport } fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let page = freemix.protocol.AdmissionMessage { request_id: id.clone(), from, total: r.status.rows.len().to_u32(), rows: [], changed, ..r.status.clone() }
+    for i in 0..r.status.rows.len() {
+        let one = if changed is .Some(made) { r.status.rows[i].id == made } else { i >= from.to_u64() }
+        if one && page.rows.len() < 2 { page.rows.push(r.status.rows[i].clone()) }
+    }
+    td_inject(.Admission(page))?
+}
+
+// Answers every read, two rows at a time. What else was sent is returned.
+priv fn amt_serve(mut r: AmRig) -> Vec<freemix.protocol.AdmissionRequest> needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let out: Vec<freemix.protocol.AdmissionRequest> = []
+    for _ in 0..16 {
+        amt_pass(mut r)?
+        for message in td_sent()? {
+            let .AdmissionRequest(ask) = message else { continue }
+            if ask.action is .List { from } { amt_reply(r, ask.request_id, from)? } else { out.push(ask.clone()) }
+        }
+    }
+    amt_pass(mut r)?
+    out
+}
+
+priv fn amt_open(role: freemix.protocol.Role) -> AmRig needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = AmRig { link: new_sources_link("run1"), status: freemix.protocol.AdmissionMessage { server: td_server(), request_id: "r", version: "v1", file: "saved" } }
+    r.link.session.scrub = false
+    sources_link_job(mut r.link, .Show { visible: true }, r.now)
+    amt_pass(mut r)?
+    td_hello(role)?
+    let _ = amt_serve(mut r)?
+    move r
+}
+
+priv fn amt_press(mut r: AmRig, tag: i64) -> bool needs { freemix.client.ClientTransport } {
+    let epoch = r.page.data.epoch
+    let .Some(order) = sources_press(mut r.page.state, r.page.data, tag, r.now) else { return false }
+    sources_link_job(mut r.link, .Send { epoch, order: move order }, r.now)
+    true
+}
+
+priv fn amt_fill(mut r: AmRig, kind: str, target: str, extra: str = "", second: str = "", options: u64 = 0) {
+    sources_kind(mut r.page.state, kind)
+    r.page.state.name = "Truck 1"
+    r.page.state.target = target.clone()
+    r.page.state.extra = extra.clone()
+    r.page.state.second = second.clone()
+    r.page.state.options = options
+}
+
+test "admitted sources: Studio's Admin admits one, hears when it is ready and the address leaves the form" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = amt_open(.Admin)?
+        assert sources_mount_reported(r.page) && sources_line(r.page.state, r.page.data).en == "Nothing is admitted yet."
+        assert !amt_press(mut r, AM_ADMIT) && r.page.state.note.en.contains("Enter a name")
+        amt_fill(mut r, "network", " srt://10.0.0.1:9000 ", "van", "5", 1)
+        assert amt_press(mut r, AM_ADMIT) && !amt_press(mut r, AM_ADMIT)
+        let sent = amt_serve(mut r)?
+        assert sent.len() == 1 && sent[0].action == .Admit { version: "v1", name: "Truck 1", source: .Network { endpoint: "srt://10.0.0.1:9000", login: "van", listener: true, retries: 5 } }
+        r.status.version = "v2"
+        r.status.file = "writing"
+        r.status.rows = [amt_row(1, "checking")]
+        amt_reply(r, sent[0].request_id, 0, .Some(1))?
+        assert amt_serve(mut r)?.is_empty()
+        assert r.page.state.note.en == "The server looks at the source." && r.page.state.target.contains("10.0.0.1") && !amt_press(mut r, AM_ADMIT)
+        r.status.file = "saved"
+        r.status.rows = [amt_row(1, "ready")]
+        assert amt_serve(mut r)?.is_empty()
+        assert r.page.state.note.en.starts_with("Admitted as number 1.") && r.page.state.note.es.contains("número 1") && r.page.state.target.is_empty()
+        assert sources_line(r.page.state, r.page.data).en == "1 of 64 sources admitted for this show."
+        assert sources_title(amt_rows(r)[0], .Es) == "1.  Truck 1  ·  Señal de red  ·  lista"
+        assert sources_detail(r.page.state, r.page.data) == ("srt://10.0.0.1:9000", freemix.ui.guide_text("No input uses it. Number 1 on the Inputs page.", "Ninguna entrada la usa. Es el número 1 en la página Entradas."))
+    }
+}
+
+test "admitted sources: what the server refuses is said in its own words, and the form stays" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = amt_open(.Admin)?
+        r.status.rows = [amt_row(3, "ready")]
+        let _ = amt_serve(mut r)?
+        for (code, said, es) in [("conflict", "admission 3 already has this name", "La admisión 3 ya tiene este nombre."), ("forbidden", "only this station's own Admin can admit a source", "Solo el Admin de esta estación puede admitir una fuente."),
+            ("admissions_changed", "the admissions changed first; read them again", "Las admisiones cambiaron antes; vuelve a leerlas."), ("resource_exhausted", "this station already holds 64 admissions for this show", "Esta estación ya tiene 64 admisiones para este programa.")] {
+            amt_fill(mut r, "files", "/media/today")
+            assert amt_press(mut r, AM_ADMIT)
+            let sent = amt_serve(mut r)?
+            assert sent.len() == 1
+            td_answer(.Rejected { id: sent[0].request_id.clone(), code: code.clone(), message: said.clone(), fields: [], current_revision: 5, retryable: false, reason: .None })?
+            assert amt_serve(mut r)?.is_empty()
+            let note = r.page.state.note.clone()
+            assert std.text.ascii_lower_str(note.en) == "${std.text.ascii_lower_str(said)}." && note.es == es && r.page.state.target == "/media/today"
+        }
+        // Taken, and then not usable: the reason is that of `source list`.
+        assert amt_press(mut r, AM_ADMIT)
+        let sent = amt_serve(mut r)?
+        r.status.version = "v2"
+        r.status.rows.push(amt_row(4, "failed", "this path is outside the folders that the daemon was started with"))
+        amt_reply(r, sent[0].request_id, 0, .Some(4))?
+        assert amt_serve(mut r)?.is_empty()
+        assert r.page.state.note.en == "Not admitted. This path is outside the folders that the daemon was started with. Revoke number 4 before you try again."
+        assert r.page.state.note.es.contains("está fuera de las carpetas") && r.page.state.target == "/media/today" && r.page.state.chosen == 4
+    }
+}
+
+test "admitted sources: revoking takes two presses, names the list it was made on, and is never sent again" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = amt_open(.Admin)?
+        // Five rows come in three answers.
+        for id in 1..=5u64 { r.status.rows.push(amt_row(id, "ready")) }
+        r.status.rows[1].inputs = [24, 25]
+        r.status.version = "v5"
+        let _ = amt_serve(mut r)?
+        assert amt_rows(r).len() == 5
+        r.page.state.chosen = 2
+        assert sources_detail(r.page.state, r.page.data).1.en == "Used by input 24, 25."
+        assert !amt_press(mut r, AM_REVOKE) && r.page.state.note.en.contains("2 inputs")
+        // Another choice, or time, asks again.
+        r.page.state.chosen = 3
+        assert !amt_press(mut r, AM_REVOKE)
+        r.now += SOURCES_AGAIN_MS
+        assert !amt_press(mut r, AM_REVOKE) && amt_press(mut r, AM_REVOKE)
+        let sent = amt_serve(mut r)?
+        assert sent.len() == 1 && sent[0].action == .Revoke { version: "v5", admission: 3 }
+        // The connection breaks before the answer.
+        freemix.client.ClientTransport.reset()
+        amt_pass(mut r)?
+        assert !r.page.data.online && r.page.state.flight.is_none() && r.page.state.note.en.contains("lost")
+        for _ in 0..8 { amt_pass(mut r)? }
+        td_hello(.Admin)?
+        assert amt_serve(mut r)?.is_empty() && r.page.data.online && r.page.state.chosen != 0
+        assert amt_press(mut r, AM_CHECK)
+        let check = amt_serve(mut r)?
+        assert check.len() == 1 && check[0].action is .Check { version, .. } && version == "v5"
+        // No answer at all.
+        r.now += SOURCES_COMMAND_MS
+        assert amt_serve(mut r)?.is_empty() && r.page.state.note.en.contains("lost") && r.page.state.flight.is_none()
+    }
+}
+
+test "admitted sources: only an Admin has the form, and a daemon without a file says how to get one" {
+    for role in [freemix.protocol.Role.Operator, .Graphics] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let r = amt_open(role)?
+            r.status.rows = [freemix.protocol.AdmissionRow { source: .None, ..amt_row(1, "ready") }]
+            let _ = amt_serve(mut r)?
+            amt_fill(mut r, "files", "/media/today")
+            for tag in [AM_ADMIT, AM_REVOKE, AM_CHECK] { assert !amt_press(mut r, tag) && r.page.state.note.en == "Only this station's own Admin can admit a source." }
+            // The list, without what was admitted.
+            assert amt_rows(r).len() == 1 && sources_detail(r.page.state, r.page.data).0.is_empty()
+        }
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = amt_open(.Viewer)?
+        assert !r.page.data.online && sources_line(r.page.state, r.page.data).en.contains("role") && !amt_press(mut r, AM_ADMIT)
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = AmRig { link: new_sources_link("run2"), status: freemix.protocol.AdmissionMessage { server: td_server(), request_id: "r", version: "v1", file: "saved" } }
+        r.link.session.scrub = false
+        sources_link_job(mut r.link, .Show { visible: true }, r.now)
+        amt_pass(mut r)?
+        td_hello(.Admin)?
+        for _ in 0..4 {
+            amt_pass(mut r)?
+            for message in td_sent()? {
+                if message is .AdmissionRequest(ask) {
+                    td_answer(.Rejected { id: ask.request_id.clone(), code: "unavailable", message: "start the daemon with --admissions FILE to admit sources while it runs", fields: [], current_revision: 5, retryable: false, reason: .None })?
+                }
+            }
+        }
+        assert sources_line(r.page.state, r.page.data).en.starts_with("Start the daemon with --admissions FILE") && sources_line(r.page.state, r.page.data).es.contains("--admissions ARCHIVO")
+    }
+}
+
+test "admitted sources: every kind makes the source that the command line makes, and bad fields say what they need" {
+    assert amt_form("network", "rtsp://10.0.0.2/a", "", "", 0) == .Ok(.Network { endpoint: "rtsp://10.0.0.2/a", login: "", listener: false, retries: 0 })
+    assert amt_form("login", "/keys/van.json", "", "", 0) == .Ok(.Login { file: "/keys/van.json" })
+    assert amt_form("omt", "10.0.0.3:6400", "", "", 0) == .Ok(.Omt { address: "10.0.0.3:6400" })
+    assert amt_form("sender", "VAN (Cam 1)", "", "", 0) == .Ok(.OmtSender { sender: "VAN (Cam 1)", address: "" })
+    assert amt_form("camera", "cam-1", "1920x1080@30000/1001", "mic-2", 0) == .Ok(.Camera { key: "cam-1", width: 1920, height: 1080, rate_num: 30_000, rate_den: 1_001, microphone: "mic-2" })
+    assert amt_form("sound", "mic-2", "", "", 0) == .Ok(.Sound { key: "mic-2" })
+    assert amt_form("screen", "2", "30", "", 3) == .Ok(.Screen { screen: 2, window: "", fps: 30, cursor: true, audio: true })
+    assert amt_form("window", "Slides", "25", "", 1) == .Ok(.Screen { screen: 0, window: "Slides", fps: 25, cursor: true, audio: false })
+    assert amt_form("files", "/media/today", "", "", 0) == .Ok(.Files { path: "/media/today" })
+    for (kind, target, extra, second, need) in [("camera", "cam-1", "1080p", "", "1920x1080@30"), ("camera", "cam-1", "0x1@30", "", "1920x1080@30"), ("screen", "main", "30", "", "number of a display"),
+        ("window", "Slides", "0", "", "1 to 240"), ("network", "srt://a:1", "", "many", "0 to 10000")] {
+        assert amt_form(kind, target, extra, second, 0) is .Err(why) && why.en.contains(need) && why.es != why.en
+    }
+    // An address with a login in it is refused before it leaves, and not repeated.
+    let data = SourcesPageData { online: true, role: .Some(.Admin), current: true, status: .Some(freemix.protocol.AdmissionMessage { server: td_server(), request_id: "r", version: "v1", file: "saved" }) }
+    for bad in ["rtsp://me:secret@10.0.0.2/a", "https://h/a?key=secret", "srt://h:1#secret"] {
+        let s = SourcesPageState { name: "A", target: bad.clone() }
+        assert sources_press(mut s, data, AM_ADMIT, 1_000).is_none()
+        assert s.note.en.contains("carries no user name, password") && s.note.es.contains("contraseña") && !s.note.en.contains("secret")
+    }
+}
+
+test "admitted sources: the page has a tag, title, help and reason for every control in both languages" {
+    let actions = guide_actions()
+    for row in SOURCES_PAGE_IDS {
+        assert native_tag_page(row.1) == .Some(.Sources)
+        let .Some(found) = guide_tagged(actions, row.1) else { assert false; return }
+        assert found.0.id == row.0
+        if row.1 != AM_REFRESH { mpt_known(row.0, guide_sources_reason(SourcesMount {}, row.1)) }
+    }
+    let es = freemix.ui.guide_locale(.Es)
+    for row in sources_page_menu() { assert guide_menu_title(es, row.title, row.tag) != row.title }
+    assert guide_menu_title(es, "Admitted Sources", 0) == "Fuentes admitidas"
+    for kind in SOURCES_KINDS {
+        for text in [sources_kind_word(kind), sources_target_help(kind)] { assert !text.en.is_empty() && text.es != text.en }
+        let uses = sources_uses(kind)
+        assert sources_extra_help(kind).en.is_empty() == !(uses.0 || uses.1) && (sources_choices(kind).len() > 1) == uses.2
+    }
+    assert t_options(["--project", "a.freemix", "--sources"].to_vec())?.page == .Sources
+}

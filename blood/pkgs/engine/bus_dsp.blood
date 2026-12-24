@@ -12,6 +12,8 @@ pub struct BusDspEdit {
     /// 0 for Master, 1 through 7 for an aux bus.
     pub bus: u8
     pub change: StripDspChange
+    /// One of the project's own buses instead of `bus`, which is then 0.
+    pub project: Option<freemix.types.BusId> = .None
 }
 
 pub fn default_bus_dsp() -> Vec<freemix.model.StripDsp> {
@@ -30,16 +32,35 @@ pub fn loaded_bus_dsp(project: freemix.model.Project) -> Vec<freemix.model.Strip
 /// The rack a bus plays with. `None` for a bus there is not.
 pub fn ShowState.bus_rack(show: ShowState, bus: u8) -> Option<freemix.model.StripDsp> { show.bus_dsp.get_cloned(bus.to_u64()) }
 
+/// The rack of one of the project's own buses. Flat until it is edited, and
+/// `None` for a bus there is not.
+pub fn ShowState.project_bus_rack(show: ShowState, bus: freemix.types.BusId) -> Option<freemix.model.StripDsp> {
+    for row in show.buses { if row.bus == bus { return .Some(if row.dsp is .Some(dsp) { dsp.clone() } else { freemix.model.StripDsp {} }) } }
+    .None
+}
+
+priv fn edited_rack(show: ShowState, edit: BusDspEdit) -> Option<freemix.model.StripDsp> {
+    if edit.project is .Some(bus) { show.project_bus_rack(bus) } else { show.bus_rack(edit.bus) }
+}
+
 /// Checks an edit and changes nothing. Only the project's padlock holds it.
 pub fn check_bus_dsp(show: ShowState, edit: BusDspEdit) -> Result<StripDspOutcome, freemix.command.Rejection> {
     if show.project_locked { return .Err(reject_project_locked()) }
-    let .Some(old) = show.bus_rack(edit.bus) else {
-        return .Err(reject_invalid("bus", "unknown_bus", "choose Master or an aux bus, 1 through 7"))
+    let .Some(old) = edited_rack(show, edit) else {
+        return .Err(reject_invalid("bus", "unknown_bus", if edit.project.is_some() { "the project has no such bus" } else { "choose Master or an aux bus, 1 through 7" }))
     }
     if !dsp_plays(edit.change) { return .Err(reject_invalid("dsp", "out_of_range", "a processing value is out of range")) }
     let next = changed_dsp(old, edit.change)
     if (try next.validate()).is_err() {
         return .Err(reject_conflict("dsp", "saved_dsp_unsupported", "another stage has a value that cannot be saved; replace the whole rack"))
+    }
+    let flat = freemix.model.StripDsp {}
+    if edit.project is .Some(bus) && next != flat {
+        let others: u64 = 0
+        for row in show.buses { if row.bus != bus && row.dsp.is_some() { others += 1 } }
+        if others >= freemix.model.MAX_AUDIO_BUS_RACKS {
+            return .Err(reject_conflict("bus", "too_many_bus_racks", "${freemix.model.MAX_AUDIO_BUS_RACKS} project buses have processing already; reset one of them first"))
+        }
     }
     .Ok(StripDspOutcome { changed: next != old, dsp: move next })
 }
@@ -48,6 +69,12 @@ pub fn check_bus_dsp(show: ShowState, edit: BusDspEdit) -> Result<StripDspOutcom
 priv fn apply_bus_dsp(mut show: ShowState, edit: BusDspEdit, mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
     let outcome = check_bus_dsp(show, edit)?
     if !outcome.changed { return .Ok(()) }
+    if edit.project is .Some(bus) {
+        let flat = freemix.model.StripDsp {}
+        for row in mut show.buses { if row.bus == bus { row.dsp = if outcome.dsp == flat { .None } else { .Some(outcome.dsp.clone()) } } }
+        events.push(.ProjectBusDspChanged { bus })
+        return .Ok(())
+    }
     show.bus_dsp[edit.bus.to_u64()] = outcome.dsp.clone()
     events.push(.BusDspChanged { bus: edit.bus })
     .Ok(())
@@ -55,5 +82,5 @@ priv fn apply_bus_dsp(mut show: ShowState, edit: BusDspEdit, mut events: Vec<Eng
 
 /// The edit that takes `edit` back, from the show before it.
 priv fn bus_dsp_inverse(show: ShowState, edit: BusDspEdit) -> Option<BusDspEdit> {
-    .Some(BusDspEdit { bus: edit.bus, change: dsp_change_back(show.bus_rack(edit.bus)?, edit.change)? })
+    .Some(BusDspEdit { bus: edit.bus, change: dsp_change_back(edited_rack(show, edit)?, edit.change)?, project: edit.project })
 }

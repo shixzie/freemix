@@ -704,15 +704,15 @@ priv fn sample_messages() -> Vec<WireMessage> {
 
 test "protocol version constants and parse are exact" {
     assert PROTOCOL_MAJOR == 2
-    assert PROTOCOL_MINOR == 197
-    assert CURRENT_PROTOCOL_VERSION.major == 2 && CURRENT_PROTOCOL_VERSION.minor == 197
-    assert CURRENT_PROTOCOL_VERSION.text() == "2.197"
+    assert PROTOCOL_MINOR == 198
+    assert CURRENT_PROTOCOL_VERSION.major == 2 && CURRENT_PROTOCOL_VERSION.minor == 198
+    assert CURRENT_PROTOCOL_VERSION.text() == "2.198"
     assert CURRENT_PROTOCOL_VERSION.is_current()
-    assert ProtocolVersion.new(2, 196).is_current() == false
-    assert ProtocolVersion.parse("2.197") is .Some(v) && v.major == 2 && v.minor == 197
-    assert ProtocolVersion.parse("2.196") is .Some(v) && v.minor == 196
-    assert ProtocolVersion.parse("02.197") is .None
-    assert ProtocolVersion.parse("2.197.1") is .None
+    assert ProtocolVersion.new(2, 197).is_current() == false
+    assert ProtocolVersion.parse("2.198") is .Some(v) && v.major == 2 && v.minor == 198
+    assert ProtocolVersion.parse("2.197") is .Some(v) && v.minor == 197
+    assert ProtocolVersion.parse("02.198") is .None
+    assert ProtocolVersion.parse("2.198.1") is .None
     assert ProtocolVersion.parse("2.") is .None
     assert ProtocolVersion.parse("nope") is .None
 }
@@ -720,13 +720,13 @@ test "protocol version constants and parse are exact" {
 test "handshake accepts exact current version and refuses mismatches" {
     let ok = try { let _ = check_protocol_version(CURRENT_PROTOCOL_VERSION)?; true } catch { _ => false }
     assert ok
-    let refusal_ok = try { let _ = check_protocol_version(ProtocolVersion.new(2, 196))?; false } catch {
-        WireError.UnsupportedVersion { requested, expected } => requested.minor == 196 && expected == CURRENT_PROTOCOL_VERSION,
+    let refusal_ok = try { let _ = check_protocol_version(ProtocolVersion.new(2, 197))?; false } catch {
+        WireError.UnsupportedVersion { requested, expected } => requested.minor == 197 && expected == CURRENT_PROTOCOL_VERSION,
         _ => false,
     }
     assert refusal_ok
     let stale_request = HandshakeRequest {
-        protocol: ProtocolVersion.new(2, 196),
+        protocol: ProtocolVersion.new(2, 197),
         build: "test",
         client_type: .Studio,
         desired_role: .Operator,
@@ -742,7 +742,7 @@ test "handshake accepts exact current version and refuses mismatches" {
         _ => assert false,
     }
     let major_request = HandshakeRequest {
-        protocol: ProtocolVersion.new(3, 197),
+        protocol: ProtocolVersion.new(3, 198),
         build: "test",
         client_type: .Web,
         desired_role: .Viewer,
@@ -1301,7 +1301,7 @@ test "svg style health invariants reject out of order and expired entries" {
 
 test "decode errors expose stable structured codes" {
     let error = WireError.UnsupportedVersion {
-        requested: ProtocolVersion.new(2, 196),
+        requested: ProtocolVersion.new(2, 197),
         expected: CURRENT_PROTOCOL_VERSION,
     }
     let structured = WireError.to_structured(error)

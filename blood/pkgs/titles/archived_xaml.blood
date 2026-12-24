@@ -707,7 +707,7 @@ fn XamlImport.shadow(mut s: XamlImport, nodes: [XamlNode], index: u64, part: str
     }
     let depth = std.f64.clamp(xaml_number(e.value("ShadowDepth") ?? "5") ?? 5.0, 0.0, MAX_TEXT_SHADOW_OFFSET_PX.to_f64())
     // Degrees, counter-clockwise from the right.
-    let turn = std.f64.rem_euclid(xaml_number(e.value("Direction") ?? "315") ?? 315.0, 360.0) * std.f64.PI / 180.0
+    let turn = freemix.types.wrap_f64(xaml_number(e.value("Direction") ?? "315") ?? 315.0, 360.0) * std.f64.PI / 180.0
     let color = xaml_color(e.value("Color") ?? "Black") ?? COLOR_BLACK
     let opacity = xaml_number(e.value("Opacity") ?? "1") ?? 1.0
     s.lose(.Changed, part, "its shadow has no blur")

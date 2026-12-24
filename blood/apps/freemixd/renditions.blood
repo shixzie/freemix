@@ -4,7 +4,7 @@ namespace freemixd_main
 // one HLS output per rendition and a master playlist over them:
 //
 //   <dir>/index.m3u8        written here, only over renditions that really play
-//   <dir>/0/index.m3u8 ...  written by the encoders
+//   <dir>/0/index.m3u8 ...  written by `Sinks` from what the encoders cut
 //
 // Each media tick: `sync_renditions`, `rendition_pictures`, `feed_renditions`,
 // `Sinks.pump`, `poll_renditions`, `publish_renditions`.

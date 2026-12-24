@@ -210,6 +210,50 @@ priv fn relay_blue(r: RelayRig) -> u64 {
     999
 }
 
+test "relay return: the file names a node once and an output, and only its speaker gets that output" {
+    let text = relay_test_file("suite", RELAY_SECRET, ",\"returns\":[{\"node\":\"suite\",\"output\":1}]")
+    let launch = plan_relay(std.bytes.of_str(text).view_of(), relay_test_keys(), [])?
+    assert launch.returns.len() == 1 && launch.returns[0].node_id == "suite" && launch.returns[0].output == 1
+    for (rows, row) in [("{\"node\":\"other\",\"output\":1}", 1u64), ("{\"node\":\"suite\",\"output\":0}", 1), ("{\"node\":\"suite\",\"output\":1},{\"node\":\"suite\",\"output\":2}", 2)] {
+        let bad = relay_test_file("suite", RELAY_SECRET, ",\"returns\":[${rows}]")
+        assert (try plan_relay(std.bytes.of_str(bad).view_of(), relay_test_keys(), [])) is .Err(why) && why == RelayFileError.Return { row }
+    }
+    provide { MemoryRelay } { provide { freemix.capture_node.RelayGate.Table(launch.grants.clone()) } {
+        let project = relay_test_project()?
+        project.add_starter_outputs()
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let gone = plan_relay(std.bytes.of_str(text).view_of(), relay_test_keys(), [])?
+        gone.returns[0].output = 99
+        assert (try prepare_relay(.Some(gone), project, relay_test_grants(), mut frames)).is_err()
+        let show = freemix.engine.from_project(project)?
+        let host = prepare_relay(.Some(launch), project, relay_test_grants(), mut frames)?
+        let mixer = freemix.live_audio.LiveAudio.new(project, show)?
+        let config = freemix.capture_node.RelayNodeConfig {
+            studio: freemix.capture_node.BrokerEndpoint { host: "127.0.0.1", port: 9_480 }, node_id: "suite", node_name: "Suite", session_id: "user", token: RELAY_SECRET, speaker: true,
+        }
+        let node = freemix.capture_node.RelayNode.new(config, [])?
+        node.start()
+        let now = 1_000_000_000u64
+        let heard = 0u64
+        for _ in 0..30 {
+            now += 10_000_000
+            node.pump(now)
+            relay_poll(mut host, show.frame_rate, now)
+            let _ = mixer.render(show, [])?
+            feed_relay_returns(mut host, mixer, now)
+            node.pump(now)
+            for b in node.take_heard() { heard += b.samples.len() / 2 }
+        }
+        let .Some(status) = describe_relay(host) else { assert false; return }
+        assert heard > 0 && status.returns.len() == 1 && status.returns[0].hears && status.returns[0].blocks > 10 && status.returns[0].dropped == 0
+        assert !std.json.encode(status).contains("suite")
+        node.stop(now)
+        relay_poll(mut host, show.frame_rate, now + 10_000_000)
+        feed_relay_returns(mut host, mixer, now + 10_000_000)
+        assert describe_relay(host) is .Some(after) && !after.returns[0].hears
+    } }
+}
+
 test "relay host: the option and its file accept only loopback, digests and separate tokens" {
     let (rest, path) = take_relay_option(["serve", "--capture-relay", "/etc/relay.json", "a.freemix"].to_vec())?
     assert rest == ["serve", "a.freemix"].to_vec() && path == .Some("/etc/relay.json")

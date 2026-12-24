@@ -1,0 +1,48 @@
+namespace freemix.server
+
+pub struct PhoneRefusal { pub code: str, pub message: str }
+
+/// The host's telephone calls (IN-029). A service of its own and no part of `ProductionHost`, which
+/// web pages reach too: they never get calls, and need not carry them.
+pub service PhoneHost default PhoneHost.Off {
+    /// `None` when this daemon takes no telephone calls. The caller's right was checked.
+    fn ask(server: freemix.protocol.ServerIdentity, caller: freemix.ingress.CallerContext, request: freemix.protocol.PhoneRequest)
+        -> Option<Result<freemix.protocol.PhoneMessage, PhoneRefusal>>
+}
+
+pub layer PhoneHost.Off: PhoneHost {
+    fn ask(_server: freemix.protocol.ServerIdentity, _caller: freemix.ingress.CallerContext, _request: freemix.protocol.PhoneRequest)
+        -> Option<Result<freemix.protocol.PhoneMessage, PhoneRefusal>> { .None }
+}
+
+/// Telephone calls, for native sessions. Everybody signed in there may read; the rest takes an operator.
+priv fn dispatch_phones(mut core: ServerCore, index: u64, session: u64,
+    request: freemix.protocol.PhoneRequest, now_ms: u64) -> SubmitReport needs { PhoneHost } {
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session, outcome, false)
+    }
+    let .Some(caller) = desk_caller(core, index) else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    if caller.web || (request.action.changes() && !(caller.role is .Admin | .Operator)) {
+        return media_refusal(mut core, index, session, id, "permission_denied", "phone calls need an operator", now_ms)
+    }
+    let .Some(server) = core.sessions[index].server else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no show", now_ms)
+    }
+    let .Some(answer) = PhoneHost.ask(server, caller, request) else {
+        return refuse_unsupported(mut core, index, session, .Some(id.clone()), now_ms)
+    }
+    match answer {
+        .Ok(message) => {
+            if message.request_id != id || message.server != server || enqueue_server_message_at(mut core, index, .Phones(message), now_ms) is .InvalidMessage {
+                return media_refusal(mut core, index, session, id, "internal", "invalid phone answer", now_ms)
+            }
+        },
+        .Err(why) => {
+            let _ = enqueue_command_result_at(mut core, index, rejected_command_result(id, why.code, why.message, 0, false, .None), now_ms)
+        },
+    }
+    dispatch_report(core, session, .Handled, true)
+}

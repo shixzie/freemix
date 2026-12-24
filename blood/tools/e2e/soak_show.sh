@@ -5,17 +5,21 @@
 # more, and 60 GiB of disk at 720p, 140 for two hours; it stops cleanly below SOAK_DISK_FLOOR_GIB (15).
 #   SOAK_SECONDS=7200 SOAK_DIR=/root/soak SOAK_DETACH=1   goes on after this script; see soak_poll.sh
 #   SOAK_BIN=freemixd-release   another daemon in $FM_BIN        SOAK_SEED=N   another operator
+#   SOAK_CLI=freemix-cli-old   the CLI of the same commit
+#   SOAK_RESTARTS=4   ends the daemon this often in the middle of the show, by SIGTERM and SIGKILL in turn
+#   SOAK_SHOW=fades   little but long crossfades; below 8 minutes nothing is said about growth or drift
+#   SOAK_CAMERA=file   input 13 plays the camera's pictures from a file: for a commit that refuses its address
 #   SOAK_LABEL="commit abc, --dev"   what the report calls the daemon
 #   SOAK_SIZE=480x270   a smaller canvas: a --dev daemon does not play 720p in real time
 . tools/e2e/lib.sh
 need python3 ffmpeg ffprobe curl setsid
 need_binary "${SOAK_BIN:-freemixd}"
-need_binary freemix-cli
+need_binary "${SOAK_CLI:-freemix-cli}"
 SOAK="${SOAK_DIR:-$FM_WORK/soak}"
 [ ! -e "$SOAK/running" ] || ! kill -0 "$(cat "$SOAK/running")" 2>/dev/null || fail "a soak runs in $SOAK"
 rm -rf "$SOAK"; mkdir -p "$SOAK/bin" "$SOAK/tools"
 # Its own copies: a new build or upload must not change a run.
-cp "$FM_BIN/${SOAK_BIN:-freemixd}" "$SOAK/bin/freemixd"; cp "$FM_BIN/freemix-cli" "$SOAK/bin/"
+cp "$FM_BIN/${SOAK_BIN:-freemixd}" "$SOAK/bin/freemixd"; cp "$FM_BIN/${SOAK_CLI:-freemix-cli}" "$SOAK/bin/freemix-cli"
 cp tools/e2e/soak_*.py tools/e2e/url_lib.py "$SOAK/tools/"
 ( FM_WORK="$SOAK"; . tools/e2e/url_server.sh )
 cat >"$SOAK/run.sh" <<'R'

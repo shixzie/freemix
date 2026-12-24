@@ -2,9 +2,11 @@ namespace freemix.live_video
 
 // A still of a grade target with its saved grade and with a draft (SW-019).
 // The live show is only read. A host holds its locks as long as it must:
-//   prepare_grade_preview       authority lock: resolves both grades
+//   prepare_grade_preview       authority lock: finds the saved grade and
+//                               resolves the draft
 //   snapshot_grade_preview      authority and media lock: draws one small
-//                               ungraded picture with rasters of its own
+//                               ungraded picture with rasters of its own, and
+//                               takes the saved grade as its keys have it now
 //   GradePreviewSnapshot.finish no lock: grades it twice, measures, encodes
 //
 // The grades run through the tables that live video uses, so in an 8-bit show
@@ -33,16 +35,19 @@ pub enum GradePreviewError {
     Encode
 }
 
-/// Both grades, detached from the show.
+/// The saved grade at rest, and the draft.
 pub struct GradePreviewJob {
     priv target: freemix.engine.GradeTarget
-    priv before: Option<freemix.color.Grade>
+    priv saved: Option<freemix.model.GradeSource>
     priv after: freemix.color.Grade
 }
 
 /// The ungraded picture with both grades. It borrows nothing.
 pub struct GradePreviewSnapshot {
-    priv job: GradePreviewJob
+    priv before: Option<freemix.color.Grade>
+    priv after: freemix.color.Grade
+    /// What the keys make of the saved grade, if they move it.
+    priv keyed: Option<freemix.model.GradeValues>
     priv picture: freemix.types.RawVideo
     priv approximate: bool
     priv before_lut: Option<freemix.color.LutTable>
@@ -86,6 +91,8 @@ pub struct GradePreview {
     pub graded: bool
     /// The show is drawn in linear light, which this still is not.
     pub approximate: bool
+    /// The saved grade as its keys have it in the picture. None: no key moves it.
+    pub keyed: Option<freemix.model.GradeValues>
     pub before: GradePreviewLevels
     pub after: GradePreviewLevels
 }
@@ -107,12 +114,15 @@ pub fn prepare_grade_preview(show: freemix.engine.ShowState, target: freemix.eng
         },
     }
     let after = resolve_grade(show.grading, .Inline { values: draft }) catch { _ => fail GradePreviewError.NotDrawable }
-    let before: Option<freemix.color.Grade> = .None
-    if saved is .Some(source) {
-        let grade = resolve_grade(show.grading, source) catch { _ => fail GradePreviewError.NotDrawable }
-        before = .Some(move grade)
-    }
-    GradePreviewJob { target, before: move before, after: move after }
+    GradePreviewJob { target, saved, after: move after }
+}
+
+/// The saved grade as the show draws it at its current frame.
+priv fn saved_grade_now(show: freemix.engine.ShowState, project: freemix.model.Project, job: GradePreviewJob, width: u64, height: u64)
+    -> Option<freemix.model.GradeSource> fails { VideoError } {
+    let .Some(source) = job.saved else { return .None }
+    let .Layer { scene, layer } = job.target else { return .Some(source) }
+    .Some(keyed_layer_grade(canvas_now(show, project, width, height)?, show, scene, layer, source)?)
 }
 
 /// Draws the target without its own grade, in the show's shape and within
@@ -127,7 +137,15 @@ pub fn snapshot_grade_preview(
     // The worker has no lock, so it gets copies of the tables. The saved grade
     // is drawn as the show draws it, which can be without its LUT.
     let before_lut: Option<freemix.color.LutTable> = .None
-    if job.before is .Some(grade) { before_lut = cache.luts.lend(show.grading, grade) }
+    let now = saved_grade_now(show, project, job, size.0.to_u64(), size.1.to_u64()) catch { error => fail grade_preview_error(error) }
+    let before: Option<freemix.color.Grade> = .None
+    let keyed: Option<freemix.model.GradeValues> = .None
+    if now is .Some(source) {
+        if now != job.saved && source is .Inline { values } { keyed = .Some(values) }
+        let grade = resolve_grade(show.grading, source) catch { _ => fail GradePreviewError.NotDrawable }
+        before_lut = cache.luts.lend(show.grading, grade)
+        before = .Some(move grade)
+    }
     let after_lut = cache.luts.lend(show.grading, job.after)
     if after_lut.is_none() && job.after.depth is .Some(depth) && depth.lut.is_some() { fail GradePreviewError.NotReady }
     let scratch = Cache.new()
@@ -136,7 +154,7 @@ pub fn snapshot_grade_preview(
     cache.swap_rasters(mut scratch)
     let approximate = cache.linear.enabled
     match move drawn {
-        .Ok(picture) => GradePreviewSnapshot { job: move job, picture: move picture, approximate, before_lut: move before_lut, after_lut: move after_lut },
+        .Ok(picture) => GradePreviewSnapshot { before: move before, after: move job.after, keyed, picture: move picture, approximate, before_lut: move before_lut, after_lut: move after_lut },
         .Err(error) => fail grade_preview_error(error),
     }
 }
@@ -232,11 +250,11 @@ pub fn GradePreviewSnapshot.finish(move s: GradePreviewSnapshot, style: GradePre
     let color = s.picture.format.color
     if d.width == 0 || d.height == 0 || d.width > MAX_GRADE_PREVIEW_WIDTH || d.height > MAX_GRADE_PREVIEW_HEIGHT ||
         s.picture.data.len() != d.width * d.height * 4 { fail GradePreviewError.InvalidSize }
-    let graded = s.job.before.is_some()
+    let graded = s.before.is_some()
     let first = s.picture.data.clone()
-    if s.job.before is .Some(grade) { apply_preview_grade(grade, s.before_lut, mut first)? }
+    if s.before is .Some(grade) { apply_preview_grade(grade, s.before_lut, mut first)? }
     let second = s.picture.data.clone()
-    apply_preview_grade(s.job.after, s.after_lut, mut second)?
+    apply_preview_grade(s.after, s.after_lut, mut second)?
     let scopes: Vec<u8> = []
     let before = measure_grade_preview(first, d.width, d.height, color, mut scopes)
     let after = measure_grade_preview(second, d.width, d.height, color, mut scopes)
@@ -254,7 +272,7 @@ pub fn GradePreviewSnapshot.finish(move s: GradePreviewSnapshot, style: GradePre
     let flat = image.Image { w: d.width.to_u32(), h: (sheet.len() / 4 / d.width).to_u32(), pixels: move sheet }
     let png = image.png_encode(flat) catch { _ => fail GradePreviewError.Encode }
     if png.len() > MAX_GRADE_PREVIEW_PNG_BYTES { fail GradePreviewError.Encode }
-    GradePreview { png: move png, width: d.width, height: d.height, scopes: move scopes, detail: move detail, graded, approximate: s.approximate, before, after }
+    GradePreview { png: move png, width: d.width, height: d.height, scopes: move scopes, detail: move detail, graded, approximate: s.approximate, keyed: s.keyed, before, after }
 }
 
 priv fn apply_preview_grade(grade: freemix.color.Grade, lut: Option<freemix.color.LutTable>, mut pixels: Vec<u8>) fails { GradePreviewError } {

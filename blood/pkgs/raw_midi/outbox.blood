@@ -21,7 +21,8 @@ pub struct RawOutbox {
 /// Bytes at the start that name the control.
 priv fn raw_key(bytes: [u8]) -> u64 {
     let status = bytes[0]
-    let size: u64 = if status == 0xF0 { RAW_EXCLUSIVE_KEY } else if status == 0xF1 { 2 } else if status >= 0xC0 { 1 } else { 2 }
+    // A HUI has one byte more before the number of the display.
+    let size: u64 = if status == 0xF0 { if bytes.len > 7 && bytes[4] == 0x05 { RAW_EXCLUSIVE_KEY + 1 } else { RAW_EXCLUSIVE_KEY } } else if status == 0xF1 { 2 } else if status >= 0xC0 { 1 } else { 2 }
     std.num.min(size, bytes.len)
 }
 
@@ -29,6 +30,8 @@ priv fn raw_same_control(a: [u8], b: [u8]) -> bool {
     let size = raw_key(a)
     if raw_key(b) != size || a.len != b.len { return false }
     for i in 0..size { if a[i] != b[i] { return false } }
+    // The light of a HUI's button: the zone, then the port and whether it is on.
+    if a.len == 6 && a[0] == 0xB0 && a[1] == 0x0C { return a[2] == b[2] && a[5] & 0x0F == b[5] & 0x0F }
     true
 }
 

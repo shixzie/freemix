@@ -1,0 +1,326 @@
+namespace freemix.gateway
+
+// The presenter's page: the slide on air and the next one, the notes, a clock
+// and turning pages. `/presenter` is the page, `/presenter/state` what it
+// shows, `/presenter/picture` a small picture of one slide, and `/presenter/do`
+// turns a page. Slides and notes are for operators, as in Studio.
+
+priv const SLIDES: str = "/presenter"
+priv const SLIDES_STATE: str = "/presenter/state"
+priv const SLIDES_PICTURE: str = "/presenter/picture"
+priv const SLIDES_DO: str = "/presenter/do"
+
+@derive(Eq, Show, std.Json)
+priv struct SlidesState {
+    input: u64 = 0
+    /// Counted from zero.
+    page: u64 = 0
+    count: u64 = 0
+    title: str = ""
+    next: str = ""
+    notes: str = ""
+    /// Why a changed file is not what plays, in the daemon's words.
+    notice: str = ""
+    /// Why there is nothing to show, in the page's two languages.
+    why: str = ""
+}
+
+@derive(Eq, Show)
+priv struct SlidesDeck { input: u64, name: str }
+
+priv fn slides_path(path: str) -> bool { path == SLIDES || path == SLIDES_STATE || path == SLIDES_PICTURE || path == SLIDES_DO }
+
+priv fn slides_allowed(caller: freemix.ingress.CallerContext) -> bool { caller.role is .Operator | .Admin }
+
+priv fn slides_ask(input: u64, page: u32, slide: Option<freemix.protocol.PagedSlideAsk>) -> freemix.protocol.PagedPageRequest {
+    freemix.protocol.PagedPageRequest { request_id: "web-slides", input: freemix.protocol.WireInputId { value: input }, page, thumbnail: slide.is_none(), slide }
+}
+
+priv fn slides_state(caller: freemix.ingress.CallerContext, input: u64) -> SlidesState needs { freemix.ingress.Editors } {
+    let state = SlidesState { input }
+    if !slides_allowed(caller) {
+        state.why = "Slides and notes need an operator.|Las diapositivas y las notas requieren un operador."
+        return state
+    }
+    if input == 0 {
+        state.why = "This show has no slideshow or presentation.|Este proyecto no tiene ninguna presentación."
+        return state
+    }
+    let .Some(answer) = freemix.ingress.Editors.page_desk(caller, slides_ask(input, 0, .Some(.Current))) else {
+        state.why = "The slides are not ready yet.|Las diapositivas aún no están listas."
+        return state
+    }
+    match answer {
+        .Ok(page) => if page.content is .Slide(slide) {
+            state.page = slide.current.to_u64()
+            state.count = slide.count.to_u64()
+            state.title = slide.title.clone()
+            state.next = slide.next.clone()
+            state.notes = slide.notes.clone()
+            state.notice = slide.notice.clone()
+        } else { state.why = "The slides are not ready yet.|Las diapositivas aún no están listas." },
+        .Err(result) => state.why = if slides_waiting(result) { "The slides are not ready yet.|Las diapositivas aún no están listas." }
+            else { "This input is no slideshow or presentation any more.|Esta entrada ya no es una presentación." },
+    }
+    state
+}
+
+/// A deck whose pages are still being read, not an input of another kind.
+priv fn slides_waiting(result: freemix.protocol.CommandResult) -> bool { result is .Rejected { code, .. } && code == "unavailable" }
+
+/// Asked when a page opens, not with every look at the slide.
+priv fn slides_decks(caller: freemix.ingress.CallerContext, status: freemix.api.ApiStatusView) -> Vec<SlidesDeck> needs { freemix.ingress.Editors } {
+    let out: Vec<SlidesDeck> = []
+    if !slides_allowed(caller) { return out }
+    for item in status.inputs {
+        let .Some(answer) = freemix.ingress.Editors.page_desk(caller, slides_ask(item.id, 0, .Some(.Current))) else { continue }
+        let deck = match answer { .Ok(_) => true, .Err(result) => slides_waiting(result) }
+        if deck { out.push(SlidesDeck { input: item.id, name: item.name.clone() }) }
+    }
+    out
+}
+
+/// 204 while the slide has not been read: the page asks again.
+priv fn slides_picture(caller: freemix.ingress.CallerContext, input: u64, page: u64) -> http.Response needs { freemix.ingress.Editors } {
+    if !slides_allowed(caller) { return tally_plain(403) }
+    if input == 0 || page >= freemix.protocol.MAX_PAGED_PAGES.to_u64() { return tally_plain(400) }
+    let .Some(.Ok(answer)) = freemix.ingress.Editors.page_desk(caller, slides_ask(input, page.to_u32(), .None)) else { return tally_plain(204) }
+    let .Thumbnail { width, height, data } = answer.content else { return tally_plain(204) }
+    let most = freemix.protocol.MAX_PAGED_THUMBNAIL_WIDTH.to_u64() * freemix.protocol.MAX_PAGED_THUMBNAIL_HEIGHT.to_u64()
+    let small = image.decode(data, image.Caps { max_pixels: most }) catch { _ => return tally_plain(502) }
+    if small.w != width.to_u32() || small.h != height.to_u32() { return tally_plain(502) }
+    let png = image.png_encode(small) catch { _ => return tally_plain(502) }
+    http.Response.bytes(200, png).with_content_type("image/png")
+}
+
+/// `/presenter/state` and `/presenter/picture`, for a signed-in page.
+priv fn slides_look(req: http.Request, path: str, caller: freemix.ingress.CallerContext, query: str) -> http.Response needs { freemix.ingress.Editors } {
+    if !tally_same_site(req) { return tally_plain(403) }
+    let input = std.num.parse_u64(field(query, "input")) ?? 0
+    if path == SLIDES_PICTURE {
+        let page = std.num.parse_u64(field(query, "page")) catch { _ => return tally_plain(400) }
+        return slides_picture(caller, input, page)
+    }
+    http.Response.text(200, std.json.encode(slides_state(caller, input))).with_content_type("application/json; charset=utf-8")
+}
+
+/// `page` is the slide number as people count, for `go` alone.
+priv fn slides_turn(form: str) -> Option<freemix.protocol.PagedNavigation> {
+    match field(form, "op") {
+        "next" => .Some(.Next)
+        "back" => .Some(.Previous)
+        "first" => .Some(.First)
+        "last" => .Some(.Last)
+        "go" => {
+            let page = std.num.parse_u64(field(form, "page")) catch { _ => return .None }
+            if page == 0 || page > freemix.protocol.MAX_PAGED_PAGES.to_u64() { return .None }
+            .Some(.Goto((page - 1).to_u32()))
+        }
+        _ => .None
+    }
+}
+
+/// Answers `/presenter/do`, whose session and form key were checked.
+priv fn slides_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemix.ingress.CallerContext, form: str) -> http.Response
+    needs { freemix.ingress.Authority, std.sys.Clock } {
+    let now = std.sys.Clock.now() / 1_000_000
+    if !slides_allowed(caller) { return room_json(200, room_no("Your role may not do this.", "Tu rol no puede hacer esto.")) }
+    if !room.with({ mut desk => room_allows(mut desk, session.key, now) }) {
+        return room_json(429, room_no("Too many presses at once. Wait a second.", "Demasiadas pulsaciones a la vez. Espera un segundo."))
+    }
+    let once = field(form, "once")
+    let input = std.num.parse_u64(field(form, "input")) ?? 0
+    let .Some(navigation) = slides_turn(form) else { return room_json(400, room_no("Reload this page.", "Vuelve a cargar esta página.")) }
+    if once.len() != 32 || input == 0 { return room_json(400, room_no("Reload this page.", "Vuelve a cargar esta página.")) }
+    // The page sends a press without an answer once more. It acts once.
+    let id = "web-${std.enc.hex_32(std.crypto.sha256("${caller.principal_id}\n${once}"))}"
+    let payload = freemix.protocol.CommandPayload.PageNavigate { input: freemix.protocol.WireInputId { value: input }, navigation }
+    room_json(200, match (try freemix.api.submit_api_command(caller, payload, id, .None)) {
+        .Ok(ack) => RoomReply { ok: true, frame: ack.scheduled_frame, revision: ack.revision },
+        .Err(error) => room_refused(error),
+    })
+}
+
+// --------------------------------- the page ---------------------------------
+
+priv fn slides_button(op: str, label: str, more: str = "") -> str {
+    "<button type='button' data-op='${op}' data-guide='presenter.${op}'${if more.is_empty() { "" } else { " ${more}" }}>${label}</button>"
+}
+
+priv fn slides_open(ctx: Context, caller: freemix.ingress.CallerContext, status: freemix.api.ApiStatusView) -> http.Response needs { freemix.ingress.Editors } {
+    let es = ctx.es
+    let decks = slides_decks(caller, status)
+    let chosen = if decks.any({ d => d.input == ctx.focus }) { ctx.focus } else if decks.is_empty() { 0 } else { decks[0].input }
+    let out = "<style>${SLIDES_STYLE}</style><div id='slides' data-key='${ctx.csrf}' data-link='wait'>"
+    out.push("<p class='row'><label>${tr(es, "Presentation", "Presentación")} <select id='deck' data-guide='presenter.deck'>")
+    for deck in decks { out.push("<option dir='auto' value='${deck.input}'${if deck.input == chosen { " selected" } else { "" }}>#${deck.input} · ${esc(deck.name)}</option>") }
+    out.push("</select></label><span id='link' role='status'>${tr(es, "Connecting", "Conectando")}</span></p>")
+    out.push("<noscript><p class='note'>${tr(es, "This page needs scripts.", "Esta página necesita scripts.")}</p></noscript><p id='say' role='status'></p>")
+    out.push("<div class='pair'><section class='program'><h2>${tr(es, "On air", "Al aire")} <span id='place'></span></h2><canvas id='now' aria-hidden='true' hidden></canvas><p id='title' dir='auto'></p></section>")
+    out.push("<section class='preview'><h2>${tr(es, "Next", "Siguiente")}</h2><canvas id='after' aria-hidden='true' hidden></canvas><p id='next' dir='auto'></p></section></div>")
+    out.push("<section><div class='row'>")
+    out.push(slides_button("back", tr(es, "Previous slide", "Diapositiva anterior"), "accesskey='p' class='main'"))
+    out.push(slides_button("next", tr(es, "Next slide", "Diapositiva siguiente"), "accesskey='n' class='main'"))
+    out.push(slides_button("first", tr(es, "First slide", "Primera diapositiva")))
+    out.push(slides_button("last", tr(es, "Last slide", "Última diapositiva")))
+    out.push("<label>${tr(es, "Slide number", "Número de diapositiva")} <input id='page' data-guide='presenter.page' type='number' inputmode='numeric' min='1' step='1'></label>")
+    out.push("${slides_button("go", tr(es, "Go to slide", "Ir a la diapositiva"))}</div><p class='row'><span id='clock' role='timer'></span>")
+    out.push("${slides_button("clock", tr(es, "Restart clock", "Reiniciar reloj"))}</p><p id='notice' dir='auto'></p></section>")
+    out.push("<section><h2>${tr(es, "Notes", "Notas")}</h2><p id='notes' dir='auto'></p></section></div><script>${SLIDES_SCRIPT}</script>")
+    shell(ctx, out)
+}
+
+priv const SLIDES_STYLE: str = "#slides section{margin:.85rem 0}#slides .pair{display:grid;gap:.85rem;grid-template-columns:3fr 2fr}#slides .pair section{margin:0}#slides h2{margin-top:0}#slides canvas{display:block;width:100%;height:auto;border-radius:.5rem}#slides .main{min-height:4rem;min-width:9rem;font-size:1.15rem}#slides .main[data-op=next]{background:#85dfff;color:#04121b}#slides[data-link=wait] .pair{opacity:.35}#slides [aria-disabled=true]{opacity:.45}#notes{white-space:pre-wrap;font-size:clamp(1.15rem,2.6vw,1.7rem);line-height:1.5;color:#f2f6ff;max-height:60vh;overflow:auto;margin:0}#clock{font-size:1.5rem;font-variant-numeric:tabular-nums;color:#f2f6ff}@media(max-width:42rem){#slides .pair{grid-template-columns:1fr 1fr}#slides .main{flex:1}}"
+
+/// Fixed text: the policy names it by its hash.
+priv const SLIDES_SCRIPT: str = r##"(()=>{'use strict';
+const es=document.documentElement.lang==='es',W=JSON.parse((document.getElementById('page-words')||{}).textContent||'{}'),t=(en,sp)=>W[en+'|'+sp]||(es?sp:en),$=id=>document.getElementById(id);
+const EVERY=300,SILENCE=2500,words=s=>{const w=(s||'').split('|');return w[0]?t(w[0],w[1]):'';};
+// What the server answers with, here only for the table of the page's language.
+const SAID=()=>[
+t('Slides and notes need an operator.','Las diapositivas y las notas requieren un operador.'),
+t('This show has no slideshow or presentation.','Este proyecto no tiene ninguna presentaci\u00f3n.'),
+t('The slides are not ready yet.','Las diapositivas a\u00fan no est\u00e1n listas.'),
+t('This input is no slideshow or presentation any more.','Esta entrada ya no es una presentaci\u00f3n.'),
+t('Your role may not do this.','Tu rol no puede hacer esto.'),
+t('The show changed or does not allow this now. Look and try again.','La producci\u00f3n ha cambiado o no permite esto ahora. Mira e int\u00e9ntalo de nuevo.'),
+t('The show did not confirm this. Look before you repeat it.','La producci\u00f3n no lo confirm\u00f3. Mira antes de repetirlo.'),
+t('The show refused this. Check its settings.','La producci\u00f3n lo rechaz\u00f3. Comprueba su configuraci\u00f3n.'),
+t('Too many presses at once. Wait a second.','Demasiadas pulsaciones a la vez. Espera un segundo.'),
+t('Reload this page.','Vuelve a cargar esta p\u00e1gina.')];
+const root=$('slides'),wait=ms=>new Promise(r=>setTimeout(r,ms)),text=(n,s)=>{if(n.textContent!==s)n.textContent=s;};
+let state=null,heard=0,gone=false,busy=false,round=0,began=0,since=Date.now();
+const say=s=>text($('say'),s),deck=()=>$('deck').value||'0';
+const get=(url,init)=>fetch(url,{cache:'no-store',credentials:'same-origin',redirect:'error',signal:AbortSignal.timeout(SILENCE),...init});
+const time=ms=>{const s=Math.max(0,Math.floor(ms/1000)),p=n=>String(n).padStart(2,'0');return s>=3600?Math.floor(s/3600)+':'+p(Math.floor(s/60)%60)+':'+p(s%60):Math.floor(s/60)+':'+p(s%60);};
+// Why a press would do nothing now, or an empty text.
+function why(op){
+  if(op==='clock')return state&&!state.why?'':t('There is no slide yet.','Todav\u00eda no hay ninguna diapositiva.');
+  if(root.dataset.link!=='live')return t('No connection. Nothing was sent.','Sin conexi\u00f3n. No se envi\u00f3 nada.');
+  if(state.why)return words(state.why);
+  if((op==='back'||op==='first')&&state.page===0)return t('This is the first slide.','Esta es la primera diapositiva.');
+  if((op==='next'||op==='last')&&state.page+1>=state.count)return t('This is the last slide.','Esta es la \u00faltima diapositiva.');
+  if(op==='go'){
+    const n=Number($('page').value);
+    if(!Number.isInteger(n)||n<1||n>state.count)return t('Type the number of a slide of this presentation.','Escribe el n\u00famero de una diapositiva de esta presentaci\u00f3n.');
+    if(n===state.page+1)return t('This slide is on air already.','Esta diapositiva ya est\u00e1 al aire.');
+  }
+  return '';
+}
+function marks(){for(const b of root.querySelectorAll('[data-op]')){if(b.dataset.op!=='go'&&why(b.dataset.op))b.setAttribute('aria-disabled','true');else b.removeAttribute('aria-disabled');}}
+function lost(){root.dataset.link='wait';text($('link'),t('No connection','Sin conexi\u00f3n'));marks();}
+function draw(s){
+  heard=Date.now();
+  const turned=state&&!state.why&&!s.why&&state.input===s.input&&state.page!==s.page,other=!state||state.input!==s.input;
+  // Anybody may turn the pages: the clock follows the show, not the button.
+  if(other){began=0;since=heard;}
+  if(turned){if(!began)began=heard;since=heard;$('notes').scrollTop=0;}
+  state=s;
+  root.dataset.link='live';root.dataset.page=s.why?'':s.page+1;text($('link'),t('Live','En directo'));
+  text($('place'),s.why?'':(s.page+1)+' / '+s.count);
+  text($('title'),s.why?words(s.why):s.title);
+  text($('next'),s.why?'':s.page+1>=s.count?t('The end','El final'):s.next);
+  text($('notes'),s.why?'':s.notes||t('No notes for this slide.','Esta diapositiva no tiene notas.'));
+  text($('notice'),s.notice?t('The changed file is not on air:','El archivo cambiado no est\u00e1 al aire:')+' '+s.notice:'');
+  marks();
+}
+function tick(){
+  if(!state||state.why){text($('clock'),'');return;}
+  const now=Date.now();
+  text($('clock'),(began?t('Elapsed','Transcurrido')+' '+time(now-began):t('The clock starts with the first turn','El reloj empieza al pasar la primera p\u00e1gina'))+' \u00b7 '+t('This slide','Esta diapositiva')+' '+time(now-since));
+}
+async function follow(){
+  for(;;){
+    if(gone)return;
+    const from=Date.now();
+    if(document.visibilityState==='visible'){
+      const mine=deck();
+      try{
+        const r=await get('/presenter/state?input='+mine);
+        if(r.status===401||r.status===403){gone=true;location.reload();return;}
+        if(r.ok){const s=await r.json();if(mine===deck())draw(s);}
+      }catch(e){}
+      if(Date.now()-heard>SILENCE)lost();
+    }
+    tick();
+    await wait(Math.max(20,EVERY-(Date.now()-from)));
+  }
+}
+// A picture is asked for once for each slide, and again while there is none yet
+// or after a while, because the file of a deck may change.
+async function shoot(c,page,key){
+  if(c.dataset.key===key&&Date.now()-Number(c.dataset.at)<15000)return;
+  if(c.dataset.key!==key)c.hidden=true;
+  if(page>=state.count){c.dataset.key=key;c.dataset.at=Date.now();return;}
+  const r=await get('/presenter/picture?input='+state.input+'&page='+page);
+  if(r.status!==200)return;
+  const bits=await createImageBitmap(await r.blob());
+  if(state&&key===want(page)){c.width=bits.width;c.height=bits.height;c.getContext('2d').drawImage(bits,0,0);c.hidden=false;c.dataset.key=key;c.dataset.at=Date.now();}
+  bits.close();
+}
+const want=page=>state.input+':'+page+':'+state.count;
+async function watch(){
+  for(;;){
+    if(gone)return;
+    if(document.visibilityState==='visible'&&state&&!state.why){
+      const page=state.page;
+      try{await shoot($('now'),page,want(page));if(state&&state.page===page)await shoot($('after'),page+1,want(page+1));}catch(e){}
+    }else if(state){$('now').hidden=$('after').hidden=true;$('now').dataset.key=$('after').dataset.key='';}
+    await wait(EVERY);
+  }
+}
+// The same id again acts once, so a press without an answer is sent twice.
+async function send(form){
+  const once=[...crypto.getRandomValues(new Uint8Array(16))].map(b=>b.toString(16).padStart(2,'0')).join('');
+  for(let i=0;i<2;i++){
+    try{
+      const r=await get('/presenter/do',{method:'POST',body:new URLSearchParams({...form,once,csrf:root.dataset.key})});
+      if(r.status===401||r.status===403){gone=true;location.reload();return null;}
+      return await r.json();
+    }catch(e){}
+  }
+  return null;
+}
+async function press(op){
+  const no=why(op);
+  if(no){say(no);return;}
+  if(op==='clock'){began=since=Date.now();tick();say(t('The clock starts now.','El reloj empieza ahora.'));return;}
+  // One turn at a time: a second press before the answer would turn from a slide nobody has seen.
+  if(busy)return;
+  busy=true;say('');
+  const form={op,input:state.input};
+  if(op==='go')form.page=$('page').value;
+  const a=await send(form);
+  busy=false;
+  if(!a)say(t('No answer. Look at the show before you repeat it.','Sin respuesta. Mira la producci\u00f3n antes de repetirlo.'));
+  else if(!a.ok)say(words(a.why));
+  else{if(op==='go')$('page').value='';root.dataset.turns=++round;}
+}
+document.addEventListener('click',e=>{const b=e.target instanceof Element&&e.target.closest('#slides [data-op]');if(b)press(b.dataset.op);});
+// What presenter remotes send. The arrows stay with fields and with the notes.
+document.addEventListener('keydown',e=>{
+  if(e.ctrlKey||e.metaKey||e.altKey||e.shiftKey||e.isComposing||e.repeat||document.querySelector('dialog[open]'))return;
+  const f=e.target instanceof Element?e.target:document.body;
+  if(f.id==='page'&&e.key==='Enter'){e.preventDefault();press('go');return;}
+  if(f.closest('input,select,textarea'))return;
+  const op=e.key==='PageDown'||e.key==='ArrowRight'?'next':e.key==='PageUp'||e.key==='ArrowLeft'?'back':'';
+  if(op){e.preventDefault();press(op);}
+});
+$('deck').addEventListener('change',()=>{state=null;root.dataset.link='wait';text($('link'),t('Connecting','Conectando'));say('');history.replaceState(null,'',location.pathname+'?lang='+new URLSearchParams(location.search).get('lang')+'&input='+deck());});
+window.addEventListener('offline',()=>lost());
+follow();watch();
+})()"##
+
+// ------------------------------ explanations ------------------------------
+
+priv fn guide_slides_texts(mut o: Vec<WebGuide>) {
+    web_guide(mut o, "page./presenter", "Opens the presenter's page: slides, notes and a clock.", "Abre la página del presentador: diapositivas, notas y un reloj.")
+    web_guide(mut o, "presenter.deck", "The slideshow or presentation to follow and turn.", "La presentación que se sigue y se pasa.")
+    web_guide(mut o, "presenter.page", "The slide to go to, counted from 1.", "La diapositiva a la que ir, contando desde 1.")
+    web_guide(mut o, "presenter.back", "Goes back one slide. Also Page Up or the left arrow.", "Vuelve una diapositiva. También Re Pág o la flecha izquierda.")
+    web_guide(mut o, "presenter.next", "Turns to the next slide. Also Page Down or the right arrow.", "Pasa a la diapositiva siguiente. También Av Pág o la flecha derecha.")
+    web_guide(mut o, "presenter.first", "Goes to the first slide.", "Va a la primera diapositiva.")
+    web_guide(mut o, "presenter.last", "Goes to the last slide.", "Va a la última diapositiva.")
+    web_guide(mut o, "presenter.go", "Goes to the slide with the number typed beside it.", "Va a la diapositiva con el número escrito al lado.")
+    web_guide(mut o, "presenter.clock", "Counts the talk from now. Only this page sees it.", "Cuenta la charla desde ahora. Solo se ve en esta página.")
+}

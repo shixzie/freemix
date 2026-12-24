@@ -22,6 +22,8 @@ pub struct RelayNodeConfig {
     pub pictures: RelayPictures = .Auto
     /// The most that one stream's compressed pictures take.
     pub picture_mbits: u64 = RELAY_PICTURE_MBITS
+    /// Whether the studio may send sound for this machine's speaker.
+    pub speaker: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -67,10 +69,17 @@ pub struct RelayNodeStatus {
     pub sounds: u64
     pub displaced: u64
     pub sent_bytes: u64
+    /// Blocks for the speaker that arrived, and those left out on the way or here.
+    pub heard: u64 = 0
+    pub unheard: u64 = 0
     /// Of the first compressed stream: its quality and what it may send.
     pub quality: Option<u8> = .None
     pub picture_bps: Option<u64> = .None
 }
+
+/// One block for the speaker, interleaved. `captured_ns` is when the studio
+/// mixed it, on the clock given to `pump`, or 0 until the clocks were compared.
+pub struct RelayHeard { pub samples: Vec<f32>, pub captured_ns: u64 }
 
 /// The newest picture, until the link has room for it.
 priv struct RelayFresh { header: RelayHeader, data: Vec<u8> }
@@ -110,6 +119,10 @@ pub struct RelayNode {
     priv sounds: u64 = 0
     priv displaced: u64 = 0
     priv sent_bytes: u64 = 0
+    priv returned: Vec<RelayHeard> = []
+    priv next_return: u64 = 0
+    priv heard: u64 = 0
+    priv unheard: u64 = 0
 }
 
 pub fn RelayNode.new(move config: RelayNodeConfig, offers: Vec<RelayOffer>) -> RelayNode fails { RelayFault } {
@@ -147,6 +160,9 @@ pub fn RelayNode.logout(mut n: RelayNode, now_ns: u64) needs { RelayLink } {
 
 pub fn RelayNode.take_events(mut n: RelayNode) -> Vec<RelayNodeEvent> { std.mem.take(mut n.events) }
 
+/// Sound for the speaker since the last call, oldest first.
+pub fn RelayNode.take_heard(mut n: RelayNode) -> Vec<RelayHeard> { std.mem.take(mut n.returned) }
+
 pub fn RelayNode.permission(n: RelayNode, kind: PermissionKind) -> PermissionStatus { n.broker.permission(kind) }
 
 pub fn RelayNode.status(n: RelayNode) -> RelayNodeStatus {
@@ -161,6 +177,7 @@ pub fn RelayNode.status(n: RelayNode) -> RelayNodeStatus {
     RelayNodeStatus {
         quality, picture_bps,
         phase: n.phase, fault: n.fault, trust: n.trust, streams: n.streams.len(), connections: n.connections,
+        heard: n.heard, unheard: n.unheard,
         attempts: n.attempts, pictures: n.pictures, sounds: n.sounds, displaced: n.displaced,
         sent_bytes: n.sent_bytes + (if n.lane is .Some(l) { l.sent_bytes } else { 0 }),
     }
@@ -205,6 +222,7 @@ priv fn relay_node_hang_up(mut n: RelayNode, fault: RelayFault, now_ns: u64) nee
     if n.phase is .Live { n.events.push(RelayNodeEvent.Lost { fault }) }
     let _ = try n.broker.disconnect(now_ns / 1_000_000, "relay link closed")
     n.trust = .None
+    n.returned = []
 }
 
 priv fn relay_node_fail(mut n: RelayNode, fault: RelayFault, now_ns: u64) needs { RelayLink } {
@@ -232,7 +250,7 @@ priv fn relay_compresses(c: RelayNodeConfig) -> bool {
 priv fn relay_node_open(
     mut n: RelayNode, stream: u64, source: u64, format: Option<freemix.io.CaptureFormat>, sound: bool, now_ns: u64,
 ) -> Option<RelayStop> fails { RelayFault } {
-    if stream <= n.last_stream || stream > 0xffff_ffff { fail RelayFault.Protocol }
+    if stream <= n.last_stream || stream >= RELAY_RETURN_STREAM { fail RelayFault.Protocol }
     n.last_stream = stream
     for s in n.streams { if s.source == source { return .Some(.Busy) } }
     let picked: Option<RelayOffer> = .None
@@ -439,6 +457,14 @@ priv fn relay_node_control(mut n: RelayNode, body: [u8], now_ns: u64) fails { Re
             n.connections += 1
             n.last_stream = 0
             n.events.push(RelayNodeEvent.Connected { session, engine: engine.clone() })
+            n.next_return = 0
+            if n.config.speaker {
+                if n.lane.take() is .Some(lane) {
+                    lane.inbox.limits.push(RelayLimit { stream: RELAY_RETURN_STREAM, picture: 0, channels: RELAY_RETURN_CHANNELS })
+                    n.lane = .Some(move lane)
+                }
+                relay_say_studio(mut n, .Speaker { on: true })?
+            }
         }
         .Refused { reason } => match reason {
             .Denied => fail RelayFault.Denied,
@@ -480,6 +506,17 @@ priv fn relay_node_control(mut n: RelayNode, body: [u8], now_ns: u64) fails { Re
     }
 }
 
+priv fn relay_node_hear(mut n: RelayNode, h: RelayHeader, body: [u8]) fails { RelayFault } {
+    n.unheard += relay_gap(n.next_return, h.sequence)?
+    n.next_return = h.sequence + 1
+    n.heard += 1
+    n.returned.push(RelayHeard { samples: relay_unpack_sound(body)?, captured_ns: h.captured_ns })
+    while n.returned.len() > RELAY_RETURN_BLOCKS {
+        let _ = n.returned.try_remove(0)
+        n.unheard += 1
+    }
+}
+
 priv fn relay_node_read(mut n: RelayNode, now_ns: u64) needs { RelayLink } fails { RelayFault } {
     for _ in 0..16 {
         let .Some(lane) = n.lane.take() else { fail RelayFault.Closed }
@@ -498,8 +535,11 @@ priv fn relay_node_read(mut n: RelayNode, now_ns: u64) needs { RelayLink } fails
                     let ready = row.inbox.ready.take()
                     n.lane = .Some(move row)
                     at += fed?
-                    // No limits are ever set here, so only control passes.
-                    if ready is .Some(record) { relay_node_control(mut n, record.body.view_of(), now_ns)? }
+                    // The only limit ever set here is the speaker's.
+                    if ready is .Some(record) {
+                        if record.header.kind == .Control { relay_node_control(mut n, record.body.view_of(), now_ns)? }
+                        else { relay_node_hear(mut n, record.header, record.body.view_of())? }
+                    }
                 }
             }
         }

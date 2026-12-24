@@ -53,6 +53,46 @@ test "vmix compat: the daemon's own show answers vMix functions and fills the st
     }
 }
 
+/// What vMix, a control surface and the snapshot say of input 1's mute.
+priv fn dv_mutes(presets: freemix.api.VmixPresets) -> Vec<bool> needs { freemix.api.VmixHost, SurfaceShow } {
+    let out: Vec<bool> = []
+    let snapshot = freemix.ingress.Authority.snapshot() catch { _ => return out }
+    let .Some(caller) = socket_config(freemix.session_io.Ports { vmix_tcp: .Some(0) }).trusted_vmix else { return out }
+    if (try dv_state(caller, snapshot, presets).xml_text("vmix/inputs/input[1]/@muted")) is .Ok(word) { out.push(word == "True") }
+    // Who may not read the mixer gets no answer, not a wrong one.
+    let viewer = freemix.ingress.CallerContext { principal_id: 9, session_id: 9, role: .Viewer }
+    if (try dv_state(viewer, snapshot, presets).xml_text("vmix/inputs/input[1]/@muted")) is .Ok(_) { return [] }
+    let strip: freemix.automation.SurfaceFader = .Strip(freemix.types.InputId { value: 1 })
+    if SurfaceShow.read_surface([strip]).level(strip) is .Some(level) { out.push(level.muted) }
+    out
+}
+
+test "mute state: vMix and a surface agree from the receipt on, through the fade and after it" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let ready = ensure_daemon_bundle("show.freemix")?
+        let config = control_config_for(daemon_options("show.freemix")?, ready.project.clone())
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "show.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                let presets = freemix.api.VmixPresets.new()
+                let frame = 1u64
+                let _ = DaemonMaintenance.tick(frame, frame * 33)
+                assert dv_mutes(presets) == [false, false]
+                for (i, muted) in [(0u64, true), (1, false), (2, true)] {
+                    assert dv_call("Function=${if muted { "AudioOff" } else { "AudioOn" }}&Input=1", "mute-${i}", mut presets) is .None
+                    // Accepted, and the block that fades is not mixed yet; then that block, and the next.
+                    for _ in 0..3 {
+                        assert dv_mutes(presets) == [muted, muted]
+                        frame += 1
+                        let _ = DaemonMaintenance.tick(frame, frame * 33)
+                        for row in DaemonMaintenance.meters().inputs { if row.input == 1 { assert row.muted == muted } }
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv const DV_FORBIDDEN: str = "FUNCTION ER forbidden: caller role is not authorized for this command\r\n"
 
 priv fn dv_roles(role: VmixTcpRole) -> str {

@@ -155,11 +155,13 @@ priv fn scene_animation_sheet(show: freemix.engine.ShowState, scene: freemix.mod
         if layer.crop is .Some(c) {
             crop = .Some(freemix.protocol.AnimationCrop { x: c.x, y: c.y, width: c.width, height: c.height })
         }
+        let graded = layer_grade_at_rest(show, scene.id, layer.id)
         targets.push(freemix.protocol.AnimationTarget {
             id: layer.id.value, name: animation_label(layer.name, "Layer ${layer.id.value}", []),
             x: g.translation_x, y: g.translation_y, width: g.width, height: g.height,
             rotation: g.rotation.quarter_turns().to_i32() * 90_000, tilt: g.tilt_millidegrees,
-            opacity: layer.opacity, crop, colors: layer_colors(layer), grade: layer_grade_numbers(show, scene.id, layer.id),
+            opacity: layer.opacity, crop, colors: layer_colors(layer), grade: grade_rest_numbers(graded),
+            curves: grade_rest_depth(graded).curves, hue_curves: grade_rest_depth(graded).hues,
         })
     }
     let tracks: Vec<freemix.protocol.AnimationTrack> = []

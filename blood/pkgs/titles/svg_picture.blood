@@ -73,8 +73,8 @@ fn VectorPicture.pour(
             let v = std.f64.round(q.y * 4096.0) / 4096.0
             if !(std.f64.abs(u) <= 1.0e9) || !(std.f64.abs(v) <= 1.0e9) { continue }
             if p.repeat {
-                u = std.f64.rem_euclid(u, p.width.to_f64())
-                v = std.f64.rem_euclid(v, p.height.to_f64())
+                u = freemix.types.wrap_f64(u, p.width.to_f64())
+                v = freemix.types.wrap_f64(v, p.height.to_f64())
             }
             let color = p.color_at(u, v, span_u, span_v)
             blend_pixel(mut pixels, canvas_w, canvas_h, px - left, py - top, color, opacity * c.to_f64() / 255.0)

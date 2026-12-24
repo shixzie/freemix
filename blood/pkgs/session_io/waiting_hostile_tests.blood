@@ -1,0 +1,73 @@
+namespace freemix.session_io
+
+/// Polls at one moment until `count` connections are open, or gives up.
+priv fn wq_open(now: u64, count: u64) -> bool needs { SessionIo, std.sys.Clock } {
+    for _ in 0..250 {
+        if SessionIo.poll_once(now) == count { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "hostile: clients that say nothing cannot keep one with a token waiting" {
+    let config = Config { ports: Ports { control: .Some(0), status_http: .Some(0) }, max_connections: 4 }
+    provide {
+        std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(config),
+    } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let ports = SessionIo.open()?
+        defer SessionIo.close()
+        let addr = std.sys.SocketAddr.localhost(ports.control ?? 0)
+        let page = std.sys.SocketAddr.localhost(ports.status_http ?? 0)
+        let a = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move b)
+        let c = std.sys.Net.connect(page, .None)?
+        defer std.sys.Net.close_quiet(move c)
+        let d = std.sys.Net.connect(page, .None)?
+        defer std.sys.Net.close_quiet(move d)
+        assert wq_open(0, 4)
+        let studio = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move studio)
+        send_text(studio, "Bearer operator\n${hello(.None)?}")?
+        // At first everybody may still be about to say who they are.
+        for _ in 0..20 {
+            assert SessionIo.poll_once(NAMELESS_MS - 1) == 4 && freemix.server.SessionServer.session_count() == 0
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        let said = collect(studio, NAMELESS_MS, 1)?
+        assert said[0].contains("HandshakeResponse") && freemix.server.SessionServer.session_count() == 1
+        assert SessionIo.poll_once(NAMELESS_MS) == 4
+    }
+}
+
+test "hostile: a session is never given up for one that waits, and a stranger learns nothing while it does" {
+    let config = Config { ports: Ports { control: .Some(0) }, max_connections: 1 }
+    provide {
+        std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(config),
+    } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let ports = SessionIo.open()?
+        defer SessionIo.close()
+        let addr = std.sys.SocketAddr.localhost(ports.control ?? 0)
+        let studio = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move studio)
+        send_text(studio, "Bearer operator\n${hello(.None)?}")?
+        let _ = collect(studio, 0, 1)?
+        let good = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move good)
+        let wrong = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move wrong)
+        send_text(good, "Bearer viewer\n")?
+        send_text(wrong, "Bearer nobody\n")?
+        for _ in 0..20 {
+            assert SessionIo.poll_once(3_000) == 1 && freemix.server.SessionServer.session_count() == 1
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+}

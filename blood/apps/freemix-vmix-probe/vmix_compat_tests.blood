@@ -392,3 +392,40 @@ test "vmix compat: a channel level, a plugin and an overlay's place change where
         assert vp_as(vp_caller(3, .Operator), "Function=SaveVideoDelay&Input=1&Duration=60000", "delay", mut presets) == .Some("the live delay holds only 330 frames")
     } } }
 }
+
+/// Layers and inputs changed over and over, as an operator's buttons do. A number that was given up must never be asked for again.
+priv fn vp_over_and_over() -> (Vec<str>, Vec<str>) needs { freemix.api.VmixHost, Gear }
+    fails { freemix.api.ApiError, freemix.ingress.AuthorityError } {
+    vp_prepare()?
+    let presets = freemix.api.VmixPresets.new()
+    let wrong: Vec<str> = []
+    let looks: Vec<str> = []
+    let n: u64 = 0
+    for query in ["Function=SetLayer&Input=7&Value=1,3", "Function=SetLayer&Input=7&Value=1,2", "Function=SetMultiViewOverlay&Input=7&Value=1,3",
+        "Function=SetLayer&Input=7&Value=1,2", "Function=AddInput&Value=Colour|%23112233&Input=Short", "Function=RemoveInput&Input=Short",
+        "Function=AddInput&Value=Colour|%23112233&Input=Short", "Function=RemoveInput&Input=Short", "Function=AutoPlayOn&Input=3",
+        "Function=AutoPlayOff&Input=3", "Function=AutoPlayOn&Input=3"] {
+        n += 1
+        if vp_call(query, "again-${n}", mut presets) is .Some(why) { wrong.push("${query}: ${why}\n") }
+        if n > 4 { continue }
+        let desks = freemix.api.VmixDesks {}
+        let snapshot = freemix.ingress.Authority.snapshot()?
+        desks.refresh(vp_caller(2, .Graphics), snapshot, true)
+        let state = freemix.api.vmix_state(vp_caller(2, .Graphics), snapshot, mut desks, freemix.api.VmixLive {}, presets, true)
+        let first = state.inputs[6].layers[0]
+        looks.push("${first.index}:${state.ordinal(first.input) ?? 0} of ${state.inputs[6].layers.len()}")
+    }
+    (move wrong, move looks)
+}
+
+test "vmix compat: a layer takes one input after the other, and inputs and rules come and go" {
+    let core = vp_core()?
+    provide { VpRig } { provide { NotedGear, freemix.ingress.Editors.Unavailable, freemix.server.ProductionHost.Unavailable } {
+      provide { ProbeShow(core), GearReplay, GearIso, GearPtz } { provide { ProbeEditors, ProbeProduction } {
+        let (wrong, looks) = vp_over_and_over()?
+        provide { std.os.Libc } { for line in wrong { std.os.print(line)? } }
+        assert wrong.is_empty()
+        assert looks.len() == 4 && looks[0] == looks[2] && looks[1] == looks[3] && looks[0] != looks[1]
+        assert looks[0].starts_with("0:3 of ") && looks[1].starts_with("0:2 of ")
+    } } } }
+}

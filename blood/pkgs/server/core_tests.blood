@@ -233,7 +233,7 @@ test "handshake rejects a non-current protocol without consulting the authority"
     )?
     let index = find_session_index(core, admission.session_id) ?? 0
     let stale = freemix.protocol.HandshakeRequest {
-        protocol: freemix.protocol.ProtocolVersion { major: 2, minor: 196 },
+        protocol: freemix.protocol.ProtocolVersion { major: 2, minor: 197 },
         build: "old",
         client_type: .Studio,
         desired_role: .Operator,

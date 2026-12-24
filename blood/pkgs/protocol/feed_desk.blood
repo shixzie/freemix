@@ -235,7 +235,7 @@ pub struct FeedDeskSourceDetail {
 @derive(Eq, Show, std.Json)
 pub struct FeedDeskSource {
     pub id: str
-    /// `file`, `https`, `push`, `postgres`, `lines`, `websocket` or `irc`.
+    /// `file`, `https`, `push`, `postgres`, `mysql`, `lines`, `websocket` or `irc`.
     pub kind: str
     /// `fresh`, `stale` or `unavailable`.
     pub status: str

@@ -52,6 +52,7 @@ pub fn reduce_engine(
 ) -> Result<EngineOutcome, freemix.command.Rejection> {
     show.action_budget_used = 0
     note_id_marks(mut show)
+    let picked = picked_ids(show)
     let before = events.len()
     let outputs: Vec<OutputGroupResult> = []
     let meta = if command is .OutputGroup { action, outputs: group } {
@@ -59,6 +60,9 @@ pub fn reduce_engine(
         ApplyMeta { class: .LiveOperation, scheduled_frame: .None }
     } else { reduce_command(mut show, command, mut events, true)? }
     note_id_marks(mut show)
+    // Another project comes with its own numbers.
+    if command is .ReplaceProject { .. } { note_picked(mut show, picked_ids(show)) }
+    else { settle_picked_ids(mut show, picked, command is .Undo { .. } | .Redo { .. })? }
     let produced = events.len() - before
     .Ok(EngineOutcome {
         class: meta.class
@@ -436,7 +440,7 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.next_grade_id = source.next_grade_id
     target.next_lut_id = source.next_lut_id
     target.next_edit = source.next_edit
-    target.id_marks = source.id_marks
+    target.id_marks = source.id_marks.clone()
     target.edits_before_start = source.edits_before_start
 }
 
@@ -1176,6 +1180,11 @@ fn apply_command_body(
         }
         .SetTitleFields { input, expected_revision, fields } => {
             apply_title_fields(mut show, input, expected_revision, fields, mut events)?
+            .Ok(.None)
+        }
+        .FeedTitleFields { input, expected_revision, fields } => {
+            if !fields.is_empty() { apply_title_fields(mut show, input, expected_revision, fields, mut events)? }
+            mark_fed_title(mut show, input, fields.is_empty())?
             .Ok(.None)
         }
         .SetTitleField { input, field, value } => {

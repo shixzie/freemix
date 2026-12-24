@@ -46,6 +46,7 @@ priv fn install_catalogue(mut model: StudioModel, change: freemix.protocol.Input
     let held = frozen_after(model, change)
     let inputs: Vec<UiInputEntry> = []
     for row in rows { inputs.push(ui_input(row, freeze_after(model, change, row.input, held.contains(row.input)))) }
+    for row in inputs { model.top_input = std.num.max<u64>(model.top_input, row.input.value) }
     model.inputs = move inputs
     if !valid_bank_view(model, model.secondary_mix_states, model.stingers) ||
         !studio_routes_valid(model, model.logical_outputs) { return false }

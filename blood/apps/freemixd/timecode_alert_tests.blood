@@ -1,0 +1,80 @@
+namespace freemixd_main
+
+priv struct TdaRig { show: freemix.engine.ShowState, desk: TimecodeDesk = TimecodeDesk {}, encoder: freemix.timecode_ltc.LtcEncoder }
+
+/// Frames of LTC that begins at `from`, or of a cable that was pulled.
+priv fn tda_run(mut r: TdaRig, from: Option<u64>, frames: u64) {
+    for i in 0..frames {
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        if from is .Some(first) {
+            let sound: Vec<f32> = []
+            r.encoder.render(freemix.timecode_ltc.LtcLabel { timecode: freemix.timecode_ltc.ltc_label((first + i) % 2_160_000, 25, false) }, 25, 0, 1, 1920, mut sound)
+            blocks.push(td_block(r.show, sound))
+        }
+        timecode_tick(mut r.desk, r.show, blocks, 1920, r.show.current_frame * 40)
+        r.show.current_frame += 1
+    }
+}
+
+test "timecode alerts: the time without a source is counted, and only a jump of more than a frame is one" {
+    let r = TdaRig { show: td_show(freemix.types.FPS_25), encoder: freemix.timecode_ltc.LtcEncoder.new(48_000, 0.1) }
+    assert timecode_trouble(r.desk).is_none()
+    r.show.house.setup = .Some(td_setup(r.show)?)
+    // Never read is running free too.
+    tda_run(mut r, .None, 51)
+    assert timecode_trouble(r.desk) == .Some(TimecodeTrouble { free_ms: 2_000 })
+    // Midnight is no jump, and the first lock is none.
+    tda_run(mut r, .Some(2_160_000 - 30), 60)
+    assert timecode_trouble(r.desk) == .Some(TimecodeTrouble {})
+    // Out for eight seconds, and back where it would have been.
+    tda_run(mut r, .None, 200)
+    let .Some(out) = timecode_trouble(r.desk) else { return assert false }
+    assert out.free_ms >= 7_800 && out.free_ms <= 8_000 && out.jumps == 0
+    tda_run(mut r, .Some(230), 20)
+    assert timecode_trouble(r.desk) == .Some(TimecodeTrouble {})
+    // Back a frame off: the show's own clock may be that far away. Then three.
+    tda_run(mut r, .None, 100)
+    tda_run(mut r, .Some(351), 20)
+    assert timecode_trouble(r.desk) == .Some(TimecodeTrouble {})
+    tda_run(mut r, .None, 100)
+    tda_run(mut r, .Some(474), 20)
+    let .Some(three) = timecode_trouble(r.desk) else { return assert false }
+    assert three.free_ms == 0 && three.jumps == 1 && three.jump_milli > 2_900 && three.jump_milli < 3_100
+    // Another place without a gap: ten minutes back.
+    tda_run(mut r, .Some(90_000), 20)
+    tda_run(mut r, .Some(75_020), 20)
+    let .Some(far) = timecode_trouble(r.desk) else { return assert false }
+    assert far.jumps == 3 && far.jump_milli > 80_000_000
+    // A minute later it is over, though it is remembered in the count.
+    tda_run(mut r, .Some(75_040), 1_500)
+    assert timecode_trouble(r.desk) == .Some(TimecodeTrouble { jumps: 3 })
+    // Another source begins anew.
+    r.show.house.setup = .None
+    tda_run(mut r, .None, 1)
+    assert timecode_trouble(r.desk).is_none()
+}
+
+test "timecode alerts: the health desk fires for a lost source after five seconds and for a jump at once, and resolves both" {
+    let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(new_media())
+    defer { let _ = std.sync.Mutex.into_inner(move media) }
+    let health: std.sync.Mutex<DiagnosticWatch> = std.sync.Mutex.new(new_diagnostics())
+    defer { let _ = std.sync.Mutex.into_inner(move health) }
+    let r = TdaRig { show: td_show(freemix.types.FPS_25), encoder: freemix.timecode_ltc.LtcEncoder.new(48_000, 0.1) }
+    r.show.current_frame = 1
+    r.show.house.setup = .Some(td_setup(r.show)?)
+    let place: u64 = 90_000
+    provide { StatisticsDesk.Off } {
+        for t in 1..100u64 {
+            // Pulled from second 10 to 20, and back three frames ahead.
+            let on = t <= 10 || t > 20
+            if t == 21 { place += 3 }
+            tda_run(mut r, if on { .Some(place) } else { .None }, 25)
+            place += 25
+            media.with { mut live => live.timecode.grid = r.desk.grid; live.timecode.watch = r.desk.watch; live.timecode.decoder = .Some(freemix.timecode_ltc.LtcDecoder.new(48_000)) }
+            watch_health(media, health, t, t, t * 1_000)
+            let (lost, jump) = health.with { watch => (dgd_value(watch, .TimecodeLost, t * 1_000), dgd_value(watch, .TimecodeJump, t * 1_000)) }
+            assert lost.is_some() == (t >= 15 + 1 && t <= 20)
+            assert jump.is_some() == (t >= 21 && t <= 80)
+        }
+    }
+}

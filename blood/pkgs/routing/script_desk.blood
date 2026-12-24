@@ -4,7 +4,7 @@ namespace freemix.routing
 // the checks against the answer the operator saw, and the text. Usage errors
 // repeat no argument, and only `script show` prints script text or a ticket.
 
-pub const SCRIPT_BOARD_USAGE: str = "scripts | script show ID | script log [ID] [after:LINE] | script create ID NAME file:PATH|text:SOURCE|wasm:PATH | script edit ID [name:NAME] [file:PATH|text:SOURCE|wasm:PATH] | script remove|run ID | script stop ID|all | script resume|discard ID ticket:TICKET"
+pub const SCRIPT_BOARD_USAGE: str = "scripts | script show|wat ID | script log [ID] [after:LINE] | script create ID NAME file:PATH|text:SOURCE|wasm:PATH | script edit ID [name:NAME] [file:PATH|text:SOURCE|wasm:PATH] | script remove|run ID | script stop ID|all | script resume|discard ID ticket:TICKET"
 
 @derive(Eq, Show)
 pub enum ScriptBoardSource {
@@ -22,6 +22,8 @@ pub enum ScriptBoardAction {
     Help
     List
     Show { script: u64 }
+    /// The module of a script, in the WebAssembly text format.
+    Wat { script: u64 }
     /// What runs did, from the line after `after` on.
     Log { script: Option<u64>, after: u64 }
     Create { script: u64, name: str, source: ScriptBoardSource }
@@ -42,7 +44,7 @@ pub enum ScriptBoardOrder {
 
 /// The least role. A script may need more, which its `needs` tells.
 pub fn ScriptBoardAction.role(action: ScriptBoardAction) -> freemix.protocol.Role {
-    match action { .Help => .Viewer, .Create { .. } | .Edit { .. } | .Remove { .. } => .Graphics, _ => .Operator }
+    match action { .Help => .Viewer, .Wat { .. } | .Create { .. } | .Edit { .. } | .Remove { .. } => .Graphics, _ => .Operator }
 }
 
 /// The script to read in detail before `script_board_order`.
@@ -139,6 +141,7 @@ pub fn parse_script_board(words: [str]) -> ScriptBoardAction fails { Usage } {
     let script = positive(words[2], "script ID")?
     match words[1] {
         "show" if count == 3 => .Show { script },
+        "wat" if count == 3 => .Wat { script },
         "remove" if count == 3 => .Remove { script },
         "run" if count == 3 => .Run { script },
         "stop" if count == 3 => .Stop { script },
@@ -213,7 +216,7 @@ priv fn script_board_idle(row: freemix.protocol.ScriptDeskRow) -> Result<(), str
 pub fn script_board_order(action: ScriptBoardAction, seen: Option<freemix.protocol.ScriptDeskMessage>, file: Option<str> = .None)
     -> Result<ScriptBoardOrder, str> {
     match action {
-        .Help | .List | .Show { .. } | .Log { .. } => return .Err("this only reads"),
+        .Help | .List | .Show { .. } | .Wat { .. } | .Log { .. } => return .Err("this only reads"),
         .StopAll => return .Ok(.Command(.StopScript { runs: [] })),
         .Recover(op) => return .Ok(.Recover(op.clone())),
         _ => {},
@@ -222,7 +225,7 @@ pub fn script_board_order(action: ScriptBoardAction, seen: Option<freemix.protoc
     let known: Option<freemix.protocol.ScriptDeskDetail> = match msg.reply {
         .Detail { detail } => if action.reads() == .Some(detail.row.script) { .Some(detail.clone()) } else { return .Err("read the script first") },
         .Unknown { script } => if action.reads() == .Some(script) { .None } else { return .Err("read the script first") },
-        .List { .. } | .Module { .. } | .Log { .. } => return .Err("read the script first"),
+        .List { .. } | .Module { .. } | .Bytes { .. } | .Log { .. } => return .Err("read the script first"),
     }
     if action is .Create { script, name, source } {
         if known is .Some(d) && !d.row.missing { return .Err("this script ID is taken; use script edit") }
@@ -351,6 +354,7 @@ pub fn script_board_text(msg: freemix.protocol.ScriptDeskMessage) -> str {
         .Detail { detail } => script_board_detail_text(detail, msg.frame),
         .Unknown { script } => "There is no script ${script}\n",
         .Module { module } => "module ${module.sha256} ${module.received} bytes\n",
+        .Bytes { piece } => "module ${piece.sha256} ${piece.bytes} bytes\n",
         .Log { log } => {
             if log.lines.is_empty() { return "No log lines\n" }
             let out = ""

@@ -1,0 +1,53 @@
+namespace freemix.capture_node
+
+priv fn rrt_block(v: f32) -> Vec<f32> { Vec.filled(1_920, v) }
+
+test "relay return: only a node with a speaker hears the studio, in order, bounded, with the age of the sound" {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        let config = relay_test_config("desk", RELAY_TEST_TOKEN)
+        config.speaker = true
+        let n = RelayNode.new(config, [relay_test_offer(1, .Screen, "screen:1")])?
+        n.start()
+        assert !d.has_speaker("desk") && d.speak("desk", rrt_block(0.5), 0) == .Closed
+        let now = relay_test_run(mut n, mut d, 0, 20)
+        assert d.has_speaker("desk") && !d.has_speaker("other") && d.speak("other", rrt_block(0.5), now * 1_000_000) == .Closed
+        assert d.speak("desk", rrt_block(0.5), now * 1_000_000) == .Queued { displaced: 0 }
+        assert d.speak("desk", [0.0f32], now * 1_000_000) == .Refused && d.speak("desk", rrt_block(0.0 / 0.0), now * 1_000_000) == .Refused
+        let after = relay_test_run(mut n, mut d, now, 2)
+        let got = n.take_heard()
+        assert got.len() == 1 && got[0].samples == rrt_block(0.5) && n.take_heard().is_empty()
+        // Mixed at `now` on the studio's clock, which is that much on the node's.
+        let mixed = now * 1_000_000 + RELAY_TEST_AHEAD
+        assert got[0].captured_ns + 10_000_000 >= mixed && got[0].captured_ns <= mixed + 10_000_000
+        // Ten blocks before the link moves: the newest four are left.
+        for i in 0..10u64 { let _ = d.speak("desk", rrt_block(i.to_f32() / 16.0), after * 1_000_000) }
+        let _ = relay_test_run(mut n, mut d, after, 2)
+        let late = n.take_heard()
+        assert late.len() == 4 && late[0].samples[0] == 0.375 && late[3].samples[0] == 0.5625
+        assert n.status().heard == 5 && n.status().unheard == 6 && n.status().phase == .Live
+    } }
+}
+
+test "relay return: sound for a node without a speaker ends the link, and a cut link leaves none behind" {
+    provide { RelayTestWireMemory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        let n = relay_test_node("desk")?
+        let now = relay_test_run(mut n, mut d, 0, 20)
+        assert !d.has_speaker("desk")
+        // A studio that sends it all the same breaks the protocol.
+        d.peers[0].speaker = true
+        let _ = d.speak("desk", rrt_block(0.5), now * 1_000_000)
+        let _ = relay_test_run(mut n, mut d, now, 2)
+        assert n.take_heard().is_empty() && n.status().fault == .Some(.Protocol)
+        let config = relay_test_config("desk", RELAY_TEST_TOKEN)
+        config.speaker = true
+        let m = RelayNode.new(config, [relay_test_offer(1, .Screen, "screen:1")])?
+        m.start()
+        let at = relay_test_run(mut m, mut d, 100_000, 20)
+        assert d.speak("desk", rrt_block(0.5), at * 1_000_000) == .Queued { displaced: 0 }
+        RelayTestWire.cut()
+        let _ = relay_test_run(mut m, mut d, at, 2)
+        assert m.take_heard().is_empty() && !d.has_speaker("desk")
+    } }
+}

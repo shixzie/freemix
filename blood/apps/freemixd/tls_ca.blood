@@ -1,0 +1,52 @@
+namespace freemixd_main
+
+// Which certificates FFmpeg accepts of the servers that this show sends to or copies from. The system's
+// authorities always count. A studio with its own names one more here.
+
+pub const TLS_CA_HELP: str = "  --tls-ca-file FILE            also trust the certificate authority in this PEM file, for rtmps\n                                stream targets and for rtsps and rtmps recorded with --record-direct\n"
+
+priv fn take_tls_option(args: Vec<str>) -> (Vec<str>, Option<str>) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let found: Option<str> = .None
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg != "--tls-ca-file" && !arg.starts_with("--tls-ca-file=") { rest.push(arg); continue }
+        if found.is_some() { fail freemix.daemon_arguments.ArgError { message: "--tls-ca-file was given twice" } }
+        let value = if arg.contains("=") { arg[14..].clone() } else if i < args.len() { i += 1; args[i - 1].clone() } else { "" }
+        if value.is_empty() { fail freemix.daemon_arguments.ArgError { message: "--tls-ca-file needs a file" } }
+        found = .Some(value)
+    }
+    (rest, found)
+}
+
+/// The file's real place. A typing mistake must stop the launch: without its authority every server is refused.
+priv fn tls_ca_place(file: Option<str>, cwd: str) -> Option<str> needs { std.sys.Fs } fails { MediaError } {
+    let .Some(name) = file else { return .None }
+    let error = MediaError { message: "--tls-ca-file must name a readable PEM certificate file" }
+    let path = std.sys.Fs.resolve(if name.starts_with("/") { name.clone() } else { std.path.join(cwd, name) }) catch { _ => fail error.clone() }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576) catch { _ => fail error.clone() }
+    if !std.text.from_utf8_lossy(bytes.view_of()).contains("-----BEGIN CERTIFICATE-----") { fail error }
+    .Some(path)
+}
+
+priv fn trusting(target: freemix.live_sink.SinkTarget, ca: str) -> freemix.live_sink.SinkTarget {
+    if target is .Rtmp { url, key, .. } && url.starts_with("rtmps://") { return .Rtmp { url: url.clone(), key: key.clone(), ca_file: .Some(ca.clone()) } }
+    target.clone()
+}
+
+/// Every stream the show sends over TLS.
+priv fn trust_ca(mut live: MediaState, file: Option<str>) {
+    let .Some(ca) = file else { return }
+    for d in mut live.destinations {
+        d.spec.target = trusting(d.spec.target, ca)
+        if d.alternate is .Some(other) { d.alternate = .Some(trusting(other, ca)) }
+    }
+    if live.key_fill.plan.clone() is .Some(plan) {
+        let next = plan.clone()
+        next.fill.target = trusting(plan.fill.target, ca)
+        next.key.target = trusting(plan.key.target, ca)
+        live.key_fill.plan = .Some(move next)
+    }
+}

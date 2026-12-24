@@ -294,7 +294,8 @@ test "vmix subscriptions: vMix clients leave room for control and never cross in
         let vmix = VW_LISTENER + 1
         let clients = [VwWire.dial(vmix), VwWire.dial(vmix), VwWire.dial(vmix)]
         assert SessionIo.poll_once(0) == 2
-        assert !VwWire.closed(clients[0]) && !VwWire.closed(clients[1]) && VwWire.closed(clients[2])
+        for raw in clients { assert !VwWire.closed(raw) }
+        assert vw_text(clients[2]) == ""
         let stranger = VwWire.dial(control)
         let viewer = VwWire.dial(control)
         assert SessionIo.poll_once(1) == 4
@@ -314,7 +315,7 @@ test "vmix subscriptions: vMix clients leave room for control and never cross in
     }
 }
 
-test "vmix compat: 32 clients follow the show at once, one more is turned away" {
+test "vmix compat: 32 clients follow the show at once, the next ones wait for a place" {
     // Beside another listener, as in the daemon, vMix gets half of the places.
     let config = Config { ports: Ports { control: .Some(0), vmix_tcp: .Some(0) }, trusted_vmix: .Some(caller(.Operator)) }
     provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles,
@@ -326,25 +327,21 @@ test "vmix compat: 32 clients follow the show at once, one more is turned away" 
             clients.push(vw_meet(vmix))
             VwWire.say(clients[i], "SUBSCRIBE TALLY\r\nSUBSCRIBE ACTS\r\n")
         }
+        // As Companion's module does, this one asks at once and only once.
+        VwWire.say(clients[32], "TALLY\r\n")
         for now in 0..12 { let _ = SessionIo.poll_once(now) }
-        let served: u64 = 0
-        for raw in clients {
-            if VwWire.closed(raw) { continue }
-            served += 1
-            assert vw_text(raw) == "${VW_HELLO}SUBSCRIBE OK TALLY Subscribed\r\nSUBSCRIBE OK ACTS Subscribed\r\nTALLY OK 1200\r\n"
+        assert !VwWire.closed(clients[32]) && vw_text(clients[32]) == ""
+        for i in 0..32 {
+            assert vw_text(clients[i]) == "${VW_HELLO}SUBSCRIBE OK TALLY Subscribed\r\nSUBSCRIBE OK ACTS Subscribed\r\nTALLY OK 1200\r\n"
         }
-        assert served == 32
         VwWire.say(clients[0], "FUNCTION Cut\r\n")
         for now in 12..14 { let _ = SessionIo.poll_once(now) }
         let change = "TALLY OK 2100\r\nACTS OK Input 1 0\r\nACTS OK Input 2 1\r\nACTS OK InputPreview 2 0\r\nACTS OK InputPreview 1 1\r\n"
         for i in 0..32 { assert vw_text(clients[i]) == (if i == 0 { "FUNCTION OK Completed\r\n${change}" } else { change }) }
-        // The place of one that leaves is free again.
+        // The place of one that leaves goes to who waits, whose words are still there.
         VwWire.say(clients[31], "QUIT\r\n")
-        let _ = SessionIo.poll_once(14)
-        let late = vw_meet(vmix)
-        VwWire.say(late, "TALLY\r\n")
-        for now in 15..17 { let _ = SessionIo.poll_once(now) }
-        assert vw_text(late) == "${VW_HELLO}TALLY OK 2100\r\n"
+        for now in 14..17 { let _ = SessionIo.poll_once(now) }
+        assert vw_text(clients[32]) == "${VW_HELLO}SUBSCRIBE OK TALLY Subscribed\r\nSUBSCRIBE OK ACTS Subscribed\r\nTALLY OK 2100\r\nTALLY OK 2100\r\n"
         SessionIo.close()
     }
 }

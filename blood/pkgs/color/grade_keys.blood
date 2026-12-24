@@ -7,12 +7,26 @@ namespace freemix.color
 // Gain and power are ratios and move evenly in their logarithm: from 1 to 4 the
 // middle is 2. With lift at rest gain is the CDL's slope. Exposure is in stops,
 // which is a logarithm already. Everything else moves in a straight line.
-// Curves have no keys, for there is no way between two of them that is always
-// one; and nothing here is a hue, whose way round the circle would matter.
+// Of a curve, each point's height has a key and its place stays, so that there
+// is always a curve between two of them. Points count from 1 in a name, as in
+// `grade_curve_red_3`. A turn of hue is a change, at most half a circle either
+// way, so its way round the circle does not matter.
 
 pub const GRADE_KEY_COUNT: u64 = 23
 /// The one key that needs something else: a LUT in the grade.
 pub const GRADE_KEY_LUT_MIX: u64 = 22
+
+/// With the points of the curves, which follow the others, 16 to a curve.
+pub const GRADE_KEY_ALL: u64 = 135
+priv const GRADE_KEY_POINTS: u64 = 16
+priv const GRADE_KEY_CURVES: [str; 7] = ["grade_curve_master", "grade_curve_red", "grade_curve_green", "grade_curve_blue",
+    "grade_hue_hue", "grade_hue_saturation", "grade_luma_saturation"]
+
+/// The curve, 0 to 6 in the order of `GRADE_KEY_CURVES`, and the point from 0.
+pub fn grade_key_point(i: u64) -> Option<(u64, u64)> {
+    if i < GRADE_KEY_COUNT || i >= GRADE_KEY_ALL { return .None }
+    .Some(((i - GRADE_KEY_COUNT) / GRADE_KEY_POINTS, (i - GRADE_KEY_COUNT) % GRADE_KEY_POINTS))
+}
 
 priv const GRADE_KEY_NAMES: [str; 23] = [
     "grade_exposure", "grade_contrast", "grade_saturation", "grade_temperature", "grade_tint",
@@ -23,7 +37,7 @@ priv const GRADE_KEY_NAMES: [str; 23] = [
     "grade_wheel_saturation", "grade_lut_mix",
 ]
 
-/// The numbers of one grade. Curves come along unchanged.
+/// The numbers of one grade.
 @derive(Copy, Eq, Show)
 pub struct GradeKeyed {
     /// Exposure in thousandths of a stop, contrast and saturation in
@@ -32,17 +46,32 @@ pub struct GradeKeyed {
     pub depth: Option<GradeDepth> = .None
 }
 
-/// The name of key `i` below `GRADE_KEY_COUNT`.
-pub fn grade_key_name(i: u64) -> str { GRADE_KEY_NAMES[i].clone() }
+/// The name of key `i` below `GRADE_KEY_ALL`.
+pub fn grade_key_name(i: u64) -> str {
+    if grade_key_point(i) is .Some(at) { return "${GRADE_KEY_CURVES[at.0]}_${at.1 + 1}" }
+    GRADE_KEY_NAMES[i].clone()
+}
 
 pub fn grade_key_index(name: str) -> Option<u64> {
     if !name.starts_with("grade_") { return .None }
     for i in 0..GRADE_KEY_COUNT { if GRADE_KEY_NAMES[i] == name { return .Some(i) } }
+    for c in 0..7u64 {
+        if !name.starts_with(GRADE_KEY_CURVES[c]) { continue }
+        for p in 0..GRADE_KEY_POINTS {
+            let i = GRADE_KEY_COUNT + c * GRADE_KEY_POINTS + p
+            if grade_key_name(i) == name { return .Some(i) }
+        }
+    }
     .None
 }
 
 /// The values a key may hold.
 pub fn grade_key_limits(i: u64) -> (i64, i64) {
+    if grade_key_point(i) is .Some(at) {
+        if at.0 < 4 { return (0, MAX_CURVE_COORDINATE.to_i64()) }
+        let most = (if at.0 == 4 { MAX_DEPTH_HUE_TURN } else { MAX_HUE_CURVE_VALUE }).to_i64()
+        return (-most, most)
+    }
     match i {
         0 => (-10_000, 10_000)
         1 | 2 => (0, 4_000)
@@ -83,8 +112,52 @@ priv fn GradeKeyed.wheels(g: GradeKeyed) -> GradeWheels {
     GradeWheels.neutral()
 }
 
-/// What key `i` is worth in this grade. `None`: a LUT's mix, without a LUT.
+priv fn GradeCurveSet.one(s: GradeCurveSet, n: u64) -> Option<GradeCurve> { match n { 0 => s.master, 1 => s.red, 2 => s.green, _ => s.blue } }
+
+priv fn GradeHueCurves.one(s: GradeHueCurves, n: u64) -> Option<GradeHueCurve> { match n { 0 => s.hue_hue, 1 => s.hue_saturation, _ => s.luma_saturation } }
+
+priv fn GradeKeyed.point(g: GradeKeyed, curve: u64, point: u64) -> Option<i64> {
+    let .Some(depth) = g.depth else { return .None }
+    if curve < 4 {
+        if depth.curves is .Some(set) && set.one(curve) is .Some(c) && point < c.count.to_u64() { return .Some(c.places[point].y.to_i64()) }
+        return .None
+    }
+    if depth.hues is .Some(set) && set.one(curve - 4) is .Some(c) && point < c.count.to_u64() { return .Some(c.places[point].value.to_i64()) }
+    .None
+}
+
+// A point that the curve does not have stays away.
+priv fn GradeKeyed.set_point(mut g: GradeKeyed, curve: u64, point: u64, value: i64) {
+    let .Some(depth) = g.depth else { return }
+    if g.point(curve, point).is_none() { return }
+    if curve < 4 {
+        let .Some(set) = depth.curves else { return }
+        let .Some(c) = set.one(curve) else { return }
+        c.places[point] = CurvePoint { x: c.places[point].x, y: value.to_u16() }
+        match curve { 0 => { set.master = .Some(c) }, 1 => { set.red = .Some(c) }, 2 => { set.green = .Some(c) }, _ => { set.blue = .Some(c) } }
+        depth.curves = .Some(set)
+    } else {
+        let .Some(set) = depth.hues else { return }
+        let .Some(c) = set.one(curve - 4) else { return }
+        c.places[point] = HuePoint { position: c.places[point].position, value: value.to_i16() }
+        match curve { 4 => { set.hue_hue = .Some(c) }, 5 => { set.hue_saturation = .Some(c) }, _ => { set.luma_saturation = .Some(c) } }
+        depth.hues = .Some(set)
+    }
+    g.depth = .Some(depth)
+}
+
+/// Every point of these curves that has a key: its number and its height.
+pub fn grade_curve_keys(curves: Option<GradeCurveSet>, hues: Option<GradeHueCurves>) -> Vec<(u8, i64)> {
+    let g = GradeKeyed { basic: [0, 0, 0, 0, 0], depth: .Some(GradeDepth { curves, hues }) }
+    let out: Vec<(u8, i64)> = []
+    for i in GRADE_KEY_COUNT..GRADE_KEY_ALL { if g.value(i) is .Some(v) { out.push((i.to_u8(), v)) } }
+    move out
+}
+
+/// What key `i` is worth in this grade. `None`: a LUT's mix without a LUT, or
+/// a point that the curve does not have.
 pub fn GradeKeyed.value(g: GradeKeyed, i: u64) -> Option<i64> {
+    if grade_key_point(i) is .Some(at) { return g.point(at.0, at.1) }
     if i < 5 { return .Some(g.basic[i]) }
     if i == GRADE_KEY_LUT_MIX {
         if g.depth is .Some(depth) && depth.lut is .Some(chosen) { return .Some(chosen.mix.to_i64()) }
@@ -109,6 +182,7 @@ pub fn GradeKeyed.set(mut g: GradeKeyed, i: u64, value: i64) {
         g.basic[i] = held
         return
     }
+    if grade_key_point(i) is .Some(at) { return g.set_point(at.0, at.1, held) }
     let depth = g.depth ?? GradeDepth {}
     if i == GRADE_KEY_LUT_MIX {
         let .Some(chosen) = depth.lut else { return }

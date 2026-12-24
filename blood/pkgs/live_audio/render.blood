@@ -79,6 +79,7 @@ priv fn sync_controls(mut a: LiveAudio, show: freemix.engine.ShowState) -> bool 
     if show.switcher.mixes.len() > BANK { fail RenderError.Capacity }
     check_controls(show)?
     project_gains(mut a.project, show.buses)?
+    fit_stage(mut a, show)?
     for mix in mut a.mixes { sync_bus_racks(mut mix, show)? }
     for mix in mut a.buses.dry { sync_bus_racks(mut mix, show)? }
     let solo = false
@@ -106,7 +107,7 @@ priv fn sync_controls(mut a: LiveAudio, show: freemix.engine.ShowState) -> bool 
 priv fn send(mut mixes: Vec<Mix>, heard: freemix.types.InputId, reads: u64, bus: u64, block: [f32], g: Ramp) {
     for mix in mut mixes {
         if excludes(mix.minus, heard, reads) { continue }
-        accumulate_ramp(block, g, mut mix.samples[bus * block.len()..(bus + 1) * block.len()])
+        accumulate_cut(block, g, mut mix.samples[bus * block.len()..(bus + 1) * block.len()])
     }
 }
 
@@ -154,7 +155,7 @@ priv fn route_strip(mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip, 
         ch.meter = ch.meter.observed(0.0, 0.0, 0.9, 15)
         return
     }
-    apply_ramp(mut block, fade)
+    apply_cut(mut block, fade)
     glide_block(block, level, mut scratch)
     for lane in mut lanes { accumulate_ramp(scratch, lane.gains[k], mut lane.samples) }
     for lane in mut buses.lanes { accumulate_ramp(scratch, lane.gains[k], mut lane.samples) }
@@ -359,6 +360,7 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
         for i in 0..n { a.program[i] = a.mixes[0].samples[i] }
         apply_ramp(mut a.program[0..n], a.fade)
     }
+    run_stage(mut a, n)?
     for d in mut a.destinations {
         let ramp = if d.excluded { Ramp {} } else if main is .Some(row) {
             fade_ramp(show.output_fade(d.id, show.switcher.mixes[row].fade_to_black))
@@ -367,17 +369,34 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
             apply_ramp(mut a.lanes[i].samples[0..n], ramp)
             continue
         }
+        let cut = Ramp {}
         if d.project_bus is .Some(i) {
             let gain = a.project.gain[i].to_f32()
-            ramp.from *= d.level ?? gain
-            ramp.to *= gain
+            if stage_sound(a.stage, i, d.mix, n) is .Some(from) {
+                // Its faders were applied on the way here.
+                d.level = .Some(gain)
+                d.using_fade = true
+                for k in 0..n { d.faded[k] = a.stage.sound[from + k] }
+                apply_ramp(mut d.faded[0..n], ramp)
+                continue
+            }
+            let last = d.level ?? gain
             d.level = .Some(gain)
+            if last != gain && (last == 0.0 || gain == 0.0) {
+                // A mute keeps its own short time beside a fade of the output.
+                cut = Ramp { from: if last == 0.0 { 0.0 } else { 1.0 }, to: if gain == 0.0 { 0.0 } else { 1.0 } }
+                last = std.num.max<f32>(last, gain)
+                gain = last
+            }
+            ramp.from *= last
+            ramp.to *= gain
         }
-        d.using_fade = !is_unity(ramp)
+        d.using_fade = !is_unity(ramp) || !is_unity(cut)
         if !d.using_fade { continue }
         let base = d.bus * n
         for i in 0..n { d.faded[i] = a.mixes[d.mix].samples[base+i] }
         apply_ramp(mut d.faded[0..n], ramp)
+        apply_cut(mut d.faded[0..n], cut)
     }
     mark_bars(mut a.bank, show)
     for k in 0..8 {

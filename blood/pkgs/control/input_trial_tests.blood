@@ -62,3 +62,36 @@ test "vetting: a module is tried when its last piece comes, and a refused one le
         assert core.script_files.uploads.is_empty() && core.script_modules.loaded.is_empty()
     }
 }
+
+priv fn itr_script(source: str) -> freemix.protocol.CommandPayload {
+    .SetScript { script: 9, spec: freemix.protocol.ScriptSpec { name: "Nine", source: source.clone() }, position: .None }
+}
+
+test "vetting: a script is tried with the module file it would read, and not once that is at hand" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        let admin = tdc_caller(.Admin, false)
+        let plain = itr_cmd(core, "plain", itr_script("cut\n"))
+        assert core.input_trial(admin, .Command(plain.clone())) == .Some(InputTrial { about: peer_command(admin, plain).idempotency_key.clone(),
+            input: .Script { source: "cut\n", module: [] } })
+        assert core.input_trial(tdc_caller(.Viewer, false), .Command(plain.clone())) == .None
+        assert core.input_trial(tdc_caller(.Admin, true), .Command(plain.clone())) == .None
+        // Its text is read before its revision is refused.
+        plain.expected_revision = .Some(core.revision() + 1)
+        assert core.input_trial(admin, .Command(plain)).is_some()
+        // The file came by another way than the script desk: nobody has looked into it.
+        let bytes = sw_bytes(WASM_CUTTER)
+        let .Ok(script) = freemix.script.load_wasm_script(bytes.clone()) else { assert false; return }
+        let _ = freemix.persistence.store_asset(SW_ROOT, bytes.clone())?
+        let cmd = itr_cmd(core, "module", itr_script(script.manifest))
+        assert core.input_trial(admin, .Command(cmd.clone())) is .Some(trial) && trial.input == .Script { source: script.manifest.clone(), module: bytes.clone() }
+        // Refused: neither the text nor the file is read here.
+        core.offer_input_fault(.Some(InputFault { about: peer_command(admin, cmd).idempotency_key.clone(), code: "checker_failed", message: "no" }))
+        assert control_submit_at(mut core, admin, peer_command(admin, cmd), 0)? is .Rejected { code: "checker_failed", .. }
+        assert core.script_modules.loaded.is_empty()
+        core.offer_input_fault(.None)
+        assert control_submit_at(mut core, admin, peer_command(admin, cmd), 0)? is .Accepted { .. }
+        let again = itr_cmd(core, "again", itr_script(script.manifest))
+        assert core.input_trial(admin, .Command(again)) is .Some(next) && next.input is .Script { module: none, .. } && none.is_empty()
+    }
+}

@@ -7,9 +7,14 @@ priv struct BridgeChild {
     room: u64 = 700
     exited: bool = false
     released: bool = false
+    /// Sent instead of what a good adapter would send from now on.
+    raw: Option<Vec<u8>> = .None
 }
 
 priv service BridgeRig {
+    /// The bytes of one captured frame, taken away from the pipe.
+    fn record(id: u64) -> Vec<u8>
+    fn inject(id: u64, bytes: Vec<u8>)
     fn tick(id: u64)
     fn room(id: u64, bytes: u64)
     fn signal(id: u64, on: bool)
@@ -40,6 +45,11 @@ priv layer BridgePipes(move ports: Vec<freemix.io.BridgeCaps>): freemix.process.
     fn read(id: u64, port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer {
         let most = into.len()
         let (bytes, gone) = children.with { mut list =>
+            if list[id - 1].raw.take() is .Some(raw) {
+                let n = std.num.min<u64>(std.num.min<u64>(most, 333), raw.len())
+                list[id - 1].raw = .Some(raw[n..].to_vec())
+                return (raw[0..n].to_vec(), list[id - 1].exited)
+            }
             let data = list[id - 1].sim.take(std.num.min<u64>(most, 333))
             (data, list[id - 1].exited)
         }
@@ -68,6 +78,17 @@ priv layer BridgePipes(move ports: Vec<freemix.io.BridgeCaps>): freemix.process.
     fn abort(id: u64) { children.with { mut list => list[id - 1].released = true } }
     fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady { freemix.process.ProcReady {} }
     fn stderr(id: u64) -> freemix.process.StderrTail { freemix.process.StderrTail { bytes: [], dropped: 0 } }
+    fn record(id: u64) -> Vec<u8> {
+        children.with { mut list =>
+            let _ = try list[id - 1].sim.tick()
+            let all = list[id - 1].sim.take(1_000_000)
+            all[0..32 + std.bytes.load_u32_le(all, 24).to_u64()].to_vec()
+        }
+    }
+    fn inject(id: u64, bytes: Vec<u8>) {
+        let raw = bytes.clone()
+        children.with { mut list => list[id - 1].raw = .Some(raw.clone()) }
+    }
     fn tick(id: u64) { children.with { mut list => let _ = try list[id - 1].sim.tick() } }
     fn room(id: u64, bytes: u64) { children.with { mut list => list[id - 1].room = bytes } }
     fn signal(id: u64, on: bool) { children.with { mut list => list[id - 1].sim.status.signal = on } }

@@ -1,0 +1,114 @@
+namespace freemix.gateway
+
+// The presenter's page against the real control core, with a deck that only the desk below knows.
+
+/// Input 2 is a deck of three slides, input 3 one that is still being read.
+priv layer SlidesShow: freemix.ingress.Editors needs { freemix.ingress.Editors } {
+    fn web_desk(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage, now_ms: u64) -> freemix.ingress.WebDeskAnswer { .Missing }
+    fn page_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.PagedPageRequest)
+        -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>> {
+        if !(caller.role is .Operator | .Admin) { return .Some(.Err(sl_refusal(request, "permission_denied"))) }
+        if request.input.value == 3 { return .Some(.Err(sl_refusal(request, "unavailable"))) }
+        if request.input.value != 2 { return .Some(.Err(sl_refusal(request, "invalid_command"))) }
+        let content: freemix.protocol.PagedPageContent = if request.slide.is_some() {
+            .Slide(freemix.protocol.PagedSlide { current: 1, count: 3, title: "<b>Results</b>", next: "Thanks", notes: "Say hello\n<script>x</script>", notice: "" })
+        } else if request.page == 1 {
+            .Thumbnail { width: 2, height: 1, data: image.qoi_encode(image.Image { w: 2, h: 1, pixels: [200, 10, 20, 255, 0, 90, 255, 255] }) ?? [] }
+        } else { .Unavailable }
+        .Some(.Ok(freemix.protocol.PagedPageMessage { request_id: request.request_id.clone(), input: request.input, page: 1, content }))
+    }
+    ..
+}
+
+priv fn sl_refusal(request: freemix.protocol.PagedPageRequest, code: str) -> freemix.protocol.CommandResult {
+    .Rejected { id: request.request_id.clone(), code: code.clone(), message: "/private/deck.pptx", fields: [], current_revision: 0, retryable: false, reason: .None }
+}
+
+priv fn sl_do(server: http.TestServer, jar: str, csrf: str, n: u64, form: str) -> (u16, RoomReply) needs { http.Exchange } {
+    let once = std.enc.hex_32(std.crypto.sha256("${n}"))[0..32]
+    let res = server.call(post("/presenter/do", jar, "csrf=${csrf}&once=${once}&${form}"))
+    let reply = std.json.decode<RoomReply>(res.body_text() ?? "") catch { _ => RoomReply { ok: false, why: "unreadable" } }
+    (res.status, move reply)
+}
+
+priv fn sl_state(server: http.TestServer, jar: str, input: u64) -> SlidesState needs { http.Exchange } {
+    std.json.decode<SlidesState>(server.call(get("/presenter/state?input=${input}", jar)).body_text() ?? "") catch { _ => SlidesState { why: "unreadable" } }
+}
+
+test "web presenter: slide, notes and pictures reach an operator, explained in both languages" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(4, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, SlidesShow } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            for lang in ["en", "es"] {
+                let html = page_text(server, "/presenter?lang=${lang}", jar)
+                assert wg_check("presenter ${lang}", html) >= 10
+                wg_help("presenter ${lang}", html)
+                assert html.contains(if lang == "es" { "<h1>Presentador</h1>" } else { "<h1>Presenter</h1>" }) && !html.contains("http-equiv='refresh'")
+                // Decks only, also one that is not read yet. A name of the show stays text.
+                assert std.text.count(html, "<option") == 2 && html.contains("<option dir='auto' value='2' selected>") && html.contains("value='3'") && !html.contains("<b>Ana")
+            }
+            assert page_text(server, "/presenter?input=3", jar).contains("value='3' selected")
+            let page = server.call(get("/presenter", jar))
+            wg_policy("presenter", page, page.body_text()?)
+            let state = sl_state(server, jar, 2)
+            assert state.page == 1 && state.count == 3 && state.title == "<b>Results</b>" && state.next == "Thanks" && state.notes.contains("<script>") && state.why.is_empty()
+            assert sl_state(server, jar, 3).why.starts_with("The slides are not ready yet.|")
+            assert sl_state(server, jar, 1).why.starts_with("This input is no slideshow") && sl_state(server, jar, 0).why.starts_with("This show has no")
+            let shot = server.call(get("/presenter/picture?input=2&page=1", jar))
+            assert shot.status == 200 && shot.header("Content-Type") == .Some("image/png")
+            let picture = image.decode(shot.body, image.Caps { max_pixels: 100 })?
+            assert picture.w == 2 && picture.h == 1 && picture.pixels[0] == 200 && picture.pixels[6] == 255
+            for (path, status) in [("input=2&page=2", 204u16), ("input=3&page=0", 204), ("input=2&page=x", 400), ("input=0&page=0", 400), ("input=2&page=99999999999", 400)] {
+                assert server.call(get("/presenter/picture?${path}", jar)).status == status
+            }
+            // Every sentence the server may answer with has its words in the script.
+            for text in [state.why, sl_state(server, jar, 3).why, sl_state(server, jar, 1).why, sl_state(server, jar, 0).why] {
+                assert SLIDES_SCRIPT.contains(text.split("|")[0])
+            }
+        } } }
+    }
+}
+
+test "web presenter: a press turns the page once, and only an operator's" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(4, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, SlidesShow } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            for path in ["/presenter/state?input=2", "/presenter/picture?input=2&page=1"] { assert server.get(path).status == 401 }
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            let key = rm_key(page_text(server, "/presenter", jar))
+            let wanted: Vec<(str, freemix.protocol.PagedNavigation)> = [("op=next", .Next), ("op=back", .Previous), ("op=first", .First), ("op=last", .Last), ("op=go&page=3", .Goto(2))]
+            for i in 0..wanted.len() {
+                let (status, _) = sl_do(server, jar, key, i, "input=2&${wanted[i].0}")
+                let sent = MixerProbe.sent()
+                assert status == 200 && sent.len() == i + 1 && sent[i].payload is .PageNavigate { input, navigation } && input.value == 2 && navigation == wanted[i].1
+            }
+            // The same press again carries the same id, which the show answers once.
+            let _ = sl_do(server, jar, key, 0, "input=2&op=next")
+            assert MixerProbe.sent()[5].id == MixerProbe.sent()[0].id && MixerProbe.sent()[1].id != MixerProbe.sent()[0].id
+            for form in ["input=2&op=go&page=0", "input=2&op=go", "input=2&op=go&page=x", "input=0&op=next", "input=2&op=cut", "op=next"] {
+                assert sl_do(server, jar, key, 50, form).0 == 400
+            }
+            let good = "csrf=${key}&once=0123456789abcdef0123456789abcdef&input=2&op=next"
+            assert server.call(post("/presenter/do", jar, good, "https://evil.test")).status == 403 && server.call(post("/presenter/do", jar, good.replace(key, "00"))).status == 403
+            assert server.call(post("/presenter/do", "", good)).status == 401 && server.call(get("/presenter/do", jar)).status == 405
+            assert server.call(get("/presenter/state?input=2", jar).header("Sec-Fetch-Site", "cross-site")).status == 403
+            assert MixerProbe.sent().len() == 6
+
+            // Notes are for operators: others see why, and nothing of the deck.
+            for token in ["watch", "mixer"] {
+                let other = extract(authenticate(server, token), COOKIE)
+                let html = page_text(server, "/presenter", other)
+                let state = sl_state(server, other, 2)
+                assert !html.contains("<option") && state.why.starts_with("Slides and notes need an operator.") && state.notes.is_empty() && state.title.is_empty()
+                assert server.call(get("/presenter/picture?input=2&page=1", other)).status == 403
+                assert !sl_do(server, other, rm_key(html), 60, "input=2&op=next").1.ok
+            }
+            assert MixerProbe.sent().len() == 6
+        } } }
+    }
+}

@@ -9,6 +9,9 @@ priv const TTL: u64 = 28800
 /// Browsers cap cookie lifetimes at 400 days.
 priv const DEVICE_TTL: u64 = 34_560_000
 priv const LIMIT: u64 = 64
+/// Sessions of one access token, which many people may share. Another sign-in then ends its oldest,
+/// so that one token never keeps the holders of another out.
+priv const PER_TOKEN: u64 = 32
 
 // Secrets live only in this layer's in-memory table. No Show or JSON derives.
 priv struct Session {
@@ -77,6 +80,16 @@ priv fn install(mut sessions: Vec<Session>, session: Session, previous: str) -> 
     // a single device from filling the table.
     if device_token(session.token) {
         sessions.retain { s => s.token != session.token }
+    } else {
+        let mine: u64 = 0
+        let oldest: Option<u64> = .None
+        for i in 0..sessions.len() {
+            if sessions[i].token != session.token { continue }
+            mine += 1
+            let older = match oldest { .Some(j) => sessions[i].issued < sessions[j].issued, .None => true }
+            if older { oldest = .Some(i) }
+        }
+        if mine >= PER_TOKEN && oldest is .Some(i) { let _ = sessions.try_remove(i) }
     }
     if sessions.len() >= LIMIT { return false }
     for s in sessions {
@@ -122,7 +135,7 @@ priv fn login(req: http.Request, form: str, host: str, es: bool, store: std.sync
         let client = freemix.web_access.ClientAddress.current()
         match (try freemix.web_access.WebAccess.redeem(code, label, client)) {
             .Ok(device) => token = device.token.clone(),
-            .Err(.RateLimited { retry_after_s }) => return problem(429, es).with_header("Retry-After", "${retry_after_s}"),
+            .Err(.RateLimited { retry_after_s, everyone }) => return problem(429, es, "/", everyone).with_header("Retry-After", "${retry_after_s}"),
             .Err(.BadRequest) => return problem(400, es),
             .Err(.Invalid) => return problem(401, es),
             .Err(.Expired) => return problem(410, es),

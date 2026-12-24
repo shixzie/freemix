@@ -87,6 +87,9 @@ pub struct GradePreviewHead {
     @std.Json(omit_empty: true) pub wipe: Option<u16> = .None
     /// The parade and histogram of both pictures come last.
     pub detail: bool = false
+    /// The saved grade as its keyframes have it at the still's frame, which is
+    /// what the first picture shows. Absent when no key moves it.
+    @std.Json(omit_empty: true) pub keyed: Option<GradeDeskValues> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -198,6 +201,10 @@ pub fn GradePreviewHead.rows(head: GradePreviewHead) -> u16 { if head.wipe.is_so
 pub fn GradePreviewHead.validate(head: GradePreviewHead) fails { WireError } {
     head.target.validate()?
     head.values.validate()?
+    if head.keyed is .Some(keyed) {
+        if !head.graded || !(head.target is .Layer { .. }) { fail bad_grade_preview("keyed") }
+        keyed.validate()?
+    }
     // A cropped layer can be smaller than anything one may ask for.
     if head.width == 0 || head.height == 0 || head.width > MAX_GRADE_PREVIEW_WIDTH || head.height > MAX_GRADE_PREVIEW_HEIGHT {
         fail bad_grade_preview("size")

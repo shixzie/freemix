@@ -199,7 +199,7 @@ pub fn PeriodicCatmullRom.evaluate(curve: PeriodicCatmullRom, x: f32) -> f32 {
     let first = positions[0]
     let offset = x - first
     if n == 1 || !std.f32.is_finite(offset) { return values[0] }
-    let wrapped = first + std.f32.rem_euclid(offset, curve.period)
+    let wrapped = first + freemix.types.wrap_f32(offset, curve.period)
     if wrapped >= first + curve.period { wrapped = first }
     let lo: u64 = 0
     // `n` and not the last knot, after which comes the stretch that closes it.

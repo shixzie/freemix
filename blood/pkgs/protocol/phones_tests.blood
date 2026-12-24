@@ -1,0 +1,30 @@
+namespace freemix.protocol
+
+priv fn phn_server() -> ServerIdentity { ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" } }
+
+test "phone calls: requests cross the wire whole, and a change without a key or with a wrong one is refused" {
+    for action in [PhoneAction.Read { after: 4 }, .Answer { call: 1, input: .Some(5) }, .Answer { call: 1, input: .None }, .HangUp { call: 2 }, .Hold { call: 2, on: true },
+        .Dial { target: "sip:ana@10.0.0.2", input: .None }, .Press { call: 1, digits: "19*#D" }] {
+        let request = PhoneRequest { request_id: "r", key: if action.changes() { .Some("a.b:c_d-1") } else { .None }, action: action.clone() }
+        assert decode_client_line(encode_client_line(.PhoneRequest(request.clone()))?)? == .PhoneRequest(request)
+        // A read has no key and a change always has one.
+        let turned = PhoneRequest { request_id: "r", key: if action.changes() { .None } else { .Some("a") }, action: action.clone() }
+        assert (try turned.validate()).is_err()
+    }
+    for bad in [PhoneAction.Answer { call: 0, input: .None }, .Answer { call: 1, input: .Some(0) }, .HangUp { call: 0 }, .Dial { target: "", input: .None }, .Dial { target: "a\nb", input: .None },
+        .Dial { target: "1".repeat(MAX_PHONE_TARGET + 1), input: .None }, .Press { call: 1, digits: "" }, .Press { call: 1, digits: "1é" }, .Press { call: 1, digits: "1".repeat(33) }] {
+        assert (try PhoneRequest { request_id: "r", key: .Some("a"), action: bad.clone() }.validate()).is_err()
+    }
+    for key in ["", "a b", "é", "k".repeat(MAX_PHONE_KEY + 1)] { assert !valid_phone_key(key) }
+}
+
+test "phone calls: the fullest list fits one line, and text that could move a terminal is refused" {
+    let row = PhoneCallRow { call: 1, incoming: true, state: "ringing", name: "\"é".repeat(32), number: "\"".repeat(96), guest: .Some(2), codec: "opus", input: "waiting" }
+    let message = PhoneMessage { server: phn_server(), request_id: "a", registration: "none", calls: Vec.filled(MAX_PHONE_CALLS, row.clone()),
+        events: Vec.filled(MAX_PHONE_EVENTS, PhoneEventRow { number: ~0u64, age_ms: ~0u64, event: "register_failed", call: .Some(~0u64), detail: "status_503" }) }
+    let line = encode_server_line(.Phones(message.clone()))?
+    assert line.len() <= MAX_LINE_BYTES && decode_server_line(line)? == .Phones(message.clone())
+    for bad in [PhoneCallRow { name: "\u{1b}[2J", ..row.clone() }, PhoneCallRow { state: "a b", ..row.clone() }, PhoneCallRow { call: 0, ..row }] {
+        assert (try PhoneMessage { calls: [bad.clone()], ..message.clone() }.validate()).is_err()
+    }
+}

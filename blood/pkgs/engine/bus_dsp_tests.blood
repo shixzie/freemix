@@ -54,3 +54,30 @@ test "bus racks: a project loads into the show" {
     for n in 1..7u64 { assert show.bus_dsp[n] == freemix.model.StripDsp {} }
     assert ShowState.demo().bus_dsp == default_bus_dsp()
 }
+
+priv fn own_rack(n: u64, change: StripDspChange) -> EngineCommand {
+    .BusDsp { edit: BusDspEdit { bus: 0, change: change.clone(), project: .Some(freemix.switcher.bus(n)) } }
+}
+
+test "audio buses: racks of project buses are edited, undone and bounded, and a flat one is none" {
+    let show = ShowState.demo()
+    show.buses = []
+    for n in 1..=10u64 { show.buses.push(ShowBus { bus: freemix.switcher.bus(n), name: "Bus ${n}" }) }
+    let first = step(show, own_rack(2, .Polarity { inverted: true }))
+    assert first.accepted() && first.events == [EngineEvent.ProjectBusDspChanged { bus: freemix.switcher.bus(2) }]
+    assert first.show.bus_dsp == show.bus_dsp && first.show.buses[0].dsp.is_none() && first.show.buses[1].dsp is .Some(dsp) && dsp.invert_polarity
+    let back = step(first.show, .Undo { expected_edit: .None })
+    assert back.accepted() && back.show.buses == show.buses
+    // The same again changes nothing, and switched off by hand it is gone.
+    assert step(first.show, own_rack(2, .Polarity { inverted: true })).events.is_empty()
+    assert step(first.show, own_rack(2, .Polarity { inverted: false })).show.buses[1].dsp.is_none()
+    assert !step(show, own_rack(11, .Polarity { inverted: true })).accepted()
+    let full = show
+    for n in 1..=freemix.model.MAX_AUDIO_BUS_RACKS { full = step(full, own_rack(n, .Polarity { inverted: true })).show }
+    let more = step(full, own_rack(9, .Polarity { inverted: true }))
+    assert !more.accepted() && more.show.buses[8].dsp.is_none()
+    assert step(full, own_rack(8, .HighPass { high_pass: freemix.model.StripHighPass { enabled: true, frequency_hz: 100 } })).accepted()
+    assert step(step(full, own_rack(1, .Rack { dsp: freemix.model.StripDsp {} })).show, own_rack(9, .Polarity { inverted: true })).accepted()
+    full.project_locked = true
+    assert !step(full, own_rack(1, .Polarity { inverted: false })).accepted()
+}

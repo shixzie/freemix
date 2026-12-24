@@ -16,7 +16,7 @@ pub const ICE_CONSENT_MS: u64 = 30_000
 /// so a phone that changes network is followed before its old consent runs out.
 pub const ICE_QUIET_PAIR_MS: u64 = 5_000
 pub const ICE_MAX_PAIRS: u64 = 16
-pub const ICE_RECENT_TRANSACTIONS: u64 = 64
+pub const ICE_RECENT_TRANSACTIONS: u64 = 4_096
 
 @derive(Copy, Eq, Show)
 pub enum IceLiteState {

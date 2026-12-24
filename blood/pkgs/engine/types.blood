@@ -733,6 +733,13 @@ pub enum EngineCommand {
         expected_revision: u64
         fields: Vec<freemix.titles.FieldUpdate>
     }
+    /// The same from a data feed, which marks the title with the revision it
+    /// leaves. Without fields it only marks a title no feed has filled yet.
+    FeedTitleFields {
+        input: freemix.types.InputId
+        expected_revision: u64
+        fields: Vec<freemix.titles.FieldUpdate>
+    }
     SetTitleField {
         input: freemix.types.InputId
         field: freemix.titles.FieldId
@@ -823,6 +830,7 @@ pub enum EngineEvent {
     InputDspChanged { input: freemix.types.InputId }
     /// 0 for Master, 1 through 7 for an aux bus.
     BusDspChanged { bus: u8 }
+    ProjectBusDspChanged { bus: freemix.types.BusId }
     /// With `aux`, `bus` is an aux number, 1 through 7, not a project bus.
     BusChanged { bus: freemix.types.BusId, aux: bool = false }
     MasterChanged
@@ -1055,6 +1063,8 @@ pub struct ShowBus {
     pub name: str
     pub gain_millidb: i64 = 0
     pub muted: bool = false
+    /// `None` while everything is off and flat, as in most projects.
+    pub dsp: Option<freemix.model.StripDsp> = .None
 }
 
 pub fn default_recording_desired() -> Vec<bool> {

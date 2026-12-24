@@ -96,3 +96,124 @@ test "send ride: an aux send that moves, opens or closes goes there over one blo
         assert fg_even(mut a, show, 1, 0.0, half)? && near(fg_left(a)[0], 1.0)
     }
 }
+
+/// A tone of 1 kHz without a sample at zero.
+priv fn mt_tone(first: u64, frames: u64) -> Vec<f32> {
+    let out = zeros(2 * frames)
+    for f in 0..frames {
+        let v = (std.f64.sin(2.0 * 3.141592653589793 * ((first + f) % 48).to_f64() / 48.0 + 0.1) * 0.5).to_f32()
+        out[2*f] = v
+        out[2*f+1] = v
+    }
+    out
+}
+
+/// Frames until the last one that is not exactly zero.
+priv fn mt_tail(block: [f32]) -> u64 {
+    let last = 0u64
+    for f in 0..block.len() / 2 { if block[2*f] != 0.0 || block[2*f+1] != 0.0 { last = f + 1 } }
+    last
+}
+
+priv struct MuteEar { name: str, tail: u64 = 0 }
+
+/// Every way out that carries strip 1.
+priv fn mt_listen(mut ears: Vec<MuteEar>, c: Call, t: RecordTracks, at: u64) {
+    for e in mut ears {
+        let block: Vec<f32> = match e.name {
+            "master" => c.a.master().to_vec(), "program" => c.a.program().to_vec(), "monitor" => c.a.monitor().to_vec(),
+            "aux before the fader" => (c.a.aux(1) ?? c.a.master()).to_vec(), "aux after it" => (c.a.aux(2) ?? c.a.master()).to_vec(),
+            "output" => (c.a.output(oid(1)) ?? c.a.master()).to_vec(), "output of the input" => (c.a.output(oid(2)) ?? c.a.master()).to_vec(),
+            "mix-minus" => (c.a.output(oid(3)) ?? c.a.master()).to_vec(), "headphones" => c.phones[0].block().to_vec(),
+            "recorded track" => {
+                let out: Vec<f32> = []
+                for f in 0..t.block().len() / 4 { out.push(t.block()[4*f + 2]); out.push(t.block()[4*f + 3]) }
+                out
+            }
+            _ => if c.r.block(2, 0) is .Some(b) { b.to_vec() } else { [] },
+        }
+        let n = mt_tail(block)
+        if n > 0 { e.tail = at + n }
+    }
+}
+
+test "mute ride: 5 ms after a mute at any frame rate no bus, output, recording, listener or guest has a sample of it" {
+    for rate in [24u64, 30, 60] {
+        for how in ["strip", "group", "strip with a delay"] {
+            let show = left_show()
+            show.frame_rate = freemix.types.FrameRate { num: rate, den: 1 }
+            let n = 48_000 / rate
+            show.inputs[0].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true, pre_fader: true }
+            show.inputs[0].strip.aux_sends[1] = freemix.engine.EngineStripSend { enabled: true }
+            if how == "strip with a delay" { show.inputs[0].strip.delay_samples = 1_234 }
+            let p = routed([(.Program, .Master), (.Input { input: iid(1) }, .FollowVideo), (.Program, .Master)])
+            p.output_mix_minus = [freemix.model.OutputMixMinus { output: oid(3), input: iid(2) }]
+            let silent = p.clone()
+            if how == "group" {
+                p.input_audio_strips.push(freemix.model.InputAudioStrip { input: iid(1), group: .Some(1) })
+                silent = p.clone()
+                silent.audio_groups.groups[0].muted = true
+            }
+            let c = call_with(p, show)?
+            c.phones.push(worn()?)
+            c.r.set([guest(2, 2, .Master)], [])?
+            let t = RecordTracks.start([rt_plan("Cut", [rt_bus(.Master, .Left), rt_bus(.Master, .Right)])], [], c.a, show)?
+            let ears: Vec<MuteEar> = []
+            for name in ["master", "program", "monitor", "aux before the fader", "aux after it", "output", "output of the input", "mix-minus", "headphones", "recorded track", "guest"] {
+                ears.push(MuteEar { name: name.clone() })
+            }
+            for tick in 0..14u64 {
+                if tick == 10 {
+                    for e in ears { assert e.tail == 10 * n }
+                    if how == "group" { c.p = silent.clone(); c.a = c.a.rebuild(silent, c.show)? } else { c.show.inputs[0].strip.muted = true }
+                }
+                let sources = [SourceBlock { input: iid(1), samples: mt_tone(tick * n, n) }]
+                t.capture(c.a, c.show, sources)?
+                let _ = c.a.render_with_returns(c.p, c.show, sources, [], mut c.phones, mut c.r, [])?
+                t.finish(c.a, c.a.program())?
+                c.show.current_frame += 1
+                mt_listen(mut ears, c, t, tick * n)
+            }
+            // The fade's last frame is the first silent one. A group's mute makes
+            // the mixer anew and cuts at its first sample.
+            for e in ears { assert e.tail == 10 * n + (if how == "group" { 0 } else { MUTE_FADE - 1 }) }
+        }
+    }
+}
+
+test "mute ride: an input that carries Program repeats the fade one block later and nothing after it" {
+    let show = bus_show()
+    show.frame_rate = freemix.types.FrameRate { num: 30, den: 1 }
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let last = 0u64
+    for tick in 0..12u64 {
+        if tick == 6 { show.inputs[0].strip.muted = true }
+        let _ = a.render(show, [SourceBlock { input: iid(1), samples: mt_tone(tick * 1_600, 1_600) }])?
+        show.current_frame += 1
+        let n = mt_tail(a.master())
+        if n > 0 { last = tick * 1_600 + n }
+    }
+    assert last == 7 * 1_600 + MUTE_FADE - 1
+}
+
+test "mute ride: Master, an aux, a project bus and a send that is switched off end within the same 5 ms" {
+    for way in 0..4u64 {
+        let show = left_show()
+        show.frame_rate = freemix.types.FrameRate { num: 24, den: 1 }
+        show.inputs[0].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true }
+        show.buses = [freemix.engine.ShowBus { bus: bid(5), name: "Room" }]
+        let p = routed([(.Program, .Bus { bus: bid(5) })])
+        p.audio_buses = [project_node(5, [])]
+        let a = LiveAudio.new(p, show)?
+        for tick in 0..4u64 {
+            if tick == 2 {
+                match way { 0 => show.master_muted = true, 1 => show.aux_buses[0].muted = true, 2 => show.buses[0].muted = true, _ => show.inputs[0].strip.aux_sends[0].enabled = false }
+            }
+            let _ = a.render(show, [SourceBlock { input: iid(1), samples: mt_tone(tick * 2_000, 2_000) }])?
+            let block = match way { 0 => a.master().to_vec(), 2 => (a.output(oid(1)) ?? a.monitor()).to_vec(), _ => (a.aux(1) ?? a.monitor()).to_vec() }
+            assert mt_tail(block) == (if tick < 2 { 2_000 } else if tick == 2 { MUTE_FADE - 1 } else { 0 })
+            // Even steps: no louder than the straight line down allows.
+            if tick == 2 { for f in 0..240 { assert std.f32.abs(block[2*f]) <= 1.01 * (240 - f).to_f32() / 240.0 } }
+        }
+    }
+}

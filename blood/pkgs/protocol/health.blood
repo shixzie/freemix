@@ -29,11 +29,17 @@ pub enum HealthAlertRule {
     JournalFenced,
     HelperRestarted,
     CertificateExpiring,
+    /// Share of ticks in the last ten seconds on which an input had no new picture although one was due.
+    InputStutter,
+    /// Seconds for which the house timecode was not read, while the time runs on by itself.
+    TimecodeLost,
+    /// The largest jump of the house time in the last minute, in frames of the timecode.
+    TimecodeJump,
 }
 
-pub const HEALTH_ALERT_RULE_COUNT: u64 = 18
+pub const HEALTH_ALERT_RULE_COUNT: u64 = 21
 
-pub fn HealthAlertRule.all() -> [HealthAlertRule; 18] {
+pub fn HealthAlertRule.all() -> [HealthAlertRule; 21] {
     [
         .CpuSaturated,
         .DiskLow,
@@ -53,6 +59,9 @@ pub fn HealthAlertRule.all() -> [HealthAlertRule; 18] {
         .JournalFenced,
         .HelperRestarted,
         .CertificateExpiring,
+        .InputStutter,
+        .TimecodeLost,
+        .TimecodeJump,
     ]
 }
 
@@ -76,6 +85,9 @@ pub fn HealthAlertRule.token(rule: HealthAlertRule) -> str {
         .JournalFenced => "journal_fenced",
         .HelperRestarted => "helper_restarted",
         .CertificateExpiring => "certificate_expiring",
+        .InputStutter => "input_stutter",
+        .TimecodeLost => "timecode_lost",
+        .TimecodeJump => "timecode_jump",
     }
 }
 

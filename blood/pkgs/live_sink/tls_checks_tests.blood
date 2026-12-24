@@ -6,7 +6,7 @@ priv const TLS_RTSP_80: str = "RTSP demuxer AVOptions:\n  -rtsp_transport    <fl
 
 test "tls verify: only an FFmpeg that says so is trusted with rtsps, and OpenSSL only since 8.0 with names" {
     let old = tls_checks_of(TLS_GNU_71, TLS_RTSP_71)
-    assert old == TlsChecks { names: true, rtsps: false }
+    assert old == TlsChecks { names: true, addresses: true, rtsps: false }
     assert !old.allows("rtsps://cam/a") && old.allows("rtmps://live/app") && old.allows("rtsp://cam/a") && old.allows("srt://h:1")
     let openssl = std.text.replace(TLS_GNU_71, "gnutls", "openssl")
     assert tls_checks_of(openssl, TLS_RTSP_71) == TlsChecks {} && !TlsChecks {}.allows("rtmps://live/app")
@@ -35,10 +35,10 @@ test "tls verify: the installed FFmpeg never records rtsps unless it checks the 
         if !std.sys.Fs.exists("/usr/bin/ffmpeg")? { return }
         let checks = probe_tls("/usr/bin/ffmpeg")?
         let version = query("/usr/bin/ffmpeg", ["-version"])?.text
-        assert checks.rtsps == (checks.names && avformat_major(version) >= 62)
+        assert checks.addresses == (checks.names && !version.contains("--enable-openssl")) && checks.rtsps == (checks.names && avformat_major(version) >= 62)
         let file = DirectFile.new("/nowhere/a.mp4", RecordPlan {})?
         let begun = try DirectCopy.start("/usr/bin/ffmpeg", DirectSource { url: "rtsps://127.0.0.1:9/key-SECRET" }, move file)
-        if !checks.rtsps { assert begun is .Err(.Missing { what }) && what.contains("8.0") && !what.contains("SECRET") }
+        if !checks.rtsps || !checks.addresses { assert begun is .Err(.Missing { what }) && !what.contains("SECRET") }
     } }
 }
 
@@ -46,4 +46,20 @@ test "tls verify: an https playlist is never trusted, because its segments are f
     let best = TlsChecks { names: true, rtsps: true }
     assert best.allows("https://a.test/clip.ts") && !best.allows("https://a.test/live/INDEX.M3U8") && !best.allows("https://a.test/x.m3u?k=1")
     assert !TlsChecks { rtsps: true }.allows("https://a.test/clip.ts")
+}
+
+test "tls verify: an OpenSSL FFmpeg is trusted with names and never with an address, however it is written" {
+    let openssl = tls_checks_of(std.text.replace(std.text.replace(TLS_GNU_71, "gnutls", "openssl"), "61.", "62."), TLS_RTSP_80)
+    let gnu = tls_checks_of(std.text.replace(TLS_GNU_71, "61.", "62."), TLS_RTSP_80)
+    for host in ["10.0.0.5", "10.0.0.5:322", "[::1]:322", "10.5", "0x0a000005", "167772165", "10.0.0.5.", "me:pw@10.0.0.5", "cam.test@10.0.0.5"] {
+        for scheme in ["rtsps", "rtmps", "https"] {
+            for tail in ["/a", "?a=cam.test", ""] {
+                let url = "${scheme}://${host}${tail}"
+                std.test.assert_eq(url, [openssl.allows(url), gnu.allows(url)].to_vec(), [false, true].to_vec())
+                assert tls_refusal(url).contains("given by IP address") && !tls_refusal(url).contains("10")
+            }
+        }
+        assert openssl.allows("rtsp://${host}/a") && openssl.allows("srt://${host}")
+    }
+    for host in ["cam.test", "4cam.test:322", "localhost", "10.0.0.5.nip.test", "a.test."] { assert openssl.allows("rtsps://${host}/10.0.0.5") }
 }

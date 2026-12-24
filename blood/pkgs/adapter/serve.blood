@@ -1,0 +1,62 @@
+namespace freemix.adapter
+
+// The pipes of an adapter program. They never block, so a daemon that reads
+// slowly costs pictures and not the device's timing.
+
+priv const ADAPTER_READS: u64 = 64
+
+/// The answer to `--version`, as every program of a release gives it.
+pub fn adapter_version(program: str) -> u8 needs { std.sys.Stdio } {
+    freemix.install.tell_version(program, [("device-bridge", "${freemix.io.BRIDGE_VERSION}")])
+}
+
+/// Call once, before the first read.
+pub fn adapter_pipes() needs { freemix.devices.PipewireSys, std.os.Libc } {
+    for fd in [0i32, 1] {
+        let _ = try std.os.fcntl_nonblocking(fd, true)
+        freemix.devices.pipewire_widen(fd)
+    }
+}
+
+/// The two rows that `adapter_wait` puts before the device's own.
+pub fn adapter_rows(a: AdapterCore) -> Vec<freemix.devices.PipewireWait> {
+    [freemix.devices.PipewireWait { fd: 0 }, freemix.devices.PipewireWait { fd: 1, read: false, write: !a.peer.outbox.is_empty() }].to_vec()
+}
+
+/// Everything the daemon asks for now. An end of the pipe is `Done`.
+pub fn AdapterCore.tasks(mut a: AdapterCore, now_ns: u64) -> Vec<AdapterTask> needs { freemix.devices.PipewireSys } fails { AdapterEnd } {
+    let out: Vec<AdapterTask> = []
+    for _ in 0..ADAPTER_READS {
+        let from = a.peer.reader.filled
+        let n = freemix.devices.pipewire_read(0, mut a.peer.reader.buffer[from..]) catch {
+            freemix.devices.PipewireSysError.Blocked => return out,
+            _ => fail AdapterEnd.Done,
+        }
+        if n == 0 { fail AdapterEnd.Done }
+        // An answer may be needed before the next record makes sense.
+        if a.filled(n, now_ns)? is .Some(task) { out.push(move task); return out }
+    }
+    out
+}
+
+pub fn AdapterCore.flush(mut a: AdapterCore) needs { freemix.devices.PipewireSys } fails { AdapterEnd } {
+    while !a.peer.outbox.is_empty() {
+        let n = freemix.devices.pipewire_write(1, a.peer.outbox.next()) catch {
+            freemix.devices.PipewireSysError.Blocked => return,
+            _ => fail AdapterEnd.Done,
+        }
+        a.peer.outbox.sent(n)
+    }
+}
+
+/// The last words to the daemon, at most a quarter of a second long, and the exit code.
+pub fn AdapterCore.leave(mut a: AdapterCore, end: AdapterEnd) -> u8 needs { freemix.devices.PipewireSys, std.sys.Stdio } {
+    if end is .Refused(why) { a.peer.refuse(why) }
+    for _ in 0..50 {
+        if (try a.flush()).is_err() || a.peer.outbox.is_empty() { break }
+        let rows = [freemix.devices.PipewireWait { fd: 1, read: false, write: true }].to_vec()
+        let _ = try freemix.devices.pipewire_wait(mut rows, 5)
+    }
+    if end != .Done { std.sys.Stdio.eprintln("adapter: ${end.word()}") }
+    end.code()
+}

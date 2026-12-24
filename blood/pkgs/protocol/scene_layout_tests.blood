@@ -186,7 +186,7 @@ test "layer wire: each edit has its token and invalid fields are named without t
         (.ZOrder { z_order: -1 }, "scene_layer_z_order_set"), (.Move { index: 191 }, "scene_layer_move"),
         (.Add { index: 191, layer: sl_layer(1) }, "scene_layer_add"), (.Remove, "scene_layer_remove"),
         (.Key { key: .Some(key) }, "scene_layer_key_set"), (.Key { key: .None }, "scene_layer_key_clear"),
-        (.Effects { effects: [] }, "scene_layer_effects_set"),
+        (.Effects { effects: [] }, "scene_layer_effects_set"), (.Source { source: .Scene { scene: WireSceneId { value: 7 } } }, "scene_layer_source_set"),
     ]
     for row in tokens {
         let edit = sl_edit(1, row.0)
@@ -205,6 +205,8 @@ test "layer wire: each edit has its token and invalid fields are named without t
     assert sl_field(sl_edit(1, .Crop { crop: .Some(WireLayerCrop { x: big, y: big, width: big, height: big }) })) == "crop"
     assert sl_field(sl_edit(1, .Mask { mask: .Some(WireLayerMask { x: big, y: 0, width: 2, height: 1, invert: false }) })) == "mask"
     assert sl_field(sl_edit(1, .Move { index: 192 })) == "index"
+    assert sl_field(sl_edit(1, .Source { source: .Input { input: WireInputId { value: 0 } } })) == "source"
+    assert sl_field(sl_edit(1, .Source { source: .Scene { scene: WireSceneId { value: 0 } } })) == "source"
     assert sl_field(sl_edit(2, .Add { index: 0, layer: sl_layer(1) })) == "spec"
     let r = WireKeyRefinement.identity()
     for bad in [WireKeyRefinement { choke: 9, ..r }, WireKeyRefinement { clip_black: 255, ..r }, WireKeyRefinement { edge_softness: 9, ..r },
@@ -230,6 +232,7 @@ test "layer wire: a change must agree with the layout it carries" {
     let edits: Vec<(WireLayerChange, bool)> = [
         (.Appearance { enabled: true, opacity: 200 }, true), (.Appearance { enabled: true, opacity: 1 }, false),
         (.Move { index: 1 }, true), (.Move { index: 0 }, false), (.Remove, false),
+        (.Source { source: sl_layer(2).source }, true), (.Source { source: .Input { input: WireInputId { value: 999 } } }, false),
         (.Add { index: 1, layer: sl_layer(2) }, true), (.Add { index: 0, layer: sl_layer(2) }, false),
         (.ZOrder { z_order: -4 }, true), (.Crop { crop: .None }, true), (.Effects { effects: [] }, true),
         (.Key { key: .Some(.Luma { low: 1, high: 2, softness: 0, invert: false, refinement: WireKeyRefinement.identity() }) }, false),

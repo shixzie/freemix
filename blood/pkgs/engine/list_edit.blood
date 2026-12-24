@@ -61,10 +61,11 @@ priv fn list_item_index(items: [freemix.model.MediaListItem], id: u32) -> Option
     .None
 }
 
-/// `count` IDs that `list` does not use: after its highest one if they fit.
-pub fn free_list_items(list: freemix.model.MediaList, count: u64) -> Vec<u32> {
+/// `count` IDs that `list` does not use: after its highest one if they fit, and
+/// after `top`, the highest it ever used. See [[top_item_number]].
+pub fn free_list_items(list: freemix.model.MediaList, count: u64, top: u32 = 0) -> Vec<u32> {
     let out: Vec<u32> = []
-    let id = list.next_item_id()
+    let id = std.num.max<u32>(list.next_item_id(), top.saturating_add(1))
     if id.to_u64() + count > freemix.model.MAX_MEDIA_LIST_ITEM_ID.to_u64() + 1 { id = 1 }
     while out.len() < count && id <= freemix.model.MAX_MEDIA_LIST_ITEM_ID {
         if list_item_index(list.items, id).is_none() { out.push(id) }

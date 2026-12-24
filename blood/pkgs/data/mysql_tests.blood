@@ -1,0 +1,251 @@
+namespace freemix.data
+
+// The flights are what real servers said to this client for the login `relay`.
+
+priv fn my_query() -> SqlQuery {
+    SqlQuery {
+        user: "relay", database: "showdb", password: "relay-Password-1", statement: "SELECT id FROM game"
+        timeout_ms: 5_000, max_rows: 100, max_bytes: 65_536
+    }
+}
+
+priv fn my_play(mut s: MySession, flight: Vec<u8>, step: u64 = 7) fails { MyError } {
+    let at: u64 = 0
+    while at < flight.len() {
+        let end = std.num.min<u64>(at + step, flight.len())
+        s.feed(flight[at..end])?
+        at = end
+    }
+}
+
+/// One packet as a server would send it.
+priv fn my_frame(seq: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u24_le(body.len.to_u32())
+    out.push(seq)
+    out.push_bytes(body)
+    out
+}
+
+/// A greeting. `low2` carries the bit that offers TLS, 8.
+priv fn my_hello_from(low2: u8 = 0xff) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_bytes(b"\x0a8.4.0\0\x01\0\0\012345678\0")
+    body.push(0xff)
+    body.push(low2)
+    body.push_bytes(b"\xff\x02\0\xff\xdf\x15\0\0\0\0\0\0\0\0\0\0901234567890\0caching_sha2_password\0")
+    my_frame(0, body.view_of())
+}
+
+priv fn my_expect_rows(s: MySession) needs { std.test.Asserts } fails { MyError, NotFound } {
+    let t = s.table()?.get()?
+    assert t.headers == ["id", "home", "score", "ratio", "price", "live", "note", "at", "flags", "raw", "big"]
+    assert t.rows.len() == 2
+    let first = t.rows[0].clone()
+    assert first[0] == .Integer(1) && first[1] == .String("Ñandú") && first[2] == .Integer(12) && first[3] == .Float(0.5)
+    assert first[4] is .Decimal(_)
+    assert first[5] == .Integer(1) && first[6] == .Null && first[7] == .String("2026-03-05 19:30:00")
+    assert first[8] == .Integer(513) && first[9] == .String("0x00ff") && first[10] == .String("18446744073709551615")
+    let second = t.rows[1].clone()
+    assert second[3] == .Float(-2.25) && second[6] == .String("") && second[8] == .Integer(0) && second[9] == .String("ok") && second[10] == .Integer(3)
+}
+
+test "data mysql: a recorded MySQL 8.4 session logs in with its kept digest and types its rows" {
+    let s = MySession.new(my_query(), false)
+    assert s.take().is_empty()
+    my_play(mut s, golden(GOLD_MY84_0))?
+    let hello = s.take()
+    assert has_text(hello, "relay\0") && has_text(hello, "showdb\0caching_sha2_password\0") && !has_text(hello, "Password-1")
+    assert hello[3] == 1 && hello.len() == std.bytes.load_u24_le(hello.view_of(), 0).to_u64() + 4
+    // Neither files of ours nor a second statement: the bits 0x80 and 0x10000 are off.
+    let bits = std.bytes.load_u32_le(hello.view_of(), 4)
+    assert bits & 0x0001_0080 == 0
+    my_play(mut s, golden(GOLD_MY84_1))?
+    assert has_text(s.take(), "SET SESSION max_execution_time = 5000")
+    my_play(mut s, golden(GOLD_MY84_2))?
+    assert has_text(s.take(), "SET SESSION TRANSACTION READ ONLY")
+    my_play(mut s, golden(GOLD_MY84_3))?
+    let ask = s.take()
+    assert has_text(ask, "SELECT id FROM game") && ask[3] == 0
+    assert s.table()? is .None
+    my_play(mut s, golden(GOLD_MY84_4))?
+    my_expect_rows(s)?
+    assert s.take() == b"\x01\0\0\0\x01".to_vec()
+}
+
+test "data mysql: a recorded MariaDB 11.8 session gets its own time limit" {
+    let s = MySession.new(my_query(), false)
+    my_play(mut s, golden(GOLD_MARIA_0), 1)?
+    assert has_text(s.take(), "mysql_native_password\0")
+    my_play(mut s, golden(GOLD_MARIA_1), 1)?
+    assert has_text(s.take(), "SET SESSION max_statement_time = 5.000")
+    my_play(mut s, golden(GOLD_MARIA_2), 1)?
+    my_play(mut s, golden(GOLD_MARIA_3), 1)?
+    let _ = s.take()
+    my_play(mut s, golden(GOLD_MARIA_4), 1)?
+    my_expect_rows(s)?
+}
+
+test "data mysql: login digests match ones made with Python's hashlib" {
+    let salt = b"12345678901234567890"
+    assert std.enc.hex_str(my_proof(.Native, "relay-Password-1", salt).view_of()) == "ff13f6910f48d54ebf3ffa443158a96368b88a83"
+    assert std.enc.hex_str(my_proof(.CachingSha2, "relay-Password-1", salt).view_of()) == "308fd609dd2f90be3e5e46a75894fa17cc1122d1a00e67a3ab162d76bee72ca7"
+}
+
+test "data mysql: the password itself leaves only over TLS, once" {
+    let full = b"\x01\x04"
+    let open = MySession.new(my_query(), false)
+    open.feed(my_hello_from().view_of())?
+    let _ = open.take()
+    assert (try open.feed(my_frame(2, full).view_of())) is .Err(.LoginUnsafe)
+    assert open.take().is_empty()
+    let sealed = MySession.new(my_query(), true)
+    sealed.feed(my_hello_from().view_of())?
+    assert sealed.wants_seal()
+    let ask = sealed.take()
+    assert ask.len() == 36 && !has_text(ask, "relay") && std.bytes.load_u32_le(ask.view_of(), 4) & MY_TLS != 0
+    sealed.sealed()?
+    assert has_text(sealed.take(), "relay\0")
+    sealed.feed(my_frame(3, full).view_of())?
+    assert sealed.take() == my_frame(4, b"relay-Password-1\0")
+    assert (try sealed.feed(my_frame(5, full).view_of())) is .Err(.Protocol)
+}
+
+test "data mysql: TLS that was granted is never given up" {
+    let s = MySession.new(my_query(), true)
+    assert (try s.feed(my_hello_from(0xf7).view_of())) is .Err(.NoTls)
+    assert s.take().is_empty()
+    // Something slipped in behind the greeting, before the encryption.
+    let t = MySession.new(my_query(), true)
+    let early = my_hello_from()
+    early.push_bytes(my_frame(3, b"\0\0\0\x02\0\0\0").view_of())
+    t.feed(early.view_of())?
+    assert (try t.sealed()) is .Err(.Protocol)
+    let u = MySession.new(my_query(), true)
+    assert (try u.sealed()) is .Err(.Protocol)
+}
+
+test "data mysql: a server may change the way to log in once, and only to a known one" {
+    let change = b"\xfemysql_native_password\0abcdefghijklmnopqrst\0"
+    let s = MySession.new(my_query(), false)
+    s.feed(my_hello_from().view_of())?
+    let _ = s.take()
+    s.feed(my_frame(2, change).view_of())?
+    assert s.take() == my_frame(3, my_proof(.Native, "relay-Password-1", b"abcdefghijklmnopqrst").view_of())
+    assert (try s.feed(my_frame(4, change).view_of())) is .Err(.Protocol)
+    for other in [b"\xfe".to_vec(), b"\xfemysql_clear_password\0".to_vec(), b"\xfeclient_ed25519\0abcdefghijklmnopqrst\0".to_vec()] {
+        let t = MySession.new(my_query(), true)
+        t.feed(my_hello_from().view_of())?
+        t.sealed()?
+        let _ = t.take()
+        assert (try t.feed(my_frame(3, other.view_of()).view_of())) is .Err(.LoginUnknown)
+        assert t.take().is_empty()
+    }
+}
+
+/// What a login that is answered with this error ends with.
+priv fn my_refusal(body: [u8]) -> str {
+    let s = MySession.new(my_query(), false)
+    let end = try {
+        s.feed(my_hello_from().view_of())?
+        s.feed(my_frame(2, body).view_of())?
+        return "none"
+    } catch { e => my_fault(e) }
+    end.code()
+}
+
+test "data mysql: errors keep a state and drop their text" {
+    assert my_refusal(b"\xff\x15\x04#28000Access denied") == "login_refused"
+    assert my_refusal(b"\xff\x14\x04#42000Access denied to database") == "login_refused"
+    assert my_refusal(b"\xff\xd0\x0b#HY000Query execution was interrupted") == "timeout"
+    assert my_refusal(b"\xff\xb1\x07#70100Query was interrupted") == "timeout"
+    assert my_refusal(b"\xff\x57\x0c#HY000Insecure transport") == "login_needs_tls"
+    assert my_refusal(b"\xff\x19") == "encoding"
+    assert my_refusal(b"\xff\x19\x04#42000Unknown database") == "sql_42000"
+    // Too many connections, said instead of a greeting and so without a state.
+    let busy = MySession.new(my_query(), false)
+    let end = try busy.feed(my_frame(0, b"\xff\x10\x04Too many connections").view_of())
+    let .Err(.Server { state }) = end else { assert false; return }
+    assert ProviderFault.Database { state }.code() == "sql_hy000"
+}
+
+/// A session that has asked its question.
+priv fn my_asked(q: SqlQuery) -> MySession fails { MyError } {
+    let s = MySession.new(q, false)
+    for flight in [GOLD_MY84_0, GOLD_MY84_1, GOLD_MY84_2, GOLD_MY84_3] { my_play(mut s, golden(flight), 4_096)? }
+    let _ = s.take()
+    s
+}
+
+test "data mysql: answers are bounded in rows, bytes, columns and packet size" {
+    let q = my_query()
+    q.max_rows = 1
+    let one = my_asked(q)?
+    assert (try my_play(mut one, golden(GOLD_MY84_4))) is .Err(.TooManyRows)
+    let huge = my_asked(my_query())?
+    assert (try huge.feed(b"\xff\xff\xff\x01")) is .Err(.TooLarge)
+    let empty = my_asked(my_query())?
+    assert (try empty.feed(b"\0\0\0\x01")) is .Err(.Protocol)
+    let order = my_asked(my_query())?
+    assert (try order.feed(my_frame(2, b"\x01").view_of())) is .Err(.Protocol)
+    // No rows at all, a file of ours, no columns, more than 256 of them, and a number past every length.
+    for head in [b"\0\0\0\x02\0\0\0".to_vec(), b"\xfb/etc/passwd".to_vec(), b"\0".to_vec(), b"\xfc\x01\x01".to_vec(), b"\xfe\xff\xff\xff\xff\xff\xff\xff\xff".to_vec()] {
+        let s = my_asked(my_query())?
+        assert (try s.feed(my_frame(1, head.view_of()).view_of())) is .Err(.Protocol)
+    }
+    let small = my_query()
+    small.max_bytes = 1_024
+    let long = my_asked(small)?
+    let body: Vec<u8> = []
+    for _ in 0..100_000 { body.push('a') }
+    assert (try my_play(mut long, my_frame(1, body.view_of()), 1_000)) is .Err(.TooLarge)
+}
+
+test "data mysql: more than 255 rows count their packets round" {
+    let q = my_query()
+    q.max_rows = 600
+    let s = my_asked(q)?
+    let whole = golden(GOLD_MY84_4)
+    // Before the first row: the count, eleven columns and their end, numbered 1 to 13.
+    let at: u64 = 0
+    for _ in 0..13 { at += std.bytes.load_u24_le(whole.view_of(), at).to_u64() + 4 }
+    s.feed(whole[0..at])?
+    let row = whole[at + 4..at + 4 + std.bytes.load_u24_le(whole.view_of(), at).to_u64()].to_vec()
+    for i in 0..600 { s.feed(my_frame(((14 + i) % 256).to_u8(), row.view_of()).view_of())? }
+    s.feed(my_frame(102, b"\xfe\0\0\x02\0").view_of())?
+    assert s.table()?.get()?.rows.len() == 600
+}
+
+test "data mysql: only a plain SELECT may be granted" {
+    for good in ["SELECT 1", "select * from game where home = 'Printo'", "SELECT intou, into_x FROM t"] { assert my_statement_problem(good).is_none() }
+    for bad in ["DELETE FROM game", "SELECT 1; DROP TABLE game", "SELECT 1 INTO OUTFILE '/tmp/x'", "SELECT 1\ninto\t@a", "SELECT /*!99999 1 */ 2", "SELECT (1)INTO/**/DUMPFILE 'x'"] {
+        assert my_statement_problem(bad).is_some()
+    }
+}
+
+test "hostile: 20000 damaged MySQL and MariaDB sessions are read or refused inside their limits" {
+    let m = HzMeter { state: 0x6d79_7371_6c21_0001 }
+    let real: Vec<Vec<Vec<u8>>> = []
+    for set in [[GOLD_MY84_0, GOLD_MY84_1, GOLD_MY84_2, GOLD_MY84_3, GOLD_MY84_4], [GOLD_MARIA_0, GOLD_MARIA_1, GOLD_MARIA_2, GOLD_MARIA_3, GOLD_MARIA_4]] {
+        let one: Vec<Vec<u8>> = []
+        for text in set { one.push(golden(text)) }
+        real.push(one)
+    }
+    for i in 0..20_000 {
+        let set = i % 2
+        // The greeting is short and the answer long, so both get their share.
+        let hurt = [0u64, 1, 4, 4, 4][hz_next(mut m, 5)]
+        let bent = hz_bend(mut m, real[set][hurt].view_of())
+        hz_begin(mut m)
+        let s = MySession.new(my_query(), false)
+        let whole = try {
+            for k in 0..5 {
+                if k == hurt { my_play(mut s, bent.clone(), 1 + i % 900)? } else { my_play(mut s, real[set][k].clone(), 4_096)? }
+                let _ = s.take()
+            }
+            s.table()? is .Some(_)
+        } catch { _ => false }
+        hz_end(mut m, whole, 2_097_152)
+    }
+    hz_done(m, 200, 16_000)
+}

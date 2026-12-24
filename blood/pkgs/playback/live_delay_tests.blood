@@ -349,7 +349,7 @@ priv layer LdClips(room: u64, saves: bool): LiveClips, LdStore {
         state.with { mut s => s.begun += 1 }
         format.width == 2 && format.frames > 0
     }
-    fn frame(ticket: u64, picture: [u8], size: freemix.types.VideoDimensions, sound: [f32], samples: u64) -> LiveClipAnswer {
+    fn frame(ticket: u64, picture: [u8], format: freemix.types.VideoFormat, sound: [f32], samples: u64) -> LiveClipAnswer {
         let pixel: u64 = if picture.len() == 0 { 9999 } else { picture[0].to_u64() + picture[1].to_u64() * 256 }
         let n = sound.len()
         let row = LdTaken { ticket, pixel, first: if n > 0 { sound[0] } else { 0.0 }, last: if n > 0 { sound[n - 1] } else { 0.0 }, values: n, samples }
@@ -537,4 +537,30 @@ priv fn ld_trial(mut t: std.Tape) -> bool fails { LiveDelayError } {
 
 test "live delay: any order of commands keeps sync, memory and history" {
     verify.property(.{ seed: 22, trials: 300 }) { mut t => (try ld_trial(mut t)) == .Ok(true) }
+}
+
+test "deep: a history keeps 16-bit pictures only when it was budgeted for them" {
+    let deep = ld_spec(4, 0, freemix.types.FPS_30, 2)
+    deep.deep = true
+    assert deep.estimate()?.picture_bytes == 2 * ld_spec(4, 0, freemix.types.FPS_30, 2).estimate()?.picture_bytes
+    for kept in [true, false] {
+        let spec = deep
+        spec.deep = kept
+        let ring = LiveDelayRing.new(spec)?
+        ring.set_delay(1)?
+        let into = ld_picture(0)
+        for n in 0..3u64 {
+            let picture = ld_picture(n)
+            picture.format.pixel = .Ayuv64
+            picture.data = Vec.filled(32, (n * 40 + 7).to_u8())
+            let sound: Vec<f32> = []
+            let out = ring.step(LiveDelayInput { picture: .Some(move picture) }, sound, 1600)
+            if n == 0 { continue }
+            if kept {
+                assert out.picture is .New && ring.copy_picture(mut into)
+                assert into.format.pixel == .Ayuv64 && into.data == Vec.filled(32, ((n - 1) * 40 + 7).to_u8())
+            } else { assert out.picture is .Black }
+        }
+        assert ring.status().refused == (if kept { 0u64 } else { 3u64 })
+    }
 }

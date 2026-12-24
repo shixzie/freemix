@@ -10,7 +10,7 @@ priv fn sip_raw(text: str) -> Vec<u8> {
 }
 
 /// The number and the method of `CSeq`.
-pub fn sip_cseq(m: freemix.network.SipMessage) -> Option<(u64, str)> {
+pub fn sip_cseq(m: SipMessage) -> Option<(u64, str)> {
     let words: Vec<str> = []
     for w in std.text.trim(m.header("cseq") ?? "").split(" ") { if !w.is_empty() { words.push(w.clone()) } }
     if words.len() != 2 { return .None }
@@ -19,29 +19,29 @@ pub fn sip_cseq(m: freemix.network.SipMessage) -> Option<(u64, str)> {
 }
 
 /// A message with one entry a header for every list we use.
-pub fn sip_read(bytes: [u8]) -> freemix.network.SipMessage fails { freemix.network.SipError } {
-    let m = freemix.network.SipMessage.parse(bytes)?
+pub fn sip_read(bytes: [u8]) -> SipMessage fails { SipError } {
+    let m = SipMessage.parse(bytes)?
     let headers: Vec<(str, str)> = []
     for (name, value) in m.headers {
-        if value.len() > MAX_FIELD_BYTES { fail freemix.network.SipError.TooLarge }
+        if value.len() > MAX_FIELD_BYTES { fail SipError.TooLarge }
         if name == "via" || name == "route" || name == "record-route" || name == "contact" {
             for one in sip_list(value) { headers.push((name.clone(), one.clone())) }
         } else { headers.push((name.clone(), value.clone())) }
     }
-    if headers.len() > 96 { fail freemix.network.SipError.TooLarge }
+    if headers.len() > 96 { fail SipError.TooLarge }
     m.headers = headers
-    let .Some((_, method)) = sip_cseq(m) else { fail freemix.network.SipError.Malformed }
-    if m.status == 0 && method != m.method { fail freemix.network.SipError.Malformed }
-    if (m.header("call-id") ?? "").len() > 256 || (m.header("call-id") ?? "").is_empty() { fail freemix.network.SipError.Malformed }
+    let .Some((_, method)) = sip_cseq(m) else { fail SipError.Malformed }
+    if m.status == 0 && method != m.method { fail SipError.Malformed }
+    if (m.header("call-id") ?? "").len() > 256 || (m.header("call-id") ?? "").is_empty() { fail SipError.Malformed }
     m
 }
 
 /// 400 for a request that cannot be used, if it says enough to be answered at all.
 pub fn sip_bad_request(bytes: [u8], source: str) -> Option<Vec<u8>> {
-    if bytes.len > freemix.network.SIP_MAX_BYTES { return .None }
+    if bytes.len > SIP_MAX_BYTES { return .None }
     let text = std.text.from_utf8_slice(bytes) catch { _ => return .None }
     if text.starts_with("SIP/") || text.starts_with("ACK ") { return .None }
-    let m = freemix.network.SipMessage { method: "", uri: "", status: 0, headers: [], body: "" }
+    let m = SipMessage { method: "", uri: "", status: 0, headers: [], body: "" }
     let count: u64 = 0
     for line in text.split("\r\n") {
         count += 1
@@ -54,7 +54,7 @@ pub fn sip_bad_request(bytes: [u8], source: str) -> Option<Vec<u8>> {
         m.headers.push((name, std.text.trim(line[colon + 1..].clone())))
     }
     for need in ["via", "from", "to", "call-id", "cseq"] { if m.header(need) is .None { return .None } }
-    .Some(freemix.network.sip_answer(m, 400, "Bad Request", source, "studio", [], ""))
+    .Some(sip_answer(m, 400, "Bad Request", source, "studio", [], ""))
 }
 
 /// Cuts a TCP stream into messages (RFC 3261 §18.3).
@@ -79,7 +79,7 @@ priv fn stream_length(head: str) -> Option<u64> {
         let name = std.text.ascii_lower_str(std.text.trim(line[..colon].clone()))
         if name != "content-length" && name != "l" { continue }
         let n = std.num.parse_u64(std.text.trim(line[colon + 1..].clone())) catch { _ => return .None }
-        return if n > freemix.network.SIP_MAX_BYTES { .None } else { .Some(n) }
+        return if n > SIP_MAX_BYTES { .None } else { .Some(n) }
     }
     .Some(0)
 }
@@ -100,11 +100,11 @@ pub fn SipStream.next(mut s: SipStream) -> SipCut {
         }
         i += 1
     }
-    let .Some(end) = end else { return if s.held.len() > freemix.network.SIP_MAX_BYTES { .Broken } else { .Wait } }
+    let .Some(end) = end else { return if s.held.len() > SIP_MAX_BYTES { .Broken } else { .Wait } }
     let head = std.text.from_utf8_slice(s.held[..end]) catch { _ => return .Broken }
     let .Some(body) = stream_length(head) else { return .Broken }
     let all = end + 4 + body
-    if all > freemix.network.SIP_MAX_BYTES { return .Broken }
+    if all > SIP_MAX_BYTES { return .Broken }
     if s.held.len() < all { return .Wait }
     let bytes = s.held[..all].to_vec()
     s.held.drop_front(all)

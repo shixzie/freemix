@@ -1,0 +1,19 @@
+namespace freemix.gateway
+
+test "hostile: one shared token cannot fill the table of sessions" {
+    provide { std.sys.Random.Live } {
+        let sessions: Vec<Session> = []
+        let first = nonce() ?? ""
+        assert install(mut sessions, Session { key: first.clone(), csrf: "", host: "localhost", token: "viewer", issued: 0 }, "")
+        for i in 1..500u64 {
+            assert install(mut sessions, Session { key: nonce() ?? "", csrf: "", host: "localhost", token: "viewer", issued: i }, "")
+        }
+        assert sessions.len() == PER_TOKEN && find_session(sessions, first, "localhost") is .None
+        let mine = nonce() ?? ""
+        assert install(mut sessions, Session { key: mine.clone(), csrf: "", host: "localhost", token: "operator", issued: 500 }, "")
+        for i in 501..600u64 {
+            assert install(mut sessions, Session { key: nonce() ?? "", csrf: "", host: "localhost", token: "viewer", issued: i }, "")
+        }
+        assert find_session(sessions, mine, "localhost") is .Some(_)
+    }
+}

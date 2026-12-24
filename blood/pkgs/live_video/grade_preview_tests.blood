@@ -148,3 +148,37 @@ test "grade scopes: one wiped picture joins both, and every scope is that of the
         }
     }
 }
+
+test "grade preview: the saved side and its scopes are the keyed grade at the show's frame" {
+    let scene = freemix.types.SceneId { value: 1 }
+    let layer = freemix.types.LayerId { value: 1 }
+    let target: freemix.engine.GradeTarget = .Layer { scene, layer }
+    let rest = freemix.model.GradeValues { tint_milli: 40 }
+    let draft = freemix.model.GradeValues { saturation_milli: 0 }
+    let (show, project) = gkl_show(rest)
+    show.scenes[0].animation.tracks = [gkl_track("grade_exposure", [(0, -500, .None), (30, 700, .None)]),
+        gkl_track("grade_saturation", [(0, 1_000, .Some(.QuadIn)), (30, 0, .None)])]
+    show.scenes[0].check_animation()?
+    let cache = Cache.new()
+    let last: Vec<u8> = []
+    for (frame, exposure, saturation) in [(0u64, -500i64, 1_000i64), (15u64, 100i64, 750i64), (30u64, 700i64, 0i64), (99u64, 700i64, 0i64)] {
+        show.current_frame = frame
+        let saved = show.clone()
+        let made = GradePreviewSnapshot.finish(snapshot_grade_preview(mut cache, show, project, [], prepare_grade_preview(show, target, draft)?, 96, 54)?,
+            GradePreviewStyle { detail: true })?
+        let hand = freemix.model.GradeValues { exposure_millistops: exposure, saturation_milli: saturation, tint_milli: 40 }
+        // The same layer with those values set by hand, and no keys.
+        let (plain, _) = gkl_show(hand)
+        plain.current_frame = frame
+        let set = GradePreviewSnapshot.finish(snapshot_grade_preview(mut cache, plain, project, [], prepare_grade_preview(plain, target, draft)?, 96, 54)?,
+            GradePreviewStyle { detail: true })?
+        assert made.keyed == .Some(hand) && set.keyed.is_none() && show == saved && made.graded
+        assert made.png == set.png && made.scopes == set.scopes && made.detail == set.detail && made.before == set.before && made.after == set.after
+        if frame <= 30 { assert made.png != last }
+        last = made.png.clone()
+    }
+    // Without a grade there is nothing for the keys to move.
+    show.grading.layers = []
+    let bare = GradePreviewSnapshot.finish(snapshot_grade_preview(mut cache, show, project, [], prepare_grade_preview(show, target, draft)?, 96, 54)?)?
+    assert !bare.graded && bare.keyed.is_none()
+}

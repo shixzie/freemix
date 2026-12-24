@@ -51,6 +51,12 @@ priv fn tick_direct(log: freemix.record.SessionLog, frame: u64) needs { DirectCo
 /// One direct movie's place in time.
 priv struct DirectSync {
     path: str = ""
+    input: u64 = 0
+    codecs: Option<freemix.record.DirectCodecs> = .None
+    pictures: u64 = 0
+    matching: DirectMatch = DirectMatch {}
+    /// As last written.
+    measured: Option<freemix.record.MeasuredStart> = .None
     waiting: Vec<freemix.live_sink.DirectArrival> = []
     line: freemix.record.ArrivalLine = freemix.record.ArrivalLine {}
     /// The session that ran when the line began. It keeps the movie.
@@ -62,36 +68,65 @@ priv struct DirectSync {
     saved_ms: u64 = 0
 }
 
-priv fn take_arrivals(mut d: DirectSync, path: str, got: Vec<freemix.live_sink.DirectArrival>) {
-    if d.path != path { d = DirectSync { path: path.clone() } }
+/// A movie that another one follows gets its last word first.
+priv fn take_arrivals(mut d: DirectSync, path: str, got: Vec<freemix.live_sink.DirectArrival>) needs { std.sys.Fs } {
+    if d.path != path {
+        write_sync(mut d, true, 0)
+        let matching = std.mem.take(mut d.matching)
+        d = DirectSync { path: path.clone(), matching: move matching }
+    }
     for a in got { if d.waiting.len() < 256 { d.waiting.push(a) } }
 }
 
 /// Measures what came since the last turn, and rewrites the sheet when it is due.
 priv fn direct_sync(mut row: DirectRow, clock: Option<DirectSessionClock>, now_ms: u64) needs { std.sys.Fs } {
-    let got = std.mem.take(mut row.sync.waiting)
-    if clock is .Some(c) && !row.sync.ended {
-        if row.sync.session.is_empty() && !got.is_empty() { row.sync.session = c.session.clone() }
-        if row.sync.session == c.session {
-            for a in got { row.sync.line.note(a.media_ns, a.at_ns.to_i64() - c.zero_ns) }
-        } else if !row.sync.session.is_empty() { row.sync.ended = true }
-    }
-    let .Some(zero) = row.sync.line.zero_ns else { return }
-    let finished = row.sync.ended || (row.phase != .Recording && row.phase != .Draining)
-    let news = row.sync.line.known_ns > row.sync.written_ns || finished && !row.sync.finished
-    if !news || row.sync.finished || !finished && now_ms < row.sync.saved_ms + DIRECT_SYNC_MS { return }
-    let .Some(s) = row.last else { return }
-    let .Some(codecs) = s.codecs else { return }
-    let leaf = std.path.file_name(row.sync.path) ?? return
+    row.sync.input = row.plan.source.input.value
+    if row.last is .Some(s) { note_sync(mut row.sync, s) }
+    measure_sync(mut row.sync, clock)
+    write_sync(mut row.sync, row.phase != .Recording && row.phase != .Draining, now_ms)
+}
+
+priv fn note_sync(mut d: DirectSync, s: freemix.live_sink.DirectStatus) {
+    d.codecs = s.codecs
+    d.pictures = s.pictures
+}
+
+priv fn measure_sync(mut d: DirectSync, clock: Option<DirectSessionClock>) {
+    let got = std.mem.take(mut d.waiting)
+    let .Some(c) = clock else { return }
+    if d.ended { return }
+    if d.session.is_empty() && !got.is_empty() { d.session = c.session.clone() }
+    if d.session == c.session {
+        for a in got { d.line.note(a.media_ns, a.at_ns.to_i64() - c.zero_ns) }
+    } else if !d.session.is_empty() { d.ended = true }
+}
+
+/// Compares pictures while the movie grows and its place is not known yet.
+priv fn sync_match(mut d: DirectSync, ffmpeg: str, input: u64, now_ms: u64)
+    needs { DirectControl, freemix.process.Processes, std.sys.Env, std.sys.Fs } {
+    if d.ended || d.finished || d.path.is_empty() { return match_drop(mut d.matching) }
+    let .Some(zero) = d.line.zero_ns else { return }
+    direct_match(mut d.matching, ffmpeg, input, d.path, zero / 1000, d.line.known_ns / 1_000_000, d.session, now_ms)
+}
+
+priv fn write_sync(mut d: DirectSync, over: bool, now_ms: u64) needs { std.sys.Fs } {
+    let .Some(zero) = d.line.zero_ns else { return }
+    let finished = d.ended || over
+    let measured = if d.matching.path == d.path { d.matching.found } else { Option<freemix.record.MeasuredStart>.None }
+    let news = d.line.known_ns > d.written_ns || finished && !d.finished || measured != d.measured
+    if !news || d.finished || !finished && measured == d.measured && now_ms < d.saved_ms + DIRECT_SYNC_MS { return }
+    let .Some(codecs) = d.codecs else { return }
+    let leaf = std.path.file_name(d.path) ?? return
     let sheet = freemix.record.ArrivalSheet {
-        version: 1, session: row.sync.session.clone(), input: row.plan.source.input.value, file: leaf, width: codecs.width, height: codecs.height
-        hevc: codecs.hevc, arrival_us: zero / 1000, spread_us: row.sync.line.spread_ns / 1000, drift_us: row.sync.line.drift_ns / 1000
-        jumps: row.sync.line.jumps, length_us: row.sync.line.known_ns / 1000, pictures: s.pictures, finished
+        version: 1, session: d.session.clone(), input: d.input, file: leaf, width: codecs.width, height: codecs.height
+        hevc: codecs.hevc, arrival_us: zero / 1000, spread_us: d.line.spread_ns / 1000, drift_us: d.line.drift_ns / 1000
+        jumps: d.line.jumps, length_us: d.line.known_ns / 1000, pictures: d.pictures, finished, measured
     }
-    row.sync.saved_ms = now_ms
+    d.saved_ms = now_ms
     let text = "${std.json.encode(sheet)}\n"
     // Tried again at the next turn that is due. The recording itself never waits for it.
-    if (try std.sys.Fs.write_atomic(freemix.record.arrival_sheet_path(row.sync.path), std.bytes.of_str(text))).is_err() { return }
-    row.sync.written_ns = row.sync.line.known_ns
-    row.sync.finished = finished
+    if (try std.sys.Fs.write_atomic(freemix.record.arrival_sheet_path(d.path), std.bytes.of_str(text))).is_err() { return }
+    d.written_ns = d.line.known_ns
+    d.measured = measured
+    d.finished = finished
 }

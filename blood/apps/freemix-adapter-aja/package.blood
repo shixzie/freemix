@@ -1,0 +1,11 @@
+/// `freemix-adapter-aja`: the bridge side of an adapter for AJA cards. It drives no hardware (OR-008).
+Package {
+    name: "freemix-adapter-aja"
+    src: "."
+    entry: "freemix_adapter_aja.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.adapter", allow_ffi: true }
+        Dep { name: "freemix.devices", allow_ffi: true }
+    ]
+}

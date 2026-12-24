@@ -20,14 +20,14 @@ pub enum StudioCliCommand {
 
 @derive(Copy, Eq, Show)
 pub enum OutputPage { Controls, Routing, Mixes, Stingers, Playlist, Inputs, Shortcuts, Designer, Titles, Mixer, Cues, Keyframes, Guests, Quad, VirtualSet, Plugins, Devices,
-    Clocks, Mics, Scoreboard, Settings, Grades, Dsp, Triggers, Overlays, Highlights, CueAuthor, MediaLists, Templates, Browser, Feeds, Surfaces, Nodes, Statistics, Scripts, ConsoleKeys, Intercom }
+    Clocks, Mics, Scoreboard, Settings, Grades, Dsp, Triggers, Overlays, Highlights, CueAuthor, MediaLists, Templates, Browser, Feeds, Surfaces, Nodes, Statistics, Scripts, ConsoleKeys, Intercom, Presenter, Sources, Headphones }
 
 // Each also has a `-snapshot` form with a PNG path. The Devices page is
 // `--pairing`, because `--devices` opens the panel of the switcher window.
-priv const OUTPUT_PAGE_FLAGS: [str; 37] = ["--outputs", "--routing", "--mixes", "--stingers", "--playlist", "--inputs",
+priv const OUTPUT_PAGE_FLAGS: [str; 40] = ["--outputs", "--routing", "--mixes", "--stingers", "--playlist", "--inputs",
     "--shortcuts", "--designer", "--titles", "--mixer", "--cues", "--keyframes", "--guests", "--quad",
     "--virtual-set", "--plugins", "--pairing", "--clocks", "--mics", "--scoreboard",
-    "--settings", "--grades", "--dsp", "--triggers", "--overlays", "--highlights", "--cue-author", "--media-lists", "--templates", "--browser", "--feeds", "--surfaces", "--capture-nodes", "--statistics", "--scripts", "--console-keys", "--intercom"]
+    "--settings", "--grades", "--dsp", "--triggers", "--overlays", "--highlights", "--cue-author", "--media-lists", "--templates", "--browser", "--feeds", "--surfaces", "--capture-nodes", "--statistics", "--scripts", "--console-keys", "--intercom", "--presenter", "--sources", "--headphones"]
 
 priv fn output_flag(arg: str) -> bool { OUTPUT_PAGE_FLAGS.any { flag => flag == arg } }
 
@@ -67,10 +67,13 @@ priv fn output_page(arg: str) -> OutputPage {
         "--statistics" | "--statistics-snapshot" => .Statistics,
         "--feeds" | "--feeds-snapshot" => .Feeds,
         "--capture-nodes" | "--capture-nodes-snapshot" => .Nodes,
+        "--presenter" | "--presenter-snapshot" => .Presenter,
+        "--sources" | "--sources-snapshot" => .Sources,
         "--surfaces" | "--surfaces-snapshot" => .Surfaces,
         "--scripts" | "--scripts-snapshot" => .Scripts,
         "--console-keys" | "--console-keys-snapshot" => .ConsoleKeys,
         "--intercom" | "--intercom-snapshot" => .Intercom,
+        "--headphones" | "--headphones-snapshot" => .Headphones,
         _ => .Controls,
     }
 }
@@ -643,9 +646,12 @@ pub fn help_text() -> str {
     out.push("  --statistics       Counters, alerts and the support bundle of this station\n")
     out.push("  --scripts          Run, stop, save and watch the project's scripts\n")
     out.push("  --intercom         Talk channels, and which bus plays on which device channel\n")
+    out.push("  --headphones       What the server's headphones play, how loud, and cues\n")
     out.push("  --console-keys     Set, test and share the keys and mouse buttons of this console\n")
     out.push("  --feeds            Preview, step and check the data feeds granted at launch\n")
     out.push("  --capture-nodes    Pair other machines that send cameras or screens, and end it\n")
+    out.push("  --presenter        The slide on air, the next one, the notes and a clock\n")
+    out.push("  --sources          Admit sources to the running show, and revoke them\n")
     out.push("  --surfaces         Set up MIDI controllers and what their controls do\n")
     out.push("  --shortcuts-snapshot <png> | --designer-snapshot <png> | --titles-snapshot <png>\n")
     out.push("  --mixer-snapshot <png> | --cues-snapshot <png>\n")
@@ -657,7 +663,7 @@ pub fn help_text() -> str {
     out.push("  --cue-author-snapshot <png> | --media-lists-snapshot <png> | --templates-snapshot <png>\n")
     out.push("  --browser-snapshot <png> | --feeds-snapshot <png> | --surfaces-snapshot <png> | --scripts-snapshot <png>\n")
     out.push("  --capture-nodes-snapshot <png> | --statistics-snapshot <png> | --console-keys-snapshot <png>\n")
-    out.push("  --intercom-snapshot <png>\n")
+    out.push("  --intercom-snapshot <png> | --presenter-snapshot <png> | --sources-snapshot <png> | --headphones-snapshot <png>\n")
     out.push("                     Titles screenshots include the title text. A Guests screenshot\n")
     out.push("                     stays offline and shows no guest. A Devices screenshot asks for\n")
     out.push("                     nothing and shows no code, address or device. A Settings\n")

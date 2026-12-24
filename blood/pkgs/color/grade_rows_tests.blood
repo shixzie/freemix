@@ -121,3 +121,44 @@ test "grade depth: a pool of workers gives the same picture" {
         assert x == y
     }
 }
+
+/// `signed_gain` in twice the digits.
+priv fn gr_gain(v: f32, gain: f32) -> f64 {
+    let a = v.to_f64().abs()
+    let light = (if a <= 0.04045 { a / 12.92 } else { std.f64.pow((a + 0.055) / 1.055, 2.4) }) * gain.to_f64()
+    let out = if light <= 0.0031308 { light * 12.92 } else { 1.055 * std.f64.pow(light, 1.0 / 2.4) - 0.055 }
+    if v < 0.0 { -out } else { out }
+}
+
+/// Values around the toe of the curve, before the gain and after it, and from
+/// far below black to far above white.
+priv fn gr_values(gain: f32) -> Vec<f32> {
+    let out: Vec<f32> = [0.0, 1.0, 16.0, 100.0]
+    for i in 0..4_000u64 { out.push(i.to_f32() / 1_000.0) }
+    let edges: Vec<f64> = [0.04045]
+    if gain > 0.0 {
+        let light = 0.0031308 / gain.to_f64()
+        edges.push(if light <= 0.0031308 { light * 12.92 } else { 1.055 * std.f64.pow(light, 1.0 / 2.4) - 0.055 })
+    }
+    for edge in edges { for i in 0..401i64 { out.push((edge * (1.0 + (i - 200).to_f64() * 6.0e-8)).to_f32()) } }
+    for i in 0..out.len() { out.push(-out[i]) }
+    while out.len() % 8 != 0 { out.push(0.0) }
+    move out
+}
+
+priv const GR_GAINS: [f32; 9] = [0.0, 1.0e-6, 0.01, 0.25, 0.999, 1.0, 1.4, 4.0, 64.0]
+
+test "grade rows: a gain in light is exact at both ends of the toe, below black and above white" {
+    for gain in GR_GAINS {
+        let values = gr_values(gain)
+        for at in 0..values.len() / 8 {
+            let got = lane_gain(std.simd.f32x8.load_slice(values, at * 8), gain, gain_root(gain)).to_array()
+            for k in 0..8 {
+                let want = gr_gain(values[at * 8 + k], gain)
+                // A two-hundredth of a 10-bit code, or as much of what is above white.
+                assert (got[k].to_f64() - want).abs() <= 5.0e-6 * std.f64.max(1.0, want.abs())
+                assert gain > 0.0 || got[k] == 0.0
+            }
+        }
+    }
+}

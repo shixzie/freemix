@@ -68,7 +68,7 @@ pub fn scheduled_domains(command: EngineCommand) -> Vec<EngineDomain> {
         | .SetStripFollowVideo { .. } | .SetStripDelay { .. } | .SetStripMasterSend { .. }
         | .SetStripSend { .. } | .ConfigureStripDsp { .. } | .StripDsp { .. } | .BusDsp { .. } | .SetBusGain { .. }
         | .SetBusMute { .. } | .SetAuxBus { .. } | .SetMicAutomix { .. } | .Intercom { .. } | .Monitor { .. } | .SetAudioPatch { .. } | .SetMasterGain { .. } | .SetMasterMute { .. } => [EngineDomain.Audio].to_vec(),
-        .AddTitle { .. } | .CreateDesignedTitle { .. } | .PutTitleDesign { .. } | .SetTitleFields { .. } | .SetTitleField { .. } | .SetTitleAnimation { .. }
+        .AddTitle { .. } | .CreateDesignedTitle { .. } | .PutTitleDesign { .. } | .SetTitleFields { .. } | .FeedTitleFields { .. } | .SetTitleField { .. } | .SetTitleAnimation { .. }
         | .TitleAdjustNumber { .. } | .TitleTake { .. } | .TitleOffAir { .. }
         | .TitlePlay { .. } | .TitlePause { .. } | .TitleSeek { .. }
         | .TitleSetSpeed { .. } | .TitleSetMode { .. } => [EngineDomain.Titles].to_vec(),

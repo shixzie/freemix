@@ -121,3 +121,69 @@ test "presentation input: a new version keeps the page and the operator's times,
         close_timed_images(mut live.images)
     }
 }
+
+test "presentation input: a deck whose edit the journal does not take leaves the old one on air, and says so" {
+    for lost in [false, true] { provide { Vetting.Off, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, freemix.process.Processes.Unavailable, freemix.persistence.ProjectPersistence.Disk,
+        freemix.auth.AuthGate.Memory, DeckSpace(.Some(DECK_FREE)), TimedImageQueue.Live, DeckQueue.Live } {
+        let core = launch_core()?
+        put_launch_deck("a.pptx", [10, 20])?
+        let mounted = mount_decks(mut core, [launch_deck(40, "a.pptx")], DECK_ROOT, 1)?
+        let live = new_media()
+        live.decks = [deck_playing(mounted[0])]
+        let input = freemix.types.InputId { value: 40 }
+        put_launch_deck("a.pptx", [11, 21, 31])?
+        let staged = dw_stage("a.pptx")?
+        core.bundle_root = .Some(DECK_ROOT)
+        let before = core.show()
+        let revision = core.revision()
+        assert DeckQueue.offer(DeckFresh { input: 40, staged: .Ok(staged) })
+        provide { ImportJournalFault(lost) } { assert follow_decks(mut live, mut core, 3) == 1 }
+        // Nothing of the show has moved. The pictures are given back, unless the edit may have been written after all.
+        assert core.revision() == revision
+        assert core.show().inputs == before.inputs
+        assert DeckQueue.verdict() == lost
+        assert saved_pages(core, input) is .Some(.Some(saved)) && deck_pictures(saved) == deck_pictures(mounted[0].config)
+        assert live.decks[0].notice.contains("the changed file is not used")
+        close_timed_images(mut live.images)
+    } }
+}
+
+test "presentation input: the pictures of the page on air and the next one fit the wire, whatever is in them" {
+    provide { Vetting.Off, std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, freemix.process.Processes.Unavailable, freemix.persistence.ProjectPersistence.Disk,
+        freemix.auth.AuthGate.Memory, DeckSpace(.Some(DECK_FREE)), TimedImageQueue.Live, DeckQueue.Live } {
+        let core = launch_core()?
+        put_launch_deck("a.pptx", [10, 20])?
+        let _ = mount_decks(mut core, [launch_deck(40, "a.pptx")], DECK_ROOT, 1)?
+        let live = new_media()
+        live.images.root = DECK_ROOT
+        let input = freemix.types.InputId { value: 40 }
+        let .Some(row) = core.project_template.input(input) else { return assert false }
+        let .Some(at) = core.show().input_index(input) else { return assert false }
+        register_timed_image(mut live.images, row, input_ticket(core.show().inputs[at]), native_canvas(core.project_template)?)?
+        let ask = dw_ask(.None)
+        ask.slide = .None
+        ask.thumbnail = true
+        let got = 0u64
+        for _ in 0..8 {
+            if live.images.inputs[0].reel.plan() is .Some(job) {
+                provide { freemix.live_source.ImageAssets.Bundle(DECK_ROOT) } { let _ = live.images.inputs[0].reel.install(job.run()) }
+            }
+        }
+        for page in [0u32, 1] {
+            ask.page = page
+            let .Ok(m) = answer_page(live, core, page_caller(.Operator), ask) else { return assert false }
+            if m.content is .Thumbnail { width, height, .. } { assert width == 128 && height == 72; got += 1 }
+            assert freemix.protocol.encode_server_line(.PagedPage(m))?.len() <= freemix.protocol.MAX_LINE_BYTES
+        }
+        assert got == 2 && answer_page(live, core, page_caller(.Viewer), ask).is_err()
+        // Noise is as large as a picture gets: it comes at half the size and still fits.
+        let seed: u32 = 1
+        for item in mut live.images.inputs[0].reel.cache {
+            for i in 0..item.frame.pixels.len() { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); item.frame.pixels[i] = if i % 4 == 3 { 255 } else { (seed >> 24).to_u8() } }
+        }
+        ask.page = 0
+        let .Ok(m) = answer_page(live, core, page_caller(.Operator), ask) else { return assert false }
+        assert m.content is .Thumbnail { .. } && freemix.protocol.encode_server_line(.PagedPage(m))?.len() <= freemix.protocol.MAX_LINE_BYTES
+        close_timed_images(mut live.images)
+    }
+}

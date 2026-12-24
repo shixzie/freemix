@@ -195,8 +195,12 @@ priv fn copy_input(show: ShowState, i: u64, input: freemix.types.InputId, name: 
             template_id: show.titles[k].template_id, on_air_channel: .None,
             template_animation: show.titles[k].template_animation.clone() })
     }
+    // No feed has filled the copy.
+    if source != input && copy.row.saved_kind is .Some(.Title { title }) && title.fed_revision is .Some(_) {
+        copy.row.saved_kind = .Some(.Title { title: freemix.model.TitleInput { fed_revision: .None, ..title.clone() } })
+    }
     copy.triggers = if source == input { freemix.model.input_triggers_of(show.input_triggers, input) }
-        else { freemix.model.copied_input_triggers(show.input_triggers, source, input) }
+        else { freemix.model.copied_input_triggers(show.input_triggers, source, input, show.id_marks.rules) }
     move copy
 }
 

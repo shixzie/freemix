@@ -49,6 +49,7 @@ Package {
         macos: Link { frameworks: ["CoreGraphics", "CoreFoundation", "Foundation"] }
     }
     deps: [
+        Dep { name: "freemix.audio", caps: [.Fs] }
         Dep { name: "freemix.browser", allow_ffi: true }
         Dep { name: "freemix.capture_node", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "freemix.devices", allow_ffi: true }

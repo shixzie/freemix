@@ -504,7 +504,11 @@ priv fn command_scenes(command: EngineCommand) -> Vec<freemix.types.SceneId> {
     match command {
         .SetSceneFlatten { scene, .. } => out.push(scene),
         .AddSceneLayer { layer, .. } | .UpdateSceneLayer { layer, .. } => note_layer_scene(mut out, layer),
-        .EditSceneLayer { edit } => if edit.change is .Add { layer, .. } { note_layer_scene(mut out, layer) },
+        .EditSceneLayer { edit } => match edit.change {
+            .Add { layer, .. } => note_layer_scene(mut out, layer),
+            .Source { source: .Scene { id } } => note_scene(mut out, id),
+            _ => {},
+        },
         .AddInput { source: .Scene { scene }, .. } => out.push(scene),
         .Catalogue { edit: .CreateScene { scene, .. } } => out.push(scene),
         .Catalogue { edit: .RestoreCopy { copy, .. } } => if copy.row.source is .Scene { scene } { out.push(scene) },

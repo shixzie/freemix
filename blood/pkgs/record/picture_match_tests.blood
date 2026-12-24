@@ -1,0 +1,43 @@
+namespace freemix.record
+
+/// A bright block that wanders over a grey picture without repeating, `drift` darker.
+priv fn wander(from: u64, count: u64, still: bool, period: u64, darker: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in from..from + count {
+        let n = if still { 0u64 } else if period > 0 { i % period } else { i }
+        let x = (n * n / 7 + n * 3) % PRINT_COLUMNS
+        let y = (n * n / 11 + n) % PRINT_ROWS
+        for row in 0..PRINT_ROWS { for column in 0..PRINT_COLUMNS { out.push(if column == x || row == y { 220 - darker } else { 60 - darker / 4 }) } }
+    }
+    out
+}
+
+test "direct delay: moving pictures tell to the frame how much later the show had them" {
+    // The show has frames 100 to 400; the file's 60 pictures from 150 on arrived 11 frames before the show had them.
+    let shown = wander(100, 300, false, 0, 20)
+    let got = match_pictures(shown, 100, wander(150, 60, false, 0, 0), 139, 30, 120)
+    assert got is .Some(m) && m.lag == 11 && m.within <= 1
+    // And when the show was earlier.
+    assert match_pictures(shown, 100, wander(250, 60, false, 0, 0), 262, 30, 80) is .Some(m) && m.lag == -12
+}
+
+test "direct delay: what stands still, repeats itself or was never shown is not measured" {
+    let shown = wander(100, 300, false, 0, 0)
+    assert match_pictures(wander(0, 300, true, 0, 0), 0, wander(50, 60, true, 0, 0), 50, 30, 120) is .None
+    assert match_pictures(wander(0, 300, false, 25, 0), 0, wander(50, 60, false, 25, 0), 50, 30, 120) is .None
+    assert match_pictures(shown, 100, wander(5000, 60, false, 0, 0), 150, 30, 120) is .None
+    // Most of the offsets were never in the show's memory.
+    assert match_pictures(shown, 100, wander(150, 60, false, 0, 0), 20, 30, 120) is .None
+    assert match_pictures([], 0, wander(0, 60, false, 0, 0), 0, 30, 120) is .None
+}
+
+test "direct delay: a print is the brightness of the picture's cells" {
+    let rgba: Vec<u8> = []
+    for y in 0..18 { for x in 0..32 { for v in (if x < 16 && y < 9 { [255u8, 255, 255, 255] } else { [0u8, 0, 0, 255] }) { rgba.push(v) } } }
+    let .Some(p) = picture_print(rgba, 32, 18) else {
+        std.test.fail_msg("no print")
+        return
+    }
+    assert p.len() == PRINT_BYTES && p[0] == 255 && p[8] == 0 && p[3 * 16 + 7] == 255 && p[5 * 16] == 0
+    assert picture_print(rgba, 32, 17) is .None
+}

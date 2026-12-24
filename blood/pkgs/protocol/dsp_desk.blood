@@ -120,12 +120,16 @@ pub enum DspDeskBus {
     Master
     /// 1 through 7 for A to G.
     Aux { number: u8 }
+    /// One of the project's own buses, by its ID.
+    Project { bus: WireBusId }
 }
 
+/// `number` of every project bus: no aux bus has it.
+pub const DSP_DESK_PROJECT_BUS: u8 = 255
 pub const DSP_DESK_AUX_BUSES: u8 = 7
 
 /// 0 for Master, or the number of the aux bus.
-pub fn DspDeskBus.number(bus: DspDeskBus) -> u8 { match bus { .Master => 0, .Aux { number } => number } }
+pub fn DspDeskBus.number(bus: DspDeskBus) -> u8 { match bus { .Master => 0, .Aux { number } => number, .Project { .. } => DSP_DESK_PROJECT_BUS } }
 
 /// `None` for a bus there is not.
 pub fn dsp_desk_bus(number: u8) -> Option<DspDeskBus> {
@@ -142,6 +146,7 @@ priv fn check_dsp_target(input: WireInputId, bus: Option<DspDeskBus>) fails { Wi
     }
     if input.value != 0 { fail bad_dsp_desk("input") }
     if named is .Aux { number } && (number == 0 || number > DSP_DESK_AUX_BUSES) { fail bad_dsp_desk("bus") }
+    if named is .Project { bus } && bus.value == 0 { fail bad_dsp_desk("bus") }
 }
 
 /// A project edit, which the padlocks refuse and undo takes back.

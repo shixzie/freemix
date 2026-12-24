@@ -113,6 +113,13 @@ priv struct OutputLayout {
     excluded: Vec<freemix.types.OutputId>
 }
 
+/// Their racks follow the show, so they are no part of the layout.
+priv fn same_buses(a: [freemix.model.AudioBus], b: [freemix.model.AudioBus]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].id != b[i].id || a[i].name != b[i].name || a[i].sends != b[i].sends { return false } }
+    true
+}
+
 priv fn layout(p: freemix.model.Project) -> OutputLayout {
     OutputLayout {
         buses: p.audio_buses.clone(),
@@ -134,6 +141,8 @@ pub struct LiveAudio {
     destinations: Vec<Destination>
     layout: OutputLayout
     project: ProjectGraph
+    /// Processing on the project's own buses; empty without any.
+    stage: ProjectStage = ProjectStage {}
     /// FollowVideo outputs, then one bank per distinct mix-minus variant.
     lanes: Vec<Lane>
     output_lanes: u64
@@ -439,13 +448,15 @@ priv fn output_plan(p: freemix.model.Project, project: ProjectGraph, mixes: [Mix
 /// A failed plan leaves the previous usable routes intact.
 pub fn LiveAudio.reconcile_outputs(mut a: LiveAudio, p: freemix.model.Project) fails { RenderError } {
     if a.layout.minus != p.output_mix_minus { fail RenderError.Topology }
-    if a.layout.buses == p.audio_buses && a.layout.routes == p.logical_outputs && a.layout.outputs == p.outputs
+    if same_buses(a.layout.buses, p.audio_buses) && a.layout.routes == p.logical_outputs && a.layout.outputs == p.outputs
         && a.layout.aux == p.output_aux_buses && a.layout.excluded == p.fade_to_black_excluded_outputs { return }
     if p.outputs.len() > 32 || p.logical_outputs.len() > 4 || p.output_aux_buses.len() > 32 { fail RenderError.Capacity }
     validate_routes(p)?
     let project = project_graph(p.audio_buses)?
     let (destinations, lanes) = output_plan(p, project, a.mixes, a.channels, a.block.len())?
     a.project = move project
+    a.stage.plan = 0
+    a.stage.fader = []
     a.destinations = move destinations
     a.output_lanes = lanes.len()
     a.lanes = move lanes
@@ -484,6 +495,9 @@ pub fn LiveAudio.rebuild_patched(a: LiveAudio, p: freemix.model.Project, show: f
     next.automix = make_automix(a.automix.config, next.channels, next.block.len(), a.rate == next.rate && a.automix.primed)
     if a.rate == next.rate {
         next.remainder = a.remainder
+        next.stage = a.stage.clone()
+        next.stage.plan = 0
+        if !same_buses(a.layout.buses, p.audio_buses) { next.stage.fader = [] }
         next.position = a.position
         next.bank.bars = a.bank.bars.clone()
         next.meters = a.meters

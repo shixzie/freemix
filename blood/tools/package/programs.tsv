@@ -9,3 +9,7 @@ freemix-dsp-host	freemix_dsp_host_main.main	yes	yes
 freemix-plugin-host	freemix_plugin_host_main.main	yes	yes
 freemix-verify	freemix_verify.main	yes	yes
 freemix-studio	freemix_studio_main.main	-	yes
+freemix-adapter-uvc	freemix_adapter_uvc.main	yes	-
+freemix-adapter-decklink	freemix_adapter_decklink.main	yes	-
+freemix-adapter-aja	freemix_adapter_aja.main	-	-
+freemix-adapter-bluefish	freemix_adapter_bluefish.main	-	-

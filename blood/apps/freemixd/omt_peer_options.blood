@@ -246,9 +246,6 @@ priv fn omt_settle(move words: OmtWords) -> OmtLaunch fails { freemix.daemon_arg
     for g in l.inputs {
         if g.port.is_none() && l.discovery.is_none() { fail omt_refuse("--omt-input NAME@IP requires --omt-discovery") }
     }
-    if l.discovery.is_some() && l.inputs.is_empty() && l.outputs.is_empty() {
-        fail omt_refuse("--omt-discovery requires an --omt-input or --omt-output")
-    }
     l.clone()
 }
 

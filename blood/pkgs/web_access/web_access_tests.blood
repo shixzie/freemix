@@ -88,23 +88,20 @@ test "pairing stores only a digest and survives a restart" {
     }
 }
 
-test "wrong codes share one budget; clients and the total are limited" {
+test "wrong codes cost the guesser its own allowance, and all of them together a larger one" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
         provide { WebAccess.Live(open_web_access(.None)?) } {
             WebAccess.publish(.Some(reach()))?
             let codes = offer(.Viewer)
             let wrong = wrong_code(codes.code)
-            for _ in 0..4 { assert refusal(wrong, "10.0.0.1") == .Some(.Invalid) }
-            assert refusal(wrong, "10.0.0.1") == .Some(.Expired)
-            assert refusal(codes.code, "10.0.0.1") is .Some(.RateLimited { .. })
-            assert refusal(codes.link_code, "10.0.0.2") == .Some(.Expired)
+            for _ in 0..5 { assert refusal(wrong, "10.0.0.1") == .Some(.Invalid) }
+            assert refusal(codes.code, "10.0.0.1") is .Some(.RateLimited { everyone: false, .. })
             // Malformed codes are refused before they cost an attempt.
             assert refusal("a b", "10.0.0.3") == .Some(.BadRequest)
             for host in 1..=5 { let _ = refusal(wrong, "2001:db8:0:7::${host}") }
-            assert refusal(wrong, "2001:db8:0:7::6") is .Some(.RateLimited { .. })
-            assert refusal(wrong, "2001:db8:0:8::1") == .Some(.Expired)
-            for host in 0..8 { assert refusal(wrong, "10.0.1.${host}") == .Some(.Expired) }
-            assert refusal(wrong, "10.0.2.1") is .Some(.RateLimited { .. })
+            assert refusal(wrong, "2001:db8:0:7::6") is .Some(.RateLimited { everyone: false, .. })
+            for host in 0..90 { assert refusal(wrong, "10.0.1.${host}") == .Some(.Invalid) }
+            assert refusal(wrong, "10.0.2.1") is .Some(.RateLimited { everyone: true, .. })
             std.sys.Clock.Test.advance(std.time.seconds(61))
             let next = offer(.Viewer)
             assert refusal(next.code, "10.0.0.1") is .None

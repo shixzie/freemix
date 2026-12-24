@@ -1,0 +1,267 @@
+namespace freemix.live_sink
+
+// The media playlists that viewers read. FFmpeg only cuts segments and notes them in a list of its own
+// (`HLS_NOTES`), which knows nothing of the encoders before it. Here that becomes `index.m3u8`: numbers,
+// discontinuities and times that stay true over every restart, and segments that stay on the disk for as
+// long as a viewer may still ask for them (RFC 8216, 6.2.2).
+
+/// What an encoder writes. Beside the playlist, under a name that no listener serves.
+priv const HLS_NOTES: str = "index.m3u8.notes"
+/// How many segments the encoder's own list holds: how far the show may fall behind it.
+priv const HLS_NOTED: u64 = 30
+/// No end is written, nothing is deleted, and no name appears before its file is whole.
+priv const HLS_FLAGS: str = "independent_segments+omit_endlist+temp_file"
+priv const HLS_LOOK_NS: u64 = 100_000_000
+
+/// One segment. `cut` says that its times do not follow from the one before it.
+@derive(Eq, Show)
+priv struct ListedSegment {
+    number: u64
+    us: u64
+    cut: bool = false
+    /// The date of its first picture, or empty.
+    at: str = ""
+}
+
+@derive(Eq, Show)
+priv struct ListedStream {
+    target: u64
+    /// Discontinuities before the first segment that is still listed.
+    cuts: u64 = 0
+    event: bool = false
+    segments: Vec<ListedSegment> = []
+}
+
+/// `2.002000,` in microseconds.
+priv fn listed_us(text: str) -> Option<u64> {
+    let end = std.text.find(text, ",") ?? text.len()
+    let dot = std.text.find(text[0..end], ".") ?? end
+    let whole = std.num.parse_u64(text[0..dot]) ?? return .None
+    if whole > 86_400 { return .None }
+    let part = if dot < end { text[dot + 1..end].clone() } else { "" }
+    if part.len() > 6 { part = part[0..6].clone() }
+    while part.len() < 6 { part = "${part}0" }
+    let us = std.num.parse_u64(part) ?? return .None
+    .Some(whole * 1_000_000 + us)
+}
+
+/// A media playlist of this program's or of its encoders, or None for any other text.
+priv fn parse_listed(text: str) -> Option<ListedStream> {
+    if !text.starts_with("#EXTM3U\n") { return .None }
+    let out = ListedStream { target: 1 }
+    let first: Option<u64> = .None
+    let us: Option<u64> = .None
+    let cut = false
+    let at = ""
+    for raw in std.text.split(text, "\n") {
+        let line = std.text.trim(raw)
+        if line.starts_with("#EXT-X-MEDIA-SEQUENCE:") { first = try std.num.parse_u64(line[22..]) }
+        else if line.starts_with("#EXT-X-TARGETDURATION:") { out.target = std.num.parse_u64(line[22..]) ?? return .None }
+        else if line.starts_with("#EXT-X-DISCONTINUITY-SEQUENCE:") { out.cuts = std.num.parse_u64(line[30..]) ?? return .None }
+        else if line.starts_with("#EXT-X-PLAYLIST-TYPE:EVENT") { out.event = true }
+        else if line.starts_with("#EXT-X-PROGRAM-DATE-TIME:") { at = line[25..].clone() }
+        else if line.starts_with("#EXT-X-STREAM-INF") { return .None }
+        else if line == "#EXT-X-DISCONTINUITY" { cut = true }
+        else if line.starts_with("#EXTINF:") { us = listed_us(line[8..]) }
+        else if !line.is_empty() && !line.starts_with("#") {
+            let number = segment_number(line) ?? return .None
+            if !line.ends_with(".ts") || number != (first ?? return .None) + out.segments.len() { return .None }
+            out.segments.push(ListedSegment { number, us: us ?? return .None, cut, at: at.clone() })
+            us = .None
+            cut = false
+            at = ""
+        }
+    }
+    if out.segments.is_empty() { return .None }
+    .Some(move out)
+}
+
+priv fn listed_text(list: ListedStream, over: bool = false) -> str {
+    let first = if list.segments.is_empty() { 0 } else { list.segments[0].number }
+    let out = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:${list.target}\n#EXT-X-MEDIA-SEQUENCE:${first}\n"
+    if list.cuts > 0 { out.push("#EXT-X-DISCONTINUITY-SEQUENCE:${list.cuts}\n") }
+    if list.event { out.push("#EXT-X-PLAYLIST-TYPE:EVENT\n") }
+    out.push("#EXT-X-INDEPENDENT-SEGMENTS\n")
+    for s in list.segments {
+        if s.cut { out.push("#EXT-X-DISCONTINUITY\n") }
+        if !s.at.is_empty() { out.push("#EXT-X-PROGRAM-DATE-TIME:${s.at}\n") }
+        out.push("#EXTINF:${rung_time(s.us)},\n${segment_leaf(s.number)}\n")
+    }
+    if over { out.push("#EXT-X-ENDLIST\n") }
+    out
+}
+
+/// `2026-12-24T10:11:12.345Z`
+priv fn listed_date(unix_ms: u64) -> str {
+    let s = freemix.record.session_stamp(unix_ms)
+    "${s[0..4]}-${s[4..6]}-${s[6..8]}T${s[9..11]}:${s[11..13]}:${s[13..15]}.${freemix.record.zero_padded(unix_ms % 1000, 3)}Z"
+}
+
+/// The time that `listed_date` wrote.
+priv fn listed_ms(at: str) -> Option<u64> {
+    if at.len() != 24 || !at.ends_with("Z") { return .None }
+    let part: Vec<u64> = []
+    for (from, to) in [(0u64, 4u64), (5, 7), (8, 10), (11, 13), (14, 16), (17, 19), (20, 23)] { part.push(std.num.parse_u64(at[from..to]) ?? return .None) }
+    if part[0] < 1970 || part[1] < 1 || part[1] > 12 || part[2] < 1 || part[2] > 31 { return .None }
+    // Days since 1970, with years that begin in March.
+    let year = if part[1] <= 2 { part[0] - 1 } else { part[0] }
+    let day = (153 * ((part[1] + 9) % 12) + 2) / 5 + part[2] - 1
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + day - 719_468
+    .Some((((days * 24 + part[3]) * 60 + part[4]) * 60 + part[5]) * 1000 + part[6])
+}
+
+/// The longest segment these settings can make, in whole seconds. It may never change while a stream lives.
+priv fn listed_target(spec: SinkSpec, seconds: u64) -> u64 {
+    let key = std.num.max<u64>(spec.keyframe_s, 1)
+    if spec.rung is .Some(_) { seconds } else { (seconds + key - 1) / key * key }
+}
+
+/// How one running encoder's segments reach the playlist.
+priv struct Follow {
+    dir: str
+    /// The directory of the ladder, for renditions, which share their dates and their discontinuities.
+    ladder: Option<str> = .None
+    window: u64
+    list: ListedStream
+    /// The next segment is the first after a break.
+    joining: bool = false
+    next: u64
+    /// Everything below has been deleted.
+    kept_from: u64
+    /// When the ladder's or this encoder's first picture came.
+    epoch_ms: Option<u64> = .None
+    /// The time in the show, from that picture, at which the next segment begins.
+    at_us: u64 = 0
+    looked: u64 = 0
+    seen: Option<(std.time.Timestamp, u64)> = .None
+}
+
+priv fn follow_new(spec: SinkSpec) -> Option<Follow> needs { std.sys.Fs } {
+    let .Hls { dir, seconds, window } = spec.target else { return .None }
+    let f = Follow { dir: dir.clone(), window, list: ListedStream { target: listed_target(spec, seconds), event: window == 0 }, next: 0, kept_from: 0 }
+    if spec.rung is .Some(r) {
+        f.ladder = .Some(std.path.parent(dir) ?? "/")
+        f.next = r.base + r.first_segment
+        f.at_us = r.first_frame * spec.fps_den * 1_000_000 / spec.fps_num
+    }
+    if spec.resume is .Some(again) {
+        f.next = again.next
+        // Nobody knows how many breaks there were, but never more than segments.
+        f.list.cuts = again.next
+        if again.joined && read_listed(dir) is .Some(old) {
+            let target = std.num.max<u64>(old.target, f.list.target)
+            f.kept_from = old.segments[0].number.saturating_sub(old.segments.len() + 1)
+            f.list = move old
+            f.list.target = target
+            f.list.event = window == 0
+            f.joining = true
+            return .Some(move f)
+        }
+    }
+    f.kept_from = f.next
+    .Some(move f)
+}
+
+/// The number of breaks up to the next segment.
+priv fn follow_cuts(f: Follow) -> u64 {
+    let n = f.list.cuts + (if f.joining { 1 } else { 0 })
+    for s in f.list.segments { if s.cut { n += 1 } }
+    n
+}
+
+/// Adds what the encoder has noted since. True if there was anything.
+priv fn follow_add(mut f: Follow, noted: ListedStream) -> bool {
+    let any = false
+    for s in noted.segments {
+        if s.number < f.next { continue }
+        if s.number > f.next {
+            // The show stood still for longer than the encoder's list is. Viewers begin anew.
+            f.at_us += (s.number - f.next) * f.list.target * 1_000_000
+            f.list.segments = []
+            f.list.cuts = s.number
+            f.joining = false
+        }
+        let at = if f.epoch_ms is .Some(ms) && (!f.list.event || f.joining || f.list.segments.is_empty()) { listed_date(ms + f.at_us / 1000) } else { "" }
+        f.list.target = std.num.max<u64>(f.list.target, (s.us + 500_000) / 1_000_000)
+        f.list.segments.push(ListedSegment { number: s.number, us: s.us, cut: f.joining, at })
+        f.joining = false
+        f.at_us += s.us
+        f.next = s.number + 1
+        any = true
+    }
+    if f.window > 0 && f.list.segments.len() > f.window {
+        let gone = f.list.segments.len() - f.window
+        for i in 0..gone { if f.list.segments[i].cut { f.list.cuts += 1 } }
+        f.list.segments = f.list.segments[gone..].to_vec()
+    }
+    any
+}
+
+/// Publishes new segments. Called often; it reads only what has changed. With `over` the stream has ended.
+priv fn follow_hls(mut f: Follow, now: u64, last: bool = false, over: bool = false) needs { std.sys.Fs } {
+    if !last && now - std.num.min<u64>(f.looked, now) < HLS_LOOK_NS { return }
+    f.looked = now
+    let notes = "${f.dir}/${HLS_NOTES}"
+    let any = false
+    if (try std.sys.Fs.lstat(notes)) is .Ok(st) && st.kind == .File && st.len <= HLS_LIST_BYTES && f.seen != .Some((st.modified, st.len)) {
+        if (try std.sys.Fs.read(notes)) is .Ok(raw) && parse_listed(std.text.from_utf8_lossy(raw.view_of())) is .Some(noted) {
+            f.seen = .Some((st.modified, st.len))
+            any = follow_add(mut f, noted)
+        }
+    }
+    if (any || over) && !f.list.segments.is_empty() {
+        let _ = try std.sys.Fs.write_atomic("${f.dir}/${HLS_LIST}", std.bytes.of_str(listed_text(f.list, over)))
+        // A viewer with the longest list that ever held a segment must still find it.
+        if f.window > 0 {
+            let from = f.list.segments[0].number.saturating_sub(f.window + 1)
+            while f.kept_from < from {
+                let _ = try std.sys.Fs.remove("${f.dir}/${segment_leaf(f.kept_from)}")
+                f.kept_from += 1
+            }
+        }
+    }
+    if last { drop_notes(f.dir) }
+}
+
+priv fn drop_notes(dir: str) needs { std.sys.Fs } {
+    for name in [HLS_NOTES, "${HLS_NOTES}.tmp", "${HLS_LIST}.tmp"] { let _ = try std.sys.Fs.remove("${dir}/${name}") }
+}
+
+/// Puts what the last encoder noted after its show had died into the playlist.
+priv fn absorb_notes(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let noted = read_notes(dir) ?? { drop_notes(dir); return }
+    let list = read_listed(dir)
+    if list is .None {
+        // Killed before its first segment was published. A playlist that is there and damaged stays so.
+        if (try std.sys.Fs.lstat("${dir}/${HLS_LIST}")) is .Ok(_) { drop_notes(dir); return }
+        std.sys.Fs.write_atomic("${dir}/${HLS_LIST}", std.bytes.of_str(listed_text(noted)))?
+        drop_notes(dir)
+        return
+    }
+    if list is .Some(old) {
+        let out = old.clone()
+        for s in noted.segments {
+            if s.number != out.segments[out.segments.len() - 1].number + 1 { continue }
+            let .Ok(st) = (try std.sys.Fs.lstat("${dir}/${segment_leaf(s.number)}")) else { break }
+            if st.len == 0 { break }
+            // Its first one, if that is new: the encoder was itself a continuation.
+            let cut = s.number == noted.segments[0].number
+            let before = out.segments[out.segments.len() - 1].clone()
+            let ends = if listed_ms(before.at) is .Some(ms) { ms + before.us / 1000 } else { 0 }
+            // Only the file still tells when a new encoder's first segment was.
+            let made = std.num.max<i64>(st.modified.ns, 0).to_u64() / NS_PER_MS
+            let from = if cut { std.num.max<u64>(ends, made.saturating_sub(s.us / 1000)) } else { ends }
+            out.segments.push(ListedSegment { number: s.number, us: s.us, cut, at: if from > 0 { listed_date(from) } else { "" } })
+        }
+        if out.segments.len() > old.segments.len() { std.sys.Fs.write_atomic("${dir}/${HLS_LIST}", std.bytes.of_str(listed_text(out)))? }
+    }
+    drop_notes(dir)
+}
+
+priv fn read_notes(dir: str) -> Option<ListedStream> needs { std.sys.Fs } {
+    let path = "${dir}/${HLS_NOTES}"
+    let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return .None }
+    if st.kind != .File || st.len > HLS_LIST_BYTES { return .None }
+    let .Ok(raw) = (try std.sys.Fs.read(path)) else { return .None }
+    parse_listed(std.text.from_utf8_lossy(raw.view_of()))
+}

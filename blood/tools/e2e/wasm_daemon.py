@@ -1,7 +1,7 @@
 """WebAssembly scripts on the real freemixd, driven only through freemix-cli and HTTP. Run by wasm_daemon.sh."""
-import base64, glob, hashlib, json, os, re, signal, socket, subprocess, sys, threading, time
+import base64, glob, hashlib, json, os, re, secrets, signal, socket, subprocess, sys, threading, time, urllib.request
 from web_daemon import Daemon
-from web_cdp import BIN, WORK, Failed
+from web_cdp import BIN, WORK, Failed, free_port
 
 MODULES = os.environ["FM_MODULES"]
 TITLE, CUTTER, BOMB, LAPS, SPIN = 11, 12, 13, 15, 21      # script numbers; SPIN and the seven after it
@@ -89,13 +89,13 @@ class Show(Daemon):
 
 class Session:
     """A control session by hand, which can write what no client of ours would."""
-    def __init__(self, show, token):
+    def __init__(self, show, token, role="Operator"):
         self.link = socket.create_connection(("127.0.0.1", show.control), 10)
         self.link.settimeout(10)
         self.text = self.link.makefile("rw", encoding="utf-8", newline="\n")
         self.batches, self.results = [], []
         self.text.write("Bearer " + token + "\n")
-        self.say("Handshake", {"protocol": VERSION, "build": "e2e", "client_type": "Cli", "desired_role": "Operator", "resume_cursor": None})
+        self.say("Handshake", {"protocol": VERSION, "build": "e2e", "client_type": "Cli", "desired_role": role, "resume_cursor": None})
         self.read(lambda: self.snapshot)
 
     snapshot = False
@@ -112,13 +112,16 @@ class Session:
             if line.startswith('{"kind":"command_result"'): self.results.append(json.loads(line)["result"])
             if "DurableEventBatch" in line[:60]: self.batches.append(json.loads(line))
             if "Snapshot" in line[:60]: self.snapshot = True
+            expect(not line.startswith('{"Server":{"0":{"Error"'), "the daemon refused a line: " + line[:400])
 
-    def cut(self, name, **claims):
-        """The result, and who the event of this cut names, if there was an event."""
+    def cut(self, name, **claims): return self.order(name, "Cut", **claims)
+
+    def order(self, name, payload, **claims):
+        """The revision that the command made. `claims` go into it as they are."""
         self.batches, count = [], len(self.results)
-        self.say("Command", dict({"protocol": VERSION, "id": name, "idempotency_key": name, "expected_revision": None, "deadline_ms": None, "payload": "Cut"}, **claims))
+        self.say("Command", dict({"protocol": VERSION, "id": name, "idempotency_key": name, "expected_revision": None, "deadline_ms": None, "payload": payload}, **claims))
         self.read(lambda: len(self.results) > count)
-        expect("Accepted" in self.results[-1], "a cut: %s" % self.results[-1])
+        expect("Accepted" in self.results[-1], "%s: %s" % (payload, self.results[-1]))
         return self.results[-1]["Accepted"]["revision"]
 
     def named(self, revision):
@@ -127,7 +130,7 @@ class Session:
         def look():
             for row in self.batches:
                 text = json.dumps(row)
-                if '"revision": %d' % revision in text: found.append(re.findall(r'"actor": "(\w+)"', text))
+                if '"revision": %d' % revision in text: found.append(re.findall(r'"actor": "([\w:]+)"', text))
             return found
         self.read(look)
         return found[0]
@@ -174,6 +177,103 @@ def actors(show):
     passed("events, receipts and journal name the holder of the token a person and the holder of its agent key an agent, whatever they claim, over retries and a restart")
 
 
+def osc(name, token, request, revision):
+    pad = lambda b: b + b"\0" * (4 - len(b) % 4)
+    return pad(b"/freemix/user/" + name.encode()) + pad(b",ssss") + b"".join(pad(x.encode()) for x in (token, request, str(revision), "-"))
+
+
+def automation(show):
+    """What a panel, a message or a script did names that, though it has the operator's own token."""
+    watch = Session(show, show.keys["viewer"])
+    editor = Session(show, show.keys["admin"], "Admin")
+    take = {"Take": {"input": None, "effect": "Cut", "duration_frames": 0}}
+    editor.order("save-osc", {"Shortcut": {"operation": {"Create": {"shortcut": 1, "spec": {"name": "Panel", "enabled": True, "key": None, "osc": "panel", "action": {"Actions": {"0": [take]}}}}}}})
+    seen = {}
+    def vmix(key):
+        ask = urllib.request.Request("http://127.0.0.1:%d/api/?Function=Cut" % show.vmix, headers={"Authorization": "Bearer " + key})
+        expect(urllib.request.urlopen(ask, timeout=10).status == 200, "vMix refused a cut")
+    def message(key):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s: s.sendto(osc("panel", key, "osc-1", show.status()["revision"]), ("127.0.0.1", show.osc))
+    for what, act, key in (("automation:vmix", vmix, "operator"), ("automation:vmix", vmix, "agent"), ("automation:osc", message, "operator")):
+        at = show.status()["revision"] + 1
+        act(show.keys[key])
+        show.until("%s made a revision" % what, lambda: show.status()["revision"] >= at)
+        expect(watch.named(at) == [what], "revision %d names %s and not %s" % (at, watch.named(at), what))
+        seen[what] = at
+    at = show.status()["revision"] + 1
+    show.script("script", "run", str(CUTTER))
+    mine = "automation:script:%d" % CUTTER
+    show.until("the script cuts", lambda: show.status()["revision"] >= at + 3)
+    show.script("script", "stop", str(CUTTER))
+    expect(watch.named(at) == ["person"] and watch.named(at + 2) == [mine], "a script's start and its cut name %s and %s" % (watch.named(at), watch.named(at + 2)))
+    journal = open(show.bundle + "/journal/journal.log", errors="replace").read()
+    for word in ("automation:vmix-1-", "automation:vmix-%d-" % ((1 << 51) | 1), "automation:osc-1-", mine + "-"):
+        expect(word in journal, "the journal has no %s" % word)
+    watch.close(); editor.close()
+    # The token of a paired browser is a person's: an agent gets a plain answer.
+    show.keys["nobody"] = secrets.token_urlsafe(32)
+    try: show.agent("show.get", {}, key="nobody"); raise AssertionError
+    except Failed as why: expect("token_refused" in str(why) and "paired browser" in str(why), "an unknown token: %s" % why)
+    passed("events and journal name vMix, OSC and a script as automation, with a person's token or an agent's key; a token without an agent key is refused with the reason")
+
+
+def from_catalogue(show):
+    """Writes a module from nothing but what the catalogue says, as somebody without a compiler does, and runs it."""
+    found = json.loads(show.cli("agent", "search", "script", "--all", "--limit", "20"))
+    entry = next(m for m in found["items"] if m["method"] == "scripts.put")
+    schema = entry["inputSchema"]
+    about, example = schema["properties"]["wat"]["description"], schema["examples"][0]
+    # "(INPUT, i64, TEXT): title_text[edit]; ..." gives the type of each host function.
+    types = {}
+    for shape, answer, names in re.findall(r"\(([^()]*)\)( \(result i32\))?: ([a-z_\[\] ]+)", about.split("Functions by parameters: ")[1].split(". Limits")[0]):
+        words = [w for part in shape.split(", ") if part for w in (["i64"] if part == "i64" else ["i32", "i32"])]
+        for name in names.split(): types[name.split("[")[0]] = (" (param %s)" % " ".join(words) if words else "") + answer
+    space = re.search(r'\(import "(\w+)"', about).group(1)
+    use = lambda *names: "".join('  (import "%s" "%s" (func $%s%s))\n' % (space, n, n, types[n]) for n in names)
+    says = "On air: input "
+    wat = "(module\n" + use("title_text", "program_input", "log") + """  (memory 1)
+  (data (i32.const 0) "%s")
+  (func (export "run")
+    (i32.store8 (i32.const %d) (i32.add (i32.const 48) (call $program_input)))
+    (call $title_text (i32.const %d) (i32.const 0) (i64.const 1) (i32.const 0) (i32.const %d))
+    (call $log (i32.const 0) (i32.const %d))))
+""" % (says, len(says), 5, len(says) + 1, len(says) + 1)
+    def put(script, name, text):
+        now = show.agent("show.get", {})
+        args = {"project": now["project"], "log": now["log"], "revision": now["revision"], "retryKey": "wat-%d-%s" % (script, digest_of(text)[:8]), "script": str(script), "name": name, "wat": text}
+        return show.cli("agent", "call", "scripts.put", json.dumps(args), "--control", "127.0.0.1:%d" % show.control, "--project", now["project"], "--grant", "edit")
+    title = lambda: show.cli("agent", "call", "titles.get", '{"title":"5"}', "--control", "127.0.0.1:%d" % show.control, "--grant", "graphics-read")
+    at = show.status()["revision"]
+    try: put(30, "Tally", wat.replace("i32.add", "i32.plus")); raise AssertionError
+    except Failed as why: expect("invalid_module" in str(why) and "line 8, column 33" in str(why), "a mistake in the text: %s" % why)
+    expect(show.status()["revision"] == at, "a mistake changed the show")
+    put(30, "Tally", wat)
+    show.script("script", "run", "30", "--as-admin")
+    want = says + str(show.status()["realized_program"])
+    show.until("the title reads " + want, lambda: want in title())
+    show.until("the log of the module", lambda: ("said", want) in show.log_of(30))
+    # The example of the catalogue as it stands, but for the title it writes.
+    put(31, example["name"], example["wat"].replace("(call $title_text (i32.const 2)", "(call $title_text (i32.const 5)"))
+    show.script("script", "run", "31", "--as-admin")
+    show.until("the countdown", lambda: "Live in 1" in title(), 30)
+    show.until("the countdown ends", lambda: show.run_state(31) == "idle")
+    # Both ways back give the module that is stored, and the command line takes it again.
+    back = json.loads(show.cli("agent", "call", "scripts.wat", '{"script":"30"}', "--control", "127.0.0.1:%d" % show.control, "--grant", "graphics-read"))
+    text = show.script("script", "wat", "30")
+    expect(back["wat"] == text and back["sha256"] == show.row(30)["module"]["sha256"], "the two ways to read a module differ")
+    path = os.path.join(WORK, "back.wat")
+    open(path, "w").write(text)
+    show.script("script", "create", "--wat", path, "32", "Again")
+    expect(show.row(32)["module"]["sha256"] == back["sha256"], "the printed text makes another module")
+    open(path, "w").write(text.replace("(module", "(modul", 1))
+    said = show.script("script", "edit", "32", "--wat", path, fails=True)
+    expect("line 1, column 2" in said, "the command line does not point at the mistake: " + said)
+    passed("from the catalogue alone a module was written in text and showed \"%s\" on the title; the catalogue's example counts down; a mistake is refused with its line and column; the text read back is the same module" % want)
+
+
+def digest_of(text): return hashlib.sha256(text.encode()).hexdigest()
+
+
 def tag(value): return (value if isinstance(value, str) else next(iter(value))).lower()
 
 
@@ -212,7 +312,9 @@ def figures(p): return "work p50 %.2f p99 %.2f worst %.2f of %.2f ms, late %d, s
 
 
 def main():
-    show = Show("wasm")
+    ports = free_port(), free_port()
+    show = Show("wasm", media=("--sim", "--vmix-http-listen", "127.0.0.1:%d" % ports[0], "--osc-listen", "127.0.0.1:%d" % ports[1]))
+    show.vmix, show.osc = ports
     Daemon.make_title(show)
     rate = show.status()["frame_rate_num"] / show.status()["frame_rate_den"]
 
@@ -282,7 +384,8 @@ def main():
     # An agent sees the same, and gets no further than its grant.
     now = show.agent("show.get", {})
     raw = open(module("bomb"), "rb").read()
-    piece = {"sha256": digest("bomb"), "bytes": len(raw), "data": base64.b64encode(raw).decode()}
+    piece = {"sha256": digest("bomb"), "bytes": len(raw), "data": base64.b64encode(raw).decode(),
+             "project": now["project"], "log": now["log"], "retryKey": "send-bomb"}
     try: show.agent("scripts.send", piece); raise AssertionError
     except Failed as why: expect("grant_required" in str(why), "a module without a grant: %s" % why)
     link = ["--control", "127.0.0.1:%d" % show.control, "--project", now["project"], "--grant", "edit"]
@@ -319,6 +422,8 @@ def main():
     passed("an agent runs and stops only the script it was granted, by its run; log and journal say it was an agent")
 
     actors(show)
+    automation(show)
+    from_catalogue(show)
 
     # A restart in the middle of a run.
     show.script("script", "run", str(CUTTER))

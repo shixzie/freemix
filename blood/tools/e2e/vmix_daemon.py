@@ -236,7 +236,7 @@ def recorded(daemon):
     time.sleep(0.2)
     lines = [Line() for _ in range(PLACES)]
     extra = Line(greet=False)
-    check(extra.sock.recv(100) == b"", "client 33 is turned away")
+    extra.silent()
     lines[0].ask("SUBSCRIBE ACTS", b"SUBSCRIBE OK ACTS Subscribed\r\n")
     begun = time.monotonic()
     lines[0].say("FUNCTION StartRecording")
@@ -256,9 +256,11 @@ def recorded(daemon):
         return done.returncode == 0 and not done.stderr.strip() and json.loads(done.stdout)["streams"][0]
     movie = until("a whole recording", whole, 30)
     check(abs(float(movie["duration"]) - seconds) < 1.5, "the length of the recording", movie, seconds)
-    for line in lines:
+    lines[0].sock.close()
+    extra.ask("TALLY", vmix.HELLO + b"TALLY OK 12000\r\n")
+    for line in [extra, *lines]:
         line.sock.close()
-    passed(f"subscribers: {CUTS} cuts by one of {PLACES} subscribers, each got every change once, client 33 was turned away")
+    passed(f"subscribers: {CUTS} cuts by one of {PLACES} subscribers, each got every change once, client 33 waited without a word and was served once one had left")
     passed(f"recording: started and stopped over vMix TCP around all cuts, {movie['nb_read_packets']} frames in {float(movie['duration']):.1f} s of {WIDTH}x{HEIGHT} H.264 from --native-media")
     print(f"LATENCY cut to tally while recording, the client that cuts: {show(first)}; until all {PLACES} had it: {show(last)}", flush=True)
 
@@ -296,8 +298,8 @@ class Follower(threading.Thread):
 
 
 def restarted(daemon):
-    """27 followers and Companion, which has three connections but dials five when
-    it returns. Turned away then, it loses an answer and never polls again."""
+    """Companion has three connections but dials five when it returns, so with these
+    followers it comes back to a listener that is full, and has to wait for its own places."""
     line = Line()
     line.ask("FUNCTION PreviewInput Input=3", DONE)
     line.ask("FUNCTION Cut", DONE)
@@ -307,7 +309,7 @@ def restarted(daemon):
     time.sleep(0.1)
     app, log = companion(daemon.tcp, "follow", "3", "4")
     until("Companion before the restart", lambda: "READY" in heard(log))
-    crowd = [Follower(b"TALLY OK 00120\r\n") for _ in range(PLACES - 5)]
+    crowd = [Follower(b"TALLY OK 00120\r\n") for _ in range(PLACES - 3)]
     for one in crowd:
         one.start()
     revision = re.compile(r"graceful shutdown complete at revision (\d+)")
@@ -330,6 +332,38 @@ def restarted(daemon):
            f"came back and were told Program 3 and Preview 4, the last {max(one.at for one in crowd) - up:+.2f} s after readiness")
 
 
+def full(daemon):
+    """Strangers take every place while the server is away. Companion returns to that, and must
+    neither get in nor give up: it polls again, by itself, once they have left."""
+    line = Line()
+    line.ask("FUNCTION PreviewInput Input=3", DONE)
+    line.ask("FUNCTION Cut", DONE)
+    line.ask("FUNCTION PreviewInput Input=4", DONE)
+    line.sock.close()
+    time.sleep(0.1)
+    app, log = companion(daemon.tcp, "full", "3", "4")
+    until("Companion before the restart", lambda: "READY" in heard(log))
+    daemon.stop()
+    daemon.start()
+    # It tries every two seconds, and the first of these come within milliseconds.
+    crowd = [Line(greet=False) for _ in range(PLACES)]
+    served = 0
+    for one in crowd:
+        one.sock.settimeout(0.5)
+        try:
+            served += one.take(len(vmix.HELLO)) == vmix.HELLO
+        except TimeoutError:
+            pass
+    check(served == PLACES, "strangers fill the listener before Companion is back", served, heard(log)[-500:])
+    until("Companion dials a full listener", lambda: "WAITING" in heard(log), 20)
+    # Longer than two of its attempts.
+    time.sleep(5)
+    check("POLLED" not in heard(log) and app.poll() is None, "Companion got in or gave up", heard(log)[-800:])
+    for one in crowd:
+        one.sock.close()
+    companion_done(app, log, 60)
+
+
 def granted(daemon):
     # The journal hashes what a client calls its commands, but not who it was: the vMix adapter, for the principal of this grant.
     edits = lambda: set(re.findall(r"automation:vmix-8-[0-9a-f]{64}", daemon.journal()))
@@ -350,7 +384,7 @@ def granted(daemon):
     check(len(edits()) == 2, "the journal tells the edits as graphics apart", edits())
     line.sock.close()
     passed("granted role: over one TCP connection SetText, SetInputName and Cut work, HTTP tokens keep their roles, status and stderr name the grant, "
-           "the journal has both edits under the principal of the graphics role")
+           "the journal has both edits as vMix automation of the graphics role")
 
 
 def sweep(number):
@@ -410,6 +444,8 @@ def run(number):
     companion_done(app, log, 60)
     time.sleep(0.3)
     restarted(daemon)
+    time.sleep(0.3)
+    full(daemon)
     daemon.stop()
     daemon.start("--vmix-tcp-role", "operator+graphics")
     granted(daemon)

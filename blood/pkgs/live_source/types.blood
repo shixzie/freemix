@@ -231,6 +231,9 @@ pub service Sources {
     /// Takes one tick: the next video frame, if requested, with exactly `frames` sample
     /// frames, if requested. Both arrive or neither does.
     fn read(id: u64, frames: u64) -> Block fails { SourceError }
+    /// Gives back the memory of a picture that this source delivered and nobody shows any more, for one
+    /// that comes later. Optional: without it every picture gets new memory.
+    fn recycle(_id: u64, move _data: Vec<u8>) {}
     fn pause(id: u64) fails { SourceError }
     fn resume(id: u64) fails { SourceError }
     /// Continues at `at_ms` into the trimmed clip, also after Ended or Failed. Past the edge of a

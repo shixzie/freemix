@@ -337,7 +337,7 @@ priv fn apply_sight(mut f: ScreenFeed, mut dead: Vec<u64>, sight: freemix.device
         stop_screen(mut f, mut dead)
         f.reopens += 1
     }
-    match (try spawn(input.program, input.args, true, false)) {
+    match (try spawn(input.program, input.args, true, false, false, picture_pipe(true, f.spec.canvas.width * f.spec.canvas.height * 4))) {
         .Ok(child) => f.child = .Some(child),
         .Err(error) => {
             if error != .MissingTool || !f.plain { fail error }

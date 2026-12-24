@@ -7,7 +7,7 @@ namespace freemix_capture_node
 // the one argument freemixd gives a browser helper, it becomes that helper.
 
 priv fn relay_main(command: freemix.capture_node.RelayHostCommand) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals,
         freemix.process.Processes, ScreenAccess, Desktop, std.tasks.Tasks } {
     match command {
         .Sources { camera_helper, screen_helper, request } => relay_sources(camera_helper, screen_helper, request),
@@ -26,9 +26,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
     if std.os.target() is .MacOs {
         if webkit_helper_asked(args) {
+            let hosts = freemix.browser.browser_lookup_hosts(std.sys.Env.var(freemix.browser.BROWSER_ENV_HOSTS))
             // Raw memory is allowed here only for the engine's callbacks.
             return provide { std.Unsafe } {
-                provide { std.os.Libc, WebkitSys } { provide { WebkitRig } { webkit_helper_main() } }
+                provide { std.os.Libc, WebkitSys } { provide { WebkitRig(hosts) } { webkit_helper_main() } }
             }
         }
     }

@@ -1,0 +1,110 @@
+namespace freemix.daemon_statistics
+
+// How well each input keeps up with the show. A reader counts the ticks on which it had to give a picture
+// and had none, so that the one before stayed on screen. Its outputs notice nothing: they got a picture on
+// every tick. Here that count becomes a total for the run and a rate over the last ten seconds.
+
+/// The time a rate covers.
+pub const INPUT_PACE_MS: u64 = 10_000
+/// Inputs followed at once.
+pub const MAX_PACED_INPUTS: u64 = 1_024
+
+/// What a reader says at one moment. Its count starts over when it is opened again.
+@derive(Copy, Eq, Show)
+pub struct InputLook {
+    pub input: u64
+    pub without: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct InputPace {
+    pub input: u64
+    /// Ticks without a new picture although one was due, since the input is followed.
+    pub without: u64
+    /// Their share of all ticks in the last ten seconds.
+    pub share_permille: Gauge
+}
+
+@derive(Copy)
+priv struct PaceMark {
+    at_ms: u64
+    ticks: u64
+    without: u64
+}
+
+priv struct InputTrail {
+    input: u64
+    last: u64
+    without: u64
+    marks: Vec<PaceMark> = []
+}
+
+pub struct InputMeter {
+    priv ticks: u64 = 0
+    priv trails: Vec<InputTrail> = []
+}
+
+pub fn InputMeter.new() -> InputMeter { InputMeter {} }
+
+/// `ran`: ticks that the show ran since the look before. Inputs that are no longer named are forgotten.
+pub fn InputMeter.look(mut m: InputMeter, now_ms: u64, ran: u64, looks: [InputLook]) {
+    m.ticks = m.ticks.saturating_add(ran)
+    let kept: Vec<InputTrail> = []
+    for look in looks {
+        if kept.len() >= MAX_PACED_INPUTS { break }
+        if kept.any({ t => t.input == look.input }) { continue }
+        let trail = InputTrail { input: look.input, last: look.without, without: look.without }
+        for old in m.trails {
+            if old.input != look.input { continue }
+            // One that went back was opened again and counts from nothing.
+            let grown = if look.without >= old.last { look.without - old.last } else { look.without }
+            trail.without = old.without.saturating_add(grown)
+            trail.marks = old.marks.clone()
+        }
+        trail.marks.push(PaceMark { at_ms: now_ms, ticks: m.ticks, without: trail.without })
+        while trail.marks.len() > 2 && now_ms.saturating_sub(trail.marks[1].at_ms) >= INPUT_PACE_MS { let _ = trail.marks.try_remove(0) }
+        kept.push(move trail)
+    }
+    m.trails = move kept
+}
+
+pub fn InputMeter.paces(m: InputMeter) -> Vec<InputPace> {
+    m.trails.map { t =>
+        let first = t.marks[0]
+        let last = t.marks[t.marks.len() - 1]
+        let ticks = last.ticks - first.ticks
+        InputPace { input: t.input, without: t.without,
+            share_permille: if ticks == 0 { .Unavailable(.FirstSample) } else { .Value(share_permille(last.without - first.without, ticks).to_u64()) } }
+    }
+}
+
+/// The worst share of all inputs, or none before any is measured.
+pub fn worst_input_share(paces: [InputPace]) -> Option<u64> {
+    let worst: Option<u64> = .None
+    for p in paces { if p.share_permille is .Value(n) { worst = .Some(std.num.max<u64>(n, worst ?? 0)) } }
+    worst
+}
+
+/// At most `room` of them in the order given; without room for all, those that do worst.
+pub fn shown_inputs(paces: [InputPace], room: u64) -> Vec<InputPace> {
+    if paces.len() <= room { return paces.to_vec() }
+    if room == 0 { return [] }
+    let shares: Vec<u64> = []
+    for p in paces { shares.push(p.share_permille.get() ?? 0) }
+    let sorted = shares.clone()
+    sorted.sort()
+    let least = sorted[sorted.len() - room]
+    // Of several with the same share, the first ones.
+    let above = (sorted.filter { n => n > least }).len()
+    let even = room - above
+    let out: Vec<InputPace> = []
+    for i in 0..paces.len() {
+        if shares[i] < least { continue }
+        if shares[i] == least {
+            if even == 0 { continue }
+            even -= 1
+        }
+        out.push(paces[i])
+    }
+    out
+}

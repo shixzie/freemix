@@ -1,0 +1,161 @@
+namespace freemix.gateway
+
+// The listen-only intercom page (AU-008). `/listen` is the page and
+// `/listen/sound` what it plays: the channels that the project marks for pages,
+// or the packets of one of them. Every signed-in role may listen, nothing goes
+// back, and a channel without the mark does not exist here.
+
+priv const LISTEN: str = "/listen"
+priv const LISTEN_SOUND: str = "/listen/sound"
+priv const LISTEN_SOURCE: str = "/api/monitor/intercom"
+
+@derive(Eq, Show, std.Json)
+priv struct ListenChannel { channel: u64, name: str }
+
+@derive(std.Json)
+priv struct ListenChannels { channels: Vec<ListenChannel> = [] }
+
+/// Only numbers of our own making go on to the daemon.
+priv fn listen_target(query: str) -> Option<str> {
+    let asked = field(query, "channel")
+    if asked.is_empty() { return .Some(LISTEN_SOURCE.clone()) }
+    let .Some(channel) = (try std.num.parse_u64(asked)).ok() else { return .None }
+    let .Some(after) = (try std.num.parse_u64(field(query, "after"))).ok() else { return .None }
+    .Some("${LISTEN_SOURCE}?channel=${channel}&after=${after}")
+}
+
+priv fn listen_sound(req: http.Request, token: str, query: str) -> http.Response needs { http.App } {
+    if !tally_same_site(req) { return tally_plain(403) }
+    let .Some(target) = listen_target(query) else { return tally_plain(400) }
+    let res = http.call(.Get, target, "Authorization: Bearer ${token}\r\n")
+    // An answer without sound still says where the channel is.
+    if res.status == 204 { return res }
+    if res.status == 400 || res.status == 404 { return tally_plain(res.status) }
+    if res.status != 200 { return tally_plain(502) }
+    res
+}
+
+priv fn listen_page(ctx: Context, token: str) -> http.Response needs { http.App } {
+    let es = ctx.es
+    let res = http.call(.Get, LISTEN_SOURCE, "Authorization: Bearer ${token}\r\n")
+    let known = std.json.decode<ListenChannels>(if res.status == 200 { std.bytes.to_str(res.body.as_bytes()) ?? "" } else { "" }) catch { _ => ListenChannels {} }
+    let out = "<style>${LISTEN_STYLE}</style><section id='listen' data-link='off'><p>${tr(es, "You only hear this channel. Nobody hears you.", "Solo oyes este canal. Nadie te oye.")}</p>"
+    out.push("<p class='row'><label>${tr(es, "Channel", "Canal")} <select id='channel' data-guide='listen.channel'>")
+    for row in known.channels { out.push("<option dir='auto' value='${row.channel}'>${row.channel} · ${esc(row.name)}</option>") }
+    out.push("</select></label><button type='button' id='start' class='main' data-guide='listen.start' aria-pressed='false'>${tr(es, "Listen", "Escuchar")}</button>")
+    out.push("<label>${tr(es, "Volume", "Volumen")} <input type='range' id='volume' data-guide='listen.volume' min='0' max='100' value='100'></label></p>")
+    out.push("<meter id='level' min='-60' max='0' value='-60' aria-label='${tr(es, "Level", "Nivel")}'></meter><p id='say' role='status'>${if known.channels.is_empty() { tr(es, "No channel is open to pages.", "Ningún canal está abierto a las páginas.") } else { "" }}</p></section>")
+    out.push("<noscript><p class='note'>${tr(es, "This page needs scripts to play sound.", "Esta página necesita scripts para reproducir sonido.")}</p></noscript><script>${LISTEN_SCRIPT}</script>")
+    shell(ctx, out)
+}
+
+priv fn guide_listen_texts(mut o: Vec<WebGuide>) {
+    web_guide(mut o, "page./listen", "Opens the intercom channels that you may listen to.", "Abre los canales de intercomunicación que puedes escuchar.")
+    web_guide(mut o, "listen.channel", "The intercom channel that this page plays.", "El canal de intercomunicación que suena en esta página.")
+    web_guide(mut o, "listen.start", "Starts or stops the sound of the chosen channel on this device.", "Inicia o detiene el sonido del canal elegido en este dispositivo.")
+    web_guide(mut o, "listen.volume", "How loud this page is. It changes nothing for anybody else.", "El volumen de esta página. No cambia nada para nadie más.")
+}
+
+priv const LISTEN_STYLE: str = "#listen meter{width:100%;height:1.5rem}#listen #start{min-width:9rem;min-height:3.5rem;font-size:1.2rem}#listen[data-link=live] #say{color:#6cffc6}#listen[data-link=lost] #say{color:#ffdf7e}"
+
+/// Fixed text: the policy names it by its hash.
+priv const LISTEN_SCRIPT: str = r##"(()=>{'use strict';
+const es=document.documentElement.lang==='es',W=JSON.parse((document.getElementById('page-words')||{}).textContent||'{}'),t=(en,sp)=>W[en+'|'+sp]||(es?sp:en),$=id=>document.getElementById(id);
+const root=$('listen'),pick=$('channel'),start=$('start'),volume=$('volume'),level=$('level'),note=$('say');
+// Seconds. LEAD grows when the line is late, and the sound never lags more than FAR.
+const RATE=48000,PACKET=960,HEAD=16,EVERY=.04,MOST=.2,FAR=.3,SILENCE=2500;
+let ctx=null,gain=null,run=0,after=0,next=0,lead=.08,frame=-1,late=0,heard=0,kept='';
+const text=(n,s)=>{if(n.textContent!==s)n.textContent=s;};
+function say(state,s){root.dataset.link=state;text(note,s);if(state!=='live')level.value=-60;}
+const get=q=>fetch('/listen/sound'+q,{cache:'no-store',credentials:'same-origin',redirect:'error',signal:AbortSignal.timeout(SILENCE)});
+// The audio clock goes on where a hidden page's timers slow down.
+const wait=s=>new Promise(done=>{
+  const plain=setTimeout(done,Math.max(1000,s*1000));
+  if(!ctx||ctx.state!=='running'||s>.5)return;
+  const n=ctx.createConstantSource();n.offset.value=0;n.connect(ctx.destination);
+  n.onended=()=>{clearTimeout(plain);n.disconnect();done();};n.start();n.stop(ctx.currentTime+s);
+});
+function play(view,at){
+  const first=Number(view.getBigUint64(at+8,true)),now=ctx.currentTime;
+  // Behind: start again with more in hand. Too far ahead: this packet is left out.
+  if(next<now+.005){if(next)lead=Math.min(MOST,lead+.02);next=now+lead;}
+  else if(next>now+FAR){late++;root.dataset.late=late;return;}
+  const b=ctx.createBuffer(1,PACKET,RATE),d=b.getChannelData(0);
+  let peak=0;
+  for(let i=0;i<PACKET;i++){const v=view.getInt16(at+HEAD+2*i,true)/32768;d[i]=v;if(Math.abs(v)>peak)peak=Math.abs(v);}
+  const n=ctx.createBufferSource();n.buffer=b;n.connect(gain);n.start(next);
+  if(frame>=0&&first!==frame+PACKET)root.dataset.gaps=Number(root.dataset.gaps||0)+1;
+  frame=first;next+=PACKET/RATE;
+  level.value=peak>0?Math.max(-60,20*Math.log10(peak)):-60;
+}
+async function follow(mine){
+  while(run===mine){
+    let pause=EVERY;
+    const channel=pick.value;
+    if(!channel){say('lost',t('No channel is open to pages.','Ning\u00fan canal est\u00e1 abierto a las p\u00e1ginas.'));pause=1;}
+    else try{
+      const from=performance.now(),r=await get('?channel='+channel+'&after='+after),got=r.status===200?await r.arrayBuffer():null;
+      if(run!==mine)return;
+      if(channel!==pick.value)continue;
+      if(got){
+        const view=new DataView(got);
+        for(let at=0;at+HEAD+2*PACKET<=got.byteLength;at+=HEAD+2*PACKET){after=Number(view.getBigUint64(at,true));play(view,at);}
+      }
+      if(r.status===200||r.status===204){
+        const newest=Number(r.headers.get('X-FreeMix-Serial'));
+        // The channel or the server began anew.
+        if(newest<after)after=0;
+        if(got||!heard)heard=performance.now();
+        if(performance.now()-heard<SILENCE)say('live',t('Listening','Escuchando'));else say('lost',t('The channel is silent: the studio sends no sound.','El canal est\u00e1 mudo: el estudio no env\u00eda sonido.'));
+        root.dataset.serial=after;
+        pause=Math.max(.005,EVERY-(performance.now()-from)/1000);
+      }else if(r.status===401||r.status===403){location.reload();return;}
+      else if(r.status===404){say('lost',t('This channel is no longer open to pages.','Este canal ya no est\u00e1 abierto a las p\u00e1ginas.'));after=0;pause=1;}
+      else throw 0;
+    }catch(e){
+      if(run!==mine)return;
+      say('lost',t('No connection. Trying again\u2026','Sin conexi\u00f3n. Reintentando\u2026'));after=0;heard=0;pause=1;
+    }
+    await wait(pause);
+  }
+}
+function fresh(){after=0;next=0;frame=-1;heard=0;}
+function stop(){
+  run++;fresh();if(ctx){ctx.close();ctx=null;}
+  start.setAttribute('aria-pressed','false');text(start,t('Listen','Escuchar'));say('off','');
+}
+async function go(){
+  // Only a press may start sound in a browser. At the channel's own rate the packets join without a seam.
+  ctx=new AudioContext({latencyHint:'interactive',sampleRate:RATE});gain=ctx.createGain();gain.gain.value=volume.value/100;gain.connect(ctx.destination);
+  const mine=++run;fresh();lead=.08;
+  start.setAttribute('aria-pressed','true');text(start,t('Stop','Detener'));
+  try{await ctx.resume();}catch(e){}
+  if(run===mine)follow(mine);
+}
+// The list follows the project, and the chosen channel stays chosen.
+async function list(){
+  for(;;){
+    if(document.visibilityState==='visible')try{
+      const r=await get('');
+      if(r.status===401||r.status===403){location.reload();return;}
+      if(r.ok){
+        const rows=(await r.json()).channels,now=JSON.stringify(rows);
+        if(now!==kept){
+          kept=now;const was=pick.value;
+          pick.replaceChildren(...rows.map(c=>{const o=document.createElement('option');o.value=c.channel;o.dir='auto';o.textContent=c.channel+' \u00b7 '+c.name;return o;}));
+          if(rows.some(c=>String(c.channel)===was))pick.value=was;else fresh();
+          if(!ctx)say('off',rows.length?'':t('No channel is open to pages.','Ning\u00fan canal est\u00e1 abierto a las p\u00e1ginas.'));
+        }
+      }
+    }catch(e){}
+    await new Promise(r=>setTimeout(r,2000));
+  }
+}
+start.addEventListener('click',()=>{if(ctx)stop();else go();});
+pick.addEventListener('change',fresh);
+volume.addEventListener('input',()=>{if(gain)gain.gain.value=volume.value/100;});
+// A phone stops the sound for a call. It goes on when the page is seen again.
+document.addEventListener('visibilitychange',()=>{if(ctx&&document.visibilityState==='visible'&&ctx.state!=='running')ctx.resume();});
+window.addEventListener('pagehide',()=>{if(ctx)stop();});
+list();
+})()"##

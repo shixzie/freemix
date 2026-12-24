@@ -34,7 +34,36 @@ priv fn timecode_grid(before: Option<TimecodeGrid>, frame: u64, rate: freemix.ty
     TimecodeGrid { frame, due: now, rate }
 }
 
+/// Where the source stood when it was last read, by the show's own clock.
+@derive(Copy, Show)
+priv struct TimecodeMark { label_us: i64, due: f64 }
+
+/// What the alerts want to know of the source.
+@derive(Copy, Eq, Show)
+priv struct TimecodeTrouble {
+    /// How long the time already runs on without it.
+    free_ms: u64 = 0
+    /// The largest jump of the last minute, in thousandths of a frame.
+    jump_milli: u64 = 0
+    /// Jumps of more than a frame since the source was chosen.
+    jumps: u64 = 0
+}
+
+@derive(Copy, Show)
+priv struct TimecodeWatch {
+    mark: Option<TimecodeMark> = .None
+    locked: bool = false
+    /// Jumps that the reader followed.
+    followed: u64 = 0
+    free_since: Option<f64> = .None
+    jump: Option<(f64, u64)> = .None
+    jumps: u64 = 0
+}
+
+priv const TIMECODE_JUMP_MS: f64 = 60_000.0
+
 priv struct TimecodeDesk {
+    watch: TimecodeWatch = TimecodeWatch {}
     setup: Option<freemix.model.HouseTimecode> = .None
     decoder: Option<freemix.timecode_ltc.LtcDecoder> = .None
     follower: Option<freemix.timecode_ltc.LtcFollower> = .None
@@ -87,6 +116,7 @@ priv fn timecode_follow_setup(mut desk: TimecodeDesk, show: freemix.engine.ShowS
     }
     if !same {
         desk.count = .None
+        desk.watch = TimecodeWatch {}
         desk.decoder = .None
         desk.follower = .None
         desk.mtc = if setup.midi is .Some(way) && way.reads() { .Some(freemix.timecode_ltc.MtcFollower.new(setup.hold_ms.to_u64())) } else { .None }
@@ -109,10 +139,11 @@ priv fn timecode_follow_setup(mut desk: TimecodeDesk, show: freemix.engine.ShowS
 
 /// The count of the show at a place of the source. Where the source changes its
 /// label just about when the show does, the count that runs already goes on.
-priv fn timecode_settle(mut desk: TimecodeDesk, place: freemix.timecode_ltc.LtcPlace, frame: u64, rate: freemix.types.FrameRate) {
+/// Sound says exactly when a label begins (`exact`), messages do not.
+priv fn timecode_settle(mut desk: TimecodeDesk, place: freemix.timecode_ltc.LtcPlace, frame: u64, rate: freemix.types.FrameRate, exact: bool) {
     let .Some(number) = timecode_number_of(place.timecode, place.count, place.part, rate) else { return }
     let day = freemix.record.timecode_day(rate.num, rate.den)
-    if place.part > 0.02 && place.part < 0.98 && day > 0 && timecode_at(desk, frame, rate) is .Some(runs) {
+    if (!exact || (place.part > 0.02 && place.part < 0.98)) && day > 0 && timecode_at(desk, frame, rate) is .Some(runs) {
         let step = std.num.max(rate.fps_nominal() / place.count, 1).to_f64()
         // How far into this frame of the show the source is.
         let into = place.part * step - std.f64.floor(place.part * step + 0.001)
@@ -161,7 +192,7 @@ priv fn timecode_tick(mut desk: TimecodeDesk, show: freemix.engine.ShowState, bl
         for row in rows { follower.take(row) }
         let end = decoder.position().to_f64()
         // This frame began where its block began.
-        if follower.place(end - samples.to_f64()) is .Some(p) { timecode_settle(mut desk, p, frame, rate) }
+        if follower.place(end - samples.to_f64()) is .Some(p) { timecode_settle(mut desk, p, frame, rate, true) }
         sample.phase = if missing { .NoChannel } else { timecode_phase(follower.state(end)) }
         sample.jumps = follower.jumps
         if follower.place(end) is .Some(p) { timecode_name(mut sample, p) }
@@ -170,7 +201,7 @@ priv fn timecode_tick(mut desk: TimecodeDesk, show: freemix.engine.ShowState, bl
     }
     if desk.mtc.take() is .Some(f) {
         let next = grid.due + timecode_frame_ms(rate)
-        if f.place(grid.due) is .Some(p) { timecode_settle(mut desk, p, frame, rate) }
+        if f.place(grid.due) is .Some(p) { timecode_settle(mut desk, p, frame, rate, false) }
         sample.phase = timecode_phase(f.state(next))
         // Without the device there is nothing to wait for.
         if !desk.midi_here && sample.phase is .Waiting | .Lost { sample.phase = .NoChannel }
@@ -198,7 +229,43 @@ priv fn timecode_tick(mut desk: TimecodeDesk, show: freemix.engine.ShowState, bl
         let count = nominal / parts
         if nominal % parts == 0 && freemix.timecode_ltc.ltc_count_fits(count) { sample.sent = .Some(freemix.timecode_ltc.ltc_label(number / parts, count, rate.is_drop_frame())) }
     }
+    if desk.decoder.is_some() || desk.mtc.is_some() { timecode_look(mut desk.watch, sample, grid.due) }
     desk.sample = .Some(sample)
+}
+
+/// A jump is measured where the source is read again, or changes its place:
+/// against where it stood before and the time gone by since. That is the time
+/// the show ran on with. A step of the machine's clock is none.
+priv fn timecode_look(mut w: TimecodeWatch, sample: freemix.engine.HouseSample, now: f64) {
+    let label = sample.label_us ?? 0
+    if sample.phase != .Locked || sample.label_us.is_none() {
+        w.locked = false
+        w.free_since = .Some(w.free_since ?? now)
+        return
+    }
+    if w.mark is .Some(m) && (!w.locked || w.followed != sample.jumps) {
+        let day: i64 = 86_400_000_000
+        let apart = std.i64.rem_floor(label - m.label_us - ((now - m.due) * 1_000.0).to_i64(), day)
+        let milli = std.num.min<i64>(apart, day - apart).to_u64() * sample.rate.to_u64() / 1_000
+        if milli > 1_000 {
+            w.jumps += 1
+            if !(w.jump is .Some((at, most)) && now - at < TIMECODE_JUMP_MS && most > milli) { w.jump = .Some((now, milli)) }
+        }
+    }
+    w.locked = true
+    w.followed = sample.jumps
+    w.free_since = .None
+    w.mark = .Some(TimecodeMark { label_us: label, due: now })
+}
+
+/// None: there is no source to read.
+priv fn timecode_trouble(desk: TimecodeDesk) -> Option<TimecodeTrouble> {
+    if desk.decoder.is_none() && desk.mtc.is_none() { return .None }
+    let now = desk.grid?.due
+    let out = TimecodeTrouble { jumps: desk.watch.jumps }
+    if desk.watch.free_since is .Some(since) { out.free_ms = std.f64.max(now - since, 0.0).to_u64() }
+    if desk.watch.jump is .Some((at, milli)) && now - at < TIMECODE_JUMP_MS { out.jump_milli = milli }
+    .Some(out)
 }
 
 /// After the mixer's render: nothing else is on that side of the bus.

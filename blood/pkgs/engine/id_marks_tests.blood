@@ -11,7 +11,7 @@ test "id marks: a project saves only what its contents do not tell" {
     assert saved_id_marks(show) == .Some(freemix.model.IdMarks { scene: 4 }) && next_scene_id(show).value == 5
     let old = ShowState.demo()
     load_id_marks(mut old, .Some(freemix.model.IdMarks { scene: 4, edit: 18_446_744_073_709_551_615 }))
-    assert old.next_edit == MAX_EDIT_MARK + 1 && old.id_marks == freemix.model.IdMarks { scene: 4 }
+    assert old.next_edit == MAX_EDIT_MARK + 1 && old.id_marks.scene == 4 && old.id_marks.edit == 0
 }
 
 priv fn undo_issue(show: ShowState, edit: u64) -> str {

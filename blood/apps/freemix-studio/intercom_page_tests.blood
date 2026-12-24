@@ -4,7 +4,7 @@ namespace freemix_studio_main
 // transport. There is no daemon, sound or window here.
 
 priv struct IrtRig { link: IrLink, page: IrMount = IrMount {}, now: u64 = 1_000, revision: u64 = 5, locked: bool = false,
-    channels: Vec<freemix.protocol.IntercomChannel> = [], talkers: Vec<freemix.protocol.IntercomTalker> = [], patch: Option<freemix.protocol.AudioPatch> = .None }
+    channels: Vec<freemix.protocol.IntercomChannel> = [], talkers: Vec<freemix.protocol.IntercomTalker> = [], patch: Option<freemix.protocol.AudioPatch> = .None, monitor: Option<freemix.protocol.MonitorDesk> = .None }
 
 priv fn irt_channel(number: u8, name: str) -> freemix.protocol.IntercomChannel {
     freemix.protocol.IntercomChannel { number, name: name.clone(), feed: .Master, feed_gain_millidb: -6_500, talk_gain_millidb: 0, dim: true,
@@ -31,7 +31,7 @@ priv fn irt_serve(mut r: IrtRig) -> Vec<freemix.protocol.CommandMessage> needs {
             if message is .Command(command) { out.push(command.clone()) }
             let .AudioRoutesRequest(ask) = message else { continue }
             td_inject(.AudioRoutes(freemix.protocol.AudioRoutesMessage { request_id: ask.request_id.clone(), server: td_server(), revision: r.revision, locked: r.locked,
-                channels: r.channels.clone(), talkers: r.talkers.clone(), patch: r.patch.clone(),
+                channels: r.channels.clone(), talkers: r.talkers.clone(), patch: r.patch.clone(), monitor: r.monitor.clone(),
                 microphones: [freemix.protocol.IntercomMicrophone { input: freemix.protocol.WireInputId { value: 2 }, generation: 7 }] }))?
         }
     }

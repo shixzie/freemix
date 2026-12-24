@@ -177,14 +177,14 @@ priv fn wt_pages(mut w: WordsCheck) {
     let score = ScorePageState {}
     for tag in SCORE_TAGS { for t in [score_page_title(score, tag), score_page_help(tag), score_page_name(tag), score_page_off(score, tag), score_page_header(score), score_page_hint(score)] { wt_both(mut w, "score", t) } }
     for tag in wt_tags() {
-        for pair in [scripts_page_button(tag), ir_button(tag), relay_page_button(tag), feed_page_button(tag), surface_page_words(tag), station_words(tag), browser_desk_words(tag)] {
+        for pair in [scripts_page_button(tag), ir_button(tag), relay_page_button(tag), presenter_button(tag), feed_page_button(tag), surface_page_words(tag), sources_words(tag), station_words(tag), browser_desk_words(tag)] {
             wt_both(mut w, "pages", pair.0)
             wt_both(mut w, "pages", pair.1)
         }
-        for t in [scripts_page_off(ScriptsPageState {}, ScriptsPageData {}, tag), ir_off(IrState {}, IrData {}, tag), relay_page_off(RelayPageState {}, RelayPageData {}, tag), feed_page_off(FeedPageState {}, FeedPageData {}, tag),
-            surface_page_off(SurfacePageState {}, SurfacePageData {}, tag), settings_desk_title(tag), settings_desk_help(tag), channel_patch_title(tag)] { wt_both(mut w, "pages", t) }
+        for t in [scripts_page_off(ScriptsPageState {}, ScriptsPageData {}, tag), ir_off(IrState {}, IrData {}, tag), relay_page_off(RelayPageState {}, RelayPageData {}, tag), presenter_off(PresenterState {}, PresenterData {}, tag), feed_page_off(FeedPageState {}, FeedPageData {}, tag),
+            surface_page_off(SurfacePageState {}, SurfacePageData {}, tag), sources_off(SourcesPageState {}, SourcesPageData {}, tag), settings_desk_title(tag), settings_desk_help(tag), channel_patch_title(tag)] { wt_both(mut w, "pages", t) }
     }
-    for t in [scripts_page_line(ScriptsPageState {}, ScriptsPageData {}), ir_line(IrState {}, IrData {}), ir_patch_line(IrData {}), relay_page_line(RelayPageData {}), feed_page_line(FeedPageState {}, FeedPageData {}), surface_page_line(SurfacePageState {}, SurfacePageData {})] { wt_both(mut w, "pages", t) }
+    for t in [scripts_page_line(ScriptsPageState {}, ScriptsPageData {}), ir_line(IrState {}, IrData {}), ir_patch_line(IrData {}), relay_page_line(RelayPageData {}), presenter_line(PresenterState {}, PresenterData {}), feed_page_line(FeedPageState {}, FeedPageData {}), surface_page_line(SurfacePageState {}, SurfacePageData {}), sources_line(SourcesPageState {}, SourcesPageData {})] { wt_both(mut w, "pages", t) }
     let data = mixt_data(3)
     for tag in wt_tags() {
         let s = mixt_open(data)

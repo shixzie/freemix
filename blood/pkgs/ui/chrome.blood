@@ -314,6 +314,9 @@ pub fn health_rule_rank(rule: freemix.protocol.HealthAlertRule) -> u8 {
         .JournalFenced => 15,
         .HelperRestarted => 16,
         .CertificateExpiring => 17,
+        .InputStutter => 18,
+        .TimecodeLost => 19,
+        .TimecodeJump => 20,
     }
 }
 

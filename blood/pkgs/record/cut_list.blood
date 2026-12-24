@@ -39,24 +39,33 @@ pub fn cut_list(title: str, rows: Vec<CutRow>, fps_num: u64, fps_den: u64) -> st
             let at = "${cut_label(fps_num, fps_den, old.source_out)} ${cut_label(fps_num, fps_den, old.source_out)} ${cut_label(fps_num, fps_den, r.record_in)} ${cut_label(fps_num, fps_den, r.record_in)}"
             out.push("\n${event}  ${edl_reel(old.reel)} V     C        ${at}\n")
             out.push("${event}  ${edl_reel(r.reel)} V     D    ${zero_padded(std.num.min<u64>(r.dissolve, 999), 3)} ${times}\n")
-            if r.speed != 100 { out.push(cut_motion(r, rate.fps_nominal(), cut_label(fps_num, fps_den, r.source_in))) }
+            if r.speed != 100 { out.push(cut_motion(r, rate.fps_nominal(), cut_comment_label(fps_num, fps_den, r.source_in))) }
             out.push("* FROM CLIP NAME: ${edl_text(old.clip)}\n* TO CLIP NAME: ${edl_text(r.clip)}\n")
         } else {
             out.push("\n${event}  ${edl_reel(r.reel)} V     C        ${times}\n")
-            if r.speed != 100 { out.push(cut_motion(r, rate.fps_nominal(), cut_label(fps_num, fps_den, r.source_in))) }
+            if r.speed != 100 { out.push(cut_motion(r, rate.fps_nominal(), cut_comment_label(fps_num, fps_den, r.source_in))) }
             out.push("* FROM CLIP NAME: ${edl_text(r.clip)}\n")
         }
         out.push(if r.file.is_empty() { "* NOT RECORDED SEPARATELY\n" } else { "* SOURCE FILE: ${edl_text(r.file)}\n" })
-        if r.marker is .Some((colour, text)) { out.push("* LOC: ${cut_label(fps_num, fps_den, r.record_in)} ${colour} ${edl_text(text)}\n") }
+        if r.marker is .Some((colour, text)) { out.push("* LOC: ${cut_comment_label(fps_num, fps_den, r.record_in)} ${colour} ${edl_text(text)}\n") }
         for n in r.notes { out.push("* ${edl_text(n)}\n") }
     }
     out
 }
 
 priv fn cut_motion(r: CutRow, nominal: u64, at: str) -> str {
-    let tenths = (if r.speed < 0 { -r.speed } else { r.speed }).to_u64() * nominal / 10
+    let tenths = (if r.speed < 0 { -r.speed } else { r.speed }).to_u64() * nominal
+    // To the nearest tenth. The row's own times say it exactly.
+    tenths = (tenths + 5) / 10
     let speed = "${if r.speed < 0 { "-" } else { "" }}${zero_padded(tenths / 10, 3)}.${tenths % 10}"
     "M2   ${edl_reel(r.reel)} ${speed}                ${at}\n"
+}
+
+/// Speed and marker lines have colons also in drop-frame lists; readers know the count from the FCM line
+/// and pass over a line with another mark.
+priv fn cut_comment_label(num: u64, den: u64, number: u64) -> str {
+    let parts = std.text.split(cut_label(num, den, number), ";")
+    std.text.join(parts, ":")
 }
 
 priv fn cut_label(num: u64, den: u64, number: u64) -> str { timecode_text(number, num, den) ?? "" }

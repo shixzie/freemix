@@ -377,6 +377,8 @@ priv fn apply_action(mut w: Worker, action: ReplayAction) -> ReplayDone
             rearm(mut w, deck)
             let (steps, step_ns) = jog_step(w, deck, frames)
             if (try freemix.replay.ReplayDecks.jog(mut w.decks, deck, steps, step_ns)) is .Err(e) { refuse_replay(e)? }
+            if deck == .A || w.decks.linked { reach_frame(w.store.timeline, mut w.decks.a) }
+            if deck == .B || w.decks.linked { reach_frame(w.store.timeline, mut w.decks.b) }
             refresh_deck(mut w, deck)
             .Done
         }

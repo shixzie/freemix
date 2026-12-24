@@ -92,40 +92,6 @@ pub fn hls_directory_ours(dir: str) -> bool needs { std.sys.Fs } {
     true
 }
 
-/// One segment of a playlist with every line that belongs to it.
-priv struct ListedSegment { number: u64, lines: str }
-priv struct ListedStream { head: str, segments: Vec<ListedSegment> }
-
-/// A media playlist as this program's encoders write them, or None for any other text.
-priv fn parse_listed(text: str) -> Option<ListedStream> {
-    let out = ListedStream { head: "", segments: [] }
-    let first: Option<u64> = .None
-    let lines = ""
-    let begun = false
-    for raw in std.text.split(text, "\n") {
-        let line = std.text.trim(raw)
-        if line.is_empty() || line == "#EXT-X-ENDLIST" { continue }
-        if line.starts_with("#EXT-X-MEDIA-SEQUENCE:") {
-            first = try std.num.parse_u64(line[22..])
-            continue
-        }
-        if !line.starts_with("#") {
-            let number = segment_number(line) ?? return .None
-            if !line.ends_with(".ts") || !lines.contains("#EXTINF:") { return .None }
-            if number != (first ?? return .None) + out.segments.len() { return .None }
-            out.segments.push(ListedSegment { number, lines: "${lines}${line}\n" })
-            lines = ""
-            begun = true
-            continue
-        }
-        if line.starts_with("#EXT-X-STREAM-INF") { return .None }
-        if !begun && !line.starts_with("#EXTINF:") && line != "#EXT-X-DISCONTINUITY" && lines.is_empty() { out.head.push("${line}\n") }
-        else { lines.push("${line}\n") }
-    }
-    if !out.head.starts_with("#EXTM3U\n") || out.segments.is_empty() { return .None }
-    .Some(move out)
-}
-
 /// The stream in `dir` up to its last segment that is really there.
 priv fn read_listed(dir: str) -> Option<ListedStream> needs { std.sys.Fs } {
     let path = "${dir}/${HLS_LIST}"
@@ -146,18 +112,14 @@ priv fn read_listed(dir: str) -> Option<ListedStream> needs { std.sys.Fs } {
 
 priv fn segment_leaf(number: u64) -> str { "seg-${freemix.record.zero_padded(number, 6)}.ts" }
 
-priv fn listed_text(list: ListedStream) -> str {
-    let out = "${list.head}#EXT-X-MEDIA-SEQUENCE:${list.segments[0].number}\n"
-    for s in list.segments { out.push(s.lines) }
-    out
-}
-
-/// Removes the segments of `dir` that no viewer is told of any more.
+/// Removes the segments of `dir` that no viewer can still ask for: those before the listed ones stay for as
+/// long again as the list is.
 priv fn drop_unlisted(dir: str, listed: [u64]) needs { std.sys.Fs } {
     let .Ok(entries) = (try std.sys.Fs.list(dir)) else { return }
+    let from = if listed.is_empty() { 0 } else { listed[0].saturating_sub(listed.len() + 1) }
     for e in entries {
         let .Some(n) = segment_number(e.name) else { continue }
-        if e.kind == .File && !(e.name.ends_with(".ts") && listed.any { k => k == n }) { let _ = try std.sys.Fs.remove("${dir}/${e.name}") }
+        if e.kind == .File && !(e.name.ends_with(".ts") && !listed.is_empty() && n >= from && n <= listed[listed.len() - 1]) { let _ = try std.sys.Fs.remove("${dir}/${e.name}") }
     }
 }
 
@@ -175,6 +137,7 @@ pub struct HlsResume {
 /// the last ones stopped. Every playlist is cut back to the last segment that all of them have, so
 /// that a number means the same moment in each. Call it only while nothing writes there.
 pub fn resume_hls(dirs: [str]) -> HlsResume needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in dirs { absorb_notes(dir)? }
     let lists: Vec<ListedStream> = []
     let most: Option<u64> = .None
     for dir in dirs {
@@ -234,23 +197,6 @@ pub fn recording_has(path: str, leaf: str) -> bool {
     if name.len() <= 4 { return false }
     let bare = name[0..name.len() - 4].clone()
     file_number(leaf, std.text.ascii_lower_str(bare)) is .Some(_)
-}
-
-/// FFmpeg takes the number from the old playlist, if that is whole, and must then not be given a higher one.
-priv fn resumed_start(r: HlsResume) -> u64 { if r.joined { 0 } else { r.next } }
-
-priv fn resumed_flags(flags: str, resume: Option<HlsResume>) -> str {
-    if resume is .Some(_) { "${flags}+append_list" } else { flags.clone() }
-}
-
-/// Says that the stream is over. Only a deliberate stop does. An encoder whose show was killed must not:
-/// its viewers would leave, and the next launch goes on where they are waiting.
-priv fn end_playlist(path: str) needs { std.sys.Fs } {
-    let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return }
-    if st.kind != .File || st.len == 0 || st.len > HLS_LIST_BYTES { return }
-    let .Ok(raw) = (try std.sys.Fs.read(path)) else { return }
-    let text = std.text.from_utf8_lossy(raw.view_of())
-    if !text.contains("#EXT-X-ENDLIST") { let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str("${text}#EXT-X-ENDLIST\n")) }
 }
 
 /// Whether the stream in `dir` was ended deliberately, so that nothing can still be writing there.

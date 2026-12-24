@@ -1,0 +1,55 @@
+namespace freemix_adapter_decklink
+
+priv const DLT_TABLE: str = "[decklink @ 0x55d0] Supported formats for 'DeckLink Duo (1)':\n\tformat_code\tdescription\n\tntsc\t\t720x486 at 30000/1001 fps (interlaced, lower field first)\n\tpal \t\t720x576 at 25000/1000 fps (interlaced, upper field first)\n\t23ps\t\t1920x1080 at 24000/1001 fps\n\tHp50\t\t1920x1080 at 50000/1000 fps\n\tHq50\t\t1920x1080 at 50000/1000 fps\n\t8kp5\t\t7680x4320 at 50000/1000 fps\n"
+
+priv fn dlt_config(text: str) -> freemix.io.BridgeConfig fails { freemix.io.BridgeFault } { freemix.io.bridge_config(text)? }
+
+test "adapter: the cards, names and modes that FFmpeg prints are read" {
+    let list = cards("Auto-detected sources for decklink:\n  46:0a3b1c2d:00020000 [DeckLink Duo (1)] (none)\n* 46:0a3b1c2d:00030000 [DeckLink Duo (2)] (none)\n\n")
+    assert list.len() == 2 && list[1] == Card { name: "46:0a3b1c2d:00030000", words: "DeckLink Duo (2)" }
+    assert find_card(list, "46:0a3b1c2d:00020000") == .Some(list[0].clone()) && find_card(list, "DeckLink_Duo_(2)") == .Some(list[1].clone())
+    assert find_card(list, "DeckLink_Duo_(3)").is_none()
+    // Two cards of one name are told apart by their handles only.
+    let twins = [Card { name: "a", words: "Mini" }, Card { name: "b", words: "Mini" }].to_vec()
+    assert find_card(twins, "Mini").is_none() && find_card(twins, "b") == .Some(twins[1].clone())
+    let modes = card_modes(DLT_TABLE)
+    let codes: Vec<str> = []
+    for m in modes { codes.push("${m.code} ${m.mode.width}x${m.mode.height} ${m.mode.rate.num}/${m.mode.rate.den}") }
+    // Segmented frames repeat a mode, and nothing beyond 4096 is offered.
+    assert codes == ["ntsc 720x486 30000/1001", "pal  720x576 25/1", "23ps 1920x1080 24000/1001", "Hp50 1920x1080 50/1"].to_vec()
+    assert modes[0].mode.scan == .InterlacedBff && modes[1].mode.scan == .InterlacedTff && modes[3].mode.scan == .Progressive
+    assert knows_decklink(" DE alsa            ALSA\n D  decklink        Blackmagic DeckLink input\n", false)
+    assert !knows_decklink(" D  decklink        Blackmagic DeckLink input\n", true) && !knows_decklink(" DE video4linux2,v4l2 Video4Linux2\n", false)
+}
+
+test "adapter: a key leaves on a second connector, from the same frames and in the wire's own range" {
+    let fill = Card { name: "a b", words: "A" }
+    let key = Card { name: "k", words: "K" }
+    let c = dlt_config("1920x1080@50:bgra:audio=8:alpha=straight")?
+    let words = std.text.join(playout_command(fill, .Some(key), c), " ")
+    assert words == "-hide_banner -nostdin -nostats -loglevel info -f rawvideo -pixel_format bgra -video_size 1920x1080 -framerate 50/1 -thread_queue_size 4 -i pipe:0 -f f32le -ar 48000 -ac 8 -probesize 32 -thread_queue_size 64 -i pipe:3 -filter_complex [0:v]split=2[a][b];[a]scale=out_color_matrix=bt709:out_range=tv,format=uyvy422[fill];[b]alphaextract,scale=in_range=full:out_range=tv,format=uyvy422[key] -map [fill] -map 1:a -c:a pcm_s16le -c:v wrapped_avframe -f decklink -preroll 0.2 a b -map [key] -c:v wrapped_avframe -f decklink -preroll 0.2 k"
+    // Standard definition has the other matrix, and silence no pipe.
+    let small = std.text.join(capture_command(fill, "sdi", "pal ", dlt_config("720x576@25:nv12")?), " ")
+    assert small == "-hide_banner -nostdin -nostats -loglevel info -f decklink -format_code pal  -draw_bars 0 -video_input sdi -i a b -map 0:v:0 -vf scale=in_color_matrix=bt601:in_range=tv:out_color_matrix=bt709:out_range=tv,format=nv12 -fps_mode passthrough -c:v rawvideo -f rawvideo pipe:1"
+    assert connector("out", true) == .Some(.Fill) && connector("key:k", true) == .Some(.Keyed("k")) && connector("in", false) == .Some(.Input(""))
+    assert connector("key:", true).is_none() && connector("in", true).is_none() && connector("out", false).is_none() && connector("SDI", false).is_none()
+}
+
+test "adapter: every way FFmpeg ends has one word, and the signal follows its last message" {
+    for (text, why) in [
+        ("[decklink @ 0x1] Could not create DeckLink iterator. Make sure you have DeckLink drivers", freemix.io.BridgeRefusal.Driver),
+        ("Unknown input format: 'decklink'", .Driver), ("[decklink @ 0x1] Could not set format code Hp50 for x", .Mode),
+        ("[decklink @ 0x1] Could not enable video output!", .Busy), ("[decklink @ 0x1] Could not open 'x'", .Missing),
+        ("[decklink @ 0x1] Unsupported number of channels! Only 2, 8 or 16", .Channels), ("Segmentation fault", .Device), ("", .Device),
+    ] { assert refusal_of(text) == why }
+    let gone = "Frame received (#5) - No input signal detected - Frames dropped 1\n"
+    let back = "Frame received (#9) - Input returned - Frames dropped 2\n"
+    assert signal_after("", true) && !signal_after("", false)
+    assert !signal_after(gone, true) && signal_after("${gone}${back}", false) && !signal_after("${gone}${back}${gone}", true)
+}
+
+test "hostile: a table of nonsense offers nothing" {
+    for text in ["", "\t\t\t", "\tHp50\t\t1920x1080 at 0/0 fps", "\tHp50\t\t-1x5 at 25/1 fps", "\tHp50\t\t1920x1080 at 25 fps", "\tHp50\t\t1921x1080 at 25/1 fps",
+        "\tHp50\t\t99999999999999999999x1080 at 25/1 fps", "x\ty\tz\tw"] { assert card_modes(text).is_empty() }
+    for text in ["", "  ", "  [", "  a [", "  a []", "a [b]", " \n"] { assert cards(text).is_empty() }
+}

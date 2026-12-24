@@ -68,6 +68,8 @@ pub struct ScriptDeskRequest {
     /// A piece of a WebAssembly module for the project's assets. The last one
     /// is answered with the source of a script that runs it.
     @std.Json(omit_empty: true) pub module: Option<ScriptModulePiece> = .None
+    /// The piece at this byte of the module that `script` runs.
+    @std.Json(omit_empty: true) pub read: Option<u64> = .None
     /// Log lines numbered above this, of one script or of every one.
     @std.Json(omit_empty: true) pub log: Option<u64> = .None
     /// Names this change, so that one sent twice is made once and gets the
@@ -81,6 +83,9 @@ pub fn ScriptDeskRequest.validate(req: ScriptDeskRequest) fails { WireError } {
     if req.module is .Some(piece) {
         piece.validate()?
         if req.script.is_some() || req.log.is_some() { fail bad_script_desk("module") }
+    }
+    if req.read is .Some(at) && (req.script.is_none() || req.module.is_some() || req.log.is_some() || req.page != 0 || at >= MAX_SCRIPT_MODULE_BYTES) {
+        fail bad_script_desk("read")
     }
     if req.log.is_some() && req.page != 0 { fail bad_script_desk("page") }
     if req.script == .Some(0) { fail bad_script_desk("script") }
@@ -174,6 +179,8 @@ pub enum ScriptDeskReply {
     Detail { detail: ScriptDeskDetail }
     Unknown { script: u64 }
     Module { module: ScriptModuleState }
+    /// Part of a stored module.
+    Bytes { piece: ScriptModulePiece }
     Log { log: ScriptLogPage }
 }
 
@@ -193,7 +200,7 @@ pub struct ScriptDeskMessage {
 pub fn ScriptDeskMessage.safe_for(msg: ScriptDeskMessage, role: Role, web: bool) -> bool {
     if !script_desk_allows(role, web) { return false }
     if msg.reply is .Detail { detail } && detail.text.is_some() { return script_desk_reads_text(role, web) }
-    if msg.reply is .Module { .. } { return script_desk_reads_text(role, web) }
+    if msg.reply is .Module { .. } | .Bytes { .. } { return script_desk_reads_text(role, web) }
     true
 }
 
@@ -279,6 +286,7 @@ pub fn ScriptDeskMessage.validate(msg: ScriptDeskMessage) fails { WireError } {
         .Detail { detail } => detail.validate()?,
         .Unknown { script } => if script == 0 { fail bad_script_desk("script") },
         .Module { module } => module.validate()?,
+        .Bytes { piece } => piece.validate()?,
         .Log { log } => log.validate()?,
     }
     let bytes = std.json.encode(msg).len()

@@ -52,7 +52,7 @@ priv fn rung_time(us: u64) -> str {
 }
 
 priv fn rung_args(spec: SinkSpec, r: SinkRung) -> Vec<str> fails { SinkError } {
-    let .Hls { seconds, window, .. } = spec.target else { fail SinkError.InvalidSpec { detail: "only HLS has rungs" } }
+    let .Hls { seconds, .. } = spec.target else { fail SinkError.InvalidSpec { detail: "only HLS has rungs" } }
     let (width, height) = spec.encoded_size()
     let rate = "${spec.fps_num}/${spec.fps_den}"
     let start_us = (r.first_frame * spec.fps_den * 1_000_000 + spec.fps_num / 2) / spec.fps_num
@@ -81,17 +81,15 @@ priv fn rung_args(spec: SinkSpec, r: SinkRung) -> Vec<str> fails { SinkError } {
         ])
     }
     if r.parts != .Picture { add(mut args, ["-map", "1:a:0", "-c:a", "aac", "-b:a", "${spec.audio_kbps}k", "-ar", "48000", "-ac", "2"]) }
-    let flags = if window == 0 { "independent_segments+omit_endlist+temp_file" } else { "independent_segments+omit_endlist+temp_file+delete_segments" }
     // A cut needs a keyframe, and a rung with a picture has one per segment.
     // Asking for a little less than that interval keeps rounding from ever
     // joining two segments. Sound alone can be cut anywhere, so it is exact.
     let least = if r.parts == .Sound { "${seconds}" } else { rung_time(seconds * 1_000_000 - 500_000) }
     add(mut args, [
-        "-output_ts_offset", "1", "-f", "hls", "-hls_time", least, "-hls_list_size", "${window}", "-hls_flags", resumed_flags(flags, spec.resume),
-        "-start_number", if spec.resume is .Some(again) { "${resumed_start(again)}" } else { "${r.base + r.first_segment}" },
+        "-output_ts_offset", "1", "-f", "hls", "-hls_time", least, "-hls_list_size", "${HLS_NOTED}", "-hls_flags", HLS_FLAGS,
+        "-start_number", if spec.resume is .Some(again) { "${again.next}" } else { "${r.base + r.first_segment}" },
     ])
-    if window == 0 { add(mut args, ["-hls_playlist_type", "event"]) }
-    add(mut args, ["-hls_segment_type", "mpegts", "-hls_segment_filename", "seg-%06d.ts", "index.m3u8"])
+    add(mut args, ["-hls_segment_type", "mpegts", "-hls_segment_filename", "seg-%06d.ts", HLS_NOTES])
     // What nobody reads would fill its pipe and stop the other one.
     match r.parts {
         .Both => (),

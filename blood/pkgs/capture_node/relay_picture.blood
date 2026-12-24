@@ -165,8 +165,10 @@ pub fn RelayDecode.run_here(move job: RelayDecode) -> RelayDecoded {
 
 // ---------------------------------------------------------------- workers
 
-/// Jobs with the worker, waiting for it, or done and not yet taken.
-priv const RELAY_MAX_JOBS: u64 = 4
+/// Jobs with a worker, waiting for one, or done and not yet taken. An input
+/// has one at most, so this is room for every input of a studio, and none can
+/// keep another waiting for a place.
+priv const RELAY_MAX_JOBS: u64 = 32
 
 /// Between the studio's relay, which never waits, and its decoding worker.
 /// Every `RelaySeal` layer brings one without a worker, and the studio then

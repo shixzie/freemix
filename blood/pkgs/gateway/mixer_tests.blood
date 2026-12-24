@@ -96,6 +96,9 @@ priv layer MixerFixture(config: freemix.control.ControlConfig, mode: str): freem
         -> Option<freemix.protocol.TitleDeskMessage> { .None }
     fn cue_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.CueDeskRequest)
         -> Option<freemix.protocol.CueDeskMessage> { .None }
+    fn web_desk(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage, now_ms: u64) -> freemix.ingress.WebDeskAnswer { .Missing }
+    fn page_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.PagedPageRequest)
+        -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>> { .None }
     fn mixer_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.MixerDeskRequest)
         -> Option<freemix.protocol.MixerDeskMessage> {
         let moved = stage.with { mut s =>

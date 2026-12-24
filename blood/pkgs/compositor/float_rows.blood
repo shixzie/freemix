@@ -1,0 +1,505 @@
+namespace freemix.compositor
+
+// The stages of float_key.blood and the light wrap by rows, for a caller that
+// splits a picture among workers. `line` functions change one line alone;
+// `band` functions fill the lines from `row` on out of a whole picture. A
+// line gets the same bits whatever band it is in.
+//
+//   same bits as the whole-picture function   key, clip, choke, spill, mask,
+//                                             garbage matte, light wrap and
+//                                             every effect but the blur
+//   within 1/100 of a 10-bit code             softness and blur: their sums
+//                                             are whole numbers here, so that
+//                                             they cannot depend on the cut
+
+/// A key with its constants worked out.
+@derive(Copy)
+priv struct WideKey {
+    chroma: bool
+    cb: f32 = 0.0
+    cr: f32 = 0.0
+    low: f32
+    soft: f32
+    high: f32 = 255.0
+    invert: bool = false
+}
+
+// Any distance at all is past a ramp without a width.
+priv fn wide_softness(softness: u8) -> f32 { if softness == 0 { 1.0e-30 } else { softness.to_f32() } }
+
+priv fn wide_key(key: KeySpec) -> WideKey {
+    match key {
+        .Chroma(k) => {
+            let (cb, cr) = float_chroma(code_unit(k.color.r), code_unit(k.color.g), code_unit(k.color.b))
+            WideKey { chroma: true, cb, cr, low: k.tolerance.to_f32(), soft: wide_softness(k.softness) }
+        }
+        .Luma(k) => WideKey { chroma: false, low: k.threshold.to_f32(), soft: wide_softness(k.softness), high: k.high.to_f32(), invert: k.invert }
+    }
+}
+
+/// `float_key_factor` on eight pixels.
+@inline(always)
+priv fn wide_factor(k: WideKey, r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    if k.chroma {
+        let cb = (wide(-29.0) * r - wide(99.0) * g + wide(128.0) * b) * wide(255.0) / wide(256.0)
+        let cr = (wide(128.0) * r - wide(116.0) * g - wide(12.0) * b) * wide(255.0) / wide(256.0)
+        return wide_unit((std.simd.f32x8.max(wide_abs(cb - wide(k.cb)), wide_abs(cr - wide(k.cr))) - wide(k.low)) / wide(k.soft))
+    }
+    let luma = (wide(54.0) * r + wide(183.0) * g + wide(19.0) * b) * wide(255.0) / wide(256.0)
+    let v = wide_unit((luma - wide(k.low)) / wide(k.soft))
+    let out = if k.high < 255.0 { std.simd.f32x8.min(v, wide_unit((wide(k.high) - luma) / wide(k.soft))) } else { v }
+    if k.invert { wide(1.0) - out } else { out }
+}
+
+/// The matte of one line of a straight signal, or of its alpha, with the
+/// refinement's black and white clips already applied.
+@budget(max_heap_allocs: 0)
+pub fn float_matte_line(signal: [f32], key: KeySpec, from_alpha: bool, refinement: MatteRefinement, mut out: [f32]) {
+    let k = wide_key(key)
+    let black = code_unit(refinement.clip_black)
+    let white = code_unit(refinement.clip_white)
+    let last: [f32; 32] = [0.0f32; 32]
+    let i: u64 = 0
+    while i < out.len() {
+        let whole = i + 8 <= out.len()
+        if !whole { for n in 0..(out.len() - i) * 4 { last[n] = signal[i * 4 + n] } }
+        let p = if whole { wide_load(signal, i * 4) } else { wide_load(last, 0) }
+        let v = if from_alpha { wide_factor(k, p.a, p.a, p.a) } else { wide_factor(k, p.r, p.g, p.b) }
+        let clipped = std.simd.f32x8.select(v <= wide(black), wide(0.0),
+            std.simd.f32x8.select(v >= wide(white), wide(1.0), (v - wide(black)) / wide(white - black)))
+        if whole { clipped.store_slice(mut out, i) } else { for n in 0..out.len() - i { out[i + n] = clipped.lane(n) } }
+        i += 8
+    }
+}
+
+/// Clears the alpha of the columns that `mask` hides in line `y`.
+@budget(max_heap_allocs: 0)
+pub fn float_mask_line(mask: Option<RectMask>, y: u64, mut line: [f32]) {
+    let .Some(m) = mask else { return }
+    let width = line.len() / 4
+    let inside = y >= m.y && y < m.y + m.height
+    let from = std.num.min(m.x, width)
+    let to = if inside { std.num.min(m.x + m.width, width) } else { from }
+    let end = if to > from { to } else { from }
+    if m.invert { for x in from..end { line[x * 4 + 3] = 0.0 } }
+    else {
+        for x in 0..from { line[x * 4 + 3] = 0.0 }
+        for x in end..width { line[x * 4 + 3] = 0.0 }
+    }
+}
+
+// Spill of the key's colour, then the despill, on eight pixels.
+@inline(always)
+priv fn wide_spill(p: WidePixels, a: simd<f32, 8>, spill: f32, side: u64, despill: f32, blue: bool) -> WidePixels {
+    let o = p
+    if spill > 0.0 {
+        let t = wide(spill) * (wide(1.0) - a)
+        if side == 0 { o.g = o.g + (std.simd.f32x8.max(o.r, o.b) - o.g) * t }
+        else if side == 1 { o.b = o.b + (std.simd.f32x8.max(o.r, o.g) - o.b) * t }
+        else { o.r = o.r + (std.simd.f32x8.max(o.g, o.b) - o.r) * t }
+    }
+    if despill >= 0.0 {
+        let v = if blue { o.b } else { o.g }
+        let limit = (if blue { o.r + o.g } else { o.r + o.b }) / wide(2.0)
+        let less = std.simd.f32x8.select(v > limit, v - (v - limit) * wide(despill), v)
+        if blue { o.b = less } else { o.g = less }
+    }
+    o
+}
+
+/// The end of `apply_float_matte` for line `y`: takes the spill out and
+/// multiplies the finished `matte` and the mask into alpha.
+@budget(max_heap_allocs: 0)
+pub fn apply_float_matte_line(mut line: [f32], matte: [f32], key: Option<KeySpec>, refinement: MatteRefinement, mask: Option<RectMask>, y: u64) {
+    let (spill, side) = if key is .Some(.Chroma(k)) {
+        (code_unit(k.spill), if k.color.g >= k.color.r && k.color.g >= k.color.b { 0u64 } else if k.color.b >= k.color.r { 1u64 } else { 2u64 })
+    } else { (0.0f32, 0u64) }
+    let (despill, blue) = match refinement.despill {
+        .Off => (-1.0f32, false)
+        .Green(s) => (code_unit(s), false)
+        .Blue(s) => (code_unit(s), true)
+    }
+    let n = std.num.min(matte.len(), line.len() / 4)
+    let last: [f32; 32] = [0.0f32; 32]
+    let cover: [f32; 8] = [0.0f32; 8]
+    let i: u64 = 0
+    while i < n {
+        let whole = i + 8 <= n
+        if !whole {
+            for k in 0..(n - i) * 4 { last[k] = line[i * 4 + k] }
+            for k in 0..n - i { cover[k] = matte[i + k] }
+        }
+        let a = wide_unit(if whole { std.simd.f32x8.load_slice(matte, i) } else { std.simd.f32x8.load_slice(cover, 0) })
+        let p = wide_spill(if whole { wide_load(line, i * 4) } else { wide_load(last, 0) }, a, spill, side, despill, blue)
+        p.a = p.a * a
+        if whole { wide_store(p, mut line, i * 4) } else {
+            wide_store(p, mut last, 0)
+            for k in 0..(n - i) * 4 { line[i * 4 + k] = last[k] }
+        }
+        i += 8
+    }
+    float_mask_line(mask, y, mut line)
+}
+
+/// Multiplies a line of coverage into alpha.
+@budget(max_heap_allocs: 0)
+pub fn float_cover_line(cover: [f32], mut line: [f32]) {
+    for x in 0..std.num.min(cover.len(), line.len() / 4) { line[x * 4 + 3] = line[x * 4 + 3] * cover[x] }
+}
+
+/// Whether an effect looks at nothing but the pixel itself.
+pub fn VideoEffect.pointwise(effect: VideoEffect) -> bool { effect is .Levels { .. } | .BrightnessContrast { .. } | .Saturation { .. } }
+
+@inline(always)
+priv fn wide_effect(p: WidePixels, effect: VideoEffect) -> WidePixels {
+    let o = p
+    match effect {
+        .Levels { black, white } => {
+            let (from, over) = (wide(code_unit(black)), wide(white.to_f32() - black.to_f32()))
+            o.r = (p.r - from) * wide(255.0) / over
+            o.g = (p.g - from) * wide(255.0) / over
+            o.b = (p.b - from) * wide(255.0) / over
+        }
+        .BrightnessContrast { brightness, contrast } => {
+            let (pivot, by, to) = (wide(128.0 / 255.0), wide((100 + contrast).to_f32()), wide((128 + brightness).to_f32() / 255.0))
+            o.r = (p.r - pivot) * by / wide(100.0) + to
+            o.g = (p.g - pivot) * by / wide(100.0) + to
+            o.b = (p.b - pivot) * by / wide(100.0) + to
+        }
+        .Saturation { amount } => {
+            let luma = (wide(77.0) * p.r + wide(150.0) * p.g + wide(29.0) * p.b) / wide(256.0)
+            let by = wide((100 + amount).to_f32())
+            o.r = luma + (p.r - luma) * by / wide(100.0)
+            o.g = luma + (p.g - luma) * by / wide(100.0)
+            o.b = luma + (p.b - luma) * by / wide(100.0)
+        }
+        _ => {}
+    }
+    o
+}
+
+/// A pointwise effect on some pixels of a straight signal.
+@budget(max_heap_allocs: 0)
+pub fn float_effect_line(effect: VideoEffect, mut line: [f32]) {
+    let last: [f32; 32] = [0.0f32; 32]
+    let i: u64 = 0
+    while i < line.len() {
+        if i + WIDE <= line.len() { wide_store(wide_effect(wide_load(line, i), effect), mut line, i) } else {
+            for k in 0..line.len() - i { last[k] = line[i + k] }
+            wide_store(wide_effect(wide_load(last, 0), effect), mut last, 0)
+            for k in 0..line.len() - i { line[i + k] = last[k] }
+        }
+        i += WIDE
+    }
+}
+
+/// Rows of a flip, a sharpening or a deinterlacing of `signal`.
+@budget(max_heap_allocs: 0)
+pub fn float_effect_band(effect: VideoEffect, signal: [f32], width: u64, height: u64, row: u64, mut band: [f32]) {
+    let line = width * 4
+    for n in 0..band.len() / line {
+        let y = row + n
+        match effect {
+            .Flip { horizontal, vertical } => {
+                let from = (if vertical { height - 1 - y } else { y }) * line
+                for x in 0..width {
+                    std.simd.f32x4.load_slice(signal, from + (if horizontal { width - 1 - x } else { x }) * 4).store_slice(mut band, n * line + x * 4)
+                }
+            }
+            .Sharpen { amount } => sharpen_line(signal, width, height, y, amount.to_f32() / 2000.0, mut band[n * line..(n + 1) * line])
+            .Deinterlace { mode } => deinterlace_line(signal, width, height, y, mode, mut band[n * line..(n + 1) * line])
+            _ => for i in 0..line { band[n * line + i] = signal[y * line + i] }
+        }
+    }
+}
+
+@inline(always)
+priv fn sharpen_line(signal: [f32], width: u64, height: u64, y: u64, by: f32, mut out: [f32]) {
+    let line = width * 4
+    let (own, up, down) = (y * line, y.saturating_sub(1) * line, std.num.min(y + 1, height - 1) * line)
+    let x: u64 = 0
+    while x < width {
+        let at = x * 4
+        // Two pixels where both have neighbours on this line.
+        if x > 0 && x + 3 <= width {
+            let v = std.simd.f32x8.load_slice(signal, own + at)
+            let around = (std.simd.f32x8.load_slice(signal, up + at) + std.simd.f32x8.load_slice(signal, down + at) +
+                std.simd.f32x8.load_slice(signal, own + at - 4) + std.simd.f32x8.load_slice(signal, own + at + 4)) / wide(4.0)
+            (v + wide(by) * (v - around)).store_slice(mut out, at)
+            out[at + 3] = v.lane(3)
+            out[at + 7] = v.lane(7)
+            x += 2
+            continue
+        }
+        let left = own + x.saturating_sub(1) * 4
+        let right = own + std.num.min(x + 1, width - 1) * 4
+        for k in 0..3 {
+            let v = signal[own + at + k]
+            let around = (signal[up + at + k] + signal[down + at + k] + signal[left + k] + signal[right + k]) / 4.0
+            out[at + k] = v + by * (v - around)
+        }
+        out[at + 3] = signal[own + at + 3]
+        x += 1
+    }
+}
+
+@inline(always)
+priv fn deinterlace_line(signal: [f32], width: u64, height: u64, y: u64, mode: u64, mut out: [f32]) {
+    let line = width * 4
+    let last = height - 1
+    let even = y - y % 2
+    let odd = std.num.min(even + 1, last)
+    let own = if mode == 1 { even } else if mode == 2 { odd } else { y }
+    let other = if mode == 1 || mode == 2 { own } else if y == even { odd } else { even }
+    let above = (if y >= 2 { y - 2 } else { 0u64 }) * line
+    let below = std.num.min(y + 2, last) * line
+    let two = std.simd.f32x4.splat(2.0)
+    let most = DEINTERLACE_MOTION_THRESHOLD.to_f32()
+    for x in 0..width {
+        let at = x * 4
+        let v = (std.simd.f32x4.load_slice(signal, own * line + at) + std.simd.f32x4.load_slice(signal, other * line + at)) / two
+        if mode == 3 {
+            let field = (std.simd.f32x4.load_slice(signal, above + at) + std.simd.f32x4.load_slice(signal, below + at)) / two
+            let off = std.simd.f32x4.load_slice(signal, y * line + at) - field
+            let moving = false
+            for k in 0..4 {
+                let d = off.lane(k)
+                if (if d < 0.0 { 0.0 - d } else { d }) * 255.0 >= most { moving = true }
+            }
+            if moving { v = field }
+        }
+        v.store_slice(mut out, at)
+    }
+}
+
+/// Rows of the smallest or largest sample within `radius` on the same line.
+@budget(max_heap_allocs: 0)
+pub fn float_choke_across(from: [f32], width: u64, radius: u64, erode: bool, row: u64, mut band: [f32]) {
+    for n in 0..band.len() / width {
+        let base = (row + n) * width
+        for x in 0..width { band[n * width + x] = from[base + x] }
+        for d in 1..=std.num.min(radius, width - 1) {
+            // `x` and `x + d` see each other.
+            choke_into(from[base + d..base + width], erode, mut band[n * width..n * width + width - d])
+            choke_into(from[base..base + width - d], erode, mut band[n * width + d..(n + 1) * width])
+        }
+    }
+}
+
+/// The same among the lines above and below.
+@budget(max_heap_allocs: 0)
+pub fn float_choke_down(from: [f32], width: u64, height: u64, radius: u64, erode: bool, row: u64, mut band: [f32]) {
+    for n in 0..band.len() / width {
+        let y = row + n
+        for x in 0..width { band[n * width + x] = from[y * width + x] }
+        for near in y.saturating_sub(radius)..std.num.min(y + radius + 1, height) {
+            if near != y { choke_into(from[near * width..(near + 1) * width], erode, mut band[n * width..(n + 1) * width]) }
+        }
+    }
+}
+
+@inline(always)
+priv fn choke_into(from: [f32], erode: bool, mut out: [f32]) {
+    let i: u64 = 0
+    while i + 8 <= out.len() {
+        let (a, b) = (std.simd.f32x8.load_slice(out, i), std.simd.f32x8.load_slice(from, i))
+        (if erode { std.simd.f32x8.min(a, b) } else { std.simd.f32x8.max(a, b) }).store_slice(mut out, i)
+        i += 8
+    }
+    while i < out.len() {
+        let closer = if erode { from[i] < out[i] } else { from[i] > out[i] }
+        if closer { out[i] = from[i] }
+        i += 1
+    }
+}
+
+/// Samples beyond this are held to it in softness and blur, about 400 times
+/// the light of white.
+priv const BOX_MOST: f32 = 15.0
+
+/// The box mean of each column, laid down as a row: `band` holds the rows from
+/// `first` on of a picture `height` wide and `width` tall. Doing it twice
+/// softens both ways and turns the picture back.
+///
+/// `channels` is 1 or 4. `clamp_edges` repeats the edge sample; without it the
+/// window shrinks there. The cost is the same at any radius.
+pub fn float_box_turned(
+    from: [f32], channels: u64, width: u64, height: u64, radius: u64, clamp_edges: bool, first: u64, mut band: [f32],
+) {
+    let out_line = height * channels
+    let count = band.len() / out_line
+    // The largest power of two at which a whole window fits 31 bits and one
+    // sample the 22 bits that a float can round to.
+    let scale: f32 = 262_144.0
+    while BOX_MOST * scale * (2 * radius + 2).to_f32() > 2.0e9 { scale = scale / 2.0 }
+    let done: u64 = 0
+    while done < count {
+        let columns = std.num.min(32 / channels, count - done)
+        box_columns(from, channels, width, height, radius, clamp_edges, scale, first + done, columns, mut band[done * out_line..(done + columns) * out_line])
+        done += columns
+    }
+}
+
+/// Up to 32 samples from `at` on as whole numbers.
+@inline(always)
+priv fn box_load(from: [f32], at: u64, count: u64, scale: f32) -> [simd<i32, 8>; 4] {
+    let edge: [f32; 32] = [0.0f32; 32]
+    let whole = at + 32 <= from.len()
+    if !whole { for k in 0..count { edge[k] = from[at + k] } }
+    let out = [std.simd.i32x8.splat(0); 4]
+    for n in 0..4u64 {
+        let v = if whole { std.simd.f32x8.load_slice(from, at + n * 8) } else { std.simd.f32x8.load_slice(edge, n * 8) }
+        let held = std.simd.f32x8.min(std.simd.f32x8.max(v, wide(0.0 - BOX_MOST)), wide(BOX_MOST))
+        // Adding 1.5 * 2^23 rounds, and leaves the number in the lowest bits.
+        out[n] = wide_bits(held * wide(scale) + wide(12_582_912.0))
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn box_columns(
+    from: [f32], channels: u64, width: u64, height: u64, radius: u64, clamp_edges: bool, scale: f32, first: u64, columns: u64, mut out: [f32],
+) {
+    let count = columns * channels
+    let line = width * channels
+    let base = first * channels
+    let last = height - 1
+    let out_line = height * channels
+    let bias = std.simd.i32x8.splat(0x4b40_0000)
+    let low = std.simd.i32x8.splat(0xffff)
+    let sum = [std.simd.i32x8.splat(0); 4]
+    let top = box_load(from, base, count, scale)
+    let end = box_load(from, last * line + base, count, scale)
+    // What the first window holds, one row early.
+    for y in 0..std.num.min(radius, height) {
+        let v = box_load(from, y * line + base, count, scale)
+        for n in 0..4u64 { sum[n] = sum[n] + (v[n] - bias) }
+    }
+    if clamp_edges {
+        let (over, before) = (std.simd.i32x8.splat(radius.saturating_sub(height).to_i32()), std.simd.i32x8.splat((radius + 1).to_i32()))
+        for n in 0..4u64 { sum[n] = sum[n] + (end[n] - bias) * over + (top[n] - bias) * before }
+    }
+    let sample: [f32; 32] = [0.0f32; 32]
+    for y in 0..height {
+        if y + radius <= last {
+            let v = box_load(from, (y + radius) * line + base, count, scale)
+            for n in 0..4u64 { sum[n] = sum[n] + (v[n] - bias) }
+        } else if clamp_edges { for n in 0..4u64 { sum[n] = sum[n] + (end[n] - bias) } }
+        if y > radius {
+            let v = box_load(from, (y - radius - 1) * line + base, count, scale)
+            for n in 0..4u64 { sum[n] = sum[n] - (v[n] - bias) }
+        } else if clamp_edges { for n in 0..4u64 { sum[n] = sum[n] - (top[n] - bias) } }
+        let taps = if clamp_edges { 2 * radius + 1 } else { std.num.min(y + radius, last) + 1 - y.saturating_sub(radius) }
+        let per = wide(1.0 / (scale * taps.to_f32()))
+        for n in 0..4u64 {
+            // Whole numbers of 32 bits as floats, half and half.
+            let high = wide_floats((sum[n] >> std.simd.i32x8.splat(16)) + bias) - wide(12_582_912.0)
+            let rest = wide_floats((sum[n] & low) + bias) - wide(12_582_912.0)
+            ((high * wide(65_536.0) + rest) * per).store_slice(mut sample, n * 8)
+        }
+        if channels == 4 {
+            for c in 0..columns { std.simd.f32x4.load_slice(sample, c * 4).store_slice(mut out, c * out_line + y * 4) }
+        } else { for c in 0..columns { out[c * out_line + y] = sample[c] } }
+    }
+}
+
+/// Rows of `float_matte_coverage`. False for sizes it refuses.
+pub fn float_cover_band(matte: GarbageMatte, width: u64, height: u64, feather: u64, row: u64, mut band: [f32]) -> bool {
+    if (try validate_dimensions(width, height)).is_err() { return false }
+    let f = std.num.min(feather, MAX_SCENE_WIDTH).to_i64()
+    let points = matte.half_pixel_points(width, height)
+    let reach: i64 = if f == 0 { 0 } else { FEATHER_SAMPLES / 2 }
+    let taps: i64 = if f == 0 { 1 } else { MATTE_TAPS.to_i64() }
+    let bottom = height.to_i64() * 2 - 1
+    let delta: Vec<i64> = Vec.filled(width + 1, 0i64)
+    for n in 0..band.len() / width {
+        for x in 0..=width { delta[x] = 0 }
+        for line in 0 - reach..=reach {
+            let edges = matte_crossings(points, clamp_i64((row + n).to_i64() * 2 + 1 + line * f / 2, 1, bottom))
+            for column in 0 - reach..=reach {
+                let offset = column * f / 2
+                let k: u64 = 0
+                while k + 1 < edges.len {
+                    delta[first_tap(edges.at[k], offset, width)] += 1
+                    delta[first_tap(edges.at[k + 1], offset, width)] -= 1
+                    k += 2
+                }
+            }
+        }
+        let inside: i64 = 0
+        let cover: f32 = if matte.invert() { 1.0 } else { 0.0 }
+        for x in 0..width {
+            if delta[x] != 0 {
+                inside += delta[x]
+                cover = (if matte.invert() { taps - inside } else { inside }).to_f32() / taps.to_f32()
+            }
+            band[n * width + x] = cover
+        }
+    }
+    true
+}
+
+/// Rows of `float_light_wrap`, for two pictures of one size.
+@budget(max_heap_allocs: 0)
+pub fn float_light_wrap_band(placed: FloatPicture, background: FloatPicture, amount: f32, reach: u64, row: u64, mut band: [f32]) {
+    let w = std.num.min(reach, MAX_SCENE_WIDTH).to_i64()
+    let offsets: [i64; 5] = [0i64 - w, 0i64 - w / 2, 0i64, w / 2, w]
+    let line = placed.width * 4
+    let level = std.f32.clamp(amount, 0.0, 1.0)
+    for n in 0..band.len() / line {
+        let y = row + n
+        let rows: [u64; 5] = [0u64; 5]
+        for k in 0..5u64 { rows[k] = wrap_tap(y, offsets[k], placed.height) * line }
+        for x in 0..placed.width {
+            let i = y * line + x * 4
+            let own = std.simd.f32x4.load_slice(placed.data, i)
+            own.store_slice(mut band, n * line + x * 4)
+            let a = own.lane(3)
+            if !(a > 0.0) { continue }
+            let columns: [u64; 5] = [0u64; 5]
+            for k in 0..5u64 { columns[k] = wrap_tap(x, offsets[k], placed.width) * 4 }
+            let alpha: f32 = 0.0
+            for from in rows { for dx in columns { alpha += placed.data[from + dx + 3] } }
+            // Far from an edge nothing is mixed in.
+            if alpha >= 25.0 { continue }
+            let light = std.simd.f32x4.splat(0.0)
+            for from in rows { for dx in columns { light = light + std.simd.f32x4.load_slice(background.data, from + dx) } }
+            let cover = light.lane(3)
+            if !(cover > 0.0) { continue }
+            let weight = std.f32.clamp(1.0 - alpha / 25.0, 0.0, 1.0) * level * cover / 25.0
+            mix_float(own, light * std.simd.f32x4.splat(a / cover), weight).store_slice(mut band, n * line + x * 4)
+            band[n * line + x * 4 + 3] = a
+        }
+    }
+}
+
+/// Rows of a picture under an even level and a mask, in premultiplied light.
+@budget(max_heap_allocs: 0)
+pub fn float_veil_band(level: u8, mask: Option<RectMask>, width: u64, row: u64, mut band: [f32]) {
+    let line = width * 4
+    let shown = std.simd.f32x4.splat(level.to_f32() / 255.0 * 255.0 / 255.0)
+    let hidden = std.simd.f32x4.splat(0.0)
+    for n in 0..band.len() / line {
+        for x in 0..width {
+            let i = n * line + x * 4
+            (std.simd.f32x4.load_slice(band, i) * (if mask_factor(x, row + n, mask) == 0 { hidden } else { shown })).store_slice(mut band, i)
+        }
+    }
+}
+
+/// Clears what `mask`, on a canvas of `width x height`, hides of a layer that
+/// lies in `band` already, and everything outside the layer.
+@budget(max_heap_allocs: 0)
+pub fn float_reveal_band(layer: LayerSpec, mask: RectMask, width: u64, height: u64, row: u64, mut band: [f32]) {
+    let clear = std.simd.f32x4.splat(0.0)
+    let line = width * 4
+    for n in 0..band.len() / line {
+        let ly = (row + n).to_i64() - layer.translation_y
+        for x in 0..width {
+            let lx = x.to_i64() - layer.translation_x
+            let inside = lx >= 0 && ly >= 0 && lx < layer.scale_width.to_i64() && ly < layer.scale_height.to_i64()
+            if inside && mask_factor(lx.to_u64() * width / layer.scale_width, ly.to_u64() * height / layer.scale_height, .Some(mask)) != 0 { continue }
+            clear.store_slice(mut band, n * line + x * 4)
+        }
+    }
+}

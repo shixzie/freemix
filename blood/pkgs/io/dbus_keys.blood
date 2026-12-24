@@ -1,0 +1,181 @@
+namespace freemix.io
+
+// System-wide keys through xdg-desktop-portal's GlobalShortcuts, without any
+// I/O. On Wayland this is the only way: the desktop shows its own dialog, the
+// operator agrees or picks other keys there, and only then do presses come.
+//
+//   AUTH EXTERNAL, BEGIN, Hello, Register, AddMatch
+//   CreateSession -> BindShortcuts -> Activated, Activated, ...
+
+priv const PORTAL_KEYS: str = "org.freedesktop.portal.GlobalShortcuts"
+/// The name of FreeMix's desktop file. Some desktops keep the keys under it.
+priv const PORTAL_APP: str = "org.freemix.FreeMix"
+
+@derive(Copy, Eq, Show)
+pub enum PortalKeysStage { Greeting, Hello, Register, Matching, Creating, Binding, Ready }
+
+pub struct PortalKeys {
+    pub stage: PortalKeysStage = .Greeting
+    pub inbox: DbusInbox = DbusInbox {}
+    pub outbox: Vec<u8> = []
+    pub events: Vec<SystemKeyEvent> = []
+    keys: Vec<SystemKey>
+    /// What each key does, for the desktop's dialog.
+    words: Vec<str>
+    serial: u32 = 0
+    waiting: u32 = 0
+    unique: str = ""
+    owner: str = ""
+    request: str = ""
+    session: str = ""
+}
+
+pub fn portal_keys(user: u64, keys: [SystemKey], words: [str]) -> PortalKeys {
+    let c = PortalKeys { keys: keys.to_vec(), words: words.to_vec() }
+    c.outbox.push(0)
+    c.outbox.push_bytes(std.bytes.of_str("AUTH EXTERNAL "))
+    let digits = "${user}"
+    for i in 0..digits.len() { c.outbox.push_bytes([('3'), digits.byte(i)]) }
+    c.outbox.push_bytes(std.bytes.of_str("\r\n"))
+    move c
+}
+
+/// The key as the shortcuts specification writes it: `CTRL+ALT+F9`.
+pub fn portal_trigger(k: SystemKey) -> str {
+    let out = ""
+    if k.ctrl { out.push("CTRL+") }
+    if k.meta { out.push("LOGO+") }
+    if k.alt { out.push("ALT+") }
+    if k.shift { out.push("SHIFT+") }
+    out.push(k.name)
+    out
+}
+
+priv fn PortalKeys.call(mut c: PortalKeys, destination: str, path: str, interface: str, member: str, signature: str, body: Vec<DbusValue>) {
+    c.serial += 1
+    c.waiting = c.serial
+    c.outbox.push_bytes(dbus_encode(DbusMessage { kind: .Call, serial: c.serial, path: path.clone(), interface: interface.clone(),
+        member: member.clone(), destination: destination.clone(), signature: signature.clone(), body: body.clone() }))
+}
+
+priv fn PortalKeys.token(mut c: PortalKeys, name: str) -> str {
+    c.request = "${PORTAL_PATH}/request/${c.unique[1..].clone().replace(".", "_")}/${name}"
+    name.clone()
+}
+
+/// Reads what has arrived. Any fault is final. Take `events` afterwards.
+pub fn PortalKeys.advance(mut c: PortalKeys) fails { PortalFault } {
+    if c.stage == .Greeting {
+        let end = std.bytes.find_byte(c.inbox.bytes, 0, c.inbox.bytes.len(), '\n')
+        if end >= c.inbox.bytes.len() {
+            if end > 4096 { fail PortalFault.Rejected }
+            return
+        }
+        let line = std.text.from_utf8_lossy(c.inbox.bytes[0..end]).trim()
+        c.inbox.bytes.consume(end + 1)
+        if !line.starts_with("OK ") { fail PortalFault.Rejected }
+        c.outbox.push_bytes(std.bytes.of_str("BEGIN\r\n"))
+        c.stage = .Hello
+        c.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", [])
+    }
+    loop {
+        let .Some(m) = (c.inbox.next() catch { f => fail PortalFault.Wire(f) }) else { return }
+        c.handle(m)?
+        continue
+    }
+}
+
+priv fn PortalKeys.handle(mut c: PortalKeys, m: DbusMessage) fails { PortalFault } {
+    if m.kind == .Signal { return c.signal(m)? }
+    if m.kind == .Call || c.waiting == 0 || m.reply_to != c.waiting { return }
+    c.waiting = 0
+    // An old portal has no Register, and one that knows no desktop file of ours refuses it. Both go on.
+    if m.kind == .Error && c.stage != .Register {
+        if m.error is "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.UnknownMethod" |
+            "org.freedesktop.DBus.Error.UnknownInterface" | "org.freedesktop.DBus.Error.NameHasNoOwner" { fail PortalFault.Missing }
+        fail PortalFault.Refused { stage: if c.stage == .Binding { .Starting } else { .Creating } }
+    }
+    match c.stage {
+        .Hello => {
+            c.unique = if m.body.len() > 0 { m.body[0].text() ?? "" } else { "" }
+            if !c.unique.starts_with(":") { fail PortalFault.Answer { stage: .Hello } }
+            c.stage = .Register
+            c.call(PORTAL_NAME, PORTAL_PATH, "org.freedesktop.host.portal.Registry", "Register", "sa{sv}", [.Text(PORTAL_APP), dbus_options([])])
+        },
+        .Register => {
+            c.stage = .Matching
+            c.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", [.Text("type='signal',sender='${PORTAL_NAME}'")])
+        },
+        .Matching => {
+            c.stage = .Creating
+            let token = c.token("freemix_keys_1")
+            let options = [("handle_token", "s", DbusValue.Text(token)), ("session_handle_token", "s", DbusValue.Text("freemix_keys"))].to_vec()
+            c.call(PORTAL_NAME, PORTAL_PATH, PORTAL_KEYS, "CreateSession", "a{sv}", [dbus_options(options)])
+        },
+        .Creating | .Binding => {
+            c.owner = m.sender.clone()
+            if m.body.len() > 0 && m.body[0] is .Path(path) { c.request = path.clone() }
+            else { fail PortalFault.Answer { stage: .Creating } }
+        },
+        _ => (),
+    }
+}
+
+priv fn PortalKeys.bind(mut c: PortalKeys) {
+    c.stage = .Binding
+    let rows: Vec<DbusValue> = []
+    for i in 0..c.keys.len() {
+        let words = if i < c.words.len() { c.words[i].clone() } else { c.keys[i].text.clone() }
+        rows.push(.Struct([.Text("key-${i}"), dbus_options([("description", "s", .Text(words)),
+            ("preferred_trigger", "s", .Text(portal_trigger(c.keys[i])))])]))
+    }
+    let token = c.token("freemix_keys_2")
+    c.call(PORTAL_NAME, PORTAL_PATH, PORTAL_KEYS, "BindShortcuts", "oa(sa{sv})sa{sv}",
+        [.Path(c.session.clone()), .List { signature: "(sa{sv})", rows }, .Text(""), dbus_options([("handle_token", "s", .Text(token))])])
+}
+
+priv fn PortalKeys.numbered(c: PortalKeys, v: DbusValue) -> Option<u64> {
+    let .Some(name) = v.text() else { return .None }
+    for i in 0..c.keys.len() { if name == "key-${i}" { return .Some(i) } }
+    .None
+}
+
+priv fn PortalKeys.signal(mut c: PortalKeys, m: DbusMessage) fails { PortalFault } {
+    // Any program on the bus can send a signal here, but not under the portal's own name.
+    if c.owner.is_empty() || m.sender != c.owner { return }
+    if m.interface == PORTAL_SESSION && m.member == "Closed" && m.path == c.session && !c.session.is_empty() {
+        fail if c.stage == .Binding { PortalFault.Cancelled } else { PortalFault.Ended }
+    }
+    if m.interface == PORTAL_KEYS && m.member == "Activated" && c.stage == .Ready {
+        if m.body.len() < 2 || !(m.body[0] is .Path(_)) { return }
+        let .Path(session) = m.body[0] else { return }
+        if session != c.session { return }
+        if c.numbered(m.body[1]) is .Some(key) { c.events.push(.Press { key, repeated: false }) }
+        return
+    }
+    if m.interface != PORTAL_REQUEST || m.member != "Response" || m.path != c.request { return }
+    if !(c.stage is .Creating | .Binding) || m.body.len() != 2 { return }
+    let code = m.body[0].uint() ?? 2
+    if code == 1 { fail PortalFault.Cancelled }
+    if code != 0 && c.stage == .Creating { fail PortalFault.Ended }
+    c.request = ""
+    c.waiting = 0
+    if c.stage == .Creating {
+        c.session = if m.body[1].entry("session_handle") is .Some(v) { v.text() ?? "" } else { "" }
+        if !c.session.starts_with("/") { fail PortalFault.Answer { stage: .Creating } }
+        return c.bind()
+    }
+    let given: Vec<u64> = []
+    if m.body[1].entry("shortcuts") is .Some(.List { rows, .. }) {
+        for r in rows {
+            let .Struct(pair) = r else { continue }
+            if pair.is_empty() { continue }
+            if c.numbered(pair[0]) is .Some(i) { if !given.contains(i) { given.push(i) } }
+        }
+    }
+    // GNOME 48 says 2, "ended in some other way", for Cancel and also after it has taken the keys. Only the keys in its answer tell.
+    if code != 0 && given.is_empty() { fail PortalFault.Cancelled }
+    for i in 0..c.keys.len() { c.events.push(if given.contains(i) { .Granted(i) } else { .Taken(i) }) }
+    c.stage = .Ready
+    c.events.push(.Ready)
+}

@@ -11,6 +11,10 @@ from url_lib import FF, Sender, server
 BIN, WORK, SECONDS = sys.argv[1], sys.argv[2], int(sys.argv[3])
 SEED = int(os.environ.get("SOAK_SEED", "20261224"))
 WIDE, HIGH = map(int, os.environ.get("SOAK_SIZE", "1280x720").split("x"))
+# "fades" is a show of little but long crossfades: the dearest moment of a tick, over and over.
+FADES = os.environ.get("SOAK_SHOW", "") == "fades"
+# Times the daemon is ended in the middle of the show and started again with the same command: SIGTERM, SIGKILL, and so on.
+RESTARTS = int(os.environ.get("SOAK_RESTARTS", "0"))
 FLOOR = float(os.environ.get("SOAK_DISK_FLOOR_GIB", "15"))
 # In a short run the rarer things happen more often, so that each happens at all.
 PACE = min(1.0, max(0.3, SECONDS / 3600))
@@ -19,6 +23,7 @@ REPLAY_MIB = max(4096, int(WIDE * HIGH * 1.5 * FPS * 2 * (330 + (SECONDS / 200 /
 SHOW, HOME = WORK + "/show.freemix", WORK + "/home"
 ADMIN, OPERATOR, VIEWER, HLS = (secrets.token_hex(32) for _ in range(4))
 LOGIN = {"version": 1, "address": "rtsp://127.0.0.1:8554", "user": "camera", "password": "Pl@y+0nly"}
+CAMERA_FILE = os.environ.get("SOAK_CAMERA") == "file"
 PROGRAM_FILES, NETWORK = [10, 11], [12, 13, 14, 15]
 TITLE, LIST, STINGER, DECK_A, DECK_B, MOVIES = 16, 17, 18, 20, 21, [22, 23]
 MTX = """
@@ -43,6 +48,8 @@ paths:
 events, lock = open(WORK + "/events.jsonl", "a", buffering=1), threading.Lock()
 began = time.time()
 stopping = threading.Event()
+# The daemon that runs now. Whoever talks to it at a time of their own holds `calm`, and so does a restart.
+live, calm, legs = {"p": None, "busy": False}, threading.RLock(), []
 
 
 def note(kind, **more):
@@ -98,7 +105,9 @@ def build():
     add(10, "File A", media("a.mp4"))
     add(11, "File B", media("b.mp4"))
     add(12, "SRT contribution", network("srt://127.0.0.1:%d" % SRT_IN, mode="Listener"))
-    add(13, "Gate camera", network("rtsp://127.0.0.1:8554/camera", transport="RtspTcp", credential="gate"))
+    if CAMERA_FILE:
+        shutil.copy(WORK + "/send/13.mp4", clips + "/camera.mp4")
+    add(13, "Gate camera", media("camera.mp4") if CAMERA_FILE else network("rtsp://127.0.0.1:8554/camera", transport="RtspTcp", credential="gate"))
     add(14, "Flaky feed", network("rtmp://127.0.0.1:1935/flaky"))
     add(15, "Stalling feed", network("rtsp://127.0.0.1:8554/stalling", transport="RtspTcp"))
     add(LIST, "Reel", media("l1.mp4", "Stop"))
@@ -144,6 +153,62 @@ def daemon(log, *more):
     raise SystemExit("the daemon did not start:\n" + open(log).read()[-3000:])
 
 
+def settled(want=90):
+    """Seconds until every output runs and every healthy input plays, or None."""
+    at = time.time()
+    while time.time() - at < want:
+        now = api("/api/media/status") or {}
+        outs = {(d["kind"], d["id"]): d["state"] for d in now.get("destinations", [])}
+        ins = {f["input"]: f["state"] for f in now.get("inputs", [])}
+        if all(outs.get(("stream", n)) == "live" for n in (1, 2, 3)) and outs.get(("recorder", 1)) == "recording" and all(ins.get(n) == "playing" for n in (10, 11, 12, 13)):
+            return round(time.time() - at, 1)
+        time.sleep(0.25)
+    return None
+
+
+def leg(how, **more):
+    legs.append(dict(how=how, log="daemon.log" if not legs else "daemon-%d.log" % (len(legs) + 1), **more))
+    return legs[-1]
+
+
+def restart():
+    """Ends the daemon in the middle of everything and starts it again with the very same command."""
+    how = "SIGTERM" if len(legs) % 2 else "SIGKILL"
+    with calm:
+        old, before = live["p"], api("/api/status") or {}
+        accepted = next((d["accepted"] for d in (api("/api/media/status") or {}).get("destinations", []) if d["kind"] == "recorder" and d["id"] == 1), 0)
+        below = [pid for pid in tree(old.pid) if pid != old.pid]
+        live["busy"] = True
+        note("restart", how=how)
+        at = time.time()
+        legs[-1].update(until=at, accepted=accepted)
+        old.send_signal(signal.SIGTERM if how == "SIGTERM" else signal.SIGKILL)
+        try:
+            code = old.wait(90)
+        except subprocess.TimeoutExpired:
+            old.kill()
+            code = "hung"
+        ended = time.time()
+        now = leg(how, code=code, ending=round(ended - at, 1))
+        time.sleep(1)
+        now["left"] = [pid for pid in below if usage(pid) is not None and not usage(pid).get("zombie")]
+        live["p"] = daemon(WORK + "/" + now["log"], *full_options())
+        now.update(since=time.time(), answers=round(time.time() - ended - 1, 1))
+        after = api("/api/status") or {}
+        now["kept"] = [[s.get(k) for k in ("revision", "desired_program", "desired_preview")] for s in (before, after)]
+        live["busy"] = False
+        # A recording is not taken up by itself after every kind of end.
+        rec, until = [], time.time() + 5
+        while not rec and time.time() < until:
+            rec = [d for d in (api("/api/media/status") or {}).get("destinations", []) if d["kind"] == "recorder" and d["id"] == 1 and d["state"] == "recording"]
+            time.sleep(0.1)
+        now["recorder_by_itself"] = bool(rec)
+        if not rec:
+            remote("record", "start", 1, "--wait", "--timeout-ms", "20000")
+        now["settled"] = settled()
+        note("restarted", how=how, seconds=now["settled"])
+
+
 def hls_ready():
     ask_for = urllib.request.Request("http://127.0.0.1:%d/v1/hls/2/index.m3u8" % HLS_PORT, headers={"Authorization": "Bearer " + HLS})
     try:
@@ -154,11 +219,12 @@ def hls_ready():
 
 
 def full_options():
+    camera = [] if CAMERA_FILE else ["--allow-network-input", "13", "--network-secret", "gate=%s/vault/gate.json" % WORK]
     return ["--record-program", WORK + "/rec/whole.mp4", "--record-program-2", WORK + "/rec/part.mp4", "--record-bitrate-kbps", "2500", "--record-bitrate-kbps-2", "2000",
             "--allow-stream", "1", "--allow-stream", "2", "--allow-stream", "3", "--hls-listen", "127.0.0.1:%d" % HLS_PORT,
-            "--allow-network-input", "13", "--allow-network-input", "14", "--allow-network-input", "15",
-            "--srt-input", "12=listener:127.0.0.1:%d" % SRT_IN, "--srt-output", "1=caller:127.0.0.1:%d" % SRT_OUT, "--network-secret", "gate=%s/vault/gate.json" % WORK,
-            "--allow-replay", "12", "--allow-replay", "13", "--replay-dir", WORK + "/replay", "--replay-export-dir", WORK + "/exports", "--replay-max-mib", str(REPLAY_MIB)]
+            "--allow-network-input", "14", "--allow-network-input", "15",
+            "--srt-input", "12=listener:127.0.0.1:%d" % SRT_IN, "--srt-output", "1=caller:127.0.0.1:%d" % SRT_OUT,
+            "--allow-replay", "12", "--allow-replay", "13", "--replay-dir", WORK + "/replay", "--replay-export-dir", WORK + "/exports", "--replay-max-mib", str(REPLAY_MIB)] + camera
 
 
 # ------------------------------------------------------------------ its controls
@@ -267,7 +333,7 @@ class Operator:
 
     def fade(self):
         to = self.pick()
-        if arm(to) and act("switch", "switcher.transition", effect=self.dice.choice(["fade", "fade", "wipe", "slide"]), frames=self.dice.choice([15, 30, 45])):
+        if arm(to) and act("switch", "switcher.transition", effect="fade" if FADES else self.dice.choice(["fade", "fade", "wipe", "slide"]), frames=45 if FADES else self.dice.choice([15, 30, 45])):
             self.on_air = to
             time.sleep(1.6)
 
@@ -353,7 +419,7 @@ class Operator:
             remote("outputs", "retry", "stream:3")
 
     def play(self, until):
-        plain = [(self.cut, 38), (self.fade, 18), (self.stinger, 8), (self.overlay, 12), (self.text, 8), (self.ride, 8), (self.mute, 3), (self.next_item, 5)]
+        plain = [(self.cut, 5 if FADES else 38), (self.fade, 80 if FADES else 18), (self.stinger, 0 if FADES else 8), (self.overlay, 12), (self.text, 8), (self.ride, 8), (self.mute, 3), (self.next_item, 5)]
         now = time.time()
         rare = {self.replay: (now + 60 * PACE, 200 * PACE), self.playlist: (now + 150 * PACE, 420 * PACE), self.rest: (now + 100 * PACE, 540 * PACE)}
         while time.time() < until and not stopping.is_set():
@@ -362,6 +428,8 @@ class Operator:
                     note("begin", what=what.__name__)
                     what()
                     rare[what] = (time.time() + every, every)
+            if len(legs) <= RESTARTS and time.time() > began_show + SECONDS * len(legs) / (RESTARTS + 1):
+                restart()
             self.dice.choices([w for w, _ in plain], [n for _, n in plain])[0]()
             time.sleep(self.dice.uniform(1.5, 6))
 
@@ -414,12 +482,16 @@ def size(path):
     return total
 
 
-def sampler(root):
+def sampler():
     out, known = open(WORK + "/samples.jsonl", "a", buffering=1), open(WORK + "/children.jsonl", "a", buffering=1)
     met = set()
     due = time.time()
     while not stopping.is_set():
-        row = {"at": time.time(), "children": {}, "kinds": {}}
+        if live["busy"]:
+            stopping.wait(1)
+            continue
+        root = live["p"].pid
+        row = {"at": time.time(), "leg": len(legs) - 1, "children": {}, "kinds": {}}
         for pid, name in tree(root).items():
             got = usage(pid)
             if got is None:
@@ -444,7 +516,9 @@ def sampler(root):
         row["free_gib"] = shutil.disk_usage(WORK).free / 2 ** 30
         row["replay_mib"] = size(WORK + "/replay") / 2 ** 20
         row["load"] = os.getloadavg()[0]
-        out.write(json.dumps(row) + "\n")
+        # One that spans a restart belongs to neither launch.
+        if root == live["p"].pid and not live["busy"]:
+            out.write(json.dumps(row) + "\n")
         if row["free_gib"] < FLOOR:
             note("floor", free_gib=row["free_gib"])
             stopping.set()
@@ -456,11 +530,13 @@ def clock():
     """Twice a second: which frame the show is at. A gap in it is a stall of the show or of its answers."""
     out = open(WORK + "/clock.jsonl", "a", buffering=1)
     while not stopping.is_set():
+        number = len(legs) - 1
         a = time.time()
         got = api("/api/media/status")
         b = time.time()
         show = api("/api/status")
-        out.write(json.dumps([round(a, 4), round(b, 4), got["frame"] if got else None, show["desired_program"] if show else None]) + "\n")
+        out.write(json.dumps([round(a, 4), round(b, 4), got["frame"] if got else None, show["desired_program"] if show else None,
+                              {str(f["input"]): f["underruns"] for f in got["inputs"]} if got else {}, number]) + "\n")
         time.sleep(0.5)
 
 
@@ -570,8 +646,9 @@ def recorder():
     due = time.time() + every
     while not stopping.wait(1):
         if time.time() > due and began_show + SECONDS - time.time() > 30:
-            remote("record", "stop", 2, "--wait", "--timeout-ms", "30000")
-            remote("record", "start", 2, "--wait", "--timeout-ms", "20000")
+            with calm:
+                remote("record", "stop", 2, "--wait", "--timeout-ms", "30000")
+                remote("record", "start", 2, "--wait", "--timeout-ms", "20000")
             due = time.time() + every
 
 
@@ -580,7 +657,7 @@ def recorder():
 def main():
     global PROJECT, began_show
     build()
-    state = {"began": began, "seconds": SECONDS, "seed": SEED, "size": "%dx%d" % (WIDE, HIGH), "pace": PACE, "build": os.environ.get("SOAK_LABEL") or os.environ.get("SOAK_BUILD", "freemixd")}
+    state = {"began": began, "seconds": SECONDS, "seed": SEED, "size": "%dx%d" % (WIDE, HIGH), "pace": PACE, "show_kind": "fades" if FADES else "mixed", "build": os.environ.get("SOAK_LABEL") or os.environ.get("SOAK_BUILD", "freemixd")}
     mtx = server(WORK, MTX)
     log = open(WORK + "/senders.log", "a")
     play = FF + ["-re", "-stream_loop", "-1"]
@@ -595,7 +672,8 @@ def main():
     p, code = None, None
     try:
         p = daemon(WORK + "/daemon.log", *full_options())
-        state["pid"] = p.pid
+        live["p"] = p
+        leg("start", since=time.time())
         PROJECT = "?"
         first = json.loads(cli("agent", "call", "show.get", "{}", "--control", "127.0.0.1:%d" % CONTROL)[1])
         PROJECT = first["project"]
@@ -609,23 +687,26 @@ def main():
         takers.append(Receiver("hls", ["-headers", "Authorization: Bearer %s\r\n" % HLS, "-live_start_index", "0", "-i", "http://127.0.0.1:%d/v1/hls/2/index.m3u8" % HLS_PORT]))
         with open(WORK + "/state.json", "w") as f:
             json.dump(state, f)
-        workers = [threading.Thread(target=t, args=a, daemon=True) for t, a in ((sampler, (p.pid,)), (clock, ()), (trouble, (senders[2], senders[3])), (recorder, ()))]
+        workers = [threading.Thread(target=t, args=a, daemon=True) for t, a in ((sampler, ()), (clock, ()), (trouble, (senders[2], senders[3])), (recorder, ()))]
         [w.start() for w in workers]
 
         def watch():
             while not stopping.wait(1):
-                if p.poll() is not None:
-                    note("daemon", what="ended by itself", code=p.poll())
+                if not live["busy"] and live["p"].poll() is not None and not live["busy"]:
+                    note("daemon", what="ended by itself", code=live["p"].poll())
                     stopping.set()
         threading.Thread(target=watch, daemon=True).start()
         operator = Operator(random.Random(SEED))
         operator.play(began_show + SECONDS)
+        p = live["p"]
         # Home position, then everything in order.
         home()
         time.sleep(3)
         stopping.set()
         [w.join(40) for w in workers]
         remote("record", "stop", 2, "--wait", "--timeout-ms", "30000")
+        legs[-1]["until"] = time.time()
+        state["legs"] = legs
         state["last"] = {"media": api("/api/media/status"), "status": api("/api/status")}
         state["descendants"] = {str(k): v for k, v in tree(p.pid).items()}
         state["alive"] = p.poll() is None
@@ -671,8 +752,10 @@ def main():
                 t.child.kill()
         [s.stop() for s in senders]
         mtx.kill()
-        if p and p.poll() is None:
-            p.kill()
+        state["legs"] = legs
+        for q in (p, live["p"]):
+            if q and q.poll() is None:
+                q.kill()
         state["ended"] = time.time()
         with open(WORK + "/state.json", "w") as f:
             json.dump(state, f)

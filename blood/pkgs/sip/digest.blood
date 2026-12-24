@@ -22,7 +22,7 @@ pub struct SipChallenge {
 /// One header's value. `.None` when it is not Digest, incomplete, or wants something unknown.
 pub fn SipChallenge.parse(text: str) -> Option<SipChallenge> {
     let value = std.text.trim(text)
-    if value.len() < 7 || std.text.ascii_lower_str(value[..7].clone()) != "digest " { return .None }
+    if !std.text.ascii_lower_str(value).starts_with("digest ") { return .None }
     let out = SipChallenge { realm: "", nonce: "", opaque: .None, auth: false, sha256: false, named: false }
     for part in sip_list(value[7..].clone()) {
         let eq = std.text.find(part, "=") catch { _ => continue }

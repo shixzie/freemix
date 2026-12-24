@@ -1,0 +1,121 @@
+namespace freemixd_main
+
+// `--sip-listen` lets telephones and SIP software call into the show.
+
+priv const SIP_OPTION: str = "--sip-listen"
+priv const SIP_ALLOW_OPTION: str = "--sip-allow"
+priv const SIP_REGISTRAR_OPTION: str = "--sip-registrar"
+priv const SIP_PASSWORD_VARIABLE: str = "FREEMIX_SIP_PASSWORD"
+priv const SIP_HELP: str = "  --sip-listen IP:PORT           also take phone calls by SIP at this address of this computer, over\n                                UDP and TCP, with sound only. Who dials an invitation is that guest;\n                                anybody else waits for an answer. Nothing in a call is encrypted.\n                                Sound uses the ports from PORT+2 to PORT+17. Requires --guest-voice\n  --sip-allow NETWORK            addresses that may call and be called, such as 192.168.1.0/24. May be\n                                repeated. Default: this computer only\n  --sip-registrar USER@IP:PORT[,domain=NAME][,login=NAME][,tcp]\n                                sign in to a phone system, to be called there and to dial through it.\n                                The password is read from FREEMIX_SIP_PASSWORD\n"
+
+@derive(Eq)
+priv struct PhoneRegistrar {
+    user: str
+    at: str
+    domain: str
+    login: str
+    tcp: bool = false
+}
+
+@derive(Eq)
+priv struct PhoneLaunch {
+    listen: Option<str> = .None
+    allow: Vec<str> = []
+    registrar: Option<PhoneRegistrar> = .None
+}
+
+/// A name that may stand in a SIP address.
+priv fn phone_word(text: str) -> bool {
+    if text.is_empty() || text.len() > 128 { return false }
+    for b in std.bytes.of_str(text) {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-' || b == '+') { return false }
+    }
+    true
+}
+
+priv fn phone_registrar(text: str) -> Option<PhoneRegistrar> {
+    let parts = text.split(",")
+    let head = parts[0].split("@")
+    if head.len() != 2 || !phone_word(head[0]) { return .None }
+    let at = freemix.sip.sip_listen_address(head[1])?
+    let out = PhoneRegistrar { user: head[0].clone(), login: head[0].clone(), at: head[1].clone(), domain: freemix.sip.sip_host_of(at) }
+    for i in 1..parts.len() {
+        let pair = parts[i].split("=")
+        match pair[0] {
+            "tcp" if pair.len() == 1 => out.tcp = true,
+            "domain" if pair.len() == 2 && phone_word(pair[1]) => out.domain = pair[1].clone(),
+            "login" if pair.len() == 2 && phone_word(pair[1]) => out.login = pair[1].clone(),
+            _ => return .None,
+        }
+    }
+    .Some(move out)
+}
+
+/// Takes the options out of `args`.
+priv fn take_phone_options(args: Vec<str>) -> (Vec<str>, PhoneLaunch) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let launch = PhoneLaunch {}
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at]
+        let split = std.text.find(raw, "=") ?? raw.len()
+        let name = raw[0..split].clone()
+        at += 1
+        if name != SIP_OPTION && name != SIP_ALLOW_OPTION && name != SIP_REGISTRAR_OPTION {
+            rest.push(raw.clone())
+            continue
+        }
+        let value: str = ""
+        if split < raw.len() { value = raw[split + 1..].clone() }
+        else if at < args.len() && !args[at].starts_with("--") {
+            value = args[at].clone()
+            at += 1
+        }
+        if value.is_empty() { fail talk_option_error("missing value for ${name}") }
+        if (name == SIP_OPTION && launch.listen is .Some(_)) || (name == SIP_REGISTRAR_OPTION && launch.registrar is .Some(_)) { fail talk_option_error("duplicate option `${name}`") }
+        if name == SIP_OPTION {
+            // Below the port, room for the sound of every call.
+            let good = freemix.sip.sip_listen_address(value) is .Some(place) && place.port() <= 65_000
+            if !good { fail talk_option_error("${SIP_OPTION} needs one IP address of this computer and a port up to 65000, such as 192.168.1.20:5060") }
+            launch.listen = .Some(value)
+        } else if name == SIP_ALLOW_OPTION {
+            if freemix.sip.SipNet.parse(value) is .None { fail talk_option_error("${SIP_ALLOW_OPTION} needs an address or a network, such as 192.168.1.0/24") }
+            if launch.allow.len() >= 32 { fail talk_option_error("too many ${SIP_ALLOW_OPTION}") }
+            launch.allow.push(value)
+        } else {
+            let .Some(registrar) = phone_registrar(value) else { fail talk_option_error("${SIP_REGISTRAR_OPTION} needs USER@IP:PORT, then domain=NAME, login=NAME or tcp after commas") }
+            launch.registrar = .Some(move registrar)
+        }
+    }
+    (rest, launch)
+}
+
+priv fn check_phone_launch(launch: PhoneLaunch, guests: GuestLaunch) fails { freemix.daemon_arguments.ArgError } {
+    if launch.listen is .None {
+        if !launch.allow.is_empty() || launch.registrar is .Some(_) { fail talk_option_error("${SIP_ALLOW_OPTION} and ${SIP_REGISTRAR_OPTION} require ${SIP_OPTION}") }
+        return
+    }
+    if !guest_enabled(guests) { fail talk_option_error("${SIP_OPTION} requires ${TALK_VOICE_OPTION}") }
+    if guests.sip is .Some(_) { fail talk_option_error("${SIP_OPTION} and ${GUEST_SIP_OPTION} cannot be used together") }
+}
+
+priv fn phone_setup(launch: PhoneLaunch, password: str) -> Option<freemix.sip.SipSetup> {
+    let at = freemix.sip.sip_listen_address(launch.listen?)?
+    let allow: Vec<freemix.sip.SipNet> = []
+    for text in launch.allow { if freemix.sip.SipNet.parse(text) is .Some(net) { allow.push(net) } }
+    if allow.is_empty() { allow = freemix.sip.sip_loopback() }
+    let agent = freemix.sip.SipConfig { at, allow, codecs: [.Opus, .Pcmu, .Pcma], max_calls: PHONE_CALLS, media_port: at.port() + 2, ring_ms: PHONE_RING_MS }
+    if launch.registrar is .Some(r) {
+        agent.user = r.user.clone()
+        agent.registrar = .Some(freemix.sip.SipRegistrar { domain: r.domain.clone(), flow: freemix.sip.SipFlow { tcp: r.tcp, at: freemix.sip.sip_listen_address(r.at)? },
+            user: r.user.clone(), login: r.login.clone(), secret: freemix.sip.SipSecret.new(password) })
+    }
+    .Some(freemix.sip.SipSetup { agent: move agent })
+}
+
+/// Every socket, before the daemon is up, so that a wrong address stops it.
+priv fn open_phones(launch: PhoneLaunch) -> Option<freemix.sip.SipSockets> needs { std.sys.Net } fails { WebError } {
+    let .Some(text) = launch.listen else { return .None }
+    let .Some(at) = freemix.sip.sip_listen_address(text) else { fail WebError { message: "invalid ${SIP_OPTION}" } }
+    .Some(freemix.sip.SipSockets.open(at, true, at.port() + 2, PHONE_CALLS) catch { _ => fail WebError { message: "could not bind ${SIP_OPTION} ${text} and the ports for sound after it" } })
+}

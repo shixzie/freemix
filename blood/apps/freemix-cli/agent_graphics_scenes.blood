@@ -145,6 +145,10 @@ priv fn gx_scene_specs(mut out: Vec<AgentSpec>) {
     ]))
     out.push(gx_layer_spec("scenes.setOrder", "Sets a layer's stacking order.", [z.clone()]))
     out.push(gx_layer_spec("scenes.moveLayer", "Moves a layer in the scene's layer list.", [index.clone()]))
+    out.push(gx_layer_spec("scenes.setSource", "Shows another input or scene in a layer, which keeps its ID, place, grade and animation.", [
+        agent_param("input", .Id, "Input to show. Give this or sourceScene.", true),
+        agent_param("sourceScene", .Id, "Scene to show. Give this or input.", true),
+    ]))
     out.push(gx_layer_spec("scenes.addLayer", "Adds an opaque layer with an unused layer ID, showing one input or scene.", [
         index, agent_param("name", .Text { bytes: freemix.protocol.MAX_SCENE_LAYER_NAME_BYTES }, "Layer name."),
         agent_param("input", .Id, "Input to show. Give this or sourceScene.", true),
@@ -230,6 +234,7 @@ priv fn gx_layer_change(path: str, args: std.json.Value) -> freemix.protocol.Wir
         },
         "scenes.setOrder" => .ZOrder { z_order: gx_z(args)? },
         "scenes.moveLayer" => .Move { index: gx_int(args, "index", 0, 191)?.to_u32() },
+        "scenes.setSource" => .Source { source: gx_layer_source(args)? },
         "scenes.removeLayer" => .Remove,
         "scenes.addLayer" => .Add { index: gx_int(args, "index", 0, 191)?.to_u32(), layer: gx_new_layer(args)? },
         _ => fail agent_unsupported(),
@@ -248,13 +253,17 @@ priv fn gx_geometry(args: std.json.Value) -> freemix.protocol.WireLayerGeometry 
     }
 }
 
-priv fn gx_new_layer(args: std.json.Value) -> freemix.protocol.WireSceneLayer fails { AgentError } {
+priv fn gx_layer_source(args: std.json.Value) -> freemix.protocol.WireLayerSource fails { AgentError } {
     if agent_has(args, "input") == agent_has(args, "sourceScene") { fail agent_bad("input") }
-    let source: freemix.protocol.WireLayerSource = if agent_has(args, "input") {
+    if agent_has(args, "input") {
         .Input { input: freemix.protocol.WireInputId { value: agent_id(args, "input")? } }
     } else {
         .Scene { scene: freemix.protocol.WireSceneId { value: agent_id(args, "sourceScene")? } }
     }
+}
+
+priv fn gx_new_layer(args: std.json.Value) -> freemix.protocol.WireSceneLayer fails { AgentError } {
+    let source = gx_layer_source(args)?
     freemix.protocol.WireSceneLayer {
         id: freemix.protocol.WireSceneLayerId { value: gx_id32(args, "layer")? }, name: agent_text(args, "name")?, source,
         enabled: agent_bool(args, "enabled")?, opacity: 255, z_order: gx_z(args)?, geometry: gx_geometry(args)?,

@@ -25,3 +25,31 @@ test "timecode round trips across ten minutes" (seed: u64, mut t: std.Tape) {
         assert back == n
     }
 }
+
+priv fn same_float(a: f64, b: f64) -> bool { a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()) }
+
+test "float remainders are those of the standard library, bit for bit" {
+    let edges: Vec<f64> = [0.0, -0.0, 1.0, -1.0, 360.0, 6.283185307179586, 5e-324, -5e-324, 1.5e-323, 2.2250738585072014e-308, 1.7976931348623157e308, -1.7976931348623157e308, std.f64.INFINITY, std.f64.NAN, 0.1, 3.0]
+    for x in edges { for y in edges {
+        assert same_float(wrap_f64(x, y), std.f64.rem_euclid(x, y))
+        assert same_float(float_rem(x, y), x % y)
+        assert same_float(wrap_f32(x.to_f32(), y.to_f32()).to_f64(), std.f32.rem_euclid(x.to_f32(), y.to_f32()).to_f64())
+    } }
+    let seed: u64 = 0x9E3779B97F4A7C15
+    for _ in 0..20_000 {
+        let pair: Vec<u64> = []
+        for _ in 0..2 {
+            seed = seed ^ (seed << 13)
+            seed = seed ^ (seed >> 7)
+            seed = seed ^ (seed << 17)
+            pair.push(seed)
+        }
+        let x = std.f64.from_bits(pair[0])
+        let y = std.f64.from_bits(pair[1])
+        assert same_float(float_rem(x, y), x % y)
+        assert same_float(wrap_f64(x, y), std.f64.rem_euclid(x, y))
+        let a = std.f32.from_bits((pair[0] >> 32).to_u32())
+        let b = std.f32.from_bits((pair[1] >> 32).to_u32())
+        assert same_float(wrap_f32(a, b).to_f64(), std.f32.rem_euclid(a, b).to_f64())
+    }
+}

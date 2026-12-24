@@ -107,6 +107,7 @@ pub enum WireLayerChange {
     Key { key: Option<WireLayerKey> }
     Matte { matte: Option<WireLayerMatte> }
     Effects { effects: Vec<WireLayerEffect> }
+    Source { source: WireLayerSource }
 }
 
 /// `gesture` is a nonzero token picked once per drag, or 0. `continues` folds
@@ -139,6 +140,7 @@ pub fn SceneEdit.token(edit: SceneEdit) -> str {
             .Key { key } => if key.is_some() { "scene_layer_key_set" } else { "scene_layer_key_clear" },
             .Matte { matte } => if matte.is_some() { "scene_layer_matte_set" } else { "scene_layer_matte_clear" },
             .Effects { .. } => "scene_layer_effects_set",
+            .Source { .. } => "scene_layer_source_set",
         },
     }
 }
@@ -227,13 +229,17 @@ priv fn check_scene_effects(effects: [WireLayerEffect]) fails { WireError } {
     }
 }
 
-priv fn check_wire_layer(layer: WireSceneLayer, width: u32, height: u32) fails { WireError } {
-    if layer.id.value == 0 { fail bad_scene("layer") }
-    if !valid_label(layer.name, MAX_SCENE_LAYER_NAME_BYTES) { fail bad_scene("name") }
-    match layer.source {
+priv fn check_scene_source(source: WireLayerSource) fails { WireError } {
+    match source {
         .Input { input } => if input.value == 0 { fail bad_scene("source") },
         .Scene { scene } => if scene.value == 0 { fail bad_scene("source") },
     }
+}
+
+priv fn check_wire_layer(layer: WireSceneLayer, width: u32, height: u32) fails { WireError } {
+    if layer.id.value == 0 { fail bad_scene("layer") }
+    if !valid_label(layer.name, MAX_SCENE_LAYER_NAME_BYTES) { fail bad_scene("name") }
+    check_scene_source(layer.source)?
     check_scene_geometry(layer.geometry)?
     let source_width = width
     let source_height = height
@@ -270,6 +276,7 @@ pub fn SceneEdit.validate(edit: SceneEdit) fails { WireError } {
         .Key { key: .Some(key) } => check_scene_key(key)?,
         .Matte { matte: .Some(matte) } => check_scene_matte(matte)?,
         .Effects { effects } => check_scene_effects(effects)?,
+        .Source { source } => check_scene_source(source)?,
         _ => {},
     }
 }
@@ -283,6 +290,8 @@ pub struct SceneLayout {
     pub height: u32
     pub flatten: WireSceneFlatten
     pub packed: str
+    /// The highest layer number the scene ever used: a new layer needs a higher one, or one never used.
+    pub top_layer: u32 = 0
 }
 
 priv fn check_scene_canvas(scene: WireSceneId, width: u32, height: u32) fails { WireError } {
@@ -350,6 +359,7 @@ priv fn scene_edit_shows(edit: SceneEdit, layout: SceneLayout, layers: [WireScen
         .Key { key } => now.key == key,
         .Matte { matte } => now.matte == matte,
         .Effects { effects } => now.effects == effects,
+        .Source { source } => now.source == source,
     }
 }
 

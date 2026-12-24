@@ -361,8 +361,8 @@ test "input trigger: closing, replacing or leaving cancels a delayed action" {
         assert it_match(mut watch, mut live, .SetInputLifecycle { edit: .SetClosed { input: it_in(4), closed: false } }).is_empty()
         assert live.inputs[3].generation > first && watch.unbound().is_empty()
         assert it_match(mut watch, mut live, .RemoveInput { input: it_in(4) }).is_empty() && watch.unbound() == [1]
-        assert it_match(mut watch, mut live, .AddInput { input: it_in(4), name: "Other", source: .Bars }).is_empty()
-        assert it_match(mut watch, mut live, .TakeInput { input: it_in(4) }).is_empty()
+        assert it_match(mut watch, mut live, .AddInput { input: it_in(5), name: "Other", source: .Bars }).is_empty()
+        assert it_match(mut watch, mut live, .TakeInput { input: it_in(5) }).is_empty()
     }
 }
 

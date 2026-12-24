@@ -13,7 +13,7 @@ pub const TITLE_EDIT_PERMISSION: str = "edit_project"
 pub const TITLE_AIR_PERMISSION: str = "transition"
 
 pub const PROTOCOL_MAJOR: u32 = 2
-pub const PROTOCOL_MINOR: u32 = 197
+pub const PROTOCOL_MINOR: u32 = 198
 
 @derive(Copy, Eq, Ord, Hash, Show, std.Json)
 pub enum Role {

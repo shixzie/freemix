@@ -164,7 +164,7 @@ fn place_element(scene: TitleScene, index: u64, options: RenderOptions) -> Optio
     let pose = sample_pose(scene.animation, element.id, index, options.time_ms, options.phase)
     let rect = scaled_rect(element.bounds, pose)
     if rect.width == 0 || rect.height == 0 { return .None }
-    .Some(PlacedElement { element, pose, rect, angle: std.f64.rem_euclid(pose.rotation_deg, 360.0) })
+    .Some(PlacedElement { element, pose, rect, angle: freemix.types.wrap_f64(pose.rotation_deg, 360.0) })
 }
 
 /// The canvas pixels the element can touch.

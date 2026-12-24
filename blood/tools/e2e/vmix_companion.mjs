@@ -1,9 +1,10 @@
 // Runs Bitfocus Companion's own vMix module against FreeMix. Its connection,
 // XML, activator and action code is used as published; only the program around
 // a module, which would show buttons, is stood in for here.
-// Usage: vmix_companion.mjs DIST TCP_PORT [probe | daemon | follow PROGRAM PREVIEW]
+// Usage: vmix_companion.mjs DIST TCP_PORT [probe | daemon | follow PROGRAM PREVIEW | full PROGRAM PREVIEW]
 // `probe` and `daemon` expect the show of the one or the other. `follow` waits
 // for the server to go and come back, and then for that Program and Preview.
+// `full` does the same where others hold every place when it comes back.
 import { pathToFileURL } from 'node:url'
 const [dist, port, mode] = [process.argv[2], Number(process.argv[3]), process.argv[4] ?? 'probe']
 const load = (name) => import(pathToFileURL(`${dist}/${name}.js`).href)
@@ -64,6 +65,23 @@ if (data.majorVersion !== 29 || data.inputs.length !== (mode === 'probe' ? 9 : 5
 if (mode === 'probe' && (list?.list.length !== 3 || !list.list[0].selected || Number.isNaN(list.totalDuration))) fail('the list it read', list)
 if (!title?.text?.[0]?.name.endsWith('.Text') || !input(1).audioBusses?.M || !data.getAudioBus('master')) fail('the inputs it read', data.inputs)
 console.log(`PASS Companion reads FreeMix as vMix ${data.version}: ${data.inputs.length} inputs, ${list ? 'a list, ' : ''}a title, buses, transitions`)
+
+if (mode === 'full') {
+  const [program, preview] = [Number(process.argv[5]), Number(process.argv[6])]
+  await until('Program and Preview before', () => data.mix[0].program === program && data.mix[0].preview === preview)
+  console.log('READY')
+  await until('sees the connection close', () => !instance.connected, 60000)
+  data.mix[0].program = data.mix[0].preview = 0
+  await until('dials again', () => instance.connected && instance.apiProcessing.hold, 60000)
+  console.log('WAITING')
+  await until('Program and Preview after', () => data.mix[0].program === program && data.mix[0].preview === preview, 60000)
+  console.log('POLLED')
+  // Not one answer alone: it goes on, and its buttons work.
+  await act('programCut', { input: '1', mix: 1 })
+  await until('its lamp after a cut', () => data.mix[0].program === 1)
+  console.log('PASS Companion: came back to a full listener, waited there, and polls and cuts again since the others have left')
+  process.exit(0)
+}
 
 if (mode === 'follow') {
   const [program, preview] = [Number(process.argv[5]), Number(process.argv[6])]

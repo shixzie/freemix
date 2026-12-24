@@ -9,7 +9,7 @@ priv layer DeskInventory: DisplayCatalog {
 test "display inventory requires edit_project, a handshake and a shared request budget" {
     provide { freemix.ingress.Authority.Unavailable, freemix.ingress.Editors.Unavailable, WebAccessManager.Unavailable,
         DeskInventory, MultiviewHost.Unavailable, ReplayHost.Unavailable, ImportHost.Unavailable,
-        IsoHost.Unavailable, TitlePreviewHost.Unavailable, GradePreviewHost.Unavailable, ProductionHost.Unavailable, PtzHost.Off } {
+        IsoHost.Unavailable, TitlePreviewHost.Unavailable, GradePreviewHost.Unavailable, ProductionHost.Unavailable, PtzHost.Off, PhoneHost.Off } {
         let line = freemix.protocol.encode_client_line(.DisplayInventoryRequest(
             freemix.protocol.DisplayInventoryRequest { request_id: "displays:1" }))?
         for role in [freemix.protocol.Role.Admin, .Graphics, .Operator, .Audio, .Replay, .Viewer] {

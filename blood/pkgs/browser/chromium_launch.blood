@@ -37,6 +37,8 @@ pub struct ChromiumPlan {
     pub renew: bool = false
     pub sandbox: bool = true
     pub memory_mib: u64 = BROWSER_MEMORY_DEFAULT
+    /// The only names that may be looked up.
+    pub hosts: Vec<str> = []
 }
 
 /// Reads the plan from the host's environment. None when it is not one of ours.
@@ -47,6 +49,7 @@ pub fn chromium_plan(value: |str| -> Option<str>) -> Option<ChromiumPlan> {
     plan.keep = profile == "keep" || profile == "renew"
     plan.renew = profile == "renew"
     plan.sandbox = value(BROWSER_ENV_SANDBOX) != .Some("off")
+    plan.hosts = browser_lookup_hosts(value(BROWSER_ENV_HOSTS))
     if value(BROWSER_ENV_MEMORY) is .Some(text) { plan.memory_mib = parse_u64_opt(text) ?? 0 }
     let placed = plan.space.starts_with("/") && !plan.space.contains("/../") && plan.input > 0
     let sized = plan.memory_mib >= BROWSER_MEMORY_LEAST && plan.memory_mib <= BROWSER_MEMORY_MOST
@@ -57,9 +60,12 @@ pub fn chromium_plan(value: |str| -> Option<str>) -> Option<ChromiumPlan> {
 /// One folder per input, named by its number.
 pub fn ChromiumPlan.profile(p: ChromiumPlan) -> str { "${p.space}/input-${p.input}" }
 
+/// Room above the limit, so that the watch, which can say what happened, comes first.
+priv const CHROMIUM_SPARE_MIB: u64 = 2_048
+
 /// Descriptors 3 and 4 are the DevTools pipe, and no page can name them. The
 /// words after the script are passed on as they are.
-priv const CHROMIUM_SHELL: str = "umask 077; mkdir -p \"$$HOME\" || exit 1; exec 3<&0 4>&1 </dev/null >/dev/null; c=$$1; shift; if [ -n \"$$c\" ] && command -v taskset >/dev/null 2>&1; then exec nice -n 5 taskset -c \"$$c\" \"$$@\"; fi; exec nice -n 5 \"$$@\""
+priv const CHROMIUM_SHELL: str = "umask 077; mkdir -p \"$$HOME\" || exit 1; exec 3<&0 4>&1 </dev/null >/dev/null; c=$$1; m=$$2; shift 2; ulimit -d \"$$m\" 2>/dev/null; if [ -n \"$$c\" ] && command -v taskset >/dev/null 2>&1; then exec nice -n 5 taskset -c \"$$c\" \"$$@\"; fi; exec nice -n 5 \"$$@\""
 
 priv fn chromium_arguments(plan: ChromiumPlan, proxy_port: u16, sound: bool) -> Vec<str> {
     let out: Vec<str> = []
@@ -113,7 +119,10 @@ priv fn chromium_core_list(allowed: Vec<u64>, input: u64) -> str {
 
 /// The process FreeMix starts for `engine`.
 priv fn chromium_spec(plan: ChromiumPlan, engine: str, proxy_port: u16, cores: str, sound: Option<str>) -> freemix.process.ProcSpec {
-    let args: Vec<str> = ["-c", CHROMIUM_SHELL, "sh", cores.clone(), engine.clone()]
+    // The system's own limit for each process, in KiB, for what outruns the watch
+    // over all of them. It counts memory that is asked for and not yet used.
+    let most = (plan.memory_mib + CHROMIUM_SPARE_MIB) * 1_024
+    let args: Vec<str> = ["-c", CHROMIUM_SHELL, "sh", cores.clone(), "${most}", engine.clone()]
     for word in chromium_arguments(plan, proxy_port, sound.is_some()) { args.push(word.clone()) }
     let home = plan.profile()
     // No desktop, no message bus and no user configuration.

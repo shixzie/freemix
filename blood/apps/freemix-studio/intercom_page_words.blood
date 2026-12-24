@@ -15,6 +15,9 @@ priv fn ir_issue(token: str) -> freemix.ui.GuideText {
         "output_in_use" => ir_text("Another channel is on this output already.", "Otro canal ya usa esta salida."),
         "input_changed" => ir_text("The input was closed or replaced. Press again.", "La entrada se cerró o se cambió. Pulsa otra vez."),
         "not_a_microphone" => ir_text("A Program or Preview feed cannot talk.", "Una señal de Programa o Previo no puede hablar."),
+        "unknown_source" => ir_text("The project no longer has this source.", "El proyecto ya no tiene esta fuente."),
+        "input_closed" => ir_text("The input is closed.", "La entrada está cerrada."),
+        "too_many_cues" => ir_text("Too many inputs are cued. Clear them first.", "Hay demasiadas entradas en escucha. Quítalas antes."),
         "invalid_intercom" | "invalid_audio_route" | "invalid_patch" => ir_text("The server does not accept these values.", "El servidor no acepta estos valores."),
         _ => ir_text("The server refused it (${token}).", "El servidor lo rechazó (${token})."),
     }

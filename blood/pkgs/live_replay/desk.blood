@@ -10,7 +10,7 @@ pub shareable service ReplayDesk default ReplayDesk.Off {
     fn answer(ticket: u64) -> ReplayAnswer
     /// Moves out what a deck produced, for one consumer. Nothing while the deck is live.
     fn take(deck: freemix.replay.ReplayChannelId) -> Option<ReplayOutput>
-    /// One consumer takes both decks at the same clock boundary. Reading
+    /// One consumer takes the next tick of both decks at the same clock boundary. Reading
     /// this does not copy the recovery report or any catalog entries.
     fn playout() -> ReplayPlayout
     fn health() -> ReplayHealth
@@ -111,12 +111,88 @@ pub struct ReplayPlayout {
     pub generation_b: u64 = 0
 }
 
+/// Ticks of a deck that the show has not had yet. Worker and show tick at the same rate, but by clocks that
+/// begin at different moments: when they lie close together, one show tick finds nothing and the next finds two.
+/// So each show tick takes one, with its own picture, sound and position, and the other waits its turn.
+priv const WAITING_TICKS: u64 = 3
+
+priv struct WaitingTick {
+    out: ReplayOutput
+    /// Where the deck was after this tick.
+    after: DeckPosition
+    /// Samples of the newest tick in `out`.
+    fresh: u64
+}
+
+priv struct DeckQueue {
+    position: DeckPosition = DeckPosition {}
+    generation: u64 = 0
+    ticks: Vec<WaitingTick> = []
+    /// The deck moves and has begun to be shown.
+    begun: bool = false
+}
+
+priv fn DeckQueue.push(mut q: DeckQueue, position: DeckPosition, move out: ReplayOutput) {
+    q.position = position
+    let fresh = out.audio.len()
+    let n = q.ticks.len()
+    // A still is only the newest one.
+    if n > 0 && !q.ticks[n - 1].out.moving {
+        join_output(mut q.ticks[n - 1].out, move out)
+        q.ticks[n - 1].after = position
+        q.ticks[n - 1].fresh = fresh
+        return
+    }
+    q.ticks.push(WaitingTick { out: move out, after: position, fresh })
+    if q.ticks.len() > WAITING_TICKS { q.shorten() }
+}
+
+/// Nobody took them in time: the oldest two become one.
+priv fn DeckQueue.shorten(mut q: DeckQueue) {
+    let .Some(next) = q.ticks.try_remove(1) else { return }
+    q.ticks[0].after = next.after
+    q.ticks[0].fresh = next.fresh
+    join_output(mut q.ticks[0].out, move next.out)
+}
+
+/// What one show tick shows.
+priv fn DeckQueue.next(mut q: DeckQueue) -> (DeckPosition, Option<ReplayOutput>) {
+    if q.position.live.is_some() { q.ticks.clear() }
+    // The first tick waits for the second, or the show might have nothing after it. A still follows the last one.
+    if !q.begun && q.ticks.len() == 1 && q.ticks[0].out.moving {
+        q.begun = true
+        return (q.position, .None)
+    }
+    let .Some(tick) = q.ticks.try_remove(0) else { return (q.position, .None) }
+    q.begun = tick.out.moving
+    let position = if q.ticks.is_empty() { q.position } else { tick.after }
+    let out = tick.out
+    // After a stall the sound of the lost pictures would only make the rest late.
+    if out.moving && out.audio.len() > tick.fresh {
+        let extra = out.audio.len() - tick.fresh
+        out.audio = out.audio[extra..].to_vec()
+        out.lost_samples += extra / 2
+    }
+    (position, .Some(move out))
+}
+
+/// Everything as one.
+priv fn DeckQueue.drain(mut q: DeckQueue) -> Option<ReplayOutput> {
+    while q.ticks.len() > 1 { q.shorten() }
+    let .Some(tick) = q.ticks.try_remove(0) else { return .None }
+    .Some(move tick.out)
+}
+
+priv fn DeckQueue.clear(mut q: DeckQueue) {
+    q.ticks.clear()
+    q.begun = false
+    q.position = DeckPosition {}
+    q.generation = q.generation.wrapping_add(1)
+}
+
 priv struct Outputs {
-    state: DeckState = DeckState {}
-    generation_a: u64 = 0
-    generation_b: u64 = 0
-    a: Option<ReplayOutput> = .None
-    b: Option<ReplayOutput> = .None
+    a: DeckQueue = DeckQueue {}
+    b: DeckQueue = DeckQueue {}
 }
 
 priv struct Reports {
@@ -180,13 +256,8 @@ priv fn collect(mut b: Inbox, ticket: u64) -> ReplayAnswer {
     found
 }
 
-/// Joins a new tick to what the consumer has not taken yet.
-priv fn merge(mut slot: Option<ReplayOutput>, move out: ReplayOutput) {
-    let .Some(old) = std.mem.take(mut slot) else {
-        slot = .Some(move out)
-        return
-    }
-    let held = old
+/// Joins a tick to the one before it.
+priv fn join_output(mut held: ReplayOutput, move out: ReplayOutput) {
     held.event = out.event
     held.position_ns = out.position_ns
     // Wall time on a paused still must neither evict the end of a clip nor
@@ -202,8 +273,8 @@ priv fn merge(mut slot: Option<ReplayOutput>, move out: ReplayOutput) {
         held.audio = held.audio[extra..].to_vec()
         held.lost_samples += extra / 2
     }
+    held.lost_samples += out.lost_samples
     if out.picture is .Some(_) { held.picture = std.mem.take(mut out.picture) }
-    slot = .Some(move held)
 }
 
 pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFeed {
@@ -239,17 +310,18 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
     fn take(deck: freemix.replay.ReplayChannelId) -> Option<ReplayOutput> {
         outputs.with { mut o =>
             match deck {
-                .A => std.mem.take(mut o.a),
-                .B => std.mem.take(mut o.b),
+                .A => o.a.drain(),
+                .B => o.b.drain(),
             }
         }
     }
 
     fn playout() -> ReplayPlayout {
         outputs.with { mut o =>
+            let (at_a, a) = o.a.next()
+            let (at_b, b) = o.b.next()
             ReplayPlayout {
-                state: o.state, generation_a: o.generation_a, generation_b: o.generation_b,
-                a: o.a.take(), b: o.b.take(),
+                state: DeckState { a: at_a, b: at_b }, generation_a: o.a.generation, generation_b: o.b.generation, a: move a, b: move b
             }
         }
     }
@@ -341,25 +413,18 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
 
     fn present(state: DeckState, move a: Option<ReplayOutput>, move b: Option<ReplayOutput>) {
         outputs.with { mut o =>
-            o.state = state
-            if a.take() is .Some(out) { merge(mut o.a, move out) }
-            if b.take() is .Some(out) { merge(mut o.b, move out) }
+            o.a.position = state.a
+            o.b.position = state.b
+            if a.take() is .Some(out) { o.a.push(state.a, move out) }
+            if b.take() is .Some(out) { o.b.push(state.b, move out) }
         }
     }
 
     fn clear(deck: freemix.replay.ReplayChannelId) {
         outputs.with { mut o =>
             match deck {
-                .A => {
-                    o.a = .None
-                    o.state.a = DeckPosition {}
-                    o.generation_a = o.generation_a.wrapping_add(1)
-                },
-                .B => {
-                    o.b = .None
-                    o.state.b = DeckPosition {}
-                    o.generation_b = o.generation_b.wrapping_add(1)
-                },
+                .A => o.a.clear(),
+                .B => o.b.clear(),
             }
         }
     }

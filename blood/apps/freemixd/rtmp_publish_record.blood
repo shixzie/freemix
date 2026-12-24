@@ -232,7 +232,7 @@ priv struct RtmpRecordPlan {
 }
 
 /// Plain data for the worker. Handles only ever exist there.
-pub struct RtmpRecordJob { plans: Vec<RtmpRecordPlan> = [] }
+pub struct RtmpRecordJob { plans: Vec<RtmpRecordPlan> = [], ffmpeg: str = "ffmpeg" }
 
 pub fn rtmp_record_inputs(job: RtmpRecordJob) -> Vec<u64> { job.plans.map { p => p.input } }
 
@@ -242,12 +242,17 @@ priv struct RtmpRecordRow {
     /// Files begun, across connections, so names keep counting.
     take: u64 = 0
     report: RtmpRecordReport
+    sync: DirectSync = DirectSync {}
 }
 
 /// Adds the file that just ended to the report.
-priv fn rtmp_record_settle(mut row: RtmpRecordRow, mut d: DirectPush) {
+priv fn rtmp_record_settle(mut row: RtmpRecordRow, mut d: DirectPush) needs { std.sys.Fs } {
     row.take = d.take
     let .Some(s) = d.last.take() else { return }
+    if s.outputs.len() > 0 && s.outputs[0] == row.sync.path {
+        note_sync(mut row.sync, s)
+        write_sync(mut row.sync, true, 0)
+    }
     row.report.files += s.outputs.len()
     row.report.pictures += s.pictures
     row.report.bytes += s.bytes
@@ -350,10 +355,24 @@ priv fn rtmp_record_reports(rows: Vec<RtmpRecordRow>) -> Vec<RtmpRecordReport> {
     out
 }
 
+/// Hands on when each stored part came, for the file's place in the recording session.
+priv fn rtmp_record_arrivals(mut row: RtmpRecordRow, now_ns: u64) needs { std.sys.Fs } {
+    let .Some(d) = row.push.take() else { return }
+    if d.file.take() is .Some(f) {
+        if f.take_arrivals(now_ns) is .Some((path, got)) && !got.is_empty() {
+            take_arrivals(mut row.sync, path, got)
+            row.sync.input = row.plan.input
+            note_sync(mut row.sync, f.status())
+        }
+        d.file = .Some(move f)
+    }
+    row.push = .Some(move d)
+}
+
 /// Runs until `RtmpTape.close`, then stores what is queued and finishes the
 /// files. False if one could not be finalized or its storage was refused.
 priv fn rtmp_record_worker(job: RtmpRecordJob) -> bool
-    needs { RtmpTape, std.sys.Fs, freemix.live_sink.Volume, std.tasks.Tasks } {
+    needs { RtmpTape, DirectControl, freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs, freemix.live_sink.Volume, std.tasks.Tasks } {
     if job.plans.is_empty() { return true }
     let rows: Vec<RtmpRecordRow> = []
     for p in job.plans { rows.push(RtmpRecordRow { plan: p.clone(), report: RtmpRecordReport { input: p.input } }) }
@@ -365,7 +384,17 @@ priv fn rtmp_record_worker(job: RtmpRecordJob) -> bool
         for _ in 0..128 {
             let .Some((input, item)) = RtmpTape.next() else { break }
             taken += 1
-            for row in mut rows { if row.plan.input == input { rtmp_record_item(mut row, item) } }
+            for row in mut rows {
+                if row.plan.input != input { continue }
+                rtmp_record_item(mut row, item)
+                rtmp_record_arrivals(mut row, std.sys.Clock.now())
+            }
+        }
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        for row in mut rows {
+            measure_sync(mut row.sync, DirectControl.session())
+            write_sync(mut row.sync, false, now_ms)
+            sync_match(mut row.sync, job.ffmpeg, row.plan.input, now_ms)
         }
         if taken != 0 { RtmpTape.publish(rtmp_record_reports(rows)) }
         if taken == 128 { continue }
@@ -380,6 +409,7 @@ priv fn rtmp_record_worker(job: RtmpRecordJob) -> bool
     for row in mut rows {
         rtmp_record_item(mut row, .End { revoked: false })
         if !row.report.complete { ok = false }
+        match_drop(mut row.sync.matching)
     }
     RtmpTape.publish(rtmp_record_reports(rows))
     ok
@@ -387,9 +417,9 @@ priv fn rtmp_record_worker(job: RtmpRecordJob) -> bool
 
 /// What the daemon forks beside `direct_host`.
 priv fn rtmp_record_host(job: RtmpRecordJob) -> bool
-    needs { RtmpTape, std.sys.Fs, freemix.live_sink.VolumeSys, std.tasks.Tasks } {
+    needs { RtmpTape, DirectControl, std.sys.Env, std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, std.tasks.Tasks } {
     if job.plans.is_empty() { return true }
-    provide { freemix.live_sink.Volume.Posix } { rtmp_record_worker(job) }
+    provide { freemix.process.Processes.Posix, freemix.live_sink.Volume.Posix } { rtmp_record_worker(job) }
 }
 
 // ---------------------------------------------------------------- the grants

@@ -126,6 +126,7 @@ test "agent catalogue: words an operator uses find the method" {
 priv fn act_only_reads(ask: freemix.protocol.ClientMessage) -> bool {
     match ask {
         .RelayDeskRequest(r) => r.action == .List,
+        .PhoneRequest(r) => !r.action.changes(),
         .StatisticsRequest(r) => !r.action.changes(),
         .FeedDeskRequest(r) => !(r.ask is .Change { .. }),
         .ScriptDeskRequest(r) => r.module.is_none(),

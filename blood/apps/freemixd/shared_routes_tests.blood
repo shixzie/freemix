@@ -48,6 +48,9 @@ priv layer SharedRenderer: PictureRenderer needs { SharedBook } {
         -> freemix.live_video.MultiviewPicture fails { freemix.live_video.MultiviewRenderError } {
         fail freemix.live_video.MultiviewRenderError.EmptySlot(0)
     }
+    fn key_fill(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        mut frames: Vec<freemix.render.SourceFrame>, input: freemix.types.InputId, look: freemix.live_video.KeyFillLook, options: freemix.live_video.FloatOptions)
+        -> freemix.live_video.KeyFillPair fails { freemix.live_video.VideoError } { fail .MissingBus }
     fn gpu_composites() -> u64 { 0 }
 }
 

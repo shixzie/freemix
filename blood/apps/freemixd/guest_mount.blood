@@ -234,6 +234,8 @@ pub service GuestStudio default GuestStudio.Off {
     fn talk(mut live: MediaState, show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
         server: freemix.protocol.ServerIdentity, request: freemix.protocol.TalkbackRequest, now_ms: u64)
         -> Option<freemix.protocol.TalkbackMessage>
+    /// Puts a guest who is in the show on an input. False while that is not possible.
+    fn place(mut live: MediaState, guest: u64, input: u64) -> bool
     /// The session ended, whatever the reason.
     fn leave(mut live: MediaState, session: u64)
     fn close(mut live: MediaState)
@@ -248,6 +250,7 @@ pub layer GuestStudio.Off: GuestStudio {
     fn talk(mut live: MediaState, show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
         server: freemix.protocol.ServerIdentity, request: freemix.protocol.TalkbackRequest, now_ms: u64)
         -> Option<freemix.protocol.TalkbackMessage> { .None }
+    fn place(mut live: MediaState, _guest: u64, _input: u64) -> bool { false }
     fn leave(mut live: MediaState, session: u64) {}
     fn close(mut live: MediaState) {}
 }
@@ -272,6 +275,20 @@ pub layer GuestStudio.Live: GuestStudio needs {
         -> Option<freemix.protocol.TalkbackMessage> {
         answer_guest_talk(mut live, show, caller, server, request, now_ms)
     }
+    fn place(mut live: MediaState, guest: u64, input: u64) -> bool { place_guest(mut live, guest, input) }
     fn leave(mut live: MediaState, session: u64) { leave_guest_talk(mut live, session) }
     fn close(mut live: MediaState) { close_guests(mut live) }
+}
+
+priv fn place_guest(mut live: MediaState, guest: u64, input: u64) -> bool needs { freemix.guest.GuestLobby } {
+    let .Some(g) = live.guests.take() else { return false }
+    let done = false
+    for (person, _) in talk_people(g.talk) {
+        if person.guest != guest { continue }
+        for row in g.desk.roster.clone() {
+            if row.input.value == input { done = (try talk_bind(mut g.desk, mut g.talk, g.authority, person, .Some(row))).is_ok() }
+        }
+    }
+    live.guests = .Some(move g)
+    done
 }

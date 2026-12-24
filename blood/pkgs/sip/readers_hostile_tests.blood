@@ -1,0 +1,176 @@
+namespace freemix.sip
+
+// Hostile input: valid samples, damaged in ways a fixed seed repeats. Each
+// case must end with a value or a typed refusal, within a bound on what it
+// allocates (everything a case allocates, not only what it keeps) and on time.
+
+priv const HZ_CASE_NS: u64 = 4_000_000_000
+
+priv struct HzMeter { state: u64, began: u64 = 0, bytes: u64 = 0, cases: u64 = 0, taken: u64 = 0, most: u64 = 0, slowest: u64 = 0 }
+
+priv fn hz_next(mut m: HzMeter, below: u64) -> u64 {
+    m.state = m.state ^ (m.state << 13)
+    m.state = m.state ^ (m.state >> 7)
+    m.state = m.state ^ (m.state << 17)
+    if below == 0 { 0 } else { (m.state >> 11) % below }
+}
+
+priv fn hz_begin(mut m: HzMeter) {
+    m.bytes = std.perf.heap_bytes()
+    m.began = std.perf.now_ns()
+}
+
+priv fn hz_end(mut m: HzMeter, taken: bool, allowed: u64) needs { std.test.Asserts } {
+    let used = std.perf.heap_bytes().saturating_sub(m.bytes)
+    let ns = std.perf.now_ns() - m.began
+    m.cases += 1
+    if taken { m.taken += 1 }
+    m.most = std.num.max<u64>(m.most, used)
+    m.slowest = std.num.max<u64>(m.slowest, ns)
+    if used > allowed { std.test.fail_msg("case ${m.cases} allocated ${used} bytes, over ${allowed}") }
+    if ns > HZ_CASE_NS { std.test.fail_msg("case ${m.cases} took ${ns / 1_000_000} ms") }
+}
+
+/// Both outcomes must be common, or the damage tests nothing.
+priv fn hz_done(m: HzMeter, least: u64, below: u64) needs { std.test.Asserts } {
+    if m.taken <= least || m.taken >= below {
+        std.test.fail_msg("${m.taken} of ${m.cases} taken, not ${least} to ${below}; most ${m.most} bytes, slowest ${m.slowest / 1_000} us")
+    }
+}
+
+/// Bit flips, boundary numbers of every width in both byte orders, cuts,
+/// repeats, removals and moved blocks. Damage starts at `from`.
+priv fn hz_bend(mut m: HzMeter, whole: [u8], from: u64 = 0) -> Vec<u8> {
+    let out = whole.to_vec()
+    for _ in 0..1 + hz_next(mut m, 4) {
+        if out.len() <= from { return out }
+        let at = from + hz_next(mut m, out.len() - from)
+        match hz_next(mut m, 8) {
+            0 => out[at] = out[at] ^ (1u8 << hz_next(mut m, 8).to_u8()),
+            1 => out[at] = hz_next(mut m, 256).to_u8(),
+            2 => {
+                let edge = [0u8, 0xff, 0x7f, 0x80, 1][hz_next(mut m, 5)]
+                let rest = [0u8, 0xff][hz_next(mut m, 2)]
+                let width = [1u64, 2, 3, 4, 8][hz_next(mut m, 5)]
+                let back = hz_next(mut m, 2) == 0
+                for k in 0..width { if at + k < out.len() { out[at + k] = if k == (if back { width - 1 } else { 0 }) { edge } else { rest } } }
+            },
+            3 => out.truncate(at),
+            4 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 64), out.len() - at)
+                let again = out[at..at + count].to_vec()
+                let made = out[0..at].to_vec()
+                made.push_bytes(again.view_of())
+                made.push_bytes(out[at..out.len()])
+                out = made
+            },
+            5 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 16), out.len() - at)
+                let made = out[0..at].to_vec()
+                made.push_bytes(out[at + count..out.len()])
+                out = made
+            },
+            6 => {
+                let to = from + hz_next(mut m, out.len() - from)
+                let count = std.num.min<u64>(1 + hz_next(mut m, 32), out.len() - std.num.max<u64>(at, to))
+                for k in 0..count { out[to + k] = out[at + k] }
+            },
+            _ => { for k in 0..std.num.min<u64>(4, out.len() - at) { out[at + k] = hz_next(mut m, 256).to_u8() } },
+        }
+    }
+    out
+}
+
+/// The same for text: numbers become extreme ones, and pieces of `words` go
+/// in between. Always valid UTF-8.
+priv fn hz_text(mut m: HzMeter, whole: str, words: [str]) -> str {
+    let out = whole.clone()
+    for _ in 0..1 + hz_next(mut m, 3) {
+        if out.is_empty() { return out }
+        let at = hz_next(mut m, out.len())
+        let end = at
+        if hz_next(mut m, 3) != 0 {
+            // The next number, whole.
+            while at < out.len() && !(out.byte(at) >= '0' && out.byte(at) <= '9') { at += 1 }
+            end = at
+            while end < out.len() && out.byte(end) >= '0' && out.byte(end) <= '9' { end += 1 }
+        } else if hz_next(mut m, 2) == 0 { end = std.num.min<u64>(at + hz_next(mut m, 24), out.len()) }
+        while at > 0 && at < out.len() && out.byte(at) & 0xc0 == 0x80 { at -= 1 }
+        while end < out.len() && out.byte(end) & 0xc0 == 0x80 { end += 1 }
+        let word = words[hz_next(mut m, words.len)].clone()
+        out = "${out[0..at]}${word}${out[end..out.len()]}"
+    }
+    out
+}
+
+priv const HZ_SIP_WORDS: [str; 20] = ["", "0", "1", "2", "3", "5", "7", "-1", "18446744073709551616", "é", "\u{1F600}", "\r\n", "\r\n\r\n", ";tag=", "\"", "<", ">", ",", ";", " "]
+
+test "hostile: a length that ends inside a character is refused, and so is a challenge with one in its name" {
+    let text = "INVITE sip:a@b SIP/2.0\r\nVia: SIP/2.0/UDP h\r\nFrom: <sip:a@b>;tag=1\r\nTo: <sip:c@d>\r\nCall-ID: 1\r\nCSeq: 1 INVITE\r\nContent-Length: 1\r\n\r\né"
+    assert (try freemix.network.SipMessage.parse(sip_raw(text).view_of())) is .Err(.Malformed)
+    assert SipChallenge.parse("Digesté realm=\"x\"") is .None
+}
+
+test "hostile: 24000 damaged SIP messages are read or refused by the agent, the stream and the phone reader" {
+    let m = HzMeter { state: 0x5eed_0901 }
+    let accents = "v=0\r\ns=Zoë é\r\nc=IN IP4 10.0.0.2\r\nm=audio 6000 RTP/AVP 0 8 101\r\na=rtpmap:101 telephone-event/8000\r\n"
+    let samples: Vec<str> = [sq_invite(1, "a", accents), sq_message("INVITE", 2, "é", "", SQ_SDP), sq_message("INFO", 3, "a", "", "Signal=5\r\nDuration=160é"), sq_reply_plain()]
+    for sample in samples {
+        let whole = sip_raw(sample)
+        for n in 0..whole.len() {
+            let _ = try sip_read(whole.view_of()[..n])
+            let _ = try freemix.network.SipMessage.parse(whole.view_of()[..n])
+            // Every length for the same body.
+            let lied = sample.replace("Content-Length: ", "Content-Length: ${n}\r\nX: ")
+            let _ = try freemix.network.SipMessage.parse(sip_raw(lied).view_of())
+        }
+    }
+    let u = sq_agent(true)
+    let _ = try u.dial(0, "200")
+    for round in 0..24_000u64 {
+        let text = hz_text(mut m, samples[round % 4], HZ_SIP_WORDS)
+        let bytes = if round % 3 == 0 { hz_bend(mut m, sip_raw(text).view_of()) } else { sip_raw(text) }
+        hz_begin(mut m)
+        let ok = false
+        if (try freemix.network.SipMessage.parse(bytes.view_of())) is .Ok(read) {
+            ok = true
+            let _ = try freemix.network.PhoneOffer.parse(read.body)
+            let _ = try SipSound.parse(read.body)
+            let _ = freemix.network.sip_display_name(read.header("from") ?? "")
+            let _ = SipUri.parse(freemix.network.sip_address(read.header("contact") ?? ""))
+        }
+        u.receive(round * 200, SipFlow { tcp: false, at: tk_at(if round % 5 == 0 { 9 } else { 1 }) }, bytes.view_of())
+        let s = SipStream.new()
+        s.push(bytes.view_of())
+        s.push(bytes.view_of())
+        for _ in 0..4u64 { let _ = s.next() }
+        hz_end(mut m, ok, 2 * 1024 * 1024)
+        if round % 16 == 0 { let _ = u.calls(); u.tick(round * 200); let _ = u.take_sends(); let _ = u.take_events() }
+        let (live, over) = u.sizes()
+        assert live <= 8 && over <= 256
+    }
+    hz_done(m, 1_000, 24_000)
+}
+
+test "hostile: 20000 damaged challenges, addresses and sound descriptions are read or refused" {
+    let m = HzMeter { state: 0x5eed_0902 }
+    let samples: [str; 4] = ["Digest realm=\"Büro\", nonce=\"abc\", algorithm=SHA-256, qop=\"auth,auth-int\", opaque=\"x\"", "sip:ana;x=1:pw@[2001:db8::1]:5060;transport=tcp?a=b", SQ_SDP, "\"Zoë, A\" <sip:zoe@10.0.0.2>;tag=é, <sip:b@c>;expires=60"]
+    for round in 0..20_000u64 {
+        let text = hz_text(mut m, samples[round % 4], HZ_SIP_WORDS)
+        hz_begin(mut m)
+        let ok = match round % 4 {
+            0 => match SipChallenge.parse(text) {
+                .Some(c) => { let _ = c.answer("u", SipSecret.new("p"), "REGISTER", "sip:x", "c", round); true }
+                .None => false,
+            },
+            1 => SipUri.parse(text) is .Some(_),
+            2 => (try SipSound.parse(text)).is_ok(),
+            _ => {
+                for one in sip_list(text) { let _ = freemix.network.sip_param(one, "tag"); let _ = freemix.network.sip_display_name(one); let _ = freemix.network.sip_user(one) }
+                freemix.network.sip_param(text, "expires") is .Some(_)
+            }
+        }
+        hz_end(mut m, ok, 256 * 1024)
+    }
+    hz_done(m, 2_000, 20_000)
+}

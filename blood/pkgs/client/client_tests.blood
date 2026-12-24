@@ -261,7 +261,7 @@ test "handshake rejection mismatch protocol mismatch and invalid resume cursor" 
     mismatch.start_connect(0)?
     let _ = mismatch.transport_connected(0)?
     let bad_protocol = freemix.protocol.HandshakeResponse {
-        protocol: freemix.protocol.ProtocolVersion.new(2, 196),
+        protocol: freemix.protocol.ProtocolVersion.new(2, 197),
         granted_role: freemix.protocol.Role.Operator,
         permissions: [],
         capabilities: ts_caps(),
@@ -272,12 +272,12 @@ test "handshake rejection mismatch protocol mismatch and invalid resume cursor" 
         },
     }
     let protocol_refused = match (try mismatch.accept_handshake(bad_protocol, 1)) {
-        .Err(ClientError.ProtocolMismatch { protocol }) => protocol.minor == 196,
+        .Err(ClientError.ProtocolMismatch { protocol }) => protocol.minor == 197,
         _ => false,
     }
     assert protocol_refused
     assert mismatch.state == ConnectionState.ProtocolMismatch {
-        protocol: freemix.protocol.ProtocolVersion.new(2, 196),
+        protocol: freemix.protocol.ProtocolVersion.new(2, 197),
     }
     let cannot_connect = match (try mismatch.start_connect(2)) {
         .Err(ClientError.InvalidState { .. }) => true,

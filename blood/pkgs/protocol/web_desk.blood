@@ -1,0 +1,33 @@
+namespace freemix.protocol
+
+// What a page of the daemon's own gateway may ask of the desks that refuse
+// browser sessions. The gateway asks for a signed-in page and shows a part of
+// the answer; nothing here opens these desks to a WebSocket or to the HTTP API.
+//
+// Never here: admitting a source, opening the guest lobby, inviting, reading a
+// script's text, and every list edit that names a file.
+
+/// List edits that name no file.
+priv fn web_page_list_edit(operation: ListEditOperation) -> bool {
+    operation is .Remove { .. } | .Reorder { .. } | .Trim { .. } | .Rename { .. } | .Options { .. } | .Select { .. }
+}
+
+/// Whether a page of this role may ask this. The desk itself checks the role again.
+pub fn web_page_allows(message: ClientMessage, role: Role) -> bool {
+    match message {
+        .ListEditRequest(request) => !(request.part is .M3u { .. }) && request.part.allowed(role, false),
+        .CueEditRequest(_) => cue_edit_allows(role, false),
+        .ScriptDeskRequest(request) => {
+            if request.script.is_some() && request.log.is_none() { return false }
+            if request.module.is_some() { script_desk_reads_text(role, false) } else { script_desk_allows(role, false) }
+        },
+        .AdmissionRequest(request) => request.action is .List { .. } && role is .Operator | .Graphics | .Admin,
+        .GuestLobby(request) => request.action.role() == .Operator && role is .Operator | .Admin,
+        .Command(command) => match command.payload {
+            .ListEdit { operation } => web_page_list_edit(operation.operation) && operation.allowed(role, false),
+            .CueEdit { .. } => cue_edit_allows(role, false),
+            _ => false,
+        },
+        _ => false,
+    }
+}

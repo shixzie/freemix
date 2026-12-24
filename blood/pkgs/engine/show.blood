@@ -398,7 +398,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
     }
     let buses: Vec<ShowBus> = []
     for bus in project.audio_buses {
-        buses.push(ShowBus { bus: bus.id, name: bus.name.clone() })
+        buses.push(ShowBus { bus: bus.id, name: bus.name.clone(), dsp: bus.dsp.clone() })
     }
     if buses.len() == 0 {
         buses.push(ShowBus { bus: freemix.switcher.bus(1), name: "Master", gain_millidb: 0, muted: false })

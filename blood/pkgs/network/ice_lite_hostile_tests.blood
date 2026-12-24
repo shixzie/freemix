@@ -1,0 +1,29 @@
+namespace freemix.network
+
+/// A nominating check with its own transaction number.
+priv fn ih_check(n: u32) -> Vec<u8> fails { StunError } {
+    let id: [u8; 12] = [7u8; 12]
+    id[0] = ((n >> 8) & 255).to_u8()
+    id[1] = (n & 255).to_u8()
+    let b = StunBuilder.new(.Request, STUN_METHOD_BINDING, id)
+    b.attribute(STUN_ATTR_USERNAME, std.bytes.of_str("FMix:peer"))?
+    let p = std.bytes.Bytes.with_capacity(4)
+    p.push_u32_be(100)
+    b.attribute(STUN_ATTR_PRIORITY, p.view_of())?
+    let tie: [u8; 8] = [9; 8]
+    b.attribute(STUN_ATTR_ICE_CONTROLLING, tie)?
+    b.attribute(STUN_ATTR_USE_CANDIDATE, "")?
+    b.integrity(std.bytes.of_str(ICE_T_LOCAL_PWD))?
+    b.fingerprint()?
+    b.finish()
+}
+
+test "hostile: a check captured long ago still cannot move the call to another address" {
+    let a = ice_t_agent()
+    let first = ih_check(0)?
+    assert a.receive(0, ice_t_peer(5), first.view_of()).reply is .Some(_)
+    // More than an hour of a browser's checks, one a second.
+    for n in 1..4_000u32 { assert a.receive(n.to_u64() * 1_000, ice_t_peer(5), ih_check(n)?.view_of()).reply is .Some(_) }
+    let stolen = a.receive(4_000_000, ice_t_peer(66), first.view_of())
+    assert stolen.reply is .None && stolen.event == .Dropped { reason: .Replayed } && a.pairs().len() == 1
+}

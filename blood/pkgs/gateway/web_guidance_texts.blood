@@ -170,6 +170,8 @@ priv fn web_guides() -> Vec<WebGuide> {
     guide_mixer_texts(mut out)
     guide_confirm_texts(mut out)
     guide_room_texts(mut out)
+    guide_listen_texts(mut out)
+    guide_slides_texts(mut out)
     guide_reason_texts(mut out)
     let shared = freemix.catalog.shared_guides()
     for (key, id) in WEB_SHARED {

@@ -244,10 +244,13 @@ priv fn guide_actions() -> Vec<GuideEntry> {
     station_guides(mut out)
     feed_page_guides(mut out)
     relay_page_guides(mut out)
+    presenter_guides(mut out)
     surface_page_guides(mut out)
+    sources_page_guides(mut out)
     scripts_page_guides(mut out)
     keys_page_guides(mut out)
     intercom_page_guides(mut out)
+    monitor_page_guides(mut out)
     guide_add(mut out, "guide.language", GUIDE_LANGUAGE, freemix.ui.GUIDE_LANGUAGES.len().to_i64(), .Open, "Language of the explanations", "Idioma de las explicaciones",
         "Changes this window only, at once.", "Cambia solo esta ventana, al instante.")
     guide_add(mut out, "guide.here", GUIDE_HERE, 1, .Open, "Explain this control", "Explicar este control", "Explains the control that has the keyboard.", "Explica el control que tiene el teclado.")
@@ -266,6 +269,6 @@ priv fn guide_page_name(page: WindowPage) -> freemix.ui.GuideText {
         .VirtualSet => "Set virtual", .Plugins => "Plugins de audio", .Devices => "Dispositivos",
         .Clocks => "Relojes", .Mics => "Mezcla de micrófonos", .Scoreboard => "Marcador",
         .Settings => "Ajustes", .Grades => "Color", .Dsp => "Procesado", .Triggers => "Disparadores", .Overlays => "Superposiciones",
-        .Highlights => "Resúmenes", .CueAuthor => "Editor de cues", .MediaLists => "Listas de medios", .Templates => "Plantillas", .Browser => "Páginas web", .Statistics => "Estadísticas y alertas", .Feeds => "Fuentes de datos", .Nodes => "Nodos de captura", .Surfaces => "Superficies de control", .Scripts => "Guiones", .ConsoleKeys => "Teclas de consola", .Intercom => "Intercomunicador y salidas",
+        .Highlights => "Resúmenes", .CueAuthor => "Editor de cues", .MediaLists => "Listas de medios", .Templates => "Plantillas", .Browser => "Páginas web", .Statistics => "Estadísticas y alertas", .Feeds => "Fuentes de datos", .Nodes => "Nodos de captura", .Surfaces => "Superficies de control", .Scripts => "Guiones", .ConsoleKeys => "Teclas de consola", .Intercom => "Intercomunicador y salidas", .Presenter => "Presentador", .Sources => "Fuentes admitidas", .Headphones => "Auriculares",
     })
 }

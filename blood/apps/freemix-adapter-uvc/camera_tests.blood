@@ -1,0 +1,170 @@
+namespace freemix_adapter_uvc
+
+// A driver with two nodes, written after the kernel's headers. The answers of real drivers are in recorded_tests.blood.
+
+@derive(Copy, Eq)
+priv enum CtFault { None, Busy, OtherSize, Unplugged, Snow, NoRoom }
+
+priv struct CtState { fault: CtFault = .None, streaming: bool = false, queued: Vec<u64> = [], frame: u64 = 0, open: i64 = 0, maps: i64 = 0 }
+
+priv fn ct_put(mut b: [u8], at: u64, v: u64) { for i in 0..4u64 { b[at + i] = ((v >> (i * 8)) & 0xff).to_u8() } }
+priv fn ct_text(mut b: [u8], at: u64, s: str) { for i in 0..s.len() { b[at + i] = s.byte(i) } }
+priv fn ct_get(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+priv const CT_YUYV: u64 = 0x5659_5559
+priv const CT_MJPG: u64 = 0x4750_4a4d
+
+priv fn ct_answer(mut s: CtState, fd: i32, request: u64, mut b: [u8]) -> i32 {
+    if s.fault == .Unplugged && s.streaming { return 19 }
+    if request == freemix.io.V4L2_QUERYCAP {
+        ct_text(mut b, 0, "uvcvideo")
+        ct_text(mut b, 16, "Test Cam")
+        ct_text(mut b, 48, "usb-0000:00:14.0-1")
+        ct_put(mut b, 84, 0x84a0_0001)
+        // The second node only has metadata.
+        ct_put(mut b, 88, if fd == 11 { 0x04a0_0000 } else { 0x0420_0001 })
+        return 0
+    }
+    if request == freemix.io.V4L2_G_INPUT { return 0 }
+    if request == freemix.io.V4L2_ENUMINPUT { ct_put(mut b, 56, if s.fault == .Snow { 2 } else { 0 }); return if ct_get(b, 0) == 0 { 0 } else { 22 } }
+    if request == freemix.io.V4L2_ENUM_FMT {
+        if ct_get(b, 0) > 1 { return 22 }
+        ct_put(mut b, 44, if ct_get(b, 0) == 0 { CT_YUYV } else { CT_MJPG })
+        return 0
+    }
+    if request == freemix.io.V4L2_ENUM_FRAMESIZES {
+        if ct_get(b, 0) > 0 { return 22 }
+        ct_put(mut b, 8, 1)
+        ct_put(mut b, 12, if ct_get(b, 4) == CT_YUYV { 64 } else { 128 })
+        ct_put(mut b, 16, if ct_get(b, 4) == CT_YUYV { 64 } else { 128 })
+        return 0
+    }
+    if request == freemix.io.V4L2_ENUM_FRAMEINTERVALS {
+        if ct_get(b, 0) > 1 { return 22 }
+        ct_put(mut b, 16, 1)
+        ct_put(mut b, 20, 1)
+        ct_put(mut b, 24, if ct_get(b, 0) == 0 { 30 } else { 15 })
+        return 0
+    }
+    if request == freemix.io.V4L2_S_FMT || request == freemix.io.V4L2_G_FMT {
+        if s.fault == .Busy { return 16 }
+        if s.fault == .OtherSize { ct_put(mut b, 8, 16) }
+        ct_put(mut b, 20, 1)
+        ct_put(mut b, 24, ct_get(b, 8) * 2)
+        ct_put(mut b, 28, ct_get(b, 8) * ct_get(b, 12) * 2)
+        ct_put(mut b, 40, 8)
+        return 0
+    }
+    if request == freemix.io.V4L2_S_PARM {
+        // 1/30 s in units of 100 ns.
+        ct_put(mut b, 12, 333_333)
+        ct_put(mut b, 16, 10_000_000)
+        return 0
+    }
+    if request == freemix.io.V4L2_REQBUFS { ct_put(mut b, 0, 3); return 0 }
+    if request == freemix.io.V4L2_QUERYBUF { ct_put(mut b, 64, ct_get(b, 0) * 8192); ct_put(mut b, 72, 8192); return 0 }
+    if request == freemix.io.V4L2_QBUF { s.queued.push(ct_get(b, 0)); return 0 }
+    if request == freemix.io.V4L2_STREAMON { if s.fault == .NoRoom { return 28 }; s.streaming = true; return 0 }
+    if request == freemix.io.V4L2_STREAMOFF { s.streaming = false; return 0 }
+    if request == freemix.io.V4L2_DQBUF {
+        let .Some(i) = s.queued.try_remove(0) else { return 11 }
+        s.frame += 1
+        ct_put(mut b, 0, i)
+        ct_put(mut b, 8, 8192)
+        ct_put(mut b, 12, if s.frame == 2 { 0x40 } else { 0 })
+        ct_put(mut b, 56, 100 + s.frame * 2)
+        return 0
+    }
+    25
+}
+
+priv service CtDriver { fn set(f: CtFault); fn left() -> (i64, i64) }
+
+priv layer CtDoor: freemix.devices.V4l2Door, CtDriver {
+    let state: std.sync.Mutex<CtState> = std.sync.Mutex.new(CtState {})
+    fn set(f: CtFault) { state.with { mut s => s.fault = f } }
+    fn left() -> (i64, i64) { state.with { s => (s.open, s.maps) } }
+    fn open(path: str) -> i32 fails { std.os.Errno } {
+        if path == "/dev/video3" { fail std.os.Errno { code: 13 } }
+        if path != "/dev/video0" && path != "/dev/video1" { fail std.os.Errno { code: 2 } }
+        state.with { mut s => s.open += 1 }
+        if path == "/dev/video0" { 10 } else { 11 }
+    }
+    fn ask(fd: i32, request: u64, mut body: [u8]) fails { std.os.Errno } {
+        let copy = body.to_vec()
+        let (code, answer) = state.with { mut s =>
+            let b = copy.clone()
+            let code = ct_answer(mut s, fd, request, mut b)
+            (code, b)
+        }
+        if code != 0 { fail std.os.Errno { code } }
+        for i in 0..body.len() { body[i] = answer[i] }
+    }
+    fn map(fd: i32, offset: u64, bytes: u64) -> u64 fails { std.os.Errno } { state.with { mut s => s.maps += 1 }; offset + 1 }
+    fn take(at: u64, bytes: u64) -> Vec<u8> { Vec.filled(bytes, 128u8) }
+    fn unmap(at: u64, bytes: u64) { state.with { mut s => s.maps -= 1 } }
+    fn close(fd: i32) { state.with { mut s => s.open -= 1 } }
+}
+
+priv fn ct_open(now: u64) -> Camera needs { freemix.devices.V4l2Door } fails { freemix.adapter.AdapterEnd } {
+    let (found, _) = cameras()
+    let fd = freemix.devices.V4l2Door.open(found[0].path) catch { _ => fail .Refused(.Missing) }
+    let c = freemix.io.bridge_config("64x64@30:nv12") catch { _ => fail .Refused(.Mode) }
+    let formats = offered(fd, found[0])
+    let .Some(f) = best_format(formats, c.mode) else { fail .Refused(.Mode) }
+    start(fd, 0, f, c, now)?
+}
+
+test "adapter: a camera is found by its socket, offers whole modes once and prefers raw pictures" {
+    provide { CtDoor } {
+        let (found, denied) = cameras()
+        assert denied && found.len() == 1 && found[0].device == "usb-0000:00:14.0-1" && found[0].card == "Test Cam"
+        let formats = offered(10, found[0])
+        let modes = modes_of(formats)
+        assert modes.len() == 4 && modes[0].rate.num == 30
+        let .Some(raw) = best_format(formats, freemix.io.bridge_config("64x64@15:rgba")?.mode) else { fail freemix.adapter.AdapterEnd.Protocol }
+        let .Some(jpeg) = best_format(formats, freemix.io.bridge_config("128x128@30:nv12")?.mode) else { fail freemix.adapter.AdapterEnd.Protocol }
+        assert raw.pixel_format == .Yuyv && jpeg.pixel_format == .Mjpeg
+        assert best_format(formats, freemix.io.bridge_config("128x128@25:nv12")?.mode).is_none()
+        assert CtDriver.left() == (0i64, 0i64)
+    }
+    assert split_key("usb-0000:00:14.0-1/0") == .Some(("usb-0000:00:14.0-1", 0u64))
+    for bad in ["", "a", "a/", "a/01", "a/99", "a/b/0", "a/-1"] { assert split_key(bad).is_none() }
+}
+
+test "adapter: frames keep the driver's numbers, a broken one is lost, snow is no signal and an unplug says so" {
+    provide { CtDoor } {
+        let c = ct_open(5)?
+        let .Some((first, some)) = c.next(10, true)? else { fail freemix.adapter.AdapterEnd.Protocol }
+        let .Some(data) = some else { fail freemix.adapter.AdapterEnd.Protocol }
+        // YUYV of 128 everywhere, in the matrix of Rec. 601, is the same grey in Rec. 709.
+        let grey = c.picture(data)?
+        assert first == 0
+        assert grey.len() == 64 * 64 * 3 / 2
+        assert [grey[0], grey[5000]] == [128u8, 128]
+        assert c.next(11, true)? is .Some((2, .None))
+        assert c.next(12, false)? is .Some((4, .None))
+        assert c.look(20) && !c.look(20 + SILENT_NS)
+        CtDriver.set(.Snow)
+        let late = 30 + SILENT_NS + LOOK_NS
+        let _ = c.next(late, false)?
+        assert !c.look(late)
+        CtDriver.set(.Unplugged)
+        assert (try c.next(late, true)) is .Err(.Refused(.Missing))
+        c.stop()
+        assert CtDriver.left() == (0i64, 0i64)
+    }
+}
+
+test "adapter: a driver that is busy, answers with another size or has no bandwidth is refused and left closed" {
+    for (fault, why) in [(CtFault.Busy, freemix.io.BridgeRefusal.Busy), (.OtherSize, .Mode), (.NoRoom, .Device)] {
+        provide { CtDoor } {
+            let formats_first = cameras()
+            CtDriver.set(fault)
+            let got = try ct_open(0)
+            let end: freemix.adapter.AdapterEnd = if got is .Err(e) { e } else { .Done }
+            assert end == .Refused(why)
+            assert CtDriver.left() == (0i64, 0i64)
+            assert !formats_first.0.is_empty()
+        }
+    }
+}

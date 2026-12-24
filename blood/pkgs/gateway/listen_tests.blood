@@ -1,0 +1,50 @@
+namespace freemix.gateway
+
+// The listen-only page over a daemon that marks channel 3 for pages.
+
+priv layer ListenDaemon: http.App needs { http.App } {
+    fn handle(mut req: http.Request) -> http.Response {
+        if (std.bytes.to_str(req.path()) ?? "") != "/api/monitor/intercom" { return http.App.handle(mut req) }
+        if req.bearer() is .None { return http.Response.status(401) }
+        match std.bytes.to_str(req.query()) ?? "" {
+            "" => http.Response.ok("{\"channels\":[{\"channel\":3,\"name\":\"Crew <b>\"}],\"sample_rate\":48000,\"packet\":960,\"kept\":10}").with_content_type("application/json"),
+            "channel=3&after=0" => http.Response.bytes(200, [7u8, 0]).with_content_type("application/octet-stream").with_header("X-FreeMix-Serial", "7"),
+            "channel=3&after=7" => http.Response.no_content().with_header("X-FreeMix-Serial", "7"),
+            _ => http.Response.status(404),
+        }
+    }
+    ..
+}
+
+test "web listen: every role gets the marked channels and their packets, and nothing without a sign-in" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(2, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, ListenDaemon } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            assert server.call(get("/listen/sound?channel=3&after=0", "")).status == 401
+            for token in ["watch", "switch", "mixer", "boss"] {
+                let jar = extract(authenticate(server, token), COOKIE)
+                let first = server.call(get("/listen/sound?channel=3&after=0", jar))
+                assert first.status == 200 && first.header("X-FreeMix-Serial") == .Some("7") && first.header("Content-Type") == .Some("application/octet-stream")
+                // Without the number the page would take the channel for a new one, and skip.
+                let none = server.call(get("/listen/sound?channel=3&after=7", jar))
+                assert none.status == 204 && none.header("X-FreeMix-Serial") == .Some("7")
+                assert server.call(get("/listen/sound?channel=2&after=0", jar)).status == 404
+                // Nothing of the caller's own text reaches the daemon.
+                for bad in ["channel=3", "channel=x&after=0", "channel=3&after=-1", "channel=3%26after=0&after=1&x"] { assert server.call(get("/listen/sound?${bad}", jar)).status == 400 }
+                assert server.call(get("/listen/sound", jar)).body_text()?.contains("\"channel\":3")
+            }
+            let jar = extract(authenticate(server, "watch"), COOKIE)
+            for lang in ["en", "es"] {
+                let html = page_text(server, "/listen?lang=${lang}", jar)
+                assert wg_check("listen ${lang}", html) > 12
+                wg_help("listen ${lang}", html)
+                assert html.contains(if lang == "es" { "<h1>Intercomunicador</h1>" } else { "<h1>Intercom</h1>" }) && html.contains("Crew &lt;b&gt;") && !html.contains("Crew <b>")
+                assert !html.contains("http-equiv='refresh'") && !html.contains("Bearer")
+            }
+            let policy = server.call(get("/listen", jar)).header("Content-Security-Policy") ?? ""
+            assert policy.contains(std.enc.base64_str(std.crypto.sha256(LISTEN_SCRIPT), .Standard)) && policy.contains("connect-src 'self'")
+        } } }
+    }
+}

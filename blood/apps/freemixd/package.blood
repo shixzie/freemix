@@ -68,6 +68,7 @@ Package {
         Dep { name: "freemix.guest" }
         Dep { name: "freemix.guest_media", allow_ffi: true }
         Dep { name: "freemix.network" }
+        Dep { name: "freemix.sip", allow_ffi: true }
         Dep { name: "freemix.capture_node", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "freemix.browser", allow_ffi: true }
         Dep { name: "freemix.presentations", allow_ffi: true }

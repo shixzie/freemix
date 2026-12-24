@@ -259,6 +259,17 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
         }
     }
 
+    fn recycle(id: u64, move data: Vec<u8>) {
+        state.with { mut t =>
+            for i in 0..t.sources.len() {
+                if t.sources[i].id == id {
+                    keep_buffer(mut t.sources[i], std.mem.take(mut data))
+                    break
+                }
+            }
+        }
+    }
+
     fn pause(id: u64) fails { SourceError } {
         state.with_try { mut t =>
             let i = index_of(t, id)?

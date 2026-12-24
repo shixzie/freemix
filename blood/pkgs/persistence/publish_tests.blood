@@ -80,3 +80,147 @@ test "publish: only the holder of the writer lock clears killed stages, and noth
         assert !std.sys.Fs.exists(stage)? && !std.sys.Fs.exists(other)? && std.sys.Fs.exists(mine)?
     }
 }
+
+test "publish: killed stages go from titles and assets too, but no link is followed or removed and nothing outside goes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("fm-sweep")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let root = std.path.join(dir, "sweep.freemix")
+        let outside = std.path.join(dir, "outside")
+        let stage = ".a.blood-tmp-12-345"
+        let part = ".import-7-8-0.part"
+        for folder in ["${root}/titles", "${root}/assets/titles", "${root}/assets/luts", "${root}/assets/imports", "${root}/assets/ab", "${root}/assets/mine", outside.clone()] {
+            std.sys.Fs.make_dir_all(folder)?
+        }
+        let gone: Vec<str> = ["${root}/titles/${stage}", "${root}/assets/${stage}", "${root}/assets/titles/${stage}", "${root}/assets/luts/${stage}",
+            "${root}/assets/ab/${stage}", "${root}/assets/imports/${part}"]
+        let kept: Vec<str> = ["${outside}/${stage}", "${outside}/${part}", "${outside}/precious", "${root}/assets/mine/${stage}", "${root}/titles/lower.fmdesign",
+            "${root}/titles/a.blood-tmp-12-345", "${root}/titles/.a.blood-tmp-12-x", "${root}/assets/imports/.import-7-8.part", "${root}/assets/imports/.import-7-é-0.part"]
+        for path in gone { std.sys.Fs.write(path, std.bytes.of_str("x"))? }
+        for path in kept { std.sys.Fs.write(path, std.bytes.of_str("x"))? }
+        // A leftover that is a link to a file outside, and folders that are links to one outside.
+        std.sys.Fs.symlink("${outside}/precious", "${root}/titles/.b.blood-tmp-1-2")?
+        std.sys.Fs.symlink(outside, "${root}/assets/cd")?
+        std.sys.Fs.symlink(outside, "${root}/journal")?
+        // A folder that has a stage's name.
+        std.sys.Fs.make_dir_all("${root}/titles/.c.blood-tmp-3-4")?
+        let lock = lock_project_writer(root)?
+        std.sys.Fs.close_quiet(move lock)
+        for path in gone { assert !std.sys.Fs.exists(path)? }
+        for path in kept { assert std.sys.Fs.exists(path)? }
+        assert std.sys.Fs.lstat("${root}/titles/.b.blood-tmp-1-2")?.kind == .Symlink && std.sys.Fs.exists("${root}/titles/.c.blood-tmp-3-4")?
+
+        // The whole folder of titles, then that of assets, is a link.
+        let second = std.path.join(dir, "linked.freemix")
+        std.sys.Fs.make_dir_all(second)?
+        std.sys.Fs.make_dir_all("${outside}/titles")?
+        std.sys.Fs.write("${outside}/titles/${stage}", std.bytes.of_str("x"))?
+        std.sys.Fs.symlink(outside, "${second}/titles")?
+        std.sys.Fs.symlink(outside, "${second}/assets")?
+        let again = lock_project_writer(second)?
+        std.sys.Fs.close_quiet(move again)
+        assert std.sys.Fs.exists("${outside}/${stage}")? && std.sys.Fs.exists("${outside}/titles/${stage}")?
+    }
+}
+
+/// Another program that acts at the worst moment: right before the files change places.
+priv enum Meddler { Nobody, Saves, SavesTwice, Removes, Empties }
+
+priv layer MeddledDisk(who: Meddler, links: bool, swaps: bool): std.sys.Fs needs { std.sys.Fs } {
+    let turns: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if !links { fail std.sys.io(.Denied, "no links") }
+        std.sys.Fs.link_os(from, to)?
+    }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        let turn = turns.with { mut n => n += 1; n }
+        if !swaps { fail std.sys.io(.Denied, "no exchange") }
+        match who {
+            .Nobody => (),
+            .Saves => if turn == 1 { std.sys.Fs.write_atomic(to, std.bytes.of_str("theirs"))? },
+            .SavesTwice => std.sys.Fs.write_atomic(to, std.bytes.of_str("theirs ${turn}"))?,
+            .Removes => if turn == 1 { std.sys.Fs.remove(to)? },
+            .Empties => if turn == 1 { std.sys.Fs.write_atomic(to, std.bytes.of_str(""))? },
+        }
+        std.sys.Fs.exchange(from, to)?
+    }
+    ..
+}
+
+priv fn md_read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.text.from_utf8_lossy(std.sys.Fs.read(path)?.view_of())
+}
+
+/// What lies in the folder, in order.
+priv fn md_names(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(folder)? { out.push(entry.name.clone()) }
+    out.sort()
+    out
+}
+
+test "replace unchanged: an edit by hand at the last moment survives, and ours is never half there" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("fm-swap")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let path = std.path.join(dir, "surface.json")
+        let old = std.bytes.of_str("old")
+        let new = std.bytes.of_str("newer text")
+        std.sys.Fs.write(path, old)?
+        assert replace_unchanged(path, std.bytes.of_str("other"), new) == .Changed && md_read(path)? == "old"
+        assert replace_unchanged(path, old, new) == .Done && md_read(path)? == "newer text" && md_names(dir)? == ["surface.json"]
+        std.sys.Fs.write(path, old)?
+        provide { MeddledDisk(.Saves, true, true) } { assert replace_unchanged(path, old, new) == .Changed }
+        assert md_read(path)? == "theirs" && md_names(dir)? == ["surface.json"]
+        // Two edits, one before each exchange: one is the file, the other lies beside it.
+        std.sys.Fs.write(path, old)?
+        provide { MeddledDisk(.SavesTwice, true, true) } { assert replace_unchanged(path, old, new) == .Changed }
+        assert md_read(path)? == "theirs 1" && md_names(dir)?.len() == 2
+        assert md_names(dir)?.any { name => name.starts_with(".") && (try md_read(std.path.join(dir, name))) == .Ok("theirs 2") }
+        for name in md_names(dir)? { std.sys.Fs.remove(std.path.join(dir, name))? }
+        std.sys.Fs.write(path, old)?
+        provide { MeddledDisk(.Removes, true, true) } { assert replace_unchanged(path, old, new) == .Changed }
+        assert md_names(dir)?.is_empty()
+        // A disk that cannot exchange.
+        std.sys.Fs.write(path, old)?
+        provide { MeddledDisk(.Nobody, true, false) } { assert replace_unchanged(path, old, new) == .Done }
+        assert md_read(path)? == "newer text" && md_names(dir)? == ["surface.json"]
+        // A link is not followed and not replaced.
+        std.sys.Fs.symlink(path, std.path.join(dir, "link"))?
+        assert replace_unchanged(std.path.join(dir, "link"), new, old) == .Changed && md_read(path)? == "newer text"
+    }
+}
+
+test "finished file: without links too, no file is replaced, also not one that comes at the last moment" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.with_prefix("fm-name")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let part = std.path.join(dir, "goal.partial")
+        let out = std.path.join(dir, "goal.mp4")
+        let rows: [(Meddler, bool, bool, bool, str); 6] = [
+            (.Nobody, true, true, true, "movie"), (.Nobody, false, true, true, "movie"), (.Nobody, false, false, true, "movie"),
+            (.Saves, false, true, false, "theirs"), (.Empties, false, true, true, "movie"),
+            (.Saves, true, true, true, "movie"),
+        ]
+        for (who, links, swaps, named, there) in rows {
+            std.sys.Fs.write(part, std.bytes.of_str("movie"))?
+            provide { MeddledDisk(who, links, swaps) } { assert (try name_finished_file(part, out)).is_ok() == named }
+            assert md_read(out)? == there
+            // Ours is whole somewhere in every case.
+            if !named { assert md_read(part)? == "movie" }
+            // And a name that is taken stays as it is.
+            std.sys.Fs.write(part, std.bytes.of_str("second"))?
+            let before = md_read(out)?
+            provide { MeddledDisk(who, links, swaps) } { assert (try name_finished_file(part, out)).is_err() }
+            assert md_read(out)? == before
+            std.sys.Fs.remove(out)?
+        }
+        // Our empty place is taken away: refused, and ours is whole.
+        std.sys.Fs.write(part, std.bytes.of_str("movie"))?
+        provide { MeddledDisk(.Removes, false, true) } { assert (try name_finished_file(part, out)).is_err() }
+        assert md_read(part)? == "movie" && md_names(dir)? == ["goal.partial"]
+    }
+}

@@ -74,6 +74,8 @@ pub struct StudioModel {
     pub show_name: str,
     pub inputs: Vec<UiInputEntry>,
     pub input_categories: Vec<freemix.protocol.InputCategoryStatus> = [],
+    /// The highest input number the show ever used.
+    pub top_input: u64 = 0,
     pub import_refusals: Vec<freemix.protocol.WireImportRefusal> = [],
     pub outputs: Vec<UiOutputEntry>,
     pub program: freemix.types.InputId,
@@ -436,6 +438,7 @@ fn studio_apply_snapshot(
     next.inputs = snapshot.inputs.map { row => ui_input(row, freemix.protocol.input_freeze(
         snapshot.frozen_inputs.contains(row.input), snapshot.freeze_states, row.input)) }
     next.input_categories = snapshot.input_categories.clone()
+    next.top_input = snapshot.top_input
     next.import_refusals.clear()
     next.outputs = outputs
     next.program = input_from_wire(snapshot.desired_program)
@@ -649,6 +652,7 @@ fn studio_apply_event(
             let domain = input_from_wire(input)
             let inputs = next.inputs.clone()
             inputs.push(UiInputEntry { input: domain, name: name.clone() })
+            next.top_input = std.num.max<u64>(next.top_input, domain.value)
             next.inputs = inputs
         }
         .InputRemoved { input } => {

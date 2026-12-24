@@ -399,11 +399,30 @@ pub fn GradeDepth.is_identity(d: GradeDepth) -> bool {
 }
 
 /// For people. It quotes nothing of the file.
+pub fn CubeError.word(e: CubeError) -> str {
+    match e {
+        .InputTooLarge { .. } => "lut_too_large",
+        .MissingSize | .DataBeforeSize { .. } => "lut_no_size",
+        .InvalidSize { .. } | .UnsupportedSize { .. } => "lut_size",
+        .InvalidGrid { .. } => "lut_grid",
+        .DuplicateKeyword { .. } | .ConflictingSize { .. } | .KeywordAfterData { .. } => "lut_keywords",
+        .UnknownKeyword { .. } => "lut_unknown_format",
+        .MalformedRow { .. } => "lut_row",
+        .InvalidTitle { .. } => "lut_title",
+        .NonFiniteValue { .. } => "lut_not_finite",
+        .TooManyEntries { .. } => "lut_extra_values",
+        .SizeMismatch { .. } => "lut_truncated",
+        .InvalidDomain | .MalformedDomain { .. } => "lut_domain",
+    }
+}
+
+/// The same for people, with the line. It quotes nothing of the file.
 pub fn CubeError.message(e: CubeError) -> str {
     match e {
         .InputTooLarge { .. } => "the LUT file is too large",
         .MissingSize => "the LUT file has no LUT_1D_SIZE or LUT_3D_SIZE",
-        .InvalidSize { line } => "line ${line}: a LUT has 2 to 65536 points in 1D, or 2 to 65 a side in 3D",
+        .InvalidSize { line } => "line ${line}: a 1D LUT has 2 to 65536 points",
+        .InvalidGrid { line } => "line ${line}: a 3D LUT has 2 to 65 points a side",
         .DuplicateKeyword { line } => "line ${line}: a keyword is repeated",
         .ConflictingSize { line } => "line ${line}: 1D and 3D together are not supported",
         .KeywordAfterData { line } => "line ${line}: a keyword stands after the values",
@@ -415,6 +434,7 @@ pub fn CubeError.message(e: CubeError) -> str {
         .TooManyEntries { line, expected } => "line ${line}: more than the ${expected} values of its size",
         .SizeMismatch { expected, actual } => "the LUT file has ${actual} values and its size needs ${expected}",
         .InvalidDomain => "DOMAIN_MIN must be below DOMAIN_MAX",
+        .MalformedDomain { line } => "line ${line}: the domain needs its numbers",
         .UnsupportedSize { size } => "a LUT cannot have the size ${size}",
     }
 }

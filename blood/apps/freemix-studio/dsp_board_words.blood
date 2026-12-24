@@ -95,6 +95,7 @@ priv fn dsp_board_limits(field: freemix.ui.DspDeskField) -> freemix.ui.GuideText
 
 /// A bus as the list names it, until the show's own name of it is read.
 priv fn dsp_board_bus_name(bus: freemix.protocol.DspDeskBus) -> freemix.ui.GuideText {
+    if bus is .Project { bus: id } { return freemix.ui.guide_text("Bus ${id.value}", "Bus ${id.value}") }
     let .Aux { number } = bus else { return freemix.ui.guide_text("Master", "Máster") }
     let letters = ["A", "B", "C", "D", "E", "F", "G"].to_vec()
     let letter = letters.get_cloned(number.to_u64().saturating_sub(1)) ?? "?"

@@ -2,6 +2,7 @@ Package {
     name: "freemix-cli"
     src: "."
     entry: "freemix_cli_main.main"
+    ffi: Ffi {}
     deps: [
         Dep { name: "freemix.install" }
         Dep { name: "freemix.types" }
@@ -11,6 +12,7 @@ Package {
         Dep { name: "freemix.model" }
         Dep { name: "freemix.command" }
         Dep { name: "freemix.engine" }
+        Dep { name: "freemix.process", allow_ffi: true }
         Dep { name: "freemix.persistence" }
         Dep { name: "freemix.playback" }
         Dep { name: "freemix.render" }
@@ -19,6 +21,8 @@ Package {
         Dep { name: "freemix.protocol" }
         Dep { name: "freemix.client" }
         Dep { name: "freemix.routing" }
+        Dep { name: "freemix.script" }
+        Dep { name: "freemix.wasm" }
         Dep { name: "freemix.control" }
         Dep { name: "freemix.studio" }
         Dep { name: "freemix.automation" }

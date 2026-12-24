@@ -45,6 +45,12 @@ priv fn remote_clean(text: str) -> str {
             i += 2
             continue
         }
+        // Marks that turn the direction of writing (U+202A to U+202E, U+2066 to U+2069) could disguise what follows them.
+        if b == 0xe2 && i + 2 < bytes.len() && ((bytes[i + 1] == 0x80 && bytes[i + 2] >= 0xaa && bytes[i + 2] <= 0xae) || (bytes[i + 1] == 0x81 && bytes[i + 2] >= 0xa6 && bytes[i + 2] <= 0xa9)) {
+            out.push_byte('?')
+            i += 3
+            continue
+        }
         if b < 0x20 || b == 0x7f { out.push_byte('?') } else { out.push_byte(b) }
         i += 1
     }
@@ -85,6 +91,12 @@ priv fn remote_write(fd: std.os.Fd, w: RemoteWire, text: str, until: u64)
     }
 }
 
+/// Names the field, or whatever else was wrong with the record.
+priv fn remote_unreadable(w: RemoteWire, error: freemix.client.ClientError) -> CliFailure {
+    let why = if error is .Wire { error: wire } { remote_text(w, wire.to_structured().message) } else { "a command result has no valid id" }
+    CliFailure { unreadable: .Some(why.clone()), ..remote_fault(w, "the daemon sent a record that cannot be read (${why})") }
+}
+
 /// The next record, or `.None` at `until`. Heartbeats are answered here.
 priv fn remote_next(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> Option<freemix.client.InboundFrame>
     needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { CliFailure } {
@@ -92,9 +104,7 @@ priv fn remote_next(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> Option<free
         while !w.lines.is_empty() {
             if remote_now() >= until { return .None }
             let .Some(line) = w.lines.try_remove(0) else { break }
-            let frame = freemix.client.decode_inbound_line(line) catch {
-                _ => fail remote_fault(w, "the daemon sent an invalid control record")
-            }
+            let frame = freemix.client.decode_inbound_line(line) catch { e => fail remote_unreadable(w, e) }
             if frame is .Server(.Heartbeat(beat)) {
                 if w.server != .Some(beat.server.clone()) {
                     fail remote_fault(w, "the control session changed")
@@ -150,7 +160,12 @@ priv fn remote_hello(
     while remote_next(fd, mut w, until)? is .Some(frame) {
         match frame {
             .Server(.HandshakeResponse(response)) => {
-                if response.outcome is .Rejected { .. } {
+                if response.outcome is .Rejected { error } {
+                    if error.code == "unsupported_protocol_version" {
+                        let theirs = remote_text(w, response.protocol.text())
+                        fail CliFailure { code: 1, other_protocol: .Some(theirs.clone()),
+                            message: "this freemix-cli speaks protocol ${freemix.protocol.CURRENT_PROTOCOL_VERSION.text()} and the daemon ${theirs}; nothing was changed, install both from the same release" }
+                    }
                     fail CliFailure.domain("the daemon rejected this CLI version or is not ready")
                 }
                 if w.server.is_some() || !(response.outcome is .Snapshot { .. }) {
@@ -255,7 +270,7 @@ priv fn remote_submit_group(
                 w.sent = false
                 return (revision, outputs.clone())
             }
-            .CommandResult(.Rejected { id: got, code, message, current_revision, retryable, reason, .. }) if got == id => {
+            .CommandResult(.Rejected { id: got, code, message, current_revision, retryable, reason, fields }) if got == id => {
                 if remote_outcome_unknown(payload, code, retryable, message) {
                     fail remote_fault(w, "the daemon lost track of the command (${remote_text(w, message)})")
                 }
@@ -266,6 +281,7 @@ priv fn remote_submit_group(
                 if reason == .Some(freemix.protocol.RefusalCode.RevisionConflict) || code == "revision_conflict" {
                     fail CliFailure.domain("the show changed first (now revision ${current_revision}); nothing was applied, check status and retry")
                 }
+                if lut_refusal(w, fields) is .Some(told) { fail told.clone() }
                 fail CliFailure.domain("refused (${remote_text(w, code)}): ${remote_text(w, message)}; revision ${current_revision}")
             }
             .Server(.Error(error)) if error.request_id == .Some(id.clone()) || error.request_id is .None =>
@@ -278,4 +294,39 @@ priv fn remote_submit_group(
         }
     }
     fail remote_fault(w, "the daemon did not answer in time")
+}
+
+/// How long a command waits for a daemon that has no session free.
+priv const REMOTE_PATIENCE_MS: u64 = 30_000
+
+/// Opens a session and signs in. While the daemon has none free, waits as long
+/// as it says, and a little more each time so that many clients do not come
+/// back together. The caller owns the socket and gives its commands their time
+/// from here on. `each_ms` is the time of one attempt.
+priv fn remote_open(addr: std.sys.SocketAddr, each_ms: u64, token: str, role: freemix.protocol.Role, secrets: Vec<str>)
+    -> (i32, RemoteWire, freemix.protocol.SnapshotMessage)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let patience = remote_now() + REMOTE_PATIENCE_MS
+    let tries: u64 = 0
+    let limit = std.os.Timespec { sec: (each_ms / 1_000).to_i64(), nsec: (each_ms % 1_000 * 1_000_000).to_i64() }
+    loop {
+        let fd = std.sys.Net.connect(addr, .Some(limit)) catch {
+            _ => fail CliFailure { code: 1, unreachable: true, message: "cannot reach the daemon; check the address and its --control-listen" }
+        }
+        let wire = RemoteWire {
+            rx: freemix.transport.TcpLineSplitter.new(), lines: [], server: .None, sent: false, secrets: secrets.clone(),
+        }
+        let hello = try remote_hello(fd, mut wire, token, role, remote_now() + each_ms)
+        let failure = match hello {
+            .Ok(snapshot) => return (std.os.into_raw(move fd), move wire, snapshot.clone()),
+            .Err(error) => error.clone(),
+        }
+        std.sys.Net.close_quiet(move fd)
+        let .Some(wait) = failure.retry_after_ms else { fail failure }
+        tries += 1
+        let spread: Vec<u8> = std.sys.Random.bytes(1) catch { _ => [128u8].to_vec() }
+        let pause = wait + spread[0].to_u64() * std.num.min<u64>(tries, 8) / 4
+        if remote_now() + pause >= patience { fail failure }
+        std.tasks.sleep(std.time.millis(pause.to_i64())) catch { _ => fail CliFailure.domain("cancelled") }
+    }
 }

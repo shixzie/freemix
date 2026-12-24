@@ -162,8 +162,8 @@ test "abr ladder: with real FFmpeg a killed rendition returns on the others' clo
             std.test.assert_eq("the recorder finished: ladder=${describe_renditions(live.renditions)[0].reason ?? "-"} ${live.destinations[0].status}", "${live.destinations[0].finishing.is_empty()}", "true")
             assert live.destinations[0].status.dropped == 0 && live.destinations[0].status.fault.is_none() && renditions_ok(live.renditions)
             assert !std.sys.Fs.exists("${root}/old-1")?
-            // Bounded: the window and what FFmpeg has yet to delete.
-            assert std.sys.Fs.list("${root}/2")?.len() <= 6 + 3
+            // Bounded: the playlist, its window, and as many again and one that a viewer may still ask for.
+            assert std.sys.Fs.list("${root}/2")?.len() <= 1 + 6 + 7
             let shared = 0u64
             for entry in std.sys.Fs.list("${root}/1")? {
                 if !entry.name.ends_with(".ts") { continue }

@@ -87,6 +87,8 @@ priv struct SurfaceParts {
     wheels: freemix.automation.SurfaceWheels
     tallies: freemix.automation.SurfaceTallies
     screens: freemix.automation.SurfaceScreens
+    /// For the devices that are a HUI.
+    huis: Vec<Option<freemix.automation.HuiLink>>
     replay: bool
 }
 
@@ -135,9 +137,11 @@ priv fn surface_open(mut s: SurfaceState, plan: freemix.automation.SurfacePlan)
     let screens = freemix.automation.SurfaceScreens.new(plan)
     screens.add_targets(mut targets)
     s.targets = targets
+    let huis: Vec<Option<freemix.automation.HuiLink>> = []
+    for device in layout.devices { huis.push(if device.hui { .Some(freemix.automation.HuiLink.new()) } else { .None }) }
     s.report.devices = layout.devices.len()
     s.parts = .Some(SurfaceParts {
-        desk, knobs, wheels: freemix.automation.SurfaceWheels.new(plan), tallies: freemix.automation.SurfaceTallies.new(plan), screens, replay: plan.uses_replay(),
+        desk, knobs, wheels: freemix.automation.SurfaceWheels.new(plan), tallies: freemix.automation.SurfaceTallies.new(plan), screens, huis, replay: plan.uses_replay(),
     })
 }
 
@@ -180,10 +184,34 @@ priv fn surface_submit(order: freemix.automation.SurfaceOrder, id: str, expected
     }
 }
 
-priv fn surface_send(sockets: SurfaceSockets, link: freemix.automation.SurfaceLink, message: freemix.automation.SurfaceMessage) -> bool
+priv fn surface_send(sockets: SurfaceSockets, device: freemix.automation.SurfaceDevice, message: freemix.automation.SurfaceMessage) -> bool
     needs { std.sys.Net, SurfaceMidi } {
+    if device.hui {
+        let bytes = freemix.automation.hui_bytes(message.bytes.view_of())
+        return bytes.is_empty() || SurfaceMidi.send(message.device, message.generation, bytes.view_of())
+    }
+    let link = device.link.clone()
     if link.is_midi() { return SurfaceMidi.send(message.device, message.generation, message.bytes.view_of()) }
     surface_datagram(sockets, link.addresses().view_of(), message.bytes.view_of())
+}
+
+/// The connection of a MIDI device and what it sent. A HUI counts as connected
+/// while it answers the pings, and its messages come as a Mackie Control's.
+priv fn surface_heard(mut parts: SurfaceParts, i: u64, now_ms: u64) -> (Option<u64>, Vec<u8>) needs { SurfaceMidi } {
+    let there = SurfaceMidi.connection(i)
+    let .Some(hui) = parts.huis[i].take() else {
+        return (there, if there is .Some(current) { SurfaceMidi.read(i, current, freemix.automation.SURFACE_READ_BYTES) } else { [] })
+    }
+    hui.connection(there)
+    let bytes: Vec<u8> = []
+    if there is .Some(current) {
+        let raw = SurfaceMidi.read(i, current, freemix.automation.SURFACE_READ_BYTES)
+        if !raw.is_empty() { bytes = hui.receive(raw.view_of(), now_ms) }
+        if hui.ping(now_ms) is .Some(ping) { let _ = SurfaceMidi.send(i, current, ping) }
+    }
+    let present = hui.present(now_ms)
+    parts.huis[i] = .Some(move hui)
+    (present, if present.is_some() { bytes } else { [] })
 }
 
 priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now_ms: u64)
@@ -196,7 +224,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
     let there: Vec<bool> = []
     for i in 0..parts.desk.layout.devices.len() {
         let midi = parts.desk.layout.devices[i].link.is_midi()
-        let generation: Option<u64> = if midi { SurfaceMidi.connection(i) } else { .Some(1) }
+        let (generation, bytes) = if midi { surface_heard(mut parts, i, now_ms) } else { (Option<u64>.Some(1), Vec<u8>.new()) }
         parts.desk.connection(i, generation, now_ms)
         parts.knobs.connection(i, generation)
         parts.wheels.connection(i, generation)
@@ -204,8 +232,6 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
         there.push(generation.is_some())
         let .Some(current) = generation else { continue }
         connected += 1
-        if !midi { continue }
-        let bytes = SurfaceMidi.read(i, current, freemix.automation.SURFACE_READ_BYTES)
         if bytes.is_empty() { continue }
         // While the operator teaches a control it must not move the show.
         if learning.is_some() && parts.desk.layout.devices[i].link is .Midi { name } && learning == .Some(name.clone()) {
@@ -280,7 +306,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
     let failed: Vec<u64> = []
     for message in parts.desk.feedback(view, now_ms) {
         if failed.contains(message.device) { continue }
-        if surface_send(s.sockets, parts.desk.layout.devices[message.device].link, message) {
+        if surface_send(s.sockets, parts.desk.layout.devices[message.device], message) {
             s.report.sent += 1
             parts.knobs.sent(message, now_ms)
         } else {
@@ -318,7 +344,7 @@ priv fn surface_send_screens(mut s: SurfaceState, mut parts: SurfaceParts, view:
     let broken = failed.clone()
     for message in parts.screens.feedback(view, now_ms) {
         if broken.contains(message.device) { continue }
-        if surface_send(s.sockets, parts.desk.layout.devices[message.device].link, message) { s.report.sent += 1 } else {
+        if surface_send(s.sockets, parts.desk.layout.devices[message.device], message) { s.report.sent += 1 } else {
             s.report.unsent += 1
             broken.push(message.device)
         }
@@ -349,7 +375,7 @@ priv fn surface_dark(mut s: SurfaceState, desk: freemix.automation.SurfaceDesk, 
     for message in screens.dark() { all.push(message.clone()) }
     for message in all {
         if failed.contains(message.device) { continue }
-        if surface_send(s.sockets, desk.layout.devices[message.device].link, message) {
+        if surface_send(s.sockets, desk.layout.devices[message.device], message) {
             s.report.sent += 1
         } else {
             s.report.unsent += 1

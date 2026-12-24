@@ -15,7 +15,8 @@ priv fn refusal_response(refusal: PairRefusal) -> http.Response {
         .BadRequest => json(400, "{\"error\":\"bad_request\"}"),
         .Invalid => json(401, "{\"error\":\"invalid\"}"),
         .Expired => json(410, "{\"error\":\"expired\"}"),
-        .RateLimited { retry_after_s } => json(429, "{\"error\":\"rate_limited\",\"retry_after_s\":${retry_after_s}}")
+        .RateLimited { retry_after_s, everyone } => json(429,
+            "{\"error\":\"rate_limited\",\"limit\":\"${if everyone { "everyone" } else { "address" }}\",\"retry_after_s\":${retry_after_s}}")
             .with_header("Retry-After", "${retry_after_s}"),
         .Unavailable => json(503, "{\"error\":\"unavailable\"}"),
     }

@@ -4,7 +4,7 @@ namespace freemix.model
 /// longer shows it: the newest scene may be gone. A late command, a retry or
 /// a saved reference naming a removed thing must never reach a new one, also
 /// after a restart. Zero says nothing.
-@derive(Copy, Eq, Show, std.Default, std.Json)
+@derive(Eq, Show, std.Default, std.Json)
 pub struct IdMarks {
     pub scene: u64 = 0
     pub grade: u64 = 0
@@ -12,4 +12,31 @@ pub struct IdMarks {
     /// The newest undoable edit. Its undo step ends with the process, its
     /// number is not used again.
     pub edit: u64 = 0
+    /// Every input number ever used, those of now among them. Clients pick
+    /// these numbers, so gaps are allowed, but none is used twice.
+    @std.Json(omit_empty: true) pub inputs: Vec<IdSpan> = []
+    @std.Json(omit_empty: true) pub rules: Vec<IdSpan> = []
+    /// Layers of a scene, by the scene's number.
+    @std.Json(omit_empty: true) pub layers: Vec<OwnedIds> = []
+    /// Items of a media list, by the input's number.
+    @std.Json(omit_empty: true) pub items: Vec<OwnedTop> = []
+}
+
+/// All numbers from `from` to `to`, both included.
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub struct IdSpan {
+    pub from: u64 = 0
+    pub to: u64 = 0
+}
+
+@derive(Eq, Show, std.Default, std.Json)
+pub struct OwnedIds {
+    pub owner: u64 = 0
+    pub used: Vec<IdSpan> = []
+}
+
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub struct OwnedTop {
+    pub owner: u64 = 0
+    pub top: u64 = 0
 }

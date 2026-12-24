@@ -1,0 +1,148 @@
+namespace freemix.timecode_ltc
+
+// Hostile input: valid samples, damaged in ways a fixed seed repeats. Each
+// case must end with a value or a typed refusal, within a bound on what it
+// allocates (everything a case allocates, not only what it keeps) and on time.
+
+priv const HZ_CASE_NS: u64 = 4_000_000_000
+
+priv struct HzMeter { state: u64, began: u64 = 0, bytes: u64 = 0, cases: u64 = 0, taken: u64 = 0, most: u64 = 0, slowest: u64 = 0 }
+
+priv fn hz_next(mut m: HzMeter, below: u64) -> u64 {
+    m.state = m.state ^ (m.state << 13)
+    m.state = m.state ^ (m.state >> 7)
+    m.state = m.state ^ (m.state << 17)
+    if below == 0 { 0 } else { (m.state >> 11) % below }
+}
+
+priv fn hz_begin(mut m: HzMeter) {
+    m.bytes = std.perf.heap_bytes()
+    m.began = std.perf.now_ns()
+}
+
+priv fn hz_end(mut m: HzMeter, taken: bool, allowed: u64) needs { std.test.Asserts } {
+    let used = std.perf.heap_bytes().saturating_sub(m.bytes)
+    let ns = std.perf.now_ns() - m.began
+    m.cases += 1
+    if taken { m.taken += 1 }
+    m.most = std.num.max<u64>(m.most, used)
+    m.slowest = std.num.max<u64>(m.slowest, ns)
+    if used > allowed { std.test.fail_msg("case ${m.cases} allocated ${used} bytes, over ${allowed}") }
+    if ns > HZ_CASE_NS { std.test.fail_msg("case ${m.cases} took ${ns / 1_000_000} ms") }
+}
+
+/// Both outcomes must be common, or the damage tests nothing.
+priv fn hz_done(m: HzMeter, least: u64, below: u64) needs { std.test.Asserts } {
+    if m.taken <= least || m.taken >= below {
+        std.test.fail_msg("${m.taken} of ${m.cases} taken, not ${least} to ${below}; most ${m.most} bytes, slowest ${m.slowest / 1_000} us")
+    }
+}
+
+/// Bit flips, boundary numbers of every width in both byte orders, cuts,
+/// repeats, removals and moved blocks. Damage starts at `from`.
+priv fn hz_bend(mut m: HzMeter, whole: [u8], from: u64 = 0) -> Vec<u8> {
+    let out = whole.to_vec()
+    for _ in 0..1 + hz_next(mut m, 4) {
+        if out.len() <= from { return out }
+        let at = from + hz_next(mut m, out.len() - from)
+        match hz_next(mut m, 8) {
+            0 => out[at] = out[at] ^ (1u8 << hz_next(mut m, 8).to_u8()),
+            1 => out[at] = hz_next(mut m, 256).to_u8(),
+            2 => {
+                let edge = [0u8, 0xff, 0x7f, 0x80, 1][hz_next(mut m, 5)]
+                let rest = [0u8, 0xff][hz_next(mut m, 2)]
+                let width = [1u64, 2, 3, 4, 8][hz_next(mut m, 5)]
+                let back = hz_next(mut m, 2) == 0
+                for k in 0..width { if at + k < out.len() { out[at + k] = if k == (if back { width - 1 } else { 0 }) { edge } else { rest } } }
+            },
+            3 => out.truncate(at),
+            4 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 64), out.len() - at)
+                let again = out[at..at + count].to_vec()
+                let made = out[0..at].to_vec()
+                made.push_bytes(again.view_of())
+                made.push_bytes(out[at..out.len()])
+                out = made
+            },
+            5 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 16), out.len() - at)
+                let made = out[0..at].to_vec()
+                made.push_bytes(out[at + count..out.len()])
+                out = made
+            },
+            6 => {
+                let to = from + hz_next(mut m, out.len() - from)
+                let count = std.num.min<u64>(1 + hz_next(mut m, 32), out.len() - std.num.max<u64>(at, to))
+                for k in 0..count { out[to + k] = out[at + k] }
+            },
+            _ => { for k in 0..std.num.min<u64>(4, out.len() - at) { out[at + k] = hz_next(mut m, 256).to_u8() } },
+        }
+    }
+    out
+}
+
+/// The same for text: numbers become extreme ones, and pieces of `words` go
+/// in between. Always valid UTF-8.
+priv fn hz_text(mut m: HzMeter, whole: str, words: [str]) -> str {
+    let out = whole.clone()
+    for _ in 0..1 + hz_next(mut m, 3) {
+        if out.is_empty() { return out }
+        let at = hz_next(mut m, out.len())
+        let end = at
+        if hz_next(mut m, 3) != 0 {
+            // The next number, whole.
+            while at < out.len() && !(out.byte(at) >= '0' && out.byte(at) <= '9') { at += 1 }
+            end = at
+            while end < out.len() && out.byte(end) >= '0' && out.byte(end) <= '9' { end += 1 }
+        } else if hz_next(mut m, 2) == 0 { end = std.num.min<u64>(at + hz_next(mut m, 24), out.len()) }
+        while at > 0 && at < out.len() && out.byte(at) & 0xc0 == 0x80 { at -= 1 }
+        while end < out.len() && out.byte(end) & 0xc0 == 0x80 { end += 1 }
+        let word = words[hz_next(mut m, words.len)].clone()
+        out = "${out[0..at]}${word}${out[end..out.len()]}"
+    }
+    out
+}
+
+test "hostile: 30000 damaged MIDI timecode streams give places that exist or none" {
+    let m = HzMeter { state: 0x5eed_0b01 }
+    let clean: Vec<u8> = mtc_full(tt("23:59:59:24"), 25).to_vec()
+    for piece in 0..16u64 { clean.push_bytes(mtc_quarter(tt("10:59:59;29"), 30, piece)) }
+    let d = MtcDecoder.new()
+    for round in 0..30_000u64 {
+        let bytes = hz_bend(mut m, clean.view_of())
+        let out: Vec<MtcRead> = []
+        hz_begin(mut m)
+        d.push(bytes.view_of(), mut out)
+        hz_end(mut m, out.len() > 1, 64 * 1024)
+        assert d.held.len() <= 9
+        for r in out { assert ltc_number(r.timecode, r.count).is_some() }
+    }
+    hz_done(m, 1_000, 30_000)
+}
+
+test "hostile: 10000 pieces of damaged LTC sound, NaN and infinity among them, stay bounded and quick" {
+    let m = HzMeter { state: 0x5eed_0b02 }
+    let clean = sound("10:00:00:00", 25, 25, 1, 48_000, 3, 0.5)
+    let odd: [f32; 8] = [std.f32.from_bits(0x7fc0_0000), std.f32.from_bits(0x7f80_0000), std.f32.from_bits(0xff80_0000), 1.0, -1.0, 0.0, 99.0, -99.0]
+    let d = LtcDecoder.new(48_000)
+    for round in 0..10_000u64 {
+        let s = clean.clone()
+        for _ in 0..1 + hz_next(mut m, 6) {
+            let at = hz_next(mut m, s.len())
+            let run = std.num.min(hz_next(mut m, 900) + 1, s.len() - at)
+            let kind = hz_next(mut m, 4)
+            let level = odd[hz_next(mut m, 8)]
+            for k in 0..run { s[at + k] = match kind { 0 => level, 1 => s[at + k] * 0.02, 2 => if k % 2 == 0 { level } else { -level }, _ => (hz_next(mut m, 2_000).to_f32() - 1_000.0) / 1_000.0 } }
+        }
+        let from = hz_next(mut m, s.len() / 2)
+        // Now and then a long silence, after which the length of a bit is unknown.
+        if round % 500 == 0 { s = Vec.filled(200_000, 0.0f32) }
+        let channels = 1 + round % 3
+        let out: Vec<LtcRead> = []
+        hz_begin(mut m)
+        d.push(s.view_of()[from..], channels, round % channels, mut out)
+        hz_end(mut m, !out.is_empty(), 64 * 1024 * 1024)
+        assert d.wait.len() <= 65_536 && d.starts.len() <= 80 && d.steps.len() <= 64
+    }
+    hz_done(m, 100, 10_000)
+}

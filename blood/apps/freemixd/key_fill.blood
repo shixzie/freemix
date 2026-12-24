@@ -35,6 +35,16 @@ pub layer KeyFillPictures.Cpu: KeyFillPictures {
     }
 }
 
+/// A pair in the format of `options`, drawn in light on this thread.
+priv fn deep_pair_here(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    frames: [freemix.render.SourceFrame], input: freemix.types.InputId, look: freemix.live_video.KeyFillLook, options: freemix.live_video.FloatOptions)
+    -> freemix.live_video.KeyFillPair fails { freemix.live_video.VideoError } {
+    let d = project.settings.video.dims
+    provide { freemix.live_video.Bands.Inline } {
+        freemix.live_video.render_key_fill_deep(mut cache, show, project, frames, input, look, d.width, d.height, options)?
+    }
+}
+
 /// `Local` with a Metal device, `Cpu` without one.
 pub layer KeyFillPictures.Auto: KeyFillPictures needs { freemix.metal.MetalCompositor } {
     fn pair(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
@@ -200,16 +210,19 @@ priv fn kf_picture_fault(error: freemix.live_video.VideoError) -> str {
 }
 
 priv fn kf_draw(mut desk: KeyFillDesk, mut video: freemix.live_video.Cache, show: freemix.engine.ShowState,
-    p: freemix.model.Project, frames: [freemix.render.SourceFrame])
-    -> freemix.live_video.KeyFillPair needs { KeyFillPictures } fails { freemix.live_video.VideoError } {
+    p: freemix.model.Project, mut frames: Vec<freemix.render.SourceFrame>)
+    -> freemix.live_video.KeyFillPair needs { KeyFillPictures, PictureRenderer } fails { freemix.live_video.VideoError } {
     let .Some(plan) = desk.plan else { fail freemix.live_video.VideoError.MissingBus }
+    let options: Option<freemix.live_video.FloatOptions> =
+        if plan.fill.deep is .Some(sink) { .Some(freemix.live_video.deep_options(deep_color(sink))) } else { .None }
     desk.source_fault = .None
     if kf_bound(show, p, plan.source, plan.source_held) != .Some(desk.generation) { desk.source_fault = .Some("source_missing") }
     if plan.matte is .Some(matte) && kf_bound(show, p, matte, plan.matte_held) is .None { desk.source_fault = .Some("matte_missing") }
     if desk.source_fault is .None {
         let rasters = desk.rasters.take() ?? freemix.live_video.Cache.new()
         video.swap_rasters(mut rasters)
-        let drawn = try KeyFillPictures.pair(mut video, show, p, frames, plan.source.input, plan.look)
+        let drawn = if options is .Some(ten) { try PictureRenderer.key_fill(mut video, show, p, mut frames, plan.source.input, plan.look, ten) }
+            else { try KeyFillPictures.pair(mut video, show, p, frames, plan.source.input, plan.look) }
         video.swap_rasters(mut rasters)
         desk.rasters = .Some(move rasters)
         match drawn {
@@ -219,6 +232,7 @@ priv fn kf_draw(mut desk: KeyFillDesk, mut video: freemix.live_video.Cache, show
     }
     desk.gaps += 1
     let d = p.settings.video.dims
+    if options is .Some(ten) { return freemix.live_video.clear_key_fill_deep(show, plan.look, desk.generation, d.width, d.height, ten)? }
     freemix.live_video.clear_key_fill(show, plan.look, desk.generation, d.width, d.height)?
 }
 
@@ -228,15 +242,15 @@ priv fn kf_draw(mut desk: KeyFillDesk, mut video: freemix.live_video.Cache, show
 /// pumps, and holds no picture afterwards.
 priv fn feed_key_fill(
     mut desk: KeyFillDesk, mut video: freemix.live_video.Cache, show: freemix.engine.ShowState,
-    p: freemix.model.Project, frames: [freemix.render.SourceFrame], master: [f32], now_ms: u64,
-) needs { freemix.live_sink.Sinks, KeyFillPictures } {
+    p: freemix.model.Project, mut frames: Vec<freemix.render.SourceFrame>, master: [f32], now_ms: u64,
+) needs { freemix.live_sink.Sinks, KeyFillPictures, PictureRenderer } {
     if desk.plan is .None { return }
     revoke_key_fill(mut desk, show, now_ms)
     start_key_fill(mut desk, show, p, now_ms)
     if desk.stopping || desk.sink is .None { return }
     if desk.frame is .Some(old) && show.current_frame <= old { return }
     desk.frame = .Some(show.current_frame)
-    let drawn = try kf_draw(mut desk, mut video, show, p, frames)
+    let drawn = try kf_draw(mut desk, mut video, show, p, mut frames)
     let .Some(s) = desk.sink.take() else { return }
     match drawn {
         .Ok(pair) => {

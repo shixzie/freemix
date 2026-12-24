@@ -550,6 +550,79 @@ test "omt peer: discovery lists sources but only an approval can choose one" {
     } }
 }
 
+priv fn pin_view(pin: OmtApproval, rows: Vec<OmtAddress>) -> (bool, bool) { (pin.resolve(rows).is_some(), pin.elsewhere(rows)) }
+
+test "omt peer: a pinned name is taken only from its own address and port, and another sender of it is named" {
+    let pin = OmtApproval { ip: sim_ip(2), port: .Some(6_410), name: .Some("cam (One)") }
+    let own = OmtAddress { name: "cam (One)", port: 6_410, addresses: ["::ffff:192.168.1.2"], removed: false }
+    assert pin_view(pin, []) == (false, false) && pin_view(pin, [own.clone()]) == (true, false)
+    // The same port after another program took it.
+    assert pin_view(pin, [OmtAddress { name: "cam (Two)", ..own.clone() }]) == (false, false)
+    // The same name on another port of the machine, and on another machine.
+    let moved = OmtAddress { port: 6_411, ..own.clone() }
+    let other = OmtAddress { addresses: ["192.168.1.66"], ..own.clone() }
+    assert pin_view(pin, [moved.clone()]) == (false, true) && pin_view(pin, [other.clone()]) == (false, true)
+    assert pin_view(pin, [other.clone(), own.clone()]) == (true, true)
+    // The directory keeps both, whoever comes or goes first.
+    let d = OmtDirectory.new(std.sys.SocketAddr.from_ip(sim_ip(3), OMT_DISCOVERY_PORT), OmtRetry {})?
+    omt_directory_note(mut d, own)
+    omt_directory_note(mut d, other)
+    assert d.sources().len() == 2 && pin_view(pin, d.sources()) == (true, true)
+    omt_directory_note(mut d, moved)
+    assert d.sources().len() == 2 && pin_view(pin, d.sources()) == (false, true)
+    omt_directory_note(mut d, own)
+    omt_directory_note(mut d, OmtAddress { removed: true, ..own.clone() })
+    assert d.sources().len() <= 1 && !pin_view(pin, d.sources()).0
+}
+
+test "omt peer: a hub finds a name once, and never dials another sender that uses it later" {
+    provide { SimWire.Memory } { provide { SimLink } {
+        let door = OmtLink.listen(std.sys.SocketAddr.from_ip(sim_ip(3), OMT_DISCOVERY_PORT))?
+        let own_door = OmtLink.listen(std.sys.SocketAddr.from_ip(sim_ip(2), 6_410))?
+        let h = OmtHub.new()
+        assert h.place("cam (One)") == .NoServer
+        h.discover(std.sys.SocketAddr.from_ip(sim_ip(3), OMT_DISCOVERY_PORT))?
+        assert h.place("cam (One)") == .Asking
+        for now in 0..4 { h.pump(now) }
+        let .Some(server) = OmtLink.accept(door)? else { assert false; return }
+        assert h.place("cam (One)") == .Missing
+        let own = OmtAddress { name: "cam (One)", port: 6_410, addresses: ["192.168.1.2"], removed: false }
+        sim_say(server.id, own.to_xml())?
+        h.pump(5)
+        let .At { address } = h.place("cam (One)") else { assert false; return }
+        assert address == std.sys.SocketAddr.from_ip(sim_ip(2), 6_410)
+        h.receive(7, OmtApproval { ip: address.ip(), port: .Some(address.port()), name: .Some("cam (One)") }, OmtIntakeConfig {})?
+        for now in 6..10 { h.pump(now) }
+        let .Some(link) = OmtLink.accept(own_door)? else { assert false; return }
+        assert h.input_status(7) is .Some(s) && s.link.phase == .Connected && !s.link.elsewhere
+        // Another machine announces the name while the first is there: said, not followed.
+        sim_say(server.id, OmtAddress { addresses: ["192.168.1.4"], ..own.clone() }.to_xml())?
+        for now in 10..14 { h.pump(now) }
+        assert h.input_status(7) is .Some(s) && s.link.phase == .Connected && s.link.elsewhere && h.place("cam (One)") == .Several
+        // The first leaves. Only the other is listed now, for a long time,
+        // however often the list is asked for again.
+        sim_say(server.id, OmtAddress { removed: true, ..own.clone() }.to_xml())?
+        h.pump(14)
+        OmtLink.close(link.id)
+        let asked = 0u64
+        let last = server.id
+        for now in 15..600 {
+            h.pump(now * 100)
+            if OmtLink.accept(door)? is .Some(again) { last = again.id; asked += 1; sim_say(last, OmtAddress { addresses: ["192.168.1.4"], ..own.clone() }.to_xml())? }
+            // Every dial to port 6410 of any machine would arrive here.
+            assert OmtLink.accept(own_door)? is .None
+        }
+        assert asked > 0
+        assert h.input_status(7) is .Some(s) && s.link.phase == .Waiting && s.link.elsewhere
+        // It comes back where it was, and is taken again.
+        sim_say(last, own.to_xml())?
+        for now in 60_000..60_010 { h.pump(now) }
+        assert OmtLink.accept(own_door)? is .Some(_)
+        assert h.input_status(7) is .Some(s) && s.link.phase == .Connected
+        h.close()
+    } }
+}
+
 test "omt peer: pictures and sound convert without losing alpha or order" {
     let format = freemix.types.VideoFormat {
         dims: freemix.types.VideoDimensions { width: 2, height: 1 }, rate: freemix.types.FPS_5994, pixel: .Rgba8,

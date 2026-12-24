@@ -61,14 +61,14 @@ pub fn LtcDecoder.swing(d: LtcDecoder) -> f64 { d.high - d.low }
 /// Takes one channel of interleaved sound and adds each frame that it completes.
 pub fn LtcDecoder.push(mut d: LtcDecoder, samples: [f32], channels: u64, channel: u64, mut out: Vec<LtcRead>) {
     if channels == 0 || channel >= channels { return }
-    let fade = 1.0 / (4.0 * std.f64.max(d.bit, 4.0))
     for i in 0..samples.len / channels {
         let x = samples[i * channels + channel].to_f64()
         // Not a number: treat it as silence, so that it cannot stay in the levels.
         if !(x > -100.0 && x < 100.0) { x = 0.0 }
-        let swing = d.high - d.low
-        d.high = std.f64.max(x, d.high - swing * fade)
-        d.low = std.f64.min(x, d.low + swing * fade)
+        // Anew for every sample: the pieces the sound comes in must not matter.
+        let fade = (d.high - d.low) / (4.0 * std.f64.max(d.bit, 4.0))
+        d.high = std.f64.max(x, d.high - fade)
+        d.low = std.f64.min(x, d.low + fade)
         let sure = d.look(x, d.at, false, mut out)
         d.at += 1
         // Every bit begins with a step. Without one the sound became quieter at once.

@@ -23,6 +23,9 @@ pub struct ProviderTarget {
     priv database: bool = false
 }
 
+/// Its rows are kept by the caller: [[ProviderIo]] cannot read them.
+pub fn ProviderTarget.is_local(target: ProviderTarget) -> bool { target.origin is .Local { .. } }
+
 pub shareable service ProviderIo {
     fn read(target: ProviderTarget) -> Vec<u8> fails { ProviderFault }
 }
@@ -58,7 +61,7 @@ pub layer ProviderIo.Live: ProviderIo needs { std.sys.Fs, http.Client, ProviderS
                 body
             }
             // [[ProviderIo.WithPeers]] reads databases; the rest arrives by itself.
-            .Postgres { .. } | .Push { .. } | .Stream { .. } => fail ProviderFault.Denied
+            .Local { .. } | .Postgres { .. } | .MySql { .. } | .Push { .. } | .Stream { .. } => fail ProviderFault.Denied
         }
     }
 }

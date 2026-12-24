@@ -48,6 +48,8 @@ Package {
             // PipeWire and the desktop portal (pipewire_sys.blood): descriptors, shared memory and eventfds.
             "recvmsg", "sendmsg", "mmap", "munmap", "memfd_create", "ftruncate", "fstat", "poll", "read", "write",
             "eventfd", "close", "memcpy", "syscall",
+            // Cameras (v4l2_door.blood).
+            "open", "ioctl",
         ]
         macos: Link { frameworks: ["CoreGraphics", "CoreFoundation", "Foundation", "CoreMedia", "CoreVideo", "Accelerate", "AudioToolbox", "CoreAudio"] }
     }

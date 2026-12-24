@@ -42,3 +42,27 @@ test "grade keys: lift that would pass gain between two keys stops there" {
     let slope = wheels.cdl().slope
     for s in slope { assert s >= 0.0 && s < 1.0e-6 }
 }
+
+test "grade keys: every point of a curve has a name, limits and one place, and a grade between two keys is valid" {
+    let depth = GradeDepth { curves: .Some(GradeCurveSet { master: grade_curve("0,0 4000,3000 10000,10000"), blue: grade_curve("0,500 10000,9000") }),
+        hues: .Some(GradeHueCurves { hue_hue: grade_hue_curve("0,0 1200,300"), luma_saturation: grade_hue_curve("0,-1000 2000,0 9000,5") }) }
+    let base = GradeKeyed { basic: [0, 1_000, 1_000, 6_500, 0], depth: .Some(depth) }
+    let there: u64 = 0
+    for i in GRADE_KEY_COUNT..GRADE_KEY_ALL {
+        assert grade_key_index(grade_key_name(i)) == .Some(i)
+        let (low, high) = grade_key_limits(i)
+        for (asked, held) in [(low, low), (high, high), (low - 1, low), (high + 1, high)] {
+            let next = base
+            next.set(i, asked)
+            if base.value(i).is_none() { assert next == base; continue }
+            assert next.value(i) == .Some(held)
+            for j in 0..GRADE_KEY_ALL { if j != i { assert next.value(j) == base.value(j) } }
+            if next.settled().depth is .Some(own) { own.validate()? }
+        }
+        if base.value(i).is_some() { there += 1 }
+    }
+    assert there == 10 && grade_curve_keys(depth.curves, depth.hues).len() == 10 && grade_curve_keys(.None, .None).is_empty()
+    assert grade_key_name(23) == "grade_curve_master_1" && grade_key_name(134) == "grade_luma_saturation_16" && grade_key_index("grade_curve_red_3") == .Some(41)
+    for bad in ["grade_curve_red", "grade_curve_red_0", "grade_curve_red_17", "grade_curve_red_03", "grade_hue_1", "grade_curve_luma_1"] { assert grade_key_index(bad).is_none() }
+    assert grade_key_between(24, 0, 1_000, 0.5) == 500.0
+}

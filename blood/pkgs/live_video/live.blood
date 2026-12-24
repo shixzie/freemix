@@ -51,6 +51,8 @@ pub struct Cache {
     priv grades: freemix.render.CompiledGradeCache
     /// Tables of LUTs, and of grades with wheels, curves or a LUT.
     pub luts: GradeLuts = GradeLuts {}
+    /// The coverage of garbage mattes, for the linear renderer.
+    pub covers: MatteCovers = MatteCovers {}
     priv bars: Option<freemix.types.RawVideo>
     priv generated: Vec<GeneratedPicture> = []
     priv remaining: u64

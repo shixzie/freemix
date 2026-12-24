@@ -7,7 +7,7 @@
 need python3 ffmpeg ffprobe
 need_binary freemixd
 need_binary freemix-cli
-# OpenColorIO is a second opinion on the CDL where Debian has it.
+# OpenColorIO is a second opinion on the CDL. Without it the run fails, unless GRADE_OCIO=0 leaves it out.
 if [ "${GRADE_OCIO:-1}" = 1 ] && command -v apt-get >/dev/null 2>&1 && ! /usr/bin/python3 -c 'import PyOpenColorIO' 2>/dev/null; then
     { apt-get -o DPkg::Lock::Timeout=180 update -qq; for p in python3-pyopencolorio python3-opencolorio; do
         DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 install -y -qq --no-install-recommends $p && break; done; } >"$FM_WORK/apt.log" 2>&1 || true

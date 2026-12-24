@@ -1,0 +1,140 @@
+namespace freemix.protocol
+
+// Telephone calls of a daemon that runs with `--sip-listen` (IN-029). For native sessions only.
+// Nothing here moves the project revision: a call belongs to the moment, not to the show.
+
+pub const MAX_PHONE_CALLS: u64 = 64
+pub const MAX_PHONE_EVENTS: u64 = 128
+pub const MAX_PHONE_TARGET: u64 = 200
+pub const MAX_PHONE_DIGITS: u64 = 32
+pub const MAX_PHONE_KEY: u64 = 96
+priv const MAX_PHONE_TEXT: u64 = 320
+
+@derive(Eq, Show, std.Json)
+pub enum PhoneAction {
+    /// The calls, and what happened after event number `after`.
+    Read { after: u64 }
+    /// Lets a waiting caller into the show, as admitting any guest does, and puts the voice on `input`.
+    Answer { call: u64, input: Option<u64> }
+    /// Refuses, cancels or ends, whichever it takes.
+    HangUp { call: u64 }
+    /// A held caller hears the show and is not heard.
+    Hold { call: u64, on: bool }
+    /// A number for the registrar, or `sip:who@address`.
+    Dial { target: str, input: Option<u64> }
+    /// Telephone keys into the call.
+    Press { call: u64, digits: str }
+}
+
+pub fn PhoneAction.changes(a: PhoneAction) -> bool { !(a is .Read { .. }) }
+
+@derive(Eq, Show, std.Json)
+pub struct PhoneRequest {
+    pub request_id: str
+    /// Every change has one. Asked again with the same key, it is answered and not done again.
+    pub key: Option<str> = .None
+    pub action: PhoneAction
+}
+
+/// Nothing vouches for `name` and `number`: they are what the other side said.
+@derive(Eq, Show, std.Json)
+pub struct PhoneCallRow {
+    pub call: u64
+    pub incoming: bool
+    /// ringing, dialling, ringing_there, answered or talking.
+    pub state: str
+    pub name: str
+    pub number: str
+    /// The caller dialled an invitation. Which one is not told.
+    pub invited: bool = false
+    /// The number the caller has among the guests.
+    pub guest: Option<u64> = .None
+    /// In the show, not in the waiting room.
+    pub live: bool = false
+    /// The input asked for: none, waiting, done or refused.
+    pub input: str = "none"
+    pub held: bool = false
+    pub held_there: bool = false
+    /// pcmu, pcma, opus, or empty before it is agreed.
+    pub codec: str = ""
+    pub age_ms: u64 = 0
+    pub received: u64 = 0
+    pub sent: u64 = 0
+    pub lost: i64 = 0
+    pub jitter_ms: u64 = 0
+    /// What the other side says it lost of ours, of 1000.
+    pub their_loss: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PhoneEventRow {
+    pub number: u64
+    pub age_ms: u64
+    /// incoming, ringing, talking, held_there, back_there, digit, ended, registered or register_failed.
+    pub event: str
+    pub call: Option<u64> = .None
+    /// The digit, or why it ended.
+    @std.Json(omit_empty: true) pub detail: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PhoneMessage {
+    pub server: ServerIdentity
+    pub request_id: str
+    /// none, trying, registered or failed.
+    pub registration: str
+    /// The last answer of the registrar when it failed.
+    pub registration_status: Option<u64> = .None
+    pub calls: Vec<PhoneCallRow> = []
+    /// Oldest first, and the number of the last there is.
+    pub events: Vec<PhoneEventRow> = []
+    pub last: u64 = 0
+    /// Messages from addresses that `--sip-allow` leaves out, and those that were not SIP.
+    pub refused: u64 = 0
+    pub malformed: u64 = 0
+    /// The call that a change was about.
+    pub call: Option<u64> = .None
+    /// The change was done earlier, under the same key.
+    pub repeated: bool = false
+}
+
+priv fn bad_phone(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid phone record" } }
+
+pub fn PhoneRequest.validate(req: PhoneRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    if req.action.changes() != req.key.is_some() { fail bad_phone("key") }
+    if req.key is .Some(key) && !valid_phone_key(key) { fail bad_phone("key") }
+    match req.action {
+        .Read { .. } => (),
+        .Answer { call, input } => if call == 0 || input == .Some(0) { fail bad_phone("call") },
+        .HangUp { call } | .Hold { call, .. } => if call == 0 { fail bad_phone("call") },
+        .Dial { target, input } => if input == .Some(0) || target.is_empty() || target.len() > MAX_PHONE_TARGET || !printable(target, MAX_PHONE_TARGET) { fail bad_phone("target") },
+        .Press { call, digits } => if call == 0 || !valid_phone_digits(digits) { fail bad_phone("digits") },
+    }
+}
+
+/// Letters, digits, dot, colon, underscore and hyphen.
+pub fn valid_phone_key(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_PHONE_KEY { return false }
+    for b in std.bytes.of_str(text) {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == ':' || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+pub fn valid_phone_digits(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_PHONE_DIGITS { return false }
+    for b in std.bytes.of_str(text) { if !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'D') || b == '*' || b == '#') { return false } }
+    true
+}
+
+pub fn PhoneMessage.validate(m: PhoneMessage) fails { WireError } {
+    validate_request_id(m.request_id)?
+    if !statistics_token(m.registration, 16) { fail bad_phone("registration") }
+    if m.calls.len() > MAX_PHONE_CALLS || m.events.len() > MAX_PHONE_EVENTS { fail bad_phone("calls") }
+    for c in m.calls {
+        if c.call == 0 || !statistics_token(c.state, 16) || !statistics_token(c.input, 16) || (!c.codec.is_empty() && !statistics_token(c.codec, 8)) ||
+            !printable(c.name, MAX_PHONE_TEXT) || !printable(c.number, MAX_PHONE_TEXT) { fail bad_phone("calls") }
+    }
+    for e in m.events { if !statistics_token(e.event, 20) || !printable(e.detail, 40) { fail bad_phone("events") } }
+}

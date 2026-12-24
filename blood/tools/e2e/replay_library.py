@@ -41,19 +41,29 @@ class Link:
         self.n += 1
         name = "lib-%d-%d" % (os.getpid(), id(self) % 100000 * 100000 + self.n)
         at = time.monotonic()
+        seen = []
         self.say("Command", {"protocol": self.version, "id": name, "idempotency_key": name, "expected_revision": None, "deadline_ms": None, "payload": payload})
         while True:
             t = self.line()
+            if "AudioMeters" not in t[:60] and "Heartbeat" not in t[:60]:
+                seen.append(t[:600])
+            if time.monotonic() - at > 20:
+                raise SystemExit(f"no result for {json.dumps(payload)[:200]}; since then came: " + "\n".join(seen[:4]))
+            if '"Error"' in t[:60]:
+                raise SystemExit(f"refused {json.dumps(payload)[:300]}: {t[:400]}")
             if t.startswith('{"kind":"command_result"') and name in t:
                 return time.monotonic() - at, json.loads(t)["result"]
 
     def ask(self, kind, answer, page):
         self.n += 1
         name = "ask-%d" % self.n
+        time.sleep(0.012)  # The daemon takes 100 requests a second.
         at = time.monotonic()
         self.say(kind, {"request_id": name, "page": page})
         while True:
             t = self.line()
+            if time.monotonic() - at > 20:
+                raise SystemExit(f"no {answer} came; the last line was {t[:300]}")
             if answer in t[:60] and name in t[:4000]:
                 return time.monotonic() - at, len(t), json.loads(t)["Server"]["0"][answer]["0"]
             if '"Error"' in t[:60]:
@@ -98,7 +108,7 @@ def main():
         d = rx.Daemon("library")
         link = Link(d)
         settings = link.events()[2]["settings"]
-        settings.update(sources=[{"value": 101}], retention_seconds=600)
+        settings.update(sources=[101], retention_seconds=600)
         _, r = link.do({"Replay": {"operation": {"Configure": {"settings": settings}}}})
         if "Accepted" not in r:
             raise SystemExit("replay takes no source: " + str(r))
@@ -118,14 +128,17 @@ def main():
             t, r = link.do({"Replay": {"operation": {"CaptureLast": {"seconds": 5}}}})
             if "Accepted" in r:
                 took.append(t)
+                if len(took) % 1000 == 0 or len(took) == 100:
+                    print(f"  {len(took)}: last hundred p50 {ms(took[-100:], .5):.2f} p99 {ms(took[-100:], .99):.2f} ms", flush=True)
             else:
                 refused.append(r)
                 if len(refused) > 20:
                     raise SystemExit("captures are refused: " + str(refused[-1]) + f" after {len(took)}")
         n = max(1, len(took) // 10)
-        first, last = took[:n], took[-n:]
-        print(f"  {len(took)} events in {time.time() - began:.0f} s; first tenth p50 {ms(first, .5):.2f} p99 {ms(first, .99):.2f} ms, last tenth p50 {ms(last, .5):.2f} p99 {ms(last, .99):.2f} ms")
-        check("adding an event takes as long in the large library as in the small one", ms(last, .5) < ms(first, .5) * 1.5 + 2, f"p50 {ms(first, .5):.2f} -> {ms(last, .5):.2f} ms")
+        first, last = took[n // 2:n // 2 + n], took[-n:]
+        print(f"  {len(took)} events in {time.time() - began:.0f} s, each waiting for the one before; the first hundred p50 {ms(took[:100], .5):.2f} ms, "
+              f"from {n // 2} on p50 {ms(first, .5):.2f} p99 {ms(first, .99):.2f} ms, the last {n} p50 {ms(last, .5):.2f} p99 {ms(last, .99):.2f} ms")
+        check("adding an event takes as long in the full library as in one of a twentieth", ms(last, .5) < ms(first, .5) * 1.25 and ms(last, .99) < 250, f"p50 {ms(first, .5):.2f} -> {ms(last, .5):.2f} ms")
         grown = resident(d.p.pid) - base
         print(f"  the daemon grew by {grown} MiB for {EVENTS} events, {grown * 1024 / EVENTS:.1f} KiB each")
         events, pages, sizes = every(link)
@@ -144,7 +157,7 @@ def main():
         _, r = link.do({"Reel": {"operation": "Undo"}})
         back, _, _ = every(link)
         check("one deleted from the middle goes and comes back as it was", len(now) == EVENTS - 1 and [e["id"] for e in back] == ids, r)
-        code, page = d.agent("replay.events", {"after": str(ids[4999 % len(ids)]), "limit": 2, "project": 1})
+        code, page = d.agent("replay.events", {"after": str(ids[4999 % len(ids)]), "limit": 2})
         text = json.dumps(page)
         check("an agent reads on from any event", code == 0 and str(ids[5000 % len(ids)]) in text and '"total": %d' % EVENTS in text, text[:300])
         log = [f for f in os.listdir(f"{d.dir}/store") if f.startswith("library-")]

@@ -44,6 +44,43 @@ priv fn glide_block(block: [f32], g: Ride, mut out: [f32]) {
     glide_side(block, g.from.right, g.to.right, 1, mut out)
 }
 
+/// How long a mute takes, in samples at 48 kHz: 5 ms, whatever the frame
+/// rate. A cut would click; a whole frame would let through up to 42 ms of what
+/// somebody just asked nobody to hear.
+pub const MUTE_FADE: u64 = 240
+
+priv fn is_cut(r: Ramp) -> bool { r.from != r.to && (r.from == 0.0 || r.to == 0.0) }
+
+/// Frame `f`'s gain of a mute, a send or a bus that closes or opens. From
+/// `MUTE_FADE` on it is exactly the end, so what is muted leaves no sample.
+@budget(max_heap_allocs: 0)
+priv fn cut_gain(r: Ramp, f: u64, frames: u64) -> f32 {
+    let length = std.num.min<u64>(MUTE_FADE, frames)
+    if f + 1 >= length { r.to } else { r.from + (r.to - r.from) * ((f + 1).to_f32() / length.to_f32()) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn apply_cut(mut block: [f32], r: Ramp) {
+    if !is_cut(r) { apply_ramp(mut block, r); return }
+    let frames = block.len() / 2
+    for f in 0..frames {
+        let g = cut_gain(r, f, frames)
+        block[2*f] *= g
+        block[2*f+1] *= g
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn accumulate_cut(block: [f32], r: Ramp, mut dest: [f32]) {
+    if !is_cut(r) { accumulate_ramp(block, r, mut dest); return }
+    let frames = block.len() / 2
+    for f in 0..frames {
+        let g = cut_gain(r, f, frames)
+        dest[2*f] += block[2*f] * g
+        dest[2*f+1] += block[2*f+1] * g
+    }
+}
+
 /// The same level on both sides, in place.
 @budget(max_heap_allocs: 0)
 priv fn glide_bus(mut block: [f32], g: Ramp) {
@@ -51,6 +88,7 @@ priv fn glide_bus(mut block: [f32], g: Ramp) {
         if g.to != 1.0 { freemix.audio.apply_gain_simd(mut block, g.to) }
         return
     }
+    if is_cut(g) { apply_cut(mut block, g); return }
     let frames = block.len() / 2
     let factor = glide_factor(g.from, g.to, frames)
     let step = (g.to.to_f64() - g.from.to_f64()) / frames.to_f64()
@@ -64,7 +102,7 @@ priv fn glide_bus(mut block: [f32], g: Ramp) {
 }
 
 /// Master and the aux buses: the level the last block ended on, and this
-/// one's. A mute is a level of zero, so it goes over one block both ways.
+/// one's. A mute is a level of zero.
 priv fn bus_glides(last: Option<[f32; 8]>, show: freemix.engine.ShowState) -> [Ramp; 8] {
     let to = bus_gains(show)
     let out: [Ramp; 8] = [Ramp {}; 8]

@@ -191,7 +191,7 @@ priv fn ir_pane_own(mut p: IrPane, mut v: ProducerDesk) needs { OutputKit } {
     }
 }
 
-priv fn ir_pane_turn(mut p: IrPane, mut m: IrMount, mut v: ProducerDesk, shown: bool, view: freemix.studio_admin.OutputView,
+priv fn ir_pane_turn(mut p: IrPane, mut m: IrMount, mut v: ProducerDesk, shown: bool, phones: bool, view: freemix.studio_admin.OutputView,
     jobs: std.sync.Channel<IrJob>, frames: std.sync.Channel<IrFrame>) needs { OutputKit, StudioWords } {
     if shown {
         ir_pane_collect(p, mut m.state, m.data)
@@ -199,7 +199,7 @@ priv fn ir_pane_turn(mut p: IrPane, mut m: IrMount, mut v: ProducerDesk, shown: 
         m.state.inputs = media_names(view)
         m.state.outputs = view.outputs.map { row => (row.id, row.name.clone()) }
     }
-    ir_mount_pull(mut m, shown, jobs, frames)
+    ir_mount_pull(mut m, shown || phones, jobs, frames)
     if shown {
         ir_own_follow(mut m.own, m.data, mut v)
         paint_ir(mut p, mut m, v)

@@ -192,42 +192,35 @@ test "rejects unauthenticated, oversized and stalled peers; bounds pending bytes
         }
         assert SessionIo.poll_once(2) == 1
         let excess = std.sys.Net.connect(addr, .None)?
-        // One too many is not served and not hung up on. It has its turn when
-        // the idle one has run out of time.
+        defer std.sys.Net.close_quiet(move excess)
+        // One too many is not served and not hung up on. It has its turn as
+        // soon as the idle one has had time to say who it is.
         for _ in 0..20 {
             assert SessionIo.poll_once(3) == 1
             std.sys.Clock.sleep(std.time.millis(1))
         }
-        assert SessionIo.poll_once(5_002) == 0
-        for _ in 0..250 {
-            if SessionIo.poll_once(5_002) == 1 { break }
-            std.sys.Clock.sleep(std.time.millis(1))
-        }
-        assert SessionIo.poll_once(5_002) == 1
-        std.sys.Net.close_quiet(move excess)
-        for _ in 0..250 {
-            if SessionIo.poll_once(5_002) == 0 { break }
-            std.sys.Clock.sleep(std.time.millis(1))
-        }
-        assert SessionIo.poll_once(5_002) == 0
+        assert closed_without_reply(idle, 2 + NAMELESS_MS)?
+        // Nobody waits any more, so a silent one keeps its place for a while.
+        assert SessionIo.poll_once(5_001 + NAMELESS_MS) == 1
+        assert SessionIo.poll_once(5_002 + NAMELESS_MS) == 0
         let eof = std.sys.Net.connect(addr, .None)?
         let sent = try send_text(eof, "Bearer operator\n")
         std.sys.Net.close_quiet(move eof)
         assert sent is .Ok(_)
         for _ in 0..250 {
-            if SessionIo.poll_once(5_003) == 0 { break }
+            if SessionIo.poll_once(5_003 + NAMELESS_MS) == 0 { break }
             std.sys.Clock.sleep(std.time.millis(1))
         }
-        assert SessionIo.poll_once(5_003) == 0
+        assert SessionIo.poll_once(5_003 + NAMELESS_MS) == 0
         assert freemix.server.SessionServer.session_count() == 0
         let slow = std.sys.Net.connect(addr, .None)?
         defer std.sys.Net.close_quiet(move slow)
         send_text(slow, "Bearer viewer\n${handshake}")?
         for _ in 0..250 {
-            if SessionIo.poll_once(5_004) == 0 && freemix.server.SessionServer.metrics().handshakes_total == 1 { break }
+            if SessionIo.poll_once(5_004 + NAMELESS_MS) == 0 && freemix.server.SessionServer.metrics().handshakes_total == 1 { break }
             std.sys.Clock.sleep(std.time.millis(1))
         }
-        assert SessionIo.poll_once(5_005) == 0
+        assert SessionIo.poll_once(5_005 + NAMELESS_MS) == 0
         assert freemix.server.SessionServer.session_count() == 0
         assert freemix.server.SessionServer.metrics().handshakes_total == 1
     }
@@ -416,5 +409,33 @@ test "a session over the limit is told when to come again, and an open one may a
         defer std.sys.Net.close_quiet(move stranger)
         send_text(stranger, "Bearer wrong\n")?
         assert closed_without_reply(stranger, 0)?
+    }
+}
+
+test "hostile: an unknown kind on a signed-in session is answered by its name, and the session goes on" {
+    let config = Config { ports: Ports { control: .Some(0) } }
+    provide {
+        std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(config),
+    } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let ports = SessionIo.open()?
+        defer SessionIo.close()
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        send_text(fd, "Bearer viewer\n${hello(.None)?}")?
+        assert collect(fd, 0, 2)?.len() == 2
+        // More of them than broken records would be forgiven.
+        for i in 0..12u64 {
+            let name = if i % 3 == 2 { std.text.repeat("K", 50_000) } else { "FutureRequest" }
+            send_text(fd, "{\"Client\":{\"0\":{\"${name}\":{\"0\":{\"request_id\":\"f-${i}\"}}}}}\n")?
+            let said = collect(fd, 0, 1)?
+            assert said.len() == 1 && said[0].len() < 1_000
+            assert freemix.protocol.decode_server_line(said[0])? is .Error(e) && e.error.code == "unsupported_message" && e.request_id == .Some("f-${i}")
+        }
+        send_text(fd, "{\"Client\":{\"0\":{\"SnapshotRequest\":{\"0\":{\"request_id\":\"look\",\"later\":1}}}}}\n")?
+        assert collect(fd, 0, 1)?[0].contains("\"Snapshot\"")
+        assert freemix.server.SessionServer.session_count() == 1
     }
 }

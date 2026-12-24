@@ -31,19 +31,29 @@ priv fn Rgb8.saturate(v: Rgb8, by: simd<f32, 8>) -> Rgb8 {
     Rgb8 { r: y + by * (v.r - y), g: y + by * (v.g - y), b: y + by * (v.b - y) }
 }
 
-/// `signed_gain` on eight lanes.
+/// `signed_gain` on eight lanes. `root` is the gain to the power of 1 / 2.4:
+/// between two values above the toe the powers of 2.4 and 1 / 2.4 cancel.
 @inline(always)
-priv fn lane_gain(v: simd<f32, 8>, gain: f32) -> simd<f32, 8> {
+priv fn lane_gain(v: simd<f32, 8>, gain: f32, root: f32) -> simd<f32, 8> {
     let a = lane_abs(v)
+    let fast = lane_fma(a + lanes(0.055), lanes(root), -0.055)
+    let high = std.simd.f32x8.min(a, fast) > lanes(0.040_45)
+    if std.simd.boolx8.all(high) { return lane_sign(fast, v) }
+    lane_sign(std.simd.f32x8.select(high, fast, lane_toe(a, gain)), v)
+}
+
+/// The same with both curves written out.
+@inline(never)
+priv fn lane_toe(a: simd<f32, 8>, gain: f32) -> simd<f32, 8> {
     let light = std.simd.f32x8.select(a <= lanes(0.040_45), a * lanes(1.0 / 12.92), lane_pow((a + lanes(0.055)) * lanes(1.0 / 1.055), 2.4)) * lanes(gain)
-    lane_sign(std.simd.f32x8.select(light <= lanes(0.003_130_8), light * lanes(12.92), lane_pow(light, 1.0 / 2.4) * lanes(1.055) - lanes(0.055)), v)
+    std.simd.f32x8.select(light <= lanes(0.003_130_8), light * lanes(12.92), lane_pow(light, 1.0 / 2.4) * lanes(1.055) - lanes(0.055))
 }
 
 /// The five basic values in light above white too.
 @inline @budget(max_heap_allocs: 0)
 fn CompiledGrade.lanes_basic(g: CompiledGrade, v: Rgb8) -> Rgb8 {
     let out = v
-    if g.gains_active { out = Rgb8 { r: lane_gain(v.r, g.gains[0]), g: lane_gain(v.g, g.gains[1]), b: lane_gain(v.b, g.gains[2]) } }
+    if g.gains_active { out = Rgb8 { r: lane_gain(v.r, g.gains[0], g.roots[0]), g: lane_gain(v.g, g.gains[1], g.roots[1]), b: lane_gain(v.b, g.gains[2], g.roots[2]) } }
     if g.contrast_active {
         let slope = lanes(g.contrast_slope)
         let pivot = lanes(g.contrast_pivot)

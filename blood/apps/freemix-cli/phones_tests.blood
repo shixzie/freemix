@@ -1,0 +1,107 @@
+namespace freemix_cli_main
+
+// The phone commands and agent methods over the daemon in memory, with the real codec.
+
+priv struct PhtState { asked: Vec<freemix.protocol.PhoneRequest> = [], half: str = "", out: str = "" }
+
+priv shareable service PhtDesk {
+    fn asked() -> Vec<freemix.protocol.PhoneRequest>
+    fn hears(bytes: [u8]) -> Vec<str>
+    fn says(max: u64) -> Vec<u8>
+}
+
+priv fn pht_answer(mut s: PhtState, req: freemix.protocol.PhoneRequest) -> str {
+    let repeated = req.key.is_some() && (s.asked.any { r => r.key == req.key })
+    s.asked.push(req.clone())
+    if req.action is .Dial { target, .. } && target == "9" { return pt_result(dt_refused(req.request_id, 5, "conflict", "every line is taken")) }
+    dt_line(.Phones(freemix.protocol.PhoneMessage { server: freemix.control.ControlConfig.default_server(), request_id: req.request_id.clone(), registration: "registered", last: 7, refused: 2, repeated,
+        call: if req.action.changes() { .Some(4) } else { .None },
+        calls: [freemix.protocol.PhoneCallRow { call: 4, incoming: true, state: "talking", name: "Ana \u{202e}x", number: "sip:ana@10.0.0.2", invited: true, guest: .Some(3), live: true, input: "done", codec: "pcma", age_ms: 61_000, received: 9 }].to_vec(),
+        events: [freemix.protocol.PhoneEventRow { number: 7, age_ms: 20, event: "digit", call: .Some(4), detail: "5" }].to_vec() }))
+}
+
+priv fn pht_hear(mut s: PhtState, text: str) -> Vec<str> {
+    s.half.push(text)
+    let others: Vec<str> = []
+    while (try s.half.find("\n")) is .Ok(at) {
+        let line = s.half[0..at + 1].clone()
+        s.half = s.half[at + 1..s.half.len()].clone()
+        if (try freemix.protocol.decode_client_line(line)) is .Ok(.PhoneRequest(req)) {
+            let answer = pht_answer(mut s, req)
+            s.out.push(answer)
+        } else { others.push(line) }
+    }
+    others
+}
+
+priv layer PhtMemory: PhtDesk {
+    let state: std.sync.Mutex<PhtState> = std.sync.Mutex.new(PhtState {})
+    fn asked() -> Vec<freemix.protocol.PhoneRequest> { state.with { s => s.asked.clone() } }
+    fn hears(bytes: [u8]) -> Vec<str> {
+        let text = std.text.from_utf8_lossy(bytes)
+        state.with { mut s => pht_hear(mut s, text) }
+    }
+    fn says(max: u64) -> Vec<u8> {
+        state.with { mut s =>
+            let whole = std.bytes.of_str(s.out)
+            let n = std.num.min<u64>(max, whole.len())
+            // Cut only between characters.
+            while n > 0 && n < whole.len() && whole[n] >= 128 && whole[n] < 192 { n -= 1 }
+            s.out = s.out[n..s.out.len()].clone()
+            whole[0..n].to_vec()
+        }
+    }
+}
+
+priv layer PhtLink: DtDaemon needs { DtDaemon, PhtDesk } {
+    fn hear(bytes: [u8]) { for line in PhtDesk.hears(bytes) { DtDaemon.hear(std.bytes.of_str(line)) } }
+    fn take(max: u64) -> Option<Vec<u8>> {
+        let own = PhtDesk.says(max)
+        if own.is_empty() { DtDaemon.take(max) } else { .Some(own) }
+    }
+    ..
+}
+
+test "phone calls: the remote grammar, its roles and what it refuses" {
+    assert remote_parsed("127.0.0.1:9 sip")?.action == .Phones { call: PhoneCall { action: .Read { after: 0 } } } && remote_parsed("127.0.0.1:9 sip list 7")?.action == .Phones { call: PhoneCall { action: .Read { after: 7 } } }
+    let answer = remote_parsed("127.0.0.1:9 sip answer 4 5 --key a-1 --json")?
+    assert answer.json && answer.action == .Phones { call: PhoneCall { action: .Answer { call: 4, input: .Some(5) }, key: .Some("a-1") } } && remote_role(answer.action) == .Operator
+    assert remote_role(remote_parsed("127.0.0.1:9 sip")?.action) == .Viewer
+    for (words, action) in [("answer 4", freemix.protocol.PhoneAction.Answer { call: 4, input: .None }), ("hold 4", .Hold { call: 4, on: true }), ("resume 4", .Hold { call: 4, on: false }), ("hangup 4", .HangUp { call: 4 }),
+        ("dial 200", .Dial { target: "200", input: .None }), ("dial sip:a@10.0.0.2 6", .Dial { target: "sip:a@10.0.0.2", input: .Some(6) }), ("press 4 1#", .Press { call: 4, digits: "1#" })] {
+        assert remote_parsed("127.0.0.1:9 sip ${words}")?.action == .Phones { call: PhoneCall { action: action.clone() } }
+    }
+    for bad in ["sip answer", "sip answer 0", "sip answer x", "sip hold", "sip dial", "sip press 4", "sip press 4 12x", "sip press 4 1 2", "sip call 4", "sip list --key a", "sip hangup 4 --expect 5", "sip hangup 4 5"] { assert remote_refused("127.0.0.1:9 ${bad}") }
+    assert remote_help().contains(PHONE_USAGE)
+}
+
+test "phone calls: the command lists and acts over the control session, each change with a key" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } { provide { DtMemory(dt_show()) } { provide { PhtMemory } { provide { PhtLink } { provide { DtNet } {
+        let listed = dt_run("sip")?
+        assert listed.exit_code == 0 && listed.stdout.contains("registration=registered refused=2") && listed.stdout.contains("call 4 in talking seconds=61 guest=3 in_show invited input=done codec=pcma")
+        assert !listed.stdout.contains("\u{202e}") && listed.stdout.contains("event 7 digit ms_ago=20 call=4 5\n")
+        assert dt_run("sip answer 4 5 --key one")?.stdout.contains("done call=4\n") && dt_run("sip answer 4 5 --key one")?.stdout.contains("done call=4 repeated\n")
+        let _ = dt_run("sip hangup 4")?
+        let refused = dt_run("sip dial 9")?
+        assert refused.exit_code == 1 && refused.stderr.contains("every line is taken")
+        let asked = PhtDesk.asked()
+        assert asked.len() == 5 && asked[0].key is .None && asked[1].key == .Some("one") && asked[3].key.is_some() && asked[3].key != asked[4].key
+    } } } } }
+}
+
+test "phone calls: agents read freely and act only with the calls grant and a retry key" {
+    let specs = agent_catalogue().filter { s => agent_phones_owns(s.path) }
+    assert specs.len() == 6 && specs.all { s => if s.path == "sip.list" { s.role == .Viewer && s.grant == "inspect" } else { s.role == .Operator && s.grant == "calls" && s.write && s.bind == .Run } }
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { provide { DtMemory(dt_show()) } { provide { PhtMemory } { provide { PhtLink } {
+        let page = agt_ok(agt_call("sip.list", "{}", "")?)?
+        assert agent_text(page, "last")? == "7" && !agent_text(page.get("calls")?.at(0)?, "name")?.contains("\u{202e}")
+        let _ = agt_err(agt_call("sip.answer", r#"{"project":"1","log":"log-1","call":"4","retryKey":"a"}"#, "station")?, "grant_required")?
+        for (path, bad) in [("sip.answer", r#"{"project":"1","log":"log-1","call":"4","retryKey":"a b"}"#), ("sip.press", r#"{"project":"1","log":"log-1","call":"4","digits":"x","retryKey":"a"}"#), ("sip.dial", r#"{"project":"1","log":"log-1","target":"","retryKey":"a"}"#)] {
+            let _ = agt_err(agt_call(path, bad, "calls")?, "invalid_argument")?
+        }
+        let _ = agt_err(agt_call("sip.hangup", r#"{"project":"1","log":"log-1","call":"4"}"#, "calls")?, "missing_field")?
+        let done = agt_ok(agt_call("sip.answer", r#"{"project":"1","log":"log-1","call":"4","input":"5","retryKey":"a"}"#, "calls")?)?
+        assert agent_text(done, "call")? == "4" && PhtDesk.asked()[1].action == .Answer { call: 4, input: .Some(5) } && PhtDesk.asked()[1].key.is_some()
+        let _ = agt_err(agt_call("sip.dial", r#"{"project":"1","log":"log-1","target":"9","retryKey":"b"}"#, "calls")?, "conflict")?
+    } } } }
+}

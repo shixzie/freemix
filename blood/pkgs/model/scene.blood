@@ -598,6 +598,8 @@ pub enum SceneLayerChange {
     Move { index: u64 = 0 }
     Add { index: u64 = 0, @std.Json(default: true) layer: Layer }
     Remove
+    /// Another picture in the same layer, which keeps its number, place, grade and animation.
+    Source { source: SourceRef }
 }
 
 impl std.Default for SceneLayerChange {
@@ -715,6 +717,13 @@ priv fn change_layer(
             let index = require_layer_index(scene, id)?
             let layer = scene.layers[index].clone()
             layer.matte = matte.clone()
+            check_scene_layer(layer.clone(), canvas.0, canvas.1)?
+            scene.layers[index] = layer
+        },
+        .Source { source } => {
+            let index = require_layer_index(scene, id)?
+            let layer = scene.layers[index].clone()
+            layer.source = source
             check_scene_layer(layer.clone(), canvas.0, canvas.1)?
             scene.layers[index] = layer
         },

@@ -70,6 +70,17 @@ class WebKit(Page):
     def seen(self):
         return self.safe("window.__log") or []
 
+    def take_keyboard(self):
+        """Every page is a window here, and the one opened last has the keyboard: no window manager gives it back."""
+        found = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", "MiniBrowser"], capture_output=True, text=True).stdout.split()
+        for one in found:
+            subprocess.run(["xdotool", "windowfocus", one], capture_output=True)
+            for _ in range(20):
+                if self.run("document.hasFocus()"):
+                    return
+                time.sleep(0.02)
+        raise Failed("none of %d windows gives the page the keyboard" % len(found))
+
     def press(self, css):
         x, y = self.spot(css)
         self.ask("POST", "/actions", {"actions": [{"type": "pointer", "id": "p", "parameters": {"pointerType": "mouse"}, "actions": [
@@ -100,7 +111,10 @@ class Shelf:
     def __init__(self, trust=None):
         self.open, self.version = [], "WebKitGTK"
         if trust:
-            raise Failed("trust the root in a mount namespace, as web_webkit.sh does")
+            if os.environ.get("FM_WEB_OWN_MOUNTS") != "1":
+                raise Failed("trust the root in a mount namespace, as web_webkit.sh does")
+            from web_daemon import NAME
+            globals()["trust"](trust, NAME)
 
     def context(self):
         return None

@@ -1,0 +1,28 @@
+namespace freemix.server
+
+priv layer PhonesFake: PhoneHost {
+    fn ask(server: freemix.protocol.ServerIdentity, caller: freemix.ingress.CallerContext, request: freemix.protocol.PhoneRequest)
+        -> Option<Result<freemix.protocol.PhoneMessage, PhoneRefusal>> {
+        if caller.web || (request.action.changes() && !(caller.role is .Admin | .Operator)) { .None }
+        else { .Some(.Ok(freemix.protocol.PhoneMessage { server: server.clone(), request_id: request.request_id.clone(), registration: "none" })) }
+    }
+}
+
+test "phone calls: every native role may read, only operators act, and no browser gets either" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } { provide { PhonesFake } {
+        for web in [false, true] {
+            for role in [freemix.protocol.Role.Admin, .Operator, .Graphics, .Audio, .Replay, .Viewer] {
+                let core = ready_core(test_config())?
+                let id = admit_and_activate(mut core, role, role, 0)?
+                core.sessions[0].web = web
+                let _ = take_outbound(mut core, id)
+                for action in [freemix.protocol.PhoneAction.Read { after: 0 }, .Answer { call: 1, input: .None }, .HangUp { call: 1 }, .Hold { call: 1, on: true }, .Dial { target: "1", input: .None }, .Press { call: 1, digits: "1" }] {
+                    let ok = !web && (!action.changes() || role is .Admin | .Operator)
+                    let ask: freemix.protocol.ClientMessage = .PhoneRequest(freemix.protocol.PhoneRequest { request_id: "q", key: if action.changes() { .Some("k") } else { .None }, action: action.clone() })
+                    assert (dispatch_managed_line(mut core, id, encode_client_or_fail(ask), 1).outcome == .Handled) == ok
+                    let _ = take_outbound(mut core, id)
+                }
+            }
+        }
+    } }
+}

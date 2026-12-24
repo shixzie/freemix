@@ -52,7 +52,12 @@ pub struct AudioBus {
     pub id: freemix.types.BusId = freemix.types.BusId { value: 1 }
     pub name: str = "Bus"
     pub sends: Vec<BusSend> = []
+    /// Processes the bus before its fader. A bus without any leaves this out.
+    @std.Json(omit_empty: true) pub dsp: Option<StripDsp> = .None
 }
+
+/// Buses of one project that may have processing.
+pub const MAX_AUDIO_BUS_RACKS: u64 = 8
 
 impl std.Default for AudioBus {
     fn default() -> Self { AudioBus { id: freemix.types.BusId { value: 1 }, name: "Bus", sends: [] } }

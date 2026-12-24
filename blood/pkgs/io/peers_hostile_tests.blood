@@ -1,0 +1,239 @@
+namespace freemix.io
+
+// Hostile input: valid samples, damaged in ways a fixed seed repeats. Each
+// case must end with a value or a typed refusal, within a bound on what it
+// allocates (everything a case allocates, not only what it keeps) and on time.
+
+priv const HZ_CASE_NS: u64 = 4_000_000_000
+
+priv struct HzMeter { state: u64, began: u64 = 0, bytes: u64 = 0, cases: u64 = 0, taken: u64 = 0, most: u64 = 0, slowest: u64 = 0 }
+
+priv fn hz_next(mut m: HzMeter, below: u64) -> u64 {
+    m.state = m.state ^ (m.state << 13)
+    m.state = m.state ^ (m.state >> 7)
+    m.state = m.state ^ (m.state << 17)
+    if below == 0 { 0 } else { (m.state >> 11) % below }
+}
+
+priv fn hz_begin(mut m: HzMeter) {
+    m.bytes = std.perf.heap_bytes()
+    m.began = std.perf.now_ns()
+}
+
+priv fn hz_end(mut m: HzMeter, taken: bool, allowed: u64) needs { std.test.Asserts } {
+    let used = std.perf.heap_bytes().saturating_sub(m.bytes)
+    let ns = std.perf.now_ns() - m.began
+    m.cases += 1
+    if taken { m.taken += 1 }
+    m.most = std.num.max<u64>(m.most, used)
+    m.slowest = std.num.max<u64>(m.slowest, ns)
+    if used > allowed { std.test.fail_msg("case ${m.cases} allocated ${used} bytes, over ${allowed}") }
+    if ns > HZ_CASE_NS { std.test.fail_msg("case ${m.cases} took ${ns / 1_000_000} ms") }
+}
+
+/// Both outcomes must be common, or the damage tests nothing.
+priv fn hz_done(m: HzMeter, least: u64, below: u64) needs { std.test.Asserts } {
+    if m.taken <= least || m.taken >= below {
+        std.test.fail_msg("${m.taken} of ${m.cases} taken, not ${least} to ${below}; most ${m.most} bytes, slowest ${m.slowest / 1_000} us")
+    }
+}
+
+/// Bit flips, boundary numbers of every width in both byte orders, cuts,
+/// repeats, removals and moved blocks. Damage starts at `from`.
+priv fn hz_bend(mut m: HzMeter, whole: [u8], from: u64 = 0) -> Vec<u8> {
+    let out = whole.to_vec()
+    for _ in 0..1 + hz_next(mut m, 4) {
+        if out.len() <= from { return out }
+        let at = from + hz_next(mut m, out.len() - from)
+        match hz_next(mut m, 8) {
+            0 => out[at] = out[at] ^ (1u8 << hz_next(mut m, 8).to_u8()),
+            1 => out[at] = hz_next(mut m, 256).to_u8(),
+            2 => {
+                let edge = [0u8, 0xff, 0x7f, 0x80, 1][hz_next(mut m, 5)]
+                let rest = [0u8, 0xff][hz_next(mut m, 2)]
+                let width = [1u64, 2, 3, 4, 8][hz_next(mut m, 5)]
+                let back = hz_next(mut m, 2) == 0
+                for k in 0..width { if at + k < out.len() { out[at + k] = if k == (if back { width - 1 } else { 0 }) { edge } else { rest } } }
+            },
+            3 => out.truncate(at),
+            4 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 64), out.len() - at)
+                let again = out[at..at + count].to_vec()
+                let made = out[0..at].to_vec()
+                made.push_bytes(again.view_of())
+                made.push_bytes(out[at..out.len()])
+                out = made
+            },
+            5 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 16), out.len() - at)
+                let made = out[0..at].to_vec()
+                made.push_bytes(out[at + count..out.len()])
+                out = made
+            },
+            6 => {
+                let to = from + hz_next(mut m, out.len() - from)
+                let count = std.num.min<u64>(1 + hz_next(mut m, 32), out.len() - std.num.max<u64>(at, to))
+                for k in 0..count { out[to + k] = out[at + k] }
+            },
+            _ => { for k in 0..std.num.min<u64>(4, out.len() - at) { out[at + k] = hz_next(mut m, 256).to_u8() } },
+        }
+    }
+    out
+}
+
+/// The same for text: numbers become extreme ones, and pieces of `words` go
+/// in between. Always valid UTF-8.
+priv fn hz_text(mut m: HzMeter, whole: str, words: [str]) -> str {
+    let out = whole.clone()
+    for _ in 0..1 + hz_next(mut m, 3) {
+        if out.is_empty() { return out }
+        let at = hz_next(mut m, out.len())
+        let end = at
+        if hz_next(mut m, 3) != 0 {
+            // The next number, whole.
+            while at < out.len() && !(out.byte(at) >= '0' && out.byte(at) <= '9') { at += 1 }
+            end = at
+            while end < out.len() && out.byte(end) >= '0' && out.byte(end) <= '9' { end += 1 }
+        } else if hz_next(mut m, 2) == 0 { end = std.num.min<u64>(at + hz_next(mut m, 24), out.len()) }
+        while at > 0 && at < out.len() && out.byte(at) & 0xc0 == 0x80 { at -= 1 }
+        while end < out.len() && out.byte(end) & 0xc0 == 0x80 { end += 1 }
+        let word = words[hz_next(mut m, words.len)].clone()
+        out = "${out[0..at]}${word}${out[end..out.len()]}"
+    }
+    out
+}
+
+test "hostile: 12000 damaged X11 servers end the capture or give a whole picture" {
+    let m = HzMeter { state: 0x5eed_0c01 }
+    let whole = x11t_setup()
+    let from = whole.len()
+    whole.push_bytes(x11t_reply(0, 1, [0x8a01], []))
+    whole.push_bytes(x11t_reply(0, 2, [4, 0], []))
+    let asked = whole.len()
+    whole.push_bytes(x11t_reply(1, 3, [0, 50u32 << 16 | 100], []))
+    whole.push_bytes(x11t_reply(0, 4, [72u32 << 16 | 113, 1u32 << 16 | 1, 1u32 << 16 | 2, 9], [10, 20, 30, 128]))
+    whole.push_bytes(x11t_reply(24, 5, [0x21], Vec.filled(16, 100u8)))
+    for round in 0..12_000u64 {
+        let bytes = hz_bend(mut m, whole.view_of(), if round % 3 == 0 { 0 } else if round % 3 == 1 { from } else { asked })
+        hz_begin(mut m)
+        let c = x11_client(0, 0x20_0000, X11Area { x: 10, y: 20, width: 2, height: 2 }, true, .None)
+        let ok = try {
+            let at: u64 = 0
+            while at < bytes.len() {
+                let end = std.num.min<u64>(bytes.len(), at + 61)
+                c.inbox.push_bytes(bytes[at..end])
+                c.advance()?
+                c.shoot()
+                c.advance()?
+                at = end
+            }
+            true
+        } catch { _ => false }
+        if c.picture is .Some(p) { assert p.len() == 16 }
+        hz_end(mut m, ok, 1024 * 1024)
+        let _ = x11_cookie(bytes, 0, "host")
+    }
+    hz_done(m, 200, 12_000)
+}
+
+test "hostile: 20000 damaged D-Bus messages are read or refused, and a portal's conversation ends or goes on" {
+    let m = HzMeter { state: 0x5eed_0c02 }
+    let rows: Vec<Vec<u8>> = []
+    for (_, text) in portal_conversation() { rows.push(pwt_hex(text)) }
+    for round in 0..20_000u64 {
+        let which = round % rows.len()
+        let bytes = hz_bend(mut m, rows[which].view_of())
+        hz_begin(mut m)
+        let q = DbusInbox { bytes: bytes.clone(), fds: [70, 71] }
+        let ok = try { while q.next()? is .Some(one) { for v in one.body { let _ = v.text(); let _ = v.entry("streams") } }; true } catch { _ => false }
+        hz_end(mut m, ok, 8 * 1024 * 1024)
+        if round % 10 == 0 {
+            let c = portal_client(0, dbt_wish())
+            let _ = try {
+                for i in 0..rows.len() {
+                    c.inbox.bytes.push_bytes(if i == which { bytes.clone() } else { rows[i].clone() })
+                    let spare: Vec<i32> = []
+                    c.advance(mut spare)?
+                }
+                true
+            } catch { _ => false }
+        }
+    }
+    hz_done(m, 1_000, 20_000)
+}
+
+test "hostile: 20000 damaged PipeWire messages and formats are read or refused" {
+    let m = HzMeter { state: 0x5eed_0c03 }
+    let rows: Vec<(u64, Vec<u8>)> = []
+    for (fds, text) in pipewire_negotiation() { rows.push((fds, pwt_hex(text))) }
+    let formats: Vec<Vec<u8>> = [pipewire_picture_offer(320, 240, 25, 1), pipewire_video_offer([PW_VIDEO_BGRX, PW_VIDEO_RGBA]), pipewire_picture_wish(320, 240, 25), pipewire_sound_offer(3)]
+    let video = PipewireVideoRequest { format: .Some(PW_VIDEO_BGRX), width: .Some(1920), height: .Some(1080), rate_num: .Some(30), rate_den: .Some(1) }
+    for round in 0..20_000u64 {
+        let ok = false
+        if round % 2 == 0 {
+            let bytes = hz_bend(mut m, formats[round / 2 % 4].view_of())
+            hz_begin(mut m)
+            ok = (try PipewirePodValue.decode(bytes)).is_ok()
+            if pipewire_picture_format(bytes) is .Some(v) { let _ = pipewire_to_rgba(v, [0u8; 64], 16, 0, 0, 4, 4) }
+            let _ = pipewire_raw_video(bytes)
+            let _ = pipewire_is_sound(bytes)
+            let _ = try pipewire_negotiate_video(bytes, video)
+            let _ = try pipewire_negotiate_audio(bytes, PipewireAudioRequest { format: .None, sample_rate: .Some(48_000), channels: .Some(2) })
+            hz_end(mut m, ok, 16 * 1024 * 1024)
+        } else {
+            let which = round / 2 % rows.len()
+            let bytes = hz_bend(mut m, rows[which].1.view_of())
+            hz_begin(mut m)
+            let c = pwt_consumer()?
+            ok = try {
+                for i in 0..which + 1 {
+                    for k in 0..rows[i].0 { c.inbox.fds.push(100 + k.to_i32()) }
+                    c.inbox.bytes.push_bytes(if i == which { bytes.clone() } else { rows[i].1.clone() })
+                    loop {
+                        let spare: Vec<i32> = []
+                        if c.next(mut spare)? is .None { break }
+                    }
+                }
+                true
+            } catch { _ => false }
+            hz_end(mut m, ok, 32 * 1024 * 1024)
+        }
+    }
+    hz_done(m, 1_000, 20_000)
+}
+
+test "hostile: 20000 damaged device bridge records are read or refused" {
+    let m = HzMeter { state: 0x5eed_0c04 }
+    let c = bridge_test_config("16x8@30000/1001:bgra:audio=2:timecode")?
+    let samples: Vec<Vec<u8>> = [bridge_encode_caps(bridge_sim_port("port é", .Output, [c.mode]))?, bridge_encode_config(c)?, bridge_encode_status(BridgeStatus { signal: true, completed: .Some(9), presented: 8, dropped: 1 }),
+        bridge_encode_media(c, bridge_sim_frame(c, 1800)?)?, bridge_encode_hello(BridgeHello { direction: .Capture, key: "port" })?]
+    for round in 0..20_000u64 {
+        let kind = round % 5
+        let bytes = hz_bend(mut m, samples[kind].view_of(), if kind == 3 { samples[3].len() - 60 } else { 0 })
+        hz_begin(mut m)
+        let ok = match kind {
+            0 => (try bridge_decode_caps(bytes.clone())).is_ok(),
+            1 => (try bridge_decode_config(bytes.clone())).is_ok(),
+            2 => (try bridge_decode_status(bytes.clone())).is_ok(),
+            3 => (try bridge_decode_media(c, bytes.clone())).is_ok(),
+            _ => (try bridge_decode_hello(bytes.clone())).is_ok(),
+        }
+        let _ = try bridge_decode_refusal(bytes)
+        // The same bytes as a stream of records.
+        let r = BridgeReader {}
+        let at: u64 = 0
+        let wire = bridge_header(BridgeHeader { kind: .Caps, version: 1, session: 1, sequence: round, length: bytes.len() })
+        wire.push_bytes(bytes)
+        if round % 2 == 0 { wire = hz_bend(mut m, wire.view_of()) }
+        while at < wire.len() {
+            let room = r.buffer.len() - r.filled
+            if room == 0 { break }
+            let n = std.num.min<u64>(std.num.min<u64>(room, 13), wire.len() - at)
+            for k in 0..n { r.buffer[r.filled + k] = wire[at + k] }
+            at += n
+            if (try r.advance(n)).is_err() { break }
+        }
+        hz_end(mut m, ok, 1024 * 1024)
+    }
+    hz_done(m, 1_000, 20_000)
+}

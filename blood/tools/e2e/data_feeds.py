@@ -276,8 +276,20 @@ open(os.path.join(FILES, "logos.csv"), "w").write("name,logo\nAna,https://cdn.ex
 open(os.path.join(FILES, "bo.png"), "wb").write(png(90))
 irc, lines, ws = Irc(), Stream(7001), Stream(7002, True)
 
+
+def my(kind, text):
+    """One statement at the MySQL or MariaDB server that data_feeds.sh started for the daemon."""
+    r = subprocess.run(["sh", "-c", '. tools/e2e/data_lib.sh; sql_client "$1" "$2" --default-character-set=utf8mb4', "sh", kind, os.path.join(SHARED, kind)], input=text, text=True, capture_output=True)
+    if r.returncode: fail("%s: %s" % (kind, r.stderr[-500:]))
+
+
 began = time.monotonic()
 if os.environ.get("FM_DAEMON"):  # the same peers and sources, in front of the real daemon
+    SECRETS.update(MYSQL="My-" + secrets.token_hex(10), MARIA="Ma-" + secrets.token_hex(10))
+    for kind, word, home, n in (("mysql84", SECRETS["MYSQL"], "Zürich", 21), ("mariadb", SECRETS["MARIA"], "İzmir", 14)):
+        how = "VIA mysql_native_password USING PASSWORD('%s')" if kind == "mariadb" else "WITH caching_sha2_password BY '%s'"
+        my(kind, "DROP DATABASE IF EXISTS showdb; DROP USER IF EXISTS feed; CREATE DATABASE showdb CHARACTER SET utf8mb4; CREATE TABLE showdb.game(id INT, home VARCHAR(40), score BIGINT);"
+           "INSERT INTO showdb.game VALUES (1,'%s',%d); CREATE USER feed IDENTIFIED %s REQUIRE SSL; GRANT SELECT ON showdb.* TO feed;" % (home, n, how % word))
     import data_daemon
     try: data_daemon.run(sys.modules[__name__])
     finally: irc.process.kill()

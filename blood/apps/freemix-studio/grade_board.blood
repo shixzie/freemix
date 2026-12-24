@@ -848,10 +848,15 @@ priv fn gb_field_text(s: GbState, field: GbField) -> str {
     }
 }
 
-/// What the server holds for the target, or "–".
+/// What the server holds for the target, or "–". With the picture open, a value
+/// that keyframes move is the one at the playhead, behind a diamond.
 priv fn gb_saved_text(s: GbState, field: GbField) -> str {
     let .Some(e) = s.editor else { return "" }
     let .Some(state) = e.state else { return "–" }
+    if gp_shown(s) is .Some(head) && head.keyed is .Some(keyed) && state.values is .Some(rest) {
+        let now = gb_value_text(field, keyed)
+        if now != gb_value_text(field, rest) { return "◆${now}" }
+    }
     let .Some(values) = state.values else { return "–" }
     gb_value_text(field, values)
 }

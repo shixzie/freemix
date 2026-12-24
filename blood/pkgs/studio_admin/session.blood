@@ -183,6 +183,8 @@ pub struct OutputView {
     /// What became of those freezes; no row until the daemon reports one.
     pub freezes: Vec<freemix.protocol.InputFreezeStatus> = []
     pub input_categories: Vec<freemix.protocol.InputCategoryStatus> = []
+    /// The highest input number the show ever used.
+    pub top_input: u64 = 0
     pub import_refusals: Vec<freemix.protocol.WireImportRefusal> = []
     /// The last revision that may have changed an input or category.
     pub catalogue_revision: u64 = 0
@@ -311,7 +313,7 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
         catalogue: m.inputs.map { row => freemix.protocol.InputStatus {
             input: freemix.ui.wire_input(row.input), name: row.name.clone(), movie: row.movie, lifecycle: row.lifecycle.clone(),
         } },
-        frozen_inputs, freezes, input_categories: m.input_categories.clone(), import_refusals: m.import_refusals.clone(),
+        frozen_inputs, freezes, input_categories: m.input_categories.clone(), top_input: m.top_input, import_refusals: m.import_refusals.clone(),
         catalogue_revision: s.catalogue_revision, accepted_revision: s.accepted,
         locked_inputs: m.edit_locks_inputs.map { id => id.value }, program: m.program.value, preview: m.preview.value,
         shortcuts: m.project_shortcuts.clone(), shortcut_count: m.project_shortcut_count,

@@ -1,12 +1,13 @@
-"""The gateway pages in Arabic, in a language with long words, and in the browser's own language, in a real Chromium.
+"""The gateway pages in Arabic, in a language with long words, and in the browser's own language, in a real browser:
+Chromium, Firefox or WebKitGTK, as FM_WEB_BROWSER says.
 
-Everything is judged by the boxes that Chromium lays out: who stands left of whom, what leaves the screen, what is cut.
+Everything is judged by the boxes that the browser lays out: who stands left of whom, what leaves the screen, what is cut.
 """
 import json, os, re, subprocess, sys
 import web_cdp
 from web_cdp import BIN, CHECKS, WORK, Failed, check, server, story, wait
 
-PAGES = ["/", "/operator", "/inputs", "/status", "/whoami", "/tally", "/tally/1", "/tally?plain=1&live=0", "/replay", "/titles", "/titles?input=%d", "/mixer", "/mixer/buses"]
+PAGES = ["/", "/room", "/operator", "/inputs", "/status", "/whoami", "/tally", "/tally/1", "/tally?plain=1&live=0", "/replay", "/titles", "/titles?input=%d", "/mixer", "/mixer/buses"]
 NAMES = {1: "كاميرا 1 (HDMI-2)", 2: "Cam <b> 2: عربي 4K", 3: "מצלמה 3!"}
 
 # Neighbours on one line, inside every element that follows the page's direction. A pair counts as the order of its boxes.
@@ -32,7 +33,7 @@ STARTS = r"""(()=>{const rtl=document.documentElement.dir==='rtl',out={good:0,ba
 
 # What leaves the screen or is cut off inside a control.
 SPILL = r"""(()=>{const out=[],w=document.documentElement.clientWidth;if(document.scrollingElement.scrollWidth>w+1)out.push('page '+document.scrollingElement.scrollWidth+' > '+w);
-  const rolls=e=>{for(let p=e.parentElement;p&&p!==document.body;p=p.parentElement){const o=getComputedStyle(p).overflowX;if(o==='auto'||o==='scroll')return true}return false};
+  const rolls=e=>{for(let p=e.parentElement;p&&p!==document.body;p=p.parentElement){const o=getComputedStyle(p).overflowX;if(o==='auto'||o==='scroll'||(o==='hidden'&&getComputedStyle(p).textOverflow==='ellipsis'))return true}return false};
   for(const e of document.querySelectorAll('body *')){if(!e.checkVisibility({visibilityProperty:true}))continue;const r=e.getBoundingClientRect(),s=getComputedStyle(e);
     if(r.width<2||r.height<2||s.clip!=='auto'||s.clipPath!=='none'||rolls(e))continue;
     // A link that waits off the screen until the keyboard reaches it.
@@ -43,7 +44,10 @@ SPILL = r"""(()=>{const out=[],w=document.documentElement.clientWidth;if(documen
 
 # Each name of the show: whole, isolated, and no other text of its line stands inside it.
 BIDI = r"""(()=>{const names=%s,out={seen:0,bad:[]};
-  const boxes=n=>{const r=document.createRange();r.selectNodeContents(n);return [...r.getClientRects()].filter(x=>x.width>1)};
+  // A line's box is as tall as its tallest font; the letters are as tall as the font's size. What an ellipsis cuts off is not there.
+  const boxes=n=>{const r=document.createRange(),e=n.parentElement,size=parseFloat(getComputedStyle(e).fontSize);r.selectNodeContents(n);let left=-1e9,right=1e9;
+    for(let p=e;p&&p!==document.body;p=p.parentElement)if(getComputedStyle(p).overflowX!=='visible'){const c=p.getBoundingClientRect();left=Math.max(left,c.left);right=Math.min(right,c.right)}
+    return [...r.getClientRects()].map(x=>{const h=Math.min(size,x.height),top=x.top+(x.height-h)/2;return {left:Math.max(left,x.left),right:Math.min(right,x.right),top,bottom:top+h,height:h}}).filter(x=>x.right-x.left>1)};
   const walk=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT),texts=[];while(walk.nextNode())if(walk.currentNode.data.trim()&&walk.currentNode.parentElement.checkVisibility())texts.push(walk.currentNode);
   for(const t of texts){if(!names.includes(t.data.trim()))continue;out.seen++;
     const own=t.parentElement,s=getComputedStyle(own);
@@ -55,7 +59,7 @@ BIDI = r"""(()=>{const names=%s,out={seen:0,bad:[]};
 # Words that stayed English on an Arabic page, without names, keys and units.
 LEFT = r"""(()=>{const skip=%s,out=new Set(),w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
   while(w.nextNode()){const e=w.currentNode.parentElement;if(e.closest('script,style,bdi,[dir=auto],kbd,code,option,noscript')||!e.checkVisibility())continue;
-    for(const x of w.currentNode.data.replace(/\w+_\w+/g,'').match(/[A-Za-z]{3,}/g)||[])if(!skip.includes(x))out.add(x+' <'+e.tagName+'> '+w.currentNode.data.trim().slice(0,50));}
+    for(const x of w.currentNode.data.replace(/\w+_\w+|\u2068[^\u2069]*\u2069/g,'').match(/[A-Za-z]{3,}/g)||[])if(!skip.includes(x))out.add(x+' <'+e.tagName+'> '+w.currentNode.data.trim().slice(0,50));}
   return [...out].slice(0,8)})()"""
 KEPT = ["FreeMix", "Studio", "Tab", "Enter", "Escape", "Esc", "Shift", "Español", "Espa", "English", "asset", "SHA", "HTTPS", "localhost", "iPhone", "iPad", "Android", "JavaScript", "PIN", "HDMI", "fps"]
 
@@ -89,7 +93,8 @@ def join(path, lang):
     return path + ("&" if "?" in path else "?") + "lang=" + lang
 
 
-def run(browser, held):
+def locales():
+    """A folder with the Arabic file as it is, and one of long words."""
     locale = os.path.join(WORK, "locale")
     os.makedirs(locale)
     done = subprocess.run([os.path.join(BIN, "freemix-verify"), "catalogs", "export", os.path.join(WORK, "out"), ".."], capture_output=True, text=True)
@@ -98,16 +103,44 @@ def run(browser, held):
     with open("locale/ar.po", "rb") as a, open(os.path.join(locale, "ar.po"), "wb") as b:
         b.write(a.read())
     po("de", long, locale)
-    web_cdp.MORE[:] = ["--locale-dir", locale]
+    return locale
+
+
+def faults_of(page, at, names, seen):
+    """What is wrong with the page as it stands. `seen` counts what was judged."""
+    faults = []
+    lang, way = page.run("[document.documentElement.lang,document.documentElement.dir]")
+    if way != ("rtl" if lang == "ar" else "ltr"):
+        faults.append("%s: the page says %s %s" % (at, lang, way))
+    for what, code in (("order", ORDER), ("starts", STARTS)):
+        got = page.run(code)
+        if got["bad"]:
+            faults.append("%s: wrong %s, %d of %d: %s" % (at, what, len(got["bad"]), len(got["bad"]) + got["good"], got["bad"][:3]))
+        seen[what] = seen.get(what, 0) + got["good"]
+    spill = page.run(SPILL)
+    if spill:
+        faults.append("%s: leaves the screen: %s" % (at, spill))
+    got = page.run(BIDI % json.dumps(names))
+    if got["bad"]:
+        faults.append("%s: names: %s" % (at, got["bad"][:3]))
+    seen["names"] = seen.get("names", 0) + got["seen"]
+    if lang == "ar":
+        left = page.run(LEFT % json.dumps(KEPT))
+        if left:
+            faults.append("%s: still English: %s" % (at, left))
+    return faults
+
+
+def run(browser, held):
     show = server()
     held.append(show.stop)
     for number, name in NAMES.items():
         show.ask("rename %d %s" % (number, name))
-    pages = [p % show.title if "%d" in p else p for p in PAGES]
+    # The probe makes no pictures for the control room.
+    pages = [p % show.title if "%d" in p else p for p in PAGES if p != "/room" or show.kind == "daemon"]
     page = browser.page(browser.context(), 390, 844)
     show.enter(page, show.url + "/operator?lang=en", "operator")
-    pairs = names = starts = 0
-    faults = []
+    seen, faults, wide = {}, [], set()
 
     print("right to left", flush=True)
     for width in (1280, 390, 320):
@@ -115,35 +148,18 @@ def run(browser, held):
         for path in pages:
             for lang in ("en", "ar"):
                 page.open(show.url + join(path, lang))
-                at = "%s in %s at %d px" % (path, lang, width)
-                root = page.run("[document.documentElement.lang,document.documentElement.dir]")
-                if root != [lang, "rtl" if lang == "ar" else "ltr"]:
-                    faults.append("%s: the page says %s" % (at, root))
-                for what, code in (("order", ORDER), ("starts", STARTS)):
-                    got = page.run(code)
-                    if got["bad"]:
-                        faults.append("%s: wrong %s, %d of %d: %s" % (at, what, len(got["bad"]), len(got["bad"]) + got["good"], got["bad"][:3]))
-                    if what == "order":
-                        pairs += got["good"]
-                    else:
-                        starts += got["good"]
-                spill = page.run(SPILL)
-                if spill:
-                    faults.append("%s: leaves the screen: %s" % (at, spill))
-                got = page.run(BIDI % json.dumps(list(NAMES.values())))
-                if got["bad"]:
-                    faults.append("%s: names: %s" % (at, got["bad"][:3]))
-                names += got["seen"]
-                if lang == "ar":
-                    left = page.run(LEFT % json.dumps(KEPT))
-                    if left:
-                        faults.append("%s: still English: %s" % (at, left))
+                real = page.run("document.documentElement.clientWidth")
+                wide.add(real)
+                at = "%s in %s at %d px" % (path, lang, real)
+                if page.run("document.documentElement.lang") != lang:
+                    faults.append("%s: the page is in %s" % (at, page.run("document.documentElement.lang")))
+                faults += faults_of(page, at, list(NAMES.values()), seen)
     if faults:
         raise Failed("%d faults:\n    %s" % (len(faults), "\n    ".join(faults[:40])))
-    check("every row runs from the reader's side in both directions", pairs > 500, "%d pairs of boxes" % pairs)
-    check("every text starts on the reader's side", starts > 200, "%d texts" % starts)
-    check("names of both directions are whole, isolated and never mixed with their line", names > 20, "%d names" % names)
-    check("nothing leaves the screen at 1280, 390 and 320 px", True, "%d pages in English and Arabic" % len(pages))
+    check("every row runs from the reader's side in both directions", seen["order"] > 500, "%d pairs of boxes" % seen["order"])
+    check("every text starts on the reader's side", seen["starts"] > 200, "%d texts" % seen["starts"])
+    check("names of both directions are whole, isolated and never mixed with their line", seen["names"] > 20, "%d names" % seen["names"])
+    check("nothing leaves the screen", True, "%d pages in English and Arabic, inner widths %s px" % (len(pages), sorted(wide)))
 
     print("the mixer and the light, side by side", flush=True)
     page.resize(1280, 844, False)
@@ -164,14 +180,18 @@ def run(browser, held):
         page.resize(width, 844)
         for path in pages:
             page.open(show.url + join(path, "de"))
+            real = page.run("document.documentElement.clientWidth")
             spill = page.run(SPILL)
             if spill:
-                faults.append("%s in long words at %d px: %s" % (path, width, spill))
+                faults.append("%s in long words at %d px: %s" % (path, real, spill))
     if faults:
         raise Failed("%d faults:\n    %s" % (len(faults), "\n    ".join(faults[:40])))
     grown = page.run("document.body.innerText.length")
-    check("nothing leaves a 320 px screen with long words", grown > 0, "%d pages" % len(pages))
+    check("nothing leaves the narrow screen with long words", grown > 0, "%d pages, %d px in the last" % (len(pages), real))
 
+    if not browser.version.startswith(("Chrome", "HeadlessChrome")):
+        print("  not judged here: a browser that asks for its own language, and the console", flush=True)
+        return "%d pages in English, Arabic and long words" % len(pages)
     print("the browser's own language", flush=True)
     for wish, lang, way in (("ar-EG,ar;q=0.9,en;q=0.5", "ar", "rtl"), ("es-MX,es;q=0.9", "es-MX", "ltr"), ("de,en;q=0.5", "de", "ltr"), ("fr,en;q=0.5", "en", "ltr")):
         other = browser.page(browser.context(), 390, 844)
@@ -188,4 +208,6 @@ def run(browser, held):
     return "%d pages in English, Arabic and long words" % len(pages)
 
 
-story(run)
+if __name__ == "__main__":
+    web_cdp.MORE[:] = ["--locale-dir", locales()]
+    story(run)

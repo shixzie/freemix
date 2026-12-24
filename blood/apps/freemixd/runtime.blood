@@ -49,6 +49,8 @@ pub service DaemonMaintenance {
     fn intercom_window(channel: u8, after: u64) -> Option<IntercomWindow>
     /// What a browser page shows now, made small.
     fn page_view(input: u64) -> Option<PageView>
+    /// Puts a guest on an input, as a producer's order would.
+    fn place_guest(guest: u64, input: u64) -> bool
     fn meters() -> AudioStatus
     fn media_status() -> MediaStatus
     fn display_settings() -> freemix.protocol.DisplaySettings
@@ -286,34 +288,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn list_edit(caller: freemix.ingress.CallerContext, request: freemix.protocol.ListEditRequest)
         -> Option<Result<freemix.protocol.ListEditMessage, freemix.protocol.CommandResult>> {
-        state.with { core =>
-            // Copy lengths for just this reader generation. A replacement
-            // may reuse both its input number and its asset URI.
-            let lengths: Vec<freemix.control.ListEditLength> = []
-            let target = match request.part {
-                .Items { input, .. } => input,
-                .M3u { input } => input,
-                _ => 0u64,
-            }
-            if target != 0 && request.part.allowed(caller.role, caller.web) {
-                let show = freemix.engine.authority_show_view(core.engine)
-                lengths = media.with { live =>
-                    let rows: Vec<freemix.control.ListEditLength> = []
-                    for i in 0..live.list_clips.len() {
-                        let ticket = live.list_clips[i].ticket
-                        if ticket.input.value == target && owns_input(show, ticket) {
-                            rows = list_edit_lengths(live.list_clips[i..i + 1])
-                            break
-                        }
-                    }
-                    move rows
-                }
-            }
-            match freemix.control.editor_media_list(core, lengths.view_of(), caller, request) {
-                .Ok(page) => .Some(.Ok(move page)),
-                .Err(why) => .Some(.Err(freemix.control.refused_result(request.request_id, why, core.revision()))),
-            }
-        }
+        state.with { core => .Some(read_media_list(media, core, caller, request)) }
     }
 
     fn title_design(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDesignRequest)
@@ -374,6 +349,22 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn paged_page(caller: freemix.ingress.CallerContext, request: freemix.protocol.PagedPageRequest)
         -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>> {
         state.with { core => media.with { live => .Some(answer_page(live, core, caller, request)) } }
+    }
+
+    fn page_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.PagedPageRequest)
+        -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>> {
+        state.with { core => media.with { live => .Some(answer_page(live, core, caller, request)) } }
+    }
+
+    fn web_desk(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage, now_ms: u64) -> freemix.ingress.WebDeskAnswer {
+        if message is .Command(command) {
+            if !freemix.protocol.web_page_allows(message, caller.role) { return .Denied }
+            return match (try submit_peer(state, media, web_desk_caller(caller), command, .None)) {
+                .Ok(result) => .Result(result),
+                .Err(_) => .Missing,
+            }
+        }
+        state.with { mut core => web_desk_read(mut core, media, caller, message, now_ms) }
     }
 
     fn ptz_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzControlRequest, now_ms: u64)
@@ -559,7 +550,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn tick(frame: u64, now_ms: u64) -> DaemonTickSummary {
         state.with { mut core =>
-            follow_admissions(media, mut core)
+            follow_admissions(media, mut core, now_ms)
             update_inputs(media, mut core)
             let result = freemix.control.tick_control_in_place(mut core, frame, now_ms)
             if (media.with { live => live.ptz_granted }) { ptz_bind_show(core, now_ms) }
@@ -591,6 +582,8 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn page_view(input: u64) -> Option<PageView> { read_page_view(media, input) }
     fn room_sheet() -> RoomSheet { state.with { core => read_room(media, core) } }
+    fn place_guest(guest: u64, input: u64) -> bool { media.with { mut live => GuestStudio.place(mut live, guest, input) } }
+
     fn room_desk(caller: freemix.ingress.CallerContext, recall: Option<freemix.protocol.PtzCommand>, now_ms: u64) -> RoomDeskPage {
         state.with { core => room_desk_page(core, caller, recall, now_ms) }
     }

@@ -30,7 +30,8 @@ test "authoring trigger: an edit that changes nothing keeps the redo step" {
     let show = ld_undo(ok(tee_show(), at_set(3, [tee_rule(1, 3)])).show)
     let idle = ok(show, at_set(3, []))
     assert idle.events.is_empty() && idle.show.history == show.history
-    assert ok(show, at_set(2, [tee_rule(1, 2)])).show.history.redo.is_empty()
+    assert ld_issue(show, at_set(2, [tee_rule(1, 2)])) == "conflict rule id_in_use"
+    assert ok(show, at_set(2, [tee_rule(2, 2)])).show.history.redo.is_empty()
 }
 
 test "authoring trigger: padlocks and a rule that names a shortcut refuse" {

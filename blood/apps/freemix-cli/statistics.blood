@@ -242,7 +242,7 @@ priv fn statistics_remote_help() -> str {
     let out: str = "\nStatistics and alerts of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):\n"
     out.push("  R ${STATISTICS_USAGE}\n")
     out.push("  stats and alerts list need viewer access, everything else operator. A counter this machine does not offer\n")
-    out.push("  says unavailable and why. Values are in the rule's own unit: shares from 0 to 1, bytes, seconds or a count.\n")
+    out.push("  says unavailable and why. Values are in the rule's own unit: shares from 0 to 1, bytes, seconds, frames or a count.\n")
     out.push("  Rules belong to this station. Without --alerts FILE at the daemon's launch, edits last until it ends.\n")
     out
 }

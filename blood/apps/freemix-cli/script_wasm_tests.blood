@@ -31,6 +31,15 @@ priv fn pt_module(mut s: DtState, server: freemix.protocol.ServerIdentity, id: s
         frame: 5, reply: .Module { module: state } }))
 }
 
+priv fn pt_module_read(s: DtState, server: freemix.protocol.ServerIdentity, id: str, script: u64, at: u64) -> str {
+    if !s.role.allows_edit() { return dt_error(id, "permission_denied") }
+    let whole: [u8] = s.prod.module
+    let part: [u8] = whole[at..std.num.min(at + freemix.protocol.MAX_SCRIPT_MODULE_PIECE, whole.len())]
+    let reply: freemix.protocol.ScriptDeskReply = if whole.is_empty() { .Unknown { script } } else { .Bytes { piece: freemix.protocol.ScriptModulePiece {
+        sha256: std.enc.hex_32(std.crypto.sha256(whole)), bytes: whole.len(), offset: at, data: std.enc.base64_str(part, .Standard) } } }
+    dt_line(.ScriptDesk(freemix.protocol.ScriptDeskMessage { request_id: id.clone(), server: server.clone(), revision: s.revision, frame: 5, reply }))
+}
+
 priv fn pt_log(s: DtState, server: freemix.protocol.ServerIdentity, id: str, script: u64, after: u64) -> str {
     let lines: Vec<freemix.protocol.ScriptLogLine> = []
     for row in [(3u64, "started", ""), (4, "said", "it \u{202e}runs"), (5, "failed", "why")] {
@@ -103,4 +112,75 @@ test "wasm scripts: an agent sends a module, saves its script and reads the log,
     let line = freemix.protocol.ScriptLogLine { line: 10, run: 8, script: 5, frame: 90, kind: "said", text: "hello" }
     let read = apt_read("scripts.log", "{}", apt_scripts(.Log { log: freemix.protocol.ScriptLogPage { lines: [line], more: true } }))
     assert read.contains("\"text\":\"hello\"") && read.contains("\"next_after\":\"10\"") && read.contains("\"more\":true")
+}
+
+priv fn swt_put(wat: str, script: u64 = 7) -> str {
+    let out = std.json.object()
+    for (name, value) in [("project", "1"), ("log", "log-1"), ("revision", "5"), ("retryKey", "wat.1"), ("script", "${script}"), ("name", "Countdown"), ("wat", wat.clone())] {
+        out.push(name, agent_string(value))
+    }
+    out.finish().encode()
+}
+
+test "wat: an agent writes a module as text, reads it back, and learns where a mistake is" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(pt_show()) } {
+        let example = std.json.Value.parse(agent_wat_example())?
+        let wat = agent_text(example, "wat")?
+        let bad = agt_err(agt_call("scripts.put", swt_put(wat.replace("i32.sub", "i32.minus")), "edit")?, "invalid_module")?
+        assert agent_text(bad, "message")?.starts_with("line 14, column 25: ")
+        let _ = agt_err(agt_call("scripts.put", swt_put(wat), "script:7")?, "grant_required")?
+        let _ = agt_err(agt_call("scripts.put", swt_put(wat), "edit,script:7")?, "grant_required")?
+        assert DtDaemon.commands().is_empty()
+        let _ = agt_ok(agt_call("scripts.put", swt_put(wat), "edit")?)?
+        let sent = DtDaemon.commands()
+        assert sent.len() == 1 && sent[0].payload is .SetScript { script: 7, spec, .. } && spec.source.contains("needs wait, edit") && spec.name == "Countdown"
+        let read = agt_ok(agt_call("scripts.wat", "{\"script\":\"7\"}", "graphics-read")?)?
+        let text = agent_text(read, "wat")?
+        assert freemix.script.load_wat_script(text)? == freemix.script.load_wat_script(wat)?
+    }
+}
+
+test "wat: the catalogue alone describes the host functions, the limits and a whole module" {
+    let found = false
+    for spec in agent_catalogue() {
+        if spec.path != "scripts.put" { continue }
+        found = true
+        let about = spec.params[2].about
+        for call in freemix.script.WasmCall.all() { assert about.contains(call.name()) }
+        assert about.contains("200000 instructions") && about.len() <= 2_400
+    }
+    assert found
+}
+
+test "wat: the command line takes the text format, prints it back and points at a mistake" {
+    assert remote_parsed("127.0.0.1:9 script wat 5")?.action is .Production { call } && call.role == .Graphics
+    assert remote_parsed("127.0.0.1:9 script create --wat a.wat 5 A")? == remote_parsed("127.0.0.1:9 script create --wasm a.wat 5 A")?
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(pt_show()) } {
+        provide { DtNet } {
+            let wat = agent_text(std.json.Value.parse(agent_wat_example())?, "wat")?
+            std.sys.Fs.write_atomic("bad.wat", std.bytes.of_str("(module\n  (func (export \"run\") i32.ad))"))?
+            let bad = pt_files("script create --wat bad.wat 5 New")?
+            assert bad.exit_code == 1 && bad.stderr.contains("line 2, column 24 of the module: ") && DtDaemon.commands().is_empty()
+            std.sys.Fs.write_atomic("odd.wat", [0xffu8, 0xfe, 1])?
+            assert pt_files("script create --wat odd.wat 5 New")?.stderr.contains("neither a WebAssembly module nor its text format")
+            std.sys.Fs.write_atomic("good.wat", std.bytes.of_str(wat))?
+            assert pt_files("script create --wat good.wat 5 New")?.exit_code == 0
+            let shown = dt_run("script wat 5")?
+            assert freemix.script.load_wat_script(shown.stdout)? == freemix.script.load_wat_script(wat)?
+        }
+    }
+}
+
+test "wasm scripts: the reason of a refusal is in Spanish too, down to its words" {
+    provide { freemix.catalog.Catalogs.BuiltIn } {
+        for (en, es) in [
+            ("the daemon refused the module: byte 60: reference types is not supported; the show was not changed",
+                "el servidor rechazó el módulo: byte 60: no se admite: tipos de referencia; el proyecto no cambió"),
+            ("the daemon refused the module: the module has too many memory pages; the most is 16; the show was not changed",
+                "el servidor rechazó el módulo: el módulo tiene demasiados elementos de este tipo: páginas de memoria; el máximo es 16; el proyecto no cambió"),
+            ("line 3, column 9 of the module: expected an instruction, found )); nothing was sent",
+                "línea 3, columna 9 del módulo: se esperaba una instrucción; se encontró )); no se envió nada")] {
+            std.r#test.assert_eq("refusal in Spanish", cli_translate("error: ${en}", "es"), "error: ${es}")
+        }
+    }
 }

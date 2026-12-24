@@ -239,8 +239,9 @@ pub layer SurfaceBook.Live(path: Option<str>): SurfaceBook needs { std.sys.Fs } 
         let .Some((text, stored)) = work else { return false }
         let .Some(file) = path else { return false }
         // Whoever changed the file by hand meant it: it is left alone.
-        let same = (try std.sys.Fs.read_regular_bounded_nofollow(file, freemix.automation.SURFACE_MAX_CONFIG_BYTES)) is .Ok(now) && (try now.to_str()) == .Ok(stored.clone())
-        let written = same && (try std.sys.Fs.write_durable(file, text, .Stable)).is_ok()
+        let ended = freemix.persistence.replace_unchanged(file, std.bytes.of_str(stored), std.bytes.of_str(text))
+        let same = ended != .Changed
+        let written = ended == .Done
         state.with { mut s =>
             if written { s.stored = text.clone() }
             // Another edit may have come meanwhile; it is written next.

@@ -1,0 +1,179 @@
+namespace freemix_adapter_decklink
+
+// What FFmpeg says about DeckLink cards and how it is asked, without running
+// it. Checked against libavdevice/decklink_*.cpp of FFmpeg 7.1. What that code
+// does not offer is not offered here either:
+//
+//   - It plays out UYVY only and never drives the card's own keyer. A key
+//     therefore needs a second connector, named `key:DEVICE`.
+//   - It never reads the reference input. The lock is always `Unknown`, and
+//     genlock is a setting of Blackmagic's own tools.
+
+priv fn says(text: str, words: str) -> bool { (try std.text.find(text, words)).is_ok() }
+
+/// A card's connector group as FFmpeg names it.
+@derive(Eq, Show)
+pub struct Card { pub name: str, pub words: str }
+
+/// One display mode of a card.
+@derive(Eq, Show)
+pub struct CardMode { pub code: str, pub mode: freemix.io.BridgeMode }
+
+/// Names in a grant hold no space, comma, slash or equals sign.
+pub fn grant_name(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        out.push_byte(if b <= 32 || b > 126 || b == '/' || b == ',' || b == '=' { '_' } else { b })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Whether `ffmpeg -devices` lists the DeckLink device in this direction.
+pub fn knows_decklink(text: str, output: bool) -> bool {
+    for line in text.split("\n") {
+        let words = line.trim().split(" ")
+        if words.contains("decklink") && says(words[0], if output { "E" } else { "D" }) { return true }
+    }
+    false
+}
+
+/// `ffmpeg -sources decklink` and `-sinks decklink`: `  NAME [DESCRIPTION] (none)`.
+pub fn cards(text: str) -> Vec<Card> {
+    let out: Vec<Card> = []
+    for line in text.split("\n") {
+        let row = line.trim_end()
+        if row.len() < 3 || !(row.starts_with("  ") || row.starts_with("* ")) { continue }
+        let at = std.text.find(row, " [") ?? 0
+        if at < 3 || out.len() >= 64 { continue }
+        let rest = row[at + 2..].clone()
+        let end = std.text.find(rest, "]") ?? 0
+        if end == 0 { continue }
+        out.push(Card { name: row[2..at].clone(), words: rest[0..end].clone() })
+    }
+    out
+}
+
+/// By FFmpeg's own name, which is the card's persistent handle, or by the words that people see if only one card has them.
+pub fn find_card(all: Vec<Card>, device: str) -> Option<Card> {
+    let named: Vec<Card> = []
+    for c in all {
+        if grant_name(c.name) == device { return .Some(c.clone()) }
+        if grant_name(c.words) == device { named.push(c.clone()) }
+    }
+    if named.len() == 1 { .Some(named[0].clone()) } else { .None }
+}
+
+/// The table of `-list_formats 1`: `\tHp50\t\t1920x1080 at 50000/1000 fps (interlaced, upper field first)`.
+pub fn card_modes(text: str) -> Vec<CardMode> {
+    let out: Vec<CardMode> = []
+    for line in text.split("\n") {
+        let cells = line.split("\t")
+        if cells.len() < 4 || cells[1].len() != 4 { continue }
+        let words = cells[cells.len() - 1].trim().split(" ")
+        if words.len() < 4 || words[1] != "at" || words[3] != "fps" { continue }
+        let size = words[0].split("x")
+        let rate = words[2].split("/")
+        if size.len() != 2 || rate.len() != 2 { continue }
+        let (w, h) = (std.num.parse_u64(size[0]) ?? 0, std.num.parse_u64(size[1]) ?? 0)
+        let fps = freemix.types.FrameRate.make(std.num.parse_u64(rate[0]) ?? 0, std.num.parse_u64(rate[1]) ?? 0) catch { _ => continue }
+        if w < 2 || h < 2 || w > 4096 || h > 4096 || w % 2 != 0 || h % 2 != 0 || fps.den > 10_000 || out.len() >= freemix.io.BRIDGE_MAX_MODES { continue }
+        let scan: freemix.types.ScanMode = if says(line, "lower field first") { .InterlacedBff }
+            else if says(line, "upper field first") { .InterlacedTff } else { .Progressive }
+        let mode = freemix.io.BridgeMode { width: w, height: h, rate: fps, scan }
+        // Some cards list a mode twice, once as segmented frames. The first is the plain one.
+        if (out.any { m => m.mode == mode }) { continue }
+        out.push(CardMode { code: cells[1].clone(), mode })
+    }
+    out
+}
+
+/// What a connector's name asks for.
+@derive(Eq, Show)
+pub enum Connector {
+    /// The input that is set in Blackmagic's tools, or a named one.
+    Input(str)
+    Fill
+    /// The fill on this device and its key on another.
+    Keyed(str)
+}
+
+pub fn connector(text: str, output: bool) -> Option<Connector> {
+    if output {
+        if text == "out" { return .Some(.Fill) }
+        if text.starts_with("key:") && text.len() > 4 { return .Some(.Keyed(text[4..].clone())) }
+        return .None
+    }
+    if text == "in" { return .Some(.Input("")) }
+    match text { "sdi" | "hdmi" | "optical_sdi" | "component" | "composite" | "s_video" => .Some(.Input(text.clone())), _ => .None }
+}
+
+/// FFmpeg's word for the bridge's pixels.
+priv fn raw_name(p: freemix.types.PixelFormat) -> str { match p { .Nv12 => "nv12", .Rgba8 => "rgba", _ => "bgra" } }
+
+/// Standard definition is coded with the matrix of Rec. 601, everything else with that of Rec. 709.
+priv fn wire_matrix(m: freemix.io.BridgeMode) -> str { if m.height <= 576 { "bt601" } else { "bt709" } }
+
+priv fn put(mut out: Vec<str>, more: [str]) { for m in more { out.push(m.clone()) } }
+
+/// Raw pictures on stdout and 32-bit float sound on descriptor 3.
+pub fn capture_command(card: Card, input: str, code: str, c: freemix.io.BridgeConfig) -> Vec<str> {
+    let out: Vec<str> = ["-hide_banner", "-nostdin", "-nostats", "-loglevel", "info", "-f", "decklink", "-format_code", code.clone(), "-draw_bars", "0"]
+    if !input.is_empty() { put(mut out, ["-video_input", input.clone()]) }
+    if c.channels > 0 { put(mut out, ["-audio_input", "embedded", "-channels", "${c.channels}"]) }
+    put(mut out, ["-i", card.name.clone()])
+    let into = if c.pixel == .Nv12 { ":out_color_matrix=bt709:out_range=tv" } else { "" }
+    put(mut out, ["-map", "0:v:0", "-vf", "scale=in_color_matrix=${wire_matrix(c.mode)}:in_range=tv${into},format=${raw_name(c.pixel)}",
+        "-fps_mode", "passthrough", "-c:v", "rawvideo", "-f", "rawvideo", "pipe:1"])
+    if c.channels > 0 { put(mut out, ["-map", "0:a:0", "-c:a", "pcm_f32le", "-f", "f32le", "pipe:3"]) }
+    out
+}
+
+/// Raw pictures on stdin and 32-bit float sound on descriptor 3. With a key both connectors come from one process, so they get the
+/// same frames; that they also leave the cards in the same field needs a common reference.
+pub fn playout_command(card: Card, key: Option<Card>, c: freemix.io.BridgeConfig) -> Vec<str> {
+    let m = c.mode
+    let out: Vec<str> = ["-hide_banner", "-nostdin", "-nostats", "-loglevel", "info", "-f", "rawvideo", "-pixel_format", raw_name(c.pixel),
+        "-video_size", "${m.width}x${m.height}", "-framerate", "${m.rate.num}/${m.rate.den}", "-thread_queue_size", "4", "-i", "pipe:0"]
+    if c.channels > 0 {
+        put(mut out, ["-f", "f32le", "-ar", "48000", "-ac", "${c.channels}", "-probesize", "32", "-thread_queue_size", "64", "-i", "pipe:3"])
+    }
+    let from = if c.pixel == .Nv12 { "in_color_matrix=bt709:in_range=tv:" } else { "" }
+    let fill = "scale=${from}out_color_matrix=${wire_matrix(m)}:out_range=tv,format=uyvy422"
+    let graph = if key.is_some() {
+        "[0:v]split=2[a][b];[a]${fill}[fill];[b]alphaextract,scale=in_range=full:out_range=tv,format=uyvy422[key]"
+    } else { "[0:v]${fill}[fill]" }
+    put(mut out, ["-filter_complex", graph, "-map", "[fill]"])
+    if c.channels > 0 { put(mut out, ["-map", "1:a", "-c:a", "pcm_s16le"]) }
+    // A fifth of a second between this process and the connector; the default is half a second.
+    put(mut out, ["-c:v", "wrapped_avframe", "-f", "decklink", "-preroll", "0.2", card.name.clone()])
+    if key is .Some(k) { put(mut out, ["-map", "[key]", "-c:v", "wrapped_avframe", "-f", "decklink", "-preroll", "0.2", k.name.clone()]) }
+    out
+}
+
+/// The bridge's word for how FFmpeg ended.
+pub fn refusal_of(text: str) -> freemix.io.BridgeRefusal {
+    let known: Vec<(str, freemix.io.BridgeRefusal)> = [
+        ("Could not create DeckLink iterator", .Driver), ("drivers are too old", .Driver), ("Unknown input format", .Driver),
+        ("is not a suitable output format", .Driver), ("not known", .Driver), ("Unrecognized option", .Driver),
+        ("Could not set format code", .Mode), ("Unsupported video size", .Mode), ("does not support selected", .Mode),
+        ("Unsupported number of channels", .Channels), ("Value of channels", .Channels),
+        ("Cannot enable video input", .Busy), ("Could not enable video output", .Busy), ("Cannot start input stream", .Busy),
+        ("Permission denied", .Permission), ("Could not open", .Missing), ("Error opening", .Missing),
+    ]
+    for (words, why) in known { if says(text, words) { return why } }
+    .Device
+}
+
+priv fn last_of(text: str, words: str) -> u64 {
+    // One more than the place, so that zero is nowhere.
+    let parts = text.split(words)
+    if parts.len() < 2 { 0 } else { text.len() - parts[parts.len() - 1].len() }
+}
+
+/// FFmpeg says once that the signal went and once that it came back.
+pub fn signal_after(text: str, before: bool) -> bool {
+    let gone = last_of(text, "No input signal detected")
+    let back = last_of(text, "Input returned")
+    if gone == 0 && back == 0 { before } else { back > gone }
+}

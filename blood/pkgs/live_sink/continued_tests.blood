@@ -47,20 +47,23 @@ test "restart outputs: a killed or finished HLS stream goes on after its last se
             let dir = if end.is_empty() { "/a" } else { "/b" }
             stream_of(dir, 4, 3, end)?
             put("${dir}/seg-000003.ts")?
+            // The longest list that held the first was over before the third left.
+            for old in 1..3 { put("${dir}/${segment_leaf(old)}")? }
+            stream_of(dir, 4, 2)?
+            put("${dir}/index.m3u8", media_text(4, 2, end))?
             put("${dir}/seg-000007.ts.tmp")?
             put("${dir}/index.m3u8.tmp")?
             assert hls_directory_ours(dir)
-            assert resume_hls([dir.clone()])? == HlsResume { next: 7, joined: true }
+            assert resume_hls([dir.clone()])? == HlsResume { next: 6, joined: true }
             let text = std.sys.Fs.read_text("${dir}/index.m3u8")?
-            assert text.contains("#EXT-X-MEDIA-SEQUENCE:4\n") && text.ends_with("seg-000006.ts\n") && text.contains("INDEPENDENT")
-            assert names_in(dir)? == "index.m3u8 index.m3u8.tmp seg-000004.ts seg-000005.ts seg-000006.ts"
+            assert text.contains("#EXT-X-MEDIA-SEQUENCE:4\n") && text.ends_with("seg-000005.ts\n") && text.contains("INDEPENDENT")
+            assert names_in(dir)? == "index.m3u8 seg-000001.ts seg-000002.ts seg-000003.ts seg-000004.ts seg-000005.ts"
             // Launched again before anything was written.
-            assert resume_hls([dir.clone()])? == HlsResume { next: 7, joined: true } && std.sys.Fs.read_text("${dir}/index.m3u8")? == text
+            assert resume_hls([dir.clone()])? == HlsResume { next: 6, joined: true } && std.sys.Fs.read_text("${dir}/index.m3u8")? == text
         }
         assert !hls_ended("/a")
-        end_playlist("/a/index.m3u8")
-        end_playlist("/a/index.m3u8")
-        assert hls_ended("/a") && std.text.split(std.sys.Fs.read_text("/a/index.m3u8")?, "ENDLIST").len() == 2
+        put("/a/index.m3u8", media_text(4, 3, "#EXT-X-ENDLIST\n"))?
+        assert hls_ended("/a")
         put("/a/notes.txt")?
         assert !hls_directory_ours("/a") && !hls_directory_ours("/missing")
     }
@@ -103,11 +106,11 @@ test "restart outputs: every rendition is cut back to the last segment all of th
 test "restart outputs: the encoder is told to go on, and a rendition that returns later is not" {
     let spec = SinkSpec { target: .Hls { dir: "/web", seconds: 2, window: 6 }, width: 128, height: 128, fps_num: 30, fps_den: 1 }
     let plain = std.text.join(sink_args(spec, .None)?, " ")
-    assert !plain.contains("append_list") && !plain.contains("-start_number")
+    assert !plain.contains("append_list") && !plain.contains("delete_segments") && !plain.contains("-start_number") && plain.ends_with(HLS_NOTES)
     spec.resume = .Some(HlsResume { next: 7, joined: true })
-    assert std.text.join(sink_args(spec, .None)?, " ").contains("+append_list -start_number 0 ")
+    assert std.text.join(sink_args(spec, .None)?, " ").contains(" -start_number 7 ")
     spec.resume = .Some(HlsResume { next: 7, joined: false })
-    assert std.text.join(sink_args(spec, .None)?, " ").contains("+append_list -start_number 7 ")
+    assert std.text.join(sink_args(spec, .None)?, " ").contains(" -start_number 7 ")
     spec.resume = .None
     spec.rung = .Some(SinkRung { first_frame: 60, first_segment: 1, base: 7 })
     let late = std.text.join(sink_args(spec, .None)?, " ")

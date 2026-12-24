@@ -142,3 +142,24 @@ test "hostile: lines of nothing but brackets, quotes or escapes neither recurse 
         hz_end(mut m, false, 16 * 1024 * 1024)
     }
 }
+
+test "hostile: a kind that is not known here is named, and what is unknown beside it is not taken for damage" {
+    let line = "{\"Client\":{\"0\":{\"FutureRequest\":{\"0\":{\"request_id\":\"r-1\",\"secret\":\"s\"}}}}}\n"
+    assert (try decode_client_line(line)) is .Err(e) && e == WireError.UnsupportedMessage { kind: "FutureRequest", request_id: .Some("r-1") }
+    let words = WireError.UnsupportedMessage { kind: "FutureRequest", request_id: .None }.to_structured()
+    assert words.code == "unsupported_message" && words.message.contains("FutureRequest") && !words.retryable
+    // A name of 60 KiB, or one that is no word, is not repeated; an id that is none is left out.
+    for name in [std.text.repeat("K", 60_000), "", "a b", "<x>", "\\u0007"] {
+        let odd = "{\"Client\":{\"0\":{\"${name}\":{\"0\":{\"request_id\":\"a b\"}}}}}\n"
+        assert (try decode_client_line(odd)) is .Err(e) && e == WireError.UnsupportedMessage { kind: "", request_id: .None }
+    }
+    // Damage stays damage, also behind an unknown name.
+    for bad in ["{\"Client\":{\"0\":{\"FutureRequest\":{\"0\":}}}}\n", "{\"Client\":{\"0\":{\"FutureRequest\":{}}}\n", "{\"Other\":{\"0\":{\"FutureRequest\":{}}}}\n"] {
+        assert (try decode_client_line(bad)) is .Err(e) && e is .MalformedJson { .. }
+    }
+    // A known kind keeps its meaning when a field is added, and names a field that is wrong.
+    let more = "{\"Client\":{\"0\":{\"SnapshotRequest\":{\"0\":{\"request_id\":\"r-2\",\"later\":{\"x\":[1]}}}}}}\n"
+    assert decode_client_line(more)? == ClientMessage.SnapshotRequest(SnapshotRequest { request_id: "r-2" })
+    let wrong = "{\"Client\":{\"0\":{\"SnapshotRequest\":{\"0\":{\"request_id\":7}}}}}\n"
+    assert (try decode_client_line(wrong)) is .Err(e) && e.to_structured().message.contains("request_id") && !e.to_structured().message.contains("7,")
+}

@@ -66,5 +66,8 @@ priv fn alert_name(es: bool, rule: freemix.protocol.HealthAlertRule) -> str {
         .JournalFenced => tr(es, "Project cannot be saved", "No se puede guardar el proyecto"),
         .HelperRestarted => tr(es, "Helper restarted", "Se reinició un auxiliar"),
         .CertificateExpiring => tr(es, "Certificate expiring", "Certificado por caducar"),
+        .InputStutter => tr(es, "Input stutters", "Una entrada va a saltos"),
+        .TimecodeLost => tr(es, "Timecode lost", "Código de tiempo perdido"),
+        .TimecodeJump => tr(es, "Timecode jumped", "El código de tiempo saltó"),
     }
 }

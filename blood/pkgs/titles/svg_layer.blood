@@ -244,7 +244,7 @@ fn svg_hsl(word: str) -> Option<Color> {
             // `deg` may follow; no other unit is read.
             if r.at + 3 <= r.data.len() && r.data[r.at] == 'd' && r.data[r.at + 1] == 'e' && r.data[r.at + 2] == 'g' { r.at += 3 }
         } else if v.len() < 3 && !percent { return .None }
-        v.push(if v.is_empty() { std.f64.rem_euclid(value, 360.0) / 30.0 } else { unit_clamp(if percent { value / 100.0 } else { value }) })
+        v.push(if v.is_empty() { freemix.types.wrap_f64(value, 360.0) / 30.0 } else { unit_clamp(if percent { value / 100.0 } else { value }) })
         r.gap()
         if v.len() == 3 && r.at < r.data.len() && r.data[r.at] == 47 { r.at += 1 }
     }
@@ -252,7 +252,7 @@ fn svg_hsl(word: str) -> Option<Color> {
     let reach = v[1] * std.f64.min(v[2], 1.0 - v[2])
     let parts: Vec<u8> = []
     for n in [0.0f64, 8.0, 4.0] {
-        let k = std.f64.rem_euclid(n + v[0], 12.0)
+        let k = freemix.types.wrap_f64(n + v[0], 12.0)
         parts.push(opacity_byte(v[2] - reach * std.f64.max(-1.0, std.f64.min(std.f64.min(k - 3.0, 9.0 - k), 1.0))))
     }
     .Some(Color.new(parts[0], parts[1], parts[2], if v.len() == 4 { opacity_byte(v[3]) } else { 255 }))
@@ -313,7 +313,7 @@ fn svg_transform(text: str) -> Affine fails { SvgError } {
             else if name == "translate" && (n == 1 || n == 2) { Affine.new(1.0, 0.0, 0.0, 1.0, v[0], if n == 2 { v[1] } else { 0.0 }) }
             else if name == "scale" && (n == 1 || n == 2) { Affine.new(v[0], 0.0, 0.0, v[n - 1], 0.0, 0.0) }
             else if name == "rotate" && (n == 1 || n == 3) {
-                let (sin, cos) = turn_of(std.f64.rem_euclid(v[0], 360.0))
+                let (sin, cos) = turn_of(freemix.types.wrap_f64(v[0], 360.0))
                 let x: f64 = if n == 3 { v[1] } else { 0.0 }
                 let y: f64 = if n == 3 { v[2] } else { 0.0 }
                 Affine.new(cos, sin, 0.0 - sin, cos, x - cos * x + sin * y, y - sin * x - cos * y)
@@ -730,7 +730,7 @@ fn VectorGradient.color_at(g: VectorGradient, p: VectorPoint) -> Color {
         .Pad => {}
         .Repeat => t = t - std.f64.floor(t)
         .Reflect => {
-            t = std.f64.rem_euclid(t, 2.0)
+            t = freemix.types.wrap_f64(t, 2.0)
             if t > 1.0 { t = 2.0 - t }
         }
     }

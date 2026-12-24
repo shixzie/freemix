@@ -88,6 +88,32 @@ pub fn WasmCall.args(call: WasmCall) -> Vec<WasmArg> {
     }
 }
 
+/// Every function by its type, for whoever writes a module: what each
+/// argument is, then the right it needs and its name.
+pub fn wasm_script_reference() -> str {
+    let shapes: Vec<Vec<WasmArg>> = []
+    let lines: Vec<str> = []
+    for call in WasmCall.all() {
+        let word = if call is .Script(wanted) { "${call.name()}[${wanted.capability().word()}]" } else { call.name() }
+        // A read answers with a number, so it never shares a line with a function that only acts.
+        let shape = call.args()
+        let at = lines.len()
+        for i in 0..shapes.len() { if shapes[i] == shape && lines[i].contains("(result") == (call is .Script(.Read(_))) { at = i } }
+        if at < lines.len() {
+            lines[at].push(" ${word}")
+            continue
+        }
+        let names: Vec<str> = []
+        for arg in shape {
+            names.push(match arg { .Input => "INPUT", .MaybeInput => "INPUT?", .Number => "i64", .Text => "TEXT", .Effect => "EFFECT" })
+        }
+        let answer = if call is .Script(.Read(_)) { " (result i32)" } else { "" }
+        shapes.push(shape)
+        lines.push("(${std.text.join(names, ", ")})${answer}: ${word}")
+    }
+    std.text.join(lines, "; ")
+}
+
 /// Its type as an import.
 pub fn WasmCall.type_of(call: WasmCall) -> freemix.wasm.WasmFuncType {
     let params: Vec<u8> = []
@@ -142,14 +168,48 @@ pub struct WasmScript {
     priv entry: u32
 }
 
-/// Refuses anything but a module that exports `run`, takes nothing except
-/// functions of `freemix_v1` and fits every cap. The answer names the reason.
-pub fn load_wasm_script(bytes: Vec<u8>) -> Result<WasmScript, str> {
-    let limits = freemix.wasm.WasmLimits {
+/// Caps of a script's module, however it is written.
+pub fn wasm_script_limits() -> freemix.wasm.WasmLimits {
+    freemix.wasm.WasmLimits {
         module_bytes: MAX_WASM_SCRIPT_BYTES, pages: MAX_WASM_SCRIPT_PAGES, frames: 4_096, slots: 65_536, table: 16_384,
         instructions: 262_144, functions: 8_192,
     }
-    let program = match (try freemix.wasm.wasm_load(bytes, limits)) {
+}
+
+/// A script's module from the WebAssembly text format. A failure names the
+/// line, the column and what belongs there.
+pub fn load_wat_script(text: str) -> Vec<u8> fails { freemix.wasm.WatError } {
+    let made = freemix.wasm.wat_load(text, wasm_script_limits())?
+    for i in 0..made.program.imports.len() {
+        let wanted = made.program.imports[i]
+        let why = wat_import_problem(wanted, made.program)
+        if !why.is_empty() { fail freemix.wasm.wat_error_at(text, made.imports[i], why) }
+    }
+    if load_wasm_script(made.bytes) is .Err(why) {
+        let hint = if why.contains(" run") { "; it needs (func (export \"run\") ...)" } else { "" }
+        fail freemix.wasm.wat_error_at(text, text.find("(") ?? 0, "${why}${hint}")
+    }
+    made.bytes
+}
+
+priv fn wat_import_problem(wanted: freemix.wasm.WasmImport, program: freemix.wasm.WasmProgram) -> str {
+    let name = wasm_word(wanted.name)
+    if wanted.module != WASM_SCRIPT_NAMESPACE { return "a script imports only from \"${WASM_SCRIPT_NAMESPACE}\", not from \"${wasm_word(wanted.module)}\"" }
+    let .Func(ty) = wanted.kind else { return "${WASM_SCRIPT_NAMESPACE} has only functions; declare memory and globals in the module itself" }
+    let names = ""
+    for call in WasmCall.all() {
+        names.push(if names.is_empty() { call.name() } else { ", ${call.name()}" })
+        if call.name() != wanted.name { continue }
+        if call.type_of() == program.types[ty.to_u64()] { return "" }
+        return "${name} must be declared as (func${call.type_of().wat()})"
+    }
+    "${WASM_SCRIPT_NAMESPACE} has no function ${name}; it has ${names}"
+}
+
+/// Refuses anything but a module that exports `run`, takes nothing except
+/// functions of `freemix_v1` and fits every cap. The answer names the reason.
+pub fn load_wasm_script(bytes: Vec<u8>) -> Result<WasmScript, str> {
+    let program = match (try freemix.wasm.wasm_load(bytes, wasm_script_limits())) {
         .Ok(loaded) => loaded.clone(),
         .Err(why) => return .Err(why.describe()),
     }

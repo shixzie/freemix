@@ -107,10 +107,13 @@ LUTS = {   # name: (kind, file)
     "three-33": ("3D", cube("3D", 33, grid(33, lambda r, g, b: film(b, r, g)))),
     "three-65": ("3D", cube("3D", 65, grid(65, lambda r, g, b: film(g, b, r)))),
 }
+# What is wrong with each file, and the word its refusal must carry.
 BAD = {
-    "short": cube("3D", 17, grid(17, film)[:-1]), "long": cube("1D", 4, [(0., 0., 0.)] * 5), "one-row": cube("1D", 1, [(0., 0., 0.)]),
-    "too-big": b"LUT_3D_SIZE 66\n0 0 0\n", "not-a-number": b"LUT_1D_SIZE 2\n0 0 0\nnan 1 1\n", "words": b"LUT_1D_SIZE 2\n0 0 0\none 1 1\n",
-    "domain": b"LUT_1D_SIZE 2\nDOMAIN_MIN 1 1 1\nDOMAIN_MAX 0 0 0\n0 0 0\n1 1 1\n", "empty": b"", "binary": bytes(range(256)) * 8,
+    "short": ("lut_truncated", cube("3D", 17, grid(17, film)[:-1])), "long": ("lut_extra_values", cube("1D", 4, [(0., 0., 0.)] * 5)),
+    "one-row": ("lut_size", cube("1D", 1, [(0., 0., 0.)])), "too-big": ("lut_grid", b"LUT_3D_SIZE 66\n0 0 0\n"),
+    "not-a-number": ("lut_not_finite", b"LUT_1D_SIZE 2\n0 0 0\nnan 1 1\n"), "words": ("lut_row", b"LUT_1D_SIZE 2\n0 0 0\none 1 1\n"),
+    "domain": ("lut_domain", b"LUT_1D_SIZE 2\nDOMAIN_MIN 1 1 1\nDOMAIN_MAX 0 0 0\n0 0 0\n1 1 1\n"), "empty": ("lut_no_size", b""),
+    "binary": ("lut_unknown_format", bytes(range(256)) * 8),
 }
 
 
@@ -143,11 +146,19 @@ def asc(c, rgb):
     return tuple(255 * min(1., max(0., y + c[3] * (x - y))) for x in v)
 
 
+def asc_open(c, rgb):
+    """The same without its clamps, as a show in linear light grades: only what is recorded is held to 0..1."""
+    v = [x / 255 * s + o for x, s, o in zip(rgb, *c[:2])]
+    v = [x ** p if x > 0 else x for x, p in zip(v, c[2])]
+    y = .2126 * v[0] + .7152 * v[1] + .0722 * v[2]
+    return tuple(255 * min(1., max(0., y + c[3] * (x - y))) for x in v)
+
+
 def ocio(c):
     try: import PyOpenColorIO as O
     except ImportError: return None
     t = O.CDLTransform(); t.setSlope(c[0]); t.setOffset(c[1]); t.setPower(c[2]); t.setSat(c[3])
-    if hasattr(O, "CDL_ASC"): t.setStyle(O.CDL_ASC)
+    t.setStyle(O.CDL_NO_CLAMP if "--linear" in sys.argv else O.CDL_ASC)
     cpu = O.Config.CreateRaw().getProcessor(t).getDefaultCPUProcessor()
     return [tuple(255 * min(1., max(0., v)) for v in cpu.applyRGB([x / 255 for x in p])) for p in PATCHES], O.GetVersion()
 
@@ -242,7 +253,7 @@ def refused(d, method, args):
                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, env=dict(os.environ, FREEMIX_CONTROL_TOKEN=P.keys["admin"]))
     need(r.returncode, "%s was accepted: %s" % (method, r.stdout[:300]))
     need(d.agent("show.get", {})["revision"] == now["revision"], "a refused %s changed the show" % method)
-    return json.loads(r.stderr)["code"]
+    return json.loads(r.stderr).get("reason")
 
 
 def stored(): return sorted(os.listdir(BUNDLE + "/assets/luts")) if os.path.isdir(BUNDLE + "/assets/luts") else []
@@ -336,12 +347,14 @@ def main(linear):
     for name, (_, body) in LUTS.items(): need(open("%s/assets/luts/%s" % (BUNDLE, hashes[name]), "rb").read() == body, name + " was not kept as it was")
     passed("%d LUTs of 2 to 1024 points and 2 to 65 a side, with comments, CRLF and domains, are kept as assets/luts/<sha256>.cube" % len(LUTS))
     codes = {}
-    for name, body in BAD.items():
+    for name, (word, body) in BAD.items():
         open("%s/assets/looks/bad-%s.cube" % (BUNDLE, name), "wb").write(body)
         codes[name] = refused(d, "grades.importLut", {"name": name, "asset": "asset://looks/bad-%s.cube" % name})
     codes["no file"] = refused(d, "grades.importLut", {"name": "none", "asset": "asset://looks/none.cube"})
     os.symlink("/etc/passwd", BUNDLE + "/assets/looks/link.cube"); codes["a link"] = refused(d, "grades.importLut", {"name": "link", "asset": "asset://looks/link.cube"})
     need(stored() == sorted(hashes.values()), "a refused file was kept")
+    words = dict({name: word for name, (word, _) in BAD.items()}, **{"no file": "unknown_asset", "a link": "lut_link"})
+    need(codes == words, "the refusals say %r, not %r" % (codes, words))
     passed("refused without a trace: " + ", ".join("%s (%s)" % row for row in codes.items()))
 
     # Keys with every curve, on the layer of scene 1.
@@ -410,9 +423,10 @@ def main(linear):
             if name == "three-2": need(tri[1] > 4 * MOST, "the hard cube does not tell the two ways apart")
         else:
             c = CDLS[int(name[4:])]
-            want = [asc(c, p) for p in PATCHES]
-            say("%s against the ASC formula: mean %.3f, at most %.2f" % ((name,) + judge(name, picture, want)))
-            if ocio(c) is None: say("OpenColorIO is not installed"); continue
+            form, way = (asc_open, "ASC formula without clamps") if "--linear" in sys.argv else (asc, "ASC formula")
+            say("%s against the %s: mean %.3f, at most %.2f" % ((name, way) + judge(name, picture, [form(c, p) for p in PATCHES])))
+            if os.environ.get("GRADE_OCIO") == "0": say("OpenColorIO was left out by GRADE_OCIO=0"); continue
+            need(ocio(c) is not None, "OpenColorIO is missing (GRADE_OCIO=0 leaves it out)")
             other, version = ocio(c)
             say("%s against OpenColorIO %s: mean %.3f, at most %.2f" % ((name, version) + judge(name, picture, other)))
     passed("every LUT looks as in FFmpeg, 3D ones tetrahedral, and every CDL as the ASC formula")
@@ -502,6 +516,7 @@ def ffmpeg_count(clip):
 
 
 print("VERSIONS " + subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout.split("\n")[0])
+if sys.argv[1:] not in ([], ["--linear"]): sys.exit("usage: grade_daemon.sh [--linear]")
 try: main("--linear" in sys.argv[1:])
 finally:
     for d in P.daemons:

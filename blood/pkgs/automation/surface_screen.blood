@@ -18,10 +18,14 @@ pub const SURFACE_MAX_PADS: u64 = 128
 priv const SURFACE_NAMES_MS: u64 = 500
 
 @derive(Copy, Eq, Show)
-pub enum SurfaceScreenKind { Mackie, MackieExtender }
+pub enum SurfaceScreenKind { Mackie, MackieExtender, Hui }
+
+/// A HUI has four letters for each strip and no line for the level.
+priv const SURFACE_HUI_WIDTH: u64 = 4
+priv fn SurfaceScreenKind.lines(kind: SurfaceScreenKind) -> u64 { if kind is .Hui { 1 } else { 2 } }
 
 /// The device byte of Mackie's messages.
-priv fn SurfaceScreenKind.model(kind: SurfaceScreenKind) -> u8 { match kind { .Mackie => 0x14, .MackieExtender => 0x15 } }
+priv fn SurfaceScreenKind.model(kind: SurfaceScreenKind) -> u8 { match kind { .Mackie => 0x14, .MackieExtender => 0x15, .Hui => 0x05 } }
 
 pub struct SurfaceScreenRow {
     pub device: u64
@@ -68,7 +72,7 @@ priv struct SurfaceFilePad {
 }
 
 priv fn surface_screen_kind(word: str) -> Option<SurfaceScreenKind> {
-    match word { "mackie" => .Some(.Mackie), "mackie-extender" => .Some(.MackieExtender), _ => .None }
+    match word { "mackie" => .Some(.Mackie), "mackie-extender" => .Some(.MackieExtender), "hui" => .Some(.Hui), _ => .None }
 }
 
 priv fn surface_screen(saved: SurfaceFileScreen, row: u64, devices: [SurfaceFileDevice], plan: SurfacePlan) -> SurfaceScreenRow fails { SurfacePlanError } {
@@ -76,6 +80,7 @@ priv fn surface_screen(saved: SurfaceFileScreen, row: u64, devices: [SurfaceFile
     if !plan.layout.devices[device].link.is_midi() { fail SurfacePlanError.Screen { row, problem: .Device } }
     if !plan.layout.devices[device].may_mix() { fail SurfacePlanError.Screen { row, problem: .Permission } }
     let .Some(kind) = surface_screen_kind(saved.kind) else { fail SurfacePlanError.Screen { row, problem: .Output } }
+    if (kind is .Hui) != plan.layout.devices[device].hui { fail SurfacePlanError.Screen { row, problem: .Output } }
     for other in plan.screens { if other.device == device { fail SurfacePlanError.Screen { row, problem: .Taken } } }
     if saved.strips.is_empty() || saved.strips.len() > SURFACE_SCREEN_CELLS { fail SurfacePlanError.Screen { row, problem: .Range } }
     if saved.rings.len() > SURFACE_SCREEN_CELLS { fail SurfacePlanError.Screen { row, problem: .Range } }
@@ -180,6 +185,7 @@ priv fn surface_level_text(level: Option<SurfaceLevel>) -> str {
 }
 
 priv fn surface_cell_message(kind: SurfaceScreenKind, line: u64, cell: u64, text: Vec<u8>) -> Vec<u8> {
+    if kind is .Hui { return hui_cell_message(cell, surface_screen_text(std.bytes.to_str(text.view_of()) ?? "", SURFACE_HUI_WIDTH, "")) }
     let out: Vec<u8> = [0xF0u8, 0x00, 0x00, 0x66, kind.model(), 0x12, (line * SURFACE_SCREEN_LINE + cell * SURFACE_CELL_WIDTH).to_u8()]
     for b in text { out.push(b) }
     out.push(0xF7)
@@ -344,6 +350,7 @@ pub fn SurfaceScreens.feedback(mut s: SurfaceScreens, view: SurfaceView, now_ms:
             let row = s.cells[i].row
             let cell = s.cells[i].cell
             let device = s.screens[row].device
+            if line >= s.screens[row].kind.lines() { continue }
             let .Some(generation) = s.generations[device] else { continue }
             let text = surface_padded(s.cell_text(s.screens[row].cells[cell], line, view))
             if s.cells[i].sent[line] == .Some(text.clone()) { continue }
@@ -372,7 +379,7 @@ pub fn SurfaceScreens.dark(s: SurfaceScreens) -> Vec<SurfaceMessage> {
     for state in s.cells {
         let device = s.screens[state.row].device
         let .Some(generation) = s.generations[device] else { continue }
-        for line in 0..2 { out.push(SurfaceMessage { device, generation, bytes: surface_cell_message(s.screens[state.row].kind, line, state.cell, surface_padded("")) }) }
+        for line in 0..s.screens[state.row].kind.lines() { out.push(SurfaceMessage { device, generation, bytes: surface_cell_message(s.screens[state.row].kind, line, state.cell, surface_padded("")) }) }
     }
     for device in 0..s.launchpads.len() {
         let .Some(generation) = s.generations[device] else { continue }

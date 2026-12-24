@@ -22,3 +22,30 @@ test "grade keys: the page offers a graded layer's numbers and sends their curve
     assert sent.change.tracks == [klt_track("grade_exposure", "0,-500,2;30,900,0")].to_vec()
     for n in 0..23u8 { assert !kf_channel_title(.Grade(n)).is_empty() }
 }
+
+test "grade keys: the page offers the points a layer's curves have, in the units of the Grade page" {
+    let l = KeyframesLink {}
+    let s = new_keyframes_state(1)
+    klt_connect(mut l, mut s, .Some(klt_server(1)))
+    link_open(mut l, .Scene, 7)
+    link_take(mut l, klt_message(1, 5, klt_tracks([klt_track("grade_curve_red_2", "0,3000,2;30,7000,0")].to_vec())))
+    let rest: Vec<i32> = [0, 1_000, 1_000, 6_500, 0, 0, 0, 0, 0, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 0, 0, 0, 0, 1_000_000]
+    let one = freemix.protocol.AnimationTarget { id: 1, name: "Camera", x: 0, y: 0, width: 960, height: 540, rotation: 0, tilt: 0, opacity: 255, grade: .Some(rest),
+        curves: .Some(freemix.color.GradeCurveSet { red: freemix.color.grade_curve("0,0 4000,3000 10000,10000") }) }
+    link_take(mut l, klt_message(1, 5, .Targets { offset: 0, total: 1, targets: [one].to_vec() }))
+    klt_pass(mut l, mut s)
+    let offered: Vec<str> = []
+    for i in 0..freemix.animation.KEY_CHANNEL_COUNT {
+        let channel = freemix.animation.key_channel_at(i)
+        for j in 0..i { assert freemix.animation.key_channel_at(j) != channel }
+        if channel is .Grade(n) && n >= 23 && kf_offered(s, channel) { offered.push(kf_channel_title(channel)) }
+    }
+    assert keyframes_ready(s) && offered == ["Curve red %, point 1", "Curve red %, point 2", "Curve red %, point 3"].to_vec()
+    assert s.channel == .Grade(40) && kf_text(.Grade(40), 3_000) == "30"
+    s.edit.select([freemix.animation.KeyMark { target: 1, channel: .Grade(40), time: 30 }])
+    keyframes_press(mut s, KeyframesForm { time: "30", value: "90" }, KF_SET)
+    keyframes_press(mut s, KeyframesForm {}, KF_SAVE)
+    let .Some(save) = s.edit.next_save() else { assert false; return }
+    let .Ok(sent) = link_submit(l, save) else { assert false; return }
+    assert sent.change.tracks == [klt_track("grade_curve_red_2", "0,3000,2;30,9000,0")].to_vec()
+}

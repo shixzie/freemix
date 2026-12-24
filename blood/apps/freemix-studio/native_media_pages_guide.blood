@@ -253,9 +253,12 @@ priv fn guide_media_reason(n: NativeState, page: WindowPage, c: GuideControl) ->
         .Statistics => .Some(guide_station_reason(n.station, c.tag)),
         .Feeds => .Some(guide_feed_reason(n.feeds, c.tag)),
         .Nodes => .Some(guide_relay_reason(n.nodes, c.tag)),
+        .Presenter => .Some(guide_presenter_reason(n.presenter, c.tag)),
+        .Sources => .Some(guide_sources_reason(n.sources, c.tag)),
         .Surfaces => .Some(guide_surface_reason(n.surfaces, c.tag)),
         .Scripts => .Some(guide_scripts_reason(n.scripts, c.tag)),
         .Intercom => .Some(guide_intercom_reason(n.intercom, n.voice, c.tag)),
+        .Headphones => .Some(guide_monitor_reason(n.intercom, c.tag)),
         _ => .None,
     }
 }
@@ -358,9 +361,12 @@ priv fn guide_bind_media(mut g: GuideDesk, l: GuideLists, p: MediaPanes) needs {
     guide_bind_station(mut g, l, p.station)
     guide_bind_feeds(mut g, l, p.feeds)
     guide_bind_nodes(mut g, l, p.nodes)
+    guide_bind_presenter(mut g, l, p.presenter)
     guide_bind_surface(mut g, l, p.surfaces)
+    guide_bind_sources(mut g, l, p.sources)
     guide_bind_scripts(mut g, l, p.scripts)
     guide_bind_intercom(mut g, l, p.intercom)
+    guide_bind_monitor(mut g, l, p.phones)
     guide_bind_keys(mut g, l, p.console)
     guide_bind_devices(mut g, l, p.devices)
     guide_bind_production(mut g, l, p)
@@ -389,9 +395,12 @@ priv fn guide_label_media(mut p: MediaPanes, l: freemix.ui.GuideLanguage, button
     station_language(mut p.station, l)
     feed_desk_language(mut p.feeds, l)
     relay_pane_language(mut p.nodes, l)
+    presenter_pane_language(mut p.presenter, l)
     surface_desk_language(mut p.surfaces, l)
+    sources_pane_language(mut p.sources, l)
     scripts_pane_language(mut p.scripts, l)
     ir_pane_language(mut p.intercom, l)
+    hp_pane_language(mut p.phones, l)
     keys_pane_language(mut p.console, l)
     devices_language(mut p.devices, l)
     clock_page_language(mut p.clocks, l)

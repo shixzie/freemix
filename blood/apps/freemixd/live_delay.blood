@@ -37,6 +37,8 @@ priv struct LiveDelayDesk {
     /// Set at startup from fresh randomness; at 0 every order is refused.
     run: u64 = 0
     clips: bool = false
+    /// A linear show whose histories had to be kept in 8 bits.
+    shallow: bool = false
     next_ticket: u64 = 1
     closed: bool = false
 }
@@ -47,13 +49,24 @@ priv fn live_delay_fits(kind: freemix.model.InputKind) -> bool {
 }
 
 /// Call after `validate_grants`. Checks inputs, sizes and the memory of all
-/// lanes together, and allocates no pictures. `run` is fresh and not 0.
-priv fn prepare_live_delays(p: freemix.model.Project, launch: LiveDelayLaunch, run: u64) -> LiveDelayDesk fails { MediaError } {
+/// lanes together, and allocates no pictures. `run` is fresh and not 0. In a
+/// `linear` show the history keeps all the bits of its sources, unless that,
+/// which takes twice the memory, does not fit: `shallow` then says so.
+priv fn prepare_live_delays(p: freemix.model.Project, launch: LiveDelayLaunch, run: u64, linear: bool = false) -> LiveDelayDesk fails { MediaError } {
     if launch.grants.is_empty() { return LiveDelayDesk {} }
     if run == 0 { fail MediaError { message: "cannot establish a live delay run identity" } }
-    let canvas = native_canvas(p)?
     let limit = (launch.mib ?? LIVE_DELAY_MIB) * 1_048_576
-    let desk = LiveDelayDesk { limit_bytes: limit, run, clips: launch.clips.is_some() }
+    let desk = LiveDelayDesk { limit_bytes: limit, run, clips: launch.clips.is_some(), shallow: linear }
+    if linear && (try live_delay_rows(p, launch, limit, true)) is .Ok(rows) {
+        desk.rows = move rows
+        desk.shallow = false
+    } else { desk.rows = live_delay_rows(p, launch, limit, false)? }
+    move desk
+}
+
+priv fn live_delay_rows(p: freemix.model.Project, launch: LiveDelayLaunch, limit: u64, deep: bool) -> Vec<LiveDelayRow> fails { MediaError } {
+    let canvas = native_canvas(p)?
+    let rows: Vec<LiveDelayRow> = []
     let left = limit
     for grant in launch.grants {
         let id = freemix.types.InputId { value: grant.input }
@@ -62,7 +75,7 @@ priv fn prepare_live_delays(p: freemix.model.Project, launch: LiveDelayLaunch, r
         // Discrete channel maps can widen a source at any time.
         let spec = freemix.playback.LiveDelaySpec {
             width: canvas.width, height: canvas.height, rate: canvas.rate, channels: freemix.playback.MAX_LIVE_DELAY_CHANNELS,
-            window: grant.window, hold: grant.hold, max_bytes: left, underrun: launch.underrun ?? .Hold,
+            window: grant.window, hold: grant.hold, max_bytes: left, underrun: launch.underrun ?? .Hold, deep,
         }
         let need = spec.estimate() catch { _ => fail input_error(id, "the live delay is too long") }
         if !need.fits() {
@@ -71,9 +84,9 @@ priv fn prepare_live_delays(p: freemix.model.Project, launch: LiveDelayLaunch, r
         }
         let ring = freemix.playback.LiveDelayRing.new(spec) catch { _ => fail input_error(id, "the live delay does not fit") }
         left -= need.total_bytes
-        desk.rows.push(LiveDelayRow { input: id, ring: move ring })
+        rows.push(LiveDelayRow { input: id, ring: move ring })
     }
-    move desk
+    move rows
 }
 
 /// Whether the input's delay is applied here.
@@ -171,8 +184,8 @@ priv fn finish_live_delays(
         row.wanted = show.inputs[i].video_delay_frames.to_u64()
         let _ = try row.ring.set_delay(std.num.min<u64>(row.wanted, row.ring.spec().window - 1))
         let fresh = take_slot(mut frames, row.input, false)
-        // The history is kept, and was budgeted, in 8 bits.
-        if fresh.take() is .Some(picture) { fresh = try freemix.live_video.frame_codes(move picture) }
+        // A history budgeted for 8 bits is kept in 8 bits.
+        if !row.ring.spec().deep && fresh.take() is .Some(picture) { fresh = try freemix.live_video.frame_codes(move picture) }
         let block: Option<freemix.live_audio.SourceBlock> = .None
         for k in 0..blocks.len() {
             if blocks[k].input == row.input {

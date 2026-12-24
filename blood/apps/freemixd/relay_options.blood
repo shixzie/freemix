@@ -15,6 +15,13 @@ namespace freemixd_main
 // `freemixd relay approve` are served. Without `sealed`, any address other
 // than loopback is refused.
 //
+// `returns` sends sound back: the named node plays what that output carries, if
+// it was started with a speaker. Give the output an intercom channel or a bus,
+// and leave the node's own microphone out (the channel's listener, or the
+// output's mix-minus), or the people there hear themselves:
+//
+//   "returns":[{"node":"edit-suite","output":2}]
+//
 // An input takes a source with the device key `relay:<node>:<key>` and also
 // needs its own --allow-capture.
 
@@ -44,6 +51,8 @@ pub enum RelayFileError {
     Node { row: u64 }
     /// A token is shared with another node or a FreeMix login.
     Reused { row: u64 }
+    /// Of `returns`, counted from 1.
+    Return { row: u64 }
 }
 
 pub fn RelayFileError.message(e: RelayFileError) -> str {
@@ -62,6 +71,7 @@ pub fn RelayFileError.message(e: RelayFileError) -> str {
         .Count => "the capture relay file must name 1 to 32 nodes"
         .Node { row } => "capture relay node ${row}: the id, token digest or sources are not valid or are repeated"
         .Reused { row } => "capture relay node ${row}: its token is already used by another node or a FreeMix login"
+        .Return { row } => "capture relay return ${row}: name one of the nodes once, and an output's number"
     }
 }
 
@@ -71,7 +81,11 @@ priv struct RelayFileNode { id: str, token_sha256: str, sources: Vec<str> }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct RelayFile { version: u64, listen: str = "127.0.0.1", port: u64, nodes: Vec<RelayFileNode> = [], sealed: Option<str> = .None }
+priv struct RelayFileReturn { node: str, output: u64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RelayFile { version: u64, listen: str = "127.0.0.1", port: u64, nodes: Vec<RelayFileNode> = [], sealed: Option<str> = .None, returns: Vec<RelayFileReturn> = [] }
 
 /// No Show: it names machines.
 pub struct RelayLaunch {
@@ -79,7 +93,12 @@ pub struct RelayLaunch {
     pub grants: Vec<freemix.capture_node.RelayGrant>
     /// The folder of paired nodes, which then take the place of `grants`.
     pub sealed: Option<str> = .None
+    pub returns: Vec<RelayReturn> = []
 }
+
+/// The node hears this output.
+@derive(Eq)
+pub struct RelayReturn { pub node_id: str, pub output: u64 }
 
 /// For `RelaySeal.Studio`.
 priv fn relay_studio(launch: RelayLaunch) -> freemix.capture_node.RelayStudioConfig {
@@ -153,6 +172,17 @@ priv fn check_relay_ports(ports: freemix.devices.BridgeGrants, project: freemix.
     }
 }
 
+priv fn plan_returns(rows: Vec<RelayFileReturn>, nodes: Option<Vec<str>>) -> Vec<RelayReturn> fails { RelayFileError } {
+    let out: Vec<RelayReturn> = []
+    for row in rows {
+        let bad = RelayFileError.Return { row: out.len() + 1 }
+        let known = if nodes is .Some(list) { list.contains(row.node) } else { feed_name(row.node) }
+        if !known || row.output == 0 || out.len() >= RELAY_FILE_NODES || (out.any { r => r.node_id == row.node }) { fail bad }
+        out.push(RelayReturn { node_id: row.node.clone(), output: row.output })
+    }
+    out
+}
+
 priv fn plan_relay(bytes: [u8], keys: StaticDigests, own: [u16]) -> RelayLaunch fails { RelayFileError } {
     let raw = std.json.decode_value_bytes(bytes, 8) catch { _ => fail RelayFileError.Invalid }
     if feed_repeats_name(raw) { fail RelayFileError.Invalid }
@@ -165,7 +195,7 @@ priv fn plan_relay(bytes: [u8], keys: StaticDigests, own: [u16]) -> RelayLaunch 
     let .Some(address) = freemix.capture_node.relay_address(listen) else { fail RelayFileError.NotLoopback }
     if file.sealed is .Some(dir) {
         if !feed_absolute(dir) || !file.nodes.is_empty() { fail RelayFileError.Sealed }
-        return RelayLaunch { listen, grants: [], sealed: .Some(dir) }
+        return RelayLaunch { listen, grants: [], sealed: .Some(dir), returns: plan_returns(file.returns, .None)? }
     }
     if !freemix.capture_node.relay_loopback(address) { fail RelayFileError.NotLoopback }
     if file.nodes.is_empty() || file.nodes.len() > RELAY_FILE_NODES { fail RelayFileError.Count }
@@ -190,7 +220,8 @@ priv fn plan_relay(bytes: [u8], keys: StaticDigests, own: [u16]) -> RelayLaunch 
             node_id: node.id.clone(), token: freemix.capture_node.RelayToken.from_digest(digest.as_bytes()), sources,
         })
     }
-    RelayLaunch { listen, grants }
+    let returns = plan_returns(file.returns, .Some(file.nodes.map { n => n.id.clone() }))?
+    RelayLaunch { listen, grants, returns }
 }
 
 /// Read once at startup, with the same file rules as `--data-feeds`. `own`

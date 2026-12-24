@@ -10,6 +10,7 @@ priv struct ChromeState {
     closed: bool = false
     heard: Vec<u8> = []
     health: ChromiumHealth = .Good
+    filled: bool = false
     /// Whether a page's process had to be found, for each look.
     looks: Vec<bool> = []
     complaint: bool = false
@@ -52,6 +53,7 @@ priv layer FakeChrome: ChromiumLink, ChromiumPixels, Chrome {
             s.health
         }
     }
+    fn heavy() -> bool { state.with { s => s.filled } }
     fn unconfined() -> bool { state.with { s => s.complaint } }
     fn end_engine() { state.with { mut s => s.ends += 1 } }
     /// The "picture" is its own pixels.
@@ -317,9 +319,49 @@ test "browser linux: pictures refused or lost while a page arrives begin again u
     } }
 }
 
+test "browser linux: a picture of before does not end the wait for refused ones" {
+    provide { FakeChrome } { provide { ChromiumEngineLayer } {
+        chrome_ready()
+        WebkitEngine.configure(WebkitSetup { width: 2, height: 1, rate_num: 30, rate_den: 1, zoom: 100, transparent: true, audio: false, interactive: true, connections: false, css: "" })
+        let _ = chrome_shows("https://a.example/", "L1")
+        let begun = told()
+        let _ = engine_events()
+        let id: u64 = 0
+        for r in begun { if r.method == "Page.startScreencast" { id = r.id } }
+        assert WebkitEngine.snapshot(2, 1) && id > 0
+        chrome_says("{\"id\":${id},\"error\":{\"code\":-32000,\"message\":\"Not attached to an active page\"}}")
+        chrome_says(cast_frame("AAECAwQFBgc=", 1))
+        WebkitEngine.turn(1)
+        assert engine_events().any { e => e is .Straight { .. } }
+        let again = false
+        for _ in 0..5 {
+            WebkitEngine.turn(10)
+            for r in told() { if r.method == "Page.startScreencast" { again = true } }
+        }
+        assert again
+    } }
+}
+
+test "browser linux: a request open when the next page arrives ends, so its only picture is not lost to the page before" {
+    provide { FakeChrome } { provide { ChromiumEngineLayer } {
+        chrome_ready()
+        WebkitEngine.configure(WebkitSetup { width: 2, height: 1, rate_num: 30, rate_den: 1, zoom: 100, transparent: true, audio: false, interactive: true, connections: false, css: "" })
+        let _ = chrome_shows("https://a.example/", "L1")
+        let _ = engine_events()
+        assert WebkitEngine.snapshot(2, 1)
+        let next = chrome_shows("https://a.example/next", "L2")
+        assert engine_events() == [WebkitEvent.Picture { pixels: .None }, .Committed { page: next }]
+        // Page at rest: this picture comes once. It waits for the new page's own request.
+        chrome_says(cast_frame("AAECAwQFBgc=", 9))
+        WebkitEngine.turn(1)
+        assert engine_events().is_empty() && WebkitEngine.snapshot(2, 1)
+        assert engine_events() == [WebkitEvent.Straight { pixels: [0u8, 85, 170, 3, 146, 182, 219, 7].to_vec() }]
+    } }
+}
+
 test "browser linux: a hung, heavy, unsandboxed, garbled or dead engine ends the helper with a code the host can name" {
     let cases: Vec<(str, ChromiumEnd, BrowserFault)> = [
-        ("hung", .Hung, .Hung), ("heavy", .Memory, .Memory), ("bare", .Sandbox, .Unsandboxed), ("garbled", .Garbled, .Engine), ("dead", .Gone, .Engine),
+        ("hung", .Hung, .Hung), ("heavy", .Memory, .Memory), ("filled", .Memory, .Memory), ("bare", .Sandbox, .Unsandboxed), ("garbled", .Garbled, .Engine), ("dead", .Gone, .Engine),
     ]
     for case in cases {
         provide { FakeChrome } { provide { ChromiumEngineLayer } {
@@ -327,6 +369,10 @@ test "browser linux: a hung, heavy, unsandboxed, garbled or dead engine ends the
             let _ = engine_events()
             match case.0 {
                 "heavy" => Chrome.with { mut s => s.health = .Heavy },
+                "filled" => {
+                    for _ in 0..12 { WebkitEngine.turn(100) }
+                    Chrome.with { mut s => s.filled = true }
+                }
                 "bare" => Chrome.with { mut s => s.health = .Bare },
                 "garbled" => chrome_says("{{"),
                 "dead" => Chrome.with { mut s => s.closed = true },
@@ -339,6 +385,8 @@ test "browser linux: a hung, heavy, unsandboxed, garbled or dead engine ends the
             }
             assert ChromiumState.ended() == .Some(case.1) && WebkitEngine.event() == .Some(.Unfit)
             assert browser_exit_fault(.Code { code: case.1.exit_code() }) == case.2
+            // Memory runs out in tenths of a second, so it is weighed that often.
+            if case.0 == "filled" { assert turns <= 3 }
             if case.0 == "hung" { assert turns >= CHROMIUM_HANG_MS / 100 && turns < CHROMIUM_HANG_MS / 100 + 15 }
             ChromiumState.finish()
             assert Chrome.look().ends == 1
@@ -412,7 +460,7 @@ test "browser linux: Chromium starts without a port, with its sandbox, and with 
     let spec = chromium_start(plan, "/opt/chromium", 4_100, chromium_cores("0-7"))
     let line = ""
     for word in spec.args { line.push("${word} ") }
-    assert spec.program == "/bin/sh" && spec.args[3] == "4,5,6,7" && spec.args[4] == "/opt/chromium"
+    assert spec.program == "/bin/sh" && spec.args[3] == "4,5,6,7" && spec.args[4] == "${(BROWSER_MEMORY_DEFAULT + CHROMIUM_SPARE_MIB) * 1_024}" && spec.args[5] == "/opt/chromium"
     for word in ["--headless=new", "--remote-debugging-pipe", "--user-data-dir=/show/browser-profiles/input-7", "--proxy-server=socks5://127.0.0.1:4100",
         "--proxy-bypass-list=<-loopback>", "--mute-audio"] { assert spec.args.contains(word) }
     assert !line.contains("--no-sandbox") && !line.contains("remote-debugging-port") && !line.contains("disable-web-security")

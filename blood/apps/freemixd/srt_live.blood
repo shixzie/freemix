@@ -189,7 +189,7 @@ priv fn srt_launch_child(mut r: SrtReader, now_ms: u64) needs { freemix.process.
     fails { freemix.network.SrtLiveFault } {
     let spec = freemix.process.ProcSpec {
         program: "ffmpeg", args: srt_decode_args(r.plan), env: .Some(srt_child_env()), stdin: true,
-        stdout: r.plan.grant.video, extra: if r.plan.grant.audio { .FromChild } else { .Off },
+        stdout: r.plan.grant.video, stdout_bytes: freemix.live_source.picture_pipe(true, srt_frame_bytes(r.plan)), extra: if r.plan.grant.audio { .FromChild } else { .Off },
     }
     let id = freemix.process.Processes.start(spec) catch {
         freemix.process.ProcError.SpawnFailed { code, .. } if code == std.os.ENOENT => {

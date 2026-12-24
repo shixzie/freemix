@@ -239,7 +239,7 @@ priv fn link_finish(mut l: KeyframesLink) {
         targets.push(freemix.animation.KeyTarget { id: t.id, name: t.name.clone(), x: t.x, y: t.y, width: t.width, height: t.height,
             rotation: t.rotation.to_i64(), tilt: t.tilt.to_i64(), opacity: t.opacity.to_i64(), crop, key_color: link_color_value(own.key),
             fill: link_color_value(own.fill), stroke: link_color_value(own.stroke), shadow: link_color_value(own.shadow), background: link_color_value(own.background),
-            grade: (t.grade.clone() ?? []).map { v => v.to_i64() } })
+            grade: (t.grade.clone() ?? []).map { v => v.to_i64() }, points: freemix.color.grade_curve_keys(t.curves, t.hue_curves) })
     }
     let .Some(saved) = link_saved(owner, p.times, p.tracks) else {
         link_refuse(mut l, LINK_UNREADABLE)

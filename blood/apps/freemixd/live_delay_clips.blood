@@ -75,7 +75,7 @@ priv fn clip_stereo(mut out: Vec<f32>, sound: [f32], samples: u64) {
 }
 
 priv fn push_live_clip(mut movie: LiveClipMovie, spec: freemix.live_sink.SinkSpec, picture: [u8],
-    size: freemix.types.VideoDimensions, sound: [f32], samples: u64)
+    format: freemix.types.VideoFormat, sound: [f32], samples: u64)
     -> freemix.playback.LiveClipAnswer needs { freemix.live_sink.Sinks } {
     // A push past the queue would drop the frame, so look first.
     let status = freemix.live_sink.Sinks.status(movie.handle) catch { _ => return .Failed }
@@ -83,8 +83,14 @@ priv fn push_live_clip(mut movie: LiveClipMovie, spec: freemix.live_sink.SinkSpe
     if status.queued_frames >= spec.queue_frames { return .Full }
     clip_stereo(mut movie.stereo, sound, samples)
     let bytes = spec.width * spec.height * 4
-    let pushed = if size.width == spec.width && size.height == spec.height && picture.len() == bytes {
+    let pushed = if format.dims.width == spec.width && format.dims.height == spec.height && picture.len() == bytes && format.pixel == .Rgba8 {
         try freemix.live_sink.Sinks.push(movie.handle, picture, movie.stereo)
+    } else if format.pixel != .Rgba8 {
+        // The history keeps 16 bits; a clip's encoder takes 8.
+        let deep = freemix.types.RawVideo { format, data: picture.to_vec(), pts_ns: 0, duration_ns: format.rate.frame_ns() }
+        let flat = freemix.live_video.frame_codes(move deep) catch { _ => return .Failed }
+        if flat.data.len() != bytes { return .Failed }
+        try freemix.live_sink.Sinks.push(movie.handle, flat.data, movie.stereo)
     } else {
         let colour: u32 = 0
         if picture.len() == 4 { colour = (picture[0].to_u32() << 16) | (picture[1].to_u32() << 8) | picture[2].to_u32() }
@@ -111,12 +117,12 @@ priv layer LiveClipMovies(spec: Option<freemix.live_sink.SinkSpec>): freemix.pla
             true
         }
     }
-    fn frame(ticket: u64, picture: [u8], size: freemix.types.VideoDimensions, sound: [f32], samples: u64) -> freemix.playback.LiveClipAnswer {
+    fn frame(ticket: u64, picture: [u8], format: freemix.types.VideoFormat, sound: [f32], samples: u64) -> freemix.playback.LiveClipAnswer {
         let .Some(s) = spec else { return .Failed }
         state.with { mut desk =>
             let .Some(movie) = desk.movie.take() else { return .Failed }
             let answer = if movie.ticket == ticket && movie.state == .Working {
-                push_live_clip(mut movie, s, picture, size, sound, samples)
+                push_live_clip(mut movie, s, picture, format, sound, samples)
             } else { .Failed }
             desk.movie = .Some(move movie)
             answer

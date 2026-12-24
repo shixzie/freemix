@@ -6,13 +6,17 @@ namespace freemixd_main
 priv const MAX_ADMITTED_FILES: u64 = 256
 
 @derive(Copy, Eq, Show)
-priv enum AdmissionFault { Address, Login, Omt, Camera, Sound, Screen, MacScreen, NoFolder, Outside, Missing, NoMedia, TooMany, Store }
+priv enum AdmissionFault { Address, Login, Omt, NoDirectory, NotListed, Several, Taken, Camera, Sound, Screen, MacScreen, NoFolder, Outside, Missing, NoMedia, TooMany, Store }
 
 priv fn admission_fault_text(f: AdmissionFault) -> str {
     match f {
         .Address => "this address cannot be opened as a plain network source"
         .Login => "the login is not known here, or its file is missing, open to others, or for another address"
         .Omt => "an OMT source needs the numeric address and port of one machine"
+        .NoDirectory => "a sender is found by name only on the server of --omt-discovery; give its IP:PORT instead"
+        .NotListed => "the discovery server lists no sender with this name"
+        .Several => "more than one sender uses this name; give the IP:PORT of the one you mean"
+        .Taken => "this sender is admitted already"
         .Camera => "invalid camera selector or format"
         .Sound => "invalid sound device"
         .Screen => "this display or window was not found, or more than one fits"
@@ -47,6 +51,7 @@ priv fn admission_kind(source: freemix.protocol.AdmissionSource) -> Option<freem
             credential: if login.is_empty() { .None } else { .Some(login.clone()) },
         } })
         .Omt { address } => .Some(.NetworkStream { config: freemix.model.NetworkStreamConfig { url: omt_admission_url(address) } })
+        .OmtSender { address, .. } => if address.is_empty() { .None } else { .Some(.NetworkStream { config: freemix.model.NetworkStreamConfig { url: omt_admission_url(address) } }) }
         .Camera { key, width, height, rate_num, rate_den, microphone } => .Some(.Device { stable_key: key.clone(), capture: freemix.model.CaptureConfig {
             width: width.to_u64(), height: height.to_u64(), frame_rate: freemix.types.FrameRate { num: rate_num.to_u64(), den: rate_den.to_u64() },
             audio_device: if microphone.is_empty() { .None } else { .Some(microphone.clone()) },
@@ -120,10 +125,12 @@ priv fn resolve_admission(name: str, source: freemix.protocol.AdmissionSource, f
             if !freemix.model.credential_name_is_valid(name) { fail AdmissionFault.Login }
             found.secret = .Some(load_network_secret(NetworkSecretFile { name: name.clone(), path: file.clone() }, bundle) catch { _ => fail AdmissionFault.Login })
         }
-        .Omt { address } => {
-            // The words of `--omt-input`; a name would need its discovery server.
+        .Omt { address } | .OmtSender { address, .. } => {
+            // The words of `--omt-input`, always with a port.
             if address.contains("@") { fail AdmissionFault.Omt }
-            found.omt = .Some(omt_input_grant("1=${address}") catch { _ => fail AdmissionFault.Omt })
+            let grant = omt_input_grant("1=${address}") catch { _ => fail AdmissionFault.Omt }
+            if source is .OmtSender { sender, .. } { grant.name = .Some(sender.clone()) }
+            found.omt = .Some(grant)
             let .Some(kind) = found.kind else { fail AdmissionFault.Omt }
             let _ = admission_network(kind) catch { _ => fail AdmissionFault.Omt }
         }

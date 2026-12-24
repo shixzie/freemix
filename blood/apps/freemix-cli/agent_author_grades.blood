@@ -75,6 +75,8 @@ priv struct AuPreviewScopes {
 priv struct AuPreview {
     graded: bool
     approximate: bool
+    /// The saved grade as its keyframes have it in this picture.
+    @std.Json(omit_empty: true) keyed: Option<AuGradeValues> = .None
     picture: AuPreviewPicture
     saved: freemix.protocol.GradePreviewLevels
     draft: freemix.protocol.GradePreviewLevels
@@ -134,7 +136,7 @@ priv fn au_grade_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("grades.luts", "Lists the LUTs the show keeps, for lut in a grade. Their files are not shown.",
         .Graphics, GX_READ, false, gx_page_params([])))
     let look = au_with(au_grade_target_params(), au_grade_value_params(false))
-    out.push(agent_spec("grades.preview", "Draws a still of a target as a PNG: its saved grade left of the wipe, these values right of it. Adds waveform, RGB parade, vectorscope and histogram of one side. Nothing in the show changes. At most ten stills a second are drawn for everyone together.",
+    out.push(agent_spec("grades.preview", "Draws a still of a target as a PNG: its saved grade left of the wipe, these values right of it. The saved side is as its keyframes have it now, and keyed then holds those values. Adds waveform, RGB parade, vectorscope and histogram of one side. Nothing in the show changes. At most ten stills a second are drawn for everyone together.",
         .Graphics, GX_READ, false, au_with(look, [
             agent_param("wipe", .Int { low: 0, high: freemix.protocol.MAX_GRADE_PREVIEW_WIPE.to_i64() }, "Thousandths of the width that show the saved grade; 500 if left out.", true),
             agent_param("width", .Int { low: freemix.protocol.MIN_GRADE_PREVIEW_SIDE.to_i64(), high: freemix.protocol.MAX_GRADE_PREVIEW_WIDTH.to_i64() },
@@ -152,7 +154,7 @@ priv fn au_grade_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("grades.editLibrary", "Renames a library grade, or replaces all of its values, on every target that follows it. ${live}",
         .Graphics, GX_EDIT, true, au_with([grade.clone(), agent_param("name", name, "New name. Without it the name stays.", true)], au_grade_value_params(true))))
     out.push(agent_spec("grades.removeLibrary", "Removes a library grade that no target follows.", .Graphics, GX_EDIT, true, [grade]))
-    out.push(agent_spec("grades.importLut", "Keeps a copy of a .cube file that lies among the project's assets: 1D with 2 to 65536 points or 3D with 2 to 65 a side, at most 16 MiB. The answer waits until the file is read. Read grades.luts again for its ID.",
+    out.push(agent_spec("grades.importLut", "Keeps a copy of a .cube file that lies among the project's assets: 1D with 2 to 65536 points or 3D with 2 to 65 a side, at most 16 MiB. The answer waits until the file is read. Read grades.luts again for its ID. A refused file has its cause in reason, such as lut_grid or lut_truncated; freemix://errors lists them.",
         .Graphics, GX_EDIT, true, [agent_param("name", name, "Name without outer spaces."),
             agent_param("asset", .Text { bytes: freemix.protocol.MAX_INPUT_SOURCE_BYTES }, "The file, as asset://looks/film.cube.")]))
     out.push(agent_spec("grades.removeLut", "Removes a LUT that no grade uses.", .Graphics, GX_EDIT, true,
@@ -361,7 +363,7 @@ priv fn au_preview_data(args: std.json.Value, picture: freemix.protocol.GradePre
     let at = if saved { 0 } else { more }
     let bars = at + 3 * across * levels
     agent_value(AuPreview {
-        graded: picture.head.graded, approximate: picture.head.approximate, saved: picture.head.before, draft: picture.head.after,
+        graded: picture.head.graded, approximate: picture.head.approximate, keyed: if picture.head.keyed is .Some(v) { .Some(au_grade_shown(v)) } else { .None }, saved: picture.head.before, draft: picture.head.after,
         picture: AuPreviewPicture { format: "png", width: picture.head.width, height: picture.head.rows(), wipe: picture.head.wipe.unwrap_or(0),
             base64: au_base64(picture.png) },
         scopes: AuPreviewScopes {

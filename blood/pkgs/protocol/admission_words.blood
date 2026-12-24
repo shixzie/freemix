@@ -1,0 +1,59 @@
+namespace freemix.protocol
+
+// The Spanish of what the daemon says about admissions. Its own words are
+// English, on the wire and for the CLI; an app that shows them looks here. A
+// test of the daemon's holds every one of its reasons against this list.
+
+const ADMISSION_REASONS: [(str, str); 29] = [
+    ("this address cannot be opened as a plain network source", "esta dirección no se puede abrir como fuente de red normal"),
+    ("the login is not known here, or its file is missing, open to others, or for another address", "la credencial no se conoce aquí, o su archivo falta, otros pueden leerlo o es de otra dirección"),
+    ("an OMT source needs the numeric address and port of one machine", "una fuente OMT necesita la dirección numérica y el puerto de un equipo"),
+    ("a sender is found by name only on the server of --omt-discovery; give its IP:PORT instead", "un emisor solo se busca por nombre en el servidor de --omt-discovery; indica su IP:PUERTO"),
+    ("the discovery server lists no sender with this name", "el servidor de descubrimiento no tiene ningún emisor con este nombre"),
+    ("more than one sender uses this name; give the IP:PORT of the one you mean", "más de un emisor usa este nombre; indica la IP:PUERTO del que quieres"),
+    ("this sender is admitted already", "este emisor ya está admitido"),
+    ("another sender now announces this name; it is not followed", "otro emisor anuncia ahora este nombre; no se le sigue"),
+    ("invalid camera selector or format", "cámara o formato no válidos"),
+    ("invalid sound device", "dispositivo de sonido no válido"),
+    ("this display or window was not found, or more than one fits", "no se encontró esta pantalla o ventana, o hay más de una que encaja"),
+    ("on a Mac a screen is granted when the daemon starts", "en un Mac la pantalla se concede al iniciar el servidor"),
+    ("files need a folder that the daemon was started with: --admission-folder", "los archivos necesitan una carpeta indicada al iniciar el servidor: --admission-folder"),
+    ("this path is outside the folders that the daemon was started with", "esta ruta está fuera de las carpetas indicadas al iniciar el servidor"),
+    ("this path was not found or cannot be read", "esta ruta no existe o no se puede leer"),
+    ("no media file was found there", "ahí no hay ningún archivo de medios"),
+    ("the folder holds more than {n} media files", "la carpeta tiene más de {n} archivos de medios"),
+    ("the admission could not be written to the station's file", "la admisión no se pudo escribir en el archivo de la estación"),
+    ("start the daemon with --admissions FILE to admit sources while it runs", "inicia el servidor con --admissions ARCHIVO para admitir fuentes mientras funciona"),
+    ("the admissions changed first; read them again", "las admisiones cambiaron antes; vuelve a leerlas"),
+    ("there is no such admission", "esa admisión no existe"),
+    ("this station already holds {n} admissions for this show", "esta estación ya tiene {n} admisiones para este programa"),
+    ("admission {n} already has this name", "la admisión {n} ya tiene este nombre"),
+    ("this source is admission {n} already", "esta fuente ya es la admisión {n}"),
+    ("admission {n} uses this login; revoke it first", "la admisión {n} usa esta credencial; revócala antes"),
+    ("only this station's own Admin can admit a source", "solo el Admin de esta estación puede admitir una fuente"),
+    ("caller role is not authorized for this command", "tu rol no permite esta orden"),
+    ("invalid source admission", "admisión de fuente no válida"),
+    ("a name, address or path is empty, too long or not allowed; an address carries no user name, password, ? or #: put those in a login file",
+        "un nombre, dirección o ruta está vacío, es demasiado largo o no se permite; una dirección no lleva usuario, contraseña, ? ni #: ponlos en un archivo de credencial"),
+]
+
+/// What the daemon says, in Spanish. None for words it does not have here.
+pub fn admission_spanish(english: str) -> Option<str> {
+    let shape: str = ""
+    let number: str = ""
+    let inside = false
+    for c in english.chars() {
+        if c >= '0' && c <= '9' {
+            if !inside { shape.push("{n}") }
+            inside = true
+            number.push(std.text.from_scalar(c))
+        } else {
+            inside = false
+            shape.push(std.text.from_scalar(c))
+        }
+    }
+    for row in ADMISSION_REASONS { if row.0 == shape { return .Some(row.1.replace("{n}", number)) } }
+    .None
+}
+
+pub fn admission_bad_words() -> str { "a name, address or path is empty, too long or not allowed; an address carries no user name, password, ? or #: put those in a login file" }

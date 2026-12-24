@@ -266,7 +266,7 @@ priv fn rtmp_live_stream(input: u64, times: [u32]) needs { RtmpTape } fails { fr
 
 test "rtmp publisher: the worker stores each connection's packets in a file of its own" {
     let job = RtmpRecordJob { plans: [RtmpRecordPlan { input: 3, path: "/rec/push.mp4", recording: freemix.live_sink.RecordPlan {} }] }
-    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)), RtmpTape.Live(rtmp_record_inputs(job)), std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)), RtmpTape.Live(rtmp_record_inputs(job)), std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Clock.Fixed, DirectPipe([], true), DirectControl.Off } {
         std.sys.Fs.make_dir_all("/rec")?
         RtmpTape.begin(3)
         rtmp_live_stream(3, [0, 40, 80, 120])?

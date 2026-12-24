@@ -98,9 +98,25 @@ priv fn try_input(kind: VetKind, bytes: [u8]) needs { std.sys.Fs } {
         },
         .Picture => { let _ = try freemix.video.decode_still(bytes, picture_limits()) },
         .Module => { let _ = freemix.script.load_wasm_script(bytes.to_vec()) },
+        .Script => vet_script_file(bytes),
         .Catalogue => if (try std.text.from_utf8_slice(bytes)) is .Ok(text) { let _ = freemix.catalog.catalog_from_po("checked", "es", text) },
         .SelftestTrap => vet_trap(),
     }
+}
+
+/// The text as saving, showing and starting a script read it. It is not run.
+priv fn vet_script(source: str) {
+    if freemix.script.parse(source) is .Ok(program) {
+        let _ = (program.calls(), program.capabilities(), program.verbs(), program.waits())
+    }
+}
+
+priv fn vet_script_file(bytes: [u8]) {
+    if bytes.len < 8 { return }
+    let len = std.bytes.load_u64_le(bytes, 0)
+    if len > bytes.len - 8 { return }
+    if (try std.text.from_utf8_slice(bytes[8..8 + len])) is .Ok(text) { vet_script(text) }
+    if bytes.len - 8 > len { let _ = freemix.script.load_wasm_script(bytes[8 + len..bytes.len].to_vec()) }
 }
 
 priv fn vet_deck(format: freemix.presentations.DocumentFormat, bytes: [u8]) {
@@ -142,6 +158,7 @@ priv fn vet_project(bytes: [u8]) needs { std.sys.Fs } {
         for row in core.project_template.inputs {
             if row.kind is .Title { title } && title.design is .Some(design) { vet_design(design, title) }
         }
+        for script in freemix.engine.authority_show_view(core.engine).scripts { vet_script(script.source) }
     }
 }
 

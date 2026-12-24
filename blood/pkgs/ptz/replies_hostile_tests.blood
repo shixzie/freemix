@@ -1,0 +1,140 @@
+namespace freemix.ptz
+
+// Hostile input: valid samples, damaged in ways a fixed seed repeats. Each
+// case must end with a value or a typed refusal, within a bound on what it
+// allocates (everything a case allocates, not only what it keeps) and on time.
+
+priv const HZ_CASE_NS: u64 = 4_000_000_000
+
+priv struct HzMeter { state: u64, began: u64 = 0, bytes: u64 = 0, cases: u64 = 0, taken: u64 = 0, most: u64 = 0, slowest: u64 = 0 }
+
+priv fn hz_next(mut m: HzMeter, below: u64) -> u64 {
+    m.state = m.state ^ (m.state << 13)
+    m.state = m.state ^ (m.state >> 7)
+    m.state = m.state ^ (m.state << 17)
+    if below == 0 { 0 } else { (m.state >> 11) % below }
+}
+
+priv fn hz_begin(mut m: HzMeter) {
+    m.bytes = std.perf.heap_bytes()
+    m.began = std.perf.now_ns()
+}
+
+priv fn hz_end(mut m: HzMeter, taken: bool, allowed: u64) needs { std.test.Asserts } {
+    let used = std.perf.heap_bytes().saturating_sub(m.bytes)
+    let ns = std.perf.now_ns() - m.began
+    m.cases += 1
+    if taken { m.taken += 1 }
+    m.most = std.num.max<u64>(m.most, used)
+    m.slowest = std.num.max<u64>(m.slowest, ns)
+    if used > allowed { std.test.fail_msg("case ${m.cases} allocated ${used} bytes, over ${allowed}") }
+    if ns > HZ_CASE_NS { std.test.fail_msg("case ${m.cases} took ${ns / 1_000_000} ms") }
+}
+
+/// Both outcomes must be common, or the damage tests nothing.
+priv fn hz_done(m: HzMeter, least: u64, below: u64) needs { std.test.Asserts } {
+    if m.taken <= least || m.taken >= below {
+        std.test.fail_msg("${m.taken} of ${m.cases} taken, not ${least} to ${below}; most ${m.most} bytes, slowest ${m.slowest / 1_000} us")
+    }
+}
+
+/// Bit flips, boundary numbers of every width in both byte orders, cuts,
+/// repeats, removals and moved blocks. Damage starts at `from`.
+priv fn hz_bend(mut m: HzMeter, whole: [u8], from: u64 = 0) -> Vec<u8> {
+    let out = whole.to_vec()
+    for _ in 0..1 + hz_next(mut m, 4) {
+        if out.len() <= from { return out }
+        let at = from + hz_next(mut m, out.len() - from)
+        match hz_next(mut m, 8) {
+            0 => out[at] = out[at] ^ (1u8 << hz_next(mut m, 8).to_u8()),
+            1 => out[at] = hz_next(mut m, 256).to_u8(),
+            2 => {
+                let edge = [0u8, 0xff, 0x7f, 0x80, 1][hz_next(mut m, 5)]
+                let rest = [0u8, 0xff][hz_next(mut m, 2)]
+                let width = [1u64, 2, 3, 4, 8][hz_next(mut m, 5)]
+                let back = hz_next(mut m, 2) == 0
+                for k in 0..width { if at + k < out.len() { out[at + k] = if k == (if back { width - 1 } else { 0 }) { edge } else { rest } } }
+            },
+            3 => out.truncate(at),
+            4 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 64), out.len() - at)
+                let again = out[at..at + count].to_vec()
+                let made = out[0..at].to_vec()
+                made.push_bytes(again.view_of())
+                made.push_bytes(out[at..out.len()])
+                out = made
+            },
+            5 => {
+                let count = std.num.min<u64>(1 + hz_next(mut m, 16), out.len() - at)
+                let made = out[0..at].to_vec()
+                made.push_bytes(out[at + count..out.len()])
+                out = made
+            },
+            6 => {
+                let to = from + hz_next(mut m, out.len() - from)
+                let count = std.num.min<u64>(1 + hz_next(mut m, 32), out.len() - std.num.max<u64>(at, to))
+                for k in 0..count { out[to + k] = out[at + k] }
+            },
+            _ => { for k in 0..std.num.min<u64>(4, out.len() - at) { out[at + k] = hz_next(mut m, 256).to_u8() } },
+        }
+    }
+    out
+}
+
+/// The same for text: numbers become extreme ones, and pieces of `words` go
+/// in between. Always valid UTF-8.
+priv fn hz_text(mut m: HzMeter, whole: str, words: [str]) -> str {
+    let out = whole.clone()
+    for _ in 0..1 + hz_next(mut m, 3) {
+        if out.is_empty() { return out }
+        let at = hz_next(mut m, out.len())
+        let end = at
+        if hz_next(mut m, 3) != 0 {
+            // The next number, whole.
+            while at < out.len() && !(out.byte(at) >= '0' && out.byte(at) <= '9') { at += 1 }
+            end = at
+            while end < out.len() && out.byte(end) >= '0' && out.byte(end) <= '9' { end += 1 }
+        } else if hz_next(mut m, 2) == 0 { end = std.num.min<u64>(at + hz_next(mut m, 24), out.len()) }
+        while at > 0 && at < out.len() && out.byte(at) & 0xc0 == 0x80 { at -= 1 }
+        while end < out.len() && out.byte(end) & 0xc0 == 0x80 { end += 1 }
+        let word = words[hz_next(mut m, words.len)].clone()
+        out = "${out[0..at]}${word}${out[end..out.len()]}"
+    }
+    out
+}
+
+test "hostile: 30000 damaged answers of a camera are read or counted, and its link stays bounded" {
+    let m = HzMeter { state: 0x5eed_0a01 }
+    let samples: Vec<Vec<u8>> = []
+    for reply in [ViscaReply.Ack { address: 1, socket: 1 }, ViscaReply.Completion { address: 1, socket: 1, data: [] }, ViscaReply.Completion { address: 1, socket: 2, data: [15, 15, 0, 1, 0, 2, 3, 4] },
+        ViscaReply.Error { address: 1, socket: 1, code: .Syntax }, ViscaReply.NetworkChange { address: 1 }, ViscaReply.AddressSet { next_address: 2 }, ViscaReply.IfClear] {
+        samples.push(ViscaIpPacket { payload_type: .Reply, sequence: 1, payload: encode_visca_reply(1, reply) }.encode()?)
+    }
+    samples.push(ViscaIpPacket { payload_type: .ControlReply, sequence: 0, payload: [1] }.encode()?)
+    samples.push(ViscaIpPacket { payload_type: .ControlReply, sequence: 2, payload: [15, 1] }.encode()?)
+    let (link, _) = pl_ready()
+    let stream = ViscaReplyDecoder.new()
+    for sample in samples { for n in 0..sample.len() {
+        link.receive(sample.view_of()[..n], 0)
+        let _ = try ViscaReply.parse(sample.view_of()[..n])
+    } }
+    for round in 0..30_000u64 {
+        let whole = samples[round % samples.len()].clone()
+        // The number that the link waits for, as often as not.
+        if round % 2 == 0 { whole[7] = (round / 7 % 256).to_u8() }
+        let bytes = hz_bend(mut m, whole.view_of())
+        hz_begin(mut m)
+        let ok = (try ViscaIpPacket.decode(bytes.view_of())).is_ok()
+        link.receive(bytes.view_of(), round * 20)
+        link.advance(round * 20)
+        let sent = link.take_out()
+        let _ = stream.push(bytes.view_of())
+        let _ = try ViscaReply.parse(bytes.view_of())
+        let _ = try parse_visca_frame(bytes.view_of())
+        let _ = try decode_pan_tilt_position(bytes.view_of())
+        let _ = try decode_lens_position(bytes.view_of())
+        hz_end(mut m, ok, 64 * 1024)
+        assert sent.len() <= 64 && stream.pending() <= VISCA_MAX_MESSAGE_LEN
+    }
+    hz_done(m, 2_000, 30_000)
+}

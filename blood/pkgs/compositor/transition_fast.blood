@@ -111,16 +111,17 @@ priv fn mix_row(a: [u8], b: [u8], numerator: u64, denominator: u64, mut out: [u8
     let take = std.simd.i32x8.splat(numerator.to_i32())
     let half = std.simd.i32x8.splat((denominator / 2).to_i32())
     let per = std.simd.f32x8.splat(1.0f32 / denominator.to_f32())
-    let up = std.simd.f32x8.splat(0.00005)
+    // Half a step down: `px_nearest` then gives the number below.
+    let up = std.simd.f32x8.splat(0.00005 - 0.5)
     let (s8, s16, s24) = (std.simd.i32x8.splat(8), std.simd.i32x8.splat(16), std.simd.i32x8.splat(24))
     let i: u64 = 0
     while i + 32 <= out.len() {
         let p = std.simd.i32x8.load(a, i)
         let q = std.simd.i32x8.load(b, i)
-        let c0 = (((p & byte) * keep + (q & byte) * take + half).to_f32() * per + up).to_i32()
-        let c1 = ((((p >> s8) & byte) * keep + ((q >> s8) & byte) * take + half).to_f32() * per + up).to_i32()
-        let c2 = ((((p >> s16) & byte) * keep + ((q >> s16) & byte) * take + half).to_f32() * per + up).to_i32()
-        let c3 = ((((p >> s24) & byte) * keep + ((q >> s24) & byte) * take + half).to_f32() * per + up).to_i32()
+        let c0 = px_nearest(((p & byte) * keep + (q & byte) * take + half).to_f32() * per + up)
+        let c1 = px_nearest((((p >> s8) & byte) * keep + ((q >> s8) & byte) * take + half).to_f32() * per + up)
+        let c2 = px_nearest((((p >> s16) & byte) * keep + ((q >> s16) & byte) * take + half).to_f32() * per + up)
+        let c3 = px_nearest((((p >> s24) & byte) * keep + ((q >> s24) & byte) * take + half).to_f32() * per + up)
         (c0 | (c1 << s8) | (c2 << s16) | (c3 << s24)).store(mut out, i)
         i += 32
     }

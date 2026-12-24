@@ -116,6 +116,16 @@ pub fn DirectFile.append(mut f: DirectFile, bytes: [u8]) -> bool needs { std.sys
     }
 }
 
+/// Arrivals of what was stored since the last call, all `at_ns` of the machine's steady clock, with the file they
+/// belong to. Nothing once the recording went on in another file.
+pub fn DirectFile.take_arrivals(mut f: DirectFile, at_ns: u64) -> Option<(str, Vec<DirectArrival>)> {
+    let got: Vec<DirectArrival> = []
+    for media_ns in std.mem.take(mut f.marks) { got.push(DirectArrival { media_ns, at_ns }) }
+    let path = f.first.clone() ?? return .None
+    if f.status.switches > 0 { return .None }
+    .Some((path, got))
+}
+
 /// Finalizes the file. The first reason stays; repeating this does nothing.
 pub fn DirectFile.close(mut f: DirectFile, end: DirectEnd) needs { std.sys.Fs } {
     if f.status.end is .Some(_) { return }
@@ -136,6 +146,8 @@ pub struct DirectSource {
     pub url: str
     pub transport: DirectTransport = .Auto
     pub stall_ms: u64 = 10_000
+    /// An authority to trust besides the system's, for a source over TLS.
+    pub ca_file: Option<str> = .None
 }
 
 /// The protocols a source may use, itself and beneath it.
@@ -155,8 +167,14 @@ pub fn DirectSource.check(s: DirectSource) fails { SinkError } {
         if b <= 32 || b >= 127 || b == '@' || b == '?' || b == '#' { bad("the source address must be plain and public")? }
     }
     if s.transport != .Auto && !s.url.starts_with("rtsp") { bad("a transport applies only to RTSP")? }
+    if s.ca_file is .Some(file) {
+        check_path(file)?
+        if !tls_source(s.url) { bad("a certificate authority applies only to a source over TLS")? }
+    }
     between(s.stall_ms, 100, 600_000, "stall_ms")?
 }
+
+priv fn tls_source(url: str) -> bool { url.starts_with("rtsps://") || url.starts_with("rtmps://") }
 
 /// FFmpeg's `concat` script with the address and the options for its protocol.
 /// A path can hold a stream key, and every local user can read arguments, so
@@ -164,7 +182,8 @@ pub fn DirectSource.check(s: DirectSource) fails { SinkError } {
 /// ordinary input options on to a script's entry.
 priv fn direct_script(s: DirectSource) -> str {
     let out = "ffconcat version 1.0\nfile '${std.text.replace(s.url, "'", "'\\''")}'\n"
-    if s.url.starts_with("rtsps://") || s.url.starts_with("rtmps://") { out.push("option tls_verify 1\n") }
+    if tls_source(s.url) { out.push("option tls_verify 1\n") }
+    if s.ca_file is .Some(file) { out.push("option ca_file '${std.text.replace(file, "'", "'\\''")}'\n") }
     match s.transport {
         .Auto => (),
         .Tcp => out.push("option rtsp_transport tcp\n"),
@@ -247,7 +266,7 @@ pub fn DirectCopy.start(ffmpeg: str, source: DirectSource, move file: DirectFile
     let args = direct_args(source)?
     // A script's entry silently ignores an option its reader does not know, so
     // nothing would tell that the certificate went unchecked.
-    if (source.url.starts_with("rtsps://") || source.url.starts_with("rtmps://")) && !probe_tls(ffmpeg)?.allows(source.url) {
+    if tls_source(source.url) && !probe_tls(ffmpeg)?.allows(source.url) {
         fail SinkError.Missing { what: tls_refusal(source.url) }
     }
     let spec = freemix.process.ProcSpec {

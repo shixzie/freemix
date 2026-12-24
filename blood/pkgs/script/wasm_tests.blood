@@ -180,3 +180,31 @@ test "wasm scripts: waits and slices keep the run, and an endless loop ends by i
         assert parts == WASM_IDLE_FUEL / WASM_SLICE_FUEL
     }
 }
+
+test "wat: a script's module in the text format is held to the same rules, and a mistake has its place" {
+    let good = "(module\n  (import \"freemix_v1\" \"title_text\" (func (param i32 i32 i64 i32 i32)))\n  (memory 1)\n  (func (export \"run\")))"
+    let .Ok(script) = load_wasm_script(load_wat_script(good)?) else { assert false; return }
+    assert script.manifest.contains("needs edit")
+    let bad = [
+        ("(module (import \"env\" \"cut\" (func)) (func (export \"run\")))", "line 1, column 9: a script imports only from \"freemix_v1\", not from \"env\""),
+        ("(module\n  (import \"freemix_v1\" \"cut\" (func (param i64)))\n (func (export \"run\")))", "line 2, column 3: cut must be declared as (func (param i32 i32))"),
+        ("(module (import \"freemix_v1\" \"program_input\" (func)) (func (export \"run\")))", "line 1, column 9: program_input must be declared as (func (result i32))"),
+        ("(module (import \"freemix_v1\" \"memory\" (memory 1)) (func (export \"run\")))", "line 1, column 9: freemix_v1 has only functions; declare memory and globals in the module itself"),
+        ("\n (module (func (export \"go\")))", "line 2, column 2: the module exports no function run; it needs (func (export \"run\") ...)"),
+        ("(module (func (export \"run\") (param i32)))", "line 1, column 1: the exported function run must take and return nothing; it needs (func (export \"run\") ...)")]
+    for (text, why) in bad {
+        let .Err(e) = (try load_wat_script(text)) else { assert false; return }
+        std.r#test.assert_eq("place and reason", e.describe(), why)
+    }
+    let .Err(e) = (try load_wat_script("(module (import \"freemix_v1\" \"title\" (func)) (func (export \"run\")))")) else { assert false; return }
+    assert e.what.starts_with("freemix_v1 has no function title; it has log, ") && e.what.contains("title_text")
+}
+
+test "wat: the reference for authors names every host function once, with its right" {
+    let text = wasm_script_reference()
+    for call in WasmCall.all() {
+        let word = if call is .Script(wanted) { "${call.name()}[${wanted.capability().word()}]" } else { call.name() }
+        std.r#test.assert_eq(word.clone(), text.split(" ").filter { w => w == word || w == "${word};" }.len(), 1u64)
+    }
+    assert text.contains("(INPUT, i64, TEXT): title_text[edit]") && text.contains("() (result i32): program_input[state] preview_input[state]")
+}

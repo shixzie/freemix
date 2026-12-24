@@ -1,0 +1,10 @@
+namespace freemix.live_replay
+
+test "hostile: the music decoder gets no access token and no variable of the daemon's own" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("FREEMIX_OPERATOR_TOKEN", "PLANTED-token")
+        std.sys.Env.TestControl.set("HTTPS_PROXY", "http://PLANTED-proxy")
+        std.sys.Env.TestControl.set("PATH", "/usr/bin")
+        assert music_env() == ["AV_LOG_FORCE_NOCOLOR=1", "PATH=/usr/bin"]
+    }
+}

@@ -1,0 +1,213 @@
+namespace freemix_studio_main
+
+// The Presenter page and its session over the scripted in-memory transport. There is no daemon or
+// window. `td_*` are the daemon's records. A real daemon answers the same requests in
+// tools/e2e/presentation_input.sh.
+
+priv const PVT_TITLES: [str; 3] = ["Prices", "Plans", "End"]
+
+/// A daemon with inputs 1 (a camera), 40 (this deck) and 41 (a deck that is still loading).
+priv struct PvtRig { link: PresenterLink, page: PresenterMount = PresenterMount {}, now: u64 = 1_000, at: u32 = 0, notes: str = "Say this\nthen smile",
+    notice: str = "", pictures: bool = true, asked: Vec<freemix.protocol.PagedPageRequest> = [], turns: Vec<(str, freemix.protocol.CommandPayload)> = [] }
+
+priv fn pvt_picture(red: u8) -> freemix.protocol.PagedPageContent {
+    let pixels: Vec<u8> = []
+    for _ in 0..144u64 { for v in [red, 0u8, 0, 255] { pixels.push(v) } }
+    let data = image.qoi_encode(image.Image { w: 16, h: 9, pixels: move pixels }) catch { _ => return .Unavailable }
+    .Thumbnail { width: 16, height: 9, data }
+}
+
+priv fn pvt_pass(mut r: PvtRig, ms: u64 = 100) needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError } {
+    r.now += ms
+    presenter_link_step(mut r.link, td_target()?, r.now)
+    if r.link.changed {
+        presenter_mount_take(mut r.page, presenter_link_frame(r.link), r.now)
+        r.link.changed = false
+        r.link.answers = []
+    }
+    let names = [(1u64, "Cam"), (40, "Deck"), (41, "Later")].to_vec()
+    r.page.names = names
+    if r.link.input != r.page.state.input || r.link.inputs.is_empty() {
+        presenter_link_job(mut r.link, .Show { visible: true, input: r.page.state.input, inputs: [1, 40, 41] }, r.now)
+    }
+}
+
+/// Answers every question as the daemon does. Turns wait in `turns`.
+priv fn pvt_serve(mut r: PvtRig, passes: u64 = 20) needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    for _ in 0..passes {
+        pvt_pass(mut r)?
+        for message in td_sent()? {
+            if message is .Command(c) { r.turns.push((c.id.clone(), c.payload.clone())) }
+            let .PagedPageRequest(q) = message else { continue }
+            r.asked.push(q.clone())
+            if q.input.value != 40 {
+                td_answer(.Rejected { id: q.request_id.clone(), code: if q.input.value == 41 { "unavailable" } else { "invalid_command" }, message: "no", fields: [], current_revision: 5, retryable: false, reason: .None })?
+                continue
+            }
+            let page = if q.slide == .Some(.Current) { r.at } else { q.page }
+            let content: freemix.protocol.PagedPageContent = .Unavailable
+            if q.slide.is_some() {
+                content = .Slide(freemix.protocol.PagedSlide { current: r.at, count: 3, title: PVT_TITLES[page.to_u64()].clone(), notes: r.notes.clone()
+                    next: if page < 2 { PVT_TITLES[page.to_u64() + 1].clone() } else { "" }, notice: r.notice.clone() })
+            } else if r.pictures { content = pvt_picture((50 + page * 50).to_u8()) }
+            td_inject(.PagedPage(freemix.protocol.PagedPageMessage { request_id: q.request_id.clone(), input: q.input, page, content }))?
+        }
+    }
+    pvt_pass(mut r)?
+}
+
+priv fn pvt_open(role: freemix.protocol.Role) -> PvtRig needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = PvtRig { link: new_presenter_link("run1") }
+    r.link.scrub = false
+    presenter_link_job(mut r.link, .Show { visible: true, input: 0, inputs: [1, 40, 41] }, r.now)
+    pvt_pass(mut r)?
+    td_hello(role)?
+    move r
+}
+
+priv fn pvt_press(mut r: PvtRig, tag: i64) -> bool needs { freemix.client.ClientTransport } {
+    let epoch = r.page.data.epoch
+    let .Some(order) = presenter_press(mut r.page.state, r.page.data, tag, r.now) else { return false }
+    presenter_link_job(mut r.link, .Send { epoch, order: move order }, r.now)
+    true
+}
+
+test "presenter page: it finds the presentations and shows the slide on air, the next one and the notes" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = pvt_open(.Operator)?
+        assert presenter_line(r.page.state, r.page.data).en.starts_with("Not connected")
+        pvt_serve(mut r)?
+        // The camera is none. The deck that still loads is one, after the first.
+        assert r.page.data.decks == [40u64, 41].to_vec() && r.page.data.searched && r.page.state.input == 40
+        assert presenter_line(r.page.state, r.page.data).es == "Diapositiva 1 de 3: Prices" && presenter_next(r.page.state, r.page.data).en == "Next: Plans"
+        assert presenter_notes(r.page.state, r.page.data).map { t => t.en.clone() } == ["Say this", "then smile"]
+        assert r.page.data.now is .Some(now) && now.page == 0 && now.bitmap[0] == 'B' && r.page.data.after is .Some(after) && after.page == 1 && after.bitmap != now.bitmap
+        assert presenter_mount_reported(r.page)
+        // Nothing was turned by looking.
+        assert r.turns.is_empty() && (r.asked.all { q => q.slide == .Some(.Current) || q.thumbnail })
+        // Pictures that stay the same are read seldom, the page often.
+        let before = r.asked.len()
+        pvt_serve(mut r, 30)?
+        let pictures = r.asked[before..].to_vec().filter { q => q.thumbnail }
+        assert r.asked.len() - before >= 6 && pictures.len() <= 4
+    }
+}
+
+test "presenter page: a press turns one page, once, and the clock follows the show" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = pvt_open(.Operator)?
+        pvt_serve(mut r)?
+        assert !presenter_off(r.page.state, r.page.data, SV_BACK).en.is_empty() && presenter_clock(r.page.state, r.page.data, r.now).en.starts_with("Clock starts")
+        assert pvt_press(mut r, SV_NEXT)
+        // A second press while the first is out does nothing.
+        assert !pvt_press(mut r, SV_NEXT) && r.page.state.note.en.starts_with("Waiting for the last turn")
+        pvt_serve(mut r, 3)?
+        let wanted: freemix.protocol.CommandPayload = .PageNavigate { input: deck_wire(40), navigation: .Next }
+        assert r.turns.len() == 1 && r.turns[0].1 == wanted
+        r.at = 1
+        td_answer(.Accepted { id: r.turns[0].0.clone(), revision: 5, scheduled_frame: .None })?
+        pvt_serve(mut r, 6)?
+        assert r.page.state.out.is_none() && r.page.state.page == .Some(1) && presenter_next(r.page.state, r.page.data).en == "Next: End"
+        assert r.page.data.now is .Some(now) && now.page == 1 && r.page.data.after is .Some(after) && after.page == 2
+        let .Some(began) = r.page.state.began_ms else { return assert false }
+        assert presenter_clock(r.page.state, r.page.data, began + 3_725_000).en == "Elapsed 1:02:05 · this slide 1:02:05"
+        // Somebody else goes to the end: this window follows without a press.
+        r.at = 2
+        pvt_serve(mut r, 8)?
+        assert r.page.state.page == .Some(2) && r.page.state.began_ms == .Some(began) && r.turns.len() == 1
+        assert presenter_next(r.page.state, r.page.data).es == "Siguiente: el final" && !pvt_press(mut r, SV_NEXT) && r.page.state.note.en == "This is the last slide."
+        assert presenter_press(mut r.page.state, r.page.data, SV_CLOCK, r.now + 50).is_none() && r.page.state.began_ms == .Some(r.now + 50)
+    }
+}
+
+test "presenter page: a slide number is checked before it is sent" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = pvt_open(.Admin)?
+        pvt_serve(mut r)?
+        for bad in ["", "0", "4", "-1", "2x", "99999999999999999999"] {
+            r.page.state.go = bad.clone()
+            assert !pvt_press(mut r, SV_GO) && r.page.state.note.en == "Type a slide from 1 to 3."
+        }
+        r.page.state.go = "1"
+        assert !pvt_press(mut r, SV_GO) && r.page.state.note.en == "This slide is on air already."
+        r.page.state.go = " 3 "
+        assert pvt_press(mut r, SV_GO)
+        pvt_serve(mut r, 2)?
+        let wanted: freemix.protocol.CommandPayload = .PageNavigate { input: deck_wire(40), navigation: .Goto(2) }
+        assert r.turns.len() == 1 && r.turns[0].1 == wanted
+        td_answer(.Rejected { id: r.turns[0].0.clone(), code: "permission_denied", message: "no", fields: [], current_revision: 5, retryable: false, reason: .None })?
+        pvt_serve(mut r, 2)?
+        assert r.page.state.note == presenter_refusal("permission_denied") && r.page.state.go == " 3 " && r.page.state.out.is_none()
+    }
+}
+
+test "presenter page: a turn without an answer is never sent again, and a viewer asks for nothing" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = pvt_open(.Operator)?
+        pvt_serve(mut r)?
+        assert pvt_press(mut r, SV_NEXT)
+        freemix.client.ClientTransport.reset()
+        pvt_pass(mut r)?
+        assert !r.page.data.online && r.page.state.out.is_none() && r.page.state.note.en.starts_with("The page may have been turned")
+        // The old slide is not shown as if it were on air.
+        assert presenter_slide(r.page.state, r.page.data).is_none() && !presenter_off(r.page.state, r.page.data, SV_NEXT).en.is_empty()
+        let _ = td_sent()?
+        pvt_pass(mut r, 5_000)?
+        td_hello(.Operator)?
+        r.turns = []
+        pvt_serve(mut r)?
+        assert r.turns.is_empty() && r.page.state.input == 40 && presenter_slide(r.page.state, r.page.data).is_some()
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = pvt_open(.Viewer)?
+        pvt_serve(mut r)?
+        assert r.asked.is_empty() && presenter_line(r.page.state, r.page.data).en == "Slides and notes need an operator key." && presenter_mount_reported(r.page)
+        assert !pvt_press(mut r, SV_NEXT)
+    }
+}
+
+test "presenter page: long and hostile notes stay in their rows, and a bad picture shows nothing" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = pvt_open(.Operator)?
+        r.notes = "\u{202E}${std.text.repeat("word ", 300)}\n${std.text.repeat("é", 200)}"
+        r.notice = "LibreOffice could not convert it"
+        r.pictures = false
+        pvt_serve(mut r)?
+        let .Some(slide) = presenter_slide(r.page.state, r.page.data) else { return assert false }
+        let rows = presenter_rows(slide.notes)
+        assert rows.len() > PRESENTER_NOTE_ROWS && (rows.all { row => presenter_wide(row) <= PRESENTER_NOTE_WIDE && !row.contains("\u{202E}") })
+        // Nothing is lost at the breaks.
+        let kept: u64 = 0
+        for row in rows { for c: u32 in row.chars() { if c == 0xE9 { kept += 1 } } }
+        assert kept == 200
+        assert presenter_notes(r.page.state, r.page.data).len() == PRESENTER_NOTE_ROWS
+        assert presenter_press(mut r.page.state, r.page.data, SV_MORE, r.now).is_none() && r.page.state.row == PRESENTER_NOTE_ROWS
+        assert presenter_notes(r.page.state, r.page.data)[0].en == rows[PRESENTER_NOTE_ROWS]
+        assert presenter_hint(r.page.state, r.page.data).en == "The changed file is not on air: LibreOffice could not convert it"
+        assert r.page.data.now is .Some(now) && now.bitmap.is_empty()
+    }
+    let good = pvt_picture(9)
+    let .Thumbnail { data, .. } = good else { return assert false }
+    assert !presenter_link_picture(0, good).bitmap.is_empty()
+    // Another size than it says, too little of it, and another format.
+    assert presenter_link_picture(0, .Thumbnail { width: 128, height: 72, data: data.clone() }).bitmap.is_empty()
+    assert presenter_link_picture(0, .Thumbnail { width: 16, height: 9, data: data[0..20].to_vec() }).bitmap.is_empty()
+    assert presenter_link_picture(0, .Thumbnail { width: 16, height: 9, data: Vec.filled(400, 65u8) }).bitmap.is_empty()
+}
+
+test "presenter page: another deck starts with its own page, clock and pictures" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = pvt_open(.Operator)?
+        pvt_serve(mut r)?
+        r.at = 1
+        pvt_serve(mut r, 8)?
+        assert r.page.state.began_ms.is_some()
+        presenter_choose(mut r.page.state, 41)
+        assert presenter_slide(r.page.state, r.page.data).is_none() && r.page.state.began_ms.is_none()
+        pvt_serve(mut r)?
+        assert r.page.state.input == 41 && presenter_line(r.page.state, r.page.data).en == "The slides are not ready yet." && r.page.data.now.is_none()
+        assert !pvt_press(mut r, SV_NEXT) && r.turns.is_empty()
+    }
+}

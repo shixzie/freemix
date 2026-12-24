@@ -7,7 +7,9 @@ priv fn close_socket(raw: i32) needs { std.sys.Net } {
 }
 
 priv fn listen_loopback(kind: Kind, port: u16) -> Listener needs { std.sys.Net } fails { OpenError } {
-    let options = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 32 }
+    // Clients wait here for their turn (see `poll_all`). When it is full the
+    // system drops newcomers, who then try again only after seconds.
+    let options = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: if kind == .Control { 256 } else { 32 } }
     let fd: std.os.Fd = match (try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), options)) {
         .Ok(value) => value,
         .Err(_) => fail OpenError.Bind,

@@ -1,0 +1,265 @@
+namespace freemix.io
+
+// System-wide keys of an X11 server with core requests only, without any I/O.
+// The server sends a grabbed key to us whichever window is in front, and to
+// nobody else. It gives each key to one program: the second gets BadAccess.
+//
+// Num Lock and Caps Lock are modifiers to X11, so a key is asked for once with
+// each mixture of them.
+
+priv const X11_KEYS_MAX_REPLY: u64 = 262_144
+priv const X11_MOD_SHIFT: u16 = 1
+priv const X11_MOD_LOCK: u16 = 2
+priv const X11_MOD_CONTROL: u16 = 4
+
+@derive(Copy, Eq, Show)
+pub enum X11KeysStage { Setup, Reading, Asking, Ready }
+
+@derive(Copy, Eq, Show)
+priv enum X11KeysAsk { Symbols, Modifiers, Grab(u64), Release, Settled }
+
+@derive(Copy, Eq, Show)
+priv struct X11Grab { key: u64, code: u8, state: u16 }
+
+@derive(Copy, Eq, Show)
+priv struct X11Held { code: u8, down: bool, released: u32 }
+
+pub struct X11Keys {
+    pub stage: X11KeysStage = .Setup
+    pub inbox: Vec<u8> = []
+    pub outbox: Vec<u8> = []
+    pub events: Vec<SystemKeyEvent> = []
+    screen: u64
+    keys: Vec<SystemKey>
+    root: u32 = 0
+    first: u8 = 8
+    last: u8 = 255
+    sequence: u16 = 0
+    asked: Vec<(u16, X11KeysAsk)> = []
+    wide: u64 = 0
+    symbols: Vec<u32> = []
+    alt: u16 = 8
+    meta: u16 = 64
+    /// The modifiers that count; what is left out is a lock or a mouse button.
+    locks: Vec<u16> = []
+    grabs: Vec<X11Grab> = []
+    taken: Vec<u64> = []
+    held: Vec<X11Held> = []
+}
+
+/// Queues the greeting.
+pub fn x11_keys(screen: u64, keys: [SystemKey], cookie: Option<Vec<u8>>) -> X11Keys {
+    let hello = x11_client(screen, 0, X11Area { x: 0, y: 0, width: 1, height: 1 }, false, cookie)
+    X11Keys { screen, keys: keys.to_vec(), outbox: hello.outbox.clone() }
+}
+
+@overflow(wrap)
+priv fn X11Keys.request(mut c: X11Keys, ask: X11KeysAsk, opcode: u8, detail: u8, body: [u8]) {
+    c.sequence = c.sequence + 1
+    // Only these two are sure to be answered; the others answer with an error or not at all.
+    c.asked.push((c.sequence, ask))
+    c.outbox.push_bytes([opcode, detail])
+    c.outbox.push_u16_le((1 + body.len() / 4).to_u16())
+    c.outbox.push_bytes(body)
+}
+
+priv fn X11Keys.read_keyboard(mut c: X11Keys) {
+    c.stage = .Reading
+    c.symbols.clear()
+    c.held.clear()
+    c.request(.Symbols, 101, 0, [c.first, c.last - c.first + 1, 0, 0])
+    c.request(.Modifiers, 119, 0, [])
+}
+
+/// The root window and the range of key codes. Any depth of colour will do.
+priv fn x11_keys_root(b: [u8], screen: u64) -> u32 fails { X11Fault } {
+    if b.len() < 40 { fail X11Fault.Malformed }
+    if screen >= b[28].to_u64() { fail X11Fault.Unsupported }
+    let at = 40 + (std.bytes.load_u16_le(b, 24).to_u64() + 3) / 4 * 4 + b[29].to_u64() * 8
+    for n in 0..screen + 1 {
+        if at + 40 > b.len() { fail X11Fault.Malformed }
+        if n == screen { return std.bytes.load_u32_le(b, at) }
+        let depths = b[at + 39].to_u64()
+        at += 40
+        for _ in 0..depths {
+            if at + 8 > b.len() { fail X11Fault.Malformed }
+            at += 8 + std.bytes.load_u16_le(b, at + 2).to_u64() * 24
+        }
+    }
+    fail X11Fault.Malformed
+}
+
+/// Reads what has arrived. Any fault is final. Take `events` afterwards.
+pub fn X11Keys.advance(mut c: X11Keys) fails { X11Fault } {
+    if c.stage == .Setup {
+        if c.inbox.len() < 8 { return }
+        let size = 8 + std.bytes.load_u16_le(c.inbox, 6).to_u64() * 4
+        if c.inbox.len() < size { return }
+        if c.inbox[0] != 1 { fail X11Fault.Refused }
+        c.root = x11_keys_root(c.inbox[0..size], c.screen)?
+        c.first = c.inbox[34]
+        c.last = c.inbox[35]
+        if c.first < 8 || c.last < c.first { fail X11Fault.Malformed }
+        c.inbox.consume(size)
+        c.read_keyboard()
+    }
+    while c.inbox.len() >= 32 {
+        let kind = c.inbox[0]
+        let extra = if kind == 1 || kind & 0x7f == 35 { std.bytes.load_u32_le(c.inbox, 4).to_u64() * 4 } else { 0u64 }
+        if extra > X11_KEYS_MAX_REPLY { fail X11Fault.Oversized }
+        if c.inbox.len() < 32 + extra { return }
+        if kind > 1 { c.event() } else { c.answer(kind == 0, 32 + extra)? }
+        c.inbox.consume(32 + extra)
+    }
+}
+
+priv fn X11Keys.answer(mut c: X11Keys, wrong: bool, size: u64) fails { X11Fault } {
+    let sequence = std.bytes.load_u16_le(c.inbox, 2)
+    let place = c.asked.len()
+    for i in 0..c.asked.len() { if place == c.asked.len() && c.asked[i].0 == sequence { place = i } }
+    if place == c.asked.len() { fail X11Fault.Malformed }
+    let ask = c.asked[place].1
+    // Everything asked before this one went without an error.
+    for i in 0..place { if c.asked[i].1 is .Symbols | .Modifiers | .Settled { fail X11Fault.Malformed } }
+    c.asked = c.asked[place + 1..].to_vec()
+    match ask {
+        .Grab(key) => {
+            if !wrong { fail X11Fault.Malformed }
+            // 10 is BadAccess. One refused mixture makes the key unreliable, so it counts as taken.
+            if c.inbox[1] != 10 { fail X11Fault.Unsupported }
+            if !c.taken.contains(key) { c.taken.push(key) }
+        },
+        .Release => fail X11Fault.Unsupported,
+        .Symbols => {
+            if wrong { fail X11Fault.Unsupported }
+            c.wide = c.inbox[1].to_u64()
+            let count = (c.last - c.first).to_u64() + 1
+            if c.wide == 0 || size != 32 + count * c.wide * 4 { fail X11Fault.Malformed }
+            for i in 0..count * c.wide { c.symbols.push(std.bytes.load_u32_le(c.inbox, 32 + i * 4)) }
+        },
+        .Modifiers => {
+            let each = c.inbox[1].to_u64()
+            if wrong || size != 32 + each * 8 { fail X11Fault.Malformed }
+            c.modifiers(each)
+            c.grab()
+        },
+        .Settled => {
+            if wrong { fail X11Fault.Unsupported }
+            c.settle()
+        },
+    }
+}
+
+priv fn X11Keys.symbol(c: X11Keys, code: u8, column: u64) -> u32 {
+    if code < c.first || code > c.last || column >= c.wide { return 0 }
+    c.symbols[(code - c.first).to_u64() * c.wide + column]
+}
+
+// Which of the five free modifiers are Alt, Meta and the locks differs from one desktop to the next.
+priv fn X11Keys.modifiers(mut c: X11Keys, each: u64) {
+    let alt = 0u16
+    let meta = 0u16
+    let locks: Vec<u16> = [X11_MOD_LOCK]
+    for row in 3..8u64 {
+        let bit = 1u16 << row.to_u16()
+        for i in 0..each {
+            let code = c.inbox[32 + row * each + i]
+            if code == 0 { continue }
+            for column in 0..std.num.min<u64>(c.wide, 4) {
+                match c.symbol(code, column) {
+                    0xffe9 | 0xffea => alt = alt | bit,
+                    0xffeb | 0xffec => meta = meta | bit,
+                    0xff7f | 0xff14 => if !locks.contains(bit) { locks.push(bit) },
+                    _ => (),
+                }
+            }
+        }
+    }
+    // Where two keys share one modifier, Alt keeps it.
+    c.alt = if alt == 0 { 8 } else { x11_lowest(alt) }
+    let rest = meta & ~c.alt
+    c.meta = if rest == 0 { 64 } else { x11_lowest(rest) }
+    c.locks = locks.filter { bit => bit != c.alt && bit != c.meta }
+}
+
+priv fn x11_lowest(bits: u16) -> u16 {
+    for i in 0..16u16 { if bits & (1u16 << i) != 0 { return 1u16 << i } }
+    0
+}
+
+/// Every key cap that has this symbol: first without Shift, then with it, then in the second layout.
+priv fn X11Keys.codes(c: X11Keys, symbol: u32) -> Vec<u8> {
+    for column in 0..std.num.min<u64>(c.wide, 4) {
+        let out: Vec<u8> = []
+        for code in c.first.to_u64()..c.last.to_u64() + 1 { if c.symbol(code.to_u8(), column) == symbol { out.push(code.to_u8()) } }
+        if !out.is_empty() { return out }
+    }
+    []
+}
+
+priv fn X11Keys.grab(mut c: X11Keys) {
+    c.stage = .Asking
+    c.grabs.clear()
+    c.taken.clear()
+    for i in 0..c.keys.len() {
+        let k = c.keys[i].clone()
+        let state = (if k.shift { X11_MOD_SHIFT } else { 0u16 }) | (if k.ctrl { X11_MOD_CONTROL } else { 0u16 }) |
+            (if k.alt { c.alt } else { 0u16 }) | (if k.meta { c.meta } else { 0u16 })
+        for code in c.codes(k.symbol) {
+            c.grabs.push(X11Grab { key: i, code, state })
+            for mixture in 0..1u64 << c.locks.len() {
+                let all = state
+                for l in 0..c.locks.len() { if mixture & (1u64 << l) != 0 { all = all | c.locks[l] } }
+                let body: Vec<u8> = []
+                body.push_u32_le(c.root)
+                body.push_u16_le(all)
+                // Neither the pointer nor the keyboard waits for us.
+                body.push_bytes([code, 1, 1, 0, 0, 0])
+                c.request(.Grab(i), 33, 0, body)
+            }
+        }
+    }
+    // A question that is always answered: by then each refusal has come.
+    c.request(.Settled, 43, 0, [])
+}
+
+priv fn X11Keys.settle(mut c: X11Keys) {
+    for i in 0..c.keys.len() {
+        if c.taken.contains(i) { c.events.push(.Taken(i)) }
+        else if c.grabs.any({ g => g.key == i }) { c.events.push(.Granted(i)) }
+        else { c.events.push(.Absent(i)) }
+    }
+    c.grabs = c.grabs.filter { g => !c.taken.contains(g.key) }
+    c.stage = .Ready
+    c.events.push(.Ready)
+}
+
+priv fn X11Keys.event(mut c: X11Keys) {
+    let kind = c.inbox[0] & 0x7f
+    // MappingNotify: another layout or other modifiers. 2 is the mouse.
+    if kind == 34 && c.inbox[4] != 2 && c.stage == .Ready {
+        let body: Vec<u8> = []
+        body.push_u32_le(c.root)
+        body.push_u16_le(0x8000)
+        body.push_u16_le(0)
+        c.request(.Release, 34, 0, body)
+        c.read_keyboard()
+        return
+    }
+    if kind != 2 && kind != 3 { return }
+    let code = c.inbox[1]
+    let time = std.bytes.load_u32_le(c.inbox, 4)
+    let place = c.held.len()
+    for i in 0..c.held.len() { if c.held[i].code == code { place = i } }
+    if place == c.held.len() { c.held.push(X11Held { code, down: false, released: time - std.num.min<u32>(time, 1) }) }
+    if kind == 3 {
+        c.held[place] = X11Held { code, down: false, released: time }
+        return
+    }
+    // A held key comes as a release and a press at the same moment.
+    let repeated = c.held[place].down || c.held[place].released == time
+    c.held[place].down = true
+    let counts = X11_MOD_SHIFT | X11_MOD_CONTROL | c.alt | c.meta
+    let state = std.bytes.load_u16_le(c.inbox, 28) & counts
+    for g in c.grabs { if g.code == code && g.state == state { c.events.push(.Press { key: g.key, repeated }); return } }
+}

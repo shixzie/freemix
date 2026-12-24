@@ -75,8 +75,27 @@ priv fn watch_social(launch: SocialLaunch, lane: u64) needs { Vetting, WorkerWat
     social_worker(launch, lane)
 }
 
+/// Gives the approved messages to the data feeds, where any title can map them. `given` is what they have.
+priv fn give_social_rows(max: u64, mut given: Option<Vec<u8>>) needs { DataFeeds, SocialDesk } {
+    if max == 0 { return }
+    let next: Option<Vec<u8>> = if SocialDesk.approved_rows(max) is .Some(rows) { .Some(freemix.data.rows_encode(social_table(rows.view_of()))) } else { .None }
+    if given == next { return }
+    given = next.clone()
+    DataFeeds.keep_local(move next)
+}
+
+/// Names are cells of their own, and nothing in a message is a formula or a path.
+priv fn social_table(rows: [freemix.social.DeskRow]) -> freemix.data.DataTable {
+    let out: Vec<Vec<freemix.data.DataValue>> = []
+    for row in rows {
+        let m = row.message
+        out.push([.String(m.author_name.clone()), .String((m.author_handle ?? "").clone()), .String(m.body.clone()), .String(m.key.provider_id.value.clone()), .String(m.key.account_id.value.clone())])
+    }
+    freemix.data.DataTable { headers: ["author", "handle", "message", "platform", "source"], rows: out }
+}
+
 /// Ends last: it saves once more after the desk has closed.
-priv fn keep_social(root: str, stored: Vec<str>, on: bool) needs { WorkerWatch, SocialDesk, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn keep_social(root: str, stored: Vec<str>, on: bool) needs { WorkerWatch, SocialDesk, DataFeeds, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if !on { return }
     defer WorkerWatch.left(.Social)
     social_store_lane(root, stored)

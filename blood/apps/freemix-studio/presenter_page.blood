@@ -1,0 +1,339 @@
+namespace freemix_studio_main
+
+// The Presenter page: the slide on air and the next one, the notes, a clock and
+// turning pages. What a control means and why it is off is decided here, without
+// AppKit and without a connection. The session is in `presenter_page_link.blood`.
+
+priv const SV_FIRST: i64 = 3901
+priv const SV_REFRESH: i64 = 3901
+priv const SV_BACK: i64 = 3902
+priv const SV_NEXT: i64 = 3903
+priv const SV_TOP: i64 = 3904
+priv const SV_END: i64 = 3905
+priv const SV_GO: i64 = 3906
+priv const SV_MORE: i64 = 3907
+priv const SV_CLOCK: i64 = 3908
+priv const SV_LAST: i64 = 3999
+
+priv const PRESENTER_NOTE_ROWS: u64 = 12
+/// Characters in one row of notes.
+priv const PRESENTER_NOTE_WIDE: u64 = 84
+
+/// `bitmap` is a BMP file, or empty while there is no picture of `page`.
+priv struct PresenterShot { page: u32, bitmap: Vec<u8> = [], serial: u64 = 0 }
+
+/// What the session knows. `input` is the deck that `page`, `slide` and the pictures belong to.
+priv struct PresenterData {
+    online: bool = false
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    /// The inputs that answered as a slideshow or presentation.
+    decks: Vec<u64> = []
+    /// Whether every input was asked.
+    searched: bool = false
+    input: u64 = 0
+    slide: Option<freemix.protocol.PagedSlide> = .None
+    /// Why there is no slide of `input`.
+    fault: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    now: Option<PresenterShot> = .None
+    after: Option<PresenterShot> = .None
+}
+
+@derive(Eq, Show)
+priv enum PresenterOutcome {
+    Done
+    Refused { code: str }
+    /// It never left this computer.
+    Unsent
+    /// It may or may not have been done.
+    Unknown
+}
+
+priv struct PresenterOrder { token: u64, input: u64, navigation: freemix.protocol.PagedNavigation }
+
+priv struct PresenterState {
+    input: u64 = 0
+    go: str = ""
+    note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    token: u64 = 0
+    out: Option<u64> = .None
+    epoch: u64 = 0
+    /// The first row of notes on screen.
+    row: u64 = 0
+    /// The page the clock last saw, and since when.
+    page: Option<u32> = .None
+    page_ms: u64 = 0
+    /// Runs from the first turn, or from a press on the clock.
+    began_ms: Option<u64> = .None
+}
+
+// ---- What is there -------------------------------------------------------
+
+/// The slide of the chosen deck, not of the one before.
+priv fn presenter_slide(s: PresenterState, d: PresenterData) -> Option<freemix.protocol.PagedSlide> {
+    if !d.online || s.input == 0 || d.input != s.input { return .None }
+    d.slide.clone()
+}
+
+priv fn presenter_choose(mut s: PresenterState, input: u64) {
+    if s.input == input { return }
+    s.input = input
+    s.go = ""
+    s.row = 0
+    s.page = .None
+    s.began_ms = .None
+    s.note = freemix.ui.guide_text("", "")
+}
+
+/// Follows what the session brought. Call after every change and once a pass.
+priv fn presenter_sync(mut s: PresenterState, d: PresenterData, now_ms: u64) {
+    if s.epoch != d.epoch {
+        s.epoch = d.epoch
+        if s.out.is_some() { presenter_uncertain(mut s) }
+    }
+    if d.online && !d.decks.contains(s.input) && (s.input == 0 || d.searched) {
+        presenter_choose(mut s, if d.decks.is_empty() { 0 } else { d.decks[0] })
+    }
+    let .Some(slide) = presenter_slide(s, d) else { return }
+    if s.page == .Some(slide.current) { return }
+    // Somebody else may turn the pages: the clock follows the show, not the button.
+    if s.page.is_some() && s.began_ms.is_none() { s.began_ms = .Some(now_ms) }
+    s.page = .Some(slide.current)
+    s.page_ms = now_ms
+    s.row = 0
+}
+
+priv fn presenter_uncertain(mut s: PresenterState) {
+    s.out = .None
+    s.note = freemix.ui.guide_text("The page may have been turned. Look before you turn again.", "Puede que la página haya cambiado. Mira antes de pasar otra vez.")
+}
+
+// ---- Presses -------------------------------------------------------------
+
+/// The page typed into the field, counted from zero.
+priv fn presenter_go(s: PresenterState, count: u32) -> Option<u32> {
+    let page = std.num.parse_u64(std.text.trim(s.go)) catch { _ => return .None }
+    if page == 0 || page > count.to_u64() { return .None }
+    .Some((page - 1).to_u32())
+}
+
+/// Why nothing can be turned, or empty text.
+priv fn presenter_blocked(s: PresenterState, d: PresenterData) -> freemix.ui.GuideText {
+    if !d.problem.en.is_empty() { return d.problem.clone() }
+    if !d.online { return freemix.ui.guide_text("Not connected to the server yet.", "Todavía sin conexión con el servidor.") }
+    if d.role != .Some(.Admin) && d.role != .Some(.Operator) { return freemix.ui.guide_text("Slides and notes need an operator key.", "Las diapositivas y notas requieren una clave de operador.") }
+    if d.decks.is_empty() {
+        return if d.searched { freemix.ui.guide_text("This show has no slideshow or presentation.", "Este proyecto no tiene ninguna presentación.") }
+            else { freemix.ui.guide_text("Looking for presentations.", "Buscando presentaciones.") }
+    }
+    if s.out.is_some() { return freemix.ui.guide_text("Waiting for the last turn.", "Esperando el último cambio de página.") }
+    if presenter_slide(s, d).is_none() {
+        return if d.input == s.input && !d.fault.en.is_empty() { d.fault.clone() } else { freemix.ui.guide_text("Reading the slides.", "Leyendo las diapositivas.") }
+    }
+    freemix.ui.guide_text("", "")
+}
+
+/// Why a control is off, or empty text while it may be pressed.
+priv fn presenter_off(s: PresenterState, d: PresenterData, tag: i64) -> freemix.ui.GuideText {
+    if tag == SV_REFRESH { return freemix.ui.guide_text("", "") }
+    let why = presenter_blocked(s, d)
+    // The notes and the clock belong to this window: a turn that is out does not hold them.
+    let local = tag == SV_MORE || tag == SV_CLOCK
+    let .Some(slide) = presenter_slide(s, d) else { return why }
+    if local {
+        if tag == SV_MORE && presenter_rows(slide.notes).len() <= PRESENTER_NOTE_ROWS { return freemix.ui.guide_text("All notes are on screen.", "Todas las notas están a la vista.") }
+        return freemix.ui.guide_text("", "")
+    }
+    if !why.en.is_empty() { return why }
+    if (tag == SV_BACK || tag == SV_TOP) && slide.current == 0 { return freemix.ui.guide_text("This is the first slide.", "Esta es la primera diapositiva.") }
+    if (tag == SV_NEXT || tag == SV_END) && slide.current + 1 >= slide.count { return freemix.ui.guide_text("This is the last slide.", "Esta es la última diapositiva.") }
+    if tag == SV_GO {
+        let .Some(page) = presenter_go(s, slide.count) else { return freemix.ui.guide_text("Type a slide from 1 to ${slide.count}.", "Escribe una diapositiva de 1 a ${slide.count}.") }
+        if page == slide.current { return freemix.ui.guide_text("This slide is on air already.", "Esta diapositiva ya está al aire.") }
+    }
+    freemix.ui.guide_text("", "")
+}
+
+/// One press. `Some`: send this once.
+priv fn presenter_press(mut s: PresenterState, d: PresenterData, tag: i64, now_ms: u64) -> Option<PresenterOrder> {
+    let why = presenter_off(s, d, tag)
+    if !why.en.is_empty() {
+        s.note = why
+        return .None
+    }
+    let .Some(slide) = presenter_slide(s, d) else { return .None }
+    let navigation: freemix.protocol.PagedNavigation = match tag {
+        SV_BACK => .Previous
+        SV_NEXT => .Next
+        SV_TOP => .First
+        SV_END => .Last
+        SV_GO => {
+            let .Some(page) = presenter_go(s, slide.count) else { return .None }
+            .Goto(page)
+        }
+        SV_MORE => {
+            s.row += PRESENTER_NOTE_ROWS
+            if s.row >= presenter_rows(slide.notes).len() { s.row = 0 }
+            return .None
+        }
+        SV_CLOCK => {
+            s.began_ms = .Some(now_ms)
+            s.page_ms = now_ms
+            s.note = freemix.ui.guide_text("The clock starts now.", "El reloj empieza ahora.")
+            return .None
+        }
+        _ => return .None
+    }
+    s.token += 1
+    s.out = .Some(s.token)
+    s.note = freemix.ui.guide_text("", "")
+    .Some(PresenterOrder { token: s.token, input: s.input, navigation })
+}
+
+priv fn presenter_answer(mut s: PresenterState, token: u64, outcome: PresenterOutcome) {
+    if s.out != .Some(token) { return }
+    s.out = .None
+    match outcome {
+        .Done => s.go = "",
+        .Refused { code } => s.note = presenter_refusal(code),
+        .Unsent => s.note = freemix.ui.guide_text("Not sent. Try again.", "No se envió. Inténtalo otra vez."),
+        .Unknown => presenter_uncertain(mut s),
+    }
+}
+
+// ---- Words ---------------------------------------------------------------
+
+/// `code` is one that the server answers with.
+priv fn presenter_refusal(code: str) -> freemix.ui.GuideText {
+    match code {
+        "permission_denied" | "forbidden" => freemix.ui.guide_text("This key may not read notes or turn pages.", "Esta clave no puede leer notas ni pasar páginas."),
+        "unavailable" => freemix.ui.guide_text("The slides are not ready yet.", "Las diapositivas aún no están listas."),
+        "resource_exhausted" => freemix.ui.guide_text("Too many requests. Wait a moment.", "Demasiadas solicitudes. Espera un momento."),
+        "invalid_command" => freemix.ui.guide_text("This input has no such slide any more.", "Esta entrada ya no tiene esa diapositiva."),
+        _ => freemix.ui.guide_text("The server did not turn the page.", "El servidor no pasó la página."),
+    }
+}
+
+priv fn presenter_two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+priv fn presenter_time(ms: u64) -> str {
+    let s = ms / 1_000
+    if s >= 3_600 { "${s / 3_600}:${presenter_two(s / 60 % 60)}:${presenter_two(s % 60)}" } else { "${s / 60}:${presenter_two(s % 60)}" }
+}
+
+/// The first line: the problem, or where the show is.
+priv fn presenter_line(s: PresenterState, d: PresenterData) -> freemix.ui.GuideText {
+    let .Some(slide) = presenter_slide(s, d) else { return presenter_blocked(s, d) }
+    let title = if slide.title.is_empty() { "" } else { ": ${slides_plain(slide.title)}" }
+    freemix.ui.guide_text("Slide ${slide.current + 1} of ${slide.count}${title}", "Diapositiva ${slide.current + 1} de ${slide.count}${title}")
+}
+
+priv fn presenter_next(s: PresenterState, d: PresenterData) -> freemix.ui.GuideText {
+    let .Some(slide) = presenter_slide(s, d) else { return freemix.ui.guide_text("", "") }
+    if slide.current + 1 >= slide.count { return freemix.ui.guide_text("Next: the end", "Siguiente: el final") }
+    if slide.next.is_empty() { return freemix.ui.guide_text("Next: slide ${slide.current + 2}", "Siguiente: diapositiva ${slide.current + 2}") }
+    let title = slides_plain(slide.next)
+    freemix.ui.guide_text("Next: ${title}", "Siguiente: ${title}")
+}
+
+priv fn presenter_clock(s: PresenterState, d: PresenterData, now_ms: u64) -> freemix.ui.GuideText {
+    if presenter_slide(s, d).is_none() { return freemix.ui.guide_text("", "") }
+    let here = presenter_time(now_ms.saturating_sub(s.page_ms))
+    let .Some(began) = s.began_ms else { return freemix.ui.guide_text("Clock starts with the first turn · this slide ${here}", "El reloj empieza al pasar la primera página · esta diapositiva ${here}") }
+    let all = presenter_time(now_ms.saturating_sub(began))
+    freemix.ui.guide_text("Elapsed ${all} · this slide ${here}", "Transcurrido ${all} · esta diapositiva ${here}")
+}
+
+priv fn presenter_wide(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+/// Notes in rows that fit, broken between words where there are any.
+priv fn presenter_rows(notes: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if std.text.trim(notes).is_empty() { return out }
+    for line in notes.split("\n") {
+        let row: str = ""
+        let wide: u64 = 0
+        for word in slides_plain(line).split(" ") {
+            let size = presenter_wide(word)
+            if wide > 0 && wide + 1 + size > PRESENTER_NOTE_WIDE {
+                out.push(row.clone())
+                row = ""
+                wide = 0
+            }
+            if wide > 0 { row.push(" "); wide += 1 }
+            for c: u32 in word.chars() {
+                if wide == PRESENTER_NOTE_WIDE {
+                    out.push(row.clone())
+                    row = ""
+                    wide = 0
+                }
+                row.push(std.text.from_scalar(c))
+                wide += 1
+            }
+        }
+        out.push(move row)
+    }
+    out
+}
+
+/// The rows of notes on screen now.
+priv fn presenter_notes(s: PresenterState, d: PresenterData) -> Vec<freemix.ui.GuideText> {
+    let out: Vec<freemix.ui.GuideText> = []
+    let .Some(slide) = presenter_slide(s, d) else { return out }
+    let rows = presenter_rows(slide.notes)
+    if rows.is_empty() { return [freemix.ui.guide_text("No notes for this slide.", "Esta diapositiva no tiene notas.")] }
+    for i in 0..PRESENTER_NOTE_ROWS { if s.row + i < rows.len() { out.push(freemix.ui.guide_text(rows[s.row + i], rows[s.row + i])) } }
+    out
+}
+
+/// Under the buttons: what just happened, or why the file on disk is not what plays.
+priv fn presenter_hint(s: PresenterState, d: PresenterData) -> freemix.ui.GuideText {
+    if !s.note.en.is_empty() { return s.note.clone() }
+    if presenter_slide(s, d) is .Some(slide) && !slide.notice.is_empty() {
+        let why = slides_plain(slide.notice)
+        return freemix.ui.guide_text("The changed file is not on air: ${why}", "El archivo cambiado no está al aire: ${why}")
+    }
+    freemix.ui.guide_text("", "")
+}
+
+/// Title and explanation of a button.
+priv fn presenter_button(tag: i64) -> (freemix.ui.GuideText, freemix.ui.GuideText) {
+    match tag {
+        SV_BACK => (freemix.ui.guide_text("Previous slide", "Diapositiva anterior"), freemix.ui.guide_text("Goes back one slide, on air at once.", "Vuelve una diapositiva, al aire al instante.")),
+        SV_NEXT => (freemix.ui.guide_text("Next slide", "Diapositiva siguiente"), freemix.ui.guide_text("Turns to the next slide with the show's transition.", "Pasa a la siguiente con la transición del proyecto.")),
+        SV_TOP => (freemix.ui.guide_text("First slide", "Primera diapositiva"), freemix.ui.guide_text("Goes to the first slide, on air at once.", "Va a la primera diapositiva, al aire al instante.")),
+        SV_END => (freemix.ui.guide_text("Last slide", "Última diapositiva"), freemix.ui.guide_text("Goes to the last slide, on air at once.", "Va a la última diapositiva, al aire al instante.")),
+        SV_GO => (freemix.ui.guide_text("Go to slide", "Ir a la diapositiva"), freemix.ui.guide_text("Goes to the slide with the number typed beside it.", "Va a la diapositiva con el número escrito al lado.")),
+        SV_MORE => (freemix.ui.guide_text("More notes", "Más notas"), freemix.ui.guide_text("Shows the rest of long notes, then the start again.", "Muestra el resto de las notas largas y luego vuelve al principio.")),
+        SV_CLOCK => (freemix.ui.guide_text("Restart clock", "Reiniciar reloj"), freemix.ui.guide_text("Counts the talk from now. Only this window sees it.", "Cuenta la charla desde ahora. Solo se ve en esta ventana.")),
+        _ => (freemix.ui.guide_text("Find presentations", "Buscar presentaciones"), freemix.ui.guide_text("Looks again for slideshows and presentations in the show.", "Busca otra vez las presentaciones del proyecto.")),
+    }
+}
+
+priv const PRESENTER_IDS: [(str, i64); 8] = [("presenter.refresh", SV_REFRESH), ("presenter.back", SV_BACK), ("presenter.next", SV_NEXT), ("presenter.first", SV_TOP),
+    ("presenter.last", SV_END), ("presenter.go", SV_GO), ("presenter.more", SV_MORE), ("presenter.clock", SV_CLOCK)]
+priv const GUIDE_PRESENTER_FIELDS: [str; 2] = ["presenter.deck", "presenter.page"]
+
+priv fn presenter_guides(mut o: Vec<GuideEntry>) {
+    for row in PRESENTER_IDS {
+        let (title, help) = presenter_button(row.1)
+        let own = row.1 == SV_REFRESH || row.1 == SV_MORE || row.1 == SV_CLOCK
+        guide_add(mut o, row.0, row.1, 1, if own { .Open } else { .Take }, title.en, title.es, help.en, help.es)
+    }
+}
+
+priv fn presenter_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "presenter.deck", .Open, "Presentation", "Presentación", "The slideshow or presentation to follow and turn.", "La presentación que se sigue y se pasa.")
+    guide_field(mut o, "presenter.page", .Open, "Slide number", "Número de diapositiva", "The slide to go to, counted from 1.", "La diapositiva a la que ir, contando desde 1.")
+}
+
+priv fn presenter_menu() -> Vec<MenuRow> {
+    [menu_row("Next Slide", SV_NEXT), menu_row("Previous Slide", SV_BACK), menu_row("Restart Presenter Clock", SV_CLOCK), menu_row("Find Presentations", SV_REFRESH)].to_vec()
+}
+
+priv fn guide_presenter_reason(m: PresenterMount, tag: i64) -> str { guide_joined(presenter_off(m.state, m.data, tag)) }

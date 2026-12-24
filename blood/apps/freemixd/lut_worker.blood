@@ -121,13 +121,13 @@ pub layer LutQueue.Live: LutQueue {
 
 /// `parse_lut` once a child has read the same bytes.
 priv fn parse_new_lut(bytes: Vec<u8>) -> freemix.color.CubeLut needs { Vetting } fails { freemix.control.LutFileFault } {
-    if Vetting.check(.Lut, bytes.view_of()) is .Some(fault) { fail freemix.control.LutFileFault.Malformed { detail: fault.message() } }
+    if Vetting.check(.Lut, bytes.view_of()) is .Some(fault) { fail freemix.control.LutFileFault.Malformed { word: fault.code(), detail: fault.message() } }
     parse_lut(bytes)?
 }
 
 priv fn parse_lut(bytes: Vec<u8>) -> freemix.color.CubeLut fails { freemix.control.LutFileFault } {
-    let text = std.text.from_utf8(bytes) catch { _ => fail freemix.control.LutFileFault.Malformed { detail: "the LUT file is not text" } }
-    freemix.color.parse_cube(text) catch { why => fail freemix.control.LutFileFault.Malformed { detail: why.message() } }
+    let text = std.text.from_utf8(bytes) catch { _ => fail freemix.control.LutFileFault.Malformed { word: "lut_unknown_format", detail: "the LUT file is not text" } }
+    freemix.color.parse_cube(text) catch { why => fail freemix.control.LutFileFault.Malformed { word: why.word(), detail: why.message() } }
 }
 
 /// `asset` was checked as `asset://` with a plain relative path.
@@ -136,6 +136,7 @@ priv fn import_lut(root: str, asset: str) -> (str, freemix.control.LutFileFacts,
     let path = freemix.persistence.join_path(freemix.persistence.assets_root(root), asset[8..asset.len()].clone())
     // Not a link, which could lead out of the project.
     let stat = std.sys.Fs.lstat(path) catch { _ => fail freemix.control.LutFileFault.Missing }
+    if stat.kind == .Symlink { fail freemix.control.LutFileFault.Link }
     if stat.kind != .File { fail freemix.control.LutFileFault.Missing }
     if stat.len > freemix.persistence.MAX_LUT_FILE_BYTES { fail freemix.control.LutFileFault.TooLarge }
     let bytes = freemix.persistence.read_bytes_bounded(path, freemix.persistence.MAX_LUT_FILE_BYTES, "LUT file") catch { _ => fail freemix.control.LutFileFault.Missing }
@@ -149,7 +150,7 @@ priv fn load_lut_table(root: str, file: str) -> Result<freemix.color.LutTable, s
     let bytes = freemix.persistence.read_lut(root, file) catch { _ => return .Err("its file is missing or damaged") }
     match (try parse_new_lut(bytes)) {
         .Ok(lut) => .Ok(freemix.color.LutTable.new(lut)),
-        .Err(.Malformed { detail }) => .Err(detail.clone()),
+        .Err(.Malformed { detail, .. }) => .Err(detail.clone()),
         .Err(_) => .Err("its file cannot be used"),
     }
 }

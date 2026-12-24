@@ -421,6 +421,6 @@ priv fn surface_role_word(role: str) -> freemix.ui.GuideText {
 priv fn surface_profile_word(name: str) -> str {
     match name {
         "mackie-control" => "Mackie Control Universal", "mackie-extender" => "Mackie Control XT", "x-touch" => "X-Touch (Mackie Control)",
-        "apc-mini" => "APC mini", "launchpad" => "Launchpad", "dj-jog" => "DJ jog wheel", "shuttle" => "ShuttlePRO, ShuttleXpress (Linux)", _ => name.clone(),
+        "apc-mini" => "APC mini", "launchpad" => "Launchpad", "dj-jog" => "DJ jog wheel", "shuttle" => "ShuttlePRO, ShuttleXpress (Linux)", "hui" => "Mackie HUI", _ => name.clone(),
     }
 }

@@ -120,6 +120,9 @@ priv fn native_menus() -> Vec<(str, Vec<MenuRow>)> {
     out.push(("Scripts", scripts_page_menu()))
     out.push(("Console Keys", keys_page_menu()))
     out.push(("Intercom & Output Patch", intercom_page_menu()))
+    out.push(("Presenter", presenter_menu()))
+    out.push(("Admitted Sources", sources_page_menu()))
+    out.push(("Headphones", monitor_page_menu()))
     out
 }
 

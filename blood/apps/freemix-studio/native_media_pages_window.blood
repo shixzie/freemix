@@ -19,9 +19,12 @@ priv struct MediaPanes {
     station: StationPane
     feeds: FeedDeskPane
     nodes: RelayPagePane
+    presenter: PresenterPane
+    sources: SourcesPane
     surfaces: SurfaceDeskPane
     scripts: ScriptsPane
     intercom: IrPane
+    phones: HpPane
     console: KeysPane
     // Whether the last pass had the Guests page on screen.
     guests_shown: bool = false
@@ -50,9 +53,12 @@ priv fn build_media_panes(b: Board) -> MediaPanes needs { OutputKit, StudioWords
         station: build_station_pane(b.natives[page_index(.Statistics) - NATIVE_FIRST], b.picks),
         feeds: build_feed_desk_pane(b.natives[page_index(.Feeds) - NATIVE_FIRST], b.picks),
         nodes: build_relay_page_pane(b.natives[page_index(.Nodes) - NATIVE_FIRST], b.picks),
+        presenter: build_presenter_pane(b.natives[page_index(.Presenter) - NATIVE_FIRST], b.picks),
+        sources: build_sources_pane(b.natives[page_index(.Sources) - NATIVE_FIRST], b.picks),
         surfaces: build_surface_desk_pane(b.natives[page_index(.Surfaces) - NATIVE_FIRST], b.picks),
         scripts: build_scripts_pane(b.natives[page_index(.Scripts) - NATIVE_FIRST], b.picks),
         intercom: build_ir_pane(b.natives[page_index(.Intercom) - NATIVE_FIRST], b.picks),
+        phones: build_hp_pane(b.natives[page_index(.Headphones) - NATIVE_FIRST], b.picks),
         console: build_keys_pane(b.natives[page_index(.ConsoleKeys) - NATIVE_FIRST], b.picks),
     }
 }
@@ -68,9 +74,12 @@ priv fn media_collect(mut p: MediaPanes, mut n: NativeState, page: WindowPage) n
     if page == .Statistics && p.station.named.is_some() { station_collect(p.station, mut n.station.state) }
     if page == .Feeds { feed_desk_collect(p.feeds, mut n.feeds.state) }
     if page == .Nodes { relay_pane_collect(p.nodes, mut n.nodes) }
+    if page == .Presenter { presenter_pane_collect(p.presenter, mut n.presenter) }
+    if page == .Sources { sources_pane_collect(p.sources, mut n.sources) }
     if page == .Surfaces { surface_desk_collect(p.surfaces, mut n.surfaces) }
     if page == .Scripts { scripts_pane_collect(p.scripts, mut n.scripts.state, n.scripts.data) }
     if page == .Intercom { ir_pane_collect(p.intercom, mut n.intercom.state, n.intercom.data) }
+    if page == .Headphones { hp_pane_collect(p.phones, mut n.intercom.state) }
     if page == .ConsoleKeys && n.console.recording_until == 0 { keys_pane_collect(p.console, mut n.console) }
 }
 
@@ -105,6 +114,8 @@ priv fn media_press(mut p: MediaPanes, mut n: NativeState, view: freemix.studio_
         .Statistics => station_pressed(mut p.station, mut n.station, tag, now / 1_000_000, w.station_jobs),
         .Feeds => feed_desk_pressed(p.feeds, mut n.feeds, tag, now / 1_000_000, w.feed_jobs),
         .Nodes => relay_pane_pressed(p.nodes, mut n.nodes, tag, now / 1_000_000, w.node_jobs),
+        .Presenter => presenter_pane_pressed(p.presenter, mut n.presenter, tag, now / 1_000_000, w.presenter_jobs),
+        .Sources => sources_pane_pressed(p.sources, mut n.sources, tag, now / 1_000_000, w.source_jobs),
         .Surfaces => surface_desk_pressed(mut p.surfaces, mut n.surfaces, tag, now / 1_000_000, w.surface_jobs),
         .Scripts => scripts_pane_pressed(p.scripts, mut n.scripts, tag, now / 1_000_000, w.script_jobs),
         .Intercom => if ir_own_tag(tag) {
@@ -112,6 +123,7 @@ priv fn media_press(mut p: MediaPanes, mut n: NativeState, view: freemix.studio_
             ir_own_press(mut n.intercom.own, n.intercom.state, n.intercom.data, mut n.voice, tag)
             media_voice_say(n, w)
         } else { ir_pane_pressed(p.intercom, mut n.intercom, tag, w.intercom_jobs) },
+        .Headphones => hp_pane_pressed(p.phones, mut n.intercom, tag, w.intercom_jobs),
         _ => return false,
     }
     true
@@ -161,10 +173,16 @@ priv fn media_pass(mut p: MediaPanes, mut n: NativeState, page: WindowPage, view
     let feed_names: Vec<(u64, str)> = if seen && page == .Feeds { media_names(view) } else { [] }
     feed_desk_turn(mut p.feeds, mut n.feeds, seen && page == .Feeds, feed_names, now_ms, w.feed_jobs, w.feed_frames)
     relay_pane_turn(mut p.nodes, mut n.nodes, seen && page == .Nodes, now_ms, w.node_jobs, w.node_frames)
+    let deck_names: Vec<(u64, str)> = if seen && page == .Presenter { media_names(view) } else { [] }
+    presenter_pane_turn(mut p.presenter, mut n.presenter, seen && page == .Presenter, deck_names, now_ms, w.presenter_jobs, w.presenter_frames)
+    sources_pane_turn(mut p.sources, mut n.sources, seen && page == .Sources, now_ms, w.source_jobs, w.source_frames)
     let surface_names: Vec<(u64, str)> = if seen && page == .Surfaces { media_names(view) } else { [] }
     surface_desk_turn(mut p.surfaces, mut n.surfaces, seen && page == .Surfaces, surface_names, now_ms, w.surface_jobs, w.surface_frames)
     scripts_pane_turn(mut p.scripts, mut n.scripts, seen && page == .Scripts, now_ms, w.script_jobs, w.script_frames)
-    ir_pane_turn(mut p.intercom, mut n.intercom, mut n.voice, seen && page == .Intercom, view, w.intercom_jobs, w.intercom_frames)
+    let phones = seen && page == .Headphones
+    if phones { hp_pane_read(p.phones, mut n.intercom, view) }
+    ir_pane_turn(mut p.intercom, mut n.intercom, mut n.voice, seen && page == .Intercom, phones, view, w.intercom_jobs, w.intercom_frames)
+    if phones { paint_hp(mut p.phones, n.intercom) }
 }
 
 /// Puts the titles that the Guests page wrote into the window's language, on

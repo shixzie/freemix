@@ -2,9 +2,9 @@ namespace freemix_cli_main
 
 // Search and execution share the exact same catalogue. Discovery is local:
 // it cannot open a socket or even check whether a credential is present.
-priv const AGENT_GRANTS: [str; 15] = [
+priv const AGENT_GRANTS: [str; 16] = [
     "graphics-read", "switch", "edit", "media", "audio", "plugins", "clocks",
-    "automation", "record", "stream", "replay", "history", "station", "pairing",
+    "automation", "record", "stream", "replay", "history", "station", "pairing", "calls",
     // Never by itself: `script:ID` names one script.
     "script",
 ]

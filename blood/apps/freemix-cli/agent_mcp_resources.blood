@@ -18,7 +18,7 @@ priv const MCP_REPORTS: u64 = 16
 priv const MCP_REPORT_BYTES: u64 = 262144
 
 /// Every code an agent can be given, with what to do about it.
-priv const MCP_ERROR_CODES: [(str, str); 47] = [
+priv const MCP_ERROR_CODES: [(str, str); 49] = [
     ("outcome_unknown", "The change may or may not have been made. Read the state before anything else. Never repeat it with a new retryKey."),
     ("revision_conflict", "The show changed since you read it. Read it again and plan again; currentRevision is the revision now."),
     ("conflict", "The change does not fit the current state, or its retryKey was used before with other arguments."),
@@ -52,7 +52,9 @@ priv const MCP_ERROR_CODES: [(str, str); 47] = [
     ("token_refused", "The daemon knows no agent key for the token of the launching process. A paired browser's token has none."),
     ("endpoint", "The launch option --control is not usable."),
     ("refused", "The daemon refused for another reason."),
-    ("unsupported_protocol_version", "This freemix-cli and the daemon do not speak the same protocol version."),
+    ("unsupported_protocol_version", "This freemix-cli speaks the protocol version in expected, the daemon the one in found. The operator must install both from the same release."),
+    ("unsupported_message", "The daemon does not know this request. Nothing was changed. The operator must install both programs from the same release."),
+    ("invalid_record", "The daemon sent something that this freemix-cli cannot read; the message names the field. Nothing was changed."),
     ("bad_answer", "The daemon's answer did not fit the request."),
     ("invalid_reply", "The daemon's answer did not fit the request."),
     ("invalid_response", "The daemon's answer did not fit the request."),
@@ -250,11 +252,35 @@ priv const MCP_REPLAY_REASONS: [(str, str); 36] = [
     ("needs_editor / invalid_value / ids_exhausted / replay_rule", "The message says which rule was broken."),
 ]
 
+/// Reasons why grades.importLut refuses a file.
+priv const MCP_LUT_REASONS: [(str, str); 18] = [
+    ("lut_no_size", "The file has no LUT_1D_SIZE or LUT_3D_SIZE before its values. An empty file has none either."),
+    ("lut_size", "A 1D LUT has 2 to 65536 points. Export it again with such a size."),
+    ("lut_grid", "A 3D LUT has 2 to 65 points a side. Export it again with a smaller grid, such as 33."),
+    ("lut_truncated", "There are fewer values than the size needs. The file was cut off; copy or export it again."),
+    ("lut_extra_values", "There are more values than the size allows. Check the size, or export it again."),
+    ("lut_domain", "DOMAIN_MIN must be below DOMAIN_MAX in every channel, each with three numbers."),
+    ("lut_not_finite", "A value is not a finite number. The message names the line."),
+    ("lut_row", "A line does not hold three numbers. The message names the line."),
+    ("lut_unknown_format", "This is no .cube file: it is not text, or has a keyword that the format does not know. Convert it."),
+    ("lut_keywords", "A keyword is repeated, follows the values, or asks for 1D and 3D together."),
+    ("lut_title", "TITLE needs its text in quotes, on one line."),
+    ("lut_too_large", "The file is larger than 16 MiB."),
+    ("lut_link", "The file is a link. Put the file itself among the project's assets."),
+    ("lut_memory", "The show's LUTs would take more than 128 MiB. Remove one that no grade uses."),
+    ("lut_limit", "The show has the most LUTs it can. Remove one that no grade uses."),
+    ("lut_not_stored", "The project could not keep its copy. The operator must check the disk."),
+    ("unknown_asset", "The project has no such file among its assets."),
+    ("checker_failed / checker_too_slow / checker_busy / checker_missing", "The file was not loaded, because the daemon could not check it safely. After checker_busy try again."),
+]
+
 priv fn mcp_errors_text() -> str {
     let out = MCP_ERRORS_HEAD.clone()
     for row in MCP_ERROR_CODES { out.push("| `${row.0}` | ${row.1} |\n") }
     out.push("\n# Reasons of replay refusals\n\n| Reason | What to do |\n| --- | --- |\n")
     for row in MCP_REPLAY_REASONS { out.push("| `${std.text.replace(row.0, " / ", "`, `")}` | ${row.1} |\n") }
+    out.push("\n# Reasons of refused LUT files\n\n| Reason | What to do |\n| --- | --- |\n")
+    for row in MCP_LUT_REASONS { out.push("| `${std.text.replace(row.0, " / ", "`, `")}` | ${row.1} |\n") }
     move out
 }
 

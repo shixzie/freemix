@@ -131,7 +131,7 @@ test "omt peer: launch options approve exact endpoints and never repeat them" {
         ["--omt-input", "3=camera.local:6400"], ["--omt-input", "3=10.9.8.7:0"], ["--omt-input", "0=10.9.8.7:1"],
         ["--omt-input", "3=0.0.0.0:6400"], ["--omt-input", "3=224.0.0.1:6400"], ["--omt-input", "3=cam@10.9.8.7"],
         ["--omt-output", "1=10.9.8.7:6400"], ["--omt-output", "1=127.0.0.1"], ["--omt-allow-peer", "10.9.8.7"],
-        ["--omt-input-preview", "3"], ["--omt-output-mode", "1=loud"], ["--omt-discovery", "10.9.8.7:6399"],
+        ["--omt-input-preview", "3"], ["--omt-output-mode", "1=loud"],
         ["--omt-input", "--port"], ["--omt-advertise=yes", "x"],
     ] {
         assert omt_args(bad) is .Err(message) && !message.contains("10.9.8.7") && !message.contains("camera.local")

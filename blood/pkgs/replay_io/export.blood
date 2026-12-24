@@ -92,11 +92,8 @@ priv fn publish(partial: str, output: str) needs { std.sys.Fs } fails { std.sys.
     let synced = try std.sys.Fs.sync(fd, .Stable)
     std.sys.Fs.close(move fd)?
     if synced is .Err(e) { fail e.clone() }
-    if (try std.sys.Fs.link_os(std.path.OsPath.from_str(partial), std.path.OsPath.from_str(output))) is .Err(e) {
-        // Some external disk formats have no hard links.
-        if e.kind == .Exists || std.sys.Fs.exists(output)? { fail e.clone() }
-        std.sys.Fs.rename(partial, output)?
-    }
+    // Some external disk formats have no hard links.
+    let _linked = freemix.persistence.name_finished_file(partial, output)?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(output) ?? "."))?
 }
 
@@ -159,6 +156,8 @@ priv fn ReplayExporter.start(mut e: ReplayExporter, mut s: ReplayStore) -> Expor
         complete(mut s, job, partial)?
         return .Completed { job, path: output }
     }
+    // A crash while naming the file, on a disk without links, left its place empty.
+    if freemix.persistence.is_empty_file(output) && (try std.sys.Fs.exists(partial)) is .Ok(true) { remove_partial(output) }
     if (try std.sys.Fs.exists(output)) is .Ok(true) { return give_up(mut s, job, "output already exists")? }
     remove_partial(partial)
     let music = ""

@@ -132,7 +132,7 @@ priv fn mount_presentation(mut core: freemix.control.ControlCore, id: u64, name:
         .Ok(.Rejected { code, .. }) => fail PresentationFault {
             message: "input ${id}: the project refused the presentation (${code})", discard: !core.append_uncertain()
         },
-        .Err(_) => fail PresentationFault { message: "input ${id}: the presentation could not be saved", discard: false },
+        .Err(_) => fail PresentationFault { message: "input ${id}: the presentation could not be saved", discard: !core.append_uncertain() },
     }
 }
 

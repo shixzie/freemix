@@ -113,12 +113,21 @@ pub struct AnimationTarget {
     /// The numbers of a layer's grade that keys can move, in the order of
     /// `freemix.color.grade_key_name`. The last needs a LUT.
     @std.Json(omit_empty: true) pub grade: Option<Vec<i32>> = .None
+    /// The curves of that grade. Keys move the height of each point it has.
+    @std.Json(omit_empty: true) pub curves: Option<freemix.color.GradeCurveSet> = .None
+    @std.Json(omit_empty: true) pub hue_curves: Option<freemix.color.GradeHueCurves> = .None
 }
 
 /// Whether the target has the number that a grade property moves.
 pub fn AnimationTarget.has_grade(target: AnimationTarget, property: str) -> bool {
     let .Some(n) = freemix.color.grade_key_index(property) else { return false }
-    if target.grade is .Some(own) { n < own.len() } else { false }
+    let .Some(own) = target.grade else { return false }
+    n < own.len() || (freemix.color.grade_curve_keys(target.curves, target.hue_curves).any { row => row.0.to_u64() == n })
+}
+
+priv fn animation_curves_ok(t: AnimationTarget) -> bool {
+    if t.curves.is_none() && t.hue_curves.is_none() { return true }
+    t.grade.is_some() && (try freemix.color.GradeDepth { curves: t.curves, hues: t.hue_curves }.validate()).is_ok()
 }
 
 priv fn animation_grade_ok(own: Option<Vec<i32>>) -> bool {
@@ -366,7 +375,7 @@ pub fn AnimationMessage.validate(msg: AnimationMessage) fails { WireError } {
             check_animation_page("targets", offset, targets.len(), total, MAX_ANIMATION_TARGETS)?
             for i in 0..targets.len() {
                 if targets[i].id == 0 || !valid_label(targets[i].name, MAX_ANIMATION_NAME_BYTES) { fail bad_animation("targets") }
-                if !animation_grade_ok(targets[i].grade) { fail bad_animation("targets") }
+                if !animation_grade_ok(targets[i].grade) || !animation_curves_ok(targets[i]) { fail bad_animation("targets") }
                 if targets[i].colors is .Some(colors) && !colors.are_valid() { fail bad_animation("targets") }
                 for j in 0..i { if targets[j].id == targets[i].id { fail bad_animation("targets") } }
             }

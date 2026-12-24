@@ -28,7 +28,7 @@ pub fn language_wanted(req: http.Request) -> Option<http.Response> needs { freem
 
 /// The pages of `LocalizedBrowser` that a person opens.
 priv fn spoken_page(path: str) -> bool {
-    page(path, false) || path == "/" || path == "/pair" || path == "/titles" || path == "/replay" || path == ROOM || mixer_path(path) || tally_path_input(path) is .Some(_)
+    page(path, false) || path == "/" || path == "/pair" || path == "/titles" || path == "/replay" || path == ROOM || path == SLIDES || path == LISTEN || mixer_path(path) || tally_path_input(path) is .Some(_)
 }
 
 /// The page in one of the built-in languages.

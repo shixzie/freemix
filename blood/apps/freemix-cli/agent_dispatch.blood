@@ -17,6 +17,7 @@ priv fn agent_catalogue() -> Vec<AgentSpec> {
     agent_sources_specs(mut specs)
     agent_station_specs(mut specs)
     agent_relay_specs(mut specs)
+    agent_phones_specs(mut specs)
     agent_draw_specs(mut specs)
     agent_control_specs(mut specs)
     agent_operate_specs(mut specs)
@@ -26,7 +27,7 @@ priv fn agent_catalogue() -> Vec<AgentSpec> {
 }
 
 @derive(Copy, Eq, Show)
-priv enum AgentFamily { Switch, Production, Graphics, Audio, Replay, Author, Definition, Browser, Draw, Control, Station, Surface, Relay, Operate, Live, Sources }
+priv enum AgentFamily { Switch, Production, Graphics, Audio, Replay, Author, Definition, Browser, Draw, Control, Station, Surface, Relay, Phones, Operate, Live, Sources }
 
 priv fn agent_family(path: str) -> AgentFamily {
     // Asked first: four `scenes.` methods are the author's, not the layers'.
@@ -39,6 +40,7 @@ priv fn agent_family(path: str) -> AgentFamily {
     if path.starts_with("surfaces.") { return .Surface }
     if agent_station_owns(path) { return .Station }
     if agent_relay_owns(path) { return .Relay }
+    if agent_phones_owns(path) { return .Phones }
     if path.starts_with("telestrator.") { return .Draw }
     if path.starts_with("control.") { return .Control }
     if path.starts_with("mixer.") || path.starts_with("plugins.") || path.starts_with("mic.") { return .Audio }
@@ -67,6 +69,7 @@ priv fn agent_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fails 
         .Surface => agent_surface_plan(path, args, id)?,
         .Station => agent_station_plan(path, args, id)?,
         .Relay => agent_relay_plan(path, args, id)?,
+        .Phones => agent_phones_plan(path, args, id)?,
         .Draw => agent_draw_plan(path, args, id)?,
         .Control => agent_control_plan(path, id)?,
         .Operate => agent_operate_plan(path, args, id)?,
@@ -89,6 +92,7 @@ priv fn agent_reply(path: str, args: std.json.Value, id: str, server: freemix.pr
         .Surface => agent_surface_reply(id, server, msg)?,
         .Station => agent_station_reply(path, id, server, msg)?,
         .Relay => agent_relay_reply(id, server, msg)?,
+        .Phones => agent_phones_reply(id, server, msg)?,
         .Draw => agent_draw_reply(id, server, msg)?,
         .Control => agent_control_reply(id, server, msg)?,
         .Operate => agent_operate_reply(id, server, msg)?,

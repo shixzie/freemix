@@ -34,17 +34,18 @@ pub struct SipConfig {
     pub at: std.sys.SocketAddr
     pub registrar: Option<SipRegistrar> = .None
     pub allow: Vec<SipNet>
-    pub codecs: Vec<freemix.network.PhoneCodec>
+    pub codecs: Vec<SipCodec>
     pub max_calls: u64 = 8
     /// Sound of the call in place `i` uses this port plus `2 * i`, its RTCP the one after.
     pub media_port: u16
-    /// How long an incoming or outgoing call may ring.
+    /// How long an incoming call may ring, and one of ours.
     pub ring_ms: u64 = 180_000
+    pub dial_ms: u64 = 180_000
 }
 
 /// A copy, which nothing makes by accident: it holds the password.
 pub fn SipConfig.again(c: SipConfig) -> SipConfig {
-    let out = SipConfig { user: c.user.clone(), at: c.at, allow: c.allow.clone(), codecs: c.codecs.clone(), max_calls: c.max_calls, media_port: c.media_port, ring_ms: c.ring_ms }
+    let out = SipConfig { user: c.user.clone(), at: c.at, allow: c.allow.clone(), codecs: c.codecs.clone(), max_calls: c.max_calls, media_port: c.media_port, ring_ms: c.ring_ms, dial_ms: c.dial_ms }
     if c.registrar is .Some(r) {
         out.registrar = .Some(SipRegistrar { domain: r.domain.clone(), flow: r.flow, user: r.user.clone(), login: r.login.clone(), secret: r.secret.again(), expires_s: r.expires_s })
     }
@@ -116,7 +117,7 @@ priv struct SipDialog {
     place: u64
     flow: SipFlow
     /// The INVITE that rings, and what was last answered to an INVITE.
-    invite: Option<freemix.network.SipMessage> = .None
+    invite: Option<SipMessage> = .None
     answer: Vec<u8> = []
     answer_cseq: u64 = 0
     answer_flow: SipFlow
@@ -251,9 +252,9 @@ pub fn SipAgent.calls(u: SipAgent) -> Vec<SipCallView> {
     let out: Vec<SipCallView> = []
     for c in u.calls {
         if !live_state(c.state) { continue }
-        let uri = freemix.network.sip_address(c.them)
+        let uri = sip_address(c.them)
         out.push(SipCallView {
-            id: c.id, incoming: c.incoming, state: c.state, name: shown(freemix.network.sip_display_name(c.them)), number: shown(uri), place: c.place, media: c.media,
+            id: c.id, incoming: c.incoming, state: c.state, name: shown(sip_display_name(c.them)), number: shown(uri), place: c.place, media: c.media,
             our_hold: c.our_hold, their_hold: if c.media is .Some(m) { !m.hears } else { false }, since_ms: c.began_ms,
         })
     }
@@ -262,7 +263,7 @@ pub fn SipAgent.calls(u: SipAgent) -> Vec<SipCallView> {
 
 /// The number somebody dialled to reach us.
 pub fn SipAgent.dialled(u: SipAgent, id: u64) -> str {
-    for c in u.calls { if c.id == id && c.invite is .Some(m) { return freemix.network.sip_user(m.uri) } }
+    for c in u.calls { if c.id == id && c.invite is .Some(m) { return sip_user(m.uri) } }
     ""
 }
 
@@ -343,7 +344,7 @@ priv fn offer_again(mut u: SipAgent, i: u64, now_ms: u64) {
 /// Where the next request of this call goes: the first proxy that wants to stay in the way, else
 /// the other side itself, as far as it is an address we may talk to.
 priv fn next_hop(u: SipAgent, routes: [str], target: str, flow: SipFlow) -> SipFlow {
-    let text = if routes.is_empty() { target.clone() } else { freemix.network.sip_address(routes[0]) }
+    let text = if routes.is_empty() { target.clone() } else { sip_address(routes[0]) }
     let .Some(uri) = SipUri.parse(text) else { return flow }
     let .Some(at) = sip_place(uri.host, uri.port) else { return flow }
     if u.allows(at) { SipFlow { tcp: uri.tcp, at } } else { flow }
@@ -404,7 +405,7 @@ pub fn SipAgent.dial(mut u: SipAgent, now_ms: u64, target: str) -> u64 fails { S
 }
 
 /// Answers the INVITE in `invite`, with the sound as agreed or, without an offer, with ours.
-priv fn accept_invite(mut u: SipAgent, i: u64, now_ms: u64, m: freemix.network.SipMessage) {
+priv fn accept_invite(mut u: SipAgent, i: u64, now_ms: u64, m: SipMessage) {
     let host = media_host(u)
     let port = media_port(u, u.calls[i].place)
     let ours = !u.calls[i].our_hold
@@ -415,7 +416,7 @@ priv fn accept_invite(mut u: SipAgent, i: u64, now_ms: u64, m: freemix.network.S
     u.calls[i].sdp = if agreed.is_empty() { sip_offer(host, port, u.calls[i].session, u.calls[i].version, u.config.codecs.view_of(), ours) } else { agreed }
     let flow = u.calls[i].answer_flow
     let more: Vec<(str, str)> = [("Contact", contact(u, flow.tcp)), ("Allow", ALLOW)]
-    u.calls[i].answer = freemix.network.sip_answer(m, 200, "OK", "${flow.at}", u.calls[i].our_tag, more, u.calls[i].sdp)
+    u.calls[i].answer = sip_answer(m, 200, "OK", "${flow.at}", u.calls[i].our_tag, more, u.calls[i].sdp)
     u.calls[i].answer_cseq = u.calls[i].their_cseq
     u.calls[i].unconfirmed = true
     u.calls[i].wait_ms = SIP_T1_MS
@@ -436,7 +437,7 @@ pub fn SipAgent.answer(mut u: SipAgent, now_ms: u64, id: u64) fails { SipRefusal
 priv fn refuse_ringing(mut u: SipAgent, i: u64, now_ms: u64, status: u64, reason: str, why: SipWhy) {
     if u.calls[i].invite is .Some(m) {
         let flow = u.calls[i].answer_flow
-        u.calls[i].answer = freemix.network.sip_answer(m, status, reason, "${flow.at}", u.calls[i].our_tag, [], "")
+        u.calls[i].answer = sip_answer(m, status, reason, "${flow.at}", u.calls[i].our_tag, [], "")
         u.calls[i].answer_cseq = u.calls[i].their_cseq
         u.calls[i].unconfirmed = true
         u.calls[i].wait_ms = SIP_T1_MS
@@ -461,6 +462,14 @@ priv fn stop_call(mut u: SipAgent, i: u64, now_ms: u64, why: SipWhy) {
         .Answered | .Talking => call_bye(mut u, i, now_ms, why),
         .Ending | .Over => {}
     }
+}
+
+/// Refuses a call that rings, for a reason of the application's own.
+pub fn SipAgent.refuse(mut u: SipAgent, now_ms: u64, id: u64, status: u64) fails { SipRefusal } {
+    let i = find_call(u, id)?
+    if u.calls[i].state != .Ringing { fail SipRefusal.NotNow }
+    let reason = match status { 403 => "Forbidden", 404 => "Not Found", 486 => "Busy Here", _ => "Temporarily Unavailable" }
+    refuse_ringing(mut u, i, now_ms, if reason == "Temporarily Unavailable" { 480 } else { status }, reason, .Failed { status })
 }
 
 /// Refuses, cancels or ends the call, whichever it takes.
@@ -538,7 +547,7 @@ priv fn register_failed(mut u: SipAgent, now_ms: u64, status: u64) {
 }
 
 /// The first challenge that can be answered.
-priv fn challenge_of(m: freemix.network.SipMessage) -> Option<(SipChallenge, bool)> {
+priv fn challenge_of(m: SipMessage) -> Option<(SipChallenge, bool)> {
     let proxy = m.status == 407
     for text in m.every(if proxy { "proxy-authenticate" } else { "www-authenticate" }) {
         if SipChallenge.parse(text) is .Some(c) { return .Some((c.clone(), proxy)) }
@@ -546,7 +555,7 @@ priv fn challenge_of(m: freemix.network.SipMessage) -> Option<(SipChallenge, boo
     .None
 }
 
-priv fn registered(mut u: SipAgent, now_ms: u64, m: freemix.network.SipMessage) {
+priv fn registered(mut u: SipAgent, now_ms: u64, m: SipMessage) {
     if m.status < 200 { return txn_heard(mut u.binding.txn, now_ms) }
     if m.status == 401 || m.status == 407 {
         // Twice wrong is a wrong password; once may be an old nonce.
@@ -572,7 +581,7 @@ priv fn registered(mut u: SipAgent, now_ms: u64, m: freemix.network.SipMessage) 
     }
     let given = std.num.parse_u64(m.header("expires") ?? "") catch { _ => 0 }
     for one in m.every("contact") {
-        if freemix.network.sip_address(one).contains("@${u.host}") { given = std.num.parse_u64(freemix.network.sip_param(one, "expires") ?? "") catch { _ => given } }
+        if sip_address(one).contains("@${u.host}") { given = std.num.parse_u64(sip_param(one, "expires") ?? "") catch { _ => given } }
     }
     let expires_s = std.num.clamp(if given == 0 { u.binding.expires_s } else { given }, 10, 86_400)
     u.binding.next_ms = now_ms + expires_s * 750
@@ -607,14 +616,14 @@ pub fn SipAgent.receive(mut u: SipAgent, now_ms: u64, flow: SipFlow, bytes: [u8]
     if m.status > 0 { answered(mut u, now_ms, m) } else { asked(mut u, now_ms, flow, m) }
 }
 
-priv fn reply(mut u: SipAgent, flow: SipFlow, m: freemix.network.SipMessage, status: u64, reason: str, tag: str, more: Vec<(str, str)>) {
-    agent_send(mut u, flow, freemix.network.sip_answer(m, status, reason, "${flow.at}", tag, more, ""))
+priv fn reply(mut u: SipAgent, flow: SipFlow, m: SipMessage, status: u64, reason: str, tag: str, more: Vec<(str, str)>) {
+    agent_send(mut u, flow, sip_answer(m, status, reason, "${flow.at}", tag, more, ""))
 }
 
-priv fn asked(mut u: SipAgent, now_ms: u64, flow: SipFlow, m: freemix.network.SipMessage) {
+priv fn asked(mut u: SipAgent, now_ms: u64, flow: SipFlow, m: SipMessage) {
     let id = m.header("call-id") ?? ""
-    let from = freemix.network.sip_param(m.header("from") ?? "", "tag") ?? ""
-    let to = freemix.network.sip_param(m.header("to") ?? "", "tag")
+    let from = sip_param(m.header("from") ?? "", "tag") ?? ""
+    let to = sip_param(m.header("to") ?? "", "tag")
     let (number, _) = sip_cseq(m) ?? (0, "")
     for i in 0..u.calls.len() {
         if u.calls[i].call_id != id || u.calls[i].their_tag != from { continue }
@@ -639,7 +648,7 @@ priv fn asked(mut u: SipAgent, now_ms: u64, flow: SipFlow, m: freemix.network.Si
 }
 
 /// What we take of an offer, or the status that refuses it.
-priv fn agree(u: SipAgent, m: freemix.network.SipMessage) -> (SipSound, SipMedia) fails { SipRefusal } {
+priv fn agree(u: SipAgent, m: SipMessage) -> (SipSound, SipMedia) fails { SipRefusal } {
     let kind = std.text.ascii_lower_str(m.header("content-type") ?? "")
     if !kind.starts_with("application/sdp") { fail SipRefusal.BadTarget }
     let sound = SipSound.parse(m.body) catch { _ => fail SipRefusal.BadTarget }
@@ -647,12 +656,12 @@ priv fn agree(u: SipAgent, m: freemix.network.SipMessage) -> (SipSound, SipMedia
     // On hold the old way there is no address; the one we have stays.
     let at = sound.at ?? std.sys.SocketAddr.localhost(9)
     if sound.at is .Some(there) && !u.allows(there) { fail SipRefusal.NotAllowed }
-    let media = SipMedia { codec, at, digits: sound.digits, sends: sound.sends, hears: sound.hears }
+    let media = sound.media(codec, at)
     (sound, media)
 }
 
-priv fn invited(mut u: SipAgent, now_ms: u64, flow: SipFlow, m: freemix.network.SipMessage, from: str, number: u64) {
-    if from.is_empty() || SipUri.parse(freemix.network.sip_address(m.header("contact") ?? "")) is .None { return reply(mut u, flow, m, 400, "Bad Request", "studio", []) }
+priv fn invited(mut u: SipAgent, now_ms: u64, flow: SipFlow, m: SipMessage, from: str, number: u64) {
+    if from.is_empty() || SipUri.parse(sip_address(m.header("contact") ?? "")) is .None { return reply(mut u, flow, m, 400, "Bad Request", "studio", []) }
     if m.header("require") is .Some(wants) && !wants.is_empty() { return reply(mut u, flow, m, 420, "Bad Extension", "studio", [("Unsupported", wants)]) }
     let agreed: Option<(SipSound, SipMedia)> = .None
     if !m.body.is_empty() {
@@ -663,7 +672,7 @@ priv fn invited(mut u: SipAgent, now_ms: u64, flow: SipFlow, m: freemix.network.
     u.next += 1
     // Several `Via` mean a proxy, and then `Contact` and `Record-Route` say where to answer.
     let routes = m.every("record-route")
-    let target = freemix.network.sip_address(m.header("contact") ?? "")
+    let target = sip_address(m.header("contact") ?? "")
     let hop = if m.every("via").len() > 1 { next_hop(u, routes.view_of(), target, flow) } else { flow }
     let (sound, media): (Option<SipSound>, Option<SipMedia>) = match agreed { .Some((s, a)) => (.Some(s.clone()), .Some(a)), .None => (.None, .None) }
     let asked = media is .None
@@ -680,7 +689,7 @@ priv fn invited(mut u: SipAgent, now_ms: u64, flow: SipFlow, m: freemix.network.
 priv fn ring(mut u: SipAgent, i: u64) {
     let .Some(m) = u.calls[i].invite.clone() else { return }
     let flow = u.calls[i].answer_flow
-    u.calls[i].answer = freemix.network.sip_answer(m, 180, "Ringing", "${flow.at}", u.calls[i].our_tag, [("Contact", contact(u, flow.tcp))], "")
+    u.calls[i].answer = sip_answer(m, 180, "Ringing", "${flow.at}", u.calls[i].our_tag, [("Contact", contact(u, flow.tcp))], "")
     u.calls[i].answer_cseq = u.calls[i].their_cseq
     agent_send(mut u, flow, u.calls[i].answer)
 }
@@ -695,7 +704,7 @@ priv fn set_media(mut u: SipAgent, i: u64, media: SipMedia, known: bool) {
     if was == next.hears { u.events.push(.TheirHold { id: u.calls[i].id, on: !next.hears }) }
 }
 
-priv fn asked_in_call(mut u: SipAgent, i: u64, now_ms: u64, flow: SipFlow, m: freemix.network.SipMessage, number: u64) {
+priv fn asked_in_call(mut u: SipAgent, i: u64, now_ms: u64, flow: SipFlow, m: SipMessage, number: u64) {
     let tag = u.calls[i].our_tag.clone()
     match m.method {
         "INVITE" => {
@@ -716,7 +725,7 @@ priv fn asked_in_call(mut u: SipAgent, i: u64, now_ms: u64, flow: SipFlow, m: fr
             u.calls[i].their_cseq = number
             u.calls[i].version += 1
             u.calls[i].answer_flow = flow
-            let target = freemix.network.sip_address(m.header("contact") ?? "")
+            let target = sip_address(m.header("contact") ?? "")
             if SipUri.parse(target) is .Some(_) { u.calls[i].target = target }
             accept_invite(mut u, i, now_ms, m)
         }
@@ -766,8 +775,8 @@ priv fn asked_in_call(mut u: SipAgent, i: u64, now_ms: u64, flow: SipFlow, m: fr
     }
 }
 
-priv fn answered(mut u: SipAgent, now_ms: u64, m: freemix.network.SipMessage) {
-    let branch = freemix.network.sip_param(m.header("via") ?? "", "branch") ?? ""
+priv fn answered(mut u: SipAgent, now_ms: u64, m: SipMessage) {
+    let branch = sip_param(m.header("via") ?? "", "branch") ?? ""
     let (number, method) = sip_cseq(m) ?? (0, "")
     if method == "REGISTER" {
         let ours = match u.binding.txn { .Some(t) => t.branch == branch, .None => false }
@@ -797,7 +806,7 @@ priv fn answered(mut u: SipAgent, now_ms: u64, m: freemix.network.SipMessage) {
     }
 }
 
-priv fn invite_answered(mut u: SipAgent, i: u64, now_ms: u64, m: freemix.network.SipMessage) {
+priv fn invite_answered(mut u: SipAgent, i: u64, now_ms: u64, m: SipMessage) {
     let first = u.calls[i].state is .Dialling | .RingingThere | .Ending
     if m.status < 200 {
         txn_heard(mut u.calls[i].inviting, now_ms)
@@ -829,13 +838,13 @@ priv fn invite_answered(mut u: SipAgent, i: u64, now_ms: u64, m: freemix.network
     }
     if first {
         u.calls[i].them = m.header("to") ?? ""
-        u.calls[i].their_tag = freemix.network.sip_param(u.calls[i].them, "tag") ?? ""
+        u.calls[i].their_tag = sip_param(u.calls[i].them, "tag") ?? ""
         let routes: Vec<str> = []
         let seen = m.every("record-route")
         for k in 0..seen.len() { routes.push(seen[seen.len() - 1 - k].clone()) }
         u.calls[i].routes = routes
     }
-    let target = freemix.network.sip_address(m.header("contact") ?? "")
+    let target = sip_address(m.header("contact") ?? "")
     if SipUri.parse(target) is .Some(_) { u.calls[i].target = target }
     if first { u.calls[i].flow = next_hop(u, u.calls[i].routes.view_of(), u.calls[i].target, flow) }
     let own = "z9hG4bK${draw(mut u)}"
@@ -858,7 +867,7 @@ priv fn invite_answered(mut u: SipAgent, i: u64, now_ms: u64, m: freemix.network
 }
 
 /// Dials again with the password, but only for the registrar that it belongs to.
-priv fn prove_invite(mut u: SipAgent, i: u64, now_ms: u64, m: freemix.network.SipMessage, proven: u64) -> bool {
+priv fn prove_invite(mut u: SipAgent, i: u64, now_ms: u64, m: SipMessage, proven: u64) -> bool {
     let cnonce = draw(mut u)
     let .Some((c, proxy)) = challenge_of(m) else { return false }
     let proof = match u.config.registrar {
@@ -945,7 +954,7 @@ priv fn tick_call(mut u: SipAgent, i: u64, now_ms: u64) {
         }
     }
     match u.calls[i].state {
-        .Dialling | .RingingThere => if now_ms >= u.calls[i].began_ms + u.config.ring_ms { stop_call(mut u, i, now_ms, .NoAnswer) },
+        .Dialling | .RingingThere => if now_ms >= u.calls[i].began_ms + u.config.dial_ms { stop_call(mut u, i, now_ms, .NoAnswer) },
         .Talking => {
             hold_if_due(mut u, i, now_ms)
             if now_ms >= u.calls[i].alive_ms && u.calls[i].asking is .None {

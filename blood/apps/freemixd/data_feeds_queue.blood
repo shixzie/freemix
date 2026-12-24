@@ -12,7 +12,9 @@ pub struct FeedBinding {
     pub template_uri: str
 }
 
-priv struct FeedDesign { revision: u64, fields: Vec<(freemix.titles.FieldId, freemix.titles.FieldType)> }
+/// `left` is the revision a feed last wrote, from the project; the last number of
+/// a field is the revision it changed at.
+priv struct FeedDesign { revision: u64, left: Option<u64>, fields: Vec<(freemix.titles.FieldId, freemix.titles.FieldType, u64)> }
 
 /// A mapped input as the show has it now. `design` is absent while the title
 /// is still being prepared.
@@ -69,7 +71,7 @@ priv const FEED_TICK_GAP_MS: u64 = 50
 priv const MAX_FEED_COMPLETIONS: u64 = 16
 
 priv struct FeedPush { key: u64, stamp: u64, at_ms: u64, body: Vec<u8> }
-priv struct FeedAttach { link: u64, revision: u64 }
+priv struct FeedAttach { link: u64, revision: u64, edited: bool = false }
 priv struct FeedSettled { batch: u64, link: u64, outcome: FeedOutcome }
 /// `refused` counts pushes with a wrong signature, a used or old stamp, or too
 /// many bytes, so that an operator can see a sender that is set up wrongly.
@@ -152,6 +154,8 @@ priv struct FeedMail {
     links: Vec<freemix.data.ProviderLinkDesk> = []
     looks: Vec<FeedLook> = []
     pictures: FeedPictures = FeedPictures {}
+    /// The rows of the local source as it last gave them.
+    local: Option<Vec<u8>> = .None
 }
 
 pub shareable service DataFeeds default DataFeeds.Off {
@@ -170,6 +174,11 @@ pub shareable service DataFeeds default DataFeeds.Off {
     /// Allows pushes only from [[FEED_PUSH_AHEAD_MS]] after `wall_ms`.
     fn open_pushes(wall_ms: u64)
     fn push(source: str, stamp: u64, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> FeedPushAnswer
+    /// How many rows the social desk should keep here; 0 when no source asks for them.
+    fn wants_local() -> u64
+    /// Replaces them all. `None`: there is nobody to give them any more.
+    fn keep_local(move rows: Option<Vec<u8>>)
+    fn local_rows() -> Option<Vec<u8>>
     fn report() -> FeedReport
     fn next() -> Option<FeedWork>
     fn send_job(move job: freemix.data.ProviderJob) -> bool
@@ -203,6 +212,9 @@ pub layer DataFeeds.Off: DataFeeds {
     fn resume(mapping: str, revision: u64) -> bool { false }
     fn open_pushes(wall_ms: u64) {}
     fn push(source: str, stamp: u64, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> FeedPushAnswer { .Unauthorized }
+    fn wants_local() -> u64 { 0 }
+    fn keep_local(move rows: Option<Vec<u8>>) {}
+    fn local_rows() -> Option<Vec<u8>> { .None }
     fn report() -> FeedReport { FeedReport { mappings: [], provider: .None } }
     fn next() -> Option<FeedWork> { .None }
     fn send_job(move job: freemix.data.ProviderJob) -> bool { false }
@@ -252,6 +264,12 @@ priv fn bind_slot(link: FeedLink, state: FeedSlotState, target: Option<FeedTarge
         if !(design.fields.any { have => have.0 == field && have.1 == kind }) { return (.Detached, .None) }
     }
     (.Attached { generation }, .Some(design.revision))
+}
+
+/// Whether someone else changed a mapped field after the feed last wrote.
+priv fn feed_edited(link: FeedLink, design: FeedDesign) -> bool {
+    let .Some(left) = design.left else { return false }
+    design.fields.any { have => have.2 > left && (link.fields.any { mine => mine.0 == have.0 }) }
 }
 
 priv fn FeedSeat.waiting(seat: FeedSeat) -> bool {
@@ -400,7 +418,8 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
                 for target in targets { if target.binding.input == launch.links[i].input { found = .Some(target.clone()) } }
                 let (state, revision) = bind_slot(launch.links[i], m.slots[i], found)
                 m.slots[i] = state
-                if revision is .Some(base) { m.attached.push(FeedAttach { link: i, revision: base }) }
+                let edited = found is .Some(target) && target.design is .Some(design) && feed_edited(launch.links[i], design)
+                if revision is .Some(base) { m.attached.push(FeedAttach { link: i, revision: base, edited }) }
             }
             m.sealed = true
         }
@@ -492,6 +511,10 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
         if answer is .OutOfWindow | .Replayed { mail.with { mut m => m.gates[at].refused = m.gates[at].refused.saturating_add(1) } }
         answer
     }
+
+    fn wants_local() -> u64 { launch.grants.local_rows() }
+    fn keep_local(move rows: Option<Vec<u8>>) { mail.with { mut m => m.local = move rows } }
+    fn local_rows() -> Option<Vec<u8>> { mail.with { m => m.local.clone() } }
 
     fn report() -> FeedReport {
         mail.with { m =>
@@ -661,9 +684,14 @@ pub fn feed_targets(wanted: [freemix.types.InputId], show: freemix.engine.ShowSt
         let .Some(binding) = feed_binding(show, input) else { continue }
         let design: Option<FeedDesign> = .None
         if show.title_index(input) is .Some(i) {
-            let fields: Vec<(freemix.titles.FieldId, freemix.titles.FieldType)> = []
-            for field in show.titles[i].runtime.scene.fields.definitions { fields.push((field.id, field.field_type())) }
-            design = .Some(FeedDesign { revision: show.titles[i].runtime.revision(), fields })
+            let live = show.titles[i].runtime.scene.fields.clone()
+            let fields: Vec<(freemix.titles.FieldId, freemix.titles.FieldType, u64)> = []
+            for k in 0..live.definitions.len() { fields.push((live.definitions[k].id, live.definitions[k].field_type(), live.field_revisions[k])) }
+            let left: Option<u64> = match show.input_by_id(input) {
+                .Some(row) => match row.saved_kind { .Some(.Title { title }) => title.fed_revision, _ => .None }
+                .None => .None
+            }
+            design = .Some(FeedDesign { revision: live.revision, left, fields })
         }
         out.push(FeedTarget { binding, design })
     }
@@ -707,9 +735,6 @@ priv struct FeedDesk {
     provider: Option<freemix.data.DataProvider> = .None
     links: u64 = 0
     shown: Vec<freemix.data.ProviderLinkDesk> = []
-    holds: Vec<FeedHold> = []
-    saved: Vec<FeedHold> = []
-    save_ms: u64 = 0
 }
 
 priv fn feed_command(link: FeedLink, batch: freemix.data.ProviderTitleBatch) -> Option<freemix.engine.EngineCommand> {
@@ -795,7 +820,7 @@ priv fn feed_turn(mut desk: FeedDesk, launch: FeedLaunch, move work: FeedWork, n
         spec.base_revision = item.revision
         if (try provider.link(spec)).is_ok() {
             desk.links += 1
-            if feed_hold_of(launch.holds.view_of(), launch.links[item.link]) is .Some(hold) { let _ = provider.hold_link(hold.mapping, hold.reason) }
+            if item.edited { let _ = provider.hold_link(launch.links[item.link].spec.id, "conflict") }
         }
     }
     for item in work.resumed { let _ = try provider.resume_link(launch.links[item.link].spec.id, item.revision) }
@@ -841,12 +866,11 @@ priv fn feed_turn(mut desk: FeedDesk, launch: FeedLaunch, move work: FeedWork, n
         looks.push(done)
     }
     DataFeeds.publish(move batches, provider.summary(now), FeedShot { links: desk.shown.clone(), looks, pictures: provider.pictures_shown(), ended })
-    desk.holds = feed_holds_now(provider, launch, desk.holds.view_of())
     desk.provider = .Some(move provider)
 }
 
-priv fn feed_desk_turns(launch: FeedLaunch) needs { DataFeeds, freemix.data.ProviderStreams, std.sys.Fs } {
-    let desk = FeedDesk { holds: launch.holds.clone(), saved: launch.holds.clone() }
+priv fn feed_desk_turns(launch: FeedLaunch) needs { DataFeeds, freemix.data.ProviderStreams } {
+    let desk = FeedDesk {}
     let streams = launch.grants.streams()
     while DataFeeds.next() is .Some(work) {
         let news: Vec<(str, freemix.data.StreamNews)> = []
@@ -854,9 +878,7 @@ priv fn feed_desk_turns(launch: FeedLaunch) needs { DataFeeds, freemix.data.Prov
             // Rows, then how the connection stands.
             for _ in 0..2 { if freemix.data.ProviderStreams.take(stream.source) is .Some(item) { news.push((stream.source.clone(), item)) } }
         }
-        let now_ms = work.now_ms
         feed_turn(mut desk, launch, move work, news)
-        save_feed_holds(mut desk, launch, now_ms)
     }
     freemix.data.ProviderStreams.close()
 }

@@ -12,16 +12,25 @@ pub enum MusicStep {
 /// What may be a music file. Playlists are not, because they name other files.
 priv const MUSIC_FORMATS: str = "wav,w64,aiff,caf,mp3,aac,flac,ogg,mov,mp4,m4a,matroska,webm"
 
+/// Only what FFmpeg needs. The daemon's own variables hold access tokens.
+priv fn music_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["AV_LOG_FORCE_NOCOLOR=1"]
+    for name in ["PATH", "HOME", "TMPDIR", "LD_LIBRARY_PATH"] {
+        if std.sys.Env.var(name) is .Some(v) { env.push("${name}=${v}") }
+    }
+    env
+}
+
 /// Starts writing the first sound track of `want.path`, resampled to 48 kHz stereo and cut to the exact
 /// samples, to `want.raw`.
-priv fn start_music(want: freemix.replay_io.MusicWant) -> Option<u64> needs { freemix.process.Processes } {
+priv fn start_music(want: freemix.replay_io.MusicWant) -> Option<u64> needs { freemix.process.Processes, std.sys.Env } {
     let args: Vec<str> = [
         "-hide_banner", "-nostats", "-loglevel", "error", "-nostdin", "-protocol_whitelist", "file", "-format_whitelist", MUSIC_FORMATS.clone(),
         "-i", "file:${want.path}", "-map", "0:a:0", "-vn", "-sn", "-dn", "-af",
         "aresample=48000,aformat=sample_fmts=flt:channel_layouts=stereo,atrim=start_sample=${want.first}:end_sample=${want.first + want.count},asetpts=N/SR/TB",
         "-f", "f32le", "-y", "file:${want.raw}",
     ]
-    match (try freemix.process.Processes.start(freemix.process.ProcSpec { program: "ffmpeg", args })) { .Ok(id) => .Some(id), .Err(_) => .None }
+    match (try freemix.process.Processes.start(freemix.process.ProcSpec { program: "ffmpeg", args, env: .Some(music_env()) })) { .Ok(id) => .Some(id), .Err(_) => .None }
 }
 
 priv fn poll_music(id: u64) -> MusicStep needs { freemix.process.Processes } {

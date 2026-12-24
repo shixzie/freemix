@@ -38,6 +38,15 @@ priv fn load_script_modules(mut core: ControlCore) needs { freemix.persistence.P
     if kept.len() < core.script_modules.loaded.len() { core.script_modules.loaded = kept }
 }
 
+/// The file that `fetch_script_module` would read for this source. Empty when it would read none.
+priv fn unread_module(core: ControlCore, source: str) -> Vec<u8> needs { freemix.persistence.ProjectPersistence } {
+    let none: Vec<u8> = []
+    let .Some(wanted) = freemix.script.wasm_reference(source) else { return move none }
+    if core.script_modules.index(wanted.sha256).is_some() || core.script_files.missing.contains(wanted.sha256) { return move none }
+    let .Some(root) = core.bundle_root else { return move none }
+    (try freemix.persistence.ProjectPersistence.load_asset(root, wanted.sha256)).ok() ?? none
+}
+
 /// Whether the module is at hand now.
 priv fn fetch_script_module(mut core: ControlCore, sha256: str) -> bool needs { freemix.persistence.ProjectPersistence } {
     if core.script_modules.index(sha256).is_some() { return true }
@@ -159,15 +168,32 @@ priv fn take_module_piece(mut core: ControlCore, piece: freemix.protocol.ScriptM
     state
 }
 
+/// Part of the module that a script of the show runs, from its stored file.
+priv fn read_module_piece(core: ControlCore, script: u64, at: u64) -> Option<freemix.protocol.ScriptModulePiece>
+    needs { freemix.persistence.ProjectPersistence } {
+    let show = freemix.engine.authority_show_view(core.engine)
+    let .Some(index) = show.script_index(script) else { return .None }
+    let .Some(wanted) = freemix.script.wasm_reference(show.scripts[index].source) else { return .None }
+    let .Some(root) = core.bundle_root.clone() else { return .None }
+    let .Ok(bytes) = (try freemix.persistence.ProjectPersistence.load_asset(root, wanted.sha256)) else { return .None }
+    if at >= bytes.len() || bytes.len() > freemix.protocol.MAX_SCRIPT_MODULE_BYTES { return .None }
+    let part: [u8] = bytes[at..std.num.min(at + freemix.protocol.MAX_SCRIPT_MODULE_PIECE, bytes.len())]
+    .Some(freemix.protocol.ScriptModulePiece { sha256: wanted.sha256.clone(), bytes: bytes.len(), offset: at, data: std.enc.base64_str(part, .Standard) })
+}
+
 /// Answers the scripting desk. Only a module piece changes anything, and
 /// that is a file, never the show.
 pub fn answer_script_desk(mut core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.ScriptDeskRequest)
     -> Option<freemix.protocol.ScriptDeskMessage> needs { freemix.persistence.ProjectPersistence } {
-    if request.module.is_none() && request.log.is_none() { return editor_script(core, caller, request) }
+    if request.module.is_none() && request.log.is_none() && request.read.is_none() { return editor_script(core, caller, request) }
     if !freemix.protocol.script_desk_allows(caller.role, caller.web) || (try request.validate()).is_err() { return .None }
     let reply: freemix.protocol.ScriptDeskReply = if request.module is .Some(piece) {
         if !freemix.protocol.script_desk_reads_text(caller.role, caller.web) { return .None }
         .Module { module: take_module_piece(mut core, piece, request.request_id) }
+    } else if request.read is .Some(at) {
+        if !freemix.protocol.script_desk_reads_text(caller.role, caller.web) { return .None }
+        // Unknown also stands for a script in text, which has no module.
+        if read_module_piece(core, request.script ?? 0, at) is .Some(piece) { .Bytes { piece } } else { .Unknown { script: request.script ?? 0 } }
     } else { .Log { log: core.script_log.page(request.script, request.log ?? 0) } }
     let msg = freemix.protocol.ScriptDeskMessage { request_id: request.request_id.clone(), server: core.server.clone(),
         revision: core.revision(), frame: core.now_frame, reply }

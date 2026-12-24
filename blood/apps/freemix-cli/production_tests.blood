@@ -39,6 +39,7 @@ priv fn pt_set(mut p: PtState, edit: PtSet) {
 priv fn pt_scripts(mut s: DtState, server: freemix.protocol.ServerIdentity, req: freemix.protocol.ScriptDeskRequest) -> str {
     let caller = freemix.ingress.CallerContext { principal_id: 3, session_id: 4, role: s.role, web: false }
     if req.module is .Some(piece) { return pt_module(mut s, server, req.request_id, piece) }
+    if req.read is .Some(at) { return pt_module_read(s, server, req.request_id, req.script ?? 0, at) }
     if req.log is .Some(after) { return pt_log(s, server, req.request_id, req.script ?? 1, after) }
     match freemix.control.script_desk_reply(s.show, s.prod.held, server, s.revision, caller, req) {
         .Some(msg) => dt_line(.ScriptDesk(msg)), .None => dt_error(req.request_id, "permission_denied"),

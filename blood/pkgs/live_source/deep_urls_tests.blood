@@ -1,0 +1,106 @@
+namespace freemix.live_source
+
+/// What FFmpeg 7.1 writes about a first picture, between other lines.
+priv fn shown_log(pixel: str, size: str, tags: str) -> str {
+    let by = "[Parsed_showinfo_2 @ 0x7f33]"
+    "Input #0, mpegts, from 'srt://h':\n  Stream #0:0: Video: hevc, yuv444p12le(pc), 64x64\n${by} config in time_base: 1/90000, frame_rate: 25/1\n${by} n:   0 pts:      0 pts_time:0       duration:   3600 duration_time:0.04    fmt:${pixel} cl:left sar:1/1 s:${size} i:P iskey:1 type:I \n${by} \n${by} ${tags}\n"
+}
+
+test "deep url: the first picture's own description gives its depth and colour" {
+    let none = "color_range:unknown color_space:unknown color_primaries:unknown color_trc:unknown"
+    let hlg = shown_log("yuv420p10le", "1920x1080", "color_range:tv color_space:bt2020nc color_primaries:bt2020 color_trc:arib-std-b67")
+    assert described_signal(hlg) == .Some(freemix.video.DeepSignal { bits: 10, rgb: false, color: freemix.types.ColorMetadata {
+        primaries: .Rec2020, transfer: .Hlg, matrix: .Bt2020Ncl, range: .Limited } })
+    let plain = freemix.video.DeepSignal { bits: 10, rgb: false, color: freemix.types.BT709_LIMITED }
+    assert described_signal(shown_log("yuv420p10le", "1920x1080", none)) == .Some(plain)
+    let eight = plain
+    eight.bits = 8
+    assert described_signal(shown_log("yuv420p", "1280x720", none)) == .Some(eight)
+    // Small pictures without tags are BT.601.
+    assert described_signal(shown_log("yuv420p", "720x576", none)) is .Some(s) && s.color.matrix == .Smpte170M && s.bits == 8
+    let pc = "color_range:pc color_space:bt709 color_primaries:bt709 color_trc:bt709"
+    assert described_signal(shown_log("yuv420p10le", "1920x1080", pc)) is .Some(f) && f.color.range == .Full
+    assert described_signal(shown_log("yuvj420p", "1920x1080", pc)) == .Some(eight)
+    // Nothing is guessed from a part of it.
+    for n in [0u64, 40, 200, hlg.len() - 30, hlg.len() - 1] { assert described_signal(hlg[..n]) is .None }
+}
+
+test "deep url: only a deep canvas changes the run, and its budget is twice as large" {
+    let spec = SourceSpec { input: .Url("srt://127.0.0.1:9"), video: .Some(SMALL), audio: true }
+    let before = decode_args(spec, 0, whole_span(spec, 0, 0), true, true)?
+    assert !before.contains("info") && before.any { a => a.contains("format=rgba,") }
+    let deep = SMALL
+    deep.deep = true
+    let wide = SourceSpec { input: .Url("srt://127.0.0.1:9"), video: .Some(deep), audio: true }
+    let after = decode_args(wide, 0, whole_span(wide, 0, 0), true, true, 2, Picture { deep: .Some(url_signal(1080)) })?
+    assert after.contains("info") && after.contains("-nostats") && after.any { a => a.contains("format=ayuv64le") && a.contains("showinfo=checksum=0,nullsink;[shown]setparams=range=tv,") }
+    assert most_bytes(wide) == most_bytes(spec) * 2
+}
+
+/// One picture of 1024 columns: every 10-bit luma code from 64 to 940 beside the last.
+priv fn ramp_filter(form: str, tags: str) -> str { "nullsrc=1024x64:r=25,format=${form},geq=lum='64+trunc((X*876*2+1023)/2046)':cb=512:cr=512,setparams=range=tv:${tags}" }
+
+test "deep url: HEVC Main 10 and H.264 High 10 keep their levels over SRT, HLS and RTMP" {
+    provide { Host, std.sys.Net.Live, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmten")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        for (codec, pixel, options, least, transfer) in [
+            ("libx265", "yuv420p10le", "bt709", 870u64, freemix.types.TransferFunction.Rec709),
+            ("libx264", "yuv420p10le", "bt709", 870, .Rec709), ("libx265", "yuv420p10le", "arib-std-b67", 870, .Hlg),
+            ("libx264", "yuv420p", "bt709", 200, .Rec709),
+        ] {
+            let hlg = options == "arib-std-b67"
+            let file = std.path.join(root, "${codec}-${pixel}-${options}.ts")
+            let tags = if hlg { "color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc" } else { "color_primaries=bt709:color_trc=bt709:colorspace=bt709" }
+            let made = run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", ramp_filter("yuv420p10le", tags), "-f", "lavfi", "-i", "sine=sample_rate=48000",
+                "-t", "12", "-c:v", codec.clone(), "-preset", "ultrafast", "-pix_fmt", pixel.clone(), "-crf", "1", "-g", "25",
+                "-c:a", "mp2", "-f", "mpegts", file.clone()])?
+            if !made {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
+                continue
+            }
+            for way in ["srt", "hls", "rtmp"] {
+            let port = free_port()?
+            let canvas = Canvas { width: 1024, height: 64, rate: freemix.types.FPS_25, deep: true }
+            let url = if way == "srt" { "srt://127.0.0.1:${port}" } else if way == "hls" { "http://127.0.0.1:${port}/a.m3u8" } else { "rtmp://127.0.0.1:${port}/live/a" }
+            let sender = if way == "hls" {
+                assert run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-i", file.clone(), "-c", "copy", "-f", "hls", "-hls_time", "2",
+                    "-hls_playlist_type", "vod", "-hls_segment_filename", std.path.join(root, "a-%d.ts"), std.path.join(root, "a.m3u8")])?
+                background("python3", ["-m", "http.server", "${port}", "--bind", "127.0.0.1"], root)?
+            } else if way == "srt" {
+                background("ffmpeg", ["-nostdin", "-v", "error", "-re", "-i", file.clone(), "-c", "copy", "-f", "mpegts", "${url}?mode=listener&transtype=live"], root)?
+            } else {
+                background("ffmpeg", ["-nostdin", "-v", "error", "-re", "-i", file.clone(), "-c:v", "copy", "-c:a", "aac", "-f", "flv", "-listen", "1", url.clone()], root)?
+            }
+            std.sys.Clock.sleep(std.time.millis(700))
+            let id = Sources.open(SourceSpec { input: .Url(url.clone()), video: .Some(canvas), audio: true, retries: 20 })?
+            let seen: Vec<bool> = Vec.filled(1024, false)
+            let (levels, worst, pictures) = (0u64, 0i64, 0u64)
+            let until = std.sys.Clock.now() + 40_000 * NS_PER_MS
+            while pictures < 10 && std.sys.Clock.now() < until {
+                Sources.poll(5)
+                let b = Sources.read(id, 1920)?
+                assert !(b.state is .Failed { .. })
+                let .Some(f) = b.image else { continue }
+                pictures += 1
+                assert f.format.pixel == .Ayuv64 && f.format.color.transfer == transfer && f.format.color.range == .Limited
+                for x in 0..1024u64 {
+                    let at = (32 * 1024 + x) * 8 + 2
+                    let code = (f.data[at].to_i64() + f.data[at + 1].to_i64() * 256 + 32) / 64
+                    let want = 64 + ((x * 876 * 2 + 1023) / 2046).to_i64()
+                    worst = std.num.max(worst, (code - want).abs())
+                    if code < 1024 && !seen[code.to_u64()] {
+                        seen[code.to_u64()] = true
+                        levels += 1
+                    }
+                }
+            }
+            std.sys.Stdio.eprintln("deep url ${codec} ${pixel} ${options} over ${way}: ${levels} levels of 877, worst error ${worst}")
+            Sources.close(id)?
+            freemix.process.Processes.abort(sender)?
+            assert pictures == 10 && levels >= least && worst <= 4
+            }
+        }
+    } } }
+}

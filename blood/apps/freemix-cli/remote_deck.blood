@@ -166,13 +166,19 @@ priv fn deck_new_reel(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> u64
     deck_next_id(used)?
 }
 
+/// The daemon takes 100 requests in one go and 100 a second.
+priv const DECK_PAGES_AT_ONCE: u64 = 50
+
 /// Every event that matches, page by page.
 priv fn deck_find(fd: std.os.Fd, mut w: RemoteWire, filter: freemix.protocol.ReplayEventFilter, json: bool, until: u64) -> str
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
     let found: Vec<freemix.protocol.ReplayEventStatus> = []
     let page = freemix.protocol.ReplayPage { filter: .Some(filter.clone()), bins_after: 4_294_967_295 }
     let total: u64 = 0
+    let pages: u64 = 0
     while true {
+        if pages >= DECK_PAGES_AT_ONCE { std.sys.Clock.sleep(std.time.millis(12)) }
+        pages += 1
         let .Some(.ReplayStatus(s)) = deck_ask(fd, mut w, false, until, .Some(page.clone()))? else {
             fail CliFailure.domain("the daemon did not report its replay status in time")
         }

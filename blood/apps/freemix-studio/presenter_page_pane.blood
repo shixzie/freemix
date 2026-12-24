@@ -1,0 +1,133 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Presenter page. Main thread only. The host builds it in
+// an empty page that fills the window, and calls `presenter_pane_turn` once per
+// pass, also while another page is shown.
+
+priv struct PresenterPane {
+    lang: freemix.ui.GuideLanguage = .En
+    decks: Picker<u64>
+    shown: u64 = 0
+    line: TextLine
+    now: Ref
+    after: Ref
+    /// The serials of the pictures on screen, 0 for none.
+    drawn_now: u64 = 0
+    drawn_after: u64 = 0
+    next: TextLine
+    clock: TextLine
+    go: Ref
+    buttons: Vec<PluginDeskButton>
+    hint: TextLine
+    notes: Vec<TextLine>
+}
+
+priv fn presenter_picture(root: Ref, x: f64, top: f64, w: f64, h: f64, said: str) -> Ref needs { OutputKit, StudioWords } {
+    let back = text_line(root, x, top, w)
+    OutputKit.frame(back.view, spot(x, top, w, h))
+    OutputKit.background(back.view, OutputKit.black(OutputKit.color_class()))
+    OutputKit.fill(back.view, true)
+    OutputKit.spoken(back.view, false)
+    let picture = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.picture_class()), spot(x, top, w, h)))
+    // Fits the view and keeps the shape.
+    OutputKit.scale(picture, 3)
+    OutputKit.speak(picture, words(said))
+    OutputKit.add(root, picture)
+    picture
+}
+
+priv fn build_presenter_pane(root: Ref, picks: Ref) -> PresenterPane needs { OutputKit, StudioWords } {
+    let b: Vec<PluginDeskButton> = []
+    let decks = picker<u64>(root, "Presentation", "Slideshow or presentation to follow. / Presentación que se sigue.", 16.0, 66.0, 420.0)
+    plugin_desk_button(mut b, root, picks, SV_REFRESH, 500.0, 65.0, 164.0)
+    let line = text_line(root, 20.0, 98.0, 640.0, true)
+    let now = presenter_picture(root, 20.0, 124.0, 352.0, 198.0, "Slide on air / Diapositiva al aire")
+    let after = presenter_picture(root, 404.0, 124.0, 256.0, 144.0, "Next slide / Diapositiva siguiente")
+    let next = text_line(root, 404.0, 274.0, 256.0)
+    let clock = text_line(root, 20.0, 330.0, 500.0, true)
+    plugin_desk_button(mut b, root, picks, SV_CLOCK, 520.0, 325.0, 144.0)
+    plugin_desk_button(mut b, root, picks, SV_TOP, 15.0, 356.0, 130.0)
+    plugin_desk_button(mut b, root, picks, SV_BACK, 143.0, 356.0, 140.0)
+    plugin_desk_button(mut b, root, picks, SV_NEXT, 281.0, 356.0, 150.0)
+    plugin_desk_button(mut b, root, picks, SV_END, 429.0, 356.0, 130.0)
+    let go = input_field(root, "Slide", "Number of the slide to go to. / Número de la diapositiva.", 20.0, 390.0, 80.0)
+    plugin_desk_button(mut b, root, picks, SV_GO, 105.0, 387.0, 160.0)
+    plugin_desk_button(mut b, root, picks, SV_MORE, 520.0, 387.0, 144.0)
+    let hint = text_line(root, 20.0, 422.0, 640.0)
+    let notes: Vec<TextLine> = []
+    for i in 0..PRESENTER_NOTE_ROWS { notes.push(text_line(root, 20.0, 446.0 + i.to_f64() * 17.0, 640.0)) }
+    PresenterPane { decks, line, now, after, next, clock, go, buttons: move b, hint, notes: move notes }
+}
+
+/// Follows the window's language. The next paint rewrites every text.
+priv fn presenter_pane_language(mut p: PresenterPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+priv fn presenter_pane_collect(p: PresenterPane, mut m: PresenterMount) needs { OutputKit } {
+    // A new choice drops what was typed for the old deck, so it comes last.
+    m.state.go = exact_text(p.go)
+    if selected(p.decks) is .Some(input) && input != p.shown { presenter_choose(mut m.state, input) }
+}
+
+/// Puts a picture up and returns its serial. The old one goes even if the new one cannot be loaded.
+priv fn presenter_draw(view: Ref, drawn: u64, shot: Option<PresenterShot>) -> u64 needs { OutputKit } {
+    let serial: u64 = if shot is .Some(one) && !one.bitmap.is_empty() { one.serial } else { 0 }
+    if serial == drawn { return drawn }
+    let made: Option<Ref> = .None
+    if serial != 0 && shot is .Some(one) {
+        let data = OutputKit.data(OutputKit.data_class(), one.bitmap, one.bitmap.len())
+        made = OutputKit.decode(OutputKit.alloc(OutputKit.image_class()), data)
+    }
+    OutputKit.set_image(view, made)
+    if made is .Some(one) { OutputKit.release(one) }
+    serial
+}
+
+priv fn paint_presenter(mut p: PresenterPane, m: PresenterMount, now_ms: u64) needs { OutputKit, StudioWords } {
+    let rows: Vec<(u64, str)> = []
+    for row in m.names { if m.data.decks.contains(row.0) { rows.push((row.0, feed_page_plain(row.1))) } }
+    let some = !rows.is_empty()
+    fill_picker(mut p.decks, rows)
+    pick_value(p.decks, m.state.input)
+    p.shown = selected(p.decks) ?? 0
+    OutputKit.enable(p.decks.view, some)
+    tool_line(mut p.line, presenter_line(m.state, m.data).pick(p.lang))
+    let there = presenter_slide(m.state, m.data).is_some()
+    p.drawn_now = presenter_draw(p.now, p.drawn_now, if there { presenter_shot_copy(m.data.now) } else { .None })
+    p.drawn_after = presenter_draw(p.after, p.drawn_after, if there { presenter_shot_copy(m.data.after) } else { .None })
+    tool_line(mut p.next, presenter_next(m.state, m.data).pick(p.lang))
+    put(mut p.clock, presenter_clock(m.state, m.data, now_ms).pick(p.lang))
+    put_field(p.go, m.state.go)
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        OutputKit.enable(p.buttons[i].view, presenter_off(m.state, m.data, tag).en.is_empty())
+        let (title, help) = presenter_button(tag)
+        let said = "${title.pick(p.lang)}. ${help.pick(p.lang)}"
+        if p.buttons[i].said == said { continue }
+        p.buttons[i].said = said.clone()
+        OutputKit.title(p.buttons[i].view, words(title.pick(p.lang)))
+        OutputKit.tip(p.buttons[i].view, words(help.pick(p.lang)))
+        OutputKit.speak(p.buttons[i].view, words(said))
+    }
+    tool_line(mut p.hint, presenter_hint(m.state, m.data).pick(p.lang))
+    let notes = presenter_notes(m.state, m.data)
+    for i in 0..p.notes.len() { put(mut p.notes[i], if i < notes.len() { notes[i].pick(p.lang) } else { "" }) }
+}
+
+priv fn presenter_pane_turn(mut p: PresenterPane, mut m: PresenterMount, shown: bool, names: Vec<(u64, str)>, now_ms: u64,
+    jobs: std.sync.Channel<PresenterJob>, frames: std.sync.Channel<PresenterFrame>) needs { OutputKit, StudioWords } {
+    if shown { presenter_pane_collect(p, mut m) }
+    presenter_mount_pull(mut m, shown, names, now_ms, jobs, frames)
+    if shown { paint_presenter(mut p, m, now_ms) }
+}
+
+priv fn presenter_pane_pressed(p: PresenterPane, mut m: PresenterMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<PresenterJob>) needs { OutputKit } {
+    presenter_pane_collect(p, mut m)
+    presenter_sync(mut m.state, m.data, now_ms)
+    presenter_mount_press(mut m, tag, now_ms, jobs)
+}
+
+priv fn guide_bind_presenter(mut g: GuideDesk, l: GuideLists, p: PresenterPane) needs { OutputKit } {
+    let page: Option<WindowPage> = .Some(.Presenter)
+    guide_pair(mut g, l, page, GUIDE_PRESENTER_FIELDS, [p.decks.view, p.go])
+    for row in p.buttons { guide_bind(mut g, l, page, [row.view]) }
+}

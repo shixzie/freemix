@@ -271,6 +271,7 @@ priv fn ir_link_send(mut s: IrLink, epoch: u64, order: IrOrder, now_ms: u64) nee
     if order.wish is .Key { channel, input, generation, down, hold_ms } {
         return ir_work_send(mut s, move work, .Key { channel, input: freemix.protocol.WireInputId { value: input }, generation, down, hold_ms }, .None, now_ms)
     }
+    if order.wish is .Monitor { edit } { return ir_work_send(mut s, move work, .Monitor { edit }, .None, now_ms) }
     ir_work_read(mut s, move work, now_ms)
 }
 
@@ -296,13 +297,14 @@ priv fn ir_work_command(mut s: IrLink, now: freemix.protocol.AudioRoutesMessage,
         .Put { channel, seen } => ir_routes_channel(now, channel.number) == seen,
         .Remove { number, seen } => ir_routes_channel(now, number) == seen,
         .Patch { seen, .. } => now.patch == seen,
-        .Key { .. } => true,
+        .Key { .. } | .Monitor { .. } => true,
     }
     let operation: freemix.protocol.AudioRouteCommand = match work.wish {
         .Put { channel, .. } => .PutChannel { channel: channel.clone() },
         .Remove { number, .. } => .RemoveChannel { number },
         .Patch { patch, .. } => .SetPatch { patch: patch.clone() },
         .Key { channel, input, generation, down, hold_ms } => .Key { channel, input: freemix.protocol.WireInputId { value: input }, generation, down, hold_ms },
+        .Monitor { edit } => .Monitor { edit },
     }
     if !same || now.locked {
         s.work = .Some(move work)
@@ -382,6 +384,7 @@ priv fn ir_link_frame(s: IrLink) -> IrFrame {
         data.talkers = m.talkers.clone()
         data.microphones = m.microphones.clone()
         data.patch = m.patch.clone()
+        data.monitor = m.monitor.clone()
     }
     IrFrame { data, answers }
 }
@@ -448,7 +451,7 @@ priv fn ir_mount_pull(mut m: IrMount, visible: bool, jobs: std.sync.Channel<IrJo
 }
 
 priv fn ir_mount_press(mut m: IrMount, tag: i64, jobs: std.sync.Channel<IrJob>) {
-    if tag == IR_REFRESH {
+    if tag == IR_REFRESH || tag == HP_REFRESH {
         let _ = jobs.try_send(.Refresh)
         return
     }

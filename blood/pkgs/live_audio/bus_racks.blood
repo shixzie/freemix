@@ -52,23 +52,8 @@ priv fn sync_bus_racks(mut mix: Mix, show: freemix.engine.ShowState) fails { Ren
 }
 
 priv fn process_bus(mut mix: Mix, k: u64, mut block: [f32], mut scratch: [f32]) fails { RenderError } {
-    let .Some(change) = mix.changes[k].take() else { return process(mut mix.processors[k], mut block, mut scratch)? }
-    let n = block.len()
-    for i in 0..n { mix.spare[i] = block[i] }
-    process(mut change.old, mut mix.spare[0..n], mut scratch)?
-    process(mut mix.processors[k], mut block, mut scratch)?
-    if change.wait > 0 {
-        for i in 0..n { block[i] = mix.spare[i] }
-        change.wait = change.wait.saturating_sub(n / 2)
-        mix.changes[k] = .Some(move change)
-        return
-    }
-    let frames = n / 2
-    for f in 0..frames {
-        let t = (f + 1).to_f32() / frames.to_f32()
-        block[2*f] = mix.spare[2*f] + (block[2*f] - mix.spare[2*f]) * t
-        block[2*f+1] = mix.spare[2*f+1] + (block[2*f+1] - mix.spare[2*f+1]) * t
-    }
+    if mix.changes[k].is_none() { return process(mut mix.processors[k], mut block, mut scratch)? }
+    play_rack(mut mix.processors[k], mut mix.changes[k], mut mix.spare[0..block.len()], mut block, mut scratch)?
 }
 
 /// Across a rebuild the buses play on. A rack that changed with it is picked

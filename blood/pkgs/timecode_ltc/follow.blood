@@ -46,6 +46,8 @@ pub struct LtcFollower {
     priv speed: f64 = 0.0
     priv trusted: bool = false
     priv last: Option<LtcRead> = .None
+    /// It was where the time said.
+    priv last_fits: bool = false
     pub user_bits: u32 = 0
     /// Frames read, and jumps of the time that were followed.
     pub frames: u64 = 0
@@ -67,24 +69,31 @@ priv fn ltc_turn(a: freemix.types.Timecode, b: freemix.types.Timecode) -> Option
     if ltc_count_fits(count) && seconds && (b.frames == 0 || (b.drop_frame && b.frames == 2)) { .Some(count) } else { .None }
 }
 
-priv fn LtcFollower.learn(mut f: LtcFollower, read: LtcRead) {
-    if f.given.is_some() { return }
+/// The count that this frame speaks for. Nothing is changed by it: one frame
+/// with a wrong bit may say anything.
+priv fn LtcFollower.count_by(f: LtcFollower, read: LtcRead) -> u64 {
+    if f.given is .Some(count) { return count }
     let t = read.label.timecode
     let count = f.count ?? ltc_guess(f.rate / std.f64.max(read.end - read.start, 1.0))
-    if f.last is .Some(old) && read.start - old.end < (read.end - read.start) / 2.0 {
+    if f.last is .Some(old) && (f.last_fits || !f.trusted) && read.start - old.end < (read.end - read.start) / 2.0 {
         let (a, b) = if read.reverse { (t, old.label.timecode) } else { (old.label.timecode, t) }
         if ltc_turn(a, b) is .Some(seen) { count = seen }
     }
     if t.drop_frame { count = 30 }
     while t.frames.to_u64() >= count { count = if count == 24 { 25 } else { 30 } }
-    if f.count != Option.Some(count) && f.count is .Some(old) {
-        // The same label has another number now. Forwards the time stands at the
-        // label's end, which is not the beginning of the same next label.
-        let past = if f.speed < 0.0 { 0.0 } else { 1.0 }
-        let place = ltc_label(std.f64.max(f.value - past, 0.0).to_u64(), old, f.drop)
-        if ltc_number(place, count) is .Some(n) { f.value = n.to_f64() + past } else { f.trusted = false }
-    }
-    f.count = .Some(count)
+    count
+}
+
+/// Where the time stands when its labels are counted another way.
+priv fn LtcFollower.value_as(f: LtcFollower, count: u64, drop: bool) -> Option<f64> {
+    let old = f.count?
+    if old == count && f.drop == drop { return .Some(f.value) }
+    // Forwards the time stands at the end of a label, which is not the
+    // beginning of the same next label.
+    let past = if f.speed < 0.0 { 0.0 } else { 1.0 }
+    let label = ltc_label(std.f64.max(f.value - past, 0.0).to_u64(), old, f.drop)
+    label.drop_frame = drop
+    .Some(ltc_number(label, count)?.to_f64() + past)
 }
 
 /// The shorter way from one number to another around midnight.
@@ -94,34 +103,38 @@ priv fn ltc_apart(a: f64, b: f64, day: f64) -> f64 {
 }
 
 pub fn LtcFollower.take(mut f: LtcFollower, read: LtcRead) {
-    f.learn(read)
-    let count = f.count ?? 25
+    let count = f.count_by(read)
     let drop = read.label.timecode.drop_frame
     let .Some(number) = ltc_number(read.label.timecode, count) else { return }
-    if drop != f.drop {
-        f.drop = drop
-        f.trusted = false
-    }
     let day = ltc_day(count, drop).to_f64()
     let length = std.f64.max(read.end - read.start, 1.0)
     // Forwards its frame is over now; backwards it is at the frame's beginning.
     let value = if read.reverse { number.to_f64() } else { number.to_f64() + 1.0 }
     if value >= day { value -= day }
     let speed = if read.reverse { -1.0 / length } else { 1.0 / length }
-    let fits = f.trusted && std.f64.abs(ltc_apart(value, f.value + (read.end - f.at) * f.speed, day)) < 0.5
+    let fits = false
+    if f.trusted && f.value_as(count, drop) is .Some(here) {
+        fits = std.f64.abs(ltc_apart(value, here + (read.end - f.at) * f.speed, day)) < 0.5
+    }
     let follows = false
-    if !fits && f.last is .Some(old) && old.reverse == read.reverse && std.f64.abs(read.start - old.end) < length / 2.0 &&
+    if f.last is .Some(old) && old.reverse == read.reverse && old.label.timecode.drop_frame == drop && std.f64.abs(read.start - old.end) < length / 2.0 &&
         ltc_number(old.label.timecode, count) is .Some(before) {
         let step = ltc_apart(number.to_f64(), before.to_f64(), day)
         follows = step == (if read.reverse { -1.0 } else { 1.0 })
     }
     f.last = .Some(read)
-    if !fits && !follows { return }
+    f.last_fits = fits
+    // Another place, and another way to count, take two frames that agree.
+    let same = f.count == Option.Some(count) && f.drop == drop
+    if !(fits && same) && !follows { return }
     if !fits {
         if f.trusted { f.jumps += 1 }
         f.speed = speed
         f.trusted = true
     } else { f.speed += (speed - f.speed) * 0.2 }
+    f.count = .Some(count)
+    f.drop = drop
+    f.last_fits = true
     f.at = read.end
     f.value = value
     f.frames += 1

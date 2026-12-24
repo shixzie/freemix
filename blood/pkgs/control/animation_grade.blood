@@ -3,8 +3,8 @@ namespace freemix.control
 // A layer's grade as the keyframe desk sees it (SW-019). A layer without a
 // grade has none to move, just as one without a chroma key has no key color.
 
-/// The numbers of the layer's own or library grade at rest.
-priv fn layer_grade_numbers(show: freemix.engine.ShowState, scene: freemix.types.SceneId, layer: freemix.types.LayerId) -> Option<Vec<i32>> {
+/// The layer's own or library grade at rest.
+priv fn layer_grade_at_rest(show: freemix.engine.ShowState, scene: freemix.types.SceneId, layer: freemix.types.LayerId) -> Option<freemix.color.GradeKeyed> {
     for item in show.grading.layers {
         if item.target.scene != scene || item.target.layer != layer { continue }
         let values = match item.source {
@@ -15,10 +15,19 @@ priv fn layer_grade_numbers(show: freemix.engine.ShowState, scene: freemix.types
             },
         }
         if (try values.validate()).is_err() { return .None }
-        let own = values.keyed()
-        let out: Vec<i32> = []
-        for i in 0..freemix.color.GRADE_KEY_COUNT { if own.value(i) is .Some(v) { out.push(v.to_i32()) } }
-        return .Some(move out)
+        return .Some(values.keyed())
     }
     .None
+}
+
+/// Its numbers, without the points of its curves.
+priv fn grade_rest_numbers(own: Option<freemix.color.GradeKeyed>) -> Option<Vec<i32>> {
+    let .Some(g) = own else { return .None }
+    let out: Vec<i32> = []
+    for i in 0..freemix.color.GRADE_KEY_COUNT { if g.value(i) is .Some(v) { out.push(v.to_i32()) } }
+    .Some(move out)
+}
+
+priv fn grade_rest_depth(own: Option<freemix.color.GradeKeyed>) -> freemix.color.GradeDepth {
+    if own is .Some(g) && g.depth is .Some(depth) { depth } else { freemix.color.GradeDepth {} }
 }

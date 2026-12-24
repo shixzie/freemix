@@ -104,6 +104,8 @@ pub struct Fmp4Sample {
     pub duration: u32
     pub size: u32
     pub flags: u32 = 0
+    /// How much later than it is decoded it is shown.
+    pub shift: i64 = 0
 }
 
 /// Sample flags for a sync (key) sample.
@@ -541,13 +543,15 @@ pub fn build_init_segment(tracks: [Fmp4TrackConfig]) -> Vec<u8> fails { RecError
 
 priv fn append_trun(mut out: std.bytes.Bytes, samples: [Fmp4Sample], data_offset: u32) {
     let at = begin_box(mut out, b"trun")
-    push_fullbox_header(mut out, 0, 0x000701)
+    let shifted = samples.any { s => s.shift != 0 }
+    push_fullbox_header(mut out, if shifted { 1 } else { 0 }, if shifted { 0x000F01 } else { 0x000701 })
     out.push_u32_be(samples.len().to_u32())
     out.push_u32_be(data_offset)
     for s in samples {
         out.push_u32_be(s.duration)
         out.push_u32_be(s.size)
         out.push_u32_be(s.flags)
+        if shifted { out.push_u32_be((if s.shift < 0 { s.shift + 4_294_967_296 } else { s.shift }).to_u32()) }
     }
     end_box(mut out, at)
 }
@@ -676,6 +680,8 @@ pub struct Fmp4TrunInfo {
     pub sample_sizes: Vec<u32>
     pub sample_durations: Vec<u32>
     pub sample_flags: Vec<u32>
+    /// How much later than it is decoded each is shown.
+    pub sample_shifts: Vec<i64> = []
     pub data_offset: u64
     pub sample_bytes: u64
 }
@@ -849,6 +855,7 @@ priv struct ParsedTrun {
     pub sizes: Vec<u32>
     pub durations: Vec<u32>
     pub flags: Vec<u32>
+    pub shifts: Vec<i64> = []
     pub data_offset: u32
     pub first_cto: i64 = 0
 }
@@ -922,8 +929,10 @@ priv fn parse_trun(bytes: [u8], h: BoxHeader, defaults: TrackDefaults, budget: u
     let sizes: Vec<u32> = Vec.with_capacity(count.to_u64())
     let durations: Vec<u32> = Vec.with_capacity(count.to_u64())
     let sample_flags: Vec<u32> = Vec.with_capacity(count.to_u64())
+    let shifts: Vec<i64> = Vec.with_capacity(count.to_u64())
     let i: u64 = 0
     while i < count.to_u64() {
+        let shift = 0i64
         let duration = defaults.duration
         let size = defaults.size
         let sflags = if i == 0 { first_flags } else { defaults.flags }
@@ -944,22 +953,22 @@ priv fn parse_trun(bytes: [u8], h: BoxHeader, defaults: TrackDefaults, budget: u
         }
         if has_cto {
             if at + 4 > end { fail RecError.Corrupt { offset: h.offset, detail: "trun composition offset truncated" } }
-            if i == 0 {
-                first_cto = std.bytes.load_u32_be(bytes, at).to_i64()
-                if bytes[payload] == 1 && first_cto >= 2147483648 { first_cto -= 4294967296 }
-            }
+            shift = std.bytes.load_u32_be(bytes, at).to_i64()
+            if bytes[payload] == 1 && shift >= 2147483648 { shift -= 4294967296 }
+            if i == 0 { first_cto = shift }
             at += 4
         }
         if size == 0 || duration == 0 { fail RecError.Corrupt { offset: h.offset, detail: "empty sample" } }
         sizes.push(size)
         durations.push(duration)
         sample_flags.push(sflags)
+        shifts.push(shift)
         i += 1
     }
     if at != end {
         fail RecError.Corrupt { offset: h.offset, detail: "trun has trailing bytes" }
     }
-    ParsedTrun { sample_count: count, sizes, durations, flags: sample_flags, data_offset, first_cto }
+    ParsedTrun { sample_count: count, sizes, durations, flags: sample_flags, shifts, data_offset, first_cto }
 }
 
 priv struct ParsedMoof {
@@ -1028,6 +1037,7 @@ priv fn parse_moof(bytes: [u8], moof: BoxHeader) -> ParsedMoof fails { RecError 
                 sample_sizes: run.sizes,
                 sample_durations: run.durations,
                 sample_flags: run.flags,
+                sample_shifts: run.shifts,
                 data_offset: run.data_offset.to_u64(),
                 sample_bytes: total,
             })

@@ -1,0 +1,34 @@
+namespace freemix_cli_main
+
+priv fn klt_map() -> freemix.automation.Keymap {
+    let out = freemix.automation.Keymap {}
+    for row in [("Primary+F9", "cut", true), ("K", "take 1", false), ("Primary+Alt+K", "level -1 master", true)] {
+        let .Some(chord) = freemix.automation.keymap_chord(row.0) else { continue }
+        let .Some(action) = freemix.automation.keymap_action(row.1) else { continue }
+        out.bindings.push(freemix.automation.KeymapBinding { chord, action, scope: if row.2 { .System } else { .Everywhere }, repeats: row.1 != "cut" })
+    }
+    out
+}
+
+test "keymap: listen gives the desktop only the system-wide keys, and reads its lines" {
+    let map = klt_map()
+    assert map.bindings.len() == 3
+    assert listen_args(map, .X11(":7")) == ["keys", "x11", ":7", "Ctrl+F9=cut", "Ctrl+Alt+K=level -1 master"].to_vec()
+    assert listen_args(map, .Portal)[1] == "portal"
+    assert listen_line("press 1", map) == .Press(2) && listen_line("repeat 1", map) == .Press(2) && listen_line("repeat 0", map) == .Said("")
+    assert listen_line("granted 0", map) == .Said("key Ctrl+F9\tcut") && listen_line("taken 1", map) == .Said("taken Ctrl+Alt+K") && listen_line("ready", map) == .Ready
+    for wrong in ["", "press", "press 2", "press -1", "press 0 0", "run 0", "press 18446744073709551616"] { assert listen_line(wrong, map) == .Other }
+}
+
+test "keymap: listen takes one desktop, and Wayland's portal before X11" {
+    let call = parse_keymap_listen(["keymap", "k.json", "listen", "--control", "127.0.0.1:9000"])?
+    assert listen_desktop(call, .Some("wayland-0"), .Some(":0")) == .Some(.Portal) && listen_desktop(call, .None, .Some(":0")) == .Some(.X11(":0"))
+    assert listen_desktop(call, .Some(""), .Some("host:0")).is_none() && listen_desktop(call, .None, .None).is_none()
+    let named = parse_keymap_listen(["keymap", "k.json", "listen", "--display", ":9", "--control", "127.0.0.1:9000"])?
+    assert listen_desktop(named, .Some("wayland-0"), .None) == .Some(.X11(":9"))
+    for wrong in [["--portal"].to_vec(), ["--control", "127.0.0.1:9000", "--portal", "--display", ":1"].to_vec(), ["--control", "127.0.0.1:9000", "--display", "far:1"].to_vec(), ["--control"].to_vec()] {
+        let args = ["keymap", "k.json", "listen"].to_vec()
+        for w in wrong { args.push(w.clone()) }
+        assert (try parse_keymap_listen(args)).is_err()
+    }
+}

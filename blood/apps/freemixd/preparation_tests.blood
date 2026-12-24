@@ -88,7 +88,7 @@ test "input preparation: missing movies boot offline, closed assets stay unopene
     }
 }
 
-test "input preparation: an old still queued before close or undo cannot reappear under the reused ID" {
+test "input preparation: an old still queued before close or undo cannot reappear, nor under a new one after removal" {
     provide { InputTestHost, freemix.live_source.Sources.Ffmpeg } {
         let p = default_demo_project()?
         p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 32 }
@@ -135,7 +135,8 @@ test "input preparation: an old still queued before close or undo cannot reappea
         assert !InputQueue.idle()
         let delayed = complete_preparation(pending_request()?)
         show = with_input(show, .RemoveInput { input })
-        show = with_input(show, .AddInput { input, name: "New", source: .Bars })
+        assert !freemix.engine.step(show, .AddInput { input, name: "New", source: .Bars }).accepted()
+        show = with_input(show, .AddInput { input: freemix.types.InputId { value: 21 }, name: "New", source: .Bars })
         assert InputQueue.finish(move delayed)
         admit_edits(mut live, mut show, p)
         assert live.frames.is_empty() && live.roster.stills.is_empty() && InputQueue.idle()

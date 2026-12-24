@@ -301,7 +301,7 @@ priv fn dlt_bus(bus: freemix.protocol.DspDeskBus, revision: u64, fingerprint: u3
 }
 
 test "bus racks: the page reads, edits and saves Master and an aux bus like a strip" {
-    for bus in [freemix.protocol.DspDeskBus.Master, .Aux { number: 7 }] {
+    for bus in [freemix.protocol.DspDeskBus.Master, .Aux { number: 7 }, .Project { bus: freemix.protocol.WireBusId { value: 5_000_000_000 } }] {
         provide { freemix.client.ClientTransport.Memory } {
             let r = dlt_open(.Audio)?
             let key = dsp_board_key(input_wire(0), .Some(bus))

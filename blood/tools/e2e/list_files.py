@@ -7,7 +7,7 @@ from schedule_media import Clip
 from schedule_restart import BIN, BUNDLE, WORK, check
 
 LIST = 90
-NAMES = ["Café Zoë.mp4", "Nacht/Über uns.mp4", "50% off #1.mp4", "a.mp4"]
+NAMES = ["Café Zoë.mp4", "Nacht/Über uns.mp4", "50 off (1).mp4", "a.mp4"]
 
 
 def build():
@@ -39,7 +39,7 @@ def names(text):
 build()
 d = show.Daemon()
 say = lambda r: (r.stderr or r.stdout).strip()[:200]
-windows = "#EXTM3U\r\n#EXTINF:2,Café – Zoë\r\nCafé Zoë.mp4\r\nNacht\\Über uns.mp4\r\n50% off #1.mp4\r\n"
+windows = "#EXTM3U\r\n#EXTINF:2,Café – Zoë\r\nCafé Zoë.mp4\r\nNacht\\Über uns.mp4\r\n50 off (1).mp4\r\n"
 files = {"win.m3u": windows.encode("cp1252"), "wide.m3u": "\ufeff".encode("utf-16-le") + windows.encode("utf-16-le"), "mark.m3u8": b"\xef\xbb\xbf" + windows.encode()}
 for name, data in files.items():
     with open(WORK + "/" + name, "wb") as f:
@@ -63,11 +63,11 @@ project = lambda: json.loads(d.cli("list", "export", str(LIST), "--json").stdout
 again = project()
 check("the second half of the list is the first once more", len(names(again)) == len(want) and names(again)[:len(want) // 2] == names(again)[len(want) // 2:], names(again)[:5])
 before = names(again)
-for name, text in {"drive.m3u": b"C:\\Clips\\a.mp4\r\n", "share.m3u": b"\\\\nas\\clips\\a.mp4\r\n", "web.m3u": b"http://127.0.0.1/a.mp4\n", "up.m3u": b"..\\..\\project.json\n"}.items():
+for name, text in {"drive.m3u": b"C:\\Clips\\a.mp4\r\n", "share.m3u": b"\\\\nas\\clips\\a.mp4\r\n", "web.m3u": b"http://127.0.0.1/a.mp4\n", "up.m3u": b"..\\..\\project.json\n", "sign.m3u": b"50% off.mp4\n"}.items():
     with open(WORK + "/" + name, "wb") as f:
         f.write(b"a.mp4\n" + text)
     r = d.cli("list", "import", str(LIST), WORK + "/" + name, "folder=show")
-    check("%s, which names a file outside the project, is refused whole" % name, r.returncode != 0 and names(project()) == before, say(r))
+    check("%s, which names what the project cannot have, is refused whole" % name, r.returncode != 0 and names(project()) == before, say(r))
 d.p.send_signal(signal.SIGTERM)
 d.p.wait(30)
 with open(BUNDLE + "/project.json") as f:

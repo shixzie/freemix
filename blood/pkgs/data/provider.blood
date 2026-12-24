@@ -107,6 +107,10 @@ pub enum ProviderOrigin {
     Push { key: ProviderPushKey }
     /// One read-only SELECT against one PostgreSQL server.
     Postgres { peer: ProviderPeer, user: str, database: str, secret: SecretRefId, statement: str, rows: u64 }
+    /// The same against one MySQL or MariaDB server.
+    MySql { peer: ProviderPeer, user: str, database: str, secret: SecretRefId, statement: str, rows: u64 }
+    /// Typed rows that another part of the daemon keeps, up to `rows` of them.
+    Local { rows: u64 }
     /// A connection that stays open and pushes rows.
     Stream { peer: ProviderPeer, talk: StreamTalk, secret: Option<SecretRefId>, keep: u64 }
 }
@@ -223,12 +227,19 @@ pub fn provider_max_bytes(format: ProviderFormat) -> u64 {
 /// Typed rows come from a database or a stream, and from nothing else.
 priv fn provider_fits(origin: ProviderOrigin, format: ProviderFormat) -> bool {
     match (origin, format) {
-        (.Postgres { .. }, .Typed) | (.Stream { .. }, .Typed) => true
-        (.Postgres { .. }, _) | (.Stream { .. }, _) | (_, .Typed) => false
+        (.Postgres { .. }, .Typed) | (.MySql { .. }, .Typed) | (.Stream { .. }, .Typed) | (.Local { .. }, .Typed) => true
+        (.Postgres { .. }, _) | (.MySql { .. }, _) | (.Stream { .. }, _) | (.Local { .. }, _) | (_, .Typed) => false
         (.File { .. }, .Sqlite(_)) => true
         (_, .Sqlite(_)) => false
         _ => true
     }
+}
+
+priv fn provider_query_problem(peer: ProviderPeer, user: str, database: str, rows: u64) -> Option<str> {
+    if provider_peer_problem(peer) is .Some(reason) { return .Some(reason) }
+    if !provider_login_ok(user) || !provider_login_ok(database) { return .Some("the user or database is not valid") }
+    if rows == 0 || rows > PROVIDER_MAX_ROWS { return .Some("the row limit is out of range") }
+    .None
 }
 
 priv fn provider_grant_problem(grant: ProviderGrant) -> Option<str> {
@@ -248,11 +259,16 @@ priv fn provider_grant_problem(grant: ProviderGrant) -> Option<str> {
             minimum = PROVIDER_MIN_HTTPS_INTERVAL_MS
         }
         .Push { .. } => {}
+        .Local { rows } => { if rows == 0 || rows > MAX_STREAM_ROWS { return .Some("the row limit is out of range") } }
         .Postgres { peer, user, database, secret, statement, rows } => {
-            if provider_peer_problem(peer) is .Some(reason) { return .Some(reason) }
             if pg_statement_problem(statement) is .Some(reason) { return .Some(reason) }
-            if !provider_login_ok(user) || !provider_login_ok(database) { return .Some("the user or database is not valid") }
-            if rows == 0 || rows > PROVIDER_MAX_ROWS { return .Some("the row limit is out of range") }
+            if provider_query_problem(peer, user, database, rows) is .Some(reason) { return .Some(reason) }
+            shape.auth_secret = .Some(secret.clone())
+            minimum = PROVIDER_MIN_HTTPS_INTERVAL_MS
+        }
+        .MySql { peer, user, database, secret, statement, rows } => {
+            if my_statement_problem(statement) is .Some(reason) { return .Some(reason) }
+            if provider_query_problem(peer, user, database, rows) is .Some(reason) { return .Some(reason) }
             shape.auth_secret = .Some(secret.clone())
             minimum = PROVIDER_MIN_HTTPS_INTERVAL_MS
         }
@@ -281,6 +297,12 @@ priv fn provider_grant_problem(grant: ProviderGrant) -> Option<str> {
     .None
 }
 
+/// The most rows of a local source, or none for every other.
+pub fn ProviderGrants.local_rows(grants: ProviderGrants) -> u64 {
+    for grant in grants.items { if grant.origin is .Local { rows } { return rows } }
+    0
+}
+
 pub fn ProviderGrants.build(move items: Vec<ProviderGrant>) -> ProviderGrants fails { ProviderGrantError } {
     if items.len() > PROVIDER_MAX_SOURCES { fail ProviderGrantError.TooMany { limit: PROVIDER_MAX_SOURCES } }
     let seen: Map<str, bool> = Map.new()
@@ -300,6 +322,8 @@ priv fn provider_origin_name(origin: ProviderOrigin) -> str {
         .Https { .. } => "https"
         .Push { .. } => "push"
         .Postgres { .. } => "postgres"
+        .MySql { .. } => "mysql"
+        .Local { .. } => "social"
         .Stream { talk, .. } => match talk {
             .Lines | .JsonLines => "lines"
             .WebSocket { .. } => "websocket"
@@ -365,6 +389,20 @@ priv fn pg_fault(e: PgError) -> ProviderFault {
     match e {
         .LoginRefused => .LoginRefused
         .LoginUnsafe => .LoginUnsafe
+        .Server { state } => .Database { state }
+        .Protocol => .Encoding
+        .TooLarge => .TooLarge
+        .TooManyRows => .TableLimit
+    }
+}
+
+priv fn my_fault(e: MyError) -> ProviderFault {
+    match e {
+        .LoginRefused => .LoginRefused
+        .LoginUnsafe => .LoginUnsafe
+        .LoginUnknown => .Unsupported
+        .NoTls => .Tls
+        .TimedOut => .Timeout
         .Server { state } => .Database { state }
         .Protocol => .Encoding
         .TooLarge => .TooLarge

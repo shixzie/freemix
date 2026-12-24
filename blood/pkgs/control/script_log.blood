@@ -28,10 +28,12 @@ pub fn ScriptLog.note(mut log: ScriptLog, run: u64, script: u64, frame: u64, kin
     else if log.lines.len() > MAX_LOG_LINES { let _ = log.lines.try_remove(0) }
 }
 
-/// The lines the disk does not have yet, as JSON, once they are worth a write.
-pub fn ScriptLog.unsaved(log: ScriptLog, mut saves: ScriptSaves, frame: u64, last: bool = false) -> str {
+/// The lines the disk does not have yet, as JSON, once they are worth a write:
+/// `gather` frames after the one before. A crash loses no more than those and
+/// the write that was under way.
+pub fn ScriptLog.unsaved(log: ScriptLog, mut saves: ScriptSaves, frame: u64, gather: u64, last: bool = false) -> str {
     if log.last == saves.logged { return "" }
-    if !last && log.last - saves.logged < SCRIPT_LOG_GATHER_LINES && frame < saves.log_frame.saturating_add(SCRIPT_LOG_GATHER_FRAMES) { return "" }
+    if !last && log.last - saves.logged < SCRIPT_LOG_GATHER_LINES && frame < saves.log_frame.saturating_add(gather) { return "" }
     let out = ""
     for row in log.lines {
         if row.line <= saves.logged { continue }

@@ -1,0 +1,38 @@
+namespace freemix.adapter
+
+// Adapters whose vendor library is not part of FreeMix. They speak the
+// daemon's side of the bridge to the end and refuse every connector with
+// `driver`, so a show that names one says why it is dark. What is missing is
+// the vendor's SDK, which has to be installed and linked, and the hardware to
+// try it with: nothing here claims to drive a card.
+
+priv fn vendor_run(mut core: AdapterCore) needs { freemix.devices.PipewireSys, std.sys.Clock } fails { AdapterEnd } {
+    while true {
+        core.flush()?
+        let rows = adapter_rows(core)
+        freemix.devices.pipewire_wait(mut rows, 100) catch { _ => fail AdapterEnd.Refused(.Device) }
+        if rows[1].closed { fail AdapterEnd.Done }
+        for task in core.tasks(std.sys.Clock.now())? {
+            match task { .Close => fail AdapterEnd.Done, _ => fail AdapterEnd.Refused(.Driver) }
+        }
+    }
+}
+
+/// The whole program of such an adapter: `program` is its file, `sdk` what it would need.
+pub fn vendor_adapter(program: str, sdk: str, args: [str]) -> u8
+    needs { freemix.devices.PipewireSys, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    if args.len() == 1 && args[0] == "--version" { return adapter_version(program) }
+    if args.len() == 1 && args[0] == "list" {
+        std.sys.Stdio.eprintln("adapter: driver: this build has no ${sdk}")
+        return AdapterEnd.Refused(.Driver).code()
+    }
+    if args.len() == 2 && args[0] == "freemix-device-bridge" {
+        if args[1] != "${freemix.io.BRIDGE_VERSION}" { std.sys.Stdio.eprintln("adapter: version"); return 7 }
+        adapter_pipes()
+        let core = AdapterCore {}
+        let result = try vendor_run(mut core)
+        return core.leave(if result is .Err(e) { e } else { .Done })
+    }
+    std.sys.Stdio.eprintln("usage: ${program} list\n       ${program} freemix-device-bridge 1\nIt has no ${sdk} and refuses every connector with the word driver.")
+    2
+}

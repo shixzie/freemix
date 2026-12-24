@@ -18,16 +18,22 @@ install_tools() {
         >"$FM_WORK/apt.log" 2>&1 || { tail -5 "$FM_WORK/apt.log"; fail "installing$missing"; }
 }
 
-# Leaves the module in $REF/module/dist and its Node in PATH.
-install_companion() {
-    mkdir -p "$REF/node" "$REF/module" "$FM_WORK/home"
+# Leaves the fixed Node in PATH.
+install_node() {
+    mkdir -p "$REF/node" "$FM_WORK/home"
     curl -fsSL -m 300 "https://nodejs.org/dist/$NODE/node-$NODE-linux-x64.tar.xz" -o "$REF/node.txz" || fail "fetching Node"
     echo "$NODE_SHA  $REF/node.txz" | sha256sum -c - >/dev/null || fail "Node is not the expected file"
     tar -xJf "$REF/node.txz" -C "$REF/node" --strip-components=1
-    curl -fsSL -m 120 "https://codeload.github.com/bitfocus/companion-module-studiocoast-vmix/tar.gz/$MODULE" -o "$REF/module.tgz" || fail "fetching the Companion module"
-    tar -xzf "$REF/module.tgz" -C "$REF/module" --strip-components=1
     PATH="$REF/node/bin:$PATH"
     export PATH HOME="$FM_WORK/home"
+}
+
+# Leaves the module in $REF/module/dist and its Node in PATH.
+install_companion() {
+    install_node
+    mkdir -p "$REF/module"
+    curl -fsSL -m 120 "https://codeload.github.com/bitfocus/companion-module-studiocoast-vmix/tar.gz/$MODULE" -o "$REF/module.tgz" || fail "fetching the Companion module"
+    tar -xzf "$REF/module.tgz" -C "$REF/module" --strip-components=1
     # Its own versions, without its test tools, and without running anything of theirs.
     (cd "$REF/module" && rm -f yarn.lock && node -e '
         const p = JSON.parse(require("fs").readFileSync("package.json"))

@@ -110,6 +110,9 @@ priv layer DeliveryEditors: freemix.ingress.Editors {
         .Some(freemix.protocol.CueDeskMessage { request_id: request.request_id.clone(), server: test_server_identity(),
             revision: 10, frame: 30, reply: .Index { lists: [] } })
     }
+    fn web_desk(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage, now_ms: u64) -> freemix.ingress.WebDeskAnswer { .Missing }
+    fn page_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.PagedPageRequest)
+        -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>> { .None }
 }
 
 test "editor delivery: page requests enforce roles and identity without moving the durable cursor" {

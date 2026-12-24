@@ -2,7 +2,17 @@ namespace freemix.web_access
 
 priv const ATTEMPT_WINDOW_MS: u64 = 60_000
 priv const ATTEMPTS_PER_CLIENT: u64 = 5
-priv const ATTEMPTS_TOTAL: u64 = 20
+/// From everybody together. A code has a million values and lives for two minutes, so guessing from
+/// many addresses finds one in about five thousand codes at most.
+priv const ATTEMPTS_TOTAL: u64 = 100
+
+/// Which allowance is used up, and for how long.
+@derive(Copy, Eq, Show)
+priv struct AttemptLimit {
+    wait_s: u64
+    /// Everybody's, not this address's own.
+    everyone: bool
+}
 
 priv struct Attempt {
     source: str
@@ -10,9 +20,9 @@ priv struct Attempt {
 }
 
 /// Sliding window over the accepted attempts. The total limit also bounds
-/// the log, so rotating addresses cannot grow it. `Some` is the wait in
-/// seconds; a refused attempt is not recorded.
-priv fn admit_attempt(mut log: Vec<Attempt>, source: str, now_ms: u64) -> Option<u64> {
+/// the log, so rotating addresses cannot grow it, and nothing within the
+/// window is ever forgotten to make room. A refused attempt is not recorded.
+priv fn admit_attempt(mut log: Vec<Attempt>, source: str, now_ms: u64) -> Option<AttemptLimit> {
     while log.len() > 0 && now_ms.saturating_sub(log[0].at_ms) >= ATTEMPT_WINDOW_MS {
         let _ = log.try_remove(0)
     }
@@ -29,7 +39,7 @@ priv fn admit_attempt(mut log: Vec<Attempt>, source: str, now_ms: u64) -> Option
         else { .None }
     if since is .Some(at) {
         let left = ATTEMPT_WINDOW_MS - now_ms.saturating_sub(at)
-        return .Some((left + 999) / 1_000)
+        return .Some(AttemptLimit { wait_s: (left + 999) / 1_000, everyone: mine < ATTEMPTS_PER_CLIENT })
     }
     log.push(Attempt { source: source.clone(), at_ms: now_ms })
     .None

@@ -1,0 +1,88 @@
+namespace freemixd_main
+
+// The desks behind the gateway's own pages. `web_page_allows` is the one rule
+// for what a page may ask of a desk that refuses browsers; past it the desk
+// answers as for a native session of the same principal and role.
+
+priv fn web_desk_caller(caller: freemix.ingress.CallerContext) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { web: false, ..caller }
+}
+
+priv fn web_desk_page(page: Option<freemix.protocol.ServerMessage>) -> freemix.ingress.WebDeskAnswer {
+    match page { .Some(message) => .Page(message.clone()), .None => .Missing }
+}
+
+priv fn read_media_list(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext,
+    request: freemix.protocol.ListEditRequest) -> Result<freemix.protocol.ListEditMessage, freemix.protocol.CommandResult> {
+    // Copy lengths for just this reader generation. A replacement
+    // may reuse both its input number and its asset URI.
+    let lengths: Vec<freemix.control.ListEditLength> = []
+    let target = match request.part {
+        .Items { input, .. } => input,
+        .M3u { input } => input,
+        _ => 0u64,
+    }
+    if target != 0 && request.part.allowed(caller.role, caller.web) {
+        let show = freemix.engine.authority_show_view(core.engine)
+        lengths = media.with { live =>
+            let rows: Vec<freemix.control.ListEditLength> = []
+            for i in 0..live.list_clips.len() {
+                let ticket = live.list_clips[i].ticket
+                if ticket.input.value == target && owns_input(show, ticket) {
+                    rows = list_edit_lengths(live.list_clips[i..i + 1])
+                    break
+                }
+            }
+            move rows
+        }
+    }
+    match freemix.control.editor_media_list(core, lengths.view_of(), caller, request) {
+        .Ok(page) => .Ok(move page),
+        .Err(why) => .Err(freemix.control.refused_result(request.request_id, why, core.revision())),
+    }
+}
+
+/// Everything but a command. Cameras and clocks answer browsers by their own rules.
+priv fn web_desk_read(mut core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>, caller: freemix.ingress.CallerContext,
+    message: freemix.protocol.ClientMessage, now_ms: u64) -> freemix.ingress.WebDeskAnswer
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, GuestStudio, Admissions, freemix.ptz.PtzDesk } {
+    match message {
+        .PtzDeskRequest(request) => return match ptz_read_show(core, caller, request, now_ms) {
+            .Ok(status) => .Page(.PtzDesk(status)),
+            .Err(result) => .Result(result),
+        },
+        .PtzControlRequest(request) => {
+            if !caller.role.allows_transition() || (try request.validate()).is_err() { return .Denied }
+            return .Result(ptz_control_show(core, caller, request, now_ms))
+        },
+        .ClockDeskRequest(request) => {
+            // A page never has the zone files read again.
+            if request.check_zones == .Some(true) { return .Denied }
+            let show = freemix.engine.authority_show_view(core.engine)
+            return match freemix.control.clock_desk_response(request, show, core.revision(), show.utc_ms, core.zones_now()) {
+                .Ok(page) => .Page(.ClockDesk(page)),
+                .Err(_) => .Missing,
+            }
+        },
+        _ => (),
+    }
+    if !freemix.protocol.web_page_allows(message, caller.role) { return .Denied }
+    let native = web_desk_caller(caller)
+    match message {
+        .ListEditRequest(request) => match read_media_list(media, core, native, request) {
+            .Ok(page) => .Page(.ListEdit(page)),
+            .Err(result) => .Result(result),
+        },
+        .CueEditRequest(request) => web_desk_page(freemix.control.editor_cue_definition(core, native, request).map { move page => .CueEdit(page) }),
+        .ScriptDeskRequest(request) => web_desk_page(freemix.control.answer_script_desk(mut core, native, request).map { move page => .ScriptDesk(page) }),
+        .AdmissionRequest(request) => match answer_admission(core, native, request) {
+            .Ok(page) => .Page(.Admission(page)),
+            .Err(result) => .Result(result),
+        },
+        .GuestLobby(request) => {
+            if (try request.validate()).is_err() { return .Denied }
+            web_desk_page(media.with { live => GuestStudio.lobby(live, native, request) }.map { move page => .GuestLobby(page) })
+        },
+        _ => .Denied,
+    }
+}

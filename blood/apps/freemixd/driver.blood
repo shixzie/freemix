@@ -144,6 +144,8 @@ pub service MediaDriver default MediaDriver.Generated {
     fn service_io(mut live: MediaState, draining: bool) -> bool
     /// Pairing of capture nodes. None and refusals without a sealed relay.
     fn relay_book() -> Option<freemix.capture_node.RelayBook> { .None }
+    /// Where an OMT sender is by its discovery name.
+    fn omt_place(_name: str, _now_ms: u64) -> freemix.network.OmtPlace { .NoServer }
     fn relay_pair(_node: freemix.capture_node.RelayPaired, _replace: bool) fails { freemix.capture_node.RelayStoreError } {
         fail freemix.capture_node.RelayStoreError.Storage
     }
@@ -237,10 +239,11 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     prepare_deep_outputs(mut live)
     live.iso = prepare_iso(live.destinations, project, config, options.iso, cwd, options.strict_paths)?
     live.key_fill = prepare_key_fill(live.destinations, live.iso.plans, project, config, options.key_fill, cwd, options.strict_paths)?
-    live.delays = prepare_live_delays(project, options.delays, delay_run)?
+    live.delays = prepare_live_delays(project, options.delays, delay_run, options.linear_video)?
     bind_delay_sources(mut live.delays, prepared)?
     live.delay_movie = prepare_delay_movie(live, project, config, options.delays, cwd)?
     live.renditions = prepare_renditions(live, mut prepared, project, config, options.renditions, cwd, options.strict_paths)?
+    trust_ca(mut live, tls_ca_place(options.tls_ca, cwd)?)
     live.session.before = session_before(continued_paths(live))
     // Dedicated providers see the original grants. The catalogue sees the
     // combined list and reserves each dedicated ticket even after revocation.
@@ -273,13 +276,16 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
 }
 
 priv fn put_picture(mut frames: Vec<freemix.render.SourceFrame>, id: u64, move frame: freemix.types.RawVideo) {
+    let _ = trade_picture(mut frames, id, move frame)
+}
+
+/// Shows a picture and returns the one it replaces.
+priv fn trade_picture(mut frames: Vec<freemix.render.SourceFrame>, id: u64, move frame: freemix.types.RawVideo) -> Option<freemix.types.RawVideo> {
     for i in 0..frames.len() {
-        if frames[i].input == id {
-            frames[i].frame = move frame
-            return
-        }
+        if frames[i].input == id { return .Some(std.mem.replace(mut frames[i].frame, move frame)) }
     }
     frames.push(freemix.render.SourceFrame { input: id, frame: move frame })
+    .None
 }
 
 priv fn clear_picture(mut frames: Vec<freemix.render.SourceFrame>, id: u64) {
@@ -366,18 +372,18 @@ priv struct PictureDelay {
     delay: u64 = 0
 }
 
+/// Returns the picture that is no longer shown.
 priv fn deliver_picture(
     mut queue: PictureDelay, mut frames: Vec<freemix.render.SourceFrame>,
     input: freemix.engine.ShowInput, move picture: freemix.types.RawVideo,
-) fails { freemix.live_source.SourceError } {
+) -> Option<freemix.types.RawVideo> fails { freemix.live_source.SourceError } {
     let delay = input.video_delay_frames.to_u64()
     if queue.delay != delay {
         queue.pending.clear()
         queue.delay = delay
     }
     if delay == 0 {
-        put_picture(mut frames, input.id.value, move picture)
-        return
+        return trade_picture(mut frames, input.id.value, move picture)
     }
     // A long delay that 8 bits fit into goes on in 8 bits.
     if picture.format.pixel != .Rgba8 && delay.saturating_mul(picture.data.len()) > 134_217_728 {
@@ -389,8 +395,9 @@ priv fn deliver_picture(
     }
     queue.pending.push(move picture)
     if queue.pending.len() > delay && queue.pending.try_remove(0) is .Some(ready) {
-        put_picture(mut frames, input.id.value, move ready)
+        return trade_picture(mut frames, input.id.value, move ready)
     }
+    .None
 }
 
 priv fn receive(
@@ -464,7 +471,9 @@ priv fn receive(
     if feed_sound(mut feed, mut block) is .Some(sound) { audio.push(move sound) }
     if !feed.video || freezes_slot(show, input) { return }
     if block.image.take() is .Some(picture) {
-        deliver_picture(mut feed.queue, mut frames, input, move picture)?
+        if deliver_picture(mut feed.queue, mut frames, input, move picture)? is .Some(old) {
+            freemix.live_source.Sources.recycle(feed.handle, std.mem.take(mut old.data))
+        }
     } else if feed.loss_slate && feed.status.fault is .Some(_) {
         feed.queue.pending.clear()
         clear_picture(mut frames, id.value)
@@ -589,6 +598,11 @@ pub layer MediaDriver.Connected: MediaDriver needs {
     freemix.presenter.Presenter, DisplayProbe, freemix.live_web.LiveWeb, std.sys.Fs, std.sys.Env, std.sys.Stdio, freemix.live_sink.Volume,
 } {
     fn relay_book() -> Option<freemix.capture_node.RelayBook> { freemix.capture_node.RelayGate.book() }
+    fn omt_place(name: str, now_ms: u64) -> freemix.network.OmtPlace {
+        // No input may be open yet, and only they are pumped every tick.
+        OmtPeers.pump_once(now_ms)
+        OmtPeers.place(name)
+    }
     fn relay_pair(node: freemix.capture_node.RelayPaired, replace: bool) fails { freemix.capture_node.RelayStoreError } {
         freemix.capture_node.RelayGate.pair(node, replace)?
     }
@@ -645,7 +659,10 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         follow_direct(live.direct, show, project)
         let (samples, blocks, delivered) = gather_sources(mut live, show, project, now_ms)
         begin_session(mut live, show)
-        if !live.direct.sources.is_empty() && live.session.log is .Some(log) { tick_direct(log, show.current_frame) }
+        if !live.direct.shown.is_empty() && live.session.log is .Some(log) {
+            tick_direct(log, show.current_frame)
+            show_direct(live.direct.shown, log, show.current_frame, live.frames)
+        }
         feed_iso(mut live.iso, show, project, live.frames, blocks, samples)
         if !live.omt.sends.is_empty() { omt_note_sound(mut live.omt, blocks) }
         // Copy only granted strips while the input blocks are still dry.
@@ -656,6 +673,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         follow_monitor(mut live, show)
         sync_patch(mut live.patch_output, show)
         advance_media(mut live, show, project, blocks.view_of())
+        if live.audio is .Some(mixer) && live.relay.is_some() { feed_relay_returns(mut live.relay, mixer, std.sys.Clock.now()) }
         PictureRenderer.advance_mixes(mut live.video, show, project, mut live.frames)
         if live.guests.is_some() { GuestStudio.send(mut live, show, project, now_ms) }
         if !project.multiviews.is_empty() {
@@ -674,9 +692,9 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         reconcile_displays(mut live, project)
         if live.key_fill.plan.is_some() {
             if live.audio is .Some(mixer) && live.meters.error.is_none() {
-                feed_key_fill(mut live.key_fill, mut live.video, show, project, live.frames, mixer.program(), now_ms)
+                feed_key_fill(mut live.key_fill, mut live.video, show, project, mut live.frames, mixer.program(), now_ms)
             } else {
-                feed_key_fill(mut live.key_fill, mut live.video, show, project, live.frames, [], now_ms)
+                feed_key_fill(mut live.key_fill, mut live.video, show, project, mut live.frames, [], now_ms)
             }
         }
         sync_virtual(mut live.virtual_cameras, project.settings.video.dims, show.frame_rate, now_ms)

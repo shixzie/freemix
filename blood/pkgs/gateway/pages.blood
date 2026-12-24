@@ -44,7 +44,7 @@ priv fn script_hash(text: str) -> str { " 'sha256-${std.enc.base64_str(std.crypt
 priv fn script_policy(paired: bool, path: str) -> str {
     let hashes = if paired { script_hash(PAIR_SCRIPT) } else { "" }
     let own = if path == "/tally" || std.text.starts_with(path, "/tally/") { freemix.webui.tally_page_script() }
-        else if path == "/titles" || path == "/titles/action" { PREVIEW_SCRIPT.clone() } else if path == ROOM { ROOM_SCRIPT.clone() } else { "" }
+        else if path == "/titles" || path == "/titles/action" { PREVIEW_SCRIPT.clone() } else if path == ROOM { ROOM_SCRIPT.clone() } else if path == SLIDES { SLIDES_SCRIPT.clone() } else if path == LISTEN { LISTEN_SCRIPT.clone() } else { "" }
     if !own.is_empty() { hashes.push(script_hash(own)) }
     if hashes.is_empty() { return "" }
     hashes.push(script_hash(GUIDE_SCRIPT))
@@ -84,6 +84,8 @@ priv fn title(path: str, es: bool) -> str {
         "/replay" => tr(es, "Replay", "Repetición"),
         "/titles" => tr(es, "Titles", "Títulos"),
         "/room" => tr(es, "Control room", "Sala de control"),
+        "/listen" => tr(es, "Intercom", "Intercomunicador"),
+        "/presenter" => tr(es, "Presenter", "Presentador"),
         "/mixer" | "/mixer/buses" => mixer_title(path, es),
         _ => tr(es, "Operator", "Operador"),
     }
@@ -117,12 +119,12 @@ priv fn marked_start_page(ca: bool, es: bool) -> http.Response {
     protect(document(200, es, heading, "", body), false).with_header("Referrer-Policy", "no-referrer")
 }
 
-priv fn problem(status: u16, es: bool, back: str = "/") -> http.Response {
+priv fn problem(status: u16, es: bool, back: str = "/", everyone: bool = false) -> http.Response {
     let msg = match status {
         401 => tr(es, "Check your token or sign in again.", "Comprueba tu token o vuelve a iniciar sesión."),
         403 => tr(es, "Access denied. Check your role and reload the page.", "Acceso denegado. Verifica tu rol y recarga la página."),
         410 => tr(es, "This pairing code was used or has expired. Ask for a new one.", "Este código de emparejamiento ya se usó o ha caducado. Pide uno nuevo."),
-        429 => tr(es, "Too many attempts. Wait a minute and try again.", "Demasiados intentos. Espera un minuto y vuelve a intentarlo."),
+        429 => if everyone { tr(es, "Too many codes were tried on this network. Wait a minute, or use the pairing link.", "Se han probado demasiados códigos en esta red. Espera un minuto o usa el enlace de emparejamiento.") } else { tr(es, "Too many attempts. Wait a minute and try again.", "Demasiados intentos. Espera un minuto y vuelve a intentarlo.") },
         409 => tr(es, "State conflict. Refresh and check the preview or output settings.", "Conflicto de estado. Actualiza y comprueba la vista previa o la configuración de salida."),
         503 => tr(es, "Service unavailable. Try again later.", "Servicio no disponible. Inténtalo más tarde."),
         _ => tr(es, "Request rejected. Check your selection.", "Solicitud rechazada. Comprueba tu selección."),
@@ -158,8 +160,8 @@ priv fn shell(ctx: Context, content: str, status: u16 = 200) -> http.Response {
     let es = ctx.es
     let heading = title(ctx.path, es)
     let out = "<a class='skip' data-guide='link.skip' href='#main'>${tr(es, "Skip to controls", "Ir a los controles")}</a><header><strong>FreeMix</strong><nav>"
-    for path in ["/room", "/operator", "/replay", "/titles", "/mixer", "/inputs", "/tally", "/status", "/whoami"] {
-        if (path == "/replay" || path == "/titles" || path == "/mixer" || path == ROOM) && !ctx.deck { continue }
+    for path in ["/room", "/operator", "/replay", "/titles", SLIDES, "/mixer", "/inputs", "/tally", "/listen", "/status", "/whoami"] {
+        if (path == "/replay" || path == "/titles" || path == "/mixer" || path == ROOM || path == SLIDES || path == LISTEN) && !ctx.deck { continue }
         // The page of buses is part of the mixer, not the linked page itself.
         let active = if path == ctx.path { "aria-current='page'" } else if path == "/mixer" && mixer_path(ctx.path) { "aria-current='true'" } else { "" }
         out.push("<a ${active} href='${esc(url(path, es, path == "/tally"))}'>${title(path, es)}</a>")
@@ -167,7 +169,7 @@ priv fn shell(ctx: Context, content: str, status: u16 = 200) -> http.Response {
     out.push("</nav><a lang='${tr(es, "es", "en")}' href='${esc(here(ctx, !es, ctx.live))}'>${tr(es, "Español", "English")}</a>${help_link(es, if ctx.live && !ctx.push { here(ctx, es, false) } else { "" })}<form method='post' action='${esc(url("/logout", es, false))}'>${hidden("csrf", ctx.csrf)}<button data-guide='session.out'>${tr(es, "Sign out", "Cerrar sesión")}</button></form></header>")
     out.push("<main id='main'><div class='row'><h1>${heading}</h1>")
     // The title page has its own links, which do not discard a draft.
-    if ctx.path != "/whoami" && ctx.path != "/titles" && ctx.path != ROOM && !ctx.push {
+    if ctx.path != "/whoami" && ctx.path != "/titles" && ctx.path != ROOM && ctx.path != SLIDES && ctx.path != LISTEN && !ctx.push {
         let label = if ctx.live { tr(es, "Pause updates", "Pausar actualizaciones") } else { tr(es, "Update every 3 s", "Actualizar cada 3 s") }
         out.push("<a data-guide='link.${if ctx.live { "pause" } else { "live" }}' href='${esc(here(ctx, es, !ctx.live))}'>${label}</a><a data-guide='link.refresh' href='${esc(here(ctx, es, ctx.live))}'>${tr(es, "Refresh", "Actualizar")}</a>")
     }

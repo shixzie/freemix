@@ -25,8 +25,8 @@ pub fn write_script_runs(root: str, bytes: [u8]) needs { std.sys.Fs } fails { Pe
     publish_private(script_runs_path(root), bytes)?
 }
 
-/// Adds whole lines. They are not flushed one by one: after a power cut the
-/// last ones may be missing.
+/// Adds whole lines and waits until the disk has them. The caller is a worker
+/// that gathers more lines meanwhile, so a slow disk gets fewer writes.
 pub fn append_script_log(root: str, text: str) needs { std.sys.Fs } fails { PersistenceError } {
     if text.is_empty() { return }
     require_bundle_root(root)?
@@ -41,6 +41,7 @@ pub fn append_script_log(root: str, text: str) needs { std.sys.Fs } fails { Pers
     }
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600) catch { e => fail fs_io_detail(path, e) }
     let wrote: Result<u64, std.sys.IoError> = try add_text(fd, text)
+    if wrote.is_ok() && (try std.sys.Fs.sync(fd, .Stable)) is .Err(e) { wrote = .Err(e) }
     std.sys.Fs.close_quiet(move fd)
     match wrote {
         .Ok(count) if count == text.len() => (),

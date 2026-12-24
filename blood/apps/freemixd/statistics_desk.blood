@@ -10,6 +10,10 @@ pub struct ShowFacts {
     pub encoders: Vec<freemix.daemon_statistics.EncoderCounters> = []
     /// Folders of recordings, the same order from one second to the next.
     pub volumes: Vec<str> = []
+    /// How well each input that delivers pictures keeps up.
+    pub inputs: Vec<freemix.daemon_statistics.InputPace> = []
+    /// With a timecode source: whole seconds without it, and jumps since it was chosen.
+    pub timecode: Option<(u64, u64)> = .None
 }
 
 /// Finished readings for the alert rules. `None` is not measured.
@@ -184,7 +188,11 @@ priv fn plain_subject(text: str) -> str {
     out
 }
 
-pub fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.daemon_statistics.ShowPace) -> Vec<freemix.protocol.StatisticsRow> {
+/// Rows that inputs leave to the network interfaces.
+priv const INTERFACE_ROOM: u64 = 8
+
+pub fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.daemon_statistics.ShowPace,
+    inputs: [freemix.daemon_statistics.InputPace] = [], timecode: Option<(u64, u64)> = .None) -> Vec<freemix.protocol.StatisticsRow> {
     let out: Vec<freemix.protocol.StatisticsRow> = [
         stat_row("cpu.system", "permille", h.system_permille), stat_row("cpu.process", "permille", h.process_permille),
         stat_row("cpu.cores", "count", .Value(h.cores)), stat_row("cpu.show_thread", "core_permille", h.show_thread_permille),
@@ -206,6 +214,10 @@ pub fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.da
         stat_row("show.jitter_p95", "microseconds", show.jitter_p95_us), stat_row("show.jitter_p99", "microseconds", show.jitter_p99_us),
         stat_row("show.late", "count", .Value(show.late)), stat_row("show.skipped", "count", .Value(show.skipped)),
     ].to_vec()
+    if timecode is .Some((free, jumps)) {
+        out.push(stat_row("timecode.running_free", "seconds", .Value(free)))
+        out.push(stat_row("timecode.jumps", "count", .Value(jumps)))
+    }
     for t in h.threads { out.push(stat_row("cpu.thread", "core_permille", t.permille, plain_subject("${t.name}.${t.id}"))) }
     for v in h.volumes {
         let name = "${v.volume + 1}"
@@ -215,6 +227,12 @@ pub fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.da
         out.push(stat_row("disk.written", "bytes_per_second", v.written_per_second, name))
         out.push(stat_row("disk.busy", "permille", v.busy_permille, name))
         out.push(stat_row("disk.full_in", "seconds", v.full_in_seconds, name))
+    }
+    // Named by number only: names and addresses belong to the project. Some room stays for the interfaces.
+    let room = (freemix.protocol.MAX_STATISTICS_ROWS - INTERFACE_ROOM).saturating_sub(out.len()) / 2
+    for p in freemix.daemon_statistics.shown_inputs(inputs, room) {
+        out.push(stat_row("input.ticks_without_picture", "count", .Value(p.without), "${p.input}"))
+        out.push(stat_row("input.ticks_without_picture_rate", "permille", p.share_permille, "${p.input}"))
     }
     for i in h.interfaces {
         if out.len() + 2 > freemix.protocol.MAX_STATISTICS_ROWS { break }
@@ -363,7 +381,7 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
 
     fn measure() {
         let began = std.sys.Clock.now()
-        let (thread, facts, pace) = board.with { b => (b.show_thread, ShowFacts { encoders: b.facts.encoders.clone(), volumes: b.facts.volumes.clone() }, b.pacer.clone()) }
+        let (thread, facts, pace) = board.with { b => (b.show_thread, ShowFacts { encoders: b.facts.encoders.clone(), volumes: b.facts.volumes.clone(), inputs: b.facts.inputs.clone(), timecode: b.facts.timecode }, b.pacer.clone()) }
         let show = pace.pace()
         let (host, report) = sampler.with { mut s =>
             s.host.follow(thread)
@@ -373,7 +391,7 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
         }
         let done = std.sys.Clock.now()
         let page = freemix.protocol.StatisticsPage {
-            at_ms: 0, cost_us: (done - began) / 1_000, rows: statistics_rows(host, show), encoders: encoder_rows(report.encoders),
+            at_ms: 0, cost_us: (done - began) / 1_000, rows: statistics_rows(host, show, facts.inputs, facts.timecode), encoders: encoder_rows(report.encoders),
             extra: freemix.protocol.ExtraEncodeRow { answer: report.extra.answer.token(), reason: report.extra.reason.token(),
                 cost_permille: report.extra.cost_permille.get(), idle_permille: report.extra.idle_permille.get(),
                 encoded_pixels_per_second: report.extra.encoded_pixels_per_second },

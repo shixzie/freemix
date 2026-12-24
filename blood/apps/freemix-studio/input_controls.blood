@@ -149,9 +149,9 @@ priv fn roster_summary(view: freemix.studio_admin.OutputView) -> str {
     text
 }
 
-/// New IDs follow the highest one, so a removed input's ID is not reused.
+/// New IDs follow the highest one ever used: the show refuses a removed input's ID.
 priv fn free_input_ids(view: freemix.studio_admin.OutputView, count: u64) -> Vec<u64> {
-    let top = 0u64
+    let top = view.top_input
     for row in view.catalogue { top = std.num.max(top, row.input.value) }
     let next = if top <= std.u64.MAX - count { top + 1 } else { 1u64 }
     let ids: Vec<u64> = []
@@ -229,7 +229,7 @@ priv fn import_plan(view: freemix.studio_admin.OutputView, files: str) -> Result
 /// Only the row and the rule are shown, never what the row says.
 priv fn input_list_edit(view: freemix.studio_admin.OutputView, text: str) -> Result<freemix.protocol.InputCommand, str> {
     let rows = freemix.routing.parse_input_list(text) catch { e => return .Err(e.message.clone()) }
-    match (try freemix.routing.place_input_list(rows, view.catalogue.view_of(), view.input_categories.view_of())) { .Ok(edit) => .Ok(edit), .Err(e) => .Err(e.message.clone()) }
+    match (try freemix.routing.place_input_list(rows, view.catalogue.view_of(), view.input_categories.view_of(), view.top_input)) { .Ok(edit) => .Ok(edit), .Err(e) => .Err(e.message.clone()) }
 }
 
 priv fn import_issue_text(issue: str) -> str {

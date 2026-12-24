@@ -120,8 +120,23 @@ priv fn settle_admissions(mut live: MediaState, show: freemix.engine.ShowState, 
     }
 }
 
+priv fn elsewhere_admissions(live: MediaState, show: freemix.engine.ShowState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for feed in live.omt.feeds {
+        if feed.fault != .Some(OMT_ELSEWHERE.clone()) { continue }
+        let .Some(i) = show.input_index(feed.id) else { continue }
+        for f in live.roster.admitted.set.feeds { if show.inputs[i].saved_kind == .Some(f.kind.clone()) && !out.contains(f.id) { out.push(f.id) } }
+    }
+    out
+}
+
 /// Every tick, before the media side looks at the inputs.
-priv fn follow_admissions(media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore) needs { Admissions } {
+priv fn follow_admissions(media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore, now_ms: u64) needs { Admissions, MediaDriver } {
+    if Admissions.enabled() {
+        for seek in Admissions.seek() { Admissions.placed(seek, MediaDriver.omt_place(seek.sender, now_ms), now_ms) }
+        // Said beside the admission as well as on the input.
+        Admissions.elsewhere(media.with { live => elsewhere_admissions(live, freemix.engine.authority_show_view(core.engine)) })
+    }
     let seen = media.with { live => live.roster.admitted.set.generation }
     let .Some(set) = Admissions.changed(seen) else { return }
     core.admit_sources(set.sources())

@@ -56,6 +56,7 @@ priv fn add_target(mut args: Vec<str>, spec: SinkSpec) fails { SinkError } {
             if spec.recording is .Some(_) {
                 // The parent commits complete fragments and writes a fresh
                 // per-file random access index. No child ever opens a path.
+                if spec.now_ms is .Some(ms) { add(mut args, ["-frag_duration", "${ms * 1000}"]) }
                 add(mut args, ["-movflags", "${MOVFLAGS}+skip_trailer", "-flush_packets", "1", "-f", "mp4", "pipe:1"])
                 return
             }
@@ -73,14 +74,10 @@ priv fn add_target(mut args: Vec<str>, spec: SinkSpec) fails { SinkError } {
             args.push(if container == .Mp4 { "seg-%05d.mp4" } else { "seg-%05d.mkv" })
             if wav { add_wav(mut args, "${dir}/audio.wav", spec.tracks.is_some()) }
         }
-        .Hls { seconds, window, .. } => {
-            let flags = if window == 0 { "independent_segments+omit_endlist+temp_file" } else {
-                "independent_segments+omit_endlist+temp_file+delete_segments"
-            }
-            add(mut args, ["-f", "hls", "-hls_time", "${seconds}", "-hls_list_size", "${window}", "-hls_flags", resumed_flags(flags, spec.resume)])
-            if spec.resume is .Some(r) { add(mut args, ["-start_number", "${resumed_start(r)}"]) }
-            if window == 0 { add(mut args, ["-hls_playlist_type", "event"]) }
-            add(mut args, ["-hls_segment_type", "mpegts", "-hls_segment_filename", "seg-%06d.ts", "index.m3u8"])
+        .Hls { seconds, .. } => {
+            add(mut args, ["-f", "hls", "-hls_time", "${seconds}", "-hls_list_size", "${HLS_NOTED}", "-hls_flags", HLS_FLAGS])
+            if spec.resume is .Some(r) { add(mut args, ["-start_number", "${r.next}"]) }
+            add(mut args, ["-hls_segment_type", "mpegts", "-hls_segment_filename", "seg-%06d.ts", HLS_NOTES])
         }
         .Cmaf { .. } => {
             add(mut args, [

@@ -679,6 +679,8 @@ pub struct SnapshotMessage {
     pub show_name: str,
     pub inputs: Vec<InputStatus>,
     pub input_categories: Vec<InputCategoryStatus> = [],
+    /// The highest input number the show ever used. A removed input's number is refused.
+    pub top_input: u64 = 0,
     pub outputs: Vec<OutputStatus>,
     pub desired_program: WireInputId,
     pub desired_preview: WireInputId,
@@ -1944,6 +1946,7 @@ pub enum ClientMessage {
     SurfaceDeskRequest(SurfaceDeskRequest)
     AdmissionRequest(AdmissionRequest)
     RelayDeskRequest(RelayDeskRequest)
+    PhoneRequest(PhoneRequest)
     GuestLobby(GuestLobbyRequest)
     Talkback(TalkbackRequest)
     AnimationRequest(AnimationRequest)
@@ -2016,6 +2019,7 @@ pub enum ServerMessage {
     SurfaceDesk(SurfaceDeskMessage)
     Admission(AdmissionMessage)
     RelayDesk(RelayDeskMessage)
+    Phones(PhoneMessage)
     GuestLobby(GuestLobbyMessage)
     Talkback(TalkbackMessage)
     Animation(AnimationMessage)

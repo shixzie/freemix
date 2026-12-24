@@ -1,15 +1,27 @@
-/// The sound part of SDP, both ways (RFC 3264): G.711 in either law and dialled digits (RFC 4733).
+/// The sound part of SDP, both ways (RFC 3264), with dialled digits (RFC 4733). G.711 is made and
+/// read here. Opus (RFC 7587) only passes through as whole frames, so it is offered and taken only
+/// when the application says that it has a codec: `SipConfig.codecs`.
 namespace freemix.sip
 
 priv const MAX_SDP_LINES: u64 = 200
 priv const MAX_SECTIONS: u64 = 16
-/// What we call `telephone-event` in our own offers.
+/// What we call these in our own offers.
 priv const DIGITS_TYPE: u8 = 101
+priv const OPUS_TYPE: u8 = 107
+priv const OPUS_DIGITS_TYPE: u8 = 102
+
+@derive(Copy, Eq, Show)
+pub enum SipCodec { Pcmu, Pcma, Opus }
+
+/// Ticks of the RTP clock in a second.
+pub fn SipCodec.clock(c: SipCodec) -> u64 { if c == .Opus { 48_000 } else { 8_000 } }
 
 /// The sound that was agreed.
 @derive(Copy, Eq, Show)
 pub struct SipMedia {
-    pub codec: freemix.network.PhoneCodec
+    pub codec: SipCodec
+    /// The payload type they gave the codec.
+    pub kind: u8
     /// Where their sound comes from and ours goes to.
     pub at: std.sys.SocketAddr
     pub digits: Option<u8>
@@ -22,9 +34,12 @@ pub struct SipMedia {
 @derive(Eq, Show)
 pub struct SipSound {
     /// In their order of preference.
-    pub codecs: Vec<freemix.network.PhoneCodec>
+    pub codecs: Vec<SipCodec>
     pub at: Option<std.sys.SocketAddr>
-    pub digits: Option<u8>
+    /// Their payload types for Opus, and for digits on the clock of G.711 and of Opus.
+    priv opus: Option<u8>
+    priv digits: Option<u8>
+    priv opus_digits: Option<u8>
     pub sends: bool
     pub hears: bool
     /// One `m=` line each: the kind, its protocol and its first format. One of them is taken.
@@ -32,29 +47,41 @@ pub struct SipSound {
     priv taken: u64
 }
 
-pub fn SipSound.parse(sdp: str) -> SipSound fails { freemix.network.SipError } {
+/// The dynamic type that an `a=rtpmap:` line gives to `name`.
+priv fn sdp_type_of(line: str, name: str) -> Option<u8> {
+    let line = std.text.trim(line)
+    if !line.starts_with("a=rtpmap:") || !std.text.ascii_lower_str(line).ends_with(name) { return .None }
+    let n = std.num.parse_u64(line[9..].clone().split(" ")[0]) catch { _ => return .None }
+    if n >= 96 && n < 128 { .Some(n.to_u8()) } else { .None }
+}
+
+pub fn SipSound.parse(sdp: str) -> SipSound fails { SipError } {
     let lines = sdp.split("\n")
-    if lines.len() > MAX_SDP_LINES { fail freemix.network.SipError.TooLarge }
-    let out = SipSound { codecs: [], at: .None, digits: .None, sends: true, hears: true, sections: [], taken: 0 }
+    if lines.len() > MAX_SDP_LINES { fail SipError.TooLarge }
+    let out = SipSound { codecs: [], at: .None, opus: .None, digits: .None, opus_digits: .None, sends: true, hears: true, sections: [], taken: 0 }
     let address = ""
     let port: u64 = 0
     let ours = false
     let way = "sendrecv"
     let formats: Vec<str> = []
+    // The names of the dynamic types come after the line that lists them.
+    let opus_kinds: Vec<str> = []
+    for raw in lines { if sdp_type_of(raw, " opus/48000/2") is .Some(n) { opus_kinds.push("${n}") } }
     for raw in lines {
         let line = std.text.trim(raw)
         if line.starts_with("m=") {
             let w: Vec<str> = line[2..].clone().split(" ").map { x => x.clone() }
-            if w.len() < 4 { fail freemix.network.SipError.Malformed }
-            if out.sections.len() >= MAX_SECTIONS { fail freemix.network.SipError.TooLarge }
+            if w.len() < 4 { fail SipError.Malformed }
+            if out.sections.len() >= MAX_SECTIONS { fail SipError.TooLarge }
             out.sections.push((w[0].clone(), w[2].clone(), w[3].clone()))
             ours = false
             if w[0] != "audio" || w[2] != "RTP/AVP" || !out.codecs.is_empty() { continue }
-            let at = std.num.parse_u64(w[1].split("/")[0]) catch { _ => fail freemix.network.SipError.Malformed }
+            let at = std.num.parse_u64(w[1].split("/")[0]) catch { _ => fail SipError.Malformed }
             if at == 0 || at > 65_535 { continue }
             for i in 3..w.len() {
-                let codec: freemix.network.PhoneCodec = match w[i] { "0" => .Pcmu, "8" => .Pcma, _ => continue }
+                let codec: SipCodec = match w[i] { "0" => .Pcmu, "8" => .Pcma, _ => if opus_kinds.contains(w[i]) { .Opus } else { continue } }
                 if !out.codecs.contains(codec) { out.codecs.push(codec) }
+                if codec == .Opus && out.opus is .None { out.opus = .Some((std.num.parse_u64(w[i]) catch { _ => continue }).to_u8()) }
             }
             if out.codecs.is_empty() { continue }
             ours = true
@@ -66,19 +93,18 @@ pub fn SipSound.parse(sdp: str) -> SipSound fails { freemix.network.SipError } {
             if ours || out.sections.is_empty() { address = std.text.trim(line[9..].clone()) }
         } else if ours || out.sections.is_empty() {
             if line == "a=sendrecv" || line == "a=sendonly" || line == "a=recvonly" || line == "a=inactive" { way = line[2..].clone() }
-            else if ours && line.starts_with("a=rtpmap:") && std.text.ascii_lower_str(line).ends_with(" telephone-event/8000") {
-                let kind = line[9..].clone().split(" ")[0].clone()
-                let n = std.num.parse_u64(kind) catch { _ => continue }
-                if n >= 96 && n < 128 && formats.contains(kind) { out.digits = .Some(n.to_u8()) }
+            else if ours {
+                if sdp_type_of(line, " telephone-event/8000") is .Some(n) && formats.contains("${n}") { out.digits = .Some(n) }
+                if sdp_type_of(line, " telephone-event/48000") is .Some(n) && formats.contains("${n}") { out.opus_digits = .Some(n) }
             }
         }
     }
-    if out.codecs.is_empty() { fail freemix.network.SipError.Unsupported }
+    if out.codecs.is_empty() { fail SipError.Unsupported }
     // The old way to say "on hold" is an address of zeros.
     let zero = address == "0.0.0.0" || address == "::"
     if !zero {
         out.at = sip_place(address, port.to_u16())
-        if out.at is .None { fail freemix.network.SipError.Unsupported }
+        if out.at is .None { fail SipError.Unsupported }
     }
     out.sends = way == "sendrecv" || way == "sendonly"
     out.hears = (way == "sendrecv" || way == "recvonly") && !zero
@@ -93,36 +119,53 @@ priv fn sdp_head(host: str, session: u64, version: u64) -> str {
     "v=0\r\no=- ${session} ${version} IN ${family} ${host}\r\ns=FreeMix\r\nc=IN ${family} ${host}\r\nt=0 0\r\n"
 }
 
-priv fn sdp_sound(port: u16, codecs: [freemix.network.PhoneCodec], digits: Option<u8>, way: str) -> str {
+/// Each codec with its payload type, then the digits: the type and its clock.
+priv fn sdp_sound(port: u16, codecs: [(SipCodec, u8)], digits: [(u8, u64)], way: str) -> str {
     let kinds = ""
     let maps = ""
-    for c in codecs {
-        kinds = "${kinds} ${c.payload_type()}"
-        maps = "${maps}a=rtpmap:${c.payload_type()} ${if c == .Pcmu { "PCMU" } else { "PCMA" }}/8000\r\n"
-    }
-    if digits is .Some(n) {
+    for (c, n) in codecs {
         kinds = "${kinds} ${n}"
-        maps = "${maps}a=rtpmap:${n} telephone-event/8000\r\na=fmtp:${n} 0-15\r\n"
+        maps = "${maps}a=rtpmap:${n} ${match c { .Pcmu => "PCMU/8000", .Pcma => "PCMA/8000", .Opus => "opus/48000/2" }}\r\n"
+        if c == .Opus { maps = "${maps}a=fmtp:${n} useinbandfec=1\r\n" }
+    }
+    for (n, clock) in digits {
+        kinds = "${kinds} ${n}"
+        maps = "${maps}a=rtpmap:${n} telephone-event/${clock}\r\na=fmtp:${n} 0-15\r\n"
     }
     "m=audio ${port} RTP/AVP${kinds}\r\n${maps}a=ptime:20\r\na=${way}\r\n"
 }
 
 /// Our own offer. `hears` is false while we hold the call: they still hear the studio.
-pub fn sip_offer(host: str, port: u16, session: u64, version: u64, codecs: [freemix.network.PhoneCodec], hears: bool) -> str {
-    "${sdp_head(host, session, version)}${sdp_sound(port, codecs, .Some(DIGITS_TYPE), way_text(true, hears))}"
+pub fn sip_offer(host: str, port: u16, session: u64, version: u64, codecs: [SipCodec], hears: bool) -> str {
+    let rows: Vec<(SipCodec, u8)> = []
+    for c in codecs { rows.push((c, match c { .Pcmu => 0, .Pcma => 8, .Opus => OPUS_TYPE })) }
+    let digits: Vec<(u8, u64)> = []
+    if codecs.any({ c => c == .Opus }) { digits.push((OPUS_DIGITS_TYPE, 48_000)) }
+    if codecs.any({ c => c != .Opus }) { digits.push((DIGITS_TYPE, 8_000)) }
+    "${sdp_head(host, session, version)}${sdp_sound(port, rows.view_of(), digits.view_of(), way_text(true, hears))}"
+}
+
+/// What sound in `codec` is sent as.
+pub fn SipSound.media(s: SipSound, codec: SipCodec, at: std.sys.SocketAddr) -> SipMedia {
+    let (kind, digits) = match codec { .Pcmu => (0u8, s.digits), .Pcma => (8u8, s.digits), .Opus => (s.opus ?? OPUS_TYPE, s.opus_digits) }
+    SipMedia { codec, kind, at, digits, sends: s.sends, hears: s.hears }
 }
 
 /// The first of their codecs that we take.
-pub fn SipSound.choose(s: SipSound, ours: [freemix.network.PhoneCodec]) -> Option<freemix.network.PhoneCodec> {
+pub fn SipSound.choose(s: SipSound, ours: [SipCodec]) -> Option<SipCodec> {
     for c in s.codecs { for o in ours { if c == o { return .Some(c) } } }
     .None
 }
 
-pub fn SipSound.answer(s: SipSound, host: str, port: u16, session: u64, version: u64, codec: freemix.network.PhoneCodec, hears: bool) -> str {
+pub fn SipSound.answer(s: SipSound, host: str, port: u16, session: u64, version: u64, codec: SipCodec, hears: bool) -> str {
     let out = sdp_head(host, session, version)
     for i in 0..s.sections.len() {
         let (kind, protocol, format) = s.sections[i]
-        out = if i == s.taken { "${out}${sdp_sound(port, [codec][..], s.digits, way_text(s.hears, s.sends && hears))}" }
+        out = if i == s.taken {
+            let agreed = s.media(codec, std.sys.SocketAddr.localhost(9))
+            let digits: Vec<(u8, u64)> = if agreed.digits is .Some(n) { [(n, codec.clock())] } else { [] }
+            "${out}${sdp_sound(port, [(codec, agreed.kind)][..], digits.view_of(), way_text(s.hears, s.sends && hears))}"
+        }
             // Declined, but every line has to be answered (RFC 3264 §6).
             else { "${out}m=${kind} 0 ${protocol} ${format}\r\n" }
     }

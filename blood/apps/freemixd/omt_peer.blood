@@ -46,6 +46,8 @@ pub service OmtPeers {
     fn tally(input: u64, preview: bool, program: bool)
     /// Connects one more input while the show runs. False when it cannot.
     fn admit(_grant: OmtInputGrant) -> bool { false }
+    /// Where a sender is by its discovery name.
+    fn place(_name: str) -> freemix.network.OmtPlace { .NoServer }
     /// Closes one input's connection until it is admitted again.
     fn revoke(input: u64)
     /// Whether any receiver wants pictures, then sound.
@@ -259,7 +261,11 @@ pub fn prepare_omt(
     native: Option<freemix.daemon_arguments.DaemonConfig>,
 ) -> OmtDesk needs { OmtPeers } fails { MediaError } {
     let desk = OmtDesk {}
-    if launch.is_empty() { return move desk }
+    if launch.is_empty() {
+        // Only the discovery server, for senders that are admitted by name.
+        if launch.discovery.is_some() { OmtPeers.start(launch) catch { _ => fail MediaError { message: "OMT settings were refused" } } }
+        return move desk
+    }
     check_omt_launch(launch, native, project)?
     for g in launch.inputs {
         let id = freemix.types.InputId { value: g.input }

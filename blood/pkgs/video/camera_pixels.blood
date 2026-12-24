@@ -1,0 +1,99 @@
+namespace freemix.video
+
+// Pictures of cameras as the show wants them: NV12 in Rec. 709, limited
+// range. USB cameras usually code with the matrix of Rec. 601, and some use
+// the full range; taken as they are, reds and greens would be visibly off.
+
+/// How the source codes its colour, and what it takes to change that, times 2^16.
+@derive(Copy, Eq, Show)
+pub struct CameraColor {
+    same: bool = true
+    floor: i64 = 16
+    m: [i64; 9] = [65536i64, 0, 0, 0, 65536, 0, 0, 0, 65536]
+}
+
+/// `bt709` false means Rec. 601.
+pub fn camera_color(bt709: bool, full: bool) -> CameraColor {
+    if bt709 && !full { return CameraColor {} }
+    // Rows of RGB to YCbCr with unit chroma. The source is inverted by its two known colours.
+    let (r, b): (f64, f64) = if bt709 { (0.2126, 0.0722) } else { (0.299, 0.114) }
+    let g = 1.0 - r - b
+    let (luma, chroma): (f64, f64) = if full { (255.0, 255.0) } else { (219.0, 224.0) }
+    let out: [i64; 9] = [0i64; 9]
+    for c in 0..3u64 {
+        // The colour that one unit of source Y, Cb or Cr stands for.
+        let y: f64 = if c == 0 { 1.0 / luma } else { 0.0 }
+        let cb: f64 = if c == 1 { 1.0 / chroma } else { 0.0 }
+        let cr: f64 = if c == 2 { 1.0 / chroma } else { 0.0 }
+        let red = y + 2.0 * (1.0 - r) * cr
+        let blue = y + 2.0 * (1.0 - b) * cb
+        let green = (y - r * red - b * blue) / g
+        let y9 = 0.2126 * red + 0.7152 * green + 0.0722 * blue
+        for (row, v) in [(0u64, y9 * 219.0), (1, (blue - y9) / 1.8556 * 224.0), (2, (red - y9) / 1.5748 * 224.0)] {
+            out[row * 3 + c] = std.f64.round(v * 65536.0).to_i64()
+        }
+    }
+    CameraColor { same: false, floor: if full { 0 } else { 16 }, m: out }
+}
+
+priv fn camera_byte(v: i64) -> u8 { if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() } }
+
+/// In place. The chroma of a pair serves all four of its pixels.
+pub fn camera_nv12_to_rec709(mut nv12: Vec<u8>, width: u64, height: u64, color: CameraColor) fails { VideoError } {
+    if width % 2 != 0 || height % 2 != 0 || nv12.len() != width * height * 3 / 2 {
+        fail VideoError.BufferLengthMismatch { expected: width * height * 3 / 2, actual: nv12.len() }
+    }
+    if color.same { return }
+    let m = color.m
+    let area = width * height
+    let half = 32768i64
+    for row in 0..height / 2 {
+        for col in 0..width / 2 {
+            let at = area + row * width + col * 2
+            let cb = nv12[at].to_i64() - 128
+            let cr = nv12[at + 1].to_i64() - 128
+            let lift = m[1] * cb + m[2] * cr + half + (16 << 16)
+            let top = row * 2 * width + col * 2
+            for p in [top, top + 1, top + width, top + width + 1] {
+                nv12[p] = camera_byte((m[0] * (nv12[p].to_i64() - color.floor) + lift) >> 16)
+            }
+            nv12[at] = camera_byte(((m[4] * cb + m[5] * cr + half) >> 16) + 128)
+            nv12[at + 1] = camera_byte(((m[7] * cb + m[8] * cr + half) >> 16) + 128)
+        }
+    }
+}
+
+/// Rows of `stride` bytes, Y0 Cb Y1 Cr. The chroma of two rows is averaged.
+pub fn camera_yuyv_to_nv12(data: [u8], width: u64, height: u64, stride: u64) -> Vec<u8> fails { VideoError } {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 || stride < width * 2 || data.len() < stride * (height - 1) + width * 2 {
+        fail VideoError.BufferLengthMismatch { expected: stride * height, actual: data.len() }
+    }
+    let out: Vec<u8> = Vec.filled(width * height * 3 / 2, 0u8)
+    let chroma = width * height
+    for row in 0..height / 2 {
+        let a = row * 2 * stride
+        let b = a + stride
+        let y = row * 2 * width
+        for col in 0..width / 2 {
+            let i = col * 4
+            out[y + col * 2] = data[a + i]
+            out[y + col * 2 + 1] = data[a + i + 2]
+            out[y + width + col * 2] = data[b + i]
+            out[y + width + col * 2 + 1] = data[b + i + 2]
+            out[chroma + row * width + col * 2] = ((data[a + i + 1].to_u64() + data[b + i + 1].to_u64() + 1) / 2).to_u8()
+            out[chroma + row * width + col * 2 + 1] = ((data[a + i + 3].to_u64() + data[b + i + 3].to_u64() + 1) / 2).to_u8()
+        }
+    }
+    out
+}
+
+/// One picture of a motion JPEG camera. Those often leave the Huffman tables out, and the standard ones apply.
+pub fn camera_jpeg_to_rgba(data: [u8], width: u64, height: u64) -> Vec<u8> fails { VideoError } {
+    let got = image.jpeg_decode_with(data, image.Caps { max_pixels: width * height }, image.JpegOptions {}) catch {
+        _ => fail VideoError.Decode { detail: "camera JPEG" }
+    }
+    if got.w.to_u64() != width || got.h.to_u64() != height { fail VideoError.Decode { detail: "camera JPEG of another size" } }
+    let out: Vec<u8> = []
+    std.mem.swap(mut out, mut got.pixels)
+    out
+}

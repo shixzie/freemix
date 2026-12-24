@@ -65,7 +65,10 @@ class Client:
 
     def agent_answer(self, good, d):
         if good: return OK, d
-        if d["code"] in ("unavailable", "connection_failed"): return UNSENT, d
+        if d["code"] in ("unavailable", "connection_failed", "session_limit"): return UNSENT, d
+        # The CLI takes a hang-up before the handshake for a refused token. A dying daemon hangs up too; one that
+        # lives on has refused a good token.
+        if d["code"] == "token_refused" and self.lane.dies(): return UNSENT, d
         return (UNKNOWN if d["unknown"] else NO), d
 
     def edit(self, method, args, base):
@@ -134,6 +137,10 @@ class Client:
                 note(outcome_unknown=1)
                 self.pending = op
                 return
+            elif d["code"] == "session_limit":
+                # Nothing was sent. Go on when there is room again: the daemon still has to die at work.
+                note(sessions_full=1)
+                time.sleep(0.1)
             else: return
 
 
@@ -235,6 +242,7 @@ class Remote(Client):
         code, out, err = self.run(*op.call)
         if code == 0: return OK, {"revision": str(json.loads(out)["revision"])}
         if code == 3: return UNKNOWN, {"code": err}
+        if "too many control sessions" in err: return UNSENT, {"code": "session_limit", "text": err}
         if re.search("show changed first|show is at revision|conflict", err): return NO, {"code": "revision_conflict", "text": err}
         return (UNSENT if re.search("connect|reach|closed|refused FREEMIX_CONTROL_TOKEN|did not answer", err) else NO), {"code": err}
 
@@ -347,6 +355,12 @@ class Lane:
 
     def tail(self):
         with open(self.log, errors="replace") as f: return f.read()[-900:]
+
+    def dies(self):
+        end = time.monotonic() + 1
+        while self.child.poll() is None and time.monotonic() < end: time.sleep(0.01)
+        if self.child.poll() is not None: note(hung_up_while_dying=1)
+        return self.child.poll() is not None
 
     def round(self, where, delay, faulty=False, rivals=False, fault=None, heal=None):
         """Edits, dies, starts again and is judged."""

@@ -57,8 +57,8 @@ priv struct Sink {
     log: str = ""
     preset: Option<str>
     hidden: Vec<str>
-    /// The playlist that a deliberate stop has to end.
-    playlist: Option<str> = .None
+    /// The playlist of an HLS output.
+    follow: Option<Follow> = .None
     outputs: Vec<Output>
     writer: Option<RecordWriter> = .None
     progress_read: u64 = 0
@@ -222,12 +222,23 @@ priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, spec: SinkSpec) ->
         .Ok(proc) => {
             let id = t.next
             t.next += 1
+            let follow = follow_new(spec)
+            if follow.take() is .Some(f) {
+                // A rendition that comes later has missed the same breaks as the others.
+                if f.ladder is .Some(place) && spec.resume is .None {
+                    for other in t.sinks {
+                        if other.ended { continue }
+                        if other.follow is .Some(o) && o.ladder == .Some(place.clone()) { f.list.cuts = std.num.max<u64>(f.list.cuts, follow_cuts(o)) }
+                    }
+                }
+                follow = .Some(move f)
+            }
             t.sinks.push(Sink {
                 id, directory_id, proc, frame_bytes: spec.frame_bytes(), num: spec.fps_num, den: spec.fps_den,
                 queue_frames: spec.queue_frames, channels: sink_audio_channels(spec.tracks), stall_ns: spec.stall_ms * NS_PER_MS,
                 drain_ns: spec.drain_ms * NS_PER_MS, progress_ns: std.sys.Clock.now(), preset,
                 hidden: hidden.values.clone(), outputs: made, writer: move writer, storage_backup: backup,
-                playlist: if spec.target is .Hls { dir: place, .. } { .Some("${place}/${HLS_LIST}") } else { .None },
+                follow: move follow,
             })
             SinkHandle { id, directory_id }
         }
@@ -426,7 +437,16 @@ priv fn read_movie(mut s: Sink, now: u64) -> bool
                 s.progress_ns = now
                 if !ok { end_child(mut s, .Storage)? }
             },
-            .Closed => return true,
+            .Closed => {
+                // The last interval has no key frame after it.
+                if s.failure is .None && s.writer.take() is .Some(w) {
+                    let _ = commit_pieces(mut w)
+                    s.committed_frames = w.frames
+                    s.output_bytes = w.bytes
+                    s.writer = .Some(move w)
+                }
+                return true
+            }
             .Blocked => return false,
         }
     }
@@ -470,7 +490,7 @@ priv fn settle(mut s: Sink, exit: freemix.process.ProcExit)
     s.log = clean_log(freemix.process.Processes.stderr(s.proc)?, s.hidden.view_of())
     freemix.process.Processes.release(s.proc)?
     s.ended = true
-    if s.closing && exit == (.Code { code: 0 }) && s.playlist is .Some(list) { end_playlist(list) }
+    finish_list(mut s, s.closing && exit == (.Code { code: 0 }))
     if s.failure is .None {
         if !s.closing || exit != (.Code { code: 0 }) {
             s.failure = .Some(.Exited { exit })
@@ -481,6 +501,12 @@ priv fn settle(mut s: Sink, exit: freemix.process.ProcExit)
     if s.writer is .Some(_) { finish_movie(mut s) } else { drop_empty(mut s.outputs) }
     drop_queue(mut s)
     remove_preset(mut s)
+}
+
+/// Only a deliberate stop says that the stream is over. An encoder that failed must not: its viewers would
+/// leave, and what comes next may go on where they are waiting.
+priv fn finish_list(mut s: Sink, over: bool) needs { std.sys.Fs } {
+    if s.follow.take() is .Some(f) { follow_hls(mut f, 0, true, over) }
 }
 
 priv fn end_child(mut s: Sink, reason: SinkFailure)
@@ -505,6 +531,10 @@ priv fn advance(mut s: Sink) needs { freemix.process.Processes, std.sys.Fs, std.
         } else { let _ = read_progress(mut s, now)? }
         settle(mut s, exit)?
         return
+    }
+    if s.follow.take() is .Some(f) {
+        follow_hls(mut f, now)
+        s.follow = .Some(move f)
     }
     if s.failure is .Some(_) { return }
     if s.stopping {
@@ -535,6 +565,7 @@ priv fn kill_sink(mut s: Sink, reason: SinkFailure) needs { freemix.process.Proc
     if (try freemix.process.Processes.stderr(s.proc)) is .Ok(tail) { s.log = clean_log(tail, s.hidden.view_of()) }
     if (try freemix.process.Processes.abort(s.proc)) is .Ok(_) {
         s.ended = true
+        finish_list(mut s, false)
         if s.writer is .Some(_) { finish_movie(mut s) } else { drop_empty(mut s.outputs) }
     }
 }
@@ -552,6 +583,23 @@ priv fn end_sinks(state: std.sync.Mutex<Table>) needs { freemix.process.Processe
 priv fn secret_dir_of(config: SinkConfig) -> str needs { std.sys.Env } {
     if config.secret_dir is .Some(dir) { return dir.clone() }
     std.path.trim_dir_in(.Posix, std.sys.temp_dir())
+}
+
+/// The first picture of a stream gives its segments their dates; all renditions share the ladder's.
+priv fn start_dates(mut t: Table, i: u64) needs { std.sys.Clock } {
+    let .Some(f) = t.sinks[i].follow else { return }
+    if f.epoch_ms is .Some(_) { return }
+    let place = f.ladder.clone()
+    let began = std.num.max<i64>(std.sys.Clock.wall().ns, 0).to_u64() / NS_PER_MS
+    if place is .Some(_) {
+        for other in t.sinks {
+            if !other.ended && other.follow is .Some(o) && o.ladder == place && o.epoch_ms is .Some(ms) { began = ms }
+        }
+    }
+    if t.sinks[i].follow.take() is .Some(mine) {
+        mine.epoch_ms = .Some(began)
+        t.sinks[i].follow = .Some(move mine)
+    }
 }
 
 /// Sinks live in this layer. Leaving its scope kills whatever still runs, so stop sinks and pump
@@ -574,6 +622,7 @@ pub layer Sinks.Live(move config: SinkConfig): Sinks
         let now = std.sys.Clock.now()
         state.with_try { mut t =>
             let i = index_of(t, handle)?
+            start_dates(mut t, i)
             push_tick(mut t.sinks[i], rgba, master, now)?
         }
     }

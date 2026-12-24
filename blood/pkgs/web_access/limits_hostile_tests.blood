@@ -1,0 +1,55 @@
+namespace freemix.web_access
+
+test "hostile: one guesser neither keeps another address out nor ends the pairing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { WebAccess.Live(open_web_access(.None)?) } {
+            WebAccess.publish(.Some(reach()))?
+            let codes = offer(.Operator)
+            let wrong = wrong_code(codes.code)
+            for _ in 0..5 { assert refusal(wrong, "10.0.0.66") == .Some(.Invalid) }
+            for _ in 0..50 { assert refusal(wrong, "10.0.0.66") is .Some(.RateLimited { everyone: false, .. }) }
+            // The right code does not help it either, but it does everybody else.
+            assert refusal(codes.code, "10.0.0.66") is .Some(.RateLimited { everyone: false, .. })
+            assert refusal(codes.code, "10.0.0.7") is .None
+            assert devices().len() == 1
+        }
+    }
+}
+
+test "hostile: guessers with many addresses meet one ceiling, which holds up neither the desk nor its link" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { WebAccess.Live(open_web_access(.None)?) } {
+            WebAccess.publish(.Some(reach()))?
+            let codes = offer(.Viewer)
+            let wrong = wrong_code(codes.code)
+            let heard: u64 = 0
+            for n in 0..2_000u64 {
+                match refusal(wrong, "10.${n / 250}.${n % 250}.9") {
+                    .Some(.Invalid) => heard += 1,
+                    .Some(.RateLimited { everyone, retry_after_s }) => assert everyone && retry_after_s <= 60,
+                    _ => assert false,
+                }
+            }
+            assert heard == ATTEMPTS_TOTAL
+            assert refusal(codes.code, "10.200.0.1") is .Some(.RateLimited { everyone: true, .. })
+            assert refusal(codes.link_code, "10.200.0.1") is .None
+            // The operator offers another, and its link works at once too, even for a guesser's address.
+            let next = offer(.Operator)
+            assert next.code.len() == 6
+            assert refusal(next.link_code, "10.0.0.9") is .None
+            assert refusal(next.link_code, "10.0.0.9") is .Some(.RateLimited { .. }) && devices().len() == 2
+        }
+    }
+}
+
+test "hostile: the log of guesses stays bounded, and an IPv6 network counts as one address" {
+    let log: Vec<Attempt> = []
+    let taken: u64 = 0
+    for n in 0..50_000u64 {
+        if admit_attempt(mut log, client_group("2001:db8:0:${n % 7}::${n % 5_000 + 1}"), n / 100) is .None { taken += 1 }
+        assert log.len() <= ATTEMPTS_TOTAL
+    }
+    assert taken == 7 * ATTEMPTS_PER_CLIENT
+    // After the window everything counts anew.
+    assert admit_attempt(mut log, client_group("2001:db8::1"), 70_000) is .None && log.len() == 1
+}

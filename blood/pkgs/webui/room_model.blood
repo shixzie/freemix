@@ -345,10 +345,10 @@ pub fn room_fader_at(millidb: i32) -> u64 { freemix.ui.fader_slider_permille(mil
 pub fn room_fader_gain(at: u64) -> i32 { freemix.ui.slider_permille_to_mdb(std.num.min(at, 1_000).to_u16()) }
 pub fn room_gain_text(millidb: i32) -> str { freemix.ui.format_gain_text(millidb) }
 
-/// The lines of Studio's statistics page, "en|es".
+/// The lines of Studio's statistics page: name and rest in English and Spanish, "en|es|en|es".
 pub fn room_statistics(rows: Vec<freemix.protocol.StatisticsRow>) -> Vec<str> {
     rows.map { row =>
-        let text = freemix.ui.station_row_text(row)
-        "${text.en}|${text.es}"
+        let (name, rest) = freemix.ui.station_row_parts(row)
+        "${name.en}|${name.es}|${rest.en}|${rest.es}"
     }
 }

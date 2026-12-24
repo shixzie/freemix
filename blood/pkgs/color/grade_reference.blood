@@ -316,7 +316,7 @@ priv fn rgb_to_hsv(rgb: color.Rgb) -> Option<(f32, f32, f32)> {
     let delta = maximum - minimum
     if delta <= 0.0 || maximum <= 0.0 { return Option.None }
     let sector = if maximum == r {
-        std.f32.rem_euclid((g - b) / delta, 6.0)
+        freemix.types.wrap_f32((g - b) / delta, 6.0)
     } else if maximum == g {
         (b - r) / delta + 2.0
     } else {
@@ -365,7 +365,7 @@ pub fn CompiledHue.apply(hue_curves: CompiledHue, rgb: color.Rgb) -> color.Rgb {
                 1.0 + std.f32.clamp(eval_luma_tweak(hue_curves.luma_vs_saturation, grade_luma(clamped)), -1.0, 1.0),
                 0.0,
             )
-            let shifted = std.f32.rem_euclid(hue + shift, 1.0)
+            let shifted = freemix.types.wrap_f32(hue + shift, 1.0)
             let new_hue = if shifted >= 1.0 { 0.0 } else { shifted }
             let new_sat = std.f32.clamp(saturation * hue_multiplier * luma_multiplier, 0.0, 1.0)
             hsv_to_rgb(new_hue, new_sat, value)

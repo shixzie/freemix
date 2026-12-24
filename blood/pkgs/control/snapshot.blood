@@ -447,6 +447,7 @@ pub fn snapshot_from_show(
         show_name: show.name.clone()
         inputs
         input_categories: public_categories(show)
+        top_input: freemix.engine.top_input_number(show)
         outputs: snapshot_outputs(show)
         desired_program: program.clone()
         desired_preview: preview.clone()

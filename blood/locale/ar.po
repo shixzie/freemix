@@ -885,6 +885,14 @@ msgctxt "cli.55ffce43c069"
 msgid "the daemon refused the browser status ({a}): {b}"
 msgstr "رفض الخادم حالة المتصفح ({a}): {b}"
 
+msgctxt "cli.7eabb1e4f75c"
+msgid "this freemix-cli speaks protocol {a} and the daemon {b}; nothing was changed, install both from the same release"
+msgstr "يستخدم freemix-cli هذا البروتوكول {a} ويستخدم الخادم {b}؛ لم يتغير شيء، ثبّت كليهما من الإصدار نفسه"
+
+msgctxt "cli.14913f18a87f"
+msgid "the daemon sent a record that cannot be read ({a})"
+msgstr "أرسل الخادم سجلاً لا يمكن قراءته ({a})"
+
 msgctxt "cli.1a636793652f"
 msgid "the daemon refused the control session"
 msgstr "رفض الخادم جلسة التحكم"
@@ -1381,9 +1389,37 @@ msgctxt "cli.8f4ac3691c3b"
 msgid "this input has no pages"
 msgstr "ليس لهذا المدخل صفحات"
 
-msgctxt "cli.987bec7b166f"
-msgid "--wasm applies to script create and script edit"
-msgstr "ينطبق --wasm على script create وscript edit"
+msgctxt "cli.b9929fdf4fc5"
+msgid "--wasm and --wat apply to script create and script edit"
+msgstr "ينطبق --wasm و--wat على script create وscript edit"
+
+msgctxt "cli.f2c975ec92e9"
+msgid "the WebAssembly module is over {a} bytes; nothing was sent"
+msgstr "تزيد وحدة WebAssembly على {a} بايت؛ لم يُرسل شيء"
+
+msgctxt "cli.889205e1bc33"
+msgid "the file is neither a WebAssembly module nor its text format; nothing was sent"
+msgstr "الملف ليس وحدة WebAssembly ولا صيغتها النصية؛ لم يُرسل شيء"
+
+msgctxt "cli.13d5ea3b8ede"
+msgid "line {a}, column {b} of the module: {why}; nothing was sent"
+msgstr "السطر {a}، العمود {b} من الوحدة: {why}؛ لم يُرسل شيء"
+
+msgctxt "cli.708232b4a36e"
+msgid "the script changed while its module was read; read it again"
+msgstr "تغيّر النص البرمجي أثناء قراءة وحدته؛ اقرأها من جديد"
+
+msgctxt "cli.cbb59b40a16e"
+msgid "the daemon sent a damaged module"
+msgstr "أرسل الخادم وحدة تالفة"
+
+msgctxt "cli.eab718d36ee6"
+msgid "the daemon did not send the whole module"
+msgstr "لم يرسل الخادم الوحدة كاملة"
+
+msgctxt "cli.d0ecd4624694"
+msgid "script {a} runs no WebAssembly module"
+msgstr "لا يشغّل النص البرمجي {a} أي وحدة WebAssembly"
 
 msgctxt "cli.2846fa0528eb"
 msgid "the module was not read; nothing was sent"
@@ -1980,6 +2016,10 @@ msgstr "تحتاج admit وrevoke وcheck وfiles إلى رمز Admin الخاص
 msgctxt "cli.41496df017b8"
 msgid "Whoever may edit inputs then uses it as often as wanted: input add ID NAME admission:ID, or input replace ID admission:ID."
 msgstr "يستخدمه بعد ذلك من يجوز له تعديل المدخلات كلما أراد: input add ID NAME admission:ID، أو input replace ID admission:ID."
+
+msgctxt "cli.cba0654e8135"
+msgid "omt sender=NAME looks the name up on the server of --omt-discovery once and keeps the address found there; the same name from elsewhere is refused later."
+msgstr "يبحث omt sender=NAME عن الاسم مرة واحدة في خادم --omt-discovery ويحفظ العنوان الذي يجده هناك؛ ويُرفض لاحقًا الاسم نفسه من مكان آخر."
 
 msgctxt "cli.97a7e018b335"
 msgid "files admits media inside a folder of --admission-folder; add one with input import ID~-~/PATH."
@@ -2649,13 +2689,205 @@ msgctxt "cli.2b1c00139e9d"
 msgid "the old pairing. The daemon needs --capture-relay with a file that names a private folder in `sealed`."
 msgstr "الإقران القديم. يحتاج الخادم إلى --capture-relay مع ملف يسمي مجلدًا خاصًا في `sealed`."
 
-msgctxt "cli.1bcfd84a02bf"
-msgid "record, stream, replay, history, station, pairing. Every write grant needs --project."
-msgstr "‏record, stream, replay, history, station, pairing. تحتاج كل منحة كتابة إلى --project."
-
 msgctxt "cli.6f60b5653a91"
 msgid "script:ID lets the session run and stop that one script, which it may not replace then."
 msgstr "يسمح script:ID للجلسة بتشغيل ذلك النص البرمجي وحده وإيقافه، ولا يجوز لها عندئذ استبداله."
+
+msgctxt "cli.a5780fa02e9e"
+msgid "The file may also be in the WebAssembly text format; --wat FILE is the same option. script wat ID prints that text."
+msgstr "يجوز أن يكون الملف بصيغة WebAssembly النصية أيضًا؛ والخيار --wat FILE مطابق له. ويطبع script wat ID ذلك النص."
+
+msgctxt "cli.8fcc8b9eee48"
+msgid "byte {a}: not a WebAssembly module: {why}"
+msgstr "البايت {a}: ليس وحدة WebAssembly: {why}"
+
+msgctxt "cli.081145816529"
+msgid "byte {a}: invalid WebAssembly: {why}"
+msgstr "البايت {a}: WebAssembly غير صالح: {why}"
+
+msgctxt "cli.b7b7957f4509"
+msgid "byte {a}: {why} is not supported"
+msgstr "البايت {a}: غير مدعوم: {why}"
+
+msgctxt "cli.c76e67829f4d"
+msgid "{why} is not supported"
+msgstr "غير مدعوم: {why}"
+
+msgctxt "cli.2f08a4ffd8b3"
+msgid "the module has too many {why}; the most is {b}"
+msgstr "في الوحدة عدد زائد من: {why}؛ والحد الأقصى {b}"
+
+msgctxt "cli.352df4755d44"
+msgid "the module exports no function run"
+msgstr "لا تصدّر الوحدة دالة باسم run"
+
+msgctxt "cli.fb905716e1af"
+msgid "{why}; it needs (func (export \"run\") ...)"
+msgstr "{why}؛ يلزمها (func (export \"run\") ...)"
+
+msgctxt "cli.4d2f12adaa4f"
+msgid "the exported function run must take and return nothing"
+msgstr "يجب ألا تأخذ الدالة المصدَّرة run شيئًا وألا تعيد شيئًا"
+
+msgctxt "cli.980dc4a6ae9a"
+msgid "freemix_v1 does not provide the import {a} as the module declares it"
+msgstr "لا يوفّر freemix_v1 الاستيراد {a} كما تعلنه الوحدة"
+
+msgctxt "cli.747348c92aa0"
+msgid "a script imports only from \"freemix_v1\", not from \"{a}\""
+msgstr "لا يستورد النص البرمجي إلا من \"freemix_v1\"، لا من \"{a}\""
+
+msgctxt "cli.909d26927584"
+msgid "freemix_v1 has only functions; declare memory and globals in the module itself"
+msgstr "لا يحتوي freemix_v1 إلا على دوال؛ أعلن الذاكرة والمتغيرات العامة في الوحدة نفسها"
+
+msgctxt "cli.7c0568a8f73c"
+msgid "{a} must be declared as {b}"
+msgstr "يجب إعلان {a} بالشكل {b}"
+
+msgctxt "cli.9dfb41a6ca6a"
+msgid "freemix_v1 has no function {a}; it has {b}"
+msgstr "لا توجد في freemix_v1 دالة {a}؛ وفيه {b}"
+
+msgctxt "cli.e90e34c158a9"
+msgid "expected {why}, found {b}"
+msgstr "المتوقع {why}، والموجود {b}"
+
+msgctxt "cli.5d9ec4501ed6"
+msgid "there is no instruction {a}"
+msgstr "لا توجد تعليمة {a}"
+
+msgctxt "cli.abde62d1e0b0"
+msgid "{a} is now written {b}"
+msgstr "يُكتب {a} الآن {b}"
+
+msgctxt "cli.3e4e3edc3652"
+msgid "{a} is out of range for {b}"
+msgstr "{a} خارج نطاق {b}"
+
+msgctxt "cli.8126d727614c"
+msgid "this ( is never closed"
+msgstr "هذا القوس ( لا يُغلق أبدًا"
+
+msgctxt "cli.50940daed57d"
+msgid "this ) closes nothing"
+msgstr "هذا القوس ) لا يغلق شيئًا"
+
+msgctxt "cli.4c57ab121d5b"
+msgid "this string has no closing quote"
+msgstr "تنقص هذا النص علامة الاقتباس الختامية"
+
+msgctxt "cli.d2572986efb0"
+msgid "an instruction"
+msgstr "تعليمة"
+
+msgctxt "cli.91fe33982ce7"
+msgid "an integer"
+msgstr "عدد صحيح"
+
+msgctxt "cli.d24f1fa16d12"
+msgid "a number"
+msgstr "عدد"
+
+msgctxt "cli.10fc24276ffe"
+msgid "a type: i32, i64, f32 or f64"
+msgstr "نوع: i32 أو i64 أو f32 أو f64"
+
+msgctxt "cli.ca4345874fb0"
+msgid "nothing behind the module"
+msgstr "لا شيء بعد الوحدة"
+
+msgctxt "cli.0f6daad27a1d"
+msgid "type mismatch"
+msgstr "الأنواع غير متطابقة"
+
+msgctxt "cli.81bacfd54b1f"
+msgid "unknown function"
+msgstr "دالة غير معروفة"
+
+msgctxt "cli.eb9f67eb09d8"
+msgid "unknown global"
+msgstr "متغير عام غير معروف"
+
+msgctxt "cli.c63d599b4623"
+msgid "unknown local"
+msgstr "متغير محلي غير معروف"
+
+msgctxt "cli.63a883936f2d"
+msgid "unknown memory"
+msgstr "ذاكرة غير معروفة"
+
+msgctxt "cli.cc44370f9cb2"
+msgid "unknown table"
+msgstr "جدول غير معروف"
+
+msgctxt "cli.0fb6c17f32d3"
+msgid "unknown type"
+msgstr "نوع غير معروف"
+
+msgctxt "cli.a2693e797433"
+msgid "unknown label"
+msgstr "وسم غير معروف"
+
+msgctxt "cli.c6320d929c5f"
+msgid "global is immutable"
+msgstr "المتغير العام غير قابل للتغيير"
+
+msgctxt "cli.3fa9759e4032"
+msgid "duplicate export name"
+msgstr "اسم تصدير مكرر"
+
+msgctxt "cli.801e2a06d5aa"
+msgid "constant expression required"
+msgstr "يلزم تعبير ثابت"
+
+msgctxt "cli.144c6a9777e2"
+msgid "reference types"
+msgstr "أنواع المراجع"
+
+msgctxt "cli.4cc500db62ed"
+msgid "threads"
+msgstr "الخيوط"
+
+msgctxt "cli.754ea8192334"
+msgid "exception handling"
+msgstr "معالجة الاستثناءات"
+
+msgctxt "cli.4f76b35955d6"
+msgid "garbage collection"
+msgstr "جمع المهملات"
+
+msgctxt "cli.edcdd92631ff"
+msgid "64-bit memory"
+msgstr "ذاكرة 64 بت"
+
+msgctxt "cli.6b26c7c36ba6"
+msgid "more than one memory"
+msgstr "أكثر من ذاكرة واحدة"
+
+msgctxt "cli.7d2d9011756f"
+msgid "more than one table"
+msgstr "أكثر من جدول واحد"
+
+msgctxt "cli.c3aa68f5ecc9"
+msgid "memory pages"
+msgstr "صفحات الذاكرة"
+
+msgctxt "cli.25db1d54c149"
+msgid "table elements"
+msgstr "عناصر الجدول"
+
+msgctxt "cli.5f8e258a6f7e"
+msgid "nested blocks"
+msgstr "الكتل المتداخلة"
+
+msgctxt "cli.238fa28a9497"
+msgid "instructions"
+msgstr "التعليمات"
+
+msgctxt "cli.277089d91c0b"
+msgid "bytes"
+msgstr "البايتات"
 
 msgctxt "cli.572cc261e006"
 msgid "--wasm FILE, or wasm:FILE, saves a WebAssembly module instead of text. It imports only freemix_v1, exports"
@@ -2721,9 +2953,9 @@ msgctxt "cli.d86b0427cbc0"
 msgid "stats and alerts list need viewer access, everything else operator. A counter this machine does not offer"
 msgstr "يحتاج stats وalerts list إلى صلاحية المشاهد، والباقي إلى المشغّل. العداد الذي لا يوفره هذا الجهاز"
 
-msgctxt "cli.2c4a3bd45f8c"
-msgid "says unavailable and why. Values are in the rule's own unit: shares from 0 to 1, bytes, seconds or a count."
-msgstr "يظهر غير متاح مع السبب. القيم بوحدة القاعدة نفسها: نسب من 0 إلى 1 أو بايتات أو ثوانٍ أو عدد."
+msgctxt "cli.a31d4f717f48"
+msgid "says unavailable and why. Values are in the rule's own unit: shares from 0 to 1, bytes, seconds, frames or a count."
+msgstr "يظهر غير متاح مع السبب. القيم بوحدة القاعدة نفسها: نسب من 0 إلى 1 أو بايتات أو ثوانٍ أو إطارات أو عدد."
 
 msgctxt "cli.3a58dc560bf3"
 msgid "Rules belong to this station. Without --alerts FILE at the daemon's launch, edits last until it ends."
@@ -2780,6 +3012,50 @@ msgstr "يسمح --keymap /FILE بقراءة مفاتيح لوحة التحكم 
 msgctxt "cli.d72dd3d9647d"
 msgid "BACK and LENGTH are frames. Only inputs launched with --live-delay keep a history."
 msgstr "‏BACK وLENGTH بالإطارات. لا يحتفظ بالسجل إلا المدخلات التي بدأت باستخدام --live-delay."
+
+msgctxt "cli.7e67680008e1"
+msgid "Phone calls of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):"
+msgstr "المكالمات الهاتفية لخادم قيد التشغيل (R = freemix-cli remote <127.0.0.1:PORT>):"
+
+msgctxt "cli.c6f912743d28"
+msgid "sip list needs viewer access, everything else operator. The daemon needs --sip-listen and an open guest lobby."
+msgstr "يحتاج sip list إلى صلاحية المشاهد، وما عداه إلى صلاحية المشغّل. يحتاج الخادم إلى --sip-listen وردهة ضيوف مفتوحة."
+
+msgctxt "cli.b4c15d6a94cd"
+msgid "answer lets a waiting caller into the show, on INPUT if you name one of the --guest-voice inputs. Everything"
+msgstr "يُدخل answer المتصل المنتظر إلى العرض، على INPUT إن سمّيت أحد مداخل --guest-voice. وكل"
+
+msgctxt "cli.1ca5aab519e5"
+msgid "that guests can do works for callers too. A held caller hears the show and is not heard."
+msgstr "ما يستطيعه الضيوف متاح للمتصلين أيضًا. المتصل الموضوع قيد الانتظار يسمع العرض ولا يُسمع."
+
+msgctxt "cli.a94716b7f3a2"
+msgid "TARGET is a number that the registrar knows, or sip:who@address inside --sip-allow."
+msgstr "‏TARGET رقم يعرفه المقسم، أو sip:who@address ضمن --sip-allow."
+
+msgctxt "cli.8f8178933576"
+msgid "Nobody vouches for the name and the number of a caller: they are what the caller's phone says."
+msgstr "لا أحد يضمن اسم المتصل ورقمه: فهما ما يقوله هاتفه."
+
+msgctxt "cli.8f719cae29d0"
+msgid "record, stream, replay, history, station, pairing, calls. Every write grant needs --project."
+msgstr "‏record, stream, replay, history, station, pairing, calls. تحتاج كل منحة كتابة إلى --project."
+
+msgctxt "cli.9b702eee332a"
+msgid "telephone keys are 0 to 9, *, # and A to D, at most 32"
+msgstr "مفاتيح الهاتف هي 0 إلى 9 و* و# وA إلى D، بحد أقصى 32"
+
+msgctxt "cli.d733b6ad52b9"
+msgid "sip takes no --expect or --repeat, and --key only with a change; it changes nothing in the project"
+msgstr "لا يقبل sip الخيارين --expect و--repeat، ولا يقبل --key إلا مع تغيير؛ فهو لا يغير شيئًا في المشروع"
+
+msgctxt "cli.f58161ff349b"
+msgid "a key is up to 96 letters, digits, dots, colons, underscores and hyphens"
+msgstr "المفتاح حتى 96 حرفًا أو رقمًا أو نقطة أو نقطتين رأسيتين أو شرطة سفلية أو شرطة"
+
+msgctxt "cli.0eafc79c147b"
+msgid "invalid phone request"
+msgstr "طلب مكالمات غير صالح"
 
 msgctxt "web.1cb0ba125f84"
 msgid "Information"
@@ -3372,6 +3648,10 @@ msgstr "الوصول مرفوض. تحقق من دورك وأعد تحميل ال
 msgctxt "web.b9e6d73225c5"
 msgid "This pairing code was used or has expired. Ask for a new one."
 msgstr "استُخدم رمز الإقران هذا أو انتهت صلاحيته. اطلب رمزًا جديدًا."
+
+msgctxt "web.e45bf9a645cb"
+msgid "Too many codes were tried on this network. Wait a minute, or use the pairing link."
+msgstr "جُرّبت رموز كثيرة جدًا على هذه الشبكة. انتظر دقيقة، أو استخدم رابط الإقران."
 
 msgctxt "web.6ebe0a5b5845"
 msgid "Too many attempts. Wait a minute and try again."
@@ -6380,3 +6660,446 @@ msgstr "يعمل هذا التثبيت، مع التحذيرات أعلاه."
 msgctxt "cli.9559f6766f93"
 msgid "This installation is in order."
 msgstr "هذا التثبيت سليم."
+
+msgctxt "cli.b828dc14ba8c"
+msgid "On Linux, listen runs the page=system keys while any program is in front. It needs freemix-desktop."
+msgstr "في لينكس، يشغّل listen مفاتيح page=system أيًّا كان البرنامج الظاهر. يحتاج إلى freemix-desktop."
+
+msgctxt "cli.d5ade1a6c1b3"
+msgid "listen needs --control 127.0.0.1:PORT, and at most one of --display :N and --portal"
+msgstr "يحتاج listen إلى --control 127.0.0.1:PORT وإلى واحد على الأكثر من --display :N و--portal"
+
+msgctxt "cli.01dfdc4e3253"
+msgid "the file has no system-wide key; set one with page=system"
+msgstr "لا يحتوي الملف على مفتاح عام للنظام؛ عيّن واحدًا بـ page=system"
+
+msgctxt "cli.101aaab756d1"
+msgid "at most 64 system-wide keys are possible"
+msgstr "يمكن استخدام 64 مفتاحًا عامًا على الأكثر"
+
+msgctxt "cli.5adeb9773f20"
+msgid "there is no desktop here; name one with --display :N or --portal"
+msgstr "لا يوجد سطح مكتب هنا؛ حدّد واحدًا بـ --display :N أو --portal"
+
+msgctxt "cli.93a24ea148ad"
+msgid "freemix-desktop cannot be started; it has to be in PATH"
+msgstr "تعذّر تشغيل freemix-desktop؛ يجب أن يكون في PATH"
+
+msgctxt "cli.4db0a21e05c3"
+msgid "the desktop gives no system-wide keys: {why}"
+msgstr "سطح المكتب لا يمنح مفاتيح عامة: {why}"
+
+msgctxt "web.06de6c3b0ec5"
+msgid "Counts the talk from now. Only this page sees it."
+msgstr "يحسب مدة الحديث من الآن. لا يظهر إلا في هذه الصفحة."
+
+msgctxt "web.a194a68a45d3"
+msgid "Elapsed"
+msgstr "المنقضي"
+
+msgctxt "web.0bab2f4a5b5d"
+msgid "First slide"
+msgstr "الشريحة الأولى"
+
+msgctxt "web.d27ec7229ac6"
+msgid "Go to slide"
+msgstr "الانتقال إلى الشريحة"
+
+msgctxt "web.364076b6d9f5"
+msgid "Goes back one slide. Also Page Up or the left arrow."
+msgstr "يرجع شريحة واحدة. يعمل أيضًا مفتاح Page Up أو السهم الأيسر."
+
+msgctxt "web.8306c87b04fa"
+msgid "Goes to the first slide."
+msgstr "ينتقل إلى الشريحة الأولى."
+
+msgctxt "web.4bfb98b9a93c"
+msgid "Goes to the last slide."
+msgstr "ينتقل إلى الشريحة الأخيرة."
+
+msgctxt "web.da404d59c9ff"
+msgid "Goes to the slide with the number typed beside it."
+msgstr "ينتقل إلى الشريحة ذات الرقم المكتوب بجانبه."
+
+msgctxt "web.4d15ece5a782"
+msgid "Last slide"
+msgstr "الشريحة الأخيرة"
+
+msgctxt "web.cdc93d1c8fe9"
+msgid "Next slide"
+msgstr "الشريحة التالية"
+
+msgctxt "web.fd05871fc4e3"
+msgid "No notes for this slide."
+msgstr "لا توجد ملاحظات لهذه الشريحة."
+
+msgctxt "web.8a7525b1492f"
+msgid "Notes"
+msgstr "الملاحظات"
+
+msgctxt "web.da901327bf93"
+msgid "Opens the presenter's page: slides, notes and a clock."
+msgstr "يفتح صفحة مقدّم العرض: الشرائح والملاحظات وساعة."
+
+msgctxt "web.5d5ee1577500"
+msgid "Presentation"
+msgstr "العرض التقديمي"
+
+msgctxt "web.9ef077a1231e"
+msgid "Presenter"
+msgstr "مقدّم العرض"
+
+msgctxt "web.bfb549220c60"
+msgid "Previous slide"
+msgstr "الشريحة السابقة"
+
+msgctxt "web.ff636fd10237"
+msgid "Restart clock"
+msgstr "إعادة تشغيل الساعة"
+
+msgctxt "web.45f8d371aeda"
+msgid "Slide number"
+msgstr "رقم الشريحة"
+
+msgctxt "web.735961dbe4f0"
+msgid "Slides and notes need an operator."
+msgstr "تتطلب الشرائح والملاحظات مشغّلًا."
+
+msgctxt "web.669552cbae94"
+msgid "The changed file is not on air:"
+msgstr "الملف المعدّل ليس على الهواء:"
+
+msgctxt "web.e95206bce73d"
+msgid "The clock starts now."
+msgstr "تبدأ الساعة الآن."
+
+msgctxt "web.c2c36747f16f"
+msgid "The clock starts with the first turn"
+msgstr "تبدأ الساعة مع أول تقليب"
+
+msgctxt "web.9ed608538508"
+msgid "The end"
+msgstr "النهاية"
+
+msgctxt "web.e7f12d910a76"
+msgid "The slide to go to, counted from 1."
+msgstr "الشريحة المطلوب الانتقال إليها، والعدّ من 1."
+
+msgctxt "web.0f9bc1cba6fe"
+msgid "The slides are not ready yet."
+msgstr "الشرائح ليست جاهزة بعد."
+
+msgctxt "web.27a415473b4a"
+msgid "The slideshow or presentation to follow and turn."
+msgstr "العرض الذي تتابعه وتقلّب شرائحه."
+
+msgctxt "web.b366ce2683fb"
+msgid "There is no slide yet."
+msgstr "لا توجد شريحة بعد."
+
+msgctxt "web.e78665fe6315"
+msgid "This input is no slideshow or presentation any more."
+msgstr "لم يعد هذا المدخل عرض شرائح أو عرضًا تقديميًا."
+
+msgctxt "web.e8d6f0d55aa0"
+msgid "This is the first slide."
+msgstr "هذه هي الشريحة الأولى."
+
+msgctxt "web.798eb2d843bb"
+msgid "This is the last slide."
+msgstr "هذه هي الشريحة الأخيرة."
+
+msgctxt "web.3c3c7403fa3b"
+msgid "This page needs scripts."
+msgstr "تحتاج هذه الصفحة إلى البرامج النصية."
+
+msgctxt "web.247f55b1f375"
+msgid "This show has no slideshow or presentation."
+msgstr "لا يحتوي هذا العمل على أي عرض شرائح أو عرض تقديمي."
+
+msgctxt "web.fd792ae48d11"
+msgid "This slide"
+msgstr "هذه الشريحة"
+
+msgctxt "web.cde308ebbdb7"
+msgid "This slide is on air already."
+msgstr "هذه الشريحة على الهواء بالفعل."
+
+msgctxt "web.eddd6d6030e2"
+msgid "Turns to the next slide. Also Page Down or the right arrow."
+msgstr "ينتقل إلى الشريحة التالية. يعمل أيضًا مفتاح Page Down أو السهم الأيمن."
+
+msgctxt "web.22a67f42eebf"
+msgid "Type the number of a slide of this presentation."
+msgstr "اكتب رقم شريحة من هذا العرض."
+
+msgctxt "web.40e44a7b6d13"
+msgid "the platform answered with {value}"
+msgstr "ردت المنصة بالرمز {value}"
+
+msgctxt "web.28d3650ee130"
+msgid "the platform refuses the key"
+msgstr "ترفض المنصة المفتاح"
+
+msgctxt "web.777739498f07"
+msgid "the key is missing"
+msgstr "المفتاح مفقود"
+
+msgctxt "web.2c419cbe186f"
+msgid "too many requests"
+msgstr "طلبات أكثر من اللازم"
+
+msgctxt "web.105be5270d63"
+msgid "the chat has ended"
+msgstr "انتهت الدردشة"
+
+msgctxt "web.ec257b203a73"
+msgid "it wanted to lead elsewhere"
+msgstr "أرادت التحويل إلى مكان آخر"
+
+msgctxt "web.a41b02489ba6"
+msgid "no answer in time"
+msgstr "لا رد في الوقت المحدد"
+
+msgctxt "web.e73bb3df1903"
+msgid "the secure connection failed"
+msgstr "فشل الاتصال الآمن"
+
+msgctxt "web.1c9dd1722f95"
+msgid "it cannot be reached"
+msgstr "تعذر الوصول إليها"
+
+msgctxt "web.6c6a5c2b99cc"
+msgid "the answer is too large"
+msgstr "الرد كبير جدًا"
+
+msgctxt "web.646e42be1279"
+msgid "the answer cannot be read"
+msgstr "تعذرت قراءة الرد"
+
+msgctxt "guest.460b3a7da007"
+msgid "Chat"
+msgstr "الدردشة"
+
+msgctxt "web.db5a26dc90e9"
+msgid "Timecode lost"
+msgstr "فُقد الرمز الزمني"
+
+msgctxt "web.295cbc74e915"
+msgid "Timecode jumped"
+msgstr "قفز الرمز الزمني"
+
+msgctxt "web.fd59aea7e944"
+msgid "Running on without timecode for"
+msgstr "يعمل دون رمز زمني منذ"
+
+msgctxt "web.ccb03762e797"
+msgid "Timecode jumps"
+msgstr "قفزات الرمز الزمني"
+
+msgctxt "web.8880d5f47697"
+msgid "Input stutters"
+msgstr "المدخل يتقطع"
+
+msgctxt "web.f8ef60565d24"
+msgid "Frames without a new picture, input"
+msgstr "إطارات بلا صورة جديدة، المدخل"
+
+msgctxt "web.c318507e98c5"
+msgid "Without a new picture in the last 10 s, input"
+msgstr "بلا صورة جديدة في آخر 10 ثوانٍ، المدخل"
+msgctxt "cli.36eaaaaa65fe"
+msgid "the LUT file was refused ({a}): {why}"
+msgstr "رُفض ملف LUT ‏({a}): {why}"
+
+msgctxt "cli.74916a8ce793"
+msgid "only lut import and lut remove take --expect or --key"
+msgstr "لا يقبل --expect أو --key إلا lut import وlut remove"
+
+msgctxt "cli.3c8afbed8bdf"
+msgid "a LUT needs a name of at most 128 bytes without spaces around it, and a file such as asset://looks/film.cube"
+msgstr "يحتاج LUT إلى اسم لا يتجاوز 128 بايت دون مسافات حوله، وإلى ملف مثل asset://looks/film.cube"
+
+msgctxt "cli.11a8a62db811"
+msgid "invalid LUT query"
+msgstr "استعلام LUT غير صالح"
+
+msgctxt "cli.379e793496a4"
+msgid "the daemon did not report its LUTs in time"
+msgstr "لم يرسل الخادم قائمة LUT في الوقت المحدد"
+
+msgctxt "cli.d439b75735de"
+msgid "the daemon answered another LUT query"
+msgstr "أجاب الخادم عن استعلام LUT آخر"
+
+msgctxt "cli.7e25440fcd1c"
+msgid "the LUTs changed meanwhile; try again"
+msgstr "تغيّرت ملفات LUT في الأثناء؛ حاول مرة أخرى"
+
+msgctxt "cli.9fe570b5edc6"
+msgid "the LUT file is too large"
+msgstr "ملف LUT كبير جدًا"
+
+msgctxt "cli.2f611942ff4e"
+msgid "the LUT file is larger than 16 MiB"
+msgstr "حجم ملف LUT أكبر من 16 MiB"
+
+msgctxt "cli.ae25ee950cb1"
+msgid "the LUT file has no LUT_1D_SIZE or LUT_3D_SIZE"
+msgstr "لا يحتوي ملف LUT على LUT_1D_SIZE أو LUT_3D_SIZE"
+
+msgctxt "cli.04009cd03684"
+msgid "line {a}: a 1D LUT has 2 to 65536 points"
+msgstr "السطر {a}: تتكون LUT أحادية البعد من 2 إلى 65536 نقطة"
+
+msgctxt "cli.5a40769d3d9c"
+msgid "line {a}: a 3D LUT has 2 to 65 points a side"
+msgstr "السطر {a}: تتكون LUT ثلاثية الأبعاد من 2 إلى 65 نقطة لكل ضلع"
+
+msgctxt "cli.1e1f2af1a9e5"
+msgid "line {a}: a keyword is repeated"
+msgstr "السطر {a}: كلمة مفتاحية مكررة"
+
+msgctxt "cli.43bab8a0edfb"
+msgid "line {a}: 1D and 3D together are not supported"
+msgstr "السطر {a}: لا يُدعم الجمع بين 1D و3D"
+
+msgctxt "cli.c0fa3b5c1083"
+msgid "line {a}: a keyword stands after the values"
+msgstr "السطر {a}: توجد كلمة مفتاحية بعد القيم"
+
+msgctxt "cli.6b0ecfdd4356"
+msgid "line {a}: values stand before the size"
+msgstr "السطر {a}: توجد قيم قبل الحجم"
+
+msgctxt "cli.8fbd11e4502c"
+msgid "line {a}: unknown keyword"
+msgstr "السطر {a}: كلمة مفتاحية غير معروفة"
+
+msgctxt "cli.d229ed012982"
+msgid "line {a}: expected three numbers"
+msgstr "السطر {a}: كان المتوقع ثلاثة أرقام"
+
+msgctxt "cli.2acdaa7c07ba"
+msgid "line {a}: the title is not in quotes"
+msgstr "السطر {a}: العنوان ليس بين علامتي اقتباس"
+
+msgctxt "cli.50223c43c1d1"
+msgid "line {a}: a number is out of range"
+msgstr "السطر {a}: رقم خارج النطاق"
+
+msgctxt "cli.c5a99259b008"
+msgid "line {a}: more than the {b} values of its size"
+msgstr "السطر {a}: قيم أكثر من {b} التي يحددها الحجم"
+
+msgctxt "cli.ff4b6a988ed6"
+msgid "line {a}: the domain needs its numbers"
+msgstr "السطر {a}: ينقص المجال أرقامه"
+
+msgctxt "cli.ac213a0f1549"
+msgid "the LUT file has {a} values and its size needs {b}"
+msgstr "يحتوي ملف LUT على {a} من القيم ويحتاج حجمه إلى {b}"
+
+msgctxt "cli.3a42b25bef76"
+msgid "DOMAIN_MIN must be below DOMAIN_MAX"
+msgstr "يجب أن يكون DOMAIN_MIN أقل من DOMAIN_MAX"
+
+msgctxt "cli.5670a2a3d9e6"
+msgid "the LUT file is not text"
+msgstr "ملف LUT ليس نصًا"
+
+msgctxt "cli.bd813a707bf1"
+msgid "the LUT file is a link; put the file itself among the project's assets"
+msgstr "ملف LUT رابط؛ ضع الملف نفسه بين موارد المشروع"
+
+msgctxt "cli.cba38802146d"
+msgid "the project could not keep a copy of the LUT"
+msgstr "تعذّر على المشروع حفظ نسخة من LUT"
+
+msgctxt "cli.4cb706a8b753"
+msgid "the show's LUTs would take more than 128 MiB of memory"
+msgstr "ستشغل ملفات LUT في العرض أكثر من 128 MiB من الذاكرة"
+
+msgctxt "cli.28d3f940c896"
+msgid "this file made the checker fail; it was not loaded"
+msgstr "تسبب هذا الملف في فشل الفاحص؛ لم يُحمَّل"
+
+msgctxt "cli.0e0ba47411eb"
+msgid "this file took the checker too long; it was not loaded"
+msgstr "استغرق فحص هذا الملف وقتًا طويلًا؛ لم يُحمَّل"
+
+msgctxt "cli.55bc08f78fd7"
+msgid "too many files are being checked; try again shortly"
+msgstr "يجري فحص ملفات كثيرة؛ حاول مرة أخرى بعد قليل"
+
+msgctxt "cli.da178f2de180"
+msgid "the checker could not be started; the file was not loaded"
+msgstr "تعذّر تشغيل الفاحص؛ لم يُحمَّل الملف"
+
+msgctxt "cli.3eec288ad147"
+msgid "LUTs of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):"
+msgstr "ملفات LUT في خادم يعمل (R = freemix-cli remote <127.0.0.1:PORT>):"
+
+msgctxt "cli.63d4b2a74a83"
+msgid "The show keeps a copy of a .cube file that lies among the project's assets. This needs graphics, operator or admin access."
+msgstr "يحتفظ العرض بنسخة من ملف .cube موجود بين موارد المشروع. يتطلب ذلك صلاحية graphics أو operator أو admin."
+
+msgctxt "cli.0eddb82f794c"
+msgid "No LUTs"
+msgstr "لا توجد ملفات LUT"
+
+msgctxt "web.c9abbd56f11a"
+msgid "You only hear this channel. Nobody hears you."
+msgstr "أنت تسمع هذه القناة فقط. لا أحد يسمعك."
+
+msgctxt "web.225d29f6201e"
+msgid "Listen"
+msgstr "استمع"
+
+msgctxt "web.b10fb966d720"
+msgid "Volume"
+msgstr "مستوى الصوت"
+
+msgctxt "web.a6a4578c70c5"
+msgid "No channel is open to pages."
+msgstr "لا توجد قناة مفتوحة للصفحات."
+
+msgctxt "web.9b04271a6add"
+msgid "This page needs scripts to play sound."
+msgstr "تحتاج هذه الصفحة إلى البرامج النصية لتشغيل الصوت."
+
+msgctxt "web.a03a252eabe2"
+msgid "Opens the intercom channels that you may listen to."
+msgstr "يفتح قنوات الاتصال الداخلي التي يمكنك الاستماع إليها."
+
+msgctxt "web.eba3258de212"
+msgid "The intercom channel that this page plays."
+msgstr "قناة الاتصال الداخلي التي تشغلها هذه الصفحة."
+
+msgctxt "web.19dc8577fbfd"
+msgid "Starts or stops the sound of the chosen channel on this device."
+msgstr "يبدأ صوت القناة المختارة على هذا الجهاز أو يوقفه."
+
+msgctxt "web.abc7e997f0a0"
+msgid "How loud this page is. It changes nothing for anybody else."
+msgstr "مستوى صوت هذه الصفحة. لا يغيّر شيئًا عند غيرك."
+
+msgctxt "web.49c4605816cf"
+msgid "Listening"
+msgstr "جارٍ الاستماع"
+
+msgctxt "web.8da25f24d02b"
+msgid "The channel is silent: the studio sends no sound."
+msgstr "القناة صامتة: لا يرسل الاستوديو صوتًا."
+
+msgctxt "web.5601584431ec"
+msgid "This channel is no longer open to pages."
+msgstr "لم تعد هذه القناة مفتوحة للصفحات."
+
+msgctxt "web.2d6d723c0f37"
+msgid "No connection. Trying again…"
+msgstr "لا يوجد اتصال. تجري إعادة المحاولة…"
+
+msgctxt "web.232cba90736c"
+msgid "Intercom"
+msgstr "الاتصال الداخلي"

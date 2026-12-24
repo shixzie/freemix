@@ -1,0 +1,62 @@
+namespace freemix.data
+
+test "hostile: 20000 damaged PostgreSQL sessions are read or refused inside their limits" {
+    let m = HzMeter { state: 0x5eed_0704 }
+    let real: Vec<Vec<u8>> = []
+    for text in [GOLD_PG_OK_0, GOLD_PG_OK_1, GOLD_PG_OK_2, GOLD_PG_OK_3, GOLD_PG_OK_4] { real.push(golden(text)) }
+    for round in 0..20_000u64 {
+        let hurt = [0u64, 1, 2, 3, 4, 4, 4, 4][hz_next(mut m, 8)]
+        let bent = hz_bend(mut m, real[hurt].view_of())
+        hz_begin(mut m)
+        let s = PgSession.new(pg_query(), false, PG_NONCE)
+        let whole = try {
+            for k in 0..5 {
+                let flight = if k == hurt { bent.clone() } else { real[k].clone() }
+                s.feed(flight.view_of())?
+                let _ = s.take()
+            }
+            s.table()? is .Some(_)
+        } catch { _ => false }
+        hz_end(mut m, whole, 4 * 1024 * 1024)
+    }
+    hz_done(m, 200, 18_000)
+}
+
+test "hostile: 20000 damaged chat and line streams are read or dropped, and what is kept stays bounded" {
+    let m = HzMeter { state: 0x5eed_0705 }
+    let words: [str] = ["", " ", ":", ";", "=", "@", "\\", "!", "\x03", "\x0312,", "\x04", "\x01ACTION ", "é", "\u{202E}", "\u{1F600}", "\r", "\n", "\n:"]
+    let samples: [str; 4] = ["@id=a;display-name=Zoë;emotes= :zoe!z@h PRIVMSG #show :Hi \x0304,02é all\r\n", ":zoe!z@h PRIVMSG #show :\x01ACTION waves\x01\r\n", "@target-msg-id=a :s CLEARMSG #show :x\r\nPING :é\r\n", "{\"text\":\"é\",\"n\":[1,{\"a\":2}]}\n"]
+    let lines = StreamLines {}
+    let c = IrcClient.new("relay", ["#show"], .None, 20)
+    for round in 0..20_000u64 {
+        let text = hz_text(mut m, samples[round % 4], words)
+        let bytes = std.bytes.of_str(text).view_of().to_vec()
+        if round % 4 == 0 { bytes = hz_bend(mut m, bytes.view_of()) }
+        hz_begin(mut m)
+        let ok = false
+        let now = round * 40
+        for line in lines.push(bytes.view_of()) {
+            if irc_line(line) is .Some(_) { ok = true }
+            if (try c.line(line, now)).is_err() { c = IrcClient.new("relay", ["#show"], .None, 20) }
+            c.rows.add_json(line, now)
+            c.rows.add_line(line, now)
+        }
+        let _ = c.take()
+        if round % 50 == 0 { let _ = c.rows.table() }
+        hz_end(mut m, ok, 4 * 1024 * 1024)
+        assert lines.buffer.len() <= MAX_STREAM_LINE_BYTES && c.rows.rows.len() <= 20
+    }
+    hz_done(m, 2_000, 20_000)
+}
+
+test "hostile: 10000 damaged SQLite files are read or refused inside their limits" {
+    let m = HzMeter { state: 0x5eed_0706 }
+    let image = golden(GOLD_SQLITE_UTF_8)
+    for _ in 0..10_000u64 {
+        let bytes = hz_bend(mut m, image.view_of())
+        hz_begin(mut m)
+        let ok = (try parse_sqlite(bytes, players(1_000))).is_ok()
+        hz_end(mut m, ok, 64 * 1024 * 1024)
+    }
+    hz_done(m, 100, 10_000)
+}

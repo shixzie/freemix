@@ -1,0 +1,226 @@
+namespace freemix_adapter_uvc
+
+// The daemon starts one of these for each camera that is granted to an input.
+// A driver that hangs or a cable that is pulled ends this process, not the
+// show; the daemon starts it again, and the camera comes back with its cable.
+
+priv const USAGE: str = "usage: freemix-adapter-uvc [--record] list
+       freemix-adapter-uvc [--record | --source-test FIFO] freemix-device-bridge 1"
+
+/// A named pipe of raw pictures in the agreed format: for trying out a show without a camera.
+priv struct TestPipe { fd: i32, held: Vec<u8> = [], count: u64 = 0, seen_ns: u64 }
+
+priv struct Job {
+    core: freemix.adapter.AdapterCore = freemix.adapter.AdapterCore {}
+    pipe: str = ""
+    fd: i32 = -1
+    input: u64 = 0
+    formats: Vec<freemix.io.CaptureFormat> = []
+    camera: Option<Camera> = .None
+    test_pipe: Option<TestPipe> = .None
+}
+
+/// A key is DEVICE/INPUT.
+pub fn split_key(key: str) -> Option<(str, u64)> {
+    let parts = key.split("/")
+    if parts.len() != 2 { return .None }
+    let n = std.num.parse_u64(parts[1]) catch { _ => return .None }
+    if n >= INPUTS || parts[1] != "${n}" { return .None }
+    .Some((parts[0].clone(), n))
+}
+
+priv fn caps(key: str, model: str, modes: Vec<freemix.io.BridgeMode>) -> freemix.io.BridgeCaps {
+    freemix.io.BridgeCaps { direction: .Capture, key: key.clone(), adapter: "freemix-adapter-uvc 1", model: if model.is_empty() { "camera" } else { model.clone() },
+        modes: modes.clone(), pixels: [.Nv12, .Bgra8, .Rgba8], references: [.Internal], alphas: [.Opaque] }
+}
+
+priv const TEST_SIZES: [(u64, u64); 4] = [(320, 180), (640, 360), (1280, 720), (1920, 1080)]
+priv const TEST_RATES: [(u64, u64); 6] = [(24, 1), (25, 1), (30, 1), (50, 1), (60, 1), (30_000, 1001)]
+
+priv fn Job.look(mut j: Job, direction: freemix.io.BridgeDirection, key: str) needs { freemix.devices.V4l2Door } fails { freemix.adapter.AdapterEnd } {
+    if direction != .Capture { fail .Refused(.Direction) }
+    let .Some((device, input)) = split_key(key) else { fail .Refused(.Identity) }
+    if !j.pipe.is_empty() {
+        let modes: Vec<freemix.io.BridgeMode> = []
+        for s in TEST_SIZES { for r in TEST_RATES {
+            modes.push(freemix.io.BridgeMode { width: s.0, height: s.1, rate: freemix.types.FrameRate { num: r.0, den: r.1 } })
+        } }
+        return j.core.describe(caps(key, "test pictures from a pipe", modes))?
+    }
+    let (found, denied) = cameras()
+    for node in found {
+        if node.device != device { continue }
+        j.fd = freemix.devices.V4l2Door.open(node.path) catch { std.os.Errno { code } => fail .Refused(refusal_of(code)) }
+        j.input = input
+        choose_input(j.fd, input)?
+        j.formats = offered(j.fd, node)
+        let modes = modes_of(j.formats)
+        if modes.is_empty() { fail .Refused(.Mode) }
+        return j.core.describe(caps(key, node.card, modes))?
+    }
+    fail .Refused(if denied { .Permission } else { .Missing })
+}
+
+priv fn Job.open(mut j: Job, config: freemix.io.BridgeConfig, now: u64) needs { freemix.devices.V4l2Door } fails { freemix.adapter.AdapterEnd } {
+    if j.pipe.is_empty() {
+        let .Some(f) = best_format(j.formats, config.mode) else { fail .Refused(.Mode) }
+        let fd = j.fd
+        // From here on the camera closes it.
+        j.fd = -1
+        j.camera = .Some(start(fd, j.input, f, config, now)?)
+    } else {
+        let fd = freemix.devices.V4l2Door.open(j.pipe) catch { std.os.Errno { code } => fail .Refused(refusal_of(code)) }
+        j.test_pipe = .Some(TestPipe { fd, seen_ns: now })
+    }
+    j.core.opened(now)?
+}
+
+priv fn Job.close(mut j: Job) needs { freemix.devices.V4l2Door } {
+    if j.camera.take() is .Some(c) {
+        let camera = c
+        camera.stop()
+    }
+    if j.test_pipe.take() is .Some(t) { freemix.devices.V4l2Door.close(t.fd) }
+    if j.fd >= 0 { freemix.devices.V4l2Door.close(j.fd) }
+    j.fd = -1
+}
+
+/// Takes what the device has. A picture that the daemon cannot take in time is given up before any work goes into it.
+priv fn Job.pictures(mut j: Job, now: u64) needs { freemix.devices.V4l2Door, freemix.devices.PipewireSys } fails { freemix.adapter.AdapterEnd } {
+    if !j.core.running() { return }
+    let .Some(config) = j.core.config else { return }
+    if j.camera.take() is .Some(held) {
+        let c = held
+        let result = try from_camera(mut j.core, mut c, now)
+        j.camera = .Some(c)
+        if result is .Err(e) { fail e }
+    }
+    if j.test_pipe.take() is .Some(held) {
+        let t = held
+        let result = try from_pipe(mut j.core, mut t, freemix.io.bridge_picture_bytes(config), now)
+        j.test_pipe = .Some(t)
+        if result is .Err(e) { fail e }
+    }
+}
+
+priv fn from_camera(mut core: freemix.adapter.AdapterCore, mut c: Camera, now: u64) needs { freemix.devices.V4l2Door } fails { freemix.adapter.AdapterEnd } {
+    let _ = c.look(now)
+    for _ in 0..BUFFERS {
+        let .Some((frame, data)) = c.next(now, core.peer.outbox.is_empty() && c.signal)? else { break }
+        let .Some(bytes) = data else {
+            if c.signal { core.status.dropped += 1 }
+            continue
+        }
+        let done = try c.picture(bytes)
+        match done {
+            .Ok(picture) => { let _ = core.capture(freemix.io.BridgeMedia { frame, picture, sound: [], timecode: .None })? },
+            .Err(_) => core.status.dropped += 1,
+        }
+    }
+    core.status.signal = c.look(now)
+}
+
+priv fn from_pipe(mut core: freemix.adapter.AdapterCore, mut t: TestPipe, whole: u64, now: u64) needs { freemix.devices.PipewireSys } fails { freemix.adapter.AdapterEnd } {
+    while core.peer.outbox.is_empty() {
+        let block: [u8; 65536] = [0u8; 65536]
+        let most = std.num.min<u64>(whole - t.held.len(), 65536)
+        let n = freemix.devices.pipewire_read(t.fd, mut block[0..most]) catch { _ => 0u64 }
+        t.held.push_bytes(block[0..n])
+        if n == 0 { break }
+        if t.held.len() < whole { continue }
+        let full: Vec<u8> = []
+        std.mem.swap(mut full, mut t.held)
+        let _ = core.capture(freemix.io.BridgeMedia { frame: t.count, picture: move full, sound: [], timecode: .None })?
+        t.count += 1
+        t.seen_ns = now
+    }
+    core.status.signal = t.count > 0 && now < t.seen_ns + SILENT_NS
+}
+
+priv fn Job.fd_of(j: Job) -> i32 {
+    if j.camera is .Some(c) { return c.fd }
+    if j.test_pipe is .Some(t) { return t.fd }
+    -1
+}
+
+priv fn Job.run(mut j: Job) needs { freemix.devices.V4l2Door, freemix.devices.PipewireSys, std.sys.Clock } fails { freemix.adapter.AdapterEnd } {
+    while true {
+        let rows = freemix.adapter.adapter_rows(j.core)
+        let fd = j.fd_of()
+        // A test pipe is only read when there is room, so that its writer keeps the time.
+        if fd >= 0 && (j.pipe.is_empty() || j.core.peer.outbox.is_empty()) { rows.push(freemix.devices.PipewireWait { fd }) }
+        freemix.devices.pipewire_wait(mut rows, 100) catch { _ => fail .Refused(.Device) }
+        if rows[1].closed { fail .Done }
+        let now = std.sys.Clock.now()
+        for task in j.core.tasks(now)? {
+            match task {
+                .Look { direction, key } => j.look(direction, key)?,
+                .Open(config) => j.open(config, now)?,
+                .Show(_) => fail .Protocol,
+                .Close => {
+                    j.close()
+                    j.core.stopped()?
+                    fail .Done
+                },
+            }
+        }
+        j.pictures(now)?
+        j.core.report(now)?
+        j.core.flush()?
+    }
+}
+
+priv fn serve(pipe: str) -> u8 needs { freemix.devices.V4l2Door, freemix.devices.PipewireSys, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    freemix.adapter.adapter_pipes()
+    let j = Job { pipe: pipe.clone() }
+    let result = try j.run()
+    j.close()
+    j.core.leave(if result is .Err(e) { e } else { .Done })
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${line}\n")) }
+
+/// One line for each mode of each input: the name for a grant, then what goes behind the comma.
+priv fn list() -> u8 needs { freemix.devices.V4l2Door, std.sys.Stdio } {
+    let (found, denied) = cameras()
+    for node in found {
+        let fd = freemix.devices.V4l2Door.open(node.path) catch { _ => continue }
+        say("${node.device}: ${node.card} (${node.driver}, ${node.path})")
+        let now = freemix.io.v4l2_body(freemix.io.V4L2_G_INPUT)
+        let _ = try freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_G_INPUT, mut now)
+        let input = std.bytes.load_u32_le(now, 0).to_u64()
+        for n in 0..input_count(fd) {
+            // Only the input in use can be asked without disturbing whoever uses the device.
+            if n != input { say("  ${node.device}/${n}"); continue }
+            for m in modes_of(offered(fd, node)) {
+                let rate = if m.rate.den == 1 { "${m.rate.num}" } else { "${m.rate.num}/${m.rate.den}" }
+                say("  ${node.device}/${n},${m.width}x${m.height}@${rate}:nv12")
+            }
+        }
+        freemix.devices.V4l2Door.close(fd)
+    }
+    if denied { std.sys.Stdio.eprintln("adapter: permission: some of /dev/video* may not be opened") }
+    if found.is_empty() { 5 } else { 0 }
+}
+
+priv fn job(args: [str], pipe: str) -> u8 needs { freemix.devices.V4l2Door, freemix.devices.PipewireSys, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    if args.len() == 1 && args[0] == "list" { return list() }
+    if args.len() == 2 && args[0] == "freemix-device-bridge" {
+        if args[1] != "${freemix.io.BRIDGE_VERSION}" { std.sys.Stdio.eprintln("adapter: version"); return 7 }
+        return serve(pipe)
+    }
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--version" { return freemix.adapter.adapter_version("freemix-adapter-uvc") }
+    provide { freemix.devices.PipewireSys, freemix.devices.V4l2Sys, std.os.Libc } {
+        provide { freemix.devices.V4l2Door.Kernel } {
+            if args.len() > 1 && args[0] == "--record" { return provide { freemix.devices.V4l2Door.Recorded } { job(args[1..], "") } }
+            if args.len() > 2 && args[0] == "--source-test" { return job(args[2..], args[1]) }
+            job(args, "")
+        }
+    }
+}

@@ -1,0 +1,31 @@
+namespace freemix.automation
+
+test "hostile: 20000 damaged messages of a control surface move only what its file allows" {
+    let m = HzMeter { state: 0x5eed_0404 }
+    let clean: Vec<u8> = [0x90, 106, 127, 0xE2, 0x7F, 0x7F, 0x90, 106, 0, 0x90, 17, 127, 0x90, 17, 0, 0xB0, 16, 0x02, 0xB0, 60, 0x41, 0x90, 94, 127, 0x90, 94, 0]
+    for profile in SURFACE_PROFILES {
+        let plan = pf_use(profile, 8, true, [7, 8])?.plan()?
+        let desk = SurfaceDesk.new(plan.layout)?
+        let knobs = SurfaceKnobs.new(plan)
+        let wheels = SurfaceWheels.new(plan)
+        let learner = SurfaceLearner.new()
+        desk.connection(0, .Some(1), 0)
+        knobs.connection(0, .Some(1))
+        wheels.connection(0, .Some(1))
+        let view = pf_view(-60_000)
+        for round in 0..20_000 / SURFACE_PROFILES.len() + 1 {
+            let bytes = hz_bend(mut m, clean.view_of())
+            hz_begin(mut m)
+            let now = round * 10
+            desk.receive(0, 1, bytes.view_of(), now)
+            knobs.receive(0, 1, bytes.view_of(), now)
+            wheels.receive(0, 1, bytes.view_of(), now)
+            learner.feed(bytes.view_of(), now)
+            view.frame += 1
+            let orders = desk.orders(view, now, round % 2 == 0).len() + knobs.orders(plan.layout, view, now, false, 8).len()
+            hz_end(mut m, orders > 0, 1024 * 1024)
+            assert orders <= 256 && learner.proposals().len() <= 16
+        }
+    }
+    hz_done(m, 100, 20_100)
+}

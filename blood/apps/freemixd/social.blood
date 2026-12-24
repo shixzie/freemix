@@ -53,7 +53,12 @@ priv struct ManifestSocialField { field: u64, source: str, max_chars: u64 = 280 
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct ManifestSocialTitle { input: u64, template: str, fields: Vec<ManifestSocialField> }
+priv struct ManifestSocialTitle {
+    input: u64
+    /// Left out for a title made in the designer: it has no template file.
+    template: str = ""
+    fields: Vec<ManifestSocialField>
+}
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -194,8 +199,8 @@ priv fn social_title(given: ManifestSocialTitle, taken: [freemix.types.InputId])
     if given.input == 0 { fail SocialManifestError.Title(.Input) }
     let input = freemix.types.InputId { value: given.input }
     for other in taken { if other == input { fail SocialManifestError.Title(.Taken) } }
-    if !feed_plain_text(given.template, freemix.model.MAX_INPUT_SOURCE_BYTES) ||
-        (try freemix.persistence.asset_uri_key(given.template)).is_err() { fail SocialManifestError.Title(.Template) }
+    if !given.template.is_empty() && (!feed_plain_text(given.template, freemix.model.MAX_INPUT_SOURCE_BYTES) ||
+        (try freemix.persistence.asset_uri_key(given.template)).is_err()) { fail SocialManifestError.Title(.Template) }
     let bad = SocialManifestError.Title(.Fields)
     if given.fields.is_empty() || given.fields.len() > 8 { fail bad }
     let mapping = freemix.social.TypedTitleMapping.new()

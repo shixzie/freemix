@@ -9,5 +9,6 @@ need ffmpeg ffprobe python3 curl
 need_binary freemixd
 need_binary freemix-cli
 . tools/e2e/url_server.sh
-python3 -B -u tools/e2e/replay_export.py || fail "replay_export: see above"
+. tools/e2e/otio.sh
+"$OTIO_PYTHON" -B -u tools/e2e/replay_export.py || fail "replay_export: see above"
 pass "replay_export"

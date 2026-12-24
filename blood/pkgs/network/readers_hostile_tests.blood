@@ -1,0 +1,46 @@
+namespace freemix.network
+
+test "hostile: 20000 damaged logs of an SRT child are counted within their own numbers" {
+    let m = HzMeter { state: 0x5eed_0109 }
+    let words: [str] = ["", "0", "-1", "18446744073709551615", "18446744073709551616", "N/A", "\n", "\r", "é", "total_size="]
+    let s = SrtReceiveStats.new()
+    let before: u64 = 0
+    for round in 0..20_000u64 {
+        let text = hz_text(mut m, "total_size=1048576\n[mpegts @ 0x1] [warning] corrupt input packet in stream é\nprogress=continue\n", words)
+        let bytes = std.bytes.of_str(text).view_of().to_vec()
+        if round % 3 == 0 { bytes = hz_bend(mut m, bytes.view_of()) }
+        hz_begin(mut m)
+        if round % 7 == 0 { s.restart() }
+        s.read(bytes.view_of(), hz_next(mut m, 3) * hz_next(mut m, 200))
+        s.sample(round * 700)
+        let _ = srt_error_text(std.text.from_utf8_lossy(bytes.view_of()))
+        hz_end(mut m, s.media_bytes > before, 256 * 1024)
+        assert s.media_bytes >= before
+        before = s.media_bytes
+    }
+    hz_done(m, 1, 20_000)
+}
+
+test "hostile: 12000 orders of a phone call that make no sense leave it in one of its states" {
+    let m = HzMeter { state: 0x5eed_010a }
+    let base = "INVITE sip:studio@10.0.0.5 SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.2;branch=z9hG4bK1\r\nFrom: \"Zoë\" <sip:zoe@10.0.0.2>;tag=1\r\nTo: <sip:studio@10.0.0.5>\r\nCall-ID: é1\r\nCSeq: 1 INVITE\r\nContact: <sip:zoe@10.0.0.2>\r\nContent-Length: 66\r\n\r\nv=0\r\ns=é\r\nc=IN IP4 10.0.0.2\r\nm=audio 6000 RTP/AVP 0\r\na=sendrecvé\r\n"
+    let words: [str] = ["", "0", "1", "2", "9", "11", "12", "é", "INVITE", "ACK", "BYE", "CANCEL", "OPTIONS", "\r\n", "\r\n\r\n", "a=inactive\r\n", ";", "<", ">"]
+    for round in 0..12_000u64 {
+        let raw = std.bytes.of_str(hz_text(mut m, base, words)).view_of().to_vec()
+        hz_begin(mut m)
+        let ok = false
+        if (try SipMessage.parse(raw.view_of())) is .Ok(first) {
+            ok = true
+            if (try SipCall.new(first, "10.0.0.5:5060", "10.0.0.5", 5062, "t", 9, 0)) is .Ok(c) {
+                let _ = c.accept(1, "10.0.0.2:5060")
+                for k in 0..4u64 {
+                    let next = std.bytes.of_str(hz_text(mut m, base, words)).view_of().to_vec()
+                    if (try SipMessage.parse(next.view_of())) is .Ok(one) { let _ = c.receive(2 + k, "10.0.0.2:5060", one) }
+                }
+                let _ = c.hang_up(9, "10.0.0.2:5060")
+            }
+        }
+        hz_end(mut m, ok, 1024 * 1024)
+    }
+    hz_done(m, 1_000, 12_000)
+}

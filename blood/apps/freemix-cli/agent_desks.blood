@@ -11,6 +11,7 @@ namespace freemix_cli_main
 priv fn agent_keyed(ask: freemix.protocol.ClientMessage, key: str) -> Option<freemix.protocol.ClientMessage> {
     let retry_key: Option<str> = .Some("agent-key-${freemix.persistence.sha256_text(key)}")
     match ask {
+        .PhoneRequest(r) => .Some(.PhoneRequest(freemix.protocol.PhoneRequest { key: retry_key, ..r.clone() })),
         .RelayDeskRequest(r) => .Some(.RelayDeskRequest(freemix.protocol.RelayDeskRequest { retry_key, ..r.clone() })),
         .StatisticsRequest(r) => .Some(.StatisticsRequest(freemix.protocol.StatisticsRequest { retry_key, ..r.clone() })),
         .HealthAlertRequest(r) => .Some(.HealthAlertRequest(freemix.protocol.HealthAlertRequest { retry_key, ..r.clone() })),
@@ -88,7 +89,7 @@ priv fn agent_desk_order(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.pr
 /// what a page or a recording holds.
 priv fn agent_destructive(spec: AgentSpec) -> bool {
     if !spec.write { return false }
-    if spec.path is "relay.approve" | "keys.set" | "history.undo" | "inputs.replaceSource" | "browser.action" { return true }
+    if spec.path is "relay.approve" | "keys.set" | "history.undo" | "sip.hangup" | "inputs.replaceSource" | "browser.action" { return true }
     let word = spec.path.split(".")[1].clone()
     for start in ["remove", "clear", "revoke", "reset", "delete", "unbind", "unplace", "replace", "close", "disc"] { if word.starts_with(start) { return true } }
     false

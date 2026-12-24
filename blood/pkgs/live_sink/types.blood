@@ -66,6 +66,8 @@ pub enum SinkTarget {
 pub struct RecordPlan {
     pub fallback: Option<str> = .None
     pub minimum_free: u64 = 536_870_912
+    /// Where replay finds the newest second before it is in the recording. See `freemix.record.now_file`. Needs `SinkSpec.now_ms`.
+    pub now_dir: Option<str> = .None
 }
 
 @derive(Eq, Show)
@@ -88,6 +90,9 @@ pub struct SinkSpec {
     pub audio_kbps: u64 = 160
     /// Segment and HLS durations are multiples of this.
     pub keyframe_s: u64 = 2
+    /// A recording's encoder looks hardly ahead and gives its pictures in pieces of this length.
+    /// The files still get one fragment for each key frame.
+    pub now_ms: Option<u64> = .None
     /// Whole pictures held while the encoder is behind. Past this a push repeats the last one.
     pub queue_frames: u64 = 8
     /// The encoder's cheapest preset, for a machine that has shown it cannot keep up. The same bit

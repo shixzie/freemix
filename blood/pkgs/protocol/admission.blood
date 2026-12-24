@@ -20,6 +20,10 @@ pub enum AdmissionSource {
     Login { file: str }
     /// A numeric address and port.
     Omt { address: str }
+    /// A sender by its discovery name. Whoever admits it leaves `address`
+    /// empty; the daemon fills in where it found the sender, and from then on
+    /// takes this name from there only.
+    OmtSender { sender: str, address: str }
     /// `microphone` may be empty.
     Camera { key: str, width: u32, height: u32, rate_num: u32, rate_den: u32, microphone: str }
     Sound { key: str }
@@ -31,7 +35,7 @@ pub enum AdmissionSource {
 
 pub fn AdmissionSource.token(s: AdmissionSource) -> str {
     match s {
-        .Network { .. } => "network", .Login { .. } => "login", .Omt { .. } => "omt", .Camera { .. } => "camera",
+        .Network { .. } => "network", .Login { .. } => "login", .Omt { .. } | .OmtSender { .. } => "omt", .Camera { .. } => "camera",
         .Sound { .. } => "sound", .Screen { .. } => "screen", .Files { .. } => "files",
     }
 }
@@ -111,6 +115,11 @@ pub fn AdmissionSource.validate(s: AdmissionSource) fails { WireError } {
         }
         .Login { file } => if !valid_import_path(file) { fail bad_admission("file") }
         .Omt { address } => admission_text(address, "address", 64)?
+        .OmtSender { sender, address } => {
+            admission_text(sender, "sender", 200)?
+            admission_text(address, "address", 64, true)?
+            if sender != sender.trim() { fail bad_admission("sender") }
+        }
         .Camera { key, width, height, rate_num, rate_den, microphone } => {
             admission_text(key, "key", MAX_INPUT_SOURCE_BYTES)?
             admission_text(microphone, "microphone", MAX_INPUT_SOURCE_BYTES, true)?
@@ -134,6 +143,7 @@ pub fn AdmissionRequest.validate(r: AdmissionRequest) fails { WireError } {
             admission_text(version, "version", 16)?
             admission_text(name, "name", MAX_ADMISSION_NAME)?
             source.validate()?
+            if source is .OmtSender { address, .. } && !address.is_empty() { fail bad_admission("address") }
         }
         .Revoke { version, admission } | .Check { version, admission } => {
             admission_text(version, "version", 16)?

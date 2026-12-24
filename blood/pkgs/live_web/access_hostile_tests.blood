@@ -1,0 +1,22 @@
+namespace freemix.live_web
+
+test "hostile: one address may fill empty seats but gives them up to others" {
+    let v = viewers_new()
+    let _ = viewers_set_access(mut v, on("", 4))
+    viewers_publish(mut v, root("/one"))
+    for i in 0..4u64 {
+        assert viewers_join(mut v, v4(66), "", .None, "h${i}", i).is_ok()
+        assert viewers_admit(mut v, .Some("h${i}"), 10 + i).is_ok()
+    }
+    assert viewers_join(mut v, v4(66), "", .None, "h9", 20) == .Err(.Full)
+    // A seat is taken only when the newcomer asks for the stream, and the oldest goes.
+    assert viewers_join(mut v, v4(1), "", .None, "a", 21) == .Ok("a") && viewers_count(v, 21) == 4
+    assert viewers_admit(mut v, .Some("a"), 22).is_ok() && viewers_count(v, 22) == 4
+    assert viewers_admit(mut v, .Some("h0"), 23) == .Err(.Full)
+    assert viewers_join(mut v, v4(2), "", .None, "b", 24).is_ok() && viewers_admit(mut v, .Some("b"), 25).is_ok()
+    // Two seats against one each: nobody is displaced any more, and nobody comes back at another's cost.
+    for i in 0..4u64 { let _ = viewers_admit(mut v, .Some("h${i}"), 30 + i) }
+    assert viewers_admit(mut v, .Some("a"), 40).is_ok() && viewers_admit(mut v, .Some("b"), 41).is_ok()
+    assert viewers_join(mut v, v4(3), "", .None, "c", 42).is_ok() && viewers_admit(mut v, .Some("c"), 43).is_ok()
+    assert viewers_join(mut v, v4(4), "", .None, "d", 44) == .Err(.Full)
+}

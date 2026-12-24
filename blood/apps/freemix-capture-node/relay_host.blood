@@ -20,6 +20,7 @@ priv struct RelayHost {
     shares: Vec<DesktopShare> = []
     desktop_due: u64 = 0
     coded: HostCoded = HostCoded {}
+    speaker: Option<Speaker> = .None
     retiring: Vec<u64> = []
     fault: Option<freemix.capture_node.RelayFault> = .None
     said: Vec<str> = []
@@ -76,7 +77,7 @@ priv fn relay_host_new(options: freemix.capture_node.RelayHostOptions, token: st
     let node = freemix.capture_node.RelayNode.new(freemix.capture_node.RelayNodeConfig {
         studio: options.studio.clone(), node_id: options.node_id.clone(), node_name: options.node_name.clone(),
         session_id: options.node_id.clone(), token: token.clone(),
-        pictures: options.pictures, picture_mbits: options.picture_mbits,
+        pictures: options.pictures, picture_mbits: options.picture_mbits, speaker: options.speaker.is_some(),
     }, [])?
     RelayHost { options: options.clone(), node: move node }
 }
@@ -339,9 +340,17 @@ priv fn host_feeds(mut h: RelayHost, now_ns: u64) -> bool
     busy
 }
 
+/// Plays what the studio sent since the last turn.
+priv fn host_speak(mut h: RelayHost, now_ns: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, freemix.process.Processes } {
+    let .Some(s) = h.speaker.take() else { return }
+    let blocks = h.node.take_heard()
+    if speaker_turn(mut s, mut h.retiring, blocks, now_ns) is .Some(text) { host_trouble(mut h, text) }
+    h.speaker = .Some(move s)
+}
+
 /// One turn, without waiting. True if there may be more to do right away.
 priv fn host_step(mut h: RelayHost, now_ns: u64) -> bool
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, freemix.process.Processes, ScreenAccess, Desktop, std.tasks.Tasks, freemix.capture_node.RelayLink } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, freemix.process.Processes, ScreenAccess, Desktop, std.tasks.Tasks, freemix.capture_node.RelayLink } {
     let before = h.node.status().sent_bytes
     host_reap(mut h.retiring)
     host_look(mut h, now_ns / 1_000_000)
@@ -356,6 +365,7 @@ priv fn host_step(mut h: RelayHost, now_ns: u64) -> bool
     host_quality(mut h, now_ns)
     h.node.pump(now_ns)
     host_events(mut h)
+    host_speak(mut h, now_ns)
     let status = h.node.status()
     if status.fault != h.fault {
         h.fault = status.fault
@@ -369,6 +379,7 @@ priv fn host_finish(mut h: RelayHost, now_ns: u64) needs { freemix.process.Proce
     h.node.stop(now_ns)
     for s in h.shares { Desktop.close(s.feed) }
     h.shares = []
+    if h.speaker.take() is .Some(s) { speaker_close(mut s, mut h.retiring) }
     host_forget(mut h.cameras, mut h.retiring, 0)
     host_forget(mut h.microphones, mut h.retiring, 0)
     host_forget(mut h.screens, mut h.retiring, 0)
@@ -379,7 +390,7 @@ priv fn host_finish(mut h: RelayHost, now_ns: u64) needs { freemix.process.Proce
 }
 
 priv fn relay_run(options: freemix.capture_node.RelayHostOptions) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, freemix.process.Processes, ScreenAccess,
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, freemix.process.Processes, ScreenAccess,
         Desktop, std.tasks.Tasks, freemix.capture_node.RelayLink } {
     // Sealed, the studio knows this machine by its key.
     let token: str = ""
@@ -396,6 +407,13 @@ priv fn relay_run(options: freemix.capture_node.RelayHostOptions) -> u8
     if (!options.cameras.is_empty() && h.camera.is_none()) || (options.screens.len() + options.windows.len() > 0 && h.screen.is_none() && !Desktop.on()) {
         host_say("a helper must be an executable file that other users cannot change")
         return 2
+    }
+    if options.speaker is .Some(sink) {
+        let .Some(program) = host_program(options.speaker_player ?? "") else {
+            host_say("the speaker's player must be an executable file that other users cannot change")
+            return 2
+        }
+        h.speaker = .Some(Speaker { sink: sink.clone(), program: move program })
     }
     let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch {
         _ => {
@@ -440,7 +458,7 @@ priv fn relay_show_code(key_dir: str, fresh: bool) -> u8 needs { std.sys.Fs, std
 
 /// Loopback in the clear with a token, or sealed for exactly one studio.
 priv fn relay_run_linked(options: freemix.capture_node.RelayHostOptions) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals,
         freemix.process.Processes, ScreenAccess, Desktop, std.tasks.Tasks } {
     let .Some(seal) = options.seal else {
         return provide { freemix.capture_node.RelaySeal.Nothing } {

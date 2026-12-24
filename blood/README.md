@@ -1,7 +1,7 @@
 # FreeMix — Pure Blood Workspace
 
 This directory is the pure-Blood rewrite of FreeMix: a live production system targeting the
-vMix 29 Pro/Max feature surface, frozen at protocol **2.197** and project/preset schema
+vMix 29 Pro/Max feature surface, frozen at protocol **2.198** and project/preset schema
 **118** (exact current versions, no legacy migrations). Everything here is Blood `0.0.19`
 (Anomaly, pre-alpha). **No Cargo, rustc, or Rust builds/tests are used**; the original Rust
 tree at the repository root is read-only domain reference only.

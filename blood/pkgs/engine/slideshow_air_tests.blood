@@ -15,9 +15,40 @@ test "presentation input: a slideshow takes new pages on air, and no other sourc
     let next = ok(air, .Catalogue { edit: .Replace { input: input5(), source: sa_pages("b") } }).show
     assert input_on_air(next, input5()) && next.inputs[i].frozen && next.inputs[i].generation != air.inputs[i].generation
     assert next.inputs[i].saved_kind is .Some(.Slideshow { config }) && std.json.encode(config).contains("b-2.png")
-    let _ = ok(next, .Undo { expected_edit: .None })
+    let back = ok(next, .Undo { expected_edit: .None }).show
+    assert input_on_air(back, input5()) && back.inputs[i].saved_kind == air.inputs[i].saved_kind && back.inputs[i].frozen
+    // A new generation, so the running show takes the old pages over like any others.
+    assert back.inputs[i].generation != next.inputs[i].generation
     // Leaving the slideshow, or coming to one, is another source: off air only.
     let _ = refused(air, .Catalogue { edit: .Replace { input: input5(), source: .Generator {} } })
     let other = ok(ok(ShowState.demo(), .Catalogue { edit: .Create { input: input5(), name: "Bars", source: .Generator {} } }).show, .SelectPreview { input: input5() }).show
     let _ = refused(ok(other, .Cut).show, .Catalogue { edit: .Replace { input: input5(), source: sa_pages("a") } })
+}
+
+test "presentation input: only a slideshow for a slideshow passes on air, whatever the two sources are" {
+    let kinds: Vec<freemix.model.InputKind> = [
+        .Color, .Media { asset_uri: "asset://a.mp4", playback: freemix.model.MediaPlaybackSettings {} }, .Device { stable_key: "cam", capture: freemix.model.CaptureConfig {} }
+        .NetworkStream { config: std.Default.default() }, .SystemAudio { config: std.Default.default() }, .Image { config: std.Default.default() }
+        .Document { document: std.Default.default() }, .ScreenCapture { config: std.Default.default() }, .Scene {}
+        .Simulated { video_format: freemix.model.SimulatedVideoFormat {} }, .Alias {}, .MixFeed(.Program), .Title { title: freemix.model.TitleInput {} }, .Replay
+        .Browser { browser: std.Default.default() }
+    ]
+    let made = ok(ShowState.demo(), .Catalogue { edit: .Create { input: input5(), name: "Deck", source: sa_pages("a") } }).show
+    let air = ok(ok(made, .SelectPreview { input: input5() }).show, .Cut).show
+    let i = air.input_index(input5()) ?? 0
+    for kind in kinds {
+        let other = air.clone()
+        other.inputs[i].source = source_from_kind(kind)
+        other.inputs[i].saved_kind = .Some(kind.clone())
+        let out = refused(other, .Catalogue { edit: .Replace { input: input5(), source: sa_pages("b") } })
+        assert out.rejection is .Some(why) && why.message.contains("off air")
+    }
+    let targets: Vec<freemix.model.InputSourceSpec> = [
+        .Generator {}, .Media { asset_uri: "asset://a.mp4" }, .MixFeed { feed: .Program }
+        .Image { config: freemix.model.ImageInputConfig { asset_uri: "asset://a.png" } }
+    ]
+    for source in targets { let _ = refused(air, .Catalogue { edit: .Replace { input: input5(), source: source.clone() } }) }
+    // A locked input keeps its pages.
+    air.inputs[i].locked = true
+    let _ = refused(air, .Catalogue { edit: .Replace { input: input5(), source: sa_pages("b") } })
 }

@@ -361,3 +361,84 @@ test "a loopback stream drops old ticks, reports its loss and reconnects" {
         freemix.process.Processes.abort(second)?
     } } }
 }
+
+test "a live source's pipe holds part of a picture, a file's a mebibyte" {
+    assert picture_pipe(true, 1920 * 1080 * 4) == PICTURE_PIPE && picture_pipe(true, 1280 * 720 * 4) == 921_600
+    assert picture_pipe(true, 160 * 90 * 4) == 65_536 && picture_pipe(true, 0) == 65_536
+    assert picture_pipe(false, 160 * 90 * 4) == PICTURE_PIPE
+}
+
+test "a picture that stops halfway in used memory is never handed over" {
+    provide { Host } { provide { freemix.process.Processes.Posix } {
+        let size = frame_bytes(SourceSpec { input: .Url("srt://127.0.0.1:9000"), video: .Some(SMALL) })
+        for short in [false, true] {
+            // One whole picture of zeros and half of another.
+            let child = spawn("/bin/sh", ["-c", "head -c ${size + size / 2} /dev/zero"], true, false)?
+            let s = Source { id: 1, spec: SourceSpec { input: .Url("srt://127.0.0.1:9000"), video: .Some(SMALL) }, repeat: false, paused: false,
+                stage: .Running, probes: Map.new(), video_on: true, video_done: false, short }
+            for _ in 0..3 {
+                let used: Vec<u8> = Vec.zeroed_u8(size)
+                for i in 0..size { used[i] = 0xEE }
+                keep_buffer(mut s, move used)
+            }
+            assert s.spare.len() == 3
+            for _ in 0..2000 {
+                let _ = read_video(mut s, child, 1)?
+                if s.video_done { break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            assert s.video_done && s.filled == size / 2 && s.frames.len() == 1 && s.spare.len() == 1
+            let first = read_tick(mut s, 0)?
+            let whole = if first.image.take() is .Some(f) { f.data.len() == size && !(f.data.any { b => b != 0 }) } else { false }
+            assert first.state == .Playing && whole
+            assert read_tick(mut s, 0)?.image.is_none()
+            freemix.process.Processes.abort(child)?
+        }
+    } }
+}
+
+test "used picture memory is kept within the source's own room and only in its size" {
+    let s = Source { id: 1, spec: SourceSpec { input: .Url("srt://127.0.0.1:9000"), video: .Some(SMALL), buffer_frames: 3 }, repeat: false, paused: false, probes: Map.new() }
+    let size = run_bytes(s)
+    keep_buffer(mut s, Vec.zeroed_u8(size - 1))
+    keep_buffer(mut s, [])
+    assert s.spare.is_empty()
+    s.frames.push(Vec.zeroed_u8(size))
+    for _ in 0..5 { keep_buffer(mut s, Vec.zeroed_u8(size)) }
+    assert s.spare.len() == 2
+    assert take_buffer(mut s, size).len() == size && s.spare.len() == 1
+    // Another size, as after a change of depth, finds nothing to reuse.
+    assert take_buffer(mut s, size * 2).len() == size * 2 && s.spare.is_empty()
+    keep_buffer(mut s, Vec.zeroed_u8(size))
+    flush(mut s)
+    assert s.spare.is_empty()
+}
+
+test "a clip looks the same whether or not its pictures' memory is reused" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmsource")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.test.TempDir.path(dir), "a.mkv")
+        if !make_clip(path, "1", "0")? { return }
+        let seen: Vec<Vec<u32>> = []
+        for reuse in [false, true] {
+            let id = Sources.open(SourceSpec { input: clips([path.clone()], false), video: .Some(SMALL) })?
+            let sums: Vec<u32> = []
+            for _ in 0..5000 {
+                Sources.poll(20)
+                let b = Sources.read(id, 0)?
+                if b.state == .Ended { break }
+                if b.image.take() is .Some(f) {
+                    sums.push(std.hash.crc32c(f.data))
+                    if !reuse { continue }
+                    let used = std.mem.take(mut f.data)
+                    for i in 0..used.len() { used[i] = 0xEE }
+                    Sources.recycle(id, move used)
+                }
+            }
+            Sources.close(id)?
+            seen.push(move sums)
+        }
+        assert seen[0].len() == 25 && seen[0] == seen[1]
+    } } }
+}

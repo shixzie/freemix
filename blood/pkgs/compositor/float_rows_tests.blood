@@ -1,0 +1,137 @@
+namespace freemix.compositor
+
+// The row functions against the whole-picture functions they stand in for, on
+// a picture whose size no vector divides, cut into uneven bands.
+
+priv const RW: u64 = 45
+priv const RH: u64 = 31
+
+priv fn row_picture(seed: u64) -> FloatPicture {
+    let data: Vec<f32> = []
+    for i in 0..RW * RH {
+        for k in 0..3u64 { data.push((((i * 2_654_435_761 + (k + seed) * 40_503) >> 7) % 1200).to_f32() / 1000.0 - 0.05) }
+        data.push((((i / 9 + seed) * 37) % 101).to_f32() / 100.0)
+    }
+    FloatPicture { width: RW, height: RH, data }
+}
+
+/// `out` drawn in bands of 1, 2, 3 .. lines of `line` samples.
+priv fn row_cuts(count: u64, line: u64) -> Vec<(u64, u64)> {
+    let cuts: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    let rows: u64 = 1
+    while at < count / line {
+        let n = std.num.min(rows, count / line - at)
+        cuts.push((at, n))
+        at += n
+        rows += 1
+    }
+    cuts
+}
+
+priv fn row_off(a: [f32], b: [f32]) -> f32 {
+    let worst: f32 = if a.len() == b.len() { 0.0 } else { 1.0e9 }
+    for i in 0..std.num.min(a.len(), b.len()) { worst = std.f32.max(worst, (a[i] - b[i]).abs()) }
+    worst
+}
+
+/// One ten-bit code is 1/876 of the signal.
+priv const ROW_CODE: f32 = 0.00114
+
+test "deep: a keyed line has the bits of the whole-picture key, for every kind of key and refinement" {
+    let p = row_picture(1)
+    let green = KeySpec.Chroma(ChromaKey.new(Rgba8.new(20, 200, 40, 255), 30, 60, 200))
+    let blue = KeySpec.Chroma(ChromaKey.new(Rgba8.new(20, 40, 200, 255), 30, 0, 90))
+    let red = KeySpec.Chroma(ChromaKey.new(Rgba8.new(220, 40, 20, 255), 60, 80, 255))
+    let luma = KeySpec.Luma(LumaKey.new(40, 90, false).with_high(180))
+    let turned = KeySpec.Luma(LumaKey.new(100, 0, true))
+    let mask = RectMask { x: 5, y: 4, width: 30, height: 20 }
+    let outside = RectMask { x: 5, y: 4, width: 30, height: 20, invert: true }
+    let looks = [
+        MatteRefinement {}, MatteRefinement { clip_black: 30, clip_white: 200, despill: .Green(180) },
+        MatteRefinement { choke: 2, despill: .Blue(255) }, MatteRefinement { choke: -3 }
+    ]
+    for key in [green, blue, red, luma, turned] {
+        for r in looks {
+            for m in [Option<RectMask>.None, .Some(mask), .Some(outside)] {
+                for alpha in [false, true] {
+                    let want = p.data.clone()
+                    apply_float_matte(mut want, RW, RH, float_key_matte(p.data, key, alpha), .Some(key), r, m)?
+                    let matte: Vec<f32> = Vec.filled(RW * RH, 0.0f32)
+                    for y in 0..RH { float_matte_line(p.data[y * RW * 4..(y + 1) * RW * 4], key, alpha, r, mut matte[y * RW..(y + 1) * RW]) }
+                    if r.choke != 0 {
+                        let size = std.i64.abs(r.choke).to_u64()
+                        let across: Vec<f32> = Vec.filled(RW * RH, 0.0f32)
+                        for (at, n) in row_cuts(RW * RH, RW) { float_choke_across(matte, RW, size, r.choke > 0, at, mut across[at * RW..(at + n) * RW]) }
+                        for (at, n) in row_cuts(RW * RH, RW) { float_choke_down(across, RW, RH, size, r.choke > 0, at, mut matte[at * RW..(at + n) * RW]) }
+                    }
+                    let got = p.data.clone()
+                    for y in 0..RH { apply_float_matte_line(mut got[y * RW * 4..(y + 1) * RW * 4], matte[y * RW..(y + 1) * RW], .Some(key), r, m, y) }
+                    assert row_off(got, want) == 0.0
+                }
+            }
+        }
+    }
+}
+
+test "deep: effects by rows have the bits of the whole-picture effects" {
+    let p = row_picture(2)
+    let effects = [VideoEffect.Levels { black: 16, white: 235 }, .BrightnessContrast { brightness: 20, contrast: -35 }, .Saturation { amount: 60 },
+        .Sharpen { amount: 700 }, .Flip { horizontal: true, vertical: false }, .Flip { horizontal: true, vertical: true },
+        .Deinterlace { mode: 0 }, .Deinterlace { mode: 1 }, .Deinterlace { mode: 2 }, .Deinterlace { mode: 3 }]
+    for effect in effects {
+        let want = apply_float_effect(p.data, RW, RH, effect)?
+        let got = p.data.clone()
+        for (at, n) in row_cuts(got.len(), RW * 4) {
+            if effect.pointwise() { float_effect_line(effect, mut got[at * RW * 4..(at + n) * RW * 4]) }
+            else { float_effect_band(effect, p.data, RW, RH, at, mut got[at * RW * 4..(at + n) * RW * 4]) }
+        }
+        assert row_off(got, want) == 0.0
+    }
+}
+
+test "deep: a box mean by turned columns does not depend on the cut and is the old one to a hundredth of a code" {
+    let p = row_picture(3)
+    let plane: Vec<f32> = []
+    for i in 0..RW * RH { plane.push(unit(p.data[i * 4])) }
+    for radius in [1u64, 4, 15, 40, 300] {
+        for (channels, from, clamp) in [(4u64, p.data.clone(), true), (1, plane.clone(), false)] {
+            let want = if channels == 4 { apply_float_effect(from, RW, RH, .Blur { radius })? }
+                else { float_box(float_box(from, RH, RW, RW, 1, radius, false), RW, RH, 1, RW, radius, false) }
+            let one: Vec<f32> = Vec.filled(from.len(), 0.0f32)
+            float_box_turned(from, channels, RW, RH, radius, clamp, 0, mut one)
+            let turned: Vec<f32> = Vec.filled(from.len(), 0.0f32)
+            for (at, n) in row_cuts(from.len(), RH * channels) {
+                float_box_turned(from, channels, RW, RH, radius, clamp, at, mut turned[at * RH * channels..(at + n) * RH * channels])
+            }
+            assert turned == one
+            let got: Vec<f32> = Vec.filled(from.len(), 0.0f32)
+            float_box_turned(turned, channels, RH, RW, radius, clamp, 0, mut got)
+            assert row_off(got, want) < ROW_CODE / 100.0
+        }
+    }
+}
+
+test "deep: garbage mattes and light wrap by rows have the bits of the whole picture" {
+    let shape = GarbageMatte.inset(500)
+    let turned = shape
+    turned.invert = true
+    for matte in [shape, turned] {
+        for feather in [0u64, 3, 9] {
+            let want = float_matte_coverage(matte, RW, RH, feather)?
+            let got: Vec<f32> = Vec.filled(RW * RH, 2.0f32)
+            for (at, n) in row_cuts(got.len(), RW) { assert float_cover_band(matte, RW, RH, feather, at, mut got[at * RW..(at + n) * RW]) }
+            assert row_off(got, want) == 0.0
+        }
+    }
+    let placed = row_picture(4)
+    // A solid middle, where the taps see no edge.
+    for y in 8..28u64 { for x in 6..40u64 { placed.data[(y * RW + x) * 4 + 3] = 1.0 } }
+    let behind = row_picture(5)
+    for reach in [1u64, 4, 60] {
+        let want = float_light_wrap(placed, behind, 0.8, reach)?
+        let got: Vec<f32> = Vec.filled(RW * RH * 4, 0.0f32)
+        for (at, n) in row_cuts(got.len(), RW * 4) { float_light_wrap_band(placed, behind, 0.8, reach, at, mut got[at * RW * 4..(at + n) * RW * 4]) }
+        assert row_off(got, want.data) == 0.0
+    }
+}

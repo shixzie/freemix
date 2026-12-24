@@ -56,6 +56,8 @@ pub enum SipCommand {
     Answer { id: u64 }
     /// Refuses, cancels or ends, whichever it takes.
     HangUp { id: u64 }
+    /// Only while it rings: 403, 404, 486, or else 480.
+    Refuse { id: u64, status: u64 }
     Hold { id: u64, on: bool }
     Dial { target: str }
     Press { id: u64, digits: str }
@@ -167,6 +169,10 @@ pub fn SipSwitch.run(mut s: SipSwitch, now_ms: u64, command: SipCommand) -> u64 
             s.agent.hang_up(now_ms, id)?
             id
         }
+        .Refuse { id, status } => {
+            s.agent.refuse(now_ms, id, status)?
+            id
+        }
         .Hold { id, on } => {
             s.agent.hold(now_ms, id, on)?
             id
@@ -189,8 +195,20 @@ pub fn SipSwitch.hear(mut s: SipSwitch, id: u64, frames: u64) -> Vec<f32> {
     if s.legs[i].held { Vec.filled(out.len(), 0.0f32) } else { out }
 }
 
+/// Opus frames from the caller since the last time, none while we hold the call.
+pub fn SipSwitch.take_frames(mut s: SipSwitch, id: u64) -> Vec<SipFrame> {
+    let .Some(i) = leg_of(s, id) else { return [] }
+    let out = s.legs[i].line.take_frames()
+    if s.legs[i].held { [] } else { move out }
+}
+
+pub fn SipSwitch.give_frame(mut s: SipSwitch, id: u64, samples: u64, payload: [u8]) { if leg_of(s, id) is .Some(i) { s.legs[i].line.give_frame(samples, payload) } }
+
 /// What the caller hears next: interleaved stereo at 48 kHz.
 pub fn SipSwitch.speak(mut s: SipSwitch, id: u64, stereo: [f32]) { if leg_of(s, id) is .Some(i) { s.legs[i].line.speak(stereo) } }
+
+/// What waits to be heard is dropped.
+pub fn SipSwitch.hush(mut s: SipSwitch, id: u64) { if leg_of(s, id) is .Some(i) { s.legs[i].line.hush() } }
 
 pub fn SipSwitch.status(s: SipSwitch, after: u64) -> SipStatus {
     let (_, remembered) = s.agent.sizes()

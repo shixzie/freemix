@@ -59,9 +59,10 @@ priv struct AuRack {
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct AuDsp {
-    /// One of the two, as the call named it.
+    /// One of the three, as the call named it.
     @std.Json(omit_empty: true) input: Option<str> = .None
     @std.Json(omit_empty: true) bus: Option<str> = .None
+    @std.Json(omit_empty: true) audio_bus: Option<str> = .None
     name: str
     generation: str
     fingerprint: str
@@ -143,8 +144,9 @@ priv fn au_rack_params() -> Vec<AgentParam> {
 }
 
 priv fn au_dsp_target() -> Vec<AgentParam> {
-    [agent_param("input", .Id, "Input ID. Give this or bus.", true),
-        agent_param("bus", .Choice(["master", "aux1", "aux2", "aux3", "aux4", "aux5", "aux6", "aux7"]), "Master or an aux bus, instead of an input.", true)]
+    [agent_param("input", .Id, "Input ID. Give this, bus or audioBus.", true),
+        agent_param("bus", .Choice(["master", "aux1", "aux2", "aux3", "aux4", "aux5", "aux6", "aux7"]), "Master or an aux bus, instead of an input.", true),
+        agent_param("audioBus", .Id, "ID of one of the project's own audio buses, instead of an input.", true)]
 }
 
 priv fn au_dsp_write(name: str, about: str, more: Vec<AgentParam>) -> AgentSpec {
@@ -154,7 +156,7 @@ priv fn au_dsp_write(name: str, about: str, more: Vec<AgentParam>) -> AgentSpec 
 }
 
 priv fn au_dsp_specs(mut out: Vec<AgentSpec>) {
-    out.push(agent_spec("dsp.get", "Reads the whole processing rack of an input strip, of Master or of an aux bus, live switches included, with the guards that changes need.",
+    out.push(agent_spec("dsp.get", "Reads the whole processing rack of an input strip, of Master, of an aux bus or of an audio bus of the project, live switches included, with the guards that changes need.",
         .Audio, "inspect", false, au_dsp_target()))
     out.push(au_dsp_write("setBypass", "Bypasses the whole rack or uses it again.", au_bypass_params()))
     out.push(au_dsp_write("setDelay", "Sets the delay.", au_delay_params()))
@@ -245,8 +247,13 @@ priv fn au_rack(args: std.json.Value) -> freemix.protocol.DspDeskRack fails { Ag
     }
 }
 
-/// Exactly one of `input` and `bus`.
+/// Exactly one of `input`, `bus` and `audioBus`.
 priv fn au_dsp_query(args: std.json.Value) -> freemix.protocol.DspDeskQuery fails { AgentError } {
+    if agent_has(args, "audioBus") {
+        if agent_has(args, "input") || agent_has(args, "bus") { fail agent_bad("audioBus") }
+        let id = agent_id(args, "audioBus")?
+        return freemix.protocol.DspDeskQuery { input: freemix.protocol.WireInputId { value: 0 }, bus: .Some(.Project { bus: freemix.protocol.WireBusId { value: id } }) }
+    }
     if !agent_has(args, "bus") { return freemix.protocol.DspDeskQuery { input: au_input(args)? } }
     if agent_has(args, "input") { fail agent_bad("bus") }
     let name = agent_text(args, "bus")?
@@ -322,10 +329,18 @@ priv fn au_rack_shown(r: freemix.protocol.DspDeskRack) -> AuRack {
 priv fn au_dsp_data(s: freemix.protocol.DspDeskState) -> std.json.Value fails { AgentError } {
     let bus: Option<str> = .None
     let input: Option<str> = .None
-    if s.bus is .Some(named) { bus = .Some(au_bus_word(named.number())) } else { input = .Some("${s.input.value}") }
-    let name = au_label(s.name, if s.bus is .Some(named) { au_bus_word(named.number()) } else { "Input ${s.input.value}" })
+    let audio_bus: Option<str> = .None
+    let named = "Input ${s.input.value}"
+    if s.bus is .Some(.Project { bus: id }) {
+        audio_bus = .Some("${id.value}")
+        named = "Bus ${id.value}"
+    } else if s.bus is .Some(one) {
+        named = au_bus_word(one.number())
+        bus = .Some(named.clone())
+    } else { input = .Some("${s.input.value}") }
+    let name = au_label(s.name, named)
     agent_value(AuDsp {
-        input, bus, name, generation: "${s.generation}",
+        input, bus, audio_bus, name, generation: "${s.generation}",
         fingerprint: "${s.fingerprint}", locked: s.locked, switched_live: s.switched_live, rack: au_rack_shown(s.rack),
     })?
 }

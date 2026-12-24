@@ -1,0 +1,72 @@
+namespace freemix.record
+
+// A muxer that is told to give its fragments early gives many short ones. These
+// functions make one fragment of those that follow each other, so that a file
+// has one for each key frame whatever the muxer did, and move fragments in
+// time, so that a few of them are a movie of their own.
+
+/// How far back a track is moved, in its own clock.
+@derive(Copy, Eq, Show)
+pub struct TrackShift { pub track_id: u32, pub back: u64 }
+
+/// Whether a fragment begins with a key picture. One without pictures does not.
+pub fn starts_with_key(fragment: Fmp4ParsedFragment, tracks: [Fmp4TrackInfo]) -> bool {
+    for run in fragment.tracks {
+        for t in tracks {
+            if t.track_id == run.track_id && t.handler == "vide" { return !run.sample_flags.is_empty() && (run.sample_flags[0] & 0x10000) == 0 }
+        }
+    }
+    false
+}
+
+/// Makes the whole fragments `parts`, as `Fmp4Framer` returns them, one that has all their samples
+/// unchanged. Where a track has a hole between two parts, the sample before it lasts longer.
+pub fn join_fragments(parts: [Fmp4Unit], sequence: u32, shifts: [TrackShift]) -> Vec<u8> fails { RecError } {
+    let lanes: Vec<Fmp4FragmentTrack> = []
+    for unit in parts {
+        let .Some(f) = unit.fragment else { fail RecError.Malformed { detail: "a part is no fragment" } }
+        for run in f.tracks {
+            let n: Option<u64> = .None
+            for i in 0..lanes.len() { if lanes[i].track_id == run.track_id { n = .Some(i) } }
+            let back = 0u64
+            for s in shifts { if s.track_id == run.track_id { back = s.back } }
+            if run.base_decode_time < back { fail RecError.Malformed { detail: "a fragment would begin before its movie" } }
+            let base = run.base_decode_time - back
+            let first = f.offset + run.data_offset
+            if first + run.sample_bytes > unit.bytes.len() { fail RecError.Malformed { detail: "a run leaves its fragment" } }
+            let i = n ?? lanes.len()
+            if n is .None { lanes.push(Fmp4FragmentTrack { track_id: run.track_id, base_decode_time: base, samples: [], payload: [] }) } else {
+                let end = lanes[i].base_decode_time
+                for s in lanes[i].samples { end += s.duration.to_u64() }
+                if base < end { fail RecError.Malformed { detail: "parts overlap" } }
+                let last = lanes[i].samples.len() - 1
+                let longer = lanes[i].samples[last].duration.to_u64() + (base - end)
+                if longer > 0x7FFF_FFFF { fail RecError.Malformed { detail: "a hole is too long" } }
+                lanes[i].samples[last].duration = longer.to_u32()
+            }
+            for k in 0..run.sample_sizes.len() {
+                lanes[i].samples.push(Fmp4Sample {
+                    duration: run.sample_durations[k], size: run.sample_sizes[k], flags: run.sample_flags[k], shift: run.sample_shifts[k]
+                })
+            }
+            lanes[i].payload.push_bytes(unit.bytes[first..first + run.sample_bytes])
+        }
+    }
+    build_fragment(sequence, lanes)?
+}
+
+/// Shifts that make a movie of `first` and what follows it. All tracks move by the same time, and the
+/// earliest of them begins at nearly 0.
+pub fn movie_shifts(first: Fmp4ParsedFragment, tracks: [Fmp4TrackInfo]) -> Vec<TrackShift> {
+    let begin_us = std.u64.MAX
+    for run in first.tracks {
+        for t in tracks {
+            if t.track_id == run.track_id && (t.handler == "vide" || t.handler == "soun") && t.timescale > 0 {
+                begin_us = std.num.min<u64>(begin_us, tc_scale(run.base_decode_time, t.timescale.to_u64(), 1_000_000))
+            }
+        }
+    }
+    let out: Vec<TrackShift> = []
+    for t in tracks { out.push(TrackShift { track_id: t.track_id, back: tc_scale(begin_us, 1_000_000, t.timescale.to_u64()) }) }
+    out
+}

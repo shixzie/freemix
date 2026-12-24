@@ -51,6 +51,12 @@ pub struct CliFailure {
     pub role_denied: bool = false
     /// The daemon has too many control sessions now. Nothing was sent.
     pub retry_after_ms: Option<u64> = .None
+    /// Nothing listens at the address. Nothing was sent.
+    pub unreachable: bool = false
+    /// The protocol of the daemon, which is not the one of this program.
+    pub other_protocol: Option<str> = .None
+    /// Why a record of the daemon could not be read.
+    pub unreadable: Option<str> = .None
     /// The daemon knows no such token. Nothing was sent.
     pub token_refused: bool = false
 }

@@ -124,6 +124,49 @@ test "inputs board: sources are typed, and no refusal repeats a private locator"
     }
 }
 
+test "inputs board: an admitted source is added and replaced by its number alone" {
+    let view = input_check_view()
+    let form = t_form(4, view)
+    form.new_name = "Truck"
+    form.kind = "admission"
+    form.source = "3"
+    assert plan_input(view, form, IN_ADD) == .Ok(.Create { input: input_wire(9), name: "Truck", source: .Admitted { admission: 3 } })
+    assert plan_input(view, form, IN_REPLACE) == .Ok(.Replace { input: input_wire(4), source: .Admitted { admission: 3 } })
+    let es = studio_own("es")
+    for bad in ["", "0", "-1", "3x", "srt://secret:1"] {
+        form.source = bad.clone()
+        let why = t_why(view, form, IN_ADD)
+        assert why.contains("number of a source that the Admin admitted") && why.contains("número de una fuente") && !why.contains("secret")
+    }
+    view.edit_refusal = .Some("viewer")
+    form.source = "3"
+    assert t_why(view, form, IN_ADD).contains("Read-only")
+}
+
+test "inputs board: a pasted list becomes one edit with free numbers, or none, and says which row is wrong" {
+    let view = input_check_view()
+    let form = t_form(4, view)
+    form.files = "name,source,category,color\n\"Truck, left\",admission:3,,teal\nBars,bars,,\n"
+    let ids = free_input_ids(view, 2)
+    let .Ok(.Batch { items }) = plan_input(view, form, IN_IMPORT) else { assert false; return }
+    assert items.len() == 2 && items[0].input == input_wire(ids[0]) && items[1].input == input_wire(ids[1])
+    assert items[0].name == "Truck, left" && items[0].source == .Admitted { admission: 3 } && items[0].color == .Some(.Teal) && items[1].name == "Bars"
+    // The same from JSON. A plain list of files is still an import.
+    form.files = "[{\"name\":\"Truck, left\",\"source\":\"admission:3\",\"color\":\"teal\"},{\"name\":\"Bars\",\"source\":\"bars\"}]"
+    assert plan_input(view, form, IN_IMPORT) is .Ok(.Batch { items: same }) && same == items
+    form.files = "clip.mov"
+    assert plan_input(view, form, IN_IMPORT) is .Ok(.Import { .. })
+    let es = studio_own("es")
+    for (text, need) in [("name,source\nA,secret-thing", "row 1"), ("name,source\nA,bars\nA,bars", "two rows share"), ("name,source,size\nA,bars,1", "unknown column"), ("name,source\nA", "row 1"),
+        ("name,source\n\"A,bars", "not closed"), ("name,source,category\nA,bars,Secret", "no such category"), ("name,source,color\nA,bars,secret", "unknown color"), ("[1]", "row 1"), ("[{", "JSON"), ("name,source", "1 to")] {
+        form.files = text.clone()
+        let why = t_why(view, form, IN_IMPORT)
+        assert why.contains(need) && !std.text.ascii_lower_str(why).contains("secret")
+        // The window says it in Spanish.
+        assert es.say(why) != why
+    }
+}
+
 test "inputs board: a partial import keeps only refused lines and reports them without file names" {
     let view = input_check_view()
     let files = " secret one.mov \r\n\nb.txt | The \"B\" roll\nasset://c.png"

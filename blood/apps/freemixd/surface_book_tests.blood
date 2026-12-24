@@ -32,7 +32,7 @@ test "surface profiles: a first controller is learned and bound in a running dae
                 std.sys.Clock.Test.advance(std.time.millis(500))
                 su_turn(1)
                 let first = sb_ask(.List { from: 0 }, 34)?
-                assert first.ports == .Some(["X-Touch"]) && first.profiles.len() == 7 && first.devices.is_empty() && first.file == "saved"
+                assert first.ports == .Some(["X-Touch"]) && first.profiles.len() == 8 && first.devices.is_empty() && first.file == "saved"
                 // Moving a control tells what it is, and moves nothing.
                 let before = SuStage.view().revision
                 assert sb_ask(.Learn { midi: "X-Touch" }, 35)?.learning == .Some("X-Touch")
@@ -107,6 +107,55 @@ test "surface profiles: an X-Touch profile puts names, levels and motors of the 
                 assert MidiSim.sent().is_empty()
                 ControlSurface.close()
                 assert MidiSim.sent().len() > 16
+            }
+        } }
+    }
+}
+
+/// The software HUI of these tests answers every ping and counts them.
+priv fn sb_hui_answer(mut wire: Vec<Vec<u8>>) -> u64 needs { MidiSim } {
+    let pings: u64 = 0
+    for row in MidiSim.sent() {
+        if row.1 == [0x90u8, 0, 0].to_vec() { pings += 1; MidiSim.play(1, [0x90u8, 0, 0x7F]) } else { wire.push(row.1.clone()) }
+    }
+    pings
+}
+
+test "surface profiles: a HUI is pinged by the daemon, counts as connected while it answers, and moves the show" {
+    let core = su_core()
+    provide { SuWire, MidiSystem.Sim, std.sys.Clock.Test, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { SurfaceBook.Live(.Some(SB_PATH)) } { provide { OscNet, SuAuthority(core), SurfaceMidi.Live } {
+            let config = SurfaceConfig { layout: .Some(freemix.automation.SurfaceDocument.empty().plan()?), run: 9 }
+            provide { ControlSurface.Live(config) } {
+                assert ControlSurface.open()? == 0
+                sb_plug("HUI")
+                let empty = sb_ask(.List { from: 0 }, 1)?.version
+                let _ = sb_ask(.Profile { version: empty, profile: "hui", id: "desk", midi: "HUI", operator: false, skip: 0 }, 2)?
+                let wire: Vec<Vec<u8>> = []
+                // Plugged in and silent: nothing but pings, one a second.
+                std.sys.Clock.Test.advance(std.time.millis(500))
+                su_turn(1)
+                su_turn(2)
+                let quiet: u64 = 0
+                for frame in 3..93u64 { su_turn(frame); for row in MidiSim.sent() { quiet += 1; assert row.1 == [0x90u8, 0, 0].to_vec() } }
+                assert (quiet == 2 || quiet == 3) && ControlSurface.report().connected == 0
+                for frame in 93..200u64 { let _ = sb_hui_answer(mut wire); su_turn(frame) }
+                assert ControlSurface.report().connected == 1 && ControlSurface.report().unsent == 0
+                assert wire.any({ m => m.len() == 6 && m[0] == 0xB0 && m[1] == 0 && m[4] == 0x20 }) && wire.any({ m => m.len() == 13 && m[4] == 5 && m[6] == 0x10 && m[7] == 0 })
+                assert !wire.any({ m => m[0] == 0x90 || m[0] == 0xE0 })
+                // Its hand on fader 1, to the top.
+                MidiSim.play(1, [0xB0u8, 0x0F, 0, 0xB0, 0x2F, 0x40, 0xB0, 0, 0x7F, 0xB0, 0x20, 0x7F])
+                for frame in 200..204u64 { let _ = sb_hui_answer(mut wire); su_turn(frame) }
+                let strip: freemix.automation.SurfaceFader = .Strip(freemix.types.InputId { value: 1 })
+                assert SurfaceShow.read_surface([strip]).level(strip) is .Some(level) && level.gain_millidb == 12_000
+                // It stops answering, and later comes back to a full picture.
+                for frame in 204..330u64 { su_turn(frame) }
+                assert ControlSurface.report().connected == 0
+                let _ = MidiSim.sent()
+                wire = []
+                for frame in 330..400u64 { let _ = sb_hui_answer(mut wire); su_turn(frame) }
+                assert ControlSurface.report().connected == 1 && wire.any({ m => m.len() == 13 && m[7] == 0 }) && wire.any({ m => m.len() == 6 && m[1] == 0 })
+                ControlSurface.close()
             }
         } }
     }

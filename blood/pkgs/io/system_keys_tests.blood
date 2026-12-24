@@ -1,0 +1,215 @@
+namespace freemix.io
+
+priv fn skt_key(text: str) -> SystemKey { system_key(text) ?? SystemKey { text: "none" } }
+
+/// Four key caps from code 8: a, F9, Control and Num Lock; two symbols each.
+priv fn skt_setup() -> Vec<u8> {
+    let b = x11t_setup()
+    b[34] = 8
+    b[35] = 11
+    b
+}
+
+priv fn skt_symbols(second: u32 = 0xffc6) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for word in [0x61u32, 0x41, second, 0, 0xffe3, 0, 0xff7f, 0] { b.push_u32_le(word) }
+    b
+}
+
+/// Control on code 10; Num Lock on the fifth modifier; one key code for each.
+priv fn skt_modifiers() -> Vec<u8> { [0, 0, 10, 0, 11, 0, 0, 0] }
+
+priv fn skt_press(kind: u8, code: u8, time: u32, state: u16) -> Vec<u8> {
+    let b: Vec<u8> = [kind, code, 0, 0]
+    b.push_u32_le(time)
+    while b.len() < 32 { b.push(0) }
+    b.put_u16_le(28, state)
+    b
+}
+
+/// A client that has asked for `Ctrl+F9` and `Ctrl+A`, with four mixtures of the locks for each.
+priv fn skt_asking() -> X11Keys fails { X11Fault } {
+    let c = x11_keys(0, [skt_key("Ctrl+F9"), skt_key("Ctrl+A")], .None)
+    c.inbox.push_bytes(skt_setup())
+    c.advance()?
+    c.outbox.clear()
+    c.inbox.push_bytes(x11t_reply(2, 1, [], skt_symbols()))
+    c.inbox.push_bytes(x11t_reply(1, 2, [], skt_modifiers()))
+    c.advance()?
+    move c
+}
+
+test "keymap: a system-wide key has one spelling, and never one that people type with" {
+    let k = skt_key("Ctrl+Alt+F9")
+    assert k.symbol == 0xffc6 && portal_trigger(k) == "CTRL+ALT+F9" && k.ctrl && k.alt && !k.shift && !k.meta
+    assert portal_trigger(skt_key("Ctrl+Meta+Shift+PageUp")) == "CTRL+LOGO+SHIFT+Prior" && skt_key("Alt+K").symbol == 0x6b
+    assert skt_key("F24").symbol == 0xffd5 && skt_key("Shift+F1").shift
+    for wrong in ["", "K", "Shift+K", "Ctrl+", "Ctrl+Ctrl+K", "ctrl+K", "Ctrl+k", "Primary+K", "Ctrl+F25", "Ctrl+WheelUp", "Ctrl+K+", "+", "Ctrl+É"] {
+        if system_key(wrong) is .Some(_) { assert wrong == "" }
+    }
+}
+
+test "keymap: an X11 key is taken with every lock on or off, and one that another program has is told" {
+    let c = skt_asking()?
+    assert c.stage == .Asking && c.outbox.len() == 8 * 16 + 4
+    // Ctrl, Ctrl+Caps, Ctrl+Num, all three; on code 9, and then on code 8.
+    for i in 0..8u64 {
+        assert c.outbox[i * 16] == 33 && std.bytes.load_u32_le(c.outbox, i * 16 + 4) == 0x50f && c.outbox[i * 16 + 10] == (if i < 4 { 9u8 } else { 8 })
+        assert std.bytes.load_u16_le(c.outbox, i * 16 + 8) == [4u16, 6, 20, 22][i % 4]
+    }
+    // The second mixture of Ctrl+A is refused.
+    c.inbox.push_bytes(x11t_error(10, 8))
+    c.advance()?
+    assert c.events.is_empty()
+    c.inbox.push_bytes(x11t_reply(0, 11, [], []))
+    c.advance()?
+    assert c.stage == .Ready && c.events == [SystemKeyEvent.Granted(0), .Taken(1), .Ready].to_vec()
+}
+
+test "keymap: an X11 press fires once with any lock, and a held key says that it repeats" {
+    let c = skt_asking()?
+    c.inbox.push_bytes(x11t_reply(0, 11, [], []))
+    c.advance()?
+    c.events.clear()
+    // Num Lock and a mouse button do not count; Shift does.
+    c.inbox.push_bytes(skt_press(2, 9, 1000, 4 | 16 | 256))
+    c.inbox.push_bytes(skt_press(3, 9, 1500, 4))
+    c.inbox.push_bytes(skt_press(2, 9, 1500, 4))
+    c.inbox.push_bytes(skt_press(3, 9, 1540, 4))
+    c.inbox.push_bytes(skt_press(2, 9, 1600, 4))
+    c.inbox.push_bytes(skt_press(2, 8, 1700, 5))
+    c.advance()?
+    assert c.events == [SystemKeyEvent.Press { key: 0, repeated: false }, .Press { key: 0, repeated: true }, .Press { key: 0, repeated: false }].to_vec()
+}
+
+test "keymap: another keyboard layout asks for the keys again, and one without the key says so" {
+    let c = skt_asking()?
+    c.inbox.push_bytes(x11t_reply(0, 11, [], []))
+    c.advance()?
+    c.events.clear()
+    c.outbox.clear()
+    let changed: Vec<u8> = Vec.filled(32, 0u8)
+    changed[0] = 34
+    changed[4] = 1
+    c.inbox.push_bytes(changed)
+    c.advance()?
+    assert c.stage == .Reading && c.outbox[0] == 34 && std.bytes.load_u16_le(c.outbox, 8) == 0x8000
+    c.inbox.push_bytes(x11t_reply(2, 13, [], skt_symbols(0xffbe)))
+    c.inbox.push_bytes(x11t_reply(1, 14, [], skt_modifiers()))
+    c.advance()?
+    c.inbox.push_bytes(x11t_reply(0, 19, [], []))
+    c.advance()?
+    assert c.events == [SystemKeyEvent.Absent(0), .Granted(1), .Ready].to_vec()
+}
+
+test "hostile: an X11 server that answers nonsense ends the key helper and nothing else" {
+    let bad: Vec<Vec<u8>> = [x11t_reply(2, 1, [], [0, 0, 0, 0]), x11t_reply(0, 1, [], []), x11t_reply(2, 7, [], skt_symbols()), x11t_error(10, 1),
+        x11t_reply(1, 2, [], skt_modifiers())].to_vec()
+    for answer in bad {
+        let c = x11_keys(0, [skt_key("Ctrl+F9")], .None)
+        c.inbox.push_bytes(skt_setup())
+        c.advance()?
+        c.inbox.push_bytes(answer)
+        assert (try c.advance()).is_err()
+    }
+    let huge = x11_keys(0, [skt_key("Ctrl+F9")], .None)
+    huge.inbox.push_bytes(skt_setup())
+    let head = x11t_reply(2, 1, [], [])
+    head.put_u32_le(4, 0x3fff_ffffu32)
+    huge.inbox.push_bytes(head)
+    assert (try huge.advance()) is .Err(.Oversized)
+    let other = x11_keys(3, [skt_key("Ctrl+F9")], .None)
+    other.inbox.push_bytes(skt_setup())
+    assert (try other.advance()) is .Err(.Unsupported)
+}
+
+// ---------------------------------------------------------------- portal
+
+priv fn skt_reply(to: u32, signature: str, body: Vec<DbusValue>, error: str = "") -> Vec<u8> {
+    dbus_encode(DbusMessage { kind: if error.is_empty() { .Return } else { .Error }, serial: 900, reply_to: to, error: error.clone(), sender: ":1.5",
+        signature: signature.clone(), body: body.clone() })
+}
+
+priv fn skt_signal(interface: str, member: str, path: str, signature: str, body: Vec<DbusValue>, sender: str = ":1.5") -> Vec<u8> {
+    dbus_encode(DbusMessage { kind: .Signal, serial: 901, path: path.clone(), interface: interface.clone(), member: member.clone(), sender: sender.clone(),
+        signature: signature.clone(), body: body.clone() })
+}
+
+/// Up to the session: everything the desktop does before it asks the operator.
+priv fn skt_portal() -> PortalKeys fails { PortalFault } {
+    let c = portal_keys(1000, [skt_key("Ctrl+Alt+F9"), skt_key("Ctrl+Alt+F10")], ["Cut", "Take 3"])
+    c.inbox.bytes.push_bytes(std.bytes.of_str("OK 1234\r\n"))
+    c.advance()?
+    c.inbox.bytes.push_bytes(skt_reply(1, "s", [.Text(":1.42")]))
+    c.advance()?
+    // No desktop file of ours: the desktop refuses the name, and it goes on.
+    c.inbox.bytes.push_bytes(skt_reply(2, "s", [.Text("no such app")], "org.freedesktop.portal.Error.Failed"))
+    c.advance()?
+    c.inbox.bytes.push_bytes(skt_reply(3, "", []))
+    c.advance()?
+    c.inbox.bytes.push_bytes(skt_reply(4, "o", [.Path("/org/freedesktop/portal/desktop/request/1_42/freemix_keys_1")]))
+    c.advance()?
+    c.outbox.clear()
+    c.inbox.bytes.push_bytes(skt_signal("org.freedesktop.portal.Request", "Response", "/org/freedesktop/portal/desktop/request/1_42/freemix_keys_1", "ua{sv}",
+        [.Uint(0), dbus_options([("session_handle", "s", .Text("/s/1"))])]))
+    c.advance()?
+    move c
+}
+
+priv fn skt_bound(ids: [str], code: u32 = 0) -> Vec<u8> {
+    let rows: Vec<DbusValue> = []
+    for id in ids { rows.push(.Struct([.Text(id.clone()), dbus_options([("trigger_description", "s", .Text("Press"))])])) }
+    skt_signal("org.freedesktop.portal.Request", "Response", "/org/freedesktop/portal/desktop/request/1_42/freemix_keys_2", "ua{sv}",
+        [.Uint(code), dbus_options([("shortcuts", "a(sa{sv})", .List { signature: "(sa{sv})", rows })])])
+}
+
+priv fn skt_active(id: str, session: str = "/s/1", sender: str = ":1.5") -> Vec<u8> {
+    skt_signal("org.freedesktop.portal.GlobalShortcuts", "Activated", "/org/freedesktop/portal/desktop", "osta{sv}",
+        [.Path(session.clone()), .Text(id.clone()), .Long(5), dbus_options([])], sender)
+}
+
+test "keymap: the portal is asked with the keys and their meaning, and its presses count" {
+    let c = skt_portal()?
+    let asked = DbusInbox { bytes: c.outbox.clone() }
+    let .Some(m) = asked.next() catch { _ => .None } else { assert false; return }
+    assert m.member == "BindShortcuts" && m.signature == "oa(sa{sv})sa{sv}" && m.body[0] == .Path("/s/1")
+    let .List { rows, .. } = m.body[1] else { assert false; return }
+    let .Struct(first) = rows[0] else { assert false; return }
+    assert rows.len() == 2 && first[0] == .Text("key-0")
+    assert first[1].entry("preferred_trigger") == .Some(.Text("CTRL+ALT+F9")) && first[1].entry("description") == .Some(.Text("Cut"))
+    // The operator kept one of the two.
+    c.inbox.bytes.push_bytes(skt_bound(["key-1", "key-9", "x"]))
+    c.advance()?
+    assert c.stage == .Ready && c.events == [SystemKeyEvent.Taken(0), .Granted(1), .Ready].to_vec()
+    c.events.clear()
+    c.inbox.bytes.push_bytes(skt_active("key-1"))
+    // Another program, another session and an unknown key.
+    c.inbox.bytes.push_bytes(skt_active("key-1", "/s/1", ":1.66"))
+    c.inbox.bytes.push_bytes(skt_active("key-1", "/s/2"))
+    c.inbox.bytes.push_bytes(skt_active("key-7"))
+    c.advance()?
+    assert c.events == [SystemKeyEvent.Press { key: 1, repeated: false }].to_vec()
+}
+
+test "keymap: a desktop without system-wide keys, a No and an ended session are told apart" {
+    let c = skt_portal()?
+    c.inbox.bytes.push_bytes(skt_reply(5, "s", [.Text("no such interface")], "org.freedesktop.DBus.Error.UnknownMethod"))
+    assert (try c.advance()) is .Err(.Missing)
+    let no = skt_portal()?
+    no.inbox.bytes.push_bytes(skt_signal("org.freedesktop.portal.Request", "Response", "/org/freedesktop/portal/desktop/request/1_42/freemix_keys_2", "ua{sv}", [.Uint(1), dbus_options([])]))
+    assert (try no.advance()) is .Err(.Cancelled)
+    // GNOME's dialog says 2 for its Cancel.
+    let gnome = skt_portal()?
+    gnome.inbox.bytes.push_bytes(skt_signal("org.freedesktop.portal.Request", "Response", "/org/freedesktop/portal/desktop/request/1_42/freemix_keys_2", "ua{sv}", [.Uint(2), dbus_options([])]))
+    assert (try gnome.advance()) is .Err(.Cancelled)
+    // It says the same after it has taken the keys, and then names them.
+    let taken = skt_portal()?
+    taken.inbox.bytes.push_bytes(skt_bound(["key-0"], 2))
+    taken.advance()?
+    assert taken.stage == .Ready && taken.events.contains(.Granted(0))
+    let over = skt_portal()?
+    over.inbox.bytes.push_bytes(skt_bound(["key-0"]))
+    over.advance()?
+    over.inbox.bytes.push_bytes(skt_signal("org.freedesktop.portal.Session", "Closed", "/s/1", "a{sv}", [dbus_options([])]))
+    assert (try over.advance()) is .Err(.Ended)
+}

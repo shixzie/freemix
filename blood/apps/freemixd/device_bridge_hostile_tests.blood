@@ -1,0 +1,69 @@
+namespace freemixd_main
+
+// What a broken or hostile adapter can do to the show: lose its own picture.
+
+@derive(Copy, Eq, Show)
+priv enum HostileFrame { Garbage, Endless, Short, Foreign, Again, Skipped, CutByCrash, CutByStall }
+
+priv fn hostile_bytes(what: HostileFrame, good: Vec<u8>) -> Vec<u8> {
+    let b = good.clone()
+    match what {
+        .Garbage => for i in 0..b.len() { b[i] = (i * 37 % 251).to_u8() },
+        // Four gigabytes are announced.
+        .Endless => for i in 24..28u64 { b[i] = 255 },
+        .Short => { b[24] -= 4; b.truncate(b.len() - 4) },
+        .Foreign => b[8] ^= 1,
+        .Skipped => b[16] += 1,
+        // The same frame number once more, correctly numbered as a record.
+        .Again => { let twice = good.clone(); twice[16] += 1; b.push_bytes(twice) },
+        .CutByCrash | .CutByStall => b.truncate(b.len() / 2),
+    }
+    b
+}
+
+test "hostile: garbage, endless, short, foreign, repeated and cut frames cost an adapter its own input and nothing else" {
+    let rate = freemix.types.FPS_50
+    for what in [HostileFrame.Garbage, .Endless, .Short, .Foreign, .Again, .Skipped, .CutByCrash, .CutByStall] {
+        provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(rig_ports(rate)) } {
+            let b = rig_open(["16x8@50:bgra"], .Some("16x8@50:bgra"), rate)?
+            let format = freemix.model.default_video_format()
+            pump_device_bridge(mut b, 0)
+            pump_device_bridge(mut b, 1)
+            assert rig_status(b, 0).state == "running" && rig_status(b, 1).state == "running"
+            // The output is child 1, the input child 2.
+            BridgeRig.tick(2)
+            pump_device_bridge(mut b, 2)
+            assert pull_device_input(mut b, 42, format, 960).picture.is_some()
+            BridgeRig.inject(2, hostile_bytes(what, BridgeRig.record(2)))
+            if what == .CutByCrash { BridgeRig.exit(2) }
+            pump_device_bridge(mut b, 20)
+            if what == .CutByStall {
+                assert rig_status(b, 1).state == "running"
+                pump_device_bridge(mut b, 20 + BRIDGE_QUIET_MS)
+            }
+            let s = rig_status(b, 1)
+            assert s.state == "waiting" && s.retries == 1
+            assert s.fault == .Some(match what { .CutByCrash => "ended", .CutByStall => "stalled", _ => "protocol" })
+            let got = pull_device_input(mut b, 42, format, 960)
+            assert !got.live && got.picture.is_none()
+            // The announced size was never made room for.
+            assert b.lanes[1].host.is_none() && b.lanes[1].pictures.is_empty()
+            // The other connector kept its child and still shows whole frames, except that a stalled clock ends it in this test too.
+            if what != .CutByStall {
+                assert rig_status(b, 0).state == "running" && rig_status(b, 0).retries == 0
+                assert offer_device_output(mut b, 1, 7, rig_picture(rate, 9, 7), .None, [], 21) == .Queued
+                pump_device_bridge(mut b, 22)
+                BridgeRig.tick(1)
+                assert BridgeRig.shown(1).len() == 1
+            }
+            // It gets another chance after half a second, not sooner.
+            let again = 20 + BRIDGE_QUIET_MS + 1000
+            pump_device_bridge(mut b, if what == .CutByStall { again - 501 } else { 400 })
+            assert rig_status(b, 1).state == "waiting"
+            pump_device_bridge(mut b, again)
+            pump_device_bridge(mut b, again + 1)
+            assert rig_status(b, 1).state == "running"
+            let _ = stop_device_bridge(mut b)
+        }
+    }
+}

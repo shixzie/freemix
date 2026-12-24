@@ -626,6 +626,9 @@ pub struct TitleInput {
     @std.Json(omit_empty: true) pub animation: Option<SavedTitleAnimation> = .None
     /// The title's own design, instead of a template file.
     @std.Json(omit_empty: true) pub design: Option<SavedTitleDesign> = .None
+    /// `field_revision` as the data feed that fills this title last left it. A
+    /// mapped field that is newer was edited by someone else since.
+    @std.Json(omit_empty: true) pub fed_revision: Option<u64> = .None
 }
 
 /// Most bytes all title designs of a project may take together. The rest of

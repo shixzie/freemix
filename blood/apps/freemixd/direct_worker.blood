@@ -16,6 +16,8 @@ priv const DIRECT_DRAIN_TURNS: u64 = 2_500
 /// The granted sources, in the worker's order. It never changes after launch.
 pub struct DirectWatch {
     sources: Vec<IsoSource> = []
+    /// These and the inputs whose publishers are recorded.
+    shown: Vec<u64> = []
 }
 
 /// Everything the worker needs. Plain data: handles and children only ever
@@ -31,6 +33,7 @@ priv fn direct_split(desk: DirectDesk) -> (DirectWatch, DirectJob) {
     let job = DirectJob { ffmpeg: desk.ffmpeg.clone() }
     for row in desk.rows {
         watch.sources.push(row.plan.source.clone())
+        watch.shown.push(row.plan.source.input.value)
         job.plans.push(row.plan.clone())
     }
     (move watch, move job)
@@ -63,6 +66,11 @@ pub shareable service DirectControl default DirectControl.Off {
     /// On a media tick: the recording session and where its first frame lies on the machine's steady clock.
     fn tick(session: str, zero_ns: i64, now_ns: u64)
     fn session() -> Option<DirectSessionClock>
+    /// A worker says whether it has to know what this input shows. See `direct_match`.
+    fn want(input: u64, on: bool)
+    fn wanted(input: u64) -> bool
+    fn showed(input: u64, move picture: ShownPicture)
+    fn shown(input: u64) -> ShownPictures
 }
 
 /// Nothing is granted. A worker mounted on it ends at once.
@@ -74,6 +82,10 @@ pub layer DirectControl.Off: DirectControl {
     fn close() {}
     fn tick(_session: str, _zero_ns: i64, _now_ns: u64) {}
     fn session() -> Option<DirectSessionClock> { .None }
+    fn want(_input: u64, _on: bool) {}
+    fn wanted(_input: u64) -> bool { false }
+    fn showed(_input: u64, move _picture: ShownPicture) {}
+    fn shown(_input: u64) -> ShownPictures { ShownPictures {} }
 }
 
 priv struct DirectMail {
@@ -81,6 +93,7 @@ priv struct DirectMail {
     closed: bool = false
     view: DirectView = DirectView {}
     clock: DirectTicks = DirectTicks {}
+    shown: Vec<(u64, ShownPictures)> = []
 }
 
 priv fn direct_mail(count: u64) -> std.sync.Mutex<DirectMail> {
@@ -118,6 +131,23 @@ pub layer DirectControl.Live(count: u64): DirectControl {
     fn close() { mail.with { mut m => { m.closed = true } } }
     fn tick(session: str, zero_ns: i64, now_ns: u64) { mail.with { mut m => { note_tick(mut m.clock, session, zero_ns, now_ns) } } }
     fn session() -> Option<DirectSessionClock> { mail.with { mut m => session_clock(m.clock) } }
+    fn want(input: u64, on: bool) {
+        mail.with { mut m =>
+            m.shown.retain { s => s.0 != input }
+            if on { m.shown.push((input, ShownPictures {})) }
+        }
+    }
+    fn wanted(input: u64) -> bool { mail.with { mut m => m.shown.any { s => s.0 == input } } }
+    fn showed(input: u64, move picture: ShownPicture) {
+        mail.with { mut m => { for s in mut m.shown { if s.0 == input { note_shown(mut s.1, picture) } } } }
+    }
+    fn shown(input: u64) -> ShownPictures {
+        mail.with { mut m =>
+            let out = ShownPictures {}
+            for s in m.shown { if s.0 == input { out = s.1.clone() } }
+            out
+        }
+    }
 }
 
 /// On every media tick, with the show and project of that tick.
@@ -162,6 +192,7 @@ priv fn direct_turn(mut desk: DirectDesk, ffmpeg: str) -> bool
         }
         if pump_direct_row(mut row, ffmpeg, closed || order.closed, 1, direct_now()) { busy = true }
         direct_sync(mut row, DirectControl.session(), direct_now())
+        sync_match(mut row.sync, ffmpeg, row.plan.source.input.value, direct_now())
     }
     busy
 }
@@ -218,7 +249,10 @@ priv fn direct_worker(job: DirectJob) -> bool
             break
         }
     }
-    for row in mut desk.rows { direct_sync(mut row, DirectControl.session(), direct_now()) }
+    for row in mut desk.rows {
+        direct_sync(mut row, DirectControl.session(), direct_now())
+        match_drop(mut row.sync.matching)
+    }
     DirectControl.publish(describe_direct(desk), direct_now(), true)
     direct_ok(desk)
 }

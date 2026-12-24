@@ -511,6 +511,7 @@ priv fn agent_script_reply(path: str, args: std.json.Value, msg: freemix.protoco
             received: "${module.received}", manifest: module.source.clone() })? }
     }
     let script = agent_id(args, "script")?
+    if path == "scripts.wat" { return agent_wat_reply(script, msg)? }
     if msg.reply is .Unknown { script: other } && other == script { fail agent_error("not_found", "There is no script with this ID.") }
     let .Detail { detail } = msg.reply else { fail agent_wrong_reply() }
     if detail.row.script != script || detail.page != 0 { fail agent_wrong_reply() }
@@ -587,12 +588,12 @@ priv fn agent_production_reply(path: str, args: std.json.Value, id: str, server:
             m.validate() catch { _ => fail agent_wrong_reply() }
             .Some(agent_clock_reply(args, m)?)
         }
-        .FeedDesk(m) if path is "feeds.mappings" | "feeds.sources" | "data.sources" | "data.preview" | "data.refresh" | "data.select" && m.request_id == id => {
+        .FeedDesk(m) if path is "feeds.mappings" | "data.mappings" | "feeds.sources" | "data.sources" | "data.preview" | "data.refresh" | "data.select" && m.request_id == id => {
             m.validate() catch { _ => fail agent_wrong_reply() }
             if m.server != server { fail agent_wrong_reply() }
             .Some(agent_feed_reply(path, args, id, m)?)
         }
-        .ScriptDesk(m) if path is "scripts.list" | "scripts.get" | "scripts.log" | "scripts.send" && m.request_id == id => {
+        .ScriptDesk(m) if path is "scripts.list" | "scripts.get" | "scripts.log" | "scripts.send" | "scripts.wat" && m.request_id == id => {
             m.validate() catch { _ => fail agent_wrong_reply() }
             if m.server != server { fail agent_wrong_reply() }
             .Some(agent_script_reply(path, args, m)?)

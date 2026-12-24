@@ -62,7 +62,8 @@ pub fn SipMessage.parse(bytes: [u8]) -> SipMessage fails { SipError } {
     }
     if out.header("content-length") is .Some(said) {
         let n = std.num.parse_u64(said) catch { _ => fail SipError.Malformed }
-        if n > out.body.len() { fail SipError.Malformed }
+        // The length counts bytes and may end inside a character.
+        if n > out.body.len() || !out.body.is_char_boundary(n) { fail SipError.Malformed }
         out.body = text[cut + 4..cut + 4 + n].clone()
     }
     for need in ["via", "from", "to", "call-id", "cseq"] { if out.header(need) is .None { fail SipError.Malformed } }

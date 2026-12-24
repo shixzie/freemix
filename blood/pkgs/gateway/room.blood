@@ -74,7 +74,7 @@ priv struct RoomState {
     free: Option<u64>
     cues: Vec<RoomCueList>
     cameras: Vec<RoomCamera>
-    /// The statistics page's lines, "en|es".
+    /// The statistics page's lines, "en|es|en|es": the name, then the rest.
     stats: Vec<str>
 }
 

@@ -1,6 +1,6 @@
 namespace freemixd_main
 
-// Commands whose contents the foreground would read under the core's lock: title edits, playlists and
+// Commands whose contents the foreground would read under the core's lock: title edits, playlists, scripts and
 // WebAssembly modules. The line that brought one waits here until a child has read the same contents.
 
 /// Lines that may wait, over all sessions. A further one is refused at once and may be sent again.
@@ -89,7 +89,7 @@ priv fn vet_worker() needs { VetDesk, Vetting } {
 
 /// Whether the line could hold such a command, without decoding it.
 priv fn vet_worth_a_look(line: str) -> bool {
-    for name in ["\"TitleDesign\"", "\"ListEdit\"", "\"ScriptDeskRequest\""] { if std.text.contains(line, name) { return true } }
+    for name in ["\"TitleDesign\"", "\"ListEdit\"", "\"ScriptDeskRequest\"", "\"SetScript\""] { if std.text.contains(line, name) { return true } }
     // A name can also be spelled with escapes.
     std.text.contains(line, "\\u")
 }
@@ -105,6 +105,13 @@ priv layer VetLines: freemix.server.LineGate needs { VetDesk, DaemonMaintenance 
             .TitleEdit { text } => (.Edit, std.bytes.of_str(text).view_of().to_vec()),
             .Playlist { text } => (.Playlist, std.bytes.of_str(text).view_of().to_vec()),
             .Module { bytes } => (.Module, bytes.clone()),
+            .Script { source, module } => {
+                let out = std.bytes.Bytes.with_capacity(8 + source.len() + module.len())
+                out.push_u64_le(source.len())
+                out.push_bytes(std.bytes.of_str(source).view_of())
+                out.push_bytes(module.view_of())
+                (.Script, std.bytes.Bytes.into_vec(move out))
+            },
         }
         if VetDesk.offer(VetJob { session: session.id, line: line.clone(), about: about.clone(), kind, bytes }) { return true }
         DaemonMaintenance.offer_input_fault(.Some(vet_input_fault(about, .Busy)))

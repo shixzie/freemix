@@ -1,0 +1,160 @@
+namespace freemix.live_audio
+
+// Buses 1 -> 2 -> 3 and 1 -> 3, an output on each, and output 4 on bus 2
+// without input 2.
+priv fn prk_project() -> freemix.model.Project {
+    let p = routed([(.Program, .Bus { bus: bid(1) }), (.Program, .Bus { bus: bid(2) }), (.Program, .Bus { bus: bid(3) })])
+    p.outputs.push(freemix.model.Output { id: oid(4), audio_source: bid(2) })
+    p.output_mix_minus = [freemix.model.OutputMixMinus { output: oid(4), input: iid(2) }]
+    p.audio_buses = [project_node(1, [2, 3]), project_node(2, [3]), project_node(3, [])]
+    p
+}
+
+priv fn prk_show() -> freemix.engine.ShowState {
+    let show = left_show()
+    show.buses = [freemix.engine.ShowBus { bus: bid(1), name: "Root" }, freemix.engine.ShowBus { bus: bid(2), name: "Branch" }, freemix.engine.ShowBus { bus: bid(3), name: "Sum" }]
+    show
+}
+
+priv fn prk_edit(show: freemix.engine.ShowState, bus: u64, change: freemix.engine.StripDspChange) -> freemix.engine.ShowState {
+    let out = freemix.engine.step(show, .BusDsp { edit: freemix.engine.BusDspEdit { bus: 0, change: change.clone(), project: .Some(bid(bus)) } })
+    assert out.accepted()
+    out.show
+}
+
+priv fn prk_run(mut a: LiveAudio, show: freemix.engine.ShowState, blocks: u64) -> [f32; 5] fails { RenderError } {
+    for _ in 0..blocks { let _ = a.render(show, [constant(1, 0.5), constant(2, 0.25)])? }
+    let out = [0.0f32; 5]
+    out[0] = a.master()[0]
+    for id in 1..=4u64 { out[id] = left(a, id)[3] }
+    out
+}
+
+priv fn prk_limit(ceiling_millidb: i32) -> freemix.engine.StripDspChange { .Limiter { limiter: freemix.model.StripLimiter { enabled: true, ceiling_millidb, release_us: 50_000 } } }
+
+test "audio buses: a rack is heard on its bus and on those that it feeds, each output with its own mix" {
+    let show = prk_show()
+    let a = LiveAudio.new(prk_project(), show)?
+    assert all_near(prk_run(mut a, show, 3)?[0..5], [0.75f32, 0.75, 0.75, 1.5, 0.5])
+    assert a.stage.plan == 0 && a.stage.racks.is_empty() && a.stage.sound.is_empty()
+    show = prk_edit(show, 2, .Polarity { inverted: true })
+    // Bus 3 gets Program from bus 1 and its opposite from bus 2.
+    assert all_near(prk_run(mut a, show, 200)?[0..5], [0.75f32, 0.75, -0.75, 0.0, -0.5])
+    assert a.stage.racks.len() == 2 && a.stage.count == 2
+    // The fader is behind the rack and in front of the next bus.
+    show.buses[1].gain_millidb = -6000
+    let half = freemix.audio.db_to_linear(-6000)
+    assert all_near(prk_run(mut a, show, 3)?[0..5], [0.75f32, 0.75, -0.75 * half, 0.75 - 0.75 * half, -0.5 * half])
+    show.buses[1].muted = true
+    assert all_near(prk_run(mut a, show, 3)?[0..5], [0.75f32, 0.75, 0.0, 0.75, 0.0])
+    show.buses[1].muted = false
+    show.buses[1].gain_millidb = 0
+    // Back to flat: after the change nothing of the stage is left.
+    show = prk_edit(show, 2, .Rack { dsp: freemix.model.StripDsp {} })
+    assert show.buses[1].dsp.is_none() && all_near(prk_run(mut a, show, 200)?[0..5], [0.75f32, 0.75, 0.75, 1.5, 0.5])
+    assert a.stage.plan == 0 && a.stage.racks.is_empty()
+}
+
+test "audio buses: a limiter works on the sum of its bus and not on what an output leaves out" {
+    let show = prk_edit(prk_show(), 2, prk_limit(-6_000))
+    let ceiling = freemix.audio.db_to_linear(-6_000)
+    let a = LiveAudio.new(prk_project(), show)?
+    let first = prk_run(mut a, show, 400)?
+    // 0.75 is held at the ceiling. Without input 2 there is 0.5 left, just below it.
+    assert near(first[0], 0.75) && std.f32.abs(first[2] - ceiling) < 0.01 && near(first[4], 0.5)
+    // Two racks on one path: the second hears the first.
+    show = prk_edit(show, 3, prk_limit(-12_000))
+    let both = prk_run(mut a, show, 400)?
+    assert std.f32.abs(both[3] - freemix.audio.db_to_linear(-12_000)) < 0.01 && std.f32.abs(both[2] - ceiling) < 0.01
+}
+
+test "audio buses: racks come, change and go without a click, also across a rebuild and new routes" {
+    let show = freemix.engine.ShowState.demo()
+    show.frame_rate = freemix.types.FPS_50
+    show.buses = [freemix.engine.ShowBus { bus: bid(1), name: "Root" }, freemix.engine.ShowBus { bus: bid(2), name: "Branch" }]
+    let p = routed([(.Program, .Bus { bus: bid(2) })])
+    p.audio_buses = [project_node(1, [2]), project_node(2, [])]
+    let source: Vec<f32> = []
+    for _ in 0..1920 { source.push(0.5) }
+    let block = [SourceBlock { input: show.inputs[0].id, samples: source }]
+    let a = LiveAudio.new(p, show)?
+    for _ in 0..3 { let _ = a.render(show, block)? }
+    let .Some(start) = a.output(oid(1)) else { assert false; return }
+    let last = start[0]
+    let level = last
+    let moved = false
+    for step in 0..60u64 {
+        if step == 4 { show = prk_edit(show, 2, .Polarity { inverted: true }) }
+        // While that still settles, another edit and a delay.
+        if step == 5 { show = prk_edit(show, 2, .Delay { delay: freemix.model.StripDelay { enabled: true, delay_us: 30_000 } }) }
+        if step == 20 { show = prk_edit(show, 1, prk_limit(-20_000)) }
+        if step == 21 { a = a.rebuild(p, show)? }
+        if step == 30 {
+            p.audio_buses.push(project_node(3, []))
+            show.buses.push(freemix.engine.ShowBus { bus: bid(3), name: "New" })
+        }
+        if step == 40 { show = prk_edit(show, 1, .Rack { dsp: freemix.model.StripDsp {} }) }
+        if step == 50 { show = prk_edit(show, 2, .Rack { dsp: freemix.model.StripDsp {} }) }
+        for i in 0..p.audio_buses.len() { p.audio_buses[i].dsp = show.buses[i].dsp.clone() }
+        a.reconcile_outputs(p)?
+        let _ = a.render(show, block)?
+        let .Some(out) = a.output(oid(1)) else { assert false; return }
+        for f in 0..out.len() / 2 {
+            // The largest move is from one sign to the other, over one block.
+            assert std.f32.abs(out[2*f] - last) < 0.0025
+            last = out[2*f]
+        }
+        if last < 0.0 { moved = true }
+    }
+    assert moved && near(last, level)
+}
+
+test "audio buses: a saved rack plays from the first sample, and an output that comes later gets it at once" {
+    let show = prk_edit(prk_show(), 2, .Polarity { inverted: true })
+    let p = prk_project()
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(1, 0.5), constant(2, 0.25)])?
+    assert near(left(a, 2)[0], -0.75) && near(left(a, 3)[0], 0.0)
+    p.outputs.push(freemix.model.Output { id: oid(5), audio_source: bid(2) })
+    a.reconcile_outputs(p)?
+    let _ = a.render(show, [constant(1, 0.5), constant(2, 0.25)])?
+    assert near(left(a, 5)[0], -0.75) && near(left(a, 2)[0], -0.75)
+    // Fade to Black still is the output's own, once.
+    show.switcher.mixes[0].fade_to_black = freemix.switcher.FadeToBlackController.settled(.Black)
+    for _ in 0..2 { let _ = a.render(show, [constant(1, 0.5), constant(2, 0.25)])? }
+    assert near(left(a, 5)[3], 0.0) && near(a.master()[0], 0.75)
+}
+
+test "audio buses: any graph with racks that only turn the sign equals a sum over its paths" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(1, 10)
+    let p = freemix.model.Project {}
+    let show = left_show()
+    show.buses = []
+    let want = Vec.filled(n, 0.0f64)
+    let fed = Vec.filled(n, false)
+    let racks: u64 = 0
+    for i in 0..n {
+        let links: Vec<u64> = []
+        let turned = racks < freemix.model.MAX_AUDIO_BUS_RACKS && t.uint_span(0, 2) == 0
+        let base = if fed[i] { want[i] } else { 0.5 }
+        want[i] = if turned { -base } else { base }
+        for j in (i + 1)..n {
+            if t.uint_span(0, 2) == 0 {
+                links.push(100 + j)
+                want[j] += want[i]
+                fed[j] = true
+            }
+        }
+        p.audio_buses.push(project_node(100 + i, links))
+        let row = freemix.engine.ShowBus { bus: bid(100 + i), name: "B${i}" }
+        if turned {
+            racks += 1
+            row.dsp = .Some(freemix.model.StripDsp { invert_polarity: true })
+        }
+        show.buses.push(move row)
+        p.outputs.push(freemix.model.Output { id: oid(i + 1), audio_source: bid(100 + i) })
+    }
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(1, 0.5)])?
+    for i in 0..n { assert std.f64.abs(left(a, i + 1)[0].to_f64() - want[i]) < 0.0001 * (1.0 + std.f64.abs(want[i])) }
+}

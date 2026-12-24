@@ -245,19 +245,6 @@ priv fn float_layer_grade(
     move p
 }
 
-// Straight BT.709 signal in, straight BT.709 signal out.
-priv fn float_effects(
-    move signal: Vec<f32>, w: u64, h: u64, area: Canvas, effects: [freemix.model.LayerEffect], refusal: VideoError,
-) -> Vec<f32> fails { VideoError } {
-    if effects.len() > freemix.model.MAX_EFFECTS_PER_LAYER { fail refusal.clone() }
-    for effect in effects {
-        let .Some(parsed) = freemix.compositor.VideoEffect.parse(effect.name, effect.parameters) else { fail refusal.clone() }
-        if parsed is .Blur { radius: n } { parsed = .Blur { radius: std.num.min(radius(area, n), w) } }
-        signal = freemix.compositor.apply_float_effect(signal, w, h, parsed) catch { e => fail float_failure(e) }
-    }
-    move signal
-}
-
 priv fn float_alias(
     mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], row: freemix.engine.ShowInput, source: u64, depth: u64,
@@ -294,19 +281,12 @@ priv fn float_alias_look(
         area.design = freemix.types.VideoDimensions { width: r.width.to_u64(), height: r.height.to_u64() }
     }
     if !effects.is_empty() {
-        float_to_signal(run, mut p)
-        p.data = float_effects(move p.data, c.width, c.height, area, effects, VideoError.InvalidAlias(row.id.value))?
-        float_to_light(run, mut p)
+        let steps = look_effects(c.width, area, effects, VideoError.InvalidAlias(row.id.value))?
+        looked(mut p, LookPass { from_light: true, signal: run.signal }, [], [], steps)
     }
     let shape = mask_area(area, mask)
     if shape is .None && level == 255 { return move p }
-    for y in 0..c.height {
-        for x in 0..c.width {
-            let k = level.to_f32() / 255.0 * freemix.compositor.mask_factor(x, y, shape).to_f32() / 255.0
-            let i = (y * c.width + x) * 4
-            for n in 0..4 { p.data[i + n] = p.data[i + n] * k }
-        }
-    }
+    let _ = Bands.rows(mut p.data, c.width, .Veil { level, mask: shape })
     move p
 }
 
@@ -371,8 +351,8 @@ priv fn float_prepared(
     if layer.key is .None && layer.matte is .None && layer.effects.is_empty() && mask_rect(area, layer) is .None { return move p }
     let w = p.width
     let h = p.height
-    float_to_signal(run, mut p)
-    let mask = mask_rect(area, layer)
+    let first = LookPass { from_light: true, mask: mask_rect(area, layer), signal: run.signal }
+    let matte: Vec<f32> = []
     if layer.key is .Some(key) {
         try { key.validate()? } catch { _ => fail VideoError.InvalidLayer(layer.id.value) }
         let r = key.refinement()
@@ -387,38 +367,36 @@ priv fn float_prepared(
                 .Blue { strength } => .Blue(strength)
             }
         }
-        let spill: Option<freemix.compositor.KeySpec> = .None
-        let matte = match key {
-            .Chroma(k) => {
-                let spec: freemix.compositor.KeySpec = .Chroma(freemix.compositor.ChromaKey.new(
-                    freemix.compositor.Rgba8.new(k.red, k.green, k.blue, 255), k.similarity, k.smoothness, k.spill))
-                spill = .Some(spec)
-                freemix.compositor.float_key_matte(p.data, spec, false)
-            }
-            .Luma(k) => freemix.compositor.float_key_matte(p.data,
-                .Luma(freemix.compositor.LumaKey.new(k.low, k.softness, k.invert).with_high(k.high)), false)
-            .Fill(k) => {
-                run.held += 1
-                let picture = float_source(mut cache, mut run, c, show, project, sources, k.key_input, depth + 1)?
-                run.held -= 1
-                if crop is .Some(r) { picture = float_resized(move picture, r, r.width, r.height) }
-                float_to_signal(run, mut picture)
-                freemix.compositor.float_key_matte(picture.data,
-                    .Luma(freemix.compositor.LumaKey.new(k.low, k.softness, k.invert).with_high(k.high)), k.channel == .Alpha)
-            }
+        first.refinement = refinement
+        // A matte that is choked or softened, or another input's, needs all its lines before it can be used.
+        let shaped = refinement.choke != 0 || refinement.edge_softness > 0
+        let spec: freemix.compositor.KeySpec = match key {
+            .Chroma(k) => .Chroma(freemix.compositor.ChromaKey.new(
+                freemix.compositor.Rgba8.new(k.red, k.green, k.blue, 255), k.similarity, k.smoothness, k.spill))
+            .Luma(k) => .Luma(freemix.compositor.LumaKey.new(k.low, k.softness, k.invert).with_high(k.high))
+            .Fill(k) => .Luma(freemix.compositor.LumaKey.new(k.low, k.softness, k.invert).with_high(k.high))
         }
-        freemix.compositor.apply_float_matte(mut p.data, w, h, move matte, spill, refinement, mask) catch { e => fail float_failure(e) }
-    } else if mask is .Some(_) {
-        freemix.compositor.apply_float_matte(mut p.data, w, h, Vec.filled(w * h, 1.0f32), .None,
-            freemix.compositor.MatteRefinement {}, mask) catch { e => fail float_failure(e) }
+        if spec is .Chroma(_) { first.spill = .Some(spec) }
+        if key is .Fill(k) {
+            run.held += 1
+            let picture = float_source(mut cache, mut run, c, show, project, sources, k.key_input, depth + 1)?
+            run.held -= 1
+            if crop is .Some(r) { picture = float_resized(move picture, r, r.width, r.height) }
+            matte = Bands.take(w * h)
+            let _ = Bands.samples(mut matte, w, .Matte { from: picture, key: spec, alpha: k.channel == .Alpha, clips: refinement, light: .Some(run.signal) })
+            float_done(move picture)
+        } else if shaped {
+            matte = Bands.take(w * h)
+            let _ = Bands.samples(mut matte, w, .Matte { from: p, key: spec, alpha: false, clips: refinement, light: .Some(run.signal) })
+        } else { first.key = .Some(spec) }
+        if shaped { matte = refined_plane(move matte, w, h, refinement) }
     }
-    if layer.matte is .Some(matte) {
-        let polygon = matte_polygon(layer, matte)?
-        let cover = freemix.compositor.float_matte_coverage(polygon, w, h, radius(c, matte.feather.to_u64())) catch { e => fail float_failure(e) }
-        for i in 0..w * h { p.data[i * 4 + 3] = p.data[i * 4 + 3] * cover[i] }
-    }
-    p.data = float_effects(move p.data, w, h, c, layer.effects, VideoError.InvalidLayer(layer.id.value))?
-    float_to_light(run, mut p)
+    let steps = look_effects(w, c, layer.effects, VideoError.InvalidLayer(layer.id.value))?
+    if layer.matte is .Some(shape) {
+        let at = cover_place(mut cache.covers, matte_polygon(layer, shape)?, w, h, radius(c, shape.feather.to_u64()))?
+        looked(mut p, move first, matte, cache.covers.rows[at].plane, steps)
+    } else { looked(mut p, move first, matte, [], steps) }
+    Bands.give(move matte)
     move p
 }
 
@@ -484,8 +462,10 @@ priv fn float_scene(
             let placed = float_solid(run, c, 0, 0, 0, 0)?
             float_paint(c, mut placed, spec, p, 1.0)?
             let reach = std.num.max(1u64, radius(c, r.light_wrap_width.to_u64()))
-            let wrapped = freemix.compositor.float_light_wrap(placed, below, r.light_wrap.to_f32() / 255.0, reach) catch { e => fail float_failure(e) }
+            let wrapped = float_blank(c.width, c.height)
+            let _ = Bands.rows(mut wrapped.data, c.width, .Wrap { placed, background: below, amount: r.light_wrap.to_f32() / 255.0, reach })
             float_paint(c, mut below, full_layer(c), wrapped, gain)?
+            float_done(move wrapped)
             float_done(move placed)
         } else { float_paint(c, mut below, spec, p, gain)? }
         float_done(move p)
@@ -656,7 +636,7 @@ priv fn float_keyed(
                 whole.mask = .None
                 let p = float_source(mut cache, mut run, c, show, project, sources, id, 0)?
                 let placed = float_placed(run, c, whole, move p)?
-                overlay_reveal(c, mut placed, layer, mask)
+                let _ = Bands.rows(mut placed.data, c.width, .Reveal { layer, mask, height: c.height })
                 float_paint(c, mut base, full_layer(c), placed, ch.opacity.to_f32() / 255.0)?
                 float_done(move placed)
                 continue
@@ -668,22 +648,6 @@ priv fn float_keyed(
     }
     run.held -= 1
     move base
-}
-
-// Clears the part of a placed overlay whose source pixels `mask` hides.
-priv fn overlay_reveal(
-    c: Canvas, mut placed: freemix.compositor.FloatPicture, layer: freemix.compositor.LayerSpec, mask: freemix.compositor.RectMask,
-) {
-    for y in 0..c.height {
-        for x in 0..c.width {
-            let lx = x.to_i64() - layer.translation_x
-            let ly = y.to_i64() - layer.translation_y
-            let inside = lx >= 0 && ly >= 0 && lx < layer.scale_width.to_i64() && ly < layer.scale_height.to_i64()
-            if inside && freemix.compositor.mask_factor(lx.to_u64() * c.width / layer.scale_width,
-                ly.to_u64() * c.height / layer.scale_height, .Some(mask)) != 0 { continue }
-            for k in 0..4 { placed.data[(y * c.width + x) * 4 + k] = 0.0 }
-        }
-    }
 }
 
 priv fn float_program_look(

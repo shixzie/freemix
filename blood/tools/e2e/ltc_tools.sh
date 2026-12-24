@@ -2,11 +2,12 @@
 # Builds ltcgen and ltcdump into /root/ltc-tools/bin for ltc_files.sh and ltc_daemon.sh: evidence only, never shipped.
 # ltc-tools 0.7.0 (GPL-2) on libltc 1.3.2 (LGPL-3), both by Robin Gareus; Debian no longer has ltc-tools.
 . tools/e2e/lib.sh
+if ! command -v cc >/dev/null || ! command -v git >/dev/null; then { apt-get update -q && apt-get install -y -q gcc libc6-dev git; } >/dev/null 2>&1 || true; fi
 need cc git
 D=/root/ltc-tools
 if [ ! -d "$D/src/.git" ]; then rm -rf "$D/src"; git clone -q --depth 1 --branch v0.7.0 https://github.com/x42/ltc-tools "$D/src" || fail "ltc-tools sources"; fi
 if [ ! -d "$D/libltc/.git" ]; then rm -rf "$D/libltc"; git clone -q --depth 1 --branch v1.3.2 https://github.com/x42/libltc "$D/libltc" || fail "libltc sources"; fi
-[ -f /usr/include/sndfile.h ] || apt-get install -y -q libsndfile1-dev >/dev/null 2>&1 || fail "libsndfile"
+[ -f /usr/include/sndfile.h ] || { apt-get update -q && apt-get install -y -q libsndfile1-dev; } >/dev/null 2>&1 || fail "libsndfile"
 mkdir -p "$D/bin"; cd "$D"
 L="libltc/src/ltc.c libltc/src/decoder.c libltc/src/encoder.c libltc/src/timecode.c"
 C="src/ltcframeutil.c src/timecode.c"

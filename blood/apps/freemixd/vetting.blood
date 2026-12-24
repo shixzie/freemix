@@ -23,20 +23,22 @@ pub enum VetKind {
     Picture
     /// A WebAssembly script module.
     Module
+    /// The text of a script with its length in front, and the module it stands for, if any.
+    Script
     /// A language file (PO).
     Catalogue
     /// Always traps. For the tests of the checker itself; nothing in the daemon asks for it.
     SelftestTrap
 }
 
-pub const VET_KINDS: [VetKind; 13] = [.Project, .Edit, .Template, .Playlist, .Lut, .Pdf, .Pptx, .Odp, .Font, .Picture,
-    .Module, .Catalogue, .SelftestTrap]
+pub const VET_KINDS: [VetKind; 14] = [.Project, .Edit, .Template, .Playlist, .Lut, .Pdf, .Pptx, .Odp, .Font, .Picture,
+    .Module, .Script, .Catalogue, .SelftestTrap]
 
 priv fn vet_word(kind: VetKind) -> str {
     match kind {
         .Project => "project", .Edit => "edit", .Template => "template", .Playlist => "playlist", .Lut => "lut",
         .Pdf => "pdf", .Pptx => "pptx", .Odp => "odp", .Font => "font", .Picture => "picture", .Module => "module",
-        .Catalogue => "catalogue", .SelftestTrap => "selftest-trap",
+        .Script => "script", .Catalogue => "catalogue", .SelftestTrap => "selftest-trap",
     }
 }
 

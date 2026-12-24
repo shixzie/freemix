@@ -4,7 +4,7 @@ priv fn wat_run(text: str, name: str, args: Vec<u64>) -> str {
     match (try wat_load(text, WasmLimits {})) {
         .Err(why) => why.describe(),
         .Ok(made) => {
-            let p = made.1
+            let p = made.program
             let .Some(f) = p.export_func(name) else { return "no ${name}" }
             let m = match spec_start(p) { .Ok(m) => m.clone(), .Err(why) => return why }
             if (try m.begin(p, f, args)).is_err() { return "bad call" }
@@ -30,7 +30,7 @@ test "wat: folded and flat instructions, names and numbers give the same module"
   if $x (result i64) i64.const 1 else $x local.get 0 local.get 0 i64.const 1 i64.sub call 0 i64.mul end $x))"#
     let a = wat_load(folded, WasmLimits {})?
     let b = wat_load(flat, WasmLimits {})?
-    assert a.0 == b.0 && wat_run(folded, "fac", [20]) == "2432902008176640000"
+    assert a.bytes == b.bytes && wat_run(folded, "fac", [20]) == "2432902008176640000"
 }
 
 test "wat: loops, labels, tables, memory, segments and globals work by name" {
@@ -142,8 +142,8 @@ priv fn wat_round(packed: str, mut all: u64, mut same: u64) -> str {
         all += 1
         let text = wasm_to_wat(bytes, spec_limits()) catch { why => return "print: ${why.describe()}" }
         let back = wat_load(text, spec_limits()) catch { why => return "read: ${why.describe()} in ${text[0..std.num.min(text.len(), 3_000)]}" }
-        if back.1 != program { return "another module from ${text[0..std.num.min(text.len(), 3_000)]}" }
-        if back.0 == bytes { same += 1 }
+        if back.program != program { return "another module from ${text[0..std.num.min(text.len(), 3_000)]}" }
+        if back.bytes == bytes { same += 1 }
     }
     ""
 }
@@ -190,5 +190,5 @@ test "wat: how much work a text takes follows from its length, whatever it repea
     // The innermost block of a name is meant, and the outer one again after it.
     let nested = wat_load("(module (func (block %x (block %y (block %x (br %x)) (br %x) (br %y)))))".replace("%", "$"), WasmLimits {})?
     let plain = wat_load("(module (func (block (block (block (br 0)) (br 1) (br 0)))))", WasmLimits {})?
-    assert nested.0 == plain.0
+    assert nested.bytes == plain.bytes
 }

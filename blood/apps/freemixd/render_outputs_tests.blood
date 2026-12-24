@@ -34,7 +34,7 @@ test "render outputs: a pair without other encoders is pumped, reported and drai
         live.video.linear.enabled = true
         live.frames.push(kf_picture(p.inputs[0].id.value, 200, 128))
         let sound: Vec<f32> = Vec.filled(3200, 0.5f32)
-        feed_key_fill(mut live.key_fill, mut live.video, show, p, live.frames, sound, 20)
+        feed_key_fill(mut live.key_fill, mut live.video, show, p, mut live.frames, sound, 20)
         output_tick(mut live, show, p, 20)
         let report = describe_media(live)
         let .Some(pair) = report.key_fill else { assert false; return }
@@ -42,7 +42,7 @@ test "render outputs: a pair without other encoders is pumped, reported and drai
         assert pair.state == "waiting_to_reconnect" && pair.plane == .Some("key") && pair.pairs == 1
         assert !std.json.encode(report).contains("secret")
         show.current_frame += 1
-        feed_key_fill(mut live.key_fill, mut live.video, show, p, live.frames, sound, 800)
+        feed_key_fill(mut live.key_fill, mut live.video, show, p, mut live.frames, sound, 800)
         output_tick(mut live, show, p, 800)
         assert kf_report(live.key_fill).state == "live"
         assert service_outputs(mut live, true)

@@ -65,7 +65,8 @@ pub enum PairRefusal {
     Invalid
     /// Nothing outstanding, or the code was spent, exhausted or too old.
     Expired
-    RateLimited { retry_after_s: u64 }
+    /// Too many guesses: from this address, or from `everyone` together.
+    RateLimited { retry_after_s: u64, everyone: bool }
     Unavailable
 }
 
@@ -221,15 +222,24 @@ priv fn redeem_device(mut s: AccessState, code: str, name: str, client: str) -> 
     if !freemix.api.gateway_pair_code_valid(code) { fail PairRefusal.BadRequest }
     if s.reach is .None { fail PairRefusal.Unavailable }
     let now = mono_ms()
-    if admit_attempt(mut s.attempts, client_group(client), now) is .Some(retry_after_s) {
-        fail PairRefusal.RateLimited { retry_after_s }
+    let candidate = try { freemix.auth.PairingCode.new(code)? } catch { _ => fail PairRefusal.BadRequest }
+    let pairing = s.registry.pairing(now)
+    // Nobody can guess the code of a link (144 random bits), so guesses made elsewhere never hold it up.
+    let linked = if pairing is .Some(open) { open.link.matches(candidate) } else { false }
+    if !linked {
+        if admit_attempt(mut s.attempts, client_group(client), now) is .Some(limit) {
+            fail PairRefusal.RateLimited { retry_after_s: limit.wait_s, everyone: limit.everyone }
+        }
+        let .Some(open) = pairing else { fail PairRefusal.Expired }
+        // Answered here, because the registry withdraws a code after five wrong guesses from anywhere:
+        // a stranger could then end every pairing the operator offers.
+        if !open.short.matches(candidate) { fail PairRefusal.Invalid }
     }
     // Entropy first: a failure here must not spend the pairing.
     let (id, token) = try {
         let raw = std.sys.Random.bytes(32)?
         (freemix.auth.generate_device_id_live()?, "${DEVICE_TOKEN_PREFIX}${freemix.server.web_base64url_encode(raw.view_of())}")
     } catch { _ => fail PairRefusal.Unavailable }
-    let candidate = try { freemix.auth.PairingCode.new(code)? } catch { _ => fail PairRefusal.BadRequest }
     let label = freemix.auth.sanitize_device_name(name) ?? "Web browser"
     let device = try { s.registry.redeem_at(candidate, label, now, wall_ms(), id, token)? } catch {
         freemix.auth.RedeemError.Pairing(.Invalid) => fail PairRefusal.Invalid,

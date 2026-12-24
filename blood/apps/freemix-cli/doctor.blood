@@ -240,9 +240,13 @@ priv fn doctor_files(call: DoctorCli, manifest: str, prefix: str, mut out: Vec<D
         return
     }
     let bad: u64 = 0
+    let seen: u64 = 0
     for row in list {
         let path = "${prefix}/${row.path}"
         let found: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+        // Small Debian images leave out documents and manual pages on purpose.
+        if found.is_none() && (row.path.starts_with("share/doc/") || row.path.starts_with("share/man/")) { continue }
+        seen += 1
         let whole = if found is .Some(s) { s.kind == .File && s.len == row.size && s.len <= DOCTOR_FILE } else { false }
         if whole && call.files {
             let bytes: Option<Vec<u8>> = try std.sys.Fs.read(path)
@@ -252,7 +256,7 @@ priv fn doctor_files(call: DoctorCli, manifest: str, prefix: str, mut out: Vec<D
         bad += 1
         if bad <= 8 { out.push(DoctorRow { id: "files", state: .Failed, text: "this installed file is missing or changed: ${path}", fix: fix.clone() }) }
     }
-    if bad == 0 { out.push(doctor_fine("files", if call.files { "installed files as released, contents compared: ${list.len()}" } else { "installed files present, sizes compared: ${list.len()}" })) }
+    if bad == 0 { out.push(doctor_fine("files", if call.files { "installed files as released, contents compared: ${seen}" } else { "installed files present, sizes compared: ${seen}" })) }
 }
 
 priv fn doctor_look(call: DoctorCli) -> Vec<DoctorRow> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net } {

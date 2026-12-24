@@ -5,7 +5,7 @@
 # freemix-cli built in this slot; installs the clang named in wasm_tools.sh.
 . tools/e2e/lib.sh
 . tools/e2e/wasm_tools.sh
-wasm_packages python3
+wasm_packages python3 procps
 need_binary freemixd
 need_binary freemix-cli
 wasm_clang 19 "$CLANG_19"

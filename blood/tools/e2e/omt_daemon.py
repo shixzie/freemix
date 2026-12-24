@@ -167,6 +167,109 @@ def case_names():
     d.end("names")
 
 
+def case_twins():
+    """Two real senders of one name. The one that was admitted by name is kept (IN-026)."""
+    turn, admin = Daemon.count, secrets.token_hex(32)
+    here, there, own = "10.78.%d.1" % (turn % 200), "10.78.%d.2" % (turn % 200), "tw%da" % turn
+    # The other machine: a network of its own, the same host name.
+    gate = "%s/other%d" % (WORK, turn)
+    dll = [os.environ["DOTNET_ROOT"] + "/dotnet", REF + "/bin/omt_reference.dll"]
+    settings = os.environ["OMT_STORAGE_PATH"] + "/settings.xml"
+    with open(settings, "w") as f:
+        f.write('<?xml version="1.0" encoding="utf-8"?><Settings><DiscoveryServer>omt://%s:6399</DiscoveryServer></Settings>' % here)
+
+    def other(name, seconds):
+        os.path.exists(gate) and os.remove(gate)
+        p = Process("other%d-%d" % (turn, int(time.time() * 1000)), ["unshare", "-n", "sh", "-c", 'while [ ! -e "$0" ]; do sleep 0.1; done; exec "$@"', gate, *dll, "play", name, "seconds=%d" % seconds])
+        time.sleep(0.5)
+        run = lambda *w: subprocess.run(w, check=True)
+        run("ip", "link", "add", own, "type", "veth", "peer", "name", "tw%db" % turn, "netns", str(p.p.pid))
+        run("ip", "addr", "add", here + "/24", "dev", own)
+        run("ip", "link", "set", own, "up")
+        for words in (["link", "set", "lo", "up"], ["addr", "add", there + "/24", "dev", "tw%db" % turn], ["link", "set", "tw%db" % turn, "up"]):
+            run("nsenter", "-t", str(p.p.pid), "-n", "ip", *words)
+        open(gate, "w").close()
+        return p
+
+    # Its network must be there before the server can listen on it.
+    twin = other("Cam", 240)
+    server = Process("directory-twins%d" % turn, [*dll, "directory", "6399", "300", here])
+    ok = until(lambda: server.last("ready") and twin.last("ready port="), 40)
+    check("another machine announces a sender", ok, twin.last("ready port="))
+    name = twin.last("ready port=").split("name=")[-1]
+    path, control = bundle("twins%d" % turn, 1280, 720, 30, 1, {}), free_port()
+    os.environ["FREEMIX_ADMIN_TOKEN"] = admin
+    os.makedirs("%s/twins%d" % (WORK, turn), 0o700)
+    begin = lambda: Daemon(path, "--control-listen", "127.0.0.1:%d" % control, "--admissions", "%s/twins%d/a.json" % (WORK, turn), "--omt-discovery", here + ":6399")
+    d = begin()
+
+    def cli(*words):
+        r = subprocess.run([BIN + "/freemix-cli", "remote", "127.0.0.1:%d" % control, *words], env=dict(os.environ, FREEMIX_CONTROL_TOKEN=admin), capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout + r.stderr
+
+    def row(number):
+        return next((l for l in cli("source")[1].splitlines() if l.startswith("source id=%d " % number)), "")
+
+    linked = lambda p: re.findall(r"connections=(\d+)", p.text())
+    twin_port = twin.last("ready port=").split("=")[1].split()[0]
+    code, said = cli("source", "admit", "Far", "omt", "sender=" + name)
+    check("a sender is admitted by name and pinned to where it is", code == 0 and "%s:%s" % (there, twin_port) in said, said.strip())
+    code, said = cli("source", "admit", "Again", "omt", "sender=" + name)
+    check("the same sender is not admitted twice", code != 0 and "admitted already" in said, said.strip())
+    cli("source", "revoke", "2")
+    code, said = cli("source", "admit", "Ghost", "omt", "sender=" + name + "x")
+    check("a name nobody announces is refused", code != 0 and "lists no sender" in said, said.strip())
+    cli("source", "revoke", "3")
+    code, said = cli("input", "add", "24", "Far", "admission:1")
+    check("it becomes an input", code == 0, said.strip())
+    check("and plays", until(lambda: d.input(24).get("state") == "playing" and d.input(24)["pictures"] > 30), d.input(24))
+    first = d.input(24).get("generation")
+
+    # The same name here, on the machine of the server itself. libomtnet's server
+    # keeps one entry for a name and port, so nobody hears of the first of these.
+    hidden = Peer("play", "Cam", "seconds=200")
+    check("a second sender has the same name and port", hidden.name() == name and hidden.port() == int(twin_port), hidden.last("ready port="))
+    time.sleep(3)
+    check("NOTE the server does not list it", d.input(24).get("fault") is None, d.input(24).get("fault"))
+    near = Peer("play", "Cam", "seconds=200")
+    check("a third has the same name and another port", near.name() == name and near.port() != int(twin_port), near.last("ready port="))
+    near_port = near.port()
+    check("the other is reported on the input", until(lambda: d.input(24).get("fault") == "sender_elsewhere", 30), d.input(24))
+    check("and beside the admission", until(lambda: "another sender now announces this name" in row(1)), row(1))
+    seen = d.input(24)
+    check("the first goes on playing", seen.get("state") == "playing" and seen["generation"] == first, seen)
+    code, said = cli("source", "admit", "Which", "omt", "sender=" + name)
+    check("a name with two senders is not admitted", code != 0 and "more than one sender" in said, said.strip())
+    cli("source", "revoke", "4")
+
+    twin.stop()
+    check("the first leaves", until(lambda: d.input(24).get("state") != "playing"), d.input(24).get("state"))
+    before, until_when = d.input(24)["pictures"], time.time() + 40
+    calm, others = True, lambda: set(linked(near) + linked(hidden))
+    while time.time() < until_when:
+        seen = d.input(24)
+        calm = calm and seen.get("state") != "playing" and seen.get("pictures") == before
+        time.sleep(0.5)
+    check("for 40 s no other is followed", calm and near.alive() and hidden.alive() and others() == {"0"}, "%s; connections to the others: %s" % (d.input(24), others()))
+
+    # A restarted daemon knows the place, not only the name.
+    d.end("twins")
+    d = begin()
+    time.sleep(15)
+    check("nor by the daemon after a restart", d.input(24).get("state") != "playing" and others() == {"0"} and "%s:%s" % (there, twin_port) in row(1), row(1))
+
+    twin = other("Cam", 120)
+    same = until(lambda: twin.last("ready port="), 40).split("=")[1].split()[0] == twin_port if until(lambda: twin.last("ready port="), 40) else False
+    check("the first is taken back where it was", same and until(lambda: d.input(24).get("state") == "playing" and d.input(24)["pictures"] > 30, 60), d.input(24))
+    check("the others never saw a connection", near.alive() and hidden.alive() and others() == {"0"}, "port %s: %s" % (near_port, others()))
+    d.end("twins")
+    for one in (twin, near, hidden, server):
+        one.stop()
+    subprocess.run(["ip", "link", "del", own], stderr=subprocess.DEVNULL)
+    os.remove(settings)
+    del os.environ["FREEMIX_ADMIN_TOKEN"]
+
+
 def case_deep():
     """Ten bits in, through the linear renderer, and out."""
     path = bundle("deep%d" % Daemon.count, 512, 720, 30, 1, {3: network()}, program=3, preview=2)
@@ -221,7 +324,7 @@ def case_camera():
     source.stop()
 
 
-CASES = {"show": case_show, "restarts": case_restarts, "names": case_names, "deep": case_deep, "camera": case_camera}
+CASES = {"show": case_show, "restarts": case_restarts, "names": case_names, "twins": case_twins, "deep": case_deep, "camera": case_camera}
 begin = time.time()
 rounds = int(os.environ.get("OMT_ROUNDS", "3"))
 for turn in range(rounds):

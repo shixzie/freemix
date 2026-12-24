@@ -1,0 +1,7 @@
+namespace freemix_adapter_bluefish
+
+/// The place for a Bluefish444 adapter. Without the vendor's SDK and a card it only refuses; see pkgs/adapter/vendor.blood.
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    provide { freemix.devices.PipewireSys, std.os.Libc } { freemix.adapter.vendor_adapter("freemix-adapter-bluefish", "Bluefish444 SDK", args) }
+}

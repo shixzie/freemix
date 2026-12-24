@@ -1,0 +1,326 @@
+namespace freemix_studio_main
+
+// The session of the Admitted Sources page and its mount. The connection is an
+// `AuthorSession` of its own. A change is written at most once, and names the
+// version of the list that was on the page.
+
+priv const SOURCES_JOB_ROOM: u64 = 8
+priv const SOURCES_FRAME_ROOM: u64 = 2
+priv const SOURCES_COMMAND_MS: u64 = 8_000
+priv const SOURCES_ASK_MS: u64 = 4_000
+priv const SOURCES_POLL_MS: u64 = 2_000
+/// While the server looks at a source or writes its file.
+priv const SOURCES_WATCH_MS: u64 = 200
+
+priv enum SourcesJob {
+    /// Whether the page is on screen or waits for an answer.
+    Show { visible: bool }
+    Refresh
+    /// `epoch` is that of the list the order was made on.
+    Send { epoch: u64, order: SourcesPageOrder }
+}
+
+priv struct SourcesAnswer { token: u64, outcome: SourcesPageOutcome, made: bool }
+
+priv struct SourcesFrame { data: SourcesPageData, answers: Vec<SourcesAnswer> = [] }
+
+priv struct SourcesSent { token: u64, id: str, until_ms: u64, made: bool }
+
+priv struct SourcesLink {
+    nonce: str
+    session: AuthorSession
+    online: bool = false
+    epoch: u64 = 1
+    role: Option<freemix.protocol.Role> = .None
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    serial: u64 = 0
+    status: Option<freemix.protocol.AdmissionMessage> = .None
+    current: bool = false
+    // Rows of one answer, until all are here.
+    part: Option<freemix.protocol.AdmissionMessage> = .None
+    ask: Option<(str, u64)> = .None
+    poll_at: u64 = 0
+    sent: Option<SourcesSent> = .None
+    last_token: u64 = 0
+    answers: Vec<SourcesAnswer> = []
+    changed: bool = true
+}
+
+/// `nonce` must be unique per process: it begins every request's name.
+priv fn new_sources_link(nonce: str) -> SourcesLink { SourcesLink { nonce: nonce.clone(), session: new_author_session(.Sources) } }
+
+priv fn sources_link_report(mut s: SourcesLink, token: u64, outcome: SourcesPageOutcome, made: bool = false) {
+    s.answers.push(SourcesAnswer { token, outcome: outcome.clone(), made })
+    s.changed = true
+}
+
+/// Whatever became of it, the page goes on from what the server holds.
+priv fn sources_link_settle(mut s: SourcesLink, outcome: SourcesPageOutcome) {
+    let .Some(sent) = s.sent.take() else { return }
+    s.current = false
+    s.ask = .None
+    s.part = .None
+    s.poll_at = 0
+    sources_link_report(mut s, sent.token, outcome, sent.made)
+}
+
+priv fn sources_link_refused(mut s: SourcesLink, id: str, code: str, message: str, now_ms: u64) {
+    if s.sent is .Some(sent) && sent.id == id {
+        let lost = code == "internal" || code == "session_invalid"
+        return sources_link_settle(mut s, if lost { SourcesPageOutcome.Unknown } else { SourcesPageOutcome.Refused { why: message.clone() } })
+    }
+    let mine = s.ask is .Some(ask) && ask.0 == id
+    if !mine { return }
+    s.ask = .None
+    s.part = .None
+    s.poll_at = now_ms.saturating_add(PLUGIN_LINK_REST_MS)
+    // Too many questions at once is no news for the operator.
+    if code == "resource_exhausted" { return }
+    s.current = false
+    s.status = .None
+    s.problem = sources_said(message)
+    s.changed = true
+}
+
+priv fn sources_link_page(mut s: SourcesLink, move page: freemix.protocol.AdmissionMessage, now_ms: u64) {
+    if s.part.take() is .Some(part) {
+        // The list changed between two pages: read it again.
+        if part.version != page.version || page.from.to_u64() != part.rows.len() {
+            s.poll_at = now_ms
+            return
+        }
+        let rows = part.rows.clone()
+        for row in page.rows { rows.push(row.clone()) }
+        page.rows = rows
+        page.from = 0
+    } else if page.from != 0 {
+        s.poll_at = now_ms
+        return
+    }
+    if page.rows.len() < page.total.to_u64() && !page.rows.is_empty() {
+        s.part = .Some(page)
+        s.poll_at = now_ms
+        return
+    }
+    if page.file == "writing" || (page.rows.any { row => row.state == "checking" }) { s.poll_at = std.num.min(s.poll_at, now_ms.saturating_add(SOURCES_WATCH_MS)) }
+    let same = s.current && s.status is .Some(old) && freemix.protocol.AdmissionMessage { request_id: page.request_id.clone(), ..old.clone() } == page
+    if !same || !s.problem.en.is_empty() { s.changed = true }
+    s.status = .Some(page)
+    s.current = true
+    s.problem = sources_none()
+}
+
+priv fn sources_link_frame_in(mut s: SourcesLink, move frame: freemix.client.InboundFrame, now_ms: u64) {
+    match move frame {
+        .CommandResult(.Rejected { id, code, message, .. }) => sources_link_refused(mut s, id, code, message, now_ms),
+        .Server(.Error(error)) => if error.request_id is .Some(id) { sources_link_refused(mut s, id, error.error.code, error.error.message, now_ms) },
+        .Server(.Admission(page)) => {
+            if (try page.validate()).is_err() { return }
+            if s.sent is .Some(sent) && sent.id == page.request_id {
+                // This answer has the one row that was changed. The list is read again.
+                return sources_link_settle(mut s, .Done { admission: page.changed ?? 0 })
+            }
+            let mine = s.ask is .Some(ask) && ask.0 == page.request_id
+            if !mine { return }
+            s.ask = .None
+            sources_link_page(mut s, move page, now_ms)
+        }
+        _ => (),
+    }
+}
+
+priv fn sources_link_news(mut s: SourcesLink, move news: Vec<AuthorNews>, now_ms: u64) {
+    for one in news {
+        match one {
+            .Up { role, .. } => {
+                s.online = true
+                s.role = .Some(role)
+                s.problem = sources_none()
+                s.poll_at = 0
+                s.changed = true
+            }
+            .Denied { role, why, .. } => {
+                s.online = false
+                s.role = .Some(role)
+                s.problem = why.clone()
+                s.changed = true
+            }
+            .Down { why, renewing } => {
+                // The new epoch tells the page that what was out is uncertain.
+                if s.online || s.sent.is_some() { s.epoch += 1 }
+                s.online = renewing
+                s.sent = .None
+                s.answers = []
+                s.ask = .None
+                s.part = .None
+                s.current = false
+                if !renewing {
+                    s.role = .None
+                    s.status = .None
+                    s.problem = why.clone()
+                }
+                s.changed = true
+            }
+            .Frame(frame) => sources_link_frame_in(mut s, frame.clone(), now_ms)
+        }
+    }
+}
+
+priv fn sources_link_write(mut s: SourcesLink, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if author_session_write(s.session, line) { return }
+    let news: Vec<AuthorNews> = []
+    author_session_lost(mut s.session, now_ms, mut news)
+    sources_link_news(mut s, move news, now_ms)
+}
+
+/// Advances the session without waiting. Call it every few milliseconds.
+priv fn sources_link_step(mut s: SourcesLink, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let news: Vec<AuthorNews> = []
+    author_session_step(mut s.session, target, now_ms, mut news)
+    sources_link_news(mut s, move news, now_ms)
+    let late = s.sent is .Some(sent) && now_ms >= sent.until_ms
+    if late { sources_link_settle(mut s, .Unknown) }
+    let more: Vec<AuthorNews> = []
+    author_session_tend(mut s.session, s.sent.is_some(), now_ms, mut more)
+    sources_link_news(mut s, move more, now_ms)
+    if s.session.phase != .Live || !s.session.wanted || s.sent.is_some() || now_ms < s.poll_at { return }
+    if s.ask is .Some(ask) && now_ms.saturating_sub(ask.1) < SOURCES_ASK_MS { return }
+    s.serial += 1
+    let id = "${s.nonce}-sources-read-${s.serial}"
+    let from: u32 = if s.part is .Some(part) { part.rows.len().to_u32() } else { 0 }
+    let .Some(line) = author_line(.AdmissionRequest(freemix.protocol.AdmissionRequest { request_id: id.clone(), action: .List { from } })) else { return }
+    s.ask = .Some((id, now_ms))
+    s.poll_at = now_ms.saturating_add(SOURCES_POLL_MS)
+    sources_link_write(mut s, line, now_ms)
+}
+
+/// The version of what is on the page. A change of an older list is refused.
+priv fn sources_versioned(action: freemix.protocol.AdmissionAction, version: str) -> freemix.protocol.AdmissionAction {
+    let v = version.clone()
+    match action {
+        .Admit { name, source, .. } => .Admit { version: v, name: name.clone(), source: source.clone() }
+        .Revoke { admission, .. } => .Revoke { version: v, admission }
+        .Check { admission, .. } => .Check { version: v, admission }
+        .List { .. } | .Files { .. } => action.clone()
+    }
+}
+
+priv fn sources_link_send(mut s: SourcesLink, epoch: u64, order: SourcesPageOrder, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let token = order.token
+    // Made for a connection that broke, or sent already.
+    if epoch != s.epoch || token <= s.last_token { return }
+    s.last_token = token
+    if s.session.phase != .Live || s.sent.is_some() { return sources_link_report(mut s, token, .Unsent) }
+    let .Some(status) = s.status else { return sources_link_report(mut s, token, .Unsent) }
+    let id = "${s.nonce}-sources-${token}"
+    let action = sources_versioned(order.action, status.version)
+    let made = action is .Admit { .. }
+    let .Some(line) = author_line(.AdmissionRequest(freemix.protocol.AdmissionRequest { request_id: id.clone(), action })) else { return sources_link_report(mut s, token, .Unsent) }
+    s.sent = .Some(SourcesSent { token, id, until_ms: now_ms.saturating_add(SOURCES_COMMAND_MS), made })
+    // Part of the line may have left.
+    sources_link_write(mut s, line, now_ms)
+}
+
+priv fn sources_link_job(mut s: SourcesLink, job: SourcesJob, now_ms: u64) needs { freemix.client.ClientTransport } {
+    match job {
+        .Show { visible } => author_session_want(mut s.session, visible, now_ms),
+        .Refresh => {
+            if s.session.phase == .Idle { author_session_retry(mut s.session, now_ms) }
+            s.poll_at = 0
+        }
+        .Send { epoch, order } => sources_link_send(mut s, epoch, order, now_ms),
+    }
+    s.changed = true
+}
+
+priv fn sources_link_frame(s: SourcesLink) -> SourcesFrame {
+    let answers: Vec<SourcesAnswer> = []
+    for a in s.answers { answers.push(SourcesAnswer { token: a.token, outcome: a.outcome.clone(), made: a.made }) }
+    SourcesFrame { data: SourcesPageData { online: s.online, epoch: s.epoch, role: s.role, problem: s.problem.clone(), current: s.current, status: s.status.clone() }, answers }
+}
+
+/// Owns the session until `jobs` is closed. Nothing that still waits then is sent.
+priv fn sources_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<SourcesJob>, frames: std.sync.Channel<SourcesFrame>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = new_sources_link(nonce)
+        loop {
+            let now = std.sys.Clock.now() / 1_000_000
+            for _ in 0..SOURCES_JOB_ROOM {
+                match jobs.try_recv() {
+                    .Ok(job) => sources_link_job(mut s, job, now),
+                    .Err(.Closed) => {
+                        author_session_close(mut s.session)
+                        return
+                    }
+                    .Err(.Empty) => break,
+                }
+            }
+            sources_link_step(mut s, target, now)
+            // A frame without room is made again, with its answers.
+            if s.changed && frames.try_send(sources_link_frame(s)) is .Ok(_) {
+                s.changed = false
+                s.answers = []
+            }
+            let rest: i64 = if s.session.phase == .Idle { 40 } else { 4 }
+            std.tasks.sleep(std.time.millis(rest)) catch {
+                _ => {
+                    author_session_close(mut s.session)
+                    return
+                }
+            }
+        }
+    }
+}
+
+// ---- The window's side ---------------------------------------------------
+
+/// The page and what it knows of its session. Main thread.
+priv struct SourcesMount {
+    state: SourcesPageState = SourcesPageState {}
+    data: SourcesPageData = SourcesPageData {}
+    told: bool = false
+}
+
+priv fn sources_mount_take(mut m: SourcesMount, move frame: SourcesFrame) {
+    // Answers of a connection the page has not seen yet are for nobody.
+    if frame.data.epoch == m.data.epoch || m.data.epoch == 0 {
+        for answer in frame.answers { let _ = sources_answer(mut m.state, answer.token, answer.outcome, answer.made) }
+    }
+    m.data = frame.data.clone()
+}
+
+/// Call once per pass, also while another page is shown and before any press.
+priv fn sources_mount_pull(mut m: SourcesMount, visible: bool, now_ms: u64, jobs: std.sync.Channel<SourcesJob>, frames: std.sync.Channel<SourcesFrame>) {
+    while frames.try_recv() is .Ok(frame) {
+        sources_mount_take(mut m, move frame)
+        sources_sync(mut m.state, m.data, now_ms)
+    }
+    sources_sync(mut m.state, m.data, now_ms)
+    let wanted = visible || m.state.flight.is_some()
+    if wanted != m.told && jobs.try_send(.Show { visible: wanted }) is .Ok(_) { m.told = wanted }
+}
+
+priv fn sources_mount_press(mut m: SourcesMount, tag: i64, now_ms: u64, jobs: std.sync.Channel<SourcesJob>) {
+    if tag == AM_REFRESH {
+        let _ = jobs.try_send(.Refresh)
+        return
+    }
+    let .Some(order) = sources_press(mut m.state, m.data, tag, now_ms) else { return }
+    let token = order.token
+    if jobs.try_send(.Send { epoch: m.data.epoch, order: move order }) is .Err(_) { let _ = sources_answer(mut m.state, token, .Unsent, false) }
+}
+
+/// Call after the worker has ended.
+priv fn sources_mount_end(mut m: SourcesMount, frames: std.sync.Channel<SourcesFrame>) {
+    while frames.try_recv() is .Ok(frame) { sources_mount_take(mut m, move frame) }
+    m.state = SourcesPageState {}
+    m.data = SourcesPageData {}
+}
+
+priv fn sources_mount_reported(m: SourcesMount) -> bool { !m.data.problem.en.is_empty() || (m.data.online && m.data.current) }
+
+/// Why a control of the page is off, for the window's Help.
+priv fn guide_sources_reason(m: SourcesMount, tag: i64) -> str {
+    guide_joined(if tag == 0 { sources_blocked(m.state, m.data) } else { sources_off(m.state, m.data, tag) })
+}

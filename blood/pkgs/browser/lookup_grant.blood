@@ -1,0 +1,29 @@
+namespace freemix.browser
+
+// Which names a helper may look up. The host judges every request, but only
+// once it has an address, and looking up a name tells it to whoever runs that
+// name's server. A page could send data out that way.
+
+/// The hosts the page may use, as `HostPattern` texts with commas between them.
+pub const BROWSER_ENV_HOSTS: str = "FREEMIX_BROWSER_HOSTS"
+
+/// What a helper finds in BROWSER_ENV_HOSTS. Without it no name is looked up.
+pub fn browser_lookup_hosts(value: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for host in split_char(value ?? "", 44) { if !host.is_empty() { out.push(host.clone()) } }
+    out
+}
+
+/// Whether the name of `host` may be looked up at all.
+pub fn browser_may_look_up(hosts: Vec<str>, host: str) -> bool {
+    let asked = UrlHost.parse(host) catch { _ => return false }
+    for text in hosts { if (try HostPattern.parse(text)) is .Ok(pattern) && pattern.matches(asked) { return true } }
+    false
+}
+
+/// The value for one grant: the page's own host, then the further ones.
+priv fn lookup_hosts_text(grant: BrowserGrant) -> str {
+    let hosts = if (try NormalizedUrl.parse(grant.url, DEFAULT_MAX_URL_BYTES)) is .Ok(url) && url.host() is .Some(own) { own.text() } else { "" }
+    for host in grant.hosts { hosts.push(",${host}") }
+    hosts
+}

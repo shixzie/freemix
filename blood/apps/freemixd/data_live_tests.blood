@@ -165,7 +165,7 @@ test "data live: chat rows from a stream reach the title, newest first, and a lo
     provide { DataFeeds.Live(launch), std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
         let desk = FeedDesk {}
         let core = fd_core(feed_show(4, 9))
-        bind_feed_titles(core)
+        bind_feed_titles(mut core)
         feed_turn_at(mut desk, launch, 0)
         let lines = freemix.data.StreamRows.new(3)
         for (at, text) in [(100u64, "hello"), (300, "second"), (500, "third")] {
@@ -198,65 +198,108 @@ test "data live: the desk counts pushes that were refused at the door" {
     }
 }
 
-test "data live: a mapping that waits for an operator still waits after a restart, until it is resumed" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
-        let tmp = std.test.TempDir.with_prefix("fm-holds")?
-        defer std.test.TempDir.close_quiet(move tmp)
-        let state = "${std.test.TempDir.path(tmp)}/feeds"
-        let core = fd_core(feed_show(4, 9))
-        let name = freemix.titles.FieldId.new(1)
-        for run in 0..4u64 {
+/// One edit from the title desk, as an operator makes it.
+priv fn dlt_type(mut core: freemix.control.ControlCore, tag: str, field: u64, text: str) -> bool
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let cmd = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: tag.clone(), idempotency_key: tag.clone(), expected_revision: .None, deadline_ms: .None
+        payload: .Title { operation: .Fields { input: freemix.protocol.WireInputId { value: 7 }, base_revision: core.show().titles[0].runtime.revision(), require: .OffAir,
+            fields: [freemix.protocol.WireTitleField { field: freemix.protocol.WireTitleFieldId { value: field }, value: .Text { text: text.clone() } }] } }
+    }
+    (try freemix.control.control_submit_at(mut core, fd_caller(.Admin), cmd, 1_000)) is .Ok(.Accepted { .. })
+}
+
+/// Another run of the daemon on what the last one left in the project.
+priv fn dlt_restart(core: freemix.control.ControlCore, run: u64) -> freemix.control.ControlCore {
+    let show = feed_show(4, 9)
+    let text = std.json.encode(core.show().inputs[0].saved_kind.clone())
+    let saved = std.json.decode<Option<freemix.model.InputKind>>(text) catch { _ => return core.clone() }
+    let .Some(.Title { title }) = saved else { return core.clone() }
+    let .Some(fields) = freemix.engine.restore_title_fields(show.titles[0].runtime.scene.fields, title) else { return core.clone() }
+    show.titles[0].runtime.scene.fields = fields
+    show.inputs[0].saved_kind = .Some(.Title { title })
+    let next = fd_core(show)
+    next.server.log_id = "log-${run}"
+    next
+}
+
+priv fn dlt_name(core: freemix.control.ControlCore) -> str {
+    match core.show().titles[0].runtime.value(freemix.titles.FieldId.new(1)) { .Some(.Text(text)) => text.clone(), _ => "?" }
+}
+
+test "data live: an operator's edit that no new row has met yet is still there after restarts, until it is resumed" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let show = feed_show(4, 9)
+        // Never filled by a feed.
+        show.inputs[0].saved_kind = .Some(.Title { title: freemix.model.TitleInput { template_uri: "asset://titles/lower.fmtitle", field_revision: 9 } })
+        let core = fd_core(show)
+        for run in 0..5u64 {
             let launch = feed_launch("live")?
             launch.run = 700 + run
-            // A daemon takes a new log identity on every start.
-            core.server.log_id = "log-${run}"
-            restore_feed_holds(mut launch, state)?
-            assert launch.holds.len() == (if run == 1 || run == 2 { 1 } else { 0 })
+            if run > 0 { core = dlt_restart(core, run) }
             provide { DataFeeds.Live(launch) } {
-                let desk = FeedDesk { holds: launch.holds.clone(), saved: launch.holds.clone() }
+                let desk = FeedDesk {}
                 DataFeeds.open_pushes(0)
-                // Before the title is ready the hold is kept, not dropped.
-                feed_turn_at(mut desk, launch, 0)
-                save_feed_holds(mut desk, launch, 0)
-                assert desk.holds == launch.holds
-                DataFeeds.bind(feed_targets(DataFeeds.wanted(), core.show()))
+                bind_feed_titles(mut core)
+                feed_turn_at(mut desk, launch, 1)
                 let stamp = 6_000 + run
                 let body = "name,score\nRow${run},3\n"
                 assert DataFeeds.push("live", stamp, feed_sign("live", stamp, body), std.bytes.of_str(body).view_of(), 0, 6_000) is .Queued
                 if run == 0 {
-                    feed_turn_at(mut desk, launch, 10)
-                    // An operator writes between the read and the frame.
-                    let input = freemix.types.InputId { value: 7 }
-                    let write = freemix.engine.EngineCommand.SetTitleFields { input, expected_revision: 9,
-                        fields: [freemix.titles.FieldUpdate.new(name, .Text("Manual"))] }
-                    assert freemix.control.submit_feed_fields(mut core, input, 4, 500, write).is_none()
-                    assert tick_feeds(mut core, 10) == 1
+                    // The claim is saved before any row has come.
+                    assert core.revision() == 1 && core.show().titles[0].runtime.revision() == 9
+                    bind_feed_titles(mut core)
+                    assert core.revision() == 1
                 }
                 feed_turn_at(mut desk, launch, 200)
                 assert tick_feeds(mut core, 210) == 0
-                let shown = if run == 3 { "Row3" } else { "Manual" }
-                assert core.show().titles[0].runtime.value(name) == .Some(.Text(shown))
-                if run == 2 {
-                    assert DataFeeds.resume("lower", core.show().titles[0].runtime.revision())
-                    feed_turn_at(mut desk, launch, 300)
-                    assert tick_feeds(mut core, 310) == 0
-                    assert core.show().titles[0].runtime.value(name) == .Some(.Text("Row2"))
+                match run {
+                    0 => {
+                        assert dlt_name(core) == "Row0"
+                        assert dlt_type(mut core, "by-hand", 1, "Manual")
+                        // Nothing contests it before this run ends.
+                    }
+                    1 | 2 => {
+                        assert dlt_name(core) == "Manual"
+                        feed_turn_at(mut desk, launch, 300)
+                        assert fd_row(core.show())?.0 == .Conflict
+                    }
+                    3 => {
+                        assert dlt_name(core) == "Manual"
+                        assert DataFeeds.resume("lower", core.show().titles[0].runtime.revision())
+                        feed_turn_at(mut desk, launch, 300)
+                        assert tick_feeds(mut core, 310) == 0
+                        assert dlt_name(core) == "Row3"
+                    }
+                    _ => { assert dlt_name(core) == "Row4" }
                 }
-                save_feed_holds(mut desk, launch, 400)
             }
         }
-        let launch = feed_launch("live")?
-        restore_feed_holds(mut launch, state)?
-        let .Some(path) = launch.holds_file.clone() else { return assert false }
-        let link = launch.links[0].clone()
-        let kept = FeedHold { mapping: "lower", input: 7, template: link.template_uri.clone(), reason: "conflict" }
-        assert feed_hold_of([kept.clone()], link) is .Some(_)
-        for other in [FeedHold { mapping: "x", ..kept.clone() }, FeedHold { input: 8, ..kept.clone() }, FeedHold { template: "asset://titles/o.fmtitle", ..kept.clone() }] {
-            assert feed_hold_of([other.clone()], link) is .None
-        }
-        for text in ["{", "{\"version\":2,\"held\":[]}", "{\"version\":1,\"held\":[{\"mapping\":\"lower\",\"input\":7,\"template\":\"t\",\"reason\":\"why\"}]}"] {
-            freemix.persistence.replace_private(path, std.bytes.of_str(text).view_of())?
-            assert (try restore_feed_holds(mut launch, state)) is .Err(.Holds)
+    }
+}
+
+test "data live: an edit made before the first row ever came also holds, one of a free field does not" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        for (field, wanted) in [(1u64, "Manual"), (3, "Row")] {
+            let show = feed_show(4, 9)
+            show.inputs[0].saved_kind = .Some(.Title { title: freemix.model.TitleInput { template_uri: "asset://titles/lower.fmtitle", field_revision: 9 } })
+            let core = fd_core(show)
+            let launch = feed_launch("live")?
+            provide { DataFeeds.Live(launch) } { bind_feed_titles(mut core) }
+            if field == 1 { assert dlt_type(mut core, "early", 1, "Manual") }
+            core = dlt_restart(core, 1)
+            launch.run = 801
+            provide { DataFeeds.Live(launch) } {
+                let desk = FeedDesk {}
+                DataFeeds.open_pushes(0)
+                bind_feed_titles(mut core)
+                feed_turn_at(mut desk, launch, 1)
+                let body = "name,score\nRow,3\n"
+                assert DataFeeds.push("live", 6_000, feed_sign("live", 6_000, body), std.bytes.of_str(body).view_of(), 0, 6_000) is .Queued
+                feed_turn_at(mut desk, launch, 200)
+                assert tick_feeds(mut core, 210) == 0
+                assert dlt_name(core) == wanted
+            }
         }
     }
 }

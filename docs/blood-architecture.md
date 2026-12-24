@@ -2,7 +2,7 @@
 
 Status: living document for the pure-Blood rewrite (`blood/` workspace, branch `blood-rewrite`)
 Language/toolchain: Blood `0.0.19` (Anomaly), pre-alpha; store vintage `#c0ae8ad1`
-Compatibility contract: protocol **2.197**, project/preset schema **118**, exact current versions only (no legacy migrations)
+Compatibility contract: protocol **2.198**, project/preset schema **118**, exact current versions only (no legacy migrations)
 
 ---
 
@@ -15,7 +15,7 @@ reference: **no `cargo`, `rustc`, Rust tests, or Rust builds were executed** for
 
 A `.freemix` project is always a **directory bundle** containing `project.json` (schema 118)
 plus `journal/journal.log`, `autosave/`, `assets/`, and `titles/`. The wire protocol is frozen
-at **2.197**; unsupported versions are rejected with `WireError.UnsupportedVersion` /
+at **2.198**; unsupported versions are rejected with `WireError.UnsupportedVersion` /
 `"unsupported_protocol_version"`, never migrated.
 
 What exists today:
@@ -330,7 +330,7 @@ Key structural rules from the integration ledger:
    `freemix.ingress.Authority` (handshake/submit/snapshot/events_page), not engine/control.
    `freemix.control` implements `Authority`; `ClientTransport.AuthorityBridge` loops back
    in-process; `freemix.transport` binds TCP lines to `SessionServer` via `std.sys.Net`.
-6. **Exact protocol contract.** `freemix.protocol` is frozen at 2.197 with LF-terminated
+6. **Exact protocol contract.** `freemix.protocol` is frozen at 2.198 with LF-terminated
    JSON line codecs (`\r` rejected, 64 KiB cap, bounded validation). Since `ServerMessage`
    lacks `CommandResult`, `server`/`client` share one canonical envelope
    `{"kind":"command_result","result":...}`; everything else uses protocol line codecs.
@@ -357,7 +357,7 @@ pure-Blood workspace.
 | `crates/foundation/fm-preset-file` | `freemix.preset` | `.fmpreset`/`.fmgrade`/`.fmshortcuts` schema 118, strict JSON reader, built-ins |
 | `crates/foundation/fm-record-doc` | `freemix.record` | Merged with `fm-record`: manifests, CRC32 `FMRC` records, session docs |
 | `crates/foundation/fm-model` | `freemix.model` | Project schema 118, validation, audio/routing/scenes/outputs, SoA rows |
-| `crates/foundation/fm-protocol` | `freemix.protocol` | Protocol 2.197 wire types, handshake negotiation, line codecs, bounds |
+| `crates/foundation/fm-protocol` | `freemix.protocol` | Protocol 2.198 wire types, handshake negotiation, line codecs, bounds |
 | `crates/foundation/fm-script` | `freemix.script` | Grammar, AST/formatter, interpreter/resume, budgets/limits, project script storage |
 | `crates/foundation/fm-types` | `freemix.types` (`types.blood`) | IDs, refinements, frame rates/timecode/formats, raw video/audio, errors |
 | `crates/foundation/fm-plugin-api` | `freemix.plugin_api` | Merged with `fm-plugin-host-api`: ABI, grants, manifests, catalog, chain, exchange, `PluginHost`, reference rack |
@@ -540,7 +540,7 @@ final rev 7` exit 0; live HTTP stub test verified Bearer header and exact JSON b
    → maps `CommandPayload` → `engine.prepare` → persist accepted/irreversible →
    `engine.commit` → retains durable batches; `control_events_page` serves them.
 4. Results use the canonical envelope `{"kind":"command_result","result":...}` (protocol
-   2.197 `ServerMessage` lacks a `CommandResult` variant); events/snapshots use
+   2.198 `ServerMessage` lacks a `CommandResult` variant); events/snapshots use
    `protocol.encode_server_line`. `ClientSession` applies snapshot, `EventMessage`,
    `RevisionDelta`, `DurableEventBatch`, and gap resync (`apply_gap`); optimistic
    `SelectPreview` reconciles on ack/snapshot; heartbeats use server `Heartbeat` + client

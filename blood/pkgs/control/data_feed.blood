@@ -6,8 +6,20 @@ namespace freemix.control
 pub fn submit_feed_fields(mut core: ControlCore, input: freemix.types.InputId, generation: u64,
     batch: u64, command: freemix.engine.EngineCommand) -> Option<freemix.command.RejectionCode>
     needs { freemix.persistence.ProjectPersistence } {
-    let .SetTitleFields { input: target, fields, .. } = command else { return .Some(.InvalidCommand) }
+    let .SetTitleFields { input: target, expected_revision, fields } = command else { return .Some(.InvalidCommand) }
     if input != target || fields.is_empty() || batch == 0 { return .Some(.InvalidCommand) }
+    submit_feed(mut core, input, generation, batch, .FeedTitleFields { input, expected_revision, fields: fields.clone() })
+}
+
+/// Marks a title that a feed is about to fill for the first time, so that an
+/// edit made before its first row is still known as one after a restart.
+pub fn claim_feed_title(mut core: ControlCore, input: freemix.types.InputId, generation: u64) -> Option<freemix.command.RejectionCode>
+    needs { freemix.persistence.ProjectPersistence } {
+    submit_feed(mut core, input, generation, 0, .FeedTitleFields { input, expected_revision: 0, fields: [] })
+}
+
+priv fn submit_feed(mut core: ControlCore, input: freemix.types.InputId, generation: u64, batch: u64, move command: freemix.engine.EngineCommand)
+    -> Option<freemix.command.RejectionCode> needs { freemix.persistence.ProjectPersistence } {
     let show = freemix.engine.authority_show_view(core.engine)
     let .Some(row) = show.input_by_id(input) else { return .Some(.NotFound) }
     if row.generation != generation || row.lifecycle.closed || !(row.source is .Title) { return .Some(.NotFound) }
@@ -20,7 +32,7 @@ pub fn submit_feed_fields(mut core: ControlCore, input: freemix.types.InputId, g
     let key = automation_key(adapter, "${freemix.persistence.sha256_text(core.server.log_id)}-${batch}")
     let intent = Submission { id: key.clone(), idempotency_key: key, expected_revision: .Some(revision),
         origin: .DataFeed { input: input.value, batch }, actor: .Some(.Automation(adapter)) }
-    let result = submit_plan(mut core, intent, ControlCommandPlan { commands: [command.clone()] }, now) catch {
+    let result = submit_plan(mut core, intent, ControlCommandPlan { commands: [command] }, now) catch {
         _ => return .Some(.Unavailable)
     }
     match result {

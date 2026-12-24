@@ -1,0 +1,193 @@
+namespace freemix.live_video
+
+// What a layer or an alias goes through between its source and the canvas:
+// key, matte, mask and effects, on the straight BT.709 signal. Whatever looks
+// at one pixel only is done in one pass, a line at a time, so that the line is
+// still in the nearest cache for the next step. Only stages that look at other
+// pixels (choke, softness, blur, sharpen, deinterlace, flip) take a pass.
+
+/// One pass: the steps in the order of the fields.
+priv struct LookPass {
+    /// From premultiplied light, or from the signal of an earlier pass.
+    from_light: bool
+    /// The line's own matte, if no plane holds a finished one.
+    key: Option<freemix.compositor.KeySpec> = .None
+    /// Whose spill to take out.
+    spill: Option<freemix.compositor.KeySpec> = .None
+    refinement: freemix.compositor.MatteRefinement = freemix.compositor.MatteRefinement {}
+    mask: Option<freemix.compositor.RectMask> = .None
+    effects: Vec<freemix.compositor.VideoEffect> = []
+    to_light: bool = false
+    signal: freemix.color.FloatSignal
+}
+
+/// Planes of one sample a pixel, and other pictures that are not RGBA rows.
+priv enum SampleWork {
+    /// The matte of a key, from light or from the signal.
+    Matte { from: view freemix.compositor.FloatPicture, key: freemix.compositor.KeySpec, alpha: bool, clips: freemix.compositor.MatteRefinement, light: Option<freemix.color.FloatSignal> }
+    Cover { matte: freemix.compositor.GarbageMatte, height: u64, feather: u64 }
+    ChokeAcross { from: view Vec<f32>, radius: u64, erode: bool }
+    ChokeDown { from: view Vec<f32>, height: u64, radius: u64, erode: bool }
+    /// `width` and `height` are those of `from`; the rows made are its columns.
+    Box { from: view Vec<f32>, channels: u64, width: u64, height: u64, radius: u64, clamp: bool }
+}
+
+priv fn band_samples(work: SampleWork, line: u64, row: u64, mut band: [f32]) -> bool {
+    match work {
+        .Matte { from, key, alpha, clips, light } => {
+            let stride = from.width * 4
+            let scratch: Vec<f32> = if light is .Some(_) { Vec.filled(stride, 0.0f32) } else { [] }
+            for n in 0..band.len() / line {
+                let own = from.data[(row + n) * stride..(row + n + 1) * stride]
+                if light is .Some(signal) {
+                    for i in 0..stride { scratch[i] = own[i] }
+                    signal.encode_row(mut scratch)
+                    freemix.compositor.float_matte_line(scratch, key, alpha, clips, mut band[n * line..(n + 1) * line])
+                } else { freemix.compositor.float_matte_line(own, key, alpha, clips, mut band[n * line..(n + 1) * line]) }
+            }
+        }
+        .Cover { matte, height, feather } => return freemix.compositor.float_cover_band(matte, line, height, feather, row, mut band)
+        .ChokeAcross { from, radius, erode } => freemix.compositor.float_choke_across(from.view_of(), line, radius, erode, row, mut band)
+        .ChokeDown { from, height, radius, erode } => freemix.compositor.float_choke_down(from.view_of(), line, height, radius, erode, row, mut band)
+        .Box { from, channels, width, height, radius, clamp } =>
+            freemix.compositor.float_box_turned(from.view_of(), channels, width, height, radius, clamp, row, mut band)
+    }
+    true
+}
+
+/// `matte` and `cover` hold a sample a pixel, or nothing at all.
+priv fn look_rows(look: LookPass, matte: Vec<f32>, cover: Vec<f32>, width: u64, row: u64, mut band: [f32]) {
+    let stride = width * 4
+    let own: Vec<f32> = if look.key is .Some(_) { Vec.filled(width, 0.0f32) } else { [] }
+    for n in 0..band.len() / stride {
+        let y = row + n
+        let (from, to) = (n * stride, (n + 1) * stride)
+        if look.from_light { look.signal.encode_row(mut band[from..to]) }
+        if look.key is .Some(key) {
+            freemix.compositor.float_matte_line(band[from..to], key, false, look.refinement, mut own)
+            freemix.compositor.apply_float_matte_line(mut band[from..to], own, look.spill, look.refinement, look.mask, y)
+        } else if !matte.is_empty() {
+            freemix.compositor.apply_float_matte_line(mut band[from..to], matte[y * width..(y + 1) * width], look.spill, look.refinement, look.mask, y)
+        } else if look.mask is .Some(_) { freemix.compositor.float_mask_line(look.mask, y, mut band[from..to]) }
+        if !cover.is_empty() { freemix.compositor.float_cover_line(cover[y * width..(y + 1) * width], mut band[from..to]) }
+        for effect in look.effects { freemix.compositor.float_effect_line(effect, mut band[from..to]) }
+        if look.to_light { look.signal.decode_row(mut band[from..to]) }
+    }
+}
+
+/// The coverage of garbage mattes, which stand still in most shows.
+priv struct CoverRow { matte: freemix.compositor.GarbageMatte, width: u64, height: u64, feather: u64, used: u64, plane: Vec<f32> }
+
+pub struct MatteCovers {
+    priv rows: Vec<CoverRow> = []
+    priv clock: u64 = 0
+    /// How often one was worked out.
+    pub made: u64 = 0
+}
+
+/// Two of 2160p and their like at smaller sizes.
+priv const COVER_SAMPLES: u64 = 24_000_000
+
+/// Where the coverage is; made if it has to be.
+priv fn cover_place(
+    mut m: MatteCovers, matte: freemix.compositor.GarbageMatte, width: u64, height: u64, feather: u64,
+) -> u64 needs { Bands } fails { VideoError } {
+    m.clock += 1
+    for i in 0..m.rows.len() {
+        let row = m.rows[i]
+        if row.matte == matte && row.width == width && row.height == height && row.feather == feather {
+            m.rows[i].used = m.clock
+            return i
+        }
+    }
+    loop {
+        let held = width * height
+        let oldest: u64 = 0
+        for i in 0..m.rows.len() {
+            held += m.rows[i].plane.len()
+            if m.rows[i].used < m.rows[oldest].used { oldest = i }
+        }
+        if held <= COVER_SAMPLES || m.rows.is_empty() { break }
+        if m.rows.try_remove(oldest) is .Some(old) { Bands.give(move old.plane) }
+    }
+    let plane = Bands.take(width * height)
+    if !Bands.samples(mut plane, width, .Cover { matte, height, feather }) {
+        fail VideoError.Composite(freemix.compositor.CompositorError.DimensionsTooLarge { width, height })
+    }
+    m.made += 1
+    m.rows.push(CoverRow { matte, width, height, feather, used: m.clock, plane: move plane })
+    m.rows.len() - 1
+}
+
+/// Chokes and softens a clipped matte.
+priv fn refined_plane(move plane: Vec<f32>, w: u64, h: u64, r: freemix.compositor.MatteRefinement) -> Vec<f32> needs { Bands } {
+    let alpha = move plane
+    if r.choke != 0 {
+        let erode = r.choke > 0
+        let radius = (if erode { r.choke } else { 0i64 - r.choke }).to_u64()
+        let across = Bands.take(w * h)
+        let _ = Bands.samples(mut across, w, .ChokeAcross { from: alpha, radius, erode })
+        let _ = Bands.samples(mut alpha, w, .ChokeDown { from: across, height: h, radius, erode })
+        Bands.give(move across)
+    }
+    if r.edge_softness > 0 { alpha = boxed(move alpha, 1, w, h, r.edge_softness, false) }
+    move alpha
+}
+
+/// The box mean both ways.
+priv fn boxed(move from: Vec<f32>, channels: u64, w: u64, h: u64, radius: u64, clamp: bool) -> Vec<f32> needs { Bands } {
+    let out = move from
+    let turned = Bands.take(w * h * channels)
+    let _ = Bands.samples(mut turned, h * channels, .Box { from: out, channels, width: w, height: h, radius, clamp })
+    let _ = Bands.samples(mut out, w * channels, .Box { from: turned, channels, width: h, height: w, radius, clamp })
+    Bands.give(move turned)
+    move out
+}
+
+/// Runs `first`, then what is left of `effects`, and ends in light. A pass
+/// takes in all the pointwise effects that follow it.
+priv fn looked(
+    mut p: freemix.compositor.FloatPicture, move first: LookPass, matte: Vec<f32>, cover: Vec<f32>, effects: [freemix.compositor.VideoEffect],
+) needs { Bands } {
+    let pass = move first
+    let none: Vec<f32> = []
+    let at: u64 = 0
+    let opening = true
+    loop {
+        while at < effects.len() && effects[at].pointwise() {
+            pass.effects.push(effects[at])
+            at += 1
+        }
+        pass.to_light = at == effects.len()
+        if opening { let _ = Bands.rows(mut p.data, p.width, .Look { by: pass, matte, cover }) }
+        else { let _ = Bands.rows(mut p.data, p.width, .Look { by: pass, matte: none, cover: none }) }
+        if at == effects.len() { return }
+        if effects[at] is .Blur { radius } {
+            if radius > 0 {
+                let whole = std.mem.replace(mut p.data, [])
+                p.data = boxed(move whole, 4, p.width, p.height, radius, true)
+            }
+        } else {
+            let out = Bands.take(p.data.len())
+            let _ = Bands.rows(mut out, p.width, .Neighbours { effect: effects[at], from: p })
+            Bands.give(std.mem.replace(mut p.data, move out))
+        }
+        at += 1
+        opening = false
+        pass = LookPass { from_light: false, signal: pass.signal }
+    }
+}
+
+/// The effects of a layer or an alias as `area` scales them.
+priv fn look_effects(
+    w: u64, area: Canvas, effects: [freemix.model.LayerEffect], refusal: VideoError,
+) -> Vec<freemix.compositor.VideoEffect> fails { VideoError } {
+    if effects.len() > freemix.model.MAX_EFFECTS_PER_LAYER { fail refusal.clone() }
+    let out: Vec<freemix.compositor.VideoEffect> = []
+    for effect in effects {
+        let .Some(parsed) = freemix.compositor.VideoEffect.parse(effect.name, effect.parameters) else { fail refusal.clone() }
+        if parsed is .Blur { radius: n } { parsed = .Blur { radius: std.num.min(radius(area, n), w) } }
+        out.push(parsed)
+    }
+    move out
+}

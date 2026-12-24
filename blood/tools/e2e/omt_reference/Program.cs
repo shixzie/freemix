@@ -2,7 +2,7 @@
 // The bars and tones are those of apps/freemix-omt-probe/scene.blood.
 //   send NAME SECONDS WIDTH HEIGHT uyvy|uyva|p216|pa16|uyvy-i
 //   receive ADDRESS SECONDS bgra|deep|preview
-//   directory PORT SECONDS
+//   directory PORT SECONDS [ADDRESS]
 //   play and watch: see Timed.cs
 using System;
 using System.Diagnostics;
@@ -32,7 +32,7 @@ static class Program
             if (a[0] == "play") return Timed.Play(a);
             if (a[0] == "watch") return Timed.Watch(a);
             if (a[0] == "receive") return Receive(a[1], int.Parse(a[2]), a[3]);
-            var server = new OMTDiscoveryServer(new IPEndPoint(IPAddress.Loopback, int.Parse(a[1])));
+            var server = new OMTDiscoveryServer(new IPEndPoint(a.Length > 3 ? IPAddress.Parse(a[3]) : IPAddress.Loopback, int.Parse(a[1])));
             server.StartServer();
             Console.WriteLine("ready");
             Thread.Sleep(int.Parse(a[2]) * 1000);

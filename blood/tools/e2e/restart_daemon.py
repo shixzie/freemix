@@ -1,9 +1,6 @@
 """One round of restart_daemon.sh. Linux only."""
 import functools, glob, hashlib, http.server, json, os, random, re, secrets, signal, socket, subprocess, sys, threading, time, urllib.error, urllib.request
 
-sys.path.insert(0, "tools/e2e")
-from url_lib import server
-
 BIN, DIR, KILLS = os.environ["FM_BIN"], sys.argv[1], int(sys.argv[2])
 W, H, FPS = 320, 180, 30
 RUNGS = ["audio:64", "160x90:200", "320x180:500"]
@@ -11,9 +8,9 @@ OPERATOR, ADMIN = secrets.token_hex(32), secrets.token_hex(32)
 FAILED = []
 MTX = """
 logLevel: warn
-rtspAddress: 127.0.0.1:8554
+rtspAddress: 127.0.0.1:%d
 rtspTransports: [tcp]
-rtmpAddress: 127.0.0.1:1935
+rtmpAddress: 127.0.0.1:%d
 hls: no
 srt: no
 webrtc: no
@@ -49,7 +46,7 @@ def build_show():
     for cam in (101, 102):
         row, strip = json.loads(json.dumps(row0)), json.loads(json.dumps(strip0))
         row.update(id={"value": cam}, name="Cam %d" % cam, kind={"NetworkStream": {"config": {
-            "url": "rtsp://127.0.0.1:8554/cam%d" % cam, "transport": "RtspTcp", "reconnect_attempts": 100}}})
+            "url": "rtsp://127.0.0.1:%d/cam%d" % (RTSP, cam), "transport": "RtspTcp", "reconnect_attempts": 100}}})
         strip["input"] = {"value": cam}
         p["inputs"].append(row)
         p["input_audio_strips"].append(strip)
@@ -177,7 +174,7 @@ def wait(what, seconds, ready):
               recordings(), "\n", now.get("direct"))
     except (OSError, ValueError):
         pass
-    print("media server:", mtx.poll(), "senders:", [c.poll() for c in cams], open(os.environ["FM_WORK"] + "/mtx.log").read()[-900:])
+    print("media server:", mtx.poll(), "senders:", [c.poll() for c in cams], open(DIR + "/mtx.log").read()[-900:])
     print([open(p).read()[-400:] for p in sorted(glob.glob(DIR + "/cam*.log"))])
     print(log_tail())
     raise SystemExit("FAILED: no %s in %d s %s" % (what, seconds, last))
@@ -186,8 +183,10 @@ def wait(what, seconds, ready):
 for d in ("rec", "web", "exports", "home"):
     os.makedirs("%s/%s" % (DIR, d))
 os.chmod(DIR + "/home", 0o700)
+# Its own media server, as other scripts may run on this machine.
+HTTP, CONTROL, RTSP, RTMP = ports(4)
+MTX %= (RTSP, RTMP)
 build_show()
-HTTP, CONTROL = ports(2)
 ARGS = [BIN + "/freemixd", "serve", DIR + "/s.freemix", "--native-media", "--port", str(HTTP), "--control-listen", "127.0.0.1:%d" % CONTROL,
         "--allow-network-input", "101", "--allow-network-input", "102", "--record-program", DIR + "/rec/show.mp4", "--record-on-start", "--record-wav",
         "--record-iso", "101=%s/rec/cam.mp4" % DIR, "--record-direct", "102=%s/rec/direct.mp4" % DIR,
@@ -197,20 +196,11 @@ web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet,
 threading.Thread(target=web.serve_forever, daemon=True).start()
 BASE = "http://127.0.0.1:%d/" % web.server_port
 
-for taken in (8554, 1935):
-    # Another script's media server would answer for ours.
-    until = time.time() + 300
-    while True:
-        try:
-            socket.create_server(("127.0.0.1", taken), reuse_port=False).close()
-            break
-        except OSError:
-            if time.time() > until:
-                raise SystemExit("FAILED: port %d belongs to another program" % taken)
-            time.sleep(1)
-mtx = server(os.environ["FM_WORK"], MTX)
+with open(DIR + "/mtx.yml", "w") as f:
+    f.write(MTX)
+mtx = subprocess.Popen([os.environ["FM_WORK"] + "/mediamtx/mediamtx", DIR + "/mtx.yml"], stdout=open(DIR + "/mtx.log", "w"), stderr=subprocess.STDOUT)
 cams = [subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-re", "-f", "lavfi", "-i", "testsrc2=s=%dx%d:r=%d" % (W, H, FPS), "-f", "lavfi", "-i", "sine=%d:r=48000" % hz,
-                          "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "15", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", "-f", "flv", "rtmp://127.0.0.1:1935/cam%d" % cam],
+                          "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "15", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", "-f", "flv", "rtmp://127.0.0.1:%d/cam%d" % (RTMP, cam)],
                          stderr=open("%s/cam%d.log" % (DIR, cam), "w")) for cam, hz in ((101, 440), (102, 660))]
 viewers, player, daemon = [], None, None
 seen, ran, stored = {}, [], []

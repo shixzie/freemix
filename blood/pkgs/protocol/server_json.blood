@@ -84,6 +84,7 @@ impl std.Json for ServerMessage {
             .SurfaceDesk(m) => server_json("SurfaceDesk", m, mut out, mut at),
             .Admission(m) => server_json("Admission", m, mut out, mut at),
             .RelayDesk(m) => server_json("RelayDesk", m, mut out, mut at),
+            .Phones(m) => server_json("Phones", m, mut out, mut at),
             .GuestLobby(m) => server_json("GuestLobby", m, mut out, mut at),
             .Talkback(m) => server_json("Talkback", m, mut out, mut at),
             .Animation(m) => server_json("Animation", m, mut out, mut at),
@@ -169,6 +170,7 @@ impl std.Json for ServerMessage {
             "SurfaceDesk" => .SurfaceDesk(server_item<SurfaceDeskMessage>(bytes, mut at, inner)?),
             "Admission" => .Admission(server_item<AdmissionMessage>(bytes, mut at, inner)?),
             "RelayDesk" => .RelayDesk(server_item<RelayDeskMessage>(bytes, mut at, inner)?),
+            "Phones" => .Phones(server_item<PhoneMessage>(bytes, mut at, inner)?),
             "GuestLobby" => .GuestLobby(server_item<GuestLobbyMessage>(bytes, mut at, inner)?),
             "Talkback" => .Talkback(server_item<TalkbackMessage>(bytes, mut at, inner)?),
             "Animation" => .Animation(server_item<AnimationMessage>(bytes, mut at, inner)?),
@@ -195,7 +197,7 @@ impl std.Json for ServerMessage {
             "PtzPresetsResponse" => .PtzPresetsResponse(server_item<PtzPresetsResponse>(bytes, mut at, inner)?),
             "PtzDesk" => .PtzDesk(server_item<PtzDeskStatus>(bytes, mut at, inner)?),
             "Error" => .Error(server_item<ErrorMessage>(bytes, mut at, inner)?),
-            _ => fail std.json.Bad { at, field: .None, expected: "server message tag", found: .Str },
+            _ => fail std.json.Bad { at, field: .None, expected: SERVER_TAG, found: .Str },
         }
         server_delimiter(bytes, mut at, '}')?
         move message

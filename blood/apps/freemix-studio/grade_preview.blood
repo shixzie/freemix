@@ -480,6 +480,7 @@ priv fn gp_status(s: GbState, lang: freemix.ui.GuideLanguage) -> str {
     let .Some(head) = gp_shown(s) else { return vs_say("Drawing… / Dibujando…", lang) }
     if head.values != s.values { return vs_say("Drawing the draft… / Dibujando el borrador…", lang) }
     if head.approximate { return vs_say("Close: the show uses linear light / Aproximada: luz lineal", lang) }
+    if head.keyed.is_some() { return vs_say("Saved, keyed ◆ | draft / Guardado, claves ◆ | borrador", lang) }
     vs_say(if head.graded { "Saved | draft, still / Guardado | borrador, fija" } else { "No grade | draft, still / Sin color | borrador, fija" }, lang)
 }
 

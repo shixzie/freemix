@@ -23,6 +23,38 @@ pub enum Error {
     OutOfRange { what: str }
 }
 
+/// `x % y` as C and JavaScript have it: exact, with the sign of `x`. In Blood
+/// alone, because the compiler takes `%` on floats from the C library, and the one of
+/// glibc 2.38 would keep every FreeMix program from starting on older systems.
+pub fn float_rem(x: f64, y: f64) -> f64 {
+    let a = x.abs()
+    let b = y.abs()
+    if x.is_nan() || y.is_nan() || a == std.f64.INFINITY || b == 0.0 { return std.f64.NAN }
+    if a < b { return x }
+    // Long division by powers of two. Each difference is exact, because its two
+    // numbers are never more than a factor of two apart.
+    let step = b
+    while a - step >= step { step = step * 2.0 }
+    loop {
+        if a >= step { a = a - step }
+        if step == b { break }
+        step = step * 0.5
+    }
+    std.f64.copysign(a, x)
+}
+
+/// The least remainder that is not negative, as `rem_euclid` of the standard library.
+pub fn wrap_f64(x: f64, y: f64) -> f64 {
+    let r = float_rem(x, y)
+    if r < 0.0 { r + y.abs() } else { r }
+}
+
+pub fn wrap_f32(x: f32, y: f32) -> f32 {
+    // A remainder of two f32 is an f32, so nothing is rounded here.
+    let r = float_rem(x.to_f64(), y.to_f64()).to_f32()
+    if r < 0.0 { r + y.abs() } else { r }
+}
+
 pub fn gcd_u64(a: u64, b: u64) -> u64 {
     loop (x: u64 = a, y: u64 = b) {
         if y == 0 { break x }

@@ -1,0 +1,15 @@
+/// `freemix-adapter-decklink`: Blackmagic DeckLink capture and playout through FFmpeg's `decklink` device, as an adapter of the
+/// device bridge (IN-002, OR-008). It needs an FFmpeg that was built with the DeckLink SDK.
+Package {
+    name: "freemix-adapter-decklink"
+    src: "."
+    entry: "freemix_adapter_decklink.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.io" }
+        Dep { name: "freemix.adapter" }
+        Dep { name: "freemix.process", allow_ffi: true }
+        Dep { name: "freemix.devices", allow_ffi: true }
+    ]
+}

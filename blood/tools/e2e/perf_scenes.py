@@ -1,6 +1,6 @@
 """The scenarios of perf_show.py, one for each roadmap row. `shape` changes the project and the launch options before
 the daemon starts, `ready` waits for what must be loaded, `during` operates the show, `after` reads what is left."""
-import base64, glob, http.client, json, os, re, socket, struct, subprocess, threading, time
+import base64, glob, hashlib, http.client, json, os, re, socket, struct, subprocess, threading, time
 
 import perf_media as media
 
@@ -85,6 +85,48 @@ def roam(show, stop):
     while not stop.wait(4):
         n = n % 3 + 1
         show.remote("vset", "camera", 2, n)
+
+
+GRADE_KEYS = [("grade_exposure", -300, 400), ("grade_gain", 900000, 1200000), ("grade_power", 850000, 1150000), ("grade_lut_mix", 200, 900)]
+
+
+def look(show):
+    """A 33-point cube, a gentle one, so that the numbered band can still be read."""
+    n = 33
+    rows = ["LUT_3D_SIZE %d" % n] + ["%.6f %.6f %.6f" % ((r / 32) ** 0.95, g / 32, (b / 32) ** 1.05) for b in range(n) for g in range(n) for r in range(n)]
+    body = ("\n".join(rows) + "\n").encode()
+    name = hashlib.sha256(body).hexdigest()
+    os.makedirs(show.bundle + "/assets/luts", exist_ok=True)
+    with open(show.bundle + "/assets/luts/%s.cube" % name, "wb") as f:
+        f.write(body)
+    show.p["grading"]["luts"] = [{"id": 1, "name": "Perf", "kind": "ThreeD", "size": n, "hash": name}]
+
+
+@scene("grade", "SW-019")
+def grade(show):
+    """A full-size layer with every step of a grade, four numbers of it moved by eased keys on every frame."""
+    look(show)
+    keys = lambda low, high: [{"frame": 90 * n, "value": high if n % 2 else low, "easing": "SineInOut"} for n in range(120)]
+    show.add_scene(30, 2, [{"input": 10}], animation={"tracks": [{"layer": {"value": 1}, "property": k, "keyframes": keys(low, high)} for k, low, high in GRADE_KEYS]})
+    depth = {"wheels": {"lift": {"master": 0, "red": 0, "green": 0, "blue": 0}, "power": {"master": 1000000, "red": 1000000, "green": 1000000, "blue": 1000000},
+                        "gain": {"master": 1000000, "red": 1000000, "green": 1000000, "blue": 1000000}, "offset": {"master": 0, "red": 0, "green": 0, "blue": 0}, "saturation": 1100000},
+             "curves": {"master": "0,0 4000,3800 10000,10000"}, "hues": {"hue_saturation": "300,200 2100,-200"}, "lut": {"lut": 1, "mix": 1000}}
+    show.p["grading"]["layers"] = [{"target": {"scene": {"value": 2}, "layer": {"value": 1}}, "source": {"Inline": {"values": {"exposure_millistops": 100, "contrast_milli": 1050,
+                                    "saturation_milli": 1100, "temperature_kelvin": 6200, "tint_milli": 0, "depth": depth}}}}]
+    on_air(show, 30)
+
+
+@scene("gradelinear", "SW-019")
+def grade_linear(show):
+    """The same in a show that works in linear light."""
+    grade(show)
+    show.options += ["--linear-video"]
+
+
+@scene("linear", "SW-019")
+def plain_linear(show):
+    """`base` in linear light: what is left of `gradelinear` without its grade."""
+    show.options += ["--linear-video"]
 
 
 DELAY_SECONDS = 10

@@ -16,7 +16,12 @@ pub enum KeyChannel {
     Grade(u8)
 }
 
-pub const KEY_CHANNEL_COUNT: u64 = 40
+pub const KEY_CHANNEL_COUNT: u64 = 152
+
+/// Channel `i` below `KEY_CHANNEL_COUNT`. The points of a grade's curves come last.
+pub fn key_channel_at(i: u64) -> KeyChannel { if i < 40 { KEY_CHANNELS[i] } else { .Grade((i - 17).to_u8()) } }
+
+/// All but the points of a grade's curves.
 pub const KEY_CHANNELS: [KeyChannel; 40] = [
     KeyChannel.X, KeyChannel.Y, KeyChannel.Width, KeyChannel.Height, KeyChannel.Scale, KeyChannel.Rotation,
     KeyChannel.Tilt, KeyChannel.Opacity, KeyChannel.CropX, KeyChannel.CropY, KeyChannel.CropWidth, KeyChannel.CropHeight,
@@ -160,7 +165,9 @@ pub fn KeyChannel.saved_name(c: KeyChannel, kind: KeyKind) -> Option<str> {
 }
 
 priv fn key_channel_saved(name: str, kind: KeyKind) -> Option<KeyChannel> {
+    if kind == .Scene && freemix.color.grade_key_index(name) is .Some(n) { return Option.Some(KeyChannel.Grade(n.to_u8())) }
     for i in 0..KEY_CHANNEL_COUNT {
+        if i == 40 { break }
         if KEY_CHANNELS[i].saved_name(kind) is .Some(own) && own == name { return Option.Some(KEY_CHANNELS[i]) }
     }
     Option.None
@@ -191,8 +198,8 @@ priv fn key_slack(c: KeyChannel) -> f64 {
     match c {
         .Scale => 20.0
         .Rotation | .Tilt => 100.0
-        // Millionths, but for the five basic values and the LUT's mix.
-        .Grade(n) => if n < 5 || n == 22 { 1.0 } else { 500.0 }
+        // Millionths, but for the five basic values, the LUT's mix and curves.
+        .Grade(n) => if n < 5 || n >= 22 { 1.0 } else { 500.0 }
         _ => 1.0
     }
 }
@@ -654,6 +661,8 @@ pub struct KeyTarget {
     /// The numbers of its grade in the order of `freemix.color.grade_key_name`.
     /// Empty without a grade; the last is only there with a LUT.
     pub grade: Vec<i64> = []
+    /// The points of its curves, from `freemix.color.grade_curve_keys`.
+    pub points: Vec<(u8, i64)> = []
 }
 
 /// The target's own color for a color channel, or None if it has no such part.
@@ -670,14 +679,17 @@ pub fn KeyTarget.color(t: KeyTarget, channel: KeyChannel) -> Option<i64> {
 
 /// Whether keys of `channel` would change this target.
 pub fn KeyTarget.takes(t: KeyTarget, channel: KeyChannel) -> bool {
-    if channel is .Grade(n) { return n.to_u64() < t.grade.len() }
+    if channel is .Grade(n) { return n.to_u64() < t.grade.len() || (t.points.any { p => p.0 == n }) }
     !channel.is_color() || t.color(channel).is_some()
 }
 
 /// What `channel` is worth without keys. `canvas` is the size of the scene.
 pub fn KeyTarget.rest(t: KeyTarget, kind: KeyKind, channel: KeyChannel, canvas: (u32, u32)) -> i64 {
     if channel.is_color() { return t.color(channel) ?? 255 }
-    if channel is .Grade(n) { return if n.to_u64() < t.grade.len() { t.grade[n.to_u64()] } else { 0 } }
+    if channel is .Grade(n) {
+        for p in t.points { if p.0 == n { return p.1 } }
+        return if n.to_u64() < t.grade.len() { t.grade[n.to_u64()] } else { 0 }
+    }
     if channel == .Scale { return SCALE_IDENTITY_BP }
     if kind == .Title { return if channel == .Opacity { OPACITY_IDENTITY } else { 0 } }
     let crop = t.crop ?? (0u32, 0u32, canvas.0, canvas.1)

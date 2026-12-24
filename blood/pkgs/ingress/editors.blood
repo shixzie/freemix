@@ -12,6 +12,22 @@ pub service Editors default Editors.Unavailable {
         -> Option<freemix.protocol.MixerDeskMessage>
     fn cue_desk(caller: CallerContext, request: freemix.protocol.CueDeskRequest)
         -> Option<freemix.protocol.CueDeskMessage>
+    /// A slide with its notes, or its picture. An error says why there is none.
+    fn page_desk(caller: CallerContext, request: freemix.protocol.PagedPageRequest)
+        -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>>
+    /// One request of a page of the daemon's own gateway to a desk that sends
+    /// browsers nothing. `web_page_allows` says which. The answer can hold
+    /// private text: the gateway decides what of it a browser sees.
+    fn web_desk(caller: CallerContext, message: freemix.protocol.ClientMessage, now_ms: u64) -> WebDeskAnswer
+}
+
+pub enum WebDeskAnswer {
+    Page(freemix.protocol.ServerMessage)
+    /// Also how a command ended well.
+    Result(freemix.protocol.CommandResult)
+    /// Not for this role, or not from a browser at all.
+    Denied
+    Missing
 }
 
 pub layer Editors.Unavailable: Editors {
@@ -23,4 +39,7 @@ pub layer Editors.Unavailable: Editors {
         -> Option<freemix.protocol.MixerDeskMessage> { .None }
     fn cue_desk(caller: CallerContext, request: freemix.protocol.CueDeskRequest)
         -> Option<freemix.protocol.CueDeskMessage> { .None }
+    fn page_desk(caller: CallerContext, request: freemix.protocol.PagedPageRequest)
+        -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>> { .None }
+    fn web_desk(caller: CallerContext, message: freemix.protocol.ClientMessage, now_ms: u64) -> WebDeskAnswer { .Missing }
 }

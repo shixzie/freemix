@@ -1,0 +1,65 @@
+namespace freemix.control
+
+priv fn usr_send(mut core: ControlCore, key: str, payload: freemix.protocol.CommandPayload) -> str
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
+    let result = idm_send(mut core, key, payload)?
+    if result is .Accepted { .. } { "" } else { std.json.encode(result) }
+}
+
+priv fn usr_rule(core: ControlCore, operation: freemix.protocol.TriggerEditOperation) -> freemix.protocol.CommandPayload {
+    let show = core.show()
+    let two = show.inputs[1]
+    .TriggerEdit { operation: freemix.protocol.TriggerEditCommand { input: 2, generation: two.generation,
+        fingerprint: trigger_rows_fingerprint(freemix.model.input_triggers_of(show.input_triggers, two.id)), operation: operation.clone() } }
+}
+
+priv fn usr_layer(layer: u32, change: freemix.protocol.WireLayerChange) -> freemix.protocol.CommandPayload {
+    .Scene { edit: freemix.protocol.SceneEdit { scene: freemix.protocol.WireSceneId { value: 5 }, operation: .Layer {
+        layer: freemix.protocol.WireSceneLayerId { value: layer }, change: change.clone(), continues: false, gesture: 0 } } }
+}
+
+priv fn usr_new_layer(id: u32) -> freemix.protocol.WireLayerChange {
+    .Add { index: 0, layer: freemix.protocol.WireSceneLayer {
+        id: freemix.protocol.WireSceneLayerId { value: id }, name: "L", source: .Input { input: pc_id(3) }, enabled: true, opacity: 255, z_order: 0,
+        geometry: freemix.protocol.WireLayerGeometry { x: 0, y: 0, width: 64, height: 36, quarter_turns: 0, tilt_millidegrees: 0, anchor_x: 5_000, anchor_y: 5_000 },
+        crop: .None, mask: .None, key: .None, effects: [],
+    } }
+}
+
+priv fn usr_insert(name: str) -> freemix.protocol.CommandPayload {
+    .ListEdit { operation: lc_cmd(.Insert { items: [freemix.protocol.ListEditItem { uri: "asset://media/${name}.mp4", title: .None }], index: .None }) }
+}
+
+priv fn usr_items(core: ControlCore) -> Vec<u32> { core.show().media_lists[0].list.items.map { item => item.id } }
+
+test "used numbers: inputs, layers, rules and list items that are gone stay gone after a restart" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        // From the journal alone, then from a checkpoint after every edit.
+        for cadence in [0u64, 1] {
+            let root = "used-${cadence}.freemix"
+            let config = pc_config(root).with_checkpoint_cadence(cadence, 0)
+            let core = ControlCore.from_project(config, aat_project()?)?
+            let _ = save_control_project(mut core)?
+            assert core.project_template.id_marks.is_none()
+            let made = input_cmd("in", .Create { input: pc_id(30), name: "Late", source: .Media { uri: "asset://media/late.mov" } }).payload
+            assert usr_send(mut core, "a", made)? == "" && usr_send(mut core, "b", .Inputs { operation: .Remove { inputs: [pc_id(30)] } })? == ""
+            assert usr_send(mut core, "c", usr_layer(8, usr_new_layer(8)))? == "" && usr_send(mut core, "d", usr_layer(8, .Remove))? == ""
+            assert usr_send(mut core, "e", usr_rule(core, .Add { rule: tec_wire(6, 1), index: .None }))? == ""
+            assert usr_send(mut core, "f", usr_rule(core, .Remove { rule: 6 }))? == ""
+            assert usr_send(mut core, "g", usr_insert("new"))? == "" && usr_items(core) == [4u32, 7, 9, 10]
+            assert usr_send(mut core, "h", .ListEdit { operation: lc_cmd(.Remove { items: [10] }) })? == ""
+
+            let back = recover_control_core(config, root)?
+            assert back.show().id_marks == core.show().id_marks && back.snapshot().top_input == 30
+            assert usr_send(mut back, "i", made)?.contains("31 is free")
+            assert usr_send(mut back, "j", usr_layer(8, usr_new_layer(8)))?.contains("9 is free")
+            assert usr_send(mut back, "k", usr_rule(back, .Add { rule: tec_wire(6, 1), index: .None }))?.contains("7 is free")
+            assert usr_send(mut back, "l", usr_insert("newer"))? == "" && usr_items(back) == [4u32, 7, 9, 11]
+            let plain = freemix.types.SceneId { value: 5 }
+            assert scene_layout_from_show(back.show(), plain) is .Some(layout) && layout.top_layer == 8
+            // A second restart keeps what the first one brought.
+            let third = recover_control_core(config, root)?
+            assert third.show().id_marks == back.show().id_marks && usr_send(mut third, "m", made)?.contains("31 is free")
+        }
+    }
+}

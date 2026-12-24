@@ -164,7 +164,7 @@ priv fn keyframes_collect(p: KeyframesPane, mut s: KeyframesState) needs { Outpu
     if !keyframes_ready(s) { return }
     let target = selected(p.targets) ?? s.target
     let channel = s.channel
-    if selected(p.channels) is .Some(i) && i < freemix.animation.KEY_CHANNEL_COUNT { channel = freemix.animation.KEY_CHANNELS[i] }
+    if selected(p.channels) is .Some(i) && i < freemix.animation.KEY_CHANNEL_COUNT { channel = freemix.animation.key_channel_at(i) }
     if s.edit.target(target).is_some() && channel.saved_name(s.kind).is_some() { keyframes_choose(mut s, target, channel) }
     if selected(p.curves) is .Some(curve) { keyframes_curve(mut s, curve) }
 }
@@ -200,7 +200,7 @@ priv fn paint_keyframes_menus(mut p: KeyframesPane, s: KeyframesState, data: Key
     if ready {
         for t in s.edit.targets { targets.push((t.id, "${t.name}  (${t.id})")) }
         for i in 0..freemix.animation.KEY_CHANNEL_COUNT {
-            let channel = freemix.animation.KEY_CHANNELS[i]
+            let channel = freemix.animation.key_channel_at(i)
             if !kf_offered(s, channel) { continue }
             channels.push((i, "${if s.edit.doc.track_index(s.target, channel).is_some() { "• " } else { "" }}${kf_channel_title(channel)}"))
         }
@@ -208,7 +208,7 @@ priv fn paint_keyframes_menus(mut p: KeyframesPane, s: KeyframesState, data: Key
     fill_picker(mut p.targets, targets)
     pick_value(p.targets, s.target)
     fill_picker(mut p.channels, channels)
-    for i in 0..freemix.animation.KEY_CHANNEL_COUNT { if freemix.animation.KEY_CHANNELS[i] == s.channel { pick_value(p.channels, i) } }
+    for i in 0..freemix.animation.KEY_CHANNEL_COUNT { if freemix.animation.key_channel_at(i) == s.channel { pick_value(p.channels, i) } }
     OutputKit.enable(p.targets.view, !targets.is_empty())
     OutputKit.enable(p.channels.view, !targets.is_empty())
     let curves: Vec<(u64, str)> = []

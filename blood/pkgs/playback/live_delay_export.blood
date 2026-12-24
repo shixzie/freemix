@@ -28,11 +28,12 @@ pub service LiveClips default LiveClips.Off {
     /// Whether clips can be saved at all.
     fn enabled() -> bool
     fn begin(ticket: u64, format: LiveClipFormat) -> bool
-    /// Tightly packed RGBA8 of this size, or empty for black. One pixel stands
+    /// Tightly packed RGBA8, or the 16 bits of a deep history, in this format;
+    /// or empty for black. One pixel stands
     /// for a picture of one colour. `samples` sample frames belong to this
     /// frame, and `sound` holds them unless the clip is silent. Copy what is
     /// needed: the memory is reused once this returns.
-    fn frame(ticket: u64, picture: [u8], size: freemix.types.VideoDimensions, sound: [f32], samples: u64) -> LiveClipAnswer
+    fn frame(ticket: u64, picture: [u8], format: freemix.types.VideoFormat, sound: [f32], samples: u64) -> LiveClipAnswer
     /// No more frames will come.
     fn finish(ticket: u64)
     /// Also advances the work. Called until it is no longer `Working`.
@@ -40,10 +41,15 @@ pub service LiveClips default LiveClips.Off {
     fn abandon(ticket: u64)
 }
 
+/// The format of a picture that is not there.
+priv const LIVE_CLIP_BLACK: freemix.types.VideoFormat = freemix.types.VideoFormat {
+    dims: freemix.types.VideoDimensions { width: 0, height: 0 }, rate: freemix.types.FPS_30, pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED
+}
+
 pub layer LiveClips.Off: LiveClips {
     fn enabled() -> bool { false }
     fn begin(ticket: u64, format: LiveClipFormat) -> bool { false }
-    fn frame(ticket: u64, picture: [u8], size: freemix.types.VideoDimensions, sound: [f32], samples: u64) -> LiveClipAnswer { .Failed }
+    fn frame(ticket: u64, picture: [u8], format: freemix.types.VideoFormat, sound: [f32], samples: u64) -> LiveClipAnswer { .Failed }
     fn finish(ticket: u64) {}
     fn poll(ticket: u64) -> LiveClipState { .Failed }
     fn abandon(ticket: u64) {}
@@ -90,10 +96,10 @@ pub fn LiveClipExport.advance(mut job: LiveClipExport, mut ring: LiveDelayRing, 
             let samples = ring.cells[cell].count
             let answer: LiveClipAnswer = .Failed
             if ring.cells[cell].picture is .Some(p) && ring.pictures[p].image is .Some(image) {
-                answer = LiveClips.frame(job.ticket, image.data, image.format.dims, job.sound, samples)
+                answer = LiveClips.frame(job.ticket, image.data, image.format, job.sound, samples)
             } else {
                 let none: Vec<u8> = []
-                answer = LiveClips.frame(job.ticket, none, freemix.types.VideoDimensions { width: 0, height: 0 }, job.sound, samples)
+                answer = LiveClips.frame(job.ticket, none, LIVE_CLIP_BLACK, job.sound, samples)
             }
             match answer {
                 .Taken => { let _ = try ring.take_clip_frame() },

@@ -1,0 +1,80 @@
+namespace freemix.engine
+
+test "used numbers: spans stay sorted and apart, and beyond their limit only grow" {
+    let spans: Vec<freemix.model.IdSpan> = []
+    for id in [5u64, 3, 4, 0, 9, 10, 1, 18_446_744_073_709_551_615, 5] { spans_add(mut spans, id) }
+    assert (spans.map { s => (s.from, s.to) }) == [(1u64, 1u64), (3, 5), (9, 10), (18_446_744_073_709_551_615, 18_446_744_073_709_551_615)]
+    assert spans_sound(spans) && spans_of([1, 2, 3]).len() == 1
+    let many: Vec<freemix.model.IdSpan> = []
+    // Gaps of 3, but for one of 1 between 1000 and 1002.
+    for i in 0..300u64 { spans_add(mut many, 10 + i * 4) }
+    assert many.len() == MAX_ID_SPANS && spans_sound(many)
+    for i in 0..300u64 { assert spans_have(many, 10 + i * 4) }
+    assert spans_top(many) == 10 + 299 * 4
+    for bad in [[(0u64, 1u64)].to_vec(), [(5u64, 4u64)].to_vec(), [(5u64, 9u64), (9, 10)].to_vec(), [(5u64, 9u64), (10, 12)].to_vec(), [(5u64, 9u64), (1, 2)].to_vec()] {
+        assert !spans_sound(bad.map { p => freemix.model.IdSpan { from: p.0, to: p.1 } })
+    }
+}
+
+priv fn us_add(id: u64) -> EngineCommand { .AddInput { input: tee_in(id), name: "In ${id}", source: .Bars } }
+
+test "used numbers: a removed input's number is refused, a gap is not, and undo brings the input back" {
+    let show = ok(ok(ShowState.demo(), us_add(20)).show, .RemoveInput { input: tee_in(20) }).show
+    assert ld_issue(show, us_add(20)) == "conflict input duplicate_input"
+    assert refused(show, us_add(20)).rejection is .Some(why) && why.message == "input 20 was removed and its number is not used again; 21 is free"
+    assert ld_issue(show, .Catalogue { edit: .Duplicate { source: input3(), input: tee_in(20), name: .None } }) == "conflict input duplicate_input"
+    assert ld_issue(show, .Catalogue { edit: .Import { items: [ImportItem { input: tee_in(20), name: .None, uri: "asset://a.mov" }] } }) == "conflict input duplicate_input"
+    // Never used, so free.
+    assert ok(show, us_add(12)).show.has_input(tee_in(12)) && top_input_number(show) == 20
+    // An undone input keeps its number for the redo.
+    let undone = ld_undo(ok(show, .Catalogue { edit: .Create { input: tee_in(21), name: "New", source: .Media { asset_uri: "asset://n.mov" } } }).show)
+    assert !undone.has_input(tee_in(21)) && ld_issue(undone, us_add(21)) == "conflict input duplicate_input"
+    assert ld_redo(undone).has_input(tee_in(21))
+    // Moving inputs about uses no number up.
+    assert ok(show, .ReorderInputs { inputs: [input4(), input2(), input1(), input3()] }).show.inputs.len() == 4
+}
+
+test "used numbers: a removed layer's number is refused in its scene only" {
+    let show = ok(ok(ld_show(), ld_add(.Input { id: input3() })).show, ld_edit(9, .Remove)).show
+    assert ld_issue(show, ld_add(.Input { id: input3() })) == "conflict layer duplicate_layer"
+    assert show.scene_layout(ld_scene(1)) is .Some(layout) && layout.top_layer == 9 && layout.layers.len() == 3
+    assert ok(show, ld_edit(7, .Add { index: 0, layer: ld_layer(7, .Input { id: input3() }) })).show.scenes[0].layers.len() == 4
+    assert ok(show, .EditSceneLayer { edit: SceneLayerEdit { scene: ld_scene(2), layer: ld_id(9),
+        change: .Add { index: 0, layer: ld_layer(9, .Input { id: input3() }) } } }).show.scenes[1].layers.len() == 2
+    assert ld_undo(show).scenes[0].layers.len() == 4
+}
+
+test "used numbers: another project brings its own" {
+    let show = ok(ok(ShowState.demo(), us_add(20)).show, .RemoveInput { input: tee_in(20) }).show
+    let opened = ok(show, .ReplaceProject { project: amt_project([.Simulated { video: .Bars, audio: .Silence, video_format: freemix.model.SimulatedVideoFormat {} }, .Simulated { video: .Bars, audio: .Silence, video_format: freemix.model.SimulatedVideoFormat {} }]) }).show
+    assert top_input_number(opened) < 20 && ok(opened, us_add(20)).show.has_input(tee_in(20))
+}
+
+test "used numbers: damaged marks in a project count for nothing" {
+    let show = ShowState.demo()
+    load_id_marks(mut show, .Some(freemix.model.IdMarks {
+        inputs: [freemix.model.IdSpan { from: 9, to: 3 }], rules: [freemix.model.IdSpan { from: 0, to: 18_446_744_073_709_551_615 }],
+        layers: [freemix.model.OwnedIds { owner: 77, used: [freemix.model.IdSpan { from: 1, to: 2 }] }],
+        items: [freemix.model.OwnedTop { owner: 1, top: 18_446_744_073_709_551_615 }, freemix.model.OwnedTop { owner: 99, top: 4 }],
+    }))
+    assert (show.id_marks.inputs.map { s => (s.from, s.to) }) == [(1u64, 4u64)] && show.id_marks.rules.is_empty() && show.id_marks.layers.is_empty()
+    assert show.id_marks.items.len() == 1 && top_item_number(show, input1()) == freemix.model.MAX_MEDIA_LIST_ITEM_ID
+    assert free_list_items(freemix.model.MediaList {}, 2, top_item_number(show, input1())) == [1u32, 2]
+}
+
+test "used numbers: a thousand inputs cost a command little" {
+    let show = ShowState.demo()
+    let row = show.inputs[0].clone()
+    for id in 5..=1_000u64 { show.inputs.push(ShowInput { id: tee_in(id * 2), ..row.clone() }) }
+    for id in 1..=200u64 {
+        let layers: Vec<freemix.model.Layer> = []
+        for n in 1..=16u64 { layers.push(ld_layer(n, .Input { id: input1() })) }
+        show.scenes.push(freemix.model.Scene { id: ld_scene(id), name: "S${id}", layers })
+    }
+    note_picked(mut show, picked_ids(show))
+    let start = std.perf.now_ns()
+    let was = picked_ids(show)
+    for _ in 0..100u64 { assert settle_picked_ids(mut show, was, false).is_ok() }
+    let each = (std.perf.now_ns() - start) / 100_000
+    if each > 200 { std.test.fail_msg("${each} us for one command") }
+}

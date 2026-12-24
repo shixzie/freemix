@@ -190,7 +190,7 @@ priv fn studio_client_error_detail(error: freemix.client.ClientError) -> str {
         .HandshakeRejected { error: structured } => "handshake rejected: ${structured.message}"
         .InvalidHandshake { reason } => "invalid handshake: ${reason}"
         .InvalidSnapshot { reason } => "invalid snapshot: ${reason}"
-        .ProtocolMismatch { .. } => "protocol mismatch"
+        .ProtocolMismatch { protocol } => "the daemon speaks protocol ${protocol.text()} and this Studio ${freemix.protocol.CURRENT_PROTOCOL_VERSION.text()}"
         _ => std.text.show(error.clone())
     }
 }

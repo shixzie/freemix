@@ -14,6 +14,9 @@ priv struct IsoPlan {
     spec: freemix.live_sink.SinkSpec
 }
 
+/// Pictures reach replay in pieces of this length.
+priv const NOW_PIECE_MS: u64 = 100
+
 /// Files another output of this process may create, by folder and stem.
 priv struct IsoPlace { dir: str, stem: str }
 
@@ -22,6 +25,8 @@ priv struct IsoReserved {
     places: Vec<IsoPlace> = []
     closed: Vec<str> = []
     fallback: Option<str> = .None
+    /// Where the cameras' newest second goes for replay.
+    now: Option<str> = .None
 }
 
 priv fn iso_error(reason: str) -> MediaError { MediaError { message: "ISO recording: ${reason}" } }
@@ -139,10 +144,11 @@ priv fn plan_iso(
         let spec = sink_spec(p, config, file_target(grant.path, launch.wav == .Some(true), 1)?,
             (launch.kbps ?? 6000).to_u32(), 160)
         spec.queue_frames = queue
-        // The file grows by one key frame's pictures at a time, and replay can only use what is in the file.
+        // The file grows by one key frame's pictures at a time. Replay gets them sooner, in short pieces.
         spec.keyframe_s = 1
+        if reserved.now.is_some() { spec.now_ms = .Some(NOW_PIECE_MS) }
         if launch.codec is .Some(codec) { spec.encoder = freemix.live_sink.sink_encoder(codec, config.video_toolbox) }
-        spec.recording = .Some(freemix.live_sink.RecordPlan { fallback: reserved.fallback.clone(), minimum_free: SPACE_FLOOR })
+        spec.recording = .Some(freemix.live_sink.RecordPlan { fallback: reserved.fallback.clone(), minimum_free: SPACE_FLOOR, now_dir: reserved.now.clone() })
         lanes.push(freemix.live_sink.IsoLane {
             camera: freemix.live_sink.IsoFeed { input: grant.input, generation: 0 }, spec: spec.clone(),
         })
@@ -172,6 +178,7 @@ priv fn iso_reserve(others: [Destination], config: freemix.daemon_arguments.Daem
     -> IsoReserved needs { std.sys.Fs } fails { MediaError } {
     let r = IsoReserved { closed: [iso_real_dir(config.project, cwd)?] }
     if launch.fallback is .Some(dir) { r.fallback = .Some(iso_real_dir(dir, cwd)?) }
+    if config.replay_dir is .Some(d) { r.now = .Some(std.path.join(iso_real_dir(d, cwd)?, freemix.live_replay.NOW_DIR)) }
     for dir in [config.replay_dir.clone(), config.replay_export_dir.clone()] {
         if dir is .Some(d) { r.closed.push(iso_real_dir(d, cwd)?) }
     }

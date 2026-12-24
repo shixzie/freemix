@@ -106,6 +106,62 @@ test "admission: it counts once it is on disk, survives a restart for its own sh
     }
 }
 
+test "admission: a sender's name is pinned to the one place where it was found, on disk and after a restart" {
+    provide { AdmitRig } {
+        at_disk()?
+        let here: std.sys.SocketAddr = std.sys.SocketAddr.parse("10.0.0.3:6400")?
+        let there: std.sys.SocketAddr = std.sys.SocketAddr.parse("10.0.0.9:6400")?
+        provide { Admissions.Live(at_launch(), [], AT_SHOW) } {
+            begin_admissions("42", at_place())?
+            let id = at_admit("Guest", .OmtSender { sender: "VAN (Cam)", address: "" })?
+            let base = Admissions.changed(0) ?? AdmissionSet {}
+            // Nothing opens and nothing is written before it was found.
+            assert at_state(id) == "checking" && base.feeds.is_empty() && !at_text().contains("VAN (Cam)\"")
+            let seek = Admissions.seek()[0]
+            assert seek.sender == "VAN (Cam)" && Admissions.seek().len() == 1
+            Admissions.placed(seek, .Missing, 1_000)
+            Admissions.placed(seek, .At { address: here }, 2_000)
+            // A late answer from elsewhere changes nothing.
+            Admissions.placed(seek, .At { address: there }, 2_001)
+            while work_admissions(at_place()) {}
+            assert at_state(id) == "ready" && Admissions.seek().is_empty()
+            // Without the address for the desk; the Admin reads what was pinned.
+            assert at_ask(.List { from: 0 }) is .Ok(page) && page.rows[0].source == .Some(.OmtSender { sender: "VAN (Cam)", address: "10.0.0.3:6400" })
+            assert at_ask(.List { from: 0 }, false) is .Ok(page) && !std.json.encode(page).contains("10.0.0.3")
+            // The same sender cannot be admitted twice, by name or by address.
+            let twin = at_admit("Again", .OmtSender { sender: "VAN (Main)", address: "" })?
+            Admissions.placed(Admissions.seek()[0], .At { address: here }, 3_000)
+            assert at_state(twin).contains("admitted already")
+            assert (try at_admit("By address", .Omt { address: "10.0.0.3:6400" })) is .Err(why) && why.code == "conflict"
+            for (name, place, words) in [("Two", freemix.network.OmtPlace.Several, "more than one sender"), ("Nowhere", .NoServer, "--omt-discovery")] {
+                let one = at_admit(name.clone(), .OmtSender { sender: name.clone(), address: "" })?
+                Admissions.placed(Admissions.seek()[0], place, 4_000)
+                assert at_state(one).contains(words)
+            }
+            let lost = at_admit("Lost", .OmtSender { sender: "Lost", address: "" })?
+            Admissions.placed(Admissions.seek()[0], .Asking, 5_000)
+            Admissions.placed(Admissions.seek()[0], .Missing, 8_499)
+            assert at_state(lost) == "checking"
+            Admissions.placed(Admissions.seek()[0], .Missing, 8_500)
+            assert at_state(lost).contains("lists no sender")
+            Admissions.elsewhere([id])
+            assert at_state(id) == "ready: another sender now announces this name; it is not followed"
+            Admissions.elsewhere([])
+            assert at_state(id) == "ready"
+        }
+        // The restarted daemon does not look the name up again.
+        provide { Admissions.Live(at_launch(), [], AT_SHOW) } {
+            begin_admissions("42", at_place())?
+            assert Admissions.seek().is_empty()
+            let set = Admissions.changed(0) ?? AdmissionSet {}
+            assert set.feeds.len() == 1 && set.feeds[0].omt is .Some(grant) && grant.name == .Some("VAN (Cam)") && grant.port == .Some(6_400u16)
+        }
+    }
+    // Only the daemon fills the address in.
+    let request = freemix.protocol.AdmissionRequest { request_id: "r", action: .Admit { version: "v", name: "A", source: .OmtSender { sender: "VAN (Cam)", address: "10.0.0.3:6400" } } }
+    assert (try request.validate()).is_err()
+}
+
 test "admission: files come only from the folders of the launch, links included, and one look finds new ones" {
     provide { AdmitRig } {
         at_disk()?
@@ -261,4 +317,23 @@ test "admission: the station's file is the owner's only, from its first byte and
         assert write_private(inside, "{\"version\":1}")
         provide { Admissions.Live(AdmissionLaunch { file: .Some(inside.clone()) }, [], bundle) } { assert (try begin_admissions("42", place)) is .Err(.InsideProject) }
     } }
+}
+
+test "admission: every reason of the daemon has Spanish words for the apps" {
+    let faults: [AdmissionFault; 17] = [.Address, .Login, .Omt, .NoDirectory, .NotListed, .Several, .Taken, .Camera, .Sound, .Screen, .MacScreen, .NoFolder, .Outside, .Missing, .NoMedia, .TooMany, .Store]
+    for f in faults { assert freemix.protocol.admission_spanish(admission_fault_text(f)) is .Some(es) && es != admission_fault_text(f) }
+    assert freemix.protocol.admission_spanish(admissions_absent().message).is_some() && freemix.protocol.admission_spanish("the show is on fire").is_none()
+    provide { AdmitRig } {
+        at_disk()?
+        provide { Admissions.Live(at_launch(), [], AT_SHOW) } {
+            begin_admissions("42", at_place())?
+            let _ = at_admit("Cam", .Omt { address: "10.0.0.3:6400" })?
+            for r in [(try at_admit("Cam", .Omt { address: "10.0.0.4:6400" })), (try at_admit("Two", .Omt { address: "10.0.0.3:6400" }))] {
+                assert r is .Err(why) && freemix.protocol.admission_spanish(why.message) is .Some(es) && es.contains("1")
+            }
+            for action in [freemix.protocol.AdmissionAction.Revoke { version: at_version(), admission: 99 }, .Revoke { version: "old", admission: 1 }] {
+                assert at_ask(action) is .Err(why) && freemix.protocol.admission_spanish(why.message).is_some()
+            }
+        }
+    }
 }

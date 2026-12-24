@@ -1,0 +1,566 @@
+namespace freemixd_main
+
+// Telephone callers in the show (IN-029), off unless `--sip-listen` names one address.
+//
+//   phone --SIP, RTP--> phone_worker --> phone_round_of --> GuestLobby, MediaLinks
+//                          Opus <--> FFmpeg                       |
+//   operator, agent ----------------> phone_request               +--> as for any other guest
+//
+// A caller becomes an ordinary guest: who dialled an invitation takes that seat, anybody else
+// waits for an answer, and somebody we call is seated before it rings there. Permissions, the
+// producer's mute and the return without the caller's own voice are those of the guests.
+//
+// Lock order: this desk, then the lobby and its links. Nothing here asks the show while it has the desk.
+//
+// No layer that the web pages can reach may need `PhoneGate`: with one more service that keeps state
+// in their reach, the compiler runs out of memory on the daemon.
+
+priv const PHONE_CALLS: u64 = 8
+priv const PHONE_ASK_MS: u64 = 1_000
+priv const PHONE_SOUND_MS: u64 = 30
+priv const PHONE_RING_MS: u64 = 1_800_000
+priv const PHONE_RECEIPTS: u64 = 128
+/// Attempts, 20 ms apart, to put a caller on the input before the wish is given up.
+priv const PHONE_PLACE_TRIES: u64 = 600
+
+/// One round of the worker: what came from the network, and from the Opus decoders and encoders.
+pub struct PhoneRound {
+    pub arrivals: Vec<freemix.sip.SipArrival> = []
+    /// Mono at 48 kHz.
+    pub voices: Vec<(u64, Vec<f32>)> = []
+    /// 20 ms each.
+    pub frames: Vec<(u64, Vec<u8>)> = []
+}
+
+pub struct PhoneTurn {
+    pub calls: u64 = 0
+    pub outs: Vec<freemix.sip.SipOut> = []
+    /// The calls that need an Opus codec now.
+    pub opus: Vec<u64> = []
+    /// For the decoders, and interleaved stereo for the encoders.
+    pub frames: Vec<(u64, freemix.sip.SipFrame)> = []
+    pub returns: Vec<(u64, Vec<f32>)> = []
+    /// What these encoders still hold must not be heard.
+    pub cut: Vec<u64> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct PhoneWish { pub guest: u64, pub input: u64 }
+
+@derive(Eq, Show)
+pub struct PhoneFault { pub code: str, pub message: str }
+
+/// Holds the calls and nothing else. The work on them is `phone_request`, `phone_round_of`
+/// and `phone_end` below, which borrow them for a moment.
+pub shareable service PhoneGate default PhoneGate.Off {
+    /// None without `--sip-listen`. Everyone else waits until `back`, which must follow.
+    fn lend() -> Option<PhoneState>
+    fn back(move calls: PhoneState)
+}
+
+pub layer PhoneGate.Off: PhoneGate {
+    fn lend() -> Option<PhoneState> { .None }
+    fn back(move calls: PhoneState) { let _ = move calls }
+}
+
+@derive(Copy, Eq, Show)
+priv enum PhoneSeating { None, Waiting { tries: u64 }, Done, Refused }
+
+priv struct PhonePerson {
+    call: u64
+    incoming: bool
+    invited: bool
+    seat: str
+    link: freemix.guest.LobbyLink
+    /// The other side is to be let in as soon as it picks up.
+    admit: bool
+    input: u64 = 0
+    seating: PhoneSeating = .None
+    ask_ms: u64 = 0
+    live: bool = false
+    key: Option<str> = .None
+    term: u64 = 0
+    mark: u64 = 0
+    turn: u64 = 0
+    sound_ms: u64 = 0
+    /// Only for Opus; the switch keeps the rest.
+    voice: Vec<f32> = []
+}
+
+priv struct PhoneReceipt { who: str, key: str, action: freemix.protocol.PhoneAction, call: u64 }
+
+pub struct PhoneState {
+    switch: Option<freemix.sip.SipSwitch>
+    people: Vec<PhonePerson> = []
+    receipts: Vec<PhoneReceipt> = []
+}
+
+// ---- Seats -------------------------------------------------------------------
+
+/// What the caller says about itself, as far as a name may go, with where it comes from: nobody vouches for it.
+priv fn phone_label(name: str, number: str, mark: str) -> str {
+    let given = if name.is_empty() { number } else { name }
+    let whole = given.len() <= 60
+    for c in given.chars() { if c < 32 || (c >= 127 && c <= 159) || (c >= 0x2000 && c <= 0x206f) || c >= 0xe000 { whole = false } }
+    let out = if whole { given.clone() } else { "" }
+    // A name with marks that could disguise it, or a very long one, keeps only its plain letters.
+    if !whole { for i in 0..given.len() { if out.len() < 40 && given.byte(i) >= 32 && given.byte(i) < 127 { out = "${out}${given[i..i + 1]}" } } }
+    out = std.text.trim(out)
+    "${if out.is_empty() { "Phone" } else { out }} (${mark})"
+}
+
+priv fn phone_ready() -> freemix.guest.LobbyReport {
+    let signal = freemix.guest.LatencyEchoHealth.default()
+    freemix.guest.LobbyReport { preflight: freemix.guest.LobbyPreflight { camera: .Disabled, microphone: .Ready, speaker: .Ready, signal }, audio_on: true, video_on: false }
+}
+
+priv fn phone_key() -> str needs { std.sys.Random } fails { freemix.guest.LobbyRefusal } {
+    let raw = std.sys.Random.bytes(32) catch { _ => fail freemix.guest.LobbyRefusal.Unavailable }
+    std.enc.hex_str(raw.view_of())
+}
+
+/// A place in the waiting room, connected and ready to be let in.
+priv fn phone_seat(code: Option<str>, name: str) -> (str, freemix.guest.LobbyLink)
+    needs { freemix.guest.GuestLobby, std.sys.Random } fails { freemix.guest.LobbyRefusal } {
+    let key = phone_key()?
+    let seat = match code { .Some(code) => freemix.guest.GuestLobby.claim(code, .None, name, key)?, .None => freemix.guest.GuestLobby.walk_in(name, key)? }
+    let link = freemix.guest.GuestLobby.connect(seat.token)?
+    freemix.guest.GuestLobby.report(link, phone_ready())?
+    (seat.token.clone(), link)
+}
+
+/// Somebody we call has an invitation of ours, so callers from outside cannot take the place.
+priv fn phone_seat_called(name: str) -> (str, freemix.guest.LobbyLink)
+    needs { freemix.guest.GuestLobby, std.sys.Random } fails { freemix.guest.LobbyRefusal } {
+    let grants = freemix.guest.lobby_admin_grants()
+    let desk = freemix.guest.GuestLobby.desk(grants, 0)?
+    let invite = freemix.guest.GuestLobby.invite(grants, desk.lobby, "Phone call", .None, freemix.guest.MIN_LOBBY_INVITE_MS, false)?
+    phone_seat(.Some(invite.code.clone()), name) catch { e => {
+        let _ = try freemix.guest.GuestLobby.run(grants, desk.lobby, .Revoke { invite: invite.id })
+        fail e
+    } }
+}
+
+/// What the caller's telephone is told.
+priv fn phone_status(why: freemix.guest.LobbyRefusal) -> u64 {
+    match why { .Full | .RateLimited => 486, .BadPin => 403, .BadInvite => 404, _ => 480 }
+}
+
+priv fn phone_leave(p: PhonePerson) needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks } {
+    if p.key is .Some(key) { freemix.guest.MediaLinks.close(key) }
+    let _ = try freemix.guest.GuestLobby.leave(p.link)
+}
+
+/// Every new caller gets a seat, and whoever is gone gives it up.
+priv fn phone_people(mut s: freemix.sip.SipSwitch, mut people: Vec<PhonePerson>, now: u64)
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Random } {
+    let calls = s.status(~0u64).calls
+    let i: u64 = 0
+    while i < people.len() {
+        if (calls.any { c => c.call.id == people[i].call }) { i += 1; continue }
+        phone_leave(people[i])
+        let _ = people.try_remove(i)
+    }
+    for c in calls {
+        let id = c.call.id
+        if c.call.state != .Ringing || (people.any { p => p.call == id }) { continue }
+        let invited = freemix.guest.lobby_secret_formed(c.dialled, freemix.guest.LOBBY_INVITE_PREFIX)
+        let name = phone_label(c.call.name, c.call.number, if invited { "phone" } else { "phone, not invited" })
+        match (try phone_seat(if invited { .Some(c.dialled.clone()) } else { .None }, name)) {
+            .Ok((seat, link)) => people.push(PhonePerson { call: id, incoming: true, invited, seat, link, admit: false, ask_ms: now + PHONE_ASK_MS }),
+            .Err(why) => { let _ = try s.run(now, .Refuse { id, status: phone_status(why) }) }
+        }
+    }
+}
+
+priv fn phone_admit(link: freemix.guest.LobbyLink) needs { freemix.guest.GuestLobby } fails { freemix.guest.LobbyRefusal } {
+    freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), link.lobby,
+        .Admit { guest: link.guest, allows: freemix.guest.LobbyAllows { audio: true, chat: false } })?
+}
+
+/// Asks the lobby about one caller. False when it is over.
+priv fn phone_ask(mut p: PhonePerson, mut s: freemix.sip.SipSwitch, talking: bool, now: u64) -> bool
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks } {
+    p.ask_ms = now + PHONE_ASK_MS
+    let view = freemix.guest.GuestLobby.poll(p.link, 0, 0) catch { e => return e == .RateLimited }
+    let _ = try freemix.guest.GuestLobby.pong(p.link, view.probe)
+    let _ = try freemix.guest.GuestLobby.report(p.link, phone_ready())
+    p.live = view.stage is .Live { .. }
+    if p.key is .Some(_) { return true }
+    if !p.incoming && !talking { return true }
+    if !p.live {
+        if !p.admit { return true }
+        if (try phone_admit(p.link)) is .Err(e) { return e == .RateLimited }
+        p.live = true
+    }
+    let ticket = freemix.guest.GuestLobby.ticket(p.link) catch { e => return e == .RateLimited }
+    let opened = freemix.guest.MediaLinks.open(p.seat, ticket.token) catch { _ => return false }
+    p.key = .Some(opened.token.clone())
+    p.term = opened.media.audio_term
+    p.sound_ms = now
+    if p.incoming { return (try s.run(now, .Answer { id: p.call })).is_ok() }
+    true
+}
+
+/// The caller's voice to the show, and the show without it back. False when it is over.
+priv fn phone_talk(mut p: PhonePerson, mut s: freemix.sip.SipSwitch, opus: bool, now: u64, mut turn: PhoneTurn) -> bool
+    needs { freemix.guest.MediaLinks } {
+    let .Some(key) = p.key.clone() else { return true }
+    if now < p.sound_ms + PHONE_SOUND_MS { return true }
+    let frames = std.num.min((now - p.sound_ms) * 48, freemix.guest.MAX_MEDIA_SAMPLES)
+    p.sound_ms = now
+    let voice = if opus { std.mem.replace(mut p.voice, []) } else { s.hear(p.call, frames) }
+    p.turn += 1
+    let sound = freemix.guest.MediaLinks.receive_sound(key, freemix.guest.MediaStamp { seq: p.turn, term: p.term }, voice) catch { e => return e == .RateLimited }
+    p.term = sound.media.audio_term
+    if sound.mark != p.mark {
+        p.mark = sound.mark
+        if opus { turn.cut.push(p.call) } else { s.hush(p.call) }
+    }
+    if opus { turn.returns.push((p.call, sound.samples.clone())) } else { s.speak(p.call, sound.samples.clone().view_of()) }
+    true
+}
+
+priv fn phone_round(mut g: PhoneState, input: PhoneRound, now: u64) -> PhoneTurn
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Random } {
+    let turn = PhoneTurn {}
+    let .Some(s) = g.switch.take() else { return turn }
+    for a in input.arrivals { s.receive(now, a) }
+    for (call, frame) in input.frames { s.give_frame(call, 960, frame.view_of()) }
+    s.tick(now)
+    phone_people(mut s, mut g.people, now)
+    for c in s.status(~0u64).calls {
+        turn.calls += 1
+        let opus = c.call.media is .Some(m) && m.codec == .Opus && (c.call.state is .Answered | .Talking)
+        if opus {
+            turn.opus.push(c.call.id)
+            for f in s.take_frames(c.call.id) { turn.frames.push((c.call.id, freemix.sip.SipFrame { sequence: f.sequence, timestamp: f.timestamp, payload: f.payload.clone() })) }
+        }
+        for p in mut g.people {
+            if p.call != c.call.id { continue }
+            for (call, samples) in input.voices { if call == p.call { for v in samples { p.voice.push(v) } } }
+            let most = freemix.guest.MAX_MEDIA_SAMPLES
+            if p.voice.len() > most { p.voice.drop_front(p.voice.len() - most) }
+            let good = now < p.ask_ms || phone_ask(mut p, mut s, c.call.state == .Talking, now)
+            if good { good = phone_talk(mut p, mut s, opus, now, mut turn) }
+            // A place that the producer took away ends the call.
+            if !good { let _ = try s.run(now, .HangUp { id: p.call }) }
+        }
+    }
+    turn.outs = s.take_outs()
+    g.switch = .Some(move s)
+    turn
+}
+
+// ---- What the desk may ask -----------------------------------------------------
+
+priv fn phone_fault(code: str, message: str) -> PhoneFault { PhoneFault { code: code.clone(), message: message.clone() } }
+
+priv fn phone_refused(why: freemix.sip.SipRefusal) -> PhoneFault {
+    match why {
+        .NoCall => phone_fault("not_found", "there is no such call"),
+        .NotNow => phone_fault("conflict", "the call is not in a state for that"),
+        .Busy => phone_fault("conflict", "every line is taken"),
+        .BadTarget => phone_fault("invalid_command", "dial a number that the registrar knows, or sip:who@address"),
+        .NotAllowed => phone_fault("permission_denied", "the address is outside --sip-allow"),
+        .Off => phone_fault("unavailable", "this daemon takes no calls"),
+    }
+}
+
+priv fn phone_lobby_fault(why: freemix.guest.LobbyRefusal) -> PhoneFault {
+    match why {
+        .Closed | .Unavailable | .StaleLobby => phone_fault("unavailable", "open the guest lobby first"),
+        .Full => phone_fault("conflict", "every guest place is taken"),
+        _ => phone_fault("conflict", "the lobby does not let this caller in now"),
+    }
+}
+
+priv fn phone_wish(mut p: PhonePerson, input: Option<u64>) {
+    if input is .Some(id) {
+        p.input = id
+        p.seating = .Waiting { tries: 0 }
+    }
+}
+
+priv fn phone_do(mut g: PhoneState, mut s: freemix.sip.SipSwitch, action: freemix.protocol.PhoneAction, now: u64) -> u64
+    needs { freemix.guest.GuestLobby, std.sys.Random } fails { PhoneFault } {
+    match action {
+        .Read { .. } => 0,
+        .Answer { call, input } => {
+            for p in mut g.people {
+                if p.call != call { continue }
+                if !p.incoming { fail phone_fault("conflict", "the call is not in a state for that") }
+                if !p.live {
+                    phone_admit(p.link) catch { e => fail phone_lobby_fault(e) }
+                    p.ask_ms = 0
+                }
+                phone_wish(mut p, input)
+                return call
+            }
+            fail phone_fault("not_found", "there is no such call")
+        }
+        .HangUp { call } => s.run(now, .HangUp { id: call }) catch { e => fail phone_refused(e) },
+        .Hold { call, on } => s.run(now, .Hold { id: call, on }) catch { e => fail phone_refused(e) },
+        .Press { call, digits } => s.run(now, .Press { id: call, digits: digits.clone() }) catch { e => fail phone_refused(e) },
+        .Dial { target, input } => {
+            let (seat, link) = phone_seat_called(phone_label("", target, "phone")) catch { e => fail phone_lobby_fault(e) }
+            let id = s.run(now, .Dial { target: target.clone() }) catch { e => {
+                let _ = try freemix.guest.GuestLobby.leave(link)
+                fail phone_refused(e)
+            } }
+            let p = PhonePerson { call: id, incoming: false, invited: false, seat, link, admit: true }
+            phone_wish(mut p, input)
+            g.people.push(move p)
+            id
+        }
+    }
+}
+
+priv fn phone_event(row: freemix.sip.SipLogRow, now: u64) -> freemix.protocol.PhoneEventRow {
+    let (event, call, detail): (str, Option<u64>, str) = match row.event {
+        .Incoming { id } => ("incoming", .Some(id), ""),
+        .Ringing { id } => ("ringing", .Some(id), ""),
+        .Talking { id } => ("talking", .Some(id), ""),
+        .TheirHold { id, on } => (if on { "held_there" } else { "back_there" }, .Some(id), ""),
+        .Digit { id, digit } => ("digit", .Some(id), digit.clone()),
+        .Ended { id, why } => ("ended", .Some(id), match why {
+            .HungUp => "hung_up", .TheyHungUp => "they_hung_up", .Cancelled => "cancelled", .NoAnswer => "no_answer", .Lost => "lost", .Failed { status } => "status_${status}",
+        }),
+        .Registered { .. } => ("registered", .None, ""),
+        .RegisterFailed { status } => ("register_failed", .None, "status_${status}"),
+    }
+    freemix.protocol.PhoneEventRow { number: row.number, age_ms: now.saturating_sub(row.at_ms), event, call, detail }
+}
+
+priv fn phone_page(g: PhoneState, s: freemix.sip.SipSwitch, after: u64, server: freemix.protocol.ServerIdentity, id: str, now: u64) -> freemix.protocol.PhoneMessage {
+    let status = s.status(after)
+    let out = freemix.protocol.PhoneMessage { server: server.clone(), request_id: id.clone(), last: status.last, refused: status.refused, malformed: status.malformed,
+        registration: match status.registration { .None => "none", .Trying => "trying", .Registered => "registered", .Failed { .. } => "failed" } }
+    if status.registration is .Failed { status } { out.registration_status = .Some(status) }
+    for c in status.calls {
+        let row = freemix.protocol.PhoneCallRow {
+            call: c.call.id, incoming: c.call.incoming, name: c.call.name.clone(), number: c.call.number.clone(), held: c.call.our_hold, held_there: c.call.their_hold,
+            age_ms: now.saturating_sub(c.call.since_ms),
+            state: match c.call.state { .Ringing => "ringing", .Dialling => "dialling", .RingingThere => "ringing_there", .Answered => "answered", _ => "talking" },
+            codec: match c.call.media { .Some(m) => match m.codec { .Pcmu => "pcmu", .Pcma => "pcma", .Opus => "opus" }, .None => "" },
+        }
+        if c.sound is .Some(l) {
+            row.received = l.received
+            row.sent = l.sent
+            row.lost = l.lost
+            row.jitter_ms = l.jitter_ms
+            row.their_loss = l.their_loss.to_u64() * 1000 / 256
+        }
+        for p in g.people {
+            if p.call != c.call.id { continue }
+            row.invited = p.invited
+            row.guest = .Some(p.link.guest.value)
+            row.live = p.live
+            row.input = match p.seating { .None => "none", .Waiting { .. } => "waiting", .Done => "done", .Refused => "refused" }
+        }
+        out.calls.push(move row)
+    }
+    for row in status.events { out.events.push(phone_event(row, now)) }
+    out
+}
+
+priv fn phone_answer(mut g: PhoneState, server: freemix.protocol.ServerIdentity, who: str, request: freemix.protocol.PhoneRequest, now: u64)
+    -> Option<Result<freemix.protocol.PhoneMessage, PhoneFault>> needs { freemix.guest.GuestLobby, std.sys.Random } {
+    let .Some(s) = g.switch.take() else { return .None }
+    let after: u64 = if request.action is .Read { after } { after } else { ~0u64 }
+    let done: Option<(u64, bool)> = .None
+    let fault: Option<PhoneFault> = .None
+    if request.key is .Some(key) {
+        for r in g.receipts {
+            if r.who != who || r.key != key { continue }
+            if r.action == request.action { done = .Some((r.call, true)) } else { fault = .Some(phone_fault("idempotency_conflict", "this key was used for another change")) }
+        }
+        if done is .None && fault is .None {
+            match (try phone_do(mut g, mut s, request.action, now)) {
+                .Ok(call) => {
+                    done = .Some((call, false))
+                    g.receipts.push(PhoneReceipt { who: who.clone(), key: key.clone(), action: request.action.clone(), call })
+                    if g.receipts.len() > PHONE_RECEIPTS { g.receipts.drop_front(1) }
+                }
+                .Err(why) => { fault = .Some(why) }
+            }
+        }
+    }
+    let page = phone_page(g, s, after, server, request.request_id, now)
+    g.switch = .Some(move s)
+    if fault is .Some(why) { return .Some(.Err(why.clone())) }
+    if done is .Some((call, repeated)) {
+        page.call = .Some(call)
+        page.repeated = repeated
+    }
+    .Some(.Ok(move page))
+}
+
+// ---- Service -----------------------------------------------------------------
+
+priv fn phone_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn phone_state(launch: PhoneLaunch, password: str, seed: Vec<u8>) -> std.sync.Mutex<Option<PhoneState>> {
+    match phone_setup(launch, password) {
+        .Some(setup) => std.sync.Mutex.new(.Some(PhoneState { switch: .Some(freemix.sip.SipSwitch.new(move setup, seed.view_of())) })),
+        .None => std.sync.Mutex.new(.None),
+    }
+}
+
+priv fn phone_on(launch: PhoneLaunch) -> bool { launch.listen.is_some() }
+priv fn phone_permit() -> std.sync.Semaphore { std.sync.Semaphore.new(1) }
+
+/// The same as `Off` when `launch` names no address. `seed` is 32 random bytes.
+pub layer PhoneGate.Live(launch: PhoneLaunch, password: str, seed: Vec<u8>): PhoneGate {
+    let on: bool = phone_on(launch)
+    let state: std.sync.Mutex<Option<PhoneState>> = phone_state(launch, password, seed)
+    /// One permit: whoever has it may have the calls.
+    let turn: std.sync.Semaphore = phone_permit()
+
+    fn lend() -> Option<PhoneState> {
+        if !on { return .None }
+        turn.acquire(1)
+        let calls = state.with { mut g => g.take() }
+        if calls is .None { turn.release(1) }
+        calls
+    }
+
+    fn back(move calls: PhoneState) {
+        let held: Option<PhoneState> = .Some(move calls)
+        state.with { mut g => std.mem.swap(mut g, mut held) }
+        turn.release(1)
+    }
+}
+
+/// Guests who are to be put on an input as soon as their line is open.
+priv fn phone_wishes() -> Vec<PhoneWish> needs { PhoneGate } {
+    let .Some(calls) = PhoneGate.lend() else { return [] }
+    let out: Vec<PhoneWish> = []
+    for p in calls.people { if p.key is .Some(_) && p.seating is .Waiting { .. } { out.push(PhoneWish { guest: p.link.guest.value, input: p.input }) } }
+    PhoneGate.back(move calls)
+    out
+}
+
+priv fn phone_placed(guest: u64, done: bool) needs { PhoneGate } {
+    let .Some(calls) = PhoneGate.lend() else { return }
+    for p in mut calls.people {
+        if p.link.guest.value != guest { continue }
+        if p.seating is .Waiting { tries } { p.seating = if done { .Done } else if tries >= PHONE_PLACE_TRIES { .Refused } else { .Waiting { tries: tries + 1 } } }
+    }
+    PhoneGate.back(move calls)
+}
+
+/// None without `--sip-listen`. `who` is the principal, whose retry keys are its own.
+priv fn phone_request(server: freemix.protocol.ServerIdentity, who: str, request: freemix.protocol.PhoneRequest)
+    -> Option<Result<freemix.protocol.PhoneMessage, PhoneFault>>
+    needs { PhoneGate, freemix.guest.GuestLobby, std.sys.Random, std.sys.Clock } {
+    let calls = PhoneGate.lend()?
+    let answer = phone_answer(mut calls, server, who, request, phone_now())
+    PhoneGate.back(move calls)
+    answer
+}
+
+priv fn phone_round_of(input: PhoneRound) -> PhoneTurn
+    needs { PhoneGate, freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Random, std.sys.Clock } {
+    let .Some(calls) = PhoneGate.lend() else { return PhoneTurn {} }
+    let turn = phone_round(mut calls, input, phone_now())
+    PhoneGate.back(move calls)
+    turn
+}
+
+/// Ends every call and takes back the registration, as well as one round allows.
+priv fn phone_end() -> Vec<freemix.sip.SipOut> needs { PhoneGate, freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Clock } {
+    let .Some(calls) = PhoneGate.lend() else { return [] }
+    for p in calls.people { phone_leave(p) }
+    calls.people = []
+    let outs: Vec<freemix.sip.SipOut> = []
+    if calls.switch.take() is .Some(s) {
+        s.close(phone_now())
+        outs = s.take_outs()
+    }
+    PhoneGate.back(move calls)
+    outs
+}
+
+/// Puts callers on the inputs they were answered for, 50 times a second at most.
+priv layer PhonePlaces: http.Ticker needs { http.Ticker, PhoneGate, DaemonMaintenance } {
+    let next: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        let due = next.with { mut at =>
+            if now_ms < at { false } else {
+                at = now_ms.saturating_add(20)
+                true
+            }
+        }
+        if due { for w in phone_wishes() { phone_placed(w.guest, DaemonMaintenance.place_guest(w.guest, w.input)) } }
+        http.Ticker.on_tick(now_ms)
+    }
+}
+
+/// Requests of operators and agents. The web pages' layers must not reach this: `freemix.server.PhoneHost`.
+priv layer PhoneDesk: freemix.server.PhoneHost needs { PhoneGate, freemix.guest.GuestLobby, std.sys.Random, std.sys.Clock } {
+    fn ask(server: freemix.protocol.ServerIdentity, caller: freemix.ingress.CallerContext, request: freemix.protocol.PhoneRequest)
+        -> Option<Result<freemix.protocol.PhoneMessage, freemix.server.PhoneRefusal>> {
+        match phone_request(server, "${caller.principal_id}", request)? {
+            .Ok(page) => .Some(.Ok(page.clone())),
+            .Err(why) => .Some(.Err(freemix.server.PhoneRefusal { code: why.code.clone(), message: why.message.clone() })),
+        }
+    }
+}
+
+// ---- Network and Opus ------------------------------------------------------------
+
+priv struct PhoneCodec {
+    call: u64
+    voice_in: freemix.guest_media.VoiceIn
+    voice_out: freemix.guest_media.VoiceOut
+}
+
+/// Two FFmpeg children for each Opus call, as for a WebRTC guest.
+priv fn phone_codecs(mut codecs: Vec<PhoneCodec>, turn: PhoneTurn, now: u64) needs { freemix.process.Processes, std.sys.Env } {
+    let i: u64 = 0
+    while i < codecs.len() {
+        if turn.opus.contains(codecs[i].call) { i += 1; continue }
+        codecs[i].voice_in.close()
+        codecs[i].voice_out.close()
+        let _ = codecs.try_remove(i)
+    }
+    for call in turn.opus {
+        if (codecs.any { c => c.call == call }) { continue }
+        let voice_in = freemix.guest_media.VoiceIn.new() catch { _ => continue }
+        codecs.push(PhoneCodec { call, voice_in: move voice_in, voice_out: freemix.guest_media.VoiceOut.new() })
+    }
+    for c in mut codecs {
+        if turn.cut.contains(c.call) { c.voice_out.flush() }
+        for (call, f) in turn.frames {
+            if call != c.call { continue }
+            c.voice_in.packet(now, freemix.network.RtpPacket { marker: false, payload_type: 96, sequence: f.sequence, timestamp: f.timestamp, ssrc: 1, csrc: [], extension: .None, payload: f.payload.clone() })
+        }
+        for (call, stereo) in turn.returns { if call == c.call { c.voice_out.give(now, stereo.view_of()) } }
+    }
+}
+
+/// The gateway's own thread. It owns the sockets, which are open already.
+priv fn phone_worker(sockets: freemix.sip.SipSockets, ending: std.sync.Atomic<bool>)
+    needs { PhoneGate, freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.ProcSys } {
+    provide { freemix.process.Processes.Posix, freemix.sip.SipPeer.System } { provide { freemix.sip.SipWire.Live(sockets) } {
+        let codecs: Vec<PhoneCodec> = []
+        while !ending.load(.Acquire) {
+            let now = phone_now()
+            let input = PhoneRound { arrivals: freemix.sip.SipWire.poll() }
+            for c in mut codecs {
+                c.voice_in.pump(now)
+                input.voices.push((c.call, c.voice_in.take()))
+                for f in c.voice_out.pump(now) { input.frames.push((c.call, f.payload.clone())) }
+            }
+            let turn = phone_round_of(input)
+            for out in turn.outs { freemix.sip.SipWire.send(out) }
+            phone_codecs(mut codecs, turn, now)
+            std.sys.Clock.sleep(std.time.millis(if turn.calls > 0 { 5 } else { 20 }))
+        }
+        phone_codecs(mut codecs, PhoneTurn {}, phone_now())
+        for out in phone_end() { freemix.sip.SipWire.send(out) }
+        freemix.sip.SipWire.close()
+    } }
+}

@@ -2,7 +2,7 @@
 import array, os, random, re, subprocess, sys, wave
 
 BIN, WORK, TOOLS = os.environ["FM_BIN"], os.environ["FM_WORK"], os.environ["LTC_TOOLS"]
-PROBE = BIN + "/ltc-probe"
+PROBE = BIN + "/freemix-ltc-probe"
 bad = 0
 
 

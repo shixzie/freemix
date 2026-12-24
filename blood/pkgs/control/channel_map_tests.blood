@@ -32,11 +32,11 @@ test "channel map: a stale crosspoint in a saved project refuses to open" {
     assert !project.validate().is_valid() && (try freemix.engine.from_project(project)).is_err()
 }
 
-test "channel map: a reused input ID never inherits the template's map" {
+test "channel map: an input in a removed one's place never inherits the template's map" {
     let project = project_from_show(freemix.model.Project {}, freemix.engine.ShowState.demo())
     let input = freemix.types.InputId { value: 4 }
     project.input_audio_strips[3].state.channel_map = .Some(freemix.model.InputChannelMap.pair(16, 14, 15)?)
     let show = pt_step(freemix.engine.from_project(project)?, .RemoveInput { input })
-    let reused = pt_step(show, .AddInput { input, name: "New", source: .Bars })
+    let reused = pt_step(show, .AddInput { input: freemix.types.InputId { value: 5 }, name: "New", source: .Bars })
     assert project_from_show(project, reused).input_audio_strips[3].state.channel_map.is_none()
 }

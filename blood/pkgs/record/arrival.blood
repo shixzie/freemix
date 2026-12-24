@@ -101,6 +101,16 @@ pub struct ArrivalSheet {
     pub pictures: u64
     /// False while the recording goes on.
     pub finished: bool
+    /// Where the first picture lies by comparison with what the show had of the same input. See `match_pictures`.
+    @std.Json(omit_empty: true) pub measured: Option<MeasuredStart> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MeasuredStart {
+    /// Session time of the movie's first picture, in microseconds.
+    pub start_us: i64
+    /// The comparison cannot tell apart places this close to it.
+    pub within_us: u64
 }
 
 pub fn arrival_sheet_path(movie: str) -> str { "${movie}${ARRIVAL_SUFFIX}" }
@@ -113,14 +123,23 @@ pub fn read_arrival_sheet(text: str) -> Option<ArrivalSheet> {
     if s.width == 0 || s.height == 0 || s.width > 8192 || s.height > 8192 { return .None }
     if s.arrival_us < -hour || s.arrival_us > 1000 * hour || s.length_us > (1000 * hour).to_u64() { return .None }
     if s.spread_us > hour.to_u64() || s.drift_us > hour.to_u64() { return .None }
+    if s.measured is .Some(m) && (m.start_us < -hour || m.start_us > 1000 * hour || m.within_us > hour.to_u64()) { return .None }
     .Some(s.clone())
 }
 
 /// Session time of the movie's first picture, if its pictures come `delay_ms` later than the cameras'.
 pub fn ArrivalSheet.start_us(s: ArrivalSheet, delay_ms: i64) -> i64 { s.arrival_us - delay_ms * 1000 }
 
+/// Session time of the first picture and how sure that is: by the delay that an operator states, else as measured.
+pub fn ArrivalSheet.place(s: ArrivalSheet, delay_ms: Option<i64>) -> Option<(i64, u64)> {
+    if delay_ms is .Some(delay) { return .Some((s.start_us(delay), s.spread_us)) }
+    // How far the arrivals that began the line lay apart does not matter where pictures were compared.
+    if s.measured is .Some(m) { return .Some((m.start_us, m.within_us)) }
+    .None
+}
+
 /// Show frames by which a picture may be early or late: what was measured, and one for rounding on either side.
-pub fn ArrivalSheet.uncertain_frames(s: ArrivalSheet, fps_num: u64, fps_den: u64) -> u64 {
-    let us = s.spread_us + s.drift_us
+pub fn ArrivalSheet.uncertain_frames(s: ArrivalSheet, unsure_us: u64, fps_num: u64, fps_den: u64) -> u64 {
+    let us = unsure_us + s.drift_us
     (us * fps_num + fps_den * 1_000_000 - 1) / (fps_den * 1_000_000) + 1
 }

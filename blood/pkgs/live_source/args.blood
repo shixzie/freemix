@@ -177,7 +177,10 @@ priv fn device_format(spec: SourceSpec) -> freemix.devices.Format {
 priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio: bool, channels: u64 = 2, look: Picture = Picture {}, listed: bool = false) -> Vec<str> fails { SourceError } {
     // SRT says why it refused a caller only as a warning.
     let level = if spec.input is .Url(url) && url.starts_with("srt://") && !spec.srt_listener { "warning" } else { "error" }
-    let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", level.clone(), "-filter_threads", "2"]
+    let described = spec.input is .Url(_) && video && look.deep.is_some()
+    let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", if described { "info" } else { level.clone() }, "-filter_threads", "2"]
+    // The description of the first picture is wanted, not a line twice a second.
+    if described { args.push("-nostats") }
     if spec.require_video { args.push("-xerror") }
     let audio_input = 0u64
     match spec.input {
@@ -225,7 +228,8 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
             let s = seconds(span.lead_us)
             "trim=start=${s},setpts=PTS-${s}/TB,"
         }
-        pair(mut args, "-vf", "${deep_label(look)}${deinterlace_filter(look)}${lead}${turn_filter(look.turn)}${clock}fps=${c.rate.num}/${c.rate.den}:start_time=0,scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,${layout_filter(look, size)}")
+        let label = if described { DESCRIBE_FIRST.clone() } else { deep_label(look) }
+        pair(mut args, "-vf", "${label}${deinterlace_filter(look)}${lead}${turn_filter(look.turn)}${clock}fps=${c.rate.num}/${c.rate.den}:start_time=0,scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,${layout_filter(look, size)}")
         pair(mut args, "-fps_mode", "passthrough")
         // The last source frame may outlast the trim, which `-t` does not cut.
         if span.frames is .Some(n) { pair(mut args, "-frames:v", "${n}") }

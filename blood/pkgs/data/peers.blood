@@ -93,7 +93,10 @@ pub layer ProviderStreams.Live: ProviderStreams {
 }
 
 /// What a database read may touch. Only a grant makes one.
-pub struct PeerQuery { priv peer: ProviderPeer, priv query: PgQuery }
+pub struct PeerQuery { priv peer: ProviderPeer, priv speech: PeerSpeech, priv query: SqlQuery }
+
+@derive(Copy, Eq, Show)
+priv enum PeerSpeech { Postgres, MySql }
 
 /// Runs granted queries. The default reaches nothing.
 pub shareable service ProviderPeers default ProviderPeers.Off {
@@ -107,19 +110,27 @@ pub layer ProviderPeers.Off: ProviderPeers {
 pub layer ProviderPeers.Live: ProviderPeers needs {
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup,
 } {
-    fn query(ask: PeerQuery) -> Vec<u8> fails { ProviderFault } { rows_encode(peer_query(ask.peer, ask.query)?) }
+    fn query(ask: PeerQuery) -> Vec<u8> fails { ProviderFault } { rows_encode(peer_query(ask.peer, ask.speech, ask.query)?) }
 }
 
 /// Adds databases to the files and endpoints of the [[ProviderIo]] below it.
 pub layer ProviderIo.WithPeers: ProviderIo needs { ProviderIo, ProviderPeers, ProviderSecrets } {
     fn read(target: ProviderTarget) -> Vec<u8> fails { ProviderFault } {
-        let .Postgres { peer, user, database, secret, statement, rows } = target.origin else { return ProviderIo.read(target)? }
-        let .Some(password) = ProviderSecrets.bearer(secret) else { fail ProviderFault.SecretUnavailable }
-        ProviderPeers.query(PeerQuery { peer: peer.clone(), query: PgQuery {
-            user: user.clone(), database: database.clone(), password, statement: statement.clone()
-            timeout_ms: PROVIDER_IDLE_TIMEOUT_MS, max_rows: rows, max_bytes: target.max_bytes
-        } })?
+        match target.origin {
+            .Postgres { peer, user, database, secret, statement, rows } => peer_ask_for(target.max_bytes, .Postgres, peer, user, database, secret, statement, rows)?
+            .MySql { peer, user, database, secret, statement, rows } => peer_ask_for(target.max_bytes, .MySql, peer, user, database, secret, statement, rows)?
+            _ => ProviderIo.read(target)?
+        }
     }
+}
+
+priv fn peer_ask_for(max_bytes: u64, speech: PeerSpeech, peer: ProviderPeer, user: str, database: str, secret: SecretRefId, statement: str, rows: u64) -> Vec<u8>
+    needs { ProviderPeers, ProviderSecrets } fails { ProviderFault } {
+    let .Some(password) = ProviderSecrets.bearer(secret) else { fail ProviderFault.SecretUnavailable }
+    ProviderPeers.query(PeerQuery { peer: peer.clone(), speech, query: SqlQuery {
+        user: user.clone(), database: database.clone(), password, statement: statement.clone()
+        timeout_ms: PROVIDER_IDLE_TIMEOUT_MS, max_rows: rows, max_bytes
+    } })?
 }
 
 // ---------------------------------------------------------------- socket
@@ -313,16 +324,18 @@ priv fn peer_nonce() -> str needs { std.sys.Random } fails { ProviderFault } {
     std.enc.base64_str(bytes.view_of(), .Standard)
 }
 
-priv fn peer_query(peer: ProviderPeer, query: PgQuery) -> DataTable
+priv fn peer_query(peer: ProviderPeer, speech: PeerSpeech, query: SqlQuery) -> DataTable
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ProviderFault } {
     let until = peer_deadline(PEER_CONNECT_MS + query.timeout_ms + 2_000)
     let s = peer_dial(peer)?
-    let answer: Result<DataTable, ProviderFault> = try { Result.Ok(peer_ask(mut s, peer, query, until)?) } catch { e => Result.Err(e) }
+    let answer: Result<DataTable, ProviderFault> = try {
+        Result.Ok(match speech { .Postgres => peer_ask(mut s, peer, query, until)?, .MySql => peer_ask_my(mut s, peer, query, until)? })
+    } catch { e => Result.Err(e) }
     peer_close(move s)
     match answer { .Ok(table) => table, .Err(fault) => fail fault }
 }
 
-priv fn peer_ask(mut s: PeerSocket, peer: ProviderPeer, query: PgQuery, until: u64) -> DataTable
+priv fn peer_ask(mut s: PeerSocket, peer: ProviderPeer, query: SqlQuery, until: u64) -> DataTable
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ProviderFault } {
     if peer.tls {
         peer_send(mut s, pg_tls_request().view_of(), until)?
@@ -347,6 +360,30 @@ priv fn peer_ask(mut s: PeerSocket, peer: ProviderPeer, query: PgQuery, until: u
         let bytes = s.plain.view_of().to_vec()
         s.plain.clear()
         try { session.feed(bytes.view_of())? } catch { e => fail pg_fault(e) }
+    }
+}
+
+/// MySQL and MariaDB speak first, and turn to TLS after their greeting.
+priv fn peer_ask_my(mut s: PeerSocket, peer: ProviderPeer, query: SqlQuery, until: u64) -> DataTable
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ProviderFault } {
+    let session = MySession.new(query, peer.tls)
+    loop {
+        let out = session.take()
+        let done = try { session.table()? } catch { e => fail my_fault(e) }
+        if done is .Some(table) {
+            let _ = try peer_send(mut s, out.view_of(), until)
+            return table
+        }
+        peer_send(mut s, out.view_of(), until)?
+        if session.wants_seal() {
+            peer_seal(mut s, peer.host, until)?
+            try { session.sealed()? } catch { _ => fail ProviderFault.Tls }
+            continue
+        }
+        if !peer_receive(mut s, until)? { fail if s.ended { ProviderFault.Unreachable } else { ProviderFault.Timeout } }
+        let bytes = s.plain.view_of().to_vec()
+        s.plain.clear()
+        try { session.feed(bytes.view_of())? } catch { e => fail my_fault(e) }
     }
 }
 

@@ -1,0 +1,404 @@
+namespace freemix_studio_main
+
+// The Admitted Sources page without a window or a socket (IN-026): the sources
+// that this station's Admin lets a running show use, and the form that admits
+// one. It asks for what `freemix-cli remote ... source admit` asks for, and the
+// server judges both alike: what it refuses is shown in its own words. Inputs
+// are made from an admitted source on the Inputs page, by its number.
+
+priv const AM_FIRST: i64 = 4001
+priv const AM_REFRESH: i64 = 4001
+priv const AM_ADMIT: i64 = 4002
+priv const AM_REVOKE: i64 = 4003
+priv const AM_CHECK: i64 = 4004
+priv const AM_LAST: i64 = 4099
+
+priv const SOURCES_AGAIN_MS: u64 = 5_000
+
+/// From the session. `status` holds every row once `current` is true.
+priv struct SourcesPageData {
+    online: bool = false
+    epoch: u64 = 0
+    role: Option<freemix.protocol.Role> = .None
+    problem: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+    current: bool = false
+    status: Option<freemix.protocol.AdmissionMessage> = .None
+}
+
+/// `Done` names the admission. A refusal is what the server said, in English.
+@derive(Eq, Show)
+priv enum SourcesPageOutcome { Done { admission: u64 }, Refused { why: str }, Unsent, Unknown }
+
+// Not Show: the fields can hold an address or a path.
+priv struct SourcesPageState {
+    kind: str = "network"
+    name: str = ""
+    target: str = ""
+    extra: str = ""
+    second: str = ""
+    /// Two switches as bits. What they mean depends on the kind.
+    options: u64 = 0
+    chosen: u64 = 0
+    /// Admitted from here, and still looked at by the server.
+    watched: u64 = 0
+    flight: Option<u64> = .None
+    tokens: u64 = 0
+    epoch: u64 = 0
+    again: u64 = 0
+    again_until: u64 = 0
+    note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
+}
+
+priv struct SourcesPageOrder { token: u64, action: freemix.protocol.AdmissionAction }
+
+priv const SOURCES_KINDS: [str; 9] = ["network", "login", "omt", "sender", "camera", "sound", "screen", "window", "files"]
+
+priv fn sources_none() -> freemix.ui.GuideText { freemix.ui.guide_text("", "") }
+
+/// The server's own words as a sentence, and their Spanish.
+priv fn sources_said(why: str) -> freemix.ui.GuideText {
+    let es = freemix.protocol.admission_spanish(why) ?? why.clone()
+    freemix.ui.guide_text(sources_sentence(why), sources_sentence(es))
+}
+
+priv fn sources_sentence(text: str) -> str {
+    if text.is_empty() { return "" }
+    let out: str = ""
+    let first = true
+    for c in text.chars() {
+        let one = std.text.from_scalar(c)
+        out.push(if first { std.text.ascii_upper_str(one) } else { one })
+        first = false
+    }
+    if !out.ends_with(".") { out.push(".") }
+    out
+}
+
+priv fn sources_row(data: SourcesPageData, id: u64) -> Option<freemix.protocol.AdmissionRow> {
+    let .Some(status) = data.status else { return .None }
+    for row in status.rows { if row.id == id { return .Some(row.clone()) } }
+    .None
+}
+
+/// Follows the session. Call once per pass, before any press.
+priv fn sources_sync(mut s: SourcesPageState, data: SourcesPageData, now_ms: u64) {
+    if s.epoch != data.epoch {
+        s.epoch = data.epoch
+        if s.flight.is_some() { sources_unsure(mut s) }
+    }
+    if now_ms >= s.again_until { s.again = 0 }
+    if !data.current { return }
+    let .Some(status) = data.status else { return }
+    if s.watched != 0 {
+        match sources_row(data, s.watched) {
+            .Some(row) => {
+                if row.state == "ready" {
+                    s.note = freemix.ui.guide_text("Admitted as number ${row.id}. Add it on the Inputs page as an admitted source.", "Admitida con el número ${row.id}. Añádela en la página Entradas como fuente admitida.")
+                    s.watched = 0
+                    sources_clear(mut s)
+                } else if row.state == "failed" {
+                    // The form stays, to be corrected. The CLI says the same.
+                    let why = sources_said(row.reason)
+                    s.note = freemix.ui.guide_text("Not admitted. ${why.en} Revoke number ${row.id} before you try again.", "No admitida. ${why.es} Revoca el número ${row.id} antes de intentarlo de nuevo.")
+                    s.watched = 0
+                }
+            }
+            .None => s.watched = 0
+        }
+    }
+    if sources_row(data, s.chosen).is_none() { s.chosen = if status.rows.is_empty() { 0 } else { status.rows[0].id } }
+}
+
+/// The address or path leaves the window once it is saved.
+priv fn sources_clear(mut s: SourcesPageState) {
+    s.name = ""
+    s.target = ""
+    s.extra = ""
+    s.second = ""
+    s.options = 0
+}
+
+priv fn sources_kind(mut s: SourcesPageState, kind: str) {
+    if s.kind == kind { return }
+    s.kind = kind.clone()
+    // They mean something else now.
+    s.extra = ""
+    s.second = ""
+    s.options = 0
+}
+
+priv fn sources_unsure(mut s: SourcesPageState) {
+    s.flight = .None
+    s.note = freemix.ui.guide_text("The answer was lost. The list shows what is admitted now.", "Se perdió la respuesta. La lista muestra lo que está admitido ahora.")
+}
+
+/// Why no change can be made now, or "".
+priv fn sources_blocked(s: SourcesPageState, data: SourcesPageData) -> freemix.ui.GuideText {
+    if !data.problem.en.is_empty() { return data.problem.clone() }
+    if !data.online { return freemix.ui.guide_text("Waiting for the server.", "Esperando al servidor.") }
+    if data.role != .Some(.Admin) { return sources_said("only this station's own Admin can admit a source") }
+    if s.flight.is_some() { return freemix.ui.guide_text("Waiting for the last action.", "Esperando la última acción.") }
+    if data.status.is_none() || !data.current { return freemix.ui.guide_text("Reading the sources.", "Leyendo las fuentes.") }
+    sources_none()
+}
+
+priv fn sources_number(text: str, least: u64, most: u64) -> Option<u64> {
+    let read: Option<u64> = try std.num.parse_u64(text.trim())
+    let .Some(n) = read else { return .None }
+    if n < least || n > most { .None } else { .Some(n) }
+}
+
+/// WIDTHxHEIGHT@FPS, where FPS may be a fraction such as 30000/1001.
+priv fn sources_mode(text: str) -> Option<(u32, u32, u32, u32)> {
+    let rate = text.trim().split("@")
+    if rate.len() != 2 { return .None }
+    let size = rate[0].split("x")
+    let fps = rate[1].split("/")
+    if size.len() != 2 || fps.len() > 2 { return .None }
+    let .Some(w) = sources_number(size[0], 1, 16_384) else { return .None }
+    let .Some(h) = sources_number(size[1], 1, 16_384) else { return .None }
+    let .Some(num) = sources_number(fps[0], 1, 240_000) else { return .None }
+    let .Some(den) = sources_number(if fps.len() == 2 { fps[1] } else { "1" }, 1, 1_001) else { return .None }
+    .Some((w.to_u32(), h.to_u32(), num.to_u32(), den.to_u32()))
+}
+
+priv fn sources_form(s: SourcesPageState) -> Result<freemix.protocol.AdmissionSource, freemix.ui.GuideText> {
+    let target = s.target.trim().clone()
+    let rate = freemix.ui.guide_text("Enter frames per second from 1 to 240.", "Indica fotogramas por segundo, de 1 a 240.")
+    .Ok(match s.kind {
+        "network" => {
+            let .Some(retries) = sources_number(if s.second.trim().is_empty() { "0" } else { s.second }, 0, 10_000) else {
+                return .Err(freemix.ui.guide_text("Enter retries from 0 to 10000.", "Indica reintentos, de 0 a 10000."))
+            }
+            .Network { endpoint: target, login: s.extra.trim().clone(), listener: s.options & 1 != 0, retries: retries.to_u32() }
+        }
+        "login" => .Login { file: target }
+        "omt" => .Omt { address: target }
+        "sender" => .OmtSender { sender: target, address: "" }
+        "camera" => {
+            let .Some((width, height, rate_num, rate_den)) = sources_mode(s.extra) else {
+                return .Err(freemix.ui.guide_text("Enter the format as 1920x1080@30 or 1920x1080@30000/1001.", "Indica el formato como 1920x1080@30 o 1920x1080@30000/1001."))
+            }
+            .Camera { key: target, width, height, rate_num, rate_den, microphone: s.second.trim().clone() }
+        }
+        "sound" => .Sound { key: target }
+        "screen" => {
+            let .Some(screen) = sources_number(target, 1, 64) else { return .Err(freemix.ui.guide_text("Enter the number of a display, from 1.", "Indica el número de una pantalla, desde 1.")) }
+            let .Some(fps) = sources_number(s.extra, 1, 240) else { return .Err(rate) }
+            .Screen { screen: screen.to_u32(), window: "", fps: fps.to_u32(), cursor: s.options & 1 != 0, audio: s.options & 2 != 0 }
+        }
+        "window" => {
+            let .Some(fps) = sources_number(s.extra, 1, 240) else { return .Err(rate) }
+            .Screen { screen: 0, window: target, fps: fps.to_u32(), cursor: s.options & 1 != 0, audio: s.options & 2 != 0 }
+        }
+        _ => .Files { path: target }
+    })
+}
+
+priv fn sources_plan(s: SourcesPageState, data: SourcesPageData, tag: i64) -> Result<freemix.protocol.AdmissionAction, freemix.ui.GuideText> {
+    let why = sources_blocked(s, data)
+    if !why.en.is_empty() { return .Err(why) }
+    // The link fills in the version of the list on the page.
+    let version: str = "check"
+    match tag {
+        AM_ADMIT => {
+            if s.watched != 0 { return .Err(freemix.ui.guide_text("The server still looks at the last source.", "El servidor aún revisa la última fuente.")) }
+            if s.name.trim().is_empty() { return .Err(freemix.ui.guide_text("Enter a name for the source.", "Escribe un nombre para la fuente.")) }
+            if s.target.trim().is_empty() { return .Err(sources_target_help(s.kind)) }
+            let action: freemix.protocol.AdmissionAction = .Admit { version, name: s.name.trim().clone(), source: sources_form(s)? }
+            // The rule and the sentence of the command line.
+            let whole = freemix.protocol.AdmissionRequest { request_id: "check", action: action.clone() }
+            if (try whole.validate()).is_err() { return .Err(sources_said(freemix.protocol.admission_bad_words())) }
+            .Ok(action)
+        }
+        AM_REVOKE | AM_CHECK => {
+            if sources_row(data, s.chosen).is_none() { return .Err(freemix.ui.guide_text("Choose an admitted source.", "Elige una fuente admitida.")) }
+            .Ok(if tag == AM_REVOKE { .Revoke { version, admission: s.chosen } } else { .Check { version, admission: s.chosen } })
+        }
+        _ => .Err(why)
+    }
+}
+
+/// Why a button is off, or "".
+priv fn sources_off(s: SourcesPageState, data: SourcesPageData, tag: i64) -> freemix.ui.GuideText {
+    if tag == AM_REFRESH { return sources_none() }
+    match sources_plan(s, data, tag) { .Ok(_) => sources_none(), .Err(why) => why }
+}
+
+/// What a press sends, if anything. Revoking takes two presses, since inputs go dark at once.
+priv fn sources_press(mut s: SourcesPageState, data: SourcesPageData, tag: i64, now_ms: u64) -> Option<SourcesPageOrder> {
+    let action = match sources_plan(s, data, tag) {
+        .Ok(value) => value,
+        .Err(why) => { s.note = why; return .None }
+    }
+    if tag == AM_REVOKE && (s.again != s.chosen || now_ms >= s.again_until) {
+        s.again = s.chosen
+        s.again_until = now_ms.saturating_add(SOURCES_AGAIN_MS)
+        let used: u64 = if sources_row(data, s.chosen) is .Some(row) { row.inputs.len() } else { 0 }
+        s.note = freemix.ui.guide_text("Press again to revoke number ${s.chosen}. ${used} inputs that use it go dark at once.", "Pulsa otra vez para revocar el número ${s.chosen}. Las entradas que lo usan (${used}) se quedan sin imagen al instante.")
+        return .None
+    }
+    s.again = 0
+    s.tokens += 1
+    s.flight = .Some(s.tokens)
+    s.note = sources_none()
+    .Some(SourcesPageOrder { token: s.tokens, action })
+}
+
+/// False: nobody waits for this answer.
+priv fn sources_answer(mut s: SourcesPageState, token: u64, outcome: SourcesPageOutcome, made: bool) -> bool {
+    if s.flight != .Some(token) { return false }
+    s.flight = .None
+    match outcome {
+        .Done { admission } => {
+            if made {
+                s.watched = admission
+                s.chosen = admission
+                s.note = freemix.ui.guide_text("The server looks at the source.", "El servidor revisa la fuente.")
+            } else { s.note = freemix.ui.guide_text("Done.", "Hecho.") }
+        }
+        .Unsent => s.note = freemix.ui.guide_text("It was not sent. Try again.", "No se envió. Inténtalo de nuevo."),
+        .Unknown => sources_unsure(mut s),
+        .Refused { why } => s.note = sources_said(why),
+    }
+    true
+}
+
+// ---- Words ---------------------------------------------------------------
+
+/// What the page says about the list.
+priv fn sources_line(s: SourcesPageState, data: SourcesPageData) -> freemix.ui.GuideText {
+    // An operator may read the list, and is told why it cannot be changed.
+    let why = sources_blocked(s, data)
+    let .Some(status) = data.status else { return why }
+    if !data.problem.en.is_empty() || !data.online { return why }
+    match status.file {
+        "conflict" => return freemix.ui.guide_text("The station's file was changed outside. Changes work until the server ends and are not saved.", "El archivo de la estación se cambió por fuera. Los cambios valen hasta cerrar el servidor y no se guardan."),
+        "failed" => return freemix.ui.guide_text("Changes are in force but could not be saved. They are lost at a restart.", "Los cambios están en vigor, pero no se pudieron guardar. Se pierden al reiniciar."),
+        _ => ()
+    }
+    if data.role != .Some(.Admin) { return why }
+    if status.rows.is_empty() { return freemix.ui.guide_text("Nothing is admitted yet.", "Aún no hay nada admitido.") }
+    freemix.ui.guide_text("${status.rows.len()} of ${freemix.protocol.MAX_ADMISSIONS} sources admitted for this show.", "${status.rows.len()} de ${freemix.protocol.MAX_ADMISSIONS} fuentes admitidas para este programa.")
+}
+
+priv fn sources_state_word(state: str) -> freemix.ui.GuideText {
+    match state {
+        "ready" => freemix.ui.guide_text("ready", "lista"), "failed" => freemix.ui.guide_text("not admitted", "no admitida"),
+        _ => freemix.ui.guide_text("being looked at", "en revisión"),
+    }
+}
+
+priv fn sources_wire_word(kind: str) -> freemix.ui.GuideText {
+    match kind { "omt" => sources_kind_word("omt"), "screen" => freemix.ui.guide_text("Display or window", "Pantalla o ventana"), _ => sources_kind_word(kind) }
+}
+
+priv fn sources_title(row: freemix.protocol.AdmissionRow, lang: freemix.ui.GuideLanguage) -> str {
+    "${row.id}.  ${row.name}  ·  ${sources_wire_word(row.kind).pick(lang)}  ·  ${sources_state_word(row.state).pick(lang)}"
+}
+
+/// Of the chosen source: what was admitted, then its use or its problem.
+priv fn sources_detail(s: SourcesPageState, data: SourcesPageData) -> (str, freemix.ui.GuideText) {
+    let .Some(row) = sources_row(data, s.chosen) else { return ("", sources_none()) }
+    let what: str = match row.source {
+        .None => ""
+        .Some(.Network { endpoint, login, .. }) => if login.is_empty() { endpoint.clone() } else { "${endpoint}  (${login})" }
+        .Some(.Login { file }) => file.clone()
+        .Some(.Omt { address }) => address.clone()
+        .Some(.OmtSender { sender, address }) => if address.is_empty() { sender.clone() } else { "${sender}  (${address})" }
+        .Some(.Camera { key, width, height, rate_num, rate_den, .. }) => "${key}  ${width}x${height}@${rate_num}/${rate_den}"
+        .Some(.Sound { key }) => key.clone()
+        .Some(.Screen { screen, window, fps, .. }) => if window.is_empty() { "${screen}  @${fps}" } else { "${window}  @${fps}" }
+        .Some(.Files { path }) => path.clone()
+    }
+    if !row.reason.is_empty() { return (what, sources_said(row.reason)) }
+    if row.kind == "files" { return (what, freemix.ui.guide_text("${row.files} files can be imported.", "Se pueden importar ${row.files} archivos.")) }
+    if row.kind == "login" { return (what, freemix.ui.guide_text("Network streams name this login.", "Las señales de red usan esta credencial por su nombre.")) }
+    if row.inputs.is_empty() { return (what, freemix.ui.guide_text("No input uses it. Number ${row.id} on the Inputs page.", "Ninguna entrada la usa. Es el número ${row.id} en la página Entradas.")) }
+    let ids: Vec<str> = []
+    for id in row.inputs { ids.push("${id}") }
+    let list = std.text.join(ids, ", ")
+    (what, freemix.ui.guide_text("Used by input ${list}.", "La usa la entrada ${list}."))
+}
+
+priv fn sources_kind_word(kind: str) -> freemix.ui.GuideText {
+    match kind {
+        "network" => freemix.ui.guide_text("Network stream", "Señal de red"), "login" => freemix.ui.guide_text("Login file", "Archivo de credencial"),
+        "omt" => freemix.ui.guide_text("OMT sender by address", "Emisor OMT por dirección"), "sender" => freemix.ui.guide_text("OMT sender by name", "Emisor OMT por nombre"),
+        "camera" => freemix.ui.guide_text("Camera", "Cámara"), "sound" => freemix.ui.guide_text("Sound device", "Dispositivo de sonido"),
+        "screen" => freemix.ui.guide_text("Display", "Pantalla"), "window" => freemix.ui.guide_text("Window", "Ventana"),
+        _ => freemix.ui.guide_text("Media files", "Archivos de medios"),
+    }
+}
+
+/// What belongs in the field for the source itself.
+priv fn sources_target_help(kind: str) -> freemix.ui.GuideText {
+    match kind {
+        "network" => freemix.ui.guide_text("Source: a stream address without a user name, password, ? or #.", "Fuente: una dirección sin usuario, contraseña, ? ni #."),
+        "login" => freemix.ui.guide_text("Source: the path of a file with the login that only you can read. The name above names the login.", "Fuente: la ruta de un archivo con la credencial que solo tú puedas leer. El nombre de arriba nombra la credencial."),
+        "omt" => freemix.ui.guide_text("Source: the numeric address and port of the sender, such as 10.0.0.4:6400.", "Fuente: la dirección numérica y el puerto del emisor, como 10.0.0.4:6400."),
+        "sender" => freemix.ui.guide_text("Source: the name on the discovery server, such as STUDIO (Camera). It is kept to the address found now.", "Fuente: el nombre en el servidor de descubrimiento, como STUDIO (Camera). Queda fijado a la dirección que se encuentre ahora."),
+        "camera" => freemix.ui.guide_text("Source: the camera's device key.", "Fuente: la clave de la cámara."),
+        "sound" => freemix.ui.guide_text("Source: the sound device's key.", "Fuente: la clave del dispositivo de sonido."),
+        "screen" => freemix.ui.guide_text("Source: the number of the display, from 1.", "Fuente: el número de la pantalla, desde 1."),
+        "window" => freemix.ui.guide_text("Source: words from the title of one window.", "Fuente: palabras del título de una ventana."),
+        _ => freemix.ui.guide_text("Source: a file or folder inside a folder that the server was started with.", "Fuente: un archivo o carpeta dentro de una carpeta indicada al iniciar el servidor."),
+    }
+}
+
+/// What the two other fields are for, or "" when the kind has no use for them.
+priv fn sources_extra_help(kind: str) -> freemix.ui.GuideText {
+    match kind {
+        "network" => freemix.ui.guide_text("Detail: the name of an admitted login, or empty. Second detail: retries, or empty.", "Detalle: el nombre de una credencial admitida, o vacío. Segundo detalle: reintentos, o vacío."),
+        "camera" => freemix.ui.guide_text("Detail: the format, such as 1920x1080@30. Second detail: a microphone's key, or empty.", "Detalle: el formato, como 1920x1080@30. Segundo detalle: la clave de un micrófono, o vacío."),
+        "screen" | "window" => freemix.ui.guide_text("Detail: frames per second.", "Detalle: fotogramas por segundo."),
+        _ => sources_none(),
+    }
+}
+
+/// Whether the kind uses the detail, the second detail and the switches.
+priv fn sources_uses(kind: str) -> (bool, bool, bool) {
+    match kind { "network" => (true, true, true), "camera" => (true, true, false), "screen" | "window" => (true, false, true), _ => (false, false, false) }
+}
+
+priv fn sources_choices(kind: str) -> Vec<(u64, freemix.ui.GuideText)> {
+    match kind {
+        "network" => [(0, freemix.ui.guide_text("Call the sender", "Llamar al emisor")), (1, freemix.ui.guide_text("Wait for the sender", "Esperar al emisor"))]
+        "screen" | "window" => [(0, freemix.ui.guide_text("Picture only", "Solo imagen")), (1, freemix.ui.guide_text("With pointer", "Con puntero")),
+            (2, freemix.ui.guide_text("With sound", "Con sonido")), (3, freemix.ui.guide_text("With pointer and sound", "Con puntero y sonido"))]
+        _ => [(0, freemix.ui.guide_text("No options", "Sin opciones"))]
+    }
+}
+
+priv fn sources_words(tag: i64) -> (freemix.ui.GuideText, freemix.ui.GuideText) {
+    match tag {
+        AM_ADMIT => (freemix.ui.guide_text("Admit source", "Admitir fuente"), freemix.ui.guide_text("Lets this show use the source from now on, without a restart. Only this station's own Admin can.", "Permite usar la fuente en este programa desde ahora, sin reiniciar. Solo puede el Admin de esta estación.")),
+        AM_REVOKE => (freemix.ui.guide_text("Revoke source", "Revocar fuente"), freemix.ui.guide_text("Press twice. Takes the source away at once: its inputs stay in the show and go dark.", "Pulsa dos veces. Quita la fuente al instante: sus entradas siguen en el programa, sin imagen.")),
+        AM_CHECK => (freemix.ui.guide_text("Check again", "Revisar otra vez"), freemix.ui.guide_text("Looks at the folder, display, login file or sender again.", "Vuelve a mirar la carpeta, la pantalla, el archivo de credencial o el emisor.")),
+        _ => (freemix.ui.guide_text("Refresh sources", "Leer fuentes"), freemix.ui.guide_text("Reads the admitted sources again.", "Vuelve a leer las fuentes admitidas.")),
+    }
+}
+
+priv const SOURCES_PAGE_IDS: [(str, i64); 4] = [("sources.refresh", AM_REFRESH), ("sources.admit", AM_ADMIT), ("sources.revoke", AM_REVOKE), ("sources.check", AM_CHECK)]
+priv const GUIDE_SOURCES_FIELDS: [str; 7] = ["sources.list", "sources.kind", "sources.name", "sources.target", "sources.detail", "sources.second", "sources.options"]
+
+priv fn sources_page_guides(mut o: Vec<GuideEntry>) {
+    for row in SOURCES_PAGE_IDS {
+        let (title, help) = sources_words(row.1)
+        guide_add(mut o, row.0, row.1, 1, .Open, title.en, title.es, help.en, help.es)
+    }
+}
+
+priv fn sources_page_fields(mut o: Vec<GuideEntry>) {
+    guide_field(mut o, "sources.list", .Open, "Admitted source", "Fuente admitida", "Its number is what the Inputs page asks for.", "Su número es lo que pide la página Entradas.")
+    guide_field(mut o, "sources.kind", .Open, "Kind of source", "Tipo de fuente", "Decides what the fields below mean.", "Decide qué significan los campos de abajo.")
+    guide_field(mut o, "sources.name", .Open, "Name of the source", "Nombre de la fuente", "Shown to operators instead of the address or path.", "Los operadores lo ven en lugar de la dirección o la ruta.")
+    guide_field(mut o, "sources.target", .Open, "The source itself", "La fuente misma", "An address, device key, number, title or path. Never a password.", "Una dirección, clave, número, título o ruta. Nunca una contraseña.")
+    guide_field(mut o, "sources.detail", .Open, "Detail of the source", "Detalle de la fuente", "A login's name, a camera's format or a display's frames per second.", "El nombre de una credencial, el formato de una cámara o los fotogramas por segundo de una pantalla.")
+    guide_field(mut o, "sources.second", .Open, "Second detail of the source", "Segundo detalle de la fuente", "Retries of a stream, or a camera's microphone.", "Reintentos de una señal, o el micrófono de una cámara.")
+    guide_field(mut o, "sources.options", .Open, "Options of the source", "Opciones de la fuente", "Who calls whom, or whether a display brings its pointer and sound.", "Quién llama a quién, o si una pantalla trae su puntero y su sonido.")
+}
+
+priv fn sources_page_menu() -> Vec<MenuRow> {
+    [menu_row("Refresh Admitted Sources", AM_REFRESH), menu_row("Admit Source", AM_ADMIT), menu_row("Check Source Again", AM_CHECK), menu_row("Revoke Source", AM_REVOKE)].to_vec()
+}

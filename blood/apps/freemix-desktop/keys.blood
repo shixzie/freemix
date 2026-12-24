@@ -1,0 +1,116 @@
+namespace freemix_desktop
+
+// System-wide keys. One line for each thing that happens, so that a program in
+// another language could read it too: `granted 0`, `taken 1`, `absent 2`,
+// `ready`, `press 0`, `repeat 0`. The keys are given back when this process ends.
+
+/// The operator may read the desktop's dialog for a while.
+priv const KEYS_CHOICE_NS: u64 = 180_000_000_000
+priv const KEYS_ANSWER_NS: u64 = 10_000_000_000
+
+priv fn wanted_keys(words: [str]) -> Option<Vec<freemix.io.SystemKey>> {
+    if words.is_empty() || words.len() > freemix.io.SYSTEM_KEYS_MAX { return .None }
+    let out: Vec<freemix.io.SystemKey> = []
+    for word in words {
+        // `Ctrl+F9=what it does`, for the desktop's dialog.
+        let end = std.text.find(word, "=") catch { _ => word.len() }
+        let .Some(key) = freemix.io.system_key(word[0..end].clone()) else { return .None }
+        out.push(key)
+    }
+    .Some(out)
+}
+
+priv fn key_meanings(words: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in words {
+        let end = std.text.find(word, "=") catch { _ => word.len() }
+        out.push(if end + 1 < word.len() { word[end + 1..].clone() } else { word[0..end].clone() })
+    }
+    out
+}
+
+/// False when nobody reads any more.
+priv fn tell_keys(events: Vec<freemix.io.SystemKeyEvent>) -> bool needs { std.sys.Stdio } {
+    let out = ""
+    for e in events {
+        out.push(match e {
+            .Granted(i) => "granted ${i}\n", .Taken(i) => "taken ${i}\n", .Absent(i) => "absent ${i}\n", .Ready => "ready\n",
+            .Press { key, repeated } => if repeated { "repeat ${key}\n" } else { "press ${key}\n" },
+        })
+    }
+    out.is_empty() || (try std.sys.Stdio.write_out(std.bytes.of_str(out))).is_ok()
+}
+
+priv fn keys_x11(display: str, keys: Vec<freemix.io.SystemKey>)
+    needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Ending } {
+    let .Some(place) = x11_place(display) else { fail Ending.Unsupported }
+    let fd = std.sys.Unix.connect(place.path) catch { _ => fail Ending.NoServer }
+    let raw = std.os.into_raw(move fd)
+    let port = freemix.devices.pipewire_port(raw) catch { _ => { freemix.devices.pipewire_close(raw); fail Ending.Broken } }
+    defer port.shut()
+    let c = freemix.io.x11_keys(place.screen, keys, x11_permission(place.display))
+    let since = std.sys.Clock.now()
+    loop {
+        send_keys(port, mut c.outbox)?
+        let rows = [freemix.devices.PipewireWait { fd: 1, read: false },
+            freemix.devices.PipewireWait { fd: port.number(), write: c.outbox.len() > 0 }].to_vec()
+        freemix.devices.pipewire_wait(mut rows, 500) catch { _ => fail Ending.Broken }
+        if rows[0].closed { return }
+        if rows[1].readable || rows[1].closed {
+            let fds: Vec<i32> = []
+            let got = try port.receive(mut c.inbox, mut fds)
+            for left in fds { freemix.devices.pipewire_close(left) }
+            if got is .Err(e) && e != .Blocked { fail Ending.NoServer }
+            c.advance() catch { f => fail x11_ending(f) }
+        }
+        if !tell_keys(c.events) { return }
+        c.events.clear()
+        if c.stage != .Ready && std.sys.Clock.now() > since + KEYS_ANSWER_NS { fail Ending.TimedOut }
+        if c.stage == .Ready { since = std.sys.Clock.now() }
+        continue
+    }
+}
+
+priv fn send_keys(port: freemix.devices.PipewirePort, mut outbox: Vec<u8>) needs { freemix.devices.PipewireSys } fails { Ending } {
+    while outbox.len() > 0 {
+        let n = port.send(outbox, []) catch {
+            freemix.devices.PipewireSysError.Blocked => return,
+            _ => fail Ending.Gone,
+        }
+        outbox.consume(n)
+    }
+}
+
+priv fn keys_portal(keys: Vec<freemix.io.SystemKey>, meanings: Vec<str>)
+    needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Ending } {
+    let address = bus_address()
+    let Option.Some(user) = std.os.current_euid() else { fail Ending.Denied }
+    if address.is_empty() { fail Ending.NoServer }
+    let fd = std.sys.Unix.connect(address) catch { _ => fail Ending.NoServer }
+    let raw = std.os.into_raw(move fd)
+    let bus = freemix.devices.pipewire_port(raw) catch { _ => { freemix.devices.pipewire_close(raw); fail Ending.Broken } }
+    defer bus.shut()
+    let c = freemix.io.portal_keys(user.to_u64(), keys, meanings)
+    let stage = c.stage
+    let since = std.sys.Clock.now()
+    loop {
+        send_keys(bus, mut c.outbox)?
+        let rows = [freemix.devices.PipewireWait { fd: 1, read: false },
+            freemix.devices.PipewireWait { fd: bus.number(), write: c.outbox.len() > 0 }].to_vec()
+        freemix.devices.pipewire_wait(mut rows, 500) catch { _ => fail Ending.Broken }
+        if rows[0].closed { return }
+        if rows[1].readable || rows[1].closed {
+            let got = try bus.receive(mut c.inbox.bytes, mut c.inbox.fds)
+            for left in c.inbox.fds { freemix.devices.pipewire_close(left) }
+            c.inbox.fds.clear()
+            if got is .Err(e) && e != .Blocked { fail Ending.Gone }
+            c.advance() catch { f => fail portal_ending(f) }
+        }
+        if !tell_keys(c.events) { return }
+        c.events.clear()
+        if c.stage != stage { stage = c.stage; since = std.sys.Clock.now() }
+        let limit = if stage == .Binding { KEYS_CHOICE_NS } else { KEYS_ANSWER_NS }
+        if stage != .Ready && std.sys.Clock.now() > since + limit { fail Ending.TimedOut }
+        continue
+    }
+}

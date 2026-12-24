@@ -1,0 +1,234 @@
+namespace freemix.sip
+
+// What anybody on the network can send to the ports of the gateway: signalling, streams, SDP and sound.
+
+/// One case on a loaded machine.
+priv const HS_CASE_NS: u64 = 50_000_000
+
+priv struct HsMeter { state: u64, began: u64 = 0, bytes: u64 = 0, cases: u64 = 0, taken: u64 = 0, most: u64 = 0, slowest: u64 = 0 }
+
+priv fn hs_next(mut m: HsMeter, below: u64) -> u64 {
+    m.state = m.state ^ (m.state << 13)
+    m.state = m.state ^ (m.state >> 7)
+    m.state = m.state ^ (m.state << 17)
+    if below == 0 { 0 } else { (m.state >> 11) % below }
+}
+
+priv fn hs_begin(mut m: HsMeter) {
+    m.bytes = std.perf.heap_bytes()
+    m.began = std.perf.now_ns()
+}
+
+priv fn hs_end(mut m: HsMeter, taken: bool, allowed: u64) needs { std.test.Asserts } {
+    let used = std.perf.heap_bytes().saturating_sub(m.bytes)
+    let ns = std.perf.now_ns() - m.began
+    m.cases += 1
+    if taken { m.taken += 1 }
+    m.most = std.num.max<u64>(m.most, used)
+    m.slowest = std.num.max<u64>(m.slowest, ns)
+    if used > allowed { std.test.fail_msg("case ${m.cases} allocated ${used} bytes, over ${allowed}") }
+    if ns > HS_CASE_NS { std.test.fail_msg("case ${m.cases} took ${ns / 1_000_000} ms") }
+}
+
+/// Both outcomes must be common, or the damage tests nothing.
+priv fn hs_done(m: HsMeter, least: u64, below: u64) needs { std.test.Asserts } {
+    if m.taken <= least || m.taken >= below {
+        std.test.fail_msg("${m.taken} of ${m.cases} taken, not ${least} to ${below}; most ${m.most} bytes, slowest ${m.slowest / 1_000} us")
+    }
+}
+
+/// Bit flips, boundary numbers of every width in both byte orders, cuts,
+/// repeats, removals and moved blocks. Damage starts at `from`.
+priv fn hs_bend(mut m: HsMeter, whole: [u8], from: u64 = 0) -> Vec<u8> {
+    let out = whole.to_vec()
+    for _ in 0..1 + hs_next(mut m, 4) {
+        if out.len() <= from { return out }
+        let at = from + hs_next(mut m, out.len() - from)
+        match hs_next(mut m, 8) {
+            0 => out[at] = out[at] ^ (1u8 << hs_next(mut m, 8).to_u8()),
+            1 => out[at] = hs_next(mut m, 256).to_u8(),
+            2 => {
+                let edge = [0u8, 0xff, 0x7f, 0x80, 1][hs_next(mut m, 5)]
+                let rest = [0u8, 0xff][hs_next(mut m, 2)]
+                let width = [1u64, 2, 3, 4, 8][hs_next(mut m, 5)]
+                let back = hs_next(mut m, 2) == 0
+                for k in 0..width { if at + k < out.len() { out[at + k] = if k == (if back { width - 1 } else { 0 }) { edge } else { rest } } }
+            },
+            3 => out.truncate(at),
+            4 => {
+                let count = std.num.min<u64>(1 + hs_next(mut m, 64), out.len() - at)
+                let again = out[at..at + count].to_vec()
+                let made = out[0..at].to_vec()
+                made.push_bytes(again.view_of())
+                made.push_bytes(out[at..out.len()])
+                out = made
+            },
+            5 => {
+                let count = std.num.min<u64>(1 + hs_next(mut m, 16), out.len() - at)
+                let made = out[0..at].to_vec()
+                made.push_bytes(out[at + count..out.len()])
+                out = made
+            },
+            6 => {
+                let to = from + hs_next(mut m, out.len() - from)
+                let count = std.num.min<u64>(1 + hs_next(mut m, 32), out.len() - std.num.max<u64>(at, to))
+                for k in 0..count { out[to + k] = out[at + k] }
+            },
+            _ => { for k in 0..std.num.min<u64>(4, out.len() - at) { out[at + k] = hs_next(mut m, 256).to_u8() } },
+        }
+    }
+    out
+}
+
+/// The same for text: numbers become extreme ones, and pieces of `words` go
+/// in between. Always valid UTF-8.
+priv fn hs_text(mut m: HsMeter, whole: str, words: [str]) -> str {
+    let out = whole.clone()
+    for _ in 0..1 + hs_next(mut m, 3) {
+        if out.is_empty() { return out }
+        let at = hs_next(mut m, out.len())
+        let end = at
+        if hs_next(mut m, 3) != 0 {
+            // The next number, whole.
+            while at < out.len() && !(out.byte(at) >= '0' && out.byte(at) <= '9') { at += 1 }
+            end = at
+            while end < out.len() && out.byte(end) >= '0' && out.byte(end) <= '9' { end += 1 }
+        } else if hs_next(mut m, 2) == 0 { end = std.num.min<u64>(at + hs_next(mut m, 24), out.len()) }
+        while at > 0 && at < out.len() && out.byte(at) & 0xc0 == 0x80 { at -= 1 }
+        while end < out.len() && out.byte(end) & 0xc0 == 0x80 { end += 1 }
+        let word = words[hs_next(mut m, words.len)].clone()
+        out = "${out[0..at]}${word}${out[end..out.len()]}"
+    }
+    out
+}
+
+priv fn sh_words() -> Vec<str> { ["", ";", ",", "\"", "<", ">", "\r\n", "\r\n ", "é", "\u{0}", "-1", "99999999999999999999", ";tag=", ";branch=z9hG4bK", "SIP/2.0", "sip:", "m=audio 1 RTP/AVP 0\r\n", "[::", "Via: ", "\\"].to_vec() }
+
+priv fn sh_samples() -> Vec<str> {
+    [sq_invite(1, "a", SQ_SDP), sq_message("BYE", 2, "a", ";tag=b", ""), sq_reply_plain(), sq_message("OPTIONS", 3, "c", "", ""), sq_message("CANCEL", 1, "a", "", ""),
+        sq_message("INFO", 4, "a", ";tag=b", "Signal=5\r\n"), sq_invite(1, "ñandú", SQ_SDP).replace("\"Ana\"", "\"Añá ☎\"")].to_vec()
+}
+
+test "hostile: 30000 damaged SIP datagrams are read or refused within bounds, and nobody gets more back than one answer" {
+    let m = HsMeter { state: 0x5eed_0201 }
+    let words = sh_words()
+    let samples = sh_samples()
+    let u = sq_agent()
+    for round in 0..30_000u64 {
+        let base = samples[round % samples.len()]
+        let bytes = if round % 2 == 0 { hs_bend(mut m, sip_raw(base).view_of()) } else { sip_raw(hs_text(mut m, base, words.view_of())) }
+        if bytes.len() > SIP_MAX_BYTES { bytes.truncate(SIP_MAX_BYTES) }
+        hs_begin(mut m)
+        let ok = (try sip_read(bytes.view_of())).is_ok()
+        hs_end(mut m, ok, 256 * 1024)
+        hs_begin(mut m)
+        u.receive(round, SipFlow { tcp: false, at: tk_at(1) }, bytes.view_of())
+        hs_end(mut m, ok, 512 * 1024)
+        let sent = u.take_sends()
+        let back: u64 = 0
+        for s in sent { back += s.bytes.len() }
+        // What comes back repeats the caller's own headers and adds one line of refusal.
+        if sent.len() > 2 || back > bytes.len() * 2 + 512 { std.test.fail_msg("case ${round}: ${bytes.len()} bytes got ${back} in ${sent.len()}") }
+        let (live, _) = u.sizes()
+        assert live <= 4
+        // Time goes by for the calls that did ring.
+        if round % 500 == 499 { u.tick(round) }
+    }
+    hs_done(m, 3_000, 58_000)
+}
+
+test "hostile: a stranger's 30000 datagrams get nothing back and leave nothing behind" {
+    let m = HsMeter { state: 0x5eed_0202 }
+    let samples = sh_samples()
+    let u = sq_agent()
+    for round in 0..30_000u64 {
+        let bytes = if round % 5 == 0 { sip_raw(samples[round % samples.len()]) } else { hs_bend(mut m, sip_raw(samples[round % samples.len()]).view_of()) }
+        hs_begin(mut m)
+        u.receive(round, SipFlow { tcp: round % 3 == 0, at: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xc000_0200 + (round % 250).to_u32()), 5_060) }, bytes.view_of())
+        hs_end(mut m, false, 4 * 1024)
+        assert u.take_sends().is_empty() && u.sizes() == (0, 0)
+    }
+    assert u.refused == 30_000
+}
+
+test "hostile: folded lines, many lines and long lines cost no more than their size" {
+    let m = HsMeter { state: 0x5eed_0203 }
+    let head = "OPTIONS sip:a@10.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.2;branch=z9hG4bKa\r\nFrom: <sip:a@b>;tag=1\r\nTo: <sip:a@b>\r\nCall-ID: 1\r\nCSeq: 1 OPTIONS\r\nSubject: x"
+    for tail in ["\r\n y".repeat(1_900), "\r\n\t${"y".repeat(130)}".repeat(55), "\r\nA: b".repeat(1_200), "é".repeat(3_900), ";a=b".repeat(1_900), "\r\nVia: SIP/2.0/UDP h;${"rport;".repeat(1_000)}"] {
+        let raw = sip_raw("${head}${tail}\r\n\r\n")
+        assert raw.len() <= SIP_MAX_BYTES
+        hs_begin(mut m)
+        let u = sq_agent()
+        u.receive(0, SipFlow { tcp: false, at: tk_at(1) }, raw.view_of())
+        hs_end(mut m, true, 1024 * 1024)
+        assert u.take_sends().len() <= 1
+    }
+}
+
+test "hostile: 20000 damaged descriptions of sound, addresses, challenges and digits are read or refused" {
+    let m = HsMeter { state: 0x5eed_0204 }
+    let words = sh_words()
+    let opus = "c=IN IP4 10.0.0.2\r\nm=audio 6000 RTP/AVP 96 0 97 98\r\na=rtpmap:96 OPUS/48000/2\r\na=rtpmap:97 telephone-event/8000\r\na=rtpmap:98 telephone-event/48000\r\na=sendonly\r\n"
+    for round in 0..20_000u64 {
+        let base = match round % 5 { 0 => SQ_SDP, 1 => opus, 2 => "sip:+34ñ91@[2001:db8::1]:5070;transport=tcp?x=y", 3 => "Digest realm=\"a\", nonce=\"b\", qop=\"auth\", algorithm=SHA-256, opaque=\"é\"", _ => "10.0.0.0/8" }
+        let text = hs_text(mut m, base, words.view_of())
+        hs_begin(mut m)
+        let ok = match round % 5 {
+            0 | 1 => match (try SipSound.parse(text)) {
+                .Ok(s) => {
+                    let _ = s.answer("10.0.0.1", 4_000, 1, 1, s.codecs[0], true)
+                    true
+                }
+                .Err(_) => false,
+            },
+            2 => match SipUri.parse(text) { .Some(uri) => { let _ = sip_place(uri.host, uri.port); true }, .None => false },
+            3 => match SipChallenge.parse(text) { .Some(c) => { let _ = c.answer("a", SipSecret.new("b"), "REGISTER", "sip:x", "c", 1); true }, .None => false },
+            _ => SipNet.parse(text) is .Some(_),
+        }
+        hs_end(mut m, ok, 256 * 1024)
+    }
+    hs_done(m, 2_000, 20_000)
+}
+
+test "hostile: 10000 damaged streams never keep more than one message and end when they are broken" {
+    let m = HsMeter { state: 0x5eed_0205 }
+    let samples = sh_samples()
+    for round in 0..10_000u64 {
+        let bytes = hs_bend(mut m, sip_raw("${samples[round % samples.len()]}${samples[(round + 1) % samples.len()]}").view_of())
+        let s = SipStream.new()
+        let at: u64 = 0
+        let broken = false
+        hs_begin(mut m)
+        while at < bytes.len() && !broken {
+            let end = std.num.min(at + 1 + round % 700, bytes.len())
+            s.push(bytes[at..end])
+            at = end
+            while true { match s.next() { .Message { .. } | .Ping => {}, .Wait => break, .Broken => { broken = true; break } } }
+            if s.len() > SIP_MAX_BYTES + 700 { std.test.fail_msg("case ${round}: ${s.len()} bytes wait") }
+        }
+        hs_end(mut m, !broken, 1024 * 1024)
+    }
+    hs_done(m, 1_000, 9_990)
+}
+
+test "hostile: 30000 damaged sound packets and reports keep a line and its memory steady" {
+    let m = HsMeter { state: 0x5eed_0206 }
+    for codec in [SipCodec.Pcma, .Opus] {
+        let media = SipMedia { codec, kind: if codec == .Opus { 96 } else { 8 }, at: tk_at(1).with_port(6_000), digits: .Some(101), sends: true, hears: true }
+        let l = SipLine.new(media, tk_at(1), [5u8; 32][..], 0)
+        let report = freemix.network.rtcp_build([.SenderReport { ssrc: 1, ntp: 1 << 32, rtp_time: 9, packets: 1, octets: 160, reports: [] }, .SourceDescription { sources: [freemix.network.RtcpSource { ssrc: 1, cname: "x" }] }])?
+        for round in 0..15_000u64 {
+            let packet = freemix.network.RtpPacket { marker: false, payload_type: if round % 9 == 0 { 101 } else { media.kind }, sequence: (round & 0xffff).to_u16(), timestamp: (round * 160).to_u32(), ssrc: 1, csrc: [], extension: .None, payload: Vec.filled(160, 0xd5u8) }
+            let bytes = hs_bend(mut m, if round % 4 == 0 { report.view_of() } else { packet.build()?.view_of() })
+            hs_begin(mut m)
+            let before = l.stats().received
+            if round % 4 == 0 { l.report(round * 20, media.at, bytes.view_of()) } else { l.packet(round * 20, media.at, bytes.view_of()) }
+            let ok = l.stats().received > before
+            let heard = l.hear(960)
+            hs_end(mut m, ok, 256 * 1024)
+            assert heard.len() == 960
+            if round % 50 == 0 { let _ = l.take_digits(); assert l.take_frames().len() <= 64 && l.sends(round * 20).len() <= 13 }
+        }
+    }
+    hs_done(m, 3_000, 30_000)
+}

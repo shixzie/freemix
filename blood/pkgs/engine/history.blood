@@ -110,6 +110,7 @@ pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId)
         .AddSceneLayer { layer, .. } | .UpdateSceneLayer { layer, .. } => layer_names_input(layer, input),
         .EditSceneLayer { edit } => match edit.change {
             .Add { layer, .. } => layer_names_input(layer, input),
+            .Source { source: .Input { id } } => id == input,
             .Key { key: .Some(key) } => key.key_input() == .Some(input),
             _ => false,
         },

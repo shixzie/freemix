@@ -145,10 +145,11 @@ pub fn parse_input_list(text: str) -> Vec<InputListRow> fails { Usage } {
     out
 }
 
+/// `top` is the highest input number the show ever used.
 /// The edit for this show: free IDs filled in and categories looked up.
-pub fn place_input_list(rows: Vec<InputListRow>, inputs: [freemix.protocol.InputStatus], groups: [freemix.protocol.InputCategoryStatus])
+pub fn place_input_list(rows: Vec<InputListRow>, inputs: [freemix.protocol.InputStatus], groups: [freemix.protocol.InputCategoryStatus], top: u64 = 0)
     -> freemix.protocol.InputCommand fails { Usage } {
-    let next = 1u64
+    let next = if top < std.u64.MAX { top + 1 } else { 1u64 }
     for row in inputs { if row.input.value >= next && row.input.value < std.u64.MAX { next = row.input.value + 1 } }
     for row in rows { if row.id >= next && row.id < std.u64.MAX { next = row.id + 1 } }
     let items: Vec<freemix.protocol.WireBatchInput> = []

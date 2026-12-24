@@ -1,0 +1,99 @@
+namespace freemixd_main
+
+// Approved messages as a data feed: any title can map them, and one that is taken back leaves the title.
+
+priv const WALL_FIELDS: str = "[{\"field\":1,\"column\":\"message\",\"kind\":\"text\",\"fallback\":\"\"}]"
+
+priv fn wall_text(more: str, missing: str) -> str {
+    "{\"version\":1,\"sources\":[{\"id\":\"wall\",\"social\":{\"rows\":3}}${more}],\"titles\":[{\"id\":\"lower\",\"source\":\"wall\",\"input\":7,\"template\":\"asset://titles/lower.fmtitle\",\"fields\":${WALL_FIELDS},\"row\":0,\"when_missing\":\"${missing}\"}]}"
+}
+
+priv fn wall_launch() -> FeedLaunch fails { FeedManifestError } {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        feed_env()
+        plan_feeds(std.bytes.of_str(wall_text("", "fallback")).view_of(), "/show.freemix", feed_logins())?
+    }
+}
+
+test "social feed: one source, quick, and never with a title that keeps a withdrawn message" {
+    let launch = wall_launch()?
+    assert launch.grants.local_rows() == 3
+    assert feed_problem(wall_text("", "clear")) is .None
+    assert feed_problem(wall_text("", "keep")) is .Some(.Title { row: 1, problem: .Withdrawn })
+    assert feed_problem(wall_text(",{\"id\":\"two\",\"social\":{\"rows\":3}}", "clear")) is .Some(.Source { row: 2, problem: .Origin })
+    assert feed_problem(wall_text("", "clear").replace("\"social\":{", "\"push\":{\"token_env\":\"FREEMIXD_FEED_LIVE\"},\"social\":{")) is .Some(.Source { row: 1, problem: .Origin })
+    for rows in ["0", "1000000"] { assert feed_problem(wall_text("", "clear").replace("\"rows\":3", "\"rows\":${rows}")) is .Some(_) }
+    assert feed_problem(wall_text("", "clear").replace("\"rows\":3", "\"rows\":3,\"token\":\"x\"")) is .Some(.Invalid)
+}
+
+/// The next text for the title, which the two feed workers bring, or none within `looks` looks.
+priv fn wall_next(mut show: freemix.engine.ShowState, mut now_ms: u64, looks: u64) -> Option<str> needs { DataFeeds, std.tasks.Tasks } {
+    for _ in 0..looks {
+        now_ms += 50
+        DataFeeds.tick(now_ms)
+        std.tasks.sleep(std.time.millis(5)) catch { _ => return .None }
+        let .Some(batch) = DataFeeds.ready() else { continue }
+        let .SetTitleFields { fields, .. } = batch.command else { return .None }
+        let revision = show.titles[0].runtime.revision() + 1
+        show.titles[0].runtime.scene.fields.revision = revision
+        let _ = DataFeeds.settle(batch.id, batch.outcome(show, .None))
+        if fields[0].value is .Text(text) { return .Some(text.clone()) }
+    }
+    .None
+}
+
+test "social feed: approving puts the newest message on the title, hiding takes it off" {
+    let launch = wall_launch()?
+    let social = social_plan(social_text(SOCIAL_SOURCES, "null"))?
+    provide { std.tasks.PoolTasks, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()), DataFeeds.Live(launch), FeedSecrets(launch),
+        freemix.data.ProviderStreams.Live, SocialDesk.Live(social) } {
+        provide { freemix.data.ProviderIo.Live } { provide { FeedFiles(launch) } { scope {
+            let desk = fork { feed_desk_turns(launch) }
+            let reader = fork { feed_read_jobs() }
+            defer DataFeeds.close()
+            let show = feed_show(4, 9)
+            let now: u64 = 0
+            let given: Option<Vec<u8>> = .None
+            DataFeeds.bind(feed_targets(DataFeeds.wanted(), show))
+            SocialDesk.open(1_900_000_000_000, 10)
+            SocialDesk.finish(0, .Ok(freemix.social.SocialRead {
+                messages: [social_incoming("m2", "=SUM(A1)", 2), social_incoming("m1", "First", 1)]
+            }), 20)
+            give_social_rows(3, mut given)
+            assert DataFeeds.local_rows().is_some()
+            // Waiting messages are nobody's but the moderators'.
+            assert SocialDesk.approved_rows(9) is .Some(none) && none.is_empty()
+            let before = wall_next(mut show, mut now, 40)
+            assert before is .None || before == .Some("")
+            assert (try SocialDesk.act(social_caller(.Operator), social_ask("approve", "m1"), 210)).is_ok()
+            give_social_rows(3, mut given)
+            assert wall_next(mut show, mut now, 400) == .Some("First")
+            // Text of a stranger stays text.
+            assert (try SocialDesk.act(social_caller(.Operator), social_ask("approve", "m2"), 220)).is_ok()
+            give_social_rows(3, mut given)
+            assert wall_next(mut show, mut now, 400) == .Some("=SUM(A1)")
+            assert (try SocialDesk.act(social_caller(.Operator), social_ask("hide", "m2"), 230)).is_ok()
+            give_social_rows(3, mut given)
+            assert wall_next(mut show, mut now, 400) == .Some("First")
+            assert (try SocialDesk.act(social_caller(.Operator), social_ask("hide", "m1"), 240)).is_ok()
+            give_social_rows(3, mut given)
+            assert wall_next(mut show, mut now, 400) == .Some("")
+            SocialDesk.close()
+            assert SocialDesk.approved_rows(9) is .None
+            give_social_rows(3, mut given)
+            assert DataFeeds.local_rows() is .None
+            DataFeeds.close()
+            let one = std.tasks.Task.join(move desk).is_ok()
+            let two = std.tasks.Task.join(move reader).is_ok()
+            assert one && two
+        } } }
+    }
+}
+
+test "social feed: a title made in the designer needs no template file" {
+    let plain = SOCIAL_TITLE.replace(",\"template\":\"asset://titles/lower.fmtitle\"", "")
+    assert plain != SOCIAL_TITLE
+    let launch = social_plan(social_text(SOCIAL_SOURCES, plain))?
+    assert launch.title.is_some()
+    assert (try social_plan(social_text(SOCIAL_SOURCES, SOCIAL_TITLE.replace("asset://titles/lower.fmtitle", "/etc/passwd")))) is .Err(.Title(.Template))
+}

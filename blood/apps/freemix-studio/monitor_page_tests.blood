@@ -1,0 +1,118 @@
+namespace freemix_studio_main
+
+// The Headphones page over the scripted session of the Intercom page.
+
+priv fn hpt_desk() -> freemix.protocol.MonitorDesk {
+    freemix.protocol.MonitorDesk { source: .None, gain_millidb: .None, dimmed: .None, muted: .None, after_fader: false, cues: [], device: .Some("playing") }
+}
+
+priv fn hpt_sent(sent: Vec<freemix.protocol.CommandMessage>, edit: freemix.protocol.MonitorEdit) -> bool {
+    sent.len() == 1 && sent[0].expected_revision.is_none() && sent[0].payload == .AudioRoute { operation: .Monitor { edit } }
+}
+
+test "headphones: page: every control is one command without a revision, also under the padlock" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = irt_open(.Audio, [])?
+        // An older server has no such controls.
+        assert !irt_press(mut r, HP_DIM) && r.page.state.note.en.contains("no headphone controls")
+        r.locked = true
+        r.monitor = .Some(hpt_desk())
+        let _ = irt_serve(mut r)?
+        r.page.state.phones.source = .Aux { number: 2 }
+        r.page.state.phones.level = "-6.5"
+        r.page.state.phones.input = 4
+        let input = freemix.protocol.WireInputId { value: 4 }
+        let steps: Vec<(i64, freemix.protocol.MonitorEdit)> = [(HP_SOURCE, .Source { source: .Aux { number: 2 } }), (HP_LEVEL, .Level { gain_millidb: -6_500 }), (HP_LOUDER, .Level { gain_millidb: -3_500 }),
+            (HP_SOFTER, .Level { gain_millidb: -6_500 }), (HP_DIM, .Dim { on: true }), (HP_DIM, .Dim { on: false }), (HP_MUTE, .Mute { on: true }), (HP_MUTE, .Mute { on: false }),
+            (HP_CUE, .Cue { input, on: true }), (HP_TAP, .AfterFader { on: true }), (HP_UNCUE, .Cue { input, on: false }), (HP_CUE, .Cue { input, on: true }), (HP_CLEAR, .ClearCues)]
+        for (tag, edit) in steps {
+            assert irt_press(mut r, tag) && !irt_press(mut r, tag)
+            let sent = irt_serve(mut r)?
+            assert hpt_sent(sent, edit)
+            irt_accept(sent[0])?
+            let m = r.monitor.clone() ?? hpt_desk()
+            match edit {
+                .Source { source } => m.source = .Some(source),
+                .Level { gain_millidb } => m.gain_millidb = .Some(gain_millidb),
+                .Dim { on } => m.dimmed = .Some(on),
+                .Mute { on } => m.muted = .Some(on),
+                .AfterFader { on } => m.after_fader = on,
+                .Cue { input, on } => m.cues = if on { [input] } else { [] },
+                .ClearCues => m.cues = [],
+            }
+            r.monitor = .Some(m)
+            assert irt_serve(mut r)?.is_empty() && r.page.state.note.en == "Done. Only the headphones changed."
+        }
+        assert hp_play_line(r.page.state, r.page.data).en == "Plays: Aux 2   ·   -6.5 dB"
+        assert !irt_press(mut r, HP_SOURCE) && !irt_press(mut r, HP_LEVEL) && !irt_press(mut r, HP_CLEAR)
+    }
+}
+
+test "headphones: page: it follows another operator but keeps what is typed" {
+    let s = IrState {}
+    let m = hpt_desk()
+    let d = IrData { online: true, epoch: 0, role: .Some(.Operator), current: true, monitor: .Some(m.clone()) }
+    ir_sync(mut s, d)
+    m.source = .Some(.Mix { number: 3 })
+    m.gain_millidb = .Some(-9_000)
+    d.monitor = .Some(m.clone())
+    ir_sync(mut s, d)
+    assert s.phones.source == .Mix { number: 3 } && s.phones.level == "-9"
+    s.phones.level = "-2"
+    m.gain_millidb = .Some(-12_000)
+    d.monitor = .Some(m.clone())
+    ir_sync(mut s, d)
+    assert s.phones.level == "-2"
+    // A choice that was not sent yet stays while nothing else changes.
+    s.phones.source = .Master
+    ir_sync(mut s, d)
+    assert s.phones.source == .Master
+    for (level, tag, off) in [(-96_000i32, HP_SOFTER, true), (-96_000, HP_LOUDER, false), (12_000, HP_LOUDER, true), (12_000, HP_SOFTER, false)] {
+        m.gain_millidb = .Some(level)
+        d.monitor = .Some(m.clone())
+        assert ir_off(s, d, tag).en.is_empty() != off
+    }
+    s.phones.level = "loud"
+    assert ir_off(s, d, HP_LEVEL).es.contains("-96")
+}
+
+test "headphones: page: the first line says whether anybody hears it" {
+    let m = hpt_desk()
+    let d = IrData { online: true, role: .Some(.Operator), current: true }
+    for (device, fault, en, es) in [("", "", "without headphones", "sin auriculares"), ("off", "", "are off", "apagados"), ("waiting", "unplugged", "Last fault: unplugged.", "Último fallo: desconectados."),
+        ("opening", "", "Opening", "Abriendo"), ("playing", "", "are playing", "sonando"), ("waiting", "lost", "Last fault: lost.", "Último fallo: lost.")] {
+        m.device = if device.is_empty() { .None } else { .Some(device.clone()) }
+        m.fault = if fault.is_empty() { .None } else { .Some(fault.clone()) }
+        d.monitor = .Some(m.clone())
+        let line = hp_device_line(d)
+        assert line.en.contains(en) && line.es.contains(es)
+    }
+    let s = IrState { inputs: [(4u64, "Ana")] }
+    m.dimmed = .Some(true)
+    m.muted = .Some(true)
+    for id in 4..10u64 { m.cues.push(freemix.protocol.WireInputId { value: id }) }
+    d.monitor = .Some(m.clone())
+    std.test.assert_eq("cues", hp_play_line(s, d).en, "CUE PFL: 4 Ana, 5, 6, 7 +2   ·   dimmed   ·   MUTED")
+    assert hp_play_line(s, d).es.contains("SILENCIADO") && hp_title(d, HP_MUTE).en == "Unmute" && hp_title(d, HP_DIM).es == "Quitar atenuación"
+    d.role = .Some(.Viewer)
+    assert hp_device_line(d).en.contains("Needs an audio")
+}
+
+test "headphones: page: a tag, title, help and reason for every control" {
+    let actions = guide_actions()
+    for row in MONITOR_PAGE_IDS {
+        assert native_tag_page(row.1) == .Some(.Headphones)
+        let .Some(found) = guide_tagged(actions, row.1) else { assert false; return }
+        assert found.0.id == row.0
+        if row.1 != HP_REFRESH { mpt_known(row.0, guide_monitor_reason(IrMount {}, row.1)) }
+    }
+    let es = freemix.ui.guide_locale(.Es)
+    for row in monitor_page_menu() { assert guide_menu_title(es, row.title, row.tag) != row.title }
+    assert t_options(["--project", "a.freemix", "--headphones"].to_vec())?.page == .Headphones
+    // An output that went stays chosen instead of the first row, and no two rows read the same.
+    let s = IrState { outputs: [(6u64, "Stream")] }
+    s.phones.source = .Output { output: freemix.protocol.WireOutputId { value: 9 } }
+    let rows = hp_source_rows(s, .En)
+    assert rows.len() == 2 + 7 + 15 + 2 && rows[rows.len() - 1].1 == "Output 9"
+    for i in 0..rows.len() { for j in 0..i { assert rows[i].1 != rows[j].1 } }
+}

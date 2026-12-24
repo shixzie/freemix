@@ -1,7 +1,6 @@
 """Who may do what at the ports of a real daemon: requests, origins, roles, limits and secrets.
 
 usage: hostile_access.py        (FM_BIN, FM_WORK)
-Cases marked "today" assert what the daemon does now and name the finding; a fix changes them.
 """
 import http.client, json, os, re, secrets, signal, socket, ssl, subprocess, sys, threading, time, urllib.parse
 import hostile_ports as ports
@@ -195,18 +194,24 @@ check("and the project did not change", show.status()["revision"] == now["revisi
 
 # ---------------------------------------------------------------- the same without the CLI's own check
 ONE = 1
-wrong = {}
+wrong, early = {}, 0
 for payload in ("Cut", {"SelectPreview": {"input": 2}}, {"Fade": {"duration_frames": 5}}, {"RecordStop": {"recorder": 1}}, {"StreamStart": {"target": 1}}, {"SetOverlay": {"channel": 1, "source": ONE, "active": True, "duration_frames": 1}},
                 {"RemoveInput": {"input": ONE}}, {"RenameInput": {"input": ONE, "name": "x"}}, {"ReorderInputs": {"inputs": [2, 1, 3, 4]}}, {"Media": {"input": ONE, "operation": "Play"}}, {"RunScript": {"script": 1}}, {"Undo": {"expected_edit": 1}},
                 {"SetFadeToBlack": {"active": True, "duration_frames": 0}}, {"ListEdit": {"operation": {"input": 1, "operation": {"ImportM3u": {"text": "#EXTM3U\na.mp4\n", "folder": "", "index": None}}}}}):
     name = payload if isinstance(payload, str) else next(iter(payload))
     try:
         c = wire.Control(show.port["control"], show.keys["VIEWER"], role="Admin")
+        for _ in range(20):  # the calls before this one may have used up the allowance; the answer says so
+            if "session_limit" not in json.dumps(c.hello): break
+            early += 1
+            time.sleep(0.2)
+            c = wire.Control(show.port["control"], show.keys["VIEWER"], role="Admin")
         if c.hello[1].get("granted_role") not in ("Viewer", None): wrong[name] = c.hello
         said = json.dumps(c.command(payload, revision=now["revision"], wait=4))
         c.close()
     except (wire.Gone, TimeoutError) as error: said = repr(error)
     wrong[name] = "permission_denied" in said or "PermissionDenied" in said or said[:230]
+print("  told to come again: %d times" % early)
 check("the server refuses a viewer's raw commands, whatever role it asks for", all(v is True for v in wrong.values()), {k: v for k, v in wrong.items() if v is not True})
 check("and nothing changed", show.status()["revision"] == now["revision"])
 
@@ -221,34 +226,196 @@ except (wire.Gone, TimeoutError) as error:
 seen = show.status()
 check("a retry key cannot run another command", len(heard) == 3 and "Accepted" in json.dumps(heard[0]) and "Accepted" not in json.dumps(heard[1]) and seen["desired_preview"] == 4, (heard, seen.get("desired_preview")))
 
-# ---------------------------------------------------------------- limits: today's behaviour, by finding
-pair = lambda where: ask("POST", "/v1/pair", "code=000000&name=x", dict(FORM), where)[0]
-tries = [pair("127.0.20.1") for _ in range(6)]
-other = pair("127.0.21.1")
-check("guessing codes is stopped at the sixth try", tries[5] == 429 and 429 not in tries[:5], tries)
-# M1: clients cannot be told apart, so one guesser also stops everybody else for a minute.
-check("M1 one guesser blocks pairing for other addresses", other == 429, "today %s" % other)
+# ---------------------------------------------------------------- pairing while others guess
+desk = wire.Control(show.port["control"], show.keys["ADMIN"], role="Admin", timeout=20)
 
-held = []
-for host in ("127.0.30.1", "127.0.30.2"):
-    for _ in range(64):
-        try: held.append(loose.wrap_socket(socket.create_connection(("127.0.0.1", WEB), timeout=3, source_address=(host, 0)), server_hostname="mixer.local"))
-        except (OSError, ssl.SSLError): break
-time.sleep(1)
+
+def offered(role="Viewer"):
+    """What the operator's desk shows after offering a pairing: the short code and the link's."""
+    desk.count += 1
+    desk.raw(json.dumps({"Client": {"0": {"WebAccessRequest": {"0": {"request_id": "p%d" % desk.count, "action": {"Pair": {"role": role}}}}}}}).encode() + b"\n")
+    end = time.monotonic() + 10
+    while True:
+        kind, body = desk.answer(max(0.01, end - time.monotonic()))
+        if kind in ("WebAccess", "Error", "Other"):
+            found = ports_deep(body, "pairing")
+            if not found: raise SystemExit("FAIL no pairing offered: %s %s" % (kind, json.dumps(body)[:300]))
+            return found["code"], found["link_code"]
+
+
+def ports_deep(value, name):
+    if isinstance(value, dict) and value.get(name): return value[name]
+    rows = value.values() if isinstance(value, dict) else value if isinstance(value, list) else []
+    return next((got for got in (ports_deep(r, name) for r in rows) if got), None)
+
+
+def pair(code, where):
+    status, body, _ = ask("POST", "/v1/pair", urllib.parse.urlencode({"code": code, "name": "x"}), FORM, where)
+    try: return status, json.loads(body)
+    except ValueError: return status, {}
+
+
+code, link = offered()
+wrong = "000001" if code == "000000" else "000000"
+tries = [pair(wrong, "127.0.20.1") for _ in range(6)]
+check("guessing codes is stopped at the sixth try, by the address's own limit", tries[5][0] == 429 and all(t[0] != 429 for t in tries[:5]) and tries[5][1].get("limit") == "address", [(s, b.get("error"), b.get("limit")) for s, b in tries])
+status = pair(code, "127.0.21.1")[0]
+check("one guesser neither blocks nor ends the pairing for another address", status == 200, status)
+code, link = offered("Operator")
+wrong = "000001" if code == "000000" else "000000"
+crowd = [pair(wrong, "127.0.22.%d" % (n + 1)) for n in range(130)]
+stopped = [b.get("limit") for s, b in crowd if s == 429]
+check("guessers with many addresses meet the limit for everyone", 20 < len(stopped) < 130 and set(stopped) == {"everyone"}, (len(stopped), set(stopped)))
+code, link = offered("Operator")
+status = pair(link, "127.0.23.1")[0]
+check("the desk offers a pairing and its link works all the same", status == 200, status)
+desk.close()
+
+# ---------------------------------------------------------------- places at the web port
+
+
+def silent(hosts, each, after=b""):
+    """Connections that finish the handshake, say `after` and then nothing."""
+    out = []
+    for host in hosts:
+        for _ in range(each):
+            try:
+                s = loose.wrap_socket(socket.create_connection(("127.0.0.1", WEB), timeout=3, source_address=(host, 0)), server_hostname="mixer.local")
+                if after:
+                    s.sendall(after)
+                    s.recv(4096)
+                out.append(s)
+            except (OSError, ssl.SSLError): break
+    return out
+
+
 def reach(where):
     try: return ask("GET", "/api/status", None, bearer("VIEWER"), where)[0]
     except (OSError, http.client.HTTPException) as error: return type(error).__name__
-began, away = time.monotonic(), reach("127.0.31.1")
-frames = show.status()["frame"]
-time.sleep(2)
-moving = show.status()["frame"] - frames
-while away != 200 and time.monotonic() - began < 90:
+
+
+def frame_now():
+    """Again on a new connection: a long wait may have ended the one that was open."""
+    for _ in range(5):
+        try: return show.status()["frame"]
+        except (OSError, http.client.HTTPException): time.sleep(0.5)
+    return -1
+
+
+asked = ("GET /health HTTP/1.1\r\nHost: %s\r\n\r\n" % HOST).encode()
+for name, hosts, each, after, rest, limit in (("silent connections of two addresses", ["127.0.30.%d" % n for n in (1, 2)], 64, b"", 0, 3), ("silent connections of twelve addresses", ["127.0.32.%d" % n for n in range(1, 13)], 16, b"", 0, 3),
+                                              ("idle connections of two addresses that were answered once", ["127.0.34.%d" % n for n in (1, 2)], 64, asked, 6, 3)):
+    held = silent(hosts, each, after)
+    time.sleep(rest)
+    began, frames, away = time.monotonic(), frame_now(), None
+    while away != 200 and time.monotonic() - began < 90:
+        away = reach("127.0.31.%d" % (len(name) % 200 + 1))
+        if away != 200: time.sleep(0.5)
+    took = time.monotonic() - began
     time.sleep(1)
-    away = reach("127.0.31.1")
-back = time.monotonic() - began
-# M2: silent connections from a few addresses hold every place.
-check("M2 silent connections keep newcomers out for a while, then end", away == 200 and moving > 40, "today a newcomer waits %.0f s behind %d silent connections; the show moved %d frames in 2 s" % (back, len(held), moving))
-for s in held: s.close()
+    rate = (frame_now() - frames) / (time.monotonic() - began)
+    check("%s do not keep a newcomer out" % name, away == 200 and took < limit and rate > 24, "waited %.1f s behind %d; %.1f frames/s" % (took, len(held), rate))
+    for s in held: s.close()
+    time.sleep(1)
+s = socket.create_connection(("127.0.0.1", WEB), timeout=30, source_address=("127.0.36.1", 0))
+began = time.monotonic()
+try: s.recv(1)
+except OSError: pass
+took = time.monotonic() - began
+s.close()
+check("a handshake that never comes ends within a few seconds", took < 7, "%.1f s" % took)
+
+# ---------------------------------------------------------------- places at the control port
+
+
+class Crowd:
+    """Keeps `size` connections to a port that say `words` and nothing else, and opens each again as soon as it is closed."""
+    def __init__(self, port, size, words=b""):
+        self.port, self.words, self.over, self.heard, self.closed = port, words, False, b"", 0
+        self.all = [self.fresh() for _ in range(size)]
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def fresh(self):
+        s = socket.socket()
+        s.setblocking(False)
+        s.connect_ex(("127.0.0.1", self.port))
+        return [s, False]
+
+    def run(self):
+        while not self.over:
+            for i, (s, said) in enumerate(self.all):
+                try:
+                    if self.words and not said:
+                        s.send(self.words)
+                        self.all[i][1] = True
+                    part = s.recv(4096)
+                    self.heard += part[:200]
+                    if part: continue
+                except BlockingIOError: continue
+                except OSError as error:
+                    if error.errno in (11, 107, 115): continue  # not connected yet
+                s.close()
+                self.closed += 1
+                self.all[i] = self.fresh()
+            time.sleep(0.005)
+
+    def end(self):
+        self.over = True
+        self.thread.join()
+        for s, _ in self.all: s.close()
+
+
+DOOR = show.port["control"]
+for name, words in (("silent", b""), ("half a token", b"Bearer abc"), ("a wrong token", b"Bearer " + b"x" * 40 + b"\n")):
+    crowd = Crowd(DOOR, 200, words)
+    time.sleep(3)
+    began, frames, waits, failed = time.monotonic(), frame_now(), [], []
+    for _ in range(5):
+        start = time.monotonic()
+        try:
+            studio = wire.Control(DOOR, show.keys["OPERATOR"], role="Operator", timeout=30)
+            waits.append(time.monotonic() - start)
+            if studio.hello[0] != "HandshakeResponse": failed.append(studio.hello)
+            studio.s.close()
+        except (OSError, TimeoutError, wire.Gone) as error: failed.append(repr(error))
+    time.sleep(3)  # long enough to judge the frame rate
+    rate = (frame_now() - frames) / (time.monotonic() - began)
+    crowd.end()
+    check("control port: 200 clients with %s do not keep the operator out" % name, not failed and max(waits) < 5 and rate > 24, "waited %s s; %s; %d closed; %.1f frames/s" % (["%.2f" % w for w in waits], failed, crowd.closed, rate))
+    check("control port: clients with %s are told nothing" % name, crowd.heard == b"", crowd.heard[:200])
+    time.sleep(1)
+
+
+def knock(token):
+    """What the control port says to a token before it hangs up or half a second has passed."""
+    s = socket.create_connection(("127.0.0.1", DOOR), timeout=5)
+    out = b""
+    try:
+        s.sendall(b"Bearer " + token.encode() + b"\n")
+        s.settimeout(0.5)
+        while True:
+            part = s.recv(65536)
+            if not part: return "closed", out
+            out += part
+    except socket.timeout: return "open", out
+    except OSError: return "closed", out
+    finally: s.close()
+
+
+# A burst of good tokens empties the allowance; the wrong ones between them must look as they always do.
+seen = {"good": set(), "wrong": set()}
+def many(kind, token, times):
+    for _ in range(times):
+        how, said = knock(token)
+        seen[kind].add((how, "session_limit" in said.decode("utf-8", "replace"), said == b""))
+idle = knock("y" * 40)
+crew = [threading.Thread(target=many, args=(("good", show.keys["VIEWER"], 6) if n % 4 else ("wrong", "z" * 40, 12))) for n in range(60)]
+for t in crew: t.start()
+for t in crew: t.join()
+check("control port: a good token that comes too early is told so", ("closed", True, False) in seen["good"], seen["good"])
+check("control port: a wrong token is told nothing, busy or not", idle == ("closed", b"") and seen["wrong"] == {("closed", False, True)}, (idle, seen["wrong"]))
+time.sleep(1)
 
 # ---------------------------------------------------------------- secrets
 bundle = WORK + "/support.zip"

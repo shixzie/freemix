@@ -13,11 +13,11 @@ namespace freemix_studio_main
 /// Every page of the window, in menu order.
 @derive(Copy, Eq, Show)
 priv enum WindowPage { Controls, Routing, Mixes, Stingers, Playlist, Inputs, Shortcuts, Designer, Titles, Mixer, Cues, Keyframes, Guests, Quad, VirtualSet, Plugins, Devices,
-    Clocks, Mics, Scoreboard, Settings, Grades, Dsp, Triggers, Overlays, Highlights, CueAuthor, MediaLists, Templates, Browser, Feeds, Surfaces, Nodes, Statistics, Scripts, ConsoleKeys, Intercom }
+    Clocks, Mics, Scoreboard, Settings, Grades, Dsp, Triggers, Overlays, Highlights, CueAuthor, MediaLists, Templates, Browser, Feeds, Surfaces, Nodes, Statistics, Scripts, ConsoleKeys, Intercom, Presenter, Sources, Headphones }
 
-priv const WINDOW_PAGES: [WindowPage; 37] = [.Controls, .Routing, .Mixes, .Stingers, .Playlist, .Inputs, .Shortcuts, .Designer, .Titles, .Mixer, .Cues,
+priv const WINDOW_PAGES: [WindowPage; 40] = [.Controls, .Routing, .Mixes, .Stingers, .Playlist, .Inputs, .Shortcuts, .Designer, .Titles, .Mixer, .Cues,
     .Keyframes, .Guests, .Quad, .VirtualSet, .Plugins, .Devices, .Clocks, .Mics, .Scoreboard,
-    .Settings, .Grades, .Dsp, .Triggers, .Overlays, .Highlights, .CueAuthor, .MediaLists, .Templates, .Browser, .Feeds, .Surfaces, .Nodes, .Statistics, .Scripts, .ConsoleKeys, .Intercom]
+    .Settings, .Grades, .Dsp, .Triggers, .Overlays, .Highlights, .CueAuthor, .MediaLists, .Templates, .Browser, .Feeds, .Surfaces, .Nodes, .Statistics, .Scripts, .ConsoleKeys, .Intercom, .Presenter, .Sources, .Headphones]
 // The first one that `native_window` builds.
 priv const NATIVE_FIRST: u64 = 6
 // From here on the page keys also hold Option.
@@ -33,7 +33,7 @@ priv const NP_HEIGHT: u16 = 270
 priv fn page_titles() -> Vec<str> {
     ["Recorders & Streams", "Routing & Displays", "Secondary Mixes", "Stingers", "Playlist", "Inputs",
         "Shortcuts", "Layer Designer", "Titles", "Audio Mixer", "Cues", "Keyframes", "Guests", "Replay Angles", "Virtual Set", "Audio Plugins", "Devices",
-        "Clocks", "Mic Mix", "Scoreboard", "Settings", "Grades", "Strip DSP", "Triggers", "Overlays", "Highlights", "Cue Editor", "Media Lists", "Templates", "Browser Pages", "Data Feeds", "Control Surfaces", "Capture Nodes", "Statistics & Alerts", "Scripts", "Console Keys", "Intercom & Output Patch"].to_vec()
+        "Clocks", "Mic Mix", "Scoreboard", "Settings", "Grades", "Strip DSP", "Triggers", "Overlays", "Highlights", "Cue Editor", "Media Lists", "Templates", "Browser Pages", "Data Feeds", "Control Surfaces", "Capture Nodes", "Statistics & Alerts", "Scripts", "Console Keys", "Intercom & Output Patch", "Presenter", "Admitted Sources", "Headphones"].to_vec()
 }
 
 priv fn page_at(index: u64) -> WindowPage { if index < WINDOW_PAGES.len() { WINDOW_PAGES[index] } else { .Controls } }
@@ -58,7 +58,7 @@ priv fn window_page(page: OutputPage) -> WindowPage {
         .Keyframes => .Keyframes, .Guests => .Guests, .Quad => .Quad, .VirtualSet => .VirtualSet, .Plugins => .Plugins, .Devices => .Devices,
         .Clocks => .Clocks, .Mics => .Mics, .Scoreboard => .Scoreboard,
         .Settings => .Settings, .Grades => .Grades, .Dsp => .Dsp, .Triggers => .Triggers, .Overlays => .Overlays,
-        .Highlights => .Highlights, .CueAuthor => .CueAuthor, .MediaLists => .MediaLists, .Templates => .Templates, .Browser => .Browser, .Statistics => .Statistics, .Feeds => .Feeds, .Nodes => .Nodes, .Surfaces => .Surfaces, .Scripts => .Scripts, .ConsoleKeys => .ConsoleKeys, .Intercom => .Intercom,
+        .Highlights => .Highlights, .CueAuthor => .CueAuthor, .MediaLists => .MediaLists, .Templates => .Templates, .Browser => .Browser, .Statistics => .Statistics, .Feeds => .Feeds, .Nodes => .Nodes, .Surfaces => .Surfaces, .Scripts => .Scripts, .ConsoleKeys => .ConsoleKeys, .Intercom => .Intercom, .Presenter => .Presenter, .Sources => .Sources, .Headphones => .Headphones,
     }
 }
 
@@ -89,6 +89,9 @@ priv fn native_tag_page(tag: i64) -> Option<WindowPage> {
     if tag >= SR_FIRST && tag <= SR_LAST { return .Some(.Scripts) }
     if tag >= KY_FIRST && tag <= KY_LAST { return .Some(.ConsoleKeys) }
     if tag >= IR_FIRST && tag <= IR_LAST { return .Some(.Intercom) }
+    if tag >= SV_FIRST && tag <= SV_LAST { return .Some(.Presenter) }
+    if tag >= AM_FIRST && tag <= AM_LAST { return .Some(.Sources) }
+    if hp_tag(tag) { return .Some(.Headphones) }
     author_tag_page(tag)
 }
 
@@ -108,7 +111,7 @@ priv fn native_scope(page: WindowPage) -> Option<str> {
         .Quad => .Some("replay"),
         // A saved shortcut has no name for these.
         .Shortcuts | .Guests | .VirtualSet | .Plugins | .Devices | .Clocks | .Mics | .Scoreboard | .Settings
-            | .Grades | .Dsp | .Triggers | .Overlays | .Highlights | .CueAuthor | .MediaLists | .Templates | .Browser | .Feeds | .Surfaces | .Nodes | .Statistics | .Scripts | .ConsoleKeys | .Intercom => .None,
+            | .Grades | .Dsp | .Triggers | .Overlays | .Highlights | .CueAuthor | .MediaLists | .Templates | .Browser | .Feeds | .Surfaces | .Nodes | .Presenter | .Sources | .Statistics | .Scripts | .ConsoleKeys | .Intercom | .Headphones => .None,
     }
 }
 
@@ -119,7 +122,7 @@ priv fn page_key(index: u64) -> (str, u64) {
     // macOS keeps Control-Command-D for looking up a word.
     // With Option, 8 inverts the colors of the screen on some Macs.
     let keys = ["o", "d", "k", "g", "p", "i", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "c", "t", "m", "g",
-        "1", "2", "3", "4", "5", "6", "7", "9", "0", "b", "e", "j", "c", "y", "w", "g", "v"]
+        "1", "2", "3", "4", "5", "6", "7", "9", "0", "b", "e", "j", "c", "y", "w", "g", "v", "z", "p", "h"]
     (keys[index].clone(), if index < NATIVE_FIRST { 0x100000 } else if index < NATIVE_LATER { 0x140000 } else { 0x1C0000 })
 }
 
@@ -236,6 +239,8 @@ priv struct NativeState {
     station: StationMount = StationMount {}
     feeds: FeedPageMount = FeedPageMount {}
     nodes: RelayPageMount = RelayPageMount {}
+    presenter: PresenterMount = PresenterMount {}
+    sources: SourcesMount = SourcesMount {}
     surfaces: SurfaceMount = SurfaceMount {}
     scripts: ScriptsMount = ScriptsMount {}
     intercom: IrMount = IrMount {}

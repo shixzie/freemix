@@ -35,6 +35,10 @@ priv struct MediaWires {
     feed_frames: std.sync.Channel<FeedLinkFrame>
     node_jobs: std.sync.Channel<RelayLinkJob>
     node_frames: std.sync.Channel<RelayLinkFrame>
+    presenter_jobs: std.sync.Channel<PresenterJob>
+    presenter_frames: std.sync.Channel<PresenterFrame>
+    source_jobs: std.sync.Channel<SourcesJob>
+    source_frames: std.sync.Channel<SourcesFrame>
     surface_jobs: std.sync.Channel<SurfaceLinkJob>
     surface_frames: std.sync.Channel<SurfaceLinkFrame>
     script_jobs: std.sync.Channel<ScriptsLinkJob>
@@ -64,6 +68,8 @@ priv fn new_media_wires() -> MediaWires {
         station_jobs: std.sync.Channel.new<StationJob>(STATION_JOB_ROOM), station_frames: std.sync.Channel.new<StationFrame>(STATION_FRAME_ROOM),
         feed_jobs: std.sync.Channel.new<FeedLinkJob>(FEED_PAGE_JOB_ROOM), feed_frames: std.sync.Channel.new<FeedLinkFrame>(FEED_PAGE_FRAME_ROOM),
         node_jobs: std.sync.Channel.new<RelayLinkJob>(RELAY_PAGE_JOB_ROOM), node_frames: std.sync.Channel.new<RelayLinkFrame>(RELAY_PAGE_FRAME_ROOM),
+        presenter_jobs: std.sync.Channel.new<PresenterJob>(PRESENTER_JOB_ROOM), presenter_frames: std.sync.Channel.new<PresenterFrame>(PRESENTER_FRAME_ROOM),
+        source_jobs: std.sync.Channel.new<SourcesJob>(SOURCES_JOB_ROOM), source_frames: std.sync.Channel.new<SourcesFrame>(SOURCES_FRAME_ROOM),
         surface_jobs: std.sync.Channel.new<SurfaceLinkJob>(SURFACE_JOB_ROOM), surface_frames: std.sync.Channel.new<SurfaceLinkFrame>(SURFACE_FRAME_ROOM),
         script_jobs: std.sync.Channel.new<ScriptsLinkJob>(SCRIPTS_JOB_ROOM), script_frames: std.sync.Channel.new<ScriptsLinkFrame>(SCRIPTS_FRAME_ROOM),
         intercom_jobs: std.sync.Channel.new<IrJob>(IR_JOB_ROOM), intercom_frames: std.sync.Channel.new<IrFrame>(IR_FRAME_ROOM),
@@ -95,6 +101,8 @@ priv fn media_hang_up(w: MediaWires) {
     w.station_jobs.close()
     w.feed_jobs.close()
     w.node_jobs.close()
+    w.presenter_jobs.close()
+    w.source_jobs.close()
     w.surface_jobs.close()
     w.script_jobs.close()
     w.intercom_jobs.close()
@@ -118,6 +126,8 @@ priv fn media_desks_end(mut n: NativeState, w: MediaWires) {
     station_mount_end(mut n.station, w.station_frames)
     feed_mount_end(mut n.feeds, w.feed_frames)
     relay_mount_end(mut n.nodes, w.node_frames)
+    presenter_mount_end(mut n.presenter, w.presenter_frames)
+    sources_mount_end(mut n.sources, w.source_frames)
     surface_mount_end(mut n.surfaces, w.surface_frames)
     let script = scripts_mount_end(mut n.scripts, w.script_frames)
     let talk = ir_mount_end(mut n.intercom, w.intercom_frames)
@@ -130,8 +140,12 @@ priv fn media_desks_end(mut n: NativeState, w: MediaWires) {
 priv fn media_release(move w: MediaWires) {
     let MediaWires { key_jobs, key_frames, guest_jobs, guest_frames, quad_orders, quad_events, voice_jobs, voice_frames,
         virtual_jobs, virtual_frames, plugin_jobs, plugin_frames, device_jobs, device_replies,
-        clock_jobs, clock_frames, mic_jobs, mic_frames, score_jobs, score_frames, browser_jobs, browser_frames, browser_asks, browser_shots, feed_jobs, feed_frames, surface_jobs, surface_frames, script_jobs, script_frames, intercom_jobs, intercom_frames, console_jobs, console_replies, node_jobs, node_frames,
+        clock_jobs, clock_frames, mic_jobs, mic_frames, score_jobs, score_frames, browser_jobs, browser_frames, browser_asks, browser_shots, feed_jobs, feed_frames, surface_jobs, surface_frames, script_jobs, script_frames, intercom_jobs, intercom_frames, console_jobs, console_replies, node_jobs, node_frames, presenter_jobs, presenter_frames, source_jobs, source_frames,
         station_jobs, station_frames, settings, author } = move w
+    std.sync.Channel.release(move presenter_jobs)
+    std.sync.Channel.release(move presenter_frames)
+    std.sync.Channel.release(move source_jobs)
+    std.sync.Channel.release(move source_frames)
     std.sync.Channel.release(move console_jobs)
     std.sync.Channel.release(move console_replies)
     std.sync.Channel.release(move key_jobs)
@@ -316,9 +330,11 @@ priv fn media_reported(n: NativeState, page: WindowPage) -> bool {
         .Statistics => station_mount_reported(n.station),
         .Feeds => feed_mount_reported(n.feeds),
         .Nodes => relay_mount_reported(n.nodes),
+        .Presenter => presenter_mount_reported(n.presenter),
+        .Sources => sources_mount_reported(n.sources),
         .Surfaces => surface_mount_reported(n.surfaces),
         .Scripts => scripts_mount_reported(n.scripts),
-        .Intercom => ir_mount_reported(n.intercom),
+        .Intercom | .Headphones => ir_mount_reported(n.intercom),
         // It needs no session.
         .ConsoleKeys => true,
         _ => author_reported(n.author, page),

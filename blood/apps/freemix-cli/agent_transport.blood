@@ -16,7 +16,17 @@ priv fn agent_link_error(fault: CliFailure) -> AgentError {
     }
     if fault.role_denied { return agent_error("permission_denied", "The token does not grant this method's role.") }
     if fault.retry_after_ms.is_some() {
-        return AgentError { code: "session_limit", retryable: true, message: "The daemon has no control session free now. Nothing was sent. Wait a second and call again." }
+        return AgentError { code: "session_limit", retryable: true,
+            message: "The daemon has no control session free, and none came free in ${REMOTE_PATIENCE_MS / 1_000} seconds. Nothing was sent." }
+    }
+    if fault.unreachable { return AgentError { code: "unavailable", message: "Cannot reach the control listener.", retryable: true } }
+    if fault.other_protocol is .Some(theirs) {
+        let ours = freemix.protocol.CURRENT_PROTOCOL_VERSION.text()
+        return AgentError { code: "unsupported_protocol_version", expected: .Some(ours.clone()), found: .Some(theirs.clone()),
+            message: "This freemix-cli speaks protocol ${ours} and the daemon ${theirs}. Nothing was sent. The operator must install both from the same release." }
+    }
+    if fault.unreadable is .Some(why) {
+        return agent_error("invalid_record", "The daemon sent a record that cannot be read (${why}). Nothing was changed. The operator must check that both programs are from the same release.")
     }
     AgentError { code: "connection_failed", retryable: true,
         message: "The control session failed before a change was sent. Check daemon readiness, endpoint and access." }
@@ -35,6 +45,7 @@ priv fn agent_refusal(code: str, reason: Option<freemix.protocol.RefusalCode>, r
     -> AgentError {
     let kind = if reason is .Some(known) { known.token() }
         else if freemix.protocol.RefusalCode.from_token(code) is .Some(recognized) { recognized.token() }
+        else if code == "unsupported_message" { "unsupported_message" }
         else { "refused" }
     let message = match kind {
         "revision_conflict" => "The show changed. Refresh the relevant reads before planning another change.",
@@ -45,13 +56,14 @@ priv fn agent_refusal(code: str, reason: Option<freemix.protocol.RefusalCode>, r
         "deadline_exceeded" => "The deadline passed before the daemon could accept the command.",
         "resource_exhausted" => "The daemon cannot accept more work right now.",
         "unavailable" => "The requested service is unavailable.",
+        "unsupported_message" => "The daemon does not know this request. Both programs must be from the same release.",
         _ => "The daemon refused this request.",
     }
     let safe_retry = retryable && !(kind is "conflict" | "revision_conflict" | "permission_denied" | "invalid_command")
     AgentError { code: kind, message, currentRevision: agent_wide(revision), retryable: safe_retry }
 }
 
-/// Adds why the daemon refused: its stable word, and for replay also its sentence, which is written to say
+/// Adds why the daemon refused: its stable word, and for replay and LUT files also its sentence, which is written to say
 /// what to do and holds no path. Anything of an unexpected shape or with a secret stays out.
 priv fn agent_reasoned(error: AgentError, w: RemoteWire, fields: Vec<freemix.protocol.FieldIssue>) -> AgentError {
     if fields.is_empty() { return error.clone() }
@@ -59,8 +71,9 @@ priv fn agent_reasoned(error: AgentError, w: RemoteWire, fields: Vec<freemix.pro
     if word.is_empty() || word.len() > 64 || !(std.bytes.of_str(word).all { b => b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' || b == '.' }) { return error.clone() }
     if remote_text(w, word) != word { return error.clone() }
     let out = error.clone()
-    out.reason = .Some(word)
-    if fields[0].field == "replay" && fields[0].message.len() <= 200 {
+    out.reason = .Some(word.clone())
+    // A LUT file's sentence names a line and quotes nothing.
+    if (fields[0].field == "replay" || (fields[0].field == "asset" && word.starts_with("lut_"))) && fields[0].message.len() <= 200 {
         out.message = "The daemon refused: ${remote_text(w, fields[0].message)}."
     }
     out
@@ -150,7 +163,7 @@ priv fn agent_sample(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protoc
 
 /// Methods whose answers carry no show revision.
 priv fn agent_without_revision(path: str) -> bool {
-    path == "pages.get" || agent_family(path) is .Replay | .Station | .Surface | .Relay | .Live
+    path == "pages.get" || agent_family(path) is .Replay | .Station | .Surface | .Relay | .Phones | .Live
 }
 
 priv fn agent_read_page(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protocol.ServerIdentity,
@@ -296,6 +309,7 @@ priv fn agent_answer(fd: std.os.Fd, mut wire: RemoteWire, access: AgentAccess, s
         .Ask(request) => agent_read_page(fd, mut wire, server, spec.path, args, id, request, snapshot.revision, until)?,
         .Change(payload) => {
             if payload is .StopScript { .. } { agent_script_owns(fd, mut wire, server, args, id, snapshot.revision, until)? }
+            if spec.path == "scripts.put" { agent_wat_send(fd, mut wire, server, args, id, snapshot.revision, until)? }
             return agent_change(fd, mut wire, server, spec.path, args, payload, snapshot.revision, until)?
         }
         .Page(page) => {

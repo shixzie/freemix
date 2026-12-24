@@ -202,7 +202,7 @@ priv fn rtmp_start_child(mut r: RtmpReader, mut dead: Vec<u64>, shape: freemix.n
     r.started_ms = .Some(now_ms)
     let spec = freemix.process.ProcSpec {
         program: "ffmpeg", args: rtmp_decode_args(r.plan, shape), env: .Some(rtmp_child_env()), stdin: true,
-        stdout: shape.video, extra: if shape.audio { .FromChild } else { .Off },
+        stdout: shape.video, stdout_bytes: freemix.live_source.picture_pipe(true, rtmp_frame_bytes(r.plan)), extra: if shape.audio { .FromChild } else { .Off },
     }
     let id = freemix.process.Processes.start(spec) catch {
         freemix.process.ProcError.SpawnFailed { code, .. } if code == std.os.ENOENT => {

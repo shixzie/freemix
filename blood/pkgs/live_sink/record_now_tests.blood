@@ -1,0 +1,100 @@
+namespace freemix.live_sink
+
+/// Frame `n` of a 30 fps movie with a key frame every 6, two frames a piece, and sound of 48 kHz.
+priv fn now_piece(n: u64) -> Vec<u8> fails { freemix.record.RecError } {
+    let key = freemix.record.FMP4_SAMPLE_FLAG_KEYFRAME
+    let delta = freemix.record.FMP4_SAMPLE_FLAG_DELTA
+    let frames: Vec<freemix.record.Fmp4Sample> = [
+        freemix.record.Fmp4Sample { duration: 3000, size: 5, flags: if n % 6 == 0 { key } else { delta }, shift: 3000 }
+        freemix.record.Fmp4Sample { duration: 3000, size: 5, flags: delta }
+    ]
+    let picture = freemix.record.Fmp4FragmentTrack.new(1, 3000 * n, frames, [0u8, 0, 0, 1, n.to_u8(), 0, 0, 0, 1, (n + 1).to_u8()])?
+    let sound = freemix.record.Fmp4FragmentTrack.new(2, 1600 * n, [freemix.record.Fmp4Sample { duration: 3200, size: 3, flags: key }], [7u8, 7, n.to_u8()])?
+    freemix.record.build_fragment(n.to_u32() / 2 + 1, [picture, sound])?
+}
+
+priv fn now_writer(root: str, dir: str) -> RecordWriter needs { std.sys.Fs, Volume } fails { SinkError, freemix.record.RecError } {
+    let spec = managed("${root}/primary.mp4", .None)
+    spec.target = .File { path: "${root}/primary.mp4", container: .Mp4, wav: .None }
+    spec.now_ms = .Some(100)
+    let w = start_record(spec, RecordPlan { now_dir: .Some(dir.clone()) })?
+    let init = freemix.record.build_init_segment([
+        freemix.record.Fmp4TrackConfig.video(1, 90000, 64, 48, b"\x01\x42\0\x1e\xff")
+        freemix.record.Fmp4TrackConfig.audio(2, 48000, 48000, 2, .Mp4a, b"\x11\x90")
+    ])?
+    assert consume_record(mut w, init)
+    w
+}
+
+/// Picture payloads, whether they begin with a key frame, and first decode time of every fragment.
+priv fn now_read(path: str) -> Vec<(Vec<u8>, bool, u64)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let scan = freemix.record.scan_fmp4(bytes)
+    assert scan.error is .None
+    let out: Vec<(Vec<u8>, bool, u64)> = []
+    for f in scan.fragments {
+        let run = f.tracks[0].clone()
+        let shown: Vec<u8> = []
+        for i in 0..run.sample_sizes.len() { shown.push(bytes[f.offset + run.data_offset + i * 5 + 4]) }
+        out.push((shown, freemix.record.starts_with_key(f, scan.tracks), run.base_decode_time))
+        assert run.sample_shifts[0] == 3000 && f.tracks[1].sample_bytes == run.sample_sizes.len() / 2 * 3
+    }
+    out
+}
+
+test "replay now: pieces become one fragment for each key frame, and the open second is in a movie of its own" {
+    provide { HostRig } {
+        let tmp = std.test.TempDir.with_prefix("recording-now")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        std.sys.Fs.make_dir_all("${dir}/now")?
+        let path = "${dir}/primary.mp4"
+        let w = now_writer(dir, "${dir}/now")?
+        for n in 0..10 {
+            assert consume_record(mut w, now_piece(n * 2)?)
+            // The recording has whole intervals only; together with the other movie nothing is missing.
+            let .Some(newest) = freemix.record.now_file("${dir}/now", path) else {
+                std.test.fail_msg("no movie of the open second")
+                return
+            }
+            let shown: Vec<u8> = []
+            for f in now_read(newest.path)? { shown.push_bytes(f.0) }
+            assert w.frames == n / 3 * 6
+            assert newest.first == (n / 3 * 6).saturating_sub(6) && newest.first + shown.len() == n * 2 + 2
+            for i in 0..shown.len() { assert shown[i] == (newest.first + i).to_u8() }
+            assert now_read(newest.path)?[0].1 && now_read(newest.path)?[0].2 == 0
+        }
+        assert std.sys.Fs.list("${dir}/now")?.len() == NOW_FILES
+        assert commit_pieces(mut w) && w.frames == 20
+        assert finish_record(mut w)
+        assert std.sys.Fs.list("${dir}/now")?.is_empty()
+        let rows = now_read(path)?
+        assert rows.len() == 4 && rows.all { r => r.1 }
+        for i in 0..3 {
+            assert rows[i].0.len() == 6 && rows[i].2 == i * 18_000
+            for k in 0..6 { assert rows[i].0[k] == (i * 6 + k).to_u8() }
+        }
+        assert rows[3].0 == [18u8, 19]
+    }
+}
+
+test "replay now: a directory that cannot be written stops nothing" {
+    provide { HostRig } {
+        let tmp = std.test.TempDir.with_prefix("recording-now-none")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let w = now_writer(dir, "${dir}/missing")?
+        for n in 0..7 { assert consume_record(mut w, now_piece(n * 2)?) }
+        assert freemix.record.now_file("${dir}/missing", "${dir}/primary.mp4") is .None && w.frames == 12
+        assert commit_pieces(mut w) && finish_record(mut w) && now_read("${dir}/primary.mp4")?.len() == 3
+    }
+}
+
+test "replay now: a recorder without a replay store is asked for what it always was" {
+    let spec = managed("/r/primary.mp4", .None)
+    let plain = std.text.join(sink_args(spec, .None)?, " ")
+    assert !plain.contains("frag_duration") && !plain.contains("lookahead")
+    spec.now_ms = .Some(100)
+    let quick = std.text.join(sink_args(spec, .None)?, " ")
+    assert quick.contains("-frag_duration 100000") && quick.contains("frag_keyframe") && quick.contains("-rc-lookahead 2")
+}

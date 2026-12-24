@@ -8,9 +8,12 @@ namespace freemix.timecode_ltc
 /// So long do messages count for where the time is.
 priv const MTC_WINDOW_MS: f64 = 1_000.0
 priv const MTC_POINTS: u64 = 256
+/// Over a shorter time the speed is not measured.
+priv const MTC_SPEED_MS: f64 = 240.0
 /// A message this many quarters of a frame from where it should be is not of this run.
 priv const MTC_SLACK: f64 = 2.5
 
+@derive(Copy)
 priv struct MtcPoint { at: f64, quarter: f64 }
 
 pub struct MtcFollower {
@@ -42,16 +45,24 @@ priv fn MtcFollower.own_speed(f: MtcFollower) -> f64 {
 }
 
 /// The label's own speed, unless the messages say that it is another by more
-/// than their uneven delays can explain.
+/// than their uneven delays can explain. After a stall many come at once, so
+/// only the least delayed one near each end of the time counts.
 priv fn MtcFollower.speed(f: MtcFollower) -> f64 {
-    let own = f.own_speed()
+    let own = f.own_speed() * f.way
     let n = f.points.len()
-    if n >= 16 {
-        let span = f.points[n - 1].at - f.points[0].at
-        let seen = std.f64.abs(f.points[n - 1].quarter - f.points[0].quarter) / std.f64.max(span, 1.0)
-        if std.f64.abs(seen / own - 1.0) > std.f64.max(0.01, 10.0 / std.f64.max(span, 1.0)) { return seen * f.way }
+    if n < 16 { return own }
+    let begin = f.points[0].at
+    let span = f.points[n - 1].at - begin
+    if span < MTC_SPEED_MS { return own }
+    let first = f.points[0]
+    let last = f.points[n - 1]
+    for p in f.points {
+        if p.at <= begin + span / 3.0 && (p.quarter - first.quarter - own * (p.at - first.at)) * f.way > 0.0 { first = p }
+        if p.at >= begin + span / 1.5 && (p.quarter - last.quarter - own * (p.at - last.at)) * f.way > 0.0 { last = p }
     }
-    own * f.way
+    let apart = last.at - first.at
+    let seen = (last.quarter - first.quarter) / apart
+    if std.f64.abs(seen / own - 1.0) > std.f64.max(0.01, 10.0 / apart) { seen } else { own }
 }
 
 priv fn MtcFollower.quarter_at(f: MtcFollower, at: f64) -> f64 {
@@ -62,14 +73,6 @@ priv fn MtcFollower.quarter_at(f: MtcFollower, at: f64) -> f64 {
         if best is .Some(b) { if (here - b) * f.way > 0.0 { best = .Some(here) } } else { best = .Some(here) }
     }
     (best ?? 0.0) + speed * at
-}
-
-/// Where a message at `at` should be, counted from the one before it: over so
-/// short a time another speed makes no difference.
-priv fn MtcFollower.expected(f: MtcFollower, at: f64) -> f64 {
-    let n = f.points.len()
-    if n == 0 { return 0.0 }
-    f.points[n - 1].quarter + f.speed() * (at - f.points[n - 1].at)
 }
 
 priv fn MtcFollower.add(mut f: MtcFollower, at: f64, quarter: f64) {
@@ -85,11 +88,17 @@ pub fn MtcFollower.quarter(mut f: MtcFollower, value: u8, at: f64) {
     if value > 127 { return }
     if f.trusted && at - f.last_ms > f.hold { f.trusted = false }
     let whole = f.decoder.quarter(value)
-    let near = f.expected(at)
-    if f.trusted {
-        // Which of the eight it is says its place, also when some before it are missing.
-        let base = std.f64.round((near - (value >> 4).to_f64()) / 8.0) * 8.0 + (value >> 4).to_f64()
-        if std.f64.abs(base - near) <= MTC_SLACK { f.add(at, base) }
+    let n = f.points.len()
+    let taken = false
+    if f.trusted && n > 0 {
+        // It is the next one with this number, however late: after a stall many
+        // come at once. Were eight lost, the whole label below says so.
+        let last = f.points[n - 1].quarter
+        let step = mtc_wrap(((value >> 4).to_f64() - mtc_wrap(last, 8.0)) * f.way, 8.0)
+        let here = last + step * f.way
+        // One that comes early is a wrong one.
+        taken = step > 0.0 && (here - f.quarter_at(at)) * f.way <= 1.0
+        if taken { f.add(at, here) }
     }
     let .Some(read) = whole else { return }
     let .Some(number) = ltc_number(read.timecode, read.count) else { return }
@@ -97,10 +106,19 @@ pub fn MtcFollower.quarter(mut f: MtcFollower, value: u8, at: f64) {
     let day = 4.0 * ltc_day(read.count, read.timecode.drop_frame).to_f64()
     let quarter = (4 * number + read.quarters).to_f64()
     let way = if read.reverse { -1.0 } else { 1.0 }
-    let same = read.count == f.count && read.timecode.drop_frame == f.drop && way == f.way
-    if f.trusted && same && std.f64.abs(ltc_apart(quarter, mtc_wrap(near, day), day)) <= MTC_SLACK {
-        f.next = .None
-        return
+    if f.trusted && read.count == f.count && read.timecode.drop_frame == f.drop && way == f.way {
+        let last = f.points[f.points.len() - 1].quarter
+        if taken && std.f64.abs(ltc_apart(quarter, mtc_wrap(last, day), day)) < 0.5 {
+            f.next = .None
+            return
+        }
+        let now = f.quarter_at(at)
+        let off = ltc_apart(quarter, mtc_wrap(now, day), day)
+        if std.f64.abs(off) <= MTC_SLACK {
+            f.next = .None
+            f.add(at, std.f64.round(now + off))
+            return
+        }
     }
     let follows = false
     if f.next is .Some(before) {

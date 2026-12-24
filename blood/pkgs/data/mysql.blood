@@ -1,0 +1,462 @@
+namespace freemix.data
+
+// One read-only MySQL or MariaDB query without any I/O, in the shape of the
+// PostgreSQL one: bytes go in through `feed`, bytes come out of `take`. The
+// password travels as a salted digest; the server may ask for the password
+// itself only when the connection is encrypted. Text from the server's errors
+// is never passed on.
+
+priv const MAX_MY_PACKET_BYTES: u64 = 4_194_304
+priv const MAX_MY_COLUMNS: u64 = 256
+/// Long password, long flag, database, 4.1 protocol, transactions, 20-byte
+/// salt, login plugins. Without the bits for LOCAL INFILE and for several
+/// statements in one, a server has to refuse both.
+priv const MY_CLIENT: u32 = 0x0008_a20d
+priv const MY_TLS: u32 = 0x0800
+/// What a server must offer: 4.1 protocol, 20-byte salt and login plugins.
+priv const MY_NEEDED: u32 = 0x0008_8200
+priv const MY_BINARY: u16 = 63
+
+@derive(Copy, Eq, Show)
+pub enum MyError {
+    LoginRefused
+    /// The server wants the password itself, or TLS, on an open connection.
+    LoginUnsafe
+    /// A way to log in that this client does not speak.
+    LoginUnknown
+    /// The grant asks for TLS and the server offers none.
+    NoTls
+    /// The server ended the query at our time limit.
+    TimedOut
+    /// SQLSTATE, packed like PostgreSQL's.
+    Server { state: u32 }
+    Protocol
+    TooLarge
+    TooManyRows
+}
+
+@derive(Copy, Eq, Show)
+priv enum MyStep { Greeting, Sealing, Login, SetTime, SetRead, Head, Columns, ColumnsEnd, Rows, Done }
+
+@derive(Copy, Eq, Show)
+priv enum MyPlugin { Native, CachingSha2 }
+
+priv struct MyColumn { kind: u8, binary: bool }
+
+pub struct MySession {
+    priv query: SqlQuery
+    priv secure: bool
+    priv step: MyStep
+    priv rx: std.bytes.Bytes
+    priv tx: std.bytes.Bytes
+    /// The number the next packet has to carry, in either direction.
+    priv seq: u8
+    priv plugin: MyPlugin
+    priv salt: Vec<u8>
+    priv switched: bool
+    priv proved: bool
+    priv maria: bool
+    priv headers: Vec<str>
+    priv columns: Vec<MyColumn>
+    priv expected: u64
+    priv rows: Vec<Vec<DataValue>>
+    priv received: u64
+}
+
+/// Why a statement may not be granted. A read-only transaction still lets
+/// SELECT ... INTO write a file on the server, and `/*! */` hides words.
+pub fn my_statement_problem(statement: str) -> Option<str> {
+    if pg_statement_problem(statement) is .Some(reason) { return .Some(reason) }
+    if statement.contains("/*") { return .Some("the statement must not contain a comment") }
+    let text = std.text.ascii_lower_str(statement)
+    let bytes = std.bytes.of_str(text)
+    let from: u64 = 0
+    for i in 0..=bytes.len() {
+        if i < bytes.len() && my_word_byte(bytes.view_of()[i]) { continue }
+        if bytes.view_of()[from..i] == b"into" { return .Some("the statement must not contain INTO") }
+        from = i + 1
+    }
+    .None
+}
+
+priv fn my_word_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '$' || b >= 0x80 }
+
+pub fn MySession.new(query: SqlQuery, secure: bool) -> MySession {
+    MySession {
+        query: query.clone(), secure, step: .Greeting, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), seq: 0
+        plugin: .CachingSha2, salt: [], switched: false, proved: false, maria: false
+        headers: [], columns: [], expected: 0, rows: [], received: 0
+    }
+}
+
+/// What to send now. Empty when the server has to speak first.
+pub fn MySession.take(mut s: MySession) -> Vec<u8> {
+    let out = s.tx.view_of().to_vec()
+    s.tx.zeroize()
+    s.tx.clear()
+    out
+}
+
+/// True once the request for TLS is ready: send it, encrypt the connection,
+/// then call [[MySession.sealed]].
+pub fn MySession.wants_seal(s: MySession) -> bool { s.step == .Sealing }
+
+/// Bytes that came before encryption could be from anyone, so they end it.
+pub fn MySession.sealed(mut s: MySession) fails { MyError } {
+    if s.step != .Sealing || s.rx.len() != 0 { fail MyError.Protocol }
+    my_hello(mut s)
+}
+
+/// The answer, once the whole of it has arrived.
+pub fn MySession.table(s: MySession) -> Option<DataTable> fails { MyError } {
+    if s.step != .Done { return .None }
+    .Some(DataTable.new(s.headers.clone(), s.rows.clone()) catch { _ => fail MyError.Protocol })
+}
+
+pub fn MySession.feed(mut s: MySession, bytes: [u8]) fails { MyError } {
+    s.received += bytes.len
+    if s.received > s.query.max_bytes.saturating_add(65_536) { fail MyError.TooLarge }
+    s.rx.push_bytes(bytes)
+    while s.rx.len() >= 4 && s.step != .Done && s.step != .Sealing {
+        let size = std.bytes.load_u24_le(s.rx.view_of(), 0).to_u64()
+        if size == 0 { fail MyError.Protocol }
+        // A longer message would go on in a second packet; none is allowed that size.
+        if size > MAX_MY_PACKET_BYTES { fail MyError.TooLarge }
+        if s.rx.view_of()[3] != s.seq { fail MyError.Protocol }
+        if s.rx.len() < size + 4 { return }
+        let body = s.rx.view_range(4, size + 4).to_vec()
+        s.rx.consume(size + 4)
+        s.seq = my_next(s.seq)
+        my_packet(mut s, body.view_of())?
+    }
+}
+
+priv fn my_next(seq: u8) -> u8 { if seq == 255 { 0 } else { seq + 1 } }
+
+priv fn my_send(mut s: MySession, body: [u8]) {
+    s.tx.push_u24_le(body.len.to_u32())
+    s.tx.push_byte(s.seq)
+    s.tx.push_bytes(body)
+    s.seq = my_next(s.seq)
+}
+
+/// Every command starts counting again.
+priv fn my_command(mut s: MySession, kind: u8, text: str) {
+    let body = std.bytes.Bytes.new()
+    body.push_byte(kind)
+    body.push_bytes(std.bytes.of_str(text).view_of())
+    s.seq = 0
+    my_send(mut s, body.view_of())
+}
+
+priv fn my_packet(mut s: MySession, body: [u8]) fails { MyError } {
+    if body[0] == 0xff { fail my_error(s.step, body) }
+    let ended = body[0] == 0xfe && body.len < 9
+    match s.step {
+        .Greeting => my_greeting(mut s, body)?
+        .Login => my_login(mut s, body)?
+        .SetTime => {
+            if body[0] != 0 { fail MyError.Protocol }
+            s.step = .SetRead
+            my_command(mut s, 3, "SET SESSION TRANSACTION READ ONLY")
+        }
+        .SetRead => {
+            if body[0] != 0 { fail MyError.Protocol }
+            s.step = .Head
+            my_command(mut s, 3, s.query.statement)
+        }
+        .Head => {
+            // 0 would be an answer without rows, 0xfb a request for one of our files.
+            let at: u64 = 0
+            let count = my_number(body, mut at)?
+            if at != body.len || count == 0 || count > MAX_MY_COLUMNS { fail MyError.Protocol }
+            s.expected = count
+            s.step = .Columns
+        }
+        .Columns => {
+            my_column(mut s, body)?
+            if s.columns.len() == s.expected { s.step = .ColumnsEnd }
+        }
+        .ColumnsEnd => {
+            if !ended { fail MyError.Protocol }
+            s.step = .Rows
+        }
+        .Rows => {
+            if ended {
+                // Nobody asked for a second result.
+                if body.len != 5 || body[3] & 8 != 0 { fail MyError.Protocol }
+                s.step = .Done
+                my_command(mut s, 1, "")
+                return
+            }
+            if s.rows.len() >= s.query.max_rows { fail MyError.TooManyRows }
+            let row = my_row(s.columns, body)?
+            s.rows.push(row)
+        }
+        .Sealing | .Done => fail MyError.Protocol
+    }
+}
+
+priv fn my_error(step: MyStep, body: [u8]) -> MyError {
+    if body.len < 3 { return .Protocol }
+    let code = std.bytes.load_u16_le(body, 1)
+    match code {
+        // The time limit, in MySQL's words and in MariaDB's.
+        3_024 | 1_969 => return .TimedOut
+        3_159 => return .LoginUnsafe
+        // This machine may not connect, or no longer may.
+        1_129 | 1_130 => return .LoginRefused
+        1_044 => { if step == .Login { return .LoginRefused } }
+        1_251 | 1_524 => { if step == .Login { return .LoginUnknown } }
+        _ => {}
+    }
+    // Before the login there is no state, only the number: HY000, "general".
+    let text: [u8] = if body.len >= 9 && body[3] == '#' { body[4..9] } else { b"HY000" }
+    if text[0] == '2' && text[1] == '8' { return .LoginRefused }
+    let state: u32 = 0
+    for i in 0..5 {
+        let b = text[i]
+        let digit: u8 = if b >= '0' && b <= '9' { b - '0' } else if b >= 'A' && b <= 'Z' { b - 'A' + 10 } else { return .Protocol }
+        state = state * 36 + digit.to_u32()
+    }
+    .Server { state }
+}
+
+// ---------------------------------------------------------------- login
+
+priv fn my_greeting(mut s: MySession, body: [u8]) fails { MyError } {
+    if body[0] != 10 { fail MyError.Protocol }
+    let at: u64 = 1
+    let version = my_text_z(body, mut at)?
+    s.maria = version.contains("MariaDB")
+    // Thread 4, salt 8, filler 1, low bits 2, character set 1, status 2,
+    // high bits 2, salt length 1, reserved 10, then at least 13 more of salt.
+    if body.len < at + 44 { fail MyError.Protocol }
+    let offered = std.bytes.load_u16_le(body, at + 13).to_u32() | (std.bytes.load_u16_le(body, at + 18).to_u32() << 16)
+    if offered & MY_NEEDED != MY_NEEDED { fail MyError.LoginUnknown }
+    if body[at + 20] != 21 { fail MyError.Protocol }
+    s.salt = body[at + 4..at + 12].to_vec()
+    s.salt.push_bytes(body[at + 31..at + 43])
+    let rest = at + 44
+    let name = my_text_z(body, mut rest)?
+    // Another way to log in: offer the newer one, and let the server switch.
+    s.plugin = my_plugin(name) ?? MyPlugin.CachingSha2
+    if !s.secure {
+        my_hello(mut s)
+        return
+    }
+    // Someone in between could take this bit out; that must not open the connection.
+    if offered & MY_TLS == 0 { fail MyError.NoTls }
+    let ask = std.bytes.Bytes.new()
+    my_opening(mut ask, MY_CLIENT | MY_TLS)
+    my_send(mut s, ask.view_of())
+    s.step = .Sealing
+}
+
+priv fn my_plugin(name: str) -> Option<MyPlugin> {
+    match name {
+        "mysql_native_password" => .Some(.Native)
+        "caching_sha2_password" => .Some(.CachingSha2)
+        _ => .None
+    }
+}
+
+priv fn my_opening(mut out: std.bytes.Bytes, bits: u32) {
+    out.push_u32_le(bits)
+    out.push_u32_le(MAX_MY_PACKET_BYTES.to_u32())
+    // utf8mb4 under the number both servers know.
+    out.push_byte(45)
+    for _ in 0..23 { out.push_byte(0) }
+}
+
+priv fn my_hello(mut s: MySession) {
+    let out = std.bytes.Bytes.new()
+    my_opening(mut out, if s.secure { MY_CLIENT | MY_TLS } else { MY_CLIENT })
+    out.push_bytes(std.bytes.of_str(s.query.user).view_of())
+    out.push_byte(0)
+    let proof = my_proof(s.plugin, s.query.password, s.salt.view_of())
+    out.push_byte(proof.len().to_u8())
+    out.push_bytes(proof.view_of())
+    out.push_bytes(std.bytes.of_str(s.query.database).view_of())
+    out.push_byte(0)
+    out.push_bytes(if s.plugin == .Native { b"mysql_native_password\0" } else { b"caching_sha2_password\0" })
+    my_send(mut s, out.view_of())
+    s.step = .Login
+}
+
+/// Native: SHA1(p) ^ SHA1(salt SHA1(SHA1(p))).
+/// Caching: SHA256(p) ^ SHA256(SHA256(SHA256(p)) salt).
+priv fn my_proof(plugin: MyPlugin, password: str, salt: [u8]) -> Vec<u8> {
+    let secret = std.bytes.of_str(password)
+    let mixed = std.bytes.Bytes.new()
+    match plugin {
+        .Native => {
+            let once: [u8; 20] = std.crypto.sha1(secret.view_of())
+            let twice: [u8; 20] = std.crypto.sha1(once)
+            mixed.push_bytes(salt)
+            mixed.push_bytes(twice)
+            let mask: [u8; 20] = std.crypto.sha1(mixed.view_of())
+            let out = once.to_vec()
+            for i in 0..20 { out[i] = out[i] ^ mask[i] }
+            out
+        }
+        .CachingSha2 => {
+            let once: [u8; 32] = std.crypto.sha256(secret.view_of())
+            let twice: [u8; 32] = std.crypto.sha256(once)
+            mixed.push_bytes(twice)
+            mixed.push_bytes(salt)
+            let mask: [u8; 32] = std.crypto.sha256(mixed.view_of())
+            let out = once.to_vec()
+            for i in 0..32 { out[i] = out[i] ^ mask[i] }
+            out
+        }
+    }
+}
+
+priv fn my_login(mut s: MySession, body: [u8]) fails { MyError } {
+    match body[0] {
+        0 => {
+            s.step = .SetTime
+            let limit = if s.maria { "SET SESSION max_statement_time = ${s.query.timeout_ms / 1_000}.${my_millis(s.query.timeout_ms % 1_000)}" }
+                else { "SET SESSION max_execution_time = ${s.query.timeout_ms}" }
+            my_command(mut s, 3, limit)
+        }
+        // Another method, once.
+        0xfe => {
+            if s.switched || s.proved { fail MyError.Protocol }
+            // Alone it asks for the scheme of before 4.1.
+            if body.len == 1 { fail MyError.LoginUnknown }
+            s.switched = true
+            let at: u64 = 1
+            let name = my_text_z(body, mut at)?
+            let .Some(plugin) = my_plugin(name) else { fail MyError.LoginUnknown }
+            if body.len < at + 20 || body.len > at + 21 { fail MyError.Protocol }
+            s.plugin = plugin
+            s.salt = body[at..at + 20].to_vec()
+            let proof = my_proof(plugin, s.query.password, s.salt.view_of())
+            my_send(mut s, proof.view_of())
+        }
+        1 => {
+            if s.plugin != .CachingSha2 || s.proved || body.len != 2 { fail MyError.Protocol }
+            s.proved = true
+            match body[1] {
+                // The server knew the digest already; its OK follows.
+                3 => {}
+                4 => {
+                    // It has to see the password. The other way, its RSA key, comes
+                    // from a server nothing has vouched for.
+                    if !s.secure { fail MyError.LoginUnsafe }
+                    let out = std.bytes.Bytes.new()
+                    out.push_bytes(std.bytes.of_str(s.query.password).view_of())
+                    out.push_byte(0)
+                    my_send(mut s, out.view_of())
+                    out.zeroize()
+                }
+                _ => fail MyError.Protocol
+            }
+        }
+        _ => fail MyError.Protocol
+    }
+}
+
+priv fn my_millis(ms: u64) -> str { if ms < 10 { "00${ms}" } else if ms < 100 { "0${ms}" } else { "${ms}" } }
+
+// ---------------------------------------------------------------- rows
+
+priv fn my_text_z(body: [u8], mut at: u64) -> str fails { MyError } {
+    let from = at
+    while at < body.len && body[at] != 0 { at += 1 }
+    if at >= body.len || at - from > 256 { fail MyError.Protocol }
+    let text = std.text.from_utf8_slice(body[from..at]) catch { _ => fail MyError.Protocol }
+    at += 1
+    text.clone()
+}
+
+/// A number of one, three, four or nine bytes.
+priv fn my_number(body: [u8], mut at: u64) -> u64 fails { MyError } {
+    if at >= body.len { fail MyError.Protocol }
+    let first = body[at]
+    let width: u64 = match first { 0xfc => 2, 0xfd => 3, 0xfe => 8, 0xfb | 0xff => fail MyError.Protocol, _ => 0 }
+    if width > body.len - at - 1 { fail MyError.Protocol }
+    let value: u64 = match width {
+        0 => first.to_u64()
+        2 => std.bytes.load_u16_le(body, at + 1).to_u64()
+        3 => std.bytes.load_u24_le(body, at + 1).to_u64()
+        _ => std.bytes.load_u64_le(body, at + 1)
+    }
+    at += 1 + width
+    value
+}
+
+/// Where the next counted field ends; `at` moves to its first byte.
+priv fn my_field(body: [u8], mut at: u64) -> u64 fails { MyError } {
+    let size = my_number(body, mut at)?
+    if size > body.len - at { fail MyError.Protocol }
+    at + size
+}
+
+priv fn my_column(mut s: MySession, body: [u8]) fails { MyError } {
+    let at: u64 = 0
+    // Catalogue, schema, table twice, the name the query gave, the column's own.
+    for i in 0..6 {
+        let end = my_field(body, mut at)?
+        if i == 4 {
+            let name = std.text.from_utf8_slice(body[at..end]) catch { _ => fail MyError.Protocol }
+            s.headers.push(name.clone())
+        }
+        at = end
+    }
+    // Then 12 more: character set 2, length 4, type 1, flags 2, decimals 1, 2 of nothing.
+    if my_number(body, mut at)? != 12 || body.len - at < 12 { fail MyError.Protocol }
+    s.columns.push(MyColumn { kind: body[at + 6], binary: std.bytes.load_u16_le(body, at) == MY_BINARY })
+}
+
+priv fn my_row(columns: Vec<MyColumn>, body: [u8]) -> Vec<DataValue> fails { MyError } {
+    let out: Vec<DataValue> = []
+    let at: u64 = 0
+    for column in columns {
+        if at < body.len && body[at] == 0xfb {
+            out.push(.Null)
+            at += 1
+            continue
+        }
+        let end = my_field(body, mut at)?
+        out.push(my_value(column, body[at..end])?)
+        at = end
+    }
+    if at != body.len { fail MyError.Protocol }
+    out
+}
+
+/// Numbers get their own type; everything else stays the text the server
+/// printed. BOOLEAN is a small whole number here, 0 or 1.
+priv fn my_value(column: MyColumn, bytes: [u8]) -> DataValue fails { MyError } {
+    // BIT: up to 64 bits, high byte first.
+    if column.kind == 16 {
+        if bytes.len > 8 { fail MyError.Protocol }
+        let n: u64 = 0
+        for b in bytes { n = (n << 8) | b.to_u64() }
+        return if n <= 0x7fff_ffff_ffff_ffff { .Integer(n.to_i64()) } else { .String("${n}") }
+    }
+    let read = std.text.from_utf8_slice(bytes) catch { _ => {
+        if !column.binary { fail MyError.Protocol }
+        return .String("0x${std.enc.hex_str(bytes)}")
+    } }
+    let text = read.clone()
+    match column.kind {
+        1 | 2 | 3 | 8 | 9 | 13 => {
+            let n: Option<i64> = try std.num.parse_i64(text)
+            if n is .Some(v) { return .Integer(v) }
+        }
+        4 | 5 => {
+            let n: Option<f64> = try std.num.parse_f64(text)
+            if n is .Some(v) { if std.f64.is_finite(v) { return .Float(v) } }
+        }
+        0 | 246 => {
+            let n: Option<DataDecimal> = try DataDecimal.parse(text)
+            if n is .Some(v) { return .Decimal(v) }
+        }
+        _ => {}
+    }
+    .String(text)
+}

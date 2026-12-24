@@ -66,6 +66,22 @@ priv fn refuse_unsupported(
     dispatch_report(core, session_id, SubmitOutcome.Refused { code: "unsupported".clone() }, false)
 }
 
+/// The record was sound, so the session goes on. It has the price of a command.
+priv fn refuse_unknown_kind(mut core: ServerCore, index: u64, session_id: u64, error: freemix.protocol.WireError,
+    request_id: Option<str>, now_ms: u64) -> SubmitReport {
+    core.metrics.protocol_errors_total = core.metrics.protocol_errors_total.saturating_add(1)
+    core.sessions[index].consecutive_protocol_errors = 0
+    core.sessions[index].last_activity_ms = now_ms
+    let structured = error.to_structured()
+    if !(core.sessions[index].command_limiter.check(ns_from_ms(now_ms)) is .Allowed) {
+        structured = freemix.protocol.StructuredError.new("resource_exhausted", "inbound command rate limit exceeded", true)
+    }
+    let code = structured.code.clone()
+    let current_revision: Option<u64> = .Some(core.sessions[index].current_revision)
+    let _ = enqueue_server_message_at(mut core, index, .Error(freemix.protocol.ErrorMessage { request_id: request_id.clone(), current_revision, error: structured }), now_ms)
+    dispatch_report(core, session_id, SubmitOutcome.Refused { code }, false)
+}
+
 priv fn authority_error_result(
     command_id: str,
     error: freemix.ingress.AuthorityError,
@@ -122,7 +138,7 @@ pub fn dispatch_managed_line(
     line: str,
     now_ms: u64,
 ) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog, MultiviewHost, ReplayHost, ImportHost,
-    freemix.ingress.Editors, IsoHost, TitlePreviewHost, GradePreviewHost, ProductionHost, PtzHost } {
+    freemix.ingress.Editors, IsoHost, TitlePreviewHost, GradePreviewHost, ProductionHost, PtzHost, PhoneHost } {
     let index = match find_session_index(core, session_id) {
         .Some(value) => value,
         .None => {
@@ -151,6 +167,9 @@ pub fn dispatch_managed_line(
         try freemix.protocol.decode_client_line(line)
     let decoded = match decoded_result {
         .Err(error) => {
+            if state is .Active && error is .UnsupportedMessage { request_id, .. } {
+                return refuse_unknown_kind(mut core, index, session_id, error, request_id, now_ms)
+            }
             let outcome = handle_protocol_failure(mut core, index, error, now_ms)
             return dispatch_report(core, session_id, outcome, false)
         }
@@ -420,6 +439,7 @@ pub fn dispatch_managed_line(
         .SurfaceDeskRequest(request) => dispatch_surface_desk(mut core, index, session_id, request, now_ms),
         .AdmissionRequest(request) => dispatch_admission(mut core, index, session_id, request, now_ms),
         .RelayDeskRequest(request) => dispatch_relay_desk(mut core, index, session_id, request, now_ms),
+        .PhoneRequest(request) => dispatch_phones(mut core, index, session_id, request, now_ms),
         .GuestLobby(request) => dispatch_guest_lobby(mut core, index, session_id, request, now_ms),
         .Talkback(request) => dispatch_talkback(mut core, index, session_id, request, now_ms),
         .AnimationRequest(request) => dispatch_animation(mut core, index, session_id, request, now_ms),

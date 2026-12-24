@@ -245,6 +245,9 @@ priv const ROOM_STYLE: str = "#room section{margin:.85rem 0}#room h2,#room h3{ma
 priv const ROOM_SCRIPT: str = r##"(()=>{'use strict';
 const code=document.currentScript.text,es=document.documentElement.lang==='es',W=JSON.parse((document.getElementById('page-words')||{}).textContent||'{}'),t=(en,sp)=>W[en+'|'+sp]||(es?sp:en),$=id=>document.getElementById(id);
 const EVERY=200,SILENCE=2500,OLD=1500,ASK=3000,words=s=>{const w=(s||'').split('|');return w[0]?t(w[0],w[1]):'';};
+// A counter's name comes from the server. The table of a loaded language holds only what this script names.
+const NAMED=[t('Frames without a new picture, input','Fotogramas sin imagen nueva, entrada'),t('Without a new picture in the last 10 s, input','Sin imagen nueva en los \u00faltimos 10 s, entrada'),t('Running on without timecode for','Funcionando sin c\u00f3digo de tiempo desde hace'),t('Timecode jumps','Saltos del c\u00f3digo de tiempo')],
+  counter=q=>{const w=q.split('|');return t(w[0],w[1])+(es?w[3]:w[2]);};
 // What the server answers with, here only for the table of the page's language.
 const SAID=()=>[
 t('Your role may not choose Preview.','Tu rol no puede elegir la vista previa.'),
@@ -294,7 +297,7 @@ const all=q=>root.querySelectorAll(q),wait=ms=>new Promise(r=>setTimeout(r,ms)),
 const say=s=>text($('say'),s);
 const get=(url,init)=>fetch(url,{cache:'no-store',credentials:'same-origin',redirect:'error',signal:AbortSignal.timeout(SILENCE),...init});
 const off=(b,i)=>{b.dataset.off=i||'';if(i)b.setAttribute('aria-disabled','true');else b.removeAttribute('aria-disabled');};
-const name=id=>{const r=state.view.inputs.find(x=>x.id===id);return r?'#'+id+' '+r.name:'';};
+const name=id=>{const r=state.view.inputs.find(x=>x.id===id);return r?'#'+id+' \u2068'+r.name+'\u2069':'';};
 const clock=ms=>{const s=Math.floor(ms/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');};
 
 // The only way to a state on this page: what the show says.
@@ -359,7 +362,7 @@ function draw(s,again){
     const u=$('stats').querySelector('ul');
     while(u.children.length>s.stats.length)u.lastChild.remove();
     while(u.children.length<s.stats.length)u.append(document.createElement('li'));
-    s.stats.forEach((q,i)=>text(u.children[i],words(q)));
+    s.stats.forEach((q,i)=>text(u.children[i],counter(q)));
     if(!s.stats.length){u.append(document.createElement('li'));text(u.firstChild,t('No statistics yet.','A\u00fan no hay estad\u00edsticas.'));}
   }
   text($('disk'),s.free===null?'':t('Free on disk','Libre en el disco')+': '+(s.free/1e9).toFixed(1)+' GB');

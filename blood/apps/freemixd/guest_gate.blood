@@ -7,7 +7,7 @@ namespace freemixd_main
 
 /// Which secret a path takes in its headers. A claim has none: its invitation
 /// is in the body. Closing always answers "Done", whatever the key.
-priv enum GuestGateKey { Open, Seat, Media }
+priv enum GuestGateKey { Open, Seat, Media, Call }
 
 /// None for a path that is not a guest's request.
 priv fn guest_gate_key(path: str) -> Option<GuestGateKey> {
@@ -15,6 +15,8 @@ priv fn guest_gate_key(path: str) -> Option<GuestGateKey> {
         "/v1/guest/claim" | "/v1/guest/media/close" => .Some(.Open),
         "/v1/guest/link" | "/v1/guest/poll" | "/v1/guest/act" | "/v1/guest/media" | "/v1/guest/media/open" => .Some(.Seat),
         "/v1/guest/media/sound" | "/v1/guest/media/picture" => .Some(.Media),
+        // The key of the same connection, with a small JSON body.
+        "/v1/guest/media/rtc" | "/v1/guest/media/rtc/servers" | "/v1/guest/media/rtc/state" => .Some(.Call),
         _ => .None,
     }
 }
@@ -32,7 +34,7 @@ priv fn guest_gate(req: http.Request, tls: bool, hosts: Vec<str>, port: u16) -> 
     match key {
         .Open => .None,
         .Seat => if (try guest_token(req)).is_err() { .Some(guest_refusal(.BadSeat)) } else { .None },
-        .Media => {
+        .Media | .Call => {
             let known = match (try guest_media_token(req)) {
                 .Ok(token) => freemix.guest.MediaLinks.known(token),
                 .Err(_) => false,

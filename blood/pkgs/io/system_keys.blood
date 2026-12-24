@@ -1,0 +1,72 @@
+namespace freemix.io
+
+// Keys that work while another program is in front (RC-004), on Linux. The
+// words are those of a console's key file, with Primary already made Ctrl.
+
+/// More than anyone can remember, and few enough for a command line.
+pub const SYSTEM_KEYS_MAX: u64 = 64
+
+@derive(Eq, Show)
+pub struct SystemKey {
+    /// As it was given, such as `Ctrl+Alt+F9`.
+    pub text: str
+    pub ctrl: bool = false
+    pub meta: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+    /// The X11 number of the key without any modifier.
+    pub symbol: u32 = 0
+    /// Its name in xkbcommon, for the portal.
+    pub name: str = ""
+}
+
+priv const SYSTEM_NAMED: [(str, u32, str); 25] = [("Enter", 0xff0d, "Return"), ("Tab", 0xff09, "Tab"), ("Space", 0x20, "space"),
+    ("Backspace", 0xff08, "BackSpace"), ("Escape", 0xff1b, "Escape"), ("Insert", 0xff63, "Insert"), ("Delete", 0xffff, "Delete"),
+    ("Home", 0xff50, "Home"), ("End", 0xff57, "End"), ("PageUp", 0xff55, "Prior"), ("PageDown", 0xff56, "Next"), ("Left", 0xff51, "Left"),
+    ("Up", 0xff52, "Up"), ("Right", 0xff53, "Right"), ("Down", 0xff54, "Down"), ("Minus", 0x2d, "minus"), ("Equals", 0x3d, "equal"),
+    ("Comma", 0x2c, "comma"), ("Period", 0x2e, "period"), ("Slash", 0x2f, "slash"), ("Semicolon", 0x3b, "semicolon"),
+    ("Quote", 0x27, "apostrophe"), ("BracketLeft", 0x5b, "bracketleft"), ("BracketRight", 0x5d, "bracketright"), ("Backslash", 0x5c, "backslash")]
+
+/// One key with its modifiers, or none. A key that types a character needs Ctrl, Alt or Meta,
+/// or it would be missing in every other program.
+pub fn system_key(text: str) -> Option<SystemKey> {
+    if text.is_empty() || text.len() > 64 { return .None }
+    let parts = text.split("+")
+    let k = SystemKey { text: text.clone() }
+    for i in 0..parts.len() - 1 {
+        match parts[i] {
+            "Ctrl" => { if k.ctrl { return .None }; k.ctrl = true },
+            "Meta" => { if k.meta { return .None }; k.meta = true },
+            "Alt" => { if k.alt { return .None }; k.alt = true },
+            "Shift" => { if k.shift { return .None }; k.shift = true },
+            _ => return .None,
+        }
+    }
+    let key = parts[parts.len() - 1].clone()
+    if key.len() == 1 {
+        let b = key.byte(0)
+        if b >= 'A' && b <= 'Z' { k.symbol = b.to_u32() + 32; k.name = std.text.from_utf8_lossy([b + 32]) }
+        else if b >= '0' && b <= '9' { k.symbol = b.to_u32(); k.name = key.clone() }
+    } else {
+        for i in 1..=24u64 { if key == "F${i}" { k.symbol = 0xffbd + i.to_u32(); k.name = key.clone() } }
+        if k.symbol != 0 { return .Some(k) }
+        for row in SYSTEM_NAMED { if row.0 == key { k.symbol = row.1; k.name = row.2.clone() } }
+        if key == "Backquote" { k.symbol = 0x60; k.name = "grave" }
+    }
+    if k.symbol == 0 || !(k.ctrl || k.alt || k.meta) { return .None }
+    .Some(k)
+}
+
+/// What a desktop said about the keys, or a press. The number counts from 0 in the list that was asked for.
+@derive(Copy, Eq, Show)
+pub enum SystemKeyEvent {
+    Granted(u64)
+    /// Another program has it.
+    Taken(u64)
+    /// This keyboard has no such key.
+    Absent(u64)
+    /// Every key has had its answer.
+    Ready
+    /// `repeated`: sent by a held key.
+    Press { key: u64, repeated: bool }
+}

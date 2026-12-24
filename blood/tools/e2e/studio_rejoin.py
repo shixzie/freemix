@@ -141,7 +141,7 @@ class Control(threading.Thread):
         super().__init__(daemon=True)
         self.s = socket.create_connection(("127.0.0.1", port), 5)
         self.s.settimeout(None)
-        hello = {"Client": {"0": {"Handshake": {"0": {"protocol": {"major": 2, "minor": 197}, "build": "e2e", "client_type": "Cli", "desired_role": role, "resume_cursor": None}}}}}
+        hello = {"Client": {"0": {"Handshake": {"0": {"protocol": {"major": 2, "minor": 198}, "build": "e2e", "client_type": "Cli", "desired_role": role, "resume_cursor": None}}}}}
         self.s.sendall(("Bearer %s\n%s\n" % (token, json.dumps(hello))).encode())
         self.lines, self.heard, self.ended, self.cond = [], 0.0, None, threading.Condition()
         self.start()

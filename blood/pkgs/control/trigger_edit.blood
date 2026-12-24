@@ -311,11 +311,11 @@ priv fn arm_saved_triggers(mut core: ControlCore, mut grants: TriggerGrants, row
 
 // ------------------------------- private reads -------------------------------
 
-/// The lowest number that neither a saved nor a launched rule has.
-priv fn next_trigger_rule(rows: Vec<freemix.model.InputTriggerRule>, launched: Vec<u64>) -> u64 {
+/// The lowest number that no saved rule has or had, nor a launched one has.
+priv fn next_trigger_rule(show: freemix.engine.ShowState, rows: Vec<freemix.model.InputTriggerRule>, launched: Vec<u64>) -> u64 {
     if rows.len() >= freemix.model.MAX_INPUT_TRIGGERS { return 0 }
     let id: u64 = 1
-    while launched.contains(id) || (rows.any { row => row.id == id }) { id += 1 }
+    while launched.contains(id) || freemix.engine.rule_number_used(show, id) || (rows.any { row => row.id == id }) { id += 1 }
     id
 }
 
@@ -334,7 +334,7 @@ priv fn trigger_sheet(core: ControlCore, grants: TriggerGrants, rows: Vec<freemi
     }
     .Sheet { sheet: freemix.protocol.TriggerEditSheet {
         input: input.value, generation: show.inputs[at].generation, fingerprint: trigger_rows_fingerprint(rules),
-        locked: show.project_locked || show.inputs[at].locked, next_rule: next_trigger_rule(rows, launched), rows: out,
+        locked: show.project_locked || show.inputs[at].locked, next_rule: next_trigger_rule(show, rows, launched), rows: out,
     } }
 }
 

@@ -1,0 +1,106 @@
+namespace freemix_cli_main
+
+// `remote ... lut`: the LUTs a show keeps (SW-019). The daemon reads the file,
+// so it is named as an asset of the project. A refused file says why, by a
+// stable word and a sentence.
+
+@derive(Eq, Show)
+pub enum LutCall {
+    List
+    Import { name: str, asset: str }
+    Remove { lut: u64 }
+}
+
+pub const LUT_DESK_USAGE: str = "lut [list] | lut import NAME asset://FILE.cube | lut remove ID"
+
+@derive(std.Json)
+priv struct LutReceipt { command: str, revision: u64 }
+
+@derive(std.Json)
+priv struct LutRow { lut: u64, name: str, kind: str, size: u32 }
+
+@derive(std.Json)
+priv struct LutRows { revision: u64, luts: Vec<LutRow> }
+
+priv fn parse_lut_desk(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let o = remote_options(args)?
+    let count = o.words.len()
+    let call: LutCall = match remote_word(o.words, 1) {
+        "" | "list" if count <= 2 => .List,
+        "import" if count == 4 => .Import { name: o.words[2].clone(), asset: o.words[3].clone() },
+        "remove" if count == 3 => .Remove { lut: remote_number(o.words[2], "the LUT", 1, MAX_ID)? },
+        _ => fail remote_usage(LUT_DESK_USAGE),
+    }
+    if o.repeat.is_some() || (call == .List && (o.key.is_some() || o.expected.is_some())) { fail remote_usage("only lut import and lut remove take --expect or --key") }
+    if lut_command(call) is .Some(command) && (try command.validate()).is_err() {
+        fail remote_usage("a LUT needs a name of at most 128 bytes without spaces around it, and a file such as asset://looks/film.cube")
+    }
+    RemoteInvocation { endpoint: endpoint.clone(), action: .Lut { call }, json: o.json, timeout_ms: o.timeout_ms, expect_revision: o.expected, retry_key: o.key }
+}
+
+priv fn lut_command(call: LutCall) -> Option<freemix.protocol.GradeDeskCommand> {
+    match call {
+        .List => .None,
+        .Import { name, asset } => .Some(freemix.protocol.GradeDeskCommand { operation: .LutImport { name: name.clone(), asset: asset.clone() } }),
+        .Remove { lut } => .Some(freemix.protocol.GradeDeskCommand { operation: .LutRemove { lut } }),
+    }
+}
+
+priv fn lut_page(fd: std.os.Fd, mut w: RemoteWire, offset: u32, until: u64) -> freemix.protocol.GradeDeskMessage
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let request = freemix.protocol.GradeDeskRequest { request_id: id.clone(), query: freemix.protocol.GradeDeskQuery { part: .Luts, offset, at: .None } }
+    let line = freemix.protocol.encode_client_line(.GradeDeskRequest(request)) catch { _ => fail CliFailure.domain("invalid LUT query") }
+    remote_write(fd, w, line, until)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        if frame is .Server(.GradeDesk(page)) && page.request_id == id {
+            if w.server != .Some(page.server.clone()) { fail CliFailure.domain("the daemon answered for another show") }
+            return page.clone()
+        }
+        desk_refusal(w, frame, id)?
+    }
+    fail CliFailure.domain("the daemon did not report its LUTs in time")
+}
+
+priv fn lut_session(fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: LutCall, snapshot: freemix.protocol.SnapshotMessage, until: u64) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    if lut_command(action) is .Some(command) {
+        let word = command.token()
+        let revision = remote_submit(fd, mut w, .Grade { operation: command }, .Some(desk_guard(call, snapshot.revision)?), until, call.retry_key)?
+        return if call.json { "${std.json.encode(LutReceipt { command: word, revision })}\n" } else { "${word} accepted revision=${revision}\n" }
+    }
+    let rows = LutRows { revision: snapshot.revision, luts: [] }
+    loop {
+        let page = lut_page(fd, mut w, rows.luts.len().to_u32(), until)?
+        let .Luts { total, luts, .. } = page.reply else { fail CliFailure.domain("the daemon answered another LUT query") }
+        if !rows.luts.is_empty() && page.revision != rows.revision { fail CliFailure.domain("the LUTs changed meanwhile; try again") }
+        rows.revision = page.revision
+        for l in luts { rows.luts.push(LutRow { lut: l.lut, name: l.name.clone(), kind: if l.cube { "cube" } else { "line" }, size: l.size }) }
+        if luts.is_empty() || rows.luts.len() >= total.to_u64() { break }
+    }
+    if call.json { return "${std.json.encode(rows)}\n" }
+    lut_rows_text(rows)
+}
+
+priv fn lut_rows_text(rows: LutRows) -> str {
+    let out = "revision=${rows.revision}\n"
+    if rows.luts.is_empty() { out.push("No LUTs\n") }
+    for l in rows.luts { out.push("lut=${l.lut} name=${std.json.encode(l.name)} kind=${l.kind} size=${l.size}\n") }
+    out
+}
+
+/// What a refused LUT is told by: the daemon's word for it, or `None` if the refusal is about something else.
+priv fn lut_refusal(w: RemoteWire, fields: [freemix.protocol.FieldIssue]) -> Option<CliFailure> {
+    if fields.len() != 1 || fields[0].field != "asset" { return .None }
+    let word = fields[0].code.clone()
+    if !word.starts_with("lut_") && !word.starts_with("checker_") { return .None }
+    let why = remote_text(w, fields[0].message)
+    .Some(CliFailure.domain("the LUT file was refused (${remote_text(w, word)}): ${why}"))
+}
+
+priv fn lut_remote_help() -> str {
+    let out: str = "\nLUTs of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):\n"
+    out.push("  R ${LUT_DESK_USAGE}\n")
+    out.push("  The show keeps a copy of a .cube file that lies among the project's assets. This needs graphics, operator or admin access.\n")
+    out
+}

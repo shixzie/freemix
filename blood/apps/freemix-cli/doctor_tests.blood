@@ -60,6 +60,22 @@ test "install: a changed or missing file is named" {
     }
 }
 
+test "install: a system without documents and manual pages is whole" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/bin")?
+        std.sys.Fs.make_dir_all("/p/share/man/man1")?
+        std.sys.Fs.write_atomic("/p/bin/a", b"abc")?
+        std.sys.Fs.write_atomic("/p/m", std.bytes.of_str("${HEX64}\t3\t755\tbin/a\n${HEX64}\t9\t644\tshare/man/man1/a.1\n${HEX64}\t9\t644\tshare/doc/a\n").view_of())?
+        let out: Vec<DoctorRow> = []
+        doctor_files(DoctorCli {}, "/p/m", "/p", mut out)
+        assert out.len() == 1 && out[0].state == .Fine && out[0].text.ends_with(": 1")
+        // A page that is there but changed is still named.
+        std.sys.Fs.write_atomic("/p/share/man/man1/a.1", b"x")?
+        doctor_files(DoctorCli {}, "/p/m", "/p", mut out)
+        assert out.len() == 2 && out[1].state == .Failed
+    }
+}
+
 test "install: the answer has an exit status, and JSON for programs" {
     let rows = [doctor_fine("place", "FreeMix"), DoctorRow { id: "port.80", state: .Warning, text: "port 80 is taken, by a running freemixd or by another program" }]
     let fine = doctor_answer(rows, false)

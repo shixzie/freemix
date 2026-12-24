@@ -61,6 +61,7 @@ priv fn mount_worker(c: LiveReplayConfig) -> Worker
     let host_ns = std.sys.Clock.now()
     let wall_ns = std.sys.Clock.wall().ns
     let mounted = try { freemix.replay_io.mount_replay(c.store)? } catch { error => fail LiveReplayError.Store { error } }
+    freemix.record.clear_now_files("${c.store.dir}/${NOW_DIR}")
     // A stored queue describes work, never authority to write there. Check
     // before the exporter can even inspect or remove an earlier partial.
     for job in mounted.store.state.exports.jobs {
@@ -228,16 +229,18 @@ priv fn play_decks(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs } 
             hold_a = true
             hold_b = true
         }
-        let a: Option<ReplayOutput> = if hold_a { .None } else { play_deck(mut w, .A, count, t == due) }
-        let b: Option<ReplayOutput> = if hold_b { .None } else { play_deck(mut w, .B, count, t == due) }
+        // As many pictures of late ticks as the desk keeps.
+        let picture = t + WAITING_TICKS > due
+        let a: Option<ReplayOutput> = if hold_a { .None } else { play_deck(mut w, .A, count, picture) }
+        let b: Option<ReplayOutput> = if hold_b { .None } else { play_deck(mut w, .B, count, picture) }
         let live = w.store.live_edge_ns() ?? w.start_ns
         let a_plays = plays_on(w.decks.a)
         let b_plays = plays_on(w.decks.b)
         // Linked decks move together.
         if !hold_a { freemix.replay.ReplayDecks.advance(mut w.decks, .A, elapsed, live) }
         if !w.decks.linked && !hold_b { freemix.replay.ReplayDecks.advance(mut w.decks, .B, elapsed, live) }
-        if a_plays && !hold_a { reach_frame(w.store.timeline, mut w.decks.a) }
-        if b_plays && !hold_b { reach_frame(w.store.timeline, mut w.decks.b) }
+        if (a_plays || w.decks.a.transport == .Shuttle) && !hold_a { reach_frame(w.store.timeline, mut w.decks.a) }
+        if (b_plays || w.decks.b.transport == .Shuttle) && !hold_b { reach_frame(w.store.timeline, mut w.decks.b) }
         w.a.expect_ns = w.decks.a.cursor_ns
         w.b.expect_ns = w.decks.b.cursor_ns
         settle_ends(mut w, a_plays && w.decks.a.transport == .Paused, b_plays && w.decks.b.transport == .Paused)

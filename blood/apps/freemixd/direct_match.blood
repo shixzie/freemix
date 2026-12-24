@@ -1,0 +1,199 @@
+namespace freemixd_main
+
+// Measures how much later or earlier a direct recording's pictures lie than
+// the show had them. The media tick keeps a very small copy of what the input
+// showed, for some seconds. The worker lets FFmpeg make the same small copies
+// of a few seconds of the movie, and `freemix.record.match_pictures` lays one
+// over the other. Without movement it tries again later; an operator's own
+// number always comes first.
+
+/// Shown pictures that are remembered, in seconds.
+priv const SHOWN_SECONDS: u64 = 24
+/// Movie time that is compared.
+priv const MATCH_MS: u64 = 4_000
+priv const MATCH_RETRY_MS: u64 = 15_000
+/// The first tries follow sooner, since the show may just have begun to have the input.
+priv const MATCH_SOON_MS: u64 = 3_000
+priv const MATCH_SOON_TRIES: u64 = 6
+priv const MATCH_STALL_MS: u64 = 30_000
+priv const MATCH_TRIES: u64 = 240
+
+/// What one input showed lately, a print for each show frame.
+@derive(Eq, Show)
+pub struct ShownPictures {
+    session: str = ""
+    /// Offset of the first print in the session.
+    first: u64 = 0
+    prints: Vec<u8> = []
+    width: u64 = 0
+    height: u64 = 0
+    fps_num: u64 = 0
+    fps_den: u64 = 1
+}
+
+pub struct ShownPicture {
+    session: str
+    frame: u64
+    print: Vec<u8>
+    width: u64
+    height: u64
+    fps_num: u64
+    fps_den: u64
+}
+
+/// A tick that was skipped showed what the one before did.
+priv fn note_shown(mut s: ShownPictures, p: ShownPicture) {
+    if p.print.len() != freemix.record.PRINT_BYTES { return }
+    let count = s.prints.len() / freemix.record.PRINT_BYTES
+    let most = SHOWN_SECONDS * p.fps_num / p.fps_den
+    if s.session != p.session || s.width != p.width || s.height != p.height || p.frame < s.first + count || p.frame > s.first + count + most {
+        s = ShownPictures { session: p.session.clone(), first: p.frame, width: p.width, height: p.height, fps_num: p.fps_num, fps_den: p.fps_den }
+        count = 0
+    }
+    if count > 0 {
+        let last = s.prints[(count - 1) * freemix.record.PRINT_BYTES..].to_vec()
+        for _ in s.first + count..p.frame { s.prints.push_bytes(last) }
+    }
+    s.prints.push_bytes(p.print)
+    count = s.prints.len() / freemix.record.PRINT_BYTES
+    // A fifth more than is needed, so that not every tick moves them all.
+    if count > most + most / 5 {
+        s.prints.consume((count - most) * freemix.record.PRINT_BYTES)
+        s.first += count - most
+    }
+}
+
+/// On every media tick, for the inputs whose place a worker still wants to know.
+priv fn show_direct(inputs: Vec<u64>, log: freemix.record.SessionLog, frame: u64, frames: [freemix.render.SourceFrame]) needs { DirectControl } {
+    for input in inputs {
+        if !DirectControl.wanted(input) { continue }
+        for f in frames {
+            if f.input != input { continue }
+            let d = f.frame.format.dims
+            let print: Option<Vec<u8>> = .None
+            if f.frame.format.pixel == .Rgba8 { print = freemix.record.picture_print(f.frame.data, d.width, d.height) } else {
+                let codes: Option<freemix.types.RawVideo> = try freemix.live_video.frame_codes(f.frame.clone())
+                if codes is .Some(c) { print = freemix.record.picture_print(c.data, d.width, d.height) }
+            }
+            // One pixel stands for a picture that is not there.
+            if d.width < freemix.record.PRINT_COLUMNS || d.height < freemix.record.PRINT_ROWS { continue }
+            if print is .Some(p) {
+                DirectControl.showed(input, ShownPicture {
+                    session: log.id.clone(), frame: frame.saturating_sub(log.first), print: p, width: d.width, height: d.height, fps_num: log.fps_num, fps_den: log.fps_den
+                })
+            }
+        }
+    }
+}
+
+/// One comparison at a time for one movie.
+@derive(std.Default)
+priv struct DirectMatch {
+    path: str = ""
+    child: Option<u64> = .None
+    got: Vec<u8> = []
+    /// Movie time at which the compared part begins.
+    from_ms: u64 = 0
+    until_ms: u64 = 0
+    next_ms: u64 = 0
+    tries: u64 = 0
+    found: Option<freemix.record.MeasuredStart> = .None
+}
+
+/// The movie's part as prints, one for each show frame, letterboxed as the show does it.
+priv fn match_args(path: str, lead_ms: u64, from_ms: u64, s: ShownPictures) -> Vec<str> {
+    let rate = "${s.fps_num}/${s.fps_den}"
+    let height = std.num.max<u64>(18, 320 * s.height / s.width / 2 * 2)
+    let size = "320:${height}"
+    let out: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error"]
+    if from_ms > 0 {
+        out.push("-ss")
+        out.push(match_seconds(from_ms + lead_ms))
+    }
+    let rest: Vec<str> = [
+        "-copyts", "-protocol_whitelist", "file", "-i", "file:${path}", "-map", "0:V:0", "-threads", "2", "-vf"
+        "setpts=PTS-${match_seconds(lead_ms)}/TB,trim=start=${match_seconds(from_ms)}:duration=${match_seconds(MATCH_MS)},fps=${rate}:start_time=${match_seconds(from_ms)},scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black,scale=${freemix.record.PRINT_COLUMNS}:${freemix.record.PRINT_ROWS}:flags=area,format=gray"
+        "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"
+    ]
+    for x in rest { out.push(x.clone()) }
+    out
+}
+
+priv fn match_seconds(ms: u64) -> str {
+    let rest = "${ms % 1000 + 1000}"
+    "${ms / 1000}.${rest[1..]}"
+}
+
+/// Where the movie's first picture lies, by laying `prints` of its part from `from_ms` over what was shown.
+priv fn match_start(shown: ShownPictures, prints: [u8], from_ms: u64, arrival_us: i64) -> Option<freemix.record.MeasuredStart> {
+    let second = shown.fps_den.to_i64() * 1_000_000
+    let num = shown.fps_num.to_i64()
+    let begin = arrival_us + from_ms.to_i64() * 1000
+    if begin < 0 { return .None }
+    let at = begin * num / second
+    let early = freemix.record.MATCH_EARLY_MS * shown.fps_num / shown.fps_den / 1000
+    let late = freemix.record.MATCH_LATE_MS * shown.fps_num / shown.fps_den / 1000
+    let m = freemix.record.match_pictures(shown.prints, shown.first.to_i64(), prints, at, early, late) ?? return .None
+    // The show has a picture from its next frame on, so half a frame is the best guess.
+    .Some(freemix.record.MeasuredStart {
+        start_us: (at + m.lag) * second / num - from_ms.to_i64() * 1000 - second / num / 2, within_us: (m.within * 2 + 1) * second.to_u64() / shown.fps_num / 2
+    })
+}
+
+priv fn match_drop(mut m: DirectMatch) needs { freemix.process.Processes } {
+    if m.child.take() is .Some(id) { let _ = try freemix.process.Processes.abort(id) }
+    m.got = []
+}
+
+/// One turn. `arrival_us` is where the packets' arrival puts the movie, and `known_ms` how much of it is stored.
+priv fn direct_match(mut m: DirectMatch, ffmpeg: str, input: u64, path: str, arrival_us: i64, known_ms: u64, session: str, now_ms: u64)
+    needs { DirectControl, freemix.process.Processes, std.sys.Env, std.sys.Fs } {
+    if m.path != path {
+        match_drop(mut m)
+        m = DirectMatch { path: path.clone() }
+        DirectControl.want(input, true)
+    }
+    if m.found.is_some() || m.tries >= MATCH_TRIES { return }
+    if m.child is .None {
+        if now_ms < m.next_ms { return }
+        // The show has these pictures only some time after they came.
+        let ready = MATCH_MS + freemix.record.MATCH_LATE_MS
+        if known_ms < ready { return }
+        let shown = DirectControl.shown(input)
+        if shown.session != session || shown.prints.is_empty() || shown.fps_num == 0 { return }
+        m.from_ms = known_ms - ready
+        let follower = freemix.record.MovieFollower {}
+        let read = try {
+            let _ = follower.advance(path)?
+            true
+        } catch { _ => false }
+        if !read { return }
+        m.tries += 1
+        m.next_ms = now_ms + if m.tries <= MATCH_SOON_TRIES { MATCH_SOON_MS } else { MATCH_RETRY_MS }
+        m.until_ms = now_ms + MATCH_STALL_MS
+        let spec = freemix.process.ProcSpec { program: ffmpeg.clone(), args: match_args(path, follower.lead_ms, m.from_ms, shown), env: .Some(freemix.live_sink.child_env()), stdin: false, stdout: true }
+        let child: Option<u64> = try freemix.process.Processes.start(spec)
+        m.child = child
+        return
+    }
+    let .Some(id) = m.child else { return }
+    let buf: [u8; 65536] = [0u8; 65536]
+    let closed = false
+    for _ in 0..4 {
+        match (try freemix.process.Processes.read(id, .Stdout, mut buf)) {
+            .Ok(.Moved { bytes }) => m.got.push_bytes(buf[0..bytes]),
+            .Ok(.Blocked) => break,
+            .Ok(.Closed) | .Err(_) => {
+                closed = true
+                break
+            }
+        }
+    }
+    let shown = DirectControl.shown(input)
+    let most = (MATCH_MS * shown.fps_num / shown.fps_den / 1000 + 4) * freemix.record.PRINT_BYTES
+    if !closed && now_ms < m.until_ms && m.got.len() <= most { return }
+    let prints = std.mem.take(mut m.got)
+    match_drop(mut m)
+    if closed && shown.session == session { m.found = match_start(shown, prints, m.from_ms, arrival_us) }
+    if m.found.is_some() || m.tries >= MATCH_TRIES { DirectControl.want(input, false) }
+}

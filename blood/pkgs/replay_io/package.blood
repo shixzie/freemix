@@ -6,6 +6,7 @@ Package {
     deps: [
         Dep { name: "freemix.replay" }
         Dep { name: "freemix.record" }
+        Dep { name: "freemix.persistence" }
         Dep { name: "freemix.live_sink", allow_ffi: true }
     ]
     test_deps: [

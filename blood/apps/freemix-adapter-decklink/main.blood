@@ -1,0 +1,337 @@
+namespace freemix_adapter_decklink
+
+// The daemon starts one of these for each connector. FFmpeg owns the card in a
+// process below this one, so a driver that hangs takes neither the show nor
+// the other connectors with it.
+
+priv const USAGE: str = "usage: freemix-adapter-decklink [--ffmpeg FILE] list
+       freemix-adapter-decklink [--ffmpeg FILE] freemix-device-bridge 1"
+priv const ASK_NS: u64 = 5_000_000_000
+priv const SETTLE_NS: u64 = 400_000_000
+priv const WAITING: u64 = 4
+priv const BLOCK: u64 = 262_144
+
+priv fn unfit(why: freemix.io.BridgeRefusal) -> freemix.adapter.AdapterEnd { .Refused(why) }
+
+/// Runs FFmpeg to its end for one answer: everything it printed on stdout, then on stderr.
+priv fn ask(ffmpeg: str, args: [str]) -> str needs { freemix.process.Processes, std.sys.Clock } fails { freemix.adapter.AdapterEnd } {
+    let child = freemix.process.Processes.start(freemix.process.ProcSpec { program: ffmpeg.clone(), args: args.to_vec(), stdout: true }) catch {
+        _ => fail unfit(.Driver)
+    }
+    let until = std.sys.Clock.now() + ASK_NS
+    let out: Vec<u8> = []
+    let good = false
+    let block: Vec<u8> = Vec.filled(4096, 0u8)
+    while std.sys.Clock.now() < until {
+        let _ = try freemix.process.Processes.wait(child, false, 50)
+        let ended = (try freemix.process.Processes.poll_once(child)) is .Ok(s) && s.phase is .Exited { .. }
+        while (try freemix.process.Processes.read(child, .Stdout, mut block)) is .Ok(.Moved { bytes }) {
+            if bytes == 0 || out.len() > 262_144 { break }
+            out.push_bytes(block[0..bytes])
+        }
+        if ended { good = true; break }
+    }
+    if (try freemix.process.Processes.stderr(child)) is .Ok(tail) { out.push('\n'); out.push_bytes(tail.bytes) }
+    let _ = try freemix.process.Processes.abort(child)
+    if !good { fail unfit(.Driver) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn ask_cards(ffmpeg: str, output: bool) -> Vec<Card> needs { freemix.process.Processes, std.sys.Clock } fails { freemix.adapter.AdapterEnd } {
+    if !knows_decklink(ask(ffmpeg, ["-hide_banner", "-devices"])?, output) { fail unfit(.Driver) }
+    let text = ask(ffmpeg, ["-hide_banner", if output { "-sinks" } else { "-sources" }, "decklink"])?
+    let found = cards(text)
+    if found.is_empty() && refusal_of(text) == .Driver { fail unfit(.Driver) }
+    found
+}
+
+priv fn ask_modes(ffmpeg: str, card: Card, output: bool) -> Vec<CardMode> needs { freemix.process.Processes, std.sys.Clock } fails { freemix.adapter.AdapterEnd } {
+    let text = if output {
+        ask(ffmpeg, ["-hide_banner", "-nostdin", "-f", "lavfi", "-i", "color=s=1920x1080:r=25:d=1", "-c:v", "wrapped_avframe", "-pix_fmt", "uyvy422",
+            "-f", "decklink", "-list_formats", "1", card.name.clone()])?
+    } else { ask(ffmpeg, ["-hide_banner", "-nostdin", "-f", "decklink", "-list_formats", "1", "-i", card.name.clone()])? }
+    let modes = card_modes(text)
+    if modes.is_empty() { fail unfit(refusal_of(text)) }
+    modes
+}
+
+priv struct Job {
+    ffmpeg: str
+    core: freemix.adapter.AdapterCore = freemix.adapter.AdapterCore {}
+    output: bool = false
+    card: Option<Card> = .None
+    key_card: Option<Card> = .None
+    input: str = ""
+    modes: Vec<CardMode> = []
+    child: Option<u64> = .None
+    started_ns: u64 = 0
+    looked_ns: u64 = 0
+    // Capture.
+    block: Vec<u8> = []
+    filling: Vec<u8> = []
+    ready: Vec<Vec<u8>> = []
+    heard: Vec<u8> = []
+    count: u64 = 0
+    /// What FFmpeg said last; it says nothing as long as all is well.
+    connected: bool = true
+    // Playout: the first one is being written.
+    queue: Vec<freemix.io.BridgeMedia> = []
+    picture_at: u64 = 0
+    sound: Vec<u8> = []
+    sound_at: u64 = 0
+    last: Option<u64> = .None
+}
+
+priv fn Job.look(mut j: Job, direction: freemix.io.BridgeDirection, key: str) needs { freemix.process.Processes, std.sys.Clock } fails { freemix.adapter.AdapterEnd } {
+    j.output = direction == .Output
+    let names = key.split("/")
+    if names.len() != 2 { fail unfit(.Identity) }
+    let .Some(plug) = connector(names[1], j.output) else { fail unfit(.Identity) }
+    let all = ask_cards(j.ffmpeg, j.output)?
+    let .Some(card) = find_card(all, names[0]) else { fail unfit(.Missing) }
+    let alphas: Vec<freemix.io.BridgeAlpha> = [.Opaque]
+    match plug {
+        .Input(name) => j.input = name,
+        .Fill => (),
+        .Keyed(other) => {
+            let .Some(second) = find_card(all, other) else { fail unfit(.Missing) }
+            if second.name == card.name { fail unfit(.Identity) }
+            j.key_card = .Some(second)
+            alphas = [.Straight, .Premultiplied]
+        },
+    }
+    j.modes = ask_modes(j.ffmpeg, card, j.output)?
+    let modes: Vec<freemix.io.BridgeMode> = []
+    for m in j.modes { modes.push(m.mode) }
+    j.core.describe(freemix.io.BridgeCaps { direction, key: key.clone(), adapter: "freemix-adapter-decklink 1 (FFmpeg)", model: card.words.clone(), modes: move modes,
+        pixels: [.Bgra8, .Rgba8, .Nv12], channels: [2, 8, 16], references: [.Internal], alphas: move alphas, queue: 4 })?
+    j.card = .Some(card)
+}
+
+priv fn Job.open(mut j: Job, c: freemix.io.BridgeConfig, now: u64) needs { freemix.process.Processes } fails { freemix.adapter.AdapterEnd } {
+    let .Some(card) = j.card.clone() else { fail unfit(.Device) }
+    let code = ""
+    for m in j.modes { if m.mode == c.mode { code = m.code.clone() } }
+    if code.is_empty() { fail unfit(.Mode) }
+    let bytes = freemix.io.bridge_picture_bytes(c)
+    j.block = Vec.filled(std.num.min<u64>(bytes, BLOCK), 0u8)
+    let args = if j.output { playout_command(card, j.key_card.clone(), c) } else { capture_command(card, j.input, code, c) }
+    let extra: freemix.process.ExtraPipe = if c.channels == 0 { .Off } else if j.output { .ToChild } else { .FromChild }
+    j.child = .Some(freemix.process.Processes.start(freemix.process.ProcSpec { program: j.ffmpeg.clone(), args: move args, stdin: j.output, stdout: !j.output,
+        stdin_bytes: std.num.min<u64>(bytes, 1_048_576), stdout_bytes: std.num.min<u64>(bytes, 1_048_576), extra }) catch { _ => fail unfit(.Driver) })
+    j.started_ns = now
+}
+
+priv fn Job.close(mut j: Job) needs { freemix.process.Processes, std.sys.Clock } {
+    let .Some(child) = j.child.take() else { return }
+    // The end of its input makes FFmpeg stop the card in order.
+    let _ = try freemix.process.Processes.stop(child, freemix.process.StopPolicy { drain_ms: 400, terminate_ms: 200 })
+    let until = std.sys.Clock.now() + 700_000_000
+    while std.sys.Clock.now() < until {
+        if (try freemix.process.Processes.poll_once(child)) is .Ok(s) && s.phase is .Exited { .. } { break }
+        let _ = try freemix.process.Processes.wait(child, false, 20)
+        let _ = try freemix.process.Processes.close(child, .Stdout)
+    }
+    let _ = try freemix.process.Processes.abort(child)
+}
+
+priv fn Job.watch(mut j: Job, child: u64, now: u64) needs { freemix.process.Processes, std.sys.Stdio } fails { freemix.adapter.AdapterEnd } {
+    if now < j.looked_ns + 100_000_000 { return }
+    j.looked_ns = now
+    let state = freemix.process.Processes.poll_once(child) catch { _ => fail unfit(.Device) }
+    let text = ""
+    if (try freemix.process.Processes.stderr(child)) is .Ok(tail) { text = std.text.from_utf8_lossy(tail.bytes) }
+    if state.phase is .Exited { .. } {
+        for line in text.split("\n") { if !line.trim().is_empty() { std.sys.Stdio.eprintln("ffmpeg: ${line.trim()}") } }
+        fail unfit(refusal_of(text))
+    }
+    if j.output {
+        j.core.status.signal = true
+        // FFmpeg only says that it is ready by failing or not.
+        if j.core.peer.phase == .Opening && now >= j.started_ns + SETTLE_NS { j.core.opened(now)? }
+    } else {
+        j.connected = signal_after(text, j.connected)
+        j.core.status.signal = j.count > 0 && j.connected
+    }
+}
+
+/// Samples of sound that belong to this frame, times the bytes of one.
+priv fn sound_bytes(c: freemix.io.BridgeConfig, frame: u64) -> u64 fails { freemix.adapter.AdapterEnd } {
+    let (_, n) = freemix.io.bridge_samples(c.mode.rate, frame) catch { _ => fail unfit(.Device) }
+    n * c.channels * 4
+}
+
+priv fn Job.capture(mut j: Job, child: u64, c: freemix.io.BridgeConfig, now: u64) -> bool needs { freemix.process.Processes } fails { freemix.adapter.AdapterEnd } {
+    let moved = false
+    let whole = freemix.io.bridge_picture_bytes(c)
+    let most = std.num.min<u64>(whole - j.filling.len(), j.block.len())
+    if (try freemix.process.Processes.read(child, .Stdout, mut j.block[0..most])) is .Ok(.Moved { bytes }) {
+        j.filling.push_bytes(j.block[0..bytes])
+        moved = bytes > 0
+        if j.filling.len() == whole {
+            let full: Vec<u8> = Vec.with_capacity(whole)
+            std.mem.swap(mut full, mut j.filling)
+            j.ready.push(move full)
+            if j.core.peer.phase == .Opening { j.core.opened(now)? }
+        }
+    }
+    if c.channels > 0 {
+        if (try freemix.process.Processes.read(child, .Extra, mut j.block)) is .Ok(.Moved { bytes }) {
+            j.heard.push_bytes(j.block[0..bytes])
+            moved = moved || bytes > 0
+        }
+    }
+    while !j.ready.is_empty() {
+        let need = sound_bytes(c, j.count)?
+        // Sound that never comes may not hold the pictures up for ever.
+        if j.heard.len() < need {
+            if j.ready.len() <= WAITING { break }
+            while j.heard.len() < need { j.heard.push(0) }
+        }
+        let sound: Vec<f32> = Vec.with_capacity(need / 4)
+        for i in 0..need / 4 {
+            let v = std.f32.from_bits(std.bytes.load_u32_le(j.heard, i * 4))
+            sound.push(if std.f32.is_finite(v) { v } else { 0.0 })
+        }
+        j.heard.consume(need)
+        let .Some(picture) = j.ready.try_remove(0) else { break }
+        // Without a signal the card sends black, which is not a picture of the show.
+        if j.connected { let _ = j.core.capture(freemix.io.BridgeMedia { frame: j.count, picture, sound: move sound, timecode: .None })? }
+        j.count += 1
+    }
+    moved
+}
+
+priv fn Job.take(mut j: Job, move m: freemix.io.BridgeMedia, c: freemix.io.BridgeConfig) fails { freemix.adapter.AdapterEnd } {
+    // The card counts frames, not their numbers. If the show left some out and nothing waits, this picture stands in for them, so that
+    // the card does not run dry; if something waits, the card is the slower one and the loss is what keeps up with it.
+    if j.last is .Some(old) && m.frame > old + 1 && j.queue.is_empty() {
+        for f in old + 1..std.num.min<u64>(m.frame, old + 1 + c.queue) {
+            let silent: Vec<f32> = Vec.filled(sound_bytes(c, f)? / 4, 0.0f32)
+            j.queue.push(freemix.io.BridgeMedia { frame: f, picture: m.picture.clone(), sound: move silent, timecode: .None })
+        }
+    }
+    j.last = .Some(m.frame)
+    j.queue.push(move m)
+}
+
+priv fn Job.playout(mut j: Job, child: u64) -> bool needs { freemix.process.Processes } fails { freemix.adapter.AdapterEnd } {
+    if j.queue.is_empty() { return false }
+    let moved = false
+    if j.picture_at == 0 && j.sound_at == 0 && j.sound.is_empty() {
+        for v in j.queue[0].sound { j.sound.push_u32_le(std.f32.to_bits(v)) }
+    }
+    if j.picture_at < j.queue[0].picture.len() {
+        if (try freemix.process.Processes.write(child, .Stdin, j.queue[0].picture[j.picture_at..])) is .Ok(.Moved { bytes }) {
+            j.picture_at += bytes
+            moved = bytes > 0
+        }
+    }
+    if j.sound_at < j.sound.len() {
+        if (try freemix.process.Processes.write(child, .Extra, j.sound[j.sound_at..])) is .Ok(.Moved { bytes }) {
+            j.sound_at += bytes
+            moved = moved || bytes > 0
+        }
+    }
+    if j.picture_at < j.queue[0].picture.len() || j.sound_at < j.sound.len() { return moved }
+    // FFmpeg takes a picture only when the card has room, so this follows the card's clock. When the light leaves the connector nobody says.
+    j.core.finished(j.queue[0].frame, true)
+    let _ = j.queue.try_remove(0)
+    j.picture_at = 0
+    j.sound = []
+    j.sound_at = 0
+    true
+}
+
+priv fn Job.run(mut j: Job) needs { freemix.devices.PipewireSys, freemix.process.Processes, std.sys.Clock, std.sys.Stdio } fails { freemix.adapter.AdapterEnd } {
+    let busy = false
+    while true {
+        let rows = freemix.adapter.adapter_rows(j.core)
+        let working = j.child.is_some()
+        freemix.devices.pipewire_wait(mut rows, if busy { 0 } else if working { 2 } else { 100 }) catch { _ => fail unfit(.Device) }
+        if rows[1].closed { fail .Done }
+        let now = std.sys.Clock.now()
+        busy = false
+        let tasks = j.core.tasks(now)?
+        while tasks.try_remove(0) is .Some(task) {
+            busy = true
+            match move task {
+                .Look { direction, key } => j.look(direction, key)?,
+                .Open(config) => j.open(config, now)?,
+                .Show(m) => if j.core.config is .Some(c) { j.take(move m, c)? },
+                .Close => {
+                    j.close()
+                    j.core.stopped()?
+                    fail .Done
+                },
+            }
+        }
+        if j.child is .Some(child) && j.core.config is .Some(c) {
+            for _ in 0..32 {
+                let moved = if j.output { j.playout(child)? } else { j.capture(child, c, now)? }
+                if !moved { break }
+                busy = true
+            }
+            j.watch(child, now)?
+        }
+        j.core.report(now)?
+        j.core.flush()?
+    }
+}
+
+priv fn serve(ffmpeg: str) -> u8 needs { freemix.devices.PipewireSys, freemix.process.Processes, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    freemix.adapter.adapter_pipes()
+    let j = Job { ffmpeg: ffmpeg.clone() }
+    let result = try j.run()
+    j.close()
+    j.core.leave(if result is .Err(e) { e } else { .Done })
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${line}\n")) }
+
+priv fn list(ffmpeg: str) -> u8 needs { freemix.process.Processes, std.sys.Clock, std.sys.Stdio } {
+    let some = false
+    for output in [false, true] {
+        let result = try ask_cards(ffmpeg, output)
+        let found: Vec<Card> = match result {
+            .Ok(all) => all,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("adapter: ${e.word()}: ${ffmpeg} has no DeckLink device, or the DeckLink driver is not installed")
+                return e.code()
+            },
+        }
+        for card in found {
+            some = true
+            let name = "${grant_name(card.name)}/${if output { "out" } else { "in" }}"
+            say("${name}: ${card.words}")
+            let modes: Vec<CardMode> = match (try ask_modes(ffmpeg, card, output)) { .Ok(m) => m, .Err(_) => [] }
+            for m in modes {
+                if m.mode.scan != .Progressive { continue }
+                let rate = if m.mode.rate.den == 1 { "${m.mode.rate.num}" } else { "${m.mode.rate.num}/${m.mode.rate.den}" }
+                say("  ${name},${m.mode.width}x${m.mode.height}@${rate}:bgra:audio=2")
+            }
+        }
+    }
+    if some { 0 } else { 5 }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--version" { return freemix.adapter.adapter_version("freemix-adapter-decklink") }
+    let ffmpeg = "ffmpeg"
+    let from = 0u64
+    if args.len() > 2 && args[0] == "--ffmpeg" { ffmpeg = args[1].clone(); from = 2 }
+    let rest = args[from..].to_vec()
+    provide { freemix.devices.PipewireSys, std.os.Libc, std.sys.ProcSys } {
+        provide { freemix.process.Processes.Posix } {
+            if rest.len() == 1 && rest[0] == "list" { return list(ffmpeg) }
+            if rest.len() == 2 && rest[0] == "freemix-device-bridge" {
+                if rest[1] == "${freemix.io.BRIDGE_VERSION}" { return serve(ffmpeg) }
+                std.sys.Stdio.eprintln("adapter: version")
+                return 7
+            }
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        }
+    }
+}

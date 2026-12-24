@@ -52,7 +52,8 @@ priv struct KitNet {
     lookups: Map<u64, KitLookup> = Map.new()
 }
 
-pub layer WebkitRig: freemix.browser.WebkitEngine, freemix.browser.WebkitNet, freemix.browser.WebkitHost
+/// `hosts` are the names that may be looked up.
+pub layer WebkitRig(hosts: Vec<str>): freemix.browser.WebkitEngine, freemix.browser.WebkitNet, freemix.browser.WebkitHost
     needs { std.Unsafe, WebkitSys, std.os.Libc, std.sys.Clock } {
     let net: std.sync.Mutex<KitNet> = net_start()
     let kit: std.sync.Mutex<KitState> = kit_start()
@@ -78,6 +79,7 @@ pub layer WebkitRig: freemix.browser.WebkitEngine, freemix.browser.WebkitNet, fr
 
     fn accept() -> Option<u64> { net.with { mut n => net_accept(mut n) } }
     fn resolve(host: str) -> Option<u64> {
+        if !freemix.browser.browser_may_look_up(hosts, host) { return .None }
         let now = now_ms()
         net.with { mut n => net_resolve(mut n, host, now) }
     }

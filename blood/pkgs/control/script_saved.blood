@@ -8,8 +8,7 @@ namespace freemix.control
 
 /// A shorter `wait` is over before the disk has the run.
 priv const MIN_SAVED_WAIT_SECONDS: u64 = 1
-/// Lines wait this long for company, unless there are many.
-priv const SCRIPT_LOG_GATHER_FRAMES: u64 = 30
+/// As many lines do not wait for more.
 priv const SCRIPT_LOG_GATHER_LINES: u64 = 48
 priv const SAVED_RUNS_HEAD: str = "freemix-script-runs 1\n"
 
@@ -82,13 +81,19 @@ priv fn decode_saved_runs(bytes: Vec<u8>) -> Vec<SavedModuleRun> {
     out
 }
 
+/// Half a second of frames.
+priv fn script_log_gather(core: ControlCore) -> u64 {
+    let rate = core.project_template.settings.frame_rate
+    std.num.max(rate.num / std.num.max(rate.den * 2, 1u64), 1u64)
+}
+
 /// What there is to write after this frame. It copies the memory of at most
 /// one run, so eight at once do not add up on one frame. `last` takes the
 /// lines of the log however few they are.
 pub fn ControlCore.script_disk_work(mut core: ControlCore, last: bool = false) -> Option<ScriptDiskWork> {
     if core.bundle_root.is_none() { return .None }
     save_module_runs(mut core)
-    let out = ScriptDiskWork { log: core.script_log.unsaved(mut core.script_saves, core.now_frame, last), runs: .None }
+    let out = ScriptDiskWork { log: core.script_log.unsaved(mut core.script_saves, core.now_frame, script_log_gather(core), last), runs: .None }
     if core.script_saves.changed {
         core.script_saves.changed = false
         out.runs = .Some(core.script_saves.runs.clone())

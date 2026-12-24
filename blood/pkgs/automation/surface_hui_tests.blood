@@ -1,0 +1,154 @@
+namespace freemix.automation
+
+// HUI against the bytes of "MACKIE HUI MIDI protocol" (theageman, 2010). No
+// unit and no DAW was connected. tools/e2e/hui_reference.sh holds the two
+// transcripts below against a software HUI of another project.
+
+/// A line each: the answer to a ping; fader 3 touched, at the top, let go;
+/// Mute 2 down and up; knob 1 two to the right, knob 3 one to the left; jog
+/// one back; Play down and up; Punch In down and up.
+priv const HUI_FROM_SURFACE: str = "90 00 7F|B0 0F 02 B0 2F 40|B0 02 7F B0 22 7F|B0 0F 02 B0 2F 00|B0 0F 01 B0 2F 42|B0 0F 01 B0 2F 02|B0 40 42|B0 42 01|B0 0D 01|B0 0F 0E B0 2F 44|B0 0F 0E B0 2F 04|B0 0F 10 B0 2F 42|B0 0F 10 B0 2F 02"
+
+/// A ping, then what a show of two inputs puts on the profile: strip 1 on air
+/// at the bottom, strip 2 in Preview at the top and muted, recording.
+priv const HUI_TO_SURFACE: str = "90 00 00 B0 00 00 B0 20 00 B0 01 7F B0 21 7F B0 0C 01 B0 2C 42 B0 0C 00 B0 2C 47 B0 0C 01 B0 2C 41 B0 0C 0E B0 2C 45 B0 10 29 B0 11 09 F0 00 00 66 05 00 10 00 43 61 31 32 F7 F0 00 00 66 05 00 10 01 49 6E 20 32 F7"
+
+priv fn hui_hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for word in text.replace("|", " ").split(" ") {
+        let byte: u8 = 0
+        for i in 0..word.len() { byte = byte * 16 + (if word.byte(i) >= 'A' { word.byte(i) - 'A' + 10 } else { word.byte(i) - '0' }) }
+        out.push(byte)
+    }
+    out
+}
+
+priv fn hui_view() -> SurfaceView {
+    let view = pf_view(-60_000)
+    view.recording = true
+    for i in 0..view.levels.len() {
+        if view.levels[i].target == pf_strip(2) { view.levels[i] = SurfaceLevel { target: pf_strip(2), gain_millidb: 12_000, muted: true } }
+    }
+    view
+}
+
+test "surface HUI: the documented transcript of a surface moves strips, auxes, mutes, jog and the replay deck" {
+    let plan = pf_use(.Hui, 8, true)?.plan()?
+    let desk = SurfaceDesk.new(plan.layout)?
+    let knobs = SurfaceKnobs.new(plan)
+    let wheels = SurfaceWheels.new(plan)
+    let hui = HuiLink.new()
+    let view = pf_view(-60_000)
+    hui.connection(.Some(1))
+    desk.connection(0, .Some(1), 0)
+    knobs.connection(0, .Some(1))
+    wheels.connection(0, .Some(1))
+    let _ = desk.orders(view, 0, false)
+    let _ = knobs.orders(plan.layout, view, 0, false, 8)
+    // Byte by byte: a pair may be cut anywhere.
+    let heard: Vec<u8> = []
+    for byte in hui_hex(HUI_FROM_SURFACE) { for b in hui.receive([byte], 10) { heard.push(b) } }
+    assert heard == [0x90u8, 16, 127, 0xE2, 127, 127, 0x90, 16, 0, 0x90, 10, 127, 0x90, 10, 0, 0xB0, 16, 0x02, 0xB0, 18, 0x41, 0xB0, 60, 0x41,
+        0x90, 116, 127, 0x90, 116, 0, 0x91, 2, 127, 0x91, 2, 0].to_vec()
+    assert hui.present(10) == .Some(1)
+    desk.receive(0, 1, heard.view_of(), 10)
+    knobs.receive(0, 1, heard.view_of(), 10)
+    wheels.receive(0, 1, heard.view_of(), 10)
+    view.frame = 2
+    let orders = desk.orders(view, 20, false)
+    assert orders.any({ o => o.command == .Gain { target: pf_strip(3), gain_millidb: 12_000 } })
+    assert orders.any({ o => o.command == .Mute { target: pf_strip(2), muted: true } })
+    let turns = knobs.orders(plan.layout, view, 20, false, 8)
+    assert turns.len() == 2 && turns[0].command == .Gain { target: .Aux(1), gain_millidb: 1_000 } && turns[1].command == .Gain { target: .Aux(3), gain_millidb: -500 }
+    assert wheels.stats().events == 1
+    // Play and Punch In have their work only with the operator role.
+    assert plan.layout.buttons.any({ b => b.control == .MidiNote { channel: MidiChannel { index: 1 }, note: 2 } && b.action is .Replay(_) })
+    let mixing = pf_use(.Hui, 8, false)?.plan()?
+    assert mixing.wheels.is_empty() && !mixing.uses_replay()
+}
+
+test "surface HUI: faders, lights, knob lights and names go out as the documented bytes, each button with its zone" {
+    let plan = pf_use(.Hui, 2)?.plan()?
+    let desk = SurfaceDesk.new(plan.layout)?
+    let screens = SurfaceScreens.new(plan)
+    let hui = HuiLink.new()
+    let view = hui_view()
+    hui.connection(.Some(1))
+    desk.connection(0, .Some(1), 0)
+    screens.connection(0, .Some(1))
+    let _ = screens.wants_names(0)
+    screens.name([.Some("Cámara Ñ 12"), .Some("字幕")], 0)
+    let sent: Vec<Vec<u8>> = [(hui.ping(0) ?? [0u8; 3]).to_vec()]
+    for turn in 0..12u64 {
+        let _ = desk.orders(view, turn * 300, false)
+        for m in desk.feedback(view, turn * 300) { sent.push(hui_bytes(m.bytes.view_of())) }
+        for m in screens.feedback(view, turn * 300) { sent.push(hui_bytes(m.bytes.view_of())) }
+    }
+    let all: Vec<u8> = []
+    for bytes in sent {
+        assert !bytes.is_empty()
+        for b in bytes { all.push(b) }
+    }
+    // Each whole message of the transcript was sent, and the first is the ping.
+    let want = hui_hex(HUI_TO_SURFACE)
+    assert sent[0] == [0x90u8, 0, 0].to_vec()
+    let at: u64 = 3
+    while at < want.len() {
+        let size: u64 = if want[at] == 0xF0 { 13 } else if want[at + 1] >= 0x10 && want[at + 1] < 0x20 { 3 } else { 6 }
+        let one: Vec<u8> = want[at..at + size].to_vec()
+        assert sent.contains(one)
+        at += size
+    }
+    // An end leaves the lights and names dark, and moves no motor.
+    for m in desk.dark() { let b = hui_bytes(m.bytes.view_of()); assert b.len() == 6 && b[1] == 0x0C && b[5] < 8 }
+    let blank = screens.dark().map({ m => hui_bytes(m.bytes.view_of()) })
+    assert blank.contains([0xF0u8, 0, 0, 0x66, 5, 0, 0x10, 7, 32, 32, 32, 32, 0xF7].to_vec()) && blank.len() == 8 + 7
+}
+
+test "surface HUI: a ping goes out every second, and a surface that does not answer or starts over is told everything again" {
+    let hui = HuiLink.new()
+    assert hui.ping(0).is_none() && hui.present(0).is_none()
+    hui.connection(.Some(4))
+    assert hui.ping(100) == .Some([0x90u8, 0, 0]) && hui.ping(1_099).is_none() && hui.present(1_099).is_none()
+    // Its own ping sent back is no answer.
+    assert hui.receive([0x90u8, 0, 0], 1_100).is_empty() && hui.present(1_100).is_none()
+    assert hui.receive([0x90u8, 0, 0x7F], 1_100).is_empty() && hui.present(1_100) == .Some(4) && hui.ping(1_100).is_some()
+    assert hui.present(4_599) == .Some(4) && hui.present(4_600).is_none()
+    let _ = hui.receive([0x90u8, 0, 0x7F], 5_000)
+    assert hui.present(5_000) == .Some(4)
+    // Switched off and on again between two reads, with its answer.
+    assert hui.receive([0xFFu8, 0x90, 0, 0x7F], 5_100).is_empty() && hui.present(5_100).is_none() && hui.present(5_100) == .Some(4) && hui.ping(5_100).is_some()
+    // Nothing of an old connection is left: neither a zone nor half a position.
+    let _ = hui.receive([0xB0u8, 0x0F, 1, 0xB0, 0, 5], 5_200)
+    hui.connection(.Some(5))
+    assert hui.present(5_200).is_none() && hui.receive([0xB0u8, 0x2F, 0x42, 0xB0, 0x20, 5], 5_200).is_empty()
+}
+
+test "surface HUI: any bytes give whole messages, and every button and light has one number" (seed: u64, mut t: std.Tape) {
+    let hui = HuiLink.new()
+    hui.connection(.Some(1))
+    let bytes: Vec<u8> = []
+    for _ in 0..200 { bytes.push(if t.int_span(0, 3) == 0 { 0xB0 } else { t.int_span(0, 255).to_u8() }) }
+    let heard = hui.receive(bytes.view_of(), 1)
+    assert heard.len() % 3 == 0
+    for i in 0..heard.len() { assert (heard[i] >= 0x80) == (i % 3 == 0) }
+    for zone in 0..HUI_ZONES { for port in 0..8u8 {
+        let light = hui_bytes(hui_note(zone, port, true))
+        assert light == [0xB0u8, 0x0C, zone, 0xB0, 0x2C, 0x40 | port].to_vec()
+        // The button of the same number comes back as the same note.
+        let _ = hui.receive([0xB0u8, 0x0F, zone], 2)
+        assert hui.receive([0xB0u8, 0x2F, 0x40 | port], 2) == hui_note(zone, port, true).to_vec()
+    } }
+    for other in [[0x9Fu8, 1, 127], [0x91, 127, 127], [0xE8, 1, 1], [0xB0, 7, 1], [0xB1, 48, 1], [0xD0, 1, 0]] { assert hui_bytes(other).is_empty() }
+}
+
+test "surface HUI: only a MIDI device can be one, and its displays are its own" {
+    let text = pf_use(.Hui, 2)?.text().replace("\": ", "\":")
+    assert text.contains("\"hui\":true") && text.contains("\"midi\":\"Desk\"")
+    assert SurfaceDocument.read(text)?.plan()?.layout.devices[0].hui
+    assert (try parse_surface_plan(text.replace("\"hui\":true", "\"hui\":false"))).is_err()
+    assert (try parse_surface_plan(text.replace("\"midi\":\"Desk\"", "\"osc\":\"127.0.0.1:9000\""))).is_err()
+    let changed = pf_use(.Hui, 2)?
+    changed.device("desk", "Desk 2", "operator")?
+    assert changed.plan()?.layout.devices[0].hui
+}

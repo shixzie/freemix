@@ -1,0 +1,261 @@
+namespace freemix.live_audio
+
+// Processing on the project's own buses. A bus with a rack, and every bus that
+// it feeds, is mixed for itself, once for each mix-minus that an output takes
+// from it. All other buses stay a gain on Program (`project_buses.blood`), and
+// a show without such racks runs none of this.
+//
+//   sum of the buses that feed it --> rack --> fader --> the buses it feeds
+//
+// A rack that comes, changes or goes is swapped as on Master: the new one
+// settles unheard and is faded in over one block.
+
+priv const DRY: u64 = 0xFFFF_FFFF
+
+/// The rack of one bus in one mix.
+priv struct ProjectRack {
+    bus: u64
+    minus: Option<Exclusion>
+    processor: Processor
+    dsp: freemix.model.StripDsp
+    change: Option<RackChange> = .None
+    spare: Vec<f32> = []
+}
+
+priv struct ProjectStage {
+    racks: Vec<ProjectRack> = []
+    /// The racks of the show at the last tick.
+    known: Vec<(u64, freemix.model.StripDsp)> = []
+    /// The first tick takes every rack as it is.
+    primed: bool = false
+    /// What `slots`, `mixes` and `sound` were made for; 0 is nothing.
+    plan: u64 = 0
+    /// Where a node of the graph has its sound, or `DRY`.
+    slots: Vec<u64> = []
+    count: u64 = 0
+    /// The mixes that outputs take from these buses.
+    mixes: Vec<u64> = []
+    /// One block for each mix and slot.
+    sound: Vec<f32> = []
+    /// Faders and scalar gains of the last block, by node.
+    fader: Vec<f64> = []
+    gain: Vec<f64> = []
+}
+
+/// Settles what a rack plays now. Shared with Master and the aux buses.
+priv fn play_rack(mut processor: Processor, mut waiting: Option<RackChange>, mut spare: [f32], mut block: [f32], mut scratch: [f32]) fails { RenderError } {
+    let .Some(change) = waiting.take() else { return process(mut processor, mut block, mut scratch)? }
+    let n = block.len()
+    for i in 0..n { spare[i] = block[i] }
+    process(mut change.old, mut spare[0..n], mut scratch)?
+    process(mut processor, mut block, mut scratch)?
+    if change.wait > 0 {
+        for i in 0..n { block[i] = spare[i] }
+        change.wait = change.wait.saturating_sub(n / 2)
+        waiting = .Some(move change)
+        return
+    }
+    let frames = n / 2
+    for f in 0..frames {
+        let t = (f + 1).to_f32() / frames.to_f32()
+        block[2*f] = spare[2*f] + (block[2*f] - spare[2*f]) * t
+        block[2*f+1] = spare[2*f+1] + (block[2*f+1] - spare[2*f+1]) * t
+    }
+}
+
+priv fn rack_of(rows: [(u64, freemix.model.StripDsp)], bus: u64) -> Option<freemix.model.StripDsp> {
+    for row in rows { if row.0 == bus { return .Some(row.1.clone()) } }
+    .None
+}
+
+priv fn stage_mark(seed: u64, value: u64) -> u64 { (seed ^ value).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(23) }
+
+/// Whether there is anything to do, and a number that changes with the plan.
+priv fn stage_wanted(a: LiveAudio, show: freemix.engine.ShowState) -> u64 {
+    let mark: u64 = 0xCBF2_9CE4_8422_2325
+    let any = false
+    for row in show.buses { if row.dsp.is_some() { any = true; mark = stage_mark(mark, row.bus.value) } }
+    for rack in a.stage.racks { any = true; mark = stage_mark(mark, rack.bus) }
+    if !any { return 0 }
+    for d in a.destinations { if d.project_bus is .Some(node) { mark = stage_mark(stage_mark(mark, node + 1), d.mix) } }
+    for mix in a.mixes { if mix.minus is .Some(x) { mark = stage_mark(stage_mark(mark, x.input.value), x.channels) } }
+    if mark == 0 { 1 } else { mark }
+}
+
+/// Which nodes need sound of their own: those behind a rack on the way to an output.
+priv fn plan_stage(mut a: LiveAudio, show: freemix.engine.ShowState, plan: u64) {
+    let nodes = a.project.order.len()
+    let wet = Vec.filled(nodes, false)
+    let asked = Vec.filled(nodes, false)
+    for row in show.buses { if row.dsp.is_some() && a.project.index.lookup(row.bus.value) is .Some(node) { wet[node] = true } }
+    for rack in a.stage.racks { if a.project.index.lookup(rack.bus) is .Some(node) { wet[node] = true } }
+    for node in a.project.order { if wet[node] { for j in a.project.starts[node]..a.project.starts[node + 1] { wet[a.project.edges[j]] = true } } }
+    a.stage.mixes = []
+    for d in a.destinations {
+        let .Some(node) = d.project_bus else { continue }
+        if !wet[node] { continue }
+        asked[node] = true
+        if !a.stage.mixes.contains(d.mix) { a.stage.mixes.push(d.mix) }
+    }
+    for k in 0..nodes {
+        let node = a.project.order[nodes - 1 - k]
+        for j in a.project.starts[node]..a.project.starts[node + 1] { if asked[a.project.edges[j]] { asked[node] = true } }
+    }
+    a.stage.slots = Vec.filled(nodes, DRY)
+    a.stage.count = 0
+    for node in 0..nodes {
+        if !wet[node] || !asked[node] { continue }
+        a.stage.slots[node] = a.stage.count
+        a.stage.count += 1
+    }
+    a.stage.sound = zeros(a.stage.mixes.len() * a.stage.count * a.block.len())
+    if a.stage.fader.len() != nodes {
+        a.stage.fader = []
+        a.stage.gain = []
+    }
+    a.stage.plan = plan
+}
+
+/// Before a tick. Allocates only when a rack or the plan changed.
+priv fn fit_stage(mut a: LiveAudio, show: freemix.engine.ShowState) fails { RenderError } {
+    let plan = stage_wanted(a, show)
+    if plan == 0 {
+        a.stage.primed = true
+        if a.stage.plan != 0 { a.stage = ProjectStage { primed: true } }
+        if !a.stage.known.is_empty() { a.stage.known = [] }
+        return
+    }
+    let racks: u64 = 0
+    for row in show.buses { if row.dsp.is_some() { racks += 1 } }
+    if racks > freemix.model.MAX_AUDIO_BUS_RACKS { fail RenderError.Controls }
+    if plan != a.stage.plan { plan_stage(mut a, show, plan) }
+    // A rack for every bus that has one, in every mix that is taken from it.
+    for row in show.buses {
+        let .Some(dsp) = row.dsp else { continue }
+        let .Some(node) = a.project.index.lookup(row.bus.value) else { fail RenderError.Routing }
+        if a.stage.slots[node] == DRY { continue }
+        for m in 0..a.stage.mixes.len() {
+            let minus = a.mixes[a.stage.mixes[m]].minus
+            if (a.stage.racks.any { r => r.bus == row.bus.value && r.minus == minus }) { continue }
+            // Only a rack that was not there a tick ago has to be faded in.
+            let first = if !a.stage.primed { dsp.clone() } else { rack_of(a.stage.known, row.bus.value) ?? freemix.model.StripDsp {} }
+            a.stage.racks.push(ProjectRack { bus: row.bus.value, minus, processor: prepare(first, freemix.model.PluginChain {})?, dsp: first })
+        }
+    }
+    let off = freemix.model.StripDsp {}
+    let kept = 0u64
+    while kept < a.stage.racks.len() {
+        let bus = a.stage.racks[kept].bus
+        let minus = a.stage.racks[kept].minus
+        let used = a.stage.mixes.any { m => a.mixes[m].minus == minus }
+        let heard = a.project.index.lookup(bus) is .Some(node) && a.stage.slots[node] != DRY && used
+        let gone = true
+        let flat = false
+        for row in show.buses {
+            if row.bus.value != bus { continue }
+            gone = false
+            if row.dsp is .Some(dsp) { change_rack(mut a.stage.racks[kept], dsp, a.block.len())? }
+            else {
+                // Flat and settled, it sounds as if it were not there.
+                flat = a.stage.racks[kept].change.is_none() && a.stage.racks[kept].dsp == off
+                if !flat { change_rack(mut a.stage.racks[kept], freemix.model.StripDsp {}, a.block.len())? }
+            }
+        }
+        if gone || flat || !heard { let _ = a.stage.racks.try_remove(kept) } else { kept += 1 }
+    }
+    a.stage.primed = true
+    let same = a.stage.known.len() == racks
+    if same {
+        let at = 0u64
+        for row in show.buses {
+            let .Some(dsp) = row.dsp else { continue }
+            if a.stage.known[at].0 != row.bus.value || a.stage.known[at].1 != dsp { same = false; break }
+            at += 1
+        }
+    }
+    if !same {
+        a.stage.known = []
+        for row in show.buses { if row.dsp is .Some(dsp) { a.stage.known.push((row.bus.value, dsp.clone())) } }
+    }
+}
+
+priv fn change_rack(mut r: ProjectRack, dsp: freemix.model.StripDsp, n: u64) fails { RenderError } {
+    if r.dsp == dsp { return }
+    let next = prepare(dsp, freemix.model.PluginChain {})?
+    let missing = carry_rack(mut next, r.processor)
+    let change = if r.change.take() is .Some(before) { before } else { RackChange { old: r.processor.clone(), wait: RACK_WARM_FRAMES } }
+    change.wait = std.num.max(change.wait, missing)
+    r.change = .Some(move change)
+    r.processor = move next
+    r.dsp = dsp.clone()
+    if r.spare.len() != n { r.spare = zeros(n) }
+}
+
+/// The rack of one node, if it has one.
+priv fn play_node(mut racks: Vec<ProjectRack>, project: ProjectGraph, node: u64, minus: Option<Exclusion>, mut block: [f32], mut scratch: [f32]) fails { RenderError } {
+    for r in mut racks {
+        if project.index.lookup(r.bus) == .Some(node) && r.minus == minus {
+            let spare = std.mem.take(mut r.spare)
+            let waiting = r.change.take()
+            let played = try play_rack(mut r.processor, mut waiting, mut spare, mut block, mut scratch)
+            r.change = move waiting
+            r.spare = move spare
+            played?
+        }
+    }
+}
+
+/// After Program and before the outputs: the sound of every planned bus.
+priv fn run_stage(mut a: LiveAudio, n: u64) fails { RenderError } {
+    if a.stage.plan == 0 { return }
+    let nodes = a.project.order.len()
+    if a.stage.fader.len() != nodes {
+        a.stage.fader = []
+        a.stage.gain = []
+        for node in 0..nodes {
+            a.stage.fader.push(node_fader(a.project, node))
+            a.stage.gain.push(a.project.gain[node])
+        }
+    }
+    let size = a.stage.count * n
+    for v in mut a.stage.sound { v = 0.0 }
+    for m in 0..a.stage.mixes.len() {
+        let mix = a.stage.mixes[m]
+        for at in 0..nodes {
+            let node = a.project.order[at]
+            let level = Ramp { from: a.stage.gain[node].to_f32(), to: a.project.gain[node].to_f32() }
+            let slot = a.stage.slots[node]
+            if slot == DRY {
+                // Program, at the gain of this bus, for those that it feeds.
+                for j in a.project.starts[node]..a.project.starts[node + 1] {
+                    let to = a.stage.slots[a.project.edges[j]]
+                    if to != DRY { accumulate_cut(a.mixes[mix].samples[0..n], level, mut a.stage.sound[m * size + to * n..m * size + (to + 1) * n]) }
+                }
+                continue
+            }
+            let base = m * size + slot * n
+            for i in 0..n { a.block[i] = if at < a.project.roots { a.mixes[mix].samples[i] } else { a.stage.sound[base + i] } }
+            let minus = a.mixes[mix].minus
+            play_node(mut a.stage.racks, a.project, node, minus, mut a.block[0..n], mut a.scratch[0..n])?
+            apply_cut(mut a.block[0..n], Ramp { from: a.stage.fader[node].to_f32(), to: node_fader(a.project, node).to_f32() })
+            for i in 0..n { a.stage.sound[base + i] = a.block[i] }
+            for j in a.project.starts[node]..a.project.starts[node + 1] {
+                let to = a.stage.slots[a.project.edges[j]]
+                if to != DRY { accumulate_ramp(a.block[0..n], Ramp {}, mut a.stage.sound[m * size + to * n..m * size + (to + 1) * n]) }
+            }
+        }
+    }
+    for node in 0..nodes {
+        a.stage.fader[node] = node_fader(a.project, node)
+        a.stage.gain[node] = a.project.gain[node]
+    }
+}
+
+priv fn node_fader(g: ProjectGraph, node: u64) -> f64 { if g.fader[node] < 0.0 { 1.0 } else { g.fader[node] } }
+
+/// Where the sound of `node` in `mix` is, or `None` if it is a gain on Program.
+priv fn stage_sound(s: ProjectStage, node: u64, mix: u64, n: u64) -> Option<u64> {
+    if s.plan == 0 || node >= s.slots.len() || s.slots[node] == DRY { return .None }
+    for m in 0..s.mixes.len() { if s.mixes[m] == mix { return .Some((m * s.count + s.slots[node]) * n) } }
+    .None
+}

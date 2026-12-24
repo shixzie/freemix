@@ -31,6 +31,17 @@ priv enum BandWork {
     Slide { plan: freemix.compositor.TransitionPlan, from: view freemix.compositor.FloatPicture, to: view freemix.compositor.FloatPicture }
     Move { kind: freemix.compositor.FloatMove, from: view freemix.compositor.FloatPicture, to: view freemix.compositor.FloatPicture, num: u32, den: u32 }
     Set { plan: view freemix.virtualset.LightPlan, sources: view Vec<freemix.virtualset.LightSource> }
+    /// See look.blood.
+    Look { by: view LookPass, matte: view Vec<f32>, cover: view Vec<f32> }
+    /// An effect that looks at other pixels.
+    Neighbours { effect: freemix.compositor.VideoEffect, from: view freemix.compositor.FloatPicture }
+    Wrap { placed: view freemix.compositor.FloatPicture, background: view freemix.compositor.FloatPicture, amount: f32, reach: u64 }
+    /// An alias's level and mask.
+    Veil { level: u8, mask: Option<freemix.compositor.RectMask> }
+    /// See key_fill_deep.blood.
+    PairKey { by: PairRows, from: view freemix.compositor.FloatPicture, matte: view Vec<f32> }
+    PairFill { by: PairRows, matte: view Vec<f32> }
+    Reveal { layer: freemix.compositor.LayerSpec, mask: freemix.compositor.RectMask, height: u64 }
 }
 
 /// What is done to the bytes of an output, or of a straight RGBA8 picture.
@@ -54,6 +65,13 @@ pub service Bands {
     fn give(move samples: Vec<f32>)
     /// False if a row could not be worked on; the picture is then unfinished.
     fn rows(mut out: [f32], width: u64, work: BandWork) -> bool
+    /// Rows of `line` samples that are not RGBA rows, see look.blood.
+    fn samples(mut out: [f32], line: u64, work: SampleWork) -> bool
+    /// Packed RGBA8, see band_rgba.blood. False like `rows`.
+    fn pixels(mut out: [u8], width: u64, work: RgbaWork) -> bool
+    /// Bytes with anything in them, from the same store as `take`.
+    fn take_bytes(count: u64) -> Vec<u8>
+    fn give_bytes(move bytes: Vec<u8>)
     /// `line` is the bytes of the smallest piece that can be done alone.
     fn codes(mut out: [u8], line: u64, work: CodeWork) -> bool
 }
@@ -63,16 +81,44 @@ pub layer Bands.Inline: Bands {
     fn take(samples: u64) -> Vec<f32> { Vec.filled(samples, 0.0f32) }
     fn give(move samples: Vec<f32>) {}
     fn rows(mut out: [f32], width: u64, work: BandWork) -> bool { band_rows(work, width, 0, mut out) }
+    fn samples(mut out: [f32], line: u64, work: SampleWork) -> bool { band_samples(work, line, 0, mut out) }
     fn codes(mut out: [u8], line: u64, work: CodeWork) -> bool { band_codes(work, line, 0, mut out) }
+    fn pixels(mut out: [u8], width: u64, work: RgbaWork) -> bool { band_pixels(work, width, 0, mut out) }
+    fn take_bytes(count: u64) -> Vec<u8> { Vec.zeroed_u8(count) }
+    fn give_bytes(move bytes: Vec<u8>) {}
 }
 
 /// The task pool. The caller works too.
 pub layer Bands.Pooled: Bands needs { std.tasks.Tasks } {
     let spare: std.sync.Mutex<Vec<Vec<f32>>> = std.sync.Mutex.new<Vec<Vec<f32>>>([])
+    let spare_codes: std.sync.Mutex<Vec<Vec<u8>>> = std.sync.Mutex.new<Vec<Vec<u8>>>([])
     fn take(samples: u64) -> Vec<f32> {
         if spare_take(spare, samples) is .Some(v) { move v } else { Vec.filled(samples, 0.0f32) }
     }
     fn give(move samples: Vec<f32>) { spare_give(spare, move samples) }
+    fn take_bytes(count: u64) -> Vec<u8> {
+        if spare_bytes_take(spare_codes, count) is .Some(v) { move v } else { Vec.zeroed_u8(count) }
+    }
+    fn give_bytes(move bytes: Vec<u8>) { spare_bytes_give(spare_codes, move bytes) }
+    fn pixels(mut out: [u8], width: u64, work: RgbaWork) -> bool {
+        let line = width * 4
+        if line == 0 { return out.is_empty() }
+        let rows = band_height(out.len() / line)
+        let failed = std.sync.Atomic.new<bool>(false)
+        std.tasks.par_for_chunks_mut<u8>(mut out, rows * line) { n, mut band =>
+            if !band_pixels(work, width, n * rows, mut band) { failed.store(true, std.sync.Ordering.Release) }
+        }
+        !failed.load(std.sync.Ordering.Acquire)
+    }
+    fn samples(mut out: [f32], line: u64, work: SampleWork) -> bool {
+        if line == 0 { return out.is_empty() }
+        let rows = band_height(out.len() / line)
+        let failed = std.sync.Atomic.new<bool>(false)
+        std.tasks.par_for_chunks_mut<f32>(mut out, rows * line) { n, mut band =>
+            if !band_samples(work, line, n * rows, mut band) { failed.store(true, std.sync.Ordering.Release) }
+        }
+        !failed.load(std.sync.Ordering.Acquire)
+    }
     fn rows(mut out: [f32], width: u64, work: BandWork) -> bool {
         let line = width * 4
         let rows = band_height(out.len() / line)
@@ -150,6 +196,13 @@ priv fn band_rows(work: BandWork, width: u64, row: u64, mut band: [f32]) -> bool
         .Move { kind, from, to, num, den } =>
             return (try freemix.compositor.float_move_band(kind, from, to, num, den, mut band, row)).is_ok()
         .Set { plan, sources } => plan.draw(sources.view_of(), row, mut band)
+        .Look { by, matte, cover } => look_rows(by, matte, cover, width, row, mut band)
+        .Neighbours { effect, from } => freemix.compositor.float_effect_band(effect, from.data, width, from.height, row, mut band)
+        .Wrap { placed, background, amount, reach } => freemix.compositor.float_light_wrap_band(placed, background, amount, reach, row, mut band)
+        .Veil { level, mask } => freemix.compositor.float_veil_band(level, mask, width, row, mut band)
+        .PairKey { by, from, matte } => key_rows(by, from, matte, row, mut band)
+        .PairFill { by, matte } => fill_rows(by, width, matte, row, mut band)
+        .Reveal { layer, mask, height } => freemix.compositor.float_reveal_band(layer, mask, width, height, row, mut band)
     }
     true
 }

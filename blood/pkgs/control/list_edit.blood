@@ -42,9 +42,9 @@ priv fn list_edit_model_options(options: freemix.protocol.MediaListOptionsSpec) 
 }
 
 /// `items` with IDs that `list` does not use.
-priv fn list_edit_new_items(list: freemix.model.MediaList, items: Vec<freemix.protocol.ListEditItem>)
+priv fn list_edit_new_items(list: freemix.model.MediaList, items: Vec<freemix.protocol.ListEditItem>, top: u32)
     -> Result<Vec<freemix.model.MediaListItem>, ControlRefusal> {
-    let ids = freemix.engine.free_list_items(list, items.len())
+    let ids = freemix.engine.free_list_items(list, items.len(), top)
     if ids.len() != items.len() { return .Err(title_refusal(.ResourceExhausted, "items", "too_many", "the list has no free item numbers")) }
     let out: Vec<freemix.model.MediaListItem> = []
     for i in 0..items.len() {
@@ -101,10 +101,10 @@ pub fn list_edit_plan(show: freemix.engine.ShowState, caller: freemix.ingress.Ca
     let change: freemix.engine.MediaListChange = match command.operation {
         .Create { items, options } => {
             if !list.items.is_empty() { return .Err(title_refusal(.Conflict, "input", "already_a_list", "the input is a media list already")) }
-            .Create { list: freemix.model.MediaList { items: list_edit_new_items(list, items)?, options: list_edit_model_options(options), active: 1 } }
+            .Create { list: freemix.model.MediaList { items: list_edit_new_items(list, items, freemix.engine.top_item_number(show, input))?, options: list_edit_model_options(options), active: 1 } }
         },
-        .Insert { items, index } => .Insert { items: list_edit_new_items(list, items)?, index: list_edit_index(index) },
-        .ImportM3u { text, folder, index } => match freemix.engine.list_items_from_m3u(list, text, folder) {
+        .Insert { items, index } => .Insert { items: list_edit_new_items(list, items, freemix.engine.top_item_number(show, input))?, index: list_edit_index(index) },
+        .ImportM3u { text, folder, index } => match freemix.engine.list_items_from_m3u(list, text, folder, freemix.engine.top_item_number(show, input)) {
             .Ok(items) => .Insert { items, index: list_edit_index(index) },
             .Err(why) => return .Err(list_edit_engine_refusal(why)),
         },

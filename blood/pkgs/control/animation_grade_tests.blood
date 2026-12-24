@@ -58,3 +58,39 @@ test "grade keys: a save is journaled, reads back exactly, and undo and redo res
         assert aia_state(core) == saved
     }
 }
+
+test "grade keys: a curve's points are named by the curves the layer has, and saved, undone and redone like any key" {
+    let show = kfd_show(1)
+    let own = agk_grading(false)
+    let curves = freemix.color.GradeCurveSet { green: freemix.color.grade_curve("0,0 4000,3000 10000,10000") }
+    own.source = .Inline { values: freemix.model.GradeValues { depth: .Some(freemix.color.GradeDepth { curves: .Some(curves) }) } }
+    show.grading.layers = [own]
+    let .Ok(page) = kfd_ask(show, 7, freemix.protocol.AnimationQuery { owner: kfd_scene_owner(), part: .Targets, offset: 0, at: .Some(7) }) else { assert false; return }
+    page.validate()?
+    let .Targets { targets, .. } = page.reply else { assert false; return }
+    assert targets[0].curves == .Some(curves) && targets[0].hue_curves.is_none() && targets[0].has_grade("grade_curve_green_3") && !targets[0].has_grade("grade_curve_green_4")
+    assert std.json.decode<freemix.protocol.AnimationTarget>(std.json.encode(targets[0]))? == targets[0]
+    for (property, keys, why) in [("grade_curve_green_2", "0,3000,3;30,9000,20", ""), ("grade_curve_green_4", "0,0,0", "no_such_grade"), ("grade_curve_red_1", "0,0,0", "no_such_grade"),
+        ("grade_curve_green_2", "0,10001,0", "out_of_range"), ("grade_curve_green_17", "0,0,0", "invalid_animation_change")] {
+        assert kfd_refusal(show, kfd_change(kfd_scene_owner(), [kfd_track(1, property, keys)])) == why
+    }
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = aia_core()?
+        let values = freemix.protocol.GradeDeskValues { exposure: 0, contrast: 1_000, saturation: 1_000, temperature: 6_500, tint: 0, depth: .Some(freemix.color.GradeDepth { curves: .Some(curves) }) }
+        let graded = pc_cmd("grade", "grade", .Grade { operation: freemix.protocol.GradeDeskCommand { operation: .Set { target: .Layer { scene: 5, layer: 1 }, values } } })
+        graded.expected_revision = .Some(0)
+        assert pc_accepted_revision(recovery_submit(mut core, pc_caller(.Graphics), graded)?) == 1
+        let start = aia_state(core)
+        let cmd = aia_cmd("points", 1, kfd_change(kfd_scene_owner(), [kfd_track(1, "grade_curve_green_2", "0,3000,3;30,9000,20")]))?
+        assert pc_accepted_revision(recovery_submit(mut core, pc_caller(.Graphics), cmd)?) == 2
+        let saved = aia_state(core)
+        let back = recover_control_core(aia_config(), AIA_ROOT)?
+        assert back.revision() == 2 && back.show().scenes == core.show().scenes && saved != start
+        let (_, history) = aia_event(core)?
+        let .Some(edit) = history.next_undo else { assert false; return }
+        assert pc_accepted_revision(recovery_submit(mut core, pc_caller(.Admin), pc_cmd("undo", "undo", .Undo { expected_edit: edit }))?) == 3 && aia_state(core) == start
+        let (_, undone) = aia_event(core)?
+        let .Some(again) = undone.next_redo else { assert false; return }
+        assert pc_accepted_revision(recovery_submit(mut core, pc_caller(.Admin), pc_cmd("redo", "redo", .Redo { expected_edit: again }))?) == 4 && aia_state(core) == saved
+    }
+}

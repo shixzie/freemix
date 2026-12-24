@@ -156,3 +156,28 @@ test "alerts: browsers get the names of the daemon's active alerts from the last
     provide { StatisticsDesk.Off } { for t in 1..=3 { watch_health(media, health, t, t, t * 1_000, true) } }
     assert health_web_rows(health) == [freemix.gateway.WebAlert { rule: .JournalFenced, severity: .Critical, seen: false }].to_vec()
 }
+
+priv fn dgd_feed(input: u64, video: bool, underruns: u64) -> Feed {
+    Feed { id: freemix.types.InputId { value: input }, handle: input, video, paused: false, status: FeedStatus { input, kind: "network", underruns } }
+}
+
+test "diagnostic desk: an input without new pictures is counted and fires, though no output repeats anything" {
+    let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(new_media())
+    defer { let _ = std.sync.Mutex.into_inner(move media) }
+    let health: std.sync.Mutex<DiagnosticWatch> = std.sync.Mutex.new(new_diagnostics())
+    defer { let _ = std.sync.Mutex.into_inner(move health) }
+    // A file that keeps up, a camera that misses 3 of 30 ticks and a source that only has sound.
+    media.with { mut live => live.feeds = [dgd_feed(10, true, 1), dgd_feed(13, true, 0), dgd_feed(9, false, 50)].to_vec() }
+    provide { StatisticsDesk.Off } {
+        for t in 1..15u64 {
+            for f in 0..30u64 { watch_health(media, health, (t - 1) * 30 + f + 1, (t - 1) * 30 + f + 1, t * 1_000) }
+            media.with { mut live => live.feeds[1].status.underruns += 3 }
+            let fires = health.with { watch => dgd_value(watch, .InputStutter, t * 1_000) }
+            assert fires.is_some() == (t >= 14)
+        }
+    }
+    let paces = health.with { watch => watch.inputs.paces() }
+    assert paces.len() == 2 && paces[0] == freemix.daemon_statistics.InputPace { input: 10, without: 1, share_permille: .Value(0) }
+    assert paces[1].input == 13 && paces[1].share_permille == .Value(100)
+    media.with { mut live => live.feeds = [] }
+}

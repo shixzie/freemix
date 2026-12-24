@@ -1,0 +1,131 @@
+namespace freemix_capture_node
+
+// Sound from the studio on this machine's own speaker or headphones: what the
+// studio sends to this node, such as an intercom channel.
+//
+//   relay --> queue that follows the device's clock --> pipe --> pacat --> sink
+//
+// The program named at the start plays it, on the one sink named with it and on
+// no other. A sink that is not there is tried again; what arrives meanwhile is
+// dropped, so a speaker that comes back plays the present.
+
+priv const SPEAKER_STEP: u64 = 480
+/// Frames of the pipe to the player: 43 ms.
+priv const SPEAKER_PIPE: u64 = 2_048
+priv const SPEAKER_RETRY_MS: u64 = 1_000
+
+priv struct Speaker {
+    sink: str
+    program: HostProgram
+    child: Option<u64> = .None
+    left: Option<freemix.audio.SourceSyncState> = .None
+    right: Option<freemix.audio.SourceSyncState> = .None
+    /// The longest block that the queues were made for.
+    block: u64 = 0
+    pending: Vec<u8> = []
+    sent: u64 = 0
+    due_ms: u64 = 0
+    told: bool = false
+}
+
+priv fn speaker_args(sink: str) -> Vec<str> {
+    ["--playback", "--raw", "--format=float32le", "--rate=48000", "--channels=2", "--channel-map=front-left,front-right", "--no-remix",
+        "--latency-msec=60", "--client-name=FreeMix", "--stream-name=Studio", "--property=node.dont-reconnect=true",
+        "--property=node.dont-fallback=true", "--device=${sink}"]
+}
+
+priv fn speaker_queue(block: u64) -> Option<freemix.audio.SourceSyncState> {
+    let config = freemix.audio.source_sync_default_config(48_000, 48_000)
+    // A block and 20 ms of jitter; beyond another 80 ms the oldest goes.
+    config.min_fill_frames = 2
+    config.target_fill_frames = block + 960
+    config.max_fill_frames = config.target_fill_frames + 3_840
+    config.capacity_frames = config.max_fill_frames + freemix.capture_node.RELAY_BLOCK_FRAMES
+    (try freemix.audio.SourceSyncState.new(config, 1)).ok()
+}
+
+priv fn speaker_push(mut s: Speaker, samples: Vec<f32>) {
+    let n = samples.len() / 2
+    if s.child.is_none() || n == 0 { return }
+    if s.left.is_none() || n > s.block {
+        s.block = n
+        s.left = speaker_queue(n)
+        s.right = speaker_queue(n)
+    }
+    for side in 0..2u64 {
+        let one: Vec<f32> = Vec.with_capacity(n)
+        for f in 0..n { one.push(std.f32.max(-1.0, std.f32.min(1.0, samples[2 * f + side]))) }
+        let slot = if side == 0 { s.left.take() } else { s.right.take() }
+        let .Some(queue) = move slot else { continue }
+        let _ = queue.push_block(one)
+        if side == 0 { s.left = .Some(move queue) } else { s.right = .Some(move queue) }
+    }
+}
+
+/// The next ten milliseconds, silent when nothing came.
+priv fn speaker_pull(mut s: Speaker) {
+    let left = Vec.filled(SPEAKER_STEP, 0.0f32)
+    let right = Vec.filled(SPEAKER_STEP, 0.0f32)
+    if s.left.take() is .Some(queue) { let _ = queue.pull_block(mut left); s.left = .Some(move queue) }
+    if s.right.take() is .Some(queue) { let _ = queue.pull_block(mut right); s.right = .Some(move queue) }
+    s.pending.clear()
+    s.sent = 0
+    for f in 0..SPEAKER_STEP {
+        s.pending.push_u32_le(left[f].to_bits())
+        s.pending.push_u32_le(right[f].to_bits())
+    }
+}
+
+priv fn speaker_open(mut s: Speaker) needs { std.sys.Fs, std.sys.Env, freemix.process.Processes } fails { HostFault } {
+    if (try std.sys.Fs.lstat(s.program.path)) != .Ok(s.program.stamp) { fail HostFault.Changed }
+    let env: Vec<str> = ["LC_ALL=C", "PATH=/usr/bin:/bin"]
+    for name in ["HOME", "XDG_RUNTIME_DIR", "PULSE_SERVER", "PULSE_COOKIE"] { if std.sys.Env.var(name) is .Some(v) { env.push("${name}=${v}") } }
+    s.child = .Some(freemix.process.Processes.start(freemix.process.ProcSpec {
+        program: s.program.path.clone(), args: speaker_args(s.sink), stdin: true, stdin_bytes: SPEAKER_PIPE * 8, stderr_limit: 4096, env: .Some(move env),
+    }) catch { _ => fail HostFault.Launch })
+    s.left = .None
+    s.right = .None
+    s.block = 0
+    s.pending.clear()
+    s.sent = 0
+}
+
+/// Fills the pipe as far as the player has read it.
+priv fn speaker_write(mut s: Speaker, child: u64) needs { freemix.process.Processes } fails { HostFault } {
+    let status = freemix.process.Processes.poll_once(child) catch { _ => fail HostFault.Transport }
+    if status.phase is .Exited { .. } { fail HostFault.Transport }
+    for _ in 0..16 {
+        if s.sent == s.pending.len() { speaker_pull(mut s) }
+        match freemix.process.Processes.write(child, .Stdin, s.pending[s.sent..]) catch { _ => fail HostFault.Transport } {
+            .Moved { bytes } => s.sent += bytes,
+            .Blocked => return,
+            .Closed => fail HostFault.Transport,
+        }
+    }
+}
+
+priv fn speaker_close(mut s: Speaker, mut retiring: Vec<u64>) needs { freemix.process.Processes } {
+    if s.child.take() is .Some(child) {
+        let _ = try freemix.process.Processes.stop(child, freemix.process.StopPolicy { drain_ms: 0, terminate_ms: 200 })
+        retiring.push(child)
+    }
+}
+
+/// One turn, after the node's `pump`. What to tell the user, if anything.
+priv fn speaker_turn(mut s: Speaker, mut retiring: Vec<u64>, blocks: Vec<freemix.capture_node.RelayHeard>, now_ns: u64) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env, freemix.process.Processes } {
+    let now = now_ns / 1_000_000
+    let worked = try {
+        if s.child.is_none() && now >= s.due_ms { speaker_open(mut s)? }
+        for b in blocks { speaker_push(mut s, b.samples) }
+        if s.child is .Some(child) { speaker_write(mut s, child)? }
+    }
+    if worked is .Err(fault) {
+        speaker_close(mut s, mut retiring)
+        s.due_ms = now + SPEAKER_RETRY_MS
+        return .Some("speaker: ${if fault is .Transport { "the device is not there" } else { host_fault(fault) }}; retrying")
+    }
+    if s.told || blocks.is_empty() || blocks[0].captured_ns == 0 { return .None }
+    s.told = true
+    .Some("the studio's sound arrives, ${now_ns.saturating_sub(blocks[0].captured_ns) / 1_000_000} ms after its mixer")
+}

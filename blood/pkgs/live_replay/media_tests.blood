@@ -61,8 +61,10 @@ test "camera capture, both deck routes and stereo playback share the show clock 
             assert tell(mut w, .Play { input: wid(11), speed: .Full }) == .Done(.Done)
             let cut = session_command("cut", .Cut)
             assert freemix.control.control_submit_at(mut core, session_caller(.Operator), cut, 1000)? is .Accepted { .. }
+            // The worker is a tick ahead of the show, which begins with the second.
+            play_decks(mut w, 50_000_000)
             for n in 0..20 {
-                play_decks(mut w, (n + 1) * 50_000_000)
+                play_decks(mut w, (n + 2) * 50_000_000)
                 let show = core.tick(n + 21, 1000 + n * 50).show
                 blocks.clear()
                 session.frame(show, p, mut cache, mixer, mut frames, mut blocks, 1000 + n * 50)
@@ -79,7 +81,7 @@ test "camera capture, both deck routes and stereo playback share the show clock 
             assert core.revision() == 2 && core.snapshot().desired_program == wid(1)
             // The worker can advance several ticks while a still is held.
             // No replay audio was playing, even if its final frame is on air.
-            for n in 21..=36 { play_decks(mut w, n * 50_000_000) }
+            for n in 22..=37 { play_decks(mut w, n * 50_000_000) }
             blocks.clear()
             session.frame(core.show(), p, mut cache, mixer, mut frames, mut blocks, 2800)
             for block in blocks { assert block.input.value != 11 }

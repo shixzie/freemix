@@ -1,9 +1,17 @@
 #!/bin/sh
-# Turns the official WebAssembly test suite into the fixtures of pkgs/wasm. Needs network. It prints them
-# packed and changes nothing in the tree. To make pkgs/wasm/spec_data_tests.blood from what it prints:
+# Makes the fixtures of pkgs/wasm from the official WebAssembly test suite again and fails if they are not the
+# ones in pkgs/wasm/spec_data_tests.blood. Needs network. FM_WASM_SPEC_PRINT=1 prints them packed instead, to
+# replace that file:
 #   python3 tools/e2e/wasm_spec.py --unpack <OUTPUT >pkgs/wasm/spec_data_tests.blood
 set -eu
 : "${FM_WORK:?}"
-command -v wast2json >/dev/null 2>&1 || { apt-get update && apt-get install -y wabt; } >"$FM_WORK/apt.log" 2>&1 || { echo "FAIL cannot install wabt"; exit 1; }
+. tools/e2e/wasm_tools.sh
+wasm_packages python3 ca-certificates wabt
 wast2json --version
-python3 -B tools/e2e/wasm_spec.py "$FM_WORK"
+kept=pkgs/wasm/spec_data_tests.blood
+[ -s "$kept" ] || { echo "FAIL $kept is missing"; exit 1; }
+python3 -B tools/e2e/wasm_spec.py "$FM_WORK" >"$FM_WORK/packed"
+[ -z "${FM_WASM_SPEC_PRINT:-}" ] || { cat "$FM_WORK/packed"; exit 0; }
+python3 -B tools/e2e/wasm_spec.py --unpack <"$FM_WORK/packed" >"$FM_WORK/made"
+cmp "$FM_WORK/made" "$kept" || { echo "FAIL the test suite gives other fixtures than $kept"; exit 1; }
+echo "PASS $(wc -c <"$kept" | tr -d ' ') bytes of fixtures, as in $kept"

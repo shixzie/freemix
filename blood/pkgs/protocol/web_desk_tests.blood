@@ -1,0 +1,48 @@
+namespace freemix.protocol
+
+priv fn wd_command(payload: CommandPayload) -> ClientMessage {
+    .Command(CommandMessage { protocol: CURRENT_PROTOCOL_VERSION, id: "a", idempotency_key: "a", expected_revision: .Some(1), deadline_ms: .None, payload: payload.clone() })
+}
+
+priv fn wd_list(operation: ListEditOperation) -> ClientMessage { wd_command(.ListEdit { operation: ListEditCommand { input: 5, operation: operation.clone() } }) }
+
+/// Who of Viewer, Audio, Replay, Operator, Graphics may ask this.
+priv fn wd_who(message: ClientMessage) -> str {
+    let out = ""
+    for (role, letter) in [(Role.Viewer, "v"), (Role.Audio, "a"), (Role.Replay, "r"), (Role.Operator, "o"), (Role.Graphics, "g")] {
+        if web_page_allows(message, role) { out.push(letter) }
+    }
+    out
+}
+
+test "web desk: a page edits lists and cues with its role, and never names a file" {
+    let file = ListEditItem { uri: "asset://a.mp4" }
+    assert wd_who(wd_list(.Reorder { items: [2, 1] })) == "g" && wd_who(wd_list(.Remove { items: [1] })) == "g"
+    assert wd_who(wd_list(.Select { item: 1 })) == "o"
+    for operation in [ListEditOperation.Insert { items: [file.clone()], index: .None }, .ImportM3u { text: "a.mp4", folder: "", index: .None },
+        .Replace { item: 1, uri: "asset://b.mp4", title: .None }] { assert wd_who(wd_list(operation)) == "" }
+    assert wd_who(wd_command(.CueEdit { operation: .Remove { list: 1 } })) == "g"
+    assert wd_who(wd_command(.Cut)) == ""
+    assert wd_who(.ListEditRequest(ListEditRequest { request_id: "a", part: .Lists })) == "og"
+    assert wd_who(.ListEditRequest(ListEditRequest { request_id: "a", part: .M3u { input: 5 } })) == ""
+    assert wd_who(.CueEditRequest(CueEditRequest { request_id: "a", list: 1 })) == "g"
+}
+
+test "web desk: no page admits a source, invites a guest or reads a script" {
+    assert wd_who(.AdmissionRequest(AdmissionRequest { request_id: "a", action: .List { from: 0 } })) == "og"
+    for action in [AdmissionAction.Files { admission: 1, from: 0 }, .Revoke { version: "1", admission: 1 }, .Check { version: "1", admission: 1 },
+        .Admit { version: "1", name: "a", source: .Sound { key: "a" } }] {
+        let ask = ClientMessage.AdmissionRequest(AdmissionRequest { request_id: "a", action: action.clone() })
+        assert wd_who(ask) == "" && !web_page_allows(ask, .Admin)
+    }
+    assert wd_who(.GuestLobby(GuestLobbyRequest { request_id: "a", action: .Status { after: 0 } })) == "o"
+    for action in [GuestLobbyAction.Open, .Run { lobby: 1, command: .Close }, .Run { lobby: 1, command: .Revoke { invite: 1 } },
+        .Run { lobby: 1, command: .Invite { label: "a", slot: .None, lifetime_ms: 60_000, pin: true } }] {
+        let ask = ClientMessage.GuestLobby(GuestLobbyRequest { request_id: "a", action: action.clone() })
+        assert wd_who(ask) == "" && !web_page_allows(ask, .Admin)
+    }
+    assert wd_who(.ScriptDeskRequest(ScriptDeskRequest { request_id: "a" })) == "og"
+    assert wd_who(.ScriptDeskRequest(ScriptDeskRequest { request_id: "a", script: .Some(1), log: .Some(0) })) == "og"
+    assert wd_who(.ScriptDeskRequest(ScriptDeskRequest { request_id: "a", script: .Some(1) })) == ""
+    assert wd_who(.ScriptDeskRequest(ScriptDeskRequest { request_id: "a", script: .Some(1), read: .Some(0) })) == ""
+}

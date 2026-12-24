@@ -26,6 +26,8 @@ pub struct SceneLayout {
     pub height: u64
     pub flatten: freemix.model.SceneFlattenMode
     pub layers: Vec<freemix.model.Layer>
+    /// The highest layer number the scene ever used.
+    pub top_layer: u64 = 0
 }
 
 pub fn ShowState.scene_layout(show: ShowState, scene: freemix.types.SceneId) -> Option<SceneLayout> {
@@ -34,7 +36,7 @@ pub fn ShowState.scene_layout(show: ShowState, scene: freemix.types.SceneId) -> 
     for row in show.scene_flatten { if row.scene == scene { flatten = row.mode } }
     .Some(SceneLayout {
         width: show.canvas.width, height: show.canvas.height, flatten,
-        layers: show.scenes[i].layers.clone(),
+        layers: show.scenes[i].layers.clone(), top_layer: top_layer_number(show, scene),
     })
 }
 
@@ -172,6 +174,10 @@ priv fn apply_layer_edit(mut show: ShowState, edit: SceneLayerEdit, restoring: b
             check_layer_references(show, edit.scene, layer, "spec", "spec")?
             true
         },
+        .Source { source } => {
+            check_layer_reference(show, edit.scene, source, "source")?
+            true
+        },
         .Key { key } => {
             if key is .Some(k) && k.key_input() is .Some(id) {
                 check_layer_reference(show, edit.scene, .Input { id }, "key")?
@@ -262,6 +268,7 @@ priv fn layer_edit_inverse(show: ShowState, edit: SceneLayerEdit) -> Option<Engi
             .Matte { .. } => .Matte { matte: old.matte.clone() },
             .Effects { .. } => .Effects { effects: old.effects.clone() },
             .Move { .. } => .Move { index: i },
+            .Source { .. } => .Source { source: old.source },
             .Add { .. } | .Remove => .Add { index: i, layer: old },
         }
     }
@@ -279,7 +286,7 @@ priv fn gesture_property(change: freemix.model.SceneLayerChange) -> u8 {
         .Key { .. } => 6,
         .Effects { .. } => 7,
         .Matte { .. } => 8,
-        .Move { .. } | .Add { .. } | .Remove => 0,
+        .Move { .. } | .Add { .. } | .Remove | .Source { .. } => 0,
     }
 }
 

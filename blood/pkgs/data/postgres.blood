@@ -23,8 +23,9 @@ pub enum PgError {
     TooManyRows
 }
 
-/// No `Show`: it holds the password.
-pub struct PgQuery {
+/// One granted read, for either kind of server. No `Show`: it holds the
+/// password.
+pub struct SqlQuery {
     pub user: str
     pub database: str
     pub password: str
@@ -38,7 +39,7 @@ pub struct PgQuery {
 priv enum PgStep { Hello, Proof, Verify, Login, Setup, Rows, Done }
 
 pub struct PgSession {
-    priv query: PgQuery
+    priv query: SqlQuery
     priv secure: bool
     priv nonce: str
     priv step: PgStep
@@ -84,7 +85,7 @@ priv fn pg_send_text(mut s: PgSession, kind: u8, text: str) {
 }
 
 /// `nonce` must be fresh, random and printable without a comma.
-pub fn PgSession.new(query: PgQuery, secure: bool, nonce: str) -> PgSession {
+pub fn PgSession.new(query: SqlQuery, secure: bool, nonce: str) -> PgSession {
     let s = PgSession {
         query: query.clone(), secure, nonce: nonce.clone(), step: .Hello
         rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), first: "", signature: [0; 32]

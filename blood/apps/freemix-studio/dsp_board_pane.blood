@@ -239,6 +239,10 @@ priv fn paint_dsp_inputs(mut p: DspBoardPane, s: DspBoardState, data: DspBoardDa
     for number in 0..=freemix.protocol.DSP_DESK_AUX_BUSES {
         if freemix.protocol.dsp_desk_bus(number) is .Some(bus) { rows.push((dsp_board_key(input_wire(0), .Some(bus)), dsp_board_bus_name(bus).pick(p.lang))) }
     }
+    for row in data.stage.buses {
+        let key = dsp_board_key(input_wire(0), .Some(.Project { bus: freemix.protocol.WireBusId { value: row.0 } }))
+        if key != 0 { rows.push((key, "Bus ${row.0}   ${row.1}")) }
+    }
     let some = dsp_board_audio(s.role)
     fill_picker(mut p.inputs, rows)
     pick_value(p.inputs, s.input)

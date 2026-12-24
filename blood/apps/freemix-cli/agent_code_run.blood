@@ -511,7 +511,7 @@ priv fn code_combine(plan: CodePlan, mut m: CodeMachine, id: u64, op: CodeOp, a:
         .Subtract => x - y,
         .Multiply => x * y,
         .Divide => x / y,
-        _ => x % y,
+        _ => freemix.types.float_rem(x, y),
     }
     if !std.f64.is_finite(value) { fail code_fault(plan, id, "the result is too large") }
     let text = code_float_text(value)

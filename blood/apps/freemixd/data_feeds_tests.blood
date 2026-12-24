@@ -42,7 +42,7 @@ priv fn feed_show(generation: u64, revision: u64) -> freemix.engine.ShowState {
     let show = freemix.engine.ShowState.demo()
     let id = freemix.types.InputId { value: 7 }
     let row = freemix.engine.ShowInput.initial(id, "Lower", .Title)
-    row.saved_kind = .Some(.Title { title: freemix.model.TitleInput { template_uri: "asset://titles/lower.fmtitle" } })
+    row.saved_kind = .Some(.Title { title: freemix.model.TitleInput { template_uri: "asset://titles/lower.fmtitle", field_revision: revision, fed_revision: .Some(revision) } })
     row.generation = generation
     show.inputs = [row]
     let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Lower", 1920, 1080, freemix.titles.Color {})

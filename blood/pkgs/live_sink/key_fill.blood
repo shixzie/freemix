@@ -29,7 +29,7 @@ pub enum KeyFillRefusal {
     WrongGeneration
     /// This tick or timestamp does not follow the last one offered.
     NotLater
-    /// A picture is not exactly one tightly packed RGBA8 frame.
+    /// A picture is not exactly one tightly packed frame: RGBA8, or P010 for a `deep` pair.
     BadPicture
 }
 
@@ -144,6 +144,7 @@ pub fn check_key_fill(fill: SinkSpec, key: SinkSpec) fails { KeyFillError } {
     if fill.width != key.width || fill.height != key.height { kf_bad("fill and key must have one size")? }
     if fill.picture != key.picture { kf_bad("fill and key must be encoded at one size")? }
     if fill.fps_num != key.fps_num || fill.fps_den != key.fps_den { kf_bad("fill and key must have one frame rate")? }
+    if fill.deep != key.deep { kf_bad("fill and key must have one depth and colour")? }
     // Another encoder or keyframe distance is another latency.
     if fill.encoder != key.encoder || fill.keyframe_s != key.keyframe_s || fill.queue_frames != key.queue_frames {
         kf_bad("fill and key must use the same encoder, keyframe interval and queue")?
@@ -167,7 +168,7 @@ pub fn check_key_fill(fill: SinkSpec, key: SinkSpec) fails { KeyFillError } {
 pub fn KeyFillSink.start(fill: SinkSpec, key: SinkSpec, generation: u64) -> KeyFillSink needs { Sinks } fails { KeyFillError } {
     check_key_fill(fill, key)?
     let s = KeyFillSink {
-        generation, frame_bytes: fill.width * fill.height * 4, queue_frames: fill.queue_frames,
+        generation, frame_bytes: fill.frame_bytes(), queue_frames: fill.queue_frames,
         num: fill.fps_num, den: fill.fps_den,
     }
     match (try Sinks.open(fill)) {

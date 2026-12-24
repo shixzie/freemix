@@ -1,0 +1,110 @@
+namespace freemix.live_video
+
+// The key/fill output (GX-009) of a linear show, in 10 bits from the source to
+// the encoder. The matte is worked out on the BT.709 signal, as every key is.
+// Colour and coverage meet in the signal of the output instead, because that
+// is what a downstream keyer multiplies:
+//
+//   key   the coverage as grey of the output's own signal
+//   fill  the input's colour in that signal, straight or times coverage
+
+/// Rows of the finished pictures, as opaque light that the writer turns back into exactly these codes.
+@derive(Copy)
+priv struct PairRows { signal: freemix.color.FloatSignal, shaped: bool, invert: bool }
+
+/// Coverage of pixel `i`: the picture's alpha and the chosen matte.
+@inline(always)
+priv fn pair_cover(alpha: f32, matte: Vec<f32>, i: u64) -> f32 {
+    let a = std.f32.clamp(alpha, 0.0, 1.0)
+    if matte.is_empty() { a } else { a * matte[i] }
+}
+
+/// The key of `from`, which is still premultiplied light.
+priv fn key_rows(by: PairRows, from: freemix.compositor.FloatPicture, matte: Vec<f32>, row: u64, mut band: [f32]) {
+    let line = from.width * 4
+    for n in 0..band.len() / line {
+        for x in 0..from.width {
+            let i = (row + n) * from.width + x
+            let cover = pair_cover(from.data[i * 4 + 3], matte, i)
+            let level = if by.invert { 1.0 - cover } else { cover }
+            let at = n * line + x * 4
+            for k in 0..3 { band[at + k] = level }
+            band[at + 3] = 1.0
+        }
+        by.signal.decode_row(mut band[n * line..(n + 1) * line])
+    }
+}
+
+/// Premultiplied light to the fill, in place.
+priv fn fill_rows(by: PairRows, width: u64, matte: Vec<f32>, row: u64, mut band: [f32]) {
+    let line = width * 4
+    for n in 0..band.len() / line {
+        by.signal.encode_row(mut band[n * line..(n + 1) * line])
+        for x in 0..width {
+            let at = n * line + x * 4
+            if by.shaped {
+                let cover = pair_cover(band[at + 3], matte, (row + n) * width + x)
+                for k in 0..3 { band[at + k] = band[at + k] * cover }
+            }
+            band[at + 3] = 1.0
+        }
+        by.signal.decode_row(mut band[n * line..(n + 1) * line])
+    }
+}
+
+/// `input` as a synchronized key and fill in the format of `options`, with the
+/// pixel work wherever `Bands` puts it. Fails as `render_key_fill` does, and
+/// where the linear renderer cannot draw the input.
+pub fn render_key_fill_deep(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], input: freemix.types.InputId, look: KeyFillLook, width: u64, height: u64, options: FloatOptions,
+) -> KeyFillPair needs { Bands } fails { VideoError } {
+    let c = begin(mut cache, show, project, width, height)?
+    let run = float_run(options)
+    let generation = key_fill_generation(show, input)?
+    key_fill_ready(cache, show, sources, input)?
+    let p = float_source(mut cache, mut run, c, show, project, sources, input, 0)?
+    let matte: Vec<f32> = []
+    let matte_generation: Option<u64> = .None
+    let clips = freemix.compositor.MatteRefinement {}
+    match look.matte {
+        .Alpha => {}
+        .Luma(levels) => {
+            matte = Bands.take(width * height)
+            let _ = Bands.samples(mut matte, width, .Matte { from: p, key: key_fill_spec(levels), alpha: false, clips, light: .Some(run.signal) })
+        }
+        .External { input: other, channel, levels } => {
+            matte_generation = .Some(key_fill_generation(show, other)?)
+            key_fill_ready(cache, show, sources, other)?
+            run.held += 1
+            let picture = float_source(mut cache, mut run, c, show, project, sources, other, 0)?
+            run.held -= 1
+            matte = Bands.take(width * height)
+            let _ = Bands.samples(mut matte, width, .Matte { from: picture, key: key_fill_spec(levels), alpha: channel == .Alpha, clips, light: .Some(run.signal) })
+            float_done(move picture)
+        }
+    }
+    let by = PairRows { signal: freemix.color.FloatSignal.new(options.color, .Straight), shaped: look.color == .Premultiplied, invert: look.invert_key }
+    let grey = float_blank(width, height)
+    let _ = Bands.rows(mut grey.data, width, .PairKey { by, from: p, matte })
+    let _ = Bands.rows(mut p.data, width, .PairFill { by, matte })
+    Bands.give(move matte)
+    // Black and white of a key are exact codes, which dither must not touch.
+    let flat = options
+    flat.dither = false
+    flat.tone_map = .None
+    let key = float_written(c, flat, move grey)?
+    let fill = float_written(c, options, move p)?
+    cache.linear.pictures = cache.linear.pictures.saturating_add(1)
+    KeyFillPair { fill: move fill, key: move key, frame: c.frame, generation, matte_generation }
+}
+
+/// `clear_key_fill` in the format of `options`.
+pub fn clear_key_fill_deep(
+    show: freemix.engine.ShowState, look: KeyFillLook, generation: u64, width: u64, height: u64, options: FloatOptions,
+) -> KeyFillPair fails { VideoError } {
+    let pair = clear_key_fill(show, look, generation, width, height)?
+    provide { Bands.Inline } {
+        KeyFillPair { fill: codes_to_deep(show, pair.fill, options)?, key: codes_to_deep(show, pair.key, options)?, frame: pair.frame, generation }
+    }
+}

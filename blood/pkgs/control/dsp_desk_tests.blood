@@ -247,6 +247,38 @@ test "bus racks: a project that is loaded and saved keeps its bytes" {
     assert std.json.encode(saved.aux_buses) == std.json.encode(project.aux_buses)
 }
 
+priv fn dspc_own(show: freemix.engine.ShowState, id: u64, operation: freemix.protocol.DspDeskOperation) -> freemix.protocol.DspDeskCommand {
+    let rack = show.project_bus_rack(freemix.types.BusId { value: id }) ?? freemix.model.StripDsp {}
+    freemix.protocol.DspDeskCommand { input: freemix.protocol.WireInputId { value: 0 }, bus: .Some(.Project { bus: freemix.protocol.WireBusId { value: id } }), generation: 0,
+        fingerprint: dsp_desk_fingerprint(rack), operation: operation.clone() }
+}
+
+test "audio buses: a rack is saved with its bus and comes back from the journal, and a bus without one keeps its bytes" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let path = "own.freemix"
+        let first = pc_new_project()?
+        let bytes = std.json.encode(first.audio_buses)
+        assert !bytes.contains("dsp")
+        let core = ControlCore.new(freemix.engine.from_project(first)?, first, aia_config(path))
+        let _ = save_control_project(mut core)?
+        let id = first.audio_buses[0].id.value
+        let limiter = freemix.protocol.DspDeskLimiter { enabled: true, ..freemix.protocol.DspDeskRack.neutral().limiter }
+        let command = dspc_own(core.show(), id, .Limiter { settings: limiter })
+        assert dsp_desk_audit(command) == "{\"operation\":\"dsp_limiter\",\"project_bus\":${id}}"
+        assert pc_accepted_revision(dspc_send(mut core, "a", .Dsp { operation: command.clone() })?) == 1
+        assert dspc_send(mut core, "late", .Dsp { operation: command })? is .Rejected { fields, .. } && fields[0].code == "dsp_changed"
+        assert dspc_send(mut core, "none", .Dsp { operation: dspc_own(core.show(), 77, .Eq { enabled: true }) })? is .Rejected { fields, .. } && fields[0].code == "unknown_bus"
+        let saved = project_from_show(first, core.show())
+        assert saved.audio_buses[0].dsp is .Some(dsp) && dsp.limiter.enabled && saved.validate().is_valid()
+        let again = std.json.decode<Vec<freemix.model.AudioBus>>(std.json.encode(saved.audio_buses))?
+        assert again == saved.audio_buses && freemix.engine.from_project(saved)?.buses == core.show().buses
+        let back = recover_control_core(aia_config(path), path)?
+        assert back.revision() == 1 && back.show().buses == core.show().buses
+        assert dspc_send(mut core, "undo", .Undo { expected_edit: edit_history_from_show(core.show(), core.revision()).next_undo ?? 0 })? is .Accepted { .. }
+        assert std.json.encode(project_from_show(first, core.show()).audio_buses) == bytes
+    }
+}
+
 test "bus racks: retry key" {
     provide { RkHost } {
         let show = rk_core(.Outputs, "")?.show()

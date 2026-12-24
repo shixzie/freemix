@@ -111,8 +111,12 @@ priv fn feed_files_moved(launch: FeedLaunch) -> bool needs { std.sys.Fs } {
 /// Checks every pinned file again after each read and before anything is
 /// parsed. The job does not say which source it is for, so one moved file
 /// stops all file and HTTPS reads.
-priv layer FeedFiles(launch: FeedLaunch): freemix.data.ProviderIo needs { freemix.data.ProviderIo, std.sys.Fs } {
+priv layer FeedFiles(launch: FeedLaunch): freemix.data.ProviderIo needs { freemix.data.ProviderIo, std.sys.Fs, DataFeeds } {
     fn read(target: freemix.data.ProviderTarget) -> Vec<u8> fails { freemix.data.ProviderFault } {
+        if target.is_local() {
+            let .Some(rows) = DataFeeds.local_rows() else { fail freemix.data.ProviderFault.Unreachable }
+            return rows
+        }
         let bytes = freemix.data.ProviderIo.read(target)?
         if feed_files_moved(launch) { fail freemix.data.ProviderFault.Denied }
         bytes

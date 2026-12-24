@@ -89,6 +89,8 @@ priv fn feed_page_kind(kind: str) -> freemix.ui.GuideText {
         "https" => freemix.ui.guide_text("web address", "dirección web"),
         "push" => freemix.ui.guide_text("sent to us", "nos envía datos"),
         "postgres" => freemix.ui.guide_text("PostgreSQL", "PostgreSQL"),
+        "mysql" => freemix.ui.guide_text("MySQL", "MySQL"),
+        "social" => freemix.ui.guide_text("Approved messages", "Mensajes aprobados"),
         "lines" => freemix.ui.guide_text("line stream", "flujo de líneas"),
         "websocket" => freemix.ui.guide_text("WebSocket", "WebSocket"),
         "irc" => freemix.ui.guide_text("IRC chat", "chat IRC"),

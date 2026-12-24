@@ -1,0 +1,17 @@
+namespace freemix.browser
+
+test "browser host: a name the page may not use is never looked up" {
+    let hosts = browser_lookup_hosts(.Some("show.example,*.cdn.example,"))
+    assert hosts.len() == 2
+    for host in ["show.example", "SHOW.example", "a.cdn.example"] { assert browser_may_look_up(hosts, host) }
+    // The part in front could be anything the page wants to tell somebody.
+    for host in ["secret.show.example", "cdn.example", "secret.evil.example", "", "a b", "show.example.evil.example"] { assert !browser_may_look_up(hosts, host) }
+    assert !browser_may_look_up(browser_lookup_hosts(.None), "show.example")
+    let grant = test_grant(7)
+    grant.hosts = ["*.cdn.example", "10.0.0.5"]
+    assert lookup_hosts_text(grant) == "overlay.example,*.cdn.example,10.0.0.5"
+    let plan = chromium_plan { name =>
+        if name == BROWSER_ENV_HOSTS { .Some(lookup_hosts_text(grant)) } else if name == BROWSER_ENV_SPACE { .Some("/s") } else if name == BROWSER_ENV_INPUT { .Some("7") } else { .None }
+    }
+    assert plan is .Some(p) && p.hosts.len() == 3 && browser_may_look_up(p.hosts, "a.cdn.example")
+}

@@ -491,8 +491,9 @@ priv fn designer_restack(layers: [freemix.protocol.WireSceneLayer], id: u32, for
     .None
 }
 
-priv fn designer_free_id(layers: [freemix.protocol.WireSceneLayer]) -> Option<u32> {
-    let top: u32 = 0
+/// `used`: the highest number the scene ever used. The show refuses that of a removed layer.
+priv fn designer_free_id(layers: [freemix.protocol.WireSceneLayer], used: u32) -> Option<u32> {
+    let top = used
     for l in layers { top = std.num.max(top, l.id.value) }
     if top < std.u32.MAX { return .Some(top + 1) }
     let next: u32 = 1
@@ -531,7 +532,7 @@ priv fn designer_added(s: DesignerState, layout: freemix.protocol.SceneLayout) -
     if source is .Scene { scene } && scene == layout.scene { return .Err("A scene cannot contain itself.") }
     let full = designer_room(s.layers, true)
     if !full.is_empty() { return .Err(full) }
-    let .Some(id) = designer_free_id(s.layers) else { return .Err("No layer ID is free.") }
+    let .Some(id) = designer_free_id(s.layers, layout.top_layer) else { return .Err("No layer ID is free.") }
     // In front of everything: last in scene order at the highest stack order.
     let z_order: i32 = 0
     for l in s.layers { z_order = std.num.max(z_order, l.z_order) }
@@ -574,7 +575,7 @@ priv fn designer_planned(s: DesignerState, layout: freemix.protocol.SceneLayout,
         DS_COPY => {
             let full = designer_room(s.layers, layer.enabled)
             if !full.is_empty() { return .Err(full) }
-            let .Some(copy) = designer_free_id(s.layers) else { return .Err("No layer ID is free.") }
+            let .Some(copy) = designer_free_id(s.layers, layout.top_layer) else { return .Err("No layer ID is free.") }
             let next = layer.clone()
             next.id = freemix.protocol.WireSceneLayerId { value: copy }
             next.name = designer_copy_name(layer.name)
@@ -645,6 +646,7 @@ priv fn designer_current(layers: [freemix.protocol.WireSceneLayer], id: u32, cha
         .Matte { .. } => .Matte { matte: l.matte.clone() },
         .Effects { .. } => .Effects { effects: l.effects.clone() },
         .Move { .. } => .Move { index: i.to_u32() },
+        .Source { .. } => .Source { source: l.source },
         .Add { .. } | .Remove => .Add { index: 0, layer: l.clone() },
     })
 }
@@ -671,6 +673,7 @@ priv fn designer_land(mut layers: Vec<freemix.protocol.WireSceneLayer>, id: u32,
         .Move { index } => if layers.try_remove(i) is .Some(l) {
             layers.insert(std.num.min(index.to_u64(), layers.len()), l.clone()) catch { _ => () }
         },
+        .Source { source } => { layers[i].source = source }
         .Add { .. } => (),
         .Remove => { let _ = layers.try_remove(i) }
     }

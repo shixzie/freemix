@@ -1,0 +1,193 @@
+namespace freemix.io
+
+// The kernel structures of <linux/videodev2.h> that a camera needs, as bytes,
+// for 64-bit little-endian Linux. Nothing here makes a call: a request goes
+// out as a number and a body, and the kernel writes its answer into the body.
+
+pub const V4L2_QUERYCAP: u64 = 0x8068_5600
+pub const V4L2_ENUM_FMT: u64 = 0xC040_5602
+pub const V4L2_G_FMT: u64 = 0xC0D0_5604
+pub const V4L2_S_FMT: u64 = 0xC0D0_5605
+pub const V4L2_REQBUFS: u64 = 0xC014_5608
+pub const V4L2_QUERYBUF: u64 = 0xC058_5609
+pub const V4L2_QBUF: u64 = 0xC058_560F
+pub const V4L2_DQBUF: u64 = 0xC058_5611
+pub const V4L2_STREAMON: u64 = 0x4004_5612
+pub const V4L2_STREAMOFF: u64 = 0x4004_5613
+pub const V4L2_G_PARM: u64 = 0xC0CC_5615
+pub const V4L2_S_PARM: u64 = 0xC0CC_5616
+pub const V4L2_ENUMINPUT: u64 = 0xC050_561A
+pub const V4L2_G_INPUT: u64 = 0x8004_5626
+pub const V4L2_S_INPUT: u64 = 0xC004_5627
+pub const V4L2_ENUM_FRAMESIZES: u64 = 0xC02C_564A
+pub const V4L2_ENUM_FRAMEINTERVALS: u64 = 0xC034_564B
+
+priv const V4L2_CAPTURE: u32 = 1
+priv const V4L2_MMAP: u32 = 1
+priv const V4L2_CAP_CAPTURE: u32 = 0x1
+priv const V4L2_CAP_STREAMING: u32 = 0x0400_0000
+priv const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000
+/// The kernel met an error while it filled this buffer.
+priv const V4L2_BUF_ERROR: u32 = 0x40
+/// No power, no signal, no horizontal or colour lock, no sync, no carrier.
+priv const V4L2_NO_PICTURE: u32 = 0x0001_0303
+
+/// A zeroed body of the size that the request number itself carries.
+pub fn v4l2_body(request: u64) -> Vec<u8> { Vec.filled((request >> 16) & 0x3fff, 0u8) }
+
+priv fn v4l2_put(mut b: Vec<u8>, at: u64, v: u32) {
+    for i in 0..4u64 { b[at + i] = ((v.to_u64() >> (i * 8)) & 0xff).to_u8() }
+}
+
+priv fn v4l2_word(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) }
+
+priv fn v4l2_pair(b: [u8], at: u64) -> V4l2Rate { V4l2Rate { num: v4l2_word(b, at).to_u64(), den: v4l2_word(b, at + 4).to_u64() } }
+
+/// Text up to the first zero, without control characters.
+priv fn v4l2_text(b: [u8], at: u64, most: u64) -> str {
+    let end = at
+    while end < at + most && b[end] != 0 { end += 1 }
+    capture_bounded_text(std.text.from_utf8_lossy(b[at..end]), MAX_CAPTURE_TEXT_BYTES)
+}
+
+/// A request that carries an index, and for the frame lists the format and the size it is about.
+pub fn v4l2_indexed(request: u64, index: u64, fourcc: u32, size: V4l2Size) -> Vec<u8> {
+    let b = v4l2_body(request)
+    v4l2_put(mut b, 0, index.to_u32())
+    if request == V4L2_ENUM_FMT { v4l2_put(mut b, 4, V4L2_CAPTURE) }
+    if request == V4L2_ENUM_FRAMESIZES || request == V4L2_ENUM_FRAMEINTERVALS { v4l2_put(mut b, 4, fourcc) }
+    if request == V4L2_ENUM_FRAMEINTERVALS {
+        v4l2_put(mut b, 8, size.width.to_u32())
+        v4l2_put(mut b, 12, size.height.to_u32())
+    }
+    b
+}
+
+/// For the requests whose first word is the buffer type or a plain number.
+pub fn v4l2_typed(request: u64) -> Vec<u8> {
+    let b = v4l2_body(request)
+    v4l2_put(mut b, 0, V4L2_CAPTURE)
+    b
+}
+
+@derive(Eq, Show)
+pub struct V4l2Identity { pub driver: str, pub card: str, pub bus: str, pub camera: bool }
+
+pub fn v4l2_identity(b: [u8]) -> V4l2Identity {
+    let whole = v4l2_word(b, 84)
+    // A second node of a camera carries its metadata; only the node's own word tells them apart.
+    let own = if whole & V4L2_CAP_DEVICE_CAPS != 0 { v4l2_word(b, 88) } else { whole }
+    V4l2Identity { driver: v4l2_text(b, 0, 16), card: v4l2_text(b, 16, 32), bus: v4l2_text(b, 48, 32),
+        camera: own & V4L2_CAP_CAPTURE != 0 && own & V4L2_CAP_STREAMING != 0 }
+}
+
+pub fn v4l2_listed_format(b: [u8]) -> u32 { v4l2_word(b, 44) }
+
+/// One entry of the size list. A range stands for all of its standard sizes and ends the list.
+pub fn v4l2_listed_sizes(b: [u8]) -> (Vec<V4l2Size>, bool) {
+    let w: [u64; 6] = [0u64; 6]
+    for i in 0..6u64 { w[i] = v4l2_word(b, 12 + i * 4).to_u64() }
+    if v4l2_word(b, 8) == 1 { return ([V4l2Size { width: w[0], height: w[1] }].to_vec(), false) }
+    (v4l2_stepwise_sizes(w[0], w[1], w[2], w[3], w[4], w[5]), true)
+}
+
+/// One entry of the interval list, in seconds for each frame. True ends the list.
+pub fn v4l2_listed_interval(b: [u8]) -> (V4l2RawIntervals, bool) {
+    if v4l2_word(b, 16) == 1 { return (.Discrete { intervals: [v4l2_pair(b, 20)] }, false) }
+    (.Range { min: v4l2_pair(b, 20), max: v4l2_pair(b, 28) }, true)
+}
+
+@derive(Copy, Eq, Show)
+pub struct V4l2Input { pub picture: bool }
+
+pub fn v4l2_input(b: [u8]) -> V4l2Input { V4l2Input { picture: v4l2_word(b, 56) & V4L2_NO_PICTURE == 0 } }
+
+/// How the camera codes colour. The kernel's own defaults apply where a driver says nothing.
+@derive(Copy, Eq, Show)
+pub struct V4l2Coding { pub bt709: bool, pub full: bool }
+
+@derive(Copy, Eq, Show)
+pub struct V4l2Picture {
+    pub width: u64
+    pub height: u64
+    pub fourcc: u32
+    pub field: u64
+    pub stride: u64
+    pub bytes: u64
+    pub coding: V4l2Coding
+}
+
+pub fn v4l2_picture(b: [u8]) -> V4l2Picture {
+    let space = v4l2_word(b, 40)
+    let matrix = v4l2_word(b, 52)
+    let range = v4l2_word(b, 56)
+    V4l2Picture {
+        width: v4l2_word(b, 8).to_u64(), height: v4l2_word(b, 12).to_u64(), fourcc: v4l2_word(b, 16), field: v4l2_word(b, 20).to_u64(),
+        stride: v4l2_word(b, 24).to_u64(), bytes: v4l2_word(b, 28).to_u64(),
+        coding: V4l2Coding {
+            // V4L2_YCBCR_ENC_709 and XV709, or none said with V4L2_COLORSPACE_REC709.
+            bt709: matrix == 2 || matrix == 4 || matrix == 0 && space == 3,
+            // V4L2_QUANTIZATION_FULL_RANGE, or none said with V4L2_COLORSPACE_JPEG.
+            full: range == 1 || range == 0 && space == 7,
+        },
+    }
+}
+
+pub fn v4l2_wish(width: u64, height: u64, fourcc: u32) -> Vec<u8> {
+    let b = v4l2_typed(V4L2_S_FMT)
+    v4l2_put(mut b, 8, width.to_u32())
+    v4l2_put(mut b, 12, height.to_u32())
+    v4l2_put(mut b, 16, fourcc)
+    v4l2_put(mut b, 20, V4L2_FIELD_NONE.to_u32())
+    b
+}
+
+/// The interval is the rate turned over.
+pub fn v4l2_wished_rate(rate: freemix.types.FrameRate) -> Vec<u8> {
+    let b = v4l2_typed(V4L2_S_PARM)
+    v4l2_put(mut b, 12, rate.den.to_u32())
+    v4l2_put(mut b, 16, rate.num.to_u32())
+    b
+}
+
+pub fn v4l2_interval(b: [u8]) -> V4l2Rate { v4l2_pair(b, 12) }
+
+/// Whether `interval` is `rate` up to a thousandth: USB cameras count in units of 100 ns.
+pub fn v4l2_same_rate(interval: V4l2Rate, rate: freemix.types.FrameRate) -> bool {
+    if interval.num == 0 || interval.den == 0 { return false }
+    let got = interval.den * rate.den
+    let want = rate.num * interval.num
+    (if got > want { got - want } else { want - got }) <= want / 2000
+}
+
+pub fn v4l2_request_buffers(count: u64) -> Vec<u8> {
+    let b = v4l2_body(V4L2_REQBUFS)
+    v4l2_put(mut b, 0, count.to_u32())
+    v4l2_put(mut b, 4, V4L2_CAPTURE)
+    v4l2_put(mut b, 8, V4L2_MMAP)
+    b
+}
+
+pub fn v4l2_buffer(index: u64) -> Vec<u8> {
+    let b = v4l2_body(V4L2_QBUF)
+    v4l2_put(mut b, 0, index.to_u32())
+    v4l2_put(mut b, 4, V4L2_CAPTURE)
+    v4l2_put(mut b, 60, V4L2_MMAP)
+    b
+}
+
+@derive(Copy, Eq, Show)
+pub struct V4l2Filled {
+    pub index: u64
+    pub used: u64
+    pub sequence: u64
+    pub broken: bool
+    /// Only in the answer about where a buffer lies.
+    pub offset: u64
+    pub length: u64
+}
+
+pub fn v4l2_filled(b: [u8]) -> V4l2Filled {
+    V4l2Filled { index: v4l2_word(b, 0).to_u64(), used: v4l2_word(b, 8).to_u64(), sequence: v4l2_word(b, 56).to_u64(),
+        broken: v4l2_word(b, 12) & V4L2_BUF_ERROR != 0, offset: v4l2_word(b, 64).to_u64(), length: v4l2_word(b, 72).to_u64() }
+}

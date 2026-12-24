@@ -115,6 +115,43 @@ test "timecode midi: the desk follows the device and sends the show's time at ev
     }
 }
 
+test "timecode midi: the show's count goes on by one a frame wherever in it the messages come" {
+    for phase in 0..40u64 {
+        let rate = freemix.types.FPS_25
+        let show = td_show(rate)
+        let setup = td_setup(show)?
+        setup.input = .None
+        setup.midi = .Some(.In)
+        show.house.setup = .Some(setup)
+        let desk = TimecodeDesk {}
+        let q: u64 = 0
+        let before: Option<u64> = .None
+        for tick in 0..700u64 {
+            let now = 5 * tick
+            let events: Vec<MidiEvent> = []
+            // Each comes up to 6 ms late.
+            while 10 * q + phase + q * 7919 % 7 <= now {
+                let at = 360_000 + q
+                let m = freemix.timecode_ltc.mtc_quarter(freemix.timecode_ltc.ltc_label(at / 8 * 2, 25, false), 25, at % 8)
+                events.push(.Short { tag: 1, count: 2, first: m[0], second: m[1], third: 0 })
+                q += 1
+            }
+            let _ = timecode_midi_turn(mut desk, true, events.view_of(), now)
+            if tick % 8 == tick / 8 % 2 {
+                timecode_tick(mut desk, show, [], td_samples(show.current_frame, rate), now)
+                let number = timecode_at(desk, show.current_frame, rate) ?? fail std.NotFound {}
+                if tick > 240 {
+                    assert before == .Some(number - 1)
+                    let truth = 90_000.0 + (now.to_f64() - phase.to_f64()) / 40.0
+                    assert std.f64.abs(number.to_f64() - truth) < 1.4
+                }
+                before = .Some(number)
+                show.current_frame += 1
+            }
+        }
+    }
+}
+
 test "timecode midi: the launch option is taken out once, with a name" {
     let (rest, name) = take_timecode_midi_option(["serve", "a", "--timecode-midi", "Desk", "--x"].to_vec())?
     assert rest == ["serve", "a", "--x"].to_vec() && name == .Some("Desk")

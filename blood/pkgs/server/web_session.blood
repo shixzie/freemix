@@ -48,7 +48,7 @@ priv fn session_record(message: freemix.protocol.ServerMessage, role: freemix.pr
         .Talkback(_) => if web || !role.allows_transition() { fail denied },
         .Animation(_) => if web || !role.allows_edit() { fail denied },
         .VirtualDesk(page) => if !page.safe_for(role, web) { fail denied },
-        .DiagnosticsResponse(_) | .HealthStatus(_) | .Statistics(_) | .SurfaceDesk(_) | .Admission(_) => if web { fail denied },
+        .DiagnosticsResponse(_) | .HealthStatus(_) | .Statistics(_) | .Phones(_) | .SurfaceDesk(_) | .Admission(_) => if web { fail denied },
         .RelayDesk(_) => if web || role != .Admin { fail denied },
         .PluginDesk(_) => if web || !role.allows_audio() { fail denied },
         .GradeDesk(page) => if !page.safe_for(role, web) { fail denied },

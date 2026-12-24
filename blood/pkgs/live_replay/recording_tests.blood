@@ -1,5 +1,7 @@
 namespace freemix.live_replay
 
+priv fn first_ns(p: ReplayPlayout) -> i64 { if p.a is .Some(o) { o.position_ns } else { 0i64 } }
+
 test "both decks deliver one clock boundary, and a repeated cue invalidates previously buffered samples" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
         let c = test_config("/pair")
@@ -11,11 +13,16 @@ test "both decks deliver one clock boundary, and a repeated cue invalidates prev
             assert tell(mut w, .Link { input: wid(11), linked: .Some(wid(12)) }) == .Done(.Done)
             assert tell(mut w, .Play { input: wid(11), speed: .Full }) == .Done(.Done)
             play_decks(mut w, FRAME)
+            // The first tick of a deck that moves waits for the second.
+            let early = ReplayDesk.playout()
+            assert early.state.a.playing && early.a.is_none() && early.b.is_none()
+            play_decks(mut w, 2 * FRAME)
             let first = ReplayDesk.playout()
             assert first.state.a.playing && first.state.b.playing
             assert first.a is .Some(a) && first.b is .Some(b) && a.position_ns == b.position_ns && a.audio == b.audio
-            assert ReplayDesk.take(.A).is_none() && ReplayDesk.take(.B).is_none()
-            play_decks(mut w, 2 * FRAME)
+            assert ReplayDesk.take(.A) is .Some(waits) && waits.position_ns == first_ns(first) + FRAME.to_i64()
+            assert ReplayDesk.take(.A).is_none() && ReplayDesk.take(.B) is .Some(_)
+            play_decks(mut w, 3 * FRAME)
             assert tell(mut w, .Cue { input: wid(11), event: 1, angle: .None }) == .Done(.Done)
             let again = ReplayDesk.playout()
             assert again.generation_a != first.generation_a && again.generation_b != first.generation_b

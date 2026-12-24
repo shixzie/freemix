@@ -247,7 +247,7 @@ priv fn scripts_link_read(mut s: ScriptsLink, message: freemix.protocol.ScriptDe
         }
         // It went between the list and the detail.
         .Unknown { .. } => s.detail = .None,
-        .Module { .. } => return scripts_link_again(mut s, now_ms.saturating_add(SCRIPTS_LINK_POLL_MS)),
+        .Module { .. } | .Bytes { .. } => return scripts_link_again(mut s, now_ms.saturating_add(SCRIPTS_LINK_POLL_MS)),
     }
     s.current = true
     s.problem = freemix.ui.guide_text("", "")

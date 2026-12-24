@@ -75,7 +75,7 @@ test "lifecycle: a held movie does not tick, close drops transport and undo reop
     assert !reopened.input_held(input)
     assert reopened.inputs[4].held_at == 0
     let removed = ok(reopened, .RemoveInput { input }).show
-    let reused = ok(removed, .AddInput { input, name: "Movie", source: .Bars }).show
+    let reused = ok(removed, .AddInput { input: input6(), name: "Movie", source: .Bars }).show
     assert reused.inputs[4].generation > reopened.inputs[4].generation
 }
 

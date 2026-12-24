@@ -1,0 +1,167 @@
+namespace freemix.live_video
+
+test "deep: codes and light share one set of workers and one store of buffers" {
+    provide { std.tasks.PoolTasks, Bands.Pooled } {
+        let from: Vec<u8> = []
+        for i in 0..160u64 * 90 * 4 { from.push((i * 7 % 251).to_u8()) }
+        let out = Bands.take_bytes(from.len())
+        assert Bands.pixels(mut out, 160, .Copy(from)) && out == from
+        // A source that is too short is an answer, not a crash.
+        let short: Vec<u8> = [1, 2, 3]
+        assert !Bands.pixels(mut out, 160, .Copy(short))
+        Bands.give_bytes(move out)
+        let again = Bands.take_bytes(from.len())
+        assert again == from
+        assert Bands.take(from.len()).len() == from.len()
+        assert Bands.take_bytes(from.len()) != from
+    }
+}
+
+/// Two cameras: one full of colour ramps with soft alpha, one behind it.
+priv fn dbt_rig(layer: freemix.model.Layer) -> (freemix.engine.ShowState, freemix.model.Project, Vec<freemix.render.SourceFrame>) {
+    let back = box(0, 0, 64, 32)
+    back.id = freemix.types.LayerId { value: 90 }
+    back.source = .Input { id: vid(20) }
+    back.z_order = -1
+    let front = layer.clone()
+    front.source = .Input { id: vid(21) }
+    let (show, project) = rig([move back, move front].to_vec())
+    for n in [20u64, 21] {
+        let row = freemix.engine.ShowInput.initial(vid(n), "Camera", .Device { stable_key: "c${n}" })
+        show.inputs.push(move row)
+    }
+    let frames: Vec<freemix.render.SourceFrame> = []
+    for n in [20u64, 21] {
+        let data: Vec<u8> = []
+        for i in 0..W * H {
+            dp_push(mut data, 1023)
+            dp_push(mut data, (64 + (i * 7 + n * 31) % 877).to_u32())
+            dp_push(mut data, (300 + i % 400).to_u32())
+            dp_push(mut data, (300 + i / 8 % 400).to_u32())
+        }
+        frames.push(fl_frame(n, .Ayuv64, W, H, freemix.types.BT709_LIMITED, move data))
+    }
+    (show, project, frames)
+}
+
+priv fn dbt_effect(name: str, values: Vec<i32>) -> freemix.model.LayerEffect {
+    freemix.model.LayerEffect { name: name.clone(), parameters: values.clone() }
+}
+
+test "deep: keys, mattes, effects and light wrap are the same bits on one thread and on all" {
+    let plain = box(4, 2, 50, 28)
+    let keyed = plain.clone()
+    keyed.key = .Some(.Chroma(freemix.model.ChromaLayerKey { red: 40, green: 200, blue: 60, similarity: 60, smoothness: 90, spill: 180,
+        refinement: freemix.model.KeyRefinement { clip_black: 20, clip_white: 220, choke: 2, edge_softness: 3, light_wrap: 200, light_wrap_width: 4 } }))
+    let luma = plain.clone()
+    luma.key = .Some(.Luma(freemix.model.LumaLayerKey { low: 40, high: 200, softness: 60, invert: false }))
+    luma.effects = [dbt_effect("saturation", [40]), dbt_effect("sharpen", [500]), dbt_effect("levels", [10, 240])]
+    let soft = plain.clone()
+    soft.effects = [dbt_effect("blur", [5]), dbt_effect("brightness_contrast", [10, 20]), dbt_effect("flip", [1, 0]), dbt_effect("deinterlace", [0])]
+    for layer in [plain, keyed, luma, soft] {
+        let (show, project, frames) = dbt_rig(layer)
+        let bus: DeepRoute = .Bus(fl_scene1())
+        let one = provide { Bands.Inline } { render_deep_on(mut dp_deep(), show, project, frames, bus, W, H, deep_options(DEEP_SDR))? }
+        let cache = dp_deep()
+        provide { std.tasks.PoolTasks, Bands.Pooled } {
+            for _ in 0..3 { assert render_deep_on(mut cache, show, project, frames, bus, W, H, deep_options(DEEP_SDR))? == one }
+        }
+        assert cache.linear.fallbacks == 0
+    }
+}
+
+test "deep: a garbage matte is worked out once for as long as it stands still" {
+    provide { Bands.Inline } {
+        let covers = MatteCovers {}
+        let still = freemix.compositor.GarbageMatte.inset(100)
+        for _ in 0..5 { assert cover_place(mut covers, still, 64, 32, 3)? == 0 }
+        assert covers.made == 1
+        let _ = cover_place(mut covers, freemix.compositor.GarbageMatte.inset(120), 64, 32, 3)?
+        let _ = cover_place(mut covers, still, 64, 32, 4)?
+        assert covers.made == 3 && covers.rows.len() == 3
+        // Only so much is kept, and what is in use stays.
+        for n in 0..12u64 { let _ = cover_place(mut covers, freemix.compositor.GarbageMatte.inset(200 + n), 3840, 1080, 0)? }
+        let held: u64 = 0
+        for row in covers.rows { held += row.plane.len() }
+        assert held <= COVER_SAMPLES && covers.rows.len() > 1
+    }
+}
+
+priv fn dbt_luma(f: freemix.types.RawVideo, x: u64, y: u64) -> i64 {
+    let at = (y * f.format.dims.width + x) * 2
+    ((f.data[at].to_u32() + f.data[at + 1].to_u32() * 256) / 64).to_i64()
+}
+
+test "deep: key and fill carry every 10-bit level of their source, and a solid key is exact" {
+    let (show, project) = kf_rig()
+    let wide: u64 = 960
+    let data: Vec<u8> = []
+    for y in 0..4u64 { for x in 0..wide {
+        // Alpha and luma run against each other; the ends are quite solid and quite clear.
+        let step = std.num.min(x, 876)
+        let alpha = (step * 65_535 / 876).to_u32()
+        data.push((alpha & 255).to_u8())
+        data.push((alpha >> 8).to_u8())
+        dp_push(mut data, (940 - step).to_u32())
+        dp_push(mut data, 512)
+        dp_push(mut data, 512)
+    } }
+    project.settings.video.dims = freemix.types.VideoDimensions { width: wide, height: 4 }
+    let frames = [fl_frame(20, .Ayuv64, wide, 4, freemix.types.BT709_LIMITED, move data)]
+    let options = deep_options(DEEP_SDR)
+    for color in [KeyFillColor.Straight, .Premultiplied] {
+        for invert_key in [false, true] {
+            let look = KeyFillLook { color, invert_key }
+            let pair = provide { Bands.Inline } { render_key_fill_deep(mut dp_deep(), show, project, frames, vid(20), look, wide, 4, options)? }
+            let spread = provide { std.tasks.PoolTasks } { provide { Bands.Pooled } {
+                render_key_fill_deep(mut dp_deep(), show, project, frames, vid(20), look, wide, 4, options)? } }
+            assert spread == pair
+            assert pair.key.format.pixel == .P010 && pair.fill.format.pixel == .P010 && pair.key.pts_ns == pair.fill.pts_ns && pair.generation == 5
+            let seen: Vec<bool> = Vec.filled(1024, false)
+            let levels: u64 = 0
+            for x in 0..wide {
+                let step = std.num.min(x, 876).to_i64()
+                let key = if invert_key { 940 - step } else { 64 + step }
+                let got = dbt_luma(pair.key, x, 1)
+                assert (got - key).abs() <= 1
+                if step == 0 || step == 876 { assert got == key }
+                if !seen[got.to_u64()] { levels += 1 }
+                seen[got.to_u64()] = true
+                // Without coverage there is no colour to send.
+                if step < 4 { continue }
+                let straight = 940 - step
+                let fill = if color == .Straight { straight } else { 64 + (straight - 64) * step / 876 }
+                assert (dbt_luma(pair.fill, x, 1) - fill).abs() <= 2
+            }
+            assert levels >= 870
+        }
+    }
+    let clear = clear_key_fill_deep(show, KeyFillLook {}, 5, wide, 4, options)?
+    assert dbt_luma(clear.key, 9, 1) == 64 && dbt_luma(clear.fill, 9, 1) == 64 && clear.key.data.len() == wide * 4 * 3
+}
+
+/// 960 columns: a luma ramp of every code from 64 to 940, or an even 500.
+priv fn dbt_ramp(up: bool) -> Vec<u8> {
+    let data: Vec<u8> = []
+    for y in 0..4u64 { for x in 0..960u64 {
+        dp_push(mut data, 1023)
+        dp_push(mut data, if up { 64 + std.num.min(x, 876).to_u32() } else { 500 })
+        dp_push(mut data, 512)
+        dp_push(mut data, 512)
+    } }
+    move data
+}
+
+test "deep: a separate matte keys by the 10-bit brightness of another input" {
+    let (show, project) = kf_rig()
+    let wide: u64 = 960
+    project.settings.video.dims = freemix.types.VideoDimensions { width: wide, height: 4 }
+    let frames = [fl_frame(20, .Ayuv64, wide, 4, freemix.types.BT709_LIMITED, dbt_ramp(false)), fl_frame(23, .Ayuv64, wide, 4, freemix.types.BT709_LIMITED, dbt_ramp(true))]
+    let look = KeyFillLook { matte: .External { input: vid(23), channel: .Luma, levels: KeyFillLevels {} } }
+    let pair = provide { Bands.Inline } { render_key_fill_deep(mut dp_deep(), show, project, frames, vid(20), look, wide, 4, deep_options(DEEP_SDR))? }
+    assert pair.matte_generation == .Some(9)
+    for x in 0..877u64 {
+        assert (dbt_luma(pair.key, x, 2) - (64 + x.to_i64())).abs() <= 2
+        assert (dbt_luma(pair.fill, x, 2) - 500).abs() <= 1
+    }
+}

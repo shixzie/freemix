@@ -1,0 +1,60 @@
+namespace freemix.compositor
+
+// Eight pixels of a line at once, a vector for each channel. No function here
+// has a budget: a budget stops inlining, and a call empties every vector
+// register. `freemix.color` has the same helpers and cannot be seen from here.
+
+@derive(Copy)
+priv struct WidePixels { r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>, a: simd<f32, 8> }
+
+/// Samples in eight pixels.
+priv const WIDE: u64 = 32
+
+@inline(always)
+priv fn wide(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline(always)
+priv fn wide_channel(p: [simd<f32, 8>; 4], k: u64) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([p[0].lane(k), p[0].lane(k + 4), p[1].lane(k), p[1].lane(k + 4),
+        p[2].lane(k), p[2].lane(k + 4), p[3].lane(k), p[3].lane(k + 4)])
+}
+
+@inline(always)
+priv fn wide_load(row: [f32], i: u64) -> WidePixels {
+    let p = [std.simd.f32x8.load_slice(row, i), std.simd.f32x8.load_slice(row, i + 8), std.simd.f32x8.load_slice(row, i + 16), std.simd.f32x8.load_slice(row, i + 24)]
+    WidePixels { r: wide_channel(p, 0), g: wide_channel(p, 1), b: wide_channel(p, 2), a: wide_channel(p, 3) }
+}
+
+@inline(always)
+priv fn wide_two(p: WidePixels, k: u64) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([p.r.lane(k), p.g.lane(k), p.b.lane(k), p.a.lane(k), p.r.lane(k + 1), p.g.lane(k + 1), p.b.lane(k + 1), p.a.lane(k + 1)])
+}
+
+@inline(always)
+priv fn wide_store(p: WidePixels, mut row: [f32], i: u64) {
+    wide_two(p, 0).store_slice(mut row, i)
+    wide_two(p, 2).store_slice(mut row, i + 8)
+    wide_two(p, 4).store_slice(mut row, i + 16)
+    wide_two(p, 6).store_slice(mut row, i + 24)
+}
+
+@inline(always)
+priv fn wide_bits(v: simd<f32, 8>) -> simd<i32, 8> {
+    let b: [u8; 32] = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.i32x8.load(b, 0)
+}
+
+@inline(always)
+priv fn wide_floats(v: simd<i32, 8>) -> simd<f32, 8> {
+    let b: [u8; 32] = [0u8; 32]
+    v.store(mut b, 0)
+    std.simd.f32x8.load(b, 0)
+}
+
+@inline(always)
+priv fn wide_abs(v: simd<f32, 8>) -> simd<f32, 8> { wide_floats(wide_bits(v) & std.simd.i32x8.splat(0x7fff_ffff)) }
+
+/// `unit` on eight lanes; what is not a number is 0.
+@inline(always)
+priv fn wide_unit(v: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(v > wide(0.0), std.simd.f32x8.min(v, wide(1.0)), wide(0.0)) }

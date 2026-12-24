@@ -47,6 +47,7 @@ priv struct DiagnosticWatch {
     announced: u64 = 0
     pushed: u64 = 0
     pushed_ms: Option<u64> = .None
+    inputs: freemix.daemon_statistics.InputMeter = freemix.daemon_statistics.InputMeter.new()
 }
 
 priv fn new_diagnostics() -> DiagnosticWatch {
@@ -284,9 +285,22 @@ priv fn hardware_encoder(name: str) -> bool {
     false
 }
 
+/// Every reader that owes the show a picture on each tick, with the ticks on which it had none. Cameras,
+/// screens, pages and OMT senders keep a time of their own and only count their sound, so they are not named.
+priv fn input_looks(live: MediaState) -> Vec<freemix.daemon_statistics.InputLook> {
+    let out: Vec<freemix.daemon_statistics.InputLook> = []
+    for f in live.feeds { if f.video && !f.closed { out.push(freemix.daemon_statistics.InputLook { input: f.id.value, without: f.status.underruns }) } }
+    for f in live.srt.feeds { if f.health.pictures > 0 { out.push(freemix.daemon_statistics.InputLook { input: f.id.value, without: f.health.underruns }) } }
+    for f in live.publishers.feeds { if f.health.pictures > 0 { out.push(freemix.daemon_statistics.InputLook { input: f.plan.grant.input, without: f.health.underruns }) } }
+    for d in live.discs.slots { if d.health.pictures > 0 { out.push(freemix.daemon_statistics.InputLook { input: d.id.value, without: d.health.underruns }) } }
+    for i in live.images.inputs { out.push(freemix.daemon_statistics.InputLook { input: i.status.input, without: i.status.underruns }) }
+    out
+}
+
 /// Encoders that run now, and the folders they and the replay write to.
 priv fn show_facts(live: MediaState, status: MediaStatus) -> ShowFacts {
     let out = ShowFacts {}
+    if timecode_trouble(live.timecode) is .Some(t) { out.timecode = .Some((t.free_ms / 1_000, t.jumps)) }
     for d in status.destinations {
         if d.generation == 0 || !d.desired || !(d.state is "live" | "congested" | "recording" | "running") { continue }
         let row = freemix.daemon_statistics.EncoderCounters { id: d.id, recorder: d.kind == "recorder", generation: d.generation,
@@ -317,21 +331,29 @@ priv fn watch_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<D
         health_due(watch, now_ms)
     }
     if !due { return }
-    let (status, sync, free, starts, helpers, facts) = media.with { live =>
+    let (status, sync, free, starts, helpers, facts, looks, clock) = media.with { live =>
         let status = describe_media(live)
         let facts = show_facts(live, status)
-        (status, sync_readings(live), live.disk.available, helper_starts(live), helper_count(live), facts)
+        (status, sync_readings(live), live.disk.available, helper_starts(live), helper_count(live), facts, input_looks(live), timecode_trouble(live.timecode) ?? TimecodeTrouble {})
     }
     let host = StatisticsDesk.signals()
-    let news = health.with { mut watch =>
+    let (news, paces) = health.with { mut watch =>
+        // Before the measurement below, which starts the count of ticks over.
+        watch.inputs.look(now_ms, watch.ran, looks)
+        let paces = watch.inputs.paces()
         let restarts = note_helpers(mut watch, starts, helpers, now_ms)
         let extra = show_readings(mut watch, status, fenced, restarts, now_ms)
         for reading in host_readings(host, wall_ms) { extra.push(reading) }
+        // Without a source nothing is wrong, and what fired resolves.
+        extra.push(freemix.control.HealthReading { rule: .TimecodeLost, milli: std.num.min<u64>(clock.free_ms, 86_400_000).to_i64() })
+        extra.push(freemix.control.HealthReading { rule: .TimecodeJump, milli: std.num.min<u64>(clock.jump_milli, 1_000_000_000_000).to_i64() })
+        if freemix.daemon_statistics.worst_input_share(paces) is .Some(n) { extra.push(freemix.control.HealthReading { rule: .InputStutter, milli: n.to_i64() }) }
         measure_health(mut watch, status.destinations, free, sync, now_ms, extra, host.cpu_permille)
         let news = watch.desk.news(watch.announced)
         if !news.is_empty() { watch.announced = news[news.len() - 1].sequence }
-        news
+        (news, paces)
     }
+    facts.inputs = paces
     if !news.is_empty() { StatisticsDesk.announce(news, wall_ms) }
     StatisticsDesk.offer(move facts)
 }

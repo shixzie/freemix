@@ -87,7 +87,7 @@ priv fn parse_production(endpoint: str, args: Vec<str>) -> RemoteInvocation fail
             "--json" if !json => json = true,
             "--details" if !details => details = true,
             "--as-admin" if !admin => admin = true,
-            "--wasm" if module.is_none() && more && !args[i + 1].is_empty() => {
+            "--wasm" | "--wat" if module.is_none() && more && !args[i + 1].is_empty() => {
                 i += 1
                 module = .Some(args[i].clone())
             }
@@ -116,7 +116,7 @@ priv fn parse_production(endpoint: str, args: Vec<str>) -> RemoteInvocation fail
     }
     if module is .Some(path) {
         if words.len() < 2 || words[0] != "script" || !(words[1] is "create" | "edit") {
-            fail remote_usage("--wasm applies to script create and script edit")
+            fail remote_usage("--wasm and --wat apply to script create and script edit")
         }
         words.push("wasm:${path}")
     }
@@ -178,10 +178,27 @@ priv fn read_script_file(path: str) -> str needs { std.sys.Fs } fails { CliFailu
     text
 }
 
-/// The module file in base64, which `script_send_module` cuts into pieces.
+/// A module in the text format takes more room than its binary.
+priv const MAX_MODULE_FILE: u64 = 1_048_576
+
+/// The module file, binary or in the text format, in base64, which `script_send_module` cuts into pieces.
 priv fn read_module_file(path: str) -> str needs { std.sys.Fs } fails { CliFailure } {
-    let bytes = read_remote_file(path, freemix.protocol.MAX_SCRIPT_MODULE_BYTES, "WebAssembly module")?
-    std.enc.base64_str(bytes.view_of(), .Standard)
+    let bytes = read_remote_file(path, MAX_MODULE_FILE, "WebAssembly module")?
+    let whole = bytes.view_of()
+    if whole.len() >= 4 && whole[0] == 0 {
+        if whole.len() > freemix.protocol.MAX_SCRIPT_MODULE_BYTES { fail CliFailure.domain("the WebAssembly module is over ${freemix.protocol.MAX_SCRIPT_MODULE_BYTES} bytes; nothing was sent") }
+        return std.enc.base64_str(whole, .Standard)
+    }
+    let text = bytes.to_str() catch { _ => fail CliFailure.domain("the file is neither a WebAssembly module nor its text format; nothing was sent") }
+    let made = match (try freemix.script.load_wat_script(text)) {
+        .Ok(module) => module.clone(),
+        .Err(e) => {
+            let why = e.what
+            fail CliFailure.domain("line ${e.line}, column ${e.column} of the module: ${why}; nothing was sent")
+        },
+    }
+    let raw: [u8] = made
+    std.enc.base64_str(raw, .Standard)
 }
 
 /// The same call with the content of its script or plugin state file in it.
@@ -383,6 +400,7 @@ priv fn production_remote_help() -> str {
     out.push("  an admin token and --as-admin on script create and script edit.\n")
     out.push("  --wasm FILE, or wasm:FILE, saves a WebAssembly module instead of text. It imports only freemix_v1, exports\n")
     out.push("  run, has at most 256 KiB, and may do what it imports. script log shows what runs did, said and why they ended.\n")
+    out.push("  The file may also be in the WebAssembly text format; --wat FILE is the same option. script wat ID prints that text.\n")
     out.push("  script show prints it as may=...; `undeclared` means the script has no such line.\n")
     out.push("  After a restart, look at a held run with script show ID --details before you resume it.\n")
     out.push("  script edit keeps the name or text you leave out. clock edit replaces every setting of the clock.\n")

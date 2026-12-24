@@ -1,8 +1,8 @@
 #!/bin/sh
 # Which FFmpegs really check a TLS server's certificate, against one real server (MediaMTX) with a good certificate,
-# one for another name and a self-signed one. The rule tested here is the one in pkgs/live_sink/tls_checks.blood:
-# where it trusts an FFmpeg, both bad certificates must be refused. Downloads are pinned by checksum. Linux x86-64.
-# Uses the installed FFmpeg, one 7.1 Uses the installed FFmpeg, one 7.1 and one 8.1 from BtbN. HTTPS comes from Python's server: a file, and a
+# one for another name, a self-signed one and one that ran out. The rule tested here is the one in pkgs/live_sink/tls_checks.blood:
+# where it trusts an FFmpeg, all bad certificates must be refused. Downloads are pinned by checksum. Linux x86-64.
+# Uses the installed FFmpeg, one 7.1 and one 8.1 from BtbN. HTTPS comes from Python's server: a file, and a
 # playlist whose own server is good while its segments lie on the one under test. Set FM_TLS_INSTALLED_ONLY=1 to skip those two.
 set -eu
 W="${FM_WORK:?set FM_WORK to an empty scratch directory}"
@@ -12,31 +12,17 @@ stop() { for p in $WEB $FEED $SERVER; do kill "$p" 2>/dev/null || true; wait "$p
 trap 'stop' EXIT
 trap 'exit 130' INT TERM
 fail() { echo "FAIL $1"; exit 1; }
-get() { # url sha256 file
-    curl -sSfL -m 300 -o "$3" "$1" || fail "download of $1"
-    echo "$2  $3" | sha256sum -c - >/dev/null 2>&1 || fail "checksum of $1"
-}
-get https://github.com/bluenviron/mediamtx/releases/download/v1.23.0/mediamtx_v1.23.0_linux_amd64.tar.gz \
+. tools/e2e/tls_lab.sh
+tls_get https://github.com/bluenviron/mediamtx/releases/download/v1.23.0/mediamtx_v1.23.0_linux_amd64.tar.gz \
     cd82c51ba450f2a495a54e3a2780c63cfe06fc2686ef453171b71759f1c30bbc "$T/mtx.tgz"
 tar -xzf "$T/mtx.tgz" -C "$T/mtx" mediamtx
 set -- "installed=$(command -v ffmpeg)"
 if [ -z "${FM_TLS_INSTALLED_ONLY:-}" ]; then
-    B=https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-07-31-14-10
-    get "$B/ffmpeg-n7.1.5-12-g1fdbca85aa-linux64-gpl-7.1.tar.xz" c1e6caf48923dd8e6bc5e54d51ba70c321175b8162ae9c414c392990e72f0e79 "$T/f71.txz"
-    get "$B/ffmpeg-n8.1.2-34-g9b6c8969e0-linux64-gpl-8.1.tar.xz" 09fc77be269c7053e438b7e96548e4af97604faf96a42c4a3c56a1ad74c22c0a "$T/f81.txz"
-    for v in f71 f81; do mkdir "$T/$v"; tar -xJf "$T/$v.txz" -C "$T/$v" --strip-components=1; set -- "$@" "$v=$T/$v/bin/ffmpeg"; done
+    for v in 7.1 8.1; do tls_ffmpeg "$v" "$T/f$v"; set -- "$@" "f$v=$T/f$v/bin/ffmpeg"; done
 fi
 
 cd "$S"
-openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout ca.key -out ca.pem -subj /CN=e2e-ca 2>/dev/null
-leaf() {
-    openssl req -newkey rsa:2048 -nodes -keyout "$1.key" -out "$1.csr" -subj "/CN=$2" 2>/dev/null
-    printf 'subjectAltName=DNS:%s\nbasicConstraints=CA:FALSE\n' "$2" > "$1.ext"
-    openssl x509 -req -in "$1.csr" -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile "$1.ext" -out "$1.pem" 2>/dev/null
-}
-leaf good localhost
-leaf wrong impostor.test
-openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout self.key -out self.pem -subj /CN=localhost -addext subjectAltName=DNS:localhost 2>/dev/null
+tls_certificates
 
 mkdir web
 ffmpeg -nostdin -v error -f lavfi -i testsrc=size=160x90:rate=25:duration=2 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -f mpegts web/clip.ts
@@ -90,38 +76,41 @@ push() {
     timeout 15 "$1" -nostdin -v error -re -f lavfi -i testsrc=size=160x90:rate=25:duration=1 -c:v libx264 -pix_fmt yuv420p \
         -tls_verify 1 -ca_file "$S/ca.pem" -f flv "$2" > pull.log 2>&1 && echo opened || echo refused
 }
-trusts() { # ffmpeg way: the rule of tls_checks.blood
+trusts() { # ffmpeg way host: the rule of tls_checks.blood
     major=$("$1" -hide_banner -version | sed -n 's/^libavformat *\([0-9]*\).*/\1/p')
     if "$1" -hide_banner -version | grep -q -e --enable-openssl && [ "$major" -lt 62 ]; then echo no; return; fi
+    if "$1" -hide_banner -version | grep -q -e --enable-openssl && [ "$3" = 127.0.0.1 ]; then echo no; return; fi
     if [ "$2" = https-list ]; then echo no; return; fi
     if [ "$2" = rtsps-pull ]; then "$1" -hide_banner -h demuxer=rtsp | grep -q '^ *-tls_verify ' || { echo no; return; }; fi
     echo yes
 }
 : > results
-for cert in good wrong self; do
+for cert in good wrong self old; do
     serve "$cert"
     for tool in "$@"; do
         name=${tool%%=*}; bin=${tool#*=}
-        echo "$name rtsps-pull $cert $(pull "$bin" rtsps://localhost:18322/key)" >> results
-        echo "$name rtmps-pull $cert $(pull "$bin" rtmps://localhost:11936/key)" >> results
-        echo "$name https-file $cert $(pull "$bin" https://localhost:18444/clip.ts)" >> results
-        echo "$name https-list $cert $(pull "$bin" https://localhost:18443/list.m3u8)" >> results
-        echo "$name rtmps-push $cert $(push "$bin" "rtmps://localhost:11936/push-$name")" >> results
+      for host in localhost 127.0.0.1; do
+        echo "$name rtsps-pull $cert $(pull "$bin" rtsps://$host:18322/key) $host" >> results
+        echo "$name rtmps-pull $cert $(pull "$bin" rtmps://$host:11936/key) $host" >> results
+        echo "$name https-file $cert $(pull "$bin" https://$host:18444/clip.ts) $host" >> results
+        echo "$name https-list $cert $(pull "$bin" https://$host:18443/list.m3u8) $host" >> results
+        echo "$name rtmps-push $cert $(push "$bin" "rtmps://$host:11936/push-$name") $host" >> results
+      done
     done
     stop
 done
 bad=0
 for tool in "$@"; do
     name=${tool%%=*}; bin=${tool#*=}
-    for way in rtsps-pull rtmps-pull rtmps-push https-file https-list; do
-        rule=$(trusts "$bin" "$way")
-        set -- $(awk -v n="$name" -v w="$way" '$1==n && $2==w {print $4}' results)
-        echo "$name $way: good=$1 wrong-name=$2 self-signed=$3 trusted=$rule"
+    for way in rtsps-pull rtmps-pull rtmps-push https-file https-list; do for host in localhost 127.0.0.1; do
+        rule=$(trusts "$bin" "$way" "$host")
+        set -- $(awk -v n="$name" -v w="$way" -v h="$host" '$1==n && $2==w && $5==h {print $4}' results)
+        echo "$name $way $host: good=$1 wrong-name=$2 self-signed=$3 expired=$4 trusted=$rule"
         [ "$1" = opened ] || bad=1
-        if [ "$rule" = yes ] && [ "$2$3" != refusedrefused ]; then bad=1; fi
+        if [ "$rule" = yes ] && [ "$2$3$4" != refusedrefusedrefused ]; then bad=1; fi
         # Not needlessly strict either.
-        if [ "$rule" = no ] && [ "$2$3" = refusedrefused ]; then bad=1; fi
-    done
+        if [ "$rule" = no ] && [ "$2$3$4" = refusedrefusedrefused ]; then bad=1; fi
+    done; done
 done
 [ "$bad" = 0 ] || fail "tls verify: the rule does not match what FFmpeg did"
-echo "PASS tls verify: FreeMix trusts exactly the FFmpegs and protocols that refused both impostors"
+echo "PASS tls verify: FreeMix trusts exactly the FFmpegs and protocols that refused all three impostors"

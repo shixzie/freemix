@@ -8,6 +8,8 @@ namespace freemix.live_sink
 //   rtsp.c). FFmpeg 8.0 declares the options on the reader and hands them on.
 // - Up to 7.1 a build with OpenSSL checks who signed the certificate but not
 //   whose it is, for every protocol (`tls_open` in tls_openssl.c). 8.0 does.
+// - Up to 8.1 a build with OpenSSL still does not when the address holds a
+//   number and not a name, as `rtsps://10.0.0.5/` does (`numerichost` there).
 //
 // Both are read from what FFmpeg says of itself, so a newer one needs no
 // change here, and an answer that is not understood counts as unchecked.
@@ -16,6 +18,8 @@ namespace freemix.live_sink
 pub struct TlsChecks {
     /// The certificate must belong to the host that was asked for.
     pub names: bool = false
+    /// The same where the host is given as an IP address.
+    pub addresses: bool = false
     /// `rtsps://` honours `tls_verify` at all.
     pub rtsps: bool = false
 }
@@ -39,8 +43,9 @@ priv fn avformat_major(version: str) -> u64 {
 /// From `ffmpeg -version` and `ffmpeg -h demuxer=rtsp`.
 priv fn tls_checks_of(version: str, rtsp_help: str) -> TlsChecks {
     let major = avformat_major(version)
-    let names = major > 0 && (!version.contains("--enable-openssl") || major >= 62)
-    TlsChecks { names, rtsps: names && listed_option(rtsp_help, "-tls_verify") }
+    let openssl = version.contains("--enable-openssl")
+    let names = major > 0 && (!openssl || major >= 62)
+    TlsChecks { names, addresses: major > 0 && !openssl, rtsps: names && listed_option(rtsp_help, "-tls_verify") }
 }
 
 /// Whether a line of an option listing starts with `name`.
@@ -52,9 +57,26 @@ priv fn listed_option(text: str, name: str) -> bool {
     false
 }
 
+/// Whether the system may take the host for a number: `10.0.0.5`, `[::1]`, but also `10.5` and `0x0a000005`.
+/// No name on the internet ends in a label that starts with a digit.
+priv fn numeric_host(url: str) -> bool {
+    let at = std.text.find(url, "://") ?? return false
+    let host = url[at + 3..].clone()
+    for end in ["/", "?", "#"] { if (try std.text.find(host, end)) is .Ok(n) { host = host[0..n].clone() } }
+    while (try std.text.find(host, "@")) is .Ok(n) { host = host[n + 1..].clone() }
+    if host.starts_with("[") { return true }
+    if (try std.text.find(host, ":")) is .Ok(n) { host = host[0..n].clone() }
+    if host.ends_with(".") { host = host[0..host.len() - 1].clone() }
+    let labels = std.text.split(host, ".")
+    let last = labels[labels.len() - 1]
+    !last.is_empty() && last.byte(0) >= '0' && last.byte(0) <= '9'
+}
+
 /// Whether a direct copy may open this address. One without TLS promises
 /// nothing and is not refused here.
 pub fn TlsChecks.allows(c: TlsChecks, url: str) -> bool {
+    let tls = url.starts_with("rtsps://") || url.starts_with("rtmps://") || url.starts_with("https://")
+    if tls && !c.addresses && numeric_host(url) { return false }
     if url.starts_with("rtsps://") { return c.names && c.rtsps }
     if url.starts_with("https://") {
         // The hls reader hands no TLS option to its requests for segments, in 8.1 either.
@@ -67,7 +89,8 @@ pub fn TlsChecks.allows(c: TlsChecks, url: str) -> bool {
 
 /// Never holds the address.
 pub fn tls_refusal(url: str) -> str {
-    if url.starts_with("rtsps://") { "an FFmpeg that checks rtsps certificates (8.0 or newer)" }
+    if numeric_host(url) { "a certificate check for servers given by IP address: use the server's name, or an FFmpeg built with GnuTLS" }
+    else if url.starts_with("rtsps://") { "an FFmpeg that checks rtsps certificates (8.0 or newer)" }
     else { "an FFmpeg that checks the server's name in its certificate (8.0 or newer, or built with GnuTLS)" }
 }
 

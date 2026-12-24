@@ -23,12 +23,13 @@ priv fn note_id_marks(mut show: ShowState) {
 }
 
 priv fn load_id_marks(mut show: ShowState, saved: Option<freemix.model.IdMarks>) {
-    let marks = saved ?? freemix.model.IdMarks {}
+    let marks: freemix.model.IdMarks = if saved is .Some(kept) { kept.clone() } else { freemix.model.IdMarks {} }
     show.edits_before_start = std.num.min<u64>(marks.edit, MAX_EDIT_MARK)
     show.next_edit = show.edits_before_start + 1
     marks.edit = 0
-    show.id_marks = marks
+    show.id_marks = marks.clone()
     note_id_marks(mut show)
+    load_picked_ids(mut show)
 }
 
 /// `None` as long as the contents say it all.
@@ -41,6 +42,7 @@ pub fn saved_id_marks(show: ShowState) -> Option<freemix.model.IdMarks> {
         lut: if seen.lut > shown.lut { seen.lut } else { 0 },
         edit: show.next_edit.saturating_sub(1),
     }
+    save_picked_ids(show, mut out)
     let nothing = freemix.model.IdMarks {}
     if out == nothing { .None } else { .Some(out) }
 }

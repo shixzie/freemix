@@ -396,9 +396,9 @@ test "wasm scripts: the log goes on over a restart, whatever its file holds" {
     for i in 1..=3u64 { log.note(7, 2, i, "said", "line ${i}") }
     // They wait for a second, or for many.
     saves.log_frame = 1
-    assert log.unsaved(mut saves, 5).is_empty()
-    let text = log.unsaved(mut saves, 31)
-    assert text.split("\n").len() == 4 && log.unsaved(mut saves, 90).is_empty()
+    assert log.unsaved(mut saves, 5, 30).is_empty()
+    let text = log.unsaved(mut saves, 31, 30)
+    assert text.split("\n").len() == 4 && log.unsaved(mut saves, 90, 30).is_empty()
     let next = ScriptLog {}
     let lines = text.split("\n").map { line => line.clone() }
     lines.push("{\"line\":2,\"run\":1,\"script\":1,\"frame\":1,\"kind\":\"said\",\"text\":\"older\"}")
@@ -407,4 +407,31 @@ test "wasm scripts: the log goes on over a restart, whatever its file holds" {
     next.reopen(lines)
     next.note(8, 2, 0, "started")
     assert next.lines.len() == 4 && next.lines[3].line == 4 && next.lines[2] == log.lines[2]
+}
+
+priv fn sw_read(at: u64, script: u64) -> freemix.protocol.ScriptDeskRequest {
+    freemix.protocol.ScriptDeskRequest { request_id: "read", script: .Some(script), read: .Some(at) }
+}
+
+test "wasm scripts: a stored module is read back in pieces, only by someone who may read scripts" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        let bytes = sw_bytes(WASM_CUTTER)
+        assert sw_do(mut core, .Admin, "save", sw_set(1, sw_send(mut core, WASM_CUTTER)?))? == "accepted"
+        for role in [freemix.protocol.Role.Graphics, .Admin] {
+            let .Some(.Bytes { piece }) = sw_ask(mut core, role, sw_read(0, 1))? else { assert false; return }
+            assert piece.data == WASM_CUTTER && piece.sha256 == sw_digest(bytes) && piece.bytes == bytes.len()
+        }
+        let .Some(.Bytes { piece }) = sw_ask(mut core, .Admin, sw_read(100, 1))? else { assert false; return }
+        assert piece.offset == 100 && sw_bytes(piece.data) == bytes[100..bytes.len()].to_vec()
+        assert sw_ask(mut core, .Operator, sw_read(0, 1))?.is_none()
+        // Past the end, and a script that is not there.
+        assert sw_ask(mut core, .Admin, sw_read(bytes.len(), 1))? == .Some(.Unknown { script: 1 })
+        assert sw_ask(mut core, .Admin, sw_read(0, 9))? == .Some(.Unknown { script: 9 })
+        for bad in [freemix.protocol.ScriptDeskRequest { request_id: "q", read: .Some(0) },
+            freemix.protocol.ScriptDeskRequest { request_id: "q", script: .Some(1), read: .Some(freemix.protocol.MAX_SCRIPT_MODULE_BYTES) },
+            freemix.protocol.ScriptDeskRequest { request_id: "q", script: .Some(1), read: .Some(0), log: .Some(0) }] {
+            assert (try bad.validate()).is_err()
+        }
+    }
 }

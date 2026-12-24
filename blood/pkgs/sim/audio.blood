@@ -632,7 +632,7 @@ pub fn SimAudioSource.next_event(mut s: SimAudioSource) -> SimAudioEvent fails {
             // Silent diagnostic tone: skip the per-sample sine kernel entirely.
             let plane: Vec<f32> = std.Vec.filled<f32>(samples, 0.0f32)
             let advanced = phase + increment * samples.to_f32()
-            s.phases[ch] = std.f32.rem_euclid(advanced, std.f32.TAU)
+            s.phases[ch] = freemix.types.wrap_f32(advanced, std.f32.TAU)
             planes.push(move plane)
         } else {
             let plane: Vec<f32> = Vec.with_capacity(samples)
@@ -641,7 +641,7 @@ pub fn SimAudioSource.next_event(mut s: SimAudioSource) -> SimAudioEvent fails {
             while i < samples {
                 let value = std.f32.sin(current) * tone.amplitude
                 plane.push(value)
-                current = std.f32.rem_euclid(current + increment, std.f32.TAU)
+                current = freemix.types.wrap_f32(current + increment, std.f32.TAU)
                 i += 1u64
             }
             s.phases[ch] = current

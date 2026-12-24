@@ -1,4 +1,5 @@
-/// The sound of one call: RTP and RTCP both ways, dialled digits, and the way down to 8 kHz.
+/// The sound of one call: RTP and RTCP both ways, dialled digits, and the way down to 8 kHz. Opus
+/// passes through as frames.
 namespace freemix.sip
 
 pub const SIP_FRAME: u64 = 160
@@ -12,6 +13,9 @@ priv const BACK_START: u64 = 480
 priv const BACK_MOST: u64 = 2_400
 priv const RTCP_EVERY_MS: u64 = 5_000
 priv const MAX_PRESSED: u64 = 32
+/// Frames that wait for a decoder or for the network, and the longest there is.
+priv const MAX_FRAMES: u64 = 64
+priv const MAX_FRAME_BYTES: u64 = 1_400
 priv const DIGITS: str = "0123456789*#ABCD"
 
 pub struct SipDown {
@@ -67,6 +71,13 @@ pub struct SipDatagram {
     pub bytes: Vec<u8>
 }
 
+/// An Opus frame as it came, for the application's decoder: with its place in the stream, for loss and order are its business too.
+pub struct SipFrame {
+    pub sequence: u16
+    pub timestamp: u32
+    pub payload: Vec<u8>
+}
+
 pub struct SipLine {
     priv media: SipMedia
     /// Where signalling comes from: behind a router its SDP is mistaken about the address.
@@ -92,13 +103,16 @@ pub struct SipLine {
     priv press_stamp: u32 = 0
     priv digit_stamp: Option<u32> = .None
     priv digits: Vec<str> = []
+    /// Opus only: frames nobody took yet, and ours that wait for the next round.
+    priv frames_in: Vec<SipFrame> = []
+    priv frames_out: Vec<(u64, Vec<u8>)> = []
     priv stats: SipLineStats = SipLineStats {}
 }
 
 /// `random` is at least 10 bytes.
 pub fn SipLine.new(media: SipMedia, peer: std.sys.SocketAddr, random: [u8], now_ms: u64) -> SipLine requires random.len >= 10 {
     SipLine {
-        media, peer, reception: freemix.network.RtpReception.new(0, 8_000), play: SipPlayout.new(), down: SipDown.new(),
+        media, peer, reception: freemix.network.RtpReception.new(0, media.codec.clock().to_u32()), play: SipPlayout.new(), down: SipDown.new(),
         ssrc: std.bytes.load_u32_be(random, 0), sequence: std.bytes.load_u16_be(random, 4) >> 1, stamp: std.bytes.load_u32_be(random, 6),
         send_ms: now_ms, rtcp_ms: now_ms + 1_000, heard_ms: now_ms,
     }
@@ -108,6 +122,11 @@ pub fn SipLine.new(media: SipMedia, peer: std.sys.SocketAddr, random: [u8], now_
 pub fn SipLine.change(mut l: SipLine, media: SipMedia, now_ms: u64) {
     if l.media.at != media.at { l.from = .None }
     if media.sends && !l.media.sends { l.play.reset() }
+    if media.codec != l.media.codec {
+        l.source = .None
+        l.frames_in = []
+        l.frames_out = []
+    }
     l.media = media
     l.heard_ms = now_ms
 }
@@ -147,7 +166,7 @@ pub fn SipLine.packet(mut l: SipLine, now_ms: u64, from: std.sys.SocketAddr, byt
     l.heard_ms = now_ms
     if l.source != .Some(packet.ssrc) {
         l.source = .Some(packet.ssrc)
-        l.reception = freemix.network.RtpReception.new(packet.ssrc, 8_000)
+        l.reception = freemix.network.RtpReception.new(packet.ssrc, l.media.codec.clock().to_u32())
         l.play.reset()
         l.digit_stamp = .None
     }
@@ -162,12 +181,20 @@ pub fn SipLine.packet(mut l: SipLine, now_ms: u64, from: std.sys.SocketAddr, byt
         }
         return
     }
+    if packet.payload.len() > MAX_FRAME_BYTES || !l.media.sends { return }
+    if l.media.codec == .Opus {
+        if packet.payload_type == l.media.kind || packet.payload_type == OPUS_TYPE {
+            l.frames_in.push(SipFrame { sequence: packet.sequence, timestamp: packet.timestamp, payload: packet.payload.clone() })
+            if l.frames_in.len() > MAX_FRAMES { l.frames_in.drop_front(l.frames_in.len() - MAX_FRAMES) }
+        }
+        return
+    }
     // Both laws are taken whenever they come; their types never mean anything else.
     let pcmu = packet.payload_type == 0
     if !pcmu && packet.payload_type != 8 { return }
-    if packet.payload.len() > 960 || !l.media.sends { return }
+    if packet.payload.len() > 960 { return }
     let samples: Vec<f32> = Vec.with_capacity(packet.payload.len())
-    for b in packet.payload { samples.push((if pcmu { freemix.network.pcmu_decode(b) } else { freemix.network.pcma_decode(b) }).to_f32() / 32_768.0) }
+    for b in packet.payload { samples.push((if pcmu { pcmu_decode(b) } else { pcma_decode(b) }).to_f32() / 32_768.0) }
     l.play.push(packet.timestamp, samples.view_of())
 }
 
@@ -190,10 +217,25 @@ pub fn SipLine.report(mut l: SipLine, now_ms: u64, from: std.sys.SocketAddr, byt
 /// The caller, mono at 48 kHz: exactly `frames` samples.
 pub fn SipLine.hear(mut l: SipLine, frames: u64) -> Vec<f32> { l.play.pull(frames) }
 
-/// What the caller is to hear: interleaved stereo at 48 kHz.
+pub fn SipLine.take_frames(mut l: SipLine) -> Vec<SipFrame> { std.mem.replace(mut l.frames_in, []) }
+
+/// The next Opus frame for the caller, `samples` long at 48 kHz.
+pub fn SipLine.give_frame(mut l: SipLine, samples: u64, payload: [u8]) {
+    if l.media.codec != .Opus || payload.is_empty() || payload.len > MAX_FRAME_BYTES || samples == 0 || samples > 5_760 { return }
+    l.frames_out.push((samples, payload.to_vec()))
+    if l.frames_out.len() > MAX_FRAMES { l.frames_out.drop_front(l.frames_out.len() - MAX_FRAMES) }
+}
+
+/// What the caller is to hear in G.711: interleaved stereo at 48 kHz.
 pub fn SipLine.speak(mut l: SipLine, stereo: [f32]) {
+    if l.media.codec == .Opus { return }
     for v in l.down.take(stereo) { l.back.push(v) }
     if l.back.len() > BACK_MOST { l.back.drop_front(l.back.len() - BACK_START) }
+}
+
+pub fn SipLine.hush(mut l: SipLine) {
+    l.back = []
+    l.flowing = false
 }
 
 /// Dials into the call. Characters that no telephone has are left out.
@@ -226,50 +268,68 @@ priv fn line_frame(mut l: SipLine) -> Vec<f32> {
     out
 }
 
+/// The packet of a digit that goes out in place of 20 ms of sound: 100 ms of it, its end three
+/// times, and 60 ms of nothing before the next.
+priv fn line_digit(mut l: SipLine, frame: u64) -> Option<(Vec<u8>, bool)> {
+    if l.media.digits is .None || l.pressed.is_empty() { return .None }
+    if l.press_at == 0 { l.press_stamp = l.stamp }
+    let k = l.press_at
+    l.press_at += 1
+    if k < 8 {
+        let long = std.num.min(k + 1, 6) * frame
+        return .Some(([l.pressed[0], if k >= 5 { 0x8a } else { 0x0a }, (long >> 8).to_u8(), (long & 255).to_u8()], k == 0))
+    }
+    if k >= 11 {
+        l.pressed.drop_front(1)
+        l.press_at = 0
+    }
+    .None
+}
+
+priv fn line_send(mut l: SipLine, to: std.sys.SocketAddr, kind: u8, stamp: u32, first: bool, payload: Vec<u8>, mut out: Vec<SipDatagram>) {
+    l.sequence = l.sequence.wrapping_add(1)
+    l.octets = l.octets.wrapping_add(payload.len().to_u32())
+    let packet = freemix.network.RtpPacket { marker: first, payload_type: kind, sequence: l.sequence, timestamp: stamp, ssrc: l.ssrc, csrc: [], extension: .None, payload: payload.clone() }
+    let bytes = packet.build() catch { _ => return }
+    l.began = true
+    l.stats.sent += 1
+    out.push(SipDatagram { rtcp: false, to, bytes })
+}
+
+priv fn opus_sends(mut l: SipLine, to: std.sys.SocketAddr, mut out: Vec<SipDatagram>) {
+    for (samples, payload) in std.mem.replace(mut l.frames_out, []) {
+        if l.media.hears {
+            if line_digit(mut l, samples) is .Some((digit, first)) { line_send(mut l, to, l.media.digits ?? 0, l.press_stamp, first, digit, mut out) }
+            else { line_send(mut l, to, l.media.kind, l.stamp, !l.began, payload, mut out) }
+        }
+        l.stamp = l.stamp.wrapping_add(samples.to_u32())
+    }
+}
+
 /// Everything that is due by now.
 pub fn SipLine.sends(mut l: SipLine, now_ms: u64) -> Vec<SipDatagram> {
     let out: Vec<SipDatagram> = []
     // After a pause of the whole process nothing is made up for.
     if now_ms > l.send_ms + 200 { l.send_ms = now_ms }
     let to = l.from ?? l.media.at
+    if l.media.codec == .Opus { opus_sends(mut l, to, mut out) }
     while now_ms >= l.send_ms {
         l.send_ms += FRAME_MS
+        // Opus comes at the pace of its encoder.
+        if l.media.codec == .Opus { continue }
         let frame = line_frame(mut l)
         l.stamp = l.stamp.wrapping_add(SIP_FRAME.to_u32())
         if !l.media.hears { continue }
-        let kind = l.media.codec.payload_type()
-        let stamp = l.stamp
-        let payload: Vec<u8> = []
-        let first = !l.began
-        if l.media.digits is .Some(digits) && !l.pressed.is_empty() {
-            // 100 ms of a digit, its end three times, and 60 ms of nothing before the next.
-            if l.press_at == 0 { l.press_stamp = l.stamp }
-            let k = l.press_at
-            l.press_at += 1
-            if k < 8 {
-                kind = digits
-                stamp = l.press_stamp
-                first = k == 0
-                let long = std.num.min(k + 1, 6) * SIP_FRAME
-                payload = [l.pressed[0], if k >= 5 { 0x8a } else { 0x0a }, (long >> 8).to_u8(), (long & 255).to_u8()]
-            } else if k >= 11 {
-                l.pressed.drop_front(1)
-                l.press_at = 0
-            }
+        if line_digit(mut l, SIP_FRAME) is .Some((payload, first)) {
+            line_send(mut l, to, l.media.digits ?? 0, l.press_stamp, first, payload, mut out)
+            continue
         }
-        if payload.is_empty() {
-            for s in frame {
-                let v = (std.num.clamp(s, -1.0, 1.0) * 32_767.0).to_i32()
-                payload.push(if l.media.codec == .Pcmu { freemix.network.pcmu_encode(v) } else { freemix.network.pcma_encode(v) })
-            }
+        let payload: Vec<u8> = Vec.with_capacity(SIP_FRAME)
+        for s in frame {
+            let v = (std.num.clamp(s, -1.0, 1.0) * 32_767.0).to_i32()
+            payload.push(if l.media.codec == .Pcmu { pcmu_encode(v) } else { pcma_encode(v) })
         }
-        l.sequence = l.sequence.wrapping_add(1)
-        l.octets = l.octets.wrapping_add(payload.len().to_u32())
-        let packet = freemix.network.RtpPacket { marker: first, payload_type: kind, sequence: l.sequence, timestamp: stamp, ssrc: l.ssrc, csrc: [], extension: .None, payload }
-        let bytes = packet.build() catch { _ => continue }
-        l.began = true
-        l.stats.sent += 1
-        out.push(SipDatagram { rtcp: false, to, bytes })
+        line_send(mut l, to, l.media.kind, l.stamp, !l.began, payload, mut out)
     }
     if now_ms >= l.rtcp_ms {
         l.rtcp_ms = now_ms + RTCP_EVERY_MS
@@ -277,7 +337,7 @@ pub fn SipLine.sends(mut l: SipLine, now_ms: u64) -> Vec<SipDatagram> {
         if l.source is .Some(_) {
             let r = l.reception.report(now_ms)
             l.stats.lost = r.lost
-            l.stats.jitter_ms = r.jitter.to_u64() / 8
+            l.stats.jitter_ms = r.jitter.to_u64() * 1000 / l.media.codec.clock()
             reports.push(r)
         }
         // The clock of the reports need only run evenly; nobody lines it up with the wall.

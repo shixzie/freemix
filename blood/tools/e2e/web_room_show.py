@@ -189,8 +189,13 @@ def judge(show, cuts, others, rides, marks):
         hz = CAMERAS[number]
         got = level(after, hz) - level(before, hz)
         worst = max(worst, abs(got - wanted))
+    # All three tones sound all the time, so a frame without any sound is a gap.
+    size = RATE // FPS
+    quiet = [n for n in range(5, len(samples) // size - 5) if max(map(abs, samples[n * size + size // 4:n * size + size * 3 // 4])) < 33]
+    print("  info %d of %d frames without sound%s" % (len(quiet), len(samples) // size, ", first at %.1f s" % (quiet[0] / FPS) if quiet else ""))
     check("the levels follow the fader", worst < 1.0, "%d rides, at most %.2f dB off" % (len(rides), worst))
     check("few pictures are repeated or lost", (held + gone) <= pairs * 0.01, "%d repeated, %d lost of %d" % (held, gone, pairs))
+    check("the sound has next to no gaps", len(quiet) * size <= len(samples) * 0.001, "%d frames" % len(quiet))
     return max(offs) - min(offs), held, gone, pairs, worst
 
 

@@ -79,8 +79,8 @@ test "grade depth: an import records the hash, the kind and the size of a file t
     let other = gdl_answer()
     other.asset = "asset://looks/other.cube"
     assert gdl_why(gdl_import(start, .Some(other))) == "lut_unread"
-    let faults: Vec<(LutFileFault, str)> = [(.Missing, "unknown_asset"), (.TooLarge, "lut_too_large"),
-        (.Malformed { detail: "line 4: expected three numbers" }, "invalid_lut"), (.NotStored, "lut_not_stored")]
+    let faults: Vec<(LutFileFault, str)> = [(.Missing, "unknown_asset"), (.Link, "lut_link"), (.TooLarge, "lut_too_large"),
+        (.Malformed { word: "lut_row", detail: "line 4: expected three numbers" }, "lut_row"), (.NotStored, "lut_not_stored")]
     for (fault, issue) in faults { assert gdl_why(gdl_import(start, .Some(LutFileAnswer { asset: GDL_ASSET, result: .Err(fault.clone()) }))) == issue }
     assert gdl_why(gdl_import(start, .Some(gdl_answer()), "Log")) == "duplicate_lut_name"
     assert gdl_why(gdl_import(start, .Some(gdl_answer()), "/Users/me/x.cube")) == "path_like_name"

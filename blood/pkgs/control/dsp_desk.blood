@@ -153,7 +153,8 @@ priv fn dsp_bus_plan(command: freemix.protocol.DspDeskCommand, bus: freemix.prot
     if dsp_desk_fingerprint(rack) != command.fingerprint {
         return .Err(dsp_refusal(.Conflict, "fingerprint", "dsp_changed", "the bus's processing was changed; read it again"))
     }
-    .Ok(freemix.engine.BusDspEdit { bus: bus.number(), change: dsp_change(command.operation) })
+    let project: Option<freemix.types.BusId> = if bus is .Project { bus: id } { .Some(freemix.types.BusId { value: id.value }) } else { .None }
+    .Ok(freemix.engine.BusDspEdit { bus: if project.is_some() { 0 } else { bus.number() }, change: dsp_change(command.operation), project })
 }
 
 /// The one engine command for a processing command of either kind.
@@ -164,7 +165,8 @@ pub fn dsp_desk_command(command: freemix.protocol.DspDeskCommand, show: freemix.
 }
 
 priv fn dsp_bus_rack(show: freemix.engine.ShowState, bus: freemix.protocol.DspDeskBus) -> Result<freemix.model.StripDsp, ControlRefusal> {
-    match show.bus_rack(bus.number()) {
+    let found = if bus is .Project { bus: id } { show.project_bus_rack(freemix.types.BusId { value: id.value }) } else { show.bus_rack(bus.number()) }
+    match found {
         .Some(rack) => .Ok(rack.clone()),
         .None => .Err(dsp_refusal(.NotFound, "bus", "unknown_bus", "the mixer has no such bus")),
     }
@@ -197,10 +199,14 @@ priv fn dsp_bus_change(bus: u8) -> freemix.protocol.DspDeskChange {
     freemix.protocol.DspDeskChange { input: freemix.protocol.WireInputId { value: 0 }, bus: freemix.protocol.dsp_desk_bus(bus) }
 }
 
+priv fn dsp_project_bus_change(bus: freemix.types.BusId) -> freemix.protocol.DspDeskChange {
+    freemix.protocol.DspDeskChange { input: freemix.protocol.WireInputId { value: 0 }, bus: .Some(.Project { bus: freemix.protocol.WireBusId { value: bus.value } }) }
+}
+
 /// The journal's audit record. No value: the project delta beside it is what
 /// recovery reads.
 pub fn dsp_desk_audit(command: freemix.protocol.DspDeskCommand) -> str {
-    let target = if command.bus is .Some(bus) { "\"bus\":${bus.number()}" } else { "\"input\":${command.input.value}" }
+    let target = if command.bus is .Some(.Project { bus }) { "\"project_bus\":${bus.value}" } else if command.bus is .Some(bus) { "\"bus\":${bus.number()}" } else { "\"input\":${command.input.value}" }
     let head = "{\"operation\":\"${command.token()}\",${target}"
     if command.operation is .Band { band, .. } { head.push(",\"band\":${band}") }
     head.push("}")
@@ -224,6 +230,7 @@ priv fn dsp_bus_state(show: freemix.engine.ShowState, bus: freemix.protocol.DspD
     let dsp = dsp_bus_rack(show, bus)?
     let name = "Master"
     if bus is .Aux { number } && show.aux_bus(number) is .Some(row) { name = animation_label(row.name, "Aux ${number}", []) }
+    if bus is .Project { bus: id } { for row in show.buses { if row.bus.value == id.value { name = animation_label(row.name, "Bus ${id.value}", []) } } }
     .Ok(freemix.protocol.DspDeskState {
         input: freemix.protocol.WireInputId { value: 0 }, bus: .Some(bus), name, generation: 0, fingerprint: dsp_desk_fingerprint(dsp),
         locked: show.project_locked, switched_live: false, rack: dsp_desk_rack(dsp),

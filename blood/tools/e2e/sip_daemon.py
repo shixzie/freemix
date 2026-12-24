@@ -1,0 +1,416 @@
+"""Telephones in the real show: baresip and linphonec call freemixd, are answered, are heard on Program and hear it. See sip_daemon.sh."""
+import http.client, random, socket, ssl, sys
+sys.argv, wanted = sys.argv[:1], sys.argv[1:]
+import sip_lib as S
+from sip_lib import Baresip, Kamailio, Link, Linphone, db, level, pitch, steady, until
+from rtc_lib import *
+
+
+ANA, BO = 700, 1100
+web_check = check
+
+
+def check(name, good, detail=""):
+    """The detail only when it went wrong."""
+    web_check(name, good, "" if good else repr(detail)[:900])
+
+held = []
+
+
+def keep(p):
+    held.append(p.kill)
+    return p
+
+
+class Desk(Studio):
+    """A daemon that takes calls."""
+    def __init__(self, name, *more, at="127.0.0.1", secret=None):
+        self.sip = "%s:%d" % (at, S.free_port(20))
+        self.more = {"FREEMIX_SIP_PASSWORD": secret} if secret else {}
+        try:
+            super().__init__(name, [5, 6], extra=["--sip-listen", self.sip, *more], rtc=None)
+        except Exception:
+            # Why it does not start is lost otherwise.
+            child = getattr(self, "child", None)
+            print("info the daemon: %s" % (child and (child.poll(), *(open("/proc/%d/%s" % (child.pid, f)).read()[:300] for f in ("wchan", "syscall", "status") if child.poll() is None))), flush=True)
+            raise
+        held.append(self.stop)
+        self.cli("guest", "open", role="ADMIN")
+        self.link = None
+        self.run_log = self.agent("show.get", {})[1]["log"]
+
+    @property
+    def env(self):
+        return self.plain
+
+    @env.setter
+    def env(self, plain):
+        self.plain = dict(plain, **self.more)
+
+    def calls(self, *words):
+        return json.loads(self.cli("sip", *(words or ("list",)), "--json"))
+
+    def call(self, name, fits=lambda c: True, seconds=10):
+        """Waits for the call with this name that fits."""
+        return until("a call of %s" % name, seconds, lambda: next((c for c in self.calls()["calls"] if name in c["name"] + c["number"] and fits(c)), None))
+
+    def gone(self, call, seconds=10):
+        until("the end of call %d" % call, seconds, lambda: not any(c["call"] == call for c in self.calls()["calls"]))
+        return next(e["detail"] for e in reversed(self.calls()["events"]) if e["event"] == "ended" and e["call"] == call)
+
+    def agent(self, method, values, *more):
+        if "retryKey" in values:
+            values = dict({"project": str(deep(self.seen, "project")), "log": self.run_log}, **values)
+        done = subprocess.run([BIN + "/freemix-cli", "agent", "call", method, json.dumps(values), "--control", "127.0.0.1:%d" % self.control, *more], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=40, env=dict(self.env, FREEMIX_CONTROL_TOKEN=self.keys["OPERATOR"]))
+        return done.returncode, json.loads(done.stdout) if done.stdout[:1] == "{" else {}, done.stderr
+
+    def frame(self):
+        if not self.link:
+            self.link = http.client.HTTPSConnection("127.0.0.1", self.web, timeout=5, context=ssl.create_default_context(cafile=self.ca))
+        self.link.request("GET", "/api/status", None, {"Authorization": "Bearer " + self.keys["VIEWER"]})
+        return json.loads(self.link.getresponse().read())["frame"]
+
+    def begin(self):
+        asked = time.monotonic()
+        self.cli("record", "start", "--wait")
+        self.zero = time.monotonic()
+        self.early = self.zero - asked
+
+    def now(self):
+        return time.monotonic() - self.zero
+
+    def span(self, seconds):
+        """The next seconds of the recording, a moment after what was just done."""
+        time.sleep(1.2)
+        a = self.now()
+        time.sleep(seconds)
+        return a, self.now()
+
+    def finish(self):
+        """What the recording holds."""
+        self.cli("record", "stop", "--wait")
+        got = subprocess.run(["ffmpeg", "-v", "error", "-i", self.record, "-map", "0:a:0", "-f", "s16le", "-ac", "1", "-ar", "48000", "-"], capture_output=True).stdout
+        self.sound = [v / 32768 for (v,) in struct.iter_unpack("<h", got)]
+
+    def heard(self, span, hz):
+        part = self.sound[int((span[0] + self.early) * 48000):int((span[1] + self.early) * 48000)]
+        f = pitch(part[:48000], 48000, hz)[0]
+        return f, steady(part, 48000, f)
+
+    def close(self):
+        held.remove(self.stop)
+        self.stop()
+
+
+def right(what, desk, span, hz, off=1.0):
+    f, a = desk.heard(span, hz)
+    check("%s at the right pitch (%.1f Hz) and level (%.2f dB off)" % (what, f, db(a / 0.25)), abs(f / hz - 1) < 0.006 and abs(db(a / 0.25)) < off, (f, a))
+
+
+def silent(what, desk, span, hz):
+    _, a = desk.heard(span, hz)
+    check("%s (%.0f dB)" % (what, db(a / 0.25)), db(a / 0.25) < -40, a)
+
+
+def ear(what, samples, rate, wanted, own, back=1):
+    """The telephone's own recording, before its last `back` seconds."""
+    part = samples[-int(rate * (back + 2)):-int(rate * back)]
+    f = pitch(part[:rate], rate, wanted)[0]
+    a, echo = steady(part, rate, f), level(part, rate, own)
+    check("%s hears the show (%.1f Hz, %.2f dB off) and not itself (%.0f dB)" % (what, f, db(a / 0.25), db(echo / 0.25)), abs(f / wanted - 1) < 0.006 and abs(db(a / 0.25)) < 1.5 and db(echo / 0.25) < -40, (a, echo, len(samples)))
+
+
+def account(name, codec):
+    return '"%s" <sip:%s@127.0.0.1>;regint=0;audio_codecs=%s' % (name, name.lower(), codec)
+
+
+def calls():
+    d = Desk("calls")
+    eve = keep(Baresip("eve", account("Eve", "PCMA/8000/1"), 440))
+    eve.do("dial", "sip:fmg1_%s@%s" % ("0" * 64, d.sip))
+    eve.wait("404", 10, lambda l: "404" in l)
+    check("an invitation that is none is turned away and leaves nobody in the lobby", not d.people())
+    code = d.invite("Ana")
+    ana = keep(Baresip("ana", account("Ana", "PCMA/8000/1"), ANA))
+    ana.do("dial", "sip:%s@%s" % (code, d.sip))
+    a = d.call("Ana")
+    bo = keep(Baresip("bo", account("Bo", "PCMU/8000/1"), BO))
+    bo.do("dial", "sip:1234@" + d.sip)
+    b = d.call("Bo")
+    names = sorted(p["name"] for p in d.people())
+    check("who dialled an invitation is that guest, and the other is marked", a["invited"] and not b["invited"] and names == ["Ana (phone)", "Bo (phone, not invited)"], names)
+    time.sleep(1)
+    check("both ring and nobody is on air", not a["live"] and not b["live"] and not json.loads(d.cli("talk", "--json"))["lines"] and "established" not in " ".join(ana.lines))
+    everything = json.dumps(d.calls()) + d.cli("sip") + d.text()
+    check("the invitation is in no list and no log", code not in everything and code[5:20] not in everything)
+    status, got, why = d.agent("sip.answer", {"call": str(a["call"]), "retryKey": "k1"})
+    check("an agent without the grant may not answer", status != 0 and "calls" in why + json.dumps(got), why)
+    grant = ["--project", str(deep(d.seen, "project")), "--grant", "calls"]
+    status, got, why = d.agent("sip.answer", {"call": str(a["call"]), "input": "5", "retryKey": "k1"}, *grant)
+    check("an agent with it answers an invited caller", status == 0 and got.get("call") == str(a["call"]) and not got["repeated"], (got, why))
+    status, got, why = d.agent("sip.answer", {"call": str(a["call"]), "input": "5", "retryKey": "k1"}, *grant)
+    check("asked again with the same key it is not done twice", status == 0 and got["repeated"], (got, why))
+    d.cli("sip", "answer", b["call"], 6)
+    for c in (a, b):
+        d.call(c["name"], lambda c: c["live"] and c["state"] == "talking" and c["input"] == "done")
+    d.begin()
+    both = d.span(4)
+    d.cli("sip", "hold", a["call"])
+    without = d.span(3)
+    check("the list says who is on hold", d.call("Ana")["held"])
+    d.cli("sip", "resume", a["call"])
+    again = d.span(3)
+    muted_guest = next(c for c in d.calls()["calls"] if c["call"] == b["call"])["guest"]
+    d.cli("guest", "allow", muted_guest, "chat")
+    muted = d.span(3)
+    d.cli("guest", "allow", muted_guest, "mic,chat")
+    time.sleep(1)
+    ana.do("sndcode", "7")
+    until("the digit", 5, lambda: any(e["event"] == "digit" and e["detail"] == "7" and e["call"] == a["call"] for e in d.calls()["events"]))
+    d.cli("sip", "press", b["call"], "4")
+    bo.wait("digit 4", 5, lambda l: re.search(r"(?i)(dtmf|telev|digit).*4", l))
+    check("digits go both ways", True)
+    time.sleep(3.2)
+    d.cli("sip", "hangup", b["call"])
+    check("we hang up", d.gone(b["call"]) == "hung_up")
+    bo.wait("goodbye", 5, lambda l: "closed" in l or "terminated" in l.lower())
+    ana_ear = ana.heard()
+    ana.do("hangup")
+    check("the caller hangs up", d.gone(a["call"]) == "they_hung_up")
+    until("an empty lobby", 5, lambda: not d.people())
+    d.finish()
+    right("PCMA is on Program", d, both, ANA)
+    right("PCMU is on Program", d, both, BO)
+    silent("a held caller is not", d, without, ANA)
+    right("the other still is", d, without, BO)
+    right("and after the hold again", d, again, ANA)
+    silent("the producer's mute counts for phones", d, muted, BO)
+    ear("baresip (PCMU)", *bo.heard(), ANA, BO)
+    ear("baresip (PCMA)", *ana_ear, BO, ANA, back=1.5)
+    again = keep(Baresip("ana2", account("Ana", "PCMA/8000/1"), ANA))
+    again.do("dial", "sip:%s@%s" % (code, d.sip))
+    again.wait("404", 10, lambda l: "404" in l)
+    check("the invitation works once", True)
+    d.close()
+
+
+def opus():
+    d = Desk("opus")
+    ana = keep(Baresip("opus-ana", account("Ana", "opus/48000/2"), ANA, opus=True))
+    ana.do("dial", "sip:1@" + d.sip)
+    a = d.call("Ana")
+    lin = keep(Linphone("opus-lin", BO, "opus"))
+    lin.do("call sip:2@" + d.sip)
+    b = d.call("Lin")
+    d.cli("sip", "answer", a["call"], 5)
+    d.cli("sip", "answer", b["call"], 6)
+    for name in ("Ana", "Lin"):
+        c = d.call(name, lambda c: c["live"] and c["state"] == "talking" and c["input"] == "done")
+        check("%s speaks Opus" % name, c["codec"] == "opus", c)
+    time.sleep(2)
+    d.begin()
+    both = d.span(5)
+    lin.do("terminate")
+    check("linphonec hangs up", d.gone(b["call"]) == "they_hung_up")
+    d.cli("sip", "hangup", a["call"])
+    d.gone(a["call"])
+    until("no codec left", 10, lambda: not [1 for name, _, _ in d.tree().values() if "libopus" in name] and True)
+    d.finish()
+    right("baresip's Opus is on Program", d, both, ANA)
+    right("linphonec's Opus is on Program", d, both, BO)
+    ear("baresip (Opus)", *ana.heard(), BO, ANA, back=1.5)
+    ear("linphonec (Opus)", *lin.heard(), ANA, BO)
+    d.close()
+
+
+def dial():
+    k = keep(Kamailio("pbx"))
+    d = Desk("dial", "--sip-registrar", "100@127.0.0.1:%d,domain=pbx.test" % k.port, secret="wonder")
+    until("the registration", 10, lambda: d.calls()["registration"] == "registered")
+    b = keep(Baresip("bare-200", "\"Ana\" <sip:200@pbx.test>;outbound=\"sip:127.0.0.1:%d\";auth_user=200;auth_pass=wonder;regint=60;audio_codecs=PCMA/8000/1" % k.port, ANA))
+    b.wait("registration", 8, lambda l: "200 OK" in l)
+    call = d.calls("dial", "200", "5", "--key", "dial-1")["call"]
+    twice = d.calls("dial", "200", "5", "--key", "dial-1")
+    check("one call, asked for twice with one key", twice["repeated"] and twice["call"] == call and len(twice["calls"]) == 1, twice)
+    d.call("200", lambda c: c["state"] == "ringing_there")
+    check("who is called is not in the show while it rings", not d.call("200")["live"])
+    b.do("accept")
+    d.call("200", lambda c: c["live"] and c["state"] == "talking" and c["input"] == "done")
+    lin = keep(Linphone("lin", BO, "PCMU"))
+    other = d.calls("dial", "sip:lin@127.0.0.1:%d" % lin.port, "6")["call"]
+    d.call("lin@", lambda c: c["state"] == "ringing_there")
+    lin.do("answer")
+    d.call("lin@", lambda c: c["live"] and c["state"] == "talking" and c["input"] == "done")
+    d.begin()
+    both = d.span(4)
+    d.cli("sip", "hangup", other)
+    check("we end the one we called", d.gone(other) == "hung_up")
+    b.do("hangup")
+    check("who was called hangs up", d.gone(call) == "they_hung_up")
+    d.finish()
+    right("a called phone behind the registrar is on Program", d, both, ANA)
+    right("one called by address too", d, both, BO)
+    ear("baresip behind kamailio", *b.heard(), BO, ANA, back=1.5)
+    ear("linphonec, called", *lin.heard(), ANA, BO)
+    b.do("dial", "sip:100@pbx.test")
+    c = d.call("200", lambda c: c["incoming"])
+    d.cli("sip", "answer", c["call"], 5)
+    d.call("200", lambda c: c["live"] and c["state"] == "talking")
+    b.do("hangup")
+    d.gone(c["call"])
+    check("a call through the registrar comes in", True)
+    until("two renewals", 20, lambda: sum("REGISTERED 100" in l for l in list(k.lines)) >= 3)
+    check("the registration is renewed", True)
+    for target, want in (("sip:1@192.0.2.9", "permission_denied"), ("no such thing@", "invalid_command")):
+        try:
+            d.cli("sip", "dial", target)
+            check("dialling %s is refused" % target, False)
+        except Failed as why:
+            check("dialling %s is refused" % target, want in str(why), str(why))
+    check("a refused call leaves no seat", not d.people(), d.people())
+    shown = d.text() + json.dumps(d.calls()) + d.cli("sip")
+    check("the password is in no log and no answer", "wonder" not in shown)
+    d.close()
+    until("the registration taken back", 5, lambda: any("REGISTERED 100" in l and l.rstrip().endswith("expires 0") for l in list(k.lines)))
+    check("it is taken back when the daemon ends", True)
+
+
+def lossy():
+    link = Link(0.05, 30, outer=True)
+    held.append(link.close)
+    a, b = link.SIDES
+    d = Desk("lossy", "--sip-allow", "10.77.0.0/24", at=a[1])
+    ana = keep(Baresip("loss-ana", '"Ana" <sip:ana@%s>;regint=0;audio_codecs=PCMU/8000/1' % b[1], ANA, port=5060, at=b[1], inside=b[0]))
+    ana.do("dial", "sip:9@" + d.sip)
+    c = d.call("Ana", seconds=20)
+    d.cli("sip", "answer", c["call"], 5)
+    d.call("Ana", lambda c: c["live"] and c["state"] == "talking" and c["input"] == "done", 20)
+    d.begin()
+    span = d.span(12)
+    row = d.call("Ana")
+    ana.kill()
+    began = time.monotonic()
+    check("a phone that vanishes is gone", d.gone(c["call"], 45) == "lost")
+    check("after the silence limit (%.0f s)" % (time.monotonic() - began), time.monotonic() - began < 40)
+    until("an empty lobby", 5, lambda: not d.people())
+    d.finish()
+    part = d.sound[int((span[0] + d.early) * 48000):int((span[1] + d.early) * 48000)]
+    n = 960
+    good = sum(level(part[i:i + n], 48000, ANA) > 0.25 * 0.7 for i in range(0, len(part) - n, n)) / (len(part) // n)
+    print("info lossy link: %.1f%% of %d packets lost; the daemon says %d lost of %d, jitter %d ms" % (100 * link.lost / link.carried, link.carried, row["lost"], row["received"], row["jitter_ms"]), flush=True)
+    check("5%% loss and 30 ms of jitter: the tone is on Program in %.1f%% of 20 ms windows" % (100 * good), good > 0.92)
+    d.close()
+    held.remove(link.close)
+    link.close()
+
+
+def flood():
+    d = Desk("flood")
+    ana = keep(Baresip("flood-ana", account("Ana", "PCMU/8000/1"), ANA))
+    ana.do("dial", "sip:1@" + d.sip)
+    c = d.call("Ana")
+    d.cli("sip", "answer", c["call"], 5)
+    d.call("Ana", lambda c: c["live"] and c["input"] == "done")
+    port = int(d.sip.split(":")[1])
+    time.sleep(2)
+    size = lambda: S.usage(d.child.pid) if hasattr(S, "usage") else (int(re.search(r"VmRSS:\s+(\d+)", open("/proc/%d/status" % d.child.pid).read()).group(1)), len(os.listdir("/proc/%d/fd" % d.child.pid)))
+    before = size()
+    base = d.frame(), time.monotonic()
+    d.begin()
+    stop, sent, back = threading.Event(), [0, 0], [0]
+    good = ("INVITE sip:9@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:9;branch=z9hG4bK%d\r\nFrom: \"\xc3\xb1\" <sip:x@127.0.0.1>;tag=%d\r\nTo: <sip:9@127.0.0.1>\r\nCall-ID: f%d\r\nCSeq: 1 INVITE\r\n"
+            "Contact: <sip:x@127.0.0.1:9>\r\nContent-Type: application/sdp\r\nContent-Length: %d\r\n\r\n")
+    sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 9 RTP/AVP 0\r\n"
+
+    def noise(seed):
+        r, s = random.Random(seed), socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setblocking(False)
+        n = 0
+        while not stop.is_set():
+            n += 1
+            text = bytearray((good % (n, n, seed * 10**7 + n, len(sdp)) + sdp).encode("latin-1"))
+            for _ in range(r.randrange(1, 9)):
+                at = r.randrange(len(text))
+                kind = r.randrange(5)
+                if kind == 0: text[at] = r.randrange(256)
+                elif kind == 1: del text[at:at + r.randrange(40)]
+                elif kind == 2: text[at:at] = b"\r\n " * r.randrange(1, 400)
+                elif kind == 3: text[at:at] = bytes(r.randrange(256) for _ in range(r.randrange(60)))
+                else: text[at:at] = text[:r.randrange(200)]
+                if not text: text = bytearray(b"x")
+            try:
+                s.sendto(bytes(text[:8000]), ("127.0.0.1", port if n % 4 else port + 2 + n // 4 % 16))
+                sent[0] += 1
+                sent[1] += min(len(text), 8000)
+                while True:
+                    back[0] += len(s.recv(9000))
+            except (BlockingIOError, ConnectionRefusedError):
+                pass
+            if n % 20 == 0:
+                time.sleep(0.004)
+
+    def streams():
+        while not stop.is_set():
+            try:
+                t = socket.create_connection(("127.0.0.1", port), 1)
+                t.sendall(b"INVITE sip:a SIP/2.0\r\nContent-Length: 99999999\r\n\r\n" + b"A" * 9000)
+                t.close()
+            except OSError:
+                pass
+            time.sleep(0.01)
+    for work in [threading.Thread(target=noise, args=(k,)) for k in (1, 2)] + [threading.Thread(target=streams)]:
+        work.daemon = True
+        work.start()
+    began, last, moved, still, slow = time.monotonic(), d.frame(), time.monotonic(), 0, 0
+    first = last
+    while time.monotonic() < began + 20:
+        asked = time.monotonic()
+        now = d.frame()
+        slow = max(slow, time.monotonic() - asked)
+        if now != last:
+            still, last, moved = max(still, time.monotonic() - moved), now, time.monotonic()
+        time.sleep(0.02)
+    rate = (last - first) / (time.monotonic() - began)
+    span = d.now() - 15, d.now() - 1
+    stop.set()
+    during = size()
+    listed = d.calls()
+    check("%d bad datagrams (%.1f MB) in 20 s: %.2f frames/s, the frame number stood %.2f s at most, slowest answer %.2f s" % (sent[0], sent[1] / 1e6, rate, still, slow), rate > 24.5 and still < 0.5 and sent[0] > 5000)
+    check("what came back is less than what was sent (%.2f)" % (back[0] / sent[1]), back[0] < sent[1])
+    check("calls stay bounded (%d, and %d waiting guests), %d malformed counted" % (len(listed["calls"]), len(d.people()), listed["malformed"]), len(listed["calls"]) <= 8 and len(d.people()) <= 5 and listed["malformed"] > 1000)
+    for row in listed["calls"]:
+        if row["call"] != c["call"]:
+            d.cli("sip", "hangup", row["call"])
+    d.finish()
+    right("the caller was on Program all the while", d, span, ANA)
+    until("the noise forgotten", 45, lambda: len(d.calls()["calls"]) == 1)
+    after = size()
+    check("memory %d -> %d -> %d KiB, files %d -> %d" % (before[0], during[0], after[0], before[-1], after[-1]), after[0] < before[0] + 60 * 1024 and after[-1] <= before[-1] + 3)
+    bo = keep(Baresip("flood-bo", account("Bo", "PCMU/8000/1"), BO))
+    bo.do("dial", "sip:1@" + d.sip)
+    d.call("Bo")
+    check("and a new caller gets through", True)
+    d.close()
+
+
+STORIES = {"calls": calls, "opus": opus, "dial": dial, "lossy": lossy, "flood": flood}
+
+if __name__ == "__main__":
+    code = 1
+    try:
+        for name in wanted or STORIES:
+            print("-- " + name, flush=True)
+            STORIES[name]()
+        code = 0
+    except (Failed, S.Failed, OSError, subprocess.SubprocessError, StopIteration) as why:
+        print("FAIL sip_daemon: %s: %s" % (type(why).__name__, why), flush=True)
+    finally:
+        for end in reversed(held):
+            try:
+                end()
+            except Exception as error:
+                print("  cleanup: %s" % error)
+    if code == 0:
+        print("PASS sip_daemon: %s" % " ".join(wanted or STORIES), flush=True)
+    sys.exit(code)

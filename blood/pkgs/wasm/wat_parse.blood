@@ -27,7 +27,7 @@ priv fn WatSpace.index(s: WatSpace) -> u64 {
 @derive(Copy)
 priv struct WatMark { at: u32, text: u32 }
 
-priv struct WatPart { bytes: Vec<u8> = [], marks: Vec<WatMark> = [], count: u64 = 0, steps: u64 = 0 }
+priv struct WatPart { bytes: Vec<u8> = [], marks: Vec<WatMark> = [], count: u64 = 0, steps: u64 = 0, imports: Vec<u64> = [] }
 
 priv fn WatPart.mark(mut out: WatPart, text: u64) { out.marks.push(WatMark { at: out.bytes.len().to_u32(), text: text.to_u32() }) }
 
@@ -1152,6 +1152,8 @@ priv fn wat_build(text: [u8]) -> WatPart fails { WatFault } {
         p.parts[12].u32(n)
     }
     let out = WatPart { steps: p.steps }
+    // An import has one mark, in front of everything else of it.
+    for m in p.parts[2].marks { out.imports.push(m.text.to_u64()) }
     for b in [0u8, 'a', 's', 'm', 1, 0, 0, 0] { out.bytes.push(b) }
     let order: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 10, 11]
     for id in order {
@@ -1178,9 +1180,20 @@ priv fn wat_error(src: [u8], fault: WatFault) -> WatError {
     WatError { line, column, what: fault.what.clone(), checked: fault.cause.clone() }
 }
 
-/// Reads a module in the text format and checks it. Gives the binary module
-/// and the program, or the first thing that is wrong and where.
-pub fn wat_load(text: str, limits: WasmLimits) -> (Vec<u8>, WasmProgram) fails { WatError } {
+pub struct WatModule {
+    /// The binary module.
+    pub bytes: Vec<u8>
+    pub program: WasmProgram
+    /// Where in the text each import starts.
+    pub imports: Vec<u64>
+}
+
+/// For whoever finds fault with a module that is valid: byte `at` of its text.
+pub fn wat_error_at(text: str, at: u64, what: str) -> WatError { wat_error(text, wat_fault(at, what)) }
+
+/// Reads a module in the text format and checks it. Fails with the first
+/// thing that is wrong and where.
+pub fn wat_load(text: str, limits: WasmLimits) -> WatModule fails { WatError } {
     if text.len() > MAX_WAT_BYTES {
         fail WatError { line: 1, column: 1, what: "the text is longer than ${MAX_WAT_BYTES} bytes", checked: .Some(.TooLarge { what: "bytes", maximum: MAX_WAT_BYTES }) }
     }
@@ -1198,5 +1211,5 @@ pub fn wat_load(text: str, limits: WasmLimits) -> (Vec<u8>, WasmProgram) fails {
             fail wat_error(src, WatFault { at: wat_origin(made, at), what, cause: .Some(why.clone()) })
         }
     }
-    (made.bytes, program)
+    WatModule { imports: made.imports.clone(), bytes: made.bytes, program }
 }

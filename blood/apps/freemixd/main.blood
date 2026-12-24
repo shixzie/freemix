@@ -359,8 +359,30 @@ priv fn serve_locked(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
         studio = relay_studio(launch)
         relay = .Some(launch.clone())
     }
-    provide { freemix.capture_node.RelaySeal.Studio(studio) } { provide { freemix.capture_node.RelayLink.Tcp } {
-        provide { RelayLinkWhen(relay.is_some()) } { serve_authority(options, delivery, relay) }
+    let on = relay.is_some()
+    provide { freemix.capture_node.RelaySeal.Studio(studio) } { provide { freemix.capture_node.RelayWork.Live, RelayPeers } {
+        provide { freemix.capture_node.RelayLink.Tcp } {
+            // Compressed pictures are decoded here, not on the show's thread.
+            scope {
+                let first = fork {
+                    if on {
+                        defer WorkerWatch.left(.Relay)
+                        freemix.capture_node.relay_worker()
+                    }
+                }
+                let second = fork {
+                    if on {
+                        defer WorkerWatch.left(.Relay)
+                        freemix.capture_node.relay_worker()
+                    }
+                }
+                let code = provide { RelayLinkWhen(on) } { serve_authority(options, delivery, relay) }
+                freemix.capture_node.RelayWork.shut()
+                let failed = std.tasks.Task.join(move first).is_err()
+                if std.tasks.Task.join(move second).is_err() { failed = true }
+                if failed && code == 0 { 1u8 } else { code }
+            }
+        }
     } }
 }
 
@@ -591,6 +613,9 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
         }
     }
     report_continued(initial)
+    if initial.delays.shallow {
+        std.sys.Stdio.eprintln("freemixd: live delays keep 8 bits of each picture; all the bits of a linear show take twice the memory (see --live-delay-mib)")
+    }
     begin_browser_run(mut initial.browser, new_desk_run())
     let (copies, publisher_job) = prepare_copies(initial, core.project_template, options, publishers) catch {
         error => {
@@ -600,6 +625,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
         }
     }
     let (watch, job) = direct_split(copies)
+    for plan in publisher_job.plans { watch.shown.push(plan.input) }
     initial.direct = move watch
     for slot in initial.destinations {
         if slot.status.format is .Some(format) { std.sys.Stdio.eprintln(recorder_format_line(slot.status.id, format)) }
@@ -610,11 +636,17 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
     initial.replay = move session
     initial.decks = move shown_decks
     let clips = initial.delay_movie.take()
-    if DataFeeds.enabled() { bind_feed_titles(core) }
     if SocialDesk.enabled() { bind_social_title(core) }
+    let phone_seed = std.sys.Random.bytes(32) catch {
+        _ => {
+            abandon_media(mut initial)
+            std.sys.Stdio.eprintln("freemixd: cannot establish a fresh phone identity")
+            return 1
+        }
+    }
     provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, InputQueue.Live, TimedImageQueue.Live, StingerPasses.Live,
         TitlePreviewQueue.Live, GradePreviewQueue.Live, LutQueue.Live, DeckQueue.Live, VetDesk.Live, freemix.ptz.PtzDesk.Live(ptz), LiveClipMovies(clips), ZoneFiles.System(zone_root()), DirectControl.Live(job.plans.len()),
-        GuestPictureQueue.Live, freemix.guest.GuestLobby.Live, freemix.guest.MediaLinks.Live, freemix.guest_media.GuestRtc.Live, LobbyGuests, GuestStudio.Live,
+        GuestPictureQueue.Live, freemix.guest.GuestLobby.Live, freemix.guest.MediaLinks.Live, freemix.guest_media.GuestRtc.Live, PhoneGate.Live(options.phones, std.sys.Env.var(SIP_PASSWORD_VARIABLE) ?? "", phone_seed), LobbyGuests, GuestStudio.Live,
         TelestratorDesk.Live(drawing) } {
         if options.mic_automix.is_some() && (try freemix.control.apply_mic_launch(mut core, wanted_mics)) != .Ok(true) {
             abandon_media(mut initial)
@@ -624,6 +656,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
         // Bind grants to the recovered input generations before the first
         // session can edit the catalogue. Sockets open inside the reactor.
         if initial.ptz_granted { ptz_bind_show(core, ptz_now()) }
+        if DataFeeds.enabled() { bind_feed_titles(mut core) }
         omt_advertise(mut initial.omt, options.omt)
         let replaying = recording.is_some()
         let c = recording ?? no_replay()
@@ -675,7 +708,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
 priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.ServerIdentity,
     timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool, files: Vec<ImportFile>, job: DirectJob,
     publisher_job: RtmpRecordJob)
-    -> Result<(), str> needs { Vetting, OmtPeers, std.os.Libc, std.sys.ProcSys, DirectControl, RtmpTape, GuestPictureQueue, GuestDesk, freemix.guest.GuestLobby, freemix.guest.MediaLinks, freemix.guest_media.GuestRtc, ControlSurface, TimecodeMidi, TimecodeLine, TlsRotation, WorkerWatch,
+    -> Result<(), str> needs { Vetting, OmtPeers, std.os.Libc, std.sys.ProcSys, PhoneGate, DirectControl, RtmpTape, GuestPictureQueue, GuestDesk, freemix.guest.GuestLobby, freemix.guest.MediaLinks, freemix.guest_media.GuestRtc, ControlSurface, TimecodeMidi, TimecodeLine, TlsRotation, WorkerWatch,
         TelestratorDesk, SocialDesk, StatisticsDesk, Admissions,
         freemix.live_replay.ReplayDesk, freemix.live_replay.QuadDesk, QuadMonitor,
         std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
@@ -691,6 +724,7 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
     let cameras = !options.ptz.is_empty()
     let rtc = open_guest_rtc(options.guests) catch { fault => return .Err(fault.message.clone()) }
     let sip = open_guest_sip(options.guests) catch { fault => return .Err(fault.message.clone()) }
+    let phones = open_phones(options.phones) catch { fault => return .Err(fault.message.clone()) }
     let rtc_ending = std.sync.Atomic.new(false)
     if cameras { ptz_start() catch { fault => return .Err(fault.message.clone()) } }
     let ending = std.sync.Atomic.new(false)
@@ -711,7 +745,7 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
             let publishers = fork {
                 if !publisher_job.plans.is_empty() {
                     defer WorkerWatch.left(.Publisher)
-                    rtmp_record_host(publisher_job)
+                    provide { std.sys.Env.Snapshot } { rtmp_record_host(publisher_job) }
                 } else { true }
             }
             let writer = fork {
@@ -783,10 +817,14 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
                     provide { std.sys.Env.Snapshot } { guest_rtc_worker(rtc, options.guests, rtc_ending) }
                 }
             }
+            // One worker for both: `check_phone_launch` lets only one of them have an address.
             let guest_phones = fork {
                 if sip >= 0 {
                     defer WorkerWatch.left(.Guest)
                     guest_sip_worker(sip, options.guests, rtc_ending)
+                } else if phones is .Some(sockets) {
+                    defer WorkerWatch.left(.Guest)
+                    provide { std.sys.Env.Snapshot } { phone_worker(sockets, rtc_ending) }
                 }
             }
             let copier = fork {
@@ -860,7 +898,7 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
 
 priv fn serve_sessions(options: DaemonRuntimeOptions, server: freemix.protocol.ServerIdentity,
     timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool)
-    -> Result<(), str> needs { VetDesk, Vetting,
+    -> Result<(), str> needs { PhoneGate, freemix.guest.GuestLobby, VetDesk, Vetting,
         std.os.Libc, std.tasks.Tasks, TimecodeMidi, TimecodeLine, TlsRotation, WorkerWatch,
         GuestDesk, freemix.guest.MediaLinks, freemix.guest_media.GuestRtc, ControlSurface, TelestratorDesk, SocialDesk, StatisticsDesk,
         freemix.live_replay.ReplayDesk, freemix.live_replay.QuadDesk, QuadMonitor,
@@ -894,7 +932,7 @@ priv fn serve_sessions(options: DaemonRuntimeOptions, server: freemix.protocol.S
 priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.ServerIdentity,
     timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool,
     rejoin: std.sync.Mutex<RejoinState>)
-    -> Result<(), str> needs { VetDesk, Vetting,
+    -> Result<(), str> needs { PhoneGate, freemix.guest.GuestLobby, VetDesk, Vetting,
         TlsRotation, WorkerWatch,
         TimecodeMidi, TimecodeLine, GuestDesk, freemix.guest.MediaLinks, freemix.guest_media.GuestRtc, ControlSurface, TelestratorDesk, SocialDesk, StatisticsDesk,
         freemix.live_replay.ReplayDesk, freemix.live_replay.QuadDesk, QuadMonitor,
@@ -913,7 +951,7 @@ priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.
         RejoinTokens(rejoin),
         freemix.web_access.DeviceTokens,
         freemix.web_access.DeviceManager,
-        freemix.web_access.ClientAddress.Shared,
+        GatewayClient,
         freemix.session_io.BearerRoles,
         ScreenCatalog(!options.sim_mode, displays),
         ConfiguredCatalog,
@@ -923,6 +961,7 @@ priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.
         freemix.gateway.BrowserPreviews,
         RejoinDiagnostics(rejoin),
         VetLines,
+        PhoneDesk,
         freemix.server.SessionServer.Managed(freemix.server.ServerCore.default()),
         freemix.session_io.ControlDoor.Live,
         freemix.session_io.SessionIo.Live(socket_config(options.sessions, options.vmix_role)),
@@ -949,7 +988,7 @@ priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.
             let started_ms = std.sys.Clock.now() / 1_000_000
             provide { PublicTokens, freemix.api.ControlApiLive, RejoinStatus(rejoin), freemix.api.ControlApi.App,
                 DaemonTicker(timebase, started_ms, options.stop_after_ms, DaemonMaintenance.meters().frame) } {
-                provide { freemix.web_access.PairingApi, SessionTicker(server) } {
+                provide { freemix.web_access.PairingApi, PhonePlaces } { provide { SessionTicker(server) } {
                     provide { SurfaceTicker, TimecodeTicker, OscTicker, QuadRoutes(SPACE_FLOOR), MonitorRoutes, PageViewRoutes, DiscoveryTicker(gateway.reach, gateway.advertised_host) } {
                         provide { freemix.gateway.LocalizedBrowser, DisplayTicker(displays), freemix.gateway.TallyTicker } {
                             provide { IdentityTicker(gateway, identity_files), DataPush, GuestMediaHost, GuestPage(guests), GuestRoutes(guests),
@@ -964,7 +1003,7 @@ priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.
                             }
                         }
                     }
-                }
+                } }
             }
             Result.Ok(())
         } catch {

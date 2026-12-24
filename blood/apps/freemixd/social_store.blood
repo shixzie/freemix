@@ -120,13 +120,17 @@ priv fn social_store_once(root: str, mut stored: Vec<str>) -> bool needs { Socia
     false
 }
 
-/// Runs until the desk closes, then saves one last time.
-priv fn social_store_lane(root: str, had: Vec<str>) needs { SocialDesk, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+/// Runs until the desk closes, then saves one last time. Between saves it keeps the data feeds up to date.
+priv fn social_store_lane(root: str, had: Vec<str>) needs { SocialDesk, DataFeeds, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let stored = had.clone()
+    let rows = DataFeeds.wants_local()
+    let given: Option<Vec<u8>> = .None
     let next: u64 = 0
     let good = true
     loop {
         let closed = SocialDesk.closed()
+        // Before the save, which may wait for the disk.
+        give_social_rows(rows, mut given)
         let now = social_ms()
         if closed || now >= next {
             let saved = social_store_once(root, mut stored)

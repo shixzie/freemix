@@ -1,0 +1,7 @@
+namespace freemix_adapter_aja
+
+/// The place for a AJA adapter. Without the vendor's SDK and a card it only refuses; see pkgs/adapter/vendor.blood.
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    provide { freemix.devices.PipewireSys, std.os.Libc } { freemix.adapter.vendor_adapter("freemix-adapter-aja", "AJA NTV2 SDK", args) }
+}

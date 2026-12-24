@@ -80,13 +80,13 @@ def read_wav(path):
     return [], rate
 
 
-def write_wav(path, rate, samples, law=None):
+def write_wav(path, rate, samples, law=None, channels=1):
     if law:
         data, kind, bits = bytes(law(int(s * 32767)) for s in samples), 7, 8
     else:
         data, kind, bits = b"".join(struct.pack("<h", int(s * 32767)) for s in samples), 1, 16
     size = bits // 8
-    head = b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, kind, 1, rate, rate * size, size, bits) + b"data" + struct.pack("<I", len(data))
+    head = b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, kind, channels, rate, rate * size * channels, size * channels, bits) + b"data" + struct.pack("<I", len(data))
     open(path, "wb").write(head + data)
 
 
@@ -247,7 +247,7 @@ int bind(int fd, const struct sockaddr *to, socklen_t n) {
 class Baresip(Program):
     """Speaks a file and records to one. With `mute` it has its built-in tone and records nothing: the recorder of
     baresip 1.1.0 (aufile) crashes now and then when a call is agreed anew, writing to a file it has closed."""
-    def __init__(self, name, account, hz, port=0, at="127.0.0.1", inside=None, mute=False):
+    def __init__(self, name, account, hz, port=0, at="127.0.0.1", inside=None, mute=False, opus=False):
         self.port, self.folder, self.control = port or free_port(12), folder(name), free_port()
         self.recording = os.path.join(self.folder, "heard.wav")
         write_wav(self.folder + "/say.wav", 8000, tone(hz, 120, 8000))
@@ -272,6 +272,12 @@ module_app menu.so
 module_app ctrl_tcp.so
 ctrl_tcp_listen 127.0.0.1:%d
 """ % (at, self.port, self.port + 2, self.port + 10, at, self.folder, self.recording, self.folder, self.control))
+        if opus:
+            # Its codec takes 48 kHz stereo, and so do its files here.
+            write_wav(self.folder + "/say.wav", 48000, [v for one in tone(hz, 60, 48000) for v in (one, one)], channels=2)
+            text = open(self.folder + "/config").read()
+            text = text.replace("srate 8000", "srate 48000").replace("_channels 1", "_channels 2").replace("module g711.so", "module opus.so")
+            open(self.folder + "/config", "w").write(text)
         if mute:
             text = open(self.folder + "/config").read()
             text = re.sub("audio_source .*", "audio_source ausine,%d" % hz, re.sub("audio_(player|alert) .*\n", "", text)).replace("aufile.so", "ausine.so").replace("ausrc_srate 8000", "ausrc_srate 48000")
@@ -358,7 +364,8 @@ class Link:
     """An IP link between two network namespaces that loses and delays packets, both ways: the kernel here has no netem."""
     SIDES = (("fmsipa", "10.77.0.1"), ("fmsipb", "10.77.0.2"))
 
-    def __init__(self, loss, jitter_ms, delay_ms=20, seed=7):
+    def __init__(self, loss, jitter_ms, delay_ms=20, seed=7, outer=False):
+        """With `outer` the first side is this machine itself, not a namespace."""
         self.loss, self.jitter, self.delay = loss, jitter_ms / 1000, delay_ms / 1000
         self.random, self.carried, self.lost, self.open = random.Random(seed), 0, 0, True
         self.remove()
@@ -367,6 +374,11 @@ class Link:
             fd = os.open("/dev/net/tun", os.O_RDWR | os.O_NONBLOCK)
             fcntl.ioctl(fd, 0x400454CA, struct.pack("16sH", name.encode(), 0x1001))
             self.fds.append(fd)
+            other = self.SIDES[1 - n][1]
+            if outer and n == 0:
+                for line in ("ip addr add %s peer %s dev %s" % (at, other, name), "ip link set %s up" % name):
+                    subprocess.run(line.split(), check=True)
+                continue
             for line in ("ip netns add " + name, "ip link set %s netns %s" % (name, name), "ip -n %s link set lo up" % name,
                          "ip -n %s addr add %s peer %s dev %s" % (name, at, self.SIDES[1 - n][1], name), "ip -n %s link set %s up" % (name, name)):
                 subprocess.run(line.split(), check=True)
@@ -415,7 +427,7 @@ class Linphone(Program):
             os.makedirs(self.folder + sub, exist_ok=True)
         self.recording = self.folder + "/heard.wav"
         write_wav(self.folder + "/say.wav", 48000, tone(hz, 120, 48000))
-        codecs = "".join("[audio_codec_%d]\nmime=%s\nrate=8000\nchannels=1\nenabled=%d\n" % (n, c, c == codec) for n, c in enumerate(("PCMU", "PCMA")))
+        codecs = "".join("[audio_codec_%d]\nmime=%s\nrate=%d\nchannels=%d\nenabled=%d\n" % (n, c, r, k, c == codec) for n, (c, r, k) in enumerate((("PCMU", 8000, 1), ("PCMA", 8000, 1), ("opus", 48000, 2))))
         open(self.folder + "/rc", "w").write("""[sip]
 sip_port=%d
 sip_tcp_port=%d

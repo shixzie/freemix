@@ -28,7 +28,7 @@ class Firefox:
             "browser.safebrowsing.malware.enabled": False, "browser.safebrowsing.phishing.enabled": False, "extensions.systemAddon.update.enabled": False,
             "browser.aboutwelcome.enabled": False, "datareporting.healthreport.uploadEnabled": False, "extensions.getAddons.cache.enabled": False,
             "services.settings.server": "data:,", "browser.region.network.url": "", "network.dns.localDomains": "mixer.local",
-            "remote.active-protocols": 1, "browser.newtabpage.enabled": False, "browser.startup.homepage": "about:blank",
+            "remote.active-protocols": 1, "browser.newtabpage.enabled": False, "general.smoothScroll": False, "browser.startup.homepage": "about:blank",
         }
         with open(os.path.join(self.profile, "user.js"), "w") as f:
             for k, v in dict(self.prefs, **prefs).items():
@@ -159,6 +159,15 @@ class FirefoxPage(Page):
             self.b.call("browsingContext.activate", {"context": self.id})
             self.b.front = self.id
         self.b.call("input.performActions", {"context": self.id, "actions": [dict({"type": kind, "id": kind, "actions": actions}, **(more or {}))]})
+
+    def take_keyboard(self):
+        """After Tab has gone on into Firefox's own bar. Neither a click nor `activate` alone brings it back here."""
+        other = self.b.call("browsingContext.create", {"type": "tab"})["context"]
+        for one in (other, self.id):
+            self.b.call("browsingContext.activate", {"context": one})
+        self.b.call("browsingContext.close", {"context": other})
+        self.b.front = self.id
+        wait("the page has the keyboard", 5, lambda: self.run("document.hasFocus()"))
 
     def press(self, css):
         x, y = self.spot(css)

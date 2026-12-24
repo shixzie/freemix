@@ -49,6 +49,10 @@ priv struct AdmissionEntry {
     turn: u64 = 0
     /// Written before: it stays in the file whatever a new look finds.
     kept: bool = false
+    /// When the search for a sender's name began.
+    sought_ms: Option<u64> = .None
+    /// Another sender uses the name.
+    elsewhere: bool = false
 }
 
 priv struct AdmissionBook {
@@ -110,6 +114,13 @@ pub shareable service Admissions default Admissions.Off {
     /// For the worker: the next admission to look at, and what was found.
     fn look() -> Option<AdmissionLook>
     fn found(look: AdmissionLook, move result: Result<AdmissionFound, AdmissionFault>)
+    /// For the reactor, which has the discovery list: names not yet found.
+    fn seek() -> Vec<AdmissionSeek>
+    /// Pins a name to where its sender is. While it is not listed the search
+    /// goes on for `MAX_ADMISSION_SEEK_MS`.
+    fn placed(seek: AdmissionSeek, place: freemix.network.OmtPlace, now_ms: u64)
+    /// The admissions whose name another sender announces now.
+    fn elsewhere(ids: Vec<u64>)
     /// Writes the file if a change waits. `false` when nothing was done.
     fn save() -> bool
     fn close()
@@ -140,6 +151,9 @@ pub layer Admissions.Off: Admissions {
     fn files() -> Vec<ImportFile> { [] }
     fn look() -> Option<AdmissionLook> { .None }
     fn found(look: AdmissionLook, move result: Result<AdmissionFound, AdmissionFault>) {}
+    fn seek() -> Vec<AdmissionSeek> { [] }
+    fn placed(seek: AdmissionSeek, place: freemix.network.OmtPlace, now_ms: u64) {}
+    fn elsewhere(ids: Vec<u64>) {}
     fn save() -> bool { false }
     fn close() {}
     fn closed() -> bool { true }
@@ -191,7 +205,7 @@ priv fn parse_admissions(text: str) -> AdmissionFileJson fails { AdmissionFileEr
 /// What the file should hold now. An admission that waits is in it already.
 priv fn admissions_text(b: AdmissionBook) -> str {
     let file = AdmissionFileJson { next: b.next, rows: b.others.clone(), notes: b.notes.clone() }
-    for e in b.entries { if e.kept || e.stage is .Writing | .Ready { file.rows.push(e.row.clone()) } }
+    for e in b.entries { if !unplaced(e) && (e.kept || e.stage is .Writing | .Ready) { file.rows.push(e.row.clone()) } }
     std.json.encode(file)
 }
 
@@ -289,6 +303,7 @@ priv fn admissions_page(b: AdmissionBook, action: freemix.protocol.AdmissionActi
             .Failed(why) => { row.state = "failed"; row.reason = admission_fault_text(why) }
             _ => ()
         }
+        if e.elsewhere && e.stage is .Ready { row.reason = "another sender now announces this name; it is not followed" }
         out.rows.push(row)
         if action is .Files { from, .. } && ask.admin {
             out.files_total = e.found.files.len().to_u32()
@@ -320,11 +335,51 @@ fn AdmissionSet.sources(s: AdmissionSet) -> Vec<freemix.control.AdmittedSource> 
 
 priv struct AdmissionLook { id: u64, turn: u64, name: str, source: freemix.protocol.AdmissionSource, secrets: Vec<NetworkSecret> }
 
+/// Shorter than an operator's command waits, so that it hears the reason.
+priv const MAX_ADMISSION_SEEK_MS: u64 = 3_500
+
+@derive(Eq)
+pub struct AdmissionSeek { id: u64, turn: u64, sender: str }
+
+/// Whether it still waits for its sender to be found.
+priv fn unplaced(e: AdmissionEntry) -> bool { e.row.source is .OmtSender { address, .. } && address.is_empty() }
+
+priv fn next_seeks(b: AdmissionBook) -> Vec<AdmissionSeek> {
+    let out: Vec<AdmissionSeek> = []
+    for e in b.entries { if e.stage is .Looking && unplaced(e) && e.row.source is .OmtSender { sender, .. } { out.push(AdmissionSeek { id: e.row.id, turn: e.turn, sender: sender.clone() }) } }
+    out
+}
+
+priv fn end_seek(mut b: AdmissionBook, seek: AdmissionSeek, place: freemix.network.OmtPlace, now_ms: u64) {
+    let .Some(i) = admission_index(b, seek.id) else { return }
+    if b.entries[i].turn != seek.turn || !(b.entries[i].stage is .Looking) || !unplaced(b.entries[i]) { return }
+    match place {
+        .At { address } => {
+            let source: freemix.protocol.AdmissionSource = .OmtSender { sender: seek.sender.clone(), address: address.text() }
+            for e in b.entries {
+                if e.row.id != seek.id && admission_kind(e.row.source) == admission_kind(source) { b.entries[i].stage = .Failed(.Taken); return }
+            }
+            // The worker checks the rest and writes it down.
+            b.entries[i].row.source = source
+        }
+        .Several => b.entries[i].stage = .Failed(.Several)
+        .NoServer => b.entries[i].stage = .Failed(.NoDirectory)
+        .Asking | .Missing => {
+            let since = b.entries[i].sought_ms ?? now_ms
+            b.entries[i].sought_ms = .Some(since)
+            if now_ms.saturating_sub(since) >= MAX_ADMISSION_SEEK_MS {
+                b.entries[i].stage = .Failed(.NotListed)
+                b.entries[i].sought_ms = .None
+            }
+        }
+    }
+}
+
 /// Logins come first, since addresses are checked against them.
 priv fn next_look(b: AdmissionBook) -> Option<AdmissionLook> {
     for logins in [true, false] {
         for e in b.entries {
-            if e.stage is .Looking && (e.row.source is .Login { .. }) == logins {
+            if e.stage is .Looking && !unplaced(e) && (e.row.source is .Login { .. }) == logins {
                 return .Some(AdmissionLook { id: e.row.id, turn: e.turn, name: e.row.name.clone(), source: e.row.source.clone(), secrets: admission_secrets(b) })
             }
         }
@@ -414,6 +469,10 @@ pub layer Admissions.Live(launch: AdmissionLaunch, secrets: Vec<NetworkSecretFil
     fn found(look: AdmissionLook, move result: Result<AdmissionFound, AdmissionFault>) {
         state.with { mut b => { let _ = end_look(mut b, look, move result) } }
     }
+
+    fn seek() -> Vec<AdmissionSeek> { if launch.file.is_none() { [] } else { state.with { b => next_seeks(b) } } }
+    fn placed(seek: AdmissionSeek, place: freemix.network.OmtPlace, now_ms: u64) { state.with { mut b => end_seek(mut b, seek, place, now_ms) } }
+    fn elsewhere(ids: Vec<u64>) { state.with { mut b => { for e in mut b.entries { e.elsewhere = ids.contains(e.row.id) } } } }
 
     fn save() -> bool {
         let .Some(path) = launch.file else { return false }

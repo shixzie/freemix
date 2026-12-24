@@ -91,6 +91,9 @@ pub fn station_rule_name(rule: freemix.protocol.HealthAlertRule) -> GuideText {
         .JournalFenced => guide_text("Project cannot be saved", "No se puede guardar el proyecto"),
         .HelperRestarted => guide_text("Helper restarted", "Se reinició un auxiliar"),
         .CertificateExpiring => guide_text("Certificate expiring", "Certificado por caducar"),
+        .InputStutter => guide_text("Input stutters", "Una entrada va a saltos"),
+        .TimecodeLost => guide_text("Timecode lost", "Código de tiempo perdido"),
+        .TimecodeJump => guide_text("Timecode jumped", "El código de tiempo saltó"),
     }
 }
 
@@ -98,10 +101,11 @@ pub fn station_rule_name(rule: freemix.protocol.HealthAlertRule) -> GuideText {
 /// unit one of them is.
 priv fn station_unit(rule: freemix.protocol.HealthAlertRule) -> (GuideText, i64) {
     match rule {
-        .CpuSaturated | .FrameLate | .GpuSaturated | .EncoderSaturated | .MemoryHigh => (guide_text("%", "%"), 10),
+        .CpuSaturated | .FrameLate | .GpuSaturated | .EncoderSaturated | .MemoryHigh | .InputStutter => (guide_text("%", "%"), 10),
         .DiskLow => (guide_text("GiB", "GiB"), 1_073_741_824_000),
         .DiskFilling => (guide_text("minutes", "minutos"), 60_000),
-        .ProgramSilent => (guide_text("seconds", "segundos"), 1_000),
+        .TimecodeJump => (guide_text("frames", "fotogramas"), 1_000),
+        .ProgramSilent | .TimecodeLost => (guide_text("seconds", "segundos"), 1_000),
         .CertificateExpiring => (guide_text("days", "días"), 86_400_000),
         _ => (guide_text("count", "cantidad"), 1_000),
     }
@@ -418,6 +422,10 @@ priv fn station_metric_name(metric: str) -> GuideText {
         "show.jitter_p99" => guide_text("Frame jitter, 99 of 100", "Variación, 99 de 100"),
         "show.late" => guide_text("Frames late", "Fotogramas tarde"),
         "show.skipped" => guide_text("Frames skipped", "Fotogramas saltados"),
+        "input.ticks_without_picture" => guide_text("Frames without a new picture, input", "Fotogramas sin imagen nueva, entrada"),
+        "input.ticks_without_picture_rate" => guide_text("Without a new picture in the last 10 s, input", "Sin imagen nueva en los últimos 10 s, entrada"),
+        "timecode.running_free" => guide_text("Running on without timecode for", "Funcionando sin código de tiempo desde hace"),
+        "timecode.jumps" => guide_text("Timecode jumps", "Saltos del código de tiempo"),
         "disk.free" => guide_text("Disk space free", "Espacio libre"),
         "disk.total" => guide_text("Disk size", "Tamaño del disco"),
         "disk.read" => guide_text("Disk reading", "Lectura de disco"),
@@ -468,10 +476,15 @@ priv fn station_missing(why: str) -> GuideText {
 }
 
 pub fn station_row_text(row: freemix.protocol.StatisticsRow) -> GuideText {
-    let name = station_metric_name(row.metric)
+    let (name, rest) = station_row_parts(row)
+    guide_text("${name.en}${rest.en}", "${name.es}${rest.es}")
+}
+
+/// The name of the counter, which a page may have in more languages, and what follows it.
+pub fn station_row_parts(row: freemix.protocol.StatisticsRow) -> (GuideText, GuideText) {
     let value = if row.value is .Some(n) { station_value(n, row.unit) } else { station_missing(row.missing ?? "") }
     let of = if row.subject.is_empty() { "" } else { " ${row.subject}" }
-    guide_text("${name.en}${of}: ${value.en}", "${name.es}${of}: ${value.es}")
+    (station_metric_name(row.metric), guide_text("${of}: ${value.en}", "${of}: ${value.es}"))
 }
 
 /// The counters on screen, STATION_ROWS at most.

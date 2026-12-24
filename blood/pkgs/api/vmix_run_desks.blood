@@ -226,7 +226,7 @@ priv fn vmix_add_input(mut job: VmixJob) needs { freemix.ingress.Authority } fai
 }
 
 priv fn vmix_free_input(job: VmixJob) -> freemix.protocol.WireInputId fails { ApiError } {
-    let last: u64 = 0
+    let last = job.snapshot.top_input
     for row in job.snapshot.inputs { last = std.num.max(last, row.input.value) }
     if last == std.u64.MAX { fail vmix_unavailable("no input identifier is free") }
     freemix.protocol.WireInputId { value: last + 1 }
@@ -468,11 +468,9 @@ priv fn vmix_layer(mut job: VmixJob, dynamic: str) needs { freemix.ingress.Autho
             changes.push(.Move { index: (to - 1).to_u32() })
         }
         _ => {
-            let next = layer.clone()
-            next.source = .Input { input: job.find(rest)? }
-            if next.source == layer.source { return }
-            changes.push(.Remove)
-            changes.push(.Add { index: (number - 1).to_u32(), layer: next })
+            let source: freemix.protocol.WireLayerSource = .Input { input: job.find(rest)? }
+            if source == layer.source { return }
+            changes.push(.Source { source })
         }
     }
     for change in changes {

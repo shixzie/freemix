@@ -18,6 +18,7 @@ pub enum PictureAsk {
     Bus { bus: freemix.live_video.Bus, width: u64, height: u64 }
     Wall { wall: Wall, clock: Option<str>, audio: freemix.live_video.MultiviewAudio }
     Light { route: freemix.live_video.DeepRoute, options: freemix.live_video.FloatOptions, only: bool }
+    KeyFill { input: freemix.types.InputId, look: freemix.live_video.KeyFillLook, options: freemix.live_video.FloatOptions }
 }
 
 pub enum PictureAnswer {
@@ -26,6 +27,7 @@ pub enum PictureAnswer {
     Refused(freemix.live_video.VideoError)
     Wall(freemix.live_video.MultiviewPicture)
     WallRefused(freemix.live_video.MultiviewRenderError)
+    Pair(freemix.live_video.KeyFillPair)
 }
 
 pub struct PictureJob {
@@ -154,6 +156,11 @@ priv fn draw_in_room(move job: PictureJob) -> PictureJob needs { freemix.metal.M
         .Output { id, width, height } => drawn(try freemix.live_video.render_output_banded(mut job.cache, job.show, job.project, job.frames, id, width, height))
         .Bus { bus, width, height } => drawn(try freemix.live_video.render_banded(mut job.cache, job.show, job.project, job.frames, bus, width, height))
         .Light { route, options, only } => drawn(try draw_light(mut job.cache, job.show, job.project, job.frames, route, options, only))
+        .KeyFill { input, look, options } => match (try freemix.live_video.render_key_fill_deep(mut job.cache, job.show, job.project, job.frames,
+            input, look, dims.width, dims.height, options)) {
+            .Ok(pair) => .Pair(move pair)
+            .Err(error) => .Refused(move error)
+        }
     }
     job.answer = .Some(move answer)
     move job
@@ -227,6 +234,15 @@ pub layer PictureRenderer.Room: PictureRenderer needs { freemix.metal.MetalCompo
             .Some(.Picture(picture)) => move picture
             .Some(.Refused(error)) => fail error
             _ => freemix.live_video.render_local(mut cache, show, project, frames, bus, width, height)?
+        }
+    }
+    fn key_fill(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        mut frames: Vec<freemix.render.SourceFrame>, input: freemix.types.InputId, look: freemix.live_video.KeyFillLook, options: freemix.live_video.FloatOptions)
+        -> freemix.live_video.KeyFillPair fails { freemix.live_video.VideoError } {
+        match ask_room(mut cache, show, project, mut frames, .KeyFill { input, look, options }) {
+            .Some(.Pair(pair)) => move pair
+            .Some(.Refused(error)) => fail error
+            _ => deep_pair_here(mut cache, show, project, frames, input, look, options)?
         }
     }
     fn gpu_composites() -> u64 { freemix.metal.MetalCompositor.stats().composites }

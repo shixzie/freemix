@@ -386,6 +386,8 @@ pub fn HlsPlaylistMetadata.parse_m3u8(
                     fail HlsError.MalformedPlaylist { reason: "dangling segment tag before EXT-X-ENDLIST" }
                 }
                 end_list = true
+            } else if line.starts_with("#EXT-X-PROGRAM-DATE-TIME:") {
+                if line.len() < 45 || line.len() > 60 { fail HlsError.MalformedPlaylist { reason: "invalid EXT-X-PROGRAM-DATE-TIME" } }
             } else if line.starts_with("#EXT-X-ALLOW-CACHE:") {
                 // legacy FFmpeg tag
             } else {

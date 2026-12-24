@@ -52,7 +52,7 @@ def server():
     if kind == "probe":
         return Probe()
     import web_daemon
-    return web_daemon.Daemon(tls=kind == "daemon-tls")
+    return web_daemon.Daemon(tls=kind == "daemon-tls", media=os.environ.get("FM_WEB_MEDIA", "--sim").replace("@WORK@", WORK).split())
 
 
 class Probe:

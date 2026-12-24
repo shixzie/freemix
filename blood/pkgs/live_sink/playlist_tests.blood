@@ -1,0 +1,190 @@
+namespace freemix.live_sink
+
+// The rules for live playlists that can be checked from the text and the directory alone: RFC 8216 4.3.3,
+// 4.4.3 and 6.2, and Apple's authoring rules for live streams. Apple's own `mediastreamvalidator` runs only on macOS.
+
+/// What a viewer has seen of a stream so far.
+priv struct Watched { last: Option<str> = .None, numbers: Vec<u64> = [], lines: Vec<str> = [], breaks: Vec<u64> = [], over: bool = false }
+
+priv fn after(line: str, tag: str) -> Option<u64> { if line.starts_with(tag) { try std.num.parse_u64(line[tag.len()..]) } else { .None } }
+
+/// Every rule that the next version of a playlist breaks.
+priv fn broken_rules(mut w: Watched, text: str, dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let bad: Vec<str> = []
+    let lines: Vec<str> = std.text.split(text, "\n").map { l => l.clone() }
+    if !text.ends_with("\n") { bad.push("no line end") }
+    if lines[0] != "#EXTM3U" { bad.push("does not begin with EXTM3U") }
+    for tag in ["#EXT-X-VERSION:", "#EXT-X-TARGETDURATION:", "#EXT-X-MEDIA-SEQUENCE:", "#EXT-X-INDEPENDENT-SEGMENTS"] {
+        if lines.filter({ l => l.starts_with(tag) }).len() != 1 { bad.push("not one ${tag}") }
+    }
+    let target = 0u64
+    let number = 0u64
+    let breaks = 0u64
+    let us: Option<u64> = .None
+    let total = 0u64
+    let dated = false
+    let begun = false
+    let first = true
+    let numbers: Vec<u64> = []
+    for line in lines {
+        if after(line, "#EXT-X-TARGETDURATION:") is .Some(n) {
+            target = n
+            if w.last is .Some(old) && !old.contains("${line}\n") { bad.push("the target duration changed") }
+        }
+        if after(line, "#EXT-X-MEDIA-SEQUENCE:") is .Some(n) { number = n; if begun { bad.push("media sequence after a segment") } }
+        if after(line, "#EXT-X-DISCONTINUITY-SEQUENCE:") is .Some(n) { breaks = n; if begun { bad.push("discontinuity sequence after a segment") } }
+        if line == "#EXT-X-DISCONTINUITY" { breaks += 1; begun = true }
+        if line.starts_with("#EXT-X-PROGRAM-DATE-TIME:") {
+            dated = true
+            if line.len() != 49 || !line.ends_with("Z") || line.byte(35) != 'T' { bad.push("malformed date ${line}") }
+        }
+        if line.starts_with("#EXTINF:") { us = listed_us(line[8..]); begun = true }
+        if line.is_empty() || line.starts_with("#") { continue }
+        let length = us ?? 0
+        if length == 0 { bad.push("${line} has no length") }
+        us = .None
+        total += length
+        if (length + 500_000) / 1_000_000 > target { bad.push("${line} is longer than the target duration") }
+        if first && !dated { bad.push("no date") }
+        first = false
+        if !((try std.sys.Fs.lstat("${dir}/${line}")) is .Ok(st) && st.len > 0) { bad.push("${line} is listed and missing") }
+        let known = false
+        for i in 0..w.numbers.len() {
+            if w.numbers[i] != number { continue }
+            known = true
+            if w.lines[i] != "${line} ${length}" { bad.push("number ${number} was ${w.lines[i]} and is ${line} ${length}") }
+            if w.breaks[i] != breaks { bad.push("${line} had discontinuity number ${w.breaks[i]} and has ${breaks}") }
+        }
+        if !known {
+            if w.numbers.len() > 0 && number != w.numbers[w.numbers.len() - 1] + 1 { bad.push("${number} follows ${w.numbers[w.numbers.len() - 1]}") }
+            if w.breaks.len() > 0 && breaks < w.breaks[w.breaks.len() - 1] { bad.push("the discontinuity number fell") }
+            w.numbers.push(number)
+            w.lines.push("${line} ${length}")
+            w.breaks.push(breaks)
+        }
+        numbers.push(number)
+        number += 1
+    }
+    if w.last is .Some(old) {
+        if w.over && old != text { bad.push("changed after its end") }
+        if parse_listed(old) is .Some(before) {
+            if !numbers.is_empty() && numbers[0] < before.segments[0].number { bad.push("the media sequence went back") }
+            // A segment may go only once the longest list that held it has been played.
+            for s in before.segments { if (try std.sys.Fs.lstat("${dir}/${segment_leaf(s.number)}")).is_err() { bad.push("${segment_leaf(s.number)} went too early") } }
+            if before.segments.len() >= 6 && total < 3 * target * 1_000_000 { bad.push("shorter than three target durations") }
+        }
+    }
+    w.over = text.contains("#EXT-X-ENDLIST")
+    if w.over && !text.ends_with("#EXT-X-ENDLIST\n") { bad.push("something follows the end") }
+    w.last = .Some(text.clone())
+    bad
+}
+
+priv fn hls_spec(dir: str, resume: Option<HlsResume> = .None) -> SinkSpec {
+    SinkSpec { target: .Hls { dir: dir.clone(), seconds: 2, window: 6 }, width: 128, height: 128, fps_num: 30, fps_den: 1, resume }
+}
+
+/// What an encoder has written after `count` segments that began with number `from`.
+priv fn note(dir: str, from: u64, count: u64, us: u64 = 2_000_000) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let list = ListedStream { target: 2 }
+    for n in from..from + count {
+        put("${dir}/${segment_leaf(n)}")?
+        if n + HLS_NOTED >= from + count { list.segments.push(ListedSegment { number: n, us }) }
+    }
+    put("${dir}/${HLS_NOTES}", listed_text(list))?
+}
+
+priv fn watch(mut w: Watched, dir: str, what: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let broken = std.text.join(broken_rules(mut w, std.sys.Fs.read_text("${dir}/index.m3u8")?, dir), "; ")
+    std.test.assert_eq("${what}: ${broken}", broken, "")
+}
+
+test "hls continuity: one viewer finds every rule kept through three launches that were killed and one that ended" {
+    provide { std.sys.MemFs } {
+        let dir = "/web"
+        std.sys.Fs.make_dir_all(dir)?
+        let w = Watched {}
+        let next = 0u64
+        for launch in 0..4 {
+            let resume: Option<HlsResume> = if launch == 0 { .None } else { .Some(resume_hls([dir.clone()])?) }
+            if resume is .Some(r) {
+                watch(mut w, dir, "launch ${launch}: after the repair")?
+                std.test.assert_eq("launch ${launch}", r, HlsResume { next, joined: true })
+            }
+            let f = follow_new(hls_spec(dir, resume)) ?? { assert false; return }
+            f.epoch_ms = .Some(1_798_100_000_000 + launch * 60_000)
+            for count in 1..12 {
+                note(dir, next, count, if count % 3 == 0 { 2_002_000 } else { 2_000_000 })?
+                follow_hls(mut f, 0, true, launch == 3 && count == 11)
+                watch(mut w, dir, "launch ${launch}, segment ${count}")?
+            }
+            next += 11
+            if launch < 3 {
+                // The show is dead. Its encoder still writes the segment it was in.
+                note(dir, next - 11, 12, 700_000)?
+                next += 1
+            }
+        }
+        assert w.over && w.numbers.len() == 47 && w.breaks[46] == 3
+        let text = std.sys.Fs.read_text("${dir}/index.m3u8")?
+        assert text.contains("#EXT-X-DISCONTINUITY-SEQUENCE:3\n") && text.contains("#EXT-X-MEDIA-SEQUENCE:41\n") && !text.contains("#EXT-X-DISCONTINUITY\n")
+        // Nothing lies there for ever.
+        assert std.sys.Fs.list(dir)?.len() == 1 + 6 + 7
+    }
+}
+
+test "hls continuity: a show killed before its first segment was published still marks the break" {
+    provide { std.sys.MemFs } {
+        for held in [0u64, 1] {
+            let dir = "/w${held}"
+            stream_of(dir, 0, 3)?
+            let w = Watched {}
+            // An older list without dates is taken over as it is.
+            let _ = broken_rules(mut w, std.sys.Fs.read_text("${dir}/index.m3u8")?, dir)
+            assert resume_hls([dir.clone()])? == HlsResume { next: 3, joined: true }
+            if held == 1 { note(dir, 3, 1)? }
+            let again = resume_hls([dir.clone()])?
+            assert again == HlsResume { next: 3 + held, joined: true }
+            let f = follow_new(hls_spec(dir, .Some(again))) ?? { assert false; return }
+            note(dir, 3 + held, 1)?
+            follow_hls(mut f, 0, true)
+            let rules = broken_rules(mut w, std.sys.Fs.read_text("${dir}/index.m3u8")?, dir)
+            assert rules == ["no date"] && w.breaks[w.breaks.len() - 1] == 1 + held
+        }
+    }
+}
+
+test "hls continuity: a show that stood still, or a lost list, never uses a number twice" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        let f = follow_new(hls_spec("/w")) ?? { assert false; return }
+        note("/w", 0, 3)?
+        follow_hls(mut f, 0, true)
+        note("/w", 0, 60)?
+        follow_hls(mut f, 0, true)
+        let list = read_listed("/w") ?? { assert false; return }
+        assert list.segments[0].number == 54 && list.cuts == 30 && f.next == 60
+        put("/w/index.m3u8", "garbage")?
+        let again = resume_hls(["/w"])?
+        assert again == HlsResume { next: 60, joined: false }
+        let g = follow_new(hls_spec("/w", .Some(again))) ?? { assert false; return }
+        note("/w", 60, 1)?
+        follow_hls(mut g, 0, true)
+        assert std.sys.Fs.read_text("/w/index.m3u8")?.contains("#EXT-X-MEDIA-SEQUENCE:60\n#EXT-X-DISCONTINUITY-SEQUENCE:60\n")
+    }
+}
+
+test "hls continuity: dates, lengths and the target are exact, and a list of this kind is read back as it was" {
+    assert listed_date(1_798_107_072_045) == "2026-12-24T10:51:12.045Z" || listed_date(1_798_107_072_045).ends_with(":12.045Z")
+    for ms in [0u64, 951_782_399_999, 951_868_800_001, 1_709_164_800_000, 1_798_107_072_045, 4_107_542_400_000] {
+        std.test.assert_eq(listed_date(ms), listed_ms(listed_date(ms)), Option<u64>.Some(ms))
+    }
+    assert listed_ms("2026-13-24T10:11:12.345Z") is .None && listed_ms("") is .None
+    assert listed_us("2.002000,") == .Some(2_002_000) && listed_us("2,") == .Some(2_000_000) && listed_us("0.5") == .Some(500_000) && listed_us("x,") is .None
+    let list = ListedStream { target: 4, cuts: 9, segments: [ListedSegment { number: 7, us: 1_500_000, at: listed_date(5) }, ListedSegment { number: 8, us: 4_000_000, cut: true }] }
+    assert parse_listed(listed_text(list)) == .Some(list.clone()) && parse_listed(listed_text(list, true)) == .Some(list.clone())
+    let spec = hls_spec("/w")
+    assert listed_target(spec, 2) == 2
+    spec.keyframe_s = 3
+    assert listed_target(spec, 2) == 3 && listed_target(spec, 4) == 6
+}

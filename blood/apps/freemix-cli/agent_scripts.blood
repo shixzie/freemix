@@ -27,10 +27,10 @@ priv fn agent_script_specs(mut out: Vec<AgentSpec>) {
 
 /// What the grant of one script covers and what it must not be joined with.
 priv fn agent_script_guard(access: AgentAccess, spec: AgentSpec, args: std.json.Value) fails { AgentError } {
-    if spec.grant != AGENT_SCRIPT_GRANT && spec.path != "scripts.module" { return }
+    if spec.grant != AGENT_SCRIPT_GRANT && !(spec.path is "scripts.module" | "scripts.put") { return }
     let script = agent_id(args, "script")?
     let named = access.grants.any { grant => agent_script_grant(grant) == .Some(script) }
-    if spec.path == "scripts.module" {
+    if spec.path is "scripts.module" | "scripts.put" {
         // The operator allowed the script they knew, not what an agent puts
         // in its place.
         if named { fail agent_error("grant_required", "This session may run this script, so it may not replace it. Ask the operator.") }
@@ -52,4 +52,84 @@ priv fn agent_script_owns(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.p
     if found != .Some(agent_text(args, "run")?) {
         fail agent_error("not_found", "This script has no such run now. It ended, was stopped, or belongs to another script. Read scripts.list.")
     }
+}
+
+// ---- Modules in the WebAssembly text format ------------------------------
+
+priv const AGENT_WAT_BYTES: u64 = 32 * 1024
+
+/// All that somebody without a compiler has to know. The functions come from
+/// the runtime's own table.
+priv fn agent_wat_about() -> str {
+    "One (module ...) that exports \"run\", a function without parameters or results. Import only what you call, as (import \"${freemix.script.WASM_SCRIPT_NAMESPACE}\" \"NAME\" (func $$id (param ...) (result ...))); each import is a right the script asks for, named in brackets below. TEXT is two i32: address and byte length of UTF-8 text in the module's memory, at most ${freemix.script.DEFAULT_STRING_BYTES} bytes, for log ${freemix.script.MAX_WASM_LOG_BYTES}. INPUT is two i32: an input's ID and 0, or address and length of its name. INPUT? may be 0 and 0 for none. EFFECT is a TEXT such as mix. Numbers are i64; gain is in thousandths of a decibel; wait takes frames, 1 or more. Functions by parameters: ${freemix.script.wasm_script_reference()}. Limits: ${freemix.script.MAX_WASM_SCRIPT_PAGES} memory pages, ${freemix.script.WASM_SLICE_FUEL} instructions a frame, then it goes on in the next frame, ${freemix.script.WASM_IDLE_FUEL} without a wait, ${freemix.script.DEFAULT_ACTIONS} actions between two waits. A refused call ends the run; scripts.log says why. No other imports, vectors, threads, reference types or exceptions."
+}
+
+/// A whole module that somebody can start from: it counts down on a title.
+priv fn agent_wat_example() -> str {
+    let wat = r##"(module
+  (import "freemix_v1" "title_text" (func $title_text (param i32 i32 i64 i32 i32)))
+  (import "freemix_v1" "wait" (func $wait (param i64)))
+  (memory 1)
+  (data (i32.const 0) "Live in 5")
+  (func (export "run") (local $left i32)
+    (local.set $left (i32.const 5))
+    (loop $again
+      ;; the last character of the text is the digit
+      (i32.store8 (i32.const 8) (i32.add (i32.const 48) (local.get $left)))
+      ;; field 1 of input 2
+      (call $title_text (i32.const 2) (i32.const 0) (i64.const 1) (i32.const 0) (i32.const 9))
+      (call $wait (i64.const 30))
+      (local.set $left (i32.sub (local.get $left) (i32.const 1)))
+      (br_if $again (i32.gt_s (local.get $left) (i32.const 0))))))"##
+    let out = std.json.object()
+    out.push("script", agent_string("7"))
+    out.push("name", agent_string("Countdown"))
+    out.push("wat", agent_string(wat))
+    out.finish().encode()
+}
+
+priv struct AgentModule { sha256: str, manifest: str, bytes: Vec<u8> }
+
+priv fn agent_wat_module(wat: str) -> AgentModule fails { AgentError } {
+    let bytes = freemix.script.load_wat_script(wat) catch { e => fail agent_error("invalid_module", e.describe()) }
+    if bytes.len() > freemix.protocol.MAX_SCRIPT_MODULE_PIECE { fail agent_error("too_large", "The module has ${bytes.len()} bytes; scripts.put takes ${freemix.protocol.MAX_SCRIPT_MODULE_PIECE}. Send it with scripts.send.") }
+    match freemix.script.load_wasm_script(bytes) {
+        .Ok(script) => AgentModule { sha256: script.sha256.clone(), manifest: script.manifest.clone(), bytes },
+        .Err(why) => fail agent_error("invalid_module", why),
+    }
+}
+
+/// Stores the module, which changes no show, before the script that names it.
+priv fn agent_wat_send(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protocol.ServerIdentity, args: std.json.Value,
+    id: str, basis: u64, until: u64) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AgentError } {
+    if agent_text(args, "project")? != server.project_id || agent_text(args, "log")? != server.log_id { fail agent_foreign() }
+    let made = agent_wat_module(agent_text(args, "wat")?)?
+    let raw: [u8] = made.bytes
+    let sent = std.json.object()
+    sent.push("sha256", agent_string(made.sha256))
+    let request = freemix.protocol.ScriptDeskRequest { request_id: id.clone(), module: .Some(freemix.protocol.ScriptModulePiece {
+        sha256: made.sha256.clone(), bytes: made.bytes.len(), offset: 0, data: std.enc.base64_str(raw, .Standard) }) }
+    let page = agent_read_page(fd, mut wire, server, "scripts.send", sent.finish(), id, .ScriptDeskRequest(request), basis, until)?
+    let manifest: Option<str> = .None
+    if page.data.get_view("manifest") is .Some(given) { manifest = given.as_str() }
+    if manifest != .Some(made.manifest) { fail agent_wrong_reply() }
+}
+
+@derive(std.Json)
+priv struct AgentWat { script: str, sha256: str, bytes: str, wat: str }
+
+priv fn agent_wat_reply(script: u64, msg: freemix.protocol.ScriptDeskMessage) -> AgentReply fails { AgentError } {
+    if msg.reply is .Unknown { script: other } && other == script { fail agent_error("not_found", "There is no script with this ID that runs a module.") }
+    let .Bytes { piece } = msg.reply else { fail agent_wrong_reply() }
+    let bytes = std.enc.base64_decode_vec(piece.data, .Standard) catch { _ => fail agent_wrong_reply() }
+    let raw: [u8] = bytes
+    if piece.offset != 0 { fail agent_wrong_reply() }
+    if bytes.len() == piece.bytes {
+        if std.enc.hex_32(std.crypto.sha256(raw)) != piece.sha256 { fail agent_wrong_reply() }
+        let wat = freemix.wasm.wasm_to_wat(raw, freemix.script.wasm_script_limits()) catch { _ => fail agent_wrong_reply() }
+        if wat.len() <= AGENT_INPUT_BYTES {
+            return AgentReply { revision: msg.revision, data: agent_value(AgentWat { script: "${script}", sha256: piece.sha256.clone(), bytes: "${piece.bytes}", wat })? }
+        }
+    }
+    fail agent_error("too_large", "This module is too large for one answer. An operator can print it with freemix-cli remote HOST:PORT script wat ${script}.")
 }

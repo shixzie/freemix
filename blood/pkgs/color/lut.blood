@@ -28,6 +28,8 @@ pub enum CubeError {
     InputTooLarge { bytes: u64 }
     MissingSize
     InvalidSize { line: u64 }
+    /// The side of a 3D cube.
+    InvalidGrid { line: u64 }
     DuplicateKeyword { line: u64 }
     ConflictingSize { line: u64 }
     KeywordAfterData { line: u64 }
@@ -39,6 +41,8 @@ pub enum CubeError {
     TooManyEntries { line: u64, expected: u64 }
     SizeMismatch { expected: u64, actual: u64 }
     InvalidDomain
+    /// The domain's line has the wrong numbers.
+    MalformedDomain { line: u64 }
     UnsupportedSize { size: u64 }
 }
 
@@ -503,11 +507,11 @@ priv fn parse_cube_limited(source: str, max_side: u64) -> CubeLut fails { CubeEr
                 let is_3d = keyword == "LUT_3D_SIZE"
                 let parsed = try { std.num.parse_u64(words[1])? } catch {
                     std.Malformed { .. } => fail CubeError.InvalidSize { line: line_no }
-                    std.Overflow { .. } => fail CubeError.InvalidSize { line: line_no }
+                    std.Overflow { .. } => fail if is_3d { CubeError.InvalidGrid { line: line_no } } else { CubeError.InvalidSize { line: line_no } }
                 }
                 let max_size = if is_3d { if limit < MAX_CUBE_3D_EDGE { limit } else { MAX_CUBE_3D_EDGE } } else { MAX_CUBE_1D_SIZE }
                 if parsed < MIN_CUBE_SIZE || parsed > max_size {
-                    fail CubeError.InvalidSize { line: line_no }
+                    fail if is_3d { CubeError.InvalidGrid { line: line_no } } else { CubeError.InvalidSize { line: line_no } }
                 }
                 if has_kind {
                     if kind == LutKind.ThreeD && is_3d {
@@ -530,8 +534,11 @@ priv fn parse_cube_limited(source: str, max_side: u64) -> CubeLut fails { CubeEr
                 } else {
                     if has_max || has_range { fail CubeError.DuplicateKeyword { line: line_no } }
                 }
-                if words.len() != 4 { fail CubeError.InvalidSize { line: line_no } }
-                let nums = parse_cube_tokens(words[1..words.len()], line_no)?
+                if words.len() != 4 { fail CubeError.MalformedDomain { line: line_no } }
+                let nums = parse_cube_tokens(words[1..words.len()], line_no) catch {
+                    CubeError.MalformedRow { line } => fail CubeError.MalformedDomain { line }
+                    other => fail other
+                }
                 let rgb = color.Rgb.new(nums.0, nums.1, nums.2)
                 if keyword == "DOMAIN_MIN" { domain_min = rgb; has_min = true }
                 else { domain_max = rgb; has_max = true }
@@ -539,9 +546,9 @@ priv fn parse_cube_limited(source: str, max_side: u64) -> CubeLut fails { CubeEr
             "LUT_1D_INPUT_RANGE" | "LUT_3D_INPUT_RANGE" => {
                 if entries.len() != 0 { fail CubeError.KeywordAfterData { line: line_no } }
                 if has_min || has_max || has_range { fail CubeError.DuplicateKeyword { line: line_no } }
-                if words.len() != 3 { fail CubeError.InvalidSize { line: line_no } }
-                let lo = try { std.num.parse_f32(words[1])? } catch { std.Malformed { .. } => fail CubeError.InvalidSize { line: line_no } }
-                let hi = try { std.num.parse_f32(words[2])? } catch { std.Malformed { .. } => fail CubeError.InvalidSize { line: line_no } }
+                if words.len() != 3 { fail CubeError.MalformedDomain { line: line_no } }
+                let lo = try { std.num.parse_f32(words[1])? } catch { std.Malformed { .. } => fail CubeError.MalformedDomain { line: line_no } }
+                let hi = try { std.num.parse_f32(words[2])? } catch { std.Malformed { .. } => fail CubeError.MalformedDomain { line: line_no } }
                 if !std.f32.is_finite(lo) || !std.f32.is_finite(hi) { fail CubeError.NonFiniteValue { line: line_no } }
                 domain_min = color.Rgb.new(lo, lo, lo)
                 domain_max = color.Rgb.new(hi, hi, hi)
@@ -549,7 +556,8 @@ priv fn parse_cube_limited(source: str, max_side: u64) -> CubeLut fails { CubeEr
             }
             _ => {
                 if !is_data {
-                    if entries.len() != 0 { fail CubeError.KeywordAfterData { line: line_no } }
+                    // Among the values it is a bad row; at the top, a format that is not known.
+                    if entries.len() != 0 { fail CubeError.MalformedRow { line: line_no } }
                     fail CubeError.UnknownKeyword { line: line_no }
                 }
                 if !has_kind { fail CubeError.DataBeforeSize { line: line_no } }

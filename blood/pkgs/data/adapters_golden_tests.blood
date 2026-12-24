@@ -1,7 +1,8 @@
 namespace freemix.data
 
 // Captured once from real programs and deflated: sqlite3 3.46.1, openpyxl 3.1.5,
-// LibreOffice 26.8.3 and PostgreSQL 17 (server messages only, one constant for each flight).
+// LibreOffice 26.8.3, PostgreSQL 17, MariaDB 11.8.9 and MySQL 8.4.13 (server
+// messages only, one constant for each flight).
 
 priv fn golden(text: str) -> Vec<u8> {
     let packed = std.enc.base64_decode_vec(std.bytes.of_str(text).view_of(), .Standard) catch { _ => return [] }
@@ -26,3 +27,15 @@ priv const GOLD_PG_SLOW_1: str = "C2JgYIgBYu4i27TK7HztFKOcpCS3dH+/oDLLwuyKlMRyH2
 priv const GOLD_PG_SLOW_2: str = "VVHLTgIxFK0LExduiVFjJDExGh8wCKgLFkZ8jASMDBMCm6ZM70DjTEvazgj8hb/hJ/h1XorBuDhp7uOce89tlxBSR2znjfniqcNnraH68MN25r/c9TPdrvm19+C5XuoEwgv7eXUQDuOJ3+giZQtBAsSOkHSiLDWWST6aExXHLr8rpIUxaMqZBStSMERJVyn0MBoqCeTBRqWwd++y+z7265wlgZ0nQKbK2LFGkmMIQ002BZ0Z0OsJB2w6TUTErFCSSpYCiTVAKmaueswhZlliqdVMGha5Lg2MUyWTvzX3TKRZSgXOdkKGVMu39ZWzJm6+2sYPXs+L7ebA5Y+cVaY5jZSMlU6FHKN9jc/a46EBY5YTWWYnSouFEycxAF9dJ0oESEtBRoojkYS9xxtXqaDFHM+GWAoQ7/rSqxRPmjASTBZddFE+4zDyrjLvdCX2S/kv1lp+LNmYFd6+vj+HGGz6Pw=="
 priv const GOLD_PG_SLOW_3: str = "c2ZgYOAIdg1hcIYxgoEM1ZTUtMTSnJL4kqLEvOLE5JLM/Lz4otTElPj8vJxKhvw8hiigKlZPAA=="
 priv const GOLD_PG_SLOW_4: str = "TY1LCsIwFEWvoOAy4gakxYoLkBYKihLFgRMp8REKzYe8ly27DQ2I4Jlczp2cK4AVZtE+eCKK+LF8Yf4uAG0xd2m1PmncvrPf7qq6wdEM3tA0eqtYBiFHXtQzk5Lwd8joKGRBFwOLTcRrg8OmqSvocwqGmHsvlFKOwsC91Bb9Bw=="
+
+priv const GOLD_MARIA_0: str = "y2BgYOAyNNSz0LPU9U0sykx0cdI10E5JTTI0LjVUSCvKz1VwSU3KTMxj4AOqDDW2q1MxLkxh+Pdfl4nhf6MoAxjYArFydWpWkn5iTZ6BizNDbmVxYU58XmJJZllqfEFicXF5flEKAwA="
+priv const GOLD_MARIA_1: str = "Jco5DoAwDATAwIsc42w2pY8g8f8PgUQx3Tytne3nxxZobo7ueslODmVy1hJggrBeIVLliJg+iGWBb2SaUpffLw=="
+priv const GOLD_MARIA_2: str = "Y2dgYGRgYGACYgA="
+priv const GOLD_MARIA_3: str = "Y2dgYGRgYGACYgA="
+priv const GOLD_MARIA_4: str = "bZLNTsJAFIXv9A+EiiQQtxJXxkhzZ9pSYePelfENCuWnEalpG9nyCryBz+GWF/Ep3AjinbYkLqaZOeniO6fn3pQBsOYNgKZH05mVLZJ1NDbm4eu0EC2O6NgP0AQAXX8ivZMvKtZYJJXYX/BB5AHk4wAYSt7MJklaKX2hS2z95DDVjjTM46RUclwSawJcFQ5L7XhL40ml5GiR45v6F1PU1FMs4/dSiGfEs6IT8XU1v0ryUmjq/VGHfVvytNEz9UbDnA5ld4iyN9W8DXX72TKcZ6WSo0FsuycdtwBNpUNPw7W8RMtdHjYVbavpcTyX97T9Ips2ev4LcA2PAC3Ga7ttuIp2nxoXOjq+xUkQGf/pCBSDPrp99Ht8OHJxhKhpTINjl9973iDwPAzcAIe+zwfc9wAumDCep1HGArMvHOGb6CBFIfyPEpxyZBT9kskLc6lOu6jzBw=="
+
+priv const GOLD_MY84_0: str = "82JgYOCy0DPRMzRmEAGypUXzjOPE7GIZ/v//z8Tw/74oAxwwRZaHJFvH2VsaiPExJCcmZ2TmpccXZyQaxRckFheX5xelMAAA"
+priv const GOLD_MY84_1: str = "Y2JgYGJkZmdgYGYAsoAYAA=="
+priv const GOLD_MY84_2: str = "Y2dgYGRgYGACYgA="
+priv const GOLD_MY84_3: str = "Y2dgYGRgYGACYgA="
+priv const GOLD_MY84_4: str = "bZLLTsJAGIX/6QUQKpJA3MrSGNvM9EKFjXtXxjcolEsjUtMS2fIKvIHP4ZZ3ciOIZ9qSuJhm5qSL75ye/08ZEWvdEml6PJ3V8kW6icfGPHqbFqIlMY71SC0i0vVn6L18UbHGIq3EsukT5JHk4xAZSt7MJ2lWKb7QA9s4O0y1I4vWSVoqHNdgTaKbwlFTO96zZFIpHG04vtG/mKKunmKZfJQCnoFnRSfwDTW/StelYOrDSadDR/LY6IV6o9EaB9ldUNa2mrepbj9bRvO8VDiaYDt96bgjaikdehZt5AUtd3ncVrSlpsfJXN7z9otsbPTyF/8DPRG1majvd9Eq3n9pwtW5E9QEhHMmfroudwc292we9MVw5PER55rGNDr1xIPvD0Lf56EX8mEQiIEIfKIr5hov0zhnoWm7jhuY3OGI4vQ/yhXIkVGokL4yD3U6RZ0/"

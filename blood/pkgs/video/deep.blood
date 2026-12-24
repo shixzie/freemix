@@ -21,7 +21,7 @@ pub struct DeepTags {
 /// How the pictures of such a stream are read.
 @derive(Copy, Eq, Show)
 pub struct DeepSignal {
-    /// Of one stored component, 9 to 16.
+    /// Of one stored component, 8 to 16.
     pub bits: u32
     /// R'G'B' and not Y'CbCr.
     pub rgb: bool
@@ -94,7 +94,7 @@ pub fn DeepSignal.pixel(s: DeepSignal) -> freemix.types.PixelFormat { if s.rgb {
 /// after FFmpeg's shift, not at 65535. This makes white and the ends of chroma
 /// exact. Alpha is already complete.
 pub fn widen_full_range(mut data: [u8], bits: u32) {
-    if bits < 9 || bits >= 16 { return }
+    if bits < 8 || bits >= 16 { return }
     let top = (((1u32 << bits) - 1) << (16 - bits)).to_i64()
     let i: u64 = 0
     while i + 8 <= data.len() {

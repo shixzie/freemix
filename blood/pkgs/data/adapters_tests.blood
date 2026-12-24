@@ -196,8 +196,8 @@ test "data adapters: create table text gives names, defaults and row ids" {
 
 priv const PG_NONCE: str = "fyko+d2lbbFgONRv9qkxdawL"
 
-priv fn pg_query() -> PgQuery {
-    PgQuery { user: "feed", database: "show", password: "pencil-Pw 1", statement: "SELECT id FROM game", timeout_ms: 2_000, max_rows: 100, max_bytes: 65_536 }
+priv fn pg_query() -> SqlQuery {
+    SqlQuery { user: "feed", database: "show", password: "pencil-Pw 1", statement: "SELECT id FROM game", timeout_ms: 2_000, max_rows: 100, max_bytes: 65_536 }
 }
 
 /// Plays recorded server messages, a few bytes at a time.

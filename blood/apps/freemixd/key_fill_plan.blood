@@ -91,6 +91,14 @@ priv fn kf_spec(p: freemix.model.Project, config: freemix.daemon_arguments.Daemo
     }
 }
 
+/// Ten bits in the project's own colour, where the target can carry them.
+priv fn deepen_plane(mut spec: freemix.live_sink.SinkSpec, p: freemix.model.Project) fails { MediaError } {
+    if spec.target is .Rtmp { .. } { fail kf_error("10 bits need files, SRT or HLS, not RTMP") }
+    spec.deep = .Some(deep_sink(p.settings.video.color) ?? { fail kf_error("10 bits need a project in BT.709, or in BT.2020 with HLG or PQ") })
+    // Apple's H.264 encoder has 8 bits only.
+    if spec.encoder == .VideoToolbox { spec.encoder = .HevcVideoToolbox }
+}
+
 /// The longest queue, up to 8 frames, that both planes can have.
 priv fn kf_queue(frame: u64, used: u64) -> Option<u64> {
     if frame == 0 { return .None }
@@ -135,6 +143,10 @@ priv fn plan_key_fill(
     if launch.matte is .Some(.Other { input: other, .. }) { matte = .Some(kf_source(p, config, other)?) }
     let (fill, fill_retries, fill_delay) = kf_spec(p, config, launch, fill_place)?
     let (key, key_retries, key_delay) = kf_spec(p, config, launch, key_place)?
+    if launch.depth == .Some(10) {
+        deepen_plane(mut fill, p)?
+        deepen_plane(mut key, p)?
+    }
     if iso_other_sinks(others) + isos.len() + 2 > freemix.live_sink.SINK_MAX { fail kf_error("encoder capacity exhausted") }
     let used = iso_other_bytes(others)
     for iso in isos { used += iso.spec.width * iso.spec.height * 4 * iso.spec.queue_frames }

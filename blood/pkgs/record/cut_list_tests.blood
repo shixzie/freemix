@@ -9,6 +9,10 @@ test "replay edl: cuts, dissolves, speeds and markers are written as CMX rows" {
     let c = CutRow { reel: "AX", source_in: 0, source_out: 10, record_in: 60, record_out: 70, clip: "Store", speed: -100 }
     let text = cut_list("Best", [a.clone(), b, c], 25, 1)?
     assert text == "TITLE: Best\nFCM: NON-DROP FRAME\n\n001  CAM3     V     C        00:00:04:00 00:00:05:05 00:00:00:00 00:00:01:05\n* FROM CLIP NAME: Goal\n* SOURCE FILE: cam3.mp4\n* LOC: 00:00:00:00 GREEN EVENT 1 Goal\n* FREEMIX CLIP ID: 7\n* FREEMIX TAG: home team\n\n002  CAM3     V     C        00:00:05:05 00:00:05:05 00:00:01:05 00:00:01:05\n002  CAM4     V     D    010 00:00:08:00 00:00:08:15 00:00:01:05 00:00:02:10\nM2   CAM4     012.5                00:00:08:00\n* FROM CLIP NAME: Goal\n* TO CLIP NAME: Slow\n* SOURCE FILE: cam4.mp4\n\n003  AX       V     C        00:00:00:00 00:00:00:10 00:00:02:10 00:00:02:20\nM2   AX       -025.0                00:00:00:00\n* FROM CLIP NAME: Store\n* NOT RECORDED SEPARATELY\n"
-    assert cut_list("Best", [a], 30_000, 1001)?.contains("FCM: DROP FRAME")
+    let slow = CutRow { reel: "CAM4", source_in: 1800, source_out: 1845, record_in: 0, record_out: 60, speed: 75, marker: .Some(("RED", "x")) }
+    let drop = cut_list("Best", [slow.clone()], 30_000, 1001)?
+    assert drop.contains("FCM: DROP FRAME") && drop.contains("00:01:00;02 00:01:01;17 00:00:00;00 00:00:02;00\n")
+    assert drop.contains("M2   CAM4     022.5                00:01:00:02\n") && drop.contains("* LOC: 00:00:00:00 RED x")
+    assert cut_list("Best", [slow], 25, 1)?.contains("M2   CAM4     018.8 ")
     assert (try cut_list("Best", [], 25, 1)).is_err() && (try cut_list("Best", [CutRow { reel: "AX", source_in: 0, source_out: 1, record_in: 0, record_out: 1 }], 120, 1)).is_err()
 }

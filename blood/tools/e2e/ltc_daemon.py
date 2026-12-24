@@ -54,7 +54,8 @@ class Daemon(show.Daemon):
         end = time.time() + seconds
         while time.time() < end:
             got = self.timecode()
-            if got.get("state") == state:
+            # The offset is there one frame after the lock.
+            if got.get("state") == state and (state != "Locked" or got.get("offset_ms") is not None):
                 return got
             time.sleep(0.05)
         return self.timecode()
@@ -110,7 +111,8 @@ def read_ltc(record, track, side, rate):
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", record, "-map", "0:a:%d" % track, "-af", "pan=mono|c0=c%d" % side, "-c:a", "pcm_s16le", path], check=True)
     dump = subprocess.run([TOOLS + "/ltcdump", "-f", "%d/%d" % (rate.num, rate.den), path], capture_output=True, text=True).stdout.splitlines()
     rows = [re.match(r"[0-9a-fA-F]{8}\s+(\d\d:\d\d:\d\d[:;.]\d\d)\s*\|\s*(\d+)", x) for x in dump]
-    return [(rate.number(r.group(1)), int(r.group(2)) / 48000) for r in rows if r]
+    # A file begins in the middle of the signal: ltcdump misses the first bits, so its first label can be a wrong one.
+    return [(rate.number(r.group(1)), int(r.group(2)) / 48000) for r in rows if r][1:]
 
 
 def label_time(rows, at, fps):
@@ -130,12 +132,12 @@ def case(rate, name):
     d = Daemon(bundle, "--record-track", "LTC in=strip:%d" % LTC, "--allow-record-strip", str(LTC), "--record-track", "LTC out=aux:A", "--record-track-codec", "pcm")
     r = d.cli("clock", "timecode", "input=%d" % LTC, "channel=1", "zone=UTC", "hold=1000", "out=a:left:-12")
     check("the source is selected", r.returncode == 0, r.stderr.strip()[:300])
-    wrong = d.until("no_channel", 1.0).get("state")
+    wrong = d.until("NoChannel", 1.0).get("state")
     note("on the side with the tone it says: %s" % wrong)
-    check("a tone is no timecode", d.timecode().get("state") in ("waiting", "no_channel"), d.timecode())
+    check("a tone is no timecode", d.timecode().get("state") in ("Waiting", "NoChannel"), d.timecode())
     d.must("the other side of the input", "clock", "timecode", "input=%d" % LTC, "channel=2", "zone=UTC", "hold=1000", "out=a:left:-12")
-    got = d.until("locked", 5)
-    check("the timecode is read", got.get("state") == "locked" and not got.get("alarm") and got.get("rate") == rate.count, got)
+    got = d.until("Locked", 5)
+    check("the timecode is read", got.get("state") == "Locked" and not got.get("alarm") and got.get("rate") == rate.count, got)
     away = (got.get("offset_ms") or 0) / 1000
     check("the status says how far it is from the machine's clock", 3 * 3600 < away < 3.5 * 3600, "%.3f s" % away)
     r = d.cli("clock", "list", token=show.VIEWER)
@@ -149,10 +151,10 @@ def case(rate, name):
     starts = [show.start_word(1, base - base % 86400 + first, "UTC", "entry=1"), show.start_word(2, base - base % 86400 + lost, "UTC", "entry=2")]
     d.must("two starts by the time of day of the timecode", "playlist", "times", "set", *starts)
     d.must("recording begins", "record", "start", "1")
-    gone = d.until("holding", SIGNAL + 10)
-    check("the end of the signal is bridged first, with an alarm", gone.get("state") == "holding" and gone.get("alarm"), gone)
-    gone = d.until("lost", 3)
-    check("then it is lost", gone.get("state") == "lost" and gone.get("alarm"), gone)
+    gone = d.until("Holding", SIGNAL + 10)
+    check("the end of the signal is bridged first, with an alarm", gone.get("state") == "Holding" and gone.get("alarm"), gone)
+    gone = d.until("Lost", 3)
+    check("then it is lost", gone.get("state") == "Lost" and gone.get("alarm"), gone)
     time.sleep(9 + 5)
     r = d.cli("record", "stop", "1")
     time.sleep(3)
@@ -173,26 +175,29 @@ def case(rate, name):
     for n, (second, clip) in enumerate([(first, clips[0]), (lost, clips[1])]):
         seen = [i for i, p in enumerate(pictures) if p is not None and p[0] == clip.number]
         if n == 1:
-            seen = [i for i in seen if i / rate.fps > (lost - first) - 3]
+            # The clip was on air before, after the first one: this is where it begins again.
+            seen = [i for i in seen if i / rate.fps > (lost - first) - 3 and pictures[i][1] <= 1]
         begin = seen[0] / rate.fps if seen else -1
         due = rate.number(time.strftime("%H:%M:%S:", time.gmtime(second)) + ("02" if rate.drop and second % 60 == 0 and second // 60 % 10 else "00"))
         off = label_time(came, begin, rate.fps) - due if seen else 999
         what = "the timed start is on the frame that the timecode names" if n == 0 else "a start nine seconds after the loss comes when it would have come"
         check(what + ", within a frame", seen and abs(off) <= 1.05 and pictures[seen[0]][1] <= 1, "%.2f frames off, first picture %s" % (off, pictures[seen[0]] if seen else None))
     jumps = [(a, b) for a, b in zip(sent, sent[1:]) if b[0] - a[0] != 1]
-    check("the output counts on through the loss without a jump", not jumps, jumps[:3])
+    lines = [(a, b) for a, b in zip(came, came[1:]) if b[0] - a[0] != 1]
+    check("the output counts on through the loss without a jump", not jumps, "%s; in what came in: %s; begins %s and %s" % (jumps[:3], lines[:3], sent[:3], came[:3]))
     apart = [label_time(sent, t, rate.fps) - n for n, t in came if sent[0][1] <= t]
     check("the output says the same as what comes in, within a frame", apart and max(map(abs, apart)) <= 1, "%.2f to %.2f frames" % (min(apart), max(apart)))
 
 
 CASES = [(Rate(25, 1, 25, False, 48000, "25/1"), "25 frames a second"),
          (Rate(30000, 1001, 30, True, 44100, "30000/1001df"), "29.97 frames a second, drop-frame, 44100 Hz")]
-try:
-    for rate, name in CASES:
-        case(rate, name)
-finally:
-    for d in show.DAEMONS:
-        if d.p.poll() is None:
-            d.p.kill()
-print("FAIL %d check(s): %s" % (len(show.FAILED), "; ".join(show.FAILED)) if show.FAILED else "PASS ltc_daemon")
-sys.exit(bool(show.FAILED))
+if __name__ == "__main__":
+    try:
+        for rate, name in CASES:
+            case(rate, name)
+    finally:
+        for d in show.DAEMONS:
+            if d.p.poll() is None:
+                d.p.kill()
+    print("FAIL %d check(s): %s" % (len(show.FAILED), "; ".join(show.FAILED)) if show.FAILED else "PASS ltc_daemon")
+    sys.exit(bool(show.FAILED))

@@ -21,7 +21,7 @@ pub struct StatisticsRow {
     /// permille, core_permille, bytes, bytes_per_second, bits_per_second,
     /// seconds, microseconds, millidegrees, per_second, centipercent or count.
     pub unit: str
-    /// Which thread, interface or volume, where there are several.
+    /// Which thread, interface, volume or input number, where there are several.
     @std.Json(omit_empty: true) pub subject: str = ""
     pub value: Option<u64> = .None
     /// not_exposed, garbled, first_sample, steady or no_reader.
@@ -111,6 +111,12 @@ pub fn default_alert_rule(rule: HealthAlertRule) -> AlertRuleConfig {
         .HelperRestarted => alert_row(rule, .Warning, 1_000, 0, 0),
         // Seven days, in seconds.
         .CertificateExpiring => alert_row(rule, .Warning, 604_800_000, 604_800_000, 0),
+        // One tick in fifty, for longer than the ten seconds it is counted over: a single hiccup never fires.
+        .InputStutter => alert_row(rule, .Warning, 20, 5, 12_000),
+        // Five seconds without a frame of timecode.
+        .TimecodeLost => alert_row(rule, .Warning, 5_000, 0, 0),
+        // More than a frame. A minute after the last one it resolves.
+        .TimecodeJump => alert_row(rule, .Warning, 1_500, 0, 0),
     }
 }
 

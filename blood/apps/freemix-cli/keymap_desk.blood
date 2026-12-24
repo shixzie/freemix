@@ -93,6 +93,8 @@ priv fn keymap_help() -> str {
     let out: str = "  freemix-cli keymap FILE list | set KEYS ACTION [page=PAGE] [--tile] [name=TEXT] [--repeat] [--off] | remove KEYS [page=PAGE] [--tile]\n"
     out.push("  freemix-cli keymap FILE template freemix|vmix|atem [fps=N] | import OTHER | export OTHER\n")
     out.push("  freemix-cli keymap FILE press KEYS... --control 127.0.0.1:PORT [page=PAGE] [selected=ID] [pointed=ID]\n")
+    out.push("  freemix-cli keymap FILE listen --control 127.0.0.1:PORT [--display :N | --portal]\n")
+    out.push("  On Linux, listen runs the page=system keys while any program is in front. It needs freemix-desktop.\n")
     out.push("  Keys, clicks and wheel of one console. Studio reads keymap.json beside its preferences and follows a change.\n")
     out.push("  Primary is Cmd on a Mac and Ctrl elsewhere. A change that leaves two keys in each other's way is refused.\n")
     out

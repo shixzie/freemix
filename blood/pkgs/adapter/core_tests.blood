@@ -1,0 +1,113 @@
+namespace freemix.adapter
+
+priv const ACT_KEY: str = "uvc/cam/0"
+
+priv fn act_config() -> freemix.io.BridgeConfig {
+    freemix.io.BridgeConfig { mode: freemix.io.BridgeMode { width: 4, height: 2, rate: freemix.types.FrameRate { num: 25, den: 1 } }, pixel: .Bgra8, channels: 2 }
+}
+
+priv fn act_caps(direction: freemix.io.BridgeDirection) -> freemix.io.BridgeCaps {
+    freemix.io.BridgeCaps { direction, key: ACT_KEY, adapter: "test 1", model: "none", modes: [act_config().mode], pixels: [.Bgra8], channels: [2],
+        references: [.Internal], alphas: [.Opaque] }
+}
+
+/// Moves what the daemon's end has written; the split is as awkward as a pipe can make it.
+priv fn act_down(mut h: freemix.io.BridgeHost, mut a: AdapterCore, split: u64, now: u64) -> Vec<AdapterTask> fails { AdapterEnd } {
+    let out: Vec<AdapterTask> = []
+    while !h.outbox.is_empty() {
+        let part = h.outbox.next()
+        let n = std.num.min<u64>(std.num.min<u64>(part.len(), split), a.room())
+        let from = a.peer.reader.filled
+        for i in 0..n { a.peer.reader.buffer[from + i] = part[i] }
+        h.outbox.sent(n)
+        if a.filled(n, now)? is .Some(task) { out.push(move task) }
+    }
+    out
+}
+
+priv fn act_up(mut h: freemix.io.BridgeHost, mut a: AdapterCore) -> Vec<freemix.io.BridgeMedia> fails { freemix.io.BridgeFault } {
+    let out: Vec<freemix.io.BridgeMedia> = []
+    while !a.peer.outbox.is_empty() {
+        let part = a.peer.outbox.next()
+        let from = h.reader.filled
+        let n = std.num.min<u64>(part.len(), h.reader.buffer.len() - from)
+        for i in 0..n { h.reader.buffer[from + i] = part[i] }
+        a.peer.outbox.sent(n)
+        let .Some(record) = h.reader.advance(n)? else { continue }
+        if h.receive(move record)? is .Media(m) { out.push(move m) }
+    }
+    out
+}
+
+priv fn act_running(direction: freemix.io.BridgeDirection, mut a: AdapterCore) -> freemix.io.BridgeHost fails { AdapterEnd, freemix.io.BridgeFault } {
+    let h = freemix.io.BridgeHost.new(7, direction, ACT_KEY, act_config())?
+    let _ = act_down(mut h, mut a, 5, 0)?
+    a.describe(act_caps(direction))?
+    let _ = act_up(mut h, mut a)?
+    let _ = act_down(mut h, mut a, 5, 0)?
+    a.opened(0)?
+    let _ = act_up(mut h, mut a)?
+    move h
+}
+
+test "adapter: a capture runs from the greeting to the stop, and a full pipe costs a counted picture" {
+    let a = AdapterCore {}
+    let h = act_running(.Capture, mut a)?
+    assert a.running() && h.phase == .Running
+    a.status.signal = true
+    assert a.capture(freemix.io.bridge_sim_frame(act_config(), 10)?)?
+    assert !a.capture(freemix.io.bridge_sim_frame(act_config(), 11)?)?
+    let got = act_up(mut h, mut a)?
+    assert got.len() == 1 && got[0] == freemix.io.bridge_sim_frame(act_config(), 10)?
+    a.report(1)?
+    let _ = act_up(mut h, mut a)?
+    assert h.status.signal && h.status.presented == 1 && h.status.dropped == 1
+    // No news: nothing until half a second has passed.
+    a.report(1000)?
+    assert a.peer.outbox.is_empty()
+    a.report(ADAPTER_REPORT_NS + 1)?
+    assert !a.peer.outbox.is_empty()
+    let _ = act_up(mut h, mut a)?
+    h.stop()
+    let last = act_down(mut h, mut a, 32, 0)?
+    assert last.len() == 1 && last[0] is .Close
+    a.stopped()?
+    let _ = act_up(mut h, mut a)?
+    assert h.phase == .Ended
+}
+
+test "adapter: an output gets each frame whole and reports it finished once" {
+    let a = AdapterCore {}
+    let h = act_running(.Output, mut a)?
+    let _ = h.offer(freemix.io.bridge_sim_frame(act_config(), 3)?)?
+    let got = act_down(mut h, mut a, 7, 0)?
+    assert got.len() == 1 && got[0] is .Show(m) && m == freemix.io.bridge_sim_frame(act_config(), 3)?
+    a.finished(3, true)
+    a.finished(3, true)
+    a.finished(2, false)
+    a.report(1)?
+    let _ = act_up(mut h, mut a)?
+    assert h.status.completed == .Some(3) && h.status.presented == 1 && h.status.dropped == 0 && h.in_flight() == 0
+}
+
+test "adapter: a device that never opens ends with one word, before the daemon gives up" {
+    let a = AdapterCore {}
+    let h = freemix.io.BridgeHost.new(7, .Capture, ACT_KEY, act_config())?
+    let _ = act_down(mut h, mut a, 32, 0)?
+    a.describe(act_caps(.Capture))?
+    let _ = act_up(mut h, mut a)?
+    let _ = act_down(mut h, mut a, 32, 5)?
+    a.report(ADAPTER_OPEN_NS)?
+    assert (try a.report(ADAPTER_OPEN_NS + 6)) is .Err(.Refused(.Device))
+    let words: Vec<str> = []
+    for e in [AdapterEnd.Done, .Protocol, .Refused(.Missing), .Refused(.Permission), .Refused(.Driver), .Refused(.Signal)] { words.push("${e.word()} ${e.code()}") }
+    assert words == ["done 0", "protocol 3", "missing 5", "permission 4", "driver 6", "signal 7"].to_vec()
+}
+
+test "hostile: bytes that are no bridge end an adapter before it touches a device" {
+    for first in [b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(), Vec.filled(32, 0xffu8), Vec.filled(32, 0u8)] {
+        let a = AdapterCore {}
+        for i in 0..32 { a.peer.reader.buffer[i] = first[i] }
+        assert (try a.filled(32, 0)) is .Err(.Protocol) && a.config.is_none()
+    }
+}

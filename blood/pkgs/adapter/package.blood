@@ -1,0 +1,11 @@
+/// `freemix.adapter`: what every adapter program for professional video hardware shares (IN-002, OR-008): the adapter's end
+/// of the device bridge over stdin and stdout, its limits, its health reports and its one word for each failure.
+Package {
+    name: "freemix.adapter"
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.install" }
+        Dep { name: "freemix.io" }
+        Dep { name: "freemix.devices", allow_ffi: true }
+    ]
+}

@@ -89,3 +89,27 @@ test "grade keys: every saved curve is drawn as itself, for grades and colors" {
     }
     assert saved_curve(.Some(.Hold)) == .Hold && saved_curve(.None) == .Linear
 }
+
+test "grade keys: a keyed point of a curve draws the curve set by hand at that time" {
+    let rest = freemix.color.GradeDepth { curves: .Some(freemix.color.GradeCurveSet { master: freemix.color.grade_curve("0,0 4000,3000 10000,10000"), red: freemix.color.grade_curve("0,100 10000,10000") }),
+        hues: .Some(freemix.color.GradeHueCurves { hue_saturation: freemix.color.grade_hue_curve("0,0 300,100") }) }
+    let (show, project) = gkl_show(freemix.model.GradeValues { depth: .Some(rest) })
+    show.scenes[0].animation.tracks = [gkl_track("grade_curve_master_2", [(0, 3_000, .None), (30, 7_000, .None)]),
+        gkl_track("grade_curve_red_1", [(0, 100, .Some(.Hold)), (30, 2_000, .None)]), gkl_track("grade_hue_saturation_2", [(0, -1_000, .Some(.QuadIn)), (30, 600, .None)]),
+        // The curve has no fifth point.
+        gkl_track("grade_curve_master_5", [(0, 0, .None)])]
+    show.scenes[0].check_animation()?
+    let last: Vec<u8> = []
+    for (frame, middle, red, hue) in [(0u64, 3_000u64, 100u64, "-1000"), (15u64, 5_000u64, 100u64, "-600"), (30u64, 7_000u64, 2_000u64, "600"), (99u64, 7_000u64, 2_000u64, "600")] {
+        show.current_frame = frame
+        let keyed = gkl_draw(show, project)?
+        let hand = freemix.color.GradeDepth { curves: .Some(freemix.color.GradeCurveSet { master: freemix.color.grade_curve("0,0 4000,${middle} 10000,10000"), red: freemix.color.grade_curve("0,${red} 10000,10000") }),
+            hues: .Some(freemix.color.GradeHueCurves { hue_saturation: freemix.color.grade_hue_curve("0,0 300,${hue}") }) }
+        let (plain, _) = gkl_show(freemix.model.GradeValues { depth: .Some(hand) })
+        plain.current_frame = frame
+        let set = gkl_draw(plain, project)?
+        assert keyed.0 == set.0 && keyed.1 == set.1
+        if frame <= 30 { assert keyed.0 != last }
+        last = keyed.0.clone()
+    }
+}

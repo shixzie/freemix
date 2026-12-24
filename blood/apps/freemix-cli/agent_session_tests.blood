@@ -290,3 +290,62 @@ test "actor: a refused token says that a paired browser has no agent key, and is
     assert refused.code == "token_refused" && !refused.retryable && refused.message.contains("paired browser") && refused.message.contains("agent key")
     assert agent_role_error(CliFailure { code: 1, message: "lost" }, .Operator).code == "connection_failed"
 }
+
+/// Answers every session with these lines, whatever it is asked.
+priv layer DtSays(text: str): DtDaemon needs { DtDaemon } {
+    let from: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn dial() {
+        DtDaemon.dial()
+        from.with { mut n => n = 0 }
+    }
+    fn hear(_bytes: [u8]) { () }
+    fn take(max: u64) -> Option<Vec<u8>> {
+        let (a, b) = from.with { mut n =>
+            let a = n
+            n = std.num.min<u64>(a + max, text.len())
+            (a, n)
+        }
+        if a == b { .None } else { .Some(std.bytes.of_str(text[a..b])) }
+    }
+    ..
+}
+
+test "agent session: a daemon of another protocol is refused with both numbers, for people and agents" {
+    let error = freemix.protocol.WireError.UnsupportedVersion { requested: freemix.protocol.CURRENT_PROTOCOL_VERSION, expected: freemix.protocol.ProtocolVersion.new(2, 7) }
+    let line = dt_line(.HandshakeResponse(freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.ProtocolVersion.new(2, 7), granted_role: .Viewer, permissions: [],
+        capabilities: freemix.protocol.CapabilityReportSummary { digest: "d", total: 0, available: 0, degraded: 0, unavailable: 0 },
+        server: freemix.control.ControlConfig.default_server(), current_revision: 0, outcome: .Rejected { error: error.to_structured() },
+    }))
+    let ours = freemix.protocol.CURRENT_PROTOCOL_VERSION.text()
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } { provide { DtSays(line) } {
+        let e = agt_err(agt_call("show.get")?, "unsupported_protocol_version")?
+        assert agent_text(e, "expected")? == ours && agent_text(e, "found")? == "2.7" && !agent_bool(e, "retryable")?
+        assert agent_text(e, "message")?.contains(ours) && agent_text(e, "message")?.contains("2.7") && DtDaemon.counts() == (1, 1)
+        provide { VsSteps(AGT_POLL_NS), DtNet, std.sys.Random.Fixed } {
+            let failed = try remote_open(std.sys.SocketAddr.localhost(9), 500, OPERATOR, .Viewer, [OPERATOR])
+            assert failed is .Err(f) && f.message.contains(ours) && f.message.contains("2.7") && f.message.contains("same release")
+        }
+    } }
+}
+
+test "agent session: a record that cannot be read is refused with the name of its field" {
+    let line = dt_line(.Error(freemix.protocol.ErrorMessage { request_id: .None, current_revision: .Some(5), error: freemix.protocol.StructuredError.new("x", "y", false) }))
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } { provide { DtSays(line.replace("\"current_revision\":5", "\"current_revision\":\"${OPERATOR}\"")) } {
+        let e = agt_err(agt_call("show.get")?, "invalid_record")?
+        assert agent_text(e, "message")?.contains("current_revision")
+        provide { VsSteps(AGT_POLL_NS), DtNet, std.sys.Random.Fixed } {
+            let failed = try remote_open(std.sys.SocketAddr.localhost(9), 500, OPERATOR, .Viewer, [OPERATOR])
+            assert failed is .Err(f) && f.message.contains("current_revision") && !f.message.contains(OPERATOR)
+        }
+    } }
+}
+
+test "agent session: a person's command waits for a free session too" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } { provide { DtBusy(3) } {
+        provide { VsSteps(AGT_POLL_NS), DtNet, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+            let out = dt_run("cues")?
+            assert out.exit_code == 0u8 && out.stderr == "" && DtDaemon.counts() == (4, 4)
+        }
+    } }
+}

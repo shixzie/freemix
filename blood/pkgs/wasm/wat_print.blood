@@ -37,6 +37,9 @@ priv fn wat_quoted(bytes: [u8]) -> str {
 
 priv fn wat_type_name(ty: u8) -> str { match ty { 0x7f => "i32", 0x7e => "i64", 0x7d => "f32", _ => "f64" } }
 
+/// ` (param i32) (result i64)`, or "" for a function without either.
+pub fn WasmFuncType.wat(ty: WasmFuncType) -> str { wat_signature_text(ty) }
+
 priv fn wat_signature_text(ty: WasmFuncType) -> str {
     let out = ""
     for (word, list) in [("param", ty.params.clone()), ("result", ty.results.clone())] {

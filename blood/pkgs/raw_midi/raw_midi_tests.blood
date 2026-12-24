@@ -120,6 +120,12 @@ test "raw midi: a slow device gets the newest state of each control, and whole m
     let right = [0xF0u8, 0, 0, 0x66, 0x14, 0x12, 56, 0x41, 0xF7]
     let again = [0xF0u8, 0, 0, 0x66, 0x14, 0x12, 0, 0x42, 0xF7]
     assert box.put(left) && box.put(right) && box.put(again) && box.next() == again.to_vec()
+    // A HUI: the lights of two buttons are two, and one is replaced as a pair.
+    let hui = RawOutbox {}
+    assert hui.put([0xB0u8, 0x0C, 1, 0xB0, 0x2C, 0x42]) && hui.put([0xB0u8, 0x0C, 1, 0xB0, 0x2C, 0x47]) && hui.put([0xB0u8, 0x0C, 2, 0xB0, 0x2C, 0x42]) && hui.replaced == 0
+    assert hui.put([0xB0u8, 0x0C, 1, 0xB0, 0x2C, 0x02]) && hui.replaced == 1 && hui.next() == [0xB0u8, 0x0C, 1, 0xB0, 0x2C, 0x02].to_vec()
+    for cell in 0..8u8 { assert hui.put([0xF0u8, 0, 0, 0x66, 5, 0, 0x10, cell, 65, 66, 67, 68, 0xF7]) }
+    assert hui.replaced == 1
     // Full of different controls: refused, not forgotten in silence.
     let many = RawOutbox {}
     for i in 0..RAW_MAX_WAITING { assert many.put([0x90u8 + (i / 128).to_u8(), (i % 128).to_u8(), 1]) }

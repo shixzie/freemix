@@ -28,8 +28,13 @@ priv struct SecureLimits {
     total: u64 = 96
     /// The same, from one address: eight guests may sit behind one router. Not the whole table.
     per_address: u64 = 64
-    /// Unfinished handshakes from one address. A browser opens six at once.
+    /// Connections from one address that have said nothing yet: unfinished
+    /// handshakes, and finished ones without a request. A browser opens six.
     shaking: u64 = 16
+    /// A handshake may take this long from the accept on, and the first
+    /// request this long. A browser opens another when it needs one.
+    handshake_ms: u64 = 5_000
+    silent_ms: u64 = 10_000
     /// New connections from one address: this many at once, then one more for
     /// every `refill_ms`.
     burst: u64 = 80
@@ -113,4 +118,39 @@ priv fn outlived(limits: SecureLimits, session: bool, opened: u64, moved: u64, b
     let quiet = now.saturating_sub(moved)
     if session { return quiet >= limits.idle_ms }
     !busy && now.saturating_sub(opened) >= limits.lifetime_ms && quiet >= limits.quiet_ms
+}
+
+/// What the choice below needs to know about an open connection.
+@derive(Copy, Eq, Show)
+priv struct Seat {
+    slot: u64
+    peer: PeerAddress
+    /// Belongs to a session, or is only sending its last bytes.
+    kept: bool
+    spoke: bool
+    /// When it was last answered, or opened.
+    answered: u64
+}
+
+/// When every place is taken: the connection that ends for a newcomer from
+/// `peer`. It belongs to the address that holds the most, and to one that holds
+/// more than the newcomer's, so nobody gains by coming back. Silent ones go
+/// first, then those not answered for `quiet_ms`; the oldest of each.
+priv fn yields_place(seats: [Seat], limits: SecureLimits, peer: PeerAddress, now: u64) -> Option<u64> {
+    let mine: u64 = 0
+    for s in seats { if s.peer == peer { mine += 1 } }
+    let best: Option<(u64, u64)> = .None
+    for i in 0..seats.len() {
+        let s = seats[i]
+        if s.kept || s.peer == peer || (s.spoke && now.saturating_sub(s.answered) < limits.quiet_ms) { continue }
+        let held: u64 = 0
+        for other in seats { if other.peer == s.peer { held += 1 } }
+        if held <= mine { continue }
+        let better = match best {
+            .None => true,
+            .Some((j, most)) => held > most || (held == most && (if s.spoke == seats[j].spoke { s.answered < seats[j].answered } else { !s.spoke })),
+        }
+        if better { best = .Some((i, held)) }
+    }
+    match best { .Some((i, _)) => .Some(seats[i].slot), .None => .None }
 }

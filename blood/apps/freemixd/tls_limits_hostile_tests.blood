@@ -1,0 +1,72 @@
+namespace freemixd_main
+
+priv fn hs_seat(slot: u64, address: u32, spoke: bool, answered: u64) -> Seat {
+    Seat { slot, peer: .At(address), kept: false, spoke, answered }
+}
+
+test "hostile: the address that holds the most gives way, its oldest silent connection first" {
+    let limits = SecureLimits { quiet_ms: 5_000 }
+    let seats = [hs_seat(0, 1, true, 0), hs_seat(1, 1, false, 90), hs_seat(2, 1, false, 80), hs_seat(3, 2, false, 10), hs_seat(4, 2, false, 20)]
+    assert yields_place(seats, limits, .At(3), 9_000) == .Some(2)
+    // Nobody pushes out an address that holds no more than itself.
+    assert yields_place(seats[3..5], limits, .At(3), 9_000) == .Some(3)
+    assert yields_place([hs_seat(0, 1, false, 0), hs_seat(1, 2, false, 0)], limits, .At(2), 9_000) is .None
+    // One that was just answered stays, one that has waited does not, and a session always stays.
+    let busy = [hs_seat(0, 1, true, 8_000), hs_seat(1, 1, true, 7_000)]
+    assert yields_place(busy, limits, .At(3), 9_000) is .None
+    assert yields_place(busy, limits, .At(3), 12_500) == .Some(1)
+    assert yields_place([Seat { kept: true, ..busy[0] }, Seat { kept: true, ..busy[1] }], limits, .At(3), 99_000) is .None
+}
+
+test "hostile: silent connections of two addresses do not keep a third out, and end by themselves" {
+    provide { MemPipes, MemOrigins, std.sys.Clock.Test, std.sys.Random.Fixed } { provide { PipeNet } {
+        let table = secure_table_with(SecureLimits { total: 4, per_address: 2, shaking: 2, handshake_ms: 300, silent_ms: 1_000 })
+        defer close_secure(move table)
+        provide { ScriptedCloser } { provide { KeepOpen } { provide { TlsSockets(table) } { provide { SecureNet } {
+            SecureSockets.mount(WT_LISTENER, sa_server(1, 11)?, 60_000)
+            let first = Pipes.dial() - 1
+            for _ in 0..3 { let _ = Pipes.dial() }
+            for n in 0..4i32 { Origins.place(first + 2 * n, .At(if n < 2 { 1 } else { 2 })) }
+            for n in 0..4i32 { assert sa_accept() == .Some(first + 2 * n) }
+            Origins.place(first + 8, .At(3))
+            let guest = sa_dial(1)?
+            defer sa_hang_up(move guest)
+            let .Some(served) = sa_accept() else { assert false; return }
+            assert sa_talks(mut guest, served)
+            // Inside a handler the client is the one that was read last.
+            provide { GatewayClient } { assert freemix.web_access.ClientAddress.current() == "0.0.0.3" }
+            // The oldest gave way. Its owner hears of it and closes it.
+            assert SecureSockets.read(first, 100) is .Failed && SecureSockets.read(first + 2, 100) is .Blocked
+            // The handshake ends after its own time, not after the server's.
+            std.sys.Clock.sleep(std.time.millis(301))
+            assert SecureSockets.read(first + 2, 100) is .Failed
+        } } } }
+    } }
+}
+
+test "hostile: a client that finishes its handshake and then says nothing is let go" {
+    provide { MemPipes, MemOrigins, std.sys.Clock.Test, std.sys.Random.Fixed } { provide { PipeNet } {
+        let table = secure_table_with(SecureLimits { silent_ms: 1_000 })
+        defer close_secure(move table)
+        provide { ScriptedCloser } { provide { KeepOpen } { provide { TlsSockets(table) } { provide { SecureNet } {
+            SecureSockets.mount(WT_LISTENER, sa_server(1, 11)?, 500)
+            let quiet = sa_dial(1)?
+            defer sa_hang_up(move quiet)
+            let .Some(silent) = sa_accept() else { assert false; return }
+            SecureSockets.watch(silent, .Some(std.sys.Token { raw: 7 }), std.sys.Interest.of(.Readable))
+            let page = sa_dial(1)?
+            defer sa_hang_up(move page)
+            let .Some(web) = sa_accept() else { assert false; return }
+            SecureSockets.watch(web, .Some(std.sys.Token { raw: 8 }), std.sys.Interest.of(.Readable))
+            for _ in 0..12 { pump_caller(mut quiet); assert sa_read(silent) is .None }
+            assert quiet.line is .Secure(_) && sa_talks(mut page, web)
+            std.sys.Clock.sleep(std.time.millis(999))
+            assert SecureSockets.plan().ready.is_empty()
+            std.sys.Clock.sleep(std.time.millis(1))
+            // Only the silent one, and with a proper end.
+            assert SecureSockets.plan().ready.len() == 1 && sa_ended(sa_read(silent))
+            pump_caller(mut quiet)
+            assert quiet.ended && sa_talks(mut page, web)
+        } } } }
+    } }
+}

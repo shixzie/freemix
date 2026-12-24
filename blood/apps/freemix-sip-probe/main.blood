@@ -15,7 +15,7 @@ priv struct Options {
     media_port: u64 = 0
     calls: u64 = 8
     allow: Vec<freemix.sip.SipNet> = []
-    codec: Option<freemix.network.PhoneCodec> = .None
+    codec: Option<freemix.sip.SipCodec> = .None
     user: str = "studio"
     registrar: Option<std.sys.SocketAddr> = .None
     registrar_tcp: bool = false

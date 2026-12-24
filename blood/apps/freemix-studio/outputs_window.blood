@@ -16,12 +16,12 @@ priv const TAG_QUIT: i64 = 5
 priv const TAG_MINIMIZE: i64 = 6
 // One for each page, in menu order, with room for later pages.
 priv const TAG_PAGE: i64 = 3001
-priv const TAG_PAGE_LAST: i64 = 3039
+priv const TAG_PAGE_LAST: i64 = 3049
 // Closed intervals in page order for the independently connected desks.
-priv const PAGE_TAG_RANGES: [(i64, i64); 26] = [(KF_FIRST, KF_LAST), (GD_FIRST, GD_LAST), (QV_FIRST, QV_LAST),
+priv const PAGE_TAG_RANGES: [(i64, i64); 29] = [(KF_FIRST, KF_LAST), (GD_FIRST, GD_LAST), (QV_FIRST, QV_LAST),
     (VS_FIRST, VS_LAST), (PD_FIRST, PD_LAST), (DP_FIRST, DP_LAST), (CK_FIRST, CK_LAST), (MB_FIRST, MB_LAST), (SB_FIRST, SB_LAST),
     (SX_FIRST, SX_PAGE_LAST), (GB_FIRST, GB_LAST), (DB_FIRST, DB_LAST), (TB_FIRST, TB_LAST), (OB_FIRST, OB_LAST),
-    (HB_FIRST, HB_LAST), (CA_FIRST, CA_LAST), (LB_FIRST, LB_LAST), (TPL_FIRST, TPL_LAST), (BW_FIRST, BW_LAST), (DF_FIRST, DF_LAST), (SP_FIRST, SP_LAST), (RN_FIRST, RN_LAST), (ST_FIRST, ST_LAST), (SR_FIRST, SR_LAST), (KY_FIRST, KY_LAST), (IR_FIRST, IR_LAST)]
+    (HB_FIRST, HB_LAST), (CA_FIRST, CA_LAST), (LB_FIRST, LB_LAST), (TPL_FIRST, TPL_LAST), (BW_FIRST, BW_LAST), (DF_FIRST, DF_LAST), (SP_FIRST, SP_LAST), (RN_FIRST, RN_LAST), (ST_FIRST, ST_LAST), (SR_FIRST, SR_LAST), (KY_FIRST, KY_LAST), (IR_FIRST, IR_LAST), (SV_FIRST, SV_LAST), (AM_FIRST, AM_LAST), (HP_FIRST, HP_LAST)]
 priv const TAG_RECORD: i64 = 10
 priv const TAG_GROUP_START: i64 = 13
 priv const TAG_GROUP_STOP: i64 = 14
@@ -1085,6 +1085,8 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
             let scripts = fork { if deck is .Some(to) { scripts_worker(to, nonce.text(), wires.script_jobs, wires.script_frames) } }
             let intercom = fork { if deck is .Some(to) { ir_worker(to, nonce.text(), wires.intercom_jobs, wires.intercom_frames) } }
             let capture = fork { if deck is .Some(to) { relay_page_worker(to, nonce.text(), wires.node_jobs, wires.node_frames) } }
+            let talk = fork { if deck is .Some(to) { presenter_worker(to, nonce.text(), wires.presenter_jobs, wires.presenter_frames) } }
+            let admitting = fork { if deck is .Some(to) { sources_worker(to, nonce.text(), wires.source_jobs, wires.source_frames) } }
             let grades = fork { if deck is .Some(to) { author_grade_worker(to, nonce.text(), wires.author.grade_jobs, wires.author.grade_frames) } }
             let strips = fork { if deck is .Some(to) { dsp_worker(to, nonce.text(), wires.author.dsp_jobs, wires.author.dsp_frames) } }
             let triggers = fork { if deck is .Some(to) { author_trigger_worker(to, nonce.text(), wires.author.trigger_jobs, wires.author.trigger_frames) } }
@@ -1128,6 +1130,8 @@ priv fn run_outputs_window(target: freemix.studio_admin.AdminTarget, deck: Optio
             station.join_ok()
             feeds.join_ok()
             capture.join_ok()
+            talk.join_ok()
+            admitting.join_ok()
             controllers.join_ok()
             scripts.join_ok()
             intercom.join_ok()

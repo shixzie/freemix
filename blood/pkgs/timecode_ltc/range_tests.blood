@@ -1,0 +1,122 @@
+namespace freemix.timecode_ltc
+
+priv fn rg_next(mut seed: u64, below: u64) -> u64 {
+    seed = seed * 48_271 % 2_147_483_647
+    seed % below
+}
+
+/// The place of a turning wheel after `n` samples, in samples of the tape: up
+/// to `most` times its speed and back through zero, `period` samples around.
+priv fn rg_wheel(n: u64, most: f64, period: f64) -> f64 {
+    most * period / 6.283185307179586 * (1.0 - std.f64.cos(6.283185307179586 * n.to_f64() / period))
+}
+
+test "ltc: any cut of the sound into pieces reads the same frames, and any part of it only right ones" {
+    let clean = sound("09:59:58:20", 25, 25, 1, 48_000, 30, 0.4)
+    let whole: Vec<LtcRead> = []
+    let once = LtcDecoder.new(48_000)
+    once.push(clean, 1, 0, mut whole)
+    assert whole.len() >= 29
+    let seed: u64 = 20_261_224
+    for round in 0..300u64 {
+        // The same in pieces of any size, empty ones too.
+        let cut = LtcDecoder.new(48_000)
+        let rows: Vec<LtcRead> = []
+        let at: u64 = 0
+        let most = [3u64, 40, 700, 5_000][round % 4]
+        while at < clean.len() {
+            let end = std.num.min(clean.len(), at + rg_next(mut seed, most + 1))
+            cut.push(clean.view_of()[at..end], 1, 0, mut rows)
+            at = end
+        }
+        assert rows == whole && cut.position() == clean.len()
+        // It begins and ends anywhere, forwards or backwards, louder or quieter, upside down.
+        let from = rg_next(mut seed, clean.len() - 6_000)
+        let to = std.num.min(clean.len(), from + 5_900 + rg_next(mut seed, 30_000))
+        let back = round % 2 == 1
+        let gain = [1.0f32, -1.0, 0.05, -2.4][rg_next(mut seed, 4)]
+        let part: Vec<f32> = []
+        for i in from..to { part.push(clean[if back { to - 1 - (i - from) } else { i }] * gain) }
+        for r in reads(part, 48_000) {
+            let begin = if back { to.to_f64() - r.end } else { from.to_f64() + r.start }
+            let n = std.f64.round(begin / 1920.0)
+            assert std.f64.abs(begin - n * 1920.0) < 3.0 && r.reverse == back
+            assert r.label.timecode == ltc_label(899_970 + n.to_u64(), 25, false)
+        }
+        // Two places joined. The frame across the joint may be made of both and
+        // look whole, so the time never goes by it.
+        let joint = clean.view_of()[0..from].to_vec()
+        for x in clean.view_of()[to..] { joint.push(x) }
+        let f = LtcFollower.new(48_000, .Some(25), 1_000)
+        for r in reads(joint, 48_000) {
+            let first = 899_970.0 + r.start / 1920.0
+            let second = first + (to - from).to_f64() / 1920.0
+            let across = r.start < from.to_f64() && r.end > from.to_f64()
+            assert across || r.label.timecode == ltc_label(std.f64.round(first).to_u64(), 25, false) || r.label.timecode == ltc_label(std.f64.round(second).to_u64(), 25, false)
+            f.take(r)
+            if f.place(r.end) is .Some(p) {
+                let here = p.number.to_f64() + p.part - (r.end - r.start) / 1920.0
+                assert std.f64.abs(here - first) < 0.1 || std.f64.abs(here - second) < 0.1
+            }
+        }
+    }
+}
+
+test "ltc: a shuttle wheel to four times and back through zero is followed within a frame" {
+    let clean = sound("10:00:00:00", 25, 25, 1, 96_000, 260, 0.4)
+    for period in [768_000.0f64, 384_000.0, 192_000.0] {
+        let d = LtcDecoder.new(48_000)
+        let f = LtcFollower.new(48_000, .Some(25), 1_000)
+        let locked: u64 = 0
+        let pieces = (period / 480.0).to_u64()
+        for piece in 0..pieces {
+            let part: Vec<f32> = []
+            for i in 0..480u64 {
+                let p = 9_600.0 + 2.0 * rg_wheel(piece * 480 + i, 4.0 * 0.25, period)
+                let k = std.f64.max(p, 0.0).to_u64()
+                if k + 1 >= clean.len() { part.push(0.0) } else { part.push(clean[k]) }
+            }
+            follow(mut f, mut d, part)
+            let now = d.position()
+            let speed = std.f64.sin(6.283185307179586 * now.to_f64() / period)
+            // Where it hardly moves nobody can say where it is.
+            if std.f64.abs(speed) < 0.35 || f.state(now.to_f64()) != .Locked { continue }
+            let p = f.place(now.to_f64()) ?? return
+            let truth = 900_000.0 + (9_600.0 + 2.0 * rg_wheel(now, 1.0, period)) / 3_840.0
+            assert std.f64.abs(p.number.to_f64() + p.part - truth) < 1.0
+            locked += 1
+        }
+        assert locked * 10 > pieces * 6
+    }
+}
+
+test "ltc: whatever one frame says, the time, its rate and its drop-frame flag wait for the next" {
+    let seed: u64 = 77
+    for row in [(25u64, false), (30u64, true), (30u64, false), (24u64, false)] {
+        let (count, drop) = row
+        let f = LtcFollower.new(48_000, .None, 1_000)
+        let length = 48_000.0 / count.to_f64()
+        let before = false
+        for i in 0..3_000u64 {
+            let at = length * i.to_f64()
+            let truth = ltc_label(400_000 + i, count, drop)
+            let said = truth
+            // Never two in a row: two that agree are a jump, and that is right.
+            if i > 60 && !before && rg_next(mut seed, 3) == 0 {
+                said = match rg_next(mut seed, 4) {
+                    0 => ltc_label(rg_next(mut seed, 2_000_000), 30, true),
+                    1 => ltc_label(rg_next(mut seed, 2_000_000), 30, false),
+                    2 => freemix.types.Timecode { hours: truth.hours, minutes: truth.minutes, seconds: truth.seconds, frames: [23u8, 24, 28, 29][rg_next(mut seed, 4)], drop_frame: truth.drop_frame },
+                    _ => freemix.types.Timecode { hours: truth.hours, minutes: truth.minutes, seconds: truth.seconds, frames: truth.frames, drop_frame: !truth.drop_frame },
+                }
+                before = said != truth
+            } else { before = false }
+            f.take(LtcRead { label: LtcLabel { timecode: said }, start: at, end: at + length })
+            if i > 60 {
+                let p = f.place(at + length) ?? return
+                assert p.count == count && p.timecode == ltc_label(400_001 + i, count, drop) && p.part < 0.01
+                assert f.jumps == 0 && f.state(at + length) == .Locked && p.speed_permille == 1000
+            }
+        }
+    }
+}

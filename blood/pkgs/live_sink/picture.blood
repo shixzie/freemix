@@ -178,6 +178,14 @@ priv fn add_encoder(mut args: Vec<str>, spec: SinkSpec) {
         ])
         .VideoToolbox | .HevcVideoToolbox => add(mut args, ["-realtime", "1"])
     }
+    if spec.now_ms is .Some(_) {
+        match spec.encoder {
+            // Pictures leave after these and one for each further thread.
+            .X264 => add(mut args, ["-bf", "0", "-rc-lookahead", "2", "-x264-params", "sync-lookahead=0"])
+            .X265 => add(mut args, ["-bf", "0", "-rc-lookahead", "2"])
+            .VideoToolbox | .HevcVideoToolbox => ()
+        }
+    }
     if spec.encoder.codec() == .H264 {
         add(mut args, ["-profile:v", if spec.deep.is_some() { "high10" } else { "high" }])
         return

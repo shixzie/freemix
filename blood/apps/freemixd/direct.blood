@@ -132,6 +132,8 @@ pub struct DirectReport {
     pub complete: bool = true
     /// Known once the file's place in the recording session is measured: how far a picture may be off.
     @std.Json(omit_empty: true) pub approximate_ms: Option<u64> = .None
+    /// How much later its pictures came than the show had them, by comparison. Negative when the show is the later one.
+    @std.Json(omit_empty: true) pub measured_delay_ms: Option<i64> = .None
 }
 
 /// The same limits as the decoder's own network inputs, and no pull that
@@ -263,6 +265,8 @@ priv fn prepare_copies(live: MediaState, p: freemix.model.Project, options: Daem
     let other = iso_reserve(live.destinations, config, IsoLaunch {}, cwd)?
     let plans = plan_copies(p, config, publishers, pull, push, reserved_outputs(live, move other))?
     check_direct_tls(plans.0)?
+    let ca = tls_ca_place(options.tls_ca, cwd)?
+    for row in mut plans.0.rows { if ca is .Some(file) && !row.plan.from.url.starts_with("rtsp://") && !row.plan.from.url.starts_with("rtmp://") && !row.plan.from.url.starts_with("srt://") { row.plan.from.ca_file = .Some(file.clone()) } }
     let launches = [pull, push]
     for l in launches {
         if l.fallback is .Some(dir) {
@@ -485,7 +489,14 @@ priv fn describe_direct(desk: DirectDesk) -> Vec<DirectReport> {
             .Draining => "draining",
             .Ended => if row.whole && row.files > 0 { "finished" } else { "failed" },
         }
-        if row.sync.line.zero_ns is .Some(_) { r.approximate_ms = .Some((row.sync.line.spread_ns + row.sync.line.drift_ns) / 1_000_000 + 1) }
+        if row.sync.line.zero_ns is .Some(zero) {
+            let unsure = row.sync.line.spread_ns
+            if row.sync.measured is .Some(m) {
+                unsure = m.within_us * 1000
+                r.measured_delay_ms = .Some((zero / 1000 - m.start_us) / 1000)
+            }
+            r.approximate_ms = .Some((unsure + row.sync.line.drift_ns) / 1_000_000 + 1)
+        }
         if row.last is .Some(s) {
             if s.end is .None { r.pictures += s.pictures }
             r.gaps = s.gaps

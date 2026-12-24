@@ -4,7 +4,8 @@ namespace freemix.live_video
 // the number it names in the grade the layer has, its own or the library's, and
 // the result is a stored grade like any other: what is drawn at a time is what
 // the same values set by hand would draw. A layer without a grade has nothing
-// to move, and a LUT's mix does nothing without the LUT.
+// to move, and a LUT's mix does nothing without the LUT,
+// nor a point's key without that point of the curve.
 
 priv fn keyed_layer_grade(
     c: Canvas, show: freemix.engine.ShowState, id: freemix.types.SceneId, layer: freemix.types.LayerId, source: freemix.model.GradeSource,
@@ -12,7 +13,7 @@ priv fn keyed_layer_grade(
     let .Some(index) = show.scene_index(id) else { return source }
     let own: Option<freemix.color.GradeKeyed> = .None
     let at: Option<freemix.animation.ClipPosition> = .None
-    let seen: [bool; 23] = [false; 23]
+    let seen: [bool; 135] = [false; 135]
     for track in show.scenes[index].animation.tracks {
         if track.layer != layer || track.keyframes.is_empty() { continue }
         let .Some(n) = freemix.color.grade_key_index(track.property) else { continue }

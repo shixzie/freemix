@@ -223,7 +223,7 @@ priv fn disc_begin(mut r: DiscReader, now_ms: u64) needs { freemix.process.Proce
     let fit = freemix.playback.disc_fit(c.width, c.height, streams.video.wide)
     let spec = freemix.process.ProcSpec {
         program: "ffmpeg", args: disc_decode_args(c, fit, sound.is_some()), env: .Some(disc_child_env()), stdin: true, stdout: true
-        extra: if sound.is_some() { .FromChild } else { .Off }
+        stdout_bytes: freemix.live_source.picture_pipe(false, 0), extra: if sound.is_some() { .FromChild } else { .Off }
     }
     let id = freemix.process.Processes.start(spec) catch {
         freemix.process.ProcError.SpawnFailed { code, .. } if code == std.os.ENOENT => fail MediaError { message: "missing_tool" },

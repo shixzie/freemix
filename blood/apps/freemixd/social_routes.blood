@@ -159,11 +159,29 @@ priv fn social_page(view: SocialView, csrf: str, live: bool) -> str {
     }
     out.push("<h2>${social_tr("Sources", "Fuentes")}</h2><ul>")
     for s in view.sources {
-        let fault = if s.fault is .Some(code) { ", ${code}" } else { "" }
-        out.push("<li>${social_esc(s.id)} (${s.platform}): ${social_state_words(s.state)}${fault}, ${social_count(s.accepted, "{n} message received", "{n} messages received", "{n} mensaje recibido", "{n} mensajes recibidos")}, ${social_count(s.refused, "{n} refused", "{n} refused", "{n} rechazado", "{n} rechazados")}</li>")
+        let fault = if s.fault is .Some(code) { ", ${social_fault_words(code)}" } else { "" }
+        out.push("<li>${social_name(s.id)} (<bdi>${s.platform}</bdi>): ${social_state_words(s.state)}${fault}, ${social_count(s.accepted, "{n} message received", "{n} messages received", "{n} mensaje recibido", "{n} mensajes recibidos")}, ${social_count(s.refused, "{n} refused", "{n} refused", "{n} rechazado", "{n} rechazados")}</li>")
     }
     out.push("</ul>")
     out
+}
+
+/// Why a source does not deliver, for people. The API keeps the code.
+priv fn social_fault_words(code: str) -> str {
+    if code.starts_with("http_") { return social_tr("the platform answered with ${code[5..code.len()]}", "la plataforma respondió con ${code[5..code.len()]}") }
+    match code {
+        "denied" => social_tr("the platform refuses the key", "la plataforma rechaza la clave"),
+        "secret_missing" => social_tr("the key is missing", "falta la clave"),
+        "rate_limited" => social_tr("too many requests", "demasiadas peticiones"),
+        "ended" => social_tr("the chat has ended", "el chat ha terminado"),
+        "redirect_refused" => social_tr("it wanted to lead elsewhere", "quería llevar a otro sitio"),
+        "timeout" => social_tr("no answer in time", "sin respuesta a tiempo"),
+        "tls" => social_tr("the secure connection failed", "falló la conexión segura"),
+        "unreachable" => social_tr("it cannot be reached", "no se puede alcanzar"),
+        "too_large" => social_tr("the answer is too large", "la respuesta es demasiado grande"),
+        "malformed" => social_tr("the answer cannot be read", "la respuesta no se puede leer"),
+        _ => "<bdi>${social_esc(code)}</bdi>",
+    }
 }
 
 /// How a source is, for people. The API keeps the token.

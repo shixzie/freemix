@@ -9,7 +9,7 @@ priv fn io_failed(operation: str, e: std.sys.IoError) -> SinkError {
 }
 
 /// Only what FFmpeg needs. In particular FFREPORT, which writes logs, and proxies stay behind.
-priv fn child_env() -> Vec<str> needs { std.sys.Env } {
+pub fn child_env() -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = ["AV_LOG_FORCE_NOCOLOR=1"]
     for name in ["PATH", "HOME", "TMPDIR", "LD_LIBRARY_PATH", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
         if std.sys.Env.var(name) is .Some(v) { env.push("${name}=${v}") }

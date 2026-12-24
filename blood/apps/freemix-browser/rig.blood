@@ -24,6 +24,10 @@ priv struct Rig {
     sockets: Vec<RigSocket> = []
     names: Vec<RigName> = []
     lookups: Map<u64, str> = Map.new()
+    /// Chromium's processes when `rig_health` last looked.
+    tree: Vec<u64> = []
+    /// They hold too much memory: no time to end politely.
+    heavy: bool = false
 }
 
 priv fn proc_text(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -260,15 +264,32 @@ priv fn tree_of(root: u64) -> Vec<u64> needs { std.sys.Fs } {
     freemix.browser.process_tree(rows, root)
 }
 
-priv fn rig_health(r: Rig, plan: freemix.browser.ChromiumPlan, page: bool) -> freemix.browser.ChromiumHealth needs { std.sys.Fs } {
+/// Whether `ids` together hold more than they may.
+priv fn rig_weigh(ids: Vec<u64>, plan: freemix.browser.ChromiumPlan) -> bool needs { std.sys.Fs } {
     let alone: u64 = 0
     let shared: u64 = 0
-    let pages: u64 = 0
-    for id in tree_of(r.pid) {
+    for id in ids {
         if proc_text("/proc/${id}/statm") is .Some(text) && freemix.browser.process_pages(text) is .Some((own, common)) {
             alone += own
             shared = std.num.max<u64>(shared, common)
         }
+    }
+    // Linux on x86-64 and most ARM systems counts pages of 4 KiB here.
+    (alone + shared) / 256 > plan.memory_mib
+}
+
+priv fn rig_heavy(mut r: Rig, plan: freemix.browser.ChromiumPlan) -> bool needs { std.sys.Fs } {
+    if !rig_weigh(r.tree, plan) { return false }
+    // A number in the list can be another program's by now.
+    r.tree = tree_of(r.pid)
+    r.heavy = rig_weigh(r.tree, plan)
+    r.heavy
+}
+
+priv fn rig_health(mut r: Rig, plan: freemix.browser.ChromiumPlan, page: bool) -> freemix.browser.ChromiumHealth needs { std.sys.Fs } {
+    let pages: u64 = 0
+    r.tree = tree_of(r.pid)
+    for id in r.tree {
         let named = proc_text("/proc/${id}/cmdline") ?? ""
         if !named.contains("--type=renderer") { continue }
         let .Some(status) = proc_text("/proc/${id}/status") else { continue }
@@ -276,13 +297,13 @@ priv fn rig_health(r: Rig, plan: freemix.browser.ChromiumPlan, page: bool) -> fr
         pages += 1
     }
     if page && pages == 0 { return .Bare }
-    // Linux on x86-64 and most ARM systems counts pages of 4 KiB here.
-    if (alone + shared) / 256 > plan.memory_mib { .Heavy } else { .Good }
+    r.heavy = rig_weigh(r.tree, plan)
+    if r.heavy { .Heavy } else { .Good }
 }
 
 priv fn rig_finish(mut r: Rig, plan: freemix.browser.ChromiumPlan) needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes } {
     let .Some(child) = r.child.take() else { return }
-    let until = now_ms() + 800
+    let until = now_ms() + (if r.heavy { 0 } else { 800 })
     let part: [u8; 4096] = [0u8; 4096]
     // Chromium was told to close. It cannot while its pipe is full.
     while now_ms() < until {
@@ -327,7 +348,8 @@ pub layer ChromiumRig(plan: freemix.browser.ChromiumPlan, engine: str): freemix.
         if child is .Some(id) { let _ = try freemix.process.Processes.wait(id, false, wait_ms) }
     }
     fn now_ms() -> u64 { std.sys.Clock.now() / 1_000_000 }
-    fn health(page: bool) -> freemix.browser.ChromiumHealth { state.with { r => rig_health(r, plan, page) } }
+    fn health(page: bool) -> freemix.browser.ChromiumHealth { state.with { mut r => rig_health(mut r, plan, page) } }
+    fn heavy() -> bool { state.with { mut r => rig_heavy(mut r, plan) } }
     fn unconfined() -> bool {
         let child = state.with { r => r.child }
         let .Some(id) = child else { return false }
@@ -339,6 +361,7 @@ pub layer ChromiumRig(plan: freemix.browser.ChromiumPlan, engine: str): freemix.
 
     fn accept() -> Option<u64> { state.with { mut r => rig_accept(mut r) } }
     fn resolve(host: str) -> Option<u64> {
+        if !freemix.browser.browser_may_look_up(plan.hosts, host) { return .None }
         let now = std.sys.Clock.now() / 1_000_000
         state.with { mut r => rig_resolve(mut r, host, now) }
     }

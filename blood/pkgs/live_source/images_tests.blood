@@ -417,3 +417,20 @@ test "image acquisition: saved sequence settings, held stills and a shrinking ca
         }
     }
 }
+
+test "image acquisition: a small picture is made only of a decoded slide, in its shape and opaque" {
+    provide { std.sys.MemFs, ImageAssets.Bundle("show") } {
+        put_png("a.png", RED)?
+        put_png("b.png", 0x80ff_ffffu32)?
+        let r = ImageReel.new(1, folder_spec(50, 0))?
+        assert r.thumbnail(0, 128, 72).is_none()
+        let _ = drain_jobs(mut r)
+        let frame = r.frame
+        let .Some(small) = r.thumbnail(0, 128, 72) else { return assert false }
+        // Square, so the height decides.
+        assert small.width == 72 && small.height == 72 && std.bytes.load_u32_le(small.pixels, 0) == RED && std.bytes.load_u32_le(small.pixels, 72 * 72 * 4 - 4) == RED
+        let .Some(faint) = r.thumbnail(1, 8, 8) else { return assert false }
+        assert std.bytes.load_u32_le(faint.pixels, 0) == 0xff80_8080
+        assert r.thumbnail(2, 128, 72).is_none() && r.thumbnail(0, 0, 72).is_none() && r.frame == frame
+    }
+}

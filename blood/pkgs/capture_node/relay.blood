@@ -25,6 +25,12 @@ pub const RELAY_MAX_TOKEN: u64 = 256
 priv const RELAY_PUMP_BYTES: u64 = 67_108_864
 priv const RELAY_READ_BYTES: u64 = 262_144
 priv const RELAY_CONTROLS: u64 = 256
+/// Sound from the studio to a node's speaker goes under this number, which no
+/// opened stream may have. Stereo at 48 kHz.
+priv const RELAY_RETURN_STREAM: u64 = 0xffff_ffff
+pub const RELAY_RETURN_CHANNELS: u64 = 2
+/// Blocks that wait at either end. A newer one takes the place of the oldest.
+priv const RELAY_RETURN_BLOCKS: u64 = 4
 priv const RELAY_MAX_NS: u64 = 9_223_372_036_854_775_807
 
 /// Safe to show: it never holds an address, a token or what a peer sent.
@@ -139,6 +145,8 @@ priv enum RelayToStudio {
     Opened { stream: u64, sound: bool, coding: RelayCoding }
     Closed { stream: u64, reason: RelayStop }
     Pong { id: u64, node_ns: u64 }
+    /// Only from a node that was started with a speaker, after the welcome.
+    Speaker { on: bool }
 }
 
 @derive(std.Json)

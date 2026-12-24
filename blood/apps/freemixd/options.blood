@@ -61,11 +61,13 @@ pub struct DaemonRuntimeOptions {
     renditions: RenditionLaunch = RenditionLaunch {}
     /// Refuses outputs that already exist instead of going on after them.
     strict_paths: bool = false
+    tls_ca: Option<str> = .None
     direct: DirectLaunch = DirectLaunch {}
     delays: LiveDelayLaunch = LiveDelayLaunch {}
     decks: Vec<DeckLaunch> = []
     discs: DiscLaunch = DiscLaunch {}
     guests: GuestLaunch = GuestLaunch {}
+    phones: PhoneLaunch = PhoneLaunch {}
     /// The folder with the language files of the web pages.
     locales: Option<str> = .None
     key_fill: KeyFillLaunch = KeyFillLaunch {}
@@ -320,6 +322,7 @@ pub fn daemon_help_text() -> str {
     out.push(RTMP_PUBLISH_HELP)
     out.push(DIRECT_HELP)
     out.push(RESTART_HELP)
+    out.push(TLS_CA_HELP)
     out.push(ISO_HELP)
     out.push(LIVE_DELAY_HELP)
     out.push(PRESENTATION_HELP)
@@ -329,6 +332,7 @@ pub fn daemon_help_text() -> str {
     out.push(LOCALE_HELP)
     out.push(GUEST_RTC_HELP)
     out.push(GUEST_SIP_HELP)
+    out.push(SIP_HELP)
     out.push(KEY_FILL_HELP)
     out.push(MIC_AUTOMIX_HELP)
     out.push(PLUGIN_HELP)
@@ -597,9 +601,11 @@ priv fn resolve_options_with_tokens(
     let (tracks, formats) = take_recorder_formats(recorders)?
     let (streams, record_tracks) = take_record_tracks(tracks)?
     let (streams, strict_paths) = take_restart_option(streams)?
+    let (streams, tls_ca) = take_tls_option(streams)?
     let (sound, renditions) = take_rendition_options(streams)?
     let (voices, plugins) = take_plugin_options(sound)?
-    let (drawing, guests) = take_guest_options(voices)?
+    let (seated, phones) = take_phone_options(voices)?
+    let (drawing, guests) = take_guest_options(seated)?
     let (drawing, locales) = take_locale_option(drawing)?
     let (ordinary, telestrator) = take_telestrator_option(drawing)?
     let (filtered, secrets) = extract_extra_tokens(ordinary)?
@@ -682,11 +688,12 @@ priv fn resolve_options_with_tokens(
             options.iso = move secrets.iso
             check_live_delay_launch(secrets.delays, options.native.is_some())?
             options.delays = move secrets.delays
-            check_key_fill_launch(secrets.key_fill, options.native)?
+            check_key_fill_launch(secrets.key_fill, options.native, secrets.linear_video)?
             options.key_fill = move secrets.key_fill
             check_rendition_launch(renditions, options.native, options.key_fill)?
             options.renditions = move renditions
             options.strict_paths = strict_paths
+            options.tls_ca = move tls_ca
             options.linear_video = secrets.linear_video
             if secrets.replay_audio.is_some() {
                 if !(options.native is .Some(c) && c.replay_dir.is_some()) {
@@ -722,7 +729,9 @@ priv fn resolve_options_with_tokens(
                     fail talk_option_error("guest voices, DVDs and presentations need different inputs")
                 }
             }
+            check_phone_launch(phones, guests)?
             options.guests = move guests
+            options.phones = move phones
             options.locales = locales.clone()
             check_rtmp_publish_words(publishers, options.native.is_some())?
             options.publishers = move publishers
@@ -731,6 +740,10 @@ priv fn resolve_options_with_tokens(
             check_launch_files(options)?
             check_admission_launch(admissions, options)?
             options.admissions = move admissions
+            if omt.discovery.is_some() && omt.is_empty() {
+                if options.admissions.file.is_none() { fail omt_refuse("--omt-discovery requires an --omt-input, --omt-output or --admissions") }
+                options.omt.discovery = omt.discovery
+            }
             if !omt.is_empty() || !srt.is_empty() || srt.rendezvous {
                 let .Some(native) = options.native else {
                     fail freemix.daemon_arguments.ArgError { message: "OMT and SRT need --native-media" }

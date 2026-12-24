@@ -138,7 +138,7 @@ priv fn session_submit_managed(
     line: str,
     now_ms: u64,
 ) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog, MultiviewHost, ReplayHost, ImportHost,
-    freemix.ingress.Editors, IsoHost, TitlePreviewHost, GradePreviewHost, ProductionHost, PtzHost } {
+    freemix.ingress.Editors, IsoHost, TitlePreviewHost, GradePreviewHost, ProductionHost, PtzHost, PhoneHost } {
     state.with { mut core => dispatch_managed_line(mut core, session_id, line, now_ms) }
 }
 
@@ -178,7 +178,7 @@ priv fn confirm_token(
 /// Mount as `SessionServer.Managed(ServerCore.default())`.
 pub layer SessionServer.Managed(core: ServerCore): SessionServer needs {
     freemix.ingress.Authority, RolePolicy, WebAccessManager, DisplayCatalog, MultiviewHost, ReplayHost, ImportHost,
-    freemix.ingress.Editors, IsoHost, TitlePreviewHost, GradePreviewHost, ProductionHost, PtzHost, LineGate,
+    freemix.ingress.Editors, IsoHost, TitlePreviewHost, GradePreviewHost, ProductionHost, PtzHost, LineGate, PhoneHost,
 } {
     let state: std.sync.Mutex<ServerCore> = core_mutex_from(core)
 

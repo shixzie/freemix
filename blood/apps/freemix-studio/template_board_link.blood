@@ -585,7 +585,7 @@ priv fn tps_install(mut s: TplSession, snapshot: freemix.protocol.SnapshotMessag
         // Its titles are not those of the show before.
         s.titles = KsList { kind: .Title }
     }
-    s.top_input = 0
+    s.top_input = snapshot.top_input
     for row in snapshot.inputs { s.top_input = std.num.max(s.top_input, row.input.value) }
     // After a gap anything may have changed, so nothing read before is used.
     // The page keeps its draft and compares it with what is read next.

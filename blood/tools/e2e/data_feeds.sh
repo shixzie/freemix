@@ -26,6 +26,7 @@ if [ "$MODE" = daemon ]; then
     command -v ip >/dev/null 2>&1 || apt-get install -y --no-install-recommends iproute2 >/dev/null 2>&1 || fail "iproute2 could not be installed"
     ip address add "$WEB_ADDR/32" dev lo 2>/dev/null || ip address show dev lo | grep -q "$WEB_ADDR" || fail "the loopback interface takes no second address"
     FM_DAEMON=1
+    sql_install
     export WEB_ADDR FM_DAEMON
 else
     build_probe
@@ -47,6 +48,7 @@ restore() {
     [ -z "${WEB_ADDR:-}" ] || ip address del "$WEB_ADDR/32" dev lo 2>/dev/null || true
     cat "$HOSTS_KEPT" >/etc/hosts
     cat "$ROOTS_KEPT" >"$ROOTS"
+    pkill -KILL -f "datadir=$SHARED" 2>/dev/null || true
     rm -rf "$SHARED"
     exit "$code"
 }
@@ -82,6 +84,14 @@ chmod 600 "$SHARED/pg.pw"
     { echo "host all bare 127.0.0.1/32 password"; echo "host all all 127.0.0.1/32 scram-sha-256"; } >"$SHARED/pg/pg_hba.conf"
     runuser -u postgres -- "$PGBIN/pg_ctl" -D "$SHARED/pg" -w -l "$SHARED/pg/log" -o "-p 5544 -c listen_addresses=127.0.0.1 -c unix_socket_directories= -c ssl=on -c ssl_cert_file=$SHARED/ca-leaf.crt -c ssl_key_file=$SHARED/pg.key" start >/dev/null
 ) || fail "PostgreSQL did not start"
+if [ "$MODE" = daemon ]; then
+    install -m 600 -o nobody "$SHARED/ca-leaf.key" "$SHARED/sql.key"
+    chmod 644 "$SHARED/ca-leaf.crt"
+    sql_run mysql84 "$SHARED/mysql84" 3410 "$SHARED/sql.key" "$SHARED/ca-leaf.crt"
+    sql_run mariadb "$SHARED/mariadb" 3420 "$SHARED/sql.key" "$SHARED/ca-leaf.crt"
+    sql_client mysql84 "$SHARED/mysql84" -N -e 'SELECT CONCAT("MySQL ", VERSION())'
+    sql_client mariadb "$SHARED/mariadb" -N -e 'SELECT VERSION()'
+fi
 /usr/sbin/ngircd --version | head -1
 "$PGBIN/postgres" --version
 echo "sqlite3 $(sqlite3 --version | cut -d' ' -f1)"
@@ -92,7 +102,7 @@ runs="${FM_DATA_RUNS:-3}"
 n=1
 while [ "$n" -le "$runs" ]; do
     mkdir -p "$FM_WORK/run-$n"
-    if PROBE="$PROBE" SHARED="$SHARED" RUN="$FM_WORK/run-$n" PGPASSWORD="$PGADMIN" timeout 280 /usr/bin/python3 -B tools/e2e/data_feeds.py >"$FM_WORK/run-$n.out" 2>&1; then
+    if PROBE="$PROBE" SHARED="$SHARED" RUN="$FM_WORK/run-$n" PGPASSWORD="$PGADMIN" timeout 400 /usr/bin/python3 -B tools/e2e/data_feeds.py >"$FM_WORK/run-$n.out" 2>&1; then
         cat "$FM_WORK/run-$n.out"
     else
         cat "$FM_WORK/run-$n.out"

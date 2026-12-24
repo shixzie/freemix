@@ -18,6 +18,10 @@ pub layer OmtNames: freemix.network.OmtPeerName needs { std.os.Libc } {
     }
 }
 
+/// Another sender announces the name of an admitted one. Whether or not the
+/// admitted one is still there, the other is not followed.
+priv const OMT_ELSEWHERE: str = "sender_elsewhere"
+
 priv fn omt_fault_token(fault: freemix.network.OmtPeerFault) -> str {
     match fault {
         .Unreachable => "unreachable",
@@ -71,7 +75,7 @@ priv fn omt_input_health(s: freemix.network.OmtHubInputStatus) -> OmtInputHealth
     let l = s.link
     OmtInputHealth {
         connected: l.phase == .Connected, generation: l.generation,
-        fault: if l.fault is .Some(f) { .Some(omt_fault_token(f)) } else { .None },
+        fault: if l.elsewhere { .Some(OMT_ELSEWHERE.clone()) } else if l.fault is .Some(f) { .Some(omt_fault_token(f)) } else { .None },
         pictures: l.video_frames, sounds: l.audio_frames, dropped: l.dropped, corrupt: l.corrupt, unsupported: s.unsupported, waiting: s.waiting,
     }
 }
@@ -147,6 +151,7 @@ pub layer OmtPeers.Live(host: str, whole: bool): OmtPeers needs { freemix.networ
             (try hub.receive(grant.input, approval, omt_intake_config(grant))).is_ok()
         }
     }
+    fn place(name: str) -> freemix.network.OmtPlace { state.with { mut hub => hub.place(name) } }
     fn revoke(input: u64) { state.with { mut hub => hub.revoke(input) } }
     fn wanted(output: u64) -> (bool, bool) { state.with { mut hub => hub.wanted(output) } }
     fn retire(output: u64) { state.with { mut hub => hub.retire(output) } }

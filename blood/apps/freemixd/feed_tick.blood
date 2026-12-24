@@ -5,11 +5,16 @@ priv const FEED_WRITES_PER_FRAME: u64 = 2
 
 /// Seal the grants before the first session can change the input catalogue.
 /// A title still loading on that frame may only attach at the same generation.
-priv fn bind_feed_titles(core: freemix.control.ControlCore) needs { DataFeeds } {
+priv fn bind_feed_titles(mut core: freemix.control.ControlCore) needs { DataFeeds, freemix.persistence.ProjectPersistence } {
     let wanted = DataFeeds.wanted()
     if !wanted.is_empty() {
         let targets = feed_targets(wanted, freemix.engine.authority_show_view(core.engine))
         DataFeeds.bind(targets)
+        for target in targets {
+            if target.design is .Some(design) && design.left is .None {
+                let _ = freemix.control.claim_feed_title(mut core, target.binding.input, target.binding.generation)
+            }
+        }
     }
 }
 
@@ -18,7 +23,7 @@ priv fn bind_feed_titles(core: freemix.control.ControlCore) needs { DataFeeds } 
 priv fn tick_feeds(mut core: freemix.control.ControlCore, now_ms: u64, reserve_social: bool = false) -> u64
     needs { DataFeeds, freemix.persistence.ProjectPersistence } {
     if !DataFeeds.enabled() { return 0 }
-    bind_feed_titles(core)
+    bind_feed_titles(mut core)
     DataFeeds.tick(now_ms)
     let failures: u64 = 0
     let limit = if reserve_social { FEED_WRITES_PER_FRAME - 1 } else { FEED_WRITES_PER_FRAME }

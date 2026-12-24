@@ -5362,6 +5362,26 @@ Protocol 2.197 makes the authored scene flatten mode editable live (SW-018).
   daemon native GPU scene flattening on the next frame.
 - 2.196 is refused.
 
+Protocol 2.198 lets a client keep one session and repeat a request safely
+(Blood implementation).
+
+- `SnapshotRequest` (`request_id`) on an open session is answered with a
+  `Snapshot`. It costs as much as a command.
+- Requests to relay, statistics, health alert, data feed, script module,
+  control surface and PTZ desks take an optional `retry_key`. The daemon acts
+  once and answers a repeat from its receipts, until it stops.
+- A client with a valid credential that the session limit turns away gets an
+  `Error` with the word `session_limit` and the wait in milliseconds, then the
+  connection ends.
+- A sound record of an unknown kind on a signed-in session is answered with the
+  error `unsupported_message`, with its `request_id` if it had a valid one. The
+  session stays open, and the record costs as much as a command. A damaged
+  record is still `malformed_json` and counts towards closing the session.
+- A client of another version gets a rejected handshake with
+  `unsupported_protocol_version` and the version of the daemon. Command line,
+  agents and Studio name both versions.
+- 2.197 is refused.
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 
@@ -5371,7 +5391,8 @@ Slow clients receive coalesced latest data, never unbounded queues.
 - Any wire change may replace that identifier and contract in place.
 - Client and server accept only the exact current identifier; there is no
   downgrade negotiation or upgrade window during current development.
-- Unknown fields, events, and message kinds are rejected.
+- Unknown message kinds are refused by name without ending the session. Unknown
+  members of a known message are ignored, unless its record says otherwise.
 - Tests generate current records through the current encoder, round-trip them,
   and mutate them to cover malformed input. No historical wire fixtures or
   cross-version matrix is retained.

@@ -1,0 +1,101 @@
+namespace freemix_studio_main
+
+// The AppKit side of the Headphones page. Main thread only. It draws the state
+// of the Intercom page's mount, which has the session of both.
+
+priv struct HpPane {
+    lang: freemix.ui.GuideLanguage = .En
+    painted: bool = false
+    device: TextLine
+    plays: TextLine
+    captions: Vec<TextLine>
+    sources: Picker<freemix.protocol.MonitorSource>
+    level: Ref
+    inputs: Picker<u64>
+    buttons: Vec<PluginDeskButton>
+    note: TextLine
+}
+
+priv fn build_hp_pane(root: Ref, picks: Ref) -> HpPane needs { OutputKit, StudioWords } {
+    let b: Vec<PluginDeskButton> = []
+    let device = text_line(root, 20.0, 70.0, 480.0, true)
+    plugin_desk_button(mut b, root, picks, HP_REFRESH, 510.0, 67.0, 154.0)
+    let plays = text_line(root, 20.0, 96.0, 640.0)
+    let captions: Vec<TextLine> = []
+    for top in [136.0f64, 206.0, 276.0, 346.0] { captions.push(text_line(root, 20.0, top, 640.0)) }
+    let sources = picker<freemix.protocol.MonitorSource>(root, "Source", "What the headphones play. / Qué suena en los auriculares.", 16.0, 156.0, 320.0)
+    plugin_desk_button(mut b, root, picks, HP_SOURCE, 345.0, 155.0, 160.0)
+    let level = input_field(root, "dB", "Level of the headphones in dB. / Nivel de los auriculares en dB.", 20.0, 228.0, 90.0)
+    plugin_desk_button(mut b, root, picks, HP_LEVEL, 115.0, 225.0, 130.0)
+    plugin_desk_button(mut b, root, picks, HP_SOFTER, 245.0, 225.0, 130.0)
+    plugin_desk_button(mut b, root, picks, HP_LOUDER, 375.0, 225.0, 130.0)
+    plugin_desk_button(mut b, root, picks, HP_DIM, 15.0, 295.0, 170.0)
+    plugin_desk_button(mut b, root, picks, HP_MUTE, 185.0, 295.0, 170.0)
+    let inputs = picker<u64>(root, "Input", "Input to cue. / Entrada para escuchar.", 16.0, 366.0, 320.0)
+    plugin_desk_button(mut b, root, picks, HP_CUE, 345.0, 365.0, 160.0)
+    plugin_desk_button(mut b, root, picks, HP_UNCUE, 505.0, 365.0, 160.0)
+    plugin_desk_button(mut b, root, picks, HP_TAP, 15.0, 400.0, 170.0)
+    plugin_desk_button(mut b, root, picks, HP_CLEAR, 185.0, 400.0, 170.0)
+    let note = text_line(root, 20.0, 446.0, 640.0)
+    HpPane { device, plays, captions: move captions, sources, level, inputs, buttons: move b, note }
+}
+
+priv fn hp_pane_language(mut p: HpPane, lang: freemix.ui.GuideLanguage) { p.lang = lang }
+
+priv fn hp_pane_collect(p: HpPane, mut s: IrState) needs { OutputKit } {
+    if !p.painted { return }
+    s.phones.level = exact_text(p.level)
+    if selected(p.sources) is .Some(v) { s.phones.source = v }
+    if selected(p.inputs) is .Some(v) { s.phones.input = v }
+}
+
+priv fn hp_captions() -> [freemix.ui.GuideText; 4] {
+    [ir_text("Source", "Fuente"), ir_text("Level in dB", "Nivel en dB"), ir_text("For a moment", "Por un momento"), ir_text("Cue: only the headphones hear it", "Escucha: solo la llevan los auriculares")]
+}
+
+priv fn paint_hp(mut p: HpPane, m: IrMount) needs { OutputKit, StudioWords } {
+    let s = m.state
+    let lang = p.lang
+    p.painted = true
+    tool_line(mut p.device, hp_device_line(m.data).pick(lang))
+    tool_line(mut p.plays, hp_play_line(s, m.data).pick(lang))
+    let captions = hp_captions()
+    for i in 0..p.captions.len() { tool_line(mut p.captions[i], captions[i].pick(lang)) }
+    fill_picker(mut p.sources, hp_source_rows(s, lang))
+    pick_value(p.sources, s.phones.source)
+    put_field(p.level, s.phones.level)
+    fill_picker(mut p.inputs, ir_id_rows(s.inputs, s.phones.input, ir_text("Input", "Entrada").pick(lang)))
+    pick_value(p.inputs, s.phones.input)
+    for i in 0..p.buttons.len() {
+        let tag = p.buttons[i].tag
+        OutputKit.enable(p.buttons[i].view, ir_off(s, m.data, tag).en.is_empty())
+        let title = hp_title(m.data, tag)
+        let help = hp_button(tag).1
+        let said = "${title.pick(lang)}. ${help.pick(lang)}"
+        if p.buttons[i].said == said { continue }
+        p.buttons[i].said = said.clone()
+        OutputKit.title(p.buttons[i].view, words(title.pick(lang)))
+        OutputKit.tip(p.buttons[i].view, words(help.pick(lang)))
+        OutputKit.speak(p.buttons[i].view, words(said))
+    }
+    tool_line(mut p.note, s.note.pick(lang))
+}
+
+/// Before the Intercom page's turn, which runs the session of both.
+priv fn hp_pane_read(p: HpPane, mut m: IrMount, view: freemix.studio_admin.OutputView) needs { OutputKit } {
+    hp_pane_collect(p, mut m.state)
+    m.state.inputs = media_names(view)
+    m.state.outputs = view.outputs.map { row => (row.id, row.name.clone()) }
+}
+
+priv fn hp_pane_pressed(p: HpPane, mut m: IrMount, tag: i64, jobs: std.sync.Channel<IrJob>) needs { OutputKit } {
+    hp_pane_collect(p, mut m.state)
+    ir_sync(mut m.state, m.data)
+    ir_mount_press(mut m, tag, jobs)
+}
+
+priv fn guide_bind_monitor(mut g: GuideDesk, l: GuideLists, p: HpPane) needs { OutputKit } {
+    let page: Option<WindowPage> = .Some(.Headphones)
+    guide_pair(mut g, l, page, GUIDE_MONITOR_FIELDS, [p.sources.view, p.level, p.inputs.view])
+    for row in p.buttons { guide_bind(mut g, l, page, [row.view]) }
+}

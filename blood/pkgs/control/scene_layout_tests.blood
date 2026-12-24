@@ -34,6 +34,11 @@ priv fn sw_step(show: freemix.engine.ShowState, command: freemix.engine.EngineCo
     (out.show, change)
 }
 
+/// The highest number ever used does not go back with an undo.
+priv fn sw_plain(layout: Option<freemix.protocol.SceneLayout>) -> Option<freemix.protocol.SceneLayout> {
+    if layout is .Some(l) { .Some(freemix.protocol.SceneLayout { top_layer: 0, ..l.clone() }) } else { .None }
+}
+
 priv fn sw_apply(show: freemix.engine.ShowState, edit: freemix.protocol.SceneEdit)
     -> (freemix.engine.ShowState, freemix.protocol.SceneLayoutChange) {
     let .Ok(plan) = scene_plan(edit) else { assert false; return sw_step(show, .Cut) }
@@ -64,6 +69,8 @@ test "layer wire: every edit reaches the engine and comes back exactly, with und
         sw_edit(1, .Key { key: .Some(.Luma { low: 3, high: 90, softness: 4, invert: true, refinement }) }),
         sw_edit(1, .Key { key: .Some(.Fill { input: id, channel: .Alpha, low: 0, high: 9, softness: 1, invert: false, refinement }) }),
         sw_edit(1, .Effects { effects: [freemix.protocol.WireLayerEffect { name: "blur", parameters: [4] }] }),
+        sw_edit(1, .Source { source: .Input { input: id } }),
+        sw_edit(1, .Source { source: .Scene { scene: freemix.protocol.WireSceneId { value: 2 } } }),
         sw_edit(1, .Move { index: 1 }),
         sw_edit(4_294_967_295, .Add { index: 1, layer: added }),
         freemix.protocol.SceneEdit { scene: freemix.protocol.WireSceneId { value: 1 }, operation: .Flatten { mode: .Precompose } },
@@ -83,12 +90,12 @@ test "layer wire: every edit reaches the engine and comes back exactly, with und
     }
     for i in 0..edits.len() {
         let (next, change) = sw_step(show, .Undo { expected_edit: .None })
-        assert change.layout == states[edits.len() - 1 - i] && change.edit.is_some()
+        assert sw_plain(change.layout) == sw_plain(states[edits.len() - 1 - i]) && change.edit.is_some()
         show = next
     }
     for i in 0..edits.len() {
         let (next, change) = sw_step(show, .Redo { expected_edit: .None })
-        assert change.edit == .Some(edits[i].clone()) && change.layout == states[i + 1]
+        assert change.edit == .Some(edits[i].clone()) && sw_plain(change.layout) == sw_plain(states[i + 1])
         show = next
     }
 }

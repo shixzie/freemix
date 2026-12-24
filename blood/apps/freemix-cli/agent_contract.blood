@@ -16,6 +16,9 @@ priv struct AgentError {
     currentRevision: Option<str> = .None
     /// The daemon's own stable word for why it refused.
     @std.Json(omit_empty: true) reason: Option<str> = .None
+    /// The two protocol versions that do not match: of this program, and of the daemon.
+    @std.Json(omit_empty: true) expected: Option<str> = .None
+    @std.Json(omit_empty: true) found: Option<str> = .None
     completed: Vec<std.json.Value> = []
 }
 

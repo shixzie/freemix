@@ -499,7 +499,7 @@ fn FlatPath.dashed(path: FlatPath, stroke: VectorStroke) -> FlatPath fails { Svg
     let round = if stroke.dashes.len() % 2 == 1 { total * 2.0 } else { total }
     for line in path.lines {
         let slot: u64 = 0
-        let left = std.f64.rem_euclid(stroke.dash_offset, round)
+        let left = freemix.types.wrap_f64(stroke.dash_offset, round)
         while slot + 1 < slots && left >= stroke.dashes[slot % stroke.dashes.len()] {
             left -= stroke.dashes[slot % stroke.dashes.len()]
             slot += 1

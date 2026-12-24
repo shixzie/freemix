@@ -1,0 +1,11 @@
+/// `freemix-adapter-bluefish`: the bridge side of an adapter for Bluefish444 cards. It drives no hardware (OR-008).
+Package {
+    name: "freemix-adapter-bluefish"
+    src: "."
+    entry: "freemix_adapter_bluefish.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.adapter", allow_ffi: true }
+        Dep { name: "freemix.devices", allow_ffi: true }
+    ]
+}

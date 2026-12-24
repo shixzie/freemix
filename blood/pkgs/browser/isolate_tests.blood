@@ -257,7 +257,7 @@ test "browser isolate: a granted helper delivers alpha pictures and sound and ta
         turns(mut b, 0)
         let spec = HelperDesk.spec(1)
         assert spec.program == "helper" && spec.args == ["--freemix-browser-protocol=1"].to_vec()
-        assert spec.env == .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "FREEMIX_BROWSER_INPUT=7", "FREEMIX_BROWSER_MEMORY_MIB=2048"].to_vec()) && spec.stdin && spec.stdout
+        assert spec.env == .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "FREEMIX_BROWSER_INPUT=7", "FREEMIX_BROWSER_MEMORY_MIB=2048", "FREEMIX_BROWSER_HOSTS=overlay.example,*.cdn.example"].to_vec()) && spec.stdin && spec.stdout
         assert HelperDesk.heard(1).is_empty()
         assert refusal((try b.interact(7, .Text("a")))) == .Some(.NotReady)
         say_ready(1, 31)

@@ -66,6 +66,21 @@ test "mtc: it follows a tape at another speed and one that runs backwards" {
     assert back.place(2_000.0) is .Some(p) && std.f64.abs(p.number.to_f64() + p.part - 90_149.75) < 0.3 && p.speed_permille == -1000
 }
 
+test "mtc: messages that a stall holds back and lets go at once move nothing" {
+    let f = MtcFollower.new(2_000)
+    // The first 60 were waiting when the device was opened, and later the
+    // program stands still for 150 ms, which holds back what comes meanwhile.
+    for q in 0..800u64 {
+        let due = 10.0 * q.to_f64()
+        let at = if q < 60 { 600.0 } else if q >= 400 && q < 415 { 4_150.0 } else { due + mf_late(q) }
+        f.quarter(mf_piece(90_000, 25, false, q), at)
+        if q < 80 { continue }
+        let p = f.place(at) ?? fail std.NotFound {}
+        assert std.f64.abs(p.number.to_f64() + p.part - 90_000.0 - at / 40.0) < 0.1
+        assert p.speed_permille == 1000 && f.jumps == 0
+    }
+}
+
 test "hostile: any bytes leave a finite time and little memory" {
     let seed: u64 = 99
     let f = MtcFollower.new(10_000)

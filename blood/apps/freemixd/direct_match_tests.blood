@@ -1,0 +1,56 @@
+namespace freemixd_main
+
+/// A cross that wanders and does not come back to its path soon, `darker` below full brightness.
+priv fn match_print(n: u64, darker: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let x = (n * n / 7 + n * 3) % freemix.record.PRINT_COLUMNS
+    let y = (n * n / 11 + n) % freemix.record.PRINT_ROWS
+    for row in 0..freemix.record.PRINT_ROWS { for column in 0..freemix.record.PRINT_COLUMNS { out.push(if column == x || row == y { 220 - darker } else { 60 }) } }
+    out
+}
+
+priv fn match_shown(frame: u64, picture: u64) -> ShownPicture {
+    ShownPicture { session: "s-1", frame, print: match_print(picture, 12), width: 1920, height: 1080, fps_num: 30, fps_den: 1 }
+}
+
+test "direct delay: the show's memory is bounded, fills skipped ticks and begins anew with another session" {
+    let s = ShownPictures {}
+    for i in 0..2000 { note_shown(mut s, match_shown(i, i)) }
+    let count = s.prints.len() / freemix.record.PRINT_BYTES
+    assert count >= SHOWN_SECONDS * 30 && count <= SHOWN_SECONDS * 36 && s.first + count == 2000
+    assert s.prints[s.prints.len() - freemix.record.PRINT_BYTES..] == match_print(1999, 12)
+    note_shown(mut s, match_shown(2003, 7))
+    let after = s.prints.len() / freemix.record.PRINT_BYTES
+    assert s.first + after == 2004 && s.prints[s.prints.len() - 2 * freemix.record.PRINT_BYTES..s.prints.len() - freemix.record.PRINT_BYTES] == match_print(1999, 12)
+    let other = match_shown(5, 5)
+    other.session = "s-2"
+    note_shown(mut s, other)
+    assert s.first == 5 && s.prints.len() == freemix.record.PRINT_BYTES && s.session == "s-2"
+}
+
+test "direct delay: a movie's place is found by its pictures, and a still one is asked about again later" {
+    let movie: Vec<u8> = []
+    // From 2 s of the movie on. Its first picture is the show's frame 100.
+    for i in 0..120 { movie.push_bytes(match_print(60 + i, 0)) }
+    for still in [false, true] {
+        let bytes = if still { Vec.filled(movie.len(), 80u8) } else { movie.clone() }
+        provide { std.sys.MemFs, std.sys.Env.Empty, DirectPipe(bytes, false), DirectControl.Live(1) } {
+            std.sys.Fs.write("/cam.mp4", freemix.record.build_init_segment([freemix.record.Fmp4TrackConfig.video(1, 90000, 64, 48, b"\x01\x42\0\x1e\xff")])?)?
+            let m = DirectMatch {}
+            // The packets came 300 ms before the show had their pictures.
+            direct_match(mut m, "ffmpeg", 3, "/cam.mp4", 3_033_000, 10_000, "s-1", 0)
+            assert m.child is .None && DirectControl.wanted(3) && !DirectControl.wanted(4)
+            for i in 100..500 { DirectControl.showed(3, match_shown(i, i - 100)) }
+            direct_match(mut m, "ffmpeg", 3, "/cam.mp4", 3_033_000, 10_000, "s-1", 1_000)
+            assert m.child is .Some(_) && m.from_ms == 2_000
+            for _ in 0..3 { if m.child is .Some(_) { direct_match(mut m, "ffmpeg", 3, "/cam.mp4", 3_033_000, 10_000, "s-1", 1_100) } }
+            assert m.child is .None
+            if still {
+                assert m.found is .None && DirectControl.wanted(3) && m.next_ms == 1_000 + MATCH_SOON_MS
+            } else {
+                // Frame 100 lies at 3.333 s; the show took the picture during the frame before.
+                assert m.found is .Some(f) && f.start_us > 3_300_000 && f.start_us < 3_334_000 && f.within_us <= 50_000 && !DirectControl.wanted(3)
+            }
+        }
+    }
+}

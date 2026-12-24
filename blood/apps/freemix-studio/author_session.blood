@@ -1,6 +1,6 @@
 namespace freemix_studio_main
 
-// The control connection that the Overlays page and the Cue Editor each have.
+// The control connection that the Overlays, Cue Editor and Admitted Sources pages each have.
 // The other sessions of the window do not carry their records. This part knows
 // the handshake, heartbeats, durable revisions and reconnecting. What a page
 // reads and changes is the business of its worker.
@@ -22,7 +22,7 @@ priv const AS_LINES: u64 = 64
 priv const AS_DRAIN_MS: u64 = 500
 
 @derive(Copy, Eq, Show)
-priv enum AuthorDesk { Overlays, Cues }
+priv enum AuthorDesk { Overlays, Cues, Sources }
 
 @derive(Copy, Eq, Show)
 priv enum AuthorPhase { Idle, Greeting, Live }
@@ -77,6 +77,7 @@ priv fn author_session_reads(desk: AuthorDesk, role: freemix.protocol.Role) -> b
     match desk {
         .Overlays => freemix.protocol.overlay_desk_readable(role, false),
         .Cues => freemix.protocol.cue_edit_allows(role, false),
+        .Sources => role is .Operator | .Graphics | .Admin,
     }
 }
 
@@ -84,6 +85,7 @@ priv fn author_session_denied(desk: AuthorDesk) -> freemix.ui.GuideText {
     match desk {
         .Overlays => freemix.ui.guide_text("Overlays need the graphics, operator or admin role.", "Las superposiciones requieren el rol de gráficos, operador o administrador."),
         .Cues => freemix.ui.guide_text("Editing cues needs the graphics or admin role.", "Editar cues requiere el rol de gráficos o administrador."),
+        .Sources => freemix.ui.guide_text("Admitted sources need the graphics, operator or admin role.", "Las fuentes admitidas requieren el rol de gráficos, operador o administrador."),
     }
 }
 
@@ -307,6 +309,7 @@ priv fn author_session_accept(mut s: AuthorSession, line: str, now_ms: u64, mut 
             .OverlayDesk(page) => author_session_page(mut s, frame, page.server, now_ms, mut news),
             .CueDesk(page) => author_session_page(mut s, frame, page.server, now_ms, mut news),
             .CueEdit(page) => author_session_page(mut s, frame, page.server, now_ms, mut news),
+            .Admission(page) => author_session_page(mut s, frame, page.server, now_ms, mut news),
             .Error(_) => {
                 if s.phase == .Live {
                     news.push(.Frame(frame.clone()))

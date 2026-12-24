@@ -406,6 +406,10 @@ pub fn control_submit_at(
             }
         }
     }
+    // Before the text or its module is read here.
+    if cmd.payload is .SetScript { .. } && input_refusal(core, cmd.idempotency_key) is .Some(refusal) {
+        return refused_result(cmd.id, refusal, core.revision())
+    }
     if cmd.payload is .SetScript { spec, .. } && script_author_refusal(caller, spec.source) is .Some(refusal) {
         return refused_result(cmd.id, refusal, core.revision())
     }

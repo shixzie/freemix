@@ -16,7 +16,7 @@ HTTP, TCP, NAMES = 0, 0, []
 CUTS = 240
 HELLO = b"VERSION OK 29.0.0.1\r\n"
 # What a vMix 29.0.0.47 sends, in its order.
-TOP = ["version", "edition", "inputs", "outputs", "overlays", "preview", "active", "fadeToBlack", "transitions", "recording", "external",
+TOP = ["version", "edition", "preset", "inputs", "outputs", "overlays", "preview", "active", "fadeToBlack", "transitions", "recording", "external",
        "streaming", "playList", "multiCorder", "fullscreen", "mix", "audio", "dynamic"]
 INPUT = ["key", "number", "type", "title", "shortTitle", "state", "position", "duration", "loop"]
 EXTENSION = "{urn:freemix:vmix-extension:1}show"
@@ -262,13 +262,16 @@ def subscribers():
     time.sleep(0.2)
     deck, watchers = Line(), [Line() for _ in range(31)]
     extra = Line(greet=False)
-    check(extra.sock.recv(100) == b"", "client 33 is turned away")
+    extra.silent()
     for watcher in watchers:
         watcher.ask("SUBSCRIBE TALLY", b"SUBSCRIBE OK TALLY Subscribed\r\nTALLY OK 120000000\r\n")
     first, last = follow(deck, watchers, CUTS, b"TALLY OK 120000000\r\n", b"TALLY OK 210000000\r\n")
-    print(f"PASS subscribers: {CUTS} cuts, 31 watching clients each got every change once, client 33 was turned away")
+    print(f"PASS subscribers: {CUTS} cuts, 31 watching clients each got every change once, client 33 waited")
     print(f"LATENCY cut to tally, one client: {show(first)}; until all 31 had it: {show(last)}")
-    for line in [deck, *watchers]:
+    deck.sock.close()
+    extra.ask("TALLY", HELLO + b"TALLY OK 120000000\r\n")
+    print("PASS full listener: client 33 heard nothing, and was served once a place was free")
+    for line in [extra, *watchers]:
         line.sock.close()
 
 

@@ -41,16 +41,45 @@ pub fn encode_line(message: WireMessage) -> str fails { WireError } {
     "${json}\n"
 }
 
+priv const CLIENT_TAG: str = "client message tag"
+priv const SERVER_TAG: str = "server message tag"
+
 /// Decodes exactly one newline-terminated wire record with strict framing.
 pub fn decode_line(line: str) -> WireMessage fails { WireError } {
     let body = wire_record_body(line)?
     let parsed = try {
         std.json.decode<WireMessage>(body)?
     } catch {
-        std.json.Bad { .. } => fail WireError.MalformedJson { detail: "record is not a WireMessage" },
+        bad => {
+            if bad.expected == CLIENT_TAG || bad.expected == SERVER_TAG {
+                if unknown_kind(body) is .Some(error) { fail error }
+            }
+            // Names of fields and types of ours, never a value that was sent.
+            fail WireError.MalformedJson { detail: bad.format() }
+        }
     }
     validate_wire_message(parsed)?
     move parsed
+}
+
+/// What a record of an unknown kind says of itself, if the rest of it is sound.
+priv fn unknown_kind(body: str) -> Option<WireError> {
+    let whole = std.json.Value.parse(body) catch { _ => return .None }
+    for side in ["Client", "Server"] {
+        let .Some(message) = whole.get_view(side) else { continue }
+        let .Some(tagged) = message.get_view("0") else { return .None }
+        let .Object { keys, values } = tagged else { return .None }
+        if keys.len() != 1 { return .None }
+        let name = keys.get(0).clone()
+        let plain = !name.is_empty() && name.len() <= MAX_FIELD_NAME_BYTES
+            && std.bytes.of_str(name).all { b => b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' }
+        let request_id: Option<str> = .None
+        if values.get(0).get_view("0") is .Some(item) && item.get_view("request_id") is .Some(id) && id is .Str { value } {
+            if (try validate_request_id(value)).is_ok() { request_id = .Some(value.clone()) }
+        }
+        return .Some(WireError.UnsupportedMessage { kind: if plain { name } else { "" }, request_id })
+    }
+    .None
 }
 
 pub fn encode_client_line(message: ClientMessage) -> str fails { WireError } {
@@ -132,6 +161,7 @@ pub fn validate_client_message(message: ClientMessage) -> () fails { WireError }
         .SurfaceDeskRequest(req) => req.validate()?,
         .AdmissionRequest(req) => req.validate()?,
         .RelayDeskRequest(req) => req.validate()?,
+        .PhoneRequest(req) => req.validate()?,
         .GuestLobby(req) => req.validate()?,
         .Talkback(req) => req.validate()?,
         .AnimationRequest(req) => req.validate()?,
@@ -258,6 +288,7 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
         .SurfaceDesk(msg) => msg.validate()?,
         .Admission(msg) => msg.validate()?,
         .RelayDesk(msg) => msg.validate()?,
+        .Phones(msg) => msg.validate()?,
         .GuestLobby(msg) => msg.validate()?,
         .Talkback(msg) => msg.validate()?,
         .Animation(msg) => msg.validate()?,

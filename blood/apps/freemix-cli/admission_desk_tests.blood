@@ -10,6 +10,10 @@ test "admission: every kind has its words, and an address with a login in it is 
         source: .Camera { key: "v4l2:/dev/video0", width: 1280, height: 720, rate_num: 30_000, rate_den: 1_001, microphone: "pulse:mic" } })
     assert adm_words("admit Desk screen 1 30 cursor")? is .Change(.Admit { source: .Screen { screen: 1, cursor: true, audio: false, .. }, .. })
     assert adm_words("admit Guest omt 10.0.0.2:6400")? is .Change(.Admit { source: .Omt { .. }, .. })
+    assert parse_source_words(["admit", "Guest", "omt", "sender=STUDIO-2 (Cam 1)"])? == .Change(.Admit { version: "check", name: "Guest", source: .OmtSender { sender: "STUDIO-2 (Cam 1)", address: "" } })
+    assert (try parse_source_words(["admit", "Guest", "omt", "sender="])).is_err()
+    // Studio says the same sentence.
+    assert (try parse_source_words(["admit", "Guest", "network", "rtsp://a:b@h/x"])) is .Err(why) && why.message.contains(freemix.protocol.admission_bad_words())
     assert adm_words("admit Clips files /media/today")? is .Change(.Admit { source: .Files { .. }, .. })
     for bad in ["admit Van network srt://u:secret@10.0.0.2:9000", "admit Van network srt://10.0.0.2:9000?passphrase=secret", "admit Clips files today",
         "admit Clips files /media/../etc", "admit Cam camera key 1280", "admit Van", "revoke 0", "revoke", "admit Van browser http://x"] {

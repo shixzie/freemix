@@ -110,6 +110,11 @@ test "bus racks: a record without a bus keeps its bytes, and a bus is one more f
         assert decode_client_line(encode_client_line(request)?)? == request
     }
     assert dsp_desk_bus(8).is_none()
+    let own = DspDeskCommand { input: WireInputId { value: 0 }, bus: .Some(.Project { bus: WireBusId { value: 5_000_000_000 } }), generation: 0, ..strip }
+    own.validate()?
+    assert std.json.decode<DspDeskCommand>(std.json.encode(own))? == own && dsp_desk_bus(DSP_DESK_PROJECT_BUS).is_none()
+    own.bus = .Some(.Project { bus: WireBusId { value: 0 } })
+    assert (try own.validate()).is_err()
 }
 
 test "bus racks: a command names a strip or a bus, never both or none" {

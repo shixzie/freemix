@@ -244,7 +244,7 @@ pub layer SipWire.Live(sockets: SipSockets): SipWire needs { std.sys.Net, std.sy
             if !w.open { return out }
             let into = std.bytes.Bytes.with_capacity(9_000)
             for _ in 0..MAX_ROUND {
-                let .Some(info) = drain(w.sockets.udp, mut into, freemix.network.SIP_MAX_BYTES + 1) else { break }
+                let .Some(info) = drain(w.sockets.udp, mut into, SIP_MAX_BYTES + 1) else { break }
                 // Four bytes of nothing keep a router's way open.
                 if into.len() > 4 { out.push(.Signal { flow: SipFlow { tcp: false, at: info.addr }, bytes: into.view_of().to_vec() }) }
             }

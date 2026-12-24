@@ -100,7 +100,7 @@ test "project round-trip preserves generator alpha, audio, rate and source requi
     assert next.inputs[1] == saved.inputs[1]
 }
 
-test "catalogue: a reused input ID never inherits a template's device, requirements, strip metadata or list" {
+test "catalogue: a removed input's number is refused, and the next input inherits nothing of the template's" {
     let p = project_from_show(freemix.model.Project {}, freemix.engine.ShowState.demo())
     let id = p.inputs[3].id
     p.inputs[3].kind = .Device { stable_key: "private-camera", capture: freemix.model.CaptureConfig {} }
@@ -109,7 +109,8 @@ test "catalogue: a reused input ID never inherits a template's device, requireme
     let show = freemix.engine.from_project(p)?
     assert project_from_show(p, show).inputs[3] == p.inputs[3]
     let gone = pt_step(show, .RemoveInput { input: id })
-    let reused = pt_step(gone, .AddInput { input: id, name: "New", source: .Bars })
+    assert freemix.engine.step(gone, .AddInput { input: id, name: "New", source: .Bars }).rejection is .Some(why) && why.message.contains("5 is free")
+    let reused = pt_step(gone, .AddInput { input: freemix.types.InputId { value: 5 }, name: "New", source: .Bars })
     let saved = project_from_show(p, reused)
     assert saved.inputs[3].kind is .Simulated { video: .Bars, .. }
     assert saved.inputs[3].required_capabilities.is_empty()

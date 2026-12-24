@@ -58,7 +58,7 @@ pub layer RecordingReader.Off: RecordingReader {
 }
 
 /// Reads through FFmpeg. The file may still grow; only its known frames are asked for.
-pub layer RecordingReader.Sources: RecordingReader needs { freemix.live_source.Sources, std.sys.Fs, freemix.process.Processes } {
+pub layer RecordingReader.Sources: RecordingReader needs { freemix.live_source.Sources, std.sys.Fs, std.sys.Env, freemix.process.Processes } {
     fn open(r: freemix.replay.RecordingRef, frame: u64) -> Option<u64> {
         let .Ok(st) = (try std.sys.Fs.lstat(r.path)) else { return .None }
         let .Some(id) = st.file_id() else { return .None }
@@ -167,7 +167,7 @@ priv fn assign_lane(mut d: Decoding, want: freemix.replay_io.DecodeWant, r: free
 }
 
 /// One round of decoding. True while there is more to do.
-priv fn decode_turn(mut w: Worker, now_ns: u64) -> bool needs { RecordingReader } {
+priv fn decode_turn(mut w: Worker, now_ns: u64) -> bool needs { RecordingReader, std.sys.Fs } {
     if w.store.state.recordings.is_empty() && w.decoding.lanes.is_empty() { return false }
     w.store.forgive(now_ns)
     let wants = std.mem.take(mut w.decoding.wants)
@@ -204,8 +204,9 @@ priv fn decode_turn(mut w: Worker, now_ns: u64) -> bool needs { RecordingReader 
         }
         if lanes[i].source is .None {
             lanes[i].whole = frame
-            lanes[i].next = frame - run_in(r, frame)
-            lanes[i].source = RecordingReader.open(r, lanes[i].next)
+            let (file, from, before) = readable(mut w, r, frame, run_in(r, frame))
+            lanes[i].next = before + from
+            lanes[i].source = RecordingReader.open(file, from)
             lanes[i].moved_ns = now_ns
             if lanes[i].source is .None { w.store.undecodable(lanes[i].segment, frame, now_ns) }
         }
@@ -235,7 +236,8 @@ priv fn decode_turn(mut w: Worker, now_ns: u64) -> bool needs { RecordingReader 
                     lanes[i].source = .None
                 }
                 .Ended => {
-                    w.store.undecodable(lanes[i].segment, missing, now_ns)
+                    // A file that was still written ends early. The rest is in it by now, or in its newest second.
+                    if frame <= lanes[i].whole { w.store.undecodable(lanes[i].segment, missing, now_ns) }
                     RecordingReader.close(id)
                     lanes[i].source = .None
                 }

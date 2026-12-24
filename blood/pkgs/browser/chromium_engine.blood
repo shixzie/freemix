@@ -25,9 +25,11 @@ pub service ChromiumLink {
     fn now_ms() -> u64
     /// Looks at the processes. With `page`, one with a page must be found.
     fn health(page: bool) -> ChromiumHealth
+    /// The same for memory alone, often: only the processes `health` last found.
+    fn heavy() -> bool
     /// Whether Chromium said that this system gives it no sandbox.
     fn unconfined() -> bool
-    /// Ends the process, within a second, and clears its profile unless that is kept.
+    /// Ends the process, within a second, or at once when it was too heavy, and clears its profile unless that is kept.
     fn end_engine()
 }
 
@@ -51,7 +53,9 @@ priv const CHROMIUM_WORLD: str = "freemix"
 /// A page whose scripts do not get a turn for this long is stopped.
 pub const CHROMIUM_HANG_MS: u64 = 5_000
 priv const CHROMIUM_PROBE_MS: u64 = 1_000
-priv const CHROMIUM_HEALTH_MS: u64 = 2_000
+priv const CHROMIUM_HEALTH_MS: u64 = 1_000
+/// A page can fill gigabytes in a second.
+priv const CHROMIUM_WEIGH_MS: u64 = 100
 /// How long one request for a picture may find nothing new.
 priv const CHROMIUM_STILL_MS: u64 = 400
 /// How long pictures may take to begin, and the pause after a refusal.
@@ -119,10 +123,13 @@ priv struct ChromiumEngine {
     asked_ms: Option<u64> = .None
     /// The pictures began again and no whole one has come: when to begin once more.
     recast_ms: Option<u64> = .None
+    /// Chromium refused to begin them. A late picture of before changes nothing about that.
+    refused: bool = false
     // Watches.
     probe: Option<u64> = .None
     probe_ms: u64 = 0
     health_ms: u64 = 0
+    weigh_ms: u64 = 0
     /// A page's process was found, and in the sandbox.
     vetted: bool = false
     scratch: Vec<u8> = Vec.zeroed_u8(262_144)
@@ -189,6 +196,7 @@ priv fn engine_recast(mut e: ChromiumEngine) {
     e.casting = true
     e.kept.clear()
     e.unacked = .None
+    e.refused = false
     e.recast_ms = .Some(u64.MAX)
     let session = e.session.clone()
     engine_say(mut e, "Page.startScreencast", "{\"format\":\"png\",\"maxWidth\":${e.width},\"maxHeight\":${e.height}}", session, .Cast)
@@ -208,7 +216,7 @@ priv fn engine_develop(mut e: ChromiumEngine) needs { ChromiumPixels } {
     // One of another size was taken before the size changed.
     let .Some(pixels) = ChromiumPixels.decode(png[0..n], e.width, e.height) else { return }
     e.asked_ms = .None
-    e.recast_ms = .None
+    if !e.refused { e.recast_ms = .None }
     // Done here and not by the host, whose loop also makes the show.
     straight_rgba(mut pixels[0..], false, true, false)
     engine_event(mut e, .Straight { pixels: move pixels })
@@ -217,6 +225,8 @@ priv fn engine_develop(mut e: ChromiumEngine) needs { ChromiumPixels } {
 /// `page` is on screen now, and has loaded when `loaded`.
 priv fn engine_commit(mut e: ChromiumEngine, page: u64, loaded: bool) {
     e.page = page
+    // A request still open is for the page before. This page's only picture must not answer it.
+    if e.asked_ms.take().is_some() { engine_event(mut e, .Picture { pixels: .None }) }
     engine_recast(mut e)
     engine_event(mut e, .Committed { page })
     if loaded { engine_event(mut e, .Finished { page }) }
@@ -253,7 +263,10 @@ priv fn engine_answer(mut e: ChromiumEngine, want: CdpWant, note: CdpNote) {
         .Style => e.styled = script.clone(),
         .Probe => e.probe = .None,
         // While a page is being replaced there is none to take pictures of.
-        .Cast => if failed { e.recast_ms = .Some(0) },
+        .Cast => if failed {
+            e.recast_ms = .Some(0)
+            e.refused = true
+        },
         .Navigate { page } => {
             let early = e.early.take()
             if failed || !error.is_empty() {
@@ -453,7 +466,13 @@ priv fn engine_watch(mut e: ChromiumEngine, now_ms: u64) needs { ChromiumLink } 
         let session = e.session.clone()
         engine_say(mut e, "Runtime.evaluate", "{\"expression\":\"1\"}", session, .Probe)
     }
-    if now_ms < e.health_ms { return }
+    if now_ms < e.health_ms {
+        if now_ms < e.weigh_ms { return }
+        e.weigh_ms = now_ms + CHROMIUM_WEIGH_MS
+        if ChromiumLink.heavy() { e.end = .Some(.Memory) }
+        return
+    }
+    e.weigh_ms = now_ms + CHROMIUM_WEIGH_MS
     e.health_ms = now_ms + CHROMIUM_HEALTH_MS
     match ChromiumLink.health(!e.vetted) {
         .Good => e.vetted = true,
@@ -468,7 +487,7 @@ priv fn engine_again(mut e: ChromiumEngine, now_ms: u64) {
     let .Some(due) = e.recast_ms else { return }
     if due == u64.MAX { e.recast_ms = .Some(now_ms + CHROMIUM_RECAST_MS) }
     else if due == 0 { e.recast_ms = .Some(now_ms + CHROMIUM_REFUSED_MS) }
-    else if now_ms >= due && e.casting && e.kept.is_empty() { engine_recast(mut e) }
+    else if now_ms >= due && e.casting && (e.refused || e.kept.is_empty()) { engine_recast(mut e) }
 }
 
 priv fn engine_turn(mut e: ChromiumEngine, wait_ms: u64) needs { ChromiumLink, ChromiumPixels } {

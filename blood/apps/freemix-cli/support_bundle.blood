@@ -65,12 +65,10 @@ priv fn support_fetch(control: str, keep_addresses: bool, timeout_ms: u64) -> fr
     needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
     let addr = remote_address(control) catch { e => fail CliFailure.domain(e.message) }
     let token = remote_token()?
-    let until = remote_now() + timeout_ms
-    let limit = std.os.Timespec { sec: (timeout_ms / 1_000).to_i64(), nsec: (timeout_ms % 1_000 * 1_000_000).to_i64() }
-    let fd = std.sys.Net.connect(addr, .Some(limit)) catch { _ => fail CliFailure.domain("cannot reach the control listener") }
+    let (raw, w, _) = remote_open(addr, timeout_ms, token, .Operator, [token.clone()].to_vec())?
+    let fd = std.os.from_raw(raw)
     defer std.sys.Net.close_quiet(move fd)
-    let w = RemoteWire { rx: freemix.transport.TcpLineSplitter.new(), lines: [], server: .None, sent: false, secrets: [token.clone()].to_vec() }
-    let _ = remote_hello(fd, mut w, token, .Operator, until)?
+    let until = remote_now() + timeout_ms
     let .Support(started) = statistics_ask(fd, mut w, .SupportStart { keep_addresses }, until)? else { fail CliFailure.domain("unexpected statistics answer") }
     let bytes = std.bytes.Bytes.new()
     loop {

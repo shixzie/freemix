@@ -1,0 +1,35 @@
+namespace freemix.social
+
+test "hostile: 20000 damaged answers of YouTube, Bluesky and Facebook are read or refused" {
+    let m = HzMeter { state: 0x5eed_0e01 }
+    let words: [str] = ["", "0", "-1", "1e999", "18446744073709551616", "null", "[", "{", "\"", "\\ud800", "\\u0000", "\\u202e", "é", "T", "Z", "+99:99", "2024-13-45", ","]
+    let places: Vec<SocialPlace> = [.YouTube { live_chat_id: "Cg0KC" }, .Bluesky { post: "at://did:plc:abc/app.bsky.feed.post/3k" }, .Facebook { object: "1_2", version: "v19.0" }]
+    let samples: [str; 3] = ["{\"nextPageToken\":\"n2\",\"pollingIntervalMillis\":7000,\"items\":[{\"id\":\"m1\",\"snippet\":{\"type\":\"textMessageEvent\",\"publishedAt\":\"2024-01-02T03:04:05.678Z\",\"displayMessage\":\"Hé\"},\"authorDetails\":{\"channelId\":\"UC1\",\"displayName\":\"Ana\"}}]}",
+        "{\"thread\":{\"post\":{\"uri\":\"at://root\"},\"replies\":[{\"post\":{\"uri\":\"at://r1\",\"author\":{\"did\":\"did:plc:x\",\"handle\":\"bo.test\"},\"record\":{\"text\":\"Hé\"},\"indexedAt\":\"2024-01-02T03:04:05Z\"}}]}}",
+        "{\"data\":[{\"id\":\"1\",\"message\":\"Hé\",\"created_time\":\"2024-01-02T03:04:05+0000\",\"from\":{\"id\":\"9\",\"name\":\"Zoë\",\"picture\":{\"data\":{\"url\":\"https://a.example/é.png\"}}}}]}"]
+    for round in 0..20_000u64 {
+        let which = round % 3
+        let text = hz_text(mut m, samples[which], words)
+        let bytes = std.bytes.of_str(text).view_of().to_vec()
+        if round % 5 == 0 { bytes = hz_bend(mut m, bytes.view_of()) }
+        hz_begin(mut m)
+        let ok = (try places[which].parse("main", bytes.view_of(), Timestamp.new(LIVE_NOW))).is_ok()
+        let _ = places[which].refusal(400, .Some(text), bytes.view_of())
+        hz_end(mut m, ok, 1024 * 1024)
+    }
+    hz_done(m, 2_000, 20_000)
+}
+
+test "hostile: an answer of a million brackets is refused before the stack is used up" {
+    let place = SocialPlace.Facebook { object: "1_2", version: "v19.0" }
+    for (open, close) in [("[", "]"), ("{\"a\":", "}")] {
+        let text = "{\"data\":[],\"x\":"
+        for _ in 0..300_000u64 { text.push(open) }
+        text.push("0")
+        for _ in 0..300_000u64 { text.push(close) }
+        text.push("}")
+        let _ = try place.parse("main", std.bytes.of_str(text).view_of(), Timestamp.new(LIVE_NOW))
+        let _ = place.refusal(400, .None, std.bytes.of_str(text).view_of())
+        let _ = try std.json.decode_value_bytes(std.bytes.of_str(text).view_of(), 16)
+    }
+}

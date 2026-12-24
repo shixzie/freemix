@@ -44,7 +44,12 @@ test "direct timecode: a sheet states its frames, moves with the delay and refus
     }
     assert s.start_us(250) == 1_000_000 && s.start_us(-250) == 1_500_000
     // 34 ms are two frames at 30 per second, and one for rounding.
-    assert s.uncertain_frames(30, 1) == 3 && s.uncertain_frames(50, 1) == 3
+    assert s.uncertain_frames(s.spread_us, 30, 1) == 3 && s.uncertain_frames(s.spread_us, 50, 1) == 3
+    assert s.place(.None) is .None && s.place(.Some(250)) == .Some((1_000_000, 20_000))
+    let known = s.clone()
+    known.measured = .Some(MeasuredStart { start_us: 1_400_000, within_us: 33_334 })
+    assert known.place(.None) == .Some((1_400_000, 33_334)) && known.place(.Some(250)) == .Some((1_000_000, 20_000))
+    assert read_arrival_sheet(std.json.encode(known)) == .Some(known.clone())
     assert read_arrival_sheet(std.json.encode(s)) == .Some(s.clone())
     for i in 0..4 {
         let bad = s.clone()

@@ -129,6 +129,8 @@ priv struct RelayPeer {
     asked_ns: u64 = 0
     /// It sent something that is not a picture.
     broken: bool = false
+    speaker: bool = false
+    returns: u64 = 0
 }
 
 @derive(Eq)
@@ -519,8 +521,35 @@ priv fn relay_desk_control(mut d: RelayDesk, conn: u64, body: [u8], now_ns: u64)
         }
         .Opened { stream, sound, coding } => relay_opened(mut d, conn, stream, sound, coding)?,
         .Closed { stream, reason } => relay_closed(mut d, conn, stream, reason, now_ns)?,
+        .Speaker { on } => d.peers[p].speaker = on,
         .Pong { id, node_ns } => relay_pong(mut d, conn, id, node_ns, now_ns)?,
     }
+}
+
+// ---------------------------------------------------------------- return sound
+
+/// Whether this node is here and was started with a speaker.
+pub fn RelayDesk.has_speaker(d: RelayDesk, node_id: str) -> bool {
+    for p in d.peers { if p.speaker && p.member is .Some(m) { if m.grant.node_id == node_id { return true } } }
+    false
+}
+
+/// Stereo at 48 kHz for the speaker of one node. It goes out with the next
+/// `pump`. Only the newest blocks wait, so a slow link loses sound and never
+/// falls behind.
+pub fn RelayDesk.speak(mut d: RelayDesk, node_id: str, samples: Vec<f32>, now_ns: u64) -> RelayOffered {
+    for p in mut d.peers {
+        let here = if p.member is .Some(m) { m.grant.node_id == node_id } else { false }
+        if !here || !p.speaker { continue }
+        if samples.is_empty() || samples.len() % RELAY_RETURN_CHANNELS != 0 || samples.len() / RELAY_RETURN_CHANNELS > RELAY_BLOCK_FRAMES { return .Refused }
+        let .Some(body) = relay_pack_sound(samples) else { return .Refused }
+        // The node's own clock, so that it can tell how old the sound is.
+        let mixed = if p.round_trip.is_some() { std.num.max<i64>(now_ns.to_i64().saturating_sub(p.offset), 0).to_u64() } else { 0 }
+        let header = RelayHeader { kind: .Sound, length: body.len(), stream: RELAY_RETURN_STREAM, sequence: p.returns, pts_ns: now_ns, captured_ns: mixed }
+        p.returns += 1
+        return .Queued { displaced: relay_put_media(mut p.lane, header, move body, RELAY_RETURN_BLOCKS) }
+    }
+    .Closed
 }
 
 // ---------------------------------------------------------------- media

@@ -18,6 +18,8 @@ priv struct RecordWriter {
     pcm: std.VecDeque<Vec<u8>> = std.VecDeque.new()
     held: u64 = 0
     outputs: Vec<Output> = []
+    /// Pieces of the open key-frame interval.
+    now: NowPieces = NowPieces {}
     /// Timecode of the recording's first frame, in frames since midnight.
     timecode: Option<u64> = .None
     /// Of the active part's committed bytes.
@@ -133,7 +135,7 @@ priv fn start_record(spec: SinkSpec, plan: RecordPlan) -> RecordWriter needs { s
     let root = std.path.parent(path) ?? ""
     let name = std.path.file_name_in(.Posix, path) ?? ""
     let w = RecordWriter {
-        minimum: plan.minimum_free, timecode: spec.timecode,
+        minimum: plan.minimum_free, timecode: spec.timecode, now: NowPieces { on: spec.now_ms.is_some(), dir: plan.now_dir.clone() },
         book: RecordBook { name, wav: wav is .Some(_), fps_num: spec.fps_num, fps_den: spec.fps_den },
     }
     if (try acquire_roots(mut w, root, plan.fallback)) is .Err(e) {
@@ -168,6 +170,8 @@ priv fn close_part(mut w: RecordWriter) -> bool needs { std.sys.Fs } {
 }
 
 priv fn finish_record(mut w: RecordWriter) -> bool needs { std.sys.Fs } {
+    let whole = w.now.open.is_empty()
+    drop_now_files(mut w)
     let closed = close_part(mut w)
     w.book.finished = w.book.parts.all { part => part.closed }
     let saved = if w.frames == 0 && (w.book.parts.all { part => part.video_bytes == 0 }) {
@@ -175,7 +179,7 @@ priv fn finish_record(mut w: RecordWriter) -> bool needs { std.sys.Fs } {
         false
     } else { publish_book(mut w.book, mut w.roots) }
     unlock_roots(mut w.roots)
-    closed && saved && w.framer.complete() && w.held == 0
+    whole && closed && saved && w.framer.complete() && w.held == 0
 }
 
 /// Keep the exact fractional-frame phase sent to the encoder. Pairs are
@@ -274,14 +278,23 @@ priv fn consume_record(mut w: RecordWriter, data: [u8]) -> bool needs { std.sys.
             w.init = move unit.bytes
             continue
         }
-        let pcm: Vec<u8> = []
-        if w.book.wav {
-            for _ in 0..unit.video_frames {
-                let .Some(samples) = w.pcm.pop_front() else { return false }
-                pcm.push_bytes(samples)
-                w.held -= samples.len()
-            }
+        if w.now.on {
+            if !take_piece(mut w, move unit) { return false }
+            continue
         }
-        if !record_fragment(mut w, fragment, unit.video_frames, unit.bytes, pcm) { return false }
+        if !record_unit(mut w, fragment, unit.video_frames, unit.bytes) { return false }
     }
+}
+
+/// Commits one fragment with the sound of its frames.
+priv fn record_unit(mut w: RecordWriter, fragment: freemix.record.Fmp4ParsedFragment, frames: u64, unit: [u8]) -> bool needs { std.sys.Fs, Volume } {
+    let pcm: Vec<u8> = []
+    if w.book.wav {
+        for _ in 0..frames {
+            let .Some(samples) = w.pcm.pop_front() else { return false }
+            pcm.push_bytes(samples)
+            w.held -= samples.len()
+        }
+    }
+    record_fragment(mut w, fragment, frames, unit, pcm)
 }

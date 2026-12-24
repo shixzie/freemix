@@ -47,7 +47,11 @@ pub fn decode_inbound_line(line: str) -> InboundFrame fails { ClientError } {
             let body: view str = line[0..line.len() - 1]
             let parsed: CommandResultEnvelope = match (try std.json.decode<CommandResultEnvelope>(body)) {
                 .Ok(value) => value,
-                .Err(_) => fail ClientError.Wire { error: wire_error },
+                .Err(bad) => {
+                    // The error that is about this kind of record.
+                    if body.starts_with("{\"kind\":") { fail ClientError.Wire { error: freemix.protocol.WireError.MalformedJson { detail: bad.format() } } }
+                    fail ClientError.Wire { error: wire_error }
+                }
             }
             if parsed.kind != "command_result" {
                 fail ClientError.Wire { error: wire_error }

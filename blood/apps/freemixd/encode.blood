@@ -364,6 +364,10 @@ pub service PictureRenderer {
     fn light(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
         mut frames: Vec<freemix.render.SourceFrame>, route: freemix.live_video.DeepRoute, options: freemix.live_video.FloatOptions, only: bool)
         -> freemix.types.RawVideo fails { freemix.live_video.VideoError }
+    /// A key and fill in the format of `options`, drawn in light at the show's size.
+    fn key_fill(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        mut frames: Vec<freemix.render.SourceFrame>, input: freemix.types.InputId, look: freemix.live_video.KeyFillLook, options: freemix.live_video.FloatOptions)
+        -> freemix.live_video.KeyFillPair fails { freemix.live_video.VideoError }
     fn gpu_composites() -> u64
 }
 
@@ -381,6 +385,11 @@ pub layer PictureRenderer.Local: PictureRenderer needs { freemix.metal.MetalComp
         mut frames: Vec<freemix.render.SourceFrame>, bus: freemix.live_video.Bus, width: u64, height: u64)
         -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
         freemix.live_video.render_local(mut cache, show, project, frames, bus, width, height)?
+    }
+    fn key_fill(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        mut frames: Vec<freemix.render.SourceFrame>, input: freemix.types.InputId, look: freemix.live_video.KeyFillLook, options: freemix.live_video.FloatOptions)
+        -> freemix.live_video.KeyFillPair fails { freemix.live_video.VideoError } {
+        deep_pair_here(mut cache, show, project, frames, input, look, options)?
     }
     fn gpu_composites() -> u64 { freemix.metal.MetalCompositor.stats().composites }
     fn multiview(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,

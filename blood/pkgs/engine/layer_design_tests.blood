@@ -68,6 +68,8 @@ test "layer designer: every property edit announces the layout and undoes and re
         (1, .ZOrder { z_order: -2_147_483_648 }),
         (1, ld_fill(input4())),
         (1, .Effects { effects: [freemix.model.LayerEffect { name: "blur", parameters: [16] }] }),
+        (1, .Source { source: .Input { id: input4() } }),
+        (1, .Source { source: .Scene { id: ld_scene(2) } }),
         (1, .Move { index: 2 }),
         (8, .Add { index: 1, layer: added }),
         (2, .Remove),
@@ -324,6 +326,34 @@ test "layer designer: forgetting a removed input never leaves an undo step that 
     let first = ld_undo(removed)
     assert first.scenes[0].layers.any { l => l.id == ld_id(2) && l.z_order == 0 }
     assert ld_undo(first).inputs[2].name == "Camera 3"
+}
+
+test "layer designer: another source keeps the layer's number and all else, as often as it is asked for" {
+    let show = ld_show()
+    show = ok(show, ld_edit(2, .Geometry { geometry: freemix.model.LayerGeometry { translation_x: 30, width: 640, height: 360 } })).show
+    show = ok(show, .Grade { target: .Layer { scene: ld_scene(1), layer: ld_id(2) }, edit: .ApplyPreset { preset: "warm" } }).show
+    let was = show.scenes[0].layers[1].clone()
+    let steps = [input4(), input1(), input4(), input3()]
+    let now = show.clone()
+    for id in steps {
+        now = ok(now, ld_edit(2, .Source { source: .Input { id } })).show
+        assert now.scenes[0].layers[1] == (freemix.model.Layer { source: .Input { id }, ..was.clone() })
+        assert now.scenes[0].layers.map { l => l.id.value } == [1, 2, 3] && now.grading == show.grading
+    }
+    for _ in steps { now = ld_undo(now) }
+    assert now.scenes == show.scenes
+    // A refused source leaves the layer there.
+    assert ld_issue(show, ld_edit(9, .Source { source: .Input { id: input1() } })) == "not_found layer unknown_layer"
+    assert ld_issue(show, ld_edit(2, .Source { source: .Input { id: freemix.types.InputId { value: 77 } } })) == "not_found source unknown_input"
+    assert ld_issue(show, ld_edit(2, .Source { source: .Scene { id: ld_scene(7) } })) == "not_found source unknown_scene"
+    assert ld_issue(show, ld_edit(2, .Source { source: .Scene { id: ld_scene(1) } })) == "invalid_command source source_cycle"
+    assert ld_issue(show, ld_edit(2, .Source { source: .Input { id: input2() } })) == "invalid_command source source_cycle"
+    // Undo steps that would bring back a removed input go with it.
+    let there = ok(show, ld_edit(2, .Source { source: .Input { id: input4() } })).show
+    let back = ok(there, ld_edit(2, .Source { source: .Input { id: input3() } })).show
+    let count = show.history.undo.len()
+    assert back.history.undo.len() == count + 2
+    assert ok(back, .RemoveInput { input: input4() }).show.history.undo.len() == count
 }
 
 test "layer designer: whole-layer commands share the checks, announcements and exact history" {

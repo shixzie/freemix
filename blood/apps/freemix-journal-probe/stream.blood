@@ -21,8 +21,6 @@ priv fn step_key(seed: u64, n: u64) -> str { "k-${seed}-${n}" }
 
 priv fn wire(id: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value: id } }
 
-priv fn has_input(show: freemix.engine.ShowState, id: u64) -> bool { show.inputs.any { row => row.id.value == id } }
-
 priv fn scene_step(show: freemix.engine.ShowState, r: u64, n: u64) -> freemix.protocol.CommandPayload {
     let last = show.scenes[show.scenes.len() - 1].id.value
     let request: freemix.protocol.SceneLifecycleRequest = if r % 3 == 0 && show.scenes.len() > 1 {
@@ -33,9 +31,13 @@ priv fn scene_step(show: freemix.engine.ShowState, r: u64, n: u64) -> freemix.pr
     .SceneLifecycle { request }
 }
 
-priv fn layer_step(r: u64, n: u64) -> freemix.protocol.CommandPayload {
-    let id = freemix.protocol.WireSceneLayerId { value: (1 + r % 3).to_u32() }
-    let change: freemix.protocol.WireLayerChange = if r % 2 == 0 {
+priv fn layer_step(show: freemix.engine.ShowState, r: u64, n: u64) -> freemix.protocol.CommandPayload {
+    let scene = freemix.types.SceneId { value: 5 }
+    let there: Vec<u64> = []
+    for row in show.scenes { if row.id == scene { for layer in row.layers { there.push(layer.id.value) } } }
+    let adds = there.len() < 3 || r % 4 == 0
+    let id = freemix.protocol.WireSceneLayerId { value: (if adds && there.len() < 6 { freemix.engine.top_layer_number(show, scene) + 1 } else { there[r % there.len()] }).to_u32() }
+    let change: freemix.protocol.WireLayerChange = if adds && there.len() >= 6 { .Remove } else if adds {
         .Add { index: 0, layer: freemix.protocol.WireSceneLayer {
             id, name: "Layer ${n}", enabled: true, opacity: 255, z_order: 0,
             source: .Input { input: wire(4) }, crop: .None, mask: .None, key: .None, effects: [],
@@ -62,8 +64,11 @@ priv fn payload_at(show: freemix.engine.ShowState, r: u64, n: u64) -> freemix.pr
         2 => .Inputs { operation: .Rename { input: wire(3), name: "Camera ${n}" } },
         3 | 12 => scene_step(show, r, n),
         4 => {
-            let id = 20 + r % 3
-            .Inputs { operation: if has_input(show, id) { .Remove { inputs: [wire(id)] } } else {
+            // A number is good for one input only.
+            let last: u64 = 0
+            for row in show.inputs { if row.name.starts_with("Return ") { last = row.id.value } }
+            let id = std.num.max<u64>(20, freemix.engine.top_input_number(show) + 1)
+            .Inputs { operation: if last > 0 && r % 3 > 0 { .Remove { inputs: [wire(last)] } } else {
                 .Create { input: wire(id), name: "Return ${id}", source: .ProgramFeed } } }
         },
         5 => .OverlayDesk { operation: freemix.protocol.OverlayDeskCommand {
@@ -80,13 +85,13 @@ priv fn payload_at(show: freemix.engine.ShowState, r: u64, n: u64) -> freemix.pr
                 key: freemix.protocol.parse_shortcut_key("F2"),
                 action: .Actions([.Take { input: .Some(.Preview), effect: .Cut, duration_frames: 0 }]) } } } },
         11 => .Mixer { operation: .Strip { input: wire(2), change: .Mute { muted: r % 2 == 0 } } },
-        14 => .TitleDesign { operation: if has_input(show, 77) { .Edit { input: wire(77), edits: [.Rename { name: "Lower ${n}" }] } } else {
-            .Create { input: wire(77), name: "Lower", preset: .LowerThird, width: 1920, height: 1080, logo: .None } } },
+        14 => .TitleDesign { operation: if !show.titles.is_empty() { .Edit { input: wire(show.titles[0].input.value), edits: [.Rename { name: "Lower ${n}" }] } } else {
+            .Create { input: wire(std.num.max<u64>(77, freemix.engine.top_input_number(show) + 1)), name: "Lower", preset: .LowerThird, width: 1920, height: 1080, logo: .None } } },
         // Refused by the engine: it must leave nothing behind.
         15 => .SelectPreview { input: wire(99) },
         16 => .Playlist { operation: .Set { loop_mode: .All, entries: [
             freemix.protocol.WirePlaylistEntry { id: 10, input: wire(3), duration_frames: 10 + r % 90 }] } },
-        17 => layer_step(r, n),
+        17 => layer_step(show, r, n),
         _ => .Inputs { operation: .Color { input: wire(2), color: if r % 2 == 0 { .Some(.Teal) } else { .Some(.Red) } } },
     }
 }

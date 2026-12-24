@@ -324,3 +324,26 @@ test "relay pictures: a link that needs 360 ms for each picture stays in use and
     }
     assert p.rate == RELAY_LEAST_BPS
 }
+
+test "relay pictures: the workers' queue has a place for every input of a studio, and no more" {
+    provide { RelayWork.Live } {
+        assert RelayWork.on()
+        let given: u64 = 0
+        while given < 100 && RelayWork.room() {
+            given += 1
+            RelayWork.give(RelayDecode { input: given, stream: 1, format: pictures_format(16, 16, .Bgra), pts_ns: 0, captured_ns: 0, data: [] })
+        }
+        assert given == 32
+        // In the order they came, and a place is free once the answer is taken.
+        for n in 1..=32u64 {
+            let .Some(job) = RelayWork.next() else { assert false; return }
+            assert job.input == n
+            RelayWork.finish(RelayDecoded { input: n, stream: 1, captured_ns: 0, frame: .None })
+        }
+        assert !RelayWork.room()
+        assert RelayWork.take() is .Some(done) && done.input == 1
+        assert RelayWork.room()
+        RelayWork.shut()
+        assert RelayWork.next().is_none()
+    }
+}

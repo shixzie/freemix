@@ -1,0 +1,211 @@
+namespace freemix_cli_main
+
+// `keymap FILE listen`: the system-wide keys of a Linux console, while any
+// other program is in front. `freemix-desktop keys` holds the keys; each press
+// goes to the daemon through the same session as a key in Studio. It runs until
+// it is ended, follows a change of the file, and starts the helper again.
+
+priv const LISTEN_HELPER: str = "freemix-desktop"
+priv const LISTEN_FILE_MS: u64 = 1_000
+priv const LISTEN_RETRY_MS: u64 = 2_000
+/// More than this without a line end is not our helper.
+priv const LISTEN_MAX_LINE: u64 = 256
+
+@derive(Eq, Show)
+pub enum KeymapDesktop { X11(str), Portal }
+
+@derive(Eq, Show)
+pub struct KeymapListenCli { pub file: str, pub control: str, pub desktop: Option<KeymapDesktop> = .None }
+
+priv fn is_keymap_listen(args: [str]) -> bool { args.len() >= 3 && args[0] == KEYMAP_WORD && args[2] == "listen" }
+
+pub fn parse_keymap_listen(args: [str]) -> KeymapListenCli fails { CliUsageError } {
+    let out = KeymapListenCli { file: args[1].clone(), control: "" }
+    let i: u64 = 3
+    while i < args.len() {
+        let word = args[i].clone()
+        let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        if word == "--control" && out.control.is_empty() && !next.is_empty() {
+            let _ = remote_address(next)?
+            out.control = next
+            i += 2
+        } else if word == "--display" && out.desktop.is_none() && next.starts_with(":") {
+            out.desktop = .Some(.X11(next))
+            i += 2
+        } else if word == "--portal" && out.desktop.is_none() {
+            out.desktop = .Some(.Portal)
+            i += 1
+        } else { fail keymap_usage(LISTEN_USAGE) }
+    }
+    if out.control.is_empty() { fail keymap_usage(LISTEN_USAGE) }
+    out
+}
+
+priv const LISTEN_USAGE: str = "listen needs --control 127.0.0.1:PORT, and at most one of --display :N and --portal"
+
+/// A Wayland desktop shows X11 programs only each other's keys, so there the portal comes first.
+priv fn listen_desktop(call: KeymapListenCli, wayland: Option<str>, display: Option<str>) -> Option<KeymapDesktop> {
+    if call.desktop is .Some(d) { return .Some(d.clone()) }
+    if !(wayland ?? "").is_empty() { return .Some(.Portal) }
+    if display is .Some(name) && name.starts_with(":") { return .Some(.X11(name.clone())) }
+    .None
+}
+
+/// The bindings for the whole system, as places in the map.
+priv fn listen_bindings(map: freemix.automation.Keymap) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..map.bindings.len() { if map.bindings[i].enabled && map.bindings[i].scope == .System { out.push(i) } }
+    out
+}
+
+priv fn listen_key(b: freemix.automation.KeymapBinding) -> str {
+    freemix.automation.keymap_stroke_text(freemix.automation.keymap_on(b.chord.strokes[0], .Linux))
+}
+
+priv fn listen_args(map: freemix.automation.Keymap, desktop: KeymapDesktop) -> Vec<str> {
+    let out: Vec<str> = ["keys"]
+    match desktop {
+        .X11(name) => { out.push("x11"); out.push(name.clone()) },
+        .Portal => out.push("portal"),
+    }
+    for i in listen_bindings(map) {
+        let b = map.bindings[i]
+        let does = if b.name.is_empty() { freemix.automation.keymap_action_text(b.action) } else { b.name.clone() }
+        out.push("${listen_key(b)}=${does}")
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub enum ListenLine { Said(str), Press(u64), Ready, Other }
+
+/// One line of the helper. `count` is how many keys it was given.
+priv fn listen_line(line: str, map: freemix.automation.Keymap) -> ListenLine {
+    if line == "ready" { return .Ready }
+    let words = line.split(" ")
+    let rows = listen_bindings(map)
+    if words.len() != 2 { return .Other }
+    let place = std.num.parse_u64(words[1]) catch { _ => return .Other }
+    if place >= rows.len() { return .Other }
+    let b = map.bindings[rows[place]]
+    match words[0] {
+        "press" => .Press(rows[place]),
+        "repeat" => if b.repeats { .Press(rows[place]) } else { .Said("") },
+        "granted" => .Said("key ${listen_key(b)}\t${freemix.automation.keymap_action_text(b.action)}"),
+        "taken" => .Said("taken ${listen_key(b)}"),
+        "absent" => .Said("absent ${listen_key(b)}"),
+        _ => .Other,
+    }
+}
+
+priv fn listen_say(text: str) -> bool needs { std.sys.Stdio } {
+    text.is_empty() || (try std.sys.Stdio.write_out(std.bytes.of_str("${text}\n"))).is_ok()
+}
+
+/// The map if its system-wide keys can be used on Linux.
+priv fn listen_map(path: str) -> Result<freemix.automation.Keymap, str> needs { std.sys.Fs } {
+    let map = match keymap_load(path) { .Ok(map) => map, .Err(why) => return .Err(why) }
+    if listen_bindings(map).is_empty() { return .Err("the file has no system-wide key; set one with page=system") }
+    if listen_bindings(map).len() > 64 { return .Err("at most 64 system-wide keys are possible") }
+    if freemix.automation.keymap_blocker(freemix.automation.keymap_issues(map, .Linux, [])) is .Some(issue) { return .Err(keymap_issue_text(map, issue)) }
+    .Ok(map)
+}
+
+pub fn run_keymap_listen(args: Vec<str>) -> CliOutcome
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, freemix.process.Processes } {
+    let call = parse_keymap_listen(args.view_of()) catch { e => return CliOutcome.failure(2, "error: ${e.message}\nrun `freemix-cli help` for usage") }
+    let map = match listen_map(call.file) { .Ok(map) => map, .Err(why) => return CliOutcome.failure(1, "error: ${why}") }
+    let .Some(desktop) = listen_desktop(call, std.sys.Env.var("WAYLAND_DISPLAY"), std.sys.Env.var("DISPLAY")) else {
+        return CliOutcome.failure(1, "error: there is no desktop here; name one with --display :N or --portal")
+    }
+    let token = remote_token() catch { e => return CliOutcome.failure(e.code, "error: ${e.message}") }
+    let target = freemix.studio_admin.AdminTarget.session(call.control, token) catch { e => return CliOutcome.failure(2, "error: ${e.message}") }
+    let id = std.Uuid.v4() catch { _ => return CliOutcome.failure(1, "error: no session ID available") }
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = freemix.studio_admin.OutputSession.new(id.text())
+        defer s.close()
+        listen_run(mut s, target, call, map, desktop)
+    }
+}
+
+/// The helper of the moment and what it has said so far.
+priv struct ListenHelper { child: Option<u64> = .None, text: str = "", retry_ms: u64 = 0, ready: bool = false }
+
+priv fn ListenHelper.end(mut h: ListenHelper) needs { freemix.process.Processes } {
+    if h.child is .Some(id) { let _ = try freemix.process.Processes.abort(id) }
+    h.child = .None
+    h.text = ""
+    h.ready = false
+}
+
+priv fn listen_run(mut s: freemix.studio_admin.OutputSession, target: freemix.studio_admin.AdminTarget, call: KeymapListenCli, first: freemix.automation.Keymap, desktop: KeymapDesktop) -> CliOutcome
+    needs { freemix.client.ClientTransport, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, freemix.process.Processes } {
+    let map = first.clone()
+    let h = ListenHelper {}
+    let look = remote_now() + LISTEN_FILE_MS
+    let bytes: Vec<u8> = Vec.zeroed_u8(4096)
+    let worked = false
+    let refused = 0u64
+    loop {
+        let now = remote_now()
+        let levels = false
+        for i in listen_bindings(map) { if freemix.automation.keymap_needs_levels(map.bindings[i].action) { levels = true } }
+        s.show_mixer(levels)
+        s.step(target, now)
+        // A file that is being written or has a mistake leaves the keys as they are.
+        if now >= look {
+            look = now + LISTEN_FILE_MS
+            if listen_map(call.file) is .Ok(fresh) {
+                if fresh != map { map = fresh; h.end(); h.retry_ms = now }
+            }
+        }
+        if h.child.is_none() && now >= h.retry_ms {
+            h.retry_ms = now + LISTEN_RETRY_MS
+            match (try freemix.process.Processes.start(freemix.process.ProcSpec { program: LISTEN_HELPER, args: listen_args(map, desktop), stdout: true, stderr_limit: 1024 })) {
+                .Ok(id) => h.child = .Some(id),
+                .Err(_) => if !worked { return CliOutcome.failure(1, "error: freemix-desktop cannot be started; it has to be in PATH") },
+            }
+        }
+        if h.child is .Some(id) {
+            let ended = false
+            loop {
+                let got = freemix.process.Processes.read(id, .Stdout, mut bytes) catch { _ => { ended = true; break } }
+                let .Moved { bytes: n } = got else { ended = got == .Closed; break }
+                h.text.push(std.text.from_utf8_lossy(bytes[0..n]))
+                continue
+            }
+            let lines = h.text.split("\n")
+            h.text = lines[lines.len() - 1].clone()
+            for k in 0..lines.len() - 1 {
+                match listen_line(lines[k], map) {
+                    .Said(words) => if !listen_say(words) { h.end(); return CliOutcome.success("") },
+                    .Ready => { h.ready = true; worked = true; if !listen_say("ready") { h.end(); return CliOutcome.success("") } },
+                    .Press(i) => {
+                        let action = map.bindings[i].action.clone()
+                        let online = s.view().online
+                        let _ = listen_say("press ${listen_key(map.bindings[i])}\t${freemix.automation.keymap_action_text(action)}${if online { "" } else { "\tnot sent: no connection" }}")
+                        if online { let _ = s.act(.Keymap(freemix.studio_admin.KeymapAsk { action, selected: .None, pointed: .None }), now) }
+                    },
+                    .Other => ended = true,
+                }
+            }
+            if h.text.len() > LISTEN_MAX_LINE { ended = true }
+            let _ = try freemix.process.Processes.poll_once(id)
+            if ended {
+                let why = match (try freemix.process.Processes.stderr(id)) { .Ok(tail) => std.text.from_utf8_lossy(tail.bytes).trim(), .Err(_) => "" }
+                h.end()
+                // A desktop that never gave the keys is an answer; one that went away may come back.
+                if !worked { return CliOutcome.failure(1, "error: the desktop gives no system-wide keys: ${why}") }
+                let _ = listen_say("the desktop ended; trying again")
+                h.retry_ms = now + LISTEN_RETRY_MS
+            }
+        }
+        let progress = s.change_progress()
+        if progress.refused > refused {
+            refused = progress.refused
+            let _ = listen_say("refused: ${s.view().note}")
+        }
+        std.tasks.sleep(std.time.millis(4)) catch { _ => { h.end(); return CliOutcome.failure(1, "error: interrupted") } }
+        continue
+    }
+}

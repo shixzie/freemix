@@ -34,17 +34,28 @@ priv fn px_lerp(from: simd<i32, 8>, to: simd<i32, 8>, amount: simd<i32, 8>) -> s
 @inline @budget(max_heap_allocs: 0)
 priv fn px_byte(v: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.min(std.simd.i32x8.max(v, px_all(0)), px_all(255)) }
 
+/// The whole number nearest to each lane, below 2^22. Beyond 2^23 a float has
+/// no room for a fraction, so adding 1.5 * 2^23 rounds and leaves the number in
+/// the lowest bits. `f32x8.to_i32` is a call that converts lane by lane.
+@inline(always) @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn px_nearest(v: simd<f32, 8>) -> simd<i32, 8> {
+    let b = [0u8; 32]
+    (v + std.simd.f32x8.splat(12_582_912.0)).store(mut b, 0)
+    std.simd.i32x8.load(b, 0) - px_all(0x4b40_0000)
+}
+
 /// Division of numbers from 0 on by a constant, in `f32`. Quotients lie
 /// `1 / by` apart and a tenth of that is added, so the result is exact while
 /// the rounding error stays below it: quotient * by < 800_000.
 @derive(Copy)
 priv struct PxDivide { per: f32, up: f32 }
 
-priv fn px_divide(by: i32) -> PxDivide { PxDivide { per: 1.0f32 / by.to_f32(), up: 0.1f32 / by.to_f32() } }
+priv fn px_divide(by: i32) -> PxDivide { PxDivide { per: 1.0f32 / by.to_f32(), up: 0.1f32 / by.to_f32() - 0.5 } }
 
 @inline @budget(max_heap_allocs: 0)
 priv fn px_over(v: simd<i32, 8>, d: PxDivide) -> simd<i32, 8> {
-    (v.to_f32() * std.simd.f32x8.splat(d.per) + std.simd.f32x8.splat(d.up)).to_i32()
+    // Half a step down, so that the nearest number is the one below.
+    px_nearest(v.to_f32() * std.simd.f32x8.splat(d.per) + std.simd.f32x8.splat(d.up))
 }
 
 /// `effect_round_div`: to nearest, halves away from zero.

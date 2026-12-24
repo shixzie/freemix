@@ -51,6 +51,8 @@ priv struct Source {
     partway: bool = false
     /// Of the pictures the running child sends.
     deep: Option<freemix.video.DeepSignal> = .None
+    /// FFmpeg has yet to describe the first picture, and so to say what the 16-bit codes of this URL mean.
+    unread_line: bool = false
     video_on: bool = false
     audio_on: bool = false
     video_done: bool = true
@@ -63,6 +65,8 @@ priv struct Source {
     short: bool = false
     filled: u64 = 0
     frames: Vec<Vec<u8>> = []
+    /// Memory of pictures that were shown, for the next ones. With `frames` never more than `run_places`.
+    spare: Vec<Vec<u8>> = []
     /// Extends a picture shorter than its sound.
     last: Vec<u8> = []
     /// Whole interleaved f32 sample frames as wide as the reader's bus.
@@ -102,14 +106,31 @@ priv fn deep_places(spec: SourceSpec) -> u64 { std.num.max<u64>(2, spec.buffer_f
 
 /// Bytes of one picture of the current run, and how many of them may wait.
 priv fn run_bytes(s: Source) -> u64 { if s.deep.is_some() { frame_bytes(s.spec) * 2 } else { frame_bytes(s.spec) } }
-priv fn run_places(s: Source) -> u64 { if s.deep.is_some() { deep_places(s.spec) } else { s.spec.buffer_frames + s.burst.room } }
+priv fn run_places(s: Source) -> u64 {
+    // What a network delivers in bursts must fit, whatever it weighs.
+    if s.deep.is_some() && !is_live(s) { deep_places(s.spec) } else { s.spec.buffer_frames + s.burst.room }
+}
 
 /// The most picture bytes a source can hold: its queue, the picture arriving and the last one. A clip's
 /// depth is not known when it is opened.
 priv fn most_bytes(spec: SourceSpec) -> u64 {
     let plain = frame_bytes(spec) * (spec.buffer_frames + 2)
-    let deep = spec.video is .Some(c) && c.deep && spec.input is .Clips { .. }
+    let wanted = spec.video is .Some(c) && c.deep
+    if wanted && spec.input is .Url(_) { return plain * 2 }
+    let deep = wanted && spec.input is .Clips { .. }
     if deep { std.num.max<u64>(plain, frame_bytes(spec) * 2 * (deep_places(spec) + 2)) } else { plain }
+}
+
+/// Memory for the picture that comes next. What a shown one left in it stays, because only a picture
+/// of which every byte has arrived is handed over. New memory costs more than the reading: the system
+/// clears 8 MB for each 1080p picture.
+priv fn take_buffer(mut s: Source, size: u64) -> Vec<u8> {
+    while s.spare.try_pop() is .Some(old) { if old.len() == size { return move old } }
+    Vec.zeroed_u8(size)
+}
+
+priv fn keep_buffer(mut s: Source, move old: Vec<u8>) {
+    if old.len() > 0 && old.len() == run_bytes(s) && s.frames.len() + s.spare.len() < run_places(s) { s.spare.push(move old) }
 }
 
 /// The first sample of tick `n`, exact for rational rates.
@@ -160,6 +181,7 @@ priv fn flush(mut s: Source) {
     s.partial = []
     s.filled = 0
     s.frames = []
+    s.spare = []
     s.last = []
     s.sound = []
     s.carry = []
@@ -231,8 +253,17 @@ priv fn child_env() -> Vec<str> needs { std.sys.Env } {
 }
 
 /// What the decoder of a file may send ahead of a read. With 64 KiB it stops 127 times for one 1080p
-/// picture, 250 times for a 10-bit one, and a file beside others then comes late. Never for a live source: what waits in a pipe there is delay.
+/// picture, 250 times for a 10-bit one, and a file beside others then comes late.
 priv const PICTURE_PIPE: u64 = 1_048_576
+
+/// The pipe for a source's pictures. What waits in the pipe of a live source is delay, so that one holds
+/// about a quarter of a picture, and never less than the usual 64 KiB. With 64 KiB a 1080p picture took
+/// longer than a tick to get through while the show was busy, and the input then missed that tick.
+/// A stopgap: the show thread should not read pictures out of pipes at all. 1 MiB is the kernel's limit for
+/// a process without privileges, an eighth of a 1080p picture and a thirty-third of a 2160p one.
+pub fn picture_pipe(live: bool, picture: u64) -> u64 {
+    if live { std.num.max<u64>(65_536, std.num.min<u64>(picture / 4, PICTURE_PIPE)) } else { PICTURE_PIPE }
+}
 
 priv fn spawn(program: str, args: Vec<str>, stdout: bool, extra: bool, stdin: bool = false, pipe: u64 = 0) -> u64
     needs { freemix.process.Processes, std.sys.Env } fails { SourceError } {
@@ -348,15 +379,17 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
             return
         }
     }
+    if s.spec.input is .Url(_) && video && s.spec.video is .Some(c) && c.deep { look.deep = .Some(url_signal(c.height)) }
     let script = url_script(s.spec, s.listed)
     if s.spec.input is .Device(d) && d.backend == .Pulse && s.spec.audio_channels is .Discrete { .. } {
         s.child = .Some(spawn("/bin/sh", pulse_args(d, channels), false, true)?)
     } else {
-        s.child = .Some(spawn("ffmpeg", decode_args(s.spec, s.clip, span, video, audio, channels, look, s.listed)?, video, audio, script.is_some(), if !is_live(s) { PICTURE_PIPE } else { 0 })?)
+        s.child = .Some(spawn("ffmpeg", decode_args(s.spec, s.clip, span, video, audio, channels, look, s.listed)?, video, audio, script.is_some(), if video { picture_pipe(is_live(s), frame_bytes(s.spec)) } else { 0 })?)
     }
     s.script = if script is .Some(text) { .Some(std.bytes.of_str(text)) } else { .None }
     s.stage = .Running
     s.deep = look.deep
+    s.unread_line = s.spec.input is .Url(_) && look.deep.is_some()
     s.video_on = video
     s.audio_on = audio
     s.video_done = !video
@@ -384,7 +417,7 @@ priv fn drop_tick(mut s: Source) {
     if has_video(s) {
         let next = tick_start(s, s.frames_out + 1)
         samples = if next > s.samples_out { next - s.samples_out } else { 0 }
-        if s.frames.try_remove(0) is .None { s.skip_frames += 1 }
+        if s.frames.try_remove(0) is .Some(old) { keep_buffer(mut s, move old) } else { s.skip_frames += 1 }
         s.frames_out += 1
     }
     if s.spec.audio {
@@ -412,7 +445,7 @@ priv fn read_video(mut s: Source, child: u64, now: u64) -> bool
     let moved = false
     let finished: u64 = 0
     while !s.video_done && finished < cap && (live && !holds(s) || s.frames.len() < run_places(s) || live && sound_short(s)) {
-        if s.partial.len() == 0 { s.partial = Vec.zeroed_u8(size) }
+        if s.partial.len() != size { s.partial = take_buffer(mut s, size) }
         let end = if s.short { std.num.min<u64>(size, s.filled + SHORT_READ) } else { size }
         match read_port(child, .Stdout, mut s.partial[s.filled..end])? {
             .Blocked => break,
@@ -590,9 +623,12 @@ priv fn pump_filters(mut s: Source, child: u64, now: u64) -> bool
 
 priv fn pump_run(mut s: Source, child: u64, now: u64) -> bool
     needs { freemix.process.Processes } fails { SourceError } {
-    let moved = read_video(mut s, child, now)?
-    if read_audio(mut s, child, now)? { moved = true }
     let status = check_child(child)?
+    s.messages = status.stderr_bytes
+    learn_signal(mut s, child)
+    let moved = if s.unread_line { false } else { read_video(mut s, child, now)? }
+    if read_audio(mut s, child, now)? { moved = true }
+    status = check_child(child)?
     s.messages = status.stderr_bytes
     let live = is_live(s)
     let aligned = live || align(mut s)

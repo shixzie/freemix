@@ -105,7 +105,7 @@ priv fn cli_translate(text: str, tag: str) -> str needs { freemix.catalog.Catalo
 /// Answers that hold somebody else's text, or are for a program.
 priv fn cli_verbatim(args: [str]) -> bool {
     for arg in args { if arg == "--json" || arg == "--details" || arg == "watch" { return true } }
-    for i in 0..args.len { if args[i] == "script" && i + 1 < args.len && args[i + 1] == "show" { return true } }
+    for i in 0..args.len { if args[i] == "script" && i + 1 < args.len && args[i + 1] is "show" | "wat" { return true } }
     false
 }
 

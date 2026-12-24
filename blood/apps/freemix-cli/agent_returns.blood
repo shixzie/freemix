@@ -6,6 +6,7 @@ namespace freemix_cli_main
 
 /// "" where it is not stated.
 priv fn agent_returns(spec: AgentSpec) -> str {
+    if spec.path == "grades.importLut" { return "accepted, command, retryKey, or an error with reason" }
     if spec.write { return "accepted, command, retryKey" }
     match spec.path {
         "show.get" => "name, frame, fpsNumerator, fpsDenominator, program, preview, desiredProgram, desiredPreview, transitionFrame, transitionFrames, manual, blackTarget, blackLevel, inputCount, mixes[], locked, undoDepth, redoDepth, nextUndo, nextRedo",
@@ -18,10 +19,11 @@ priv fn agent_returns(spec: AgentSpec) -> str {
         "cues.list" => "frame, lists[]",
         "cues.get" => "frame, status, offset, next_offset, cues[]",
         "clocks.list" => "frame, offset, total, next_offset, clocks[], timecode",
-        "feeds.mappings" => "run, start, total, next_start, mappings[]",
+        "feeds.mappings" | "data.mappings" => "run, start, total, next_start, mappings[]",
         "feeds.sources" | "data.sources" => "run, start, total, next_start, sources[]",
         "scripts.list" => "frame, scripts[]",
         "scripts.log" => "frame, lines[], more, next_after",
+        "scripts.wat" => "script, sha256, bytes, wat",
         "iso.status" => "run, take, pending, closing, state, first_frame, skipped, lanes[]",
         "titles.list" | "titles.takeable" => "offset, total, next, titles[]",
         "titles.get" => "title, name, titleRevision, offset, total, next, fields[]",

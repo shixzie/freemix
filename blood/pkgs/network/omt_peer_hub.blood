@@ -54,6 +54,19 @@ pub struct OmtHubInputStatus {
     pub waiting: u64
 }
 
+/// Where a name is, by the discovery server.
+@derive(Eq, Show)
+pub enum OmtPlace {
+    /// No discovery server was approved.
+    NoServer
+    /// Its list has not arrived.
+    Asking
+    Missing
+    /// More than one sender uses it.
+    Several
+    At { address: std.sys.SocketAddr }
+}
+
 pub struct OmtHub {
     priv inputs: Vec<OmtHubInput> = []
     priv outputs: Vec<OmtHubOutput> = []
@@ -66,6 +79,8 @@ pub struct OmtHub {
     priv serial: u64 = 0
     priv turn: u64 = 0
     priv reading: bool = false
+    /// Somebody asked for a name that is not listed.
+    priv seeking: bool = false
 }
 
 pub fn OmtHub.new() -> OmtHub { OmtHub {} }
@@ -120,7 +135,8 @@ pub fn OmtHub.pump(mut h: OmtHub, now_ms: u64) needs { OmtLink } {
         }
         d.pump(now_ms)
         let listed = d.sources()
-        let missing = false
+        let missing = h.seeking
+        h.seeking = false
         for row in mut h.inputs {
             row.intake.locate(listed)
             for e in mut row.ears { e.locate(listed) }
@@ -269,6 +285,29 @@ pub fn OmtHub.output_waiting(h: OmtHub, id: u64) -> u64 {
     for row in h.outputs { if row.id == id && row.flying.is_some() { count += 1 } }
     for w in h.waiting { for r in w.rows { if r.0 == id { count += 1 } } }
     count
+}
+
+priv fn omt_place_of(row: OmtAddress) -> Option<std.sys.SocketAddr> {
+    let found: Option<std.sys.SocketAddr> = .None
+    for text in row.addresses {
+        let .Ok(raw) = (try std.sys.IpAddr.parse(text)) else { continue }
+        let ip = omt_plain_ip(raw)
+        if ip is .V4(_) { return .Some(std.sys.SocketAddr.from_ip(ip, row.port)) }
+        if found.is_none() { found = .Some(std.sys.SocketAddr.from_ip(ip, row.port)) }
+    }
+    found
+}
+
+/// For an admission that pins what it finds. Call it again while it says
+/// `Asking` or `Missing`: it makes the hub ask the server anew.
+pub fn OmtHub.place(mut h: OmtHub, name: str) -> OmtPlace {
+    let .Some(d) = h.directory else { return .NoServer }
+    let places: Vec<std.sys.SocketAddr> = []
+    for row in d.sources() { if row.name == name && omt_place_of(row) is .Some(at) { places.push(at) } }
+    if places.len() == 1 { return .At { address: places[0] } }
+    if places.len() > 1 { return .Several }
+    h.seeking = true
+    if d.phase() == .Connected { .Missing } else { .Asking }
 }
 
 /// Names on the discovery server, for an operator to approve at the next launch.

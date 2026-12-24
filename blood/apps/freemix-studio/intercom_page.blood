@@ -36,6 +36,8 @@ priv struct IrData {
     /// The inputs that may talk, with the generation that a key names.
     microphones: Vec<freemix.protocol.IntercomMicrophone> = []
     patch: Option<freemix.protocol.AudioPatch> = .None
+    /// For the Headphones page. `None`: the server is older.
+    monitor: Option<freemix.protocol.MonitorDesk> = .None
 }
 
 /// `seen` is what the order was made from. If the project has something else
@@ -47,6 +49,8 @@ priv enum IrWish {
     Patch { patch: Option<freemix.protocol.AudioPatch>, seen: Option<freemix.protocol.AudioPatch> }
     /// Live: it names no revision.
     Key { channel: u8, input: u64, generation: u64, down: bool, hold_ms: Option<u32> }
+    /// Live as well.
+    Monitor { edit: freemix.protocol.MonitorEdit }
 }
 
 priv enum IrOutcome {
@@ -93,6 +97,7 @@ priv struct IrState {
     gain: str = "0"
     inputs: Vec<(u64, str)> = []
     outputs: Vec<(u64, str)> = []
+    phones: HpState = HpState {}
     note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
     token: u64 = 0
     out: Option<IrOrder> = .None
@@ -232,6 +237,7 @@ priv fn ir_sync(mut s: IrState, d: IrData) {
         if width > 0 { s.width = width }
     }
     if s.to >= s.width { s.to = 0 }
+    hp_sync(mut s.phones, d)
 }
 
 // ---- Presses -------------------------------------------------------------
@@ -246,11 +252,12 @@ priv fn ir_blocked(d: IrData) -> freemix.ui.GuideText {
 
 /// Why a control is off, or empty text while it may be pressed.
 priv fn ir_off(s: IrState, d: IrData, tag: i64) -> freemix.ui.GuideText {
-    if tag == IR_REFRESH { return ir_none() }
+    if tag == IR_REFRESH || tag == HP_REFRESH { return ir_none() }
     if tag == IR_REVERT { return if s.form == s.base && !ir_clash(s, d) { ir_text("Nothing here is unsaved.", "Aquí no hay nada sin guardar.") } else { ir_none() } }
     let why = ir_blocked(d)
     if !why.en.is_empty() { return why }
     if s.out.is_some() || !d.current { return ir_text("Waiting for the last change.", "Esperando el último cambio.") }
+    if hp_tag(tag) { return hp_off(s, d, tag) }
     let there = ir_channel(d, s.channel).is_some()
     let unsaved = ir_text("Save this channel first.", "Guarda antes este canal.")
     if tag == IR_TALK || tag == IR_LATCH || tag == IR_END {
@@ -311,6 +318,7 @@ priv fn ir_made(s: IrState, d: IrData) -> Option<freemix.protocol.IntercomChanne
 
 /// What a control that is on asks for.
 priv fn ir_wish(s: IrState, d: IrData, tag: i64) -> Option<IrWish> {
+    if hp_tag(tag) { return if hp_edit(s, d, tag) is .Some(edit) { .Some(.Monitor { edit }) } else { .None } }
     let seen = ir_channel(d, s.channel)
     if tag == IR_TALK || tag == IR_LATCH || tag == IR_END {
         return .Some(.Key { channel: s.channel, input: s.talker, generation: ir_microphone(d, s.talker) ?? 0, down: tag != IR_END,
@@ -383,6 +391,7 @@ priv fn ir_answer(mut s: IrState, token: u64, outcome: IrOutcome) {
                 .Key { down: false, .. } => ir_text("The key is up.", "La tecla está suelta."),
                 .Key { hold_ms: .Some(_), .. } => ir_text("Talking for 4 seconds. Press again to go on.", "Habla durante 4 segundos. Pulsa otra vez para seguir."),
                 .Key { .. } => ir_text("Talking until you press End.", "Habla hasta que pulses Terminar."),
+                .Monitor { .. } => ir_text("Done. Only the headphones changed.", "Hecho. Solo cambiaron los auriculares."),
                 _ => ir_text("Saved. Undo brings the old one back.", "Guardado. Deshacer recupera lo anterior."),
             }
         }

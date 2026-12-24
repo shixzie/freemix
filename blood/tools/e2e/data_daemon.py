@@ -11,6 +11,8 @@ MAPPED = [
     (11, "json", ("home", "score"), ("Águilas", "1"), ("Cóndores", "8")),
     (20, "push", ("home", "score"), ("Pushed", "3"), None),
     (21, "pg", ("home", "score"), ("Ñandú", "12"), ("Ñandú", "31")),
+    (22, "mysql", ("home", "score"), ("Zürich", "21"), ("Zürich", "44")),
+    (23, "maria", ("home", "score"), ("İzmir", "14"), None),
     (26, "sqlite", ("home", "score"), ("Lynx", "5"), None),
     (27, "xlsx", ("Team", "Points"), ("Águilas & Co", "12"), None),
     (29, "irc", ("nick", "text"), ("caster", "Hola mundo rojo"), None),
@@ -219,6 +221,9 @@ def show(p):
     d.stop()
 
     base = {s["id"]: s for s in p.sources}
+    for name, port in (("mysql", 3410), ("maria", 3420)):
+        base[name] = {"id": name, "interval_ms": 1000, "stale_ms": 4000, "mysql": {"host": "db.example.test", "port": port, "private": True, "user": "feed", "database": "showdb",
+                      "secret_env": "FREEMIXD_FEED_" + name.upper(), "query": "SELECT home, score FROM game ORDER BY id"}}
     titles = [{"id": "m-" + name, "source": name, "input": n, "row": 0,
                "fields": [{"field": i + 1, "column": c, "kind": "text"} for i, c in enumerate(columns)]} for n, name, columns, _, _ in MAPPED]
     # Kept from the probe's file: a source whose address is private. Here nothing may read it.
@@ -244,7 +249,7 @@ def show(p):
         if time.monotonic() > end: d.bad("a signed push got %d" % code)
         time.sleep(1.1)
     for number, _, _, first, _ in MAPPED: d.shows(number, first)
-    p.passed("daemon: HTTPS with a bearer, a signed push, PostgreSQL, SQLite, a workbook, IRC and WebSocket rows reach their titles")
+    p.passed("daemon: HTTPS with a bearer, a signed push, PostgreSQL, MySQL 8.4 with caching_sha2_password over TLS, MariaDB, SQLite, a workbook, IRC and WebSocket rows reach their titles")
     if p.State.hits.get("other/score.json"): d.bad("a private address was read")
     p.passed("daemon: an HTTPS source on a private address is never read")
     holds = on_air(d, [n for m in MAPPED for n in (m[0], m[0] + TWIN)])
@@ -268,24 +273,37 @@ return { states: page.mappings.map(r => r.mapping + " " + r.state), fields: seen
     # ---- an operator's text wins, and the mapping waits
     d.type(26, TYPED); p.sqlite("UPDATE game SET score=6 WHERE id=2;"); held = d.state("m-sqlite", "conflict")
     if d.words(26) != TYPED: d.bad("the feed wrote over the operator")
-    time.sleep(1.2)  # the list of held mappings is saved within a second
+    # This edit meets no new row before the daemon ends, so only the project can tell the next run about it.
+    d.type(23, TYPED); time.sleep(1.5)
+    if d.words(23) != TYPED: d.bad("the feed wrote over an edit without a new row")
     took = d.stop(); judge(p, record, holds, [(m[0], m[0] + TWIN) for m in MAPPED], "first run")
     p.passed("SIGTERM ends the daemon in %.1f s with exit code 0 while every source is live" % took)
 
     # ---- the same again after a restart, with new rows waiting
     p.put("/score.json", p.score(*[MAPPED[0][4][0], int(MAPPED[0][4][1])]), tag='"two"')
     p.psql("UPDATE game SET score = 31 WHERE id = 1"); p.sqlite("UPDATE game SET home='Puma', score=7 WHERE id=2;")
+    p.my("mysql84", "UPDATE showdb.game SET score = 44 WHERE id = 1"); p.my("mariadb", "UPDATE showdb.game SET home = 'Bursa', score = 15 WHERE id = 1")
     record = p.RUN + "/second.mp4"
     d = Daemon(p, bundle, "--record-program", record, "--record-on-start", feeds=config)
-    d.shows(11, MAPPED[0][4]); d.shows(21, MAPPED[2][4])
+    d.shows(11, MAPPED[0][4]); d.shows(21, MAPPED[2][4]); d.shows(22, MAPPED[3][4])
     d.state("m-sqlite", "conflict"); time.sleep(2)
     if d.words(26) != TYPED or d.rows()["m-sqlite"]["state"] != "conflict": d.bad("the held mapping wrote after the restart")
-    p.passed("restart: the feeds go on with the newest rows, and the held one still waits with the operator's text")
-    holds = on_air(d, [11, 11 + RESTARTED, 21, 21 + RESTARTED, 26, 26 + OPERATOR])
+    d.state("m-maria", "conflict")
+    if d.words(23) != TYPED: d.bad("an edit that no row had met before the restart was overwritten")
+    p.passed("restart: the feeds go on with the newest rows; the held mapping still waits, and an edit that no new row had met before the restart is kept too")
+    # The same without any goodbye: the project was journaled with each edit.
+    d.feed("feed", "resume", "m-maria", "revision:%s" % d.title(23)["titleRevision"]); d.shows(23, ("Bursa", "15")); d.type(23, TYPED); d.child.kill(); d.child.wait()
+    p.my("mariadb", "UPDATE showdb.game SET home = 'Adana', score = 16 WHERE id = 1")
+    d = Daemon(p, bundle, "--record-program", p.RUN + "/third.mp4", "--record-on-start", feeds=config); record = p.RUN + "/third.mp4"
+    d.state("m-maria", "conflict"); d.state("m-sqlite", "conflict"); d.shows(22, MAPPED[3][4]); time.sleep(2)
+    if d.words(23) != TYPED or d.words(26) != TYPED: d.bad("an edit was overwritten after SIGKILL")
+    p.passed("SIGKILL right after an operator's edit: the next run keeps the edit and holds the mapping")
+    holds = on_air(d, [11, 11 + RESTARTED, 21, 21 + RESTARTED, 22, 22 + RESTARTED, 26, 26 + OPERATOR, 23])
     d.feed("feed", "resume", "m-sqlite", "revision:%s" % d.title(26)["titleRevision"]); d.shows(26, ("Puma", "7"))
+    d.feed("feed", "resume", "m-maria", "revision:%s" % d.title(23)["titleRevision"]); d.shows(23, ("Adana", "16"))
     p.passed("restart: resuming it from the CLI lets the row through")
     shown = "".join(open("/proc/%d/%s" % (d.child.pid, "cmdline")).read() for _ in (0,)) + subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
-    d.stop(); judge(p, record, holds, [(11, 11 + RESTARTED), (21, 21 + RESTARTED), (26, 26 + OPERATOR)], "second run")
+    d.stop(); judge(p, record, holds, [(11, 11 + RESTARTED), (21, 21 + RESTARTED), (22, 22 + RESTARTED), (26, 26 + OPERATOR), (23, 26 + OPERATOR)], "second run")
 
     # ---- secrets
     places = 0
